@@ -2314,6 +2314,49 @@ its two levels: the unchanged trace read the same when alternated).
 passed by its trail (the light the lamps left on the sky made up the mean); with the trail gone it reads 0.066 for
 0.1. What it was for is open (Known issues: lamps in motion keep half their light).
 
+**A sample's noise is no finding against the upscaler's history (2026-11-29).** Where a scene's light is sparse (the
+lit end of a night street, a hall of small lamps and glossy machines) the upscaled picture sparkled in motion, and
+MetalFX's temporal upscaler given the same denoised frames did not. The measure is the change of the picture's
+4 × 4 block means from one frame to the next (luma of 255; blocks, so that neither a pixel's own noise nor the
+picture's sharpness reads as flicker), beside the scene's own change, which two offline renders a frame apart give
+(each with two sample sequences: the mean of their product is the change without the renders' noise). At 960 × 540
+and half resolution on an M4, built-in / MetalFX / the scene: the street with its crowd, the camera drifting, 1.39 /
+0.50 / 0.54; the hall 1.20 / 0.63 / 0.52; a still room of lamps 0.043 / 0.50 / 0. MetalFX's picture is not the
+softer one (0.54 of offline's detail on the street for 0.51).
+
+Where it comes from, one thing changed at a time: not the history's length in motion nor its clamp (`UP_MOVING` 16,
+the clamp off, both: within 3 %), nor animated shading's bound. With every sample four times over (at full
+resolution, or four a frame) the street reads 0.91, with sixteen 0.68: it is the samples' noise. With `reject`'s
+correction and drop both off, 0.47 on both: the noise comes in through `judge` and `reject`. A path tracer's sample
+lies outside the range of the history around its point by its noise, a bright one by more than the range, and
+`reject` took the mean of the nine nearest for a change from about one standard error.
+
+- `reject` takes the mean over 5 × 5 samples (binomial weights) and counts it by its own standard error: not under 2
+  (`UP_FINDING`), in full from 4 (`UP_CERTAIN`). `judge`'s distance of a sample from the history's range stays: the
+  sample less the history's mean around it, tried first, differs by the jitter over whole regions at once, and the
+  still room read 0.50 for 0.043.
+- While the scene's lighting changes a history holds 8 samples (`UP_LIVE`) for 16, as the denoiser's histories are
+  bounded then (`HISTORY_LIVE`), and 16 at a thin feature's lock. (The same bound for every history that is
+  resampled, tried first, made a wall behind lamps finer than a pixel change a fifth more than before.)
+
+Before → after: the street 1.39 → 1.01, the hall 1.20 → 0.85, the room 0.043 → 0.033; their detail against offline
+0.506 → 0.498, 0.687 → 0.681, 0.838 → 0.837. Eleven clips against offline: ΔE the same or less on each (a city
+through an afternoon in ten seconds 2.32 → 1.91, the street 3.48 → 3.41, the hall 3.33 → 3.24); whole pixels' change
+from a frame to the next 2.08 → 1.55 on the street, 2.04 → 1.64 in the hall, 0.44 → 0.20 behind glass, 0.31 → 0.24
+walking through a gallery, 0.46 → 0.49 in the city's afternoon. `bench-ghosting --quick --check`: every check as
+before or better (turn 0.85 → 0.80, strafe 1.36 → 1.30, after the stop 1.32 → 1.33). `bench-object-ghosting`:
+fifteen of sixteen moments as before or better, the thrown lamp 0.3 s after its stop 1.95 → 1.98.
+`bench-temporal --shot edit`: the same frames to settle on every row. Frame time, the two builds alternated: from
+2.2 % less to 0.8 % more over twelve clips.
+
+The thresholds are a trade. At 3 and 6 the street reads 0.63 and the hall 0.67, and what a moving object leaves
+behind is 5 to 18 % more (a thrown lamp's trail 105 pixels for 59 a tenth of a second after it stops); at 2.5 and 5,
+0.76 and 0.72 for 1 to 9 % more; at 1.5 and 3 the street reads 1.61. Not done: a change keeps its sign from frame to
+frame and noise does not, so evidence gathered over frames would tell them apart where one frame cannot; and a mean
+over larger regions would find a change that is slow and everywhere (that afternoon's light), which the bound on the
+history only contains. Test: `a_noisy_picture_holds_from_frame_to_frame` (thirty-six lamps a centimetre wide before a
+wall, the camera drifting: the 4 × 4 means change 1.45 steps a frame before, 1.10 now). Not checked on Vulkan.
+
 **The live passes from one place (2026-11-14, after it).** A buffer and a pass more (the locks' carry, above) took
 seven edits that had to agree: the declaration in live.wgsl, the bind group layout's entries, the pass list, the
 buffers' sizes and order, the bind group's entries, the dispatch grid (in two copies), and the merged layout's table.

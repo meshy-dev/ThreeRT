@@ -1837,6 +1837,8 @@ Three more, measured on whole scenes against the offline render in linear radian
   3.8 % dark: 2.2 for the bounces, 1.0 for the live indirect clamp, 0.7 for the cache.
 - The upscaler's history of a sky seen directly lags a sky that changes fast: in a time-lapse that dims it 1 % a
   frame the picture reads 4 % bright, and comes down in 64 to 128 frames once the clock is held.
+  (Measured before the history came to hold 8 samples while the lighting changes, 2026-11-29: that time-lapse's ΔE
+  against offline went from 2.32 to 1.91 with it; the 4 % has not been measured again.)
 
 ## Live rendering settings
 
@@ -2277,8 +2279,18 @@ over a polished floor, a character running over a sunlit floor, the camera still
 
 ![Before and after: a dragged device's edge lines and text copies, a thrown light's trail and its streak in the floor's reflection](images/object-ghosting.jpg)
 
+A traced sample's noise is not taken for a change (2026-11-29): `reject` corrects and drops the upscaler's history by
+the mean distance of the 5 × 5 samples around a traced pixel from the history's range, counted by its own standard
+error (not under 2, in full from 4). A path tracer's sample lies outside that range by its noise; the mean of the
+nine nearest, taken from about one standard error, wrote it into the history wherever the light is sparse (a night
+street with a crowd: the picture's 4 × 4 block means changed 1.39 from a frame to the next where the scene's own
+change is 0.54, now 1.01; docs/ROADMAP.md § 1a, the entry of that date, has the measurements and what the
+thresholds trade against). And while the lighting is live the upscaler's history holds 8 samples for 16 (`UP_LIVE`),
+as the denoiser's do, but for a thin feature's.
+
 Not covered: a change of the light too small or too noisy for the change chart and the drift, and any change
-where the light comes by rare samples, trail by the frame's bound (`HISTORY_LIVE`). A fast light's effect on diffuse
+where the light comes by rare samples, trail by the frame's bound (`HISTORY_LIVE`; the upscaler's history by
+`UP_LIVE`). A fast light's effect on diffuse
 lighting (a shadow it casts) still lags by the two to four frames the chart needs, and the band just uncovered
 starts from this frame's samples (more aliased for a frame or two, as any disocclusion).
 

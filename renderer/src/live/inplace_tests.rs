@@ -5426,3 +5426,50 @@ fn the_camera_at_the_worlds_origin_sees_what_it_sees_elsewhere() {
         assert!(d < 1.0, "{what}: from the world's origin the picture is {d:.2} steps from the one seen 0.4 m away (means {a:.1} for {b:.1})");
     }
 }
+
+/// A wall lit by thirty-six lamps a centimetre wide (a path's light is one of them: a sample a pixel is noisy), traced
+/// at half the output's resolution, the camera drifting a twentieth of a pixel a frame: how much the means of 4 x 4
+/// pixels change from one frame to the next. The samples' noise is no finding against the upscaler's history
+/// (live.wgsl `reject`: the mean of the samples around counts by its standard error), so the history is neither
+/// corrected by it nor dropped for it: 1.10 steps of 255 on an M4, where the mean of the nine nearest, less half its
+/// scatter, gave 1.45.
+#[test]
+fn a_noisy_picture_holds_from_frame_to_frame() {
+    let presets = crate::default_presets_dir();
+    let mut w = world();
+    // (The sun and the lamp away: the small lamps before the wall light it.)
+    w.set_visible(20, false).unwrap();
+    w.set_visible(12, false).unwrap();
+    w.set_material(6, serde_json::from_value(serde_json::json!({ "name": "spark", "color": [0.0, 0.0, 0.0], "opacity": 1, "metalness": 0, "roughness": 1, "emissive": [1, 0.8, 0.6], "emissiveIntensity": 20000.0, "doubleSided": true })).unwrap());
+    w.set_geometry(7, Geometry { positions: vec![-0.005, -0.005, 0.0, 0.005, -0.005, 0.0, 0.005, 0.005, 0.0, -0.005, 0.005, 0.0], normals: [0.0, 0.0, 1.0].repeat(4), uvs: vec![0.0; 8], indices: vec![0, 1, 2, 0, 2, 3], groups: vec![], colors: vec![] }).unwrap();
+    for i in 0..36u32 {
+        w.set_object(100 + i, format!("spark {i}"), None, Kind::Mesh { geometry: 7, material: 6, own_blas: false, materials: vec![] }, true, false).unwrap();
+        w.set_transform(100 + i, Vec3::new(-0.75 + 0.3 * (i % 6) as f32, -0.75 + 0.3 * (i / 6) as f32, 0.15), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+    }
+    let mut live = match gpu::Gpu::new().and_then(|g| LiveCore::new(g, &w, Path::new("."), &presets, 96, 54)) {
+        Ok(c) => c,
+        Err(e) => return eprintln!("skipped: {e}"),
+    };
+    live.set_scale(0.5);
+    w.take_changes();
+    let frame = |k: u32, live: &mut LiveCore, w: &mut World| {
+        w.set_transform(4, Vec3::new(0.004 * k as f32, 0.0, 5.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        live.commit(w).unwrap();
+        picture(live, 1)
+    };
+    let blocks = |p: &[u8]| -> Vec<f64> { (0..13 * 24).map(|b| region_mean(p, [b % 24 * 4, b / 24 * 4, b % 24 * 4 + 4, b / 24 * 4 + 4])).collect() };
+    let mut last = Vec::new();
+    for k in 0..48 {
+        last = frame(k, &mut live, &mut w);
+    }
+    let mut change = 0.0;
+    for k in 48..64 {
+        let next = frame(k, &mut live, &mut w);
+        change += (blocks(&last).iter().zip(blocks(&next)).map(|(a, b)| (a - b) * (a - b)).sum::<f64>() / (13.0 * 24.0)).sqrt() / 16.0;
+        last = next;
+    }
+    let lit = region_mean(&last, [0, 0, 96, 54]);
+    eprintln!("HOLDS: the picture's 4 x 4 means change {change:.3} steps a frame (its mean {lit:.1})");
+    assert!(lit > 10.0, "the lamps light the wall: the picture's mean is {lit:.1}");
+    assert!(change < 1.25, "the picture's 4 x 4 means change {change:.3} steps from a frame to the next");
+}
