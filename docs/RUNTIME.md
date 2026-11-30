@@ -383,6 +383,7 @@ Messages a game posts:
 | `hud` | `hud` | draws the HUD it describes ("HUD", below). `hud.set` posts it; a game does not post it by hand |
 | `audio.*` | below | plays sound ("Sound", below), with the engine's `audio` module. `audio.play` and the rest post them |
 | `files.*`, `store.*` | below | reads what the player picked, keeps the game's files on the device ("Files", below); each request answered once |
+| `assets.fetch`, `assets.cancel` | below | downloads a file into the asset root's `cache/`, which `readAsset` then reads ("Assets", below) |
 
 Messages an app sends:
 
@@ -392,8 +393,9 @@ Messages an app sends:
 | `net.messages` | `id`, `list: string[]` | the text messages that arrived on `id` since the last frame, in order: one batch a socket a frame |
 | `net.closed` | `id`, `code`, `reason` | the socket closed (the close frame's code; 1005 without one), or failed (1006, `reason` says why) |
 | `net.fetched` | `id`, `status`, `body`, `error?` | the response's status and body as text; `status` 0 and `error` when the request failed |
-| `launch` | `params: { room?, name?, ... }`, `caps?: string[]` | once, after setup: how the app opened the game. Kept as `host.launch` (`{}` before it comes, and for an app that sends none); `caps`, the families of requests the app answers (`"files"`, `"store"`), as `host.caps` (`[]` before, and for an app that lists none) |
+| `launch` | `params: { room?, name?, ... }`, `caps?: string[]` | once, after setup: how the app opened the game. Kept as `host.launch` (`{}` before it comes, and for an app that sends none); `caps`, the families of requests the app answers (`"files"`, `"store"`, `"assets"`), as `host.caps` (`[]` before, and for an app that lists none) |
 | `files.picked`, `files.data`, `store.*` | below | the answers to `files.*` and `store.*` ("Files", below) |
+| `assets.fetched` | below | the answer to an `assets.fetch` ("Assets", below) |
 | `hud.choose` | `item`, `row` | the player clicked or tapped a row of a selectable HUD table ("HUD", below) |
 | `input` | below | once a frame, before the frame script, to a game that asked for input. The node host keeps it; it has no listeners |
 
@@ -419,8 +421,8 @@ The apps in this repository:
 
 | app | input | `net.*` | `launch` | HUD | sound | files, store |
 | --- | --- | --- | --- | --- | --- | --- |
-| `threert-render play` (`view.rs`) | keys by physical position, mouse buttons, wheel; the pointer captured for `"look"` (a click; Esc lets go, Esc again quits) | WebSockets and HTTP on a thread each (`src/net.rs`: tungstenite and ureq on rustls; text frames of at most 1 MiB, bodies of at most 4 MiB, 16 sockets, 32 requests at once), any address | `--launch '{"room":"K7Q4MZ"}'`; `caps: ["files", "store"]` | not drawn; `--hud-log` prints each description | played (`audio` feature) | `--pick` and `--store` (`src/userfiles.rs`) |
-| `threert-render live` (`live/session.rs`) | whatever the driver sends | none: the driver is the app | `--launch`, `--caps files,store` | on stdout with every other post | on stdout: the driver's | the driver's; `--store` is where `user:` assets are |
+| `threert-render play` (`view.rs`) | keys by physical position, mouse buttons, wheel; the pointer captured for `"look"` (a click; Esc lets go, Esc again quits) | WebSockets and HTTP on a thread each (`src/net.rs`: tungstenite and ureq on rustls; text frames of at most 1 MiB, bodies of at most 4 MiB, 16 sockets, 32 requests at once), any address; `assets.*` into `<--assets>/cache/` | `--launch '{"room":"K7Q4MZ"}'`; `caps: ["assets", "files", "store"]` | not drawn; `--hud-log` prints each description | played (`audio` feature) | `--pick` and `--store` (`src/userfiles.rs`) |
+| `threert-render live` (`live/session.rs`) | whatever the driver sends | none: the driver is the app (`assets.*` too: it writes the file under `--assets` and answers) | `--launch`, `--caps files,store,assets` | on stdout with every other post | on stdout: the driver's | the driver's; `--store` is where `user:` assets are |
 | the three.js view (`tools/three/view.ts`, `host.ts`, `hud.ts`) | keyboard, mouse, the Pointer Lock API | `WebSocket`, `fetch` (the browser's rules: same-origin policy, CORS) | the page's query (`?room=K7Q4MZ&name=Ada`); no `caps` | DOM over the canvas | Web Audio by the same rules (`audio.ts`) | none |
 
 - `live` speaks the channel as JSON lines, so a game's use of it is testable without a window: on stdin
@@ -623,6 +625,38 @@ frame(f) {
   `tools/three/test/audio.test.ts`; its low pass is a biquad, the one difference), resumed on the page's first key or
   click as browsers require. The engine's library in a browser (wasm32) has no `audio` module.
 
+### Assets
+
+A game that streams files it does not ship (a globe's tiles, a place's models) asks the app to download them into its
+asset root, then reads them as any asset (`readAsset`, "Streaming: reading assets and adding them in place", below).
+The files stay there across runs: that directory is the game's offline cache.
+
+| game → app | app → game |
+| --- | --- |
+| `{ t: "assets.fetch", id, url, path, sha256? }` | `{ t: "assets.fetched", id, path, status, size, cached, error? }` |
+| `{ t: "assets.cancel", id }` | nothing: the request is forgotten |
+
+- `path` is relative to the asset root, starts with `cache/`, and has no `.` or `..` parts, backslashes or `:`.
+  `url` is `http://` or `https://` (an app may allow less: a client allows what its network policy does).
+- `status`: the HTTP status. 200: the body is at `path` (written to `<path>.part`, then renamed), `size` bytes.
+  Another status (204, 404, ...): nothing written, `size` 0. 0: the request failed, `error` says why (the address,
+  the path, the network, a body over 64 MiB, a body whose sha256 is not `sha256`).
+- `cached: true`: the file was there already, from the same `url`, or with the same `sha256` (hex, either case);
+  nothing was downloaded. The app keeps what it knows of a file beside it (`AssetFetcher`: `.<name>.fetched`, JSON).
+- At most 16 downloads are under way; more wait in the order they came. A canceled request that waits is taken out;
+  one under way stops and its partial file is removed. Neither is answered.
+- An app that answers them lists `"assets"` in `launch.caps`.
+- **The library's piece** (`renderer/src/assets.rs`, cargo feature `assets`, on with `net` and so by default):
+  `AssetFetcher::new(asset_root)` is a `HostServices` (`post`, `poll`, `caps` = `["assets"]`) for any app that holds a
+  `GameSession`: route the game's `assets.*` posts to it, add what `poll` returns to the frame's batch, list its caps
+  in `launch`. `https://` only by default; an app with a network policy gives its check of an address
+  (`with_policy`) and its own HTTP agent (`with_agent`: its resolver, its proxy, its redirects). `counts()` and
+  `pending()` for a status page.
+- `play` uses it with `http://` allowed too, into `<--assets>/cache/`. `live`: the driver is the app; it writes under
+  the same `--assets` and answers. Checked: `assets.rs` tests (a server on the machine: the download, `cached` by
+  address and by hash, a wrong hash, a 404, the default policy's refusal of http, 24 requests at once, a cancel,
+  paths out of the cache).
+
 ### Files
 
 A game may let its player bring content they own: OpenStrikeRT, for one, plays Counter-Strike 1.x maps from the
@@ -815,8 +849,21 @@ at the end. `THREERT_EDIT_LOG=1` says where a rebuild was decided, and a frame's
   material first names is decoded, placed among them (a shelf it fits, a new shelf, a new layer) and written there,
   every level; its two rows go into the texture table (`Gpu::place_texture`, `LiveCore::place_textures`). Pages
   without room become a texture with a layer more or a longer side, and what they held is copied there on the GPU.
-  New pixels of the same size go over the old ones, unless another texture has the same slot. A texture no
-  material names any more keeps its place until the scene is loaded again.
+  New pixels of the same size go over the old ones, unless another texture has the same slot.
+- **Textures and materials freed.** The world counts the models of each file (`World::models`). When a file's last
+  model leaves, the commit retires the file's materials: their entries name nothing and the next file's materials
+  take them (`Retained::free_materials`). Every texture slot that no material of the table names is then freed
+  (`LiveCore::retire_models`, `Gpu::free_textures`). Its slot and its room in the pages go to the next texture placed:
+  - the smallest free rect that holds it, the rest of the rect cut off (`texpack::Atlas::free`, `place`);
+  - a layer's free room is made again from what it holds, so it does not depend on the order textures came and went:
+    free columns at a shelf's end go back to the shelf, and empty last shelves go.
+
+  This happens before the commit places what it adds, so a GLB place that replaces another takes the entries, the
+  slot and the room the other left, and places that come and go do not grow the pages. Textures a world material
+  names stay, as long as the material is in the world. Checked: `texpack` tests (2,000 places of 256–2,048 texels,
+  ten at a time, with the pages as the first 200 left them; 10,000 rounds of arbitrary sizes after the first 1,000
+  without growth) and `models_that_come_and_go_do_not_grow_the_pages` (twelve GLB files one after another: the same
+  two entries, the same slot, the same pages, the picture a build's).
 - **Materials.** A new one, its maps and its function with it; a material given other maps, another function or
   none. (Not one that is a particle's, `transparent`, or has vertex colours: those say where triangles are kept.)
 - **Material functions.** The scene keeps its functions by number, and one that comes takes the next
@@ -841,6 +888,14 @@ at the end. `THREERT_EDIT_LOG=1` says where a rebuild was decided, and a frame's
   simulated is copied on the GPU to the grids that are the same still; new parameters make nothing again. A
   program's pass is compiled in the frame it comes in.
 - **Groups and cameras.** A new group, and a camera that is not the scene's, draw nothing.
+- **A planet's altitude.** `SkyAtmosphere.altitude` (m) says the scene's ground is a globe about a floating origin and
+  how high the viewer is above it, from the street to low orbit. The sky is baked from there (above the atmosphere's
+  top: black space and the air's limb), its horizon dipped and black below it (`sky::Horizon::Planet`), and aerial
+  perspective runs over the sphere straight below the camera (pathtrace.wgsl `aerial_planet`, its reference and tests
+  in `sky.rs` `aerial_columns`), so that from high up the haze thins instead of lying at sea-level density around the
+  camera. A new altitude alone is not another sky (`Changes::altitude`): the haze takes it at once, and the sky is
+  baked again in place as for a moving sun, on the worker thread, once it is 5 % (at least 250 m) from the altitude
+  it was baked for (`LiveCore::move_altitude`).
 
 Still a rebuild: particle systems that come or go, and their functions and programs; a geometry function; a posed model the scene has not got, and any new model under software traversal (its room does
 not grow); a material that becomes a particle's or gets vertex colours; a rect light's card that comes, goes or takes
@@ -881,7 +936,8 @@ reads files under the asset root as it goes and adds what they hold without rebu
   be); showing an object that was hidden when the scene was built or rebuilt (move it out of sight instead of hiding
   it); a model of nodes the file lacks (it draws nothing and has no instance to hide).
 - **Emitters cost the commit**: each commit that adds or removes emitting triangles writes the emitter CDF and the
-  light tree's dynamic part over every emitter of the scene. Add a cell's emitting meshes together, and draw far lights
+  light tree's dynamic part over every emitter of the scene. (A power or a material edit does not: the GPU makes
+  the weights again in that frame.) Add a cell's emitting meshes together, and draw far lights
   with unlit materials (`MeshBasicMaterial`, or glTF `KHR_materials_unlit`, whose emission is then what it shows): they
   are seen and light nothing.
 - **Instances cost what changed.** An `InstancedMesh` adds its copies as TLAS instances, in place, all of them
@@ -1569,7 +1625,9 @@ The kernel's read-only scene data other than triangles is two storage buffers, e
   spheres, the emitter CDF with its guide table, the texture pages' rects, objects, instance records, media, the
   GGX and glass energy tables, and the emitters' triangles (`GpuEmitterTri`: the light list's own world-space
   copies, so a light sample reads no placement; what moves an emitter after the load is copied again on the GPU,
-  `emitter_fill.wgsl`).
+  `emitter_fill.wgsl`). The emitters' weights, their cumulative table, its guide, the tree's powers and the
+  table's header (the total, the share outside the tree) are made on the GPU too, in the frame after anything
+  they depend on changed (`emitter_weights.wgsl`).
 - `words` (binding 5), 32-bit words (`Stream`): the environment's CDF, the procedural geometry's data, the vertex
   colours, the instances' rows, and the triangles' indices ("The scene's triangles" below) (`env_cdf_at`,
   `pword`, `vcolor_word`, `tri_indices`). Integers are read as integers, not through a float's bits.
@@ -1600,8 +1658,9 @@ The kernel's read-only scene data other than triangles is two storage buffers, e
   vertices; and a browser's kernel had seven tables as the sized arrays of a struct, a second copy of each made
   every frame, and was compiled again when a table doubled. The count of bindings is as it was: 22 buffers and
   acceleration structures a stage natively, 28 of Metal's 29 with the translucency pass (29 with the loop guard's).
-  (`finish`'s records are the kernel's 23rd; the translucency pass, which does not read them, binds group 1
-  without, and stays at 29.)
+  (`finish`'s records are the kernel's 23rd and a frame's camera hits its 24th. The translucency pass binds of
+  group 1 what it reads, the radiance cache, the light tiles' lists and the camera hits: 26 buffers, 27 with the
+  loop guard's.)
   (Hardware traversal no longer binds software traversal's trees, a placeholder there; the light tiles' lists took
   the binding.)
 
@@ -1713,7 +1772,62 @@ glass; the cache term, its training (4 x) and each sample (256) are clamped besi
 4 bounces; a camera ray's media are marched and composited after the trace with isotropic in-scatter from the
 cache's voxels, and later segments meet homogeneous media alone; depth of field is a post pass; translucent
 particles are lit from the cache's voxels; past a camera hit's own decisions the sampler is a hash, not Sobol
-(variance only).
+(variance only). A camera ray's fog has three parts: its ambient light is light seen directly (the emission
+signal, unfiltered: as the surface's light it was divided by the surface's albedo and filtered with it), as the
+aerial haze is; its attenuation and its sampled scattering from lights are still the path's.
+
+A live frame's paths are two passes of the kernel. `first_hit` traces every pixel's camera ray, once a frame (one
+jitter, no lens: the frame's samples share it), and leaves the hit (`first_hits`, 32 bytes a traced pixel:
+distance, barycentrics, triangle, instance, part) and its motion vector, which needs no material. `main` starts
+each path from that record and evaluates the surface there once; the guides that need the material (albedo, normal,
+roughness) stay its to write. What needs this frame's depth and motion before the lighting has its place between
+the two. Both layouts; an offline render is one pass. Measured before it was written, twelve heavy clips: the
+split alone +0.4 % of a frame's GPU time, within the runs' spread (two of them +2 %, not explained); with the
+first pass evaluating the surface too, for the guides, +5 %.
+
+The lights a camera hit resamples have a pass of their own after the paths, `direct`: the emitters, and the local
+lights past those a camera hit sums exactly (more than eight that cast shadows). `main` leaves the surface it
+evaluated there in the first pass's buffer, after the hits and the chains (`surf_store`, 64 bytes a traced pixel:
+its place, its colour and the path's weight as they are, its normals and its material's numbers in fewer bits), and
+takes the rest of the hit's direct light itself: the directional lights, the local lights summed exactly, the sky.
+The pass lights that surface with the same estimators and the sample's own numbers, and adds the diffuse and the
+specular part to the pixel's signals. The frame says when it runs (`Params::jitter.w`): in a scene that has such
+lights; and while none of them is on, the paths leave no surface and the pass returns at once. Both layouts, no
+buffer more. `THREERT_DIRECT_PASS=0`: the paths light the hit themselves (A/B).
+
+Measured on twelve clips against the build before, the two alternated (an M4, 960 × 540): the pictures as they were
+(ΔE against offline, the change from a frame to the next and the detail the same on each), and a frame's GPU time:
+a night street with its crowd −14.3 %, a city into the night −7.2 %, a hall of small emitters, a room of neon
+tubes, a colour lab and a gallery −4.1 to −4.2 %, a jeweller's window −1.3 %, a still room of 768 lamps +1.4 %;
+four without such lights, or with theirs off by day, 0.0 to +1.5 %. With many such lights a frame is shorter for
+the pass (why was not measured); what the split costs is the surface written and read and a dispatch, so it is
+taken only where there is something to resample. Every sampled light in the pass, tried first with the surface as 112
+bytes, cost a sunlit garden 8.8 % of its frame (no such light at all), a house by day 8.6 % (its lamps off) and a
+softbox over glass 5.8 % (one light, summed exactly, its shadow ray through the glass). The same split of all of a
+camera hit's direct light was tried and left on 2026-11-07, when it cost a district of signs 4 % (docs/ROADMAP.md).
+
+A pixel on a mirror has the surface the mirror shows. Where the camera hit has a mirror's lobe alone (roughness
+under 0.025, metalness 1, no glass, no coat), `first_hit` follows the reflection, through 8 mirrors at most and all
+but one of a path's bounces (the surface shown is lit and has its bounce), and records the chain (`Chain`, 96 bytes more a traced pixel in a scene with a
+mirror): the hit the last mirror shows and where its ray starts, the chain's transform, the way to its last
+mirror, what the mirrors and the segments that end at one leave of the light (the mirrors' Fresnel reflectance;
+the fog's and the haze's attenuation, water's between mirrors) and the light they add (a mirror's own emission,
+the fog's and the haze's ambient light). `main` starts its path at the surface shown, in the camera hit's place:
+the guides (its distance the whole way along the camera ray; its normal and its motion vector as the pixel sees
+them, turned by the chain; its albedo times the chain's weight), the light seen directly, the signals' split, the
+path's end in the cache a bounce later; each mirror takes one of the path's bounces. So the filters, the
+reprojection and the upscaler take a mirror as a window onto what it shows. The camera's own hit stays in the
+record: the translucency pass and the media read its distance, since a mirror hides what is behind it.
+
+The material decides: one whose own roughness and metalness say a mirror (`mirror_possible`; a scene with such a
+material has the feature `F_MIRROR`, and another scene's kernel none of this code). Only there does the first pass
+read a surface's textures and function; a material that is a mirror by its texture or its function alone is not
+followed, nor is procedural geometry. A curved mirror's motion vectors are a flat one's, and a mirror's own
+motion is not in them. The segment the last
+mirror shows is `main`'s first: a mirror pixel's sampled fog scattering is that segment's, and the camera's own
+segment has the fog's attenuation and ambient light alone. `main` reads the chain's record where it reads the
+camera hit and again after its loop, for the guides: on twelve heavy clips with the feature forced on that is
+0.9 % of a frame, where the record held through the loop was 5 % and `main` walking the chain itself 3 %.
 
 Where a path ends in the cache, `main` takes only what a warm voxel holds. The pixels with more to trace there (a
 training path, a cold voxel's estimate, a reflection hit's lights) leave a record of 96 bytes, and a second pass
@@ -1734,6 +1848,18 @@ none of them it traces its light there. Two limits are known and held by tests s
 - The cache holds no directions: it takes a mirror for a diffuse reflector of what falls on it (the ground before a
   sunlit mirror wall 5 % bright), and a surface seen in a reflection takes the sky's light from it, unshadowed
   below a voxel's size.
+
+Three more, measured on whole scenes against the offline render in linear radiance (2026-11-27), held by no test:
+
+- A path's end reflects the cache's irradiance as light from the whole hemisphere. Where a low sun on a polished
+  floor throws its beam at a wall, a daylight interior's bounced light reads 0.80 to 0.89 (the picture 3 % dark).
+  Ending the path a bounce later brings the picture to 0.98, for 13 to 24 % of a frame.
+- A live path has 4 bounces at most, whatever a scene's preset asks. A jeweller's window that asks for 8 reads
+  3.8 % dark: 2.2 for the bounces, 1.0 for the live indirect clamp, 0.7 for the cache.
+- The upscaler's history of a sky seen directly lags a sky that changes fast: in a time-lapse that dims it 1 % a
+  frame the picture reads 4 % bright, and comes down in 64 to 128 frames once the clock is held.
+  (Measured before the history came to hold 8 samples while the lighting changes, 2026-11-29: that time-lapse's ΔE
+  against offline went from 2.32 to 1.91 with it; the 4 % has not been measured again.)
 
 ## Live rendering settings
 
@@ -1839,8 +1965,9 @@ to step through every method this platform has. The title bar shows the method t
 that handle keyboard input keep their key bindings. `tools/denoise-demo/live.sh` opens Kaleido (a mirror hall lit
 only by hundreds of glowing orbs) for this comparison; `tools/denoise-demo/record.ts` and `video.ts` record it.
 
-For smooth mirrors and glass, secondary ray queries put the reflected and transmitted surfaces in the joint
-denoiser's guides (pathtrace.wgsl `surface_guides`). Directly visible sky and emission-dominated pixels are the
+For smooth surfaces and glass, secondary ray queries put the reflected and transmitted surfaces in the joint
+denoiser's guides (pathtrace.wgsl `surface_guides`); a mirror's pixel already has the surface it shows ("The live
+architecture"). Directly visible sky and emission-dominated pixels are the
 overlay, with the bypass mask 1 on them. Exposure, bloom, depth of field and motion blur process the reconstructed
 HDR image on the GPU.
 
@@ -1867,9 +1994,16 @@ against 256-spp offline references for a still camera and a lateral move. It sav
 image metrics under `out/metalfx/` and checks which implementation actually ran.
 Use `--scene glass` for the refraction workbench or `--scene cornell` for the Cornell box.
 On an Apple M1 running macOS 27.2.1, the glass camera move scored 0.909 SSIM with the built-in path,
-0.944 with MetalFX temporal and 0.940 with joint denoising. At the same 320 × 180 input and 640 × 360
-output, median GPU frame times with the camera held still were 9.69, 9.78 and 10.22 ms respectively.
+0.944 with MetalFX temporal and 0.940 with joint denoising.
 On the Cornell box the built-in path scored highest for both camera poses.
+
+A frame's GPU time is read from its first pass to its last under every method, the provider's work between them
+(Metal times a pass by a pair of stamps, read right a frame after the pass: the passes before a provider and those
+after it are a pair each, resolved in the next frame). On an
+Apple M5 Pro at 960 × 540, half scale, still (2026-11-27; a room of lamps / a night street with a crowd): built-in
+2.30 / 4.11 ms, FSR 2.08 / 3.82, MetalFX temporal 2.39 / 4.13, joint denoising 2.64 / 4.36. (Until then a
+provider's frame read as its trace and the provider's command buffer: the passes of ours around it were lost, and
+the dynamic resolution steered by that. And every frame's time was its slot's previous use, four frames old.)
 
 ## The post chain
 
@@ -1967,15 +2101,18 @@ lighting changes, 4096 once it has settled); within that, each pixel's history h
   its place and agrees. While the lighting changes, also by roughness: shortest (`SPEC_LIVE_GLOSS`) where a
   reflection is sharp and the filter already reaches, longer on a mirror (`SPEC_LIVE_MIRROR`), the frame's bound on
   rough surfaces.
-- **What it follows**, while the lighting changes or the reflection moves against its surface, and always on
-  animated shading (waves): the chart, and the neighbourhood's band: the history is clamped into the nine samples'
-  mean ± (`SPEC_GAMMA` deviations + `SPEC_REL` of its own level). Where the light comes by rare bright samples,
-  nine dark ones say nothing against a history that holds their mean; the chart's level knows those pixels (their
-  mean share is far below a half), and there the band is as wide as the history's level: it can be raised, not
-  cut. A reflection that passes is steady while it is there: a history the clamp raises (all nine samples above
-  it) has its level set so, and while the lighting changes a pixel takes the highest level among the pixels its
-  chart pools from, so a passing reflection's rim goes with its middle. On animated shading half of the allowance
-  is kept (`SPEC_ANIM_RARE`): a glint that has moved on is not a rare sample, a glint under a stopped clock is.
+- **What it follows** while the lighting changes: the chart. The history is not held to this frame's nine samples
+  there, nor where a reflection moves against its surface: at one sample a pixel, a band around nine of them cut
+  light that comes by rare bright samples and flickered with them, for nothing the chart does not follow (measured
+  below).
+- **On animated shading** (waves), always: the neighbourhood's band. The surface holds still and its normal does
+  not, so each frame reflects another thing, which the chart does not say: the history is clamped into the nine
+  samples' mean ± (`SPEC_GAMMA` deviations + `SPEC_REL` of its own level). Where the light comes by rare bright
+  samples, nine dark ones say nothing against a history that holds their mean; the chart's level knows those pixels
+  (their mean share is far below a half), and there the band is wider by `SPEC_ANIM_RARE` of the history's level: a
+  glint that has moved on is not a rare sample, a glint under a stopped clock is. While the lighting changes, a
+  history the clamp raises (all nine samples above it) has its level set to a steady one, and a pixel takes the
+  highest level among the pixels its chart pools from.
 - **The filter's reach** (`sfilt*`): `SPEC_REACH` × roughness² traced pixels (the lobe's width): none on a mirror,
   all three passes from roughness 0.25.
 
@@ -2115,6 +2252,14 @@ the frames until the floor beside the switched-off sign stays within 2 % (128 fo
 are 1 to 3 % low until the rare bright samples have come in again, where the previous release was 6 % high at 32
 frames).
 
+**2026-11-27**, the specular history's band taken off everything but animated shading (before → after, this
+machine, one run): `bench-object-ghosting --scene orb`, ΔE at mid / end / +0.1 s / +0.3 s 9.48 / 8.30 / 4.67 / 2.94
+→ 9.44 / 7.45 / 4.30 / 2.90, trail 334 / 393 / 121 / 63 → 326 / 233 / 63 / 40 px. `bench-temporal --shot edit`:
+'lamp on, bounce' stays within 2 % from 128 frames for 256, the floor beside the sign reads ΔE 0.79 at 32 frames
+for 0.9 (off) and 0.88 (on), the other rows within 0.03. `--shot water` and `bench-ghosting --quick --check`: the
+same numbers. With the band off on animated shading too (not taken), the water's reflections, time held / running
+at 6 s: 1.16 / 20.58 for 3.22 / 12.45.
+
 The GPU time of the two passes on Bistro night (1280 × 720, scale 0.5; rounds the project's own check called
 quiet; the machine's GPU was shared, and its clock runs at two speeds, so compare within a round), still / on the
 perf smoke's move: `dtemporal` 0.11 / 0.14 ms (the first version in this tree: 0.11 / 0.14 to 0.19), `stemporal`
@@ -2155,8 +2300,18 @@ over a polished floor, a character running over a sunlit floor, the camera still
 
 ![Before and after: a dragged device's edge lines and text copies, a thrown light's trail and its streak in the floor's reflection](images/object-ghosting.jpg)
 
+A traced sample's noise is not taken for a change (2026-11-29): `reject` corrects and drops the upscaler's history by
+the mean distance of the 5 × 5 samples around a traced pixel from the history's range, counted by its own standard
+error (not under 2, in full from 4). A path tracer's sample lies outside that range by its noise; the mean of the
+nine nearest, taken from about one standard error, wrote it into the history wherever the light is sparse (a night
+street with a crowd: the picture's 4 × 4 block means changed 1.39 from a frame to the next where the scene's own
+change is 0.54, now 1.01; docs/ROADMAP.md § 1a, the entry of that date, has the measurements and what the
+thresholds trade against). And while the lighting is live the upscaler's history holds 8 samples for 16 (`UP_LIVE`),
+as the denoiser's do, but for a thin feature's.
+
 Not covered: a change of the light too small or too noisy for the change chart and the drift, and any change
-where the light comes by rare samples, trail by the frame's bound (`HISTORY_LIVE`). A fast light's effect on diffuse
+where the light comes by rare samples, trail by the frame's bound (`HISTORY_LIVE`; the upscaler's history by
+`UP_LIVE`). A fast light's effect on diffuse
 lighting (a shadow it casts) still lags by the two to four frames the chart needs, and the band just uncovered
 starts from this frame's samples (more aliased for a frame or two, as any disocclusion).
 
@@ -2209,7 +2364,7 @@ Where what is built from enters, it is finite:
   a point (`World::world_matrix`), as a hidden instance is placed (`scene::instance_world`): what it draws is not
   seen, and nothing built from it gets a number that is not finite;
 - **the hardware acceleration structures' vertices**: a triangle with a vertex that is not finite (what overflows on
-  the way) is given to them as three vertices at the origin (`scene::blas_tri`): DXR and Vulkan leave such a vertex
+  the way) is given to them as three vertices at the origin (indexed.rs `share`): DXR and Vulkan leave such a vertex
   undefined behaviour and define a degenerate triangle as never hit; its index stays.
 
 Measured (2026-11-14, the one tree software traversal then had over a whole scene): Bistro 18 levels,
@@ -2262,7 +2417,7 @@ on the device", and differs where it says so.
   | `tables` (4) and, with the views, `materials` (12), `lights` (13), `emitters` (14) | megabytes in a lit scene | storage: the device drew right with materials, lights and emitters as storage buffers of their own (bindings 4 to 6, before #89) and reads them right from `tables` whole; not as the views (above) |
   | `words` (5): the environment's CDF, the procedural geometry's data, vertex colours | megabytes | storage; the environment's light sampling is off on Android, below |
   | `vertices` (1), `leaves` (2), `nodes` (3), `prev_verts` (6) | per vertex, per triangle, per node | storage (megabytes) |
-  | `accum` (11), group 1 (radiance cache, the trace's outputs, `finish`'s records, the loop guard's count) | per pixel, per cache entry | written by the kernel: cannot be uniform |
+  | `accum` (11), group 1 (radiance cache, the trace's outputs, a frame's camera hits, `finish`'s records, the loop guard's count) | per pixel, per cache entry | written by the kernel: cannot be uniform |
   | group 2, the translucency pass (`timg`, `vpts`, `vcount`, `tlow`) | per pixel | written by the pass |
   | the particle passes' `systems`, `spawns`, `grid`; the grid programs' `srcs` | small, read-only | storage: other shaders, of eleven bindings at most and no acceleration structure; not known to misread (the fix on the device left them alone) |
   | the live passes (`live.wgsl`: 25 storage buffers, `ae_bins` and `ae_state` among them; at most eight a pass) | per pixel; two tiny | storage: written by the passes; the device showed their output right |

@@ -40,7 +40,7 @@ struct LiveParams {
 // (`Pixel`, a sample of the trace: records.wgsl, a part of this module. normal.w: `medium_tr`, `medium_share`.)
 
 @group(0) @binding(0) var<uniform> L: LiveParams;
-@group(0) @binding(1) var<storage, read> sample_px: array<Pixel>;          // color.w = first-hit distance (0 = sky)
+@group(0) @binding(1) var<storage, read> sample_px: array<Pixel>;          // color.w = distance to the surface shown (0 = sky): the camera hit's, or the whole way to what a mirror chain shows
 
 // ---- The live passes' buffers, by what they hold and how long.
 //
@@ -979,7 +979,8 @@ const SPEC_VIRT_ROUGH: f32 = 0.6;
 const SPEC_VIRT_FROM: f32 = 0.3;
 // What the surface's history counts for on a mirror, where it is right only if nothing in the reflection differs.
 const SPEC_SURFACE_MIRROR: f32 = 0.1;
-// The neighbourhood's band, in its deviations, and as a share of the history's level.
+// The neighbourhood's band, in its deviations, and as a share of the level (the samples' mean where it chooses between
+// two histories, the history's own where it clamps one).
 const SPEC_GAMMA: f32 = 1.25;
 const SPEC_REL: f32 = 0.1;
 // The chart level below which a pixel counts as lit by rare samples (a dark neighbourhood is then no evidence against
@@ -1056,21 +1057,25 @@ fn spec_chart_pack(level: f32, e: f32, rms: f32, dither: f32) -> f32 {
 //   filter already reaches (SPEC_GLOSS), longer on a mirror, which has the temporal mean alone against its noise,
 //   and the frame's bound alone on rough surfaces, whose reflection is too blurred to show one. Their histories
 //   take the diffuse history's drift instead (above).
-// - What it follows, while the lighting changes or the reflection moves against its surface, and always on animated
-//   shading: the chart (above), on the mean of the three channels, pooled around where the surface point was; and
-//   the neighbourhood's band: the history is clamped into mean +- (SPEC_GAMMA deviations + a share of its own
-//   level), Karis's neighbourhood clamp (slides 30 to 34) on those statistics, with one more term. One sample a
-//   pixel is heavy-tailed: where the light comes by rare bright samples, nine dark ones around say nothing against
-//   a history that holds their mean, and clipping it to them every frame darkens the reflection for good. The
-//   chart's level knows which pixels those are (the mean share of their samples is far below a half): there the
-//   band is as wide as the history's level (it cannot be clamped down, only up, when all nine are brighter), and
-//   tight only where the samples were steady (a mirror's image of a lamp, which nine dark samples do contradict).
-//   A reflection that passes is steady while it is there: when the clamp raises a history (all nine samples above
-//   it at once) the level is set to a steady one, and a pixel takes the highest level of the pixels its chart
-//   pools from, so that the rim of a passing reflection is treated as its middle. (Without the two, a light thrown
-//   over a polished floor left its reflection along its path, hollowed out: bench-object-ghosting's orb 0.1 s
-//   after it lands, dE / trail 4.88 / 280 px for 3.63 / 96.) What the clamp takes shortens the history by the same
-//   share.
+// - What it follows while the lighting changes: the chart (above), on the mean of the three channels, pooled around
+//   where the surface point was. The history is not held to this frame's nine samples there, nor where a reflection
+//   moves against its surface: one sample a pixel is heavy-tailed, and a band around nine of them cut light that
+//   comes by rare bright samples and flickered with them, for nothing the chart does not follow. (Held to them:
+//   Bistro crowd 4 % darker than the mean of its samples, and bench-object-ghosting's orb, a light thrown over a
+//   polished floor, at its end and 0.1 s after: dE 8.30 / 4.67, trail 393 / 121 px, for 7.45 / 4.30 and 233 / 63.)
+// - On animated shading (waves, ripples), always: the neighbourhood's band. The surface holds still and its normal
+//   does not, so what it reflects is another thing each frame, which the chart does not say: the history is clamped
+//   into mean +- (SPEC_GAMMA deviations + a share of its own level), Karis's neighbourhood clamp (slides 30 to 34)
+//   on those statistics, with one more term. Where the light comes by rare bright samples, nine dark ones around
+//   say nothing against a history that holds their mean, and clipping it to them every frame darkens the
+//   reflection for good. The chart's level knows which pixels those are (the mean share of their samples is far
+//   below a half): there the band is wider by SPEC_ANIM_RARE of the history's level (a glint that has moved on is
+//   not a rare sample; a glint under a stopped clock is), and tight only where the samples were steady. While the
+//   lighting changes, a history the clamp raises (all nine samples above it at once) has its level set to a steady
+//   one, and a pixel takes the highest level of the pixels its chart pools from. What the clamp takes shortens the
+//   history by the same share. (A bound in frames did worse both ways: short, the stopped water is noise; long,
+//   the running water is the blur of its waves. Without the clamp, bench-temporal --shot water's reflections, time
+//   held / running: dE 1.16 / 20.58 for 3.22 / 12.45.)
 @compute @workgroup_size(8, 8, 1)
 fn stemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let iw = L.isz.x;
@@ -1155,9 +1160,8 @@ fn stemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
     }
-    // This frame's samples around: needed to choose between two histories, and to hold one to them while the lighting
-    // changes or the reflection moves against its surface. (A settled scene seen from a still camera, or in a turn,
-    // reads none: its history is the plain mean of its frames.)
+    // This frame's samples around: needed to choose between two histories, and to hold one to them on animated
+    // shading. (Any other pixel reads none.)
     // The light that drifts for the diffuse history drifts for a rough reflection of it too: the same factor, from
     // SPEC_GLOSS on (a sharp reflection is of one thing, and has its own short bound).
     if (live && drifted > 0.0) {
@@ -1165,17 +1169,11 @@ fn stemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         h = vec4<f32>(h.rgb * mix(1.0, drifted, share), h.w);
         hv = vec4<f32>(hv.rgb * mix(1.0, drifted, share), hv.w);
     }
-    // Animated shading (waves, ripples): the surface holds still and its normal does not, so what it reflects is
-    // another thing each frame. Its history is held to this frame's samples whether or not the lighting changes,
-    // with SPEC_ANIM_RARE of the allowance for rare samples (a glint that has moved on is not one; a glint under a
-    // stopped clock is). A bound in frames did worse both ways: short, the stopped water is noise; long, the
-    // running water is the blur of its waves.
+    // Animated shading (waves, ripples) that is sharp enough to show it: held to this frame's samples, whether or not
+    // the lighting changes.
     let anim = px.albedo.w > 1.5 && rough < SPEC_GLOSS;
     let two = hv.w > 0.0;
-    // (In a move of the camera: below SPEC_VIRT_ROUGH. A rough surface has the parallax bound alone: held to the
-    // nine samples too, the street 0.1 s after a stop read an excess dE of 1.31 for 1.36, for nine more taps on
-    // every rough pixel in every move.)
-    let held = (live || anim || (par >= SPEC_PAR_MIN && rough < SPEC_VIRT_ROUGH)) && (h.w > 0.0 || two);
+    let held = anim && (h.w > 0.0 || two);
     var clamped = 0.0; // the share of the history the clamp took
     var found = 0.0;   // how far the reflection's history was found, and agrees with this frame
     var risen = 0.0;   // the share by which the clamp raised the history
@@ -1212,11 +1210,9 @@ fn stemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
             let hy = ycocg(h.rgb);
             // (Steadily lit: by the level, and by a history long enough for its level to mean it. While the lighting
             // changes, by the level here or of a pooled pixel beside it, the rim of a passing reflection being lit
-            // as its middle is, and from a history half as long. Not so in a move of the camera under a settled
-            // light, where the reflections slide but nothing comes or goes: bench-ghosting's strafe read an excess
-            // dE of 1.77 with the wider rule for 1.39.)
+            // as its middle is, and from a history half as long.)
             let steady = smoothstep(SPEC_RARE, SPEC_STEADY, select(chart.x, around_level, live)) * chart_mature(select(0.5, 1.0, live) * h.w);
-            let rare = (1.0 - steady) * select(1.0, SPEC_ANIM_RARE, anim);
+            let rare = (1.0 - steady) * SPEC_ANIM_RARE;
             // (Chroma to twice the luma: a saturated colour's Co is.)
             let band = SPEC_GAMMA * dev + (SPEC_REL + rare) * max(hy.x, 0.0) * vec3<f32>(1.0, 2.0, 2.0) + dark;
             let hc = clamp(hy, mean - band, mean + band);
@@ -1488,6 +1484,17 @@ fn track(@builtin(global_invocation_id) gid: vec3<u32>) {
 // still, and moving UP_SPEED output pixels a frame or faster.
 const UP_SAMPLES: f32 = 16.0;
 const UP_MOVING: f32 = 4.0;
+// The most it holds while the scene's lighting changes (`L.mode.z`), as the denoiser's histories are bounded then
+// (live/mod.rs `HISTORY_LIVE`): a change of the lighting too slow or too noisy for `reject` to find trails by the
+// history's length. A city through an afternoon in ten seconds, the camera still, ΔE against offline 2.32 → 1.91 (a
+// still view gathers less under a light that changes: 0.95 of offline's detail → 0.91). Not at a thin feature
+// (`Lock`): a lamp finer than a pixel is hit once in a jitter sequence, and a history shorter than the sequence shows
+// each hit (thirty-six lamps a centimetre wide before a wall while something moves: the picture's 4 x 4 means change
+// 1.40 steps of 255 a frame without the exception, 1.27 with it; the city's ΔE is 1.81 without it). Tried and not
+// kept: the same bound for every history that is resampled, whatever the lighting does (no clip's picture, detail or
+// flicker differs between 12 and 16 samples there, and with 8 the lamps' wall changes a fifth more than it did);
+// 8 samples everywhere (a still room of lamps changes a quarter more from frame to frame).
+const UP_LIVE: f32 = 8.0;
 const UP_SPEED: f32 = 1.0;
 // The reconstruction kernel exp(-UP_SHARP d^2), d in output pixels from the pixel's centre to a traced sample.
 const UP_SHARP: f32 = 3.5;
@@ -1513,6 +1520,10 @@ const UP_ONSET: f32 = 4.0;
 // A surface counts as gone from in front when what is nearest now lies behind what was nearest by this share of its
 // depth (`judge`), and the history as stale there when it lies outside this frame's range by UP_STALE of its luminance.
 const UP_GONE: f32 = 0.05;
+// How many of its own standard errors the mean distance of the samples around a traced pixel stands from zero before
+// it counts as a finding against the history, and from where it counts in full (`reject`).
+const UP_FINDING: f32 = 2.0;
+const UP_CERTAIN: f32 = 4.0;
 const UP_STALE: f32 = 0.05;
 
 // History rejection at the render resolution (where UE's TSR judges its history too), in two passes. What a frame
@@ -1802,9 +1813,24 @@ fn judge(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // `reject`: per traced pixel, into `spec_pp`'s slot 0 (free once the specular filter is done; f16): the correction
 // `upscale` adds to every output pixel's history here (linear RGB), and the share of that history to drop. The
-// correction is the mean of the nine samples' distances less what their scatter explains (noise, which the blend
-// averages); a correction that is a large share of the colour drops the history too, as do samples that found none
-// and one whose history is of something gone.
+// correction is the mean of the distances of the 5 x 5 samples around (binomial weights), as far as it is a finding. A
+// traced sample is noisy: one bright sample of a lamp's light lies outside the history's range by more than the range,
+// and its distance is no change of the picture. Noise is spread about zero and a change is one way, so the mean counts
+// by how many of its own standard errors (the samples' scatter over the root of their number) it stands from zero:
+// not under UP_FINDING, in full from UP_CERTAIN. A correction that is a large share of the colour drops the history
+// too, as do samples that found none (asked of the nine nearest) and one whose history is of something gone.
+// (Before, the mean of the nine nearest counted less half its scatter's share of it, about one standard error, and a
+// bright sample or two among the nine passed for a change: the history was corrected by noise and dropped, anew every
+// frame where the light is sparse. The change of a picture's 4 x 4 block means from a frame to the next, luma of 255,
+// at 960 x 540 and half resolution on an M4, 2026-11-29, before / after / the scene's own (two offline renders a frame
+// apart): a night street with a crowd, the camera drifting, 1.39 / 1.01 / 0.54; a hall of moving machines 1.20 / 0.85
+// / 0.52; a still room of lamps 0.043 / 0.033 / 0. With every sample four times over the rule before read 0.91 and
+// 0.90 to 1.00: the excess was the samples' noise. The thresholds are the highest at which what a moving object leaves
+// behind is no worse (bench-object-ghosting: of sixteen moments fifteen as before or better, one 1.5 % more). At 2.5
+// and 5 the three clips read 0.76, 0.72, 0.024 and that error 1 to 9 % more; at 3 and 6, 0.63, 0.67, 0.024 and 5 to
+// 18 % more, a thrown lamp's trail 105 pixels for 59 a tenth of a second after it stops; at 1.5 and 3 the street
+// reads 1.61. A change keeps its sign from frame to frame and noise does not: within one frame they are told no
+// further apart. Over 7 x 7 samples: the same as over 5 x 5. The frame's time is as it was, clips alternated.)
 @compute @workgroup_size(8, 8, 1)
 fn reject(@builtin(global_invocation_id) gid: vec3<u32>) {
     let iw = i32(L.isz.x);
@@ -1813,22 +1839,29 @@ fn reject(@builtin(global_invocation_id) gid: vec3<u32>) {
     let q = gid.y * L.isz.x + gid.x;
     let e = exposure_scale();
     var kern = array<f32, 2>(0.5, 0.25);
+    var wide = array<f32, 3>(0.375, 0.25, 0.0625);
     var d1 = vec3<f32>(0.0);
     var x1 = 0.0;
     var x2 = 0.0;
     var level = 0.0;
     var wsum = 0.0;
+    var wsq = 0.0;
     var wall = 0.0;
-    for (var k = 0; k < 9; k++) {
-        let dx = k % 3 - 1;
-        let dy = k / 3 - 1;
+    var wfound = 0.0;
+    for (var k = 0; k < 25; k++) {
+        let dx = k % 5 - 2;
+        let dy = k / 5 - 2;
         let qx = i32(gid.x) + dx;
         let qy = i32(gid.y) + dy;
         if (qx < 0 || qy < 0 || qx >= iw || qy >= ih) { continue; }
-        let wt = kern[abs(dx)] * kern[abs(dy)];
-        wall += wt;
+        // (Whether a sample found a history is asked of the nine nearest.)
+        var w9 = 0.0;
+        if (abs(dx) <= 1 && abs(dy) <= 1) { w9 = kern[abs(dx)] * kern[abs(dy)]; }
+        wall += w9;
         let j = judged_at(u32(qy * iw + qx));
         if (j.lum < 0.0) { continue; }
+        wfound += w9;
+        let wt = wide[abs(dx)] * wide[abs(dy)];
         let hw = 1.0 / (1.0 + j.lum * e);
         let x = lum(j.d) * hw;
         d1 += j.d * wt;
@@ -1836,17 +1869,21 @@ fn reject(@builtin(global_invocation_id) gid: vec3<u32>) {
         x2 += x * x * wt;
         level += j.lum * hw * wt;
         wsum += wt;
+        wsq += wt * wt;
     }
     var delta = vec3<f32>(0.0);
     var drop = 1.0;
     if (wsum > 0.0) {
-        // The scatter of the distances about their mean (in luminances compressed by the exposure, so a bright
-        // sample's noise counts as a dark one's): a mean of nine carries about a third of it.
+        // The mean's standard error: the scatter of the distances about it (in luminances compressed by the exposure,
+        // so a bright sample's noise counts as a dark one's) over the root of their number, which for weighted samples
+        // is the square of the weights' sum over the sum of their squares (13 of the 25).
         let mean = x1 / wsum;
-        let sd = sqrt(max(x2 / wsum - mean * mean, 0.0));
-        let keep = clamp(1.0 - 0.5 * sd / max(abs(mean), 1e-12), 0.0, 1.0);
+        let n = wsum * wsum / max(wsq, 1e-12);
+        let se = sqrt(max(x2 / wsum - mean * mean, 0.0) / max(n - 1.0, 1.0));
+        let keep = clamp((abs(mean) / max(se, 1e-12) - UP_FINDING) / (UP_CERTAIN - UP_FINDING), 0.0, 1.0);
         delta = d1 / wsum * keep;
-        let found = wsum / wall;
+        var found = 0.0;
+        if (wall > 0.0) { found = wfound / wall; }
         drop = clamp(abs(mean) * keep / (UP_REJECT * level / wsum + 0.01 / e), 0.0, 1.0) * found + (1.0 - found);
     }
     // (Its history is of something that is gone from in front of this: all of it goes; and where what went was moving,
@@ -1982,7 +2019,10 @@ fn upscale(@builtin(global_invocation_id) gid: vec3<u32>) {
         var hc = max(hist.rgb + verdict.xyz, vec3<f32>(0.0));
         // (And where the light changed among the samples around: the history is of the light before.)
         hc = mix(hc, clamp(hc, xlo, xhi), max(moving, shaded) * (1.0 - lock));
-        let most = min(mix(UP_SAMPLES, UP_MOVING, moving), mix(UP_SAMPLES, UP_REACTIVE, clamp(sample_vel[u32(bc.y * iw + bc.x)].w, 0.0, 1.0)));
+        // (While the lighting changes it holds UP_LIVE, but for a thin feature.)
+        var rest = UP_SAMPLES;
+        if (L.mode.z != 0u) { rest = mix(UP_LIVE, UP_SAMPLES, lock); }
+        let most = min(mix(rest, UP_MOVING, moving), mix(UP_SAMPLES, UP_REACTIVE, clamp(sample_vel[u32(bc.y * iw + bc.x)].w, 0.0, 1.0)));
         count = min(kept + conf, most);
         let a = clamp(conf / max(count, 1e-4), 0.0, 1.0);
         outc = mix(hc, cur, a);

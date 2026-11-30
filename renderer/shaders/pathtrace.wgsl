@@ -75,6 +75,7 @@ const F_TEX: u32 = 256u;
 const F_FUNC: u32 = 512u;
 const F_GLASS: u32 = 2048u;
 const F_COAT: u32 = 4096u;
+const F_MIRROR: u32 = 8192u; // a material that can be a mirror alone (`mirror_possible`): the first pass follows it
 const F_INST: u32 = 16384u;
 const F_MEDIA: u32 = 32768u;
 const F_PEMIT: u32 = 65536u; // opaque particles' emitters (one not shown has no area)
@@ -100,7 +101,7 @@ struct Params {
     size: vec4<u32>,      // width, height, sample index, seed
     counts: vec4<u32>,    // lights, emitters, max bounces, rr depth
     env: vec4<f32>,       // has env map, env width, env height, sun light index (-1 none)
-    misc: vec4<f32>,      // clamp (absolute radiance), emitter total weight, env total weight, _
+    misc: vec4<f32>,      // clamp (absolute radiance), - (the emitters' total weight is their table's: `emitter_totals`), env total weight, _
     sky_color: vec4<f32>, // constant sky radiance when no env map
     hdri: vec4<f32>,      // longitude offset in turns, lighting scale, visible scale, enabled
     counts2: vec4<u32>,   // directional lights (first in `lights`), environment NEE on, output height for texture LOD (0 = traced height), first shadowed local light
@@ -115,7 +116,7 @@ struct Params {
     light_lod: vec4<f32>, // live light LOD (lib.rs emitter_lod): reference position, d0 (0 = off)
     emit_power: vec4<f32>, // the emitter CDF's power and cull as the CPU built it (lib.rs `EmitterCull`); not read here
     lod_view: vec4<f32>,   // emitter cull's view cone (lib.rs EmitterCull): forward direction, cos of the half-angle
-    ltree: vec4<f32>,      // light tree (ltree.rs): -, its entry count (bits: the moving emitters' first), P(pick a moving one), candidates at camera hits (0 = off)
+    ltree: vec4<f32>,      // light tree (ltree.rs): -, its entry count (bits: the moving emitters' first), - (the tail's share is the table's: `emitter_totals`), candidates at camera hits (0 = off)
     procs: vec4<u32>,      // procedural geometry (F_PROC): -, object count, first record in `instances`, -
     aerial: vec4<f32>,     // the sky's aerial perspective (F_AERIAL): density multiple, Rayleigh scale, Mie scale, -
     background: vec4<f32>, // colour (RGB, 1) or panorama (longitude offset, intensity, 0, 2)
@@ -124,7 +125,7 @@ struct Params {
     lt_cam: array<vec4<f32>, 4>, // the camera they were built under: position (w = tan(fov/2)), forward (w = aspect), right, up
     table_first: array<vec4<u32>, 3>, // each table's first vec4 in `tables` (heap.rs `Table`): light tree (0), materials, lights, light groups; emitters, tex_info, objects, instances; media, energy LUT, glass energy, emitter triangles
     word_first: array<vec4<u32>, 2>, // each stream's first word in `words` (heap.rs `Stream`): environment CDF (0), procedural data, vertex colours, the instances' rows
-    live_first: array<vec4<u32>, 2>, // the merged layout: each of group 1's vec4 sections' first vec4 in `ML.vecs` (heap.rs `Live`): cache values (0), refl, motion, direct; lists, -, -, -
+    live_first: array<vec4<u32>, 2>, // the merged layout: each of group 1's vec4 sections' first vec4 in `ML.vecs` (heap.rs `Live`): cache values (0), refl, motion, direct; lists, first hits, (the first hits' vec4s), -
     live_len: vec4<u32>,   // and the vec4s of refl, motion, direct, lists
 };
 
@@ -463,6 +464,16 @@ fn emitter_guide(k: u32) -> u32 {
     return bitcast<u32>(emitter_at(P.counts.y + k / 4u)[k % 4u]);
 }
 
+// The table's header, after the guide (lib.rs `emitter_header`): x the total weight, y the share of it outside the
+// light tree. Requires counts.y > 0.
+fn emitter_totals() -> vec4<f32> { return emitter_at(P.counts.y + EMITTER_GUIDE / 4u + 1u); }
+
+// Whether the light list has an emitter that weighs something now: counts.y is its size, the total the table's.
+fn emitters_on() -> bool {
+    if (P.counts.y == 0u) { return false; }
+    return emitter_totals().x > 0.0;
+}
+
 // One emitter CDF entry: the first whose cumulative weight is not below u. The guide table bounds the binary search to
 // u's bucket (u * EMITTER_GUIDE is exact for the 24-bit u), which holds the same entry a search over the whole CDF
 // finds. Requires counts.y > 0.
@@ -530,22 +541,24 @@ fn emitter_pick_range(lo: u32, hi: u32, r: f32) -> vec4<f32> {
 }
 
 // An emitter entry for a point x (normal n), its selection probability `p` and its weight `w` (area x luminance x
-// power, as the CDF weighs). With the tree: the moving emitters by power with probability P.ltree.z, else the tree
+// power, as the CDF weighs). With the tree: the moving emitters by power with probability `emitter_totals().y`, else the tree
 // descended by importance to a leaf, and one of its few entries by weight. Without it: the CDF entry (p = weight /
 // total).
 struct EPick { e: vec4<f32>, p: f32, w: f32 };
 
 fn emitter_draw(x: vec3<f32>, n: vec3<f32>, rd: u32) -> EPick {
     let r3 = rng3(rd);
+    let tot = emitter_totals();
+    if (!(tot.x > 0.0)) { return EPick(vec4<f32>(0.0), 0.0, 0.0); }
     if (!lt_on()) {
         let e = emitter_pick_u(r3.x);
-        return EPick(e, e.z / P.misc.y, e.z);
+        return EPick(e, e.z / tot.x, e.z);
     }
-    if (r3.x < P.ltree.z) {
+    if (r3.x < tot.y) {
         let e = emitter_pick_range(bitcast<u32>(P.ltree.y), P.counts.y, r3.y);
-        return EPick(e, e.z / P.misc.y, e.z);
+        return EPick(e, e.z / tot.x, e.z);
     }
-    var p = 1.0 - P.ltree.z;
+    var p = 1.0 - tot.y;
     var u = r3.y;
     var w = bitcast<u32>(lt_node(0u).w);
     for (var k = 0u; k <= LT_PATH_BITS && (w & LT_LEAF) == 0u; k++) {
@@ -577,11 +590,12 @@ fn emitter_draw(x: vec3<f32>, n: vec3<f32>, rd: u32) -> EPick {
 // (its code names its path) by the same choices down the path and its weight in its leaf; any other (its code is its
 // entry in the CDF) by its entry's weight.
 fn emitter_pmf(ei: u32, em: EmitterTri, x: vec3<f32>, n: vec3<f32>) -> f32 {
-    if (P.misc.y <= 0.0) { return 0.0; }
+    let tot = emitter_totals();
+    if (!(tot.x > 0.0)) { return 0.0; }
     let code = em.code & ~EMITTER_MOVES;
-    if ((code >> LT_PATH_BITS) == 0u) { return emitter_at(code).z / P.misc.y; }
+    if ((code >> LT_PATH_BITS) == 0u) { return emitter_at(code).z / tot.x; }
     let depth = (code >> LT_PATH_BITS) - 1u;
-    var p = 1.0 - P.ltree.z;
+    var p = 1.0 - tot.y;
     var w = bitcast<u32>(lt_node(0u).w);
     for (var k = 0u; k < depth; k++) {
         let l = lt_node(w);
@@ -1263,6 +1277,15 @@ var<private> shadow_hole: bool = false;
 // take the whole of their light. Weighed against a BSDF ray that is never traced they kept their MIS share alone:
 // of a uniform sky on a Lambert surface, ln 17 / 16 = 18 %.
 var<private> nee_alone: bool = false;
+
+// Which of a vertex's direct light `direct_light` takes: all of it; or, where a live frame's camera hit has the lights
+// it resamples (one of many chosen, then its shadow ray: the emitters, and the local lights past those summed
+// exactly, `local_lights`) in a pass of their own (`direct`), all but those (`main`: the directional lights, the
+// local lights summed exactly, the sky) or those alone (the pass).
+const DL_ALL: u32 = 0u;
+const DL_REST: u32 = 1u;
+const DL_SAMPLED: u32 = 2u;
+var<private> dl_part: u32 = 0u;
 
 // `direct_light` without the sky: a surface seen in a reflection lights itself from the lights, the sky's light
 // there is the radiance cache's.
@@ -1979,7 +2002,8 @@ fn sky_mis(d: vec3<f32>, pdf: f32, camera: bool) -> vec3<f32> {
         wgt = power_heuristic(pdf, env_pdf(d));
     }
     var c = env_radiance(d) * wgt;
-    if (has(F_AERIAL) && pdf <= 0.0) { c = aerial_light(d); }
+    // (On a planet the camera sees the bake itself: space, the limb, black below the dipped horizon.)
+    if (has(F_AERIAL) && pdf <= 0.0 && P.aerial.w <= 0.0) { c = aerial_light(d); }
     if (pdf > 0.0) { c += sun_disks(d, pdf); }
     return c;
 }
@@ -2017,7 +2041,7 @@ fn emitter_attrs(em: EmitterTri) -> TriAttr {
 // ray left) over the triangle's area. One it never picks (no entry, no weight: switched off, culled, a procedural
 // surface) is the BSDF ray's alone.
 fn emit_mis(hit: Hit, d: vec3<f32>, pdf: f32) -> f32 {
-    if (is_proc(hit) || !has(F_INST) || P.counts.y == 0u) { return 1.0; }
+    if (is_proc(hit) || !has(F_INST) || !emitters_on()) { return 1.0; }
     // The hit triangle's emitter: its index in its section, counted from the section's first entry (its instance's
     // row's; none: it is not light-sampled).
     let rows = instance_at(hit.inst).info.w;
@@ -2178,7 +2202,8 @@ fn local_lights(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>, x: vec3<f32>,
         let end = select(ns, P.counts.x, n_sh <= RIS_EXACT || nl <= RIS_EXACT);
         // In groups of LIGHT_GROUP (spatially sorted; a sphere holding all their light per group: lib.rs
         // light_groups): a group x is outside of is skipped whole.
-        var i = nd;
+        // (Not for the pass that takes the resampled lights alone: `dl_part`.)
+        var i = select(nd, end, dl_part == DL_SAMPLED);
         loop {
             if (i >= end) { break; }
             let gs = light_group_at((i - nd) / LIGHT_GROUP);
@@ -2212,6 +2237,7 @@ fn local_lights(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>, x: vec3<f32>,
         first = ns;
         count = n_sh;
     }
+    if (dl_part == DL_REST) { return sum; }
     // Target: unshadowed intensity x cosine (cheap; the full BSDF / phase is applied to the chosen light only).
     let m_cand = select(3u, RIS_M, seen_directly());
     // With the pixel's list (light tiles), `nt` candidates more come from it, one in each `step` of its lights, and
@@ -2456,7 +2482,7 @@ fn direct_light(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
     dl_spec = vec3<f32>(0.0);
     let o = offset_origin(s.p, s.ng);
     // Directional lights: uniformly sampled cone (soft shadows), MIS against BSDF sampling.
-    for (var i = 0u; i < P.counts2.x; i++) {
+    for (var i = 0u; i < select(P.counts2.x, 0u, dl_part == DL_SAMPLED); i++) {
         let li = light_at(i);
         let cos_max = li.dir.w;
         let to_light = -li.dir.xyz;
@@ -2487,7 +2513,7 @@ fn direct_light(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
     // gpu.rs `KernelSwitches::light_pick`: past the camera hit, the directional lights and one of the other kinds a
     // scene has (local lights, emitters, the sky), weighted by their number.
     @if(light_pick) let has_local = P.counts.x > P.counts2.x;
-    @if(light_pick) let has_emit = P.counts.y > 0u;
+    @if(light_pick) let has_emit = emitters_on();
     @if(light_pick) let has_env = P.counts2.y != 0u && (P.env.x > 0.5 || luminance(P.sky_color.rgb) > 0.0);
     @if(light_pick) var take_local = true;
     @if(light_pick) var take_emit = true;
@@ -2514,8 +2540,9 @@ fn direct_light(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
     if (two_sided(lb)) { ne = vec3<f32>(0.0); }
     mis_x = o;
     mis_n = ne;
-    var emitters = P.counts.y;
+    var emitters = select(0u, P.counts.y, emitters_on());
     @if(light_pick) if (!take_emit) { emitters = 0u; }
+    if (dl_part == DL_REST) { emitters = 0u; }
     if (emitters > 0u) {
         var es: ES;
         // With the light tree its candidates are already near the point: P.ltree.y of them at camera hits, one elsewhere.
@@ -2534,8 +2561,8 @@ fn direct_light(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
         }
     }
     // Environment
-    var env_on = env_sampled() && !lights_only;
-    @if(light_pick) env_on = take_env && has_env && !lights_only;
+    var env_on = env_sampled() && !lights_only && dl_part != DL_SAMPLED;
+    @if(light_pick) env_on = take_env && has_env && !lights_only && dl_part != DL_SAMPLED;
     if (env_on) {
         // (`split_frac` is the sky sample's where its BSDF was not 0; where it was, e is 0.)
         let e = env_light(s, lb, v, o);
@@ -2566,13 +2593,74 @@ fn aerial_od(y0: f32, dy: f32, t: f32, h: f32) -> f32 {
 fn aerial_tr(o: vec3<f32>, d: vec3<f32>, t: f32) -> vec3<f32> {
     let rayleigh = vec3<f32>(5.802e-6, 13.558e-6, 33.1e-6) * P.aerial.y;
     let mie = 3.996e-6 * P.aerial.z + 0.444e-6;
+    if (P.aerial.w > 0.0) {
+        let c = aerial_planet(o - P.cam_pos.xyz, d, t, P.aerial.w);
+        return exp(-P.aerial.x * (rayleigh * c.x + mie * c.y));
+    }
     return exp(-P.aerial.x * (rayleigh * aerial_od(o.y, d.y, t, 8000.0) + mie * aerial_od(o.y, d.y, t, 1200.0)));
+}
+
+// On a planet (SkyAtmosphere.altitude: P.aerial.w, the camera's altitude in m): the air over a sphere of the sky's
+// ground radius whose centre is straight below the camera, so that from high up the haze thins with altitude instead of
+// lying at sea-level density around the camera. The columns of air and haze (m at sea-level density) along the
+// segment from the camera-relative point `q`, by Chapman's function as an erfcx; the derivation, its sources and the
+// tests that hold it to a quadrature: sky.rs `aerial_columns`, of which this is a copy line by line.
+const AERIAL_R: f32 = 6.36e6;
+
+fn aerial_erfcx(y: f32) -> f32 {
+    return 1.1283792 / (y + sqrt(y * y + 0.6166356 * y + 1.2732395)) * (1.0 + 0.0295 * y * y / (1.0 + 0.312 * y * y * y));
+}
+
+fn aerial_column(h: f32, mu: f32, scale: f32) -> f32 {
+    let x = (AERIAL_R + h) / scale;
+    return scale * exp(-max(h, -500.0) / scale) * sqrt(0.5 * PI * x) * aerial_erfcx(max(mu, 0.0) * sqrt(0.5 * x));
+}
+
+// A point's altitude and the zenith cosine of `d` there (`q`: the point less the camera).
+fn aerial_at(q: vec3<f32>, d: vec3<f32>, h0: f32) -> vec2<f32> {
+    let up = q.y + h0;
+    let s2 = q.x * q.x + q.z * q.z;
+    let y = up + AERIAL_R;
+    let r = sqrt(y * y + s2);
+    return vec2<f32>(up + s2 / (r + y), (q.x * d.x + y * d.y + q.z * d.z) / r);
+}
+
+fn aerial_planet(q: vec3<f32>, d: vec3<f32>, t: f32, h0: f32) -> vec2<f32> {
+    let a = aerial_at(q, d, h0);
+    let b = aerial_at(q + d * t, d, h0);
+    let lowest = -(q.x * d.x + (q.y + h0 + AERIAL_R) * d.y + q.z * d.z);
+    let p = aerial_at(q + d * clamp(lowest, 0.0, t), d, h0);
+    var od = vec2<f32>(0.0);
+    for (var i = 0u; i < 2u; i++) {
+        let scale = select(1200.0, 8000.0, i == 0u);
+        var c: f32;
+        if (lowest <= 0.0) {
+            c = aerial_column(a.x, a.y, scale) - aerial_column(b.x, b.y, scale);
+        } else if (lowest >= t) {
+            c = aerial_column(b.x, -b.y, scale) - aerial_column(a.x, -a.y, scale);
+        } else {
+            c = 2.0 * aerial_column(p.x, 0.0, scale) - aerial_column(a.x, -a.y, scale) - aerial_column(b.x, b.y, scale);
+        }
+        od[i] = max(c, 0.0);
+    }
+    return od;
 }
 
 // The sky a little above the horizon (2.3 degrees: clear of the baked sky's fade to its black lower half), or where
 // the ray points if higher: the haze's light, and what camera rays see of the sky near the horizon with F_AERIAL, so
 // that the hazed land meets the sky without the fade's dark seam.
+// On a planet (P.aerial.w > 0) the bake is black below its dipped horizon; the haze's light is the limb's, the air
+// seen edge on in the ray's azimuth: the bake's row the horizon crosses (P.sky_color.w, its v), read back whole (its
+// alpha: the share of the row the sky covers; sky.rs `Horizon::Planet`), for rays up to a row above its centre too (the
+// globe's own silhouette may be there, and the map read between the limb and the row above it is darker than either).
+// Higher, the sky where the ray points.
 fn aerial_light(d: vec3<f32>) -> vec3<f32> {
+    if (P.aerial.w > 0.0 && P.sky_color.w > 0.0 && P.env.x > 0.5) {
+        let uv = env_uv(d);
+        if (uv.y < P.sky_color.w - 1.0 / P.env.z) { return env_radiance(d); }
+        let l = textureSampleLevel(env_tex, samp, vec2<f32>(uv.x, P.sky_color.w), 0.0);
+        return l.rgb / max(l.a, 1e-3);
+    }
     return env_radiance(normalize(vec3<f32>(d.x, max(d.y, 0.04), d.z)));
 }
 
@@ -2614,7 +2702,7 @@ fn fog_scatter(o: vec3<f32>, d: vec3<f32>, t0: f32, t1: f32, tr: f32, rd: u32) -
     }
     // One shadow ray: either the local lights (RIS) or one emissive point, chosen with equal odds when both exist.
     let has_l = P.counts.x > P.counts2.x;
-    let has_e = P.counts.y > 0u;
+    let has_e = emitters_on();
     let both = has_l && has_e;
     let use_e = has_e && (!has_l || r2.y < 0.5);
     let wk = select(1.0, 2.0, both);
@@ -2957,7 +3045,7 @@ fn phase_direct(x: vec3<f32>, d: vec3<f32>, g: f32, rd: u32) -> vec3<f32> {
             if (any(vis > vec3<f32>(0.0))) { sum += pick_ls.c * tr3(vis) * hg_phase(g, dot(pick_ls.l, d)) * (wsum * f32(nl) / (3.0 * pick_w)); }
         }
     }
-    if (P.counts.y > 0u) {
+    if (emitters_on()) {
         mis_x = x;
         mis_n = vec3<f32>(0.0);
         let es = sample_emitter(x, vec3<f32>(0.0), rng_sub(rd, 0x400u));
@@ -3059,7 +3147,7 @@ fn point_direct(x: vec3<f32>, rd: u32) -> vec3<f32> {
             if (any(vis > vec3<f32>(0.0))) { sum += pick_ls.c * ph * (wsum * f32(nl) / (3.0 * pick_w)) * tr3(vis); }
         }
     }
-    if (P.counts.y > 0u) {
+    if (emitters_on()) {
         var wsum = 0.0;
         var pick: ES;
         var pick_t = 0.0;
@@ -3181,6 +3269,8 @@ fn sphere_hit(x: vec3<f32>, l: vec3<f32>, hit: Hit) -> vec3<f32> {
 //  - direct_out: live deterministic direct light per traced pixel (`dl_det` at the camera hit; w: the light it
 //    reports, "Light tiles");
 //  - light_lists: the light tiles' lists, 64 vec4s a tile, as the live pass `light_tiles` made them last frame;
+//  - first_hits: a live frame's camera hits, 2 per traced pixel (`first_store`): `first_hit` writes them, `main`
+//    starts its paths from them;
 //  - cache_keys, cache_acc, cache_val: the radiance cache (below, at `cache_on`);
 //  - loop_guard_trips: the loop guard's count (first word: the invocations a loop of which was stopped).
 @if(merged) {
@@ -3200,12 +3290,16 @@ fn sphere_hit(x: vec3<f32>, l: vec3<f32>, hit: Hit) -> vec3<f32> {
     fn refl_load(i: u32) -> vec4<f32> { return ML.vecs[P.live_first[0].y + i]; }
     fn refl_store(i: u32, v: vec4<f32>) { ML.vecs[P.live_first[0].y + i] = v; }
     fn motion_len() -> u32 { return P.live_len.y; }
+    fn motion_load(i: u32) -> vec4<f32> { return ML.vecs[P.live_first[0].z + i]; }
     fn motion_store(i: u32, v: vec4<f32>) { ML.vecs[P.live_first[0].z + i] = v; }
     fn direct_len() -> u32 { return P.live_len.z; }
     fn direct_load(i: u32) -> vec4<f32> { return ML.vecs[P.live_first[0].w + i]; }
     fn direct_store(i: u32, v: vec4<f32>) { ML.vecs[P.live_first[0].w + i] = v; }
     fn lists_len() -> u32 { return P.live_len.w; }
     fn list_load(i: u32) -> vec4<f32> { return ML.vecs[P.live_first[1].x + i]; }
+    fn first_len() -> u32 { return P.live_first[1].z; }
+    fn first_vec_load(i: u32) -> vec4<f32> { return ML.vecs[P.live_first[1].y + i]; }
+    fn first_vec_store(i: u32, v: vec4<f32>) { ML.vecs[P.live_first[1].y + i] = v; }
     fn cache_key_load(i: u32) -> u32 { return atomicLoad(&ML.cache_keys[i]); }
     fn cache_key_claim(i: u32, k: u32) -> bool { let r = atomicCompareExchangeWeak(&ML.cache_keys[i], 0u, k); return r.exchanged || r.old_value == k; }
     fn cache_key_clear(i: u32) { atomicStore(&ML.cache_keys[i], 0u); }
@@ -3228,6 +3322,7 @@ fn sphere_hit(x: vec3<f32>, l: vec3<f32>, hit: Hit) -> vec3<f32> {
     fn refl_load(i: u32) -> vec4<f32> { return refl[i]; }
     fn refl_store(i: u32, v: vec4<f32>) { refl[i] = v; }
     fn motion_len() -> u32 { return arrayLength(&motion_out); }
+    fn motion_load(i: u32) -> vec4<f32> { return motion_out[i]; }
     fn motion_store(i: u32, v: vec4<f32>) { motion_out[i] = v; }
     fn direct_len() -> u32 { return arrayLength(&direct_out); }
     fn direct_load(i: u32) -> vec4<f32> { return direct_out[i]; }
@@ -3249,6 +3344,161 @@ fn sphere_hit(x: vec3<f32>, l: vec3<f32>, hit: Hit) -> vec3<f32> {
     // The pixels of this sample that `finish` ends (below `cache_end`): their number, then a record each.
     struct Deferred { n: atomic<u32>, recs: array<vec4<u32>> };
     @group(1) @binding(9) var<storage, read_write> deferred: Deferred;
+    @group(1) @binding(10) var<storage, read_write> first_hits: array<vec4<f32>>;
+    fn first_len() -> u32 { return arrayLength(&first_hits); }
+    fn first_vec_load(i: u32) -> vec4<f32> { return first_hits[i]; }
+    fn first_vec_store(i: u32, v: vec4<f32>) { first_hits[i] = v; }
+}
+
+// A camera hit as the first-hit pass leaves it: (t, u, v, triangle low) (triangle high, instance low, instance high,
+// part + 65536 x its mirror chain). The integers as 16-bit halves: a float keeps those exactly, and its bits are not
+// an integer's to keep. The chain: how many mirrors the pixel's ray goes on through (`mirror_alone`); what the last
+// one shows is the surface the pixel has for the passes after (`Chain`).
+struct FirstHit { hit: Hit, chain: u32 };
+fn hit_store(at: u32, h: Hit, chain: u32) {
+    first_vec_store(at, vec4<f32>(h.t, h.u, h.v, f32(h.tri & 0xffffu)));
+    first_vec_store(at + 1u, vec4<f32>(f32(h.tri >> 16u), f32(h.inst & 0xffffu), f32(h.inst >> 16u), f32(h.part | (chain << 16u))));
+}
+fn hit_load(at: u32) -> FirstHit {
+    let a = first_vec_load(at);
+    let b = first_vec_load(at + 1u);
+    let pc = u32(b.w);
+    return FirstHit(Hit(a.x, u32(a.w) | (u32(b.x) << 16u), a.y, a.z, u32(b.y) | (u32(b.z) << 16u), pc & 0xffffu), pc >> 16u);
+}
+fn first_store(pix: u32, h: Hit, chain: u32) { hit_store(pix * 2u, h, chain); }
+fn first_load(pix: u32) -> FirstHit { return hit_load(pix * 2u); }
+// The distance to the camera hit itself (0: none), whatever its ray went on to: what stands before a mirror is nearer
+// than this.
+fn first_depth(pix: u32) -> f32 {
+    let a = first_vec_load(pix * 2u);
+    let b = first_vec_load(pix * 2u + 1u);
+    return select(a.x, 0.0, a.w == 65535.0 && b.x == 65535.0);
+}
+// A mirror chain as the first pass leaves it where there is one, six vec4s a traced pixel after the hits (a scene with
+// F_MIRROR has the room): what the paths start from in the camera hit's place.
+//  - `seen`, `o`: the hit the last mirror shows and where its ray starts; the ray's direction is the camera ray's
+//    turned back through `xf`;
+//  - `xf`: what takes a direction at the surface shown to where the pixel sees it, each mirror's reflection in turn
+//    from the camera's (orthonormal: two columns kept, the third their cross product, turned for an odd chain);
+//  - `way`: the distance to the last mirror, along the camera ray and from mirror to mirror;
+//  - `weight`, `light`: what the mirrors and the segments that end at one leave of the light (the mirrors' Fresnel
+//    reflectance; the fog's and the haze's attenuation, water's between mirrors), and the light those add on the way
+//    (the mirrors' own emission, the fog's and the haze's ambient light). The segment the last mirror shows is
+//    `main`'s first: it has there what a camera's segment has.
+struct Chain { seen: Hit, o: vec3<f32>, way: f32, xf: mat3x3<f32>, weight: vec3<f32>, light: vec3<f32> };
+const CHAIN_VECS: u32 = 6u;
+fn chain_at(pix: u32) -> u32 { return 2u * P.size.x * P.size.y + pix * CHAIN_VECS; }
+fn chain_store(pix: u32, c: Chain) {
+    let at = chain_at(pix);
+    hit_store(at, c.seen, 0u);
+    first_vec_store(at + 2u, vec4<f32>(c.o, c.way));
+    first_vec_store(at + 3u, vec4<f32>(c.xf[0], c.weight.x));
+    first_vec_store(at + 4u, vec4<f32>(c.xf[1], c.weight.y));
+    first_vec_store(at + 5u, vec4<f32>(c.light, c.weight.z));
+}
+fn chain_load(pix: u32, chain: u32) -> Chain {
+    let at = chain_at(pix);
+    let a = first_vec_load(at + 2u);
+    let b = first_vec_load(at + 3u);
+    let c = first_vec_load(at + 4u);
+    let d = first_vec_load(at + 5u);
+    return Chain(hit_load(at).hit, a.xyz, a.w, mat3x3<f32>(b.xyz, c.xyz, cross(b.xyz, c.xyz) * select(1.0, -1.0, (chain & 1u) == 1u)), vec3<f32>(b.w, c.w, d.w), d.xyz);
+}
+// The longest chain (and all but one of a path's bounces at most: the surface it shows is lit and has its bounce).
+const MIRROR_CHAIN: u32 = 8u;
+
+// The surface a live path's camera hit has (the one a mirror chain shows), as `main` evaluated it, with what a pass
+// after needs to light it without reading its material again: four vec4s a traced pixel after the hits and the
+// chains (gpu.rs `SURFACE_BYTES`; a scene with F_MIRROR has the chains' room before them).
+//  - (place, shading normal) (base colour, geometric normal) (`thr`, the pixel's list of the light tiles and its
+//    length) (roughness and metalness, specular and transmission, coat's roughness and coat, flags and the index of
+//    refraction);
+//  - `thr`: what reaches the camera of the light it reflects (a chain's weight, the fog's and the haze's
+//    attenuation);
+//  - the place, the colour and `thr` as they are; a normal as an octahedral pair of 12 bits a side; the material's
+//    numbers in the bits a float's whole number keeps (24): a roughness 16, the index of refraction 16 over 1..5,
+//    the others 8 or 12;
+//  - not its emission, which no light sample asks for, nor the way to the viewer, which the pass has from the
+//    pixel's camera ray (and a chain's turns: `SURF_CHAIN`, `SURF_ODD`).
+// `lit`: `main` reached the hit's lighting this frame (not a pixel of sky, an emitter's card, a path without a bounce).
+struct Lit { s: Surface, thr: vec3<f32>, list: u32, list_n: u32, chain: bool, odd: bool, lit: bool };
+const SURF_VECS: u32 = 4u;
+const SURF_LIT: u32 = 1u;
+const SURF_FRONT: u32 = 2u;
+const SURF_ANIM: u32 = 4u;
+const SURF_CHAIN: u32 = 8u;
+const SURF_ODD: u32 = 16u;
+fn surf_at(pix: u32) -> u32 { return (2u + select(0u, CHAIN_VECS, has(F_MIRROR))) * P.size.x * P.size.y + pix * SURF_VECS; }
+// (Where the frame says it runs the pass, `P.jitter.w`, and there are such lights now: emitters that are on, more
+// shadow-casting local lights than a camera hit sums exactly. Else the paths leave no surface and the pass has
+// nothing to do: a sunlit garden paid 9 % of its frame for both, a softbox over glass 4 % for a light it sums
+// exactly, a house by day 3 % for lamps that are off. The buffer's length alone does not say that the pass runs: a
+// view traced at half its size has the room whatever was asked for.)
+fn surf_room() -> bool {
+    if (!LIVE || P.jitter.w < 0.5 || !(emitters_on() || min(P.counts.x - P.counts2.x, P.counts.x - P.counts2.w) > RIS_EXACT)) { return false; }
+    return first_len() >= (2u + select(0u, CHAIN_VECS, has(F_MIRROR)) + SURF_VECS) * P.size.x * P.size.y;
+}
+// Two numbers of 0..1 as one whole number a float keeps: `bits` of the 24 for the second.
+fn pair_pack(a: f32, b: f32, bits: u32) -> f32 {
+    let nb = f32(1u << bits);
+    return round(saturate(a) * (f32(1u << (24u - bits)) - 1.0)) * nb + round(saturate(b) * (nb - 1.0));
+}
+fn pair_unpack(v: f32, bits: u32) -> vec2<f32> {
+    let nb = f32(1u << bits);
+    let hi = floor(v / nb);
+    return vec2<f32>(hi / (f32(1u << (24u - bits)) - 1.0), (v - hi * nb) / (nb - 1.0));
+}
+fn dir_pack(n: vec3<f32>) -> f32 {
+    let p = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
+    let q = select(p, (1.0 - abs(p.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), p >= vec2<f32>(0.0)), n.z < 0.0);
+    return pair_pack(q.x * 0.5 + 0.5, q.y * 0.5 + 0.5, 12u);
+}
+fn dir_unpack(v: f32) -> vec3<f32> {
+    let q = pair_unpack(v, 12u) * 2.0 - 1.0;
+    let z = 1.0 - abs(q.x) - abs(q.y);
+    let t = max(-z, 0.0);
+    return normalize(vec3<f32>(q - select(vec2<f32>(-t), vec2<f32>(t), q >= vec2<f32>(0.0)), z));
+}
+fn surf_none(pix: u32) { first_vec_store(surf_at(pix) + 3u, vec4<f32>(0.0)); }
+fn surf_store(pix: u32, s: Surface, thr: vec3<f32>, chain: u32) {
+    let at = surf_at(pix);
+    first_vec_store(at, vec4<f32>(s.p, dir_pack(s.n)));
+    first_vec_store(at + 1u, vec4<f32>(s.base, dir_pack(s.ng)));
+    // (The list's first entry is a multiple of LT_LIST, its length under it: one number, as `finish`'s record has it.)
+    first_vec_store(at + 2u, vec4<f32>(thr, f32(lt_list + lt_list_n)));
+    let fl = SURF_LIT | select(0u, SURF_FRONT, s.front) | select(0u, SURF_ANIM, s.anim) | select(0u, SURF_CHAIN, chain > 0u) | select(0u, SURF_ODD, (chain & 1u) == 1u);
+    first_vec_store(at + 3u, vec4<f32>(pair_pack(s.roughness, s.metallic, 8u), pair_pack(s.specular, s.transmission, 12u), pair_pack(s.coat_rough, s.coat, 8u),
+                                         f32(fl) * 65536.0 + round(saturate((s.ior - 1.0) * 0.25) * 65535.0)));
+}
+fn surf_load(pix: u32) -> Lit {
+    let at = surf_at(pix);
+    let d = first_vec_load(at + 3u);
+    let fl = u32(d.w / 65536.0);
+    var s: Surface;
+    if ((fl & SURF_LIT) == 0u) { return Lit(s, vec3<f32>(0.0), 0u, 0u, false, false, false); }
+    let a = first_vec_load(at);
+    let b = first_vec_load(at + 1u);
+    let c = first_vec_load(at + 2u);
+    let rm = pair_unpack(d.x, 8u);
+    let st = pair_unpack(d.y, 12u);
+    let cc = pair_unpack(d.z, 8u);
+    s.p = a.xyz;
+    s.n = dir_unpack(a.w);
+    s.base = b.xyz;
+    s.ng = dir_unpack(b.w);
+    s.roughness = rm.x;
+    s.metallic = rm.y;
+    s.specular = st.x;
+    s.transmission = st.y;
+    s.coat_rough = cc.x;
+    s.coat = cc.y;
+    s.ior = 1.0 + 4.0 * (d.w - f32(fl) * 65536.0) / 65535.0;
+    s.emissive = vec3<f32>(0.0);
+    s.front = (fl & SURF_FRONT) != 0u;
+    s.card = false;
+    s.anim = (fl & SURF_ANIM) != 0u;
+    let list = u32(c.w);
+    return Lit(s, c.xyz, list & ~(LT_LIST - 1u), list & (LT_LIST - 1u), (fl & SURF_CHAIN) != 0u, (fl & SURF_ODD) != 0u, true);
 }
 
 // The loop guard (gpu.rs `loop_guard_of`; docs/RUNTIME.md "The engine in a browser"): every loop of the kernel, the
@@ -3624,6 +3874,44 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>) {
     accum[pix] = px;
 }
 
+// Live, after each sample's paths: the lights a camera hit resamples (the emitters, the local lights past those
+// summed exactly; `DL_SAMPLED`), at the surface `main` left (`surf_store`), added to the pixel's signals as `main`'s
+// epilogue splits them. The sample's own numbers at the camera hit: what `main` drew there. Both layouts.
+@compute @workgroup_size(8, 8, 1)
+fn direct(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = P.size.x;
+    let h = P.size.y;
+    if (gid.x >= w || gid.y >= h || !surf_room()) { return; }
+    let pix = gid.y * w + gid.x;
+    let at = surf_load(pix);
+    if (!at.lit) { return; }
+    rng_start(gid.xy, P.size.z, P.size.w, 0u);
+    cur_depth = 0u;
+    mirror_path = false;
+    rays_off = LIVE && P.jitter.z > 0.5;
+    lt_list = at.list;
+    lt_list_n = at.list_n;
+    if (has(F_LISTS)) { lt_fb = LT_NONE; }
+    // The way to the viewer, as `main` had it: against the pixel's camera ray, turned back through a mirror chain.
+    var v = -camera_ray(gid.xy, vec4<f32>(0.0)).d;
+    if (at.chain) {
+        let x = first_vec_load(chain_at(pix) + 3u).xyz;
+        let y = first_vec_load(chain_at(pix) + 4u).xyz;
+        v = transpose(mat3x3<f32>(x, y, cross(x, y) * select(1.0, -1.0, at.odd))) * v;
+    }
+    dl_part = DL_SAMPLED;
+    let c = at.thr * direct_light(at.s, lobes(at.s, max(dot(at.s.n, v), 1e-4)), v);
+    let cs = at.thr * dl_spec;
+    // The light tiles' report, beside the deterministic light `main` wrote there.
+    if (has(F_LISTS) && P.misc.w < 0.5 && direct_len() >= w * h) { direct_store(pix, vec4<f32>(direct_load(pix).rgb, f32(lt_fb))); }
+    // (The two signals alone are read and written, not the pixel's whole record, and neither where no light was found.)
+    if (non_finite(c) || non_finite(cs) || all(c == vec3<f32>(0.0))) { return; }
+    let diffuse = accum[pix].color;
+    accum[pix].color = vec4<f32>(diffuse.rgb + max(c - cs, vec3<f32>(0.0)), diffuse.w);
+    let specular = accum[pix].spec;
+    accum[pix].spec = vec4<f32>(specular.rgb + cs, specular.w);
+}
+
 // Deterministic reconstruction guides at smooth reflectors. Using the random BSDF sample makes
 // glass alternate between two different materials and leaves a hole wherever a diffuse lobe was drawn.
 struct GuideHit { albedo: vec3<f32>, normal: vec3<f32>, rough: f32, distance: f32 };
@@ -3670,7 +3958,8 @@ fn guide_hit(origin: vec3<f32>, dir: vec3<f32>, footprint: f32, through_glass: b
     // Rough surfaces have no single reflected point. A stochastic second-bounce hit would move
     // their guide even when both the object and camera stand still.
     accum[q].spec.w = 0.0;
-    if (px.color.w > 0.0 && rough < MIRROR_ROUGHNESS && P.jitter.z == 0.0 &&
+    // (Not behind a mirror chain: there the pixel's guides are already the surface shown.)
+    if (px.color.w > 0.0 && rough < MIRROR_ROUGHNESS && P.jitter.z == 0.0 && (!has(F_MIRROR) || first_load(q).chain == 0u) &&
         (any(specular.rgb > vec3<f32>(0.005)) || diffuse.w > 0.0)) {
         cur_depth = 1u;
         mirror_path = true;
@@ -3723,7 +4012,7 @@ fn media_train(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ndc = vec2<f32>((f32(px) + r4.z) / f32(w) * 2.0 - 1.0, 1.0 - (f32(py) + r4.w) / f32(h) * 2.0);
     let d = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (ndc.x * P.cam_pos.w * P.cam_fwd.w) + P.cam_up.xyz * (ndc.y * P.cam_pos.w));
     let o = P.cam_pos.xyz;
-    let fd = accum[py * w + px].color.w;
+    let fd = first_depth(py * w + px);
     let tmax = select(1.0e30, fd, fd > 0.0);
     // Homogeneous media (water) lie behind the glass the camera sees them through: their points are taken along the
     // straight ray up to the first opaque surface (stopped at the glass, the voxels learned the water's top layer
@@ -3780,7 +4069,7 @@ fn media_composite(@builtin(global_invocation_id) gid: vec3<u32>) {
     var px = accum[pix];
     let ndc = vec2<f32>((f32(gid.x) + P.jitter.x) / f32(w) * 2.0 - 1.0, 1.0 - (f32(gid.y) + P.jitter.y) / f32(h) * 2.0);
     let d = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (ndc.x * P.cam_pos.w * P.cam_fwd.w) + P.cam_up.xyz * (ndc.y * P.cam_pos.w));
-    let ft = px.color.w;
+    let ft = first_depth(pix);
     let mm = media_march(P.cam_pos.xyz, d, select(1.0e30, ft, ft > 0.0), true, rng_dim(D_MEDIA));
     if (mm.tr >= 1.0 && all(mm.light == vec3<f32>(0.0))) { return; }
     let samples = P.misc.w + 1.0; // this dispatch runs with the frame's last sample's parameters
@@ -3825,20 +4114,63 @@ fn cache_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // ------------------------------------------------------------------------------------------------
 
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+// What a live frame's first pass follows: a surface with a mirror's lobe alone (no diffuse lobe, no glass, no coat).
+fn mirror_alone(s: Surface) -> bool {
+    return s.roughness < DELTA_ROUGHNESS && s.metallic >= 1.0 && s.transmission <= 0.0 && s.coat <= 0.0 && !s.card;
+}
+// Whether a material's own numbers leave that possible (gpu.rs `mirror_possible`, which makes F_MIRROR of it): read
+// before its textures and its function are, which the surfaces of other materials so never are for this. A material
+// that is a mirror by its texture or its function alone is not followed.
+fn mirror_possible(m: Material) -> bool {
+    return m.params.y < DELTA_ROUGHNESS && m.params.x >= 1.0 && m.layer.x <= 0.0;
+}
+
+// The camera hit's motion: from the hit point `p` to where that surface point was the previous frame (w = 1), zeros
+// where it stands still.
+fn first_motion(hit: Hit, p: vec3<f32>) -> vec4<f32> {
+    var mv = vec4<f32>(0.0);
+    // A deforming mesh keeps its previous vertices in model space, where its instance's record says.
+    var deforms = false;
+    if (LIVE && P.motion.x > 0.5 && !is_proc(hit) && has(F_INST)) {
+        deforms = has(F_DEFORM) && (bitcast<u32>(instance_at(hit.inst).n1.w) & INST_DEFORMS) != 0u;
+    }
+    if (LIVE && P.motion.x > 0.5 && is_proc(hit)) {
+        // Procedural geometry: its object-space hit point through the previous frame's rows.
+        let r = instance_at(hit.inst);
+        if (any(r.p0 != r.m0) || any(r.p1 != r.m1) || any(r.p2 != r.m2)) {
+            let lp = vec4<f32>(proc_point(r, p), 1.0);
+            mv = vec4<f32>(vec3<f32>(dot(r.p0, lp), dot(r.p1, lp), dot(r.p2, lp)) - p, 1.0);
+        }
+    } else if (LIVE && P.motion.x > 0.5 && has(F_INST)) {
+        // A movable instance: its model-space hit point (the previous pose's for a deforming mesh) through the
+        // previous frame's transform (p rows; the same as m when it did not move).
+        let r = instance_at(hit.inst);
+        if (deforms || any(r.p0 != r.m0) || any(r.p1 != r.m1) || any(r.p2 != r.m2)) {
+            let ix = tri_indices(hit.tri);
+            let now = (ix + vec3<u32>(r.info.z)) * VERTEX_VEC4;
+            var q0 = vertices[now.x].xyz;
+            var q1 = vertices[now.y].xyz;
+            var q2 = vertices[now.z].xyz;
+            // (A deforming mesh's previous positions are where its record says, n2.w, its vertices as the
+            // mesh has them. F_DEFORM: a scene with such a mesh.)
+            if (has(F_DEFORM) && deforms) {
+                let before = (ix + vec3<u32>(bitcast<u32>(r.n2.w))) * VERTEX_VEC4;
+                q0 = prev_verts[before.x].xyz;
+                q1 = prev_verts[before.y].xyz;
+                q2 = prev_verts[before.z].xyz;
+            }
+            let lp = vec4<f32>(q0 + (q1 - q0) * hit.u + (q2 - q0) * hit.v, 1.0);
+            mv = vec4<f32>(vec3<f32>(dot(r.p0, lp), dot(r.p1, lp), dot(r.p2, lp)) - p, 1.0);
+        }
+    }
+    return mv;
+}
+
+// A pixel's camera ray. `cam`: its random numbers (the jitter offline, the lens).
+struct CamRay { o: vec3<f32>, d: vec3<f32> };
+fn camera_ray(gid: vec2<u32>, cam: vec4<f32>) -> CamRay {
     let w = P.size.x;
     let h = P.size.y;
-    if (gid.x >= w || gid.y >= h) { return; }
-    let pix = gid.y * w + gid.x;
-    // Every pixel's deterministic direct light is written each frame (0 unless the camera hits a surface): a pixel that
-    // turned to sky must not keep what a surface left there.
-    if (LIVE && P.misc.w < 0.5 && direct_len() >= w * h) { direct_store(pix, vec4<f32>(0.0, 0.0, 0.0, select(0.0, f32(LT_NONE), has(F_LISTS)))); }
-    if (has(F_LISTS)) { lt_fb = LT_NONE; }
-    rng_start(gid.xy, P.size.z, P.size.w, 0u);
-    cur_depth = 0u;
-    let cam = rng4(rng_dim(D_CAMERA));
-
     // Live: one sub-pixel jitter a frame for the whole image (live/frame.rs: Halton 2, 3), which the temporal upscaler
     // resolves (live.wgsl `upscale`). Offline, every sample draws its own.
     var jx = cam.x;
@@ -3857,6 +4189,107 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         o += P.cam_right.xyz * (r * cos(phi)) + P.cam_up.xyz * (r * sin(phi));
         d = normalize(focus - o);
     }
+    return CamRay(o, d);
+}
+
+// A live frame's first pass: every pixel's camera ray, which is the frame's (one jitter, no lens: its samples share
+// it). It leaves the hit for `main`'s paths (`first_hits`) and the hit's motion vector, which needs no material: what
+// runs between the two passes has this frame's depth (the hit's t) and motion.
+@compute @workgroup_size(8, 8, 1)
+fn first_hit(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = P.size.x;
+    let h = P.size.y;
+    if (gid.x >= w || gid.y >= h || first_len() < 2u * w * h) { return; }
+    rng_start(gid.xy, P.size.z, P.size.w, 0u);
+    cur_depth = 0u;
+    mirror_path = false;
+    let pix = gid.y * w + gid.x;
+    let cr = camera_ray(gid.xy, rng4(rng_dim(D_CAMERA)));
+    let hit = trace(cr.o, cr.d, INF, TRACE_CLOSEST);
+    // Through mirrors to the surface the pixel shows, which `main` starts its path from (`Chain`). The material is
+    // read only where its record says it can be a mirror. Not with ray tracing off; not procedural geometry.
+    var seen = hit;
+    var so = cr.o;
+    var sd = cr.d;
+    var chain = 0u;
+    var way = 0.0;
+    var weight = vec3<f32>(1.0);
+    var light = vec3<f32>(0.0);
+    var cone_w = 0.0;
+    var cone_a = 2.0 * P.cam_pos.w / lod_height();
+    var xf = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
+    let longest = select(min(MIRROR_CHAIN, max(P.counts.z, 1u) - 1u), 0u, !has(F_MIRROR) || P.jitter.z > 0.5 || first_len() < (2u + CHAIN_VECS) * w * h);
+    for (var b = 0u; b < longest; b++) {
+        if (seen.tri == 0xffffffffu || is_proc(seen) || !has(F_INST) || seen.inst == NO_INST) { break; }
+        if (!mirror_possible(material_at(row_word(instance_at(seen.inst).info.w, seen.part, 0u) & ROW_MATERIAL))) { break; }
+        let width = cone_w + cone_a * seen.t;
+        let s = surface(so, sd, seen, width);
+        if (!mirror_alone(s)) { break; }
+        // The segment that ends at this mirror (the camera's own first): its fog and haze as `main` has a segment's,
+        // less the camera segment's sampled scattering; water between mirrors.
+        if (has(F_FOG) && P.fog.x > 0.0) {
+            // (The fog's start distance and its volumetric range are the camera's: along a chain, what is left of
+            // them after the way so far.)
+            let t0 = max(P.fog.w - way, 0.0);
+            var od = fog_depth(so, sd, t0, seen.t);
+            if (has(F_VOLUME) && P.vol.x > 0.0) {
+                let tv = select(seen.t, min(seen.t, max(P.vol2.w - way, 0.0)), P.vol2.w > 0.0);
+                od += fog_depth(so, sd, t0, max(tv, t0)) * (P.vol.z - 1.0);
+            }
+            let tr = max(exp(-od), 1.0 - P.fog_color.w);
+            light += weight * (1.0 - tr) * P.fog_color.rgb;
+            weight *= tr;
+        }
+        if (has(F_AERIAL)) {
+            let ta = aerial_tr(so, sd, seen.t);
+            light += weight * (1.0 - ta) * aerial_light(sd);
+            weight *= ta;
+        }
+        if (has(F_HMEDIA) && chain > 0u) { weight *= media_homogeneous(so, sd, seen.t, false, 0u).tr; }
+        way += seen.t;
+        chain += 1u;
+        cone_w = width;
+        cone_a += 2.0 * s.roughness * s.roughness;
+        // The mirror: its own light, then its Fresnel reflectance (a metal's: its colour at F0); I - 2 n n^T.
+        light += weight * s.emissive;
+        weight *= f_schlick(s.base, vec3<f32>(1.0), max(dot(s.n, -sd), 1e-4));
+        xf = xf * mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0) - 2.0 * s.n * s.n.x, vec3<f32>(0.0, 1.0, 0.0) - 2.0 * s.n * s.n.y, vec3<f32>(0.0, 0.0, 1.0) - 2.0 * s.n * s.n.z);
+        let l = reflect(sd, s.n);
+        so = offset_origin(s.p, select(s.ng, -s.ng, dot(l, s.ng) < 0.0));
+        sd = l;
+        seen = trace(so, sd, INF, TRACE_CLOSEST);
+    }
+    first_store(pix, hit, chain);
+    // The motion of the surface shown, as the pixel sees it: through the chain.
+    var mv = vec4<f32>(0.0);
+    // (The hit point as `surface` has it.)
+    if (seen.tri != 0xffffffffu) { mv = first_motion(seen, so + sd * seen.t); }
+    if (chain > 0u) {
+        mv = vec4<f32>(xf * mv.xyz, mv.w);
+        chain_store(pix, Chain(seen, so, way, xf, weight, light));
+    }
+    if (motion_len() >= w * h) { motion_store(pix, select(vec4<f32>(0.0), mv, !non_finite(mv.xyz))); }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = P.size.x;
+    let h = P.size.y;
+    if (gid.x >= w || gid.y >= h) { return; }
+    let pix = gid.y * w + gid.x;
+    // Every pixel's deterministic direct light is written each frame (0 unless the camera hits a surface): a pixel that
+    // turned to sky must not keep what a surface left there.
+    if (LIVE && P.misc.w < 0.5 && direct_len() >= w * h) { direct_store(pix, vec4<f32>(0.0, 0.0, 0.0, select(0.0, f32(LT_NONE), has(F_LISTS)))); }
+    if (has(F_LISTS)) { lt_fb = LT_NONE; }
+    // A live frame's camera hit has the lights it resamples in a pass of their own (`direct`), which lights the
+    // surface left for it below (`surf_store`): none, unless the path reaches the hit's lighting.
+    let apart = surf_room();
+    if (apart && P.misc.w < 0.5) { surf_none(pix); }
+    rng_start(gid.xy, P.size.z, P.size.w, 0u);
+    cur_depth = 0u;
+    let cr = camera_ray(gid.xy, rng4(rng_dim(D_CAMERA)));
+    var d = cr.d;
+    var o = cr.o;
 
     var radiance = vec3<f32>(0.0);
     var first_t = 0.0;
@@ -3887,7 +4320,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // The camera hit is transmissive (glass, water): its reflections stay in the specular signal too (the resolve's
     // neighbours there mostly went through, so it had no rays to rebuild them from: live glass lost its reflection).
     var glass0 = false;
-    var mv = vec4<f32>(0.0);
     dl_det = vec3<f32>(0.0);
     dl_det_spec = vec3<f32>(0.0);
     var specular_bounce = true;
@@ -3909,21 +4341,50 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var cone_a = 2.0 * P.cam_pos.w / lod_height();
 
     mirror_path = false;
-    for (var depth = 0u; depth <= P.counts.z; depth++) {
+    // A live frame's mirror chain (`first_hit` followed it, `Chain`): `chain`, its mirrors, each taking one of the
+    // path's bounces; `way`, the distance to its last one.
+    var chain = 0u;
+    var way = 0.0;
+    var last = P.counts.z;
+    for (var depth = 0u; depth <= last; depth++) {
         cur_depth = depth;
-        var hit = trace(o, d, INF, TRACE_CLOSEST);
+        var hit = Hit(INF, 0xffffffffu, 0.0, 0.0, NO_INST, 0u);
+        if (LIVE && depth == 0u) {
+            // A live frame's camera hit is its first pass's (`first_hit`). Where a mirror chain follows it, the path
+            // starts at the surface the chain shows, with what the chain left of the light and added to it: that
+            // surface has what a camera hit has below (the guides, the light seen directly, the signals' split).
+            let f = first_load(pix);
+            hit = f.hit;
+            if (has(F_MIRROR) && f.chain > 0u) {
+                let c = chain_load(pix, f.chain);
+                chain = f.chain;
+                way = c.way;
+                last -= chain;
+                radiance += c.light;
+                e0 += c.light;
+                thr *= c.weight;
+                cone_w = cone_a * way;
+                o = c.o;
+                d = transpose(c.xf) * d;
+                hit = c.seen;
+            }
+        } else {
+            hit = trace(o, d, INF, TRACE_CLOSEST);
+        }
         // Ray tracing off: the camera ray above was the last one traced for this pixel.
         if (depth == 0u) { rays_off = LIVE && P.jitter.z > 0.5; }
         if (has(F_FOG) && P.fog.x > 0.0) {
             // Height fog on every segment (attenuation + ambient inscattering); lit volumetric scattering on camera rays.
-            let t0 = select(0.0, P.fog.w, depth == 0u);
+            // (The fog's start distance and its volumetric range are the camera's: behind a mirror chain, what is
+            // left of them after the way to its last mirror.)
+            let t0 = select(0.0, max(P.fog.w - way, 0.0), depth == 0u);
             let t1 = select(hit.t, 2.0e4, hit.tri == 0xffffffffu);
             // Inside the volumetric range (camera rays) the medium is denser by the extinction scale (UE).
             var od = fog_depth(o, d, t0, t1);
             var tv = t1;
             var trv = 1.0;
             if (has(F_VOLUME) && depth == 0u && P.vol.x > 0.0) {
-                tv = select(t1, min(t1, P.vol2.w), P.vol2.w > 0.0);
+                tv = select(t1, min(t1, max(P.vol2.w - way, 0.0)), P.vol2.w > 0.0);
                 let odv = fog_depth(o, d, t0, max(tv, t0));
                 od += odv * (P.vol.z - 1.0);
                 trv = exp(-odv * P.vol.z);
@@ -3939,7 +4400,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (fl > fmax) { fs *= fmax / fl; }
                 radiance += thr * fs;
             }
-            radiance += thr * (1.0 - tr) * P.fog_color.rgb;
+            let ambient = thr * (1.0 - tr) * P.fog_color.rgb;
+            radiance += ambient;
+            // Live: the camera ray's fog light is light the camera sees directly, not the surface's (as its haze
+            // below): it joins the emission signal, unfiltered, and is not divided by the surface's albedo.
+            if (depth == 0u) { e0 += ambient; }
             thr *= tr;
         }
         if (has(F_AERIAL) && hit.tri != 0xffffffffu) {
@@ -3953,7 +4418,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         // Live media are composited after the trace (media_composite); past the camera ray, homogeneous ones (water)
         // attenuate and light the path here. Offline paths track every medium.
-        if (LIVE && has(F_HMEDIA) && depth > 0u) {
+        // (The segment a mirror chain's last mirror shows is one of those.)
+        if (LIVE && has(F_HMEDIA) && (depth > 0u || (has(F_MIRROR) && chain > 0u))) {
             let mh = media_homogeneous(o, d, select(hit.t, 1.0e30, hit.tri == 0xffffffffu), true, rng_sub(rng_dim(D_MEDIA), 1u));
             radiance += thr * mh.light;
             thr *= mh.tr;
@@ -3976,7 +4442,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (lum > clamp_v) { c *= clamp_v / lum; }
                 }
                 radiance += c;
-                if (depth == P.counts.z) { break; }
+                if (depth == last) { break; }
                 let nd = sample_hg(d, tk.g);
                 last_pdf = hg_phase(tk.g, dot(nd, d));
                 specular_bounce = false;
@@ -4012,43 +4478,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let width = cone_w + cone_a * hit.t;
         let s = surface(o, d, hit, width);
         if (depth == 0u) {
-            first_t = hit.t;
-            let ti = hit.tri;
-            // A deforming mesh keeps its previous vertices in model space, where its instance's record says.
-            var deforms = false;
-            if (LIVE && P.motion.x > 0.5 && !is_proc(hit) && has(F_INST)) {
-                deforms = has(F_DEFORM) && (bitcast<u32>(instance_at(hit.inst).n1.w) & INST_DEFORMS) != 0u;
+            // (Behind mirrors: where the pixel sees it, the whole way along the camera ray, its normal turned.)
+            first_t = way + hit.t;
+            if (has(F_LISTS)) {
+                // (Where the hit was the previous frame: the first pass's motion vector.)
+                var before = s.p;
+                if (has(F_MIRROR) && chain > 0u) { before = cr.o + cr.d * first_t; }
+                if (LIVE && motion_len() >= w * h) { before += motion_load(pix).xyz; }
+                lt_list_start(before);
             }
-            if (LIVE && P.motion.x > 0.5 && is_proc(hit)) {
-                // Procedural geometry: its object-space hit point through the previous frame's rows.
-                let r = instance_at(hit.inst);
-                if (any(r.p0 != r.m0) || any(r.p1 != r.m1) || any(r.p2 != r.m2)) {
-                    let lp = vec4<f32>(proc_point(r, s.p), 1.0);
-                    mv = vec4<f32>(vec3<f32>(dot(r.p0, lp), dot(r.p1, lp), dot(r.p2, lp)) - s.p, 1.0);
-                }
-            } else if (LIVE && P.motion.x > 0.5 && has(F_INST)) {
-                // A movable instance: its model-space hit point (the previous pose's for a deforming mesh) through the
-                // previous frame's transform (p rows; the same as m when it did not move).
-                let r = instance_at(hit.inst);
-                if (deforms || any(r.p0 != r.m0) || any(r.p1 != r.m1) || any(r.p2 != r.m2)) {
-                    let ix = tri_indices(ti);
-                    let now = (ix + vec3<u32>(r.info.z)) * VERTEX_VEC4;
-                    var q0 = vertices[now.x].xyz;
-                    var q1 = vertices[now.y].xyz;
-                    var q2 = vertices[now.z].xyz;
-                    // (A deforming mesh's previous positions are where its record says, n2.w, its vertices as the
-                    // mesh has them. F_DEFORM: a scene with such a mesh.)
-                    if (has(F_DEFORM) && deforms) {
-                        let before = (ix + vec3<u32>(bitcast<u32>(r.n2.w))) * VERTEX_VEC4;
-                        q0 = prev_verts[before.x].xyz;
-                        q1 = prev_verts[before.y].xyz;
-                        q2 = prev_verts[before.z].xyz;
-                    }
-                    let lp = vec4<f32>(q0 + (q1 - q0) * hit.u + (q2 - q0) * hit.v, 1.0);
-                    mv = vec4<f32>(vec3<f32>(dot(r.p0, lp), dot(r.p1, lp), dot(r.p2, lp)) - s.p, 1.0);
-                }
-            }
-            if (has(F_LISTS)) { lt_list_start(s.p + mv.xyz); }
             albedo = select(s.base, s.emissive / max(max(s.emissive.r, max(s.emissive.g, s.emissive.b)), 1e-6), s.card);
             normal = s.n;
             anim = s.anim;
@@ -4071,10 +4509,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             radiance += c;
         }
         if (s.card) { break; }
-        @if(!last_direct && !last_sun) if (depth == P.counts.z) { break; }
-        @if(last_sun && !last_direct) if (depth == P.counts.z) {
+        @if(!last_direct && !last_sun) if (depth == last) { break; }
+        @if(last_sun && !last_direct) if (depth == last) {
             // gpu.rs `KernelSwitches::last_sun`: the last vertex's light from the directional lights alone.
-            if (depth > 0u) {
+            // (Or what a mirror chain shows, the chain having taken the path's bounces.)
+            if (depth > 0u || chain > 0u) {
                 var dz = thr * sun_light(s, lobes(s, max(dot(s.n, -d), 1e-4)), -d);
                 let lum = luminance(dz);
                 if (lum > clamp_v && !straight) { dz *= clamp_v / lum; }
@@ -4082,9 +4521,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             break;
         }
-        @if(last_direct) if (depth == P.counts.z) {
+        @if(last_direct) if (depth == last) {
             // gpu.rs `KernelSwitches::last_direct`: the last vertex's direct light.
-            if (depth > 0u) {
+            // (Or what a mirror chain shows, the chain having taken the path's bounces.)
+            if (depth > 0u || chain > 0u) {
                 var dz = thr * direct_light(s, lobes(s, max(dot(s.n, -d), 1e-4)), -d);
                 let lum = luminance(dz);
                 if (lum > clamp_v && !straight) { dz *= clamp_v / lum; }
@@ -4129,7 +4569,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let v = -d;
         let nov = max(dot(s.n, v), 1e-4);
         let lb = lobes(s, nov);
+        if (apart && depth == 0u) {
+            dl_part = DL_REST;
+            if (P.misc.w < 0.5) { surf_store(pix, s, thr, chain); }
+        }
         var dl = thr * direct_light(s, lb, v);
+        dl_part = DL_ALL;
         if (depth > 0u && !straight) {
             let lum = luminance(dl);
             if (lum > clamp_v) { dl *= clamp_v / lum; }
@@ -4209,6 +4654,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         d = l;
     }
 
+    if (has(F_MIRROR) && chain > 0u) {
+        // Behind a mirror chain, what the surface shown left for the passes after is as the pixel sees it: its
+        // normal and its specular ray turned by the chain, its albedo under the chain's weight. (Read again here:
+        // nothing of the chain is kept through the loop but its length and its way.)
+        let c = chain_load(pix, chain);
+        albedo *= c.weight;
+        normal = c.xf * normal;
+        refl_l = c.xf * refl_l;
+        if (P.motion.y > 0.5) {
+            guide_diffuse *= c.weight;
+            refl_e *= c.weight;
+        }
+    }
     // Integer tests: Metal's fast-math folds `x != x` away, so float NaN checks are unreliable.
     if (non_finite(radiance)) { radiance = vec3<f32>(0.0); }
     if (non_finite(albedo)) { albedo = vec3<f32>(0.0); }
@@ -4228,9 +4686,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (non_finite(dropped)) { dropped = vec3<f32>(0.0); }
         spec = clamp(spec, vec3<f32>(0.0), max(radiance - e0, vec3<f32>(0.0)));
         let diff = max(radiance - e0 - spec - dropped, vec3<f32>(0.0));
-        if (P.misc.w < 0.5 && motion_len() >= w * h) {
-            motion_store(pix, select(vec4<f32>(0.0), mv, !non_finite(mv.xyz)));
-        }
         if (P.motion.y > 0.5 && P.misc.w < 0.5 && resolve_bound()) {
             // The reconstruction consumes the noisy path itself. Its material guides reuse the idle ray slots.
             refl_store(pix * 2u, vec4<f32>(guide_diffuse, guide_glass.x));

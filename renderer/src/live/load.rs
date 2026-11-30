@@ -1,5 +1,5 @@
 //! A scene loaded for the live view (`load_scene`, `LoadedScene`), and the worker threads its loading and its
-//! dynamic sky and emitters use (`DynamicSky`, `EmitterWorker`).
+//! dynamic sky use (`DynamicSky`).
 
 use super::*;
 
@@ -7,7 +7,7 @@ pub(super) struct LoadedScene {
     /// Load phases (parse, bvh, sky, accel build, upload) in ms.
     pub(super) timings: Vec<(String, f64)>,
     /// The meshes' triangles (model space) and their placements, kept on the CPU for picking and selection outlines.
-    /// (A mesh the GPU skins has its build's pose here, but for its triangles that emit, which a new pose places:
+    /// (A mesh the GPU skins has its build's pose here, but for its triangles that which a new pose places:
     /// `repose_skinned`. `LiveCore::mesh_tris` has the mesh as it is now.)
     pub(super) pool_tris: Vec<[glam::Vec3A; 3]>,
     /// The vertices that move, the first and how many (`indexed::Indexed::dynamic`); by skin source, the model's
@@ -59,11 +59,17 @@ pub(super) struct LoadedScene {
     pub(super) volume_fns: Vec<(String, String, String)>,
     /// Where in-place geometry edits write next (`edit_geometry`); a rebuild starts it afresh.
     pub(super) edit: EditState,
-    /// Power edits' emitter rebuilds on a worker (`EmitterWorker`), for scenes with many emitters.
-    pub(super) emit: Option<EmitterWorker>,
     /// The light list's path codes as the GPU has them (`GpuEmitterTri::code`, by emitter): the upload's, then what
     /// `write_emitters` wrote, which writes only those that changed since.
     pub(super) codes_sent: Vec<u32>,
+}
+
+/// A planet's viewer altitude, when the sky has one (`desc::Sky::Atmosphere::altitude`).
+pub(super) fn sky_altitude(sky: &scene::SkyData) -> Option<f32> {
+    match sky {
+        scene::SkyData::Atmosphere { altitude, .. } => *altitude,
+        _ => None,
+    }
 }
 
 /// Cores the sky's worker thread bakes with: the rest stay with the frame (scripts, uploads, the GPU's driver).
@@ -76,19 +82,26 @@ pub(super) const SKY_THREADS: usize = 3;
 /// trails the sun by one bake (~10–40 ms at `sky::DYNAMIC_SKY`). Lockstep runs wait for it, so they repeat.
 pub(super) struct DynamicSky {
     pub(super) atm: Arc<crate::sky::Atmosphere>,
-    /// (sun direction, sun illuminance above the atmosphere, cloud cover)
-    pub(super) ask: mpsc::Sender<(glam::Vec3, glam::Vec3, f32)>,
-    pub(super) done: mpsc::Receiver<(gpu::EnvMap, Vec<f32>, f32)>,
+    pub(super) ask: mpsc::Sender<SkyAsk>,
+    pub(super) done: mpsc::Receiver<SkyBaked>,
 }
 
+/// A bake asked of the worker: the sun's direction, its illuminance above the atmosphere, the cloud cover, the
+/// viewer's altitude (m: a planet's, `SkyAtmosphere.altitude`, or the camera's when the sky was built).
+pub(super) type SkyAsk = (glam::Vec3, glam::Vec3, f32, f32);
+
+/// What the worker baked: the environment map, its CDF, its brightest texel, the limb's row (`sky::SkyBake::horizon_v`).
+pub(super) type SkyBaked = (gpu::EnvMap, Vec<f32>, f32, f32);
+
 impl DynamicSky {
-    pub(super) fn new(world: &World, (w, h): (u32, u32), altitude: f32) -> Option<DynamicSky> {
-        let crate::desc::Sky::Atmosphere { rayleigh_scale, mie_scale, mie_anisotropy, ground_albedo, glow, horizon_glow, sun: Some(_), .. } = &world.environment.sky else {
+    pub(super) fn new(world: &World, (w, h): (u32, u32)) -> Option<DynamicSky> {
+        let crate::desc::Sky::Atmosphere { rayleigh_scale, mie_scale, mie_anisotropy, ground_albedo, glow, horizon_glow, sun: Some(_), altitude, .. } = &world.environment.sky else {
             return None;
         };
+        let horizon = if altitude.is_some() { crate::sky::Horizon::Planet } else { crate::sky::Horizon::Level };
         let atm = Arc::new(crate::sky::Atmosphere::earth(*rayleigh_scale, *mie_scale, *mie_anisotropy, glam::Vec3::from(*ground_albedo)));
         let glow = crate::sky::glow_of(glow, horizon_glow);
-        let (ask, asked) = mpsc::channel::<(glam::Vec3, glam::Vec3, f32)>();
+        let (ask, asked) = mpsc::channel::<SkyAsk>();
         let (tx, done) = mpsc::channel();
         let a = atm.clone();
         std::thread::Builder::new()
@@ -99,12 +112,12 @@ impl DynamicSky {
                     Some(p) => p.install(|| crate::sky::SkyTables::new(&a)),
                     None => crate::sky::SkyTables::new(&a),
                 };
-                let bake = |sun: (glam::Vec3, glam::Vec3, f32)| {
-                    let b = crate::sky::bake_atmosphere_tables(&a, &tables, sun.0, sun.1, altitude, w, h, glow, sun.2);
+                let bake = |sun: SkyAsk| {
+                    let b = crate::sky::bake_atmosphere_tables(&a, &tables, sun.0, sun.1, sun.3, w, h, glow, sun.2, horizon);
                     let env = gpu::EnvMap { width: b.width, height: b.height, texels: b.texels.into() };
                     let cdf = crate::build_env_cdf(&env);
                     let max = env.texels.iter().map(|t| 0.2126 * t[0] + 0.7152 * t[1] + 0.0722 * t[2]).fold(0.0f32, f32::max);
-                    (env, cdf, max)
+                    (env, cdf, max, b.horizon_v)
                 };
                 // The newest sun only: bakes asked for while one ran are stale.
                 while let Ok(mut sun) = asked.recv() {
@@ -125,99 +138,6 @@ impl DynamicSky {
     }
 }
 
-/// Scenes with at least this many emitters rebuild their emitter CDF for power edits on a worker (`EmitterWorker`).
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(super) const ASYNC_EMITTERS: usize = 100_000;
-
-/// Power edits in a scene with many emitters (a city's lamps and windows switching with the clock): the emitter CDF and
-/// the light tree's node powers are rebuilt on a worker thread (~13 ms over 1.4 M emitters, which held up the frame in
-/// `write_emitters`), and the edits land with them, in a later frame (`take_emitters`): the objects' powers, the CDF
-/// and the tree's powers together, so sampling and shading switch at once. The worker writes the CDF and the tree's
-/// nodes into a mapped staging buffer; the frame only copies it on the GPU (a 22 MB `write_buffer` cost it ~5 ms).
-/// Lockstep frames wait for it, so they repeat. Scenes whose emitters change in place (added in place: the tree's slot;
-/// moving emitters, whose nodes the frame refits) keep `write_emitters`; so does any other emitter edit (materials),
-/// which first lands the edits held back.
-pub(super) struct EmitterWorker {
-    pub(super) ask: mpsc::Sender<EmitterJob>,
-    pub(super) done: mpsc::Receiver<EmitterBuilt>,
-    /// The emitters it was made for: a list that grew (added in place) makes another.
-    pub(super) count: usize,
-    /// The edits of the job it is on (they land with its result).
-    pub(super) flight: Option<Vec<(usize, f32, f32)>>,
-}
-
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(super) struct EmitterJob {
-    pub(super) materials: Vec<scene::GpuMaterial>,
-    pub(super) objects: Vec<[f32; 4]>,
-    pub(super) lod: [f32; 4],
-    pub(super) cull: crate::EmitterCull,
-}
-
-pub(super) struct EmitterBuilt {
-    /// The CDF then the tree's nodes, as the emitters buffer holds them (`put_emitters`), and their bytes.
-    pub(super) staging: wgpu::Buffer,
-    pub(super) bytes: u64,
-    /// The CDF's entries (its guide table included).
-    pub(super) entries: usize,
-    pub(super) total: f32,
-    pub(super) power: f32,
-    /// The light tree's node powers (`nodes[i][2]`), for the frame's copy of the tree.
-    pub(super) node_powers: Vec<f32>,
-}
-
-impl EmitterWorker {
-    /// wasm32: none, and power edits rebuild in the frame as before (the browser's WebGPU device and buffers stay on
-    /// the thread that made them).
-    #[cfg(target_arch = "wasm32")]
-    pub(super) fn new(_e: &tables::Tables, _device: &wgpu::Device) -> Option<EmitterWorker> {
-        None
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn new(e: &tables::Tables, device: &wgpu::Device) -> Option<EmitterWorker> {
-        // (Nor where an instance's emitters change in place, an instanced object's copies: the worker weighs its own
-        // copy of the list.)
-        let changing = e.light_tree.as_ref().is_some_and(|t| t.dynamic.is_some() || t.moving_count > 0) || e.emitter_tris.iter().any(|t| t.moves && t.inst != crate::NO_INST);
-        if e.emitter_tris.len() < ASYNC_EMITTERS || changing {
-            return None;
-        }
-        let device = device.clone();
-        let (tris, mut tree, stride) = (e.emitter_tris.clone(), e.light_tree.clone(), e.stride);
-        let order = crate::emitter_order(&tris, tree.as_ref());
-        let (ask, asked) = mpsc::channel::<EmitterJob>();
-        let (tx, done) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("emitters".into())
-            .spawn(move || {
-                while let Ok(j) = asked.recv() {
-                    let (em, total, power) = crate::emitter_cdf(&tris, &order, &j.materials, &j.objects, stride, j.lod, j.cull);
-                    let node_powers = tree.as_mut().map_or(vec![], |t| {
-                        let w: Vec<f32> = t.order.iter().map(|&i| crate::emitter_power(&tris[i as usize], &j.materials, &j.objects, stride)).collect();
-                        t.refit(&|k| w[k]);
-                        t.nodes.iter().map(|n| n[2]).collect()
-                    });
-                    let nodes: &[[f32; 4]] = tree.as_ref().map_or(&[], |t| &t.nodes);
-                    let bytes = ((em.len() + nodes.len()) * 16) as u64;
-                    let staging = device.create_buffer(&wgpu::BufferDescriptor { label: Some("emitters staging"), size: bytes.max(16), usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: true });
-                    let at = em.len() as u64 * 16;
-                    for (range, data) in [(0..at, bytemuck::cast_slice::<_, u8>(&em)), (at..bytes, bytemuck::cast_slice(nodes))] {
-                        if !data.is_empty() {
-                            let Ok(mut m) = staging.slice(range).get_mapped_range_mut() else { break };
-                            m.copy_from_slice(data);
-                        }
-                    }
-                    staging.unmap();
-                    if tx.send(EmitterBuilt { staging, bytes, entries: em.len(), total, power, node_powers }).is_err() {
-                        break;
-                    }
-                }
-            })
-            .ok()?;
-        Some(EmitterWorker { ask, done, count: e.emitter_tris.len(), flight: None })
-    }
-}
-
 pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &Path, w: u32, h: u32, targets: &Targets) -> Result<(LoadedScene, ViewState, Environment)> {
     let t0 = Instant::now();
     let mut sc = scene::build(world, assets, presets, None)?;
@@ -232,8 +152,6 @@ pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &P
     // (THREERT_EDIT_REBUILD=1: every edit rebuilds, a material that starts emitting too: the A/B.)
     tables.emit_in_place = std::env::var("THREERT_EDIT_REBUILD").map_or(true, |v| v != "1");
     tables.moving_mats = std::mem::take(&mut prep.moving_mats);
-    let emit = EmitterWorker::new(&tables, &g.device);
-    tables.defer_powers = emit.is_some();
     let fixed_features = (!sc.textures.is_empty(), !sc.shaders.is_empty());
     let shaders = sc.shaders.clone();
     let volume_fns = sc.volume_fns.clone();
@@ -244,6 +162,8 @@ pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &P
     let codes_sent: Vec<u32> = prep.gpu_emitter_tris.iter().map(|t| t.code).collect();
     let up = g.upload(&sc, &targets.accum, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, &prep.emitter_runs, crate::ltree::nodes_of(tables.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, &mut timings)?;
     let _ = g.pipeline(&up.kernel, true); // compile the scene's kernel variant now, not in the first frame
+    let _ = g.kernel_pass(&up.kernel, "first_hit");
+    let _ = g.kernel_pass(&up.kernel, "direct");
     if !g.merged {
         let _ = g.kernel_pass(&up.kernel, "finish");
     }
@@ -258,7 +178,7 @@ pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &P
         _ => None,
     };
     let env = Environment {
-        sky: SkyState { map: (prep.env.width, prep.env.height), hdri, altitude: sc.camera.position.y.max(0.0), floor: prep.env_nee_floor, cover: sc.environment.cloud_cover, worker: None },
+        sky: SkyState { map: (prep.env.width, prep.env.height), hdri, altitude: sky_altitude(&sc.sky).unwrap_or(sc.camera.position.y.max(0.0)), floor: prep.env_nee_floor, cover: sc.environment.cloud_cover, worker: None },
         settings: sc.environment.clone(),
     };
     let view = ViewState::new(&sc.camera, Arc::new(sc.preset.clone()));
@@ -315,5 +235,5 @@ pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &P
         verts: Holes::new(vertices, vertices + room.tris * 3),
         free_skinned: vec![],
     };
-    Ok((LoadedScene { timings, triangles, pool_tris, dynamic_verts, skins, skin_trees, pool_place, meshes, instances, sections, rows, gpu_instances, procs, proc_first, moving_instances: tables.retained.moves_instances(), instance_features, name: sc.name.clone(), up, base, tables, fixed_features, shaders, translucent_mats, translucent_used, volume_fns, edit, emit, codes_sent }, view, env))
+    Ok((LoadedScene { timings, triangles, pool_tris, dynamic_verts, skins, skin_trees, pool_place, meshes, instances, sections, rows, gpu_instances, procs, proc_first, moving_instances: tables.retained.moves_instances(), instance_features, name: sc.name.clone(), up, base, tables, fixed_features, shaders, translucent_mats, translucent_used, volume_fns, edit, codes_sent }, view, env))
 }

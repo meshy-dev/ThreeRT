@@ -87,6 +87,8 @@ pub struct Gpu {
     grid_layout: wgpu::BindGroupLayout,
     /// The pass that fills runs of the light list from their triangles (emitter_fill.wgsl), made when first needed.
     fill: std::sync::OnceLock<wgpu::ComputePipeline>,
+    /// The passes that make the emitters' weights again (emitter_weights.wgsl), made when first needed.
+    weigh: std::sync::OnceLock<(wgpu::BindGroupLayout, [wgpu::ComputePipeline; 8])>,
     /// Hardware ray queries (Metal / Vulkan RT). Software BVH traversal otherwise.
     pub hwrt: bool,
     /// Last uploaded texture pages, reused while the scene's texture set is unchanged (live edits re-upload often).
@@ -142,12 +144,12 @@ pub struct Params {
     pub fog_color: [f32; 4], // ambient inscattering radiance rgb, max opacity
     pub vol: [f32; 4],       // volumetric scattering albedo (0 = off), phase anisotropy, extinction scale in range, -
     pub vol2: [f32; 4],      // volumetric albedo tint rgb, range (m, 0 = unlimited)
-    pub jitter: [f32; 4],    // live: this frame's sub-pixel jitter x, y (every camera ray's); ray tracing off (1); -
+    pub jitter: [f32; 4],    // live: this frame's sub-pixel jitter x, y (every camera ray's); ray tracing off (1); the lights a camera hit resamples in a pass of their own (1: `direct`)
     pub cache: [f32; 4],     // live radiance cache (1 = on), history cap in samples, history cap in frames, -
     pub motion: [f32; 4],    // live motion vectors: 1 = on; `render --signals`; software traversal's units: the top tree's root, their count (bits)
     /// Light LOD (live; `emitter_lod`): reference position, d0 (0 = off).
     pub light_lod: [f32; 4],
-    /// x: the emitter CDF's total without light LOD (camera-hit MIS weighs by power alone; = misc[1] when it is off);
+    /// x: the emitters' power as the CPU last built their table (not read by the kernel);
     /// y: live emitter cull radius (lib.rs emitter_lod; 0 = off); z: the cull's reach inside the view cone (0 = none).
     pub emit_power: [f32; 4],
     /// Live emitter cull's view cone (lib.rs `EmitterCull`): the forward direction it was built for (xyz), the cosine
@@ -323,7 +325,7 @@ const ACCELERATION_STRUCTURE: wgpu::BindingType = wgpu::BindingType::Acceleratio
 /// (what the kernel writes), group 2 (the translucency pass's; hardware traversal). A test holds them to what every
 /// variant of the kernel's source declares (`the_kernels_layouts_are_its_declarations`).
 pub(crate) fn kernel_layout_entries(shape: LayoutShape) -> [Vec<wgpu::BindGroupLayoutEntry>; 3] {
-    use crate::merged::{DEFERRED_BINDING, GUARD_BINDING, LISTS_BINDING, LIVE_BINDING, TABLE_VIEWS};
+    use crate::merged::{DEFERRED_BINDING, FIRST_BINDING, GUARD_BINDING, LISTS_BINDING, LIVE_BINDING, TABLE_VIEWS};
     let LayoutShape { hwrt, merged, whole_tables, guard } = shape;
     let (read, write) = (storage_buffer(true), storage_buffer(false));
     // Group 0: the parameters; the vertices; the tables' heap, the words' heap; the previous frame's vertices of
@@ -356,8 +358,8 @@ pub(crate) fn kernel_layout_entries(shape: LayoutShape) -> [Vec<wgpu::BindGroupL
         scene.push(layout_entry(ACC_BINDING, ACCELERATION_STRUCTURE));
     }
     // Group 1: merged, the one buffer (`heap::Live`, the loop guard's count in it); as written, the radiance cache's three, the light tiles' lists, the specular rays, the motion vectors, the
-    // direct light, the pixels left for `finish`, and the loop guard's count where a kernel of this device may have
-    // the guard (one without it does not name the binding).
+    // direct light, the pixels left for `finish`, a frame's camera hits, and the loop guard's count where a kernel of
+    // this device may have the guard (one without it does not name the binding).
     let mut live = vec![];
     if merged {
         live.push(layout_entry(LIVE_BINDING, write));
@@ -365,6 +367,7 @@ pub(crate) fn kernel_layout_entries(shape: LayoutShape) -> [Vec<wgpu::BindGroupL
         live.extend([1, 2, 3, 5, 6, 7].map(|b| layout_entry(b, write)));
         live.push(layout_entry(LISTS_BINDING, read));
         live.push(layout_entry(DEFERRED_BINDING, write));
+        live.push(layout_entry(FIRST_BINDING, write));
         if guard {
             live.push(layout_entry(GUARD_BINDING, write));
         }
@@ -477,6 +480,17 @@ pub struct EmitterFill {
     bg: wgpu::BindGroup,
     count: u32,
     longest: u32,
+}
+
+/// What the emitter weight passes keep between runs (emitter_weights.wgsl): their parameters, the tree's levels (sent
+/// again when the tree is another: `tree`, its nodes and `LightTree::structure`) with each level's node count, and
+/// the blocks' sums.
+pub struct EmitterWeights {
+    params: wgpu::Buffer,
+    levels: wgpu::Buffer,
+    blocks: wgpu::Buffer,
+    counts: Vec<u32>,
+    tree: (usize, u32),
 }
 
 /// A scene's fill a frame: of the particles' emitters, after their passes. None where the scene has no such
@@ -1573,12 +1587,22 @@ impl CacheBuffers {
 /// The kernel's group-1 buffers: the radiance cache, what the live passes read of a trace (live/targets.rs
 /// `Targets`: the specular-lobe rays, the motion vectors, the directional lights' direct light) and the light tiles'
 /// lists. In the merged layout they are the sections of one buffer (`heap::Live`).
+/// A camera hit's surface as the paths leave it for the passes that light it (pathtrace.wgsl `surf_store`, `SURF_VECS`
+/// vec4s): its place, its normals, its material's numbers, what reaches the camera of its light.
+pub const SURFACE_BYTES: u64 = 64;
+
 pub struct KernelBufs {
     pub cache: CacheBuffers,
     pub refl: Buf,
     pub motion: Buf,
     pub direct: Buf,
     pub lists: Buf,
+    /// A live frame's camera hits, 32 bytes a traced pixel (pathtrace.wgsl `first_store`), and in a scene with a
+    /// mirror 96 more for a mirror chain (`Chain`): its first pass writes them, its paths start from them. After
+    /// them the surface each path found there, `SURFACE_BYTES` a traced pixel (`surf_store`): the paths write it,
+    /// the pass that lights it reads it (`direct`). Of the view's size at 32 bytes until a frame makes it for what
+    /// it traces (`with_first`).
+    pub first: Buf,
     /// The pixels a sample's trace leaves for `finish` (their count, then `DEFERRED_BYTES` each): the layout as
     /// written only. Of one record until a live view makes it for its traced size (`deferred_buffer`).
     pub deferred: Option<Buf>,
@@ -1590,35 +1614,55 @@ pub struct KernelBufs {
 }
 
 impl KernelBufs {
-    /// Each in a buffer of its own: the live passes' four of these bytes, made (and `deferred` of one record: its view
-    /// makes it for what it traces), with this radiance cache and loop guard's count.
-    fn separate(d: &wgpu::Device, cache: CacheBuffers, guard: Option<Buf>, refl: u64, motion: u64, direct: u64, lists: u64) -> KernelBufs {
-        let sb = |label: &str, size: u64| Buf::whole(d.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }));
-        KernelBufs { cache, refl: sb("refl", refl), motion: sb("motion", motion), direct: sb("direct", direct), lists: sb("light lists", lists), deferred: Some(deferred_buffer(d, 1)), guard, merged: None }
+    /// Each in a buffer of its own: a view's five of these bytes (`VIEW_BUFFERS`), made (and `deferred` of one
+    /// record: its view makes it for what it traces), with this radiance cache and loop guard's count.
+    fn separate(d: &wgpu::Device, cache: CacheBuffers, guard: Option<Buf>, view: [u64; 5]) -> KernelBufs {
+        let sb = |k: usize| Buf::whole(d.create_buffer(&wgpu::BufferDescriptor { label: Some(VIEW_BUFFERS[k]), size: view[k], usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }));
+        KernelBufs { cache, refl: sb(0), motion: sb(1), direct: sb(2), lists: sb(3), first: sb(4), deferred: Some(deferred_buffer(d, 1)), guard, merged: None }
     }
 
-    /// These for a view of another size: the four that follow the size made again, the radiance cache and the loop
+    /// These for a view of another size: the five that follow the size made again, the radiance cache and the loop
     /// guard's count kept. The merged layout's are one buffer: all of it made again, the cache (as long) empty.
-    pub fn resized(&self, d: &wgpu::Device, refl: u64, motion: u64, direct: u64, lists: u64) -> KernelBufs {
+    pub fn resized(&self, d: &wgpu::Device, view: [u64; 5]) -> KernelBufs {
         match self.merged {
-            Some(_) => KernelBufs::new(d, true, true, self.cache.val.size / 32, refl, motion, direct, lists),
-            None => KernelBufs::separate(d, self.cache.clone(), self.guard.clone(), refl, motion, direct, lists),
+            Some(_) => KernelBufs::new(d, true, true, self.cache.val.size / 32, view),
+            None => KernelBufs::separate(d, self.cache.clone(), self.guard.clone(), view),
         }
     }
 
-    /// For a cache of `entries` and the live passes' four of these bytes.
+    /// These with the camera hits' buffer of `bytes`. As written that buffer alone is another; the merged layout's
+    /// are one buffer, all of it made again (the cache, as long, empty).
+    pub fn with_first(&self, d: &wgpu::Device, bytes: u64) -> KernelBufs {
+        let view = [self.refl.size, self.motion.size, self.direct.size, self.lists.size, bytes];
+        match self.merged {
+            Some(_) => KernelBufs::new(d, true, true, self.cache.val.size / 32, view),
+            None => KernelBufs {
+                cache: self.cache.clone(),
+                refl: self.refl.clone(),
+                motion: self.motion.clone(),
+                direct: self.direct.clone(),
+                lists: self.lists.clone(),
+                first: Buf::whole(d.create_buffer(&wgpu::BufferDescriptor { label: Some(VIEW_BUFFERS[4]), size: bytes, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false })),
+                deferred: self.deferred.clone(),
+                guard: self.guard.clone(),
+                merged: None,
+            },
+        }
+    }
+
+    /// For a cache of `entries` and a view's five of these bytes (`VIEW_BUFFERS`).
     /// `guard`: the layout as written has the guard's count (`Gpu::guard_room`).
-    pub fn new(d: &wgpu::Device, merged: bool, guard: bool, entries: u64, refl: u64, motion: u64, direct: u64, lists: u64) -> KernelBufs {
+    pub fn new(d: &wgpu::Device, merged: bool, guard: bool, entries: u64, view: [u64; 5]) -> KernelBufs {
         if !merged {
             let guard = guard.then(|| Buf::whole(d.create_buffer(&wgpu::BufferDescriptor { label: Some("loop guard"), size: crate::merged::GUARD_WORDS as u64 * 4, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false })));
-            return KernelBufs::separate(d, CacheBuffers::new(d, entries), guard, refl, motion, direct, lists);
+            return KernelBufs::separate(d, CacheBuffers::new(d, entries), guard, view);
         }
         // (The cache's keys and sums are as long as the kernel's struct says, whatever `entries`: `live_sizes`. A
         // section's range is the bytes asked for: a pass that binds it sees an array of that length.)
-        let bytes = live_sizes(entries, refl, motion, direct, lists);
+        let bytes = live_sizes(entries, view);
         let heap = Heap::<Live>::new(d, &bytes);
         let b = |s: Live| Buf { buffer: heap.buffer.clone(), offset: heap.at(s), size: bytes[s.index()] };
-        KernelBufs { cache: CacheBuffers { keys: b(Live::CacheKeys), acc: b(Live::CacheAcc), val: b(Live::CacheVal) }, refl: b(Live::Refl), motion: b(Live::Motion), direct: b(Live::Direct), lists: b(Live::Lists), deferred: None, guard: Some(b(Live::Guard)), merged: Some(heap) }
+        KernelBufs { cache: CacheBuffers { keys: b(Live::CacheKeys), acc: b(Live::CacheAcc), val: b(Live::CacheVal) }, refl: b(Live::Refl), motion: b(Live::Motion), direct: b(Live::Direct), lists: b(Live::Lists), first: b(Live::First), deferred: None, guard: Some(b(Live::Guard)), merged: Some(heap) }
     }
 
     /// Where the kernel finds the vec4 sections in the merged layout (`Params::live_first`, `live_len`): written with
@@ -1626,7 +1670,7 @@ impl KernelBufs {
     pub fn place(&self, p: &mut Params) {
         let Some(heap) = &self.merged else { return };
         let first = |s: Live| ((heap.at(s) - heap.at(Live::CacheVal)) / 16) as u32;
-        p.live_first = [[first(Live::CacheVal), first(Live::Refl), first(Live::Motion), first(Live::Direct)], [first(Live::Lists), 0, 0, 0]];
+        p.live_first = [[first(Live::CacheVal), first(Live::Refl), first(Live::Motion), first(Live::Direct)], [first(Live::Lists), first(Live::First), (self.first.size / 16) as u32, 0]];
         p.live_len = [&self.refl, &self.motion, &self.direct, &self.lists].map(|b| (b.size / 16) as u32);
     }
 }
@@ -1636,25 +1680,33 @@ pub fn deferred_buffer(d: &wgpu::Device, records: u64) -> Buf {
     Buf::whole(d.create_buffer(&wgpu::BufferDescriptor { label: Some("deferred"), size: 16 + records.max(1) * DEFERRED_BYTES, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }))
 }
 
+/// The kernel's buffers that follow a view's size, in the order their bytes are given: the specular-lobe rays, the
+/// motion vectors, the direct light, the light tiles' lists, the camera hits.
+pub const VIEW_BUFFERS: [&str; 5] = ["refl", "motion", "direct", "light lists", "first hits"];
+
 /// The bytes of the merged layout's group-1 buffer's sections (`heap::Live`'s order) for a cache whose values are
-/// `entries` long and the live passes' four of these bytes. The cache's keys and sums and the loop guard's count are
+/// `entries` long and a view's five of these bytes. The cache's keys and sums and the loop guard's count are
 /// members of the kernel's struct, of the kernel's lengths (pathtrace.wgsl `MergedLive`).
-pub(crate) fn live_sizes(entries: u64, refl: u64, motion: u64, direct: u64, lists: u64) -> [u64; 8] {
-    [CACHE_SIZE * 4, CACHE_SIZE * 32, crate::merged::GUARD_WORDS as u64 * 4, entries * 32, refl, motion, direct, lists]
+pub(crate) fn live_sizes(entries: u64, view: [u64; 5]) -> [u64; 9] {
+    [CACHE_SIZE * 4, CACHE_SIZE * 32, crate::merged::GUARD_WORDS as u64 * 4, entries * 32, view[0], view[1], view[2], view[3], view[4]]
 }
 
 /// Group-1 bind group of the kernel: the radiance cache and the reflection resolve's inputs (`KernelBufs`); in the
 /// merged layout, the one buffer.
-/// `deferred`: with `finish`'s records (`live_layout`; the translucency pass's `tl_live_layout` is without).
-pub fn live_bind_group(d: &wgpu::Device, layout: &wgpu::BindGroupLayout, b: &KernelBufs, deferred: bool) -> wgpu::BindGroup {
+/// `translucent`: for the translucency pass's layout (`tl_live_layout`), which has what that pass reads alone: the
+/// radiance cache, the light tiles' lists and the camera hits.
+pub fn live_bind_group(d: &wgpu::Device, layout: &wgpu::BindGroupLayout, b: &KernelBufs, translucent: bool) -> wgpu::BindGroup {
     fn e(binding: u32, b: &Buf) -> wgpu::BindGroupEntry<'_> {
         wgpu::BindGroupEntry { binding, resource: b.binding() }
     }
     match &b.merged {
         Some(heap) => d.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("live"), layout, entries: &[wgpu::BindGroupEntry { binding: crate::merged::LIVE_BINDING, resource: heap.buffer.as_entire_binding() }] }),
         None => {
-            let mut entries = vec![e(1, &b.cache.keys), e(2, &b.cache.acc), e(3, &b.cache.val), e(crate::merged::LISTS_BINDING, &b.lists), e(5, &b.refl), e(6, &b.motion), e(7, &b.direct)];
-            entries.extend(b.deferred.as_ref().filter(|_| deferred).map(|r| e(crate::merged::DEFERRED_BINDING, r)));
+            let mut entries = vec![e(1, &b.cache.keys), e(2, &b.cache.acc), e(3, &b.cache.val), e(crate::merged::LISTS_BINDING, &b.lists), e(crate::merged::FIRST_BINDING, &b.first)];
+            if !translucent {
+                entries.extend([e(5, &b.refl), e(6, &b.motion), e(7, &b.direct)]);
+                entries.extend(b.deferred.as_ref().map(|r| e(crate::merged::DEFERRED_BINDING, r)));
+            }
             entries.extend(b.guard.as_ref().map(|g| e(crate::merged::GUARD_BINDING, g)));
             d.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("live"), layout, entries: &entries })
         }
@@ -1851,7 +1903,9 @@ pub const F_FUNC: u32 = 512;
 // (1024: the emitter-reservoir experiment, removed 2026-11-13.)
 pub const F_GLASS: u32 = 2048;
 pub const F_COAT: u32 = 4096;
-// (8192: free.)
+/// A material that can be a mirror alone (`mirror_possible`; pathtrace.wgsl's of the name): a live frame's first
+/// pass follows what it shows, and the kernel has the code for it.
+pub const F_MIRROR: u32 = 8192;
 /// The scene has instances (scene::Instance): TLAS instances with their record as custom data, shaded from
 /// model-space triangles through their `instances` record.
 pub const F_INST: u32 = 16384;
@@ -1968,6 +2022,12 @@ pub fn instance_features(scene: &Scene) -> u32 {
     media | particles | ifunc | iglass | deform | part | F_INST | if masked { F_MASKED } else { 0 } | if scene.units.is_some() { F_UNITS } else { 0 }
 }
 
+/// Whether a material's own numbers leave a mirror alone possible (pathtrace.wgsl `mirror_possible`, `mirror_alone`):
+/// its roughness under the kernel's `DELTA_ROUGHNESS`, metal whole, no glass. (Its textures can only lower them.)
+pub fn mirror_possible(m: &crate::scene::GpuMaterial) -> bool {
+    m.params[1] < 0.025 && m.params[0] >= 1.0 && m.layer[0] <= 0.0
+}
+
 /// `features` from the parts parameter edits change (the materials; `environment`: `environment_features`), and the
 /// scene's structure (`instances`: `instance_features`).
 pub fn features_of(ms: &[crate::scene::GpuMaterial], environment: u32, textures: bool, functions: bool, instances: u32) -> u32 {
@@ -1986,6 +2046,9 @@ pub fn features_of(ms: &[crate::scene::GpuMaterial], environment: u32, textures:
     }
     if ms.iter().any(|m| m.tex1[2] == crate::scene::MAT_UNLIT) {
         f |= F_UNLIT;
+    }
+    if ms.iter().any(mirror_possible) {
+        f |= F_MIRROR;
     }
     if let Some(mask) = std::env::var("THREERT_FEATURES").ok().and_then(|v| v.parse::<u32>().ok()) {
         f &= mask | F_INST | F_PROC | F_TINT; // not optional: they say what the instances' records / the object table hold
@@ -2172,15 +2235,16 @@ impl Gpu {
                 layout_entry(6, storage_buffer(true)),
             ],
         });
-        let no_live_bufs = KernelBufs::new(&device, merged, guard_room(hwrt), 1, 64, 64, 64, 64);
-        let no_live = live_bind_group(&device, &live_layout, &no_live_bufs, true);
+        let no_live_bufs = KernelBufs::new(&device, merged, guard_room(hwrt), 1, [64; 5]);
+        let no_live = live_bind_group(&device, &live_layout, &no_live_bufs, false);
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout), Some(&live_layout)], immediate_size: 0 });
         let (tl_layout, tl_pipeline_layout, tl_live_layout, no_live_tl) = if hwrt {
             let l = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("translucent"), entries: &tl_entries });
-            let tl_vis: Vec<_> = live_entries.iter().filter(|e| merged || e.binding != crate::merged::DEFERRED_BINDING).copied().collect();
+            // (What the pass reads of group 1: the radiance cache, the light tiles' lists, the camera hits, the loop guard's count. A stage's buffers are counted against Metal's limit.)
+            let tl_vis: Vec<_> = live_entries.iter().filter(|e| merged || [1, 2, 3, crate::merged::LISTS_BINDING, crate::merged::FIRST_BINDING, crate::merged::GUARD_BINDING].contains(&e.binding)).copied().collect();
             let vl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("live, translucent"), entries: &tl_vis });
             let tpl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("translucent"), bind_group_layouts: &[Some(&layout), Some(&vl), Some(&l)], immediate_size: 0 });
-            let nv = live_bind_group(&device, &vl, &no_live_bufs, false);
+            let nv = live_bind_group(&device, &vl, &no_live_bufs, true);
             (Some(l), Some(tpl), Some(vl), Some(nv))
         } else {
             (None, None, None, None)
@@ -2190,7 +2254,7 @@ impl Gpu {
             dlss_sdk,
             #[cfg(dlss)]
             dlss_rr,
-            instance, adapter, timestamps, device, queue, adapter_info, whole_tables, switches, approx, approx_default: approx, pipeline_cache, source: std::sync::Arc::new(src), module, merged, modules: Default::default(), pipeline_layout: pl, pipelines: Default::default(), warming: Default::default(), layout, live_layout, no_live, no_live_bufs, no_grid_view, grid_layout, fill: Default::default(), hwrt, pages: Default::default(), streams: Default::default(), tl_layout, tl_pipeline_layout, tl_live_layout, no_live_tl, tl_pipelines: Default::default(), kernel_passes: Default::default(), proc_cache: Default::default(), proc_blases: Default::default(),
+            instance, adapter, timestamps, device, queue, adapter_info, whole_tables, switches, approx, approx_default: approx, pipeline_cache, source: std::sync::Arc::new(src), module, merged, modules: Default::default(), pipeline_layout: pl, pipelines: Default::default(), warming: Default::default(), layout, live_layout, no_live, no_live_bufs, no_grid_view, grid_layout, fill: Default::default(), weigh: Default::default(), hwrt, pages: Default::default(), streams: Default::default(), tl_layout, tl_pipeline_layout, tl_live_layout, no_live_tl, tl_pipelines: Default::default(), kernel_passes: Default::default(), proc_cache: Default::default(), proc_blases: Default::default(),
         })
     }
 
@@ -2241,8 +2305,9 @@ impl Gpu {
         self.kernel_passes.lock().unwrap().keys().map(|k| k.2).collect()
     }
 
-    /// A live pass of a scene's kernel variant beside `main`: `finish` (the pixels a sample's trace left), `media_train`
-    /// (the volume voxels) or `media_composite` (camera rays through media, after the trace).
+    /// A live pass of a scene's kernel variant beside `main`: `first_hit` (the frame's camera rays, before its paths),
+    /// `finish` (the pixels a sample's trace left), `media_train` (the volume voxels) or `media_composite` (camera
+    /// rays through media, after the trace).
     pub fn kernel_pass(&self, k: &Kernel, entry: &'static str) -> wgpu::ComputePipeline {
         let (p, made) = self.maker().pass(k, entry, self.cache());
         if made {
@@ -2421,18 +2486,18 @@ impl Gpu {
     /// The slot of texture `t` in the uploaded scene's pages; a texture they have not got is placed in them now
     /// (`texpack::Atlas::place`) and its pixels written there, every level. Nothing is packed again: where the pages
     /// have no room they become a texture with a layer more, or a longer side, and what they hold is copied there
-    /// on the GPU. (A texture the scene no longer uses keeps its place until the scene is loaded again.)
+    /// on the GPU. A slot and a rect that a freed texture left (`free_textures`) are taken first.
     pub fn place_texture(&self, t: &crate::scene::Texture) -> Result<PagesEdit> {
         use crate::texpack::{set_key_of, stream_name, MIPS};
         let mut cache = self.pages.lock().unwrap();
         let pages = cache.as_mut().ok_or_else(|| anyhow!("no scene's pages to place a texture in"))?;
-        if let Some(slot) = pages.keys.iter().position(|k| k.0 == t.key) {
+        if let Some(slot) = pages.keys.iter().position(|k| !k.0.is_empty() && k.0 == t.key) {
             return Ok(PagesEdit { slot: slot as i32, info: None, view: None });
         }
         let (side, layers) = (pages.atlas.side, pages.atlas.layers());
         // (On a copy: one that finds no room leaves the pages' record as it was.)
         let mut atlas = pages.atlas.clone();
-        let place = atlas.place(t.width, t.height, t.wrap, self.device.limits().max_texture_array_layers).ok_or_else(|| anyhow!("no room in the texture pages"))?;
+        let (slot, place) = atlas.place(t.width, t.height, t.wrap, self.device.limits().max_texture_array_layers).ok_or_else(|| anyhow!("no room in the texture pages"))?;
         pages.atlas = atlas;
         let mut view = None;
         if (pages.atlas.side, pages.atlas.layers()) != (side, layers) {
@@ -2454,15 +2519,49 @@ impl Gpu {
         if let Some(n) = stream_name(&t.key) {
             pages.streams.push((n.to_string(), place));
         }
-        pages.keys.push((t.key.clone(), t.width, t.height, t.wrap));
+        let k = (t.key.clone(), t.width, t.height, t.wrap);
+        if slot < pages.keys.len() {
+            pages.keys[slot] = k;
+        } else {
+            pages.keys.push(k);
+        }
         pages.key = set_key_of(pages.keys.iter().map(|k| (k.0.as_str(), k.1, k.2, k.3)));
         pages.info = std::sync::Arc::new(pages.atlas.info());
-        Ok(PagesEdit { slot: pages.keys.len() as i32 - 1, info: Some(pages.info.clone()), view })
+        Ok(PagesEdit { slot: slot as i32, info: Some(pages.info.clone()), view })
+    }
+
+    /// Frees the textures in `slots` (no material names them any more): their slots and rects are the next placed
+    /// textures' (`texpack::Atlas::free`), their rows zeros. The texture table's rows as they are now, if any was
+    /// freed. A stream's texture is never freed (its name keeps it).
+    pub fn free_textures(&self, slots: &[i32]) -> Option<std::sync::Arc<Vec<[f32; 4]>>> {
+        let mut cache = self.pages.lock().unwrap();
+        let pages = cache.as_mut()?;
+        let mut freed = false;
+        for &slot in slots {
+            let s = slot as usize;
+            if slot < 0 || !pages.atlas.holds(s) || crate::texpack::stream_name(&pages.keys[s].0).is_some() {
+                continue;
+            }
+            pages.atlas.free(s);
+            pages.keys[s] = (String::new(), 0, 0, false);
+            freed = true;
+        }
+        if !freed {
+            return None;
+        }
+        pages.key = crate::texpack::set_key_of(pages.keys.iter().map(|k| (k.0.as_str(), k.1, k.2, k.3)));
+        pages.info = std::sync::Arc::new(pages.atlas.info());
+        Some(pages.info.clone())
+    }
+
+    /// The slots that hold a texture now.
+    pub fn texture_slots(&self) -> Vec<i32> {
+        self.pages.lock().unwrap().as_ref().map_or_else(Vec::new, |p| (0..p.atlas.places.len()).filter(|&s| p.atlas.holds(s)).map(|s| s as i32).collect())
     }
 
     /// The slot of the texture of `key` (`scene::Texture::key_of`) in the uploaded scene's pages, if they have it.
     pub fn texture_slot(&self, key: &str) -> Option<i32> {
-        self.pages.lock().unwrap().as_ref()?.keys.iter().position(|k| k.0 == key).map(|s| s as i32)
+        self.pages.lock().unwrap().as_ref()?.keys.iter().position(|k| !k.0.is_empty() && k.0 == key).map(|s| s as i32)
     }
 
     /// New pixels for the texture in `slot`, written over the old ones in the pages: where their size in the pages
@@ -2471,7 +2570,7 @@ impl Gpu {
     pub fn rewrite_texture(&self, slot: i32, t: &crate::scene::Texture) -> bool {
         let mut cache = self.pages.lock().unwrap();
         let Some(pages) = cache.as_mut() else { return false };
-        let Some(place) = pages.atlas.places.get(slot as usize).copied() else { return false };
+        let Some(place) = pages.atlas.places.get(slot as usize).copied().filter(|_| pages.atlas.holds(slot as usize)) else { return false };
         if crate::texpack::content_size(t.width, t.height) != place.size || t.wrap != place.wrap || crate::texpack::stream_name(&t.key).is_some() {
             return false;
         }
@@ -3110,6 +3209,92 @@ impl Gpu {
         pass.set_pipeline(self.emitter_fill_pipeline());
         pass.set_bind_group(0, &f.bg, &[]);
         pass.dispatch_workgroups(f.longest.div_ceil(64), f.count, 1);
+    }
+
+    fn weigh_pipelines(&self) -> &(wgpu::BindGroupLayout, [wgpu::ComputePipeline; 8]) {
+        self.weigh.get_or_init(|| {
+            let d = &self.device;
+            let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("emitter weights"), source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/emitter_weights.wgsl").into()) });
+            let buffer = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None }, count: None };
+            let entries: Vec<_> = (0..5).map(|b| buffer(b, match b { 0 => wgpu::BufferBindingType::Uniform, 2 => wgpu::BufferBindingType::Storage { read_only: true }, _ => wgpu::BufferBindingType::Storage { read_only: false } })).collect();
+            let layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("emitter weights"), entries: &entries });
+            let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("emitter weights"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+            let pipes = ["weigh", "scan_a", "scan_b", "scan_c", "guide", "tree", "next", "finish"].map(|name| d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(name), layout: Some(&pl), module: &module, entry_point: Some(name), compilation_options: Default::default(), cache: self.cache() }));
+            (layout, pipes)
+        })
+    }
+
+    /// The emitters' weights again (emitter_weights.wgsl): each entry's weight from its record, material and object as
+    /// the encoder's earlier commands and the writes queued before its submission leave them, the cumulative table,
+    /// its guide, the tree's powers and the table's header. `n` emitters; `lod`, `cull`: the light LOD (`lod[3]` 0:
+    /// none); `ts`: where the pass writes its two timestamps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn weigh_emitters(&self, up: &Uploaded, st: &mut Option<EmitterWeights>, n: u32, tree: Option<&crate::ltree::LightTree>, stride: u32, lod: [f32; 4], cull: crate::EmitterCull, e: &mut wgpu::CommandEncoder, ts: Option<(&wgpu::QuerySet, u32)>) {
+        if n == 0 {
+            return;
+        }
+        let (d, q) = (&self.device, &self.queue);
+        let nodes = tree.map_or(0, |t| t.nodes.len());
+        let (levels_bytes, blocks_bytes) = ((2 + 64 + nodes.max(1)) as u64 * 4, (n.div_ceil(256) as u64 + 1) * 16);
+        if st.as_ref().is_none_or(|s| s.levels.size() < levels_bytes || s.blocks.size() < blocks_bytes) {
+            let make = |label, size: u64, usage| d.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
+            *st = Some(EmitterWeights {
+                params: make("emitter weights", 96, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
+                levels: make("emitter weights: levels", (levels_bytes + levels_bytes / 2).next_multiple_of(16), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST),
+                blocks: make("emitter weights: blocks", (blocks_bytes + blocks_bytes / 2).next_multiple_of(16), wgpu::BufferUsages::STORAGE),
+                counts: vec![],
+                tree: (usize::MAX, 0),
+            });
+        }
+        let s = st.as_mut().unwrap();
+        // The tree's levels, when it is another tree; the level at work back to the first.
+        let key = (nodes, tree.map_or(0, |t| t.structure));
+        if s.tree != key {
+            let (list, counts) = tree.map_or((vec![], vec![]), |t| t.levels());
+            let mut words = vec![0u32; 2 + 64];
+            words[1] = counts.len() as u32;
+            let mut at = 0;
+            for (l, &c) in counts.iter().enumerate() {
+                (words[2 + 2 * l], words[3 + 2 * l]) = (at, c);
+                at += c;
+            }
+            words.extend(&list);
+            q.write_buffer(&s.levels, 0, bytemuck::cast_slice(&words));
+            (s.tree, s.counts) = (key, counts);
+        } else {
+            q.write_buffer(&s.levels, 0, bytemuck::bytes_of(&0u32));
+        }
+        let f = |v: f32| v.to_bits();
+        let (heap, words) = (&up.heap, &up.words);
+        let at = |t: Table| (heap.at(t) / 16) as u32;
+        let params: [u32; 24] = [
+            n, nodes as u32, stride, (lod[3] > 0.0) as u32,
+            at(Table::EmitterTris), at(Table::Emitters), at(Table::LightTree), at(Table::Instances),
+            at(Table::Materials), at(Table::Objects), (words.at(Stream::Rows) / 4) as u32, 0,
+            f(lod[0]), f(lod[1]), f(lod[2]), f(lod[3]),
+            f(cull.radius), f(cull.far), f(cull.cos), 0,
+            f(cull.dir[0]), f(cull.dir[1]), f(cull.dir[2]), 0,
+        ];
+        q.write_buffer(&s.params, 0, bytemuck::cast_slice(&params));
+        let (layout, pipes) = self.weigh_pipelines();
+        let entries = [buffer_entry(0, &s.params), buffer_entry(1, &heap.buffer), buffer_entry(2, &words.buffer), buffer_entry(3, &s.levels), buffer_entry(4, &s.blocks)];
+        let bg = d.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("emitter weights"), layout, entries: &entries });
+        let tw = ts.map(|(q, i)| wgpu::ComputePassTimestampWrites { query_set: q, beginning_of_pass_write_index: Some(i), end_of_pass_write_index: Some(i + 1) });
+        let mut pass = e.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("emitter weights"), timestamp_writes: tw });
+        pass.set_bind_group(0, &bg, &[]);
+        let [weigh, scan_a, scan_b, scan_c, guide, tree_pass, next, finish] = pipes;
+        for (pipe, groups) in [(weigh, n.div_ceil(64)), (scan_a, n.div_ceil(256).div_ceil(64)), (scan_b, 1), (scan_c, n.div_ceil(64)), (guide, (crate::EMITTER_GUIDE as u32 / 4 + 1).div_ceil(64))] {
+            pass.set_pipeline(pipe);
+            pass.dispatch_workgroups(groups, 1, 1);
+        }
+        for &count in &s.counts {
+            pass.set_pipeline(tree_pass);
+            pass.dispatch_workgroups(count.div_ceil(64).max(1), 1, 1);
+            pass.set_pipeline(next);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        pass.set_pipeline(finish);
+        pass.dispatch_workgroups(1, 1, 1);
     }
 
     /// One frame of the stateful GPU particles (gpu_particles.wgsl): each system's emissions (its rate over `dt`, and the
@@ -4117,7 +4302,7 @@ mod tests {
             ("F_GLASS", F_GLASS), ("F_COAT", F_COAT), ("F_INST", F_INST), ("F_MEDIA", F_MEDIA), ("F_PEMIT", F_PEMIT),
             ("F_HMEDIA", F_HMEDIA), ("F_PROC", F_PROC), ("F_TINT", F_TINT), ("F_UNLIT", F_UNLIT), ("F_BACKGROUND", F_BACKGROUND),
             ("F_VCOLOR", F_VCOLOR), ("F_AERIAL", F_AERIAL), ("F_GRID", F_GRID), ("F_LISTS", F_LISTS), ("F_IFUNC", F_IFUNC), ("F_IGLASS", F_IGLASS),
-            ("F_DEFORM", F_DEFORM), ("F_PART", F_PART),
+            ("F_DEFORM", F_DEFORM), ("F_PART", F_PART), ("F_MIRROR", F_MIRROR),
         ];
         let mut seen = 0u32;
         for (name, bit) in all {
@@ -4499,7 +4684,7 @@ mod tests {
             let sun = v(hwrt, KernelSwitches { last_sun: true, ..Default::default() });
             assert_eq!((sun.matches("radiance += dz;").count(), sun.matches("fn sun_light(").count(), sun.matches("sun_light(s, lobes(").count()), (1, 1, 1));
             assert!(!plain.contains("sun_light"));
-            assert_eq!(lit.matches("env_on = take_env && has_env && !lights_only;").count(), 1);
+            assert_eq!(lit.matches("env_on = take_env && has_env && !lights_only && dl_part != DL_SAMPLED;").count(), 1);
             assert_eq!(lit.contains("let steps = 4u;"), hwrt);
             assert_eq!(v(hwrt, KernelSwitches { cutout_lite: 2, ..Default::default() }) == plain, !hwrt);
         }

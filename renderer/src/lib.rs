@@ -14,6 +14,8 @@ pub mod files;
 pub mod gpu;
 pub mod heap;
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "assets")]
+pub mod assets;
 pub mod host;
 pub mod indexed;
 pub mod live;
@@ -124,6 +126,15 @@ pub const NO_INST: u32 = u32::MAX;
 pub const EMITTER_MOVES: u32 = 1 << 31;
 /// `GpuEmitterTri::flags`: a rect light's card (`EmitterTri::card`).
 pub const EMITTER_CARD: u32 = 1;
+/// `GpuEmitterTri::flags`: its run was retired (`tables::Tables::retire`): it weighs nothing.
+pub const EMITTER_GONE: u32 = 2;
+/// `GpuEmitterTri::flags`: it is weighed by the nominal area in `GpuEmitterTri::nominal` (`EmitterTri::nominal`).
+pub const EMITTER_NOMINAL: u32 = 4;
+
+/// An emitter's `GpuEmitterTri::flags` while it is in use.
+pub fn emitter_flags(e: &EmitterTri) -> u32 {
+    (if e.card { EMITTER_CARD } else { 0 }) | (if e.nominal { EMITTER_NOMINAL } else { 0 })
+}
 const _: () = assert!((ltree::PATH_BITS + 2) << ltree::PATH_BITS <= EMITTER_MOVES);
 
 /// An emitter's triangle as the kernel's light sampling reads it (pathtrace.wgsl `EmitterTri`; `Table::EmitterTris`,
@@ -142,7 +153,9 @@ pub struct GpuEmitterTri {
     pub code: u32,
     pub part: u32,
     pub flags: u32,
-    pub spare: [u32; 2],
+    /// With `EMITTER_NOMINAL`: the area it is weighed by (f32 bits).
+    pub nominal: u32,
+    pub spare: u32,
 }
 
 impl GpuEmitterTri {
@@ -151,7 +164,7 @@ impl GpuEmitterTri {
         let v = |r: usize| [rows[r][0], rows[r][1], rows[r][2]];
         // (As a hit has it: with an instance its section, without one its row, which is its triangle's.)
         let part = if e.inst == NO_INST { e.tri } else { e.part };
-        GpuEmitterTri { v0: v(0), tri: e.tri, e1: v(1), inst: e.inst, e2: v(2), code: code | if e.moves { EMITTER_MOVES } else { 0 }, part, flags: if e.card { EMITTER_CARD } else { 0 }, spare: [0; 2] }
+        GpuEmitterTri { v0: v(0), tri: e.tri, e1: v(1), inst: e.inst, e2: v(2), code: code | if e.moves { EMITTER_MOVES } else { 0 }, part, flags: emitter_flags(e), nominal: if e.nominal { e.area.to_bits() } else { 0 }, spare: 0 }
     }
 
     /// As `new`, from its vertices.
@@ -430,9 +443,10 @@ pub fn emitter_codes(tris: &[EmitterTri], order: &[u32], tree: Option<&ltree::Li
 }
 
 /// Emitter CDF entries (its emitter's index in `tris`: bits, normalized cumulative weight, weight, area), one per
-/// emitter in `order` (`emitter_order`); then the guide table; the total weight and the total without light LOD
-/// (Params::emit_power). Weight = area x emissive luminance x object power (x light LOD). Triangles switched off
-/// keep a zero-weight entry.
+/// emitter in `order` (`emitter_order`); then the guide table; then the header the kernel reads the totals from
+/// (`emitter_header`: the total weight here, the tail's share for whoever has the tree); the total weight and the
+/// total without light LOD (Params::emit_power). Weight = area x emissive luminance x object power (x light LOD).
+/// Triangles switched off keep a zero-weight entry.
 /// Guide table (the cutpoint method): EMITTER_GUIDE + 1 indices, four per vec4 (bits); index k is where the kernel's
 /// binary search lands for u = k / EMITTER_GUIDE, so a draw u only searches between the indices of its bucket and the
 /// next, and finds the same entry as a search over the whole CDF.
@@ -464,7 +478,15 @@ pub fn emitter_cdf(tris: &[EmitterTri], order: &[u32], materials: &[scene::GpuMa
         })
         .collect();
     out.extend(guide.chunks(4).map(|c| std::array::from_fn(|j| f32::from_bits(c.get(j).copied().unwrap_or(0)))));
+    out.push([total, 0.0, 0.0, 0.0]);
     (out, total, power)
+}
+
+/// Where the emitter table of `n` emitters has its header (pathtrace.wgsl `emitter_totals`): after the entries and
+/// the guide. (The total weight, the share of it outside the light tree: `emitter_draw` takes the tail with that
+/// probability.)
+pub fn emitter_header(n: usize) -> usize {
+    n + (EMITTER_GUIDE + 1).div_ceil(4)
 }
 
 /// Height fog and volumetric fog kernel parameters (`Params::fog`, `fog_color`, `vol`, `vol2`).
@@ -650,9 +672,10 @@ pub fn prepare_as(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(String, 
         g.code = code;
     }
     let emitter_runs = EmitterRuns::of(&emitter_tris);
-    let (emitters, total, _) = emitter_cdf(&emitter_tris, &order, &sc.materials, &sc.objects, sc.object_stride(), [0.0; 4], EmitterCull::default());
+    let (mut emitters, total, _) = emitter_cdf(&emitter_tris, &order, &sc.materials, &sc.objects, sc.object_stride(), [0.0; 4], EmitterCull::default());
     // The moving emitters (after the tree's in the CDF) are picked with the probability of their share of power.
     let ltree_param = light_tree.as_ref().map_or([0.0; 4], |t| [0.0, f32::from_bits(t.order.len() as u32), if total > 0.0 { ((total - t.power) / total).max(0.0) } else { 0.0 }, ltree::RIS_OFFLINE as f32]);
+    emitters[emitter_header(emitter_tris.len())][1] = ltree_param[2];
 
     // Sky / environment.
     let t = Instant::now();
@@ -697,7 +720,7 @@ pub fn prepare_as(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(String, 
         size: [sc.width, sc.height, 0, rng_seed()],
         // (The preset's and the exposure's: `Params::set_preset`; the sky's: `SkyBaked::write`; the environment's:
         // `EnvSettings::write`. Below.)
-        counts: [sc.lights.len() as u32, if total > 0.0 { emitter_tris.len() as u32 } else { 0 }, 0, 0],
+        counts: [sc.lights.len() as u32, emitter_tris.len() as u32, 0, 0],
         env: [0.0, 0.0, 0.0, -1.0],
         misc: [0.0, total, 0.0, 0.0],
         sky_color: [0.0; 4],
@@ -929,24 +952,30 @@ pub struct SkyBaked {
     pub has_env: bool,
     pub hdri: [f32; 4],
     pub sun: Option<Vec3>,
+    /// A planet's limb row (`sky::SkyBake::horizon_v`), 0 otherwise: `Params::sky_color[3]`.
+    pub horizon_v: f32,
 }
 
-/// Bakes a scene's sky (`cloud_cover`: an atmosphere's; `altitude`: the camera's, m). The last atmosphere and the last
-/// gradient are kept: edits that leave the sky's inputs as they were reuse the bake.
+/// Bakes a scene's sky (`cloud_cover`: an atmosphere's; `altitude`: the camera's, m, unless the sky names a planet's
+/// own). The last atmosphere and the last gradient are kept: edits that leave the sky's inputs as they were reuse the
+/// bake.
 pub fn bake_sky(sky: &scene::SkyData, cloud_cover: f32, altitude: f32) -> SkyBaked {
     match sky {
-        scene::SkyData::Atmosphere { sun_dir, sun_lux, rayleigh, mie, g: mie_g, ground, dynamic, glow, .. } => {
+        scene::SkyData::Atmosphere { sun_dir, sun_lux, rayleigh, mie, g: mie_g, ground, dynamic, glow, altitude: planet } => {
             static LAST: std::sync::Mutex<Option<(Vec<u32>, std::sync::Arc<sky::SkyBake>)>> = std::sync::Mutex::new(None);
-            let alt = altitude;
+            let (alt, horizon) = match planet {
+                Some(a) => (*a, sky::Horizon::Planet),
+                None => (altitude, sky::Horizon::Level),
+            };
             let (bw, bh) = if *dynamic { sky::DYNAMIC_SKY } else { (1024, 512) };
-            let key: Vec<u32> = [*rayleigh, *mie, *mie_g, ground.x, ground.y, ground.z, sun_dir.x, sun_dir.y, sun_dir.z, sun_lux.x, sun_lux.y, sun_lux.z, alt, glow.uniform.x, glow.uniform.y, glow.uniform.z, glow.horizon.x, glow.horizon.y, glow.horizon.z, glow.height, bw as f32, cloud_cover].iter().map(|f| f.to_bits()).collect();
+            let key: Vec<u32> = [*rayleigh, *mie, *mie_g, ground.x, ground.y, ground.z, sun_dir.x, sun_dir.y, sun_dir.z, sun_lux.x, sun_lux.y, sun_lux.z, alt, glow.uniform.x, glow.uniform.y, glow.uniform.z, glow.horizon.x, glow.horizon.y, glow.horizon.z, glow.height, bw as f32, cloud_cover, if planet.is_some() { 1.0 } else { 0.0 }].iter().map(|f| f.to_bits()).collect();
             let mut last = LAST.lock().unwrap();
             let bake = match last.as_ref() {
                 Some((k, b)) if *k == key => b.clone(),
                 _ => {
                     let atm = sky::Atmosphere::earth(*rayleigh, *mie, *mie_g, *ground);
-                    let b = std::sync::Arc::new(if *dynamic || !glow.is_zero() || cloud_cover > 0.0 {
-                        sky::bake_atmosphere_tables(&atm, &sky::SkyTables::new(&atm), *sun_dir, *sun_lux, alt, bw, bh, *glow, cloud_cover)
+                    let b = std::sync::Arc::new(if *dynamic || !glow.is_zero() || cloud_cover > 0.0 || planet.is_some() {
+                        sky::bake_atmosphere_tables(&atm, &sky::SkyTables::new(&atm), *sun_dir, *sun_lux, alt, bw, bh, *glow, cloud_cover, horizon)
                     } else {
                         sky::bake_atmosphere(&atm, *sun_dir, *sun_lux, alt, bw, bh)
                     });
@@ -954,7 +983,7 @@ pub fn bake_sky(sky: &scene::SkyData, cloud_cover: f32, altitude: f32) -> SkyBak
                     b
                 }
             };
-            SkyBaked { env: gpu::EnvMap { width: bake.width, height: bake.height, texels: bake.texels.clone().into() }, color: Vec3::ZERO, has_env: true, hdri: [0.0; 4], sun: Some(bake.sun_illuminance) }
+            SkyBaked { env: gpu::EnvMap { width: bake.width, height: bake.height, texels: bake.texels.clone().into() }, color: Vec3::ZERO, has_env: true, hdri: [0.0; 4], sun: Some(bake.sun_illuminance), horizon_v: bake.horizon_v }
         }
         scene::SkyData::Gradient(gr) => {
             static LAST: std::sync::Mutex<Option<(sky::Gradient, std::sync::Arc<sky::SkyBake>)>> = std::sync::Mutex::new(None);
@@ -967,15 +996,15 @@ pub fn bake_sky(sky: &scene::SkyData, cloud_cover: f32, altitude: f32) -> SkyBak
                     b
                 }
             };
-            SkyBaked { env: gpu::EnvMap { width: bake.width, height: bake.height, texels: bake.texels.clone().into() }, color: Vec3::ZERO, has_env: true, hdri: [0.0; 4], sun: None }
+            SkyBaked { env: gpu::EnvMap { width: bake.width, height: bake.height, texels: bake.texels.clone().into() }, color: Vec3::ZERO, has_env: true, hdri: [0.0; 4], sun: None, horizon_v: 0.0 }
         }
         scene::SkyData::Hdri { map, rotation, intensity, sky_light_intensity } => SkyBaked {
             env: map.clone(), color: Vec3::ZERO, has_env: true,
             hdri: hdri_params(*rotation, *intensity, *sky_light_intensity),
-            sun: None,
+            sun: None, horizon_v: 0.0,
         },
-        scene::SkyData::Color(c) => SkyBaked { env: gpu::EnvMap { width: 1, height: 1, texels: [[c.x, c.y, c.z, 1.0]].into() }, color: *c, has_env: false, hdri: [0.0; 4], sun: None },
-        scene::SkyData::None => SkyBaked { env: gpu::EnvMap { width: 1, height: 1, texels: [[0.0; 4]].into() }, color: Vec3::ZERO, has_env: false, hdri: [0.0; 4], sun: None },
+        scene::SkyData::Color(c) => SkyBaked { env: gpu::EnvMap { width: 1, height: 1, texels: [[c.x, c.y, c.z, 1.0]].into() }, color: *c, has_env: false, hdri: [0.0; 4], sun: None, horizon_v: 0.0 },
+        scene::SkyData::None => SkyBaked { env: gpu::EnvMap { width: 1, height: 1, texels: [[0.0; 4]].into() }, color: Vec3::ZERO, has_env: false, hdri: [0.0; 4], sun: None, horizon_v: 0.0 },
     }
 }
 
@@ -984,7 +1013,7 @@ impl SkyBaked {
     /// light-sampled (`floor`: `Prepared::env_nee_floor`). Returns the peak luminance before scaling.
     pub fn write(&self, p: &mut gpu::Params, floor: f32) -> f32 {
         p.env = [if self.has_env { 1.0 } else { 0.0 }, self.env.width as f32, self.env.height as f32, p.env[3]];
-        p.sky_color = [self.color.x, self.color.y, self.color.z, 0.0];
+        p.sky_color = [self.color.x, self.color.y, self.color.z, self.horizon_v];
         p.hdri = self.hdri;
         let brightest = sky_brightest(&self.env, self.color);
         write_sky_sampling(p, brightest, floor, self.has_env);
@@ -1464,7 +1493,8 @@ mod light_lod_tests {
         let (t, total, _) = emitter_cdf(&tris, &emitter_order(&tris, None), &mats, &[], 3, [20.0, 0.0, 30.0, 10.0], EmitterCull::default());
         let n = tris.len() as u32;
         assert!(total > 0.0);
-        assert_eq!(t.len(), tris.len() + (EMITTER_GUIDE + 1).div_ceil(4));
+        assert_eq!(t.len(), emitter_header(tris.len()) + 1);
+        assert_eq!(t[emitter_header(tris.len())], [total, 0.0, 0.0, 0.0]);
         // pathtrace.wgsl: the search over [lo, hi), the guide table, emitter_pick.
         let search = |mut lo: u32, mut hi: u32, u: f32| {
             while lo < hi {
