@@ -1776,14 +1776,35 @@ particles are lit from the cache's voxels; past a camera hit's own decisions the
 signal, unfiltered: as the surface's light it was divided by the surface's albedo and filtered with it), as the
 aerial haze is; its attenuation and its sampled scattering from lights are still the path's.
 
-A live frame is two passes of the kernel. `first_hit` traces every pixel's camera ray, once a frame (one jitter,
-no lens: the frame's samples share it), and leaves the hit (`first_hits`, 32 bytes a traced pixel: distance,
-barycentrics, triangle, instance, part) and its motion vector, which needs no material. `main` starts each path
-from that record and evaluates the surface there once; the guides that need the material (albedo, normal,
+A live frame's paths are two passes of the kernel. `first_hit` traces every pixel's camera ray, once a frame (one
+jitter, no lens: the frame's samples share it), and leaves the hit (`first_hits`, 32 bytes a traced pixel:
+distance, barycentrics, triangle, instance, part) and its motion vector, which needs no material. `main` starts
+each path from that record and evaluates the surface there once; the guides that need the material (albedo, normal,
 roughness) stay its to write. What needs this frame's depth and motion before the lighting has its place between
 the two. Both layouts; an offline render is one pass. Measured before it was written, twelve heavy clips: the
 split alone +0.4 % of a frame's GPU time, within the runs' spread (two of them +2 %, not explained); with the
 first pass evaluating the surface too, for the guides, +5 %.
+
+The lights a camera hit resamples have a pass of their own after the paths, `direct`: the emitters, and the local
+lights past those a camera hit sums exactly (more than eight that cast shadows). `main` leaves the surface it
+evaluated there in the first pass's buffer, after the hits and the chains (`surf_store`, 64 bytes a traced pixel:
+its place, its colour and the path's weight as they are, its normals and its material's numbers in fewer bits), and
+takes the rest of the hit's direct light itself: the directional lights, the local lights summed exactly, the sky.
+The pass lights that surface with the same estimators and the sample's own numbers, and adds the diffuse and the
+specular part to the pixel's signals. The frame says when it runs (`Params::jitter.w`): in a scene that has such
+lights; and while none of them is on, the paths leave no surface and the pass returns at once. Both layouts, no
+buffer more. `THREERT_DIRECT_PASS=0`: the paths light the hit themselves (A/B).
+
+Measured on twelve clips against the build before, the two alternated (an M4, 960 × 540): the pictures as they were
+(ΔE against offline, the change from a frame to the next and the detail the same on each), and a frame's GPU time:
+a night street with its crowd −14.3 %, a city into the night −7.2 %, a hall of small emitters, a room of neon
+tubes, a colour lab and a gallery −4.1 to −4.2 %, a jeweller's window −1.3 %, a still room of 768 lamps +1.4 %;
+four without such lights, or with theirs off by day, 0.0 to +1.5 %. With many such lights a frame is shorter for
+the pass (why was not measured); what the split costs is the surface written and read and a dispatch, so it is
+taken only where there is something to resample. Every sampled light in the pass, tried first with the surface as 112
+bytes, cost a sunlit garden 8.8 % of its frame (no such light at all), a house by day 8.6 % (its lamps off) and a
+softbox over glass 5.8 % (one light, summed exactly, its shadow ray through the glass). The same split of all of a
+camera hit's direct light was tried and left on 2026-11-07, when it cost a district of signs 4 % (docs/ROADMAP.md).
 
 A pixel on a mirror has the surface the mirror shows. Where the camera hit has a mirror's lobe alone (roughness
 under 0.025, metalness 1, no glass, no coat), `first_hit` follows the reflection, through 8 mirrors at most and all

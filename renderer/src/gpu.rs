@@ -142,7 +142,7 @@ pub struct Params {
     pub fog_color: [f32; 4], // ambient inscattering radiance rgb, max opacity
     pub vol: [f32; 4],       // volumetric scattering albedo (0 = off), phase anisotropy, extinction scale in range, -
     pub vol2: [f32; 4],      // volumetric albedo tint rgb, range (m, 0 = unlimited)
-    pub jitter: [f32; 4],    // live: this frame's sub-pixel jitter x, y (every camera ray's); ray tracing off (1); -
+    pub jitter: [f32; 4],    // live: this frame's sub-pixel jitter x, y (every camera ray's); ray tracing off (1); the lights a camera hit resamples in a pass of their own (1: `direct`)
     pub cache: [f32; 4],     // live radiance cache (1 = on), history cap in samples, history cap in frames, -
     pub motion: [f32; 4],    // live motion vectors: 1 = on; `render --signals`; software traversal's units: the top tree's root, their count (bits)
     /// Light LOD (live; `emitter_lod`): reference position, d0 (0 = off).
@@ -1583,6 +1583,10 @@ impl CacheBuffers {
 /// The kernel's group-1 buffers: the radiance cache, what the live passes read of a trace (live/targets.rs
 /// `Targets`: the specular-lobe rays, the motion vectors, the directional lights' direct light) and the light tiles'
 /// lists. In the merged layout they are the sections of one buffer (`heap::Live`).
+/// A camera hit's surface as the paths leave it for the passes that light it (pathtrace.wgsl `surf_store`, `SURF_VECS`
+/// vec4s): its place, its normals, its material's numbers, what reaches the camera of its light.
+pub const SURFACE_BYTES: u64 = 64;
+
 pub struct KernelBufs {
     pub cache: CacheBuffers,
     pub refl: Buf,
@@ -1590,8 +1594,10 @@ pub struct KernelBufs {
     pub direct: Buf,
     pub lists: Buf,
     /// A live frame's camera hits, 32 bytes a traced pixel (pathtrace.wgsl `first_store`), and in a scene with a
-    /// mirror 96 more for a mirror chain (`Chain`): its first pass writes them, its paths start from them. Of the
-    /// view's size at 32 bytes until a frame makes it for what it traces (`with_first`).
+    /// mirror 96 more for a mirror chain (`Chain`): its first pass writes them, its paths start from them. After
+    /// them the surface each path found there, `SURFACE_BYTES` a traced pixel (`surf_store`): the paths write it,
+    /// the pass that lights it reads it (`direct`). Of the view's size at 32 bytes until a frame makes it for what
+    /// it traces (`with_first`).
     pub first: Buf,
     /// The pixels a sample's trace leaves for `finish` (their count, then `DEFERRED_BYTES` each): the layout as
     /// written only. Of one record until a live view makes it for its traced size (`deferred_buffer`).
@@ -4666,7 +4672,7 @@ mod tests {
             let sun = v(hwrt, KernelSwitches { last_sun: true, ..Default::default() });
             assert_eq!((sun.matches("radiance += dz;").count(), sun.matches("fn sun_light(").count(), sun.matches("sun_light(s, lobes(").count()), (1, 1, 1));
             assert!(!plain.contains("sun_light"));
-            assert_eq!(lit.matches("env_on = take_env && has_env && !lights_only;").count(), 1);
+            assert_eq!(lit.matches("env_on = take_env && has_env && !lights_only && dl_part != DL_SAMPLED;").count(), 1);
             assert_eq!(lit.contains("let steps = 4u;"), hwrt);
             assert_eq!(v(hwrt, KernelSwitches { cutout_lite: 2, ..Default::default() }) == plain, !hwrt);
         }

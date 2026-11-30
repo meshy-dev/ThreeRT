@@ -158,7 +158,7 @@ impl LiveCore {
             return;
         }
         // (What a frame asks: as the load makes them, and the guides and the translucency pass where it has them.)
-        let mut passes: Vec<&'static str> = vec!["first_hit"];
+        let mut passes: Vec<&'static str> = vec!["first_hit", "direct"];
         if !self.g.merged {
             passes.push("finish");
         }
@@ -328,6 +328,8 @@ impl LiveCore {
         let finish = self.targets.kernel.deferred.as_ref().filter(|_| self.cache.is_some()).map(|d| (g.kernel_pass(kernel, "finish"), d));
         // The frame's camera rays, before its paths (pathtrace.wgsl `first_hit`).
         let first = g.kernel_pass(kernel, "first_hit");
+        // The lights a camera hit resamples, after a sample's paths (pathtrace.wgsl `direct`).
+        let direct = g.kernel_pass(kernel, "direct");
         // This frame's sub-pixel jitter (Halton 2, 3), every camera ray's: 8 phases at
         // full resolution, as many more as an output pixel has fewer traced ones (8 / scale^2: the upscaler needs each
         // output pixel visited), in the 12 bits a side the samples carry it in.
@@ -362,7 +364,12 @@ impl LiveCore {
             if let Some(u) = &self.sc.up.units {
                 (p.motion[2], p.motion[3]) = (f32::from_bits(u.layout.top_first), f32::from_bits(u.count));
             }
-            p.jitter = [jitter.0, jitter.1, if self.rays { 0.0 } else { 1.0 }, 0.0];
+            // The lights a camera hit resamples, in a pass of their own after the paths: where the scene has such
+            // lights (emitters; more shadow-casting local lights than a camera hit sums exactly: pathtrace.wgsl
+            // `local_lights`). The kernel's paths leave their surfaces for it when told so.
+            let (local, casting) = (p.counts[0] - p.counts2[0], p.counts[0] - p.counts2[3]);
+            let apart = self.direct_pass && (p.counts[1] > 0 || local.min(casting) as usize > gpu::RIS_EXACT);
+            p.jitter = [jitter.0, jitter.1, if self.rays { 0.0 } else { 1.0 }, apart as u32 as f32];
             if moving {
                 p.motion[0] = 1.0;
             }
@@ -457,6 +464,10 @@ impl LiveCore {
                 if let Some((f, _)) = &finish {
                     pass.set_pipeline(f);
                     pass.dispatch_workgroups(gpu::DEFERRED_ROW / 64, (iw * ih).div_ceil(gpu::DEFERRED_ROW), 1);
+                }
+                if apart {
+                    pass.set_pipeline(&direct);
+                    pass.dispatch_workgroups(iw.div_ceil(8), ih.div_ceil(8), 1);
                 }
                 // Participating media: their volume voxels trained after the trace (pathtrace.wgsl media_train), and
                 // camera rays through media once the frame's samples are traced (media_composite). In the trace's pass

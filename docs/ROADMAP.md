@@ -1791,7 +1791,8 @@ pipeline. The real-time pipeline moves toward Lumen's structure — split signal
        - It also covers the rest of the way to 16.7 ms on the district, about 2.7 ms. Geometry LOD does not change
          the GPU time: 19.23 ms with the outer blocks gone entirely vs 19.38 with only their light sources gone.
     5. Streaming (§ 5 item 5): first frame ≤ 3 s, no frame over 50 ms. The first frame is met without it (§ 5).
-  - Tried 2026-11-07, not merged.
+  - Tried 2026-11-07, not merged. (The split was taken up again on 2026-11-30 for the resampled lights alone:
+    § 1a, "The samples' noise that is left is direct light".)
     - The split itself (branch `direct-pass`):
       - What it does: the trace leaves each camera hit's surface in a buffer and skips direct_light there; a pass of
         its own (`direct`) lights it with the same estimators.
@@ -2356,6 +2357,47 @@ frame and noise does not, so evidence gathered over frames would tell them apart
 over larger regions would find a change that is slow and everywhere (that afternoon's light), which the bound on the
 history only contains. Test: `a_noisy_picture_holds_from_frame_to_frame` (thirty-six lamps a centimetre wide before a
 wall, the camera drifting: the 4 × 4 means change 1.45 steps a frame before, 1.10 now). Not checked on Vulkan.
+
+**The samples' noise that is left is direct light; a camera hit's resampled lights in a pass of their own
+(2026-11-30).** What the two night clips' change still holds was located by switches that take one part of a path
+sixteen times over and leave the rest (in a clone, none of them merged; the measure and the conditions above; one
+keyframe pair, which another random sequence alone moves by about 5 %):
+
+| | as it is | the camera hit's direct light (its sampled lights, the emitters its BSDF ray finds) | the sampled lights of the vertices past it | whole paths | the scene |
+|---|---|---|---|---|---|
+| the street with its crowd | 1.02 | 0.66 | 0.99 | 0.62 | 0.54 |
+| the hall | 0.85 | 0.89 | 0.68 | 0.64 | 0.52 |
+| the still room | 0.033 | 0.033 | 0.022 | 0.029 | |
+
+It is direct light in both: the street's at the camera hit, the hall's at the vertices after it (what a reflection
+shows, the radiance cache's points). Light of more bounces is a few percent of either. Two ways of asking that do
+not answer, tried first: the denoised signals taken apart before the upscaler (under sixteen paths a pixel their
+own change falls 5 to 13 %, the picture's 25 to 39 %: before the upscaler the change is mostly the jitter's), and
+tracing at full resolution for the camera ray's share (the filters are then narrower in the picture: the hall and
+the room read more).
+
+- **Not merged: more of the light tree's candidates at the vertices past the camera hit**, which take one draw
+  where a camera hit resamples 8. With 4 / 8 / 16 there and the one shadow ray the hall reads 0.76 / 0.69 / 0.67,
+  all that sixteen shadow rays gave, and its ΔE goes 3.24 → 3.00. But with 8 a city into the night, a room of neon
+  tubes and a colour lab pay 6.3 / 6.2 / 4.4 % of a frame for pictures that do not change: a candidate is a descent
+  of the tree, a triangle read and a BSDF. At the cache's points alone the hall reads 0.74 for 2.2 to 2.5 % of
+  those frames; at a reflection's hit alone 0.80 for 2.3 to 4.5 %. More candidates there have to cost less than a
+  descent each.
+- **The camera hit's resampled lights in a pass of their own** (`direct`; docs/RUNTIME.md "The live architecture"):
+  the emitters and the local lights past those summed exactly, lit after the paths at the surface they leave, by
+  the same estimators. The pictures as before on twelve clips; a frame's GPU time: a night street with its crowd
+  −14.3 %, a city into the night −7.2 %, a hall of small emitters, a room of neon tubes, a colour lab and a gallery
+  −4.1 to −4.2 %, a jeweller's window −1.3 %, a still room of 768 lamps +1.4 %; four without such lights, or with
+  theirs off by day, 0.0 to +1.5 %. It is the split that was left on 2026-11-07 (§ 1 "Tried 2026-11-07, not
+  merged": a district +4 %), taken now only where a scene has something to resample: with every sampled light in it
+  a sunlit garden paid 8.8 %, a house by day 8.6 %, a softbox over glass 5.8 %. It is also where samples kept from
+  frame to frame and shared between pixels would run. Whether those earn their place is not measured: the sixteen-
+  times figures are ceilings, and the one experiment of the kind here (2026-11-06, removed 2026-11-13) gained
+  nothing by its measures, before the light tree. Unit suite 292, render suite 273; `bench-ghosting --quick
+  --check`, `bench-object-ghosting` and `bench-temporal --shot edit` as before. Test:
+  `a_camera_hits_lights_in_their_own_pass_are_the_paths` (a wall under thirty-six small lamps and fifteen point
+  lights: the pass's picture 0.02 steps of 255 from the paths' own, at the view's size and at half of it, under
+  both traversals). Not checked on Vulkan, nor in a browser.
 
 **The live passes from one place (2026-11-14, after it).** A buffer and a pass more (the locks' carry, above) took
 seven edits that had to agree: the declaration in live.wgsl, the bind group layout's entries, the pass list, the

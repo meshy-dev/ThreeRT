@@ -5473,3 +5473,53 @@ fn a_noisy_picture_holds_from_frame_to_frame() {
     assert!(lit > 10.0, "the lamps light the wall: the picture's mean is {lit:.1}");
     assert!(change < 1.25, "the picture's 4 x 4 means change {change:.3} steps from a frame to the next");
 }
+
+/// The lights a camera hit resamples, in a pass of their own after the paths (pathtrace.wgsl `direct`, from the
+/// surface the paths leave there), light it as the paths did themselves: a wall under thirty-six lamps a centimetre
+/// wide and fifteen point lights (twelve cast shadows, more than are summed exactly: resampled), the same picture
+/// either way, at the view's size and at half of it. The two take the same samples; the pass has the surface's
+/// normals and its material's numbers in fewer bits (0.02 steps of 255 here).
+#[test]
+fn a_camera_hits_lights_in_their_own_pass_are_the_paths() {
+    let presets = crate::default_presets_dir();
+    let shot = |apart: bool, scale: f32| -> Option<(Vec<u8>, u64, bool)> {
+        let mut w = world();
+        w.set_visible(20, false).unwrap();
+        w.set_material(6, serde_json::from_value(serde_json::json!({ "name": "spark", "color": [0.0, 0.0, 0.0], "opacity": 1, "metalness": 0, "roughness": 1, "emissive": [1, 0.8, 0.6], "emissiveIntensity": 4000.0, "doubleSided": true })).unwrap());
+        w.set_geometry(7, Geometry { positions: vec![-0.005, -0.005, 0.0, 0.005, -0.005, 0.0, 0.005, 0.005, 0.0, -0.005, 0.005, 0.0], normals: [0.0, 0.0, 1.0].repeat(4), uvs: vec![0.0; 8], indices: vec![0, 1, 2, 0, 2, 3], groups: vec![], colors: vec![] }).unwrap();
+        for i in 0..36u32 {
+            w.set_object(100 + i, format!("spark {i}"), None, Kind::Mesh { geometry: 7, material: 6, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(100 + i, Vec3::new(-0.75 + 0.3 * (i % 6) as f32, -0.75 + 0.3 * (i / 6) as f32, 0.15), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        }
+        // (Twelve that cast shadows: resampled, the pass's. Three that cast none: summed exactly, the paths' still.)
+        for i in 0..15u32 {
+            let lamp = serde_json::from_value(serde_json::json!({ "type": "point", "color": [0.6, 0.8, 1.0], "castShadow": i < 12, "intensity": 40.0, "radius": 0.02, "range": 0.0 })).unwrap();
+            w.set_object(200 + i, format!("lamp {i}"), None, Kind::Light(lamp), true, false).unwrap();
+            w.set_transform(200 + i, Vec3::new(-0.8 + 0.5 * (i % 4) as f32, -0.6 + 0.6 * (i / 4) as f32, 0.6), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        }
+        let mut live = match gpu::Gpu::new().and_then(|g| LiveCore::new(g, &w, Path::new("."), &presets, 96, 54)) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("skipped: {e}");
+                return None;
+            }
+        };
+        live.direct_pass = apart;
+        live.set_scale(scale);
+        let p = picture(&mut live, 32);
+        let made = live.g.kernel_passes_made().contains(&"direct");
+        Some((p, live.targets.kernel.first.size, made))
+    };
+    // (At half the size too: the first pass's buffer, of the view's size at first, has the room there unasked.)
+    for scale in [1.0, 0.5] {
+        let Some((own, room, made)) = shot(true, scale) else { return };
+        let Some((paths, room_paths, _)) = shot(false, scale) else { return };
+        let Some((again, _, _)) = shot(true, scale) else { return };
+        let (lit, d, run) = (region_mean(&own, [0, 0, 96, 54]), apart(&own, &paths), apart(&own, &again));
+        eprintln!("OWN PASS at {scale}: the picture's mean {lit:.1}; {d:.3} steps from the paths' own, {run:.3} from another run of itself; the first pass's buffer {room} bytes for {room_paths}");
+        assert!(made, "the pass was made");
+        assert!(room >= room_paths, "the surfaces' room");
+        assert!(lit > 20.0, "the lamps light the wall: the picture's mean is {lit:.1}");
+        assert!(d < run + 0.1, "at {scale} the pass's picture is {d:.3} steps from the paths' own ({run:.3} between two runs of the pass)");
+    }
+}
