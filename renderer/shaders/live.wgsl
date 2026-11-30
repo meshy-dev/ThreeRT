@@ -1522,8 +1522,8 @@ const UP_ONSET: f32 = 4.0;
 const UP_GONE: f32 = 0.05;
 // How many of its own standard errors the mean distance of the samples around a traced pixel stands from zero before
 // it counts as a finding against the history, and from where it counts in full (`reject`).
-const UP_FINDING: f32 = 2.0;
-const UP_CERTAIN: f32 = 4.0;
+const UP_FINDING: f32 = 2.5;
+const UP_CERTAIN: f32 = 5.0;
 const UP_STALE: f32 = 0.05;
 
 // History rejection at the render resolution (where UE's TSR judges its history too), in two passes. What a frame
@@ -1823,14 +1823,25 @@ fn judge(@builtin(global_invocation_id) gid: vec3<u32>) {
 // bright sample or two among the nine passed for a change: the history was corrected by noise and dropped, anew every
 // frame where the light is sparse. The change of a picture's 4 x 4 block means from a frame to the next, luma of 255,
 // at 960 x 540 and half resolution on an M4, 2026-11-29, before / after / the scene's own (two offline renders a frame
-// apart): a night street with a crowd, the camera drifting, 1.39 / 1.01 / 0.54; a hall of moving machines 1.20 / 0.85
-// / 0.52; a still room of lamps 0.043 / 0.033 / 0. With every sample four times over the rule before read 0.91 and
-// 0.90 to 1.00: the excess was the samples' noise. The thresholds are the highest at which what a moving object leaves
-// behind is no worse (bench-object-ghosting: of sixteen moments fifteen as before or better, one 1.5 % more). At 2.5
-// and 5 the three clips read 0.76, 0.72, 0.024 and that error 1 to 9 % more; at 3 and 6, 0.63, 0.67, 0.024 and 5 to
-// 18 % more, a thrown lamp's trail 105 pixels for 59 a tenth of a second after it stops; at 1.5 and 3 the street
-// reads 1.61. A change keeps its sign from frame to frame and noise does not: within one frame they are told no
-// further apart. Over 7 x 7 samples: the same as over 5 x 5. The frame's time is as it was, clips alternated.)
+// apart): a night street with a crowd, the camera drifting, 1.39 / 1.01 / 0.54; a hall of moving machines 1.20 / 0.85 /
+// 0.52; a still room of lamps 0.043 / 0.033 / 0. With every sample four times over the rule before read 0.91 and 0.90
+// to 1.00: the excess was the samples' noise. The thresholds were first 2 and 4, the highest at which what a moving
+// object leaves behind was no worse (bench-object-ghosting: of sixteen moments fifteen as before or better, one 1.5 %
+// more). They are 2.5 and 5 since 2026-12-01, for what the picture does while the camera moves, which those clips,
+// their cameras all but still, do not show. Two scenes recorded in lockstep at 60 frames a second (1280 x 720, half
+// resolution, an M4) while the camera turns at 40 degrees a second, strafes, orbits and stops from 8 m/s; the same
+// measure over the six frames after a move ends, at 2 and 4 / 2.5 and 5 / 3 and 6 / under MetalFX's upscaler given the
+// same denoised frames. The street, nothing in it moving: after the turn 0.63 / 0.43 / 0.34 / 0.38, the strafe 0.92 /
+// 0.63 / 0.51 / 0.48, the stop 1.00 / 0.67 / 0.49 / 0.44, and before any move 0.18 / 0.13 / 0.12 / 0.30. The hall, its
+// machines moving throughout: 1.95 / 1.52 / 1.29 / 1.13, 2.78 / 2.25 / 1.94 / 1.88, 2.38 / 1.96 / 1.73 / 2.16, and 1.65
+// / 1.41 / 1.28 / 1.22. Against offline renders of nine moments of the hall's moves the picture's ΔE is within 0.05 of
+// what it was (mid-turn 4.81 → 4.82, as the camera stops 5.65 → 5.67) and it has 1 to 5 % less of their detail
+// (mid-turn 0.462 → 0.453). The three clips read 0.75, 0.72, 0.025. The price is what a moving object leaves behind: 3
+// to 12 % more over the sixteen moments (5.9 % in the mean), its trails as long to within five pixels but for a thrown
+// lamp's as it stops (259 → 275). At 3 and 6 that is 6 to 22 % more (11.2 %), and the lamp's trail a tenth of a second
+// after its stop 95 pixels for 64. At 1.5 and 3 the street reads 1.61. A change keeps its sign from frame to frame and
+// noise does not: within one frame they are told no further apart. Over 7 x 7 samples: the same as over 5 x 5. The
+// frame's time is as it was, clips alternated.)
 @compute @workgroup_size(8, 8, 1)
 fn reject(@builtin(global_invocation_id) gid: vec3<u32>) {
     let iw = i32(L.isz.x);
