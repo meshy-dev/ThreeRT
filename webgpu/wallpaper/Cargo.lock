@@ -942,6 +942,7 @@ dependencies = [
 [[package]]
 name = "pocket-drivers"
 version = "0.17.0"
+source = "git+https://github.com/pocket-nexus/pocketjs?rev=72b7d9a8521b7e1aac55c9f1358853ded2076bce#72b7d9a8521b7e1aac55c9f1358853ded2076bce"
 dependencies = [
  "pocket-spec",
 ]
@@ -949,6 +950,7 @@ dependencies = [
 [[package]]
 name = "pocket-guest-jsc"
 version = "0.17.0"
+source = "git+https://github.com/pocket-nexus/pocketjs?rev=72b7d9a8521b7e1aac55c9f1358853ded2076bce#72b7d9a8521b7e1aac55c9f1358853ded2076bce"
 dependencies = [
  "log",
  "pocket-drivers",
@@ -958,6 +960,7 @@ dependencies = [
 [[package]]
 name = "pocket-media"
 version = "0.17.0"
+source = "git+https://github.com/pocket-nexus/pocketjs?rev=72b7d9a8521b7e1aac55c9f1358853ded2076bce#72b7d9a8521b7e1aac55c9f1358853ded2076bce"
 dependencies = [
  "pocket-spec",
 ]
@@ -965,6 +968,7 @@ dependencies = [
 [[package]]
 name = "pocket-package"
 version = "0.17.0"
+source = "git+https://github.com/pocket-nexus/pocketjs?rev=72b7d9a8521b7e1aac55c9f1358853ded2076bce#72b7d9a8521b7e1aac55c9f1358853ded2076bce"
 dependencies = [
  "pocket-drivers",
  "pocket-spec",
@@ -973,6 +977,7 @@ dependencies = [
 [[package]]
 name = "pocket-render"
 version = "0.17.0"
+source = "git+https://github.com/pocket-nexus/pocketjs?rev=72b7d9a8521b7e1aac55c9f1358853ded2076bce#72b7d9a8521b7e1aac55c9f1358853ded2076bce"
 dependencies = [
  "pocket-drivers",
  "pocket-spec",
@@ -981,6 +986,7 @@ dependencies = [
 [[package]]
 name = "pocket-runtime"
 version = "0.17.0"
+source = "git+https://github.com/pocket-nexus/pocketjs?rev=72b7d9a8521b7e1aac55c9f1358853ded2076bce#72b7d9a8521b7e1aac55c9f1358853ded2076bce"
 dependencies = [
  "pocket-drivers",
  "pocket-package",
@@ -992,10 +998,12 @@ dependencies = [
 [[package]]
 name = "pocket-spec"
 version = "0.17.0"
+source = "git+https://github.com/pocket-nexus/pocketjs?rev=72b7d9a8521b7e1aac55c9f1358853ded2076bce#72b7d9a8521b7e1aac55c9f1358853ded2076bce"
 
 [[package]]
 name = "pocketjs-core"
 version = "0.17.0"
+source = "git+https://github.com/pocket-nexus/pocketjs?rev=72b7d9a8521b7e1aac55c9f1358853ded2076bce#72b7d9a8521b7e1aac55c9f1358853ded2076bce"
 dependencies = [
  "pocket-drivers",
  "pocket-media",
@@ -2186,15 +2194,3 @@ checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
 dependencies = [
  "zune-core",
 ]
-
-[[patch.unused]]
-name = "threert-net"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "threert-pocket-host"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "pocket-wgpu-render"
-version = "0.17.0"
