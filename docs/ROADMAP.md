@@ -2517,6 +2517,32 @@ The firefly cut on a young diffuse history takes 4 to 5 % of the hall's diffuse 
 history) is not explained. The recordings and their measures were made outside the repository. Not checked on
 Vulkan, nor in a browser.
 
+**A history that moves is resampled with the Catmull-Rom kernel (2026-12-02, after it).** In motion both denoisers
+fetched their histories bilinearly: the mean of four pixels at a new sub-pixel offset every frame, a blur that adds
+up over a history's length (the bounds on a moving history's length, `moving_frames`, are there for it).
+
+- Where the 4 × 4 pixels around the position, less the corners, all show this surface, the diffuse history (from the
+  length at which it is fetched at its pixel's centre, 16 frames) and the specular one (from 8 frames, at either of
+  its two places) are resampled with the Catmull-Rom kernel, held within the range of the four pixels around the
+  position: the kernel's negative lobes ring at a steep edge. Elsewhere, and for the histories' lengths and moments,
+  bilinearly as before. Standing still nothing is resampled and nothing changes.
+- Measured as the entry above and after its change (an M4 at half resolution). Of the offline render's detail the
+  street's picture has mid-turn 0.451 → 0.458, as the turn stops 0.380 → 0.392, mid-strafe 0.454 → 0.461, stopping
+  from 8 m/s 0.374 → 0.382, along its walk 0.351 → 0.364, 0.403 → 0.410 and 0.371 → 0.381; its ΔE at those moments
+  2.86 → 2.83, 2.61 → 2.54, 3.22 → 3.18, 3.61 → 3.60, 3.94 → 3.86, 4.07 → 3.98, 4.90 → 4.79. The hall: 1 to 2 % more
+  of the detail in its moves (mid-turn 0.453 → 0.461, along its path 0.396 → 0.402), ΔE 0 to 1 % less, its light
+  against offline 0 to 2 % more. The change from a frame to the next after a move: the street's 4 × 4 block means the
+  same, the hall's 0 to 1 % less; per pixel 0 to 1 % more in both.
+- What it costs. Twelve clips against offline: eleven within 0.01 in ΔE; metals and gems on a turntable ΔE 2.37 →
+  2.32 with 4 % more of the detail (0.298 → 0.311), and their whole pixels' change from a frame to the next 1.35 →
+  1.46. `bench-ghosting --quick --check` passes: a tenth of a second after the stop 1.39 → 1.46, mid-strafe 1.31 →
+  1.28, the others within 0.02. `bench-object-ghosting`: ΔE the same at all sixteen moments; the thrown lamp's trail a
+  tenth of a second after its flight 74 → 105 pixels at the same ΔE (3.67, 3.66). Frame time over the twelve clips
+  from 1.4 % less to 0.3 % more. Unit suite 292, render suite 273.
+
+Not done: the bounds on a moving history's length were set for the bilinear tap's blur and are as they were. Not
+checked on Vulkan, nor in a browser.
+
 **The live passes from one place (2026-11-14, after it).** A buffer and a pass more (the locks' carry, above) took
 seven edits that had to agree: the declaration in live.wgsl, the bind group layout's entries, the pass list, the
 buffers' sizes and order, the bind group's entries, the dispatch grid (in two copies), and the merged layout's table.
