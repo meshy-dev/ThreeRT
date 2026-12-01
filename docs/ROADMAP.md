@@ -2468,6 +2468,55 @@ too bright against offline and 2.6 to 2.7 times a tenth of a second on, a denois
 included: that is before reconstruction, and was not looked into. The recordings and their measures were made outside
 the repository. Not checked on Vulkan, nor in a browser.
 
+**Which of a reflection's two histories counts is not the frame's samples' to say (2026-12-02).** The entry above
+measured what the picture changes by while the camera moves; this one, the light it holds. The same two recordings
+(the street at night, the hall of machines; an M4 at half resolution), each frame's display-linear luminance over the
+offline render's of the same instant: the street 1.00 standing still, 0.97 mid-strafe, 1.02 as the camera stops from
+8 m/s; the hall 0.90, 0.85 and 0.87. The hall loses light while the camera moves through it.
+
+Where it goes. The hall's frames taken apart, linear sums against the offline render's, without what the camera ray
+sees directly (its lamps are hundreds of times the frame's mean, and white on the display either way). The kernel's
+samples hold the same share of the offline light moving or still (0.90 to 0.99). The histories hold all of the
+samples' light standing still and 4 to 10 % less in a move. Most of that is the specular signal: 0.86 of the offline
+one standing still, 0.73 mid-strafe, 0.84 at the stop, 0.76 along the camera's own path, and with no specular history
+at all in a move 0.92, 0.89 and 0.83: the history held less light than the samples it was made of. It is not the
+upscaler: its output against its input, 8 × 8 block means compressed as a display compresses them, is within 2 % in
+every one of those frames, with or without the clamp of a moving pixel's history.
+
+Why. In a move `stemporal` reads a reflection's history in two places, where the surface point was and where the
+reflected image was, and each counted by what the roughness says of its place times exp(-e²), e its distance from the
+mean of this frame's nine samples around in bands of their deviation. One path a pixel is heavy-tailed: nine samples
+of a reflection that comes by rare bright ones are mostly dark, so of two histories the darker lay nearer them and
+won, frame after frame.
+
+- The two count by the roughness alone, the reflection's being a history that was found at its place on surfaces of
+  this normal and roughness; the nine samples' statistics are read only where a history is held to them (animated
+  shading). The hall's specular signal mid-strafe 0.73 → 0.87, at the stop 0.84 → 0.95, a tenth of a second on 0.86 →
+  0.92, along its path 0.76 → 0.82; standing still and mid-turn as it was (0.86, 0.82: without parallax there is one
+  history). The frame's light mid-strafe 0.85 → 0.89, mid-orbit 0.86 → 0.90, at the stop 0.87 → 0.95 and a tenth of a
+  second on 0.86 → 0.92; how unevenly that ratio lies over forty tiles of the frame, 15 to 26 % less in those; ΔE
+  against offline 4.94 → 4.82, 4.98 → 4.94, 5.67 → 5.64, 5.28 → 5.20 (eight seconds along the path 4.04 → 4.10).
+- What it costs: the hall's change from a frame to the next over the six frames after the stop, 1.97 → 2.04 (after the
+  strafe 2.27 → 2.21).
+- Nothing else measured moved. The street's recording: its change from frame to frame, its detail and its ΔE the
+  same at every moment. `bench-object-ghosting`: its sixteen readings (the thrown lamp's trail a tenth of a second
+  after its flight 84 → 74 pixels).
+  `bench-ghosting --quick --check`: its five within 0.02. `bench-temporal`: the water and the lighting edit to the
+  last digit (a still camera has one history), the street's dolly 1.99 / 2.04 / 2.00 / 1.59 → 2.01 / 2.06 / 1.96 /
+  1.58. `bench-window`'s turn and orbit over the city against offline: twenty rows the same to 0.01. Twelve clips
+  against offline: eleven within 0.01, a turntable of jewellery ΔE 2.34 → 2.37; frame time 0.0 to 0.7 % more. Unit
+  suite 292, render suite 273.
+
+Also found, and left as it is. The street's walk passes potted bushes and a hedge that read 0.65 to 0.79 of the
+offline render's light, and still do after the camera has stood there for eight seconds: not motion, and not a
+history. It is the live kernel's `A_CUTOUT_EMITTERS` (docs/RUNTIME.md "How live differs from offline": cutouts are
+opaque to emitters' shadow rays, so leaves shade each other as whole cards). With that bit off they read 0.97 and
+0.99, for 18 % more of the frame at the street's first view and 24 % over the walk (15.5 → 18.3 and 16.7 → 20.6 ms).
+The firefly cut on a young diffuse history takes 4 to 5 % of the hall's diffuse light as the camera stops (0.85 →
+0.89 without it) and 1 to 2 % elsewhere. The specular signal mid-turn (0.82 for 0.86 standing still, 0.89 with no
+history) is not explained. The recordings and their measures were made outside the repository. Not checked on
+Vulkan, nor in a browser.
+
 **The live passes from one place (2026-11-14, after it).** A buffer and a pass more (the locks' carry, above) took
 seven edits that had to agree: the declaration in live.wgsl, the bind group layout's entries, the pass list, the
 buffers' sizes and order, the bind group's entries, the dispatch grid (in two copies), and the merged layout's table.
