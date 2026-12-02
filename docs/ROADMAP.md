@@ -2542,6 +2542,64 @@ up over a history's length (the bounds on a moving history's length, `moving_fra
 Not done: the bounds on a moving history's length were set for the bilinear tap's blur and are as they were. Not
 checked on Vulkan, nor in a browser.
 
+**A cutout's map answers an emitter's shadow ray (2026-12-02, after it).** The entry before the last found Bistro's
+potted bushes and its hedge at 0.78 and 0.71 of the offline render's light, moving or held: to an emitter's shadow ray
+a cutout was a whole card (`A_CUTOUT_EMITTERS`, a trade of 2026-11-09). With their alpha tested they read 0.97 and
+0.99, for 18 % more of the frame at the street's first view and 24 % over its walk (an M4 at half resolution, as
+every figure here).
+
+Where that cost lies. Bistro has 285,355 cutout triangles, a tenth of the scene; 3,195 of them have texture
+coordinates of their own (a few sprites, placed thousands of times). Their longest edge is 2,200 texels in the median
+and three fifths of their area is hole: whole branches on a card. A shadow ray through a crown crosses dozens of
+cards, mostly through their holes, and on the hardware path each hole is a new query from where the last one ended.
+Two measurements said otherwise before they were understood. A coin in place of the alpha's reads, the stepping kept,
+cost a fifth to a third of the test: but a coin stops a ray at its second or third card, which a real card's holes do
+not. And one query with the alpha tested in its candidate loop had saved nothing on 2026-11-16 (docs/RUNTIME.md). With
+maps in place of the reads and the stepping kept, the frame cost what the test costs (18.3 and 20.8 ms for 18.2 and
+20.6). Both have to go: the reads and the queries.
+
+- The maps (renderer/src/cutout.rs). A cutout's triangle is laid over with a lattice of cells about two texels of
+  its base texture wide, 4^7 at most (Bistro's cards: cells of 17 texels), and a cell's state is two bits: nothing
+  there, all there, or a part with which is the larger. They are made where the scene is prepared, in parallel;
+  triangles with the same texture coordinates and material share one. Bistro's are 7.8 MB of the words' heap and
+  its preparation takes what it took (1.5 s); Zero-Day's 126,600 cutout triangles, most of them whole, 2.0 MB.
+- A part cell's larger part is found at nine points inside it. By the six points that say whether a cell is whole
+  (its corners and its edges' middles), three of six counting as solid, a disc's cells came to 2 % more than its
+  area and Bistro's foliage read 0.7 to 1.2 % darker offline than by the alpha test; by the nine, 0.9999 and 0.9994
+  of it (six levels: 0.9993 and 0.9980; eight: 1.0001 and 0.9997).
+- Hardware traversal. The sections that have maps are not flagged opaque. Every other ray forces opacity, as all did;
+  an emitter's shadow ray at a camera hit does not, is handed each of those triangles in its one query, and confirms
+  it or passes it by its map: its instance's record and three words, no corner, no material, no texture, no second
+  query. The candidate loop had lost hits on Metal when every ray's cutouts went through it with their alpha tested
+  (0.1 % of rays near foliage, differently from run to run). In this form: two offline renders of Bistro's walk, 64
+  samples, every emitter ray by the maps, differ in 2 of 921,600 pixels (with the alpha tested and stepped, 32), and
+  from the same rays stepped in order in 0.19 % of the pixels, their mean within 1e-5.
+- Software traversal asks the map where it tested the alpha (`shadow/cutout-emitter-live` and `-side-live` pass
+  under it).
+- Edits. A material or a texture changed in place drops the maps of the rows drawn with it: the cutout is then
+  opaque to these rays, as before the maps, until the scene is prepared again. An instance placed at run time takes
+  its mesh's.
+- Measured. The bushes and the hedge beside the walk, the kernel's samples against offline: 0.966 and 0.992, which
+  is what the alpha test reads there (0.966, 0.992). In the walking frame the upscaled picture there has 0.91 and
+  0.99 of the offline one's light for 0.73 and 0.70. The frame, three alternated runs: the street's first view
+  15.4-15.5 → 16.0-16.1 ms, the walk 16.7-16.9 → 17.9-18.1 (with the alpha tested 18.2 and 20.6). Bistro's
+  recording against offline renders of the same instants: ΔE standing still 2.15 → 2.05, mid-strafe 3.18 → 3.11, at
+  the stop 3.60 → 3.52, walking 3.86 → 3.77, 3.98 → 3.73 and 4.79 → 4.64; the darkest tenth of the frame six seconds
+  into the walk 0.86 → 0.97 of the offline light. `bench-object-ghosting` and `bench-ghosting --quick --check` as
+  they were. Three clips: a night street with its crowd ΔE 3.41 → 3.34 and 4.3 % more of its frame (9.74 → 10.16
+  ms); the hall and the room of lamps the same. Twelve clips against offline: that street ΔE 3.41 → 3.34 with 4.5 %
+  more of its frame, the others within 0.01 and within 2 % of their frame time; scenes are prepared in the time they
+  took (the hall 1.8 s, a city of 23 million triangles 11 s).
+- Render tests: `shadow/cutout-emitter-live` (a card cut out everywhere under an emissive panel: the offline value;
+  it read 0.0007 before) and `shadow/cutout-emitter-side`, `-side-live` (a card solid on one side: which side is
+  which). Unit suite 296, render suite 276.
+
+Not done. The rays of deeper vertices still take a cutout as a card (`A_CUTOUT_PATHS`), and the analytic lights' and
+the sky's shadow rays at a camera hit still test the alpha and step: both could go by the maps. In the same walking
+frame the upper middle of the picture, whose light is its lamps and its string of lights, has 0.67 of the offline
+light after the upscaler in both builds: small bright things lose light there while the camera moves, and their glow
+with it. Not checked on Vulkan, nor in a browser.
+
 **The live passes from one place (2026-11-14, after it).** A buffer and a pass more (the locks' carry, above) took
 seven edits that had to agree: the declaration in live.wgsl, the bind group layout's entries, the pass list, the
 buffers' sizes and order, the bind group's entries, the dispatch grid (in two copies), and the merged layout's table.
