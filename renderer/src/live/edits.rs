@@ -1629,6 +1629,9 @@ impl LiveCore {
                 let shared = self.sc.tables.retained.textures.iter().any(|(k, s)| *s == slot && k.0 != tid);
                 if shared || !self.g.rewrite_texture(slot, &scene::Texture::of_world(t, srgb_default, &self.assets)?) {
                     self.sc.tables.retained.textures.remove(&(tid, srgb_default));
+                } else {
+                    // (Its texels are others now: the maps made from them are not this texture's.)
+                    self.forget_stale_maps(&[slot]);
                 }
             }
             let known = &self.sc.tables.retained.materials;
@@ -1794,6 +1797,28 @@ impl LiveCore {
             self.g.rebind_scene(&mut self.sc.up);
         }
         self.sc.up.heap.write(&self.g.queue, Table::Materials, 0, bytes);
+        self.forget_stale_maps(&[]);
+    }
+
+    /// A cutout's maps (cutout.rs) are of the material they were made from. A row whose material now gives its
+    /// alpha otherwise (its texture, the texture coordinates' place in it, its opacity, its cutoff, a function), or
+    /// reads a texture that has been written again (`rewritten`: the textures' slots), loses its run: the kernel
+    /// then takes its cutout as one without maps. A rebuild makes the maps again.
+    pub(super) fn forget_stale_maps(&mut self, rewritten: &[i32]) {
+        let sc = &mut self.sc;
+        let mut stale = vec![];
+        for (k, row) in sc.rows.iter_mut().enumerate() {
+            let Some(run) = crate::cutout::row_run(row) else { continue };
+            let material = sc.tables.materials.get(scene::row_material(row) as usize);
+            if material.is_some_and(|m| !rewritten.contains(&m.tex0[0]) && crate::cutout::map_key(m).as_ref() == sc.cutout_runs.get(&run)) {
+                continue;
+            }
+            row[3] &= (1 << crate::cutout::ROW_RUN_SHIFT) - 1;
+            stale.push(k);
+        }
+        for k in stale {
+            sc.up.words.write(&self.g.queue, Stream::Rows, (k * 16) as u64, bytemuck::cast_slice(&sc.rows[k..k + 1]));
+        }
     }
 
     /// `update_instanced` with its fallback (the reason in the frame log, the scene rebuilt) and its CPU time; whether it
@@ -3060,7 +3085,9 @@ impl LiveCore {
                             return Err("a model whose mesh is no unit (software traversal has no tree for it)".into());
                         }
                         // (Its rows, the mesh's own, are placed with its record below.)
-                        let mine = tables.retained.mesh_rows.get(&mesh).ok_or("a model's mesh without its rows")?.clone();
+                        let mut mine = tables.retained.mesh_rows.get(&mesh).ok_or("a model's mesh without its rows")?.clone();
+                        // (A cutout section's maps: those the scene's instances of the mesh have, cutout.rs.)
+                        crate::cutout::adopt_runs(&mut mine, mesh, instances, rows);
                         if glass_caster(&mine) {
                             more.set(more.get() | gpu::F_IGLASS);
                         }
@@ -3233,7 +3260,9 @@ impl LiveCore {
                     }
                     // (Its rows, which say its materials, are placed with its record below; its bits and whether it casts
                     // are theirs.)
-                    let mine = scene::section_rows(im.sections(sections), &mats, &tables.materials);
+                    let mut mine = scene::section_rows(im.sections(sections), &mats, &tables.materials);
+                    // (A cutout section's maps: those the scene's instances of the mesh have, cutout.rs.)
+                    crate::cutout::adopt_runs(&mut mine, mesh, instances, rows);
                     // (Shadow rays pass the glass among a caster's other sections under a kernel feature.)
                     if scene::rows_bits(&mine) & scene::INST_GLASS != 0 && scene::rows_cast(&mine, o.cast_shadow) && features & gpu::F_IGLASS == 0 {
                         more.set(more.get() | gpu::F_IGLASS);

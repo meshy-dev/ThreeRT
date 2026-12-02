@@ -9,6 +9,7 @@ pub mod bvh;
 pub mod compare;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod denoise;
+pub mod cutout;
 pub mod desc;
 pub mod files;
 pub mod gpu;
@@ -600,6 +601,11 @@ pub fn prepare_as(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(String, 
     // Vertex colours (scene.rs `tri_colors`), with the triangles.
     sc.gpu_vcolors = if sc.pool_vcolors.is_empty() { vec![] } else { (0..sc.pool_tris.len()).flat_map(|k| sc.pool_vcolors.get(k).copied().unwrap_or(scene::WHITE)).collect() };
     timings.push(("bvh_ms".into(), t.elapsed().as_secs_f64() * 1000.0));
+    // The cutouts' maps (cutout.rs), and in each cutout row where its section's are.
+    let tc = Instant::now();
+    let maps = cutout::maps(sc);
+    (sc.cutout_maps, sc.cutout_runs) = (maps.words, maps.runs);
+    timings.push(("cutout_maps_ms".into(), tc.elapsed().as_secs_f64() * 1000.0));
 
     // The light list (an emitter's weight = area x luminance of the emissive factor x object power): an instance at a
     // time, those of its triangles that emit: a run of the list an instance, its first in its record, its triangles'

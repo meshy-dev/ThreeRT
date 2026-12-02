@@ -2715,6 +2715,13 @@ impl Gpu {
             let mesh_parts: Vec<Vec<(u32, u32)>> = scene.meshes.iter().map(|m| m.parts(&scene.sections).into_iter().map(|(at, count)| (m.first + at, count)).collect()).collect();
             // (A translucent particle system's is not flagged opaque: the translucency pass asks for every hit.)
             let layered: std::collections::HashSet<usize> = scene.particles.iter().filter(|p| p.translucent).map(|p| p.mesh as usize).collect();
+            // Nor is a section that an instance draws as a cutout with maps (cutout.rs): a ray that goes by the maps
+            // is given its triangles one by one to ask the map of (trace_hw.wgsl); every other ray forces opacity.
+            let mapped: std::collections::HashSet<(usize, usize)> = scene
+                .instances
+                .iter()
+                .flat_map(|i| (0..scene.meshes[i.mesh as usize].sect_count as usize).filter(|&s| scene.rows.get(i.rows as usize + s).is_some_and(|r| crate::cutout::row_run(r).is_some())).map(|s| (i.mesh as usize, s)))
+                .collect();
             let mesh_sizes: Vec<Vec<wgpu::BlasTriangleGeometrySizeDescriptor>> = mesh_parts
                 .iter()
                 .zip(&ix.meshes)
@@ -2722,12 +2729,13 @@ impl Gpu {
                 .map(|(mesh, (parts, &(_, vertices)))| {
                     parts
                         .iter()
-                        .map(|&(_, count)| wgpu::BlasTriangleGeometrySizeDescriptor {
+                        .enumerate()
+                        .map(|(section, &(_, count))| wgpu::BlasTriangleGeometrySizeDescriptor {
                             vertex_format: wgpu::VertexFormat::Float32x3,
                             vertex_count: vertices.max(1),
                             index_format: Some(wgpu::IndexFormat::Uint32),
                             index_count: Some(count * 3),
-                            flags: if layered.contains(&mesh) { wgpu::AccelerationStructureGeometryFlags::empty() } else { wgpu::AccelerationStructureGeometryFlags::OPAQUE },
+                            flags: if layered.contains(&mesh) || mapped.contains(&(mesh, section)) { wgpu::AccelerationStructureGeometryFlags::empty() } else { wgpu::AccelerationStructureGeometryFlags::OPAQUE },
                         })
                         .collect()
                 })
@@ -3048,7 +3056,9 @@ impl Gpu {
         // The triangles' indices.
         let ix = &scene.indexed;
         let index_bytes = (ix.indices.len() + room_tris) * 12;
-        let sizes = |room: usize| [(env_cdf.len() * 4) as u64, ((head + blob_words + room) * 4) as u64, color_bytes as u64, row_bytes as u64, index_bytes as u64];
+        // The cutouts' maps: as they are (an edit's cutout has none: cutout.rs).
+        let maps: &[u8] = bytemuck::cast_slice(&scene.cutout_maps);
+        let sizes = |room: usize| [(env_cdf.len() * 4) as u64, ((head + blob_words + room) * 4) as u64, color_bytes as u64, row_bytes as u64, index_bytes as u64, maps.len() as u64];
         let (used, limit) = (Heap::<Stream>::size_for(&sizes(0)), self.device.limits().max_storage_buffer_binding_size as u64);
         if used > limit {
             return Err(anyhow!("procedural geometry: {} MB of data, more than this device binds in one buffer ({} MB)", used >> 20, limit >> 20));
@@ -3073,6 +3083,7 @@ impl Gpu {
                 heap.write(&self.queue, Stream::VertexColors, 0, colors);
                 heap.write(&self.queue, Stream::Rows, 0, rows);
                 heap.write(&self.queue, Stream::Indices, 0, bytemuck::cast_slice(&ix.indices));
+                heap.write(&self.queue, Stream::Cutouts, 0, maps);
                 let mut e = self.device.create_command_encoder(&Default::default());
                 e.copy_buffer_to_buffer(&c.buf, c.offset, &heap.buffer, heap.at(Stream::Procs) + blob_at, c.bytes);
                 self.queue.submit([e.finish()]);
@@ -3083,6 +3094,7 @@ impl Gpu {
                 put(Stream::VertexColors, 0, colors);
                 put(Stream::Rows, 0, rows);
                 put(Stream::Indices, 0, bytemuck::cast_slice(&ix.indices));
+                put(Stream::Cutouts, 0, maps);
                 let Some(l) = l else { return };
                 put(Stream::Procs, 0, bytemuck::cast_slice(&l.head));
                 for (blob, off) in &l.blobs {

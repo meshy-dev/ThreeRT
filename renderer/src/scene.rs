@@ -95,7 +95,8 @@ pub const MESH_SECTIONS: usize = 1 << 16;
 
 /// An instance's row for a section of its mesh, as the kernel reads it (the words' heap, heap.rs `Stream::Rows`):
 /// the material with the class bits `ROW_*`, the section's first triangle in the triangles' table, its first emitter in
-/// the light list (`NO_EMITTER`: it does not emit), and a word the kernel does not read (`ROW_UNSAMPLED`).
+/// the light list (`NO_EMITTER`: it does not emit), and a word of `ROW_UNSAMPLED` and, above it, where a cutout
+/// section's maps are (cutout.rs `row_run`).
 pub type Row = [u32; 4];
 pub const ROW_MATERIAL: u32 = 0xff_ffff;
 /// The material is alpha-tested; it is glass (shadow rays pass).
@@ -597,6 +598,10 @@ pub struct Scene {
     /// The vertex colours as the GPU reads them (`prepare`): three words per triangle in GPU order, none in a scene
     /// without them (gpu.rs F_VCOLOR).
     pub gpu_vcolors: Vec<u32>,
+    /// The cutouts' maps (cutout.rs: the words' stream `heap::Stream::Cutouts`), made where the scene is prepared,
+    /// and what each run of them was made from (`cutout::Maps::runs`).
+    pub cutout_maps: Vec<u32>,
+    pub cutout_runs: HashMap<u32, [u32; 7]>,
     /// The triangles' attributes in the GPU's order (`prepare`: `pool_attrs`, as the trees left them).
     pub attrs: Vec<GpuTriAttr>,
     pub materials: Vec<GpuMaterial>,
@@ -2088,6 +2093,8 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
         height: st.height,
         pool_vcolors,
         gpu_vcolors: vec![],
+        cutout_maps: vec![],
+        cutout_runs: HashMap::new(),
         attrs: vec![],
         materials,
         textures: texcache.textures,

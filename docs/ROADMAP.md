@@ -728,8 +728,6 @@ Earlier direction (2026-11-05, kept for the history below): finish the three.js 
 - Carried over from the dynamic phase (taken up when they block a step, or between steps):
   - live quality in motion: the crowd's ΔE at 10 s is 10.4 against static Bistro's 5.8, and the vans' roofs still
     sparkle;
-  - the unbiased replacement for the foliage-shadow bias (an opacity micromap, or emitter shadow rays compacted into a
-    pass of their own);
   - the perf suite's first-frame recheck (alternate the two builds before reporting a first-frame regression).
 
 ### History: the dynamic content phase (2026-11-08 → 2026-11-09)
@@ -1066,6 +1064,7 @@ What is left is carried over in § 0. The phase's plan and results, as they were
          - an opacity micromap: per masked triangle, cells known opaque or transparent skip the texture and mixed
            ones test it;
          - or the cutout continuation rays compacted into a pass of their own.
+         - (Done 2026-12-02 by the first, in one query: "A cutout's map answers an emitter's shadow ray", below.)
        - The specular filters' luminance edge stop, widened (2026-11-09, branch `spec-edge`): it weighed each tap by its
          distance from the local mean at 2 x strength, so a sparse bright reflection was kept out of its neighbours'
          means and, as a centre far from its own mean, out of its own: its energy was lost, not spread. At 8 x:

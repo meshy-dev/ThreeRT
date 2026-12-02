@@ -30,7 +30,8 @@ const TRI_NO_SHADOW: u32 = 1u;
 const TRACE_CLOSEST: u32 = 0u;
 const TRACE_SHADOW: u32 = 1u;
 const TRACE_ANY: u32 = 2u;
-// Any hit on any surface, alpha-cutout triangles taken as opaque (live emitter shadow rays: `emitter_tr`).
+// Any hit on any surface, an alpha-cutout's triangles by their maps, with no read of their texture (live emitter
+// shadow rays: `emitter_tr`; one without a map is opaque).
 const TRACE_ANY_OPAQUE: u32 = 3u;
 const TRI_MASKED: u32 = 2u;
 // Highest texture-page mip (texpack::MIPS - 1) and the ray-cone LOD bias (negative = sharper; accumulation antialiases).
@@ -62,7 +63,7 @@ override APPROX: u32 = 0u;
 const A_GLASS_SHADOWS: u32 = 1u;   // shadow rays to the analytic lights and the sky pass glass in full, untinted (`shadow_tr`)
 const A_MEDIA_SHADOWS: u32 = 2u;   // of the media only the homogeneous ones dim shadow rays (`media_shadows`)
 const A_CUTOUT_PATHS: u32 = 4u;    // cutouts are opaque to rays past a camera hit's own, off mirror paths (`cutouts_opaque`)
-const A_CUTOUT_EMITTERS: u32 = 8u; // cutouts are opaque to emitters' shadow rays (`emitter_tr`)
+const A_CUTOUT_EMITTERS: u32 = 8u; // emitters' shadow rays ask a cutout's map and read no texture; one without maps is opaque to them (`emitter_tr`)
 const A_FAR_EMITTERS: u32 = 16u;   // the light tree proposes no emitter beyond LT_FAR (`lt_imp`; without a tree: the emitter cull)
 fn approx(a: u32) -> bool { return (APPROX & a) != 0u; }
 // Features the scene uses (gpu::F_*): the rest is compiled out, so plain scenes pay nothing for them.
@@ -123,7 +124,7 @@ struct Params {
     ltile2: vec4<u32>,     // the traced size they were built at, -, -
     lt_cam: array<vec4<f32>, 4>, // the camera they were built under: position (w = tan(fov/2)), forward (w = aspect), right, up
     table_first: array<vec4<u32>, 3>, // each table's first vec4 in `tables` (heap.rs `Table`): light tree (0), materials, lights, light groups; emitters, tex_info, objects, instances; media, energy LUT, glass energy, emitter triangles
-    word_first: array<vec4<u32>, 2>, // each stream's first word in `words` (heap.rs `Stream`): environment CDF (0), procedural data, vertex colours, the instances' rows
+    word_first: array<vec4<u32>, 2>, // each stream's first word in `words` (heap.rs `Stream`): environment CDF (0), procedural data, vertex colours, the instances' rows; the triangles' indices, the cutouts' maps
     live_first: array<vec4<u32>, 2>, // the merged layout: each of group 1's vec4 sections' first vec4 in `ML.vecs` (heap.rs `Live`): cache values (0), refl, motion, direct; lists, first hits, (the first hits' vec4s), -
     live_len: vec4<u32>,   // and the vec4s of refl, motion, direct, lists
 };
@@ -303,6 +304,38 @@ const ROW_CUTOUT: u32 = 0x1000000u;
 const ROW_GLASS: u32 = 0x2000000u;
 const NO_EMITTER: u32 = 0xffffffffu;
 fn row_word(first: u32, section: u32, k: u32) -> u32 { return words[P.word_first[0].w + (first + section) * 4u + k]; }
+
+// A cutout's map (cutout.rs): whether a point of one of its triangles is solid or a hole, for a ray that only asks
+// whether something stands in its way, without the triangle's corners, its material or its texture. A stream of the
+// words (`P.word_first[1].y`): a word a triangle of the section, from where its instance's row says (its last word,
+// above its lowest bit, plus one), then the triangles' lattices of cells, two bits a cell.
+const CUTOUT_NO_MAP: u32 = 0u;
+const CUTOUT_NOTHING: u32 = 14u;
+const CUTOUT_WHOLE: u32 = 15u;
+// The cell of a lattice of n cells an edge that the point (u, v) lies in (cutout.rs `cell_of`, the same).
+fn cutout_cell(u: f32, v: f32, n: u32) -> u32 {
+    let x = clamp(u, 0.0, 1.0) * f32(n);
+    let y = clamp(v, 0.0, 1.0) * f32(n);
+    let j = min(u32(y), n - 1u);
+    let i = min(u32(x), n - 1u - j);
+    let across = (x - f32(i)) + (y - f32(j)) > 1.0 && i + j + 1u < n;
+    return j * (2u * n - j) + 2u * i + u32(across);
+}
+// What the map says of the point (u, v) of triangle `rank` of section `part` of an instance whose rows begin at
+// `rows`: 1 solid, 0 a hole, -1 the section has no map (a material whose function may change its opacity, a
+// section an edit made). A cell that is a part of both counts as the larger part (its state's low bit).
+fn cutout_mapped(rows: u32, part: u32, rank: u32, u: f32, v: f32) -> i32 {
+    let run = row_word(rows, part, 3u) >> 1u;
+    if (run == 0u) { return -1; }
+    let first = P.word_first[1].y;
+    let w = words[first + run - 1u + rank];
+    let tag = w & 15u;
+    if (tag == CUTOUT_WHOLE) { return 1; }
+    if (tag == CUTOUT_NOTHING) { return 0; }
+    if (tag == CUTOUT_NO_MAP) { return -1; }
+    let k = cutout_cell(u, v, 1u << tag);
+    return i32((words[first + (w >> 4u) + (k >> 4u)] >> ((k & 15u) * 2u)) & 1u);
+}
 
 // The material of a triangle, given its attributes and the instance that places it. Every read of a hit's material
 // goes through here: where the material is kept is this function's alone. In the row of the triangle's section,
@@ -1056,13 +1089,18 @@ fn media_shadows() -> bool { return (!approx(A_MEDIA_SHADOWS) || media_voxels) &
 // emitters (their MIS partner; a pass-through here counted light that no path can reach, and more of it the larger
 // the emitter's sampling share). UE's path tracer, too, reaches emissive surfaces only through rays that every mesh
 // blocks.
-// Shadow ray to an emitter sample (any surface blocks). A_CUTOUT_EMITTERS: alpha-cutout triangles are opaque to it at camera hits too
-// (deeper vertices take them as opaque anyway, `cutouts_opaque`): the leaves of a tree block as whole cards. A bias,
-// accepted by the user on 2026-11-09 to bring the Bistro crowd within its 60 fps budget: the alpha tests of these rays
-// were ~0.9 ms of the frame (crowd GPU p50 15.06 -> 14.16 ms, frame start p95 17.14 -> 16.67 ms), and cost the live
-// image under foliage ~1.7 % of its light (static Bistro at 25 s along its path; layer B Bistro ΔE 3.23 -> 3.30).
-// Removing the bias without the cost (an opacity micromap, or these rays compacted into a pass of their own) is a
-// follow-up item (ROADMAP § 0). Offline rendering always tests.
+// Shadow ray to an emitter sample (any surface blocks). A_CUTOUT_EMITTERS: at a camera hit it asks an alpha-cutout's
+// triangles of their maps (cutout.rs: a lattice of cells a triangle, each solid or a hole, made once from the
+// texture's alpha), in the one query it is: no read of a triangle's corners, its material or its texture, and no
+// second query past a hole (trace_hw.wgsl). A cutout without maps is opaque to it, as every cutout is to the rays of
+// deeper vertices (`cutouts_opaque`). Offline rendering always tests the alpha.
+// Until 2026-12-02 every cutout was opaque to these rays at camera hits too, the leaves of a tree blocking as whole
+// cards: a bias accepted on 2026-11-09 for the Bistro crowd's 60 fps (the alpha tests of these rays were ~0.9 ms of
+// its frame), measured then at ~1.7 % of the light under foliage at one pose. Beside the potted bushes and the hedge
+// of Bistro's walk it was more: 0.78 and 0.71 of the offline render's light there (an M4 at half resolution), and
+// by the maps 0.97 and 0.99, which is what the alpha test itself reads. The frame at the street's first view and
+// over the walk: 15.5 and 16.8 ms as it was, 16.0 and 17.9 by the maps, 18.2 and 20.6 with the alpha tested, each
+// hole then passed by a query of its own (Bistro's leaf cards are 2,200 texels across and three fifths hole).
 fn emitter_tr(o: vec3<f32>, d: vec3<f32>, tmax: f32, rd: u32) -> f32 {
     shadow_hole = false;
     if (trace(o, d, tmax, select(TRACE_ANY, TRACE_ANY_OPAQUE, approx(A_CUTOUT_EMITTERS))).tri != 0xffffffffu) { return 0.0; }

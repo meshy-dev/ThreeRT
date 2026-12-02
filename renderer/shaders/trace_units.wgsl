@@ -41,6 +41,13 @@ const UNIT_SHIFTED: u32 = 2u;
     return select(0u, TRI_MASKED, (x & ROW_CUTOUT) != 0u) | select(0u, TRI_NO_SHADOW, (x & ROW_GLASS) != 0u);
 }
 
+// Whether a cutout's triangle stops the ray where it is hit: by its map for a ray that reads no texture
+// (TRACE_ANY_OPAQUE; a section without one stops it), else by its alpha.
+@if(units) fn unit_cutout_stops(ti: u32, rec: u32, rows: u32, part: u32, u: f32, v: f32, t: f32, mode: u32) -> bool {
+    if (mode == TRACE_ANY_OPAQUE) { return cutout_mapped(rows, part, leaf_id(ti, 1u), u, v) != 0; }
+    return alpha_pass(ti, rec, part, u, v, t);
+}
+
 @if(units) fn trace_units(o: vec3<f32>, d: vec3<f32>, inv_d: vec3<f32>, hit_in: Hit, mode: u32) -> Hit {
     var hit = hit_in;
     if (bitcast<u32>(P.motion.w) == 0u) { return hit; }
@@ -113,7 +120,7 @@ const UNIT_SHIFTED: u32 = 2u;
                     var flags = 0u;
                     if ((ubits & (INST_CUTOUT | INST_GLASS)) != 0u) { flags = row_flags(urows, part); }
                     if (has(F_IGLASS) && mode == TRACE_SHADOW && (flags & TRI_NO_SHADOW) != 0u) { continue; }
-                    if (has(F_MASKED) && (flags & TRI_MASKED) != 0u && !cutouts_opaque() && mode != TRACE_ANY_OPAQUE && !alpha_pass(ti, rec, part, x.y, x.z, x.x)) { shadow_hole = true; continue; }
+                    if (has(F_MASKED) && (flags & TRI_MASKED) != 0u && !cutouts_opaque() && !unit_cutout_stops(ti, rec, urows, part, x.y, x.z, x.x, mode)) { shadow_hole = true; continue; }
                     hit = Hit(x.x, ti, x.y, x.z, rec, part);
                     if (mode != TRACE_CLOSEST) { return hit; }
                 }

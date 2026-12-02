@@ -27,6 +27,9 @@ pub(super) struct LoadedScene {
     /// edit places takes its rows from the room (`EditState::take_rows`).
     pub(super) sections: Vec<scene::Section>,
     pub(super) rows: Vec<scene::Row>,
+    /// What each run of the cutouts' maps was made from (`cutout::Maps::runs`): a row whose material has changed in
+    /// that loses its run (live/edits.rs `forget_stale_maps`).
+    pub(super) cutout_runs: std::collections::HashMap<u32, [u32; 7]>,
     /// The instances' kernel records as uploaded (movable ones are rewritten when they move), then the procedural
     /// objects' (from `proc_first`).
     pub(super) gpu_instances: Vec<scene::GpuInstance>,
@@ -193,6 +196,7 @@ pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &P
     let ix = std::mem::take(&mut sc.indexed);
     let (vertices, dynamic_verts, skins) = (ix.vertices.len(), ix.dynamic, ix.skins);
     let (sections, rows) = (std::mem::take(&mut sc.sections), std::mem::take(&mut sc.rows));
+    let cutout_runs = std::mem::take(&mut sc.cutout_runs);
     let mut gpu_instances = std::mem::take(&mut sc.gpu_instances);
     let proc_first = gpu_instances.len();
     gpu_instances.extend_from_slice(&sc.proc_records);
@@ -231,5 +235,5 @@ pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &P
         verts: Holes::new(vertices, vertices + room.tris * 3),
         free_skinned: vec![],
     };
-    Ok((LoadedScene { timings, triangles, pool_tris, dynamic_verts, skins, skin_trees, pool_place, meshes, instances, sections, rows, gpu_instances, procs, proc_first, moving_instances: tables.retained.moves_instances(), instance_features, name: sc.name.clone(), up, base, tables, fixed_features, shaders, translucent_mats, translucent_used, volume_fns, edit, codes_sent }, view, env))
+    Ok((LoadedScene { timings, triangles, pool_tris, dynamic_verts, skins, skin_trees, pool_place, meshes, instances, sections, rows, cutout_runs, gpu_instances, procs, proc_first, moving_instances: tables.retained.moves_instances(), instance_features, name: sc.name.clone(), up, base, tables, fixed_features, shaders, translucent_mats, translucent_used, volume_fns, edit, codes_sent }, view, env))
 }
