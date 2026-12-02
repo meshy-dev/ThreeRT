@@ -300,6 +300,10 @@ pub(super) fn make_mesh(cx: &mut Meshing, data: scene::MeshData, colored: bool, 
                 if let gpu::Top::Hw(accel) = &mut *cx.top {
                     cx.g.set_mesh(accel, k, old.first as usize, &cx.meshes[k as usize], cx.sections);
                 }
+            } else if let gpu::Top::Hw(accel) = &mut *cx.top {
+                // (The scene's build compacted its BLAS, if it had not deformed: one that can be built again, placed
+                // by this edit as the one above is.)
+                cx.g.renew_mesh(accel, k);
             }
             let im = cx.meshes[k as usize];
             cx.split.deformed += 1;

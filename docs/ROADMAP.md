@@ -2603,6 +2603,46 @@ scene's preparation. In the same walking frame the upper middle of the picture, 
 string of lights, has 0.67 of the offline light after the upscaler in both builds: small bright things lose light
 there while the camera moves, and their glow with it. Not checked on Vulkan, nor in a browser.
 
+**A mesh that does not deform is held compacted (2026-12-02, after it).** A BLAS is built into the worst case its
+geometry could need, and a build that is done can say what it does need. The scene's upload built every BLAS and kept
+it as built: Bistro's 2.8 million triangles held 293 MB of them, Tokyo's 23 million 2.4 GB.
+
+- `Gpu::upload`. A mesh that does not deform is built once. Its BLAS is made to allow compaction (traced fast, as
+  before), and when its batch's build is done it is copied into a structure of the size the build reported; the one
+  it was built in is freed. The batches are as they were (4 million triangles at most, for the build's scratch room)
+  and a batch is compacted before the next is built: what is held at once is the compacted ones and one batch as
+  built. Deforming meshes (posed skinned models', particle systems') are rebuilt every pose and stay as built; so do
+  the meshes edits make, and the procedural boxes'.
+- The TLAS was built with the last batch, in one call. A compacted copy is a write of the queue's own and goes out
+  with whatever is submitted next. Where several views share a device (the unit suite's tests, side by side) it went
+  out with another's submit, the TLAS was then built over a structure whose copy was not done, and on Metal a TLAS
+  built so loses the instance: five tests failed in one run of the suite, none of them when run alone.
+  The copies are now submitted and waited for and the TLAS built after them, by itself. With that the suite passed
+  five times running; with the wait taken out again it failed in two runs of two (one test, then two).
+- Edits. wgpu builds no compacted structure again (a validation error). A mesh of the build whose geometry an edit
+  rewrites where it lies (the same sections: three.js's dynamic draw usage) takes a new BLAS of the same geometries
+  first, built fast as an edit's, and is built again in that one from then on (`Gpu::renew_mesh`). The objects that
+  draw it are placed again by that edit, as they are when its vertices outgrow their run and it takes a new one.
+- Measured (an M4, Metal; each structure's size before and after as wgpu-core has them, printed for this). Tokyo's
+  1,248 structures 2,401 MB → 1,129; Bistro's one 293.1 → 137.1; a small scene's 6.4 → 2.8; Zero-Day's 608.2 →
+  488.7 (one mesh has nearly all of its 5.9 million triangles). A plaza of skinned mannequins: none to compact.
+  Bistro's offline render with and without is the same in every pixel. Five clips alternated (without, with, with,
+  without), a frame's GPU time: the city's 17.80 → 17.72 ms, the others within 1 % and none slower by more than 0.1 %; their
+  pictures' measures the same to the last digit, and their loading within its own spread. Twelve clips against
+  offline, this build beside main's (main, this, this, main): ΔE the same on every clip to 0.01, which is what two
+  runs of one build differ by; the frame within 0.5 % on eleven, and on the twelfth main's first run was the slow
+  one.
+- `tri_blas_mb` is what the builds allocate, as it was. wgpu does not hand out a structure's size; a function for it
+  in the vendored wgpu was written and taken out again: the browser's module is built against the released wgpu
+  (`renderer/web`), and the renderer's source is kept to what that one has.
+- `THREERT_BLAS_COMPACT=0` leaves every BLAS as built.
+- Unit suite 297 (one new: a compacted mesh's geometry changed where it lies, twice, each against a build; without
+  the new BLAS it fails with wgpu's error), render suite 276.
+
+Not done. A mesh that comes by an edit (a streamed city's cells are those) is held as built: its copy would have to
+come some frames after its build, its instances be placed again, and a mesh that is rebuilt every frame left alone.
+wgpu has no refit (`PreferUpdate` builds): a deforming mesh is rebuilt. Not checked on Vulkan.
+
 **The live passes from one place (2026-11-14, after it).** A buffer and a pass more (the locks' carry, above) took
 seven edits that had to agree: the declaration in live.wgsl, the bind group layout's entries, the pass list, the
 buffers' sizes and order, the bind group's entries, the dispatch grid (in two copies), and the merged layout's table.

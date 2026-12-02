@@ -1710,6 +1710,17 @@ Vertices and indices, one layout for hardware and software traversal (`renderer/
   Tokyo 1.17, Zero Day 1.03, a crowd of skinned walkers 0.98, small scenes of smooth models 0.5 to 0.7, a voxel
   level's meshes 1.88 (a face's four corners are no other face's). With the BLASes, on the GPU: Tokyo 6.4 GB ->
   3.9, Zero Day 1.6 -> 0.95.
+- **The BLASes are compacted** (2026-12-02; `Gpu::upload`). A build allocates a structure's worst case. A mesh that
+  does not deform is built once: its BLAS, traced fast as before, is copied when it is built into a structure of
+  the size the build then reports, and the one it was built in is freed. A city of 1,248 meshes and 23 million
+  triangles 2,401 MB -> 1,129, a street of one mesh and 2.8 million 293 -> 137, a small scene 6.4 -> 2.8; one mesh
+  of 5.9 million triangles 608 -> 489 (an M4, Metal). The builds go in batches as before and a batch is compacted
+  before the next is built: what is held at once is the compacted ones and one batch as built. A deforming mesh's
+  (a posed skinned model's, a particle system's) is rebuilt every pose and stays as built; so does a mesh an edit
+  makes. wgpu builds no compacted structure again: a mesh of the build whose geometry an edit rewrites where it lies
+  takes a new BLAS first, built fast as an edit's (`Gpu::renew_mesh`). The frame's time and the scene's loading are
+  what they were. `tri_blas_mb` is still what the builds allocate: wgpu does not say what a structure was compacted
+  to. `THREERT_BLAS_COMPACT=0` leaves every BLAS as built.
 - The build still flattens a file's indexed geometry and finds the sharing again (1.2 s on Tokyo's 23 M
   triangles): carrying a file's indices through is a later step.
 - Under hardware traversal the kernel binds one buffer fewer than it did (a triangle's attributes were a second

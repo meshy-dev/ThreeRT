@@ -270,6 +270,7 @@ fn mesh_entries<'a>(accel: &'a Accel, meshes: &[u32]) -> Vec<wgpu::BlasBuildEntr
         .iter()
         .map(|&m| {
             let (parts, sizes) = &accel.mesh_geo[m as usize];
+            debug_assert!(!accel.packed[m as usize], "a compacted BLAS is not built again (mesh {m}): `Gpu::renew_mesh`");
             wgpu::BlasBuildEntry {
                 blas: &accel.meshes[m as usize],
                 geometry: wgpu::BlasGeometries::TriangleGeometries(
@@ -924,6 +925,9 @@ pub struct Accel {
     pub mesh_verts: Vec<(u32, u32)>,
     /// One per instanced mesh (model space), referenced by the TLAS's model instances.
     meshes: Vec<wgpu::Blas>,
+    /// By mesh: its BLAS is a compacted one (`Gpu::upload`: of a mesh that does not deform). wgpu builds no compacted
+    /// structure again: an edit that rewrites the mesh where it is takes a new one first (`Gpu::renew_mesh`).
+    packed: Vec<bool>,
     /// Per mesh: its (first pool triangle, count) geometries and their sizes (`mesh_entries`).
     mesh_geo: Vec<(Vec<(u32, u32)>, Vec<wgpu::BlasTriangleGeometrySizeDescriptor>)>,
     /// The build's triangle BLAS bytes per triangle (Metal's sizes): edits' memory estimates (live/mod.rs `room_stats`).
@@ -935,6 +939,13 @@ pub struct Accel {
 pub enum Top<'a> {
     Hw(&'a mut Accel),
     Sw(&'a mut crate::units::Units),
+}
+
+impl Accel {
+    /// Whether mesh `k`'s BLAS is a compacted one.
+    pub fn packed(&self, k: u32) -> bool {
+        self.packed[k as usize]
+    }
 }
 
 impl<'a> Top<'a> {
@@ -2710,7 +2721,7 @@ impl Gpu {
             // (The indices' first word in the words' heap.)
             let index_first = (words.at(Stream::Indices) / 4) as u32;
             // (Room for one at least: a scene of the sky alone.)
-            let mut t = d.create_tlas(&wgpu::CreateTlasDescriptor { label: None, max_instances: (scene.instances.len() + scene.procs.len() + room.records).max(1) as u32, flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE, update_mode: wgpu::AccelerationStructureUpdateMode::Build });
+            let t = d.create_tlas(&wgpu::CreateTlasDescriptor { label: None, max_instances: (scene.instances.len() + scene.procs.len() + room.records).max(1) as u32, flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE, update_mode: wgpu::AccelerationStructureUpdateMode::Build });
             // Per mesh: its geometries, one a section (`InstMesh::parts`): first triangle, count.
             let mesh_parts: Vec<Vec<(u32, u32)>> = scene.meshes.iter().map(|m| m.parts(&scene.sections).into_iter().map(|(at, count)| (m.first + at, count)).collect()).collect();
             // (A translucent particle system's is not flagged opaque: the translucency pass asks for every hit.)
@@ -2740,17 +2751,24 @@ impl Gpu {
                         .collect()
                 })
                 .collect();
-            // Deforming meshes (posed skinned models') are rebuilt every new pose: built fast rather than traced fast.
+            // A mesh that does not deform is built once, traced fast, and compacted when it is built (below): a build
+            // allocates a structure's worst case. Deforming meshes (posed skinned models', particle systems') are
+            // rebuilt every new pose: built fast rather than traced fast, and left as built.
+            let compacting = std::env::var("THREERT_BLAS_COMPACT").map(|v| v != "0").unwrap_or(true);
+            let still = |k: usize| compacting && !scene.meshes[k].deforms && scene.meshes[k].count > 0;
             let meshes: Vec<wgpu::Blas> = mesh_sizes
                 .iter()
-                .zip(&scene.meshes)
-                .map(|(s, m)| {
-                    let flags = if m.deforms { wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD } else { wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE };
+                .enumerate()
+                .map(|(k, s)| {
+                    let flags = if scene.meshes[k].deforms { wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD } else { wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE };
+                    let flags = if still(k) { flags | wgpu::AccelerationStructureFlags::ALLOW_COMPACTION } else { flags };
                     d.create_blas(&wgpu::CreateBlasDescriptor { label: None, flags, update_mode: wgpu::AccelerationStructureUpdateMode::Build }, wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: s.clone() })
                 })
                 .collect();
-            // What the triangle BLASes hold (Metal's own sizes; each instanced mesh once). A geometry: its first vertex
-            // and how many, its first triangle and how many.
+            // What the triangle BLASes' builds allocate (Metal's own sizes; each instanced mesh once): what a deforming
+            // mesh's and an edit's hold. A compacted one keeps a part of it, which wgpu does not tell: half in a city
+            // and a street, four fifths in one mesh of six million triangles (docs/RUNTIME.md "The scene's triangles").
+            // A geometry: its first vertex and how many, its first triangle and how many.
             let mut blas_per_tri = 0.0;
             let parts: Vec<Vec<(u32, u32, u32, u32)>> = mesh_parts.iter().zip(&ix.meshes).map(|(ps, &(vfirst, vcount))| ps.iter().map(|&(first, count)| (vfirst, vcount.max(1), first, count)).collect()).collect();
             if let Some(bytes) = parts.iter().map(|ps| self.tri_blas_bytes(&b_vertices, &words.buffer, index_first, ps)).sum::<Option<u64>>() {
@@ -2759,13 +2777,6 @@ impl Gpu {
                 blas_per_tri = bytes as f64 / tris.max(1) as f64;
             }
             anyhow::ensure!(scene.instances.len() + scene.procs.len() <= 1 << 24, "too many instances for 24-bit custom data");
-            for (k, inst) in scene.instances.iter().enumerate() {
-                let w = inst.world;
-                let row = |r: usize| [w.x_axis[r], w.y_axis[r], w.z_axis[r], w.w_axis[r]];
-                let [r0, r1, r2] = [row(0), row(1), row(2)];
-                let xf = [r0[0], r0[1], r0[2], r0[3], r1[0], r1[1], r1[2], r1[3], r2[0], r2[1], r2[2], r2[3]];
-                t[k] = Some(wgpu::TlasInstance::new(&meshes[inst.mesh as usize], xf, k as u32, instance_mask(inst.cast_shadow, inst.hidden)));
-            }
             // Procedural geometry: one AABB BLAS per distinct geometry (object space; kept across uploads by the
             // geometry's hash, so a rebuild builds only new ones), and per mesh a TLAS instance of it after the model
             // instances, whose custom data is the mesh's record; its hits are told apart by their kind.
@@ -2795,73 +2806,72 @@ impl Gpu {
             timings.push(("proc_blas_mb".into(), kept.values().map(|(_, b)| *b).sum::<u64>() as f64 / (1 << 20) as f64));
             *built = kept;
             drop(built);
-            for (j, p) in scene.procs.iter().enumerate() {
-                let record = (scene.gpu_instances.len() + j) as u32;
-                let k = scene.proc_layout.as_ref().map_or(j, |l| l.blob_of[j]);
-                t[proc_base + j] = Some(wgpu::TlasInstance::new(&geo_blas[k], tlas_rows(p.world), record, instance_mask(p.cast_shadow, p.hidden)));
-            }
-            let entries: Vec<wgpu::BlasBuildEntry> = meshes
-                .iter()
-                .zip(&mesh_sizes)
-                .zip(&mesh_parts)
-                .zip(&ix.meshes)
-                .map(|(((blas, sizes), parts), &(first_vertex, _))| wgpu::BlasBuildEntry {
-                    blas,
-                    geometry: wgpu::BlasGeometries::TriangleGeometries(
-                        sizes
-                            .iter()
-                            .zip(parts)
-                            .map(|(size, &(first, _))| wgpu::BlasTriangleGeometry {
-                                size,
-                                vertex_buffer: &b_vertices,
-                                first_vertex,
-                                vertex_stride: VERTEX_STRIDE,
-                                index_buffer: Some(&words.buffer),
-                                first_index: Some(index_first + first * 3),
-                                transform_buffer: None,
-                                transform_buffer_offset: None,
-                            })
-                            .collect(),
-                    ),
-                })
-                .chain(proc_new.iter().map(|(k, boxes, size)| wgpu::BlasBuildEntry {
-                    blas: &geo_blas[*k],
-                    geometry: wgpu::BlasGeometries::AabbGeometries(vec![wgpu::BlasAabbGeometry { size, stride: 24, aabb_buffer: boxes, primitive_offset: 0 }]),
-                }))
-                .collect();
-            // In batches of at most BLAS_BATCH_TRIS triangles (a BLAS larger alone), each submitted and waited for, the
-            // TLAS with the last: wgpu-core gives one build a single scratch buffer for all its BLASes, the sum of theirs,
-            // and on a GPU of 8 GB a city's (a few thousand meshes) did not fit beside the scene.
-            let tris_of = |e: &wgpu::BlasBuildEntry<'_>| -> u64 {
-                match &e.geometry {
-                    wgpu::BlasGeometries::TriangleGeometries(g) => g.iter().map(|x| x.size.index_count.unwrap_or(x.size.vertex_count) as u64 / 3).sum(),
-                    wgpu::BlasGeometries::AabbGeometries(g) => g.iter().map(|x| x.size.primitive_count as u64).sum(),
-                }
-            };
+            let mesh_geo: Vec<(Vec<(u32, u32)>, Vec<wgpu::BlasTriangleGeometrySizeDescriptor>)> = mesh_parts.into_iter().zip(mesh_sizes).collect();
+            let mut a = Accel { tlas: t, vertices: b_vertices.clone(), indices: words.buffer.clone(), index_first, mesh_verts: ix.meshes.clone(), packed: vec![false; meshes.len()], meshes, mesh_geo, blas_per_tri };
+            // The BLASes' builds (the meshes', then the new procedural ones'), in batches of at most BLAS_BATCH_TRIS
+            // triangles (a BLAS larger alone), each submitted and waited for: wgpu-core gives one build a single scratch
+            // buffer for all its BLASes, the sum of theirs, and on a GPU of 8 GB a city's (a few thousand meshes) did not
+            // fit beside the scene. A batch's still meshes are compacted before the next is built (each a copy into a
+            // structure of the size its build reported; the one it was built in is freed), so what is held at once is
+            // the compacted ones and one batch as built.
+            let tris: Vec<u64> = a.mesh_geo.iter().map(|(parts, _)| parts.iter().map(|p| p.1 as u64).sum()).chain(proc_new.iter().map(|p| p.2.primitive_count as u64)).collect();
+            let n = a.meshes.len();
             let mut start = 0;
-            loop {
-                let mut end = start;
-                let mut tris = 0;
-                while end < entries.len() && (end == start || tris + tris_of(&entries[end]) <= BLAS_BATCH_TRIS) {
-                    tris += tris_of(&entries[end]);
+            while start < tris.len() {
+                let (mut end, mut sum) = (start + 1, tris[start]);
+                while end < tris.len() && sum + tris[end] <= BLAS_BATCH_TRIS {
+                    sum += tris[end];
                     end += 1;
                 }
+                let batch: Vec<u32> = (start..end.min(n)).map(|k| k as u32).collect();
+                let mut entries = mesh_entries(&a, &batch);
+                entries.extend(proc_new[start.max(n) - n..end.max(n) - n].iter().map(|(k, boxes, size)| wgpu::BlasBuildEntry {
+                    blas: &geo_blas[*k],
+                    geometry: wgpu::BlasGeometries::AabbGeometries(vec![wgpu::BlasAabbGeometry { size, stride: 24, aabb_buffer: boxes, primitive_offset: 0 }]),
+                }));
                 let mut enc = d.create_command_encoder(&Default::default());
-                if end == entries.len() {
-                    enc.build_acceleration_structures(entries[start..end].iter(), [&t]);
-                } else {
-                    enc.build_acceleration_structures(entries[start..end].iter(), std::iter::empty::<&wgpu::Tlas>());
-                }
+                enc.build_acceleration_structures(entries.iter(), std::iter::empty::<&wgpu::Tlas>());
                 self.queue.submit([enc.finish()]);
+                drop(entries);
+                // (The size a structure compacts to is read back when its build is done: the wait hands it over.)
+                let packed: Vec<usize> = batch.iter().map(|&k| k as usize).filter(|&k| still(k)).collect();
+                for &k in &packed {
+                    a.meshes[k].prepare_compaction_async(|_| {});
+                }
                 self.device.poll(wgpu::PollType::wait_indefinitely())?;
-                if end == entries.len() {
-                    break;
+                for k in packed {
+                    if a.meshes[k].ready_for_compaction() {
+                        a.meshes[k] = self.queue.compact_blas(&a.meshes[k]);
+                        a.packed[k] = true;
+                    }
                 }
                 start = end;
             }
-            drop(entries);
-            let mesh_geo = mesh_parts.into_iter().zip(mesh_sizes).collect();
-            accel = Some(Accel { tlas: t, vertices: b_vertices.clone(), indices: words.buffer.clone(), index_first, mesh_verts: ix.meshes.clone(), meshes, mesh_geo, blas_per_tri });
+            // The last compacted copies are done before the TLAS is built over them: they are the queue's own writes,
+            // which go with whatever is submitted next, and on Metal a TLAS built in another submit than a BLAS it
+            // references, before that one is done, can see it unbuilt (`build_top`).
+            if a.packed.contains(&true) {
+                self.queue.submit([]);
+                self.device.poll(wgpu::PollType::wait_indefinitely())?;
+            }
+            // The instances, of the BLASes as they are now, and the TLAS over them.
+            for (k, inst) in scene.instances.iter().enumerate() {
+                let w = inst.world;
+                let row = |r: usize| [w.x_axis[r], w.y_axis[r], w.z_axis[r], w.w_axis[r]];
+                let [r0, r1, r2] = [row(0), row(1), row(2)];
+                let xf = [r0[0], r0[1], r0[2], r0[3], r1[0], r1[1], r1[2], r1[3], r2[0], r2[1], r2[2], r2[3]];
+                a.tlas[k] = Some(wgpu::TlasInstance::new(&a.meshes[inst.mesh as usize], xf, k as u32, instance_mask(inst.cast_shadow, inst.hidden)));
+            }
+            for (j, p) in scene.procs.iter().enumerate() {
+                let record = (scene.gpu_instances.len() + j) as u32;
+                let k = scene.proc_layout.as_ref().map_or(j, |l| l.blob_of[j]);
+                a.tlas[proc_base + j] = Some(wgpu::TlasInstance::new(&geo_blas[k], tlas_rows(p.world), record, instance_mask(p.cast_shadow, p.hidden)));
+            }
+            let mut enc = d.create_command_encoder(&Default::default());
+            enc.build_acceleration_structures(std::iter::empty::<&wgpu::BlasBuildEntry>(), [&a.tlas]);
+            self.queue.submit([enc.finish()]);
+            self.device.poll(wgpu::PollType::wait_indefinitely())?;
+            accel = Some(a);
             timings.push(("accel_build_ms".into(), tb.elapsed().as_secs_f64() * 1000.0));
         }
         fn e(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
@@ -3809,8 +3819,20 @@ impl Gpu {
     pub fn set_mesh(&self, accel: &mut Accel, k: u32, first: usize, mesh: &crate::scene::InstMesh, sections: &[crate::scene::Section]) {
         let (blas, geo) = self.mesh_blas_for(first, mesh, sections);
         accel.meshes[k as usize] = blas;
+        accel.packed[k as usize] = false;
         accel.mesh_geo[k as usize] = geo;
         accel.mesh_verts[k as usize] = (mesh.vfirst, mesh.vcount);
+    }
+
+    /// Mesh `k`, whose triangles an edit rewrote where they are, is to be built again: if its BLAS is the upload's
+    /// compacted one, a new one in its slot with the same geometries (built fast, as an edit's: a geometry that is
+    /// rewritten once is rewritten again). The TLAS instances of the mesh are to be placed again (`Top::place`):
+    /// they hold the BLAS they were placed with.
+    pub fn renew_mesh(&self, accel: &mut Accel, k: u32) {
+        if std::mem::take(&mut accel.packed[k as usize]) {
+            let sizes = accel.mesh_geo[k as usize].1.clone();
+            accel.meshes[k as usize] = self.device.create_blas(&wgpu::CreateBlasDescriptor { label: Some("edit mesh"), flags: wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD, update_mode: wgpu::AccelerationStructureUpdateMode::Build }, wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: sizes });
+        }
     }
 
     fn mesh_blas_for(&self, first: usize, mesh: &crate::scene::InstMesh, sections: &[crate::scene::Section]) -> (wgpu::Blas, (Vec<(u32, u32)>, Vec<wgpu::BlasTriangleGeometrySizeDescriptor>)) {
@@ -3836,6 +3858,7 @@ impl Gpu {
         // every frame): `mesh_blas_for`.
         let (blas, geo) = self.mesh_blas_for(first, mesh, sections);
         accel.meshes.push(blas);
+        accel.packed.push(false);
         accel.mesh_geo.push(geo);
         accel.mesh_verts.push((mesh.vfirst, mesh.vcount));
         accel.meshes.len() as u32 - 1

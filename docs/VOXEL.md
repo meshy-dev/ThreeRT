@@ -64,8 +64,9 @@ today, built from CC0 `.vox` content and procedural generation. Its lines:
   leaks light, every voxel shows its own colour (below).
 - **Memory:** ≤ 2 GB per level, the BLASes, triangle data and procedural data together (`tri_blas_mb`, `tri_data_mb`,
   `proc_blas_mb`, `proc_data_mb`); the benchmark level is accepted against it. Today: as meshes 516 MB (BLASes 256.4,
-  data 259.6), as region boxes 267 MB. If destruction's pieces or more content bring it near, compressed attributes,
-  BLAS compaction and LOD come forward.
+  data 259.6), as region boxes 267 MB. (The BLASes at what their builds allocate: since 2026-12-02 the build's meshes
+  are held compacted, docs/RUNTIME.md "The scene's triangles", which this level has not been measured with.) If
+  destruction's pieces or more content bring it near, compressed attributes and LOD come forward.
 - **Features:** fire, smoke, water, vehicles, joints, ropes; a game API over voxel edits, bodies, joints, lights,
   scene queries and effects.
 

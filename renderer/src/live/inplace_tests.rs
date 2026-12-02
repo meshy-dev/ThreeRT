@@ -2499,6 +2499,40 @@ fn a_mesh_of_several_materials_is_edited_in_place() {
     against_a_build("meshes of several materials removed", &mut live, &w);
 }
 
+/// A mesh of the build's that does not deform is held compacted under hardware traversal (`Gpu::upload`), and wgpu
+/// builds no compacted structure again. Its geometry changed, its sections as they were: the mesh is rewritten where
+/// it lies and its BLAS is a new one (`Gpu::renew_mesh`), which the next change builds again as it is. Each time the
+/// picture is a build's.
+#[test]
+fn a_mesh_the_build_compacted_is_rewritten_where_it_lies() {
+    let presets = crate::default_presets_dir();
+    let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new("."), &presets, 96, 54));
+    let quad = |s: f32| Geometry { positions: vec![-s, -s, 0.0, s, -s, 0.0, s, s, 0.0, -s, s, 0.0], normals: [0.0, 0.0, 1.0].repeat(4), uvs: vec![0.0; 8], indices: vec![0, 1, 2, 0, 2, 3], groups: vec![], colors: vec![] };
+    let mut w = world();
+    w.set_geometry(30, quad(0.3)).unwrap();
+    w.set_object(40, "card".into(), None, Kind::Mesh { geometry: 30, material: 1, own_blas: true, materials: vec![] }, true, false).unwrap();
+    w.set_transform(40, Vec3::new(0.3, -0.4, 0.9), glam::Quat::from_rotation_y(0.2), Vec3::ONE).unwrap();
+    let mut live = match open(&w) {
+        Ok(c) => c,
+        Err(e) => return eprintln!("skipped: {e}"),
+    };
+    w.take_changes();
+    let mesh = |c: &LiveCore| c.sc.instances[c.sc.tables.retained.instance(40).expect("a mesh is an instance").instance as usize].mesh;
+    let (its, meshes) = (mesh(&live), live.sc.meshes.len());
+    // (Software traversal has no BLAS: None.)
+    let packed = |c: &LiveCore| c.sc.up.accel.as_ref().map(|a| a.packed(its));
+    assert_ne!(packed(&live), Some(false), "the build compacted its BLAS");
+    for (what, s) in [("a compacted mesh's geometry changed", 0.2), ("and changed again", 0.26)] {
+        w.set_geometry(30, quad(s)).unwrap();
+        assert!(!live.commit(&mut w).unwrap(), "{what}: in place ({:?})", live.fallback);
+        assert_eq!((mesh(&live), live.sc.meshes.len()), (its, meshes), "{what}: the mesh where it lies");
+        assert_ne!(packed(&live), Some(true), "{what}: its BLAS is one that is built again");
+        list_is_its_triangles(what, &live);
+        let mut fresh = open(&w).unwrap();
+        lit_as_a_build(what, &mut live, &mut fresh);
+    }
+}
+
 /// A material that becomes a cutout, or stops being one, in place: the instances with a row of it say so (a mesh, a
 /// mesh of several materials, an instanced object's copies), and the picture is a build's. In a scene without a
 /// cutout the kernel has no alpha test: the first one is a rebuild's. A material created after the build, of any
