@@ -2595,10 +2595,13 @@ maps in place of the reads and the stepping kept, the frame cost what the test c
   which). Unit suite 296, render suite 276.
 
 Not done. The rays of deeper vertices still take a cutout as a card (`A_CUTOUT_PATHS`), and the analytic lights' and
-the sky's shadow rays at a camera hit still test the alpha and step: both could go by the maps. In the same walking
-frame the upper middle of the picture, whose light is its lamps and its string of lights, has 0.67 of the offline
-light after the upscaler in both builds: small bright things lose light there while the camera moves, and their glow
-with it. Not checked on Vulkan, nor in a browser.
+the sky's shadow rays at a camera hit still test the alpha and step: both could go by the maps. A cell is found to be
+a part by six points: where the levels' limit makes a cell wide (17 texels on Bistro's cards) a twig thinner than the
+points' spacing can leave its cell whole or empty. The light is the alpha test's all the same (0.9999 and 0.9994
+above); to decide every cell exactly is work at the rate of the texture's texels, for a bake that does not hold up the
+scene's preparation. In the same walking frame the upper middle of the picture, whose light is its lamps and its
+string of lights, has 0.67 of the offline light after the upscaler in both builds: small bright things lose light
+there while the camera moves, and their glow with it. Not checked on Vulkan, nor in a browser.
 
 **The live passes from one place (2026-11-14, after it).** A buffer and a pass more (the locks' carry, above) took
 seven edits that had to agree: the declaration in live.wgsl, the bind group layout's entries, the pass list, the
