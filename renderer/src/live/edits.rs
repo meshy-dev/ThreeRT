@@ -103,6 +103,9 @@ pub(super) struct EditState {
     pub(super) users: std::collections::HashMap<u32, u32>,
     pub(super) managed: std::collections::HashSet<u32>,
     pub(super) dead_meshes: Vec<u32>,
+    /// The meshes whose triangles an edit wrote (a new mesh, a freed one's slot, one rewritten where it lies): the
+    /// scene's cutout maps (cutout.rs) are not of them, whatever an instance of the slot had (`cutout::adopt_runs`).
+    pub(super) remade: std::collections::HashSet<u32>,
     /// Times the room grew (frame log `grows`), and whether the scene bind group must be made again.
     pub(super) grows: u32,
     pub(super) rebind: bool,
@@ -379,6 +382,7 @@ pub(super) fn make_mesh(cx: &mut Meshing, data: scene::MeshData, colored: bool, 
             (k, first, im)
         }
     };
+    cx.edit.remade.insert(k);
     let t2 = Instant::now();
     cx.w_vert.put((im.vfirst as usize * crate::indexed::VERTEX_BYTES) as u64, bytemuck::cast_slice(&scope.vertices));
     cx.w_index.put((first * 12) as u64, bytemuck::cast_slice(&scope.indices));
@@ -3090,8 +3094,11 @@ impl LiveCore {
                         }
                         // (Its rows, the mesh's own, are placed with its record below.)
                         let mut mine = tables.retained.mesh_rows.get(&mesh).ok_or("a model's mesh without its rows")?.clone();
-                        // (A cutout section's maps: those the scene's instances of the mesh have, cutout.rs.)
-                        crate::cutout::adopt_runs(&mut mine, mesh, instances, rows);
+                        // (A cutout section's maps: those the scene's instances of the mesh have, cutout.rs; of a mesh
+                        // the build made, not one an edit did.)
+                        if !edit.remade.contains(&mesh) {
+                            crate::cutout::adopt_runs(&mut mine, mesh, instances, rows);
+                        }
                         if glass_caster(&mine) {
                             more.set(more.get() | gpu::F_IGLASS);
                         }
@@ -3265,8 +3272,12 @@ impl LiveCore {
                     // (Its rows, which say its materials, are placed with its record below; its bits and whether it casts
                     // are theirs.)
                     let mut mine = scene::section_rows(im.sections(sections), &mats, &tables.materials);
-                    // (A cutout section's maps: those the scene's instances of the mesh have, cutout.rs.)
-                    crate::cutout::adopt_runs(&mut mine, mesh, instances, rows);
+                    // (A cutout section's maps: those the scene's instances of the mesh have, cutout.rs; of a mesh the
+                    // build made and no edit has written since: a geometry changed where it lies has other triangles
+                    // under the same rows, and its cutout is one without maps until the scene is prepared again.)
+                    if !edit.remade.contains(&mesh) {
+                        crate::cutout::adopt_runs(&mut mine, mesh, instances, rows);
+                    }
                     // (Shadow rays pass the glass among a caster's other sections under a kernel feature.)
                     if scene::rows_bits(&mine) & scene::INST_GLASS != 0 && scene::rows_cast(&mine, o.cast_shadow) && features & gpu::F_IGLASS == 0 {
                         more.set(more.get() | gpu::F_IGLASS);

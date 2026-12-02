@@ -2578,7 +2578,11 @@ maps in place of the reads and the stepping kept, the frame cost what the test c
   under it).
 - Edits. A material or a texture changed in place drops the maps of the rows drawn with it: the cutout is then
   opaque to these rays, as before the maps, until the scene is prepared again. An instance placed at run time takes
-  its mesh's.
+  its mesh's. (Found after the merge, the same day: so did an object whose geometry an edit had rewritten where it
+  lies, and an emitter's shadow rays then went by the map of the triangles the mesh had had. A card's texture
+  coordinates mirrored at run time kept its old picture of light and shadow on the ground. A mesh whose triangles an
+  edit wrote has no map now, `shadow/cutout-emitter-geometry-edit-live`: opaque to these rays, as above. To make its
+  map again where it is edited needs the texture's pixels and room in the maps' stream then: not done.)
 - Measured. The bushes and the hedge beside the walk, the kernel's samples against offline: 0.966 and 0.992, which
   is what the alpha test reads there (0.966, 0.992). In the walking frame the upscaled picture there has 0.91 and
   0.99 of the offline one's light for 0.73 and 0.70. The frame, three alternated runs: the street's first view

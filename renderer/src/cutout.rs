@@ -52,7 +52,8 @@ pub fn row_run(row: &crate::scene::Row) -> Option<u32> {
 
 /// The runs of the rows `mine` of an instance of `mesh` that an edit places: those of an instance the scene has of
 /// that mesh, section by section where the material is the same (its maps are of the mesh's triangles and that
-/// material, whichever instance asks).
+/// material, whichever instance asks). For a mesh whose triangles are the build's: one an edit wrote has other
+/// triangles than the maps were made of, and its caller does not ask (live/edits.rs `EditState::remade`).
 pub fn adopt_runs(mine: &mut [crate::scene::Row], mesh: u32, instances: &[crate::scene::Instance], rows: &[crate::scene::Row]) {
     if !mine.iter().any(|r| r[0] & ROW_CUTOUT != 0) {
         return;

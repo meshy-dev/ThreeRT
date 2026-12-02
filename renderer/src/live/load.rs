@@ -222,6 +222,7 @@ pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &P
         users,
         managed,
         dead_meshes: vec![],
+        remade: Default::default(),
         grows: 0,
         rebind: false,
         base: room_base,
