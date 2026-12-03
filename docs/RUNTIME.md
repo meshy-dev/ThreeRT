@@ -936,7 +936,8 @@ reads files under the asset root as it goes and adds what they hold without rebu
   be); showing an object that was hidden when the scene was built or rebuilt (move it out of sight instead of hiding
   it); a model of nodes the file lacks (it draws nothing and has no instance to hide).
 - **Emitters cost the commit**: each commit that adds or removes emitting triangles writes the emitter CDF and the
-  light tree's dynamic part over every emitter of the scene. Add a cell's emitting meshes together, and draw far lights
+  light tree's dynamic part over every emitter of the scene. (A power or a material edit does not: the GPU makes
+  the weights again in that frame.) Add a cell's emitting meshes together, and draw far lights
   with unlit materials (`MeshBasicMaterial`, or glTF `KHR_materials_unlit`, whose emission is then what it shows): they
   are seen and light nothing.
 - **Instances cost what changed.** An `InstancedMesh` adds its copies as TLAS instances, in place, all of them
@@ -1624,7 +1625,9 @@ The kernel's read-only scene data other than triangles is two storage buffers, e
   spheres, the emitter CDF with its guide table, the texture pages' rects, objects, instance records, media, the
   GGX and glass energy tables, and the emitters' triangles (`GpuEmitterTri`: the light list's own world-space
   copies, so a light sample reads no placement; what moves an emitter after the load is copied again on the GPU,
-  `emitter_fill.wgsl`).
+  `emitter_fill.wgsl`). The emitters' weights, their cumulative table, its guide, the tree's powers and the
+  table's header (the total, the share outside the tree) are made on the GPU too, in the frame after anything
+  they depend on changed (`emitter_weights.wgsl`).
 - `words` (binding 5), 32-bit words (`Stream`): the environment's CDF, the procedural geometry's data, the vertex
   colours, the instances' rows, and the triangles' indices ("The scene's triangles" below) (`env_cdf_at`,
   `pword`, `vcolor_word`, `tri_indices`). Integers are read as integers, not through a float's bits.
@@ -1707,6 +1710,17 @@ Vertices and indices, one layout for hardware and software traversal (`renderer/
   Tokyo 1.17, Zero Day 1.03, a crowd of skinned walkers 0.98, small scenes of smooth models 0.5 to 0.7, a voxel
   level's meshes 1.88 (a face's four corners are no other face's). With the BLASes, on the GPU: Tokyo 6.4 GB ->
   3.9, Zero Day 1.6 -> 0.95.
+- **The BLASes are compacted** (2026-12-02; `Gpu::upload`). A build allocates a structure's worst case. A mesh that
+  does not deform is built once: its BLAS, traced fast as before, is copied when it is built into a structure of
+  the size the build then reports, and the one it was built in is freed. A city of 1,248 meshes and 23 million
+  triangles 2,401 MB -> 1,129, a street of one mesh and 2.8 million 293 -> 137, a small scene 6.4 -> 2.8; one mesh
+  of 5.9 million triangles 608 -> 489 (an M4, Metal). The builds go in batches as before and a batch is compacted
+  before the next is built: what is held at once is the compacted ones and one batch as built. A deforming mesh's
+  (a posed skinned model's, a particle system's) is rebuilt every pose and stays as built; so does a mesh an edit
+  makes. wgpu builds no compacted structure again: a mesh of the build whose geometry an edit rewrites where it lies
+  takes a new BLAS first, built fast as an edit's (`Gpu::renew_mesh`). The frame's time and the scene's loading are
+  what they were. `tri_blas_mb` is still what the builds allocate: wgpu does not say what a structure was compacted
+  to. `THREERT_BLAS_COMPACT=0` leaves every BLAS as built.
 - The build still flattens a file's indexed geometry and finds the sharing again (1.2 s on Tokyo's 23 M
   triangles): carrying a file's indices through is a later step.
 - Under hardware traversal the kernel binds one buffer fewer than it did (a triangle's attributes were a second
@@ -1756,11 +1770,14 @@ view, the way to hold a live picture to the offline one).
 | 1 `A_GLASS_SHADOWS` | shadow rays to the analytic lights and the sky pass glass in full, untinted | light under tinted glass 4.3 x (`shadow/glass-tint`) | a glass scene +34 % (khronos-transmission 5.20 -> 6.97 ms) |
 | 2 `A_MEDIA_SHADOWS` | only homogeneous media dim shadow rays: smoke and fire cast no shadow | light behind optical depth 1: e x (`shadow/medium`) | the Bistro slice +0.84 ms (9 %), the fire scene +0.10 |
 | 4 `A_CUTOUT_PATHS` | cutouts are opaque to rays past a camera hit's own, off mirror paths | a camera hit's own light is whole (`sky/cutout-clear-live`: its samples take the share those rays cannot bring, `light_mis`); what a cutout lights sends nothing on (`sky/cutout-bounce`: black) | Bistro +1.63 ms of 8.54 |
-| 8 `A_CUTOUT_EMITTERS` | cutouts are opaque to emitters' shadow rays | an emitter behind a clear card: black (`shadow/cutout-emitter`) | Bistro +1.35 ms |
+| 8 `A_CUTOUT_EMITTERS` | at a camera hit, emitters' shadow rays ask a cutout's map (its triangles' cells, solid or hole, made once from its alpha: renderer/src/cutout.rs) in one query and read no texture; a cutout without maps (a material whose function may change its opacity; one whose material or texture was edited since the maps were made; a mesh an edit wrote) is opaque to them | a camera hit's light past a cutout is whole (`shadow/cutout-emitter-live`, `shadow/cutout-emitter-side-live`); a cell is two texels wide, sixteen on Bistro's widest cards, and offline by the maps its foliage reads 0.9999 and 0.9994 of the light the alpha test gives | Bistro's frame +14 % (16.0 -> 18.2 ms at the street's first view, 17.9 -> 20.6 over its walk) |
 | 16 `A_FAR_EMITTERS` | the light tree proposes no emitter beyond 120 m; without a tree, the emitter cull (60 m, 120 m in view) | panels 150 m up: 3 % of their light (`light/emitter-far`); Kabukichō's and Tokyo's shots unchanged | Tokyo from the air 4.7 -> 9.2 ms; the 3 x 3 district +0.15 |
 
 Measured 2026-11-15 and 16 with the loop guard on. Bistro held still, ΔE against the offline render: 1.82 as
 shipped, 1.66 without the two cutout bits (+3.5 ms; Zero Day, with few cutouts, +0.3).
+The emitters' row is of 2026-12-02 (an M4 at half resolution). Until then every cutout was opaque to those rays: an
+emitter behind a clear card read black, and beside Bistro's potted bushes and its hedge the picture had 0.78 and 0.71
+of the offline render's light for 0.97 and 0.99.
 Two more were removed that day: a single-query shadow ray past cutouts (it saved nothing: Bistro 10.13 ms with it,
 10.09 without, Tokyo +0.05) and the switch for the sampler below.
 
@@ -1773,14 +1790,35 @@ particles are lit from the cache's voxels; past a camera hit's own decisions the
 signal, unfiltered: as the surface's light it was divided by the surface's albedo and filtered with it), as the
 aerial haze is; its attenuation and its sampled scattering from lights are still the path's.
 
-A live frame is two passes of the kernel. `first_hit` traces every pixel's camera ray, once a frame (one jitter,
-no lens: the frame's samples share it), and leaves the hit (`first_hits`, 32 bytes a traced pixel: distance,
-barycentrics, triangle, instance, part) and its motion vector, which needs no material. `main` starts each path
-from that record and evaluates the surface there once; the guides that need the material (albedo, normal,
+A live frame's paths are two passes of the kernel. `first_hit` traces every pixel's camera ray, once a frame (one
+jitter, no lens: the frame's samples share it), and leaves the hit (`first_hits`, 32 bytes a traced pixel:
+distance, barycentrics, triangle, instance, part) and its motion vector, which needs no material. `main` starts
+each path from that record and evaluates the surface there once; the guides that need the material (albedo, normal,
 roughness) stay its to write. What needs this frame's depth and motion before the lighting has its place between
 the two. Both layouts; an offline render is one pass. Measured before it was written, twelve heavy clips: the
 split alone +0.4 % of a frame's GPU time, within the runs' spread (two of them +2 %, not explained); with the
 first pass evaluating the surface too, for the guides, +5 %.
+
+The lights a camera hit resamples have a pass of their own after the paths, `direct`: the emitters, and the local
+lights past those a camera hit sums exactly (more than eight that cast shadows). `main` leaves the surface it
+evaluated there in the first pass's buffer, after the hits and the chains (`surf_store`, 64 bytes a traced pixel:
+its place, its colour and the path's weight as they are, its normals and its material's numbers in fewer bits), and
+takes the rest of the hit's direct light itself: the directional lights, the local lights summed exactly, the sky.
+The pass lights that surface with the same estimators and the sample's own numbers, and adds the diffuse and the
+specular part to the pixel's signals. The frame says when it runs (`Params::jitter.w`): in a scene that has such
+lights; and while none of them is on, the paths leave no surface and the pass returns at once. Both layouts, no
+buffer more. `THREERT_DIRECT_PASS=0`: the paths light the hit themselves (A/B).
+
+Measured on twelve clips against the build before, the two alternated (an M4, 960 × 540): the pictures as they were
+(ΔE against offline, the change from a frame to the next and the detail the same on each), and a frame's GPU time:
+a night street with its crowd −14.3 %, a city into the night −7.2 %, a hall of small emitters, a room of neon
+tubes, a colour lab and a gallery −4.1 to −4.2 %, a jeweller's window −1.3 %, a still room of 768 lamps +1.4 %;
+four without such lights, or with theirs off by day, 0.0 to +1.5 %. With many such lights a frame is shorter for
+the pass (why was not measured); what the split costs is the surface written and read and a dispatch, so it is
+taken only where there is something to resample. Every sampled light in the pass, tried first with the surface as 112
+bytes, cost a sunlit garden 8.8 % of its frame (no such light at all), a house by day 8.6 % (its lamps off) and a
+softbox over glass 5.8 % (one light, summed exactly, its shadow ray through the glass). The same split of all of a
+camera hit's direct light was tried and left on 2026-11-07, when it cost a district of signs 4 % (docs/ROADMAP.md).
 
 A pixel on a mirror has the surface the mirror shows. Where the camera hit has a mirror's lobe alone (roughness
 under 0.025, metalness 1, no glass, no coat), `first_hit` follows the reflection, through 8 mirrors at most and all
@@ -1824,6 +1862,18 @@ none of them it traces its light there. Two limits are known and held by tests s
 - The cache holds no directions: it takes a mirror for a diffuse reflector of what falls on it (the ground before a
   sunlit mirror wall 5 % bright), and a surface seen in a reflection takes the sky's light from it, unshadowed
   below a voxel's size.
+
+Three more, measured on whole scenes against the offline render in linear radiance (2026-11-27), held by no test:
+
+- A path's end reflects the cache's irradiance as light from the whole hemisphere. Where a low sun on a polished
+  floor throws its beam at a wall, a daylight interior's bounced light reads 0.80 to 0.89 (the picture 3 % dark).
+  Ending the path a bounce later brings the picture to 0.98, for 13 to 24 % of a frame.
+- A live path has 4 bounces at most, whatever a scene's preset asks. A jeweller's window that asks for 8 reads
+  3.8 % dark: 2.2 for the bounces, 1.0 for the live indirect clamp, 0.7 for the cache.
+- The upscaler's history of a sky seen directly lags a sky that changes fast: in a time-lapse that dims it 1 % a
+  frame the picture reads 4 % bright, and comes down in 64 to 128 frames once the clock is held.
+  (Measured before the history came to hold 8 samples while the lighting changes, 2026-11-29: that time-lapse's ΔE
+  against offline went from 2.32 to 1.91 with it; the 4 % has not been measured again.)
 
 ## Live rendering settings
 
@@ -1958,9 +2008,16 @@ against 256-spp offline references for a still camera and a lateral move. It sav
 image metrics under `out/metalfx/` and checks which implementation actually ran.
 Use `--scene glass` for the refraction workbench or `--scene cornell` for the Cornell box.
 On an Apple M1 running macOS 27.2.1, the glass camera move scored 0.909 SSIM with the built-in path,
-0.944 with MetalFX temporal and 0.940 with joint denoising. At the same 320 × 180 input and 640 × 360
-output, median GPU frame times with the camera held still were 9.69, 9.78 and 10.22 ms respectively.
+0.944 with MetalFX temporal and 0.940 with joint denoising.
 On the Cornell box the built-in path scored highest for both camera poses.
+
+A frame's GPU time is read from its first pass to its last under every method, the provider's work between them
+(Metal times a pass by a pair of stamps, read right a frame after the pass: the passes before a provider and those
+after it are a pair each, resolved in the next frame). On an
+Apple M5 Pro at 960 × 540, half scale, still (2026-11-27; a room of lamps / a night street with a crowd): built-in
+2.30 / 4.11 ms, FSR 2.08 / 3.82, MetalFX temporal 2.39 / 4.13, joint denoising 2.64 / 4.36. (Until then a
+provider's frame read as its trace and the provider's command buffer: the passes of ours around it were lost, and
+the dynamic resolution steered by that. And every frame's time was its slot's previous use, four frames old.)
 
 ## The post chain
 
@@ -2058,15 +2115,18 @@ lighting changes, 4096 once it has settled); within that, each pixel's history h
   its place and agrees. While the lighting changes, also by roughness: shortest (`SPEC_LIVE_GLOSS`) where a
   reflection is sharp and the filter already reaches, longer on a mirror (`SPEC_LIVE_MIRROR`), the frame's bound on
   rough surfaces.
-- **What it follows**, while the lighting changes or the reflection moves against its surface, and always on
-  animated shading (waves): the chart, and the neighbourhood's band: the history is clamped into the nine samples'
-  mean ± (`SPEC_GAMMA` deviations + `SPEC_REL` of its own level). Where the light comes by rare bright samples,
-  nine dark ones say nothing against a history that holds their mean; the chart's level knows those pixels (their
-  mean share is far below a half), and there the band is as wide as the history's level: it can be raised, not
-  cut. A reflection that passes is steady while it is there: a history the clamp raises (all nine samples above
-  it) has its level set so, and while the lighting changes a pixel takes the highest level among the pixels its
-  chart pools from, so a passing reflection's rim goes with its middle. On animated shading half of the allowance
-  is kept (`SPEC_ANIM_RARE`): a glint that has moved on is not a rare sample, a glint under a stopped clock is.
+- **What it follows** while the lighting changes: the chart. The history is not held to this frame's nine samples
+  there, nor where a reflection moves against its surface: at one sample a pixel, a band around nine of them cut
+  light that comes by rare bright samples and flickered with them, for nothing the chart does not follow (measured
+  below).
+- **On animated shading** (waves), always: the neighbourhood's band. The surface holds still and its normal does
+  not, so each frame reflects another thing, which the chart does not say: the history is clamped into the nine
+  samples' mean ± (`SPEC_GAMMA` deviations + `SPEC_REL` of its own level). Where the light comes by rare bright
+  samples, nine dark ones say nothing against a history that holds their mean; the chart's level knows those pixels
+  (their mean share is far below a half), and there the band is wider by `SPEC_ANIM_RARE` of the history's level: a
+  glint that has moved on is not a rare sample, a glint under a stopped clock is. While the lighting changes, a
+  history the clamp raises (all nine samples above it) has its level set to a steady one, and a pixel takes the
+  highest level among the pixels its chart pools from.
 - **The filter's reach** (`sfilt*`): `SPEC_REACH` × roughness² traced pixels (the lobe's width): none on a mirror,
   all three passes from roughness 0.25.
 
@@ -2206,6 +2266,14 @@ the frames until the floor beside the switched-off sign stays within 2 % (128 fo
 are 1 to 3 % low until the rare bright samples have come in again, where the previous release was 6 % high at 32
 frames).
 
+**2026-11-27**, the specular history's band taken off everything but animated shading (before → after, this
+machine, one run): `bench-object-ghosting --scene orb`, ΔE at mid / end / +0.1 s / +0.3 s 9.48 / 8.30 / 4.67 / 2.94
+→ 9.44 / 7.45 / 4.30 / 2.90, trail 334 / 393 / 121 / 63 → 326 / 233 / 63 / 40 px. `bench-temporal --shot edit`:
+'lamp on, bounce' stays within 2 % from 128 frames for 256, the floor beside the sign reads ΔE 0.79 at 32 frames
+for 0.9 (off) and 0.88 (on), the other rows within 0.03. `--shot water` and `bench-ghosting --quick --check`: the
+same numbers. With the band off on animated shading too (not taken), the water's reflections, time held / running
+at 6 s: 1.16 / 20.58 for 3.22 / 12.45.
+
 The GPU time of the two passes on Bistro night (1280 × 720, scale 0.5; rounds the project's own check called
 quiet; the machine's GPU was shared, and its clock runs at two speeds, so compare within a round), still / on the
 perf smoke's move: `dtemporal` 0.11 / 0.14 ms (the first version in this tree: 0.11 / 0.14 to 0.19), `stemporal`
@@ -2246,8 +2314,18 @@ over a polished floor, a character running over a sunlit floor, the camera still
 
 ![Before and after: a dragged device's edge lines and text copies, a thrown light's trail and its streak in the floor's reflection](images/object-ghosting.jpg)
 
+A traced sample's noise is not taken for a change (2026-11-29): `reject` corrects and drops the upscaler's history by
+the mean distance of the 5 × 5 samples around a traced pixel from the history's range, counted by its own standard
+error (not under 2, in full from 4). A path tracer's sample lies outside that range by its noise; the mean of the
+nine nearest, taken from about one standard error, wrote it into the history wherever the light is sparse (a night
+street with a crowd: the picture's 4 × 4 block means changed 1.39 from a frame to the next where the scene's own
+change is 0.54, now 1.01; docs/ROADMAP.md § 1a, the entry of that date, has the measurements and what the
+thresholds trade against). And while the lighting is live the upscaler's history holds 8 samples for 16 (`UP_LIVE`),
+as the denoiser's do, but for a thin feature's.
+
 Not covered: a change of the light too small or too noisy for the change chart and the drift, and any change
-where the light comes by rare samples, trail by the frame's bound (`HISTORY_LIVE`). A fast light's effect on diffuse
+where the light comes by rare samples, trail by the frame's bound (`HISTORY_LIVE`; the upscaler's history by
+`UP_LIVE`). A fast light's effect on diffuse
 lighting (a shadow it casts) still lags by the two to four frames the chart needs, and the band just uncovered
 starts from this frame's samples (more aliased for a frame or two, as any disocclusion).
 

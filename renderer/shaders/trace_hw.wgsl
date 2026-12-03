@@ -1,7 +1,8 @@
 // Hardware ray tracing (wgpu ray query). A TLAS instance a model instance or a procedural object: shadow casters
 // mask 1, the rest mask 2 (glass among them; an instance's glass among its other sections is stepped through by its
-// row). Every geometry is flagged opaque: none reports candidates, and a cutout's hit is confirmed by `alpha_pass`.
-// instance_custom_data holds the instance's record.
+// row). Every query forces opacity and a cutout's hit is confirmed by `alpha_pass`, but for a ray that goes by the
+// cutouts' maps (cutout.rs): the sections that have maps are not flagged opaque, and that ray is handed their
+// triangles one by one. instance_custom_data holds the instance's record.
 @if(hwrt) @group(0) @binding(19) var acc: acceleration_structure;
 
 @if(hwrt) fn trace(o: vec3<f32>, d: vec3<f32>, tmax_in: f32, mode: u32) -> Hit {
@@ -11,11 +12,22 @@
     let any = mode != TRACE_CLOSEST;
     // (A scene without cutouts: one query. A feature bit: the kernel has this or what follows, not both. Glass among an
     // instance's other sections is stepped through as a cutout is: `passes`.)
-    if (!has(F_MASKED) && !has(F_IGLASS)) { return trace_opaque(o, d, tmax_in, mask, any); }
-    // Whether a cutout stops this ray as any triangle does: A_CUTOUT_PATHS, A_CUTOUT_EMITTERS (TRACE_ANY_OPAQUE)
-    // (pathtrace.wgsl `cutouts_opaque`, `emitter_tr`).
-    @if(!cutout_lite) let solid = cutouts_opaque() || mode == TRACE_ANY_OPAQUE;
+    if (!has(F_MASKED) && !has(F_IGLASS)) { return trace_opaque(o, d, tmax_in, mask, any, false); }
+    // Whether a cutout stops this ray as any triangle does: A_CUTOUT_PATHS (pathtrace.wgsl `cutouts_opaque`).
+    @if(!cutout_lite) let solid = cutouts_opaque();
     @if(cutout_lite) let solid = cutouts_opaque() || any;
+    // A ray by the cutouts' maps (TRACE_ANY_OPAQUE: A_CUTOUT_EMITTERS, `emitter_tr`): one query, which hands it each
+    // triangle of a cutout that has maps to ask the map of (`trace_opaque`); whatever else it meets stops it. No
+    // texture is read and no second query starts where a map says a hole. (The candidate loop this is lost hits
+    // on Metal when every ray's cutouts went through it and their hits were confirmed by `alpha_pass`, see below;
+    // for these rays, on the sections with maps alone, two offline renders of Bistro agree in all but 2 of 921,600
+    // pixels and with the same rays stepped in order in all but 0.2 %, their mean within 1e-5.)
+    @if(!cutout_lite) if (mode == TRACE_ANY_OPAQUE && !solid && has(F_MASKED)) {
+        map_hole = false;
+        let h = trace_opaque(o, d, tmax_in, mask, true, true);
+        if (h.tri == 0xffffffffu && map_hole) { shadow_hole = true; }
+        return h;
+    }
     // Alpha-cutout triangles: every query forces opacity, and a cutout hit that fails its alpha test is stepped
     // through. The ray query's own candidate loop (non-opaque traversal) lost hits on Metal: ~0.1 % of rays near
     // cutout foliage missed even the opaque ground behind it or found it unlit (black pixels on the ground; the
@@ -40,7 +52,7 @@
     var t0 = 0.0;
     var hole = false;
     for (var k = 0u; k < steps + u32(any); k++) {
-        let h = trace_opaque(o + d * t0, d, tmax_in - t0, mask, first);
+        let h = trace_opaque(o + d * t0, d, tmax_in - t0, mask, first, false);
         if (h.tri == 0xffffffffu) {
             // (A shadow ray comes here in order only past a cutout that let it through, `shadow_hole`, or past glass.)
             if (any && !first && hole) { shadow_hole = true; }
@@ -60,16 +72,20 @@
     return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST, 0u);
 }
 
-// The closest (or with `any`, the first found) hit, every triangle opaque.
-@if(hwrt) fn trace_opaque(o: vec3<f32>, d: vec3<f32>, tmax_in: f32, mask: u32, any: bool) -> Hit {
+// The closest (or with `any`, the first found) hit, every triangle opaque; or, `by_maps`, the triangles of the
+// cutouts that have maps (their geometries are not flagged opaque: gpu.rs) each asked of its map where the ray meets
+// it and passed where the map says a hole (`map_hole`): a section without maps is flagged opaque and stops the ray,
+// as every cutout stopped such a ray before there were maps.
+@if(hwrt) var<private> map_hole: bool;
+@if(hwrt) fn trace_opaque(o: vec3<f32>, d: vec3<f32>, tmax_in: f32, mask: u32, any: bool, by_maps: bool) -> Hit {
     hit_row = NO_ROW;
     @if(strict) if (ray_bad(o, d, tmax_in)) { return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST, 0u); }
     var rq: ray_query;
-    let flags = select(RAY_FLAG_FORCE_OPAQUE, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_TERMINATE_ON_FIRST_HIT, any);
+    let flags = select(RAY_FLAG_FORCE_OPAQUE, RAY_FLAG_NONE, by_maps) | select(RAY_FLAG_NONE, RAY_FLAG_TERMINATE_ON_FIRST_HIT, any);
     rayQueryInitialize(&rq, acc, RayDesc(flags, mask, 0.0, tmax_in, o, d));
     var pg = GOut(-1.0, vec3<f32>(0.0, 1.0, 0.0), 0u, vec2<f32>(0.0));
     var pprim = 0u;
-    if (!has(F_PROC)) {
+    if (!has(F_PROC) && !(has(F_MASKED) && by_maps)) {
         rayQueryProceed(&rq);
     } else {
         // Procedural boxes come up as candidates although the query forces opacity (that applies to triangles; checked
@@ -78,6 +94,15 @@
         // triangle committed after it.
         while (rayQueryProceed(&rq)) {
             let c = rayQueryGetCandidateIntersection(&rq);
+            if (c.kind == RAY_QUERY_INTERSECTION_TRIANGLE) {
+                // (A cutout's, of a ray by the maps: no other triangle and no other ray comes here.)
+                if (cutout_mapped(instance_at(c.instance_custom_data).info.w, c.geometry_index, c.primitive_index, c.barycentrics.x, c.barycentrics.y) != 0) {
+                    rayQueryConfirmIntersection(&rq);
+                } else {
+                    map_hole = true;
+                }
+                continue;
+            }
             if (c.kind != RAY_QUERY_INTERSECTION_AABB) { continue; }
             let cur = rayQueryGetCommittedIntersection(&rq);
             let tmax = select(tmax_in, cur.t, cur.kind != RAY_QUERY_INTERSECTION_NONE);

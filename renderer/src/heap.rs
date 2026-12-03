@@ -77,10 +77,12 @@ pub enum Stream {
     /// The triangles' vertices (indexed.rs): three words a triangle, in the triangles' GPU order. What a hit and a
     /// candidate's test read, and what the BLASes are built from.
     Indices,
+    /// The cutouts' maps (cutout.rs): a word a triangle of each cutout section, then the maps' cells.
+    Cutouts,
 }
 
 impl Section for Stream {
-    const COUNT: usize = 5;
+    const COUNT: usize = 6;
     const UNIT: u64 = 4;
     const LABEL: &'static str = "words";
     fn index(self) -> usize {

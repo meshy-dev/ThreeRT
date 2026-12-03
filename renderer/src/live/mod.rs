@@ -308,6 +308,10 @@ pub struct LiveCore {
     /// fallback for GPUs that trace too slowly (no hardware ray queries), and the "what tracing adds" comparison on
     /// those that do: the same scene, materials, exposure and post either way.
     rays: bool,
+    /// The lights a camera hit resamples (emitters, the local lights past those summed exactly) in a pass of their
+    /// own, after the paths (true; pathtrace.wgsl `direct`). THREERT_DIRECT_PASS=0, for A/B: the paths light the
+    /// hit themselves, as they do in a scene without such lights.
+    direct_pass: bool,
     /// 0 lit, 1 base color, 2 world normal, 3 lit without denoiser, 4 raw sample, 5 history length, 6 diffuse,
     /// 7 specular, 8 deterministic direct light (THREERT_VIEW_MODE at start: e.g. bench-temporal per signal).
     pub view_mode: u32,
@@ -363,6 +367,15 @@ pub struct LiveCore {
     emitters_reweigh: bool,
     /// Emitters made in place this commit, for `write_emitters` (`start_moving`: a still mesh's, moving from now on).
     pending_emitters: Vec<(u32, crate::GpuEmitterTri)>,
+    /// Something the emitters' weights are made of changed (a material, a power, a record, the table or the tree as
+    /// the CPU wrote them), or the scene is new (its first frame makes them, and the passes' pipelines with them, not
+    /// its first edit): the next frame makes them again on the GPU (`gpu::Gpu::weigh_emitters`), with what its
+    /// passes keep.
+    weights_dirty: bool,
+    weights: Option<gpu::EmitterWeights>,
+    /// Emitters have been added in place since the scene was built: an emitter edit grows the tree's slot again
+    /// (`write_emitters`).
+    slot_used: bool,
     /// Objects whose instance a move hid or brought back this commit (a placement without size): their rows' power.
     flipped: Vec<u32>,
     /// Likewise for posed skinned models' meshes (`repose_skinned`): the spans the last new poses took (each mesh's
@@ -577,7 +590,7 @@ impl LiveCore {
         let mut core = LiveCore {
             kernel: None,
             more_features: Default::default(),
-            reconstructor, quality: Quality::Native, frame_generation: FrameGeneration::Off, latency: Latency::Auto, rendering_control: None, pending_emitters: vec![], flipped: vec![], top_builds: 0, particle_spawns: Default::default(), grid_sources: Default::default(), g, passes, targets, sc, view, env, presets: presets.to_path_buf(), assets: assets.to_path_buf(), w, h, seq: 0, aspect: w as f32 / h as f32, cam, prev_cam: cam, frame: 0, history_len: 0.0, reset: true, bloom: Default::default(), vignette: 0.0, post: [0.0; 4], blur: (0.0, 0.0), inflight: Default::default(), gpu_ms: 0.0, gpu_frame: 0, gpu_trace_ms: 0.0, edit_ms: 0.0, instanced_ms: 0.0, build_ms: 0.0, edit_split: EditSplit::default(), rebuild_ms: 0.0, fallback: None, fallbacks: 0, bounces: 4, rays: true, view_mode: std::env::var("THREERT_VIEW_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0), fixed_dt: None, triangles, scene_name, time: 0.0, frame_dt: 1.0 / 60.0, last_frame: Instant::now(), post_key: String::new(), render_scale: 1.0, dynamic_res: false, min_scale: MIN_SCALE, display_scale: 1.0, over_budget: (0, 0), born: Instant::now(), governed: Instant::now(), profile, timer, cache, kernel_bg, tl_kernel_bg, emitters_moved: false, emitters_reweigh: false,  pose_spans: vec![], pose_reposed: false, inst_moving: vec![], inst_moved: false, prev_isz: (0, 0), light_tiles: None, lit_changed: 0, spark_lights: false, shown_spp: 1, cpu_skin_ms: 0.0, cpu_upload_ms: 0.0, gpu_blas_ms: 0.0, cpu_wait_ms: 0.0, guard_trips: guard_read.as_ref().map(|_| 0), guard_read };
+            reconstructor, quality: Quality::Native, frame_generation: FrameGeneration::Off, latency: Latency::Auto, rendering_control: None, pending_emitters: vec![], weights_dirty: true, weights: None, slot_used: false, flipped: vec![], top_builds: 0, particle_spawns: Default::default(), grid_sources: Default::default(), g, passes, targets, sc, view, env, presets: presets.to_path_buf(), assets: assets.to_path_buf(), w, h, seq: 0, aspect: w as f32 / h as f32, cam, prev_cam: cam, frame: 0, history_len: 0.0, reset: true, bloom: Default::default(), vignette: 0.0, post: [0.0; 4], blur: (0.0, 0.0), inflight: Default::default(), gpu_ms: 0.0, gpu_frame: 0, gpu_trace_ms: 0.0, edit_ms: 0.0, instanced_ms: 0.0, build_ms: 0.0, edit_split: EditSplit::default(), rebuild_ms: 0.0, fallback: None, fallbacks: 0, bounces: 4, rays: true, direct_pass: std::env::var("THREERT_DIRECT_PASS").map_or(true, |v| v != "0"), view_mode: std::env::var("THREERT_VIEW_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0), fixed_dt: None, triangles, scene_name, time: 0.0, frame_dt: 1.0 / 60.0, last_frame: Instant::now(), post_key: String::new(), render_scale: 1.0, dynamic_res: false, min_scale: MIN_SCALE, display_scale: 1.0, over_budget: (0, 0), born: Instant::now(), governed: Instant::now(), profile, timer, cache, kernel_bg, tl_kernel_bg, emitters_moved: false, emitters_reweigh: false,  pose_spans: vec![], pose_reposed: false, inst_moving: vec![], inst_moved: false, prev_isz: (0, 0), light_tiles: None, lit_changed: 0, spark_lights: false, shown_spp: 1, cpu_skin_ms: 0.0, cpu_upload_ms: 0.0, gpu_blas_ms: 0.0, cpu_wait_ms: 0.0, guard_trips: guard_read.as_ref().map(|_| 0), guard_read };
         core.spark_lights = core.sc.tables.emitter_tris.iter().any(|e| e.nominal);
         core.apply_post();
         Ok(core)
@@ -693,6 +706,8 @@ impl LiveCore {
         // What the grid programs had simulated goes with the grids that are still the same.
         self.g.carry_grids(&self.sc.up, &s.up);
         self.sc = s;
+        // (What the weight passes kept was the old scene's; the first frame makes the weights, as after a load.)
+        (self.weights, self.weights_dirty, self.slot_used) = (None, true, false);
         // (Its data is its own kernel's: the load made that one.)
         self.kernel = None;
         self.spark_lights = self.sc.tables.emitter_tris.iter().any(|e| e.nominal);
@@ -821,11 +836,12 @@ impl LiveCore {
         (self.kernel_bg, self.tl_kernel_bg) = kernel_bind_groups(&self.g, &self.targets);
     }
 
-    /// Room for a frame's camera hits at `pixels` traced pixels: 32 bytes each, and 96 more for a mirror chain in a
+    /// Room for a frame's camera hits at `pixels` traced pixels: 32 bytes each, 96 more for a mirror chain in a
     /// scene that has a mirror (`gpu::F_MIRROR`; pathtrace.wgsl `Chain`: without the room the first pass follows no
-    /// mirror). The buffer follows the traced size, a quarter larger than asked, as `finish`'s records do.
+    /// mirror), and the surface the paths find there (`gpu::SURFACE_BYTES`: without the room the paths light it
+    /// themselves). The buffer follows the traced size, a quarter larger than asked, as `finish`'s records do.
     pub(super) fn ensure_first(&mut self, pixels: u64) {
-        let each = if self.sc.up.kernel.features & gpu::F_MIRROR != 0 { 128 } else { 32 };
+        let each = if self.sc.up.kernel.features & gpu::F_MIRROR != 0 { 128 } else { 32 } + if self.direct_pass { gpu::SURFACE_BYTES } else { 0 };
         if self.targets.kernel.first.size >= pixels * each {
             return;
         }
@@ -1193,22 +1209,35 @@ mod timer_tests {
 
     #[test]
     fn a_post_pass_from_another_frame_counts_by_its_own_length() {
-        // Two frames of the crowd scene (ns, period 1): frame 453 as read, and frame 454, whose slot read frame 458's
-        // post pair (74.5 ms after its trace began).
-        let t453 = [35929577531333, 35929585495833, 35929585700583, 35929591610875, 0, 0, 0, 0];
-        let t454 = [35929593765500, 35929601614666, 35929668312875, 35929673973041, 0, 0, 0, 0];
-        let ms = |t: [u64; 8]| frame_gpu_ms(&t, 1, 1.0).unwrap();
+        // Two reads of the crowd scene (ns, period 1), from when a slot's stamps were resolved in their own command
+        // buffers: one frame's, and a mix of two uses of the slot (the post pair 74.5 ms after the trace's).
+        let t453 = [35929577531333, 35929585495833, 35929585700583, 35929591610875, 0, 0, 0, 0, 0, 0];
+        let t454 = [35929593765500, 35929601614666, 35929668312875, 35929673973041, 0, 0, 0, 0, 0, 0];
+        let ms = |t: [u64; 10]| frame_gpu_ms(&t, 1, 1.0).unwrap();
         assert_eq!(ms(t453), (t453[3] - t453[0]) as f32 * 1e-6);
         assert!((ms(t454) - (7.849166 + 5.660166)).abs() < 1e-3, "{}", ms(t454));
         // The first pass is the frame's start; nothing timed, no measurement.
-        assert_eq!(frame_gpu_ms(&[0, 0, 0, 0, 0, 0, 0, 0], 1, 1.0), None);
-        let particles_first = [2_000_000, 9_000_000, 9_200_000, 14_000_000, 0, 0, 1_000_000, 1_900_000];
+        assert_eq!(frame_gpu_ms(&[0; 10], 1, 1.0), None);
+        let particles_first = [2_000_000, 9_000_000, 9_200_000, 14_000_000, 0, 0, 1_000_000, 1_900_000, 0, 0];
         assert_eq!(frame_gpu_ms(&particles_first, 1, 1.0), Some(13.0));
+        let weights_first = [2_000_000, 9_000_000, 9_200_000, 14_000_000, 1_500_000, 1_900_000, 0, 0, 0, 0];
+        assert_eq!(frame_gpu_ms(&weights_first, 1, 1.0), Some(12.5));
         // 3 samples: two more traces (untimed) between the first and the post pass, a 16.2 ms gap: the span. The post
         // pair of frame 458 under 3 samples: still out of place (trace 7.85 ms, gap 66.7 ms), counted as the passes.
-        let three = [1_000_000, 9_000_000, 25_200_000, 31_000_000, 0, 0, 0, 0];
+        let three = [1_000_000, 9_000_000, 25_200_000, 31_000_000, 0, 0, 0, 0, 0, 0];
         assert_eq!(frame_gpu_ms(&three, 3, 1.0), Some(30.0));
         assert!((frame_gpu_ms(&t454, 3, 1.0).unwrap() - (3.0 * 7.849166 + 5.660166)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_frame_with_a_reconstruction_provider_ends_with_the_passes_after_it() {
+        let near = |t: [u64; 10], want: f32| { let ms = frame_gpu_ms(&t, 1, 1.0).unwrap(); assert!((ms - want).abs() < 1e-4, "{ms} for {want}"); };
+        // The trace, the passes before the provider (the second pair), the provider, the passes after it (the fifth).
+        near([2_000_000, 9_000_000, 9_200_000, 10_500_000, 0, 0, 0, 0, 11_300_000, 12_000_000], 10.0);
+        // A late post pass: the trace, then from the second pair's begin to the fifth's end.
+        near([2_000_000, 9_000_000, 29_200_000, 30_500_000, 0, 0, 0, 0, 31_300_000, 32_000_000], 7.0 + 2.8);
+        // Without a provider the fifth pair is zeros: the post pass ends the frame.
+        near([2_000_000, 9_000_000, 9_200_000, 10_500_000, 0, 0, 0, 0, 0, 0], 8.5);
     }
 }
 

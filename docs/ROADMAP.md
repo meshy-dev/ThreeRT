@@ -476,7 +476,8 @@ Earlier direction (2026-11-05, kept for the history below): finish the three.js 
        the light tree in the frame, ~13–15 ms over Tokyo's 1.4 M emitters, ~90 times in the Shiba fly-past (the
        street lamps and the window groups switching).
        - Scenes with many emitters now rebuild both on a worker thread (`EmitterWorker`). The edits land with the
-         result, a few frames later.
+         result, a few frames later. (Removed 2026-11-27: the GPU makes the weights in the edit's frame, "The
+         emitters' weights are made on the GPU".)
        - The fly-past's frame interval p95 went from 29.7 / 28.5 to 17.20 / 17.17 ms, and its commits over 5 ms from
          91 to 0.
      - Acceptance (2026-11-11, branch `tokyo-1a-acceptance`; `node tools/tokyo/accept-1a.ts`, clips by
@@ -727,8 +728,6 @@ Earlier direction (2026-11-05, kept for the history below): finish the three.js 
 - Carried over from the dynamic phase (taken up when they block a step, or between steps):
   - live quality in motion: the crowd's ΔE at 10 s is 10.4 against static Bistro's 5.8, and the vans' roofs still
     sparkle;
-  - the unbiased replacement for the foliage-shadow bias (an opacity micromap, or emitter shadow rays compacted into a
-    pass of their own);
   - the perf suite's first-frame recheck (alternate the two builds before reporting a first-frame regression).
 
 ### History: the dynamic content phase (2026-11-08 → 2026-11-09)
@@ -1065,6 +1064,7 @@ What is left is carried over in § 0. The phase's plan and results, as they were
          - an opacity micromap: per masked triangle, cells known opaque or transparent skip the texture and mixed
            ones test it;
          - or the cutout continuation rays compacted into a pass of their own.
+         - (Done 2026-12-02 by the first, in one query: "A cutout's map answers an emitter's shadow ray", below.)
        - The specular filters' luminance edge stop, widened (2026-11-09, branch `spec-edge`): it weighed each tap by its
          distance from the local mean at 2 x strength, so a sparse bright reflection was kept out of its neighbours'
          means and, as a centre far from its own mean, out of its own: its energy was lost, not spread. At 8 x:
@@ -1790,7 +1790,8 @@ pipeline. The real-time pipeline moves toward Lumen's structure — split signal
        - It also covers the rest of the way to 16.7 ms on the district, about 2.7 ms. Geometry LOD does not change
          the GPU time: 19.23 ms with the outer blocks gone entirely vs 19.38 with only their light sources gone.
     5. Streaming (§ 5 item 5): first frame ≤ 3 s, no frame over 50 ms. The first frame is met without it (§ 5).
-  - Tried 2026-11-07, not merged.
+  - Tried 2026-11-07, not merged. (The split was taken up again on 2026-11-30 for the resampled lights alone:
+    § 1a, "The samples' noise that is left is direct light".)
     - The split itself (branch `direct-pass`):
       - What it does: the trace leaves each camera hit's surface in a buffer and skips direct_light there; a pass of
         its own (`direct`) lights it with the same estimators.
@@ -2312,6 +2313,339 @@ its two levels: the unchanged trace read the same when alternated).
 `upscale/lamps-in-motion-live` is gone: it measured the mean light of lamps sliding before the black sky, which main
 passed by its trail (the light the lamps left on the sky made up the mean); with the trail gone it reads 0.066 for
 0.1. What it was for is open (Known issues: lamps in motion keep half their light).
+
+**A sample's noise is no finding against the upscaler's history (2026-11-29).** Where a scene's light is sparse (the
+lit end of a night street, a hall of small lamps and glossy machines) the upscaled picture sparkled in motion, and
+MetalFX's temporal upscaler given the same denoised frames did not. The measure is the change of the picture's
+4 × 4 block means from one frame to the next (luma of 255; blocks, so that neither a pixel's own noise nor the
+picture's sharpness reads as flicker), beside the scene's own change, which two offline renders a frame apart give
+(each with two sample sequences: the mean of their product is the change without the renders' noise). At 960 × 540
+and half resolution on an M4, built-in / MetalFX / the scene: the street with its crowd, the camera drifting, 1.39 /
+0.50 / 0.54; the hall 1.20 / 0.63 / 0.52; a still room of lamps 0.043 / 0.50 / 0. MetalFX's picture is not the
+softer one (0.54 of offline's detail on the street for 0.51).
+
+Where it comes from, one thing changed at a time: not the history's length in motion nor its clamp (`UP_MOVING` 16,
+the clamp off, both: within 3 %), nor animated shading's bound. With every sample four times over (at full
+resolution, or four a frame) the street reads 0.91, with sixteen 0.68: it is the samples' noise. With `reject`'s
+correction and drop both off, 0.47 on both: the noise comes in through `judge` and `reject`. A path tracer's sample
+lies outside the range of the history around its point by its noise, a bright one by more than the range, and
+`reject` took the mean of the nine nearest for a change from about one standard error.
+
+- `reject` takes the mean over 5 × 5 samples (binomial weights) and counts it by its own standard error: not under 2
+  (`UP_FINDING`), in full from 4 (`UP_CERTAIN`). `judge`'s distance of a sample from the history's range stays: the
+  sample less the history's mean around it, tried first, differs by the jitter over whole regions at once, and the
+  still room read 0.50 for 0.043.
+- While the scene's lighting changes a history holds 8 samples (`UP_LIVE`) for 16, as the denoiser's histories are
+  bounded then (`HISTORY_LIVE`), and 16 at a thin feature's lock. (The same bound for every history that is
+  resampled, tried first, made a wall behind lamps finer than a pixel change a fifth more than before.)
+
+Before → after: the street 1.39 → 1.01, the hall 1.20 → 0.85, the room 0.043 → 0.033; their detail against offline
+0.506 → 0.498, 0.687 → 0.681, 0.838 → 0.837. Eleven clips against offline: ΔE the same or less on each (a city
+through an afternoon in ten seconds 2.32 → 1.91, the street 3.48 → 3.41, the hall 3.33 → 3.24); whole pixels' change
+from a frame to the next 2.08 → 1.55 on the street, 2.04 → 1.64 in the hall, 0.44 → 0.20 behind glass, 0.31 → 0.24
+walking through a gallery, 0.46 → 0.49 in the city's afternoon. `bench-ghosting --quick --check`: every check as
+before or better (turn 0.85 → 0.80, strafe 1.36 → 1.30, after the stop 1.32 → 1.33). `bench-object-ghosting`:
+fifteen of sixteen moments as before or better, the thrown lamp 0.3 s after its stop 1.95 → 1.98.
+`bench-temporal --shot edit`: the same frames to settle on every row. Frame time, the two builds alternated: from
+2.2 % less to 0.8 % more over twelve clips.
+
+The thresholds are a trade. At 3 and 6 the street reads 0.63 and the hall 0.67, and what a moving object leaves
+behind is 5 to 18 % more (a thrown lamp's trail 105 pixels for 59 a tenth of a second after it stops); at 2.5 and 5,
+0.76 and 0.72 for 1 to 9 % more; at 1.5 and 3 the street reads 1.61. Not done: a change keeps its sign from frame to
+frame and noise does not, so evidence gathered over frames would tell them apart where one frame cannot; and a mean
+over larger regions would find a change that is slow and everywhere (that afternoon's light), which the bound on the
+history only contains. Test: `a_noisy_picture_holds_from_frame_to_frame` (thirty-six lamps a centimetre wide before a
+wall, the camera drifting: the 4 × 4 means change 1.45 steps a frame before, 1.10 now). Not checked on Vulkan.
+
+**The samples' noise that is left is direct light; a camera hit's resampled lights in a pass of their own
+(2026-11-30).** What the two night clips' change still holds was located by switches that take one part of a path
+sixteen times over and leave the rest (in a clone, none of them merged; the measure and the conditions above; one
+keyframe pair, which another random sequence alone moves by about 5 %):
+
+| | as it is | the camera hit's direct light (its sampled lights, the emitters its BSDF ray finds) | the sampled lights of the vertices past it | whole paths | the scene |
+|---|---|---|---|---|---|
+| the street with its crowd | 1.02 | 0.66 | 0.99 | 0.62 | 0.54 |
+| the hall | 0.85 | 0.89 | 0.68 | 0.64 | 0.52 |
+| the still room | 0.033 | 0.033 | 0.022 | 0.029 | |
+
+It is direct light in both: the street's at the camera hit, the hall's at the vertices after it (what a reflection
+shows, the radiance cache's points). Light of more bounces is a few percent of either. Two ways of asking that do
+not answer, tried first: the denoised signals taken apart before the upscaler (under sixteen paths a pixel their
+own change falls 5 to 13 %, the picture's 25 to 39 %: before the upscaler the change is mostly the jitter's), and
+tracing at full resolution for the camera ray's share (the filters are then narrower in the picture: the hall and
+the room read more).
+
+- **Not merged: more of the light tree's candidates at the vertices past the camera hit**, which take one draw
+  where a camera hit resamples 8. With 4 / 8 / 16 there and the one shadow ray the hall reads 0.76 / 0.69 / 0.67,
+  all that sixteen shadow rays gave, and its ΔE goes 3.24 → 3.00. But with 8 a city into the night, a room of neon
+  tubes and a colour lab pay 6.3 / 6.2 / 4.4 % of a frame for pictures that do not change: a candidate is a descent
+  of the tree, a triangle read and a BSDF. At the cache's points alone the hall reads 0.74 for 2.2 to 2.5 % of
+  those frames; at a reflection's hit alone 0.80 for 2.3 to 4.5 %. More candidates there have to cost less than a
+  descent each.
+- **The camera hit's resampled lights in a pass of their own** (`direct`; docs/RUNTIME.md "The live architecture"):
+  the emitters and the local lights past those summed exactly, lit after the paths at the surface they leave, by
+  the same estimators. The pictures as before on twelve clips; a frame's GPU time: a night street with its crowd
+  −14.3 %, a city into the night −7.2 %, a hall of small emitters, a room of neon tubes, a colour lab and a gallery
+  −4.1 to −4.2 %, a jeweller's window −1.3 %, a still room of 768 lamps +1.4 %; four without such lights, or with
+  theirs off by day, 0.0 to +1.5 %. It is the split that was left on 2026-11-07 (§ 1 "Tried 2026-11-07, not
+  merged": a district +4 %), taken now only where a scene has something to resample: with every sampled light in it
+  a sunlit garden paid 8.8 %, a house by day 8.6 %, a softbox over glass 5.8 %. It is also where samples kept from
+  frame to frame and shared between pixels would run. Whether those earn their place is not measured: the sixteen-
+  times figures are ceilings, and the one experiment of the kind here (2026-11-06, removed 2026-11-13) gained
+  nothing by its measures, before the light tree. Unit suite 292, render suite 273; `bench-ghosting --quick
+  --check`, `bench-object-ghosting` and `bench-temporal --shot edit` as before. Test:
+  `a_camera_hits_lights_in_their_own_pass_are_the_paths` (a wall under thirty-six small lamps and fifteen point
+  lights: the pass's picture 0.02 steps of 255 from the paths' own, at the view's size and at half of it, under
+  both traversals). Not checked on Vulkan, nor in a browser.
+
+**A finding against the upscaler's history takes two and a half standard errors; the picture while the camera moves
+(2026-12-01).** The clips those thresholds were chosen on hardly move their cameras: one drifts half a metre a second
+without turning, and the others stand. What the picture does under a player's camera was measured apart, on an M4 at
+half resolution.
+
+Not the samples. `bench-ghosting --quick` (Bistro at night, mean ΔE of the whole picture against the converged frame
+of each pose): settled 0.72, mid-turn 2.04, mid-strafe 2.45, a tenth of a second after the orbit's return 3.15, as the
+camera stops from 8 m/s 2.54. With a camera hit's sampled lights sixteen times over (a switch in a clone, as above)
+0.43, 1.64, 1.85, 2.21, 2.17; with every sampled signal sixteen times over 0.33, 1.49, 1.72, 1.85, 2.06. What a move
+adds over the settled frame hardly changes (mid-turn 1.32 → 1.16, mid-strafe 1.73 → 1.39, the stop 1.83 → 1.73): in
+motion the error is the reconstruction's. The same bench under MetalFX's upscaler given our denoised frames and under
+MetalFX's denoiser, each against its own converged frame: settled 0.84 and 1.16, added by the turn 1.14 and 0.89, by
+the strafe 1.48 and 1.13, by the stop 1.53 and 1.11.
+
+What is seen. Two scenes recorded frame by frame in lockstep at 60 frames a second (1280 × 720) while the camera plays
+that bench's moves in the scene's own time (a turn at 40° a second, a strafe, an orbit, a stop from 8 m/s) and then a
+path of the scene's: Bistro at night, nothing in it moving, and the hall of machines, its 551 parts moving throughout
+(its moves start three metres into the room with a strafe of 1.5 m: the camera's first pose stands in a passage). The
+measure of the entry above, the change of the picture's 4 × 4 block means from a frame to the next, over spans in
+which the camera stands still, so that the scene's own change is the same under every method: built-in / MetalFX's
+denoiser / MetalFX's upscaler.
+
+| | before any move | the six frames after the turn | after the strafe | after the stop |
+|---|---|---|---|---|
+| the street | 0.18 / 0.35 / 0.30 | 0.63 / 0.64 / 0.38 | 0.92 / 0.77 / 0.48 | 1.00 / 0.62 / 0.44 |
+| the hall | 1.65 / 1.30 / 1.22 | 1.95 / 1.68 / 1.13 | 2.78 / 1.88 / 1.88 | 2.38 / 1.83 / 2.16 |
+
+Against offline renders of the same instants from the same cameras (the hall, 1024 samples), in that order: mean ΔE
+with the camera still 3.92 / 3.79 / 4.01, mid-turn 4.81 / 4.71 / 4.88, mid-strafe 4.92 / 4.98 / 4.98, as the camera
+stops 5.66 / 4.85 / 5.67 and a tenth of a second on 5.25 / 4.23 / 5.31; of their detail the picture has 0.59 / 0.67 /
+0.60 still, 0.46 / 0.53 / 0.48 mid-turn, 0.30 / 0.35 / 0.34 as the camera stops. In the hall in motion the built-in
+picture is as near the offline one as the others' but for a sudden stop, changes the most from frame to frame, and is
+the softest. What a moving object leaves behind with the camera still (`bench-object-ghosting`, mean ΔE / trail in
+pixels), in that order: a dragged device as it stops 1.79 / 29, 5.50 / 262, 1.52 / 27; a thrown lamp 6.91 / 259, 23.75
+/ 962, 6.52 / 286; a runner 0.46 / 30, 3.75 / 308, 0.57 / 27. MetalFX's upscaler does not pay for its steadiness
+there; its denoiser leaves long trails (whether that is the denoiser's or an input it is not given was not looked
+into).
+
+Which rule, one thing changed at a time (in a clone) and both scenes recorded again: a moving pixel's history of 16
+samples for 4 (`UP_MOVING`) changes the spans after a move by 1 to 7 % and takes detail (the hall mid-turn 0.462 →
+0.441); 16 for 8 while the lighting changes (`UP_LIVE`), 0 to 2 %; no clamp of a moving pixel's history, 0 to 8 %.
+`reject`'s thresholds at 3 and 6: the table's spans 35 to 51 % less on the street and 22 to 33 % in the hall, as
+steady as MetalFX's upscaler. It is the rule the still clips found, with more to gain in motion.
+
+- `UP_FINDING` is 2.5 and `UP_CERTAIN` 5. The street before any move 0.18 → 0.13, after the turn 0.63 → 0.43, the
+  strafe 0.92 → 0.63, the stop 1.00 → 0.67; the hall 1.65 → 1.41, 1.95 → 1.52, 2.78 → 2.25, 2.38 → 1.96. Against the
+  offline renders of the hall's moves ΔE is within 0.05 at each of nine moments and the picture has 1 to 5 % less of
+  their detail. The three clips of the entry above read 1.04 → 0.75, 0.85 → 0.72, 0.033 → 0.025, their detail 0.497 →
+  0.485, 0.681 → 0.677, 0.837 → 0.835.
+- What it costs. A moving object leaves 3 to 12 % more behind over `bench-object-ghosting`'s sixteen moments (5.9 % in
+  the mean), its trails as long to within five pixels but for the thrown lamp's as it stops (259 → 275). A light that
+  changes slowly and everywhere is found later: a city through an afternoon in ten seconds reads ΔE 1.91 → 2.04
+  against offline, and a garden in wind 0.79 → 0.80; the nine other clips with an offline picture are as before or
+  nearer (a house at golden hour 2.89 → 2.86, the hall 3.24 → 3.22). Whole pixels' change from a frame to the next
+  falls on the street 1.57 → 1.23, in the house 1.61 → 1.26, walking through a gallery 0.24 → 0.21, behind glass 0.20
+  → 0.17, in the hall 1.63 → 1.49, in the still room of lamps 0.078 → 0.071, and by up to 3 % elsewhere; detail is 0
+  to 0.012 less. Frame time from 0.8 % less to 0.4 % more over twelve clips. `bench-ghosting --quick --check` passes
+  (after the stop 1.34 → 1.40); `bench-temporal --shot edit`: the same frames to settle on every row. Unit suite 292,
+  render suite 273.
+- At 3 and 6 a moving object leaves 6 to 22 % more (11.2 %) and the lamp's trail a tenth of a second after its stop is
+  95 pixels for 64.
+
+Not done. MetalFX's upscaler is as steady as 3 and 6 make this one, without what they cost and with more of the
+detail: the difference is in what the judging can tell apart, not in where its threshold stands. And at a cut into a
+view whose lights have just dropped (the hall's loop starting again) every method's first frame is 3.5 to 3.7 times
+too bright against offline and 2.6 to 2.7 times a tenth of a second on, a denoiser that reads the noisy signal itself
+included: that is before reconstruction, and was not looked into. The recordings and their measures were made outside
+the repository. Not checked on Vulkan, nor in a browser.
+
+**Which of a reflection's two histories counts is not the frame's samples' to say (2026-12-02).** The entry above
+measured what the picture changes by while the camera moves; this one, the light it holds. The same two recordings
+(the street at night, the hall of machines; an M4 at half resolution), each frame's display-linear luminance over the
+offline render's of the same instant: the street 1.00 standing still, 0.97 mid-strafe, 1.02 as the camera stops from
+8 m/s; the hall 0.90, 0.85 and 0.87. The hall loses light while the camera moves through it.
+
+Where it goes. The hall's frames taken apart, linear sums against the offline render's, without what the camera ray
+sees directly (its lamps are hundreds of times the frame's mean, and white on the display either way). The kernel's
+samples hold the same share of the offline light moving or still (0.90 to 0.99). The histories hold all of the
+samples' light standing still and 4 to 10 % less in a move. Most of that is the specular signal: 0.86 of the offline
+one standing still, 0.73 mid-strafe, 0.84 at the stop, 0.76 along the camera's own path, and with no specular history
+at all in a move 0.92, 0.89 and 0.83: the history held less light than the samples it was made of. It is not the
+upscaler: its output against its input, 8 × 8 block means compressed as a display compresses them, is within 2 % in
+every one of those frames, with or without the clamp of a moving pixel's history.
+
+Why. In a move `stemporal` reads a reflection's history in two places, where the surface point was and where the
+reflected image was, and each counted by what the roughness says of its place times exp(-e²), e its distance from the
+mean of this frame's nine samples around in bands of their deviation. One path a pixel is heavy-tailed: nine samples
+of a reflection that comes by rare bright ones are mostly dark, so of two histories the darker lay nearer them and
+won, frame after frame.
+
+- The two count by the roughness alone, the reflection's being a history that was found at its place on surfaces of
+  this normal and roughness; the nine samples' statistics are read only where a history is held to them (animated
+  shading). The hall's specular signal mid-strafe 0.73 → 0.87, at the stop 0.84 → 0.95, a tenth of a second on 0.86 →
+  0.92, along its path 0.76 → 0.82; standing still and mid-turn as it was (0.86, 0.82: without parallax there is one
+  history). The frame's light mid-strafe 0.85 → 0.89, mid-orbit 0.86 → 0.90, at the stop 0.87 → 0.95 and a tenth of a
+  second on 0.86 → 0.92; how unevenly that ratio lies over forty tiles of the frame, 15 to 26 % less in those; ΔE
+  against offline 4.94 → 4.82, 4.98 → 4.94, 5.67 → 5.64, 5.28 → 5.20 (eight seconds along the path 4.04 → 4.10).
+- What it costs: the hall's change from a frame to the next over the six frames after the stop, 1.97 → 2.04 (after the
+  strafe 2.27 → 2.21).
+- Nothing else measured moved. The street's recording: its change from frame to frame, its detail and its ΔE the
+  same at every moment. `bench-object-ghosting`: its sixteen readings (the thrown lamp's trail a tenth of a second
+  after its flight 84 → 74 pixels).
+  `bench-ghosting --quick --check`: its five within 0.02. `bench-temporal`: the water and the lighting edit to the
+  last digit (a still camera has one history), the street's dolly 1.99 / 2.04 / 2.00 / 1.59 → 2.01 / 2.06 / 1.96 /
+  1.58. `bench-window`'s turn and orbit over the city against offline: twenty rows the same to 0.01. Twelve clips
+  against offline: eleven within 0.01, a turntable of jewellery ΔE 2.34 → 2.37; frame time 0.0 to 0.7 % more. Unit
+  suite 292, render suite 273.
+
+Also found, and left as it is. The street's walk passes potted bushes and a hedge that read 0.65 to 0.79 of the
+offline render's light, and still do after the camera has stood there for eight seconds: not motion, and not a
+history. It is the live kernel's `A_CUTOUT_EMITTERS` (docs/RUNTIME.md "How live differs from offline": cutouts are
+opaque to emitters' shadow rays, so leaves shade each other as whole cards). With that bit off they read 0.97 and
+0.99, for 18 % more of the frame at the street's first view and 24 % over the walk (15.5 → 18.3 and 16.7 → 20.6 ms).
+The firefly cut on a young diffuse history takes 4 to 5 % of the hall's diffuse light as the camera stops (0.85 →
+0.89 without it) and 1 to 2 % elsewhere. The specular signal mid-turn (0.82 for 0.86 standing still, 0.89 with no
+history) is not explained. The recordings and their measures were made outside the repository. Not checked on
+Vulkan, nor in a browser.
+
+**A history that moves is resampled with the Catmull-Rom kernel (2026-12-02, after it).** In motion both denoisers
+fetched their histories bilinearly: the mean of four pixels at a new sub-pixel offset every frame, a blur that adds
+up over a history's length (the bounds on a moving history's length, `moving_frames`, are there for it).
+
+- Where the 4 × 4 pixels around the position, less the corners, all show this surface, the diffuse history (from the
+  length at which it is fetched at its pixel's centre, 16 frames) and the specular one (from 8 frames, at either of
+  its two places) are resampled with the Catmull-Rom kernel, held within the range of the four pixels around the
+  position: the kernel's negative lobes ring at a steep edge. Elsewhere, and for the histories' lengths and moments,
+  bilinearly as before. Standing still nothing is resampled and nothing changes.
+- Measured as the entry above and after its change (an M4 at half resolution). Of the offline render's detail the
+  street's picture has mid-turn 0.451 → 0.458, as the turn stops 0.380 → 0.392, mid-strafe 0.454 → 0.461, stopping
+  from 8 m/s 0.374 → 0.382, along its walk 0.351 → 0.364, 0.403 → 0.410 and 0.371 → 0.381; its ΔE at those moments
+  2.86 → 2.83, 2.61 → 2.54, 3.22 → 3.18, 3.61 → 3.60, 3.94 → 3.86, 4.07 → 3.98, 4.90 → 4.79. The hall: 1 to 2 % more
+  of the detail in its moves (mid-turn 0.453 → 0.461, along its path 0.396 → 0.402), ΔE 0 to 1 % less, its light
+  against offline 0 to 2 % more. The change from a frame to the next after a move: the street's 4 × 4 block means the
+  same, the hall's 0 to 1 % less; per pixel 0 to 1 % more in both.
+- What it costs. Twelve clips against offline: eleven within 0.01 in ΔE; metals and gems on a turntable ΔE 2.37 →
+  2.32 with 4 % more of the detail (0.298 → 0.311), and their whole pixels' change from a frame to the next 1.35 →
+  1.46. `bench-ghosting --quick --check` passes: a tenth of a second after the stop 1.39 → 1.46, mid-strafe 1.31 →
+  1.28, the others within 0.02. `bench-object-ghosting`: ΔE the same at all sixteen moments; the thrown lamp's trail a
+  tenth of a second after its flight 74 → 105 pixels at the same ΔE (3.67, 3.66). Frame time over the twelve clips
+  from 1.4 % less to 0.3 % more. Unit suite 292, render suite 273.
+
+Not done: the bounds on a moving history's length were set for the bilinear tap's blur and are as they were. Not
+checked on Vulkan, nor in a browser.
+
+**A cutout's map answers an emitter's shadow ray (2026-12-02, after it).** The entry before the last found Bistro's
+potted bushes and its hedge at 0.78 and 0.71 of the offline render's light, moving or held: to an emitter's shadow ray
+a cutout was a whole card (`A_CUTOUT_EMITTERS`, a trade of 2026-11-09). With their alpha tested they read 0.97 and
+0.99, for 18 % more of the frame at the street's first view and 24 % over its walk (an M4 at half resolution, as
+every figure here).
+
+Where that cost lies. Bistro has 285,355 cutout triangles, a tenth of the scene; 3,195 of them have texture
+coordinates of their own (a few sprites, placed thousands of times). Their longest edge is 2,200 texels in the median
+and three fifths of their area is hole: whole branches on a card. A shadow ray through a crown crosses dozens of
+cards, mostly through their holes, and on the hardware path each hole is a new query from where the last one ended.
+Two measurements said otherwise before they were understood. A coin in place of the alpha's reads, the stepping kept,
+cost a fifth to a third of the test: but a coin stops a ray at its second or third card, which a real card's holes do
+not. And one query with the alpha tested in its candidate loop had saved nothing on 2026-11-16 (docs/RUNTIME.md). With
+maps in place of the reads and the stepping kept, the frame cost what the test costs (18.3 and 20.8 ms for 18.2 and
+20.6). Both have to go: the reads and the queries.
+
+- The maps (renderer/src/cutout.rs). A cutout's triangle is laid over with a lattice of cells about two texels of
+  its base texture wide, 4^7 at most (Bistro's cards: cells of 17 texels), and a cell's state is two bits: nothing
+  there, all there, or a part with which is the larger. They are made where the scene is prepared, in parallel;
+  triangles with the same texture coordinates and material share one. Bistro's are 7.8 MB of the words' heap and
+  its preparation takes what it took (1.5 s); Zero-Day's 126,600 cutout triangles, most of them whole, 2.0 MB.
+- A part cell's larger part is found at nine points inside it. By the six points that say whether a cell is whole
+  (its corners and its edges' middles), three of six counting as solid, a disc's cells came to 2 % more than its
+  area and Bistro's foliage read 0.7 to 1.2 % darker offline than by the alpha test; by the nine, 0.9999 and 0.9994
+  of it (six levels: 0.9993 and 0.9980; eight: 1.0001 and 0.9997).
+- Hardware traversal. The sections that have maps are not flagged opaque. Every other ray forces opacity, as all did;
+  an emitter's shadow ray at a camera hit does not, is handed each of those triangles in its one query, and confirms
+  it or passes it by its map: its instance's record and three words, no corner, no material, no texture, no second
+  query. The candidate loop had lost hits on Metal when every ray's cutouts went through it with their alpha tested
+  (0.1 % of rays near foliage, differently from run to run). In this form: two offline renders of Bistro's walk, 64
+  samples, every emitter ray by the maps, differ in 2 of 921,600 pixels (with the alpha tested and stepped, 32), and
+  from the same rays stepped in order in 0.19 % of the pixels, their mean within 1e-5.
+- Software traversal asks the map where it tested the alpha (`shadow/cutout-emitter-live` and `-side-live` pass
+  under it).
+- Edits. A material or a texture changed in place drops the maps of the rows drawn with it: the cutout is then
+  opaque to these rays, as before the maps, until the scene is prepared again. An instance placed at run time takes
+  its mesh's. (Found after the merge, the same day: so did an object whose geometry an edit had rewritten where it
+  lies, and an emitter's shadow rays then went by the map of the triangles the mesh had had. A card's texture
+  coordinates mirrored at run time kept its old picture of light and shadow on the ground. A mesh whose triangles an
+  edit wrote has no map now, `shadow/cutout-emitter-geometry-edit-live`: opaque to these rays, as above. To make its
+  map again where it is edited needs the texture's pixels and room in the maps' stream then: not done.)
+- Measured. The bushes and the hedge beside the walk, the kernel's samples against offline: 0.966 and 0.992, which
+  is what the alpha test reads there (0.966, 0.992). In the walking frame the upscaled picture there has 0.91 and
+  0.99 of the offline one's light for 0.73 and 0.70. The frame, three alternated runs: the street's first view
+  15.4-15.5 → 16.0-16.1 ms, the walk 16.7-16.9 → 17.9-18.1 (with the alpha tested 18.2 and 20.6). Bistro's
+  recording against offline renders of the same instants: ΔE standing still 2.15 → 2.05, mid-strafe 3.18 → 3.11, at
+  the stop 3.60 → 3.52, walking 3.86 → 3.77, 3.98 → 3.73 and 4.79 → 4.64; the darkest tenth of the frame six seconds
+  into the walk 0.86 → 0.97 of the offline light. `bench-object-ghosting` and `bench-ghosting --quick --check` as
+  they were. Three clips: a night street with its crowd ΔE 3.41 → 3.34 and 4.3 % more of its frame (9.74 → 10.16
+  ms); the hall and the room of lamps the same. Twelve clips against offline: that street ΔE 3.41 → 3.34 with 4.5 %
+  more of its frame, the others within 0.01 and within 2 % of their frame time; scenes are prepared in the time they
+  took (the hall 1.8 s, a city of 23 million triangles 11 s).
+- Render tests: `shadow/cutout-emitter-live` (a card cut out everywhere under an emissive panel: the offline value;
+  it read 0.0007 before) and `shadow/cutout-emitter-side`, `-side-live` (a card solid on one side: which side is
+  which). Unit suite 296, render suite 276.
+
+Not done. The rays of deeper vertices still take a cutout as a card (`A_CUTOUT_PATHS`), and the analytic lights' and
+the sky's shadow rays at a camera hit still test the alpha and step: both could go by the maps. A cell is found to be
+a part by six points: where the levels' limit makes a cell wide (17 texels on Bistro's cards) a twig thinner than the
+points' spacing can leave its cell whole or empty. The light is the alpha test's all the same (0.9999 and 0.9994
+above); to decide every cell exactly is work at the rate of the texture's texels, for a bake that does not hold up the
+scene's preparation. In the same walking frame the upper middle of the picture, whose light is its lamps and its
+string of lights, has 0.67 of the offline light after the upscaler in both builds: small bright things lose light
+there while the camera moves, and their glow with it. Not checked on Vulkan, nor in a browser.
+
+**A mesh that does not deform is held compacted (2026-12-02, after it).** A BLAS is built into the worst case its
+geometry could need, and a build that is done can say what it does need. The scene's upload built every BLAS and kept
+it as built: Bistro's 2.8 million triangles held 293 MB of them, Tokyo's 23 million 2.4 GB.
+
+- `Gpu::upload`. A mesh that does not deform is built once. Its BLAS is made to allow compaction (traced fast, as
+  before), and when its batch's build is done it is copied into a structure of the size the build reported; the one
+  it was built in is freed. The batches are as they were (4 million triangles at most, for the build's scratch room)
+  and a batch is compacted before the next is built: what is held at once is the compacted ones and one batch as
+  built. Deforming meshes (posed skinned models', particle systems') are rebuilt every pose and stay as built; so do
+  the meshes edits make, and the procedural boxes'.
+- The TLAS was built with the last batch, in one call. A compacted copy is a write of the queue's own and goes out
+  with whatever is submitted next. Where several views share a device (the unit suite's tests, side by side) it went
+  out with another's submit, the TLAS was then built over a structure whose copy was not done, and on Metal a TLAS
+  built so loses the instance: five tests failed in one run of the suite, none of them when run alone.
+  The copies are now submitted and waited for and the TLAS built after them, by itself. With that the suite passed
+  five times running; with the wait taken out again it failed in two runs of two (one test, then two).
+- Edits. wgpu builds no compacted structure again (a validation error). A mesh of the build whose geometry an edit
+  rewrites where it lies (the same sections: three.js's dynamic draw usage) takes a new BLAS of the same geometries
+  first, built fast as an edit's, and is built again in that one from then on (`Gpu::renew_mesh`). The objects that
+  draw it are placed again by that edit, as they are when its vertices outgrow their run and it takes a new one.
+- Measured (an M4, Metal; each structure's size before and after as wgpu-core has them, printed for this). Tokyo's
+  1,248 structures 2,401 MB → 1,129; Bistro's one 293.1 → 137.1; a small scene's 6.4 → 2.8; Zero-Day's 608.2 →
+  488.7 (one mesh has nearly all of its 5.9 million triangles). A plaza of skinned mannequins: none to compact.
+  Bistro's offline render with and without is the same in every pixel. Five clips alternated (without, with, with,
+  without), a frame's GPU time: the city's 17.80 → 17.72 ms, the others within 1 % and none slower by more than 0.1 %; their
+  pictures' measures the same to the last digit, and their loading within its own spread. Twelve clips against
+  offline, this build beside main's (main, this, this, main): ΔE the same on every clip to 0.01, which is what two
+  runs of one build differ by; the frame within 0.5 % on eleven, and on the twelfth main's first run was the slow
+  one.
+- `tri_blas_mb` is what the builds allocate, as it was. wgpu does not hand out a structure's size; a function for it
+  in the vendored wgpu was written and taken out again: the browser's module is built against the released wgpu
+  (`renderer/web`), and the renderer's source is kept to what that one has.
+- `THREERT_BLAS_COMPACT=0` leaves every BLAS as built.
+- Unit suite 297 (one new: a compacted mesh's geometry changed where it lies, twice, each against a build; without
+  the new BLAS it fails with wgpu's error), render suite 276.
+
+Not done. A mesh that comes by an edit (a streamed city's cells are those) is held as built: its copy would have to
+come some frames after its build, its instances be placed again, and a mesh that is rebuilt every frame left alone.
+wgpu has no refit (`PreferUpdate` builds): a deforming mesh is rebuilt. Not checked on Vulkan.
 
 **The live passes from one place (2026-11-14, after it).** A buffer and a pass more (the locks' carry, above) took
 seven edits that had to agree: the declaration in live.wgsl, the bind group layout's entries, the pass list, the
@@ -2919,6 +3253,32 @@ Tests: each kind of edit against a build of the edited world, state and picture 
 Mutations: 26. 25 failed a test there was; one, a texture put on a shelf too low for it, none, and has its case now.
 Found by review: a translucent particle's material given another function kept the kernel's old dispatch for the
 translucency pass, which has its particles' functions alone; the kernel is made again where those are others.
+
+**An empty slot of the top-level structure is an instance at a point (2026-11-27, after it).** The patched build
+of the top-level structure wrote an empty slot as an instance of a zero transform (`renderer/third_party/wgpu-core/
+PATCH.md`), and a scene with room for edits has a thousand of them. On Metal such a structure lost hits: a scene of
+one wall was black from everywhere, and a camera at the world's origin saw nothing in others (the cause of eleven
+render tests that failed between 2026-11-23 and 2026-11-25, while every scene had eight such slots). An empty slot
+is now the same instance scaled to a point (1e-6 of its size, as an instance placed without size is) where the
+structure's first instance stood, with mask 0; slots left empty before the first instance came are written again
+when it comes. Test: `the_camera_at_the_worlds_origin_sees_what_it_sees_elsewhere` (black under hardware
+traversal before). Not checked on Vulkan.
+
+**The emitters' weights are made on the GPU (2026-11-27).** An emitter's weight (its area × its material's emissive
+luminance × its object's power), the cumulative table, its guide and the light tree's powers were made on the CPU,
+over every emitter, at each power or material edit: 59 to 74 ms in the frame of a material edit in Tokyo's
+time-of-day room (1.63 M emitters), and 53 to 58 ms on a worker thread for a lamp switch, which landed three or
+four frames later. Passes make them now (`emitter_weights.wgsl`) from the GPU's own records, materials and powers,
+in the frame after anything they depend on changed: the edit costs the commit nothing, and that frame 3.5 ms of
+GPU time there (0.1 ms or less at 10 000 to 20 000 emitters). The kernel reads the total and the tail's share from
+the table's header. The CPU still makes the table's order and the tree when emitters are added; a retired run's
+records say so, a particle's record has its nominal area. The worker thread and the deferred powers are gone.
+Scenes whose emitters move make their weights every frame. On the heavy clips the pictures and a frame's GPU time
+are as before (within 2 %). Left for later: only the changed runs (if a city's dusk needs it), and the emissive
+map in the weight (tried on the CPU at load: Zero-Day's ΔE 3.32 → 3.09 and flicker 2.06 → 1.80, the crowd's
+flicker 1.97 → 2.09: not taken as built).
+Tests: `the_gpu_weighs_the_emitters_as_the_cpu_does` and its variant without a tree hold the GPU's tables against
+the CPU's through power and material edits and removals.
 
 **A camera ray's fog light is seen directly (2026-11-26).** The ambient light height fog scatters towards the
 camera joins the emission signal, as the aerial haze does: it was part of the surface's diffuse light, which the

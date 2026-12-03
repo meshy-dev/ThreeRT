@@ -1267,6 +1267,16 @@ fn emitting_copies_changed_in_place_are_lit_as_a_build_lights_them() {
     }
 }
 
+/// The emitters' total weight as the kernel reads it: the header of their table on the GPU.
+fn kernel_total(c: &LiveCore) -> f32 {
+    let heap = &c.sc.up.heap;
+    let n = c.sc.tables.emitter_tris.len();
+    if n == 0 {
+        return 0.0;
+    }
+    read_back::<[f32; 4]>(c, &heap.buffer, heap.at(Table::Emitters) + crate::emitter_header(n) as u64 * 16, 16)[0][0]
+}
+
 /// A view that took edits in place against one built from the edited world: the emitters that weigh something are as
 /// many, each weighs what a build's does where a build's is, the kernel's total weight is a build's, and so is the
 /// picture after 64 frames.
@@ -1282,10 +1292,13 @@ fn lit_as_a_build(what: &str, live: &mut LiveCore, fresh: &mut LiveCore) {
     for (l, f) in wl.iter().zip(&wf) {
         assert!((l.0 - f.0).abs() <= 1e-5 * f.0 && (Vec3::from(l.1) - Vec3::from(f.1)).length() <= 1e-4, "{what}: an emitter weighs {l:?}, a build's {f:?}");
     }
-    let (tl, tf) = (live.sc.base.misc[1], fresh.sc.base.misc[1]);
-    assert!((tl - tf).abs() <= 1e-4 * tf.abs(), "{what}: the kernel's total weight {tl}, a build's {tf}");
     forget(live);
     let (a, b) = (picture(live, 64), picture(fresh, 64));
+    // (After a frame: the weights an edit left dirty are made by then.)
+    let (tl, tf) = (kernel_total(live), kernel_total(fresh));
+    assert!((tl - tf).abs() <= 1e-4 * tf.abs(), "{what}: the kernel's total weight {tl}, a build's {tf}");
+    // (And the build's table, which its first frame made on the GPU, is what the CPU makes of the same scene.)
+    weights_as_the_cpus(&format!("{what}, the build"), fresh);
     assert!(apart(&a, &b) < 0.5, "{what}: the picture is {:.2} steps from a build's", apart(&a, &b));
 }
 
@@ -1456,7 +1469,6 @@ fn power_edits_keep_the_light_lists_codes() {
                 w.set_transform(14, Vec3::new(-0.35 + 0.1 * k as f32, -0.45, 0.6), glam::Quat::from_rotation_z(0.3 * k as f32), Vec3::ONE).unwrap();
             }
             live.commit(&mut w).unwrap();
-            live.land_powers_now();
             list_is_its_triangles(&what(&format!("power {power}{}", if k > 0 { " and a material that starts emitting" } else { "" })), &live);
         }
         let t = &live.sc.tables;
@@ -2485,6 +2497,40 @@ fn a_mesh_of_several_materials_is_edited_in_place() {
     assert!(!live.commit(&mut w).unwrap(), "the two removed: in place ({:?})", live.fallback);
     assert!(rows_free(&live, a, 4) && rows_free(&live, b, 4), "their rows are the room's again");
     against_a_build("meshes of several materials removed", &mut live, &w);
+}
+
+/// A mesh of the build's that does not deform is held compacted under hardware traversal (`Gpu::upload`), and wgpu
+/// builds no compacted structure again. Its geometry changed, its sections as they were: the mesh is rewritten where
+/// it lies and its BLAS is a new one (`Gpu::renew_mesh`), which the next change builds again as it is. Each time the
+/// picture is a build's.
+#[test]
+fn a_mesh_the_build_compacted_is_rewritten_where_it_lies() {
+    let presets = crate::default_presets_dir();
+    let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new("."), &presets, 96, 54));
+    let quad = |s: f32| Geometry { positions: vec![-s, -s, 0.0, s, -s, 0.0, s, s, 0.0, -s, s, 0.0], normals: [0.0, 0.0, 1.0].repeat(4), uvs: vec![0.0; 8], indices: vec![0, 1, 2, 0, 2, 3], groups: vec![], colors: vec![] };
+    let mut w = world();
+    w.set_geometry(30, quad(0.3)).unwrap();
+    w.set_object(40, "card".into(), None, Kind::Mesh { geometry: 30, material: 1, own_blas: true, materials: vec![] }, true, false).unwrap();
+    w.set_transform(40, Vec3::new(0.3, -0.4, 0.9), glam::Quat::from_rotation_y(0.2), Vec3::ONE).unwrap();
+    let mut live = match open(&w) {
+        Ok(c) => c,
+        Err(e) => return eprintln!("skipped: {e}"),
+    };
+    w.take_changes();
+    let mesh = |c: &LiveCore| c.sc.instances[c.sc.tables.retained.instance(40).expect("a mesh is an instance").instance as usize].mesh;
+    let (its, meshes) = (mesh(&live), live.sc.meshes.len());
+    // (Software traversal has no BLAS: None.)
+    let packed = |c: &LiveCore| c.sc.up.accel.as_ref().map(|a| a.packed(its));
+    assert_ne!(packed(&live), Some(false), "the build compacted its BLAS");
+    for (what, s) in [("a compacted mesh's geometry changed", 0.2), ("and changed again", 0.26)] {
+        w.set_geometry(30, quad(s)).unwrap();
+        assert!(!live.commit(&mut w).unwrap(), "{what}: in place ({:?})", live.fallback);
+        assert_eq!((mesh(&live), live.sc.meshes.len()), (its, meshes), "{what}: the mesh where it lies");
+        assert_ne!(packed(&live), Some(true), "{what}: its BLAS is one that is built again");
+        list_is_its_triangles(what, &live);
+        let mut fresh = open(&w).unwrap();
+        lit_as_a_build(what, &mut live, &mut fresh);
+    }
 }
 
 /// A material that becomes a cutout, or stops being one, in place: the instances with a row of it say so (a mesh, a
@@ -5247,5 +5293,267 @@ fn the_fogs_ambient_light_is_seen_directly() {
         let p = picture(&mut live, 8);
         let at = on[on.len() / 2] * 4;
         assert!(p[at..at + 3].iter().all(|&c| c > 20), "the black quad in fog is drawn in the fog's colour: {:?}", &p[at..at + 4]);
+    }
+}
+
+/// The emitters' table and the light tree's powers as the GPU holds them, against what the CPU makes of the same
+/// scene now (`emitter_cdf`, `LightTree::refit`): every weight, area, cumulative weight, node power and the header;
+/// and the table against itself: the cumulative weights rise to 1, each guide index is the first entry not below its
+/// bucket's start.
+fn weights_as_the_cpus(what: &str, live: &LiveCore) {
+    let (e, b) = (&live.sc.tables, &live.sc.base);
+    let n = e.emitter_tris.len();
+    let order = crate::emitter_order(&e.emitter_tris, e.light_tree.as_ref());
+    let (cdf, total, power) = crate::emitter_cdf(&e.emitter_tris, &order, &e.materials, &e.objects, e.stride, b.light_lod, crate::EmitterCull::of(b));
+    let heap = &live.sc.up.heap;
+    let table = read_back::<[f32; 4]>(live, &heap.buffer, heap.at(Table::Emitters), (crate::emitter_header(n) as u64 + 1) * 16);
+    let rel = |x: f32, y: f32| if x == y { 0.0 } else { (x - y).abs() / x.abs().max(y.abs()) };
+    for k in 0..n {
+        let (g, c) = (table[k], cdf[k]);
+        assert_eq!(g[0].to_bits(), c[0].to_bits(), "{what}: entry {k} is its emitter's");
+        assert!(rel(g[2], c[2]) <= 1e-5, "{what}: entry {k} weighs {} on the GPU, {} on the CPU", g[2], c[2]);
+        assert!(c[2] <= 0.0 || rel(g[3], c[3]) <= 1e-5, "{what}: entry {k}'s area {} on the GPU, {} on the CPU", g[3], c[3]);
+        assert!((g[1] - c[1]).abs() <= 1e-5, "{what}: entry {k}'s cumulative weight {} on the GPU, {} on the CPU", g[1], c[1]);
+        assert!(k == 0 || g[1] >= table[k - 1][1], "{what}: the cumulative weights rise at entry {k}");
+    }
+    let head = table[crate::emitter_header(n)];
+    assert!(rel(head[0], total) <= 1e-5, "{what}: the total {} on the GPU, {total} on the CPU", head[0]);
+    if total > 0.0 {
+        assert_eq!(table[n - 1][1], 1.0, "{what}: the cumulative weights end at 1");
+        for k in 0..=crate::EMITTER_GUIDE {
+            let u = k as f32 / crate::EMITTER_GUIDE as f32;
+            let first = table[..n].partition_point(|t| t[1] < u);
+            assert_eq!(table[n + k / 4][k % 4].to_bits() as usize, first, "{what}: guide index {k}");
+        }
+    }
+    let mut tail = 0.0;
+    if let Some(t) = &e.light_tree {
+        let mut t = t.clone();
+        let w: Vec<f32> = t.order.iter().map(|&i| crate::emitter_power(&e.emitter_tris[i as usize], &e.materials, &e.objects, e.stride)).collect();
+        t.refit(&|k| w[k]);
+        let nodes = read_back::<[f32; 4]>(live, &heap.buffer, heap.at(Table::LightTree), t.nodes.len() as u64 * 16);
+        for (i, (g, c)) in nodes.iter().zip(&t.nodes).enumerate() {
+            assert!(rel(g[2], c[2]) <= 1e-5, "{what}: node {i}'s power {} on the GPU, {} on the CPU", g[2], c[2]);
+            assert!(g[0].to_bits() == c[0].to_bits() && g[1].to_bits() == c[1].to_bits() && g[3].to_bits() == c[3].to_bits(), "{what}: node {i}'s sphere and children are kept");
+        }
+        tail = if power > 0.0 { ((power - t.power) / power).max(0.0) } else { 0.0 };
+    }
+    assert!((head[1] - tail).abs() <= 1e-5, "{what}: the tail's share {} on the GPU, {tail} on the CPU", head[1]);
+}
+
+/// `count` small emitters before a wall, their weights made on the GPU (emitter_weights.wgsl): as loaded, with some
+/// dimmed and some switched off, with all switched off, and back.
+fn weights_on_the_gpu(count: u32) {
+    let mut w = world();
+    for id in [11, 12, 20] {
+        w.set_visible(id, false).unwrap();
+    }
+    w.set_transform(10, Vec3::ZERO, glam::Quat::IDENTITY, Vec3::splat(10.0)).unwrap();
+    let mut seed = 12345u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) as f32 / 16777216.0
+    };
+    for i in 0..count {
+        w.set_object(100 + i, format!("emitter {i}"), None, Kind::Mesh { geometry: 3, material: 5, own_blas: false, materials: vec![] }, true, false).unwrap();
+        let at = Vec3::new((i % 20) as f32 - 9.5 + (next() - 0.5) * 0.4, (i / 20) as f32 - 9.5 + (next() - 0.5) * 0.4, 0.3);
+        w.set_transform(100 + i, at, glam::Quat::from_rotation_y(3.14159), Vec3::splat(0.05 + 0.1 * next())).unwrap();
+    }
+    let presets = crate::default_presets_dir();
+    let mut live = match gpu::Gpu::new().and_then(|g| LiveCore::new(g, &w, Path::new("."), &presets, 192, 108)) {
+        Ok(c) => c,
+        Err(e) => return eprintln!("skipped: {e}"),
+    };
+    assert_eq!(live.sc.tables.light_tree.is_some(), count >= 256, "a light tree from 256 emitters on");
+    w.take_changes();
+    // (As loaded the table is the CPU's: made again once by hand. From then on each edit leaves it to the GPU.)
+    live.weights_dirty = true;
+    picture(&mut live, 1);
+    weights_as_the_cpus("as loaded", &live);
+    let mut edited = |what: &str, w: &mut World, live: &mut LiveCore| {
+        assert!(!live.commit(w).unwrap(), "{what}: in place ({:?})", live.fallback);
+        assert!(live.weights_dirty, "{what}: the weights are to be made again");
+        picture(live, 1);
+        weights_as_the_cpus(what, live);
+    };
+    for i in 0..count {
+        if i % 3 == 0 {
+            w.set_power(100 + i, if i % 2 == 0 { 0.25 } else { 0.0 }).unwrap();
+        }
+    }
+    edited("some dimmed, some off", &mut w, &mut live);
+    for i in 0..count {
+        w.set_power(100 + i, 0.0).unwrap();
+    }
+    edited("all off", &mut w, &mut live);
+    assert_eq!(kernel_total(&live), 0.0, "all off: nothing weighs");
+    for i in 0..count {
+        w.set_power(100 + i, 1.0 + (i % 5) as f32).unwrap();
+    }
+    edited("back on", &mut w, &mut live);
+    // Their material brighter, and of another colour.
+    w.set_material(5, serde_json::from_value(serde_json::json!({ "name": "m", "color": [0.0, 0.0, 0.0], "opacity": 1, "metalness": 0, "roughness": 1, "emissive": [1.0, 0.5, 0.2], "emissiveIntensity": 90.0, "doubleSided": true })).unwrap());
+    edited("the material brighter", &mut w, &mut live);
+    // Some removed: their runs are retired.
+    for i in (0..count).step_by(7) {
+        w.remove(100 + i);
+    }
+    edited("some removed", &mut w, &mut live);
+}
+
+#[test]
+fn the_gpu_weighs_the_emitters_as_the_cpu_does() {
+    weights_on_the_gpu(400);
+}
+
+#[test]
+fn the_gpu_weighs_the_emitters_as_the_cpu_does_without_a_tree() {
+    weights_on_the_gpu(100);
+}
+
+/// One emissive wall 50 m before a camera at `at`, in a scene with room for edits (its top-level structure has empty
+/// slots): the picture after 16 frames. Wherever the camera stands it sees the wall: at the world's origin too, where
+/// an empty slot must not stand in a ray's way.
+fn wall_seen_from(at: Vec3, marker: bool) -> Option<(LiveCore, Vec<u8>)> {
+    let mut w = World::default();
+    w.set_material(5, serde_json::from_value(serde_json::json!({ "name": "wall", "color": [0.0, 0.0, 0.0], "opacity": 1, "metalness": 0, "roughness": 1, "emissive": [1, 1, 1], "emissiveIntensity": 100.0, "doubleSided": true })).unwrap());
+    let s = 50.0;
+    w.set_geometry(2, Geometry { positions: vec![-s, -s, 0.0, s, -s, 0.0, s, s, 0.0, -s, s, 0.0], normals: [0.0, 0.0, 1.0].repeat(4), uvs: vec![0.0; 8], indices: vec![0, 1, 2, 0, 2, 3], groups: vec![], colors: vec![] }).unwrap();
+    // (A mesh the scene may edit: the scene gets its room.)
+    w.set_object(10, "wall".into(), None, Kind::Mesh { geometry: 2, material: 5, own_blas: true, materials: vec![] }, true, false).unwrap();
+    w.set_transform(10, at + Vec3::new(0.0, 0.0, -50.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+    if marker {
+        // (The scene's first instance stands where the camera does: the empty slots stand at that point. Its quad is 5 m
+        // behind the camera, in its own space: a quad through the camera has every camera ray begin on a triangle, and
+        // what hardware traversal returns for such a ray differs with the position and with the GPU.)
+        w.set_material(1, serde_json::from_value(serde_json::json!({ "name": "m", "color": [0.5, 0.5, 0.5], "opacity": 1, "metalness": 0, "roughness": 1, "emissive": [0, 0, 0], "emissiveIntensity": 0.0, "doubleSided": true })).unwrap());
+        w.set_geometry(3, Geometry { positions: vec![-0.1, -0.1, 5.0, 0.1, -0.1, 5.0, 0.1, 0.1, 5.0, -0.1, 0.1, 5.0], normals: [0.0, 0.0, 1.0].repeat(4), uvs: vec![0.0; 8], indices: vec![0, 1, 2, 0, 2, 3], groups: vec![], colors: vec![] }).unwrap();
+        w.set_object(3, "marker".into(), None, Kind::Mesh { geometry: 3, material: 1, own_blas: true, materials: vec![] }, true, false).unwrap();
+        w.set_transform(3, at, glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+    }
+    w.set_object(4, "camera".into(), None, Kind::Camera(camera(50.0, None, manual(8.0))), true, false).unwrap();
+    w.set_transform(4, at, glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+    w.set_settings(Settings { camera: Some(4), ..Default::default() });
+    let presets = crate::default_presets_dir();
+    let mut live = match gpu::Gpu::new().and_then(|g| LiveCore::new(g, &w, Path::new("."), &presets, 96, 54)) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("skipped: {e}");
+            return None;
+        }
+    };
+    let p = picture(&mut live, 16);
+    Some((live, p))
+}
+
+#[test]
+fn the_camera_at_the_worlds_origin_sees_what_it_sees_elsewhere() {
+    for marker in [false, true] {
+        let what = if marker { "the empty slots at the camera" } else { "the empty slots at the wall" };
+        let Some((_, elsewhere)) = wall_seen_from(Vec3::new(0.31, 0.17, 0.23), marker) else { return };
+        let Some((live, origin)) = wall_seen_from(Vec3::ZERO, marker) else { return };
+        let (a, b) = (region_mean(&origin, [0, 0, 96, 54]), region_mean(&elsewhere, [0, 0, 96, 54]));
+        eprintln!("ROOM ({what}): {} records of room, {} instances, hardware traversal {}; picture means {a:.1} at the origin, {b:.1} elsewhere; first instance at {:?}", live.sc.up.room.records, live.sc.instances.len(), live.g.hwrt, live.sc.instances.first().map(|i| i.world.w_axis.truncate()));
+        assert!(!live.g.hwrt || live.sc.up.room.records > 0, "{what}: the scene has room for edits: empty slots in its top-level structure");
+        assert!(b > 30.0, "{what}: the wall is seen from 0.4 m off the origin: {b}");
+        let d = apart(&origin, &elsewhere);
+        assert!(d < 1.0, "{what}: from the world's origin the picture is {d:.2} steps from the one seen 0.4 m away (means {a:.1} for {b:.1})");
+    }
+}
+
+/// A wall lit by thirty-six lamps a centimetre wide (a path's light is one of them: a sample a pixel is noisy), traced
+/// at half the output's resolution, the camera drifting a twentieth of a pixel a frame: how much the means of 4 x 4
+/// pixels change from one frame to the next. The samples' noise is no finding against the upscaler's history
+/// (live.wgsl `reject`: the mean of the samples around counts by its standard error), so the history is neither
+/// corrected by it nor dropped for it: 1.10 steps of 255 on an M4, where the mean of the nine nearest, less half its
+/// scatter, gave 1.45.
+#[test]
+fn a_noisy_picture_holds_from_frame_to_frame() {
+    let presets = crate::default_presets_dir();
+    let mut w = world();
+    // (The sun and the lamp away: the small lamps before the wall light it.)
+    w.set_visible(20, false).unwrap();
+    w.set_visible(12, false).unwrap();
+    w.set_material(6, serde_json::from_value(serde_json::json!({ "name": "spark", "color": [0.0, 0.0, 0.0], "opacity": 1, "metalness": 0, "roughness": 1, "emissive": [1, 0.8, 0.6], "emissiveIntensity": 20000.0, "doubleSided": true })).unwrap());
+    w.set_geometry(7, Geometry { positions: vec![-0.005, -0.005, 0.0, 0.005, -0.005, 0.0, 0.005, 0.005, 0.0, -0.005, 0.005, 0.0], normals: [0.0, 0.0, 1.0].repeat(4), uvs: vec![0.0; 8], indices: vec![0, 1, 2, 0, 2, 3], groups: vec![], colors: vec![] }).unwrap();
+    for i in 0..36u32 {
+        w.set_object(100 + i, format!("spark {i}"), None, Kind::Mesh { geometry: 7, material: 6, own_blas: false, materials: vec![] }, true, false).unwrap();
+        w.set_transform(100 + i, Vec3::new(-0.75 + 0.3 * (i % 6) as f32, -0.75 + 0.3 * (i / 6) as f32, 0.15), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+    }
+    let mut live = match gpu::Gpu::new().and_then(|g| LiveCore::new(g, &w, Path::new("."), &presets, 96, 54)) {
+        Ok(c) => c,
+        Err(e) => return eprintln!("skipped: {e}"),
+    };
+    live.set_scale(0.5);
+    w.take_changes();
+    let frame = |k: u32, live: &mut LiveCore, w: &mut World| {
+        w.set_transform(4, Vec3::new(0.004 * k as f32, 0.0, 5.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        live.commit(w).unwrap();
+        picture(live, 1)
+    };
+    let blocks = |p: &[u8]| -> Vec<f64> { (0..13 * 24).map(|b| region_mean(p, [b % 24 * 4, b / 24 * 4, b % 24 * 4 + 4, b / 24 * 4 + 4])).collect() };
+    let mut last = Vec::new();
+    for k in 0..48 {
+        last = frame(k, &mut live, &mut w);
+    }
+    let mut change = 0.0;
+    for k in 48..64 {
+        let next = frame(k, &mut live, &mut w);
+        change += (blocks(&last).iter().zip(blocks(&next)).map(|(a, b)| (a - b) * (a - b)).sum::<f64>() / (13.0 * 24.0)).sqrt() / 16.0;
+        last = next;
+    }
+    let lit = region_mean(&last, [0, 0, 96, 54]);
+    eprintln!("HOLDS: the picture's 4 x 4 means change {change:.3} steps a frame (its mean {lit:.1})");
+    assert!(lit > 10.0, "the lamps light the wall: the picture's mean is {lit:.1}");
+    assert!(change < 1.25, "the picture's 4 x 4 means change {change:.3} steps from a frame to the next");
+}
+
+/// The lights a camera hit resamples, in a pass of their own after the paths (pathtrace.wgsl `direct`, from the
+/// surface the paths leave there), light it as the paths did themselves: a wall under thirty-six lamps a centimetre
+/// wide and fifteen point lights (twelve cast shadows, more than are summed exactly: resampled), the same picture
+/// either way, at the view's size and at half of it. The two take the same samples; the pass has the surface's
+/// normals and its material's numbers in fewer bits (0.02 steps of 255 here).
+#[test]
+fn a_camera_hits_lights_in_their_own_pass_are_the_paths() {
+    let presets = crate::default_presets_dir();
+    let shot = |apart: bool, scale: f32| -> Option<(Vec<u8>, u64, bool)> {
+        let mut w = world();
+        w.set_visible(20, false).unwrap();
+        w.set_material(6, serde_json::from_value(serde_json::json!({ "name": "spark", "color": [0.0, 0.0, 0.0], "opacity": 1, "metalness": 0, "roughness": 1, "emissive": [1, 0.8, 0.6], "emissiveIntensity": 4000.0, "doubleSided": true })).unwrap());
+        w.set_geometry(7, Geometry { positions: vec![-0.005, -0.005, 0.0, 0.005, -0.005, 0.0, 0.005, 0.005, 0.0, -0.005, 0.005, 0.0], normals: [0.0, 0.0, 1.0].repeat(4), uvs: vec![0.0; 8], indices: vec![0, 1, 2, 0, 2, 3], groups: vec![], colors: vec![] }).unwrap();
+        for i in 0..36u32 {
+            w.set_object(100 + i, format!("spark {i}"), None, Kind::Mesh { geometry: 7, material: 6, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(100 + i, Vec3::new(-0.75 + 0.3 * (i % 6) as f32, -0.75 + 0.3 * (i / 6) as f32, 0.15), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        }
+        // (Twelve that cast shadows: resampled, the pass's. Three that cast none: summed exactly, the paths' still.)
+        for i in 0..15u32 {
+            let lamp = serde_json::from_value(serde_json::json!({ "type": "point", "color": [0.6, 0.8, 1.0], "castShadow": i < 12, "intensity": 40.0, "radius": 0.02, "range": 0.0 })).unwrap();
+            w.set_object(200 + i, format!("lamp {i}"), None, Kind::Light(lamp), true, false).unwrap();
+            w.set_transform(200 + i, Vec3::new(-0.8 + 0.5 * (i % 4) as f32, -0.6 + 0.6 * (i / 4) as f32, 0.6), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        }
+        let mut live = match gpu::Gpu::new().and_then(|g| LiveCore::new(g, &w, Path::new("."), &presets, 96, 54)) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("skipped: {e}");
+                return None;
+            }
+        };
+        live.direct_pass = apart;
+        live.set_scale(scale);
+        let p = picture(&mut live, 32);
+        let made = live.g.kernel_passes_made().contains(&"direct");
+        Some((p, live.targets.kernel.first.size, made))
+    };
+    // (At half the size too: the first pass's buffer, of the view's size at first, has the room there unasked.)
+    for scale in [1.0, 0.5] {
+        let Some((own, room, made)) = shot(true, scale) else { return };
+        let Some((paths, room_paths, _)) = shot(false, scale) else { return };
+        let Some((again, _, _)) = shot(true, scale) else { return };
+        let (lit, d, run) = (region_mean(&own, [0, 0, 96, 54]), apart(&own, &paths), apart(&own, &again));
+        eprintln!("OWN PASS at {scale}: the picture's mean {lit:.1}; {d:.3} steps from the paths' own, {run:.3} from another run of itself; the first pass's buffer {room} bytes for {room_paths}");
+        assert!(made, "the pass was made");
+        assert!(room >= room_paths, "the surfaces' room");
+        assert!(lit > 20.0, "the lamps light the wall: the picture's mean is {lit:.1}");
+        assert!(d < run + 0.1, "at {scale} the pass's picture is {d:.3} steps from the paths' own ({run:.3} between two runs of the pass)");
     }
 }
