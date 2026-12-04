@@ -111,7 +111,7 @@ struct Params {
     vol: vec4<f32>,       // volumetric scattering albedo (0 = off), HG anisotropy, extinction scale in range, -
     vol2: vec4<f32>,      // volumetric albedo tint rgb, range (m, 0 = unlimited)
     jitter: vec4<f32>,    // live: this frame's sub-pixel jitter x, y (every camera ray's); ray tracing off (1); -
-    cache: vec4<f32>,     // live radiance cache (1 = on), history cap in samples, history cap in frames, -
+    cache: vec4<f32>,     // live radiance cache (1 = on), history cap in samples, history cap in frames; the output is composed from its own guides (1: `seen_medium_at`)
     motion: vec4<f32>,    // live motion vectors: 1 = on; `render --signals`; software traversal's units: the top tree's root, their count (bits)
     light_lod: vec4<f32>, // live light LOD (lib.rs emitter_lod): reference position, d0 (0 = off)
     emit_power: vec4<f32>, // the emitter CDF's power and cull as the CPU built it (lib.rs `EmitterCull`); not read here
@@ -121,7 +121,7 @@ struct Params {
     aerial: vec4<f32>,     // the sky's aerial perspective (F_AERIAL): density multiple, Rayleigh scale, Mie scale, -
     background: vec4<f32>, // three.js scene.background (radiance), 1 (F_BACKGROUND)
     ltile: vec4<u32>,      // live light tiles (`lt_list_start`): 1 with last frame's lists (0: none), tiles a row, the grid's offset when they were built (x | y << 16), candidates a vertex the camera sees takes from its list
-    ltile2: vec4<u32>,     // the traced size they were built at, -, -
+    ltile2: vec4<u32>,     // the traced size they were built at; the output's pixels (`guide_at`), -
     lt_cam: array<vec4<f32>, 4>, // the camera they were built under: position (w = tan(fov/2)), forward (w = aspect), right, up
     table_first: array<vec4<u32>, 3>, // each table's first vec4 in `tables` (heap.rs `Table`): light tree (0), materials, lights, light groups; emitters, tex_info, objects, instances; media, energy LUT, glass energy, emitter triangles
     word_first: array<vec4<u32>, 2>, // each stream's first word in `words` (heap.rs `Stream`): environment CDF (0), procedural data, vertex colours, the instances' rows; the triangles' indices, the cutouts' maps
@@ -1321,6 +1321,8 @@ var<private> nee_alone: bool = false;
 const DL_ALL: u32 = 0u;
 const DL_REST: u32 = 1u;
 const DL_SAMPLED: u32 = 2u;
+// (The directional lights alone: the guides' pass, each output pixel's own.)
+const DL_SUN: u32 = 3u;
 var<private> dl_part: u32 = 0u;
 
 // `direct_light` without the sky: a surface seen in a reflection lights itself from the lights, the sky's light
@@ -2523,6 +2525,7 @@ fn direct_light(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
         dl_det += sum;
         dl_det_spec += dl_spec;
     }
+    if (dl_part == DL_SUN) { return sum; }
     // gpu.rs `KernelSwitches::light_pick`: past the camera hit, the directional lights and one of the other kinds a
     // scene has (local lights, emitters, the sky), weighted by their number.
     @if(light_pick) let has_local = P.counts.x > P.counts2.x;
@@ -3451,6 +3454,12 @@ fn surf_room() -> bool {
     if (!LIVE || P.jitter.w < 0.5 || !(emitters_on() || min(P.counts.x - P.counts2.x, P.counts.x - P.counts2.w) > RIS_EXACT)) { return false; }
     return first_len() >= (2u + select(0u, CHAIN_VECS, has(F_MIRROR)) + SURF_VECS) * P.size.x * P.size.y;
 }
+// Where the output is composed from its own guides (live/frame.rs `decoupled`; P.cache.w), `direct_out` is longer
+// than the traced pixels' direct light: after an output of vec4s (P.ltile2.z: the output's pixels) come the output
+// grid's guides, two vec4s a pixel (`guides`), and in a scene with media a vec4 a traced pixel: a medium's light
+// before the surface and its transmittance (`media_composite`).
+fn guide_at(pix: u32) -> u32 { return P.ltile2.z + 2u * pix; }
+fn seen_medium_at(pix: u32) -> u32 { return 3u * P.ltile2.z + pix; }
 // Two numbers of 0..1 as one whole number a float keeps: `bits` of the 24 for the second.
 fn pair_pack(a: f32, b: f32, bits: u32) -> f32 {
     let nb = f32(1u << bits);
@@ -4084,7 +4093,12 @@ fn media_composite(@builtin(global_invocation_id) gid: vec3<u32>) {
     let d = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (ndc.x * P.cam_pos.w * P.cam_fwd.w) + P.cam_up.xyz * (ndc.y * P.cam_pos.w));
     let ft = first_depth(pix);
     let mm = media_march(P.cam_pos.xyz, d, select(1.0e30, ft, ft > 0.0), true, rng_dim(D_MEDIA));
-    if (mm.tr >= 1.0 && all(mm.light == vec3<f32>(0.0))) { return; }
+    // (Its light and transmittance by themselves too, for the output's own composition: live.wgsl `gcompose`.)
+    let apart = P.cache.w > 0.5 && direct_len() > seen_medium_at(pix);
+    if (mm.tr >= 1.0 && all(mm.light == vec3<f32>(0.0))) {
+        if (apart) { direct_store(seen_medium_at(pix), vec4<f32>(0.0, 0.0, 0.0, 1.0)); }
+        return;
+    }
     let samples = P.misc.w + 1.0; // this dispatch runs with the frame's last sample's parameters
     let lw = vec3<f32>(0.2126, 0.7152, 0.0722);
     let rest = dot(mm.light, lw) - mm.moving.y + dot(px.color.rgb + px.spec.rgb + px.emit.rgb, lw) / samples * mm.tr;
@@ -4092,6 +4106,7 @@ fn media_composite(@builtin(global_invocation_id) gid: vec3<u32>) {
     px.normal = vec4<f32>(px.normal.xyz, floor(clamp(share, 0.0, 1.0) * 255.0) + 0.5 * clamp(mm.tr, 0.0, 1.0));
     px.emit = vec4<f32>(px.emit.rgb * mm.tr + mm.light * samples, px.emit.w);
     accum[pix] = px;
+    if (apart) { direct_store(seen_medium_at(pix), vec4<f32>(mm.light, clamp(mm.tr, 0.0, 1.0))); }
     if (direct_len() >= w * h) { direct_store(pix, vec4<f32>(direct_load(pix).rgb * mm.tr, direct_load(pix).w)); }
 }
 
@@ -4208,22 +4223,15 @@ fn camera_ray(gid: vec2<u32>, cam: vec4<f32>) -> CamRay {
 // A live frame's first pass: every pixel's camera ray, which is the frame's (one jitter, no lens: its samples share
 // it). It leaves the hit for `main`'s paths (`first_hits`) and the hit's motion vector, which needs no material: what
 // runs between the two passes has this frame's depth (the hit's t) and motion.
-@compute @workgroup_size(8, 8, 1)
-fn first_hit(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let w = P.size.x;
-    let h = P.size.y;
-    if (gid.x >= w || gid.y >= h || first_len() < 2u * w * h) { return; }
-    rng_start(gid.xy, P.size.z, P.size.w, 0u);
-    cur_depth = 0u;
-    mirror_path = false;
-    let pix = gid.y * w + gid.x;
-    let cr = camera_ray(gid.xy, rng4(rng_dim(D_CAMERA)));
-    let hit = trace(cr.o, cr.d, INF, TRACE_CLOSEST);
-    // Through mirrors to the surface the pixel shows, which `main` starts its path from (`Chain`). The material is
-    // read only where its record says it can be a mirror. Not with ray tracing off; not procedural geometry.
+// Through mirrors from a camera hit to the surface the pixel shows (`Chain`: what `main` starts its path from, and
+// the guides' pass its surface), at most `longest` of them: the surface shown, where its ray starts and which way it
+// goes, the mirrors passed, the way to the last one, the turn of a direction there, what the chain left of the light
+// and what it added. The material is read only where its record says it can be a mirror. Not procedural geometry.
+struct Followed { c: Chain, n: u32, d: vec3<f32> };
+fn follow_mirrors(o: vec3<f32>, d: vec3<f32>, hit: Hit, longest: u32) -> Followed {
     var seen = hit;
-    var so = cr.o;
-    var sd = cr.d;
+    var so = o;
+    var sd = d;
     var chain = 0u;
     var way = 0.0;
     var weight = vec3<f32>(1.0);
@@ -4231,7 +4239,6 @@ fn first_hit(@builtin(global_invocation_id) gid: vec3<u32>) {
     var cone_w = 0.0;
     var cone_a = 2.0 * P.cam_pos.w / lod_height();
     var xf = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
-    let longest = select(min(MIRROR_CHAIN, max(P.counts.z, 1u) - 1u), 0u, !has(F_MIRROR) || P.jitter.z > 0.5 || first_len() < (2u + CHAIN_VECS) * w * h);
     for (var b = 0u; b < longest; b++) {
         if (seen.tri == 0xffffffffu || is_proc(seen) || !has(F_INST) || seen.inst == NO_INST) { break; }
         if (!mirror_possible(material_at(row_word(instance_at(seen.inst).info.w, seen.part, 0u) & ROW_MATERIAL))) { break; }
@@ -4272,6 +4279,28 @@ fn first_hit(@builtin(global_invocation_id) gid: vec3<u32>) {
         sd = l;
         seen = trace(so, sd, INF, TRACE_CLOSEST);
     }
+    return Followed(Chain(seen, so, way, xf, weight, light), chain, sd);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn first_hit(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = P.size.x;
+    let h = P.size.y;
+    if (gid.x >= w || gid.y >= h || first_len() < 2u * w * h) { return; }
+    rng_start(gid.xy, P.size.z, P.size.w, 0u);
+    cur_depth = 0u;
+    mirror_path = false;
+    let pix = gid.y * w + gid.x;
+    let cr = camera_ray(gid.xy, rng4(rng_dim(D_CAMERA)));
+    let hit = trace(cr.o, cr.d, INF, TRACE_CLOSEST);
+    // Through mirrors to the surface the pixel shows (`follow_mirrors`). Not with ray tracing off.
+    let longest = select(min(MIRROR_CHAIN, max(P.counts.z, 1u) - 1u), 0u, !has(F_MIRROR) || P.jitter.z > 0.5 || first_len() < (2u + CHAIN_VECS) * w * h);
+    let f = follow_mirrors(cr.o, cr.d, hit, longest);
+    let seen = f.c.seen;
+    let so = f.c.o;
+    let sd = f.d;
+    let chain = f.n;
+    let xf = f.c.xf;
     first_store(pix, hit, chain);
     // The motion of the surface shown, as the pixel sees it: through the chain.
     var mv = vec4<f32>(0.0);
@@ -4279,9 +4308,111 @@ fn first_hit(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (seen.tri != 0xffffffffu) { mv = first_motion(seen, so + sd * seen.t); }
     if (chain > 0u) {
         mv = vec4<f32>(xf * mv.xyz, mv.w);
-        chain_store(pix, Chain(seen, so, way, xf, weight, light));
+        chain_store(pix, f.c);
     }
     if (motion_len() >= w * h) { motion_store(pix, select(vec4<f32>(0.0), mv, !non_finite(mv.xyz))); }
+}
+
+// The guides of the output grid, where a frame's output is composed from them (live/frame.rs `decoupled`, live.wgsl
+// `gcompose`): for every OUTPUT pixel, at the frame's place in it (P.jitter.xy: a jitter of its own), what the camera
+// sees there as `main` has it at a path's camera hit: the surface shown (through mirrors, `follow_mirrors`), its
+// distance, albedo, normal and roughness; the light seen directly (emission, the sky, the fog's and the haze's own
+// light on the way), under what the way lets through; and the directional lights' direct light on the surface
+// (`direct_light`'s first part, DL_SUN: deterministic but for the disk's reach, and this pixel's own shadow ray, so
+// a shadow's edge has the output's resolution). No light is gathered beyond that: the lighting is the traced
+// grid's. Two vec4s a pixel after the traced pixels' direct light in `direct_out` (`guide_at`): the light that is the
+// pixel's own (what it sees directly and that sun light) and the distance; the albedo and the normal (`dir_pack`).
+// P.size is the output's here.
+@compute @workgroup_size(8, 8, 1)
+fn guides(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = P.size.x;
+    let h = P.size.y;
+    if (gid.x >= w || gid.y >= h || direct_len() < 3u * P.ltile2.z) { return; }
+    let pix = gid.y * w + gid.x;
+    rng_start(gid.xy, P.size.z, P.size.w, 0u);
+    cur_depth = 0u;
+    mirror_path = false;
+    rays_off = false;
+    let cr = camera_ray(gid.xy, rng4(rng_dim(D_CAMERA)));
+    var hit = trace(cr.o, cr.d, INF, TRACE_CLOSEST);
+    var o = cr.o;
+    var d = cr.d;
+    var thr = vec3<f32>(1.0);
+    var e0 = vec3<f32>(0.0);
+    var way = 0.0;
+    var chain = 0u;
+    var weight = vec3<f32>(1.0);
+    var xf = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
+    let cone_a = 2.0 * P.cam_pos.w / lod_height();
+    var cone_w = 0.0;
+    if (has(F_MIRROR)) {
+        // (As `main` takes a chain from the first pass: the surface it shows, the light it added, what it left.)
+        let f = follow_mirrors(cr.o, cr.d, hit, min(MIRROR_CHAIN, max(P.counts.z, 1u) - 1u));
+        if (f.n > 0u) {
+            chain = f.n;
+            way = f.c.way;
+            e0 += f.c.light;
+            weight = f.c.weight;
+            thr *= weight;
+            cone_w = cone_a * way;
+            o = f.c.o;
+            xf = f.c.xf;
+            d = transpose(xf) * d;
+            hit = f.c.seen;
+        }
+    }
+    let miss = hit.tri == 0xffffffffu;
+    // The way to the surface, as `main`'s camera segment: fog (its own light is seen directly), the sky's haze, water
+    // behind a mirror. (The fog's sampled scattering is lighting: the traced grid's.)
+    if (has(F_FOG) && P.fog.x > 0.0) {
+        let t0 = max(P.fog.w - way, 0.0);
+        let t1 = select(hit.t, 2.0e4, miss);
+        var od = fog_depth(o, d, t0, t1);
+        if (has(F_VOLUME) && P.vol.x > 0.0) {
+            let tv = select(t1, min(t1, max(P.vol2.w - way, 0.0)), P.vol2.w > 0.0);
+            od += fog_depth(o, d, t0, max(tv, t0)) * (P.vol.z - 1.0);
+        }
+        let tr = max(exp(-od), 1.0 - P.fog_color.w);
+        e0 += thr * (1.0 - tr) * P.fog_color.rgb;
+        thr *= tr;
+    }
+    if (has(F_AERIAL) && !miss) {
+        let ta = aerial_tr(o, d, hit.t);
+        e0 += thr * (1.0 - ta) * aerial_light(d);
+        thr *= ta;
+    }
+    if (has(F_HMEDIA) && chain > 0u) { thr *= media_homogeneous(o, d, select(hit.t, 1.0e30, miss), true, rng_sub(rng_dim(D_MEDIA), 1u)).tr; }
+    var first_t = 0.0;
+    var albedo = vec3<f32>(0.0);
+    var normal = vec3<f32>(0.0);
+    var sun = vec3<f32>(0.0);
+    if (miss) {
+        e0 += thr * sky_mis(d, 0.0);
+    } else {
+        let s = surface(o, d, hit, cone_w + cone_a * hit.t);
+        first_t = way + hit.t;
+        albedo = select(s.base, s.emissive / max(max(s.emissive.r, max(s.emissive.g, s.emissive.b)), 1e-6), s.card);
+        normal = s.n;
+        if (any(s.emissive > vec3<f32>(0.0)) && (s.front || !s.card)) { e0 += thr * s.emissive; }
+        if (P.counts2.x > 0u && !s.card) {
+            let v = -d;
+            dl_part = DL_SUN;
+            sun = thr * direct_light(s, lobes(s, max(dot(s.n, v), 1e-4)), v);
+            dl_part = DL_ALL;
+        }
+        if (chain > 0u) {
+            // (Behind a mirror chain, as the pixel sees it: the albedo under the chain's weight, the normal turned.)
+            albedo *= weight;
+            normal = xf * normal;
+        }
+    }
+    if (non_finite(e0)) { e0 = vec3<f32>(0.0); }
+    if (non_finite(sun)) { sun = vec3<f32>(0.0); }
+    if (non_finite(albedo)) { albedo = vec3<f32>(0.0); }
+    if (non_finite(normal) || dot(normal, normal) < 1e-12) { normal = vec3<f32>(0.0, 1.0, 0.0); }
+    if (non_finite(vec3<f32>(first_t))) { first_t = 0.0; }
+    direct_store(guide_at(pix), vec4<f32>(e0 + sun, first_t));
+    direct_store(guide_at(pix) + 1u, vec4<f32>(albedo, dir_pack(normal)));
 }
 
 @compute @workgroup_size(8, 8, 1)

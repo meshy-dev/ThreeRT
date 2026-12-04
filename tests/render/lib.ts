@@ -24,6 +24,10 @@ export interface TestMeta {
   spp?: number;
   /** Render with the real-time renderer for this many frames (radiance cache, temporal passes) instead. */
   live?: number;
+  /** A live test's render scale (default 1: the traced grid is the output's) and its reconstruction method
+   *  (default `builtin`; docs/RUNTIME.md "Live rendering settings"). */
+  scale?: number;
+  reconstruction?: string;
   /** A live test's approximations (`APPROX` bits; default all of them: the live view as it ships). */
   approx?: number;
   /** Scene time, s (animated materials; default 0). */

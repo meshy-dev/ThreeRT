@@ -1883,7 +1883,7 @@ between what a frame affords and what is shown (renderer/src/live/rendering.rs):
 | setting | the gap | ThreeRT's own | vendor technology it maps |
 |---|---|---|---|
 | `quality` | rays: the render resolution every later stage works from | dynamic resolution | (a budget, not a technique) |
-| `reconstruction` | noise, then pixels | denoiser + temporal upscaler | DLSS SR / RR, MetalFX, FSR, XeSS |
+| `reconstruction` | noise, then pixels | denoiser + the output composed from its own guides, or a temporal upscaler | DLSS SR / RR, MetalFX, FSR, XeSS |
 | `frameGeneration` | frames shown per frame rendered | none | DLSS FG, FSR FG, XeSS FG, MetalFX frame interpolation (none integrated yet) |
 | `latency` | input to photon | one frame queued instead of two | Reflex, Anti-Lag 2, XeLL |
 
@@ -1911,7 +1911,8 @@ provider, which read different signals:
 
 | `--reconstruction` | denoise | upscale |
 |---|---|---|
-| `builtin` (default) | ThreeRT | ThreeRT (temporal) |
+| `builtin` (default) | ThreeRT | ThreeRT: the output composed from guides of its own (below) |
+| `builtin-upscaler` | ThreeRT | ThreeRT's temporal upscaler (what `builtin` runs at scale 1) |
 | `fsr` | ThreeRT | AMD FidelityFX Super Resolution **1** (spatial EASU + RCAS; also on WebGPU) |
 | `metalfx` | ThreeRT | Apple's temporal scaler (macOS 13+, iOS 16+) |
 | `dlss` | ThreeRT | NVIDIA DLSS Super Resolution; DLAA at scale 1 (x86-64 Windows/Linux, RTX on Vulkan, feature `dlss`) |
@@ -1923,14 +1924,43 @@ provider, which read different signals:
 
 A list (`dlss-rr,dlss,fsr`) is an order of preference; `builtin` ends every list. `quality` presets are the vendors'
 ratios exactly (`ultra-performance` is a third: 640 pixels across 1080p, the smallest input DLSS takes, where a typed
-`--scale 0.333` gives 639 and DLSS reports itself unsupported). Diagnostic views use `builtin`. A provider that
-fails while encoding a frame falls back to `builtin` from that frame on.
+`--scale 0.333` gives 639 and DLSS reports itself unsupported). Diagnostic views use `builtin` (they show the traced
+grid's buffers, through the upscaler's passes). A provider that fails while encoding a frame falls back to `builtin`
+from that frame on.
 
 A provider says which render scales it takes (`scale_range`: MetalFX scales its output up to 3x the input, so a third
 and up; DLSS from its modes' input ranges). Under dynamic resolution (`quality: auto`) the governor does not go below
 the range of the method that runs, nor below that of the first method asked for that did not run for the scale alone:
 it goes up to it, and from there the method runs. (A 2560 x 1440 view that dynamic resolution held at a quarter never
 ran MetalFX before.)
+
+### ThreeRT's own: the output composed from its guides
+
+Under a render scale of 1 a frame has two grids, and `builtin` gives each what it is for (live/frame.rs `decoupled`):
+
+- **The output grid has the camera's rays.** Every frame the kernel's `guides` pass traces the camera's ray for
+  every *output* pixel, at the frame's place in the pixel (8 places): the surface's distance, colour and normal, and
+  the light that is the pixel's own (what it sees directly, a sky, the directional lights' direct light with their
+  shadow ray). A mirror's pixel has the surface it shows.
+- **The traced grid has the lighting.** Its samples stand at their pixels' centres (no jitter), so each keeps one
+  surface, and one texel of it, while the camera holds still, and the denoisers' histories are of one place.
+- **`gcompose`** gives each output pixel the denoised irradiance and specular light of the traced samples around it
+  that lie on its surface (by its plane and its normal), times its own colour, plus its own light, behind the medium
+  the traced samples' rays were marched through.
+- **`gupscale`** keeps the output's history: a frame counts by where its guide lay in the pixel at rest and whole
+  when the pixel moves; `track`, `judge` and `reject` judge the history as they judge the upscaler's.
+- **Thin things** (live.wgsl `Thin`): a thing thinner than two output pixels that a guide saw is recorded with its
+  distance and carried by the two cameras while the guides of the frames after miss it (`gcarry`): its light goes
+  with it and not with what is behind it, and is not cut by the clamp in motion.
+
+`builtin-upscaler` is the frame as it was before: the camera's rays at the render resolution alone, one jitter for
+every ray, and the temporal upscaler (`judge`, `reject`, `upscale`, the thin features' locks). At scale 1 the two
+grids are one and `builtin` runs those passes too. Both run with ray queries and with software traversal.
+
+What it costs is the guides: a camera ray an output pixel (Bistro at 1280 × 720 and half resolution on an M4: 3.3 ms
+of a frame of 20.5; the output's passes take 1.7 ms where the upscaler's took 0.8), and 60 bytes an output pixel more
+of buffers (the guides 32, the composition 16, the thin things' records 12; 16 more where the scene has media: 55 MB
+at 1280 × 720). docs/ROADMAP.md § 1a has what it gives for that.
 
 ### TypeScript
 

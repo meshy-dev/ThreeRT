@@ -89,6 +89,8 @@ pub(super) const RESOURCES: &[(&str, Res)] = &[
     ("light_rw", Res::KernelReports),
     ("light_lists", Res::KernelLists),
     ("lock_fwd", Res::Own(Count::Pixels(1))),
+    ("gout", Res::Own(Count::Pixels(1))),
+    ("thin", Res::Own(Count::Pixels(3))),
 ];
 
 /// The grid a pass runs over, in invocations (workgroups of 8 x 8).
@@ -128,9 +130,12 @@ pub(super) const PASSES: &[(&str, Grid)] = &[
     ("sfilt2", Grid::Traced),
     ("lock_carry", Grid::PrevTraced),
     ("compose", Grid::Traced),
+    ("gcompose", Grid::Output),
     ("track", Grid::Traced),
     ("judge", Grid::Traced),
     ("reject", Grid::Traced),
+    ("gcarry", Grid::Output),
+    ("gupscale", Grid::Output),
     ("upscale", Grid::Output),
     ("dof_tiles", Grid::Tiles16),
     ("dof", Grid::Output),
@@ -159,6 +164,11 @@ pub(super) const PASSES: &[(&str, Grid)] = &[
 /// The passes of the view modes (`LiveParams::mode`.x above 0): a frame in the lit picture does not run them (the
 /// per-pass profile times an empty pass for each, to keep its timestamps in `PASSES`' order).
 pub(super) const VIEW_MODE_PASSES: &[&str] = &["view_raw", "view_hdr", "view_sample"];
+
+/// The output grid's own composition and its history (frame.rs `decoupled`): run only when the guides are traced
+/// for them; and the passes they stand in for (the upscaler, and the thin features' locks, which it alone reads).
+pub(super) const DECOUPLED_PASSES: &[&str] = &["gcompose", "gcarry", "gupscale"];
+pub(super) const DECOUPLED_SKIPS: &[&str] = &["lock_carry", "upscale"];
 
 /// The light tiles' pass: run only in a scene whose local lights are resampled (more than the kernel sums exactly).
 pub(super) const LIGHT_TILES_PASS: &str = "light_tiles";

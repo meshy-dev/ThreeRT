@@ -145,13 +145,19 @@ pub(super) struct Profile {
     pub(super) media_sum: f64,
 }
 
+/// Whether pass `name` runs: the passes that compose the output from its own guides only where it is (`decoupled`), and
+/// there not the ones they stand in for.
+fn decoupled_runs(decoupled: bool, name: &str) -> bool {
+    if decoupled { !layout::DECOUPLED_SKIPS.contains(&name) } else { !layout::DECOUPLED_PASSES.contains(&name) }
+}
+
 impl LiveCore {
     /// The kernel this frame runs. The scene's (`up.kernel`: an edit that brings a feature or a function changes it)
     /// where what a frame asks of it is made; else the one the view has, while the scene's is made on another thread
     /// (`Gpu::warm_kernel`): the frame does not wait for a compile, and what the new kernel draws (fog, a clear
     /// coat, a function) comes when it is ready. A view's first kernel is its load's. In lockstep a frame is its
     /// world's alone, and a browser has no other thread: there the frame makes its kernel itself.
-    fn choose_kernel(&mut self, guides: bool) {
+    fn choose_kernel(&mut self, guides: bool, out_guides: bool) {
         let wanted = &self.sc.up.kernel;
         let key = |k: &gpu::Kernel| (k.features, k.hash, k.approx);
         if self.kernel.as_ref().is_some_and(|k| key(k) == key(wanted)) {
@@ -164,6 +170,9 @@ impl LiveCore {
         }
         if guides {
             passes.push("surface_guides");
+        }
+        if out_guides {
+            passes.push("guides");
         }
         if wanted.features & gpu::F_MEDIA != 0 {
             passes.extend(["media_train", "media_composite"]);
@@ -230,6 +239,14 @@ impl LiveCore {
         let size = ReconstructionSize { input: [iw, ih], output: [w, h], dynamic: self.dynamic_res };
         self.reset |= self.reconstructor.prepare(&self.g, &self.targets, size, self.view_mode != 0);
         let reconstruction = self.reconstructor.active;
+        // The output composed from guides of its own (`builtin` where the traced grid is coarser than the output; not
+        // in a view mode, which shows the traced grid's buffers): the camera's rays for every OUTPUT pixel each frame,
+        // jittered (pathtrace.wgsl `guides`), the lighting on the traced grid at fixed places, and the output
+        // composed from both and kept in a history of its own (live.wgsl `gcompose`, `gupscale`).
+        let decoupled = reconstruction.composes_output() && (iw, ih) != (w, h) && self.view_mode == 0;
+        if decoupled {
+            self.ensure_guides(self.sc.up.kernel.features & gpu::F_MEDIA != 0);
+        }
         self.ensure_first(iw as u64 * ih as u64);
         self.ensure_deferred(iw as u64 * ih as u64);
         if self.sc.up.translucent.is_some() {
@@ -314,7 +331,7 @@ impl LiveCore {
             }
         }
         self.inst_moved = false;
-        self.choose_kernel(reconstruction.guides());
+        self.choose_kernel(reconstruction.guides(), decoupled);
         let g = &self.g;
         let kernel = self.kernel.as_ref().unwrap_or(&self.sc.up.kernel);
         let t_submit = Instant::now();
@@ -328,12 +345,22 @@ impl LiveCore {
         let finish = self.targets.kernel.deferred.as_ref().filter(|_| self.cache.is_some()).map(|d| (g.kernel_pass(kernel, "finish"), d));
         // The frame's camera rays, before its paths (pathtrace.wgsl `first_hit`).
         let first = g.kernel_pass(kernel, "first_hit");
+        // The output grid's guides (pathtrace.wgsl `guides`), where the output is composed from them.
+        let out_guides = g.kernel_pass(kernel, if decoupled { "guides" } else { "first_hit" });
         // The lights a camera hit resamples, after a sample's paths (pathtrace.wgsl `direct`).
         let direct = g.kernel_pass(kernel, "direct");
         // This frame's sub-pixel jitter (Halton 2, 3), every camera ray's: 8 phases at
         // full resolution, as many more as an output pixel has fewer traced ones (8 / scale^2: the upscaler needs each
         // output pixel visited), in the 12 bits a side the samples carry it in.
-        let jitter = if reconstruction.unjittered() {
+        let guide_jitter = {
+            let quant = |v: f32| (v * 4095.0).round() / 4095.0;
+            (quant(halton(self.frame % 8 + 1, 2)), quant(halton(self.frame % 8 + 1, 3)))
+        };
+        // (The traced samples stay at their pixels' centres where the output has guides of its own: a sample that
+        // moves over its pixel changes surface at an edge and texel under a normal map, and its history starts
+        // again each time. Measured 2026-12-04: with the frame's jitter kept, the output's composition gains the
+        // same detail in motion and none of the steadiness at rest.)
+        let jitter = if reconstruction.unjittered() || decoupled {
             (0.5, 0.5)
         } else {
             let phases = ((8.0 * (w as f32 / iw as f32) * (h as f32 / ih as f32)).round() as u32).clamp(8, 512);
@@ -361,6 +388,8 @@ impl LiveCore {
                 p.lt_cam = cam;
             }
             // Software traversal's units as edits left them: the top tree's root and how many it holds (trace_units.wgsl).
+            // (The output's pixels: where its guides start in the direct light's buffer, pathtrace.wgsl `guide_at`.)
+            p.ltile2[2] = w * h;
             if let Some(u) = &self.sc.up.units {
                 (p.motion[2], p.motion[3]) = (f32::from_bits(u.layout.top_first), f32::from_bits(u.count));
             }
@@ -379,6 +408,7 @@ impl LiveCore {
                 let lit = self.live_lighting();
                 p.cache = [1.0, CACHE_SAMPLES, if lit { CACHE_FRAMES_LIT } else { CACHE_FRAMES }, 0.0];
             }
+            p.cache[3] = decoupled as u32 as f32;
             p.time[0] = shader_time(self.time);
             p.cam_pos = [cam.pos.x, cam.pos.y, cam.pos.z, cam.tan_half_fov];
             p.cam_fwd = [cam.fwd.x, cam.fwd.y, cam.fwd.z, self.aspect];
@@ -391,7 +421,18 @@ impl LiveCore {
             p.counts[3] = p.counts[3].min(2);
             self.sc.up.place(&mut p);
             self.targets.kernel.place(&mut p);
-            g.queue.write_buffer(&self.sc.up.params, 0, bytemuck::bytes_of(&p));
+            // (The guides' pass has the parameters first: it runs after what the frame prepares, before the paths.)
+            let gp = (decoupled && k == 0).then(|| {
+                let mut gp = p;
+                gp.jitter = [guide_jitter.0, guide_jitter.1, 0.0, 0.0];
+                gp.size = [w, h, p.size[2], p.size[3]];
+                gp.counts2[2] = 0;
+                gp.ltile[0] = 0;
+                self.sc.up.place(&mut gp);
+                self.targets.kernel.place(&mut gp);
+                gp
+            });
+            g.queue.write_buffer(&self.sc.up.params, 0, bytemuck::bytes_of(gp.as_ref().unwrap_or(&p)));
             let mut e = g.device.create_command_encoder(&Default::default());
             // Particles: placed for this frame's time and camera, then their BLASes built again (before the trace).
             // The grid programs (density grids changed on the GPU), before anything reads the grids.
@@ -441,10 +482,29 @@ impl LiveCore {
                 weighed = ts.is_some();
                 g.weigh_emitters(&self.sc.up, &mut self.weights, t.emitter_tris.len() as u32, t.light_tree.as_ref(), t.stride as u32, b.light_lod, crate::EmitterCull::of(b), &mut e, ts);
             }
+            if gp.is_some() {
+                {
+                    // (The trace's time begins here: its stamps' first, the paths' pass below writing the second.)
+                    let tw = match (&self.profile, &self.timer, timed) {
+                        (Some(p), _, _) => Some(wgpu::ComputePassTimestampWrites { query_set: &p.queries, beginning_of_pass_write_index: Some(0), end_of_pass_write_index: None }),
+                        (None, Some(t), Some(slot)) => Some(wgpu::ComputePassTimestampWrites { query_set: &t.queries, beginning_of_pass_write_index: Some(slot as u32 * TIMER_QUERIES), end_of_pass_write_index: None }),
+                        _ => None,
+                    };
+                    let mut pass = e.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("live guides"), timestamp_writes: tw });
+                    pass.set_bind_group(0, &self.sc.up.bg, &[]);
+                    pass.set_bind_group(1, &self.kernel_bg, &[]);
+                    pass.set_pipeline(&out_guides);
+                    pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+                }
+                g.queue.submit([e.finish()]);
+                g.queue.write_buffer(&self.sc.up.params, 0, bytemuck::bytes_of(&p));
+                e = g.device.create_command_encoder(&Default::default());
+            }
             {
+                let begin = |i: u32| (!decoupled).then_some(i);
                 let tw = match (&self.profile, &self.timer, timed) {
-                    (Some(p), _, _) if k == 0 => Some(wgpu::ComputePassTimestampWrites { query_set: &p.queries, beginning_of_pass_write_index: Some(0), end_of_pass_write_index: Some(1) }),
-                    (None, Some(t), Some(slot)) if k == 0 => Some(wgpu::ComputePassTimestampWrites { query_set: &t.queries, beginning_of_pass_write_index: Some(slot as u32 * TIMER_QUERIES), end_of_pass_write_index: Some(slot as u32 * TIMER_QUERIES + 1) }),
+                    (Some(p), _, _) if k == 0 => Some(wgpu::ComputePassTimestampWrites { query_set: &p.queries, beginning_of_pass_write_index: begin(0), end_of_pass_write_index: Some(1) }),
+                    (None, Some(t), Some(slot)) if k == 0 => Some(wgpu::ComputePassTimestampWrites { query_set: &t.queries, beginning_of_pass_write_index: begin(slot as u32 * TIMER_QUERIES), end_of_pass_write_index: Some(slot as u32 * TIMER_QUERIES + 1) }),
                     _ => None,
                 };
                 if let Some((_, d)) = &finish {
@@ -523,8 +583,8 @@ impl LiveCore {
             lb: [b.base_level[0], b.base_level[1], b.base_level[2], b.base_level[3]],
             lb2: [b.base_level[4], b.base_level[5], b.base_wide[0], b.base_wide[1]],
             dof: dof_params(self.view.dof.as_ref(), cam.tan_half_fov, w, h),
-            jit: [jitter.0, jitter.1, 0.0, 0.0],
-            state: [1 - self.frame % 2, 0, 0, 0],
+            jit: [jitter.0, jitter.1, guide_jitter.0, guide_jitter.1],
+            state: [1 - self.frame % 2, decoupled as u32, media as u32, (decoupled && self.prev_decoupled) as u32],
             lt: [tile_at.0, tile_at.1, 0, layout::light_tiles(iw)],
         };
         g.queue.write_buffer(&self.targets.params, 0, bytemuck::bytes_of(&lp));
@@ -604,7 +664,7 @@ impl LiveCore {
             for (k, (name, grid, pipe)) in self.passes.pipes.iter().enumerate() {
                 let q = (k as u32 + 1) * 2;
                 let mut pass = e.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(name), timestamp_writes: Some(wgpu::ComputePassTimestampWrites { query_set: &p.queries, beginning_of_pass_write_index: Some(q), end_of_pass_write_index: (!(use_provider && *name == "upscale")).then_some(q + 1) }) });
-                if !reconstruction.skips(name) && (self.view_mode != 0 || !layout::VIEW_MODE_PASSES.contains(name)) && (tiles_on || *name != layout::LIGHT_TILES_PASS) {
+                if !reconstruction.skips(name) && (self.view_mode != 0 || !layout::VIEW_MODE_PASSES.contains(name)) && (tiles_on || *name != layout::LIGHT_TILES_PASS) && decoupled_runs(decoupled, name) {
                     pass.set_pipeline(pipe);
                     pass.set_bind_group(0, &self.targets.bgs[k], &[]);
                     let (gw, gh) = grid.size((w, h), (iw, ih), self.prev_isz);
@@ -640,13 +700,16 @@ impl LiveCore {
                     tl_dispatch(&mut pass, true);
                     continue;
                 }
-                if reconstruction.skips(name) || (self.view_mode == 0 && layout::VIEW_MODE_PASSES.contains(name)) || (!tiles_on && *name == layout::LIGHT_TILES_PASS) {
+                if reconstruction.skips(name) || (self.view_mode == 0 && layout::VIEW_MODE_PASSES.contains(name)) || (!tiles_on && *name == layout::LIGHT_TILES_PASS) || (!decoupled && layout::DECOUPLED_PASSES.contains(name)) {
                     continue;
                 }
-                pass.set_pipeline(pipe);
-                pass.set_bind_group(0, &self.targets.bgs[k], &[]);
-                let (gw, gh) = grid.size((w, h), (iw, ih), self.prev_isz);
-                pass.dispatch_workgroups(gw.div_ceil(8), gh.div_ceil(8), 1);
+                // (The decoupled picture's own stage has run by `upscale`'s turn: what follows the upscaler follows it.)
+                if decoupled_runs(decoupled, name) {
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(0, &self.targets.bgs[k], &[]);
+                    let (gw, gh) = grid.size((w, h), (iw, ih), self.prev_isz);
+                    pass.dispatch_workgroups(gw.div_ceil(8), gh.div_ceil(8), 1);
+                }
                 if *name == "upscale" {
                     tl_dispatch(&mut pass, false);
                     tl_dispatch(&mut pass, true);
@@ -732,6 +795,7 @@ impl LiveCore {
         self.prev_cam = cam;
         self.shown_spp = spp.max(1);
         self.prev_isz = (iw, ih);
+        self.prev_decoupled = decoupled;
         let cu = cam.uniform(self.aspect);
         self.light_tiles = tiles_on.then_some((layout::light_tiles(iw), tile_at.0 | tile_at.1 << 16, (iw, ih), [cu.pos, cu.fwd, cu.right, cu.up]));
         self.reset = false;

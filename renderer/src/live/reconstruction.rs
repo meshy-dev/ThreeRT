@@ -28,8 +28,13 @@ use wgpu::{CommandBuffer, CommandEncoder, TextureView};
 /// One way of reconstructing the frame: who denoises and who upscales.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Method {
-    /// ThreeRT's denoiser, then its temporal upscaler.
+    /// ThreeRT's denoiser, then the output composed from guides of its own: the camera's rays for every output
+    /// pixel each frame, the lighting on the traced grid (frame.rs `decoupled`). At scale 1 the two grids are one
+    /// and it is `builtin-upscaler`.
     Builtin,
+    /// ThreeRT's denoiser, then its temporal upscaler: the camera's rays at the render resolution alone (what
+    /// `builtin` was before the output had guides of its own).
+    BuiltinUpscaler,
     /// Neither: each frame's samples as traced (the signal a joint denoiser receives), brought to the output size
     /// without history. A view of the input, not a way to ship.
     Off,
@@ -51,6 +56,7 @@ impl Method {
     pub fn name(&self) -> &str {
         match self {
             Self::Builtin => "builtin",
+            Self::BuiltinUpscaler => "builtin-upscaler",
             Self::Off => "off",
             Self::Fsr => "fsr",
             Self::MetalFx => "metalfx",
@@ -64,6 +70,7 @@ impl Method {
     pub fn parse(s: &str) -> Result<Self> {
         Ok(match s.trim() {
             "builtin" => Self::Builtin,
+            "builtin-upscaler" => Self::BuiltinUpscaler,
             "off" => Self::Off,
             "fsr" => Self::Fsr,
             "metalfx" => Self::MetalFx,
@@ -73,13 +80,13 @@ impl Method {
             s if s.strip_prefix("custom:").is_some_and(|id| {
                 (1..=48).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
             }) => Self::Custom(Arc::from(s)),
-            s => anyhow::bail!("unknown reconstruction '{s}'; use auto, builtin, off, fsr, metalfx, metalfx-denoised, dlss, dlss-rr or custom:<id>"),
+            s => anyhow::bail!("unknown reconstruction '{s}'; use auto, builtin, builtin-upscaler, off, fsr, metalfx, metalfx-denoised, dlss, dlss-rr or custom:<id>"),
         })
     }
 
     /// The methods this build could run on its platform, in the order the viewer's key cycles them.
     pub fn platform() -> Vec<Method> {
-        let mut m = vec![Self::Builtin];
+        let mut m = vec![Self::Builtin, Self::BuiltinUpscaler];
         #[cfg(metalfx)]
         m.extend([Self::MetalFxDenoised, Self::MetalFx]);
         #[cfg(dlss)]
@@ -282,6 +289,7 @@ impl Provider {
 pub(super) enum Active {
     #[default]
     Builtin,
+    BuiltinUpscaler,
     Off,
     Fsr,
     /// `providers[i]`, an upscaler.
@@ -313,6 +321,9 @@ impl Active {
 
     /// No sub-pixel jitter: nothing accumulates it.
     pub(super) fn unjittered(self) -> bool { matches!(self, Self::Off | Self::Fsr) }
+
+    /// The output is composed from guides of its own where the traced grid is coarser than it (frame.rs `decoupled`).
+    pub(super) fn composes_output(self) -> bool { self == Self::Builtin }
 
     /// A provider takes the upscale stage's place (its passes do not run; it does, where `upscale` would).
     pub(super) fn external(self) -> bool { matches!(self, Self::Fsr | Self::Upscaler(_) | Self::Joint(_)) }
@@ -436,6 +447,7 @@ impl Reconstructor {
     pub(super) fn method(&self) -> Method {
         match self.active {
             Active::Builtin => Method::Builtin,
+            Active::BuiltinUpscaler => Method::BuiltinUpscaler,
             Active::Off => Method::Off,
             Active::Fsr => Method::Fsr,
             Active::Upscaler(i) | Active::Joint(i) => self.providers[i].0.clone(),
@@ -446,6 +458,7 @@ impl Reconstructor {
         let m = self.method();
         let (denoise, upscale) = match self.active {
             Active::Builtin => ("builtin".into(), "builtin".into()),
+            Active::BuiltinUpscaler => ("builtin".into(), "builtin-upscaler".into()),
             Active::Off => ("none".into(), "none".into()),
             Active::Fsr | Active::Upscaler(_) => ("builtin".into(), m.name().into()),
             Active::Joint(_) => (m.name().into(), m.name().into()),
@@ -467,7 +480,7 @@ impl Reconstructor {
         let old = self.active;
         self.skipped.clear();
         self.active = if diagnostic {
-            if let Some(m) = self.requested.chain().into_iter().find(|m| *m != Method::Builtin) {
+            if let Some(m) = self.requested.chain().into_iter().find(|m| !matches!(m, Method::Builtin | Method::BuiltinUpscaler)) {
                 self.skipped.push((m, Skip::DiagnosticView, "a view mode shows ThreeRT's own buffers".into()));
             }
             Active::Builtin
@@ -508,6 +521,7 @@ impl Reconstructor {
     fn try_method(&mut self, g: &gpu::Gpu, targets: &Targets, m: &Method, size: ReconstructionSize) -> std::result::Result<Active, (Skip, String)> {
         match m {
             Method::Builtin => return Ok(Active::Builtin),
+            Method::BuiltinUpscaler => return Ok(Active::BuiltinUpscaler),
             Method::Off => return Ok(Active::Off),
             _ => {}
         }
@@ -568,7 +582,7 @@ impl Reconstructor {
         cam: Camera, aspect: f32, jitter: (f32, f32), exposure: f32, reset: bool,
     ) -> Result<Option<[CommandBuffer; 2]>> {
         let i = match self.active {
-            Active::Builtin | Active::Off => return Ok(None),
+            Active::Builtin | Active::BuiltinUpscaler | Active::Off => return Ok(None),
             Active::Fsr => { self.fsr.as_ref().unwrap().encode(e); return Ok(None); }
             Active::Upscaler(i) | Active::Joint(i) => i,
         };

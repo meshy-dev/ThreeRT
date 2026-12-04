@@ -1657,6 +1657,26 @@ impl KernelBufs {
         }
     }
 
+    /// These with the direct light's buffer of `bytes` (room after the traced pixels' for the output grid's guides:
+    /// pathtrace.wgsl `guide_at`). As `with_first`.
+    pub fn with_direct(&self, d: &wgpu::Device, bytes: u64) -> KernelBufs {
+        let view = [self.refl.size, self.motion.size, bytes, self.lists.size, self.first.size];
+        match self.merged {
+            Some(_) => KernelBufs::new(d, true, true, self.cache.val.size / 32, view),
+            None => KernelBufs {
+                cache: self.cache.clone(),
+                refl: self.refl.clone(),
+                motion: self.motion.clone(),
+                direct: Buf::whole(d.create_buffer(&wgpu::BufferDescriptor { label: Some(VIEW_BUFFERS[2]), size: bytes, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false })),
+                lists: self.lists.clone(),
+                first: self.first.clone(),
+                deferred: self.deferred.clone(),
+                guard: self.guard.clone(),
+                merged: None,
+            },
+        }
+    }
+
     /// For a cache of `entries` and a view's five of these bytes (`VIEW_BUFFERS`).
     /// `guard`: the layout as written has the guard's count (`Gpu::guard_room`).
     pub fn new(d: &wgpu::Device, merged: bool, guard: bool, entries: u64, view: [u64; 5]) -> KernelBufs {

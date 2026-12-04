@@ -33,8 +33,8 @@ struct LiveParams {
     lb: vec4<f32>,     // local exposure's wide blur of log luminance: weight of level 0..3
     lb2: vec4<f32>,    // of level 4, 5; its wide Gaussian's weight, 1 / (2 sigma^2)
     dof: vec4<f32>,    // depth of field: CoC radius of infinity (output px; 0 = off), focus distance (m), max radius (px), -
-    jit: vec4<f32>,    // this frame's sub-pixel jitter (every traced sample's: x, y in 0 .. 1 of a traced pixel), -, -
-    state: vec4<u32>,  // which half of the lasting buffers is this frame's (0 / 1; `this_half`), -, -, -
+    jit: vec4<f32>,    // this frame's sub-pixel jitter (every traced sample's: x, y in 0 .. 1 of a traced pixel); the output grid's guides' (z, w in 0 .. 1 of an output pixel: `gcompose`)
+    state: vec4<u32>,  // which half of the lasting buffers is this frame's (0 / 1; `this_half`), the output grid is composed from its own guides (1; `gcompose`, `gupscale`), the scene has media the camera's rays are marched through (1), the previous frame's output was composed so too (1: `Thin`'s records of it are there)
     lt: vec4<u32>,     // the light tiles (`light_tiles`): this frame's grid offset x, y (traced pixels), -, tiles a row
 };
 // (`Pixel`, a sample of the trace: records.wgsl, a part of this module. normal.w: `medium_tr`, `medium_share`.)
@@ -120,6 +120,13 @@ struct LiveParams {
 // both are ranges of one buffer, which a pass uses one way), and the tiles' lists it writes.
 @group(0) @binding(28) var<storage, read_write> light_rw: array<vec4<f32>>;
 @group(0) @binding(29) var<storage, read_write> light_lists: array<vec4<f32>>;
+// The output grid's own composition of this frame (`gcompose`): rgb, w the distance of the surface its guide saw
+// (negative: a surface that moves by itself; 0: the sky).
+@group(0) @binding(30) var<storage, read_write> gout: array<vec4<f32>>;
+// The output grid's thin things (`Thin`): per output pixel this frame's record and the previous frame's (two halves,
+// as a lasting buffer's), then the best of the previous frame's records that land on the nine pixels around it now
+// (`gcompose` clears it, `gcarry` writes, `gupscale` reads).
+@group(0) @binding(31) var<storage, read_write> thin: array<atomic<u32>>;
 
 // Element i of this frame's half of a lasting buffer, and of the previous frame's.
 fn this_half(i: u32) -> u32 { return L.state.x * L.size.x * L.size.y + i; }
@@ -1457,6 +1464,182 @@ fn compose(@builtin(global_invocation_id) gid: vec3<u32>) {
     sample_vel[q] = vec4<f32>(vel, depth, reactive);
 }
 
+// ---- The output grid composed from its own guides (live/frame.rs `decoupled`).
+// The kernel's guides pass (pathtrace.wgsl `guides`) leaves, for every OUTPUT pixel and at this frame's place in it
+// (L.jit.zw), what the camera sees there: the surface's distance, albedo and normal, and the light that is the
+// pixel's own (what it sees directly, and the directional lights' direct light on the surface): two vec4s a pixel
+// after the traced pixels' direct light in `direct_in` (`guide_px`). The lighting stays on the traced grid, whose
+// samples do not move (no jitter): each keeps one surface, and one texel of it, while the camera holds still. Here
+// each output pixel takes the denoised irradiance and specular light of the traced samples around it that lie on
+// ITS surface (within G_PLANE of its plane, by the normals' agreement), multiplies the irradiance by its own albedo
+// and adds its own light.
+struct Guide { own: vec3<f32>, t: f32, albedo: vec3<f32>, n: vec3<f32> };
+fn guide_px(p: u32) -> Guide {
+    let at = L.size.x * L.size.y + 2u * p;
+    let a = direct_in[at];
+    let b = direct_in[at + 1u];
+    // (The normal as the kernel's `dir_pack` has it: octahedral, twelve bits each way in one float.)
+    let hi = floor(b.w / 4096.0);
+    let q = vec2<f32>(hi, b.w - hi * 4096.0) / 4095.0 * 2.0 - 1.0;
+    return Guide(a.rgb, a.w, b.rgb, oct_dec_f(q));
+}
+// A traced sample counts for a pixel within this share of the pixel's distance off its plane, and by its normal's
+// cosine to this power.
+const G_PLANE: f32 = 0.01;
+const G_NPOW: f32 = 32.0;
+struct Lit { irr: vec3<f32>, spec: vec3<f32>, w: f32 };
+// Traced sample (qx, qy)'s lighting for a surface point pg (normal ng, at distance tg), by `ws` and its guides.
+fn lit_tap(qx: i32, qy: i32, ws: f32, pg: vec3<f32>, ng: vec3<f32>, tg: f32, guided: bool) -> Lit {
+    if (qx < 0 || qy < 0 || qx >= i32(L.isz.x) || qy >= i32(L.isz.y)) { return Lit(vec3<f32>(0.0), vec3<f32>(0.0), 0.0); }
+    let q = u32(qy) * L.isz.x + u32(qx);
+    var wt = ws;
+    if (guided) {
+        // (The sample's surface as the temporal passes keep it, `GB`: eight bytes.)
+        let s = gb_unpack(gbuffer[this_half(q)]);
+        if (s.depth <= 0.0) { return Lit(vec3<f32>(0.0), vec3<f32>(0.0), 0.0); }
+        let sp = sample_pos(qx, qy);
+        let dir = ray_dir(L.cur, sp.x, sp.y);
+        let ps = L.cur.pos.xyz + dir * (s.depth / max(dot(dir, L.cur.fwd.xyz), 1e-6));
+        let pd = abs(dot(ng, ps - pg)) / (G_PLANE * tg);
+        wt *= exp(-pd * pd) * pow(max(dot(ng, s.n), 0.0), G_NPOW);
+    }
+    return Lit(fa[q].rgb * wt, spec_load(1u, q).rgb * wt, wt);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn gcompose(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = L.size.x;
+    let h = L.size.y;
+    if (gid.x >= w || gid.y >= h) { return; }
+    let p = gid.y * w + gid.x;
+    let g = guide_px(p);
+    let tg = g.t;
+    let e = vec2<f32>(f32(gid.x), f32(gid.y)) + L.jit.zw;
+    let up = vec2<f32>(f32(w), f32(h)) / vec2<f32>(f32(L.isz.x), f32(L.isz.y));
+    // In traced-sample units: sample (qx, qy) sits at (qx, qy).
+    let rc = e / up - L.jit.xy;
+    let f0 = vec2<i32>(floor(rc));
+    let ft = rc - floor(rc);
+    // A medium before the surface (smoke, fire: `media_composite` marched the traced samples' rays and left its
+    // light and its transmittance after the guides in `direct_in`): between the four samples around. (L.state.z: the
+    // scene has such media.)
+    var med = vec4<f32>(0.0);
+    var mw = 0.0;
+    for (var k = 0; k < select(0, 4, L.state.z != 0u); k++) {
+        let qx = f0.x + (k & 1);
+        let qy = f0.y + (k >> 1u);
+        if (qx < 0 || qy < 0 || qx >= i32(L.isz.x) || qy >= i32(L.isz.y)) { continue; }
+        let bw = select(1.0 - ft.x, ft.x, (k & 1) == 1) * select(1.0 - ft.y, ft.y, (k >> 1u) == 1);
+        med += direct_in[3u * L.size.x * L.size.y + u32(qy) * L.isz.x + u32(qx)] * bw;
+        mw += bw;
+    }
+    med = select(vec4<f32>(0.0, 0.0, 0.0, 1.0), med / mw, mw > 1e-4);
+    if (non_finite(med.rgb) || non_finite(vec3<f32>(med.w))) { med = vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+    // The pixel's own light: what the camera sees directly, and the directional lights' light on the surface.
+    var c = finite_or_zero(g.own) * med.w + med.rgb;
+    if (tg > 0.0) {
+        let pg = L.cur.pos.xyz + ray_dir(L.cur, e.x, e.y) * tg;
+        let ng = g.n;
+        var irr = vec3<f32>(0.0);
+        var spec = vec3<f32>(0.0);
+        var wsum = 0.0;
+        for (var k = 0; k < 4; k++) {
+            let bw = select(1.0 - ft.x, ft.x, (k & 1) == 1) * select(1.0 - ft.y, ft.y, (k >> 1u) == 1);
+            let t = lit_tap(f0.x + (k & 1), f0.y + (k >> 1u), bw, pg, ng, tg, true);
+            irr += t.irr; spec += t.spec; wsum += t.w;
+        }
+        if (wsum < 0.05) {
+            // None of the four is of this surface: the sixteen around, by their distance.
+            irr = vec3<f32>(0.0); spec = vec3<f32>(0.0); wsum = 0.0;
+            for (var k = 0; k < 16; k++) {
+                let o = vec2<i32>(k % 4 - 1, k / 4 - 1);
+                let d = vec2<f32>(o) - ft;
+                let t = lit_tap(f0.x + o.x, f0.y + o.y, exp(-dot(d, d) / 1.5), pg, ng, tg, true);
+                irr += t.irr; spec += t.spec; wsum += t.w;
+            }
+            if (wsum < 1e-4) {
+                // Nor of those (a thing thinner than the traced grid): the four nearest as they are.
+                irr = vec3<f32>(0.0); spec = vec3<f32>(0.0); wsum = 0.0;
+                for (var k = 0; k < 4; k++) {
+                    let bw = select(1.0 - ft.x, ft.x, (k & 1) == 1) * select(1.0 - ft.y, ft.y, (k >> 1u) == 1);
+                    let t = lit_tap(f0.x + (k & 1), f0.y + (k >> 1u), bw, pg, ng, tg, false);
+                    irr += t.irr; spec += t.spec; wsum += t.w;
+                }
+            }
+        }
+        if (wsum > 0.0) { c += (max(g.albedo, vec3<f32>(0.02)) * irr + spec) / wsum * med.w; }
+    }
+    // (Whether the surface moves by itself is the nearest traced sample's to say: the guides have the camera's rays alone.)
+    let nq = clamp(vec2<i32>(round(rc)), vec2<i32>(0), vec2<i32>(L.isz.xy) - 1);
+    let moves = gb_unpack(gbuffer[this_half(u32(nq.y) * L.isz.x + u32(nq.x))]).moves;
+    gout[p] = vec4<f32>(finite_or_zero(max(c, vec3<f32>(0.0))), select(tg, -tg, moves));
+    atomicStore(&thin[2u * w * h + p], 0u);
+}
+
+// `Thin`, per output pixel: a thing thinner than two pixels that the pixel's guide saw (`gupscale`), kept while the
+// guides of the frames after miss it. Every output pixel has a guide each frame, at the frame's place in the pixel:
+// a lamp a third of a pixel wide is seen by one frame in nine, and the others see what is behind it. The history
+// holds its light; what the frames that miss it need to know is that it is still there, and where: else its light
+// goes with what is behind it (before a sky that does not move with the camera's slide, a field of such lamps left
+// 0.79 of its light beside its edge; `upscale` has its locks for this, live.wgsl `Lock`, found by the traced
+// samples' emission), and in motion the clamp into this frame's compositions cuts it. Here the test is the guides'
+// distances, which have no noise and are every pixel's own: thin is a guide nearer than both of some pair of
+// opposite neighbours that no 2 x 2 block of the nine is like (within THIN_FRONT of its distance: `Lock`'s rule, on
+// distance for luminance), so a wire and a leaf's tip as a lamp, lit or not. A record is the
+// thing's distance, where in its pixel it was seen, and how many frames it is kept without being seen again
+// (THIN_LIFE: a sequence and a half of the guides' eight places); in one word: the distance's logarithm in sixteen
+// bits (a 2048th of a stop), the life in four, the place in six each way.
+// - `gcarry` takes each record of the previous frame to where its point is now, by the two cameras alone (a thing
+//   on a surface that moves by itself is not recorded: it is found again when a guide next sees it), onto the pixel
+//   it falls in and the eight around that one: the longest-lived where several come to one pixel, then the nearest.
+//   (A pixel reads one word so; reading the nine landing places around itself, most of them empty, was a fifth of
+//   `gupscale`'s time.)
+// - `gupscale` takes, for a pixel, the thing its own guide saw, else the one that came to it if it lies in front
+//   of what the pixel sees: the history there moves by that thing's motion (an edge moves with what is in front of
+//   it), is spared the clamp in motion while the record's life is young, and `judge`'s finding of something gone
+//   is not taken for it. The pixel the thing lies in keeps its record (of things in neighbouring pixels the best
+//   one's is kept, and the others are found again when a guide sees them). Where no thing is around now and one
+//   was recorded around the place the history comes from, the history holds a thing that has gone on: if this
+//   frame's compositions do not explain its colour it is dropped.
+const THIN_LIFE: u32 = 12u;
+const THIN_FRONT: f32 = 0.05;
+// A record's word, 0: none. From the top: the life + 1 in four bits, the distance's code from the far end in
+// fourteen (a 512th of a stop), the place in seven each way: from a pixel before this one to a pixel after it, for
+// the records `gcarry` leaves at a thing's neighbours. The greater of two words is the longer-lived record, then the
+// nearer.
+struct Thin { t: f32, life: u32, at: vec2<f32> };
+fn thin_pack(t: f32, life: u32, at: vec2<f32>) -> u32 {
+    let code = u32(clamp(round((log2(max(t, 1.0e-6)) + 10.0) * 512.0), 0.0, 16383.0));
+    let a = vec2<u32>(clamp((at + 1.0) * (128.0 / 3.0), vec2<f32>(0.0), vec2<f32>(127.0)));
+    return ((min(life, 13u) + 1u) << 28u) | ((16383u - code) << 14u) | (a.x << 7u) | a.y;
+}
+fn thin_unpack(v: u32) -> Thin {
+    return Thin(exp2(f32(16383u - ((v >> 14u) & 0x3fffu)) / 512.0 - 10.0), (v >> 28u) - 1u, (vec2<f32>(f32((v >> 7u) & 127u), f32(v & 127u)) + 0.5) * (3.0 / 128.0) - 1.0);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn gcarry(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = i32(L.size.x);
+    let h = i32(L.size.y);
+    if (L.size.w != 0u || L.state.w == 0u || i32(gid.x) >= w || i32(gid.y) >= h) { return; }
+    let v = atomicLoad(&thin[last_half(gid.y * L.size.x + gid.x)]);
+    if ((v >> 28u) <= 1u) { return; }
+    let r = thin_unpack(v);
+    let was = vec2<f32>(gid.xy) + r.at;
+    let pw = L.prev.pos.xyz + ray_dir(L.prev, was.x, was.y) * r.t;
+    let c = cur_pixel(pw);
+    let at = c.xy + 0.5;
+    let q = vec2<i32>(floor(at));
+    if (c.z <= 0.0 || q.x < 0 || q.y < 0 || q.x >= w || q.y >= h) { return; }
+    let t = distance(pw, L.cur.pos.xyz);
+    for (var k = 0; k < 9; k++) {
+        let x = q.x + k % 3 - 1;
+        let y = q.y + k / 3 - 1;
+        if (x < 0 || y < 0 || x >= w || y >= h) { continue; }
+        atomicMax(&thin[u32(2 * w * h + y * w + x)], thin_pack(t, r.life - 1u, at - vec2<f32>(f32(x), f32(y))));
+    }
+}
+
 // The upscaler's state of each traced sample, after `compose`: how much it flickers (`Flicker`) and the thin feature's
 // lock (`Lock`), into this frame's half of `up_state`.
 @compute @workgroup_size(8, 8, 1)
@@ -1734,11 +1917,13 @@ fn flicker_at(q: u32) -> Flicker {
 // history there), the motion its output pixels reproject by: the surface nearest the camera among the nine samples
 // around (the sky the farthest), since an edge moves with what is in front of it; and whether its history is of
 // something that is gone.
-struct Judged { d: vec3<f32>, lum: f32, vel: vec2<f32>, gone: bool, moved: bool };
+// (`dark`: the light that counts as none at this frame's exposure, a hundredth of display white; for `gupscale`, which
+// has the frame's exposure from here.)
+struct Judged { d: vec3<f32>, lum: f32, vel: vec2<f32>, gone: bool, moved: bool, dark: f32 };
 fn judged_at(q: u32) -> Judged {
     let v = up_state[judged_slot(q)];
     let b = unpack2x16float(v.y);
-    return Judged(vec3<f32>(unpack2x16float(v.x), b.x), b.y, unpack2x16float(v.z), v.w != 0u, v.w == 2u);
+    return Judged(vec3<f32>(unpack2x16float(v.x), b.x), b.y, unpack2x16float(v.z), (v.w & 3u) != 0u, (v.w & 3u) == 2u, unpack2x16float(v.w).y);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -1867,8 +2052,8 @@ fn judge(@builtin(global_invocation_id) gid: vec3<u32>) {
     // A locked sample's distance from the history's range is no finding (a lamp finer than a pixel lies above it
     // whenever a sample hits it).
     d *= 1.0 - locked(q);
-    // (w: 1 gone, 2 gone with what was in front moving.)
-    up_state[judged_slot(q)] = vec4<u32>(pack2x16float(d.xy), pack2x16float(vec2<f32>(d.z, l)), pack2x16float(vel), select(u32(gone), 2u, gone && gone_moving));
+    // (w: 1 gone, 2 gone with what was in front moving; its other half `dark`.)
+    up_state[judged_slot(q)] = vec4<u32>(pack2x16float(d.xy), pack2x16float(vec2<f32>(d.z, l)), pack2x16float(vel), select(u32(gone), 2u, gone && gone_moving) | pack2x16float(vec2<f32>(0.0, min(0.01 / exposure_scale(), 6.0e4))));
 }
 
 // `reject`: per traced pixel, into `spec_pp`'s slot 0 (free once the specular filter is done; f16): the correction
@@ -2102,6 +2287,191 @@ fn upscale(@builtin(global_invocation_id) gid: vec3<u32>) {
     color_hist[this_half(i)] = vec4<f32>(lin, count);
     // The image: into fa, or into sb for depth of field / motion blur to read (w: the CoC of the nearest sample's depth).
     let img = vec4<f32>(lin, dof_coc(sample_vel[u32(bc.y * iw + bc.x)].z));
+    if (L.misc2.z > 0.0 || L.dof.x > 0.0) { sb[i] = img; } else { fa[i] = img; }
+}
+
+// The output's history where the output is composed from its own guides (`gcompose`; live/frame.rs `decoupled`), in
+// place of `upscale`: every pixel has a composition of its own each frame, on this frame's surfaces and by the
+// denoised lighting, so there are no samples to gather. What judges the history stays (`track`, `judge`, `reject`:
+// a traced sample's flicker, its distance from the history, the verdict of the samples around together): measured
+// without them on 2026-12-04, what a moving object leaves behind was 28 % further from its settled frame than with
+// the upscaler (for 18 % nearer with them) and a lamp's bounce took four times as long to settle. A thing thinner
+// than two pixels is the output grid's own to keep (`Thin`): the traced samples do not move and see such a thing
+// always or never, so the upscaler's locks, which those samples' emission finds, say nothing here.
+// - The motion is the one `judge` chose at the nearest traced sample, or a thin thing's own; the history is
+//   corrected and discounted by `reject`'s verdict between the four around, as `upscale` takes it.
+// - A frame weighs G_REST by the guide sample's distance from the pixel's centre (the upscaler's kernel) at rest,
+//   where the history holds UP_SAMPLES: as many frames as the upscaler's does. A pixel that moves takes whole
+//   frames (G_MOVING) into its UP_MOVING samples: the composition is this frame's surfaces at the output's
+//   resolution and has nothing of a resampled history's blur, so the shorter history shows more (Bistro walking,
+//   detail against offline: 0.46 for 0.41 with the weight at rest, 0.54 with whole frames, flicker after a move no
+//   higher). At rest whole frames flicker as the upscaler does (Bistro held, 4 x 4 change 0.144 for 0.046).
+// - While the scene's lighting changes (L.mode.z) the history's level over nine pixels follows the composition's by
+//   G_FOLLOW a frame (means by 1 2 1 each way: with a plain mean, whose response is negative at some frequencies,
+//   the correction fed those until the picture burst). What differs between the two at that scale is the light,
+//   not the sampling, and the history is sharper than the upscaler's, so a traced sample falls outside its range
+//   less often and `judge` finds a slow change later (a city at dusk read 1.12 of offline's light for the
+//   upscaler's 1.09; with this 1.07). Not otherwise, and no faster: the composition's own slow noise comes through
+//   by the same gain (Bistro held, a tenth a frame: 4 x 4 change 0.41 for 0.046; a jump rule on one frame's
+//   difference lets a bright outlier through as a lamp switched on: 1.09).
+const G_REST: f32 = 0.42;
+const G_MOVING: f32 = 1.0;
+const G_FOLLOW: f32 = 0.03;
+@compute @workgroup_size(8, 8, 1)
+fn gupscale(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = L.size.x;
+    let h = L.size.y;
+    if (gid.x >= w || gid.y >= h) { return; }
+    let i = gid.y * w + gid.x;
+    let iw = i32(L.isz.x);
+    let ih = i32(L.isz.y);
+    let up = vec2<f32>(f32(w), f32(h)) / vec2<f32>(f32(iw), f32(ih));
+    let g = gout[i];
+    let cur = g.rgb;
+    var xlo = vec3<f32>(1.0e30);
+    var xhi = vec3<f32>(-1.0e30);
+    var coarse = vec3<f32>(0.0);
+    // Thin (`Thin`): this pixel's guide is nearer than both of some pair of opposite neighbours' (`far`), and no 2 x 2
+    // block of the nine is like it (`like`). (The guides' distances, the sky the farthest. Two masks and no array
+    // of the nine: with one, the pass took 1.29 ms for 1.09 at 1280 x 720 on an M4 while the camera moves.)
+    let own = select(1.0e29, abs(g.w), g.w != 0.0);
+    var like = 0u;
+    var far = 0u;
+    for (var k = 0; k < 9; k++) {
+        let ox = k % 3 - 1;
+        let oy = k / 3 - 1;
+        let x = clamp(i32(gid.x) + ox, 0, i32(w) - 1);
+        let y = clamp(i32(gid.y) + oy, 0, i32(h) - 1);
+        let c9 = gout[u32(y) * w + u32(x)];
+        xlo = min(xlo, c9.rgb);
+        xhi = max(xhi, c9.rgb);
+        coarse += c9.rgb * f32((2 - abs(ox)) * (2 - abs(oy)));
+        let d = select(1.0e29, abs(c9.w), c9.w != 0.0);
+        if (max(d, own) < (1.0 + THIN_FRONT) * min(d, own)) { like |= 1u << u32(k); }
+        if ((1.0 + THIN_FRONT) * own < d) { far |= 1u << u32(k); }
+    }
+    coarse /= 16.0;
+    // (Not on a surface that moves by itself.)
+    let still = g.w >= 0.0;
+    let across = (far & (((far >> 8u) & 1u) | ((far >> 6u) & 2u) | ((far >> 4u) & 4u) | ((far >> 2u) & 8u))) != 0u;
+    let seen = still && own < 1.0e29 && across && (like & 27u) != 27u && (like & 54u) != 54u && (like & 216u) != 216u && (like & 432u) != 432u;
+    // The thin thing here: the one this pixel's guide saw, else the one that came to it (`gcarry`) if it lies in front
+    // of what the pixel sees.
+    // (`at`: where it is, output pixels, a pixel's centre at + 0.5. `around`: one is among the nine pixels now, in
+    // front of what this pixel sees or not.)
+    var thing = Thin(0.0, 0u, vec2<f32>(0.0));
+    var record = 0u;
+    var around = seen;
+    if (seen) {
+        thing = Thin(own, THIN_LIFE, vec2<f32>(gid.xy) + L.jit.zw);
+        record = thin_pack(own, THIN_LIFE, L.jit.zw);
+    } else if (L.size.w == 0u) {
+        let near = atomicLoad(&thin[2u * w * h + i]);
+        if (near != 0u) {
+            around = true;
+            let c = thin_unpack(near);
+            if (still && c.t * (1.0 + THIN_FRONT) < own) {
+                thing = Thin(c.t, c.life, vec2<f32>(gid.xy) + c.at);
+                // (The record stays with the pixel the thing lies in.)
+                if (all(c.at >= vec2<f32>(0.0)) && all(c.at < vec2<f32>(1.0))) { record = near; }
+            }
+        }
+    }
+    atomicStore(&thin[this_half(i)], record);
+    // (In full for the first half of its life, fading over the second, as a lock.)
+    let lock = select(0.0, clamp(2.0 * f32(thing.life) / f32(THIN_LIFE), 0.0, 1.0), thing.t > 0.0);
+    // The traced sample nearest the pixel: its reactive mask, its depth for the circle of confusion, the motion
+    // `judge` chose there; `reject`'s verdict between the four around (`upscale`'s reading of both).
+    let rc = (vec2<f32>(gid.xy) + 0.5) / up - L.jit.xy;
+    let bc = clamp(vec2<i32>(round(rc)), vec2<i32>(0), vec2<i32>(iw - 1, ih - 1));
+    let bq = u32(bc.y * iw + bc.x);
+    let f0 = vec2<i32>(floor(rc));
+    let ft = rc - floor(rc);
+    var verdict = vec4<f32>(0.0);
+    var vsum = 0.0;
+    var gone_near = false;
+    var shaded = 0.0;
+    for (var k = 0; k < 4; k++) {
+        let qx = f0.x + (k & 1);
+        let qy = f0.y + (k >> 1u);
+        if (qx < 0 || qy < 0 || qx >= iw || qy >= ih) { continue; }
+        let bw = select(1.0 - ft.x, ft.x, (k & 1) == 1) * select(1.0 - ft.y, ft.y, (k >> 1u) == 1);
+        let j = u32(qy * iw + qx);
+        let v = spec_load(0u, j);
+        gone_near = gone_near || (v.w > 1.5 && bw > 0.0);
+        verdict += vec4<f32>(v.xyz, min(v.w, 1.0)) * bw;
+        vsum += bw;
+        // (A sample whose light changed lately, `track`: the history is of the light before.)
+        if (L.mode.z != 0u && bw > 0.02) { shaded = max(shaded, clamp((LIGHT_SETTLE - unpack2x16float(up_state[this_half(j)].y).y) / (LIGHT_SETTLE - 1.0), 0.0, 1.0)); }
+    }
+    verdict = select(vec4<f32>(0.0, 0.0, 0.0, 1.0), verdict / vsum, vsum > 1e-4);
+    // (A thin thing the traced samples saw a frame ago and miss now is not gone: its record says where it is.)
+    if (gone_near && lock < 0.5) { verdict = vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+    let judged = judged_at(bq);
+    var vel = judged.vel;
+    if (thing.t > 0.0 && camera_moves()) {
+        // (The thing's own motion, by its distance: what is behind it moves otherwise.)
+        let pv = prev_pixel(L.cur.pos.xyz + ray_dir(L.cur, thing.at.x, thing.at.y) * thing.t);
+        if (pv.z > 0.0) { vel = clamp(thing.at - 0.5 - pv.xy, vec2<f32>(-2048.0), vec2<f32>(2048.0)); }
+    }
+    var hist = vec4<f32>(0.0);
+    if (L.size.w == 0u) {
+        let hp = vec2<f32>(f32(gid.x), f32(gid.y)) - vel;
+        if (hp.x > -0.5 && hp.y > -0.5 && hp.x < f32(w) - 0.5 && hp.y < f32(h) - 0.5) {
+            if (vel.x == 0.0 && vel.y == 0.0) { hist = color_hist[last_half(i)]; } else { hist = up_history(hp.x, hp.y); }
+        }
+        if (non_finite(hist.rgb) || non_finite(vec3<f32>(hist.w))) { hist = vec4<f32>(0.0); }
+        // A thing that has gone on: none around now, one around where the history comes from, and a colour there
+        // that this frame's compositions do not explain (`judge`'s rule for what is gone, UP_STALE).
+        if (hist.w > 0.0 && !around && L.state.w != 0u && lum(abs(hist.rgb - clamp(hist.rgb, xlo, xhi))) > UP_STALE * lum(hist.rgb) + judged.dark) {
+            let hq = vec2<i32>(round(hp));
+            var was = false;
+            for (var k = 0; k < 9; k++) {
+                let x = hq.x + k % 3 - 1;
+                let y = hq.y + k / 3 - 1;
+                if (x < 0 || y < 0 || x >= i32(w) || y >= i32(h)) { continue; }
+                was = was || atomicLoad(&thin[last_half(u32(y) * w + u32(x))]) != 0u;
+            }
+            if (was) { verdict = vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+        }
+        if (hist.w > 0.0 && L.mode.z != 0u) {
+            let hq = vec2<i32>(round(hp));
+            var hm = vec3<f32>(0.0);
+            var hn = 0.0;
+            for (var k = 0; k < 9; k++) {
+                let x = hq.x + k % 3 - 1;
+                let y = hq.y + k / 3 - 1;
+                if (x < 0 || y < 0 || x >= i32(w) || y >= i32(h)) { continue; }
+                let hv = color_hist[last_half(u32(y) * w + u32(x))];
+                if (hv.w <= 0.0 || non_finite(hv.rgb)) { continue; }
+                let b9 = f32((2 - abs(k % 3 - 1)) * (2 - abs(k / 3 - 1)));
+                hm += hv.rgb * b9;
+                hn += b9;
+            }
+            if (hn > 15.5) {
+                hist = vec4<f32>(max(hist.rgb + G_FOLLOW * (coarse - hm / hn), vec3<f32>(0.0)), hist.w);
+            }
+        }
+    }
+    let moving = clamp(length(vel) / UP_SPEED, 0.0, 1.0);
+    let dj = L.jit.zw - 0.5;
+    let conf = mix(G_REST * exp(-UP_SHARP * dot(dj, dj)), G_MOVING, moving);
+    var outc = cur;
+    var count = conf;
+    let kept = hist.w * (1.0 - verdict.w);
+    if (kept > 0.0) {
+        var hc = max(hist.rgb + verdict.xyz, vec3<f32>(0.0));
+        // (Not at a thin thing: the one no guide saw this frame is still there.)
+        hc = mix(hc, clamp(hc, xlo, xhi), max(moving, shaded) * (1.0 - lock));
+        var rest = UP_SAMPLES;
+        if (L.mode.z != 0u) { rest = mix(UP_LIVE, UP_SAMPLES, lock); }
+        let most = min(mix(rest, UP_MOVING, moving), mix(UP_SAMPLES, UP_REACTIVE, clamp(sample_vel[bq].w, 0.0, 1.0)));
+        count = min(kept + conf, most);
+        outc = mix(hc, cur, clamp(conf / max(count, 1e-4), 0.0, 1.0));
+    }
+    let lin = finite_or_zero(max(outc, vec3<f32>(0.0)));
+    color_hist[this_half(i)] = vec4<f32>(lin, count);
+    let img = vec4<f32>(lin, dof_coc(sample_vel[bq].z));
     if (L.misc2.z > 0.0 || L.dof.x > 0.0) { sb[i] = img; } else { fa[i] = img; }
 }
 

@@ -4007,7 +4007,8 @@ fn a_hidden_volumes_passes_are_made_at_load() {
 }
 
 /// A bright HDR panel catches clipping before reconstruction, stale bindings after resize, and
-/// carrying temporal history through a cut. MetalFX methods run only where the SDK supports them.
+/// carrying temporal history through a cut. Both of ThreeRT's own methods, and the providers; MetalFX methods run
+/// only where the SDK supports them.
 #[test]
 fn reconstruction_keeps_hdr_emitters_and_resets_on_a_cut() {
     let Ok(gpu) = gpu::Gpu::new() else { return };
@@ -4027,6 +4028,8 @@ fn reconstruction_keeps_hdr_emitters_and_resets_on_a_cut() {
         [hdr[p], hdr[p + 1], hdr[p + 2]]
     };
     let methods = [
+        Method::Builtin,
+        Method::BuiltinUpscaler,
         Method::Fsr,
         Method::Off,
         #[cfg(metalfx)]
@@ -4039,8 +4042,8 @@ fn reconstruction_keeps_hdr_emitters_and_resets_on_a_cut() {
         core.set_reconstruction(method.clone());
         core.set_camera(scene_cam);
         for _ in 0..16 { core.render(1, |_, _| {}); }
-        if core.reconstruction() == Method::Builtin {
-            assert!(!matches!(method, Method::Fsr | Method::Off));
+        if core.reconstruction() != method {
+            assert!(!matches!(method, Method::Builtin | Method::BuiltinUpscaler | Method::Fsr | Method::Off));
             eprintln!("{} unsupported on this device: {:?}", method.name(), core.reconstruction_status().skipped);
             continue;
         }
@@ -4117,6 +4120,9 @@ fn reconstruction_takes_the_first_method_that_runs_and_says_why() {
     assert_eq!(Reconstruction::parse("metalfx-denoised, builtin").unwrap(), Reconstruction::Prefer(vec![Method::MetalFxDenoised, Method::Builtin]));
     assert_eq!(Reconstruction::from_json(&serde_json::json!(["dlss-rr", "fsr"])).unwrap().name(), "dlss-rr,fsr");
     assert_eq!(Reconstruction::parse("auto").unwrap(), Reconstruction::Auto);
+    assert_eq!(Reconstruction::parse("builtin-upscaler,builtin").unwrap(), Reconstruction::Prefer(vec![Method::BuiltinUpscaler, Method::Builtin]));
+    assert_eq!(Reconstruction::default(), Reconstruction::Prefer(vec![Method::Builtin]), "the output composed from its own guides is the default");
+    assert_eq!(Method::platform()[..2], [Method::Builtin, Method::BuiltinUpscaler]);
     assert!(Reconstruction::parse("dlss-fg").is_err());
     let r = RenderingRequest::from_json(&serde_json::json!({ "quality": "ultra-performance", "latency": "on", "frameGeneration": "2x" })).unwrap();
     assert_eq!(((1920.0 * r.quality.unwrap().scale().unwrap()) as f32).round(), 640.0, "a third of 1080p's width is DLSS's 640");
@@ -4279,6 +4285,76 @@ fn dynamic_resolution_rises_to_the_range_of_the_method_asked_for() {
 fn checker(width: u32, height: u32, cell: u32, a: [u8; 3], b: [u8; 3]) -> crate::world::Texture {
     let rgba: Vec<u8> = (0..width * height).flat_map(|k| if (k % width / cell + k / width / cell) % 2 == 0 { [a[0], a[1], a[2], 255] } else { [b[0], b[1], b[2], 255] }).collect();
     crate::world::Texture { source: crate::world::TextureSource::Pixels { width, height, rgba: std::sync::Arc::new(rgba) }, srgb: true, wrap: true, repeat: [1.0, 1.0], offset: [0.0, 0.0] }
+}
+
+/// Of the fine detail of `want` (each pixel's luminance less the mean of the 5 x 5 pixels around it), the share
+/// `got` has: 1 where all of it is there, 0 where none is. Pictures of `w` pixels a row, RGB.
+fn detail_share(got: &[f32], want: &[f32], w: usize) -> f64 {
+    let h = want.len() / 3 / w;
+    let fine = |p: &[f32]| -> Vec<f64> {
+        let l = |x: usize, y: usize| { let k = (y * w + x) * 3; 0.2126 * p[k] as f64 + 0.7152 * p[k + 1] as f64 + 0.0722 * p[k + 2] as f64 };
+        (2..h - 2).flat_map(|y| (2..w - 2).map(move |x| (x, y))).map(|(x, y)| {
+            let mean = (y - 2..=y + 2).flat_map(|j| (x - 2..=x + 2).map(move |i| (i, j))).map(|(i, j)| l(i, j)).sum::<f64>() / 25.0;
+            l(x, y) - mean
+        }).collect()
+    };
+    let (g, t) = (fine(got), fine(want));
+    g.iter().zip(&t).map(|(a, b)| a * b).sum::<f64>() / t.iter().map(|b| b * b).sum::<f64>()
+}
+
+/// Under a render scale of 1 `builtin` composes the output from guides of its own: the camera's rays for every
+/// output pixel each frame (a surface's colour, its normal and distance, the light that is its own and the sun's),
+/// and the lighting from the traced grid. A wall's texture of cells 2 output pixels wide, a traced pixel each, is
+/// there in the frame after a cut, lit by an emitter (the traced grid's lighting times the output's colour) and by
+/// a sun (the output's own). The upscaler (`builtin-upscaler`) has in that frame what the traced grid has, and the
+/// rest as its history gathers the jittered samples.
+#[test]
+fn builtin_composes_the_output_from_guides_of_its_own() {
+    let json = |v: serde_json::Value| serde_json::from_value::<crate::desc::Material>(v).unwrap();
+    for sun in [false, true] {
+        let Ok(g) = gpu::Gpu::new() else { return };
+        let what = if sun { "lit by a sun" } else { "lit by an emitter" };
+        let mut w = wall_world(2.2, serde_json::json!({ "name": "glow", "color": [0, 0, 0], "opacity": 1, "metalness": 0, "roughness": 1, "emissive": [1, 1, 1], "emissiveIntensity": 40, "doubleSided": true }));
+        w.set_geometry(1, Geometry { positions: vec![-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0], normals: [0.0, 0.0, 1.0].repeat(4), uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0], indices: vec![0, 1, 2, 0, 2, 3], groups: vec![], colors: vec![] }).unwrap();
+        w.set_texture(30, checker(48, 48, 1, [235, 235, 235], [30, 30, 30])).unwrap();
+        w.set_material(1, json(serde_json::json!({ "name": "checks", "color": [1, 1, 1], "map": 30, "opacity": 1, "metalness": 0, "roughness": 1, "emissive": [0, 0, 0], "emissiveIntensity": 0, "doubleSided": true })));
+        if sun {
+            let light = serde_json::from_value(serde_json::json!({ "type": "directional", "color": [1.0, 0.9, 0.8], "castShadow": true, "intensity": 2.0, "angularDiameter": 0.5 })).unwrap();
+            w.set_object(20, "sun".into(), None, Kind::Light(light), true, false).unwrap();
+            w.set_transform(20, Vec3::ZERO, glam::Quat::from_rotation_x(-0.5) * glam::Quat::from_rotation_y(0.4), Vec3::ONE).unwrap();
+        } else {
+            // (Behind the camera.)
+            w.set_geometry(21, Geometry { positions: vec![-0.4, -0.4, 0.0, 0.4, -0.4, 0.0, 0.4, 0.4, 0.0, -0.4, 0.4, 0.0], normals: [0.0, 0.0, 1.0].repeat(4), uvs: vec![0.0; 8], indices: vec![0, 1, 2, 0, 2, 3], groups: vec![], colors: vec![] }).unwrap();
+            w.set_object(21, "lamp".into(), None, Kind::Mesh { geometry: 21, material: 3, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(21, Vec3::new(0.0, 0.0, 3.2), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        }
+        let mut live = LiveCore::new(g, &w, Path::new("."), &crate::default_presets_dir(), 192, 108).unwrap();
+        live.view_mode = 0;
+        live.fixed_dt = Some(1.0 / 60.0);
+        let shot = |live: &mut LiveCore, method: Method, scale: f32, frames: u32| {
+            live.set_scale(scale);
+            live.set_reconstruction(method.clone());
+            forget(live);
+            for _ in 0..frames { live.render(1, |_, _| {}); }
+            assert_eq!(live.reconstruction(), method);
+            live.read_hdr().unwrap()
+        };
+        // (At scale 1 the two grids are one and both methods are the upscaler's passes.)
+        let want = shot(&mut live, Method::Builtin, 1.0, 48);
+        assert!(want.iter().all(|v| v.is_finite()) && want.iter().sum::<f32>() > 0.0, "{what}: a picture");
+        // Read on an M4: composed 1.32 after one frame (one sample a pixel has the cells' whole contrast, which the
+        // picture at scale 1 has less its filter's blur) and 1.18 after eight; upscaled 0.54 and 1.02.
+        for (frames, least) in [(1, 0.9), (8, 0.9)] {
+            let composed = shot(&mut live, Method::Builtin, 0.5, frames);
+            assert_eq!(live.reconstruction_status().upscale, "builtin");
+            let share = detail_share(&composed, &want, 192);
+            assert!(share > least && share < 1.6, "{what}: {share:.3} of the texture's detail after {frames} frames");
+        }
+        let upscaled = shot(&mut live, Method::BuiltinUpscaler, 0.5, 1);
+        assert_eq!(live.reconstruction_status().upscale, "builtin-upscaler");
+        let share = detail_share(&upscaled, &want, 192);
+        assert!(share < 0.75, "{what}: the traced grid alone has {share:.3} of the texture's detail in a first frame");
+    }
 }
 
 /// By world material: the keys of the textures its slots name in the pages (base, normal, roughness, metalness,

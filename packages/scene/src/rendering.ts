@@ -3,7 +3,8 @@
  * src/live/rendering.rs has the whole table):
  *
  * - `quality`: how many rays, as the render resolution (`"auto"`: dynamic resolution).
- * - `reconstruction`: the noise and the missing pixels. ThreeRT's own denoiser and upscaler (`"builtin"`), an upscaler
+ * - `reconstruction`: the noise and the missing pixels. ThreeRT's own denoiser, and the output composed from the
+ *   camera's rays for every output pixel (`"builtin"`) or its temporal upscaler (`"builtin-upscaler"`); an upscaler
  *   that replaces only the upscaling (`"dlss"`, `"metalfx"`, `"fsr"`), or a joint denoiser that replaces both and
  *   reads the noisy signal itself (`"dlss-rr"`, `"metalfx-denoised"`). A list is an order of preference.
  * - `frameGeneration`: frames shown per frame rendered (none is integrated yet: it reports itself unavailable).
@@ -14,7 +15,7 @@
  */
 
 /** One way of reconstructing the frame. `custom:<id>` names a provider the embedding renderer registered. */
-export type ReconstructionMethod = "builtin" | "off" | "fsr" | "metalfx" | "metalfx-denoised" | "dlss" | "dlss-rr" | `custom:${string}`;
+export type ReconstructionMethod = "builtin" | "builtin-upscaler" | "off" | "fsr" | "metalfx" | "metalfx-denoised" | "dlss" | "dlss-rr" | `custom:${string}`;
 export type ReconstructionRequest = "auto" | ReconstructionMethod | readonly ReconstructionMethod[];
 export type QualityRequest = "auto" | "native" | "quality" | "balanced" | "performance" | "ultra-performance" | number;
 export type FrameGenerationRequest = "off" | "auto" | "2x" | "3x" | "4x";

@@ -152,9 +152,12 @@ struct LiveParams {
     lb2: [f32; 4],
     /// Depth of field: CoC radius of infinity (output px; 0 = off), focus distance (m), max radius (px), -.
     dof: [f32; 4],
-    /// This frame's sub-pixel jitter (every camera ray's: x, y in 0 .. 1 of a traced pixel), -, -.
+    /// This frame's sub-pixel jitter (every traced sample's: x, y in 0 .. 1 of a traced pixel); the output grid's
+    /// guides' (z, w in 0 .. 1 of an output pixel: frame.rs `decoupled`).
     jit: [f32; 4],
-    /// Which half of the lasting buffers is this frame's (live.wgsl `this_half`; the other the previous frame's), -.
+    /// Which half of the lasting buffers is this frame's (live.wgsl `this_half`; the other the previous frame's); the
+    /// output is composed from guides of its own (1); the scene has media the camera's rays are marched through
+    /// (1); the previous frame's output was composed so too (1: its thin things' records are there to carry).
     state: [u32; 4],
     /// The light tiles (live.wgsl `light_tiles`): this frame's grid offset x, y, -, tiles a row.
     lt: [u32; 4],
@@ -388,6 +391,9 @@ pub struct LiveCore {
     inst_moved: bool,
     /// The previous frame's traced size (its traced-grid diffuse history; 0 before the first frame).
     prev_isz: (u32, u32),
+    /// The previous frame composed its output from guides of its own (frame.rs `decoupled`): its thin things' records
+    /// are this frame's to carry (live.wgsl `Thin`).
+    prev_decoupled: bool,
     /// The light tiles' lists as the last frame built them (pathtrace.wgsl `Params::ltile`'s y, z, `ltile2`'s size
     /// and `lt_cam`, that frame's camera): what this frame's paths take candidates from. None: no lists (the first
     /// frame, after a reset, a scene whose local lights are summed exactly).
@@ -590,7 +596,7 @@ impl LiveCore {
         let mut core = LiveCore {
             kernel: None,
             more_features: Default::default(),
-            reconstructor, quality: Quality::Native, frame_generation: FrameGeneration::Off, latency: Latency::Auto, rendering_control: None, pending_emitters: vec![], weights_dirty: true, weights: None, slot_used: false, flipped: vec![], top_builds: 0, particle_spawns: Default::default(), grid_sources: Default::default(), g, passes, targets, sc, view, env, presets: presets.to_path_buf(), assets: assets.to_path_buf(), w, h, seq: 0, aspect: w as f32 / h as f32, cam, prev_cam: cam, frame: 0, history_len: 0.0, reset: true, bloom: Default::default(), vignette: 0.0, post: [0.0; 4], blur: (0.0, 0.0), inflight: Default::default(), gpu_ms: 0.0, gpu_frame: 0, gpu_trace_ms: 0.0, edit_ms: 0.0, instanced_ms: 0.0, build_ms: 0.0, edit_split: EditSplit::default(), rebuild_ms: 0.0, fallback: None, fallbacks: 0, bounces: 4, rays: true, direct_pass: std::env::var("THREERT_DIRECT_PASS").map_or(true, |v| v != "0"), view_mode: std::env::var("THREERT_VIEW_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0), fixed_dt: None, triangles, scene_name, time: 0.0, frame_dt: 1.0 / 60.0, last_frame: Instant::now(), post_key: String::new(), render_scale: 1.0, dynamic_res: false, min_scale: MIN_SCALE, display_scale: 1.0, over_budget: (0, 0), born: Instant::now(), governed: Instant::now(), profile, timer, cache, kernel_bg, tl_kernel_bg, emitters_moved: false, emitters_reweigh: false,  pose_spans: vec![], pose_reposed: false, inst_moving: vec![], inst_moved: false, prev_isz: (0, 0), light_tiles: None, lit_changed: 0, spark_lights: false, shown_spp: 1, cpu_skin_ms: 0.0, cpu_upload_ms: 0.0, gpu_blas_ms: 0.0, cpu_wait_ms: 0.0, guard_trips: guard_read.as_ref().map(|_| 0), guard_read };
+            reconstructor, quality: Quality::Native, frame_generation: FrameGeneration::Off, latency: Latency::Auto, rendering_control: None, pending_emitters: vec![], weights_dirty: true, weights: None, slot_used: false, flipped: vec![], top_builds: 0, particle_spawns: Default::default(), grid_sources: Default::default(), g, passes, targets, sc, view, env, presets: presets.to_path_buf(), assets: assets.to_path_buf(), w, h, seq: 0, aspect: w as f32 / h as f32, cam, prev_cam: cam, frame: 0, history_len: 0.0, reset: true, bloom: Default::default(), vignette: 0.0, post: [0.0; 4], blur: (0.0, 0.0), inflight: Default::default(), gpu_ms: 0.0, gpu_frame: 0, gpu_trace_ms: 0.0, edit_ms: 0.0, instanced_ms: 0.0, build_ms: 0.0, edit_split: EditSplit::default(), rebuild_ms: 0.0, fallback: None, fallbacks: 0, bounces: 4, rays: true, direct_pass: std::env::var("THREERT_DIRECT_PASS").map_or(true, |v| v != "0"), view_mode: std::env::var("THREERT_VIEW_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0), fixed_dt: None, triangles, scene_name, time: 0.0, frame_dt: 1.0 / 60.0, last_frame: Instant::now(), post_key: String::new(), render_scale: 1.0, dynamic_res: false, min_scale: MIN_SCALE, display_scale: 1.0, over_budget: (0, 0), born: Instant::now(), governed: Instant::now(), profile, timer, cache, kernel_bg, tl_kernel_bg, emitters_moved: false, emitters_reweigh: false,  pose_spans: vec![], pose_reposed: false, inst_moving: vec![], inst_moved: false, prev_isz: (0, 0), prev_decoupled: false, light_tiles: None, lit_changed: 0, spark_lights: false, shown_spp: 1, cpu_skin_ms: 0.0, cpu_upload_ms: 0.0, gpu_blas_ms: 0.0, cpu_wait_ms: 0.0, guard_trips: guard_read.as_ref().map(|_| 0), guard_read };
         core.spark_lights = core.sc.tables.emitter_tris.iter().any(|e| e.nominal);
         core.apply_post();
         Ok(core)
@@ -833,6 +839,25 @@ impl LiveCore {
             return;
         }
         self.targets.kernel.deferred = Some(gpu::deferred_buffer(&self.g.device, (pixels + pixels / 4).min(self.w as u64 * self.h as u64)));
+        (self.kernel_bg, self.tl_kernel_bg) = kernel_bind_groups(&self.g, &self.targets);
+    }
+
+    /// Room after the traced pixels' direct light for the output grid's guides (`media`: and a medium's record a
+    /// traced pixel), where a frame's output is composed from them (frame.rs `decoupled`). The kernel's buffers are
+    /// made again for it once, as for `ensure_first`.
+    pub(super) fn ensure_guides(&mut self, media: bool) {
+        let direct = if media { 4 } else { 3 };
+        if self.targets.direct >= direct {
+            return;
+        }
+        self.targets.grow_direct(&self.g, &self.passes, direct);
+        // (The merged layout's cache is in the buffer made again, as in `ensure_first`.)
+        if self.g.merged {
+            if let Some(c) = &mut self.cache {
+                c.bufs = self.targets.kernel.cache.clone();
+            }
+            (self.reset, self.prev_isz) = (true, (0, 0));
+        }
         (self.kernel_bg, self.tl_kernel_bg) = kernel_bind_groups(&self.g, &self.targets);
     }
 

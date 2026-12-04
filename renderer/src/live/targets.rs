@@ -106,12 +106,17 @@ pub struct Targets {
     /// The bind group of each pass, in `Passes::pipes`' order.
     pub(super) bgs: Vec<wgpu::BindGroup>,
     size: (u32, u32),
+    /// The direct light's buffer, in outputs of vec4s (`kernel_bytes`).
+    pub(super) direct: u64,
 }
 
 /// What a view of `w` x `h` holds of each of the kernel's buffers that follow its size, bytes (`gpu::VIEW_BUFFERS`).
-fn kernel_bytes(w: u32, h: u32) -> [u64; 5] {
+/// `direct`: the direct light's buffer in outputs of vec4s: 1, the traced pixels' direct light alone; 3 with the
+/// output grid's guides after it (two vec4s an output pixel: pathtrace.wgsl `guide_at`), 4 with a medium's record a
+/// traced pixel after those (`seen_medium_at`).
+fn kernel_bytes(w: u32, h: u32, direct: u64) -> [u64; 5] {
     let n = (w * h) as u64;
-    [n * 32, n * 16, n * 16, layout::light_lists(w, h) as u64 * 16, n * 32]
+    [n * 32, n * 16, n * 16 * direct, layout::light_lists(w, h) as u64 * 16, n * 32]
 }
 
 impl Targets {
@@ -140,7 +145,8 @@ impl Targets {
             accum: g.accum_buffer(w, h),
             bufs,
             out,
-            kernel: gpu::KernelBufs::new(d, g.merged, g.guard_room(), cache, kernel_bytes(w, h)),
+            kernel: gpu::KernelBufs::new(d, g.merged, g.guard_room(), cache, kernel_bytes(w, h, 1)),
+            direct: 1,
             translucent_low: None,
             lut_view: lut_tex.create_view(&Default::default()),
             lut_tex,
@@ -159,6 +165,14 @@ impl Targets {
         self.bgs = self.bind_groups(&g.device, passes);
     }
 
+    /// The kernel's buffers with the direct light's of `direct` outputs of vec4s (`kernel_bytes`: room for the output
+    /// grid's guides, and a medium's records), and the passes' bind groups over them. As `grow_first`.
+    pub(super) fn grow_direct(&mut self, g: &gpu::Gpu, passes: &Passes, direct: u64) {
+        self.direct = direct;
+        self.kernel = self.kernel.with_direct(&g.device, kernel_bytes(self.size.0, self.size.1, direct)[2]);
+        self.bgs = self.bind_groups(&g.device, passes);
+    }
+
     /// For another size: what follows it is made again (the samples, the passes' own buffers and the output, the
     /// kernel's four, the translucent particles'), with the bind groups over them. The radiance cache, which is the
     /// world's, the passes' parameters and the tone-map table stay. (The merged layout keeps the cache in one buffer
@@ -167,7 +181,7 @@ impl Targets {
         let d = &g.device;
         (self.bufs, self.out) = Self::own(d, w, h);
         self.accum = g.accum_buffer(w, h);
-        self.kernel = self.kernel.resized(d, kernel_bytes(w, h));
+        self.kernel = self.kernel.resized(d, kernel_bytes(w, h, self.direct));
         self.translucent_low = None;
         self.size = (w, h);
         self.bgs = self.bind_groups(d, passes);
