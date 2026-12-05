@@ -430,11 +430,12 @@ pub struct LiveCore {
 /// pavement under the headlights 0.71 -> 0.77. 1024 adds nothing more.
 const SAMPLE_CEILING: f32 = 256.0;
 
-/// THREERT_GOVERN_CLOCK=1|0 (default 1 on Android): dynamic resolution also checks by the clock, so a view whose
-/// frames are far slower than 60 a second comes down to its frame rate in seconds (`LiveCore::govern_resolution`).
+/// THREERT_GOVERN_CLOCK=1|0 (default 1): dynamic resolution also checks by the clock whenever frames drop below 40 fps,
+/// so a heavy scene or high-density surface steps down to its target budget within 0.75 s instead of waiting 30-120
+/// slow frames (`LiveCore::govern_resolution`).
 fn govern_by_clock() -> bool {
     static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *F.get_or_init(|| std::env::var("THREERT_GOVERN_CLOCK").map(|v| v == "1").unwrap_or(cfg!(target_os = "android")))
+    *F.get_or_init(|| std::env::var("THREERT_GOVERN_CLOCK").map_or(true, |v| v != "0"))
 }
 
 /// THREERT_FREEZE_TIME=1: animation holds still (shader time 0, the frame script gets dt 0: signs, screens, flicker groups),
@@ -891,6 +892,17 @@ impl LiveCore {
         (self.kernel_bg, self.tl_kernel_bg) = kernel_bind_groups(&self.g, &self.targets);
     }
 
+    /// Ensures the native tier's group-1 scratch buffer (`gpu::KernelBufs::scratch`) holds at least `vecs` vec4s and
+    /// rebinds group 1 when grown; no-op on `PipelineTier::WebCompat`.
+    pub fn ensure_scratch(&mut self, vecs: u64) {
+        let Some(s) = &self.targets.kernel.scratch else { return };
+        if s.size >= vecs * 16 {
+            return;
+        }
+        self.targets.grow_scratch(&self.g, vecs + vecs / 4);
+        (self.kernel_bg, self.tl_kernel_bg) = kernel_bind_groups(&self.g, &self.targets);
+    }
+
     /// The view at another size (its host's window, in pixels): the targets that follow the size are made again
     /// (`Targets::resize`) and bound, the scene with the new samples' buffer; the frames' histories start again. The
     /// scene's data, the radiance cache (the world's), the view's camera, state and render scale stay. A size this
@@ -1198,7 +1210,7 @@ impl LiveCore {
     pub fn meta(&self) -> serde_json::Value {
         let c = &self.cam;
         serde_json::json!({
-            "seq": self.seq, "frame": self.frame, "history": self.history_len, "gpu_ms": self.gpu_ms,
+            "seq": self.seq, "frame": self.frame, "history": self.history_len, "gpu_ms": self.gpu_ms, "tier": self.g.tier.name(),
             "reconstruction": self.reconstruction().name(), "requested_reconstruction": self.requested_reconstruction().name(),
             "reconstruction_fallback": self.reconstructor.status().fallback.map(Skip::name), "rendering": self.rendering_status().json(),
             "scene": self.scene_name, "triangles": self.triangles, "bounces": self.bounces, "mode": self.view_mode, "width": self.w, "height": self.h, "scale": self.render_scale,

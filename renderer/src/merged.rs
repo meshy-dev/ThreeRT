@@ -24,6 +24,8 @@ use crate::heap::Table;
 
 /// WebGPU's default `maxStorageBuffersPerShaderStage`: what the merged layout fits.
 pub const STORAGE_BUFFERS: u32 = 8;
+/// Native hardware-RT tier's per-stage storage-buffer ceiling for native-only live passes (`live/layout.rs`).
+pub const NATIVE_STORAGE_BUFFERS: u32 = 24;
 
 /// The tables the kernel as written binds again as typed arrays over their sections, and their bindings (group 0;
 /// pathtrace.wgsl `materials`, `lights`, `emitters`, `tex_info`, `objects`, `instances`, `media`).
@@ -44,6 +46,9 @@ pub const DEFERRED_BINDING: u32 = 9;
 /// A live frame's camera hits (`gpu::KernelBufs::first`; pathtrace.wgsl `first_hits`) in the layout as written; in
 /// the merged one a section (`heap::Live::First`).
 pub const FIRST_BINDING: u32 = 10;
+/// Native tier's extra group-1 scratch buffer (`gpu::KernelBufs::scratch`; pathtrace.wgsl `scratch`), omitted in the
+/// merged layout and on `PipelineTier::WebCompat`.
+pub const SCRATCH_BINDING: u32 = 11;
 
 #[cfg(test)]
 mod tests {

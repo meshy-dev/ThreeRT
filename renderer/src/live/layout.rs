@@ -173,6 +173,18 @@ pub(super) const DECOUPLED_SKIPS: &[&str] = &["lock_carry", "upscale"];
 /// The light tiles' pass: run only in a scene whose local lights are resampled (more than the kernel sums exactly).
 pub(super) const LIGHT_TILES_PASS: &str = "light_tiles";
 
+/// Passes compiled and dispatched only on `gpu::PipelineTier::Native`: allowed up to `merged::NATIVE_STORAGE_BUFFERS`
+/// storage buffers a stage and omitted on `PipelineTier::WebCompat`.
+pub(super) const NATIVE_ONLY_PASSES: &[&str] = &[];
+
+pub(super) fn is_native_pass(name: &str) -> bool {
+    NATIVE_ONLY_PASSES.contains(&name)
+}
+
+pub(super) fn pass_storage_limit(native_pass: bool) -> u32 {
+    if native_pass { crate::merged::NATIVE_STORAGE_BUFFERS } else { crate::merged::STORAGE_BUFFERS }
+}
+
 impl Grid {
     /// Invocations, for an output of `out`, a traced grid of `traced` and the previous frame's `prev`.
     pub(super) fn size(self, out: (u32, u32), traced: (u32, u32), prev: (u32, u32)) -> (u32, u32) {
@@ -269,11 +281,24 @@ mod tests {
         super::check();
     }
 
-    /// Every pass binds at most the storage buffers a browser gives a stage (WebGPU's default: merged.rs
-    /// `STORAGE_BUFFERS`), so that a page binds them as they are.
+    /// Shared passes bind at most the storage buffers a browser gives a stage (WebGPU's default: merged.rs
+    /// `STORAGE_BUFFERS`); native-only passes (`NATIVE_ONLY_PASSES`) may bind up to `NATIVE_STORAGE_BUFFERS` and are
+    /// omitted on `PipelineTier::WebCompat`.
     #[test]
     fn every_pass_fits_a_browser() {
-        let over: Vec<String> = super::PASSES.iter().map(|p| (p.0, super::storage_count(p.0))).filter(|p| p.1 as u32 > crate::merged::STORAGE_BUFFERS).map(|p| format!("{} {}", p.0, p.1)).collect();
-        assert!(over.is_empty(), "passes over a browser's storage buffers: {over:?}");
+        let over: Vec<String> = super::PASSES
+            .iter()
+            .map(|p| (p.0, super::storage_count(p.0), super::pass_storage_limit(super::is_native_pass(p.0))))
+            .filter(|p| p.1 as u32 > p.2)
+            .map(|p| format!("{} {} > {}", p.0, p.1, p.2))
+            .collect();
+        assert!(over.is_empty(), "passes over their tier's storage-buffer limit: {over:?}");
+    }
+
+    #[test]
+    fn native_pass_budget_is_decoupled_from_browser_limit() {
+        assert_eq!(super::pass_storage_limit(false), crate::merged::STORAGE_BUFFERS);
+        assert_eq!(super::pass_storage_limit(true), crate::merged::NATIVE_STORAGE_BUFFERS);
+        assert!(crate::merged::NATIVE_STORAGE_BUFFERS >= 16);
     }
 }

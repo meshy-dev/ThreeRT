@@ -34,11 +34,46 @@ pub struct PagesEdit {
 #[cfg(dlss)]
 pub(crate) type DlssSdk = std::sync::Arc<std::sync::Mutex<dlss_wgpu::DlssSdk>>;
 
+/// Execution tier selected from the adapter's capabilities (`Gpu::tier`; `GpuOptions::tier` / `THREERT_TIER`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipelineTier {
+    /// Hardware ray queries with native per-stage storage-buffer headroom (>= 16): binds `KernelBufs::scratch` and
+    /// compiles native-only live passes (`live/layout.rs`).
+    Native,
+    /// Browser-compatible baseline (WebGPU's 8 storage buffers a stage, software BVH, `wasm32`, `THREERT_MERGED=1`, or
+    /// `THREERT_TIER=web`).
+    WebCompat,
+}
+
+impl PipelineTier {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::WebCompat => "web-compat",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "native" => Some(Self::Native),
+            "web" | "web-compat" | "compat" => Some(Self::WebCompat),
+            "auto" | "" => None,
+            _ => None,
+        }
+    }
+}
+
 pub struct Gpu {
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
     /// GPU timestamp queries are available (used for adaptive samples per frame in the viewer).
     pub timestamps: bool,
+    /// Runtime pipeline tier (`Native` vs `WebCompat`).
+    pub tier: PipelineTier,
+    /// Subgroup intrinsics enabled on this device (`wgpu::Features::SUBGROUP`).
+    pub subgroups: bool,
+    /// Per-stage storage-buffer limit granted to this device.
+    pub max_stage_storage_buffers: u32,
     #[cfg(dlss)]
     pub(crate) dlss_sdk: Option<DlssSdk>,
     /// NGX reported DLSS Ray Reconstruction on this device (with `dlss_sdk`).
@@ -302,6 +337,7 @@ const ACC_BINDING: u32 = 19;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LayoutShape {
     pub hwrt: bool,
+    pub native_tier: bool,
     pub merged: bool,
     /// No views of the tables' sections (`Gpu::whole_tables`).
     pub whole_tables: bool,
@@ -324,8 +360,8 @@ const ACCELERATION_STRUCTURE: wgpu::BindingType = wgpu::BindingType::Acceleratio
 /// (what the kernel writes), group 2 (the translucency pass's; hardware traversal). A test holds them to what every
 /// variant of the kernel's source declares (`the_kernels_layouts_are_its_declarations`).
 pub(crate) fn kernel_layout_entries(shape: LayoutShape) -> [Vec<wgpu::BindGroupLayoutEntry>; 3] {
-    use crate::merged::{DEFERRED_BINDING, FIRST_BINDING, GUARD_BINDING, LISTS_BINDING, LIVE_BINDING, TABLE_VIEWS};
-    let LayoutShape { hwrt, merged, whole_tables, guard } = shape;
+    use crate::merged::{DEFERRED_BINDING, FIRST_BINDING, GUARD_BINDING, LISTS_BINDING, LIVE_BINDING, SCRATCH_BINDING, TABLE_VIEWS};
+    let LayoutShape { hwrt, native_tier, merged, whole_tables, guard } = shape;
     let (read, write) = (storage_buffer(true), storage_buffer(false));
     // Group 0: the parameters; the vertices; the tables' heap, the words' heap; the previous frame's vertices of
     // those that move; the texture pages and their sampler, the environment, the density grids' atlas
@@ -366,6 +402,9 @@ pub(crate) fn kernel_layout_entries(shape: LayoutShape) -> [Vec<wgpu::BindGroupL
         live.push(layout_entry(LISTS_BINDING, read));
         live.push(layout_entry(DEFERRED_BINDING, write));
         live.push(layout_entry(FIRST_BINDING, write));
+        if native_tier {
+            live.push(layout_entry(SCRATCH_BINDING, write));
+        }
         if guard {
             live.push(layout_entry(GUARD_BINDING, write));
         }
@@ -1064,6 +1103,7 @@ pub fn kernel_template() -> String {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KernelVariant {
     pub hwrt: bool,
+    pub native_tier: bool,
     pub switches: KernelSwitches,
     /// The scene's features: `F_SOURCE`'s are flags.
     pub features: u32,
@@ -1083,10 +1123,11 @@ impl KernelVariant {
     }
 
     /// The flags of the kernel's conditional translation (pathtrace.wgsl's head).
-    pub fn flags(&self) -> [(&'static str, bool); 11] {
+    pub fn flags(&self) -> [(&'static str, bool); 12] {
         let (k, f) = (&self.switches, |bit: u32| self.features & bit != 0);
         [
             ("hwrt", self.hwrt),
+            ("native_tier", self.native_tier),
             ("strict", k.strict),
             ("cutout_lite", k.cutout_lite >= 1),
             ("cutout_lite2", k.cutout_lite >= 2),
@@ -1328,11 +1369,13 @@ pub struct GpuOptions {
     /// The live renderer's approximations (`A_*`). None: all of them (`A_LIVE`). 0: a live view whose kernel is the
     /// offline one's estimator, slower, for holding its picture to the offline render's.
     pub approx: Option<u32>,
+    /// Pipeline tier override (`THREERT_TIER=native|web|auto`). None: selected automatically from adapter capabilities.
+    pub tier: Option<PipelineTier>,
 }
 
 impl GpuOptions {
-    /// THREERT_TABLE_VIEWS=1|0, THREERT_PIPELINE_CACHE=<directory>, THREERT_APPROX=<bits of `A_*`>, and the
-    /// kernel's switches (`KernelSwitches::from_env`).
+    /// THREERT_TABLE_VIEWS=1|0, THREERT_PIPELINE_CACHE=<directory>, THREERT_APPROX=<bits of `A_*`>,
+    /// THREERT_TIER=native|web|auto, and the kernel's switches (`KernelSwitches::from_env`).
     pub fn from_env() -> GpuOptions {
         Self::from_vars(&|name| std::env::var(name).ok(), cfg!(target_os = "android"))
     }
@@ -1344,6 +1387,7 @@ impl GpuOptions {
             pipeline_cache: var("THREERT_PIPELINE_CACHE").filter(|d| !d.is_empty()).map(std::path::PathBuf::from),
             kernel: KernelSwitches::from_vars(var, android),
             approx: var("THREERT_APPROX").and_then(|v| v.trim().parse().ok()),
+            tier: var("THREERT_TIER").and_then(|v| PipelineTier::parse(&v)),
         }
     }
 
@@ -1616,24 +1660,29 @@ pub struct KernelBufs {
     /// The loop guard's count (`guard_loops`: its first word, the invocations a loop of which was stopped): with
     /// the guard, and always in the merged layout.
     pub guard: Option<Buf>,
+    /// Native tier's extra group-1 scratch buffer (`merged::SCRATCH_BINDING`; pathtrace.wgsl `scratch`), grown on
+    /// demand (`with_scratch`) and unbound on `PipelineTier::WebCompat`.
+    pub scratch: Option<Buf>,
     /// The merged layout: the one buffer.
     pub merged: Option<Heap<Live>>,
 }
 
 impl KernelBufs {
     /// Each in a buffer of its own: a view's five of these bytes (`VIEW_BUFFERS`), made (and `deferred` of one
-    /// record: its view makes it for what it traces), with this radiance cache and loop guard's count.
-    fn separate(d: &wgpu::Device, cache: CacheBuffers, guard: Option<Buf>, view: [u64; 5]) -> KernelBufs {
+    /// record: its view makes it for what it traces), with this radiance cache, loop guard's count, and native
+    /// scratch buffer.
+    fn separate(d: &wgpu::Device, cache: CacheBuffers, guard: Option<Buf>, scratch: Option<Buf>, view: [u64; 5]) -> KernelBufs {
         let sb = |k: usize| Buf::whole(d.create_buffer(&wgpu::BufferDescriptor { label: Some(VIEW_BUFFERS[k]), size: view[k], usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }));
-        KernelBufs { cache, refl: sb(0), motion: sb(1), direct: sb(2), lists: sb(3), first: sb(4), deferred: Some(deferred_buffer(d, 1)), guard, merged: None }
+        KernelBufs { cache, refl: sb(0), motion: sb(1), direct: sb(2), lists: sb(3), first: sb(4), deferred: Some(deferred_buffer(d, 1)), guard, scratch, merged: None }
     }
 
     /// These for a view of another size: the five that follow the size made again, the radiance cache and the loop
-    /// guard's count kept. The merged layout's are one buffer: all of it made again, the cache (as long) empty.
+    /// guard's count kept (and a fresh 1-vec4 native scratch buffer until a pass grows it). The merged layout's are
+    /// one buffer: all of it made again, the cache (as long) empty.
     pub fn resized(&self, d: &wgpu::Device, view: [u64; 5]) -> KernelBufs {
         match self.merged {
-            Some(_) => KernelBufs::new(d, true, true, self.cache.val.size / 32, view),
-            None => KernelBufs::separate(d, self.cache.clone(), self.guard.clone(), view),
+            Some(_) => KernelBufs::new(d, true, true, false, self.cache.val.size / 32, view),
+            None => KernelBufs::separate(d, self.cache.clone(), self.guard.clone(), self.scratch.as_ref().map(|_| scratch_buffer(d, 1)), view),
         }
     }
 
@@ -1642,7 +1691,7 @@ impl KernelBufs {
     pub fn with_first(&self, d: &wgpu::Device, bytes: u64) -> KernelBufs {
         let view = [self.refl.size, self.motion.size, self.direct.size, self.lists.size, bytes];
         match self.merged {
-            Some(_) => KernelBufs::new(d, true, true, self.cache.val.size / 32, view),
+            Some(_) => KernelBufs::new(d, true, true, false, self.cache.val.size / 32, view),
             None => KernelBufs {
                 cache: self.cache.clone(),
                 refl: self.refl.clone(),
@@ -1652,6 +1701,7 @@ impl KernelBufs {
                 first: Buf::whole(d.create_buffer(&wgpu::BufferDescriptor { label: Some(VIEW_BUFFERS[4]), size: bytes, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false })),
                 deferred: self.deferred.clone(),
                 guard: self.guard.clone(),
+                scratch: self.scratch.clone(),
                 merged: None,
             },
         }
@@ -1662,7 +1712,7 @@ impl KernelBufs {
     pub fn with_direct(&self, d: &wgpu::Device, bytes: u64) -> KernelBufs {
         let view = [self.refl.size, self.motion.size, bytes, self.lists.size, self.first.size];
         match self.merged {
-            Some(_) => KernelBufs::new(d, true, true, self.cache.val.size / 32, view),
+            Some(_) => KernelBufs::new(d, true, true, false, self.cache.val.size / 32, view),
             None => KernelBufs {
                 cache: self.cache.clone(),
                 refl: self.refl.clone(),
@@ -1672,24 +1722,46 @@ impl KernelBufs {
                 first: self.first.clone(),
                 deferred: self.deferred.clone(),
                 guard: self.guard.clone(),
+                scratch: self.scratch.clone(),
                 merged: None,
             },
         }
     }
 
+    /// These with the native tier's scratch buffer of `vecs` vec4s (no-op when `scratch` is unbound).
+    pub fn with_scratch(&self, d: &wgpu::Device, vecs: u64) -> KernelBufs {
+        if self.merged.is_some() || self.scratch.is_none() {
+            return KernelBufs::new(d, self.merged.is_some(), self.guard.is_some(), false, self.cache.val.size / 32, [self.refl.size, self.motion.size, self.direct.size, self.lists.size, self.first.size]);
+        }
+        KernelBufs {
+            cache: self.cache.clone(),
+            refl: self.refl.clone(),
+            motion: self.motion.clone(),
+            direct: self.direct.clone(),
+            lists: self.lists.clone(),
+            first: self.first.clone(),
+            deferred: self.deferred.clone(),
+            guard: self.guard.clone(),
+            scratch: Some(scratch_buffer(d, vecs)),
+            merged: None,
+        }
+    }
+
     /// For a cache of `entries` and a view's five of these bytes (`VIEW_BUFFERS`).
     /// `guard`: the layout as written has the guard's count (`Gpu::guard_room`).
-    pub fn new(d: &wgpu::Device, merged: bool, guard: bool, entries: u64, view: [u64; 5]) -> KernelBufs {
+    /// `native_tier`: binds `scratch` (`merged::SCRATCH_BINDING`).
+    pub fn new(d: &wgpu::Device, merged: bool, guard: bool, native_tier: bool, entries: u64, view: [u64; 5]) -> KernelBufs {
         if !merged {
             let guard = guard.then(|| Buf::whole(d.create_buffer(&wgpu::BufferDescriptor { label: Some("loop guard"), size: crate::merged::GUARD_WORDS as u64 * 4, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false })));
-            return KernelBufs::separate(d, CacheBuffers::new(d, entries), guard, view);
+            let scratch = native_tier.then(|| scratch_buffer(d, 1));
+            return KernelBufs::separate(d, CacheBuffers::new(d, entries), guard, scratch, view);
         }
         // (The cache's keys and sums are as long as the kernel's struct says, whatever `entries`: `live_sizes`. A
         // section's range is the bytes asked for: a pass that binds it sees an array of that length.)
         let bytes = live_sizes(entries, view);
         let heap = Heap::<Live>::new(d, &bytes);
         let b = |s: Live| Buf { buffer: heap.buffer.clone(), offset: heap.at(s), size: bytes[s.index()] };
-        KernelBufs { cache: CacheBuffers { keys: b(Live::CacheKeys), acc: b(Live::CacheAcc), val: b(Live::CacheVal) }, refl: b(Live::Refl), motion: b(Live::Motion), direct: b(Live::Direct), lists: b(Live::Lists), first: b(Live::First), deferred: None, guard: Some(b(Live::Guard)), merged: Some(heap) }
+        KernelBufs { cache: CacheBuffers { keys: b(Live::CacheKeys), acc: b(Live::CacheAcc), val: b(Live::CacheVal) }, refl: b(Live::Refl), motion: b(Live::Motion), direct: b(Live::Direct), lists: b(Live::Lists), first: b(Live::First), deferred: None, guard: Some(b(Live::Guard)), scratch: None, merged: Some(heap) }
     }
 
     /// Where the kernel finds the vec4 sections in the merged layout (`Params::live_first`, `live_len`): written with
@@ -1705,6 +1777,11 @@ impl KernelBufs {
 /// `finish`'s buffer for `records` pixels: their count (16 bytes, cleared before each sample), then the records.
 pub fn deferred_buffer(d: &wgpu::Device, records: u64) -> Buf {
     Buf::whole(d.create_buffer(&wgpu::BufferDescriptor { label: Some("deferred"), size: 16 + records.max(1) * DEFERRED_BYTES, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }))
+}
+
+/// Native tier's scratch buffer (`merged::SCRATCH_BINDING`) for `vecs` vec4s.
+pub fn scratch_buffer(d: &wgpu::Device, vecs: u64) -> Buf {
+    Buf::whole(d.create_buffer(&wgpu::BufferDescriptor { label: Some("scratch"), size: vecs.max(1) * 16, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }))
 }
 
 /// The kernel's buffers that follow a view's size, in the order their bytes are given: the specular-lobe rays, the
@@ -1733,6 +1810,7 @@ pub fn live_bind_group(d: &wgpu::Device, layout: &wgpu::BindGroupLayout, b: &Ker
             if !translucent {
                 entries.extend([e(5, &b.refl), e(6, &b.motion), e(7, &b.direct)]);
                 entries.extend(b.deferred.as_ref().map(|r| e(crate::merged::DEFERRED_BINDING, r)));
+                entries.extend(b.scratch.as_ref().map(|s| e(crate::merged::SCRATCH_BINDING, s)));
             }
             entries.extend(b.guard.as_ref().map(|g| e(crate::merged::GUARD_BINDING, g)));
             d.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("live"), layout, entries: &entries })
@@ -2185,8 +2263,10 @@ impl Gpu {
         // The merged binding layout (merged.rs): a browser's, where a stage has eight storage buffers; natively with
         // THREERT_MERGED=1, on software traversal (what a browser has) and the device held to the same eight (a
         // layout with more does not validate).
+        let force_web = options.tier == Some(PipelineTier::WebCompat);
         let merged = cfg!(target_arch = "wasm32") || std::env::var("THREERT_MERGED").is_ok_and(|v| v == "1");
         limits.max_storage_buffers_per_shader_stage = if merged { crate::merged::STORAGE_BUFFERS } else { al.max_storage_buffers_per_shader_stage.min(31) };
+        let max_stage_storage_buffers = limits.max_storage_buffers_per_shader_stage;
         // Storage + uniform buffers and acceleration structures together (the translucency pass binds 24 storage
         // buffers, 25 with the loop guard's, 2 uniform ones and 2 structures; Metal allows 29).
         limits.max_buffers_and_acceleration_structures_per_shader_stage = al.max_buffers_and_acceleration_structures_per_shader_stage.min(31);
@@ -2195,10 +2275,23 @@ impl Gpu {
         limits.max_blas_primitive_count = al.max_blas_primitive_count;
         limits.max_tlas_instance_count = al.max_tlas_instance_count;
         let hwrt = !merged && adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) && std::env::var("THREERT_HWRT").map(|v| v != "0").unwrap_or(true);
+        let tier = if !force_web && hwrt && !merged && max_stage_storage_buffers >= 16 {
+            PipelineTier::Native
+        } else {
+            PipelineTier::WebCompat
+        };
+        let native_tier = tier == PipelineTier::Native;
         let timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        let subgroups = !merged && adapter.features().contains(wgpu::Features::SUBGROUP);
         let mut features = if hwrt { wgpu::Features::EXPERIMENTAL_RAY_QUERY } else { wgpu::Features::empty() };
         if timestamps {
             features |= wgpu::Features::TIMESTAMP_QUERY;
+        }
+        if subgroups {
+            features |= wgpu::Features::SUBGROUP;
+        }
+        if !merged && adapter.features().contains(wgpu::Features::FLOAT32_FILTERABLE) {
+            features |= wgpu::Features::FLOAT32_FILTERABLE;
         }
         // Compiled pipelines kept between runs, where a host gave a directory and the backend has a cache.
         let cache_feature = options.pipeline_cache.as_ref().and_then(|_| crate::pipeline_cache::PipelineCache::feature(&adapter, &adapter_info));
@@ -2243,10 +2336,10 @@ impl Gpu {
         let src = kernel_template();
         // Bounds checks are not needed: all indices come from our own BVH / scene builder.
         let module = unsafe {
-            let wgsl = kernel_wgsl(&src, &KernelVariant { merged, whole_tables, guard: loop_guard_of(false), ..KernelVariant::new(hwrt, switches, 0) });
+            let wgsl = kernel_wgsl(&src, &KernelVariant { native_tier, merged, whole_tables, guard: loop_guard_of(false), ..KernelVariant::new(hwrt, switches, 0) });
             device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor { label: Some("pathtrace"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) }, kernel_checks())
         };
-        let [entries, live_entries, tl_entries] = kernel_layout_entries(LayoutShape { hwrt, merged, whole_tables, guard: guard_room(hwrt) });
+        let [entries, live_entries, tl_entries] = kernel_layout_entries(LayoutShape { hwrt, native_tier, merged, whole_tables, guard: guard_room(hwrt) });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries });
         let live_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("live"), entries: &live_entries });
         let no_grid_view = grid_texture(&device, "no grid", [1, 1, 1], false).create_view(&Default::default());
@@ -2262,7 +2355,7 @@ impl Gpu {
                 layout_entry(6, storage_buffer(true)),
             ],
         });
-        let no_live_bufs = KernelBufs::new(&device, merged, guard_room(hwrt), 1, [64; 5]);
+        let no_live_bufs = KernelBufs::new(&device, merged, guard_room(hwrt), native_tier, 1, [64; 5]);
         let no_live = live_bind_group(&device, &live_layout, &no_live_bufs, false);
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout), Some(&live_layout)], immediate_size: 0 });
         let (tl_layout, tl_pipeline_layout, tl_live_layout, no_live_tl) = if hwrt {
@@ -2281,8 +2374,13 @@ impl Gpu {
             dlss_sdk,
             #[cfg(dlss)]
             dlss_rr,
-            instance, adapter, timestamps, device, queue, adapter_info, whole_tables, switches, approx, approx_default: approx, pipeline_cache, source: std::sync::Arc::new(src), module, merged, modules: Default::default(), pipeline_layout: pl, pipelines: Default::default(), warming: Default::default(), layout, live_layout, no_live, no_live_bufs, no_grid_view, grid_layout, fill: Default::default(), weigh: Default::default(), hwrt, pages: Default::default(), streams: Default::default(), tl_layout, tl_pipeline_layout, tl_live_layout, no_live_tl, tl_pipelines: Default::default(), kernel_passes: Default::default(), proc_cache: Default::default(), proc_blases: Default::default(),
+            instance, adapter, timestamps, tier, subgroups, max_stage_storage_buffers, device, queue, adapter_info, whole_tables, switches, approx, approx_default: approx, pipeline_cache, source: std::sync::Arc::new(src), module, merged, modules: Default::default(), pipeline_layout: pl, pipelines: Default::default(), warming: Default::default(), layout, live_layout, no_live, no_live_bufs, no_grid_view, grid_layout, fill: Default::default(), weigh: Default::default(), hwrt, pages: Default::default(), streams: Default::default(), tl_layout, tl_pipeline_layout, tl_live_layout, no_live_tl, tl_pipelines: Default::default(), kernel_passes: Default::default(), proc_cache: Default::default(), proc_blases: Default::default(),
         })
+    }
+
+    /// Whether this device runs on `PipelineTier::Native` (unconstrained by the browser 8-storage-buffer baseline).
+    pub fn is_native_tier(&self) -> bool {
+        self.tier == PipelineTier::Native
     }
 
     /// Whether this device successfully initialized NGX with DLSS Super Resolution support.
@@ -2358,7 +2456,7 @@ impl Gpu {
             device: self.device.clone(),
             source: self.source.clone(),
             module: self.module.clone(),
-            variant: KernelVariant { merged: self.merged, whole_tables: self.whole_tables, ..KernelVariant::new(self.hwrt, self.switches, 0) },
+            variant: KernelVariant { native_tier: self.is_native_tier(), merged: self.merged, whole_tables: self.whole_tables, ..KernelVariant::new(self.hwrt, self.switches, 0) },
             layout: self.pipeline_layout.clone(),
             tl_layout: self.tl_pipeline_layout.clone(),
             modules: self.modules.clone(),
@@ -4522,27 +4620,29 @@ mod tests {
         };
         let mut checked = 0;
         for (hwrt, merged, whole_tables) in [(true, false, false), (true, false, true), (false, false, false), (false, false, true), (false, true, false)] {
-            for room in [false, true] {
-                let mut layout: Vec<Entry> = kernel_layout_entries(LayoutShape { hwrt, merged, whole_tables, guard: room }).iter().enumerate().flat_map(|(g, es)| es.iter().map(move |e| (g as u32, e.binding, e.ty))).collect();
-                layout.sort_by_key(|e| (e.0, e.1));
-                for guard in [None, Some(1 << 16)] {
-                    // (As written, a kernel with the guard needs the room.)
-                    if guard.is_some() && !room && !merged {
-                        continue;
-                    }
-                    for features in if hwrt { vec![0] } else { vec![0, F_UNITS] } {
-                        let mut want = layout.clone();
-                        if guard.is_none() && !merged {
-                            want.retain(|e| (e.0, e.1) != (1, crate::merged::GUARD_BINDING));
+            for native_tier in if hwrt && !merged { vec![false, true] } else { vec![false] } {
+                for room in [false, true] {
+                    let mut layout: Vec<Entry> = kernel_layout_entries(LayoutShape { hwrt, native_tier, merged, whole_tables, guard: room }).iter().enumerate().flat_map(|(g, es)| es.iter().map(move |e| (g as u32, e.binding, e.ty))).collect();
+                    layout.sort_by_key(|e| (e.0, e.1));
+                    for guard in [None, Some(1 << 16)] {
+                        // (As written, a kernel with the guard needs the room.)
+                        if guard.is_some() && !room && !merged {
+                            continue;
                         }
-                        let v = KernelVariant { merged, whole_tables, guard, ..KernelVariant::new(hwrt, KernelSwitches::default(), features) };
-                        assert_eq!(declared(&v), want, "{v:?} in a layout {} room for the guard", if room { "with" } else { "without" });
-                        checked += 1;
+                        for features in if hwrt { vec![0] } else { vec![0, F_UNITS] } {
+                            let mut want = layout.clone();
+                            if guard.is_none() && !merged {
+                                want.retain(|e| (e.0, e.1) != (1, crate::merged::GUARD_BINDING));
+                            }
+                            let v = KernelVariant { native_tier, merged, whole_tables, guard, ..KernelVariant::new(hwrt, KernelSwitches::default(), features) };
+                            assert_eq!(declared(&v), want, "{v:?} in a layout {} room for the guard", if room { "with" } else { "without" });
+                            checked += 1;
+                        }
                     }
                 }
             }
         }
-        assert_eq!(checked, 2 * 3 + 2 * 6 + 8);
+        assert_eq!(checked, 4 * 3 + 2 * 6 + 8);
     }
 
     /// The native default has no loop guard, and the live passes are their file. Every variant the kernel's flags
@@ -4580,6 +4680,9 @@ mod tests {
                 let all_features = KernelVariant::new(hwrt, k, if hwrt { F_SOURCE & !F_UNITS } else { F_SOURCE });
                 naga_valid(&kernel_wgsl(&template, &KernelVariant { whole_tables: true, ..all_features }));
                 naga_valid(&kernel_wgsl(&template, &KernelVariant { guard: Some(1 << 16), ..all_features }));
+                if hwrt {
+                    naga_valid(&kernel_wgsl(&template, &KernelVariant { native_tier: true, ..all_features }));
+                }
             }
         }
     }
@@ -4664,6 +4767,10 @@ mod tests {
         assert_eq!(on.kernel, KernelSwitches { strict: false, cutout_lite: 2, last_direct: false, last_sun: false, light_pick: true });
         assert_eq!(on.pipeline_cache.as_deref(), Some(std::path::Path::new("/data/cache/pipelines")));
         assert_eq!(GpuOptions::from_vars(&vars(&[("THREERT_PIPELINE_CACHE", "")]), true).pipeline_cache, None);
+        assert_eq!(GpuOptions::from_vars(&vars(&[("THREERT_TIER", "native")]), false).tier, Some(PipelineTier::Native));
+        assert_eq!(GpuOptions::from_vars(&vars(&[("THREERT_TIER", "web")]), false).tier, Some(PipelineTier::WebCompat));
+        assert_eq!(GpuOptions::from_vars(&vars(&[("THREERT_TIER", "web-compat")]), false).tier, Some(PipelineTier::WebCompat));
+        assert_eq!(GpuOptions::from_vars(&vars(&[("THREERT_TIER", "auto")]), false).tier, None);
         // The light tiles: everywhere but Android unless asked.
         assert_eq!([light_tiles_of(None, false), light_tiles_of(None, true), light_tiles_of(Some("1"), true), light_tiles_of(Some("0"), false)], [true, false, true, false]);
         // (And the environment map's light sampling, which is the scene's preparation's: lib.rs `env_nee_on`.)

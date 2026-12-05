@@ -15,6 +15,7 @@
 //   units                 software traversal's second level (gpu.rs `F_UNITS`); a scene's other features are bits
 //                         of `FEAT`, a pipeline-overridable constant
 //   merged                the merged binding layout (merged.rs: at most eight storage buffers a stage, a browser's)
+//   native_tier           hardware traversal with native per-stage storage headroom (gpu.rs `PipelineTier::Native`)
 //   whole_tables          the seven typed tables read from the tables' buffer whole, as `merged` reads them, and
 //                         no views of their sections (gpu.rs `GpuOptions::table_views`: Android's drivers)
 //   guard                 the loop guard (gpu.rs `loop_guard_of`, `guard_loops`)
@@ -3327,6 +3328,9 @@ fn sphere_hit(x: vec3<f32>, l: vec3<f32>, hit: Hit) -> vec3<f32> {
     // (The cache's values are `vecs`' first section: from vec4 0.)
     fn cache_val_load(i: u32) -> vec4<f32> { return ML.vecs[i]; }
     fn cache_val_store(i: u32, v: vec4<f32>) { ML.vecs[i] = v; }
+    fn scratch_len() -> u32 { return 0u; }
+    fn scratch_load(_i: u32) -> vec4<f32> { return vec4<f32>(0.0); }
+    fn scratch_store(_i: u32, _v: vec4<f32>) {}
     @if(guard) fn loop_guard_stopped() { atomicAdd(&ML.loop_guard_trips[0], 1u); }
 } @else {
     @group(1) @binding(1) var<storage, read_write> cache_keys: array<atomic<u32>>;
@@ -3366,6 +3370,16 @@ fn sphere_hit(x: vec3<f32>, l: vec3<f32>, hit: Hit) -> vec3<f32> {
     fn first_len() -> u32 { return arrayLength(&first_hits); }
     fn first_vec_load(i: u32) -> vec4<f32> { return first_hits[i]; }
     fn first_vec_store(i: u32, v: vec4<f32>) { first_hits[i] = v; }
+    @if(native_tier) {
+        @group(1) @binding(11) var<storage, read_write> scratch: array<vec4<f32>>;
+        fn scratch_len() -> u32 { return arrayLength(&scratch); }
+        fn scratch_load(i: u32) -> vec4<f32> { return scratch[i]; }
+        fn scratch_store(i: u32, v: vec4<f32>) { scratch[i] = v; }
+    } @else {
+        fn scratch_len() -> u32 { return 0u; }
+        fn scratch_load(_i: u32) -> vec4<f32> { return vec4<f32>(0.0); }
+        fn scratch_store(_i: u32, _v: vec4<f32>) {}
+    }
 }
 
 // A camera hit as the first-hit pass leaves it: (t, u, v, triangle low) (triangle high, instance low, instance high,

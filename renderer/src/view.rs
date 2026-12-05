@@ -2,11 +2,12 @@
 //! denoise + UE post) presented straight to a vsync'd swapchain at 60 fps. No encoding, no network.
 //!
 //!   threert-render play <game bundle.js> [--assets <dir>] [--room id] [--width 1280 --height 720 --fps 60]
-//!                       [--launch '{..}'] [--store <dir>] [--pick <dir|file>[,...]]
+//!                       [--retina] [--launch '{..}'] [--store <dir>] [--pick <dir|file>[,...]]
 //!
 //! The game runs in this process (script.rs): its code builds the scene, key bindings and clicks run its handlers, its
-//! frame script animates. `view` is the same window. The view is the window's pixels: resizing the window, or moving
-//! it to a display of another density, resizes the view (`fit`).
+//! frame script animates. `view` is the same window. By default the view renders at the window's logical point size and
+//! blits onto the swapchain (`--retina` / `THREERT_RETINA=1` renders at physical swapchain pixels); resizing the
+//! window, or moving it to a display of another density, resizes the view (`fit`).
 //!
 //! A game that reads input (`pointer` in its definition; docs/RUNTIME.md "Input") has the keys, the pointer and the
 //! camera to itself: the window sends it an `input` message every frame and keeps none of the controls below but
@@ -69,6 +70,8 @@ pub struct ViewArgs {
     pub store: PathBuf,
     /// `--pick a,b`: what the player picks, in order, for the game's `files.pick` requests (none: `"unsupported"`).
     pub pick: Vec<PathBuf>,
+    /// `--retina` (`THREERT_RETINA=1`): render `LiveCore` at physical HiDPI swapchain pixels instead of logical points.
+    pub retina: bool,
 }
 
 /// Editor-style orbit camera around a target point.
@@ -96,6 +99,8 @@ impl Orbit {
 
 struct State {
     window: Arc<Window>,
+    retina: bool,
+    display_scale: f32,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     core: LiveCore,
@@ -224,9 +229,9 @@ impl App {
             color_space: Default::default(),
         };
         surface.configure(&g.device, &config);
-        // The view is the window's physical pixels (`--width` / `--height` are its first size in points): the temporal
-        // upscaler resolves to the display, and nothing is stretched after it.
-        let (vw, vh) = (config.width, config.height);
+        // By default `LiveCore` renders at the requested logical point size (`--width` x `--height`) and blits onto
+        // the physical swapchain; `--retina` (`THREERT_RETINA=1`) opts into physical-pixel rendering.
+        let (vw, vh, dscale) = view_size(size, window.scale_factor(), a.retina);
         let (mut game, mut core) = GameSession::start(&a.bundle, &a.room, &a.assets, g, &a.presets, vw, vh)?;
         // The host channel: how the game was opened, once after setup.
         if let Err(e) = game.host_messages(&mut core, &[launch_message_with_caps(a.launch.as_ref(), &self.services.caps())]) {
@@ -239,7 +244,7 @@ impl App {
         core.bounces = a.bounces;
         core.set_scale(a.scale.unwrap_or(0.0));
         core.set_rendering(a.rendering.clone());
-        core.set_display_scale(window.scale_factor() as f32);
+        core.set_display_scale(dscale);
         let d = &core.g.device;
         let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("blit"), source: wgpu::ShaderSource::Wgsl(BLIT.into()) });
         let buffer = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None }, count: None };
@@ -261,10 +266,12 @@ impl App {
         let blit_bg = blit_bind_group(d, &layout, &core.targets.out, &blit_size);
         let cam = core.scene_camera();
         let home = Orbit::from_camera(&cam);
-        eprintln!("view: {}x{} ({}x{} points) on {} ({}), {:?}", vw, vh, a.width, a.height, core.g.adapter_info.name, if core.g.hwrt { "HW RT" } else { "BVH" }, format);
-        emit(serde_json::json!({ "type": "ready", "adapter": core.g.adapter_info.name, "hwrt": core.g.hwrt }));
+        eprintln!("view: {}x{} (surface {}x{}, tier={}) on {} ({}), {:?}", vw, vh, config.width, config.height, core.g.tier.name(), core.g.adapter_info.name, if core.g.hwrt { "HW RT" } else { "BVH" }, format);
+        emit(serde_json::json!({ "type": "ready", "adapter": core.g.adapter_info.name, "hwrt": core.g.hwrt, "tier": core.g.tier.name() }));
         self.state = Some(State {
             window,
+            retina: a.retina,
+            display_scale: dscale,
             surface,
             config,
             core,
@@ -474,7 +481,13 @@ impl ApplicationHandler for App {
                 }
             }
             // A display of another density (the window's pixels follow: `fit`).
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => s.core.set_display_scale(scale_factor as f32),
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if s.retina {
+                    let dscale = (scale_factor as f32).max(1.0);
+                    s.display_scale = dscale;
+                    s.core.set_display_scale(dscale);
+                }
+            }
             WindowEvent::RedrawRequested => {
                 if let Err(e) = frame(s, &self.cmds, self.services.as_mut(), &self.args, fps) {
                     eprintln!("view: {e:#}");
@@ -520,19 +533,40 @@ fn button_number(b: MouseButton) -> Option<u8> {
     }
 }
 
+fn view_size(size: PhysicalSize<u32>, scale_factor: f64, retina: bool) -> (u32, u32, f32) {
+    if retina {
+        (size.width.max(1), size.height.max(1), (scale_factor as f32).max(1.0))
+    } else {
+        let s = scale_factor.max(1.0);
+        (((size.width as f64 / s).round() as u32).max(1), ((size.height as f64 / s).round() as u32).max(1), 1.0)
+    }
+}
+
 /// The surface and the view at the window's size, once the window's pixels are no longer the surface's (it was
 /// resized, or moved to a display of another density): whether the view changed. Nothing to fit while the window has
 /// no pixels (minimised). A size the device does not hold as a view: the view stays, stretched to the window.
 fn fit(s: &mut State) -> bool {
     let size = s.window.inner_size();
-    if size.width == 0 || size.height == 0 || (size.width, size.height) == (s.config.width, s.config.height) {
+    if size.width == 0 || size.height == 0 {
         return false;
     }
-    (s.config.width, s.config.height) = (size.width, size.height);
-    s.surface.configure(&s.core.g.device, &s.config);
+    let (vw, vh, dscale) = view_size(size, s.window.scale_factor(), s.retina);
+    if (size.width, size.height) == (s.config.width, s.config.height) && (vw, vh) == (s.core.w, s.core.h) {
+        return false;
+    }
+    if (size.width, size.height) != (s.config.width, s.config.height) {
+        (s.config.width, s.config.height) = (size.width, size.height);
+        s.surface.configure(&s.core.g.device, &s.config);
+    }
+    if (dscale - s.display_scale).abs() > 1e-4 {
+        s.display_scale = dscale;
+        s.core.set_display_scale(dscale);
+    }
     let before = (s.core.w, s.core.h);
-    if let Err(e) = s.core.resize(size.width, size.height) {
-        eprintln!("view: {e:#}");
+    if (vw, vh) != before {
+        if let Err(e) = s.core.resize(vw, vh) {
+            eprintln!("view: {e:#}");
+        }
     }
     s.core.g.queue.write_buffer(&s.blit_size, 0, bytemuck::cast_slice(&[s.core.w as f32, s.core.h as f32, size.width as f32, size.height as f32]));
     s.blit_bg = blit_bind_group(&s.core.g.device, &s.blit_layout, &s.core.targets.out, &s.blit_size);
@@ -613,7 +647,11 @@ fn frame(s: &mut State, cmds: &mpsc::Receiver<Cmd>, services: &mut dyn HostServi
             Cmd::Scale(v) => s.core.set_scale(v),
             Cmd::Resize(w, h) => {
                 // The window's size; the view follows it (`fit`).
-                let _ = s.window.request_inner_size(PhysicalSize::new(w, h));
+                if s.retina {
+                    let _ = s.window.request_inner_size(PhysicalSize::new(w, h));
+                } else {
+                    let _ = s.window.request_inner_size(LogicalSize::new(w, h));
+                }
             }
             Cmd::Event(kind, payload) => {
                 let cam = s.core.scene_camera();
@@ -732,7 +770,7 @@ fn frame(s: &mut State, cmds: &mpsc::Receiver<Cmd>, services: &mut dyn HostServi
     // samples per frame; at the lowest scale and 1 spp still over budget, trade bounces (and give them back later).
     s.core.govern_resolution(fps);
     s.spp = if s.core.render_scale < 1.0 { 1 } else { next_spp(s.spp, s.core.gpu_ms, fps).min(s.spp_cap) };
-    if s.core.frame % 30 == 1 {
+    if s.core.frame % 15 == 4 {
         let budget = 1000.0 / fps as f32;
         let lowest = !s.core.dynamic_res || s.core.render_scale <= s.core.min_scale;
         if s.spp == 1 && lowest && s.core.gpu_ms > budget * 0.92 && s.core.bounces > 2 {
@@ -817,7 +855,8 @@ fn texel(x: i32, y: i32) -> vec4<f32> {
 }
 
 @fragment fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
-    // The view's pixels are the window's (1 : 1); bilinear for a view that could not take the window's size (`fit`).
+    // 1 : 1 texels when the view matches the surface; bilinear upscale onto a Retina swapchain or when a view could
+    // not take the window's size (`fit`).
     let q = p.xy / size.surface * size.view - 0.5;
     let f = fract(q);
     let i = vec2<i32>(floor(q));
@@ -873,6 +912,7 @@ pub fn parse_args(args: &[String], presets: &Path) -> Result<ViewArgs> {
         sensitivity: flag("--sensitivity").map(|v| v.parse::<f32>()).transpose()?.filter(|v| v.is_finite()).unwrap_or(1.0),
         store: flag("--store").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(flag("--assets").unwrap_or_else(|| ".".into())).join(".threert/store")),
         pick: flag("--pick").map(|p| p.split(',').filter(|p| !p.is_empty()).map(PathBuf::from).collect()).unwrap_or_default(),
+        retina: args.iter().any(|a| a == "--retina") || std::env::var("THREERT_RETINA").is_ok_and(|v| v == "1"),
     })
 }
 
@@ -882,5 +922,26 @@ fn reconstruction_label(r: &crate::live::ReconstructionStatus) -> String {
     match r.skipped.first() {
         Some((m, why, _)) if r.fallback.is_some() => format!("{active} ({m} {})", why.name()),
         _ => active.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logical_point_view_size_avoids_hidpi_pixel_inflation_unless_retina_opted_in() {
+        assert_eq!(view_size(PhysicalSize::new(2560, 1440), 2.0, false), (1280, 720, 1.0));
+        assert_eq!(view_size(PhysicalSize::new(3840, 2160), 3.0, false), (1280, 720, 1.0));
+        assert_eq!(view_size(PhysicalSize::new(1280, 720), 1.0, false), (1280, 720, 1.0));
+        assert_eq!(view_size(PhysicalSize::new(2560, 1440), 2.0, true), (2560, 1440, 2.0));
+        let args = |extra: &[&str]| {
+            let v: Vec<String> = ["threert-render", "play", "game.js"].iter().chain(extra).map(|s| s.to_string()).collect();
+            parse_args(&v, Path::new(".")).unwrap()
+        };
+        if std::env::var("THREERT_RETINA").is_err() {
+            assert!(!args(&[]).retina);
+        }
+        assert!(args(&["--retina"]).retina);
     }
 }

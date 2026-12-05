@@ -5633,3 +5633,40 @@ fn a_camera_hits_lights_in_their_own_pass_are_the_paths() {
         assert!(d < run + 0.1, "at {scale} the pass's picture is {d:.3} steps from the paths' own ({run:.3} between two runs of the pass)");
     }
 }
+
+/// Devices with hardware ray queries and >= 16 storage buffers per stage select `PipelineTier::Native` automatically
+/// (binding `KernelBufs::scratch` and reporting `"tier": "native"`), while `GpuOptions { tier: Some(WebCompat) }`
+/// selects the browser-compatible tier (`scratch` unbound, `"tier": "web-compat"`) and renders the same picture.
+#[test]
+fn tiered_pipeline_routes_native_and_web_automatically() {
+    let presets = crate::default_presets_dir();
+    let g_auto = match gpu::Gpu::new_with(gpu::GpuOptions::default()) {
+        Ok(g) if g.hwrt && !g.merged && g.max_stage_storage_buffers >= 16 => g,
+        other => return eprintln!("skipped: {}", other.map_or_else(|e| e.to_string(), |_| "adapter lacks HWRT or >=16 stage storage buffers".into())),
+    };
+    assert_eq!(g_auto.tier, gpu::PipelineTier::Native);
+    assert!(g_auto.is_native_tier());
+
+    let g_web = gpu::Gpu::new_with(gpu::GpuOptions { tier: Some(gpu::PipelineTier::WebCompat), ..Default::default() }).expect("WebCompat tier");
+    assert_eq!(g_web.tier, gpu::PipelineTier::WebCompat);
+    assert!(!g_web.is_native_tier());
+
+    let w = world();
+    let mut native = LiveCore::new(g_auto, &w, Path::new("."), &presets, 96, 54).unwrap();
+    let mut compat = LiveCore::new(g_web, &w, Path::new("."), &presets, 96, 54).unwrap();
+    assert!(native.targets.kernel.scratch.is_some(), "Native tier allocates group-1 scratch buffer");
+    assert!(compat.targets.kernel.scratch.is_none(), "WebCompat tier omits group-1 scratch buffer");
+    assert_eq!(native.meta()["tier"], "native");
+    assert_eq!(compat.meta()["tier"], "web-compat");
+
+    native.ensure_scratch(96 * 54 * 2);
+    assert!(native.targets.kernel.scratch.as_ref().unwrap().size >= 96 * 54 * 2 * 16, "Native scratch buffer grows on demand");
+    compat.ensure_scratch(96 * 54 * 2);
+    assert!(compat.targets.kernel.scratch.is_none(), "WebCompat ensure_scratch stays unbound");
+
+    let (pn, pw) = (picture(&mut native, 24), picture(&mut compat, 24));
+    let (mn, mw, diff) = (region_mean(&pn, [0, 0, 96, 54]), region_mean(&pw, [0, 0, 96, 54]), apart(&pn, &pw));
+    eprintln!("TIERS: native mean={mn:.2}, web-compat mean={mw:.2}, apart={diff:.3}");
+    assert!(mn > 15.0 && mw > 15.0, "both tiers render a lit image ({mn:.2} vs {mw:.2})");
+    assert!(diff < 2.0, "tiers agree on the rendered image ({diff:.3} steps)");
+}

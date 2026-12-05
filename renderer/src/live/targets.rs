@@ -52,21 +52,29 @@ fn layout_entry(b: &layout::Binding) -> wgpu::BindGroupLayoutEntry {
 impl Passes {
     pub(super) fn new(g: &gpu::Gpu) -> Passes {
         layout::check();
-        if g.merged {
-            // (A browser's stage binds at most eight storage buffers; the device here is held to them.)
-            let over: Vec<String> = layout::PASSES.iter().map(|p| (p.0, layout::storage_count(p.0))).filter(|p| p.1 as u32 > crate::merged::STORAGE_BUFFERS).map(|p| format!("{} binds {}", p.0, p.1)).collect();
-            assert!(over.is_empty(), "live passes over a browser's storage buffers: {}", over.join(", "));
-        }
+        let native_tier = g.is_native_tier();
+        let limit = g.max_stage_storage_buffers;
+        let over: Vec<String> = layout::PASSES
+            .iter()
+            .filter(|p| native_tier || !layout::is_native_pass(p.0))
+            .map(|p| (p.0, layout::storage_count(p.0), layout::pass_storage_limit(layout::is_native_pass(p.0)).min(limit)))
+            .filter(|p| p.1 as u32 > p.2)
+            .map(|p| format!("{} binds {} > {}", p.0, p.1, p.2))
+            .collect();
+        assert!(over.is_empty(), "live passes over this device's stage storage-buffer limit: {}", over.join(", "));
         let d = &g.device;
         let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("live"), source: wgpu::ShaderSource::Wgsl(live_source().into()) });
         let pipe = |name: &str, layout: &wgpu::BindGroupLayout| {
             let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(layout)], immediate_size: 0 });
             d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(name), layout: Some(&pl), module: &module, entry_point: Some(name), compilation_options: Default::default(), cache: g.cache() })
         };
-        // A layout a pass, of the bindings it uses.
+        // A layout a pass, of the bindings it uses (omitting native-only passes on `WebCompat`).
         let mut layouts = vec![];
         let mut pipes = vec![];
         for &(name, grid) in layout::PASSES {
+            if !native_tier && layout::is_native_pass(name) {
+                continue;
+            }
             let entries: Vec<wgpu::BindGroupLayoutEntry> = layout::uses(name).iter().map(|&b| layout_entry(layout::BINDINGS.iter().find(|x| x.binding == b).expect("a binding of live.wgsl"))).collect();
             let l = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(name), entries: &entries });
             pipes.push((name, grid, pipe(name, &l)));
@@ -145,7 +153,7 @@ impl Targets {
             accum: g.accum_buffer(w, h),
             bufs,
             out,
-            kernel: gpu::KernelBufs::new(d, g.merged, g.guard_room(), cache, kernel_bytes(w, h, 1)),
+            kernel: gpu::KernelBufs::new(d, g.merged, g.guard_room(), g.is_native_tier(), cache, kernel_bytes(w, h, 1)),
             direct: 1,
             translucent_low: None,
             lut_view: lut_tex.create_view(&Default::default()),
@@ -171,6 +179,14 @@ impl Targets {
         self.direct = direct;
         self.kernel = self.kernel.with_direct(&g.device, kernel_bytes(self.size.0, self.size.1, direct)[2]);
         self.bgs = self.bind_groups(&g.device, passes);
+    }
+
+    /// The kernel's buffers with the native tier's scratch buffer of `vecs` vec4s (`gpu::KernelBufs::with_scratch`).
+    pub(super) fn grow_scratch(&mut self, g: &gpu::Gpu, vecs: u64) {
+        if !g.is_native_tier() {
+            return;
+        }
+        self.kernel = self.kernel.with_scratch(&g.device, vecs);
     }
 
     /// For another size: what follows it is made again (the samples, the passes' own buffers and the output, the
