@@ -72,14 +72,15 @@
   .hx h1 .l2 { display: block; }
   .hx-sub { margin-top: 24px; font: 500 clamp(19px, 1.75vw, 25px)/1.4 var(--font-sans); letter-spacing: -.015em; color: var(--bone-2); max-width: 52ch; }
   .hx .cta { display: flex; gap: 12px; margin-top: 30px; flex-wrap: wrap; }
-  .x3 { margin-top: 56px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
-  .xc { --acc: var(--tungsten); position: relative; display: flex; flex-direction: column; justify-content: flex-end; min-height: 300px; padding: 22px 24px; border-radius: 20px; overflow: hidden; border: 1px solid var(--line); background: #000; color: inherit; text-decoration: none; isolation: isolate; }
+  /* Title and caption rows are shared across the three cards (subgrid), so a caption that wraps keeps every title on one line. */
+  .x3 { margin-top: 56px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: 1fr auto auto; gap: 0 14px; min-height: 300px; }
+  .xc { --acc: var(--tungsten); position: relative; display: grid; grid-row: span 3; grid-template-rows: subgrid; row-gap: 0; padding: 22px 24px; border-radius: 20px; overflow: hidden; border: 1px solid var(--line); background: #000; color: inherit; text-decoration: none; isolation: isolate; }
   .xc img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: -2; transition: transform .7s var(--ease); }
   .xc::after { content: ""; position: absolute; inset: 0; z-index: -1; background: linear-gradient(0deg, rgba(6,7,9,.94) 0%, rgba(6,7,9,.6) 34%, rgba(6,7,9,0) 66%); }
   .xc:hover img { transform: scale(1.04); }
-  .xc b { font: 640 clamp(28px, 2.6vw, 38px)/1.05 var(--font-sans); letter-spacing: -.04em; color: var(--bone); }
+  .xc b { grid-row: 2; font: 640 clamp(28px, 2.6vw, 38px)/1.05 var(--font-sans); letter-spacing: -.04em; color: var(--bone); }
   .xc b::before { content: ""; display: block; width: 24px; height: 2px; margin-bottom: 14px; background: var(--acc); box-shadow: 0 0 10px var(--acc); }
-  .xc span { margin-top: 8px; color: var(--bone-2); font-size: 15px; }
+  .xc span { grid-row: 3; margin-top: 8px; color: var(--bone-2); font-size: 15px; }
 
   /* ---- The three sections: words on one side, the proof on the other ---- */
   .ft { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 64px; align-items: center; }
@@ -104,7 +105,7 @@
   .close .fine a { color: var(--bone-2); text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 3px; }
   .close .fine a:hover { color: var(--bone); }
   @media (max-width: 1100px) {
-    .x3 { grid-template-columns: 1fr; } .xc { min-height: 220px; }
+    .x3 { grid-template-columns: 1fr; grid-template-rows: none; gap: 14px; min-height: 0; } .xc { display: flex; flex-direction: column; justify-content: flex-end; grid-row: auto; min-height: 220px; }
     .ft, .ft.flip, .wide-head { grid-template-columns: minmax(0, 1fr); gap: 32px; } .ft.flip > .tx { order: 0; } .wide-head p { justify-self: start; }
     .apps { grid-template-columns: repeat(2, 1fr); }
   }
