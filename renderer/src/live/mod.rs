@@ -509,6 +509,18 @@ fn halton(mut i: u32, base: u32) -> f32 {
     r
 }
 
+/// The cache's training a frame, in paths: what an eighth of a traced grid of 640 x 360 is (pathtrace.wgsl
+/// `CACHE_TRAIN_TILES`: one tile of eight trains). The cache's voxels are sized by the angle they are seen under, not
+/// by the traced grid, so a larger grid has no more of them to train: it trains a smaller part of its tiles, for as
+/// many paths (`cache_train_tiles`). A smaller grid trains its eighth, as before.
+/// Measured 2026-12-05 (an M4, Bistro, 1280 x 720): at render scale 0.5 this is what the cache had (`finish` 2.05 ms
+/// of 20.4, nearly all of it training); at scale 1.0 the eighth was 115,200 paths, 8.8 ms of 56.1.
+const CACHE_TRAIN_PATHS: u32 = 28_800;
+/// Of how many tiles of a traced grid of `pixels` one trains a frame (pathtrace.wgsl `P.live_train`).
+fn cache_train_tiles(pixels: u32) -> u32 {
+    pixels.div_ceil(CACHE_TRAIN_PATHS).max(8)
+}
+
 /// History caps of the cache: samples (noise), frames (lag; shorter for a while after a lighting edit).
 const CACHE_SAMPLES: f32 = 256.0;
 const CACHE_FRAMES: f32 = 32.0;
@@ -575,6 +587,15 @@ impl LiveCore {
                 ),
                 grid_sum: 0.0,
                 media_sum: 0.0,
+                kernel: {
+                    let n = frame::KERNEL_STAGES.len() as u64 * 2;
+                    (
+                        g.device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("profile kernel"), ty: wgpu::QueryType::Timestamp, count: n as u32 }),
+                        g.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: n * 8, usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }),
+                        g.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: n * 8, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
+                    )
+                },
+                kernel_sums: [0.0; frame::KERNEL_STAGES.len()],
             }
         });
         let timer = (g.timestamps && profile.is_none()).then(|| FrameTimer::new(&g.device));
@@ -1230,6 +1251,16 @@ mod timer_tests {
         assert_eq!(opts(&["--display-scale", "2"]).scale, None);
         assert_eq!(opts(&["--display-scale", "2", "--scale", "0.2"]).scale, Some(0.2));
         assert_eq!(opts(&["--scale", "auto"]).scale, None);
+    }
+
+    #[test]
+    fn a_larger_traced_grid_trains_the_cache_with_as_many_paths() {
+        // One tile of eight up to 640 x 360; then of as many as keep the paths at the budget.
+        assert_eq!([160 * 90, 640 * 360].map(cache_train_tiles), [8, 8]);
+        assert_eq!([960 * 540, 1280 * 720, 1920 * 1080].map(cache_train_tiles), [18, 32, 72]);
+        for pixels in [640 * 360, 960 * 540, 1280 * 720, 1920 * 1080, 3840 * 2160] {
+            assert!(pixels / cache_train_tiles(pixels) <= CACHE_TRAIN_PATHS, "{pixels}");
+        }
     }
 
     #[test]

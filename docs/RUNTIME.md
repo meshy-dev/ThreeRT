@@ -1772,12 +1772,23 @@ view, the way to hold a live picture to the offline one).
 | 4 `A_CUTOUT_PATHS` | cutouts are opaque to rays past a camera hit's own, off mirror paths | a camera hit's own light is whole (`sky/cutout-clear-live`: its samples take the share those rays cannot bring, `light_mis`); what a cutout lights sends nothing on (`sky/cutout-bounce`: black) | Bistro +1.63 ms of 8.54 |
 | 8 `A_CUTOUT_EMITTERS` | at a camera hit, emitters' shadow rays ask a cutout's map (its triangles' cells, solid or hole, made once from its alpha: renderer/src/cutout.rs) in one query and read no texture; a cutout without maps (a material whose function may change its opacity; one whose material or texture was edited since the maps were made; a mesh an edit wrote) is opaque to them | a camera hit's light past a cutout is whole (`shadow/cutout-emitter-live`, `shadow/cutout-emitter-side-live`); a cell is two texels wide, sixteen on Bistro's widest cards, and offline by the maps its foliage reads 0.9999 and 0.9994 of the light the alpha test gives | Bistro's frame +14 % (16.0 -> 18.2 ms at the street's first view, 17.9 -> 20.6 over its walk) |
 | 16 `A_FAR_EMITTERS` | the light tree proposes no emitter beyond 120 m; without a tree, the emitter cull (60 m, 120 m in view) | panels 150 m up: 3 % of their light (`light/emitter-far`); Kabukichō's and Tokyo's shots unchanged | Tokyo from the air 4.7 -> 9.2 ms; the 3 x 3 district +0.15 |
+| 32 `A_CUTOUT_DEEP` | of the cutouts a ray that sees (a camera ray, a mirror path's) meets, the eighth stands whole: the alpha is asked of the seven before it alone. Without it hardware traversal asks sixteen, then finds nothing, and software traversal asks every one (under hardware traversal every cutout passed is a ray query started again, which is what this bounds) | behind ten clear cards a glow is not seen (`cutout/deep`); Bistro's street view: 0.26 % of the picture's pixels off by more than 8 of 255, all in the trees' crowns, ΔE against the offline render 3.11 -> 3.13 | Bistro +1.1 ms of 20.3 (the output's guides 2.70 -> 3.35 ms, the camera hits 0.87 -> 1.33) |
 
 Measured 2026-11-15 and 16 with the loop guard on. Bistro held still, ΔE against the offline render: 1.82 as
 shipped, 1.66 without the two cutout bits (+3.5 ms; Zero Day, with few cutouts, +0.3).
 The emitters' row is of 2026-12-02 (an M4 at half resolution). Until then every cutout was opaque to those rays: an
 emitter behind a clear card read black, and beside Bistro's potted bushes and its hedge the picture had 0.78 and 0.71
 of the offline render's light for 0.97 and 0.99.
+The deep cutouts' row is of 2026-12-05 (an M4 at half resolution, the output composed from its own guides: a camera
+ray for every output pixel, so the queries a tree's crown asks are five times what they were). Timed over parts of
+the frame, the camera hits' pass was 0.26 ms on the picture's left half and 1.09 on the right, where the trees are:
+of that frame the queries past a cutout were 2.4 ms in all (camera rays 1.5, the shadow rays that test the alpha
+0.9). Two ways to answer a cutout's alpha with its map (cutout.rs: a cell all there, all gone, or a part) were
+measured first and are not in the kernel: the map in the query's candidate loop, with the triangles of a cell that
+is a part taken as hits to test, was slower than the queries it saved (the guides' pass 3.34 -> 5.84 ms, the camera
+hits 1.35 -> 3.39: every cutout triangle along the whole ray comes back as a candidate); the map in front of the
+alpha test, the queries as they are, saved nothing (3.41, 1.35): what costs is a query started again, not the
+texture read.
 Two more were removed that day: a single-query shadow ray past cutouts (it saved nothing: Bistro 10.13 ms with it,
 10.09 without, Tokyo +0.05) and the switch for the sampler below.
 
@@ -1849,6 +1860,15 @@ of the kernel, `finish`, traces them after each sample and adds their light to t
 They are few and scattered: traced in `main` they held their SIMD groups, and their code cost every pixel (the
 trace 9 to 15 % faster without, Kabukichō 7). The records' buffer follows the traced size. The layout as written
 only; the merged one ends its paths in `main`.
+
+The cache trains a budget of paths a frame, 28,800 (one tile of eight of a traced grid of 640 x 360, which is what
+that grid always had), not a share of the traced pixels: its voxels are sized by the angle they are seen under, so a
+larger grid has no more of them to train, and trains a smaller part of its tiles (live/mod.rs `cache_train_tiles`).
+Measured 2026-12-05 (an M4, Bistro at 1280 x 720): at render scale 0.5 the frame is as it was (20.4 ms, the
+training 2.0 of it); at 0.75, 37.1 -> 33.9 ms; at 1.0, 56.2 -> 49.0, where an eighth of the pixels was 115,200
+paths. Three clips at scale 1.0 (960 x 540): the frame -4 to -11 %; the crowd's and the lamp rooms' pictures as they
+were; Zero Day's ΔE against the offline render 2.48 -> 2.61 and its change from frame to frame +6 %: its lighting
+never rests, the cache keeps four frames of samples there, and the larger grid's paths were more samples in them.
 
 The radiance cache is held to numbers by the `cache/*` tests (a bounce off a lit floor, the same off a coated one
 and with the floor on a voxel face, two bounces in a view's first frame, a lit ground seen in a mirror, a furnace

@@ -41,7 +41,17 @@
     // In order, each query starting past the last cutout hit its alpha let through. Shadow rays take up to 64 of them
     // and count as blocked past that: with 16, as closest hits take, the rest counted as unblocked (light through dense
     // foliage: Bistro's offline render up to 2.3 % bright in a region against the software BVH).
-    @if(!cutout_lite2) let steps = select(16u, 64u, any);
+    // A_CUTOUT_DEEP: a closest hit takes CUTOUT_DEEP, and the cutout its last one meets stands whole, where 16 then
+    // end in nothing. Each query starts the traversal again, and a view through a tree's crown is many: of Bistro's frame
+    // at its street view the queries past the eighth were 1.1 ms of 20.3 (an M4, half resolution; guides 3.35 ->
+    // 2.70 ms, camera hits 1.33 -> 0.87), for 0.26 % of the picture's pixels off by more than 8 of 255, all in the
+    // crowns, and ΔE against the offline render 3.11 -> 3.13. (What stands in for the queries is not in reach here:
+    // the cutouts' maps in the query's candidate loop, as opacity micromaps answer, were slower on Metal than the
+    // queries, guides 5.84 ms; in front of the alpha test they saved nothing: the cost is the queries, not the
+    // texture.)
+    @if(!cutout_lite2) let deep = approx(A_CUTOUT_DEEP) && !any;
+    @if(!cutout_lite2) let steps = select(select(16u, CUTOUT_DEEP, deep), 64u, any);
+    @if(cutout_lite2) let deep = false;
     @if(cutout_lite2) let steps = 4u;
     // One ray query in the source for every kind of ray. `trace` is inlined where it is called, and each query written
     // in it costs every ray, taken or not: with a query of its own for opaque cutouts and one for a shadow ray's first
@@ -63,7 +73,7 @@
         // out of its way by its mask).
         let passes = has(F_IGLASS) && mask == 1u && hit_row != NO_ROW && (hit_row & ROW_GLASS) != 0u;
         if (!passes) {
-            if (!has(F_MASKED) || solid || is_proc(h) || !cutout_hit(h) || alpha_pass(h.tri, h.inst, h.part, h.u, h.v, t)) { return Hit(t, h.tri, h.u, h.v, h.inst, h.part); }
+            if (!has(F_MASKED) || solid || is_proc(h) || !cutout_hit(h) || (deep && k + 1u >= steps) || alpha_pass(h.tri, h.inst, h.part, h.u, h.v, t)) { return Hit(t, h.tri, h.u, h.v, h.inst, h.part); }
             hole = true;
         }
         if (first) { first = false; } else { t0 = t + 1e-4 * max(1.0, t); }

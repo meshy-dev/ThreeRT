@@ -65,7 +65,9 @@ const A_MEDIA_SHADOWS: u32 = 2u;   // of the media only the homogeneous ones dim
 const A_CUTOUT_PATHS: u32 = 4u;    // cutouts are opaque to rays past a camera hit's own, off mirror paths (`cutouts_opaque`)
 const A_CUTOUT_EMITTERS: u32 = 8u; // emitters' shadow rays ask a cutout's map and read no texture; one without maps is opaque to them (`emitter_tr`)
 const A_FAR_EMITTERS: u32 = 16u;   // the light tree proposes no emitter beyond LT_FAR (`lt_imp`; without a tree: the emitter cull)
+const A_CUTOUT_DEEP: u32 = 32u;    // of the cutouts a ray that sees (a camera ray, a mirror path's) meets, the CUTOUT_DEEP-th stands whole: the alpha is asked of those before it alone (`trace`, `trace_units`)
 fn approx(a: u32) -> bool { return (APPROX & a) != 0u; }
+const CUTOUT_DEEP: u32 = 8u;
 // Features the scene uses (gpu::F_*): the rest is compiled out, so plain scenes pay nothing for them.
 override FEAT: u32 = 0xffffffffu;
 const F_MASKED: u32 = 1u;
@@ -127,6 +129,7 @@ struct Params {
     word_first: array<vec4<u32>, 2>, // each stream's first word in `words` (heap.rs `Stream`): environment CDF (0), procedural data, vertex colours, the instances' rows; the triangles' indices, the cutouts' maps
     live_first: array<vec4<u32>, 2>, // the merged layout: each of group 1's vec4 sections' first vec4 in `ML.vecs` (heap.rs `Live`): cache values (0), refl, motion, direct; lists, first hits, (the first hits' vec4s), -
     live_len: vec4<u32>,   // and the vec4s of refl, motion, direct, lists
+    live_train: vec4<u32>, // live radiance cache: of how many tiles one trains a frame (`CACHE_TRAIN_TILES` at least; 0: that), -, -, -
 };
 
 // (`TriAttr`, a triangle's attributes, and `Pixel`, a sample in `accum`: records.wgsl.)
@@ -3567,7 +3570,7 @@ const CACHE_ANGLE: f32 = 0.02;       // voxel size / distance to the camera
 const CACHE_MIN_VOXEL: f32 = 0.0625; // m
 const CACHE_FACE: f32 = 0.0625;      // a surface's key is taken this far (in voxels) in front of it
 const CACHE_WARM: f32 = 4.0;         // samples before lookups trust an entry
-const CACHE_TRAIN_MASK: u32 = 7u;    // 1 in 8 tiles of 8x4 pixels (one SIMD group: the others really skip) per frame
+const CACHE_TRAIN_TILES: u32 = 8u;   // of so many tiles of 8x4 pixels (one SIMD group: the others really skip) one trains a frame; of more (P.live_train.x) on a traced grid so large that this would be more paths than the cache's budget (live/mod.rs CACHE_TRAIN_PATHS)
 const CACHE_FRAME_CAP: u32 = 255u;   // samples per entry per frame (fixed-point headroom)
 const CACHE_TRAIN_CLAMP: f32 = 4.0;  // training samples' clamp, in indirect clamps (cache_fixed's headroom)
 const CACHE_DEPTH: u32 = 2u;         // vertices per training path
@@ -4678,7 +4681,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Live: the path ends in the radiance cache at its first bounce (`cache_end`).
         if (cache_on() && depth >= 1u && !(has(F_GLASS) && s.transmission > 0.0)) {
             let hit_light = spec_lobe && rough0 < 0.4 && depth == 1u;
-            let train = (((gid.x >> 3u) + 3u * (gid.y >> 2u) + pcg(P.size.z)) & CACHE_TRAIN_MASK) == 0u;
+            let train = (((gid.x >> 3u) + 3u * (gid.y >> 2u) + pcg(P.size.z)) % max(P.live_train.x, CACHE_TRAIN_TILES)) == 0u;
             @if(merged) { radiance += cache_end(s, d, vec2<f32>(width, cone_a), thr, depth, train, hit_light, straight); }
             @if(!merged) {
                 // Here only what a warm voxel holds; a pixel with more to trace is left for `finish`.

@@ -51,6 +51,9 @@ const UNIT_SHIFTED: u32 = 2u;
 @if(units) fn trace_units(o: vec3<f32>, d: vec3<f32>, inv_d: vec3<f32>, hit_in: Hit, mode: u32) -> Hit {
     var hit = hit_in;
     if (bitcast<u32>(P.motion.w) == 0u) { return hit; }
+    // (The cutouts whose alpha let the ray by, and whether it is one that stops asking: A_CUTOUT_DEEP.)
+    var passed = 0u;
+    let deep = approx(A_CUTOUT_DEEP) && mode == TRACE_CLOSEST;
     let top = bitcast<u32>(P.motion.z);
     let whole = nodes[top];
     if (ray_aabb(o, inv_d, whole.bmin, whole.bmax, hit.t) == INF) { return hit; }
@@ -120,7 +123,12 @@ const UNIT_SHIFTED: u32 = 2u;
                     var flags = 0u;
                     if ((ubits & (INST_CUTOUT | INST_GLASS)) != 0u) { flags = row_flags(urows, part); }
                     if (has(F_IGLASS) && mode == TRACE_SHADOW && (flags & TRI_NO_SHADOW) != 0u) { continue; }
-                    if (has(F_MASKED) && (flags & TRI_MASKED) != 0u && !cutouts_opaque() && !unit_cutout_stops(ti, rec, urows, part, x.y, x.z, x.x, mode)) { shadow_hole = true; continue; }
+                    // (A_CUTOUT_DEEP: past CUTOUT_DEEP - 1 cutouts that let a ray that sees by, the next stands whole.)
+                    if (has(F_MASKED) && (flags & TRI_MASKED) != 0u && !cutouts_opaque() && !(deep && passed + 1u >= CUTOUT_DEEP) && !unit_cutout_stops(ti, rec, urows, part, x.y, x.z, x.x, mode)) {
+                        shadow_hole = true;
+                        passed += 1u;
+                        continue;
+                    }
                     hit = Hit(x.x, ti, x.y, x.z, rec, part);
                     if (mode != TRACE_CLOSEST) { return hit; }
                 }

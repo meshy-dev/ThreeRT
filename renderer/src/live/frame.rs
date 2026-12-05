@@ -143,6 +143,24 @@ pub(super) struct Profile {
     pub(super) grid: (wgpu::QuerySet, wgpu::Buffer, wgpu::Buffer),
     pub(super) grid_sum: f64,
     pub(super) media_sum: f64,
+    /// The trace's parts (`KERNEL_STAGES`): while profiling, each of the kernel's dispatches of a frame's first sample
+    /// is a pass of its own with a pair of stamps, and the trace's time is from the first one's begin to the last
+    /// one's end. Their queries, the resolve and read buffers, the sums.
+    pub(super) kernel: (wgpu::QuerySet, wgpu::Buffer, wgpu::Buffer),
+    pub(super) kernel_sums: [f64; KERNEL_STAGES.len()],
+}
+
+/// The kernel's dispatches a profile times apart, in the order a frame runs them: the output's guides, the camera
+/// hits, the paths, the radiance cache's ends (`finish`), the lights a camera hit resamples, and what else the
+/// trace's pass holds (the surface guides of a reconstruction that asks for them, the media's training).
+pub(super) const KERNEL_STAGES: [&str; 6] = ["guides", "first_hit", "paths", "finish", "direct", "rest"];
+
+/// A compute pass of the kernel's: its two bind groups set.
+fn kernel_compute_pass<'e>(e: &'e mut wgpu::CommandEncoder, label: &str, tw: Option<wgpu::ComputePassTimestampWrites>, scene: &wgpu::BindGroup, targets: &wgpu::BindGroup) -> wgpu::ComputePass<'e> {
+    let mut pass = e.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: tw });
+    pass.set_bind_group(0, scene, &[]);
+    pass.set_bind_group(1, targets, &[]);
+    pass
 }
 
 /// Whether pass `name` runs: the passes that compose the output from its own guides only where it is (`decoupled`), and
@@ -379,6 +397,8 @@ impl LiveCore {
         let moving = self.sc.moving_instances || gpu::Gpu::particle_meshes(&self.sc.up);
         // (Whether this frame's first sample ran the emitter weight passes with their timestamps.)
         let mut weighed = false;
+        // (The trace's parts a profile timed this frame: a bit a stage of KERNEL_STAGES.)
+        let mut staged = 0u32;
         for k in 0..spp.max(1) {
             let mut p = self.sc.base;
             p.motion[1] = reconstruction.raw_signal() as u32 as f32;
@@ -409,6 +429,7 @@ impl LiveCore {
                 p.cache = [1.0, CACHE_SAMPLES, if lit { CACHE_FRAMES_LIT } else { CACHE_FRAMES }, 0.0];
             }
             p.cache[3] = decoupled as u32 as f32;
+            p.live_train = [cache_train_tiles(iw * ih), 0, 0, 0];
             p.time[0] = shader_time(self.time);
             p.cam_pos = [cam.pos.x, cam.pos.y, cam.pos.z, cam.tan_half_fov];
             p.cam_fwd = [cam.fwd.x, cam.fwd.y, cam.fwd.z, self.aspect];
@@ -482,17 +503,19 @@ impl LiveCore {
                 weighed = ts.is_some();
                 g.weigh_emitters(&self.sc.up, &mut self.weights, t.emitter_tris.len() as u32, t.light_tree.as_ref(), t.stride as u32, b.light_lod, crate::EmitterCull::of(b), &mut e, ts);
             }
+            // Profiled, the first sample's dispatches are a pass each, with a pair of stamps (KERNEL_STAGES).
+            let stage = |i: usize| self.profile.as_ref().filter(|_| k == 0).map(|p| wgpu::ComputePassTimestampWrites { query_set: &p.kernel.0, beginning_of_pass_write_index: Some(i as u32 * 2), end_of_pass_write_index: Some(i as u32 * 2 + 1) });
+            let split = self.profile.is_some() && k == 0;
             if gp.is_some() {
                 {
                     // (The trace's time begins here: its stamps' first, the paths' pass below writing the second.)
                     let tw = match (&self.profile, &self.timer, timed) {
-                        (Some(p), _, _) => Some(wgpu::ComputePassTimestampWrites { query_set: &p.queries, beginning_of_pass_write_index: Some(0), end_of_pass_write_index: None }),
+                        (Some(_), _, _) => stage(0),
                         (None, Some(t), Some(slot)) => Some(wgpu::ComputePassTimestampWrites { query_set: &t.queries, beginning_of_pass_write_index: Some(slot as u32 * TIMER_QUERIES), end_of_pass_write_index: None }),
                         _ => None,
                     };
-                    let mut pass = e.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("live guides"), timestamp_writes: tw });
-                    pass.set_bind_group(0, &self.sc.up.bg, &[]);
-                    pass.set_bind_group(1, &self.kernel_bg, &[]);
+                    staged |= split as u32;
+                    let mut pass = kernel_compute_pass(&mut e, "live guides", tw, &self.sc.up.bg, &self.kernel_bg);
                     pass.set_pipeline(&out_guides);
                     pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
                 }
@@ -503,29 +526,44 @@ impl LiveCore {
             {
                 let begin = |i: u32| (!decoupled).then_some(i);
                 let tw = match (&self.profile, &self.timer, timed) {
-                    (Some(p), _, _) if k == 0 => Some(wgpu::ComputePassTimestampWrites { query_set: &p.queries, beginning_of_pass_write_index: begin(0), end_of_pass_write_index: Some(1) }),
+                    (Some(_), _, _) => stage(1),
                     (None, Some(t), Some(slot)) if k == 0 => Some(wgpu::ComputePassTimestampWrites { query_set: &t.queries, beginning_of_pass_write_index: begin(slot as u32 * TIMER_QUERIES), end_of_pass_write_index: Some(slot as u32 * TIMER_QUERIES + 1) }),
                     _ => None,
                 };
                 if let Some((_, d)) = &finish {
                     e.clear_buffer(&d.buffer, d.offset, Some(4));
                 }
-                let mut pass = e.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("live trace"), timestamp_writes: tw });
-                pass.set_bind_group(0, &self.sc.up.bg, &[]);
-                pass.set_bind_group(1, &self.kernel_bg, &[]);
+                let (scene, targets) = (&self.sc.up.bg, &self.kernel_bg);
+                let mut pass = kernel_compute_pass(&mut e, "live trace", tw, scene, targets);
                 // (The frame's samples share its camera hits.)
                 if k == 0 {
+                    staged |= (split as u32) << 1;
                     pass.set_pipeline(&first);
                     pass.dispatch_workgroups(iw.div_ceil(8), ih.div_ceil(8), 1);
+                }
+                if split {
+                    drop(pass);
+                    staged |= 1 << 2;
+                    pass = kernel_compute_pass(&mut e, "paths", stage(2), scene, targets);
                 }
                 pass.set_pipeline(&pipeline);
                 pass.dispatch_workgroups(iw.div_ceil(8), ih.div_ceil(8), 1);
                 // (Rows over every traced pixel: the invocations past the records' count leave at once.)
                 if let Some((f, _)) = &finish {
+                    if split {
+                        drop(pass);
+                        staged |= 1 << 3;
+                        pass = kernel_compute_pass(&mut e, "finish", stage(3), scene, targets);
+                    }
                     pass.set_pipeline(f);
                     pass.dispatch_workgroups(gpu::DEFERRED_ROW / 64, (iw * ih).div_ceil(gpu::DEFERRED_ROW), 1);
                 }
                 if apart {
+                    if split {
+                        drop(pass);
+                        staged |= 1 << 4;
+                        pass = kernel_compute_pass(&mut e, "direct", stage(4), scene, targets);
+                    }
                     pass.set_pipeline(&direct);
                     pass.dispatch_workgroups(iw.div_ceil(8), ih.div_ceil(8), 1);
                 }
@@ -535,9 +573,11 @@ impl LiveCore {
                 let last = k + 1 == spp.max(1);
                 if let (Some(p), true, true) = (&self.profile, last, media_composite.is_some()) {
                     drop(pass);
-                    pass = e.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("media"), timestamp_writes: Some(wgpu::ComputePassTimestampWrites { query_set: &p.grid.0, beginning_of_pass_write_index: Some(4), end_of_pass_write_index: Some(5) }) });
-                    pass.set_bind_group(0, &self.sc.up.bg, &[]);
-                    pass.set_bind_group(1, &self.kernel_bg, &[]);
+                    pass = kernel_compute_pass(&mut e, "media", Some(wgpu::ComputePassTimestampWrites { query_set: &p.grid.0, beginning_of_pass_write_index: Some(4), end_of_pass_write_index: Some(5) }), scene, targets);
+                } else if split && ((guides.is_some() && last) || media_train.is_some()) {
+                    drop(pass);
+                    staged |= 1 << 5;
+                    pass = kernel_compute_pass(&mut e, "trace rest", stage(5), scene, targets);
                 }
                 if let (Some(guides), true) = (&guides, last) {
                     pass.set_pipeline(guides);
@@ -686,6 +726,8 @@ impl LiveCore {
             let n = self.passes.pipes.len() as u32 + 2 + self.profile_extra();
             e.resolve_query_set(&p.queries, 0..n * 2, &p.resolve, 0);
             e.copy_buffer_to_buffer(&p.resolve, 0, &p.read, 0, p.read.size());
+            e.resolve_query_set(&p.kernel.0, 0..KERNEL_STAGES.len() as u32 * 2, &p.kernel.1, 0);
+            e.copy_buffer_to_buffer(&p.kernel.1, 0, &p.kernel.2, 0, p.kernel.2.size());
         } else {
             // A pass is timed by a pair of stamps of its own: with a provider, the passes before it (the second pair)
             // and those after it (the fifth).
@@ -763,8 +805,20 @@ impl LiveCore {
             // The particle, BLAS, translucency and volume training slots (the last four) are written only when the scene
             // has particles / translucent ones.
             let n = self.passes.pipes.len() + 2 + extra;
-            for (k, s) in p.sums.iter_mut().enumerate().take(n) {
+            for (k, s) in p.sums.iter_mut().enumerate().take(n).skip(1) {
                 *s += t[k * 2 + 1].saturating_sub(t[k * 2]) as f64 * period;
+            }
+            // The trace: its stages' own times, and from the first one's begin to the last one's end.
+            p.kernel.2.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            let _ = g.device.poll(wgpu::PollType::wait_indefinitely());
+            let t: Vec<u64> = bytemuck::cast_slice::<u8, u64>(&p.kernel.2.slice(..).get_mapped_range().unwrap()).to_vec();
+            p.kernel.2.unmap();
+            let ran = (0..KERNEL_STAGES.len()).filter(|k| staged >> k & 1 != 0);
+            for k in ran.clone() {
+                p.kernel_sums[k] += t[k * 2 + 1].saturating_sub(t[k * 2]) as f64 * period;
+            }
+            if let (Some(begin), Some(end)) = (ran.clone().map(|k| t[k * 2]).min(), ran.map(|k| t[k * 2 + 1]).max()) {
+                p.sums[0] += end.saturating_sub(begin) as f64 * period;
             }
             let (sim, media) = (gpu::Gpu::has_grid_sim(&self.sc.up), media_composite.is_some());
             if sim || media {
@@ -783,6 +837,9 @@ impl LiveCore {
             if p.frames == 120 {
                 let names: Vec<&str> = std::iter::once("trace").chain(self.passes.pipes.iter().map(|(n, ..)| *n)).chain(["cache", "particles", "blas", "translucent", "vtrain"]).collect();
                 let mut rows: Vec<String> = names.iter().zip(&p.sums).map(|(n, s)| format!("{n} {:.2}", s / p.frames as f64)).collect();
+                // (The trace's parts after it; they are within its time, not beside it.)
+                rows.splice(1..1, KERNEL_STAGES.iter().zip(&p.kernel_sums).map(|(n, s)| format!("trace.{n} {:.2}", s / p.frames as f64)));
+                p.kernel_sums = [0.0; KERNEL_STAGES.len()];
                 rows.push(format!("gridsim {:.2}", p.grid_sum / p.frames as f64));
                 rows.push(format!("media {:.2}", p.media_sum / p.frames as f64));
                 rows.retain(|r| !r.ends_with(" 0.00"));
