@@ -741,12 +741,12 @@ impl LiveCore {
     }
 
     /// The post passes' settings from the view's preset (`self.view`: assigned before this): the tone-map table,
-    /// written when the preset's post settings are others, and bloom / vignette / fringe / grain / motion blur, of
-    /// which the bloom's stages and the blur's reach follow the view's size.
+    /// rebuilt only when `color_grading` changed (so per-frame animation of bloom / vignette / fringe / grain / motion
+    /// blur costs no 3D LUT upload), and the scalar post uniforms.
     fn apply_post(&mut self) {
         let preset = self.view.preset.clone();
         let pp = &preset.post;
-        let key = format!("{pp:?}");
+        let key = format!("{:?}", pp.color_grading);
         if key != self.post_key {
             let lut = tonemap_lut(pp);
             self.g.queue.write_texture(
@@ -801,10 +801,12 @@ impl LiveCore {
         }
     }
 
-    /// The scene's lighting is changing: something moved or was edited in the last 45 frames, or the scene has spark
-    /// lights (light-sampled particles: they move every frame, and no edit says so).
+    /// The scene's lighting is changing: something moved or was edited in the last 45 frames, or the scene has active
+    /// spark lights (light-sampled particles currently shown, powered, and within their emission window).
     fn live_lighting(&self) -> bool {
-        self.spark_lights || (self.lit_changed > 0 && self.frame.wrapping_sub(self.lit_changed) < 45)
+        let sparks_active = self.spark_lights
+            && self.g.spark_lights_live(&self.sc.up, &self.sc.tables.objects, self.sc.tables.stride, shader_time(self.time));
+        sparks_active || (self.lit_changed > 0 && self.frame.wrapping_sub(self.lit_changed) < 45)
     }
 
     /// Fixed render scale (`s` in SCALE_FLOOR ..= 1), or dynamic resolution (`s` = 0).
@@ -1039,7 +1041,20 @@ impl LiveCore {
         // same share of the rays is 1 / k of the scale. Left absolute, a Retina view held 0.325 at 17.3 ms: its target,
         // 0.30, was inside the hysteresis.)
         let k = self.display_scale;
-        if (target - self.render_scale).abs() > 0.03 / k || to_end {
+        let joint = matches!(self.reconstructor.active, reconstruction::Active::Joint(_));
+        if joint {
+            // Joint denoisers allocate fixed-size history per input resolution; step across discrete scale tiers with
+            // wider hysteresis so small frame-time fluctuations do not flush temporal history.
+            let tiers = [1.0 / (3.0 * k), 0.5 / k, 0.58 / k, 2.0 / (3.0 * k), 1.0 / k, 1.0];
+            if (target - self.render_scale).abs() > 0.08 / k || to_end {
+                let want = if target < self.render_scale {
+                    tiers.iter().rev().copied().find(|&t| t <= target.max(floor) + 1e-3).unwrap_or(floor)
+                } else {
+                    tiers.iter().copied().find(|&t| t >= target.min(1.0) - 1e-3 && t <= self.render_scale + 0.22 / k).unwrap_or(1.0)
+                };
+                self.render_scale = want.clamp(floor, 1.0);
+            }
+        } else if (target - self.render_scale).abs() > 0.03 / k || to_end {
             // Down fast when far over budget (a heavy scene just opened), up slowly; straight to the target when urgent.
             let step = if urgent { target - self.render_scale } else { (target - self.render_scale).clamp(if self.gpu_ms > budget * 1.5 { -0.3 } else { -0.15 } / k, 0.1 / k) };
             self.render_scale = ((self.render_scale + step) * 40.0 * k).round() / (40.0 * k);

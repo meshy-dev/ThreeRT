@@ -562,6 +562,10 @@ pub struct ParticleGpu {
     counts: Vec<u32>,
     translucent: Vec<bool>,
     hidden: std::cell::RefCell<Vec<Hidden>>,
+    /// Per system: whether it is light-sampled (`emitter_area > 0 && !translucent`), its object slot (`power`), and
+    /// for `spark_burst` its `(life, period)` window so an idle burst does not clamp the whole frame's temporal history.
+    spark_window: Vec<(bool, u32, Option<(f32, f32)>)>,
+    customs: std::cell::RefCell<Vec<[f32; 4]>>,
 }
 
 /// A particle system's state as hidden in place (`ParticleGpu::hidden`).
@@ -892,6 +896,7 @@ pub struct GpuParticlesGpu {
     grid_n: [u32; 4],
     /// The systems' own meshes (as `ParticleGpu`'s).
     meshes: Vec<u32>,
+    light_sampled: Vec<(bool, u32)>,
 }
 
 /// gpu_particles.wgsl with the scene's particle programs (`fn pe_` / `pu_<name>`) and their dispatch.
@@ -3061,7 +3066,18 @@ impl Gpu {
                 let counts = scene.particles.iter().map(|p| p.count).collect();
                 let translucent_sys = scene.particles.iter().map(|p| p.translucent).collect();
                 let hidden = std::cell::RefCell::new(scene.particles.iter().map(|p| if p.hidden { Hidden::Idle } else { Hidden::Shown }).collect());
-                Some(ParticleGpu { pipeline, stamp, bg: pbg, params, table: b_sys, last, nodes, systems: systems.len() as u32, max_count: scene.particles.iter().map(|p| p.count).max().unwrap_or(0), fresh: std::cell::Cell::new(true), meshes, counts, translucent: translucent_sys, hidden })
+                let spark_window = scene
+                    .particles
+                    .iter()
+                    .map(|p| {
+                        let win = scene.particle_fns.get(p.func as usize).and_then(|(name, ..)| {
+                            (name == "spark_burst").then_some((*p.params.get(4).unwrap_or(&1.2), *p.params.get(7).unwrap_or(&0.0)))
+                        });
+                        (p.emitter_area > 0.0 && !p.translucent, p.object, win)
+                    })
+                    .collect();
+                let customs = std::cell::RefCell::new(scene.particles.iter().map(|p| p.custom).collect());
+                Some(ParticleGpu { pipeline, stamp, bg: pbg, params, table: b_sys, last, nodes, systems: systems.len() as u32, max_count: scene.particles.iter().map(|p| p.count).max().unwrap_or(0), fresh: std::cell::Cell::new(true), meshes, counts, translucent: translucent_sys, hidden, spark_window, customs })
             }
             _ => None,
         };
@@ -3100,7 +3116,8 @@ impl Gpu {
                 let sm = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("stamp"), source: wgpu::ShaderSource::Wgsl(STAMP_WGSL.into()) });
                 let sp = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("stamp"), layout: None, module: &sm, entry_point: Some("stamp"), compilation_options: Default::default(), cache: self.cache() });
                 let sbg = d.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("stamp"), layout: &sp.get_bind_group_layout(0), entries: &[e(0, &b_vertices), wgpu::BindGroupEntry { binding: 1, resource: a.tlas.as_binding() }] });
-                Some(GpuParticlesGpu { pipeline, stamp: (sp, sbg), bg, params, table, last, state, spawns, grid, systems: std::cell::RefCell::new(systems), host: std::cell::RefCell::new(host), nodes: scene.gpu_particles.iter().map(|p| p.node).collect(), max_cap: scene.gpu_particles.iter().map(|p| p.capacity).max().unwrap_or(0), frame: std::cell::Cell::new(0), fresh: std::cell::Cell::new(true), grid_o, grid_n, meshes: scene.gpu_particles.iter().map(|p| p.mesh).collect() })
+                let light_sampled = scene.gpu_particles.iter().map(|p| (p.emitter_area > 0.0, p.object)).collect();
+                Some(GpuParticlesGpu { pipeline, stamp: (sp, sbg), bg, params, table, last, state, spawns, grid, systems: std::cell::RefCell::new(systems), host: std::cell::RefCell::new(host), nodes: scene.gpu_particles.iter().map(|p| p.node).collect(), max_cap: scene.gpu_particles.iter().map(|p| p.capacity).max().unwrap_or(0), frame: std::cell::Cell::new(0), fresh: std::cell::Cell::new(true), grid_o, grid_n, meshes: scene.gpu_particles.iter().map(|p| p.mesh).collect(), light_sampled })
             }
             _ => None,
         };
@@ -3675,10 +3692,40 @@ impl Gpu {
         up.particles.as_ref().is_none_or(|p| p.translucent.iter().zip(p.hidden.borrow().iter()).any(|(t, h)| *t && *h != Hidden::Idle))
     }
 
+    /// Whether any light-sampled particle system is currently active (shown, powered, and within its emission window).
+    pub fn spark_lights_live(&self, up: &Uploaded, objects: &[[f32; 4]], stride: usize, time: f32) -> bool {
+        let powered = |obj: u32| objects.get(obj as usize * stride).map_or(true, |o| o[3] > 0.0);
+        if let Some(gp) = &up.gpu_particles {
+            if gp.light_sampled.iter().any(|&(lit, obj)| lit && powered(obj)) {
+                return true;
+            }
+        }
+        let Some(p) = &up.particles else { return false };
+        let hidden = p.hidden.borrow();
+        let customs = p.customs.borrow();
+        p.spark_window.iter().enumerate().any(|(k, &(lit, obj, win))| {
+            if !lit || hidden[k] == Hidden::Idle || !powered(obj) {
+                return false;
+            }
+            match win {
+                Some((life, period)) => {
+                    let mut age = time - customs[k][0];
+                    if period > 0.0 && age >= 0.0 {
+                        age -= (age / period).floor() * period;
+                    }
+                    age >= 0.0 && age <= life + 0.75
+                }
+                None => true,
+            }
+        })
+    }
+
     /// A particle node's customData changed: its systems' `i.custom`.
     pub fn set_particle_custom(&self, up: &Uploaded, node: u32, custom: [f32; 4]) {
         let Some(p) = &up.particles else { return };
+        let mut customs = p.customs.borrow_mut();
         for (k, _) in p.nodes.iter().enumerate().filter(|(_, n)| **n == node) {
+            customs[k] = custom;
             let at = (k * std::mem::size_of::<ParticleSystemGpu>() + std::mem::offset_of!(ParticleSystemGpu, d)) as u64;
             self.queue.write_buffer(&p.table, at, bytemuck::cast_slice(&custom));
         }

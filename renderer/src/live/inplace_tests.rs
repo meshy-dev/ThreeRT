@@ -5913,3 +5913,116 @@ fn glass_chain_normal_variance_and_specular_guides_hold_steady() {
         }
     }
 }
+
+/// Temporal history preservation across idle spark bursts, post-only preset animations, and joint-denoiser dynamic
+/// resolution hysteresis:
+/// 1. `spark_burst` particle emitters engage `live_lighting()` inside their active emission window (plus decay margin),
+///    release it during idle gaps (or when unpowered) so `history_len` climbs past 24, and re-engage on a new burst;
+/// 2. Post-only settings overrides (`vignette`, `chromaticAberration`) leave `lit_changed` and the 3D colour-grading
+///    LUT untouched, while `native` preset changes mark `lit_changed` and `colorGrading` changes rebuild the LUT;
+/// 3. Under a joint denoiser (`Active::Joint`), `govern_resolution` holds its discrete scale tier across minor
+///    frame-time jitter (`|target - scale| <= 0.08`) and steps cleanly to a lower discrete tier under heavy load.
+#[test]
+fn idle_sparks_post_edits_and_joint_hysteresis_preserve_history() {
+    let presets = crate::default_presets_dir();
+    let open = |w: &World, sz: (u32, u32)| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new("."), &presets, sz.0, sz.1));
+
+    // 1. Idle spark_burst window and power gating.
+    let mut ws = world();
+    ws.set_particle_fn(
+        "spark_burst",
+        "fn pf_spark_burst(i: PIn, p: array<vec4<f32>, 8>) -> POut { return POut(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.01, 0.0, 0.0), vec3<f32>(0.0, 0.01, 0.0), true, vec4<f32>(0.0)); }".into(),
+        String::new(),
+    );
+    ws.set_object(
+        80,
+        "sparks".into(),
+        None,
+        Kind::Particles { count: 4, emitter: "spark_burst".into(), params: vec![0.0, 1.0, 0.0, 1.0, 0.2, 0.0, 0.0, 10.0], material: 5, emitter_area: 0.01 },
+        true,
+        false,
+    ).unwrap();
+    let mut ls = match open(&ws, (96, 54)) {
+        Ok(c) => c,
+        Err(e) => return eprintln!("skipped: {e}"),
+    };
+    ws.take_changes();
+    if ls.g.hwrt {
+        assert!(ls.live_lighting(), "at t = 0 inside the 0.2 s burst window, live_lighting is active");
+        ls.set_time(2.0);
+        assert!(!ls.live_lighting(), "at t = 2.0 s during the idle gap, live_lighting is released");
+        picture(&mut ls, 40);
+        assert!(ls.history_len > 30.0, "history_len ({:.1}) climbs past the 24-frame live-lighting cap when sparks are idle", ls.history_len);
+
+        // Triggering a fresh burst via customData[0] = 2.0 re-engages live_lighting immediately.
+        ws.set_custom(80, [2.0, 0.0, 0.0, 0.0]).unwrap();
+        assert!(!ls.commit(&mut ws).unwrap(), "particle customData updated in place");
+        assert!(ls.live_lighting(), "new burst start at t = 2.0 re-engages live_lighting");
+
+        // Hiding the particle node releases live_lighting once settled; likewise an unpowered emitter at build time.
+        ws.set_visible(80, false).unwrap();
+        ls.commit(&mut ws).unwrap();
+        ls.lit_changed = 0;
+        assert!(!ls.live_lighting(), "hidden particle emitter does not clamp history");
+        ws.set_visible(80, true).unwrap();
+        ws.set_power(80, 0.0).unwrap();
+        let ls_zero = open(&ws, (96, 54)).unwrap();
+        assert!(!ls_zero.live_lighting(), "zero-power particle emitter at build does not clamp history");
+    }
+
+    // 2. Post-only settings tweaks preserve temporal history and skip 3D LUT rebuilds.
+    let mut wp = world();
+    let mut lp = open(&wp, (96, 54)).unwrap();
+    wp.take_changes();
+    picture(&mut lp, 40);
+    assert!(lp.history_len > 30.0);
+    lp.lit_changed = 0;
+    let lut_key_before = lp.post_key.clone();
+
+    wp.set_settings(Settings {
+        overrides: Some(serde_json::json!({ "post": { "vignette": 0.45, "chromaticAberration": 0.8 } })),
+        ..wp.settings.clone()
+    });
+    assert!(!lp.commit(&mut wp).unwrap(), "post-only settings override in place");
+    assert_eq!(lp.lit_changed, 0, "post-only override does not flag lit_changed");
+    assert_eq!(lp.post_key, lut_key_before, "vignette / fringe tweak skips 3D LUT rebuild");
+    picture(&mut lp, 1);
+    assert!(lp.history_len > 31.0, "history_len ({:.1}) continues accumulating across post-only tweaks", lp.history_len);
+
+    wp.set_settings(Settings {
+        overrides: Some(serde_json::json!({ "post": { "colorGrading": { "saturation": [1.15, 1.15, 1.15] } } })),
+        ..wp.settings.clone()
+    });
+    assert!(!lp.commit(&mut wp).unwrap(), "colorGrading override in place");
+    assert_eq!(lp.lit_changed, 0, "colorGrading override still preserves lighting history");
+    assert_ne!(lp.post_key, lut_key_before, "colorGrading change rebuilds the 3D LUT");
+
+    wp.set_settings(Settings {
+        overrides: Some(serde_json::json!({ "native": { "maxBounces": 2 } })),
+        ..wp.settings.clone()
+    });
+    assert!(!lp.commit(&mut wp).unwrap(), "native preset override in place");
+    assert!(lp.lit_changed > 0, "native path-tracing preset change marks lit_changed");
+
+    // 3. Joint denoiser discrete render-scale hysteresis.
+    #[cfg(metalfx)]
+    {
+        let mut lj = open(&world(), (640, 360)).unwrap();
+        lj.view_mode = 0;
+        lj.set_scale(0.0);
+        lj.render_scale = 1.0;
+        lj.set_reconstruction(Method::MetalFxDenoised);
+        lj.render(1, |_, _| {});
+        if lj.reconstruction() == Method::MetalFxDenoised {
+            // Mild fluctuation (`target ~ 0.949`, within 0.08 hysteresis): scale stays pinned at 1.0.
+            (lj.gpu_ms, lj.gpu_frame, lj.frame) = (16.65, 200, 211);
+            lj.govern_resolution(60);
+            assert_eq!(lj.render_scale, 1.0, "small GPU-time swing holds joint scale steady at 1.0");
+
+            // Heavy load (`gpu_ms = 36 ms`, `target ~ 0.645`): steps cleanly to the highest discrete tier <= target (`0.58`).
+            (lj.gpu_ms, lj.gpu_frame, lj.frame) = (36.0, 220, 241);
+            lj.govern_resolution(60);
+            assert!((lj.render_scale - 0.58).abs() < 1e-3, "heavy load steps to discrete 0.58 tier, got {}", lj.render_scale);
+        }
+    }
+}

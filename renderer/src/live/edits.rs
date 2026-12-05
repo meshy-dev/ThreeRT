@@ -1195,13 +1195,18 @@ impl LiveCore {
     /// camera.
     pub(super) fn apply_view(&mut self, world: &World, ch: &crate::world::Changes) -> Result<bool> {
         let keep = (!ch.settings).then(|| self.view.preset.clone());
+        let prev_native = ch.settings.then(|| format!("{:?}", self.view.preset.native));
         let Some(view) = ViewState::of(world, &self.presets, keep)? else { return Ok(false) };
         self.view = view;
         self.view.write(&mut self.sc.base);
         if ch.settings {
             self.apply_post();
             self.scene_name = world.settings.name.clone();
-            self.lit_changed = self.frame.max(1);
+            // Post-only edits (e.g. per-frame vignette / fringe / bloom / grain / motion-blur tweaks) do not alter
+            // scene lighting and must not shorten temporal denoiser history.
+            if prev_native.as_deref() != Some(&format!("{:?}", self.view.preset.native)) {
+                self.lit_changed = self.frame.max(1);
+            }
         }
         if ch.camera {
             self.cam = self.view.camera;
