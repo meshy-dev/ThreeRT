@@ -1203,10 +1203,20 @@ fn stemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (rough < NEAR_MIRROR || !(dist > 0.0 && dist < 1.0e3)) { dist = refl_res[q].w; }
             let known = dist > 0.0 && dist < 1.0e3;
             if (t > 0.0 && in_motion) {
-                // (Where the reflection's image was: with the camera's move alone for a still surface. A surface
-                // that moved carried the image of what stands still by twice its move along its normal, the law of
-                // reflection at a plane; not by its move, which slides the mirror under an image that stays.)
-                let ppv = prev_pixel(p + dir * select(1.0e4, dist, known) + 2.0 * dot(moved, n) * n);
+                // Local surface curvature from immediate neighbours compresses the virtual reflection distance on
+                // convex surfaces so curved reflectors do not over-shift under camera translation.
+                var virt_d = select(1.0e4, dist, known);
+                if (known && gid.x + 1u < iw && gid.y + 1u < ih) {
+                    let pr = sample_px[q + 1u];
+                    let pu = sample_px[q + iw];
+                    let step_w = max(t * 2.0 * L.cur.pos.w / max(f32(ih), 1.0), 1e-4);
+                    var dn = 0.0;
+                    if (pr.color.w > 0.0 && abs(pr.color.w - t) < 0.05 * t) { dn = max(dn, length(normalize(pr.normal.xyz + vec3<f32>(1e-6)) - n)); }
+                    if (pu.color.w > 0.0 && abs(pu.color.w - t) < 0.05 * t) { dn = max(dn, length(normalize(pu.normal.xyz + vec3<f32>(1e-6)) - n)); }
+                    let curv = dn / step_w;
+                    virt_d = dist / (1.0 + 2.0 * curv * dist / max(abs(dot(n, -dir)), 0.12));
+                }
+                let ppv = prev_pixel(p + dir * virt_d + 2.0 * dot(moved, n) * n);
                 if (ppv.z > 0.0) {
                     par = length((ppv.xy - pps.xy) * k);
                     if (known && par >= SPEC_PAR_MIN && rough < SPEC_VIRT_ROUGH) { hv = spec_history(ppv, n, t, rough, true); }
@@ -1326,6 +1336,9 @@ fn stemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let count_s = 1.0 / a;
     let count_chart = 1.0 / (plain + drop * (1.0 - plain));
     let s_out = max(mix(h.rgb, cur, a), vec3<f32>(0.0));
+    var keep_dist = px.spec.w;
+    if (rough < NEAR_MIRROR || !(keep_dist > 0.0 && keep_dist < 1.0e3)) { keep_dist = refl_res[q].w; }
+    refl_res[q].w = select(0.0, keep_dist, keep_dist > 0.0 && keep_dist < 1.0e3);
     spec_hist[this_half(q)] = vec4<f32>(s_out, count_s);
     spec_store(0u, q, vec4<f32>(s_out, count_s));
     var state = 0.0;
@@ -1366,11 +1379,21 @@ fn spec_filter_traced(gid: vec3<u32>, step: i32, from_a: bool) {
     // the lobe's width, which goes with roughness squared (the alpha of this renderer's microfacet lobe). None on a
     // mirror, whose image has nothing to average with; the first pass from roughness 0.125, the second from 0.18,
     // all three from 0.25.
-    let reach = SPEC_REACH * rough * rough;
+    let hit_d = refl_res[i].w;
+    let contact = select(1.0, clamp(hit_d / (hit_d + g.depth * max(rough * 2.5, 0.06)), 0.18, 1.0), hit_d > 0.0 && g.depth > 0.0);
+    let reach = SPEC_REACH * rough * rough * contact;
     let npow = select(64.0, 8.0, fresh);
-    let strength = (0.25 + smoothstep(0.08, 0.5, rough)) / sqrt(max(c.w, 1.0)) * 4.0;
+    let strength = (0.25 + smoothstep(0.08, 0.5, rough)) * contact / sqrt(max(c.w, 1.0)) * 4.0;
     var outv = c.rgb;
     if (strength >= 0.02 && f32(step) <= reach) {
+        let sp = (vec2<f32>(f32(gid.x), f32(gid.y)) + 0.5) * vec2<f32>(f32(L.size.x) / f32(w), f32(L.size.y) / f32(h));
+        let vdir = ray_dir(L.cur, sp.x, sp.y);
+        let nov = abs(dot(g.n, -vdir));
+        let n_scr = vec2<f32>(dot(g.n, L.cur.right.xyz), -dot(g.n, L.cur.up.xyz));
+        let n_len = length(n_scr);
+        let axis_y = select(vec2<f32>(0.0, 1.0), n_scr / max(n_len, 1e-5), n_len > 0.1);
+        let axis_x = vec2<f32>(-axis_y.y, axis_y.x);
+        let aniso = select(1.0, mix(1.0, clamp(nov * 1.8 + 0.15, 0.28, 1.0), 1.0 - rough), n_len > 0.1);
         var li = 0.0;
         var nl = 0.0;
         for (var k = 0; k < 9; k++) {
@@ -1394,6 +1417,8 @@ fn spec_filter_traced(gid: vec3<u32>, step: i32, from_a: bool) {
                 let gq = gb_unpack(gbuffer[this_half(q)]);
                 let sq = spec_load(src, q).rgb;
                 var wt = kern[abs(dx)] * kern[abs(dy)];
+                let across = abs(dot(vec2<f32>(f32(dx), f32(dy)), axis_x)) / aniso;
+                wt *= exp(-max(across - 1.0, 0.0) * 1.2);
                 wt *= pow(max(dot(g.n, gq.n), 0.0), npow);
                 if ((g.depth == 0.0) != (gq.depth == 0.0)) { wt = 0.0; }
                 wt *= exp(-abs(gq.depth - g.depth) / (0.02 * g.depth + 0.01));

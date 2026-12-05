@@ -47,7 +47,8 @@ export const APPROX = {
   cutoutEmitters: 8,
   farEmitters: 16,
   cutoutDeep: 32,
-  all: 63,
+  pathRegularization: 64,
+  all: 127,
 };
 
 export const SIZE = { width: 160, height: 90 };

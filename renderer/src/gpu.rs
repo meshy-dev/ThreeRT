@@ -1995,8 +1995,12 @@ pub const A_CUTOUT_PATHS: u32 = 4;
 pub const A_CUTOUT_EMITTERS: u32 = 8;
 pub const A_FAR_EMITTERS: u32 = 16;
 pub const A_CUTOUT_DEEP: u32 = 32;
+/// Live variance-reduction & primary-glass pass (`pathtrace.wgsl` `A_PATH_REG`): normal-map mip variance roughness
+/// compensation, secondary-bounce roughness floor, clear-glass primary chain with deterministic outer Fresnel
+/// reflection split, and cross-frame reservoir / joint-guide specular reuse.
+pub const A_PATH_REG: u32 = 64;
 /// All of them: what a live view takes unless it asks otherwise (`GpuOptions::approx`).
-pub const A_LIVE: u32 = 63;
+pub const A_LIVE: u32 = 127;
 
 // Kernel features (`override FEAT` in pathtrace.wgsl).
 pub const F_MASKED: u32 = 1;
@@ -4453,7 +4457,7 @@ mod tests {
         }
         let wgsl = include_str!("../shaders/pathtrace.wgsl");
         // The live approximations: one bit each, the shader's the same, `A_LIVE` all of them.
-        let approx = [("A_GLASS_SHADOWS", A_GLASS_SHADOWS), ("A_MEDIA_SHADOWS", A_MEDIA_SHADOWS), ("A_CUTOUT_PATHS", A_CUTOUT_PATHS), ("A_CUTOUT_EMITTERS", A_CUTOUT_EMITTERS), ("A_FAR_EMITTERS", A_FAR_EMITTERS), ("A_CUTOUT_DEEP", A_CUTOUT_DEEP)];
+        let approx = [("A_GLASS_SHADOWS", A_GLASS_SHADOWS), ("A_MEDIA_SHADOWS", A_MEDIA_SHADOWS), ("A_CUTOUT_PATHS", A_CUTOUT_PATHS), ("A_CUTOUT_EMITTERS", A_CUTOUT_EMITTERS), ("A_FAR_EMITTERS", A_FAR_EMITTERS), ("A_CUTOUT_DEEP", A_CUTOUT_DEEP), ("A_PATH_REG", A_PATH_REG)];
         assert_eq!(approx.iter().fold(0, |all, a| { assert!(a.1.is_power_of_two() && all & a.1 == 0, "{} = {}", a.0, a.1); all | a.1 }), A_LIVE);
         let declared: Vec<&str> = wgsl.lines().filter(|l| l.starts_with("const A_")).collect();
         assert_eq!(declared.len(), approx.len());
@@ -4462,7 +4466,7 @@ mod tests {
         }
         // (The render tests' names for them: tests/render/lib.ts `APPROX`.)
         let lib = include_str!("../../tests/render/lib.ts");
-        for (name, bit) in [("glassShadows", A_GLASS_SHADOWS), ("mediaShadows", A_MEDIA_SHADOWS), ("cutoutPaths", A_CUTOUT_PATHS), ("cutoutEmitters", A_CUTOUT_EMITTERS), ("farEmitters", A_FAR_EMITTERS), ("cutoutDeep", A_CUTOUT_DEEP)] {
+        for (name, bit) in [("glassShadows", A_GLASS_SHADOWS), ("mediaShadows", A_MEDIA_SHADOWS), ("cutoutPaths", A_CUTOUT_PATHS), ("cutoutEmitters", A_CUTOUT_EMITTERS), ("farEmitters", A_FAR_EMITTERS), ("cutoutDeep", A_CUTOUT_DEEP), ("pathRegularization", A_PATH_REG)] {
             assert!(lib.contains(&format!("{name}: {bit},")), "{name}: tests/render/lib.ts and gpu.rs differ");
         }
         assert!(lib.contains(&format!("all: {A_LIVE},")));

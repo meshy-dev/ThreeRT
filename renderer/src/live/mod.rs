@@ -878,16 +878,17 @@ impl LiveCore {
         (self.kernel_bg, self.tl_kernel_bg) = kernel_bind_groups(&self.g, &self.targets);
     }
 
-    /// Room for a frame's camera hits at `pixels` traced pixels: 32 bytes each, 96 more for a mirror chain in a
-    /// scene that has a mirror (`gpu::F_MIRROR`; pathtrace.wgsl `Chain`: without the room the first pass follows no
-    /// mirror), and the surface the paths find there (`gpu::SURFACE_BYTES`: without the room the paths light it
-    /// themselves). The buffer follows the traced size, a quarter larger than asked, as `finish`'s records do.
+    /// Room for a frame's camera hits at `pixels` traced pixels: 32 bytes each, 96 more for a primary chain in a
+    /// scene with a mirror or glass (`gpu::F_MIRROR | gpu::F_GLASS`; pathtrace.wgsl `Chain`: without the room the first
+    /// pass follows neither), and the surface the paths find there (`gpu::SURFACE_BYTES`: without the room the paths
+    /// light it themselves). The buffer follows the traced size, a quarter larger than asked, as `finish`'s records do.
     pub(super) fn ensure_first(&mut self, pixels: u64) {
-        let each = if self.sc.up.kernel.features & gpu::F_MIRROR != 0 { 128 } else { 32 } + if self.direct_pass { gpu::SURFACE_BYTES } else { 0 };
+        let each = if self.sc.up.kernel.features & (gpu::F_MIRROR | gpu::F_GLASS) != 0 { 128 } else { 32 } + if self.direct_pass { gpu::SURFACE_BYTES } else { 0 };
         if self.targets.kernel.first.size >= pixels * each {
             return;
         }
-        self.targets.grow_first(&self.g, &self.passes, (pixels + pixels / 4).min(self.w as u64 * self.h as u64) * each);
+        let cap_pixels = (pixels + pixels / 4).min(self.w as u64 * self.h as u64).max(1);
+        self.targets.grow_first(&self.g, &self.passes, cap_pixels * each);
         // (The merged layout's cache is in the buffer made again: the view's cache is that one from here, empty, and
         // nothing of the frames before stands.)
         if self.g.merged {
@@ -911,41 +912,47 @@ impl LiveCore {
     }
 
     /// Sizes `reservoirs` on `PipelineTier::Native` for three per-pixel reservoir banks (`direct_temporal` -> `direct`:
-    /// two temporal ping-pong banks plus the current-frame intermediate bank, 9 vec4s per pixel), with a quarter
-    /// headroom so dynamic-resolution steps keep temporal reservoir history intact.
-    pub(super) fn ensure_light_reservoirs(&mut self, pixels: u64, active: bool) {
-        if !self.g.is_native_tier() || !active {
-            if !self.g.is_native_tier() {
-                self.lreuse_cap = 0;
-            }
+    /// two temporal ping-pong banks plus the current-frame intermediate bank, 9 vec4s per pixel) and, when a joint
+    /// denoiser asks for surface guides (`guides`), two vec4s per pixel after them for the 9-tap specular-ray resolve
+    /// (`pathtrace.wgsl` `jspec_at`), with a quarter headroom so dynamic-resolution steps keep temporal history intact.
+    pub(super) fn ensure_light_reservoirs(&mut self, pixels: u64, lreuse: bool, guides: bool) {
+        if !self.g.is_native_tier() {
+            self.lreuse_cap = 0;
+            return;
+        }
+        if !lreuse && !guides {
             return;
         }
         let Some(cur) = &self.targets.kernel.reservoirs else { return };
-        let cap = (pixels + pixels / 4).min(self.w as u64 * self.h as u64).max(self.lreuse_cap as u64);
-        let vecs = 9 * cap;
-        if !self.g.buffer_fits(vecs * 16) {
-            if !self.g.buffer_fits(9 * pixels * 16) {
-                self.lreuse_cap = 0;
-                return;
-            }
-            let exact = pixels as u32;
-            if cur.size < 9 * pixels * 16 {
-                self.targets.grow_reservoirs(&self.g, 9 * pixels);
-                (self.kernel_bg, self.tl_kernel_bg) = kernel_bind_groups(&self.g, &self.targets);
-            }
-            if self.lreuse_cap != exact {
-                self.lreuse_cap = exact;
-                self.lreuse_fresh = true;
-            }
+        let cap_pixels = (pixels + pixels / 4).min(self.w as u64 * self.h as u64).max(1);
+        let want_cap = if lreuse { cap_pixels.max(self.lreuse_cap as u64) } else { self.lreuse_cap as u64 };
+        let jspec_need = if guides { 2 * pixels } else { 0 };
+        let jspec_alloc = if guides { 2 * cap_pixels } else { 0 };
+        let can_fit = self.g.buffer_fits((9 * want_cap + jspec_alloc) * 16);
+        let target_cap = if can_fit {
+            want_cap
+        } else if lreuse && self.g.buffer_fits((9 * pixels + jspec_need) * 16) {
+            pixels
+        } else {
+            0
+        };
+        let alloc_vecs = 9 * target_cap + if can_fit { jspec_alloc } else { jspec_need };
+        if !self.g.buffer_fits(alloc_vecs * 16) {
+            self.lreuse_cap = 0;
             return;
         }
-        if cur.size < vecs * 16 {
-            self.targets.grow_reservoirs(&self.g, vecs);
+        let needed_vecs = 9 * target_cap + jspec_need;
+        if cur.size < needed_vecs * 16 {
+            self.targets.grow_reservoirs(&self.g, alloc_vecs.max(16));
             (self.kernel_bg, self.tl_kernel_bg) = kernel_bind_groups(&self.g, &self.targets);
         }
-        let grown = (self.targets.kernel.reservoirs.as_ref().unwrap().size / (9 * 16)) as u32;
-        if self.lreuse_cap == 0 || self.lreuse_cap < pixels as u32 {
-            self.lreuse_cap = grown;
+        if lreuse && (self.lreuse_cap == 0 || self.lreuse_cap < pixels as u32 || self.lreuse_cap != target_cap as u32) {
+            if target_cap as u32 != self.lreuse_cap {
+                self.lreuse_cap = target_cap as u32;
+                self.lreuse_fresh = true;
+            }
+        } else if !can_fit && target_cap as u32 != self.lreuse_cap {
+            self.lreuse_cap = target_cap as u32;
             self.lreuse_fresh = true;
         }
     }

@@ -275,7 +275,7 @@ impl LiveCore {
             let (local, casting) = (b.counts[0] - b.counts2[0], b.counts[0] - b.counts2[3]);
             self.direct_pass && (b.counts[1] > 0 || local.min(casting) as usize > gpu::RIS_EXACT)
         };
-        self.ensure_light_reservoirs(iw as u64 * ih as u64, self.light_reuse && has_resampled);
+        self.ensure_light_reservoirs(iw as u64 * ih as u64, self.light_reuse && has_resampled, reconstruction.guides());
         if self.sc.up.translucent.is_some() {
             self.targets.translucent_low(&self.g);
         }
@@ -438,20 +438,30 @@ impl LiveCore {
                 && self.rays
                 && k == 0
                 && self.light_reuse
-                && kernel.approx != 0
+                && (kernel.approx & gpu::A_PATH_REG != 0)
                 && self.lreuse_cap >= iw * ih;
+            let jspec_active = g.is_native_tier()
+                && reconstruction.guides()
+                && self.rays
+                && k == 0
+                && spp.max(1) == 1
+                && (kernel.approx & gpu::A_PATH_REG != 0)
+                && self.targets.kernel.reservoirs.as_ref().is_some_and(|r| {
+                    r.size >= (9 * self.lreuse_cap as u64 + 2 * (iw as u64 * ih as u64)) * 16
+                });
             let prev_valid = multi_lreuse
                 && !self.reset
                 && !cut
                 && !self.lreuse_fresh
                 && self.prev_isz.0 > 0
                 && self.lreuse_cap >= self.prev_isz.0 * self.prev_isz.1;
-            p.ltile2[3] = if multi_lreuse {
-                (self.lreuse_cap << 4)
-                    | 1
+            p.ltile2[3] = if multi_lreuse || jspec_active {
+                (self.lreuse_cap << 5)
+                    | (multi_lreuse as u32)
                     | ((self.frame & 1) << 1)
                     | ((prev_valid as u32) << 2)
                     | ((self.live_lighting() as u32) << 3)
+                    | ((jspec_active as u32) << 4)
             } else {
                 0
             };
@@ -481,7 +491,7 @@ impl LiveCore {
             // (The guides' pass has the parameters first: it runs after what the frame prepares, before the paths.)
             let gp = (decoupled && k == 0).then(|| {
                 let mut gp = p;
-                gp.jitter = [guide_jitter.0, guide_jitter.1, 0.0, 0.0];
+                gp.jitter = [guide_jitter.0, guide_jitter.1, p.jitter[2], 0.0];
                 gp.size = [w, h, p.size[2], p.size[3]];
                 gp.counts2[2] = 0;
                 gp.ltile[0] = 0;

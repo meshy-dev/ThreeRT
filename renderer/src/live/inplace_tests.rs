@@ -5756,3 +5756,160 @@ fn two_pass_reservoir_resampling_cuts_many_light_noise_and_keeps_mean() {
     eprintln!("RESERVOIRS power edit: {before:.2} -> {after:.2}");
     assert!(after < before * 0.65, "dimmed in place without stale light ({before:.2} -> {after:.2})");
 }
+
+/// Primary clear-glass transmission chain (`CHAIN_GLASS`), normal-map mip variance roughness compensation
+/// (`A_PATH_REG`), and specular guide fixes (`surface_guides`, `refl_res.w` hit-distance persistence):
+/// 1. Through a smooth dielectric pane (`transmission = 1`), `first_hit` records `chain = 1` at the pane while G-Buffer
+///    depth and 3D motion vectors track the interior wall behind it, `emit` carries the deterministic outer Fresnel
+///    reflection every 1-spp frame without roulette dropout, decoupled output guides (`scale = 0.5`) agree with full
+///    resolution, and clearing `A_PATH_REG` compiles the chain out cleanly;
+/// 2. Sub-pixel normal-map variance widens filtered microfacet roughness (`emit.w`) under `A_PATH_REG` while leaving
+///    `A_LIVE & !A_PATH_REG` at the material's authored roughness;
+/// 3. Built-in specular filtering persists reflection hit distance in `refl_res.w`, and `surface_guides` preserves
+///    semi-rough glossy hit distance (`rough < 0.65`) and refracts transmitted guides with `1 / eta`.
+#[test]
+fn glass_chain_normal_variance_and_specular_guides_hold_steady() {
+    let presets = crate::default_presets_dir();
+    let open_with = |w: &World, approx: Option<u32>, sz: (u32, u32)| {
+        gpu::Gpu::new_with(gpu::GpuOptions { approx, ..Default::default() })
+            .and_then(|g| LiveCore::new(g, w, Path::new("."), &presets, sz.0, sz.1))
+    };
+
+    // 1. Clear-glass pane at z = 2.5 in front of a movable wall at z = 0, with a bright sign at z = 7 behind the camera.
+    let mut w = world();
+    w.set_visible(11, false).unwrap();
+    w.set_object(10, "wall".into(), None, Kind::Mesh { geometry: 2, material: 1, own_blas: false, materials: vec![] }, true, true).unwrap();
+    w.set_material(70, serde_json::from_value(serde_json::json!({
+        "name": "pane", "color": [1.0, 1.0, 1.0], "opacity": 1.0, "metalness": 0.0, "roughness": 0.01,
+        "emissive": [0.0, 0.0, 0.0], "emissiveIntensity": 0.0, "transmission": 1.0, "ior": 1.5, "doubleSided": true
+    })).unwrap());
+    w.set_object(70, "pane".into(), None, Kind::Mesh { geometry: 2, material: 70, own_blas: false, materials: vec![] }, true, false).unwrap();
+    w.set_transform(70, Vec3::new(0.0, 0.0, 2.5), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+    w.set_material(71, serde_json::from_value(serde_json::json!({
+        "name": "sign", "color": [0.0, 0.0, 0.0], "opacity": 1.0, "metalness": 0.0, "roughness": 1.0,
+        "emissive": [1.0, 0.5, 0.2], "emissiveIntensity": 80.0, "doubleSided": true
+    })).unwrap());
+    w.set_object(71, "sign".into(), None, Kind::Mesh { geometry: 2, material: 71, own_blas: false, materials: vec![] }, true, false).unwrap();
+    w.set_transform(71, Vec3::new(0.0, 0.0, 7.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+
+    let mut live = match open_with(&w, None, (96, 54)) {
+        Ok(c) => c,
+        Err(e) => return eprintln!("skipped: {e}"),
+    };
+    if !live.g.hwrt {
+        return eprintln!("skipped: software traversal");
+    }
+    w.take_changes();
+    live.fixed_dt = Some(1.0 / 60.0);
+    live.render(1, |_, _| {});
+    let (iw, ih) = live.internal_size();
+    let pixels = (iw * ih) as u64;
+    let centre = (ih / 2 * iw + iw / 2) as usize;
+    let read_glass = |c: &LiveCore| -> (Vec<[f32; 8]>, Vec<[f32; 20]>, Vec<[f32; 4]>) {
+        let (f, m) = (&c.targets.kernel.first, &c.targets.kernel.motion);
+        (
+            read_back(c, &f.buffer, f.offset, pixels * 32),
+            read_back(c, &c.targets.accum, 0, pixels * gpu::SAMPLE_BYTES),
+            read_back(c, &m.buffer, m.offset, pixels * 16),
+        )
+    };
+    let (hits, samples, _) = read_glass(&live);
+    let chain = hits[centre][7] as u32 >> 16;
+    assert_eq!(chain, 1, "centre pixel chains through the clear glass pane");
+    assert!(
+        (hits[centre][0] - 2.5).abs() < 0.08 && (samples[centre][3] - 5.0).abs() < 0.12,
+        "glass hit at {}, interior wall optical depth {} (expected ~2.5 and ~5.0)",
+        hits[centre][0],
+        samples[centre][3]
+    );
+    assert!(samples[centre][12] > 2.0, "deterministic outer Fresnel reflection carries the sign behind the camera: emit.r = {}", samples[centre][12]);
+
+    // Move the interior wall +0.25 along X behind the stationary pane: G-Buffer motion tracks the interior wall.
+    w.set_transform(10, Vec3::new(0.25, 0.0, 0.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+    assert!(!live.commit(&mut w).unwrap(), "interior wall moved in place");
+    live.render(1, |_, _| {});
+    let (_, _, motion) = read_glass(&live);
+    let mv = Vec3::new(motion[centre][0], motion[centre][1], motion[centre][2]);
+    assert!(
+        motion[centre][3] > 0.5 && (mv - Vec3::new(-0.25, 0.0, 0.0)).length() < 5e-3,
+        "glass pixel motion tracks interior wall (-0.25, 0, 0), got {:?}",
+        motion[centre]
+    );
+
+    // Decoupled output-grid guides (`scale = 0.5`) follow the same clear-glass chain as full resolution.
+    let full_pic = picture(&mut live, 16);
+    live.set_scale(0.5);
+    let half_pic = picture(&mut live, 16);
+    let (m_full, m_half) = (region_mean(&full_pic, [24, 14, 72, 40]), region_mean(&half_pic, [24, 14, 72, 40]));
+    assert!(
+        m_full > 20.0 && (m_full - m_half).abs() < m_full * 0.12,
+        "decoupled output guides agree through clear glass: full={m_full:.2}, half={m_half:.2}"
+    );
+
+    // Clearing `A_PATH_REG` disables the glass chain cleanly (`chain == 0`, primary depth stays on the pane).
+    let mut exact = open_with(&w, Some(gpu::A_LIVE & !gpu::A_PATH_REG), (96, 54)).unwrap();
+    exact.fixed_dt = Some(1.0 / 60.0);
+    exact.render(1, |_, _| {});
+    let (hits_ex, samples_ex, _) = read_glass(&exact);
+    assert_eq!(hits_ex[centre][7] as u32 >> 16, 0, "clearing A_PATH_REG disables glass chain");
+    assert!((samples_ex[centre][3] - 2.5).abs() < 0.08, "without A_PATH_REG primary depth stays at the pane ({})", samples_ex[centre][3]);
+
+    // 2. High-frequency normal map mip variance widens roughness under `A_PATH_REG`.
+    let mut wn = world();
+    let tex_w = 64u32;
+    let nmap_rgba: Vec<u8> = (0..tex_w * tex_w)
+        .flat_map(|i| if ((i % tex_w) ^ (i / tex_w)) & 1 == 0 { [215u8, 128, 205, 255] } else { [41u8, 128, 205, 255] })
+        .collect();
+    wn.set_texture(
+        9,
+        crate::world::Texture {
+            source: crate::world::TextureSource::Pixels { width: tex_w, height: tex_w, rgba: std::sync::Arc::new(nmap_rgba) },
+            srgb: false,
+            wrap: true,
+            repeat: [32.0, 32.0],
+            offset: [0.0, 0.0],
+        },
+    ).unwrap();
+    wn.set_material(1, serde_json::from_value(serde_json::json!({
+        "name": "bumpy", "color": [0.5, 0.5, 0.5], "opacity": 1.0, "metalness": 0.8, "roughness": 0.03,
+        "emissive": [0.0, 0.0, 0.0], "emissiveIntensity": 0.0,
+        "normalMap": 9, "normalScale": [1.0, 1.0], "doubleSided": true
+    })).unwrap());
+    let mut ln_on = open_with(&wn, None, (96, 54)).unwrap();
+    let mut ln_off = open_with(&wn, Some(gpu::A_LIVE & !gpu::A_PATH_REG), (96, 54)).unwrap();
+    ln_on.render(1, |_, _| {});
+    ln_off.render(1, |_, _| {});
+    let s_on: Vec<[f32; 20]> = read_back(&ln_on, &ln_on.targets.accum, 0, pixels * gpu::SAMPLE_BYTES);
+    let s_off: Vec<[f32; 20]> = read_back(&ln_off, &ln_off.targets.accum, 0, pixels * gpu::SAMPLE_BYTES);
+    let (r_on, r_off) = (s_on[centre][15], s_off[centre][15]);
+    eprintln!("NORMAL VARIANCE ROUGHNESS: off={r_off:.3} -> on={r_on:.3}");
+    assert!(r_off < 0.05 && r_on > 0.15, "filtered normal-map variance widens microfacet roughness ({r_off:.3} -> {r_on:.3})");
+
+    // 3. Specular hit-distance persistence (`refl_res.w`) and joint-denoiser `surface_guides` (`MetalFxDenoised` where available).
+    let mut wg = world();
+    wg.set_material(1, serde_json::from_value(serde_json::json!({
+        "name": "gloss", "color": [0.8, 0.8, 0.8], "opacity": 1.0, "metalness": 1.0, "roughness": 0.30,
+        "emissive": [0.0, 0.0, 0.0], "emissiveIntensity": 0.0, "doubleSided": true
+    })).unwrap());
+    wg.set_object(72, "backdrop".into(), None, Kind::Mesh { geometry: 2, material: 5, own_blas: false, materials: vec![] }, true, false).unwrap();
+    wg.set_transform(72, Vec3::new(0.0, 0.0, 6.5), glam::Quat::IDENTITY, Vec3::splat(3.0)).unwrap();
+    let mut lg = open_with(&wg, None, (256, 144)).unwrap();
+    lg.fixed_dt = Some(1.0 / 60.0);
+    lg.render(1, |_, _| {});
+    let n256 = (256 * 144) as u64;
+    let rr = lg.targets.buf("refl_res");
+    let refl_res: Vec<[f32; 4]> = read_back(&lg, &rr.buffer, rr.offset, n256 * 16);
+    let hit_count = refl_res.iter().filter(|v| v[3] > 0.1 && v[3] < 20.0).count();
+    assert!(hit_count > 50, "stemporal persists specular reflection hit distance in refl_res.w ({hit_count} pixels)");
+
+    #[cfg(metalfx)]
+    {
+        lg.set_reconstruction(Method::MetalFxDenoised);
+        lg.render(1, |_, _| {});
+        if lg.reconstruction() == Method::MetalFxDenoised {
+            let sg_px: Vec<[f32; 20]> = read_back(&lg, &lg.targets.accum, 0, n256 * gpu::SAMPLE_BYTES);
+            let kept = sg_px.iter().filter(|p| p[15] > 0.25 && p[15] < 0.50 && p[19] > 0.1 && p[19] < 20.0).count();
+            assert!(kept > 50, "surface_guides preserves semi-rough glossy spec.w hit distance ({kept} pixels)");
+        }
+    }
+}
