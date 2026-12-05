@@ -2738,6 +2738,65 @@ distance is its surface's): in motion the clamp cuts its light, as the upscaler'
 surface that moves by itself is not recorded either. Dynamic resolution pays for the guides with a lower scale: not
 measured. Not checked on Vulkan, nor in a browser (both of its modules build).
 
+**Where the trace's time goes, and two bounds on it (2026-12-05, after it).** The guides of the entry above made
+the frame a quarter to a third longer (three clips' GPU time 9.7 -> 13.1, 11.2 -> 14.5, 5.4 -> 6.7 ms; two scenes in
+motion 16.2 -> 21.5 and 20.3 -> 27.4). This entry measures where a frame's trace spends it, and keeps what the
+measurements bore out. An M4, 1280 x 720, render scale 0.5 unless said.
+
+- The profile times the trace's passes apart. With `THREERT_PROFILE` each of the kernel's dispatches of a frame's
+  first sample is a compute pass with stamps of its own (`frame.rs` `KERNEL_STAGES`), printed after `trace` as
+  `trace.guides`, `.first_hit`, `.paths`, `.finish`, `.direct`, `.rest`; the trace's own time is from the first
+  one's begin to the last one's end, as it was (20.36 ms for 20.44). Bistro's street view, at rest and walking:
+  guides 3.33 / 3.02, camera hits 1.34 / 1.02, paths 3.88 / 4.66, `finish` 2.05 / 2.69, the resampled lights 2.88 /
+  3.30 of 20.4 / 21.9. Over three render scales each pass is a fixed part and a part by the pixel: the camera hits
+  0.77 ms + 2.4 ns, the paths 0.36 + 15.3, the lights 0.14 + 11.9, `finish` 9.8 ns alone. A kernel pass that
+  returns at its first line costs 0.4 ns a thread: the fixed parts are not the kernel's size.
+- They are the trees. Timed over parts of the frame, the camera hits' pass was 0.26 ms on the picture's left half
+  and 1.09 on the right: a ray through a crown passes many cut-out cards, and under hardware traversal each one
+  passed is a ray query started again. With the kernel's switches that take those queries away (every cutout solid
+  to shadow rays, four steps for a camera ray) the frame was 20.5 -> 18.2 ms: 2.4 ms of it are queries past a
+  cutout, 1.5 of them the camera rays', which are five times what they were before the guides.
+- A bound on them: of the cutouts a ray that sees meets, the eighth stands whole (`A_CUTOUT_DEEP`, a live
+  approximation as the others are, RUNTIME.md's table; software traversal has the same rule). The street view 20.3
+  -> 19.2 ms (guides 3.35 -> 2.70, camera hits 1.33 -> 0.87). The crowd's clip: GPU 13.1 -> 12.1 ms, ΔE against the
+  offline render 3.11 -> 3.12, its change from frame to frame 1.007 -> 0.922; 0.26 % of its pixels are off by more
+  than 8 of 255, all in the crowns. Render tests `cutout/deep` (offline), `-live` (the eighth of ten clear cards is
+  what is seen), `-live-exact`; all three under either traversal.
+- The cache trains a budget of paths a frame (`CACHE_TRAIN_PATHS`, 28,800), not an eighth of the traced pixels.
+  `finish` is nearly all training (an eighth of the tiles 2.05 ms, a sixteenth 0.97, none 12.65: every lookup then
+  finds its voxel cold), and an eighth of a grid grows with the grid, while the cache's voxels are sized by the angle
+  they are seen under and do not. The budget is what a grid of 640 x 360 had, so the frame at scale 0.5 is as it
+  was; at scale 0.75 it is 37.1 -> 33.9 ms, at 1.0 56.2 -> 49.0. Three clips at scale 1.0: the frame -4 to -11 %;
+  two pictures as they were, and Zero Day's ΔE 2.48 -> 2.61 with its change from frame to frame +6 %, where the
+  cache keeps four frames of samples because the lighting never rests, and the larger grid's paths were more of
+  them.
+- Against main at scale 0.5, both changes: two scenes in motion, the frame 21.48 -> 20.27 ms (Bistro) and 27.40 ->
+  27.27 (Zero Day); mean ΔE over their offline moments 2.82 -> 2.83 and 4.56 -> 4.56, detail the same, the change at
+  rest the same or less; what a moving object leaves behind the same (ratio 1.000), the camera's bench and the ten
+  lighting edits the same. Unit suite 299 (one new), render suite 283 (three new).
+
+Tried and not kept, each built and measured.
+- The cutouts' maps for every ray that asks an alpha (a cell all there stops it, one all gone lets it by, a part of
+  both is asked of the texture). In the query's candidate loop the guides' pass was 3.34 -> 5.84 ms and the camera
+  hits 1.35 -> 3.39: every cutout triangle along the whole ray comes back to the shader. In front of the alpha
+  test, the queries as they are: no change. The cost is the query, not the texture.
+- The lighting of a part of the traced pixels a frame (of each 2 x 2 block one, two or three in turn; the others'
+  guides from the first pass's hits, their lighting from the lit ones around them by the surfaces' likeness, counted
+  for a sixteenth of a sample in a history that has one). The frame -5 % at three of four, -15 to -17 % at two,
+  -26 to -29 % at one. At the same frame time a lower render scale is the better picture: in motion, mean ΔE of the
+  two scenes 3.11 / 5.58 at half the pixels against 3.02 / 4.95 at scale 0.42, and 2.94 / 5.04 at three of four
+  against 2.90 / 4.72 at scale 0.46, the detail equal. The output has its guides at its own resolution, so the
+  traced grid already is lighting below them, and its scale lowers every cost of the grid, where lighting a part of
+  it keeps the camera hits and the denoiser whole, adds a pass and halves each pixel's own samples.
+- Half the cache's training at scale 0.5: the frame -5 to -6 %, Zero Day's ΔE +9 %.
+
+Not done. The render scale is now the lighting's rate and its slope is gentle (in motion, scale 0.5 / 0.46 / 0.42:
+the frame 21.2 / 19.1 / 17.1 ms and 27.3 / 24.6 / 22.4, mean ΔE 2.82 / 2.90 / 3.02 and 4.56 / 4.72 / 4.95, detail
+0.563 / 0.549 / 0.541 and 0.520 / 0.506 / 0.492): the default scale and dynamic resolution's floor are as they were.
+The queries past a cutout that are left (about 1.3 ms of that view) want what this renderer does not have: opacity
+micromaps in the acceleration structure, or a first hit that is rasterised. The twelve clips against offline were
+not run. Not checked on Vulkan, nor in a browser (both of its modules build).
+
 **The live passes from one place (2026-11-14, after it).** A buffer and a pass more (the locks' carry, above) took
 seven edits that had to agree: the declaration in live.wgsl, the bind group layout's entries, the pass list, the
 buffers' sizes and order, the bind group's entries, the dispatch grid (in two copies), and the merged layout's table.
