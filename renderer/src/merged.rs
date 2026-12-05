@@ -46,9 +46,9 @@ pub const DEFERRED_BINDING: u32 = 9;
 /// A live frame's camera hits (`gpu::KernelBufs::first`; pathtrace.wgsl `first_hits`) in the layout as written; in
 /// the merged one a section (`heap::Live::First`).
 pub const FIRST_BINDING: u32 = 10;
-/// Native tier's extra group-1 scratch buffer (`gpu::KernelBufs::scratch`; pathtrace.wgsl `scratch`), omitted in the
-/// merged layout and on `PipelineTier::WebCompat`.
-pub const SCRATCH_BINDING: u32 = 11;
+/// Native tier's dedicated group-1 reservoir buffer (`gpu::KernelBufs::reservoirs`; pathtrace.wgsl `reservoirs`),
+/// omitted in the merged layout and on `PipelineTier::WebCompat`.
+pub const RESERVOIRS_BINDING: u32 = 11;
 
 #[cfg(test)]
 mod tests {

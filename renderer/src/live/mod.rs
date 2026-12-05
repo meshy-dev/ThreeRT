@@ -315,6 +315,11 @@ pub struct LiveCore {
     /// own, after the paths (true; pathtrace.wgsl `direct`). THREERT_DIRECT_PASS=0, for A/B: the paths light the
     /// hit themselves, as they do in a scene without such lights.
     direct_pass: bool,
+    /// Native two-pass spatiotemporal reservoir resampling (`direct_temporal` -> `direct`; default true on
+    /// `PipelineTier::Native`, `THREERT_LIGHT_REUSE=0` disables).
+    pub light_reuse: bool,
+    pub(super) lreuse_cap: u32,
+    pub(super) lreuse_fresh: bool,
     /// 0 lit, 1 base color, 2 world normal, 3 lit without denoiser, 4 raw sample, 5 history length, 6 diffuse,
     /// 7 specular, 8 deterministic direct light (THREERT_VIEW_MODE at start: e.g. bench-temporal per signal).
     pub view_mode: u32,
@@ -606,7 +611,7 @@ impl LiveCore {
         let mut core = LiveCore {
             kernel: None,
             more_features: Default::default(),
-            reconstructor, quality: Quality::Native, frame_generation: FrameGeneration::Off, latency: Latency::Auto, rendering_control: None, pending_emitters: vec![], weights_dirty: true, weights: None, slot_used: false, flipped: vec![], top_builds: 0, particle_spawns: Default::default(), grid_sources: Default::default(), g, passes, targets, sc, view, env, presets: presets.to_path_buf(), assets: assets.to_path_buf(), w, h, seq: 0, aspect: w as f32 / h as f32, cam, prev_cam: cam, frame: 0, history_len: 0.0, reset: true, bloom: Default::default(), vignette: 0.0, post: [0.0; 4], blur: (0.0, 0.0), inflight: Default::default(), gpu_ms: 0.0, gpu_frame: 0, gpu_trace_ms: 0.0, edit_ms: 0.0, instanced_ms: 0.0, build_ms: 0.0, edit_split: EditSplit::default(), rebuild_ms: 0.0, fallback: None, fallbacks: 0, bounces: 4, rays: true, direct_pass: std::env::var("THREERT_DIRECT_PASS").map_or(true, |v| v != "0"), view_mode: std::env::var("THREERT_VIEW_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0), fixed_dt: None, triangles, scene_name, time: 0.0, frame_dt: 1.0 / 60.0, last_frame: Instant::now(), post_key: String::new(), render_scale: 1.0, dynamic_res: false, min_scale: MIN_SCALE, display_scale: 1.0, over_budget: (0, 0), born: Instant::now(), governed: Instant::now(), profile, timer, cache, kernel_bg, tl_kernel_bg, emitters_moved: false, emitters_reweigh: false,  pose_spans: vec![], pose_reposed: false, inst_moving: vec![], inst_moved: false, prev_isz: (0, 0), prev_decoupled: false, light_tiles: None, lit_changed: 0, spark_lights: false, shown_spp: 1, cpu_skin_ms: 0.0, cpu_upload_ms: 0.0, gpu_blas_ms: 0.0, cpu_wait_ms: 0.0, guard_trips: guard_read.as_ref().map(|_| 0), guard_read };
+            reconstructor, quality: Quality::Native, frame_generation: FrameGeneration::Off, latency: Latency::Auto, rendering_control: None, pending_emitters: vec![], weights_dirty: true, weights: None, slot_used: false, flipped: vec![], top_builds: 0, particle_spawns: Default::default(), grid_sources: Default::default(), g, passes, targets, sc, view, env, presets: presets.to_path_buf(), assets: assets.to_path_buf(), w, h, seq: 0, aspect: w as f32 / h as f32, cam, prev_cam: cam, frame: 0, history_len: 0.0, reset: true, bloom: Default::default(), vignette: 0.0, post: [0.0; 4], blur: (0.0, 0.0), inflight: Default::default(), gpu_ms: 0.0, gpu_frame: 0, gpu_trace_ms: 0.0, edit_ms: 0.0, instanced_ms: 0.0, build_ms: 0.0, edit_split: EditSplit::default(), rebuild_ms: 0.0, fallback: None, fallbacks: 0, bounces: 4, rays: true, direct_pass: std::env::var("THREERT_DIRECT_PASS").map_or(true, |v| v != "0"), light_reuse: std::env::var("THREERT_LIGHT_REUSE").map_or(true, |v| v != "0"), lreuse_cap: 0, lreuse_fresh: true, view_mode: std::env::var("THREERT_VIEW_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0), fixed_dt: None, triangles, scene_name, time: 0.0, frame_dt: 1.0 / 60.0, last_frame: Instant::now(), post_key: String::new(), render_scale: 1.0, dynamic_res: false, min_scale: MIN_SCALE, display_scale: 1.0, over_budget: (0, 0), born: Instant::now(), governed: Instant::now(), profile, timer, cache, kernel_bg, tl_kernel_bg, emitters_moved: false, emitters_reweigh: false,  pose_spans: vec![], pose_reposed: false, inst_moving: vec![], inst_moved: false, prev_isz: (0, 0), prev_decoupled: false, light_tiles: None, lit_changed: 0, spark_lights: false, shown_spp: 1, cpu_skin_ms: 0.0, cpu_upload_ms: 0.0, gpu_blas_ms: 0.0, cpu_wait_ms: 0.0, guard_trips: guard_read.as_ref().map(|_| 0), guard_read };
         core.spark_lights = core.sc.tables.emitter_tris.iter().any(|e| e.nominal);
         core.apply_post();
         Ok(core)
@@ -781,6 +786,7 @@ impl LiveCore {
         self.cam = self.view.camera;
         self.prev_cam = self.cam;
         self.reset = true;
+        self.lreuse_fresh = true;
         Ok(())
     }
 
@@ -812,6 +818,7 @@ impl LiveCore {
 
     pub fn reset_history(&mut self) {
         self.reset = true;
+        self.lreuse_fresh = true;
     }
 
     /// The next picture of a stream texture (a material's `StreamTexture`, by its name): a screen in the scene shows
@@ -892,15 +899,55 @@ impl LiveCore {
         (self.kernel_bg, self.tl_kernel_bg) = kernel_bind_groups(&self.g, &self.targets);
     }
 
-    /// Ensures the native tier's group-1 scratch buffer (`gpu::KernelBufs::scratch`) holds at least `vecs` vec4s and
-    /// rebinds group 1 when grown; no-op on `PipelineTier::WebCompat`.
-    pub fn ensure_scratch(&mut self, vecs: u64) {
-        let Some(s) = &self.targets.kernel.scratch else { return };
-        if s.size >= vecs * 16 {
+    /// Ensures the native tier's group-1 reservoir buffer (`gpu::KernelBufs::reservoirs`) holds at least `vecs` vec4s
+    /// and rebinds group 1 when grown; no-op on `PipelineTier::WebCompat`.
+    pub fn ensure_reservoirs(&mut self, vecs: u64) {
+        let Some(r) = &self.targets.kernel.reservoirs else { return };
+        if r.size >= vecs * 16 {
             return;
         }
-        self.targets.grow_scratch(&self.g, vecs + vecs / 4);
+        self.targets.grow_reservoirs(&self.g, vecs + vecs / 4);
         (self.kernel_bg, self.tl_kernel_bg) = kernel_bind_groups(&self.g, &self.targets);
+    }
+
+    /// Sizes `reservoirs` on `PipelineTier::Native` for three per-pixel reservoir banks (`direct_temporal` -> `direct`:
+    /// two temporal ping-pong banks plus the current-frame intermediate bank, 9 vec4s per pixel), with a quarter
+    /// headroom so dynamic-resolution steps keep temporal reservoir history intact.
+    pub(super) fn ensure_light_reservoirs(&mut self, pixels: u64, active: bool) {
+        if !self.g.is_native_tier() || !active {
+            if !self.g.is_native_tier() {
+                self.lreuse_cap = 0;
+            }
+            return;
+        }
+        let Some(cur) = &self.targets.kernel.reservoirs else { return };
+        let cap = (pixels + pixels / 4).min(self.w as u64 * self.h as u64).max(self.lreuse_cap as u64);
+        let vecs = 9 * cap;
+        if !self.g.buffer_fits(vecs * 16) {
+            if !self.g.buffer_fits(9 * pixels * 16) {
+                self.lreuse_cap = 0;
+                return;
+            }
+            let exact = pixels as u32;
+            if cur.size < 9 * pixels * 16 {
+                self.targets.grow_reservoirs(&self.g, 9 * pixels);
+                (self.kernel_bg, self.tl_kernel_bg) = kernel_bind_groups(&self.g, &self.targets);
+            }
+            if self.lreuse_cap != exact {
+                self.lreuse_cap = exact;
+                self.lreuse_fresh = true;
+            }
+            return;
+        }
+        if cur.size < vecs * 16 {
+            self.targets.grow_reservoirs(&self.g, vecs);
+            (self.kernel_bg, self.tl_kernel_bg) = kernel_bind_groups(&self.g, &self.targets);
+        }
+        let grown = (self.targets.kernel.reservoirs.as_ref().unwrap().size / (9 * 16)) as u32;
+        if self.lreuse_cap == 0 || self.lreuse_cap < pixels as u32 {
+            self.lreuse_cap = grown;
+            self.lreuse_fresh = true;
+        }
     }
 
     /// The view at another size (its host's window, in pixels): the targets that follow the size are made again
@@ -925,7 +972,7 @@ impl LiveCore {
         self.g.set_accum(&mut self.sc.up, &self.targets.accum);
         self.apply_post();
         // As a new view: no history, no frame before this one.
-        (self.reset, self.prev_isz) = (true, (0, 0));
+        (self.reset, self.prev_isz, self.lreuse_cap, self.lreuse_fresh) = (true, (0, 0), 0, true);
         Ok(())
     }
 

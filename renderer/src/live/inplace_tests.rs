@@ -5615,6 +5615,7 @@ fn a_camera_hits_lights_in_their_own_pass_are_the_paths() {
             }
         };
         live.direct_pass = apart;
+        live.light_reuse = false;
         live.set_scale(scale);
         let p = picture(&mut live, 32);
         let made = live.g.kernel_passes_made().contains(&"direct");
@@ -5635,8 +5636,8 @@ fn a_camera_hits_lights_in_their_own_pass_are_the_paths() {
 }
 
 /// Devices with hardware ray queries and >= 16 storage buffers per stage select `PipelineTier::Native` automatically
-/// (binding `KernelBufs::scratch` and reporting `"tier": "native"`), while `GpuOptions { tier: Some(WebCompat) }`
-/// selects the browser-compatible tier (`scratch` unbound, `"tier": "web-compat"`) and renders the same picture.
+/// (binding `KernelBufs::reservoirs` and reporting `"tier": "native"`), while `GpuOptions { tier: Some(WebCompat) }`
+/// selects the browser-compatible tier (`reservoirs` unbound, `"tier": "web-compat"`) and renders the same picture.
 #[test]
 fn tiered_pipeline_routes_native_and_web_automatically() {
     let presets = crate::default_presets_dir();
@@ -5654,19 +5655,104 @@ fn tiered_pipeline_routes_native_and_web_automatically() {
     let w = world();
     let mut native = LiveCore::new(g_auto, &w, Path::new("."), &presets, 96, 54).unwrap();
     let mut compat = LiveCore::new(g_web, &w, Path::new("."), &presets, 96, 54).unwrap();
-    assert!(native.targets.kernel.scratch.is_some(), "Native tier allocates group-1 scratch buffer");
-    assert!(compat.targets.kernel.scratch.is_none(), "WebCompat tier omits group-1 scratch buffer");
+    assert!(native.targets.kernel.reservoirs.is_some(), "Native tier allocates group-1 reservoir buffer");
+    assert!(compat.targets.kernel.reservoirs.is_none(), "WebCompat tier omits group-1 reservoir buffer");
     assert_eq!(native.meta()["tier"], "native");
     assert_eq!(compat.meta()["tier"], "web-compat");
 
-    native.ensure_scratch(96 * 54 * 2);
-    assert!(native.targets.kernel.scratch.as_ref().unwrap().size >= 96 * 54 * 2 * 16, "Native scratch buffer grows on demand");
-    compat.ensure_scratch(96 * 54 * 2);
-    assert!(compat.targets.kernel.scratch.is_none(), "WebCompat ensure_scratch stays unbound");
+    native.ensure_reservoirs(96 * 54 * 2);
+    assert!(native.targets.kernel.reservoirs.as_ref().unwrap().size >= 96 * 54 * 2 * 16, "Native reservoir buffer grows on demand");
+    compat.ensure_reservoirs(96 * 54 * 2);
+    assert!(compat.targets.kernel.reservoirs.is_none(), "WebCompat ensure_reservoirs stays unbound");
 
     let (pn, pw) = (picture(&mut native, 24), picture(&mut compat, 24));
     let (mn, mw, diff) = (region_mean(&pn, [0, 0, 96, 54]), region_mean(&pw, [0, 0, 96, 54]), apart(&pn, &pw));
     eprintln!("TIERS: native mean={mn:.2}, web-compat mean={mw:.2}, apart={diff:.3}");
+    assert!(native.g.kernel_passes_made().contains(&"direct_temporal"), "Native tier compiles direct_temporal");
+    assert!(!compat.g.kernel_passes_made().contains(&"direct_temporal"), "WebCompat tier omits direct_temporal");
     assert!(mn > 15.0 && mw > 15.0, "both tiers render a lit image ({mn:.2} vs {mw:.2})");
     assert!(diff < 2.0, "tiers agree on the rendered image ({diff:.3} steps)");
+}
+
+/// Native two-pass spatiotemporal reservoir resampling (`direct_temporal` -> `direct`) lowers 1-spp raw sample flicker
+/// across frames in a scene with many shadow-casting local lights and small emitters, preserves the converged mean
+/// radiance, and follows an in-place lighting edit without stale history.
+#[test]
+fn two_pass_reservoir_resampling_cuts_many_light_noise_and_keeps_mean() {
+    let presets = crate::default_presets_dir();
+    let open_gpu = || gpu::Gpu::new_with(gpu::GpuOptions::default());
+    let g_probe = match open_gpu() {
+        Ok(g) if g.is_native_tier() => g,
+        other => return eprintln!("skipped: {}", other.map_or_else(|e| e.to_string(), |_| "not on Native tier".into())),
+    };
+    drop(g_probe);
+
+    let build_world = || {
+        let mut w = world();
+        w.set_visible(12, false).unwrap();
+        w.set_visible(20, false).unwrap();
+        w.set_material(6, serde_json::from_value(serde_json::json!({ "name": "emit", "color": [0.0, 0.0, 0.0], "opacity": 1, "metalness": 0, "roughness": 1, "emissive": [1.0, 0.82, 0.6], "emissiveIntensity": 2500.0, "doubleSided": true })).unwrap());
+        w.set_geometry(7, Geometry { positions: vec![-0.01, -0.01, 0.0, 0.01, -0.01, 0.0, 0.01, 0.01, 0.0, -0.01, 0.01, 0.0], normals: [0.0, 0.0, 1.0].repeat(4), uvs: vec![0.0; 8], indices: vec![0, 1, 2, 0, 2, 3], groups: vec![], colors: vec![] }).unwrap();
+        for i in 0..24u32 {
+            w.set_object(100 + i, format!("card {i}"), None, Kind::Mesh { geometry: 7, material: 6, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(100 + i, Vec3::new(-0.9 + 0.36 * (i % 6) as f32, -0.6 + 0.4 * (i / 6) as f32, 0.25), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        }
+        for i in 0..28u32 {
+            let lamp = serde_json::from_value(serde_json::json!({ "type": "point", "color": [0.7, 0.85, 1.0], "castShadow": true, "intensity": 18.0, "radius": 0.02, "range": 0.0 })).unwrap();
+            w.set_object(200 + i, format!("lamp {i}"), None, Kind::Light(lamp), true, false).unwrap();
+            w.set_transform(200 + i, Vec3::new(-1.05 + 0.35 * (i % 7) as f32, -0.65 + 0.43 * (i / 7) as f32, 0.7), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        }
+        w
+    };
+
+    let measure_raw = |reuse: bool| -> (f64, f64, u32) {
+        let w = build_world();
+        let mut live = LiveCore::new(open_gpu().unwrap(), &w, Path::new("."), &presets, 96, 54).unwrap();
+        live.light_reuse = reuse;
+        live.fixed_dt = Some(1.0 / 60.0);
+        live.set_reconstruction(Method::Off);
+        for _ in 0..8 {
+            let _ = picture(&mut live, 1);
+        }
+        let mut prev = picture(&mut live, 1);
+        let mut flicker = 0.0;
+        let mut mean_sum = region_mean(&prev, [8, 8, 88, 46]);
+        let frames = 16;
+        for _ in 0..frames {
+            let next = picture(&mut live, 1);
+            mean_sum += region_mean(&next, [8, 8, 88, 46]);
+            let rms = (prev.chunks_exact(4).zip(next.chunks_exact(4)).map(|(a, b)| {
+                let da = (a[0] as f64 + a[1] as f64 + a[2] as f64) / 3.0;
+                let db = (b[0] as f64 + b[1] as f64 + b[2] as f64) / 3.0;
+                (da - db) * (da - db)
+            }).sum::<f64>() / (96.0 * 54.0)).sqrt();
+            flicker += rms / frames as f64;
+            prev = next;
+        }
+        (flicker, mean_sum / (frames + 1) as f64, live.lreuse_cap)
+    };
+
+    let (fl_on, mean_on, cap_on) = measure_raw(true);
+    let (fl_off, mean_off, _) = measure_raw(false);
+    eprintln!("RESERVOIRS (1-spp raw): flicker {fl_off:.2} -> {fl_on:.2}, mean {mean_off:.2} vs {mean_on:.2}, cap={cap_on}");
+    assert!(cap_on >= 96 * 54, "reservoir capacity covers traced grid ({cap_on})");
+    assert!(mean_on > 20.0 && (mean_on - mean_off).abs() < 2.5, "unbiased mean preserved ({mean_on:.2} vs {mean_off:.2})");
+    assert!(fl_on < fl_off * 0.88, "1-spp frame-to-frame flicker reduced ({fl_off:.2} -> {fl_on:.2})");
+
+    // Turning off emitters and half the point lights in place lowers the lit picture promptly.
+    let mut w = build_world();
+    let mut live = LiveCore::new(open_gpu().unwrap(), &w, Path::new("."), &presets, 96, 54).unwrap();
+    live.fixed_dt = Some(1.0 / 60.0);
+    w.take_changes();
+    let before = region_mean(&picture(&mut live, 24), [8, 8, 88, 46]);
+    for i in 0..24u32 {
+        w.set_power(100 + i, 0.0).unwrap();
+    }
+    for i in 0..20u32 {
+        w.set_power(200 + i, 0.0).unwrap();
+    }
+    assert!(!live.commit(&mut w).unwrap(), "power edit in place");
+    let after = region_mean(&picture(&mut live, 24), [8, 8, 88, 46]);
+    eprintln!("RESERVOIRS power edit: {before:.2} -> {after:.2}");
+    assert!(after < before * 0.65, "dimmed in place without stale light ({before:.2} -> {after:.2})");
 }

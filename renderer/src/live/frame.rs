@@ -183,6 +183,9 @@ impl LiveCore {
         }
         // (What a frame asks: as the load makes them, and the guides and the translucency pass where it has them.)
         let mut passes: Vec<&'static str> = vec!["first_hit", "direct"];
+        if self.g.is_native_tier() {
+            passes.push("direct_temporal");
+        }
         if !self.g.merged {
             passes.push("finish");
         }
@@ -267,6 +270,12 @@ impl LiveCore {
         }
         self.ensure_first(iw as u64 * ih as u64);
         self.ensure_deferred(iw as u64 * ih as u64);
+        let has_resampled = {
+            let b = &self.sc.base;
+            let (local, casting) = (b.counts[0] - b.counts2[0], b.counts[0] - b.counts2[3]);
+            self.direct_pass && (b.counts[1] > 0 || local.min(casting) as usize > gpu::RIS_EXACT)
+        };
+        self.ensure_light_reservoirs(iw as u64 * ih as u64, self.light_reuse && has_resampled);
         if self.sc.up.translucent.is_some() {
             self.targets.translucent_low(&self.g);
         }
@@ -365,7 +374,8 @@ impl LiveCore {
         let first = g.kernel_pass(kernel, "first_hit");
         // The output grid's guides (pathtrace.wgsl `guides`), where the output is composed from them.
         let out_guides = g.kernel_pass(kernel, if decoupled { "guides" } else { "first_hit" });
-        // The lights a camera hit resamples, after a sample's paths (pathtrace.wgsl `direct`).
+        // The lights a camera hit resamples, after a sample's paths (`direct_temporal` -> `direct` on Native).
+        let direct_temporal = g.is_native_tier().then(|| g.kernel_pass(kernel, "direct_temporal"));
         let direct = g.kernel_pass(kernel, "direct");
         // This frame's sub-pixel jitter (Halton 2, 3), every camera ray's: 8 phases at
         // full resolution, as many more as an output pixel has fewer traced ones (8 / scale^2: the upscaler needs each
@@ -399,6 +409,8 @@ impl LiveCore {
         let mut weighed = false;
         // (The trace's parts a profile timed this frame: a bit a stage of KERNEL_STAGES.)
         let mut staged = 0u32;
+        let mut ran_lreuse = false;
+        let prev_cu = self.prev_cam.uniform(self.aspect);
         for k in 0..spp.max(1) {
             let mut p = self.sc.base;
             p.motion[1] = reconstruction.raw_signal() as u32 as f32;
@@ -406,6 +418,9 @@ impl LiveCore {
                 (p.ltile[0], p.ltile[1], p.ltile[2]) = (1, row, at);
                 p.ltile2 = [size.0, size.1, 0, 0];
                 p.lt_cam = cam;
+            } else if !self.reset && self.prev_isz.0 > 0 {
+                p.ltile2 = [self.prev_isz.0, self.prev_isz.1, 0, 0];
+                p.lt_cam = [prev_cu.pos, prev_cu.fwd, prev_cu.right, prev_cu.up];
             }
             // Software traversal's units as edits left them: the top tree's root and how many it holds (trace_units.wgsl).
             // (The output's pixels: where its guides start in the direct light's buffer, pathtrace.wgsl `guide_at`.)
@@ -418,6 +433,28 @@ impl LiveCore {
             // `local_lights`). The kernel's paths leave their surfaces for it when told so.
             let (local, casting) = (p.counts[0] - p.counts2[0], p.counts[0] - p.counts2[3]);
             let apart = self.direct_pass && (p.counts[1] > 0 || local.min(casting) as usize > gpu::RIS_EXACT);
+            let multi_lreuse = g.is_native_tier()
+                && apart
+                && self.rays
+                && k == 0
+                && self.light_reuse
+                && kernel.approx != 0
+                && self.lreuse_cap >= iw * ih;
+            let prev_valid = multi_lreuse
+                && !self.reset
+                && !cut
+                && !self.lreuse_fresh
+                && self.prev_isz.0 > 0
+                && self.lreuse_cap >= self.prev_isz.0 * self.prev_isz.1;
+            p.ltile2[3] = if multi_lreuse {
+                (self.lreuse_cap << 4)
+                    | 1
+                    | ((self.frame & 1) << 1)
+                    | ((prev_valid as u32) << 2)
+                    | ((self.live_lighting() as u32) << 3)
+            } else {
+                0
+            };
             p.jitter = [jitter.0, jitter.1, if self.rays { 0.0 } else { 1.0 }, apart as u32 as f32];
             if moving {
                 p.motion[0] = 1.0;
@@ -448,6 +485,7 @@ impl LiveCore {
                 gp.size = [w, h, p.size[2], p.size[3]];
                 gp.counts2[2] = 0;
                 gp.ltile[0] = 0;
+                gp.ltile2[3] = 0;
                 self.sc.up.place(&mut gp);
                 self.targets.kernel.place(&mut gp);
                 gp
@@ -562,6 +600,11 @@ impl LiveCore {
                         drop(pass);
                         staged |= 1 << 4;
                         pass = kernel_compute_pass(&mut e, "direct", stage(4), scene, targets);
+                    }
+                    if let (Some(dt), true) = (&direct_temporal, multi_lreuse) {
+                        pass.set_pipeline(dt);
+                        pass.dispatch_workgroups(iw.div_ceil(8), ih.div_ceil(8), 1);
+                        ran_lreuse = true;
                     }
                     pass.set_pipeline(&direct);
                     pass.dispatch_workgroups(iw.div_ceil(8), ih.div_ceil(8), 1);
@@ -852,6 +895,7 @@ impl LiveCore {
         self.shown_spp = spp.max(1);
         self.prev_isz = (iw, ih);
         self.prev_decoupled = decoupled;
+        self.lreuse_fresh = !ran_lreuse;
         let cu = cam.uniform(self.aspect);
         self.light_tiles = tiles_on.then_some((layout::light_tiles(iw), tile_at.0 | tile_at.1 << 16, (iw, ih), [cu.pos, cu.fwd, cu.right, cu.up]));
         self.reset = false;
