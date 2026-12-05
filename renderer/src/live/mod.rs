@@ -56,6 +56,7 @@ mod layout;
 #[cfg(metalfx)]
 mod metalfx;
 mod load;
+mod post_fx;
 mod reconstruction;
 mod rendering;
 #[cfg(not(target_arch = "wasm32"))]
@@ -73,6 +74,7 @@ use reconstruction::Reconstructor;
 use edits::*;
 use frame::*;
 use load::*;
+use post_fx::*;
 use state::*;
 use targets::*;
 
@@ -161,6 +163,12 @@ struct LiveParams {
     state: [u32; 4],
     /// The light tiles (live.wgsl `light_tiles`): this frame's grid offset x, y, -, tiles a row.
     lt: [u32; 4],
+    /// Lens flare (post.rs `lens_flare_at`): intensity (0 = off), threshold, ghost dispersal, halo radius.
+    lens: [f32; 4],
+    /// Lens flare chroma shift, lens dirt intensity (0 = off), lens dirt UV scale, -.
+    lens2: [f32; 4],
+    /// Lens dirt linear RGB tint, -.
+    lens3: [f32; 4],
 }
 
 /// Resampling candidates a vertex the camera sees takes from its pixel's light tile, beside the kernel's RIS_M
@@ -278,6 +286,14 @@ pub struct LiveCore {
     vignette: f32,
     /// Chromatic aberration, film grain, bloom threshold, longest motion blur (output pixels).
     post: [f32; 4],
+    /// Lens flare & lens dirt uniforms (`LiveParams::lens*`).
+    lens: [f32; 4],
+    lens2: [f32; 4],
+    lens3: [f32; 4],
+    /// Custom WGSL post-processing pass (`PostFxGpu`, built lazily on first active `PostFunction`).
+    post_fx: Option<PostFxGpu>,
+    /// Active custom post shader bindings for this frame (`PostPreset::shaders`).
+    post_shaders: Vec<crate::desc::PostShaderRef>,
     /// Motion blur: the shutter as a fraction of the frame time (0 = off), the target frame rate (0 = the real one).
     blur: (f32, f32),
     /// Last submission of each frame still on the GPU (at most two frames in flight).
@@ -611,9 +627,10 @@ impl LiveCore {
         let mut core = LiveCore {
             kernel: None,
             more_features: Default::default(),
-            reconstructor, quality: Quality::Native, frame_generation: FrameGeneration::Off, latency: Latency::Auto, rendering_control: None, pending_emitters: vec![], weights_dirty: true, weights: None, slot_used: false, flipped: vec![], top_builds: 0, particle_spawns: Default::default(), grid_sources: Default::default(), g, passes, targets, sc, view, env, presets: presets.to_path_buf(), assets: assets.to_path_buf(), w, h, seq: 0, aspect: w as f32 / h as f32, cam, prev_cam: cam, frame: 0, history_len: 0.0, reset: true, bloom: Default::default(), vignette: 0.0, post: [0.0; 4], blur: (0.0, 0.0), inflight: Default::default(), gpu_ms: 0.0, gpu_frame: 0, gpu_trace_ms: 0.0, edit_ms: 0.0, instanced_ms: 0.0, build_ms: 0.0, edit_split: EditSplit::default(), rebuild_ms: 0.0, fallback: None, fallbacks: 0, bounces: 4, rays: true, direct_pass: std::env::var("THREERT_DIRECT_PASS").map_or(true, |v| v != "0"), light_reuse: std::env::var("THREERT_LIGHT_REUSE").map_or(true, |v| v != "0"), lreuse_cap: 0, lreuse_fresh: true, view_mode: std::env::var("THREERT_VIEW_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0), fixed_dt: None, triangles, scene_name, time: 0.0, frame_dt: 1.0 / 60.0, last_frame: Instant::now(), post_key: String::new(), render_scale: 1.0, dynamic_res: false, min_scale: MIN_SCALE, display_scale: 1.0, over_budget: (0, 0), born: Instant::now(), governed: Instant::now(), profile, timer, cache, kernel_bg, tl_kernel_bg, emitters_moved: false, emitters_reweigh: false,  pose_spans: vec![], pose_reposed: false, inst_moving: vec![], inst_moved: false, prev_isz: (0, 0), prev_decoupled: false, light_tiles: None, lit_changed: 0, spark_lights: false, shown_spp: 1, cpu_skin_ms: 0.0, cpu_upload_ms: 0.0, gpu_blas_ms: 0.0, cpu_wait_ms: 0.0, guard_trips: guard_read.as_ref().map(|_| 0), guard_read };
+            reconstructor, quality: Quality::Native, frame_generation: FrameGeneration::Off, latency: Latency::Auto, rendering_control: None, pending_emitters: vec![], weights_dirty: true, weights: None, slot_used: false, flipped: vec![], top_builds: 0, particle_spawns: Default::default(), grid_sources: Default::default(), g, passes, targets, sc, view, env, presets: presets.to_path_buf(), assets: assets.to_path_buf(), w, h, seq: 0, aspect: w as f32 / h as f32, cam, prev_cam: cam, frame: 0, history_len: 0.0, reset: true, bloom: Default::default(), vignette: 0.0, post: [0.0; 4], lens: [0.0; 4], lens2: [0.0; 4], lens3: [1.0, 1.0, 1.0, 0.0], post_fx: None, post_shaders: vec![], blur: (0.0, 0.0), inflight: Default::default(), gpu_ms: 0.0, gpu_frame: 0, gpu_trace_ms: 0.0, edit_ms: 0.0, instanced_ms: 0.0, build_ms: 0.0, edit_split: EditSplit::default(), rebuild_ms: 0.0, fallback: None, fallbacks: 0, bounces: 4, rays: true, direct_pass: std::env::var("THREERT_DIRECT_PASS").map_or(true, |v| v != "0"), light_reuse: std::env::var("THREERT_LIGHT_REUSE").map_or(true, |v| v != "0"), lreuse_cap: 0, lreuse_fresh: true, view_mode: std::env::var("THREERT_VIEW_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0), fixed_dt: None, triangles, scene_name, time: 0.0, frame_dt: 1.0 / 60.0, last_frame: Instant::now(), post_key: String::new(), render_scale: 1.0, dynamic_res: false, min_scale: MIN_SCALE, display_scale: 1.0, over_budget: (0, 0), born: Instant::now(), governed: Instant::now(), profile, timer, cache, kernel_bg, tl_kernel_bg, emitters_moved: false, emitters_reweigh: false,  pose_spans: vec![], pose_reposed: false, inst_moving: vec![], inst_moved: false, prev_isz: (0, 0), prev_decoupled: false, light_tiles: None, lit_changed: 0, spark_lights: false, shown_spp: 1, cpu_skin_ms: 0.0, cpu_upload_ms: 0.0, gpu_blas_ms: 0.0, cpu_wait_ms: 0.0, guard_trips: guard_read.as_ref().map(|_| 0), guard_read };
         core.spark_lights = core.sc.tables.emitter_tris.iter().any(|e| e.nominal);
         core.apply_post();
+        core.sync_post_fx(world);
         Ok(core)
     }
 
@@ -724,6 +741,7 @@ impl LiveCore {
         }
         (self.view, self.env) = (view, env);
         self.apply_post();
+        self.sync_post_fx(world);
         // What the grid programs had simulated goes with the grids that are still the same.
         self.g.carry_grids(&self.sc.up, &s.up);
         self.sc = s;
@@ -771,7 +789,29 @@ impl LiveCore {
             None => pp.motion_blur.clone(),
         };
         self.post = [pp.chromatic_aberration, grain, pp.bloom.threshold, mb.max / 100.0 * self.w as f32];
+        let lf = &pp.lens_flare;
+        let ld = &pp.lens_dirt;
+        self.lens = [lf.intensity.max(0.0), lf.threshold.max(0.0), lf.ghost_dispersal.max(0.0), lf.halo_radius.max(0.0)];
+        self.lens2 = [lf.chroma_shift.max(0.0), ld.intensity.max(0.0), ld.scale.max(0.05), 0.0];
+        self.lens3 = [ld.tint.0[0].max(0.0), ld.tint.0[1].max(0.0), ld.tint.0[2].max(0.0), 0.0];
+        self.post_shaders = pp.shaders.clone();
         self.blur = (if mb.max > 0.0 { mb.amount.max(0.0) } else { 0.0 }, mb.target_fps);
+    }
+
+    /// Rebuilds the custom `post_fx` pipeline only when the scene has active `PostFunction` bindings and their WGSL
+    /// definitions changed (scenes with no custom post shaders never compile or allocate it).
+    pub(super) fn sync_post_fx(&mut self, world: &World) {
+        if self.post_shaders.is_empty() || world.post_fns.is_empty() {
+            return;
+        }
+        let fns: Vec<(String, String, String)> = world.post_fns.iter().map(|(k, (c, h))| (k.clone(), c.clone(), h.clone())).collect();
+        if self.post_fx.as_ref().is_some_and(|fx| fx.matches(&fns)) {
+            if let Some(fx) = &mut self.post_fx {
+                fx.ensure_targets(&self.g.device, &self.targets, (self.w, self.h));
+            }
+            return;
+        }
+        self.post_fx = Some(PostFxGpu::new(&self.g, &self.targets, (self.w, self.h), fns));
     }
 
     /// Switches to a different world: camera from it, history cleared.
@@ -980,6 +1020,9 @@ impl LiveCore {
         (self.kernel_bg, self.tl_kernel_bg) = kernel_bind_groups(&self.g, &self.targets);
         self.g.set_accum(&mut self.sc.up, &self.targets.accum);
         self.apply_post();
+        if let Some(fx) = &mut self.post_fx {
+            fx.ensure_targets(&self.g.device, &self.targets, (self.w, self.h));
+        }
         // As a new view: no history, no frame before this one.
         (self.reset, self.prev_isz, self.lreuse_cap, self.lreuse_fresh) = (true, (0, 0), 0, true);
         Ok(())

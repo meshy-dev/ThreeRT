@@ -222,6 +222,11 @@ pub fn volume_function(name: &str, code: String, helpers: String) {
     engine(|e| e.world.set_volume_fn(name, code, helpers))
 }
 
+#[wasm_bindgen(js_name = postFunction)]
+pub fn post_function(name: &str, code: String, helpers: String) {
+    engine(|e| e.world.set_post_fn(name, code, helpers))
+}
+
 #[wasm_bindgen(js_name = geometryFunction)]
 pub fn geometry_function(name: &str, code: String, helpers: String) {
     engine(|e| e.world.set_geometry_fn(name, code, helpers))

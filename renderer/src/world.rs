@@ -291,6 +291,8 @@ pub struct Changes {
     pub functions: bool,
     /// A volume function came or changed (`World::set_volume_fn`): the kernel's code.
     pub volume_functions: bool,
+    /// A post function came or changed (`World::set_post_fn`): the post_fx pass's code.
+    pub post_functions: bool,
     /// A volume came, went, was set again, or moved for the first time: the media table is made again from the world.
     pub media: bool,
     /// Objects whose light parameters changed.
@@ -348,7 +350,7 @@ pub struct Changes {
 
 impl Changes {
     pub fn any(&self) -> bool {
-        self.structural || !self.shown.is_empty() || !self.new_materials.is_empty() || !self.materials.is_empty() || !self.textures.is_empty() || self.functions || self.volume_functions || self.media || !self.lights.is_empty() || !self.powers.is_empty() || !self.customs.is_empty() || self.environment || self.altitude || self.camera || self.sun || self.view || self.settings || !self.poses.is_empty() || !self.moved.is_empty() || !self.instanced.is_empty() || self.edits()
+        self.structural || !self.shown.is_empty() || !self.new_materials.is_empty() || !self.materials.is_empty() || !self.textures.is_empty() || self.functions || self.volume_functions || self.post_functions || self.media || !self.lights.is_empty() || !self.powers.is_empty() || !self.customs.is_empty() || self.environment || self.altitude || self.camera || self.sun || self.view || self.settings || !self.poses.is_empty() || !self.moved.is_empty() || !self.instanced.is_empty() || self.edits()
     }
     /// Geometry edits are pending (`geometries`, `added`, `removed`).
     pub fn edits(&self) -> bool {
@@ -398,6 +400,8 @@ pub struct World {
     pub grid_sources: BTreeMap<u32, Vec<f32>>,
     /// Volume functions by name: (WGSL code, helpers) (pathtrace.wgsl `vf_<name>`).
     pub volume_fns: BTreeMap<String, (String, String)>,
+    /// Post functions by name: (WGSL code, helpers) (post_fx.wgsl `post_<name>`).
+    pub post_fns: BTreeMap<String, (String, String)>,
     /// Geometry functions by name: (WGSL code, helpers) (pathtrace.wgsl `gf_<name>`).
     pub geometry_fns: BTreeMap<String, (String, String)>,
     pub proc_geometries: HashMap<u32, Arc<ProcGeometry>>,
@@ -428,6 +432,7 @@ impl Default for World {
             grid_programs: BTreeMap::new(),
             grid_sources: BTreeMap::new(),
             volume_fns: BTreeMap::new(),
+            post_fns: BTreeMap::new(),
             geometry_fns: BTreeMap::new(),
             proc_geometries: HashMap::new(),
             instanced: HashMap::new(),
@@ -1250,6 +1255,14 @@ impl World {
         self.volume_fns.insert(name.to_string(), (code, helpers));
         // (The kernel's code, in place: as a material function's, `set_shader`.)
         self.changes.volume_functions = true;
+    }
+
+    pub fn set_post_fn(&mut self, name: &str, code: String, helpers: String) {
+        if self.post_fns.get(name).is_some_and(|(c, h)| *c == code && *h == helpers) {
+            return;
+        }
+        self.post_fns.insert(name.to_string(), (code, helpers));
+        self.changes.post_functions = true;
     }
 
     pub fn set_grid_program(&mut self, name: &str, code: String, helpers: String) {

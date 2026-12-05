@@ -1038,6 +1038,9 @@ impl LiveCore {
             if std::env::var("THREERT_EDIT_LOG").is_ok_and(|v| v == "1") && !changes.structural { eprintln!("edit: structural at edits.rs:765"); }
             changes.structural = true;
         }
+        if (changes.post_functions || changes.settings) && !changes.structural {
+            self.sync_post_fx(world);
+        }
         let now = shader_time(self.time);
         // The tables' edits, then what the edits above left to build, once. Either may say the scene is to be rebuilt,
         // and the rebuild builds all of it.

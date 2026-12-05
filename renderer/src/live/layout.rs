@@ -43,6 +43,9 @@ pub(super) enum Res {
     /// The tonemap LUT and its sampler.
     Lut,
     LutSampler,
+    /// The procedural lens-dirt mask (`post::lens_dirt_mask`) and its repeating sampler.
+    DirtTex,
+    DirtSampler,
 }
 
 /// How many elements a buffer holds, for an output of w x h pixels (a traced grid is at most that).
@@ -91,6 +94,8 @@ pub(super) const RESOURCES: &[(&str, Res)] = &[
     ("lock_fwd", Res::Own(Count::Pixels(1))),
     ("gout", Res::Own(Count::Pixels(1))),
     ("thin", Res::Own(Count::Pixels(3))),
+    ("dirt_tex", Res::DirtTex),
+    ("dirt_samp", Res::DirtSampler),
 ];
 
 /// The grid a pass runs over, in invocations (workgroups of 8 x 8).
@@ -243,7 +248,7 @@ pub(super) fn check() {
             continue;
         };
         let fits = match (res, &b.kind) {
-            (Res::Params, Kind::Uniform) | (Res::Lut, Kind::Texture(_)) | (Res::LutSampler, Kind::Sampler) => true,
+            (Res::Params, Kind::Uniform) | (Res::Lut | Res::DirtTex, Kind::Texture(_)) | (Res::LutSampler | Res::DirtSampler, Kind::Sampler) => true,
             (Res::Samples | Res::KernelRefl | Res::KernelMotion | Res::KernelDirect, Kind::Storage { read_only, .. }) => *read_only,
             (Res::KernelReports | Res::KernelLists, Kind::Storage { read_only, .. }) => !*read_only,
             (Res::Own(Count::Declared), Kind::Storage { len, .. }) => *len > 0,

@@ -34,6 +34,7 @@ export interface EngineExports {
   densityGrid(id: number, d: string, data?: Float32Array | null): void;
   gridSources(id: number, data: Float32Array): void;
   volumeFunction(name: string, code: string, helpers: string): void;
+  postFunction(name: string, code: string, helpers: string): void;
   geometryFunction(name: string, code: string, helpers: string): void;
   procedural(id: number, fn: string, boxes: Float32Array, data: Uint32Array): void;
   proceduralAsset(id: number, fn: string, uri: string): void;
@@ -102,6 +103,7 @@ export function webEngine(w: EngineExports): WebEngine {
     densityGrid: (id, d, data) => w.densityGrid(id, json(d), data),
     gridSources: (id, data) => w.gridSources(id, data),
     volumeFunction: (name, code, helpers) => w.volumeFunction(name, code, helpers),
+    postFunction: (name, code, helpers) => w.postFunction(name, code, helpers),
     geometryFunction: (name, code, helpers) => w.geometryFunction(name, code, helpers),
     procedural: (id, fn, boxes, data) => w.procedural(id, fn, boxes, data),
     proceduralAsset: (id, fn, uri) => w.proceduralAsset(id, fn, uri),

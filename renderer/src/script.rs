@@ -458,6 +458,8 @@ fn install_engine<'js>(ctx: &Ctx<'js>, world: &Rc<RefCell<World>>, voxels: &Rc<R
     let w = world.clone();
     e.set("volumeFunction", Function::new(ctx.clone(), move |name: String, code: String, helpers: String| w.borrow_mut().set_volume_fn(&name, code, helpers))?)?;
     let w = world.clone();
+    e.set("postFunction", Function::new(ctx.clone(), move |name: String, code: String, helpers: String| w.borrow_mut().set_post_fn(&name, code, helpers))?)?;
+    let w = world.clone();
     e.set("geometryFunction", Function::new(ctx.clone(), move |name: String, code: String, helpers: String| w.borrow_mut().set_geometry_fn(&name, code, helpers))?)?;
     let w = world.clone();
     e.set("procedural", Function::new(ctx.clone(), move |ctx: Ctx, id: u32, function: String, boxes: TypedArray<f32>, data: TypedArray<u32>| -> rquickjs::Result<()> {

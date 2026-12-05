@@ -19,9 +19,10 @@
 //! bloom, as said, and colour grading with the tone curve, which they read from a 3D table built here (`lut_coord`,
 //! live/targets.rs `tonemap_lut`). tools/post-live.ts measures the two against each other.
 
-use crate::desc::{Exposure, PostPreset};
+use crate::desc::{Exposure, LensFlare, PostPreset};
 use glam::{DMat3, DVec3, Mat3, Vec3};
 use rayon::prelude::*;
+use std::sync::OnceLock;
 
 pub struct Image {
     pub w: usize,
@@ -975,6 +976,163 @@ pub fn grain(x: u32, y: u32, frame: u32, v: f32, amount: f32) -> f32 {
     amount * GRAIN * (a + b - 1.0) * 4.0 * v * (1.0 - v)
 }
 
+// ------------------------------------------------------------------------------------------------ lens optics
+
+/// Side length of the procedural lens-dirt mask texture (`lens_dirt_mask`, uploaded once to live `dirt_tex`).
+pub const LENS_DIRT_SIZE: u32 = 256;
+
+/// Overall gain applied to `lens_flare_at` so `intensity = 1.0` balances naturally alongside bloom.
+pub const FLARE_GAIN: f32 = 1.0;
+
+/// Optical coating tints for the four symmetric ghosts (mean close to white, subtle warm/cool variation).
+pub const GHOST_TINTS: [[f32; 3]; 4] = [
+    [1.05, 0.96, 0.86],
+    [0.86, 0.98, 1.06],
+    [0.98, 0.88, 1.06],
+    [0.90, 1.02, 0.94],
+];
+
+/// Deterministic procedural lens-dirt mask (RGBA8, `LENS_DIRT_SIZE` x `LENS_DIRT_SIZE`, tileable): layered soft
+/// out-of-focus bokeh dust discs with subtle bright rims, micro-specks, and low-frequency optical haze, built from
+/// `hash`. Uploaded once to GPU `dirt_tex` and sampled directly in offline `post::finish` so live and offline read
+/// the same mask.
+pub fn lens_dirt_mask() -> &'static [u8] {
+    static MASK: OnceLock<Vec<u8>> = OnceLock::new();
+    MASK.get_or_init(|| {
+        let n = LENS_DIRT_SIZE as usize;
+        // Pre-generate deterministic bokeh dust discs: (cx, cy, radius, strength, ring).
+        let mut discs = Vec::with_capacity(96);
+        for k in 0..96u32 {
+            let u0 = (hash(k.wrapping_mul(73) ^ 0x13579bdf) & 0xffff) as f32 / 65536.0;
+            let u1 = (hash(k.wrapping_mul(131) ^ 0x2468ace0) & 0xffff) as f32 / 65536.0;
+            let u2 = (hash(k.wrapping_mul(197) ^ 0x369cf147) & 0xffff) as f32 / 65536.0;
+            let u3 = (hash(k.wrapping_mul(251) ^ 0x48bf269d) & 0xffff) as f32 / 65536.0;
+            // Three tiers: large soft smudges (0..18), medium bokeh discs (18..54), fine dust specks (54..96).
+            let (r, amp, ring) = if k < 18 {
+                (0.065 + 0.085 * u2, 0.38 + 0.30 * u3, 0.45)
+            } else if k < 54 {
+                (0.022 + 0.042 * u2, 0.55 + 0.40 * u3, 0.65)
+            } else {
+                (0.006 + 0.015 * u2, 0.45 + 0.45 * u3, 0.25)
+            };
+            discs.push((u0, u1, r, amp, ring));
+        }
+        let mut out = vec![0u8; n * n * 4];
+        for y in 0..n {
+            let v = (y as f32 + 0.5) / n as f32;
+            for x in 0..n {
+                let u = (x as f32 + 0.5) / n as f32;
+                let mut acc = 0.015f32; // faint baseline glass haze
+                for &(cx, cy, r, amp, ring) in &discs {
+                    // Wrap distance on the unit torus so the mask tiles cleanly for any `scale`.
+                    let mut dx = (u - cx).abs();
+                    let mut dy = (v - cy).abs();
+                    if dx > 0.5 { dx = 1.0 - dx; }
+                    if dy > 0.5 { dy = 1.0 - dy; }
+                    let d = (dx * dx + dy * dy).sqrt() / r;
+                    if d < 1.0 {
+                        // Smooth disc fill + subtle Fresnel-like bokeh rim near d ~ 0.82.
+                        let soft = 1.0 - d * d;
+                        let fill = soft * soft;
+                        let rim = (-((d - 0.82) / 0.14).powi(2)).exp() * (1.0 - d).min(0.25) * 4.0;
+                        acc += amp * (fill * (1.0 - ring * 0.45) + rim * ring * 0.55);
+                    }
+                }
+                let val = (acc.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                let idx = (y * n + x) * 4;
+                out[idx] = val;
+                out[idx + 1] = val;
+                out[idx + 2] = val;
+                out[idx + 3] = 255;
+            }
+        }
+        out
+    })
+}
+
+/// Bilinear wrapped sample of `lens_dirt_mask()` at screen UV `(u, v)` scaled about `(0.5, 0.5)` by `scale`.
+/// Matches GPU `textureSampleLevel(dirt_tex, dirt_samp, uv, 0.0).r` with Repeat + Linear filtering.
+pub fn lens_dirt_at(u: f32, v: f32, scale: f32) -> f32 {
+    let mask = lens_dirt_mask();
+    let n = LENS_DIRT_SIZE as usize;
+    let nf = n as f32;
+    let s = scale.max(0.05);
+    let su = ((u - 0.5) * s + 0.5).rem_euclid(1.0) * nf - 0.5;
+    let sv = ((v - 0.5) * s + 0.5).rem_euclid(1.0) * nf - 0.5;
+    let x0 = su.floor() as isize;
+    let y0 = sv.floor() as isize;
+    let fx = su - x0 as f32;
+    let fy = sv - y0 as f32;
+    let at = |x: isize, y: isize| -> f32 {
+        let xi = x.rem_euclid(n as isize) as usize;
+        let yi = y.rem_euclid(n as isize) as usize;
+        mask[(yi * n + xi) * 4] as f32 / 255.0
+    };
+    let a = at(x0, y0) + (at(x0 + 1, y0) - at(x0, y0)) * fx;
+    let b = at(x0, y0 + 1) + (at(x0 + 1, y0 + 1) - at(x0, y0 + 1)) * fx;
+    a + (b - a) * fy
+}
+
+/// Camera lens flare at normalized screen coordinates `(u, v)` (0..1) of an image with `aspect = w / h`, sampled from
+/// the unexposed bloom glow `sample_glow(u, v)`: four symmetric chromatic ghosts projected through the screen centre
+/// plus an aspect-corrected circular halo with radial chromatic dispersion along the flare axis, soft-thresholded in
+/// exposed radiance and weighted smoothly to zero toward the frame corners. `live.wgsl` runs the same formula.
+pub fn lens_flare_at(sample_glow: impl Fn(f32, f32) -> Vec3, u: f32, v: f32, aspect: f32, exposure: f32, lf: &LensFlare) -> Vec3 {
+    if lf.intensity <= 0.0 {
+        return Vec3::ZERO;
+    }
+    let fx = 1.0 - u;
+    let fy = 1.0 - v;
+    let gvx = (0.5 - fx) * lf.ghost_dispersal;
+    let gvy = (0.5 - fy) * lf.ghost_dispersal;
+    let glen = (gvx * gvx + gvy * gvy).sqrt();
+    let (dx, dy) = if glen > 1e-6 { (gvx / glen, gvy / glen) } else { (0.0, 0.0) };
+    let shift = lf.chroma_shift.max(0.0);
+    let thresh = lf.threshold.max(0.0);
+    let sample_chroma = |su: f32, sv: f32| -> Vec3 {
+        let c = if shift > 0.0 {
+            let r = sample_glow((su + dx * shift).clamp(0.0, 1.0), (sv + dy * shift).clamp(0.0, 1.0)).x;
+            let g = sample_glow(su.clamp(0.0, 1.0), sv.clamp(0.0, 1.0)).y;
+            let b = sample_glow((su - dx * shift).clamp(0.0, 1.0), (sv - dy * shift).clamp(0.0, 1.0)).z;
+            Vec3::new(r, g, b)
+        } else {
+            sample_glow(su.clamp(0.0, 1.0), sv.clamp(0.0, 1.0))
+        };
+        (c * exposure - Vec3::splat(thresh)).max(Vec3::ZERO)
+    };
+    let mut acc = Vec3::ZERO;
+    for (k, tint) in GHOST_TINTS.iter().enumerate() {
+        let step = k as f32 + 1.0;
+        let su = fx + gvx * step;
+        let sv = fy + gvy * step;
+        if (0.0..=1.0).contains(&su) && (0.0..=1.0).contains(&sv) {
+            let d = ((0.5 - su).powi(2) + (0.5 - sv).powi(2)).sqrt() / std::f32::consts::FRAC_1_SQRT_2;
+            let w = (1.0 - d).max(0.0).powi(4);
+            if w > 0.0 {
+                acc += sample_chroma(su, sv) * Vec3::from_array(*tint) * w;
+            }
+        }
+    }
+    // Aspect-corrected circular halo around the screen centre.
+    if lf.halo_radius > 0.0 {
+        let ax = (0.5 - fx) * aspect;
+        let ay = 0.5 - fy;
+        let al = (ax * ax + ay * ay).sqrt();
+        if al > 1e-5 {
+            let hu = fx + (ax / al / aspect) * lf.halo_radius;
+            let hv = fy + (ay / al) * lf.halo_radius;
+            if (0.0..=1.0).contains(&hu) && (0.0..=1.0).contains(&hv) {
+                let d = ((0.5 - hu).powi(2) + (0.5 - hv).powi(2)).sqrt() / std::f32::consts::FRAC_1_SQRT_2;
+                let w = (1.0 - d).max(0.0).powi(5);
+                if w > 0.0 {
+                    acc += sample_chroma(hu, hv) * (w * 0.65);
+                }
+            }
+        }
+    }
+    acc * (lf.intensity * FLARE_GAIN)
+}
+
 // ------------------------------------------------------------------------------------------------ the chain
 
 /// Full chain -> RGBA8. `exposure`: the scale `exposure_scale` gave. `compensation`: what local exposure's pivot is
@@ -997,7 +1155,9 @@ pub fn finish_frame(img: &Image, exposure: f32, compensation: f32, p: &PostPrese
     let clean = |c: Vec3| if c.is_finite() { c.max(Vec3::ZERO) } else { Vec3::ZERO };
     // Bloom: the sum of the stages' Gaussians of what blooms (unexposed).
     let stages = bloom_stages(p, w as u32);
-    let glow: Option<Vec<Vec3>> = (!stages.is_empty()).then(|| {
+    let need_soft_flare = p.lens_flare.intensity > 0.0 && !stages.is_empty();
+    let flare_min_sigma = 0.008 * w as f32;
+    let (glow, flare_glow): (Option<Vec<Vec3>>, Option<Vec<Vec3>>) = if !stages.is_empty() {
         let src: Vec<Vec3> = img
             .px
             .par_iter()
@@ -1007,12 +1167,20 @@ pub fn finish_frame(img: &Image, exposure: f32, compensation: f32, p: &PostPrese
             })
             .collect();
         let mut sum = vec![Vec3::ZERO; w * h];
+        let mut soft = need_soft_flare.then(|| vec![Vec3::ZERO; w * h]);
         for (a, sigma) in stages {
             let g = gaussian(&src, w, h, sigma);
-            sum.par_iter_mut().zip(g).for_each(|(s, g)| *s += g * a);
+            sum.par_iter_mut().zip(&g).for_each(|(s, g)| *s += *g * a);
+            if let Some(sf) = &mut soft {
+                if sigma >= flare_min_sigma {
+                    sf.par_iter_mut().zip(&g).for_each(|(s, g)| *s += *g * a);
+                }
+            }
         }
-        sum
-    });
+        (Some(sum), soft)
+    } else {
+        (None, None)
+    };
     // Local exposure's two base layers, on the quarter-resolution log2 luminance: the edge-aware blur and the wide
     // Gaussian.
     let floor = log_floor(exposure);
@@ -1026,6 +1194,10 @@ pub fn finish_frame(img: &Image, exposure: f32, compensation: f32, p: &PostPrese
     let centre = Vec3::new(w as f32 * 0.5, h as f32 * 0.5, 0.0);
     let half_diagonal = centre.length();
     let (fringe, pivot, log_e) = (p.chromatic_aberration.max(0.0) * FRINGE, (MIDDLE_GREY * compensation).log2(), exposure.log2());
+    let glow_img = flare_glow.map(|g| Image { w, h, px: g });
+    let (wf, hf) = (w as f32, h as f32);
+    let aspect = wf / hf.max(1.0);
+    let dirt_tint = Vec3::from_array(p.lens_dirt.tint.0);
     img.px
         .par_iter()
         .enumerate()
@@ -1044,7 +1216,16 @@ pub fn finish_frame(img: &Image, exposure: f32, compensation: f32, p: &PostPrese
                 c *= local_exposure_factor(lx, l, edge.bilinear(qx, qy).x + log_e, wide.bilinear(qx, qy).x + log_e, pivot);
             }
             if let Some(glow) = &glow {
-                c += glow[i] * exposure;
+                let g = glow[i] * exposure;
+                c += g;
+                if p.lens_dirt.intensity > 0.0 {
+                    let (u, v) = ((x as f32 + 0.5) / wf, (y as f32 + 0.5) / hf);
+                    c += g * (lens_dirt_at(u, v, p.lens_dirt.scale) * p.lens_dirt.intensity) * dirt_tint;
+                }
+            }
+            if let Some(gimg) = &glow_img {
+                let (u, v) = ((x as f32 + 0.5) / wf, (y as f32 + 0.5) / hf);
+                c += lens_flare_at(|su, sv| gimg.bilinear(su * wf - 0.5, sv * hf - 0.5), u, v, aspect, exposure, &p.lens_flare);
             }
             c *= vignette(p.vignette, at.length() / half_diagonal);
             let d = tm.apply(c);
@@ -1215,5 +1396,59 @@ mod tests {
         let mean = |v: &[u8]| v.chunks(4).map(|c| c[1] as f32).sum::<f32>() / (w * h) as f32;
         assert!((mean(&plain) - mean(&grainy)).abs() < 2.0, "{} {}", mean(&plain), mean(&grainy));
         assert!(plain != grainy);
+    }
+
+    #[test]
+    fn lens_flare_and_dirt_off_by_default_and_active_on_bright_sources() {
+        let mut p = preset();
+        assert_eq!(p.lens_flare.intensity, 0.0);
+        assert_eq!(p.lens_dirt.intensity, 0.0);
+        // Scalar and object JSON forms both deserialize cleanly.
+        let lf_s: crate::desc::LensFlare = serde_json::from_str("0.6").unwrap();
+        assert_eq!(lf_s.intensity, 0.6);
+        let lf_o: crate::desc::LensFlare = serde_json::from_str(r#"{"intensity":0.8,"threshold":1.0,"ghostDispersal":0.4}"#).unwrap();
+        assert_eq!((lf_o.intensity, lf_o.threshold, lf_o.ghost_dispersal), (0.8, 1.0, 0.4));
+        let ld_s: crate::desc::LensDirt = serde_json::from_str("1.2").unwrap();
+        assert_eq!(ld_s.intensity, 1.2);
+        let ld_o: crate::desc::LensDirt = serde_json::from_str(r#"{"intensity":0.9,"tint":[1,0.8,0.6],"scale":1.5}"#).unwrap();
+        assert_eq!((ld_o.intensity, ld_o.tint.0, ld_o.scale), (0.9, [1.0, 0.8, 0.6], 1.5));
+
+        let (w, h) = (96usize, 54usize);
+        let mut px = vec![Vec3::ZERO; w * h];
+        // One bright light off-centre (upper-left quadrant).
+        for y in 10..18 {
+            for x in 18..26 {
+                px[y * w + x] = Vec3::splat(80.0);
+            }
+        }
+        let img = Image { w, h, px };
+        let base = finish(&img, 1.0, 1.0, &p);
+        // Lens flare illuminates the opposite quadrant (symmetric ghosts through centre).
+        p.lens_flare.intensity = 1.5;
+        p.lens_flare.threshold = 0.5;
+        let flared = finish(&img, 1.0, 1.0, &p);
+        assert_ne!(base, flared);
+        let opp_sum = |buf: &[u8]| -> u64 {
+            let mut s = 0u64;
+            for y in h / 2..h {
+                for x in w / 2..w {
+                    let k = (y * w + x) * 4;
+                    s += buf[k] as u64 + buf[k + 1] as u64 + buf[k + 2] as u64;
+                }
+            }
+            s
+        };
+        assert!(opp_sum(&flared) > opp_sum(&base), "lens flare should cast light into the opposite quadrant");
+
+        // Lens dirt brightens the bloom halo with non-uniform bokeh structure.
+        p.lens_flare.intensity = 0.0;
+        p.lens_dirt.intensity = 1.5;
+        let dirty = finish(&img, 1.0, 1.0, &p);
+        assert_ne!(base, dirty);
+        let total = |buf: &[u8]| buf.chunks(4).map(|c| c[0] as u64 + c[1] as u64 + c[2] as u64).sum::<u64>();
+        assert!(total(&dirty) > total(&base), "lens dirt should add bloom-lit smudge radiance");
+        let mask = lens_dirt_mask();
+        let (min_m, max_m) = mask.chunks(4).fold((255u8, 0u8), |(lo, hi), c| (lo.min(c[0]), hi.max(c[0])));
+        assert!(max_m > min_m + 60, "procedural lens dirt mask should have clear bokeh contrast ({min_m}..{max_m})");
     }
 }

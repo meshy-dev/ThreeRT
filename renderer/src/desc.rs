@@ -339,6 +339,132 @@ pub struct PostPreset {
     /// unblurred frames.
     #[serde(default)]
     pub motion_blur: MotionBlur,
+    /// Camera lens flare: symmetric chromatic ghosts and an aspect-corrected circular halo sampled from the bloom glow.
+    /// Scalar (`intensity`) or object; 0 = off.
+    #[serde(default)]
+    pub lens_flare: LensFlare,
+    /// Camera lens dirt: a deterministic procedural optical smudge / bokeh-dust mask illuminated by the bloom glow.
+    /// Scalar (`intensity`) or object; 0 = off.
+    #[serde(default)]
+    pub lens_dirt: LensDirt,
+    /// Custom WGSL post-processing functions (`PostFunction` in `@threert/scene`) run on the HDR frame before tone
+    /// mapping (live renderer).
+    #[serde(default)]
+    pub shaders: Vec<PostShaderRef>,
+}
+
+/// Camera lens flare settings (`post::lens_flare_at` and live.wgsl `post`).
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[serde(from = "LensFlareIn")]
+pub struct LensFlare {
+    /// Scale of the flare added to exposed radiance (0 = off).
+    pub intensity: f32,
+    /// Exposed luminance threshold above which bloom highlights cast ghosts and halo.
+    pub threshold: f32,
+    /// Spacing between successive symmetric ghosts along the screen-centre axis.
+    pub ghost_dispersal: f32,
+    /// Radius of the circular optical halo (fraction of screen height).
+    pub halo_radius: f32,
+    /// Chromatic shift along the flare axis (fraction of screen UV).
+    pub chroma_shift: f32,
+}
+
+impl Default for LensFlare {
+    fn default() -> Self {
+        LensFlare { intensity: 0.0, threshold: 0.25, ghost_dispersal: 0.35, halo_radius: 0.42, chroma_shift: 0.005 }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum LensFlareIn {
+    S(f32),
+    O(LensFlareObj),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct LensFlareObj {
+    intensity: f32,
+    threshold: f32,
+    ghost_dispersal: f32,
+    halo_radius: f32,
+    chroma_shift: f32,
+}
+
+impl Default for LensFlareObj {
+    fn default() -> Self {
+        let d = LensFlare::default();
+        LensFlareObj { intensity: d.intensity, threshold: d.threshold, ghost_dispersal: d.ghost_dispersal, halo_radius: d.halo_radius, chroma_shift: d.chroma_shift }
+    }
+}
+
+impl From<LensFlareIn> for LensFlare {
+    fn from(v: LensFlareIn) -> Self {
+        match v {
+            LensFlareIn::S(intensity) => LensFlare { intensity, ..Default::default() },
+            LensFlareIn::O(o) => LensFlare { intensity: o.intensity, threshold: o.threshold, ghost_dispersal: o.ghost_dispersal, halo_radius: o.halo_radius, chroma_shift: o.chroma_shift },
+        }
+    }
+}
+
+/// Camera lens dirt settings (`post::lens_dirt_mask` and live.wgsl `post`).
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[serde(from = "LensDirtIn")]
+pub struct LensDirt {
+    /// Scale of the bloom-lit dirt mask added to exposed radiance (0 = off).
+    pub intensity: f32,
+    /// Linear RGB tint of the illuminated dirt mask (default white).
+    pub tint: Rgb,
+    /// UV scale of the procedural lens-dirt mask (1 = full frame).
+    pub scale: f32,
+}
+
+impl Default for LensDirt {
+    fn default() -> Self {
+        LensDirt { intensity: 0.0, tint: Rgb([1.0; 3]), scale: 1.0 }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum LensDirtIn {
+    S(f32),
+    O(LensDirtObj),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct LensDirtObj {
+    intensity: f32,
+    tint: Rgb,
+    scale: f32,
+}
+
+impl Default for LensDirtObj {
+    fn default() -> Self {
+        let d = LensDirt::default();
+        LensDirtObj { intensity: d.intensity, tint: d.tint, scale: d.scale }
+    }
+}
+
+impl From<LensDirtIn> for LensDirt {
+    fn from(v: LensDirtIn) -> Self {
+        match v {
+            LensDirtIn::S(intensity) => LensDirt { intensity, ..Default::default() },
+            LensDirtIn::O(o) => LensDirt { intensity: o.intensity, tint: o.tint, scale: o.scale },
+        }
+    }
+}
+
+/// One custom WGSL post-processing function binding (`PostFunction` in `@threert/scene`): its name and packed
+/// parameter floats (up to 32 floats = 8 vec4).
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PostShaderRef {
+    pub id: String,
+    #[serde(default)]
+    pub params: Vec<f32>,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -409,7 +535,7 @@ pub struct ColorGrading {
 }
 
 /// A scalar or RGB grading value.
-#[derive(Deserialize, Debug, Clone, Copy)]
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq)]
 #[serde(from = "RgbIn")]
 pub struct Rgb(pub [f32; 3]);
 

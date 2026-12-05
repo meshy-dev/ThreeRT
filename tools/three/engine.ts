@@ -366,6 +366,11 @@ export class ThreeEngine implements Engine {
     this.notes.add(`volume function ${name}`);
   }
 
+  postFunction(name: string): void {
+    // Custom WGSL post passes have no counterpart in this baseline.
+    this.notes.add(`post function ${name}`);
+  }
+
   geometryFunction(name: string): void {
     // Procedural geometry (WGSL intersection) has no counterpart in this baseline: procedural nodes draw nothing.
     this.notes.add(`geometry function ${name}`);

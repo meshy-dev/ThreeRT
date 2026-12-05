@@ -1076,6 +1076,111 @@ export class Scene extends Object3D {
    * city's night glow brightens off the cloud base.
    */
   cloudCover = 0;
+  /**
+   * Per-scene post-processing overrides applied in place every sync (vignette, chromatic aberration, bloom, lens
+   * flare, lens dirt, motion blur, film grain, local exposure, colour grading, and custom WGSL `PostFunction`s).
+   */
+  post: PostSettings | null = null;
+}
+
+/** Camera lens flare settings: scalar (`intensity`) or object. */
+export type LensFlareSettings =
+  | number
+  | {
+      /** Scale of the flare added to exposed radiance (0 = off). */
+      intensity?: number;
+      /** Exposed luminance threshold above which bloom highlights cast ghosts and halo. */
+      threshold?: number;
+      /** Spacing between successive symmetric ghosts along the screen-centre axis. */
+      ghostDispersal?: number;
+      /** Radius of the circular optical halo (fraction of screen height). */
+      haloRadius?: number;
+      /** Chromatic shift along the flare axis (fraction of screen UV). */
+      chromaShift?: number;
+    };
+
+/** Camera lens dirt settings: scalar (`intensity`) or object. */
+export type LensDirtSettings =
+  | number
+  | {
+      /** Scale of the bloom-lit procedural dirt mask added to exposed radiance (0 = off). */
+      intensity?: number;
+      /** Tint colour of the illuminated dirt mask (default white). */
+      tint?: ColorLike;
+      /** UV scale of the procedural lens-dirt mask (1 = full frame). */
+      scale?: number;
+    };
+
+/** Per-scene post-processing overrides (`scene.post`), merged over the preset's `post` block. */
+export interface PostSettings {
+  vignette?: number;
+  chromaticAberration?: number;
+  filmGrain?: number;
+  lensFlare?: LensFlareSettings;
+  lensDirt?: LensDirtSettings;
+  bloom?: {
+    intensity?: number;
+    threshold?: number;
+    sizeScale?: number;
+    sizes?: number[];
+    tints?: number[];
+  };
+  motionBlur?: {
+    amount?: number;
+    max?: number;
+    targetFps?: number;
+  };
+  localExposure?: {
+    highlightContrast?: number;
+    shadowContrast?: number;
+    detailStrength?: number;
+    blurredLuminanceBlend?: number;
+    blurredLuminanceKernel?: number;
+  };
+  colorGrading?: {
+    expandGamut?: number;
+    blueCorrection?: number;
+    whiteTemp?: number;
+    whiteTint?: number;
+    saturation?: number | [number, number, number];
+    contrast?: number | [number, number, number];
+    shadowsGain?: number | [number, number, number];
+    highlightsGain?: number | [number, number, number];
+  };
+  /** Custom WGSL post-processing function(s) run on the HDR frame before tone mapping (live renderer). */
+  shader?: PostBinding | readonly PostBinding[] | null;
+}
+
+/**
+ * A custom WGSL post-processing pass (`renderer/shaders/post_fx.wgsl`): runs per output pixel on the scene-linear
+ * HDR frame before the built-in `post` pass (exposure, bloom composite, lens optics, vignette, tone curve, sRGB).
+ *
+ * The body receives `c` (initialized to the pixel's scene-linear HDR RGB in nits) and `i: PostIn` (`px`, `size`,
+ * `uv`, `aspect`, `time`, `dt`, `frame`, `exposure`, `rain`, `wetness`), may read `color(uv)`, `bloom(uv)`,
+ * `velocity(uv)`, `depth(uv)`, `pcg(v)` and `unit(h)`, and returns the modified `c`. Parameters `$Name` pack into
+ * up to 8 `vec4<f32>` slots and can be updated every frame via `scene.post`.
+ */
+export class PostFunction {
+  readonly name: string;
+  readonly params: Record<string, number | Vec4Like>;
+  readonly code: string;
+  readonly helpers: string;
+  constructor(name: string, o: { params?: Record<string, number | Vec4Like>; code: string; helpers?: string }) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error(`PostFunction name "${name}" must be an identifier`);
+    this.name = name;
+    this.params = o.params ?? {};
+    this.code = o.code;
+    this.helpers = o.helpers ?? "";
+  }
+  /** Binding for `scene.post.shader`: parameter overrides. */
+  with(params: Partial<Record<string, number | Vec4Like>> = {}): PostBinding {
+    return { fn: this, params };
+  }
+}
+
+export interface PostBinding {
+  fn: PostFunction;
+  params: Partial<Record<string, number | Vec4Like>>;
 }
 
 // ---------------------------------------------------------------------------------------------

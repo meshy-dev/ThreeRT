@@ -678,8 +678,26 @@ impl LiveCore {
             jit: [jitter.0, jitter.1, guide_jitter.0, guide_jitter.1],
             state: [1 - self.frame % 2, decoupled as u32, media as u32, (decoupled && self.prev_decoupled) as u32],
             lt: [tile_at.0, tile_at.1, 0, layout::light_tiles(iw)],
+            lens: self.lens,
+            lens2: self.lens2,
+            lens3: self.lens3,
         };
         g.queue.write_buffer(&self.targets.params, 0, bytemuck::bytes_of(&lp));
+        // Custom WGSL post passes (`PostFunction`): prepared only when the scene binds active shaders in lit view.
+        let post_fx_count = if self.view_mode == 0 && !self.post_shaders.is_empty() {
+            if let Some(fx) = &mut self.post_fx {
+                fx.ensure_targets(&g.device, &self.targets, (w, h));
+                let auto_exp = self.view.exposure_settings.ae2[3] > 0.5;
+                let base_time = shader_time(self.time);
+                let rain = self.sc.base.time[1];
+                let wetness = self.sc.base.time[2];
+                fx.prepare(&g.queue, &self.post_shaders, (w, h), (iw, ih), self.frame, auto_exp, b.on, base_time, dt, rain, wetness, self.view.exposure)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         // Translucent particles: drawn over the upscaled image right after `upscale` (in sb when depth of field / motion
         // blur follow, else fa: they have no motion vectors, so they are no part of the colour history; UE draws its
         // translucency after the upscaler the same way), then their volume voxels trained.
@@ -754,6 +772,17 @@ impl LiveCore {
         if let Some(p) = &self.profile {
             // One compute pass per stage, each timed.
             for (k, (name, grid, pipe)) in self.passes.pipes.iter().enumerate() {
+                if *name == "post" && post_fx_count > 0 {
+                    if let Some(fx) = &self.post_fx {
+                        let mut fx_pass = e.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("post_fx"), timestamp_writes: None });
+                        let odd = fx.dispatch(&mut fx_pass, post_fx_count, (w, h));
+                        drop(fx_pass);
+                        if odd {
+                            let (fa, fb) = (self.targets.buf("fa"), self.targets.buf("fb"));
+                            e.copy_buffer_to_buffer(&fb.buffer, fb.offset, &fa.buffer, fa.offset, (w * h) as u64 * 16);
+                        }
+                    }
+                }
                 let q = (k as u32 + 1) * 2;
                 let mut pass = e.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(name), timestamp_writes: Some(wgpu::ComputePassTimestampWrites { query_set: &p.queries, beginning_of_pass_write_index: Some(q), end_of_pass_write_index: (!(use_provider && *name == "upscale")).then_some(q + 1) }) });
                 if !reconstruction.skips(name) && (self.view_mode != 0 || !layout::VIEW_MODE_PASSES.contains(name)) && (tiles_on || *name != layout::LIGHT_TILES_PASS) && decoupled_runs(decoupled, name) {
@@ -796,6 +825,17 @@ impl LiveCore {
                 }
                 if reconstruction.skips(name) || (self.view_mode == 0 && layout::VIEW_MODE_PASSES.contains(name)) || (!tiles_on && *name == layout::LIGHT_TILES_PASS) || (!decoupled && layout::DECOUPLED_PASSES.contains(name)) {
                     continue;
+                }
+                if *name == "post" && post_fx_count > 0 {
+                    if let Some(fx) = &self.post_fx {
+                        let odd = fx.dispatch(&mut pass, post_fx_count, (w, h));
+                        if odd {
+                            drop(pass);
+                            let (fa, fb) = (self.targets.buf("fa"), self.targets.buf("fb"));
+                            e.copy_buffer_to_buffer(&fb.buffer, fb.offset, &fa.buffer, fa.offset, (w * h) as u64 * 16);
+                            pass = e.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("live post final"), timestamp_writes: None });
+                        }
+                    }
                 }
                 // (The decoupled picture's own stage has run by `upscale`'s turn: what follows the upscaler follows it.)
                 if decoupled_runs(decoupled, name) {

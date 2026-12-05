@@ -69,12 +69,12 @@ fn camera(fov: f32, dof: Option<f32>, exposure: serde_json::Value) -> crate::des
 fn state(c: &LiveCore) -> (Vec<u32>, String) {
     let (s, v, sky) = (&c.sc, &c.view, &c.env.sky);
     let rest = format!(
-        "features {:#x} | sun {:?} lights {:?} | environment {:?} sky {:?} {} {} | exposure {} {:?} | {:?} {:?} | post {} {:?} {} {:?} {:?} | {}",
+        "features {:#x} | sun {:?} lights {:?} | environment {:?} sky {:?} {} {} | exposure {} {:?} | {:?} {:?} | post {} {:?} {} {:?} {:?} {:?} {:?} {:?} {:?} | {}",
         s.up.kernel.features, s.tables.retained.sun, bytemuck::cast_slice::<_, u32>(&s.tables.lights),
         // (Not the altitude the sky was baked for: a view keeps its sky when its camera moves, a build bakes anew.)
         c.env.settings, sky.map, sky.floor, sky.cover,
         v.exposure, v.exposure_settings, v.camera, v.dof,
-        c.post_key, c.bloom, c.vignette, c.post, c.blur, c.scene_name
+        c.post_key, c.bloom, c.vignette, c.post, c.lens, c.lens2, c.lens3, c.post_shaders, c.blur, c.scene_name
     );
     assert_eq!((std::mem::offset_of!(gpu::Params, cam_pos), std::mem::offset_of!(gpu::Params, size) + 16), (0, FRAME_WORDS * 4), "the camera's vectors and the size are the parameters' first");
     (bytemuck::cast_slice::<_, u32>(bytemuck::bytes_of(&s.base))[FRAME_WORDS..].to_vec(), rest)
@@ -6025,4 +6025,70 @@ fn idle_sparks_post_edits_and_joint_hysteresis_preserve_history() {
             assert!((lj.render_scale - 0.58).abs() < 1e-3, "heavy load steps to discrete 0.58 tier, got {}", lj.render_scale);
         }
     }
+}
+
+/// Lens flare, lens dirt, and programmable WGSL `PostFunction`s (single odd pass and chained even passes) apply in
+/// place without rebuilding the scene, without resetting temporal lighting history, and restore the baseline once cleared.
+#[test]
+fn post_optics_and_post_function_apply_in_place() {
+    let presets = crate::default_presets_dir();
+    let mut w = world();
+    // Add an off-centre bright emissive square so bloom / flare / dirt have a crisp source.
+    w.set_material(6, serde_json::from_value(serde_json::json!({ "name": "beacon", "color": [0.0, 0.0, 0.0], "opacity": 1, "metalness": 0, "roughness": 1, "emissive": [1, 0.9, 0.7], "emissiveIntensity": 200.0, "doubleSided": true })).unwrap());
+    w.set_geometry(7, Geometry { positions: vec![-0.18, -0.18, 0.0, 0.18, -0.18, 0.0, 0.18, 0.18, 0.0, -0.18, 0.18, 0.0], normals: [0.0, 0.0, 1.0].repeat(4), uvs: vec![0.0; 8], indices: vec![0, 1, 2, 0, 2, 3], groups: vec![], colors: vec![] }).unwrap();
+    w.set_object(90, "beacon".into(), None, Kind::Mesh { geometry: 7, material: 6, own_blas: false, materials: vec![] }, true, false).unwrap();
+    w.set_transform(90, Vec3::new(-0.6, 0.35, 0.2), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+    let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new("."), &presets, 96, 54));
+    let mut live = match open(&w) {
+        Ok(c) => c,
+        Err(e) => return eprintln!("skipped: {e}"),
+    };
+    w.take_changes();
+    let base = picture(&mut live, 8);
+    let lit_before = live.lit_changed;
+    assert!(live.post_fx.is_none(), "scenes without PostFunction never compile post_fx");
+
+    // 1. Lens flare + lens dirt applied in place: no rebuild, no lit_changed bump, matches a fresh view.
+    w.set_settings(Settings {
+        overrides: Some(serde_json::json!({ "post": { "lensFlare": { "intensity": 1.2, "threshold": 0.4 }, "lensDirt": { "intensity": 1.4, "tint": [1.0, 0.95, 0.9] } } })),
+        ..w.settings.clone()
+    });
+    assert!(!live.commit(&mut w).unwrap(), "lens optics: in place");
+    assert_eq!(live.lit_changed, lit_before, "post-only edit must not reset temporal lighting history");
+    let optics = picture(&mut live, 4);
+    assert!(apart(&base, &optics) > 1.0, "lens flare + dirt changed the picture ({:.2} steps)", apart(&base, &optics));
+    let mut fresh = open(&w).unwrap();
+    picture(&mut fresh, 4);
+    same_state("lens optics", &live, &fresh);
+
+    // 2. Single PostFunction (odd pass count: fa -> fb -> copy to fa) and dynamic parameter edit.
+    let tint_wgsl = "fn post_tint(c_in: vec3<f32>, i: PostIn, p: array<vec4<f32>, 8>) -> vec3<f32> {\n    var c = c_in;\n    c = color(i.uv) * p[0].rgb + bloom(i.uv) * p[0].w;\n    return c;\n}\n".to_string();
+    let gain_wgsl = "fn post_gain(c_in: vec3<f32>, i: PostIn, p: array<vec4<f32>, 8>) -> vec3<f32> {\n    var c = c_in;\n    c = c * p[0].x;\n    return c;\n}\n".to_string();
+    w.set_post_fn("tint", tint_wgsl, String::new());
+    w.set_post_fn("gain", gain_wgsl, String::new());
+    w.set_settings(Settings {
+        overrides: Some(serde_json::json!({ "post": { "shaders": [{ "id": "tint", "params": [2.0, 0.25, 0.25, 0.5] }] } })),
+        ..w.settings.clone()
+    });
+    assert!(!live.commit(&mut w).unwrap(), "single PostFunction: in place");
+    assert!(live.post_fx.is_some());
+    let single = picture(&mut live, 2);
+    assert!(apart(&base, &single) > 3.0, "single PostFunction tinted the picture ({:.2} steps)", apart(&base, &single));
+
+    // 3. Two chained PostFunctions (even pass count: fa -> fb -> fa, no copy).
+    w.set_settings(Settings {
+        overrides: Some(serde_json::json!({ "post": { "bloom": { "intensity": 0.0 }, "shaders": [{ "id": "tint", "params": [1.0, 1.0, 1.0, 0.0] }, { "id": "gain", "params": [0.2] }] } })),
+        ..w.settings.clone()
+    });
+    assert!(!live.commit(&mut w).unwrap(), "chained PostFunctions: in place");
+    let dimmed = picture(&mut live, 2);
+    let (mb, md) = (region_mean(&base, [0, 0, 96, 54]), region_mean(&dimmed, [0, 0, 96, 54]));
+    eprintln!("post_fx means: base={mb:.2}, dimmed={md:.2}, single_apart={:.2}", apart(&base, &single));
+    assert!(md < mb * 0.75, "chained PostFunction darkened the picture: base={mb:.2}, dimmed={md:.2}");
+
+    // 4. Clearing shaders restores the clean baseline in place.
+    w.set_settings(Settings { overrides: None, ..w.settings.clone() });
+    assert!(!live.commit(&mut w).unwrap(), "clearing post overrides: in place");
+    let restored = picture(&mut live, 2);
+    assert!(apart(&base, &restored) < 1.5, "clearing post overrides restored the picture ({:.2} steps)", apart(&base, &restored));
 }

@@ -4838,6 +4838,7 @@ mod tests {
             wesl_wgsl(&[RECORDS, src].concat(), &[], &[]);
         }
         wesl_wgsl(include_str!("../shaders/grid_sim.wgsl"), &[], &[]);
+        wesl_wgsl(include_str!("../shaders/post_fx.wgsl"), &[], &[]);
         wesl_wgsl(include_str!("../shaders/skin.wgsl"), &[], &[]);
         wesl_wgsl(include_str!("../shaders/leaf_gather.wgsl"), &[], &[]);
     }

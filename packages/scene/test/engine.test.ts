@@ -550,3 +550,71 @@ test("a model posed node by node: the nodes reach the engine as a copy, again on
   body.animation = {};
   assert.throws(() => b.sync(), /a clip or nodes/);
 });
+
+test("scene.post and PostFunction: dynamic post settings, lens optics, and chained WGSL passes", async () => {
+  const { PerspectiveCamera, PostFunction, RecordingEngine, Scene, SceneBinding } = await import("../src/index.ts");
+  const scene = new Scene();
+  const cam = new PerspectiveCamera();
+  scene.add(cam);
+  const engine = new RecordingEngine();
+  const b = new SceneBinding(engine, scene, cam, { overrides: { post: { vignette: 0.25 }, native: { maxBounces: 3 } } });
+  b.sync();
+  let calls = engine.take();
+  let settings = calls.find((c) => c[0] === "settings")![1] as { overrides?: Record<string, unknown> };
+  assert.deepEqual(settings.overrides, { post: { vignette: 0.25 }, native: { maxBounces: 3 } });
+
+  // No-op sync sends nothing.
+  b.sync();
+  assert.deepEqual(engine.take(), []);
+
+  // Lens flare, lens dirt (with hex tint converted to linear RGB), and a chained PostFunction.
+  const rush = new PostFunction("rush_zoom", {
+    params: { Strength: 0.5, Tint: [1, 0.5, 0.25, 0] },
+    code: "c = mix(c, color(mix(i.uv, vec2<f32>(0.5), $Strength * 0.1)) * $Tint.rgb, $Strength);",
+  });
+  const boost = new PostFunction("boost_gain", {
+    params: { Gain: 1.2 },
+    code: "c = c * $Gain;",
+  });
+  scene.post = {
+    chromaticAberration: 1.5,
+    lensFlare: { intensity: 0.6, threshold: 1.2 },
+    lensDirt: { intensity: 0.8, tint: 0xffffff, scale: 1.25 },
+    shader: [rush.with({ Strength: 0.75 }), boost.with()],
+  };
+  b.sync();
+  calls = engine.take();
+  const postFns = calls.filter((c) => c[0] === "postFunction");
+  assert.equal(postFns.length, 2);
+  assert.equal(postFns[0][1], "rush_zoom");
+  assert.match(postFns[0][2] as string, /fn post_rush_zoom\(c_in: vec3<f32>, i: PostIn, p: array<vec4<f32>, 8>\) -> vec3<f32>/);
+  assert.match(postFns[0][2] as string, /p\[0\]\.x/);
+  assert.match(postFns[0][2] as string, /p\[1\]\.rgb/);
+
+  const s2 = calls.find((c) => c[0] === "settings")![1] as { overrides?: { post?: Record<string, unknown>; native?: Record<string, unknown> } };
+  assert.deepEqual(s2.overrides?.native, { maxBounces: 3 }, "static overrides outside post stay intact");
+  assert.equal(s2.overrides?.post?.vignette, 0.25, "static post overrides merge with scene.post");
+  assert.equal(s2.overrides?.post?.chromaticAberration, 1.5);
+  assert.deepEqual(s2.overrides?.post?.lensFlare, { intensity: 0.6, threshold: 1.2 });
+  assert.deepEqual(s2.overrides?.post?.lensDirt, { intensity: 0.8, scale: 1.25, tint: [1, 1, 1] });
+  const shaders = s2.overrides?.post?.shaders as { id: string; params: number[] }[];
+  assert.equal(shaders.length, 2);
+  assert.equal(shaders[0].id, "rush_zoom");
+  assert.equal(shaders[0].params[0], 0.75);
+  assert.deepEqual(shaders[0].params.slice(4, 8), [1, 0.5, 0.25, 0]);
+  assert.equal(shaders[1].id, "boost_gain");
+  assert.equal(shaders[1].params[0], 1.2);
+
+  // Per-frame param update re-sends only settings, never re-registers the WGSL function.
+  scene.post = { ...scene.post, shader: rush.with({ Strength: 0.2 }) };
+  b.sync();
+  calls = engine.take();
+  assert.equal(calls.filter((c) => c[0] === "postFunction").length, 0);
+  assert.equal(calls.filter((c) => c[0] === "settings").length, 1);
+
+  // Reject invalid identifiers and conflicting post functions with the same name.
+  assert.throws(() => new PostFunction("1bad", { code: "" }), /identifier/);
+  const dup = new PostFunction("rush_zoom", { code: "c = c * 2.0;" });
+  scene.post = { shader: dup.with() };
+  assert.throws(() => b.sync(), /two different post functions named rush_zoom/);
+});

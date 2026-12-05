@@ -9,13 +9,13 @@
 
 import {
   AmbientLight, compatNote, DirectionalLight, Fog, FogExp2, GLTFModel, HDRIEnvironment, HemisphereLight, InstancedMesh, Light, MeshBasicMaterial, MaterialFunction, Mesh, MeshPhysicalMaterial, type MeshStandardMaterial, Object3D,
-  type ParticleBinding, type ParticleFunction, Particles, GpuParticles, type ParticleProgram, type ParticleProgramBinding, type VolumeBinding, type VolumeFunction, VolumeMesh, type DensityGrid, type GridProgram, type GridProgramBinding, ProceduralMesh, ProceduralGeometry,
+  type ParticleBinding, type ParticleFunction, Particles, GpuParticles, type ParticleProgram, type ParticleProgramBinding, type PostBinding, type PostFunction, type PostSettings, type VolumeBinding, type VolumeFunction, VolumeMesh, type DensityGrid, type GridProgram, type GridProgramBinding, ProceduralMesh, ProceduralGeometry,
   DataTexture, StreamTexture, PerspectiveCamera, PointLight, RectAreaLight, Scene, SkyAtmosphere, SkyColor, SkyGradient, SpotLight, Texture, trackChanges, vec3, takePhysicsCommands,
   bindBody, unbindBody, usePhysicsEngine, physicsStepped, physicsBodies, Joint, getEngineBodies,
   type SceneChanges, type ShaderBinding, type SwayDesc, type PhysicsDesc, type BoundBody,
 } from "./core.ts";
 import { BoxGeometry, BufferGeometry, CapsuleGeometry, SphereGeometry } from "./geometry.ts";
-import { Matrix4, Quaternion, Vector3 } from "./math.ts";
+import { Color, Matrix4, Quaternion, Vector3 } from "./math.ts";
 import { ENGINE_IDS, engineColliders } from "./raycaster.ts";
 import type { RenderingBinding } from "./rendering.ts";
 
@@ -214,6 +214,8 @@ export interface Engine extends RenderingBinding {
   particlesSpawn(id: number, data: Float32Array): void;
   /** A volume function's WGSL (`fn vf_<name>`; pathtrace.wgsl `volume_function`). */
   volumeFunction(name: string, code: string, helpers: string): void;
+  /** Custom WGSL post-processing function (`PostFunction`, renderer/shaders/post_fx.wgsl). */
+  postFunction(name: string, code: string, helpers: string): void;
   /**
    * A call on the physics world (renderer/physics-core/src/bridge.rs: body, collider, joint, remove, impulse, force,
    * velocity, follow, gravity; queries state, ray, overlap, sweep, contacts, hash): its answer as JSON ("null" for
@@ -352,6 +354,8 @@ export class SceneBinding {
   private readonly programCode = new Map<string, string>();
   private readonly volumeLayouts = new Map<VolumeFunction, Map<string, { slot: number; comp: number; vec: boolean }>>();
   private readonly volumeCode = new Map<string, string>();
+  private readonly postLayouts = new Map<PostFunction, Map<string, { slot: number; comp: number; vec: boolean }>>();
+  private readonly postCode = new Map<string, string>();
   private readonly gridIds = new Map<DensityGrid, number>();
   private readonly gridVersions = new Map<DensityGrid, number>();
   private readonly gridLayouts = new Map<GridProgram, Map<string, { slot: number; comp: number; vec: boolean }>>();
@@ -536,9 +540,10 @@ export class SceneBinding {
     this.rescaled.clear();
     this.syncPhysics(stats);
     const o = this.options;
+    const overrides = this.mergedOverrides(o.overrides, this.scene.post);
     const settings: SettingsDesc = {
       name: o.name ?? (this.scene.name || "scene"), preset: o.preset ?? "cinematic", width: o.width ?? 1280, height: o.height ?? 720,
-      time: o.time ?? 0, camera: this.objects.get(this.camera)!.id, ...(o.overrides ? { overrides: o.overrides } : {}),
+      time: o.time ?? 0, camera: this.objects.get(this.camera)!.id, ...(overrides ? { overrides } : {}),
     };
     const settingsKey = JSON.stringify(settings);
     if (settingsKey !== this.settingsKey) {
@@ -1353,6 +1358,64 @@ export class SceneBinding {
     return { id: f.name, params };
   }
 
+  private postBinding(b: PostBinding): { id: string; params: number[] } {
+    const f = b.fn;
+    let slots = this.postLayouts.get(f);
+    if (!slots) {
+      const sl = SceneBinding.paramSlots(`post function ${f.name}`, f.params);
+      const code = SceneBinding.substitute(`post function ${f.name}`, f.code, sl);
+      const wgsl = `fn post_${f.name}(c_in: vec3<f32>, i: PostIn, p: array<vec4<f32>, 8>) -> vec3<f32> {\n    var c = c_in;\n${code}\n    return c;\n}\n`;
+      const prev = this.postCode.get(f.name);
+      if (prev !== undefined && prev !== wgsl) throw new Error(`two different post functions named ${f.name}`);
+      if (prev === undefined) {
+        this.postCode.set(f.name, wgsl);
+        this.engine.postFunction(f.name, wgsl, f.helpers);
+      }
+      this.postLayouts.set(f, sl);
+      slots = sl;
+    }
+    const params = new Array<number>(32).fill(0);
+    for (const [name, s] of slots) {
+      const v = b.params[name] ?? f.params[name];
+      if (s.vec) (v as number[]).forEach((x, k) => (params[s.slot * 4 + k] = x));
+      else params[s.slot * 4 + s.comp] = v as number;
+    }
+    return { id: f.name, params };
+  }
+
+  /** Serializes `scene.post` into `overrides.post`, merged over any static `options.overrides` without mutating it. */
+  private mergedOverrides(base: Record<string, unknown> | undefined, post: PostSettings | null): Record<string, unknown> | undefined {
+    if (!post) return base;
+    const p: Record<string, unknown> = {};
+    if (post.vignette !== undefined) p.vignette = post.vignette;
+    if (post.chromaticAberration !== undefined) p.chromaticAberration = post.chromaticAberration;
+    if (post.filmGrain !== undefined) p.filmGrain = post.filmGrain;
+    if (post.lensFlare !== undefined) p.lensFlare = typeof post.lensFlare === "number" ? post.lensFlare : { ...post.lensFlare };
+    if (post.lensDirt !== undefined) {
+      if (typeof post.lensDirt === "number") p.lensDirt = post.lensDirt;
+      else {
+        const d: Record<string, unknown> = {};
+        if (post.lensDirt.intensity !== undefined) d.intensity = post.lensDirt.intensity;
+        if (post.lensDirt.scale !== undefined) d.scale = post.lensDirt.scale;
+        if (post.lensDirt.tint !== undefined) d.tint = vec3(new Color(post.lensDirt.tint));
+        p.lensDirt = d;
+      }
+    }
+    if (post.bloom !== undefined) p.bloom = { ...post.bloom };
+    if (post.motionBlur !== undefined) p.motionBlur = { ...post.motionBlur };
+    if (post.localExposure !== undefined) p.localExposure = { ...post.localExposure };
+    if (post.colorGrading !== undefined) p.colorGrading = { ...post.colorGrading };
+    if (post.shader !== undefined) {
+      const list = post.shader === null ? [] : Array.isArray(post.shader) ? post.shader : [post.shader];
+      p.shaders = list.map((b) => this.postBinding(b));
+    }
+    if (Object.keys(p).length === 0) return base;
+    const out: Record<string, unknown> = base ? structuredClone(base) : {};
+    const prev = out.post && typeof out.post === "object" && !Array.isArray(out.post) ? (out.post as Record<string, unknown>) : {};
+    out.post = deepMergeObj(prev, p);
+    return out;
+  }
+
   /** `$Name` parameters packed into 8 vec4 (as a material function's): name -> slot. */
   private static paramSlots(what: string, params: Record<string, unknown>): Map<string, { slot: number; comp: number; vec: boolean }> {
     const sl = new Map<string, { slot: number; comp: number; vec: boolean }>();
@@ -1775,6 +1838,7 @@ export class RecordingEngine implements Engine {
   particleProgram(...a: Parameters<Engine["particleProgram"]>) { this.calls.push(["particleProgram", ...a]); }
   particlesSpawn(...a: Parameters<Engine["particlesSpawn"]>) { this.calls.push(["particlesSpawn", ...a]); }
   volumeFunction(...a: Parameters<Engine["volumeFunction"]>) { this.calls.push(["volumeFunction", ...a]); }
+  postFunction(...a: Parameters<Engine["postFunction"]>) { this.calls.push(["postFunction", ...a]); }
   physics(...a: Parameters<Engine["physics"]>) { this.calls.push(["physics", ...a]); return "null"; }
   gridProgram(...a: Parameters<Engine["gridProgram"]>) { this.calls.push(["gridProgram", ...a]); }
   densityGrid(...a: Parameters<Engine["densityGrid"]>) { this.calls.push(["densityGrid", ...a]); }
@@ -1806,5 +1870,16 @@ function vertexColors(g: BufferGeometry): Float32Array | null {
   const scale = a.normalized && a.array instanceof Uint8Array ? 1 / 255 : a.normalized && a.array instanceof Uint16Array ? 1 / 65535 : 1;
   const out = new Float32Array(a.count * 3);
   for (let i = 0; i < a.count; i++) for (let k = 0; k < 3; k++) out[i * 3 + k] = a.array[i * a.itemSize + k] * scale;
+  return out;
+}
+
+function deepMergeObj(a: Record<string, unknown>, b: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...a };
+  for (const [k, v] of Object.entries(b)) {
+    const cur = out[k];
+    if (v && typeof v === "object" && !Array.isArray(v) && cur && typeof cur === "object" && !Array.isArray(cur)) {
+      out[k] = deepMergeObj(cur as Record<string, unknown>, v as Record<string, unknown>);
+    } else out[k] = v;
+  }
   return out;
 }

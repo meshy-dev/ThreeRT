@@ -111,6 +111,9 @@ pub struct Targets {
     pub(super) lut_tex: wgpu::Texture,
     pub(super) lut_view: wgpu::TextureView,
     pub(super) sampler: wgpu::Sampler,
+    pub(super) _dirt_tex: wgpu::Texture,
+    pub(super) dirt_view: wgpu::TextureView,
+    pub(super) dirt_sampler: wgpu::Sampler,
     /// The bind group of each pass, in `Passes::pipes`' order.
     pub(super) bgs: Vec<wgpu::BindGroup>,
     size: (u32, u32),
@@ -147,6 +150,23 @@ impl Targets {
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(LUT * 8), rows_per_image: Some(LUT) },
             wgpu::Extent3d { width: LUT, height: LUT, depth_or_array_layers: LUT },
         );
+        let ds = post::LENS_DIRT_SIZE;
+        let dirt_tex = d.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lens dirt mask"),
+            size: wgpu::Extent3d { width: ds, height: ds, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        g.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &dirt_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            post::lens_dirt_mask(),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(ds * 4), rows_per_image: Some(ds) },
+            wgpu::Extent3d { width: ds, height: ds, depth_or_array_layers: 1 },
+        );
         let (bufs, out) = Self::own(d, w, h);
         let mut t = Targets {
             params: d.create_buffer(&wgpu::BufferDescriptor { label: Some("live params"), size: std::mem::size_of::<LiveParams>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
@@ -159,6 +179,15 @@ impl Targets {
             lut_view: lut_tex.create_view(&Default::default()),
             lut_tex,
             sampler: d.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() }),
+            dirt_view: dirt_tex.create_view(&Default::default()),
+            _dirt_tex: dirt_tex,
+            dirt_sampler: d.create_sampler(&wgpu::SamplerDescriptor {
+                address_mode_u: wgpu::AddressMode::Repeat,
+                address_mode_v: wgpu::AddressMode::Repeat,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }),
             bgs: vec![],
             size: (w, h),
         };
@@ -206,7 +235,7 @@ impl Targets {
     /// The passes' own buffers for a view of `w` x `h`, in binding order, and the output among them.
     fn own(d: &wgpu::Device, w: u32, h: u32) -> (Vec<(u32, Buf)>, wgpu::Buffer) {
         let n = (w * h) as u64;
-        let sb = |label: &str, bytes: u64| d.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: bytes, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+        let sb = |label: &str, bytes: u64| d.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: bytes, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let quarter = (w.div_ceil(4) * h.div_ceil(4)) as u64;
         let bloom_texels = post::bloom_texels(w, h);
         let bufs: Vec<(u32, Buf)> = layout::BINDINGS
@@ -257,6 +286,8 @@ impl Targets {
                 layout::Res::Samples => self.accum.as_entire_binding(),
                 layout::Res::Lut => wgpu::BindingResource::TextureView(&self.lut_view),
                 layout::Res::LutSampler => wgpu::BindingResource::Sampler(&self.sampler),
+                layout::Res::DirtTex => wgpu::BindingResource::TextureView(&self.dirt_view),
+                layout::Res::DirtSampler => wgpu::BindingResource::Sampler(&self.dirt_sampler),
                 _ => self.buf_at(b).binding(),
             };
             wgpu::BindGroupEntry { binding: b.binding, resource }

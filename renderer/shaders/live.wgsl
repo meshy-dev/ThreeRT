@@ -36,6 +36,9 @@ struct LiveParams {
     jit: vec4<f32>,    // this frame's sub-pixel jitter (every traced sample's: x, y in 0 .. 1 of a traced pixel); the output grid's guides' (z, w in 0 .. 1 of an output pixel: `gcompose`)
     state: vec4<u32>,  // which half of the lasting buffers is this frame's (0 / 1; `this_half`), the output grid is composed from its own guides (1; `gcompose`, `gupscale`), the scene has media the camera's rays are marched through (1), the previous frame's output was composed so too (1: `Thin`'s records of it are there)
     lt: vec4<u32>,     // the light tiles (`light_tiles`): this frame's grid offset x, y (traced pixels), -, tiles a row
+    lens: vec4<f32>,   // lens flare (post.rs `lens_flare_at`): intensity (0 = off), threshold, ghost dispersal, halo radius
+    lens2: vec4<f32>,  // lens flare chroma shift, lens dirt intensity (0 = off), lens dirt UV scale, -
+    lens3: vec4<f32>,  // lens dirt linear RGB tint, -
 };
 // (`Pixel`, a sample of the trace: records.wgsl, a part of this module. normal.w: `medium_tr`, `medium_share`.)
 
@@ -127,6 +130,9 @@ struct LiveParams {
 // as a lasting buffer's), then the best of the previous frame's records that land on the nine pixels around it now
 // (`gcompose` clears it, `gcarry` writes, `gupscale` reads).
 @group(0) @binding(31) var<storage, read_write> thin: array<atomic<u32>>;
+// Procedural lens-dirt mask (post.rs `lens_dirt_mask`, 256x256 RGBA8) and its repeating linear sampler (`post`).
+@group(0) @binding(32) var dirt_tex: texture_2d<f32>;
+@group(0) @binding(33) var dirt_samp: sampler;
 
 // Element i of this frame's half of a lasting buffer, and of the previous frame's.
 fn this_half(i: u32) -> u32 { return L.state.x * L.size.x * L.size.y + i; }
@@ -3058,10 +3064,82 @@ fn view_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
 // The colour table's axis (post.rs `lut_coord`): log2 of the exposed linear value over LUT_LOG_MIN .. LUT_LOG_MAX.
 const LUT_LOG_MIN: f32 = -10.5;
 const LUT_LOG_MAX: f32 = 6.5;
-// post.rs `VIGNETTE_FIELD`, `FRINGE`, `GRAIN`.
+// post.rs `VIGNETTE_FIELD`, `FRINGE`, `GRAIN`, `FLARE_GAIN`, `GHOST_TINTS`.
 const VIGNETTE_FIELD: f32 = 1.425;
 const FRINGE: f32 = 0.002;
 const GRAIN: f32 = 0.085;
+const FLARE_GAIN: f32 = 1.0;
+const FRAC_1_SQRT_2: f32 = 0.70710678;
+
+fn ghost_tint(k: u32) -> vec3<f32> {
+    switch k {
+        case 0u { return vec3<f32>(1.05, 0.96, 0.86); }
+        case 1u { return vec3<f32>(0.86, 0.98, 1.06); }
+        case 2u { return vec3<f32>(0.98, 0.88, 1.06); }
+        default { return vec3<f32>(0.90, 1.02, 0.94); }
+    }
+}
+
+// Soft bloom sum (pyramid level 2, 1/16 res) at normalized UV (0..1): wide optical blur without sharp pinpoints,
+// used by `lens_flare_at` so ghosts are smooth overlapping halos.
+fn bloom_soft_at(uv: vec2<f32>) -> vec3<f32> {
+    let d = bloom_size(2u);
+    let p = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * vec2<f32>(f32(d.x), f32(d.y)) - 0.5;
+    return bloom_bilinear(bloom_base(2u), d, p).rgb;
+}
+
+// Camera lens flare (post.rs `lens_flare_at`): four symmetric chromatic ghosts projected through the screen centre
+// plus an aspect-corrected circular halo, sampled from the soft bloom pyramid (`bloom_a` level 2, unexposed) and
+// soft-thresholded in exposed radiance.
+fn lens_flare_at(uv: vec2<f32>, size: vec2<f32>, e: f32) -> vec3<f32> {
+    let f = vec2<f32>(1.0) - uv;
+    let gv = (vec2<f32>(0.5) - f) * L.lens.z;
+    let glen = length(gv);
+    let dir = select(vec2<f32>(0.0), gv / glen, glen > 1e-6);
+    let shift = max(L.lens2.x, 0.0);
+    let thresh = max(L.lens.y, 0.0);
+    let aspect = size.x / max(size.y, 1.0);
+    var acc = vec3<f32>(0.0);
+    for (var k = 0u; k < 4u; k++) {
+        let su = f + gv * f32(k + 1u);
+        if (su.x >= 0.0 && su.x <= 1.0 && su.y >= 0.0 && su.y <= 1.0) {
+            let d = length(vec2<f32>(0.5) - su) / FRAC_1_SQRT_2;
+            let w0 = max(1.0 - d, 0.0);
+            let w = w0 * w0 * w0 * w0;
+            if (w > 0.0) {
+                var col: vec3<f32>;
+                if (shift > 0.0) {
+                    col = vec3<f32>(bloom_soft_at(su + dir * shift).r, bloom_soft_at(su).g, bloom_soft_at(su - dir * shift).b);
+                } else {
+                    col = bloom_soft_at(su);
+                }
+                acc += max(col * e - vec3<f32>(thresh), vec3<f32>(0.0)) * ghost_tint(k) * w;
+            }
+        }
+    }
+    if (L.lens.w > 0.0) {
+        let a = vec2<f32>((0.5 - f.x) * aspect, 0.5 - f.y);
+        let al = length(a);
+        if (al > 1e-5) {
+            let hu = f + vec2<f32>(a.x / al / aspect, a.y / al) * L.lens.w;
+            if (hu.x >= 0.0 && hu.x <= 1.0 && hu.y >= 0.0 && hu.y <= 1.0) {
+                let d = length(vec2<f32>(0.5) - hu) / FRAC_1_SQRT_2;
+                let w0 = max(1.0 - d, 0.0);
+                let w = w0 * w0 * w0 * w0 * w0;
+                if (w > 0.0) {
+                    var col: vec3<f32>;
+                    if (shift > 0.0) {
+                        col = vec3<f32>(bloom_soft_at(hu + dir * shift).r, bloom_soft_at(hu).g, bloom_soft_at(hu - dir * shift).b);
+                    } else {
+                        col = bloom_soft_at(hu);
+                    }
+                    acc += max(col * e - vec3<f32>(thresh), vec3<f32>(0.0)) * (w * 0.65);
+                }
+            }
+        }
+    }
+    return acc * (L.lens.x * FLARE_GAIN);
+}
 
 // A 32-bit integer hash (Chris Wellons' "lowbias32", public domain: https://nullprogram.com/blog/2018/07/31/).
 fn hash32(v: u32) -> u32 {
@@ -3111,7 +3189,19 @@ fn post(@builtin(global_invocation_id) gid: vec3<u32>) {
         let glow = bloom_at(f32(gid.x), f32(gid.y));
         let floor_l = log2(0.18 / 4096.0);
         c *= local_exposure(max(log2(max(lum(c), 1e-30)), floor_l), f32(gid.x), f32(gid.y), e, glow.w);
-        c += glow.rgb * e;
+        let g = glow.rgb * e;
+        c += g;
+        if (L.lens2.y > 0.0) {
+            let uv = (vec2<f32>(f32(gid.x), f32(gid.y)) + 0.5) / vec2<f32>(f32(w), f32(h));
+            let duv = (uv - 0.5) * max(L.lens2.z, 0.05) + 0.5;
+            let dirt = textureSampleLevel(dirt_tex, dirt_samp, duv, 0.0).r;
+            c += g * (dirt * L.lens2.y) * L.lens3.rgb;
+        }
+        if (L.lens.x > 0.0) {
+            let sz = vec2<f32>(f32(w), f32(h));
+            let uv = (vec2<f32>(f32(gid.x), f32(gid.y)) + 0.5) / sz;
+            c += lens_flare_at(uv, sz, e);
+        }
     }
     if (L.bl2.w > 0.0) {
         // The bloom stages narrower than the pyramid's first level (post.rs `BloomPlan::fine`; at output sizes where
