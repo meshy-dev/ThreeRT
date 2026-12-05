@@ -181,12 +181,12 @@ impl Targets {
         self.bgs = self.bind_groups(&g.device, passes);
     }
 
-    /// The kernel's buffers with the native tier's scratch buffer of `vecs` vec4s (`gpu::KernelBufs::with_scratch`).
-    pub(super) fn grow_scratch(&mut self, g: &gpu::Gpu, vecs: u64) {
+    /// The kernel's buffers with the native tier's reservoir buffer of `vecs` vec4s (`gpu::KernelBufs::with_reservoirs`).
+    pub(super) fn grow_reservoirs(&mut self, g: &gpu::Gpu, vecs: u64) {
         if !g.is_native_tier() {
             return;
         }
-        self.kernel = self.kernel.with_scratch(&g.device, vecs);
+        self.kernel = self.kernel.with_reservoirs(&g.device, vecs);
     }
 
     /// For another size: what follows it is made again (the samples, the passes' own buffers and the output, the

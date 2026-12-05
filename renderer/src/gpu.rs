@@ -37,7 +37,7 @@ pub(crate) type DlssSdk = std::sync::Arc<std::sync::Mutex<dlss_wgpu::DlssSdk>>;
 /// Execution tier selected from the adapter's capabilities (`Gpu::tier`; `GpuOptions::tier` / `THREERT_TIER`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PipelineTier {
-    /// Hardware ray queries with native per-stage storage-buffer headroom (>= 16): binds `KernelBufs::scratch` and
+    /// Hardware ray queries with native per-stage storage-buffer headroom (>= 16): binds `KernelBufs::reservoirs` and
     /// compiles native-only live passes (`live/layout.rs`).
     Native,
     /// Browser-compatible baseline (WebGPU's 8 storage buffers a stage, software BVH, `wasm32`, `THREERT_MERGED=1`, or
@@ -360,7 +360,7 @@ const ACCELERATION_STRUCTURE: wgpu::BindingType = wgpu::BindingType::Acceleratio
 /// (what the kernel writes), group 2 (the translucency pass's; hardware traversal). A test holds them to what every
 /// variant of the kernel's source declares (`the_kernels_layouts_are_its_declarations`).
 pub(crate) fn kernel_layout_entries(shape: LayoutShape) -> [Vec<wgpu::BindGroupLayoutEntry>; 3] {
-    use crate::merged::{DEFERRED_BINDING, FIRST_BINDING, GUARD_BINDING, LISTS_BINDING, LIVE_BINDING, SCRATCH_BINDING, TABLE_VIEWS};
+    use crate::merged::{DEFERRED_BINDING, FIRST_BINDING, GUARD_BINDING, LISTS_BINDING, LIVE_BINDING, RESERVOIRS_BINDING, TABLE_VIEWS};
     let LayoutShape { hwrt, native_tier, merged, whole_tables, guard } = shape;
     let (read, write) = (storage_buffer(true), storage_buffer(false));
     // Group 0: the parameters; the vertices; the tables' heap, the words' heap; the previous frame's vertices of
@@ -403,7 +403,7 @@ pub(crate) fn kernel_layout_entries(shape: LayoutShape) -> [Vec<wgpu::BindGroupL
         live.push(layout_entry(DEFERRED_BINDING, write));
         live.push(layout_entry(FIRST_BINDING, write));
         if native_tier {
-            live.push(layout_entry(SCRATCH_BINDING, write));
+            live.push(layout_entry(RESERVOIRS_BINDING, write));
         }
         if guard {
             live.push(layout_entry(GUARD_BINDING, write));
@@ -1660,9 +1660,9 @@ pub struct KernelBufs {
     /// The loop guard's count (`guard_loops`: its first word, the invocations a loop of which was stopped): with
     /// the guard, and always in the merged layout.
     pub guard: Option<Buf>,
-    /// Native tier's extra group-1 scratch buffer (`merged::SCRATCH_BINDING`; pathtrace.wgsl `scratch`), grown on
-    /// demand (`with_scratch`) and unbound on `PipelineTier::WebCompat`.
-    pub scratch: Option<Buf>,
+    /// Native tier's dedicated group-1 reservoir buffer (`merged::RESERVOIRS_BINDING`; pathtrace.wgsl `reservoirs`),
+    /// grown on demand (`with_reservoirs`) and unbound on `PipelineTier::WebCompat`.
+    pub reservoirs: Option<Buf>,
     /// The merged layout: the one buffer.
     pub merged: Option<Heap<Live>>,
 }
@@ -1670,19 +1670,19 @@ pub struct KernelBufs {
 impl KernelBufs {
     /// Each in a buffer of its own: a view's five of these bytes (`VIEW_BUFFERS`), made (and `deferred` of one
     /// record: its view makes it for what it traces), with this radiance cache, loop guard's count, and native
-    /// scratch buffer.
-    fn separate(d: &wgpu::Device, cache: CacheBuffers, guard: Option<Buf>, scratch: Option<Buf>, view: [u64; 5]) -> KernelBufs {
+    /// reservoir buffer.
+    fn separate(d: &wgpu::Device, cache: CacheBuffers, guard: Option<Buf>, reservoirs: Option<Buf>, view: [u64; 5]) -> KernelBufs {
         let sb = |k: usize| Buf::whole(d.create_buffer(&wgpu::BufferDescriptor { label: Some(VIEW_BUFFERS[k]), size: view[k], usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }));
-        KernelBufs { cache, refl: sb(0), motion: sb(1), direct: sb(2), lists: sb(3), first: sb(4), deferred: Some(deferred_buffer(d, 1)), guard, scratch, merged: None }
+        KernelBufs { cache, refl: sb(0), motion: sb(1), direct: sb(2), lists: sb(3), first: sb(4), deferred: Some(deferred_buffer(d, 1)), guard, reservoirs, merged: None }
     }
 
     /// These for a view of another size: the five that follow the size made again, the radiance cache and the loop
-    /// guard's count kept (and a fresh 1-vec4 native scratch buffer until a pass grows it). The merged layout's are
+    /// guard's count kept (and a fresh 1-vec4 native reservoir buffer until a pass grows it). The merged layout's are
     /// one buffer: all of it made again, the cache (as long) empty.
     pub fn resized(&self, d: &wgpu::Device, view: [u64; 5]) -> KernelBufs {
         match self.merged {
             Some(_) => KernelBufs::new(d, true, true, false, self.cache.val.size / 32, view),
-            None => KernelBufs::separate(d, self.cache.clone(), self.guard.clone(), self.scratch.as_ref().map(|_| scratch_buffer(d, 1)), view),
+            None => KernelBufs::separate(d, self.cache.clone(), self.guard.clone(), self.reservoirs.as_ref().map(|_| reservoirs_buffer(d, 1)), view),
         }
     }
 
@@ -1701,7 +1701,7 @@ impl KernelBufs {
                 first: Buf::whole(d.create_buffer(&wgpu::BufferDescriptor { label: Some(VIEW_BUFFERS[4]), size: bytes, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false })),
                 deferred: self.deferred.clone(),
                 guard: self.guard.clone(),
-                scratch: self.scratch.clone(),
+                reservoirs: self.reservoirs.clone(),
                 merged: None,
             },
         }
@@ -1722,15 +1722,15 @@ impl KernelBufs {
                 first: self.first.clone(),
                 deferred: self.deferred.clone(),
                 guard: self.guard.clone(),
-                scratch: self.scratch.clone(),
+                reservoirs: self.reservoirs.clone(),
                 merged: None,
             },
         }
     }
 
-    /// These with the native tier's scratch buffer of `vecs` vec4s (no-op when `scratch` is unbound).
-    pub fn with_scratch(&self, d: &wgpu::Device, vecs: u64) -> KernelBufs {
-        if self.merged.is_some() || self.scratch.is_none() {
+    /// These with the native tier's reservoir buffer of `vecs` vec4s (no-op when `reservoirs` is unbound).
+    pub fn with_reservoirs(&self, d: &wgpu::Device, vecs: u64) -> KernelBufs {
+        if self.merged.is_some() || self.reservoirs.is_none() {
             return KernelBufs::new(d, self.merged.is_some(), self.guard.is_some(), false, self.cache.val.size / 32, [self.refl.size, self.motion.size, self.direct.size, self.lists.size, self.first.size]);
         }
         KernelBufs {
@@ -1742,26 +1742,26 @@ impl KernelBufs {
             first: self.first.clone(),
             deferred: self.deferred.clone(),
             guard: self.guard.clone(),
-            scratch: Some(scratch_buffer(d, vecs)),
+            reservoirs: Some(reservoirs_buffer(d, vecs)),
             merged: None,
         }
     }
 
     /// For a cache of `entries` and a view's five of these bytes (`VIEW_BUFFERS`).
     /// `guard`: the layout as written has the guard's count (`Gpu::guard_room`).
-    /// `native_tier`: binds `scratch` (`merged::SCRATCH_BINDING`).
+    /// `native_tier`: binds `reservoirs` (`merged::RESERVOIRS_BINDING`).
     pub fn new(d: &wgpu::Device, merged: bool, guard: bool, native_tier: bool, entries: u64, view: [u64; 5]) -> KernelBufs {
         if !merged {
             let guard = guard.then(|| Buf::whole(d.create_buffer(&wgpu::BufferDescriptor { label: Some("loop guard"), size: crate::merged::GUARD_WORDS as u64 * 4, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false })));
-            let scratch = native_tier.then(|| scratch_buffer(d, 1));
-            return KernelBufs::separate(d, CacheBuffers::new(d, entries), guard, scratch, view);
+            let reservoirs = native_tier.then(|| reservoirs_buffer(d, 1));
+            return KernelBufs::separate(d, CacheBuffers::new(d, entries), guard, reservoirs, view);
         }
         // (The cache's keys and sums are as long as the kernel's struct says, whatever `entries`: `live_sizes`. A
         // section's range is the bytes asked for: a pass that binds it sees an array of that length.)
         let bytes = live_sizes(entries, view);
         let heap = Heap::<Live>::new(d, &bytes);
         let b = |s: Live| Buf { buffer: heap.buffer.clone(), offset: heap.at(s), size: bytes[s.index()] };
-        KernelBufs { cache: CacheBuffers { keys: b(Live::CacheKeys), acc: b(Live::CacheAcc), val: b(Live::CacheVal) }, refl: b(Live::Refl), motion: b(Live::Motion), direct: b(Live::Direct), lists: b(Live::Lists), first: b(Live::First), deferred: None, guard: Some(b(Live::Guard)), scratch: None, merged: Some(heap) }
+        KernelBufs { cache: CacheBuffers { keys: b(Live::CacheKeys), acc: b(Live::CacheAcc), val: b(Live::CacheVal) }, refl: b(Live::Refl), motion: b(Live::Motion), direct: b(Live::Direct), lists: b(Live::Lists), first: b(Live::First), deferred: None, guard: Some(b(Live::Guard)), reservoirs: None, merged: Some(heap) }
     }
 
     /// Where the kernel finds the vec4 sections in the merged layout (`Params::live_first`, `live_len`): written with
@@ -1779,9 +1779,9 @@ pub fn deferred_buffer(d: &wgpu::Device, records: u64) -> Buf {
     Buf::whole(d.create_buffer(&wgpu::BufferDescriptor { label: Some("deferred"), size: 16 + records.max(1) * DEFERRED_BYTES, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }))
 }
 
-/// Native tier's scratch buffer (`merged::SCRATCH_BINDING`) for `vecs` vec4s.
-pub fn scratch_buffer(d: &wgpu::Device, vecs: u64) -> Buf {
-    Buf::whole(d.create_buffer(&wgpu::BufferDescriptor { label: Some("scratch"), size: vecs.max(1) * 16, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }))
+/// Native tier's reservoir buffer (`merged::RESERVOIRS_BINDING`) for `vecs` vec4s.
+pub fn reservoirs_buffer(d: &wgpu::Device, vecs: u64) -> Buf {
+    Buf::whole(d.create_buffer(&wgpu::BufferDescriptor { label: Some("reservoirs"), size: vecs.max(1) * 16, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }))
 }
 
 /// The kernel's buffers that follow a view's size, in the order their bytes are given: the specular-lobe rays, the
@@ -1810,7 +1810,7 @@ pub fn live_bind_group(d: &wgpu::Device, layout: &wgpu::BindGroupLayout, b: &Ker
             if !translucent {
                 entries.extend([e(5, &b.refl), e(6, &b.motion), e(7, &b.direct)]);
                 entries.extend(b.deferred.as_ref().map(|r| e(crate::merged::DEFERRED_BINDING, r)));
-                entries.extend(b.scratch.as_ref().map(|s| e(crate::merged::SCRATCH_BINDING, s)));
+                entries.extend(b.reservoirs.as_ref().map(|r| e(crate::merged::RESERVOIRS_BINDING, r)));
             }
             entries.extend(b.guard.as_ref().map(|g| e(crate::merged::GUARD_BINDING, g)));
             d.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("live"), layout, entries: &entries })
