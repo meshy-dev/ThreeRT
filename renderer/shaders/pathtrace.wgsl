@@ -3590,14 +3590,17 @@ fn first_depth(pix: u32) -> f32 {
 //    reflectance; the fog's and the haze's attenuation, water's between mirrors), and the light those add on the way
 //    (the mirrors' own emission, the fog's and the haze's ambient light). The segment the last mirror shows is
 //    `main`'s first: it has there what a camera's segment has.
-struct Chain { seen: Hit, o: vec3<f32>, way: f32, xf: mat3x3<f32>, weight: vec3<f32>, light: vec3<f32>, glass: bool };
+struct Chain { seen: Hit, o: vec3<f32>, way: f32, xf: mat3x3<f32>, weight: vec3<f32>, light: vec3<f32>, flags: u32 };
 const CHAIN_VECS: u32 = 6u;
 const CHAIN_GLASS: u32 = 1u;
+const CHAIN_BENT_GLASS: u32 = 2u;
+const CHAIN_MOVING_GLASS: u32 = 4u;
+const GLASS_CHAIN_MAX: u32 = 4u;
 fn has_chain_room() -> bool { return has(F_MIRROR) || has(F_GLASS); }
 fn chain_at(pix: u32) -> u32 { return 2u * P.size.x * P.size.y + pix * CHAIN_VECS; }
 fn chain_store(pix: u32, c: Chain) {
     let at = chain_at(pix);
-    hit_store(at, c.seen, select(0u, CHAIN_GLASS, c.glass));
+    hit_store(at, c.seen, c.flags);
     first_vec_store(at + 2u, vec4<f32>(c.o, c.way));
     first_vec_store(at + 3u, vec4<f32>(c.xf[0], c.weight.x));
     first_vec_store(at + 4u, vec4<f32>(c.xf[1], c.weight.y));
@@ -3612,7 +3615,7 @@ fn chain_load(pix: u32, chain: u32) -> Chain {
     let c = first_vec_load(at + 4u);
     let d = first_vec_load(at + 5u);
     let z = select(cross(b.xyz, c.xyz) * select(1.0, -1.0, (chain & 1u) == 1u), vec3<f32>(0.0), glass);
-    return Chain(h.hit, a.xyz, a.w, mat3x3<f32>(b.xyz, c.xyz, z), vec3<f32>(b.w, c.w, d.w), d.xyz, glass);
+    return Chain(h.hit, a.xyz, a.w, mat3x3<f32>(b.xyz, c.xyz, z), vec3<f32>(b.w, c.w, d.w), d.xyz, h.chain);
 }
 // The longest chain (and all but one of a path's bounces at most: the surface it shows is lit and has its bounce).
 const MIRROR_CHAIN: u32 = 8u;
@@ -4201,7 +4204,15 @@ fn direct_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
             let m = motion_load(pix);
             if (m.w > 0.5) { mv = m.xyz; }
         }
-        let p_prev = s.p + mv;
+        var p_reproj = s.p;
+        if (at.chain) {
+            let ch = hit_load(chain_at(pix));
+            if ((ch.chain & CHAIN_GLASS) == 0u || (ch.chain & CHAIN_BENT_GLASS) != 0u) {
+                let cr0 = camera_ray(gid.xy, vec4<f32>(0.0));
+                p_reproj = cr0.o + cr0.d * (first_vec_load(chain_at(pix) + 2u).w + ch.hit.t);
+            }
+        }
+        let p_prev = p_reproj + mv;
         let d_cam = p_prev - P.lt_cam[0].xyz;
         let z_cam = dot(d_cam, P.lt_cam[1].xyz);
         if (z_cam > 1e-4) {
@@ -4924,13 +4935,17 @@ fn in_hmedia(p: vec3<f32>) -> bool {
     }
     return false;
 }
-// Clear architectural glass followed by `follow_mirrors`: smooth dielectric panes without homogeneous water media behind
-// them, so primary G-Buffer depth and 3D motion track the interior surface seen through the pane.
+// Clear architectural glass followed by `follow_mirrors`: smooth single-sheet, solid two-face, and double-glazed
+// dielectric windows (`GLASS_CHAIN_MAX` interfaces) without homogeneous water media behind them, so primary G-Buffer
+// depth and 3D motion track the interior surface seen through the window.
 fn glass_chain_possible(m: Material) -> bool {
-    return has(F_GLASS) && approx(A_PATH_REG) && m.layer.x >= 0.8 && m.params.y < GLASS_DELTA && m.params.x <= 0.01 && m.layer.z <= 0.01
-        && m.tex1.w == 0 && all(m.tex0 < vec4<i32>(0)) && m.tex1.x < 0 && m.uv.z <= 0.5 && m.tex1.z != MAT_EMITTER_CARD && m.tex1.z != MAT_UNLIT;
+    return has(F_GLASS) && approx(A_PATH_REG) && m.layer.x >= 0.8
+        && (m.params.y < GLASS_DELTA || (has(F_TEX) && m.tex0.z >= 0))
+        && (m.params.x <= 0.01 || (has(F_TEX) && m.tex0.w >= 0))
+        && m.layer.z <= 0.01 && m.tex1.w == 0 && m.tex0.y < 0 && m.tex1.x < 0
+        && m.tex1.z != MAT_EMITTER_CARD && m.tex1.z != MAT_UNLIT;
 }
-fn glass_pane_surface(o: vec3<f32>, d: vec3<f32>, h: Hit, m: Material) -> Surface {
+fn glass_pane_surface(o: vec3<f32>, d: vec3<f32>, h: Hit, m: Material, width: f32) -> Surface {
     let td = tri_data(h.tri, h.inst, h.part);
     var e1 = td.e1;
     var e2 = td.e2;
@@ -4952,19 +4967,32 @@ fn glass_pane_surface(o: vec3<f32>, d: vec3<f32>, h: Hit, m: Material) -> Surfac
     let oi = object_of(a);
     var base = m.base_color.rgb;
     if (has(F_TINT)) { base *= obj_tint(oi); }
+    if (has(F_VCOLOR) && m.uv.w > 0.0) { base *= vcolor(h.tri, h.u, h.v); }
+    var rough = m.params.y;
+    var metal = m.params.x;
+    var trans = clamp(m.layer.x, 0.0, 1.0);
+    if (has(F_TEX) && (m.tex0.x >= 0 || m.tex0.z >= 0 || m.tex0.w >= 0 || m.uv.z > 0.5)) {
+        let uv = mesh_uv(a, m, h.u, h.v);
+        let fp = max(width, 1e-7);
+        let lod = mesh_lod(mesh_density(e1, e2, a, m), fp * fp, max(abs(dot(ng, d)), 1e-3)) - LOD_BIAS;
+        if (m.tex0.x >= 0) { base *= srgb_to_linear(tex(m.tex0.x, uv, lod).rgb); }
+        if (m.tex0.z >= 0) { rough *= tex(m.tex0.z, uv, lod).g; }
+        if (m.tex0.w >= 0) { metal *= tex(m.tex0.w, uv, lod).b; }
+        if (m.uv.z > 0.5) { trans *= tex(i32(m.uv.z) - 1, uv, lod).r; }
+    }
     var s: Surface;
     s.p = o + d * h.t;
     s.ng = ng;
     s.n = n;
     s.base = base;
-    s.metallic = clamp(m.params.x, 0.0, 1.0);
-    s.roughness = clamp(m.params.y, 0.02, 1.0);
+    s.metallic = clamp(metal, 0.0, 1.0);
+    s.roughness = clamp(rough, 0.02, 1.0);
     s.specular = m.params.z;
     s.emissive = m.emissive.rgb * object_at(oi * OBJECT_STRIDE).w;
     s.front = front;
     s.card = false;
     s.anim = P.time.x - object_at(oi * OBJECT_STRIDE + 1u).w < 0.5;
-    s.transmission = clamp(m.layer.x, 0.0, 1.0);
+    s.transmission = trans;
     s.ior = max(m.layer.y, 1.0001);
     s.coat = 0.0;
     s.coat_rough = 1.0;
@@ -5129,6 +5157,15 @@ fn camera_ray(gid: vec2<u32>, cam: vec4<f32>) -> CamRay {
 // the guides' pass its surface), at most `longest` of them: the surface shown, where its ray starts and which way it
 // goes, the mirrors passed, the way to the last one, the turn of a direction there, what the chain left of the light
 // and what it added. The material is read only where its record says it can be a mirror. Not procedural geometry.
+// Minimal-arc rotation taking unit vector `a` to unit vector `b` (identity when `a == b`), used to project a moving
+// interior object's displacement from a bent refracted ray frame `sd` back onto the camera ray frame `cr.d`.
+fn rot_ray_frame(v: vec3<f32>, a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+    let c = dot(a, b);
+    if (c > 0.99995 || c < -0.999) { return v; }
+    let ab = a + b;
+    return v - ab * (dot(ab, v) / (1.0 + c)) + 2.0 * b * dot(a, v);
+}
+
 struct Followed { c: Chain, n: u32, d: vec3<f32> };
 fn follow_mirrors(o: vec3<f32>, d: vec3<f32>, hit: Hit, longest: u32) -> Followed {
     var seen = hit;
@@ -5140,14 +5177,24 @@ fn follow_mirrors(o: vec3<f32>, d: vec3<f32>, hit: Hit, longest: u32) -> Followe
     var light = vec3<f32>(0.0);
     var cone_w = 0.0;
     var cone_a = 2.0 * P.cam_pos.w / lod_height();
-    var xf = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
+    let id_xf = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
+    var xf = id_xf;
     var glass_chain = false;
     var glass_refl = vec3<f32>(0.0);
-    for (var b = 0u; b < longest; b++) {
+    var glass_moving = false;
+    var glass_abort = false;
+    var in_slab = false;
+    var slab_r1 = 0.0;
+    var slab_c1 = vec3<f32>(1.0);
+    var slab_w0 = vec3<f32>(1.0);
+    var slab_n = vec3<f32>(0.0, 0.0, 1.0);
+    let max_steps = select(longest, max(longest, GLASS_CHAIN_MAX), longest > 0u && has(F_GLASS) && approx(A_PATH_REG));
+    for (var b = 0u; b < max_steps; b++) {
         if (seen.tri == 0xffffffffu || is_proc(seen) || !has(F_INST) || seen.inst == NO_INST) { break; }
-        let m = material_at(row_word(instance_at(seen.inst).info.w, seen.part, 0u) & ROW_MATERIAL);
-        let may_mirror = has(F_MIRROR) && !glass_chain && mirror_possible(m);
-        let may_glass = (chain == 0u || glass_chain) && glass_chain_possible(m);
+        let r_inst = instance_at(seen.inst);
+        let m = material_at(row_word(r_inst.info.w, seen.part, 0u) & ROW_MATERIAL);
+        let may_mirror = b < longest && has(F_MIRROR) && !glass_chain && mirror_possible(m);
+        let may_glass = b < GLASS_CHAIN_MAX && (chain == 0u || glass_chain) && glass_chain_possible(m);
         if (!may_mirror && !may_glass) { break; }
         let width = cone_w + cone_a * seen.t;
         var s: Surface;
@@ -5157,7 +5204,7 @@ fn follow_mirrors(o: vec3<f32>, d: vec3<f32>, hit: Hit, longest: u32) -> Followe
             s = surface(so, sd, seen, width);
             is_mir = mirror_alone(s);
         } else if (may_glass) {
-            s = glass_pane_surface(so, sd, seen, m);
+            s = glass_pane_surface(so, sd, seen, m, width);
             is_gls = glass_chain_alone(s);
         }
         if (!is_mir && !is_gls) { break; }
@@ -5168,30 +5215,37 @@ fn follow_mirrors(o: vec3<f32>, d: vec3<f32>, hit: Hit, longest: u32) -> Followe
             let eta = select(1.0 / s.ior, s.ior, s.front);
             f_diel = fresnel_dielectric(nov, eta);
             next_d = refract(sd, s.n, 1.0 / eta);
-            // Keep the glass chain strictly to near-collinear panes and slabs (`dot > 0.90`); curved spheres and lenses fall back to BSDF sampling.
-            if (all(next_d == vec3<f32>(0.0)) || f_diel >= 0.98 || dot(next_d, d) < 0.90) { break; }
-        }
-        // The segment that ends at this mirror (the camera's own first): its fog and haze as `main` has a segment's,
-        // less the camera segment's sampled scattering; water between mirrors.
-        if (has(F_FOG) && P.fog.x > 0.0) {
-            // (The fog's start distance and its volumetric range are the camera's: along a chain, what is left of
-            // them after the way so far.)
-            let t0 = max(P.fog.w - way, 0.0);
-            var od = fog_depth(so, sd, t0, seen.t);
-            if (has(F_VOLUME) && P.vol.x > 0.0) {
-                let tv = select(seen.t, min(seen.t, max(P.vol2.w - way, 0.0)), P.vol2.w > 0.0);
-                od += fog_depth(so, sd, t0, max(tv, t0)) * (P.vol.z - 1.0);
+            // Entering a slab (`s.front`) may refract up to grazing (`dot >= 0.72`, up to ~85 deg incidence in ior 1.5)
+            // because a parallel exit face un-bends the ray back to `d`. Exiting a strongly curved solid (`dot(s.n, slab_n) < 0.92`
+            // or `dot(next_d, d) < 0.90`) or hitting total internal reflection rolls back the whole glass chain so `main`
+            // runs multi-bounce BSDF refraction from the front surface.
+            let bad_exit = !s.front && in_slab && (dot(s.n, slab_n) < 0.92 || dot(next_d, d) < 0.90);
+            let bad_enter = s.front && dot(next_d, d) < 0.72;
+            if (all(next_d == vec3<f32>(0.0)) || f_diel >= 0.98 || bad_exit || bad_enter) {
+                glass_abort = glass_chain || in_slab;
+                break;
             }
-            let tr = max(exp(-od), 1.0 - P.fog_color.w);
-            light += weight * (1.0 - tr) * P.fog_color.rgb;
-            weight *= tr;
         }
-        if (has(F_AERIAL)) {
-            let ta = aerial_tr(so, sd, seen.t);
-            light += weight * (1.0 - ta) * aerial_light(sd);
-            weight *= ta;
+        // Atmospheric fog and sky haze apply across air segments (`!in_slab`), never inside solid glass thickness.
+        if (!in_slab) {
+            if (has(F_FOG) && P.fog.x > 0.0) {
+                let t0 = max(P.fog.w - way, 0.0);
+                var od = fog_depth(so, sd, t0, seen.t);
+                if (has(F_VOLUME) && P.vol.x > 0.0) {
+                    let tv = select(seen.t, min(seen.t, max(P.vol2.w - way, 0.0)), P.vol2.w > 0.0);
+                    od += fog_depth(so, sd, t0, max(tv, t0)) * (P.vol.z - 1.0);
+                }
+                let tr = max(exp(-od), 1.0 - P.fog_color.w);
+                light += weight * (1.0 - tr) * P.fog_color.rgb;
+                weight *= tr;
+            }
+            if (has(F_AERIAL)) {
+                let ta = aerial_tr(so, sd, seen.t);
+                light += weight * (1.0 - ta) * aerial_light(sd);
+                weight *= ta;
+            }
+            if (has(F_HMEDIA) && chain > 0u) { weight *= media_homogeneous(so, sd, seen.t, false, 0u).tr; }
         }
-        if (has(F_HMEDIA) && chain > 0u) { weight *= media_homogeneous(so, sd, seen.t, false, 0u).tr; }
         way += seen.t;
         chain += 1u;
         cone_w = width;
@@ -5199,18 +5253,48 @@ fn follow_mirrors(o: vec3<f32>, d: vec3<f32>, hit: Hit, longest: u32) -> Followe
         light += weight * s.emissive;
         if (is_gls) {
             glass_chain = true;
+            if (LIVE && P.motion.x > 0.5) {
+                let inst_mv = (has(F_DEFORM) && (bitcast<u32>(r_inst.n1.w) & INST_DEFORMS) != 0u)
+                    || any(r_inst.p0 != r_inst.m0) || any(r_inst.p1 != r_inst.m1) || any(r_inst.p2 != r_inst.m2);
+                glass_moving = glass_moving || inst_mv;
+            }
+            let luma = vec3<f32>(0.2126, 0.7152, 0.0722);
             let t_share = s.transmission * (1.0 - s.metallic);
             let f_base = 0.08 * s.specular;
-            let r_w = dot(weight, vec3<f32>(0.2126, 0.7152, 0.0722)) * (t_share * f_diel + (1.0 - t_share) * (f_base + (1.0 - f_base) * pow(1.0 - nov, 5.0)));
-            let r_dir = reflect(sd, s.n);
-            if (b == 0u) {
-                glass_refl = r_dir * max(r_w, 1e-5);
-            } else if (dot(glass_refl, r_dir) > 0.0) {
-                // Parallel exit face of a thin slab: fold its internal reflection into the front reflection vector.
-                let r_len = length(glass_refl);
-                glass_refl = (glass_refl / max(r_len, 1e-6)) * min(r_len + r_w, 1.0);
+            let r_face = t_share * f_diel + (1.0 - t_share) * (f_base + (1.0 - f_base) * pow(1.0 - nov, 5.0));
+            let t_face = s.base * (t_share * (1.0 - f_diel));
+            if (!s.front && in_slab) {
+                // Exiting a solid slab: fold the exact geometric series `1 / (1 - R1 * R2)` of internal inter-reflections
+                // into both the transmitted throughput and the front-escaping reflection when faces are parallel.
+                let par_slab = dot(s.n, slab_n) > 0.98;
+                let r2 = t_share * f_diel;
+                let interrefl = select(1.0, 1.0 / max(1.0 - slab_r1 * r2, 1e-3), par_slab);
+                let w_back = slab_w0 * slab_c1;
+                let r_esc = dot(w_back * w_back, luma) * r_face * interrefl;
+                let r_dir = reflect(sd, s.n);
+                let g_len = length(glass_refl);
+                if (g_len > 0.0 && dot(glass_refl, r_dir) > 0.0) {
+                    glass_refl = (glass_refl / g_len) * min(g_len + r_esc, 1.0);
+                }
+                weight *= t_face * interrefl;
+                in_slab = false;
+            } else {
+                // Entering a pane (single-sheet or front face of a solid slab, possibly behind an earlier pane).
+                let r_esc = dot(weight * weight, luma) * r_face;
+                let r_dir = reflect(sd, s.n);
+                let g_len = length(glass_refl);
+                if (g_len == 0.0) {
+                    glass_refl = r_dir * max(r_esc, 1e-5);
+                } else if (dot(glass_refl, r_dir) > 0.0) {
+                    glass_refl = (glass_refl / g_len) * min(g_len + r_esc, 1.0);
+                }
+                slab_w0 = weight;
+                slab_r1 = t_share * f_diel;
+                slab_c1 = t_face;
+                slab_n = s.n;
+                in_slab = s.front;
+                weight *= t_face;
             }
-            weight *= s.base * t_share * (1.0 - f_diel);
             so = offset_origin(s.p, select(-s.ng, s.ng, dot(next_d, s.ng) > 0.0));
         } else {
             // The mirror: its own light, then its Fresnel reflectance (a metal's: its colour at F0); I - 2 n n^T.
@@ -5221,10 +5305,16 @@ fn follow_mirrors(o: vec3<f32>, d: vec3<f32>, hit: Hit, longest: u32) -> Followe
         sd = next_d;
         seen = trace(so, sd, INF, TRACE_CLOSEST);
     }
+    // Roll back curved lenses, prisms, TIR, or single-sheet panes whose net exiting deflection exceeds ~25.8 deg (`dot < 0.90`).
+    if (glass_chain && (glass_abort || dot(sd, d) < 0.90)) {
+        return Followed(Chain(hit, o, 0.0, id_xf, vec3<f32>(1.0), vec3<f32>(0.0), 0u), 0u, d);
+    }
+    var flags = 0u;
     if (chain > 0u && glass_chain) {
         xf = mat3x3<f32>(sd, glass_refl, vec3<f32>(0.0));
+        flags = CHAIN_GLASS | select(0u, CHAIN_BENT_GLASS, dot(sd, d) < 0.992) | select(0u, CHAIN_MOVING_GLASS, glass_moving);
     }
-    return Followed(Chain(seen, so, way, xf, weight, light, glass_chain), chain, sd);
+    return Followed(Chain(seen, so, way, xf, weight, light, flags), chain, sd);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -5253,7 +5343,11 @@ fn first_hit(@builtin(global_invocation_id) gid: vec3<u32>) {
     // (The hit point as `surface` has it.)
     if (seen.tri != 0xffffffffu) { mv = first_motion(seen, so + sd * seen.t); }
     if (chain > 0u) {
-        if (!f.c.glass) { mv = vec4<f32>(xf * mv.xyz, mv.w); }
+        if ((f.c.flags & CHAIN_GLASS) != 0u) {
+            if (mv.w > 0.5) { mv = vec4<f32>(rot_ray_frame(mv.xyz, sd, cr.d), mv.w); }
+        } else {
+            mv = vec4<f32>(xf * mv.xyz, mv.w);
+        }
         chain_store(pix, f.c);
     }
     if (motion_len() >= w * h) { motion_store(pix, select(vec4<f32>(0.0), mv, !non_finite(mv.xyz))); }
@@ -5299,7 +5393,7 @@ fn guides(@builtin(global_invocation_id) gid: vec3<u32>) {
         let f = follow_mirrors(cr.o, cr.d, hit, min(MIRROR_CHAIN, max(P.counts.z, 1u) - 1u));
         if (f.n > 0u) {
             chain = f.n;
-            glass_chain = f.c.glass;
+            glass_chain = (f.c.flags & CHAIN_GLASS) != 0u;
             way = f.c.way;
             e0 += f.c.light;
             weight = f.c.weight;
@@ -5445,6 +5539,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // A live frame's mirror chain (`first_hit` followed it, `Chain`): `chain`, its mirrors, each taking one of the
     // path's bounces; `way`, the distance to its last one.
     var chain = 0u;
+    var chain_flags = 0u;
     var way = 0.0;
     var last = P.counts.z;
     for (var depth = 0u; depth <= last; depth++) {
@@ -5459,14 +5554,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (has_chain_room() && f.chain > 0u) {
                 let c = chain_load(pix, f.chain);
                 chain = f.chain;
+                chain_flags = c.flags;
                 way = c.way;
-                last -= chain;
+                let is_glass_ch = (c.flags & CHAIN_GLASS) != 0u;
+                last = select(last - min(chain, last), max(1u, select(0u, last - chain, last > chain)), is_glass_ch);
                 radiance += c.light;
                 e0 += c.light;
                 thr *= c.weight;
                 cone_w = cone_a * way;
                 o = c.o;
-                if (c.glass) {
+                if (is_glass_ch) {
                     d = c.xf[0];
                     // Deterministic outer-pane Fresnel reflection split: trace one reflection ray off the front pane
                     // using sky, emission, and the world-space radiance cache, eliminating 1-spp coin-flip flicker.
@@ -5593,15 +5690,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // (Where the hit was the previous frame: the first pass's motion vector.)
                 var before = s.p;
                 if (has_chain_room() && chain > 0u) {
-                    let ch = hit_load(chain_at(pix));
-                    if ((ch.chain & CHAIN_GLASS) == 0u) { before = cr.o + cr.d * first_t; }
+                    if ((chain_flags & CHAIN_GLASS) == 0u || (chain_flags & CHAIN_BENT_GLASS) != 0u) { before = cr.o + cr.d * first_t; }
                 }
                 if (LIVE && motion_len() >= w * h) { before += motion_load(pix).xyz; }
                 lt_list_start(before);
             }
             albedo = select(s.base, s.emissive / max(max(s.emissive.r, max(s.emissive.g, s.emissive.b)), 1e-6), s.card);
             normal = s.n;
-            anim = s.anim;
+            anim = s.anim || ((chain_flags & (CHAIN_BENT_GLASS | CHAIN_MOVING_GLASS)) == (CHAIN_BENT_GLASS | CHAIN_MOVING_GLASS));
             rough0 = s.roughness;
         }
         if (depth == 1u && spec_lobe) { spec_t = hit.t; }
@@ -5774,7 +5870,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // nothing of the chain is kept through the loop but its length and its way.)
         let c = chain_load(pix, chain);
         albedo *= c.weight;
-        if (!c.glass) {
+        if ((c.flags & CHAIN_GLASS) == 0u) {
             normal = c.xf * normal;
             refl_l = c.xf * refl_l;
         }
@@ -5835,8 +5931,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // misc.w = index of this sample within the frame: the first one also writes the g-buffer.
         if (P.misc.w < 0.5) {
             // normal.w: no medium before the hit (`media_composite` writes it where there is one).
+            // albedo.w: 1.0 static, 1.25 stationary bent-glass refraction (clamped only during camera motion), 2.0 animated.
             let jit = 0.5;
-            accum[pix] = Pixel(vec4<f32>(diff, first_t), vec4<f32>(albedo, select(1.0, 2.0, anim)), vec4<f32>(normal, jit), vec4<f32>(e0, rough0), vec4<f32>(spec, spec_t));
+            let bent_glass = (chain_flags & CHAIN_BENT_GLASS) != 0u;
+            let anim_tag = select(select(1.0, 1.25, bent_glass), 2.0, anim);
+            accum[pix] = Pixel(vec4<f32>(diff, first_t), vec4<f32>(albedo, anim_tag), vec4<f32>(normal, jit), vec4<f32>(e0, rough0), vec4<f32>(spec, spec_t));
         } else {
             var px = accum[pix];
             px.color = vec4<f32>(px.color.rgb + diff, px.color.w);

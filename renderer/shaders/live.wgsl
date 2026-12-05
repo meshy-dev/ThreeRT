@@ -676,7 +676,7 @@ fn dtemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let px = sample_px[q];
     let t = px.color.w;
     let n = normalize(px.normal.xyz + vec3<f32>(1e-6));
-    let anim = px.albedo.w > 1.5;
+    let anim = px.albedo.w > 1.5 || (px.albedo.w > 1.1 && camera_moves());
     let sp = sample_pos(i32(gid.x), i32(gid.y));
     let dir = ray_dir(L.cur, sp.x, sp.y);
     let p = select(L.cur.pos.xyz + dir * 1.0e6, L.cur.pos.xyz + dir * t, t > 0.0);
@@ -1259,9 +1259,9 @@ fn stemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         h = vec4<f32>(h.rgb * mix(1.0, drifted, share), h.w);
         hv = vec4<f32>(hv.rgb * mix(1.0, drifted, share), hv.w);
     }
-    // Animated shading (waves, ripples) that is sharp enough to show it: held to this frame's samples, whether or not
-    // the lighting changes.
-    let anim = px.albedo.w > 1.5 && rough < SPEC_GLOSS;
+    // Animated shading (waves, ripples, or bent glass under camera motion) that is sharp enough to show it: held to
+    // this frame's samples, whether or not the lighting changes.
+    let anim = (px.albedo.w > 1.5 || (px.albedo.w > 1.1 && camera_moves())) && rough < SPEC_GLOSS;
     let two = hv.w > 0.0;
     let held = anim && (h.w > 0.0 || two);
     var clamped = 0.0; // the share of the history the clamp took
@@ -1490,8 +1490,8 @@ fn compose(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let shown = finite_or_zero(max(c, vec3<f32>(0.0)));
     fb[q] = vec4<f32>(shown, t);
-    // (None on animated shading: it shows this frame's picture, and its history is not kept for it to stand by.)
-    let reactive = max(select(0.0, 1.0, px.albedo.w > 1.5), clamp(medium_share(q) / UP_MEDIUM, 0.0, 1.0));
+    // (None on animated shading or bent glass in camera motion: it shows this frame's picture without refractive trail.)
+    let reactive = max(select(0.0, 1.0, px.albedo.w > 1.5 || (px.albedo.w > 1.1 && camera_moves())), clamp(medium_share(q) / UP_MEDIUM, 0.0, 1.0));
     sample_vel[q] = vec4<f32>(vel, depth, reactive);
 }
 

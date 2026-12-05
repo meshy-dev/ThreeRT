@@ -6092,3 +6092,206 @@ fn post_optics_and_post_function_apply_in_place() {
     let restored = picture(&mut live, 2);
     assert!(apart(&base, &restored) < 1.5, "clearing post overrides restored the picture ({:.2} steps)", apart(&base, &restored));
 }
+
+/// Multi-interface clear-glass primary chain (`GLASS_CHAIN_MAX = 4`), slab inter-reflection energy conservation,
+/// textured glass maps, and deflection-aware reprojection / rollback:
+/// 1. Two-face solid glass slabs (`chain == 2`) and four-face double-glazed windows (`chain == 4`) chain all the way to
+///    the interior wall even at governed `bounces = 2`, preserve slab inter-reflection transmittance + double-surface
+///    outer Fresnel reflection in close agreement with converged `!A_PATH_REG`, and track 3D interior motion;
+/// 2. Steep grazing incidence (`~68 deg`) on a parallel two-face solid window (`dot(d_out, d_cam) == 1`) chains cleanly
+///    through both faces (`chain == 2`, `albedo.w == 1.0`) despite internal Snell refraction exceeding 28 deg;
+/// 3. Mapped glass (`transmissionMap`) chains per-pixel through the clear region (`chain == 2`) and stops at the front
+///    face on the opaque mullion region (`chain == 0`);
+/// 4. Strongly curved solid glass spheres roll back to `chain == 0` at the front surface rather than stopping on the
+///    back face, while moderately bent single-sheet glass (`0.90 <= dot < 0.992`) tags `albedo.w == 1.25` (accumulating
+///    full 64-frame history at rest) and switches to `albedo.w == 2.0` if the bent pane itself moves.
+#[test]
+fn multi_interface_glass_chain_and_deflection_fallback() {
+    let presets = crate::default_presets_dir();
+    let open_with = |w: &World, approx: Option<u32>, sz: (u32, u32)| {
+        gpu::Gpu::new_with(gpu::GpuOptions { approx, ..Default::default() })
+            .and_then(|g| LiveCore::new(g, w, Path::new("."), &presets, sz.0, sz.1))
+    };
+    let box_geom = |hx: f32, hy: f32, hz: f32| -> Geometry {
+        // Closed 6-face outward-normals box `[-hx..hx] x [-hy..hy] x [-hz..hz]`.
+        let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+            ([0.0, 0.0, 1.0], [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]]),
+            ([0.0, 0.0, -1.0], [[hx, -hy, -hz], [-hx, -hy, -hz], [-hx, hy, -hz], [hx, hy, -hz]]),
+            ([1.0, 0.0, 0.0], [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]]),
+            ([-1.0, 0.0, 0.0], [[-hx, -hy, -hz], [-hx, -hy, hz], [-hx, hy, hz], [-hx, hy, -hz]]),
+            ([0.0, 1.0, 0.0], [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]]),
+            ([0.0, -1.0, 0.0], [[-hx, -hy, -hz], [hx, -hy, -hz], [hx, -hy, hz], [-hx, -hy, hz]]),
+        ];
+        let mut positions = Vec::with_capacity(72);
+        let mut normals = Vec::with_capacity(72);
+        let mut uvs = Vec::with_capacity(48);
+        let mut indices = Vec::with_capacity(36);
+        for (fi, (n, vs)) in faces.iter().enumerate() {
+            let base = (fi * 4) as u32;
+            for (vi, v) in vs.iter().enumerate() {
+                positions.extend_from_slice(v);
+                normals.extend_from_slice(n);
+                uvs.extend_from_slice(&[if vi == 1 || vi == 2 { 1.0 } else { 0.0 }, if vi >= 2 { 1.0 } else { 0.0 }]);
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        Geometry { positions, normals, uvs, indices, groups: vec![], colors: vec![] }
+    };
+
+    // 1. Solid 2-face glass slab (and 4-face double glazing) in front of movable wall at z = 0, bright sign behind camera at z = 7.
+    let mut w = world();
+    w.set_visible(11, false).unwrap();
+    w.set_object(10, "wall".into(), None, Kind::Mesh { geometry: 2, material: 1, own_blas: false, materials: vec![] }, true, true).unwrap();
+    w.set_geometry(80, box_geom(2.0, 2.0, 0.04)).unwrap();
+    w.set_material(80, serde_json::from_value(serde_json::json!({
+        "name": "slab_glass", "color": [1.0, 1.0, 1.0], "opacity": 1.0, "metalness": 0.0, "roughness": 0.01,
+        "emissive": [0.0, 0.0, 0.0], "emissiveIntensity": 0.0, "transmission": 1.0, "ior": 1.5, "doubleSided": true
+    })).unwrap());
+    w.set_object(80, "pane_a".into(), None, Kind::Mesh { geometry: 80, material: 80, own_blas: false, materials: vec![] }, true, false).unwrap();
+    w.set_transform(80, Vec3::new(0.0, 0.0, 2.5), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+    w.set_material(81, serde_json::from_value(serde_json::json!({
+        "name": "sign", "color": [0.0, 0.0, 0.0], "opacity": 1.0, "metalness": 0.0, "roughness": 1.0,
+        "emissive": [1.0, 0.6, 0.3], "emissiveIntensity": 80.0, "doubleSided": true
+    })).unwrap());
+    w.set_object(81, "sign".into(), None, Kind::Mesh { geometry: 2, material: 81, own_blas: false, materials: vec![] }, true, false).unwrap();
+    w.set_transform(81, Vec3::new(0.0, 0.0, 7.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+
+    let mut live = match open_with(&w, None, (96, 54)) {
+        Ok(c) => c,
+        Err(e) => return eprintln!("skipped: {e}"),
+    };
+    if !live.g.hwrt {
+        return eprintln!("skipped: software traversal");
+    }
+    w.take_changes();
+    live.fixed_dt = Some(1.0 / 60.0);
+    live.bounces = 2; // Even at governed minimum bounces = 2, 2-face and 4-face windows exit cleanly and light the room!
+    live.render(1, |_, _| {});
+    let (iw, ih) = live.internal_size();
+    let pixels = (iw * ih) as u64;
+    let centre = (ih / 2 * iw + iw / 2) as usize;
+    let read_state = |c: &LiveCore| -> (Vec<[f32; 8]>, Vec<[f32; 20]>, Vec<[f32; 4]>) {
+        let (f, m) = (&c.targets.kernel.first, &c.targets.kernel.motion);
+        (
+            read_back(c, &f.buffer, f.offset, pixels * 32),
+            read_back(c, &c.targets.accum, 0, pixels * gpu::SAMPLE_BYTES),
+            read_back(c, &m.buffer, m.offset, pixels * 16),
+        )
+    };
+    let (hits, samples, _) = read_state(&live);
+    assert_eq!(hits[centre][7] as u32 >> 16, 2, "solid 2-face glass slab chains across both interfaces (chain == 2)");
+    assert!((samples[centre][3] - 5.0).abs() < 0.12, "primary depth reaches interior wall at ~5.0m, got {}", samples[centre][3]);
+    assert!((samples[centre][7] - 1.0).abs() < 1e-3, "parallel 2-face slab tags static albedo.w = 1.0");
+    // Double-face outer + escaped back-face reflection (~7.69% of 80 = ~6.15 nits in emit.r, nearly 2x single-face ~3.2 nits).
+    assert!(samples[centre][12] > 5.0 && samples[centre][12] < 7.2, "slab reflection sums front + escaped back Fresnel (~6.15), got {}", samples[centre][12]);
+
+    // Add second solid glass slab at z = 2.2 (4-interface double-glazed window) even with `bounces = 2`!
+    w.set_object(82, "pane_b".into(), None, Kind::Mesh { geometry: 80, material: 80, own_blas: false, materials: vec![] }, true, false).unwrap();
+    w.set_transform(82, Vec3::new(0.0, 0.0, 2.2), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+    live.commit(&mut w).unwrap();
+    live.render(1, |_, _| {});
+    let (hits4, samples4, _) = read_state(&live);
+    assert_eq!(hits4[centre][7] as u32 >> 16, 4, "double-glazed 2-pane window chains across all 4 interfaces");
+    assert!((samples4[centre][3] - 5.0).abs() < 0.12, "4-interface window still reaches interior wall at ~5.0m");
+
+    // Move interior wall behind the 4-interface double-glazed window: 3D motion tracks the wall.
+    w.set_transform(10, Vec3::new(0.3, 0.0, 0.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+    assert!(!live.commit(&mut w).unwrap(), "wall moved in place");
+    live.render(1, |_, _| {});
+    let (_, _, motion4) = read_state(&live);
+    let mv4 = Vec3::new(motion4[centre][0], motion4[centre][1], motion4[centre][2]);
+    assert!(motion4[centre][3] > 0.5 && (mv4 - Vec3::new(-0.3, 0.0, 0.0)).length() < 5e-3, "4-interface motion tracks interior wall, got {:?}", motion4[centre]);
+
+    // Converged brightness agreement between multi-interface chain (`A_LIVE`, bounces=4) and unbiased multi-bounce (`!A_PATH_REG`, bounces=6).
+    live.bounces = 4;
+    let pic_chain = picture(&mut live, 32);
+    let mut exact = open_with(&w, Some(gpu::A_LIVE & !gpu::A_PATH_REG), (96, 54)).unwrap();
+    exact.fixed_dt = Some(1.0 / 60.0);
+    exact.bounces = 6;
+    let pic_exact = picture(&mut exact, 64);
+    let (m_ch, m_ex) = (region_mean(&pic_chain, [30, 16, 66, 38]), region_mean(&pic_exact, [30, 16, 66, 38]));
+    eprintln!("DOUBLE GLAZING (4 interfaces): chained={m_ch:.2} vs unbiased={m_ex:.2}");
+    assert!(m_ch > 25.0 && (m_ch - m_ex).abs() < m_ex * 0.12, "4-interface slab inter-reflection energy matches unbiased ({m_ch:.2} vs {m_ex:.2})");
+
+    // 2. Steep ~68-deg grazing angle on a 2-face solid window (`dot(d_out, d_cam) == 1.0`): succeeds with `chain == 2`!
+    w.remove(82);
+    w.set_transform(80, Vec3::new(0.0, 0.0, 2.5), glam::Quat::from_rotation_y(68.0_f32.to_radians()), Vec3::splat(3.0)).unwrap();
+    live.commit(&mut w).unwrap();
+    live.render(1, |_, _| {});
+    let (hits_gr, samples_gr, _) = read_state(&live);
+    assert_eq!(hits_gr[centre][7] as u32 >> 16, 2, "68-deg grazing 2-face slab chains cleanly across both faces");
+    assert!((samples_gr[centre][7] - 1.0).abs() < 1e-3, "parallel slab at 68-deg has zero net bend (albedo.w == 1.0)");
+
+    // 3. Mapped 2-face solid glass (`transmissionMap`: top half clear 255, bottom half opaque mullion 0).
+    let mut wm = world();
+    wm.set_visible(11, false).unwrap();
+    wm.set_geometry(80, box_geom(2.0, 2.0, 0.03)).unwrap();
+    let mut tmap = Vec::with_capacity(64 * 4);
+    for y in 0..64u32 {
+        tmap.extend_from_slice(if y < 32 { &[255u8, 255, 255, 255] } else { &[0, 0, 0, 255] });
+    }
+    wm.set_texture(
+        12,
+        crate::world::Texture {
+            source: crate::world::TextureSource::Pixels { width: 1, height: 64, rgba: std::sync::Arc::new(tmap) },
+            srgb: false,
+            wrap: false,
+            repeat: [1.0, 1.0],
+            offset: [0.0, 0.0],
+        },
+    ).unwrap();
+    wm.set_material(83, serde_json::from_value(serde_json::json!({
+        "name": "mapped_window", "color": [1.0, 1.0, 1.0], "opacity": 1.0, "metalness": 0.0, "roughness": 0.01,
+        "emissive": [0.0, 0.0, 0.0], "emissiveIntensity": 0.0, "transmission": 1.0, "transmissionMap": 12, "ior": 1.5, "doubleSided": true
+    })).unwrap());
+    wm.set_object(83, "mapped_pane".into(), None, Kind::Mesh { geometry: 80, material: 83, own_blas: false, materials: vec![] }, true, false).unwrap();
+    wm.set_transform(83, Vec3::new(0.0, 0.0, 2.5), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+    let mut lm = open_with(&wm, None, (96, 54)).unwrap();
+    lm.render(1, |_, _| {});
+    let (hits_m, _, _) = read_state(&lm);
+    let top_px = (ih / 4 * iw + iw / 2) as usize;
+    let bot_px = (ih * 3 / 4 * iw + iw / 2) as usize;
+    let (c_top, c_bot) = (hits_m[top_px][7] as u32 >> 16, hits_m[bot_px][7] as u32 >> 16);
+    assert!(
+        (c_top == 2 && c_bot == 0) || (c_top == 0 && c_bot == 2),
+        "2-face transmissionMap chains across both faces on the clear half and stops on the mullion half (top={c_top}, bot={c_bot})"
+    );
+
+    // 4. Deflection fallback: 45-deg single-sheet bent refraction (`dot(sd, d) ~ 0.960 < 0.992`) vs 60-deg strong prism rollback (`dot < 0.90`).
+    let mut wb = world();
+    wb.set_visible(11, false).unwrap();
+    wb.set_material(84, serde_json::from_value(serde_json::json!({
+        "name": "sheet", "color": [1.0, 1.0, 1.0], "opacity": 1.0, "metalness": 0.0, "roughness": 0.01,
+        "emissive": [0.0, 0.0, 0.0], "emissiveIntensity": 0.0, "transmission": 1.0, "ior": 1.5, "doubleSided": true
+    })).unwrap());
+    wb.set_object(84, "bent_sheet".into(), None, Kind::Mesh { geometry: 2, material: 84, own_blas: false, materials: vec![] }, true, true).unwrap();
+    // 45-deg single sheet: `sin(theta_t) = sin(45)/1.5 => theta_t = 28.1 deg`, net bend `16.9 deg` (`cos = 0.957` in `[0.90, 0.992)`).
+    wb.set_transform(84, Vec3::new(0.0, 0.0, 2.5), glam::Quat::from_rotation_y(45.0_f32.to_radians()), Vec3::splat(3.0)).unwrap();
+    let mut lb = open_with(&wb, None, (96, 54)).unwrap();
+    wb.take_changes();
+    lb.fixed_dt = Some(1.0 / 60.0);
+    lb.render(1, |_, _| {});
+    let (hits_b, samples_b, _) = read_state(&lb);
+    assert_eq!(hits_b[centre][7] as u32 >> 16, 1, "45-deg single-sheet pane chains (`cos ~ 0.957 >= 0.90`)");
+    assert!((samples_b[centre][7] - 1.25).abs() < 1e-3, "stationary bent glass tags albedo.w = 1.25, got {}", samples_b[centre][7]);
+    picture(&mut lb, 40);
+    assert!(lb.history_len > 30.0, "stationary camera still accumulates >30 frames through bent glass ({:.1})", lb.history_len);
+
+    // Moving the bent sheet itself switches `albedo.w` to `2.0` (`anim = true`) so moving curved windshields leave no trail.
+    wb.set_transform(84, Vec3::new(0.05, 0.0, 2.5), glam::Quat::from_rotation_y(45.0_f32.to_radians()), Vec3::splat(3.0)).unwrap();
+    assert!(!lb.commit(&mut wb).unwrap(), "bent sheet moved in place");
+    lb.render(1, |_, _| {});
+    let (_, samples_bm, _) = read_state(&lb);
+    assert!((samples_bm[centre][7] - 2.0).abs() < 1e-3, "moving bent glass tags albedo.w = 2.0, got {}", samples_bm[centre][7]);
+
+    // 65-deg high-IOR (`ior = 1.8`, net bend `~32 deg`, `cos ~ 0.848 < 0.90`) rolls back cleanly to `chain == 0`.
+    wb.set_material(84, serde_json::from_value(serde_json::json!({
+        "name": "prism", "color": [1.0, 1.0, 1.0], "opacity": 1.0, "metalness": 0.0, "roughness": 0.01,
+        "emissive": [0.0, 0.0, 0.0], "emissiveIntensity": 0.0, "transmission": 1.0, "ior": 1.8, "doubleSided": true
+    })).unwrap());
+    wb.set_transform(84, Vec3::new(0.0, 0.0, 2.5), glam::Quat::from_rotation_y(65.0_f32.to_radians()), Vec3::splat(4.0)).unwrap();
+    lb.commit(&mut wb).unwrap();
+    lb.render(1, |_, _| {});
+    let (hits_pr, _, _) = read_state(&lb);
+    assert_eq!(hits_pr[centre][7] as u32 >> 16, 0, "strong refractive deflection (`cos < 0.90`) rolls back to chain == 0");
+}
