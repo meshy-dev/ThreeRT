@@ -1861,15 +1861,6 @@ They are few and scattered: traced in `main` they held their SIMD groups, and th
 trace 9 to 15 % faster without, Kabukichō 7). The records' buffer follows the traced size. The layout as written
 only; the merged one ends its paths in `main`.
 
-The cache trains a budget of paths a frame, 28,800 (one tile of eight of a traced grid of 640 x 360, which is what
-that grid always had), not a share of the traced pixels: its voxels are sized by the angle they are seen under, so a
-larger grid has no more of them to train, and trains a smaller part of its tiles (live/mod.rs `cache_train_tiles`).
-Measured 2026-12-05 (an M4, Bistro at 1280 x 720): at render scale 0.5 the frame is as it was (20.4 ms, the
-training 2.0 of it); at 0.75, 37.1 -> 33.9 ms; at 1.0, 56.2 -> 49.0, where an eighth of the pixels was 115,200
-paths. Three clips at scale 1.0 (960 x 540): the frame -4 to -11 %; the crowd's and the lamp rooms' pictures as they
-were; Zero Day's ΔE against the offline render 2.48 -> 2.61 and its change from frame to frame +6 %: its lighting
-never rests, the cache keeps four frames of samples there, and the larger grid's paths were more samples in them.
-
 The radiance cache is held to numbers by the `cache/*` tests (a bounce off a lit floor, the same off a coated one
 and with the floor on a voxel face, two bounces in a view's first frame, a lit ground seen in a mirror, a furnace
 box, a corner): within 2 % of the offline or analytic value. A lookup whose voxel has too few samples reads the

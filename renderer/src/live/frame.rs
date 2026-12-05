@@ -429,7 +429,6 @@ impl LiveCore {
                 p.cache = [1.0, CACHE_SAMPLES, if lit { CACHE_FRAMES_LIT } else { CACHE_FRAMES }, 0.0];
             }
             p.cache[3] = decoupled as u32 as f32;
-            p.live_train = [cache_train_tiles(iw * ih), 0, 0, 0];
             p.time[0] = shader_time(self.time);
             p.cam_pos = [cam.pos.x, cam.pos.y, cam.pos.z, cam.tan_half_fov];
             p.cam_fwd = [cam.fwd.x, cam.fwd.y, cam.fwd.z, self.aspect];

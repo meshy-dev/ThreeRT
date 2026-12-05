@@ -755,7 +755,6 @@ pub fn prepare_as(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(String, 
         // (`gpu::KernelBufs::place`, with what is traced into.)
         live_first: [[0; 4]; 2],
         live_len: [0; 4],
-        live_train: [0; 4],
     };
     let mut params = params;
     params.set_preset(&sc.preset.native, &cam.exposure);

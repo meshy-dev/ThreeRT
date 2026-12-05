@@ -182,9 +182,6 @@ pub struct Params {
     /// the last four's lengths. As written: zeros (the kernel asks the buffers).
     pub live_first: [[u32; 4]; 2],
     pub live_len: [u32; 4],
-    /// The live radiance cache: of how many tiles of traced pixels one trains a frame (`live::cache_train_tiles`;
-    /// 0: the kernel's `CACHE_TRAIN_TILES`), -, -, -.
-    pub live_train: [u32; 4],
 }
 
 /// A vertex's bytes (`indexed::Vertex`): the stride the acceleration structures read positions by.

@@ -2738,7 +2738,7 @@ distance is its surface's): in motion the clamp cuts its light, as the upscaler'
 surface that moves by itself is not recorded either. Dynamic resolution pays for the guides with a lower scale: not
 measured. Not checked on Vulkan, nor in a browser (both of its modules build).
 
-**Where the trace's time goes, and two bounds on it (2026-12-05, after it).** The guides of the entry above made
+**Where the trace's time goes, and a bound on it (2026-12-05, after it).** The guides of the entry above made
 the frame a quarter to a third longer (three clips' GPU time 9.7 -> 13.1, 11.2 -> 14.5, 5.4 -> 6.7 ms; two scenes in
 motion 16.2 -> 21.5 and 20.3 -> 27.4). This entry measures where a frame's trace spends it, and keeps what the
 measurements bore out. An M4, 1280 x 720, render scale 0.5 unless said.
@@ -2762,18 +2762,10 @@ measurements bore out. An M4, 1280 x 720, render scale 0.5 unless said.
   offline render 3.11 -> 3.12, its change from frame to frame 1.007 -> 0.922; 0.26 % of its pixels are off by more
   than 8 of 255, all in the crowns. Render tests `cutout/deep` (offline), `-live` (the eighth of ten clear cards is
   what is seen), `-live-exact`; all three under either traversal.
-- The cache trains a budget of paths a frame (`CACHE_TRAIN_PATHS`, 28,800), not an eighth of the traced pixels.
-  `finish` is nearly all training (an eighth of the tiles 2.05 ms, a sixteenth 0.97, none 12.65: every lookup then
-  finds its voxel cold), and an eighth of a grid grows with the grid, while the cache's voxels are sized by the angle
-  they are seen under and do not. The budget is what a grid of 640 x 360 had, so the frame at scale 0.5 is as it
-  was; at scale 0.75 it is 37.1 -> 33.9 ms, at 1.0 56.2 -> 49.0. Three clips at scale 1.0: the frame -4 to -11 %;
-  two pictures as they were, and Zero Day's ΔE 2.48 -> 2.61 with its change from frame to frame +6 %, where the
-  cache keeps four frames of samples because the lighting never rests, and the larger grid's paths were more of
-  them.
-- Against main at scale 0.5, both changes: two scenes in motion, the frame 21.48 -> 20.27 ms (Bistro) and 27.40 ->
+- Against main: two scenes in motion, the frame 21.48 -> 20.27 ms (Bistro) and 27.40 ->
   27.27 (Zero Day); mean ΔE over their offline moments 2.82 -> 2.83 and 4.56 -> 4.56, detail the same, the change at
   rest the same or less; what a moving object leaves behind the same (ratio 1.000), the camera's bench and the ten
-  lighting edits the same. Unit suite 299 (one new), render suite 283 (three new).
+  lighting edits the same. Unit suite 298, render suite 283 (three new).
 
 Tried and not kept, each built and measured.
 - The cutouts' maps for every ray that asks an alpha (a cell all there stops it, one all gone lets it by, a part of
@@ -2788,7 +2780,14 @@ Tried and not kept, each built and measured.
   against 2.90 / 4.72 at scale 0.46, the detail equal. The output has its guides at its own resolution, so the
   traced grid already is lighting below them, and its scale lowers every cost of the grid, where lighting a part of
   it keeps the camera hits and the denoiser whole, adds a pass and halves each pixel's own samples.
-- Half the cache's training at scale 0.5: the frame -5 to -6 %, Zero Day's ΔE +9 %.
+- The cache's training. `finish` is nearly all of it (an eighth of the tiles 2.05 ms, a sixteenth 0.97, none 12.65:
+  every lookup then finds its voxel cold). Half of it at scale 0.5: the frame -5 to -6 %, Zero Day's ΔE +9 %. And
+  as a budget of paths a frame, what a traced grid of 640 x 360 has, on the reasoning that the cache's voxels are
+  sized by the angle they are seen under and a larger grid has no more of them: at scale 1.0 the two scenes in
+  motion were 58.9 -> 50.7 and 75.5 -> 64.8 ms, Bistro's mean ΔE 2.24 -> 2.27, Zero Day's 3.63 -> 4.10 with its
+  change from frame to frame +14 to +62 %. Where the lighting never rests the cache keeps four frames of samples,
+  and every path is one that counts. Three still clips had shown a twentieth of ΔE there: a change that does
+  nothing at the scale the benches run at has to be judged in motion where it does something.
 
 Not done. The render scale is now the lighting's rate and its slope is gentle (in motion, scale 0.5 / 0.46 / 0.42:
 the frame 21.2 / 19.1 / 17.1 ms and 27.3 / 24.6 / 22.4, mean ΔE 2.82 / 2.90 / 3.02 and 4.56 / 4.72 / 4.95, detail
