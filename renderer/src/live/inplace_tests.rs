@@ -6493,3 +6493,241 @@ fn first_bounce_diffuse_indirect_reservoirs_cut_noise_and_respect_occlusion() {
     assert!((f1_ir - f1_noir).abs() < before * 0.12, "frame 1 after light-off has no stale reservoir boost ({f1_ir:.4} vs {f1_noir:.4})");
     assert!(after_20 < before * 0.15, "indirect light decays promptly as radiance cache drains ({before:.4} -> {after_20:.4})");
 }
+
+#[test]
+fn adaptive_radiance_cache_resolves_crevices_and_stabilizes_multibounce() {
+    let presets = crate::default_presets_dir();
+    let open_gpu = || gpu::Gpu::new_with(gpu::GpuOptions::default());
+    let Ok(g_probe) = open_gpu() else { return };
+    drop(g_probe);
+
+    let box_geom = |hx: f32, hy: f32, hz: f32| -> Geometry {
+        let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+            ([0.0, 0.0, 1.0], [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]]),
+            ([0.0, 0.0, -1.0], [[hx, -hy, -hz], [-hx, -hy, -hz], [-hx, hy, -hz], [hx, hy, -hz]]),
+            ([1.0, 0.0, 0.0], [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]]),
+            ([-1.0, 0.0, 0.0], [[-hx, -hy, -hz], [-hx, -hy, hz], [-hx, hy, hz], [-hx, hy, -hz]]),
+            ([0.0, 1.0, 0.0], [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]]),
+            ([0.0, -1.0, 0.0], [[-hx, -hy, -hz], [hx, -hy, -hz], [hx, -hy, hz], [-hx, -hy, hz]]),
+        ];
+        let mut positions = Vec::with_capacity(72);
+        let mut normals = Vec::with_capacity(72);
+        let mut uvs = Vec::with_capacity(48);
+        let mut indices = Vec::with_capacity(36);
+        for (fi, (n, vs)) in faces.iter().enumerate() {
+            let base = (fi * 4) as u32;
+            for (vi, v) in vs.iter().enumerate() {
+                positions.extend_from_slice(v);
+                normals.extend_from_slice(n);
+                uvs.extend_from_slice(&[if vi == 1 || vi == 2 { 1.0 } else { 0.0 }, if vi >= 2 { 1.0 } else { 0.0 }]);
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        Geometry { positions, normals, uvs, indices, groups: vec![], colors: vec![] }
+    };
+
+    // Deterministic world-space radiance cache probe (zero rotation quaternions — pure axis-aligned analytic geometry):
+    // - Camera at `(0, 0.22, 3.4)` views `target_wall` (`z = 0`, facing `+Z`) above `y = 27`, and a horizontal clear-glass
+    //   tabletop (`y = -0.42, z = 1.6`) over a matte floor (`y = -0.55`) below `y = 27`;
+    // - Primary rays chain through the clear glass onto the matte floor (`depth = 0`), whose bounce-1 rays (`depth = 1`)
+    //   continuously train `target_wall`'s radiance-cache voxels with baffled indirect bounce light;
+    // - Grazing outer Fresnel reflection off the horizontal glass (`F ~ 0.30`, `glass_fresnel_refl` -> `px.emit.rgb`)
+    //   reflects `(0, -dy, -dz) -> (0, +dy, -dz)` straight onto `target_wall` (`z = 0`), reading `cache_get_cone` with
+    //   zero BSDF or spatial-resolve sampling noise!
+    let build_multibounce_world = || {
+        let mut w = world();
+        w.set_environment(crate::desc::Environment {
+            sky: sky(serde_json::json!({ "type": "color", "color": [0.0, 0.0, 0.0], "intensity": 0, "skyLightIntensity": 0 })),
+            ..w.environment.clone()
+        });
+        w.set_visible(11, false).unwrap();
+        w.set_visible(12, false).unwrap();
+        w.set_visible(20, false).unwrap();
+        w.set_transform(4, Vec3::new(0.0, 0.22, 3.4), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+
+        // Lambertian `target_wall` at `z = 0` (`id = 10` from `world()`, widened to cover `[-2.2..2.2, -1.5..1.8]`):
+        w.set_geometry(2, box_geom(2.2, 1.8, 0.05)).unwrap();
+        w.set_material(1, serde_json::from_value(serde_json::json!({
+            "name": "target_wall", "color": [0.88, 0.88, 0.88], "opacity": 1.0, "metalness": 0.0, "roughness": 0.9,
+            "emissive": [0.0, 0.0, 0.0], "emissiveIntensity": 0.0, "doubleSided": true
+        })).unwrap());
+        w.set_transform(10, Vec3::new(0.0, 0.1, 0.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+
+        // Horizontal clear-glass tabletop (`y = -0.42, z = 0.5..2.7`) reflecting grazing lower-viewport camera rays onto `target_wall`:
+        w.set_geometry(88, box_geom(2.0, 0.008, 1.1)).unwrap();
+        w.set_material(88, serde_json::from_value(serde_json::json!({
+            "name": "fresnel_table", "color": [1.0, 1.0, 1.0], "opacity": 1.0, "metalness": 0.0, "roughness": 0.0,
+            "transmission": 1.0, "ior": 1.5,
+            "emissive": [0.0, 0.0, 0.0], "emissiveIntensity": 0.0, "doubleSided": true
+        })).unwrap());
+        w.set_object(88, "fresnel_table".into(), None, Kind::Mesh { geometry: 88, material: 88, own_blas: false, materials: vec![] }, true, false).unwrap();
+        w.set_transform(88, Vec3::new(0.0, -0.42, 1.6), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+
+        // Matte floor (`y = -0.58, z = 0.0..3.0`) under the glass whose bounce-1 rays (`depth = 1`) train `target_wall`'s voxels:
+        w.set_geometry(89, box_geom(2.2, 0.04, 1.6)).unwrap();
+        w.set_object(89, "floor".into(), None, Kind::Mesh { geometry: 89, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+        w.set_transform(89, Vec3::new(0.0, -0.58, 1.5), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+
+        // Left bounce reflector wall (`x = -2.15, z = 0..2.8`) + ceiling (`y = 1.75`) carrying baffled indirect light onto `target_wall`:
+        w.set_geometry(90, box_geom(0.05, 2.0, 1.5)).unwrap();
+        w.set_material(90, serde_json::from_value(serde_json::json!({
+            "name": "shaft_wall", "color": [0.95, 0.80, 0.62], "opacity": 1.0, "metalness": 0.0, "roughness": 0.85,
+            "emissive": [0.0, 0.0, 0.0], "emissiveIntensity": 0.0, "doubleSided": true
+        })).unwrap());
+        w.set_object(90, "shaft_wall".into(), None, Kind::Mesh { geometry: 90, material: 90, own_blas: false, materials: vec![] }, true, false).unwrap();
+        w.set_transform(90, Vec3::new(-2.15, 0.2, 1.4), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+
+        w.set_geometry(91, box_geom(2.4, 0.05, 1.6)).unwrap();
+        w.set_object(91, "ceiling".into(), None, Kind::Mesh { geometry: 91, material: 90, own_blas: false, materials: vec![] }, true, false).unwrap();
+        w.set_transform(91, Vec3::new(-0.2, 1.75, 1.4), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+
+        // Baffle (`x = -1.35, z = 0.85..2.65`) shielding `target_wall` (`z = 0, x > -1.0`) from direct lamp rays while leaving
+        // `z = 0.0..0.85` open for `shaft_wall`'s indirect bounce to create a smooth gradient across `target_wall`!
+        w.set_geometry(92, box_geom(0.05, 2.0, 0.9)).unwrap();
+        w.set_material(92, serde_json::from_value(serde_json::json!({
+            "name": "dark_baffle", "color": [0.02, 0.02, 0.02], "opacity": 1.0, "metalness": 0.0, "roughness": 1.0,
+            "emissive": [0.0, 0.0, 0.0], "emissiveIntensity": 0.0, "doubleSided": true
+        })).unwrap());
+        w.set_object(92, "baffle".into(), None, Kind::Mesh { geometry: 92, material: 92, own_blas: false, materials: vec![] }, true, false).unwrap();
+        w.set_transform(92, Vec3::new(-1.35, 0.2, 1.75), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+
+        let lamp = serde_json::from_value(serde_json::json!({
+            "type": "point", "color": [1.0, 0.95, 0.88], "castShadow": true, "intensity": 500.0, "radius": 0.03, "range": 0.0
+        })).unwrap();
+        w.set_object(93, "shaft_lamp".into(), None, Kind::Light(lamp), true, false).unwrap();
+        w.set_transform(93, Vec3::new(-1.75, 0.2, 1.75), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        w
+    };
+
+    let (tw, th) = (160u32, 90u32);
+    let pixels = (tw * th) as u64;
+    let roi = [54u32, 56, 114, 80]; // lower-center glass tabletop Fresnel reflection of `target_wall` (`z = 0`)
+    let read_emit = |c: &LiveCore| -> Vec<f64> {
+        read_back::<[f32; 20]>(c, &c.targets.accum, 0, pixels * gpu::SAMPLE_BYTES)
+            .into_iter()
+            .map(|s| (s[12] as f64 + s[13] as f64 + s[14] as f64) / 3.0)
+            .collect()
+    };
+    let roi_mean = |buf: &[f64]| -> f64 {
+        let mut s = 0.0;
+        let mut n = 0.0;
+        for y in roi[1]..roi[3] {
+            for x in roi[0]..roi[2] {
+                s += buf[(y * tw + x) as usize];
+                n += 1.0;
+            }
+        }
+        s / n
+    };
+
+    let measure_cache = |adaptive: bool| -> (f64, f64, f64) {
+        let w = build_multibounce_world();
+        let mut live = LiveCore::new(open_gpu().unwrap(), &w, Path::new("."), &presets, tw, th).unwrap();
+        live.adaptive_cache = adaptive;
+        live.set_reconstruction(Method::Off);
+        live.fixed_dt = Some(1.0 / 60.0);
+        for _ in 0..100 {
+            live.render(1, |_, _| {});
+        }
+        live.render(1, |_, _| {});
+        let mut prev = read_emit(&live);
+        let mut mean_sum = roi_mean(&prev);
+        let mut roi_osc = 0.0;
+        let mut lap_sum = 0.0;
+        let frames = 28;
+        for _ in 0..frames {
+            live.render(1, |_, _| {});
+            let next = read_emit(&live);
+            let m0 = roi_mean(&prev);
+            let m1 = roi_mean(&next);
+            roi_osc += (m1 - m0).abs() / frames as f64;
+            mean_sum += m1;
+            let mut lap = 0.0;
+            let mut cnt = 0.0;
+            for y in (roi[1] + 1)..(roi[3] - 1) {
+                for x in (roi[0] + 1)..(roi[2] - 1) {
+                    let b = next[(y * tw + x) as usize];
+                    let l2 = (next[(y * tw + x + 1) as usize] - 2.0 * b + next[(y * tw + x - 1) as usize]).abs()
+                        + (next[((y + 1) * tw + x) as usize] - 2.0 * b + next[((y - 1) * tw + x) as usize]).abs();
+                    lap += l2;
+                    cnt += 1.0;
+                }
+            }
+            lap_sum += (lap / cnt) / frames as f64;
+            prev = next;
+        }
+        (roi_osc, lap_sum, mean_sum / (frames + 1) as f64)
+    };
+
+    let (osc_on, lap_on, mean_on) = measure_cache(true);
+    let (osc_off, lap_off, mean_off) = measure_cache(false);
+
+    // Also verify unbiased multi-bounce energy conservation on `target_wall` directly (`y in [12..34]`) against `cache = None`!
+    let wall_roi = [54u32, 12, 114, 34];
+    let measure_wall_diff = |cache_enabled: bool, adaptive: bool| -> f64 {
+        let w = build_multibounce_world();
+        let mut live = LiveCore::new(open_gpu().unwrap(), &w, Path::new("."), &presets, tw, th).unwrap();
+        if !cache_enabled {
+            live.cache = None;
+        }
+        live.adaptive_cache = adaptive;
+        live.bounces = 5;
+        live.set_reconstruction(Method::Off);
+        live.fixed_dt = Some(1.0 / 60.0);
+        for _ in 0..80 {
+            live.render(1, |_, _| {});
+        }
+        let mut total = 0.0;
+        let frames = 32;
+        for _ in 0..frames {
+            live.render(1, |_, _| {});
+            let acc = read_back::<[f32; 20]>(&live, &live.targets.accum, 0, pixels * gpu::SAMPLE_BYTES);
+            let mut s = 0.0;
+            let mut n = 0.0;
+            for y in wall_roi[1]..wall_roi[3] {
+                for x in wall_roi[0]..wall_roi[2] {
+                    let p = acc[(y * tw + x) as usize];
+                    s += (p[0] as f64 + p[1] as f64 + p[2] as f64) / 3.0;
+                    n += 1.0;
+                }
+            }
+            total += s / n / frames as f64;
+        }
+        total
+    };
+    let wall_adapt = measure_wall_diff(true, true);
+    let wall_exact = measure_wall_diff(false, false);
+
+    eprintln!(
+        "ADAPTIVE CACHE Fresnel probe: roi_osc {osc_off:.6} -> {osc_on:.6}, staircase_lap {lap_off:.6} -> {lap_on:.6}, fresnel_mean {mean_off:.5} vs {mean_on:.5}, wall_adapt {wall_adapt:.4} vs exact {wall_exact:.4}"
+    );
+    assert!(
+        wall_exact > 0.5 && (wall_adapt - wall_exact).abs() < wall_exact * 0.08,
+        "adaptive multi-bounce wall radiance matches cache-free path tracing within 8% ({wall_adapt:.4} vs {wall_exact:.4})"
+    );
+    assert!(
+        mean_on >= mean_off * 0.92 && mean_on <= mean_off * 1.25,
+        "grazing Fresnel reflection preserves energy without low-res cold holes ({mean_on:.5} vs {mean_off:.5})"
+    );
+    assert!(osc_on < osc_off * 0.65, "adaptive cache cuts multi-bounce temporal pulsing ({osc_off:.6} -> {osc_on:.6})");
+    assert!(lap_on < lap_off * 0.65, "tangent-plane bilinear eliminates voxel staircase steps ({lap_off:.6} -> {lap_on:.6})");
+
+    // In-place lamp power-off drains adaptive multi-bounce cache promptly.
+    let mut w = build_multibounce_world();
+    let mut live = LiveCore::new(open_gpu().unwrap(), &w, Path::new("."), &presets, tw, th).unwrap();
+    live.set_reconstruction(Method::Off);
+    live.fixed_dt = Some(1.0 / 60.0);
+    w.take_changes();
+    for _ in 0..90 {
+        live.render(1, |_, _| {});
+    }
+    let lit_before = roi_mean(&read_emit(&live));
+    w.set_power(93, 0.0).unwrap();
+    assert!(!live.commit(&mut w).unwrap(), "in-place lamp power-off");
+    for _ in 0..32 {
+        live.render(1, |_, _| {});
+    }
+    let lit_after = roi_mean(&read_emit(&live));
+    eprintln!("ADAPTIVE CACHE power-off: {lit_before:.5} -> {lit_after:.5}");
+    assert!(lit_after < lit_before * 0.12, "adaptive cache drains promptly after lighting edit ({lit_before:.5} -> {lit_after:.5})");
+}

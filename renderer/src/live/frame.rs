@@ -497,7 +497,20 @@ impl LiveCore {
                 // Light-sampled particles (sparks: Particles emitterArea) move their light every frame: the cache and
                 // the temporal pass keep the short history of a lighting edit while the scene has them.
                 let lit = self.live_lighting();
-                p.cache = [1.0, CACHE_SAMPLES, if lit { CACHE_FRAMES_LIT } else { CACHE_FRAMES }, 0.0];
+                let (mode, samples, frames) = if self.adaptive_cache {
+                    let settled = if self.lit_changed > 0 {
+                        self.frame.wrapping_sub(self.lit_changed)
+                    } else {
+                        self.frame
+                    };
+                    let calm = ((settled.saturating_sub(20)) as f32 / 60.0).clamp(0.0, 1.0);
+                    let lit_cap = if self.lit_changed > 0 && settled < 8 { 2.0 } else { CACHE_FRAMES_LIT };
+                    let f_cap = if lit { lit_cap } else { 28.0 + calm * 44.0 };
+                    (2.0, CACHE_SAMPLES_ADAPTIVE, f_cap)
+                } else {
+                    (1.0, CACHE_SAMPLES, if lit { CACHE_FRAMES_LIT } else { CACHE_FRAMES })
+                };
+                p.cache = [mode, samples, frames, 0.0];
             }
             p.cache[3] = decoupled as u32 as f32;
             p.time[0] = shader_time(self.time);

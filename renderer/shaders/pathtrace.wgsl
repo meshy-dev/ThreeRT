@@ -3286,11 +3286,15 @@ fn cache_key_point(p: vec3<f32>, coarser: f32) -> vec2<u32> {
 fn cache_point(p: vec3<f32>) -> vec4<f32> {
     let f = cache_find(cache_key_point(p, VOLUME_FINE), false);
     var v = vec4<f32>(0.0);
-    if (f != 0xffffffffu) { v = cache_val_load(f * 2u); }
+    if (f != 0xffffffffu) {
+        let fv = cache_val_load(f * 2u);
+        v = vec4<f32>(fv.rgb, floor(fv.w));
+    }
     if (v.w >= CACHE_WARM) { return v; }
     let c = cache_find(cache_key_point(p, VOLUME_COARSE), false);
     if (c != 0xffffffffu) {
-        let cv = cache_val_load(c * 2u);
+        let cv0 = cache_val_load(c * 2u);
+        let cv = vec4<f32>(cv0.rgb, floor(cv0.w));
         if (cv.w > v.w) { return cv; }
     }
     return v;
@@ -3777,6 +3781,47 @@ const CACHE_EVICT: f32 = 120.0;      // frames without samples before an entry i
 // (Declared with the trace's outputs, group 1, above `resolve_bound`.)
 
 fn cache_on() -> bool { return LIVE && P.cache.x > 0.5; }
+fn cache_adaptive() -> bool { return P.cache.x > 1.5; }
+
+fn cache_raw_lvl(p: vec3<f32>) -> f32 {
+    let fov_s = select(1.0, clamp(P.cam_pos.w / 0.42, 0.25, 1.5), cache_adaptive());
+    return log2(max(length(p - P.cam_pos.xyz) * CACHE_ANGLE * fov_s, CACHE_MIN_VOXEL));
+}
+
+fn cache_dir_code(ng: vec3<f32>) -> u32 {
+    if (cache_adaptive()) {
+        // 26-direction ternary normal bucket: separates 45-degree slopes, chamfers, and curved sides from cardinal walls
+        // while keeping < 24.6-degree gentle curvature unified; globally invariant across all integer cascade levels.
+        let nq = vec3<i32>(round(clamp(ng, vec3<f32>(-1.0), vec3<f32>(1.0)) * 1.2)) + vec3<i32>(1);
+        return 64u | u32(nq.x + nq.y * 3 + nq.z * 9);
+    }
+    let a = abs(ng);
+    let axis = select(select(2u, 1u, a.y >= a.z), 0u, a.x >= a.y && a.x >= a.z);
+    let neg = select(select(ng.z, ng.y, axis == 1u), ng.x, axis == 0u) < 0.0;
+    return axis * 2u + u32(neg);
+}
+
+fn cache_key_q(q: vec3<i32>, lvl: i32, dir_code: u32) -> vec2<u32> {
+    let qu = bitcast<vec3<u32>>(q);
+    let tag = select((u32(lvl + 64) << 3u) | dir_code, (u32(lvl + 64) << 7u) | dir_code, cache_adaptive());
+    let h = pcg(qu.x ^ pcg(qu.y ^ pcg(qu.z ^ pcg(tag))));
+    let c = pcg((qu.x * 73856093u) ^ (qu.y * 19349663u) ^ (qu.z * 83492791u) ^ (tag * 2654435761u)) | 1u;
+    return vec2<u32>(h, c);
+}
+
+fn cache_key_lvl(p: vec3<f32>, ng: vec3<f32>, lvl: i32) -> vec2<u32> {
+    let q = vec3<i32>(floor(p * exp2(f32(-lvl)) + ng * CACHE_FACE));
+    return cache_key_q(q, lvl, cache_dir_code(ng));
+}
+
+fn cache_encode_prox(prox: f32) -> f32 {
+    return clamp(prox, 0.0, 1.0) * 0.992 + 0.002;
+}
+
+fn cache_decode_prox(iw: f32) -> f32 {
+    let f = fract(iw);
+    return select(0.0, clamp((f - 0.002) / 0.992, 0.0, 1.0), f >= 0.001);
+}
 
 // (slot hash, checksum) of the voxel holding p, on the side ng faces most.
 fn cache_key(p: vec3<f32>, ng: vec3<f32>) -> vec2<u32> {
@@ -3787,15 +3832,8 @@ fn cache_key(p: vec3<f32>, ng: vec3<f32>) -> vec2<u32> {
 // (CACHE_FACE): a floor at y = 0 lies on a face of every level's voxels, and the rounding of its hits put them on
 // either side, two keys sharing its samples (a floor's bounce 16 % dark at 160 x 90 for 11 % a little higher up).
 fn cache_key_at(p: vec3<f32>, ng: vec3<f32>, step: f32) -> vec2<u32> {
-    let lvl = floor(log2(max(length(p - P.cam_pos.xyz) * CACHE_ANGLE, CACHE_MIN_VOXEL))) + step;
-    let q = bitcast<vec3<u32>>(vec3<i32>(floor(p * exp2(-lvl) + ng * CACHE_FACE)));
-    let a = abs(ng);
-    let axis = select(select(2u, 1u, a.y >= a.z), 0u, a.x >= a.y && a.x >= a.z);
-    let neg = select(select(ng.z, ng.y, axis == 1u), ng.x, axis == 0u) < 0.0;
-    let tag = (u32(lvl + 64.0) << 3u) | (axis * 2u + u32(neg));
-    let h = pcg(q.x ^ pcg(q.y ^ pcg(q.z ^ pcg(tag))));
-    let c = pcg((q.x * 73856093u) ^ (q.y * 19349663u) ^ (q.z * 83492791u) ^ (tag * 2654435761u)) | 1u;
-    return vec2<u32>(h, c);
+    let lvl = i32(floor(cache_raw_lvl(p) + step));
+    return cache_key_lvl(p, ng, lvl);
 }
 
 // Slot of voxel `k`; 0xffffffff when absent (or, inserting, when its probe window is full). Lookups scan the whole
@@ -3813,39 +3851,166 @@ fn cache_find(k: vec2<u32>, insert: bool) -> u32 {
     return 0xffffffffu;
 }
 
-// Cached irradiance / π at the surface (or its indirect part), w = history samples (0: none).
-fn cache_get(s: Surface, indirect: bool) -> vec4<f32> {
-    var best = cache_entry(cache_key(s.p, s.ng), indirect);
-    if (best.w >= CACHE_WARM) { return best; }
-    // Voxel sizes follow the distance to the camera in powers of two: a surface the camera comes closer to (or moves
-    // away from) gets a new, cold voxel while the one a level coarser (finer) is warm. Use the warmer meanwhile; the
-    // training tiles warm the new one. Pixels on cold voxels traced a fresh estimate each: Bistro's camera path cost
-    // 2 ms more trace moving than held still at the same poses (now only after a reset or a cut, see the path).
-    for (var k = 0u; k < 2u; k++) {
-        let e = cache_entry(cache_key_at(s.p, s.ng, select(-1.0, 1.0, k == 0u)), indirect);
-        if (e.w > best.w) { best = e; }
-    }
-    // Still cold: the coarser levels every training sample is added to beside its own (`cache_train`). A voxel with
-    // 16 or 256 times the area is seldom without samples where the own one is: far from the camera's paths, at low
-    // resolutions. (Without them such a lookup read black past a view's first frames: a floor's bounce 11 % dark
-    // at 160 x 90; SHaRC goes on tracing there, GI-1.0 reads a coarser mip.)
-    if (best.w < CACHE_WARM) {
-        let e = cache_entry(cache_key_at(s.p, s.ng, 2.0), indirect);
-        if (e.w > best.w) { best = e; }
-    }
-    if (best.w < CACHE_WARM) {
-        let e = cache_entry(cache_key_at(s.p, s.ng, 4.0), indirect);
-        if (e.w > best.w) { best = e; }
-    }
-    return best;
-}
-
 fn cache_entry(k: vec2<u32>, indirect: bool) -> vec4<f32> {
     let i = cache_find(k, false);
     if (i == 0xffffffffu) { return vec4<f32>(0.0); }
     let v = cache_val_load(i * 2u);
-    if (indirect) { return vec4<f32>(cache_val_load(i * 2u + 1u).rgb, v.w); }
-    return v;
+    let w = floor(v.w);
+    if (indirect) { return vec4<f32>(cache_val_load(i * 2u + 1u).rgb, w); }
+    return vec4<f32>(v.rgb, w);
+}
+
+// 4-tap bilinear lookup projected strictly onto the local surface tangent plane `dot(p_tap - p, ng) == 0`, renormalizing
+// over populated surface neighbours so wall borders and corners never bleed across empty cells or thin partitions.
+fn cache_sample_plane(p: vec3<f32>, ng: vec3<f32>, lvl: i32, indirect: bool) -> vec4<f32> {
+    let cell = exp2(f32(lvl));
+    let inv_cell = exp2(f32(-lvl));
+    let dir_code = cache_dir_code(ng);
+    let a = abs(ng);
+    let sng = select(vec3<f32>(-1.0), vec3<f32>(1.0), ng >= vec3<f32>(0.0)) * max(a, vec3<f32>(0.5));
+    var t1: vec3<f32>;
+    var t2: vec3<f32>;
+    var uv: vec2<f32>;
+    if (a.x >= a.y && a.x >= a.z) {
+        t1 = vec3<f32>(-ng.y / sng.x, 1.0, 0.0);
+        t2 = vec3<f32>(-ng.z / sng.x, 0.0, 1.0);
+        uv = p.yz * inv_cell;
+    } else if (a.y >= a.z) {
+        t1 = vec3<f32>(1.0, -ng.x / sng.y, 0.0);
+        t2 = vec3<f32>(0.0, -ng.z / sng.y, 1.0);
+        uv = p.xz * inv_cell;
+    } else {
+        t1 = vec3<f32>(1.0, 0.0, -ng.x / sng.z);
+        t2 = vec3<f32>(0.0, 1.0, -ng.y / sng.z);
+        uv = p.xy * inv_cell;
+    }
+    let c0 = floor(uv - vec2<f32>(0.5)) + vec2<f32>(0.5);
+    let f = uv - c0;
+    let d0 = c0 - uv;
+    let face_off = ng * CACHE_FACE;
+    var rgb_sum = vec3<f32>(0.0);
+    var w_sum = 0.0;
+    var hist_sum = 0.0;
+    var bw_valid = 0.0;
+    for (var j = 0u; j < 4u; j++) {
+        let ox = f32(j & 1u);
+        let oy = f32(j >> 1u);
+        let bw = select(1.0 - f.x, f.x, ox > 0.5) * select(1.0 - f.y, f.y, oy > 0.5);
+        if (bw <= 1e-4) { continue; }
+        let p_tap = p + (t1 * (d0.x + ox) + t2 * (d0.y + oy)) * cell;
+        let q = vec3<i32>(floor(p_tap * inv_cell + face_off));
+        let e = cache_entry(cache_key_q(q, lvl, dir_code), indirect);
+        if (e.w > 0.0) {
+            let conf = select(e.w * (0.03 / CACHE_WARM), clamp(e.w / (CACHE_WARM * 4.0), 0.25, 1.0), e.w >= CACHE_WARM);
+            let w = bw * conf;
+            rgb_sum += e.rgb * w;
+            w_sum += w;
+            hist_sum += e.w * w;
+        }
+    }
+    if (w_sum <= 0.0) { return vec4<f32>(0.0); }
+    return vec4<f32>(rgb_sum / w_sum, hist_sum / w_sum);
+}
+
+// Cached irradiance / π at the surface (or its indirect part), w = history samples (0: none), adapting cascade
+// resolution to local geometric crevice proximity (`prox`), ray-cone spread (`cone_w`), and continuous distance shells.
+fn cache_get_cone(s: Surface, indirect: bool, cone_w: f32) -> vec4<f32> {
+    if (!cache_adaptive()) {
+        var best = cache_entry(cache_key(s.p, s.ng), indirect);
+        if (best.w >= CACHE_WARM) { return best; }
+        for (var k = 0u; k < 2u; k++) {
+            let e = cache_entry(cache_key_at(s.p, s.ng, select(-1.0, 1.0, k == 0u)), indirect);
+            if (e.w > best.w) { best = e; }
+        }
+        if (best.w < CACHE_WARM) {
+            let e = cache_entry(cache_key_at(s.p, s.ng, 2.0), indirect);
+            if (e.w > best.w) { best = e; }
+        }
+        if (best.w < CACHE_WARM) {
+            let e = cache_entry(cache_key_at(s.p, s.ng, 4.0), indirect);
+            if (e.w > best.w) { best = e; }
+        }
+        return best;
+    }
+
+    let raw_lvl = cache_raw_lvl(s.p);
+    let lvl0 = i32(floor(raw_lvl));
+    let cell0 = exp2(f32(lvl0));
+    let center_slot = cache_find(cache_key_lvl(s.p, s.ng, lvl0), false);
+    var prox = 0.0;
+    if (center_slot != 0xffffffffu) {
+        prox = cache_decode_prox(cache_val_load(center_slot * 2u + 1u).w);
+    }
+
+    // Crevices, corners, and narrow slits (`prox > 0.14`): refine down into subdivided child levels (`lvl0 - 1`, `lvl0 - 2`)
+    // only once child levels have accumulated sufficient sample maturity (`>= 12..40` samples) so sparse sub-voxels never
+    // inject low-sample variance over a converged parent voxel.
+    if (prox > 0.14 && cone_w < 2.5 * cell0) {
+        let e_base = cache_sample_plane(s.p, s.ng, lvl0, indirect);
+        var e_fine = cache_sample_plane(s.p, s.ng, lvl0 - 1, indirect);
+        var fine_mat = smoothstep(10.0, 36.0, e_fine.w);
+        if (prox > 0.35) {
+            let e_sub2 = cache_sample_plane(s.p, s.ng, lvl0 - 2, indirect);
+            let sub2_mat = smoothstep(12.0, 44.0, e_sub2.w);
+            if (sub2_mat > 0.0) {
+                let t2 = clamp((prox - 0.35) / 0.18, 0.0, 1.0) * sub2_mat;
+                e_fine = select(e_sub2, vec4<f32>(mix(e_fine.rgb, e_sub2.rgb, t2), max(e_fine.w, e_sub2.w)), e_fine.w >= CACHE_WARM);
+                fine_mat = max(fine_mat, sub2_mat);
+            }
+        }
+        if (fine_mat > 0.0) {
+            let tf = clamp((prox - 0.14) / 0.20, 0.0, 1.0) * fine_mat;
+            if (e_base.w >= CACHE_WARM) {
+                return vec4<f32>(mix(e_base.rgb, e_fine.rgb, tf), max(e_base.w, e_fine.w));
+            }
+            return e_fine;
+        }
+        if (e_base.w >= CACHE_WARM) { return e_base; }
+    }
+
+    // Open surfaces: ray-cone footprint coarsening + continuous trilinear blend across adjacent cascade octaves.
+    var target_lvl = raw_lvl;
+    if (!indirect && cone_w > 0.0 && prox < 0.12) {
+        let open_gain = 1.0 - prox / 0.12;
+        let fp = cone_w * 0.14 * open_gain;
+        let cone_lvl = log2(max(fp, CACHE_MIN_VOXEL));
+        target_lvl = clamp(max(raw_lvl, cone_lvl), raw_lvl, f32(lvl0) + 1.5);
+    }
+    let lo_lvl = i32(floor(target_lvl));
+    let f_lvl = fract(target_lvl);
+    var best = cache_sample_plane(s.p, s.ng, lo_lvl, indirect);
+    let hi_blend = smoothstep(0.45, 1.0, f_lvl);
+    if (hi_blend > 0.01 || best.w < CACHE_WARM * 2.5) {
+        let e_hi = cache_sample_plane(s.p, s.ng, lo_lvl + 1, indirect);
+        if (e_hi.w >= CACHE_WARM) {
+            if (best.w >= CACHE_WARM) {
+                let warm_pull = clamp(1.0 - best.w / (CACHE_WARM * 3.0), 0.0, 0.65);
+                let t = max(hi_blend, warm_pull);
+                best = vec4<f32>(mix(best.rgb, e_hi.rgb, t), max(best.w, e_hi.w));
+            } else {
+                best = e_hi;
+            }
+        } else if (e_hi.w > best.w) {
+            best = e_hi;
+        }
+    }
+    if (best.w >= CACHE_WARM) { return best; }
+
+    let e_finer = cache_sample_plane(s.p, s.ng, lvl0 - 1, indirect);
+    if (e_finer.w > best.w) { best = e_finer; }
+    if (best.w < CACHE_WARM) {
+        let e_c2 = cache_sample_plane(s.p, s.ng, lvl0 + 2, indirect);
+        if (e_c2.w > best.w) { best = e_c2; }
+    }
+    if (best.w < CACHE_WARM) {
+        let e_c4 = cache_sample_plane(s.p, s.ng, lvl0 + 4, indirect);
+        if (e_c4.w > best.w) { best = e_c4; }
+    }
+    return best;
+}
+
+fn cache_get(s: Surface, indirect: bool) -> vec4<f32> {
+    return cache_get_cone(s, indirect, 0.0);
 }
 
 // Fixed point: 2^21 units per firefly clamp, so 255 samples of up to 4 clamps per channel fit 32 bits.
@@ -3853,7 +4018,7 @@ fn cache_fixed(e: vec3<f32>, rd: u32) -> vec3<u32> {
     return vec3<u32>(min(e, vec3<f32>(4.0 * P.misc.x)) * (2097152.0 / P.misc.x) + rng3(rd));
 }
 
-fn cache_add(i: u32, total: vec3<f32>, indirect: vec3<f32>) {
+fn cache_add_prox(i: u32, total: vec3<f32>, indirect: vec3<f32>, prox: f32) {
     if (i == 0xffffffffu || non_finite(total) || non_finite(indirect)) { return; }
     if (cache_acc_add(i * 8u + 6u, 1u) >= CACHE_FRAME_CAP) { return; }
     let a = cache_fixed(total, rng_sub(rng_dim(D_CACHE), i * 2u));
@@ -3864,6 +4029,12 @@ fn cache_add(i: u32, total: vec3<f32>, indirect: vec3<f32>) {
     cache_acc_add(i * 8u + 3u, b.x);
     cache_acc_add(i * 8u + 4u, b.y);
     cache_acc_add(i * 8u + 5u, b.z);
+    let pq = u32(clamp(prox, 0.0, 1.0) * 4096.0 + 0.5);
+    if (pq > 0u) { cache_acc_add(i * 8u + 7u, pq); }
+}
+
+fn cache_add(i: u32, total: vec3<f32>, indirect: vec3<f32>) {
+    cache_add_prox(i, total, indirect, 0.0);
 }
 
 // White Lambertian lobes: lighting gathered with them is irradiance / π, and a cosine-sampled ray has weight 1.
@@ -3899,12 +4070,17 @@ struct Fresh { total: vec3<f32>, direct: vec3<f32> };
 // cold pixel's fresh estimate).
 fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert: bool) -> Fresh {
     var slot: array<u32, CACHE_DEPTH>;
+    var sub1: array<u32, CACHE_DEPTH>;
+    var sub2: array<u32, CACHE_DEPTH>;
+    var coarse1: array<u32, CACHE_DEPTH>;
     var coarse: array<u32, 4>; // each vertex's voxels two and four levels coarser (4 and 16 times the size)
+    var prox_arr: array<f32, CACHE_DEPTH>;
     // Per vertex: its direct light; that + the emission / sky its ray brought back; what the next vertex reflects.
     var direct: array<vec3<f32>, CACHE_DEPTH>;
     var gather: array<vec3<f32>, CACHE_DEPTH>;
     var refl: array<vec3<f32>, CACHE_DEPTH>;
     let wl = white_lobes();
+    let adapt = cache_adaptive();
     RNG_PATH = 1u;
     var s = s0;
     var d = d0;
@@ -3914,9 +4090,21 @@ fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert:
     for (var k = 0u; k < depth; k++) {
         cur_depth = 2u + k;
         let v = -d;
-        slot[k] = cache_find(cache_key(s.p, s.ng), insert);
-        coarse[2u * k] = cache_find(cache_key_at(s.p, s.ng, 2.0), insert);
-        coarse[2u * k + 1u] = cache_find(cache_key_at(s.p, s.ng, 4.0), insert);
+        let lvl0 = i32(floor(cache_raw_lvl(s.p)));
+        let cell0 = exp2(f32(lvl0));
+        slot[k] = cache_find(cache_key_lvl(s.p, s.ng, lvl0), insert);
+        var prev_prox = 0.0;
+        if (adapt && slot[k] != 0xffffffffu) {
+            prev_prox = cache_decode_prox(cache_val_load(slot[k] * 2u + 1u).w);
+        }
+        // Crevice subdivision depends strictly on prior-frame `prev_prox` (never the current ray's `hit.t`) so sky-escape
+        // and close-wall rays enter sub-voxels with identical probability (zero selection bias).
+        sub1[k] = select(0xffffffffu, cache_find(cache_key_lvl(s.p, s.ng, lvl0 - 1), insert), adapt && prev_prox > 0.10);
+        sub2[k] = select(0xffffffffu, cache_find(cache_key_lvl(s.p, s.ng, lvl0 - 2), insert), adapt && prev_prox > 0.32);
+        coarse1[k] = select(0xffffffffu, cache_find(cache_key_lvl(s.p, s.ng, lvl0 + 1), insert), adapt);
+        coarse[2u * k] = cache_find(cache_key_lvl(s.p, s.ng, lvl0 + 2), insert);
+        coarse[2u * k + 1u] = cache_find(cache_key_lvl(s.p, s.ng, lvl0 + 4), insert);
+        prox_arr[k] = 0.0;
         // `direct`: the lights' samples (not the sky's): what a surface seen in a reflection takes afresh.
         lights_only = true;
         var g = direct_light(s, wl, v);
@@ -3932,6 +4120,9 @@ fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert:
         let o = offset_origin(s.p, s.ng);
         let hit = trace(o, l, INF, TRACE_CLOSEST);
         let miss = hit.tri == 0xffffffffu;
+        if (!miss) {
+            prox_arr[k] = clamp(1.0 - hit.t / (1.6 * cell0), 0.0, 1.0);
+        }
         // Height fog on the segment (attenuation + ambient inscattering; no lit volumetrics off camera rays).
         var tr = 1.0;
         if (has(F_FOG) && P.fog.x > 0.0) {
@@ -3966,7 +4157,7 @@ fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert:
         // Every vertex is traced (each update carries `depth` more bounces into the cache, so multiple bounces build up
         // quickly); the path ends in the cache, or on a cold voxel in that vertex's direct light.
         if (k + 1u == depth) {
-            let c = cache_get(s2, false);
+            let c = cache_get_cone(s2, false, cone.x);
             if (c.w >= CACHE_WARM) {
                 tail = c.rgb;
             } else {
@@ -3989,9 +4180,14 @@ fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert:
         // 0.86 at 4 x; layer B 3.50 -> 3.47.
         let tcl = CACHE_TRAIN_CLAMP * P.misc.x;
         if (lum > tcl) { e *= tcl / lum; }
-        cache_add(slot[j], e, max(e - direct[j], vec3<f32>(0.0)));
-        cache_add(coarse[2 * j], e, max(e - direct[j], vec3<f32>(0.0)));
-        cache_add(coarse[2 * j + 1], e, max(e - direct[j], vec3<f32>(0.0)));
+        let ind_e = max(e - direct[j], vec3<f32>(0.0));
+        let px = prox_arr[j];
+        cache_add_prox(slot[j], e, ind_e, px);
+        if (sub1[j] != 0xffffffffu) { cache_add_prox(sub1[j], e, ind_e, px); }
+        if (sub2[j] != 0xffffffffu) { cache_add_prox(sub2[j], e, ind_e, px); }
+        if (coarse1[j] != 0xffffffffu) { cache_add_prox(coarse1[j], e, ind_e, px * 0.5); }
+        cache_add_prox(coarse[2 * j], e, ind_e, 0.0);
+        cache_add_prox(coarse[2 * j + 1], e, ind_e, 0.0);
     }
     return Fresh(e, min(direct[0], e));
 }
@@ -4008,7 +4204,7 @@ fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert:
 fn cache_end(s: Surface, d: vec3<f32>, cone: vec2<f32>, thr: vec3<f32>, depth: u32, train: bool, hit_light: bool, straight: bool) -> vec3<f32> {
     let v1 = -d;
     let lb1 = lobes(s, max(dot(s.n, v1), 1e-4));
-    var e = cache_get(s, hit_light);
+    var e = cache_get_cone(s, hit_light, cone.x);
     if (train || e.w < CACHE_WARM) {
         // Training tiles trace deep (coherent: whole SIMD groups); scattered cold pixels one vertex.
         let fresh = cache_train(s, d, cone, select(1u, CACHE_DEPTH, train), train);
@@ -5289,21 +5485,63 @@ fn cache_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     let n = min(cache_acc_load(i * 8u + 6u), CACHE_FRAME_CAP);
     var v = cache_val_load(i * 2u);
     var ind = cache_val_load(i * 2u + 1u);
+    if (!cache_adaptive()) {
+        if (n > 0u) {
+            var sum: array<f32, 6>;
+            for (var c = 0u; c < 6u; c++) { sum[c] = f32(cache_acc_load(i * 8u + c)) * (P.misc.x / 2097152.0) / f32(n); }
+            let hist = min(floor(v.w) + f32(n), P.cache.y);
+            let a = max(f32(n) / hist, min((floor(ind.w) + 1.0) / P.cache.z, 1.0));
+            v = vec4<f32>(mix(v.rgb, vec3<f32>(sum[0], sum[1], sum[2]), a), hist);
+            ind = vec4<f32>(mix(ind.rgb, vec3<f32>(sum[3], sum[4], sum[5]), a), 0.0);
+            for (var c = 0u; c < 8u; c++) { cache_acc_clear(i * 8u + c); }
+        } else {
+            ind.w = floor(ind.w) + 1.0;
+            if (ind.w > CACHE_EVICT) {
+                cache_key_clear(i);
+                v = vec4<f32>(0.0);
+                ind = vec4<f32>(0.0);
+            }
+        }
+        cache_val_store(i * 2u, v);
+        cache_val_store(i * 2u + 1u, ind);
+        return;
+    }
+    if (non_finite(v.rgb) || !(v.w >= 0.0)) { v = vec4<f32>(0.0); }
+    if (non_finite(ind.rgb) || !(ind.w >= 0.0)) { ind = vec4<f32>(0.0); }
+    let hist_prev = floor(v.w);
+    let stale = floor(ind.w);
+    let prev_prox = cache_decode_prox(ind.w);
+    let cz = max(P.cache.z, 1.0);
     if (n > 0u) {
         var sum: array<f32, 6>;
         for (var c = 0u; c < 6u; c++) { sum[c] = f32(cache_acc_load(i * 8u + c)) * (P.misc.x / 2097152.0) / f32(n); }
-        let hist = min(v.w + f32(n), P.cache.y);
-        // The frame cap counts frames, also those without samples since the last update (sparse voxels).
-        let a = max(f32(n) / hist, min((ind.w + 1.0) / P.cache.z, 1.0));
-        v = vec4<f32>(mix(v.rgb, vec3<f32>(sum[0], sum[1], sum[2]), a), hist);
-        ind = vec4<f32>(mix(ind.rgb, vec3<f32>(sum[3], sum[4], sum[5]), a), 0.0);
+        let mean_prox = f32(cache_acc_load(i * 8u + 7u)) / (4096.0 * f32(n));
         for (var c = 0u; c < 8u; c++) { cache_acc_clear(i * 8u + c); }
+        let cur_tot = vec3<f32>(sum[0], sum[1], sum[2]);
+        let cur_ind = vec3<f32>(sum[3], sum[4], sum[5]);
+        let prox_ema = select(mix(prev_prox, mean_prox, clamp(f32(n) / (hist_prev + f32(n)), 0.08, 1.0)), mean_prox, hist_prev < 0.5);
+
+        var hist = min(hist_prev + f32(n), P.cache.y);
+        var a: f32;
+        if (cz <= 8.0) {
+            // Active lighting edit / spark burst (`live_lighting`): include `stale` frames so sparsely hit voxels flush immediately.
+            hist = min(hist, cz * 6.0);
+            a = max(f32(n) / max(hist, 1.0), min((stale + 1.0) / cz, 1.0));
+        } else {
+            // Stationary lighting: weight strictly by arrived sample count `f32(n)` (never empty `stale` frames!) so sparsely
+            // hit reflection / off-axis voxels never pop by `(stale + 1) / P.cache.z` on single-ray updates.
+            a = max(f32(n) / max(hist, 1.0), min(f32(n) / cz, 1.0));
+        }
+        v = vec4<f32>(mix(v.rgb, cur_tot, a), floor(hist));
+        ind = vec4<f32>(mix(ind.rgb, cur_ind, a), cache_encode_prox(prox_ema));
     } else {
-        ind.w += 1.0;
-        if (ind.w > CACHE_EVICT) {
+        let next_stale = stale + 1.0;
+        if (next_stale > CACHE_EVICT) {
             cache_key_clear(i);
             v = vec4<f32>(0.0);
             ind = vec4<f32>(0.0);
+        } else {
+            ind.w = next_stale + select(0.0, cache_encode_prox(prev_prox), fract(ind.w) >= 0.001);
         }
     }
     cache_val_store(i * 2u, v);
@@ -5450,7 +5688,7 @@ fn glass_refl_shade(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> vec3<f32>
         var cs: Surface;
         cs.p = rp;
         cs.ng = rng;
-        rad += clamp(base, vec3<f32>(0.02), vec3<f32>(1.0)) * cache_get(cs, false).rgb;
+        rad += clamp(base, vec3<f32>(0.02), vec3<f32>(1.0)) * cache_get_cone(cs, false, width).rgb;
     }
     if (has(F_FOG) && P.fog.x > 0.0) {
         let tr_f = max(exp(-fog_depth(o, d, 0.0, h.t)), 1.0 - P.fog_color.w);
@@ -6157,11 +6395,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Live: the path ends in the radiance cache at its first bounce (`cache_end`).
         if (cache_on() && depth >= 1u && !(has(F_GLASS) && s.transmission > 0.0)) {
             let hit_light = spec_lobe && rough0 < 0.4 && depth == 1u;
-            let train = (((gid.x >> 3u) + 3u * (gid.y >> 2u) + pcg(P.size.z)) & CACHE_TRAIN_MASK) == 0u;
+            let train_seq = select(pcg(P.size.z), ((P.size.z >> 4u) + (P.size.z & 15u)) * 3u, cache_adaptive());
+            let train = (((gid.x >> 3u) + 3u * (gid.y >> 2u) + train_seq) & CACHE_TRAIN_MASK) == 0u;
             @if(merged) { radiance += cache_end(s, d, vec2<f32>(width, cone_a), thr, depth, train, hit_light, straight); }
             @if(!merged) {
                 // Here only what a warm voxel holds; a pixel with more to trace is left for `finish`.
-                let e = cache_get(s, hit_light);
+                let e = cache_get_cone(s, hit_light, width);
                 let later = hit_light || e.w < CACHE_WARM;
                 if (ir_eligible && depth == 1u && !spec_lobe && later) {
                     // Cold voxels (`e.w < CACHE_WARM`) stay on `finish`'s direct path so noisy 1-sample cache estimates

@@ -2555,7 +2555,9 @@ source under ThreeRT for Android 0.4.0, which sets `THREERT_PIPELINE_CACHE` and 
   `THREERT_LIGHT_PICK=1` 137 ms; `THREERT_LAST_DIRECT=0` 116 ms; `THREERT_UNIFORM_TABLES=0` 135 ms (so the uniform
   tables and their index clamps cost about 8 %); `THREERT_KERNEL_STRICT=0` 151 ms (no slower with the guard, and no
   fault without it in these scenes); `THREERT_CACHE=0` with the light pick 135 ms (Material balls: 96.9 against
-  96.5 ms: the radiance cache costs nothing measurable here). None of them is the factor of four to the author's
+  96.5 ms: the radiance cache costs nothing measurable here; `THREERT_ADAPTIVE_CACHE=0` reverts the cache's
+  crevice/ray-cone multi-level sizing, tangent-plane bilinear filtering, and dual-timescale resolve to fixed
+  nearest-voxel lookups for A/B comparison). None of them is the factor of four to the author's
   figure.
 - **Hardware against software traversal** (`THREERT_HWRT=0`, same size and bounce): Sunlit room 78 ms against
   149 ms and Material balls 74 against 96 are faster without ray queries; OpenStrikeRT is 336 against 146. A ray
