@@ -2220,11 +2220,11 @@ fn fast_bsdf_lum(n: vec3<f32>, ng: vec3<f32>, v: vec3<f32>, l: vec3<f32>, base_l
 
 const JSPEC_VECS: u32 = 2u;
 fn jspec_at(pix: u32) -> u32 {
-    return 9u * (P.ltile2.w >> 5u) + pix * JSPEC_VECS;
+    return 9u * (P.ltile2.w >> 7u) + pix * JSPEC_VECS;
 }
 fn jspec_on() -> bool {
     if (!LIVE || !approx(A_PATH_REG) || P.motion.y <= 0.5 || P.misc.w >= 0.5 || (P.ltile2.w & 16u) == 0u) { return false; }
-    return res_len() >= 9u * (P.ltile2.w >> 5u) + JSPEC_VECS * P.size.x * P.size.y;
+    return res_len() >= 9u * (P.ltile2.w >> 7u) + JSPEC_VECS * P.size.x * P.size.y;
 }
 fn jspec_none(pix: u32) {
     let at = jspec_at(pix);
@@ -4049,6 +4049,29 @@ const DF_RESOLVE: u32 = 32u;  // the reflection resolve takes the specular share
 const DF_REFL_RAY: u32 = 64u; // the camera hit's sample was a specular-lobe ray
 const DF_JRESOLVE: u32 = 128u; // joint-denoiser specular ray resolve in `surface_guides`
 
+const IREUSE_M_MAX: f32 = 10.0;
+const IREUSE_J_MAX: f32 = 6.0;
+
+@if(native_tier) {
+    fn ireuse_on() -> bool {
+        let cap = P.ltile2.w >> 7u;
+        if (!LIVE || !approx(A_PATH_REG) || !cache_on() || P.counts.z < 2u || P.misc.w >= 0.5 || (P.ltile2.w & 32u) == 0u || cap < P.size.x * P.size.y) { return false; }
+        return res_len() >= 21u * cap;
+    }
+    fn ireuse_hist_slot(bank: u32, pix: u32) -> u32 {
+        let cap = P.ltile2.w >> 7u;
+        return 11u * cap + (bank * cap + pix) * 3u;
+    }
+    fn ireuse_cand_slot(pix: u32) -> u32 {
+        let cap = P.ltile2.w >> 7u;
+        return 17u * cap + pix * 4u;
+    }
+} @else {
+    fn ireuse_on() -> bool { return false; }
+    fn ireuse_hist_slot(_bank: u32, _pix: u32) -> u32 { return 0u; }
+    fn ireuse_cand_slot(_pix: u32) -> u32 { return 0u; }
+}
+
 // Live, after each sample's trace: the pixels that had more to trace than a warm voxel's lookup (`cache_end`: a
 // training path, a cold voxel's fresh estimate, a reflection hit's lights), one invocation each. `main` left them a
 // record and wrote the pixel without that light; this adds it, split as the epilogue of `main` splits it. Such pixels
@@ -4079,6 +4102,55 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     // (The hit point as the ray's origin, at distance 0.)
     let s = surface(r2.xyz, r3.xyz, Hit(0.0, r0.w, bitcast<f32>(r1.y), bitcast<f32>(r1.z), r1.x, fl >> 16u), r2.w);
+    if (ireuse_on() && depth == 1u) {
+        let cs_at = ireuse_cand_slot(pix);
+        if (res_load(cs_at + 2u).x > 0.0) {
+            let stashed = res_load(cs_at + 1u);
+            if (stashed.w < 0.0) {
+                let l2_raw = cache_end(s, r3.xyz, vec2<f32>(r2.w, r3.w), vec3<f32>(1.0), depth, (fl & DF_TRAIN) != 0u, (fl & DF_HIT_LIGHT) != 0u, true);
+                if ((fl & DF_OUT) == 0u || non_finite(l2_raw)) {
+                    res_store(cs_at + 1u, vec4<f32>(0.0));
+                    return;
+                }
+                var c_ir = r4.xyz * l2_raw;
+                var c_scale = 1.0;
+                let lum_ir = luminance(c_ir);
+                if (lum_ir > P.misc.x && (fl & DF_STRAIGHT) == 0u) {
+                    c_scale = P.misc.x / lum_ir;
+                    c_ir *= c_scale;
+                }
+                if (non_finite(c_ir)) {
+                    res_store(cs_at + 1u, vec4<f32>(0.0));
+                    return;
+                }
+                let l2 = stashed.xyz * l2_raw * c_scale;
+                if (!non_finite(l2) && any(l2 > vec3<f32>(0.0))) {
+                    res_store(cs_at, vec4<f32>(s.p, -(dir_pack(s.ng) + 1.0)));
+                    res_store(cs_at + 1u, vec4<f32>(l2, -stashed.w));
+                } else {
+                    res_store(cs_at + 1u, vec4<f32>(0.0));
+                }
+                let cs_spec = c_ir * vec3<f32>(bitcast<f32>(r1.w), r4.w, r5.w);
+                if ((fl & (DF_RESOLVE | DF_JRESOLVE)) == 0u) {
+                    var px_ir = accum[pix];
+                    px_ir.spec = vec4<f32>(px_ir.spec.rgb + cs_spec, px_ir.spec.w);
+                    accum[pix] = px_ir;
+                } else if ((fl & DF_RESOLVE) != 0u && P.misc.w < 0.5 && resolve_bound()) {
+                    var li_ir = cs_spec;
+                    if ((fl & DF_REFL_RAY) != 0u) { li_ir = select(c_ir / r5.xyz, vec3<f32>(0.0), r5.xyz < vec3<f32>(1e-6)); }
+                    if (!non_finite(li_ir)) { refl[pix * 2u] += vec4<f32>(li_ir, 0.0); }
+                } else if ((fl & DF_JRESOLVE) != 0u && jspec_on()) {
+                    var li_ir = cs_spec;
+                    if ((fl & DF_REFL_RAY) != 0u) { li_ir = select(c_ir / r5.xyz, vec3<f32>(0.0), r5.xyz < vec3<f32>(1e-6)); }
+                    if (!non_finite(li_ir)) {
+                        let ja = jspec_at(pix);
+                        res_store(ja, res_load(ja) + vec4<f32>(li_ir, 0.0));
+                    }
+                }
+                return;
+            }
+        }
+    }
     let c = cache_end(s, r3.xyz, vec2<f32>(r2.w, r3.w), r4.xyz, depth, (fl & DF_TRAIN) != 0u, (fl & DF_HIT_LIGHT) != 0u, (fl & DF_STRAIGHT) != 0u);
     if ((fl & DF_OUT) == 0u || non_finite(c)) { return; }
     let cs = c * vec3<f32>(bitcast<f32>(r1.w), r4.w, r5.w);
@@ -4124,13 +4196,13 @@ fn direct_view(at: Lit, pix: u32, gid_xy: vec2<u32>) -> vec4<f32> {
 const LREUSE_M_MAX: f32 = 20.0;
 
 fn lreuse_on() -> bool {
-    let cap = P.ltile2.w >> 5u;
+    let cap = P.ltile2.w >> 7u;
     if (!LIVE || !approx(A_PATH_REG) || P.misc.w >= 0.5 || (P.ltile2.w & 1u) == 0u || cap < P.size.x * P.size.y) { return false; }
     return res_len() >= 9u * cap;
 }
 
 fn lreuse_slot(bank: u32, pix: u32) -> u32 {
-    return (bank * (P.ltile2.w >> 5u) + pix) * 3u;
+    return (bank * (P.ltile2.w >> 7u) + pix) * 3u;
 }
 
 fn local_target_ph(p: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, v: vec3<f32>, base_lum: f32, rough: f32, metal: f32, spec: f32, idx: u32, uv: vec2<f32>) -> f32 {
@@ -4197,7 +4269,7 @@ fn direct_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     var c_mid_l = select(0.0, 1.0, has_res_local);
     var c_mid_e = select(0.0, 1.0, has_emit);
-    let cap = P.ltile2.w >> 5u;
+    let cap = P.ltile2.w >> 7u;
     if ((P.ltile2.w & 4u) != 0u && P.ltile2.x > 0u && P.ltile2.y > 0u) {
         var mv = vec3<f32>(0.0);
         if (motion_len() >= w * h) {
@@ -4588,6 +4660,376 @@ fn direct_spatial_resolve(gid_xy: vec2<u32>, pix: u32, s: Surface, lb: Lobes, v:
     res_store(curr_slot + 1u, out_v1);
     res_store(curr_slot + 2u, self_v2);
     return sum;
+}
+
+fn ireuse_cam_dir(tc: vec2<i32>, jx: f32, jy: f32, sz: vec2<u32>, tan_fov: f32, aspect: f32, fwd: vec3<f32>, right: vec3<f32>, up: vec3<f32>) -> vec3<f32> {
+    let ndc = vec2<f32>((f32(tc.x) + jx) / f32(sz.x) * 2.0 - 1.0, 1.0 - (f32(tc.y) + jy) / f32(sz.y) * 2.0);
+    return normalize(fwd + right * (ndc.x * tan_fov * aspect) + up * (ndc.y * tan_fov));
+}
+
+fn ireuse_unpack_n2(packed: f32) -> vec4<f32> {
+    if (packed < 0.0) {
+        return vec4<f32>(dir_unpack(-packed - 1.0), 1.0);
+    }
+    return vec4<f32>(dir_unpack(packed), 0.0);
+}
+
+fn ireuse_target_ph(x1: vec3<f32>, n1: vec3<f32>, ng1: vec3<f32>, fdiff_lum: f32, x2: vec3<f32>, n2: vec3<f32>, l2_lum: f32) -> f32 {
+    if (!(fdiff_lum > 0.0) || !(l2_lum > 0.0)) { return 0.0; }
+    let d = x2 - x1;
+    let d2 = dot(d, d);
+    if (!(d2 > 1e-8)) { return 0.0; }
+    let w = d * inverseSqrt(d2);
+    let cos1 = dot(n1, w);
+    if (cos1 <= 1e-4 || dot(ng1, w) <= 1e-4 || dot(n2, -w) <= 1e-4) { return 0.0; }
+    return (fdiff_lum * (1.0 / PI)) * l2_lum * cos1;
+}
+
+fn ireuse_shift_jacobian(x1_src: vec3<f32>, x1_dst: vec3<f32>, x2: vec3<f32>, n2: vec3<f32>, min_sep_scale: f32) -> f32 {
+    let sep2 = dot(x1_dst - x1_src, x1_dst - x1_src);
+    let d_src = x2 - x1_src;
+    let d_dst = x2 - x1_dst;
+    let r2_src = dot(d_src, d_src);
+    let r2_dst = dot(d_dst, d_dst);
+    let min_r2 = max(1e-8, min_sep_scale * min_sep_scale * sep2);
+    if (min(r2_src, r2_dst) < min_r2) { return 0.0; }
+    let cos2_src = dot(n2, -d_src * inverseSqrt(r2_src));
+    let cos2_dst = dot(n2, -d_dst * inverseSqrt(r2_dst));
+    if (cos2_src <= 1e-4 || cos2_dst <= 1e-4) { return 0.0; }
+    let j = (cos2_dst * r2_src) / max(cos2_src * r2_dst, 1e-12);
+    if (j < (1.0 / IREUSE_J_MAX) || j > IREUSE_J_MAX) { return 0.0; }
+    return j;
+}
+
+// Pass 1 of first-bounce diffuse indirect reservoir resampling (ray-query free): reprojects each eligible primary
+// pixel into the previous frame's indirect reservoir bank (`0` or `1`), merges via solid-angle Jacobian pairwise MIS,
+// and updates the current-frame intermediate candidate slot (`ireuse_cand_slot`) for `indirect_spatial`.
+@compute @workgroup_size(8, 8, 1)
+fn indirect_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = P.size.x;
+    let h = P.size.y;
+    if (gid.x >= w || gid.y >= h || !ireuse_on()) { return; }
+    let pix = gid.y * w + gid.x;
+    let curr_bank = (P.ltile2.w >> 1u) & 1u;
+    let cs = ireuse_cand_slot(pix);
+    let cv2 = res_load(cs + 2u);
+    if (!(cv2.x > 0.0)) {
+        res_store(ireuse_hist_slot(curr_bank, pix) + 2u, vec4<f32>(0.0));
+        return;
+    }
+    rng_start(gid.xy, P.size.z, P.size.w, 0u);
+    cur_depth = 0u;
+    let rd = rng_dim(D_BSDF);
+    let dist1 = cv2.x;
+    let n1 = dir_unpack(cv2.y);
+    let fdiff_lum = cv2.z;
+    let cv3 = res_load(cs + 3u);
+    let ng1 = dir_unpack(cv3.w);
+    let cam_d = ireuse_cam_dir(vec2<i32>(gid.xy), P.jitter.x, P.jitter.y, vec2<u32>(w, h), P.cam_pos.w, P.cam_fwd.w, P.cam_fwd.xyz, P.cam_right.xyz, P.cam_up.xyz);
+    let x1 = P.cam_pos.xyz + cam_d * dist1;
+
+    let cv0 = res_load(cs);
+    let cv1 = res_load(cs + 1u);
+    var pick_x2 = cv0.xyz;
+    let un2 = ireuse_unpack_n2(cv0.w);
+    var pick_n2 = un2.xyz;
+    var pick_own = un2.w > 0.5;
+    var pick_l2 = cv1.rgb;
+    var w_cur = max(cv1.w, 0.0);
+    var ph_cur = 0.0;
+    if (w_cur > 0.0) {
+        ph_cur = ireuse_target_ph(x1, n1, ng1, fdiff_lum, pick_x2, pick_n2, luminance(pick_l2));
+        if (!(ph_cur > 0.0)) {
+            w_cur = 0.0;
+            pick_own = false;
+        }
+    }
+    var c_mid = 1.0;
+    let cap = P.ltile2.w >> 7u;
+    if ((P.ltile2.w & 64u) != 0u && P.ltile2.x > 0u && P.ltile2.y > 0u) {
+        var mv = vec3<f32>(0.0);
+        if (motion_len() >= w * h) {
+            let m = motion_load(pix);
+            if (m.w > 0.5) { mv = m.xyz; }
+        }
+        let p_prev = x1 + mv;
+        let d_cam = p_prev - P.lt_cam[0].xyz;
+        let z_cam = dot(d_cam, P.lt_cam[1].xyz);
+        if (z_cam > 1e-4) {
+            let ndc = vec2<f32>(
+                dot(d_cam, P.lt_cam[2].xyz) / (z_cam * P.lt_cam[0].w * P.lt_cam[1].w),
+                dot(d_cam, P.lt_cam[3].xyz) / (z_cam * P.lt_cam[0].w)
+            );
+            let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            if (all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0))) {
+                let fcoord = uv * vec2<f32>(P.ltile2.xy) - 0.5;
+                let base_c = vec2<i32>(floor(fcoord));
+                let frac_c = fcoord - vec2<f32>(base_c);
+                let sx = select(0, 1, frac_c.x >= 0.5);
+                let sy = select(0, 1, frac_c.y >= 0.5);
+                let ref_dist = distance(p_prev, P.lt_cam[0].xyz);
+                let prev_bank = 1u - curr_bank;
+                let anim_surf = accum[pix].albedo.w > 1.5;
+                let live_lit = (P.ltile2.w & 8u) != 0u || anim_surf;
+                let t_cap = select(8.0, 3.0, live_lit);
+                for (var q = 0u; q < 4u; q++) {
+                    let ox = select(1 - sx, sx, (q & 1u) == 0u);
+                    let oy = select(1 - sy, sy, (q & 2u) == 0u);
+                    let tc = base_c + vec2<i32>(ox, oy);
+                    if (tc.x < 0 || tc.y < 0 || u32(tc.x) >= P.ltile2.x || u32(tc.y) >= P.ltile2.y) { continue; }
+                    let p_pix = u32(tc.y) * P.ltile2.x + u32(tc.x);
+                    if (p_pix >= cap) { continue; }
+                    let p_slot = ireuse_hist_slot(prev_bank, p_pix);
+                    let pv2 = res_load(p_slot + 2u);
+                    if (!(pv2.x > 0.0)) { continue; }
+                    let pn = dir_unpack(pv2.y);
+                    if (dot(pn, n1) < 0.92) { continue; }
+                    if (abs(pv2.z - fdiff_lum) > 0.25 * max(pv2.z, fdiff_lum) + 0.05) { continue; }
+                    let pdir = ireuse_cam_dir(tc, 0.5, 0.5, P.ltile2.xy, P.lt_cam[0].w, P.lt_cam[1].w, P.lt_cam[1].xyz, P.lt_cam[2].xyz, P.lt_cam[3].xyz);
+                    let pp = P.lt_cam[0].xyz + pdir * pv2.x;
+                    if (abs(dot(n1, pp - p_prev)) > 0.04 * ref_dist + 0.02 || abs(pv2.x - ref_dist) > 0.08 * ref_dist + 0.04) { continue; }
+                    let cp = min(max(pv2.w, 0.0), t_cap);
+                    if (!(cp > 0.0)) { break; }
+                    let pv0 = res_load(p_slot);
+                    let pv1 = res_load(p_slot + 1u);
+                    var rw = 0.0;
+                    var r_x2 = pick_x2;
+                    var r_n2 = pick_n2;
+                    var r_l2 = pick_l2;
+                    var r_ph = 0.0;
+                    var r_own = false;
+                    if (ph_cur > 0.0 && w_cur > 0.0) {
+                        var ph_c_p = 0.0;
+                        let j_c_to_p = ireuse_shift_jacobian(x1, pp, pick_x2, pick_n2, 1.5);
+                        if (j_c_to_p > 0.0) {
+                            ph_c_p = ireuse_target_ph(pp, pn, pn, pv2.z, pick_x2, pick_n2, luminance(pick_l2)) * j_c_to_p;
+                        }
+                        let m0 = ph_cur / (cp * ph_c_p + ph_cur);
+                        let w0 = m0 * ph_cur * w_cur;
+                        rw += w0;
+                        r_ph = ph_cur;
+                        r_own = pick_own;
+                    }
+                    if (pv1.w > 0.0) {
+                        let px2 = pv0.xyz;
+                        let pn2 = dir_unpack(pv0.w);
+                        let pl2 = pv1.rgb;
+                        let pl2_lum = luminance(pl2);
+                        let j_p_to_c = ireuse_shift_jacobian(pp, x1, px2, pn2, 1.5);
+                        if (j_p_to_c > 0.0) {
+                            let ph_c = ireuse_target_ph(x1, n1, ng1, fdiff_lum, px2, pn2, pl2_lum);
+                            let ph_p = ireuse_target_ph(pp, pn, pn, pv2.z, px2, pn2, pl2_lum);
+                            if (ph_c > 0.0 && ph_p > 0.0) {
+                                let mp = (cp * ph_p) / (cp * ph_p + ph_c * j_p_to_c);
+                                let wp = mp * ph_c * (pv1.w * j_p_to_c);
+                                rw += wp;
+                                if (rng1(rng_sub(rd, 0x4401u)) * rw < wp) {
+                                    r_x2 = px2;
+                                    r_n2 = pn2;
+                                    r_l2 = pl2;
+                                    r_ph = ph_c;
+                                    r_own = dot(pp - x1, pp - x1) < 1e-4 && !live_lit;
+                                }
+                            }
+                        }
+                    }
+                    pick_x2 = r_x2;
+                    pick_n2 = r_n2;
+                    pick_l2 = r_l2;
+                    ph_cur = r_ph;
+                    pick_own = r_own;
+                    w_cur = select(0.0, rw / r_ph, r_ph > 0.0);
+                    c_mid += cp;
+                    break;
+                }
+            }
+        }
+    }
+    let packed_n2 = select(dir_pack(pick_n2), -(dir_pack(pick_n2) + 1.0), pick_own && w_cur > 0.0);
+    res_store(cs, vec4<f32>(pick_x2, packed_n2));
+    res_store(cs + 1u, vec4<f32>(pick_l2, w_cur));
+    res_store(cs + 2u, vec4<f32>(dist1, cv2.y, fdiff_lum, min(c_mid, IREUSE_M_MAX)));
+}
+
+fn ireuse_vis(x1: vec3<f32>, ng1: vec3<f32>, x2: vec3<f32>, n2: vec3<f32>) -> bool {
+    if (rays_off) { return true; }
+    let o1 = offset_origin(x1, ng1);
+    let p2 = offset_origin(x2, n2);
+    let seg = p2 - o1;
+    let seg_len = length(seg);
+    if (!(seg_len > 1e-4)) { return true; }
+    let mode = select(TRACE_ANY, TRACE_ANY_OPAQUE, approx(A_CUTOUT_EMITTERS));
+    return trace(o1, seg / seg_len, seg_len * 0.998, mode).tri == 0xffffffffu;
+}
+
+// Pass 2 of first-bounce diffuse indirect reservoir resampling: resolves one coplanar current-frame spatial neighbour via
+// bilateral visibility-verified solid-angle Jacobian pairwise MIS, writes the next frame's reservoir bank (`0` or `1`),
+// and adds the diffuse indirect contribution into `accum[pix].color`.
+@compute @workgroup_size(8, 8, 1)
+fn indirect_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = P.size.x;
+    let h = P.size.y;
+    if (gid.x >= w || gid.y >= h || !ireuse_on()) { return; }
+    let pix = gid.y * w + gid.x;
+    let curr_bank = (P.ltile2.w >> 1u) & 1u;
+    let cs = ireuse_cand_slot(pix);
+    let sv2 = res_load(cs + 2u);
+    if (!(sv2.x > 0.0)) { return; }
+    rng_start(gid.xy, P.size.z, P.size.w, 0u);
+    cur_depth = 0u;
+    rays_off = LIVE && P.jitter.z > 0.5;
+    let rd = rng_dim(D_BSDF);
+
+    let dist1 = sv2.x;
+    let n1 = dir_unpack(sv2.y);
+    let fdiff_lum = sv2.z;
+    let c0 = max(sv2.w, 0.0);
+    let sv3 = res_load(cs + 3u);
+    let f_diff = sv3.rgb;
+    let ng1 = dir_unpack(sv3.w);
+    let cam_d = ireuse_cam_dir(vec2<i32>(gid.xy), P.jitter.x, P.jitter.y, vec2<u32>(w, h), P.cam_pos.w, P.cam_fwd.w, P.cam_fwd.xyz, P.cam_right.xyz, P.cam_up.xyz);
+    let x1 = P.cam_pos.xyz + cam_d * dist1;
+
+    let sv0 = res_load(cs);
+    let sv1 = res_load(cs + 1u);
+    var pick_x2 = sv0.xyz;
+    let un2 = ireuse_unpack_n2(sv0.w);
+    var pick_n2 = un2.xyz;
+    let pick_verified = un2.w > 0.5;
+    var pick_l2 = sv1.rgb;
+    var w_ind = max(sv1.w, 0.0);
+    var ph0 = 0.0;
+    if (w_ind > 0.0) {
+        ph0 = ireuse_target_ph(x1, n1, ng1, fdiff_lum, pick_x2, pick_n2, luminance(pick_l2));
+        if (!(ph0 > 0.0) || (!pick_verified && !ireuse_vis(x1, ng1, pick_x2, pick_n2))) {
+            w_ind = 0.0;
+            ph0 = 0.0;
+        }
+    }
+
+    let anim_surf = accum[pix].albedo.w > 1.5;
+    let live_lit = (P.ltile2.w & 8u) != 0u || anim_surf;
+    let nb_cap = select(3.0, 2.0, live_lit);
+    let radius = clamp(0.015 * f32(min(w, h)), 2.0, 6.0);
+    let rot = rng1(rng_sub(rd, 0x4410u)) * (2.0 * PI);
+    var nb_found = false;
+    var nb_p = vec3<f32>(0.0);
+    var nb_n = vec3<f32>(0.0);
+    var nb_ng = vec3<f32>(0.0);
+    var nb_flum = 0.0;
+    var nb_c = 0.0;
+    var nb_v0 = vec4<f32>(0.0);
+    var nb_v1 = vec4<f32>(0.0);
+    for (var j = 0u; j < 2u; j++) {
+        let rk = radius * (0.45 + 0.55 * rng1(rng_sub(rd, 0x4411u + j)));
+        let ak = rot + f32(j) * 2.3999632;
+        let off = vec2<i32>(round(vec2<f32>(cos(ak), sin(ak)) * rk));
+        let tc = vec2<i32>(gid.xy) + off;
+        if (all(off == vec2<i32>(0)) || tc.x < 0 || tc.y < 0 || u32(tc.x) >= w || u32(tc.y) >= h) { continue; }
+        let nb_pix = u32(tc.y) * w + u32(tc.x);
+        let nb_cs = ireuse_cand_slot(nb_pix);
+        let nv2 = res_load(nb_cs + 2u);
+        if (!(nv2.x > 0.0)) { continue; }
+        let nn = dir_unpack(nv2.y);
+        if (dot(nn, n1) < 0.90) { continue; }
+        let ndir = ireuse_cam_dir(tc, P.jitter.x, P.jitter.y, vec2<u32>(w, h), P.cam_pos.w, P.cam_fwd.w, P.cam_fwd.xyz, P.cam_right.xyz, P.cam_up.xyz);
+        let np = P.cam_pos.xyz + ndir * nv2.x;
+        if (abs(dot(n1, np - x1)) > 0.05 * dist1 + 0.02 || abs(nv2.x - dist1) > 0.10 * dist1 + 0.03) { continue; }
+        let nc = min(max(nv2.w, 0.0), nb_cap);
+        if (!(nc > 0.0)) { continue; }
+        nb_found = true;
+        nb_p = np;
+        nb_n = nn;
+        nb_ng = dir_unpack(res_load(nb_cs + 3u).w);
+        nb_flum = nv2.z;
+        nb_c = nc;
+        nb_v0 = res_load(nb_cs);
+        nb_v1 = res_load(nb_cs + 1u);
+        break;
+    }
+
+    var c_sum = c0;
+    var picked_nb = false;
+    if (c0 > 0.0 && nb_found) {
+        c_sum += nb_c;
+        var rw = 0.0;
+        var r_x2 = pick_x2;
+        var r_n2 = pick_n2;
+        var r_l2 = pick_l2;
+        var r_ph = 0.0;
+        let sep2 = dot(nb_p - x1, nb_p - x1);
+        if (ph0 > 0.0 && w_ind > 0.0) {
+            var ph0_j = 0.0;
+            let j_0_to_j = ireuse_shift_jacobian(x1, nb_p, pick_x2, pick_n2, 2.0);
+            if (j_0_to_j > 0.0) {
+                let ph_raw_j = ireuse_target_ph(nb_p, nb_n, nb_ng, nb_flum, pick_x2, pick_n2, luminance(pick_l2));
+                let near_occ = dot(pick_x2 - x1, pick_x2 - x1) < 64.0 * sep2;
+                if (ph_raw_j > 0.0 && (!near_occ || ireuse_vis(nb_p, nb_ng, pick_x2, pick_n2))) {
+                    ph0_j = ph_raw_j * j_0_to_j;
+                }
+            }
+            let m0 = (c0 * ph0) / (nb_c * ph0_j + c0 * ph0);
+            let w0 = m0 * ph0 * w_ind;
+            rw += w0;
+            r_ph = ph0;
+        }
+        if (nb_v1.w > 0.0) {
+            let j_x2 = nb_v0.xyz;
+            let j_n2 = ireuse_unpack_n2(nb_v0.w).xyz;
+            let j_l2 = nb_v1.rgb;
+            let j_l2_lum = luminance(j_l2);
+            let j_nb_to_0 = ireuse_shift_jacobian(nb_p, x1, j_x2, j_n2, 2.0);
+            if (j_nb_to_0 > 0.0) {
+                let ph_0 = ireuse_target_ph(x1, n1, ng1, fdiff_lum, j_x2, j_n2, j_l2_lum);
+                let ph_j = ireuse_target_ph(nb_p, nb_n, nb_ng, nb_flum, j_x2, j_n2, j_l2_lum);
+                if (ph_0 > 0.0 && ph_j > 0.0) {
+                    let mj = (nb_c * ph_j) / (nb_c * ph_j + c0 * ph_0 * j_nb_to_0);
+                    let wj = mj * ph_0 * (nb_v1.w * j_nb_to_0);
+                    rw += wj;
+                    if (rng1(rng_sub(rd, 0x4420u)) * rw < wj) {
+                        r_x2 = j_x2;
+                        r_n2 = j_n2;
+                        r_l2 = j_l2;
+                        r_ph = ph_0;
+                        picked_nb = true;
+                    }
+                }
+            }
+        }
+        pick_x2 = r_x2;
+        pick_n2 = r_n2;
+        pick_l2 = r_l2;
+        ph0 = r_ph;
+        w_ind = select(0.0, rw / r_ph, r_ph > 0.0);
+    }
+
+    let c_out = min(c_sum, IREUSE_M_MAX);
+    if (picked_nb && w_ind > 0.0 && ph0 > 0.0 && !ireuse_vis(x1, ng1, pick_x2, pick_n2)) {
+        w_ind = 0.0;
+    }
+    if (!(ph0 > 0.0) || non_finite(vec3<f32>(w_ind))) {
+        w_ind = 0.0;
+    }
+
+    let out_slot = ireuse_hist_slot(curr_bank, pix);
+    res_store(out_slot, vec4<f32>(pick_x2, dir_pack(pick_n2)));
+    res_store(out_slot + 1u, vec4<f32>(pick_l2, w_ind));
+    res_store(out_slot + 2u, vec4<f32>(dist1, sv2.y, fdiff_lum, c_out));
+
+    if (w_ind > 0.0) {
+        let d_fin = pick_x2 - x1;
+        let d2_fin = dot(d_fin, d_fin);
+        if (d2_fin > 1e-8) {
+            let cos1 = max(dot(n1, d_fin * inverseSqrt(d2_fin)), 0.0);
+            var ind_rgb = (f_diff * (1.0 / PI)) * pick_l2 * (cos1 * w_ind);
+            let lum = luminance(ind_rgb);
+            if (lum > P.misc.x) { ind_rgb *= P.misc.x / lum; }
+            if (!non_finite(ind_rgb) && any(ind_rgb > vec3<f32>(0.0))) {
+                let diff_cur = accum[pix].color;
+                accum[pix].color = vec4<f32>(diff_cur.rgb + ind_rgb, diff_cur.w);
+            }
+        }
+    }
 }
 }
 
@@ -5542,6 +5984,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var chain_flags = 0u;
     var way = 0.0;
     var last = P.counts.z;
+    let ir_active = ireuse_on();
+    var ir_eligible = false;
+    var ir_deferred = false;
+    var ir_has_hit = false;
+    var ir_dist1 = 0.0;
+    var ir_n1 = vec3<f32>(0.0);
+    var ir_ng1 = vec3<f32>(0.0);
+    var ir_fdiff = vec3<f32>(0.0);
+    var ir_fdiff_lum = 0.0;
+    var ir_pdf0 = 0.0;
+    var ir_thr_after0 = vec3<f32>(0.0);
+    var ir_tr_seg1 = vec3<f32>(1.0);
+    var ir_x2 = vec3<f32>(0.0);
+    var ir_n2 = vec3<f32>(0.0);
+    var ir_l2 = vec3<f32>(0.0);
+    var ir_withheld = vec3<f32>(0.0);
     for (var depth = 0u; depth <= last; depth++) {
         cur_depth = depth;
         var hit = Hit(INF, 0xffffffffu, 0.0, 0.0, NO_INST, 0u);
@@ -5749,9 +6207,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // Here only what a warm voxel holds; a pixel with more to trace is left for `finish`.
                 let e = cache_get(s, hit_light);
                 let later = hit_light || e.w < CACHE_WARM;
+                let use_ir = ir_eligible && depth == 1u && ir_pdf0 > 0.0;
+                let tr_seg1 = select(vec3<f32>(1.0), thr / max(ir_thr_after0, vec3<f32>(1e-12)), ir_thr_after0 > vec3<f32>(1e-12));
                 if (later || train) {
                     let at = atomicAdd(&deferred.n, 1u) * DEFERRED_VECS;
                     if (at + DEFERRED_VECS <= arrayLength(&deferred.recs)) {
+                        if (use_ir && later) {
+                            ir_deferred = true;
+                            ir_tr_seg1 = tr_seg1;
+                        }
                         let fl = (min(depth, 255u) << 8u) | (hit.part << 16u) | select(0u, DF_TRAIN, train) | select(0u, DF_OUT, later) | select(0u, DF_HIT_LIGHT, hit_light) | select(0u, DF_STRAIGHT, straight)
                             | select(0u, DF_MIRROR, mirror_path) | select(0u, DF_RESOLVE, resolve_on() && !through0 && !glass0) | select(0u, DF_REFL_RAY, refl_pdf > 0.0)
                             | select(0u, DF_JRESOLVE, jspec_on() && !through0 && !glass0 && !coat0 && rough0 < 0.55);
@@ -5766,10 +6230,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     }
                 }
                 if (!later) {
-                    var c = thr * cache_reflectance(lobes(s, max(dot(s.n, -d), 1e-4))) * e.rgb;
+                    let l2_base = cache_reflectance(lobes(s, max(dot(s.n, -d), 1e-4))) * e.rgb;
+                    var c = thr * l2_base;
+                    var c_scale = 1.0;
                     let lum = luminance(c);
-                    if (lum > clamp_v && !straight) { c *= clamp_v / lum; }
+                    if (lum > clamp_v && !straight) { c_scale = clamp_v / lum; c *= c_scale; }
                     radiance += c;
+                    if (use_ir) {
+                        let l2_cand = tr_seg1 * l2_base * c_scale;
+                        if (!non_finite(l2_cand) && any(l2_cand > vec3<f32>(0.0))) {
+                            ir_has_hit = true;
+                            ir_x2 = s.p;
+                            ir_n2 = s.ng;
+                            ir_l2 = l2_cand;
+                        }
+                        ir_withheld = c * (vec3<f32>(1.0) - k_spec);
+                    }
                 }
             }
             break;
@@ -5832,6 +6308,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 refl_pdf = pdf_spec(s, lb, v, l);
                 refl_w = wgt;
             }
+            if (ir_active && !rays_off && chain == 0u && P.cam_right.w <= 0.0 && !s.card && !glass0 && hit.t > 1e-4) {
+                var kd0 = lb.diffuse * lb.kd;
+                if (has(F_COAT) && lb.coat > 0.0) { kd0 *= 1.0 - lb.e_coat; }
+                let fd0 = thr * kd0;
+                let fdl0 = luminance(fd0);
+                if (fdl0 > 1e-4 && !non_finite(fd0)) {
+                    ir_eligible = true;
+                    ir_dist1 = hit.t;
+                    ir_n1 = s.n;
+                    ir_ng1 = s.ng;
+                    ir_fdiff = fd0;
+                    ir_fdiff_lum = fdl0;
+                    if (!through && pdf > 0.0 && any(wgt > vec3<f32>(0.0)) && dot(s.n, l) > 1e-4 && dot(s.ng, l) > 1e-4) {
+                        ir_pdf0 = pdf;
+                    }
+                }
+            }
         }
         if ((!through && pdf <= 0.0) || all(wgt <= vec3<f32>(0.0))) { break; }
         thr *= wgt;
@@ -5857,9 +6350,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         delta_path = delta_path && s.roughness < DELTA_ROUGHNESS && (sampled_spec || sampled_trans);
         if (depth >= P.counts.w) {
             let q = min(max(thr.x, max(thr.y, thr.z)), 0.95);
-            if (rng1(rng_dim(D_RR)) > q) { break; }
+            if (rng1(rng_dim(D_RR)) > q) {
+                if (depth == 0u) { ir_pdf0 = 0.0; }
+                break;
+            }
             thr /= q;
+            if (depth == 0u) { ir_pdf0 *= q; }
         }
+        if (depth == 0u && ir_pdf0 > 0.0) { ir_thr_after0 = thr; }
         o = offset_origin(s.p, select(s.ng, -s.ng, dot(l, s.ng) < 0.0));
         d = l;
     }
@@ -5897,8 +6395,29 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         if (non_finite(spec)) { spec = vec3<f32>(0.0); }
         if (non_finite(dropped)) { dropped = vec3<f32>(0.0); }
+        if (non_finite(ir_withheld)) { ir_withheld = vec3<f32>(0.0); }
         spec = clamp(spec, vec3<f32>(0.0), max(radiance - e0, vec3<f32>(0.0)));
-        let diff = max(radiance - e0 - spec - dropped, vec3<f32>(0.0));
+        let diff = max(radiance - e0 - spec - dropped - ir_withheld, vec3<f32>(0.0));
+        if (ir_active) {
+            let cs_at = ireuse_cand_slot(pix);
+            if (ir_eligible) {
+                res_store(cs_at + 2u, vec4<f32>(ir_dist1, dir_pack(ir_n1), ir_fdiff_lum, 1.0));
+                res_store(cs_at + 3u, vec4<f32>(ir_fdiff, dir_pack(ir_ng1)));
+                if (ir_deferred) {
+                    res_store(cs_at, vec4<f32>(0.0));
+                    res_store(cs_at + 1u, vec4<f32>(ir_tr_seg1, -1.0 / max(ir_pdf0, 1e-20)));
+                } else if (ir_has_hit) {
+                    res_store(cs_at, vec4<f32>(ir_x2, -(dir_pack(ir_n2) + 1.0)));
+                    res_store(cs_at + 1u, vec4<f32>(ir_l2, 1.0 / max(ir_pdf0, 1e-20)));
+                } else {
+                    res_store(cs_at, vec4<f32>(0.0));
+                    res_store(cs_at + 1u, vec4<f32>(0.0));
+                }
+            } else {
+                res_store(cs_at + 2u, vec4<f32>(0.0));
+                res_store(ireuse_hist_slot((P.ltile2.w >> 1u) & 1u, pix) + 2u, vec4<f32>(0.0));
+            }
+        }
         if (P.motion.y > 0.5 && P.misc.w < 0.5 && resolve_bound()) {
             // The reconstruction consumes the noisy path itself. Its material guides reuse the idle ray slots.
             refl_store(pix * 2u, vec4<f32>(guide_diffuse, guide_glass.x));

@@ -5669,7 +5669,11 @@ fn tiered_pipeline_routes_native_and_web_automatically() {
     let (mn, mw, diff) = (region_mean(&pn, [0, 0, 96, 54]), region_mean(&pw, [0, 0, 96, 54]), apart(&pn, &pw));
     eprintln!("TIERS: native mean={mn:.2}, web-compat mean={mw:.2}, apart={diff:.3}");
     assert!(native.g.kernel_passes_made().contains(&"direct_temporal"), "Native tier compiles direct_temporal");
+    assert!(native.g.kernel_passes_made().contains(&"indirect_temporal"), "Native tier compiles indirect_temporal");
+    assert!(native.g.kernel_passes_made().contains(&"indirect_spatial"), "Native tier compiles indirect_spatial");
     assert!(!compat.g.kernel_passes_made().contains(&"direct_temporal"), "WebCompat tier omits direct_temporal");
+    assert!(!compat.g.kernel_passes_made().contains(&"indirect_temporal"), "WebCompat tier omits indirect_temporal");
+    assert!(!compat.g.kernel_passes_made().contains(&"indirect_spatial"), "WebCompat tier omits indirect_spatial");
     assert!(mn > 15.0 && mw > 15.0, "both tiers render a lit image ({mn:.2} vs {mw:.2})");
     assert!(diff < 2.0, "tiers agree on the rendered image ({diff:.3} steps)");
 }
@@ -6294,4 +6298,198 @@ fn multi_interface_glass_chain_and_deflection_fallback() {
     lb.render(1, |_, _| {});
     let (hits_pr, _, _) = read_state(&lb);
     assert_eq!(hits_pr[centre][7] as u32 >> 16, 0, "strong refractive deflection (`cos < 0.90`) rolls back to chain == 0");
+}
+
+/// First-bounce diffuse indirect reservoir resampling (`indirect_temporal` -> `indirect_spatial` on `PipelineTier::Native`):
+/// 1. Significantly reduces 1-spp raw frame-to-frame diffuse indirect flicker on a glossy-coated receiver wall lit solely
+///    by bounced light off a side reflector (where ~30% of primary rays roll the specular lobe), while conserving mean
+///    indirect radiance;
+/// 2. Respects a thin occluder partition wall (`x1 -> x2` visibility ray) without leaking bounced light into the shadowed
+///    side;
+/// 3. Immediately flushes previous-frame indirect radiance on an in-place light power edit (`lit_changed`).
+#[test]
+fn first_bounce_diffuse_indirect_reservoirs_cut_noise_and_respect_occlusion() {
+    let presets = crate::default_presets_dir();
+    let open_gpu = || gpu::Gpu::new_with(gpu::GpuOptions::default());
+    let g_probe = match open_gpu() {
+        Ok(g) if g.is_native_tier() => g,
+        other => return eprintln!("skipped: {}", other.map_or_else(|e| e.to_string(), |_| "not on Native tier".into())),
+    };
+    drop(g_probe);
+
+    let box_geom = |hx: f32, hy: f32, hz: f32| -> Geometry {
+        let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+            ([0.0, 0.0, 1.0], [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]]),
+            ([0.0, 0.0, -1.0], [[hx, -hy, -hz], [-hx, -hy, -hz], [-hx, hy, -hz], [hx, hy, -hz]]),
+            ([1.0, 0.0, 0.0], [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]]),
+            ([-1.0, 0.0, 0.0], [[-hx, -hy, -hz], [-hx, -hy, hz], [-hx, hy, hz], [-hx, hy, -hz]]),
+            ([0.0, 1.0, 0.0], [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]]),
+            ([0.0, -1.0, 0.0], [[-hx, -hy, -hz], [hx, -hy, -hz], [hx, -hy, hz], [-hx, -hy, hz]]),
+        ];
+        let mut positions = Vec::with_capacity(72);
+        let mut normals = Vec::with_capacity(72);
+        let mut uvs = Vec::with_capacity(48);
+        let mut indices = Vec::with_capacity(36);
+        for (fi, (n, vs)) in faces.iter().enumerate() {
+            let base = (fi * 4) as u32;
+            for (vi, v) in vs.iter().enumerate() {
+                positions.extend_from_slice(v);
+                normals.extend_from_slice(n);
+                uvs.extend_from_slice(&[if vi == 1 || vi == 2 { 1.0 } else { 0.0 }, if vi >= 2 { 1.0 } else { 0.0 }]);
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        Geometry { positions, normals, uvs, indices, groups: vec![], colors: vec![] }
+    };
+
+    let build_world = || {
+        let mut w = world();
+        // Pitch-black sky & hide default lights + foreground cube so only bounced lamp light reaches the z = 0 receiver wall.
+        w.set_environment(crate::desc::Environment { sky: sky(serde_json::json!({ "type": "color", "color": [0.0, 0.0, 0.0], "intensity": 0, "skyLightIntensity": 0 })), ..w.environment.clone() });
+        w.set_visible(11, false).unwrap();
+        w.set_visible(12, false).unwrap();
+        w.set_visible(20, false).unwrap();
+        // Glossy-coated white receiver wall at z = 0 (`roughness = 0.24`, so primary BSDF samples split between specular & diffuse).
+        w.set_material(1, serde_json::from_value(serde_json::json!({
+            "name": "receiver", "color": [0.88, 0.88, 0.88], "opacity": 1.0, "metalness": 0.0, "roughness": 0.24,
+            "emissive": [0.0, 0.0, 0.0], "emissiveIntensity": 0.0, "doubleSided": true
+        })).unwrap());
+        // Bright warm bounce reflector wall on the left (`x = -1.65`, `z = 0..2.8`).
+        w.set_geometry(90, box_geom(0.05, 2.2, 1.5)).unwrap();
+        w.set_material(90, serde_json::from_value(serde_json::json!({
+            "name": "bounce_wall", "color": [0.95, 0.72, 0.45], "opacity": 1.0, "metalness": 0.0, "roughness": 0.85,
+            "emissive": [0.0, 0.0, 0.0], "emissiveIntensity": 0.0, "doubleSided": true
+        })).unwrap());
+        w.set_object(90, "bounce_wall".into(), None, Kind::Mesh { geometry: 90, material: 90, own_blas: false, materials: vec![] }, true, false).unwrap();
+        w.set_transform(90, Vec3::new(-1.65, 0.0, 1.4), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+
+        // Opaque dark baffle (`x = -0.95`, `z = 0.75..2.35`) shielding the `z = 0` receiver wall (`x > -0.7`) from direct lamp rays,
+        // while leaving the left bounce wall (`x = -1.65`) directly exposed to the lamp at `(-1.25, 0.0, 1.55)`!
+        w.set_geometry(91, box_geom(0.04, 2.2, 0.85)).unwrap();
+        w.set_material(91, serde_json::from_value(serde_json::json!({
+            "name": "baffle", "color": [0.02, 0.02, 0.02], "opacity": 1.0, "metalness": 0.0, "roughness": 1.0,
+            "emissive": [0.0, 0.0, 0.0], "emissiveIntensity": 0.0, "doubleSided": true
+        })).unwrap());
+        w.set_object(91, "baffle".into(), None, Kind::Mesh { geometry: 91, material: 91, own_blas: false, materials: vec![] }, true, false).unwrap();
+        w.set_transform(91, Vec3::new(-0.95, 0.0, 1.55), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+
+        // Thin vertical occluder partition (`x = 0.45`, `z = -0.05..1.95`) blocking bounced light from reaching `x > 0.55` on `z = 0`!
+        w.set_geometry(92, box_geom(0.03, 2.2, 1.05)).unwrap();
+        w.set_object(92, "partition".into(), None, Kind::Mesh { geometry: 92, material: 91, own_blas: false, materials: vec![] }, true, false).unwrap();
+        w.set_transform(92, Vec3::new(0.45, 0.0, 0.95), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+
+        // Strong point light trapped between `bounce_wall` (`x = -1.65`) and `baffle` (`x = -0.95`) at `z = 1.55`:
+        // illuminates `bounce_wall` directly, which reflects 1st-bounce light through the `z = 0..0.70` gap onto `z = 0` (`x < 0.40`).
+        let lamp = serde_json::from_value(serde_json::json!({
+            "type": "point", "color": [1.0, 0.95, 0.88], "castShadow": true, "intensity": 160.0, "radius": 0.02, "range": 0.0
+        })).unwrap();
+        w.set_object(93, "hidden_lamp".into(), None, Kind::Light(lamp), true, false).unwrap();
+        w.set_transform(93, Vec3::new(-1.25, 0.0, 1.55), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        w
+    };
+
+    // Indirectly lit receiver ROI (`x in [-0.45 .. 0.30]` on `96x54` image -> pixels `[36..56, 16..38]`)
+    // and occluded ROI immediately behind the thin partition (`x in [0.55 .. 1.05]` -> pixels `[64..78, 16..38]`).
+    let lit_roi = [36, 16, 56, 38];
+    let occ_roi = [64, 16, 78, 38];
+
+    // Measure linear 1-spp diffuse radiance directly from `accum` (`px.color.rgb`, free of nonlinear tonemap Jensen shift).
+    let pixels = (96 * 54) as u64;
+    let read_diff = |c: &LiveCore| -> Vec<[f32; 3]> {
+        read_back::<[f32; 20]>(c, &c.targets.accum, 0, pixels * gpu::SAMPLE_BYTES)
+            .into_iter()
+            .map(|s| [s[0], s[1], s[2]])
+            .collect()
+    };
+    let roi_mean = |buf: &[[f32; 3]], r: [u32; 4]| -> f64 {
+        let mut sum = 0.0;
+        let mut n = 0.0;
+        for y in r[1]..r[3] {
+            for x in r[0]..r[2] {
+                let p = buf[(y * 96 + x) as usize];
+                sum += (p[0] as f64 + p[1] as f64 + p[2] as f64) / 3.0;
+                n += 1.0;
+            }
+        }
+        sum / n
+    };
+
+    let measure_raw = |ireuse: bool| -> (f64, f64, f64) {
+        let w = build_world();
+        let mut live = LiveCore::new(open_gpu().unwrap(), &w, Path::new("."), &presets, 96, 54).unwrap();
+        live.indirect_reuse = ireuse;
+        live.fixed_dt = Some(1.0 / 60.0);
+        live.set_reconstruction(Method::Off);
+        for _ in 0..28 {
+            live.render(1, |_, _| {});
+        }
+        live.render(1, |_, _| {});
+        let mut prev = read_diff(&live);
+        let mut flicker = 0.0;
+        let mut lit_sum = roi_mean(&prev, lit_roi);
+        let mut occ_sum = roi_mean(&prev, occ_roi);
+        let frames = 24;
+        for _ in 0..frames {
+            live.render(1, |_, _| {});
+            let next = read_diff(&live);
+            lit_sum += roi_mean(&next, lit_roi);
+            occ_sum += roi_mean(&next, occ_roi);
+            let mut sq = 0.0;
+            let mut cnt = 0.0;
+            for y in lit_roi[1]..lit_roi[3] {
+                for x in lit_roi[0]..lit_roi[2] {
+                    let k = (y * 96 + x) as usize;
+                    let da = (prev[k][0] as f64 + prev[k][1] as f64 + prev[k][2] as f64) / 3.0;
+                    let db = (next[k][0] as f64 + next[k][1] as f64 + next[k][2] as f64) / 3.0;
+                    sq += (da - db) * (da - db);
+                    cnt += 1.0;
+                }
+            }
+            flicker += (sq / cnt).sqrt() / frames as f64;
+            prev = next;
+        }
+        (flicker, lit_sum / (frames + 1) as f64, occ_sum / (frames + 1) as f64)
+    };
+
+    let (fl_on, mean_on, occ_on) = measure_raw(true);
+    let (fl_off, mean_off, occ_off) = measure_raw(false);
+    eprintln!("INDIRECT RESERVOIRS (1-spp linear): flicker {fl_off:.4} -> {fl_on:.4}, lit_mean {mean_off:.4} vs {mean_on:.4}, occ_mean {occ_off:.5} vs {occ_on:.5}");
+    assert!(mean_on > 0.05 && (mean_on - mean_off).abs() < mean_off * 0.08, "linear indirect bounce mean preserved ({mean_on:.4} vs {mean_off:.4})");
+    assert!(fl_on < fl_off * 0.65, "1-spp linear indirect diffuse flicker cut by >35% ({fl_off:.4} -> {fl_on:.4})");
+    assert!(occ_on < mean_on * 0.03 && (occ_on - occ_off).abs() < mean_on * 0.02, "thin partition blocks spatial indirect leak ({occ_on:.5} vs {occ_off:.5})");
+
+    // Switching the hidden lamp off in place flushes stale indirect reservoir immediately without temporal lag.
+    let mut w = build_world();
+    let mut live = LiveCore::new(open_gpu().unwrap(), &w, Path::new("."), &presets, 96, 54).unwrap();
+    live.fixed_dt = Some(1.0 / 60.0);
+    w.take_changes();
+    for _ in 0..24 {
+        live.render(1, |_, _| {});
+    }
+    let before = roi_mean(&read_diff(&live), lit_roi);
+    w.set_power(93, 0.0).unwrap();
+    assert!(!live.commit(&mut w).unwrap(), "lamp power edit in place");
+
+    let mut w2 = build_world();
+    let mut live_no_ir = LiveCore::new(open_gpu().unwrap(), &w2, Path::new("."), &presets, 96, 54).unwrap();
+    live_no_ir.indirect_reuse = false;
+    live_no_ir.fixed_dt = Some(1.0 / 60.0);
+    w2.take_changes();
+    for _ in 0..24 {
+        live_no_ir.render(1, |_, _| {});
+    }
+    w2.set_power(93, 0.0).unwrap();
+    live_no_ir.commit(&mut w2).unwrap();
+
+    // On the very first frame after `set_power(0.0)`, `just_lit_edited` flushes last frame's reservoir so `after_ir` matches `after_noir`!
+    live.render(1, |_, _| {});
+    live_no_ir.render(1, |_, _| {});
+    let (f1_ir, f1_noir) = (roi_mean(&read_diff(&live), lit_roi), roi_mean(&read_diff(&live_no_ir), lit_roi));
+    for _ in 0..20 {
+        live.render(1, |_, _| {});
+    }
+    let after_20 = roi_mean(&read_diff(&live), lit_roi);
+    eprintln!("INDIRECT power-off linear: before={before:.4}, f1_ir={f1_ir:.4} vs f1_noir={f1_noir:.4}, after_20={after_20:.4}");
+    assert!((f1_ir - f1_noir).abs() < before * 0.12, "frame 1 after light-off has no stale reservoir boost ({f1_ir:.4} vs {f1_noir:.4})");
+    assert!(after_20 < before * 0.15, "indirect light decays promptly as radiance cache drains ({before:.4} -> {after_20:.4})");
 }

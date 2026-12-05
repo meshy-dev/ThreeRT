@@ -184,7 +184,7 @@ impl LiveCore {
         // (What a frame asks: as the load makes them, and the guides and the translucency pass where it has them.)
         let mut passes: Vec<&'static str> = vec!["first_hit", "direct"];
         if self.g.is_native_tier() {
-            passes.push("direct_temporal");
+            passes.extend(["direct_temporal", "indirect_temporal", "indirect_spatial"]);
         }
         if !self.g.merged {
             passes.push("finish");
@@ -275,7 +275,7 @@ impl LiveCore {
             let (local, casting) = (b.counts[0] - b.counts2[0], b.counts[0] - b.counts2[3]);
             self.direct_pass && (b.counts[1] > 0 || local.min(casting) as usize > gpu::RIS_EXACT)
         };
-        self.ensure_light_reservoirs(iw as u64 * ih as u64, self.light_reuse && has_resampled, reconstruction.guides());
+        self.ensure_light_reservoirs(iw as u64 * ih as u64, self.light_reuse && has_resampled, self.indirect_reuse && self.cache.is_some(), reconstruction.guides());
         if self.sc.up.translucent.is_some() {
             self.targets.translucent_low(&self.g);
         }
@@ -374,8 +374,10 @@ impl LiveCore {
         let first = g.kernel_pass(kernel, "first_hit");
         // The output grid's guides (pathtrace.wgsl `guides`), where the output is composed from them.
         let out_guides = g.kernel_pass(kernel, if decoupled { "guides" } else { "first_hit" });
-        // The lights a camera hit resamples, after a sample's paths (`direct_temporal` -> `direct` on Native).
+        // The lights and first-bounce diffuse indirect samples a camera hit resamples (`direct_temporal` -> `direct`,
+        // `indirect_temporal` -> `indirect_spatial` on Native).
         let direct_temporal = g.is_native_tier().then(|| g.kernel_pass(kernel, "direct_temporal"));
+        let indirect_passes = g.is_native_tier().then(|| (g.kernel_pass(kernel, "indirect_temporal"), g.kernel_pass(kernel, "indirect_spatial")));
         let direct = g.kernel_pass(kernel, "direct");
         // This frame's sub-pixel jitter (Halton 2, 3), every camera ray's: 8 phases at
         // full resolution, as many more as an output pixel has fewer traced ones (8 / scale^2: the upscaler needs each
@@ -410,6 +412,7 @@ impl LiveCore {
         // (The trace's parts a profile timed this frame: a bit a stage of KERNEL_STAGES.)
         let mut staged = 0u32;
         let mut ran_lreuse = false;
+        let mut ran_ireuse = false;
         let prev_cu = self.prev_cam.uniform(self.aspect);
         for k in 0..spp.max(1) {
             let mut p = self.sc.base;
@@ -440,6 +443,17 @@ impl LiveCore {
                 && self.light_reuse
                 && (kernel.approx & gpu::A_PATH_REG != 0)
                 && self.lreuse_cap >= iw * ih;
+            let multi_ireuse = g.is_native_tier()
+                && self.rays
+                && self.cache.is_some()
+                && k == 0
+                && self.indirect_reuse
+                && p.counts[2].min(self.bounces) >= 2
+                && (kernel.approx & gpu::A_PATH_REG != 0)
+                && self.lreuse_cap >= iw * ih
+                && self.targets.kernel.reservoirs.as_ref().is_some_and(|r| {
+                    r.size >= (21 * self.lreuse_cap as u64) * 16
+                });
             let jspec_active = g.is_native_tier()
                 && reconstruction.guides()
                 && self.rays
@@ -455,13 +469,23 @@ impl LiveCore {
                 && !self.lreuse_fresh
                 && self.prev_isz.0 > 0
                 && self.lreuse_cap >= self.prev_isz.0 * self.prev_isz.1;
-            p.ltile2[3] = if multi_lreuse || jspec_active {
-                (self.lreuse_cap << 5)
+            let just_lit_edited = self.lit_changed > 0 && self.lit_changed == self.frame.max(1);
+            let ireuse_prev_valid = multi_ireuse
+                && !self.reset
+                && !cut
+                && !just_lit_edited
+                && !self.ireuse_fresh
+                && self.prev_isz.0 > 0
+                && self.lreuse_cap >= self.prev_isz.0 * self.prev_isz.1;
+            p.ltile2[3] = if multi_lreuse || multi_ireuse || jspec_active {
+                (self.lreuse_cap << 7)
                     | (multi_lreuse as u32)
                     | ((self.frame & 1) << 1)
                     | ((prev_valid as u32) << 2)
                     | ((self.live_lighting() as u32) << 3)
                     | ((jspec_active as u32) << 4)
+                    | ((multi_ireuse as u32) << 5)
+                    | ((ireuse_prev_valid as u32) << 6)
             } else {
                 0
             };
@@ -605,19 +629,28 @@ impl LiveCore {
                     pass.set_pipeline(f);
                     pass.dispatch_workgroups(gpu::DEFERRED_ROW / 64, (iw * ih).div_ceil(gpu::DEFERRED_ROW), 1);
                 }
-                if apart {
+                if apart || multi_ireuse {
                     if split {
                         drop(pass);
                         staged |= 1 << 4;
                         pass = kernel_compute_pass(&mut e, "direct", stage(4), scene, targets);
                     }
-                    if let (Some(dt), true) = (&direct_temporal, multi_lreuse) {
-                        pass.set_pipeline(dt);
+                    if apart {
+                        if let (Some(dt), true) = (&direct_temporal, multi_lreuse) {
+                            pass.set_pipeline(dt);
+                            pass.dispatch_workgroups(iw.div_ceil(8), ih.div_ceil(8), 1);
+                            ran_lreuse = true;
+                        }
+                        pass.set_pipeline(&direct);
                         pass.dispatch_workgroups(iw.div_ceil(8), ih.div_ceil(8), 1);
-                        ran_lreuse = true;
                     }
-                    pass.set_pipeline(&direct);
-                    pass.dispatch_workgroups(iw.div_ceil(8), ih.div_ceil(8), 1);
+                    if let (Some((it, isp)), true) = (&indirect_passes, multi_ireuse) {
+                        pass.set_pipeline(it);
+                        pass.dispatch_workgroups(iw.div_ceil(8), ih.div_ceil(8), 1);
+                        pass.set_pipeline(isp);
+                        pass.dispatch_workgroups(iw.div_ceil(8), ih.div_ceil(8), 1);
+                        ran_ireuse = true;
+                    }
                 }
                 // Participating media: their volume voxels trained after the trace (pathtrace.wgsl media_train), and
                 // camera rays through media once the frame's samples are traced (media_composite). In the trace's pass
@@ -946,6 +979,7 @@ impl LiveCore {
         self.prev_isz = (iw, ih);
         self.prev_decoupled = decoupled;
         self.lreuse_fresh = !ran_lreuse;
+        self.ireuse_fresh = !ran_ireuse;
         let cu = cam.uniform(self.aspect);
         self.light_tiles = tiles_on.then_some((layout::light_tiles(iw), tile_at.0 | tile_at.1 << 16, (iw, ih), [cu.pos, cu.fwd, cu.right, cu.up]));
         self.reset = false;

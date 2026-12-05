@@ -334,8 +334,12 @@ pub struct LiveCore {
     /// Native two-pass spatiotemporal reservoir resampling (`direct_temporal` -> `direct`; default true on
     /// `PipelineTier::Native`, `THREERT_LIGHT_REUSE=0` disables).
     pub light_reuse: bool,
+    /// Native two-pass first-bounce diffuse indirect reservoir resampling (`indirect_temporal` -> `indirect_spatial`;
+    /// default true on `PipelineTier::Native`, `THREERT_INDIRECT_REUSE=0` disables).
+    pub indirect_reuse: bool,
     pub(super) lreuse_cap: u32,
     pub(super) lreuse_fresh: bool,
+    pub(super) ireuse_fresh: bool,
     /// 0 lit, 1 base color, 2 world normal, 3 lit without denoiser, 4 raw sample, 5 history length, 6 diffuse,
     /// 7 specular, 8 deterministic direct light (THREERT_VIEW_MODE at start: e.g. bench-temporal per signal).
     pub view_mode: u32,
@@ -627,7 +631,7 @@ impl LiveCore {
         let mut core = LiveCore {
             kernel: None,
             more_features: Default::default(),
-            reconstructor, quality: Quality::Native, frame_generation: FrameGeneration::Off, latency: Latency::Auto, rendering_control: None, pending_emitters: vec![], weights_dirty: true, weights: None, slot_used: false, flipped: vec![], top_builds: 0, particle_spawns: Default::default(), grid_sources: Default::default(), g, passes, targets, sc, view, env, presets: presets.to_path_buf(), assets: assets.to_path_buf(), w, h, seq: 0, aspect: w as f32 / h as f32, cam, prev_cam: cam, frame: 0, history_len: 0.0, reset: true, bloom: Default::default(), vignette: 0.0, post: [0.0; 4], lens: [0.0; 4], lens2: [0.0; 4], lens3: [1.0, 1.0, 1.0, 0.0], post_fx: None, post_shaders: vec![], blur: (0.0, 0.0), inflight: Default::default(), gpu_ms: 0.0, gpu_frame: 0, gpu_trace_ms: 0.0, edit_ms: 0.0, instanced_ms: 0.0, build_ms: 0.0, edit_split: EditSplit::default(), rebuild_ms: 0.0, fallback: None, fallbacks: 0, bounces: 4, rays: true, direct_pass: std::env::var("THREERT_DIRECT_PASS").map_or(true, |v| v != "0"), light_reuse: std::env::var("THREERT_LIGHT_REUSE").map_or(true, |v| v != "0"), lreuse_cap: 0, lreuse_fresh: true, view_mode: std::env::var("THREERT_VIEW_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0), fixed_dt: None, triangles, scene_name, time: 0.0, frame_dt: 1.0 / 60.0, last_frame: Instant::now(), post_key: String::new(), render_scale: 1.0, dynamic_res: false, min_scale: MIN_SCALE, display_scale: 1.0, over_budget: (0, 0), born: Instant::now(), governed: Instant::now(), profile, timer, cache, kernel_bg, tl_kernel_bg, emitters_moved: false, emitters_reweigh: false,  pose_spans: vec![], pose_reposed: false, inst_moving: vec![], inst_moved: false, prev_isz: (0, 0), prev_decoupled: false, light_tiles: None, lit_changed: 0, spark_lights: false, shown_spp: 1, cpu_skin_ms: 0.0, cpu_upload_ms: 0.0, gpu_blas_ms: 0.0, cpu_wait_ms: 0.0, guard_trips: guard_read.as_ref().map(|_| 0), guard_read };
+            reconstructor, quality: Quality::Native, frame_generation: FrameGeneration::Off, latency: Latency::Auto, rendering_control: None, pending_emitters: vec![], weights_dirty: true, weights: None, slot_used: false, flipped: vec![], top_builds: 0, particle_spawns: Default::default(), grid_sources: Default::default(), g, passes, targets, sc, view, env, presets: presets.to_path_buf(), assets: assets.to_path_buf(), w, h, seq: 0, aspect: w as f32 / h as f32, cam, prev_cam: cam, frame: 0, history_len: 0.0, reset: true, bloom: Default::default(), vignette: 0.0, post: [0.0; 4], lens: [0.0; 4], lens2: [0.0; 4], lens3: [1.0, 1.0, 1.0, 0.0], post_fx: None, post_shaders: vec![], blur: (0.0, 0.0), inflight: Default::default(), gpu_ms: 0.0, gpu_frame: 0, gpu_trace_ms: 0.0, edit_ms: 0.0, instanced_ms: 0.0, build_ms: 0.0, edit_split: EditSplit::default(), rebuild_ms: 0.0, fallback: None, fallbacks: 0, bounces: 4, rays: true, direct_pass: std::env::var("THREERT_DIRECT_PASS").map_or(true, |v| v != "0"), light_reuse: std::env::var("THREERT_LIGHT_REUSE").map_or(true, |v| v != "0"), indirect_reuse: std::env::var("THREERT_INDIRECT_REUSE").map_or(true, |v| v != "0"), lreuse_cap: 0, lreuse_fresh: true, ireuse_fresh: true, view_mode: std::env::var("THREERT_VIEW_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0), fixed_dt: None, triangles, scene_name, time: 0.0, frame_dt: 1.0 / 60.0, last_frame: Instant::now(), post_key: String::new(), render_scale: 1.0, dynamic_res: false, min_scale: MIN_SCALE, display_scale: 1.0, over_budget: (0, 0), born: Instant::now(), governed: Instant::now(), profile, timer, cache, kernel_bg, tl_kernel_bg, emitters_moved: false, emitters_reweigh: false,  pose_spans: vec![], pose_reposed: false, inst_moving: vec![], inst_moved: false, prev_isz: (0, 0), prev_decoupled: false, light_tiles: None, lit_changed: 0, spark_lights: false, shown_spp: 1, cpu_skin_ms: 0.0, cpu_upload_ms: 0.0, gpu_blas_ms: 0.0, cpu_wait_ms: 0.0, guard_trips: guard_read.as_ref().map(|_| 0), guard_read };
         core.spark_lights = core.sc.tables.emitter_tris.iter().any(|e| e.nominal);
         core.apply_post();
         core.sync_post_fx(world);
@@ -827,6 +831,7 @@ impl LiveCore {
         self.prev_cam = self.cam;
         self.reset = true;
         self.lreuse_fresh = true;
+        self.ireuse_fresh = true;
         Ok(())
     }
 
@@ -861,6 +866,7 @@ impl LiveCore {
     pub fn reset_history(&mut self) {
         self.reset = true;
         self.lreuse_fresh = true;
+        self.ireuse_fresh = true;
     }
 
     /// The next picture of a stream texture (a material's `StreamTexture`, by its name): a screen in the scene shows
@@ -953,49 +959,53 @@ impl LiveCore {
         (self.kernel_bg, self.tl_kernel_bg) = kernel_bind_groups(&self.g, &self.targets);
     }
 
-    /// Sizes `reservoirs` on `PipelineTier::Native` for three per-pixel reservoir banks (`direct_temporal` -> `direct`:
-    /// two temporal ping-pong banks plus the current-frame intermediate bank, 9 vec4s per pixel) and, when a joint
-    /// denoiser asks for surface guides (`guides`), two vec4s per pixel after them for the 9-tap specular-ray resolve
-    /// (`pathtrace.wgsl` `jspec_at`), with a quarter headroom so dynamic-resolution steps keep temporal history intact.
-    pub(super) fn ensure_light_reservoirs(&mut self, pixels: u64, lreuse: bool, guides: bool) {
+    /// Sizes `reservoirs` on `PipelineTier::Native` for three per-pixel direct-light reservoir banks (`0..9*cap`),
+    /// two vec4s per pixel for the 9-tap specular-ray resolve (`9*cap..11*cap`), and, when `ireuse` is active, two
+    /// temporal ping-pong banks plus the current-frame candidate bank for first-bounce diffuse indirect resampling
+    /// (`11*cap..21*cap`), with a quarter headroom so dynamic-resolution steps keep temporal history intact.
+    pub(super) fn ensure_light_reservoirs(&mut self, pixels: u64, lreuse: bool, ireuse: bool, guides: bool) {
         if !self.g.is_native_tier() {
             self.lreuse_cap = 0;
             return;
         }
-        if !lreuse && !guides {
+        if !lreuse && !ireuse && !guides {
             return;
         }
         let Some(cur) = &self.targets.kernel.reservoirs else { return };
         let cap_pixels = (pixels + pixels / 4).min(self.w as u64 * self.h as u64).max(1);
-        let want_cap = if lreuse { cap_pixels.max(self.lreuse_cap as u64) } else { self.lreuse_cap as u64 };
-        let jspec_need = if guides { 2 * pixels } else { 0 };
-        let jspec_alloc = if guides { 2 * cap_pixels } else { 0 };
-        let can_fit = self.g.buffer_fits((9 * want_cap + jspec_alloc) * 16);
+        let any_reuse = lreuse || ireuse;
+        let want_cap = if any_reuse { cap_pixels.max(self.lreuse_cap as u64) } else { self.lreuse_cap as u64 };
+        let vecs_per_cap = if ireuse { 21 } else { 9 };
+        let jspec_need = if !ireuse && guides { 2 * pixels } else { 0 };
+        let jspec_alloc = if !ireuse && guides { 2 * cap_pixels } else { 0 };
+        let can_fit = self.g.buffer_fits((vecs_per_cap * want_cap + jspec_alloc) * 16);
         let target_cap = if can_fit {
             want_cap
-        } else if lreuse && self.g.buffer_fits((9 * pixels + jspec_need) * 16) {
+        } else if any_reuse && self.g.buffer_fits((vecs_per_cap * pixels + jspec_need) * 16) {
             pixels
         } else {
             0
         };
-        let alloc_vecs = 9 * target_cap + if can_fit { jspec_alloc } else { jspec_need };
+        let alloc_vecs = vecs_per_cap * target_cap + if can_fit { jspec_alloc } else { jspec_need };
         if !self.g.buffer_fits(alloc_vecs * 16) {
             self.lreuse_cap = 0;
             return;
         }
-        let needed_vecs = 9 * target_cap + jspec_need;
+        let needed_vecs = vecs_per_cap * target_cap + jspec_need;
         if cur.size < needed_vecs * 16 {
             self.targets.grow_reservoirs(&self.g, alloc_vecs.max(16));
             (self.kernel_bg, self.tl_kernel_bg) = kernel_bind_groups(&self.g, &self.targets);
         }
-        if lreuse && (self.lreuse_cap == 0 || self.lreuse_cap < pixels as u32 || self.lreuse_cap != target_cap as u32) {
+        if any_reuse && (self.lreuse_cap == 0 || self.lreuse_cap < pixels as u32 || self.lreuse_cap != target_cap as u32) {
             if target_cap as u32 != self.lreuse_cap {
                 self.lreuse_cap = target_cap as u32;
                 self.lreuse_fresh = true;
+                self.ireuse_fresh = true;
             }
         } else if !can_fit && target_cap as u32 != self.lreuse_cap {
             self.lreuse_cap = target_cap as u32;
             self.lreuse_fresh = true;
+            self.ireuse_fresh = true;
         }
     }
 
@@ -1024,7 +1034,7 @@ impl LiveCore {
             fx.ensure_targets(&self.g.device, &self.targets, (self.w, self.h));
         }
         // As a new view: no history, no frame before this one.
-        (self.reset, self.prev_isz, self.lreuse_cap, self.lreuse_fresh) = (true, (0, 0), 0, true);
+        (self.reset, self.prev_isz, self.lreuse_cap, self.lreuse_fresh, self.ireuse_fresh) = (true, (0, 0), 0, true, true);
         Ok(())
     }
 

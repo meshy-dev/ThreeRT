@@ -168,6 +168,8 @@ pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &P
     let _ = g.kernel_pass(&up.kernel, "first_hit");
     if g.is_native_tier() {
         let _ = g.kernel_pass(&up.kernel, "direct_temporal");
+        let _ = g.kernel_pass(&up.kernel, "indirect_temporal");
+        let _ = g.kernel_pass(&up.kernel, "indirect_spatial");
     }
     let _ = g.kernel_pass(&up.kernel, "direct");
     if !g.merged {
