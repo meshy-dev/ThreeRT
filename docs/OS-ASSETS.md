@@ -5,7 +5,7 @@
 > `runtime/js/os.ts` (`ThreeRT.os`, mounted by `installRuntime()`). Contract:
 > `interface NativeOS` in `runtime/js/native.d.ts`. Tests: `tools/runtime/test/os.test.ts`,
 > `cargo test -p threert-os`, and the probe `cargo run --release -p threert-os --example probe`.
-> First user: the Icon Remix screensaver in [threert/desktop-examples](https://github.com/threert/desktop-examples) (`examples/iconremix`).
+> First user: the Icon Remix screensaver in [threert/examples](https://github.com/threert/examples) ([`apps/iconremix`](https://github.com/threert/examples/tree/main/apps/iconremix)).
 
 A native ThreeRT app is not a web page in a sandbox. It runs on the user's machine, so it can show
 that machine back to them: the user's own apps, desktop picture, accent colour, windows and
