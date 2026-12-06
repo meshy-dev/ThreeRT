@@ -1092,13 +1092,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         // Live: the path ends in the radiance cache at its first bounce (`cache_end`).
         if (cache_on() && depth >= 1u && !(has(F_GLASS) && s.transmission > 0.0)) {
-            let hit_light = spec_lobe && rough0 < 0.4 && depth == 1u;
+            let adapt_fin = adaptive_finish_on();
+            var hit_light = spec_lobe && rough0 < 0.4 && depth == 1u;
+            var e_pre = vec4<f32>(0.0);
+            var have_e = false;
+            if (adapt_fin && hit_light && rough0 >= 0.24 && !through0) {
+                let a0 = rough0 * rough0;
+                let spec_fp = width + 2.0 * hit.t * a0 * inverseSqrt(max(2.0 - a0 * a0, 1.0));
+                let cell0 = exp2(floor(cache_raw_lvl(s.p)));
+                if (spec_fp >= 0.90 * cell0) {
+                    let e_tot = cache_get_cone(s, false, spec_fp);
+                    if (e_tot.w >= CACHE_WARM) {
+                        hit_light = false;
+                        e_pre = e_tot;
+                        have_e = true;
+                    }
+                }
+            }
             let train_seq = select(pcg(P.size.z), ((P.size.z >> 4u) + (P.size.z & 15u)) * 3u, cache_adaptive());
             let train = (((gid.x >> 3u) + 3u * (gid.y >> 2u) + train_seq) & CACHE_TRAIN_MASK) == 0u;
-            @if(merged) { radiance += cache_end(s, d, vec2<f32>(width, cone_a), thr, depth, train, hit_light, straight); }
+            @if(merged) { radiance += cache_end(s, d, vec2<f32>(width, cone_a), thr, depth, train, hit_light, straight, e_pre, have_e); }
             @if(!merged) {
                 // Here only what a warm voxel holds; a pixel with more to trace is left for `finish`.
-                let e = cache_get_cone(s, hit_light, width);
+                var e = e_pre;
+                if (!have_e) { e = cache_get_cone(s, hit_light, width); }
                 let later = hit_light || e.w < CACHE_WARM;
                 if (ir_eligible && depth == 1u && !spec_lobe && later) {
                     // Cold voxels (`e.w < CACHE_WARM`) stay on `finish`'s direct path so noisy 1-sample cache estimates
@@ -1109,21 +1126,50 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let def_idx = atomicAdd(&deferred.n, 1u);
                     let at = def_idx * DEFERRED_VECS;
                     if (at + DEFERRED_VECS <= arrayLength(&deferred.recs)) {
-                        let fl = (min(depth, 255u) << 8u) | (hit.part << 16u) | select(0u, DF_TRAIN, train) | select(0u, DF_OUT, later) | select(0u, DF_HIT_LIGHT, hit_light) | select(0u, DF_STRAIGHT, straight)
+                        let warm_surf = adapt_fin && later && e.w >= CACHE_WARM;
+                        let part_or_front = select(hit.part, select(0u, 1u, s.front), warm_surf);
+                        let fl = (min(depth, 63u) << 8u) | (part_or_front << 16u) | select(0u, DF_WARM_SURF, warm_surf)
+                            | select(0u, DF_TRAIN, train) | select(0u, DF_OUT, later) | select(0u, DF_HIT_LIGHT, hit_light) | select(0u, DF_STRAIGHT, straight)
                             | select(0u, DF_MIRROR, mirror_path) | select(0u, DF_RESOLVE, resolve_on() && !through0 && !glass0) | select(0u, DF_REFL_RAY, refl_pdf > 0.0)
                             | select(0u, DF_JRESOLVE, jspec_on() && !through0 && !glass0 && !coat0 && rough0 < 0.55);
                         var lt = 0u;
                         if (has(F_LISTS) && lt_list_n > 0u) { lt = lt_list + lt_list_n; }
-                        deferred.recs[at] = vec4<u32>(pix, fl, lt, select(select(0u, 1u, s.front), hit.tri, later));
-                        deferred.recs[at + 1u] = select(
-                            bitcast<vec4<u32>>(vec4<f32>(s.n, s.roughness)),
-                            vec4<u32>(hit.inst, bitcast<u32>(hit.u), bitcast<u32>(hit.v), bitcast<u32>(k_spec.x)),
-                            vec4<bool>(later)
-                        );
                         deferred.recs[at + 2u] = bitcast<vec4<u32>>(vec4<f32>(s.p, width));
                         deferred.recs[at + 3u] = bitcast<vec4<u32>>(vec4<f32>(d, cone_a));
-                        deferred.recs[at + 4u] = bitcast<vec4<u32>>(select(vec4<f32>(s.ng, s.metallic), vec4<f32>(thr, k_spec.y), vec4<bool>(later)));
-                        deferred.recs[at + 5u] = bitcast<vec4<u32>>(select(vec4<f32>(s.base, s.specular), vec4<f32>(refl_w, k_spec.z), vec4<bool>(later)));
+                        if (warm_surf) {
+                            let ec_cl = min(e.rgb, vec3<f32>(6.0e4));
+                            let th_cl = min(thr, vec3<f32>(6.0e4));
+                            let rw_cl = min(refl_w, vec3<f32>(6.0e4));
+                            let bs_cl = min(s.base, vec3<f32>(6.0e4));
+                            deferred.recs[at] = vec4<u32>(pix, fl, lt, bitcast<u32>(dir_pack(s.n)));
+                            deferred.recs[at + 1u] = vec4<u32>(
+                                bitcast<u32>(dir_pack(s.ng)),
+                                pack2x16float(vec2<f32>(s.roughness, s.metallic)),
+                                pack2x16float(bs_cl.xy),
+                                pack2x16float(vec2<f32>(bs_cl.z, s.specular))
+                            );
+                            deferred.recs[at + 4u] = vec4<u32>(
+                                pack2x16float(vec2<f32>(s.coat, max(s.coat_rough, 0.02))),
+                                pack2x16float(ec_cl.xy),
+                                pack2x16float(vec2<f32>(ec_cl.z, min(k_spec.x, 6.0e4))),
+                                pack2x16float(min(k_spec.yz, vec2<f32>(6.0e4)))
+                            );
+                            deferred.recs[at + 5u] = vec4<u32>(
+                                pack2x16float(th_cl.xy),
+                                pack2x16float(vec2<f32>(th_cl.z, rw_cl.x)),
+                                pack2x16float(rw_cl.yz),
+                                0u
+                            );
+                        } else {
+                            deferred.recs[at] = vec4<u32>(pix, fl, lt, select(select(0u, 1u, s.front), hit.tri, later));
+                            deferred.recs[at + 1u] = select(
+                                bitcast<vec4<u32>>(vec4<f32>(s.n, s.roughness)),
+                                vec4<u32>(hit.inst, bitcast<u32>(hit.u), bitcast<u32>(hit.v), bitcast<u32>(k_spec.x)),
+                                vec4<bool>(later)
+                            );
+                            deferred.recs[at + 4u] = bitcast<vec4<u32>>(select(vec4<f32>(s.ng, s.metallic), vec4<f32>(thr, k_spec.y), vec4<bool>(later)));
+                            deferred.recs[at + 5u] = bitcast<vec4<u32>>(select(vec4<f32>(s.base, s.specular), vec4<f32>(refl_w, k_spec.z), vec4<bool>(later)));
+                        }
                     }
                 }
                 if (!later) {

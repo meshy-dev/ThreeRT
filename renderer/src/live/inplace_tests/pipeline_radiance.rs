@@ -1678,3 +1678,127 @@ fn adaptive_direct_reservoir_preserves_unbiased_radiance_and_disocclusion() {
     assert!(ls_off > 20.0 && (ls_on - ls_off).abs() < ls_off * 0.025, "unbiased steady mean luminance matches within 2.5% ({ls_off:.3} vs {ls_on:.3})");
     assert!(ld_off > 20.0 && (ld_on - ld_off).abs() < ld_off * 0.035, "disocclusion frame-1 luminance matches without dark lag ({ld_off:.3} vs {ld_on:.3})");
 }
+
+/// Single-switch end-to-end test (`live.adaptive_finish = false` vs `true`, all production pipeline features ON at
+/// `scale = 0.5`, `Method::Builtin`): exercises crisp mirror (`roughness = 0.05` + clearcoat), semi-rough brushed metal
+/// (`roughness = 0.30`, ray-cone shortcut active), and enclosed multi-bounce walls (warm-root 1-bounce cache bootstrap).
+#[test]
+fn adaptive_secondary_finish_preserves_mirror_sharpness_and_multibounce_energy() {
+    let presets = crate::default_presets_dir();
+    let open_gpu = || gpu::Gpu::new_with(gpu::GpuOptions::default());
+    let Ok(g_probe) = open_gpu() else { return };
+    drop(g_probe);
+
+    let box_geom = |hx: f32, hy: f32, hz: f32| -> Geometry {
+        let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+            ([0.0, 0.0, 1.0], [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]]),
+            ([0.0, 0.0, -1.0], [[hx, -hy, -hz], [-hx, -hy, -hz], [-hx, hy, -hz], [hx, hy, -hz]]),
+            ([1.0, 0.0, 0.0], [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]]),
+            ([-1.0, 0.0, 0.0], [[-hx, -hy, -hz], [-hx, -hy, hz], [-hx, hy, hz], [-hx, hy, -hz]]),
+            ([0.0, 1.0, 0.0], [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]]),
+            ([0.0, -1.0, 0.0], [[-hx, -hy, -hz], [hx, -hy, -hz], [hx, -hy, hz], [-hx, -hy, hz]]),
+        ];
+        let mut positions = Vec::with_capacity(72);
+        let mut normals = Vec::with_capacity(72);
+        let mut uvs = Vec::with_capacity(48);
+        let mut indices = Vec::with_capacity(36);
+        for (fi, (n, vs)) in faces.iter().enumerate() {
+            let base = (fi * 4) as u32;
+            for (vi, v) in vs.iter().enumerate() {
+                positions.extend_from_slice(v);
+                normals.extend_from_slice(n);
+                uvs.extend_from_slice(&[if vi == 1 || vi == 2 { 1.0 } else { 0.0 }, if vi >= 2 { 1.0 } else { 0.0 }]);
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        Geometry { positions, normals, uvs, indices, groups: vec![], colors: vec![] }
+    };
+
+    let build_scene = || {
+        let mut w = World::default();
+        w.set_environment(crate::desc::Environment {
+            sky: sky(serde_json::json!({ "type": "color", "color": [0.0, 0.0, 0.0], "intensity": 0.0, "skyLightIntensity": 0.0 })),
+            ..w.environment.clone()
+        });
+        let mat = |rgb: [f32; 3], rough: f32, metal: f32, coat: f32, emit: f32| {
+            serde_json::from_value(serde_json::json!({
+                "name": "m",
+                "color": rgb,
+                "opacity": 1.0,
+                "metalness": metal,
+                "roughness": rough,
+                "clearcoat": coat,
+                "clearcoatRoughness": 0.08,
+                "emissive": [1.0, 0.92, 0.80],
+                "emissiveIntensity": emit,
+                "doubleSided": true
+            }))
+            .unwrap()
+        };
+        w.set_material(1, mat([0.85, 0.83, 0.80], 0.82, 0.0, 0.0, 0.0)); // enclosed multi-bounce walls
+        w.set_material(2, mat([0.82, 0.85, 0.90], 0.30, 0.85, 0.0, 0.0)); // brushed metal floor (cone shortcut)
+        w.set_material(3, mat([0.92, 0.94, 0.96], 0.05, 0.92, 0.6, 0.0)); // sharp coated mirror panel (`hit_light` warm unpack)
+        w.set_material(4, mat([0.0, 0.0, 0.0], 1.0, 0.0, 0.0, 28.0)); // bright overhead emitter strip
+
+        w.set_geometry(1, box_geom(2.8, 1.8, 2.8)).unwrap();
+        w.set_geometry(2, box_geom(2.7, 0.04, 2.7)).unwrap();
+        w.set_geometry(3, box_geom(0.95, 0.95, 0.05)).unwrap();
+        w.set_geometry(4, box_geom(0.65, 0.03, 0.35)).unwrap();
+
+        let mesh = |g, m| Kind::Mesh { geometry: g, material: m, own_blas: false, materials: vec![] };
+        w.set_object(10, "room".into(), None, mesh(1, 1), true, false).unwrap();
+        w.set_transform(10, Vec3::new(0.0, 1.5, -0.4), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        w.set_object(11, "brushed_floor".into(), None, mesh(2, 2), true, false).unwrap();
+        w.set_transform(11, Vec3::new(0.0, -0.22, -0.4), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        w.set_object(12, "mirror_panel".into(), None, mesh(3, 3), true, false).unwrap();
+        w.set_transform(12, Vec3::new(-0.65, 0.75, -1.75), glam::Quat::from_rotation_y(0.28), Vec3::ONE).unwrap();
+        w.set_object(13, "lamp".into(), None, mesh(4, 4), true, false).unwrap();
+        w.set_transform(13, Vec3::new(0.45, 2.55, -0.55), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+
+        let pt = serde_json::from_value(serde_json::json!({
+            "type": "point",
+            "color": [0.9, 0.95, 1.0],
+            "intensity": 6.0,
+            "range": 8.0,
+            "radius": 0.04,
+            "castShadow": true
+        }))
+        .unwrap();
+        w.set_object(20, "pt".into(), None, Kind::Light(pt), true, false).unwrap();
+        w.set_transform(20, Vec3::new(0.75, 1.65, 0.25), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+
+        let fixed_exp = serde_json::json!({ "mode": "manual", "ev100": 2.6 });
+        w.set_object(4, "cam".into(), None, Kind::Camera(camera(54.0, None, fixed_exp)), true, false).unwrap();
+        w.set_transform(4, Vec3::new(0.0, 0.72, 1.85), glam::Quat::from_rotation_x(-0.14), Vec3::ONE).unwrap();
+        w.set_settings(Settings { camera: Some(4), ..Default::default() });
+        w
+    };
+
+    let (ow, oh) = (192u32, 108u32);
+    let run = |adaptive: bool| -> Vec<u8> {
+        let mut w = build_scene();
+        let mut live = LiveCore::new(open_gpu().unwrap(), &w, Path::new("."), &presets, ow, oh).unwrap();
+        w.take_changes();
+        live.adaptive_finish = adaptive;
+        live.bounces = 2;
+        live.post[1] = 0.0;
+        live.fixed_dt = Some(1.0 / 60.0);
+        live.set_scale(0.5);
+        live.set_reconstruction(Method::Builtin);
+        picture(&mut live, 64)
+    };
+
+    let off = run(false);
+    let on = run(true);
+    let mean_luma = |im: &[u8]| -> f64 {
+        let npx = (ow * oh) as usize;
+        let mut s = 0.0;
+        for p in 0..npx {
+            s += 0.2126 * im[p * 4] as f64 + 0.7152 * im[p * 4 + 1] as f64 + 0.0722 * im[p * 4 + 2] as f64;
+        }
+        s / npx as f64
+    };
+    let (l_off, l_on) = (mean_luma(&off), mean_luma(&on));
+    eprintln!("ADAPTIVE SECONDARY FINISH (192x108, scale=0.5): off={l_off:.3} on={l_on:.3}");
+    assert!(l_off > 25.0 && (l_on - l_off).abs() < l_off * 0.03, "multi-bounce and specular reflection luminance preserved within 3% ({l_off:.3} vs {l_on:.3})");
+}

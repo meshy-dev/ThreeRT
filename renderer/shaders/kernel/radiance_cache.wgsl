@@ -27,6 +27,7 @@ const CACHE_EVICT: f32 = 120.0;      // frames without samples before an entry i
 
 fn cache_on() -> bool { return LIVE && P.cache.x > 0.5; }
 fn cache_adaptive() -> bool { return P.cache.x > 1.5; }
+fn adaptive_finish_on() -> bool { return (P.procs.x & 2u) != 0u; }
 
 fn cache_raw_lvl(p: vec3<f32>) -> f32 {
     let fov_s = select(1.0, clamp(P.cam_pos.w / 0.42, 0.25, 1.5), cache_adaptive());
@@ -507,10 +508,11 @@ fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert:
 // (Until 2026-11-16 that held for a view's first 30 frames; later a cold voxel was read as it was, black where there
 // was none. With the coarser levels few lookups are cold, and the rule's own test cost more than their traces:
 // Bistro 9.05 ms with it, 8.87 without.)
-fn cache_end(s: Surface, d: vec3<f32>, cone: vec2<f32>, thr: vec3<f32>, depth: u32, train: bool, hit_light: bool, straight: bool) -> vec3<f32> {
+fn cache_end(s: Surface, d: vec3<f32>, cone: vec2<f32>, thr: vec3<f32>, depth: u32, train: bool, hit_light: bool, straight: bool, e_pre: vec4<f32>, have_e: bool) -> vec3<f32> {
     let v1 = -d;
     let lb1 = lobes(s, max(dot(s.n, v1), 1e-4));
-    var e = cache_get_cone(s, hit_light, cone.x);
+    var e = e_pre;
+    if (!have_e) { e = cache_get_cone(s, hit_light, cone.x); }
     if (train || e.w < CACHE_WARM) {
         // Training tiles trace deep (coherent: whole SIMD groups); scattered cold pixels one vertex.
         let fresh = cache_train(s, d, cone, select(1u, CACHE_DEPTH, train), train);
@@ -550,6 +552,7 @@ const DF_MIRROR: u32 = 16u;
 const DF_RESOLVE: u32 = 32u;  // the reflection resolve takes the specular share
 const DF_REFL_RAY: u32 = 64u; // the camera hit's sample was a specular-lobe ray
 const DF_JRESOLVE: u32 = 128u; // joint-denoiser specular ray resolve in `surface_guides`
+const DF_WARM_SURF: u32 = 16384u; // `main` pre-packed `s` + warm `e.rgb` directly into `deferred.recs`
 
 const IREUSE_M_MAX: f32 = 10.0;
 const IREUSE_J_MAX: f32 = 3.0;
@@ -593,7 +596,7 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pix = r0.x;
     let fl = r0.y;
     rng_start(vec2<u32>(pix % P.size.x, pix / P.size.x), P.size.z, P.size.w, 0u);
-    let depth = (fl >> 8u) & 0xffu;
+    let depth = (fl >> 8u) & 0x3fu;
     cur_depth = depth;
     mirror_path = (fl & DF_MIRROR) != 0u;
     rays_off = LIVE && P.jitter.z > 0.5;
@@ -605,8 +608,12 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>) {
     let need_out = (fl & DF_OUT) != 0u;
     let train = (fl & DF_TRAIN) != 0u;
     let hit_light = (fl & DF_HIT_LIGHT) != 0u;
+    let warm_surf = (fl & DF_WARM_SURF) != 0u;
     var s: Surface;
     var e = vec4<f32>(0.0, 0.0, 0.0, CACHE_WARM);
+    var thr_v = r4.xyz;
+    var ks_v = vec3<f32>(bitcast<f32>(r1.w), r4.w, r5.w);
+    var rw_v = r5.xyz;
     if (!need_out) {
         // Warm training-tile pixel: `main` already evaluated `s` and folded `cache_get_cone` into `radiance`; unpack the
         // surface directly without re-running `surface` fetches or `cache_get_cone`, then share the unified `cache_train`
@@ -620,6 +627,35 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>) {
         s.metallic = r4.w;
         s.specular = r5.w;
         s.front = r0.w != 0u;
+    } else if (warm_surf) {
+        // Warm deferred `hit_light` pixel: unpack pre-evaluated surface attributes, path throughput, split weights, and
+        // warm cache radiance directly from `r0..r5` without re-fetching geometry/textures or re-probing the spatial hash.
+        let r4u = bitcast<vec4<u32>>(r4);
+        let r5u = bitcast<vec4<u32>>(r5);
+        let rm = unpack2x16float(r1.y);
+        let bxy = unpack2x16float(r1.z);
+        let bzs = unpack2x16float(r1.w);
+        let cc = unpack2x16float(r4u.x);
+        let exy = unpack2x16float(r4u.y);
+        let ezkx = unpack2x16float(r4u.z);
+        let kyz = unpack2x16float(r4u.w);
+        let txy = unpack2x16float(r5u.x);
+        let tzrx = unpack2x16float(r5u.y);
+        let ryz = unpack2x16float(r5u.z);
+        s.p = r2.xyz;
+        s.n = dir_unpack(bitcast<f32>(r0.w));
+        s.ng = dir_unpack(bitcast<f32>(r1.x));
+        s.roughness = rm.x;
+        s.metallic = rm.y;
+        s.base = vec3<f32>(bxy, bzs.x);
+        s.specular = bzs.y;
+        s.coat = cc.x;
+        s.coat_rough = cc.y;
+        s.front = (fl >> 16u) != 0u;
+        e = vec4<f32>(exy, ezkx.x, CACHE_WARM);
+        thr_v = vec3<f32>(txy, tzrx.x);
+        ks_v = vec3<f32>(ezkx.y, kyz);
+        rw_v = vec3<f32>(tzrx.y, ryz);
     } else {
         s = surface(r2.xyz, r3.xyz, Hit(0.0, r0.w, bitcast<f32>(r1.y), bitcast<f32>(r1.z), r1.x, fl >> 16u), r2.w);
         e = cache_get_cone(s, hit_light, r2.w);
@@ -633,28 +669,28 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>) {
     cur_depth = depth;
     let v1 = -r3.xyz;
     let lb1 = lobes(s, max(dot(s.n, v1), 1e-4));
-    var c = r4.xyz * cache_reflectance(lb1) * e.rgb;
+    var c = thr_v * cache_reflectance(lb1) * e.rgb;
     mirror_path = false;
     if (hit_light) {
         lights_only = true;
-        c += r4.xyz * direct_light(s, lb1, v1);
+        c += thr_v * direct_light(s, lb1, v1);
         lights_only = false;
     }
     let lum_c = luminance(c);
     if (lum_c > P.misc.x && (fl & DF_STRAIGHT) == 0u) { c *= P.misc.x / lum_c; }
     if (non_finite(c)) { return; }
-    let cs = c * vec3<f32>(bitcast<f32>(r1.w), r4.w, r5.w);
+    let cs = c * ks_v;
     var px = accum[pix];
     px.color = vec4<f32>(px.color.rgb + (c - cs), px.color.w);
     if ((fl & (DF_RESOLVE | DF_JRESOLVE)) == 0u) {
         px.spec = vec4<f32>(px.spec.rgb + cs, px.spec.w);
     } else if ((fl & DF_RESOLVE) != 0u && P.misc.w < 0.5 && resolve_bound()) {
         var li = cs;
-        if ((fl & DF_REFL_RAY) != 0u) { li = select(c / r5.xyz, vec3<f32>(0.0), r5.xyz < vec3<f32>(1e-6)); }
+        if ((fl & DF_REFL_RAY) != 0u) { li = select(c / rw_v, vec3<f32>(0.0), rw_v < vec3<f32>(1e-6)); }
         if (!non_finite(li)) { refl[pix * 2u] += vec4<f32>(li, 0.0); }
     } else if ((fl & DF_JRESOLVE) != 0u && jspec_on()) {
         var li = cs;
-        if ((fl & DF_REFL_RAY) != 0u) { li = select(c / r5.xyz, vec3<f32>(0.0), r5.xyz < vec3<f32>(1e-6)); }
+        if ((fl & DF_REFL_RAY) != 0u) { li = select(c / rw_v, vec3<f32>(0.0), rw_v < vec3<f32>(1e-6)); }
         if (!non_finite(li)) {
             let ja = jspec_at(pix);
             res_store(ja, res_load(ja) + vec4<f32>(li, 0.0));
