@@ -427,6 +427,7 @@ pub(crate) fn r4(x: f64) -> f64 {
 
 /// Names of sound files in `dirs` (extension stripped), sorted, deduplicated; with their paths.
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // sounds are a macOS provider for now
 pub(crate) fn sound_files(dirs: &[std::path::PathBuf], exts: &[&str]) -> Vec<(String, std::path::PathBuf)> {
     let mut out: Vec<(String, std::path::PathBuf)> = Vec::new();
     for d in dirs {
