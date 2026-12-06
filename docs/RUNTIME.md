@@ -2558,7 +2558,9 @@ source under ThreeRT for Android 0.4.0, which sets `THREERT_PIPELINE_CACHE` and 
   96.5 ms: the radiance cache costs nothing measurable here; `THREERT_ADAPTIVE_CACHE=0` reverts the cache's
   crevice/ray-cone multi-level sizing, tangent-plane bilinear filtering, and dual-timescale resolve to fixed
   nearest-voxel lookups for A/B comparison; `THREERT_ADAPTIVE_GUIDES=0` disables edge- and shadow-coherency-adaptive
-  analytic projection and directional-shadow culling in decoupled output `guides` for A/B comparison; `THREERT_SUBGROUPS=0` disables subgroup wave coalescing and early-outs
+  analytic projection and directional-shadow culling in decoupled output `guides` for A/B comparison; `THREERT_ADAPTIVE_DIRECT=0`
+  disables prior-history-adaptive candidate scaling, disocclusion boost, and visibility-first emitter shading in
+  two-pass direct reservoir resampling for A/B comparison; `THREERT_SUBGROUPS=0` disables subgroup wave coalescing and early-outs
   in the path-trace and live passes for A/B comparison). None of them is the factor of four to the author's
   figure.
 - **Hardware against software traversal** (`THREERT_HWRT=0`, same size and bounce): Sunlit room 78 ms against

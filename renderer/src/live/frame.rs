@@ -533,6 +533,7 @@ impl LiveCore {
             p.misc[3] = k as f32;
             p.counts[2] = p.counts[2].min(self.bounces);
             p.counts[3] = p.counts[3].min(2);
+            p.procs[0] = (multi_lreuse && self.adaptive_direct) as u32;
             let use_adaptive_guides = decoupled && k == 0 && self.adaptive_guides && self.rays && ih < h;
             if use_adaptive_guides {
                 let gjx = ((guide_jitter.0.clamp(0.0, 1.0) * 4095.0).round() as u32) & 0xfff;
@@ -552,6 +553,7 @@ impl LiveCore {
                 gp.counts2[2] = 0;
                 gp.ltile[0] = 0;
                 gp.ltile2[3] = 0;
+                gp.procs[0] = 0;
                 gp.procs[3] = 0;
                 self.sc.up.place(&mut gp);
                 self.targets.kernel.place(&mut gp);

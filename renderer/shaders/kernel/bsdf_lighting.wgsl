@@ -729,7 +729,10 @@ fn draw_local_ris(s: Surface, v: vec3<f32>, x: vec3<f32>, vol: bool, first: u32,
     // the uniform ones keep the lights it lacks. A uniform candidate stands for count / m_cand lights (weight 1 here,
     // the factor applied at the end, as without a list), one of the list's for `step` (`listed`, relative to that).
     var nt = 0u;
-    if (has(F_LISTS) && !vol && lt_list_n > 0u) { nt = min(select(P.ltile.w / 2u, P.ltile.w, seen_directly()), lt_list_n); }
+    if (has(F_LISTS) && !vol && lt_list_n > 0u) {
+        nt = min(select(P.ltile.w / 2u, P.ltile.w, seen_directly()), lt_list_n);
+        if ((P.procs.x & 1u) != 0u && m_cand < RIS_M) { nt = min(nt, m_cand); }
+    }
     let step = f32(lt_list_n) / f32(max(nt, 1u));
     let listed = step * f32(m_cand) / f32(count);
     var at = 0.0;

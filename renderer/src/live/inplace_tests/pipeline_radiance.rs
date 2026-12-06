@@ -1519,3 +1519,162 @@ fn adaptive_decoupled_guides_preserve_edges_shadows_and_thin_features() {
     assert!(mad_steady < 0.75 && (l_on - l_off).abs() < 0.30, "steady-state adaptive guides match unadapted guides closely (MAD={mad_steady:.4}, {l_off:.3} vs {l_on:.3})");
     assert!(mad_moved < 1.0 && (lm_on - lm_off).abs() < 0.40, "camera-motion adaptive guides preserve silhouette, shadow, glass, and thin-wire edges (MAD={mad_moved:.4}, {lm_off:.3} vs {lm_on:.3})");
 }
+
+/// Single-switch end-to-end unbiasedness & disocclusion test (`live.adaptive_direct = false` vs `true`, all production
+/// pipeline features ON at `scale = 0.5`, `Method::Builtin`): exercises >256 static emitters (light tree active) + 14
+/// shadowed point lights (`F_LISTS` active) + glossy and matte surfaces + abrupt camera disocclusion behind an occluder.
+#[test]
+fn adaptive_direct_reservoir_preserves_unbiased_radiance_and_disocclusion() {
+    let presets = crate::default_presets_dir();
+    let open_gpu = || gpu::Gpu::new_with(gpu::GpuOptions::default());
+    let Ok(g_probe) = open_gpu() else { return };
+    drop(g_probe);
+
+    let box_geom = |hx: f32, hy: f32, hz: f32| -> Geometry {
+        let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+            ([0.0, 0.0, 1.0], [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]]),
+            ([0.0, 0.0, -1.0], [[hx, -hy, -hz], [-hx, -hy, -hz], [-hx, hy, -hz], [hx, hy, -hz]]),
+            ([1.0, 0.0, 0.0], [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]]),
+            ([-1.0, 0.0, 0.0], [[-hx, -hy, -hz], [-hx, -hy, hz], [-hx, hy, hz], [-hx, hy, -hz]]),
+            ([0.0, 1.0, 0.0], [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]]),
+            ([0.0, -1.0, 0.0], [[-hx, -hy, -hz], [hx, -hy, -hz], [hx, -hy, hz], [-hx, -hy, hz]]),
+        ];
+        let mut positions = Vec::with_capacity(72);
+        let mut normals = Vec::with_capacity(72);
+        let mut uvs = Vec::with_capacity(48);
+        let mut indices = Vec::with_capacity(36);
+        for (fi, (n, vs)) in faces.iter().enumerate() {
+            let base = (fi * 4) as u32;
+            for (vi, v) in vs.iter().enumerate() {
+                positions.extend_from_slice(v);
+                normals.extend_from_slice(n);
+                uvs.extend_from_slice(&[if vi == 1 || vi == 2 { 1.0 } else { 0.0 }, if vi >= 2 { 1.0 } else { 0.0 }]);
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        Geometry { positions, normals, uvs, indices, groups: vec![], colors: vec![] }
+    };
+
+    // Dense 16x10 = 320-triangle emissive ceiling grid (`> ltree::MIN_STATIC = 256` so `lt_on()` is true!).
+    let emitter_grid_geom = || -> Geometry {
+        let (nx, nz) = (16usize, 10usize);
+        let mut positions = Vec::with_capacity(nx * nz * 12);
+        let mut normals = Vec::with_capacity(nx * nz * 12);
+        let mut uvs = Vec::with_capacity(nx * nz * 8);
+        let mut indices = Vec::with_capacity(nx * nz * 6);
+        for iz in 0..nz {
+            for ix in 0..nx {
+                let x = -2.2 + (ix as f32 + 0.5) * (4.4 / nx as f32);
+                let z = -2.8 + (iz as f32 + 0.5) * (3.6 / nz as f32);
+                let r = 0.055;
+                let base = (positions.len() / 3) as u32;
+                for p in [[x - r, 0.0, z - r], [x + r, 0.0, z - r], [x + r, 0.0, z + r], [x - r, 0.0, z + r]] {
+                    positions.extend_from_slice(&p);
+                    normals.extend_from_slice(&[0.0, -1.0, 0.0]);
+                    uvs.extend_from_slice(&[0.0, 0.0]);
+                }
+                indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+        }
+        Geometry { positions, normals, uvs, indices, groups: vec![], colors: vec![] }
+    };
+
+    let build_scene = || {
+        let mut w = World::default();
+        w.set_environment(crate::desc::Environment {
+            sky: sky(serde_json::json!({ "type": "color", "color": [0.0, 0.0, 0.0], "intensity": 0.0, "skyLightIntensity": 0.0 })),
+            ..w.environment.clone()
+        });
+        let mat = |rgb: [f32; 3], rough: f32, metal: f32, emit: f32| {
+            serde_json::from_value(serde_json::json!({
+                "name": "m",
+                "color": rgb,
+                "opacity": 1.0,
+                "metalness": metal,
+                "roughness": rough,
+                "emissive": [1.0, 0.9, 0.76],
+                "emissiveIntensity": emit,
+                "doubleSided": true
+            }))
+            .unwrap()
+        };
+        w.set_material(1, mat([0.82, 0.80, 0.76], 0.82, 0.0, 0.0)); // matte wall
+        w.set_material(2, mat([0.86, 0.88, 0.92], 0.16, 0.35, 0.0)); // glossy floor
+        w.set_material(3, mat([0.22, 0.24, 0.28], 0.90, 0.0, 0.0)); // foreground disocclusion pillar
+        w.set_material(4, mat([0.0, 0.0, 0.0], 1.0, 0.0, 22.0)); // 320-tri emitter ceiling
+
+        w.set_geometry(1, box_geom(3.2, 2.0, 0.06)).unwrap();
+        w.set_geometry(2, box_geom(3.2, 0.06, 3.2)).unwrap();
+        w.set_geometry(3, box_geom(0.38, 1.4, 0.18)).unwrap();
+        w.set_geometry(4, emitter_grid_geom()).unwrap();
+
+        let mesh = |g, m| Kind::Mesh { geometry: g, material: m, own_blas: false, materials: vec![] };
+        w.set_object(10, "back".into(), None, mesh(1, 1), true, false).unwrap();
+        w.set_transform(10, Vec3::new(0.0, 1.0, -2.6), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        w.set_object(11, "floor".into(), None, mesh(2, 2), true, false).unwrap();
+        w.set_transform(11, Vec3::new(0.0, -0.06, -0.6), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        w.set_object(12, "occluder".into(), None, mesh(3, 3), true, false).unwrap();
+        w.set_transform(12, Vec3::new(-0.35, 0.75, 0.45), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        w.set_object(13, "emit_grid".into(), None, mesh(4, 4), true, false).unwrap();
+        w.set_transform(13, Vec3::new(0.0, 2.15, 0.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+
+        for k in 0..14u32 {
+            let pt = serde_json::from_value(serde_json::json!({
+                "type": "point",
+                "color": [0.95, 0.85, 1.0],
+                "intensity": 1.4,
+                "range": 6.5,
+                "radius": 0.05,
+                "castShadow": true
+            }))
+            .unwrap();
+            w.set_object(40 + k, format!("pt{k}"), None, Kind::Light(pt), true, false).unwrap();
+            let x = -1.75 + (k % 7) as f32 * 0.58;
+            let z = -2.1 + (k / 7) as f32 * 1.15;
+            w.set_transform(40 + k, Vec3::new(x, 1.55, z), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        }
+
+        let fixed_exp = serde_json::json!({ "mode": "manual", "ev100": 2.4 });
+        w.set_object(4, "cam".into(), None, Kind::Camera(camera(54.0, None, fixed_exp)), true, false).unwrap();
+        w.set_transform(4, Vec3::new(0.0, 0.95, 2.35), glam::Quat::from_rotation_x(-0.08), Vec3::ONE).unwrap();
+        w.set_settings(Settings { camera: Some(4), ..Default::default() });
+        w
+    };
+
+    let (ow, oh) = (192u32, 108u32);
+    let run = |adaptive: bool| -> (Vec<u8>, Vec<u8>) {
+        let mut w = build_scene();
+        let mut live = LiveCore::new(open_gpu().unwrap(), &w, Path::new("."), &presets, ow, oh).unwrap();
+        w.take_changes();
+        live.adaptive_direct = adaptive;
+        live.bounces = 2;
+        live.post[1] = 0.0;
+        live.fixed_dt = Some(1.0 / 60.0);
+        live.set_scale(0.5);
+        live.set_reconstruction(Method::Builtin);
+        let steady = picture(&mut live, 56);
+        // Step camera laterally to disocclude background behind `occluder` on frame 1!
+        w.set_transform(4, Vec3::new(0.42, 0.95, 2.35), glam::Quat::from_rotation_x(-0.08), Vec3::ONE).unwrap();
+        assert!(!live.commit(&mut w).unwrap());
+        let disocc_f1 = picture(&mut live, 1);
+        (steady, disocc_f1)
+    };
+
+    let (st_off, dis_off) = run(false);
+    let (st_on, dis_on) = run(true);
+    let mean_luma = |im: &[u8]| -> f64 {
+        let npx = (ow * oh) as usize;
+        let mut s = 0.0;
+        for p in 0..npx {
+            s += 0.2126 * im[p * 4] as f64 + 0.7152 * im[p * 4 + 1] as f64 + 0.0722 * im[p * 4 + 2] as f64;
+        }
+        s / npx as f64
+    };
+    let (ls_off, ls_on) = (mean_luma(&st_off), mean_luma(&st_on));
+    let (ld_off, ld_on) = (mean_luma(&dis_off), mean_luma(&dis_on));
+    eprintln!(
+        "ADAPTIVE DIRECT RESERVOIR (192x108, scale=0.5, 320 emitters + 14 lights): steady off={ls_off:.3} on={ls_on:.3} | disocc_f1 off={ld_off:.3} on={ld_on:.3}"
+    );
+    assert!(ls_off > 20.0 && (ls_on - ls_off).abs() < ls_off * 0.025, "unbiased steady mean luminance matches within 2.5% ({ls_off:.3} vs {ls_on:.3})");
+    assert!(ld_off > 20.0 && (ld_on - ld_off).abs() < ld_off * 0.035, "disocclusion frame-1 luminance matches without dark lag ({ld_off:.3} vs {ld_on:.3})");
+}
