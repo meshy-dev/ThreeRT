@@ -482,6 +482,7 @@ var<private> dl_spec: vec3<f32>;
 // motion and static error (excess 1.71 / 1.86 / 2.20 -> 1.92 / 1.95 / 2.33, k = 1 SSIM 0.640 -> 0.620).
 var<private> dl_det: vec3<f32>;
 var<private> dl_det_spec: vec3<f32>;
+var<private> dl_sun_tag: f32;
 var<private> sampled_spec: bool;
 // The last BSDF sample went through the surface (glass: refraction, a delta lobe).
 var<private> sampled_trans: bool;

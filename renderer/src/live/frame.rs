@@ -153,7 +153,17 @@ pub(super) struct Profile {
 /// The kernel's dispatches a profile times apart, in the order a frame runs them: the output's guides, the camera
 /// hits, the paths, the radiance cache's ends (`finish`), the lights a camera hit resamples, and what else the
 /// trace's pass holds (the surface guides of a reconstruction that asks for them, the media's training).
-pub(super) const KERNEL_STAGES: [&str; 6] = ["guides", "first_hit", "paths", "finish", "direct", "rest"];
+pub(super) const KERNEL_STAGES: [&str; 9] = [
+    "guides",
+    "first_hit",
+    "paths",
+    "finish",
+    "direct_t",
+    "direct",
+    "indirect_t",
+    "indirect_s",
+    "rest",
+];
 
 /// A compute pass of the kernel's: its two bind groups set.
 fn kernel_compute_pass<'e>(e: &'e mut wgpu::CommandEncoder, label: &str, tw: Option<wgpu::ComputePassTimestampWrites>, scene: &wgpu::BindGroup, targets: &wgpu::BindGroup) -> wgpu::ComputePass<'e> {
@@ -523,16 +533,26 @@ impl LiveCore {
             p.misc[3] = k as f32;
             p.counts[2] = p.counts[2].min(self.bounces);
             p.counts[3] = p.counts[3].min(2);
+            let use_adaptive_guides = decoupled && k == 0 && self.adaptive_guides && self.rays && ih < h;
+            if use_adaptive_guides {
+                let gjx = ((guide_jitter.0.clamp(0.0, 1.0) * 4095.0).round() as u32) & 0xfff;
+                let gjy = ((guide_jitter.1.clamp(0.0, 1.0) * 4095.0).round() as u32) & 0xfff;
+                p.procs[3] = 1u32 | (gjx << 8) | (gjy << 20);
+            } else {
+                p.procs[3] = 0;
+            }
             self.sc.up.place(&mut p);
             self.targets.kernel.place(&mut p);
-            // (The guides' pass has the parameters first: it runs after what the frame prepares, before the paths.)
-            let gp = (decoupled && k == 0).then(|| {
+            // (The guides' pass has the parameters first when un-adapted; when adaptive, it runs inside `live trace`
+            // right after `paths` so it reuses `first_hits` and `direct_out` coherency without splitting submission.)
+            let gp = (decoupled && k == 0 && !use_adaptive_guides).then(|| {
                 let mut gp = p;
                 gp.jitter = [guide_jitter.0, guide_jitter.1, p.jitter[2], 0.0];
                 gp.size = [w, h, p.size[2], p.size[3]];
                 gp.counts2[2] = 0;
                 gp.ltile[0] = 0;
                 gp.ltile2[3] = 0;
+                gp.procs[3] = 0;
                 self.sc.up.place(&mut gp);
                 self.targets.kernel.place(&mut gp);
                 gp
@@ -608,7 +628,7 @@ impl LiveCore {
                 e = g.device.create_command_encoder(&Default::default());
             }
             {
-                let begin = |i: u32| (!decoupled).then_some(i);
+                let begin = |i: u32| gp.is_none().then_some(i);
                 let tw = match (&self.profile, &self.timer, timed) {
                     (Some(_), _, _) => stage(1),
                     (None, Some(t), Some(slot)) if k == 0 => Some(wgpu::ComputePassTimestampWrites { query_set: &t.queries, beginning_of_pass_write_index: begin(slot as u32 * TIMER_QUERIES), end_of_pass_write_index: Some(slot as u32 * TIMER_QUERIES + 1) }),
@@ -632,6 +652,15 @@ impl LiveCore {
                 }
                 pass.set_pipeline(&pipeline);
                 pass.dispatch_workgroups(iw.div_ceil(8), ih.div_ceil(8), 1);
+                if use_adaptive_guides {
+                    if split {
+                        drop(pass);
+                        staged |= 1;
+                        pass = kernel_compute_pass(&mut e, "live guides", stage(0), scene, targets);
+                    }
+                    pass.set_pipeline(&out_guides);
+                    pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+                }
                 // (Rows over every traced pixel: the invocations past the records' count leave at once.)
                 if let Some((f, _)) = &finish {
                     if split {
@@ -643,23 +672,38 @@ impl LiveCore {
                     pass.dispatch_workgroups(gpu::DEFERRED_ROW / 64, (iw * ih).div_ceil(gpu::DEFERRED_ROW), 1);
                 }
                 if apart || multi_ireuse {
-                    if split {
-                        drop(pass);
-                        staged |= 1 << 4;
-                        pass = kernel_compute_pass(&mut e, "direct", stage(4), scene, targets);
-                    }
                     if apart {
                         if let (Some(dt), true) = (&direct_temporal, multi_lreuse) {
+                            if split {
+                                drop(pass);
+                                staged |= 1 << 4;
+                                pass = kernel_compute_pass(&mut e, "direct_t", stage(4), scene, targets);
+                            }
                             pass.set_pipeline(dt);
                             pass.dispatch_workgroups(iw.div_ceil(8), ih.div_ceil(8), 1);
                             ran_lreuse = true;
+                        }
+                        if split {
+                            drop(pass);
+                            staged |= 1 << 5;
+                            pass = kernel_compute_pass(&mut e, "direct", stage(5), scene, targets);
                         }
                         pass.set_pipeline(&direct);
                         pass.dispatch_workgroups(iw.div_ceil(8), ih.div_ceil(8), 1);
                     }
                     if let (Some((it, isp)), true) = (&indirect_passes, multi_ireuse) {
+                        if split {
+                            drop(pass);
+                            staged |= 1 << 6;
+                            pass = kernel_compute_pass(&mut e, "indirect_t", stage(6), scene, targets);
+                        }
                         pass.set_pipeline(it);
                         pass.dispatch_workgroups(iw.div_ceil(8), ih.div_ceil(8), 1);
+                        if split {
+                            drop(pass);
+                            staged |= 1 << 7;
+                            pass = kernel_compute_pass(&mut e, "indirect_s", stage(7), scene, targets);
+                        }
                         pass.set_pipeline(isp);
                         pass.dispatch_workgroups(iw.div_ceil(8), ih.div_ceil(8), 1);
                         ran_ireuse = true;
@@ -674,8 +718,8 @@ impl LiveCore {
                     pass = kernel_compute_pass(&mut e, "media", Some(wgpu::ComputePassTimestampWrites { query_set: &p.grid.0, beginning_of_pass_write_index: Some(4), end_of_pass_write_index: Some(5) }), scene, targets);
                 } else if split && ((guides.is_some() && last) || media_train.is_some()) {
                     drop(pass);
-                    staged |= 1 << 5;
-                    pass = kernel_compute_pass(&mut e, "trace rest", stage(5), scene, targets);
+                    staged |= 1 << 8;
+                    pass = kernel_compute_pass(&mut e, "trace rest", stage(8), scene, targets);
                 }
                 if let (Some(guides), true) = (&guides, last) {
                     pass.set_pipeline(guides);

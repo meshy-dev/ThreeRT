@@ -450,18 +450,172 @@ fn first_hit(@builtin(global_invocation_id) gid: vec3<u32>) {
 // grid's. Two vec4s a pixel after the traced pixels' direct light in `direct_out` (`guide_at`): the light that is the
 // pixel's own (what it sees directly and that sun light) and the distance; the albedo and the normal (`dir_pack`).
 // P.size is the output's here.
+fn camera_ray_wh(gid: vec2<u32>, w: u32, h: u32, jx: f32, jy: f32, cam: vec4<f32>) -> CamRay {
+    let ndc = vec2<f32>((f32(gid.x) + jx) / f32(w) * 2.0 - 1.0, 1.0 - (f32(gid.y) + jy) / f32(h) * 2.0);
+    var d = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (ndc.x * P.cam_pos.w * P.cam_fwd.w) + P.cam_up.xyz * (ndc.y * P.cam_pos.w));
+    var o = P.cam_pos.xyz;
+    if (P.cam_right.w > 0.0) {
+        let focus = o + d * (P.cam_up.w / dot(d, P.cam_fwd.xyz));
+        let r = sqrt(cam.z) * P.cam_right.w;
+        let phi = 2.0 * PI * cam.w;
+        o += P.cam_right.xyz * (r * cos(phi)) + P.cam_up.xyz * (r * sin(phi));
+        d = normalize(focus - o);
+    }
+    return CamRay(o, d);
+}
+
+fn ray_tri_hit(o: vec3<f32>, d: vec3<f32>, ti: u32, inst: u32, part: u32) -> Hit {
+    var v0 = vec3<f32>(0.0);
+    var e1 = vec3<f32>(0.0);
+    var e2 = vec3<f32>(0.0);
+    if (has(F_INST) && inst != NO_INST) {
+        let r = instance_at(inst);
+        let ix = (tri_indices(ti) + vec3<u32>(r.info.z)) * VERTEX_VEC4;
+        let p0 = vertices[ix.x].xyz;
+        v0 = inst_vec(r, p0) + vec3<f32>(r.m0.w, r.m1.w, r.m2.w);
+        e1 = inst_vec(r, vertices[ix.y].xyz - p0);
+        e2 = inst_vec(r, vertices[ix.z].xyz - p0);
+    } else {
+        let ix = tri_indices(ti) * VERTEX_VEC4;
+        v0 = vertices[ix.x].xyz;
+        e1 = vertices[ix.y].xyz - v0;
+        e2 = vertices[ix.z].xyz - v0;
+    }
+    let pv = cross(d, e2);
+    let det = dot(e1, pv);
+    if (abs(det) < 1e-12) { return Hit(INF, 0xffffffffu, 0.0, 0.0, NO_INST, 0u); }
+    let inv = 1.0 / det;
+    let tv = o - v0;
+    let u = dot(tv, pv) * inv;
+    let qv = cross(tv, e1);
+    let v = dot(d, qv) * inv;
+    let t = dot(e2, qv) * inv;
+    if (t <= 0.0 || u < -1e-4 || v < -1e-4 || u + v > 1.0001) {
+        return Hit(INF, 0xffffffffu, 0.0, 0.0, NO_INST, 0u);
+    }
+    let uc = clamp(u, 0.0, 1.0);
+    let vc = clamp(v, 0.0, max(1.0 - uc, 0.0));
+    return Hit(t, ti, uc, vc, inst, part);
+}
+
 @compute @workgroup_size(8, 8, 1)
-fn guides(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let w = P.size.x;
-    let h = P.size.y;
+fn guides(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(workgroup_id) wg: vec3<u32>,
+) {
+    let adapt = P.procs.w != 0u && P.counts2.z > 0u;
+    let iw = P.size.x;
+    let ih = P.size.y;
+    let h = select(ih, P.counts2.z, adapt);
+    let w = select(iw, P.ltile2.z / max(h, 1u), adapt);
     if (gid.x >= w || gid.y >= h || direct_len() < 3u * P.ltile2.z) { return; }
+    let jx = select(P.jitter.x, f32((P.procs.w >> 8u) & 0xfffu) / 4095.0, adapt);
+    let jy = select(P.jitter.y, f32((P.procs.w >> 20u) & 0xfffu) / 4095.0, adapt);
+    let scale_xy = vec2<f32>(f32(iw), f32(ih)) / vec2<f32>(f32(max(w, 1u)), f32(max(h, 1u)));
     let pix = gid.y * w + gid.x;
     rng_start(gid.xy, P.size.z, P.size.w, 0u);
     cur_depth = 0u;
     mirror_path = false;
     rays_off = false;
-    let cr = camera_ray(gid.xy, rng4(rng_dim(D_CAMERA)));
-    var hit = trace(cr.o, cr.d, INF, TRACE_CLOSEST);
+    let cam_u = rng4(rng_dim(D_CAMERA));
+    var cr = camera_ray(gid.xy, cam_u);
+    if (adapt) {
+        cr = camera_ray_wh(gid.xy, w, h, jx, jy, cam_u);
+    }
+    // Workgroup-uniform rotating sentinel (`gcd(8, 11) = 1` across the 8 Halton jitter phases) keeps SIMD waves 100%
+    // coherent while visiting sub-pixel wires that slip between the 4 enclosing unjittered traced centers.
+    let sentinel_wg = (((wg.x * 3u + wg.y * 5u + (P.size.z >> 4u)) % 11u) == 0u);
+    let adapt_coh = adapt && P.cam_right.w <= 0.0 && iw > 0u && ih > 0u && first_len() >= 2u * iw * ih && !(sentinel_wg && P.counts2.x == 0u);
+    let tc = (vec2<f32>(gid.xy) + vec2<f32>(jx, jy)) * scale_xy;
+    let f0 = vec2<i32>(floor(tc - 0.5));
+    let c_px = vec2<i32>(floor(tc));
+    var coh_sky = false;
+    var coh_tri1 = false;
+    var all4_chain0 = false;
+    var all_surf = false;
+    var coh_umbra = false;
+    var coh_clear = false;
+    var d_min = INF;
+    var d_max = 0.0;
+    var tri0 = 0xffffffffu;
+    var inst0 = NO_INST;
+    var part0 = 0u;
+    var chain0 = 0u;
+    if (adapt_coh) {
+        let has_ch_buf = has_chain_room() && first_len() >= (2u + CHAIN_VECS) * iw * ih;
+        let has_sun_buf = P.counts2.x > 0u && direct_len() >= iw * ih;
+        coh_sky = !sentinel_wg;
+        coh_tri1 = !sentinel_wg;
+        all4_chain0 = true;
+        all_surf = true;
+        coh_umbra = P.counts2.x > 0u;
+        coh_clear = P.counts2.x > 0u;
+        for (var qk = 0u; qk < 4u; qk++) {
+            let qx = u32(clamp(f0.x + i32(qk & 1u), 0, i32(iw) - 1));
+            let qy = u32(clamp(f0.y + i32(qk >> 1u), 0, i32(ih) - 1));
+            let qp = qy * iw + qx;
+            let fh = first_load(qp);
+            if (qk == 0u) {
+                tri0 = fh.hit.tri;
+                inst0 = fh.hit.inst;
+                part0 = fh.hit.part;
+                chain0 = fh.chain;
+                if (tri0 == 0xffffffffu || is_proc(fh.hit)) {
+                    coh_tri1 = false;
+                }
+            } else {
+                coh_tri1 = coh_tri1 && fh.hit.tri == tri0 && fh.hit.inst == inst0 && fh.hit.part == part0 && fh.chain == chain0;
+            }
+            coh_sky = coh_sky && fh.hit.tri == 0xffffffffu;
+            all4_chain0 = all4_chain0 && fh.chain == 0u;
+            var eff_t = select(fh.hit.t, 0.0, fh.hit.tri == 0xffffffffu);
+            if (fh.chain > 0u && has_ch_buf) {
+                let cat = chain_at(qp);
+                let ch_s = hit_load(cat);
+                let ch_w = first_vec_load(cat + 2u).w;
+                eff_t = select(ch_w + ch_s.hit.t, 0.0, ch_s.hit.tri == 0xffffffffu);
+            }
+            if (eff_t > 0.0) {
+                d_min = min(d_min, eff_t);
+                d_max = max(d_max, eff_t);
+            } else {
+                all_surf = false;
+            }
+            if (has_sun_buf) {
+                let dw = direct_load(qp).w;
+                let st = select(dw, max(dw - f32(LT_NONE), 0.0), has(F_LISTS));
+                coh_umbra = coh_umbra && abs(st - 4.0) < 0.5;
+                coh_clear = coh_clear && abs(st - 8.0) < 0.5;
+            } else {
+                coh_umbra = false;
+                coh_clear = false;
+            }
+            if (!coh_sky && !coh_tri1 && !coh_umbra && !coh_clear) {
+                all4_chain0 = false;
+                break;
+            }
+        }
+    }
+    var hit = Hit(INF, 0xffffffffu, 0.0, 0.0, NO_INST, 0u);
+    var need_trace = !(coh_sky && !sentinel_wg);
+    if (need_trace && coh_tri1 && !sentinel_wg) {
+        let th = ray_tri_hit(cr.o, cr.d, tri0, inst0, part0);
+        var tri_ok = th.tri != 0xffffffffu;
+        if (tri_ok && has(F_MASKED) && has(F_INST) && inst0 != NO_INST) {
+            if ((row_word(instance_at(inst0).info.w, part0, 0u) & ROW_CUTOUT) != 0u) {
+                tri_ok = alpha_pass(tri0, inst0, part0, th.u, th.v, th.t);
+            }
+        }
+        if (tri_ok) {
+            hit = th;
+            need_trace = false;
+        }
+    }
+    // Single primary `trace` call site: avoids duplicating inlined `ray_query` state registers across branches on Metal.
+    if (need_trace) {
+        hit = trace(cr.o, cr.d, INF, TRACE_CLOSEST);
+    }
+    let same_prim1 = coh_tri1 && hit.tri == tri0 && hit.inst == inst0 && hit.part == part0;
     var o = cr.o;
     var d = cr.d;
     var thr = vec3<f32>(1.0);
@@ -469,32 +623,117 @@ fn guides(@builtin(global_invocation_id) gid: vec3<u32>) {
     var way = 0.0;
     var chain = 0u;
     var glass_chain = false;
+    var glass_rvec = vec3<f32>(0.0);
     var weight = vec3<f32>(1.0);
     var xf = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
     let cone_a = 2.0 * P.cam_pos.w / lod_height();
     var cone_w = 0.0;
     let pane_t = hit.t;
     let can_chain = has(F_MIRROR) || (has(F_GLASS) && approx(A_PATH_REG));
-    if (can_chain && P.jitter.z < 0.5) {
-        // (As `main` takes a chain from the first pass: the surface it shows, the light it added, what it left.)
-        let f = follow_mirrors(cr.o, cr.d, hit, min(MIRROR_CHAIN, max(P.counts.z, 1u) - 1u));
-        if (f.n > 0u) {
-            chain = f.n;
-            glass_chain = (f.c.flags & CHAIN_GLASS) != 0u;
-            way = f.c.way;
-            e0 += f.c.light;
-            weight = f.c.weight;
-            thr *= weight;
-            cone_w = cone_a * way;
-            o = f.c.o;
-            if (glass_chain) {
-                d = f.c.xf[0];
-                e0 += glass_fresnel_refl(cr.o + cr.d * pane_t, f.c.xf[1], pane_t, cone_a);
-            } else {
-                xf = f.c.xf;
-                d = transpose(xf) * d;
+    if (can_chain && P.jitter.z < 0.5 && hit.tri != 0xffffffffu) {
+        var fast_glass = false;
+        if (same_prim1 && chain0 > 0u && has(F_GLASS) && approx(A_PATH_REG) && has_chain_room() && first_len() >= (2u + CHAIN_VECS) * iw * ih) {
+            let cx = u32(clamp(c_px.x, 0, i32(iw) - 1));
+            let cy = u32(clamp(c_px.y, 0, i32(ih) - 1));
+            let c_pix = cy * iw + cx;
+            let ch0 = chain_load(c_pix, chain0);
+            if ((ch0.flags & CHAIN_GLASS) != 0u && (ch0.flags & CHAIN_BENT_GLASS) == 0u && !is_proc(ch0.seen)) {
+                var quad_same = true;
+                for (var qk = 0u; qk < 4u; qk++) {
+                    let qx = u32(clamp(f0.x + i32(qk & 1u), 0, i32(iw) - 1));
+                    let qy = u32(clamp(f0.y + i32(qk >> 1u), 0, i32(ih) - 1));
+                    let qp = qy * iw + qx;
+                    let qs = hit_load(chain_at(qp));
+                    if (qs.chain != ch0.flags || qs.hit.tri != ch0.seen.tri || qs.hit.inst != ch0.seen.inst || qs.hit.part != ch0.seen.part) {
+                        quad_same = false;
+                        break;
+                    }
+                }
+                if (quad_same) {
+                    let cr_c = camera_ray_wh(vec2<u32>(cx, cy), iw, ih, 0.5, 0.5, vec4<f32>(0.0));
+                    let t_pane_c = first_vec_load(c_pix * 2u).x;
+                    let p_pane = cr.o + cr.d * pane_t;
+                    let o_exit = p_pane + (ch0.o - (cr_c.o + cr_c.d * t_pane_c));
+                    let d_exit = normalize(cr.d + (ch0.xf[0] - cr_c.d));
+                    var seen_hit = Hit(INF, 0xffffffffu, 0.0, 0.0, NO_INST, 0u);
+                    var seen_ok = ch0.seen.tri == 0xffffffffu;
+                    if (!seen_ok) {
+                        let sh = ray_tri_hit(o_exit, d_exit, ch0.seen.tri, ch0.seen.inst, ch0.seen.part);
+                        seen_ok = sh.tri != 0xffffffffu;
+                        if (seen_ok && has(F_MASKED) && has(F_INST) && ch0.seen.inst != NO_INST) {
+                            if ((row_word(instance_at(ch0.seen.inst).info.w, ch0.seen.part, 0u) & ROW_CUTOUT) != 0u) {
+                                seen_ok = alpha_pass(ch0.seen.tri, ch0.seen.inst, ch0.seen.part, sh.u, sh.v, sh.t);
+                            }
+                        }
+                        seen_hit = sh;
+                    }
+                    if (seen_ok) {
+                        fast_glass = true;
+                        chain = chain0;
+                        glass_chain = true;
+                        way = max(pane_t + (ch0.way - t_pane_c), pane_t);
+                        e0 += ch0.light;
+                        weight = ch0.weight;
+                        thr *= weight;
+                        cone_w = cone_a * way;
+                        o = o_exit;
+                        d = d_exit;
+                        let r_len = length(ch0.xf[1]);
+                        if (r_len > 1e-3) {
+                            let td_p = tri_data(hit.tri, hit.inst, hit.part);
+                            var a_p = td_p.a;
+                            var e1_p = td_p.e1;
+                            var e2_p = td_p.e2;
+                            var side_p = 1.0;
+                            if (has(F_INST) && hit.inst != NO_INST) {
+                                let r_p = instance_at(hit.inst);
+                                e1_p = inst_vec(r_p, e1_p);
+                                e2_p = inst_vec(r_p, e2_p);
+                                a_p = inst_attr(r_p, a_p);
+                                side_p = inst_sign(r_p);
+                            }
+                            let w_p = 1.0 - hit.u - hit.v;
+                            var ng_p = normalize(cross(e1_p, e2_p)) * side_p;
+                            var n_p = normalize(a_p.n0.xyz * w_p + a_p.n1.xyz * hit.u + a_p.n2.xyz * hit.v);
+                            if (dot(ng_p, cr.d) >= 0.0) { ng_p = -ng_p; }
+                            if (dot(n_p, ng_p) < 0.0) { n_p = -n_p; }
+                            glass_rvec = reflect(cr.d, n_p) * r_len;
+                        }
+                        hit = seen_hit;
+                    }
+                }
             }
-            hit = f.c.seen;
+        }
+        var skip_chain = all4_chain0 && hit.inst == inst0 && hit.part == part0;
+        if (skip_chain && has(F_GLASS) && has(F_INST) && hit.inst != NO_INST) {
+            if ((row_word(instance_at(hit.inst).info.w, hit.part, 0u) & ROW_GLASS) != 0u) {
+                skip_chain = false;
+            }
+        }
+        if (!fast_glass && !skip_chain) {
+            // (As `main` takes a chain from the first pass: the surface it shows, the light it added, what it left.)
+            let f = follow_mirrors(cr.o, cr.d, hit, min(MIRROR_CHAIN, max(P.counts.z, 1u) - 1u));
+            if (f.n > 0u) {
+                chain = f.n;
+                glass_chain = (f.c.flags & CHAIN_GLASS) != 0u;
+                way = f.c.way;
+                e0 += f.c.light;
+                weight = f.c.weight;
+                thr *= weight;
+                cone_w = cone_a * way;
+                o = f.c.o;
+                if (glass_chain) {
+                    d = f.c.xf[0];
+                    glass_rvec = f.c.xf[1];
+                } else {
+                    xf = f.c.xf;
+                    d = transpose(xf) * d;
+                }
+                hit = f.c.seen;
+            }
+        }
+        if (glass_chain) {
+            e0 += glass_fresnel_refl(cr.o + cr.d * pane_t, glass_rvec, pane_t, cone_a);
         }
     }
     let miss = hit.tri == 0xffffffffu;
@@ -532,7 +771,17 @@ fn guides(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (any(s.emissive > vec3<f32>(0.0)) && (s.front || !s.card)) { e0 += thr * s.emissive; }
         if (P.counts2.x > 0u && !s.card) {
             let v = -d;
-            sun = thr * directional_only_light(s, lobes(s, max(dot(s.n, v), 1e-4)), v);
+            let lb_g = lobes(s, max(dot(s.n, v), 1e-4));
+            let d_band = 0.06 * max(d_max, 1e-3);
+            let depth_coh = adapt_coh && all_surf && (d_max - d_min) <= d_band
+                && first_t >= d_min - 0.5 * d_band && first_t <= d_max + 0.5 * d_band;
+            if (depth_coh && coh_umbra) {
+                sun = vec3<f32>(0.0);
+            } else if (depth_coh && coh_clear) {
+                sun = thr * directional_only_unoccluded(s, lb_g, v);
+            } else {
+                sun = thr * directional_only_light(s, lb_g, v);
+            }
         }
         if (chain > 0u) {
             // (Behind a mirror or glass chain, as the pixel sees it: the albedo under the chain's weight, the normal turned by mirrors.)
@@ -602,6 +851,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var glass0 = false;
     dl_det = vec3<f32>(0.0);
     dl_det_spec = vec3<f32>(0.0);
+    dl_sun_tag = 0.0;
     var specular_bounce = true;
     // Every bounce so far a delta sample off a smooth mirror or clear glass: an emitter the path then hits is seen
     // sharply (MetalFX denoised takes it as emission: upscaled, not denoised).
@@ -921,7 +1171,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (LIVE && depth == 0u && direct_len() >= P.size.x * P.size.y && !non_finite(dl_det) && !non_finite(dl_det_spec)) {
             radiance -= thr * dl_det;
             dl_spec = max(dl_spec - dl_det_spec, vec3<f32>(0.0));
-            if (P.misc.w < 0.5) { direct_store(gid.y * P.size.x + gid.x, vec4<f32>(thr * dl_det, select(0.0, f32(lt_fb), has(F_LISTS)))); }
+            let w_tag = select(dl_sun_tag, select(f32(lt_fb), f32(LT_NONE) + dl_sun_tag, lt_fb == LT_NONE), has(F_LISTS));
+            if (P.misc.w < 0.5) { direct_store(gid.y * P.size.x + gid.x, vec4<f32>(thr * dl_det, w_tag)); }
         }
 
         let l = sample_bsdf(s, lb, v);

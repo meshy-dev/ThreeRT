@@ -1095,6 +1095,28 @@ fn directional_only_light(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
     return sum;
 }
 
+fn directional_only_unoccluded(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
+    shadow_hole = false;
+    var sum = vec3<f32>(0.0);
+    for (var i = 0u; i < P.counts2.x; i++) {
+        let li = light_at(i);
+        let cos_max = li.dir.w;
+        let to_light = -li.dir.xyz;
+        let u = rng2(rng_sub(rng_dim(D_SUN), i));
+        if (all(li.color.rgb <= vec3<f32>(0.0))) { continue; }
+        let cos_t = 1.0 - u.x * (1.0 - cos_max);
+        let sin_t = sqrt(max(0.0, 1.0 - cos_t * cos_t));
+        let phi = 2.0 * PI * u.y;
+        let l = basis(to_light) * vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), cos_t);
+        let f = eval_bsdf_k(s, lb, v, l, li.x.y);
+        if (any(f > vec3<f32>(0.0))) {
+            let pdf_l = 1.0 / (2.0 * PI * (1.0 - cos_max));
+            sum += li.color.rgb * f * light_mis(pdf_l, s, lb, v, l);
+        }
+    }
+    return sum;
+}
+
 @if(last_sun && !last_direct) fn sun_light(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
     return directional_only_light(s, lb, v);
 }
@@ -1120,8 +1142,12 @@ fn direct_light(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
     dl_spec = vec3<f32>(0.0);
     let o = offset_origin(s.p, s.ng);
+    let sun_n = select(P.counts2.x, 0u, dl_part == DL_SAMPLED);
+    var sun_active = 0u;
+    var sun_umbra = true;
+    var sun_clear = true;
     // Directional lights: uniformly sampled cone (soft shadows), MIS against BSDF sampling.
-    for (var i = 0u; i < select(P.counts2.x, 0u, dl_part == DL_SAMPLED); i++) {
+    for (var i = 0u; i < sun_n; i++) {
         let li = light_at(i);
         let cos_max = li.dir.w;
         let to_light = -li.dir.xyz;
@@ -1133,21 +1159,37 @@ fn direct_light(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
         let l = tb * vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), cos_t);
         // A light gone black (a moon that has set, the sun at night) costs neither its BSDF nor its shadow ray.
         if (all(li.color.rgb <= vec3<f32>(0.0))) { continue; }
+        sun_active += 1u;
         let f = eval_bsdf_k(s, lb, v, l, li.x.y);
         if (any(f > vec3<f32>(0.0))) {
             let vis = light_vis(li.ext.w >= 0.5, light_origin(s, o, l), l, INF, rng_sub(rng_dim(D_SUN_VIS), i));
             if (any(vis > vec3<f32>(0.0))) {
+                sun_umbra = false;
+                if (any(vis < vec3<f32>(0.9999)) || (has(F_MASKED) && shadow_hole)) { sun_clear = false; }
                 let pdf_l = 1.0 / (2.0 * PI * (1.0 - cos_max));
                 let frac = split_frac;
                 let wgt = light_mis(pdf_l, s, lb, v, l);
-                sum += li.color.rgb * f * wgt * tr3(vis);
-                dl_spec += li.color.rgb * f * wgt * tr3(vis) * frac;
+                let v3 = tr3(vis);
+                sum += li.color.rgb * f * wgt * v3;
+                dl_spec += li.color.rgb * f * wgt * v3 * frac;
+            } else {
+                sun_clear = false;
             }
+        } else {
+            sun_clear = false;
+            if (two_sided(lb) || dot(s.ng, to_light) > -0.25) { sun_umbra = false; }
         }
     }
     if (cur_depth == 0u) {
         dl_det += sum;
         dl_det_spec += dl_spec;
+        if (sun_active == 0u || sun_umbra) {
+            dl_sun_tag = 4.0;
+        } else if (sun_clear) {
+            dl_sun_tag = 8.0;
+        } else {
+            dl_sun_tag = 0.0;
+        }
     }
     if (dl_part == DL_SUN) { return sum; }
     // gpu.rs `KernelSwitches::light_pick`: past the camera hit, the directional lights and one of the other kinds a

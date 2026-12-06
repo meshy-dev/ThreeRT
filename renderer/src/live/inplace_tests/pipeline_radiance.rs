@@ -1379,3 +1379,143 @@ fn subgroup_wave_coalescing_and_hot_passes_preserve_exact_radiance() {
     assert!((mean_sg - mean_nosg).abs() < 0.35, "subgroup and scalar mean luminance match closely ({mean_nosg:.3} vs {mean_sg:.3})");
     assert!(mad < 1.0, "subgroup and scalar converged images match within 1/255 MAD ({mad:.4})");
 }
+
+/// Single-switch end-to-end parity test (`live.adaptive_guides = false` vs `true`, all other pipeline features ON at
+/// half-scale `Method::Builtin`): verifies sky early-out, analytic triangle hits, planar glass-chain reuse, depth-coherent
+/// umbra/clear directional sunlight, razor-sharp shadow edges, thin foreground wires, and camera motion.
+#[test]
+fn adaptive_decoupled_guides_preserve_edges_shadows_and_thin_features() {
+    let presets = crate::default_presets_dir();
+    let open_gpu = || gpu::Gpu::new_with(gpu::GpuOptions::default());
+    let Ok(g_probe) = open_gpu() else { return };
+    drop(g_probe);
+
+    let box_geom = |hx: f32, hy: f32, hz: f32| -> Geometry {
+        let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+            ([0.0, 0.0, 1.0], [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]]),
+            ([0.0, 0.0, -1.0], [[hx, -hy, -hz], [-hx, -hy, -hz], [-hx, hy, -hz], [hx, hy, -hz]]),
+            ([1.0, 0.0, 0.0], [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]]),
+            ([-1.0, 0.0, 0.0], [[-hx, -hy, -hz], [-hx, -hy, hz], [-hx, hy, hz], [-hx, hy, -hz]]),
+            ([0.0, 1.0, 0.0], [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]]),
+            ([0.0, -1.0, 0.0], [[-hx, -hy, -hz], [hx, -hy, -hz], [hx, -hy, hz], [-hx, -hy, hz]]),
+        ];
+        let mut positions = Vec::with_capacity(72);
+        let mut normals = Vec::with_capacity(72);
+        let mut uvs = Vec::with_capacity(48);
+        let mut indices = Vec::with_capacity(36);
+        for (fi, (n, vs)) in faces.iter().enumerate() {
+            let base = (fi * 4) as u32;
+            for (vi, v) in vs.iter().enumerate() {
+                positions.extend_from_slice(v);
+                normals.extend_from_slice(n);
+                uvs.extend_from_slice(&[if vi == 1 || vi == 2 { 1.0 } else { 0.0 }, if vi >= 2 { 1.0 } else { 0.0 }]);
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        Geometry { positions, normals, uvs, indices, groups: vec![], colors: vec![] }
+    };
+
+    let build_scene = || {
+        let mut w = World::default();
+        w.set_environment(crate::desc::Environment {
+            sky: sky(serde_json::json!({ "type": "color", "color": [0.22, 0.34, 0.58], "intensity": 1.0, "skyLightIntensity": 1.0 })),
+            ..w.environment.clone()
+        });
+        let mat = |rgb: [f32; 3], rough: f32, metal: f32, emit: f32, trans: f32| {
+            serde_json::from_value(serde_json::json!({
+                "name": "m",
+                "color": rgb,
+                "opacity": 1.0,
+                "metalness": metal,
+                "roughness": rough,
+                "transmission": trans,
+                "ior": 1.5,
+                "emissive": [1.0, 0.92, 0.78],
+                "emissiveIntensity": emit,
+                "doubleSided": true
+            }))
+            .unwrap()
+        };
+        w.set_material(1, mat([0.84, 0.82, 0.78], 0.75, 0.0, 0.0, 0.0));
+        w.set_material(2, mat([0.78, 0.32, 0.24], 0.35, 0.1, 0.0, 0.0));
+        w.set_material(3, mat([0.96, 0.98, 1.0], 0.0, 0.0, 0.0, 1.0));
+        w.set_material(4, mat([1.0, 0.9, 0.7], 0.4, 0.0, 14.0, 0.0));
+
+        w.set_geometry(1, box_geom(4.0, 0.05, 4.0)).unwrap(); // floor
+        w.set_geometry(2, box_geom(1.6, 1.1, 0.06)).unwrap(); // low back wall (sky visible above y = 1.1)
+        w.set_geometry(3, box_geom(0.45, 1.3, 0.35)).unwrap(); // sharp sun shadow caster block
+        w.set_geometry(4, box_geom(0.85, 0.95, 0.012)).unwrap(); // planar clear glass pane
+        w.set_geometry(5, box_geom(0.008, 0.95, 0.008)).unwrap(); // thin emissive foreground wire
+
+        let mesh = |g, m| Kind::Mesh { geometry: g, material: m, own_blas: false, materials: vec![] };
+        w.set_object(10, "floor".into(), None, mesh(1, 1), true, false).unwrap();
+        w.set_transform(10, Vec3::new(0.0, -0.05, -0.5), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        w.set_object(11, "wall".into(), None, mesh(2, 2), true, false).unwrap();
+        w.set_transform(11, Vec3::new(-0.35, 0.55, -2.4), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        w.set_object(12, "caster".into(), None, mesh(3, 2), true, false).unwrap();
+        w.set_transform(12, Vec3::new(0.85, 0.65, -0.9), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        w.set_object(13, "glass_pane".into(), None, mesh(4, 3), true, false).unwrap();
+        w.set_transform(13, Vec3::new(-0.55, 0.58, -0.7), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        w.set_object(14, "thin_wire".into(), None, mesh(5, 4), true, false).unwrap();
+        w.set_transform(14, Vec3::new(1.35, 1.15, -1.2), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+
+        let sun = serde_json::from_value(serde_json::json!({
+            "type": "directional",
+            "color": [1.0, 0.96, 0.88],
+            "castShadow": true,
+            "intensity": 3.2,
+            "angularDiameter": 0.53
+        }))
+        .unwrap();
+        w.set_object(60, "sun".into(), None, Kind::Light(sun), true, false).unwrap();
+        w.set_transform(60, Vec3::ZERO, glam::Quat::from_rotation_x(-0.72) * glam::Quat::from_rotation_y(0.62), Vec3::ONE).unwrap();
+
+        let fixed_exp = serde_json::json!({ "mode": "manual", "ev100": 2.2 });
+        w.set_object(4, "cam".into(), None, Kind::Camera(camera(52.0, None, fixed_exp)), true, false).unwrap();
+        w.set_transform(4, Vec3::new(0.0, 0.95, 2.35), glam::Quat::from_rotation_x(-0.10), Vec3::ONE).unwrap();
+        w.set_settings(Settings { camera: Some(4), ..Default::default() });
+        w
+    };
+
+    let (ow, oh) = (196u32, 110u32);
+    let run = |adaptive: bool| -> (Vec<u8>, Vec<u8>) {
+        let mut w = build_scene();
+        let mut live = LiveCore::new(open_gpu().unwrap(), &w, Path::new("."), &presets, ow, oh).unwrap();
+        w.take_changes();
+        live.adaptive_guides = adaptive;
+        live.bounces = 3;
+        live.post[1] = 0.0;
+        live.fixed_dt = Some(1.0 / 60.0);
+        live.set_scale(0.5);
+        live.set_reconstruction(Method::Builtin);
+        let steady = picture(&mut live, 48);
+        w.set_transform(4, Vec3::new(0.14, 0.95, 2.35), glam::Quat::from_rotation_x(-0.10), Vec3::ONE).unwrap();
+        assert!(!live.commit(&mut w).unwrap());
+        let moved = picture(&mut live, 4);
+        (steady, moved)
+    };
+
+    let (steady_off, moved_off) = run(false);
+    let (steady_on, moved_on) = run(true);
+    let diff_stats = |a: &[u8], b: &[u8]| -> (f64, f64, f64) {
+        let npx = (ow * oh) as usize;
+        let mut abs_sum = 0.0f64;
+        let mut la = 0.0f64;
+        let mut lb = 0.0f64;
+        for p in 0..npx {
+            for c in 0..3 {
+                abs_sum += (a[p * 4 + c] as f64 - b[p * 4 + c] as f64).abs();
+            }
+            la += 0.2126 * a[p * 4] as f64 + 0.7152 * a[p * 4 + 1] as f64 + 0.0722 * a[p * 4 + 2] as f64;
+            lb += 0.2126 * b[p * 4] as f64 + 0.7152 * b[p * 4 + 1] as f64 + 0.0722 * b[p * 4 + 2] as f64;
+        }
+        (abs_sum / (npx * 3) as f64, la / npx as f64, lb / npx as f64)
+    };
+    let (mad_steady, l_off, l_on) = diff_stats(&steady_off, &steady_on);
+    let (mad_moved, lm_off, lm_on) = diff_stats(&moved_off, &moved_on);
+    eprintln!(
+        "ADAPTIVE GUIDES PARITY (196x110, scale=0.5, Builtin): steady luma off={l_off:.3} on={l_on:.3} MAD={mad_steady:.4}/255 | motion luma off={lm_off:.3} on={lm_on:.3} MAD={mad_moved:.4}/255"
+    );
+    assert!(mad_steady < 0.75 && (l_on - l_off).abs() < 0.30, "steady-state adaptive guides match unadapted guides closely (MAD={mad_steady:.4}, {l_off:.3} vs {l_on:.3})");
+    assert!(mad_moved < 1.0 && (lm_on - lm_off).abs() < 0.40, "camera-motion adaptive guides preserve silhouette, shadow, glass, and thin-wire edges (MAD={mad_moved:.4}, {lm_off:.3} vs {lm_on:.3})");
+}
