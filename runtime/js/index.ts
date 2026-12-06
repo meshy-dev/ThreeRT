@@ -11,8 +11,11 @@ import * as win from "./core/window.ts";
 import { installCanvas2D } from "./canvas2d.ts";
 import { installNet } from "./net.ts";
 import { installThreeRTCapabilities } from "./core/capabilities.ts";
+import { installOS } from "./os.ts";
+import { installWasm } from "./core/wasm.ts";
 
 export * from "./core/capabilities.ts";
+export type * from "./os.ts";
 
 let installed = false;
 
@@ -98,10 +101,14 @@ export function installRuntime() {
     print: () => {}, stop: () => {}, postMessage: () => {},
   });
 
+  // WebAssembly's promise APIs settle without the platform run loop (see core/wasm.ts)
+  installWasm();
+
   // optional native subsystems (only mounted when the host installs them on __native)
   if (__native.c2d) installCanvas2D();
   if (__native.net) installNet();
   installThreeRTCapabilities();
+  installOS(); // ThreeRT.os: app icons, wallpaper, appearance... (empty without __native.os)
 
   // Minimal document surface for libraries (three.js, UI helpers) without a browser DOM.
   const documentTarget = new events.EventTarget() as events.EventTarget & { _hidden?: boolean };

@@ -10,6 +10,8 @@
 //      heightfield shadows, NPR passes) registers through the generic `compute` and `extensions`
 //      registries rather than adding domain methods to core renderers.
 
+import type { OSAssets } from "../os.ts";
+
 export type PlatformId =
   | "macos"
   | "ios"
@@ -170,6 +172,8 @@ export interface ThreeRTCapabilitiesSnapshot {
   readonly installedRenderers: readonly RendererId[];
   readonly compute: ComputeCapabilities;
   readonly extensions: readonly { id: string; slot: ExtensionSlot }[];
+  /** OS asset providers the host implements (`ThreeRT.os`, runtime/js/os.ts); empty without one */
+  readonly os: readonly string[];
 }
 
 export interface ThreeRTRuntimeAPI {
@@ -191,6 +195,8 @@ export interface ThreeRTRuntimeAPI {
   ): T | Promise<T>;
   readonly compute: ComputeRegistry;
   readonly extensions: ExtensionRegistry;
+  /** the host OS's own assets (app icons, wallpaper, appearance, ...), mounted by installOS() */
+  readonly os?: OSAssets;
 }
 
 function hasAllFeatures(
@@ -410,6 +416,7 @@ export function createThreeRTRuntime(initialPlatform?: PlatformId): ThreeRTRunti
         installedRenderers: renderers.filter((r) => r.installed).map((r) => r.id),
         compute: { ...computeCaps },
         extensions: [...extensionsMap.values()].map((e) => ({ id: e.id, slot: e.slot })),
+        os: [...(api.os?.providers ?? [])],
       };
     },
     setPlatform(next) {
