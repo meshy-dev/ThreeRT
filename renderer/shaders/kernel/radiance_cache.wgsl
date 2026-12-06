@@ -260,6 +260,115 @@ fn cache_get(s: Surface, indirect: bool) -> vec4<f32> {
     return cache_get_cone(s, indirect, 0.0);
 }
 
+// Single-probe tangent-plane jittered + stochastic-level-dithered cache lookup for diffuse and matte secondary bounces,
+// matching `cache_sample_plane_d` and cascade blending in expectation while replacing 9..13 hash scans with 1..2.
+fn cache_get_stochastic(s: Surface, indirect: bool, cone_w: f32, rd: u32) -> vec4<f32> {
+    if (!cache_adaptive()) {
+        return cache_get_cone(s, indirect, cone_w);
+    }
+    let raw_lvl = cache_raw_lvl(s.p);
+    let lvl0 = i32(floor(raw_lvl));
+    let cell0 = exp2(f32(lvl0));
+    let inv_cell0 = exp2(f32(-lvl0));
+    let dir_code = cache_dir_code(s.ng);
+    let face_off = s.ng * CACHE_FACE;
+    let q0 = vec3<i32>(floor(s.p * inv_cell0 + face_off));
+    let center_slot = cache_find(cache_key_q(q0, lvl0, dir_code), false);
+    var prox = 0.0;
+    var e0 = vec4<f32>(0.0);
+    if (center_slot != 0xffffffffu) {
+        let v0 = cache_val_load(center_slot * 2u);
+        let w0 = floor(v0.w);
+        let iv0 = cache_val_load(center_slot * 2u + 1u);
+        prox = cache_decode_prox(iv0.w);
+        e0 = vec4<f32>(select(v0.rgb, iv0.rgb, vec3<bool>(indirect)), w0);
+    }
+    let u4 = rng4(rd);
+    if (prox > 0.14 && cone_w < 2.5 * cell0) {
+        let t2_raw = clamp((prox - 0.35) / 0.18, 0.0, 1.0);
+        let use_sub2 = prox > 0.35 && u4.z < t2_raw;
+        let fine_lvl = select(lvl0 - 1, lvl0 - 2, use_sub2);
+        let q_fine = vec3<i32>(floor(s.p * exp2(f32(-fine_lvl)) + face_off));
+        let e_fine = cache_entry(cache_key_q(q_fine, fine_lvl, dir_code), indirect);
+        let fine_mat = select(smoothstep(10.0, 36.0, e_fine.w), smoothstep(12.0, 44.0, e_fine.w), use_sub2);
+        if (fine_mat > 0.0 && e_fine.w >= CACHE_WARM) {
+            let tf = clamp((prox - 0.14) / 0.20, 0.0, 1.0) * fine_mat;
+            if (e0.w >= CACHE_WARM) {
+                return vec4<f32>(mix(e0.rgb, e_fine.rgb, tf), max(e0.w, e_fine.w));
+            }
+            return e_fine;
+        }
+        if (e0.w >= CACHE_WARM) { return e0; }
+    }
+
+    var target_lvl = raw_lvl;
+    if (!indirect && cone_w > 0.0 && prox < 0.12) {
+        let open_gain = 1.0 - prox / 0.12;
+        let fp = cone_w * 0.14 * open_gain;
+        let cone_lvl = log2(max(fp, CACHE_MIN_VOXEL));
+        target_lvl = clamp(max(raw_lvl, cone_lvl), raw_lvl, f32(lvl0) + 1.5);
+    }
+    let lo_lvl = i32(floor(target_lvl));
+    let f_lvl = fract(target_lvl);
+    var p_hi = smoothstep(0.45, 1.0, f_lvl);
+    if (lo_lvl == lvl0 && e0.w >= CACHE_WARM) {
+        p_hi = max(p_hi, clamp(1.0 - e0.w / (CACHE_WARM * 3.0), 0.0, 0.65));
+    }
+    let use_lvl = select(lo_lvl, lo_lvl + 1, u4.w < p_hi || (lo_lvl == lvl0 && e0.w < CACHE_WARM));
+    let cell = exp2(f32(use_lvl));
+    let inv_cell = exp2(f32(-use_lvl));
+    let a = abs(s.ng);
+    let sng = select(vec3<f32>(-1.0), vec3<f32>(1.0), s.ng >= vec3<f32>(0.0)) * max(a, vec3<f32>(0.5));
+    var t1: vec3<f32>;
+    var t2: vec3<f32>;
+    var uv: vec2<f32>;
+    if (a.x >= a.y && a.x >= a.z) {
+        t1 = vec3<f32>(-s.ng.y / sng.x, 1.0, 0.0);
+        t2 = vec3<f32>(-s.ng.z / sng.x, 0.0, 1.0);
+        uv = s.p.yz * inv_cell;
+    } else if (a.y >= a.z) {
+        t1 = vec3<f32>(1.0, -s.ng.x / sng.y, 0.0);
+        t2 = vec3<f32>(0.0, -s.ng.z / sng.y, 1.0);
+        uv = s.p.xz * inv_cell;
+    } else {
+        t1 = vec3<f32>(1.0, 0.0, -s.ng.x / sng.z);
+        t2 = vec3<f32>(0.0, 1.0, -s.ng.y / sng.z);
+        uv = s.p.xy * inv_cell;
+    }
+    let c0 = floor(uv - vec2<f32>(0.5)) + vec2<f32>(0.5);
+    let f = uv - c0;
+    let d0 = c0 - uv;
+    let ox = select(0.0, 1.0, u4.x < f.x);
+    let oy = select(0.0, 1.0, u4.y < f.y);
+    let p_tap = s.p + (t1 * (d0.x + ox) + t2 * (d0.y + oy)) * cell;
+    let q_tap = vec3<i32>(floor(p_tap * inv_cell + face_off));
+    var best = e0;
+    if (use_lvl == lvl0 && all(q_tap == q0)) {
+        if (best.w >= CACHE_WARM) { return best; }
+    } else {
+        let e_tap = cache_entry(cache_key_q(q_tap, use_lvl, dir_code), indirect);
+        if (e_tap.w >= CACHE_WARM) { return e_tap; }
+        if (best.w >= CACHE_WARM) { return best; }
+        if (e_tap.w > best.w) { best = e_tap; }
+    }
+    if (use_lvl != lo_lvl + 1) {
+        let e_hi = cache_entry(cache_key_lvl(s.p, s.ng, lo_lvl + 1), indirect);
+        if (e_hi.w > best.w) { best = e_hi; }
+        if (best.w >= CACHE_WARM) { return best; }
+    }
+    let e_finer = cache_entry(cache_key_lvl(s.p, s.ng, lvl0 - 1), indirect);
+    if (e_finer.w > best.w) { best = e_finer; }
+    if (best.w < CACHE_WARM) {
+        let e_c2 = cache_entry(cache_key_lvl(s.p, s.ng, lvl0 + 2), indirect);
+        if (e_c2.w > best.w) { best = e_c2; }
+    }
+    if (best.w < CACHE_WARM) {
+        let e_c4 = cache_entry(cache_key_lvl(s.p, s.ng, lvl0 + 4), indirect);
+        if (e_c4.w > best.w) { best = e_c4; }
+    }
+    return best;
+}
+
 // Fixed point: 2^21 units per firefly clamp, so 255 samples of up to 4 clamps per channel fit 32 bits.
 fn cache_fixed(e: vec3<f32>, rd: u32) -> vec3<u32> {
     return vec3<u32>(min(e, vec3<f32>(4.0 * P.misc.x)) * (2097152.0 / P.misc.x) + rng3(rd));
@@ -349,6 +458,32 @@ fn cache_reflectance(lb: Lobes) -> vec3<f32> {
     var r = lb.diffuse * lb.kd + lb.e_spec;
     if (has(F_GLASS)) { r += vec3<f32>(lb.e_glass); }
     if (has(F_COAT)) { return r * (1.0 - lb.e_coat) + lb.e_coat; }
+    return r;
+}
+
+// Analytic surface reflectance for secondary cache termination without materializing `Lobes` or reading `energy_at`.
+fn fast_cache_reflectance(s: Surface, nov: f32) -> vec3<f32> {
+    let t = select(0.0, s.transmission * (1.0 - s.metallic), has(F_GLASS));
+    let diffuse = s.base * (1.0 - s.metallic) * (1.0 - t);
+    var f0_s = 0.08 * s.specular;
+    if (has(F_GLASS) && t > 0.0) {
+        let rr = (s.ior - 1.0) / (s.ior + 1.0);
+        f0_s = rr * rr;
+    }
+    let f0 = mix(vec3<f32>(f0_s), s.base, s.metallic);
+    var e_spec = spec_terms(f0, env_brdf_approx(s.roughness, nov), P.misc.z).e;
+    let kd = 1.0 - e_spec;
+    if (has(F_GLASS) && t > 0.0) { e_spec *= 1.0 - t; }
+    var r = diffuse * kd + e_spec;
+    if (has(F_GLASS) && t > 0.0) {
+        let eta = select(1.0 / s.ior, s.ior, s.front);
+        r += vec3<f32>(t * fresnel_dielectric(nov, eta));
+    }
+    if (has(F_COAT) && s.coat > 0.0) {
+        let ec = env_brdf_approx(s.coat_rough, nov);
+        let e_coat = s.coat * (0.04 * ec.x + ec.y);
+        return r * (1.0 - e_coat) + e_coat;
+    }
     return r;
 }
 
@@ -476,12 +611,21 @@ fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert:
             if (k == 0u) { vtx0 = vx; } else { vtx1 = vx; }
             break;
         }
-        vx.refl = tr * cache_reflectance(lobes(s2, max(dot(s2.n, -l), 1e-4)));
+        if (fast_bounce_on()) {
+            vx.refl = tr * fast_cache_reflectance(s2, max(dot(s2.n, -l), 1e-4));
+        } else {
+            vx.refl = tr * cache_reflectance(lobes(s2, max(dot(s2.n, -l), 1e-4)));
+        }
         if (k == 0u) { vtx0 = vx; } else { vtx1 = vx; }
         // Every vertex is traced (each update carries `depth` more bounces into the cache, so multiple bounces build up
         // quickly); the path ends in the cache, or on a cold voxel in that vertex's direct light.
         if (k + 1u == depth) {
-            let c = cache_get_cone(s2, false, cone.x);
+            var c: vec4<f32>;
+            if (fast_bounce_on()) {
+                c = cache_get_stochastic(s2, false, cone.x, rng_sub(rng_dim(D_CACHE), 0x40000010u + k));
+            } else {
+                c = cache_get_cone(s2, false, cone.x);
+            }
             if (c.w >= CACHE_WARM) {
                 tail = c.rgb;
             } else {
@@ -510,9 +654,14 @@ fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert:
 // Bistro 9.05 ms with it, 8.87 without.)
 fn cache_end(s: Surface, d: vec3<f32>, cone: vec2<f32>, thr: vec3<f32>, depth: u32, train: bool, hit_light: bool, straight: bool, e_pre: vec4<f32>, have_e: bool) -> vec3<f32> {
     let v1 = -d;
-    let lb1 = lobes(s, max(dot(s.n, v1), 1e-4));
     var e = e_pre;
-    if (!have_e) { e = cache_get_cone(s, hit_light, cone.x); }
+    if (!have_e) {
+        if (fast_bounce_on() && !hit_light) {
+            e = cache_get_stochastic(s, hit_light, cone.x, rng_sub(rng_dim(D_CACHE), 0x40000001u));
+        } else {
+            e = cache_get_cone(s, hit_light, cone.x);
+        }
+    }
     if (train || e.w < CACHE_WARM) {
         // Training tiles trace deep (coherent: whole SIMD groups); scattered cold pixels one vertex.
         let fresh = cache_train(s, d, cone, select(1u, CACHE_DEPTH, train), train);
@@ -520,19 +669,21 @@ fn cache_end(s: Surface, d: vec3<f32>, cone: vec2<f32>, thr: vec3<f32>, depth: u
         if (e.w < CACHE_WARM) { e = vec4<f32>(select(fresh.total, fresh.total - fresh.direct, hit_light), 1.0); }
     }
     cur_depth = depth;
-    var c = thr * cache_reflectance(lb1) * e.rgb;
+    let nov1 = max(dot(s.n, v1), 1e-4);
+    var c: vec3<f32>;
+    if (fast_bounce_on() && !hit_light) {
+        c = thr * fast_cache_reflectance(s, nov1) * e.rgb;
+    } else {
+        let lb1 = lobes(s, nov1);
+        c = thr * cache_reflectance(lb1) * e.rgb;
+        if (hit_light) {
+            lights_only = true;
+            c += thr * direct_light(s, lb1, v1);
+            lights_only = false;
+        }
+    }
     // Resampled lights, not the exact loop camera hits get (that costs 2x here: mirror pixels are scattered).
     mirror_path = false;
-    // (The lights alone: the sky's light is in the cache's indirect part, whole. Its samples taken afresh
-    // here against the white-lobe ones the cache left out do not add up on a glossy surface: a white metal
-    // ground in a mirror read 0.80 of a uniform sky. The lights' still are: weights of two lobes, right for a
-    // Lambert surface and for small lights; as light samples alone they were fireflies on Kabukichō's wet
-    // street, flicker + 22 %.)
-    if (hit_light) {
-        lights_only = true;
-        c += thr * direct_light(s, lb1, v1);
-        lights_only = false;
-    }
     let lum = luminance(c);
     if (lum > P.misc.x && !straight) { c *= P.misc.x / lum; }
     return c;

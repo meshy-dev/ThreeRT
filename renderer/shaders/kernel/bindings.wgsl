@@ -70,6 +70,7 @@ const A_FAR_EMITTERS: u32 = 16u;   // the light tree proposes no emitter beyond 
 const A_CUTOUT_DEEP: u32 = 32u;    // of the cutouts a ray that sees (a camera ray, a mirror path's) meets, the CUTOUT_DEEP-th stands whole: the alpha is asked of those before it alone (`trace`, `trace_units`)
 const A_PATH_REG: u32 = 64u;       // normal-map mip variance roughness compensation, secondary-bounce roughness floor, clear-glass primary chain + outer Fresnel split, and reservoir / joint-guide specular reuse
 fn approx(a: u32) -> bool { return (APPROX & a) != 0u; }
+fn fast_bounce_on() -> bool { return LIVE && (P.procs.x & 4u) != 0u; }
 const CUTOUT_DEEP: u32 = 8u;
 // Features the scene uses (gpu::F_*): the rest is compiled out, so plain scenes pay nothing for them.
 override FEAT: u32 = 0xffffffffu;

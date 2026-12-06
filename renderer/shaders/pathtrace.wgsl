@@ -63,8 +63,14 @@ fn glass_pane_surface(o: vec3<f32>, d: vec3<f32>, h: Hit, m: Material, width: f3
         let fp = max(width, 1e-7);
         let lod = mesh_lod(mesh_density(e1, e2, a, m), fp * fp, max(abs(dot(ng, d)), 1e-3)) - LOD_BIAS;
         if (m.tex0.x >= 0) { base *= srgb_to_linear(tex(m.tex0.x, uv, lod).rgb); }
-        if (m.tex0.z >= 0) { rough *= tex(m.tex0.z, uv, lod).g; }
-        if (m.tex0.w >= 0) { metal *= tex(m.tex0.w, uv, lod).b; }
+        if (fast_bounce_on() && m.tex0.z >= 0 && m.tex0.z == m.tex0.w) {
+            let rm = tex(m.tex0.z, uv, lod);
+            rough *= rm.g;
+            metal *= rm.b;
+        } else {
+            if (m.tex0.z >= 0) { rough *= tex(m.tex0.z, uv, lod).g; }
+            if (m.tex0.w >= 0) { metal *= tex(m.tex0.w, uv, lod).b; }
+        }
         if (m.uv.z > 0.5) { trans *= tex(i32(m.uv.z) - 1, uv, lod).r; }
     }
     var s: Surface;
@@ -1114,8 +1120,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             @if(merged) { radiance += cache_end(s, d, vec2<f32>(width, cone_a), thr, depth, train, hit_light, straight, e_pre, have_e); }
             @if(!merged) {
                 // Here only what a warm voxel holds; a pixel with more to trace is left for `finish`.
+                let fast_b = fast_bounce_on();
                 var e = e_pre;
-                if (!have_e) { e = cache_get_cone(s, hit_light, width); }
+                if (!have_e) {
+                    if (fast_b && (!spec_lobe || rough0 >= 0.4)) {
+                        e = cache_get_stochastic(s, hit_light, width, rng_sub(rng_dim(D_CACHE), 0x40000001u));
+                    } else {
+                        e = cache_get_cone(s, hit_light, width);
+                    }
+                }
                 let later = hit_light || e.w < CACHE_WARM;
                 if (ir_eligible && depth == 1u && !spec_lobe && later) {
                     // Cold voxels (`e.w < CACHE_WARM`) stay on `finish`'s direct path so noisy 1-sample cache estimates
@@ -1173,7 +1186,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     }
                 }
                 if (!later) {
-                    let l2_base = cache_reflectance(lobes(s, max(dot(s.n, -d), 1e-4))) * e.rgb;
+                    let nov1 = max(dot(s.n, -d), 1e-4);
+                    var refl1: vec3<f32>;
+                    if (fast_b) {
+                        refl1 = fast_cache_reflectance(s, nov1);
+                    } else {
+                        refl1 = cache_reflectance(lobes(s, nov1));
+                    }
+                    let l2_base = refl1 * e.rgb;
                     var c = thr * l2_base;
                     var c_scale = 1.0;
                     let lum = luminance(c);
@@ -1300,6 +1320,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         cone_a += 2.0 * s.roughness * s.roughness;
         mirror_path = (depth == 0u || mirror_path) && s.roughness < MIRROR_ROUGHNESS && (sampled_spec || sampled_trans);
         delta_path = delta_path && s.roughness < DELTA_ROUGHNESS && (sampled_spec || sampled_trans);
+        if (fast_bounce_on() && depth == 0u && !spec_lobe && !through && !mirror_path) {
+            let thr_m = max(thr.x, max(thr.y, thr.z));
+            if (thr_m < 0.10) {
+                let train_seq0 = select(pcg(P.size.z), ((P.size.z >> 4u) + (P.size.z & 15u)) * 3u, cache_adaptive());
+                let on_train = cache_on() && (((gid.x >> 3u) + 3u * (gid.y >> 2u) + train_seq0) & CACHE_TRAIN_MASK) == 0u;
+                if (!on_train) {
+                    let q_b = max(thr_m * 10.0, 0.25);
+                    if (rng1(rng_sub(rng_dim(D_RR), 0x31u)) > q_b) {
+                        ir_w0 = 0.0;
+                        break;
+                    }
+                    thr /= q_b;
+                    ir_w0 /= q_b;
+                }
+            }
+        }
         if (depth >= P.counts.w) {
             let q = min(max(thr.x, max(thr.y, thr.z)), 0.95);
             if (rng1(rng_dim(D_RR)) > q) {

@@ -739,10 +739,13 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
     if (dot(n, ng) < 0.0) { n = -n; }
     let p = o + d * h.t;
 
+    let near = cur_depth == 0u || mirror_path;
+    let fast_b = fast_bounce_on();
+    let fast_sec = fast_b && !near;
     let uv = mesh_uv(a, m, h.u, h.v);
     let density = mesh_density(e1, e2, a, m);
     let fp = max(width, 1e-7);
-    let lod = mesh_lod(density, fp * fp, max(abs(dot(ng, d)), 1e-3)) - LOD_BIAS;
+    let lod = mesh_lod(density, fp * fp, max(abs(dot(ng, d)), 1e-3)) - LOD_BIAS + select(0.0, 2.5, fast_sec);
 
     var s: Surface;
     s.p = p;
@@ -756,8 +759,14 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
     var spec = m.params.z;
     if (has(F_TEX)) {
         if (m.tex0.x >= 0) { base *= srgb_to_linear(tex(m.tex0.x, uv, lod).rgb); }
-        if (m.tex0.z >= 0) { rough *= tex(m.tex0.z, uv, lod).g; }
-        if (m.tex0.w >= 0) { metal *= tex(m.tex0.w, uv, lod).b; }
+        if (fast_b && m.tex0.z >= 0 && m.tex0.z == m.tex0.w) {
+            let rm = tex(m.tex0.z, uv, lod);
+            rough *= rm.g;
+            metal *= rm.b;
+        } else {
+            if (m.tex0.z >= 0) { rough *= tex(m.tex0.z, uv, lod).g; }
+            if (m.tex0.w >= 0) { metal *= tex(m.tex0.w, uv, lod).b; }
+        }
     }
     s.emissive = emission(m, uv, lod) * obj_power(a);
     // three.js MeshBasicMaterial: its colour to camera rays and mirror-like paths, lit by nothing, lighting nothing.
@@ -768,9 +777,12 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
         metal = 0.0;
     }
     // Power just changed by a script / gameplay (objects[1].w = scene time of the edit): short history.
-    s.anim = P.time.x - object_at(object_of(a) * OBJECT_STRIDE + 1u).w < 0.5;
+    if (fast_sec) {
+        s.anim = false;
+    } else {
+        s.anim = P.time.x - object_at(object_of(a) * OBJECT_STRIDE + 1u).w < 0.5;
+    }
     // Detail that only matters where it is seen directly or in mirror-like reflections (puddles, glass, chrome).
-    let near = cur_depth == 0u || mirror_path;
     var nvar_a2 = 0.0;
     var pn_dev = 0.0;
     if (has(F_TEX) && m.tex0.y >= 0 && near) {
@@ -793,12 +805,21 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
     }
     if (has(F_FUNC) && m.tex1.w > 0) {
         let oi = object_of(a);
-        let tw = hit_tangent(td, h.inst, h.u, h.v);
-        var t = normalize(tw.xyz - n * dot(n, tw.xyz) + vec3<f32>(1e-9));
+        var t: vec3<f32>;
+        var b: vec3<f32>;
+        if (fast_sec) {
+            let bm = basis(n);
+            t = bm[0];
+            b = bm[1];
+        } else {
+            let tw = hit_tangent(td, h.inst, h.u, h.v);
+            t = normalize(tw.xyz - n * dot(n, tw.xyz) + vec3<f32>(1e-9));
+            b = cross(n, t) * tw.w;
+        }
         let nv = normalize(a.n0.xyz * w + a.n1.xyz * h.u + a.n2.xyz * h.v) * select(-1.0, 1.0, front || dot(a.n0.xyz, ng) > 0.0);
-        let i = MatIn(p, select(-nv, nv, dot(nv, ng) >= 0.0), ng, t, cross(n, t) * tw.w, mesh_uv(a, m, h.u, h.v), mesh_lod(density, 1.0, 1.0), -d,
+        let i = MatIn(p, select(-nv, nv, dot(nv, ng) >= 0.0), ng, t, b, mesh_uv(a, m, h.u, h.v), mesh_lod(density, 1.0, 1.0), -d,
                       object_at(oi * OBJECT_STRIDE).xyz, object_at(oi * OBJECT_STRIDE + 1u).xyz, P.time.x, P.time.y, P.time.z,
-                      log2(max(width, 1e-7)) - 0.5 * log2(max(abs(dot(ng, d)), 1e-3)), cur_depth, object_at(oi * OBJECT_STRIDE).w, near,
+                      log2(max(width, 1e-7)) - 0.5 * log2(max(abs(dot(ng, d)), 1e-3)) + select(0.0, 2.5, fast_sec), cur_depth, object_at(oi * OBJECT_STRIDE).w, near,
                       object_at(oi * OBJECT_STRIDE + 2u));
         let r = material_function(m.tex1.w - 1, i, m, MatOut(base, rough, metal, spec, s.emissive, n, m.base_color.a, false));
         base = r.base;

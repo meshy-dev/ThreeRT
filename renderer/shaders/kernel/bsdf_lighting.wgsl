@@ -23,6 +23,15 @@ fn energy_lookup(roughness: f32, nov: f32) -> vec2<f32> {
     return mix(mix(energy_node(i), energy_node(i + 1u), fx), mix(energy_node(i + ENERGY_N), energy_node(i + ENERGY_N + 1u), fx), y - f32(y0));
 }
 
+// Analytic split-sum directional albedo approximation for secondary cache reflectance (avoids four `energy_at` table loads).
+fn env_brdf_approx(roughness: f32, nov: f32) -> vec2<f32> {
+    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let r = clamp(roughness, 0.0, 1.0) * c0 + c1;
+    let a004 = min(r.x * r.x, exp2(-9.28 * clamp(nov, 0.0, 1.0))) * r.x + r.y;
+    return clamp(vec2<f32>(-1.04, 1.04) * a004 + r.zw, vec2<f32>(0.0), vec2<f32>(1.0));
+}
+
 // The specular lobe's Fresnel and energy terms for a reflectance at normal incidence `f0`, from the lobe's albedo terms
 // `e` (`energy_lookup`).
 // f90, the reflectance at grazing incidence: 1, fading to 0 as f0 falls below 2 %, less than any real material has, so
@@ -1134,6 +1143,22 @@ fn env_light(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>) -> vec3<f32> {
     if (any(f > vec3<f32>(0.0))) {
         let pdf_e = env_pdf(l);
         if (pdf_e > 0.0) {
+            if (fast_bounce_on()) {
+                var rad_e = env_radiance(l);
+                if (all(rad_e <= vec3<f32>(0.0))) { return vec3<f32>(0.0); }
+                let w_ub = select(power_heuristic(pdf_e, pdf_bsdf(s, lb, v, l)), 1.0, nee_alone || has(F_MASKED));
+                let ub = rad_e * f * (w_ub / pdf_e);
+                let um = max(ub.x, max(ub.y, ub.z));
+                let env_thr = 0.0012 * P.misc.x;
+                if (um < env_thr) {
+                    let q_e = max(um / max(env_thr, 1e-12), 0.05);
+                    if (rng1(rng_sub(rng_dim(D_ENV_VIS), 0x71u)) > q_e) { return vec3<f32>(0.0); }
+                    rad_e /= q_e;
+                }
+                let vis = sky_tr(light_origin(s, o, l), l, rng_dim(D_ENV_VIS));
+                if (any(vis > vec3<f32>(0.0))) { return rad_e * f * light_mis(pdf_e, s, lb, v, l) / pdf_e * tr3(vis); }
+                return vec3<f32>(0.0);
+            }
             let vis = sky_tr(light_origin(s, o, l), l, rng_dim(D_ENV_VIS));
             if (any(vis > vec3<f32>(0.0))) { return env_radiance(l) * f * light_mis(pdf_e, s, lb, v, l) / pdf_e * tr3(vis); }
         }
