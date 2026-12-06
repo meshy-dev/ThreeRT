@@ -14,6 +14,12 @@
 // atlas image plus a cell → UV map, so a scene of hundreds of icons is one texture and one draw.
 
 /** A provider is named after the call it enables (`ThreeRT.os.has("icons")` → iconAtlas / icon). */
+/** The DOM's `ImageBitmap` where the DOM library is in scope (pages, three.js), else its shape:
+ *  this module also compiles in ES-only projects (tools, consoles). */
+export type OSImage = typeof globalThis extends { ImageBitmap: { prototype: infer T } }
+  ? T
+  : { readonly width: number; readonly height: number; close(): void };
+
 export type OSProvider =
   | "apps" | "running" | "dock" | "icons" | "image" | "wallpaper" | "appearance" | "screens"
   | "windows" | "idleSeconds" | "power" | "sounds" | "playSound" | "desktopItems" | "user" | "emoji"
@@ -84,11 +90,11 @@ export interface OSWallpaper {
   /** the fill colour around a picture that does not cover the screen (sRGB 0..1) */
   fill: [number, number, number] | null;
   /** the picture, downscaled to `maxSize`; null when it could not be read */
-  image: ImageBitmap | null;
+  image: OSImage | null;
 }
 
 export interface IconAtlas {
-  image: ImageBitmap;
+  image: OSImage;
   /** cell side in px */
   cell: number;
   cols: number;
@@ -111,11 +117,11 @@ export interface OSAssets {
   /** the Dock's kept applications, in Dock order */
   dock(): OSApp[];
   /** one icon (see the source grammar in runtime/js/native.d.ts): an app, a path, a type, a symbol... */
-  icon(source: string | OSApp, options?: { size?: number }): Promise<ImageBitmap>;
+  icon(source: string | OSApp, options?: { size?: number }): Promise<OSImage>;
   /** many icons as one image: cells of `size` px, `cols` per row */
   iconAtlas(sources: readonly (string | OSApp)[], options?: { size?: number; cols?: number }): Promise<IconAtlas>;
   /** decode an image file with every codec the OS has (HEIC, ICNS, ...), longest side <= maxSize */
-  image(path: string, options?: { maxSize?: number }): Promise<ImageBitmap>;
+  image(path: string, options?: { maxSize?: number }): Promise<OSImage>;
   wallpaper(options?: { screen?: number; maxSize?: number }): Promise<OSWallpaper | null>;
   appearance(): OSAppearance;
   screens(): OSScreen[];
@@ -131,11 +137,11 @@ export interface OSAssets {
   captureAccess(options?: { prompt?: boolean }): boolean;
   /** a still of a screen (default the main one; this app's windows left out) or of one window;
    *  null without permission (never prompts: ask with captureAccess first) */
-  capture(source?: number | OSWindow | string, options?: { maxSize?: number }): Promise<ImageBitmap | null>;
+  capture(source?: number | OSWindow | string, options?: { maxSize?: number }): Promise<OSImage | null>;
   /** the system's preview of a file: a PDF's first page, an image, a video frame... */
-  thumbnail(path: string, options?: { size?: number }): Promise<ImageBitmap>;
+  thumbnail(path: string, options?: { size?: number }): Promise<OSImage>;
   /** an emoji (or any text) drawn with the system's colour-emoji font */
-  emoji(text: string, options?: { size?: number }): Promise<ImageBitmap>;
+  emoji(text: string, options?: { size?: number }): Promise<OSImage>;
   /** call `fn` with a fresh value whenever `read()` changes (polled; stop with the returned function) */
   watch<T>(read: () => T, fn: (value: T) => void, intervalMs?: number): () => void;
 }
@@ -154,9 +160,9 @@ function sourceOf(s: string | OSApp): string {
   return s.bundleId ? `app:${s.bundleId}` : s.path;
 }
 
-function bitmap(id: number, w: number, h: number): ImageBitmap {
+function bitmap(id: number, w: number, h: number): OSImage {
   const IB = (globalThis as any).ImageBitmap;
-  return new IB(id, w, h) as ImageBitmap;
+  return new IB(id, w, h) as OSImage;
 }
 
 function unavailable(what: string, platform: string): Error {
@@ -234,7 +240,7 @@ export function createOS(native: NativeOS | undefined): OSAssets {
     },
 
     image(path, options = {}) {
-      return new Promise<ImageBitmap>((resolve, reject) => {
+      return new Promise<OSImage>((resolve, reject) => {
         try {
           need("image").image(path, Math.max(1, Math.round(options.maxSize ?? 4096)), (id, w, h) => {
             if (id) resolve(bitmap(id, w, h));
@@ -248,7 +254,7 @@ export function createOS(native: NativeOS | undefined): OSAssets {
       if (!native || !has("wallpaper")) return null;
       const w = parse<{ path: string | null; fill: [number, number, number] | null } | null>(native.wallpaper(options.screen ?? 0), null);
       if (!w) return null;
-      let image: ImageBitmap | null = null;
+      let image: OSImage | null = null;
       if (w.path && has("image")) image = await os.image(w.path, { maxSize: options.maxSize ?? 2048 }).catch(() => null);
       return { path: w.path, fill: w.fill, image };
     },
@@ -283,7 +289,7 @@ export function createOS(native: NativeOS | undefined): OSAssets {
       });
     },
     thumbnail(path, options = {}) {
-      return new Promise<ImageBitmap>((resolve, reject) => {
+      return new Promise<OSImage>((resolve, reject) => {
         if (!native?.thumbnail || !has("thumbnail")) { reject(unavailable("thumbnail", info.platform)); return; }
         native.thumbnail(path, Math.max(16, Math.round(options.size ?? 256)), (id, w, h) => {
           if (id) resolve(bitmap(id, w, h));
@@ -307,12 +313,13 @@ export function createOS(native: NativeOS | undefined): OSAssets {
 
     watch(read, fn, intervalMs = 2000) {
       let last = JSON.stringify(read());
-      const t = setInterval(() => {
+      const timers = globalThis as unknown as { setInterval(f: () => void, ms: number): number; clearInterval(id: number): void };
+      const t = timers.setInterval(() => {
         const v = read();
         const s = JSON.stringify(v);
         if (s !== last) { last = s; fn(v); }
       }, Math.max(250, intervalMs));
-      return () => clearInterval(t);
+      return () => timers.clearInterval(t);
     },
   };
   return os;

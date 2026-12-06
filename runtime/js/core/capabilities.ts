@@ -10,8 +10,6 @@
 //      heightfield shadows, NPR passes) registers through the generic `compute` and `extensions`
 //      registries rather than adding domain methods to core renderers.
 
-import type { OSAssets } from "../os.ts";
-
 export type PlatformId =
   | "macos"
   | "ios"
@@ -195,8 +193,10 @@ export interface ThreeRTRuntimeAPI {
   ): T | Promise<T>;
   readonly compute: ComputeRegistry;
   readonly extensions: ExtensionRegistry;
-  /** the host OS's own assets (app icons, wallpaper, appearance, ...), mounted by installOS() */
-  readonly os?: OSAssets;
+  /** the host OS's own assets (app icons, wallpaper, appearance, ...): `OSAssets` from
+   *  runtime/js/os.ts, mounted by installOS(). Typed structurally here so this core module
+   *  (also compiled for consoles and packages, without the DOM library) does not depend on it. */
+  readonly os?: { readonly providers: ReadonlySet<string> };
 }
 
 function hasAllFeatures(
