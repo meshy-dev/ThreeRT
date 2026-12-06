@@ -6731,3 +6731,138 @@ fn adaptive_radiance_cache_resolves_crevices_and_stabilizes_multibounce() {
     eprintln!("ADAPTIVE CACHE power-off: {lit_before:.5} -> {lit_after:.5}");
     assert!(lit_after < lit_before * 0.12, "adaptive cache drains promptly after lighting edit ({lit_before:.5} -> {lit_after:.5})");
 }
+
+/// Hardware subgroup wave coalescing (`subgroups = Some(true)` in `pathtrace.wgsl` and `live.wgsl`) and hot-path
+/// register/bandwidth optimizations produce the same converged image as scalar mode (`subgroups = Some(false)`),
+/// including on non-multiple-of-8 render/output grids with auto-exposure, light tiles, radiance cache training,
+/// reservoir reuse, and decoupled half-scale reconstruction.
+#[test]
+fn subgroup_wave_coalescing_and_hot_passes_preserve_exact_radiance() {
+    let Ok(g_nosg) = gpu::Gpu::new_with(gpu::GpuOptions { subgroups: Some(false), ..Default::default() }) else { return };
+    let Ok(g_sg) = gpu::Gpu::new_with(gpu::GpuOptions { subgroups: Some(true), ..Default::default() }) else { return };
+    assert!(!g_nosg.subgroups, "subgroups=Some(false) disables subgroup codegen");
+    if g_sg.adapter.features().contains(wgpu::Features::SUBGROUP) && !g_sg.merged {
+        assert!(g_sg.subgroups, "subgroups=Some(true) enables subgroup codegen on SUBGROUP-capable native adapters");
+    }
+
+    let build_scene = || {
+        let mut w = World::default();
+        let mat = |rgb: [f32; 3], rough: f32, metal: f32, emit: f32| {
+            serde_json::from_value(serde_json::json!({
+                "name": "m",
+                "color": rgb,
+                "opacity": 1.0,
+                "metalness": metal,
+                "roughness": rough,
+                "emissive": [1.0, 0.9, 0.75],
+                "emissiveIntensity": emit,
+                "doubleSided": true
+            }))
+            .unwrap()
+        };
+        w.set_material(1, mat([0.82, 0.80, 0.76], 0.92, 0.0, 0.0));
+        w.set_material(2, mat([0.75, 0.25, 0.20], 0.88, 0.0, 0.0));
+        w.set_material(3, mat([0.86, 0.88, 0.92], 0.22, 0.35, 0.0));
+        w.set_material(4, mat([0.0, 0.0, 0.0], 1.0, 0.0, 28.0));
+        let quad = |s: f32| Geometry {
+            positions: vec![-s, -s, 0.0, s, -s, 0.0, s, s, 0.0, -s, s, 0.0],
+            normals: [0.0, 0.0, 1.0].repeat(4),
+            uvs: vec![0.0; 8],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            groups: vec![],
+            colors: vec![],
+        };
+        w.set_geometry(1, quad(3.0)).unwrap();
+        w.set_geometry(2, quad(0.35)).unwrap();
+        let mesh = |g, m| Kind::Mesh { geometry: g, material: m, own_blas: false, materials: vec![] };
+        w.set_object(10, "back".into(), None, mesh(1, 1), true, false).unwrap();
+        w.set_transform(10, Vec3::new(0.0, 1.2, -2.6), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        w.set_object(11, "floor".into(), None, mesh(1, 3), true, false).unwrap();
+        w.set_transform(11, Vec3::new(0.0, 0.0, 0.0), glam::Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2), Vec3::ONE).unwrap();
+        w.set_object(12, "crevice_wall".into(), None, mesh(1, 2), true, false).unwrap();
+        w.set_transform(12, Vec3::new(-1.8, 1.2, 0.0), glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2), Vec3::ONE).unwrap();
+        w.set_object(13, "emitter_panel".into(), None, mesh(2, 4), true, false).unwrap();
+        w.set_transform(13, Vec3::new(1.1, 2.0, -0.8), glam::Quat::from_rotation_y(-0.9), Vec3::ONE).unwrap();
+        for k in 0..12u32 {
+            let pt = serde_json::from_value(serde_json::json!({
+                "type": "point",
+                "color": [1.0, 0.85, 0.7],
+                "intensity": 1.6,
+                "range": 6.0,
+                "radius": 0.06,
+                "castShadow": true
+            }))
+            .unwrap();
+            w.set_object(30 + k, format!("pt{k}"), None, Kind::Light(pt), true, false).unwrap();
+            let x = -1.3 + (k % 4) as f32 * 0.85;
+            let z = -2.0 + (k / 4) as f32 * 0.95;
+            w.set_transform(30 + k, Vec3::new(x, 1.85, z), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        }
+        let sun = serde_json::from_value(serde_json::json!({
+            "type": "directional",
+            "color": [1.0, 0.96, 0.9],
+            "castShadow": true,
+            "intensity": 1.8,
+            "angularDiameter": 0.53
+        }))
+        .unwrap();
+        w.set_object(60, "sun".into(), None, Kind::Light(sun), true, false).unwrap();
+        w.set_transform(60, Vec3::ZERO, glam::Quat::from_rotation_x(-0.65) * glam::Quat::from_rotation_y(0.35), Vec3::ONE).unwrap();
+        let auto_exp = serde_json::json!({ "mode": "auto", "compensation": 0.0, "minEv100": -4, "maxEv100": 14 });
+        w.set_object(4, "cam".into(), None, Kind::Camera(camera(55.0, None, auto_exp)), true, false).unwrap();
+        w.set_transform(4, Vec3::new(0.15, 1.15, 2.55), glam::Quat::from_rotation_x(-0.08), Vec3::ONE).unwrap();
+        w.set_settings(Settings { camera: Some(4), ..Default::default() });
+        w
+    };
+
+    let presets = crate::default_presets_dir();
+    // Deliberately non-multiples of 8 (`164 x 94`, traced `82 x 47`) to exercise partial boundary workgroups.
+    let (ow, oh) = (164u32, 94u32);
+    let run = |g: gpu::Gpu| -> Vec<u8> {
+        let mut w = build_scene();
+        let mut live = LiveCore::new(g, &w, Path::new("."), &presets, ow, oh).unwrap();
+        w.take_changes();
+        live.bounces = 3;
+        live.post[1] = 0.0;
+        live.set_scale(0.5);
+        live.set_reconstruction(Method::Builtin);
+        let _ = picture(&mut live, 16);
+        // Trigger `live_lighting()` (`P.cache.z = 8.0`, `hist <= 48`) while coarse wall voxels receive >48 rays/frame,
+        // verifying `cache_resolve` keeps blend factor `a` convex in `[0, 1]` without exponential overshoot.
+        let sun2 = serde_json::from_value(serde_json::json!({
+            "type": "directional",
+            "color": [1.0, 0.96, 0.9],
+            "castShadow": true,
+            "intensity": 2.1,
+            "angularDiameter": 0.53
+        }))
+        .unwrap();
+        w.set_object(60, "sun".into(), None, Kind::Light(sun2), true, false).unwrap();
+        assert!(!live.commit(&mut w).unwrap());
+        picture(&mut live, 64)
+    };
+
+    let img_nosg = run(g_nosg);
+    let img_sg = run(g_sg);
+    assert_eq!(img_nosg.len(), img_sg.len());
+    let npx = (ow * oh) as usize;
+    let mut abs_sum = 0.0f64;
+    let mut lum_nosg = 0.0f64;
+    let mut lum_sg = 0.0f64;
+    for p in 0..npx {
+        let a = &img_nosg[p * 4..p * 4 + 3];
+        let b = &img_sg[p * 4..p * 4 + 3];
+        for c in 0..3 {
+            abs_sum += (a[c] as f64 - b[c] as f64).abs();
+        }
+        lum_nosg += 0.0722 * a[0] as f64 + 0.7152 * a[1] as f64 + 0.2126 * a[2] as f64;
+        lum_sg += 0.0722 * b[0] as f64 + 0.7152 * b[1] as f64 + 0.2126 * b[2] as f64;
+    }
+    let mad = abs_sum / (npx * 3) as f64;
+    let mean_nosg = lum_nosg / npx as f64;
+    let mean_sg = lum_sg / npx as f64;
+    eprintln!("SUBGROUP PARITY (164x94, scale=0.5): mean_luma nosg={mean_nosg:.3} sg={mean_sg:.3}, pixel_MAD={mad:.4}/255");
+    assert!(mean_sg > 25.0 && mean_sg < 195.0, "scene renders bounded lit auto-exposed image without cache overshoot (mean_sg={mean_sg:.3})");
+    assert!((mean_sg - mean_nosg).abs() < 0.35, "subgroup and scalar mean luminance match closely ({mean_nosg:.3} vs {mean_sg:.3})");
+    assert!(mad < 1.0, "subgroup and scalar converged images match within 1/255 MAD ({mad:.4})");
+}

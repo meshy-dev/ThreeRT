@@ -306,4 +306,17 @@ mod tests {
         assert_eq!(super::pass_storage_limit(true), crate::merged::NATIVE_STORAGE_BUFFERS);
         assert!(crate::merged::NATIVE_STORAGE_BUFFERS >= 16);
     }
+
+    #[test]
+    fn live_source_validates_with_and_without_subgroups() {
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+        let no_sg = Capabilities::all() - Capabilities::SUBGROUP - Capabilities::SUBGROUP_BARRIER;
+        for (subgroups, caps) in [(false, no_sg), (true, Capabilities::all())] {
+            let src = super::super::targets::live_source_for(subgroups);
+            let m = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("subgroups={subgroups}: {}", e.emit_to_string(&src)));
+            Validator::new(ValidationFlags::all(), caps)
+                .validate(&m)
+                .unwrap_or_else(|e| panic!("subgroups={subgroups}: {}", e.emit_to_string(&src)));
+        }
+    }
 }

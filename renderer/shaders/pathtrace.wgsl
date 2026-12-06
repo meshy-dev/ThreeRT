@@ -16,6 +16,7 @@
 //                         of `FEAT`, a pipeline-overridable constant
 //   merged                the merged binding layout (merged.rs: at most eight storage buffers a stage, a browser's)
 //   native_tier           hardware traversal with native per-stage storage headroom (gpu.rs `PipelineTier::Native`)
+//   subgroups             subgroup intrinsics enabled on this device (`wgpu::Features::SUBGROUP`)
 //   whole_tables          the seven typed tables read from the tables' buffer whole, as `merged` reads them, and
 //                         no views of their sections (gpu.rs `GpuOptions::table_views`: Android's drivers)
 //   guard                 the loop guard (gpu.rs `loop_guard_of`, `guard_loops`)
@@ -2454,12 +2455,7 @@ struct EmitCand {
     pdf_a: f32,
 };
 
-fn emit_target_ph(p: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, v: vec3<f32>, base_lum: f32, rough: f32, metal: f32, spec: f32, two_side: bool, idx: u32, bb: vec2<f32>) -> f32 {
-    if (idx >= P.counts.y) { return 0.0; }
-    let em = emitter_tri_at(idx);
-    let cr = cross(em.e1, em.e2);
-    let a2 = length(cr);
-    if (!(a2 > 0.0)) { return 0.0; }
+fn emit_target_ph_em(p: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, v: vec3<f32>, base_lum: f32, rough: f32, metal: f32, spec: f32, two_side: bool, em: EmitterTri, cr: vec3<f32>, a2: f32, bb: vec2<f32>) -> f32 {
     let ox = offset_origin(p, ng);
     let lp = em.v0 + em.e1 * bb.x + em.e2 * bb.y;
     let dl = lp - ox;
@@ -2478,6 +2474,15 @@ fn emit_target_ph(p: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, v: vec3<f32>, base_
         if (has(F_FUNC) && m.tex1.w > 0) { le = max(pw, 1e-3); } else { return 0.0; }
     }
     return le * fast_bsdf_lum(n, ng, v, l, base_lum, rough, metal, spec, 1.0, two_side) * cos_l / d2;
+}
+
+fn emit_target_ph(p: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, v: vec3<f32>, base_lum: f32, rough: f32, metal: f32, spec: f32, two_side: bool, idx: u32, bb: vec2<f32>) -> f32 {
+    if (idx >= P.counts.y) { return 0.0; }
+    let em = emitter_tri_at(idx);
+    let cr = cross(em.e1, em.e2);
+    let a2 = length(cr);
+    if (!(a2 > 0.0)) { return 0.0; }
+    return emit_target_ph_em(p, n, ng, v, base_lum, rough, metal, spec, two_side, em, cr, a2, bb);
 }
 
 fn draw_emitter_ris(x: vec3<f32>, n: vec3<f32>, m: u32, sf: Surface, lb: Lobes, v: vec3<f32>, fast_target: bool, rd: u32) -> EmitCand {
@@ -2506,7 +2511,7 @@ fn draw_emitter_ris(x: vec3<f32>, n: vec3<f32>, m: u32, sf: Surface, lb: Lobes, 
         if (!(a2 > 0.0)) { continue; }
         var ph = 0.0;
         if (fast_target) {
-            ph = emit_target_ph(sf.p, sf.n, sf.ng, v, sf_blum, sf.roughness, sf.metallic, sf.specular, false, ei, qb);
+            ph = emit_target_ph_em(sf.p, sf.n, sf.ng, v, sf_blum, sf.roughness, sf.metallic, sf.specular, false, em, cr, a2, qb);
         } else {
             let lp = em.v0 + em.e1 * qb.x + em.e2 * qb.y;
             let ln = cr / a2;
@@ -2624,17 +2629,17 @@ fn hg_phase(g: f32, c: f32) -> f32 {
     return (1.0 - g * g) / (4.0 * PI * d * sqrt(d));
 }
 
-// gpu.rs `KernelSwitches::last_sun`: the directional lights alone, as `direct_light` takes them (one shadow ray a
-// light), for the path's last vertex.
-@if(last_sun && !last_direct) fn sun_light(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
+// Directional lights alone, as `direct_light` takes them (one shadow ray a light): used by `guides` (avoids compiling
+// local lights, emitter trees, and sky sampling into the output-resolution guide pass).
+fn directional_only_light(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
     let o = offset_origin(s.p, s.ng);
     for (var i = 0u; i < P.counts2.x; i++) {
         let li = light_at(i);
-        if (all(li.color.rgb <= vec3<f32>(0.0))) { continue; }
         let cos_max = li.dir.w;
         let to_light = -li.dir.xyz;
         let u = rng2(rng_sub(rng_dim(D_SUN), i));
+        if (all(li.color.rgb <= vec3<f32>(0.0))) { continue; }
         let cos_t = 1.0 - u.x * (1.0 - cos_max);
         let sin_t = sqrt(max(0.0, 1.0 - cos_t * cos_t));
         let phi = 2.0 * PI * u.y;
@@ -2649,6 +2654,10 @@ fn hg_phase(g: f32, c: f32) -> f32 {
         }
     }
     return sum;
+}
+
+@if(last_sun && !last_direct) fn sun_light(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
+    return directional_only_light(s, lb, v);
 }
 
 // Whether the sky is light-sampled.
@@ -2765,6 +2774,37 @@ fn direct_light(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
         sum = sum_sun + (sum - sum_sun) * pick_w;
         dl_spec = spec_sun + (dl_spec - spec_sun) * pick_w;
     }
+    return sum;
+}
+
+// Camera-hit resampled lights alone (`DL_SAMPLED` for `direct`'s non-reservoir mirror/glass fallback, without compiling
+// directional sun cones or sky environment sampling into `direct`).
+fn direct_light_sampled(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
+    dl_part = DL_SAMPLED;
+    dl_spec = vec3<f32>(0.0);
+    let o = offset_origin(s.p, s.ng);
+    var sum = local_lights(s, lb, v, o, s.p, false, vec3<f32>(0.0), rng_dim(D_LOCAL));
+    var ne = s.n;
+    if (two_sided(lb)) { ne = vec3<f32>(0.0); }
+    mis_x = o;
+    mis_n = ne;
+    if (emitters_on() && P.counts.y > 0u) {
+        var es: ES;
+        if (lt_on()) { es = sample_emitter_ris(o, ne, u32(P.ltree.w), s, lb, v, rng_dim(D_EMIT)); } else if (seen_directly()) { es = sample_emitter_ris(o, ne, EMIT_RIS_M, s, lb, v, rng_dim(D_EMIT)); } else if (P.light_lod.w > 0.0) { es = sample_emitter_ris(o, ne, 2u, s, lb, v, rng_dim(D_EMIT)); } else { es = sample_emitter(o, ne, rng_dim(D_EMIT)); }
+        if (es.pdf_w > 0.0) {
+            let f = eval_bsdf(s, lb, v, es.l);
+            if (any(f > vec3<f32>(0.0))) {
+                let vis = emitter_tr(light_origin(s, o, es.l), es.l, es.dist * 0.999, rng_dim(D_EMIT_VIS));
+                if (vis > 0.0) {
+                    let frac = split_frac;
+                    let wgt = light_mis(es.pdf_w, s, lb, v, es.l) * tr1(vis);
+                    sum += es.le * f * wgt * es.w;
+                    dl_spec += es.le * f * wgt * es.w * frac;
+                }
+            }
+        }
+    }
+    dl_part = DL_ALL;
     return sum;
 }
 
@@ -3862,10 +3902,9 @@ fn cache_entry(k: vec2<u32>, indirect: bool) -> vec4<f32> {
 
 // 4-tap bilinear lookup projected strictly onto the local surface tangent plane `dot(p_tap - p, ng) == 0`, renormalizing
 // over populated surface neighbours so wall borders and corners never bleed across empty cells or thin partitions.
-fn cache_sample_plane(p: vec3<f32>, ng: vec3<f32>, lvl: i32, indirect: bool) -> vec4<f32> {
+fn cache_sample_plane_d(p: vec3<f32>, ng: vec3<f32>, lvl: i32, dir_code: u32, indirect: bool) -> vec4<f32> {
     let cell = exp2(f32(lvl));
     let inv_cell = exp2(f32(-lvl));
-    let dir_code = cache_dir_code(ng);
     let a = abs(ng);
     let sng = select(vec3<f32>(-1.0), vec3<f32>(1.0), ng >= vec3<f32>(0.0)) * max(a, vec3<f32>(0.5));
     var t1: vec3<f32>;
@@ -3891,7 +3930,6 @@ fn cache_sample_plane(p: vec3<f32>, ng: vec3<f32>, lvl: i32, indirect: bool) -> 
     var rgb_sum = vec3<f32>(0.0);
     var w_sum = 0.0;
     var hist_sum = 0.0;
-    var bw_valid = 0.0;
     for (var j = 0u; j < 4u; j++) {
         let ox = f32(j & 1u);
         let oy = f32(j >> 1u);
@@ -3936,7 +3974,10 @@ fn cache_get_cone(s: Surface, indirect: bool, cone_w: f32) -> vec4<f32> {
     let raw_lvl = cache_raw_lvl(s.p);
     let lvl0 = i32(floor(raw_lvl));
     let cell0 = exp2(f32(lvl0));
-    let center_slot = cache_find(cache_key_lvl(s.p, s.ng, lvl0), false);
+    let inv_cell0 = exp2(f32(-lvl0));
+    let dir_code = cache_dir_code(s.ng);
+    let q0 = vec3<i32>(floor(s.p * inv_cell0 + s.ng * CACHE_FACE));
+    let center_slot = cache_find(cache_key_q(q0, lvl0, dir_code), false);
     var prox = 0.0;
     if (center_slot != 0xffffffffu) {
         prox = cache_decode_prox(cache_val_load(center_slot * 2u + 1u).w);
@@ -3946,11 +3987,11 @@ fn cache_get_cone(s: Surface, indirect: bool, cone_w: f32) -> vec4<f32> {
     // only once child levels have accumulated sufficient sample maturity (`>= 12..40` samples) so sparse sub-voxels never
     // inject low-sample variance over a converged parent voxel.
     if (prox > 0.14 && cone_w < 2.5 * cell0) {
-        let e_base = cache_sample_plane(s.p, s.ng, lvl0, indirect);
-        var e_fine = cache_sample_plane(s.p, s.ng, lvl0 - 1, indirect);
+        let e_base = cache_sample_plane_d(s.p, s.ng, lvl0, dir_code, indirect);
+        var e_fine = cache_sample_plane_d(s.p, s.ng, lvl0 - 1, dir_code, indirect);
         var fine_mat = smoothstep(10.0, 36.0, e_fine.w);
         if (prox > 0.35) {
-            let e_sub2 = cache_sample_plane(s.p, s.ng, lvl0 - 2, indirect);
+            let e_sub2 = cache_sample_plane_d(s.p, s.ng, lvl0 - 2, dir_code, indirect);
             let sub2_mat = smoothstep(12.0, 44.0, e_sub2.w);
             if (sub2_mat > 0.0) {
                 let t2 = clamp((prox - 0.35) / 0.18, 0.0, 1.0) * sub2_mat;
@@ -3978,10 +4019,10 @@ fn cache_get_cone(s: Surface, indirect: bool, cone_w: f32) -> vec4<f32> {
     }
     let lo_lvl = i32(floor(target_lvl));
     let f_lvl = fract(target_lvl);
-    var best = cache_sample_plane(s.p, s.ng, lo_lvl, indirect);
+    var best = cache_sample_plane_d(s.p, s.ng, lo_lvl, dir_code, indirect);
     let hi_blend = smoothstep(0.45, 1.0, f_lvl);
     if (hi_blend > 0.01 || best.w < CACHE_WARM * 2.5) {
-        let e_hi = cache_sample_plane(s.p, s.ng, lo_lvl + 1, indirect);
+        let e_hi = cache_sample_plane_d(s.p, s.ng, lo_lvl + 1, dir_code, indirect);
         if (e_hi.w >= CACHE_WARM) {
             if (best.w >= CACHE_WARM) {
                 let warm_pull = clamp(1.0 - best.w / (CACHE_WARM * 3.0), 0.0, 0.65);
@@ -3996,14 +4037,14 @@ fn cache_get_cone(s: Surface, indirect: bool, cone_w: f32) -> vec4<f32> {
     }
     if (best.w >= CACHE_WARM) { return best; }
 
-    let e_finer = cache_sample_plane(s.p, s.ng, lvl0 - 1, indirect);
+    let e_finer = cache_sample_plane_d(s.p, s.ng, lvl0 - 1, dir_code, indirect);
     if (e_finer.w > best.w) { best = e_finer; }
     if (best.w < CACHE_WARM) {
-        let e_c2 = cache_sample_plane(s.p, s.ng, lvl0 + 2, indirect);
+        let e_c2 = cache_sample_plane_d(s.p, s.ng, lvl0 + 2, dir_code, indirect);
         if (e_c2.w > best.w) { best = e_c2; }
     }
     if (best.w < CACHE_WARM) {
-        let e_c4 = cache_sample_plane(s.p, s.ng, lvl0 + 4, indirect);
+        let e_c4 = cache_sample_plane_d(s.p, s.ng, lvl0 + 4, dir_code, indirect);
         if (e_c4.w > best.w) { best = e_c4; }
     }
     return best;
@@ -4019,18 +4060,61 @@ fn cache_fixed(e: vec3<f32>, rd: u32) -> vec3<u32> {
 }
 
 fn cache_add_prox(i: u32, total: vec3<f32>, indirect: vec3<f32>, prox: f32) {
-    if (i == 0xffffffffu || non_finite(total) || non_finite(indirect)) { return; }
-    if (cache_acc_add(i * 8u + 6u, 1u) >= CACHE_FRAME_CAP) { return; }
-    let a = cache_fixed(total, rng_sub(rng_dim(D_CACHE), i * 2u));
-    let b = cache_fixed(indirect, rng_sub(rng_dim(D_CACHE), i * 2u + 1u));
-    cache_acc_add(i * 8u, a.x);
-    cache_acc_add(i * 8u + 1u, a.y);
-    cache_acc_add(i * 8u + 2u, a.z);
-    cache_acc_add(i * 8u + 3u, b.x);
-    cache_acc_add(i * 8u + 4u, b.y);
-    cache_acc_add(i * 8u + 5u, b.z);
-    let pq = u32(clamp(prox, 0.0, 1.0) * 4096.0 + 0.5);
-    if (pq > 0u) { cache_acc_add(i * 8u + 7u, pq); }
+    var rem_i = select(i, 0xffffffffu, i == 0xffffffffu || non_finite(total) || non_finite(indirect));
+    @if(subgroups) {
+        if (subgroupAll(rem_i == 0xffffffffu)) { return; }
+    }
+    @if(!subgroups) {
+        if (rem_i == 0xffffffffu) { return; }
+    }
+    var a = vec3<u32>(0u);
+    var b = vec3<u32>(0u);
+    var pq = 0u;
+    if (rem_i != 0xffffffffu) {
+        a = cache_fixed(total, rng_sub(rng_dim(D_CACHE), rem_i * 2u));
+        b = cache_fixed(indirect, rng_sub(rng_dim(D_CACHE), rem_i * 2u + 1u));
+        pq = u32(clamp(prox, 0.0, 1.0) * 4096.0 + 0.5);
+    }
+    @if(subgroups) {
+        // Contention-gated wave coalescing: only runs cross-lane reduction when >= 4 lanes in the SIMD group collide on
+        // the exact same voxel (`coarse` / coherent training tiles), leaving non-conflicting scattered updates on parallel L2 atomics.
+        let tgt = subgroupMin(rem_i);
+        if (tgt == 0xffffffffu) { return; }
+        let hit = rem_i == tgt;
+        let cnt = subgroupAdd(select(0u, 1u, hit));
+        if (cnt >= 4u) {
+            let rank = subgroupExclusiveAdd(select(0u, 1u, hit));
+            var prev = 0u;
+            if (hit && rank == 0u) {
+                prev = cache_acc_add(tgt * 8u + 6u, cnt);
+            }
+            let base_n = subgroupOr(select(0u, prev, hit && rank == 0u));
+            let fit = hit && (base_n + rank < CACHE_FRAME_CAP);
+            let sa = subgroupAdd(select(vec3<u32>(0u), a, vec3<bool>(fit)));
+            let sb = subgroupAdd(select(vec3<u32>(0u), b, vec3<bool>(fit)));
+            let sp = subgroupAdd(select(0u, pq, fit));
+            if (fit && rank == 0u) {
+                let dst = tgt * 8u;
+                cache_acc_add(dst, sa.x);
+                cache_acc_add(dst + 1u, sa.y);
+                cache_acc_add(dst + 2u, sa.z);
+                cache_acc_add(dst + 3u, sb.x);
+                cache_acc_add(dst + 4u, sb.y);
+                cache_acc_add(dst + 5u, sb.z);
+                if (sp > 0u) { cache_acc_add(dst + 7u, sp); }
+            }
+            if (hit) { return; }
+        }
+    }
+    if (cache_acc_add(rem_i * 8u + 6u, 1u) >= CACHE_FRAME_CAP) { return; }
+    let dst = rem_i * 8u;
+    cache_acc_add(dst, a.x);
+    cache_acc_add(dst + 1u, a.y);
+    cache_acc_add(dst + 2u, a.z);
+    cache_acc_add(dst + 3u, b.x);
+    cache_acc_add(dst + 4u, b.y);
+    cache_acc_add(dst + 5u, b.z);
+    if (pq > 0u) { cache_acc_add(dst + 7u, pq); }
 }
 
 fn cache_add(i: u32, total: vec3<f32>, indirect: vec3<f32>) {
@@ -4064,21 +4148,49 @@ fn cache_reflectance(lb: Lobes) -> vec3<f32> {
 
 struct Fresh { total: vec3<f32>, direct: vec3<f32> };
 
+struct TrainVtx {
+    slot: u32,
+    sub1: u32,
+    sub2: u32,
+    coarse1: u32,
+    c2: u32,
+    c4: u32,
+    prox: f32,
+    direct: vec3<f32>,
+    gather: vec3<f32>,
+    refl: vec3<f32>,
+};
+
+fn cache_commit_vtx(vx: TrainVtx, valid_v: bool, adapt: bool, e_in: vec3<f32>) -> vec3<f32> {
+    var e = e_in;
+    var ind_e = vec3<f32>(0.0);
+    var px = 0.0;
+    if (valid_v) {
+        e = vx.gather + vx.refl * e;
+        let lum = luminance(e);
+        let tcl = CACHE_TRAIN_CLAMP * P.misc.x;
+        if (lum > tcl) { e *= tcl / lum; }
+        ind_e = max(e - vx.direct, vec3<f32>(0.0));
+        px = vx.prox;
+    }
+    cache_add_prox(select(0xffffffffu, vx.slot, valid_v), e, ind_e, px);
+    if (adapt) {
+        cache_add_prox(select(0xffffffffu, vx.sub1, valid_v), e, ind_e, px);
+        cache_add_prox(select(0xffffffffu, vx.sub2, valid_v), e, ind_e, px);
+        cache_add_prox(select(0xffffffffu, vx.coarse1, valid_v), e, ind_e, px * 0.5);
+    }
+    cache_add_prox(select(0xffffffffu, vx.c2, valid_v), e, ind_e, 0.0);
+    cache_add_prox(select(0xffffffffu, vx.c4, valid_v), e, ind_e, 0.0);
+    return e;
+}
+
 // A fresh irradiance / π estimate at surface s0 (reached along d0; ray-cone width there + spread) and its direct part,
 // by a path of `depth` (1 ..= CACHE_DEPTH) vertices, also added to the cache at each of them.
 // `insert`: whether the path's voxels are inserted when absent (training tiles), or only trained when present (a
 // cold pixel's fresh estimate).
 fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert: bool) -> Fresh {
-    var slot: array<u32, CACHE_DEPTH>;
-    var sub1: array<u32, CACHE_DEPTH>;
-    var sub2: array<u32, CACHE_DEPTH>;
-    var coarse1: array<u32, CACHE_DEPTH>;
-    var coarse: array<u32, 4>; // each vertex's voxels two and four levels coarser (4 and 16 times the size)
-    var prox_arr: array<f32, CACHE_DEPTH>;
-    // Per vertex: its direct light; that + the emission / sky its ray brought back; what the next vertex reflects.
-    var direct: array<vec3<f32>, CACHE_DEPTH>;
-    var gather: array<vec3<f32>, CACHE_DEPTH>;
-    var refl: array<vec3<f32>, CACHE_DEPTH>;
+    var vtx0 = TrainVtx(0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0.0, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+    var vtx1 = vtx0;
     let wl = white_lobes();
     let adapt = cache_adaptive();
     RNG_PATH = 1u;
@@ -4092,36 +4204,37 @@ fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert:
         let v = -d;
         let lvl0 = i32(floor(cache_raw_lvl(s.p)));
         let cell0 = exp2(f32(lvl0));
-        slot[k] = cache_find(cache_key_lvl(s.p, s.ng, lvl0), insert);
+        let sl = cache_find(cache_key_lvl(s.p, s.ng, lvl0), insert);
         var prev_prox = 0.0;
-        if (adapt && slot[k] != 0xffffffffu) {
-            prev_prox = cache_decode_prox(cache_val_load(slot[k] * 2u + 1u).w);
+        if (adapt && sl != 0xffffffffu) {
+            prev_prox = cache_decode_prox(cache_val_load(sl * 2u + 1u).w);
         }
         // Crevice subdivision depends strictly on prior-frame `prev_prox` (never the current ray's `hit.t`) so sky-escape
         // and close-wall rays enter sub-voxels with identical probability (zero selection bias).
-        sub1[k] = select(0xffffffffu, cache_find(cache_key_lvl(s.p, s.ng, lvl0 - 1), insert), adapt && prev_prox > 0.10);
-        sub2[k] = select(0xffffffffu, cache_find(cache_key_lvl(s.p, s.ng, lvl0 - 2), insert), adapt && prev_prox > 0.32);
-        coarse1[k] = select(0xffffffffu, cache_find(cache_key_lvl(s.p, s.ng, lvl0 + 1), insert), adapt);
-        coarse[2u * k] = cache_find(cache_key_lvl(s.p, s.ng, lvl0 + 2), insert);
-        coarse[2u * k + 1u] = cache_find(cache_key_lvl(s.p, s.ng, lvl0 + 4), insert);
-        prox_arr[k] = 0.0;
+        let sb1 = select(0xffffffffu, cache_find(cache_key_lvl(s.p, s.ng, lvl0 - 1), insert), adapt && prev_prox > 0.10);
+        let sb2 = select(0xffffffffu, cache_find(cache_key_lvl(s.p, s.ng, lvl0 - 2), insert), adapt && prev_prox > 0.32);
+        let cr1 = select(0xffffffffu, cache_find(cache_key_lvl(s.p, s.ng, lvl0 + 1), insert), adapt);
+        let cr2 = cache_find(cache_key_lvl(s.p, s.ng, lvl0 + 2), insert);
+        let cr4 = cache_find(cache_key_lvl(s.p, s.ng, lvl0 + 4), insert);
         // `direct`: the lights' samples (not the sky's): what a surface seen in a reflection takes afresh.
         lights_only = true;
         var g = direct_light(s, wl, v);
         lights_only = false;
-        direct[k] = g;
+        let dir_k = g;
         if (env_sampled()) { g += env_light(s, wl, v, offset_origin(s.p, s.ng)); }
-        refl[k] = vec3<f32>(0.0);
-        gather[k] = g;
+        var vx = TrainVtx(sl, sb1, sb2, cr1, cr2, cr4, 0.0, dir_k, g, vec3<f32>(0.0));
         n = k + 1u;
         let l = sample_bsdf(s, wl, v);
         let pdf = pdf_bsdf(s, wl, v, l);
-        if (pdf <= 0.0) { break; }
+        if (pdf <= 0.0) {
+            if (k == 0u) { vtx0 = vx; } else { vtx1 = vx; }
+            break;
+        }
         let o = offset_origin(s.p, s.ng);
         let hit = trace(o, l, INF, TRACE_CLOSEST);
         let miss = hit.tri == 0xffffffffu;
         if (!miss) {
-            prox_arr[k] = clamp(1.0 - hit.t / (1.6 * cell0), 0.0, 1.0);
+            vx.prox = clamp(1.0 - hit.t / (1.6 * cell0), 0.0, 1.0);
         }
         // Height fog on the segment (attenuation + ambient inscattering; no lit volumetrics off camera rays).
         var tr = 1.0;
@@ -4142,7 +4255,8 @@ fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert:
             tr *= mh.tr;
         }
         if (miss) {
-            gather[k] = g + tr * sky_mis(l, pdf);
+            vx.gather = g + tr * sky_mis(l, pdf);
+            if (k == 0u) { vtx0 = vx; } else { vtx1 = vx; }
             break;
         }
         cur_depth = 3u + k;
@@ -4151,9 +4265,13 @@ fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert:
         if (any(s2.emissive > vec3<f32>(0.0)) && (s2.front || !s2.card)) {
             g += tr * s2.emissive * emit_mis(hit, l, pdf);
         }
-        gather[k] = g;
-        if (s2.card) { break; }
-        refl[k] = tr * cache_reflectance(lobes(s2, max(dot(s2.n, -l), 1e-4)));
+        vx.gather = g;
+        if (s2.card) {
+            if (k == 0u) { vtx0 = vx; } else { vtx1 = vx; }
+            break;
+        }
+        vx.refl = tr * cache_reflectance(lobes(s2, max(dot(s2.n, -l), 1e-4)));
+        if (k == 0u) { vtx0 = vx; } else { vtx1 = vx; }
         // Every vertex is traced (each update carries `depth` more bounces into the cache, so multiple bounces build up
         // quickly); the path ends in the cache, or on a cold voxel in that vertex's direct light.
         if (k + 1u == depth) {
@@ -4170,26 +4288,9 @@ fn cache_train(s0: Surface, d0: vec3<f32>, cone0: vec2<f32>, depth: u32, insert:
         s = s2;
         d = l;
     }
-    var e = tail;
-    for (var j = i32(n) - 1; j >= 0; j--) {
-        e = gather[j] + refl[j] * e;
-        let lum = luminance(e);
-        // Training samples are clamped at CACHE_TRAIN_CLAMP x the indirect clamp, what the fixed-point sums leave room
-        // for (cache_fixed). At 1 x the voxels near bright small lights stored their light clamped, and every pixel
-        // reading them inherited the loss: the Bistro crowd's held frame read diffuse 0.81 of our offline render,
-        // 0.86 at 4 x; layer B 3.50 -> 3.47.
-        let tcl = CACHE_TRAIN_CLAMP * P.misc.x;
-        if (lum > tcl) { e *= tcl / lum; }
-        let ind_e = max(e - direct[j], vec3<f32>(0.0));
-        let px = prox_arr[j];
-        cache_add_prox(slot[j], e, ind_e, px);
-        if (sub1[j] != 0xffffffffu) { cache_add_prox(sub1[j], e, ind_e, px); }
-        if (sub2[j] != 0xffffffffu) { cache_add_prox(sub2[j], e, ind_e, px); }
-        if (coarse1[j] != 0xffffffffu) { cache_add_prox(coarse1[j], e, ind_e, px * 0.5); }
-        cache_add_prox(coarse[2 * j], e, ind_e, 0.0);
-        cache_add_prox(coarse[2 * j + 1], e, ind_e, 0.0);
-    }
-    return Fresh(e, min(direct[0], e));
+    var e = cache_commit_vtx(vtx1, n >= 2u, adapt, tail);
+    e = cache_commit_vtx(vtx0, n >= 1u, adapt, e);
+    return Fresh(e, min(vtx0.direct, e));
 }
 
 // What a live path ends with at its first bounce, surface `s` (reached along d; ray-cone width there + spread; path
@@ -4296,10 +4397,47 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>) {
         lt_list_n = r0.z & (LT_LIST - 1u);
         lt_fb = LT_NONE;
     }
-    // (The hit point as the ray's origin, at distance 0.)
-    let s = surface(r2.xyz, r3.xyz, Hit(0.0, r0.w, bitcast<f32>(r1.y), bitcast<f32>(r1.z), r1.x, fl >> 16u), r2.w);
-    let c = cache_end(s, r3.xyz, vec2<f32>(r2.w, r3.w), r4.xyz, depth, (fl & DF_TRAIN) != 0u, (fl & DF_HIT_LIGHT) != 0u, (fl & DF_STRAIGHT) != 0u);
-    if ((fl & DF_OUT) == 0u || non_finite(c)) { return; }
+    let need_out = (fl & DF_OUT) != 0u;
+    let train = (fl & DF_TRAIN) != 0u;
+    let hit_light = (fl & DF_HIT_LIGHT) != 0u;
+    var s: Surface;
+    var e = vec4<f32>(0.0, 0.0, 0.0, CACHE_WARM);
+    if (!need_out) {
+        // Warm training-tile pixel: `main` already evaluated `s` and folded `cache_get_cone` into `radiance`; unpack the
+        // surface directly without re-running `surface` fetches or `cache_get_cone`, then share the unified `cache_train`
+        // call below so mixed SIMD waves never serialize two separate bounce loops.
+        let n_r = bitcast<vec4<f32>>(r1);
+        s.p = r2.xyz;
+        s.n = n_r.xyz;
+        s.ng = r4.xyz;
+        s.base = r5.xyz;
+        s.roughness = n_r.w;
+        s.metallic = r4.w;
+        s.specular = r5.w;
+        s.front = r0.w != 0u;
+    } else {
+        s = surface(r2.xyz, r3.xyz, Hit(0.0, r0.w, bitcast<f32>(r1.y), bitcast<f32>(r1.z), r1.x, fl >> 16u), r2.w);
+        e = cache_get_cone(s, hit_light, r2.w);
+    }
+    if (train || e.w < CACHE_WARM) {
+        let fresh = cache_train(s, r3.xyz, vec2<f32>(r2.w, r3.w), select(1u, CACHE_DEPTH, train), train);
+        RNG_PATH = 0u;
+        if (need_out && e.w < CACHE_WARM) { e = vec4<f32>(select(fresh.total, fresh.total - fresh.direct, hit_light), 1.0); }
+    }
+    if (!need_out) { return; }
+    cur_depth = depth;
+    let v1 = -r3.xyz;
+    let lb1 = lobes(s, max(dot(s.n, v1), 1e-4));
+    var c = r4.xyz * cache_reflectance(lb1) * e.rgb;
+    mirror_path = false;
+    if (hit_light) {
+        lights_only = true;
+        c += r4.xyz * direct_light(s, lb1, v1);
+        lights_only = false;
+    }
+    let lum_c = luminance(c);
+    if (lum_c > P.misc.x && (fl & DF_STRAIGHT) == 0u) { c *= P.misc.x / lum_c; }
+    if (non_finite(c)) { return; }
     let cs = c * vec3<f32>(bitcast<f32>(r1.w), r4.w, r5.w);
     var px = accum[pix];
     px.color = vec4<f32>(px.color.rgb + (c - cs), px.color.w);
@@ -4529,16 +4667,21 @@ fn direct_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                             let j_idx = u32(pv1.x);
                             if (j_idx < P.counts.y) {
                                 let j_b = pair_unpack(pv1.y, 12u);
-                                let ph_0 = emit_target_ph(s.p, s.n, s.ng, v, s_blum, s.roughness, s.metallic, s.specular, false, j_idx, j_b);
-                                let ph_p = emit_target_ph(pp, pn, pn, pv, p_blum, p_rough, p_metal, pbs.y, false, j_idx, j_b);
-                                if (ph_0 > 0.0 && ph_p > 0.0) {
-                                    let mp = (cp_e * ph_p) / (cp_e * ph_p + ph_0);
-                                    let wp = mp * ph_0 * pv1.z;
-                                    rw += wp;
-                                    if (rng1(rng_sub(rd_e, 0x3120u)) * rw < wp) {
-                                        r_idx = j_idx;
-                                        r_b = j_b;
-                                        r_ph = ph_0;
+                                let j_em = emitter_tri_at(j_idx);
+                                let j_cr = cross(j_em.e1, j_em.e2);
+                                let j_a2 = length(j_cr);
+                                if (j_a2 > 0.0) {
+                                    let ph_0 = emit_target_ph_em(s.p, s.n, s.ng, v, s_blum, s.roughness, s.metallic, s.specular, false, j_em, j_cr, j_a2, j_b);
+                                    let ph_p = emit_target_ph_em(pp, pn, pn, pv, p_blum, p_rough, p_metal, pbs.y, false, j_em, j_cr, j_a2, j_b);
+                                    if (ph_0 > 0.0 && ph_p > 0.0) {
+                                        let mp = (cp_e * ph_p) / (cp_e * ph_p + ph_0);
+                                        let wp = mp * ph_0 * pv1.z;
+                                        rw += wp;
+                                        if (rng1(rng_sub(rd_e, 0x3120u)) * rw < wp) {
+                                            r_idx = j_idx;
+                                            r_b = j_b;
+                                            r_ph = ph_0;
+                                        }
                                     }
                                 }
                             }
@@ -4573,12 +4716,59 @@ fn direct_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     ));
 }
 
+struct SpatialNb {
+    ok: bool,
+    p: vec3<f32>,
+    n: vec3<f32>,
+    v: vec3<f32>,
+    mat: vec4<f32>,
+    v0: vec4<f32>,
+    v1: vec4<f32>,
+    cl: f32,
+    ce: f32,
+};
+
+fn load_spatial_nb(gid_xy: vec2<u32>, j: u32, rot: f32, radius: f32, nb_cap: f32, ref_dist: f32, s: Surface, rd_l: u32) -> SpatialNb {
+    var z: SpatialNb;
+    z.ok = false;
+    let w = P.size.x;
+    let h = P.size.y;
+    let rk = radius * (0.45 + 0.55 * rng1(rng_sub(rd_l, 0x3301u + j)));
+    let ak = rot + f32(j) * 2.3999632;
+    let off = vec2<i32>(round(vec2<f32>(cos(ak), sin(ak)) * rk));
+    let tc = vec2<i32>(gid_xy) + off;
+    if (all(off == vec2<i32>(0)) || tc.x < 0 || tc.y < 0 || u32(tc.x) >= w || u32(tc.y) >= h) { return z; }
+    let nb_pix = u32(tc.y) * w + u32(tc.x);
+    let nb_slot = lreuse_slot(2u, nb_pix);
+    let nv2 = res_load(nb_slot + 2u);
+    if (!(nv2.x > 0.0)) { return z; }
+    let nn = dir_unpack(nv2.y);
+    if (dot(nn, s.n) < 0.90) { return z; }
+    let nrm = pair_unpack(nv2.z, 12u);
+    if (abs(nrm.x - s.roughness) > 0.15) { return z; }
+    let nndc = vec2<f32>((f32(tc.x) + P.jitter.x) / f32(w) * 2.0 - 1.0, 1.0 - (f32(tc.y) + P.jitter.y) / f32(h) * 2.0);
+    let ndir = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (nndc.x * P.cam_pos.w * P.cam_fwd.w) + P.cam_up.xyz * (nndc.y * P.cam_pos.w));
+    let np = P.cam_pos.xyz + ndir * nv2.x;
+    if (abs(dot(s.n, np - s.p)) > 0.05 * ref_dist + 0.02 || abs(nv2.x - ref_dist) > 0.10 * ref_dist + 0.03) { return z; }
+    let nbs = pair_unpack(nv2.w, 12u);
+    let nv0 = res_load(nb_slot);
+    let nv1 = res_load(nb_slot + 1u);
+    z.ok = true;
+    z.p = np;
+    z.n = nn;
+    z.v = -ndir;
+    z.mat = vec4<f32>(max(nbs.x, 0.02), clamp(nrm.x, 0.02, 1.0), clamp(nrm.y, 0.0, 1.0), nbs.y);
+    z.v0 = nv0;
+    z.v1 = nv1;
+    z.cl = min(max(nv0.w, 0.0), nb_cap);
+    z.ce = min(max(nv1.w, 0.0), nb_cap);
+    return z;
+}
+
 // Pass 2 spatial reservoir merge & visibility resolve (`direct`): merges `pix`'s canonical temporal reservoir from bank
 // `2` with up to two current-frame spatial neighbours on matching surfaces in bank `2` via generalized pairwise MIS
 // weights, traces one shadow ray per winning local-light and emitter reservoir, and writes `curr_bank` (`0` or `1`).
 fn direct_spatial_resolve(gid_xy: vec2<u32>, pix: u32, s: Surface, lb: Lobes, v: vec3<f32>, self_v2: vec4<f32>) -> vec3<f32> {
-    let w = P.size.x;
-    let h = P.size.y;
     let mid = lreuse_slot(2u, pix);
     let self_v0 = res_load(mid);
     let self_v1 = res_load(mid + 1u);
@@ -4625,55 +4815,14 @@ fn direct_spatial_resolve(gid_xy: vec2<u32>, pix: u32, s: Surface, lb: Lobes, v:
     let nb_cap = select(3.0, 2.0, live_lit);
     let radius = select(5.0, 2.0, s.roughness < 0.15);
     let rot = rng1(rng_sub(rd_l, 0x3300u)) * (2.0 * PI);
-    var nb_ok = array<bool, 2>(false, false);
-    var nb_p: array<vec3<f32>, 2>;
-    var nb_n: array<vec3<f32>, 2>;
-    var nb_v: array<vec3<f32>, 2>;
-    var nb_mat: array<vec4<f32>, 2>;
-    var nb_v0: array<vec4<f32>, 2>;
-    var nb_v1: array<vec4<f32>, 2>;
-    var nb_cl = array<f32, 2>(0.0, 0.0);
-    var nb_ce = array<f32, 2>(0.0, 0.0);
-    for (var j = 0u; j < 2u; j++) {
-        let rk = radius * (0.45 + 0.55 * rng1(rng_sub(rd_l, 0x3301u + j)));
-        let ak = rot + f32(j) * 2.3999632;
-        let off = vec2<i32>(round(vec2<f32>(cos(ak), sin(ak)) * rk));
-        let tc = vec2<i32>(gid_xy) + off;
-        if (all(off == vec2<i32>(0)) || tc.x < 0 || tc.y < 0 || u32(tc.x) >= w || u32(tc.y) >= h) { continue; }
-        let nb_pix = u32(tc.y) * w + u32(tc.x);
-        let nb_slot = lreuse_slot(2u, nb_pix);
-        let nv2 = res_load(nb_slot + 2u);
-        if (!(nv2.x > 0.0)) { continue; }
-        let nn = dir_unpack(nv2.y);
-        if (dot(nn, s.n) < 0.90) { continue; }
-        let nrm = pair_unpack(nv2.z, 12u);
-        if (abs(nrm.x - s.roughness) > 0.15) { continue; }
-        let nndc = vec2<f32>((f32(tc.x) + P.jitter.x) / f32(w) * 2.0 - 1.0, 1.0 - (f32(tc.y) + P.jitter.y) / f32(h) * 2.0);
-        let ndir = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (nndc.x * P.cam_pos.w * P.cam_fwd.w) + P.cam_up.xyz * (nndc.y * P.cam_pos.w));
-        let np = P.cam_pos.xyz + ndir * nv2.x;
-        if (abs(dot(s.n, np - s.p)) > 0.05 * ref_dist + 0.02 || abs(nv2.x - ref_dist) > 0.10 * ref_dist + 0.03) { continue; }
-        let nbs = pair_unpack(nv2.w, 12u);
-        let nv0 = res_load(nb_slot);
-        let nv1 = res_load(nb_slot + 1u);
-        nb_ok[j] = true;
-        nb_p[j] = np;
-        nb_n[j] = nn;
-        nb_v[j] = -ndir;
-        nb_mat[j] = vec4<f32>(max(nbs.x, 0.02), clamp(nrm.x, 0.02, 1.0), clamp(nrm.y, 0.0, 1.0), nbs.y);
-        nb_v0[j] = nv0;
-        nb_v1[j] = nv1;
-        nb_cl[j] = min(max(nv0.w, 0.0), nb_cap);
-        nb_ce[j] = min(max(nv1.w, 0.0), nb_cap);
-    }
+    let nb0 = load_spatial_nb(gid_xy, 0u, rot, radius, nb_cap, ref_dist, s, rd_l);
+    let nb1 = load_spatial_nb(gid_xy, 1u, rot, radius, nb_cap, ref_dist, s, rd_l);
     var c_sum_l = c0_l;
     if (has_res_local && c0_l > 0.0) {
-        var k_nb = 0u;
-        for (var j = 0u; j < 2u; j++) {
-            if (nb_ok[j] && nb_cl[j] > 0.0) {
-                k_nb += 1u;
-                c_sum_l += nb_cl[j];
-            }
-        }
+        let ok0 = nb0.ok && nb0.cl > 0.0;
+        let ok1 = nb1.ok && nb1.cl > 0.0;
+        let k_nb = select(0u, 1u, ok0) + select(0u, 1u, ok1);
+        c_sum_l += select(0.0, nb0.cl, ok0) + select(0.0, nb1.cl, ok1);
         if (k_nb > 0u) {
             var rw = 0.0;
             var r_idx = pick_l;
@@ -4681,20 +4830,22 @@ fn direct_spatial_resolve(gid_xy: vec2<u32>, pix: u32, s: Surface, lb: Lobes, v:
             var r_ph = 0.0;
             var m0_sum = 0.0;
             for (var j = 0u; j < 2u; j++) {
-                if (!nb_ok[j] || !(nb_cl[j] > 0.0)) { continue; }
-                let cj = nb_cl[j];
-                let nm = nb_mat[j];
+                var nb = nb1;
+                if (j == 0u) { nb = nb0; }
+                if (!nb.ok || !(nb.cl > 0.0)) { continue; }
+                let cj = nb.cl;
+                let nm = nb.mat;
                 if (ph0_l > 0.0 && w_local > 0.0) {
-                    let ph0_j = local_target_ph(nb_p[j], nb_n[j], nb_n[j], nb_v[j], nm.x, nm.y, nm.z, nm.w, pick_l, pick_uv);
+                    let ph0_j = local_target_ph(nb.p, nb.n, nb.n, nb.v, nm.x, nm.y, nm.z, nm.w, pick_l, pick_uv);
                     m0_sum += (c0_l * ph0_l) / (f32(k_nb) * cj * ph0_j + c0_l * ph0_l);
                 }
-                let nv0 = nb_v0[j];
+                let nv0 = nb.v0;
                 if (nv0.x >= 0.0 && nv0.z > 0.0) {
                     let j_idx = u32(nv0.x);
                     if (j_idx >= ns && j_idx < P.counts.x) {
                         let j_uv = pair_unpack(nv0.y, 12u);
                         let ph_0 = local_target_ph(s.p, s.n, s.ng, v, s_blum, s.roughness, s.metallic, s.specular, j_idx, j_uv);
-                        let ph_j = local_target_ph(nb_p[j], nb_n[j], nb_n[j], nb_v[j], nm.x, nm.y, nm.z, nm.w, j_idx, j_uv);
+                        let ph_j = local_target_ph(nb.p, nb.n, nb.n, nb.v, nm.x, nm.y, nm.z, nm.w, j_idx, j_uv);
                         if (ph_0 > 0.0 && ph_j > 0.0) {
                             let mj = (cj * ph_j) / (f32(k_nb) * cj * ph_j + c0_l * ph_0);
                             let wj = mj * ph_0 * nv0.z;
@@ -4725,42 +4876,54 @@ fn direct_spatial_resolve(gid_xy: vec2<u32>, pix: u32, s: Surface, lb: Lobes, v:
     }
     var c_sum_e = c0_e;
     if (has_emit && c0_e > 0.0) {
-        var k_nb = 0u;
-        for (var j = 0u; j < 2u; j++) {
-            if (nb_ok[j] && nb_ce[j] > 0.0) {
-                k_nb += 1u;
-                c_sum_e += nb_ce[j];
-            }
-        }
+        let ok0 = nb0.ok && nb0.ce > 0.0;
+        let ok1 = nb1.ok && nb1.ce > 0.0;
+        let k_nb = select(0u, 1u, ok0) + select(0u, 1u, ok1);
+        c_sum_e += select(0.0, nb0.ce, ok0) + select(0.0, nb1.ce, ok1);
         if (k_nb > 0u) {
             var rw = 0.0;
             var r_idx = pick_e;
             var r_b = pick_b;
             var r_ph = 0.0;
             var m0_sum = 0.0;
+            var self_em: EmitterTri;
+            var self_cr = vec3<f32>(0.0);
+            var self_a2 = 0.0;
+            if (ph0_e > 0.0 && w_emit > 0.0 && pick_e < P.counts.y) {
+                self_em = emitter_tri_at(pick_e);
+                self_cr = cross(self_em.e1, self_em.e2);
+                self_a2 = length(self_cr);
+            }
             for (var j = 0u; j < 2u; j++) {
-                if (!nb_ok[j] || !(nb_ce[j] > 0.0)) { continue; }
-                let cj = nb_ce[j];
-                let nm = nb_mat[j];
-                if (ph0_e > 0.0 && w_emit > 0.0) {
-                    let ph0_j = emit_target_ph(nb_p[j], nb_n[j], nb_n[j], nb_v[j], nm.x, nm.y, nm.z, nm.w, false, pick_e, pick_b);
+                var nb = nb1;
+                if (j == 0u) { nb = nb0; }
+                if (!nb.ok || !(nb.ce > 0.0)) { continue; }
+                let cj = nb.ce;
+                let nm = nb.mat;
+                if (ph0_e > 0.0 && w_emit > 0.0 && self_a2 > 0.0) {
+                    let ph0_j = emit_target_ph_em(nb.p, nb.n, nb.n, nb.v, nm.x, nm.y, nm.z, nm.w, false, self_em, self_cr, self_a2, pick_b);
                     m0_sum += (c0_e * ph0_e) / (f32(k_nb) * cj * ph0_j + c0_e * ph0_e);
                 }
-                let nv1 = nb_v1[j];
+                let nv1 = nb.v1;
                 if (nv1.x >= 0.0 && nv1.z > 0.0) {
                     let j_idx = u32(nv1.x);
                     if (j_idx < P.counts.y) {
                         let j_b = pair_unpack(nv1.y, 12u);
-                        let ph_0 = emit_target_ph(s.p, s.n, s.ng, v, s_blum, s.roughness, s.metallic, s.specular, false, j_idx, j_b);
-                        let ph_j = emit_target_ph(nb_p[j], nb_n[j], nb_n[j], nb_v[j], nm.x, nm.y, nm.z, nm.w, false, j_idx, j_b);
-                        if (ph_0 > 0.0 && ph_j > 0.0) {
-                            let mj = (cj * ph_j) / (f32(k_nb) * cj * ph_j + c0_e * ph_0);
-                            let wj = mj * ph_0 * nv1.z;
-                            rw += wj;
-                            if (rng1(rng_sub(rd_e, 0x3310u + j)) * rw < wj) {
-                                r_idx = j_idx;
-                                r_b = j_b;
-                                r_ph = ph_0;
+                        let j_em = emitter_tri_at(j_idx);
+                        let j_cr = cross(j_em.e1, j_em.e2);
+                        let j_a2 = length(j_cr);
+                        if (j_a2 > 0.0) {
+                            let ph_0 = emit_target_ph_em(s.p, s.n, s.ng, v, s_blum, s.roughness, s.metallic, s.specular, false, j_em, j_cr, j_a2, j_b);
+                            let ph_j = emit_target_ph_em(nb.p, nb.n, nb.n, nb.v, nm.x, nm.y, nm.z, nm.w, false, j_em, j_cr, j_a2, j_b);
+                            if (ph_0 > 0.0 && ph_j > 0.0) {
+                                let mj = (cj * ph_j) / (f32(k_nb) * cj * ph_j + c0_e * ph_0);
+                                let wj = mj * ph_0 * nv1.z;
+                                rw += wj;
+                                if (rng1(rng_sub(rd_e, 0x3310u + j)) * rw < wj) {
+                                    r_idx = j_idx;
+                                    r_b = j_b;
+                                    r_ph = ph_0;
+                                }
                             }
                         }
                     }
@@ -4869,7 +5032,8 @@ fn indirect_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rd = rng_dim(D_BSDF);
     let dist1 = cv2.x;
     let n1 = dir_unpack(cv2.y);
-    let fdiff_lum = cv2.z;
+    let anim_surf = cv2.z < 0.0;
+    let fdiff_lum = abs(cv2.z);
     let cv3 = res_load(cs + 3u);
     let ng1 = dir_unpack(cv3.w);
     let cam_d = ireuse_cam_dir(vec2<i32>(gid.xy), P.jitter.x, P.jitter.y, vec2<u32>(w, h), P.cam_pos.w, P.cam_fwd.w, P.cam_fwd.xyz, P.cam_right.xyz, P.cam_up.xyz);
@@ -4920,7 +5084,6 @@ fn indirect_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let sy = select(0, 1, frac_c.y >= 0.5);
                 let ref_dist = distance(p_prev, P.lt_cam[0].xyz);
                 let prev_bank = 1u - curr_bank;
-                let anim_surf = accum[pix].albedo.w > 1.5;
                 let live_lit = (P.ltile2.w & 8u) != 0u || anim_surf;
                 let t_cap = select(8.0, 3.0, live_lit);
                 for (var q = 0u; q < 4u; q++) {
@@ -5000,7 +5163,7 @@ fn indirect_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let packed_n2 = select(dir_pack(pick_n2), -(dir_pack(pick_n2) + 1.0), pick_own && w_cur > 0.0);
     res_store(cs, vec4<f32>(pick_x2, packed_n2));
     res_store(cs + 1u, vec4<f32>(pick_l2, w_cur));
-    res_store(cs + 2u, vec4<f32>(dist1, cv2.y, fdiff_lum, c_hist));
+    res_store(cs + 2u, vec4<f32>(dist1, cv2.y, select(fdiff_lum, -fdiff_lum, anim_surf), c_hist));
     // Store the temporally-merged (spatially independent!) reservoir into `curr_bank` so spatial reuse never
     // recursively clones a single sample into multi-frame correlated blotches before spatial denoising.
     let hist_slot = ireuse_hist_slot(curr_bank, pix);
@@ -5040,7 +5203,8 @@ fn indirect_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let dist1 = sv2.x;
     let n1 = dir_unpack(sv2.y);
-    let fdiff_lum = sv2.z;
+    let anim_surf = sv2.z < 0.0;
+    let fdiff_lum = abs(sv2.z);
     let c0 = max(sv2.w, 0.0);
     let sv3 = res_load(cs + 3u);
     let f_diff = sv3.rgb;
@@ -5065,7 +5229,6 @@ fn indirect_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    let anim_surf = accum[pix].albedo.w > 1.5;
     let live_lit = (P.ltile2.w & 8u) != 0u || anim_surf;
     let nb_cap = select(3.0, 2.0, live_lit);
     let radius = clamp(0.010 * f32(min(w, h)), 2.0, 4.0);
@@ -5099,7 +5262,7 @@ fn indirect_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
         nb_p = np;
         nb_n = nn;
         nb_ng = dir_unpack(res_load(nb_cs + 3u).w);
-        nb_flum = nv2.z;
+        nb_flum = abs(nv2.z);
         nb_c = nc;
         nb_v0 = res_load(nb_cs);
         nb_v1 = res_load(nb_cs + 1u);
@@ -5220,8 +5383,7 @@ fn direct(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     if (!took_reservoirs) {
-        dl_part = DL_SAMPLED;
-        c = at.thr * direct_light(at.s, lb, v);
+        c = at.thr * direct_light_sampled(at.s, lb, v);
     }
     let cs = at.thr * dl_spec;
     // The light tiles' report, beside the deterministic light `main` wrote there.
@@ -5483,67 +5645,72 @@ fn cache_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= CACHE_SIZE || cache_key_load(i) == 0u) { return; }
     let n = min(cache_acc_load(i * 8u + 6u), CACHE_FRAME_CAP);
-    var v = cache_val_load(i * 2u);
     var ind = cache_val_load(i * 2u + 1u);
     if (!cache_adaptive()) {
-        if (n > 0u) {
-            var sum: array<f32, 6>;
-            for (var c = 0u; c < 6u; c++) { sum[c] = f32(cache_acc_load(i * 8u + c)) * (P.misc.x / 2097152.0) / f32(n); }
-            let hist = min(floor(v.w) + f32(n), P.cache.y);
-            let a = max(f32(n) / hist, min((floor(ind.w) + 1.0) / P.cache.z, 1.0));
-            v = vec4<f32>(mix(v.rgb, vec3<f32>(sum[0], sum[1], sum[2]), a), hist);
-            ind = vec4<f32>(mix(ind.rgb, vec3<f32>(sum[3], sum[4], sum[5]), a), 0.0);
-            for (var c = 0u; c < 8u; c++) { cache_acc_clear(i * 8u + c); }
-        } else {
-            ind.w = floor(ind.w) + 1.0;
-            if (ind.w > CACHE_EVICT) {
+        if (n == 0u) {
+            let next_stale = floor(ind.w) + 1.0;
+            if (next_stale > CACHE_EVICT) {
                 cache_key_clear(i);
-                v = vec4<f32>(0.0);
-                ind = vec4<f32>(0.0);
+                cache_val_store(i * 2u, vec4<f32>(0.0));
+                cache_val_store(i * 2u + 1u, vec4<f32>(0.0));
+            } else {
+                ind.w = next_stale;
+                cache_val_store(i * 2u + 1u, ind);
             }
+            return;
         }
+        var v = cache_val_load(i * 2u);
+        let k_fix = (P.misc.x / 2097152.0) / f32(n);
+        let cur_tot = vec3<f32>(f32(cache_acc_load(i * 8u)), f32(cache_acc_load(i * 8u + 1u)), f32(cache_acc_load(i * 8u + 2u))) * k_fix;
+        let cur_ind = vec3<f32>(f32(cache_acc_load(i * 8u + 3u)), f32(cache_acc_load(i * 8u + 4u)), f32(cache_acc_load(i * 8u + 5u))) * k_fix;
+        let hist = min(floor(v.w) + f32(n), P.cache.y);
+        let a = max(f32(n) / hist, min((floor(ind.w) + 1.0) / P.cache.z, 1.0));
+        v = vec4<f32>(mix(v.rgb, cur_tot, a), hist);
+        ind = vec4<f32>(mix(ind.rgb, cur_ind, a), 0.0);
+        for (var c = 0u; c < 8u; c++) { cache_acc_clear(i * 8u + c); }
         cache_val_store(i * 2u, v);
         cache_val_store(i * 2u + 1u, ind);
         return;
     }
-    if (non_finite(v.rgb) || !(v.w >= 0.0)) { v = vec4<f32>(0.0); }
     if (non_finite(ind.rgb) || !(ind.w >= 0.0)) { ind = vec4<f32>(0.0); }
-    let hist_prev = floor(v.w);
     let stale = floor(ind.w);
     let prev_prox = cache_decode_prox(ind.w);
-    let cz = max(P.cache.z, 1.0);
-    if (n > 0u) {
-        var sum: array<f32, 6>;
-        for (var c = 0u; c < 6u; c++) { sum[c] = f32(cache_acc_load(i * 8u + c)) * (P.misc.x / 2097152.0) / f32(n); }
-        let mean_prox = f32(cache_acc_load(i * 8u + 7u)) / (4096.0 * f32(n));
-        for (var c = 0u; c < 8u; c++) { cache_acc_clear(i * 8u + c); }
-        let cur_tot = vec3<f32>(sum[0], sum[1], sum[2]);
-        let cur_ind = vec3<f32>(sum[3], sum[4], sum[5]);
-        let prox_ema = select(mix(prev_prox, mean_prox, clamp(f32(n) / (hist_prev + f32(n)), 0.08, 1.0)), mean_prox, hist_prev < 0.5);
-
-        var hist = min(hist_prev + f32(n), P.cache.y);
-        var a: f32;
-        if (cz <= 8.0) {
-            // Active lighting edit / spark burst (`live_lighting`): include `stale` frames so sparsely hit voxels flush immediately.
-            hist = min(hist, cz * 6.0);
-            a = max(f32(n) / max(hist, 1.0), min((stale + 1.0) / cz, 1.0));
-        } else {
-            // Stationary lighting: weight strictly by arrived sample count `f32(n)` (never empty `stale` frames!) so sparsely
-            // hit reflection / off-axis voxels never pop by `(stale + 1) / P.cache.z` on single-ray updates.
-            a = max(f32(n) / max(hist, 1.0), min(f32(n) / cz, 1.0));
-        }
-        v = vec4<f32>(mix(v.rgb, cur_tot, a), floor(hist));
-        ind = vec4<f32>(mix(ind.rgb, cur_ind, a), cache_encode_prox(prox_ema));
-    } else {
+    if (n == 0u) {
         let next_stale = stale + 1.0;
         if (next_stale > CACHE_EVICT) {
             cache_key_clear(i);
-            v = vec4<f32>(0.0);
-            ind = vec4<f32>(0.0);
+            cache_val_store(i * 2u, vec4<f32>(0.0));
+            cache_val_store(i * 2u + 1u, vec4<f32>(0.0));
         } else {
             ind.w = next_stale + select(0.0, cache_encode_prox(prev_prox), fract(ind.w) >= 0.001);
+            cache_val_store(i * 2u + 1u, ind);
         }
+        return;
     }
+    var v = cache_val_load(i * 2u);
+    if (non_finite(v.rgb) || !(v.w >= 0.0)) { v = vec4<f32>(0.0); }
+    let hist_prev = floor(v.w);
+    let cz = max(P.cache.z, 1.0);
+    let k_fix = (P.misc.x / 2097152.0) / f32(n);
+    let cur_tot = vec3<f32>(f32(cache_acc_load(i * 8u)), f32(cache_acc_load(i * 8u + 1u)), f32(cache_acc_load(i * 8u + 2u))) * k_fix;
+    let cur_ind = vec3<f32>(f32(cache_acc_load(i * 8u + 3u)), f32(cache_acc_load(i * 8u + 4u)), f32(cache_acc_load(i * 8u + 5u))) * k_fix;
+    let mean_prox = f32(cache_acc_load(i * 8u + 7u)) / (4096.0 * f32(n));
+    for (var c = 0u; c < 8u; c++) { cache_acc_clear(i * 8u + c); }
+    let prox_ema = select(mix(prev_prox, mean_prox, clamp(f32(n) / (hist_prev + f32(n)), 0.08, 1.0)), mean_prox, hist_prev < 0.5);
+
+    var hist = min(hist_prev + f32(n), P.cache.y);
+    var a: f32;
+    if (cz <= 8.0) {
+        // Active lighting edit / spark burst (`live_lighting`): include `stale` frames so sparsely hit voxels flush immediately.
+        hist = min(hist, cz * 6.0);
+        a = clamp(max(f32(n) / max(hist, 1.0), (stale + 1.0) / cz), 0.0, 1.0);
+    } else {
+        // Stationary lighting: weight strictly by arrived sample count `f32(n)` (never empty `stale` frames!) so sparsely
+        // hit reflection / off-axis voxels never pop by `(stale + 1) / P.cache.z` on single-ray updates.
+        a = clamp(max(f32(n) / max(hist, 1.0), f32(n) / cz), 0.0, 1.0);
+    }
+    v = vec4<f32>(mix(v.rgb, cur_tot, a), floor(hist));
+    ind = vec4<f32>(mix(ind.rgb, cur_ind, a), cache_encode_prox(prox_ema));
     cache_val_store(i * 2u, v);
     cache_val_store(i * 2u + 1u, ind);
 }
@@ -6082,9 +6249,7 @@ fn guides(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (any(s.emissive > vec3<f32>(0.0)) && (s.front || !s.card)) { e0 += thr * s.emissive; }
         if (P.counts2.x > 0u && !s.card) {
             let v = -d;
-            dl_part = DL_SUN;
-            sun = thr * direct_light(s, lobes(s, max(dot(s.n, v), 1e-4)), v);
-            dl_part = DL_ALL;
+            sun = thr * directional_only_light(s, lobes(s, max(dot(s.n, v), 1e-4)), v);
         }
         if (chain > 0u) {
             // (Behind a mirror or glass chain, as the pixel sees it: the albedo under the chain's weight, the normal turned by mirrors.)
@@ -6408,19 +6573,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     ir_eligible = false;
                 }
                 if (later || train) {
-                    let at = atomicAdd(&deferred.n, 1u) * DEFERRED_VECS;
+                    let def_idx = atomicAdd(&deferred.n, 1u);
+                    let at = def_idx * DEFERRED_VECS;
                     if (at + DEFERRED_VECS <= arrayLength(&deferred.recs)) {
                         let fl = (min(depth, 255u) << 8u) | (hit.part << 16u) | select(0u, DF_TRAIN, train) | select(0u, DF_OUT, later) | select(0u, DF_HIT_LIGHT, hit_light) | select(0u, DF_STRAIGHT, straight)
                             | select(0u, DF_MIRROR, mirror_path) | select(0u, DF_RESOLVE, resolve_on() && !through0 && !glass0) | select(0u, DF_REFL_RAY, refl_pdf > 0.0)
                             | select(0u, DF_JRESOLVE, jspec_on() && !through0 && !glass0 && !coat0 && rough0 < 0.55);
                         var lt = 0u;
                         if (has(F_LISTS) && lt_list_n > 0u) { lt = lt_list + lt_list_n; }
-                        deferred.recs[at] = vec4<u32>(pix, fl, lt, hit.tri);
-                        deferred.recs[at + 1u] = vec4<u32>(hit.inst, bitcast<u32>(hit.u), bitcast<u32>(hit.v), bitcast<u32>(k_spec.x));
+                        deferred.recs[at] = vec4<u32>(pix, fl, lt, select(select(0u, 1u, s.front), hit.tri, later));
+                        deferred.recs[at + 1u] = select(
+                            bitcast<vec4<u32>>(vec4<f32>(s.n, s.roughness)),
+                            vec4<u32>(hit.inst, bitcast<u32>(hit.u), bitcast<u32>(hit.v), bitcast<u32>(k_spec.x)),
+                            vec4<bool>(later)
+                        );
                         deferred.recs[at + 2u] = bitcast<vec4<u32>>(vec4<f32>(s.p, width));
                         deferred.recs[at + 3u] = bitcast<vec4<u32>>(vec4<f32>(d, cone_a));
-                        deferred.recs[at + 4u] = bitcast<vec4<u32>>(vec4<f32>(thr, k_spec.y));
-                        deferred.recs[at + 5u] = bitcast<vec4<u32>>(vec4<f32>(refl_w, k_spec.z));
+                        deferred.recs[at + 4u] = bitcast<vec4<u32>>(select(vec4<f32>(s.ng, s.metallic), vec4<f32>(thr, k_spec.y), vec4<bool>(later)));
+                        deferred.recs[at + 5u] = bitcast<vec4<u32>>(select(vec4<f32>(s.base, s.specular), vec4<f32>(refl_w, k_spec.z), vec4<bool>(later)));
                     }
                 }
                 if (!later) {
@@ -6603,7 +6773,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (ir_active) {
             let cs_at = ireuse_cand_slot(pix);
             if (ir_eligible) {
-                res_store(cs_at + 2u, vec4<f32>(ir_dist1, dir_pack(ir_n1), ir_fdiff_lum, ir_c_self));
+                res_store(cs_at + 2u, vec4<f32>(ir_dist1, dir_pack(ir_n1), select(ir_fdiff_lum, -ir_fdiff_lum, anim), ir_c_self));
                 res_store(cs_at + 3u, vec4<f32>(ir_fdiff, dir_pack(ir_ng1)));
                 if (ir_has_hit && ir_w0 > 0.0) {
                     res_store(cs_at, vec4<f32>(ir_x2, -(dir_pack(ir_n2) + 1.0)));

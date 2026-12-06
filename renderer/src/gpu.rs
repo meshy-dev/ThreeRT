@@ -1109,6 +1109,7 @@ pub fn kernel_template() -> String {
 pub struct KernelVariant {
     pub hwrt: bool,
     pub native_tier: bool,
+    pub subgroups: bool,
     pub switches: KernelSwitches,
     /// The scene's features: `F_SOURCE`'s are flags.
     pub features: u32,
@@ -1128,11 +1129,12 @@ impl KernelVariant {
     }
 
     /// The flags of the kernel's conditional translation (pathtrace.wgsl's head).
-    pub fn flags(&self) -> [(&'static str, bool); 12] {
+    pub fn flags(&self) -> [(&'static str, bool); 13] {
         let (k, f) = (&self.switches, |bit: u32| self.features & bit != 0);
         [
             ("hwrt", self.hwrt),
             ("native_tier", self.native_tier),
+            ("subgroups", self.subgroups),
             ("strict", k.strict),
             ("cutout_lite", k.cutout_lite >= 1),
             ("cutout_lite2", k.cutout_lite >= 2),
@@ -1376,6 +1378,8 @@ pub struct GpuOptions {
     pub approx: Option<u32>,
     /// Pipeline tier override (`THREERT_TIER=native|web|auto`). None: selected automatically from adapter capabilities.
     pub tier: Option<PipelineTier>,
+    /// Subgroup intrinsics override (`THREERT_SUBGROUPS=1|0`). None: enabled automatically where `SUBGROUP` is supported.
+    pub subgroups: Option<bool>,
 }
 
 impl GpuOptions {
@@ -1393,6 +1397,7 @@ impl GpuOptions {
             kernel: KernelSwitches::from_vars(var, android),
             approx: var("THREERT_APPROX").and_then(|v| v.trim().parse().ok()),
             tier: var("THREERT_TIER").and_then(|v| PipelineTier::parse(&v)),
+            subgroups: var("THREERT_SUBGROUPS").map(|v| v.trim() != "0"),
         }
     }
 
@@ -2291,7 +2296,10 @@ impl Gpu {
         };
         let native_tier = tier == PipelineTier::Native;
         let timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
-        let subgroups = !merged && adapter.features().contains(wgpu::Features::SUBGROUP);
+        let subgroups = !merged
+            && !force_web
+            && adapter.features().contains(wgpu::Features::SUBGROUP)
+            && options.subgroups.unwrap_or(true);
         let mut features = if hwrt { wgpu::Features::EXPERIMENTAL_RAY_QUERY } else { wgpu::Features::empty() };
         if timestamps {
             features |= wgpu::Features::TIMESTAMP_QUERY;
@@ -2345,7 +2353,7 @@ impl Gpu {
         let src = kernel_template();
         // Bounds checks are not needed: all indices come from our own BVH / scene builder.
         let module = unsafe {
-            let wgsl = kernel_wgsl(&src, &KernelVariant { native_tier, merged, whole_tables, guard: loop_guard_of(false), ..KernelVariant::new(hwrt, switches, 0) });
+            let wgsl = kernel_wgsl(&src, &KernelVariant { native_tier, subgroups, merged, whole_tables, guard: loop_guard_of(false), ..KernelVariant::new(hwrt, switches, 0) });
             device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor { label: Some("pathtrace"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) }, kernel_checks())
         };
         let [entries, live_entries, tl_entries] = kernel_layout_entries(LayoutShape { hwrt, native_tier, merged, whole_tables, guard: guard_room(hwrt) });
@@ -2465,7 +2473,7 @@ impl Gpu {
             device: self.device.clone(),
             source: self.source.clone(),
             module: self.module.clone(),
-            variant: KernelVariant { native_tier: self.is_native_tier(), merged: self.merged, whole_tables: self.whole_tables, ..KernelVariant::new(self.hwrt, self.switches, 0) },
+            variant: KernelVariant { native_tier: self.is_native_tier(), subgroups: self.subgroups, merged: self.merged, whole_tables: self.whole_tables, ..KernelVariant::new(self.hwrt, self.switches, 0) },
             layout: self.pipeline_layout.clone(),
             tl_layout: self.tl_pipeline_layout.clone(),
             modules: self.modules.clone(),
@@ -4733,6 +4741,7 @@ mod tests {
                 naga_valid(&kernel_wgsl(&template, &KernelVariant { guard: Some(1 << 16), ..all_features }));
                 if hwrt {
                     naga_valid(&kernel_wgsl(&template, &KernelVariant { native_tier: true, ..all_features }));
+                    naga_valid(&kernel_wgsl(&template, &KernelVariant { native_tier: true, subgroups: true, ..all_features }));
                 }
             }
         }

@@ -283,16 +283,53 @@ const RESOLVE_N: u32 = 8u;
 // (LT_LIST, LT_NONE: records.wgsl. A list is as long as a tile has pixels.)
 var<workgroup> lt_keys: array<u32, 64>;
 var<workgroup> lt_first: array<u32, 64>;
+var<workgroup> lt_sg: array<u32, 16>;
+var<workgroup> lt_any: u32;
 
-@compute @workgroup_size(8, 8, 1)
-fn light_tiles(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wg: vec3<u32>) {
+@compute @workgroup_size(64)
+fn light_tiles(
+    @builtin(local_invocation_index) li: u32,
+    @builtin(workgroup_id) wg: vec3<u32>,
+    /* @sg-begin
+    @builtin(subgroup_invocation_id) sg_lane: u32,
+    @builtin(subgroup_id) sg_id: u32,
+    @builtin(num_subgroups) sg_num: u32,
+    @sg-end */
+) {
+    let gid = vec3<u32>(wg.x * 8u + (li & 7u), wg.y * 8u + (li >> 3u), 0u);
     let px = vec2<i32>(gid.xy) - vec2<i32>(L.lt.xy);
     var key = LT_NONE;
     if (px.x >= 0 && px.y >= 0 && px.x < i32(L.isz.x) && px.y < i32(L.isz.y)) {
         key = min(u32(light_rw[u32(px.y) * L.isz.x + u32(px.x)].w), LT_NONE);
     }
+    let list = (wg.y * L.lt.w + wg.x) * LT_LIST;
     lt_keys[li] = key;
+    /* @sg-begin
+    let sg_has = subgroupAny(key != LT_NONE);
+    if (sg_lane == 0u) { lt_sg[sg_id] = u32(sg_has); }
     workgroupBarrier();
+    if (li == 0u) {
+        var a = 0u;
+        for (var s = 0u; s < sg_num; s++) { a |= lt_sg[s]; }
+        lt_any = a;
+    }
+    @sg-end */
+    // @nosg-begin
+    workgroupBarrier();
+    if (li < 8u) {
+        var s8 = 0u;
+        for (var k = 0u; k < 8u; k++) { s8 |= u32(lt_keys[li * 8u + k] != LT_NONE); }
+        lt_sg[li] = s8;
+    }
+    workgroupBarrier();
+    if (li == 0u) {
+        lt_any = lt_sg[0] | lt_sg[1] | lt_sg[2] | lt_sg[3] | lt_sg[4] | lt_sg[5] | lt_sg[6] | lt_sg[7];
+    }
+    // @nosg-end
+    if (workgroupUniformLoad(&lt_any) == 0u) {
+        if (li == 0u) { light_lists[list + LT_LIST - 1u] = vec4<f32>(0.0); }
+        return;
+    }
     // Whether it is the first of the tile's reports of its light, and how many there are (four reports a step).
     var same = vec4<u32>(0u);
     var before = vec4<u32>(0u);
@@ -313,7 +350,6 @@ fn light_tiles(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_inv
         less += f * vec4<u32>(vec4<u32>(lt_keys[j], lt_keys[j + 1u], lt_keys[j + 2u], lt_keys[j + 3u]) < k0);
         all += f;
     }
-    let list = (wg.y * L.lt.w + wg.x) * LT_LIST;
     let at = less.x + less.y + less.z + less.w;
     if (first && at < LT_LIST - 1u) { light_lists[list + at] = vec4<f32>(f32(key), f32(same.x + same.y + same.z + same.w), 0.0, 0.0); }
     if (li == 0u) { light_lists[list + LT_LIST - 1u] = vec4<f32>(f32(min(all.x + all.y + all.z + all.w, LT_LIST - 1u)), 0.0, 0.0, 0.0); }
@@ -327,17 +363,19 @@ fn refl(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.y * iw + gid.x;
     var outv = vec3<f32>(0.0);
     var rt = 0.0;
-    let px = sample_px[i];
-    let t = px.color.w;
+    let c0 = sample_px[i].color;
+    let t = c0.w;
+    let n0_raw = sample_px[i].normal.xyz;
+    let anim0 = sample_px[i].albedo.w > 1.5 && t > 0.0;
+    let n = normalize(n0_raw + vec3<f32>(1e-6));
     // (And a compact copy of the sample's surface for the diffuse filter's edge stops, `sb`, free until the upscaler:
     // normal, first-hit distance, negative on animated emitters. Here because this pass reads the sample whole: the
     // 80-byte samples cost the filter twice the bandwidth, and a pass of its own read them again, 0.18 ms.)
-    sb[i] = vec4<f32>(normalize(px.normal.xyz + vec3<f32>(1e-6)), select(t, -t, px.albedo.w > 1.5 && t > 0.0));
+    sb[i] = vec4<f32>(n, select(t, -t, anim0));
     if (t > 0.0 && arrayLength(&refl_in) >= 2u * iw * ih) {
         let e = refl_in[i * 2u + 1u].rgb;
         if (any(e > vec3<f32>(0.0))) {
-            let n = normalize(px.normal.xyz + vec3<f32>(1e-6));
-            let rough = max(px.emit.w, 0.02);
+            let rough = max(sample_px[i].emit.w, 0.02);
             let a2 = rough * rough * rough * rough;
             let sp = sample_pos(i32(gid.x), i32(gid.y));
             let d = ray_dir(L.cur, sp.x, sp.y);
@@ -364,11 +402,12 @@ fn refl(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let rj = refl_in[j * 2u];
                 if (k == 0u && rj.w < 0.0) { own = rj.rgb; }
                 if (rj.w <= 0.0) { continue; }
-                let pj = sample_px[j];
-                let tj = pj.color.w;
-                if (k > 0u && (tj <= 0.0 || abs(tj - t) > 0.05 * t + 0.02 || dot(normalize(pj.normal.xyz + vec3<f32>(1e-6)), n) < 0.9)) { continue; }
+                var tj = t;
+                if (k > 0u) { tj = sample_px[j].color.w; }
+                if (k > 0u && (tj <= 0.0 || abs(tj - t) > 0.05 * t + 0.02)) { continue; }
+                if (k > 0u && dot(normalize(sample_px[j].normal.xyz + vec3<f32>(1e-6)), n) < 0.9) { continue; }
                 var l = oct_dec(bitcast<u32>(refl_in[j * 2u + 1u].w));
-                let st = pj.spec.w;
+                let st = sample_px[j].spec.w;
                 if (k > 0u && st > 0.0 && st < 1.0e3) {
                     // Re-aim at j's hit from this surface point (contact reflections).
                     let pjp = sample_pos(q.x, q.y);
@@ -469,9 +508,39 @@ fn same_surface(tx: i32, ty: i32, z: f32, n: vec3<f32>, t: f32) -> bool {
 
 // same_surface with the normals' least cosine `ncos`.
 fn same_surface_n(tx: i32, ty: i32, z: f32, n: vec3<f32>, t: f32, ncos: f32) -> bool {
-    let g = gb_unpack(gbuffer[last_half(u32(ty) * L.isz.z + u32(tx))]);
-    if (t > 0.0) { return g.depth > 0.0 && abs(g.depth - z) < 0.04 * z + 0.002 && dot(g.n, n) > ncos; }
-    return g.depth == 0.0;
+    let raw = gbuffer[last_half(u32(ty) * L.isz.z + u32(tx))];
+    let depth = unpack2x16float(raw.y).x;
+    if (t > 0.0) {
+        if (depth <= 0.0 || abs(depth - z) >= 0.04 * z + 0.002) { return false; }
+        return dot(oct_dec(raw.x), n) > ncos;
+    }
+    return depth == 0.0;
+}
+
+fn vec4_lane(v: vec4<f32>, idx: i32) -> f32 {
+    if (idx == 0) { return v.x; }
+    if (idx == 1) { return v.y; }
+    if (idx == 2) { return v.z; }
+    return v.w;
+}
+
+fn pow8_pos(x: f32) -> f32 {
+    var p = x * x;
+    p *= p;
+    return p * p;
+}
+
+fn pow32_pos(x: f32) -> f32 {
+    var p = x * x;
+    p *= p;
+    p *= p;
+    p *= p;
+    return p * p;
+}
+
+fn pow64_pos(x: f32) -> f32 {
+    let p32 = pow32_pos(x);
+    return p32 * p32;
 }
 
 // History length (frames) from which `dtemporal` reprojects the pixel's centre instead of its jittered sample.
@@ -673,14 +742,20 @@ fn dtemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ih = L.isz.y;
     if (gid.x >= iw || gid.y >= ih) { return; }
     let q = gid.y * iw + gid.x;
-    let px = sample_px[q];
-    let t = px.color.w;
-    let n = normalize(px.normal.xyz + vec3<f32>(1e-6));
-    let anim = px.albedo.w > 1.5 || (px.albedo.w > 1.1 && camera_moves());
+    let c0 = sample_px[q].color;
+    let a0 = sample_px[q].albedo;
+    let t = c0.w;
+    let n = normalize(sample_px[q].normal.xyz + vec3<f32>(1e-6));
+    let anim = a0.w > 1.5 || (a0.w > 1.1 && camera_moves());
     let sp = sample_pos(i32(gid.x), i32(gid.y));
     let dir = ray_dir(L.cur, sp.x, sp.y);
     let p = select(L.cur.pos.xyz + dir * 1.0e6, L.cur.pos.xyz + dir * t, t > 0.0);
-    var irr = sample_diffuse(q) / max(px.albedo.rgb, vec3<f32>(0.02));
+    var d_raw = c0.rgb / max(L.misc2.w, 1.0);
+    if (non_finite(d_raw)) { d_raw = vec3<f32>(0.0); }
+    let cl_d = sample_clamp();
+    let ld_raw = lum(d_raw);
+    if (ld_raw > cl_d) { d_raw *= cl_d / ld_raw; }
+    var irr = d_raw / max(a0.rgb, vec3<f32>(0.02));
     var l = lum(irr);
     var hd = vec4<f32>(0.0);
     var hm = vec4<f32>(0.0);
@@ -758,8 +833,9 @@ fn dtemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let ty = y0 + j - 1;
                     if (tx < 0 || ty < 0 || tx >= ps.x || ty >= ps.y || !same_surface_n(tx, ty, pp.z, n, t, 0.5)) { whole = false; continue; }
                     let v = diffuse_hist[last_half(u32(ty * ps.x + tx))].rgb;
-                    cs += v * (wx[i] * wy[j]);
-                    cw += wx[i] * wy[j];
+                    let w_ij = vec4_lane(wx, i) * vec4_lane(wy, j);
+                    cs += v * w_ij;
+                    cw += w_ij;
                     if ((i == 1 || i == 2) && (j == 1 || j == 2)) {
                         lo = min(lo, v);
                         hi = max(hi, v);
@@ -891,32 +967,48 @@ fn write_stage(stage: u32, i: u32, v: vec4<f32>) {
 }
 
 
-// `max_noise`: a stage runs where the accumulated mean is still noisier than that (relative); wide stages need fresh
-// history (disocclusions, lighting that just changed), the job Lumen's radiance cache does for under-sampled pixels.
-// On the traced grid, on irradiance (no albedo to divide out), edge stops from each sample's own surface.
-fn atrous_gated(gid: vec3<u32>, stage: u32, step: i32, max_noise: f32) {
+// `max_noise`: a stage runs where the accumulated mean is still noisier than that (relative); `max_count`: history
+// length above which wider stages (`stage >= 2`) skip immediately without touching `sb` or neighbour taps.
+fn atrous_w1d(ad: i32) -> f32 {
+    if (ad == 0) { return 0.375; }
+    if (ad == 1) { return 0.25; }
+    return 0.0625;
+}
+
+fn atrous_gated(gid: vec3<u32>, stage: u32, step: i32, max_noise: f32, max_count: f32) {
     let w = L.isz.x;
     let h = L.isz.y;
-    if (gid.x >= w || gid.y >= h) { return; }
-    let i = gid.y * w + gid.x;
-    let c = read_stage(stage, i);
-    let count = diffuse_hist[this_half(i)].w;
-    let strength = L.misc2.x / sqrt(max(count, 1.0));
-    // Animated emitters (signs, screens) show their emission, which bypasses the denoiser: skipping them keeps whole
-    // 8x8 groups on the cheap path once the rest has converged.
-    let anim = sb[i].w < 0.0;
+    if (stage < 2u && (gid.x >= w || gid.y >= h)) { return; }
+    let in_bounds = gid.x < w && gid.y < h;
+    var i = 0u;
+    var c = vec4<f32>(0.0);
+    var count = 0.0;
+    var li = 0.0;
+    var need = false;
+    if (in_bounds) {
+        i = gid.y * w + gid.x;
+        c = read_stage(stage, i);
+        count = diffuse_hist[this_half(i)].w;
+        if (count < max_count) {
+            let strength = L.misc2.x / sqrt(max(count, 1.0));
+            if (strength >= 0.02) {
+                li = lum(c.rgb);
+                if (count < 4.0 || sqrt(max(c.w, 0.0)) > max_noise * max(li, 1e-4)) {
+                    need = sb[i].w >= 0.0;
+                }
+            }
+        }
+    }
+    /* @sg-begin
+    if (stage >= 2u && subgroupAll(!need)) {
+        if (in_bounds) { write_stage(stage, i, c); }
+        return;
+    }
+    @sg-end */
+    if (!in_bounds) { return; }
+    if (!need) { write_stage(stage, i, c); return; }
     let irr = c.rgb;
-    let li = lum(irr);
-    // A stage runs while the accumulated mean is still visibly noisy (relative deviation of the mean above
-    // `max_noise`), not by history length: long histories of noisy pixels keep a light filter. Fresh history always.
-    // The wide stages (2..4) also keep round 3's history limits: on fresh history only (cost: they would otherwise run on
-    // every noisy night pixel, +1.9 ms on Kabukicho at 60 %).
-    let limits = array<f32, 5>(256.0, 128.0, 32.0, 8.0, 8.0);
-    var noisy = (count < 4.0 || sqrt(max(c.w, 0.0)) > max_noise * max(li, 1e-4)) && (stage < 2u || count < limits[stage]);
-    if (strength < 0.02 || !noisy || anim) { write_stage(stage, i, c); return; }
     let g = traced_surface(i);
-    // Noise of the accumulated mean: temporal deviation / sqrt(frames). Fresh history has no reliable moments: assume
-    // 1-spp noise of the order of the local mean. Each stage halves the remaining noise.
     var lmean = 0.0;
     var vmean = 0.0;
     var nmean = 0.0;
@@ -925,8 +1017,7 @@ fn atrous_gated(gid: vec3<u32>, stage: u32, step: i32, max_noise: f32) {
             let qx = i32(gid.x) + dx * step;
             let qy = i32(gid.y) + dy * step;
             if (qx < 0 || qy < 0 || qx >= i32(w) || qy >= i32(h)) { continue; }
-            let q = u32(qy) * w + u32(qx);
-            let cq = read_stage(stage, q);
+            let cq = read_stage(stage, u32(qy) * w + u32(qx));
             lmean += lum(cq.rgb);
             vmean += max(cq.w, 0.0);
             nmean += 1.0;
@@ -934,30 +1025,27 @@ fn atrous_gated(gid: vec3<u32>, stage: u32, step: i32, max_noise: f32) {
     }
     lmean = max(lmean / max(nmean, 1.0), 0.0);
     vmean /= max(nmean, 1.0);
-    // c.w carries the variance estimate through the stages (each stage roughly halves it). The width takes the
-    // neighbourhood's mean variance when larger (SVGF filters it): a pixel among fireflies that drew none (low mean, low
-    // variance) rejected its neighbours and stayed a dark hole.
     var sd = sqrt(max(max(c.w, 0.0), vmean));
     if (count < 4.0) { sd = max(sd, lmean); }
-    let sigma_l = 4.0 * sd + 0.1 * lmean + 1e-4;
-    var kern = array<f32, 3>(0.375, 0.25, 0.0625);
+    let inv_z = 1.0 / (0.02 * g.w + 0.01);
+    let inv_l = 1.0 / (4.0 * sd + 0.1 * lmean + 1e-4);
+    let skip_lum = stage == 0u && count < 4.0;
     var sum = vec3<f32>(0.0);
     var wsum = 0.0;
     for (var dy = -2; dy <= 2; dy++) {
+        let qy = i32(gid.y) + dy * step;
+        if (qy < 0 || qy >= i32(h)) { continue; }
+        let wy = atrous_w1d(abs(dy));
         for (var dx = -2; dx <= 2; dx++) {
             let qx = i32(gid.x) + dx * step;
-            let qy = i32(gid.y) + dy * step;
-            if (qx < 0 || qy < 0 || qx >= i32(w) || qy >= i32(h)) { continue; }
+            if (qx < 0 || qx >= i32(w)) { continue; }
             let q = u32(qy) * w + u32(qx);
             let gq = traced_surface(q);
             let iq = read_stage(stage, q).rgb;
-            var wt = kern[abs(dx)] * kern[abs(dy)];
-            wt *= pow(max(dot(g.xyz, gq.xyz), 0.0), 32.0);
+            var wt = atrous_w1d(abs(dx)) * wy * pow32_pos(max(dot(g.xyz, gq.xyz), 0.0));
             if ((g.w == 0.0) != (gq.w == 0.0)) { wt = 0.0; }
-            wt *= exp(-abs(gq.w - g.w) / (0.02 * g.w + 0.01));
-            // Fresh history arrives as raw 1-spp samples here: a luminance stop would reject their bright tail and darken
-            // (sun-room k = 1 5 % too dark); the first stage averages it by geometry alone.
-            if (!(stage == 0u && count < 4.0)) { wt *= exp(-abs(lum(iq) - li) / sigma_l); }
+            wt *= exp(-abs(gq.w - g.w) * inv_z);
+            if (!skip_lum) { wt *= exp(-abs(lum(iq) - li) * inv_l); }
             sum += iq * wt;
             wsum += wt;
         }
@@ -969,11 +1057,11 @@ fn atrous_gated(gid: vec3<u32>, stage: u32, step: i32, max_noise: f32) {
 
 // Each stage halves the variance it passes on; wider stages need more remaining noise (and fresh history) to run, so
 // they work on disoccluded / relit history (the job Lumen's radiance cache does) and converged areas stop at a light 3x3.
-@compute @workgroup_size(8, 8, 1) fn atrous0(@builtin(global_invocation_id) gid: vec3<u32>) { atrous_gated(gid, 0u, 1, 0.004); }
-@compute @workgroup_size(8, 8, 1) fn atrous1(@builtin(global_invocation_id) gid: vec3<u32>) { atrous_gated(gid, 1u, 2, 0.008); }
-@compute @workgroup_size(8, 8, 1) fn atrous2(@builtin(global_invocation_id) gid: vec3<u32>) { atrous_gated(gid, 2u, 4, 0.02); }
-@compute @workgroup_size(8, 8, 1) fn atrous3(@builtin(global_invocation_id) gid: vec3<u32>) { atrous_gated(gid, 3u, 8, 0.05); }
-@compute @workgroup_size(8, 8, 1) fn atrous4(@builtin(global_invocation_id) gid: vec3<u32>) { atrous_gated(gid, 4u, 16, 0.05); }
+@compute @workgroup_size(8, 8, 1) fn atrous0(@builtin(global_invocation_id) gid: vec3<u32>) { atrous_gated(gid, 0u, 1, 0.004, 1.0e9); }
+@compute @workgroup_size(8, 8, 1) fn atrous1(@builtin(global_invocation_id) gid: vec3<u32>) { atrous_gated(gid, 1u, 2, 0.008, 1.0e9); }
+@compute @workgroup_size(8, 8, 1) fn atrous2(@builtin(global_invocation_id) gid: vec3<u32>) { atrous_gated(gid, 2u, 4, 0.02, 32.0); }
+@compute @workgroup_size(8, 8, 1) fn atrous3(@builtin(global_invocation_id) gid: vec3<u32>) { atrous_gated(gid, 3u, 8, 0.05, 8.0); }
+@compute @workgroup_size(8, 8, 1) fn atrous4(@builtin(global_invocation_id) gid: vec3<u32>) { atrous_gated(gid, 4u, 16, 0.05, 8.0); }
 
 // ------------------------------------------------------------------------------------------------ render resolution
 // Everything noisy is accumulated and filtered on the traced grid (the render resolution), composed there into one
@@ -986,10 +1074,20 @@ fn atrous_gated(gid: vec3<u32>, stage: u32, step: i32, max_noise: f32) {
 fn spec_tap(tx: i32, ty: i32, pz: f32, n: vec3<f32>, t: f32, rough: f32, virt: bool) -> bool {
     let ps = vec2<i32>(L.isz.zw);
     if (tx < 0 || ty < 0 || tx >= ps.x || ty >= ps.y) { return false; }
-    let g = gb_unpack(gbuffer[last_half(u32(ty * ps.x + tx))]);
-    if (virt) { return g.depth > 0.0 && dot(g.n, n) > 0.95 && abs(g.rough - rough) < 0.1; }
-    if (t > 0.0) { return g.depth > 0.0 && abs(g.depth - pz) < 0.04 * pz + 0.002 && dot(g.n, n) > 0.8; }
-    return g.depth == 0.0;
+    let raw = gbuffer[last_half(u32(ty * ps.x + tx))];
+    let dr = unpack2x16float(raw.y);
+    let depth = dr.x;
+    if (virt) {
+        if (depth <= 0.0) { return false; }
+        let rq = select(dr.y, -1.0 - dr.y, dr.y < -0.5);
+        if (abs(rq - rough) >= 0.1) { return false; }
+        return dot(oct_dec(raw.x), n) > 0.95;
+    }
+    if (t > 0.0) {
+        if (depth <= 0.0 || abs(depth - pz) >= 0.04 * pz + 0.002) { return false; }
+        return dot(oct_dec(raw.x), n) > 0.8;
+    }
+    return depth == 0.0;
 }
 
 fn spec_history(pp: vec3<f32>, n: vec3<f32>, t: f32, rough: f32, virt: bool) -> vec4<f32> {
@@ -1026,8 +1124,9 @@ fn spec_history(pp: vec3<f32>, n: vec3<f32>, t: f32, rough: f32, virt: bool) -> 
             if (!whole || ((i == 0 || i == 3) && (j == 0 || j == 3))) { continue; }
             if (!spec_tap(x0 + i - 1, y0 + j - 1, pp.z, n, t, rough, virt)) { whole = false; continue; }
             let v = spec_hist[last_half(u32((y0 + j - 1) * ps.x + x0 + i - 1))].rgb;
-            cs += v * (wx[i] * wy[j]);
-            cw += wx[i] * wy[j];
+            let w_ij = vec4_lane(wx, i) * vec4_lane(wy, j);
+            cs += v * w_ij;
+            cw += w_ij;
             if ((i == 1 || i == 2) && (j == 1 || j == 2)) {
                 lo = min(lo, v);
                 hi = max(hi, v);
@@ -1162,10 +1261,11 @@ fn stemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ih = L.isz.y;
     if (gid.x >= iw || gid.y >= ih) { return; }
     let q = gid.y * iw + gid.x;
-    let px = sample_px[q];
-    let t = px.color.w;
-    let n = normalize(px.normal.xyz + vec3<f32>(1e-6));
-    let rough = px.emit.w;
+    let t = sample_px[q].color.w;
+    let n = normalize(sample_px[q].normal.xyz + vec3<f32>(1e-6));
+    let rough = sample_px[q].emit.w;
+    let sp0 = sample_px[q].spec;
+    let alb_w = sample_px[q].albedo.w;
     // The history is the traced pixel's, whatever sub-pixel point each frame's jitter sampled it at: it is fetched
     // where the pixel's centre was (the sample's surface, through the centre). Fetched where the jittered sample
     // itself was, it was resampled at a new sub-pixel offset every frame, each time a little blurrier: the wet
@@ -1179,7 +1279,11 @@ fn stemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         depth = dot(p - L.cur.pos.xyz, L.cur.fwd.xyz);
     }
     let cl = sample_clamp();
-    let cur = spec_sample(q, cl);
+    var cur = sp0.rgb / max(L.misc2.w, 1.0) + refl_res[q].rgb;
+    if (non_finite(cur)) { cur = vec3<f32>(0.0); }
+    let cur_l = lum(cur);
+    if (cur_l > cl) { cur *= cl / cur_l; }
+    cur = max(cur, vec3<f32>(0.0));
     let mv = motion_in[q];
     let live = L.mode.z != 0u;
     // The diffuse history's drift factor at this pixel this frame (`dtemporal` left it in this frame's half).
@@ -1205,7 +1309,7 @@ fn stemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
             // reflection's place: the surface's history, and for the bound the parallax of a reflection far away,
             // which is the most it can be (none in a turn of the camera, the surface's own motion against the
             // distance in a move).
-            var dist = px.spec.w;
+            var dist = sp0.w;
             if (rough < NEAR_MIRROR || !(dist > 0.0 && dist < 1.0e3)) { dist = refl_res[q].w; }
             let known = dist > 0.0 && dist < 1.0e3;
             if (t > 0.0 && in_motion) {
@@ -1213,12 +1317,12 @@ fn stemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // convex surfaces so curved reflectors do not over-shift under camera translation.
                 var virt_d = select(1.0e4, dist, known);
                 if (known && gid.x + 1u < iw && gid.y + 1u < ih) {
-                    let pr = sample_px[q + 1u];
-                    let pu = sample_px[q + iw];
+                    let tr_r = sample_px[q + 1u].color.w;
+                    let tu_u = sample_px[q + iw].color.w;
                     let step_w = max(t * 2.0 * L.cur.pos.w / max(f32(ih), 1.0), 1e-4);
                     var dn = 0.0;
-                    if (pr.color.w > 0.0 && abs(pr.color.w - t) < 0.05 * t) { dn = max(dn, length(normalize(pr.normal.xyz + vec3<f32>(1e-6)) - n)); }
-                    if (pu.color.w > 0.0 && abs(pu.color.w - t) < 0.05 * t) { dn = max(dn, length(normalize(pu.normal.xyz + vec3<f32>(1e-6)) - n)); }
+                    if (tr_r > 0.0 && abs(tr_r - t) < 0.05 * t) { dn = max(dn, length(normalize(sample_px[q + 1u].normal.xyz + vec3<f32>(1e-6)) - n)); }
+                    if (tu_u > 0.0 && abs(tu_u - t) < 0.05 * t) { dn = max(dn, length(normalize(sample_px[q + iw].normal.xyz + vec3<f32>(1e-6)) - n)); }
                     let curv = dn / step_w;
                     virt_d = dist / (1.0 + 2.0 * curv * dist / max(abs(dot(n, -dir)), 0.12));
                 }
@@ -1261,7 +1365,7 @@ fn stemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     // Animated shading (waves, ripples, or bent glass under camera motion) that is sharp enough to show it: held to
     // this frame's samples, whether or not the lighting changes.
-    let anim = (px.albedo.w > 1.5 || (px.albedo.w > 1.1 && camera_moves())) && rough < SPEC_GLOSS;
+    let anim = (alb_w > 1.5 || (alb_w > 1.1 && camera_moves())) && rough < SPEC_GLOSS;
     let two = hv.w > 0.0;
     let held = anim && (h.w > 0.0 || two);
     var clamped = 0.0; // the share of the history the clamp took
@@ -1342,7 +1446,7 @@ fn stemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let count_s = 1.0 / a;
     let count_chart = 1.0 / (plain + drop * (1.0 - plain));
     let s_out = max(mix(h.rgb, cur, a), vec3<f32>(0.0));
-    var keep_dist = px.spec.w;
+    var keep_dist = sp0.w;
     if (rough < NEAR_MIRROR || !(keep_dist > 0.0 && keep_dist < 1.0e3)) { keep_dist = refl_res[q].w; }
     refl_res[q].w = select(0.0, keep_dist, keep_dist > 0.0 && keep_dist < 1.0e3);
     spec_hist[this_half(q)] = vec4<f32>(s_out, count_s);
@@ -1370,73 +1474,100 @@ fn stemporal(@builtin(global_invocation_id) gid: vec3<u32>) {
 // release: 3.44 and 2.50).
 const SPEC_REACH: f32 = 64.0;
 
-// The specular filter (`spec_filter`'s kernel) on the traced grid: three passes over `spec_pp`, slot 0 -> 1 -> 0 -> 1.
+// The specular filter on the traced grid: checks packed `(depth, rough)` first so sky and smooth mirror pixels copy raw
+// `vec2<u32>` `spec_pp` words without unpacking octahedral normals or reading `refl_res`.
 fn spec_filter_traced(gid: vec3<u32>, step: i32, from_a: bool) {
     let w = L.isz.x;
     let h = L.isz.y;
-    if (gid.x >= w || gid.y >= h) { return; }
-    let i = gid.y * w + gid.x;
-    let src = select(1u, 0u, from_a);
-    let c = spec_load(src, i);
-    let g = gb_unpack(gbuffer[this_half(i)]);
-    let rough = g.rough;
-    let fresh = c.w < 4.0;
-    // How far the filter reaches at this roughness (traced pixels; a pass of `step` runs when that is within it): by
-    // the lobe's width, which goes with roughness squared (the alpha of this renderer's microfacet lobe). None on a
-    // mirror, whose image has nothing to average with; the first pass from roughness 0.125, the second from 0.18,
-    // all three from 0.25.
-    let hit_d = refl_res[i].w;
-    let contact = select(1.0, clamp(hit_d / (hit_d + g.depth * max(rough * 2.5, 0.06)), 0.18, 1.0), hit_d > 0.0 && g.depth > 0.0);
-    let reach = SPEC_REACH * rough * rough * contact;
-    let npow = select(64.0, 8.0, fresh);
-    let strength = (0.25 + smoothstep(0.08, 0.5, rough)) * contact / sqrt(max(c.w, 1.0)) * 4.0;
-    var outv = c.rgb;
-    if (strength >= 0.02 && f32(step) <= reach) {
-        let sp = (vec2<f32>(f32(gid.x), f32(gid.y)) + 0.5) * vec2<f32>(f32(L.size.x) / f32(w), f32(L.size.y) / f32(h));
-        let vdir = ray_dir(L.cur, sp.x, sp.y);
-        let nov = abs(dot(g.n, -vdir));
-        let n_scr = vec2<f32>(dot(g.n, L.cur.right.xyz), -dot(g.n, L.cur.up.xyz));
-        let n_len = length(n_scr);
-        let axis_y = select(vec2<f32>(0.0, 1.0), n_scr / max(n_len, 1e-5), n_len > 0.1);
-        let axis_x = vec2<f32>(-axis_y.y, axis_y.x);
-        let aniso = select(1.0, mix(1.0, clamp(nov * 1.8 + 0.15, 0.28, 1.0), 1.0 - rough), n_len > 0.1);
-        var li = 0.0;
-        var nl = 0.0;
-        for (var k = 0; k < 9; k++) {
-            if ((k & 1) == 0 && k != 4) { continue; } // centre + 4-neighbourhood
-            let qx = i32(gid.x) + (k % 3 - 1) * step;
-            let qy = i32(gid.y) + (k / 3 - 1) * step;
-            if (qx < 0 || qy < 0 || qx >= i32(w) || qy >= i32(h)) { continue; }
-            li += lum(spec_load(src, u32(qy) * w + u32(qx)).rgb);
-            nl += 1.0;
+    let in_bounds = gid.x < w && gid.y < h;
+    let cap = L.size.x * L.size.y;
+    let src_off = select(cap, 0u, from_a);
+    let dst_off = select(0u, cap, from_a);
+    var i = 0u;
+    var raw_v = vec2<u32>(0u);
+    var c = vec4<f32>(0.0);
+    var gb0 = vec2<u32>(0u);
+    var depth = 0.0;
+    var rough = 0.0;
+    var strength = 0.0;
+    var need = false;
+    if (in_bounds) {
+        i = gid.y * w + gid.x;
+        raw_v = spec_pp[src_off + i];
+        gb0 = gbuffer[this_half(i)];
+        let dr = unpack2x16float(gb0.y);
+        depth = dr.x;
+        rough = select(dr.y, -1.0 - dr.y, dr.y < -0.5);
+        if (SPEC_REACH * rough * rough >= f32(step)) {
+            c = vec4<f32>(unpack2x16float(raw_v.x), unpack2x16float(raw_v.y));
+            let hit_d = refl_res[i].w;
+            let contact = select(1.0, clamp(hit_d / (hit_d + depth * max(rough * 2.5, 0.06)), 0.18, 1.0), hit_d > 0.0 && depth > 0.0);
+            let reach = SPEC_REACH * rough * rough * contact;
+            strength = (0.25 + smoothstep(0.08, 0.5, rough)) * contact / sqrt(max(c.w, 1.0)) * 4.0;
+            need = strength >= 0.02 && f32(step) <= reach;
         }
-        li /= max(nl, 1.0);
-        var sum = vec3<f32>(0.0);
-        var wsum = 0.0;
-        var kern = array<f32, 2>(0.5, 0.25);
-        for (var dy = -1; dy <= 1; dy++) {
-            for (var dx = -1; dx <= 1; dx++) {
-                let qx = i32(gid.x) + dx * step;
-                let qy = i32(gid.y) + dy * step;
-                if (qx < 0 || qy < 0 || qx >= i32(w) || qy >= i32(h)) { continue; }
-                let q = u32(qy) * w + u32(qx);
-                let gq = gb_unpack(gbuffer[this_half(q)]);
-                let sq = spec_load(src, q).rgb;
-                var wt = kern[abs(dx)] * kern[abs(dy)];
-                let across = abs(dot(vec2<f32>(f32(dx), f32(dy)), axis_x)) / aniso;
-                wt *= exp(-max(across - 1.0, 0.0) * 1.2);
-                wt *= pow(max(dot(g.n, gq.n), 0.0), npow);
-                if ((g.depth == 0.0) != (gq.depth == 0.0)) { wt = 0.0; }
-                wt *= exp(-abs(gq.depth - g.depth) / (0.02 * g.depth + 0.01));
-                wt *= exp(-abs(gq.rough - rough) * 10.0);
-                wt *= exp(-abs(lum(sq) - li) / (strength * 8.0 * (li + 1e-3)));
-                sum += sq * wt;
-                wsum += wt;
-            }
-        }
-        if (wsum > 1e-6) { outv = sum / wsum; }
-        if (non_finite(outv)) { outv = c.rgb; }
     }
+    /* @sg-begin
+    if (step >= 2 && subgroupAll(!need)) {
+        if (in_bounds) { spec_pp[dst_off + i] = raw_v; }
+        return;
+    }
+    @sg-end */
+    if (!in_bounds) { return; }
+    if (!need) {
+        spec_pp[dst_off + i] = raw_v;
+        return;
+    }
+    let gn = oct_dec(gb0.x);
+    let young = c.w < 4.0;
+    let sp = (vec2<f32>(f32(gid.x), f32(gid.y)) + 0.5) * vec2<f32>(f32(L.size.x) / f32(w), f32(L.size.y) / f32(h));
+    let vdir = ray_dir(L.cur, sp.x, sp.y);
+    let nov = abs(dot(gn, -vdir));
+    let n_scr = vec2<f32>(dot(gn, L.cur.right.xyz), -dot(gn, L.cur.up.xyz));
+    let n_len = length(n_scr);
+    let axis_y = select(vec2<f32>(0.0, 1.0), n_scr / max(n_len, 1e-5), n_len > 0.1);
+    let axis_x = vec2<f32>(-axis_y.y, axis_y.x);
+    let aniso = select(1.0, mix(1.0, clamp(nov * 1.8 + 0.15, 0.28, 1.0), 1.0 - rough), n_len > 0.1);
+    let src = select(1u, 0u, from_a);
+    var li = lum(c.rgb);
+    var nl = 1.0;
+    for (var k = 1; k < 9; k += 2) {
+        let qx = i32(gid.x) + (k % 3 - 1) * step;
+        let qy = i32(gid.y) + (k / 3 - 1) * step;
+        if (qx < 0 || qy < 0 || qx >= i32(w) || qy >= i32(h)) { continue; }
+        li += lum(spec_load(src, u32(qy) * w + u32(qx)).rgb);
+        nl += 1.0;
+    }
+    li /= nl;
+    let inv_z = 1.0 / (0.02 * depth + 0.01);
+    let inv_l = 1.0 / (strength * 8.0 * (li + 1e-3));
+    var sum = vec3<f32>(0.0);
+    var wsum = 0.0;
+    for (var dy = -1; dy <= 1; dy++) {
+        let qy = i32(gid.y) + dy * step;
+        if (qy < 0 || qy >= i32(h)) { continue; }
+        let wy = select(0.25, 0.5, dy == 0);
+        for (var dx = -1; dx <= 1; dx++) {
+            let qx = i32(gid.x) + dx * step;
+            if (qx < 0 || qx >= i32(w)) { continue; }
+            let q = u32(qy) * w + u32(qx);
+            let raw_q = gbuffer[this_half(q)];
+            let sq = spec_load(src, q).rgb;
+            let dr_q = unpack2x16float(raw_q.y);
+            let dq = dr_q.x;
+            let rq = select(dr_q.y, -1.0 - dr_q.y, dr_q.y < -0.5);
+            let ndot = max(dot(gn, oct_dec(raw_q.x)), 0.0);
+            let nw = select(pow64_pos(ndot), pow8_pos(ndot), young);
+            let across = abs(dot(vec2<f32>(f32(dx), f32(dy)), axis_x)) / aniso;
+            var wt = select(0.25, 0.5, dx == 0) * wy * nw;
+            if ((depth == 0.0) != (dq == 0.0)) { wt = 0.0; }
+            wt *= exp(-max(across - 1.0, 0.0) * 1.2 - abs(dq - depth) * inv_z - abs(rq - rough) * 10.0 - abs(lum(sq) - li) * inv_l);
+            sum += sq * wt;
+            wsum += wt;
+        }
+    }
+    var outv = select(c.rgb, sum / wsum, wsum > 1e-6);
+    if (non_finite(outv)) { outv = c.rgb; }
     spec_store(1u - src, i, vec4<f32>(outv, c.w));
 }
 
@@ -1456,21 +1587,30 @@ fn compose(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ih = L.isz.y;
     if (gid.x >= iw || gid.y >= ih) { return; }
     let q = gid.y * iw + gid.x;
-    let px = sample_px[q];
-    let t = px.color.w;
+    let c0 = sample_px[q].color;
+    let a0 = sample_px[q].albedo;
+    let nw = sample_px[q].normal.w;
+    let em0 = sample_px[q].emit.rgb;
+    let t = c0.w;
     var lighting: vec3<f32>;
     if (L.mode.w == 1u) {
         // The trace kept the whole specular path, including deferred-cache lighting. No irradiance
         // demodulation or temporal/spatial filter here. Keep the pre-reconstruction signals for snapshots.
-        var spec = finite_or_zero(px.spec.rgb / L.misc2.w);
+        var spec = finite_or_zero(sample_px[q].spec.rgb / L.misc2.w);
         let ceiling = sample_clamp();
         spec *= min(1.0, ceiling / max(lum(spec), 1e-8));
         spec_store(1u, q, vec4<f32>(spec, 1.0));
-        lighting = sample_diffuse(q) + spec;
+        var d_s = c0.rgb / max(L.misc2.w, 1.0);
+        if (non_finite(d_s)) { d_s = vec3<f32>(0.0); }
+        if (lum(d_s) > ceiling) { d_s *= ceiling / lum(d_s); }
+        lighting = d_s + spec;
     } else {
-        lighting = fa[q].rgb * max(px.albedo.rgb, vec3<f32>(0.02)) + spec_load(1u, q).rgb;
+        lighting = fa[q].rgb * max(a0.rgb, vec3<f32>(0.02)) + spec_load(1u, q).rgb;
     }
-    let c = lighting * medium_tr(q) + sample_emission(q) + direct_in[q].rgb;
+    let m_tr = clamp(fract(nw) * 2.0, 0.0, 1.0);
+    let m_sh = floor(nw) / 255.0;
+    let em_c = finite_or_zero(em0 / max(L.misc2.w, 1.0));
+    let c = lighting * m_tr + em_c + direct_in[q].rgb;
     let sp = sample_pos(i32(gid.x), i32(gid.y));
     let dir = ray_dir(L.cur, sp.x, sp.y);
     var p = L.cur.pos.xyz + dir * 1.0e6;
@@ -1491,7 +1631,7 @@ fn compose(@builtin(global_invocation_id) gid: vec3<u32>) {
     let shown = finite_or_zero(max(c, vec3<f32>(0.0)));
     fb[q] = vec4<f32>(shown, t);
     // (None on animated shading or bent glass in camera motion: it shows this frame's picture without refractive trail.)
-    let reactive = max(select(0.0, 1.0, px.albedo.w > 1.5 || (px.albedo.w > 1.1 && camera_moves())), clamp(medium_share(q) / UP_MEDIUM, 0.0, 1.0));
+    let reactive = max(select(0.0, 1.0, a0.w > 1.5 || (a0.w > 1.1 && camera_moves())), clamp(m_sh / UP_MEDIUM, 0.0, 1.0));
     sample_vel[q] = vec4<f32>(vel, depth, reactive);
 }
 
@@ -1525,14 +1665,21 @@ fn lit_tap(qx: i32, qy: i32, ws: f32, pg: vec3<f32>, ng: vec3<f32>, tg: f32, gui
     let q = u32(qy) * L.isz.x + u32(qx);
     var wt = ws;
     if (guided) {
-        // (The sample's surface as the temporal passes keep it, `GB`: eight bytes.)
-        let s = gb_unpack(gbuffer[this_half(q)]);
-        if (s.depth <= 0.0) { return Lit(vec3<f32>(0.0), vec3<f32>(0.0), 0.0); }
+        let raw = gbuffer[this_half(q)];
+        let s_depth = unpack2x16float(raw.y).x;
+        if (s_depth <= 0.0) { return Lit(vec3<f32>(0.0), vec3<f32>(0.0), 0.0); }
+        let s_n = oct_dec(raw.x);
+        let ndot = dot(ng, s_n);
+        if (ndot <= 0.40) { return Lit(vec3<f32>(0.0), vec3<f32>(0.0), 0.0); }
         let sp = sample_pos(qx, qy);
-        let dir = ray_dir(L.cur, sp.x, sp.y);
-        let ps = L.cur.pos.xyz + dir * (s.depth / max(dot(dir, L.cur.fwd.xyz), 1e-6));
+        let nx = sp.x / f32(L.size.x) * 2.0 - 1.0;
+        let ny = 1.0 - sp.y / f32(L.size.y) * 2.0;
+        let unnorm = L.cur.fwd.xyz + L.cur.right.xyz * (nx * L.cur.pos.w * L.cur.fwd.w) + L.cur.up.xyz * (ny * L.cur.pos.w);
+        let ps = L.cur.pos.xyz + unnorm * s_depth;
         let pd = abs(dot(ng, ps - pg)) / (G_PLANE * tg);
-        wt *= exp(-pd * pd) * pow(max(dot(ng, s.n), 0.0), G_NPOW);
+        if (pd > 4.2) { return Lit(vec3<f32>(0.0), vec3<f32>(0.0), 0.0); }
+        wt *= exp(-pd * pd) * pow32_pos(ndot);
+        if (wt <= 1e-7) { return Lit(vec3<f32>(0.0), vec3<f32>(0.0), 0.0); }
     }
     return Lit(fa[q].rgb * wt, spec_load(1u, q).rgb * wt, wt);
 }
@@ -1602,9 +1749,11 @@ fn gcompose(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     // (Whether the surface moves by itself is the nearest traced sample's to say: the guides have the camera's rays alone.)
     let nq = clamp(vec2<i32>(round(rc)), vec2<i32>(0), vec2<i32>(L.isz.xy) - 1);
-    let moves = gb_unpack(gbuffer[this_half(u32(nq.y) * L.isz.x + u32(nq.x))]).moves;
+    let moves = unpack2x16float(gbuffer[this_half(u32(nq.y) * L.isz.x + u32(nq.x))].y).y < -0.5;
     gout[p] = vec4<f32>(finite_or_zero(max(c, vec3<f32>(0.0))), select(tg, -tg, moves));
-    atomicStore(&thin[2u * w * h + p], 0u);
+    if (atomicLoad(&thin[2u * w * h + p]) != 0u) {
+        atomicStore(&thin[2u * w * h + p], 0u);
+    }
 }
 
 // `Thin`, per output pixel: a thing thinner than two pixels that the pixel's guide saw (`gupscale`), kept while the
@@ -1716,24 +1865,24 @@ fn track(@builtin(global_invocation_id) gid: vec3<u32>) {
     // The thin feature's lock here (`Lock`): new where this sample's emission is one, else the one `lock_carry` brought
     // here, a frame older.
     let floor_l = 0.01 / exposure_scale();
-    var e9: array<f32, 9>;
-    var like = 0u;
-    for (var k = 0; k < 9; k++) {
-        let j = u32(clamp(i32(gid.y) + k / 3 - 1, 0, i32(ih) - 1)) * iw + u32(clamp(i32(gid.x) + k % 3 - 1, 0, i32(iw) - 1));
-        e9[k] = lum(sample_px[j].emit.rgb) / max(L.misc2.w, 1.0) + floor_l;
-    }
-    for (var k = 0; k < 9; k++) {
-        if (max(e9[k], e9[4]) < THIN_LIKE * min(e9[k], e9[4])) { like |= 1u << u32(k); }
-    }
+    let inv_s = 1.0 / max(L.misc2.w, 1.0);
+    let e4 = lum(sample_px[q].emit.rgb) * inv_s + floor_l;
+    var like = 16u;
     var across = false;
     for (var k = 0; k < 4; k++) {
-        let a = e9[k];
-        let b = e9[8 - k];
-        across = across || (e9[4] > THIN_LIKE * max(a, b)) || (THIN_LIKE * e9[4] < min(a, b));
+        let ox = k % 3 - 1;
+        let oy = k / 3 - 1;
+        let ja = u32(clamp(i32(gid.y) + oy, 0, i32(ih) - 1)) * iw + u32(clamp(i32(gid.x) + ox, 0, i32(iw) - 1));
+        let jb = u32(clamp(i32(gid.y) - oy, 0, i32(ih) - 1)) * iw + u32(clamp(i32(gid.x) - ox, 0, i32(iw) - 1));
+        let a = lum(sample_px[ja].emit.rgb) * inv_s + floor_l;
+        let b = lum(sample_px[jb].emit.rgb) * inv_s + floor_l;
+        if (max(a, e4) < THIN_LIKE * min(a, e4)) { like |= 1u << u32(k); }
+        if (max(b, e4) < THIN_LIKE * min(b, e4)) { like |= 1u << u32(8 - k); }
+        across = across || (e4 > THIN_LIKE * max(a, b)) || (THIN_LIKE * e4 < min(a, b));
     }
     let thin = across && (like & 27u) != 27u && (like & 54u) != 54u && (like & 216u) != 216u && (like & 432u) != 432u;
     let fw = atomicLoad(&lock_fwd[q]);
-    atomicStore(&lock_fwd[q], 0u);
+    if (fw != 0u) { atomicStore(&lock_fwd[q], 0u); }
     var was = Carried(0.0, 0.0, 0.0, vec2<f32>(0.0), false);
     // (Not onto a moving object's surface: the thing locked there a frame ago has moved, likely with the object that
     // started moving under it.)
@@ -1980,11 +2129,13 @@ fn judge(@builtin(global_invocation_id) gid: vec3<u32>) {
             vnear = z;
             vel = mv.xy;
         }
-        let lz = unpack2x16float(up_state[this_half(j)].z);
         // (Not the lamp this sample hit: its own depth, to f16's rounding, and its own motion, the lamp's if it moves.)
-        if (parallax && lz.x > 0.0 && lz.y > 0.0 && lz.y < vnear && lz.y < 0.98 * z) {
-            vnear = lz.y;
-            vel = lock_vel(j);
+        if (parallax) {
+            let lz = unpack2x16float(up_state[this_half(j)].z);
+            if (lz.x > 0.0 && lz.y > 0.0 && lz.y < vnear && lz.y < 0.98 * z) {
+                vnear = lz.y;
+                vel = lock_vel(j);
+            }
         }
     }
     var d = vec3<f32>(0.0);
@@ -2124,9 +2275,12 @@ fn reject(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ih = i32(L.isz.y);
     if (i32(gid.x) >= iw || i32(gid.y) >= ih) { return; }
     let q = gid.y * L.isz.x + gid.x;
+    let jq = judged_at(q);
+    if (jq.gone) {
+        spec_store(0u, q, vec4<f32>(0.0, 0.0, 0.0, select(1.0, 2.0, jq.moved)));
+        return;
+    }
     let e = exposure_scale();
-    var kern = array<f32, 2>(0.5, 0.25);
-    var wide = array<f32, 3>(0.375, 0.25, 0.0625);
     var d1 = vec3<f32>(0.0);
     var x1 = 0.0;
     var x2 = 0.0;
@@ -2142,13 +2296,16 @@ fn reject(@builtin(global_invocation_id) gid: vec3<u32>) {
         let qy = i32(gid.y) + dy;
         if (qx < 0 || qy < 0 || qx >= iw || qy >= ih) { continue; }
         // (Whether a sample found a history is asked of the nine nearest.)
+        let adx = abs(dx);
+        let ady = abs(dy);
         var w9 = 0.0;
-        if (abs(dx) <= 1 && abs(dy) <= 1) { w9 = kern[abs(dx)] * kern[abs(dy)]; }
+        if (adx <= 1 && ady <= 1) { w9 = select(0.25, 0.5, adx == 0) * select(0.25, 0.5, ady == 0); }
         wall += w9;
-        let j = judged_at(u32(qy * iw + qx));
+        var j = jq;
+        if (k != 12) { j = judged_at(u32(qy * iw + qx)); }
         if (j.lum < 0.0) { continue; }
         wfound += w9;
-        let wt = wide[abs(dx)] * wide[abs(dy)];
+        let wt = atrous_w1d(adx) * atrous_w1d(ady);
         let hw = 1.0 / (1.0 + j.lum * e);
         let x = lum(j.d) * hw;
         d1 += j.d * wt;
@@ -2161,9 +2318,6 @@ fn reject(@builtin(global_invocation_id) gid: vec3<u32>) {
     var delta = vec3<f32>(0.0);
     var drop = 1.0;
     if (wsum > 0.0) {
-        // The mean's standard error: the scatter of the distances about it (in luminances compressed by the exposure,
-        // so a bright sample's noise counts as a dark one's) over the root of their number, which for weighted samples
-        // is the square of the weights' sum over the sum of their squares (13 of the 25).
         let mean = x1 / wsum;
         let n = wsum * wsum / max(wsq, 1e-12);
         let se = sqrt(max(x2 / wsum - mean * mean, 0.0) / max(n - 1.0, 1.0));
@@ -2172,15 +2326,6 @@ fn reject(@builtin(global_invocation_id) gid: vec3<u32>) {
         var found = 0.0;
         if (wall > 0.0) { found = wfound / wall; }
         drop = clamp(abs(mean) * keep / (UP_REJECT * level / wsum + 0.01 / e), 0.0, 1.0) * found + (1.0 - found);
-    }
-    // (Its history is of something that is gone from in front of this: all of it goes; and where what went was moving,
-    // in every output pixel this sample's verdict reaches, `upscale`: drop 2 says so. Not for a still scene's gone: the
-    // jitter alone finds one at an edge now and then, and dropped whole every time, a held Bistro flickered half as
-    // much again, Kabukichō twice.)
-    let jq = judged_at(q);
-    if (jq.gone) {
-        delta = vec3<f32>(0.0);
-        drop = select(1.0, 2.0, jq.moved);
     }
     spec_store(0u, q, vec4<f32>(clamp(delta, vec3<f32>(-6.0e4), vec3<f32>(6.0e4)), drop));
 }
@@ -2192,21 +2337,18 @@ fn up_history(fx: f32, fy: f32) -> vec4<f32> {
     let x1 = floor(fx);
     let y1 = floor(fy);
     let t = vec2<f32>(fx - x1, fy - y1);
-    let w0 = t * (-0.5 + t * (1.0 - 0.5 * t));
-    let w1 = 1.0 + t * t * (-2.5 + 1.5 * t);
-    let w2 = t * (0.5 + t * (2.0 - 1.5 * t));
-    let w3 = t * t * (-0.5 + 0.5 * t);
-    let wx = array<f32, 4>(w0.x, w1.x, w2.x, w3.x);
-    let wy = array<f32, 4>(w0.y, w1.y, w2.y, w3.y);
+    let wx = catrom(t.x);
+    let wy = catrom(t.y);
     var h = vec4<f32>(0.0);
     var lo = vec4<f32>(1.0e30);
     var hi = vec4<f32>(-1.0e30);
     for (var j = 0; j < 4; j++) {
         let qy = u32(clamp(i32(y1) + j - 1, 0, i32(L.size.y) - 1));
+        let wy_j = vec4_lane(wy, j);
         for (var i = 0; i < 4; i++) {
             let qx = u32(clamp(i32(x1) + i - 1, 0, i32(L.size.x) - 1));
             let v = color_hist[last_half(qy * L.size.x + qx)];
-            h += v * (wx[i] * wy[j]);
+            h += v * (vec4_lane(wx, i) * wy_j);
             if ((i == 1 || i == 2) && (j == 1 || j == 2)) {
                 lo = min(lo, v);
                 hi = max(hi, v);
@@ -2373,7 +2515,8 @@ fn gupscale(@builtin(global_invocation_id) gid: vec3<u32>) {
         let oy = k / 3 - 1;
         let x = clamp(i32(gid.x) + ox, 0, i32(w) - 1);
         let y = clamp(i32(gid.y) + oy, 0, i32(h) - 1);
-        let c9 = gout[u32(y) * w + u32(x)];
+        var c9 = g;
+        if (k != 4) { c9 = gout[u32(y) * w + u32(x)]; }
         xlo = min(xlo, c9.rgb);
         xhi = max(xhi, c9.rgb);
         coarse += c9.rgb * f32((2 - abs(ox)) * (2 - abs(oy)));
@@ -2408,7 +2551,9 @@ fn gupscale(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
     }
-    atomicStore(&thin[this_half(i)], record);
+    if (atomicLoad(&thin[this_half(i)]) != record) {
+        atomicStore(&thin[this_half(i)], record);
+    }
     // (In full for the first half of its life, fading over the second, as a lock.)
     let lock = select(0.0, clamp(2.0 * f32(thing.life) / f32(THIN_LIFE), 0.0, 1.0), thing.t > 0.0);
     // The traced sample nearest the pixel: its reactive mask, its depth for the circle of confusion, the motion
@@ -2541,39 +2686,58 @@ fn bloom_share(exposed: f32) -> f32 {
 // at the frame's exposure, post.rs `log_floor`); the same into auto exposure's histogram (`ae_bins`: a count and the
 // sum of the positions in the range per bin; luminances outside the range are not counted, post.rs `exposure_scale`);
 // and the mean of what blooms with that log2 luminance as the bloom pyramid's level 0 (post.rs `Pyramid`).
+var<workgroup> ae_loc: array<atomic<u32>, 128>;
+
 @compute @workgroup_size(8, 8, 1)
-fn lum_down(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= qw() || gid.y >= qh()) { return; }
-    let e = metering_exposure();
-    var glow = vec3<f32>(0.0);
-    var sum = 0.0;
-    var n = 0.0;
-    for (var y = gid.y * 4u; y < min(gid.y * 4u + 4u, L.size.y); y++) {
-        for (var x = gid.x * 4u; x < min(gid.x * 4u + 4u, L.size.x); x++) {
-            let c = finite_or_zero(max(fa[y * L.size.x + x].rgb, vec3<f32>(0.0)));
-            let l = lum(c);
-            glow += c * bloom_share(l * e);
-            sum += l;
-            n += 1.0;
-        }
+fn lum_down(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let auto_ae = L.ae2.w > 0.5;
+    if (auto_ae) {
+        atomicStore(&ae_loc[li], 0u);
+        atomicStore(&ae_loc[AE_BINS + li], 0u);
+        workgroupBarrier();
     }
-    let mean = sum / max(n, 1.0);
-    let floor_l = log2(0.18 / 4096.0 / max(e, 1e-20));
-    var l2 = floor_l;
-    if (mean > 0.0) {
-        l2 = log2(mean);
-        if (L.ae2.w > 0.5) {
-            let t = (l2 - L.ae.z) / (L.ae.w - L.ae.z);
-            if (t >= 0.0 && t <= 1.0) {
-                let b = min(u32(t * f32(AE_BINS)), AE_BINS - 1u);
-                atomicAdd(&ae_bins[b], 1u);
-                atomicAdd(&ae_bins[AE_BINS + b], u32(t * ae_fix() + 0.5));
+    let in_bounds = gid.x < qw() && gid.y < qh();
+    if (!in_bounds && !auto_ae) { return; }
+    if (in_bounds) {
+        let e = metering_exposure();
+        var glow = vec3<f32>(0.0);
+        var sum = 0.0;
+        var n = 0.0;
+        for (var y = gid.y * 4u; y < min(gid.y * 4u + 4u, L.size.y); y++) {
+            for (var x = gid.x * 4u; x < min(gid.x * 4u + 4u, L.size.x); x++) {
+                let c = finite_or_zero(max(fa[y * L.size.x + x].rgb, vec3<f32>(0.0)));
+                let l = lum(c);
+                glow += c * bloom_share(l * e);
+                sum += l;
+                n += 1.0;
             }
         }
+        let mean = sum / max(n, 1.0);
+        let floor_l = log2(0.18 / 4096.0 / max(e, 1e-20));
+        var l2 = floor_l;
+        if (mean > 0.0) {
+            l2 = log2(mean);
+            if (auto_ae) {
+                let t = (l2 - L.ae.z) / (L.ae.w - L.ae.z);
+                if (t >= 0.0 && t <= 1.0) {
+                    let b = min(u32(t * f32(AE_BINS)), AE_BINS - 1u);
+                    atomicAdd(&ae_loc[b], 1u);
+                    atomicAdd(&ae_loc[AE_BINS + b], u32(t * ae_fix() + 0.5));
+                }
+            }
+        }
+        let q = gid.y * qw() + gid.x;
+        lumq[q] = max(l2, floor_l);
+        if (L.misc.w > 0.5) { bloom_a[q] = vec4<f32>(glow / max(n, 1.0), max(l2, floor_l)); }
     }
-    let q = gid.y * qw() + gid.x;
-    lumq[q] = max(l2, floor_l);
-    if (L.misc.w > 0.5) { bloom_a[q] = vec4<f32>(glow / max(n, 1.0), max(l2, floor_l)); }
+    if (auto_ae) {
+        workgroupBarrier();
+        let bc = atomicLoad(&ae_loc[li]);
+        if (bc > 0u) {
+            atomicAdd(&ae_bins[li], bc);
+            atomicAdd(&ae_bins[AE_BINS + li], atomicLoad(&ae_loc[AE_BINS + li]));
+        }
+    }
 }
 
 // Beyond this distance from its target (stops) auto exposure moves at its speed; within it, it closes in

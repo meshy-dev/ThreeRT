@@ -31,6 +31,26 @@ pub(crate) fn live_source() -> &'static str {
     concat!(include_str!("../../shaders/records.wgsl"), include_str!("../../shaders/live.wgsl"))
 }
 
+/// `live_source` specialized for devices with `wgpu::Features::SUBGROUP` (`/* @sg-begin .. @sg-end */` blocks enabled
+/// in place of `// @nosg-begin .. // @nosg-end`). On devices without subgroups (including WebGPU browsers), returns
+/// `live_source()` unchanged with zero allocation.
+pub(crate) fn live_source_for(subgroups: bool) -> std::borrow::Cow<'static, str> {
+    let base = live_source();
+    if !subgroups {
+        return std::borrow::Cow::Borrowed(base);
+    }
+    let mut out = String::with_capacity(base.len());
+    let mut rest = base;
+    while let Some((head, after_begin)) = rest.split_once("// @nosg-begin") {
+        out.push_str(head);
+        let (_, after_end) = after_begin.split_once("// @nosg-end").expect("unclosed @nosg-begin in live.wgsl");
+        rest = after_end;
+    }
+    out.push_str(rest);
+    let out = out.replace("/* @sg-begin", "").replace("@sg-end */", "");
+    std::borrow::Cow::Owned(out)
+}
+
 pub(super) struct Passes {
     /// Each pass's bind group layout: the bindings it uses.
     pub(super) layouts: Vec<wgpu::BindGroupLayout>,
@@ -63,7 +83,8 @@ impl Passes {
             .collect();
         assert!(over.is_empty(), "live passes over this device's stage storage-buffer limit: {}", over.join(", "));
         let d = &g.device;
-        let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("live"), source: wgpu::ShaderSource::Wgsl(live_source().into()) });
+        let src = live_source_for(g.subgroups);
+        let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("live"), source: wgpu::ShaderSource::Wgsl(src) });
         let pipe = |name: &str, layout: &wgpu::BindGroupLayout| {
             let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(layout)], immediate_size: 0 });
             d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(name), layout: Some(&pl), module: &module, entry_point: Some(name), compilation_options: Default::default(), cache: g.cache() })
