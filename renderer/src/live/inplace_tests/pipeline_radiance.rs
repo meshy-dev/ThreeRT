@@ -1912,3 +1912,130 @@ fn fast_secondary_bounce_preserves_dark_and_skylit_energy() {
     eprintln!("FAST SECONDARY BOUNCE (192x108, scale=0.5): off={l_off:.3} on={l_on:.3}");
     assert!(l_off > 20.0 && (l_on - l_off).abs() < l_off * 0.03, "dark-surface bounce and sky lighting luminance preserved within 3% ({l_off:.3} vs {l_on:.3})");
 }
+
+/// Single-switch end-to-end test (`live.adaptive_indirect = false` vs `true`, all production pipeline features ON at
+/// `scale = 0.5`, `Method::Builtin`) verifying steady indirect bounce parity, zero leak behind a thin partition, and
+/// dynamic shadow convergence when a blocker slides across the indirect bounce corridor in place.
+#[test]
+fn adaptive_indirect_reservoir_preserves_occlusion_and_dynamic_response() {
+    let presets = crate::default_presets_dir();
+    let open_gpu = || gpu::Gpu::new_with(gpu::GpuOptions::default());
+    let g_probe = match open_gpu() {
+        Ok(g) if g.is_native_tier() => g,
+        _ => return,
+    };
+    drop(g_probe);
+
+    let box_geom = |hx: f32, hy: f32, hz: f32| -> Geometry {
+        let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+            ([0.0, 0.0, 1.0], [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]]),
+            ([0.0, 0.0, -1.0], [[hx, -hy, -hz], [-hx, -hy, -hz], [-hx, hy, -hz], [hx, hy, -hz]]),
+            ([1.0, 0.0, 0.0], [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]]),
+            ([-1.0, 0.0, 0.0], [[-hx, -hy, -hz], [-hx, -hy, hz], [-hx, hy, hz], [-hx, hy, -hz]]),
+            ([0.0, 1.0, 0.0], [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]]),
+            ([0.0, -1.0, 0.0], [[-hx, -hy, -hz], [hx, -hy, -hz], [hx, -hy, hz], [-hx, -hy, hz]]),
+        ];
+        let mut positions = Vec::with_capacity(72);
+        let mut normals = Vec::with_capacity(72);
+        let mut uvs = Vec::with_capacity(48);
+        let mut indices = Vec::with_capacity(36);
+        for (fi, (n, vs)) in faces.iter().enumerate() {
+            let base = (fi * 4) as u32;
+            for (vi, v) in vs.iter().enumerate() {
+                positions.extend_from_slice(v);
+                normals.extend_from_slice(n);
+                uvs.extend_from_slice(&[if vi == 1 || vi == 2 { 1.0 } else { 0.0 }, if vi >= 2 { 1.0 } else { 0.0 }]);
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        Geometry { positions, normals, uvs, indices, groups: vec![], colors: vec![] }
+    };
+
+    let build_scene = || {
+        let mut w = world();
+        w.set_environment(crate::desc::Environment {
+            sky: sky(serde_json::json!({ "type": "color", "color": [0.0, 0.0, 0.0], "intensity": 0, "skyLightIntensity": 0 })),
+            ..w.environment.clone()
+        });
+        w.set_visible(11, false).unwrap();
+        w.set_visible(12, false).unwrap();
+        w.set_visible(20, false).unwrap();
+        w.set_material(1, serde_json::from_value(serde_json::json!({
+            "name": "receiver", "color": [0.85, 0.85, 0.85], "opacity": 1.0, "metalness": 0.0, "roughness": 0.55,
+            "emissive": [0.0, 0.0, 0.0], "emissiveIntensity": 0.0, "doubleSided": true
+        })).unwrap());
+        w.set_geometry(90, box_geom(0.05, 2.2, 1.5)).unwrap();
+        w.set_material(90, serde_json::from_value(serde_json::json!({
+            "name": "bounce_wall", "color": [0.95, 0.72, 0.45], "opacity": 1.0, "metalness": 0.0, "roughness": 0.85,
+            "emissive": [0.0, 0.0, 0.0], "emissiveIntensity": 0.0, "doubleSided": true
+        })).unwrap());
+        w.set_object(90, "bounce_wall".into(), None, Kind::Mesh { geometry: 90, material: 90, own_blas: false, materials: vec![] }, true, false).unwrap();
+        w.set_transform(90, Vec3::new(-1.65, 0.0, 1.4), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+
+        w.set_geometry(91, box_geom(0.04, 2.2, 0.85)).unwrap();
+        w.set_material(91, serde_json::from_value(serde_json::json!({
+            "name": "baffle", "color": [0.02, 0.02, 0.02], "opacity": 1.0, "metalness": 0.0, "roughness": 1.0,
+            "emissive": [0.0, 0.0, 0.0], "emissiveIntensity": 0.0, "doubleSided": true
+        })).unwrap());
+        w.set_object(91, "baffle".into(), None, Kind::Mesh { geometry: 91, material: 91, own_blas: false, materials: vec![] }, true, false).unwrap();
+        w.set_transform(91, Vec3::new(-0.95, 0.0, 1.55), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+
+        w.set_geometry(92, box_geom(0.03, 2.2, 1.05)).unwrap();
+        w.set_object(92, "partition".into(), None, Kind::Mesh { geometry: 92, material: 91, own_blas: false, materials: vec![] }, true, false).unwrap();
+        w.set_transform(92, Vec3::new(0.45, 0.0, 0.95), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+
+        let lamp = serde_json::from_value(serde_json::json!({
+            "type": "point", "color": [1.0, 0.95, 0.88], "castShadow": true, "intensity": 160.0, "radius": 0.02, "range": 0.0
+        })).unwrap();
+        w.set_object(93, "hidden_lamp".into(), None, Kind::Light(lamp), true, false).unwrap();
+        w.set_transform(93, Vec3::new(-1.25, 0.0, 1.55), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        w
+    };
+
+    let (ow, oh) = (192u32, 108u32);
+    let roi_luma = |im: &[u8], r: [u32; 4]| -> f64 {
+        let mut s = 0.0;
+        let mut n = 0.0;
+        for y in r[1]..r[3] {
+            for x in r[0]..r[2] {
+                let p = ((y * ow + x) * 4) as usize;
+                s += 0.2126 * im[p] as f64 + 0.7152 * im[p + 1] as f64 + 0.0722 * im[p + 2] as f64;
+                n += 1.0;
+            }
+        }
+        s / n
+    };
+    let lit_roi = [72, 32, 112, 76];
+    let occ_roi = [128, 32, 156, 76];
+
+    let run = |adapt: bool| -> (f64, f64, f64) {
+        let mut w = build_scene();
+        let mut live = LiveCore::new(open_gpu().unwrap(), &w, Path::new("."), &presets, ow, oh).unwrap();
+        w.take_changes();
+        live.adaptive_indirect = adapt;
+        live.bounces = 2;
+        live.post[1] = 0.0;
+        live.fixed_dt = Some(1.0 / 60.0);
+        live.set_scale(0.5);
+        live.set_reconstruction(Method::Builtin);
+        let steady = picture(&mut live, 56);
+        let l_lit = roi_luma(&steady, lit_roi);
+        let l_occ = roi_luma(&steady, occ_roi);
+
+        // Slide partition left to x = -0.75 so it seals the bounce corridor completely in place.
+        w.set_transform(92, Vec3::new(-0.75, 0.0, 0.70), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        assert!(!live.commit(&mut w).unwrap(), "partition moved in place");
+        let blocked = picture(&mut live, 28);
+        let l_blocked = roi_luma(&blocked, lit_roi);
+        (l_lit, l_occ, l_blocked)
+    };
+
+    let (lit_off, occ_off, blk_off) = run(false);
+    let (lit_on, occ_on, blk_on) = run(true);
+    eprintln!(
+        "ADAPTIVE INDIRECT (192x108, scale=0.5): lit off={lit_off:.3} on={lit_on:.3} | occ off={occ_off:.3} on={occ_on:.3} | blocked off={blk_off:.3} on={blk_on:.3}"
+    );
+    assert!(lit_off > 20.0 && (lit_on - lit_off).abs() < lit_off * 0.04, "steady bounce preserved within 4% ({lit_off:.3} vs {lit_on:.3})");
+    assert!(occ_on < lit_on * 0.03 && (occ_on - occ_off).abs() < 1.0, "occluded partition shadow preserved ({occ_off:.3} vs {occ_on:.3})");
+    assert!(blk_on < lit_on * 0.25 && (blk_on - blk_off).abs() < 3.0, "dynamic occluder clears stale indirect reservoir ({blk_off:.3} vs {blk_on:.3})");
+}

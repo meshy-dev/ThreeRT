@@ -2564,7 +2564,9 @@ source under ThreeRT for Android 0.4.0, which sets `THREERT_PIPELINE_CACHE` and 
   footprint hit-lighting shortcut and pre-packed deferred surface/cache handoff in `paths`/`finish` for A/B comparison;
   `THREERT_FAST_BOUNCE=0` disables simplified non-mirror secondary material shading, stochastic single-probe tangent-plane
   cache lookups, early low-throughput diffuse bounce Russian roulette, and pre-visibility sky sample gating for A/B
-  comparison; `THREERT_SUBGROUPS=0` disables subgroup wave coalescing and early-outs
+  comparison; `THREERT_ADAPTIVE_INDIRECT=0` disables temporal-confidence spatial gating, periodic static-surface visibility
+  amortization, and deferred winner validation in two-pass diffuse indirect reservoir resampling for A/B comparison;
+  `THREERT_SUBGROUPS=0` disables subgroup wave coalescing and early-outs
   in the path-trace and live passes for A/B comparison). None of them is the factor of four to the author's
   figure.
 - **Hardware against software traversal** (`THREERT_HWRT=0`, same size and bounce): Sunlit room 78 ms against
