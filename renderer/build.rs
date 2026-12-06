@@ -25,7 +25,13 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-lib=framework=Metal");
     }
-    let files = ["shaders/records.wgsl", "shaders/live.wgsl"];
+    let files = [
+        "shaders/records.wgsl",
+        "shaders/live/common_refl.wgsl",
+        "shaders/live/denoise.wgsl",
+        "shaders/live/compose_upscale.wgsl",
+        "shaders/live/post_optics.wgsl",
+    ];
     for path in files {
         println!("cargo:rerun-if-changed={path}");
     }

@@ -1,0 +1,339 @@
+//! An edit the live view takes in place leaves it as a build of the edited world does: no rebuild, the same
+//! parameters and kernel variant, the same picture. So does another size. (GPU tests: skipped without a GPU.)
+
+use super::*;
+use crate::world::{Geometry, Kind, Settings};
+use glam::Vec3;
+
+/// A wall, a panel before it and an emissive quad that lights both, a directional light (20), no sky; camera 4.
+fn world() -> World {
+    let mut w = World::default();
+    let mat = |color: f32, emissive: f32| serde_json::from_value(serde_json::json!({ "name": "m", "color": [color, color * 0.5, color], "opacity": 1, "metalness": 0, "roughness": 1, "emissive": [1, 1, 1], "emissiveIntensity": emissive, "doubleSided": true })).unwrap();
+    w.set_material(1, mat(0.8, 0.0));
+    w.set_material(5, mat(0.0, 40.0));
+    let quad = |s: f32| Geometry { positions: vec![-s, -s, 0.0, s, -s, 0.0, s, s, 0.0, -s, s, 0.0], normals: [0.0, 0.0, 1.0].repeat(4), uvs: vec![0.0; 8], indices: vec![0, 1, 2, 0, 2, 3], groups: vec![], colors: vec![] };
+    w.set_geometry(2, quad(1.0)).unwrap();
+    w.set_geometry(3, quad(0.25)).unwrap();
+    let mesh = |geometry, material| Kind::Mesh { geometry, material, own_blas: false, materials: vec![] };
+    w.set_object(10, "wall".into(), None, mesh(2, 1), true, false).unwrap();
+    w.set_object(11, "panel".into(), None, mesh(3, 1), true, false).unwrap();
+    w.set_transform(11, Vec3::new(-0.4, 0.0, 0.5), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+    w.set_object(12, "lamp".into(), None, mesh(3, 5), true, false).unwrap();
+    w.set_transform(12, Vec3::new(0.6, 0.3, 1.5), glam::Quat::from_rotation_y(2.6), Vec3::ONE).unwrap();
+    // (A mesh of two sections behind the camera: an instance's rows are not at its record's index, here and for
+    // everything an edit places after.)
+    w.set_geometry(9, Geometry { groups: vec![[0, 3, 0], [3, 3, 1]], ..quad(0.05) }).unwrap();
+    w.set_object(9, "two".into(), None, Kind::Mesh { geometry: 9, material: 1, own_blas: false, materials: vec![1, 1] }, true, false).unwrap();
+    w.set_transform(9, Vec3::new(0.0, 0.0, 9.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+    let sun = serde_json::from_value(serde_json::json!({ "type": "directional", "color": [1.0, 0.9, 0.8], "castShadow": true, "intensity": 2.0, "angularDiameter": 0.5 })).unwrap();
+    w.set_object(20, "sun".into(), None, Kind::Light(sun), true, false).unwrap();
+    w.set_transform(20, Vec3::ZERO, glam::Quat::from_rotation_x(-0.5) * glam::Quat::from_rotation_y(0.4), Vec3::ONE).unwrap();
+    w.set_object(4, "camera".into(), None, Kind::Camera(camera(50.0, None, manual(0.0))), true, false).unwrap();
+    w.set_transform(4, Vec3::new(0.0, 0.0, 5.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+    w.set_settings(Settings { camera: Some(4), ..Default::default() });
+    w
+}
+
+fn sky(v: serde_json::Value) -> crate::desc::Sky {
+    serde_json::from_value(v).unwrap()
+}
+
+/// An atmosphere whose sun is light 20.
+fn atmosphere(dynamic: bool) -> serde_json::Value {
+    serde_json::json!({ "type": "atmosphere", "sun": 20, "groundAlbedo": [0.3, 0.3, 0.3], "rayleighScale": 1, "mieScale": 1, "mieAnisotropy": 0.8, "skyLightIntensity": 1, "dynamic": dynamic })
+}
+
+/// The dynamic atmosphere of a planet seen from `altitude` m, with aerial perspective.
+fn planet(altitude: f32) -> serde_json::Value {
+    let mut a = atmosphere(true);
+    a["altitude"] = serde_json::json!(altitude);
+    a["aerial"] = serde_json::json!(1.0);
+    a
+}
+
+fn manual(ev: f32) -> serde_json::Value {
+    serde_json::json!({ "mode": "manual", "ev100": ev })
+}
+
+fn camera(fov: f32, dof: Option<f32>, exposure: serde_json::Value) -> crate::desc::Camera {
+    let mut c = serde_json::json!({ "fov": fov, "near": 0.1, "far": 100, "exposure": exposure });
+    if let Some(focus) = dof {
+        c["dof"] = serde_json::json!({ "focusDistance": focus, "fStop": 1.4, "sensorWidth": 36 });
+    }
+    serde_json::from_value(c).unwrap()
+}
+
+/// A view's state: the kernel's parameters whole (as words; not the camera's four vectors and the size, which the frame
+/// writes from the view), and what else these edits reach: the lights' table and the sun, the sky's map, what the passes after
+/// the kernel take. (After a frame: the frame writes the light LOD's reference.)
+fn state(c: &LiveCore) -> (Vec<u32>, String) {
+    let (s, v, sky) = (&c.sc, &c.view, &c.env.sky);
+    let rest = format!(
+        "features {:#x} | sun {:?} lights {:?} | environment {:?} sky {:?} {} {} | exposure {} {:?} | {:?} {:?} | post {} {:?} {} {:?} {:?} {:?} {:?} {:?} {:?} | {}",
+        s.up.kernel.features, s.tables.retained.sun, bytemuck::cast_slice::<_, u32>(&s.tables.lights),
+        // (Not the altitude the sky was baked for: a view keeps its sky when its camera moves, a build bakes anew.)
+        c.env.settings, sky.map, sky.floor, sky.cover,
+        v.exposure, v.exposure_settings, v.camera, v.dof,
+        c.post_key, c.bloom, c.vignette, c.post, c.lens, c.lens2, c.lens3, c.post_shaders, c.blur, c.scene_name
+    );
+    assert_eq!((std::mem::offset_of!(gpu::Params, cam_pos), std::mem::offset_of!(gpu::Params, size) + 16), (0, FRAME_WORDS * 4), "the camera's vectors and the size are the parameters' first");
+    (bytemuck::cast_slice::<_, u32>(bytemuck::bytes_of(&s.base))[FRAME_WORDS..].to_vec(), rest)
+}
+
+/// The parameters' words the frame writes from the view: the camera's four vectors, the size.
+const FRAME_WORDS: usize = 20;
+
+/// Holds a view that took an edit in place to one built from the edited world.
+fn same_state(what: &str, live: &LiveCore, fresh: &LiveCore) {
+    let ((a, ra), (b, rb)) = (state(live), state(fresh));
+    let words: Vec<usize> = (0..a.len()).filter(|&k| a[k] != b[k]).map(|k| k + FRAME_WORDS).collect();
+    assert!(words.is_empty(), "{what}: the kernel's parameters differ from a build's at words {words:?}");
+    assert_eq!(ra, rb, "{what}: the view's state against a build's");
+}
+
+/// The output (BGRA8) after `frames` frames in lockstep.
+fn picture(core: &mut LiveCore, frames: u32) -> Vec<u8> {
+    core.fixed_dt = Some(1.0 / 60.0);
+    for _ in 0..frames {
+        core.render(1, |_, _| {});
+    }
+    let (d, out) = (&core.g.device, &core.targets.out);
+    let to = d.create_buffer(&wgpu::BufferDescriptor { label: None, size: out.size(), usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    let mut e = d.create_command_encoder(&Default::default());
+    e.copy_buffer_to_buffer(out, 0, &to, 0, out.size());
+    core.g.queue.submit([e.finish()]);
+    to.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    d.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let bytes = to.slice(..).get_mapped_range().unwrap().to_vec();
+    bytes
+}
+
+/// Whether rows `at .. at + n` are the room's to give again (a hole holds them, or they are past what is in use): what
+/// an object an edit placed gives back when it goes.
+fn rows_free(c: &LiveCore, at: u32, n: u32) -> bool {
+    let rows = &c.sc.edit.rows;
+    at as usize >= rows.end || rows.free.iter().any(|(&start, &len)| start <= at as usize && (at + n) as usize <= start + len)
+}
+
+/// The view without its histories (the radiance cache emptied, the frames' histories reset), as a new view is.
+fn forget(core: &mut LiveCore) {
+    if let Some(c) = &core.cache {
+        let mut e = core.g.device.create_command_encoder(&Default::default());
+        c.bufs.clear(&mut e);
+        core.g.queue.submit([e.finish()]);
+    }
+    core.reset = true;
+}
+
+/// Whether the rays see the instance at `record`: by its mask above the triangles, or its unit.
+fn seen_by_rays(c: &LiveCore, record: u32) -> bool {
+    match (&c.sc.up.accel, &c.sc.up.units) {
+        (Some(a), _) => a.tlas[record as usize].as_ref().is_some_and(|t| t.mask != 0),
+        (None, Some(u)) => u.slots.get(record as usize).copied().flatten().is_some_and(|x| !x.hidden),
+        _ => false,
+    }
+}
+
+/// Part of a GPU buffer, read back.
+fn read_back<T: bytemuck::Pod>(c: &LiveCore, b: &wgpu::Buffer, at: u64, bytes: u64) -> Vec<T> {
+    let to = c.g.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: bytes, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    let mut e = c.g.device.create_command_encoder(&Default::default());
+    e.copy_buffer_to_buffer(b, at, &to, 0, bytes);
+    c.g.queue.submit([e.finish()]);
+    to.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    c.g.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let words = bytemuck::pod_collect_to_vec(&to.slice(..).get_mapped_range().unwrap());
+    words
+}
+
+/// Triangles as the kernel reads them (through their indices): a triangle's corners (9 numbers), their normals (9),
+/// their UVs (6), its first vertex's tangent (4; zeros: none), its row (4 words), and its corners' positions of the
+/// previous frame (9; a mesh that deforms).
+#[derive(Default)]
+struct Triangles {
+    p: Vec<f32>,
+    n: Vec<f32>,
+    uv: Vec<f32>,
+    t: Vec<f32>,
+    rows: Vec<u32>,
+    prev: Vec<f32>,
+}
+
+/// `n` triangles from `first` as the GPU has them, their vertices counted from `base`; their previous positions from
+/// `prev` on (None: not read). Software traversal: each one's leaf is held to the triangle its indices name (v0, e1,
+/// e2, bit for bit), and `rows` has the leaves' ids as a row (a mesh's: its section, -, -, its index there).
+fn triangles_on_gpu(c: &LiveCore, first: u64, n: u64, base: u32, prev: Option<u32>) -> Triangles {
+    use crate::heap::Stream;
+    let up = &c.sc.up;
+    let index: Vec<u32> = read_back(c, &up.words.buffer, up.words.at(Stream::Indices) + first * 12, n * 12);
+    let vertices: Vec<crate::indexed::Vertex> = read_back(c, &up.vertices, 0, up.vertices.size());
+    let mut rows = vec![];
+    if !c.g.hwrt {
+        let size = crate::indexed::LEAF_BYTES as u64;
+        let leaves: Vec<crate::indexed::Leaf> = read_back(c, &up.bg_parts.leaves, first * size, n * size);
+        let bits = |l: &crate::indexed::Leaf| l.map(|r| r.map(f32::to_bits));
+        for (j, (l, tri)) in leaves.iter().zip(index.chunks_exact(3)).enumerate() {
+            let p = |k: usize| glam::Vec3A::from_slice(&vertices[(base + tri[k]) as usize][0][..3]);
+            let ids = [l[0][3].to_bits(), l[1][3].to_bits()];
+            assert_eq!(bits(l), bits(&crate::indexed::leaf([p(0), p(1), p(2)], ids)), "triangle {}: its leaf is the triangle its indices name", first + j as u64);
+            rows.extend([ids[0], 0, 0, ids[1]]);
+        }
+    }
+    let before: Vec<crate::indexed::Vertex> = prev.map_or(vec![], |_| read_back(c, &up.prev_vertices, 0, up.prev_vertices.size()));
+    let mut out = Triangles { rows, ..Default::default() };
+    for tri in index.chunks_exact(3) {
+        for &i in tri {
+            let v = &vertices[(base + i) as usize];
+            out.p.extend(&v[0][..3]);
+            out.n.extend(&v[1][..3]);
+            out.uv.extend([v[0][3], v[1][3]]);
+            out.t.extend(v[2]);
+            if let Some(p) = prev {
+                out.prev.extend(&before[(p + i) as usize][0][..3]);
+            }
+        }
+    }
+    out
+}
+
+/// A skinned model's mesh as the CPU skin gives it for a pose, in the same form: a normal where the model has one
+/// (else zeros: the triangle's own is made where it is hit), a tangent a corner where the model has them.
+fn skinned_on_cpu(c: &LiveCore, sk: &scene::Skinned, a: &crate::desc::Animation) -> Triangles {
+    let tris = scene::model_gltf(&sk.uri, Path::new("..")).unwrap().triangles(glam::Mat4::IDENTITY, None, Some(a)).unwrap();
+    let (model, index) = &c.sc.skins[sk.source as usize];
+    let has = |j: usize, k: usize, bit: u32| model[index[j][k] as usize].t[3].to_bits() & bit != 0;
+    let mut out = Triangles::default();
+    for (j, &(k, section, rank)) in sk.order.iter().enumerate() {
+        let q = &tris[k as usize];
+        for corner in 0..3 {
+            out.p.extend(q.p[corner].to_array());
+            out.n.extend(if has(j, corner, crate::skin::CORNER_NORMAL) { q.n[corner].to_array() } else { [0.0; 3] });
+            out.uv.extend(q.uv[corner].to_array());
+            out.t.extend(match q.tangent.filter(|_| has(j, corner, crate::skin::CORNER_TANGENT)) {
+                Some(t) => [t[corner].0.x, t[corner].0.y, t[corner].0.z, t[corner].1],
+                None => [0.0; 4],
+            });
+        }
+        out.rows.extend([section, 0, 0, rank]);
+    }
+    out
+}
+
+/// Numbers within a rounding of each other.
+fn same_numbers(what: &str, got: &[f32], want: &[f32], stride: usize) {
+    assert_eq!(got.len(), want.len(), "{what}: its length");
+    for (i, (g, x)) in got.iter().zip(want).enumerate() {
+        assert!((g - x).abs() <= 2e-5 * x.abs().max(1.0), "{what}: number {} of triangle {}: {g} ({:#x}), the CPU's {x} ({:#x})", i % stride, i / stride, g.to_bits(), x.to_bits());
+    }
+}
+
+/// A posed skinned model's mesh on the GPU against the CPU skin of `now` (corners, normals, UVs, tangents), its
+/// vertices' previous positions against that of `before`, and the mesh as the CPU has it when asked (`name`: its
+/// node). Its record has where its vertices and their previous positions are, and that its mesh deforms. Which
+/// section a triangle is in and its index there: under software traversal the tree's rows, word for word; under
+/// hardware traversal the triangle is its section's first (its instance's row's) and its index on. The CPU's corners.
+fn skinned_is_the_cpus(what: &str, c: &LiveCore, sk: &scene::Skinned, name: &str, now: &crate::desc::Animation, before: &crate::desc::Animation) -> Vec<f32> {
+    let (inst, record, mesh) = (&c.sc.instances[sk.instance as usize], &c.sc.gpu_instances[sk.instance as usize], &c.sc.meshes[sk.mesh as usize]);
+    assert_eq!((record.n[2][3].to_bits(), record.info[2], inst.verts), (inst.prev, mesh.vfirst, mesh.vfirst), "{what}: the record has where the mesh's vertices and their previous positions are");
+    let got = triangles_on_gpu(c, record.info[0] as u64, sk.order.len() as u64, inst.verts, Some(inst.prev));
+    let want = skinned_on_cpu(c, sk, now);
+    same_numbers(&format!("{what}: the corners"), &got.p, &want.p, 9);
+    same_numbers(&format!("{what}: the normals"), &got.n, &want.n, 9);
+    same_numbers(&format!("{what}: the UVs"), &got.uv, &want.uv, 6);
+    same_numbers(&format!("{what}: the tangents"), &got.t, &want.t, 12);
+    assert!(record.n[1][3].to_bits() & scene::INST_DEFORMS != 0 && inst.bits & scene::INST_DEFORMS != 0, "{what}: the record says its mesh deforms");
+    if c.g.hwrt {
+        for (j, &(_, section, rank)) in sk.order.iter().enumerate() {
+            assert_eq!(c.sc.rows[(inst.rows + section) as usize][1] + rank, record.info[0] + j as u32, "{what}: triangle {j} is its section's first and its index on (section {section}, index {rank})");
+        }
+    } else {
+        assert_eq!(got.rows, want.rows, "{what}: the tree's rows (a triangle's section, -, -, its index in the section)");
+    }
+    same_numbers(&format!("{what}: the previous frame's positions"), &got.prev, &skinned_on_cpu(c, sk, before).p, 9);
+    let asked: Vec<f32> = c.node_tris(name).iter().flatten().flat_map(|p| p.to_array()).collect();
+    let placed: Vec<f32> = want.p.chunks_exact(3).flat_map(|p| inst.world.transform_point3(Vec3::new(p[0], p[1], p[2])).to_array()).collect();
+    same_numbers(&format!("{what}: the mesh as the CPU has it when asked"), &asked, &placed, 9);
+    want.p
+}
+
+/// An object's mesh on the GPU, read through its triangles' indices from its instance's first vertex, is the mesh
+/// the CPU has (its corners, bit for bit); its record and its mesh agree on where its vertices are.
+fn mesh_is_the_cpus(what: &str, c: &LiveCore, id: u32) {
+    let i = c.sc.tables.retained.instance(id).expect("an instance").instance as usize;
+    let (inst, record) = (&c.sc.instances[i], &c.sc.gpu_instances[i]);
+    let m = c.sc.meshes[inst.mesh as usize];
+    assert_eq!((record.info[2], inst.verts), (m.vfirst, m.vfirst), "{what}: the record has the mesh's first vertex");
+    let got = triangles_on_gpu(c, record.info[0] as u64, m.count as u64, inst.verts, None);
+    let want: Vec<f32> = c.sc.pool_tris[m.first as usize..(m.first + m.count) as usize].iter().flatten().flat_map(|p| p.to_array()).collect();
+    assert_eq!(got.p, want, "{what}: the mesh's corners through its indices");
+}
+
+/// Mean absolute difference of two pictures, in 8-bit steps.
+fn apart(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).map(|(x, y)| x.abs_diff(*y) as f64).sum::<f64>() / a.len() as f64
+}
+
+/// The mean of a picture's colour bytes (BGRA8, 96 pixels a row) over the pixels x0..x1 of the rows y0..y1.
+fn region_mean(p: &[u8], [x0, y0, x1, y1]: [usize; 4]) -> f64 {
+    assert_eq!(p.len(), 96 * 54 * 4);
+    let sum: f64 = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (y * 96 + x) * 4)).map(|k| p[k] as f64 + p[k + 1] as f64 + p[k + 2] as f64).sum();
+    sum / (3 * (x1 - x0) * (y1 - y0)) as f64
+}
+
+/// A world of a white wall (2 m, at z = 0), a black sky and a camera before the wall at `z`, with three materials:
+/// 1 white, 2 black, 3 as given.
+fn wall_world(z: f32, third: serde_json::Value) -> World {
+    let json = |v: serde_json::Value| serde_json::from_value::<crate::desc::Material>(v).unwrap();
+    let plain = |c: f32| serde_json::json!({ "name": "m", "color": [c, c, c], "opacity": 1, "metalness": 0, "roughness": 1, "emissive": [0, 0, 0], "emissiveIntensity": 0, "doubleSided": true });
+    let mut w = World::default();
+    w.set_environment(crate::desc::Environment { sky: sky(serde_json::json!({ "type": "color", "color": [0.0, 0.0, 0.0], "intensity": 0, "skyLightIntensity": 0 })), ..w.environment.clone() });
+    w.set_material(1, json(plain(0.8)));
+    w.set_material(2, json(plain(0.0)));
+    w.set_material(3, json(third));
+    w.set_geometry(1, Geometry { positions: vec![-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0], normals: [0.0, 0.0, 1.0].repeat(4), uvs: vec![0.0; 8], indices: vec![0, 1, 2, 0, 2, 3], groups: vec![], colors: vec![] }).unwrap();
+    w.set_object(10, "wall".into(), None, Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+    w.set_object(4, "camera".into(), None, Kind::Camera(camera(50.0, None, manual(0.0))), true, false).unwrap();
+    w.set_transform(4, Vec3::new(0.0, 0.0, z), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+    w.set_settings(Settings { camera: Some(4), ..Default::default() });
+    w
+}
+
+/// Triangles as a geometry of corners of their own, with one normal.
+fn soup(t: &[[[f32; 3]; 3]], normal: [f32; 3], groups: Vec<[u32; 3]>) -> Geometry {
+    Geometry { positions: t.iter().flatten().flatten().copied().collect(), normals: normal.repeat(3 * t.len()), uvs: vec![0.0; 6 * t.len()], indices: (0..3 * t.len() as u32).collect(), groups, colors: vec![] }
+}
+
+/// A wall with a dark triangle and three emitting ones close before it, at right angles to each other (one parallel
+/// to the wall, one upright, one level): one mesh of two sections (the emitters its second), or with `apart` a mesh
+/// each. (At right angles: light sampling picks between emitters of one material by power, so a ray's weight for
+/// one read as another's differs by their cosines alone. Three: whichever entry a wrong index names, one of the
+/// first two is not it.)
+fn emitters_world(apart: bool) -> World {
+    let dark = [[-0.95, -0.95, 0.05], [-0.8, -0.95, 0.05], [-0.8, -0.8, 0.05]];
+    let lit = [[[-0.4, -0.1, 0.12], [-0.1, -0.1, 0.12], [-0.25, 0.16, 0.12]], [[0.3, -0.65, 0.02], [0.3, -0.35, 0.02], [0.3, -0.5, 0.3]], [[0.4, 0.6, 0.02], [0.8, 0.6, 0.02], [0.6, 0.6, 0.3]]];
+    let mut w = wall_world(2.6, serde_json::json!({ "name": "glow", "color": [0, 0, 0], "opacity": 1, "metalness": 0, "roughness": 1, "emissive": [1, 1, 1], "emissiveIntensity": 1.5, "doubleSided": true }));
+    if apart {
+        for (k, (t, material)) in [(dark, 2), (lit[0], 3), (lit[1], 3), (lit[2], 3)].into_iter().enumerate() {
+            w.set_geometry(20 + k as u32, soup(&[t], [0.0, 0.0, 1.0], vec![])).unwrap();
+            w.set_object(20 + k as u32, format!("part{k}"), None, Kind::Mesh { geometry: 20 + k as u32, material, own_blas: false, materials: vec![] }, true, false).unwrap();
+        }
+    } else {
+        w.set_geometry(20, soup(&[dark, lit[0], lit[1], lit[2]], [0.0, 0.0, 1.0], vec![[0, 3, 0], [3, 9, 1]])).unwrap();
+        w.set_object(20, "lamps".into(), None, Kind::Mesh { geometry: 20, material: 2, own_blas: false, materials: vec![2, 3] }, true, false).unwrap();
+    }
+    w
+}
+
+/// The wall beside `emitters_world`'s first two emitters, in a picture of 96 x 54: x0, y0, x1, y1.
+const BESIDE_EMITTERS: [[usize; 4]; 2] = [[34, 19, 50, 35], [49, 33, 61, 44]];
+
+
+mod assets_media;
+mod emitters_instances;
+mod meshes_materials;
+mod pipeline_radiance;
+mod poses_skinning;
+
+use assets_media::weights_as_the_cpus;
+use emitters_instances::{kernel_total, list_is_its_triangles, lit_as_a_build, strip};

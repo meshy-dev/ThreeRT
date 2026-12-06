@@ -360,7 +360,7 @@ mod tests {
     /// change to the kernel's traversal fails here, and `walk` is to follow it.)
     #[test]
     fn the_walk_is_the_kernels_loop() {
-        let src = include_str!("../shaders/pathtrace.wgsl");
+        let src = crate::gpu::kernel_template();
         let (_, rest) = src.split_once("fn trace_procs(o: vec3<f32>, d: vec3<f32>, hit_in: Hit, mode: u32) -> Hit {").expect("the kernel's walk of a tree of boxes");
         let (body, _) = rest.split_once("\n}\n").expect("its end");
         let lines = [

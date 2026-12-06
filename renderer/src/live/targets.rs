@@ -25,10 +25,16 @@ pub(super) fn tonemap_lut(p: &crate::desc::PostPreset) -> Vec<u16> {
     out
 }
 
-/// The live passes' source: records.wgsl (what they share with the kernel) and live.wgsl, natively and in a browser
-/// alike (each pass binds at most a browser's storage buffers: `layout`). build.rs reads the same two.
+/// The live passes' source: records.wgsl (what they share with the kernel) and `shaders/live/*.wgsl`, natively and in
+/// a browser alike (each pass binds at most a browser's storage buffers: `layout`). build.rs reads the same files.
 pub(crate) fn live_source() -> &'static str {
-    concat!(include_str!("../../shaders/records.wgsl"), include_str!("../../shaders/live.wgsl"))
+    concat!(
+        include_str!("../../shaders/records.wgsl"),
+        include_str!("../../shaders/live/common_refl.wgsl"),
+        include_str!("../../shaders/live/denoise.wgsl"),
+        include_str!("../../shaders/live/compose_upscale.wgsl"),
+        include_str!("../../shaders/live/post_optics.wgsl"),
+    )
 }
 
 /// `live_source` specialized for devices with `wgpu::Features::SUBGROUP` (`/* @sg-begin .. @sg-end */` blocks enabled

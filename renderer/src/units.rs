@@ -1207,9 +1207,9 @@ pub(crate) mod tests {
             ],
         );
         assert_eq!(units.matches("loop {").count(), 1, "one loop for both levels");
-        let kernel = include_str!("../shaders/pathtrace.wgsl");
+        let kernel = crate::gpu::kernel_template();
         ordered(
-            kernel,
+            &kernel,
             "pathtrace.wgsl",
             &[
                 "fn leaf_id(ti: u32, k: u32) -> u32 { return bitcast<u32>(leaves[ti * 3u + k].w); }",
