@@ -266,21 +266,57 @@ pub trait JointProvider: Send {
 enum Provider {
     Upscale(Box<dyn UpscaleProvider>),
     Joint(Box<dyn JointProvider>),
+    #[cfg(metalfx)]
+    MetalFx(super::metalfx::MetalFx),
 }
 
 impl Provider {
-    fn joint(&self) -> bool { matches!(self, Self::Joint(_)) }
+    fn joint(&self) -> bool {
+        match self {
+            Self::Upscale(_) => false,
+            Self::Joint(_) => true,
+            #[cfg(metalfx)]
+            Self::MetalFx(p) => p.denoise(),
+        }
+    }
     fn prepare(&mut self, g: &gpu::Gpu, size: ReconstructionSize) -> Result<Prepared> {
-        match self { Self::Upscale(p) => p.prepare(g, size), Self::Joint(p) => p.prepare(g, size) }
+        match self {
+            Self::Upscale(p) => p.prepare(g, size),
+            Self::Joint(p) => p.prepare(g, size),
+            #[cfg(metalfx)]
+            Self::MetalFx(p) => UpscaleProvider::prepare(p, g, size),
+        }
     }
     fn white_units(&self) -> f32 {
-        match self { Self::Upscale(_) => 32.0, Self::Joint(p) => p.white_units() }
+        match self {
+            Self::Upscale(_) => 32.0,
+            Self::Joint(p) => p.white_units(),
+            #[cfg(metalfx)]
+            Self::MetalFx(p) => if p.denoise() { JointProvider::white_units(p) } else { 32.0 },
+        }
     }
     fn invalidate(&mut self) {
-        match self { Self::Upscale(p) => p.invalidate(), Self::Joint(p) => p.invalidate() }
+        match self {
+            Self::Upscale(p) => p.invalidate(),
+            Self::Joint(p) => p.invalidate(),
+            #[cfg(metalfx)]
+            Self::MetalFx(p) => UpscaleProvider::invalidate(p),
+        }
     }
     fn scale_range(&self) -> Option<[f32; 2]> {
-        match self { Self::Upscale(p) => p.scale_range(), Self::Joint(p) => p.scale_range() }
+        match self {
+            Self::Upscale(p) => p.scale_range(),
+            Self::Joint(p) => p.scale_range(),
+            #[cfg(metalfx)]
+            Self::MetalFx(p) => UpscaleProvider::scale_range(p),
+        }
+    }
+    #[cfg(metalfx)]
+    fn metalfx_scaler(&self) -> Option<*mut std::ffi::c_void> {
+        match self {
+            Self::MetalFx(p) => p.raw_scaler(),
+            _ => None,
+        }
     }
 }
 
@@ -404,8 +440,8 @@ impl Default for Reconstructor {
         let mut providers: Vec<(Method, Provider)> = vec![];
         #[cfg(metalfx)]
         providers.extend([
-            (Method::MetalFx, Provider::Upscale(Box::new(super::metalfx::MetalFx::upscaler()))),
-            (Method::MetalFxDenoised, Provider::Joint(Box::new(super::metalfx::MetalFx::denoiser()))),
+            (Method::MetalFx, Provider::MetalFx(super::metalfx::MetalFx::upscaler())),
+            (Method::MetalFxDenoised, Provider::MetalFx(super::metalfx::MetalFx::denoiser())),
         ]);
         #[cfg(dlss)]
         providers.extend([
@@ -492,6 +528,14 @@ impl Reconstructor {
 
     /// The lowest render scale the governor may go to for this reconstruction (None: its own floor).
     pub(super) fn scale_floor(&self) -> Option<f32> { self.scale_floor }
+
+    #[cfg(metalfx)]
+    pub(super) fn metalfx_scaler(&self) -> Option<*mut std::ffi::c_void> {
+        match self.active {
+            Active::Upscaler(i) | Active::Joint(i) => self.providers[i].1.metalfx_scaler(),
+            _ => None,
+        }
+    }
 
     fn select(&mut self, g: &gpu::Gpu, targets: &Targets, size: ReconstructionSize) -> Active {
         self.scale_floor = None;
@@ -604,6 +648,13 @@ impl Reconstructor {
                 let [_, _, _, _, overlay, bypass, diffuse_albedo, specular_albedo, normal, roughness, specular_hit_distance] = &textures.inputs[..] else { unreachable!() };
                 p.encode(frame, JointGuides { overlay, bypass, diffuse_albedo, specular_albedo, normal, roughness, specular_hit_distance }, e)
             }
+            #[cfg(metalfx)]
+            Provider::MetalFx(p) => if p.denoise() {
+                let [_, _, _, _, overlay, bypass, diffuse_albedo, specular_albedo, normal, roughness, specular_hit_distance] = &textures.inputs[..] else { unreachable!() };
+                JointProvider::encode(p, frame, JointGuides { overlay, bypass, diffuse_albedo, specular_albedo, normal, roughness, specular_hit_distance }, e)
+            } else {
+                UpscaleProvider::encode(p, frame, e)
+            },
         };
         let native = match dispatch {
             Ok(cb) => cb,

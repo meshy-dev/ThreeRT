@@ -138,7 +138,175 @@ fn reconstruction_takes_the_first_method_that_runs_and_says_why() {
     assert_eq!(st["quality"]["scale"], 1.0 / 3.0f32);
     assert_eq!(st["latency"]["active"], "on");
     assert_eq!(live.frames_in_flight(), 1);
-    assert_eq!(st["frameGeneration"]["fallback"], "unavailable", "no frame generation yet, and it says so");
+    if st["frameGeneration"]["active"] == "2x" {
+        assert_eq!(st["frameGeneration"]["method"], "metalfx");
+        assert!(st["frameGeneration"]["fallback"].is_null());
+    } else {
+        assert!(matches!(st["frameGeneration"]["fallback"].as_str(), Some("unavailable" | "unsupported")));
+    }
+}
+
+#[test]
+fn frame_generation_interpolates_midframes_and_links_latency() {
+    let Ok(g) = gpu::Gpu::new() else { return };
+    // A bright emissive vertical bar in front of a dark matte backdrop so horizontal camera pans shift a sharp feature.
+    let mut w = World::default();
+    let dark = serde_json::from_value(serde_json::json!({ "name": "bg", "color": [0.02, 0.02, 0.02], "opacity": 1, "metalness": 0, "roughness": 1, "emissive": [0, 0, 0], "emissiveIntensity": 0, "doubleSided": true })).unwrap();
+    let bright = serde_json::from_value(serde_json::json!({ "name": "bar", "color": [0.0, 0.0, 0.0], "opacity": 1, "metalness": 0, "roughness": 1, "emissive": [1, 1, 1], "emissiveIntensity": 12.0, "doubleSided": true })).unwrap();
+    w.set_material(1, dark);
+    w.set_material(2, bright);
+    let rect = |hx: f32, hy: f32| Geometry {
+        positions: vec![-hx, -hy, 0.0, hx, -hy, 0.0, hx, hy, 0.0, -hx, hy, 0.0],
+        normals: [0.0, 0.0, 1.0].repeat(4),
+        uvs: vec![0.0; 8],
+        indices: vec![0, 1, 2, 0, 2, 3],
+        groups: vec![],
+        colors: vec![],
+    };
+    w.set_geometry(1, rect(4.0, 4.0)).unwrap();
+    w.set_geometry(2, rect(0.08, 0.5)).unwrap();
+    w.set_object(10, "backdrop".into(), None, Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+    w.set_object(11, "bar".into(), None, Kind::Mesh { geometry: 2, material: 2, own_blas: false, materials: vec![] }, true, false).unwrap();
+    w.set_transform(11, Vec3::new(0.0, 0.0, 0.5), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+    w.set_object(4, "camera".into(), None, Kind::Camera(camera(50.0, None, manual(0.0))), true, false).unwrap();
+    w.set_transform(4, Vec3::new(0.0, 0.0, 3.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+    w.set_settings(Settings { camera: Some(4), ..Default::default() });
+
+    let mut live = LiveCore::new(g, &w, Path::new("."), &crate::default_presets_dir(), 160, 96).unwrap();
+    live.fixed_dt = Some(1.0 / 60.0);
+    live.post[1] = 0.0; // disable film grain for deterministic pixel centroid checks
+    let control = RenderingControl::default();
+    live.attach_rendering_control(control.clone());
+
+    // Default: frameGeneration is off, Latency::Auto keeps 2 frames in flight.
+    live.render(1, |_, _| {});
+    let st0 = control.status();
+    assert_eq!(st0["frameGeneration"]["active"], "off");
+    assert!(st0["frameGeneration"]["fallback"].is_null());
+    assert_eq!(live.frames_in_flight(), 2);
+    assert_eq!(st0["latency"]["active"], "off");
+
+    // Request `auto`: activates `2x` where MetalFX Frame Interpolation is supported and switches Latency::Auto -> 1.
+    live.set_rendering(RenderingRequest::from_json(&serde_json::json!({ "frameGeneration": "auto", "latency": "auto" })).unwrap());
+    live.render(1, |_, _| {});
+    let st_auto = control.status();
+    if st_auto["frameGeneration"]["active"] != "2x" {
+        // Device/OS without MetalFX Frame Interpolation: `auto` reports no fallback error, while `2x` explains why.
+        assert!(st_auto["frameGeneration"]["fallback"].is_null());
+        live.set_frame_generation(FrameGeneration::Multiply(2));
+        live.render(1, |_, _| {});
+        let st_2x = control.status();
+        assert_eq!(st_2x["frameGeneration"]["active"], "off");
+        assert!(matches!(st_2x["frameGeneration"]["fallback"].as_str(), Some("unavailable" | "unsupported")));
+        return;
+    }
+    assert_eq!(st_auto["frameGeneration"]["method"], "metalfx");
+    assert!(st_auto["frameGeneration"]["fallback"].is_null());
+    assert_eq!(live.frames_in_flight(), 1, "Latency::Auto drops to 1 frame in flight while generating frames");
+    assert_eq!(st_auto["latency"]["active"], "on");
+    assert_eq!(st_auto["latency"]["framesInFlight"], 1);
+
+    // Explicit Latency::Off overrides the automatic 1-frame cap; Latency::Auto restores it.
+    live.set_rendering(RenderingRequest { latency: Some(Latency::Off), ..Default::default() });
+    assert_eq!(live.frames_in_flight(), 2);
+    live.set_rendering(RenderingRequest { latency: Some(Latency::Auto), ..Default::default() });
+    assert_eq!(live.frames_in_flight(), 1);
+
+    // Requesting `3x` runs `2x` on MetalFX and reports `unsupported` rather than failing silently.
+    live.set_frame_generation(FrameGeneration::Multiply(3));
+    live.render(1, |_, _| {});
+    let st_3x = control.status();
+    assert_eq!(st_3x["frameGeneration"]["requested"], "3x");
+    assert_eq!(st_3x["frameGeneration"]["active"], "2x");
+    assert_eq!(st_3x["frameGeneration"]["fallback"], "unsupported");
+
+    // Diagnostic view modes suspend frame generation and report `diagnostic-view`.
+    live.set_frame_generation(FrameGeneration::Multiply(2));
+    live.view_mode = 1;
+    live.render(1, |_, _| {});
+    let st_diag = control.status();
+    assert_eq!(st_diag["frameGeneration"]["active"], "off");
+    assert_eq!(st_diag["frameGeneration"]["fallback"], "diagnostic-view");
+    assert!(!live.has_generated_frame());
+    live.view_mode = 0;
+
+    let read_out = |core: &LiveCore| -> Vec<u8> {
+        let (d, out) = (&core.g.device, &core.targets.out);
+        let to = d.create_buffer(&wgpu::BufferDescriptor { label: None, size: out.size(), usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let mut e = d.create_command_encoder(&Default::default());
+        e.copy_buffer_to_buffer(out, 0, &to, 0, out.size());
+        core.g.queue.submit([e.finish()]);
+        to.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        d.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        to.slice(..).get_mapped_range().unwrap().to_vec()
+    };
+    let centroid_x = |px: &[u8], w: u32, h: u32| -> f64 {
+        let (mut sx, mut sw) = (0.0f64, 0.0f64);
+        for y in (h / 4)..(h * 3 / 4) {
+            for x in 0..w {
+                let p = &px[((y * w + x) * 4) as usize..][..4];
+                let lum = (p[0] as f64 + p[1] as f64 + p[2] as f64) / 3.0;
+                if lum > 80.0 {
+                    sx += x as f64 * lum;
+                    sw += lum;
+                }
+            }
+        }
+        assert!(sw > 500.0, "expected bright bar in frame (weight={sw})");
+        sx / sw
+    };
+
+    // Verify true midpoint interpolation across builtin and MetalFX scalers at 0.5x render scale.
+    let tan = live.scene_camera().tan_half_fov;
+    for method in [Method::Builtin, Method::MetalFx, Method::MetalFxDenoised] {
+        live.set_rendering(RenderingRequest {
+            quality: Some(Quality::Performance),
+            reconstruction: Some(method.clone().into()),
+            frame_generation: Some(FrameGeneration::Multiply(2)),
+            latency: Some(Latency::Auto),
+        });
+        live.reset_history();
+        let mut prev_px = Vec::new();
+        for f in 0..4u32 {
+            let cx = -0.36 + f as f32 * 0.24;
+            live.set_camera(Camera { pos: Vec3::new(cx, 0.0, 3.0), fwd: -Vec3::Z, right: Vec3::X, up: Vec3::Y, tan_half_fov: tan });
+            let mut had_interp = false;
+            live.render_present(1, |_, _, interp| had_interp = interp.is_some());
+            let cur_px = read_out(&live);
+            if f < 2 {
+                assert!(!had_interp && !live.has_generated_frame(), "{}: warmup frame {f} must not emit a duplicate midframe", method.name());
+            } else {
+                assert!(had_interp && live.has_generated_frame(), "{}: frame {f} should emit an interpolated midframe", method.name());
+                let mid_px = live.read_interpolated_bgra().unwrap().expect("interpolated bgra");
+                let x_prev = centroid_x(&prev_px, live.w, live.h);
+                let x_cur = centroid_x(&cur_px, live.w, live.h);
+                let x_mid = centroid_x(&mid_px, live.w, live.h);
+                let expected = 0.5 * (x_prev + x_cur);
+                assert!((x_cur - x_prev).abs() > 6.0, "{}: bar must move across frames ({x_prev:.2} -> {x_cur:.2})", method.name());
+                assert!(
+                    (x_mid - expected).abs() < 2.5,
+                    "{} frame {f}: interpolated centroid {x_mid:.2} should be near midpoint {expected:.2} (prev={x_prev:.2}, cur={x_cur:.2})",
+                    method.name()
+                );
+            }
+            prev_px = cur_px;
+        }
+    }
+
+    // A camera cut (> 2 m jump) resets frame-generation history instead of blending across the cut.
+    live.set_camera(Camera { pos: Vec3::new(4.0, 0.0, 3.0), fwd: -Vec3::Z, right: Vec3::X, up: Vec3::Y, tan_half_fov: tan });
+    live.render(1, |_, _| {});
+    assert!(!live.has_generated_frame(), "camera cut must reset frame-generation history");
+
+    // Resizing rebuilds the frame-generation textures and resumes generating at the new output size.
+    live.resize(192, 112).unwrap();
+    for f in 0..3u32 {
+        let cx = -0.2 + f as f32 * 0.2;
+        live.set_camera(Camera { pos: Vec3::new(cx, 0.0, 3.0), fwd: -Vec3::Z, right: Vec3::X, up: Vec3::Y, tan_half_fov: tan });
+        live.render(1, |_, _| {});
+    }
+    assert!(live.has_generated_frame());
+    assert_eq!(live.read_interpolated_bgra().unwrap().unwrap().len(), 192 * 112 * 4);
 }
 
 /// A test provider: on prepare, a pipeline that writes (4, 8, 12) into the output; the frame after, it fails.

@@ -164,3 +164,77 @@ void threert_fx_encode(void *scaler, bool denoise, void *command, bool reset, ui
     }
 #endif
 }
+
+// NULL with *why: 1 = no frame interpolator on this OS or device, 2 = it failed to build for these dimensions.
+void *threert_fg_create(void *device, void *scaler, uint32_t iw, uint32_t ih, uint32_t ow, uint32_t oh, int32_t *why) {
+    @autoreleasepool {
+        *why = 1;
+#if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
+        if (@available(macOS 26, iOS 26, *)) {
+            NSBundle *framework = [NSBundle bundleWithPath:@"/System/Library/Frameworks/MetalFX.framework"];
+            if (![framework load]) return NULL;
+            Class cls = NSClassFromString(@"MTLFXFrameInterpolatorDescriptor");
+            id<MTLDevice> gpu = (__bridge id<MTLDevice>)device;
+            if (!cls || ![cls supportsDevice:gpu]) return NULL;
+            MTLFXFrameInterpolatorDescriptor *d = [cls new];
+            d.inputWidth = iw;
+            d.inputHeight = ih;
+            d.outputWidth = ow;
+            d.outputHeight = oh;
+            d.colorTextureFormat = MTLPixelFormatBGRA8Unorm;
+            d.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
+            d.depthTextureFormat = MTLPixelFormatR32Float;
+            d.motionTextureFormat = MTLPixelFormatRG16Float;
+            d.scaler = (__bridge id<MTLFXFrameInterpolatableScaler>)scaler;
+            id<MTLFXFrameInterpolator> made = [d newFrameInterpolatorWithDevice:gpu];
+            if (!made && scaler) {
+                d.scaler = nil;
+                made = [d newFrameInterpolatorWithDevice:gpu];
+            }
+            *why = made ? 0 : 2;
+            return (__bridge_retained void *)made;
+        }
+#endif
+        (void)device; (void)scaler; (void)iw; (void)ih; (void)ow; (void)oh;
+        return NULL;
+    }
+}
+
+void threert_fg_release(void *interpolator) { CFRelease(interpolator); }
+
+void threert_fg_encode(void *interpolator, void *command, void *cur_color, void *prev_color, void *depth, void *motion,
+                       void *output, bool reset, float dt, float near_z, float far_z, float fov_deg, float aspect,
+                       float jx, float jy) {
+#if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
+    if (@available(macOS 26, iOS 26, *)) {
+        @autoreleasepool {
+            id<MTLFXFrameInterpolator> fi = (__bridge id<MTLFXFrameInterpolator>)interpolator;
+            fi.colorTexture = (__bridge id<MTLTexture>)cur_color;
+            fi.prevColorTexture = (__bridge id<MTLTexture>)prev_color;
+            fi.depthTexture = (__bridge id<MTLTexture>)depth;
+            fi.motionTexture = (__bridge id<MTLTexture>)motion;
+            fi.outputTexture = (__bridge id<MTLTexture>)output;
+            fi.motionVectorScaleX = 1.0f;
+            fi.motionVectorScaleY = 1.0f;
+            fi.deltaTime = dt;
+            fi.nearPlane = near_z;
+            fi.farPlane = far_z;
+            fi.fieldOfView = fov_deg;
+            fi.aspectRatio = aspect;
+            fi.jitterOffsetX = jx;
+            fi.jitterOffsetY = jy;
+            fi.depthReversed = YES;
+            fi.shouldResetHistory = reset;
+            id<MTLCommandBuffer> buffer = (__bridge id<MTLCommandBuffer>)command;
+            [fi encodeToCommandBuffer:buffer];
+            [buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                (void)[fi class];
+                (void)completed;
+            }];
+        }
+        return;
+    }
+#endif
+    (void)interpolator; (void)command; (void)cur_color; (void)prev_color; (void)depth; (void)motion; (void)output;
+    (void)reset; (void)dt; (void)near_z; (void)far_z; (void)fov_deg; (void)aspect; (void)jx; (void)jy;
+}

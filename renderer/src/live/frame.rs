@@ -21,17 +21,27 @@ pub(super) struct FrameTimer {
 
 /// (A frame holds its slot for about three frames: written, resolved in the next one, read after that.)
 pub(super) const TIMER_SLOTS: usize = 6;
-/// Stamps a slot, a pair a pass: the trace, the post pass, the emitter weights', the particles', and the post pass
-/// after a reconstruction provider.
-pub(super) const TIMER_QUERIES: u32 = 10;
+/// Stamps a slot, a pair a pass: the trace, the post pass, the emitter weights', the particles', the post pass
+/// after a reconstruction provider, and the frame-generation unpack after a frame interpolator.
+pub(super) const TIMER_QUERIES: u32 = 12;
 
 /// Gap (ms) between a frame's trace and its post pass past which the wait is not counted (`frame_gpu_ms`).
 pub(super) const TIMER_GAP_MS: f32 = 2.0;
 
+pub(super) fn fg_gpu_ms(t: &[u64; 12], period_ns: f32) -> f32 {
+    let post_end = t[3].max(t[9]);
+    if post_end > 0 && t[11] > post_end {
+        (t[11] - post_end) as f32 * period_ns * 1e-6
+    } else {
+        0.0
+    }
+}
+
 /// A frame's GPU time (ms) from its slot's timestamps (a pair a pass: trace, post, the emitter weights', the
-/// particles', the post pass after a reconstruction provider; zero: not run): from its first pass (particles, the
-/// emitters' weights or trace) to the end of its last. With a provider the post pass is two, the passes before it and
-/// those after it, the provider's work between them. The post pass follows the trace's command buffer within
+/// particles', the post pass after a reconstruction provider, and frame generation; zero: not run): from its first pass
+/// (particles, the emitters' weights or trace) to the end of its last. With a provider the post pass is two, the passes
+/// before it and those after it, the provider's work between them; with frame generation, its pack + interpolator +
+/// unpack follow `post`. The post pass follows the trace's command buffer within
 /// ~0.2 ms, after the frame's further samples (`spp` - 1 more traces, untimed, each about as long as the first). A
 /// post pass that begins more than TIMER_GAP_MS past where those traces would end (twice their length) did not
 /// follow them: the frame is counted as its passes, the further traces at the first one's length.
@@ -40,9 +50,9 @@ pub(super) const TIMER_GAP_MS: f32 = 2.0;
 /// buffer that wrote them, Metal returned the slot's previous use, four frames old, and now and then a mix of the two
 /// uses: 2–3 % of the crowd scene's frames read 70–80 ms. A pass that writes one stamp of a pair is not timed at all
 /// (its begin alone read 10 ms late).
-pub(super) fn frame_gpu_ms(t: &[u64; 10], spp: u32, period_ns: f32) -> Option<f32> {
+pub(super) fn frame_gpu_ms(t: &[u64; 12], spp: u32, period_ns: f32) -> Option<f32> {
     let start = [t[6], t[4], t[0]].into_iter().filter(|&v| v > 0).min()?;
-    let end = t[3].max(t[9]);
+    let end = t[3].max(t[9]).max(t[11]);
     if end <= start {
         return None;
     }
@@ -70,18 +80,18 @@ impl FrameTimer {
         }
     }
 
-    /// Latest finished measurement (frame ms, the frame it timed, its trace pass ms), and a free slot for this frame
-    /// (None: all readbacks still pending, skip).
-    pub(super) fn harvest(&mut self, period_ns: f32) -> (Option<(f32, u32, f32)>, Option<usize>) {
-        let mut latest: Option<(f32, u32, f32)> = None;
+    /// Latest finished measurement (frame ms, the frame it timed, its trace pass ms, its frame-generation ms), and a
+    /// free slot for this frame (None: all readbacks still pending, skip).
+    pub(super) fn harvest(&mut self, period_ns: f32) -> (Option<(f32, u32, f32, f32)>, Option<usize>) {
+        let mut latest: Option<(f32, u32, f32, f32)> = None;
         for (k, (buf, state)) in self.reads.iter().enumerate() {
             if state.load(Ordering::Acquire) == 2 {
-                let t: [u64; 10] = bytemuck::pod_read_unaligned(&buf.slice(..).get_mapped_range().unwrap()[..80]);
+                let t: [u64; 12] = bytemuck::pod_read_unaligned(&buf.slice(..).get_mapped_range().unwrap()[..96]);
                 buf.unmap();
                 state.store(0, Ordering::Release);
                 let frame = self.frames[k];
-                if let Some(ms) = frame_gpu_ms(&t, self.spps[k], period_ns).filter(|_| latest.is_none_or(|(_, f, _)| frame.wrapping_sub(f) as i32 > 0)) {
-                    latest = Some((ms, frame, t[1].saturating_sub(t[0]) as f32 * period_ns * 1e-6));
+                if let Some(ms) = frame_gpu_ms(&t, self.spps[k], period_ns).filter(|_| latest.is_none_or(|(_, f, ..)| frame.wrapping_sub(f) as i32 > 0)) {
+                    latest = Some((ms, frame, t[1].saturating_sub(t[0]) as f32 * period_ns * 1e-6, fg_gpu_ms(&t, period_ns)));
                 }
             }
         }
@@ -259,6 +269,10 @@ impl LiveCore {
     }
 
     pub fn render(&mut self, spp: u32, extra: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Buffer)) {
+        self.render_present(spp, |e, out, _| extra(e, out));
+    }
+
+    pub fn render_present(&mut self, spp: u32, extra: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Buffer, Option<&wgpu::Buffer>)) {
         // A dynamic sky's bake that finished since the last frame (time of day).
         self.take_sky();
         // Runs of the light list retired since the last frame: their records say so, and the weights follow.
@@ -269,6 +283,14 @@ impl LiveCore {
         let (iw, ih) = self.internal_size();
         let size = ReconstructionSize { input: [iw, ih], output: [w, h], dynamic: self.dynamic_res };
         self.reset |= self.reconstructor.prepare(&self.g, &self.targets, size, self.view_mode != 0);
+        self.frame_gen.prepare(
+            &self.g,
+            &self.targets,
+            size,
+            self.view_mode != 0,
+            #[cfg(metalfx)]
+            self.reconstructor.metalfx_scaler(),
+        );
         let reconstruction = self.reconstructor.active;
         // The output composed from guides of its own (`builtin` where the traced grid is coarser than the output; not
         // in a view mode, which shows the traced grid's buffers): the camera's rays for every OUTPUT pixel each frame,
@@ -338,8 +360,11 @@ impl LiveCore {
         let timed = match &mut self.timer {
             Some(t) => {
                 let (latest, slot) = t.harvest(period);
-                if let Some((ms, frame, trace)) = latest {
-                    (self.gpu_ms, self.gpu_frame, self.gpu_trace_ms) = (ms, frame, trace);
+                if let Some((ms, frame, trace, fg)) = latest {
+                    (self.gpu_ms, self.gpu_frame, self.gpu_trace_ms, self.gpu_fg_ms) = (ms, frame, trace, fg);
+                }
+                if !self.frame_gen.is_active() {
+                    self.gpu_fg_ms = 0.0;
                 }
                 if let Some(k) = slot {
                     t.frames[k] = self.frame;
@@ -949,11 +974,35 @@ impl LiveCore {
                 mapping = t.resolve_written(&mut e);
             }
         }
+        #[cfg(metalfx)]
+        let mut used_fg = false;
+        #[cfg(not(metalfx))]
+        let used_fg = false;
+        #[cfg(metalfx)]
+        let before_present = if self.frame_gen.is_active() {
+            let fg_ts = if self.profile.is_none() {
+                self.timer.as_ref().zip(timed).map(|(t, slot)| wgpu::ComputePassTimestampWrites {
+                    query_set: &t.queries,
+                    beginning_of_pass_write_index: Some(slot as u32 * TIMER_QUERIES + 10),
+                    end_of_pass_write_index: Some(slot as u32 * TIMER_QUERIES + 11),
+                })
+            } else {
+                None
+            };
+            let out = self.frame_gen.encode(g, &mut e, size, cam, self.aspect, jitter, dt, self.reset || cut, fg_ts).ok().flatten();
+            used_fg = out.is_some();
+            out
+        } else {
+            None
+        };
+        #[cfg(not(metalfx))]
+        let before_present: Option<[wgpu::CommandBuffer; 2]> = None;
         if let (Some((read, _)), Some(count), true) = (&self.guard_read, &self.targets.kernel.guard, guard_free) {
             e.copy_buffer_to_buffer(&count.buffer, count.offset, read, 0, 4);
         }
-        extra(&mut e, &self.targets.out);
-        let done = g.queue.submit(before_post.into_iter().flatten().chain([e.finish()]));
+        let interp_buf = self.frame_gen.has_generated_frame().then(|| self.frame_gen.output_buffer()).flatten();
+        extra(&mut e, &self.targets.out, interp_buf);
+        let done = g.queue.submit(before_post.into_iter().flatten().chain(before_present.into_iter().flatten()).chain([e.finish()]));
         if provider_failed { self.history_len = 1.0; }
         if let Some(c) = &self.rendering_control { c.publish(self.rendering_status()); }
         self.inflight.push_back(done);
@@ -972,7 +1021,7 @@ impl LiveCore {
             }
             // This frame's stamps are written: resolved in the next frame (bits: the pairs that ran).
             if let Some(slot) = timed {
-                t.ran[slot] = 0b11 | (weighed as u8) << 2 | (particles as u8) << 3 | (use_provider as u8) << 4;
+                t.ran[slot] = 0b11 | (weighed as u8) << 2 | (particles as u8) << 3 | (use_provider as u8) << 4 | (used_fg as u8) << 5;
                 t.reads[slot].1.store(3, Ordering::Release);
             }
         }

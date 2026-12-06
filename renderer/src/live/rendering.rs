@@ -14,7 +14,7 @@
 //!
 //! These are device-local view settings (a player's graphics options, a host's default), not scene state: a game
 //! may request them (`rendering.set` in @threert/scene), the viewer's flags and keys override them.
-use super::{Method, Reconstruction, ReconstructionStatus, Result};
+use super::{FrameGenerationStatus, Method, Reconstruction, ReconstructionStatus, Result};
 use std::sync::{Arc, Mutex};
 
 /// The render resolution, as a fraction of the output's side.
@@ -88,12 +88,11 @@ impl Quality {
     }
 }
 
-/// Frames shown per frame rendered. No provider is integrated yet: a request other than `off` reports itself
-/// unavailable and the view shows each rendered frame once.
+/// Frames shown per frame rendered (`live/frame_gen.rs`; MetalFX frame interpolation on macOS 26+ and iOS 26+).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameGeneration {
     Off,
-    /// What the device does best (nothing yet).
+    /// What the device does best (`2x` with MetalFX frame interpolation where supported, else `off`).
     Auto,
     /// 2 to 4 frames shown per frame rendered.
     Multiply(u8),
@@ -185,7 +184,7 @@ pub struct RenderingStatus {
     pub scale: f32,
     pub dynamic: bool,
     pub reconstruction: ReconstructionStatus,
-    pub frame_generation: FrameGeneration,
+    pub frame_generation: FrameGenerationStatus,
     pub latency: Latency,
     pub frames_in_flight: u32,
 }
@@ -195,10 +194,7 @@ impl RenderingStatus {
         serde_json::json!({
             "quality": { "requested": self.quality.name(), "scale": self.scale, "dynamic": self.dynamic },
             "reconstruction": self.reconstruction.json(),
-            "frameGeneration": {
-                "requested": self.frame_generation.name(), "active": "off",
-                "fallback": matches!(self.frame_generation, FrameGeneration::Multiply(_)).then_some("unavailable"),
-            },
+            "frameGeneration": self.frame_generation.json(),
             "latency": {
                 "requested": self.latency.name(), "active": if self.frames_in_flight == 1 { "on" } else { "off" },
                 "framesInFlight": self.frames_in_flight,
@@ -235,7 +231,15 @@ impl RenderingControl {
         if let Some(p) = &s.pending {
             if let Some(q) = p.quality { st.quality = q; }
             if let Some(r) = &p.reconstruction { st.reconstruction.requested = r.name(); }
-            if let Some(f) = p.frame_generation { st.frame_generation = f; }
+            if let Some(f) = p.frame_generation {
+                st.frame_generation.requested = f;
+                if f == FrameGeneration::Off {
+                    st.frame_generation.active = "off";
+                    st.frame_generation.method = None;
+                    st.frame_generation.fallback = None;
+                    st.frame_generation.detail = None;
+                }
+            }
             if let Some(l) = p.latency { st.latency = l; }
         }
         st.json()

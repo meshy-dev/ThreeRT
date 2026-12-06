@@ -109,6 +109,9 @@ struct State {
     /// The view's and the surface's sizes for the blit (`BLIT`'s `size`).
     blit_size: wgpu::Buffer,
     blit_bg: wgpu::BindGroup,
+    blit_interp_bg: Option<(usize, wgpu::BindGroup)>,
+    /// The last rendered step presented its generated midpoint frame first; `targets.out` is queued for the next present.
+    pending_real: bool,
     /// The last frame had a surface to draw on (`acquire`): its present paces the loop.
     shown: bool,
     home: Orbit,
@@ -279,6 +282,8 @@ impl App {
             blit_layout: layout,
             blit_size,
             blit_bg,
+            blit_interp_bg: None,
+            pending_real: false,
             shown: false,
             home,
             orbit: home,
@@ -420,6 +425,31 @@ impl ApplicationHandler for App {
                 s.orbit.dist = (s.orbit.dist * (-dy * 0.002).exp()).clamp(0.3, 100.0);
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                if s.mods.alt_key() && event.state == ElementState::Pressed && !event.repeat {
+                    match event.physical_key {
+                        PhysicalKey::Code(KeyCode::KeyG) => {
+                            let next = if s.core.requested_frame_generation() == crate::live::FrameGeneration::Off {
+                                crate::live::FrameGeneration::Auto
+                            } else {
+                                crate::live::FrameGeneration::Off
+                            };
+                            eprintln!("view: frame generation {}", next.name());
+                            s.core.set_frame_generation(next);
+                            return;
+                        }
+                        PhysicalKey::Code(KeyCode::KeyM) => {
+                            let next: crate::live::Reconstruction = if s.core.reconstruction() == crate::live::Method::Builtin {
+                                crate::live::Reconstruction::Auto
+                            } else {
+                                crate::live::Method::Builtin.into()
+                            };
+                            eprintln!("view: reconstruction {}", next.name());
+                            s.core.set_reconstruction(next);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 // The game's input: the key by its place on the keyboard, down or up.
                 if let (Some(i), PhysicalKey::Code(code)) = (s.input.as_mut(), event.physical_key) {
                     if let Some(name) = key_name(code) {
@@ -466,6 +496,15 @@ impl ApplicationHandler for App {
                                 };
                                 eprintln!("view: reconstruction {}", next.name());
                                 s.core.set_reconstruction(next);
+                            }
+                            "G" => {
+                                let next = if s.core.requested_frame_generation() == crate::live::FrameGeneration::Off {
+                                    crate::live::FrameGeneration::Auto
+                                } else {
+                                    crate::live::FrameGeneration::Off
+                                };
+                                eprintln!("view: frame generation {}", next.name());
+                                s.core.set_frame_generation(next);
                             }
                             "0" => s.spp_cap = 16,
                             "1" | "2" | "4" | "8" => s.spp_cap = name.parse().unwrap(),
@@ -570,6 +609,8 @@ fn fit(s: &mut State) -> bool {
     }
     s.core.g.queue.write_buffer(&s.blit_size, 0, bytemuck::cast_slice(&[s.core.w as f32, s.core.h as f32, size.width as f32, size.height as f32]));
     s.blit_bg = blit_bind_group(&s.core.g.device, &s.blit_layout, &s.core.targets.out, &s.blit_size);
+    s.blit_interp_bg = None;
+    s.pending_real = false;
     (s.core.w, s.core.h) != before
 }
 
@@ -619,13 +660,16 @@ fn frame(s: &mut State, cmds: &mpsc::Receiver<Cmd>, services: &mut dyn HostServi
     if !render_new {
         return reshow(s);
     }
+    if s.pending_real {
+        reshow(s)?;
+    }
     let dt = s.last.elapsed().as_secs_f32().min(0.1);
     s.last = Instant::now();
     while let Ok(c) = cmds.try_recv() {
         match c {
             Cmd::Camera(c) => s.orbit = Orbit::from_camera(&c),
             Cmd::Status(t) => s.status = t,
-            Cmd::Snapshot(p, _, _) => s.snapshot = Some(p),
+            Cmd::Snapshot(p, _, _, _) => s.snapshot = Some(p),
             Cmd::Sync(..) | Cmd::Lockstep(_) => {}
             Cmd::Step { cam, snapshot, .. } => {
                 if let Some(c) = cam {
@@ -732,14 +776,29 @@ fn frame(s: &mut State, cmds: &mpsc::Receiver<Cmd>, services: &mut dyn HostServi
     }
 
     // (Nothing to draw on: the game's frame ran.)
-    let Some(tex) = acquire(s)? else { return Ok(()) };
+    let Some(tex) = acquire(s)? else {
+        s.pending_real = false;
+        return Ok(());
+    };
     let view = tex.texture.create_view(&Default::default());
-    let (blit, bg) = (&s.blit, &s.blit_bg);
+    let device = s.core.g.device.clone();
+    let (blit, layout, blit_size, bg, interp_cache) = (&s.blit, &s.blit_layout, &s.blit_size, &s.blit_bg, &mut s.blit_interp_bg);
     let snap = s.snapshot.take().map(|p| {
-        let buf = s.core.g.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (s.core.w * s.core.h * 4) as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let buf = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (s.core.w * s.core.h * 4) as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         (p, buf)
     });
-    s.core.render(s.spp, |e, out| {
+    let mut presented_interp = false;
+    s.core.render_present(s.spp, |e, out, interp| {
+        let chosen = if let Some(ibuf) = interp {
+            let key = std::ptr::from_ref(ibuf) as usize;
+            if interp_cache.as_ref().is_none_or(|(k, _)| *k != key) {
+                *interp_cache = Some((key, blit_bind_group(&device, layout, ibuf, blit_size)));
+            }
+            presented_interp = true;
+            &interp_cache.as_ref().unwrap().1
+        } else {
+            bg
+        };
         {
             let mut rp = e.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("blit"),
@@ -750,13 +809,14 @@ fn frame(s: &mut State, cmds: &mpsc::Receiver<Cmd>, services: &mut dyn HostServi
                 multiview_mask: None,
             });
             rp.set_pipeline(blit);
-            rp.set_bind_group(0, bg, &[]);
+            rp.set_bind_group(0, chosen, &[]);
             rp.draw(0..3, 0..1);
         }
         if let Some((_, buf)) = &snap {
             e.copy_buffer_to_buffer(out, 0, buf, 0, buf.size());
         }
     });
+    s.pending_real = presented_interp;
     s.window.pre_present_notify();
     s.core.g.queue.present(tex);
     if let Some((path, buf)) = snap {
@@ -787,8 +847,10 @@ fn frame(s: &mut State, cmds: &mpsc::Receiver<Cmd>, services: &mut dyn HostServi
         let conv = if s.core.history_len >= 4096.0 { "converged".to_string() } else { format!("history {:.0}", s.core.history_len) };
         let g = &s.game;
         let status = [s.status.as_str(), g.status.as_str()].iter().filter(|t| !t.is_empty()).map(|t| format!("{t} · ")).collect::<String>() + &format!("frame script {:.2} ms", g.frame_ms);
+        let fg = s.core.frame_generation_status();
+        let fg_tag = if fg.active != "off" { format!(" · FG {}", fg.active) } else { String::new() };
         s.window.set_title(&format!(
-            "ThreeRT live · {:.0} fps · {} spp/frame · GPU {:.1} ms · {} @ {:.0}% · {conv}{}",
+            "ThreeRT live · {:.0} fps · {} spp/frame · GPU {:.1} ms · {} @ {:.0}%{fg_tag} · {conv}{}",
             s.fps,
             s.spp,
             s.core.gpu_ms,
@@ -815,7 +877,8 @@ fn follow_game_camera(s: &mut State, before: Camera) {
     }
 }
 
-/// Re-present the last rendered image (no path tracing) on refreshes between content frames.
+/// Present the queued rendered frame after its generated midpoint (`pending_real`), or re-present the last rendered
+/// image on refreshes between content frames.
 fn reshow(s: &mut State) -> Result<()> {
     let Some(tex) = acquire(s)? else { return Ok(()) };
     let view = tex.texture.create_view(&Default::default());
@@ -836,6 +899,10 @@ fn reshow(s: &mut State) -> Result<()> {
     s.core.g.queue.submit([e.finish()]);
     s.window.pre_present_notify();
     s.core.g.queue.present(tex);
+    if s.pending_real {
+        s.pending_real = false;
+        s.frames += 1;
+    }
     Ok(())
 }
 

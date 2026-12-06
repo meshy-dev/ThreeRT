@@ -7,7 +7,7 @@
  *   camera's rays for every output pixel (`"builtin"`) or its temporal upscaler (`"builtin-upscaler"`); an upscaler
  *   that replaces only the upscaling (`"dlss"`, `"metalfx"`, `"fsr"`), or a joint denoiser that replaces both and
  *   reads the noisy signal itself (`"dlss-rr"`, `"metalfx-denoised"`). A list is an order of preference.
- * - `frameGeneration`: frames shown per frame rendered (none is integrated yet: it reports itself unavailable).
+ * - `frameGeneration`: frames shown per frame rendered (`"2x"` via MetalFX frame interpolation on macOS 26+ / iOS 26+).
  * - `latency`: how far the CPU may run ahead of the GPU.
  *
  * Each is a request: the renderer runs what the device supports and `status()` says what ran and why not the rest.
@@ -19,6 +19,7 @@ export type ReconstructionMethod = "builtin" | "builtin-upscaler" | "off" | "fsr
 export type ReconstructionRequest = "auto" | ReconstructionMethod | readonly ReconstructionMethod[];
 export type QualityRequest = "auto" | "native" | "quality" | "balanced" | "performance" | "ultra-performance" | number;
 export type FrameGenerationRequest = "off" | "auto" | "2x" | "3x" | "4x";
+export type FrameGenerationMethod = "metalfx";
 export type LatencyRequest = "off" | "auto" | "on";
 
 /** The settings to change; those left out stay as they are. */
@@ -46,7 +47,13 @@ export interface RenderingStatus {
     /** Every method tried before the one that ran, and why it did not. */
     readonly skipped: readonly { readonly method: string; readonly reason: SkipReason; readonly detail: string }[];
   };
-  readonly frameGeneration: { readonly requested: FrameGenerationRequest; readonly active: "off"; readonly fallback: "unavailable" | null };
+  readonly frameGeneration: {
+    readonly requested: FrameGenerationRequest;
+    readonly active: "off" | "2x";
+    readonly method: FrameGenerationMethod | null;
+    readonly fallback: SkipReason | null;
+    readonly detail: string | null;
+  };
   readonly latency: { readonly requested: LatencyRequest; readonly active: "on" | "off"; readonly framesInFlight: number };
 }
 

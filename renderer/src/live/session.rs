@@ -28,9 +28,10 @@ pub fn run(presets: &Path, opts: LiveOpts) -> Result<()> {
     // A snapshot's pixels, at the view's size.
     let staging_for = |core: &LiveCore| core.g.device.create_buffer(&wgpu::BufferDescriptor { label: Some("snapshot"), size: core.targets.out.size(), usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
     let mut staging = staging_for(&core);
+    let mut interp_staging = staging_for(&core);
     let frame_dt = Duration::from_secs_f64(1.0 / opts.fps as f64);
     let mut next = Instant::now();
-    let mut snapshots: Vec<(PathBuf, u32, u32)> = vec![]; // path, min history, first eligible frame
+    let mut snapshots: Vec<(PathBuf, u32, u32, Option<PathBuf>)> = vec![]; // path, min history, first eligible frame, interpolated path
     let mut syncs: Vec<(String, u32)> = vec![]; // id, frame after which to answer
     let mut spp = 1u32;
     let mut last = Instant::now();
@@ -58,7 +59,7 @@ pub fn run(presets: &Path, opts: LiveOpts) -> Result<()> {
                     core.fixed_dt = dt;
                     budget = 0;
                 }
-                Cmd::Step { cam, frames, sync, snapshot } => {
+                Cmd::Step { cam, frames, sync, snapshot, interpolated } => {
                     if let Some(c) = cam {
                         core.set_camera(c);
                     }
@@ -68,13 +69,13 @@ pub fn run(presets: &Path, opts: LiveOpts) -> Result<()> {
                     }
                     let last = core.frame + n - 1;
                     if let Some(p) = snapshot {
-                        snapshots.push((p, 0, last));
+                        snapshots.push((p, 0, last, interpolated));
                     }
                     if let Some(id) = sync {
                         syncs.push((id, last));
                     }
                 }
-                Cmd::Snapshot(path, after, frames) => snapshots.push((path, after.unwrap_or(0), core.frame + frames.unwrap_or(1).max(1) - 1)),
+                Cmd::Snapshot(path, after, frames, interpolated) => snapshots.push((path, after.unwrap_or(0), core.frame + frames.unwrap_or(1).max(1) - 1, interpolated)),
                 Cmd::Sync(id, frames) => syncs.push((id, core.frame + frames.max(1) - 1)),
                 Cmd::Reset => core.reset_history(),
                 Cmd::Time(t) => core.set_time(t),
@@ -87,6 +88,7 @@ pub fn run(presets: &Path, opts: LiveOpts) -> Result<()> {
                     match core.resize(w, h) {
                         Ok(()) => {
                             staging = staging_for(&core);
+                            interp_staging = staging_for(&core);
                             eprintln!("live: resized to {}x{} in {:.1} ms", core.w, core.h, t.elapsed().as_secs_f64() * 1e3);
                         }
                         Err(e) => eprintln!("live: resize: {e:#}"),
@@ -132,9 +134,15 @@ pub fn run(presets: &Path, opts: LiveOpts) -> Result<()> {
         }
         // Snapshot metadata is this frame's (history / spp at render time), so copy the output whenever one is pending.
         let pending = !snapshots.is_empty();
-        core.render(spp, |e, out| {
+        let pending_interp = snapshots.iter().any(|(_, _, _, ip)| ip.is_some());
+        let mut copied_interp = false;
+        core.render_present(spp, |e, out, interp| {
             if pending {
                 e.copy_buffer_to_buffer(out, 0, &staging, 0, staging.size());
+            }
+            if let (true, Some(ibuf)) = (pending_interp, interp) {
+                e.copy_buffer_to_buffer(ibuf, 0, &interp_staging, 0, interp_staging.size());
+                copied_interp = true;
             }
         });
         game.click_shown();
@@ -145,13 +153,23 @@ pub fn run(presets: &Path, opts: LiveOpts) -> Result<()> {
             }
             fno <= *from
         });
-        if snapshots.iter().any(|(_, after, from)| fno > *from && hist >= *after) {
+        if snapshots.iter().any(|(_, after, from, _)| fno > *from && hist >= *after) {
             staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            if copied_interp {
+                interp_staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            }
             core.g.device.poll(wgpu::PollType::wait_indefinitely())?;
             let px = staging.slice(..).get_mapped_range()?.to_vec();
             staging.unmap();
+            let ipx = if copied_interp {
+                let v = interp_staging.slice(..).get_mapped_range()?.to_vec();
+                interp_staging.unmap();
+                Some(v)
+            } else {
+                None
+            };
             let mut hdr: Option<Vec<f32>> = None;
-            snapshots.retain(|(path, after, from)| {
+            snapshots.retain(|(path, after, from, ipath)| {
                 if fno > *from && hist >= *after {
                     if path.extension().is_some_and(|e| e == "signals") {
                         // The signals apart (`read_signals`), as `render --signals` writes them.
@@ -170,6 +188,9 @@ pub fn run(presets: &Path, opts: LiveOpts) -> Result<()> {
                     } else {
                         save_bgra(path, &px, core.w, core.h);
                     }
+                    if let (Some(ip), Some(ibytes)) = (ipath, ipx.as_deref()) {
+                        save_bgra(ip, ibytes, core.w, core.h);
+                    }
                     eprintln!("live: snapshot {} at history {hist} ({spp} spp/frame, GPU {:.2} ms, scale {:.2})", path.display(), core.gpu_ms, core.render_scale);
                     false
                 } else {
@@ -179,9 +200,11 @@ pub fn run(presets: &Path, opts: LiveOpts) -> Result<()> {
         }
         if let Some(l) = &mut log {
             use std::io::Write;
+            let fg = core.frame_generation_status();
+            let frames_shown = if core.has_generated_frame() { 2u32 } else { 1u32 };
             let line = serde_json::json!({
                 "t": start.elapsed().as_secs_f64() * 1e3, "interval": last_frame.elapsed().as_secs_f64() * 1e3, "start": t_frame.duration_since(prev_start).as_secs_f64() * 1e3,
-                "cpu": t_frame.elapsed().as_secs_f64() * 1e3, "script": game.frame_ms, "js": game.js_ms, "commit": game.commit_ms, "skin": core.cpu_skin_ms, "upload": core.cpu_upload_ms, "blas": core.gpu_blas_ms, "wait": core.cpu_wait_ms, "gpu": core.gpu_ms, "trace": core.gpu_trace_ms, "tier": core.g.tier.name(), "edit": core.edit_ms, "instanced": core.instanced_ms, "build": core.build_ms, "edit_split": [core.edit_split.tris, core.edit_split.upload, core.edit_split.blas, core.edit_split.added, core.edit_split.deformed, core.edit_split.objects], "rebuild": core.rebuild_ms, "fallback": core.fallback, "fallbacks": core.fallbacks, "room": core.room_stats(), "top": core.top_stats(), "voxel": std::mem::take(&mut game.host.voxels.borrow_mut().ticks), "physics": game.host.physics.borrow_mut().as_mut().map(|p| { let s = p.take_stats(); serde_json::json!({ "ticks": s.ticks, "step": s.step_ms, "sync": s.sync_ms, "bodies": s.bodies, "moved": s.moved, "kicks": s.kicks }) }), "reconstruction": core.reconstruction().name(), "reconstruction_fallback": core.reconstruction_status().fallback.map(Skip::name), "scale": core.render_scale, "history": core.history_len, "guard": core.guard_count(),
+                "cpu": t_frame.elapsed().as_secs_f64() * 1e3, "script": game.frame_ms, "js": game.js_ms, "commit": game.commit_ms, "skin": core.cpu_skin_ms, "upload": core.cpu_upload_ms, "blas": core.gpu_blas_ms, "wait": core.cpu_wait_ms, "gpu": core.gpu_ms, "trace": core.gpu_trace_ms, "fg_ms": core.gpu_fg_ms, "frames_shown": frames_shown, "tier": core.g.tier.name(), "edit": core.edit_ms, "instanced": core.instanced_ms, "build": core.build_ms, "edit_split": [core.edit_split.tris, core.edit_split.upload, core.edit_split.blas, core.edit_split.added, core.edit_split.deformed, core.edit_split.objects], "rebuild": core.rebuild_ms, "fallback": core.fallback, "fallbacks": core.fallbacks, "room": core.room_stats(), "top": core.top_stats(), "voxel": std::mem::take(&mut game.host.voxels.borrow_mut().ticks), "physics": game.host.physics.borrow_mut().as_mut().map(|p| { let s = p.take_stats(); serde_json::json!({ "ticks": s.ticks, "step": s.step_ms, "sync": s.sync_ms, "bodies": s.bodies, "moved": s.moved, "kicks": s.kicks }) }), "reconstruction": core.reconstruction().name(), "reconstruction_fallback": core.reconstruction_status().fallback.map(Skip::name), "frame_generation": fg.active, "frame_generation_fallback": fg.fallback.map(Skip::name), "scale": core.render_scale, "history": core.history_len, "guard": core.guard_count(),
             });
             writeln!(l, "{line}")?;
         }
@@ -269,6 +292,7 @@ pub fn parse_cmd(line: &str) -> Option<Cmd> {
             frames: v["frames"].as_u64().unwrap_or(1) as u32,
             sync: v.get("sync").map(|s| s.as_str().map(str::to_string).unwrap_or_else(|| s.to_string())),
             snapshot: v["snapshot"].as_str().map(PathBuf::from),
+            interpolated: v["interpolated"].as_str().map(PathBuf::from),
         },
         "camera" => Cmd::Camera(Camera::look_at(vec("pos")?, vec("target")?, v["tan"].as_f64().unwrap_or(0.0) as f32)),
         "frames" => Cmd::Step {
@@ -276,12 +300,13 @@ pub fn parse_cmd(line: &str) -> Option<Cmd> {
             frames: v["n"].as_u64().unwrap_or(1) as u32,
             sync: v.get("sync").map(|s| s.as_str().map(str::to_string).unwrap_or_else(|| s.to_string())),
             snapshot: v["snapshot"].as_str().map(PathBuf::from),
+            interpolated: v["interpolated"].as_str().map(PathBuf::from),
         },
         "lockstep" => Cmd::Lockstep(if v["on"].as_bool().unwrap_or(true) { Some(v["dt"].as_f64().unwrap_or(1.0 / 60.0) as f32) } else { None }),
         "event" => Cmd::Event(v["type"].as_str()?.to_string(), if v["payload"].is_null() { serde_json::json!({}) } else { v["payload"].clone() }),
         "click" => Cmd::Click(v["u"].as_f64()? as f32, v["v"].as_f64()? as f32),
         "host" => Cmd::Host(v["messages"].as_array()?.clone()),
-        "snapshot" => Cmd::Snapshot(PathBuf::from(v["path"].as_str().unwrap_or("snapshot.png")), v["after"].as_u64().map(|a| a as u32), v["frames"].as_u64().map(|a| a as u32)),
+        "snapshot" => Cmd::Snapshot(PathBuf::from(v["path"].as_str().unwrap_or("snapshot.png")), v["after"].as_u64().map(|a| a as u32), v["frames"].as_u64().map(|a| a as u32), v["interpolated"].as_str().map(PathBuf::from)),
         "reset" => Cmd::Reset,
         "time" => Cmd::Time(v["t"].as_f64()? as f32),
         "mode" => Cmd::Mode(v["mode"].as_u64()? as u32),

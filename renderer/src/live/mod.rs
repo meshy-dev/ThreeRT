@@ -49,6 +49,7 @@ use web_time::Instant;
 
 mod edits;
 mod frame;
+mod frame_gen;
 #[cfg(dlss)]
 mod dlss;
 mod fsr;
@@ -68,8 +69,10 @@ pub(crate) use targets::live_source;
 pub(crate) use targets::Targets;
 #[cfg(not(target_arch = "wasm32"))]
 pub use session::{parse_cmd, parse_launch, parse_opts, run, save_bgra};
+pub use frame_gen::FrameGenerationStatus;
 pub use reconstruction::{JointGuides, JointProvider, Method, Prepared, Reconstruction, ReconstructionFrame, ReconstructionSize, ReconstructionStatus, Skip, UpscaleProvider};
 pub use rendering::{next_method, FrameGeneration, Latency, Quality, RenderingControl, RenderingRequest, RenderingStatus};
+use frame_gen::FrameGenerator;
 use reconstruction::Reconstructor;
 use edits::*;
 use frame::*;
@@ -216,8 +219,8 @@ pub enum Cmd {
     /// app would send, its input among them; docs/RUNTIME.md "The host channel").
     Host(Vec<serde_json::Value>),
     /// Snapshot (path) of the first frame whose history length reaches `after` (None = any) and that is at least the
-    /// `frames`-th frame from now (None = the next).
-    Snapshot(PathBuf, Option<u32>, Option<u32>),
+    /// `frames`-th frame from now (None = the next), plus an optional path for the frame-generated midpoint image.
+    Snapshot(PathBuf, Option<u32>, Option<u32>, Option<PathBuf>),
     /// Answer `live: sync <id>` on stderr once the n-th frame from now is rendered (benchmarks step the camera frame by
     /// frame, so what they measure does not depend on how many frames a busy machine renders per second).
     Sync(String, u32),
@@ -226,7 +229,7 @@ pub enum Cmd {
     Lockstep(Option<f32>),
     /// A step: an optional camera, `frames` frames to render (lockstep), and a sync answer / snapshot at the last of them,
     /// registered with the camera in one command so neither can land a frame late.
-    Step { cam: Option<Camera>, frames: u32, sync: Option<String>, snapshot: Option<PathBuf> },
+    Step { cam: Option<Camera>, frames: u32, sync: Option<String>, snapshot: Option<PathBuf>, interpolated: Option<PathBuf> },
     /// Drop all accumulated history (benchmarks measure convergence from here).
     Reset,
     /// Set the scene time, s (benchmarks: with lockstep, frame k from here renders at t + k x its frame time; frame
@@ -252,9 +255,9 @@ pub enum Cmd {
 /// (sRGB BGRA8 per pixel) lands in `targets.out`. Used by the headless runner, the native window viewer and the native clients.
 pub struct LiveCore {
     reconstructor: Reconstructor,
+    frame_gen: FrameGenerator,
     /// The requested render resolution (`render_scale` and `dynamic_res` are what it resolves to).
     quality: Quality,
-    frame_generation: FrameGeneration,
     latency: Latency,
     rendering_control: Option<RenderingControl>,
     /// The game's particle spawns since the last frame (`World::particle_spawns`), for the GPU particle pass.
@@ -304,6 +307,8 @@ pub struct LiveCore {
     /// That frame's trace pass alone (the path-tracing kernel: intersection and shading), ms; 0 without timestamps.
     /// Frame log `trace`: the per-frame cost a geometry representation changes, without THREERT_PROFILE's stalls.
     pub gpu_trace_ms: f32,
+    /// That frame's frame-generation pack + interpolator + unpack pass cost, ms; 0 when frame generation is inactive.
+    pub gpu_fg_ms: f32,
     /// This frame's geometry edits applied in place (`edit_geometry`: CPU ms), and scene rebuilds (ms) and, when
     /// edits fell back to one, why: summed over the frame's commits (a game event's and the frame script's), reset
     /// when the frame is logged. Fallbacks since the viewport opened.
@@ -650,10 +655,19 @@ impl LiveCore {
             }
             reconstructor
         };
+        let frame_gen = FrameGenerator::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        let frame_gen = {
+            let mut frame_gen = frame_gen;
+            if let Ok(mode) = std::env::var("THREERT_FRAME_GENERATION") {
+                frame_gen.set(FrameGeneration::parse(&mode)?);
+            }
+            frame_gen
+        };
         let mut core = LiveCore {
             kernel: None,
             more_features: Default::default(),
-            reconstructor, quality: Quality::Native, frame_generation: FrameGeneration::Off, latency: Latency::Auto, rendering_control: None, pending_emitters: vec![], weights_dirty: true, weights: None, slot_used: false, flipped: vec![], top_builds: 0, particle_spawns: Default::default(), grid_sources: Default::default(), g, passes, targets, sc, view, env, presets: presets.to_path_buf(), assets: assets.to_path_buf(), w, h, seq: 0, aspect: w as f32 / h as f32, cam, prev_cam: cam, frame: 0, history_len: 0.0, reset: true, bloom: Default::default(), vignette: 0.0, post: [0.0; 4], lens: [0.0; 4], lens2: [0.0; 4], lens3: [1.0, 1.0, 1.0, 0.0], post_fx: None, post_shaders: vec![], blur: (0.0, 0.0), inflight: Default::default(), gpu_ms: 0.0, gpu_frame: 0, gpu_trace_ms: 0.0, edit_ms: 0.0, instanced_ms: 0.0, build_ms: 0.0, edit_split: EditSplit::default(), rebuild_ms: 0.0, fallback: None, fallbacks: 0, bounces: 4, rays: true, direct_pass: std::env::var("THREERT_DIRECT_PASS").map_or(true, |v| v != "0"), light_reuse: std::env::var("THREERT_LIGHT_REUSE").map_or(true, |v| v != "0"), indirect_reuse: std::env::var("THREERT_INDIRECT_REUSE").map_or(true, |v| v != "0"), adaptive_cache: std::env::var("THREERT_ADAPTIVE_CACHE").map_or(true, |v| v != "0"), adaptive_guides: std::env::var("THREERT_ADAPTIVE_GUIDES").map_or(true, |v| v != "0"), adaptive_direct: std::env::var("THREERT_ADAPTIVE_DIRECT").map_or(true, |v| v != "0"), adaptive_finish: std::env::var("THREERT_ADAPTIVE_FINISH").map_or(true, |v| v != "0"), fast_bounce: std::env::var("THREERT_FAST_BOUNCE").map_or(true, |v| v != "0"), adaptive_indirect: std::env::var("THREERT_ADAPTIVE_INDIRECT").map_or(true, |v| v != "0"), lreuse_cap: 0, lreuse_fresh: true, ireuse_fresh: true, view_mode: std::env::var("THREERT_VIEW_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0), fixed_dt: None, triangles, scene_name, time: 0.0, frame_dt: 1.0 / 60.0, last_frame: Instant::now(), post_key: String::new(), render_scale: 1.0, dynamic_res: false, min_scale: MIN_SCALE, display_scale: 1.0, over_budget: (0, 0), born: Instant::now(), governed: Instant::now(), profile, timer, cache, kernel_bg, tl_kernel_bg, emitters_moved: false, emitters_reweigh: false,  pose_spans: vec![], pose_reposed: false, inst_moving: vec![], inst_moved: false, prev_isz: (0, 0), prev_decoupled: false, light_tiles: None, lit_changed: 0, spark_lights: false, shown_spp: 1, cpu_skin_ms: 0.0, cpu_upload_ms: 0.0, gpu_blas_ms: 0.0, cpu_wait_ms: 0.0, guard_trips: guard_read.as_ref().map(|_| 0), guard_read };
+            reconstructor, frame_gen, quality: Quality::Native, latency: Latency::Auto, rendering_control: None, pending_emitters: vec![], weights_dirty: true, weights: None, slot_used: false, flipped: vec![], top_builds: 0, particle_spawns: Default::default(), grid_sources: Default::default(), g, passes, targets, sc, view, env, presets: presets.to_path_buf(), assets: assets.to_path_buf(), w, h, seq: 0, aspect: w as f32 / h as f32, cam, prev_cam: cam, frame: 0, history_len: 0.0, reset: true, bloom: Default::default(), vignette: 0.0, post: [0.0; 4], lens: [0.0; 4], lens2: [0.0; 4], lens3: [1.0, 1.0, 1.0, 0.0], post_fx: None, post_shaders: vec![], blur: (0.0, 0.0), inflight: Default::default(), gpu_ms: 0.0, gpu_frame: 0, gpu_trace_ms: 0.0, gpu_fg_ms: 0.0, edit_ms: 0.0, instanced_ms: 0.0, build_ms: 0.0, edit_split: EditSplit::default(), rebuild_ms: 0.0, fallback: None, fallbacks: 0, bounces: 4, rays: true, direct_pass: std::env::var("THREERT_DIRECT_PASS").map_or(true, |v| v != "0"), light_reuse: std::env::var("THREERT_LIGHT_REUSE").map_or(true, |v| v != "0"), indirect_reuse: std::env::var("THREERT_INDIRECT_REUSE").map_or(true, |v| v != "0"), adaptive_cache: std::env::var("THREERT_ADAPTIVE_CACHE").map_or(true, |v| v != "0"), adaptive_guides: std::env::var("THREERT_ADAPTIVE_GUIDES").map_or(true, |v| v != "0"), adaptive_direct: std::env::var("THREERT_ADAPTIVE_DIRECT").map_or(true, |v| v != "0"), adaptive_finish: std::env::var("THREERT_ADAPTIVE_FINISH").map_or(true, |v| v != "0"), fast_bounce: std::env::var("THREERT_FAST_BOUNCE").map_or(true, |v| v != "0"), adaptive_indirect: std::env::var("THREERT_ADAPTIVE_INDIRECT").map_or(true, |v| v != "0"), lreuse_cap: 0, lreuse_fresh: true, ireuse_fresh: true, view_mode: std::env::var("THREERT_VIEW_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0), fixed_dt: None, triangles, scene_name, time: 0.0, frame_dt: 1.0 / 60.0, last_frame: Instant::now(), post_key: String::new(), render_scale: 1.0, dynamic_res: false, min_scale: MIN_SCALE, display_scale: 1.0, over_budget: (0, 0), born: Instant::now(), governed: Instant::now(), profile, timer, cache, kernel_bg, tl_kernel_bg, emitters_moved: false, emitters_reweigh: false,  pose_spans: vec![], pose_reposed: false, inst_moving: vec![], inst_moved: false, prev_isz: (0, 0), prev_decoupled: false, light_tiles: None, lit_changed: 0, spark_lights: false, shown_spp: 1, cpu_skin_ms: 0.0, cpu_upload_ms: 0.0, gpu_blas_ms: 0.0, cpu_wait_ms: 0.0, guard_trips: guard_read.as_ref().map(|_| 0), guard_read };
         core.spark_lights = core.sc.tables.emitter_tris.iter().any(|e| e.nominal);
         core.apply_post();
         core.sync_post_fx(world);
@@ -667,8 +681,28 @@ impl LiveCore {
             self.quality = q;
         }
         if let Some(m) = r.reconstruction { self.set_reconstruction(m); }
-        if let Some(f) = r.frame_generation { self.frame_generation = f; }
+        if let Some(f) = r.frame_generation { self.set_frame_generation(f); }
         if let Some(l) = r.latency { self.latency = l; }
+    }
+
+    /// A frame-generation request (`off`, `auto`, `2x`..`4x`).
+    pub fn set_frame_generation(&mut self, f: FrameGeneration) {
+        self.frame_gen.set(f);
+    }
+
+    pub fn requested_frame_generation(&self) -> FrameGeneration { self.frame_gen.requested }
+
+    pub fn frame_generation_status(&self) -> FrameGenerationStatus { self.frame_gen.status() }
+
+    /// Whether a frame-generation provider is active for the view.
+    pub fn generating_frames(&self) -> bool { self.frame_gen.is_active() }
+
+    /// Whether the most recently rendered frame also synthesized a midpoint frame (`interpolated_out`).
+    pub fn has_generated_frame(&self) -> bool { self.frame_gen.has_generated_frame() }
+
+    /// The BGRA8 sRGB buffer (`w * h * 4` bytes) of the generated midpoint frame when `has_generated_frame()` is true.
+    pub fn interpolated_out(&self) -> Option<&wgpu::Buffer> {
+        self.frame_gen.has_generated_frame().then(|| self.frame_gen.output_buffer()).flatten()
     }
 
     /// A reconstruction request: a method, a preference list, or `Reconstruction::Auto`.
@@ -688,14 +722,18 @@ impl LiveCore {
     pub fn rendering_status(&self) -> RenderingStatus {
         RenderingStatus {
             quality: self.quality, scale: self.render_scale, dynamic: self.dynamic_res,
-            reconstruction: self.reconstruction_status(), frame_generation: self.frame_generation, latency: self.latency,
+            reconstruction: self.reconstruction_status(), frame_generation: self.frame_generation_status(), latency: self.latency,
             frames_in_flight: self.frames_in_flight() as u32,
         }
     }
 
     /// Frames the CPU may record ahead of the GPU: one with low latency on (or frames generated, which need it).
     pub(crate) fn frames_in_flight(&self) -> usize {
-        match self.latency { Latency::On => 1, Latency::Off | Latency::Auto => 2 }
+        match self.latency {
+            Latency::On => 1,
+            Latency::Auto if self.frame_gen.is_active() => 1,
+            Latency::Off | Latency::Auto => 2,
+        }
     }
 
     /// Install an upscaler (live/reconstruction.rs), selected as `custom:<id>` like a built-in method.
@@ -1045,6 +1083,7 @@ impl LiveCore {
         }
         (self.w, self.h, self.aspect) = (w, h, w as f32 / h as f32);
         self.reconstructor.invalidate();
+        self.frame_gen.invalidate();
         self.targets.resize(&self.g, &self.passes, w, h);
         if let Some(c) = &mut self.cache {
             c.bufs = self.targets.kernel.cache.clone();
@@ -1140,6 +1179,21 @@ impl LiveCore {
             // `frame` is already the next frame's index (render advanced it): the first one at the new scale.
             self.over_budget.1 = self.frame;
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// The last frame's generated midpoint image (sRGB BGRA8 per output pixel) when `has_generated_frame()` is true.
+    pub fn read_interpolated_bgra(&self) -> Result<Option<Vec<u8>>> {
+        let Some(src) = self.interpolated_out() else { return Ok(None) };
+        let d = &self.g.device;
+        let size = src.size();
+        let read = d.create_buffer(&wgpu::BufferDescriptor { label: Some("fg bgra read"), size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let mut e = d.create_command_encoder(&Default::default());
+        e.copy_buffer_to_buffer(src, 0, &read, 0, size);
+        self.g.queue.submit([e.finish()]);
+        read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        d.poll(wgpu::PollType::wait_indefinitely())?;
+        Ok(Some(read.slice(..).get_mapped_range()?.to_vec()))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1354,9 +1408,9 @@ impl LiveCore {
     pub fn meta(&self) -> serde_json::Value {
         let c = &self.cam;
         serde_json::json!({
-            "seq": self.seq, "frame": self.frame, "history": self.history_len, "gpu_ms": self.gpu_ms, "tier": self.g.tier.name(),
+            "seq": self.seq, "frame": self.frame, "history": self.history_len, "gpu_ms": self.gpu_ms, "fg_ms": self.gpu_fg_ms, "tier": self.g.tier.name(),
             "reconstruction": self.reconstruction().name(), "requested_reconstruction": self.requested_reconstruction().name(),
-            "reconstruction_fallback": self.reconstructor.status().fallback.map(Skip::name), "rendering": self.rendering_status().json(),
+            "reconstruction_fallback": self.reconstructor.status().fallback.map(Skip::name), "frame_generation": self.frame_gen.status().active, "rendering": self.rendering_status().json(),
             "scene": self.scene_name, "triangles": self.triangles, "bounces": self.bounces, "mode": self.view_mode, "width": self.w, "height": self.h, "scale": self.render_scale,
             "cam": { "pos": c.pos.to_array(), "fwd": c.fwd.to_array(), "up": c.up.to_array(), "right": c.right.to_array(), "tan": c.tan_half_fov, "aspect": self.aspect },
         })
@@ -1401,33 +1455,37 @@ mod timer_tests {
     fn a_post_pass_from_another_frame_counts_by_its_own_length() {
         // Two reads of the crowd scene (ns, period 1), from when a slot's stamps were resolved in their own command
         // buffers: one frame's, and a mix of two uses of the slot (the post pair 74.5 ms after the trace's).
-        let t453 = [35929577531333, 35929585495833, 35929585700583, 35929591610875, 0, 0, 0, 0, 0, 0];
-        let t454 = [35929593765500, 35929601614666, 35929668312875, 35929673973041, 0, 0, 0, 0, 0, 0];
-        let ms = |t: [u64; 10]| frame_gpu_ms(&t, 1, 1.0).unwrap();
+        let t453 = [35929577531333, 35929585495833, 35929585700583, 35929591610875, 0, 0, 0, 0, 0, 0, 0, 0];
+        let t454 = [35929593765500, 35929601614666, 35929668312875, 35929673973041, 0, 0, 0, 0, 0, 0, 0, 0];
+        let ms = |t: [u64; 12]| frame_gpu_ms(&t, 1, 1.0).unwrap();
         assert_eq!(ms(t453), (t453[3] - t453[0]) as f32 * 1e-6);
         assert!((ms(t454) - (7.849166 + 5.660166)).abs() < 1e-3, "{}", ms(t454));
         // The first pass is the frame's start; nothing timed, no measurement.
-        assert_eq!(frame_gpu_ms(&[0; 10], 1, 1.0), None);
-        let particles_first = [2_000_000, 9_000_000, 9_200_000, 14_000_000, 0, 0, 1_000_000, 1_900_000, 0, 0];
+        assert_eq!(frame_gpu_ms(&[0; 12], 1, 1.0), None);
+        let particles_first = [2_000_000, 9_000_000, 9_200_000, 14_000_000, 0, 0, 1_000_000, 1_900_000, 0, 0, 0, 0];
         assert_eq!(frame_gpu_ms(&particles_first, 1, 1.0), Some(13.0));
-        let weights_first = [2_000_000, 9_000_000, 9_200_000, 14_000_000, 1_500_000, 1_900_000, 0, 0, 0, 0];
+        let weights_first = [2_000_000, 9_000_000, 9_200_000, 14_000_000, 1_500_000, 1_900_000, 0, 0, 0, 0, 0, 0];
         assert_eq!(frame_gpu_ms(&weights_first, 1, 1.0), Some(12.5));
         // 3 samples: two more traces (untimed) between the first and the post pass, a 16.2 ms gap: the span. The post
         // pair of frame 458 under 3 samples: still out of place (trace 7.85 ms, gap 66.7 ms), counted as the passes.
-        let three = [1_000_000, 9_000_000, 25_200_000, 31_000_000, 0, 0, 0, 0, 0, 0];
+        let three = [1_000_000, 9_000_000, 25_200_000, 31_000_000, 0, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(frame_gpu_ms(&three, 3, 1.0), Some(30.0));
         assert!((frame_gpu_ms(&t454, 3, 1.0).unwrap() - (3.0 * 7.849166 + 5.660166)).abs() < 1e-3);
     }
 
     #[test]
     fn a_frame_with_a_reconstruction_provider_ends_with_the_passes_after_it() {
-        let near = |t: [u64; 10], want: f32| { let ms = frame_gpu_ms(&t, 1, 1.0).unwrap(); assert!((ms - want).abs() < 1e-4, "{ms} for {want}"); };
+        let near = |t: [u64; 12], want: f32| { let ms = frame_gpu_ms(&t, 1, 1.0).unwrap(); assert!((ms - want).abs() < 1e-4, "{ms} for {want}"); };
         // The trace, the passes before the provider (the second pair), the provider, the passes after it (the fifth).
-        near([2_000_000, 9_000_000, 9_200_000, 10_500_000, 0, 0, 0, 0, 11_300_000, 12_000_000], 10.0);
+        near([2_000_000, 9_000_000, 9_200_000, 10_500_000, 0, 0, 0, 0, 11_300_000, 12_000_000, 0, 0], 10.0);
         // A late post pass: the trace, then from the second pair's begin to the fifth's end.
-        near([2_000_000, 9_000_000, 29_200_000, 30_500_000, 0, 0, 0, 0, 31_300_000, 32_000_000], 7.0 + 2.8);
+        near([2_000_000, 9_000_000, 29_200_000, 30_500_000, 0, 0, 0, 0, 31_300_000, 32_000_000, 0, 0], 7.0 + 2.8);
         // Without a provider the fifth pair is zeros: the post pass ends the frame.
-        near([2_000_000, 9_000_000, 9_200_000, 10_500_000, 0, 0, 0, 0, 0, 0], 8.5);
+        near([2_000_000, 9_000_000, 9_200_000, 10_500_000, 0, 0, 0, 0, 0, 0, 0, 0], 8.5);
+        // With frame generation after post (the sixth pair): total span includes FG, and fg_gpu_ms isolates it.
+        let with_fg = [2_000_000, 9_000_000, 9_200_000, 10_500_000, 0, 0, 0, 0, 11_300_000, 12_000_000, 12_450_000, 12_500_000];
+        near(with_fg, 10.5);
+        assert!((fg_gpu_ms(&with_fg, 1.0) - 0.5).abs() < 1e-4);
     }
 }
 

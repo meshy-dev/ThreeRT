@@ -123,7 +123,7 @@
         <tbody>
           <tr><td><code>quality</code></td><td>How many rays: the resolution every later stage works from</td><td>Dynamic resolution (<code>auto</code>), or a fixed share</td><td>A budget, not a technique</td></tr>
           <tr><td><code>reconstruction</code></td><td>Noise, then missing pixels</td><td>A denoiser and a temporal upscaler</td><td>MetalFX, DLSS (Super Resolution, Ray Reconstruction), FSR</td></tr>
-          <tr><td><code>frameGeneration</code></td><td>Frames shown per frame rendered</td><td>None</td><td>None integrated yet (<a href="#next">below</a>)</td></tr>
+          <tr><td><code>frameGeneration</code></td><td>Frames shown per frame rendered</td><td>None</td><td>MetalFX frame interpolation (<code>2x</code>, macOS 26+ / iOS 26+)</td></tr>
           <tr><td><code>latency</code></td><td>Input to photon</td><td>One frame queued instead of two</td><td>Not yet: Reflex, Anti-Lag, XeLL</td></tr>
         </tbody>
       </table></div>
@@ -276,7 +276,7 @@ live.register_upscaler("custom:my-scaler", MyScaler::new())?;   // or register_j
       <span class="num">09</span>
       <h2>Not yet</h2>
       <ul>
-        <li><b>Frame generation</b> is a setting with no method behind it: asking for <code>2x</code> reports <code>unavailable</code>. Generating frames needs the engine to own presentation and to draw the HUD apart from the picture.</li>
+        <li><b>Frame generation</b> runs MetalFX frame interpolation (<code>2x</code>) on macOS 26+ and iOS 26+ (Apple silicon), and reports <code>unavailable</code> or <code>unsupported</code> elsewhere; DLSS FG, FSR FG and XeSS FG are not yet connected.</li>
         <li><b>Latency</b> is the engine’s own queue depth; no vendor’s low-latency mode is connected.</li>
         <li><b>More vendors</b>: XeSS, FSR 2 and later, Arm’s and Qualcomm’s upscalers, DirectSR. Each is an adapter on one of the two contracts.</li>
       </ul>
