@@ -454,7 +454,11 @@ fn texture_destroy(c: Ctx, a: &[Value]) -> NativeResult {
         if let Ok(t) = st.slab.texture(id) {
             // canvas textures belong to the canvas (the host's target must stay usable)
             if !t.canvas {
+                crate::reclaim::texture(&t.tex);
                 t.tex.destroy();
+                if let Some(g) = gpu::get() {
+                    crate::reclaim::arm(&g.queue);
+                }
             }
         }
     });
@@ -979,12 +983,24 @@ fn take_errors(c: Ctx, _a: &[Value]) -> NativeResult {
 fn release(c: Ctx, a: &[Value]) -> NativeResult {
     let list = ids(c, arg(a, 0), u(c, a, 1) as usize);
     with(|st| {
+        let mut textures = false;
         for id in list {
             // canvas textures are owned by their canvas
-            if matches!(st.slab.get(id), Some(Res::Texture(t)) if t.canvas) {
-                continue;
+            match st.slab.get(id) {
+                Some(Res::Texture(t)) if t.canvas => continue,
+                Some(Res::Texture(t)) => {
+                    crate::reclaim::texture(&t.tex);
+                    textures = true;
+                }
+                _ => {}
             }
             st.slab.remove(id);
+        }
+        // their memory goes back once the work the page submitted so far is done: put that work
+        // on the queue first (a batched frame may still hold it)
+        if let Some(g) = gpu::get().filter(|_| textures) {
+            flush_writes_now(st, g);
+            crate::reclaim::arm(&g.queue);
         }
     });
     Ok(args::undef(c))

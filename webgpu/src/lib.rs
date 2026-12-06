@@ -65,6 +65,7 @@ pub mod fmt;
 pub mod gpu;
 pub mod image;
 mod js;
+mod reclaim;
 pub mod res;
 
 pub use gpu::{Gpu, GpuOptions};
@@ -111,11 +112,14 @@ pub(crate) struct Writes {
     pub staging: Vec<u8>,
     /// (buffer id, destination offset, staging offset, size)
     pub ops: Vec<(u32, u64, u32, u32)>,
-    /// staging buffers for the batches encoded since the last submit: each batch takes its own,
-    /// since every `queue.write_buffer` lands before that submit's commands
-    pub pool: Vec<wgpu::Buffer>,
-    pub used: usize,
+    /// mapped staging memory the batches are copied from, reused once the GPU is done with it
+    /// (created on first use)
+    pub belt: Option<wgpu::util::StagingBelt>,
 }
+
+/// The belt's chunk size. A batch of writes larger than this gets a staging buffer of its own,
+/// dropped once used, so the belt never holds more than what a few frames of small writes need.
+const BELT_CHUNK: u64 = 64 * 1024;
 
 /// CPU time spent in the binding (for measurements; see [`stats`]).
 #[derive(Default, Clone, Copy, Debug)]
@@ -180,7 +184,11 @@ fn reset() {
         st.window_canvas = 0;
         st.writes.ops.clear();
         st.writes.staging.clear();
-        st.writes.used = 0;
+        if let Some(belt) = st.writes.belt.as_mut() {
+            // chunks written for encoders that are dropped here go back to the free list
+            belt.finish();
+            belt.recall();
+        }
         st.frame = None;
         st.finished.clear();
         let slab = std::mem::take(&mut st.slab);
@@ -194,38 +202,36 @@ fn reset() {
     }
 }
 
-/// Submit queued `writeBuffer`s: returns a command buffer to submit ahead of the page's (or
-/// `None` when there was nothing or the writes went straight to the queue).
-/// Encode the queued `writeBuffer`s into `enc` as copies from a staging buffer of this submit's
-/// pool, so they land between the commands submitted before and after them.
+/// Encode the queued `writeBuffer`s into `enc` as copies from mapped staging memory, so they
+/// land between the commands submitted before and after them. The staging memory is reused (no
+/// buffer is created per frame, and no extra command buffer as `queue.write_buffer` would add).
 pub(crate) fn encode_writes(st: &mut State, g: &Gpu, enc: &mut wgpu::CommandEncoder) {
     let w = &mut st.writes;
     if w.ops.is_empty() {
         return;
     }
     let t0 = std::time::Instant::now();
-    let need = w.staging.len() as u64;
-    if w.pool.len() <= w.used {
-        w.pool.push(staging_buffer(g, need));
-    } else if w.pool[w.used].size() < need {
-        w.pool[w.used] = staging_buffer(g, need);
-    }
-    let staging = &w.pool[w.used];
-    w.used += 1;
-    g.queue.write_buffer(staging, 0, &w.staging);
+    let need = w.staging.len() as u64; // a multiple of 4, as every write's size and offset
+    let (staging, base) = if need <= BELT_CHUNK {
+        let belt = w.belt.get_or_insert_with(|| wgpu::util::StagingBelt::new(BELT_CHUNK));
+        let size = wgpu::BufferSize::new(need).expect("writes are not empty");
+        let slice = belt.allocate(size, wgpu::BufferSize::new(wgpu::COPY_BUFFER_ALIGNMENT).unwrap(), &g.device);
+        slice.get_mapped_range_mut().copy_from_slice(&w.staging);
+        (slice.buffer().clone(), slice.offset())
+    } else {
+        let buf = g.device.create_buffer(&wgpu::BufferDescriptor { label: Some("writeBuffer staging"), size: need, usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: true });
+        buf.slice(..).get_mapped_range_mut().copy_from_slice(&w.staging);
+        buf.unmap();
+        (buf, 0)
+    };
     for &(id, dst, src, size) in &w.ops {
         if let Ok(b) = st.slab.buffer(id) {
-            enc.copy_buffer_to_buffer(staging, src as u64, &b.buf, dst, size as u64);
+            enc.copy_buffer_to_buffer(&staging, base + src as u64, &b.buf, dst, size as u64);
         }
     }
     w.ops.clear();
     w.staging.clear();
     st.stats.write_ns += t0.elapsed().as_nanos() as u64;
-}
-
-fn staging_buffer(g: &Gpu, need: u64) -> wgpu::Buffer {
-    let size = need.next_power_of_two().max(64 * 1024);
-    g.device.create_buffer(&wgpu::BufferDescriptor { label: Some("writeBuffer staging"), size, usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
 }
 
 /// The frame's encoder, created on first use.
@@ -246,7 +252,6 @@ pub(crate) fn flush_writes_now(st: &mut State, g: &Gpu) {
         }
         st.writes.ops.clear();
         st.writes.staging.clear();
-        st.writes.used = 0;
         return;
     }
     if !st.writes.ops.is_empty() {
@@ -259,11 +264,17 @@ pub(crate) fn flush_writes_now(st: &mut State, g: &Gpu) {
     }
     if !st.finished.is_empty() {
         let t0 = std::time::Instant::now();
+        // the belt's chunks are unmapped for the GPU, and mapped again once it is done with them
+        if let Some(b) = st.writes.belt.as_mut() {
+            b.finish();
+        }
         g.queue.submit(std::mem::take(&mut st.finished));
+        if let Some(b) = st.writes.belt.as_mut() {
+            b.recall();
+        }
         st.stats.submits += 1;
         st.stats.submit_ns += t0.elapsed().as_nanos() as u64;
     }
-    st.writes.used = 0;
 }
 
 /// How submits reach the queue: `batch` (default) replays each submit into its own encoder
@@ -366,6 +377,7 @@ pub fn poll() {
     if let Some(g) = gpu::get() {
         let _ = g.device.poll(wgpu::PollType::Poll);
     }
+    reclaim::poll();
 }
 
 /// Block until the GPU finished all submitted work (headless pacing, measurements).
@@ -373,6 +385,7 @@ pub fn wait_idle() {
     if let Some(g) = gpu::get() {
         let _ = g.device.poll(wgpu::PollType::Wait);
     }
+    reclaim::poll();
 }
 
 /// Counters since the page started (or since the last [`take_stats`]).

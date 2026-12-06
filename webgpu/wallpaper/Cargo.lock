@@ -1523,6 +1523,7 @@ dependencies = [
 name = "threert-webgpu"
 version = "0.1.0"
 dependencies = [
+ "metal",
  "pollster",
  "serde_json",
  "threert-canvas2d",

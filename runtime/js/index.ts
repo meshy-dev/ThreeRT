@@ -132,6 +132,7 @@ export function installRuntime() {
     boot() {},
     timers(now: number) { timers.runTimers(now); },
     frame(now: number) { timers.runFrame(now); },
+    pendingFrames() { return timers.pendingFrames(); },
     windowEvent(name: string, ...data: number[]) {
       win.windowEvent(windowTarget, documentTarget, name, data);
     },

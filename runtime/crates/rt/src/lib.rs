@@ -170,3 +170,54 @@ pub fn take_requests() -> Vec<AppRequest> {
 pub fn report(what: &str, err: &str) {
     eprintln!("[js] {what}: {err}");
 }
+
+// ------------------------------------------------------------------------------- host helpers
+
+/// Does the page have animation-frame callbacks waiting (`__rt.pendingFrames()`)? A host can skip
+/// a frame — and acquiring a drawable for it — when nothing would draw: a wake-up for a redraw
+/// request, an occlusion change, or a frame the page asked for and then cancelled. True when the
+/// page has no such entry point (an older runtime), so hosts stay correct either way.
+pub fn frame_pending(c: Ctx) -> bool {
+    let rt = c.global().get(c, "__rt");
+    if !rt.is_object(c) {
+        return true;
+    }
+    let f = rt.get(c, "pendingFrames");
+    if !f.is_function(c) {
+        return true;
+    }
+    c.call(f, Some(rt), &[]).map(|v| v.to_num(c) > 0.0).unwrap_or(true)
+}
+
+/// Have the page's garbage collected. JavaScriptCore collects as a page allocates; a page that has
+/// gone still (a desktop pet at rest, a paused scene) allocates nothing and so keeps whatever its
+/// loading left behind — file buffers, decoded data. Hosts call this once things settle (a few
+/// seconds after the first frame). It is `JSGarbageCollect`: it tells the collector an object
+/// graph was abandoned, so a full collection follows soon rather than within the call.
+pub fn collect_garbage(c: Ctx) {
+    c.gc();
+}
+
+/// macOS: run without malloc's large-block cache. Freed large blocks (a decoded 2048² image and
+/// its upload copy are 16 MB each) stay in that cache, dirty, and count in the footprint: ~200 MB
+/// for a desktop pet after loading its textures. The cache can only be turned off before malloc
+/// starts, by environment (`MallocLargeCache=0`), so this restarts the process once with it set
+/// — call it first thing in `main`. App bundles can set it in Info.plist's `LSEnvironment`
+/// instead, which makes the restart unnecessary. The variable is then removed from this process's
+/// environment so child processes start with the defaults. No-op elsewhere.
+pub fn without_malloc_large_cache() {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::process::CommandExt;
+        const VAR: &str = "MallocLargeCache";
+        if std::env::var_os(VAR).is_some() {
+            // SAFETY: called first thing in main, before any other thread exists
+            unsafe { std::env::remove_var(VAR) };
+            return;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let err = std::process::Command::new(exe).args(std::env::args_os().skip(1)).env(VAR, "0").exec();
+            eprintln!("[threert-rt] restart without the malloc large cache failed: {err}");
+        }
+    }
+}

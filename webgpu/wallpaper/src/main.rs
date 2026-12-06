@@ -465,6 +465,11 @@ fn main() {
 
         if WANT_FRAME.with(|w| w.get()) && now >= next_frame {
             WANT_FRAME.with(|w| w.set(false));
+            // Nothing would draw (the page asked for a frame and cancelled it): don't acquire a
+            // swapchain image for it — one acquired and left undrawn costs the idle clear below.
+            if !rt::frame_pending(c) && o.shot.is_none() && SHOT.with(|s| s.borrow().is_none()) {
+                continue;
+            }
             next_frame = (next_frame + frame_ms).max(now);
 
             if let Some(off) = &offscreen {

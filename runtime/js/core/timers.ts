@@ -53,6 +53,10 @@ export function requestAnimationFrame(cb: FrameRequestCallback) {
   return id;
 }
 export function cancelAnimationFrame(id: number) { frameCallbacks.delete(id); }
+/** Callbacks waiting for the next frame. 0: a frame now would draw nothing (the page asked and
+ *  cancelled, or the host wakes for its own reasons), so a host may skip it, drawable and all.
+ *  (A runtime module that wants frames without a callback must count itself in here.) */
+export function pendingFrames() { return frameCallbacks.size; }
 
 const frameHooks: ((now: number) => void)[] = [];
 /** Runtime modules that need a turn every frame after the page's callbacks (DOM commit …). */

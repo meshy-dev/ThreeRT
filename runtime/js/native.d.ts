@@ -137,6 +137,8 @@ interface RuntimeEntry {
   boot(): void;
   timers(now: number): void;
   frame(now: number): void;
+  /** animation-frame callbacks waiting; 0 → a frame would draw nothing (hosts may skip it) */
+  pendingFrames(): number;
   windowEvent(name: string, ...data: number[]): void;
   unload(): void;
   /** UI engine → DOM events (see runtime/dom/events) */
