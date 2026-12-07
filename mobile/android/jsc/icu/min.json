@@ -1,0 +1,78 @@
+{
+  "localeFilter": {
+    "filterType": "locale",
+    "includeChildren": false,
+    "includelist": [
+      "en",
+      "en_US",
+      "en_US_POSIX",
+      "zh",
+      "zh_Hans",
+      "zh_Hans_CN",
+      "zh_CN"
+    ]
+  },
+  "featureFilters": {
+    "brkitr_dictionaries": "exclude",
+    "brkitr_lstm": "exclude",
+    "brkitr_adaboost": "exclude",
+    "brkitr_rules": {
+      "filterType": "file-stem",
+      "includelist": [
+        "char",
+        "word",
+        "sent"
+      ]
+    },
+    "cnvalias": "exclude",
+    "conversion_mappings": "exclude",
+    "confusables": "exclude",
+    "stringprep": "exclude",
+    "translit": "exclude",
+    "unames": "exclude",
+    "normalization": {
+      "filterType": "file-stem",
+      "includelist": [
+        "nfc",
+        "nfkc"
+      ]
+    },
+    "misc": {
+      "filterType": "file-stem",
+      "excludelist": [
+        "windowsZones",
+        "genderList",
+        "grammaticalFeatures",
+        "icustd"
+      ]
+    }
+  },
+  "collationUCAData": "implicithan",
+  "usePoolBundle": false,
+  "resourceFilters": [
+    {
+      "categories": [
+        "coll_tree"
+      ],
+      "rules": [
+        "-/UCARules"
+      ]
+    },
+    {
+      "categories": [
+        "coll_tree"
+      ],
+      "files": {
+        "filterType": "file-stem",
+        "includelist": [
+          "zh"
+        ]
+      },
+      "rules": [
+        "-/collations",
+        "+/collations/default",
+        "+/collations/pinyin"
+      ]
+    }
+  ]
+}

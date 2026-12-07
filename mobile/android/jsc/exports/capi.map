@@ -1,0 +1,8 @@
+/* The whole JavaScriptCore C API (JavaScript.h): every extern "C" JS* function and kJSClassDefinitionEmpty. */
+{
+  global:
+    JS*;
+    kJSClassDefinitionEmpty;
+  local:
+    *;
+};

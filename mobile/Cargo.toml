@@ -1,0 +1,35 @@
+# ThreeRT for iOS and Android: the native shell core (host/), linked by the iOS app (ios/) as a
+# static library and by the Android app (android/) as libthreert.so.
+[workspace]
+resolver = "2"
+members = ["host"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+jsc = { package = "threert-jsc", path = "../runtime/crates/jsc" }
+rt = { package = "threert-rt", path = "../runtime/crates/rt" }
+canvas2d = { package = "threert-canvas2d", path = "../runtime/crates/canvas2d" }
+net = { package = "threert-net", path = "../runtime/crates/net" }
+webgpu = { package = "threert-webgpu", path = "../webgpu" }
+pocket-host = { package = "threert-pocket-host", path = "../runtime/crates/pocket-host" }
+wgpu = { version = "25", default-features = false, features = ["wgsl", "metal", "vulkan"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+# Size first: the shell is downloaded with every app. `cargo bloat`-style checks live in
+# tools/size.ts; opt-level "s" measured against 3 there.
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false

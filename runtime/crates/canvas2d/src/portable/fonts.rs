@@ -30,8 +30,34 @@ pub fn register() {
     *loaded = Some(dir);
 }
 
+/// The system's faces. Android: fontdb does not know where they are, and scanning all of
+/// /system/fonts (hundreds of files, CJK collections of 20 MB) costs startup time, so the faces a
+/// page draws with are named: Roboto, Noto Sans CJK, Noto Color Emoji and a monospace. (Android 12+
+/// ships Roboto as a variable font that cosmic-text draws at its default weight: no bold yet; a
+/// serif bold face, if loaded, would be picked for bold text instead.)
+fn system_fonts() -> FontSystem {
+    #[cfg(target_os = "android")]
+    {
+        let mut db = cosmic_text::fontdb::Database::new();
+        for f in [
+            "Roboto-Regular.ttf", "RobotoStatic-Regular.ttf", "RobotoStatic-Medium.ttf", "RobotoStatic-Bold.ttf",
+            "NotoSansCJK-Regular.ttc", "NotoColorEmoji.ttf", "NotoColorEmojiFlags.ttf", "DroidSansMono.ttf",
+        ] {
+            let p = std::path::Path::new("/system/fonts").join(f);
+            if p.exists() {
+                let _ = db.load_font_file(p);
+            }
+        }
+        db.set_sans_serif_family("Roboto");
+        db.set_monospace_family("Droid Sans Mono");
+        FontSystem::new_with_locale_and_db("en-US".into(), db)
+    }
+    #[cfg(not(target_os = "android"))]
+    FontSystem::new()
+}
+
 pub(crate) fn with_font_system<R>(f: impl FnOnce(&mut FontSystem) -> R) -> R {
-    let lock = FONT_SYSTEM.get_or_init(|| Mutex::new(FontSystem::new()));
+    let lock = FONT_SYSTEM.get_or_init(|| Mutex::new(system_fonts()));
     let mut fs = lock.lock().unwrap_or_else(|e| e.into_inner());
     f(&mut fs)
 }

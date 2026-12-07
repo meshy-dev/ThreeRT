@@ -82,12 +82,22 @@ export const sessionStorage = new Storage(null);
 
 // ---------------------------------------------------------------- navigator / screen
 const lang = (() => { try { return sys.locale() || "en-US"; } catch { return "en-US"; } })();
+const touch = !!__boot.touch;
+const osv = String(__boot.osVersion ?? "");
+// No "Safari" token on mobile: libraries that sniff Safari (three's GLTFLoader) would take the
+// slower <img> path; this runtime has createImageBitmap.
+const UA: Record<string, [string, string]> = {
+  ios: [`Mozilla/5.0 (iPhone; CPU iPhone OS ${(osv || "18_0").replace(/\./g, "_")} like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) ThreeRT/0.1 Mobile/15E148`, "iPhone"],
+  android: [`Mozilla/5.0 (Linux; Android ${osv || "14"}; K) AppleWebKit/537.36 (KHTML, like Gecko) ThreeRT/0.1 Mobile`, "Linux armv8l"],
+  linux: ["Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) ThreeRT/0.1", "Linux x86_64"],
+};
+const [userAgent, platform] = UA[__boot.platform ?? ""] ?? ["Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) ThreeRT/0.1 Safari/605.1.15", "MacIntel"];
 export const navigator = {
-  userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) ThreeRT/0.1 Safari/605.1.15",
+  userAgent,
   appName: "Netscape", appVersion: "5.0", vendor: "ThreeRT", product: "Gecko",
-  platform: "MacIntel",
+  platform,
   language: lang, languages: [lang, "en-US"],
-  hardwareConcurrency: 8, deviceMemory: 8, maxTouchPoints: 0,
+  hardwareConcurrency: 8, deviceMemory: 8, maxTouchPoints: touch ? 5 : 0,
   onLine: true, cookieEnabled: false, webdriver: false,
   clipboard: {
     writeText: (t: string) => { (__native.net as any)?.clipboardWrite?.(String(t)); return Promise.resolve(); },
@@ -97,12 +107,34 @@ export const navigator = {
   vibrate: () => false,
   mediaDevices: undefined,
   gpu: undefined,
+  get virtualKeyboard() { return virtualKeyboard; },
 };
 export const screen = {
   get width() { return viewport.width; }, get height() { return viewport.height; },
   get availWidth() { return viewport.width; }, get availHeight() { return viewport.height; },
-  colorDepth: 24, pixelDepth: 24, orientation: { type: "landscape-primary", angle: 0, addEventListener() {}, removeEventListener() {} },
+  colorDepth: 24, pixelDepth: 24,
+  orientation: {
+    get type() { return viewport.width >= viewport.height ? "landscape-primary" : "portrait-primary"; },
+    get angle() { return 0; },
+    addEventListener() {}, removeEventListener() {}, lock: () => Promise.resolve(), unlock() {},
+  },
 };
+/** the device's safe area in CSS px (`ThreeRT.safeArea`; a web page reads `env(safe-area-inset-*)`) */
+export const safeArea = { top: 0, right: 0, bottom: 0, left: 0, ...(__boot.safeArea ?? {}) };
+
+/** The system keyboard over the page, as Chromium's VirtualKeyboard API shows it
+ * (`navigator.virtualKeyboard.boundingRect`, `geometrychange`); `ThreeRT.keyboard.height` too. */
+class VirtualKeyboard extends EventTarget {
+  overlaysContent = true;
+  /** @internal */ _height = 0;
+  get boundingRect() {
+    const h = this._height, w = viewport.width, top = viewport.height - h;
+    return { x: 0, y: h ? top : 0, left: 0, top: h ? top : 0, width: h ? w : 0, height: h, right: h ? w : 0, bottom: h ? viewport.height : 0, toJSON() { return { x: 0, y: top, width: w, height: h }; } };
+  }
+  show() { (__native.sys as any).keyboard?.("text"); }
+  hide() { (__native.sys as any).keyboard?.("hide"); }
+}
+export const virtualKeyboard = new VirtualKeyboard();
 
 // ---------------------------------------------------------------- media queries
 function evalMedia(q: string): boolean {
@@ -125,9 +157,10 @@ function evalMedia(q: string): boolean {
         case "min-height": return viewport.height >= px;
         case "prefers-reduced-motion": return v === "no-preference";
         case "prefers-color-scheme": return v === "light";
-        case "hover": return v === "hover";
-        case "pointer": return v === "fine";
-        case "any-pointer": return v === "fine";
+        case "hover": return v === (touch ? "none" : "hover");
+        case "any-hover": return v === (touch ? "none" : "hover");
+        case "pointer": return v === (touch ? "coarse" : "fine");
+        case "any-pointer": return v === (touch ? "coarse" : "fine");
         case "orientation": return v === (viewport.width >= viewport.height ? "landscape" : "portrait");
         case "min-resolution": return viewport.dpr * 96 >= parseFloat(v) * (v.endsWith("dppx") ? 96 : 1);
         case "-webkit-min-device-pixel-ratio": return viewport.dpr >= px;
@@ -157,7 +190,14 @@ export function windowEvent(win: EventTarget & any, doc: any, name: string, data
   switch (name) {
     case "resize":
       viewport.width = data[0]; viewport.height = data[1]; viewport.dpr = data[2];
+      if (data.length >= 7) { safeArea.top = data[3]; safeArea.right = data[4]; safeArea.bottom = data[5]; safeArea.left = data[6]; }
       win.dispatchEvent(new Event("resize"));
+      break;
+    case "keyboard":
+      if (virtualKeyboard._height !== data[0]) {
+        virtualKeyboard._height = data[0];
+        virtualKeyboard.dispatchEvent(new Event("geometrychange"));
+      }
       break;
     case "focus": case "blur":
       win.dispatchEvent(new Event(name));

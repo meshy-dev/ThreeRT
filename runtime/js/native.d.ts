@@ -130,7 +130,19 @@ interface NativeHost {
 declare var __native: NativeHost;
 
 /** Boot parameters from the host. */
-declare var __boot: { url: string; width: number; height: number; dpr: number; lang: string; title: string };
+declare var __boot: {
+  url: string; width: number; height: number; dpr: number; lang: string; title: string;
+  /** "ios" | "android" | "macos" | "linux" … (navigator.platform / userAgent); default macOS */
+  platform?: string;
+  /** a touch screen: Touch Events, `(pointer: coarse)`, navigator.maxTouchPoints */
+  touch?: boolean;
+  /** the OS version for the user agent ("18.2", "14") */
+  osVersion?: string;
+  /** the page's origin is served from the app's own files (`sys.readFile`) */
+  local?: boolean;
+  /** the device's safe area in CSS px (notch, home indicator) */
+  safeArea?: { top: number; right: number; bottom: number; left: number };
+};
 
 /** Entry points the host calls (defined by runtime/index.ts). */
 interface RuntimeEntry {

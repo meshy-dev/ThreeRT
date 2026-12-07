@@ -1,0 +1,20 @@
+diff --git a/Source/WTF/wtf/PlatformJSCOnly.cmake b/Source/WTF/wtf/PlatformJSCOnly.cmake
+index 87aeafce..ef8dddd2 100644
+--- a/Source/WTF/wtf/PlatformJSCOnly.cmake
++++ b/Source/WTF/wtf/PlatformJSCOnly.cmake
+@@ -106,6 +106,15 @@ elseif (APPLE)
+     )
+ 
+     set_source_files_properties(darwin/OSLogPrintStream.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
++elseif (ANDROID)
++    # As the WPE port does on Android (PlatformWPE.cmake): MemoryPressureHandler has no hold-off timer there.
++    list(APPEND WTF_SOURCES
++        generic/MemoryFootprintGeneric.cpp
++        generic/MemoryPressureHandlerGeneric.cpp
++
++        linux/CurrentProcessMemoryStatus.cpp
++        linux/HighPriorityThreads.cpp
++    )
+ elseif (CMAKE_SYSTEM_NAME MATCHES "Linux")
+     list(APPEND WTF_SOURCES
+         linux/CurrentProcessMemoryStatus.cpp

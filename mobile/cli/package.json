@@ -1,0 +1,29 @@
+{
+  "name": "@threert/cli",
+  "version": "0.1.0",
+  "description": "Native iOS and Android apps from three.js code: a dev client like Expo Go, and standalone builds, on ThreeRT's native runtime",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "threert": "./bin/threert.js"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "dependencies": {
+    "esbuild": "^0.28.0",
+    "qrcode-generator": "^1.5.2"
+  },
+  "scripts": {
+    "prepack": "node tools/prepack.ts"
+  },
+  "files": [
+    "bin",
+    "dist",
+    "pocket",
+    "templates",
+    "shells",
+    "assets",
+    "README.md"
+  ]
+}

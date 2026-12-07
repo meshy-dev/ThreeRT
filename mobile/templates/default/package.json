@@ -1,0 +1,17 @@
+{
+  "name": "hello-three",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "threert dev",
+    "ios": "threert run ios",
+    "android": "threert run android"
+  },
+  "dependencies": {
+    "three": "0.187.0"
+  },
+  "devDependencies": {
+    "@threert/cli": "0.1.0",
+    "@types/three": "0.187.0"
+  }
+}

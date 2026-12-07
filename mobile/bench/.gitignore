@@ -1,0 +1,5 @@
+out/
+node_modules/
+/out
+/node_modules
+scenes/helmet/assets/DamagedHelmet.glb

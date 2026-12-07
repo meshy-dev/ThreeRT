@@ -88,7 +88,35 @@ pub fn init(opts: &GpuOptions) -> Result<&'static Gpu, String> {
 }
 
 pub fn get() -> Option<&'static Gpu> {
+    if let Some(g) = GPU.get() {
+        return Some(g);
+    }
+    // a device being made on another thread (init_in_background): wait for it
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    while *pending {
+        pending = READY.wait(pending).unwrap_or_else(|e| e.into_inner());
+    }
     GPU.get()
+}
+
+static PENDING: Mutex<bool> = Mutex::new(false);
+static READY: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Start making the device on a worker thread, so a host can evaluate its page meanwhile (a
+/// phone's cold start: Metal / Vulkan device creation overlaps with parsing three.js). Every
+/// [`get`] (any call that needs the device), from any thread, waits for it.
+pub fn init_in_background(opts: GpuOptions) {
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    let spawned = std::thread::Builder::new().name("threert-gpu-init".into()).spawn(move || {
+        if let Err(e) = init(&opts) {
+            eprintln!("[webgpu] {e}");
+        }
+        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        READY.notify_all();
+    });
+    if spawned.is_err() {
+        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    }
 }
 
 /// Set when the device is lost (reported to pages through `GPUDevice.lost`).

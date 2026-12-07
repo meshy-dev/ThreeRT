@@ -1,0 +1,29 @@
+diff --git a/Source/WTF/wtf/unix/LanguageUnix.cpp b/Source/WTF/wtf/unix/LanguageUnix.cpp
+index 7b92b298..b4db6ffa 100644
+--- a/Source/WTF/wtf/unix/LanguageUnix.cpp
++++ b/Source/WTF/wtf/unix/LanguageUnix.cpp
+@@ -22,6 +22,7 @@
+ #include <wtf/Language.h>
+ 
+ #include <locale.h>
++#include <stdlib.h>
+ #include <wtf/Vector.h>
+ #include <wtf/text/WTFString.h>
+ 
+@@ -32,7 +33,16 @@ namespace WTF {
+ // always the same value.
+ static String platformLanguage()
+ {
++#if OS(ANDROID)
++    // Bionic's setlocale() knows only C and C.UTF-8 and apps have no locale environment, so the embedder passes
++    // the user's language in LANG ("zh-CN", "zh_CN.UTF-8", ...) before the first JSGlobalContextCreate().
++    const char* lang = getenv("LANG");
++    auto localeDefault = String::fromLatin1(lang ? lang : "");
++    if (localeDefault.startsWith("C."_s))
++        return "en-US"_s;
++#else
+     auto localeDefault = String::fromLatin1(setlocale(LC_CTYPE, nullptr));
++#endif
+     if (localeDefault.isEmpty() || equalIgnoringASCIICase(localeDefault, "C"_s) || equalIgnoringASCIICase(localeDefault, "POSIX"_s))
+         return "en-US"_s;
+ 

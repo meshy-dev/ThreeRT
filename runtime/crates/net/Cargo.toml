@@ -10,15 +10,22 @@ jsc.workspace = true
 rt.workspace = true
 libc = "0.2"
 httparse = "1.10"
-# System TLS (Security.framework on macOS, OpenSSL on Linux) instead of bundling rustls + ring.
-native-tls = "0.2"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+
+# System TLS (Security.framework on Apple platforms, OpenSSL on Linux) instead of bundling rustls +
+# ring. Android has no system TLS a native library can link (see src/conn.rs `android_tls`).
+[target.'cfg(not(target_os = "android"))'.dependencies]
+native-tls = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard"] }
 
-[target.'cfg(not(target_os = "macos"))'.dependencies]
+[target.'cfg(not(any(target_vendor = "apple", target_os = "android")))'.dependencies]
 flate2 = "1"
 brotli = { version = "7", default-features = false, features = ["std"] }
+
+# Android: the system's zlib (libz.so) for gzip, no brotli
+[target.'cfg(target_os = "android")'.dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib"] }

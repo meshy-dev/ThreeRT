@@ -25,6 +25,7 @@ use pocket_runtime::generated_ops::BINDING_GENERATION;
 use pocket_runtime::{Cow, Profile, Runtime, RuntimeConfig};
 use pocket_wgpu_render::WgpuRenderer;
 
+pub use pocket_drivers::{Pointer, TextEvent};
 pub use pocket_guest_jsc::jsc;
 pub use text::{SlotFont, SlotFonts};
 
@@ -330,6 +331,14 @@ impl UiHost {
         self.shown = None;
         self.pending.set(None);
         Ok(())
+    }
+
+    /// Is a painted node of the interface at this logical point? A host gives a touch that starts
+    /// there to the interface alone (a HUD button over the game), and others to the page too.
+    pub fn hit(&self, x: f32, y: f32) -> bool {
+        let ops = self.runtime.op_context();
+        let Ok(mut core) = ops.core_mut() else { return false };
+        core.ui.hit_test(x, y) != 0
     }
 
     /// The CSS cursor the interface's hovered node asks for (`cursor-*` classes).

@@ -176,7 +176,7 @@ fn info(c: Ctx, _a: &[Value]) -> NativeResult {
 
 /// The host target's format when it is a valid canvas format, else bgra8unorm.
 fn preferred_format(c: Ctx, _a: &[Value]) -> NativeResult {
-    let f = WINDOW.with(|w| w.borrow().target.as_ref().map(|t| t.texture.format()));
+    let f = WINDOW.with(|w| w.borrow().target.as_ref().map(|t| t.texture.format())).or_else(crate::preferred_format);
     let name = match f {
         Some(wgpu::TextureFormat::Rgba8Unorm) => "rgba8unorm",
         Some(wgpu::TextureFormat::Rgba16Float) => "rgba16float",
@@ -489,6 +489,16 @@ fn create_sampler(c: Ctx, a: &[Value]) -> NativeResult {
 // ------------------------------------------------------------------------------------- shaders
 
 fn create_shader_module(c: Ctx, a: &[Value]) -> NativeResult {
+    let t0 = Instant::now();
+    let r = create_shader_module_inner(c, a);
+    with(|st| {
+        st.stats.shaders += 1;
+        st.stats.shader_ns += t0.elapsed().as_nanos() as u64;
+    });
+    r
+}
+
+fn create_shader_module_inner(c: Ctx, a: &[Value]) -> NativeResult {
     let g = gpu()?;
     let code = string(c, a, 0);
     let label = if is_missing(c, a, 1) { None } else { Some(string(c, a, 1)) };
@@ -646,8 +656,11 @@ fn render_pipeline(c: Ctx, a: &[Value]) -> Result<Result<u32, String>, String> {
     let g = gpu()?;
     let spec = desc::render_pipeline(&json(c, a, 0)?)?;
     Ok(with(|st| -> Result<u32, String> {
-        let p = spec.create(&g.device, &st.slab)?;
-        Ok(st.slab.insert(Res::RenderPipeline(p)))
+        let t0 = Instant::now();
+        let p = spec.create(&g.device, &st.slab);
+        st.stats.pipelines += 1;
+        st.stats.pipeline_ns += t0.elapsed().as_nanos() as u64;
+        Ok(st.slab.insert(Res::RenderPipeline(p?)))
     }))
 }
 
@@ -655,8 +668,11 @@ fn compute_pipeline(c: Ctx, a: &[Value]) -> Result<Result<u32, String>, String> 
     let g = gpu()?;
     let spec = desc::compute_pipeline(&json(c, a, 0)?)?;
     Ok(with(|st| -> Result<u32, String> {
-        let p = spec.create(&g.device, &st.slab)?;
-        Ok(st.slab.insert(Res::ComputePipeline(p)))
+        let t0 = Instant::now();
+        let p = spec.create(&g.device, &st.slab);
+        st.stats.pipelines += 1;
+        st.stats.pipeline_ns += t0.elapsed().as_nanos() as u64;
+        Ok(st.slab.insert(Res::ComputePipeline(p?)))
     }))
 }
 

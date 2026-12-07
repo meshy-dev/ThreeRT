@@ -1,0 +1,32 @@
+[package]
+name = "threert-mobile"
+description = "ThreeRT for iOS and Android: three.js r187's WebGPURenderer on JavaScriptCore + wgpu, the shell core both apps link"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "threert"
+# staticlib for the iOS app, cdylib (libthreert.so) for Android: tools pick one with `cargo rustc --crate-type`
+crate-type = ["rlib"]
+
+[features]
+default = ["ui"]
+# PocketJS for the app's interface (and ThreeRT Go's launcher); off: three.js only, a smaller shell
+ui = ["dep:pocket-host"]
+
+[dependencies]
+pocket-host = { workspace = true, optional = true }
+jsc.workspace = true
+rt.workspace = true
+canvas2d.workspace = true
+net.workspace = true
+webgpu.workspace = true
+wgpu.workspace = true
+serde_json = "1"
+raw-window-handle = "0.6"
+libc = "0.2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni-sys = "0.3"
+ndk-sys = "0.6"

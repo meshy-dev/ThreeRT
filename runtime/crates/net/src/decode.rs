@@ -1,7 +1,8 @@
-//! Content-Encoding decoding (gzip, deflate, br): macOS uses the system Compression framework
-//! (`libcompression`), other platforms use pure-Rust `flate2` and `brotli`.
+//! Content-Encoding decoding (gzip, deflate, br): Apple platforms use the system Compression
+//! framework (`libcompression`); Android the system zlib through `flate2` (and no brotli); other
+//! platforms pure-Rust `flate2` and `brotli`.
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod imp {
     use std::ffi::c_void;
 
@@ -108,7 +109,7 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 mod imp {
     use std::io::Read;
 
@@ -131,6 +132,13 @@ mod imp {
         Ok(out)
     }
 
+    #[cfg(target_os = "android")]
+    pub fn inflate_brotli(_data: &[u8]) -> Result<Vec<u8>, String> {
+        // never asked for (Accept-Encoding has no br on Android): the decoder is 150 KB of code
+        Err("brotli is not supported in this build".into())
+    }
+
+    #[cfg(not(target_os = "android"))]
     pub fn inflate_brotli(data: &[u8]) -> Result<Vec<u8>, String> {
         let mut dec = brotli::Decompressor::new(data, 4096);
         let mut out = Vec::new();

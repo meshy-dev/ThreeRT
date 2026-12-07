@@ -8,6 +8,9 @@ import * as timers from "./core/timers.ts";
 import { console } from "./core/console.ts";
 import * as web from "./core/web.ts";
 import * as win from "./core/window.ts";
+import * as dom from "./core/dom.ts";
+import * as input from "./core/input.ts";
+import { createDevice } from "./core/device.ts";
 import { installCanvas2D } from "./canvas2d.ts";
 import { installNet } from "./net.ts";
 import { installThreeRTCapabilities } from "./core/capabilities.ts";
@@ -107,25 +110,27 @@ export function installRuntime() {
   // optional native subsystems (only mounted when the host installs them on __native)
   if (__native.c2d) installCanvas2D();
   if (__native.net) installNet();
-  installThreeRTCapabilities();
+  const threert = installThreeRTCapabilities() as any;
+  Object.assign(threert, createDevice());
+  // the benchmark's marks (mobile/bench): `[bench] <name> <ms since process start> <json>` in the host's log
+  const mark = (__native.sys as any).mark;
+  if (typeof mark === "function") g.__bench = { mark: (name: string, extra?: object) => mark(String(name), extra ?? {}) };
   installOS(); // ThreeRT.os: app icons, wallpaper, appearance... (empty without __native.os)
 
-  // Minimal document surface for libraries (three.js, UI helpers) without a browser DOM.
-  const documentTarget = new events.EventTarget() as events.EventTarget & { _hidden?: boolean };
-  let focused = true;
-  windowTarget.addEventListener("focus", () => { focused = true; });
-  windowTarget.addEventListener("blur", () => { focused = false; });
-  g.document = Object.assign(documentTarget, {
-    get hidden() { return !!documentTarget._hidden; },
-    get visibilityState() { return documentTarget._hidden ? "hidden" : "visible"; },
-    hasFocus: () => focused,
-    get title() { return __boot.title ?? ""; },
-    set title(_v: string) { /* the shell owns the window title */ },
-    documentElement: { lang: __boot.lang ?? "en-US", style: {} },
-    createElement(tag: string) {
-      if (String(tag).toLowerCase() === "canvas") return new g.OffscreenCanvas(300, 150);
-      throw new DOMException(`no DOM in this runtime: <${tag}>`, "NotSupportedError");
-    },
+  // The document: elements keep their tree, <canvas> is a surface, the first WebGPU canvas is the screen
+  Object.assign(g, dom.globals, input.globals);
+  const document = dom.doc;
+  g.document = document;
+  windowTarget.addEventListener("focus", () => { document._focused = true; });
+  windowTarget.addEventListener("blur", () => { document._focused = false; });
+  // the document's events reach the window (window is not a Node here)
+  document._eventParent = () => windowTarget;
+  const TOUCH = ["touchstart", "touchmove", "touchend", "touchcancel"];
+  if (__boot.touch) events.defineHandlers(g, TOUCH);
+  events.defineHandlers(dom.Node.prototype, [...events.HANDLER_TYPES, ...TOUCH]);
+  g.visualViewport = Object.assign(new events.EventTarget(), {
+    get width() { return win.viewport.width; }, get height() { return win.viewport.height; },
+    offsetLeft: 0, offsetTop: 0, pageLeft: 0, pageTop: 0, scale: 1,
   });
 
   g.__rt = {
@@ -134,8 +139,15 @@ export function installRuntime() {
     frame(now: number) { timers.runFrame(now); },
     pendingFrames() { return timers.pendingFrames(); },
     windowEvent(name: string, ...data: number[]) {
-      win.windowEvent(windowTarget, documentTarget, name, data);
+      win.windowEvent(windowTarget, document, name, data);
+      if (name === "resize") g.visualViewport.dispatchEvent(new events.Event("resize"));
     },
+    // input (core/input.ts): CSS px, the host's pointer ids
+    pointer: input.pointer,
+    wheel: input.wheel,
+    key: input.key,
+    text: input.text,
+    modifiers: input.modifiers,
     unload() {
       try { windowTarget.dispatchEvent(new events.Event("pagehide")); windowTarget.dispatchEvent(new events.Event("unload")); } catch { /* */ }
     },

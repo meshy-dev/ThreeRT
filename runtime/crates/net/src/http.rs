@@ -235,7 +235,7 @@ fn send_request(conn: &mut Conn, url: &Url, method: &str, headers: &[(String, St
     if !has_accept {
         head.extend_from_slice(b"Accept: */*\r\n");
     }
-    head.extend_from_slice(b"Accept-Encoding: gzip, deflate, br\r\n");
+    head.extend_from_slice(if cfg!(target_os = "android") { b"Accept-Encoding: gzip, deflate\r\n" } else { b"Accept-Encoding: gzip, deflate, br\r\n" });
     for (k, v) in headers {
         head.extend_from_slice(&to_bytes(k));
         head.extend_from_slice(b": ");

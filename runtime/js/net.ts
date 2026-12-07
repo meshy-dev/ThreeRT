@@ -644,6 +644,44 @@ function dataUrlResponse(u: URL): Response {
   return r;
 }
 
+// ---------------------------------------------------------------- blob: URLs, the app's own files
+
+const objectURLs = new Map<string, Blob>();
+let objectURLSeq = 0;
+function createObjectURL(b: unknown): string {
+  if (!(b instanceof Blob)) throw new TypeError("Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.");
+  const u = `blob:${location.origin}/${(++objectURLSeq).toString(16).padStart(8, "0")}-${Math.random().toString(16).slice(2, 10)}`;
+  objectURLs.set(u, b);
+  return u;
+}
+function revokeObjectURL(u: string) { objectURLs.delete(String(u)); }
+
+function bytesResponse(bytes: Uint8Array, type: string, href: string): Response {
+  const r = new Response(bytes, { status: 200, headers: type ? { "content-type": type } : {} });
+  Object.assign(r, { _statusText: "OK", _type: "basic", _url: href });
+  r.headers._guard = "immutable";
+  return r;
+}
+
+const MIME: Record<string, string> = {
+  js: "text/javascript", mjs: "text/javascript", json: "application/json", html: "text/html", css: "text/css", txt: "text/plain",
+  png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif", ktx2: "image/ktx2", svg: "image/svg+xml",
+  glb: "model/gltf-binary", gltf: "model/gltf+json", bin: "application/octet-stream", wasm: "application/wasm",
+  mp3: "audio/mpeg", ogg: "audio/ogg", wav: "audio/wav", m4a: "audio/mp4", hdr: "image/vnd.radiance", exr: "image/x-exr",
+};
+
+/**
+ * The app's own files: when the host serves the page's origin from the app bundle (`__boot.local`),
+ * a request under it is a file read on a worker thread (`sys.readFile`), not a request.
+ */
+function localPath(url: URL): string | null {
+  const sys = __native.sys as any;
+  if (!__boot.local || typeof sys.readFile !== "function" || url.origin !== location.origin) return null;
+  const path = decodeURIComponent(url.pathname).replace(/^\/+/, "");
+  if (path.split("/").some((p) => p === "..")) return null;
+  return path || "index.html";
+}
+
 export function fetch(input: any, init?: any): Promise<Response> {
   return new Promise<Response>((resolve, reject) => {
     let req: Request;
@@ -653,6 +691,27 @@ export function fetch(input: any, init?: any): Promise<Response> {
     const url = new URL(req.url);
     if (url.protocol === "data:") {
       try { resolve(dataUrlResponse(url)); } catch (e) { reject(e); }
+      return;
+    }
+    if (url.protocol === "blob:") {
+      const b = objectURLs.get(url.href.split("#")[0]);
+      if (!b || req.method !== "GET") { reject(new TypeError("Failed to fetch")); return; }
+      resolve(bytesResponse(b[BYTES], b.type, url.href));
+      return;
+    }
+    const local = req.method === "GET" || req.method === "HEAD" ? localPath(url) : null;
+    if (local !== null) {
+      (__native.sys as any).readFile(local, (bytes: ArrayBuffer | null) => {
+        if (signal.aborted) { reject(signal.reason); return; }
+        if (!bytes) {
+          const r = new Response(null, { status: 404 });
+          Object.assign(r, { _statusText: "Not Found", _type: "basic", _url: url.href });
+          resolve(r);
+          return;
+        }
+        const ext = local.slice(local.lastIndexOf(".") + 1).toLowerCase();
+        resolve(bytesResponse(new Uint8Array(bytes), MIME[ext] ?? "application/octet-stream", url.href));
+      });
       return;
     }
     if (url.protocol !== "http:" && url.protocol !== "https:") {
@@ -1193,6 +1252,7 @@ export function installNet() {
       default: onSocketEvent(kind, id, a, b, c, d);
     }
   }, navigator.userAgent);
+  if (g.URL) Object.assign(g.URL, { createObjectURL, revokeObjectURL });
   Object.assign(g, {
     fetch, Request, Response, Headers, Blob, File, FormData, WebSocket,
     AudioContext, webkitAudioContext: AudioContext, BaseAudioContext: AudioContext, AudioNode, AudioParam, GainNode, OscillatorNode,
