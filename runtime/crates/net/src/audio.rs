@@ -1,4 +1,4 @@
-#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#![cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 //! The Web Audio subset the page uses: oscillators and gains with AudioParam automation, mixed into
 //! the default output device (AUHAL).
 //!
@@ -775,7 +775,8 @@ fn render_into(frames: usize, mut out: impl FnMut(&[f32])) {
     }
 }
 
-#[cfg(target_os = "macos")]
+/// Core Audio's output unit: the default output on macOS, RemoteIO on iOS (the same API).
+#[cfg(target_vendor = "apple")]
 mod device {
     use std::ffi::c_void;
     use super::*;
@@ -818,6 +819,7 @@ mod device {
         buffers: [Buffer; 1],
     }
     #[repr(C)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     struct PropertyAddress {
         selector: u32,
         scope: u32,
@@ -839,6 +841,7 @@ mod device {
         fn AudioOutputUnitStart(u: *mut c_void) -> i32;
         fn AudioOutputUnitStop(u: *mut c_void) -> i32;
     }
+    #[cfg(target_os = "macos")]
     #[link(name = "CoreAudio", kind = "framework")]
     unsafe extern "C" {
         fn AudioObjectGetPropertyData(obj: u32, addr: *const PropertyAddress, qsize: u32, q: *const c_void, size: *mut u32, data: *mut c_void) -> i32;
@@ -848,6 +851,13 @@ mod device {
     unsafe impl Send for Unit {}
     static UNIT: Mutex<Option<Unit>> = Mutex::new(None);
 
+    /// iOS: RemoteIO converts from any rate; 48 kHz is the hardware's on current iPhones.
+    #[cfg(not(target_os = "macos"))]
+    pub fn default_rate() -> Option<f64> {
+        Some(48_000.0)
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn default_rate() -> Option<f64> {
         unsafe {
             let mut dev: u32 = 0;
@@ -883,7 +893,8 @@ mod device {
 
     pub fn start() -> bool {
         unsafe {
-            let desc = AudioComponentDescription { ty: fourcc(b"auou"), sub: fourcc(b"def "), manufacturer: fourcc(b"appl"), flags: 0, mask: 0 };
+            let sub = if cfg!(target_os = "macos") { fourcc(b"def ") } else { fourcc(b"rioc") };
+            let desc = AudioComponentDescription { ty: fourcc(b"auou"), sub, manufacturer: fourcc(b"appl"), flags: 0, mask: 0 };
             let comp = AudioComponentFindNext(std::ptr::null_mut(), &desc);
             if comp.is_null() {
                 return false;
@@ -928,7 +939,7 @@ mod device {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 mod device {
     pub fn default_rate() -> Option<f64> {
         None

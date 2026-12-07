@@ -1,0 +1,10 @@
+{
+  "featureFilters": {
+    "cnvalias": "exclude",
+    "conversion_mappings": "exclude",
+    "confusables": "exclude",
+    "stringprep": "exclude",
+    "translit": "exclude",
+    "unames": "exclude"
+  }
+}

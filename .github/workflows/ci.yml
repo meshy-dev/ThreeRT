@@ -30,6 +30,7 @@ jobs:
       wasm: ${{ steps.paths.outputs.wasm }}
       web: ${{ steps.paths.outputs.web }}
       webgpu: ${{ steps.paths.outputs.webgpu }}
+      mobile: ${{ steps.paths.outputs.mobile }}
     steps:
       # Each job's inputs, as patterns on the paths a PR changes (the old and the new path of a rename). A change to the
       # workflows, a PR of 3,000 files or more (the most the API lists) and any event other than a PR run every job.
@@ -71,6 +72,8 @@ jobs:
           job web '^(renderer/|presets/|games/|packages/|tools/(web-engine\.ts|bundle-game\.ts|lib/)|package(-lock)?\.json$|rust-toolchain\.toml$)'
           # The native WebGPU renderer (webgpu/), shared runtime (runtime/), build CLI, and size/isolation gate.
           job webgpu '^(runtime/|webgpu/|tools/(build\.ts|check-webgpu-gate\.ts)|package(-lock)?\.json$|rust-toolchain\.toml$)'
+          # ThreeRT for iOS and Android (mobile/): the core on both phone targets, on the runtime and the WebGPU crate.
+          job mobile '^(mobile/|runtime/|webgpu/|rust-toolchain\.toml$)'
 
   ts:
     name: "ts: typecheck, tests"
@@ -267,9 +270,39 @@ jobs:
       - run: node tools/build.ts --renderer webgpu
       - run: node tools/check-webgpu-gate.ts --render
 
+  mobile:
+    name: "mobile: the iOS and Android core, the CLI"
+    needs: changes
+    if: needs.changes.outputs.mobile == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim aarch64-linux-android
+      - uses: ./.github/actions/cargo-cache
+        with:
+          workspaces: |
+            mobile
+      - run: cd mobile && cargo check --release --locked --target aarch64-apple-ios
+      - run: cd mobile && cargo check --release --locked --target aarch64-apple-ios-sim
+      # the lean shell (no PocketJS), for apps without an interface
+      - run: cd mobile && cargo check --release --locked --no-default-features --target aarch64-apple-ios
+      # Android: the JavaScriptCore guest's bindings build against the C API the shell links (mobile/android/jsc).
+      - run: |
+          bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin"
+          cd mobile
+          CC_aarch64_linux_android="$bin/aarch64-linux-android29-clang" AR_aarch64_linux_android="$bin/llvm-ar" \
+            RUSTFLAGS="--cfg pocket_guest_jsc_linux" cargo check --release --locked --target aarch64-linux-android
+      - run: npx tsc -p mobile/cli
+
   # The check to read before merging (`gh pr checks <n>`: `threert`).
   threert:
-    needs: [changes, ts, renderer, voxel, physics, wasm, web, webgpu, webgpu-linux]
+    needs: [changes, ts, renderer, voxel, physics, wasm, web, webgpu, webgpu-linux, mobile]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5

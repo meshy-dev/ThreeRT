@@ -1,0 +1,20 @@
+{
+  "name": "threert-mobile-bench",
+  "private": true,
+  "type": "module",
+  "description": "three.js r187 scenes in offline WebView shells (minimal and Capacitor) and the harness that measures them; ThreeRT native shells plug in through app descriptors.",
+  "scripts": {
+    "build:scenes": "node build.ts scenes",
+    "build": "node build.ts all",
+    "bench": "node run.ts"
+  },
+  "dependencies": {
+    "cannon-es": "0.20.0"
+  },
+  "devDependencies": {
+    "@capacitor/android": "9.1.0",
+    "@capacitor/cli": "9.1.0",
+    "@capacitor/core": "9.1.0",
+    "@capacitor/ios": "9.1.0"
+  }
+}

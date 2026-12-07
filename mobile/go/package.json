@@ -1,0 +1,9 @@
+{
+  "name": "threert-go",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@pocketjs/framework": "0.17.0",
+    "solid-js": "1.9.14"
+  }
+}

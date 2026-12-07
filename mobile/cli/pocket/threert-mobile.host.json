@@ -1,0 +1,26 @@
+{
+  "format": "pocket-host/2",
+  "id": "threert-mobile",
+  "platform": "ios",
+  "form": "window",
+  "cadences": [60],
+  "display": {
+    "logicalViewports": [[402, 874]],
+    "dynamicViewport": { "min": [320, 320], "max": [4096, 4096], "acceptsFixed": true },
+    "presentations": ["native"],
+    "rasterDensity": 3,
+    "animation": "composited"
+  },
+  "panel": { "primary": [1206, 2622] },
+  "capabilities": [
+    "display.viewport.live",
+    "host.clipboard",
+    "input.buttons",
+    "input.cursor",
+    "input.ime",
+    "input.pointer",
+    "input.scroll",
+    "input.text",
+    "text.layout.native"
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "name": "Hello Three",
+  "id": "dev.threert.hello",
+  "version": "1.0.0",
+  "entry": "src/main.ts",
+  "assets": "public",
+  "orientation": "any",
+  "fps": 60
+}

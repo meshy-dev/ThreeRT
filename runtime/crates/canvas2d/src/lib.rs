@@ -3,24 +3,24 @@
 //! - Non-macOS (Linux, Windows): pure-Rust `tiny-skia` + `cosmic-text` + `image`
 use jsc::{Ctx, Value};
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod canvas;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod codec;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod fonts;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod js;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod registry;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod text;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod textblock;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 mod portable;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub use portable::{codec, fonts, textblock};
 
 pub use codec::Decoded;
@@ -37,12 +37,12 @@ pub struct Bitmap<'a> {
 
 /// Define `__native.c2d`.
 pub fn install(c: Ctx, native: Value) {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         rt::on_reset(registry::reset);
         js::install(c, native);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     {
         portable::install(c, native);
     }
@@ -51,7 +51,7 @@ pub fn install(c: Ctx, native: Value) {
 /// 2D canvases and decoded images share one id space. `None` for unknown ids and for
 /// zero-sized or unallocatable canvases.
 pub fn with_bitmap<R>(id: u32, f: impl FnOnce(&Bitmap) -> R) -> Option<R> {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         registry::SURFACES.with(|s| {
             let s = s.borrow();
@@ -62,7 +62,7 @@ pub fn with_bitmap<R>(id: u32, f: impl FnOnce(&Bitmap) -> R) -> Option<R> {
             Some(f(&Bitmap { width: surf.width, height: surf.height, stride: surf.width as usize * 4, data: &surf.data, version: surf.version }))
         })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     {
         portable::with_bitmap(id, f)
     }
@@ -70,11 +70,11 @@ pub fn with_bitmap<R>(id: u32, f: impl FnOnce(&Bitmap) -> R) -> Option<R> {
 
 /// Current version of a bitmap (cheap check before `with_bitmap`).
 pub fn bitmap_version(id: u32) -> Option<u64> {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         registry::SURFACES.with(|s| s.borrow().get(&id).map(|s| s.version))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     {
         portable::bitmap_version(id)
     }
@@ -102,11 +102,11 @@ pub fn decode_image(bytes: &[u8]) -> Result<Decoded, String> {
 
 /// Add decoded pixels to the bitmap registry (main thread); returns the id.
 pub fn insert_image(img: Decoded) -> u32 {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         registry::insert_image(img.width, img.height, img.data)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     {
         portable::insert_image(img.width, img.height, img.data)
     }

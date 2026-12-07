@@ -1,0 +1,8 @@
+{
+  "name": "Lanterns",
+  "id": "dev.threert.lanterns",
+  "version": "1.0.0",
+  "entry": "src/app.tsx",
+  "orientation": "portrait",
+  "fps": 60
+}

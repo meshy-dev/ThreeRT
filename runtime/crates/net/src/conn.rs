@@ -134,6 +134,62 @@ impl Write for Sock {
     }
 }
 
+/// Android: no TLS yet. Its system TLS is Java's (Conscrypt), which a native library cannot link;
+/// the options are JNI to it or bundling rustls. Plain `http:` (a dev server on the LAN) works.
+#[cfg(target_os = "android")]
+mod native_tls {
+    use std::io;
+    use std::marker::PhantomData;
+    pub enum TlsStream<S> {
+        _Never(std::convert::Infallible, PhantomData<S>),
+    }
+    impl<S> TlsStream<S> {
+        pub fn get_ref(&self) -> &S {
+            match self {
+                Self::_Never(n, _) => match *n {},
+            }
+        }
+        pub fn get_mut(&mut self) -> &mut S {
+            match self {
+                Self::_Never(n, _) => match *n {},
+            }
+        }
+    }
+    impl<S> io::Read for TlsStream<S> {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            match self {
+                Self::_Never(n, _) => match *n {},
+            }
+        }
+    }
+    impl<S> io::Write for TlsStream<S> {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            match self {
+                Self::_Never(n, _) => match *n {},
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            match self {
+                Self::_Never(n, _) => match *n {},
+            }
+        }
+    }
+    pub enum HandshakeError<S> {
+        Failure(String),
+        #[allow(dead_code)]
+        WouldBlock(PhantomData<S>),
+    }
+    pub struct TlsConnector;
+    impl TlsConnector {
+        pub fn new() -> Result<TlsConnector, String> {
+            Err("HTTPS is not available in this Android build yet (plain http: works)".into())
+        }
+        pub fn connect<S>(&self, _host: &str, _s: S) -> Result<TlsStream<S>, HandshakeError<S>> {
+            Err(HandshakeError::Failure("HTTPS is not available in this Android build yet".into()))
+        }
+    }
+}
+
 pub enum Stream {
     Plain(Sock),
     Tls(Box<native_tls::TlsStream<Sock>>),

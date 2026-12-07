@@ -78,6 +78,23 @@ pub fn init(opts: &GpuOptions) -> Result<&'static Gpu, String> {
     gpu::init(opts)
 }
 
+/// [`init`] on a worker thread; the first call that needs the device waits for it.
+pub fn init_in_background(opts: GpuOptions) {
+    gpu::init_in_background(opts)
+}
+
+static PREFERRED: Mutex<Option<wgpu::TextureFormat>> = Mutex::new(None);
+
+/// The format `navigator.gpu.getPreferredCanvasFormat()` answers outside a frame: the window
+/// surface's, so the page renders straight into the drawable (Android's Vulkan swapchains are
+/// usually RGBA, Metal's BGRA).
+pub fn set_preferred_format(f: wgpu::TextureFormat) {
+    *PREFERRED.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+}
+pub(crate) fn preferred_format() -> Option<wgpu::TextureFormat> {
+    *PREFERRED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn g() -> &'static Gpu {
     gpu::get().expect("webgpu::init() must be called first")
 }
@@ -124,6 +141,12 @@ const BELT_CHUNK: u64 = 64 * 1024;
 /// CPU time spent in the binding (for measurements; see [`stats`]).
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Stats {
+    /// shader modules made, and the time in them (WGSL parse and validation)
+    pub shaders: u64,
+    pub shader_ns: u64,
+    /// pipelines made, and the time in them (naga → MSL / SPIR-V, the driver's compile)
+    pub pipelines: u64,
+    pub pipeline_ns: u64,
     pub calls: u64,
     pub finish_ns: u64,
     pub submit_ns: u64,

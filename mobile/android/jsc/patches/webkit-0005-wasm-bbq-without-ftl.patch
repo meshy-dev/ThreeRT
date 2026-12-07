@@ -1,0 +1,46 @@
+diff --git a/Source/JavaScriptCore/runtime/Options.cpp b/Source/JavaScriptCore/runtime/Options.cpp
+index ff228fcd..fbc43dfa 100644
+--- a/Source/JavaScriptCore/runtime/Options.cpp
++++ b/Source/JavaScriptCore/runtime/Options.cpp
+@@ -854,6 +854,14 @@ void Options::notifyOptionsChanged()
+     Options::useRandomizingExecutableIslandAllocation() = false;
+ #endif
+ 
++    // A build with BBQ but without OMG (no FTL) must not try to tier up to OMG.
++#if !ENABLE(WEBASSEMBLY_BBQJIT)
++    Options::useBBQJIT() = false;
++#endif
++#if !ENABLE(WEBASSEMBLY_OMGJIT)
++    Options::useOMGJIT() = false;
++#endif
++
+     Options::forceUnlinkedDFG() = false; // Currently, IC is rapidly changing. We disable this until we get the final form of Data IC.
+ 
+     if (!Options::allowDoubleShape())
+diff --git a/Source/WTF/wtf/PlatformEnable.h b/Source/WTF/wtf/PlatformEnable.h
+index 11bd59cc..461a3046 100644
+--- a/Source/WTF/wtf/PlatformEnable.h
++++ b/Source/WTF/wtf/PlatformEnable.h
+@@ -863,7 +863,7 @@
+ #endif
+ 
+ /* This controls whether B3 is built. B3 is needed for FTL JIT and WebAssembly */
+-#if ENABLE(FTL_JIT)
++#if ENABLE(FTL_JIT) || ENABLE(WEBASSEMBLY_BBQJIT)
+ #define ENABLE_B3_JIT 1
+ #endif
+ 
+diff --git a/Source/cmake/WebKitFeatures.cmake b/Source/cmake/WebKitFeatures.cmake
+index d09a9a4b..acffbffe 100644
+--- a/Source/cmake/WebKitFeatures.cmake
++++ b/Source/cmake/WebKitFeatures.cmake
+@@ -385,7 +385,8 @@ macro(WEBKIT_OPTION_BEGIN)
+     WEBKIT_OPTION_DEPEND(ENABLE_LEGACY_ENCRYPTED_MEDIA ENABLE_VIDEO)
+     WEBKIT_OPTION_DEPEND(ENABLE_DFG_JIT ENABLE_JIT)
+     WEBKIT_OPTION_DEPEND(ENABLE_FTL_JIT ENABLE_DFG_JIT)
+-    WEBKIT_OPTION_DEPEND(ENABLE_WEBASSEMBLY_BBQJIT ENABLE_FTL_JIT)
++    # BBQ needs B3's helpers (B3Common, B3ValueRep, B3Operations), not the FTL: PlatformEnable.h builds B3 for it.
++    WEBKIT_OPTION_DEPEND(ENABLE_WEBASSEMBLY_BBQJIT ENABLE_JIT)
+     WEBKIT_OPTION_DEPEND(ENABLE_WEBASSEMBLY_OMGJIT ENABLE_FTL_JIT)
+     WEBKIT_OPTION_DEPEND(ENABLE_INSPECTOR_ALTERNATE_DISPATCHERS ENABLE_REMOTE_INSPECTOR)
+     WEBKIT_OPTION_DEPEND(ENABLE_MEDIA_CONTROLS_CONTEXT_MENUS ENABLE_VIDEO)

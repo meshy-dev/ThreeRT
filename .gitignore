@@ -20,3 +20,13 @@ target/
 
 # Claude Code harness state (skills under .claude/skills are committed)
 .claude/*.lock
+
+# mobile shells: build outputs
+/mobile/target/
+/mobile/target-lean/
+/mobile/out/
+/mobile/templates/*/build/
+/mobile/go/node_modules/
+/mobile/cli/node_modules/
+/mobile/templates/*/node_modules/
+/mobile/android/jsc/out
