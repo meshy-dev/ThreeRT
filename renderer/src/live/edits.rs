@@ -911,8 +911,15 @@ impl LiveCore {
         let mut procs_moved = vec![];
         let mut instanced_moved = vec![];
         let children = if changes.moved.is_empty() { Default::default() } else { world.children() };
+        // Deduplicate subtree expansion so hierarchical transforms (e.g. parent root AND child chassis/limb moved in
+        // the same frame) update each descendant record at most once; visiting a record twice in one commit would
+        // overwrite `r.p` (previous-frame matrix) with this frame's `r.m` and erase its motion vector.
+        let mut visited_moved = std::collections::HashSet::new();
         for id in &changes.moved {
             for k in world.subtree_with(*id, &children) {
+                if !visited_moved.insert(k) {
+                    continue;
+                }
                 match &world.objects[&k].kind {
                     crate::world::Kind::Light(crate::desc::Light::Rect { visible: true, .. }) | crate::world::Kind::Mesh { .. } | crate::world::Kind::Model { .. } => {
                         // (A mesh hidden by its visibility keeps its instance, which moves with it.)

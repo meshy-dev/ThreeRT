@@ -275,7 +275,7 @@ impl FrameGenerator {
         size: ReconstructionSize,
         cam: Camera,
         aspect: f32,
-        jitter: (f32, f32),
+        _jitter: (f32, f32),
         dt: f32,
         reset: bool,
         ts: Option<wgpu::ComputePassTimestampWrites<'_>>,
@@ -299,6 +299,8 @@ impl FrameGenerator {
         let reset_hist = self.seeded == 0;
         textures.pack(e, pipes, cur_idx, 1 - cur_idx, size.input, size.output);
         let fov_deg = (2.0 * cam.tan_half_fov.atan()).to_degrees();
+        // `colorTexture` and `prevColorTexture` come from `targets.out`, which reconstruction has already resolved to
+        // unjittered output-pixel centres.
         let native = match self.metalfx.encode(
             g,
             &textures.color[cur_idx],
@@ -310,7 +312,7 @@ impl FrameGenerator {
             dt,
             fov_deg,
             aspect,
-            [jitter.0 - 0.5, jitter.1 - 0.5],
+            [0.0, 0.0],
         ) {
             Ok(cb) => cb,
             Err(err) => {
@@ -371,7 +373,11 @@ struct FgMotionInputs {
     let q = u32(p.y) * F.isz.x + u32(p.x);
     let v = sample_vel[q];
     let depth = select(0.0, 0.01 / max(v.z, 0.01), v.z > 0.0);
-    let motion = -v.xy * vec2<f32>(F.isz) / vec2<f32>(F.size);
+    // `motionTexture` is `inputWidth x inputHeight` (`F.isz`), so `motionVectorScale = (1, 1)` takes render-pixel
+    // displacement `-v.xy * F.isz / F.size`. Since `MTLFXFrameInterpolator` has no separate reactive-mask input,
+    // attenuate motion by `(1 - reactive)` where animated shading or foreground emission-only volumes override the
+    // background surface motion.
+    let motion = -v.xy * vec2<f32>(F.isz) / vec2<f32>(F.size) * (1.0 - clamp(v.w, 0.0, 1.0));
     return FgMotionInputs(depth, motion);
 }
 

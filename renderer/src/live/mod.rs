@@ -281,6 +281,11 @@ pub struct LiveCore {
     aspect: f32,
     pub cam: Camera,
     prev_cam: Camera,
+    prev_cam_vel: glam::Vec3,
+    prev_cam_ang_vel: glam::Vec3,
+    prev_cam_zoom_vel: f32,
+    prev_cam_dt: f32,
+    prev_cam_time: f32,
     pub frame: u32,
     pub history_len: f32,
     reset: bool,
@@ -466,6 +471,7 @@ pub struct LiveCore {
     pub gpu_blas_ms: f32,
     /// CPU time the last `render` spent waiting for the oldest frame in flight (ms; frame log `wait`): GPU-bound frames.
     pub cpu_wait_ms: f32,
+    pending_wait_ms: f32,
     /// The loop guard (gpu.rs `guard_loops`), if a kernel of this session may have it: the invocations it has stopped at
     /// its limit since the view was made, as last read back (a frame or two behind, without waiting). Above zero:
     /// frames with wrong pixels, a traversal that did not end on the scene's data. None without the guard.
@@ -667,7 +673,7 @@ impl LiveCore {
         let mut core = LiveCore {
             kernel: None,
             more_features: Default::default(),
-            reconstructor, frame_gen, quality: Quality::Native, latency: Latency::Auto, rendering_control: None, pending_emitters: vec![], weights_dirty: true, weights: None, slot_used: false, flipped: vec![], top_builds: 0, particle_spawns: Default::default(), grid_sources: Default::default(), g, passes, targets, sc, view, env, presets: presets.to_path_buf(), assets: assets.to_path_buf(), w, h, seq: 0, aspect: w as f32 / h as f32, cam, prev_cam: cam, frame: 0, history_len: 0.0, reset: true, bloom: Default::default(), vignette: 0.0, post: [0.0; 4], lens: [0.0; 4], lens2: [0.0; 4], lens3: [1.0, 1.0, 1.0, 0.0], post_fx: None, post_shaders: vec![], blur: (0.0, 0.0), inflight: Default::default(), gpu_ms: 0.0, gpu_frame: 0, gpu_trace_ms: 0.0, gpu_fg_ms: 0.0, edit_ms: 0.0, instanced_ms: 0.0, build_ms: 0.0, edit_split: EditSplit::default(), rebuild_ms: 0.0, fallback: None, fallbacks: 0, bounces: 4, rays: true, direct_pass: std::env::var("THREERT_DIRECT_PASS").map_or(true, |v| v != "0"), light_reuse: std::env::var("THREERT_LIGHT_REUSE").map_or(true, |v| v != "0"), indirect_reuse: std::env::var("THREERT_INDIRECT_REUSE").map_or(true, |v| v != "0"), adaptive_cache: std::env::var("THREERT_ADAPTIVE_CACHE").map_or(true, |v| v != "0"), adaptive_guides: std::env::var("THREERT_ADAPTIVE_GUIDES").map_or(true, |v| v != "0"), adaptive_direct: std::env::var("THREERT_ADAPTIVE_DIRECT").map_or(true, |v| v != "0"), adaptive_finish: std::env::var("THREERT_ADAPTIVE_FINISH").map_or(true, |v| v != "0"), fast_bounce: std::env::var("THREERT_FAST_BOUNCE").map_or(true, |v| v != "0"), adaptive_indirect: std::env::var("THREERT_ADAPTIVE_INDIRECT").map_or(true, |v| v != "0"), lreuse_cap: 0, lreuse_fresh: true, ireuse_fresh: true, view_mode: std::env::var("THREERT_VIEW_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0), fixed_dt: None, triangles, scene_name, time: 0.0, frame_dt: 1.0 / 60.0, last_frame: Instant::now(), post_key: String::new(), render_scale: 1.0, dynamic_res: false, min_scale: MIN_SCALE, display_scale: 1.0, over_budget: (0, 0), born: Instant::now(), governed: Instant::now(), profile, timer, cache, kernel_bg, tl_kernel_bg, emitters_moved: false, emitters_reweigh: false,  pose_spans: vec![], pose_reposed: false, inst_moving: vec![], inst_moved: false, prev_isz: (0, 0), prev_decoupled: false, light_tiles: None, lit_changed: 0, spark_lights: false, shown_spp: 1, cpu_skin_ms: 0.0, cpu_upload_ms: 0.0, gpu_blas_ms: 0.0, cpu_wait_ms: 0.0, guard_trips: guard_read.as_ref().map(|_| 0), guard_read };
+            reconstructor, frame_gen, quality: Quality::Native, latency: Latency::Auto, rendering_control: None, pending_emitters: vec![], weights_dirty: true, weights: None, slot_used: false, flipped: vec![], top_builds: 0, particle_spawns: Default::default(), grid_sources: Default::default(), g, passes, targets, sc, view, env, presets: presets.to_path_buf(), assets: assets.to_path_buf(), w, h, seq: 0, aspect: w as f32 / h as f32, cam, prev_cam: cam, prev_cam_vel: glam::Vec3::ZERO, prev_cam_ang_vel: glam::Vec3::ZERO, prev_cam_zoom_vel: 0.0, prev_cam_dt: 0.0, prev_cam_time: 0.0, frame: 0, history_len: 0.0, reset: true, bloom: Default::default(), vignette: 0.0, post: [0.0; 4], lens: [0.0; 4], lens2: [0.0; 4], lens3: [1.0, 1.0, 1.0, 0.0], post_fx: None, post_shaders: vec![], blur: (0.0, 0.0), inflight: Default::default(), gpu_ms: 0.0, gpu_frame: 0, gpu_trace_ms: 0.0, gpu_fg_ms: 0.0, edit_ms: 0.0, instanced_ms: 0.0, build_ms: 0.0, edit_split: EditSplit::default(), rebuild_ms: 0.0, fallback: None, fallbacks: 0, bounces: 4, rays: true, direct_pass: std::env::var("THREERT_DIRECT_PASS").map_or(true, |v| v != "0"), light_reuse: std::env::var("THREERT_LIGHT_REUSE").map_or(true, |v| v != "0"), indirect_reuse: std::env::var("THREERT_INDIRECT_REUSE").map_or(true, |v| v != "0"), adaptive_cache: std::env::var("THREERT_ADAPTIVE_CACHE").map_or(true, |v| v != "0"), adaptive_guides: std::env::var("THREERT_ADAPTIVE_GUIDES").map_or(true, |v| v != "0"), adaptive_direct: std::env::var("THREERT_ADAPTIVE_DIRECT").map_or(true, |v| v != "0"), adaptive_finish: std::env::var("THREERT_ADAPTIVE_FINISH").map_or(true, |v| v != "0"), fast_bounce: std::env::var("THREERT_FAST_BOUNCE").map_or(true, |v| v != "0"), adaptive_indirect: std::env::var("THREERT_ADAPTIVE_INDIRECT").map_or(true, |v| v != "0"), lreuse_cap: 0, lreuse_fresh: true, ireuse_fresh: true, view_mode: std::env::var("THREERT_VIEW_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0), fixed_dt: None, triangles, scene_name, time: 0.0, frame_dt: 1.0 / 60.0, last_frame: Instant::now(), post_key: String::new(), render_scale: 1.0, dynamic_res: false, min_scale: MIN_SCALE, display_scale: 1.0, over_budget: (0, 0), born: Instant::now(), governed: Instant::now(), profile, timer, cache, kernel_bg, tl_kernel_bg, emitters_moved: false, emitters_reweigh: false,  pose_spans: vec![], pose_reposed: false, inst_moving: vec![], inst_moved: false, prev_isz: (0, 0), prev_decoupled: false, light_tiles: None, lit_changed: 0, spark_lights: false, shown_spp: 1, cpu_skin_ms: 0.0, cpu_upload_ms: 0.0, gpu_blas_ms: 0.0, cpu_wait_ms: 0.0, pending_wait_ms: 0.0, guard_trips: guard_read.as_ref().map(|_| 0), guard_read };
         core.spark_lights = core.sc.tables.emitter_tris.iter().any(|e| e.nominal);
         core.apply_post();
         core.sync_post_fx(world);
@@ -889,9 +895,7 @@ impl LiveCore {
         }
         self.cam = self.view.camera;
         self.prev_cam = self.cam;
-        self.reset = true;
-        self.lreuse_fresh = true;
-        self.ireuse_fresh = true;
+        self.reset_history();
         Ok(())
     }
 
@@ -927,6 +931,11 @@ impl LiveCore {
         self.reset = true;
         self.lreuse_fresh = true;
         self.ireuse_fresh = true;
+        self.prev_cam_vel = glam::Vec3::ZERO;
+        self.prev_cam_ang_vel = glam::Vec3::ZERO;
+        self.prev_cam_zoom_vel = 0.0;
+        self.prev_cam_dt = 0.0;
+        self.prev_cam_time = self.time;
     }
 
     /// The next picture of a stream texture (a material's `StreamTexture`, by its name): a screen in the scene shows
@@ -1096,6 +1105,8 @@ impl LiveCore {
         }
         // As a new view: no history, no frame before this one.
         (self.reset, self.prev_isz, self.lreuse_cap, self.lreuse_fresh, self.ireuse_fresh) = (true, (0, 0), 0, true, true);
+        (self.prev_cam_vel, self.prev_cam_ang_vel, self.prev_cam_zoom_vel, self.prev_cam_dt, self.prev_cam_time) =
+            (glam::Vec3::ZERO, glam::Vec3::ZERO, 0.0, 0.0, self.time);
         Ok(())
     }
 
@@ -1639,6 +1650,26 @@ mod instanced_tests {
         assert!(!core.commit(&mut w).unwrap(), "in place");
         let r = core.sc.gpu_instances[first + 1];
         assert_eq!((r.m[0][3], r.m[1][3], r.p[0][3], r.p[1][3]), (3.0, 1.0, 2.0, 0.0), "moved: last frame's rows kept");
+
+        // Hierarchical parent + child groups moved in the same commit: leaf mesh updates once and preserves `r.p`.
+        w.set_object(20, "vehicle_root".into(), None, Kind::Group, true, true).unwrap();
+        w.set_object(21, "chassis".into(), Some(20), Kind::Group, true, true).unwrap();
+        w.set_object(22, "body_mesh".into(), Some(21), Kind::Mesh { geometry: 2, material: 1, own_blas: false, materials: vec![] }, true, true).unwrap();
+        w.set_transform(20, Vec3::new(1.0, 0.0, 0.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        w.set_transform(21, Vec3::new(0.0, 0.5, 0.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        core.commit(&mut w).unwrap();
+        let leaf_rec = core.sc.tables.retained.instance(22).unwrap().instance as usize;
+        // Move BOTH ancestor (20) and child (21) in the exact same frame commit:
+        w.set_transform(20, Vec3::new(4.5, 0.0, -2.4), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        w.set_transform(21, Vec3::new(0.0, 0.75, 0.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        assert!(w.changes.moved.contains(&20) && w.changes.moved.contains(&21));
+        assert!(!core.commit(&mut w).unwrap(), "hierarchical parent+child move in place");
+        let lr = core.sc.gpu_instances[leaf_rec];
+        assert_eq!(
+            (lr.m[0][3], lr.m[1][3], lr.m[2][3], lr.p[0][3], lr.p[1][3], lr.p[2][3]),
+            (4.5, 0.75, -2.4, 1.0, 0.5, 0.0),
+            "hierarchical parent+child move must preserve previous-frame matrix r.p instead of overwriting r.p = r.m"
+        );
     }
 
     /// A wall, a small movable panel in front of it, and an emissive quad that lights both from the side; a camera.

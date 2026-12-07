@@ -240,23 +240,27 @@ fn frame_generation_interpolates_midframes_and_links_latency() {
         d.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         to.slice(..).get_mapped_range().unwrap().to_vec()
     };
-    let centroid_x = |px: &[u8], w: u32, h: u32| -> f64 {
-        let (mut sx, mut sw) = (0.0f64, 0.0f64);
+    let bar_moments = |px: &[u8], w: u32, h: u32| -> (f64, f64) {
+        let (mut sx, mut sx2, mut sw) = (0.0f64, 0.0f64, 0.0f64);
         for y in (h / 4)..(h * 3 / 4) {
             for x in 0..w {
                 let p = &px[((y * w + x) * 4) as usize..][..4];
                 let lum = (p[0] as f64 + p[1] as f64 + p[2] as f64) / 3.0;
                 if lum > 80.0 {
-                    sx += x as f64 * lum;
+                    let xf = x as f64;
+                    sx += xf * lum;
+                    sx2 += xf * xf * lum;
                     sw += lum;
                 }
             }
         }
         assert!(sw > 500.0, "expected bright bar in frame (weight={sw})");
-        sx / sw
+        let mean = sx / sw;
+        let std_dev = (sx2 / sw - mean * mean).max(0.0).sqrt();
+        (mean, std_dev)
     };
 
-    // Verify true midpoint interpolation across builtin and MetalFX scalers at 0.5x render scale.
+    // Verify true midpoint interpolation AND single-peak sharpness (no half-scale double-ghosting!) at 0.5x render scale.
     let tan = live.scene_camera().tan_half_fov;
     for method in [Method::Builtin, Method::MetalFx, Method::MetalFxDenoised] {
         live.set_rendering(RenderingRequest {
@@ -278,14 +282,20 @@ fn frame_generation_interpolates_midframes_and_links_latency() {
             } else {
                 assert!(had_interp && live.has_generated_frame(), "{}: frame {f} should emit an interpolated midframe", method.name());
                 let mid_px = live.read_interpolated_bgra().unwrap().expect("interpolated bgra");
-                let x_prev = centroid_x(&prev_px, live.w, live.h);
-                let x_cur = centroid_x(&cur_px, live.w, live.h);
-                let x_mid = centroid_x(&mid_px, live.w, live.h);
+                let (x_prev, sd_prev) = bar_moments(&prev_px, live.w, live.h);
+                let (x_cur, sd_cur) = bar_moments(&cur_px, live.w, live.h);
+                let (x_mid, sd_mid) = bar_moments(&mid_px, live.w, live.h);
                 let expected = 0.5 * (x_prev + x_cur);
+                let max_ref_sd = sd_prev.max(sd_cur);
                 assert!((x_cur - x_prev).abs() > 6.0, "{}: bar must move across frames ({x_prev:.2} -> {x_cur:.2})", method.name());
                 assert!(
-                    (x_mid - expected).abs() < 2.5,
+                    (x_mid - expected).abs() < 1.0,
                     "{} frame {f}: interpolated centroid {x_mid:.2} should be near midpoint {expected:.2} (prev={x_prev:.2}, cur={x_cur:.2})",
+                    method.name()
+                );
+                assert!(
+                    sd_mid <= max_ref_sd + 0.9,
+                    "{} frame {f}: interpolated spread {sd_mid:.2} px exceeds single-bar spread {max_ref_sd:.2} px (double-ghosting!)",
                     method.name()
                 );
             }
@@ -307,6 +317,124 @@ fn frame_generation_interpolates_midframes_and_links_latency() {
     }
     assert!(live.has_generated_frame());
     assert_eq!(live.read_interpolated_bgra().unwrap().unwrap().len(), 192 * 112 * 4);
+
+    // Midpoint present callback (`render_present_paced`) runs halfway through the GPU trace while `targets.out`
+    // still holds the previous real frame F_{k-1}, before post-processing overwrites `targets.out` with F_k.
+    let before_out = read_out(&live);
+    let out_handle = live.targets.out.clone();
+    let mid_staging = live.g.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: out_handle.size(),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut mid_called = false;
+    live.set_camera(Camera { pos: Vec3::new(0.45, 0.0, 3.0), fwd: -Vec3::Z, right: Vec3::X, up: Vec3::Y, tan_half_fov: tan });
+    {
+        let mut mid_cb = |g: &gpu::Gpu| {
+            mid_called = true;
+            let mut me = g.device.create_command_encoder(&Default::default());
+            me.copy_buffer_to_buffer(&out_handle, 0, &mid_staging, 0, out_handle.size());
+            g.queue.submit([me.finish()]);
+        };
+        live.render_present_paced(1, Some(&mut mid_cb), |_, _, _| {});
+    }
+    assert!(mid_called, "mid_present callback must execute during render_present_paced");
+    let after_out = read_out(&live);
+    mid_staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    live.g.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let mid_captured = mid_staging.slice(..).get_mapped_range().unwrap().to_vec();
+    assert_eq!(mid_captured, before_out, "mid_present must observe untouched previous real frame in targets.out");
+    assert_ne!(after_out, before_out, "completed frame must update targets.out after mid_present");
+
+    // Continuous high-speed translation (> 2 m/frame = 192 m/s at 60 Hz) must preserve temporal history and 2x FG.
+    live.reset_history();
+    for f in 0..8u32 {
+        let z = 30.0 - f as f32 * 3.2;
+        live.set_camera(Camera { pos: Vec3::new(0.0, 0.0, z), fwd: -Vec3::Z, right: Vec3::X, up: Vec3::Y, tan_half_fov: tan });
+        live.render(1, |_, _| {});
+    }
+    assert!(live.history_len >= 6.0, "continuous 3.2 m/frame motion must accumulate temporal history (got {})", live.history_len);
+    assert!(live.has_generated_frame(), "continuous 3.2 m/frame motion must keep 2x frame generation active");
+}
+
+#[test]
+fn camera_cut_detection_is_scale_free_and_kinematic() {
+    let Ok(g) = gpu::Gpu::new() else { return };
+    let rect = |hx: f32, hy: f32| Geometry {
+        positions: vec![-hx, -hy, 0.0, hx, -hy, 0.0, hx, hy, 0.0, -hx, hy, 0.0],
+        normals: [0.0, 0.0, 1.0].repeat(4),
+        uvs: vec![0.0; 8],
+        indices: vec![0, 1, 2, 0, 2, 3],
+        groups: vec![],
+        colors: vec![],
+    };
+    let mat = serde_json::from_value(serde_json::json!({
+        "name": "m", "color": [0.7, 0.7, 0.7], "opacity": 1, "metalness": 0, "roughness": 0.8,
+        "emissive": [0.2, 0.2, 0.2], "emissiveIntensity": 4.0, "doubleSided": true,
+    })).unwrap();
+
+    // 1. High-speed flight (3.5 m/frame = 210 m/s) preserves history; unpredicted sideways teleport cuts.
+    let mut w = World::default();
+    w.set_material(1, mat);
+    w.set_geometry(1, rect(20.0, 20.0)).unwrap();
+    w.set_object(10, "wall".into(), None, Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+    w.set_object(4, "camera".into(), None, Kind::Camera(camera(60.0, None, manual(0.0))), true, false).unwrap();
+    w.set_transform(4, Vec3::new(0.0, 0.0, 40.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+    w.set_settings(Settings { camera: Some(4), ..Default::default() });
+    let mut live = LiveCore::new(g, &w, Path::new("."), &crate::default_presets_dir(), 96, 54).unwrap();
+    live.fixed_dt = Some(1.0 / 60.0);
+    let tan60 = (30.0_f32.to_radians()).tan();
+    for f in 0..8u32 {
+        live.set_camera(Camera { pos: Vec3::new(0.0, 0.0, 40.0 - f as f32 * 3.5), fwd: -Vec3::Z, right: Vec3::X, up: Vec3::Y, tan_half_fov: tan60 });
+        live.render(1, |_, _| {});
+    }
+    assert!(live.history_len >= 6.0, "high-speed continuous translation must not cut history (got {})", live.history_len);
+
+    // Unpredicted lateral teleport while moving fast resets history to 1.
+    live.set_camera(Camera { pos: Vec3::new(8.0, 0.0, 40.0 - 8.0 * 3.5), fwd: -Vec3::Z, right: Vec3::X, up: Vec3::Y, tan_half_fov: tan60 });
+    live.render(1, |_, _| {});
+    assert_eq!(live.history_len, 1.0, "unpredicted lateral camera teleport must reset history");
+
+    // 2. Smooth zoom preserves history; instantaneous lens switch (60 deg -> 18 deg) cuts history.
+    for f in 0..6u32 {
+        let fov = 60.0 - f as f32 * 2.0;
+        let tan = (0.5 * fov).to_radians().tan();
+        live.set_camera(Camera { pos: Vec3::new(8.0, 0.0, 12.0), fwd: -Vec3::Z, right: Vec3::X, up: Vec3::Y, tan_half_fov: tan });
+        live.render(1, |_, _| {});
+    }
+    assert!(live.history_len >= 5.0, "smooth zoom must preserve temporal history (got {})", live.history_len);
+    let tan18 = (9.0_f32.to_radians()).tan();
+    live.set_camera(Camera { pos: Vec3::new(8.0, 0.0, 12.0), fwd: -Vec3::Z, right: Vec3::X, up: Vec3::Y, tan_half_fov: tan18 });
+    live.render(1, |_, _| {});
+    assert_eq!(live.history_len, 1.0, "instantaneous focal-length cut must reset history");
+
+    // 3. Macro-scale scene (3 cm x 3 cm quad, extent ~ 0.042 m < 2.0 m): smooth millimeter orbit accumulates history,
+    //    while a 0.08 m (< 2.0 m!) jump across the macro scene triggers a cut.
+    let Ok(g_macro) = gpu::Gpu::new() else { return };
+    let mut wm = World::default();
+    let mat_m: crate::desc::Material = serde_json::from_value(serde_json::json!({
+        "name": "m", "color": [0.7, 0.7, 0.7], "opacity": 1, "metalness": 0, "roughness": 0.8,
+        "emissive": [0.2, 0.2, 0.2], "emissiveIntensity": 4.0, "doubleSided": true,
+    })).unwrap();
+    wm.set_material(1, mat_m);
+    wm.set_geometry(1, rect(0.015, 0.015)).unwrap();
+    wm.set_object(10, "chip".into(), None, Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+    wm.set_object(4, "camera".into(), None, Kind::Camera(camera(45.0, None, manual(0.0))), true, false).unwrap();
+    wm.set_transform(4, Vec3::new(0.0, 0.0, 0.06), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+    wm.set_settings(Settings { camera: Some(4), ..Default::default() });
+    let mut macro_live = LiveCore::new(g_macro, &wm, Path::new("."), &crate::default_presets_dir(), 96, 54).unwrap();
+    macro_live.fixed_dt = Some(1.0 / 60.0);
+    assert!(macro_live.sc.extent > 0.03 && macro_live.sc.extent < 0.06, "macro scene extent: {}", macro_live.sc.extent);
+    let tan45 = (22.5_f32.to_radians()).tan();
+    for f in 0..6u32 {
+        macro_live.set_camera(Camera { pos: Vec3::new(f as f32 * 0.002, 0.0, 0.06), fwd: -Vec3::Z, right: Vec3::X, up: Vec3::Y, tan_half_fov: tan45 });
+        macro_live.render(1, |_, _| {});
+    }
+    assert!(macro_live.history_len >= 5.0, "smooth macro-scale camera motion must accumulate history");
+    macro_live.set_camera(Camera { pos: Vec3::new(0.09, 0.0, 0.06), fwd: -Vec3::Z, right: Vec3::X, up: Vec3::Y, tan_half_fov: tan45 });
+    macro_live.render(1, |_, _| {});
+    assert_eq!(macro_live.history_len, 1.0, "0.08 m jump on a 0.04 m macro scene must trigger a camera cut");
 }
 
 /// A test provider: on prepare, a pipeline that writes (4, 8, 12) into the output; the frame after, it fails.
