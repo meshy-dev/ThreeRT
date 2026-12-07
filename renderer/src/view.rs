@@ -620,14 +620,27 @@ fn fit(s: &mut State) -> bool {
     (s.core.w, s.core.h) != before
 }
 
-/// When a generated midpoint frame was just presented and the GPU finished early enough to leave idle headroom before
-/// the next content frame (`0.5 * target_period + gpu_sec < target_period`), returns the wall-clock offset after
-/// `State::last` that places the real frame halfway between consecutive GPU completions. When GPU-bound, returns
-/// `None` so `LiveCore::render_present_paced` spaces the two presents halfway along the hardware command queue.
+/// When a generated midpoint frame was just presented on a backend without hardware display timing and the GPU
+/// finished early enough to leave idle headroom before the next content frame (`0.5 * target_period + gpu_sec < target_period`),
+/// returns the wall-clock offset after `State::last` that places the real frame halfway between consecutive GPU
+/// completions. When GPU-bound, returns `None` so `LiveCore::render_present_paced` spaces the two presents halfway
+/// along the hardware command queue.
 fn pending_mid_offset(target_period: f64, gpu_ms: f32) -> Option<f64> {
     let gpu_sec = (gpu_ms.max(0.0) as f64) * 0.001;
     let mid = 0.5 * target_period + gpu_sec;
     (mid + 0.001 < target_period).then_some(mid)
+}
+
+/// Minimum on-screen duration passed to `Queue::present_after` for each half-step of 2x frame generation on surfaces
+/// with hardware display-compositor timing (Metal `presentDrawable:afterMinimumDuration:` and Vulkan
+/// `VK_GOOGLE_display_timing`). Leaves a small VSync snap margin (~6%, clamped to 0.25..0.75 ms) so fixed-refresh
+/// 60/120/240 Hz panels never skip a refresh edge on microsecond clock jitter while VRR / ProMotion panels pace
+/// continuously at half the effective rendered period.
+fn hardware_half_present_duration(target_period: f64, smooth_dt: f32) -> Duration {
+    let effective_period = target_period.max(smooth_dt.max(0.0) as f64);
+    let half = 0.5 * effective_period;
+    let margin = (0.06 * half).clamp(0.00025, 0.00075);
+    Duration::from_secs_f64((half - margin).max(0.001))
 }
 
 /// The surface's texture to draw this frame on, each answer of `get_current_texture` taken as wgpu says. None when
@@ -945,10 +958,23 @@ fn frame(s: &mut State, cmds: &mpsc::Receiver<Cmd>, services: &mut dyn HostServi
         return Err(err);
     }
     if let Some(tex) = final_tex {
-        s.pending_real = presented_interp;
-        s.window.pre_present_notify();
-        s.core.g.queue.present(tex);
-        s.frames += 1;
+        if presented_interp && s.surface.supports_timed_present() {
+            // Display-compositor timed presentation (Metal `presentDrawable:afterMinimumDuration:` / Vulkan
+            // `VK_GOOGLE_display_timing`): schedule both the generated midpoint frame F_{k-0.5} and the rendered
+            // frame F_k back-to-back at exact hardware scanout half-intervals without splitting the path-trace submission
+            // or waking the CPU mid-frame.
+            let half_dur = hardware_half_present_duration(target_period, s.smooth_dt);
+            s.window.pre_present_notify();
+            s.core.g.queue.present_after(tex, half_dur);
+            s.frames += 1;
+            s.pending_real = true;
+            reshow_after(s, Some(half_dur))?;
+        } else {
+            s.pending_real = presented_interp;
+            s.window.pre_present_notify();
+            s.core.g.queue.present(tex);
+            s.frames += 1;
+        }
     }
     if let Some((path, buf)) = snap {
         buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
@@ -1010,7 +1036,14 @@ fn follow_game_camera(s: &mut State, before: Camera) {
 /// Present the queued rendered frame after its generated midpoint (`pending_real`), or re-present the last rendered
 /// image on refreshes between content frames.
 fn reshow(s: &mut State) -> Result<()> {
-    let Some(tex) = acquire(s)? else { return Ok(()) };
+    reshow_after(s, None)
+}
+
+fn reshow_after(s: &mut State, min_duration: Option<Duration>) -> Result<()> {
+    let Some(tex) = acquire(s)? else {
+        s.pending_real = false;
+        return Ok(());
+    };
     let view = tex.texture.create_view(&Default::default());
     let mut e = s.core.g.device.create_command_encoder(&Default::default());
     {
@@ -1028,7 +1061,10 @@ fn reshow(s: &mut State) -> Result<()> {
     }
     s.core.g.queue.submit([e.finish()]);
     s.window.pre_present_notify();
-    s.core.g.queue.present(tex);
+    match min_duration {
+        Some(dur) => s.core.g.queue.present_after(tex, dur),
+        None => s.core.g.queue.present(tex),
+    }
     if s.pending_real {
         s.pending_real = false;
         s.frames += 1;
@@ -1152,5 +1188,99 @@ mod tests {
         // GPU-bound (12 ms or 35 ms at 60 fps cap): returns None so `render_present_paced` splits the hardware queue.
         assert_eq!(pending_mid_offset(period, 12.0), None);
         assert_eq!(pending_mid_offset(period, 35.0), None);
+    }
+
+    #[test]
+    fn hardware_half_present_duration_leaves_vsync_margin_across_refresh_rates() {
+        // 60 rendered fps -> 120 Hz display (8.333 ms VSync): strictly below 8.333 ms so fixed-refresh panels never
+        // skip a refresh edge, while above 7.5 ms so VRR / ProMotion holds the previous frame across the half-period.
+        let d120 = hardware_half_present_duration(1.0 / 60.0, 1.0 / 60.0).as_secs_f64();
+        assert!(d120 > 0.0075 && d120 < 1.0 / 120.0, "120 Hz half-duration: {d120:.6}s");
+        // 120 rendered fps -> 240 Hz display (4.167 ms VSync).
+        let d240 = hardware_half_present_duration(1.0 / 120.0, 1.0 / 120.0).as_secs_f64();
+        assert!(d240 > 0.0038 && d240 < 1.0 / 240.0, "240 Hz half-duration: {d240:.6}s");
+        // GPU-bound at 32 ms (31.25 rendered fps -> 16.0 ms displayed half-period) under a 60 fps cap.
+        let d_gpu = hardware_half_present_duration(1.0 / 60.0, 0.032).as_secs_f64();
+        assert!(d_gpu > 0.0150 && d_gpu < 0.0160, "GPU-bound half-duration: {d_gpu:.6}s");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_surface_supports_hardware_timed_double_present_with_three_drawables() {
+        use std::ffi::{c_char, c_void};
+        unsafe extern "C" {
+            fn objc_getClass(name: *const c_char) -> *mut c_void;
+            fn sel_registerName(name: *const c_char) -> *mut c_void;
+            fn objc_msgSend();
+            fn CFRelease(cf: *const c_void);
+        }
+        let Ok(g) = gpu::Gpu::new() else { return };
+        if g.adapter_info.backend != wgpu::Backend::Metal {
+            return;
+        }
+        let layer = unsafe {
+            let cls = objc_getClass(c"CAMetalLayer".as_ptr());
+            assert!(!cls.is_null());
+            let new_sel = sel_registerName(c"new".as_ptr());
+            let send_new: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            send_new(cls, new_sel)
+        };
+        assert!(!layer.is_null());
+        let surface = unsafe {
+            g.instance
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
+                .expect("CAMetalLayer surface")
+        };
+        assert!(!surface.supports_timed_present(), "unconfigured surface must report false");
+        let caps = surface.get_capabilities(&g.adapter);
+        let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
+        let mut cfg = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: 64,
+            height: 64,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 1,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            color_space: Default::default(),
+        };
+        surface.configure(&g.device, &cfg);
+        assert!(
+            !surface.supports_timed_present(),
+            "2-drawable swapchain (latency=1) cannot double-queue timed presents without stalling"
+        );
+        cfg.desired_maximum_frame_latency = 2;
+        surface.configure(&g.device, &cfg);
+        assert!(
+            surface.supports_timed_present(),
+            "3-drawable CAMetalLayer swapchain must enable hardware timed presentation"
+        );
+        // Back-to-back hardware-timed presents `[F_{k-0.5}, F_k]` execute cleanly through `present_after`.
+        let half = hardware_half_present_duration(1.0 / 60.0, 1.0 / 60.0);
+        for _ in 0..2 {
+            let tex = match surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+                other => panic!("expected drawable from CAMetalLayer, got {other:?}"),
+            };
+            let view = tex.texture.create_view(&Default::default());
+            let mut e = g.device.create_command_encoder(&Default::default());
+            drop(e.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("timed present test"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            }));
+            g.queue.submit([e.finish()]);
+            g.queue.present_after(tex, half);
+        }
+        let _ = g.device.poll(wgpu::PollType::wait_indefinitely());
+        drop(surface);
+        unsafe { CFRelease(layer) };
     }
 }

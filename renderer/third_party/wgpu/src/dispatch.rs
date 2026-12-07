@@ -263,6 +263,15 @@ pub trait QueueInterface: CommonTraits {
     fn compact_blas(&self, blas: &DispatchBlas) -> (Option<u64>, DispatchBlas);
 
     fn present(&self, detail: &DispatchSurfaceOutputDetail);
+
+    fn present_after(
+        &self,
+        detail: &DispatchSurfaceOutputDetail,
+        min_duration: core::time::Duration,
+    ) {
+        let _ = min_duration;
+        self.present(detail);
+    }
 }
 
 pub trait ShaderModuleInterface: CommonTraits {
@@ -604,6 +613,10 @@ pub trait SurfaceInterface: CommonTraits {
     fn display_hdr_info(&self, adapter: &DispatchAdapter) -> crate::DisplayHdrInfo {
         let _ = adapter;
         crate::DisplayHdrInfo::default()
+    }
+
+    fn supports_timed_present(&self) -> bool {
+        false
     }
 
     fn configure(&self, device: &DispatchDevice, config: &crate::SurfaceConfiguration);

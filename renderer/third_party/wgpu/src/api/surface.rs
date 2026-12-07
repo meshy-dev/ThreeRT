@@ -198,6 +198,12 @@ impl Surface<'_> {
         }
     }
 
+    /// Whether [`Queue::present_after`] schedules presentation at the display-compositor /
+    /// swapchain hardware level with enough swapchain buffers for back-to-back timed presents.
+    pub fn supports_timed_present(&self) -> bool {
+        self.inner.supports_timed_present()
+    }
+
     /// Get the [`wgpu_hal`] surface from this `Surface`.
     ///
     /// Find the Api struct corresponding to the active backend in [`wgpu_hal::api`],

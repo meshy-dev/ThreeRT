@@ -940,6 +940,9 @@ impl Gpu {
         if !merged && adapter.features().contains(wgpu::Features::FLOAT32_FILTERABLE) {
             features |= wgpu::Features::FLOAT32_FILTERABLE;
         }
+        if !merged && adapter.features().contains(wgpu::Features::VULKAN_GOOGLE_DISPLAY_TIMING) {
+            features |= wgpu::Features::VULKAN_GOOGLE_DISPLAY_TIMING;
+        }
         // Compiled pipelines kept between runs, where a host gave a directory and the backend has a cache.
         let cache_feature = options.pipeline_cache.as_ref().and_then(|_| crate::pipeline_cache::PipelineCache::feature(&adapter, &adapter_info));
         features |= cache_feature.unwrap_or(wgpu::Features::empty());

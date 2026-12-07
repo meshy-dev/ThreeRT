@@ -1,7 +1,11 @@
 # wgpu 30.0.1 and wgpu-core 30.0.1, patched for ThreeRT
 
-These are wgpu 30.0.1 (`third_party/wgpu`) and wgpu-core 30.0.1 (this directory) from crates.io (MIT OR Apache-2.0,
-the licenses beside each) with one change: **a TLAS build writes only the instances that changed since the last one.**
+These are wgpu 30.0.1 (`third_party/wgpu`), wgpu-core 30.0.1 (this directory) and wgpu-hal 30.0.1 (`third_party/wgpu-hal`)
+from crates.io (MIT OR Apache-2.0, the licenses beside each) with two changes:
+1. **a TLAS build writes only the instances that changed since the last one** (below);
+2. **display-compositor timed presentation** (`src/present.rs` `surface_present_after` and
+   `surface_supports_timed_present`; see `../wgpu-hal/PATCH.md`).
+
 `renderer/Cargo.toml` uses them through `[patch.crates-io]`.
 
 ## Why
