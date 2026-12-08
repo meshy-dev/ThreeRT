@@ -31,7 +31,7 @@
 // Live at a reduced render scale: (colour, transmittance) per traced pixel, laid over the image by translucent_up.
 @if(hwrt) @group(2) @binding(5) var<storage, read_write> tlow: array<vec4<f32>>;
 
-@if(hwrt) const TL_LAYERS: u32 = 4u;
+@if(hwrt) const TL_LAYERS: u32 = 8u;
 
 // Volume voxels (cache_point, point_radiance): pathtrace.wgsl, shared with participating media.
 

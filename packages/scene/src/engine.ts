@@ -139,6 +139,10 @@ export interface MaterialDesc {
   unlit?: boolean;
   /** three.js `vertexColors`: color x the geometry's vertex colours (its `color` attribute). */
   vertexColors?: boolean;
+  /** Architectural thin-walled single-sheet glass (`MeshPhysicalMaterial` `thickness: 0` or `thinWalled: true`). */
+  thinWalled?: boolean;
+  /** three.js `Material.toneMapped` (default true); false scales emission inversely with camera exposure. */
+  toneMapped?: boolean;
 }
 
 export interface TextureDesc {
@@ -306,6 +310,7 @@ interface BoundMaterial {
   id: number;
   hot: Float64Array;
   shader: ShaderBinding | null;
+  shaderSig: string;
   maps: (Texture | null)[];
 }
 
@@ -1226,7 +1231,7 @@ export class SceneBinding {
       this.textures.set(t, id);
       t.needsUpdate = false;
       const raw = t instanceof DataTexture;
-      const desc: TextureDesc = { ...(raw || t.data ? {} : { uri: t.uri }), ...(raw ? { size: [t.width, t.height] as Vec2 } : {}), ...(t instanceof StreamTexture ? { stream: t.stream } : {}), srgb: t.colorSpace === "srgb", wrap: t.wrap !== "clamp", repeat: [...t.repeat], offset: [...t.offset] };
+      const desc: TextureDesc = { ...(raw || t.data ? {} : { uri: t.uri }), ...(raw ? { size: [t.width, t.height] as Vec2 } : {}), ...(t instanceof StreamTexture ? { stream: t.stream } : {}), srgb: t.colorSpace === "srgb", wrap: t.wrap !== "clamp", repeat: [t.repeat[0], t.repeat[1]], offset: [t.offset[0], t.offset[1]] };
       this.engine.texture(id, desc, raw ? t.pixels : (t.data ?? null));
     }
     return id;
@@ -1235,7 +1240,7 @@ export class SceneBinding {
   private materialId(m: MeshStandardMaterial): number {
     let bm = this.materials.get(m);
     if (!bm) {
-      bm = { id: this.nextId++, hot: new Float64Array(HOT), shader: null, maps: [] };
+      bm = { id: this.nextId++, hot: new Float64Array(HOT), shader: null, shaderSig: "", maps: [] };
       this.materials.set(m, bm);
       this.engine.material(bm.id, this.materialDesc(m, bm));
     }
@@ -1243,7 +1248,7 @@ export class SceneBinding {
   }
 
   private materialChanged(m: MeshStandardMaterial, bm: BoundMaterial): boolean {
-    if (m.needsUpdate || m.shader !== bm.shader) return true;
+    if (m.needsUpdate || m.shader !== bm.shader || shaderSignature(m.shader) !== bm.shaderSig) return true;
     const h = hotValues(m, this.scratch);
     for (let k = 0; k < HOT; k++) if (h[k] !== bm.hot[k]) return true;
     for (let k = 0; k < MAP_SLOTS.length; k++) if ((m[MAP_SLOTS[k]] ?? null) !== bm.maps[k]) return true;
@@ -1255,6 +1260,7 @@ export class SceneBinding {
     m.needsUpdate = false;
     bm.hot.set(hotValues(m, this.scratch).subarray(0, HOT));
     bm.shader = m.shader;
+    bm.shaderSig = shaderSignature(m.shader);
     bm.maps = MAP_SLOTS.map((k) => m[k] ?? null);
     if (m instanceof MeshPhysicalMaterial) bm.maps.push(m.transmissionMap);
     const d: MaterialDesc = {
@@ -1271,6 +1277,7 @@ export class SceneBinding {
     if (m.side === 1) compatNote("unsupported", "BackSide (drawn double-sided)");
     if (m.wireframe) compatNote("unsupported", "wireframe materials (drawn solid)");
     if (m.vertexColors) d.vertexColors = true;
+    if (!m.toneMapped) d.toneMapped = false;
     for (const k of MAP_SLOTS) {
       const tid = this.textureId(m[k]);
       if (tid !== undefined) d[k] = tid;
@@ -1281,6 +1288,7 @@ export class SceneBinding {
     if (m.shader) d.shader = this.shaderBinding(m.shader);
     if (m instanceof MeshPhysicalMaterial) {
       Object.assign(d, { clearcoat: m.clearcoat, clearcoatRoughness: m.clearcoatRoughness, transmission: m.transmission, ior: m.ior, specularIntensity: m.specularIntensity });
+      if (m.effectiveThinWalled) d.thinWalled = true;
       const tid = this.textureId(m.transmissionMap);
       if (tid !== undefined) d.transmissionMap = tid;
     }
@@ -1684,14 +1692,26 @@ export class SceneBinding {
   }
 }
 
-const HOT = 11;
+const HOT = 13;
 /** Material parameters compared every sync (cheap; anything else needs `needsUpdate`), written to `out`. */
 function hotValues(m: MeshStandardMaterial, out: Float64Array): Float64Array {
   out[0] = m.color.r; out[1] = m.color.g; out[2] = m.color.b;
   out[3] = m.emissive.r; out[4] = m.emissive.g; out[5] = m.emissive.b;
   out[6] = m.emissiveIntensity; out[7] = m.roughness; out[8] = m.metalness; out[9] = m.opacity;
-  out[10] = m.side === "double" ? 1 : 0;
+  out[10] = m.doubleSided ? 1 : 0;
+  out[11] = m.toneMapped ? 1 : 0;
+  out[12] = m instanceof MeshPhysicalMaterial && m.effectiveThinWalled ? 1 : 0;
   return out;
+}
+
+function shaderSignature(s: ShaderBinding | null): string {
+  if (!s) return "";
+  const texParts: string[] = [];
+  for (const name of s.fn.textures) {
+    const t = s.textures[name];
+    texParts.push(t ? `${t.uuid}:${t.version}` : "");
+  }
+  return `${s.fn.name}|${JSON.stringify(s.params)}|${texParts.join(",")}`;
 }
 
 const LIGHT_VALUES = 16;

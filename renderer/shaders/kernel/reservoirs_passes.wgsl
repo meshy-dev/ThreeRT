@@ -23,6 +23,7 @@ fn load_emit_target(idx: u32) -> EmitTarget {
     z.ok = false;
     if (idx >= P.counts.y) { return z; }
     let em = emitter_tri_at(idx);
+    if ((em.flags & EMITTER_GONE) != 0u) { return z; }
     let cr = cross(em.e1, em.e2);
     let a2 = length(cr);
     if (!(a2 > 0.0)) { return z; }
@@ -30,7 +31,7 @@ fn load_emit_target(idx: u32) -> EmitTarget {
     let m = material_at(material_of(a, em.inst));
     let pw = obj_power(a);
     if (pw <= 0.0) { return z; }
-    var le = luminance(m.emissive.rgb) * pw;
+    var le = luminance(m.emissive.rgb) * mat_exp_scale(m) * pw;
     if (le <= 0.0) {
         if (has(F_FUNC) && m.tex1.w > 0) { le = max(pw, 1e-3); } else { return z; }
     }
