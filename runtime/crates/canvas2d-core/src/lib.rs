@@ -26,6 +26,7 @@ pub use portable as registry;
 #[cfg(not(target_os = "macos"))]
 pub use portable::{canvas, codec, fonts, textblock};
 
+pub mod css;
 mod draw;
 
 pub use codec::Decoded;

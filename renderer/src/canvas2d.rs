@@ -5,6 +5,10 @@
 //! the list is run here when its pixels are wanted. What draws is threert-canvas2d-core, the rasterizer the runtime's
 //! pages have too (CoreGraphics / CoreText on macOS; tiny-skia + cosmic-text elsewhere, with dots for text on a machine
 //! that has no font): this file turns the commands into its calls, and CSS colours into numbers.
+//!
+//! A script's canvas lives here between its lists (`Canvases`): its pixels, its state (styles, transform, clip, the
+//! saved states), its path and the gradients and patterns it was given, so what is drawn after a read-back goes on
+//! from what was set before it, as on a canvas in a browser.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -182,6 +186,12 @@ pub fn text_metrics(font: &str, text: &str, align: &str) -> [f64; 12] {
     })
 }
 
+/// A CSS font as a canvas keeps it (`ctx.font` reads back the serialized value), or None for a value that is not a
+/// CSS font, which a canvas ignores.
+pub fn font_css(font: &str) -> Option<String> {
+    fonts::parse_shorthand(font).map(|f| f.to_css())
+}
+
 /// Width of a line of text in CSS pixels under a CSS font.
 pub fn measure_text(font: &str, text: &str) -> f64 {
     text_metrics(font, text, "start")[0]
@@ -200,21 +210,90 @@ pub fn rasterize(width: u32, height: u32, base: Option<&[u8]>, cmds_json: &str) 
 
 /// Execute pre-parsed Canvas 2D commands without a JSON serialize/parse roundtrip.
 pub fn rasterize_cmds(width: u32, height: u32, base: Option<&[u8]>, cmds: &[Value]) -> Vec<u8> {
-    let (w, h) = (width.clamp(1, 8192), height.clamp(1, 8192));
-    let n = w as usize * h as usize * 4;
-    let mut out = vec![0u8; n];
-    let mut surface = Surface::canvas(w, h);
+    let (mut surface, mut objects) = (Surface::canvas(width.clamp(1, MAX_SIDE), height.clamp(1, MAX_SIDE)), Objects::default());
+    draw_on(&mut surface, &mut objects, base, cmds)
+}
+
+/// The longest side of a script's canvas, in pixels.
+const MAX_SIDE: u32 = 8192;
+
+/// `cmds` run on `surface`, over `base` when it is the surface's size in unpremultiplied RGBA8 (pixels the script wrote
+/// itself); the surface's pixels after them, unpremultiplied.
+fn draw_on(surface: &mut Surface, objects: &mut Objects, base: Option<&[u8]>, cmds: &[Value]) -> Vec<u8> {
+    let (w, h) = (surface.width as usize, surface.height as usize);
+    let mut out = vec![0u8; w * h * 4];
     if let Some(mut d) = surface.draw() {
-        if let Some(px) = base.filter(|b| b.len() == n) {
-            d.put_image_data(px, w as usize, h as usize, 0, 0, (0, 0, w as i64, h as i64));
+        if let Some(px) = base.filter(|b| b.len() == w * h * 4) {
+            d.put_image_data(px, w, h, 0, 0, (0, 0, w as i64, h as i64));
         }
-        let mut objects = Objects::default();
         for cmd in cmds {
             objects.run(&mut d, cmd);
         }
     }
-    surface.image_data(0, 0, w as usize, h as usize, &mut out);
+    surface.image_data(0, 0, w, h, &mut out);
     out
+}
+
+/// A script host's canvases, by the numbers its `OffscreenCanvas` objects have: each with its pixels, state and path
+/// (the rasterizer's canvas) and its gradients and patterns, from one command list to the next.
+///
+/// The script says when a canvas is gone (`release`: its object was collected). Short of that, no more than
+/// `MAX_CANVASES`, nor more than `MAX_BYTES` of pixels, are kept: the one drawn on longest ago is let go, and a list
+/// for a canvas not kept is not run (`run` answers None) until the script sends it as a new canvas, with the pixels
+/// it holds. Such a canvas has its pixels and a new canvas's state, which is what every canvas had before this.
+#[derive(Default)]
+pub struct Canvases {
+    live: HashMap<u32, Live>,
+    /// Counts the lists run: a canvas's `used` is the count at its last.
+    clock: u64,
+}
+
+struct Live {
+    surface: Surface,
+    objects: Objects,
+    used: u64,
+}
+
+const MAX_CANVASES: usize = 256;
+const MAX_BYTES: usize = 512 << 20;
+
+impl Canvases {
+    /// Runs `cmds_json` on canvas `id`, `width x height`. `fresh`: the canvas is new, or was resized (which clears it
+    /// and resets its state). `base`: its pixels as the script has them, when the script changed them itself or the
+    /// canvas is sent anew. The pixels after the list (unpremultiplied RGBA8), or None for a canvas that is not kept
+    /// here and was not sent as new.
+    pub fn run(&mut self, id: u32, width: u32, height: u32, fresh: bool, base: Option<&[u8]>, cmds_json: &str) -> Result<Option<Vec<u8>>> {
+        let cmds: Vec<Value> = if cmds_json.trim().is_empty() { Vec::new() } else { serde_json::from_str(cmds_json).map_err(|e| anyhow!("canvas2d commands: {e}"))? };
+        let (w, h) = (width.clamp(1, MAX_SIDE), height.clamp(1, MAX_SIDE));
+        if fresh || self.live.get(&id).is_some_and(|c| (c.surface.width, c.surface.height) != (w, h)) {
+            self.live.insert(id, Live { surface: Surface::canvas(w, h), objects: Objects::default(), used: 0 });
+        }
+        self.clock += 1;
+        let clock = self.clock;
+        let Some(c) = self.live.get_mut(&id) else { return Ok(None) };
+        c.used = clock;
+        let out = draw_on(&mut c.surface, &mut c.objects, base, &cmds);
+        // (The canvas just drawn on is the last to go.)
+        let bytes = |c: &Live| c.surface.width as usize * c.surface.height as usize * 4;
+        while self.live.len() > MAX_CANVASES || (self.live.len() > 1 && self.live.values().map(bytes).sum::<usize>() > MAX_BYTES) {
+            let oldest = self.live.iter().min_by_key(|(_, c)| c.used).map(|(id, _)| *id).expect("a canvas");
+            self.live.remove(&oldest);
+        }
+        Ok(Some(out))
+    }
+
+    /// Canvas `id` is gone from the script.
+    pub fn release(&mut self, id: u32) {
+        self.live.remove(&id);
+    }
+
+    pub fn len(&self) -> usize {
+        self.live.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.live.is_empty()
+    }
 }
 
 /// What a command list's styles refer to by number: its gradients and patterns.
@@ -295,17 +374,17 @@ impl Objects {
             "linearGrad" => self.gradient(id(1), GradientKind::Linear(f(2), f(3), f(4), f(5)), arr.get(6)),
             "radialGrad" => self.gradient(id(1), GradientKind::Radial(f(2), f(3), f(4), f(5), f(6), f(7)), arr.get(8)),
             "conicGrad" => self.gradient(id(1), GradientKind::conic(f(2), f(3), f(4)), arr.get(5)),
-            // ["pattern", id, width, height, base64 RGBA, repetition]
+            // ["pattern", id, width, height, base64 RGBA, repetition, [a, b, c, d, e, f] | null]
             "pattern" => {
                 let (w, h, rep) = (id(2) as u32, id(3) as u32, text(5).unwrap_or("repeat"));
                 let px = text(4).and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok());
                 if let Some(image) = px.and_then(|px| image_from_rgba(w, h, &px)) {
-                    self.patterns.insert(id(1), Rc::new(Pattern::new(image, w, h, matches!(rep, "repeat" | "repeat-x" | ""), matches!(rep, "repeat" | "repeat-y" | ""))));
-                }
-            }
-            "patternTransform" if finite(2, 7) => {
-                if let Some(p) = self.patterns.get(&id(1)).cloned() {
-                    self.patterns.insert(id(1), Rc::new(p.with_transform(Mat { a: f(2), b: f(3), c: f(4), d: f(5), tx: f(6), ty: f(7) })));
+                    let mut pattern = Pattern::new(image, w, h, matches!(rep, "repeat" | "repeat-x"), matches!(rep, "repeat" | "repeat-y"));
+                    let m: Vec<f64> = arr.get(6).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_f64).collect();
+                    if let [a, b, c, d, tx, ty] = m[..] {
+                        pattern = pattern.with_transform(Mat { a, b, c, d, tx, ty });
+                    }
+                    self.patterns.insert(id(1), Rc::new(pattern));
                 }
             }
             "globalAlpha" if (0.0..=1.0).contains(&f(1)) => d.cv.state.alpha = f(1),
@@ -840,6 +919,47 @@ mod tests {
             let (right, left) = (at(&px, 128, 126, 49), at(&px, 128, 98, 49));
             assert!(right[0] > 200 && right[2] < 60 && left[2] > 200 && left[0] < 60, "the conic gradient: {right:?} {left:?}");
         }
+    }
+
+    /// A script's canvas goes on from one command list to the next: its pixels, its state (here a style, a transform
+    /// and a clip) and what it was given (a gradient). A resize, or being sent as new, starts it over; pixels the
+    /// script wrote itself are taken first; a canvas not kept is not drawn on until it is sent anew.
+    #[test]
+    fn a_scripts_canvas_keeps_its_state_between_lists() {
+        let mut canvases = Canvases::default();
+        let list = |cmds: Value| cmds.to_string();
+        let first = list(json!([
+            ["linearGrad", 4, 0, 0, 8, 0, [[0, "#ff0000"], [1, "#ff0000"]]],
+            ["fillStyle", "#00ff00"], ["translate", 4, 0], ["beginPath"], ["rect", 0, 0, 2, 8], ["clip"],
+            ["fillRect", -4, 0, 8, 4],
+        ]));
+        let px = canvases.run(1, 8, 8, true, None, &first).unwrap().unwrap();
+        assert_eq!((at(&px, 8, 4, 1), at(&px, 8, 1, 1)[3], at(&px, 8, 6, 1)[3]), ([0, 255, 0, 255], 0, 0), "the clip, under the transform");
+        // The next list says nothing of style, transform or clip, and uses the gradient defined before.
+        let px = canvases.run(1, 8, 8, false, None, &list(json!([["fillRect", -4, 4, 8, 2], ["fillStyle", { "grad": 4 }], ["fillRect", -4, 6, 8, 2]]))).unwrap().unwrap();
+        assert_eq!((at(&px, 8, 5, 5), at(&px, 8, 5, 7), at(&px, 8, 1, 5)[3]), ([0, 255, 0, 255], [255, 0, 0, 255], 0), "state and gradient kept");
+        assert_eq!(at(&px, 8, 4, 1), [0, 255, 0, 255], "and the pixels");
+        // Pixels the script wrote: over the canvas, whatever its clip.
+        let mut wrote = px.clone();
+        wrote[0..4].copy_from_slice(&[9, 8, 7, 255]);
+        let px = canvases.run(1, 8, 8, false, Some(&wrote), "").unwrap().unwrap();
+        assert_eq!(at(&px, 8, 0, 0), [9, 8, 7, 255]);
+        // Another size is another canvas: cleared, a new state (no clip, no transform, black).
+        let px = canvases.run(1, 4, 4, false, None, &list(json!([["fillRect", 0, 0, 1, 1]]))).unwrap().unwrap();
+        assert_eq!((px.len(), at(&px, 4, 0, 0), at(&px, 4, 2, 2)[3]), (64, [0, 0, 0, 255], 0));
+        // A canvas that is not kept: not drawn on, until sent as new with the pixels the script holds.
+        canvases.release(1);
+        assert!(canvases.run(1, 4, 4, false, None, "").unwrap().is_none());
+        let px = canvases.run(1, 4, 4, true, Some(&px), &list(json!([["fillRect", 3, 3, 1, 1]]))).unwrap().unwrap();
+        assert_eq!((at(&px, 4, 0, 0), at(&px, 4, 3, 3)), ([0, 0, 0, 255], [0, 0, 0, 255]));
+        // No more are kept than the bound: the ones drawn on longest ago go first.
+        for id in 10..10 + MAX_CANVASES as u32 + 5 {
+            canvases.run(id, 1, 1, true, None, "").unwrap();
+        }
+        assert_eq!(canvases.len(), MAX_CANVASES);
+        assert!(canvases.run(1, 4, 4, false, None, "").unwrap().is_none() && canvases.run(12, 1, 1, false, None, "").unwrap().is_none());
+        assert!(canvases.run(10 + MAX_CANVASES as u32 + 4, 1, 1, false, None, "").unwrap().is_some());
+        assert!(canvases.run(2, 1, 1, false, None, "not json").is_err());
     }
 
     #[test]

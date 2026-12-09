@@ -14,6 +14,8 @@
 //! * Bundled fonts (`<bundle>/fonts`, Nunito 600/800 and ZCOOL KuaiLe, the game's Google Fonts)
 //!   take precedence over installed fonts of the same family name, as @font-face rules do.
 use std::cell::RefCell;
+pub use crate::css::fmt_num;
+use crate::css::{is_generic, is_identifier_sequence};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::ptr::NonNull;
@@ -240,67 +242,12 @@ pub struct ParsedFont {
 impl ParsedFont {
     /// Chrome's serialization of `ctx.font` (style, weight, variant, size, families).
     pub fn to_css(&self) -> String {
-        let mut s = String::new();
-        if self.italic {
-            s.push_str(if self.oblique { "oblique " } else { "italic " });
-        }
-        match self.weight {
-            400 => {}
-            700 => s.push_str("bold "),
-            w => {
-                s.push_str(&w.to_string());
-                s.push(' ');
-            }
-        }
-        if self.small_caps {
-            s.push_str("small-caps ");
-        }
-        s.push_str(&fmt_num(self.size));
-        s.push_str("px ");
-        for (i, f) in self.families.iter().enumerate() {
-            if i > 0 {
-                s.push_str(", ");
-            }
-            if is_generic(f) || (is_identifier_sequence(f) && !f.contains(' ')) {
-                s.push_str(f);
-            } else {
-                s.push('"');
-                s.push_str(&f.replace('\\', "\\\\").replace('"', "\\\""));
-                s.push('"');
-            }
-        }
-        s
+        crate::css::font_shorthand(self.italic, self.oblique, self.weight as u16, self.small_caps, self.size, &self.families)
     }
 }
 
-/// Shortest decimal for a CSS number (Chrome prints up to 6 significant digits).
-pub fn fmt_num(v: f64) -> String {
-    if v == v.trunc() && v.abs() < 1e15 {
-        return format!("{}", v as i64);
-    }
-    let s = format!("{:.6}", v);
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    s.to_string()
-}
 
-fn is_generic(f: &str) -> bool {
-    matches!(f, "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui" | "math" | "emoji" | "fangsong" | "ui-serif" | "ui-sans-serif" | "ui-monospace" | "ui-rounded")
-}
 
-fn is_identifier_sequence(f: &str) -> bool {
-    f.split(' ').all(|w| {
-        let mut ch = w.chars();
-        match ch.next() {
-            None => false,
-            Some(c) if c.is_ascii_digit() => false,
-            Some('-') => {
-                let rest: Vec<char> = w.chars().skip(1).collect();
-                !rest.is_empty() && !rest[0].is_ascii_digit() && rest.iter().all(|c| c.is_alphanumeric() || *c == '-' || *c == '_' || !c.is_ascii())
-            }
-            Some(c) => (c.is_alphabetic() || c == '_' || !c.is_ascii()) && ch.all(|c| c.is_alphanumeric() || c == '-' || c == '_' || !c.is_ascii()),
-        }
-    })
-}
 
 /// Parse a CSS `font` shorthand (as accepted by `ctx.font` and the `font` property). Relative
 /// sizes resolve against the canvas default (10px); keywords use Chrome's defaults (medium 16px).

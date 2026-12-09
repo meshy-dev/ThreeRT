@@ -9,9 +9,8 @@
 //! script. What this host does not have is QuickJS's cap on the script's memory (`THREERT_SCRIPT_MB`): JavaScriptCore
 //! offers none. `THREERT_JS=quickjs` runs a game under both limits.
 
-use crate::script::{
-    engine_post_allowed, game_log, read_asset, EventOut, EVENT_MS, FRAME_MS, LEND_US, MAX_POST_BYTES, MAX_STORE_WRITE_BYTES, PRELUDE, SETUP_MS,
-};
+use crate::hostfn;
+use crate::script::{EventOut, EVENT_MS, FRAME_MS, LEND_US, PRELUDE, SETUP_MS};
 use crate::world::World;
 use anyhow::{anyhow, Result};
 use std::cell::{Cell, RefCell};
@@ -64,6 +63,9 @@ struct JSClassDefinition {
 
 const JS_TYPE_UNDEFINED: u32 = 0;
 const JS_TYPE_NULL: u32 = 1;
+const JS_TYPE_BOOLEAN: u32 = 2;
+const JS_TYPE_NUMBER: u32 = 3;
+const JS_TYPE_STRING: u32 = 4;
 
 const TYPED_UINT8: u32 = 3;
 const TYPED_UINT8_CLAMPED: u32 = 4;
@@ -391,86 +393,103 @@ unsafe fn val_to_string(ctx: JSContextRef, v: JSValueRef) -> std::result::Result
     Ok(JsStr(s).to_rust())
 }
 
-unsafe fn val_to_f64(ctx: JSContextRef, v: JSValueRef) -> std::result::Result<f64, JsErr> {
-    let mut exc: JSValueRef = ptr::null();
-    let n = JSValueToNumber(ctx, v, &mut exc);
-    if !exc.is_null() {
-        return Err(JsErr::Propagated(exc));
-    }
-    Ok(n)
+/// One call's arguments out of JavaScriptCore (hostfn.rs `Args`), and whether a typed array's memory has been handed
+/// out (after which no descriptor is read: that may run script).
+struct JscArgs<'a> {
+    ctx: JSContextRef,
+    args: &'a [JSValueRef],
+    held: Cell<bool>,
 }
 
-unsafe fn val_to_u32(ctx: JSContextRef, v: JSValueRef) -> std::result::Result<u32, JsErr> {
-    Ok(val_to_f64(ctx, v)? as u32)
+impl JscArgs<'_> {
+    /// Argument `i` when it is of JS type `ty`.
+    fn of(&self, i: usize, ty: u32, what: &'static str) -> hostfn::Result<JSValueRef> {
+        self.args.get(i).copied().filter(|&v| unsafe { JSValueGetType(self.ctx, v) } == ty).ok_or(hostfn::Error::Arg(i, what))
+    }
+
+    /// The bytes of typed array `i` when it is one of `kinds`: the array's own memory, which the argument keeps alive.
+    /// (Nothing moves it while a function holds it: a function reads its descriptors, which may run a getter of the
+    /// script's, before its arrays. hostfn.rs `Args`.)
+    fn typed(&self, i: usize, kinds: &[u32], what: &'static str) -> hostfn::Result<&[u8]> {
+        let wrong = hostfn::Error::Arg(i, what);
+        let Some(&v) = self.args.get(i) else { return Err(wrong) };
+        unsafe {
+            let mut exc: JSValueRef = ptr::null();
+            if !kinds.contains(&JSValueGetTypedArrayType(self.ctx, v, &mut exc)) || !exc.is_null() {
+                return Err(wrong);
+            }
+            let obj = JSValueToObject(self.ctx, v, &mut exc);
+            let len = JSObjectGetTypedArrayByteLength(self.ctx, obj, &mut exc);
+            let off = JSObjectGetTypedArrayByteOffset(self.ctx, obj, &mut exc);
+            let buf = JSObjectGetTypedArrayBuffer(self.ctx, obj, &mut exc);
+            if !exc.is_null() || buf.is_null() {
+                return Err(wrong);
+            }
+            self.held.set(true);
+            if len == 0 {
+                return Ok(&[]);
+            }
+            let base = JSObjectGetArrayBufferBytesPtr(self.ctx, buf, &mut exc) as *const u8;
+            if !exc.is_null() || base.is_null() {
+                return Err(wrong);
+            }
+            // SAFETY: the buffer is the argument's, alive for as long as `self` is borrowed.
+            Ok(std::slice::from_raw_parts(base.add(off), len))
+        }
+    }
+
+    /// Typed array `i` as its elements (4 bytes each, at the alignment a typed array's part of a buffer has).
+    fn elements<T: bytemuck::Pod>(&self, i: usize, kind: u32, what: &'static str) -> hostfn::Result<&[T]> {
+        let bytes = self.typed(i, &[kind], what)?;
+        // (An empty array has no memory to be aligned.)
+        if bytes.is_empty() { Ok(&[]) } else { bytemuck::try_cast_slice(bytes).map_err(|_| hostfn::Error::Arg(i, what)) }
+    }
 }
 
-unsafe fn val_to_json(ctx: JSContextRef, v: JSValueRef) -> std::result::Result<serde_json::Value, JsErr> {
-    if val_is_nullish(ctx, v) {
-        return Ok(serde_json::Value::Null);
+impl hostfn::Args for JscArgs<'_> {
+    fn absent(&self, i: usize) -> bool {
+        self.args.get(i).is_none_or(|&v| unsafe { val_is_nullish(self.ctx, v) })
     }
-    let mut exc: JSValueRef = ptr::null();
-    let js = JSValueCreateJSONString(ctx, v, 0, &mut exc);
-    if !exc.is_null() {
-        return Err(JsErr::Propagated(exc));
+    fn num(&self, i: usize) -> hostfn::Result<f64> {
+        let v = self.of(i, JS_TYPE_NUMBER, "a number")?;
+        Ok(unsafe { JSValueToNumber(self.ctx, v, ptr::null_mut()) })
     }
-    if js.is_null() {
-        return Ok(serde_json::Value::Null);
+    fn bool(&self, i: usize) -> hostfn::Result<bool> {
+        let v = self.of(i, JS_TYPE_BOOLEAN, "a boolean")?;
+        Ok(unsafe { JSValueToBoolean(self.ctx, v) })
     }
-    let text = JsStr(js).to_rust();
-    serde_json::from_str(&text).map_err(|e| JsErr::Type(format!("JSON descriptor: {e}")))
-}
-
-unsafe fn typed_bytes(ctx: JSContextRef, v: JSValueRef, expected_ty: &[u32], what: &str) -> std::result::Result<Vec<u8>, JsErr> {
-    let mut exc: JSValueRef = ptr::null();
-    let ty = JSValueGetTypedArrayType(ctx, v, &mut exc);
-    if !exc.is_null() {
-        return Err(JsErr::Propagated(exc));
+    fn string(&self, i: usize) -> hostfn::Result<String> {
+        let v = self.of(i, JS_TYPE_STRING, "a string")?;
+        unsafe {
+            let mut exc: JSValueRef = ptr::null();
+            let s = JSValueToStringCopy(self.ctx, v, &mut exc);
+            if s.is_null() || !exc.is_null() { Err(hostfn::Error::Arg(i, "a string")) } else { Ok(JsStr(s).to_rust()) }
+        }
     }
-    if !expected_ty.contains(&ty) {
-        return Err(JsErr::Type(format!("{what}: expected typed array")));
+    fn json(&self, i: usize) -> hostfn::Result<serde_json::Value> {
+        if self.held.get() {
+            return Err(hostfn::Error::Other(anyhow!("a descriptor read after a typed array (hostfn.rs `Args`)")));
+        }
+        let Some(&v) = self.args.get(i).filter(|&&v| unsafe { !val_is_nullish(self.ctx, v) }) else { return Ok(serde_json::Value::Null) };
+        unsafe {
+            let mut exc: JSValueRef = ptr::null();
+            let js = JSValueCreateJSONString(self.ctx, v, 0, &mut exc);
+            if !exc.is_null() || js.is_null() {
+                // (A getter that threw, a cycle, or a value JSON has no word for, as a function is.)
+                return if exc.is_null() { Ok(serde_json::Value::Null) } else { Err(hostfn::Error::Arg(i, "a descriptor")) };
+            }
+            serde_json::from_str(&JsStr(js).to_rust()).map_err(|_| hostfn::Error::Arg(i, "a descriptor"))
+        }
     }
-    let obj = JSValueToObject(ctx, v, &mut exc);
-    if !exc.is_null() || obj.is_null() {
-        return Err(JsErr::Propagated(exc));
+    fn f32s(&self, i: usize) -> hostfn::Result<&[f32]> {
+        self.elements(i, TYPED_FLOAT32, "a Float32Array")
     }
-    let len = JSObjectGetTypedArrayByteLength(ctx, obj, &mut exc);
-    if !exc.is_null() {
-        return Err(JsErr::Propagated(exc));
+    fn u32s(&self, i: usize) -> hostfn::Result<&[u32]> {
+        self.elements(i, TYPED_UINT32, "a Uint32Array")
     }
-    if len == 0 {
-        return Ok(Vec::new());
+    fn bytes(&self, i: usize) -> hostfn::Result<&[u8]> {
+        self.typed(i, &[TYPED_UINT8, TYPED_UINT8_CLAMPED], "a Uint8Array")
     }
-    let off = JSObjectGetTypedArrayByteOffset(ctx, obj, &mut exc);
-    if !exc.is_null() {
-        return Err(JsErr::Propagated(exc));
-    }
-    let buf = JSObjectGetTypedArrayBuffer(ctx, obj, &mut exc);
-    if !exc.is_null() || buf.is_null() {
-        return Err(JsErr::Propagated(exc));
-    }
-    let base = JSObjectGetArrayBufferBytesPtr(ctx, buf, &mut exc) as *const u8;
-    if !exc.is_null() || base.is_null() {
-        return Err(JsErr::Propagated(exc));
-    }
-    Ok(std::slice::from_raw_parts(base.add(off), len).to_vec())
-}
-
-unsafe fn typed_f32(ctx: JSContextRef, v: JSValueRef, what: &str) -> std::result::Result<Vec<f32>, JsErr> {
-    let bytes = typed_bytes(ctx, v, &[TYPED_FLOAT32], what)?;
-    let mut out = vec![0.0f32; bytes.len() / 4];
-    for (dst, chunk) in out.iter_mut().zip(bytes.chunks_exact(4)) {
-        *dst = f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-    }
-    Ok(out)
-}
-
-unsafe fn typed_u32(ctx: JSContextRef, v: JSValueRef, what: &str) -> std::result::Result<Vec<u32>, JsErr> {
-    let bytes = typed_bytes(ctx, v, &[TYPED_UINT32], what)?;
-    let mut out = vec![0u32; bytes.len() / 4];
-    for (dst, chunk) in out.iter_mut().zip(bytes.chunks_exact(4)) {
-        *dst = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-    }
-    Ok(out)
 }
 
 unsafe fn format_exception(ctx: JSContextRef, exc: JSValueRef) -> anyhow::Error {
@@ -652,420 +671,20 @@ impl JscHost {
         JSObjectSetProperty(self.ctx, target, key.0, fn_obj.cast(), 0, &mut exc);
     }
 
+    /// The host's globals and the engine API (hostfn.rs: each function once, for this engine and the other).
     unsafe fn install_globals(&self) -> Result<()> {
-        use crate::api;
+        let state = hostfn::State {
+            world: self.world.clone(),
+            voxels: self.voxels.clone(),
+            physics: self.physics.clone(),
+            rendering: self.rendering.clone(),
+            posts: self.posts.clone(),
+            epoch: Instant::now(),
+        };
         let g = JSContextGetGlobalObject(self.ctx);
-        let epoch = Instant::now();
-
-        self.set_fn(g, "__host_log", |ctx, args| {
-            let level = args.first().map(|&v| val_to_string(ctx, v)).transpose()?.unwrap_or_else(|| "info".into());
-            let msg = args.get(1).map(|&v| val_to_string(ctx, v)).transpose()?.unwrap_or_default();
-            game_log(&level, &msg);
-            Ok(JSValueMakeUndefined(ctx))
-        });
-
-        self.set_fn(g, "__host_now", move |ctx, _| Ok(JSValueMakeNumber(ctx, epoch.elapsed().as_secs_f64() * 1000.0)));
-
-        let posts = self.posts.clone();
-        self.set_fn(g, "__host_post", move |ctx, args| {
-            let text = args.first().map(|&v| val_to_string(ctx, v)).transpose()?.unwrap_or_default();
-            let room = engine_post_allowed(&posts, text).map_err(|most| {
-                JsErr::Range(format!(
-                    "host.post: a message of bytes exceeding limit (at most {most}; a store.write {MAX_STORE_WRITE_BYTES}, other {MAX_POST_BYTES})"
-                ))
-            })?;
-            Ok(JSValueMakeBoolean(ctx, room))
-        });
-
-        self.set_fn(g, "__host_base64_encode", |ctx, args| {
-            use base64::Engine;
-            let v = args.first().copied().unwrap_or(ptr::null());
-            let bytes = typed_bytes(ctx, v, &[TYPED_UINT8, TYPED_UINT8_CLAMPED], "__host_base64_encode")?;
-            let enc = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            let js = JsStr::new(&enc);
-            Ok(JSValueMakeString(ctx, js.0))
-        });
-
-        self.set_fn(g, "__host_base64_decode", |ctx, args| {
-            use base64::Engine;
-            let text = args.first().map(|&v| val_to_string(ctx, v)).transpose()?.unwrap_or_default();
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(text.as_bytes())
-                .map_err(|e| JsErr::Type(format!("__host_base64_decode: {e}")))?;
-            make_u8_typed_array(ctx, bytes)
-        });
-
-        self.set_fn(g, "__host_canvas2d", |ctx, args| {
-            let w = args.first().map(|&v| val_to_u32(ctx, v)).transpose()?.unwrap_or(1);
-            let h = args.get(1).map(|&v| val_to_u32(ctx, v)).transpose()?.unwrap_or(1);
-            let base = match args.get(2).copied().filter(|&v| !val_is_nullish(ctx, v)) {
-                Some(v) => Some(typed_bytes(ctx, v, &[TYPED_UINT8, TYPED_UINT8_CLAMPED], "__host_canvas2d")?),
-                None => None,
-            };
-            let cmds = args.get(3).map(|&v| val_to_string(ctx, v)).transpose()?.unwrap_or_default();
-            let rgba = crate::canvas2d::rasterize(w, h, base.as_deref(), &cmds)?;
-            make_u8_typed_array(ctx, rgba)
-        });
-
-        self.set_fn(g, "__host_measure_text", |ctx, args| {
-            let font = args.first().map(|&v| val_to_string(ctx, v)).transpose()?.unwrap_or_else(|| "10px sans-serif".into());
-            let text = args.get(1).map(|&v| val_to_string(ctx, v)).transpose()?.unwrap_or_default();
-            Ok(JSValueMakeNumber(ctx, crate::canvas2d::measure_text(&font, &text)))
-        });
-
+        self.install(g, "", hostfn::globals(&state));
         let eng = JSObjectMake(self.ctx, ptr::null_mut(), ptr::null_mut());
-
-        let control = self.rendering.clone();
-        self.set_fn(eng, "setRendering", move |ctx, args| {
-            let json = args.first().map(|&v| val_to_string(ctx, v)).transpose()?.unwrap_or_default();
-            let r = serde_json::from_str(&json)
-                .map_err(anyhow::Error::from)
-                .and_then(|v| crate::live::RenderingRequest::from_json(&v))
-                .map_err(|e| JsErr::Type(format!("{e:#}")))?;
-            control.request(r);
-            Ok(JSValueMakeUndefined(ctx))
-        });
-
-        let control = self.rendering.clone();
-        self.set_fn(eng, "renderingStatus", move |ctx, _| {
-            let s = JsStr::new(&control.status().to_string());
-            Ok(JSValueMakeString(ctx, s.0))
-        });
-
-        let (p, w) = (self.physics.clone(), self.world.clone());
-        self.set_fn(eng, "physics", move |ctx, args| {
-            let op = args.first().map(|&v| val_to_string(ctx, v)).transpose()?.unwrap_or_default();
-            let a = args.get(1).map(|&v| val_to_json(ctx, v)).transpose()?.unwrap_or(serde_json::Value::Null);
-            let out = api::physics(&mut p.borrow_mut(), &mut w.borrow_mut(), &op, &a)?;
-            let js = JsStr::new(&out);
-            Ok(JSValueMakeString(ctx, js.0))
-        });
-
-        let p = self.physics.clone();
-        self.set_fn(eng, "physicsPoses", move |ctx, _| make_f32_typed_array(ctx, api::physics_poses(&p.borrow()).to_vec()));
-
-        let v = self.voxels.clone();
-        self.set_fn(eng, "voxelLevel", move |ctx, args| {
-            let json = args.first().map(|&x| val_to_json(ctx, x)).transpose()?.unwrap_or(serde_json::Value::Null);
-            api::voxel_level(&mut v.borrow_mut(), &json)?;
-            Ok(JSValueMakeUndefined(ctx))
-        });
-
-        let (v, w, p, b) = (self.voxels.clone(), self.world.clone(), self.physics.clone(), self.budget.clone());
-        self.set_fn(eng, "voxelExplode", move |ctx, args| {
-            let x = val_to_f64(ctx, *args.first().unwrap_or(&ptr::null()))?;
-            let y = val_to_f64(ctx, *args.get(1).unwrap_or(&ptr::null()))?;
-            let z = val_to_f64(ctx, *args.get(2).unwrap_or(&ptr::null()))?;
-            let r = val_to_f64(ctx, *args.get(3).unwrap_or(&ptr::null()))?;
-            let push = args.get(4).copied().filter(|&pv| !val_is_nullish(ctx, pv)).map(|pv| val_to_f64(ctx, pv)).transpose()?;
-            let _lent = Lent::new(&b);
-            let out = api::voxel_explode(&mut v.borrow_mut(), &mut w.borrow_mut(), &mut p.borrow_mut(), x, y, z, r, push)?;
-            let js = JsStr::new(&out);
-            Ok(JSValueMakeString(ctx, js.0))
-        });
-
-        let (v, w, p, b) = (self.voxels.clone(), self.world.clone(), self.physics.clone(), self.budget.clone());
-        self.set_fn(eng, "voxelEdit", move |ctx, args| {
-            let json = args.first().map(|&x| val_to_json(ctx, x)).transpose()?.unwrap_or(serde_json::Value::Null);
-            let _lent = Lent::new(&b);
-            let out = api::voxel_edit(&mut v.borrow_mut(), &mut w.borrow_mut(), &mut p.borrow_mut(), &json)?;
-            let js = JsStr::new(&out);
-            Ok(JSValueMakeString(ctx, js.0))
-        });
-
-        let (v, p) = (self.voxels.clone(), self.physics.clone());
-        self.set_fn(eng, "voxelBodies", move |ctx, _| {
-            let out = api::voxel_bodies(&v.borrow(), &p.borrow());
-            let js = JsStr::new(&out);
-            Ok(JSValueMakeString(ctx, js.0))
-        });
-
-        let (v, w, p, b) = (self.voxels.clone(), self.world.clone(), self.physics.clone(), self.budget.clone());
-        self.set_fn(eng, "voxelBodyEdit", move |ctx, args| {
-            let body = val_to_f64(ctx, *args.first().unwrap_or(&ptr::null()))?;
-            let json = args.get(1).map(|&x| val_to_json(ctx, x)).transpose()?.unwrap_or(serde_json::Value::Null);
-            let _lent = Lent::new(&b);
-            let out = api::voxel_body_edit(&mut v.borrow_mut(), &mut w.borrow_mut(), &mut p.borrow_mut(), body, &json)?;
-            let js = JsStr::new(&out);
-            Ok(JSValueMakeString(ctx, js.0))
-        });
-
-        let (v, p) = (self.voxels.clone(), self.physics.clone());
-        self.set_fn(eng, "voxelContacts", move |ctx, args| {
-            let body = val_to_f64(ctx, *args.first().unwrap_or(&ptr::null()))?;
-            let on = args.get(1).is_some_and(|&x| JSValueToBoolean(ctx, x));
-            api::voxel_contacts(&mut v.borrow_mut(), &mut p.borrow_mut(), body, on)?;
-            Ok(JSValueMakeUndefined(ctx))
-        });
-
-        let v = self.voxels.clone();
-        self.set_fn(eng, "voxelGone", move |ctx, _| {
-            let js = JsStr::new(&api::voxel_gone(&mut v.borrow_mut()));
-            Ok(JSValueMakeString(ctx, js.0))
-        });
-
-        let v = self.voxels.clone();
-        self.set_fn(eng, "voxelLevelBody", move |ctx, _| {
-            Ok(JSValueMakeNumber(ctx, v.borrow().level_body().map_or(-1.0, |b| b as f64)))
-        });
-
-        let v = self.voxels.clone();
-        self.set_fn(eng, "voxelHash", move |ctx, _| {
-            let js = JsStr::new(&api::voxel_hash(&v.borrow()));
-            Ok(JSValueMakeString(ctx, js.0))
-        });
-
-        let v = self.voxels.clone();
-        self.set_fn(eng, "voxelDebris", move |ctx, _| make_f32_typed_array(ctx, v.borrow_mut().take_debris()));
-
-        let (v, w, b) = (self.voxels.clone(), self.world.clone(), self.budget.clone());
-        self.set_fn(eng, "voxelFrame", move |ctx, args| {
-            let dt = val_to_f64(ctx, *args.first().unwrap_or(&ptr::null()))?;
-            let _lent = Lent::new(&b);
-            let out = api::voxel_frame(&mut v.borrow_mut(), &mut w.borrow_mut(), dt)?;
-            let js = JsStr::new(&out);
-            Ok(JSValueMakeString(ctx, js.0))
-        });
-
-        self.set_fn(eng, "readAsset", |ctx, args| {
-            let path = args.first().map(|&v| val_to_string(ctx, v)).transpose()?.unwrap_or_default();
-            let off = args.get(1).copied().filter(|&v| !val_is_nullish(ctx, v)).map(|v| val_to_f64(ctx, v)).transpose()?;
-            let len = args.get(2).copied().filter(|&v| !val_is_nullish(ctx, v)).map(|v| val_to_f64(ctx, v)).transpose()?;
-            let range = off.zip(len).map(|(o, l)| (o as u64, l as usize));
-            let bytes = read_asset(&path, range)?;
-            make_array_buffer(ctx, bytes)
-        });
-
-        self.set_fn(eng, "preloadModel", |ctx, args| {
-            let uri = args.first().map(|&v| val_to_string(ctx, v)).transpose()?.unwrap_or_default();
-            let sets = args.get(1).copied().filter(|&v| !val_is_nullish(ctx, v)).map(|v| val_to_string(ctx, v)).transpose()?;
-            let ok = crate::script::preload_model(&uri, sets.as_deref());
-            Ok(JSValueMakeBoolean(ctx, ok))
-        });
-
-        let w = self.world.clone();
-        self.set_fn(eng, "geometry", move |ctx, args| {
-            let id = val_to_u32(ctx, *args.first().unwrap_or(&ptr::null()))?;
-            let p = typed_f32(ctx, *args.get(1).unwrap_or(&ptr::null()), "engine.geometry positions")?;
-            let n = typed_f32(ctx, *args.get(2).unwrap_or(&ptr::null()), "engine.geometry normals")?;
-            let uv = typed_f32(ctx, *args.get(3).unwrap_or(&ptr::null()), "engine.geometry uvs")?;
-            let idx = typed_u32(ctx, *args.get(4).unwrap_or(&ptr::null()), "engine.geometry indices")?;
-            let groups = args
-                .get(5)
-                .copied()
-                .filter(|&v| !val_is_nullish(ctx, v))
-                .map(|v| typed_u32(ctx, v, "engine.geometry groups"))
-                .transpose()?;
-            let colors = args
-                .get(6)
-                .copied()
-                .filter(|&v| !val_is_nullish(ctx, v))
-                .map(|v| typed_f32(ctx, v, "engine.geometry colors"))
-                .transpose()?;
-            api::geometry(&mut w.borrow_mut(), id, &p, &n, &uv, &idx, groups.as_deref(), colors.as_deref())?;
-            Ok(JSValueMakeUndefined(ctx))
-        });
-
-        let w = self.world.clone();
-        self.set_fn(eng, "texture", move |ctx, args| {
-            let id = val_to_u32(ctx, *args.first().unwrap_or(&ptr::null()))?;
-            let json = args.get(1).map(|&v| val_to_json(ctx, v)).transpose()?.unwrap_or(serde_json::Value::Null);
-            let data = args
-                .get(2)
-                .copied()
-                .filter(|&v| !val_is_nullish(ctx, v))
-                .map(|v| typed_bytes(ctx, v, &[TYPED_UINT8, TYPED_UINT8_CLAMPED], "engine.texture"))
-                .transpose()?;
-            api::texture(&mut w.borrow_mut(), id, &json, data.as_deref())?;
-            Ok(JSValueMakeUndefined(ctx))
-        });
-
-        for (name, kind) in [
-            ("shader", 0u8),
-            ("particleFunction", 1),
-            ("gridProgram", 2),
-            ("volumeFunction", 3),
-            ("postFunction", 4),
-            ("geometryFunction", 5),
-        ] {
-            let w = self.world.clone();
-            self.set_fn(eng, name, move |ctx, args| {
-                let n = args.first().map(|&v| val_to_string(ctx, v)).transpose()?.unwrap_or_default();
-                let c = args.get(1).map(|&v| val_to_string(ctx, v)).transpose()?.unwrap_or_default();
-                let h = args.get(2).map(|&v| val_to_string(ctx, v)).transpose()?.unwrap_or_default();
-                let mut wb = w.borrow_mut();
-                match kind {
-                    0 => wb.set_shader(&n, c, h),
-                    1 => wb.set_particle_fn(&n, c, h),
-                    2 => wb.set_grid_program(&n, c, h),
-                    3 => wb.set_volume_fn(&n, c, h),
-                    4 => wb.set_post_fn(&n, c, h),
-                    _ => wb.set_geometry_fn(&n, c, h),
-                }
-                Ok(JSValueMakeUndefined(ctx))
-            });
-        }
-
-        let w = self.world.clone();
-        self.set_fn(eng, "particleProgram", move |ctx, args| {
-            let n = args.first().map(|&v| val_to_string(ctx, v)).transpose()?.unwrap_or_default();
-            let em = args.get(1).map(|&v| val_to_string(ctx, v)).transpose()?.unwrap_or_default();
-            let up = args.get(2).map(|&v| val_to_string(ctx, v)).transpose()?.unwrap_or_default();
-            let h = args.get(3).map(|&v| val_to_string(ctx, v)).transpose()?.unwrap_or_default();
-            w.borrow_mut().set_particle_program(&n, em, up, h);
-            Ok(JSValueMakeUndefined(ctx))
-        });
-
-        let w = self.world.clone();
-        self.set_fn(eng, "particlesSpawn", move |ctx, args| {
-            let id = val_to_u32(ctx, *args.first().unwrap_or(&ptr::null()))?;
-            let data = typed_f32(ctx, *args.get(1).unwrap_or(&ptr::null()), "engine.particlesSpawn")?;
-            w.borrow_mut().spawn_particles(id, &data)?;
-            Ok(JSValueMakeUndefined(ctx))
-        });
-
-        let w = self.world.clone();
-        self.set_fn(eng, "densityGrid", move |ctx, args| {
-            let id = val_to_u32(ctx, *args.first().unwrap_or(&ptr::null()))?;
-            let j = args.get(1).map(|&v| val_to_json(ctx, v)).transpose()?.unwrap_or(serde_json::Value::Null);
-            let data = args
-                .get(2)
-                .copied()
-                .filter(|&v| !val_is_nullish(ctx, v))
-                .map(|v| typed_f32(ctx, v, "engine.densityGrid"))
-                .transpose()?;
-            api::density_grid(&mut w.borrow_mut(), id, &j, data.as_deref())?;
-            Ok(JSValueMakeUndefined(ctx))
-        });
-
-        let w = self.world.clone();
-        self.set_fn(eng, "gridSources", move |ctx, args| {
-            let id = val_to_u32(ctx, *args.first().unwrap_or(&ptr::null()))?;
-            let data = typed_f32(ctx, *args.get(1).unwrap_or(&ptr::null()), "engine.gridSources")?;
-            w.borrow_mut().add_grid_sources(id, &data)?;
-            Ok(JSValueMakeUndefined(ctx))
-        });
-
-        let w = self.world.clone();
-        self.set_fn(eng, "procedural", move |ctx, args| {
-            let id = val_to_u32(ctx, *args.first().unwrap_or(&ptr::null()))?;
-            let func = args.get(1).map(|&v| val_to_string(ctx, v)).transpose()?.unwrap_or_default();
-            let boxes = typed_f32(ctx, *args.get(2).unwrap_or(&ptr::null()), "engine.procedural boxes")?;
-            let data = typed_u32(ctx, *args.get(3).unwrap_or(&ptr::null()), "engine.procedural data")?;
-            w.borrow_mut().set_proc_geometry(id, func, boxes, data)?;
-            Ok(JSValueMakeUndefined(ctx))
-        });
-
-        let w = self.world.clone();
-        self.set_fn(eng, "proceduralAsset", move |ctx, args| {
-            let id = val_to_u32(ctx, *args.first().unwrap_or(&ptr::null()))?;
-            let func = args.get(1).map(|&v| val_to_string(ctx, v)).transpose()?.unwrap_or_default();
-            let uri = args.get(2).map(|&v| val_to_string(ctx, v)).transpose()?.unwrap_or_default();
-            w.borrow_mut().set_proc_asset(id, func, uri)?;
-            Ok(JSValueMakeUndefined(ctx))
-        });
-
-        for (name, kind) in [("material", 0u8), ("object", 1), ("light", 2), ("camera", 3)] {
-            let w = self.world.clone();
-            self.set_fn(eng, name, move |ctx, args| {
-                let id = val_to_u32(ctx, *args.first().unwrap_or(&ptr::null()))?;
-                let json = args.get(1).map(|&v| val_to_json(ctx, v)).transpose()?.unwrap_or(serde_json::Value::Null);
-                match kind {
-                    0 => api::material(&mut w.borrow_mut(), id, &json)?,
-                    1 => api::object(&mut w.borrow_mut(), id, &json)?,
-                    2 => api::light(&mut w.borrow_mut(), id, &json)?,
-                    _ => api::camera(&mut w.borrow_mut(), id, &json)?,
-                }
-                Ok(JSValueMakeUndefined(ctx))
-            });
-        }
-
-        let w = self.world.clone();
-        self.set_fn(eng, "transform", move |ctx, args| {
-            let id = val_to_u32(ctx, *args.first().unwrap_or(&ptr::null()))?;
-            let trs = typed_f32(ctx, *args.get(1).unwrap_or(&ptr::null()), "engine.transform")?;
-            api::transform(&mut w.borrow_mut(), id, &trs)?;
-            Ok(JSValueMakeUndefined(ctx))
-        });
-
-        let w = self.world.clone();
-        self.set_fn(eng, "instances", move |ctx, args| {
-            let id = val_to_u32(ctx, *args.first().unwrap_or(&ptr::null()))?;
-            let count = val_to_u32(ctx, *args.get(1).unwrap_or(&ptr::null()))?;
-            let m = args.get(2).copied().filter(|&v| !val_is_nullish(ctx, v)).map(|v| typed_f32(ctx, v, "engine.instances matrices")).transpose()?;
-            let c = args.get(3).copied().filter(|&v| !val_is_nullish(ctx, v)).map(|v| typed_f32(ctx, v, "engine.instances colors")).transpose()?;
-            let d = args.get(4).copied().filter(|&v| !val_is_nullish(ctx, v)).map(|v| typed_f32(ctx, v, "engine.instances customData")).transpose()?;
-            w.borrow_mut().set_instances(id, count, m, c, d)?;
-            Ok(JSValueMakeUndefined(ctx))
-        });
-
-        let w = self.world.clone();
-        self.set_fn(eng, "visible", move |ctx, args| {
-            let id = val_to_u32(ctx, *args.first().unwrap_or(&ptr::null()))?;
-            let vis = args.get(1).is_some_and(|&v| JSValueToBoolean(ctx, v));
-            w.borrow_mut().set_visible(id, vis)?;
-            Ok(JSValueMakeUndefined(ctx))
-        });
-
-        let w = self.world.clone();
-        self.set_fn(eng, "power", move |ctx, args| {
-            let id = val_to_u32(ctx, *args.first().unwrap_or(&ptr::null()))?;
-            let p = val_to_f64(ctx, *args.get(1).unwrap_or(&ptr::null()))?;
-            w.borrow_mut().set_power(id, p as f32)?;
-            Ok(JSValueMakeUndefined(ctx))
-        });
-
-        let w = self.world.clone();
-        self.set_fn(eng, "customData", move |ctx, args| {
-            let id = val_to_u32(ctx, *args.first().unwrap_or(&ptr::null()))?;
-            let j = args.get(1).map(|&v| val_to_json(ctx, v)).transpose()?.unwrap_or(serde_json::Value::Null);
-            let vec: Vec<f64> = j
-                .as_array()
-                .ok_or_else(|| JsErr::Type("engine.customData: expected array".into()))?
-                .iter()
-                .map(|x| x.as_f64().unwrap_or(f64::NAN))
-                .collect();
-            api::custom_data(&mut w.borrow_mut(), id, &vec)?;
-            Ok(JSValueMakeUndefined(ctx))
-        });
-
-        let w = self.world.clone();
-        self.set_fn(eng, "sway", move |ctx, args| {
-            let id = val_to_u32(ctx, *args.first().unwrap_or(&ptr::null()))?;
-            let j = args.get(1).copied().filter(|&v| !val_is_nullish(ctx, v)).map(|v| val_to_json(ctx, v)).transpose()?;
-            api::sway(&mut w.borrow_mut(), id, j.as_ref())?;
-            Ok(JSValueMakeUndefined(ctx))
-        });
-
-        let w = self.world.clone();
-        self.set_fn(eng, "animation", move |ctx, args| {
-            let id = val_to_u32(ctx, *args.first().unwrap_or(&ptr::null()))?;
-            let j = args.get(1).copied().filter(|&v| !val_is_nullish(ctx, v)).map(|v| val_to_json(ctx, v)).transpose()?;
-            api::animation(&mut w.borrow_mut(), id, j.as_ref())?;
-            Ok(JSValueMakeUndefined(ctx))
-        });
-
-        let (w, p) = (self.world.clone(), self.physics.clone());
-        self.set_fn(eng, "remove", move |ctx, args| {
-            let id = val_to_u32(ctx, *args.first().unwrap_or(&ptr::null()))?;
-            api::remove(&mut w.borrow_mut(), &mut p.borrow_mut(), id);
-            Ok(JSValueMakeUndefined(ctx))
-        });
-
-        let w = self.world.clone();
-        self.set_fn(eng, "environment", move |ctx, args| {
-            let json = args.first().map(|&v| val_to_json(ctx, v)).transpose()?.unwrap_or(serde_json::Value::Null);
-            api::environment(&mut w.borrow_mut(), &json)?;
-            Ok(JSValueMakeUndefined(ctx))
-        });
-
-        let w = self.world.clone();
-        self.set_fn(eng, "settings", move |ctx, args| {
-            let json = args.first().map(|&v| val_to_json(ctx, v)).transpose()?.unwrap_or(serde_json::Value::Null);
-            api::settings(&mut w.borrow_mut(), &json);
-            Ok(JSValueMakeUndefined(ctx))
-        });
-
+        self.install(eng, "engine.", hostfn::engine(&state));
         let key = JsStr::new("__engine");
         let mut exc: JSValueRef = ptr::null();
         JSObjectSetProperty(self.ctx, g, key.0, eng.cast(), 0, &mut exc);
@@ -1073,6 +692,31 @@ impl JscHost {
             return Err(format_exception(self.ctx, exc));
         }
         Ok(())
+    }
+
+    /// `fns` set on `target` as this engine's functions, each named `prefix` + its name in what it throws. One that
+    /// lends its time does so here (`Lent`), whichever function it is.
+    unsafe fn install(&self, target: JSObjectRef, prefix: &'static str, fns: Vec<hostfn::HostFn>) {
+        for f in fns {
+            let (name, budget) = (f.name, self.budget.clone());
+            self.set_fn(target, name, move |ctx, args| {
+                let _lent = f.lends.then(|| Lent::new(&budget));
+                let ret = (f.call)(&JscArgs { ctx, args, held: Cell::new(false) }).map_err(|e| match e.describe(&format!("{prefix}{}", f.name)) {
+                    (Some("TypeError"), m) => JsErr::Type(m),
+                    (Some(_), m) => JsErr::Range(m),
+                    (None, m) => JsErr::Message(m),
+                })?;
+                match ret {
+                    hostfn::Ret::None => Ok(JSValueMakeUndefined(ctx)),
+                    hostfn::Ret::Bool(b) => Ok(JSValueMakeBoolean(ctx, b)),
+                    hostfn::Ret::Num(n) => Ok(JSValueMakeNumber(ctx, n)),
+                    hostfn::Ret::Str(s) => Ok(JSValueMakeString(ctx, JsStr::new(&s).0)),
+                    hostfn::Ret::F32s(v) => make_f32_typed_array(ctx, v),
+                    hostfn::Ret::Bytes(v) => make_u8_typed_array(ctx, v),
+                    hostfn::Ret::Buffer(v) => make_array_buffer(ctx, v),
+                }
+            });
+        }
     }
 
     pub fn eval(&self, code: &str, url: &str) -> Result<JSValueRef> {

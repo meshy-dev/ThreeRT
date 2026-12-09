@@ -152,3 +152,13 @@ fn text_is_drawn_for_any_font_request() {
     }
     assert!(fonts::parse_shorthand("not a font").is_none());
 }
+
+/// A font reads back the same on both backends (`ctx.font` after it was set).
+#[test]
+fn a_font_is_written_the_same_on_both_backends() {
+    let css = |font: &str| fonts::parse_shorthand(font).unwrap().to_css();
+    assert_eq!(css("bold  20px   sans-serif"), "bold 20px sans-serif");
+    assert_eq!(css("italic 700 12.5px 'My Font', serif"), "italic bold 12.5px \"My Font\", serif");
+    assert_eq!(css("300 16px monospace"), "300 16px monospace");
+    assert_eq!(css("10px Arial"), "10px Arial");
+}

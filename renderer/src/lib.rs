@@ -30,6 +30,8 @@ pub mod scene;
 #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
 mod jsc_host;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod hostfn;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod script;
 pub mod skin;
 pub mod sample;

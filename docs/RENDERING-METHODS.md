@@ -77,6 +77,10 @@ webgpu/                        threert-webgpu        WebGPU (`navigator.gpu`) ov
   the portable backend draws text in built-in dots, and a font request the installed fonts cannot
   answer (an italic where no face is italic) is turned into one they can, where the shaper would
   otherwise end the process.
+  A script's canvas in the path tracer is kept by the host from one command list to the next
+  (`canvas2d.rs` `Canvases`: its pixels, state, path, gradients and patterns), so what is drawn after
+  a `getImageData` goes on from the state set before it; the script's side lets it go when the object
+  is collected, and the host keeps a bounded number.
 - A `webgpu` build **never links path-tracer code**: no ray-query kernels, OIDN, DLSS, MetalFX, sky
   baker, or voxel traversal.
 - A `path` build never links the WebGPU guest binding.

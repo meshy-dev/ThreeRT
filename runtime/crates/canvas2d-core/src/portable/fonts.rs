@@ -77,32 +77,9 @@ impl Default for ParsedFont {
 
 impl ParsedFont {
     pub fn to_css(&self) -> String {
-        let mut out = String::new();
-        if self.italic {
-            out.push_str("italic ");
-        } else if self.oblique {
-            out.push_str("oblique ");
-        }
-        if self.small_caps {
-            out.push_str("small-caps ");
-        }
-        if self.weight != 400 {
-            out.push_str(&format!("{} ", self.weight));
-        }
-        out.push_str(&format!("{}px ", self.size));
-        for (i, fam) in self.families.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            if fam.contains(' ') {
-                out.push('"');
-                out.push_str(fam);
-                out.push('"');
-            } else {
-                out.push_str(fam);
-            }
-        }
-        out
+        // (The same text as the other backend's: a font set on a canvas reads back alike on every platform. An
+        // oblique is kept as such here; there it is `italic` with `oblique` beside it.)
+        crate::css::font_shorthand(self.italic || self.oblique, self.oblique, self.weight, self.small_caps, self.size, &self.families)
     }
 
     pub fn cosmic_weight(&self) -> Weight {
