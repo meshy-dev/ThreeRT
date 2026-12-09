@@ -58,7 +58,7 @@ renderer/                      threert-render        (path tracer crate; unchang
 runtime/                       runtime/crates/*      threert-jsc, threert-rt, threert-canvas2d,
                                                      threert-net, threert-pocket-host
                                runtime/js/           web-platform globals (events, timers, window,
-                                                     Canvas 2D, net; never imports webgpu/ or renderer/)
+                                                     Canvas 2D, net, Web Audio; never imports webgpu/ or renderer/)
 webgpu/                        threert-webgpu        WebGPU (`navigator.gpu`) over wgpu for JSC,
                                                      window canvas + headless Offscreen (`webgpu-shot`)
                                webgpu/js/            JS WebGPU binding + runtime entrypoint

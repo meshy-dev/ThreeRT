@@ -179,7 +179,7 @@ npm run test:render                                                      # the r
 | Directory | What |
 |---|---|
 | [`renderer/`](renderer) | The engine: the Rust + wgpu path tracer, live viewport, denoiser, post, and an embedded QuickJS that runs scene code (`threert-render`); `voxel-core` and `physics-core` (Rapier) also build for wasm32 |
-| [`runtime/`](runtime) | The native runtime: the JavaScriptCore guest, web-platform globals (timers, fetch, WebSocket, storage, Canvas 2D), and the PocketJS host |
+| [`runtime/`](runtime) | The native runtime: the JavaScriptCore guest, web-platform globals (timers, fetch, WebSocket, storage, Canvas 2D, [Web Audio](docs/WEB-AUDIO.md)), and the PocketJS host |
 | [`webgpu/`](webgpu) | The `webgpu` renderer: `navigator.gpu` over wgpu, the sample, the headless `webgpu-shot`, and the Wayland wallpaper host |
 | [`packages/`](packages) | `@threert/scene`, `@threert/gameplay`, `@threert/voxel` |
 | [`scenes/`](scenes), [`games/`](games) | The reference catalog (Cornell box, material grid, Bistro, Zero-Day, …) and the playable content |
