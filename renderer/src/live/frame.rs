@@ -412,10 +412,6 @@ impl LiveCore {
         }
         // GPU time drives adaptive resolution / samples per frame: timestamps when available (no stall), else twice a
         // second a frame timed in isolation (idle GPU -> submit -> wait).
-        if self.reset {
-            self.lit_changed = 0;
-            self.reset_frame = self.frame;
-        }
         if self.reset || self.view.exposure_settings.ae2[3] <= 0.5 {
             self.adapted_exposure = self.view.exposure;
         }
@@ -602,7 +598,7 @@ impl LiveCore {
                     let settled = if self.lit_changed > 0 {
                         self.frame.wrapping_sub(self.lit_changed)
                     } else {
-                        self.frame.wrapping_sub(self.reset_frame)
+                        self.frame.wrapping_sub(self.cache_born)
                     };
                     let calm = ((settled.saturating_sub(20)) as f32 / 60.0).clamp(0.0, 1.0);
                     let lit_cap = if self.lit_changed > 0 && settled < 8 { 2.0 } else { CACHE_FRAMES_LIT };
