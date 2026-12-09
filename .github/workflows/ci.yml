@@ -53,11 +53,10 @@ jobs:
             if [ "$all" = true ] || grep -Ev "${3:-^$}" <<< "$files" | grep -Eq "$2"; then run=true; else run=false; fi
             echo "$1=$run" | tee -a "$GITHUB_OUTPUT"
           }
-          # The renderer's release build: the crate, its path dependencies (voxel-core, physics-core, third_party, and
-          # the runtime's Canvas 2D rasterizer with the workspace manifest its package inherits from) and the presets it
-          # embeds (src/files.rs); not the browser module's crate (renderer/web), which it does not build.
+          # The renderer's release build: the crate, its path dependencies (voxel-core, physics-core, third_party) and
+          # the presets it embeds (src/files.rs); not the browser module's crate (renderer/web), which it does not build.
           # Every Rust job runs for the toolchain (rust-toolchain.toml: the Rust they all build with).
-          job renderer '^(renderer/|presets/|runtime/crates/canvas2d-core/|runtime/Cargo\.toml$|rust-toolchain\.toml$)' '^renderer/web/'
+          job renderer '^(renderer/|presets/|rust-toolchain\.toml$)' '^renderer/web/'
           # voxel-core and its determinism check.
           job voxel '^(renderer/voxel-core/|tools/voxel-determinism\.ts$|rust-toolchain\.toml$)'
           # physics-core, the patched crates it builds with, its determinism check, and what that check builds of the
