@@ -81,7 +81,7 @@ fn glass_pane_surface(o: vec3<f32>, d: vec3<f32>, h: Hit, m: Material, width: f3
     s.metallic = clamp(metal, 0.0, 1.0);
     s.roughness = clamp(rough, 0.02, 1.0);
     s.specular = m.params.z;
-    s.emissive = m.emissive.rgb * mat_exp_scale(m) * object_at(oi * OBJECT_STRIDE).w;
+    s.emissive = m.emissive.rgb * no_tonemap_scale(m) * object_at(oi * OBJECT_STRIDE).w;
     s.front = front;
     s.card = false;
     s.anim = P.time.x - object_at(oi * OBJECT_STRIDE + 1u).w < 0.5;
@@ -113,7 +113,7 @@ fn glass_refl_shade(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> vec3<f32>
         rng = proc_normal(h);
         if (dot(rng, d) >= 0.0) { rng = -rng; }
         base = m.base_color.rgb;
-        em = m.emissive.rgb * mat_exp_scale(m) * object_at(r.info.y * OBJECT_STRIDE).w;
+        em = m.emissive.rgb * no_tonemap_scale(m) * object_at(r.info.y * OBJECT_STRIDE).w;
     } else {
         let td = tri_data(h.tri, h.inst, h.part);
         var e1 = td.e1;
@@ -137,7 +137,7 @@ fn glass_refl_shade(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> vec3<f32>
         base = m.base_color.rgb;
         if (has(F_TINT)) { base *= obj_tint(object_of(a)); }
         if (has(F_TEX) && m.tex0.x >= 0) { base *= srgb_to_linear(tex(m.tex0.x, uv, lod).rgb); }
-        em = emission(m, uv, lod) * obj_power(a);
+        em = emission(m, uv, lod) * no_tonemap_scale(m) * obj_power(a);
     }
     var rad = vec3<f32>(0.0);
     if (any(em > vec3<f32>(0.0)) && (front || !card)) { rad += em; }

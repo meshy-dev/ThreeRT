@@ -1,12 +1,20 @@
 //! macOS system `JavaScriptCore.framework` JIT script host (`#[cfg(target_os = "macos")]`).
 //!
-//! Links Apple's built-in `JavaScriptCore.framework` directly via its stable public C API (`<JavaScriptCore/JavaScript.h>`),
-//! adding zero third-party crates and keeping Linux / Windows / WebAssembly builds unaffected.
+//! Links Apple's built-in `JavaScriptCore.framework` directly via its C API (`<JavaScriptCore/JavaScript.h>`), adding
+//! zero third-party crates and keeping Linux / Windows / WebAssembly builds unaffected.
+//!
+//! The script's time budgets (script.rs: setup, event, frame) are kept with the framework's execution time limit,
+//! `JSContextGroupSetExecutionTimeLimit`. That one is not in the public headers: it is declared in WebKit's
+//! `JSContextRefPrivate.h` and exported by the system framework, and the public API has nothing that ends a running
+//! script. What this host does not have is QuickJS's cap on the script's memory (`THREERT_SCRIPT_MB`): JavaScriptCore
+//! offers none. `THREERT_JS=quickjs` runs a game under both limits.
 
-use crate::script::{engine_post_allowed, game_log, read_asset, EventOut, EVENT_MS, MAX_POST_BYTES, MAX_STORE_WRITE_BYTES, PRELUDE};
+use crate::script::{
+    engine_post_allowed, game_log, read_asset, EventOut, EVENT_MS, FRAME_MS, LEND_US, MAX_POST_BYTES, MAX_STORE_WRITE_BYTES, PRELUDE, SETUP_MS,
+};
 use crate::world::World;
 use anyhow::{anyhow, Result};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_int, c_uint, c_void, CString};
 use std::ptr;
 use std::rc::Rc;
@@ -30,6 +38,7 @@ type JSObjectCallAsFunctionCallback = unsafe extern "C" fn(
     exception: *mut JSValueRef,
 ) -> JSValueRef;
 type JSTypedArrayBytesDeallocator = unsafe extern "C" fn(bytes: *mut c_void, deallocator_context: *mut c_void);
+type JSShouldTerminateCallback = unsafe extern "C" fn(ctx: JSContextRef, context: *mut c_void) -> bool;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -65,6 +74,15 @@ const TYPED_FLOAT32: u32 = 7;
 extern "C" {
     static kJSClassDefinitionEmpty: JSClassDefinition;
 
+    fn JSContextGroupCreate() -> JSContextGroupRef;
+    fn JSContextGroupRelease(group: JSContextGroupRef);
+    fn JSContextGroupSetExecutionTimeLimit(
+        group: JSContextGroupRef,
+        limit: f64,
+        callback: Option<JSShouldTerminateCallback>,
+        context: *mut c_void,
+    );
+    fn JSContextGroupClearExecutionTimeLimit(group: JSContextGroupRef);
     fn JSGlobalContextCreateInGroup(group: JSContextGroupRef, global_object_class: JSClassRef) -> JSGlobalContextRef;
     fn JSGlobalContextRelease(ctx: JSGlobalContextRef);
     fn JSContextGetGlobalObject(ctx: JSContextRef) -> JSObjectRef;
@@ -476,8 +494,10 @@ unsafe fn format_exception(ctx: JSContextRef, exc: JSValueRef) -> anyhow::Error 
 }
 
 pub struct JscHost {
+    group: JSContextGroupRef,
     ctx: JSGlobalContextRef,
     fn_class: JSClassRef,
+    budget: Rc<Budget>,
     pub info: serde_json::Value,
     pub world: Rc<RefCell<World>>,
     pub voxels: Rc<RefCell<crate::voxel::VoxelWorld>>,
@@ -486,11 +506,68 @@ pub struct JscHost {
     pub posts: Rc<RefCell<Vec<String>>>,
 }
 
+/// The script's clock for one entry (script.rs `Budget`, as this engine keeps time: the group's execution time limit,
+/// which runs from the entry into the script and through the engine's calls it makes).
+struct Budget {
+    group: JSContextGroupRef,
+    /// The limit ran out and the script was ended.
+    up: Cell<bool>,
+    /// Engine time of this entry's voxel calls that the script has not been given back yet, and all it was lent, µs.
+    owed: Cell<u64>,
+    lent: Cell<u64>,
+}
+
+/// The engine's time inside a voxel call is not the script's (script.rs `Lent`): noted when the call returns or
+/// throws, up to `LEND_US` in all for the entry, and given back when the limit runs out (`time_is_up`).
+struct Lent<'a>(&'a Budget, Instant);
+
+impl<'a> Lent<'a> {
+    fn new(budget: &'a Budget) -> Self {
+        Lent(budget, Instant::now())
+    }
+}
+
+impl Drop for Lent<'_> {
+    fn drop(&mut self) {
+        let give = (self.1.elapsed().as_micros() as u64).min(LEND_US.saturating_sub(self.0.lent.get()));
+        self.0.owed.set(self.0.owed.get() + give);
+        self.0.lent.set(self.0.lent.get() + give);
+    }
+}
+
+/// The group's limit ran out (called on the script's thread, at its next loop or call). With engine time owed, the
+/// script runs on for that long; with none it is ended.
+unsafe extern "C" fn time_is_up(_ctx: JSContextRef, context: *mut c_void) -> bool {
+    let budget = &*(context as *const Budget);
+    let owed = budget.owed.replace(0);
+    if owed > 0 {
+        JSContextGroupSetExecutionTimeLimit(budget.group, owed as f64 / 1e6, Some(time_is_up), context);
+        return false;
+    }
+    budget.up.set(true);
+    true
+}
+
+struct TimeLimitGuard {
+    group: JSContextGroupRef,
+}
+
+impl Drop for TimeLimitGuard {
+    fn drop(&mut self) {
+        if !self.group.is_null() {
+            unsafe { JSContextGroupClearExecutionTimeLimit(self.group) };
+        }
+    }
+}
+
 impl Drop for JscHost {
     fn drop(&mut self) {
         unsafe {
             if !self.ctx.is_null() {
                 JSGlobalContextRelease(self.ctx);
+            }
+            if !self.group.is_null() {
+                JSContextGroupRelease(self.group);
             }
             if !self.fn_class.is_null() {
                 JSClassRelease(self.fn_class);
@@ -506,8 +583,14 @@ impl JscHost {
             def.finalize = Some(finalize_callback);
             def.call_as_function = Some(invoke_callback);
             let fn_class = JSClassCreate(&def);
-            let ctx = JSGlobalContextCreateInGroup(ptr::null(), ptr::null_mut());
+            let group = JSContextGroupCreate();
+            if group.is_null() {
+                JSClassRelease(fn_class);
+                return Err(anyhow!("JavaScriptCore: failed to create JSContextGroup"));
+            }
+            let ctx = JSGlobalContextCreateInGroup(group, ptr::null_mut());
             if ctx.is_null() {
+                JSContextGroupRelease(group);
                 JSClassRelease(fn_class);
                 return Err(anyhow!("JavaScriptCore: failed to create JSGlobalContext"));
             }
@@ -519,8 +602,10 @@ impl JscHost {
             let posts: Rc<RefCell<Vec<String>>> = Default::default();
 
             let mut host = Self {
+                group,
                 ctx,
                 fn_class,
+                budget: Rc::new(Budget { group, up: Cell::new(false), owed: Cell::new(0), lent: Cell::new(0) }),
                 info: serde_json::Value::Null,
                 world,
                 voxels,
@@ -529,12 +614,28 @@ impl JscHost {
                 posts,
             };
             host.install_globals()?;
-            host.eval(PRELUDE, "threert://prelude.js")?;
-            host.eval(bundle, "threert://bundle.js")?;
-            host.sync_if_present()?;
-            let desc = host.call_threert_str("describe", &[])?;
+            host.with_budget(SETUP_MS, || {
+                host.eval(PRELUDE, "threert://prelude.js")?;
+                host.eval(bundle, "threert://bundle.js")?;
+                host.sync_if_present()?;
+                Ok(())
+            })?;
+            let desc = host.with_budget(EVENT_MS, || host.call_threert_str("describe", &[]))?;
             host.info = serde_json::from_str(&desc)?;
             Ok(host)
+        }
+    }
+
+    /// One entry into the script, under its budget: a script still running when it is spent is ended, and the entry
+    /// fails with "interrupted". The host is as usable after as before.
+    fn with_budget<T>(&self, limit_ms: u64, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let b = &self.budget;
+        (b.up.set(false), b.owed.set(0), b.lent.set(0));
+        unsafe { JSContextGroupSetExecutionTimeLimit(self.group, limit_ms.max(1) as f64 / 1000.0, Some(time_is_up), Rc::as_ptr(b) as *mut c_void) };
+        let _guard = TimeLimitGuard { group: self.group };
+        match f() {
+            Err(e) if b.up.get() => Err(anyhow!("interrupted (the script's time is up: {limit_ms} ms): {e}")),
+            r => r,
         }
     }
 
@@ -650,21 +751,23 @@ impl JscHost {
             Ok(JSValueMakeUndefined(ctx))
         });
 
-        let (v, w, p) = (self.voxels.clone(), self.world.clone(), self.physics.clone());
+        let (v, w, p, b) = (self.voxels.clone(), self.world.clone(), self.physics.clone(), self.budget.clone());
         self.set_fn(eng, "voxelExplode", move |ctx, args| {
             let x = val_to_f64(ctx, *args.first().unwrap_or(&ptr::null()))?;
             let y = val_to_f64(ctx, *args.get(1).unwrap_or(&ptr::null()))?;
             let z = val_to_f64(ctx, *args.get(2).unwrap_or(&ptr::null()))?;
             let r = val_to_f64(ctx, *args.get(3).unwrap_or(&ptr::null()))?;
             let push = args.get(4).copied().filter(|&pv| !val_is_nullish(ctx, pv)).map(|pv| val_to_f64(ctx, pv)).transpose()?;
+            let _lent = Lent::new(&b);
             let out = api::voxel_explode(&mut v.borrow_mut(), &mut w.borrow_mut(), &mut p.borrow_mut(), x, y, z, r, push)?;
             let js = JsStr::new(&out);
             Ok(JSValueMakeString(ctx, js.0))
         });
 
-        let (v, w, p) = (self.voxels.clone(), self.world.clone(), self.physics.clone());
+        let (v, w, p, b) = (self.voxels.clone(), self.world.clone(), self.physics.clone(), self.budget.clone());
         self.set_fn(eng, "voxelEdit", move |ctx, args| {
             let json = args.first().map(|&x| val_to_json(ctx, x)).transpose()?.unwrap_or(serde_json::Value::Null);
+            let _lent = Lent::new(&b);
             let out = api::voxel_edit(&mut v.borrow_mut(), &mut w.borrow_mut(), &mut p.borrow_mut(), &json)?;
             let js = JsStr::new(&out);
             Ok(JSValueMakeString(ctx, js.0))
@@ -677,10 +780,11 @@ impl JscHost {
             Ok(JSValueMakeString(ctx, js.0))
         });
 
-        let (v, w, p) = (self.voxels.clone(), self.world.clone(), self.physics.clone());
+        let (v, w, p, b) = (self.voxels.clone(), self.world.clone(), self.physics.clone(), self.budget.clone());
         self.set_fn(eng, "voxelBodyEdit", move |ctx, args| {
             let body = val_to_f64(ctx, *args.first().unwrap_or(&ptr::null()))?;
             let json = args.get(1).map(|&x| val_to_json(ctx, x)).transpose()?.unwrap_or(serde_json::Value::Null);
+            let _lent = Lent::new(&b);
             let out = api::voxel_body_edit(&mut v.borrow_mut(), &mut w.borrow_mut(), &mut p.borrow_mut(), body, &json)?;
             let js = JsStr::new(&out);
             Ok(JSValueMakeString(ctx, js.0))
@@ -714,9 +818,10 @@ impl JscHost {
         let v = self.voxels.clone();
         self.set_fn(eng, "voxelDebris", move |ctx, _| make_f32_typed_array(ctx, v.borrow_mut().take_debris()));
 
-        let (v, w) = (self.voxels.clone(), self.world.clone());
+        let (v, w, b) = (self.voxels.clone(), self.world.clone(), self.budget.clone());
         self.set_fn(eng, "voxelFrame", move |ctx, args| {
             let dt = val_to_f64(ctx, *args.first().unwrap_or(&ptr::null()))?;
+            let _lent = Lent::new(&b);
             let out = api::voxel_frame(&mut v.borrow_mut(), &mut w.borrow_mut(), dt)?;
             let js = JsStr::new(&out);
             Ok(JSValueMakeString(ctx, js.0))
@@ -1050,7 +1155,7 @@ impl JscHost {
 
     pub fn setup(&self, room: &str, seed: Option<u32>) -> Result<f64> {
         let t = Instant::now();
-        unsafe {
+        self.with_budget(SETUP_MS, || unsafe {
             let rs = JsStr::new(room);
             let a0 = JSValueMakeString(self.ctx, rs.0);
             let a1 = match seed {
@@ -1059,7 +1164,8 @@ impl JscHost {
             };
             let _ = self.call_threert_str("setup", &[a0, a1])?;
             self.sync_if_present()?;
-        }
+            Ok(())
+        })?;
         Ok(t.elapsed().as_secs_f64() * 1000.0)
     }
 
@@ -1068,7 +1174,7 @@ impl JscHost {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0.0, |d| d.as_millis() as f64);
-        let json = unsafe {
+        let json = self.with_budget(EVENT_MS, || unsafe {
             let ks = JsStr::new(kind);
             let ps = JsStr::new(&payload.to_string());
             let args = [
@@ -1078,34 +1184,33 @@ impl JscHost {
             ];
             let res = self.call_threert_str("event", &args)?;
             self.sync_if_present()?;
-            res
-        };
-        let _ = EVENT_MS;
+            Ok(res)
+        })?;
         let v: serde_json::Value = serde_json::from_str(&json)?;
         let log: Vec<String> = serde_json::from_value(v["log"].clone()).unwrap_or_default();
         Ok(EventOut { log, seq: v["seq"].as_i64().unwrap_or(-1), ms: t.elapsed().as_secs_f64() * 1000.0 })
     }
 
     pub fn commit(&self, writes: &serde_json::Value, seq: i64) -> Result<()> {
-        unsafe {
+        self.with_budget(EVENT_MS, || unsafe {
             let ws = JsStr::new(&writes.to_string());
             let args = [JSValueMakeString(self.ctx, ws.0), JSValueMakeNumber(self.ctx, seq as f64)];
             let _ = self.call_threert_opt("commit", &args)?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn set_state(&self, state: &serde_json::Value, seq: i64) -> Result<()> {
-        unsafe {
+        self.with_budget(EVENT_MS, || unsafe {
             let ss = JsStr::new(&state.to_string());
             let args = [JSValueMakeString(self.ctx, ss.0), JSValueMakeNumber(self.ctx, seq as f64)];
             let _ = self.call_threert_opt("setState", &args)?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn state(&self) -> Result<(serde_json::Value, i64)> {
-        let s = unsafe { self.call_threert_str("state", &[])? };
+        let s = self.with_budget(EVENT_MS, || unsafe { self.call_threert_str("state", &[]) })?;
         let v: serde_json::Value = serde_json::from_str(&s)?;
         Ok((v["state"].clone(), v["seq"].as_i64().unwrap_or(0)))
     }
@@ -1114,24 +1219,24 @@ impl JscHost {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0.0, |d| d.as_millis() as f64);
-        unsafe {
+        self.with_budget(FRAME_MS, || unsafe {
             let args = [JSValueMakeNumber(self.ctx, t as f64), JSValueMakeNumber(self.ctx, now)];
             let _ = self.call_threert_opt("seek", &args)?;
             self.sync_if_present()?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn frame(&self, dt: f32) -> Result<()> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0.0, |d| d.as_millis() as f64);
-        unsafe {
+        self.with_budget(FRAME_MS, || unsafe {
             let args = [JSValueMakeNumber(self.ctx, dt as f64), JSValueMakeNumber(self.ctx, now)];
             let _ = self.call_threert_opt("frame", &args)?;
             self.sync_if_present()?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn host_messages(&self, messages: &[serde_json::Value]) -> Result<()> {
@@ -1142,29 +1247,29 @@ impl JscHost {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0.0, |d| d.as_millis() as f64);
         let list = serde_json::Value::Array(messages.to_vec()).to_string();
-        unsafe {
+        self.with_budget(EVENT_MS, || unsafe {
             let ls = JsStr::new(&list);
             let args = [JSValueMakeString(self.ctx, ls.0), JSValueMakeNumber(self.ctx, ts)];
             let _ = self.call_threert_opt("hostMessages", &args)?;
             self.sync_if_present()?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn outline(&self) -> Result<String> {
-        unsafe { self.call_threert_str("outline", &[]) }
+        self.with_budget(EVENT_MS, || unsafe { self.call_threert_str("outline", &[]) })
     }
 
     pub fn inspect(&self, name: &str) -> Result<String> {
-        unsafe {
+        self.with_budget(EVENT_MS, || unsafe {
             let ns = JsStr::new(name);
             let args = [JSValueMakeString(self.ctx, ns.0)];
             self.call_threert_str("inspect", &args)
-        }
+        })
     }
 
     pub fn edit(&self, name: &str, prop: &str, value: &serde_json::Value) -> Result<()> {
-        unsafe {
+        self.with_budget(EVENT_MS, || unsafe {
             let ns = JsStr::new(name);
             let ps = JsStr::new(prop);
             let vs = JsStr::new(&value.to_string());
@@ -1174,7 +1279,7 @@ impl JscHost {
                 JSValueMakeString(self.ctx, vs.0),
             ];
             let _ = self.call_threert_opt("edit", &args)?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }

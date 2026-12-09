@@ -639,15 +639,18 @@ fn mat_in_at(ti: u32, inst: u32, part: u32, u: f32, v: f32, view: vec3<f32>, lod
                  object_at(oi * OBJECT_STRIDE + 2u));
 }
 
-fn mat_exp_scale(m: Material) -> f32 {
-    if ((m.tex1.z & MAT_NO_TONEMAP) != 0 && P.misc.y > 0.0) {
-        return 1.0 / max(P.misc.y, 1e-6);
-    }
+// three.js `toneMapped: false` (MAT_NO_TONEMAP): what such a material shows is a display value, so where the camera
+// sees it its emission is divided by the frame's exposure scale (P.misc.y) and the exposure that follows gives the
+// value back. Only there. The light it sheds is its emission as the scene states it, whether a bounce finds it or an
+// emitter sample does (the two are weighed against each other, and the emitter table's weights are made from the
+// same value): scaled, a sign would light a street by day as thousands of its own power.
+fn no_tonemap_scale(m: Material) -> f32 {
+    if ((m.tex1.z & MAT_NO_TONEMAP) != 0 && P.misc.y > 0.0) { return 1.0 / max(P.misc.y, 1e-6); }
     return 1.0;
 }
 
 fn mat_base(m: Material) -> MatOut {
-    return MatOut(m.base_color.rgb, m.params.y, m.params.x, m.params.z, m.emissive.rgb * mat_exp_scale(m), vec3<f32>(0.0, 1.0, 0.0), m.base_color.a, false);
+    return MatOut(m.base_color.rgb, m.params.y, m.params.x, m.params.z, m.emissive.rgb, vec3<f32>(0.0, 1.0, 0.0), m.base_color.a, false);
 }
 
 // A_CUTOUT_PATHS: rays past the camera ray and its own light samples, off mirror-like paths (whose image is still seen), take
@@ -714,12 +717,12 @@ fn alpha_pass(ti: u32, inst: u32, part: u32, u: f32, v: f32, t: f32) -> bool {
     return alpha >= m.uv2.w;
 }
 
-// Emitted radiance at `uv`: factor x emissive map (pre-divided by exposure when `toneMapped: false`).
+// Emitted radiance at `uv`: factor x emissive map.
 fn emission(m: Material, uv: vec2<f32>, lod: f32) -> vec3<f32> {
     var em = m.emissive.rgb;
     if (all(em <= vec3<f32>(0.0))) { return em; }
     if (has(F_TEX) && m.tex1.x >= 0) { em *= srgb_to_linear(tex(m.tex1.x, uv, lod).rgb); }
-    return em * mat_exp_scale(m);
+    return em;
 }
 
 // `width` = ray-cone footprint (m) at the hit, for texture LOD.
@@ -779,9 +782,13 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
         }
     }
     s.emissive = emission(m, uv, lod) * obj_power(a);
-    // three.js MeshBasicMaterial: its colour to camera rays and mirror-like paths, lit by nothing, lighting nothing.
+    // Where what the surface shows is a display value (`no_tonemap_scale`): to the camera's own ray.
+    var shown = cur_depth == 0u;
+    // three.js MeshBasicMaterial: its colour to camera rays and mirror-like paths, lit by nothing, lighting nothing
+    // (so shown wherever it shows at all).
     if (has(F_UNLIT) && (m.tex1.z & MAT_UNLIT) != 0) {
-        s.emissive = select(vec3<f32>(0.0), base * mat_exp_scale(m), cur_depth == 0u || mirror_path);
+        s.emissive = select(vec3<f32>(0.0), base, cur_depth == 0u || mirror_path);
+        shown = true;
         base = vec3<f32>(0.0);
         spec = 0.0;
         metal = 0.0;
@@ -844,6 +851,7 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
             nvar_a2 *= clamp(length(n - ng) / max(pn_dev, 1e-4), 0.0, 1.0);
         }
     }
+    if (shown) { s.emissive *= no_tonemap_scale(m); }
     if (nvar_a2 > 0.0 && !(has(F_GLASS) && m.layer.x > 0.0 && rough < GLASS_DELTA)) {
         let rc = clamp(rough, 0.02, 1.0);
         let a2_new = min(rc * rc * rc * rc + nvar_a2, 0.25);
@@ -900,7 +908,7 @@ fn surface_proc(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
     var rough = m.params.y;
     var metal = m.params.x;
     var spec = m.params.z;
-    s.emissive = m.emissive.rgb * mat_exp_scale(m) * object_at(oi * OBJECT_STRIDE).w;
+    s.emissive = m.emissive.rgb * object_at(oi * OBJECT_STRIDE).w;
     s.anim = P.time.x - object_at(oi * OBJECT_STRIDE + 1u).w < 0.5;
     if (has(F_FUNC) && m.tex1.w > 0) {
         let near = cur_depth == 0u || mirror_path;
@@ -918,6 +926,7 @@ fn surface_proc(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
         n = f.normal;
         s.anim = s.anim || any(f.emissive > vec3<f32>(0.0)) || f.animated;
     }
+    if (cur_depth == 0u) { s.emissive *= no_tonemap_scale(m); }
     if (LIVE && approx(A_PATH_REG) && cur_depth >= 1u && !mirror_path && !(metal >= 0.99 && rough < DELTA_ROUGHNESS)) {
         rough = max(rough, min(0.16 * f32(cur_depth), 0.42));
     }

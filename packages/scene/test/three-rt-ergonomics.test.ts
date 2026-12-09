@@ -24,6 +24,7 @@ import {
   Scene,
   SceneBinding,
   SRGBColorSpace,
+  compatNotes,
   mergeBufferGeometries,
   mergeGeometries,
   type MaterialDesc,
@@ -156,6 +157,13 @@ test("mergeGeometries merges indexed and non-indexed geometries and exposes geo.
 test("thinWalled glass, toneMapped: false, and live shader uniform mutations sync cleanly", () => {
   const scene = new Scene();
   const thinWindow = new MeshPhysicalMaterial({ transmission: 1, ior: 1.5, thickness: 0, roughness: 0.02 });
+  const defaultGlass = new MeshPhysicalMaterial({ transmission: 1, ior: 1.5 });
+  assert.equal(defaultGlass.thickness, undefined, "thickness is unset until the scene states one");
+  assert.equal(defaultGlass.effectiveThinWalled, false, "a transmissive mesh with no thickness stated is a refracting volume");
+  defaultGlass.thickness = 0;
+  assert.equal(defaultGlass.effectiveThinWalled, true, "thickness = 0 is a thin pane");
+  defaultGlass.thinWalled = false;
+  assert.equal(defaultGlass.effectiveThinWalled, false, "thinWalled, when stated, decides");
   const solidBlock = new MeshPhysicalMaterial({
     transmission: 1,
     ior: 1.5,
@@ -216,4 +224,21 @@ test("thinWalled glass, toneMapped: false, and live shader uniform mutations syn
   assert.equal(matDelta.length, 1);
   assert.equal((matDelta[0][2] as MaterialDesc).shader?.params[0], 5.5);
   assert.equal(settingsDelta.length, 1);
+
+  // In-place vec4 element mutation (`uniforms.Tint.value[0] = ...`) is also caught without JSON.stringify:
+  (pulseBinding.uniforms!.Tint.value as number[])[0] = 0.25;
+  binding.sync();
+  const vecDelta = engine.take().filter((c) => c[0] === "material");
+  assert.equal(vecDelta.length, 1);
+  assert.equal((vecDelta[0][2] as MaterialDesc).shader?.params[4], 0.25);
+
+  // Unchanged frame produces zero material updates:
+  binding.sync();
+  assert.equal(engine.take().filter((c) => c[0] === "material").length, 0);
+
+  // Out-of-range Float32Array DataTexture emits a compatibility note instead of silently hiding clamping:
+  const beforeNotes = compatNotes().length;
+  const clampedTex = new DataTexture(new Float32Array([-5.0, 0.5, 12.0, 1.0]), 1, 1);
+  assert.deepEqual(Array.from(clampedTex.pixels), [0, 128, 255, 255]);
+  assert.ok(compatNotes().slice(beforeNotes).some((n) => n.includes("DataTexture Float32Array")));
 });

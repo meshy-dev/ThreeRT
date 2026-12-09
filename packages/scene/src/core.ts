@@ -1539,7 +1539,9 @@ export class MeshPhysicalMaterial extends MeshStandardMaterial {
   transmissionMap: Texture | null = null;
   ior = 1.5;
   specularIntensity = 1;
-  /** three.js slab thickness (m); `0` enables architectural thin-walled single-sheet glass (`effectiveThinWalled`). */
+  /** three.js slab thickness (m). Unset (the default here, where three.js has `0`): the mesh is the glass's volume and
+   *  rays refract through it, which is what a closed mesh needs. `0`: a single sheet standing for a thin pane
+   *  (`effectiveThinWalled`). A value above 0 is kept and reads as a volume, as unset does. */
   thickness?: number;
   /** Explicit thin-walled dielectric switch; overrides `thickness === 0` when defined. */
   thinWalled?: boolean;
@@ -2772,19 +2774,26 @@ export type RawPixelData = Uint8Array | Uint8ClampedArray | Float32Array;
 function normalizeRgbaPixels(raw: RawPixelData, width: number, height: number): Uint8Array {
   const n = width * height;
   if (raw instanceof Float32Array) {
+    let clamped = false;
+    const toByte = (v: number): number => {
+      if (!(v >= -1e-3 && v <= 1 + 1e-3)) clamped = true;
+      return Math.round(Math.min(1, Math.max(0, Number.isFinite(v) ? v : 0)) * 255);
+    };
     if (raw.length === n * 4) {
       const out = new Uint8Array(n * 4);
-      for (let i = 0; i < raw.length; i++) out[i] = Math.round(Math.min(1, Math.max(0, raw[i])) * 255);
+      for (let i = 0; i < raw.length; i++) out[i] = toByte(raw[i]);
+      if (clamped) compatNote("unsupported", "DataTexture Float32Array values outside 0..1 (clamped: a texture holds 8 bits a channel)");
       return out;
     }
     if (raw.length === n * 3) {
       const out = new Uint8Array(n * 4);
       for (let p = 0; p < n; p++) {
-        out[p * 4] = Math.round(Math.min(1, Math.max(0, raw[p * 3])) * 255);
-        out[p * 4 + 1] = Math.round(Math.min(1, Math.max(0, raw[p * 3 + 1])) * 255);
-        out[p * 4 + 2] = Math.round(Math.min(1, Math.max(0, raw[p * 3 + 2])) * 255);
+        out[p * 4] = toByte(raw[p * 3]);
+        out[p * 4 + 1] = toByte(raw[p * 3 + 1]);
+        out[p * 4 + 2] = toByte(raw[p * 3 + 2]);
         out[p * 4 + 3] = 255;
       }
+      if (clamped) compatNote("unsupported", "DataTexture Float32Array values outside 0..1 (clamped: a texture holds 8 bits a channel)");
       return out;
     }
     throw new RangeError(`DataTexture: ${raw.length} floats are not ${width}x${height} RGBA/RGB pixels`);

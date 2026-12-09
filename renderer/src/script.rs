@@ -398,9 +398,9 @@ pub enum GameCode<'a> {
 }
 
 /// Time budgets per entry point (ms): building a scene may take a while, events and frames may not.
-const SETUP_MS: u64 = 120_000;
+pub(crate) const SETUP_MS: u64 = 120_000;
 pub(crate) const EVENT_MS: u64 = 1_000;
-const FRAME_MS: u64 = 50;
+pub(crate) const FRAME_MS: u64 = 50;
 
 /// The host channel's queue (`__host_post`): the most messages it holds until the app takes them (a session nobody
 /// drains, a render node's, keeps the first of them and drops the rest), and the most bytes of one.
@@ -538,7 +538,7 @@ pub(crate) fn preload_model(uri: &str, sets_json: Option<&str>) -> bool {
 /// benchmark level, the 30 x 30 m cut, takes 115 ms of engine time, so two of those fit; a frame that spends more in
 /// the engine than that is a hitch of a quarter of a second whatever the script does, and a script that keeps asking
 /// is then ended at its budget like one that spins.
-const LEND_US: u64 = 250_000;
+pub(crate) const LEND_US: u64 = 250_000;
 
 /// The script's clock for one entry: its deadline in µs since the host's epoch (0: none), checked by the interrupt
 /// handler, and the engine time lent to it so far.
@@ -2084,6 +2084,43 @@ mod tests {
         assert!(format!("{err}").contains("engine.material"), "{err}");
         // still usable afterwards
         assert!(h.setup("r", None).is_ok());
+    }
+
+    /// The host a game gets by default (JavaScriptCore on macOS, QuickJS elsewhere) keeps the budgets, whichever
+    /// engine it is: a frame script that spins is ended and the host goes on; one that spends 150 ms in voxel edits,
+    /// three times its budget, runs to its end (the engine's time is lent); one that spins after its edits is ended.
+    #[test]
+    fn the_default_host_keeps_the_budgets() {
+        let bundle = r#"
+            let mode = "";
+            const box = [0.5, 0.5, 0.5, 5.5, 1.5, 5.5];
+            globalThis.__threert = {
+                describe: () => JSON.stringify({ handlers: [], frame: true, keys: {} }),
+                setup: (room) => { mode = room; return "{}"; },
+                frame: () => {
+                    if (mode.startsWith("edits")) {
+                        for (const t = __host_now(); __host_now() - t < 150; ) {
+                            __engine.voxelEdit({ op: "carve", box });
+                            __engine.voxelEdit({ op: "add", box, material: 1 });
+                        }
+                    }
+                    if (mode.endsWith("spin")) for (;;) {}
+                },
+            };
+        "#;
+        let h = ScriptHost::new(bundle).unwrap();
+        *h.voxels.borrow_mut() = crate::voxel::VoxelWorld::of_blocks(&[([0, 0, 0], [64, 16, 64], Some((0, 0)), true)], &mut h.world.borrow_mut(), &mut h.physics.borrow_mut());
+        h.setup("edits", None).unwrap();
+        h.frame(0.016).unwrap();
+        for mode in ["spin", "edits-spin"] {
+            h.setup(mode, None).unwrap();
+            let t = Instant::now();
+            let err = h.frame(0.016).unwrap_err();
+            assert!(format!("{err}").contains("interrupted"), "{} {mode}: {err}", h.engine_name());
+            assert!(t.elapsed().as_millis() < 2000, "{} {mode}: ended after {} ms", h.engine_name(), t.elapsed().as_millis());
+        }
+        h.setup("", None).unwrap();
+        h.frame(0.016).unwrap();
     }
 
     #[test]

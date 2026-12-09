@@ -960,7 +960,7 @@ fn emit_target_ph_em(p: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, v: vec3<f32>, ba
     let m = material_at(material_of(a, em.inst));
     let pw = obj_power(a);
     if (pw <= 0.0) { return 0.0; }
-    var le = luminance(m.emissive.rgb) * mat_exp_scale(m) * pw;
+    var le = luminance(m.emissive.rgb) * pw;
     if (le <= 0.0) {
         if (has(F_FUNC) && m.tex1.w > 0) { le = max(pw, 1e-3); } else { return 0.0; }
     }
@@ -1013,9 +1013,7 @@ fn draw_emitter_ris(x: vec3<f32>, n: vec3<f32>, m: u32, sf: Surface, lb: Lobes, 
             if (m > 1u) { g = abs(dot(ln, l)) * luminance(eval_bsdf(sf, lb, v, l)) / d2; }
             // The target: emitted luminance x power (the entry's weight over the area and the light LOD it was weighed
             // with) x G. The weight: the target over the density of the point.
-            let a_em = emitter_attrs(em);
-            let m_em = material_at(material_of(a_em, em.inst));
-            ph = pk.w / (e.w * emitter_lod(em)) * mat_exp_scale(m_em) * g;
+            ph = pk.w / (e.w * emitter_lod(em)) * g;
         }
         let pdf_a = pk.p / (0.5 * a2);
         let w = ph / pdf_a;

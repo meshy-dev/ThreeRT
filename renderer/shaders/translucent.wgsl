@@ -79,6 +79,8 @@
     if (has(F_FUNC) && m.tex1.w > 0) {
         r = translucent_material_function(m.tex1.w - 1, mat_in_at(ti, inst, 0u, b.x, b.y, view, lod), m, r);
     }
+    // (This pass draws what the camera sees.)
+    r.emissive *= no_tonemap_scale(m);
     return r;
 }
 

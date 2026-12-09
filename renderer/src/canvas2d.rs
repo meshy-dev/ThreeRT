@@ -221,20 +221,25 @@ pub fn measure_text(font_str: &str, text: &str) -> f64 {
 /// Execute a batch of Canvas 2D JSON commands onto a `width x height` unpremultiplied RGBA8 buffer.
 /// `base` (when given and matching `width * height * 4`) seeds the canvas before running `cmds_json`.
 pub fn rasterize(width: u32, height: u32, base: Option<&[u8]>, cmds_json: &str) -> Result<Vec<u8>> {
-    let w = width.clamp(1, 8192);
-    let h = height.clamp(1, 8192);
     let cmds: Vec<Value> = if cmds_json.trim().is_empty() {
         Vec::new()
     } else {
         serde_json::from_str(cmds_json).map_err(|e| anyhow!("canvas2d commands: {e}"))?
     };
+    Ok(rasterize_cmds(width, height, base, &cmds))
+}
+
+/// Execute pre-parsed Canvas 2D commands without a JSON serialize/parse roundtrip.
+pub fn rasterize_cmds(width: u32, height: u32, base: Option<&[u8]>, cmds: &[Value]) -> Vec<u8> {
+    let w = width.clamp(1, 8192);
+    let h = height.clamp(1, 8192);
     #[cfg(target_os = "macos")]
     {
-        Ok(macos::rasterize(w, h, base, &cmds))
+        macos::rasterize(w, h, base, cmds)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        Ok(portable::rasterize(w, h, base, &cmds))
+        portable::rasterize(w, h, base, cmds)
     }
 }
 
@@ -560,8 +565,7 @@ pub fn render_hud(width: u32, height: u32, scale: f32, hud: &Value) -> Vec<u8> {
         }
     }
 
-    let cmds_str = Value::Array(cmds).to_string();
-    rasterize(width.max(1), height.max(1), None, &cmds_str).unwrap_or_else(|_| vec![0u8; (width.max(1) * height.max(1) * 4) as usize])
+    rasterize_cmds(width.max(1), height.max(1), None, &cmds)
 }
 
 // ================================================================================================
@@ -1645,7 +1649,7 @@ mod macos {
 // Portable software rasterizer (Linux / Windows / headless CI)
 // ================================================================================================
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(not(target_os = "macos"), test))]
 mod portable {
     use super::{parse_css_color, parse_css_font, ParsedFont};
     use base64::Engine;
@@ -1831,52 +1835,38 @@ mod portable {
         }
         let inv = st.ctm.invert();
         let (ix0, iy0, ix1, iy1) = (x0 as u32, y0 as u32, x1 as u32, y1 as u32);
-        // 2x2 supersampled scanline winding / parity test.
+        // 2x2 supersampled scanline winding / parity test. A pixel's four samples are counted before it is blended,
+        // once: blended a row of samples at a time, a pixel the path covers whole came out 3/4 opaque.
+        let crossings = |sy: f64| -> Vec<(f64, i32)> {
+            let mut xs: Vec<(f64, i32)> = Vec::new();
+            for p in polys.iter().filter(|p| p.len() >= 2) {
+                for i in 0..p.len() {
+                    let (ax, ay) = p[i];
+                    let (bx, by) = p[(i + 1) % p.len()];
+                    if (ay <= sy && by > sy) || (by <= sy && ay > sy) {
+                        let t = (sy - ay) / (by - ay);
+                        xs.push((ax + t * (bx - ax), if by > ay { 1 } else { -1 }));
+                    }
+                }
+            }
+            xs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            xs
+        };
+        let inside = |xs: &[(f64, i32)], sx: f64| -> bool {
+            let left = xs.iter().take_while(|c| c.0 <= sx);
+            if evenodd { left.count() & 1 == 1 } else { left.map(|c| c.1).sum::<i32>() != 0 }
+        };
         for py in iy0..iy1 {
-            for sub_y in [0.25, 0.75] {
-                let sy = py as f64 + sub_y;
-                let mut xs: Vec<(f64, i32)> = Vec::new();
-                for p in polys {
-                    if p.len() < 2 {
-                        continue;
-                    }
-                    for i in 0..p.len() {
-                        let (ax, ay) = p[i];
-                        let (bx, by) = p[(i + 1) % p.len()];
-                        if (ay <= sy && by > sy) || (by <= sy && ay > sy) {
-                            let t = (sy - ay) / (by - ay);
-                            xs.push((ax + t * (bx - ax), if by > ay { 1 } else { -1 }));
-                        }
-                    }
-                }
-                if xs.is_empty() {
-                    continue;
-                }
-                xs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                for px in ix0..ix1 {
-                    let mut hits = 0;
-                    for sub_x in [0.25, 0.75] {
-                        let sx = px as f64 + sub_x;
-                        let mut wind = 0i32;
-                        let mut count = 0u32;
-                        for &(ix, dir) in &xs {
-                            if ix > sx {
-                                break;
-                            }
-                            wind += dir;
-                            count += 1;
-                        }
-                        let inside = if evenodd { (count & 1) == 1 } else { wind != 0 };
-                        if inside {
-                            hits += 1;
-                        }
-                    }
-                    if hits > 0 {
-                        let cov = (hits as f64) * 0.25; // accumulate across the 2 sub_y passes (0.5 max each)
-                        let col = eval_paint(&st.fill, grads, inv, px as f64 + 0.5, py as f64 + 0.5);
-                        let off = ((py * w + px) * 4) as usize;
-                        blend_over(&mut buf[off..off + 4], col, st.alpha * cov);
-                    }
+            let rows = [crossings(py as f64 + 0.25), crossings(py as f64 + 0.75)];
+            if rows.iter().all(Vec::is_empty) {
+                continue;
+            }
+            for px in ix0..ix1 {
+                let hits = rows.iter().flat_map(|xs| [0.25, 0.75].map(|sub_x| inside(xs, px as f64 + sub_x))).filter(|&hit| hit).count();
+                if hits > 0 {
+                    let col = eval_paint(&st.fill, grads, inv, px as f64 + 0.5, py as f64 + 0.5);
+                    let off = ((py * w + px) * 4) as usize;
+                    blend_over(&mut buf[off..off + 4], col, st.alpha * hits as f64 * 0.25);
                 }
             }
         }
@@ -1892,36 +1882,59 @@ mod portable {
     ) {
         let half = (st.line_width * 0.5 * (st.ctm.a.hypot(st.ctm.b) + st.ctm.c.hypot(st.ctm.d)) * 0.5).max(0.5);
         let inv = st.ctm.invert();
-        for (pts, closed) in polys {
-            if pts.len() < 2 {
-                continue;
+        // The stroke's coverage of a pixel is its nearest segment's, and the pixel is blended once: where two segments
+        // both reach (every joint, most of a curve's short segments) a translucent stroke is not drawn twice. Each
+        // segment visits its own box only, so the work follows the stroke's area and not its bounds'.
+        let segs: Vec<(f64, f64, f64, f64)> = polys
+            .iter()
+            .filter(|(pts, _)| pts.len() >= 2)
+            .flat_map(|(pts, closed)| {
+                let n = if *closed { pts.len() } else { pts.len() - 1 };
+                (0..n).map(move |i| (pts[i].0, pts[i].1, pts[(i + 1) % pts.len()].0, pts[(i + 1) % pts.len()].1))
+            })
+            .filter(|s| s.0.is_finite() && s.1.is_finite() && s.2.is_finite() && s.3.is_finite())
+            .collect();
+        let pad = half + 1.0;
+        let (cx0, cy0) = (st.clip[0].max(0.0), st.clip[1].max(0.0));
+        let (cx1, cy1) = (st.clip[2].min(w as f64), st.clip[3].min(h as f64));
+        // (A box in pixels, clipped: x0, y0, x1, y1, empty when a first is not below its second.)
+        let clipped = |x0: f64, y0: f64, x1: f64, y1: f64| -> (u32, u32, u32, u32) {
+            ((x0 - pad).floor().max(cx0) as u32, (y0 - pad).floor().max(cy0) as u32, (x1 + pad).ceil().min(cx1).max(0.0) as u32, (y1 + pad).ceil().min(cy1).max(0.0) as u32)
+        };
+        let bounds = segs.iter().fold((f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY), |b, s| {
+            (b.0.min(s.0.min(s.2)), b.1.min(s.1.min(s.3)), b.2.max(s.0.max(s.2)), b.3.max(s.1.max(s.3)))
+        });
+        if segs.is_empty() {
+            return;
+        }
+        let (ix0, iy0, ix1, iy1) = clipped(bounds.0, bounds.1, bounds.2, bounds.3);
+        if ix1 <= ix0 || iy1 <= iy0 {
+            return;
+        }
+        let bw = (ix1 - ix0) as usize;
+        let mut cover = vec![0u8; bw * (iy1 - iy0) as usize];
+        for &(ax, ay, bx, by) in &segs {
+            let (sx0, sy0, sx1, sy1) = clipped(ax.min(bx), ay.min(by), ax.max(bx), ay.max(by));
+            let (vx, vy) = (bx - ax, by - ay);
+            let l2 = vx * vx + vy * vy;
+            for py in sy0..sy1 {
+                for px in sx0..sx1 {
+                    let (cx, cy) = (px as f64 + 0.5, py as f64 + 0.5);
+                    let t = if l2 > 1e-9 { (((cx - ax) * vx + (cy - ay) * vy) / l2).clamp(0.0, 1.0) } else { 0.0 };
+                    let d = (cx - (ax + t * vx)).hypot(cy - (ay + t * vy));
+                    let c = ((half + 0.5 - d).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let at = &mut cover[(py - iy0) as usize * bw + (px - ix0) as usize];
+                    *at = (*at).max(c);
+                }
             }
-            let n = if *closed { pts.len() } else { pts.len() - 1 };
-            for i in 0..n {
-                let (ax, ay) = pts[i];
-                let (bx, by) = pts[(i + 1) % pts.len()];
-                let x0 = ax.min(bx) - half - 1.0;
-                let y0 = ay.min(by) - half - 1.0;
-                let x1 = ax.max(bx) + half + 1.0;
-                let y1 = ay.max(by) + half + 1.0;
-                let ix0 = x0.floor().max(st.clip[0]).max(0.0) as u32;
-                let iy0 = y0.floor().max(st.clip[1]).max(0.0) as u32;
-                let ix1 = x1.ceil().min(st.clip[2]).min(w as f64) as u32;
-                let iy1 = y1.ceil().min(st.clip[3]).min(h as f64) as u32;
-                let (vx, vy) = (bx - ax, by - ay);
-                let l2 = vx * vx + vy * vy;
-                for py in iy0..iy1 {
-                    for px in ix0..ix1 {
-                        let (cx, cy) = (px as f64 + 0.5, py as f64 + 0.5);
-                        let t = if l2 > 1e-9 { (((cx - ax) * vx + (cy - ay) * vy) / l2).clamp(0.0, 1.0) } else { 0.0 };
-                        let d = (cx - (ax + t * vx)).hypot(cy - (ay + t * vy));
-                        let cov = (half + 0.5 - d).clamp(0.0, 1.0);
-                        if cov > 0.0 {
-                            let col = eval_paint(&st.stroke, grads, inv, cx, cy);
-                            let off = ((py * w + px) * 4) as usize;
-                            blend_over(&mut buf[off..off + 4], col, st.alpha * cov);
-                        }
-                    }
+        }
+        for py in iy0..iy1 {
+            for px in ix0..ix1 {
+                let c = cover[(py - iy0) as usize * bw + (px - ix0) as usize];
+                if c > 0 {
+                    let col = eval_paint(&st.stroke, grads, inv, px as f64 + 0.5, py as f64 + 0.5);
+                    let off = ((py * w + px) * 4) as usize;
+                    blend_over(&mut buf[off..off + 4], col, st.alpha * c as f64 / 255.0);
                 }
             }
         }
@@ -2347,5 +2360,53 @@ mod tests {
         assert_eq!(px.len(), 320 * 180 * 4);
         let non_zero_alpha = px.chunks_exact(4).filter(|p| p[3] > 0).count();
         assert!(non_zero_alpha > 400, "HUD overlay should paint panels and crosshair ({non_zero_alpha} pixels)");
+    }
+
+    /// The rasterizer of the platforms without CoreGraphics, run here on every platform: what the two tests above ask
+    /// of the platform's own (`canvas2d_rasterizes_...`, and script.rs's `headless_canvas2d_draws_...`), and a stroke.
+    #[test]
+    fn the_portable_rasterizer_fills_whole_pixels_opaque_and_strokes_a_joint_once() {
+        let cmds = vec![
+            json!(["fillStyle", "#102040"]),
+            json!(["fillRect", 0, 0, 128, 64]),
+            json!(["fillStyle", "#ff2060"]),
+            json!(["fillRect", 0, 0, 128, 16]),
+            json!(["font", "bold 24px sans-serif"]),
+            json!(["fillStyle", "#ffffff"]),
+            json!(["textAlign", "center"]),
+            json!(["textBaseline", "middle"]),
+            json!(["fillText", "海风A1", 64, 40]),
+        ];
+        let px = portable::rasterize(128, 64, None, &cmds);
+        let at = |px: &[u8], w: usize, x: usize, y: usize| -> [u8; 4] { px[(y * w + x) * 4..(y * w + x) * 4 + 4].try_into().unwrap() };
+        assert_eq!(px.len(), 128 * 64 * 4);
+        // (A second fill over the first: a fill that left its pixels 3/4 opaque showed the first through.)
+        assert_eq!(at(&px, 128, 8, 4), [255, 32, 96, 255]);
+        assert_eq!(at(&px, 128, 4, 60), [16, 32, 64, 255]);
+        let ink = (26..54).flat_map(|y| (16..112).map(move |x| (x, y))).filter(|&(x, y)| at(&px, 128, x, y)[0] > 160).count();
+        assert!(ink > 30, "glyph ink: {ink} bright pixels");
+        assert!(portable::measure_text(&parse_css_font("bold 24px sans-serif"), "海风A1") > 24.0);
+
+        let cmds = vec![
+            json!(["fillStyle", "#123456"]),
+            json!(["fillRect", 0, 0, 64, 32]),
+            json!(["font", "bold 18px sans-serif"]),
+            json!(["fillStyle", "#00ffcc"]),
+            json!(["textAlign", "center"]),
+            json!(["textBaseline", "middle"]),
+            json!(["fillText", "海风CAFE", 32, 16]),
+        ];
+        let px = portable::rasterize(64, 32, None, &cmds);
+        assert_eq!(at(&px, 64, 0, 0), [0x12, 0x34, 0x56, 0xff]);
+        let bright = px.chunks_exact(4).filter(|p| p[1] > 180).count();
+        assert!(bright > 15, "text pixels: {bright}");
+
+        // A translucent stroke is as opaque at a corner, where two of its segments meet, as along a side.
+        let cmds = vec![json!(["strokeStyle", "rgba(255,255,255,0.5)"]), json!(["lineWidth", 6]), json!(["strokeRect", 16, 16, 32, 24])];
+        let px = portable::rasterize(64, 56, None, &cmds);
+        let (side, corner) = (at(&px, 64, 32, 16), at(&px, 64, 16, 16));
+        assert_eq!(side, [255, 255, 255, 128]);
+        assert_eq!(corner, side);
+        assert_eq!(at(&px, 64, 32, 28)[3], 0, "the rectangle's inside is not stroked");
     }
 }

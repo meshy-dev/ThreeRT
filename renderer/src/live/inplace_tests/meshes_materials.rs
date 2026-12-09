@@ -1257,6 +1257,85 @@ fn thin_walled_glass_and_unmapped_emission_preserve_straight_rays_and_display_br
         (cx_solid_plane - cx_ref).abs() > 8.0,
         "single-interface refractive plane bends background significantly (cx={cx_solid_plane:.2} vs ref={cx_ref:.2})"
     );
+
+    // 3. `toneMapped: false` on an emissive material: at EV100 = 10 the camera still sees it bright, and the wall
+    //    beside it is lit by its emission as the scene states it, not by 1024 times that (the exposure's inverse is
+    //    what the camera's own ray is given, and no bounce or emitter sample).
+    let gi_world = |tone_mapped: bool| {
+        let mut w = World::default();
+        let cam = serde_json::from_value(serde_json::json!({
+            "fov": 45, "near": 0.1, "far": 100, "exposure": { "mode": "manual", "ev100": 10.0 }
+        }))
+        .unwrap();
+        w.set_object(9, "cam".into(), None, Kind::Camera(cam), true, false).unwrap();
+        w.set_transform(9, Vec3::new(0.0, 0.0, 3.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        w.set_settings(crate::world::Settings { camera: Some(9), ..Default::default() });
+        // Left: a diffuse white wall facing the camera (x = -1.6..-0.1, z = -0.2).
+        w.set_geometry(
+            1,
+            crate::world::Geometry {
+                positions: vec![-1.6, -1.5, -0.2, -0.1, -1.5, -0.2, -0.1, 1.5, -0.2, -1.6, 1.5, -0.2],
+                normals: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+                uvs: vec![0.0; 8],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                groups: vec![],
+                colors: vec![],
+            },
+        )
+        .unwrap();
+        let wall_mat: crate::desc::Material = serde_json::from_value(serde_json::json!({
+            "name": "wall", "color": [0.9, 0.9, 0.9], "opacity": 1.0, "metalness": 0.0, "roughness": 1.0,
+            "emissive": [0.0, 0.0, 0.0], "emissiveIntensity": 0.0, "doubleSided": true
+        }))
+        .unwrap();
+        w.set_material(1, wall_mat);
+        w.set_object(1, "wall".into(), None, Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+
+        // Right: a small emitter turned toward both the camera and the wall (x = 0.35..0.95).
+        w.set_geometry(
+            2,
+            crate::world::Geometry {
+                positions: vec![0.35, -0.5, 0.4, 0.95, -0.5, -0.1, 0.95, 0.5, -0.1, 0.35, 0.5, 0.4],
+                normals: vec![-0.64, 0.0, 0.77, -0.64, 0.0, 0.77, -0.64, 0.0, 0.77, -0.64, 0.0, 0.77],
+                uvs: vec![0.0; 8],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                groups: vec![],
+                colors: vec![],
+            },
+        )
+        .unwrap();
+        let em_mat: crate::desc::Material = serde_json::from_value(serde_json::json!({
+            "name": "lamp", "color": [0.0, 0.0, 0.0], "opacity": 1.0, "metalness": 0.0, "roughness": 1.0,
+            "emissive": [1.0, 0.25, 0.1], "emissiveIntensity": 2.0, "doubleSided": true, "toneMapped": tone_mapped
+        }))
+        .unwrap();
+        w.set_material(2, em_mat);
+        w.set_object(2, "lamp".into(), None, Kind::Mesh { geometry: 2, material: 2, own_blas: false, materials: vec![] }, false, false).unwrap();
+        w
+    };
+    let p_gi_unmapped = picture(&mut open(&gi_world(false)).unwrap(), 16);
+    let p_gi_mapped = picture(&mut open(&gi_world(true)).unwrap(), 16);
+    let region_luma = |px: &[u8], x0: usize, x1: usize| -> f64 {
+        let mut s = 0.0;
+        let mut n = 0usize;
+        for y in 20..34 {
+            for x in x0..x1 {
+                let i = (y * 96 + x) * 4;
+                s += (px[i] as f64 + px[i + 1] as f64 + px[i + 2] as f64) / 3.0;
+                n += 1;
+            }
+        }
+        s / n.max(1) as f64
+    };
+    // (Columns 56..74: the emitter. Columns 16..40: the wall.)
+    assert!(
+        region_luma(&p_gi_unmapped, 56, 74) > region_luma(&p_gi_mapped, 56, 74) + 30.0,
+        "the camera sees a `toneMapped: false` emitter bright at EV100 = 10"
+    );
+    assert!(
+        (region_luma(&p_gi_unmapped, 16, 40) - region_luma(&p_gi_mapped, 16, 40)).abs() < 2.5,
+        "the wall is lit alike by the emitter with `toneMapped: false` and without"
+    );
 }
 
 

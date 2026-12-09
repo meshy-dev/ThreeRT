@@ -766,11 +766,12 @@ fn write_blit_size(
     );
 }
 
+/// Whether a HUD description (`packages/gameplay/src/hud.ts`) has anything `canvas2d::render_hud` draws: items, a
+/// crosshair, or a message with a title.
 fn hud_has_items(hud: &serde_json::Value) -> bool {
-    let Some(obj) = hud.as_object() else { return false };
-    ["topLeft", "top", "topRight", "left", "center", "right", "bottom"]
-        .iter()
-        .any(|k| obj.get(*k).and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty()))
+    hud["items"].as_array().is_some_and(|a| !a.is_empty())
+        || hud["crosshair"].is_object()
+        || hud["message"]["title"].as_str().is_some_and(|t| !t.is_empty())
 }
 
 fn refresh_hud(s: &mut State) {
@@ -943,8 +944,11 @@ fn frame(s: &mut State, cmds: &mpsc::Receiver<Cmd>, services: &mut dyn HostServi
         }
         services.post(p);
         if p["t"] == "hud" {
-            s.last_hud = Some(p["hud"].clone());
-            hud_changed = true;
+            // (Drawn again only when it differs: a paint fills and uploads the whole window's pixels.)
+            if s.last_hud.as_ref() != Some(&p["hud"]) {
+                s.last_hud = Some(p["hud"].clone());
+                hud_changed = true;
+            }
             if args.hud_log {
                 eprintln!("hud: {}", p["hud"]);
                 for (item, title, rows) in crate::host::hud_selectables(&p["hud"]) {
@@ -1445,5 +1449,14 @@ mod tests {
         let _ = g.device.poll(wgpu::PollType::wait_indefinitely());
         drop(surface);
         unsafe { CFRelease(layer) };
+    }
+
+    #[test]
+    fn a_hud_with_items_a_crosshair_or_a_message_is_drawn() {
+        assert!(!hud_has_items(&serde_json::json!({})));
+        assert!(!hud_has_items(&serde_json::json!({ "items": [], "message": { "title": "" } })));
+        assert!(hud_has_items(&serde_json::json!({ "items": [{ "type": "text", "anchor": "top-left", "text": "214 km/h" }] })));
+        assert!(hud_has_items(&serde_json::json!({ "crosshair": { "style": "cross", "gap": 0.2 } })));
+        assert!(hud_has_items(&serde_json::json!({ "message": { "title": "LAP 2 / 3" } })));
     }
 }
