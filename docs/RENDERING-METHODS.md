@@ -77,6 +77,11 @@ webgpu/                        threert-webgpu        WebGPU (`navigator.gpu`) ov
   the portable backend draws text in built-in dots, and a font request the installed fonts cannot
   answer (an italic where no face is italic) is turned into one they can, where the shaper would
   otherwise end the process.
+  Text is drawn as glyph outlines on both backends, so it is stroked, condensed to a `maxWidth`,
+  turned with the transform and clipped as any path is. **Fonts**: the system's, and the font files
+  of a directory given with `add_font_dir`. The path tracer gives it the game's `<assets>/fonts` and
+  the host's `THREERT_FONTS`: text that names one of their families is drawn with the same font on a
+  Mac and on a Linux render node, which has whatever fonts its image has (none: the dots).
   A script's canvas in the path tracer is kept by the host from one command list to the next
   (`canvas2d.rs` `Canvases`: its pixels, state, path, gradients and patterns), so what is drawn after
   a `getImageData` goes on from the state set before it; the script's side lets it go when the object

@@ -153,6 +153,60 @@ fn text_is_drawn_for_any_font_request() {
     assert!(fonts::parse_shorthand("not a font").is_none());
 }
 
+/// Text is drawn as any path is, on both backends: stroked (an outline, not a filled glyph), condensed to a
+/// `maxWidth`, turned with the transform, and kept inside the clip.
+#[test]
+fn text_is_stroked_condensed_turned_and_clipped() {
+    // The box of the ink (x0, y0, x1, y1) and how many pixels it is.
+    fn ink(s: &Surface) -> ((usize, usize, usize, usize), usize) {
+        let (w, h) = (s.width as usize, s.height as usize);
+        let mut px = vec![0u8; w * h * 4];
+        s.image_data(0, 0, w, h, &mut px);
+        let (mut b, mut n) = ((w, h, 0, 0), 0);
+        for (i, p) in px.chunks_exact(4).enumerate().filter(|(_, p)| p[3] > 128) {
+            let _ = p;
+            let (x, y) = (i % w, i / w);
+            b = (b.0.min(x), b.1.min(y), b.2.max(x + 1), b.3.max(y + 1));
+            n += 1;
+        }
+        (b, n)
+    }
+    let text = utf16("HHHH");
+    let draw = |set: &dyn Fn(&mut threert_canvas2d_core::Draw), max_width: Option<f64>, use_: Use2, x: f64, y: f64| {
+        let mut s = Surface::canvas(240, 240);
+        let mut d = s.draw().unwrap();
+        d.cv.state.set_font(fonts::parse_shorthand("bold 40px sans-serif").unwrap());
+        d.cv.state.fill = Paint::color(1.0, 1.0, 1.0, 1.0);
+        d.cv.state.stroke = Paint::color(1.0, 1.0, 1.0, 1.0);
+        d.cv.state.line_width = 1.0;
+        set(&mut d);
+        d.draw_text(&text, x, y, max_width, use_);
+        ink(&s)
+    };
+    let ((x0, y0, x1, y1), filled) = draw(&|_| {}, None, Use2::Fill, 20.0, 60.0);
+    let (width, height) = (x1 - x0, y1 - y0);
+    assert!(width > 60 && height > 20 && height < 45 && filled > 800, "the line: {width} x {height}, {filled} pixels");
+    let (_, stroked) = draw(&|_| {}, None, Use2::Stroke, 20.0, 60.0);
+    assert!(stroked > 60 && stroked * 2 < filled, "stroked text is its outline: {stroked} pixels against {filled} filled");
+    let ((cx0, _, cx1, _), _) = draw(&|_| {}, Some(width as f64 / 2.0), Use2::Fill, 20.0, 60.0);
+    assert!((cx1 - cx0) * 10 <= width * 6, "condensed to half: {} of {width}", cx1 - cx0);
+    // A quarter turn clockwise about (120, 20): the line runs down the canvas.
+    let ((tx0, ty0, tx1, ty1), _) = draw(&|d| d.cv.state.ctm = Mat { a: 0.0, b: 1.0, c: -1.0, d: 0.0, tx: 120.0, ty: 20.0 }, None, Use2::Fill, 0.0, 0.0);
+    assert!((ty1 - ty0) * 10 >= width * 9 && (tx1 - tx0) * 10 <= height * 12, "turned: {} x {} of {width} x {height}", tx1 - tx0, ty1 - ty0);
+    let ((kx0, _, kx1, _), _) = draw(
+        &|d| {
+            let m = d.cv.state.ctm;
+            d.cv.path.rect(&m, 0.0, 0.0, (x0 + width / 2) as f64, 240.0);
+            d.cv.clip(None, false);
+        },
+        None,
+        Use2::Fill,
+        20.0,
+        60.0,
+    );
+    assert!(kx0 == x0 && kx1 <= x0 + width / 2 + 1, "clipped at half: {kx0}..{kx1} of {x0}..{x1}");
+}
+
 /// A font reads back the same on both backends (`ctx.font` after it was set).
 #[test]
 fn a_font_is_written_the_same_on_both_backends() {

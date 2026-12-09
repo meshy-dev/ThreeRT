@@ -6,8 +6,10 @@
 //! The script's time budgets (script.rs: setup, event, frame) are kept with the framework's execution time limit,
 //! `JSContextGroupSetExecutionTimeLimit`. That one is not in the public headers: it is declared in WebKit's
 //! `JSContextRefPrivate.h` and exported by the system framework, and the public API has nothing that ends a running
-//! script. What this host does not have is QuickJS's cap on the script's memory (`THREERT_SCRIPT_MB`): JavaScriptCore
-//! offers none. `THREERT_JS=quickjs` runs a game under both limits.
+//! script. The script's memory has QuickJS's cap too (`THREERT_SCRIPT_MB`, 1 GiB), kept less closely: the framework
+//! has no limit to set, so the heap's size (`JSGetMemoryUsageStatistics`, JSBasePrivate.h) is read each time a slice
+//! of the entry's time runs out, every tenth of a second of the script's running, and a script over the cap is ended
+//! there. It can be over by what it allocates in a slice.
 
 use crate::hostfn;
 use crate::script::{EventOut, EVENT_MS, FRAME_MS, LEND_US, PRELUDE, SETUP_MS};
@@ -85,6 +87,9 @@ extern "C" {
         context: *mut c_void,
     );
     fn JSContextGroupClearExecutionTimeLimit(group: JSContextGroupRef);
+    /// (JSBasePrivate.h.) An object of the heap's numbers: `heapSize` (bytes, with what its objects hold outside it,
+    /// a typed array's buffer among them), `heapCapacity`, `extraMemorySize`, `objectCount`, ...
+    fn JSGetMemoryUsageStatistics(ctx: JSContextRef) -> JSObjectRef;
     fn JSGlobalContextCreateInGroup(group: JSContextGroupRef, global_object_class: JSClassRef) -> JSGlobalContextRef;
     fn JSGlobalContextRelease(ctx: JSGlobalContextRef);
     fn JSContextGetGlobalObject(ctx: JSContextRef) -> JSObjectRef;
@@ -529,11 +534,39 @@ pub struct JscHost {
 /// which runs from the entry into the script and through the engine's calls it makes).
 struct Budget {
     group: JSContextGroupRef,
+    ctx: Cell<JSContextRef>,
     /// The limit ran out and the script was ended.
     up: Cell<bool>,
+    /// What is left of the entry's time when the slice running now is spent, µs (the limit is set a slice at a
+    /// time, `SLICE_US` at most, so that the heap is looked at while a long entry runs), and the slice's length.
+    left: Cell<u64>,
+    slice: Cell<u64>,
     /// Engine time of this entry's voxel calls that the script has not been given back yet, and all it was lent, µs.
     owed: Cell<u64>,
     lent: Cell<u64>,
+    /// The most the script's heap may hold, bytes (`THREERT_SCRIPT_MB`, as QuickJS's limit), and whether it held
+    /// more and the script was ended for it.
+    heap_cap: Cell<u64>,
+    heap_over: Cell<bool>,
+}
+
+/// How long a script runs between two looks at its heap, µs of its time.
+const SLICE_US: u64 = 100_000;
+
+/// The bytes the script's heap holds (its objects and what they hold outside it), by the engine's own count.
+unsafe fn heap_bytes(ctx: JSContextRef) -> u64 {
+    let stats = JSGetMemoryUsageStatistics(ctx);
+    if stats.is_null() {
+        return 0;
+    }
+    let key = JsStr::new("heapSize");
+    let mut exc: JSValueRef = ptr::null();
+    let v = JSObjectGetProperty(ctx, stats, key.0, &mut exc);
+    if v.is_null() || !exc.is_null() {
+        return 0;
+    }
+    let n = JSValueToNumber(ctx, v, &mut exc);
+    if n.is_finite() && n > 0.0 { n as u64 } else { 0 }
 }
 
 /// The engine's time inside a voxel call is not the script's (script.rs `Lent`): noted when the call returns or
@@ -554,17 +587,31 @@ impl Drop for Lent<'_> {
     }
 }
 
-/// The group's limit ran out (called on the script's thread, at its next loop or call). With engine time owed, the
-/// script runs on for that long; with none it is ended.
-unsafe extern "C" fn time_is_up(_ctx: JSContextRef, context: *mut c_void) -> bool {
+/// A slice of the entry's time ran out (called on the script's thread, at its next loop or call). A script whose heap
+/// is over its cap is ended. Else, with time left for the entry, or engine time owed to it, the script runs on for the
+/// next slice; with none it is ended.
+unsafe extern "C" fn time_is_up(ctx: JSContextRef, context: *mut c_void) -> bool {
     let budget = &*(context as *const Budget);
-    let owed = budget.owed.replace(0);
-    if owed > 0 {
-        JSContextGroupSetExecutionTimeLimit(budget.group, owed as f64 / 1e6, Some(time_is_up), context);
-        return false;
+    if heap_bytes(if ctx.is_null() { budget.ctx.get() } else { ctx }) > budget.heap_cap.get() {
+        budget.heap_over.set(true);
+        return true;
     }
-    budget.up.set(true);
-    true
+    let left = budget.left.get() + budget.owed.replace(0);
+    if left == 0 {
+        budget.up.set(true);
+        return true;
+    }
+    budget.arm(left, context);
+    false
+}
+
+impl Budget {
+    /// The next slice of an entry that has `left` µs: the limit set to it, the rest kept for after.
+    unsafe fn arm(&self, left: u64, context: *mut c_void) {
+        let slice = left.min(SLICE_US);
+        (self.slice.set(slice), self.left.set(left - slice));
+        JSContextGroupSetExecutionTimeLimit(self.group, slice as f64 / 1e6, Some(time_is_up), context);
+    }
 }
 
 struct TimeLimitGuard {
@@ -624,7 +671,18 @@ impl JscHost {
                 group,
                 ctx,
                 fn_class,
-                budget: Rc::new(Budget { group, up: Cell::new(false), owed: Cell::new(0), lent: Cell::new(0) }),
+                budget: Rc::new(Budget {
+                    group,
+                    ctx: Cell::new(ctx.cast_const()),
+                    up: Cell::new(false),
+                    left: Cell::new(0),
+                    slice: Cell::new(0),
+                    owed: Cell::new(0),
+                    lent: Cell::new(0),
+                    // (1 GiB, or THREERT_SCRIPT_MB: script.rs `load` has the same for QuickJS.)
+                    heap_cap: Cell::new((std::env::var("THREERT_SCRIPT_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1024)) << 20),
+                    heap_over: Cell::new(false),
+                }),
                 info: serde_json::Value::Null,
                 world,
                 voxels,
@@ -645,14 +703,21 @@ impl JscHost {
         }
     }
 
+    /// (Tests: the cap on the script's heap, MB.)
+    #[cfg(test)]
+    pub(crate) fn set_heap_cap_mb(&self, mb: u64) {
+        self.budget.heap_cap.set(mb << 20);
+    }
+
     /// One entry into the script, under its budget: a script still running when it is spent is ended, and the entry
     /// fails with "interrupted". The host is as usable after as before.
     fn with_budget<T>(&self, limit_ms: u64, f: impl FnOnce() -> Result<T>) -> Result<T> {
         let b = &self.budget;
-        (b.up.set(false), b.owed.set(0), b.lent.set(0));
-        unsafe { JSContextGroupSetExecutionTimeLimit(self.group, limit_ms.max(1) as f64 / 1000.0, Some(time_is_up), Rc::as_ptr(b) as *mut c_void) };
+        (b.up.set(false), b.heap_over.set(false), b.owed.set(0), b.lent.set(0));
+        unsafe { b.arm(limit_ms.max(1) * 1000, Rc::as_ptr(b) as *mut c_void) };
         let _guard = TimeLimitGuard { group: self.group };
         match f() {
+            Err(e) if b.heap_over.get() => Err(anyhow!("out of memory (the script's heap is over {} MB): {e}", b.heap_cap.get() >> 20)),
             Err(e) if b.up.get() => Err(anyhow!("interrupted (the script's time is up: {limit_ms} ms): {e}")),
             r => r,
         }

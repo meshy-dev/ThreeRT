@@ -419,6 +419,12 @@ static ASSET_ROOT: std::sync::RwLock<Option<std::path::PathBuf>> = std::sync::Rw
 /// Where `__engine.readAsset` reads (the host's `--assets`).
 pub fn set_asset_root(root: &std::path::Path) {
     *ASSET_ROOT.write().unwrap() = Some(root.to_path_buf());
+    // Fonts for the script's canvases and the HUD: the game's (`<assets>/fonts/*.ttf|otf|ttc`) and the host's
+    // (`THREERT_FONTS`, a directory). Text that names one of their families is drawn with it on every platform, so a
+    // sign reads the same in a window on a Mac and from a render node that has no fonts of its own.
+    for dir in [Some(root.join("fonts")), std::env::var_os("THREERT_FONTS").map(std::path::PathBuf::from)].into_iter().flatten().filter(|d| d.is_dir()) {
+        crate::canvas2d::add_fonts(&dir);
+    }
 }
 
 /// `__engine.readAsset(path)`: a file under the asset root, whole, as an ArrayBuffer (a streamed city's tiles, baked data
@@ -805,6 +811,16 @@ impl ScriptHost {
     /// Loads a game bundle explicitly in the sandboxed QuickJS runtime (time-budgeted interrupt handler, memory cap).
     pub fn new_quickjs(bundle: &str) -> Result<ScriptHost> {
         Self::load(|ctx| ctx.eval::<(), _>(bundle))
+    }
+
+    /// (Tests: the cap on the script's memory, MB; `THREERT_SCRIPT_MB` outside them.)
+    #[cfg(test)]
+    fn set_memory_cap_mb(&self, mb: usize) {
+        match &self.backend {
+            Backend::QuickJs(q) => q.rt.set_memory_limit(mb << 20),
+            #[cfg(target_os = "macos")]
+            Backend::Jsc(j) => j.set_heap_cap_mb(mb as u64),
+        }
     }
 
     /// Active JavaScript engine identifier (`"jsc"` or `"quickjs"`).
@@ -1991,6 +2007,40 @@ mod tests {
         }
         h.setup("", None).unwrap();
         h.frame(0.016).unwrap();
+    }
+
+    /// A script that holds more memory than its cap is ended, in either engine (QuickJS refuses the allocation;
+    /// JavaScriptCore's heap is looked at as the script runs), and the host goes on.
+    #[test]
+    fn a_script_over_its_memory_cap_is_ended() {
+        let bundle = r#"
+            let mode = "";
+            globalThis.__threert = {
+                describe: () => JSON.stringify({ handlers: [], frame: true, keys: {} }),
+                setup: (room) => { mode = room; return "{}"; },
+                frame: () => {
+                    if (mode === "arrays" || mode === "objects") {
+                        const keep = [];
+                        for (let i = 0; i < 40; i++) keep.push(mode === "arrays" ? new Uint8Array(1 << 20).fill(1) : Array.from({ length: 1 << 17 }, (_, k) => ({ k })));
+                        for (;;) {}
+                    }
+                },
+            };
+        "#;
+        for h in [ScriptHost::new(bundle).unwrap(), ScriptHost::new_quickjs(bundle).unwrap()] {
+            h.set_memory_cap_mb(16);
+            for mode in ["arrays", "objects"] {
+                h.setup(mode, None).unwrap();
+                let t = Instant::now();
+                let err = format!("{:#}", h.frame(0.016).unwrap_err());
+                // (QuickJS at its limit may not have the memory to make the error that says so: the entry fails with
+                // an exception that is null.)
+                assert!(err.to_lowercase().contains("memory") || (h.engine_name() == "quickjs" && err.contains("Null")), "{} {mode}: {err}", h.engine_name());
+                assert!(t.elapsed().as_millis() < 2000, "{} {mode}: {} ms", h.engine_name(), t.elapsed().as_millis());
+            }
+            h.setup("", None).unwrap();
+            h.frame(0.016).unwrap();
+        }
     }
 
     /// The host's functions are one table (hostfn.rs), and a script engine is how their arguments are read: the two

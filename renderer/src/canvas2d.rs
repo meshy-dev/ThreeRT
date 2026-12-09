@@ -186,6 +186,11 @@ pub fn text_metrics(font: &str, text: &str, align: &str) -> [f64; 12] {
     })
 }
 
+/// The font files of `dir` beside the system's: a canvas's text can ask for their families by name (`add_font_dir`).
+pub fn add_fonts(dir: &std::path::Path) {
+    canvas2d_core::add_font_dir(dir);
+}
+
 /// A CSS font as a canvas keeps it (`ctx.font` reads back the serialized value), or None for a value that is not a
 /// CSS font, which a canvas ignores.
 pub fn font_css(font: &str) -> Option<String> {

@@ -30,20 +30,33 @@ pub fn register() {
     *loaded = Some(dir);
 }
 
-/// Whether there is any face to draw text with (the system's or a bundled one). Without one, text is drawn in the
-/// built-in dots (bitfont.rs).
+/// Whether there is any face to draw text with (the system's, a bundled one, one of a directory given with
+/// `add_dir`). Without one, text is drawn in the built-in dots (bitfont.rs).
 pub fn has_faces() -> bool {
-    !no_faces_for_test() && with_font_system(|fs| fs.db().faces().next().is_some())
+    with_font_system(|fs| fs.db().faces().next().is_some())
 }
 
-/// (Tests of the fontless path on a machine that has fonts: THREERT_C2D_NO_FONTS, read once.)
-fn no_faces_for_test() -> bool {
-    static OFF: OnceLock<bool> = OnceLock::new();
-    *OFF.get_or_init(|| std::env::var_os("THREERT_C2D_NO_FONTS").is_some())
+/// The fonts of `dir` (`.ttf`, `.otf`, `.ttc`) beside the ones there are: text can then ask for their families by
+/// name, and a generic family may be answered by one of them. Once a directory.
+pub fn add_dir(dir: &std::path::Path) {
+    static ADDED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let mut added = ADDED.lock().unwrap_or_else(|e| e.into_inner());
+    if !added.iter().any(|d| d == dir) {
+        added.push(dir.to_path_buf());
+        with_font_system(|fs| fs.db_mut().load_fonts_dir(dir));
+    }
 }
 
 pub fn with_font_system<R>(f: impl FnOnce(&mut FontSystem) -> R) -> R {
-    let lock = FONT_SYSTEM.get_or_init(|| Mutex::new(FontSystem::new()));
+    // (THREERT_C2D_NO_SYSTEM_FONTS: the machine's own fonts are not looked for, as on a render node that has none.
+    // What `add_dir` and the bundle's directory give is all there is.)
+    let lock = FONT_SYSTEM.get_or_init(|| {
+        Mutex::new(if std::env::var_os("THREERT_C2D_NO_SYSTEM_FONTS").is_some() {
+            FontSystem::new_with_locale_and_db("en-US".into(), cosmic_text::fontdb::Database::new())
+        } else {
+            FontSystem::new()
+        })
+    });
     let mut fs = lock.lock().unwrap_or_else(|e| e.into_inner());
     f(&mut fs)
 }

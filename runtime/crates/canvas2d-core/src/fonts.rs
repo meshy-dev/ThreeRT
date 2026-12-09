@@ -498,6 +498,29 @@ pub fn set_dir(dir: PathBuf) {
 }
 
 /// Register the bundled fonts with CoreText for this process (idempotent, any thread).
+/// The fonts of `dir` (`.ttf`, `.otf`, `.ttc`) beside the ones there are: text can then ask for their families by
+/// name. Once a directory. (Registered for the process, as the bundle's are.)
+pub fn add_dir(dir: &std::path::Path) {
+    static ADDED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let mut added = ADDED.lock().unwrap();
+    if added.iter().any(|d| d == dir) {
+        return;
+    }
+    added.push(dir.to_path_buf());
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| matches!(p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(), Some("ttf" | "otf" | "ttc")))
+        .collect();
+    files.sort();
+    for f in &files {
+        if let Some(url) = CFURL::from_file_path(f) {
+            // (False for a font that is registered already: fine.)
+            let _ = unsafe { CTFontManagerRegisterFontsForURL(&url, CTFontManagerScope::Process, std::ptr::null_mut()) };
+        }
+    }
+}
+
 pub fn register() {
     REGISTER.call_once(|| {
         let Some(dir) = FONT_DIR.lock().unwrap().clone() else { return };

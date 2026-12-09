@@ -79,6 +79,12 @@ pub fn set_font_dir(dir: std::path::PathBuf) {
     fonts::set_dir(dir);
 }
 
+/// The font files of `dir` beside the system's and the bundle's (a game's own fonts, a host's): their families can be
+/// asked for by name on every platform, which is how a text comes out the same on a Mac and on a Linux render node.
+pub fn add_font_dir(dir: &std::path::Path) {
+    fonts::add_dir(dir);
+}
+
 /// Register the bundled fonts (process scope). Idempotent; also done lazily on first font use.
 pub fn ensure_fonts() {
     fonts::register();
