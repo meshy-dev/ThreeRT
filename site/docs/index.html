@@ -74,6 +74,7 @@
     <span class="eyebrow">Docs · Getting started</span>
     <h1 class="h-1">Write three.js-style code.<br><span class="mute">Get it traced.</span></h1>
     <p class="lede">A ThreeRT game is a TypeScript file. The client runs it and path-traces the scene it builds; the same file runs as three.js in a browser. This page takes you from the client to a game on your phone.</p>
+    <p class="fine">Making a desk pet, a screensaver or an overlay with three.js? That is <a href="desktop/">Desktop apps</a>.</p>
   </div>
 </header>
 
@@ -86,6 +87,7 @@
     <a href="#package">5 · Packages, publishing</a>
     <a href="#reference">6 · Reference</a>
     <a href="rendering/">Rendering settings →</a>
+    <a href="desktop/">Desktop apps →</a>
     <a class="ext" href="https://github.com/meshy-dev/ThreeRT/tree/main/docs" rel="noopener">All docs on GitHub ↗</a>
   </nav>
 
@@ -209,6 +211,7 @@ export default defineGame({
       <h2>Reference</h2>
       <p>The engine is open source, and its documents live with the code.</p>
       <div class="refs">
+        <a href="desktop/"><b>Desktop apps</b><span>Desk pets, screensavers and overlays in three.js, as small native Mac apps: window kinds, the page–host bridge, the Mac’s own icons and sounds, tests, signing</span></a>
         <a href="rendering/"><b>Rendering settings</b><span>Resolution, denoisers and upscalers (ThreeRT’s, MetalFX, DLSS, FSR), latency: in the clients and in code</span></a>
         <a href="https://github.com/meshy-dev/ThreeRT/blob/main/docs/RENDERING-METHODS.md" rel="noopener"><b>Renderers: path, webgpu, and native scene-graph renderers</b><span>What each way of running keeps of three.js: hardware path tracing (path), three.js’s own WebGPU renderer without a browser (webgpu), and a native renderer for its scene graph on hardware with neither</span></a>
         <a href="https://github.com/meshy-dev/ThreeRT/blob/main/docs/RUNTIME.md" rel="noopener"><b>Runtime</b><span>How scene code runs in the engine: setup, handlers, world handlers, frame scripts, physics</span></a>

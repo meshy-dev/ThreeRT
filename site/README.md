@@ -59,6 +59,7 @@ The markup is repeated in each page; change it in all of them (the privacy page 
 | `index.html` | The landing page (below). |
 | `download/` | The five clients, a card each (below), then how a client loads a game: `threert dev`, scan, traced and live. |
 | `docs/` | Getting started: install the client, open an example, write a scene, the dev loop with the `threert` CLI, the package format and publishing to threert.app, links to the reference documents in `docs/` on GitHub. |
+| `docs/desktop/` | Desktop apps: desk pets, screensavers and overlays in three.js as native Mac apps on the desktop host of [threert/examples](https://github.com/threert/examples). Written from that repository's code (`hosts/desktop/src/{lib,bridge,mac}.rs`, `build.mjs`, the apps, `bench/README.md`) and ThreeRT's `docs/OS-ASSETS.md` and `docs/WEB-AUDIO.md`: window kinds, the bridge as reference tables, frames on demand, `ThreeRT.os`, Web Audio, Rapier, three recipes (each built and run headless against the examples' commit the page names), tests and recordings, signing, sizes, the Electron numbers, the examples. Re-check it when the host's bridge changes. |
 | `blog/` | The blog: an index (`blog/index.html`, a row per post, newest first) and a directory a post (`blog/ps3/`). A post is the docs article layout (contents on the left) with its own figures drawn in HTML and SVG, its own `og:image` and `og:type` article. The first: three.js on a Sony PS3. |
 | `privacy/` | What the apps and the site do with data, including the requests the pages make to other services (below). |
 | `showcase/` | Gone as a page: what it listed is published on threert.app. The Worker answers `/showcase`, `/showcase/` and `/showcase/index.html` with a 301 to `https://threert.app/` (old links: the npm packages' READMEs, the pages of packages built before, earlier apps); `showcase/index.html` is what is left for a host without the Worker, a page that sends the reader on. `showcase/community.json` stays where it is, served as before: ThreeRT for macOS before 0.4.0 reads it (and `play/index.json`) for its Showcase. Nothing is added to it any more: people publish with `threert publish`. |
@@ -79,31 +80,32 @@ most 30 frames a second, below the screen's resolution, nothing while the tab is
 reduced motion. Without WebGL2 the hero keeps the same light in CSS (`html:not(.glass-on) .hx::before`, `::after`).
 Over the sheet: a highlight runs across "down to the metal." every 9 s; the cards have a specular top edge and glow in
 their own colour on hover; each section is lit in its answer's colour behind what it shows (`#light` silver-blue,
-`#far` the PlayStation 3's blue, `#traced` and the end tungsten). Warm light is tungsten, the one accent, and means
+`#far` the PlayStation 3's blue, `#traced` and the end tungsten, `#desktop` a teal, `--c-desk`, the keychain pet's). Warm light is tungsten, the one accent, and means
 light; nothing else uses it.
 
 The buttons, in the hero and at the end: **Explore apps** (filled, to threert.app) and **Star on GitHub** (outlined,
 with the count). One filled button a row. The end adds one line of links: the repository, **Download** (named for the
 visitor's platform by `js/site.js`, `a[data-dl]`) and the docs.
 
-1. **Hero:** "three.js, down to the metal." (the headline), under it what ThreeRT is ("ThreeRT is a native runtime for
+1. **Hero:** a one-line link to `#desktop` above it ("New: desk pets and screensavers for macOS"; take it out once the launch is old news), "three.js, down to the metal." (the headline), under it what ThreeRT is ("ThreeRT is a native runtime for
    three.js: no browser between your scene and the GPU."), the buttons, and three cards, each a picture, a few words
    and a footnote: **45× smaller** (the `webgpu` wallpaper; footnote 1), **On a Sony PS3** (footnote 2), **Ray-traced,
    60 fps** (Bistro path-traced, on GPUs with ray-tracing hardware; footnote 3). Say "Sony PS3" or "Sony PlayStation
    3", never "a 2006 console"; and say where tracing happens (the path renderer, ray-tracing GPUs), never that
    everything is traced. Each card leads to its section.
-2. **Ship it like a native app** (`#light`, `webgpu`): one paragraph, three numbers (installed size against Electron,
+2. **three.js, native on your Mac.** (`#desktop`, the macOS desktop runtime's launch): one line on what it is, the launch film (`media/desktop/film-*.mp4`, poster first; `js/threert.js` `film`: muted while it plays by itself, a pause button and a Sound button, the first press of which starts it again from the top so the music is heard from its start; nothing plays by itself under reduced motion or a data saver), three cards (desk pets, your apps remixed, screensavers: frames of the film, each to its part of `docs/desktop/`), the size of the same three.js desk pet natively and in Electron (footnote 4), **Build one** (`docs/desktop/`) and **Examples** (github.com/threert/examples).
+3. **Ship it like a native app** (`#light`, `webgpu`): one paragraph, three numbers (installed size against Electron,
    CPU against Chromium, CPU while covered), the Omarchy wallpaper (`media/webgpu/`, from doodlewind/ThreeRT-dev#8;
    the Earth is NASA's Blue Marble and Black Marble).
-3. **No WebGPU. No JIT. It still runs.** (`#far`, the Sony PS3, experimental): one paragraph that says what it is and
+4. **No WebGPU. No JIT. It still runs.** (`#far`, the Sony PS3, experimental): one paragraph that says what it is and
    what it can't do yet, two frames from the console (`media/ps3/`), a link to the blog post on the port
    (`blog/ps3/`). The code is in PocketJS.
-4. **Ray-traced. At 60 fps.** (`#traced`, `path`): the one comparison with three.js at full power: Bistro night
+5. **Ray-traced. At 60 fps.** (`#traced`, `path`): the one comparison with three.js at full power: Bistro night
    or Zero-Day; the left side picks three.js WebGL, three.js WebGPU with SSGI, or the path-traced reference; the right
    side is ThreeRT live. Under it one line of numbers and the clients it runs in.
-5. **Made with ThreeRT. On threert.app.** Seven apps from the platform and an eighth cell that invites the reader's
+6. **Made with ThreeRT. On threert.app.** Seven apps from the platform and an eighth cell that invites the reader's
    own (`threert publish`).
-6. **Bring your three.js.** The mark, the buttons, the line of links.
+7. **Bring your three.js.** The mark, the buttons, the line of links (which has the desktop docs too).
 
 Taken off this page in the rewrite, and still in the repository: the reel (`media/reel/`, `site/tools/reel.ts`; its
 still is `docs/images/reel.webp`), the hello-world reel (`media/hello/`, `media/code/`), the camera moves (`media/bistro/hero*`,
@@ -228,7 +230,7 @@ where it is served:
 | `index.html`, `download/`, `docs/`, `privacy/` | The pages (sections, their styles and their script) |
 | `showcase/` | The page that sends old links on to threert.app, and `community.json` for clients before 0.4.0 |
 | `css/threert.css` | The visual system: ink, bone and tungsten tokens, type, the nav and footer (with the Star button and the arrow of a link to threert.app), the comparison and player components, the cards, steps and QR tiles of the inner pages |
-| `js/threert.js` | The wipe comparison (and the clip that can play over its two stills), the reel behind the landing page's headline, the synced camera-move player, the code highlighter. A divider follows a finger only once it moves sideways, so scrolling past one does not move it |
+| `js/threert.js` | The wipe comparison (and the clip that can play over its two stills), the reel behind the landing page's headline, the film player of `#desktop` (`film`), the synced camera-move player, the code highlighter. A divider follows a finger only once it moves sideways, so scrolling past one does not move it |
 | `js/site.js` | What the pages share: the visitor's platform (macOS, iPhone, Android, Linux x86_64), the clients released on this host, the Star buttons' count, QR codes |
 | `js/platform.js` | threert.app on the landing page: which apps are shown, and a tile's markup (shared with `tools/platform.ts`) |
 | `js/devices.js` | The 3D device rows (three.js), with a still fallback when WebGL is off (no page uses them now) |
@@ -242,7 +244,13 @@ where it is served:
 
 ## Media
 
-Every image is a benchmark render, re-encoded and nothing else. Regenerate after the comparisons it draws on:
+Every image is a benchmark render, re-encoded and nothing else, except `media/desktop/`: the macOS launch film as rendered (it was shot live on a Mac's desktop) and frames of it, and the examples' own renders of the pets:
+
+```bash
+bun site/tools/desktop.ts --film <dir with threert-macos-1080.mp4, -720.mp4, poster.png> --examples <threert/examples checkout>
+```
+
+The rest: regenerate after the comparisons it draws on:
 
 ```bash
 node tools/milestone1.ts && node tools/compare/strongest.ts && node tools/compare/hello.ts

@@ -1,0 +1,796 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ThreeRT Docs — desktop apps: desk pets, screensavers and overlays on macOS</title>
+<meta name="description" content="Build desk pets, screensavers and overlays in three.js that run as small native Mac apps on ThreeRT: window kinds, the page–host bridge, frames on demand, the Mac’s own icons and wallpaper, Web Audio, physics, tests, recordings, signing, and the numbers against Electron.">
+<link rel="canonical" href="https://threert.dev/docs/desktop/">
+<meta property="og:site_name" content="ThreeRT">
+<meta property="og:type" content="website">
+<meta property="og:title" content="ThreeRT Docs — desktop apps: desk pets, screensavers and overlays on macOS">
+<meta property="og:description" content="Build desk pets, screensavers and overlays in three.js that run as small native Mac apps on ThreeRT: window kinds, the page–host bridge, frames on demand, the Mac’s own assets, Web Audio, physics, tests, recordings and signing.">
+<meta property="og:url" content="https://threert.dev/docs/desktop/">
+<meta property="og:image" content="https://threert.dev/media/desktop/poster.webp">
+<meta property="og:image:width" content="1920">
+<meta property="og:image:height" content="1080">
+<meta property="og:image:alt" content="ThreeRT desktop apps: a keychain pet and Ferris the crab on a Mac desktop">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:site" content="@ThreeRT3D">
+<link rel="icon" href="../../brand/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../../css/threert.css">
+<style>
+  .doc { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 64px; align-items: start; padding-bottom: 112px; }
+  .toc { position: sticky; top: 96px; display: grid; gap: 2px; font-size: 14px; }
+  .toc a { text-decoration: none; color: var(--mute); padding: 6px 0 6px 14px; border-left: 1.5px solid var(--line); }
+  .toc a:hover { color: var(--bone); border-left-color: var(--bone-2); }
+  .toc .ext { margin-top: 14px; padding-left: 0; border-left: 0; color: var(--bone-2); }
+  .prose { max-width: 820px; min-width: 0; }
+  .prose section { padding: 0 0 64px; scroll-margin-top: 88px; }
+  .prose section + section { padding-top: 56px; border-top: 1px solid var(--line); }
+  .prose .num { display: block; font: 500 12.5px/1 var(--font-mono); color: var(--tungsten); margin-bottom: 14px; }
+  .prose h2 { font: 620 clamp(28px, 3vw, 38px)/1.08 var(--font-sans); letter-spacing: -0.04em; }
+  .prose h3 { font: 600 18px/1.3 var(--font-sans); letter-spacing: -0.015em; margin-top: 34px; scroll-margin-top: 88px; }
+  .prose p { margin-top: 16px; color: var(--bone-2); font-size: 16px; line-height: 1.62; max-width: 70ch; }
+  .prose p a, .prose li a, .prose td a { color: var(--bone); }
+  .prose ul, .prose ol { margin: 16px 0 0; padding-left: 20px; color: var(--bone-2); display: grid; gap: 8px; max-width: 70ch; line-height: 1.6; }
+  .prose li b { color: var(--bone); font-weight: 600; }
+  /* Long inline code (a Cargo line, a path) wraps rather than widening a phone's page; a table's first column keeps it on one line. */
+  .prose p code, .prose li code { white-space: normal; overflow-wrap: anywhere; }
+  .prose .code { margin-top: 20px; font-size: 12.5px; line-height: 1.7; max-height: 560px; }
+  .prose .code.sh { color: var(--bone); }
+  .prose .code.sh .c { font-style: normal; }
+  .prose .code + .code { margin-top: 12px; }
+  .prose .code.ts { max-height: none; }
+  .prose .file { display: block; margin: 22px 0 -12px; font: 500 12px/1 var(--font-mono); color: var(--mute); }
+  .prose .acts { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 22px; }
+  .tbl { width: 100%; margin-top: 20px; border-collapse: collapse; font-size: 14.5px; }
+  .tbl th { text-align: left; font: 500 12px/1 var(--font-mono); color: var(--mute); padding: 0 16px 10px 0; border-bottom: 1px solid var(--line-2); }
+  .tbl td { padding: 11px 16px 11px 0; border-bottom: 1px solid var(--line); color: var(--bone-2); vertical-align: top; line-height: 1.5; }
+  .tbl td:first-child { white-space: nowrap; color: var(--bone); }
+  .tbl td.n, .tbl th.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .tbl b { color: var(--bone); font-weight: 600; }
+  .tbl-wrap { overflow-x: auto; }
+  .callout { margin-top: 22px; padding: 16px 18px; border: 1px solid var(--line-2); border-radius: 14px; background: var(--ink-1); font-size: 14.5px; line-height: 1.55; color: var(--bone-2); max-width: 70ch; }
+  .callout b { color: var(--bone); }
+  .fig { margin: 24px 0 0; }
+  .fig img { display: block; width: 100%; height: auto; border-radius: 14px; border: 1px solid var(--line); background: #000; }
+  .fig figcaption { margin-top: 10px; font-size: 13.5px; line-height: 1.5; color: var(--mute); max-width: 80ch; }
+  .trio { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+  .trio img { aspect-ratio: 4 / 3; object-fit: cover; }
+  .pipe { margin-top: 22px; display: grid; gap: 10px; }
+  .pipe .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font: 500 13px/1.2 var(--font-mono); }
+  .pipe .row > b { min-width: 120px; font: 600 13.5px/1.3 var(--font-sans); color: var(--bone); }
+  .pipe .st { padding: 8px 12px; border-radius: 10px; border: 1px solid var(--line-2); background: var(--ink-1); color: var(--bone-2); }
+  .pipe .st.v { border-color: var(--tungsten); color: var(--tungsten); }
+  .pipe .ar { color: var(--mute); }
+  .ex { margin-top: 24px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  .ex a { display: flex; flex-direction: column; min-width: 0; text-decoration: none; border: 1px solid var(--line); border-radius: 16px; overflow: hidden; background: var(--ink-1); transition: border-color .2s; }
+  .ex a:hover { border-color: var(--line-2); }
+  .ex .pic { display: block; aspect-ratio: 16 / 10; background: #000; overflow: hidden; }
+  .ex .pic img { width: 100%; height: 100%; object-fit: cover; }
+  .ex .pic.lit img { object-fit: contain; }
+  .ex .t { display: block; padding: 14px 16px 16px; }
+  .ex .t small { display: block; font: 500 11.5px/1 var(--font-mono); color: var(--mute); margin-bottom: 8px; }
+  .ex .t b { display: block; font: 600 17px/1.2 var(--font-sans); letter-spacing: -.02em; color: var(--bone); }
+  .ex .t > span { display: block; margin-top: 6px; font-size: 14px; line-height: 1.5; color: var(--bone-2); }
+  .ex .t em { display: block; margin-top: 10px; font: 400 11.5px/1.3 var(--font-mono); font-style: normal; color: var(--mute); }
+  .ex a:hover .t em { color: var(--bone-2); }
+  /* A phone: each table row is a block, the name above what it does. */
+  @media (max-width: 700px) {
+    .tbl:not(.keep), .tbl:not(.keep) tbody, .tbl:not(.keep) tr, .tbl:not(.keep) td { display: block; }
+    .tbl:not(.keep) thead { display: none; }
+    .tbl:not(.keep) tr { padding: 12px 0; border-bottom: 1px solid var(--line); }
+    .tbl:not(.keep) td { padding: 0; border: 0; }
+    .tbl:not(.keep) td:first-child { white-space: normal; line-height: 1.9; }
+    .tbl:not(.keep) td + td { margin-top: 6px; }
+    .tbl.keep { font-size: 13px; } .tbl.keep td, .tbl.keep th { padding-right: 10px; }
+    .ex { grid-template-columns: 1fr; }
+    .trio { grid-template-columns: 1fr 1fr; } .trio img:last-child { display: none; }
+    .pipe .row > b { min-width: 0; width: 100%; }
+  }
+  @media (max-width: 960px) { .doc { grid-template-columns: 1fr; gap: 28px; } .toc { position: static; display: flex; flex-wrap: wrap; gap: 6px 18px; } .toc a { padding: 2px 0; border-left: 0; } .toc .ext { margin-top: 0; } }
+</style>
+</head>
+<body>
+
+<nav class="nav" aria-label="Site">
+  <div class="wrap">
+    <a class="logo" href="../../" aria-label="ThreeRT home"><img src="../../brand/mark.svg" alt=""><span>Three<span class="rt">RT</span></span></a>
+    <div class="links"><a href="../../blog/">Blog</a><a href="../../download/">Download</a><a href="../../docs/" aria-current="page">Docs</a><a class="star" href="https://github.com/meshy-dev/ThreeRT" rel="noopener" aria-label="Star ThreeRT on GitHub" title="Star ThreeRT on GitHub"><svg class="si" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 .2a8 8 0 0 0-2.53 15.59c.4.07.55-.17.55-.38v-1.34c-2.23.48-2.7-1.07-2.7-1.07-.36-.93-.89-1.17-.89-1.17-.73-.5.05-.49.05-.49.8.06 1.23.83 1.23.83.72 1.22 1.88.87 2.33.66.07-.52.28-.87.5-1.07-1.77-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.03 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48v2.2c0 .21.15.46.55.38A8 8 0 0 0 8 .2Z"/></svg><span>Star</span><b data-stars hidden></b></a><a class="ic" href="https://discord.gg/n7vsVmAKCK" rel="noopener" aria-label="ThreeRT on Discord" title="Discord"><svg class="si" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M20.317 4.3698a19.7913 19.7913 0 00-4.8851-1.5152.0741.0741 0 00-.0785.0371c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0-.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 00-.0785-.037 19.7363 19.7363 0 00-4.8852 1.515.0699.0699 0 00-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 00.0312.0561c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 00.0842-.0276c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 00-.0416-.1057c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 01-.0076-.1277c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 01.0776-.0105c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 01.0785.0095c.1202.099.246.1981.3728.2924a.077.077 0 01-.0066.1276 12.2986 12.2986 0 01-1.873.8914.0766.0766 0 00-.0407.1067c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 00.0842.0286c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 00.0313-.0552c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 00-.0312-.0286zM8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189zm7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189Z"/></svg></a><a class="ic" href="https://x.com/ThreeRT3D" rel="noopener" aria-label="ThreeRT on X" title="X"><svg class="si" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.901 1.153h3.68l-8.04 9.19L24 22.846h-7.406l-5.8-7.584-6.638 7.584H.474l8.6-9.83L0 1.154h7.594l5.243 6.932ZM17.61 20.644h2.039L6.486 3.24H4.298Z"/></svg></a></div>
+  </div>
+</nav>
+
+<header class="page-head">
+  <div class="wrap">
+    <span class="eyebrow">Docs · Desktop apps</span>
+    <h1 class="h-1">Write a three.js page.<br><span class="mute">Ship a Mac app.</span></h1>
+    <p class="lede">Desk pets, screensavers and overlays are three.js pages in a small native host. It runs the page on the Mac’s own JavaScriptCore and on WebGPU over Metal, in one process, and gives it a window that lives on the desktop. This page goes from a clone to an app you can sign and ship, and lists every call between the page and the host.</p>
+  </div>
+</header>
+
+<div class="wrap doc">
+  <nav class="toc" aria-label="On this page">
+    <a href="#what">1 · What you get</a>
+    <a href="#start">2 · Quick start</a>
+    <a href="#anatomy">3 · Anatomy of an app</a>
+    <a href="#windows">4 · Window kinds</a>
+    <a href="#bridge">5 · The bridge</a>
+    <a href="#frames">6 · Frames on demand</a>
+    <a href="#os">7 · The Mac, sound, physics</a>
+    <a href="#recipes">8 · Recipes</a>
+    <a href="#test">9 · Test and record</a>
+    <a href="#ship">10 · Build and ship</a>
+    <a href="#numbers">11 · Against Electron</a>
+    <a href="#examples">12 · The examples</a>
+    <a href="../">← Getting started</a>
+    <a class="ext" href="https://github.com/threert/examples" rel="noopener">threert/examples ↗</a>
+  </nav>
+
+  <main class="prose">
+    <section id="what">
+      <span class="num">01</span>
+      <h2>What you get</h2>
+      <div class="fig trio" style="margin-top:22px"><img src="../../media/desktop/pets.webp" width="960" height="720" alt="Pocketling and Ferris, two desk pets, on a Mac desktop"><img src="../../media/desktop/icons.webp" width="960" height="720" alt="Icon Remix: every app icon on the Mac blown out of a heap"><img src="../../media/desktop/saver.webp" width="960" height="720" alt="Lamella: a gold and black soap film, stirred by the pointer"></div>
+      <p>The page is ordinary three.js: r187’s own <code>WebGPURenderer</code>, TSL, the loaders, <code>AnimationMixer</code>, unmodified, bundled with your code into one script. The host is a Rust binary from <a href="https://github.com/threert/examples" rel="noopener">threert/examples</a>. It boots ThreeRT’s runtime in the system JavaScriptCore, with its JIT, gives the page <code>navigator.gpu</code> over wgpu on Metal, Canvas 2D, Web Audio, <code>fetch</code> and WebSocket, and makes the window. There is no Chromium, no Node and no WebView. It is one process.</p>
+      <div class="pipe" aria-label="How a desktop app runs">
+        <div class="row"><b>The page</b><span class="st v">app.js: three.js r187 + your code</span><span class="ar">on</span><span class="st">runtime.js: window, timers, events, WebAssembly</span></div>
+        <div class="row"><b>The host</b><span class="st">JavaScriptCore (the system’s)</span><span class="st">WebGPU → wgpu → Metal</span><span class="st">Canvas 2D</span><span class="st">Web Audio</span><span class="st">ThreeRT.os</span></div>
+        <div class="row"><b>The window</b><span class="st">pet</span><span class="st">saver</span><span class="st">overlay</span><span class="ar">·</span><span class="st">input → page</span><span class="st">frames on demand</span></div>
+      </div>
+      <ul>
+        <li><b>Small.</b> The Helmet desk pet on three.js is an 8.2 MiB app; the same <code>app.js</code> in Electron 44 takes 293 MiB. Of the 8.2 MiB, the binary is 3.7, three.js with the app 0.8, the runtime 0.13 and the helmet’s model 3.6 (<a href="#ship">size, app by app</a>).</li>
+        <li><b>Frugal.</b> The host draws only when the page asks for a frame. A resting pet draws nothing and wakes for nothing: 0.00 % CPU, measured (<a href="#numbers">numbers</a>).</li>
+        <li><b>On the desktop.</b> Transparent, always-on-top windows that click through wherever nothing is drawn; windows above the menu bar and the Dock; the Mac’s own app icons, desktop picture, accent colour, windows and sounds as scene inputs.</li>
+        <li><b>macOS today</b>, on Apple silicon, macOS 13 or later. The repository is laid out for more hosts (Windows, Linux, SteamOS, phones, consoles); the desktop host is the one that exists.</li>
+      </ul>
+    </section>
+
+    <section id="start">
+      <span class="num">02</span>
+      <h2>Quick start</h2>
+      <p>You need macOS 13 or later on Apple silicon, Rust 1.85 or later, Node 20 or later and the Xcode command-line tools. ffmpeg only for recordings.</p>
+      <pre class="code sh" aria-label="Terminal"><span class="c">$</span> git clone --recursive https://github.com/threert/examples
+<span class="c">$</span> cd examples
+<span class="c">$</span> npm install
+<span class="c">$</span> node build.mjs ferris --app --release   <span class="c"># → out/Ferris.app</span>
+<span class="c">$</span> open out/Ferris.app</pre>
+      <p>Ferris appears in the bottom-right corner of the screen, above the Dock. Drag his stand to move him; hover the pet for its close button. <code>vendor/ThreeRT</code> is a submodule: in a clone made without <code>--recursive</code>, run <code>git submodule update --init</code>. Without an app’s name <code>build.mjs</code> builds all seven. The first build compiles wgpu and the runtime (about three and a half minutes for all seven on an M3 Max). After that, an app’s binary builds in seconds, and its page in well under one.</p>
+      <h3>The loop while you work</h3>
+      <p>Rebuild only the page (no <code>--app</code>) and run the binary from the repository: it reads <code>out/&lt;id&gt;/</code> when it is not inside a bundle, and its log goes to your terminal.</p>
+      <pre class="code sh" aria-label="Terminal"><span class="c">$</span> node build.mjs ferris                    <span class="c"># out/ferris/app.js, runtime.js and the assets</span>
+<span class="c">$</span> ./target/release/ferris --dock           <span class="c"># --dock: a Dock icon while you develop</span>
+<span class="c">$</span> DESKTOP_DEBUG=1 ./target/release/ferris  <span class="c"># every frame, hit-test flip and show/hide in the log</span></pre>
+    </section>
+
+    <section id="anatomy">
+      <span class="num">03</span>
+      <h2>Anatomy of an app</h2>
+      <p>An app is a folder. Its page is written once; each platform it runs on gets a small target folder, served by that platform’s host.</p>
+      <pre class="code sh" aria-label="Layout"><span class="c">apps/&lt;id&gt;/</span>
+  app.json                 <span class="c">the manifest</span>
+  app/main.ts              <span class="c">the page: TypeScript, three.js</span>
+  assets/                  <span class="c">files shipped next to it (models, sounds)</span>
+  tests/                   <span class="c">headless tests; tests/rec/ video directors; tests/takes/ live takes</span>
+  targets/desktop/
+    Cargo.toml             <span class="c">package &lt;id&gt;, depends on threert-desktop</span>
+    src/main.rs            <span class="c">one call: threert_desktop::run(Spec { … })</span>
+<span class="c">hosts/desktop/</span>             <span class="c">the host, crate threert-desktop (lib.rs, bridge.rs, mac.rs)</span>
+<span class="c">vendor/ThreeRT/</span>            <span class="c">the engine and runtime (submodule)</span>
+<span class="c">build.mjs</span>                  <span class="c">bundles, compiles, assembles and signs</span></pre>
+
+      <h3>app.json</h3>
+      <div class="tbl-wrap"><table class="tbl">
+        <thead><tr><th>Field</th><th></th></tr></thead>
+        <tbody>
+          <tr><td><code>id</code></td><td>The folder’s name; the binary and the Cargo package have it too</td></tr>
+          <tr><td><code>name</code> · <code>title</code></td><td>The bundle, <code>out/&lt;name&gt;.app</code>, and the name macOS shows (<code>CFBundleDisplayName</code>)</td></tr>
+          <tr><td><code>kind</code></td><td><code>pet</code>, <code>screensaver</code>, <code>overlay</code> (also <code>app</code>, <code>game</code>, <code>tool</code>)</td></tr>
+          <tr><td><code>renderer</code> · <code>engine</code></td><td><code>webgpu</code>; <code>three</code>, or <code>lite</code> (the examples’ small renderer that matches three.js pixel for pixel)</td></tr>
+          <tr><td><code>targets.desktop</code></td><td><code>platforms</code>, <code>window</code> (<code>pet</code>, <code>saver</code>, <code>overlay</code>), <code>bundleId</code>; optional <code>icon</code> (an <code>.icns</code> in the target folder), <code>plist</code> (more Info.plist strings), <code>entitlements</code> (a file in the target folder, instead of the host’s)</td></tr>
+          <tr><td><code>assets</code> · <code>skipAssets</code></td><td>Another folder’s assets, and what to leave out of them</td></tr>
+          <tr><td><code>formFactors</code></td><td><code>desktop</code> for these</td></tr>
+        </tbody>
+      </table></div>
+      <p>The window an app really gets is the one its <code>Spec</code> names; the manifest says the same for the tools.</p>
+
+      <h3>The desktop target</h3>
+      <pre class="code" id="specCode" aria-label="apps/ferris/targets/desktop/src/main.rs">fn main() {
+    threert_desktop::run(threert_desktop::Spec {
+        name: "Ferris",              // window title and log tag
+        id: "ferris",                // out/&lt;id&gt;/ is where a bare binary finds its page
+        data_name: "ThreeRT Ferris", // ~/Library/Application Support/&lt;data_name&gt;
+        version: env!("CARGO_PKG_VERSION"),
+        size: (380.0, 360.0),        // logical points: a pet's window, a saver's --window
+        fps: 60.0,                   // the frame cap (--fps, setFps)
+        window: threert_desktop::WindowKind::Pet,
+    })
+}</pre>
+      <p>Its <code>Cargo.toml</code> depends on <code>threert-desktop = { workspace = true }</code>, adding <code>features = ["os"]</code> for <a href="#os"><code>ThreeRT.os</code></a>. The workspace picks up every <code>apps/*/targets/desktop</code>.</p>
+
+      <h3>The page</h3>
+      <p>The page renders into <code>globalThis.__threertGpuCanvas</code> with <code>WebGPURenderer</code>. Its size is the window’s, in <code>innerWidth</code>, <code>innerHeight</code> and <code>devicePixelRatio</code>. It answers the host through three globals, <code>__desktop_hit</code>, <code>__desktop_input</code> and <code>__desktop_quit</code>, and asks it for things through <code>__native.desktop</code> (<a href="#bridge">the bridge</a>). Files shipped in <code>assets/</code> are next to <code>app.js</code> in the app’s resources, and <code>desktop.readBinary("ferris.glb")</code> returns one as an <code>ArrayBuffer</code>. <code>fetch</code> is for the network.</p>
+      <p>esbuild bundles the page as one script, not a module, so wrap top-level <code>await</code> in an <code>async</code> function. Every <code>import "three"</code> resolves to the one WebGPU build.</p>
+
+      <h3>Adding an app</h3>
+      <ol>
+        <li><code>apps/&lt;id&gt;/app.json</code> and <code>apps/&lt;id&gt;/app/main.ts</code>.</li>
+        <li><code>apps/&lt;id&gt;/targets/desktop/</code>: a <code>Cargo.toml</code> (package <code>&lt;id&gt;</code>, not a name a dependency already uses) and <code>src/main.rs</code>.</li>
+        <li><code>node build.mjs &lt;id&gt; --app --release</code>, then tests in <code>apps/&lt;id&gt;/tests/</code>.</li>
+      </ol>
+      <p>The <a href="#recipes">recipes</a> are three complete ones.</p>
+    </section>
+
+    <section id="windows">
+      <span class="num">04</span>
+      <h2>Window kinds</h2>
+      <p>The host has three kinds of window. Pick by what the app is to the person at the desk: something that sits there, something that takes over the screen, or light over their work.</p>
+      <div class="tbl-wrap"><table class="tbl">
+        <thead><tr><th>Kind</th><th>The window</th><th>Input</th><th>For</th></tr></thead>
+        <tbody>
+          <tr><td><code>Pet</code></td><td>Transparent, borderless, always on top, the <code>Spec</code>’s size; on every Space and beside full-screen apps</td><td>Only over the pixels the page says are its own; it never activates the app on a click</td><td>Characters, toys, widgets</td></tr>
+          <tr><td><code>Saver</code></td><td>The whole main screen at the screen-saver level, above the menu bar, the Dock and full-screen apps; transparent until the page says it is opaque</td><td>Mouse and keyboard while it shows</td><td>Screensavers, full-screen moments</td></tr>
+          <tr><td><code>Overlay</code></td><td>The saver’s window</td><td>None: every click goes through, and it never takes the keyboard</td><td>Light over a desktop in use</td></tr>
+        </tbody>
+      </table></div>
+
+      <h3 id="pet">Pet</h3>
+      <p>The window opens hidden and shows with its first frame. On the first run it sits in the bottom-right corner of the main screen, above the Dock; after that it opens where it was left (<code>window.json</code> in the data folder; <code>--at x,y</code> overrides it). The app has no Dock icon and no menu bar, so give the pet a way out: Helmet and Ferris show a close button on hover that calls <code>desktop.quit()</code>.</p>
+      <ul>
+        <li><b>Click-through, per pixel.</b> AppKit lets a window take the mouse or ignore it, never per pixel, so the host flips it as the pointer moves. On each move over the window it asks the page <code>__desktop_hit(x, y)</code>. If that returns true, the window takes the mouse and the page gets <code>move</code>. Otherwise clicks go to whatever is below, and the page gets <code>near</code>. A press that began on the pet keeps the mouse until it is released.</li>
+        <li><b>It hears the mouse only over itself.</b> A tracking area on the window reports moves inside it, even while it ignores clicks. Moves elsewhere on the screen don’t wake the process, except while the page has taken the keyboard: macOS sends the active app every move.</li>
+        <li><b>It never takes the keyboard by itself.</b> A click on the pet does not activate the app, so the app you are typing in keeps the keyboard. The page takes it with <code>desktop.focus()</code>, which activates the app; then <code>key</code> events arrive.</li>
+        <li><b>Moving it.</b> Start <code>desktop.dragWindow()</code> on a <code>down</code>: AppKit moves the window with the mouse and swallows the release, so poll <code>desktop.mouseButtons()</code> to see the drop (Ferris’s stand, the <a href="#recipe-pet">pet recipe</a>). Or move it yourself with <code>setFrame</code> from <code>cursor()</code> and <code>windowFrame()</code>, as Pocketling does so its chain swings; a <code>moved</code> input follows each move.</li>
+        <li><code>setOnTop(false)</code> puts it at the normal window level; <code>--size WxH</code> changes its size; <code>--dock</code> gives it a Dock icon.</li>
+      </ul>
+
+      <h3 id="saver">Saver</h3>
+      <p>The saver draws its first frame hidden. Without <code>--idle</code> it then shows at once. With <code>--idle &lt;s&gt;</code> it stays hidden until the page calls <code>desktop.show(true)</code>. The host does not measure idle time; the page does, with <code>ThreeRT.os.idleSeconds()</code>, and sleeps on a timer until the rest of the wait has passed (<a href="#recipe-saver">recipe</a>).</p>
+      <ul>
+        <li><code>show(true)</code> covers the main screen and activates the app, so the keyboard comes to the page; the page gets <code>visibility</code> 1. <code>show(false)</code> hides the window and the app, and macOS gives the keyboard back to the app you were in. Nothing is drawn while it is hidden.</li>
+        <li>What ends it is the page’s choice. Lamella bursts on a click or a key, back to the desktop. Icon Remix lets you play with the mouse instead. Hide the pointer with <code>setCursorVisible(false)</code>, and give it back.</li>
+        <li><code>setOpaque(true)</code> once every pixel is drawn: the window server can then skip the desktop below. Transparent pixels let a saver grow out of the desktop and fade back into it.</li>
+        <li><code>--window [WxH]</code> runs it in an ordinary resizable window with a Dock icon, for development (<code>info().window</code> is <code>"window"</code>). It covers the main screen only.</li>
+      </ul>
+
+      <h3 id="overlay">Overlay</h3>
+      <p>An overlay covers the main screen like a saver, but every click goes through to the apps below, and it never activates or takes the keyboard. It gets no input: read the pointer with <code>desktop.cursor()</code> and the screen with <code>desktop.screen()</code> (its visible frame leaves out the menu bar and the Dock). It shows with its first frame. Draw, then <code>quit()</code>. Arrive, the launch film’s opening, is one: a ray bounces off the screen’s edges and settles into the ThreeRT mark. It reads its own flags from <code>info().args</code>.</p>
+    </section>
+
+    <section id="bridge">
+      <span class="num">05</span>
+      <h2>The bridge</h2>
+      <p>The page and the host talk through plain globals: <code>__native.desktop</code> one way, a few <code>__desktop_*</code> functions the other. Coordinates are logical points with a top-left origin, in the window’s space for input and in the main screen’s for <code>cursor</code>, <code>windowFrame</code> and <code>screen</code>. Calls that change the window take effect after the current JavaScript returns. From <code>hosts/desktop/src/bridge.rs</code> and <code>lib.rs</code>:</p>
+
+      <h3>The page asks: <code>__native.desktop</code></h3>
+      <div class="tbl-wrap"><table class="tbl">
+        <thead><tr><th>Call</th><th></th></tr></thead>
+        <tbody>
+          <tr><td><code>info()</code></td><td><code>app</code>, <code>version</code>, <code>home</code>, <code>dataDir</code>, <code>resources</code>, <code>locale</code>, <code>pid</code>; <code>headless</code>, <code>test</code>, <code>recording</code>; <code>window</code> (<code>"pet"</code>, <code>"saver"</code>, <code>"overlay"</code>, <code>"window"</code> or <code>"headless"</code>); <code>idle</code> (the <code>--idle</code> seconds or null), <code>scene</code>, <code>bench</code>, and <code>args</code> (the whole command line, for an app’s own flags)</td></tr>
+          <tr><td><code>readConfig()</code></td><td><code>config.json</code> in the data folder, as a string, or null</td></tr>
+          <tr><td><code>writeConfig(json)</code></td><td>Writes it (a temporary file, then a rename); true when written</td></tr>
+          <tr><td><code>readBinary(path)</code></td><td>A file shipped in the app’s resources as an <code>ArrayBuffer</code>, or null. Relative paths only, no <code>..</code></td></tr>
+          <tr><td><code>setHitTest(on)</code></td><td>Take the mouse now (true) or let it click through (false). The host also flips this on every move</td></tr>
+          <tr><td><code>dragWindow()</code></td><td>Move the window with the mouse until the button goes up. Call it on a <code>down</code>; the drag swallows the <code>up</code></td></tr>
+          <tr><td><code>mouseButtons()</code></td><td>The buttons held now, bit 0 the left: how a page sees the drop after <code>dragWindow()</code></td></tr>
+          <tr><td><code>windowFrame()</code></td><td><code>[x, y, w, h]</code> of the window on screen; null headless</td></tr>
+          <tr><td><code>setFrame(x, y, w, h)</code></td><td>Move the window (<code>x</code>, <code>y</code> may be null) and size it</td></tr>
+          <tr><td><code>cursor()</code></td><td>The pointer on screen, <code>[x, y]</code></td></tr>
+          <tr><td><code>screen()</code></td><td>The main screen: <code>{ frame, visible, scale }</code>, <code>visible</code> without the menu bar and the Dock; null headless</td></tr>
+          <tr><td><code>focus()</code></td><td>Activate the app: the keyboard comes to the page</td></tr>
+          <tr><td><code>setFps(n)</code></td><td>The frame cap, 1 to 240</td></tr>
+          <tr><td><code>setOnTop(on)</code></td><td>Float above other windows, as a pet does, or sit at the normal level</td></tr>
+          <tr><td><code>setCursor(name)</code></td><td><code>"pointer"</code>, <code>"text"</code>, <code>"grab"</code>, <code>"grabbing"</code>, <code>"move"</code>; anything else is the arrow</td></tr>
+          <tr><td><code>setCursorVisible(on)</code></td><td>Show or hide the pointer over the window</td></tr>
+          <tr><td><code>show(on)</code></td><td>Saver and overlay: show the window (a saver also takes the keyboard), or hide it and give the keyboard back</td></tr>
+          <tr><td><code>setOpaque(on)</code></td><td>Saver: every pixel is opaque from now on, or see-through again</td></tr>
+          <tr><td><code>relaunch()</code></td><td>Start a fresh copy with the same arguments, less <code>--scene</code>, and quit</td></tr>
+          <tr><td><code>quit()</code></td><td>Quit. <code>__desktop_quit</code> runs first, and a pet’s position is saved</td></tr>
+          <tr><td><code>record(on)</code></td><td>With <code>--record</code>: write frames to the video from now on, or pause</td></tr>
+        </tbody>
+      </table></div>
+
+      <h3>The host calls</h3>
+      <div class="tbl-wrap"><table class="tbl">
+        <thead><tr><th>Global</th><th></th></tr></thead>
+        <tbody>
+          <tr><td><code>__desktop_hit(x, y)</code></td><td>Is this pixel of a pet’s window the pet? Called on each move over the window; true takes the mouse. Without it, the whole window does</td></tr>
+          <tr><td><code>__desktop_input(kind, a, b, c, text)</code></td><td>Input and window events, below</td></tr>
+          <tr><td><code>__desktop_quit()</code></td><td>Just before the app exits: save what you keep</td></tr>
+          <tr><td><code>__desktop_stats()</code></td><td>A JSON string, written under <code>"page"</code> in the <code>--stats-json</code> file</td></tr>
+        </tbody>
+      </table></div>
+
+      <h3>Input: <code>__desktop_input(kind, a, b, c, text)</code></h3>
+      <div class="tbl-wrap"><table class="tbl">
+        <thead><tr><th>kind</th><th>a, b, c · text</th><th>When</th></tr></thead>
+        <tbody>
+          <tr><td><code>move</code></td><td>x, y</td><td>The pointer moved: over a pet’s drawn pixels (or anywhere with a button held), anywhere over a saver</td></tr>
+          <tr><td><code>near</code></td><td>x, y</td><td>A pet’s window, over a transparent pixel: the click goes through, the page may still react (look at the pointer)</td></tr>
+          <tr><td><code>leave</code></td><td></td><td>The pointer left the window</td></tr>
+          <tr><td><code>down</code> · <code>up</code></td><td>x, y, button</td><td>Button 0 left, 1 middle, 2 right, 3 others</td></tr>
+          <tr><td><code>wheel</code></td><td>dx, dy, lines</td><td>lines 1: a wheel, at 40 points a line; 0: a trackpad’s points</td></tr>
+          <tr><td><code>pinch</code> · <code>twist</code> · <code>smartzoom</code></td><td>delta</td><td>Trackpad magnify, rotate, double-tap</td></tr>
+          <tr><td><code>mods</code></td><td>bits</td><td>Modifiers changed: 1 ⌘, 2 ⌃, 4 ⌥, 8 ⇧</td></tr>
+          <tr><td><code>key</code></td><td>mods · <code>name + "\0" + text</code></td><td>A key pressed while the app has the keyboard. <code>name</code> is <code>Enter</code>, <code>Backspace</code>, <code>Delete</code>, <code>Escape</code>, <code>Tab</code>, <code>ArrowLeft</code>… <code>" "</code>, or the character; <code>text</code> what it types</td></tr>
+          <tr><td><code>ime-commit</code> · <code>ime-preedit</code></td><td>(cursor) · text</td><td>Input methods</td></tr>
+          <tr><td><code>focus</code></td><td>1 · 0</td><td>The window got or lost the keyboard</td></tr>
+          <tr><td><code>visibility</code></td><td>1 · 0</td><td>Covered or uncovered; a saver shown or hidden</td></tr>
+          <tr><td><code>moved</code></td><td>x, y</td><td>The window moved: by the page, a drag or the system</td></tr>
+        </tbody>
+      </table></div>
+
+      <h3>The command line</h3>
+      <p>Every app on the host takes the same flags.</p>
+      <div class="tbl-wrap"><table class="tbl">
+        <thead><tr><th>Flag</th><th></th></tr></thead>
+        <tbody>
+          <tr><td><code>--size WxH</code> · <code>--at x,y</code></td><td>A pet’s size, and where it goes</td></tr>
+          <tr><td><code>--fps n</code></td><td>The frame cap (default: the <code>Spec</code>’s)</td></tr>
+          <tr><td><code>--dock</code></td><td>A Dock icon, and an app that activates (development)</td></tr>
+          <tr><td><code>--idle s</code> · <code>--window [WxH]</code></td><td>Saver: start hidden, for the page to show; run in an ordinary window</td></tr>
+          <tr><td><code>--resources dir</code></td><td>Where <code>runtime.js</code>, <code>app.js</code> and the assets are (default: the bundle’s Resources, else <code>out/&lt;id&gt;</code>)</td></tr>
+          <tr><td><code>--data-dir dir</code> · <code>--reset</code></td><td>Another data folder; delete <code>config.json</code> and <code>window.json</code> first</td></tr>
+          <tr><td><code>--scene name</code> · <code>--bench mode</code></td><td>Passed to the page in <code>info()</code></td></tr>
+          <tr><td><code>--stats-json file</code></td><td>Frame timings on exit, with the page’s <code>__desktop_stats()</code></td></tr>
+          <tr><td><code>--headless WxH@scale</code></td><td>No window: render offscreen (<a href="#test">tests</a>), with <code>--shot</code>, <code>--test</code>, <code>--frames</code>, <code>--timeout</code>, <code>--record</code>, <code>--record-fps</code></td></tr>
+        </tbody>
+      </table></div>
+    </section>
+
+    <section id="frames">
+      <span class="num">06</span>
+      <h2>Frames on demand</h2>
+      <p>The host’s loop sleeps until something happens: input, a timer, native work finishing, a frame the page asked for. It draws only when the page has called <code>requestAnimationFrame</code> and the window is neither covered nor (a saver) hidden. It draws at most <code>fps</code> times a second, presenting in step with the display, and takes no drawable for a frame in which nothing would draw. So the page decides when the machine works.</p>
+      <p>One thing in three.js works against that. r187’s <code>WebGPURenderer.render()</code> (re)starts an internal <code>requestAnimationFrame</code> loop that never stops, so a page that renders on demand would still wake on every vsync. Stop it after each render; its bookkeeping for the frame has already run inside <code>render()</code>. Every example does this.</p>
+      <pre class="code" id="framesCode" aria-label="Frames on demand">let pending = false;
+function wake() {               // ask for one frame; call it from input, timers, loaders
+  if (!pending) { pending = true; requestAnimationFrame(frame); }
+}
+function frame(now) {
+  pending = false;
+  const moving = step(now);     // advance by time, not by frames: frames come unevenly, by design
+  renderer.render(scene, camera);
+  renderer._animation?.stop();  // three r187's own rAF loop: stop it
+  if (moving) wake();           // the next frame only while something moves
+}</pre>
+      <ul>
+        <li><b>At rest</b> a pet draws nothing and wakes for nothing: the resting Helmet measures 0.00 % CPU (<a href="#numbers">numbers</a>).</li>
+        <li><b>The cap</b> is the <code>Spec</code>’s <code>fps</code>, <code>--fps</code>, or <code>setFps(n)</code> at any time. Lamella sets it to the display’s rate from <code>ThreeRT.os.screens()</code>; Icon Remix runs its resting drift slower than its games.</li>
+        <li><b>Covered</b>, nothing is drawn. The page gets <code>visibility</code> 0, and 1 when the window is uncovered (the host then asks for a frame).</li>
+        <li><b>After loading</b>, the host collects the page’s garbage once, three seconds after its first frame: JavaScriptCore collects as it allocates, and a page at rest allocates nothing.</li>
+      </ul>
+    </section>
+
+    <section id="os">
+      <span class="num">07</span>
+      <h2>The Mac, sound, physics</h2>
+      <h3>ThreeRT.os: the Mac’s own things</h3>
+      <p>A native app can show the person their own machine. <code>ThreeRT.os</code> turns it into scene inputs: <code>ImageBitmap</code>s that three.js uploads like any texture, plain records, and calls that never block. Enable it with the host’s <code>os</code> feature (<code>threert-desktop = { workspace = true, features = ["os"] }</code>). Without it, <code>ThreeRT.os</code> is still there and has no providers, so ask <code>has()</code>, never the platform.</p>
+      <pre class="code" id="osCode" aria-label="ThreeRT.os">const os = ThreeRT.os;
+if (os.has("icons")) {
+  const apps = await os.apps();                             // every installed app
+  const atlas = await os.iconAtlas(apps, { size: 192 });    // one image: one texture for all of them
+  const tex = new THREE.Texture(atlas.image); tex.needsUpdate = true;
+  const [u0, v0, u1, v1] = atlas.uv(3);                     // where app 3's icon is
+}
+const wall = await os.wallpaper({ maxSize: 2048 });         // the desktop picture
+const accent = os.appearance().accent;                      // sRGB 0..1
+os.playSound("dock/poof item off dock", { volume: 0.5 });</pre>
+      <div class="tbl-wrap"><table class="tbl">
+        <thead><tr><th>Call</th><th></th></tr></thead>
+        <tbody>
+          <tr><td><code>apps()</code> · <code>running()</code> · <code>dock()</code></td><td>Installed apps (name, bundle id, App Store category), the running ones, the Dock’s, in order</td></tr>
+          <tr><td><code>icon(src)</code> · <code>iconAtlas(srcs)</code></td><td>Icons of apps, files, file types, SF Symbols, system icons (<code>system:trash</code>), cursors, the account picture</td></tr>
+          <tr><td><code>wallpaper()</code> · <code>appearance()</code></td><td>The desktop picture; dark mode, accent and highlight colours, reduce motion and transparency</td></tr>
+          <tr><td><code>screens()</code> · <code>windows()</code></td><td>Every screen (frame, scale, refresh rate, EDR headroom, notch); the window layout, front to back</td></tr>
+          <tr><td><code>idleSeconds()</code> · <code>power()</code></td><td>Time since the last input anywhere; battery, Low Power Mode, thermal state</td></tr>
+          <tr><td><code>sounds()</code> · <code>playSound()</code></td><td>The alert and interface sounds, or any audio file</td></tr>
+          <tr><td><code>image()</code> · <code>thumbnail()</code> · <code>emoji()</code></td><td>Any image the system decodes; a file’s Quick Look preview; emoji as images</td></tr>
+          <tr><td><code>desktopItems()</code> · <code>user()</code></td><td>The files on the Desktop; the user’s name</td></tr>
+          <tr><td><code>captureAccess()</code> · <code>capture()</code></td><td>A still of a screen or a window</td></tr>
+        </tbody>
+      </table></div>
+      <p class="callout"><b>Nothing prompts by surprise.</b> Two calls can show a system dialog, and they say so. <code>desktopItems()</code> asks for Desktop-folder access the first time a standalone app uses it. Captures need Screen Recording permission: <code>captureAccess()</code> only checks, <code>captureAccess({ prompt: true })</code> shows the dialog once, and <code>capture()</code> never prompts (without access it resolves to null). A screen capture leaves out the app’s own windows, but take a full-screen app’s still before its first frame, as Icon Remix does.</p>
+      <p>Costs on an M3 Max, for 126 apps: the icon atlas at 192 px takes 120–320 ms, but 4–7 s the first time after login, while the system fills its icon cache, so show something first. The synchronous calls take under a millisecond. The full list, the icon sources and the costs are in <a href="https://github.com/meshy-dev/ThreeRT/blob/main/docs/OS-ASSETS.md" rel="noopener">OS-ASSETS.md</a>. Icon Remix still runs on a host of its own, in its target folder; it adds <code>--mode</code>, <code>--seed</code> and <code>--no-capture</code>.</p>
+
+      <h3>Sound</h3>
+      <p>Every app on the host has Web Audio, as well as <code>fetch</code>, WebSocket and the clipboard. Web code keeps its sound: <code>AudioContext</code>, gain, oscillators, buffer sources, biquad filters, the compressor, the stereo panner, and <code>decodeAudioData</code> (WAV, and on macOS also MP3, AAC, ALAC, FLAC, AIFF, CAF and Opus). It renders in Rust, and there is no audio thread while nothing sounds: the device starts with the first sound and stops a second after the last one ends. Pocketling’s sound code runs unchanged.</p>
+      <pre class="code" id="audioCode" aria-label="Web Audio">const ctx = new AudioContext();
+const click = await ctx.decodeAudioData(desktop.readBinary("click.wav"));  // a file in assets/
+function play() {
+  const src = new AudioBufferSourceNode(ctx, { buffer: click });
+  src.connect(ctx.destination);
+  src.start();
+}</pre>
+      <p>Not there yet: <code>AudioWorklet</code>, analysers, delays, convolvers, 3D panners (<a href="https://github.com/meshy-dev/ThreeRT/blob/main/docs/WEB-AUDIO.md" rel="noopener">WEB-AUDIO.md</a> has the list). The system’s own sounds are one call away, with <code>ThreeRT.os.playSound</code>. Headless recordings are silent; <code>tools/record.mjs</code> mixes back in the system sounds a page played that way.</p>
+
+      <h3>Physics</h3>
+      <p>WebAssembly runs on JavaScriptCore, so Rapier’s compat build works as it does on the web. Icon Remix piles every app icon on the Mac into one heap and blows it up with it.</p>
+      <pre class="code" id="rapierCode" aria-label="Rapier">import RAPIER from "@dimforge/rapier3d-compat";   // npm install @dimforge/rapier3d-compat
+
+await RAPIER.init();
+const world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
+world.timestep = 1 / 120;                           // fixed steps; draw between them</pre>
+      <p>Icon Remix steps at a fixed 1/120 s and interpolates the poses it draws. It gives the tiles plain box colliders, because rounded ones never let a heap settle, and it puts resting bodies to sleep, so a quiet heap costs almost nothing.</p>
+
+      <h3>Files and settings</h3>
+      <ul>
+        <li><b>Settings:</b> <code>readConfig()</code> and <code>writeConfig(json)</code>, one JSON file per app in <code>~/Library/Application Support/&lt;data_name&gt;</code> (Pocketling keeps a key per concern in it). <code>localStorage</code> exists, but this host does not keep it between runs.</li>
+        <li><b>Shipped files:</b> <code>readBinary(path)</code>, synchronous, from the app’s resources.</li>
+        <li><b>The network:</b> <code>fetch</code> and WebSocket over http(s) and ws(s). The page’s own address, <code>http://&lt;id&gt;.local/</code>, serves nothing, so relative URLs do not reach the app’s files.</li>
+      </ul>
+
+      <h3>Several at once</h3>
+      <p>Each app is its own process with its own window and its own data folder, so they don’t share state, and you can run as many as you like. One of the launch film’s takes has Pocketling, the Helmet and Ferris on the desktop side by side. Pets never take the keyboard from each other, and a saver covers them all.</p>
+    </section>
+
+    <section id="recipes">
+      <span class="num">08</span>
+      <h2>Recipes</h2>
+      <p>Three small apps, one of each kind. Each was built and run headless (<code>--headless</code> with a shot and a test) on threert/examples <code>0389bca</code>. Put each in <code>apps/&lt;id&gt;/</code> with the <code>app.json</code> and <code>Cargo.toml</code> shown for the first.</p>
+
+      <h3 id="recipe-pet">A desk pet: a cube you spin and carry</h3>
+      <span class="file">apps/cube/app.json</span>
+      <pre class="code sh" aria-label="apps/cube/app.json">{
+  "id": "cube", "name": "Cube", "title": "Cube",
+  "kind": "pet", "renderer": "webgpu", "engine": "three",
+  "targets": { "desktop": { "platforms": ["macos"], "window": "pet", "bundleId": "dev.example.cube" } },
+  "formFactors": ["desktop"]
+}</pre>
+      <span class="file">apps/cube/targets/desktop/Cargo.toml · src/main.rs</span>
+      <pre class="code" id="cubeRs" aria-label="apps/cube/targets/desktop">[package]
+name = "cube"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+threert-desktop = { workspace = true }
+
+// src/main.rs
+fn main() {
+    threert_desktop::run(threert_desktop::Spec {
+        name: "Cube", id: "cube", data_name: "Cube",
+        version: env!("CARGO_PKG_VERSION"),
+        size: (240.0, 240.0),
+        fps: 60.0,
+        window: threert_desktop::WindowKind::Pet,
+    })
+}</pre>
+      <span class="file">apps/cube/app/main.ts</span>
+      <pre class="code ts" aria-label="apps/cube/app/main.ts">import * as THREE from "three/webgpu";
+
+const g = globalThis as any;
+const desktop = g.__native.desktop;
+
+async function main() {
+  const W = innerWidth, H = innerHeight;
+  const renderer = new THREE.WebGPURenderer({ canvas: g.__threertGpuCanvas, antialias: true, alpha: true });
+  renderer.setPixelRatio(devicePixelRatio);
+  renderer.setSize(W, H, false);
+  renderer.setClearColor(0x000000, 0); // transparent: the desktop shows around the pet
+  await renderer.init();
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(35, W / H, 0.1, 50);
+  camera.position.set(0, 0.4, 6);
+  camera.lookAt(0, 0, 0);
+  const cube = new THREE.Mesh(new THREE.BoxGeometry(1.5, 1.5, 1.5), new THREE.MeshStandardMaterial({ color: 0xff8a3d, roughness: 0.35 }));
+  cube.rotation.set(0.5, 0.6, 0);
+  const sun = new THREE.DirectionalLight(0xffffff, 3);
+  sun.position.set(2, 3, 4);
+  scene.add(cube, sun, new THREE.HemisphereLight(0xfff4e6, 0x30343c, 1.5));
+
+  // Frames on demand: one when asked, more only while it spins.
+  let spin = 0, pending = false, last = 0;
+  function frame() {
+    pending = false;
+    const t = performance.now(), dt = Math.min(0.1, (t - last) / 1000);
+    last = t;
+    cube.rotation.y += spin * dt;
+    spin = spin &gt; 0.05 ? spin * Math.exp(-1.2 * dt) : 0;
+    renderer.render(scene, camera);
+    (renderer as any)._animation?.stop(); // three r187's render() starts a rAF loop of its own
+    if (spin &gt; 0) wake();
+  }
+  function wake() {
+    if (!pending) { pending = true; last = performance.now(); requestAnimationFrame(frame); }
+  }
+
+  // Which window pixels are the pet: there the window takes the mouse, elsewhere clicks go through.
+  const ray = new THREE.Raycaster();
+  g.__desktop_hit = (x: number, y: number) =&gt; {
+    ray.setFromCamera(new THREE.Vector2((x / W) * 2 - 1, 1 - (y / H) * 2), camera);
+    return ray.intersectObject(cube).length &gt; 0;
+  };
+
+  // Press and drag: AppKit moves the window and swallows the release, so poll the button for the drop.
+  // A press that hardly moved it is a click: spin. A right click quits (a pet has no Dock icon).
+  g.__desktop_input = (kind: string, x: number, y: number, button: number) =&gt; {
+    if (kind !== "down") return;
+    if (button === 2) return desktop.quit();
+    const from = desktop.windowFrame(), t0 = performance.now();
+    desktop.dragWindow();
+    const poll = () =&gt; {
+      if (desktop.mouseButtons() &amp; 1) return void setTimeout(poll, 30);
+      const to = desktop.windowFrame();
+      const moved = from &amp;&amp; to ? Math.hypot(to[0] - from[0], to[1] - from[1]) : 0;
+      if (moved &lt; 4 &amp;&amp; performance.now() - t0 &lt; 350) { spin = 9; wake(); }
+    };
+    setTimeout(poll, 30);
+  };
+  wake();
+}
+
+main().catch((e) =&gt; { console.error(e?.stack ?? e); g.__native.sys.exit(1); });</pre>
+      <p><code>node build.mjs cube --app --release</code> gives a 4.6 MiB <code>out/Cube.app</code>. At rest it draws nothing; a click spins it for about four seconds, then it stops drawing again. A raycast is enough for a cube. For exact silhouettes, Helmet and Ferris test the pixel against a coverage mask of what they drew.</p>
+
+      <h3 id="recipe-saver">A screensaver: warm light after five idle minutes</h3>
+      <p>A <code>Saver</code>, with the <code>os</code> feature for <code>idleSeconds()</code>. Start it with <code>--idle 300</code> (from a login item, say). Without <code>--idle</code> it starts at once and quits on input.</p>
+      <pre class="code" id="duskRs" aria-label="apps/dusk/targets/desktop">// Cargo.toml: threert-desktop = { workspace = true, features = ["os"] }
+fn main() {
+    threert_desktop::run(threert_desktop::Spec {
+        name: "Dusk", id: "dusk", data_name: "Dusk",
+        version: env!("CARGO_PKG_VERSION"),
+        size: (1280.0, 800.0), // the --window size
+        fps: 60.0,
+        window: threert_desktop::WindowKind::Saver,
+    })
+}</pre>
+      <span class="file">apps/dusk/app/main.ts</span>
+      <pre class="code ts" aria-label="apps/dusk/app/main.ts">import * as THREE from "three/webgpu";
+import { mix, screenUV, sin, uniform, vec3 } from "three/tsl";
+
+const g = globalThis as any;
+const desktop = g.__native.desktop;
+const os = g.ThreeRT?.os;
+const info = desktop.info(); // info.idle: the --idle seconds, or null
+
+async function main() {
+  const renderer = new THREE.WebGPURenderer({ canvas: g.__threertGpuCanvas });
+  renderer.setPixelRatio(devicePixelRatio);
+  renderer.setSize(innerWidth, innerHeight, false);
+  await renderer.init();
+
+  // One full-screen shader: slow warm light on black.
+  const time = uniform(0);
+  const p = screenUV;
+  const k = sin(p.x.mul(5).add(time.mul(0.31))).mul(sin(p.y.mul(4).sub(time.mul(0.23))))
+    .add(sin(p.x.add(p.y).mul(3).add(time.mul(0.17)))).mul(0.25).add(0.5);
+  const material = new THREE.MeshBasicNodeMaterial();
+  material.colorNode = mix(vec3(0.003, 0.0025, 0.002), vec3(1, 0.45, 0.12), k.pow(4));
+  const quad = new THREE.QuadMesh(material);
+
+  let running = false, pending = false, anchor: number[] | null = null;
+  function frame() {
+    pending = false;
+    time.value = performance.now() / 1000;
+    quad.render(renderer);
+    (renderer as any)._animation?.stop();
+    if (running) wake();
+  }
+  function wake() {
+    if (!pending) { pending = true; requestAnimationFrame(frame); }
+  }
+
+  function start() {
+    running = true;
+    desktop.show(true);       // over everything; the keyboard comes here
+    desktop.setOpaque(true);  // every pixel is drawn: the window server can skip the desktop
+    desktop.setCursorVisible(false);
+    wake();
+  }
+  function stop() {
+    running = false;
+    anchor = null;
+    desktop.setCursorVisible(true);
+    if (info.idle == null) return desktop.quit();
+    desktop.show(false);      // hidden; the keyboard goes back to the app you were in
+    waitForIdle();
+  }
+  // --idle &lt;s&gt;: show once the Mac has been left alone that long, and sleep until then
+  function waitForIdle() {
+    const idle = os?.has("idleSeconds") ? os.idleSeconds() : info.idle;
+    if (idle &gt;= info.idle) return start();
+    setTimeout(waitForIdle, Math.max(500, (info.idle - idle) * 1000));
+  }
+
+  // Input ends it. The first move only says where the pointer is.
+  g.__desktop_input = (kind: string, x: number, y: number) =&gt; {
+    if (!running) return;
+    if (kind === "move") {
+      if (!anchor) return void (anchor = [x, y]);
+      if (Math.hypot(x - anchor[0], y - anchor[1]) &lt; 24) return;
+    } else if (kind !== "down" &amp;&amp; kind !== "key" &amp;&amp; kind !== "wheel") return;
+    stop();
+  };
+
+  if (info.idle == null) start();
+  else { wake(); waitForIdle(); } // a first frame, drawn hidden, then wait
+}
+
+main().catch((e) =&gt; { console.error(e?.stack ?? e); g.__native.sys.exit(1); });</pre>
+
+      <h3 id="recipe-overlay">An overlay: a ring of light from the pointer</h3>
+      <p>An <code>Overlay</code> (<code>WindowKind::Overlay</code>, no feature needed). It draws a ring that spreads from wherever the pointer is, fades in 1.2 s and quits. Bind it to a hotkey or call it from a script, and the desktop under it stays in use the whole time.</p>
+      <span class="file">apps/ripple/app/main.ts</span>
+      <pre class="code ts" aria-label="apps/ripple/app/main.ts">import * as THREE from "three/webgpu";
+import { distance, screenCoordinate, smoothstep, uniform, vec3 } from "three/tsl";
+
+const g = globalThis as any;
+const desktop = g.__native.desktop;
+
+async function main() {
+  const renderer = new THREE.WebGPURenderer({ canvas: g.__threertGpuCanvas, alpha: true });
+  renderer.setPixelRatio(devicePixelRatio);
+  renderer.setSize(innerWidth, innerHeight, false);
+  renderer.setClearColor(0x000000, 0); // transparent: only the ring is drawn over the desktop
+  await renderer.init();
+
+  // A ring of light from the pointer. The overlay covers the main screen, so screen points are
+  // window points; the shader works in pixels.
+  const dpr = devicePixelRatio;
+  const [cx, cy] = desktop.cursor() ?? [innerWidth / 2, innerHeight / 2];
+  const center = uniform(new THREE.Vector2(cx * dpr, cy * dpr));
+  const radius = uniform(0), fade = uniform(1);
+  const d = distance(screenCoordinate.xy, center);
+  const material = new THREE.MeshBasicNodeMaterial({ transparent: true });
+  material.colorNode = vec3(1, 0.62, 0.25);
+  material.opacityNode = smoothstep(dpr * 10, 0, d.sub(radius).abs()).mul(fade);
+  const quad = new THREE.QuadMesh(material);
+
+  const t0 = performance.now();
+  function frame() {
+    const k = Math.min(1, (performance.now() - t0) / 1200);
+    radius.value = (1 - (1 - k) ** 3) * 160 * dpr;
+    fade.value = 1 - k;
+    quad.render(renderer);
+    (renderer as any)._animation?.stop();
+    if (k &lt; 1) requestAnimationFrame(frame);
+    else desktop.quit(); // done: an overlay leaves nothing behind
+  }
+  requestAnimationFrame(frame);
+}
+
+main().catch((e) =&gt; { console.error(e?.stack ?? e); g.__native.sys.exit(1); });</pre>
+    </section>
+
+    <section id="test">
+      <span class="num">09</span>
+      <h2>Test and record</h2>
+      <h3>Headless</h3>
+      <p><code>--headless WxH@scale</code> runs the app without a window: the page renders offscreen on the real GPU at that size. <code>--shot out.png</code> writes a picture after <code>--frames</code> frames (6 by default) and exits. <code>--test script.js</code> evaluates a script after the page. The script drives the page through its own hooks, the same <code>__desktop_hit</code> and <code>__desktop_input</code> the host calls. It takes pictures with <code>__native.sys.shot(path)</code> and ends the run with <code>__native.sys.exit(code)</code>. A run that does not end is stopped after <code>--timeout</code> seconds (120) with exit code 3.</p>
+      <pre class="code ts" aria-label="A headless test">// ./target/release/cube --headless 240x240@2 --resources out/cube --test cube-test.js --stats-json stats.json
+(async () =&gt; {
+  const wait = (ms) =&gt; new Promise((r) =&gt; setTimeout(r, ms));
+  await wait(800);
+  console.log(`[test] centre ${__desktop_hit(120, 120)}, corner ${__desktop_hit(4, 4)}`); // true, false
+  __native.sys.shot("/tmp/cube-rest.png");
+  await wait(300);
+  __desktop_input("down", 120, 120, 0);   // a click
+  await wait(500);
+  __native.sys.shot("/tmp/cube-spin.png");
+  await wait(6000);                        // spun down: stats.json counts its frames
+  __native.sys.exit(0);
+})();</pre>
+      <p>Apps expose richer hooks for their tests: <code>apps/ferris/tests/shots.js</code> checks the skeleton and clips, picking and the window drag through <code>__ferris_test</code>. <code>__native.sys.writeFile(path, bytes)</code> exists only for <code>--test</code> scripts, for baking assets. <code>--stats-json</code> writes the frame count and frame times (p50, p90, p99; headless they run until the GPU has finished, the frame’s full cost) next to the page’s own <code>__desktop_stats()</code>.</p>
+
+      <h3>Videos on a virtual clock</h3>
+      <p><code>--record out.mp4</code> (headless) renders offline. Page time (<code>performance.now()</code>, timers, animation frames) advances by exactly one frame per frame drawn, so a heavy frame never stutters the video. Frames go to ffmpeg (H.264) while the page has <code>desktop.record(true)</code> on. A pause is part of the video: the picture stays for as long as page time passes. Time measured inside the page is the virtual clock, so measure speed in a normal headless run.</p>
+      <pre class="code sh" aria-label="Terminal"><span class="c">$</span> node tools/record.mjs iconremix blast --size 1280x800@1.5   <span class="c"># apps/iconremix/tests/rec/blast.js → out/recordings/iconremix/</span></pre>
+      <p><code>tools/record.mjs</code> runs an app’s director scripts (<code>apps/&lt;id&gt;/tests/rec/*.js</code>, with its <code>lib.js</code> in front) and mixes back in the system sounds the page asked for. Pocketling’s and Lamella’s recordings put the app over one of macOS’s stock desktop pictures (their <code>tools/desk.sh</code>), never over someone’s own screen.</p>
+
+      <h3>Live takes</h3>
+      <p>A screen recording of the real app on the real desktop cannot have anyone moving the mouse. <code>tools/takes/run.mjs</code> runs an app’s choreography (<code>apps/&lt;id&gt;/tests/takes/</code>) in its real window without synthesizing OS input: <code>hand.js</code> plays the page through its own input hooks and draws the pointer into its frames. <code>--rehearse</code> renders a silent headless preview. <code>--live</code> runs only while the screen is unlocked and nobody has touched the Mac for a minute, and stops the moment someone does. The launch film was shot this way.</p>
+    </section>
+
+    <section id="ship">
+      <span class="num">10</span>
+      <h2>Build and ship</h2>
+      <p><code>node build.mjs &lt;id&gt; --app --release</code> does five things:</p>
+      <ol>
+        <li>Bundles the runtime (<code>vendor/ThreeRT/webgpu/js</code>) into <code>out/runtime.js</code>, 130 KiB minified.</li>
+        <li>Bundles the page, <code>apps/&lt;id&gt;/app/main.ts</code>, into <code>out/&lt;id&gt;/app.js</code>: one script, minified, with one copy of three.js.</li>
+        <li>Copies <code>assets/</code> next to it.</li>
+        <li><code>cargo build -p &lt;id&gt; --release</code> (fat LTO, one codegen unit, stripped).</li>
+        <li>Assembles <code>out/&lt;name&gt;.app</code>, writes its Info.plist and signs it.</li>
+      </ol>
+      <pre class="code sh" aria-label="The bundle"><span class="c">out/Ferris.app/Contents/</span>
+  MacOS/ferris             <span class="c">the host and your Spec</span>
+  Resources/runtime.js     <span class="c">ThreeRT's web platform</span>
+  Resources/app.js         <span class="c">three.js + the page</span>
+  Resources/ferris.glb     <span class="c">the assets</span>
+  Info.plist               <span class="c">bundleId, LSUIElement (no Dock icon, no menu bar), macOS 13+, MallocLargeCache=0</span>
+  _CodeSignature/</pre>
+      <ul>
+        <li><b>JIT.</b> JavaScriptCore compiles JavaScript to machine code only in a process that may map writable, executable memory, which takes the <code>com.apple.security.cs.allow-jit</code> entitlement (<code>hosts/desktop/App.entitlements</code>). Without it three.js runs in the interpreter: a frame’s submit took 2.75 ms instead of 0.62 ms. <code>build.mjs</code> signs the bundle and the bare binary with it, or with the app’s own <code>entitlements</code> file.</li>
+        <li><b>Memory.</b> <code>MallocLargeCache=0</code> in the bundle’s environment (the host sets it for a bare binary too) keeps freed large blocks, such as decoded textures and their upload copies, from staying in malloc’s cache: about 200 MB less footprint after loading.</li>
+        <li><b>An icon.</b> Put an <code>.icns</code> in <code>targets/desktop/</code> and name it in <code>icon</code>, as Lamella does.</li>
+      </ul>
+
+      <h3>Signing for others</h3>
+      <p><code>build.mjs</code> signs ad hoc: the app runs on the Mac that built it, and Gatekeeper blocks a downloaded copy. To give it to other people, sign it with a Developer ID Application certificate and the hardened runtime, keeping the same entitlements (<code>allow-jit</code> is one of the hardened runtime’s exceptions), then notarize and staple it. These are Apple’s standard steps; <code>build.mjs</code> does not run them yet.</p>
+      <pre class="code sh" aria-label="Terminal"><span class="c">$</span> codesign --force --options runtime --timestamp \
+    --entitlements hosts/desktop/App.entitlements \
+    --sign "Developer ID Application: Your Name (TEAMID)" out/Ferris.app
+<span class="c">$</span> ditto -c -k --keepParent out/Ferris.app Ferris.zip
+<span class="c">$</span> xcrun notarytool submit Ferris.zip --keychain-profile &lt;profile&gt; --wait
+<span class="c">$</span> xcrun stapler staple out/Ferris.app</pre>
+
+      <h3>What the size is made of</h3>
+      <p>The files in each bundle, threert/examples <code>0389bca</code>, release builds:</p>
+      <div class="tbl-wrap"><table class="tbl keep">
+        <thead><tr><th>App</th><th class="n">Binary</th><th class="n">app.js</th><th class="n">Assets</th><th class="n">Total</th></tr></thead>
+        <tbody>
+          <tr><td>Cube (the recipe)</td><td class="n">3.65 MiB</td><td class="n">801 KiB</td><td class="n">—</td><td class="n"><b>4.6 MiB</b></td></tr>
+          <tr><td>Arrive</td><td class="n">3.65 MiB</td><td class="n">817 KiB</td><td class="n">—</td><td class="n"><b>4.6 MiB</b></td></tr>
+          <tr><td>Lamella</td><td class="n">3.83 MiB</td><td class="n">831 KiB</td><td class="n">1.0 MiB (icon)</td><td class="n"><b>5.8 MiB</b></td></tr>
+          <tr><td>Ferris</td><td class="n">3.65 MiB</td><td class="n">880 KiB</td><td class="n">1.2 MiB</td><td class="n"><b>5.8 MiB</b></td></tr>
+          <tr><td>Icon Remix</td><td class="n">3.44 MiB</td><td class="n">2.8 MiB</td><td class="n">—</td><td class="n"><b>6.4 MiB</b></td></tr>
+          <tr><td>Pocketling</td><td class="n">3.65 MiB</td><td class="n">1.0 MiB</td><td class="n">2.0 MiB</td><td class="n"><b>6.8 MiB</b></td></tr>
+          <tr><td>Helmet (three.js)</td><td class="n">3.65 MiB</td><td class="n">822 KiB</td><td class="n">3.6 MiB</td><td class="n"><b>8.2 MiB</b></td></tr>
+          <tr><td>Helmet (lite)</td><td class="n">3.65 MiB</td><td class="n">136 KiB</td><td class="n">13.3 MiB</td><td class="n"><b>17.2 MiB</b></td></tr>
+        </tbody>
+      </table></div>
+      <p>Each also carries the 130 KiB <code>runtime.js</code>. The binary is the host, wgpu, the runtime’s crates and Web Audio; the <code>os</code> feature adds 0.2 MiB (Lamella). three.js r187 with an app is about 0.8 MiB of JavaScript, and Icon Remix’s includes Rapier’s WebAssembly. lite’s Helmet also ships a baked environment and ASTC textures (for <code>--scene astc</code>), hence its assets. <code>du</code> reports a little more or less than these sums, depending on how the disk allocates blocks.</p>
+    </section>
+
+    <section id="numbers">
+      <span class="num">11</span>
+      <h2>Against Electron</h2>
+      <p>The same <code>app.js</code>, three.js r187’s <code>WebGPURenderer</code> with the same scene and the same frame governor, on this host and in Electron 44.10.2 (a transparent, frameless, always-on-top <code>BrowserWindow</code> with click-through). Apple M3 Max, macOS 26.6.2, 2026-12-06, medians of interleaved runs with no input while sampling:</p>
+      <div class="tbl-wrap"><table class="tbl keep">
+        <thead><tr><th>Helmet (three.js)</th><th class="n">ThreeRT</th><th class="n">Electron 44</th></tr></thead>
+        <tbody>
+          <tr><td>On disk</td><td class="n"><b>7.8 MiB</b></td><td class="n">293 MiB</td></tr>
+          <tr><td>Processes</td><td class="n"><b>1</b></td><td class="n">4</td></tr>
+          <tr><td>First frame</td><td class="n"><b>0.39 s</b></td><td class="n">0.41 s</td></tr>
+          <tr><td>CPU at rest</td><td class="n"><b>0.00 %</b></td><td class="n">0.13 %</td></tr>
+          <tr><td>CPU spinning, 60 fps</td><td class="n"><b>16.8 %</b></td><td class="n">25.7 %</td></tr>
+          <tr><td>Memory at rest</td><td class="n"><b>246 MB</b></td><td class="n">403 MB</td></tr>
+          <tr><td>Memory spinning</td><td class="n"><b>663 MB</b></td><td class="n">824 MB</td></tr>
+        </tbody>
+      </table></div>
+      <p>CPU is percent of one core summed over every process of the app; memory is the summed physical footprint. The bundle measured 7.8 MiB then; on <code>0389bca</code> its files come to 8.2 MiB (<a href="#ship">above</a>). With lite, the examples’ small renderer that draws the same pixels, the Helmet rests at 179 MB against 393 MB and spins at 13.3 % against 21.7 %. With ASTC textures it rests at 75 MB. The method, every number and the caveats are in <a href="https://github.com/threert/examples/blob/main/bench/README.md" rel="noopener">bench/README.md</a>; <code>node bench/measure.mjs --app helmet-three</code> runs it again.</p>
+    </section>
+
+    <section id="examples">
+      <span class="num">12</span>
+      <h2>The examples</h2>
+      <p>Seven apps in <a href="https://github.com/threert/examples" rel="noopener">threert/examples</a>, MIT, each with a README and tests.</p>
+      <div class="ex">
+        <a href="https://github.com/threert/examples/tree/main/apps/ferris" rel="noopener"><span class="pic lit" style="background:linear-gradient(#eaeced,#ccd2d6)"><img src="../../media/desktop/ferris.webp" width="480" height="455" alt="Ferris the crab waving a claw on a gear stand" loading="lazy" decoding="async"></span><span class="t"><small>pet · three.js</small><b>Ferris</b><span>Rust’s crab, skinned and animated: he follows your pointer, waves, snaps, scuttles, dozes off. Drag his stand to move him.</span><em>apps/ferris</em></span></a>
+        <a href="https://github.com/threert/examples/tree/main/apps/pocketling" rel="noopener"><span class="pic lit" style="background:linear-gradient(#e5e9ec,#cbd2de)"><img src="../../media/desktop/pocketling.webp" width="480" height="496" alt="Pocketling: a teal keychain toy with a little red monster on its screen" loading="lazy" decoding="async"></span><span class="t"><small>pet · three.js · Web Audio</small><b>Pocketling</b><span>Kevin Ngo’s keychain toy, ported: feed it, play, put it to bed; carry it and its chain swings.</span><em>apps/pocketling</em></span></a>
+        <a href="https://github.com/threert/examples/tree/main/apps/helmet-three" rel="noopener"><span class="pic lit" style="background:linear-gradient(#d4dee6,#b9c1d5)"><img src="../../media/desktop/helmet.webp" width="360" height="360" alt="The DamagedHelmet over a display stand" loading="lazy" decoding="async"></span><span class="t"><small>pet · three.js and lite</small><b>Helmet</b><span>The glTF DamagedHelmet as a PBR desk toy, on three.js and on lite: the benchmark’s app.</span><em>apps/helmet-three · apps/helmet</em></span></a>
+        <a href="https://github.com/threert/examples/tree/main/apps/iconremix" rel="noopener"><span class="pic"><img src="../../media/desktop/icons.webp" width="960" height="720" alt="Icon Remix: the Mac’s app icons blown out of a heap" loading="lazy" decoding="async"></span><span class="t"><small>screensaver · three.js · ThreeRT.os · Rapier</small><b>Icon Remix</b><span>Every app on your Mac: drifting, stacked to knock down, a platformer, or heaped up and blown apart.</span><em>apps/iconremix</em></span></a>
+        <a href="https://github.com/threert/examples/tree/main/apps/lamella" rel="noopener"><span class="pic"><img src="../../media/desktop/saver.webp" width="960" height="720" alt="Lamella: a gold and black soap film" loading="lazy" decoding="async"></span><span class="t"><small>screensaver · three.js · TSL</small><b>Lamella</b><span>A soap film across the screen: thin-film colours on a live fluid. Your pointer stirs it; a click bursts it.</span><em>apps/lamella</em></span></a>
+        <a href="https://github.com/threert/examples/tree/main/apps/arrive" rel="noopener"><span class="pic"><img src="../../media/desktop/arrive.webp" width="960" height="623" alt="Arrive: a triangle of light over a Mac desktop" loading="lazy" decoding="async"></span><span class="t"><small>overlay · three.js · TSL</small><b>Arrive</b><span>A ray bounces off the screen’s edges three times and becomes the ThreeRT mark, over a desktop still in use.</span><em>apps/arrive</em></span></a>
+      </div>
+      <p class="callout">Ferris the Rustacean is by Karen Rustad Tölva and his 3D model, ferris3d, by RayMarch, both CC0. Pocketling is a port of <a href="https://github.com/kevintngo/pocketling" rel="noopener">Pocketling</a> by Kevin Ngo (<a href="https://x.com/kevin_t_ngo" rel="noopener">@kevin_t_ngo</a>), MIT. The DamagedHelmet model is CC BY 4.0, based on a CC BY-NC 4.0 original: non-commercial. Icon Remix ships no icons: it reads them from the Mac it runs on.</p>
+    </section>
+  </main>
+</div>
+
+<footer class="foot">
+  <div class="wrap cols">
+    <div>
+      <a class="logo" href="../../" aria-label="ThreeRT home"><img src="../../brand/mark.svg" alt=""><span>Three<span class="rt">RT</span></span></a>
+      <p style="margin-top:14px">three.js, down to the metal.</p>
+      <p class="legal">A research project from <a href="https://meshy.ai/" rel="noopener">MeshyAI</a> · © 2026 MeshyAI · <a href="../../privacy/">Privacy</a></p>
+    </div>
+    <div class="note">
+      <p>The engine and runtime are open source: <a href="https://github.com/meshy-dev/ThreeRT" rel="noopener">meshy-dev/ThreeRT</a>. The desktop host and the examples: <a href="https://github.com/threert/examples" rel="noopener">threert/examples</a>. Both MIT.</p>
+      <p>The pictures are frames of the macOS launch film, shot live on a Mac desktop, and the examples’ own renders. The app icons in Icon Remix’s pictures belong to their owners.</p>
+      <p>three.js is an independent open-source project; ThreeRT is not affiliated with it.</p>
+    </div>
+  </div>
+</footer>
+
+<script type="module">
+  import { $$, highlight } from "../../js/threert.js";
+  import { guard } from "../../js/site.js";
+  guard("code", () => { for (const el of $$("pre.code:not(.sh)")) el.innerHTML = highlight(el.textContent); });
+</script>
+</body>
+</html>
