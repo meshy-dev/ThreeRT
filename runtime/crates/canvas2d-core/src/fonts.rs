@@ -546,12 +546,12 @@ static FONT_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static REGISTER: Once = Once::new();
 static FONT_FILES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-pub(crate) fn set_dir(dir: PathBuf) {
+pub fn set_dir(dir: PathBuf) {
     *FONT_DIR.lock().unwrap() = Some(dir);
 }
 
 /// Register the bundled fonts with CoreText for this process (idempotent, any thread).
-pub(crate) fn register() {
+pub fn register() {
     REGISTER.call_once(|| {
         let Some(dir) = FONT_DIR.lock().unwrap().clone() else { return };
         let Ok(rd) = std::fs::read_dir(&dir) else { return };
@@ -920,13 +920,42 @@ pub fn resolve(q: &FontQuery) -> Rc<Font> {
 }
 
 /// Resolve a parsed shorthand.
+/// What a CSS font resolves to for `text` (UTF-16), as JSON: the font, its metrics, the runs with their fallback
+/// fonts (the binding's `_fontInfo` test hook). None when the shorthand does not parse.
+pub fn debug_info(css_font: &str, text: &[u16]) -> Option<String> {
+    let p = parse_shorthand(css_font)?;
+    let font = resolve_parsed(&p);
+    let runs: Vec<String> = font
+        .runs(text)
+        .iter()
+        .map(|r| format!("{{\"start\":{},\"end\":{},\"family\":{:?},\"ps\":{:?},\"bold\":{},\"italic\":{}}}", r.start, r.end, r.font.family, unsafe { r.font.plain.post_script_name() }.to_string(), r.font.synthetic_bold, r.font.synthetic_italic))
+        .collect();
+    let lm = font.line_metrics();
+    let (ea, ed) = font.em_ascent_descent();
+    Some(format!(
+        "{{\"family\":{:?},\"ps\":{:?},\"syntheticBold\":{},\"ascent\":{},\"descent\":{},\"lineGap\":{},\"blink\":[{},{},{}],\"em\":[{},{}],\"runs\":[{}]}}",
+        font.family,
+        unsafe { font.plain.post_script_name() }.to_string(),
+        font.synthetic_bold,
+        font.ascent,
+        font.descent,
+        font.line_gap,
+        lm.ascent,
+        lm.descent,
+        lm.line_gap,
+        ea,
+        ed,
+        runs.join(",")
+    ))
+}
+
 pub fn resolve_parsed(p: &ParsedFont) -> Rc<Font> {
     resolve(&FontQuery { families: &p.families, weight: p.weight, italic: p.italic, size: p.size })
 }
 
 // ------------------------------------------------------------------------------- text helpers
 
-pub(crate) fn cfstring_utf16(text: &[u16]) -> CFRetained<CFString> {
+pub fn cfstring_utf16(text: &[u16]) -> CFRetained<CFString> {
     unsafe { CFString::with_characters(None, text.as_ptr(), text.len() as isize) }.unwrap_or_else(|| CFString::from_str(""))
 }
 
@@ -949,7 +978,7 @@ fn has_glyphs(ct: &CTFont, cluster: &[u16]) -> bool {
     true
 }
 
-pub(crate) fn decode_utf16_at(s: &[u16], i: usize) -> (u32, usize) {
+pub fn decode_utf16_at(s: &[u16], i: usize) -> (u32, usize) {
     let c = s[i] as u32;
     if (0xD800..0xDC00).contains(&c) && i + 1 < s.len() {
         let d = s[i + 1] as u32;

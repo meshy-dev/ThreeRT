@@ -30,7 +30,19 @@ pub fn register() {
     *loaded = Some(dir);
 }
 
-pub(crate) fn with_font_system<R>(f: impl FnOnce(&mut FontSystem) -> R) -> R {
+/// Whether there is any face to draw text with (the system's or a bundled one). Without one, text is drawn in the
+/// built-in dots (bitfont.rs).
+pub fn has_faces() -> bool {
+    !no_faces_for_test() && with_font_system(|fs| fs.db().faces().next().is_some())
+}
+
+/// (Tests of the fontless path on a machine that has fonts: THREERT_C2D_NO_FONTS, read once.)
+fn no_faces_for_test() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("THREERT_C2D_NO_FONTS").is_some())
+}
+
+pub fn with_font_system<R>(f: impl FnOnce(&mut FontSystem) -> R) -> R {
     let lock = FONT_SYSTEM.get_or_init(|| Mutex::new(FontSystem::new()));
     let mut fs = lock.lock().unwrap_or_else(|e| e.into_inner());
     f(&mut fs)
@@ -108,28 +120,73 @@ impl ParsedFont {
     }
 }
 
-/// Pick the first CSS family present in `fontdb`, falling back to generic `SansSerif` / `Serif` / `Monospace`.
-pub(crate) fn resolve_family<'a>(fs: &FontSystem, families: &'a [String]) -> Family<'a> {
+/// The face a font request is shaped with: a family that is installed, in a style, a weight and a width it has.
+///
+/// The shaper takes its first font from the faces whose style and width equal the request's, and of the family
+/// asked for only one of the very weight; with none (an italic asked of a machine without italic faces, a generic
+/// family whose default is not installed and whose fallbacks are not either) it panics, and a release build's panic
+/// ends the process. A request is therefore turned into one it can always answer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Face {
+    pub family: String,
+    pub weight: Weight,
+    pub style: Style,
+    pub stretch: cosmic_text::Stretch,
+}
+
+impl Face {
+    pub fn attrs(&self) -> cosmic_text::Attrs<'_> {
+        cosmic_text::Attrs::new().family(Family::Name(&self.family)).weight(self.weight).style(self.style).stretch(self.stretch)
+    }
+}
+
+/// Generic families by the installed families that stand for them, in order: the shaper's own default and
+/// fallbacks first (so text looks as it did where it drew at all), then what a desktop commonly has.
+const SANS: &[&str] = &["Fira Sans", "Noto Sans", "DejaVu Sans", "FreeSans", "Liberation Sans", "Arial", "Segoe UI", "Helvetica", "Roboto", "Ubuntu", "Cantarell", "Open Sans"];
+const SERIF: &[&str] = &["DejaVu Serif", "Noto Serif", "Liberation Serif", "Times New Roman", "FreeSerif", "Georgia"];
+const MONO: &[&str] = &["Fira Mono", "Noto Sans Mono", "DejaVu Sans Mono", "FreeMono", "Liberation Mono", "Courier New", "Consolas", "Menlo"];
+
+/// The face for `p`: the first of its families that is installed (a generic one: the first installed family that
+/// stands for it), else any installed family; in the style asked when the family has it (italic: an oblique will do),
+/// at the weight nearest the one asked. None when no face is installed at all.
+pub fn pick_face(fs: &FontSystem, p: &ParsedFont) -> Option<Face> {
     let db = fs.db();
-    for raw in families {
+    let installed = |name: &str| db.faces().find_map(|f| f.families.iter().find(|(fam, _)| fam.eq_ignore_ascii_case(name)).map(|(fam, _)| fam.clone()));
+    let mut family = None;
+    for raw in &p.families {
         let name = raw.trim().trim_matches('"').trim_matches('\'');
-        if name.is_empty() {
-            continue;
-        }
-        match name.to_ascii_lowercase().as_str() {
-            "sans-serif" | "system-ui" | "-apple-system" | "blinkmacsystemfont" | "ui-sans-serif" => return Family::SansSerif,
-            "serif" | "ui-serif" => return Family::Serif,
-            "monospace" | "ui-monospace" => return Family::Monospace,
-            "cursive" => return Family::Cursive,
-            "fantasy" => return Family::Fantasy,
+        let stand_ins: &[&[&str]] = match name.to_ascii_lowercase().as_str() {
+            "" => continue,
+            "serif" | "ui-serif" => &[SERIF, SANS],
+            "monospace" | "ui-monospace" => &[MONO, SANS],
+            "sans-serif" | "system-ui" | "-apple-system" | "blinkmacsystemfont" | "ui-sans-serif" | "cursive" | "fantasy" => &[SANS],
             _ => {
-                if db.faces().any(|f| f.families.iter().any(|(fam, _)| fam.eq_ignore_ascii_case(name))) {
-                    return Family::Name(name);
+                family = installed(name);
+                if family.is_some() {
+                    break;
                 }
+                continue;
             }
+        };
+        family = stand_ins.iter().flat_map(|l| l.iter()).find_map(|n| installed(n));
+        if family.is_some() {
+            break;
         }
     }
-    Family::SansSerif
+    // (No family of the list, or none that stands for its generic one: a sans-serif stand-in, then whatever is there.)
+    let family = family.or_else(|| SANS.iter().find_map(|n| installed(n))).or_else(|| db.faces().find_map(|f| f.families.first().map(|(fam, _)| fam.clone())))?;
+    let want = p.cosmic_style();
+    let style_rank = |s: Style| match (want, s) {
+        (a, b) if a == b => 0,
+        (Style::Italic, Style::Oblique) | (Style::Oblique, Style::Italic) => 1,
+        (_, Style::Normal) => 2,
+        _ => 3,
+    };
+    let weight = p.weight.clamp(100, 900);
+    db.faces()
+        .filter(|f| f.families.iter().any(|(fam, _)| *fam == family))
+        .min_by_key(|f| (f.stretch != cosmic_text::Stretch::Normal, style_rank(f.style), f.weight.0.abs_diff(weight)))
+        .map(|f| Face { family: family.clone(), weight: f.weight, style: f.style, stretch: f.stretch })
 }
 
 fn parse_size(tok: &str) -> Option<(f64, Option<f64>)> {

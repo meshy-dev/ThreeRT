@@ -3,14 +3,12 @@ use std::cell::RefCell;
 use std::f64::consts::{PI, TAU};
 use std::rc::Rc;
 
-use cosmic_text::{Attrs, Buffer, Color as CosmicColor, Metrics, Shaping, SwashCache, Weight, Wrap};
-use tiny_skia::{
-    BlendMode, Color, FillRule, FilterQuality, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint as SkPaint, PathBuilder, Pattern as SkPattern,
-    PixmapMut, PixmapRef, Point, RadialGradient, Rect, Shader, SpreadMode, Stroke, StrokeDash, Transform,
-};
+use cosmic_text::{Buffer, Color as CosmicColor, Metrics, Shaping, SwashCache, Wrap};
+use tiny_skia::{Color, FillRule, FilterQuality, GradientStop, LinearGradient, Mask, Paint as SkPaint, PathBuilder, Pattern as SkPattern, PixmapMut, PixmapRef, Point, RadialGradient, Rect, Shader, SpreadMode, Stroke, StrokeDash, Transform};
 
 use super::codec::{premul, unpremul};
-use super::fonts::{self, resolve_family, ParsedFont};
+use super::bitfont;
+use super::fonts::{self, ParsedFont};
 use super::textblock::blit_glyph;
 
 thread_local! {
@@ -28,6 +26,12 @@ pub struct Mat {
 }
 
 pub const IDENTITY: Mat = Mat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 };
+
+/// The names the other backend has for these (lib.rs: one face for both).
+pub use tiny_skia::{BlendMode, LineCap, LineJoin};
+/// What a canvas draws or tiles: a bitmap's pixels as they were when it was taken (`registry::snapshot`),
+/// premultiplied RGBA8.
+pub type Image = Vec<u8>;
 
 impl Mat {
     #[inline]
@@ -86,6 +90,13 @@ pub struct Gradient {
     pub stops: Vec<(f64, [f64; 4])>,
 }
 
+impl GradientKind {
+    /// A conic gradient from `angle` about (x, y). (This backend draws none: the kind is kept, nothing is painted.)
+    pub fn conic(_angle: f64, _x: f64, _y: f64) -> Self {
+        GradientKind::Conic
+    }
+}
+
 impl Gradient {
     pub fn new(kind: GradientKind) -> Self {
         Self { kind, stops: Vec::new() }
@@ -105,6 +116,17 @@ pub struct Pattern {
     pub repeat_x: bool,
     pub repeat_y: bool,
     pub transform: Mat,
+}
+
+impl Pattern {
+    /// `image` (width x height pixels) tiled along the axes it repeats on.
+    pub fn new(image: Image, width: u32, height: u32, repeat_x: bool, repeat_y: bool) -> Self {
+        Pattern { data: image, width, height, repeat_x, repeat_y, transform: IDENTITY }
+    }
+    /// The same pattern under another transform (`CanvasPattern.setTransform`).
+    pub fn with_transform(&self, transform: Mat) -> Self {
+        Pattern { transform, ..self.clone() }
+    }
 }
 
 #[derive(Clone)]
@@ -487,6 +509,15 @@ pub struct State {
     pub clip: Option<Mask>,
 }
 
+impl State {
+    pub fn set_font(&mut self, font: ParsedFont) {
+        self.font = Rc::new(font);
+    }
+    pub fn set_shadow_color(&mut self, rgba: [f64; 4]) {
+        self.shadow_color = Some(rgba);
+    }
+}
+
 impl Default for State {
     fn default() -> Self {
         Self {
@@ -737,10 +768,12 @@ impl Canvas {
         let lh = size * 1.25;
         let width = if s.is_empty() {
             0.0
+        } else if !fonts::has_faces() {
+            s.chars().count() as f64 * bitfont::ADVANCE * size
         } else {
             fonts::with_font_system(|fs| {
-                let fam = resolve_family(fs, &self.state.font.families);
-                let attrs = Attrs::new().family(fam).weight(Weight(self.state.font.weight.clamp(100, 900))).style(self.state.font.cosmic_style());
+                let Some(face) = fonts::pick_face(fs, &self.state.font) else { return 0.0 };
+                let attrs = face.attrs();
                 let mut buf = Buffer::new(fs, Metrics::new(size as f32, lh as f32));
                 buf.set_wrap(fs, Wrap::None);
                 buf.set_text(fs, &s, attrs, Shaping::Advanced);
@@ -790,18 +823,35 @@ impl Canvas {
             4 | 5 => -descent,                  // ideographic / bottom
             _ => 0.0,                           // alphabetic
         };
+        if !fonts::has_faces() {
+            // No font on this machine: the built-in dots, as a path filled with the text's paint (so under the
+            // transform, the clip and the blend mode like any fill).
+            let (size, dot) = (self.state.font.size.max(1.0), self.state.font.size.max(1.0) * bitfont::DOT);
+            let mut dots = Path::default();
+            for (k, ch) in s.chars().enumerate() {
+                let ch = if bitfont::glyph(ch) == bitfont::glyph('\u{0}') && ch.is_ascii_lowercase() { ch.to_ascii_uppercase() } else { ch };
+                for (row, bits) in bitfont::glyph(ch).iter().enumerate() {
+                    for col in (0..5).filter(|col| (bits >> (4 - col)) & 1 != 0) {
+                        dots.rect(&IDENTITY, x + dx + k as f64 * bitfont::ADVANCE * size + col as f64 * dot, y + dy - (7 - row) as f64 * dot, dot, dot);
+                    }
+                }
+            }
+            let fill = self.state.fill.clone();
+            if matches!(use_, Use2::Stroke) {
+                self.state.fill = self.state.stroke.clone();
+            }
+            self.fill(pixels, Some(&dots), false);
+            self.state.fill = fill;
+            return;
+        }
         let scale = ((self.state.ctm.a.hypot(self.state.ctm.b) + self.state.ctm.c.hypot(self.state.ctm.d)) * 0.5).max(0.1);
         let (gx0, gy0) = self.state.ctm.apply(x + dx, y + dy);
         let font_size = (self.state.font.size * scale).max(1.0) as f32;
         let line_h = font_size * 1.25;
 
         fonts::with_font_system(|fs| {
-            let fam = resolve_family(fs, &self.state.font.families);
-            let attrs = Attrs::new()
-                .family(fam)
-                .weight(Weight(self.state.font.weight.clamp(100, 900)))
-                .style(self.state.font.cosmic_style())
-                .color(CosmicColor::rgba(color[0], color[1], color[2], color[3]));
+            let Some(face) = fonts::pick_face(fs, &self.state.font) else { return };
+            let attrs = face.attrs().color(CosmicColor::rgba(color[0], color[1], color[2], color[3]));
             let mut buf = Buffer::new(fs, Metrics::new(font_size, line_h));
             buf.set_wrap(fs, Wrap::None);
             buf.set_text(fs, &s, attrs, Shaping::Advanced);

@@ -54,9 +54,10 @@ at a fraction of a browser's size and power:
 ## Code layout
 
 ```text
-renderer/                      threert-render        (path tracer crate; unchanged API)
-runtime/                       runtime/crates/*      threert-jsc, threert-rt, threert-canvas2d,
-                                                     threert-net, threert-pocket-host
+renderer/                      threert-render        (path tracer crate; unchanged API; its scripts' 2D canvas
+                                                     and its HUD draw with threert-canvas2d-core)
+runtime/                       runtime/crates/*      threert-jsc, threert-rt, threert-canvas2d-core,
+                                                     threert-canvas2d, threert-net, threert-pocket-host
                                runtime/js/           web-platform globals (events, timers, window,
                                                      Canvas 2D, net, Web Audio; never imports webgpu/ or renderer/)
 webgpu/                        threert-webgpu        WebGPU (`navigator.gpu`) over wgpu for JSC,
@@ -66,6 +67,16 @@ webgpu/                        threert-webgpu        WebGPU (`navigator.gpu`) ov
 ```
 
 **Dependencies point one way: `threert-path → threert-runtime ← threert-webgpu`.**
+- **One Canvas 2D rasterizer.** `threert-canvas2d-core` rasterizes, decodes images and lays out text
+  (CoreGraphics / CoreText / ImageIO on macOS; `tiny-skia` + `cosmic-text` + `image` elsewhere) and has
+  no script engine in it. Its two backends have one face (the same types and signatures, and `Draw`),
+  so what binds an engine to it is written once: `threert-canvas2d` is the runtime's `__native.c2d`
+  for JavaScriptCore, and `renderer/src/canvas2d.rs` runs the command lists of the path tracer's
+  script host (QuickJS or JavaScriptCore) and draws the play window's HUD. The path tracer links the
+  core alone: nothing of `threert-jsc`, `threert-rt` or PocketJS. On a machine with no font at all
+  the portable backend draws text in built-in dots, and a font request the installed fonts cannot
+  answer (an italic where no face is italic) is turned into one they can, where the shaper would
+  otherwise end the process.
 - A `webgpu` build **never links path-tracer code**: no ray-query kernels, OIDN, DLSS, MetalFX, sky
   baker, or voxel traversal.
 - A `path` build never links the WebGPU guest binding.
