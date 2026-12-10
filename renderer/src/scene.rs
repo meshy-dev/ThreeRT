@@ -15,6 +15,10 @@ pub const MAT_DOUBLE_SIDED: i32 = 1;
 pub const MAT_EMITTER_CARD: i32 = 2;
 /// three.js MeshBasicMaterial (`desc::Material::unlit`; the kernel's F_UNLIT).
 pub const MAT_UNLIT: i32 = 4;
+/// Thin-walled architectural glass (`desc::Material::thin_walled`).
+pub const MAT_THIN_WALLED: i32 = 8;
+/// Exposure-compensated display-referred emission / unlit (`!desc::Material::tone_mapped`).
+pub const MAT_NO_TONEMAP: i32 = 16;
 pub const TRI_NO_SHADOW: u32 = 1;
 /// Alpha-tested triangle (cutout material): traversal runs an any-hit test.
 pub const TRI_MASKED: u32 = 2;
@@ -127,6 +131,23 @@ pub fn row_material(r: &Row) -> u32 {
 /// (such an instance is out of a shadow ray's way by its mask; glass among other sections is passed at the hit).
 pub fn rows_cast(rows: &[Row], cast_shadow: bool) -> bool {
     cast_shadow && !rows.iter().all(|r| r[0] & ROW_GLASS != 0)
+}
+
+/// Whether nothing of `m` passes its alpha test anywhere (cutoff above opacity, no base texture and no material
+/// function).
+pub fn material_empty(m: &GpuMaterial) -> bool {
+    m.uv2[3] > 0.0 && m.base_color[3] < m.uv2[3] && m.tex0[0] < 0 && m.tex1[3] <= 0
+}
+
+/// Whether every section in `rows` names an empty cutout material (`material_empty`), so no ray can ever hit it.
+pub fn rows_empty(rows: &[Row], materials: &[GpuMaterial]) -> bool {
+    !rows.is_empty() && rows.iter().all(|r| materials.get(row_material(r) as usize).is_some_and(material_empty))
+}
+
+/// Whether `inst`'s sections are all empty cutouts (`rows_empty`).
+pub fn instance_empty(inst: &Instance, meshes: &[InstMesh], rows: &[Row], materials: &[GpuMaterial]) -> bool {
+    let n = meshes.get(inst.mesh as usize).map_or(0, |m| m.sect_count as usize);
+    rows.get(inst.rows as usize..inst.rows as usize + n).is_some_and(|r| rows_empty(r, materials))
 }
 
 /// The bits of an instance's record for its rows: which classes are among them.
@@ -343,8 +364,27 @@ pub fn proc_object(w: &World, id: u32, m: Mat4, object: u32, materials: &HashMap
 /// hidden instance is placed at a point (scale 1e-6, at its translation when finite), so it costs the trace nothing,
 /// keeps the TLAS free of non-finite numbers, and can come back in place.
 pub fn instance_world(m: Mat4, t: &world::InstanceTable, i: usize) -> (Mat4, bool) {
-    let w = m * t.matrix(i);
+    instance_world_swayed(m, t, i, None)
+}
+
+/// Like `instance_world`, leaning each drawn copy around its own world pivot `w.w_axis` with its own world-position
+/// phase when the `InstancedMesh` has wind `sway` (`world::Sway`).
+pub fn instance_world_swayed(m: Mat4, t: &world::InstanceTable, i: usize, sway: Option<(world::Sway, f32)>) -> (Mat4, bool) {
+    let mut w = m * t.matrix(i);
     if i < t.count as usize {
+        if let Some((sw, time)) = sway {
+            if w.w_axis.is_finite() {
+                let pivot = w.w_axis.truncate();
+                let phase = sw.phase.unwrap_or_else(|| world::sway_phase(pivot));
+                let rm = glam::Mat3::from_quat(sw.rotation(time, phase));
+                w = Mat4::from_cols(
+                    (rm * w.x_axis.truncate()).extend(w.x_axis.w),
+                    (rm * w.y_axis.truncate()).extend(w.y_axis.w),
+                    (rm * w.z_axis.truncate()).extend(w.z_axis.w),
+                    w.w_axis,
+                );
+            }
+        }
         return placed_world(w, m.w_axis.truncate());
     }
     (at_point(if w.w_axis.is_finite() { w.w_axis.truncate() } else { m.w_axis.truncate() }), true)
@@ -566,6 +606,7 @@ pub enum SkyData {
     /// `altitude`: a planet's viewer altitude (m, `desc::Sky::Atmosphere::altitude`), or a flat world's sky.
     Atmosphere { sun_dir: Vec3, sun_lux: Vec3, rayleigh: f32, mie: f32, g: f32, ground: Vec3, dynamic: bool, glow: crate::sky::Glow, altitude: Option<f32> },
     Gradient(crate::sky::Gradient),
+    Hdri(crate::sky::HdriMap),
 }
 
 /// The atmosphere's sun as the scene sees it now: the direction toward it (Y up) and its illuminance above the
@@ -1194,6 +1235,81 @@ pub fn texture_image(t: &world::Texture, assets: &Path) -> Result<(String, Arc<i
             let image = image::RgbaImage::from_raw(*width, *height, rgba.to_vec()).context("stream texture: size does not match the pixels")?;
             Ok((crate::texpack::stream_key(name, *width, *height), Arc::new(image)))
         }
+        world::TextureSource::HdrPixels { width, height, flip_y, rgba } => {
+            let raw_bytes: &[u8] = bytemuck::cast_slice(rgba.as_slice());
+            let key = bytes_key(&format!("hdr{width}x{height}f{flip_y}"), raw_bytes);
+            Ok((
+                key.clone(),
+                cached_image(&key, || {
+                    let w = *width as usize;
+                    let h = *height as usize;
+                    let mut buf = vec![0u8; w * h * 4];
+                    let to_u8 = |v: f32, srgb: bool| -> u8 {
+                        let c = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+                        let e = if srgb {
+                            if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+                        } else {
+                            c
+                        };
+                        (e * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+                    };
+                    for y in 0..h {
+                        let sy = if *flip_y { h - 1 - y } else { y };
+                        for x in 0..w {
+                            let p = rgba[sy * w + x];
+                            let o = (y * w + x) * 4;
+                            buf[o] = to_u8(p[0], t.srgb);
+                            buf[o + 1] = to_u8(p[1], t.srgb);
+                            buf[o + 2] = to_u8(p[2], t.srgb);
+                            buf[o + 3] = to_u8(p[3], false);
+                        }
+                    }
+                    image::RgbaImage::from_raw(*width, *height, buf).context("hdr texture: size does not match the pixels")
+                })?,
+            ))
+        }
+    }
+}
+
+/// Decoded linear HDR RGBA32F texels + dimensions + flip_y + cache identity for `Sky::Hdri`.
+pub fn texture_hdr(t: &world::Texture, assets: &Path) -> Result<(String, u32, u32, bool, Arc<Vec<[f32; 4]>>)> {
+    let srgb_to_linear = |u: u8, is_srgb: bool| -> f32 {
+        let c = u as f32 / 255.0;
+        if !is_srgb {
+            c
+        } else if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    match &t.source {
+        world::TextureSource::HdrPixels { width, height, flip_y, rgba } => {
+            let raw_bytes: &[u8] = bytemuck::cast_slice(rgba.as_slice());
+            let key = bytes_key(&format!("hdr{width}x{height}f{flip_y}"), raw_bytes);
+            Ok((key, *width, *height, *flip_y, rgba.clone()))
+        }
+        world::TextureSource::File(uri) => {
+            let path = crate::files::asset_path(assets, uri);
+            let key = file_key(&path);
+            let (w, h, texels) = crate::files::hdr_image(&path).with_context(|| format!("hdri {uri}"))?;
+            Ok((key, w, h, false, Arc::new(texels)))
+        }
+        world::TextureSource::Encoded(bytes) => {
+            let key = bytes_key("hdri_encoded", bytes);
+            let (w, h, texels) = crate::files::hdr_from_bytes(bytes).context("encoded hdri")?;
+            Ok((key, w, h, false, Arc::new(texels)))
+        }
+        world::TextureSource::Pixels { width, height, rgba } | world::TextureSource::Stream { width, height, rgba, .. } => {
+            let key = bytes_key(&format!("hdri_px{width}x{height}s{}", t.srgb as u8), rgba);
+            let count = (*width as usize) * (*height as usize);
+            anyhow::ensure!(rgba.len() == count * 4, "hdri pixels: expected {} bytes, got {}", count * 4, rgba.len());
+            let texels: Vec<[f32; 4]> = rgba
+                .chunks_exact(4)
+                .map(|p| [srgb_to_linear(p[0], t.srgb), srgb_to_linear(p[1], t.srgb), srgb_to_linear(p[2], t.srgb), p[3] as f32 / 255.0])
+                .collect();
+            Ok((key, *width, *height, false, Arc::new(texels)))
+        }
     }
 }
 
@@ -1251,12 +1367,15 @@ pub fn build_material(id: u32, m: &desc::Material, textures: &HashMap<u32, world
     let first_tex = [m.map, m.normal_map, m.roughness_map, m.emissive_map].into_iter().flatten().find_map(|t| textures.get(&t));
     let repeat = first_tex.map(|t| t.repeat).unwrap_or([1.0, 1.0]);
     let offset = first_tex.map(|t| t.offset).unwrap_or([0.0, 0.0]);
+    let flags = (if m.unlit { MAT_UNLIT } else if m.double_sided { MAT_DOUBLE_SIDED } else { 0 })
+        | (if m.thin_walled { MAT_THIN_WALLED } else { 0 })
+        | (if !m.tone_mapped { MAT_NO_TONEMAP } else { 0 });
     let mut gm = GpuMaterial {
         base_color: [m.color[0], m.color[1], m.color[2], m.opacity],
         emissive: [m.emissive[0] * m.emissive_intensity, m.emissive[1] * m.emissive_intensity, m.emissive[2] * m.emissive_intensity, 0.0],
         params: [m.metalness, m.roughness, 0.5 * m.specular_intensity.unwrap_or(1.0), m.normal_scale.map(|s| s[0]).unwrap_or(1.0)],
         tex0: [slot(&m.map, true)?, slot(&m.normal_map, false)?, slot(&m.roughness_map, false)?, slot(&m.metalness_map, false)?],
-        tex1: [slot(&m.emissive_map, true)?, slot(&m.ao_map, false)?, if m.unlit { MAT_UNLIT } else if m.double_sided { MAT_DOUBLE_SIDED } else { 0 }, 0],
+        tex1: [slot(&m.emissive_map, true)?, slot(&m.ao_map, false)?, flags, 0],
         uv: [repeat[0], repeat[1], slot(&m.transmission_map, false)? as f32 + 1.0, if m.vertex_colors { 1.0 } else { 0.0 }],
         uv2: [offset[0], offset[1], 0.0, m.alpha_test.unwrap_or(0.0)],
         layer: [m.transmission.unwrap_or(0.0).clamp(0.0, 1.0), m.ior.unwrap_or(1.5).max(1.0), m.clearcoat.unwrap_or(0.0).clamp(0.0, 1.0), m.clearcoat_roughness.unwrap_or(0.0).clamp(0.0, 1.0)],
@@ -1420,7 +1539,16 @@ pub fn sky_data(w: &World, assets: &Path, matrix: &dyn Fn(u32) -> Mat4) -> Resul
         }
         Sky::Color { color, intensity, .. } if *intensity > 0.0 => SkyData::Color(Vec3::from(*color) * *intensity),
         Sky::Color { .. } => SkyData::None,
-        Sky::Hdri { .. } => return Err(anyhow!("hdri environments are not supported by the native renderer yet")),
+        Sky::Hdri { texture, intensity, rotation, sky_light_intensity } => {
+            let scale = *intensity * *sky_light_intensity;
+            if !(scale > 0.0) {
+                SkyData::None
+            } else {
+                let t = w.textures.get(texture).ok_or_else(|| anyhow!("unknown hdri texture {texture}"))?;
+                let (key, width, height, flip_y, texels) = texture_hdr(t, assets)?;
+                SkyData::Hdri(crate::sky::HdriMap { key, width, height, flip_y, texels, scale, rotation: *rotation })
+            }
+        }
         Sky::Gradient { zenith, horizon, ground, intensity, horizon_exponent, glow, clouds, .. } => {
             let cloud_map = match clouds.as_ref().and_then(|c| c.map.map(|m| (c, m))) {
                 Some((c, tid)) => {
@@ -1656,7 +1784,8 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                 // the mesh (`INST_MIRRORED`).
                 let empty = world::InstanceTable::default();
                 let t = w.instanced.get(id).unwrap_or(&empty);
-                let placed: Vec<(Mat4, bool)> = (0..*capacity as usize).map(|i| instance_world(m, t, i)).collect();
+                let sw = n.sway.map(|s| (s, w.sway_time));
+                let placed: Vec<(Mat4, bool)> = (0..*capacity as usize).map(|i| instance_world_swayed(m, t, i, sw)).collect();
                 let entry = |i: usize, wm: Mat4, size: Vec3| object_row(wm.transform_point3(Vec3::ZERO), n.power, size, t.custom(i, n.custom), t.color(i));
                 if *procedural {
                     let object = (objects.len() / stride) as u32;
@@ -3121,5 +3250,60 @@ mod instance_tests {
         // Hidden by their own `visible`, they keep a place while there is room after those shown (shown in place).
         let b = build_with(MAX_MEDIA as u32 - 2, 4).unwrap();
         assert_eq!((b.media.len(), b.media.iter().filter(|m| m.a[1] == MEDIUM_HIDDEN).count()), (MAX_MEDIA, 2));
+    }
+
+    #[test]
+    fn instanced_mesh_sway_rotates_each_instance_around_its_own_pivot() {
+        let mut w = World::default();
+        w.set_geometry(
+            1,
+            world::Geometry {
+                positions: vec![0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 4.0, 0.0],
+                normals: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+                uvs: vec![0.0; 6],
+                indices: vec![0, 1, 2],
+                groups: vec![],
+                colors: vec![],
+            },
+        )
+        .unwrap();
+        let mat: desc::Material = serde_json::from_value(serde_json::json!({
+            "name": "palm", "color": [0.2, 0.6, 0.2], "opacity": 1.0, "metalness": 0.0, "roughness": 0.8,
+            "emissive": [0.0, 0.0, 0.0], "emissiveIntensity": 0.0, "doubleSided": true
+        }))
+        .unwrap();
+        w.set_material(1, mat);
+        w.set_object(
+            10,
+            "palms".into(),
+            None,
+            Kind::Instanced { geometry: 1, procedural: false, materials: vec![1], capacity: 2 },
+            true,
+            false,
+        )
+        .unwrap();
+        let p0 = Vec3::new(240.0, 0.0, -180.0);
+        let p1 = Vec3::new(-310.0, 0.0, 420.0);
+        let mut matrices = Vec::with_capacity(32);
+        matrices.extend_from_slice(&Mat4::from_translation(p0).to_cols_array());
+        matrices.extend_from_slice(&Mat4::from_translation(p1).to_cols_array());
+        w.set_instances(10, 2, Some(matrices), None, None).unwrap();
+        w.take_changes();
+
+        let sway = world::Sway { direction: 0.4, strength: 0.35, frequency: 0.9, stiffness: 0.4, phase: None };
+        w.set_sway(10, Some(sway)).unwrap();
+        assert!(w.apply_sway(1.25));
+        assert!(w.changes.instanced.contains(&10), "swaying InstancedMesh schedules in-place instance update");
+        assert_eq!(w.world_matrix(10), Mat4::IDENTITY, "parent InstancedMesh node must not orbit around world origin");
+
+        let t = &w.instanced[&10];
+        let (w0, h0) = instance_world_swayed(w.world_matrix(10), t, 0, Some((sway, w.sway_time)));
+        let (w1, h1) = instance_world_swayed(w.world_matrix(10), t, 1, Some((sway, w.sway_time)));
+        assert!(!h0 && !h1);
+        assert_eq!(w0.w_axis.truncate(), p0, "instance 0 pivot stays anchored at its exact world position");
+        assert_eq!(w1.w_axis.truncate(), p1, "instance 1 pivot stays anchored at its exact world position");
+        assert!(w0.y_axis.truncate().distance(Vec3::Y) > 0.05, "instance 0 leans in the wind");
+        assert!(w1.y_axis.truncate().distance(Vec3::Y) > 0.05, "instance 1 leans in the wind");
+        assert!(w0.y_axis.truncate().distance(w1.y_axis.truncate()) > 1e-3, "distant instances sway out of phase");
     }
 }

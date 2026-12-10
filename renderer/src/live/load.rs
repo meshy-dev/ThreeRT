@@ -44,6 +44,8 @@ pub(super) struct LoadedScene {
     pub(super) instance_features: u32,
     pub(super) name: String,
     pub(super) triangles: usize,
+    /// Bounding-box diagonal of the loaded scene's finite geometry (m; 0 when empty), for scale-free camera-cut checks.
+    pub(super) extent: f32,
     pub(super) up: gpu::Uploaded,
     pub(super) base: gpu::Params,
     /// GPU table copies that parameter edits rewrite in place (`commit`).
@@ -209,6 +211,40 @@ pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &P
     // (A proxy's index in `procs` is the build's: nothing between the build and here may take one out.)
     assert!(tables.retained.proxies.iter().all(|(id, p)| !matches!(p.draw, scene::Draw::Procedural(j) if procs.get(j as usize).map(|q| q.node) != Some(*id))), "a procedural object's proxy names another's place");
     let triangles = sc.stats.get("triangles").map_or(0, |t| *t as usize);
+    let extent = {
+        let mut lo = glam::Vec3A::splat(f32::INFINITY);
+        let mut hi = glam::Vec3A::splat(f32::NEG_INFINITY);
+        for inst in instances.iter().filter(|i| !i.hidden) {
+            if let Some(m) = meshes.get(inst.mesh as usize) {
+                for cx in [m.lo.x, m.hi.x] {
+                    for cy in [m.lo.y, m.hi.y] {
+                        for cz in [m.lo.z, m.hi.z] {
+                            let wp = inst.world.transform_point3a(glam::Vec3A::new(cx, cy, cz));
+                            if wp.is_finite() {
+                                lo = lo.min(wp);
+                                hi = hi.max(wp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for p in procs.iter().filter(|p| !p.hidden) {
+            for cx in [p.lo[0], p.hi[0]] {
+                for cy in [p.lo[1], p.hi[1]] {
+                    for cz in [p.lo[2], p.hi[2]] {
+                        let wp = p.world.transform_point3a(glam::Vec3A::new(cx, cy, cz));
+                        if wp.is_finite() {
+                            lo = lo.min(wp);
+                            hi = hi.max(wp);
+                        }
+                    }
+                }
+            }
+        }
+        let d = hi - lo;
+        if d.is_finite() && d.min_element() >= 0.0 { d.length() } else { 0.0 }
+    };
     let blobs = sc.proc_layout.as_ref().map_or_else(Default::default, |l| l.blobs.iter().map(|(b, off)| (b.hash, l.head.len() + off)).collect());
     // (A record's TLAS instance is at it: model instances, then procedural objects, then the room's.)
     let room_base = (prep.tri_verts.len() / 3, gpu_instances.len(), tables.objects.len() / tables.stride, up.region_words);
@@ -241,5 +277,5 @@ pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &P
         verts: Holes::new(vertices, vertices + room.tris * 3),
         free_skinned: vec![],
     };
-    Ok((LoadedScene { timings, triangles, pool_tris, dynamic_verts, skins, skin_trees, pool_place, meshes, instances, sections, rows, cutout_runs, gpu_instances, procs, proc_first, moving_instances: tables.retained.moves_instances(), instance_features, name: sc.name.clone(), up, base, tables, fixed_features, shaders, translucent_mats, translucent_used, volume_fns, edit, codes_sent }, view, env))
+    Ok((LoadedScene { timings, triangles, extent, pool_tris, dynamic_verts, skins, skin_trees, pool_place, meshes, instances, sections, rows, cutout_runs, gpu_instances, procs, proc_first, moving_instances: tables.retained.moves_instances(), instance_features, name: sc.name.clone(), up, base, tables, fixed_features, shaders, translucent_mats, translucent_used, volume_fns, edit, codes_sent }, view, env))
 }

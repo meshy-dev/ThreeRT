@@ -2161,6 +2161,25 @@ impl dispatch::QueueInterface for CoreQueue {
             }
         }
     }
+
+    fn present_after(
+        &self,
+        detail: &dispatch::DispatchSurfaceOutputDetail,
+        min_duration: core::time::Duration,
+    ) {
+        let detail = detail.as_core();
+        match self
+            .context
+            .0
+            .surface_present_after(detail.surface_id, Some(min_duration))
+        {
+            Ok(_status) => (),
+            Err(err) => {
+                self.context
+                    .handle_error_nolabel(&self.error_sink, err, "Queue::present_after");
+            }
+        }
+    }
 }
 
 impl Drop for CoreQueue {
@@ -3976,6 +3995,10 @@ impl dispatch::SurfaceInterface for CoreSurface {
         let adapter = adapter.as_core();
 
         self.context.0.surface_display_hdr_info(self.id, adapter.id)
+    }
+
+    fn supports_timed_present(&self) -> bool {
+        self.context.0.surface_supports_timed_present(self.id)
     }
 
     fn configure(&self, device: &dispatch::DispatchDevice, config: &crate::SurfaceConfiguration) {

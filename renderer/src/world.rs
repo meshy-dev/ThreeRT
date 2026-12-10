@@ -112,6 +112,8 @@ pub enum TextureSource {
     /// camera, a video). `rgba` is the picture until the first one arrives. Its place in the texture pages is its
     /// name and size, so new pixels rebuild nothing.
     Stream { name: String, width: u32, height: u32, rgba: Arc<Vec<u8>> },
+    /// Linear HDR RGBA32F pixels (e.g. from three.js HDRLoader / EXRLoader / DataTexture). `flip_y`: row 0 is the bottom.
+    HdrPixels { width: u32, height: u32, flip_y: bool, rgba: Arc<Vec<[f32; 4]>> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -194,6 +196,9 @@ pub struct Object {
     pub position: Vec3,
     pub rotation: Quat,
     pub scale: Vec3,
+    /// Optional explicit local 4x4 affine matrix (e.g. from three.js hierarchies with shear / manual `matrix`),
+    /// overriding TRS composition when `Some`.
+    pub matrix: Option<Mat4>,
     pub visible: bool,
     pub cast_shadow: bool,
     /// UE material "Power": scales everything the object emits (meshes, models, its light).
@@ -215,7 +220,20 @@ pub struct Object {
 
 impl Object {
     pub fn local(&self) -> Mat4 {
-        Mat4::from_scale_rotation_translation(self.scale, self.sway_rot * self.rotation, self.position)
+        let instanced = matches!(self.kind, Kind::Instanced { .. });
+        match self.matrix {
+            Some(m) => {
+                if instanced {
+                    m
+                } else {
+                    m * Mat4::from_quat(self.sway_rot)
+                }
+            }
+            None => {
+                let rot = if instanced { self.rotation } else { self.sway_rot * self.rotation };
+                Mat4::from_scale_rotation_translation(self.scale, rot, self.position)
+            }
+        }
     }
 }
 
@@ -407,6 +425,9 @@ pub struct World {
     pub proc_geometries: HashMap<u32, Arc<ProcGeometry>>,
     /// The instances of each `Kind::Instanced` object.
     pub instanced: HashMap<u32, InstanceTable>,
+    /// Current scene time applied by `apply_sway`, used to lean each copy of a swaying `Kind::Instanced` object around
+    /// its own world pivot (`scene::instance_world_swayed`).
+    pub sway_time: f32,
     pub environment: desc::Environment,
     pub settings: Settings,
     pub changes: Changes,
@@ -436,6 +457,7 @@ impl Default for World {
             geometry_fns: BTreeMap::new(),
             proc_geometries: HashMap::new(),
             instanced: HashMap::new(),
+            sway_time: 0.0,
             environment: desc::Environment { sky: desc::Sky::Color { color: [0.0; 3], intensity: 0.0, sky_light_intensity: 1.0 }, fog: None, background: None, wetness: 0.0, rain: 0.0, cloud_cover: 0.0 },
             settings: Settings::default(),
             changes: Changes { structural: true, ..Default::default() },
@@ -554,6 +576,10 @@ impl World {
             Some(old) if *old == t => return Ok(()),
             Some(_) => {
                 self.changes.textures.insert(id);
+                if matches!(self.environment.sky, desc::Sky::Hdri { texture, .. } if texture == id) {
+                    self.changes.sky = true;
+                    self.changes.environment = true;
+                }
             }
             None => {}
         }
@@ -666,7 +692,7 @@ impl World {
         }
         let o = match self.take_object(id) {
             Some(o) => Object { name, parent, kind, cast_shadow, movable: movable || o.movable, ..o },
-            None => Object { name, parent, kind, position: Vec3::ZERO, rotation: Quat::IDENTITY, scale: Vec3::ONE, visible: true, cast_shadow, power: 1.0, custom: [0.0; 4], movable, driven: false, sway: None, sway_rot: Quat::IDENTITY },
+            None => Object { name, parent, kind, position: Vec3::ZERO, rotation: Quat::IDENTITY, scale: Vec3::ONE, matrix: None, visible: true, cast_shadow, power: 1.0, custom: [0.0; 4], movable, driven: false, sway: None, sway_rot: Quat::IDENTITY },
         };
         if let Kind::Model { uri, functions, .. } = &o.kind {
             *self.models.entry(crate::scene::model_key(uri, functions)).or_default() += 1;
@@ -696,10 +722,25 @@ impl World {
 
     pub fn set_transform(&mut self, id: u32, position: Vec3, rotation: Quat, scale: Vec3) -> Result<()> {
         let o = self.objects.get_mut(&id).ok_or_else(|| anyhow!("unknown object {id}"))?;
-        if o.position == position && o.rotation == rotation && o.scale == scale {
+        if o.matrix.is_none() && o.position == position && o.rotation == rotation && o.scale == scale {
             return Ok(());
         }
-        (o.position, o.rotation, o.scale) = (position, rotation, scale);
+        (o.position, o.rotation, o.scale, o.matrix) = (position, rotation, scale, None);
+        self.note_move(id);
+        Ok(())
+    }
+
+    /// Sets an explicit local 4x4 affine matrix (column-major), supporting non-TRS transforms (e.g. non-uniform parent
+    /// scale + child rotation in three.js).
+    pub fn set_matrix(&mut self, id: u32, matrix: Mat4) -> Result<()> {
+        let o = self.objects.get_mut(&id).ok_or_else(|| anyhow!("unknown object {id}"))?;
+        if o.matrix == Some(matrix) {
+            return Ok(());
+        }
+        let (_, r, p) = matrix.to_scale_rotation_translation();
+        o.position = p;
+        o.rotation = if r.is_finite() && r.length_squared() > 0.0 { r.normalize() } else { Quat::IDENTITY };
+        o.matrix = Some(matrix);
         self.note_move(id);
         Ok(())
     }
@@ -723,10 +764,10 @@ impl World {
     /// frame). False if there is no such object.
     pub fn place_driven(&mut self, id: u32, position: Vec3, rotation: Quat) -> bool {
         let Some(o) = self.objects.get_mut(&id) else { return false };
-        if o.position == position && o.rotation == rotation {
+        if o.matrix.is_none() && o.position == position && o.rotation == rotation {
             return true;
         }
-        (o.position, o.rotation) = (position, rotation);
+        (o.position, o.rotation, o.matrix) = (position, rotation, None);
         // (A driven mesh is movable and is not the camera: its move is a move. One added in this batch is placed where
         // it is then, as `note_move` has it.)
         if o.driven && matches!(o.kind, Kind::Mesh { .. }) {
@@ -745,8 +786,15 @@ impl World {
         if o.sway == sway {
             return Ok(());
         }
+        let was_some = o.sway.is_some();
+        let is_instanced = matches!(o.kind, Kind::Instanced { .. });
         o.sway = sway;
-        if sway.is_none() && o.sway_rot != Quat::IDENTITY {
+        if is_instanced {
+            if was_some || sway.is_some() {
+                o.sway_rot = Quat::IDENTITY;
+                self.note_move(id);
+            }
+        } else if sway.is_none() && o.sway_rot != Quat::IDENTITY {
             o.sway_rot = Quat::IDENTITY;
             self.note_move(id);
         }
@@ -755,17 +803,25 @@ impl World {
 
     /// Leans every swaying object for scene time t (`Sway`). Returns whether any moved.
     pub fn apply_sway(&mut self, t: f32) -> bool {
+        let time_changed = (self.sway_time - t).abs() > 1e-7;
+        self.sway_time = t;
         let ids: Vec<u32> = self.objects.iter().filter(|(_, o)| o.sway.is_some()).map(|(k, _)| *k).collect();
         let mut moved = false;
         for id in ids {
-            let (sway, parent, position) = {
+            let (sway, parent, position, is_instanced) = {
                 let o = &self.objects[&id];
-                (o.sway.unwrap(), o.parent, o.position)
+                (o.sway.unwrap(), o.parent, o.position, matches!(o.kind, Kind::Instanced { .. }))
             };
             let phase = sway.phase.unwrap_or_else(|| sway_phase(parent.map_or(Mat4::IDENTITY, |p| self.world_matrix(p)).transform_point3(position)));
             let r = sway.rotation(t, phase);
             let o = self.objects.get_mut(&id).unwrap();
-            if o.sway_rot != r {
+            if is_instanced {
+                if o.sway_rot != r || time_changed {
+                    o.sway_rot = r;
+                    self.note_move(id);
+                    moved = true;
+                }
+            } else if o.sway_rot != r {
                 o.sway_rot = r;
                 self.note_move(id);
                 moved = true;
@@ -1391,7 +1447,7 @@ impl World {
         });
         let textures = self.textures.values().filter_map(|t| match &t.source {
             TextureSource::File(uri) => Some(uri.clone()),
-            TextureSource::Encoded(_) | TextureSource::Pixels { .. } | TextureSource::Stream { .. } => None,
+            TextureSource::Encoded(_) | TextureSource::Pixels { .. } | TextureSource::Stream { .. } | TextureSource::HdrPixels { .. } => None,
         });
         let procs = self.proc_geometries.values().filter_map(|g| match &g.source {
             ProcSource::Asset(uri) => Some(uri.clone()),
@@ -1968,5 +2024,58 @@ mod tests {
         assert!(!w.movable(5));
         w.remove(1);
         assert!(w.objects.get(&1).is_none());
+    }
+
+    #[test]
+    fn set_matrix_preserves_sheared_non_trs_transforms_and_hdri_texture_marks_sky() {
+        let mut w = World::default();
+        w.set_geometry(1, Geometry { positions: vec![0.0; 9], normals: vec![0.0; 9], uvs: vec![0.0; 6], indices: vec![0, 1, 2], groups: vec![], colors: vec![] }).unwrap();
+        w.set_material(1, mat());
+        w.set_object(10, "sheared".into(), None, Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+
+        // Non-uniform parent scale + 45-degree child rotation produces an affine shear matrix that TRS cannot represent.
+        let parent = Mat4::from_scale(Vec3::new(2.0, 0.5, 1.0));
+        let child = Mat4::from_rotation_z(std::f32::consts::FRAC_PI_4);
+        let sheared = parent * child;
+        w.set_matrix(10, sheared).unwrap();
+        w.take_changes();
+
+        let world_m = w.world_matrix(10);
+        for col in 0..4 {
+            assert!((world_m.col(col) - sheared.col(col)).length() < 1e-5, "col {col} mismatch");
+        }
+        // Moving via set_matrix updates in place once placed.
+        let shifted = Mat4::from_translation(Vec3::new(3.0, 1.0, -2.0)) * sheared;
+        w.set_matrix(10, shifted).unwrap();
+        let c = w.take_changes();
+        assert!(!c.structural && c.moved.contains(&10));
+        assert!((w.world_matrix(10).w_axis - shifted.w_axis).length() < 1e-5);
+
+        // Replacing an active Sky::Hdri texture flags sky + environment changes in place.
+        let hdr_tex = |v: f32| Texture {
+            source: TextureSource::HdrPixels {
+                width: 2,
+                height: 1,
+                flip_y: false,
+                rgba: Arc::new(vec![[v, v + 1.0, v + 2.0, 1.0]; 2]),
+            },
+            srgb: false,
+            wrap: true,
+            repeat: [1.0, 1.0],
+            offset: [0.0, 0.0],
+        };
+        w.set_texture(77, hdr_tex(1.0)).unwrap();
+        w.set_environment(desc::Environment {
+            sky: desc::Sky::Hdri { texture: 77, intensity: 1.0, rotation: 0.0, sky_light_intensity: 1.0 },
+            background: None,
+            fog: None,
+            wetness: 0.0,
+            rain: 0.0,
+            cloud_cover: 0.0,
+        });
+        w.take_changes();
+        w.set_texture(77, hdr_tex(4.0)).unwrap();
+        let hc = w.take_changes();
+        assert!(hc.sky && hc.environment, "replacing active HDRI texture marks sky & environment dirty");
     }
 }

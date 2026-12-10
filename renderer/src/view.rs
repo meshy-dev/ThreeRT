@@ -108,6 +108,11 @@ struct State {
     blit_layout: wgpu::BindGroupLayout,
     /// The view's and the surface's sizes for the blit (`BLIT`'s `size`).
     blit_size: wgpu::Buffer,
+    hud_buf: wgpu::Buffer,
+    hud_cap: usize,
+    hud_size: (u32, u32),
+    hud_on: bool,
+    last_hud: Option<serde_json::Value>,
     blit_bg: wgpu::BindGroup,
     blit_interp_bg: Option<(usize, wgpu::BindGroup)>,
     /// The last rendered step presented its generated midpoint frame first; `targets.out` is queued for the next present.
@@ -130,6 +135,8 @@ struct State {
     stats_t: Instant,
     fps: f32,
     last: Instant,
+    rendered_once: bool,
+    smooth_dt: f32,
     snapshot: Option<PathBuf>,
     game: GameSession,
     /// The game reads input (`pointer`): the keys and the pointer between two frames. None: the window's own
@@ -182,12 +189,19 @@ fn key_name(code: KeyCode) -> Option<String> {
         ArrowDown => "Down",
         Minus | Equal | BracketLeft | BracketRight | Semicolon | Quote | Comma | Period | Slash | Backslash | Backquote => return Some(format!("{code:?}")),
         _ => {
-            // KeyW -> "W", Digit1 -> "1", F5 -> "F5".
+            // KeyW -> "W", Digit1 -> "1", Numpad1 -> "1", F5 -> "F5".
             let name = format!("{code:?}");
-            return match name.strip_prefix("Key").or_else(|| name.strip_prefix("Digit")) {
-                Some(k) if k.len() == 1 => Some(k.to_string()),
-                _ => (name.len() <= 3 && name.starts_with('F') && name[1..].parse::<u8>().is_ok()).then_some(name),
-            };
+            if let Some(k) = name.strip_prefix("Key").or_else(|| name.strip_prefix("Digit")) {
+                if k.len() == 1 {
+                    return Some(k.to_string());
+                }
+            }
+            if let Some(k) = name.strip_prefix("Numpad") {
+                if k.len() == 1 && k.as_bytes()[0].is_ascii_digit() {
+                    return Some(k.to_string());
+                }
+            }
+            return (name.len() <= 3 && name.starts_with('F') && name[1..].parse::<u8>().is_ok()).then_some(name);
         }
     };
     Some(fixed.to_string())
@@ -251,7 +265,14 @@ impl App {
         let d = &core.g.device;
         let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("blit"), source: wgpu::ShaderSource::Wgsl(BLIT.into()) });
         let buffer = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None }, count: None };
-        let layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[buffer(0, wgpu::BufferBindingType::Storage { read_only: true }), buffer(1, wgpu::BufferBindingType::Uniform)] });
+        let layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                buffer(0, wgpu::BufferBindingType::Storage { read_only: true }),
+                buffer(1, wgpu::BufferBindingType::Uniform),
+                buffer(2, wgpu::BufferBindingType::Storage { read_only: true }),
+            ],
+        });
         let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
         let blit = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("blit"),
@@ -264,9 +285,17 @@ impl App {
             multiview_mask: None,
             cache: None,
         });
-        let blit_size = d.create_buffer(&wgpu::BufferDescriptor { label: Some("blit size"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        core.g.queue.write_buffer(&blit_size, 0, bytemuck::cast_slice(&[vw as f32, vh as f32, config.width as f32, config.height as f32]));
-        let blit_bg = blit_bind_group(d, &layout, &core.targets.out, &blit_size);
+        let blit_size = d.create_buffer(&wgpu::BufferDescriptor { label: Some("blit size"), size: 32, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let hud_cap = ((config.width.max(1) as usize) * (config.height.max(1) as usize) * 4).max(16);
+        let hud_buf = d.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("blit hud"),
+            size: hud_cap as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let hud_size = (config.width.max(1), config.height.max(1));
+        write_blit_size(&core.g.queue, &blit_size, vw, vh, config.width, config.height, hud_size.0, hud_size.1, false);
+        let blit_bg = blit_bind_group(d, &layout, &core.targets.out, &blit_size, &hud_buf);
         let cam = core.scene_camera();
         let home = Orbit::from_camera(&cam);
         eprintln!("view: {}x{} (surface {}x{}, tier={}) on {} ({}), {:?}", vw, vh, config.width, config.height, core.g.tier.name(), core.g.adapter_info.name, if core.g.hwrt { "HW RT" } else { "BVH" }, format);
@@ -281,6 +310,11 @@ impl App {
             blit,
             blit_layout: layout,
             blit_size,
+            hud_buf,
+            hud_cap,
+            hud_size,
+            hud_on: false,
+            last_hud: None,
             blit_bg,
             blit_interp_bg: None,
             pending_real: false,
@@ -300,6 +334,8 @@ impl App {
             stats_t: Instant::now(),
             fps: 0.0,
             last: Instant::now(),
+            rendered_once: false,
+            smooth_dt: 1.0 / a.fps.max(1) as f32,
             snapshot: None,
             game,
             input: pointer.is_some().then(InputTracker::new),
@@ -451,19 +487,35 @@ impl ApplicationHandler for App {
                     }
                 }
                 // The game's input: the key by its place on the keyboard, down or up.
-                if let (Some(i), PhysicalKey::Code(code)) = (s.input.as_mut(), event.physical_key) {
-                    if let Some(name) = key_name(code) {
-                        i.key(&format!("{code:?}"), &name, event.state == ElementState::Pressed);
+                let phys_name = match event.physical_key {
+                    PhysicalKey::Code(code) => {
+                        let k = key_name(code);
+                        if let (Some(i), Some(n)) = (s.input.as_mut(), k.as_deref()) {
+                            i.key(&format!("{code:?}"), n, event.state == ElementState::Pressed);
+                        }
+                        k
                     }
-                }
-                let name = match &event.logical_key {
-                    Key::Character(c) => c.to_uppercase(),
-                    Key::Named(NamedKey::Escape) => "Escape".into(),
-                    Key::Named(NamedKey::Space) => "Space".into(),
-                    _ => return,
+                    _ => None,
                 };
+                let log_name = match &event.logical_key {
+                    Key::Character(c) => Some(c.to_uppercase()),
+                    Key::Named(NamedKey::Escape) => Some("Escape".into()),
+                    Key::Named(NamedKey::Space) => Some("Space".into()),
+                    Key::Named(NamedKey::Enter) => Some("Enter".into()),
+                    Key::Named(NamedKey::Tab) => Some("Tab".into()),
+                    Key::Named(NamedKey::Backspace) => Some("Backspace".into()),
+                    Key::Named(NamedKey::ArrowLeft) => Some("Left".into()),
+                    Key::Named(NamedKey::ArrowRight) => Some("Right".into()),
+                    Key::Named(NamedKey::ArrowUp) => Some("Up".into()),
+                    Key::Named(NamedKey::ArrowDown) => Some("Down".into()),
+                    _ => None,
+                };
+                let Some(name) = phys_name.clone().or_else(|| log_name.clone()) else { return };
                 if event.state == ElementState::Pressed {
-                    let handler = s.game.host.handler_for_key(&name);
+                    let handler = phys_name
+                        .as_deref()
+                        .and_then(|k| s.game.host.handler_for_key(k))
+                        .or_else(|| log_name.as_deref().and_then(|k| s.game.host.handler_for_key(k)));
                     if let (Some(h), false) = (&handler, event.repeat) {
                         let cam = s.core.scene_camera();
                         if let Err(e) = s.game.event(&mut s.core, h, serde_json::json!({})) {
@@ -550,15 +602,17 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let Some(s) = &self.state else { return };
-        // Present on every vsync (Fifo blocks); `frame` decides whether to render a new image or re-show the last.
-        // With nothing to draw on (the window covered or minimised) no present blocks: the loop waits for the next
-        // content frame's time, at which the game's frame runs as ever.
-        let due = s.last + Duration::from_secs_f64(1.0 / self.args.fps as f64);
-        if s.shown || Instant::now() >= due {
+        let target_period = 1.0 / self.args.fps.max(1) as f64;
+        let render_due = s.last + Duration::from_secs_f64(target_period);
+        let next_due = match (s.pending_real, pending_mid_offset(target_period, s.core.gpu_ms)) {
+            (true, Some(mid)) => s.last + Duration::from_secs_f64(mid),
+            _ => render_due,
+        };
+        if !s.rendered_once || Instant::now() >= next_due {
             s.window.request_redraw();
             el.set_control_flow(ControlFlow::Poll);
         } else {
-            el.set_control_flow(ControlFlow::WaitUntil(due));
+            el.set_control_flow(ControlFlow::WaitUntil(next_due));
         }
     }
 }
@@ -607,64 +661,204 @@ fn fit(s: &mut State) -> bool {
             eprintln!("view: {e:#}");
         }
     }
-    s.core.g.queue.write_buffer(&s.blit_size, 0, bytemuck::cast_slice(&[s.core.w as f32, s.core.h as f32, size.width as f32, size.height as f32]));
-    s.blit_bg = blit_bind_group(&s.core.g.device, &s.blit_layout, &s.core.targets.out, &s.blit_size);
+    write_blit_size(&s.core.g.queue, &s.blit_size, s.core.w, s.core.h, size.width, size.height, s.hud_size.0, s.hud_size.1, s.hud_on);
+    s.blit_bg = blit_bind_group(&s.core.g.device, &s.blit_layout, &s.core.targets.out, &s.blit_size, &s.hud_buf);
     s.blit_interp_bg = None;
     s.pending_real = false;
+    if s.last_hud.is_some() {
+        refresh_hud(s);
+    }
     (s.core.w, s.core.h) != before
+}
+
+/// When a generated midpoint frame was just presented on a backend without hardware display timing and the GPU
+/// finished early enough to leave idle headroom before the next content frame (`0.5 * target_period + gpu_sec < target_period`),
+/// returns the wall-clock offset after `State::last` that places the real frame halfway between consecutive GPU
+/// completions. When GPU-bound, returns `None` so `LiveCore::render_present_paced` spaces the two presents halfway
+/// along the hardware command queue.
+fn pending_mid_offset(target_period: f64, gpu_ms: f32) -> Option<f64> {
+    let gpu_sec = (gpu_ms.max(0.0) as f64) * 0.001;
+    let mid = 0.5 * target_period + gpu_sec;
+    (mid + 0.001 < target_period).then_some(mid)
+}
+
+/// Minimum on-screen duration passed to `Queue::present_after` for each half-step of 2x frame generation on surfaces
+/// with hardware display-compositor timing (Metal `presentDrawable:afterMinimumDuration:` and Vulkan
+/// `VK_GOOGLE_display_timing`). Leaves a small VSync snap margin (~6%, clamped to 0.25..0.75 ms) so fixed-refresh
+/// 60/120/240 Hz panels never skip a refresh edge on microsecond clock jitter while VRR / ProMotion panels pace
+/// continuously at half the effective rendered period.
+fn hardware_half_present_duration(target_period: f64, smooth_dt: f32) -> Duration {
+    let effective_period = target_period.max(smooth_dt.max(0.0) as f64);
+    let half = 0.5 * effective_period;
+    let margin = (0.06 * half).clamp(0.00025, 0.00075);
+    Duration::from_secs_f64((half - margin).max(0.001))
 }
 
 /// The surface's texture to draw this frame on, each answer of `get_current_texture` taken as wgpu says. None when
 /// there is nothing to draw on for now: the window has no pixels (minimised) or is covered, or its surface was no
 /// longer the window's and is configured again (made again, if lost) for the next frame. Said once when a window
 /// that was drawn no longer is: a driver that waits for a snapshot of a covered window sees why none comes.
-fn acquire(s: &mut State) -> Result<Option<wgpu::SurfaceTexture>> {
+fn acquire_surface(
+    surface: &mut wgpu::Surface<'static>,
+    config: &wgpu::SurfaceConfiguration,
+    window: &Arc<Window>,
+    device: &wgpu::Device,
+    instance: &wgpu::Instance,
+    shown: &mut bool,
+) -> Result<Option<wgpu::SurfaceTexture>> {
     use wgpu::CurrentSurfaceTexture as T;
-    let size = s.window.inner_size();
+    let size = window.inner_size();
     let (tex, why) = if size.width == 0 || size.height == 0 {
         (None, "no pixels")
     } else {
-        match s.surface.get_current_texture() {
+        match surface.get_current_texture() {
             // (Suboptimal: another size, which `fit` configures before the next frame.)
             T::Success(t) | T::Suboptimal(t) => (Some(t), ""),
             T::Timeout => (None, "timeout"),
             T::Occluded => (None, "occluded"),
             T::Outdated => {
-                s.surface.configure(&s.core.g.device, &s.config);
+                surface.configure(device, config);
                 (None, "outdated")
             }
             T::Lost => {
-                s.surface = s.core.g.instance.create_surface(s.window.clone())?;
-                s.surface.configure(&s.core.g.device, &s.config);
+                *surface = instance.create_surface(window.clone())?;
+                surface.configure(device, config);
                 (None, "lost")
             }
             T::Validation => return Err(anyhow::anyhow!("surface: a validation error")),
         }
     };
-    if s.shown && tex.is_none() {
+    if *shown && tex.is_none() {
         eprintln!("view: nothing to draw on ({why})");
     }
-    s.shown = tex.is_some();
+    *shown = tex.is_some();
     Ok(tex)
 }
 
-fn blit_bind_group(d: &wgpu::Device, layout: &wgpu::BindGroupLayout, out: &wgpu::Buffer, size: &wgpu::Buffer) -> wgpu::BindGroup {
-    d.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("blit"), layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: out.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: size.as_entire_binding() }] })
+fn acquire(s: &mut State) -> Result<Option<wgpu::SurfaceTexture>> {
+    acquire_surface(&mut s.surface, &s.config, &s.window, &s.core.g.device, &s.core.g.instance, &mut s.shown)
+}
+
+fn write_blit_size(
+    q: &wgpu::Queue,
+    blit_size: &wgpu::Buffer,
+    vw: u32,
+    vh: u32,
+    sw: u32,
+    sh: u32,
+    hw: u32,
+    hh: u32,
+    hud_on: bool,
+) {
+    q.write_buffer(
+        blit_size,
+        0,
+        bytemuck::cast_slice(&[
+            vw as f32,
+            vh as f32,
+            sw as f32,
+            sh as f32,
+            hw as f32,
+            hh as f32,
+            if hud_on { 1.0 } else { 0.0 },
+            0.0f32,
+        ]),
+    );
+}
+
+/// Whether a HUD description (`packages/gameplay/src/hud.ts`) has anything `canvas2d::render_hud` draws: items, a
+/// crosshair, or a message with a title.
+fn hud_has_items(hud: &serde_json::Value) -> bool {
+    hud["items"].as_array().is_some_and(|a| !a.is_empty())
+        || hud["crosshair"].is_object()
+        || hud["message"]["title"].as_str().is_some_and(|t| !t.is_empty())
+}
+
+fn refresh_hud(s: &mut State) {
+    if std::env::var("THREERT_HUD").is_ok_and(|v| v == "0") {
+        s.hud_on = false;
+        write_blit_size(&s.core.g.queue, &s.blit_size, s.core.w, s.core.h, s.config.width, s.config.height, s.hud_size.0, s.hud_size.1, false);
+        return;
+    }
+    let Some(hud) = s.last_hud.as_ref().filter(|h| hud_has_items(h)) else {
+        s.hud_on = false;
+        write_blit_size(&s.core.g.queue, &s.blit_size, s.core.w, s.core.h, s.config.width, s.config.height, s.hud_size.0, s.hud_size.1, false);
+        return;
+    };
+    let (hw, hh) = (s.config.width.max(1), s.config.height.max(1));
+    let scale = (s.window.scale_factor() as f32).max(1.0);
+    let rgba = crate::canvas2d::render_hud(hw, hh, scale, hud);
+    if rgba.len() > s.hud_cap {
+        let cap = rgba.len().max(16);
+        s.hud_buf = s.core.g.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("blit hud"),
+            size: cap as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        s.hud_cap = cap;
+        s.blit_bg = blit_bind_group(&s.core.g.device, &s.blit_layout, &s.core.targets.out, &s.blit_size, &s.hud_buf);
+        s.blit_interp_bg = None;
+    }
+    s.core.g.queue.write_buffer(&s.hud_buf, 0, &rgba);
+    s.hud_size = (hw, hh);
+    s.hud_on = true;
+    write_blit_size(&s.core.g.queue, &s.blit_size, s.core.w, s.core.h, s.config.width, s.config.height, hw, hh, true);
+}
+
+fn blit_bind_group(
+    d: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    out: &wgpu::Buffer,
+    size: &wgpu::Buffer,
+    hud: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    d.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("blit"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: out.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: size.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: hud.as_entire_binding() },
+        ],
+    })
 }
 
 fn frame(s: &mut State, cmds: &mpsc::Receiver<Cmd>, services: &mut dyn HostServices, args: &ViewArgs, fps: u32) -> Result<()> {
     let resized = fit(s);
-    // Content runs at `fps` regardless of the display's refresh rate (120 Hz panels re-show the last image; a resized
-    // view has none).
-    let render_new = resized || s.last.elapsed() >= Duration::from_secs_f64(1.0 / fps as f64) - Duration::from_millis(2);
+    let target_period = 1.0 / fps.max(1) as f64;
+    let elapsed = s.last.elapsed();
+    // Content runs at `fps` regardless of the display's refresh rate; fast-GPU 2x frame generation wakes once at the
+    // temporal midpoint to present `pending_real`, while idle panels sleep instead of flooding the swapchain.
+    let render_new = !s.rendered_once
+        || resized
+        || elapsed + Duration::from_micros(500) >= Duration::from_secs_f64(target_period);
     if !render_new {
-        return reshow(s);
+        if s.pending_real {
+            if let Some(mid) = pending_mid_offset(target_period, s.core.gpu_ms) {
+                if elapsed + Duration::from_micros(500) >= Duration::from_secs_f64(mid) {
+                    return reshow(s);
+                }
+            }
+        } else if !s.shown {
+            return reshow(s);
+        }
+        return Ok(());
     }
-    if s.pending_real {
-        reshow(s)?;
-    }
-    let dt = s.last.elapsed().as_secs_f32().min(0.1);
-    s.last = Instant::now();
+    // Wait for an available GPU frame-in-flight slot BEFORE measuring `dt` and sampling player input so GPU fence
+    // waits never add an extra frame of input latency or inject stall jitter into simulation `dt`.
+    s.core.wait_for_frame_slot();
+    let now = Instant::now();
+    let raw_dt = if s.rendered_once {
+        now.duration_since(s.last).as_secs_f32().clamp(1.0 / 240.0, 0.1)
+    } else {
+        target_period as f32
+    };
+    s.last = now;
+    s.rendered_once = true;
+    let clamped_raw = raw_dt.clamp(s.smooth_dt * 0.5, s.smooth_dt * 1.5);
+    s.smooth_dt += (clamped_raw - s.smooth_dt) * 0.35;
+    let dt = s.smooth_dt;
     while let Ok(c) = cmds.try_recv() {
         match c {
             Cmd::Camera(c) => s.orbit = Orbit::from_camera(&c),
@@ -742,19 +936,29 @@ fn frame(s: &mut State, cmds: &mpsc::Receiver<Cmd>, services: &mut dyn HostServi
     }
     // Game to app: what the game posted in this frame's entries (events among them).
     let posts = s.game.take_posts();
+    let mut hud_changed = false;
     for p in &posts {
         #[cfg(feature = "audio")]
         if s.audio.post(p) {
             continue;
         }
         services.post(p);
-        if args.hud_log && p["t"] == "hud" {
-            eprintln!("hud: {}", p["hud"]);
-            // (The window draws no HUD: a menu's row is chosen on stdin, as an app that draws it sends the click.)
-            for (item, title, rows) in crate::host::hud_selectables(&p["hud"]) {
-                eprintln!("hud: selectable table {item} \"{title}\", {rows} rows: choose one with {}", serde_json::json!({ "cmd": "host", "messages": [crate::host::hud_choose_message(&item, 0)] }));
+        if p["t"] == "hud" {
+            // (Drawn again only when it differs: a paint fills and uploads the whole window's pixels.)
+            if s.last_hud.as_ref() != Some(&p["hud"]) {
+                s.last_hud = Some(p["hud"].clone());
+                hud_changed = true;
+            }
+            if args.hud_log {
+                eprintln!("hud: {}", p["hud"]);
+                for (item, title, rows) in crate::host::hud_selectables(&p["hud"]) {
+                    eprintln!("hud: selectable table {item} \"{title}\", {rows} rows: choose one with {}", serde_json::json!({ "cmd": "host", "messages": [crate::host::hud_choose_message(&item, 0)] }));
+                }
             }
         }
+    }
+    if hud_changed {
+        refresh_hud(s);
     }
     if !posts.is_empty() {
         // (A file the game stores is its length here, not tens of megabytes of base64.)
@@ -775,50 +979,146 @@ fn frame(s: &mut State, cmds: &mpsc::Receiver<Cmd>, services: &mut dyn HostServi
         }
     }
 
-    // (Nothing to draw on: the game's frame ran.)
-    let Some(tex) = acquire(s)? else {
-        s.pending_real = false;
-        return Ok(());
+    // When `pending_real` is still queued (GPU-bound 2x frame generation), present `targets.out` halfway through this
+    // frame's GPU path-trace submissions so the hardware command queue spaces the real frame and the next generated
+    // midpoint frame evenly, while holding at most one swapchain drawable at any instant (safe on 2-image swapchains).
+    let need_mid_present = std::mem::replace(&mut s.pending_real, false);
+    let mut pre_tex = if need_mid_present {
+        None
+    } else {
+        let Some(tex) = acquire(s)? else {
+            return Ok(());
+        };
+        Some(tex)
     };
-    let view = tex.texture.create_view(&Default::default());
     let device = s.core.g.device.clone();
-    let (blit, layout, blit_size, bg, interp_cache) = (&s.blit, &s.blit_layout, &s.blit_size, &s.blit_bg, &mut s.blit_interp_bg);
+    let instance = s.core.g.instance.clone();
     let snap = s.snapshot.take().map(|p| {
         let buf = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (s.core.w * s.core.h * 4) as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         (p, buf)
     });
     let mut presented_interp = false;
-    s.core.render_present(s.spp, |e, out, interp| {
-        let chosen = if let Some(ibuf) = interp {
-            let key = std::ptr::from_ref(ibuf) as usize;
-            if interp_cache.as_ref().is_none_or(|(k, _)| *k != key) {
-                *interp_cache = Some((key, blit_bind_group(&device, layout, ibuf, blit_size)));
+    let mut final_tex: Option<wgpu::SurfaceTexture> = None;
+    let surface_err = {
+        let surf = std::cell::RefCell::new((&mut s.surface, &mut s.shown, &mut s.frames, None::<anyhow::Error>));
+        let (config, window, blit, layout, blit_size, hud_buf, bg, interp_cache) = (
+            &s.config,
+            &s.window,
+            &s.blit,
+            &s.blit_layout,
+            &s.blit_size,
+            &s.hud_buf,
+            &s.blit_bg,
+            &mut s.blit_interp_bg,
+        );
+        let mut mid_cb = |g: &gpu::Gpu| {
+            let (surface, shown, frames, err_slot) = &mut *surf.borrow_mut();
+            match acquire_surface(surface, config, window, &g.device, &g.instance, shown) {
+                Ok(Some(mid_tex)) => {
+                    let mid_view = mid_tex.texture.create_view(&Default::default());
+                    let mut me = g.device.create_command_encoder(&Default::default());
+                    {
+                        let mut rp = me.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("reshow"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &mid_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        rp.set_pipeline(blit);
+                        rp.set_bind_group(0, bg, &[]);
+                        rp.draw(0..3, 0..1);
+                    }
+                    g.queue.submit([me.finish()]);
+                    window.pre_present_notify();
+                    g.queue.present(mid_tex);
+                    **frames += 1;
+                }
+                Ok(None) => {}
+                Err(err) => *err_slot = Some(err),
             }
-            presented_interp = true;
-            &interp_cache.as_ref().unwrap().1
-        } else {
-            bg
         };
-        {
-            let mut rp = e.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("blit"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            rp.set_pipeline(blit);
-            rp.set_bind_group(0, chosen, &[]);
-            rp.draw(0..3, 0..1);
+        let mid_opt: Option<&mut dyn FnMut(&gpu::Gpu)> = if need_mid_present { Some(&mut mid_cb) } else { None };
+        s.core.render_present_paced(s.spp, mid_opt, |e, out, interp| {
+            let acquired = match pre_tex.take() {
+                Some(t) => Some(t),
+                None => {
+                    let (surface, shown, _, err_slot) = &mut *surf.borrow_mut();
+                    match acquire_surface(surface, config, window, &device, &instance, shown) {
+                        Ok(t) => t,
+                        Err(err) => {
+                            if err_slot.is_none() {
+                                *err_slot = Some(err);
+                            }
+                            None
+                        }
+                    }
+                }
+            };
+            if let Some(tex) = acquired {
+                let view = tex.texture.create_view(&Default::default());
+                let chosen = if let Some(ibuf) = interp {
+                    let key = std::ptr::from_ref(ibuf) as usize;
+                    if interp_cache.as_ref().is_none_or(|(k, _)| *k != key) {
+                        *interp_cache = Some((key, blit_bind_group(&device, layout, ibuf, blit_size, hud_buf)));
+                    }
+                    presented_interp = true;
+                    &interp_cache.as_ref().unwrap().1
+                } else {
+                    bg
+                };
+                let mut rp = e.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("blit"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rp.set_pipeline(blit);
+                rp.set_bind_group(0, chosen, &[]);
+                rp.draw(0..3, 0..1);
+                final_tex = Some(tex);
+            }
+            if let Some((_, buf)) = &snap {
+                e.copy_buffer_to_buffer(out, 0, buf, 0, buf.size());
+            }
+        });
+        surf.into_inner().3
+    };
+    if let Some(err) = surface_err {
+        return Err(err);
+    }
+    if let Some(tex) = final_tex {
+        if presented_interp && s.surface.supports_timed_present() {
+            // Display-compositor timed presentation (Metal `presentDrawable:afterMinimumDuration:` / Vulkan
+            // `VK_GOOGLE_display_timing`): schedule both the generated midpoint frame F_{k-0.5} and the rendered
+            // frame F_k back-to-back at exact hardware scanout half-intervals without splitting the path-trace submission
+            // or waking the CPU mid-frame.
+            let half_dur = hardware_half_present_duration(target_period, s.smooth_dt);
+            s.window.pre_present_notify();
+            s.core.g.queue.present_after(tex, half_dur);
+            s.frames += 1;
+            s.pending_real = true;
+            reshow_after(s, Some(half_dur))?;
+        } else {
+            s.pending_real = presented_interp;
+            s.window.pre_present_notify();
+            s.core.g.queue.present(tex);
+            s.frames += 1;
         }
-        if let Some((_, buf)) = &snap {
-            e.copy_buffer_to_buffer(out, 0, buf, 0, buf.size());
-        }
-    });
-    s.pending_real = presented_interp;
-    s.window.pre_present_notify();
-    s.core.g.queue.present(tex);
+    }
     if let Some((path, buf)) = snap {
         buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         s.core.g.device.poll(wgpu::PollType::wait_indefinitely())?;
@@ -839,7 +1139,6 @@ fn frame(s: &mut State, cmds: &mpsc::Receiver<Cmd>, services: &mut dyn HostServi
             s.core.bounces += 1;
         }
     }
-    s.frames += 1;
     if s.stats_t.elapsed() >= Duration::from_millis(500) {
         s.fps = s.frames as f32 / s.stats_t.elapsed().as_secs_f32();
         s.frames = 0;
@@ -880,7 +1179,14 @@ fn follow_game_camera(s: &mut State, before: Camera) {
 /// Present the queued rendered frame after its generated midpoint (`pending_real`), or re-present the last rendered
 /// image on refreshes between content frames.
 fn reshow(s: &mut State) -> Result<()> {
-    let Some(tex) = acquire(s)? else { return Ok(()) };
+    reshow_after(s, None)
+}
+
+fn reshow_after(s: &mut State, min_duration: Option<Duration>) -> Result<()> {
+    let Some(tex) = acquire(s)? else {
+        s.pending_real = false;
+        return Ok(());
+    };
     let view = tex.texture.create_view(&Default::default());
     let mut e = s.core.g.device.create_command_encoder(&Default::default());
     {
@@ -898,7 +1204,10 @@ fn reshow(s: &mut State) -> Result<()> {
     }
     s.core.g.queue.submit([e.finish()]);
     s.window.pre_present_notify();
-    s.core.g.queue.present(tex);
+    match min_duration {
+        Some(dur) => s.core.g.queue.present_after(tex, dur),
+        None => s.core.g.queue.present(tex),
+    }
     if s.pending_real {
         s.pending_real = false;
         s.frames += 1;
@@ -907,9 +1216,10 @@ fn reshow(s: &mut State) -> Result<()> {
 }
 
 const BLIT: &str = r#"
-struct Size { view: vec2<f32>, surface: vec2<f32> }
+struct Size { view: vec2<f32>, surface: vec2<f32>, hud: vec2<f32>, hud_on: f32, pad: f32 }
 @group(0) @binding(0) var<storage, read> px: array<u32>;
 @group(0) @binding(1) var<uniform> size: Size;
+@group(0) @binding(2) var<storage, read> hud_px: array<u32>;
 
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
@@ -929,7 +1239,18 @@ fn texel(x: i32, y: i32) -> vec4<f32> {
     let i = vec2<i32>(floor(q));
     let a = mix(texel(i.x, i.y), texel(i.x + 1, i.y), f.x);
     let b = mix(texel(i.x, i.y + 1), texel(i.x + 1, i.y + 1), f.x);
-    return mix(a, b, f.y);
+    var out = mix(a, b, f.y);
+    if (size.hud_on > 0.5 && size.hud.x >= 1.0 && size.hud.y >= 1.0) {
+        let hx = u32(clamp(i32(p.x / size.surface.x * size.hud.x), 0, i32(size.hud.x) - 1));
+        let hy = u32(clamp(i32(p.y / size.surface.y * size.hud.y), 0, i32(size.hud.y) - 1));
+        let h = hud_px[hy * u32(size.hud.x) + hx];
+        let ha = f32((h >> 24u) & 255u) / 255.0;
+        if (ha > 0.0) {
+            let hrgb = vec3<f32>(f32(h & 255u), f32((h >> 8u) & 255u), f32((h >> 16u) & 255u)) / 255.0;
+            out = vec4<f32>(mix(out.rgb, hrgb, ha), 1.0);
+        }
+    }
+    return out;
 }
 "#;
 
@@ -997,6 +1318,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn key_name_resolves_digits_numpad_letters_and_function_keys() {
+        assert_eq!(key_name(KeyCode::Digit4).as_deref(), Some("4"));
+        assert_eq!(key_name(KeyCode::Numpad4).as_deref(), Some("4"));
+        assert_eq!(key_name(KeyCode::Numpad0).as_deref(), Some("0"));
+        assert_eq!(key_name(KeyCode::Numpad9).as_deref(), Some("9"));
+        assert_eq!(key_name(KeyCode::NumpadEnter).as_deref(), Some("Enter"));
+        assert_eq!(key_name(KeyCode::NumpadAdd), None);
+        assert_eq!(key_name(KeyCode::KeyC).as_deref(), Some("C"));
+        assert_eq!(key_name(KeyCode::F4).as_deref(), Some("F4"));
+    }
+
+    #[test]
     fn logical_point_view_size_avoids_hidpi_pixel_inflation_unless_retina_opted_in() {
         assert_eq!(view_size(PhysicalSize::new(2560, 1440), 2.0, false), (1280, 720, 1.0));
         assert_eq!(view_size(PhysicalSize::new(3840, 2160), 3.0, false), (1280, 720, 1.0));
@@ -1010,5 +1343,120 @@ mod tests {
             assert!(!args(&[]).retina);
         }
         assert!(args(&["--retina"]).retina);
+    }
+
+    #[test]
+    fn midpoint_present_offset_hands_off_cleanly_between_idle_and_gpu_bound_regimes() {
+        let period = 1.0 / 60.0;
+        // Fast GPU (4 ms at 60 fps cap): standalone midpoint present wakes at 8.33 ms + 4.0 ms = 12.33 ms,
+        // placing the real frame 8.33 ms after F_{k-0.5} (4.0 ms) and 8.33 ms before F_{k+0.5} (20.67 ms).
+        let mid_fast = pending_mid_offset(period, 4.0).expect("fast GPU schedules idle midpoint present");
+        assert!((mid_fast - (0.5 * period + 0.004)).abs() < 1e-6);
+        // GPU-bound (12 ms or 35 ms at 60 fps cap): returns None so `render_present_paced` splits the hardware queue.
+        assert_eq!(pending_mid_offset(period, 12.0), None);
+        assert_eq!(pending_mid_offset(period, 35.0), None);
+    }
+
+    #[test]
+    fn hardware_half_present_duration_leaves_vsync_margin_across_refresh_rates() {
+        // 60 rendered fps -> 120 Hz display (8.333 ms VSync): strictly below 8.333 ms so fixed-refresh panels never
+        // skip a refresh edge, while above 7.5 ms so VRR / ProMotion holds the previous frame across the half-period.
+        let d120 = hardware_half_present_duration(1.0 / 60.0, 1.0 / 60.0).as_secs_f64();
+        assert!(d120 > 0.0075 && d120 < 1.0 / 120.0, "120 Hz half-duration: {d120:.6}s");
+        // 120 rendered fps -> 240 Hz display (4.167 ms VSync).
+        let d240 = hardware_half_present_duration(1.0 / 120.0, 1.0 / 120.0).as_secs_f64();
+        assert!(d240 > 0.0038 && d240 < 1.0 / 240.0, "240 Hz half-duration: {d240:.6}s");
+        // GPU-bound at 32 ms (31.25 rendered fps -> 16.0 ms displayed half-period) under a 60 fps cap.
+        let d_gpu = hardware_half_present_duration(1.0 / 60.0, 0.032).as_secs_f64();
+        assert!(d_gpu > 0.0150 && d_gpu < 0.0160, "GPU-bound half-duration: {d_gpu:.6}s");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_surface_supports_hardware_timed_double_present_with_three_drawables() {
+        use std::ffi::{c_char, c_void};
+        unsafe extern "C" {
+            fn objc_getClass(name: *const c_char) -> *mut c_void;
+            fn sel_registerName(name: *const c_char) -> *mut c_void;
+            fn objc_msgSend();
+            fn CFRelease(cf: *const c_void);
+        }
+        let Ok(g) = gpu::Gpu::new() else { return };
+        if g.adapter_info.backend != wgpu::Backend::Metal {
+            return;
+        }
+        let layer = unsafe {
+            let cls = objc_getClass(c"CAMetalLayer".as_ptr());
+            assert!(!cls.is_null());
+            let new_sel = sel_registerName(c"new".as_ptr());
+            let send_new: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            send_new(cls, new_sel)
+        };
+        assert!(!layer.is_null());
+        let surface = unsafe {
+            g.instance
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
+                .expect("CAMetalLayer surface")
+        };
+        assert!(!surface.supports_timed_present(), "unconfigured surface must report false");
+        let caps = surface.get_capabilities(&g.adapter);
+        let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
+        let mut cfg = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: 64,
+            height: 64,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 1,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            color_space: Default::default(),
+        };
+        surface.configure(&g.device, &cfg);
+        assert!(
+            !surface.supports_timed_present(),
+            "2-drawable swapchain (latency=1) cannot double-queue timed presents without stalling"
+        );
+        cfg.desired_maximum_frame_latency = 2;
+        surface.configure(&g.device, &cfg);
+        assert!(
+            surface.supports_timed_present(),
+            "3-drawable CAMetalLayer swapchain must enable hardware timed presentation"
+        );
+        // Back-to-back hardware-timed presents `[F_{k-0.5}, F_k]` execute cleanly through `present_after`.
+        let half = hardware_half_present_duration(1.0 / 60.0, 1.0 / 60.0);
+        for _ in 0..2 {
+            let tex = match surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+                other => panic!("expected drawable from CAMetalLayer, got {other:?}"),
+            };
+            let view = tex.texture.create_view(&Default::default());
+            let mut e = g.device.create_command_encoder(&Default::default());
+            drop(e.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("timed present test"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            }));
+            g.queue.submit([e.finish()]);
+            g.queue.present_after(tex, half);
+        }
+        let _ = g.device.poll(wgpu::PollType::wait_indefinitely());
+        drop(surface);
+        unsafe { CFRelease(layer) };
+    }
+
+    #[test]
+    fn a_hud_with_items_a_crosshair_or_a_message_is_drawn() {
+        assert!(!hud_has_items(&serde_json::json!({})));
+        assert!(!hud_has_items(&serde_json::json!({ "items": [], "message": { "title": "" } })));
+        assert!(hud_has_items(&serde_json::json!({ "items": [{ "type": "text", "anchor": "top-left", "text": "214 km/h" }] })));
+        assert!(hud_has_items(&serde_json::json!({ "crosshair": { "style": "cross", "gap": 0.2 } })));
+        assert!(hud_has_items(&serde_json::json!({ "message": { "title": "LAP 2 / 3" } })));
     }
 }

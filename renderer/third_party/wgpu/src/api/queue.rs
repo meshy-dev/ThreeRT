@@ -379,6 +379,19 @@ impl Queue {
         self.inner.present(&surface_texture.detail);
     }
 
+    /// Schedule `surface_texture` to be presented after keeping the previously displayed image on
+    /// screen for at least `min_duration` when supported by the surface's native display compositor
+    /// (Metal `presentDrawable:afterMinimumDuration:` and Vulkan `VK_GOOGLE_display_timing`).
+    pub fn present_after(
+        &self,
+        mut surface_texture: SurfaceTexture,
+        min_duration: core::time::Duration,
+    ) {
+        surface_texture.presented = true;
+        self.inner
+            .present_after(&surface_texture.detail, min_duration);
+    }
+
     /// Compact a BLAS, it must have had [`Blas::prepare_compaction_async`] called on it and had the
     /// callback provided called.
     ///

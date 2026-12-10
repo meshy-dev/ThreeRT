@@ -280,6 +280,13 @@ impl Surface {
     }
 
     pub fn present(&self) -> Result<Status, SurfaceError> {
+        self.present_after(None)
+    }
+
+    pub fn present_after(
+        &self,
+        min_duration: Option<core::time::Duration>,
+    ) -> Result<Status, SurfaceError> {
         profiling::scope!("Surface::present");
 
         let presentation = self.presentation.lock();
@@ -295,12 +302,32 @@ impl Surface {
             .ok_or(SurfaceError::Device(DeviceError::Lost))?;
         drop(presentation);
 
-        queue.present(self)
+        queue.present_after(self, min_duration)
+    }
+
+    pub fn supports_timed_present(&self) -> bool {
+        let presentation = self.presentation.lock();
+        let Some(present) = presentation.as_ref() else {
+            return false;
+        };
+        if present.device.check_is_valid().is_err() {
+            return false;
+        }
+        self.raw(present.device.backend())
+            .is_some_and(|raw| raw.supports_timed_present())
     }
 }
 
 impl Queue {
     pub fn present(&self, surface: &Surface) -> Result<Status, SurfaceError> {
+        self.present_after(surface, None)
+    }
+
+    pub fn present_after(
+        &self,
+        surface: &Surface,
+        min_duration: Option<core::time::Duration>,
+    ) -> Result<Status, SurfaceError> {
         profiling::scope!("Queue::present");
 
         let texture = {
@@ -353,7 +380,7 @@ impl Queue {
                 // other present calls. Locking command indices prevents submits which must increment the
                 // submission index, and by `write`ing prevents other present calls.
                 let _command_indices = device.command_indices.write();
-                unsafe { raw_queue.present(raw_surface, raw) }
+                unsafe { raw_queue.present_after(raw_surface, raw, min_duration) }
             }
             _ => unreachable!(),
         };
@@ -472,6 +499,14 @@ impl Global {
     }
 
     pub fn surface_present(&self, surface_id: id::SurfaceId) -> Result<Status, SurfaceError> {
+        self.surface_present_after(surface_id, None)
+    }
+
+    pub fn surface_present_after(
+        &self,
+        surface_id: id::SurfaceId,
+        min_duration: Option<core::time::Duration>,
+    ) -> Result<Status, SurfaceError> {
         let surface = self.surfaces.get(surface_id);
 
         #[cfg(feature = "trace")]
@@ -481,7 +516,11 @@ impl Global {
             }
         }
 
-        surface.present()
+        surface.present_after(min_duration)
+    }
+
+    pub fn surface_supports_timed_present(&self, surface_id: id::SurfaceId) -> bool {
+        self.surfaces.get(surface_id).supports_timed_present()
     }
 
     pub fn surface_texture_discard(&self, surface_id: id::SurfaceId) -> Result<(), SurfaceError> {

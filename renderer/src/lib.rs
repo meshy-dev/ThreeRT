@@ -6,6 +6,8 @@ pub mod api;
 pub mod audio;
 pub mod bvh;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod canvas2d;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod compare;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod denoise;
@@ -25,6 +27,10 @@ pub mod merged;
 pub mod post;
 pub mod procasset;
 pub mod scene;
+#[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
+mod jsc_host;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod hostfn;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod script;
 pub mod skin;
@@ -115,7 +121,7 @@ pub struct EmitterTri {
 }
 
 fn is_card(m: &scene::GpuMaterial) -> bool {
-    m.tex1[2] == scene::MAT_EMITTER_CARD
+    (m.tex1[2] & scene::MAT_EMITTER_CARD) != 0
 }
 
 /// No instance (pathtrace.wgsl `NO_INST`).
@@ -995,6 +1001,21 @@ pub fn bake_sky(sky: &scene::SkyData, cloud_cover: f32, altitude: f32) -> SkyBak
                 _ => {
                     let b = std::sync::Arc::new(sky::bake_gradient(gr, 1024, 512));
                     *last = Some((gr.clone(), b.clone()));
+                    b
+                }
+            };
+            SkyBaked { env: gpu::EnvMap { width: bake.width, height: bake.height, texels: bake.texels.clone() }, color: Vec3::ZERO, has_env: true, sun: None, horizon_v: 0.0 }
+        }
+        scene::SkyData::Hdri(hdri) => {
+            static LAST: std::sync::Mutex<Option<(sky::HdriMap, std::sync::Arc<sky::SkyBake>)>> = std::sync::Mutex::new(None);
+            let mut last = LAST.lock().unwrap();
+            let bake = match last.as_ref() {
+                Some((k, b)) if k == hdri => b.clone(),
+                _ => {
+                    let bw = hdri.width.clamp(64, 2048);
+                    let bh = hdri.height.clamp(32, 1024);
+                    let b = std::sync::Arc::new(sky::bake_hdri(hdri, bw, bh));
+                    *last = Some((hdri.clone(), b.clone()));
                     b
                 }
             };

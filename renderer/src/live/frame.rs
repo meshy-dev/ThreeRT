@@ -72,7 +72,7 @@ impl FrameTimer {
             // a provider (Metal writes a pass's timestamps in pairs).
             queries: d.create_query_set(&wgpu::QuerySetDescriptor { label: Some("frame timer"), ty: wgpu::QueryType::Timestamp, count: n as u32 * TIMER_QUERIES }),
             resolve: d.create_buffer(&wgpu::BufferDescriptor { label: None, size: n * (TIMER_QUERIES as u64 / 2) * wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT, usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
-            reads: (0..n).map(|_| (d.create_buffer(&wgpu::BufferDescriptor { label: None, size: TIMER_QUERIES as u64 * 8, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }), Arc::default())).collect(),
+            reads: (0..n).map(|_| (d.create_buffer(&wgpu::BufferDescriptor { label: None, size: TIMER_QUERIES as u64 * 8 + 16, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }), Arc::default())).collect(),
             frames: [0; TIMER_SLOTS],
             spps: [1; TIMER_SLOTS],
             ran: [0; TIMER_SLOTS],
@@ -80,16 +80,24 @@ impl FrameTimer {
         }
     }
 
-    /// Latest finished measurement (frame ms, the frame it timed, its trace pass ms, its frame-generation ms), and a
-    /// free slot for this frame (None: all readbacks still pending, skip).
-    pub(super) fn harvest(&mut self, period_ns: f32) -> (Option<(f32, u32, f32, f32)>, Option<usize>) {
+    /// Latest finished measurement (frame ms, the frame it timed, its trace pass ms, its frame-generation ms), the
+    /// latest adapted auto-exposure scale (`ae_state[0].x`), and a free slot for this frame (None: all readbacks still
+    /// pending, skip).
+    pub(super) fn harvest(&mut self, period_ns: f32) -> (Option<(f32, u32, f32, f32)>, Option<f32>, Option<usize>) {
         let mut latest: Option<(f32, u32, f32, f32)> = None;
+        let mut latest_ae: Option<(u32, f32)> = None;
         for (k, (buf, state)) in self.reads.iter().enumerate() {
             if state.load(Ordering::Acquire) == 2 {
-                let t: [u64; 12] = bytemuck::pod_read_unaligned(&buf.slice(..).get_mapped_range().unwrap()[..96]);
+                let mapped = buf.slice(..).get_mapped_range().unwrap();
+                let t: [u64; 12] = bytemuck::pod_read_unaligned(&mapped[..96]);
+                let ae: [f32; 4] = bytemuck::pod_read_unaligned(&mapped[96..112]);
+                drop(mapped);
                 buf.unmap();
                 state.store(0, Ordering::Release);
                 let frame = self.frames[k];
+                if ae[3] > 0.5 && ae[0].is_finite() && ae[0] > 0.0 && latest_ae.is_none_or(|(f, _)| frame.wrapping_sub(f) as i32 > 0) {
+                    latest_ae = Some((frame, ae[0]));
+                }
                 if let Some(ms) = frame_gpu_ms(&t, self.spps[k], period_ns).filter(|_| latest.is_none_or(|(_, f, ..)| frame.wrapping_sub(f) as i32 > 0)) {
                     latest = Some((ms, frame, t[1].saturating_sub(t[0]) as f32 * period_ns * 1e-6, fg_gpu_ms(&t, period_ns)));
                 }
@@ -99,18 +107,19 @@ impl FrameTimer {
         if let Some(k) = slot {
             self.slot = (k + 1) % TIMER_SLOTS;
         }
-        (latest, slot)
+        (latest, latest_ae.map(|(_, e)| e), slot)
     }
 
     /// The slots whose frames are over (state 3) resolved into their readbacks, a frame after their passes: the
     /// slots to map once this encoder is submitted.
-    pub(super) fn resolve_written(&self, e: &mut wgpu::CommandEncoder) -> Vec<usize> {
+    pub(super) fn resolve_written(&self, e: &mut wgpu::CommandEncoder, ae_state: &gpu::Buf) -> Vec<usize> {
         let mut out = vec![];
         for k in 0..TIMER_SLOTS {
             if self.reads[k].1.load(Ordering::Acquire) == 3 {
                 for pair in 0..TIMER_QUERIES / 2 {
                     self.resolve_pair(e, k, pair, self.ran[k] >> pair & 1 != 0);
                 }
+                e.copy_buffer_to_buffer(&ae_state.buffer, ae_state.offset, &self.reads[k].0, TIMER_QUERIES as u64 * 8, 16);
                 out.push(k);
             }
         }
@@ -268,11 +277,40 @@ impl LiveCore {
         self.weights_dirty = true;
     }
 
+    /// Waits until an in-flight GPU frame slot is free, applying any pending rendering-control request first so
+    /// `frames_in_flight()` reflects the active frame-generation and latency configuration. Interactive hosts call
+    /// this before polling input and advancing simulation `dt`, preventing GPU fence stalls from adding a frame of
+    /// input lag or polluting simulation time steps.
+    pub fn wait_for_frame_slot(&mut self) {
+        if let Some(r) = self.rendering_control.as_ref().and_then(|c| c.take()) {
+            self.set_rendering(r);
+        }
+        let limit = self.frames_in_flight();
+        if self.inflight.len() < limit {
+            return;
+        }
+        let t_wait = Instant::now();
+        while self.inflight.len() >= limit {
+            let oldest = self.inflight.pop_front().unwrap();
+            let _ = self.g.device.poll(wgpu::PollType::Wait { submission_index: Some(oldest), timeout: None });
+        }
+        self.pending_wait_ms += t_wait.elapsed().as_secs_f32() * 1000.0;
+    }
+
     pub fn render(&mut self, spp: u32, extra: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Buffer)) {
         self.render_present(spp, |e, out, _| extra(e, out));
     }
 
     pub fn render_present(&mut self, spp: u32, extra: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Buffer, Option<&wgpu::Buffer>)) {
+        self.render_present_paced(spp, None, extra);
+    }
+
+    pub fn render_present_paced(
+        &mut self,
+        spp: u32,
+        mut mid_present: Option<&mut dyn FnMut(&gpu::Gpu)>,
+        extra: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Buffer, Option<&wgpu::Buffer>),
+    ) {
         // A dynamic sky's bake that finished since the last frame (time of day).
         self.take_sky();
         // Runs of the light list retired since the last frame: their records say so, and the weights follow.
@@ -317,8 +355,30 @@ impl LiveCore {
         self.last_frame = now;
         let moved = self.cam != self.prev_cam;
         self.update_light_lod();
-        // A camera cut (a jump no camera makes in one frame: 2 m or 30 degrees) is not motion: no blur (UE: bCameraCut).
-        let cut = (self.cam.pos - self.prev_cam.pos).length() > 2.0 || self.cam.fwd.dot(self.prev_cam.fwd) < 0.866;
+        // Scale-free, Galilean-invariant camera-cut detection: distinguish discontinuous camera edits / teleports /
+        // lens switches from continuous high-speed translation, rotation, or smooth focal-length zoom across macro,
+        // room, vehicle, and planetary scene scales. Use the simulation clock step (`self.time - self.prev_cam_time`)
+        // when advancing so CPU/readback stalls never desynchronize predicted camera motion from game integration.
+        let sim_dt = self.time - self.prev_cam_time;
+        let dt_cam = if sim_dt > 1e-5 && sim_dt <= 0.25 { sim_dt } else { self.frame_dt }.clamp(1.0 / 240.0, 0.25);
+        let dt_pred = if self.reset || self.prev_cam_dt <= 0.0 {
+            0.0
+        } else {
+            dt_cam.clamp(0.25 * self.prev_cam_dt, 2.5 * self.prev_cam_dt)
+        };
+        let cut_dist = if self.sc.extent > 0.0 { 2.0_f32.min((0.5 * self.sc.extent).max(1e-3)) } else { 2.0 };
+        let cam_delta = self.cam.pos - self.prev_cam.pos;
+        let expected_delta = self.prev_cam_vel * dt_pred;
+        let residual_limit = cut_dist.max(0.45 * expected_delta.length());
+        let pos_cut = cam_delta.length() > cut_dist && (cam_delta - expected_delta).length() > residual_limit;
+        let expected_fwd = (self.prev_cam.fwd + self.prev_cam_ang_vel * dt_pred)
+            .try_normalize()
+            .unwrap_or(self.prev_cam.fwd);
+        let rot_cut = self.cam.fwd.dot(self.prev_cam.fwd) < 0.866 && self.cam.fwd.dot(expected_fwd) < 0.866;
+        let log_zoom = (self.cam.tan_half_fov.max(1e-4) / self.prev_cam.tan_half_fov.max(1e-4)).ln();
+        let expected_zoom = self.prev_cam_zoom_vel * dt_pred;
+        let zoom_cut = log_zoom.abs() > 0.35 && (log_zoom - expected_zoom).abs() > 0.35;
+        let cut = pos_cut || rot_cut || zoom_cut;
         // (Objects moved this frame: re-posed triangles or moved instances, e.g. a crowd's walkers.)
         let blur = self.blur.0 > 0.0 && (moved || self.pose_reposed || self.inst_moved) && !cut;
         // Camera motion is reprojected exactly (disocclusions are rejected per pixel), so history survives motion;
@@ -328,18 +388,14 @@ impl LiveCore {
         // it has settled. Within it the length is each pixel's own (live.wgsl "The response of the histories": less
         // where it moves, cut by its change chart where its lighting changes, restarted where its surface is new). No edit cuts it: until 2026-11-12 a
         // lighting edit left every pixel 16 frames and a geometry edit 4, the whole frame for a change in one corner.
-        let cap = if self.reset { 1.0 } else if self.live_lighting() { HISTORY_LIVE } else { HISTORY_FRAMES };
-        self.history_len = if self.reset { 1.0 } else { (self.history_len + 1.0).min(cap) };
+        let cap = if self.reset || cut { 1.0 } else if self.live_lighting() { HISTORY_LIVE } else { HISTORY_FRAMES };
+        self.history_len = if self.reset || cut { 1.0 } else { (self.history_len + 1.0).min(cap) };
         let cam = self.cam;
-        let g = &self.g;
         // At most two frames in flight: beyond that the CPU waits, so latency stays bounded when GPU-bound.
         // Wait for the oldest frame only (waiting for all work would leave the GPU idle while this frame records).
-        let t_wait = Instant::now();
-        while self.inflight.len() >= self.frames_in_flight() {
-            let oldest = self.inflight.pop_front().unwrap();
-            let _ = g.device.poll(wgpu::PollType::Wait { submission_index: Some(oldest), timeout: None });
-        }
-        let waited = t_wait.elapsed().as_secs_f32() * 1000.0;
+        self.wait_for_frame_slot();
+        let waited = std::mem::take(&mut self.pending_wait_ms);
+        let g = &self.g;
         // The loop guard's count, read back since an earlier frame.
         let mut guard_free = false;
         if let Some((read, state)) = &self.guard_read {
@@ -356,12 +412,18 @@ impl LiveCore {
         }
         // GPU time drives adaptive resolution / samples per frame: timestamps when available (no stall), else twice a
         // second a frame timed in isolation (idle GPU -> submit -> wait).
+        if self.reset || self.view.exposure_settings.ae2[3] <= 0.5 {
+            self.adapted_exposure = self.view.exposure;
+        }
         let period = g.queue.get_timestamp_period();
         let timed = match &mut self.timer {
             Some(t) => {
-                let (latest, slot) = t.harvest(period);
+                let (latest, latest_ae, slot) = t.harvest(period);
                 if let Some((ms, frame, trace, fg)) = latest {
                     (self.gpu_ms, self.gpu_frame, self.gpu_trace_ms, self.gpu_fg_ms) = (ms, frame, trace, fg);
+                }
+                if let Some(ae) = latest_ae.filter(|_| !self.reset && self.view.exposure_settings.ae2[3] > 0.5) {
+                    self.adapted_exposure = ae;
                 }
                 if !self.frame_gen.is_active() {
                     self.gpu_fg_ms = 0.0;
@@ -536,7 +598,7 @@ impl LiveCore {
                     let settled = if self.lit_changed > 0 {
                         self.frame.wrapping_sub(self.lit_changed)
                     } else {
-                        self.frame
+                        self.frame.wrapping_sub(self.cache_born)
                     };
                     let calm = ((settled.saturating_sub(20)) as f32 / 60.0).clamp(0.0, 1.0);
                     let lit_cap = if self.lit_changed > 0 && settled < 8 { 2.0 } else { CACHE_FRAMES_LIT };
@@ -555,6 +617,7 @@ impl LiveCore {
             p.cam_up = [cam.up.x, cam.up.y, cam.up.z, 1.0];
             p.size = [iw, ih, self.frame.wrapping_mul(16).wrapping_add(k), crate::rng_seed()];
             p.counts2[2] = if ih < h { h } else { 0 };
+            p.misc[1] = if self.view.exposure_settings.ae2[3] > 0.5 { self.adapted_exposure } else { self.view.exposure };
             p.misc[3] = k as f32;
             p.counts[2] = p.counts[2].min(self.bounces);
             p.counts[3] = p.counts[3].min(2);
@@ -658,10 +721,15 @@ impl LiveCore {
                 e = g.device.create_command_encoder(&Default::default());
             }
             {
+                let pace_split = !split && k == 0 && mid_present.is_some();
                 let begin = |i: u32| gp.is_none().then_some(i);
                 let tw = match (&self.profile, &self.timer, timed) {
                     (Some(_), _, _) => stage(1),
-                    (None, Some(t), Some(slot)) if k == 0 => Some(wgpu::ComputePassTimestampWrites { query_set: &t.queries, beginning_of_pass_write_index: begin(slot as u32 * TIMER_QUERIES), end_of_pass_write_index: Some(slot as u32 * TIMER_QUERIES + 1) }),
+                    (None, Some(t), Some(slot)) if k == 0 => Some(wgpu::ComputePassTimestampWrites {
+                        query_set: &t.queries,
+                        beginning_of_pass_write_index: begin(slot as u32 * TIMER_QUERIES),
+                        end_of_pass_write_index: (!pace_split).then_some(slot as u32 * TIMER_QUERIES + 1),
+                    }),
                     _ => None,
                 };
                 if let Some((_, d)) = &finish {
@@ -682,6 +750,23 @@ impl LiveCore {
                 }
                 pass.set_pipeline(&pipeline);
                 pass.dispatch_workgroups(iw.div_ceil(8), ih.div_ceil(8), 1);
+                if pace_split {
+                    drop(pass);
+                    g.queue.submit([e.finish()]);
+                    if let Some(cb) = mid_present.take() {
+                        cb(g);
+                    }
+                    e = g.device.create_command_encoder(&Default::default());
+                    let tw_rest = match (&self.profile, &self.timer, timed) {
+                        (None, Some(t), Some(slot)) => Some(wgpu::ComputePassTimestampWrites {
+                            query_set: &t.queries,
+                            beginning_of_pass_write_index: None,
+                            end_of_pass_write_index: Some(slot as u32 * TIMER_QUERIES + 1),
+                        }),
+                        _ => None,
+                    };
+                    pass = kernel_compute_pass(&mut e, "live trace rest", tw_rest, scene, targets);
+                }
                 if use_adaptive_guides {
                     if split {
                         drop(pass);
@@ -770,16 +855,28 @@ impl LiveCore {
             }
             g.queue.submit([e.finish()]);
         }
+        if let Some(cb) = mid_present.take() {
+            cb(g);
+        }
         let b = &self.bloom;
         // Motion blur's length over this frame's motion: the shutter is open `amount` of a frame; with a target
         // frame rate, of a frame at that rate (the blur is as long at any real rate: a frame twice as short moves
         // half as far and is blurred twice its motion). 0 while nothing moves (the pass then costs nothing).
         let dt = self.frame_dt.clamp(1.0 / 240.0, 0.25);
-        let shutter = if !blur { 0.0 } else if self.blur.1 > 0.0 { self.blur.0 / (self.blur.1 * dt) } else { self.blur.0 };
+        // When 2x frame generation doubles the displayed cadence, halve the shutter integration interval so physical
+        // shutter angle matches the displayed frame rate and the frame interpolator receives crisp edges.
+        let fg_shutter_scale = if self.frame_gen.is_active() { 0.5 } else { 1.0 };
+        let shutter = if !blur {
+            0.0
+        } else if self.blur.1 > 0.0 {
+            (self.blur.0 / (self.blur.1 * dt)) * fg_shutter_scale
+        } else {
+            self.blur.0 * fg_shutter_scale
+        };
         let lp = LiveParams {
             cur: cam.uniform(self.aspect),
             prev: self.prev_cam.uniform(self.aspect),
-            size: [w, h, self.frame, (self.reset || reconstruction.history_free()) as u32],
+            size: [w, h, self.frame, (self.reset || cut || reconstruction.history_free()) as u32],
             misc: [self.view.exposure, cap, self.vignette, b.on as u32 as f32],
             misc2: [1.0, SAMPLE_CEILING, shutter, spp.max(1) as f32],
             mode: [self.view_mode, self.reconstructor.white_units() as u32, self.live_lighting() as u32, reconstruction.raw_signal() as u32],
@@ -976,7 +1073,8 @@ impl LiveCore {
             }
             drop(pass);
             if let Some(t) = &self.timer {
-                mapping = t.resolve_written(&mut e);
+                let ae_buf = self.targets.buf("ae_state");
+                mapping = t.resolve_written(&mut e, &ae_buf);
             }
         }
         #[cfg(metalfx)]
@@ -1090,6 +1188,15 @@ impl LiveCore {
                 p.frames = 0;
             }
         }
+        self.prev_cam_vel = if self.reset { glam::Vec3::ZERO } else { (cam.pos - self.prev_cam.pos) / dt_cam };
+        self.prev_cam_ang_vel = if self.reset { glam::Vec3::ZERO } else { (cam.fwd - self.prev_cam.fwd) / dt_cam };
+        self.prev_cam_zoom_vel = if self.reset {
+            0.0
+        } else {
+            (cam.tan_half_fov.max(1e-4) / self.prev_cam.tan_half_fov.max(1e-4)).ln() / dt_cam
+        };
+        self.prev_cam_dt = dt_cam;
+        self.prev_cam_time = self.time;
         self.prev_cam = cam;
         self.shown_spp = spp.max(1);
         self.prev_isz = (iw, ih);

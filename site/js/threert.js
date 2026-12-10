@@ -189,6 +189,65 @@ export function backdrop(el) {
   }, { threshold: 0.05 }).observe(el);
 }
 
+/**
+ * A film with its sound (the landing page's desktop launch film): `<figure data-video data-video-sm>` holding its
+ * poster `<img>`. While on screen it plays muted and looping, like the clips; two buttons pause it and turn the sound
+ * on (the first time from the start, so the music is heard from its first bar). The smaller file goes to screens that
+ * would not show the larger one's pixels. With reduced motion or a data saver, or where autoplay is refused, the
+ * poster stays with one button that plays the film with its sound. Nothing in it takes a drag.
+ */
+export function film(el) {
+  const d = el.dataset;
+  const ICON = {
+    play: `<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.5v9l7.5-4.5z" fill="currentColor"/></svg>`,
+    pause: `<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><rect x="2" y="1.5" width="3" height="9" fill="currentColor"/><rect x="7" y="1.5" width="3" height="9" fill="currentColor"/></svg>`,
+    off: `<svg width="15" height="12" viewBox="0 0 15 12" aria-hidden="true"><path d="M1 4h2.5L7 1v10L3.5 8H1z" fill="currentColor"/><path d="M10 4l4 4M14 4l-4 4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`,
+    on: `<svg width="15" height="12" viewBox="0 0 15 12" aria-hidden="true"><path d="M1 4h2.5L7 1v10L3.5 8H1z" fill="currentColor"/><path d="M9.5 3.5a3.5 3.5 0 0 1 0 5M11.5 1.5a6.4 6.4 0 0 1 0 9" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`,
+  };
+  const big = () => el.clientWidth * (devicePixelRatio || 1) > 1400 && !navigator.connection?.saveData;
+  const v = Object.assign(document.createElement("video"), { muted: true, loop: true, playsInline: true, preload: "none" });
+  v.setAttribute("muted", "");
+  v.setAttribute("playsinline", "");
+  v.disablePictureInPicture = true;
+  v.setAttribute("aria-label", el.getAttribute("aria-label") ?? "");
+  el.appendChild(v);
+  const bar = el.appendChild(Object.assign(document.createElement("div"), { className: "film-ctl" }));
+  const pp = bar.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "fc" }));
+  const snd = bar.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "fc snd" }));
+  const go = el.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "film-go", hidden: true }));
+  go.innerHTML = `${ICON.play}<span>Play with sound</span>`;
+  let visible = false, paused = false, heard = false;
+  const load = () => { if (!v.getAttribute("src")) v.src = big() ? d.video : d.videoSm || d.video; };
+  const draw = () => {
+    pp.innerHTML = paused ? ICON.play : ICON.pause;
+    pp.setAttribute("aria-label", paused ? "Play the film" : "Pause the film");
+    snd.innerHTML = `${v.muted ? ICON.off : ICON.on}<span>${v.muted ? "Sound" : "Mute"}</span>`;
+    snd.setAttribute("aria-label", v.muted ? "Turn the sound on" : "Mute the film");
+    snd.setAttribute("aria-pressed", String(!v.muted));
+  };
+  const run = () => {
+    if (visible && !paused) {
+      load();
+      // refused (autoplay off, or sound without a gesture): the film waits for a press
+      v.play().catch(() => { paused = true; if (v.muted) { go.hidden = false; bar.hidden = true; } draw(); });
+    } else v.pause();
+    draw();
+  };
+  v.addEventListener("playing", () => { el.classList.add("playing"); go.hidden = true; bar.hidden = false; });
+  pp.addEventListener("click", () => { paused = !paused; run(); });
+  snd.addEventListener("click", () => {
+    v.muted = !v.muted;
+    if (!v.muted && !heard) { heard = true; v.currentTime = 0; }
+    if (!v.muted) paused = false;
+    run();
+  });
+  go.addEventListener("click", () => { heard = true; v.muted = false; paused = false; load(); v.currentTime = 0; run(); });
+  const still = matchMedia("(prefers-reduced-motion: reduce)").matches || !!navigator.connection?.saveData;
+  if (still) { paused = true; bar.hidden = true; go.hidden = false; }
+  draw();
+  new IntersectionObserver(([en]) => { visible = en.isIntersecting; run(); }, { threshold: 0.25 }).observe(el);
+}
+
 /** Plays the 60-pose camera move of both engines in lockstep, wiped like a comparison. */
 export function sequence(el) {
   const d = el.dataset, n = +(d.n ?? 60), fps = +(d.fps ?? 10);

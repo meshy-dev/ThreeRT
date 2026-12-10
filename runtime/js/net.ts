@@ -1,5 +1,7 @@
 // Network, clipboard and audio globals on top of `__native.net` (crates/net):
-//   fetch / Request / Response / Headers / Blob / File / FormData, WebSocket, AudioContext.
+//   fetch / Request / Response / Headers / Blob / File / FormData, WebSocket, and Web Audio (AudioContext,
+//   AudioParam, GainNode, OscillatorNode, AudioBuffer, AudioBufferSourceNode, BiquadFilterNode,
+//   DynamicsCompressorNode, StereoPannerNode, decodeAudioData; docs/WEB-AUDIO.md).
 //
 // Native work happens on worker threads; results come back through one handler installed with
 // `setHandler(fn)`: `fn(kind, id, ...)`. Bodies and binary messages arrive as ArrayBuffers and are
@@ -32,10 +34,23 @@ interface NativeNet {
   audioParam(node: number, index: number, intrinsic: number, events: Float64Array): void;
   audioParamValue(events: Float64Array, intrinsic: number, t: number): number;
   audioWave(node: number, wave: number): void;
-  audioStart(node: number, when: number): void;
+  audioFilter(node: number, type: number): void;
+  audioFilterResponse(type: number, frequency: number, q: number, gain: number, detune: number, sampleRate: number,
+    frequencyHz: Float32Array, magResponse: Float32Array, phaseResponse: Float32Array): void;
+  /** offset in seconds; duration < 0: to the end (or forever when looping) */
+  audioStart(node: number, when: number, offset?: number, duration?: number): void;
   audioStop(node: number, when: number): void;
+  audioLoop(node: number, loop: boolean, loopStart: number, loopEnd: number): void;
   audioWantEnded(node: number): void;
   audioRelease(node: number): void;
+  audioReduction(node: number): number;
+  /** store an AudioBuffer's content under `id` (0: a new id); null channels keep what `id` held, or are silent */
+  audioBufferStore(id: number, sampleRate: number, length: number, channels: (Float32Array | null)[]): number;
+  audioBufferRead(id: number, channel: number): Float32Array | null;
+  audioBufferRelease(id: number): void;
+  audioSetBuffer(node: number, buffer: number): void;
+  /** decode on a worker thread: cb(id, channels, length, sampleRate), or cb(0, reason) */
+  audioDecode(data: ArrayBuffer, sampleRate: number, cb: (id: number, channels: any, length?: number, sampleRate?: number) => void): void;
 }
 
 const native = __native.net as NativeNet;
@@ -899,19 +914,33 @@ function timeArg(t: any, method: string) {
   return n;
 }
 
+const FLT_MAX = 3.4028234663852886e38;
+/** 1200 · log2(FLT_MAX): the detune range */
+const DETUNE_MAX = 153600;
+
 export class AudioParam {
   readonly defaultValue: number;
   readonly minValue: number;
   readonly maxValue: number;
-  automationRate: "a-rate" | "k-rate" = "a-rate";
   /** @internal */ _node: AudioNode;
   /** @internal */ _index: number;
   /** @internal */ _intrinsic: number;
   /** @internal */ _events: ParamEvent[] = [];
-  constructor(node: AudioNode, index: number, defaultValue: number, min: number, max: number) {
+  /** @internal */ _rate: AutomationRate;
+  /** @internal */ _fixedRate: boolean;
+  /** `rate` is the spec's for this param; `fixed` when the spec does not let the page change it
+   *  (the mixer always renders a param at its spec rate). */
+  constructor(node: AudioNode, index: number, defaultValue: number, min: number, max: number, rate: AutomationRate = "a-rate", fixed = false) {
     this._node = node; this._index = index;
     this.defaultValue = defaultValue; this.minValue = min; this.maxValue = max;
     this._intrinsic = defaultValue;
+    this._rate = rate; this._fixedRate = fixed;
+  }
+  get automationRate() { return this._rate; }
+  set automationRate(r: AutomationRate) {
+    if (r !== "a-rate" && r !== "k-rate") return;
+    if (this._fixedRate && r !== this._rate) throw new DOMException(`Failed to set the 'automationRate' property on 'AudioParam': automationRate cannot be changed from "${this._rate}" to "${r}".`, "InvalidStateError");
+    this._rate = r;
   }
   /** @internal */ _flat() {
     const f = new Float64Array(this._events.length * 5);
@@ -1057,22 +1086,29 @@ export class PeriodicWave {
  *  event fires even when the page dropped its reference. */
 const playing = new Map<number, AudioScheduledSourceNode>();
 
+function sourceTime(v: any, method: string, what: string) {
+  const t = Number(v);
+  if (!Number.isFinite(t)) throw new TypeError(`Failed to execute '${method}' on 'AudioScheduledSourceNode': The provided double value is non-finite.`);
+  if (t < 0) throw new RangeError(`Failed to execute '${method}' on 'AudioScheduledSourceNode': The ${what} provided (${t}) is less than the minimum bound (0).`);
+  return t;
+}
+
 export class AudioScheduledSourceNode extends AudioNode {
   /** @internal */ _started = false;
   /** @internal */ _wantEnded = false;
   start(when = 0) {
-    const t = Number(when);
-    if (!Number.isFinite(t)) throw new TypeError("Failed to execute 'start' on 'AudioScheduledSourceNode': The provided double value is non-finite.");
-    if (t < 0) throw new RangeError(`Failed to execute 'start' on 'AudioScheduledSourceNode': The start time provided (${t}) is less than the minimum bound (0).`);
+    this._begin(sourceTime(when, "start", "start time"), 0, -1);
+  }
+  /** @internal */ _begin(t: number, offset: number, duration: number) {
     if (this._started) throw new DOMException("Failed to execute 'start' on 'AudioScheduledSourceNode': cannot call start more than once.", "InvalidStateError");
     this._started = true;
     if (this._wantEnded) playing.set(this._id, this);
-    native.audioStart(this._id, t);
+    this._acquire();
+    native.audioStart(this._id, t, offset, duration);
   }
+  /** @internal */ _acquire() {}
   stop(when = 0) {
-    const t = Number(when);
-    if (!Number.isFinite(t)) throw new TypeError("Failed to execute 'stop' on 'AudioScheduledSourceNode': The provided double value is non-finite.");
-    if (t < 0) throw new RangeError(`Failed to execute 'stop' on 'AudioScheduledSourceNode': The stop time provided (${t}) is less than the minimum bound (0).`);
+    const t = sourceTime(when, "stop", "stop time");
     if (!this._started) throw new DOMException("Failed to execute 'stop' on 'AudioScheduledSourceNode': cannot call stop without calling start first.", "InvalidStateError");
     native.audioStop(this._id, t);
   }
@@ -1116,6 +1152,223 @@ export class OscillatorNode extends AudioScheduledSourceNode {
   }
 }
 
+// ---- AudioBuffer: the samples live in JS (getChannelData) and, once a source starts, natively.
+// A buffer is copied to native when a source acquires it (start(), or setting `buffer` on a
+// started source) and only if it changed since: getChannelData() and copyToChannel() mark it
+// changed, so writes through an array from getChannelData() before a start are heard (writes after
+// that start without calling getChannelData() again are not, as with the spec's acquire). Decoded
+// buffers start out native-only; their JS arrays are made on first use.
+
+const bufferRegistry = typeof FinalizationRegistry === "function" ? new FinalizationRegistry<{ id: number }>((h) => { if (h.id) native.audioBufferRelease(h.id); }) : null;
+
+function channelIndex(buffer: AudioBuffer, channel: any, method: string) {
+  const c = Number(channel) >>> 0;
+  if (c >= buffer.numberOfChannels) throw new DOMException(`Failed to execute '${method}' on 'AudioBuffer': The ${method === "getChannelData" ? "channel" : "channelNumber"} provided (${channel}) is outside the range [0, ${buffer.numberOfChannels - 1}].`, "IndexSizeError");
+  return c;
+}
+
+export class AudioBuffer {
+  /** @internal */ _length: number;
+  /** @internal */ _rate: number;
+  /** @internal */ _channels: (Float32Array | null)[];
+  /** @internal */ _h = { id: 0 };
+  /** @internal */ _dirty = true;
+  constructor(options: { length: number; numberOfChannels?: number; sampleRate: number }) {
+    if (options == null || typeof options !== "object") throw new TypeError("Failed to construct 'AudioBuffer': 1 argument required, but only 0 present.");
+    for (const k of ["length", "sampleRate"] as const) {
+      if (options[k] === undefined) throw new TypeError(`Failed to construct 'AudioBuffer': Failed to read the '${k}' property from 'AudioBufferOptions': Required member is undefined.`);
+    }
+    const nch = options.numberOfChannels === undefined ? 1 : Number(options.numberOfChannels) >>> 0;
+    const len = Number(options.length) >>> 0;
+    const rate = Number(options.sampleRate);
+    if (nch < 1 || nch > 32) throw new DOMException(`Failed to construct 'AudioBuffer': The number of channels provided (${nch}) is outside the range [1, 32].`, "NotSupportedError");
+    if (len < 1) throw new DOMException(`Failed to construct 'AudioBuffer': The number of frames provided (${len}) is less than or equal to the minimum bound (0).`, "NotSupportedError");
+    if (!(rate >= 3000 && rate <= 768000)) throw new DOMException(`Failed to construct 'AudioBuffer': The sample rate provided (${rate}) is outside the range [3000, 768000].`, "NotSupportedError");
+    this._length = len; this._rate = rate;
+    this._channels = new Array(nch).fill(null);
+    bufferRegistry?.register(this, this._h);
+  }
+  get sampleRate() { return this._rate; }
+  get length() { return this._length; }
+  get duration() { return this._length / this._rate; }
+  get numberOfChannels() { return this._channels.length; }
+  /** @internal */ _channel(c: number): Float32Array {
+    let a = this._channels[c];
+    if (!a) {
+      a = (this._h.id && native.audioBufferRead(this._h.id, c)) || new Float32Array(this._length);
+      this._channels[c] = a;
+    }
+    return a;
+  }
+  getChannelData(channel: number): Float32Array {
+    const c = channelIndex(this, channel, "getChannelData");
+    this._dirty = true; // the page may write through it until the next start
+    return this._channel(c);
+  }
+  copyFromChannel(destination: Float32Array, channelNumber: number, bufferOffset = 0) {
+    if (!(destination instanceof Float32Array)) throw new TypeError("Failed to execute 'copyFromChannel' on 'AudioBuffer': parameter 1 is not of type 'Float32Array'.");
+    const c = channelIndex(this, channelNumber, "copyFromChannel");
+    const off = Number(bufferOffset) >>> 0;
+    if (off >= this._length) return;
+    const n = Math.min(this._length - off, destination.length);
+    destination.set(this._channel(c).subarray(off, off + n));
+  }
+  copyToChannel(source: Float32Array, channelNumber: number, bufferOffset = 0) {
+    if (!(source instanceof Float32Array)) throw new TypeError("Failed to execute 'copyToChannel' on 'AudioBuffer': parameter 1 is not of type 'Float32Array'.");
+    const c = channelIndex(this, channelNumber, "copyToChannel");
+    const off = Number(bufferOffset) >>> 0;
+    if (off >= this._length) return;
+    const n = Math.min(this._length - off, source.length);
+    this._channel(c).set(source.subarray(0, n), off);
+    this._dirty = true;
+  }
+  /** @internal The native content id, copied over first if the page changed the samples. */
+  _acquire(): number {
+    if (this._dirty || !this._h.id) {
+      this._h.id = native.audioBufferStore(this._h.id, this._rate, this._length, this._channels);
+      this._dirty = false;
+    }
+    return this._h.id;
+  }
+  /** @internal A buffer whose content is already native (decodeAudioData). */
+  static _native(id: number, channels: number, length: number, sampleRate: number) {
+    const b = new AudioBuffer({ length, numberOfChannels: channels, sampleRate });
+    b._h.id = id;
+    b._dirty = false;
+    return b;
+  }
+}
+
+function finiteAttr(v: any, cls: string, attr: string) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) throw new TypeError(`Failed to set the '${attr}' property on '${cls}': The provided double value is non-finite.`);
+  return n;
+}
+
+export class AudioBufferSourceNode extends AudioScheduledSourceNode {
+  readonly playbackRate: AudioParam;
+  readonly detune: AudioParam;
+  /** @internal */ _buffer: AudioBuffer | null = null;
+  /** @internal */ _bufferSet = false;
+  /** @internal */ _loop = false;
+  /** @internal */ _loopStart = 0;
+  /** @internal */ _loopEnd = 0;
+  constructor(context: AudioContext, options: { buffer?: AudioBuffer | null; detune?: number; loop?: boolean; loopStart?: number; loopEnd?: number; playbackRate?: number } = {}) {
+    super(context, native.audioNode(context._id, 3), 0, 1);
+    this.playbackRate = new AudioParam(this, 0, 1, -FLT_MAX, FLT_MAX, "k-rate", true);
+    this.detune = new AudioParam(this, 1, 0, -FLT_MAX, FLT_MAX, "k-rate", true);
+    if (options.buffer != null) this.buffer = options.buffer;
+    if (options.playbackRate !== undefined) this.playbackRate.value = options.playbackRate;
+    if (options.detune !== undefined) this.detune.value = options.detune;
+    if (options.loop !== undefined) this.loop = options.loop;
+    if (options.loopStart !== undefined) this.loopStart = options.loopStart;
+    if (options.loopEnd !== undefined) this.loopEnd = options.loopEnd;
+    nodeRegistry?.register(this, this._id);
+  }
+  get buffer() { return this._buffer; }
+  set buffer(b: AudioBuffer | null) {
+    if (b !== null && !(b instanceof AudioBuffer)) throw new TypeError("Failed to set the 'buffer' property on 'AudioBufferSourceNode': The provided value is not of type 'AudioBuffer'.");
+    if (b && this._bufferSet) throw new DOMException("Failed to set the 'buffer' property on 'AudioBufferSourceNode': Cannot set buffer to non-null after it has been already been set to a non-null buffer.", "InvalidStateError");
+    if (b) this._bufferSet = true;
+    this._buffer = b;
+    if (this._started) this._acquire();
+  }
+  /** @internal */ override _acquire() { native.audioSetBuffer(this._id, this._buffer ? this._buffer._acquire() : 0); }
+  get loop() { return this._loop; }
+  set loop(v: boolean) { this._loop = !!v; this._syncLoop(); }
+  get loopStart() { return this._loopStart; }
+  set loopStart(v: number) { this._loopStart = finiteAttr(v, "AudioBufferSourceNode", "loopStart"); this._syncLoop(); }
+  get loopEnd() { return this._loopEnd; }
+  set loopEnd(v: number) { this._loopEnd = finiteAttr(v, "AudioBufferSourceNode", "loopEnd"); this._syncLoop(); }
+  /** @internal */ _syncLoop() { native.audioLoop(this._id, this._loop, this._loopStart, this._loopEnd); }
+  override start(when = 0, offset?: number, duration?: number) {
+    const t = sourceTime(when, "start", "start time");
+    const off = offset === undefined ? 0 : sourceTime(offset, "start", "offset");
+    const dur = duration === undefined ? -1 : sourceTime(duration, "start", "duration");
+    this._begin(t, off, dur);
+  }
+}
+
+const FILTER_TYPES: BiquadFilterType[] = ["lowpass", "highpass", "bandpass", "lowshelf", "highshelf", "peaking", "notch", "allpass"];
+
+export class BiquadFilterNode extends AudioNode {
+  readonly frequency: AudioParam;
+  readonly detune: AudioParam;
+  readonly Q: AudioParam;
+  readonly gain: AudioParam;
+  /** @internal */ _type: BiquadFilterType = "lowpass";
+  constructor(context: AudioContext, options: { type?: BiquadFilterType; frequency?: number; detune?: number; Q?: number; gain?: number } = {}) {
+    super(context, native.audioNode(context._id, 4), 1, 1);
+    this.frequency = new AudioParam(this, 0, 350, 0, context.sampleRate / 2);
+    this.detune = new AudioParam(this, 1, 0, -DETUNE_MAX, DETUNE_MAX);
+    this.Q = new AudioParam(this, 2, 1, -FLT_MAX, FLT_MAX);
+    this.gain = new AudioParam(this, 3, 0, -FLT_MAX, 1541);
+    if (options.type !== undefined) this.type = options.type;
+    if (options.frequency !== undefined) this.frequency.value = options.frequency;
+    if (options.detune !== undefined) this.detune.value = options.detune;
+    if (options.Q !== undefined) this.Q.value = options.Q;
+    if (options.gain !== undefined) this.gain.value = options.gain;
+    nodeRegistry?.register(this, this._id);
+  }
+  get type() { return this._type; }
+  set type(t: BiquadFilterType) {
+    const i = FILTER_TYPES.indexOf(t);
+    if (i < 0) return; // invalid enum values are ignored
+    this._type = t;
+    native.audioFilter(this._id, i);
+  }
+  getFrequencyResponse(frequencyHz: Float32Array, magResponse: Float32Array, phaseResponse: Float32Array) {
+    [frequencyHz, magResponse, phaseResponse].forEach((a, i) => {
+      if (!(a instanceof Float32Array)) throw new TypeError(`Failed to execute 'getFrequencyResponse' on 'BiquadFilterNode': parameter ${i + 1} is not of type 'Float32Array'.`);
+    });
+    if (magResponse.length !== frequencyHz.length || phaseResponse.length !== frequencyHz.length) {
+      throw new DOMException(`Failed to execute 'getFrequencyResponse' on 'BiquadFilterNode': The lengths of the arrays (frequencyHz ${frequencyHz.length}, magResponse ${magResponse.length}, phaseResponse ${phaseResponse.length}) do not match.`, "InvalidAccessError");
+    }
+    native.audioFilterResponse(FILTER_TYPES.indexOf(this._type), this.frequency.value, this.Q.value, this.gain.value, this.detune.value,
+      this.context.sampleRate, frequencyHz, magResponse, phaseResponse);
+  }
+}
+
+export class DynamicsCompressorNode extends AudioNode {
+  readonly threshold: AudioParam;
+  readonly knee: AudioParam;
+  readonly ratio: AudioParam;
+  readonly attack: AudioParam;
+  readonly release: AudioParam;
+  constructor(context: AudioContext, options: { threshold?: number; knee?: number; ratio?: number; attack?: number; release?: number } = {}) {
+    super(context, native.audioNode(context._id, 5), 1, 1);
+    this.channelCountMode = "clamped-max";
+    this.threshold = new AudioParam(this, 0, -24, -100, 0, "k-rate", true);
+    this.knee = new AudioParam(this, 1, 30, 0, 40, "k-rate", true);
+    this.ratio = new AudioParam(this, 2, 12, 1, 20, "k-rate", true);
+    this.attack = new AudioParam(this, 3, 0.003, 0, 1, "k-rate", true);
+    this.release = new AudioParam(this, 4, 0.25, 0, 1, "k-rate", true);
+    for (const k of ["threshold", "knee", "ratio", "attack", "release"] as const) {
+      if (options[k] !== undefined) this[k].value = options[k]!;
+    }
+    nodeRegistry?.register(this, this._id);
+  }
+  /** gain reduction now applied, in dB (≤ 0) */
+  get reduction() { return Math.fround(native.audioReduction(this._id)); }
+}
+
+export class StereoPannerNode extends AudioNode {
+  readonly pan: AudioParam;
+  constructor(context: AudioContext, options: { pan?: number } = {}) {
+    super(context, native.audioNode(context._id, 6), 1, 1);
+    this.channelCountMode = "clamped-max";
+    this.pan = new AudioParam(this, 0, 0, -1, 1);
+    if (options.pan !== undefined) this.pan.value = options.pan;
+    nodeRegistry?.register(this, this._id);
+  }
+}
+
+function isDetached(b: ArrayBuffer) {
+  const d = (b as any).detached;
+  if (typeof d === "boolean") return d;
+  try { new Uint8Array(b); return false; } catch { return true; }
+}
+
 type AudioState = "suspended" | "running" | "closed";
 
 export class AudioContext extends EventTarget {
@@ -1147,6 +1400,37 @@ export class AudioContext extends EventTarget {
   }
   createOscillator() { return new OscillatorNode(this); }
   createGain() { return new GainNode(this); }
+  createBuffer(numberOfChannels: number, length: number, sampleRate: number) { return new AudioBuffer({ numberOfChannels, length, sampleRate }); }
+  createBufferSource() { return new AudioBufferSourceNode(this); }
+  createBiquadFilter() { return new BiquadFilterNode(this); }
+  createDynamicsCompressor() { return new DynamicsCompressorNode(this); }
+  createStereoPanner() { return new StereoPannerNode(this); }
+  /** Decodes on a worker thread (WAV everywhere; on macOS whatever Core Audio reads: MP3, AAC,
+   *  FLAC, AIFF, CAF, ...), resampled to this context's rate. Detaches `audioData`, as the spec does. */
+  decodeAudioData(audioData: ArrayBuffer, successCallback?: ((b: AudioBuffer) => void) | null, errorCallback?: ((e: DOMException) => void) | null): Promise<AudioBuffer> {
+    if (!(audioData instanceof ArrayBuffer)) return Promise.reject(new TypeError("Failed to execute 'decodeAudioData' on 'BaseAudioContext': parameter 1 is not of type 'ArrayBuffer'."));
+    const fail = (e: DOMException) => { if (typeof errorCallback === "function") errorCallback(e); };
+    if (isDetached(audioData)) {
+      const e = new DOMException("Failed to execute 'decodeAudioData' on 'BaseAudioContext': Cannot decode detached ArrayBuffer.", "DataCloneError");
+      setTimeout(() => fail(e), 0);
+      return Promise.reject(e);
+    }
+    let bytes = audioData;
+    try { if (typeof (audioData as any).transfer === "function") bytes = (audioData as any).transfer(); } catch { /* not detachable (Wasm memory): decode a copy */ }
+    return new Promise((resolve, reject) => {
+      native.audioDecode(bytes, this.sampleRate, (id, channels, length, sampleRate) => {
+        if (!id) {
+          const e = new DOMException(`Unable to decode audio data${channels ? ` (${channels})` : ""}.`, "EncodingError");
+          reject(e);
+          fail(e);
+          return;
+        }
+        const b = AudioBuffer._native(id, channels, length!, sampleRate!);
+        resolve(b);
+        if (typeof successCallback === "function") successCallback(b);
+      });
+    });
+  }
   createPeriodicWave(real: ArrayLike<number>, imag: ArrayLike<number>, _constraints?: any) {
     if (real.length !== imag.length || real.length < 2) throw new DOMException("Failed to execute 'createPeriodicWave' on 'BaseAudioContext': length mismatch.", "IndexSizeError");
     return new PeriodicWave(this);
@@ -1196,6 +1480,7 @@ export function installNet() {
   Object.assign(g, {
     fetch, Request, Response, Headers, Blob, File, FormData, WebSocket,
     AudioContext, webkitAudioContext: AudioContext, BaseAudioContext: AudioContext, AudioNode, AudioParam, GainNode, OscillatorNode,
-    AudioScheduledSourceNode, AudioDestinationNode, PeriodicWave,
+    AudioScheduledSourceNode, AudioDestinationNode, PeriodicWave, AudioBuffer, AudioBufferSourceNode, BiquadFilterNode,
+    DynamicsCompressorNode, StereoPannerNode,
   });
 }

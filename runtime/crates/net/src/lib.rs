@@ -22,6 +22,8 @@ use std::sync::{Arc, Mutex};
 use jsc::{Ctx, Persistent, TypedArrayType, Value};
 
 pub use http::get as http_get;
+/// Test hooks: play Web Audio into memory instead of the output device, and write what played.
+pub use audio::{capture_output, decode::encode_wav, device_running, sample_rate as audio_rate, take_captured};
 
 // Kinds of native → page events (see `runtime/net.ts`).
 const FETCH_HEAD: f64 = 1.0;
@@ -259,6 +261,31 @@ fn deliver_ended() {
     }
 }
 
+/// The floats of a Float32Array (empty for anything else).
+fn f32s(c: Ctx, v: Value) -> Vec<f32> {
+    if v.typed_kind(c) != TypedArrayType::Float32 {
+        return Vec::new();
+    }
+    v.bytes(c).map_or_else(Vec::new, |b| b.chunks_exact(4).map(|x| f32::from_ne_bytes(x.try_into().unwrap())).collect())
+}
+
+/// Write `data` into a Float32Array, up to its length.
+fn write_f32s(c: Ctx, v: Value, data: &[f32]) {
+    if v.typed_kind(c) != TypedArrayType::Float32 {
+        return;
+    }
+    if let Some(b) = v.bytes(c) {
+        for (d, s) in b.chunks_exact_mut(4).zip(data) {
+            d.copy_from_slice(&s.to_ne_bytes());
+        }
+    }
+}
+
+fn float_array(c: Ctx, data: &[f32]) -> Value {
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), data.len() * 4) };
+    c.typed_array(TypedArrayType::Float32, data.len(), bytes)
+}
+
 // ---------------------------------------------------------------- install
 
 fn reset() {
@@ -372,9 +399,9 @@ pub fn install(c: Ctx, native: Value) {
         audio::close_context(arg(a, 0, c).to_u32(c));
         Ok(c.undefined())
     }));
-    // audioNode(ctx, kind: 1 gain | 2 oscillator) -> id
+    // audioNode(ctx, kind: 1 gain | 2 oscillator | 3 buffer source | 4 biquad | 5 compressor | 6 stereo panner) -> id
     def("audioNode", c.function(|c, _, a| {
-        let kind = arg(a, 1, c).to_u32(c).clamp(1, 2) as u8;
+        let kind = arg(a, 1, c).to_u32(c).clamp(1, audio::NODE_STEREO_PANNER as u32) as u8;
         Ok(c.num(audio::create_node(arg(a, 0, c).to_u32(c), kind) as f64))
     }));
     // audioConnect(from, to, paramIndex | -1)
@@ -407,12 +434,44 @@ pub fn install(c: Ctx, native: Value) {
         audio::set_wave(arg(a, 0, c).to_u32(c), w);
         Ok(c.undefined())
     }));
+    // audioFilter(node, type index in BiquadFilterType order)
+    def("audioFilter", c.function(|c, _, a| {
+        audio::set_filter(arg(a, 0, c).to_u32(c), audio::dsp::FilterType::from_index(arg(a, 1, c).to_u32(c)));
+        Ok(c.undefined())
+    }));
+    // audioFilterResponse(type, frequency, Q, gain, detune, sampleRate, freqs, mag, phase: Float32Array)
+    def("audioFilterResponse", c.function(|c, _, a| {
+        let num = |i| arg(a, i, c).to_num(c);
+        let ty = audio::dsp::FilterType::from_index(arg(a, 0, c).to_u32(c));
+        let rate = num(5);
+        let co = audio::dsp::biquad_coefs(ty, num(1), num(2), num(3), num(4), rate);
+        let floats = |i: usize| -> Vec<f32> { f32s(c, arg(a, i, c)) };
+        let freqs = floats(6);
+        let n = freqs.len();
+        let (mut mag, mut phase) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        for f in freqs {
+            let (m, p) = audio::dsp::biquad_response(&co, f as f64, rate);
+            mag.push(m as f32);
+            phase.push(p as f32);
+        }
+        write_f32s(c, arg(a, 7, c), &mag);
+        write_f32s(c, arg(a, 8, c), &phase);
+        Ok(c.undefined())
+    }));
+    // audioStart(node, when, offset?, duration? (< 0: to the end))
     def("audioStart", c.function(|c, _, a| {
-        audio::start(arg(a, 0, c).to_u32(c), arg(a, 1, c).to_num(c));
+        let offset = if a.len() > 2 { arg(a, 2, c).to_num(c) } else { 0.0 };
+        let duration = if a.len() > 3 { arg(a, 3, c).to_num(c) } else { -1.0 };
+        audio::start(arg(a, 0, c).to_u32(c), arg(a, 1, c).to_num(c), offset, duration);
         Ok(c.undefined())
     }));
     def("audioStop", c.function(|c, _, a| {
         audio::stop(arg(a, 0, c).to_u32(c), arg(a, 1, c).to_num(c));
+        Ok(c.undefined())
+    }));
+    // audioLoop(node, loop, loopStart, loopEnd)
+    def("audioLoop", c.function(|c, _, a| {
+        audio::set_loop(arg(a, 0, c).to_u32(c), arg(a, 1, c).to_bool(c), arg(a, 2, c).to_num(c), arg(a, 3, c).to_num(c));
         Ok(c.undefined())
     }));
     def("audioWantEnded", c.function(|c, _, a| {
@@ -423,4 +482,79 @@ pub fn install(c: Ctx, native: Value) {
         audio::release(arg(a, 0, c).to_u32(c));
         Ok(c.undefined())
     }));
+    def("audioReduction", c.function(|c, _, a| Ok(c.num(audio::reduction(arg(a, 0, c).to_u32(c)) as f64))));
+
+    // AudioBuffer contents. audioBufferStore(id | 0, sampleRate, length, [Float32Array | null]*) -> id
+    // copies the page's channels as the content sources play from now on (null: what `id` held, else silence).
+    def("audioBufferStore", c.function(|c, _, a| {
+        let id = arg(a, 0, c).to_u32(c);
+        let rate = arg(a, 1, c).to_num(c);
+        let len = arg(a, 2, c).to_u32(c) as usize;
+        let list = arg(a, 3, c);
+        let n = if list.is_array(c) { list.len(c) } else { 0 };
+        if n == 0 || !(rate > 0.0) {
+            return Err("audioBufferStore: no channels".into());
+        }
+        // a channel the page never touched keeps what was stored (a decoded buffer's samples)
+        let prev = if id != 0 { audio::buffer(id) } else { None };
+        let channels = (0..n)
+            .map(|i| {
+                let v = list.at(c, i);
+                if v.typed_kind(c) == TypedArrayType::Float32 {
+                    let mut d = f32s(c, v);
+                    d.resize(len, 0.0);
+                    d
+                } else {
+                    prev.as_ref().and_then(|p| p.channels.get(i as usize)).filter(|d| d.len() == len).cloned().unwrap_or_else(|| vec![0.0; len])
+                }
+            })
+            .collect();
+        Ok(c.num(audio::store_buffer(id, audio::BufData { rate, len, channels }) as f64))
+    }));
+    // audioBufferRead(id, channel) -> Float32Array copy of the stored content
+    def("audioBufferRead", c.function(|c, _, a| {
+        let ch = arg(a, 1, c).to_u32(c) as usize;
+        match audio::buffer(arg(a, 0, c).to_u32(c)).and_then(|b| b.channels.get(ch).map(|d| float_array(c, d))) {
+            Some(v) => Ok(v),
+            None => Ok(c.null()),
+        }
+    }));
+    def("audioBufferRelease", c.function(|c, _, a| {
+        audio::release_buffer(arg(a, 0, c).to_u32(c));
+        Ok(c.undefined())
+    }));
+    // audioSetBuffer(node, bufferId | 0)
+    def("audioSetBuffer", c.function(|c, _, a| {
+        audio::set_buffer(arg(a, 0, c).to_u32(c), arg(a, 1, c).to_u32(c));
+        Ok(c.undefined())
+    }));
+    // audioDecode(arrayBuffer, sampleRate, cb(id, channels, length, sampleRate) | cb(0, message)):
+    // decodes on a worker thread; the content is stored under `id`.
+    def("audioDecode", c.function(|c, _, a| {
+        let Some(bytes) = arg(a, 0, c).bytes(c).map(|b| b.to_vec()) else { return Err("audioDecode: not an ArrayBuffer".into()) };
+        let rate = arg(a, 1, c).to_num(c);
+        let cb = arg(a, 2, c);
+        if !cb.is_function(c) {
+            return Err("audioDecode: no callback".into());
+        }
+        let cb = Persistent::new(c, cb);
+        rt::spawn(
+            move || audio::decode::decode(&bytes, rate),
+            move |c, result| {
+                let args = match result {
+                    Ok(d) => {
+                        let (n, len, rate) = (d.channels.len(), d.len, d.rate);
+                        let id = audio::store_buffer(0, d);
+                        [c.num(id as f64), c.num(n as f64), c.num(len as f64), c.num(rate)]
+                    }
+                    Err(e) => [c.num(0.0), c.str(&e), c.undefined(), c.undefined()],
+                };
+                if let Err(e) = c.call(cb.get(), None, &args) {
+                    rt::report("decodeAudioData", &e);
+                }
+            },
+        );
+        Ok(c.undefined())
+    }));
+
 }
