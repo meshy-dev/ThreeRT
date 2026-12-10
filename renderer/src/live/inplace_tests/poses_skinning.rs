@@ -1244,3 +1244,55 @@ fn a_hidden_volumes_passes_are_made_at_load() {
     assert_eq!(made(&live), ["media_composite", "media_train"], "the frame that shows it makes none");
 }
 
+/// Models that are hidden when the scene is built (a pool: the enemies of a wave yet to come) are each shown in
+/// place the first time: a posed skinned one, in the pose it was given while hidden, a posed rigid one, and a still
+/// one where the traversal is the hardware's. The build has them as instances no ray sees; it left them out before,
+/// and the first showing of each was a rebuild. The picture is a build's each time.
+#[test]
+fn models_hidden_at_the_build_are_shown_in_place() {
+    let presets = crate::default_presets_dir();
+    let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new(".."), &presets, 96, 54));
+    let clip = |name: &str, time| Some(crate::desc::Animation { clip: name.into(), time, r#loop: true, nodes: Default::default() });
+    let model = |file: &str, animation| Kind::Model { uri: format!("tests/render/data/{file}"), nodes: None, animation, functions: vec![] };
+    let mut w = world();
+    w.set_object(30, "skinned".into(), None, model("arm.glb", clip("bend", 0.0)), true, true).unwrap();
+    w.set_transform(30, Vec3::new(0.7, -1.0, 0.8), glam::Quat::IDENTITY, Vec3::splat(2.0)).unwrap();
+    w.set_object(31, "rigid".into(), None, model("panel-slider.glb", clip("slide", 0.25)), true, true).unwrap();
+    w.set_transform(31, Vec3::new(-1.3, 0.6, 0.5), glam::Quat::IDENTITY, Vec3::splat(0.08)).unwrap();
+    w.set_object(32, "still".into(), None, model("panel.glb", None), true, true).unwrap();
+    w.set_transform(32, Vec3::new(0.5, 0.4, 0.7), glam::Quat::from_rotation_y(0.4), Vec3::splat(0.2)).unwrap();
+    for id in [30, 31, 32] {
+        w.set_visible(id, false).unwrap();
+    }
+    let mut live = match open(&w) {
+        Ok(c) => c,
+        Err(e) => return eprintln!("skipped: {e}"),
+    };
+    w.take_changes();
+    let against_a_build = |what: &str, live: &mut LiveCore, w: &World| {
+        let mut fresh = open(w).unwrap();
+        forget(live);
+        let (a, b) = (picture(live, 64), picture(&mut fresh, 64));
+        assert!(apart(&a, &b) < 0.5, "{what}: the picture is {:.2} steps from a build's", apart(&a, &b));
+        a
+    };
+    let skinned = live.sc.tables.retained.skinned.iter().find(|s| s.object == 30).expect("the hidden skinned model is built").instance;
+    let parts = live.sc.tables.retained.rigid(31).expect("the hidden rigid model is built").records();
+    assert!(!seen_by_rays(&live, skinned) && parts.iter().all(|&i| !seen_by_rays(&live, i)), "no ray sees what is hidden");
+    let mut before = picture(&mut live, 64);
+    // (Posed while hidden: nothing is skinned until it is shown.)
+    w.set_animation(30, clip("bend", 0.8)).unwrap();
+    assert!(!live.commit(&mut w).unwrap(), "posed while hidden: in place ({:?})", live.fallback);
+    for (id, what) in [(30, "the skinned one"), (31, "the rigid one"), (32, "the still one")] {
+        w.set_visible(id, true).unwrap();
+        let rebuilt = live.commit(&mut w).unwrap();
+        // (Software traversal has no instance of a still model to show: a rebuild there, as before.)
+        assert!(!rebuilt || (id == 32 && !live.g.hwrt), "{what} shown for the first time: in place ({:?})", live.fallback);
+        let now = against_a_build(what, &mut live, &w);
+        assert!(apart(&before, &now) > 0.5, "{what} is in the picture ({:.2} steps)", apart(&before, &now));
+        before = now;
+    }
+    let sk = live.sc.tables.retained.skinned.iter().find(|s| s.object == 30).unwrap();
+    assert_eq!(sk.animation.time, 0.8, "its mesh has the pose it was given while hidden");
+    assert!(seen_by_rays(&live, sk.instance), "the rays see it");
+}

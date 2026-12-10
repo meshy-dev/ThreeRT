@@ -928,13 +928,15 @@ reads files under the asset root as it goes and adds what they hold without rebu
   commit to ~10.
 - **In place:** a new mesh (any geometry) with materials the scene has; a still model, of a file the scene has or not,
   without material functions or with functions the scene's kernel has (its materials are made in place as a build
-  makes them); moving or showing an object the build placed as an instance; new materials without textures that
-  neither emit nor are glass.
+  makes them); moving or showing an object the build placed as an instance (a mesh or a model that was hidden when
+  the scene was built is one: a pool of models is made hidden at setup and shown from); new materials without
+  textures that neither emit nor are glass.
 - **Rebuilds:** a new group (place the meshes themselves under groups the scene made); a posed model with material
   functions, or a model with a function the scene's kernel has not; a material with textures or a function that the
   scene has not seen (make every material at setup, and put each on a mesh, out of sight if need
-  be); showing an object that was hidden when the scene was built or rebuilt (move it out of sight instead of hiding
-  it); a model of nodes the file lacks (it draws nothing and has no instance to hide).
+  be); showing a model that was added hidden after the scene was built (add it shown, out of sight); hiding or
+  showing an instanced or a procedural object by its `visible` (an instanced one hides copies by its count or a
+  scale of 0); a model of nodes the file lacks (it draws nothing and has no instance to hide).
 - **Emitters cost the commit**: each commit that adds or removes emitting triangles writes the emitter CDF and the
   light tree's dynamic part over every emitter of the scene. (A power or a material edit does not: the GPU makes
   the weights again in that frame.) Add a cell's emitting meshes together, and draw far lights

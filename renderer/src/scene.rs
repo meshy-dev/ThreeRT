@@ -1630,7 +1630,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
     used.dedup();
     let models: Vec<&str> = {
         let mut m: Vec<&str> = order.iter().filter_map(|id| match &w.objects[id].kind {
-            Kind::Model { uri, .. } if w.shown(*id) => Some(uri.as_str()),
+            Kind::Model { uri, .. } => Some(uri.as_str()),
             _ => None,
         }).collect();
         m.sort_unstable();
@@ -1833,7 +1833,11 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                     }
                 }
             }
-            Kind::Model { uri, nodes, animation, functions } if shown => {
+            // A model that is hidden (`World::shown`) is built as one that is shown, its instances ones no ray sees
+            // (`Instance::masked`) and its object without power, as a hidden mesh is: it comes back in place
+            // (live/edits.rs `show_meshes`), where a model the build left out came back with a rebuild, each of a
+            // pool's as it was first shown.
+            Kind::Model { uri, nodes, animation, functions } => {
                 let glb = model_gltf(uri, assets)?;
                 let (doc, _, images) = &glb.gltf;
                 // (A model with material functions has its own copies of the file's materials.)
@@ -1939,13 +1943,13 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                             } else {
                                 rigid.instances.push((part.node, i));
                             }
-                            instances.push(Instance { mesh, world: w_n, object: oi, cast_shadow: rows_cast(&mine, n.cast_shadow), name: n.name.clone(), sub: None, hidden: false, masked: false, first_emitter: 0, rows: rows.len() as u32, bits: rows_bits(&mine), prev: 0, verts: 0 });
+                            instances.push(Instance { mesh, world: w_n, object: oi, cast_shadow: rows_cast(&mine, n.cast_shadow), name: n.name.clone(), sub: None, hidden: !shown, masked: !shown, first_emitter: 0, rows: rows.len() as u32, bits: rows_bits(&mine), prev: 0, verts: 0 });
                             rows.extend(mine);
                         }
                     }
                     let pivot = m.transform_point3(Vec3::ZERO);
                     let size = (ohi - olo).max(Vec3A::ZERO);
-                    objects.extend_from_slice(&object_row(pivot, n.power, size, n.custom, [1.0; 3])[..stride]);
+                    objects.extend_from_slice(&object_row(pivot, if shown { n.power } else { 0.0 }, size, n.custom, [1.0; 3])[..stride]);
                     *retained.proxy(*id) = Proxy { object: Some(oi), card: None, draw: Draw::Rigid(rigid) };
                     continue;
                 }
@@ -2010,12 +2014,13 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                         retained.mesh_rows.insert(mesh, mine.clone());
                         let pivot = m.transform_point3(Vec3::ZERO);
                         let (world, gone) = placed_world(m, pivot);
+                        let unseen = gone || !shown;
                         let (lo, hi) = meshes[mesh as usize].placed_bounds(world);
                         let size = hi - lo;
                         let oi = (objects.len() / stride) as u32;
-                        objects.extend_from_slice(&object_row(pivot, if gone { 0.0 } else { n.power }, size, n.custom, [1.0; 3])[..stride]);
+                        objects.extend_from_slice(&object_row(pivot, if unseen { 0.0 } else { n.power }, size, n.custom, [1.0; 3])[..stride]);
                         let i = instances.len() as u32;
-                        instances.push(Instance { mesh, world, object: oi, cast_shadow: rows_cast(&mine, n.cast_shadow), name: n.name.clone(), sub: None, hidden: gone, masked: gone, first_emitter: 0, rows: rows.len() as u32, bits: rows_bits(&mine), prev: 0, verts: 0 });
+                        instances.push(Instance { mesh, world, object: oi, cast_shadow: rows_cast(&mine, n.cast_shadow), name: n.name.clone(), sub: None, hidden: unseen, masked: unseen, first_emitter: 0, rows: rows.len() as u32, bits: rows_bits(&mine), prev: 0, verts: 0 });
                         rows.extend(mine);
                         retained.skinned.push(Skinned { mesh, uri: uri.clone(), nodes: nodes.clone(), animation: a.clone(), order: tri_order, object: *id, instance: i, source, palette_len: glb.palette_len() as u32, mirrors });
                         *retained.proxy(*id) = Proxy { object: Some(oi), card: None, draw: Draw::Instance(InstanceRef { instance: i, mesh: MeshKind::Skinned(retained.skinned.len() as u32 - 1), moves: true }) };
@@ -2065,9 +2070,10 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                         let im = meshes[mesh as usize];
                         let pivot = m.transform_point3(Vec3::ZERO);
                         let (world, gone) = placed_world(m, pivot);
+                        let unseen = gone || !shown;
                         let (lo, hi) = im.placed_bounds(world);
                         let oi = (objects.len() / stride) as u32;
-                        objects.extend_from_slice(&object_row(pivot, if gone { 0.0 } else { n.power }, hi - lo, n.custom, [1.0; 3])[..stride]);
+                        objects.extend_from_slice(&object_row(pivot, if unseen { 0.0 } else { n.power }, hi - lo, n.custom, [1.0; 3])[..stride]);
                         retained.proxy(*id).object = Some(oi);
                         // (Its proxy has the instance where the instance is all of it: a model with a second mesh is
                         // two instances, the build's to change, `Draw::Fixed`.)
@@ -2076,7 +2082,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                         }
                         for mesh in [mesh, im.over].into_iter().filter(|&k| k != NO_OVER) {
                             let mine = retained.mesh_rows[&mesh].clone();
-                            instances.push(Instance { mesh, world, object: oi, cast_shadow: rows_cast(&mine, n.cast_shadow), name: n.name.clone(), sub: None, hidden: gone, masked: gone, first_emitter: 0, rows: rows.len() as u32, bits: rows_bits(&mine), prev: 0, verts: 0 });
+                            instances.push(Instance { mesh, world, object: oi, cast_shadow: rows_cast(&mine, n.cast_shadow), name: n.name.clone(), sub: None, hidden: unseen, masked: unseen, first_emitter: 0, rows: rows.len() as u32, bits: rows_bits(&mine), prev: 0, verts: 0 });
                             rows.extend(mine);
                         }
                         continue;
@@ -3085,6 +3091,40 @@ mod instance_tests {
         let power = |id: u32| sc.objects[sc.retained.proxies[&id].object.unwrap() as usize * object_stride(sc.tinted)][3];
         assert_eq!([power(1), power(2), power(3)], [1.0, 0.0, 0.0], "an unseen model's object has no power");
         assert!(matches!(sc.retained.proxies[&2].draw, Draw::Instance(_)), "it comes back as its instance does");
+    }
+
+    /// A model that is hidden (its own `visible`, or that of a group above it) is built as one that is shown: the
+    /// instances it would have, which no ray sees, and its object without power. A still model, a posed skinned one and
+    /// a posed rigid one's parts. So a pool of models is shown from, each in place (live/edits.rs `show_meshes`), where
+    /// a model the build left out came back with a rebuild.
+    #[test]
+    fn a_hidden_model_is_built_as_instances_no_ray_sees() {
+        let mut w = World::default();
+        let cam = serde_json::from_value(serde_json::json!({ "fov": 50, "near": 0.1, "far": 100, "exposure": { "mode": "manual", "ev100": 0 } })).unwrap();
+        w.set_object(9, "camera".into(), None, Kind::Camera(cam), true, false).unwrap();
+        w.set_settings(world::Settings { camera: Some(9), ..Default::default() });
+        w.set_object(8, "pool".into(), None, Kind::Group, true, false).unwrap();
+        let clip = |clip: &str| Some(desc::Animation { clip: clip.into(), time: 0.25, r#loop: true, nodes: Default::default() });
+        // Still: shown (1), hidden (2), under a hidden group (5). Posed skinned, hidden (3). Posed rigid, hidden (4).
+        for (id, file, animation, parent) in [(1, "frame-pane.glb", None, None), (2, "frame-pane.glb", None, None), (3, "arm-glow.glb", clip("bend"), None), (4, "panel-slider.glb", clip("slide"), None), (5, "frame-pane.glb", None, Some(8))] {
+            w.set_object(id, format!("model{id}"), parent, Kind::Model { uri: format!("tests/render/data/{file}"), nodes: None, animation, functions: vec![] }, true, true).unwrap();
+            w.set_transform(id, Vec3::new(id as f32 * 20.0, 0.0, 0.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        }
+        for id in [2, 3, 4, 8] {
+            w.set_visible(id, false).unwrap();
+        }
+        let sc = build(&w, Path::new(".."), &crate::default_presets_dir(), None).unwrap();
+        let object = |id: u32| sc.retained.proxies[&id].object.expect("an object entry");
+        let of = |id: u32| sc.instances.iter().filter(|i| i.object == object(id)).map(|i| (i.hidden, i.masked)).collect::<Vec<_>>();
+        let power = |id: u32| sc.objects[object(id) as usize * object_stride(sc.tinted)][3];
+        assert_eq!((of(1), power(1)), (vec![(false, false)], 1.0), "the one that is shown");
+        assert_eq!((of(2), power(2)), (vec![(true, true)], 0.0), "a hidden still model: an instance no ray sees, no power");
+        assert_eq!((of(5), power(5)), (vec![(true, true)], 0.0), "one under a hidden group too");
+        assert_eq!((of(3), power(3), sc.retained.skinned.len()), (vec![(true, true)], 0.0, 1), "a hidden posed skinned model: its own mesh, unseen");
+        assert_eq!((of(4), power(4)), (vec![(true, true); 2], 0.0), "a hidden posed rigid model: its parts, unseen");
+        assert!(matches!(sc.retained.proxies[&2].draw, Draw::Instance(_)) && matches!(sc.retained.proxies[&3].draw, Draw::Instance(_)) && matches!(sc.retained.proxies[&4].draw, Draw::Rigid(_)), "each comes back as its instances do");
+        let mesh = |id: u32| sc.instances.iter().find(|i| i.object == object(id)).unwrap().mesh;
+        assert!(mesh(1) == mesh(2) && mesh(2) == mesh(5), "the still ones share the model's mesh, hidden or shown");
     }
 
     /// A posed skinned model's triangles that emit stay in its mesh (tests/render/data/arm-glow.glb: arm.glb with its
