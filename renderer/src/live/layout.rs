@@ -122,8 +122,8 @@ pub(super) enum Grid {
 /// The passes, in the order a frame runs them (live.wgsl's buffer table says which share a buffer when).
 pub(super) const PASSES: &[(&str, Grid)] = &[
     ("light_tiles", Grid::LightTiles),
-    ("refl_temporal", Grid::Traced),
     ("refl", Grid::Traced),
+    ("dstemporal", Grid::Traced),
     ("dtemporal", Grid::Traced),
     ("atrous0", Grid::Traced),
     ("atrous1", Grid::Traced),
@@ -182,7 +182,7 @@ pub(super) const LIGHT_TILES_PASS: &str = "light_tiles";
 
 /// Passes compiled and dispatched only on `gpu::PipelineTier::Native`: allowed up to `merged::NATIVE_STORAGE_BUFFERS`
 /// storage buffers a stage and omitted on `PipelineTier::WebCompat`.
-pub(super) const NATIVE_ONLY_PASSES: &[&str] = &["refl_temporal", "compose_track"];
+pub(super) const NATIVE_ONLY_PASSES: &[&str] = &["dstemporal", "compose_track"];
 
 include!("fused_table.rs");
 
@@ -192,9 +192,15 @@ include!("fused_table.rs");
 /// as they are, and the fused pass does what they do. Why it pays: the passes after the trace are bound by memory,
 /// not arithmetic (an M6's `gcompose` cut to one 32-byte read and a 16-byte write still took 0.80 of its 0.87 ms), and
 /// the parts each stream the trace's 80-byte samples; fused, the later parts find the sample in the cache.
-/// - `refl_temporal`: of each other's outputs, `stemporal` reads only its own sample's (`refl_res`, the drift
-///   `dtemporal` leaves in `diffuse_mom`), and the previous frame's halves they read are not written this frame. It
-///   runs before the à-trous passes instead of after them, which share no buffer with it.
+/// A part may read of another part's outputs its own sample's alone, through every function it calls: another
+/// sample's is written by another invocation, before or after this one reads it.
+/// - `dstemporal`: of `dtemporal`'s outputs `stemporal` reads only its own sample's (the drift left in `diffuse_mom`),
+///   `dtemporal` reads nothing `stemporal` writes, and the previous frame's halves they read are not written this
+///   frame. `stemporal` runs before the à-trous passes instead of after them, which share no buffer with it. `refl`
+///   is not a part: where `stemporal` holds an animated surface's history to the frame (`spec_sample`), it reads
+///   the eight samples around its own in `refl_res`, which `refl` must have written for the whole grid by then.
+///   Fused with `refl` it read some of them a frame old, as the invocations fell (2026-12: a polished floor of
+///   changing power, 12 runs, 6 pictures).
 /// - `compose_track`: `track` reads of `compose`'s outputs only its own sample's (`fb`, `sample_vel`); it runs before
 ///   `gcompose` instead of after it, which shares no buffer `track` writes. It runs where every part would (a part a
 /// reconstruction or the decoupled output skips runs alone, as do all parts on `WebCompat` and under
