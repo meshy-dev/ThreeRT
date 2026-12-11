@@ -4,12 +4,15 @@
 //! (`view`) and the native clients; `live` runs it headless at a fixed frame rate for benchmarks:
 //!
 //!   threert-render live <game bundle.js> [--assets DIR] [--room id] [--width 1280 --height 720 --fps 60 --bounces 4
-//!                       --scale 1|0.6|auto --display-scale 1|2|3] [--frame-log frames.jsonl]
+//!                       --scale 1|0.6|auto --display-scale 1|2|3 --spp N] [--frame-log frames.jsonl]
 //!
 //! `--scale` is the render scale (UE screen percentage): the frame is traced, denoised and composed at that fraction
 //! of the output resolution and the temporal upscaler takes it to the output; `auto` = dynamic resolution.
 //! `--display-scale`: the output is a display's physical pixels, that many a point (a Retina window: 2), as the
 //! window host's is; dynamic resolution then starts from the points' resolution and goes down to half of it.
+//! `--spp N` (1 .. 16) fixes the samples a frame traces per pixel, at any render scale and in lockstep; without it
+//! a frame below full resolution traces one, and one at full resolution as many as its time has room for
+//! (`frame_spp`).
 //!
 //! stdin (JSON lines): {"cmd":"camera","pos":[x,y,z],"target":[x,y,z]} | {"cmd":"event","type":t,"payload":{..}}
 //!                     | {"cmd":"click","u":u,"v":v} | {"cmd":"reset"} | {"cmd":"time","t":s} (set the scene time)
@@ -90,6 +93,8 @@ pub struct LiveOpts {
     pub bounces: u32,
     /// Render scale (traced / output resolution); None = dynamic resolution.
     pub scale: Option<f32>,
+    /// `--spp N`: the samples a frame traces per pixel, fixed; None: the frame governor's (`frame_spp`).
+    pub spp: Option<u32>,
     /// Game bundle (game code + runtime) that builds and drives the scene in-process.
     pub bundle: PathBuf,
     /// Asset root its model / texture paths resolve against.
@@ -1477,6 +1482,25 @@ pub fn next_spp(spp: u32, gpu_ms: f32, fps: u32) -> u32 {
     target.clamp(1, 16).min(spp + 1).max(spp.saturating_sub(2).max(1))
 }
 
+/// The samples the next frame traces per pixel. `fixed` (`--spp N`): that many, at any render scale; what the
+/// frame time has left is then the resolution governor's alone (a low fixed scale under a reconstruction that
+/// upscales, where one sample leaves glossy surfaces in pieces while the view moves, is what it is for). Else the
+/// governor's order, full resolution before more samples: one below full resolution, and at full resolution as
+/// many as fill three quarters of the frame time (`next_spp`), up to `cap`.
+pub fn frame_spp(fixed: Option<u32>, spp: u32, cap: u32, scale: f32, gpu_ms: f32, fps: u32) -> u32 {
+    match fixed {
+        Some(n) => n,
+        None if scale < 1.0 => 1,
+        None => next_spp(spp, gpu_ms, fps).min(cap),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// `--spp`: a number of samples a frame (1 .. 16), or none given.
+pub fn parse_spp(v: Option<&str>) -> Result<Option<u32>> {
+    v.map(|v| v.parse::<u32>().map(|n| n.clamp(1, 16)).map_err(|_| anyhow!("--spp must be a number (1 .. 16)"))).transpose()
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 /// `--scale`: a fraction (0.25 .. 1) or `auto` (dynamic resolution).
 pub fn parse_scale(v: Option<&str>, default: Option<f32>) -> Result<Option<f32>> {
@@ -1498,6 +1522,21 @@ mod timer_tests {
         assert_eq!(opts(&["--display-scale", "2"]).scale, None);
         assert_eq!(opts(&["--display-scale", "2", "--scale", "0.2"]).scale, Some(0.2));
         assert_eq!(opts(&["--scale", "auto"]).scale, None);
+    }
+
+    /// `--spp N` fixes the samples a frame at any render scale; without it a frame below full resolution traces
+    /// one, and one at full resolution what its time has room for, up to the cap.
+    #[test]
+    fn the_samples_a_frame_are_the_governors_unless_they_are_fixed() {
+        let opts = |extra: &[&str]| parse_opts(&["threert-render", "live", "game.js"].iter().chain(extra).map(|a| a.to_string()).collect::<Vec<_>>());
+        assert_eq!(opts(&[]).unwrap().spp, None);
+        assert_eq!((opts(&["--spp", "2"]).unwrap().spp, opts(&["--spp", "0"]).unwrap().spp, opts(&["--spp", "64"]).unwrap().spp), (Some(2), Some(1), Some(16)));
+        assert!(opts(&["--spp", "auto"]).is_err(), "not a number");
+        // (A frame of 4 ms at one sample, 60 frames a second: 12.5 ms to fill, three samples' worth, one more a frame.)
+        assert_eq!(frame_spp(None, 1, 16, 0.5, 4.0, 60), 1, "below full resolution: one");
+        assert_eq!((frame_spp(None, 1, 16, 1.0, 4.0, 60), frame_spp(None, 2, 16, 1.0, 8.0, 60), frame_spp(None, 3, 16, 1.0, 12.0, 60)), (2, 3, 3), "at full resolution: what the frame time has room for");
+        assert_eq!(frame_spp(None, 2, 2, 1.0, 8.0, 60), 2, "up to the cap");
+        assert_eq!((frame_spp(Some(2), 1, 16, 0.33, 4.0, 60), frame_spp(Some(2), 2, 16, 1.0, 30.0, 60), frame_spp(Some(4), 1, 1, 1.0, 4.0, 60)), (2, 2, 4), "fixed: at any scale, whatever the frame took");
     }
 
     #[test]

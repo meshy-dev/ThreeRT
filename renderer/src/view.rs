@@ -2,7 +2,8 @@
 //! denoise + UE post) presented straight to a vsync'd swapchain at 60 fps. No encoding, no network.
 //!
 //!   threert-render play <game bundle.js> [--assets <dir>] [--room id] [--width 1280 --height 720 --fps 60]
-//!                       [--retina] [--launch '{..}'] [--store <dir>] [--pick <dir|file>[,...]]
+//!                       [--scale 1|0.6|auto] [--spp N] [--retina] [--launch '{..}'] [--store <dir>]
+//!                       [--pick <dir|file>[,...]]
 //!
 //! The game runs in this process (script.rs): its code builds the scene, key bindings and clicks run its handlers, its
 //! frame script animates. `view` is the same window. By default the view renders at the window's logical point size and
@@ -20,7 +21,8 @@
 //! `<assets>/.threert/store` by default; `user:` assets resolve there): src/userfiles.rs.
 //!
 //! Controls: left-drag orbit · right/shift-drag pan · wheel zoom · WASD/QE fly · R reset camera · 1/2/4/8 cap spp,
-//! 0 adaptive · P snapshot · Esc quit. Scripted over stdio:
+//! 0 adaptive · P snapshot · Esc quit. `--spp N` fixes the samples a frame at any render scale (the keys' cap is the
+//! adaptive count's: `live::frame_spp`). Scripted over stdio:
 //!   stdin  JSON lines: {"cmd":"event","type":t,"payload":{..}} | {"cmd":"camera",...} | {"cmd":"snapshot","path":p} | {"cmd":"quit"}
 //!                      | {"cmd":"resize","width":w,"height":h} (the window's size, pixels)
 //!                      | {"cmd":"host","messages":[{"t":..}, ..]}
@@ -29,7 +31,7 @@
 
 use crate::gpu;
 use crate::host::{launch_message_with_caps, HostServices, InputTracker};
-use crate::live::{next_spp, parse_cmd, parse_scale, save_bgra, Camera, Cmd, LiveCore};
+use crate::live::{frame_spp, parse_cmd, parse_scale, parse_spp, save_bgra, Camera, Cmd, LiveCore};
 use crate::script::GameSession;
 use anyhow::Result;
 use glam::Vec3;
@@ -59,6 +61,8 @@ pub struct ViewArgs {
     pub bounces: u32,
     /// Render scale; None = dynamic resolution (default).
     pub scale: Option<f32>,
+    /// `--spp N`: the samples a frame traces per pixel, fixed; None: the frame governor's (`live::frame_spp`).
+    pub spp: Option<u32>,
     /// `--launch`: the `params` of the host channel's `launch` message.
     pub launch: Option<serde_json::Value>,
     /// `--hud-log`: the HUD the game describes, printed when it changes.
@@ -127,6 +131,8 @@ struct State {
     mods: ModifiersState,
     keys: std::collections::HashSet<String>,
     spp: u32,
+    /// `--spp`'s count, if one was given.
+    spp_fixed: Option<u32>,
     spp_cap: u32,
     /// User-selected bounce limit; the frame governor may lower bounces below it to hold the frame rate.
     max_bounces: u32,
@@ -326,7 +332,8 @@ impl App {
             press: None,
             mods: ModifiersState::empty(),
             keys: Default::default(),
-            spp: 1,
+            spp: a.spp.unwrap_or(1),
+            spp_fixed: a.spp,
             spp_cap: 16,
             max_bounces: a.bounces,
             status: String::new(),
@@ -1129,11 +1136,12 @@ fn frame(s: &mut State, cmds: &mpsc::Receiver<Cmd>, services: &mut dyn HostServi
     // Frame governor (UE dynamic resolution first): render scale toward the budget; full resolution before extra
     // samples per frame; at the lowest scale and 1 spp still over budget, trade bounces (and give them back later).
     s.core.govern_resolution(fps);
-    s.spp = if s.core.render_scale < 1.0 { 1 } else { next_spp(s.spp, s.core.gpu_ms, fps).min(s.spp_cap) };
+    // (`--spp` fixes the samples; the scale and then the bounces are what is traded.)
+    s.spp = frame_spp(s.spp_fixed, s.spp, s.spp_cap, s.core.render_scale, s.core.gpu_ms, fps);
     if s.core.frame % 15 == 4 {
         let budget = 1000.0 / fps as f32;
         let lowest = !s.core.dynamic_res || s.core.render_scale <= s.core.min_scale;
-        if s.spp == 1 && lowest && s.core.gpu_ms > budget * 0.92 && s.core.bounces > 2 {
+        if s.spp == s.spp_fixed.unwrap_or(1) && lowest && s.core.gpu_ms > budget * 0.92 && s.core.bounces > 2 {
             s.core.bounces -= 1;
         } else if s.core.gpu_ms < budget * 0.55 && s.core.bounces < s.max_bounces {
             s.core.bounces += 1;
@@ -1295,6 +1303,7 @@ pub fn parse_args(args: &[String], presets: &Path) -> Result<ViewArgs> {
         fps: num("--fps", 60),
         bounces: num("--bounces", 4),
         scale: parse_scale(flag("--scale").as_deref(), None)?,
+        spp: parse_spp(flag("--spp").as_deref())?,
         launch: crate::live::parse_launch(flag("--launch").as_deref())?,
         hud_log: args.iter().any(|a| a == "--hud-log"),
         sensitivity: flag("--sensitivity").map(|v| v.parse::<f32>()).transpose()?.filter(|v| v.is_finite()).unwrap_or(1.0),
@@ -1343,6 +1352,7 @@ mod tests {
             assert!(!args(&[]).retina);
         }
         assert!(args(&["--retina"]).retina);
+        assert_eq!((args(&[]).spp, args(&["--spp", "2"]).spp), (None, Some(2)));
     }
 
     #[test]

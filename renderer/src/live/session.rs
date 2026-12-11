@@ -33,7 +33,7 @@ pub fn run(presets: &Path, opts: LiveOpts) -> Result<()> {
     let mut next = Instant::now();
     let mut snapshots: Vec<(PathBuf, u32, u32, Option<PathBuf>)> = vec![]; // path, min history, first eligible frame, interpolated path
     let mut syncs: Vec<(String, u32)> = vec![]; // id, frame after which to answer
-    let mut spp = 1u32;
+    let mut spp = opts.spp.unwrap_or(1);
     let mut last = Instant::now();
     let start = Instant::now();
     let mut log = opts.frame_log.as_ref().map(|p| std::fs::File::create(p).map(std::io::BufWriter::new)).transpose()?;
@@ -204,7 +204,7 @@ pub fn run(presets: &Path, opts: LiveOpts) -> Result<()> {
             let frames_shown = if core.has_generated_frame() { 2u32 } else { 1u32 };
             let line = serde_json::json!({
                 "t": start.elapsed().as_secs_f64() * 1e3, "interval": last_frame.elapsed().as_secs_f64() * 1e3, "start": t_frame.duration_since(prev_start).as_secs_f64() * 1e3,
-                "cpu": t_frame.elapsed().as_secs_f64() * 1e3, "script": game.frame_ms, "js": game.js_ms, "commit": game.commit_ms, "skin": core.cpu_skin_ms, "upload": core.cpu_upload_ms, "blas": core.gpu_blas_ms, "wait": core.cpu_wait_ms, "gpu": core.gpu_ms, "trace": core.gpu_trace_ms, "fg_ms": core.gpu_fg_ms, "frames_shown": frames_shown, "tier": core.g.tier.name(), "edit": core.edit_ms, "instanced": core.instanced_ms, "build": core.build_ms, "edit_split": [core.edit_split.tris, core.edit_split.upload, core.edit_split.blas, core.edit_split.added, core.edit_split.deformed, core.edit_split.objects], "rebuild": core.rebuild_ms, "fallback": core.fallback, "fallbacks": core.fallbacks, "room": core.room_stats(), "top": core.top_stats(), "voxel": std::mem::take(&mut game.host.voxels.borrow_mut().ticks), "physics": game.host.physics.borrow_mut().as_mut().map(|p| { let s = p.take_stats(); serde_json::json!({ "ticks": s.ticks, "step": s.step_ms, "sync": s.sync_ms, "bodies": s.bodies, "moved": s.moved, "kicks": s.kicks }) }), "reconstruction": core.reconstruction().name(), "reconstruction_fallback": core.reconstruction_status().fallback.map(Skip::name), "frame_generation": fg.active, "frame_generation_fallback": fg.fallback.map(Skip::name), "scale": core.render_scale, "history": core.history_len, "guard": core.guard_count(),
+                "cpu": t_frame.elapsed().as_secs_f64() * 1e3, "script": game.frame_ms, "js": game.js_ms, "commit": game.commit_ms, "skin": core.cpu_skin_ms, "upload": core.cpu_upload_ms, "blas": core.gpu_blas_ms, "wait": core.cpu_wait_ms, "gpu": core.gpu_ms, "spp": spp, "trace": core.gpu_trace_ms, "fg_ms": core.gpu_fg_ms, "frames_shown": frames_shown, "tier": core.g.tier.name(), "edit": core.edit_ms, "instanced": core.instanced_ms, "build": core.build_ms, "edit_split": [core.edit_split.tris, core.edit_split.upload, core.edit_split.blas, core.edit_split.added, core.edit_split.deformed, core.edit_split.objects], "rebuild": core.rebuild_ms, "fallback": core.fallback, "fallbacks": core.fallbacks, "room": core.room_stats(), "top": core.top_stats(), "voxel": std::mem::take(&mut game.host.voxels.borrow_mut().ticks), "physics": game.host.physics.borrow_mut().as_mut().map(|p| { let s = p.take_stats(); serde_json::json!({ "ticks": s.ticks, "step": s.step_ms, "sync": s.sync_ms, "bodies": s.bodies, "moved": s.moved, "kicks": s.kicks }) }), "reconstruction": core.reconstruction().name(), "reconstruction_fallback": core.reconstruction_status().fallback.map(Skip::name), "frame_generation": fg.active, "frame_generation_fallback": fg.fallback.map(Skip::name), "scale": core.render_scale, "history": core.history_len, "guard": core.guard_count(),
             });
             writeln!(l, "{line}")?;
         }
@@ -213,7 +213,8 @@ pub fn run(presets: &Path, opts: LiveOpts) -> Result<()> {
         prev_start = t_frame;
         last_frame = Instant::now();
         core.govern_resolution(opts.fps);
-        spp = if core.render_scale < 1.0 || lockstep.is_some() { 1 } else { next_spp(spp, core.gpu_ms, opts.fps) };
+        // (In lockstep a frame's samples do not follow the time the last one took: one, or `--spp`'s.)
+        spp = if lockstep.is_some() { opts.spp.unwrap_or(1) } else { frame_spp(opts.spp, spp, 16, core.render_scale, core.gpu_ms, opts.fps) };
         let _ = core.g.device.poll(wgpu::PollType::Poll);
         if lockstep.is_some() {
             budget -= 1;
@@ -335,6 +336,7 @@ pub fn parse_opts(args: &[String]) -> Result<LiveOpts> {
         bounces: num("--bounces", 4)?,
         // (Without `--scale`: full resolution, or dynamic resolution on a display's physical pixels.)
         scale: parse_scale(flag("--scale").as_deref(), if flag("--display-scale").is_some() { None } else { Some(1.0) })?,
+        spp: parse_spp(flag("--spp").as_deref())?,
         bundle: PathBuf::from(args.get(2).filter(|a| !a.starts_with("--")).ok_or_else(|| anyhow!("game bundle required"))?),
         assets: PathBuf::from(flag("--assets").unwrap_or_else(|| ".".into())),
         room: flag("--room").unwrap_or_else(|| "local".into()),
