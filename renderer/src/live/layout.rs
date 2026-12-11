@@ -123,6 +123,7 @@ pub(super) enum Grid {
 pub(super) const PASSES: &[(&str, Grid)] = &[
     ("light_tiles", Grid::LightTiles),
     ("refl", Grid::Traced),
+    ("dstemporal", Grid::Traced),
     ("dtemporal", Grid::Traced),
     ("atrous0", Grid::Traced),
     ("atrous1", Grid::Traced),
@@ -134,6 +135,7 @@ pub(super) const PASSES: &[(&str, Grid)] = &[
     ("sfilt1", Grid::Traced),
     ("sfilt2", Grid::Traced),
     ("lock_carry", Grid::PrevTraced),
+    ("compose_track", Grid::Traced),
     ("compose", Grid::Traced),
     ("gcompose", Grid::Output),
     ("track", Grid::Traced),
@@ -180,7 +182,50 @@ pub(super) const LIGHT_TILES_PASS: &str = "light_tiles";
 
 /// Passes compiled and dispatched only on `gpu::PipelineTier::Native`: allowed up to `merged::NATIVE_STORAGE_BUFFERS`
 /// storage buffers a stage and omitted on `PipelineTier::WebCompat`.
-pub(super) const NATIVE_ONLY_PASSES: &[&str] = &[];
+pub(super) const NATIVE_ONLY_PASSES: &[&str] = &["dstemporal", "compose_track"];
+
+include!("fused_table.rs");
+
+/// Passes fused on the native tier: each runs its parts one after the other in one invocation, in their order, and
+/// stands in for them where it runs. Their entry points are written when the crate is built (build.rs
+/// `fused_source`), from copies of the parts' own bodies: the parts' pipelines are compiled from their entry points
+/// as they are, and the fused pass does what they do. Why it pays: the passes after the trace are bound by memory,
+/// not arithmetic (an M6's `gcompose` cut to one 32-byte read and a 16-byte write still took 0.80 of its 0.87 ms), and
+/// the parts each stream the trace's 80-byte samples; fused, the later parts find the sample in the cache.
+/// A part may read of another part's outputs its own sample's alone, through every function it calls: another
+/// sample's is written by another invocation, before or after this one reads it.
+/// - `dstemporal`: of `dtemporal`'s outputs `stemporal` reads only its own sample's (the drift left in `diffuse_mom`),
+///   `dtemporal` reads nothing `stemporal` writes, and the previous frame's halves they read are not written this
+///   frame. `stemporal` runs before the à-trous passes instead of after them, which share no buffer with it. `refl`
+///   is not a part: where `stemporal` holds an animated surface's history to the frame (`spec_sample`), it reads
+///   the eight samples around its own in `refl_res`, which `refl` must have written for the whole grid by then.
+///   Fused with `refl` it read some of them a frame old, as the invocations fell (2026-12: a polished floor of
+///   changing power, 12 runs, 6 pictures).
+/// - `compose_track`: `track` reads of `compose`'s outputs only its own sample's (`fb`, `sample_vel`); it runs before
+///   `gcompose` instead of after it, which shares no buffer `track` writes. It runs where every part would (a part a
+/// reconstruction or the decoupled output skips runs alone, as do all parts on `WebCompat` and under
+/// `THREERT_FUSE=0`). A fused pass sits in `PASSES` at its first part's place; its parts write the same as apart.
+pub(super) const FUSED: &[(&str, &[&str])] = FUSED_PASSES;
+
+/// The parts of fused pass `name` (None: not a fused pass).
+pub(super) fn fused_parts(name: &str) -> Option<&'static [&'static str]> {
+    FUSED.iter().find(|f| f.0 == name).map(|f| f.1)
+}
+
+/// The fused pass that pass `name` is a part of.
+pub(super) fn fused_into(name: &str) -> Option<&'static str> {
+    FUSED.iter().find(|f| f.1.contains(&name)).map(|f| f.0)
+}
+
+/// Whether pass `name` is dispatched, given whether each pass would run unfused (`base`) and whether this frame fuses
+/// (`fuse`: the native tier, `THREERT_FUSE` not 0).
+pub(super) fn runs_fused(name: &str, fuse: bool, base: impl Fn(&str) -> bool) -> bool {
+    let whole = |f: &str| fuse && fused_parts(f).is_some_and(|parts| parts.iter().all(|p| base(p)));
+    match fused_parts(name) {
+        Some(_) => whole(name),
+        None => base(name) && !fused_into(name).is_some_and(whole),
+    }
+}
 
 pub(super) fn is_native_pass(name: &str) -> bool {
     NATIVE_ONLY_PASSES.contains(&name)
@@ -298,6 +343,32 @@ mod tests {
             .map(|p| format!("{} {} > {}", p.0, p.1, p.2))
             .collect();
         assert!(over.is_empty(), "passes over their tier's storage-buffer limit: {over:?}");
+    }
+
+    /// A fused pass is native-only, stands where its first part does with its parts after it in order, and runs
+    /// exactly when its parts would not: every pass of a frame runs once, fused or apart.
+    #[test]
+    fn fused_passes_stand_in_for_their_parts() {
+        let at = |n: &str| super::PASSES.iter().position(|p| p.0 == n).unwrap_or_else(|| panic!("{n} not in PASSES"));
+        for (f, parts) in super::FUSED {
+            assert!(super::is_native_pass(f), "{f} binds more than a browser allows: native-only");
+            assert!(parts.len() >= 2 && at(f) + 1 == at(parts[0]), "{f} stands just before its first part");
+            assert!(parts.windows(2).all(|w| at(w[0]) < at(w[1])), "{f}'s parts are in PASSES order");
+            assert!(parts.iter().all(|p| super::PASSES[at(p)].1 == super::PASSES[at(f)].1), "{f} runs over its parts' grid");
+        }
+        for skipped in [None, Some("refl"), Some("track"), Some("compose")] {
+            let base = |n: &str| Some(n) != skipped;
+            for fuse in [false, true] {
+                for (f, parts) in super::FUSED {
+                    let fused = super::runs_fused(f, fuse, base);
+                    for p in *parts {
+                        // Each part runs once (in the fused pass or alone) where it would, and not otherwise.
+                        assert_eq!(fused as u32 + super::runs_fused(p, fuse, base) as u32, base(p) as u32, "{p} (fuse {fuse}, skipped {skipped:?})");
+                    }
+                    assert_eq!(fused, fuse && skipped.is_none_or(|s| !parts.contains(&s)));
+                }
+            }
+        }
     }
 
     #[test]

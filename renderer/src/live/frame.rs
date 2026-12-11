@@ -986,6 +986,11 @@ impl LiveCore {
                 }
             }
         };
+        // Which passes this frame dispatches: each as it would run alone, then the native tier's fused passes in place of
+        // their parts (layout::FUSED).
+        let base = |name: &str| !reconstruction.skips(name) && (self.view_mode != 0 || !layout::VIEW_MODE_PASSES.contains(&name)) && (tiles_on || name != layout::LIGHT_TILES_PASS) && decoupled_runs(decoupled, name);
+        let fuse = self.fuse_passes && self.g.is_native_tier();
+        let runs = |name: &str| layout::runs_fused(name, fuse, base);
         if let Some(p) = &self.profile {
             // One compute pass per stage, each timed.
             for (k, (name, grid, pipe)) in self.passes.pipes.iter().enumerate() {
@@ -1002,7 +1007,7 @@ impl LiveCore {
                 }
                 let q = (k as u32 + 1) * 2;
                 let mut pass = e.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(name), timestamp_writes: Some(wgpu::ComputePassTimestampWrites { query_set: &p.queries, beginning_of_pass_write_index: Some(q), end_of_pass_write_index: (!(use_provider && *name == "upscale")).then_some(q + 1) }) });
-                if !reconstruction.skips(name) && (self.view_mode != 0 || !layout::VIEW_MODE_PASSES.contains(name)) && (tiles_on || *name != layout::LIGHT_TILES_PASS) && decoupled_runs(decoupled, name) {
+                if runs(name) {
                     pass.set_pipeline(pipe);
                     pass.set_bind_group(0, &self.targets.bgs[k], &[]);
                     let (gw, gh) = grid.size((w, h), (iw, ih), self.prev_isz);
@@ -1055,7 +1060,7 @@ impl LiveCore {
                     }
                 }
                 // (The decoupled picture's own stage has run by `upscale`'s turn: what follows the upscaler follows it.)
-                if decoupled_runs(decoupled, name) {
+                if runs(name) {
                     pass.set_pipeline(pipe);
                     pass.set_bind_group(0, &self.targets.bgs[k], &[]);
                     let (gw, gh) = grid.size((w, h), (iw, ih), self.prev_isz);
