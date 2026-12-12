@@ -6,7 +6,7 @@ import test from "node:test";
 import * as THREE from "three/webgpu";
 import {
   Fn, If, Loop, attribute, cameraPosition, color, cubeTexture, dot, float, fwidth, matcapUV, mix, modelWorldMatrix, mx_noise_float, normalLocal, normalMap,
-  normalWorld, oneMinus, positionLocal, positionViewDirection, positionWorld, pow, reflectVector, screenUV, sin, step, texture, time, uniform, uv, vec2, vec3,
+  normalWorld, oneMinus, output, positionLocal, positionViewDirection, positionWorld, pow, reflectVector, screenUV, sin, step, texture, time, uniform, uv, vec2, vec3,
   vec4, vertexColor, wgslFn,
 } from "three/tsl";
 import { ThreeRTRenderer, type MaterialDesc, type NodeMaterialFrame, type PathEngine } from "../src/index.ts";
@@ -132,9 +132,9 @@ test("a slot that needs what a hit does not have is left to the standard materia
     assert.equal(r.textures.length, 0, `${label}: what the dropped slot took is given back`);
     assert.ok(r.params(frame).every((v) => v === 0), `${label}: no parameter is kept for it`);
   }
-  const moved = compileNodeMaterial(standard((m) => { m.positionNode = positionLocal.add(normalLocal.mul(0.1)); m.outputNode = vec4(1, 0, 1, 1); m.roughnessNode = float(0.5); }));
+  const moved = compileNodeMaterial(standard((m) => { m.positionNode = positionLocal.add(normalLocal.mul(0.1)); m.envNode = vec3(1, 1, 1); m.roughnessNode = float(0.5); }));
   assert.deepEqual(moved.used, ["roughnessNode"]);
-  assert.deepEqual(moved.dropped.map((d) => d.slot).sort(), ["outputNode", "positionNode"]);
+  assert.deepEqual(moved.dropped.map((d) => d.slot).sort(), ["envNode", "positionNode"]);
 
   // A slot of a material type the compiler has nothing for is named too, not passed over.
   const coated = new THREE.MeshPhysicalNodeMaterial();
@@ -145,6 +145,47 @@ test("a slot that needs what a hit does not have is left to the standard materia
   sprite.scaleNode = float(2);
   assert.deepEqual(compileNodeMaterial(coated).dropped, [{ slot: "clearcoatNode", needs: ["a slot the compiler does not know"] }]);
   assert.deepEqual(compileNodeMaterial(sprite).dropped, [{ slot: "scaleNode", needs: ["a slot the compiler does not know"] }]);
+});
+
+test("a material that says the colour it shows is the unlit material with that colour", () => {
+  const shownAs = /o\.emissive = \((.*)\)\.rgb \* base\.emissive; o\.base = vec3<f32>\(0\.0\); o\.metallic = 0\.0; o\.specular = 0\.0;/;
+  // An unlit type: its colour is what it shows, no light falls on it.
+  const basic = new THREE.MeshBasicNodeMaterial();
+  basic.colorNode = vec4(mix(vec3(1, 0, 0), vec3(0, 0, 1), step(0.5, uv().x)), 1);
+  basic.opacityNode = step(0.25, uv().y);
+  const b = compileNodeMaterial(basic);
+  assert.equal(b.shown, true);
+  assert.deepEqual(b.used, ["colorNode", "opacityNode"]);
+  assert.match(flat(b.code), shownAs);
+  assert.doesNotMatch(flat(b.code), /o\.base = \(/, "nothing is given for light to fall on");
+  assert.match(flat(b.code), /o\.opacity = o\.opacity \* \(step\( 0\.25, vec2<f32>\(hit\.uv\.x, 1\.0 - hit\.uv\.y\)\.y \)\)/);
+
+  // A final colour on a lit material: the colour shown is its; what would have been lit is not compiled (three.js
+  // lights it and throws the result away), what cuts the surface out still is.
+  const final = compileNodeMaterial(standard((m) => { m.outputNode = vec4(sin(positionWorld.x), 0, 1, 1); m.roughnessNode = float(0.2); m.opacityNode = step(0.5, uv().x); }));
+  assert.equal(final.shown, true);
+  assert.deepEqual(final.used, ["outputNode", "opacityNode"]);
+  assert.deepEqual(final.dropped, []);
+  assert.match(flat(final.code), shownAs);
+  assert.doesNotMatch(final.code, /o\.roughness/);
+
+  // fragmentNode is the whole material.
+  const whole = new THREE.NodeMaterial();
+  whole.fragmentNode = vec4(0, 1, 0, 0.5);
+  whole.colorNode = vec4(1, 0, 0, 1);
+  const w = compileNodeMaterial(whole);
+  assert.equal(w.shown, true);
+  assert.deepEqual(w.used, ["fragmentNode"]);
+  assert.match(flat(w.code), /o\.opacity = \(vec4<f32>\( 0\.0, 1\.0, 0\.0, 0\.5 \)\)\.a;/);
+
+  // A final colour made from the lit colour is the path tracer's to make: it is dropped, the lit slots are compiled.
+  const tinted = compileNodeMaterial(standard((m) => { m.outputNode = output.mul(vec4(1, 0.5, 0.5, 1)); m.roughnessNode = float(0.2); }));
+  assert.equal(tinted.shown, false);
+  assert.deepEqual(tinted.used, ["roughnessNode"]);
+  assert.deepEqual(tinted.dropped, [{ slot: "outputNode", needs: ["the lit colour (output)"] }]);
+
+  // The lit materials are as they were.
+  assert.equal(compileNodeMaterial(standard((m) => { m.colorNode = vec4(1, 0, 0, 1); })).shown, false);
 });
 
 test("materials with the same nodes share one function; hasNodeSlots tells a node material with a surface slot", () => {
@@ -223,6 +264,17 @@ test("the renderer compiles a node material once, sends its function and emissio
   plain.render(scene, camera);
   assert.equal(calls.filter((c) => c.op === "shader").length, 0);
   assert.equal(plain.getNodeMaterialReport(material), null);
+
+  // A material whose function writes the colour it shows is sent as the engine's unlit one, its own colour as 1.
+  calls.length = 0;
+  const flatRed = new THREE.MeshBasicNodeMaterial({ color: 0x336699 });
+  flatRed.colorNode = vec4(1, 0, 0, 1);
+  const shownScene = new THREE.Scene();
+  shownScene.add(new THREE.Mesh(new THREE.BoxGeometry(), flatRed));
+  new ThreeRTRenderer({ engine, nodeMaterials: compileNodeMaterial }).render(shownScene, camera);
+  const flatSent = calls.filter((c) => c.op === "material").map((c) => c.args[1] as MaterialDesc).find((d) => d.shader)!;
+  assert.equal(flatSent.unlit, true);
+  assert.deepEqual(flatSent.color, [1, 1, 1]);
 
   // The renderer of the ./tsl entry has the compiler without being given it, and can be told to go without.
   calls.length = 0;

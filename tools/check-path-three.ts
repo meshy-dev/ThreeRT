@@ -13,8 +13,9 @@
 //      via unmodified `HDRLoader`, and verifies mirror-sphere reflection & sky illumination on GPU.
 //   4. Node materials (TSL): panels lit by nothing but their own emission, each a node material compiled into a
 //      material function (`@threert/three/tsl`): a constant, a function written in WGSL (`wgslFn`), a texture (which
-//      way is up), a uniform changed while running, a slot that cannot be compiled (the standard material shows), and
-//      which way `uv().y` runs, read by a node and in a lookup scaled along it.
+//      way is up), a uniform changed while running, a slot that cannot be compiled (the standard material shows),
+//      which way `uv().y` runs, read by a node and in a lookup scaled along it, and three materials that say the
+//      colour they show with no light on them (an unlit type's colorNode, an outputNode, a fragmentNode).
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -436,6 +437,21 @@ kept.name = "screen_space";
 panel(0, 1, (m) => { m.emissiveNode = vec3(0, step(0.5, uv().y), step(uv().y, 0.5)); });
 // A lookup scaled along v: the lower half of the texture, its first row, over the whole panel.
 panel(1, 1, (m) => { m.emissiveNode = texture(rows, uv().mul(vec2(1, 0.5))).rgb; });
+// Materials that say the colour they show: seen with no light in the scene, and not by their emission slot.
+const shown = (column, material) => {
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.9, 0.9), material);
+  mesh.position.set((column - 2) * 1.1, -0.55, 0);
+  scene.add(mesh);
+};
+const basic = new THREE.MeshBasicNodeMaterial();
+basic.colorNode = vec4(0, 1, 1, 1);
+shown(2, basic);
+const whole = new THREE.NodeMaterial();
+whole.fragmentNode = vec4(1, 0, 1, 1);
+shown(3, whole);
+const final = new THREE.MeshStandardNodeMaterial();
+final.outputNode = vec4(1, 1, 0, 1);
+shown(4, final);
 
 let frame = 0;
 renderer.setAnimationLoop(() => {
@@ -488,5 +504,8 @@ expectColour("uv().y read by a node, above the middle (green)", at(0, 1, 0, 0.22
 expectColour("uv().y read by a node, below the middle (blue)", at(0, 1, 0, -0.22), [2]);
 expectColour("a lookup scaled along v, at the top (the first row: red)", at(1, 1, 0, 0.3), [0]);
 expectColour("a lookup scaled along v, at the bottom (the first row: red)", at(1, 1, 0, -0.3), [0]);
-console.log(`[check:path] 4/4 node materials (TSL) as material functions OK: ${tslShot} (constant, wgslFn, texture rows, live uniform, dropped slot, the direction of v)`);
+expectColour("an unlit type's colorNode, with no light on it (cyan)", at(2, 1), [1, 2]);
+expectColour("a fragmentNode (magenta)", at(3, 1), [0, 2]);
+expectColour("an outputNode on a lit type (yellow)", at(4, 1), [0, 1]);
+console.log(`[check:path] 4/4 node materials (TSL) as material functions OK: ${tslShot} (constant, wgslFn, texture rows, live uniform, dropped slot, the direction of v, shown colours)`);
 
