@@ -29,7 +29,9 @@ test("a slot is the body of a material function: inputs at the hit, uniforms as 
   assert.deepEqual(r.dropped, []);
   const code = flat(r.code);
   assert.match(code, /^ let hit = i;/);
-  assert.match(code, /msample_color\(m, hit, 0u, \( hit\.uv \+ vec2<f32>\( \( hit\.time \* m\.mp\[0\]\.x \), 0\.0 \) \), exp2\(hit\.uvd\)\)/);
+  // three.js's uv has v up, the engine's v down: the uv a node reads is three.js's, a lookup is given the engine's.
+  assert.match(code, new RegExp(`msample_color\\(m, hit, 0u, ${r.name}_engine_uv\\(\\( vec2<f32>\\(hit\\.uv\\.x, 1\\.0 - hit\\.uv\\.y\\) \\+ vec2<f32>\\( \\( hit\\.time \\* m\\.mp\\[0\\]\\.x \\), 0\\.0 \\) \\)\\), exp2\\(hit\\.uvd\\)\\)`));
+  assert.match(r.helpers, new RegExp(`fn ${r.name}_engine_uv \\( uv : vec2<f32> \\) -> vec2<f32> \\{ return vec2<f32>\\( uv\\.x, 1\\.0 - uv\\.y \\); \\}`));
   assert.match(code, /o\.roughness = 0\.3;/);
   assert.match(code, /o\.emissive = \(.*sin\( \( hit\.time \* 4\.0 \) \).*\) \* base\.emissive;/);
   assert.match(code, /o\.animated = true;/, "a material that reads the clock says its shading moves");

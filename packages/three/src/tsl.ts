@@ -47,8 +47,13 @@ const SLOTS: [slot: string, type: string, write: (value: string) => string][] = 
 ];
 /** Slots a material function has nothing for. */
 const NO_SLOT = ["positionNode", "outputNode", "fragmentNode", "vertexNode", "lightsNode", "envNode", "aoNode", "backdropNode", "maskNode", "geometryNode", "depthNode"];
-/** The vertex attributes a hit carries (`hit` is the function's `i`). */
-const ATTRIBUTES: Record<string, [code: string, type: string]> = { uv: ["hit.uv", "vec2"], normal: ["hit.n", "vec3"] };
+/**
+ * The vertex attributes a hit carries (`hit` is the function's `i`). The engine keeps a mesh's uv with v down (it
+ * turns three.js's over when it takes the mesh in, and a texture with it): three.js's own is 1 - v of it.
+ */
+const ATTRIBUTES: Record<string, [code: string, type: string]> = { uv: ["vec2<f32>(hit.uv.x, 1.0 - hit.uv.y)", "vec2"], normal: ["hit.n", "vec3"] };
+/** three.js's texture coordinate -> the engine's, for a lookup (a helper of the function that samples a texture). */
+const TO_ENGINE_UV = "fn engine_uv ( uv : vec2<f32> ) -> vec2<f32> { return vec2<f32>( uv.x, 1.0 - uv.y ); }\n";
 
 /** three.js's standard surface inputs -> what the path tracer knows at a hit. */
 function hitInputs(builder: any): [Node, () => Node][] {
@@ -85,7 +90,7 @@ function hitInputs(builder: any): [Node, () => Node][] {
 interface Param { uniform: any; slot: number; at: number; width: number; columns?: number }
 
 class HitBuilder extends Builder {
-  hit: { params: Param[]; slots: number[]; textures: THREE.Texture[]; missing: string[]; approximations: string[] } = { params: [], slots: [], textures: [], missing: [], approximations: [] };
+  hit: { params: Param[]; slots: number[]; textures: THREE.Texture[]; missing: string[]; approximations: string[]; samples: boolean } = { params: [], slots: [], textures: [], missing: [], approximations: [], samples: false };
 
   /** What the slot being compiled needs and a hit does not have: the slot is dropped. */
   missing(text: string): void { if (!this.hit.missing.includes(text)) this.hit.missing.push(text); }
@@ -124,7 +129,8 @@ class HitBuilder extends Builder {
     if (k < 0) k = this.hit.textures.push(texture) - 1;
     if (k >= 8) { this.hit.textures.length = 8; this.missing("more than 8 textures"); return "vec4<f32>(0.0)"; }
     const f = texture.colorSpace === THREE.SRGBColorSpace ? "msample_color" : "msample";
-    return `${f}(m, hit, ${k}u, ${uv}, exp2(hit.uvd${lod === "" ? "" : ` + (${lod})`}))`;
+    this.hit.samples = true;
+    return `${f}(m, hit, ${k}u, engine_uv(${uv}), exp2(hit.uvd${lod === "" ? "" : ` + (${lod})`}))`;
   }
   needsToWorkingColorSpace(): boolean { return false; }
   generateTexture(texture: any, _property: string, uv: string): string { return this.sample(texture, uv); }
@@ -234,7 +240,7 @@ export function compileNodeMaterial(material: THREE.Material): CompiledNodeMater
   }
 
   // (`hit`, not `i`: three.js names a loop's counter `i`.)
-  let helpers: string = used.length > 0 ? builder.getCodes("fragment") : "";
+  let helpers: string = used.length > 0 ? (builder.hit.samples ? TO_ENGINE_UV : "") + builder.getCodes("fragment") : "";
   let body = lines.join("\n");
   const animated = /\bhit\.time\b/.test(body + helpers);
   // The helpers of every material share one module in the kernel: their names are made this function's own.
