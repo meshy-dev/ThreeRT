@@ -78,16 +78,15 @@ renderer.setAnimationLoop(() => {
 ## Node Materials (TSL) and WGSL
 
 A three.js node material's surface slots are compiled into a material function, which the path tracer runs at every
-ray hit. Pass the compiler to the renderer; it is a separate entry so that only an application with node materials
-loads three.js's WebGPU build:
+ray hit. An application with node materials takes its renderer from `@threert/three/tsl`, the way three.js has its
+node materials and their renderer in `three/webgpu`:
 
 ```ts
 import * as THREE from "three/webgpu";
 import { texture, uv, time, vec2, uniform, wgslFn, positionWorld, float, mix } from "three/tsl";
-import { ThreeRTRenderer } from "@threert/three";
-import { compileNodeMaterial } from "@threert/three/tsl";
+import { ThreeRTRenderer } from "@threert/three/tsl";   // in place of THREE.WebGPURenderer
 
-const renderer = new ThreeRTRenderer({ nodeMaterials: compileNodeMaterial });
+const renderer = new ThreeRTRenderer();
 
 const speed = uniform(0.1);
 const sign = new THREE.MeshStandardNodeMaterial();
@@ -99,6 +98,10 @@ wall.roughnessNode = mix(float(0.8), float(0.15), stripes({ p: positionWorld, k:
 
 speed.value = 0.25;   // a uniform's change is sent as a parameter: nothing is compiled again
 ```
+
+It is the same renderer as `@threert/three`'s, with the compiler; that one goes without, so an application of
+standard materials does not load three.js's node system (433 KiB of 785, minified, in a one-box scene). The compiler
+can also be given by hand: `new ThreeRTRenderer({ nodeMaterials: compileNodeMaterial })`.
 
 The same materials draw in three.js's own `WebGPURenderer`, so one scene can be previewed by a rasterizer and path
 traced here. Custom shading is TSL and WGSL only: GLSL (`ShaderMaterial`, `RawShaderMaterial`, `onBeforeCompile`) is

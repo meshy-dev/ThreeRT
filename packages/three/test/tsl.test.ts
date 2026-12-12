@@ -10,7 +10,7 @@ import {
   vec4, vertexColor, wgslFn,
 } from "three/tsl";
 import { ThreeRTRenderer, type MaterialDesc, type NodeMaterialFrame, type PathEngine } from "../src/index.ts";
-import { compileNodeMaterial, hasNodeSlots } from "../src/tsl.ts";
+import { ThreeRTRenderer as NodeRenderer, compileNodeMaterial, hasNodeSlots } from "../src/tsl.ts";
 
 const frame: NodeMaterialFrame = { camera: new THREE.PerspectiveCamera(), scene: null, renderer: null, material: null, time: 0 };
 const standard = (set: (m: THREE.MeshStandardNodeMaterial) => void) => { const m = new THREE.MeshStandardNodeMaterial(); set(m); return m; };
@@ -211,4 +211,15 @@ test("the renderer compiles a node material once, sends its function and emissio
   plain.render(scene, camera);
   assert.equal(calls.filter((c) => c.op === "shader").length, 0);
   assert.equal(plain.getNodeMaterialReport(material), null);
+
+  // The renderer of the ./tsl entry has the compiler without being given it, and can be told to go without.
+  calls.length = 0;
+  const nodes = new NodeRenderer({ engine });
+  assert.equal(nodes.nodeMaterials, compileNodeMaterial);
+  assert.ok(nodes instanceof ThreeRTRenderer);
+  console.warn = () => {};
+  try { nodes.render(scene, camera); } finally { console.warn = warn; }
+  assert.equal(calls.filter((c) => c.op === "shader").length, 1);
+  assert.deepEqual(nodes.getNodeMaterialReport(material)!.used, ["roughnessNode", "emissiveNode"]);
+  assert.equal(new NodeRenderer({ engine, nodeMaterials: null }).nodeMaterials, null);
 });

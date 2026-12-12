@@ -313,7 +313,7 @@ export interface ThreeRTRendererParameters {
    * What compiles a three.js node material (TSL) into a material function: `compileNodeMaterial` of
    * `@threert/three/tsl`. Without it a node material is drawn as the standard material it extends.
    */
-  nodeMaterials?: NodeMaterialCompiler;
+  nodeMaterials?: NodeMaterialCompiler | null;
 }
 
 /** What a frame's uniforms may ask of (three.js's own update callbacks take the same names). */

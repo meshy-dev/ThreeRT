@@ -392,10 +392,9 @@ await bundleScript(
   `
 import * as THREE from "three/webgpu";
 import { texture, uv, vec3, vec4, float, uniform, wgslFn, screenUV } from "three/tsl";
-import { ThreeRTRenderer } from "@threert/three";
-import { compileNodeMaterial } from "@threert/three/tsl";
+import { ThreeRTRenderer } from "@threert/three/tsl";
 
-const renderer = new ThreeRTRenderer({ antialias: true, nodeMaterials: compileNodeMaterial });
+const renderer = new ThreeRTRenderer({ antialias: true });
 renderer.setPixelRatio(1);
 renderer.setSize(window.innerWidth, window.innerHeight);
 
