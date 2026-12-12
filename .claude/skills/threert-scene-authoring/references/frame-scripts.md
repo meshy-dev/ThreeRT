@@ -54,3 +54,32 @@ renderer/target/release/threert-render live out/bundles/x.js --scale 0.6       #
 #   stderr reports the frame-script cost (script + commit) every 2 s; keep it under ~1 ms
 renderer/target/release/threert-render edit-check out/bundles/x.js --events '[{"type":"rain"}]'   # in place == rebuilt
 ```
+
+## Characters: a mixer in the frame script
+
+A character is a `GLTFModel` and a three.js `AnimationMixer` on it (docs/RUNTIME.md "Animation"). The state says what
+it does ("walking", "sitting"); the frame script keeps the mixer in a module variable, cross-fades to the clip of the
+state when the state changed, and steps the mixer by `f.dt` (`games/animation/animation.game.ts`).
+
+```ts
+let mixer: AnimationMixer | null = null, playing = "";
+function frame(f: FrameContext<State>) {
+  const model = f.object("guard") as GLTFModel;
+  if (!mixer || f.snap) { mixer = new AnimationMixer(model); playing = ""; }
+  const clip = f.state.guard === "walking" ? "Walk_Loop" : "Idle_Loop";
+  if (clip !== playing) {
+    const to = mixer.clipAction(clip)!.reset().play();
+    if (playing) mixer.clipAction(playing)!.crossFadeTo(to, f.snap ? 0 : 0.3, true);
+    playing = clip;
+  }
+  mixer.update(f.dt);
+}
+```
+
+- Clips of the file as they are (`model.animations`, or by name) are sampled by the engine: a crowd of mixers is cheap.
+  A clip made in the script (tracks on the model's nodes, `AnimationUtils.subclip`, `makeClipAdditive`) is sampled in
+  the script for that model: for a hero, not for a crowd.
+- A prop in a hand: `model.getObjectByName("hand_r")!.add(prop)` (the prop `movable`). A look-at: turn the bone's
+  object after `mixer.update`, every frame; it is the clip's again at the next update.
+- A face: the mesh node's `morphTargetInfluences[morphTargetDictionary.smile]`.
+- A pose without a mixer is still `model.animation = { clip, time }`; the two add up (the mixer over it).

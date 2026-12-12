@@ -1,5 +1,5 @@
 // The skinning pass: the vertices of meshes that deform, from their model's vertices (skin.rs `SkinCorner`, as the
-// file has them) and their poses' palettes, into the scene's positions and vertex attributes. One invocation a vertex;
+// file has them), their morph targets and their poses' palettes, into the scene's positions and vertex attributes. One invocation a vertex;
 // a workgroup is 64 vertices of one mesh (`blocks`: the frame's work, the meshes with a new pose alone). What it
 // writes is what the CPU skin writes (skin.rs `skin_corner`).
 
@@ -22,7 +22,8 @@ struct Corner {
     p: vec4<f32>,
     // Normal; w: the other two.
     n: vec4<f32>,
-    // Tangent; w: CORNER_NORMAL | CORNER_TANGENT, which of the two the file has.
+    // Tangent; w: CORNER_NORMAL | CORNER_TANGENT, which of the two the file has, and above them (CORNER_MORPH) the
+    // vertex of `morph_verts` it is, from 1 (0: it has no morph targets).
     t: vec4<f32>,
     // The four weights.
     w: vec4<f32>,
@@ -30,6 +31,7 @@ struct Corner {
 
 const CORNER_NORMAL: u32 = 1u;
 const CORNER_TANGENT: u32 = 2u;
+const CORNER_MORPH: u32 = 2u;
 // Workgroups a row of the dispatch (a dimension holds 65,535).
 const ROW: u32 = 32768u;
 
@@ -38,10 +40,14 @@ const ROW: u32 = 32768u;
 @group(0) @binding(1) var<storage, read> blocks: array<vec2<u32>>;
 @group(0) @binding(2) var<storage, read> jobs: array<Job>;
 @group(0) @binding(3) var<storage, read> corners: array<Corner>;
-// Three rows a matrix.
+// Three rows a matrix; after a job's matrices, its pose's morph target weights.
 @group(0) @binding(4) var<storage, read> palette: array<vec4<f32>>;
 // The scene's vertices (pathtrace.wgsl `vertices`), three rows each: (position, u), (normal, v), (tangent, hand).
 @group(0) @binding(5) var<storage, read_write> vertices: array<vec4<f32>>;
+// A vertex with morph targets (skin.rs `MorphTable`): its first delta, how many targets, and where their weights are
+// among the floats of its job's palette. Its deltas, two a target: what the target adds to the position, to the normal.
+@group(0) @binding(6) var<storage, read> morph_verts: array<vec4<u32>>;
+@group(0) @binding(7) var<storage, read> morph_deltas: array<vec4<f32>>;
 
 struct Placed {
     p: vec3<f32>,
@@ -61,8 +67,23 @@ fn finite(v: f32) -> bool {
     return (bitcast<u32>(v) & 0x7f800000u) != 0x7f800000u;
 }
 
-// A corner by its four matrices, blended by its weights; its normal by the blend's inverse transpose.
+// A corner by its four matrices, blended by its weights; its normal by the blend's inverse transpose. Its morph targets
+// first: each adds its delta by its weight.
 fn place(c: Corner, base: u32) -> Placed {
+    var cp = c.p.xyz;
+    var cn = c.n.xyz;
+    let vertex = bitcast<u32>(c.t.w) >> CORNER_MORPH;
+    if vertex != 0u {
+        let m = morph_verts[vertex - 1u];
+        for (var k = 0u; k < m.y; k++) {
+            let at = base * 12u + m.z + k;
+            let w = palette[at / 4u][at % 4u];
+            if w != 0.0 {
+                cp += morph_deltas[m.x + k * 2u].xyz * w;
+                cn += morph_deltas[m.x + k * 2u + 1u].xyz * w;
+            }
+        }
+    }
     let a = bitcast<u32>(c.p.w);
     let b = bitcast<u32>(c.n.w);
     let j0 = (base + (a & 0xffffu)) * 3u;
@@ -72,9 +93,9 @@ fn place(c: Corner, base: u32) -> Placed {
     let r0 = palette[j0] * c.w.x + palette[j1] * c.w.y + palette[j2] * c.w.z + palette[j3] * c.w.w;
     let r1 = palette[j0 + 1u] * c.w.x + palette[j1 + 1u] * c.w.y + palette[j2 + 1u] * c.w.z + palette[j3 + 1u] * c.w.w;
     let r2 = palette[j0 + 2u] * c.w.x + palette[j1 + 2u] * c.w.y + palette[j2 + 2u] * c.w.z + palette[j3 + 2u] * c.w.w;
-    let p = vec4<f32>(c.p.xyz, 1.0);
+    let p = vec4<f32>(cp, 1.0);
     let c12 = cross(r1.xyz, r2.xyz);
-    var n = vec3<f32>(dot(c12, c.n.xyz), dot(cross(r2.xyz, r0.xyz), c.n.xyz), dot(cross(r0.xyz, r1.xyz), c.n.xyz));
+    var n = vec3<f32>(dot(c12, cn), dot(cross(r2.xyz, r0.xyz), cn), dot(cross(r0.xyz, r1.xyz), cn));
     if dot(r0.xyz, c12) < 0.0 {
         n = -n;
     }

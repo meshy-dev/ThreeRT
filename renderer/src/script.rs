@@ -472,6 +472,11 @@ pub(crate) fn engine_post_allowed(posts: &Rc<RefCell<Vec<String>>>, text: String
 }
 
 /// Worker-thread GLB parse + triangle preparation (`__engine.preloadModel`).
+/// The asset root (`set_asset_root`; the working directory before a host named one).
+pub(crate) fn asset_root() -> std::path::PathBuf {
+    ASSET_ROOT.read().unwrap().clone().unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
 pub(crate) fn preload_model(uri: &str, sets_json: Option<&str>) -> bool {
     let p = std::path::Path::new(uri);
     if !p.is_relative() || p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {

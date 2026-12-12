@@ -322,6 +322,119 @@ crate.position.set(0, 5, 0);                     // a write moves the body there
   - Ids in a call (`body`, `collider`, `skip`, ...) are whole numbers however they are written: scene code hands
     back an id it read from an answer as a double.
 
+## Animation
+
+Scene code animates with three.js's animation system, under three.js's names and with its semantics
+(`AnimationMixer`, `AnimationAction`, `AnimationClip`, the keyframe tracks and interpolants, `PropertyBinding`,
+`AnimationObjectGroup`, `AnimationUtils`, `Clock`, `Timer`; `Bone`, `Skeleton`, `SkinnedMesh`, morph targets):
+packages/scene/src/animation.ts is three.js r187's module ported line for line, and packages/scene/src/skinning.ts
+its skinned mesh. A mixer works on any object of the scene (a mesh's position, a material's opacity, a light's
+intensity, a camera) as it does in three.js. On a glTF model it works on the file's clips, and the engine does the
+sampling:
+
+```ts
+import { AnimationMixer, GLTFModel, LoopOnce } from "@threert/scene";
+
+const model = new GLTFModel("characters/mannequin.glb");
+const mixer = new AnimationMixer(model);
+const idle = mixer.clipAction("Idle_Loop")!, walk = mixer.clipAction("Walk_Loop")!;   // or model.animations[k]
+idle.play();
+// ... later, in a handler:
+walk.reset().play();
+idle.crossFadeTo(walk, 0.3, true);
+// ... every frame:
+mixer.update(f.dt);
+
+const hand = model.getObjectByName("hand_r")!;      // a Bone: the file's node, where the pose puts it
+hand.add(sword);                                    // it is held
+model.getObjectByName("Head")!.rotation.y = look;   // turned by the game, over the clips
+const face = model.getObjectByName("Face") as Object3D & { morphTargetInfluences: number[]; morphTargetDictionary: Record<string, number> };
+face.morphTargetInfluences[face.morphTargetDictionary.smile] = 0.7;
+```
+
+**A model's pose** is three things that add up, in this order (packages/scene/src/model.ts):
+
+1. `model.animation`: a pose stated outright (`AnimationPose`: a clip at a time, `layers` of clips each with a time
+   and a weight, `nodes` by name or `#index` as 4, 7 or 10 numbers, `morphs` by node).
+2. Its mixers' actions on `model.animations`, the file's clips (`ModelClip`: a name and a `duration`). The mixer works
+   out each action's time and weight as three.js does (fades, warps, loop modes, time scales, events); the model hands
+   them to the engine as the pose's layers, and the engine samples the clips and blends them. A clip's keys never
+   cross to the script, so a crowd of mixers costs the script a few numbers a model.
+3. Its nodes as objects. `getObjectByName` with the name of a node of the file makes all of them objects under the
+   model, as the file has them (`materializeNodes()` does so without a name): a `Bone` for a skin's joint, an
+   `Object3D` otherwise, a mesh node with `morphTargetInfluences` and `morphTargetDictionary`. After every
+   `mixer.update` (and before a sync, for `animation`) they are where the engine's pose puts them
+   (`__engine.modelPose`), so scene code reads a bone as three.js code does. What scene code then changes of one is
+   sent with the pose (its `nodes` and `morphs`): a node no clip animates keeps it, a node a clip animates is the
+   clip's again at the next update, as in three.js. Things parented to a node move with it. A model whose nodes
+   were never asked for has no objects for them, and costs nothing for them.
+
+**Who samples.** A clip that is the file's own as it is, blended plainly, is the engine's to sample (`hosted`). A
+clip scene code made (keyframe tracks naming the model's nodes), a part of one (`AnimationUtils.subclip`), an additive
+one (`makeClipAdditive`), or one whose `tracks` scene code took cannot be: a mixer plays such a clip on a model's nodes
+itself, in the script, by three.js's own code, and from then on every clip of that model (one blend has one place);
+the engine is sent the result as the pose's `nodes` and `morphs`. A `ModelClip`'s `tracks`, when asked for, are what
+three.js's `GLTFLoader` makes of the file (the nodes by their objects' names, a cubic spline by the loader's
+interpolant), so code that filters or edits tracks reads the same. Hosted is the fast path, scripted the general one;
+which a model is on changes nothing scene code sees.
+
+**The blend** is three.js's `PropertyMixer`, a property at a time (a node's translation, its rotation, its scale, a
+mesh node's weights), in the mixer's order: the first clip that has the property sets it, each later one moves it
+toward its own value by its share of the weights so far (rotations along the shorter arc, so the order counts), and
+where the weights sum to less than 1 the file's value has the rest. renderer/src/skin.rs `Model::evaluate` is that
+rule in the engine; `desc::Layer` carries what it needs beyond a clip, a time and a weight (the time in double
+precision: a key is found by it; `within`, for an action stopped between two updates, whose properties that another
+active action animates too stay as they were until the next update while the rest go back at once).
+
+**Morph targets** of a model are the engine's: the file's targets (positions and normals; a mesh's weights, a node's
+over them, `extras.targetNames`), weight channels of clips (step, linear, cubic spline), the pose's `morphs` over
+them. The skinning pass applies them before the skin (shaders/skin.wgsl: a corner names its vertex of the scene's
+morph table, `Scene::morphs`, whose deltas it adds by the weights that follow its pose's matrices in the palette); a
+build and a query apply them on the CPU (`Model::triangles`), and the two agree. A model with targets and no skin is
+a mesh that deforms, like a skinned one.
+
+**Scene code's own meshes.** A `SkinnedMesh` bound to a `Skeleton` of `Bone`s (`skinIndex` / `skinWeight`
+attributes), and a `Mesh` whose geometry has `morphAttributes` (with `morphTargetInfluences`), are deformed by the
+scene binding on the CPU, as three.js's vertex shader would (skinning.ts `Deformed`), into a geometry of the mesh's
+own that is sent again, in place, when a bone or an influence changed. That is for geometry a script builds; a
+character belongs in a model file, where the GPU skins it.
+
+**Where it differs from three.js**, on purpose or for now:
+
+- A model is a `GLTFModel(uri)`, not a `GLTFLoader`'s scene: the file's nodes are objects only once asked for, and a
+  mesh node is not a `Mesh` (the file's geometry and materials are the engine's).
+- What a property goes back to when its actions stop, and what weights below 1 leave room for, is the file's value;
+  in three.js it is the value the property had when the first of its actions was activated.
+- A script-sampled model is sent every changed node each frame: fine for a hero, not for a crowd (below).
+- `SkeletonHelper` is not there (the package has no lines), a `Skeleton` has no bone texture, and the three.js
+  devtools hook is not announced to.
+- A page (renderer/web) is given no model files by this repository's page yet (`provide` has no caller), so a
+  `GLTFModel` and its clips are the native runtime's; a mixer on scene code's own objects runs anywhere.
+
+**What it costs** (Apple M4, 2026-12-12; games/bistro-crowd with 150 walkers and 60 vans along Bistro's path at
+the 0.5 floor, `node tools/bench-crowd.ts --seconds 20`, a run each; p50, ms):
+
+| | main (a413ff6) | this, poses stated outright | this, a mixer a walker (`--room w150-v60-mix`) |
+|---|---|---|---|
+| frame interval | 36.75 | 36.94 | 36.85 |
+| GPU | 28.19 | 28.29 | 28.22 |
+| frame script (JavaScript) | 6.02 | 6.11 | 6.47 |
+| the poses' matrices | 0.62 | 0.66 | 0.64 |
+| uploads | 0.70 | 0.72 | 0.69 |
+
+No run was repeated against itself: differences under 0.2 ms are not told from the spread between runs. A mixer a
+walker costs the script about 0.4 ms for 150 (under 3 microseconds a mixer a frame); the engine's work is the same
+(one clip, whole, is sampled as before: `Model::evaluate`'s direct path). A script-sampled model was not measured.
+
+**What holds it to three.js**, without a GPU: `node tools/check-animation.ts` (CI runs it on the tests' model as
+the last step of `tools/web-engine.ts`) poses two model files (the tests' own,
+with morph targets and stepped keys, and a 67-node character with 43 clips) by scripts of mixer calls, fixed and
+random, three ways, and compares every node and weight after every call with three.js r187's own `GLTFLoader` and
+`AnimationMixer`: the engine's blend (renderer/web's module in Node, the same Rust as the native engine's) within
+5e-7, the script's sampling bit for bit, the nodes' objects within 5e-7. packages/scene/test/three-compat-animation-*
+hold the ported module to three.js value for value (153 tests: every action state, binding and event of 138 scripted
+and 44 random timelines), three-compat-skinning the skinned mesh and the morph targets vertex by vertex.
+
 ## The host channel
 
 A script has no I/O and no timers, and the engine draws the scene and nothing else. What a game needs beyond that

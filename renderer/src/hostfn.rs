@@ -189,10 +189,11 @@ pub fn globals(s: &State) -> Vec<HostFn> {
 
 /// The engine API's functions by name (`engine` makes exactly these: a test says so). The browser's module exports
 /// one for each (renderer/web), which tools/web-engine.ts checks against this list.
-pub const ENGINE_FUNCTIONS: [&str; 46] = [
+pub const ENGINE_FUNCTIONS: [&str; 49] = [
     "animation", "camera", "customData", "densityGrid", "environment", "geometry", "geometryFunction", "gridProgram",
-    "gridSources", "instances", "light", "material", "matrix", "object", "particleFunction", "particleProgram",
-    "particlesSpawn", "physics", "physicsPoses", "postFunction", "power", "preloadModel", "procedural",
+    "gridSources", "instances", "light", "material", "matrix", "modelClip", "modelInfo", "modelPose", "object",
+    "particleFunction", "particleProgram", "particlesSpawn", "physics", "physicsPoses", "postFunction", "power",
+    "preloadModel", "procedural",
     "proceduralAsset", "readAsset", "remove", "renderingStatus", "setRendering", "settings", "shader", "sway",
     "texture", "transform", "visible", "volumeFunction", "voxelBodies", "voxelBodyEdit", "voxelContacts",
     "voxelDebris", "voxelEdit", "voxelExplode", "voxelFrame", "voxelGone", "voxelHash", "voxelLevel",
@@ -274,6 +275,14 @@ pub fn engine(s: &State) -> Vec<HostFn> {
     // model) read, so a still GLTFModel of them added later in place does neither in that frame's commit (a streamed
     // city's far tiles: ~30-90 ms each). False for a path outside the asset root or node sets that are no such list.
     fns.push(function("preloadModel", false, |a| Ok(Ret::Bool(preload_model(&a.string(0)?, opt(a, 1, |i| a.string(i))?.as_deref())))));
+    // What scene code asks of a model file (its mixer's clips and bones): modelInfo(uri) and modelClip(uri, clip)
+    // answer in JSON, modelPose(uri, pose | null) in numbers (api.rs). The file is read at the first of them.
+    fns.push(function("modelInfo", false, |a| Ok(Ret::Str(api::model_info(&crate::script::asset_root(), &a.string(0)?)?))));
+    fns.push(function("modelClip", false, |a| Ok(Ret::Str(api::model_clip(&crate::script::asset_root(), &a.string(0)?, &a.string(1)?)?))));
+    fns.push(function("modelPose", false, |a| {
+        let pose = opt(a, 1, |i| a.json(i))?;
+        Ok(Ret::F32s(api::model_pose(&crate::script::asset_root(), &a.string(0)?, pose.as_ref())?))
+    }));
     // geometry(id, positions, normals, uvs, indices, groups?, colors?)
     let w = s.world.clone();
     fns.push(function("geometry", false, move |a| {

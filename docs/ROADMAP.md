@@ -5687,6 +5687,58 @@ benchmark level. The order follows the dependencies; a step that meets a further
        (docs/VOXEL.md, "Measured: vertex colours"): the same 13.25 M triangles and the same image, 9,916 meshes placed
        instead of 10,459, 27 MB of colours, the trace within the A/A's noise. The level keeps one mesh per entry;
        vertex colours are there for palettes of many colours in one material (`.vox` models) and the browser.
+2h. **[ThreeRT] Animation: three.js's mixer, on models and on scene code's own objects** (the user's request,
+   2026-12-12: the animation system whole, at once, verified end to end; docs/RUNTIME.md "Animation").
+   - Before: a model was posed by `animation = { clip, time, nodes }` alone (one clip at a time; a change of clip was
+     a cut), a file's morph targets were skipped, scene code could not ask a file for its clips or their lengths, and
+     the DSL had none of three.js's 13 animation classes.
+   - DSL (packages/scene):
+     - animation.ts: three.js r187's animation module ported line for line (`AnimationMixer`, `AnimationAction`,
+       `AnimationClip`, the six keyframe tracks, the five interpolants, `PropertyBinding`, `PropertyMixer`,
+       `AnimationObjectGroup`, `AnimationUtils`, `Clock`, `Timer`, `EventDispatcher`), on this package's objects.
+       What it found missing in the package was added as three.js has it: `Vector3` / `Vector2.toArray(array,
+       offset)` (they took no arguments: a `.position` track's original state read as zeros),
+       `Quaternion.slerpFlat` / `multiplyQuaternionsFlat`, `Vector3.fromBufferAttribute` / `applyAxisAngle`,
+       `Object3D.animations`.
+     - skinning.ts: `Bone`, `Skeleton`, `SkinnedMesh` and morph targets (`BufferGeometry.morphAttributes`,
+       `Mesh.morphTargetInfluences` / `morphTargetDictionary` / `getVertexPosition`) for geometry a script builds:
+       the binding deforms such a mesh on the CPU as three.js's vertex shader would and sends it again in place.
+     - model.ts (`GLTFModel`, moved out of core.ts): `animations` (the file's clips), the file's nodes as objects
+       (`getObjectByName`: bones to read, turn and hang things on; mesh nodes with `morphTargetInfluences`), and the
+       mixer's side: an action on a file's own clip hands the engine its time and weight (a layer), a clip scene
+       code made is sampled in the script for that model.
+   - Engine (renderer/src/skin.rs, shaders/skin.wgsl): a pose's `layers` blended as three.js's `PropertyMixer`
+     blends (`Model::evaluate`; groups of layers for several mixers, the last over the others; a time in double
+     precision; `within` for an action stopped between updates), nodes posed with a scale and by `#index`, morph
+     targets (the file's targets, default weights and weight channels; the pose's `morphs`) applied in the skinning
+     pass before the skin (two tables beside the corners, the weights after a pose's matrices) and on the CPU the
+     same, and three questions scene code asks of a file (`modelInfo`, `modelClip`, `modelPose`; native and
+     renderer/web).
+   - What three.js showed on the way (each a rule the engine now has, found by tools/check-animation.ts): a mixer's
+     time a hair before a stepped key is before it (the pose took the time in single precision and stepped early);
+     an action stopped while another plays leaves what both animate as it was until the next update; a mixer made
+     anew in place of another writes over it (the first version kept the old mixer's layers under the new one's:
+     the showcase's cross-fading mannequin stood idle).
+   - Held to three.js r187, without a GPU (CI: the tests' own model, at the end of tools/web-engine.ts):
+     tools/check-animation.ts, two files (the tests' own with morph
+     targets and stepped keys, a 67-node character with 43 clips), scripts of mixer calls fixed and random, three
+     ways each, every node and weight after every call against `GLTFLoader` + `THREE.AnimationMixer`: 21,299 poses,
+     the engine's blend within 5e-7, the script's sampling bit for bit. packages/scene's tests: the ported module
+     value for value (153 tests), the skinned mesh and morph targets vertex by vertex, the model's side against a
+     stand-in engine.
+   - With a GPU: renderer unit tests (the blend, the targets, the pass against the CPU skin under both traversals,
+     in place); Layer A `animation/blend-layers` and `animation/morph-targets` (offline), `animation/mixer-live`,
+     `animation/morph-node-live`, `animation/bone-attachment-live`, `animation/skinned-mesh-live` (live, in place):
+     a pose stated as layers, the same pose by a mixer and the same strip built and skinned by scene code give one
+     ratio (2.613, 2.611, 2.610 of an expected 2.6). The compatibility set: five animation snippets (official
+     keyframe tracks, morph targets and skinned mesh; an LLM's door and cross-fade), 38 of 39 unchanged.
+     games/animation: three mannequins by mixers (a cross-fading cycle, a torch in a hand and a turned head, an
+     additive flinch).
+   - Not done: `SkeletonHelper` (the package has no lines); the model questions on the three.js comparison engine
+     (tools/three: its pose takes layers, groups, scales and morph weights, untested here; it answers none of the
+     three questions, so a mixer finds no clips on it); model files on this repository's browser page (it fetches
+     none yet, so `GLTFModel` is the native runtime's); script-sampled clips in the engine (an additive or cut clip
+     costs the script its sampling: a hero's, not a crowd's).
 3. **[ThreeRT] Dynamic emission.** Any geometry, procedural included, can start or stop emitting without a rebuild,
    with light-tree entries for non-triangle emitters.
    - Acceptance: toggling emitters in Bistro costs no rebuild; ΔE against our offline render unchanged where nothing

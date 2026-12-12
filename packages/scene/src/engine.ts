@@ -8,7 +8,7 @@
 // rect and emissive nits.
 
 import {
-  AmbientLight, compatNote, DirectionalLight, Fog, FogExp2, GLTFModel, HDRIEnvironment, HemisphereLight, InstancedMesh, Light, MeshBasicMaterial, MaterialFunction, Mesh, MeshPhysicalMaterial, type MeshStandardMaterial, Object3D,
+  AmbientLight, compatNote, DirectionalLight, Fog, FogExp2, HDRIEnvironment, HemisphereLight, InstancedMesh, Light, MeshBasicMaterial, MaterialFunction, Mesh, MeshPhysicalMaterial, type MeshStandardMaterial, Object3D,
   type ParticleBinding, type ParticleFunction, Particles, GpuParticles, type ParticleProgram, type ParticleProgramBinding, type PostBinding, type PostFunction, type PostSettings, type VolumeBinding, type VolumeFunction, VolumeMesh, type DensityGrid, type GridProgram, type GridProgramBinding, ProceduralMesh, ProceduralGeometry,
   DataTexture, StreamTexture, PerspectiveCamera, PointLight, RectAreaLight, Scene, SkyAtmosphere, SkyColor, SkyGradient, SpotLight, Texture, trackChanges, vec3, takePhysicsCommands,
   bindBody, unbindBody, usePhysicsEngine, physicsStepped, physicsBodies, Joint, getEngineBodies,
@@ -17,6 +17,8 @@ import {
 import { BoxGeometry, BufferGeometry, CapsuleGeometry, SphereGeometry } from "./geometry.ts";
 import { Color, Matrix4, Quaternion, Vector3 } from "./math.ts";
 import { ENGINE_IDS, engineColliders } from "./raycaster.ts";
+import { GLTFModel, modelNode } from "./model.ts";
+import { Deformed, deforms } from "./skinning.ts";
 import type { RenderingBinding } from "./rendering.ts";
 
 /** A joint's state in the binding once the engine let go of it (`Joint.broken`). */
@@ -183,12 +185,36 @@ type ObjectKindDesc =
   /** `InstancedMesh`: `count` instances (its capacity) of triangle geometry (`materials[0]`) or procedural geometry. */
   | { name: string; parent: number | null; castShadow: boolean; movable?: boolean; kind: "instanced"; geometry: number; procedural?: boolean; materials: number[]; count: number };
 
-/** Pose of an animated model: clip name ("" for none), time (s), looping, nodes posed by name (4 or 7 numbers). */
+/**
+ * Pose of an animated model: clip name ("" for none), time (s), looping; the clips blended over it, in order (a
+ * mixer's actions: three.js's blend, renderer/src/skin.rs `Model::evaluate`; layers of one `group` are one blend, and
+ * a later group's replaces an earlier one's on what its clips animate); nodes posed by name or `#index` (4, 7 or 10
+ * numbers: a rotation; a translation before it; a scale after it) and morph target weights by node, over the blend.
+ */
 export interface AnimationDesc {
   clip: string;
   time: number;
   loop: boolean;
+  layers?: { clip: string; time: number; weight: number; loop?: boolean; within?: string[]; group?: number }[];
   nodes?: Record<string, number[]>;
+  morphs?: Record<string, number[]>;
+}
+
+/** What a model file is made of (`Engine.modelInfo`, renderer/src/skin.rs `Model::info`). */
+export interface ModelInfo {
+  /** The file's nodes, by index: as the file has them (rotation xyzw). `targets`: its mesh's morph targets' names. */
+  nodes: { name: string | null; children: number[]; t: [number, number, number]; r: [number, number, number, number]; s: [number, number, number]; joint: boolean; mesh: boolean; skinned: boolean; targets?: string[]; weights?: number[] }[];
+  /** The nodes of the file's scene. */
+  roots: number[];
+  /** The file's clips. `channels`: what each animates, (node, 0 translation | 1 rotation | 2 scale | 3 weights) pairs. */
+  clips: { name: string; duration: number; channels: number[] }[];
+}
+
+/** A clip's keys (`Engine.modelClip`): glTF's samplers, a cubic spline's values three a key (in, value, out). */
+export interface ModelClipTracks {
+  name: string;
+  duration: number;
+  tracks: { node: number; path: "translation" | "rotation" | "scale" | "weights"; interpolation: "STEP" | "LINEAR" | "CUBICSPLINE"; times: number[]; values: number[] }[];
 }
 
 export interface SettingsDesc {
@@ -211,6 +237,16 @@ export interface Engine extends RenderingBinding {
   readAsset?(path: string, offset?: number, length?: number): ArrayBuffer;
   /** A model file parsed on a worker thread ahead of its use (native only): `preloadModel` below. */
   preloadModel?(uri: string, nodeSets?: string): boolean;
+  /**
+   * What scene code asks of a model file (core.ts `GLTFModel`: its clips, its bones; animation.ts `AnimationMixer`):
+   * `modelInfo`, the nodes and clips (JSON, `ModelInfo`); `modelClip`, a clip's keys (JSON, `ModelClipTracks`);
+   * `modelPose`, what the engine makes of a pose (null: as the file has it): ten numbers a node (translation, rotation
+   * xyzw, scale, in its parent's space), then the morph targets' weights, the nodes that have them in the file's order.
+   * An engine without them poses models by `animation` alone.
+   */
+  modelInfo?(uri: string): string;
+  modelClip?(uri: string, clip: string): string;
+  modelPose?(uri: string, pose: AnimationDesc | null): Float32Array;
   geometry(id: number, positions: Float32Array, normals: Float32Array, uvs: Float32Array, indices: Uint32Array, groups?: Uint32Array | null, colors?: Float32Array | null): void;
   texture(id: number, desc: TextureDesc, data: Uint8Array | null): void;
   shader(name: string, code: string, helpers: string): void;
@@ -355,6 +391,10 @@ export class SceneBinding {
   private readonly geometries = new Map<BufferGeometry, number>();
   /** `flatShading` meshes' geometries: their faceted copy and the source's attribute versions it was made from. */
   private readonly faceted = new WeakMap<BufferGeometry, { geometry: BufferGeometry; version: number }>();
+  /** The meshes that deform (a skeleton's, or with morph targets) and each one's geometry as it is drawn. */
+  private readonly deformed = new Map<Mesh, Deformed>();
+  /** The models whose nodes are objects (model.ts `GLTFModel.watched`): scene code may have changed one since the last sync. */
+  private readonly models = new Set<GLTFModel>();
   private readonly procGeometries = new Map<ProceduralGeometry, number>();
   private readonly geometryCode = new Map<string, string>();
   private readonly textures = new Map<Texture, number>();
@@ -442,6 +482,10 @@ export class SceneBinding {
     const stats: SyncStats = { created: 0, updated: 0, removed: 0 };
     const ch = this.changes;
     for (const o of this.manualWorld) ch.objects.add(o);
+    for (const m of this.models) {
+      m._prepare();
+      ch.objects.add(m);
+    }
     if (ch.structure || !this.objects.has(this.camera)) {
       // The whole graph: walk it (creates new objects, re-parents, removes what is gone).
       ch.structure = false;
@@ -450,6 +494,7 @@ export class SceneBinding {
       ch.objects.clear();
       const epoch = ++this.epoch;
       const visit = (o: Object3D, parent: number | null) => {
+        if (bareNode(o)) return;
         const b = this.bindObject(o, parent, stats);
         b.epoch = epoch;
         for (const c of o.children) visit(c, b.id);
@@ -487,6 +532,7 @@ export class SceneBinding {
         if (b) this.bindObject(o, b.parent, stats);
       }
       const visit = (o: Object3D, parent: number | null) => {
+        if (bareNode(o)) return;
         const b = this.bindObject(o, parent, stats);
         for (const c of o.children) visit(c, b.id);
       };
@@ -530,6 +576,8 @@ export class SceneBinding {
         stats.updated++;
       }
     }
+    // Meshes that deform: deformed again where a bone or a weight changed since (their geometry is sent again below).
+    for (const [o, d] of this.deformed) if (d.update(o)) this.drawnGeometry(o);
     for (const g of this.geometries.keys()) if (g.needsUpdate) this.geometryId(g);
     for (const t of this.textures.keys()) if (t.needsUpdate) this.textureId(t);
     for (const [m, bm] of this.materials) {
@@ -605,6 +653,8 @@ export class SceneBinding {
     if (cut > 0 && Number.isInteger(n) && n >= 1 && n < (this.nameFloor.get(b.name.slice(0, cut)) ?? 1)) this.nameFloor.set(b.name.slice(0, cut), n);
     if (o instanceof Light) this.lights.delete(o);
     if (o instanceof PerspectiveCamera) this.cameras.delete(o);
+    if (o instanceof Mesh) this.deformed.delete(o);
+    if (o instanceof GLTFModel) this.models.delete(o);
     stats.removed++;
   }
 
@@ -671,6 +721,7 @@ export class SceneBinding {
       stats.updated++;
     }
     if (o instanceof GLTFModel) {
+      if (o.watched) this.models.add(o);
       const a = animationDesc(o);
       if (!samePose(a, b.anim)) {
         b.anim = a;
@@ -1129,7 +1180,7 @@ export class SceneBinding {
       const g = o.geometry instanceof ProceduralGeometry ? `p${this.proceduralId(o.geometry)}` : `${this.geometryId(o.geometry)}`;
       return `instanced:${g}:${o.materials.map((m) => this.materialId(m)).join(",")}:${o.instanceMatrix.count}:${o.castShadow}`;
     }
-    if (o instanceof Mesh) return `mesh:${this.geometryId(this.drawnGeometry(o))}:${this.meshMaterials(o).join(",")}:${o.castShadow}:${o.dynamicGeometry || o.geometry.dynamic}`;
+    if (o instanceof Mesh) return `mesh:${this.geometryId(this.drawnGeometry(o))}:${this.meshMaterials(o).join(",")}:${o.castShadow}:${o.dynamicGeometry || o.geometry.dynamic || deforms(o)}`;
     if (o instanceof ProceduralMesh) return `procedural:${this.proceduralId(o.geometry)}:${o.materials.map((m) => this.materialId(m)).join(",")}:${o.castShadow}`;
     if (o instanceof VolumeMesh) return `volume:${o.shape}:${JSON.stringify(this.volumeBinding(o.volume))}:${o.majorant}:${o.anisotropy}:${o.homogeneous}:${o.animated}:${o.grid ? this.gridId(o.grid) : ""}`;
     if (o instanceof GpuParticles) return `gpuParticles:${o.capacity}:${JSON.stringify(this.particleProgram(o.program))}:${this.materialId(o.material)}:${o.castShadow}:${o.emitterArea}:${o.rate}:${JSON.stringify(o.collide)}`;
@@ -1152,7 +1203,7 @@ export class SceneBinding {
     }
     if (o instanceof Mesh) {
       const mats = this.meshMaterials(o);
-      return { ...base, kind: "mesh", geometry: this.geometryId(this.drawnGeometry(o)), material: mats[0], ...(mats.length > 1 ? { materials: mats } : {}), ...(o.dynamicGeometry || o.geometry.dynamic ? { dynamicGeometry: true } : {}) };
+      return { ...base, kind: "mesh", geometry: this.geometryId(this.drawnGeometry(o)), material: mats[0], ...(mats.length > 1 ? { materials: mats } : {}), ...(o.dynamicGeometry || o.geometry.dynamic || deforms(o) ? { dynamicGeometry: true } : {}) };
     }
     if (o instanceof ProceduralMesh) return { ...base, kind: "procedural", geometry: this.proceduralId(o.geometry), materials: o.materials.map((m) => this.materialId(m)) };
     if (o instanceof VolumeMesh) return { ...base, kind: "volume", shape: o.shape, volume: this.volumeBinding(o.volume), majorant: o.majorant, g: o.anisotropy, ...(o.homogeneous ? { homogeneous: true } : {}), ...(o.animated ? { animated: true } : {}), ...(o.grid ? { grid: this.gridId(o.grid) } : {}) };
@@ -1176,15 +1227,35 @@ export class SceneBinding {
     return (o.geometry.groups.length ? ms : ms.slice(0, 1)).map((m) => this.materialId(m));
   }
 
-  /** The geometry drawn for a mesh: its own, or a faceted copy of it for `flatShading` materials. */
+  /**
+   * The geometry drawn for a mesh: its own; as its bones and morph targets deform it (skinning.ts `Deformed`, a
+   * geometry of the mesh's own); a faceted copy of either for `flatShading` materials (made again, in place, when
+   * what it copies changed).
+   */
   private drawnGeometry(o: Mesh): BufferGeometry {
-    if (!o.materials.some((m) => m.flatShading)) return o.geometry;
-    let f = this.faceted.get(o.geometry);
-    if (!f || f.version !== o.geometry.version) {
-      const g = o.geometry.toNonIndexed();
+    let source = o.geometry;
+    if (deforms(o)) {
+      let d = this.deformed.get(o);
+      if (!d) {
+        d = new Deformed();
+        this.deformed.set(o, d);
+        d.update(o);
+      }
+      source = d.geometry;
+    } else if (this.deformed.size) this.deformed.delete(o);
+    if (!o.materials.some((m) => m.flatShading)) return source;
+    let f = this.faceted.get(source);
+    if (!f || f.version !== source.version) {
+      const g = source.toNonIndexed();
       g.computeVertexNormals();
-      f = { geometry: g, version: o.geometry.version };
-      this.faceted.set(o.geometry, f);
+      if (f) {
+        f.geometry.copy(g);
+        f.geometry.needsUpdate = true;
+        f.version = source.version;
+      } else {
+        f = { geometry: g, version: source.version };
+        this.faceted.set(source, f);
+      }
     }
     return f.geometry;
   }
@@ -1771,23 +1842,50 @@ function lightValues(l: Light, out: Float64Array): Float64Array {
   return out;
 }
 
+/**
+ * A node of a model as an object (model.ts) that nothing of scene code's hangs below: the engine poses the node
+ * itself and has no object for it. One that carries something (a sword in a hand) is an object like any other.
+ */
+function bareNode(o: Object3D): boolean {
+  if (!modelNode(o)) return false;
+  for (const c of o.children) if (!bareNode(c)) return false;
+  return true;
+}
+
 function animationDesc(m: GLTFModel): AnimationDesc | null {
-  const a = m.animation;
+  const a = m._pose();
   if (!a) return null;
   const who = m.name || m.uri;
   if (a.clip !== undefined && typeof a.clip !== "string") throw new TypeError(`${who}: animation's clip is a name`);
   if (a.time !== undefined && !Number.isFinite(a.time)) throw new TypeError(`${who}: animation's time must be finite`);
-  if (!a.clip && !a.nodes) throw new TypeError(`${who}: animation needs a clip or nodes`);
+  if (!a.clip && !a.nodes && !a.layers?.length && !a.morphs) throw new TypeError(`${who}: animation needs a clip, layers, nodes or morphs`);
   const d: AnimationDesc = { clip: a.clip ?? "", time: a.time ?? 0, loop: a.loop ?? true };
+  if (a.layers?.length) {
+    d.layers = a.layers.map((l) => {
+      if (typeof l.clip !== "string" || !l.clip) throw new TypeError(`${who}: an animation layer's clip is a name`);
+      const layer = { clip: l.clip, time: l.time ?? 0, weight: l.weight ?? 1, ...(l.loop ? { loop: true } : {}), ...(l.within?.length ? { within: [...l.within] } : {}), ...(l.group ? { group: l.group } : {}) };
+      if (!Number.isFinite(layer.time) || !Number.isFinite(layer.weight)) throw new TypeError(`${who}: animation layer "${l.clip}" needs a finite time and weight`);
+      return layer;
+    });
+  }
   if (a.nodes) {
     // (A copy: the game may change its arrays in place for the next frame.)
     const nodes: Record<string, number[]> = {};
     for (const [name, v] of Object.entries(a.nodes)) {
       const n = Array.from(v);
-      if ((n.length !== 4 && n.length !== 7) || !n.every(Number.isFinite)) throw new TypeError(`${who}: animation node "${name}" needs 4 finite numbers (a rotation) or 7 (a translation, a rotation)`);
+      if ((n.length !== 4 && n.length !== 7 && n.length !== 10) || !n.every(Number.isFinite)) throw new TypeError(`${who}: animation node "${name}" needs 4 finite numbers (a rotation), 7 (a translation, a rotation) or 10 (and a scale)`);
       nodes[name] = n;
     }
     d.nodes = nodes;
+  }
+  if (a.morphs) {
+    const morphs: Record<string, number[]> = {};
+    for (const [name, v] of Object.entries(a.morphs)) {
+      const n = Array.from(v);
+      if (!n.every(Number.isFinite)) throw new TypeError(`${who}: animation morphs "${name}" needs finite weights`);
+      morphs[name] = n;
+    }
+    d.morphs = morphs;
   }
   return d;
 }
@@ -1795,7 +1893,16 @@ function animationDesc(m: GLTFModel): AnimationDesc | null {
 function samePose(a: AnimationDesc | null, b: AnimationDesc | null): boolean {
   if (!a || !b) return a === b;
   if (a.clip !== b.clip || a.time !== b.time || a.loop !== b.loop) return false;
-  const an = a.nodes, bn = b.nodes;
+  const al = a.layers ?? [], bl = b.layers ?? [];
+  if (al.length !== bl.length) return false;
+  for (let i = 0; i < al.length; i++) {
+    const x = al[i]!, y = bl[i]!;
+    if (x.clip !== y.clip || x.time !== y.time || x.weight !== y.weight || !x.loop !== !y.loop || (x.within ?? []).join() !== (y.within ?? []).join() || (x.group ?? 0) !== (y.group ?? 0)) return false;
+  }
+  return sameNumbers(a.nodes, b.nodes) && sameNumbers(a.morphs, b.morphs);
+}
+
+function sameNumbers(an: Record<string, number[]> | undefined, bn: Record<string, number[]> | undefined): boolean {
   if (!an || !bn) return an === bn;
   const keys = Object.keys(an);
   if (keys.length !== Object.keys(bn).length) return false;

@@ -548,7 +548,23 @@ test("a model posed node by node: the nodes reach the engine as a copy, again on
   body.animation = { nodes: { spine: [0, 0, 1] } };
   assert.throws(() => b.sync(), /4 finite numbers/);
   body.animation = {};
-  assert.throws(() => b.sync(), /a clip or nodes/);
+  assert.throws(() => b.sync(), /a clip, layers, nodes or morphs/);
+  // Clips blended (each its time and weight; held at its ends unless it loops), a node with a scale, morph weights:
+  // sent as given, again only when a number changes.
+  const blend = () => ({ layers: [{ clip: "walk", time: 0.25 }, { clip: "run", time: 0.5, weight: 0.3, loop: true }], nodes: { hip: [0, 1, 0, 0, 0, 0, 1, 2, 2, 2] }, morphs: { face: new Float32Array([0, 0.5]) } });
+  body.animation = blend();
+  b.sync();
+  assert.deepEqual(poses(), [{ clip: "", time: 0, loop: true, layers: [{ clip: "walk", time: 0.25, weight: 1 }, { clip: "run", time: 0.5, weight: 0.3, loop: true }], nodes: { hip: [0, 1, 0, 0, 0, 0, 1, 2, 2, 2] }, morphs: { face: [0, 0.5] } }]);
+  body.animation = blend();
+  b.sync();
+  assert.deepEqual(poses(), [], "the same blend: not sent again");
+  body.animation = { ...blend(), layers: [{ clip: "walk", time: 0.25 }, { clip: "run", time: 0.5, weight: 0.4, loop: true }] };
+  b.sync();
+  assert.equal(poses().length, 1, "a weight changed: sent");
+  body.animation = { layers: [{ clip: "walk", weight: NaN }] };
+  assert.throws(() => b.sync(), /finite time and weight/);
+  body.animation = { morphs: { face: [0, Infinity] } };
+  assert.throws(() => b.sync(), /finite weights/);
 });
 
 test("scene.post and PostFunction: dynamic post settings, lens optics, and chained WGSL passes", async () => {

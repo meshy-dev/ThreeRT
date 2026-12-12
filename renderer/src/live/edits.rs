@@ -2475,7 +2475,7 @@ impl LiveCore {
         // models in parallel). Nothing is written unless every one is a unit with such a tree.
         let mut trees: Vec<(u32, u32, Vec<crate::bvh::GpuNode>, (glam::Vec3A, glam::Vec3A))> = vec![];
         if let Some(units) = &self.sc.up.units {
-            let (skins, shapes) = (&self.sc.skins, &self.sc.skin_trees);
+            let (skins, shapes, morphs) = (&self.sc.skins, &self.sc.skin_trees, &self.sc.morphs);
             let made: Vec<Option<(u32, u32, Vec<crate::bvh::GpuNode>, (glam::Vec3A, glam::Vec3A))>> = work
                 .par_iter()
                 .map(|(g, rows)| {
@@ -2484,7 +2484,7 @@ impl LiveCore {
                     let tree = units.trees.get(sk.mesh as usize).copied().flatten().filter(|t| t.len as usize == shape.len() && !shape.is_empty() && index.len() == sk.order.len())?;
                     let mut nodes = shape.clone();
                     // (The model's vertices placed once each; a triangle's corners through its indices.)
-                    let placed: Vec<glam::Vec3A> = vertices.iter().map(|c| glam::Vec3A::from(crate::skin::skin_corner(c, rows).0)).collect();
+                    let placed: Vec<glam::Vec3A> = vertices.iter().map(|c| glam::Vec3A::from(crate::skin::skin_corner(c, rows, morphs).0)).collect();
                     let bounds = crate::units::refit(&mut nodes, |i| index[i].map(|v| placed[v as usize]));
                     Some((sk.mesh, tree.root, nodes, bounds))
                 })
@@ -2522,7 +2522,7 @@ impl LiveCore {
             let first = m.first as usize;
             let placed = |e: &crate::EmitterTri| {
                 let k = (e.tri as usize).checked_sub(first)?;
-                Some((m.first as usize + k, (*index.get(k)?).map(|v| glam::Vec3A::from(crate::skin::skin_corner(&vertices[v as usize], rows).0))))
+                Some((m.first as usize + k, (*index.get(k)?).map(|v| glam::Vec3A::from(crate::skin::skin_corner(&vertices[v as usize], rows, &self.sc.morphs).0))))
             };
             lit.push((sk.instance, self.sc.tables.emitter_tris[run].iter().filter_map(placed).collect()));
         }

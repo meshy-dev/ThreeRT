@@ -32,7 +32,8 @@ export function trackChanges(c: SceneChanges): () => void {
   return () => void (trackers.includes(c) && trackers.splice(trackers.indexOf(c), 1));
 }
 
-function touched(o: Object3D): void {
+/** @internal An object changed in a way no field of its own reports (model.ts: a model's pose). */
+export function touched(o: Object3D): void {
   for (let i = 0; i < trackers.length; i++) trackers[i].objects.add(o);
 }
 
@@ -375,7 +376,7 @@ export function onLayers(o: Object3D, layers: Layers): boolean {
 let objectIds = 0;
 
 /** What `Object3D.copy` does not take over as it is (transforms are copied by value, children cloned). */
-const COPY_SKIP = new Set(["parent", "children", "position", "quaternion", "rotation", "scale", "up", "matrix", "matrixWorld", "userData", "tags", "_id", "_autoId", "uuid", "_body", "_listeners", "_ref", "_up", "_matrix", "_matrixWorld", "_userData", "_tags", "_custom", "_children", "_layers"]);
+const COPY_SKIP = new Set(["parent", "children", "position", "quaternion", "rotation", "scale", "up", "matrix", "matrixWorld", "userData", "tags", "_id", "_autoId", "uuid", "_body", "_listeners", "_ref", "_up", "_matrix", "_matrixWorld", "_userData", "_tags", "_custom", "_children", "_layers", "_animations"]);
 const NO_CHILDREN = Object.freeze([]) as unknown as Object3D[];
 const NO_CUSTOM: readonly [number, number, number, number] = Object.freeze([0, 0, 0, 0] as [number, number, number, number]);
 /** An object's rotation changed: its quaternion follows (the object through the rotation's weak owner). */
@@ -438,6 +439,17 @@ export class Object3D {
     this._layers = v;
   }
   declare private _userData: Record<string, unknown> | undefined;
+  declare private _animations: unknown[] | undefined;
+  /**
+   * three.js: the clips that go with the object (animation.ts `AnimationClip`s), where a mixer finds one by name
+   * (`mixer.clipAction("Open")`). A model's are its file's (model.ts).
+   */
+  get animations(): unknown[] {
+    return (this._animations ??= []);
+  }
+  set animations(v: unknown[]) {
+    this._animations = v;
+  }
   get tags(): string[] {
     return (this._tags ??= []);
   }
@@ -689,13 +701,9 @@ export class Object3D {
     for (const c of this.children) c.traverse(fn);
   }
 
+  /** three.js: the object or the first below it of that name (`getObjectByProperty("name", name)`, as three.js has it). */
   getObjectByName(name: string): Object3D | undefined {
-    if (this.name === name) return this;
-    for (const c of this.children) {
-      const r = c.getObjectByName(name);
-      if (r) return r;
-    }
-    return undefined;
+    return this.getObjectByProperty("name", name);
   }
 
   updateMatrixWorld(): void {
@@ -779,6 +787,8 @@ export class Object3D {
     this.matrixWorld.copy(source.matrixWorld);
     this.userData = JSON.parse(JSON.stringify(source.userData));
     this.tags = [...source.tags];
+    // The clips are shared, the list is the copy's own (three.js).
+    if (source._animations?.length) this.animations = source._animations.slice();
     // The mask by value, as three.js (an object never asked for its layers is on layer 0).
     if (source._layers || this._layers) this.layers.mask = source._layers?.mask ?? 1;
     if (recursive) for (const c of source.children) this.add(c.clone());
@@ -1661,10 +1671,55 @@ export class Mesh extends Object3D {
     this._dynamicGeometry = v;
     touched(this);
   }
+  /**
+   * three.js: the influence of each of the geometry's morph targets (`BufferGeometry.morphAttributes`), and the
+   * targets' indices by name. `updateMorphTargets` makes them (the constructor calls it for a geometry that has
+   * targets); a mesh with them is drawn with its targets blended by the influences as they are each frame.
+   */
+  declare morphTargetInfluences: number[] | undefined;
+  declare morphTargetDictionary: Record<string, number> | undefined;
   constructor(geometry: BufferGeometry, material: MeshStandardMaterial | MeshStandardMaterial[] = new MeshStandardMaterial()) {
     super();
     this.geometry = geometry;
     this.material = material;
+    if (geometry?.morphTargets) this.updateMorphTargets();
+  }
+  /** three.js: an influence of 0 for each morph target of the geometry, and its index by its name (or its number). */
+  updateMorphTargets(): void {
+    const morphAttributes = this.geometry.morphAttributes;
+    const keys = Object.keys(morphAttributes);
+    if (keys.length > 0) {
+      const morphAttribute = morphAttributes[keys[0]!];
+      if (morphAttribute !== undefined) {
+        this.morphTargetInfluences = [];
+        this.morphTargetDictionary = {};
+        for (let m = 0, ml = morphAttribute.length; m < ml; m++) {
+          const name = morphAttribute[m]!.name || String(m);
+          this.morphTargetInfluences.push(0);
+          this.morphTargetDictionary[name] = m;
+        }
+      }
+    }
+  }
+  /** three.js: vertex `index` in the mesh's own space, with its morph targets at their influences. */
+  getVertexPosition(index: number, target: Vector3): Vector3 {
+    const geometry = this.geometry;
+    const morphPosition = geometry.morphTargets?.position;
+    const position = geometry.attributes.position!;
+    target.set(position.getX(index), position.getY(index), position.getZ(index));
+    const morphInfluences = this.morphTargetInfluences;
+    if (morphPosition && morphInfluences) {
+      const morph = new Vector3(), temp = new Vector3();
+      for (let i = 0, il = morphPosition.length; i < il; i++) {
+        const influence = morphInfluences[i];
+        if (!influence) continue;
+        temp.set(morphPosition[i]!.getX(index), morphPosition[i]!.getY(index), morphPosition[i]!.getZ(index));
+        if (geometry.morphTargetsRelative) morph.addScaledVector(temp, influence);
+        else morph.addScaledVector(temp.sub(target), influence);
+      }
+      target.add(morph);
+    }
+    return target;
   }
   get geometry(): BufferGeometry {
     return this._geometry;
@@ -1690,27 +1745,44 @@ export class Mesh extends Object3D {
   /** As in three.js, copy the material array, but share its materials and geometry. */
   override copy(source: Object3D, recursive = true): this {
     super.copy(source, recursive);
-    if (source instanceof Mesh) this.material = source._material;
+    if (source instanceof Mesh) {
+      this.material = source._material;
+      if (source.morphTargetInfluences !== undefined) this.morphTargetInfluences = source.morphTargetInfluences.slice();
+      if (source.morphTargetDictionary !== undefined) this.morphTargetDictionary = Object.assign({}, source.morphTargetDictionary);
+    }
     return this;
   }
 }
 
 /**
- * A pose of an animated glTF asset: a clip (by name) sampled at `time` seconds (looping by default), then the nodes the
- * game poses itself. Either may be left out: a skeleton posed by the game alone has only `nodes`.
+ * A pose of an animated glTF asset: a clip (by name) sampled at `time` seconds (looping by default), the clips blended
+ * over it, then the nodes and the morph targets the game poses itself. Any may be left out: a skeleton posed by the
+ * game alone has only `nodes`. (An `AnimationMixer` on the model writes poses of its own: animation.ts.)
  */
 export interface AnimationPose {
   clip?: string;
   time?: number;
   loop?: boolean;
   /**
-   * Local transforms of nodes (joints) by name, over the clip's: 4 numbers, a rotation (quaternion x, y, z, w), or 7,
-   * a translation (x, y, z, in the node's parent's space) and then the rotation. A skinned mesh follows its joints
-   * (aim, look, procedural steps). Each model posed this way is skinned on its own; set a new object (or change these
-   * numbers and set it again) for a new pose. A model without skins is drawn in parts by the nodes that move: name the
-   * same nodes in every pose (one that names others rebuilds the scene).
+   * Clips blended, in this order, each sampled at its `time` (held at its ends unless `loop`) and counted by its
+   * `weight` (1 by default) as three.js's mixer counts its actions: the first that has a property sets it, each later
+   * one moves it toward its own by its share of the weights so far, and what the weights leave of 1 is the file's.
+   * `within`: the layer counts only for the properties one of these clips animates too (a mixer's stopped action).
+   * `group`: layers of one number are one blend; a later group's replaces an earlier one's on the properties its
+   * clips animate (a mixer that updates after another writes over it).
+   */
+  layers?: { clip: string; time?: number; weight?: number; loop?: boolean; within?: string[]; group?: number }[];
+  /**
+   * Local transforms of nodes (joints) by name (or `#` and the node's index in the file), over the clips': 4 numbers, a
+   * rotation (quaternion x, y, z, w); 7, a translation (x, y, z, in the node's parent's space) and then the rotation;
+   * or 10, and then a scale. A skinned mesh follows its joints (aim, look, procedural steps). Each model posed this way
+   * is skinned on its own; set a new object (or change these numbers and set it again) for a new pose. A model without
+   * skins is drawn in parts by the nodes that move: name the same nodes in every pose (one that names others rebuilds
+   * the scene).
    */
   nodes?: Record<string, ArrayLike<number>>;
+  /** Morph target weights of nodes whose mesh has targets, by name (or `#index`): one a target, in the file's order. */
+  morphs?: Record<string, ArrayLike<number>>;
 }
 
 /**
@@ -2281,40 +2353,6 @@ export class InstancedMesh extends Object3D {
   private own(a: InstancedBufferAttribute): InstancedBufferAttribute {
     a._owner = this._ref;
     return a;
-  }
-}
-
-/**
- * Instance of an external glTF/GLB asset (path under the asset root). Skinned / animated assets (characters) are posed
- * by `animation`: set it once for a still, or every frame from a frame script (`{ clip: "Walk_Loop", time: f.time }`,
- * or joint by joint: `{ nodes: { spine: [x, y, z, w], ... } }`); the engine samples the clip, poses the named nodes and
- * skins the meshes. null = the file's rest pose.
- */
-export class GLTFModel extends Object3D {
-  override type = "GLTFModel";
-  uri: string;
-  /** Only these glTF nodes (by name, with their transforms in the file); all when null. */
-  nodes: string[] | null;
-  /**
-   * Material functions on the file's own materials, by material name prefix (the first that matches): the function
-   * gets the glTF material's shading (`base`, its maps sampled) and changes it, e.g. `WetLayer` on a city's ground.
-   * Set at build: changing them rebuilds the scene.
-   */
-  functions: Record<string, ShaderBinding> | null;
-  declare private _animation: AnimationPose | null;
-  constructor(uri: string, opts: { nodes?: string[]; animation?: AnimationPose; functions?: Record<string, ShaderBinding> } = {}) {
-    super();
-    this.uri = uri;
-    this.nodes = opts.nodes ?? null;
-    this.functions = opts.functions ?? null;
-    this.animation = opts.animation ?? null;
-  }
-  get animation(): AnimationPose | null {
-    return this._animation;
-  }
-  set animation(a: AnimationPose | null) {
-    this._animation = a;
-    touched(this);
   }
 }
 

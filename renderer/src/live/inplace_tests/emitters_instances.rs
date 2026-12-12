@@ -432,7 +432,7 @@ fn a_skinned_primitive_without_normals_is_shaded_by_its_triangles() {
         Err(e) => return eprintln!("skipped: {e}"),
     };
     let mut w = world();
-    let pose = crate::desc::Animation { clip: "bend".into(), time: 0.4, r#loop: true, nodes: Default::default() };
+    let pose = crate::desc::Animation { clip: "bend".into(), time: 0.4, r#loop: true, nodes: Default::default(), ..Default::default() };
     w.set_object(31, "m31".into(), None, Kind::Model { uri: "tests/render/data/skin-blend.glb".into(), nodes: None, animation: Some(pose), functions: vec![] }, true, false).unwrap();
     w.set_transform(31, Vec3::new(0.0, 6.0, 2.0), glam::Quat::from_rotation_y(0.3), Vec3::splat(2.5)).unwrap();
     let built = |w: &World| {
@@ -1197,7 +1197,7 @@ fn the_light_list_holds_its_triangles() {
     // moves its node (a rigid model: the node is an instance), each against a build's picture.
     let open_at_root = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new(".."), &presets, 96, 54));
     let model = |animation| Kind::Model { uri: "tests/render/data/panel.glb".into(), nodes: None, animation, functions: vec![] };
-    let slide = |time| Some(crate::desc::Animation { clip: "slide".into(), time, r#loop: true, nodes: Default::default() });
+    let slide = |time| Some(crate::desc::Animation { clip: "slide".into(), time, r#loop: true, nodes: Default::default(), ..Default::default() });
     let small = Vec3::splat(0.05);
     let mut w = world();
     w.set_object(30, "still".into(), None, model(None), true, false).unwrap();

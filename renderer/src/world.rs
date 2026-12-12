@@ -1505,7 +1505,7 @@ mod tests {
     #[test]
     fn an_object_removed_takes_its_other_changes_with_it() {
         let mut w = World::default();
-        let pose = |time| Some(desc::Animation { clip: "bend".into(), time, r#loop: true, nodes: Default::default() });
+        let pose = |time| Some(desc::Animation { clip: "bend".into(), time, r#loop: true, nodes: Default::default(), ..Default::default() });
         for id in [1, 2] {
             w.set_object(id, format!("m{id}"), None, Kind::Model { uri: "tests/render/data/arm.glb".into(), nodes: None, animation: pose(0.0), functions: vec![] }, true, true).unwrap();
         }

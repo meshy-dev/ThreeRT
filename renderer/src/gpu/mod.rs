@@ -1709,7 +1709,7 @@ impl Gpu {
             f.bg = self.emitter_fill_bind_group(&f.runs, &up.vertices, &up.heap, &up.words);
         }
         if let Some(k) = &mut up.skin {
-            k.bg = skin_bind_group(&self.device, &k.pipeline, [&k.params, &k.blocks, &k.table, &k.corners, &k.palette], &up.vertices);
+            k.bg = skin_bind_group(&self.device, &k.pipeline, [&k.params, &k.blocks, &k.table, &k.corners, &k.palette], &up.vertices, &k.morphs);
             if let Some(l) = &mut k.leaves {
                 l.bg = Some(leaf_gather_bind_group(&self.device, l, &up.vertices, &up.words.buffer, &up.bg_parts.leaves));
             }
