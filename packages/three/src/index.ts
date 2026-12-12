@@ -12,6 +12,9 @@ export {
 export type {
   PathEngine,
   ThreeRTRendererParameters,
+  NodeMaterialCompiler,
+  CompiledNodeMaterial,
+  NodeMaterialFrame,
   SyncStats,
   PresetName,
   QualityTier,

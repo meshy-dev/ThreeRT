@@ -1,0 +1,283 @@
+// three.js node materials (TSL) on the path tracer: a material's slots compiled into a ThreeRT material function
+// (docs/MATERIAL_FUNCTIONS.md), by three.js's own WGSL node builder.
+//
+//   import { ThreeRTRenderer } from "@threert/three/tsl";   // in place of three.js's WebGPURenderer
+//   const renderer = new ThreeRTRenderer();
+//
+// three.js has its node materials and their renderer in `three/webgpu`, apart from `three`; this entry is the same
+// split. The renderer of `@threert/three` is the same class without the compiler (it can be given one:
+// `new ThreeRTRenderer({ nodeMaterials: compileNodeMaterial })`), so an application of standard materials does not
+// load three.js's node system (433 KiB of 785, minified, in a one-box scene).
+//
+// A rasterizer runs a material's nodes in a vertex and a fragment shader and lights the result itself. The path
+// tracer asks a surface for its properties at a ray's hit and does the lighting. So what is compiled is the part of
+// a node material that says what the surface is (colorNode, opacityNode, roughnessNode, metalnessNode, emissiveNode,
+// normalNode), as the body of `fn mf_<name>(i: MatIn, m: Material, base: MatOut) -> MatOut`:
+//   - what a rasterizer interpolates from the vertices is read at the hit (three.js's `overrideNodes`, `inlineVaryings`
+//     and `getAttribute` context: the way its meshlet pipeline example evaluates a material on a surface it
+//     reconstructs);
+//   - a uniform is one of the function's 32 parameter floats (`m.mp`), a texture one of its 8 slots (`msample`);
+//   - a function written in WGSL (`wgslFn`) and the functions three.js generates (MaterialX noise) are its helpers;
+//   - a slot that needs what a hit does not have (screen space, a vertex attribute the engine does not carry) is not
+//     compiled: the standard material shows there, and `dropped` says what it needed.
+// This module is the only one of the package that loads three.js's WebGPU build.
+import * as THREE from "three/webgpu";
+import * as TSL from "three/tsl";
+import { ThreeRTRenderer as PathRenderer } from "./renderer.ts";
+import type { CompiledNodeMaterial, NodeMaterialFrame, ThreeRTRendererParameters } from "./types.ts";
+
+// three.js types neither the builder's internals nor every node: they are used as it uses them itself.
+/* eslint-disable @typescript-eslint/no-explicit-any */
+type Node = any;
+const T = TSL as unknown as Record<string, any>;
+const Builder = (THREE as unknown as { WGSLNodeBuilder: new (object: unknown, renderer: unknown) => any }).WGSLNodeBuilder;
+const BaseBuilder = Object.getPrototypeOf(Builder.prototype) as { getUniformFromNode(node: Node, type: string, shaderStage: string, name: string | null): any };
+
+/** The surface slots of a node material, the type each is built as, and what it writes of `MatOut`. */
+const SLOTS: [slot: string, type: string, write: (value: string) => string][] = [
+  ["colorNode", "vec4", (v) => `o.base = (${v}).rgb;\n    o.opacity = (${v}).a;`],
+  // three.js: the colour's alpha times the opacity.
+  ["opacityNode", "float", (v) => `o.opacity = o.opacity * (${v});`],
+  ["roughnessNode", "float", (v) => `o.roughness = ${v};`],
+  ["metalnessNode", "float", (v) => `o.metallic = ${v};`],
+  // The unit of emission is the engine's: what it made of the material's own emissive colour, which the renderer
+  // sends as 1 for a material whose emission is a node.
+  ["emissiveNode", "vec3", (v) => `o.emissive = (${v}) * base.emissive;`],
+  ["normalNode", "vec3", (v) => `o.normal = normalize(${v});`],
+];
+/** Slots a material function has nothing for. */
+const NO_SLOT = ["positionNode", "outputNode", "fragmentNode", "vertexNode", "lightsNode", "envNode", "aoNode", "backdropNode", "maskNode", "geometryNode", "depthNode"];
+/**
+ * The vertex attributes a hit carries (`hit` is the function's `i`). The engine keeps a mesh's uv with v down (it
+ * turns three.js's over when it takes the mesh in, and a texture with it): three.js's own is 1 - v of it.
+ */
+const ATTRIBUTES: Record<string, [code: string, type: string]> = { uv: ["vec2<f32>(hit.uv.x, 1.0 - hit.uv.y)", "vec2"], normal: ["hit.n", "vec3"] };
+/** three.js's texture coordinate -> the engine's, for a lookup (a helper of the function that samples a texture). */
+const TO_ENGINE_UV = "fn engine_uv ( uv : vec2<f32> ) -> vec2<f32> { return vec2<f32>( uv.x, 1.0 - uv.y ); }\n";
+
+/** three.js's standard surface inputs -> what the path tracer knows at a hit. */
+function hitInputs(builder: any): [Node, () => Node][] {
+  const e = (code: string, type: string) => () => T.expression(code, type);
+  const list: [string, () => Node][] = [
+    ["positionWorld", e("hit.wp", "vec3")],
+    ["normalWorld", e("hit.n", "vec3")],
+    ["normalWorldGeometry", e("hit.ng", "vec3")],
+    // There is no one view space for a ray that has bounced. Directions are given in the world's axes, which keeps
+    // every product of two of them (a Fresnel term, a matcap's coordinates) what it was; what reads one axis of view
+    // space (depth as positionView.z) is not this.
+    ["normalView", e("hit.n", "vec3")],
+    ["normalViewGeometry", e("hit.ng", "vec3")],
+    ["positionViewDirection", e("hit.view", "vec3")],
+    ["positionWorldDirection", e("(-hit.view)", "vec3")],
+    ["positionView", () => {
+      builder.approx("positionView has the world's axes (its direction is right, its z is not depth)");
+      return T.expression("hit.wp", "vec3").sub(T.cameraPosition);
+    }],
+    ["tangentWorld", e("hit.t", "vec3")],
+    ["bitangentWorld", e("hit.b", "vec3")],
+    ["tangentView", e("hit.t", "vec3")],
+    ["bitangentView", e("hit.b", "vec3")],
+    ["time", e("hit.time", "float")],
+    // A value three.js keeps for each object is not a material's: the function has the material's parameters, and of
+    // the object its pivot and bounds.
+    ...["modelWorldMatrix", "modelWorldMatrixInverse", "modelViewMatrix"].map((name): [string, () => Node] => [name, () => { builder.missing(`${name} (a matrix of each object)`); return T.expression("mat4x4<f32>()", "mat4"); }]),
+    ["modelNormalMatrix", () => { builder.missing("modelNormalMatrix (a matrix of each object)"); return T.expression("mat3x3<f32>()", "mat3"); }],
+    ...["modelPosition", "modelScale", "modelDirection", "modelViewPosition"].map((name): [string, () => Node] => [name, () => { builder.missing(`${name} (a value of each object)`); return T.expression("vec3<f32>(0.0)", "vec3"); }]),
+  ];
+  return list.filter(([name]) => T[name] !== undefined && T[name] !== null).map(([name, f]) => [T[name], f]);
+}
+
+interface Param { uniform: any; slot: number; at: number; width: number; columns?: number }
+
+class HitBuilder extends Builder {
+  hit: { params: Param[]; slots: number[]; textures: THREE.Texture[]; missing: string[]; approximations: string[]; samples: boolean } = { params: [], slots: [], textures: [], missing: [], approximations: [], samples: false };
+
+  /** What the slot being compiled needs and a hit does not have: the slot is dropped. */
+  missing(text: string): void { if (!this.hit.missing.includes(text)) this.hit.missing.push(text); }
+  /** What is carried over as something close. */
+  approx(text: string): void { if (!this.hit.approximations.includes(text)) this.hit.approximations.push(text); }
+
+  // -- uniforms: the function's parameter floats (8 vec4; a matrix takes a vec4 a column)
+  getUniformFromNode(node: Node, type: string, shaderStage: string, name: string | null = null): any { return BaseBuilder.getUniformFromNode.call(this, node, type, shaderStage, name); }
+  getPropertyName(node: Node, shaderStage: string = this.shaderStage): string {
+    if (node.isNodeUniform === true && !/texture/i.test(node.type)) return this.param(node);
+    return super.getPropertyName(node, shaderStage);
+  }
+  param(uniform: any): string {
+    let p = this.hit.params.find((q) => q.uniform === uniform);
+    if (!p) {
+      const columns = ({ mat3: 3, mat4: 4 } as Record<string, number>)[uniform.type];
+      const width = columns ? 4 : ({ float: 1, int: 1, uint: 1, bool: 1, vec2: 2, vec3: 3, color: 3, vec4: 4 } as Record<string, number>)[uniform.type];
+      if (width === undefined) { this.missing(`a uniform of type ${uniform.type}`); return this.generateConst(uniform.type); }
+      let slot = columns ? -1 : this.hit.slots.findIndex((used) => used + width <= 4);
+      if (slot < 0) { slot = this.hit.slots.length; for (let c = 0; c < (columns ?? 1); c++) this.hit.slots.push(0); }
+      if (this.hit.slots.length > 8) { this.hit.slots.length = slot; this.missing("more than 32 parameter floats"); return this.generateConst(uniform.type); }
+      p = { uniform, slot, at: this.hit.slots[slot]!, width, columns };
+      for (let c = 0; c < (columns ?? 1); c++) this.hit.slots[slot + c]! += width;
+      this.hit.params.push(p);
+    }
+    if (p.columns === 3) return `mat3x3<f32>(m.mp[${p.slot}].xyz, m.mp[${p.slot + 1}].xyz, m.mp[${p.slot + 2}].xyz)`;
+    if (p.columns === 4) return `mat4x4<f32>(m.mp[${p.slot}], m.mp[${p.slot + 1}], m.mp[${p.slot + 2}], m.mp[${p.slot + 3}])`;
+    const read = `m.mp[${p.slot}]${p.width === 4 ? "" : "." + "xyzw".slice(p.at, p.at + p.width)}`;
+    return ({ int: `i32(${read})`, uint: `u32(${read})`, bool: `(${read} != 0.0)` } as Record<string, string>)[uniform.type] ?? read;
+  }
+
+  // -- textures: the function's slots, the mip from the ray's footprint
+  sample(texture: any, uv: string, lod = ""): string {
+    if (texture.isCubeTexture || texture.is3DTexture || texture.isDepthTexture || texture.isArrayTexture) { this.missing("a cube, 3D, array or depth texture"); return "vec4<f32>(0.0)"; }
+    let k = this.hit.textures.indexOf(texture);
+    if (k < 0) k = this.hit.textures.push(texture) - 1;
+    if (k >= 8) { this.hit.textures.length = 8; this.missing("more than 8 textures"); return "vec4<f32>(0.0)"; }
+    const f = texture.colorSpace === THREE.SRGBColorSpace ? "msample_color" : "msample";
+    this.hit.samples = true;
+    return `${f}(m, hit, ${k}u, engine_uv(${uv}), exp2(hit.uvd${lod === "" ? "" : ` + (${lod})`}))`;
+  }
+  needsToWorkingColorSpace(): boolean { return false; }
+  generateTexture(texture: any, _property: string, uv: string): string { return this.sample(texture, uv); }
+  generateTextureBias(texture: any, _property: string, uv: string, bias: string): string { return this.sample(texture, uv, bias); }
+  generateTextureLevel(texture: any, _property: string, uv: string, level: string): string { this.approx("an explicit mip level is read as a bias on the ray's mip"); return this.sample(texture, uv, level); }
+  generateTextureGrad(texture: any, _property: string, uv: string): string { this.approx("explicit texture derivatives: the ray's footprint is used"); return this.sample(texture, uv); }
+  generateTextureLod(texture: any, _property: string, uv: string): string { return this.sample(texture, uv); }
+  generateTextureLoad(): string { this.missing("a texel read by its index"); return "vec4<f32>(0.0)"; }
+  isFlipY(): boolean { return false; }
+
+  // -- what only a rasterizer has
+  getMethod(method: string, output: string): string {
+    if (/^(dFdx|dFdy|fwidth)$/.test(method)) { this.missing(`${method} (screen-space derivatives)`); return "0.0 * abs"; }
+    return super.getMethod(method, output);
+  }
+  getFragCoord(): string { this.missing("the pixel's coordinate (screen space)"); return "vec4<f32>(0.0)"; }
+  getFrontFacing(): string { this.approx("front facing is always true (a hit's normal already faces the ray)"); return "true"; }
+  getInstanceIndex(): string { this.missing("the instance's index"); return "0u"; }
+  getVertexIndex(): string { this.missing("the vertex's index"); return "0u"; }
+  getDrawIndex(): string { this.missing("the draw's index"); return "0u"; }
+  hasGeometryAttribute(name: string): boolean { return name in ATTRIBUTES; }
+}
+
+/** What the builder asks of a renderer while it builds a slot (nothing is drawn). */
+const builderRenderer = () => ({
+  backend: { utils: { getTextureSampleData: () => ({ primarySamples: 1 }) }, capabilities: { getUniformBufferLimit: () => 65536 }, compatibilityMode: false },
+  debug: { diagnostics: { keywords: false } },
+  hasFeature: () => false,
+  hasCompatibility: () => false,
+  getRenderTarget: () => null,
+  getMRT: () => null,
+  contextNode: null,
+  library: null,
+});
+
+function fnv1a(text: string): string {
+  let h = 0x811c9dc5;
+  for (let k = 0; k < text.length; k++) { h ^= text.charCodeAt(k); h = Math.imul(h, 0x01000193); }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
+/** Whether a material is a three.js node material with a surface slot set. */
+export function hasNodeSlots(material: THREE.Material): boolean {
+  const m = material as unknown as Record<string, unknown>;
+  return m.isNodeMaterial === true && SLOTS.some(([slot]) => m[slot] !== null && m[slot] !== undefined);
+}
+
+/**
+ * Compiles a node material's surface slots into a material function. Pass it to the renderer
+ * (`new ThreeRTRenderer({ nodeMaterials: compileNodeMaterial })`), which compiles each node material once, again
+ * when `material.needsUpdate` is set, and sends the parameters a frame as its uniforms change.
+ *
+ * Materials with the same nodes get the same function (its name is a hash of its code), each with its own
+ * parameter values and textures.
+ */
+export function compileNodeMaterial(material: THREE.Material): CompiledNodeMaterial {
+  const source = material as unknown as Record<string, Node>;
+  // (The object, camera and scene are only what three.js's nodes ask the types of their inputs from.)
+  const builder = new HitBuilder(new THREE.Mesh(new THREE.BoxGeometry(), material), builderRenderer());
+  builder.camera = new THREE.PerspectiveCamera();
+  builder.scene = new THREE.Scene();
+  builder.setShaderStage("fragment");
+  const getAttribute = (name: string): Node => {
+    const a = ATTRIBUTES[name];
+    if (a) return T.expression(a[0], a[1]);
+    // (A value stands in so that three.js builds the rest of the slot without a warning of its own; the slot is dropped.)
+    builder.missing(`the vertex attribute "${name}"`);
+    return T.expression("vec4<f32>(0.0)", "vec4");
+  };
+  const lines: string[] = [];
+  const used: string[] = [];
+  const dropped: CompiledNodeMaterial["dropped"] = [];
+  let vars = "";
+  for (const [slot, type, write] of SLOTS) {
+    const node = source[slot];
+    if (node === null || node === undefined) continue;
+    const kept = { params: builder.hit.params.length, slots: [...builder.hit.slots], textures: builder.hit.textures.length };
+    builder.hit.missing = [];
+    let flow: { code: string; result: string; vars?: string } | null = null;
+    try {
+      flow = builder.flowStagesNode(T.overrideNodes(hitInputs(builder), T.context(node, { getAttribute }), "fragment"), type);
+    } catch (err) {
+      builder.missing(`something three.js could not build outside a rasterizer (${String((err as Error)?.message ?? err).split("\n")[0]!.slice(0, 100)})`);
+    }
+    if (builder.hit.missing.length > 0 || flow === null) {
+      // What the slot took is given back.
+      dropped.push({ slot, needs: builder.hit.missing });
+      builder.hit.params.length = kept.params;
+      builder.hit.slots = kept.slots;
+      builder.hit.textures.length = kept.textures;
+      continue;
+    }
+    used.push(slot);
+    vars += flow.vars ?? "";
+    lines.push(`    // ${slot}\n${flow.code.replace(/^\t+/gm, "    ")}    ${write(flow.result)}`);
+  }
+  for (const slot of NO_SLOT) {
+    if (source[slot] !== null && source[slot] !== undefined) dropped.push({ slot, needs: ["a slot a material function does not have"] });
+  }
+  // Any other slot a material type has (a sprite's scaleNode, the physical material's clearcoatNode, mrtNode): said,
+  // not passed over in silence.
+  for (const slot in source) {
+    const node = source[slot];
+    if (!slot.endsWith("Node") || node === null || typeof node !== "object" || node.isNode !== true) continue;
+    if (SLOTS.some(([known]) => known === slot) || NO_SLOT.includes(slot)) continue;
+    dropped.push({ slot, needs: ["a slot the compiler does not know"] });
+  }
+
+  // (`hit`, not `i`: three.js names a loop's counter `i`.)
+  let helpers: string = used.length > 0 ? (builder.hit.samples ? TO_ENGINE_UV : "") + builder.getCodes("fragment") : "";
+  let body = lines.join("\n");
+  const animated = /\bhit\.time\b/.test(body + helpers);
+  // The helpers of every material share one module in the kernel: their names are made this function's own.
+  const name = `tsl_${fnv1a(vars + body + helpers)}`;
+  const own = [...helpers.matchAll(/\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)].map((x) => x[1]!);
+  const rename = (text: string) => own.reduce((t, n) => t.replace(new RegExp(`\\b${n}\\b(?=\\s*\\()`, "g"), `${name}_${n}`), text);
+  helpers = rename(helpers);
+  body = rename(body);
+  const code = `    let hit = i;\n${vars.replace(/^\t*/gm, "    ")}\n${body}\n${animated ? "    o.animated = true;\n" : ""}`;
+
+  const hit = builder.hit;
+  const params = (frame: NodeMaterialFrame): number[] => {
+    const out = new Array<number>(32).fill(0);
+    for (const t of hit.textures) if (t.matrixAutoUpdate === true) t.updateMatrix();
+    for (const p of hit.params) {
+      const n = p.uniform.node;
+      // A uniform three.js updates itself (the camera's position) is updated the way its renderer would.
+      if (n.updateType && n.updateType !== "none" && typeof n.update === "function") n.update(frame);
+      const v = n.value;
+      const a: number[] = typeof v === "number" ? [v] : typeof v === "boolean" ? [v ? 1 : 0] : v === null || v === undefined ? [] : v.isColor ? [v.r, v.g, v.b] : v.toArray();
+      if (p.columns) {
+        for (let c = 0; c < p.columns; c++) for (let r = 0; r < p.columns; r++) out[(p.slot + c) * 4 + r] = a[c * p.columns + r] ?? 0;
+      } else {
+        for (let c = 0; c < p.width; c++) out[p.slot * 4 + p.at + c] = a[c] ?? 0;
+      }
+    }
+    return out;
+  };
+  return { name, code, helpers, params, textures: hit.textures, used, dropped, approximations: hit.approximations };
+}
+
+/**
+ * `ThreeRTRenderer` with node materials compiled: what an application written for three.js's `WebGPURenderer`
+ * (`three/webgpu`) makes in its place. `nodeMaterials: null` in its parameters turns the compiler off.
+ */
+export class ThreeRTRenderer extends PathRenderer {
+  constructor(parameters: ThreeRTRendererParameters = {}) {
+    super({ nodeMaterials: compileNodeMaterial, ...parameters });
+  }
+}

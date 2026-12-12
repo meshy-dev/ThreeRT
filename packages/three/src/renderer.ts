@@ -21,10 +21,13 @@ import {
 import { TextureSync, unwrapEquirectTexture } from "./textures.ts";
 import type {
   CameraDesc,
+  CompiledNodeMaterial,
   EnvironmentDesc,
   ExposureDesc,
   LightDesc,
   MaterialDesc,
+  NodeMaterialCompiler,
+  NodeMaterialFrame,
   ObjectDesc,
   PathEngine,
   PickHit,
@@ -204,6 +207,14 @@ export class ThreeRTRenderer {
   private readonly sharedGeos = new Map<string, BoundGeometry>();
   private readonly materials = new Map<string, BoundMaterial>();
   private readonly shaderCode = new Map<string, string>();
+  /**
+   * What compiles a three.js node material (TSL) into a material function (`compileNodeMaterial` of
+   * `@threert/three/tsl`), or null: a node material is then drawn as the standard material it extends.
+   */
+  nodeMaterials: NodeMaterialCompiler | null;
+  /** A node material's function by the material's uuid, compiled once a `material.version`; null where none came of it. */
+  private readonly nodeShaders = new Map<string, { version: number; compiled: CompiledNodeMaterial | null; report: CompiledNodeMaterial | null }>();
+  private readonly nodeFrame: NodeMaterialFrame = { camera: null, scene: null, renderer: this, material: null, time: 0 };
   private readonly volumeCode = new Map<string, string>();
   private defaultMaterialId: number | null = null;
   private unlitWhiteMaterialId: number | null = null;
@@ -235,6 +246,7 @@ export class ThreeRTRenderer {
     this.exposureMode = parameters.exposureMode ?? "manual";
     this.pointSizeScale = parameters.pointSizeScale ?? 0.025;
     this.lineThickness = parameters.lineThickness ?? 0.006;
+    this.nodeMaterials = parameters.nodeMaterials ?? null;
 
     const g = globalThis as { innerWidth?: number; innerHeight?: number; devicePixelRatio?: number };
     if (typeof g.innerWidth === "number" && g.innerWidth > 0) this.width = g.innerWidth;
@@ -388,6 +400,9 @@ export class ThreeRTRenderer {
 
   /** Synchronizes `scene` and `camera` to the path-tracing engine without triggering a frame present. */
   syncScene(scene: THREE.Scene, camera: THREE.Camera): SyncStats {
+    this.nodeFrame.camera = camera;
+    this.nodeFrame.scene = scene;
+    this.nodeFrame.time = (typeof performance !== "undefined" ? performance.now() : Date.now()) * 0.001;
     if (this.boundScene && this.boundScene !== scene) {
       this.resetBoundScene();
     }
@@ -521,6 +536,7 @@ export class ThreeRTRenderer {
     this.nameFloor.clear();
     this.sharedGeos.clear();
     this.materials.clear();
+    this.nodeShaders.clear();
     this.textures.clear();
     this.defaultMaterialId = null;
     this.unlitWhiteMaterialId = null;
@@ -1218,9 +1234,12 @@ export class ThreeRTRenderer {
       (mat as THREE.PointsMaterial).isPointsMaterial === true ||
       (mat as THREE.LineBasicMaterial).isLineBasicMaterial === true;
 
+    // A three.js node material (TSL): its surface slots as a material function. Where its emission is a node, the
+    // material's own emissive colour is not used by three.js; it is sent as 1, the unit the function's emission is in.
+    const nodeShader = this.nodeMaterialShader(mat);
     const color: Vec3 = std.color ? colorToVec3(std.color) : [1, 1, 1];
-    const emissive: Vec3 = std.emissive ? colorToVec3(std.emissive) : [0, 0, 0];
-    const emissiveIntensity = typeof std.emissiveIntensity === "number" ? std.emissiveIntensity : 1;
+    const emissive: Vec3 = nodeShader?.emits ? [1, 1, 1] : std.emissive ? colorToVec3(std.emissive) : [0, 0, 0];
+    const emissiveIntensity = nodeShader?.emits ? 1 : typeof std.emissiveIntensity === "number" ? std.emissiveIntensity : 1;
 
     let roughness = 0.5;
     let metalness = 0.0;
@@ -1263,8 +1282,8 @@ export class ThreeRTRenderer {
 
     const mapKeys = `${mapId ?? ""}:${normalMapId ?? ""}:${roughnessMapId ?? ""}:${metalnessMapId ?? ""}:${aoMapId ?? ""}:${emissiveMapId ?? ""}:${transmissionMapId ?? ""}`;
 
-    // Optional attached ThreeRT WGSL `MaterialFunction`
-    const attachedShader = mat.userData?.[MATERIAL_SHADER_KEY] as AttachedMaterialShader | undefined;
+    // Optional attached ThreeRT WGSL `MaterialFunction` (one attached by hand is the material's, before its nodes')
+    const attachedShader = (mat.userData?.[MATERIAL_SHADER_KEY] as AttachedMaterialShader | undefined) ?? nodeShader?.shader;
     let shaderDesc: MaterialDesc["shader"] | undefined;
     let shaderKey = "";
     if (attachedShader) {
@@ -1355,6 +1374,47 @@ export class ThreeRTRenderer {
       });
     }
     return id;
+  }
+
+  /**
+   * The material function of a three.js node material, with its parameters as its uniforms are this frame; null for
+   * any other material, without a compiler (`nodeMaterials`), and where no slot could be compiled.
+   */
+  private nodeMaterialShader(mat: THREE.Material): { shader: AttachedMaterialShader; emits: boolean } | null {
+    if (this.nodeMaterials === null || (mat as { isNodeMaterial?: boolean }).isNodeMaterial !== true) return null;
+    let bound = this.nodeShaders.get(mat.uuid);
+    if (!bound || bound.version !== mat.version) {
+      let compiled: CompiledNodeMaterial | null = null;
+      try {
+        compiled = this.nodeMaterials(mat);
+      } catch (err) {
+        console.warn(`ThreeRTRenderer: the node material "${mat.name || mat.type}" could not be compiled (${String((err as Error)?.message ?? err)}): its standard material is drawn.`);
+      }
+      for (const d of compiled?.dropped ?? []) {
+        console.warn(`ThreeRTRenderer: ${d.slot} of the node material "${mat.name || mat.type}" is not compiled (it needs ${d.needs.join("; ")}): the standard material shows there.`);
+      }
+      bound = { version: mat.version, compiled: compiled !== null && compiled.used.length > 0 ? compiled : null, report: compiled };
+      this.nodeShaders.set(mat.uuid, bound);
+    }
+    const c = bound.compiled;
+    if (c === null) return null;
+    this.nodeFrame.material = mat;
+    const textures: (THREE.Texture | null)[] = new Array<THREE.Texture | null>(8).fill(null);
+    for (let k = 0; k < Math.min(8, c.textures.length); k++) textures[k] = c.textures[k]!;
+    return {
+      shader: { name: c.name, code: c.code, helpers: c.helpers, params: c.params(this.nodeFrame), textures },
+      emits: c.used.includes("emissiveNode"),
+    };
+  }
+
+  /**
+   * What became of a node material when it was last compiled: the slots compiled (`used`), those left to the
+   * standard material with what each needed (`dropped`), and what is close but not the same (`approximations`).
+   * Null before the material has been drawn, for a material that is not a node material, and without a compiler.
+   */
+  getNodeMaterialReport(material: THREE.Material): Pick<CompiledNodeMaterial, "used" | "dropped" | "approximations"> | null {
+    const r = this.nodeShaders.get(material.uuid)?.report;
+    return r ? { used: [...r.used], dropped: r.dropped.map((d) => ({ slot: d.slot, needs: [...d.needs] })), approximations: [...r.approximations] } : null;
   }
 
   private ensureMaterialShader(s: AttachedMaterialShader): void {

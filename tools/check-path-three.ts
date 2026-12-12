@@ -11,6 +11,10 @@
 //      (`UAL1_Standard.glb`) and proves the GPU path-traced pixels deform across poses.
 //   3. Equirectangular `.hdr` IBL (`THREE.HDRLoader`): generates a binary Radiance RGBE `.hdr` environment map, loads it
 //      via unmodified `HDRLoader`, and verifies mirror-sphere reflection & sky illumination on GPU.
+//   4. Node materials (TSL): panels lit by nothing but their own emission, each a node material compiled into a
+//      material function (`@threert/three/tsl`): a constant, a function written in WGSL (`wgslFn`), a texture (which
+//      way is up), a uniform changed while running, a slot that cannot be compiled (the standard material shows), and
+//      which way `uv().y` runs, read by a node and in a lookup scaled along it.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -181,7 +185,7 @@ const sStats = inspectPng(sampleShot, 960, 540);
   }
 }
 console.log(
-  `[check:path] 1/3 studio showcase OK: ${sampleShot} (960x540, lum=[${sStats.minLum},${sStats.maxLum}], mean=${sStats.meanLum.toFixed(1)})`
+  `[check:path] 1/4 studio showcase OK: ${sampleShot} (960x540, lum=[${sStats.minLum},${sStats.maxLum}], mean=${sStats.meanLum.toFixed(1)})`
 );
 
 // 2. Rigged SkinnedMesh + AnimationMixer + ThreeRTSkyAtmosphere + shear Matrix4 + Points + Line + attachMaterialFunction + pick()
@@ -314,7 +318,7 @@ if (changedPixels < 250) {
   );
 }
 console.log(
-  `[check:path] 2/3 SkinnedMesh + SkyAtmosphere + WGSL material fn + pick() OK: ${changedPixels} deformed character pixels between t=0.0s and t=0.35s`
+  `[check:path] 2/4 SkinnedMesh + SkyAtmosphere + WGSL material fn + pick() OK: ${changedPixels} deformed character pixels between t=0.0s and t=0.35s`
 );
 
 // 3. Official THREE.HDRLoader + equirectangular .hdr environment IBL
@@ -379,5 +383,110 @@ main().catch((err) => { console.error(err); throw err; });
 runShot(bin, rt, hdrJs, hdrShot, ["--size", "640x360@1", "--spp", "4", "--frames", "8"], outDir);
 const hStats = inspectPng(hdrShot, 640, 360);
 console.log(
-  `[check:path] 3/3 THREE.HDRLoader (.hdr RGBE) environment IBL OK: ${hdrShot} (640x360, lum=[${hStats.minLum},${hStats.maxLum}], mean=${hStats.meanLum.toFixed(1)})`
+  `[check:path] 3/4 THREE.HDRLoader (.hdr RGBE) environment IBL OK: ${hdrShot} (640x360, lum=[${hStats.minLum},${hStats.maxLum}], mean=${hStats.meanLum.toFixed(1)})`
 );
+
+// 4. three.js node materials (TSL) compiled into material functions
+const tslJs = join(outDir, "verify-tsl.js");
+const tslShot = join(outDir, "tsl.png");
+await bundleScript(
+  `
+import * as THREE from "three/webgpu";
+import { texture, uv, vec2, vec3, vec4, float, uniform, wgslFn, screenUV, step } from "three/tsl";
+import { ThreeRTRenderer } from "@threert/three/tsl";
+
+const renderer = new ThreeRTRenderer({ antialias: true });
+renderer.setPixelRatio(1);
+renderer.setSize(window.innerWidth, window.innerHeight);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+const camera = new THREE.PerspectiveCamera(30, window.innerWidth / window.innerHeight, 0.1, 100);
+camera.position.set(0, 0, 6);
+camera.lookAt(0, 0, 0);
+
+// Nothing lights the panels: what is seen of each is what its emission node says.
+// (Two rows of five: column 0..4, row 0 the upper.)
+const panel = (column, row, set) => {
+  const m = new THREE.MeshStandardNodeMaterial();
+  m.colorNode = vec4(0, 0, 0, 1);
+  m.roughnessNode = float(1);
+  set(m);
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.9, 0.9), m);
+  mesh.position.set((column - 2) * 1.1, row === 0 ? 0.55 : -0.55, 0);
+  scene.add(mesh);
+  return m;
+};
+panel(0, 0, (m) => { m.emissiveNode = vec3(1, 0, 0); });
+const halves = wgslFn("fn halves(at: vec2<f32>) -> vec3<f32> { return select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 1.0, 0.0), at.x < 0.5); }");
+panel(1, 0, (m) => { m.emissiveNode = halves({ at: uv() }); });
+// Two rows of a data texture: the first row is the bottom one (flipY false), as three.js draws it.
+const rows = new THREE.DataTexture(new Uint8Array([255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255]), 2, 2);
+rows.colorSpace = THREE.SRGBColorSpace;
+rows.magFilter = rows.minFilter = THREE.NearestFilter;
+rows.needsUpdate = true;
+panel(2, 0, (m) => { m.emissiveNode = texture(rows, uv()).rgb; });
+const tint = uniform(new THREE.Color(0, 1, 0));
+panel(3, 0, (m) => { m.emissiveNode = tint; });
+// Screen space is not a hit's: the slot is left out, and the material's own emissive colour is what shows.
+const kept = panel(4, 0, (m) => { m.emissiveNode = vec3(screenUV, 1); });
+kept.emissive.set(1, 1, 0);
+kept.name = "screen_space";
+// Which way v runs. A node that reads uv().y: green above the middle, blue below.
+panel(0, 1, (m) => { m.emissiveNode = vec3(0, step(0.5, uv().y), step(uv().y, 0.5)); });
+// A lookup scaled along v: the lower half of the texture, its first row, over the whole panel.
+panel(1, 1, (m) => { m.emissiveNode = texture(rows, uv().mul(vec2(1, 0.5))).rgb; });
+
+let frame = 0;
+renderer.setAnimationLoop(() => {
+  if (++frame === 6) tint.value.set(1, 0, 1); // a uniform changed while running: no compile, the parameters only
+  renderer.render(scene, camera);
+});
+`,
+  tslJs
+);
+
+runShot(bin, rt, tslJs, tslShot, ["--size", "640x360@1", "--spp", "4", "--frames", "30"], outDir);
+const tslPng = PNG.sync.read(readFileSync(tslShot));
+/** Where a panel is in the scene (as the script above places it). */
+const at = (column: number, row: number, dx = 0, dy = 0): [number, number] => [(column - 2) * 1.1 + dx, (row === 0 ? 0.55 : -0.55) + dy];
+/** The mean colour of a square of the picture around a point given in the scene's units (the camera is 6 away, 30 degrees). */
+const meanAt = (x: number, y: number): [number, number, number] => {
+  const halfH = 6 * Math.tan((15 * Math.PI) / 180);
+  const cx = Math.round((x / (halfH * (640 / 360)) * 0.5 + 0.5) * 640);
+  const cy = Math.round((-y / halfH * 0.5 + 0.5) * 360);
+  const sum = [0, 0, 0];
+  let n = 0;
+  for (let py = cy - 8; py <= cy + 8; py++) {
+    for (let px = cx - 8; px <= cx + 8; px++) {
+      const o = (py * tslPng.width + px) * 4;
+      sum[0] += tslPng.data[o]!;
+      sum[1] += tslPng.data[o + 1]!;
+      sum[2] += tslPng.data[o + 2]!;
+      n++;
+    }
+  }
+  return [sum[0]! / n, sum[1]! / n, sum[2]! / n];
+};
+/** `on` are the channels that must be lit, the others must be well under them. */
+const expectColour = (label: string, at: [number, number], on: number[]) => {
+  const c = meanAt(at[0], at[1]);
+  const lit = Math.min(...on.map((k) => c[k]!));
+  const dark = Math.max(0, ...[0, 1, 2].filter((k) => !on.includes(k)).map((k) => c[k]!));
+  if (lit < 60 || dark > lit * 0.5) {
+    throw new Error(`${tslShot}: ${label}: expected channels [${on.map((k) => "rgb"[k]).join("")}] lit and the others dark, got rgb(${c.map((v) => v.toFixed(0)).join(", ")})`);
+  }
+};
+expectColour("a constant emission node (red)", at(0, 0), [0]);
+expectColour("a WGSL function, where uv.x < 0.5 (green)", at(1, 0, -0.22), [1]);
+expectColour("a WGSL function, where uv.x >= 0.5 (blue)", at(1, 0, 0.22), [2]);
+expectColour("a data texture's first row, at the bottom (red)", at(2, 0, 0, -0.22), [0]);
+expectColour("a data texture's second row, at the top (blue)", at(2, 0, 0, 0.22), [2]);
+expectColour("a uniform changed while running (green -> magenta)", at(3, 0), [0, 2]);
+expectColour("a slot that is not compiled leaves the standard material (yellow)", at(4, 0), [0, 1]);
+expectColour("uv().y read by a node, above the middle (green)", at(0, 1, 0, 0.22), [1]);
+expectColour("uv().y read by a node, below the middle (blue)", at(0, 1, 0, -0.22), [2]);
+expectColour("a lookup scaled along v, at the top (the first row: red)", at(1, 1, 0, 0.3), [0]);
+expectColour("a lookup scaled along v, at the bottom (the first row: red)", at(1, 1, 0, -0.3), [0]);
+console.log(`[check:path] 4/4 node materials (TSL) as material functions OK: ${tslShot} (constant, wgslFn, texture rows, live uniform, dropped slot, the direction of v)`);
+
