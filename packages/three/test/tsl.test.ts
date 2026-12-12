@@ -133,6 +133,16 @@ test("a slot that needs what a hit does not have is left to the standard materia
   const moved = compileNodeMaterial(standard((m) => { m.positionNode = positionLocal.add(normalLocal.mul(0.1)); m.outputNode = vec4(1, 0, 1, 1); m.roughnessNode = float(0.5); }));
   assert.deepEqual(moved.used, ["roughnessNode"]);
   assert.deepEqual(moved.dropped.map((d) => d.slot).sort(), ["outputNode", "positionNode"]);
+
+  // A slot of a material type the compiler has nothing for is named too, not passed over.
+  const coated = new THREE.MeshPhysicalNodeMaterial();
+  coated.roughnessNode = float(0.5);
+  coated.clearcoatNode = float(1);
+  const sprite = new THREE.SpriteNodeMaterial();
+  sprite.colorNode = vec4(1, 0, 0, 1);
+  sprite.scaleNode = float(2);
+  assert.deepEqual(compileNodeMaterial(coated).dropped, [{ slot: "clearcoatNode", needs: ["a slot the compiler does not know"] }]);
+  assert.deepEqual(compileNodeMaterial(sprite).dropped, [{ slot: "scaleNode", needs: ["a slot the compiler does not know"] }]);
 });
 
 test("materials with the same nodes share one function; hasNodeSlots tells a node material with a surface slot", () => {

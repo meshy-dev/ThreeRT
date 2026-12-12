@@ -224,6 +224,14 @@ export function compileNodeMaterial(material: THREE.Material): CompiledNodeMater
   for (const slot of NO_SLOT) {
     if (source[slot] !== null && source[slot] !== undefined) dropped.push({ slot, needs: ["a slot a material function does not have"] });
   }
+  // Any other slot a material type has (a sprite's scaleNode, the physical material's clearcoatNode, mrtNode): said,
+  // not passed over in silence.
+  for (const slot in source) {
+    const node = source[slot];
+    if (!slot.endsWith("Node") || node === null || typeof node !== "object" || node.isNode !== true) continue;
+    if (SLOTS.some(([known]) => known === slot) || NO_SLOT.includes(slot)) continue;
+    dropped.push({ slot, needs: ["a slot the compiler does not know"] });
+  }
 
   // (`hit`, not `i`: three.js names a loop's counter `i`.)
   let helpers: string = used.length > 0 ? builder.getCodes("fragment") : "";
