@@ -93,6 +93,7 @@ const F_HMEDIA: u32 = 131072u; // homogeneous media (water): live attenuation of
 const F_AERIAL: u32 = 16777216u; // the sky's aerial perspective (aerial_tr) on segments ending on a surface
 const F_PROC: u32 = 262144u; // procedural geometry (ProceduralMesh): AABB candidates in every query, `surface_proc`
 const F_TINT: u32 = 524288u; // instance colours: OBJECT_STRIDE 4, `obj_tint`
+const F_OBJECT: u32 = 8388608u; // a material function reads the object's own space: OBJECT_STRIDE 7, `object_matrix`
 const F_UNLIT: u32 = 1048576u; // MeshBasicMaterial (MAT_UNLIT)
 const F_BACKGROUND: u32 = 2097152u; // scene.background (`sky_mis`)
 const F_VCOLOR: u32 = 4194304u; // vertex colours (`vcolor`)

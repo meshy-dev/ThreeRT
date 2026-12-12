@@ -674,6 +674,9 @@ pub const F_PROC: u32 = 262144;
 /// Instance colours (`InstancedMesh.setColorAt`): object entries of 4 vec4s, the base colour times the 4th
 /// (`scene::object_stride`).
 pub const F_TINT: u32 = 524288;
+/// A material function reads the object's own space (`Scene::object_space`): the object table holds each object's
+/// world matrix (`scene::object_stride` 7), which the kernel's `object_matrix` reads.
+pub const F_OBJECT: u32 = 1 << 23;
 /// three.js MeshBasicMaterial (`scene::MAT_UNLIT`): seen by camera rays, lit by nothing, lighting nothing.
 pub const F_UNLIT: u32 = 1 << 20;
 /// three.js `scene.background`: camera rays that miss see `Params::background`.
@@ -755,7 +758,7 @@ pub fn instance_features(scene: &Scene) -> u32 {
     // (F_GRID also for a volume function that calls `vgrid` on a node without a grid: it reads zeros.)
     let grid = !scene.grids.is_empty() || (!scene.media.is_empty() && scene.volume_fns.iter().any(|(_, code, helpers)| code.contains("vgrid(") || helpers.contains("vgrid(")));
     let media = if scene.media.is_empty() { 0 } else { F_MEDIA } | if scene.media.iter().any(|m| m.a[2] != 0) { F_HMEDIA } else { 0 } | if grid { F_GRID } else { 0 };
-    let particles = if scene.particles.iter().any(|p| !p.translucent) || !scene.gpu_particles.is_empty() { F_PEMIT } else { 0 } | if scene.procs.is_empty() { 0 } else { F_PROC } | if scene.tinted { F_TINT } else { 0 } | if scene.gpu_vcolors.is_empty() { 0 } else { F_VCOLOR } | if light_tiles_on() && scene.lights.iter().filter(|l| l.pos[3] != 0.0 && l.ext[3] >= 0.5).count() > RIS_EXACT { F_LISTS } else { 0 };
+    let particles = if scene.particles.iter().any(|p| !p.translucent) || !scene.gpu_particles.is_empty() { F_PEMIT } else { 0 } | if scene.procs.is_empty() { 0 } else { F_PROC } | if scene.tinted { F_TINT } else { 0 } | if scene.object_space { F_OBJECT } else { 0 } | if scene.gpu_vcolors.is_empty() { 0 } else { F_VCOLOR } | if light_tiles_on() && scene.lights.iter().filter(|l| l.pos[3] != 0.0 && l.ext[3] >= 0.5).count() > RIS_EXACT { F_LISTS } else { 0 };
     if scene.gpu_instances.is_empty() {
         return media | particles;
     }
@@ -802,7 +805,7 @@ pub fn features_of(ms: &[crate::scene::GpuMaterial], environment: u32, textures:
         f |= F_MIRROR;
     }
     if let Some(mask) = std::env::var("THREERT_FEATURES").ok().and_then(|v| v.parse::<u32>().ok()) {
-        f &= mask | F_INST | F_PROC | F_TINT; // not optional: they say what the instances' records / the object table hold
+        f &= mask | F_INST | F_PROC | F_TINT | F_OBJECT; // not optional: they say what the instances' records / the object table hold
     }
     // Features compiled in although the scene does not use them (the perf smoke's cost of a contract compiled in but off).
     if let Some(on) = std::env::var("THREERT_FEATURES_ON").ok().and_then(|v| v.parse::<u32>().ok()) {

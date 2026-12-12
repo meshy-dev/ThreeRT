@@ -1519,6 +1519,8 @@ impl LiveCore {
             let st = self.sc.tables.stride;
             let o = &mut self.sc.tables.objects[inst.object as usize * st];
             (o[0], o[1], o[2]) = (pivot.x, pivot.y, pivot.z);
+            // (The space of the object: its node's matrix, an instanced object's copy's too: `scene::in_space`.)
+            scene::set_object_space(&mut self.sc.tables.objects, inst.object as usize * st, st, scene::drawn_world(world, node));
             // (Unseen while it has no size, or its object is hidden: `Instance::masked`. Its row's power follows.)
             let unseen = gone || !world.shown(node);
             let flipped = inst.hidden != unseen;
@@ -2243,7 +2245,7 @@ impl LiveCore {
                 let (mut rec, entry) = if procedural {
                     let p = &mut sc.procs[first + i];
                     (p.world, p.hidden) = (wm, hidden);
-                    (p.gpu(old.info[0]), p.entry(n.power, t.custom(i, n.custom), t.color(i)))
+                    (p.gpu(old.info[0]), scene::in_space(p.entry(n.power, t.custom(i, n.custom), t.color(i)), m))
                 } else {
                     let inst = &mut sc.instances[first + i];
                     if !top.has_mesh(inst.mesh) {
@@ -2256,7 +2258,7 @@ impl LiveCore {
                     casts = scene::rows_cast(mine, n.cast_shadow);
                     empty = scene::rows_empty(mine, &sc.tables.materials);
                     let (lo, hi) = im.placed_bounds(wm);
-                    let row = scene::object_row(wm.transform_point3(glam::Vec3::ZERO), n.power, hi - lo, t.custom(i, n.custom), t.color(i));
+                    let row = scene::in_space(scene::object_row(wm, n.power, hi - lo, t.custom(i, n.custom), t.color(i)), m);
                     if emits {
                         // Its emitters as it is placed now (their triangles on the GPU: `fill_moved` below).
                         let run = emitter_run(&sc.tables.emitter_tris, &sc.instances, (rec0 + i) as u32);
@@ -2324,6 +2326,7 @@ impl LiveCore {
             let st = self.sc.tables.stride;
             let o = &mut self.sc.tables.objects[p.object as usize * st];
             (o[0], o[1], o[2]) = (pivot.x, pivot.y, pivot.z);
+            scene::set_object_space(&mut self.sc.tables.objects, p.object as usize * st, st, w);
             if let Some(accel) = self.sc.up.accel.as_mut() {
                 if let Some(t) = accel.tlas[i].as_mut() {
                     t.transform = gpu::tlas_rows(w);
@@ -2378,6 +2381,7 @@ impl LiveCore {
             if let Some(object) = self.sc.tables.retained.proxies.get(id).and_then(|p| p.object) {
                 let o = &mut self.sc.tables.objects[object as usize * self.sc.tables.stride];
                 (o[0], o[1], o[2]) = (pivot.x, pivot.y, pivot.z);
+                scene::set_object_space(&mut self.sc.tables.objects, object as usize * self.sc.tables.stride, self.sc.tables.stride, m);
             }
         }
         for (id, m, first_move) in worlds {
@@ -3028,7 +3032,7 @@ impl LiveCore {
                         edit.rebind |= pass.set_job(&g.device, q, slot as usize, vfirst as u32, nv as u32, source, palette_len);
                         let inst = scene::Instance { mesh, world: m, object: object as u32, cast_shadow: scene::rows_cast(&mine, o.cast_shadow), name: o.name.clone(), sub: None, hidden: false, masked: false, first_emitter: 0, rows: 0, bits: scene::rows_bits(&mine) | scene::INST_DEFORMS, prev: prev as u32, verts: 0 };
                         let (lo, hi) = im.placed_bounds(m);
-                        let entry = scene::object_row(m.transform_point3(glam::Vec3::ZERO), o.power, hi - lo, o.custom, [1.0; 3]);
+                        let entry = scene::object_row(m, o.power, hi - lo, o.custom, [1.0; 3]);
                         (None, Placed::Skinned(inst, mine, slot), entry)
                     } else if let Some(a) = animation {
                         let parts = nodes.is_none().then(|| tables.retained.rigid_meshes.get(&(uri.clone(), scene::rigid_pose_key(a)))).flatten().ok_or("an animated model that is no rigid one of the scene's with this pose's nodes (its meshes are a build's to make)")?.clone();
@@ -3053,7 +3057,7 @@ impl LiveCore {
                         for &(_, mesh) in &parts {
                             *edit.users.entry(mesh).or_default() += 1;
                         }
-                        let entry = scene::object_row(m.transform_point3(glam::Vec3::ZERO), o.power, (hi - lo).max(glam::Vec3A::ZERO), o.custom, [1.0; 3]);
+                        let entry = scene::object_row(m, o.power, (hi - lo).max(glam::Vec3A::ZERO), o.custom, [1.0; 3]);
                         (None, Placed::Parts(placed), entry)
                     } else {
                         let mesh = match tables.retained.model_mesh.get(&(key.clone(), nodes.clone())).copied() {
@@ -3134,7 +3138,7 @@ impl LiveCore {
                         }
                         let inst = scene::Instance { mesh, world: m, object: object as u32, cast_shadow: scene::rows_cast(&mine, o.cast_shadow), name: o.name.clone(), sub: None, hidden: false, masked: false, first_emitter: 0, rows: 0, bits: scene::rows_bits(&mine), prev: 0, verts: 0 };
                         let (lo, hi) = im.placed_bounds(m);
-                        let entry = scene::object_row(m.transform_point3(glam::Vec3::ZERO), o.power, hi - lo, o.custom, [1.0; 3]);
+                        let entry = scene::object_row(m, o.power, hi - lo, o.custom, [1.0; 3]);
                         (at, Placed::Mesh(inst, mine), entry)
                     }
                 }
@@ -3289,7 +3293,7 @@ impl LiveCore {
                             let empty = tables.materials.get(mat as usize).is_some_and(scene::material_empty);
                             top.place(r0 + i, mesh, wm, inst.cast_shadow, hidden || empty);
                             let (lo, hi) = im.placed_bounds(wm);
-                            let entry = scene::copy_row(scene::object_row(wm.transform_point3(glam::Vec3::ZERO), o.power, hi - lo, t.custom(i, o.custom), t.color(i)), emits && hidden);
+                            let entry = scene::copy_row(scene::in_space(scene::object_row(wm, o.power, hi - lo, t.custom(i, o.custom), t.color(i)), m), emits && hidden);
                             w_objects.put(((o0 + i) * st * 16) as u64, bytemuck::cast_slice(&entry[..st]));
                             tables.objects[(o0 + i) * st..(o0 + i + 1) * st].copy_from_slice(&entry[..st]);
                             instances[r0 + i] = inst;
@@ -3312,7 +3316,7 @@ impl LiveCore {
                     }
                     let inst = scene::Instance { mesh, world: m, object: object as u32, cast_shadow: scene::rows_cast(&mine, o.cast_shadow), name: o.name.clone(), sub: None, hidden: unseen, masked: unseen, first_emitter: 0, rows: 0, bits: scene::rows_bits(&mine), prev: 0, verts: 0 };
                     let (lo, hi) = im.placed_bounds(m);
-                    let entry = scene::object_row(m.transform_point3(glam::Vec3::ZERO), if unseen { 0.0 } else { o.power }, hi - lo, o.custom, [1.0; 3]);
+                    let entry = scene::object_row(m, if unseen { 0.0 } else { o.power }, hi - lo, o.custom, [1.0; 3]);
                     (at, Placed::Mesh(inst, mine), entry)
                 }
                 _ => return Err("not an object an edit places".into()),

@@ -62,7 +62,13 @@ const shows = (v: string) => `o.emissive = (${v}).rgb * base.emissive;\n    o.ba
  * The vertex attributes a hit carries (`hit` is the function's `i`). The engine keeps a mesh's uv with v down (it
  * turns three.js's over when it takes the mesh in, and a texture with it): three.js's own is 1 - v of it.
  */
-const ATTRIBUTES: Record<string, [code: string, type: string]> = { uv: ["vec2<f32>(hit.uv.x, 1.0 - hit.uv.y)", "vec2"], normal: ["hit.n", "vec3"] };
+const ATTRIBUTES: Record<string, [code: string, type: string]> = {
+  uv: ["vec2<f32>(hit.uv.x, 1.0 - hit.uv.y)", "vec2"],
+  // The mesh's own position and normal: the hit's, taken back to the object's space by the object's matrix (the
+  // kernel's `object_local_...`; a scene with a function that calls them keeps each object's matrix).
+  position: ["object_local_position(hit)", "vec3"],
+  normal: ["object_local_normal(hit)", "vec3"],
+};
 /** three.js's texture coordinate -> the engine's, for a lookup (a helper of the function that samples a texture). */
 const TO_ENGINE_UV = "fn engine_uv ( uv : vec2<f32> ) -> vec2<f32> { return vec2<f32>( uv.x, 1.0 - uv.y ); }\n";
 
@@ -91,11 +97,17 @@ function hitInputs(builder: any): [Node, () => Node][] {
     ["time", e("hit.time", "float")],
     // The colour after lighting is the path tracer's to make: a final colour that is made from it cannot be compiled.
     ["output", () => { builder.missing("the lit colour (output)"); return T.expression("vec4<f32>(0.0)", "vec4"); }],
-    // A value three.js keeps for each object is not a material's: the function has the material's parameters, and of
-    // the object its pivot and bounds.
-    ...["modelWorldMatrix", "modelWorldMatrixInverse", "modelViewMatrix"].map((name): [string, () => Node] => [name, () => { builder.missing(`${name} (a matrix of each object)`); return T.expression("mat4x4<f32>()", "mat4"); }]),
-    ["modelNormalMatrix", () => { builder.missing("modelNormalMatrix (a matrix of each object)"); return T.expression("mat3x3<f32>()", "mat3"); }],
-    ...["modelPosition", "modelScale", "modelDirection", "modelViewPosition"].map((name): [string, () => Node] => [name, () => { builder.missing(`${name} (a value of each object)`); return T.expression("vec3<f32>(0.0)", "vec3"); }]),
+    // What three.js keeps for each object: the object's matrix is the engine's own (`object_matrix`), its position
+    // the object's pivot, its scale the lengths of the matrix's columns.
+    ["modelWorldMatrix", e("object_matrix(hit)", "mat4")],
+    ["modelPosition", e("hit.op", "vec3")],
+    ["modelScale", e("vec3<f32>(length(object_matrix(hit)[0].xyz), length(object_matrix(hit)[1].xyz), length(object_matrix(hit)[2].xyz))", "vec3")],
+    ["modelWorldMatrixInverse", e("object_matrix_inverse(hit)", "mat4")],
+    // (three.js's takes a normal to view space, which here has the world's axes.)
+    ["modelNormalMatrix", e("object_normal_matrix(hit)", "mat3")],
+    // The others are made with the camera's matrix.
+    ["modelViewMatrix", () => { builder.missing("modelViewMatrix (a matrix made with the camera's)"); return T.expression("mat4x4<f32>()", "mat4"); }],
+    ...["modelDirection", "modelViewPosition"].map((name): [string, () => Node] => [name, () => { builder.missing(`${name} (a value of each object)`); return T.expression("vec3<f32>(0.0)", "vec3"); }]),
   ];
   return list.filter(([name]) => T[name] !== undefined && T[name] !== null).map(([name, f]) => [T[name], f]);
 }

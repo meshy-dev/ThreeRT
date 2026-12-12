@@ -6,7 +6,7 @@ import test from "node:test";
 import * as THREE from "three/webgpu";
 import {
   Fn, If, Loop, attribute, cameraPosition, color, cubeTexture, dot, float, fwidth, matcapUV, mix, modelWorldMatrix, mx_noise_float, normalLocal, normalMap,
-  normalWorld, oneMinus, output, positionLocal, positionViewDirection, positionWorld, pow, reflectVector, screenUV, sin, step, texture, time, uniform, uv, vec2, vec3,
+  normalWorld, oneMinus, output, positionLocal, modelViewMatrix, modelPosition, modelScale, modelWorldMatrixInverse, modelNormalMatrix, positionViewDirection, positionWorld, pow, reflectVector, screenUV, sin, step, texture, time, uniform, uv, vec2, vec3,
   vec4, vertexColor, wgslFn,
 } from "three/tsl";
 import { ThreeRTRenderer, type MaterialDesc, type NodeMaterialFrame, type PathEngine } from "../src/index.ts";
@@ -118,8 +118,7 @@ test("a slot that needs what a hit does not have is left to the standard materia
     ["vertex colours", (m) => { m.colorNode = vertexColor(); }, /vertex attribute "color"/],
     ["a custom attribute", (m) => { m.colorNode = vec4(attribute("aTint", "vec3"), 1); }, /vertex attribute "aTint"/],
     ["a second uv set", (m) => { m.colorNode = texture(new THREE.Texture(), uv(1)); }, /vertex attribute "uv1"/],
-    ["the object's own position", (m) => { m.colorNode = vec4(positionLocal, 1); }, /vertex attribute "position"/],
-    ["a matrix of each object", (m) => { m.colorNode = vec4(modelWorldMatrix.mul(vec4(0, 1, 0, 0)).xyz, 1); }, /modelWorldMatrix/],
+    ["a matrix made with the camera's", (m) => { m.colorNode = vec4(modelViewMatrix.mul(vec4(0, 1, 0, 0)).xyz, 1); }, /modelViewMatrix/],
     ["a cube texture", (m) => { m.colorNode = cubeTexture(cube, reflectVector); }, /cube/],
   ];
   for (const [label, set, needs] of cases) {
@@ -145,6 +144,22 @@ test("a slot that needs what a hit does not have is left to the standard materia
   sprite.scaleNode = float(2);
   assert.deepEqual(compileNodeMaterial(coated).dropped, [{ slot: "clearcoatNode", needs: ["a slot the compiler does not know"] }]);
   assert.deepEqual(compileNodeMaterial(sprite).dropped, [{ slot: "scaleNode", needs: ["a slot the compiler does not know"] }]);
+});
+
+test("the object's own space is the engine's: the hit taken back by the object's matrix", () => {
+  const local = compileNodeMaterial(standard((m) => { m.colorNode = vec4(positionLocal, 1); m.roughnessNode = normalLocal.y.abs(); }));
+  assert.deepEqual(local.used, ["colorNode", "roughnessNode"]);
+  assert.deepEqual(local.dropped, []);
+  assert.match(flat(local.code), /o\.base = \(vec4<f32>\( object_local_position\(hit\), 1\.0 \)\)\.rgb;/);
+  assert.match(flat(local.code), /normalLocal = object_local_normal\(hit\); o\.roughness = abs\( normalLocal\.y \);/);
+  const placed = compileNodeMaterial(standard((m) => { m.colorNode = vec4(modelWorldMatrix.mul(vec4(0, 1, 0, 0)).xyz, 1); m.emissiveNode = modelPosition.mul(modelScale); }));
+  assert.deepEqual(placed.used, ["colorNode", "emissiveNode"]);
+  assert.match(flat(placed.code), /object_matrix\(hit\) \* vec4<f32>\( 0\.0, 1\.0, 0\.0, 0\.0 \)/);
+  assert.match(flat(placed.code), /hit\.op \* vec3<f32>\(length\(object_matrix\(hit\)\[0\]\.xyz\)/);
+  const back = compileNodeMaterial(standard((m) => { m.colorNode = vec4(modelWorldMatrixInverse.mul(vec4(positionWorld, 1)).xyz, 1); m.normalNode = modelNormalMatrix.mul(normalLocal); }));
+  assert.deepEqual(back.used, ["colorNode", "normalNode"]);
+  assert.match(flat(back.code), /object_matrix_inverse\(hit\) \* vec4<f32>\( hit\.wp, 1\.0 \)/);
+  assert.match(flat(back.code), /object_normal_matrix\(hit\) \* /);
 });
 
 test("a material that says the colour it shows is the unlit material with that colour", () => {
