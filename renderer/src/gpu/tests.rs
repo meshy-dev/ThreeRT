@@ -45,7 +45,7 @@ fn feature_bits_are_distinct() {
     let all = [
         ("F_MASKED", F_MASKED), ("F_FOG", F_FOG), ("F_VOLUME", F_VOLUME), ("F_TEX", F_TEX), ("F_FUNC", F_FUNC),
         ("F_GLASS", F_GLASS), ("F_COAT", F_COAT), ("F_INST", F_INST), ("F_MEDIA", F_MEDIA), ("F_PEMIT", F_PEMIT),
-        ("F_HMEDIA", F_HMEDIA), ("F_PROC", F_PROC), ("F_TINT", F_TINT), ("F_UNLIT", F_UNLIT), ("F_BACKGROUND", F_BACKGROUND),
+        ("F_HMEDIA", F_HMEDIA), ("F_PROC", F_PROC), ("F_TINT", F_TINT), ("F_OBJECT", F_OBJECT), ("F_UNLIT", F_UNLIT), ("F_BACKGROUND", F_BACKGROUND),
         ("F_VCOLOR", F_VCOLOR), ("F_AERIAL", F_AERIAL), ("F_GRID", F_GRID), ("F_LISTS", F_LISTS), ("F_IFUNC", F_IFUNC), ("F_IGLASS", F_IGLASS),
         ("F_DEFORM", F_DEFORM), ("F_PART", F_PART), ("F_MIRROR", F_MIRROR),
     ];
@@ -495,19 +495,20 @@ fn wgpu_takes_bind_group_entries_in_any_order() {
 }
 
 /// A scene's features other than units are `FEAT` bits, not source: the kernel's text is the same for each, and
-/// what they switch is fixed when a pipeline sets `FEAT` (naga's override processing; `OBJECT_STRIDE` from F_TINT).
+/// what they switch is fixed when a pipeline sets `FEAT` (naga's override processing; `OBJECT_STRIDE` from F_TINT and
+/// F_OBJECT).
 #[test]
 fn scene_features_are_feat_bits() {
     let t = kernel_template();
     let v = |f: u32| kernel_wgsl(&t, &KernelVariant::new(false, KernelSwitches::default(), f));
     let base = v(0);
-    for f in [F_TINT, F_UNLIT, F_BACKGROUND, F_VCOLOR, F_GRID] {
+    for f in [F_TINT, F_OBJECT, F_UNLIT, F_BACKGROUND, F_VCOLOR, F_GRID] {
         assert_eq!(v(f), base, "{f:#x}");
     }
     assert_ne!(v(F_UNITS), base);
     let m = naga::front::wgsl::parse_str(&base).unwrap();
     let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&m).unwrap();
-    for (feat, stride) in [(0, 3.0), (F_TINT, 4.0)] {
+    for (feat, stride) in [(0, 3.0), (F_TINT, 4.0), (F_OBJECT, 7.0), (F_OBJECT | F_TINT, 7.0)] {
         let c = naga::back::PipelineConstants::from([("LIVE".to_string(), 0.0), ("FEAT".to_string(), feat as f64)]);
         let (m, _) = naga::back::pipeline_constants::process_overrides(&m, &info, None, &c).unwrap();
         let (_, k) = m.constants.iter().find(|(_, k)| k.name.as_deref() == Some("OBJECT_STRIDE")).expect("OBJECT_STRIDE");

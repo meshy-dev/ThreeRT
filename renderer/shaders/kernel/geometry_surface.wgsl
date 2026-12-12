@@ -550,6 +550,7 @@ struct MatIn {
     power: f32,      // instance power (UE "Power"): scale the emission by it
     near: bool,      // seen directly or in mirror-like reflections (puddles, glass): where fine detail shows
     custom: vec4<f32>, // per-instance data (UE PerInstanceCustomData): the object's `customData`, or its particle's
+    object: u32,     // the object, for `object_matrix` and the `object_local_...` helpers
 };
 
 struct MatOut {
@@ -589,6 +590,57 @@ fn ue_pos(p: vec3<f32>) -> vec3<f32> { return vec3<f32>(p.x, p.z, p.y) * 100.0; 
 fn ue_vec(v: vec3<f32>) -> vec3<f32> { return vec3<f32>(v.x, v.z, v.y); }
 fn from_ue_vec(v: vec3<f32>) -> vec3<f32> { return vec3<f32>(v.x, v.z, v.y); }
 
+// The object's own space, for material functions (three.js `modelWorldMatrix`, `positionLocal`, `normalLocal`). A scene
+// has the matrices where one of its functions calls these (scene.rs `object_space`, F_OBJECT): an object's world matrix
+// as it stands this frame, an instanced object's copy's its own.
+fn object_matrix(i: MatIn) -> mat4x4<f32> {
+    let k = i.object * OBJECT_STRIDE + 4u;
+    return transpose(mat4x4<f32>(object_at(k), object_at(k + 1u), object_at(k + 2u), vec4<f32>(0.0, 0.0, 0.0, 1.0)));
+}
+// A world direction in the object's space, as a normal is taken there (by the matrix's transpose), not normalized.
+fn object_local_vector(i: MatIn, v: vec3<f32>) -> vec3<f32> {
+    let m = object_matrix(i);
+    return vec3<f32>(dot(m[0].xyz, v), dot(m[1].xyz, v), dot(m[2].xyz, v));
+}
+// The point in the object's space (the inverse of its matrix; the point itself where the matrix has no inverse).
+fn object_local_point(i: MatIn, p: vec3<f32>) -> vec3<f32> {
+    let m = object_matrix(i);
+    let c0 = m[0].xyz;
+    let c1 = m[1].xyz;
+    let c2 = m[2].xyz;
+    let det = dot(c0, cross(c1, c2));
+    if (abs(det) < 1e-20) { return p; }
+    let q = p - m[3].xyz;
+    return vec3<f32>(dot(cross(c1, c2), q), dot(cross(c2, c0), q), dot(cross(c0, c1), q)) / det;
+}
+// The inverse of the object's matrix (the identity where it has none), and the matrix that takes a normal of the
+// object's space to the world: the inverse's transpose (three.js `modelWorldMatrixInverse`, `modelNormalMatrix`).
+fn object_matrix_inverse(i: MatIn) -> mat4x4<f32> {
+    let m = object_matrix(i);
+    let c0 = m[0].xyz;
+    let c1 = m[1].xyz;
+    let c2 = m[2].xyz;
+    let det = dot(c0, cross(c1, c2));
+    if (abs(det) < 1e-20) { return mat4x4<f32>(vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0), vec4<f32>(0.0, 0.0, 1.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0)); }
+    let r0 = cross(c1, c2) / det;
+    let r1 = cross(c2, c0) / det;
+    let r2 = cross(c0, c1) / det;
+    let t = m[3].xyz;
+    return mat4x4<f32>(vec4<f32>(r0.x, r1.x, r2.x, 0.0), vec4<f32>(r0.y, r1.y, r2.y, 0.0), vec4<f32>(r0.z, r1.z, r2.z, 0.0), vec4<f32>(-dot(r0, t), -dot(r1, t), -dot(r2, t), 1.0));
+}
+fn object_normal_matrix(i: MatIn) -> mat3x3<f32> {
+    let inv = object_matrix_inverse(i);
+    return transpose(mat3x3<f32>(inv[0].xyz, inv[1].xyz, inv[2].xyz));
+}
+// The hit in the object's space, and its normal there.
+fn object_local_position(i: MatIn) -> vec3<f32> { return object_local_point(i, i.wp); }
+fn object_local_normal(i: MatIn) -> vec3<f32> {
+    let n = object_local_vector(i, i.n);
+    let l = length(n);
+    if (l < 1e-20) { return i.n; }
+    return n / l;
+}
+
 // @material-functions-begin
 fn material_function(f: i32, i: MatIn, m: Material, base: MatOut) -> MatOut { return base; }
 fn translucent_material_function(f: i32, i: MatIn, m: Material, base: MatOut) -> MatOut { return base; }
@@ -598,8 +650,8 @@ fn emissive_material_function(f: i32, i: MatIn, m: Material, base: MatOut) -> Ma
 
 fn object_of(a: TriAttr) -> u32 { return bitcast<u32>(a.x.y); }
 // vec4s per object (scene.rs OBJECT_STRIDE): (pivot, power), (bounds size, time of the last power edit), per-instance
-// data (`MatIn.custom`).
-override OBJECT_STRIDE: u32 = select(3u, 4u, (FEAT & F_TINT) != 0u);
+// data (`MatIn.custom`); with F_TINT a colour; with F_OBJECT the colour and the three rows of the object's world matrix.
+override OBJECT_STRIDE: u32 = select(select(3u, 4u, (FEAT & F_TINT) != 0u), 7u, (FEAT & F_OBJECT) != 0u);
 // An instanced object's instance colour (three.js `instanceColor`), white for every other object.
 fn obj_tint(oi: u32) -> vec3<f32> { return object_at(oi * OBJECT_STRIDE + 3u).rgb; }
 // Instance power (UE material "Power", scripts animate it): scales the emission of everything the node draws.
@@ -636,7 +688,7 @@ fn mat_in_at(ti: u32, inst: u32, part: u32, u: f32, v: f32, view: vec3<f32>, lod
     let oi = object_of(a);
     return MatIn(p, n, ng, t, cross(n, t) * tw.w, mesh_uv(a, m, u, v), mesh_lod(mesh_density(e1, e2, a, m), 1.0, 1.0), view, object_at(oi * OBJECT_STRIDE).xyz, object_at(oi * OBJECT_STRIDE + 1u).xyz,
                  P.time.x, P.time.y, P.time.z, lod, cur_depth, object_at(oi * OBJECT_STRIDE).w, cur_depth == 0u || mirror_path,
-                 object_at(oi * OBJECT_STRIDE + 2u));
+                 object_at(oi * OBJECT_STRIDE + 2u), oi);
 }
 
 // three.js `toneMapped: false` (MAT_NO_TONEMAP): what such a material shows is a display value, so where the camera
@@ -837,7 +889,7 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
         let i = MatIn(p, select(-nv, nv, dot(nv, ng) >= 0.0), ng, t, b, mesh_uv(a, m, h.u, h.v), mesh_lod(density, 1.0, 1.0), -d,
                       object_at(oi * OBJECT_STRIDE).xyz, object_at(oi * OBJECT_STRIDE + 1u).xyz, P.time.x, P.time.y, P.time.z,
                       log2(max(width, 1e-7)) - 0.5 * log2(max(abs(dot(ng, d)), 1e-3)) + select(0.0, 2.5, fast_sec), cur_depth, object_at(oi * OBJECT_STRIDE).w, near,
-                      object_at(oi * OBJECT_STRIDE + 2u));
+                      object_at(oi * OBJECT_STRIDE + 2u), oi);
         let r = material_function(m.tex1.w - 1, i, m, MatOut(base, rough, metal, spec, s.emissive, n, m.base_color.a, false));
         base = r.base;
         rough = r.roughness;
@@ -916,7 +968,7 @@ fn surface_proc(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
         let t = normalize(cross(a, n));
         let i = MatIn(p, n, ng, t, cross(n, t), proc_attr(h), 0.0, -d, object_at(oi * OBJECT_STRIDE).xyz, object_at(oi * OBJECT_STRIDE + 1u).xyz,
                       P.time.x, P.time.y, P.time.z, log2(max(width, 1e-7)) - 0.5 * log2(max(abs(dot(ng, d)), 1e-3)), cur_depth,
-                      object_at(oi * OBJECT_STRIDE).w, near, object_at(oi * OBJECT_STRIDE + 2u));
+                      object_at(oi * OBJECT_STRIDE).w, near, object_at(oi * OBJECT_STRIDE + 2u), oi);
         let f = material_function(m.tex1.w - 1, i, m, MatOut(base, rough, metal, spec, s.emissive, n, m.base_color.a, false));
         base = f.base;
         rough = f.roughness;
