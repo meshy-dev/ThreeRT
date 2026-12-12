@@ -75,10 +75,56 @@ renderer.setAnimationLoop(() => {
 - **`renderer.pick(u, v)`**: hardware BVH ray query returning the hit `THREE.Object3D`, world point, normal, and distance.
 - **`renderer.setRendering(request)` / `renderer.getRenderingStatus()`**: live quality preset and neural/spatial denoiser & upscaler selection (`metalfx-denoised`, `dlss-rr`, `builtin`).
 
+## Node Materials (TSL) and WGSL
+
+A three.js node material's surface slots are compiled into a material function, which the path tracer runs at every
+ray hit. Pass the compiler to the renderer; it is a separate entry so that only an application with node materials
+loads three.js's WebGPU build:
+
+```ts
+import * as THREE from "three/webgpu";
+import { texture, uv, time, vec2, uniform, wgslFn, positionWorld, float, mix } from "three/tsl";
+import { ThreeRTRenderer } from "@threert/three";
+import { compileNodeMaterial } from "@threert/three/tsl";
+
+const renderer = new ThreeRTRenderer({ nodeMaterials: compileNodeMaterial });
+
+const speed = uniform(0.1);
+const sign = new THREE.MeshStandardNodeMaterial();
+sign.colorNode = texture(map, uv().add(vec2(time.mul(speed), 0)));       // a scrolling picture
+
+const stripes = wgslFn(`fn stripes(p: vec3<f32>, k: f32) -> f32 { return step(0.5, fract(p.y * k)); }`);
+const wall = new THREE.MeshStandardNodeMaterial();
+wall.roughnessNode = mix(float(0.8), float(0.15), stripes({ p: positionWorld, k: float(4) }));   // WGSL by hand
+
+speed.value = 0.25;   // a uniform's change is sent as a parameter: nothing is compiled again
+```
+
+The same materials draw in three.js's own `WebGPURenderer`, so one scene can be previewed by a rasterizer and path
+traced here. Custom shading is TSL and WGSL only: GLSL (`ShaderMaterial`, `RawShaderMaterial`, `onBeforeCompile`) is
+not translated.
+
+What is compiled is what says what the surface is; the lighting is the path tracer's:
+
+| | |
+|---|---|
+| Slots compiled | `colorNode` (and its alpha), `opacityNode`, `roughnessNode`, `metalnessNode`, `emissiveNode`, `normalNode` |
+| Inputs at a hit | `positionWorld`, `normalWorld` / `normalView`, `positionViewDirection`, tangents, `uv()`, `time`, `cameraPosition` |
+| Nodes | math, `Fn` with `Loop` and `If`, `wgslFn`, MaterialX noise (`mx_*`), `texture()` with its repeat and offset, `normalMap()`, `matcapUV`, uniforms of float / vector / colour / matrix type |
+| Limits | 32 parameter floats (a matrix uniform takes a vec4 a column) and 8 textures a material |
+| Close, not the same | view space has the world's axes: products of two directions (a Fresnel term, a matcap) are what they were, `positionView.z` is not depth; an explicit mip level or texture gradient becomes the ray's own mip |
+| Left to the standard material | a slot that reads screen space (`screenUV`, `dFdx` / `fwidth`), a vertex attribute other than uv and normal (vertex colours, `uv(1)`, `positionLocal`, custom attributes), a value of each object (`modelWorldMatrix`, `instanceIndex`), a cube texture; and `positionNode`, `outputNode`, `lightsNode`, `envNode`, `aoNode`, `backdropNode` |
+
+A slot that cannot be compiled does not stop the others: the standard material shows in its place, the renderer warns
+once with what the slot needed, and `renderer.getNodeMaterialReport(material)` returns `{ used, dropped, approximations }`.
+A node material is compiled when it is first drawn and again when `material.needsUpdate` is set; materials with the
+same nodes share one function. Where `emissiveNode` is set the material's own `emissive` colour is not used, as in
+three.js. The compiler was written against three.js r187 (its `overrideNodes` and `inlineVaryings` context).
+
 ## Architectural Boundaries
 
 Because `ThreeRTRenderer` evaluates global illumination over a unified hardware ray-tracing BVH rather than a rasterization draw-call pipeline:
 
-- Arbitrary GLSL/WGSL raster vertex/fragment shaders (`THREE.ShaderMaterial`, `THREE.RawShaderMaterial`, custom TSL node graphs) are not executed as raster draw calls; use `MeshPhysicalMaterial` or `attachMaterialFunction()` for custom procedural hit shading.
+- Raster vertex/fragment shaders (`THREE.ShaderMaterial`, `THREE.RawShaderMaterial`, `onBeforeCompile`) are not executed. Custom shading is a node material (TSL, with `wgslFn` for WGSL by hand), whose surface slots are compiled into a material function ([above](#node-materials-tsl-and-wgsl)), or `attachMaterialFunction()` for a function written for the path tracer alone.
 - Multi-pass offscreen raster ping-pong targets (`THREE.WebGLRenderTarget` screen-space reflection/refraction/shadow-map passes) are unnecessary and treated as no-ops because shadows, reflections, refractions, and indirect bounce lighting are solved natively by the path tracer.
 - `THREE.OrthographicCamera` approximates projection via narrow-FOV perspective framing until dedicated orthographic primary ray generation is enabled.

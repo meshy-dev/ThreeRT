@@ -27,6 +27,11 @@ const mat = new MeshStandardMaterial({ name: "sign_ramen" });
 mat.shader = SIGN.with({ Intensity: 20 }, { SignTex: new Texture("assets/my-game/sign_ramen.png") });
 ```
 
+A three.js node material (TSL) becomes a material function without being written as one: `@threert/three/tsl`
+compiles its surface slots (`colorNode`, `roughnessNode`, `emissiveNode`, ...) into the body below, its uniforms into
+the parameters and its textures into the slots ([`packages/three/README.md`](../packages/three/README.md), "Node
+Materials (TSL) and WGSL").
+
 ## Standard library
 
 Most scenes need the same few materials, so `@threert/scene` ships them as Three-like constructors

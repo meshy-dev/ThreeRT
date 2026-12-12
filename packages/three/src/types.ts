@@ -309,4 +309,40 @@ export interface ThreeRTRendererParameters {
   pointSizeScale?: number;
   /** Default half-width in world units for `THREE.Line` / `THREE.LineSegments` converted into ray-traced ribbons (default `0.006`). */
   lineThickness?: number;
+  /**
+   * What compiles a three.js node material (TSL) into a material function: `compileNodeMaterial` of
+   * `@threert/three/tsl`. Without it a node material is drawn as the standard material it extends.
+   */
+  nodeMaterials?: NodeMaterialCompiler;
 }
+
+/** What a frame's uniforms may ask of (three.js's own update callbacks take the same names). */
+export interface NodeMaterialFrame {
+  camera: import("three").Camera | null;
+  scene: import("three").Scene | null;
+  renderer: unknown;
+  material: import("three").Material | null;
+  time: number;
+}
+
+/** A node material's surface slots as a material function (`@threert/three/tsl`, docs/MATERIAL_FUNCTIONS.md). */
+export interface CompiledNodeMaterial {
+  /** The function's name: a hash of its code, so materials with the same nodes share one function. */
+  name: string;
+  /** The body of `fn mf_<name>(i: MatIn, m: Material, base: MatOut) -> MatOut` (`o` is the result). */
+  code: string;
+  /** Module-scope WGSL the body calls (`wgslFn` functions, the functions three.js generates). */
+  helpers: string;
+  /** The 32 parameter floats as the material's uniforms are now. */
+  params(frame: NodeMaterialFrame): number[];
+  /** The textures of the function's slots (at most 8). */
+  textures: import("three").Texture[];
+  /** The slots compiled. */
+  used: string[];
+  /** The slots left to the standard material, each with what it needed and a hit does not have. */
+  dropped: { slot: string; needs: string[] }[];
+  /** What is carried over as something close, not the same. */
+  approximations: string[];
+}
+
+export type NodeMaterialCompiler = (material: import("three").Material) => CompiledNodeMaterial;

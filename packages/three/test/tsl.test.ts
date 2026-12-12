@@ -1,0 +1,214 @@
+// three.js node materials (TSL) compiled into material functions: what the compiler writes for a slot, what it
+// leaves to the standard material, and how the renderer sends it. No GPU here: `node tools/check-path-three.ts`
+// renders node materials on the path tracer.
+import assert from "node:assert/strict";
+import test from "node:test";
+import * as THREE from "three/webgpu";
+import {
+  Fn, If, Loop, attribute, cameraPosition, color, cubeTexture, dot, float, fwidth, matcapUV, mix, modelWorldMatrix, mx_noise_float, normalLocal, normalMap,
+  normalWorld, oneMinus, positionLocal, positionViewDirection, positionWorld, pow, reflectVector, screenUV, sin, step, texture, time, uniform, uv, vec2, vec3,
+  vec4, vertexColor, wgslFn,
+} from "three/tsl";
+import { ThreeRTRenderer, type MaterialDesc, type NodeMaterialFrame, type PathEngine } from "../src/index.ts";
+import { compileNodeMaterial, hasNodeSlots } from "../src/tsl.ts";
+
+const frame: NodeMaterialFrame = { camera: new THREE.PerspectiveCamera(), scene: null, renderer: null, material: null, time: 0 };
+const standard = (set: (m: THREE.MeshStandardNodeMaterial) => void) => { const m = new THREE.MeshStandardNodeMaterial(); set(m); return m; };
+const flat = (code: string) => code.replace(/\s+/g, " ");
+
+test("a slot is the body of a material function: inputs at the hit, uniforms as parameters, textures as slots", () => {
+  const map = new THREE.Texture();
+  map.colorSpace = THREE.SRGBColorSpace;
+  const speed = uniform(0.1);
+  const r = compileNodeMaterial(standard((m) => {
+    m.colorNode = texture(map, uv().add(vec2(time.mul(speed), 0)));
+    m.emissiveNode = color(0xff8800).mul(sin(time.mul(4)).mul(0.5).add(0.5));
+    m.roughnessNode = float(0.3);
+  }));
+  assert.deepEqual(r.used, ["colorNode", "roughnessNode", "emissiveNode"]);
+  assert.deepEqual(r.dropped, []);
+  const code = flat(r.code);
+  assert.match(code, /^ let hit = i;/);
+  assert.match(code, /msample_color\(m, hit, 0u, \( hit\.uv \+ vec2<f32>\( \( hit\.time \* m\.mp\[0\]\.x \), 0\.0 \) \), exp2\(hit\.uvd\)\)/);
+  assert.match(code, /o\.roughness = 0\.3;/);
+  assert.match(code, /o\.emissive = \(.*sin\( \( hit\.time \* 4\.0 \) \).*\) \* base\.emissive;/);
+  assert.match(code, /o\.animated = true;/, "a material that reads the clock says its shading moves");
+  assert.equal(r.textures.length, 1);
+  assert.equal(r.textures[0], map);
+  assert.equal(r.params(frame)[0], 0.1);
+  speed.value = 0.25;
+  assert.equal(r.params(frame)[0], 0.25, "a uniform's value is read each time");
+  assert.match(r.name, /^tsl_[0-9a-f]{8}$/);
+});
+
+test("uniforms pack into the function's vec4 parameters; a matrix takes a vec4 a column", () => {
+  const rim = uniform(new THREE.Color(0.25, 0.5, 1));
+  const power = uniform(3);
+  const r = compileNodeMaterial(standard((m) => {
+    m.emissiveNode = rim.mul(pow(oneMinus(dot(normalWorld, positionViewDirection).saturate()), power));
+  }));
+  assert.match(flat(r.code), /m\.mp\[0\]\.xyz \* vec3<f32>\( pow\( \( 1\.0 - clamp\( dot\( hit\.n, hit\.view \), 0\.0, 1\.0 \) \), m\.mp\[0\]\.w \) \)/);
+  assert.deepEqual(r.params(frame).slice(0, 4), [0.25, 0.5, 1, 3]);
+
+  const quads = new THREE.Texture();
+  quads.repeat.set(3, 2);
+  quads.offset.set(0.25, 0);
+  const t = compileNodeMaterial(standard((m) => { m.colorNode = texture(quads); }));
+  assert.deepEqual(t.used, ["colorNode"]);
+  assert.match(flat(t.code), /mat3x3<f32>\(m\.mp\[0\]\.xyz, m\.mp\[1\]\.xyz, m\.mp\[2\]\.xyz\)/, "a texture's own repeat and offset are a matrix of the function");
+  const p = t.params(frame);
+  assert.deepEqual([p[0], p[5], p[8], p[9]], [3, 2, 0.25, 0]);
+});
+
+test("WGSL functions and the functions three.js generates are helpers, named as this material function's own", () => {
+  const stripes = wgslFn(`fn stripes(p: vec3<f32>, k: f32) -> f32 { return step(0.5, fract(p.y * k)); }`);
+  const band = stripes({ p: positionWorld, k: float(4) }) as unknown as ReturnType<typeof float>; // (typed as a plain node)
+  const a = compileNodeMaterial(standard((m) => { m.roughnessNode = mix(float(0.8), float(0.15), band); }));
+  assert.match(a.helpers, new RegExp(`fn ${a.name}_stripes \\(`));
+  assert.match(flat(a.code), new RegExp(`${a.name}_stripes\\( hit\\.wp, 4\\.0 \\)`));
+
+  const amount = uniform(0.5);
+  const b = compileNodeMaterial(standard((m) => {
+    m.colorNode = vec4(0.8, 0.3, 0.2, 1);
+    m.opacityNode = step(amount, mx_noise_float(positionWorld.mul(3)).mul(0.5).add(0.5));
+  }));
+  assert.deepEqual(b.used, ["colorNode", "opacityNode"]);
+  assert.ok(b.helpers.length > 1000, "MaterialX noise comes with its functions");
+  assert.doesNotMatch(b.helpers, /\bfn fn\d+ \(/, "no helper keeps a name another material's could have");
+  assert.match(flat(b.code), /o\.opacity = o\.opacity \* \(step\( m\.mp\[0\]\.x,/, "three.js: the colour's alpha times the opacity");
+});
+
+test("a loop's counter does not hide the hit; branches, the camera's position, a matcap and a normal map compile", () => {
+  const rings = Fn(([p]: [typeof positionWorld]) => {
+    const acc = float(0).toVar();
+    Loop(4, ({ i }) => { acc.addAssign(sin(p.y.mul(float(i).add(1)))); });
+    If(acc.greaterThan(0.6), () => { acc.assign(1); });
+    return acc;
+  });
+  const loop = compileNodeMaterial(standard((m) => { m.roughnessNode = rings(positionWorld); }));
+  assert.match(flat(loop.code), /for \( var i : i32 = 0; i < 4; i \+\+ \) \{ .*hit\.wp\.y/);
+  assert.match(flat(loop.code), /if \( \( nodeVar0 > 0\.6 \) \)/);
+
+  const cam = compileNodeMaterial(standard((m) => { m.roughnessNode = sin(cameraPosition.distance(positionWorld)); }));
+  assert.deepEqual(cam.used, ["roughnessNode"]);
+  const camera = new THREE.PerspectiveCamera();
+  camera.position.set(1, 2, 3);
+  camera.updateMatrixWorld();
+  assert.deepEqual(cam.params({ ...frame, camera }).slice(0, 3), [1, 2, 3], "a uniform three.js updates itself is updated with the frame's camera");
+
+  const cap = new THREE.Texture();
+  const matcap = compileNodeMaterial(standard((m) => { m.emissiveNode = texture(cap, matcapUV).rgb; }));
+  assert.deepEqual(matcap.used, ["emissiveNode"]);
+  assert.match(flat(matcap.code), /hit\.view/);
+
+  const bumps = new THREE.Texture();
+  const nm = compileNodeMaterial(standard((m) => { m.normalNode = normalMap(texture(bumps, uv().mul(2)), vec2(1.5, 1.5)); }));
+  assert.deepEqual(nm.used, ["normalNode"]);
+  assert.match(flat(nm.code), /mat3x3<f32>\( hit\.t, hit\.b, hit\.n \)/, "the tangent frame is the surface's own at the hit");
+  assert.match(flat(nm.code), /o\.normal = normalize\(/);
+});
+
+test("a slot that needs what a hit does not have is left to the standard material, and says what it needed", () => {
+  const cube = new THREE.CubeTexture();
+  const cases: [string, (m: THREE.MeshStandardNodeMaterial) => void, RegExp][] = [
+    ["screen space", (m) => { m.colorNode = vec4(screenUV, 0, 1); }, /pixel's coordinate/],
+    ["derivatives", (m) => { m.colorNode = vec4(vec3(fwidth(uv().x)), 1); }, /fwidth/],
+    ["vertex colours", (m) => { m.colorNode = vertexColor(); }, /vertex attribute "color"/],
+    ["a custom attribute", (m) => { m.colorNode = vec4(attribute("aTint", "vec3"), 1); }, /vertex attribute "aTint"/],
+    ["a second uv set", (m) => { m.colorNode = texture(new THREE.Texture(), uv(1)); }, /vertex attribute "uv1"/],
+    ["the object's own position", (m) => { m.colorNode = vec4(positionLocal, 1); }, /vertex attribute "position"/],
+    ["a matrix of each object", (m) => { m.colorNode = vec4(modelWorldMatrix.mul(vec4(0, 1, 0, 0)).xyz, 1); }, /modelWorldMatrix/],
+    ["a cube texture", (m) => { m.colorNode = cubeTexture(cube, reflectVector); }, /cube/],
+  ];
+  for (const [label, set, needs] of cases) {
+    const r = compileNodeMaterial(standard((m) => { set(m); m.roughnessNode = float(0.25); }));
+    assert.deepEqual(r.used, ["roughnessNode"], `${label}: the other slot is still compiled`);
+    assert.equal(r.dropped.length, 1, label);
+    assert.equal(r.dropped[0]!.slot, "colorNode", label);
+    assert.match(r.dropped[0]!.needs.join("; "), needs, label);
+    assert.doesNotMatch(r.code, /o\.base/, `${label}: nothing of the dropped slot is written`);
+    assert.equal(r.textures.length, 0, `${label}: what the dropped slot took is given back`);
+    assert.ok(r.params(frame).every((v) => v === 0), `${label}: no parameter is kept for it`);
+  }
+  const moved = compileNodeMaterial(standard((m) => { m.positionNode = positionLocal.add(normalLocal.mul(0.1)); m.outputNode = vec4(1, 0, 1, 1); m.roughnessNode = float(0.5); }));
+  assert.deepEqual(moved.used, ["roughnessNode"]);
+  assert.deepEqual(moved.dropped.map((d) => d.slot).sort(), ["outputNode", "positionNode"]);
+});
+
+test("materials with the same nodes share one function; hasNodeSlots tells a node material with a surface slot", () => {
+  const make = (k: number) => standard((m) => { m.roughnessNode = sin(positionWorld.x.mul(uniform(k))); });
+  const a = compileNodeMaterial(make(2));
+  const b = compileNodeMaterial(make(5));
+  assert.equal(a.name, b.name);
+  assert.equal(a.code, b.code);
+  assert.equal(a.params(frame)[0], 2);
+  assert.equal(b.params(frame)[0], 5);
+  const c = compileNodeMaterial(standard((m) => { m.roughnessNode = sin(positionWorld.y.mul(uniform(2))); }));
+  assert.notEqual(a.name, c.name);
+  assert.equal(hasNodeSlots(make(1)), true);
+  assert.equal(hasNodeSlots(new THREE.MeshStandardNodeMaterial()), false);
+  assert.equal(hasNodeSlots(new THREE.MeshStandardMaterial()), false);
+});
+
+test("the renderer compiles a node material once, sends its function and emission unit, and only parameters after", () => {
+  const calls: { op: string; args: unknown[] }[] = [];
+  const engine = new Proxy({}, { get: (_t, op) => (op === "then" ? undefined : (...args: unknown[]) => { calls.push({ op: String(op), args }); }) }) as unknown as PathEngine;
+  let compiles = 0;
+  const renderer = new ThreeRTRenderer({ engine, nodeMaterials: (m) => { compiles++; return compileNodeMaterial(m); } });
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera();
+  const power = uniform(3);
+  const material = standard((m) => { m.emissiveNode = vec3(0.2, 0.4, 1).mul(pow(oneMinus(dot(normalWorld, positionViewDirection).saturate()), power)); });
+  const dropped = standard((m) => { m.colorNode = vec4(screenUV, 0, 1); });
+  dropped.name = "screen";
+  scene.add(new THREE.Mesh(new THREE.BoxGeometry(), material), new THREE.Mesh(new THREE.BoxGeometry(), dropped), new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial()));
+  const warned: string[] = [];
+  const warn = console.warn;
+  console.warn = (...a: unknown[]) => { warned.push(a.join(" ")); };
+  try {
+    renderer.render(scene, camera);
+    const shaders = calls.filter((c) => c.op === "shader");
+    assert.equal(shaders.length, 1, "one function: the material whose only slot was dropped has none");
+    assert.match(String(shaders[0]!.args[0]), /^tsl_[0-9a-f]{8}$/);
+    assert.match(String(shaders[0]!.args[1]), /^fn mf_tsl_[0-9a-f]{8}\(i: MatIn, m: Material, base: MatOut\) -> MatOut \{/);
+    const sent = calls.filter((c) => c.op === "material").map((c) => c.args[1] as MaterialDesc);
+    const withShader = sent.filter((d) => d.shader);
+    assert.equal(withShader.length, 1);
+    assert.equal(withShader[0]!.shader!.id, shaders[0]!.args[0]);
+    assert.equal(withShader[0]!.shader!.params[0], 3);
+    assert.deepEqual(withShader[0]!.emissive, [1, 1, 1], "the unit the function's emission is in");
+    assert.equal(withShader[0]!.emissiveIntensity, 1);
+    assert.equal(warned.length, 1);
+    assert.match(warned[0]!, /colorNode of the node material "screen" is not compiled \(it needs the pixel's coordinate/);
+    assert.deepEqual(renderer.getNodeMaterialReport(dropped), { used: [], dropped: [{ slot: "colorNode", needs: ["the pixel's coordinate (screen space)"] }], approximations: [] });
+    assert.deepEqual(renderer.getNodeMaterialReport(material)!.used, ["emissiveNode"]);
+    assert.equal(renderer.getNodeMaterialReport(new THREE.MeshStandardMaterial()), null);
+
+    calls.length = 0;
+    renderer.render(scene, camera);
+    assert.equal(calls.filter((c) => c.op === "material" || c.op === "shader").length, 0, "nothing is sent for a frame in which nothing changed");
+    power.value = 0.8;
+    renderer.render(scene, camera);
+    assert.equal(calls.filter((c) => c.op === "shader").length, 0, "a uniform's change does not compile anything");
+    const again = calls.filter((c) => c.op === "material").map((c) => c.args[1] as MaterialDesc);
+    assert.equal(again.length, 1);
+    assert.equal(again[0]!.shader!.params[0], 0.8);
+    assert.equal(compiles, 2, "each node material was compiled once");
+
+    material.roughnessNode = float(0.2);
+    material.needsUpdate = true;
+    calls.length = 0;
+    renderer.render(scene, camera);
+    assert.equal(compiles, 3, "a material whose nodes changed (needsUpdate) is compiled again");
+    assert.equal(calls.filter((c) => c.op === "shader").length, 1);
+  } finally {
+    console.warn = warn;
+  }
+
+  // Without a compiler a node material is the standard material it extends.
+  calls.length = 0;
+  const plain = new ThreeRTRenderer({ engine });
+  plain.render(scene, camera);
+  assert.equal(calls.filter((c) => c.op === "shader").length, 0);
+  assert.equal(plain.getNodeMaterialReport(material), null);
+});

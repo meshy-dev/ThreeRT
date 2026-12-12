@@ -100,7 +100,11 @@ function build(name: string): string {
     repository: { type: "git", url: `git+${REPO}.git`, directory: `packages/${name}` },
     bugs: `${REPO}/issues`,
     type: "module",
-    exports: { ".": { types: "./dist/index.d.ts", default: "./dist/index.js" } },
+    exports: {
+      ".": { types: "./dist/index.d.ts", default: "./dist/index.js" },
+      // @threert/three/tsl: node materials (the one module that loads three.js's WebGPU build).
+      ...(name === "three" ? { "./tsl": { types: "./dist/tsl.d.ts", default: "./dist/tsl.js" } } : {}),
+    },
     main: "./dist/index.js",
     types: "./dist/index.d.ts",
     files: ["dist"],
@@ -183,6 +187,9 @@ function checkThree(threeDir: string): void {
   symlinkSync(join(root, "node_modules/@types/three"), join(project, "node_modules/@types/three"), "dir");
   writeFileSync(join(project, "use-three.ts"), `import * as THREE from "three";
 import { ThreeRTRenderer, ThreeRTSkyAtmosphere, PMREMGenerator } from "@threert/three";
+import { MeshStandardNodeMaterial } from "three/webgpu";
+import { positionWorld, sin } from "three/tsl";
+import { compileNodeMaterial } from "@threert/three/tsl";
 
 const calls: string[] = [];
 const engine = {
@@ -223,6 +230,15 @@ renderer.render(scene, camera);
 if (!calls.includes("geometry") || !calls.includes("material") || !calls.includes("environment") || !calls.includes("settings")) {
   throw new Error("@threert/three tarball did not drive engine as expected");
 }
+if (calls.includes("shader")) throw new Error("@threert/three sent a material function for a scene without one");
+
+// A node material (TSL), compiled by the package's ./tsl entry.
+const banded = new MeshStandardNodeMaterial();
+banded.roughnessNode = sin(positionWorld.y.mul(8)).mul(0.4).add(0.5);
+scene.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), banded));
+const nodes = new ThreeRTRenderer({ engine, nodeMaterials: compileNodeMaterial });
+nodes.render(scene, camera);
+if (!calls.includes("shader")) throw new Error("@threert/three/tsl did not compile a node material into a material function");
 `);
   for (const [module, moduleResolution] of [["esnext", "bundler"], ["nodenext", "nodenext"]]) {
     writeFileSync(join(project, "tsconfig.json"), JSON.stringify({
@@ -235,7 +251,7 @@ if (!calls.includes("geometry") || !calls.includes("material") || !calls.include
     step(`@threert/three check's typecheck (${moduleResolution})`, process.execPath, [tsc, "-p", project], project);
   }
   step("@threert/three check's run", process.execPath, ["use-three.ts"], project);
-  console.log("check-three: @threert/three tarball installs, typechecks (bundler + nodenext) and renders a THREE.Scene in Node");
+  console.log("check-three: @threert/three tarball installs, typechecks (bundler + nodenext), renders a THREE.Scene and compiles a node material in Node");
 }
 
 const dirs = NAMES.map(build);
