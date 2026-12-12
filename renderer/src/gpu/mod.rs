@@ -189,7 +189,7 @@ pub struct Params {
     pub time: [f32; 4],      // scene time (s), wetness, rain, -
     pub fog: [f32; 4],       // density at fog height (1/m), height falloff (1/m), fog height (m), start distance (m)
     pub fog_color: [f32; 4], // ambient inscattering radiance rgb, max opacity
-    pub vol: [f32; 4],       // volumetric scattering albedo (0 = off), phase anisotropy, extinction scale in range, -
+    pub vol: [f32; 4],       // volumetric scattering albedo (0 = off), phase anisotropy, extinction scale in range; live: the fog's scattered light is kept in a volume of the view's own (one more than the slot of its cells' records in the direct light's buffer; 0: a camera ray samples it)
     pub vol2: [f32; 4],      // volumetric albedo tint rgb, range (m, 0 = unlimited)
     pub jitter: [f32; 4],    // live: this frame's sub-pixel jitter x, y (every camera ray's); ray tracing off (1); the lights a camera hit resamples in a pass of their own (1: `direct`)
     pub cache: [f32; 4],     // live radiance cache (1 = on), history cap in samples, history cap in frames, -
@@ -202,7 +202,8 @@ pub struct Params {
     /// Live emitter cull's view cone (lib.rs `EmitterCull`): the forward direction it was built for (xyz), the cosine
     /// of its half-angle (w).
     pub lod_view: [f32; 4],
-    /// Light tree (`ltree`): -, its entry count (bits: the first moving emitter's entry), the probability of picking
+    /// Light tree (`ltree`): the live fog's volume's grid (bits: pathtrace.wgsl `fog_grid`; not the tree's, the field
+    /// was free), its entry count (bits: the first moving emitter's entry), the probability of picking
     /// a moving emitter (their share of power), candidates at camera hits (0 = off).
     pub ltree: [f32; 4],
     /// Procedural geometry (F_PROC; scene::proc_data): -, object count, first record in `instances`, -.

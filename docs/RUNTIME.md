@@ -1914,7 +1914,30 @@ cache's voxels, and later segments meet homogeneous media alone; depth of field 
 particles are lit from the cache's voxels; past a camera hit's own decisions the sampler is a hash, not Sobol
 (variance only). A camera ray's fog has three parts: its ambient light is light seen directly (the emission
 signal, unfiltered: as the surface's light it was divided by the surface's albedo and filtered with it), as the
-aerial haze is; its attenuation and its sampled scattering from lights are still the path's.
+aerial haze is; its sampled scattering from lights is kept in a volume of the view's own (below); its
+attenuation is still the path's.
+
+**The fog's volume.** The light the fog scatters towards the camera on the way to a surface is not the surface's.
+Wherever a frame filters and composes its lighting (every reconstruction but `off` and a joint provider, which take
+the raw signal with that light in it, a sample a camera ray as offline; not in a view mode) no camera ray samples
+it: it is kept in a volume of the view's own, the frustum in cells. A cell is a tile of 16 output pixels (the
+volume is a little wider than the picture each way, so a cell a turning camera brings in has a history) between two
+view distances; there are 48 slices, their distance growing with the square of the slice, out to the fog's
+volumetric range or 128 m. The kernel's `fog_cells` lights a quarter of the cells a frame (all of them in a frame
+without a history: the first, a cut), a jittered point each: the directional lights, and a shadow ray each for the
+local lights and for one emissive point, with the phase toward the camera; a lamp's light is softened by the cell's
+size (its inverse-square spike at the lamp is what makes the cells about a lamp flicker). live.wgsl ("The fog's
+volume") keeps each cell's history where the cell was under the previous camera (`fog_blend`: up to 8 samples, 6
+while the scene's lighting changes: the air does not move with a surface, so nothing is lost behind a thing that
+passes), sums each column from the camera outward with the fog's own transmittance, the cells smoothed across
+columns (`fog_march`), and `gcompose` and `compose` read the sum at the pixel's own distance: before the sky as
+before a wall, with no albedo taken out of it or put under it, and a pole has the air before the pole. Past the
+volume's reach the fog is taken to be lit as the column's last cell is. Its cost does not follow the render scale:
+1.1 ms of a 31.6 ms frame at 1280 × 720 on an M4 (the cells' light 0.85), and 8 MB there beside the records' slot
+(16 bytes an output pixel). Tests: `fog/scatter-sky`, `fog/scatter-stripes`, their `-live` forms and at half the
+render scale `compose/fog-scatter-*`. What it does not do: a lamp that moves has its glow follow in the history's
+length; a cell lit on one side of a thin wall lights the fog on the other; reflections have the fog's attenuation
+and ambient light, not this.
 
 A live frame's paths are two passes of the kernel. `first_hit` traces every pixel's camera ray, once a frame (one
 jitter, no lens: the frame's samples share it), and leaves the hit (`first_hits`, 32 bytes a traced pixel:

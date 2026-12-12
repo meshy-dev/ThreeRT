@@ -185,6 +185,10 @@ pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &P
         let _ = g.kernel_pass(&up.kernel, "media_train");
         let _ = g.kernel_pass(&up.kernel, "media_composite");
     }
+    // (And the fog's cells where its fog scatters light.)
+    if up.kernel.features & gpu::F_VOLUME != 0 {
+        let _ = g.kernel_pass(&up.kernel, "fog_cells");
+    }
     let env = Environment {
         sky: SkyState { map: (prep.env.width, prep.env.height), altitude: sky_altitude(&sc.sky).unwrap_or(sc.camera.position.y.max(0.0)), floor: prep.env_nee_floor, cover: sc.environment.cloud_cover, worker: None },
         settings: sc.environment.clone(),

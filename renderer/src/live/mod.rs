@@ -177,6 +177,15 @@ struct LiveParams {
     lens2: [f32; 4],
     /// Lens dirt linear RGB tint, -.
     lens3: [f32; 4],
+    /// The height fog as the kernel has it (`gpu::Params::fog`), for the fog's volume (live.wgsl "The fog's volume").
+    fog: [f32; 4],
+    /// Its scattering: the albedo, the extinction's scale where it scatters, the volume's reach (m), whether the fog
+    /// scatters past it (1: it names no range of its own).
+    fogv: [f32; 4],
+    /// The albedo's tint rgb, -.
+    fogt: [f32; 4],
+    /// The volume's cells across, down and along the view (`layout::fog_grid`); the quarter of them lit this frame.
+    fogc: [u32; 4],
 }
 
 /// Resampling candidates a vertex the camera sees takes from its pixel's light tile, beside the kernel's RIS_M
@@ -459,6 +468,9 @@ pub struct LiveCore {
     /// The previous frame composed its output from guides of its own (frame.rs `decoupled`): its thin things' records
     /// are this frame's to carry (live.wgsl `Thin`).
     prev_decoupled: bool,
+    /// The previous frame kept the fog's scattered light in its volume (frame.rs `fog`): its history is this frame's
+    /// to take up (live.wgsl "The fog's volume").
+    prev_fog: bool,
     /// The light tiles' lists as the last frame built them (pathtrace.wgsl `Params::ltile`'s y, z, `ltile2`'s size
     /// and `lt_cam`, that frame's camera): what this frame's paths take candidates from. None: no lists (the first
     /// frame, after a reset, a scene whose local lights are summed exactly).
@@ -687,7 +699,7 @@ impl LiveCore {
         let mut core = LiveCore {
             kernel: None,
             more_features: Default::default(),
-            reconstructor, frame_gen, quality: Quality::Native, latency: Latency::Auto, rendering_control: None, pending_emitters: vec![], weights_dirty: true, weights: None, slot_used: false, flipped: vec![], top_builds: 0, particle_spawns: Default::default(), grid_sources: Default::default(), g, passes, targets, sc, view, adapted_exposure, env, presets: presets.to_path_buf(), assets: assets.to_path_buf(), w, h, seq: 0, aspect: w as f32 / h as f32, cam, prev_cam: cam, prev_cam_vel: glam::Vec3::ZERO, prev_cam_ang_vel: glam::Vec3::ZERO, prev_cam_zoom_vel: 0.0, prev_cam_dt: 0.0, prev_cam_time: 0.0, frame: 0, history_len: 0.0, reset: true, bloom: Default::default(), vignette: 0.0, post: [0.0; 4], lens: [0.0; 4], lens2: [0.0; 4], lens3: [1.0, 1.0, 1.0, 0.0], post_fx: None, post_shaders: vec![], blur: (0.0, 0.0), inflight: Default::default(), gpu_ms: 0.0, gpu_frame: 0, gpu_trace_ms: 0.0, gpu_fg_ms: 0.0, edit_ms: 0.0, instanced_ms: 0.0, build_ms: 0.0, edit_split: EditSplit::default(), rebuild_ms: 0.0, fallback: None, fallbacks: 0, bounces: 4, rays: true, direct_pass: std::env::var("THREERT_DIRECT_PASS").map_or(true, |v| v != "0"), light_reuse: std::env::var("THREERT_LIGHT_REUSE").map_or(true, |v| v != "0"), indirect_reuse: std::env::var("THREERT_INDIRECT_REUSE").map_or(true, |v| v != "0"), adaptive_cache: std::env::var("THREERT_ADAPTIVE_CACHE").map_or(true, |v| v != "0"), adaptive_guides: std::env::var("THREERT_ADAPTIVE_GUIDES").map_or(true, |v| v != "0"), adaptive_direct: std::env::var("THREERT_ADAPTIVE_DIRECT").map_or(true, |v| v != "0"), adaptive_finish: std::env::var("THREERT_ADAPTIVE_FINISH").map_or(true, |v| v != "0"), fast_bounce: std::env::var("THREERT_FAST_BOUNCE").map_or(true, |v| v != "0"), fuse_passes: std::env::var("THREERT_FUSE").map_or(true, |v| v != "0"), adaptive_indirect: std::env::var("THREERT_ADAPTIVE_INDIRECT").map_or(true, |v| v != "0"), lreuse_cap: 0, lreuse_fresh: true, ireuse_fresh: true, view_mode: std::env::var("THREERT_VIEW_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0), fixed_dt: None, triangles, scene_name, time: 0.0, frame_dt: 1.0 / 60.0, last_frame: Instant::now(), post_key: String::new(), render_scale: 1.0, dynamic_res: false, min_scale: MIN_SCALE, display_scale: 1.0, over_budget: (0, 0), born: Instant::now(), governed: Instant::now(), profile, timer, cache, kernel_bg, tl_kernel_bg, emitters_moved: false, emitters_reweigh: false,  pose_spans: vec![], pose_reposed: false, inst_moving: vec![], inst_moved: false, prev_isz: (0, 0), prev_decoupled: false, light_tiles: None, lit_changed: 0, cache_born: 0, spark_lights: false, shown_spp: 1, cpu_skin_ms: 0.0, cpu_upload_ms: 0.0, gpu_blas_ms: 0.0, cpu_wait_ms: 0.0, pending_wait_ms: 0.0, guard_trips: guard_read.as_ref().map(|_| 0), guard_read };
+            reconstructor, frame_gen, quality: Quality::Native, latency: Latency::Auto, rendering_control: None, pending_emitters: vec![], weights_dirty: true, weights: None, slot_used: false, flipped: vec![], top_builds: 0, particle_spawns: Default::default(), grid_sources: Default::default(), g, passes, targets, sc, view, adapted_exposure, env, presets: presets.to_path_buf(), assets: assets.to_path_buf(), w, h, seq: 0, aspect: w as f32 / h as f32, cam, prev_cam: cam, prev_cam_vel: glam::Vec3::ZERO, prev_cam_ang_vel: glam::Vec3::ZERO, prev_cam_zoom_vel: 0.0, prev_cam_dt: 0.0, prev_cam_time: 0.0, frame: 0, history_len: 0.0, reset: true, bloom: Default::default(), vignette: 0.0, post: [0.0; 4], lens: [0.0; 4], lens2: [0.0; 4], lens3: [1.0, 1.0, 1.0, 0.0], post_fx: None, post_shaders: vec![], blur: (0.0, 0.0), inflight: Default::default(), gpu_ms: 0.0, gpu_frame: 0, gpu_trace_ms: 0.0, gpu_fg_ms: 0.0, edit_ms: 0.0, instanced_ms: 0.0, build_ms: 0.0, edit_split: EditSplit::default(), rebuild_ms: 0.0, fallback: None, fallbacks: 0, bounces: 4, rays: true, direct_pass: std::env::var("THREERT_DIRECT_PASS").map_or(true, |v| v != "0"), light_reuse: std::env::var("THREERT_LIGHT_REUSE").map_or(true, |v| v != "0"), indirect_reuse: std::env::var("THREERT_INDIRECT_REUSE").map_or(true, |v| v != "0"), adaptive_cache: std::env::var("THREERT_ADAPTIVE_CACHE").map_or(true, |v| v != "0"), adaptive_guides: std::env::var("THREERT_ADAPTIVE_GUIDES").map_or(true, |v| v != "0"), adaptive_direct: std::env::var("THREERT_ADAPTIVE_DIRECT").map_or(true, |v| v != "0"), adaptive_finish: std::env::var("THREERT_ADAPTIVE_FINISH").map_or(true, |v| v != "0"), fast_bounce: std::env::var("THREERT_FAST_BOUNCE").map_or(true, |v| v != "0"), fuse_passes: std::env::var("THREERT_FUSE").map_or(true, |v| v != "0"), adaptive_indirect: std::env::var("THREERT_ADAPTIVE_INDIRECT").map_or(true, |v| v != "0"), lreuse_cap: 0, lreuse_fresh: true, ireuse_fresh: true, view_mode: std::env::var("THREERT_VIEW_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0), fixed_dt: None, triangles, scene_name, time: 0.0, frame_dt: 1.0 / 60.0, last_frame: Instant::now(), post_key: String::new(), render_scale: 1.0, dynamic_res: false, min_scale: MIN_SCALE, display_scale: 1.0, over_budget: (0, 0), born: Instant::now(), governed: Instant::now(), profile, timer, cache, kernel_bg, tl_kernel_bg, emitters_moved: false, emitters_reweigh: false,  pose_spans: vec![], pose_reposed: false, inst_moving: vec![], inst_moved: false, prev_isz: (0, 0), prev_decoupled: false, prev_fog: false, light_tiles: None, lit_changed: 0, cache_born: 0, spark_lights: false, shown_spp: 1, cpu_skin_ms: 0.0, cpu_upload_ms: 0.0, gpu_blas_ms: 0.0, cpu_wait_ms: 0.0, pending_wait_ms: 0.0, guard_trips: guard_read.as_ref().map(|_| 0), guard_read };
         core.spark_lights = core.sc.tables.emitter_tris.iter().any(|e| e.nominal);
         core.apply_post();
         core.sync_post_fx(world);
@@ -998,11 +1010,11 @@ impl LiveCore {
         (self.kernel_bg, self.tl_kernel_bg) = kernel_bind_groups(&self.g, &self.targets);
     }
 
-    /// Room after the traced pixels' direct light for the output grid's guides (`media`: and a medium's record a
-    /// traced pixel), where a frame's output is composed from them (frame.rs `decoupled`). The kernel's buffers are
-    /// made again for it once, as for `ensure_first`.
-    pub(super) fn ensure_guides(&mut self, media: bool) {
-        let direct = if media { 4 } else { 3 };
+    /// Room in the direct light's buffer for `direct` records an output pixel: after the traced pixels' direct light,
+    /// the output grid's guides where a frame's output is composed from them (two; frame.rs `decoupled`), a medium's
+    /// record a traced pixel there (a third), and the records of the fog's cells (the last: frame.rs `fog_slot`). The
+    /// kernel's buffers are made again for it once, as for `ensure_first`.
+    pub(super) fn ensure_direct(&mut self, direct: u64) {
         if self.targets.direct >= direct {
             return;
         }

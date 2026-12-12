@@ -2796,6 +2796,83 @@ The queries past a cutout that are left (about 1.3 ms of that view) want what th
 micromaps in the acceleration structure, or a first hit that is rasterised. The twelve clips against offline were
 not run. Not checked on Vulkan, nor in a browser (both of its modules build).
 
+**The fog's scattered light has a volume of its own (2026-12-12, after it).** A night street in fog (a hundred
+lamps, signs on every front: 1.2 M triangles, 100 lights, 16 k emissive triangles; an M4, 1280 x 720, render scale
+0.5 unless said) showed two wrongs of one cause. The light the fog scatters towards the camera on a camera ray's
+way (`fog_scatter`: one scatter point a ray) was part of the surface's diffuse signal, the last of the fog's three
+parts still there (the entry of 2026-11-26 took the ambient light out, and named a volume for this one).
+
+- Where the output is composed from its own guides, a sky pixel takes no lighting from the traced grid and had none
+  of the fog's: between the towers the picture read 3.6 of 255 at half the render scale where the frame at scale 1
+  had 42.6.
+- At every scale the filters divided it by the traced sample's albedo, filtered it with the irradiance and
+  multiplied by the pixel's albedo. Haze took the wall's texture, and a wrong level with it: a wall of stripes
+  (albedo 0.9 and 0.1, three pixels each) that no light reaches, with lit fog before it, read 0.2075 nits at
+  scale 1 and 0.2461 at half scale for 0.1444. In the street a brick front that is mostly haze looked like a clear
+  wall.
+
+It is kept in a volume of the view's own now (RUNTIME.md "The fog's volume"): the frustum in cells (tiles of 16
+output pixels, 48 slices by the square of the slice, to the fog's range or 128 m), a quarter of them lit a frame by
+a kernel pass (`fog_cells`: a jittered point, the lights with their shadow rays, the phase toward the camera), a
+history a cell fetched where the cell was under the previous camera, each column summed from the camera outward
+with the fog's transmittance, and the sum read at each pixel's own distance: before the sky as before a wall, with
+no albedo in it. Where a frame's lighting is filtered and composed, no camera ray samples the fog.
+
+- Tests: `fog/scatter-sky` (the fog's light before a wall against before the sky), `fog/scatter-sky-radiance` (its
+  level: 0.3183 nits) and `fog/scatter-stripes`, each offline, live, and at half the render scale
+  (`compose/fog-scatter-*-live`). Before: four of the six live ones fail; now 0.4636 for 0.4609, 0.3183, and
+  0.1449 for 0.1444, at either scale.
+- The frame: 34.5 -> 31.6 ms (four views 32.5 - 34.9 -> 30.3 - 33.1), and at scale 1 102.8 - 109.6 -> 89.0 - 98.3.
+  The camera rays' samples of the fog were 3.8 ms of the paths' 9.5 (half the tiles, 33 ns a sample); the cells'
+  light is 0.85 ms and the volume's three passes 0.27, whatever the scale.
+- At rest the haze changes from frame to frame as the picture around it does (four regions of the street, of 255:
+  1.05, 1.30, 1.04, 1.08; the same picture with its fog in the surface's signal cannot be compared: its sky had
+  none).
+- Unit suite 349, render suite 299 (nine new; the two that fail, `compose/lamps-still-live` and
+  `light/many-shadowed-live`, fail on main with the same numbers), the fog's tests under software traversal too.
+
+What the offline render has for this, and why the street's pictures are not held to it. A camera ray's sample of
+the fog is clamped at a fiftieth of the paths' firefly clamp (62 nits under the street's preset; "a fog point next
+to a bright sign is rare and huge"). With the clamp taken out of a build, the offline render's haze was brighter
+by a tenth to a quarter of the picture's value: between the towers 45.9 -> 61.0 of 255, a far tower 55.8 -> 72.2,
+the picture's upper half 73.2 -> 84.4; the volume reads 62.8, 71.1 and 83.9. Against that render the volume's
+four views differ by 3.6 / 1.9 / 4.4 / 4.6 (mean of the blurred picture above the road), against the render as it
+is by 11.5 / 7.7 / 7.1 / 11.8. The fog's tests are lit by a sun of 4 lux, under the clamp, and agree with both. A
+cell's sample is not shown: it is one of its history's, its neighbours', and of the forty-eight of its column, so
+its bound is on what the cell gives a pixel through the fog of its slice, and a lamp's inverse-square spike is
+taken out where it arises (the light softened by the cell's size).
+
+Built first, measured, and replaced by the volume: the same light as a signal on the screen. A record a traced
+pixel of the camera ray's sample; a grid of half the traced one, a history of 16 sampled frames fetched where the
+texel's surface was; spread among texels at a like distance by a 5 x 5 kernel at steps of 1, 2 and 4; added by the
+pixel's distance. It passed the same tests and took the two wrongs away; its history is tied to a surface (what a
+turning camera brings in had to be covered by the wide spreading: with 5 x 5 alone the entering side was noise for
+some thirty frames), a thing thinner than a texel took the haze behind it, and it kept the camera rays' samples and
+their clamp: 4.2 ms where the volume is 1.1, and against the unclamped render 13.0 / 8.1 / 9.6 / 11.8.
+
+Found on the way, each measured.
+- The volume's first form showed single cells as coloured spots about the signs: a cell's few samples are of
+  points next to a lamp or far from it. Both shadow rays a sample (the local lights' and an emissive point's,
+  where a camera ray's sample takes one of the two) and the cells smoothed across columns took them away; sixteen
+  emissive candidates for four cost three times the pass (2.5 ms for 0.8) and showed nothing more.
+- Past the volume's reach the fog was first left out: the level before the sky read 0.2956 for 0.3183 in the test
+  (the fog beyond 128 m). The fog there is taken to be lit as the column's last cell.
+- The engine's media as the haze (a medium over the street: the cache's volume voxels, eight jittered steps a
+  camera ray): the frame 31.4 ms, the haze at rest changing 2.9 of 255 a frame against 1.1. Eight steps and
+  voxels of 0.08 of their distance are too few and too coarse for a view full of small lamps.
+- The offline render's own denoiser puts the albedo's texture on the fog's light as the live filters did (a brick
+  front's fine detail 1.19 of the surface's own denoised, 0.61 without). A reference for anything in fog is
+  rendered with `--no-denoise`.
+- A sky of a few tenths of a nit is sampled as a light by every path: 1.4 ms of the paths here.
+
+Not done. The camera ray's sample of the fog, which the offline render and the raw-signal reconstructions keep,
+still has its clamp and its spike: a distance sampled by the lamps' places and a least radius for a lamp would let
+the clamp go; the offline denoiser still takes the fog's light with the surface's. A lamp that moves has its glow
+follow in the history's length (24 frames while the lighting changes). A cell lit on one side of a thin wall
+lights the fog on the other. Reflections have the fog's attenuation and ambient light, not this; translucent
+particles are lit by the cache's voxels, not by it. The cells behind what the picture shows are lit like the rest.
+Not checked on Vulkan, nor in a browser (both of its modules build).
+
 **The live passes from one place (2026-11-14, after it).** A buffer and a pass more (the locks' carry, above) took
 seven edits that had to agree: the declaration in live.wgsl, the bind group layout's entries, the pass list, the
 buffers' sizes and order, the bind group's entries, the dispatch grid (in two copies), and the merged layout's table.
