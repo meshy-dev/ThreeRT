@@ -87,3 +87,30 @@ export function result(scene: Scene, cam: PerspectiveCamera, extra: Object3D[] =
 }
 
 export const CENTER: Region = [0.45, 0.45, 0.55, 0.55];
+
+// ---- The animation tests' model (tests/render/data/morph-blend.glb, tools/make-animation-fixtures.ts) seen from one
+// camera, and where its parts are on the picture in the poses the tests put it in. The model: a strip (x -0.15 ..
+// 0.15, y 0 .. 1) whose upper half the joint "tip" (at y = 0.5) holds, and "blob", a quad at x 0.6 .. 1.0 that its
+// morph target "lift" raises 0.3 m and leans. Under a uniform sky of 1 nit a region the model leaves shows 1 nit,
+// and a region it covers its own surface, a few tenths of that.
+
+export const MORPH_BLEND = "tests/render/data/morph-blend.glb";
+
+/** The camera: the picture is 3.587 m wide and 2.018 m high at the model, its centre at (0.3, 0.55). */
+export const animationView = (scene: Scene) => camera(scene, [0.3, 0.55, 3.2], [0.3, 0.55, 0], 35);
+
+/** A region of the picture from one of the model's plane (x0 .. x1, y0 .. y1, metres). */
+export const at = (x0: number, x1: number, y0: number, y1: number): Region => [0.5 + (x0 - 0.3) / 3.587, 0.5 - (y1 - 0.55) / 2.018, 0.5 + (x1 - 0.3) / 3.587, 0.5 - (y0 - 0.55) / 2.018];
+
+/** The strip with its tip turned 45 degrees (half of the clip "bend"'s 90, or "bend" at its end at weight 0.5): where
+ *  the strip's top is as the file has it (sky in this pose), and a patch of the turned half (sky as the file has it,
+ *  and with the tip turned all the way). */
+export const BENT = { restTop: at(-0.02, 0.12, 0.86, 0.96), turned: at(-0.262, -0.162, 0.662, 0.762) };
+
+/** The blob with "lift" at 1: where the lower part of the blob is at the file's own weight of 0.5 (sky at 1), and a
+ *  patch inside the lifted blob (above the blob at weight 0, half sky at 0.5). */
+export const LIFTED = { below: at(0.68, 0.92, 0.37, 0.45), inside: at(0.8, 1.0, 0.62, 0.78) };
+
+/** A box 0.24 m a side held 0.75 m up the tip's own axis, with the tip turned 45 degrees: where it is then, and where
+ *  it would be with the tip as the file has it. */
+export const HELD = { turned: at(-0.59, -0.47, 0.97, 1.09), rest: at(-0.06, 0.06, 1.19, 1.31) };

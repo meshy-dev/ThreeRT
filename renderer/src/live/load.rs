@@ -15,6 +15,8 @@ pub(super) struct LoadedScene {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) dynamic_verts: (u32, u32),
     pub(super) skins: Vec<(Vec<crate::skin::SkinCorner>, Vec<[u32; 3]>)>,
+    /// The morph targets those vertices name (`scene::Scene::morphs`).
+    pub(super) morphs: crate::skin::MorphTable,
     /// Software traversal with units: the shape of each skin source's meshes' trees (`scene::Scene::skin_trees`): a
     /// new pose takes a tree's boxes again from its vertices as posed (live/edits.rs `repose_skinned`).
     pub(super) skin_trees: Vec<Vec<crate::bvh::GpuNode>>,
@@ -202,6 +204,7 @@ pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &P
     // (The vertices and the indices themselves are the GPU's now.)
     let ix = std::mem::take(&mut sc.indexed);
     let (vertices, dynamic_verts, skins) = (ix.vertices.len(), ix.dynamic, ix.skins);
+    let morphs = std::mem::take(&mut sc.morphs);
     let (sections, rows) = (std::mem::take(&mut sc.sections), std::mem::take(&mut sc.rows));
     let cutout_runs = std::mem::take(&mut sc.cutout_runs);
     let mut gpu_instances = std::mem::take(&mut sc.gpu_instances);
@@ -277,5 +280,5 @@ pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &P
         verts: Holes::new(vertices, vertices + room.tris * 3),
         free_skinned: vec![],
     };
-    Ok((LoadedScene { timings, triangles, extent, pool_tris, dynamic_verts, skins, skin_trees, pool_place, meshes, instances, sections, rows, cutout_runs, gpu_instances, procs, proc_first, moving_instances: tables.retained.moves_instances(), instance_features, name: sc.name.clone(), up, base, tables, fixed_features, shaders, translucent_mats, translucent_used, volume_fns, edit, codes_sent }, view, env))
+    Ok((LoadedScene { timings, triangles, extent, pool_tris, dynamic_verts, skins, morphs, skin_trees, pool_place, meshes, instances, sections, rows, cutout_runs, gpu_instances, procs, proc_first, moving_instances: tables.retained.moves_instances(), instance_features, name: sc.name.clone(), up, base, tables, fixed_features, shaders, translucent_mats, translucent_used, volume_fns, edit, codes_sent }, view, env))
 }

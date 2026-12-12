@@ -2,7 +2,7 @@
 
 Snippets of three.js scene code, as official examples and LLM-written code have it, run unchanged against the DSL by
 `node tools/three-compat.ts` (pass rules there; packages/scene's tests run them without the render). Each file:
-`// area:` (geometry, object3d, material, light, raycast, renderer, instancing), `// source:`, then the code as
+`// area:` (geometry, object3d, material, light, raycast, renderer, instancing, animation), `// source:`, then the code as
 written, the page around it (DOM, window, requestAnimationFrame, asset loaders) left out. Its default export returns
 `{ scene, camera, frame?(t), check?(), expect? }`.
 

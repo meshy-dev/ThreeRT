@@ -195,8 +195,11 @@ pub struct SkinGpu {
     pub(super) blocks: wgpu::Buffer,
     pub(super) table: wgpu::Buffer,
     pub(super) corners: wgpu::Buffer,
-    /// Every job's palette, three rows a matrix (`skin::PaletteRows`).
+    /// Every job's palette, three rows a matrix (`skin::PaletteRows`), and after a job's matrices its pose's morph
+    /// target weights.
     pub(super) palette: wgpu::Buffer,
+    /// The models' morph targets (`skin::MorphTable`): the vertices the corners name, and their deltas.
+    pub(super) morphs: [wgpu::Buffer; 2],
     /// Per job, and how many matrices its palette is.
     pub(super) jobs: Vec<(SkinJob, u32)>,
     /// Each source's first triangle among the corners (`Scene::skin_sources`), and the palette's matrices in use.
@@ -255,9 +258,10 @@ impl SkinGpu {
     }
 }
 
-pub(super) fn skin_bind_group(d: &wgpu::Device, pipeline: &wgpu::ComputePipeline, own: [&wgpu::Buffer; 5], vertices: &wgpu::Buffer) -> wgpu::BindGroup {
+pub(super) fn skin_bind_group(d: &wgpu::Device, pipeline: &wgpu::ComputePipeline, own: [&wgpu::Buffer; 5], vertices: &wgpu::Buffer, morphs: &[wgpu::Buffer; 2]) -> wgpu::BindGroup {
     let mut entries: Vec<wgpu::BindGroupEntry> = own.iter().enumerate().map(|(k, b)| buffer_entry(k as u32, b)).collect();
     entries.push(buffer_entry(5, vertices));
+    entries.extend(morphs.iter().enumerate().map(|(k, b)| buffer_entry(6 + k as u32, b)));
     d.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("skin"), layout: &pipeline.get_bind_group_layout(0), entries: &entries })
 }
 
@@ -1071,7 +1075,10 @@ impl Gpu {
         let (b_corners, b_table) = (init("skin corners", bytemuck::cast_slice(&corners)), init("skin jobs", bytemuck::cast_slice(&table)));
         let params = room("skin params", 16, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
         let (b_blocks, palette) = (room("skin blocks", blocks as u64 * 8, storage), room("skin palette", matrices as u64 * 48, storage));
-        let bg = skin_bind_group(d, &pipeline, [&params, &b_blocks, &b_table, &b_corners, &palette], vertices);
+        // (A scene without morph targets: a table of one vertex no corner names.)
+        let table_of = |label: &str, bytes: &[u8]| init(label, if bytes.is_empty() { &[0u8; 32] } else { bytes });
+        let morphs = [table_of("skin morph vertices", bytemuck::cast_slice(&scene.morphs.verts)), table_of("skin morph deltas", bytemuck::cast_slice(&scene.morphs.deltas))];
+        let bg = skin_bind_group(d, &pipeline, [&params, &b_blocks, &b_table, &b_corners, &palette], vertices, &morphs);
         let leaves = tree.map(|(words, leaves)| {
             let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("leaf gather"), source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/leaf_gather.wgsl").into()) });
             let pipeline = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("leaf gather"), layout: None, module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: self.cache() });
@@ -1082,7 +1089,7 @@ impl Gpu {
             l.bg = Some(leaf_gather_bind_group(d, &l, vertices, words, leaves));
             l
         });
-        SkinGpu { pipeline, bg, params, blocks: b_blocks, table: b_table, corners: b_corners, palette, jobs, source_first, palette_end: matrices, leaves }
+        SkinGpu { pipeline, bg, params, blocks: b_blocks, table: b_table, corners: b_corners, palette, morphs, jobs, source_first, palette_end: matrices, leaves }
     }
 
     /// Skins the meshes of `work` (a job and its pose's palette each) on the GPU: their triangles, shading attributes

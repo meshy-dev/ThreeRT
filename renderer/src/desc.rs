@@ -103,8 +103,9 @@ pub struct Dof {
     pub sensor_width: f32,
 }
 
-/// Pose of an animated model: clip (by name) sampled at `time` s, then the nodes the game poses itself (`nodes`).
-/// Without a clip the nodes not named stay as the file has them.
+/// Pose of an animated model: clip (by name) sampled at `time` s, the clips blended over it (`layers`), then the
+/// nodes and the morph targets the game poses itself (`nodes`, `morphs`). Without a clip the nodes not named stay as
+/// the file has them.
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 pub struct Animation {
     #[serde(default)]
@@ -113,10 +114,50 @@ pub struct Animation {
     pub time: f32,
     #[serde(default = "yes")]
     pub r#loop: bool,
-    /// Local transforms of nodes by name, over the clip's: 4 numbers (rotation, quaternion xyzw) or 7 (translation xyz,
-    /// then the rotation). A skeleton posed by the game: aim, look, procedural steps, ragdolls.
+    /// Clips blended, in this order (a mixer's active actions in its order: `skin::Model`'s blend is three.js's, where
+    /// the order counts for rotations). `clip` above is the first of them, at weight 1. Layers of one `group` are one
+    /// blend; a later group's blend replaces an earlier one's on the properties its clips animate (`Layer::group`).
+    #[serde(default)]
+    pub layers: Vec<Layer>,
+    /// Local transforms of nodes by name (or `#` and the node's index in the file), over the clips': 4 numbers
+    /// (rotation, quaternion xyzw), 7 (translation xyz, then the rotation) or 10 (then the scale). A skeleton posed by
+    /// the game: aim, look, procedural steps, ragdolls.
     #[serde(default)]
     pub nodes: std::collections::BTreeMap<String, Vec<f32>>,
+    /// Morph target weights of nodes with a mesh that has targets, by name (or `#` and the index), over the clips':
+    /// one a target, in the file's order.
+    #[serde(default)]
+    pub morphs: std::collections::BTreeMap<String, Vec<f32>>,
+}
+
+impl Default for Animation {
+    fn default() -> Self {
+        Animation { clip: String::new(), time: 0.0, r#loop: true, layers: vec![], nodes: Default::default(), morphs: Default::default() }
+    }
+}
+
+/// A clip in a pose's blend: sampled at `time` s (held at its ends; looping where `loop`), counted by `weight`.
+///
+/// The time is a script's number as it is (a key is found by it: a mixer's time a hair before a key is before it,
+/// which a step shows). `within`: the layer counts only for the properties that one of these clips animates too (a
+/// mixer's action that was stopped while others play: three.js puts back at once what only it animated, and leaves
+/// the rest as it was until the next update).
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+pub struct Layer {
+    pub clip: String,
+    #[serde(default)]
+    pub time: f64,
+    #[serde(default = "one")]
+    pub weight: f32,
+    #[serde(default)]
+    pub r#loop: bool,
+    #[serde(default)]
+    pub within: Vec<String>,
+    /// Which blend the layer is of (consecutive layers of one number: a mixer's). A later blend sets every property
+    /// its clips animate, whatever an earlier one made of it, as a mixer that updates after another writes over it;
+    /// a clip at weight 0 still counts as animating (its properties are the file's, unless another of its group has them).
+    #[serde(default)]
+    pub group: u32,
 }
 
 #[derive(Deserialize, Debug, Clone)]

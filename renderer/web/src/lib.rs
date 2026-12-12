@@ -101,6 +101,24 @@ pub fn preload_model(_uri: &str, _node_sets: Option<String>) -> bool {
     false
 }
 
+/// `modelInfo`, `modelClip`, `modelPose`: of a model file the page handed over (`provide`).
+#[wasm_bindgen(js_name = modelInfo)]
+pub fn model_info(uri: &str) -> Result<String, JsValue> {
+    api::model_info(Path::new(""), uri).map_err(thrown)
+}
+
+#[wasm_bindgen(js_name = modelClip)]
+pub fn model_clip(uri: &str, clip: &str) -> Result<String, JsValue> {
+    api::model_clip(Path::new(""), uri, clip).map_err(thrown)
+}
+
+/// (`d`: JSON, `null` for the pose the file has.)
+#[wasm_bindgen(js_name = modelPose)]
+pub fn model_pose(uri: &str, d: &str) -> Result<Vec<f32>, JsValue> {
+    let d = desc("modelPose", d)?;
+    api::model_pose(Path::new(""), uri, Some(&d).filter(|d| !d.is_null())).map_err(thrown)
+}
+
 #[wasm_bindgen(js_name = physicsPoses)]
 pub fn physics_poses() -> Vec<f32> {
     engine(|e| api::physics_poses(&e.physics).to_vec())

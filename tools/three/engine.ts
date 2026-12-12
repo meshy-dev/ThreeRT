@@ -38,7 +38,8 @@ interface Node {
   content: THREE.Object3D | null;
   power: number;
   anim: AnimationDesc | null;
-  mixer: THREE.AnimationMixer | null;
+  /** A model's mixers: one a group of its pose's layers (`applyAnimation`). */
+  mixers: THREE.AnimationMixer[];
   /** Wind sway and the rotation the engine gave the node (the sway leans it from there). */
   sway: SwayDesc | null;
   rest: THREE.Quaternion;
@@ -461,7 +462,7 @@ export class ThreeEngine implements Engine {
     if (!n) {
       const holder = new THREE.Group();
       holder.name = desc.name;
-      n = { id, desc, holder, content: null, power: 1, anim: null, mixer: null, sway: null, rest: new THREE.Quaternion() };
+      n = { id, desc, holder, content: null, power: 1, anim: null, mixers: [], sway: null, rest: new THREE.Quaternion() };
       this.nodes.set(id, n);
     }
     this.bodies?.object(id, desc);
@@ -481,7 +482,7 @@ export class ThreeEngine implements Engine {
       if (n.content === this.activeCamera) this.activeCamera = new THREE.PerspectiveCamera();
     }
     n.content = c;
-    n.mixer = null;
+    n.mixers = [];
     if (c) n.holder.add(c);
   }
 
@@ -536,6 +537,15 @@ export class ThreeEngine implements Engine {
           });
           slot.add(root);
           slot.userData.clips = gltf.animations;
+          // The file's nodes by index, as a pose names one `#index` (the clone's objects, in the scene's own order).
+          const originals: THREE.Object3D[] = [], clones: THREE.Object3D[] = [], byIndex: THREE.Object3D[] = [];
+          gltf.scene.traverse((o) => void originals.push(o));
+          root.traverse((o) => void clones.push(o));
+          originals.forEach((o, k) => {
+            const i = (gltf.parser.associations.get(o) as { nodes?: number } | undefined)?.nodes;
+            if (i !== undefined && byIndex[i] === undefined) byIndex[i] = clones[k]!;
+          });
+          slot.userData.byIndex = byIndex;
           this.applyModelPower(n);
           this.applyAnimation(n);
         }));
@@ -647,35 +657,92 @@ export class ThreeEngine implements Engine {
     this.applyAnimation(n);
   }
 
+  /**
+   * A model's pose as the engine makes it (renderer/src/skin.rs `Model::evaluate`), by three.js's own mixers: its
+   * layers a mixer a group (the pose's own clip the first of group 0), every group's actions made active before any
+   * mixer is updated (so what a weight leaves room for is the file's value, for each), then the mixers updated in the
+   * groups' order: the last to write a property has it. Then the nodes and the morph weights the pose names.
+   */
   private applyAnimation(n: Node): void {
     const root = n.content?.children[0];
     const clips = n.content?.userData.clips as THREE.AnimationClip[] | undefined;
     if (!root || !clips) return;
-    if (!n.mixer) n.mixer = new THREE.AnimationMixer(root);
-    n.mixer.stopAllAction();
-    // Nodes the last pose named go back to the file's transforms first.
-    const rest = (root.userData.rest ??= new Map()) as Map<THREE.Object3D, [THREE.Vector3, THREE.Quaternion]>;
-    for (const [o, [p, q]] of rest) {
+    for (const m of n.mixers) m.stopAllAction();
+    // Nodes and weights the last pose named go back to the file's first.
+    const rest = (root.userData.rest ??= new Map()) as Map<THREE.Object3D, [THREE.Vector3, THREE.Quaternion, THREE.Vector3]>;
+    for (const [o, [p, q, sc]] of rest) {
       o.position.copy(p);
       o.quaternion.copy(q);
+      o.scale.copy(sc);
     }
+    const restMorphs = (root.userData.restMorphs ??= new Map()) as Map<THREE.Mesh, number[]>;
+    for (const [mesh, w] of restMorphs) mesh.morphTargetInfluences!.splice(0, w.length, ...w);
     if (!n.anim) return;
-    if (n.anim.clip) {
-      const clip = THREE.AnimationClip.findByName(clips, n.anim.clip);
-      if (!clip) throw new Error(`${n.desc.name}: no animation clip "${n.anim.clip}" (has ${clips.map((c) => c.name).join(", ")})`);
-      const action = n.mixer.clipAction(clip);
-      action.setLoop(n.anim.loop ? THREE.LoopRepeat : THREE.LoopOnce, Infinity);
-      action.clampWhenFinished = true;
-      action.play();
-      n.mixer.setTime(n.anim.time);
-    }
+    const who = n.desc.name;
+    const clipOf = (key: string): THREE.AnimationClip => {
+      const clip = clips.find((c, k) => c.name === key || `#${k}` === key);
+      if (!clip) throw new Error(`${who}: no animation clip "${key}" (has ${clips.map((c) => c.name).join(", ")})`);
+      return clip;
+    };
+    type Layer = NonNullable<AnimationDesc["layers"]>[number];
+    const groups: Layer[][] = [];
+    const layers: Layer[] = [...(n.anim.clip ? [{ clip: n.anim.clip, time: n.anim.time, weight: 1, loop: n.anim.loop }] : []), ...(n.anim.layers ?? [])];
+    layers.forEach((l, k) => {
+      if (k === 0 || (l.group ?? 0) !== (layers[k - 1]!.group ?? 0)) groups.push([]);
+      groups[groups.length - 1]!.push(l);
+    });
+    const copies = (root.userData.clipCopies ??= new Map()) as Map<string, THREE.AnimationClip>;
+    groups.forEach((group, g) => {
+      const mixer = (n.mixers[g] ??= new THREE.AnimationMixer(root));
+      const used = new Map<string, number>();
+      for (const l of group) {
+        let clip = clipOf(l.clip);
+        // (A mixer has one action a clip: a clip twice in a group, or counted only where others animate, is a copy.)
+        const nth = used.get(l.clip) ?? 0;
+        used.set(l.clip, nth + 1);
+        const key = `${l.clip}|${nth}|${(l.within ?? []).join()}`;
+        if (nth || l.within?.length) {
+          let copy = copies.get(key);
+          if (!copy) {
+            copy = clip.clone();
+            if (l.within?.length) {
+              const names = new Set(l.within.flatMap((w) => clipOf(w).tracks.map((t) => t.name)));
+              copy.tracks = copy.tracks.filter((t) => names.has(t.name));
+            }
+            copies.set(key, copy);
+          }
+          clip = copy;
+        }
+        const action = mixer.clipAction(clip);
+        action.setEffectiveTimeScale(1).setEffectiveWeight(Math.max(l.weight, 0)).play();
+        const d = clip.duration;
+        action.time = d <= 0 ? 0 : l.loop ? ((l.time % d) + d) % d : Math.min(Math.max(l.time, 0), d);
+      }
+    });
+    for (let g = 0; g < groups.length; g++) n.mixers[g]!.update(0);
+    const byIndex = (n.content?.userData.byIndex ?? []) as THREE.Object3D[];
+    const nodeOf = (name: string): THREE.Object3D => {
+      const o = root.getObjectByName(name) ?? (name.startsWith("#") ? byIndex[Number(name.slice(1))] : undefined);
+      if (!o) throw new Error(`${who}: animation: no node "${name}"`);
+      return o;
+    };
     for (const [name, v] of Object.entries(n.anim.nodes ?? {})) {
-      const o = root.getObjectByName(name);
-      if (!o) throw new Error(`${n.desc.name}: animation: no node "${name}"`);
-      if (!rest.has(o)) rest.set(o, [o.position.clone(), o.quaternion.clone()]);
-      if (v.length === 7) o.position.set(v[0]!, v[1]!, v[2]!);
-      const r = v.length === 7 ? 3 : 0;
+      const o = nodeOf(name);
+      if (!rest.has(o)) rest.set(o, [o.position.clone(), o.quaternion.clone(), o.scale.clone()]);
+      if (v.length >= 7) o.position.set(v[0]!, v[1]!, v[2]!);
+      const r = v.length >= 7 ? 3 : 0;
       o.quaternion.set(v[r]!, v[r + 1]!, v[r + 2]!, v[r + 3]!).normalize();
+      if (v.length === 10) o.scale.set(v[7]!, v[8]!, v[9]!);
+    }
+    for (const [name, w] of Object.entries(n.anim.morphs ?? {})) {
+      const o = nodeOf(name) as THREE.Mesh;
+      // (A node of several primitives is a group of meshes: each has the node's weights.)
+      const meshes = o.morphTargetInfluences ? [o] : (o.children.filter((c) => (c as THREE.Mesh).morphTargetInfluences) as THREE.Mesh[]);
+      if (!meshes.length) throw new Error(`${who}: animation: node "${name}" has no morph targets`);
+      for (const mesh of meshes) {
+        if (!restMorphs.has(mesh)) restMorphs.set(mesh, mesh.morphTargetInfluences!.slice());
+        mesh.morphTargetInfluences!.splice(0, w.length, ...w);
+      }
     }
   }
 

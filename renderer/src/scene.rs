@@ -669,6 +669,9 @@ pub struct Scene {
     /// (lib.rs `unit_trees`), the tree over that pose's triangles: the shape of the tree of each mesh skinned from the
     /// source, whose boxes are taken again at each pose (`units::refit`). The source's triangles are in its order.
     pub skin_rest: Vec<Vec<skin::PaletteRows>>,
+    /// The morph targets of the skin sources' models, one model after another (`skin::MorphTable`): the vertices the
+    /// sources' corners name.
+    pub morphs: skin::MorphTable,
     pub skin_trees: Vec<Vec<crate::bvh::GpuNode>>,
     /// The triangles as shared vertices and indices (indexed.rs), in the GPU's order: `prepare` makes them.
     pub indexed: crate::indexed::Indexed,
@@ -1721,6 +1724,9 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
     // What the skinning pass reads, by (model, nodes, the primitives mirrored): shared by the model's placements.
     let mut skin_sources: Vec<Vec<[skin::SkinCorner; 3]>> = vec![];
     let mut skin_rest: Vec<Vec<skin::PaletteRows>> = vec![];
+    // (The models' morph targets, and by model where its vertices are among them.)
+    let mut morphs = skin::MorphTable::default();
+    let mut morph_first: HashMap<String, u32> = HashMap::new();
     let mut skin_source_of: HashMap<(String, Option<Vec<String>>, Vec<bool>), (u32, Arc<Vec<(u32, u32, u32)>>)> = HashMap::new();
     // The rect lights' card mesh, once a scene has a card (`card_mesh`).
     let mut card: Option<u32> = None;
@@ -1986,7 +1992,14 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                         let (source, tri_order) = match skin_source_of.get(&skey) {
                             Some(s) => s.clone(),
                             None => {
-                                let corners = glb.skin_source(nodes.as_deref(), Some(a))?;
+                                let mut corners = glb.skin_source(nodes.as_deref(), Some(a))?;
+                                // (Its morph targets among the scene's: the corners name their vertices there.)
+                                if let Some(table) = glb.morph_table() {
+                                    let first = *morph_first.entry(uri.clone()).or_insert_with(|| morphs.append(&table));
+                                    for c in corners.iter_mut().flatten().filter(|c| c.t[3].to_bits() >> skin::CORNER_MORPH != 0) {
+                                        c.t[3] = f32::from_bits(c.t[3].to_bits() + (first << skin::CORNER_MORPH));
+                                    }
+                                }
                                 skin_sources.push(order.iter().map(|&(k, _, _)| corners[k]).collect());
                                 skin_rest.push(glb.palette(None)?);
                                 let s = (skin_sources.len() as u32 - 1, Arc::new(order.iter().map(|&(k, section, rank)| (k as u32, section, rank)).collect::<Vec<_>>()));
@@ -2264,6 +2277,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
         instances,
         skin_sources,
         skin_rest,
+        morphs,
         skin_trees: vec![],
         indexed: Default::default(),
         sections,
@@ -2949,7 +2963,7 @@ mod instance_tests {
             w.set_settings(world::Settings { camera: Some(9), ..Default::default() });
             let model = |animation| Kind::Model { uri: "tests/render/data/panel-decal.glb".into(), nodes: None, animation, functions: vec![] };
             w.set_object(1, "still".into(), None, model(None), true, false).unwrap();
-            w.set_object(2, "posed".into(), None, model(Some(desc::Animation { clip: "slide".into(), time: 0.25, r#loop: true, nodes: Default::default() })), true, false).unwrap();
+            w.set_object(2, "posed".into(), None, model(Some(desc::Animation { clip: "slide".into(), time: 0.25, r#loop: true, nodes: Default::default(), ..Default::default() })), true, false).unwrap();
             for id in [1, 2] {
                 w.set_transform(id, Vec3::new(id as f32, 0.0, 0.0), glam::Quat::from_rotation_y(0.4), Vec3::new(x, 1.0, 1.0)).unwrap();
             }
@@ -3104,7 +3118,7 @@ mod instance_tests {
         w.set_object(9, "camera".into(), None, Kind::Camera(cam), true, false).unwrap();
         w.set_settings(world::Settings { camera: Some(9), ..Default::default() });
         w.set_object(8, "pool".into(), None, Kind::Group, true, false).unwrap();
-        let clip = |clip: &str| Some(desc::Animation { clip: clip.into(), time: 0.25, r#loop: true, nodes: Default::default() });
+        let clip = |clip: &str| Some(desc::Animation { clip: clip.into(), time: 0.25, r#loop: true, nodes: Default::default(), ..Default::default() });
         // Still: shown (1), hidden (2), under a hidden group (5). Posed skinned, hidden (3). Posed rigid, hidden (4).
         for (id, file, animation, parent) in [(1, "frame-pane.glb", None, None), (2, "frame-pane.glb", None, None), (3, "arm-glow.glb", clip("bend"), None), (4, "panel-slider.glb", clip("slide"), None), (5, "frame-pane.glb", None, Some(8))] {
             w.set_object(id, format!("model{id}"), parent, Kind::Model { uri: format!("tests/render/data/{file}"), nodes: None, animation, functions: vec![] }, true, true).unwrap();
@@ -3138,7 +3152,7 @@ mod instance_tests {
         w.set_object(9, "camera".into(), None, Kind::Camera(cam), true, false).unwrap();
         w.set_settings(world::Settings { camera: Some(9), ..Default::default() });
         for (id, scale) in [(1, 1.5), (2, 0.0)] {
-            let animation = Some(desc::Animation { clip: "bend".into(), time: 0.25, r#loop: true, nodes: Default::default() });
+            let animation = Some(desc::Animation { clip: "bend".into(), time: 0.25, r#loop: true, nodes: Default::default(), ..Default::default() });
             w.set_object(id, format!("arm{id}"), None, Kind::Model { uri: "tests/render/data/arm-glow.glb".into(), nodes: None, animation, functions: vec![] }, true, false).unwrap();
             w.set_transform(id, Vec3::new(id as f32 * 3.0, 0.5, -1.0), glam::Quat::from_rotation_y(0.4), Vec3::splat(scale)).unwrap();
         }
@@ -3174,7 +3188,7 @@ mod instance_tests {
             let cam = serde_json::from_value(serde_json::json!({ "fov": 50, "near": 0.1, "far": 100, "exposure": { "mode": "manual", "ev100": 0 } })).unwrap();
             w.set_object(9, "camera".into(), None, Kind::Camera(cam), true, false).unwrap();
             w.set_settings(world::Settings { camera: Some(9), ..Default::default() });
-            let animation = Some(desc::Animation { clip: "bend".into(), time: 0.25, r#loop: true, nodes: Default::default() });
+            let animation = Some(desc::Animation { clip: "bend".into(), time: 0.25, r#loop: true, nodes: Default::default(), ..Default::default() });
             w.set_object(1, "arm".into(), None, Kind::Model { uri: format!("tests/render/data/{uri}"), nodes: None, animation, functions: vec![] }, true, false).unwrap();
             build(&w, Path::new(".."), &crate::default_presets_dir(), None).unwrap()
         };
@@ -3201,7 +3215,7 @@ mod instance_tests {
         let model = |animation| Kind::Model { uri: "tests/render/data/panel-decal.glb".into(), nodes: None, animation, functions: vec![] };
         w.set_object(1, "still".into(), None, model(None), true, false).unwrap();
         w.set_transform(1, Vec3::new(3.0, 1.0, -2.0), glam::Quat::from_rotation_y(0.5), Vec3::splat(1.5)).unwrap();
-        w.set_object(2, "posed".into(), None, model(Some(desc::Animation { clip: "slide".into(), time: 0.25, r#loop: true, nodes: Default::default() })), true, false).unwrap();
+        w.set_object(2, "posed".into(), None, model(Some(desc::Animation { clip: "slide".into(), time: 0.25, r#loop: true, nodes: Default::default(), ..Default::default() })), true, false).unwrap();
         let sc = build(&w, Path::new(".."), &crate::default_presets_dir(), None).unwrap();
         // An object's instances: (triangles of the mesh, whether it has a second mesh, the instance's emitters, its rows' classes).
         let of = |name: &str| {
@@ -3236,7 +3250,7 @@ mod instance_tests {
         w.set_object(9, "camera".into(), None, Kind::Camera(cam), true, false).unwrap();
         w.set_settings(world::Settings { camera: Some(9), ..Default::default() });
         for (id, time, movable) in [(1, 0.25, false), (2, 0.75, true)] {
-            let animation = Some(desc::Animation { clip: "slide".into(), time, r#loop: true, nodes: Default::default() });
+            let animation = Some(desc::Animation { clip: "slide".into(), time, r#loop: true, nodes: Default::default(), ..Default::default() });
             w.set_object(id, format!("model{id}"), None, Kind::Model { uri: "tests/render/data/panel-slider.glb".into(), nodes: None, animation, functions: vec![] }, true, movable).unwrap();
             w.set_transform(id, Vec3::new(id as f32 * 20.0, 0.0, 0.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
         }

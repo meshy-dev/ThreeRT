@@ -331,6 +331,34 @@ pub fn animation(w: &mut World, id: u32, d: Option<&Value>) -> Result<()> {
     Ok(w.set_animation(id, a)?)
 }
 
+/// A model file scene code asks about: under the asset root (or in the game's store), as a scene names it.
+fn model(assets: &std::path::Path, uri: &str) -> Result<std::sync::Arc<crate::skin::Model>> {
+    let p = std::path::Path::new(uri);
+    if !p.is_relative() || p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(Error::Type(format!("engine: model \"{uri}\": a relative path under the asset root")));
+    }
+    Ok(crate::scene::model_gltf(uri, assets)?)
+}
+
+/// What a model is made of, as JSON (`skin::Model::info`): the nodes and the clips a mixer in scene code binds to.
+pub fn model_info(assets: &std::path::Path, uri: &str) -> Result<String> {
+    Ok(model(assets, uri)?.info()?.to_string())
+}
+
+/// A clip's keys, as JSON (`skin::Model::clip_tracks`): for scene code that changes a clip (a part of it, an additive
+/// one) and so samples it itself.
+pub fn model_clip(assets: &std::path::Path, uri: &str, clip: &str) -> Result<String> {
+    Ok(model(assets, uri)?.clip_tracks(clip)?.to_string())
+}
+
+/// A pose of a model as numbers (`skin::Model::pose_values`: ten a node, then the morph targets' weights): what the
+/// engine makes of a pose, for scene code that reads a bone (an attachment, a look-at). `d`: the pose (None: as the
+/// file has it).
+pub fn model_pose(assets: &std::path::Path, uri: &str, d: Option<&Value>) -> Result<Vec<f32>> {
+    let a: Option<desc::Animation> = d.map(|d| parse("modelPose", d)).transpose()?;
+    Ok(model(assets, uri)?.pose_values(a.as_ref())?)
+}
+
 /// Removes an object and what is under it; their bodies go with them (a body asleep would never find out its object
 /// went; the object's id may come again).
 pub fn remove(w: &mut World, p: &mut Option<PhysicsWorld>, id: u32) {

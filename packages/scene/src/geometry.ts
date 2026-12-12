@@ -233,6 +233,24 @@ export class BufferGeometry {
     this._index = asIndexArray(v instanceof Uint32Array ? v : Uint32Array.from(v));
   }
   groups: GeometryGroup[] = [];
+  declare private _morph: Record<string, BufferAttribute[]> | undefined;
+  /**
+   * three.js: the morph targets, by attribute name (`position`, `normal`): for each target an attribute of as many
+   * vertices as the geometry's, their values there (or what the target adds, with `morphTargetsRelative`). A mesh
+   * blends them by its `morphTargetInfluences` (skinning.ts `Deformed`).
+   */
+  get morphAttributes(): Record<string, BufferAttribute[]> {
+    return (this._morph ??= {});
+  }
+  set morphAttributes(v: Record<string, BufferAttribute[]>) {
+    this._morph = v;
+    this.changed();
+  }
+  /** @internal The morph targets of a geometry that has any (one that has none makes no object for them). */
+  get morphTargets(): Record<string, BufferAttribute[]> | undefined {
+    return this._morph;
+  }
+  morphTargetsRelative = false;
   boundingBox: Box3 | null = null;
   boundingSphere: Sphere | null = null;
   userData: Record<string, unknown> = {};
@@ -409,6 +427,8 @@ export class BufferGeometry {
     for (const [k, a] of Object.entries(g.attributes)) this.setAttribute(k, a.clone());
     this.index = g.index.slice();
     this.groups = g.groups.map((x) => ({ ...x }));
+    this._morph = g._morph && Object.fromEntries(Object.entries(g._morph).map(([k, targets]) => [k, targets.map((a) => a.clone())]));
+    this.morphTargetsRelative = g.morphTargetsRelative;
     this.parameters = { ...g.parameters };
     this.name = g.name;
     this.userData = g.userData;

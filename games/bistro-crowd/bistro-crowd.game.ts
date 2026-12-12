@@ -12,7 +12,7 @@
 // Everything is a function of the frame clock, so lockstep runs repeat. The camera is Bistro's (the benchmarks drive it
 // along Bistro's FBX path).
 // Assets: bun scripts/orca.ts (Bistro), node tools/fetch-quaternius.ts (the mannequin and its LOD).
-import { BoxGeometry, CylinderGeometry, Debris, GLTFModel, Group, Mesh, MeshStandardMaterial } from "@threert/scene";
+import { AnimationMixer, BoxGeometry, CylinderGeometry, Debris, GLTFModel, Group, Mesh, MeshStandardMaterial } from "@threert/scene";
 import { defineGame, type FrameContext } from "@threert/gameplay";
 import build from "../../scenes/bistro.ts";
 import { LANES, WALKS } from "./paths.ts";
@@ -22,10 +22,14 @@ const MANNEQUIN = "assets/quaternius/ual/UAL1_Standard_lod1.glb";
 const VAN = { speed: 5, wheel: 0.34, length: 4.6 };
 const DEBRIS = { period: 8, at: [[40, 0.33, 38], [58, 0.33, 30]] as [number, number, number][] };
 
-/** Counts from the room id ("w150-v60-p8"). */
-export function counts(room: string): { walkers: number; vehicles: number; phases: number } {
+/**
+ * Counts from the room id ("w150-v60-p8"). With "mix" in it ("w150-v60-mix") every walker is posed by a three.js
+ * mixer of its own (an action on the file's clip, the mixer's time set each frame) in place of a pose stated
+ * outright: the same picture, for measuring what a crowd of mixers costs.
+ */
+export function counts(room: string): { walkers: number; vehicles: number; phases: number; mixers: boolean } {
   const w = /w(\d+)/.exec(room), v = /v(\d+)/.exec(room), p = /p(\d+)/.exec(room);
-  return { walkers: Math.min(w ? Number(w[1]) : 150, WALKS.length), vehicles: Math.min(v ? Number(v[1]) : 60, 120), phases: p ? Number(p[1]) : 8 };
+  return { walkers: Math.min(w ? Number(w[1]) : 150, WALKS.length), vehicles: Math.min(v ? Number(v[1]) : 60, 120), phases: p ? Number(p[1]) : 8, mixers: /mix/.test(room) };
 }
 /** Walker k's offset into Walk_Loop (s): one of `phases` evenly spaced ones, or its own with 0. */
 function phase(k: number): number {
@@ -87,8 +91,15 @@ function van(k: number): Group {
   return g;
 }
 
-let n = { walkers: 0, vehicles: 0, phases: 0 };
+let n = { walkers: 0, vehicles: 0, phases: 0, mixers: false };
 let vans: { lane: number; start: number }[] = [];
+/** With "mix" in the room: each walker's mixer, made when its model is first posed. */
+let mixers: AnimationMixer[] = [];
+function walking(m: GLTFModel): AnimationMixer {
+  const mixer = new AnimationMixer(m);
+  mixer.clipAction("Walk_Loop")!.play();
+  return mixer;
+}
 let debris: Debris[] = [];
 
 export default defineGame<Record<string, never>>({
@@ -97,6 +108,7 @@ export default defineGame<Record<string, never>>({
   handlers: {},
   setup(ctx) {
     n = counts(ctx.roomId);
+    mixers = [];
     vans = slots(n.vehicles);
     const r = build();
     const scene = r.scene;
@@ -105,6 +117,7 @@ export default defineGame<Record<string, never>>({
     bistro.animation = { clip: TAKE.clip, time: 0 };
     for (let k = 0; k < n.walkers; k++) {
       const m = new GLTFModel(MANNEQUIN, { animation: { clip: "Walk_Loop", time: phase(k) } });
+      if (n.mixers) m.animation = null;
       m.id = `walker${k}`;
       m.movable = true;
       scene.add(m);
@@ -134,7 +147,10 @@ export default defineGame<Record<string, never>>({
       m.position.set(w.a[0] + (w.b[0] - w.a[0]) * u, w.a[1] + (w.b[1] - w.a[1]) * u, w.a[2] + (w.b[2] - w.a[2]) * u);
       // The clip walks along the model's +z: yaw toward the way it goes.
       m.rotation.y = Math.atan2(back ? -dx : dx, back ? -dz : dz);
-      m.animation = { clip: "Walk_Loop", time: phase(k) + t };
+      if (n.mixers) {
+        const mixer = (mixers[k] ??= walking(m));
+        mixer.setTime(phase(k) + t);
+      } else m.animation = { clip: "Walk_Loop", time: phase(k) + t };
     }
     for (let k = 0; k < n.vehicles; k++) {
       const s = vans[k];

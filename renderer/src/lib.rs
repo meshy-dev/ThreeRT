@@ -859,7 +859,7 @@ fn unit_trees(sc: &mut scene::Scene) -> Vec<Option<units::MeshTree>> {
             continue;
         }
         let rest = &sc.skin_rest[s];
-        let bind: Vec<[Vec3A; 3]> = sc.skin_sources[s].iter().map(|c| c.map(|c| Vec3A::from(skin::skin_corner(&c, rest).0))).collect();
+        let bind: Vec<[Vec3A; 3]> = sc.skin_sources[s].iter().map(|c| c.map(|c| Vec3A::from(skin::skin_corner(&c, rest, &sc.morphs).0))).collect();
         match units::mesh_tree(&bind) {
             Ok(t) => {
                 sc.skin_sources[s] = t.order.iter().map(|&i| sc.skin_sources[s][i as usize]).collect();
@@ -1687,7 +1687,7 @@ mod units_tests {
     fn the_indexed_geometry_is_the_scenes_triangles() {
         let mut w = world();
         for (id, x) in [(30, -0.7), (31, 0.7)] {
-            let pose = crate::desc::Animation { clip: "bend".into(), time: 0.25 * (id - 29) as f32, r#loop: true, nodes: Default::default() };
+            let pose = crate::desc::Animation { clip: "bend".into(), time: 0.25 * (id - 29) as f32, r#loop: true, nodes: Default::default(), ..Default::default() };
             w.set_object(id, format!("arm{id}"), None, Kind::Model { uri: "tests/render/data/skin-blend.glb".into(), nodes: None, animation: Some(pose), functions: vec![] }, true, false).unwrap();
             w.set_transform(id, Vec3::new(x, -1.0, 0.8), Quat::IDENTITY, Vec3::splat(2.0)).unwrap();
         }

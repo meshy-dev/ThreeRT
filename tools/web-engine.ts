@@ -8,6 +8,7 @@
 //
 //   node tools/web-engine.ts [--native out.json] [--json out.json]
 //   --native: the native test's numbers (node tools/physics-hello.ts --json out.json), compared number for number.
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -120,6 +121,14 @@ if (native && existsSync(native)) {
   const n = JSON.parse(readFileSync(native, "utf8")) as { hello: typeof hello; report: typeof report };
   const same = JSON.stringify(n.report) === JSON.stringify(report);
   check(same, `the report is the native run's, number for number${same ? "" : `: here ${JSON.stringify(report)}, natively ${JSON.stringify(n.report)}`}`);
+}
+// The animation system on the same module, against three.js itself (tools/check-animation.ts: the engine's blend of a
+// mixer's layers, a script's own sampling of a clip and a model's nodes as objects, on the model the tests carry).
+{
+  const r = spawnSync(process.execPath, [join(repoRoot, "tools/check-animation.ts"), "--seeds", "4"], { encoding: "utf8" });
+  const lines = (r.stdout ?? "").trim().split("\n");
+  console.log(`web engine: animation: ${lines[lines.length - 1]}`);
+  check(r.status === 0, `the animation system poses a model as three.js does${r.status === 0 ? "" : `:\n${lines.filter((l) => l.startsWith("FAIL")).slice(0, 6).join("\n")}\n${(r.stderr ?? "").slice(-600)}`}`);
 }
 const json = opt("--json");
 if (json) writeFileSync(json, JSON.stringify({ hello, report, hash, failures }, null, 1));

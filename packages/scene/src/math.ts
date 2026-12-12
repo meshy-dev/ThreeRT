@@ -218,8 +218,22 @@ export class Vector3 {
       Math.hypot(e[8], e[9], e[10]),
     );
   }
-  toArray(): [number, number, number] {
-    return [this.x, this.y, this.z];
+  /** three.js: turned by `angle` (radians) about `axis` (a unit vector). */
+  applyAxisAngle(axis: Vector3, angle: number): this {
+    return this.applyQuaternion(new Quaternion().setFromAxisAngle(axis, angle));
+  }
+  /** three.js: vertex `index` of an attribute. */
+  fromBufferAttribute(attribute: { getX(i: number): number; getY(i: number): number; getZ(i: number): number }, index: number): this {
+    return this.set(attribute.getX(index), attribute.getY(index), attribute.getZ(index));
+  }
+  /** three.js: the components as a new array, or written into `array` from `offset` (which is returned). */
+  toArray(): [number, number, number];
+  toArray<T extends { [i: number]: number }>(array: T, offset?: number): T;
+  toArray(array: { [i: number]: number } = [], offset = 0): { [i: number]: number } {
+    array[offset] = this.x;
+    array[offset + 1] = this.y;
+    array[offset + 2] = this.z;
+    return array;
   }
   fromArray(a: ArrayLike<number>, o = 0): this {
     return this.set(a[o], a[o + 1], a[o + 2]);
@@ -400,6 +414,64 @@ export class Quaternion {
   /** Set to the spherical interpolation of `qa` to `qb` at `t` (three.js). */
   slerpQuaternions(qa: Quaternion, qb: Quaternion, t: number): this {
     return this.copy(qa).slerp(qb, t);
+  }
+  /** SLERP of two quaternions held in flat arrays, into `dst` at `dstOffset` (three.js r187, bit for bit). */
+  static slerpFlat(dst: { [i: number]: number }, dstOffset: number, src0: ArrayLike<number>, srcOffset0: number, src1: ArrayLike<number>, srcOffset1: number, t: number): void {
+    let x0 = src0[srcOffset0 + 0], y0 = src0[srcOffset0 + 1], z0 = src0[srcOffset0 + 2], w0 = src0[srcOffset0 + 3];
+    let x1 = src1[srcOffset1 + 0], y1 = src1[srcOffset1 + 1], z1 = src1[srcOffset1 + 2], w1 = src1[srcOffset1 + 3];
+    if (w0 !== w1 || x0 !== x1 || y0 !== y1 || z0 !== z1) {
+      let dot = x0 * x1 + y0 * y1 + z0 * z1 + w0 * w1;
+      if (dot < 0) {
+        x1 = -x1;
+        y1 = -y1;
+        z1 = -z1;
+        w1 = -w1;
+        dot = -dot;
+      }
+      let s = 1 - t;
+      if (dot < 0.9995) {
+        // slerp
+        const theta = Math.acos(dot);
+        const sin = Math.sin(theta);
+        s = Math.sin(s * theta) / sin;
+        t = Math.sin(t * theta) / sin;
+        x0 = x0 * s + x1 * t;
+        y0 = y0 * s + y1 * t;
+        z0 = z0 * s + z1 * t;
+        w0 = w0 * s + w1 * t;
+      } else {
+        // for small angles, lerp then normalize
+        x0 = x0 * s + x1 * t;
+        y0 = y0 * s + y1 * t;
+        z0 = z0 * s + z1 * t;
+        w0 = w0 * s + w1 * t;
+        const f = 1 / Math.sqrt(x0 * x0 + y0 * y0 + z0 * z0 + w0 * w0);
+        x0 *= f;
+        y0 *= f;
+        z0 *= f;
+        w0 *= f;
+      }
+    }
+    dst[dstOffset] = x0;
+    dst[dstOffset + 1] = y0;
+    dst[dstOffset + 2] = z0;
+    dst[dstOffset + 3] = w0;
+  }
+  /** The product of two quaternions held in flat arrays, into `dst` at `dstOffset` (three.js r187, bit for bit). */
+  static multiplyQuaternionsFlat<T extends { [i: number]: number }>(dst: T, dstOffset: number, src0: ArrayLike<number>, srcOffset0: number, src1: ArrayLike<number>, srcOffset1: number): T {
+    const x0 = src0[srcOffset0];
+    const y0 = src0[srcOffset0 + 1];
+    const z0 = src0[srcOffset0 + 2];
+    const w0 = src0[srcOffset0 + 3];
+    const x1 = src1[srcOffset1];
+    const y1 = src1[srcOffset1 + 1];
+    const z1 = src1[srcOffset1 + 2];
+    const w1 = src1[srcOffset1 + 3];
+    dst[dstOffset] = x0 * w1 + w0 * x1 + y0 * z1 - z0 * y1;
+    dst[dstOffset + 1] = y0 * w1 + w0 * y1 + z0 * x1 - x0 * z1;
+    dst[dstOffset + 2] = z0 * w1 + w0 * z1 + x0 * y1 - y0 * x1;
+    dst[dstOffset + 3] = w0 * w1 - x0 * x1 - y0 * y1 - z0 * z1;
+    return dst;
   }
   equals(q: Quaternion): boolean {
     return q._x === this._x && q._y === this._y && q._z === this._z && q._w === this._w;
@@ -1321,8 +1393,13 @@ export class Vector2 {
   equals(v: Vector2): boolean {
     return v.x === this.x && v.y === this.y;
   }
-  toArray(): [number, number] {
-    return [this.x, this.y];
+  /** three.js: the components as a new array, or written into `array` from `offset` (which is returned). */
+  toArray(): [number, number];
+  toArray<T extends { [i: number]: number }>(array: T, offset?: number): T;
+  toArray(array: { [i: number]: number } = [], offset = 0): { [i: number]: number } {
+    array[offset] = this.x;
+    array[offset + 1] = this.y;
+    return array;
   }
   fromArray(a: ArrayLike<number>, o = 0): this {
     return this.set(a[o], a[o + 1]);

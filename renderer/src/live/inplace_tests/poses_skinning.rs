@@ -11,7 +11,7 @@ use super::*;
 fn a_posed_rigid_model_given_another_clip_is_posed_in_place() {
     let presets = crate::default_presets_dir();
     let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new(".."), &presets, 96, 54));
-    let pose = |clip: &str, time| Some(crate::desc::Animation { clip: clip.into(), time, r#loop: true, nodes: Default::default() });
+    let pose = |clip: &str, time| Some(crate::desc::Animation { clip: clip.into(), time, r#loop: true, nodes: Default::default(), ..Default::default() });
     let mut w = world();
     w.set_object(32, "posed".into(), None, Kind::Model { uri: "tests/render/data/two-clips.glb".into(), nodes: None, animation: pose("raise-left", 0.5), functions: vec![] }, true, false).unwrap();
     w.set_transform(32, Vec3::new(-0.2, 0.1, 0.6), glam::Quat::IDENTITY, Vec3::splat(0.12)).unwrap();
@@ -48,7 +48,7 @@ fn a_posed_rigid_model_given_another_clip_is_posed_in_place() {
 fn a_posed_rigid_model_whose_new_pose_moves_other_nodes_is_rebuilt() {
     let presets = crate::default_presets_dir();
     let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new(".."), &presets, 96, 54));
-    let pose = |time, nodes: &[(&str, [f32; 7])]| Some(crate::desc::Animation { clip: "slide".into(), time, r#loop: true, nodes: nodes.iter().map(|(n, v)| (n.to_string(), v.to_vec())).collect() });
+    let pose = |time, nodes: &[(&str, [f32; 7])]| Some(crate::desc::Animation { clip: "slide".into(), time, r#loop: true, nodes: nodes.iter().map(|(n, v)| (n.to_string(), v.to_vec())).collect(), ..Default::default() });
     let model = |a| Kind::Model { uri: "tests/render/data/panel-slider.glb".into(), nodes: None, animation: a, functions: vec![] };
     let mut w = world();
     w.set_object(32, "posed".into(), None, model(pose(0.25, &[])), true, false).unwrap();
@@ -99,7 +99,7 @@ fn a_posed_rigid_model_whose_new_pose_moves_other_nodes_is_rebuilt() {
 fn a_posed_rigid_model_is_posed_and_moved_in_place_with_the_nodes_its_clip_leaves_alone() {
     let presets = crate::default_presets_dir();
     let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new(".."), &presets, 96, 54));
-    let slide = |time| Some(crate::desc::Animation { clip: "slide".into(), time, r#loop: true, nodes: Default::default() });
+    let slide = |time| Some(crate::desc::Animation { clip: "slide".into(), time, r#loop: true, nodes: Default::default(), ..Default::default() });
     let model = |time| Kind::Model { uri: "tests/render/data/panel-slider.glb".into(), nodes: None, animation: slide(time), functions: vec![] };
     let size = Vec3::splat(0.08);
     let mut w = world();
@@ -168,7 +168,7 @@ fn a_posed_rigid_model_is_posed_and_moved_in_place_with_the_nodes_its_clip_leave
 fn a_posed_rigid_model_under_groups_is_not_moved_by_a_new_pose() {
     let presets = crate::default_presets_dir();
     let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new(".."), &presets, 96, 54));
-    let slide = |time| Some(crate::desc::Animation { clip: "slide".into(), time, r#loop: true, nodes: Default::default() });
+    let slide = |time| Some(crate::desc::Animation { clip: "slide".into(), time, r#loop: true, nodes: Default::default(), ..Default::default() });
     let mut w = world();
     w.set_object(50, "a".into(), None, Kind::Group, true, false).unwrap();
     w.set_transform(50, Vec3::new(0.13, -0.27, 0.31), glam::Quat::from_euler(glam::EulerRot::XYZ, 0.37, -0.53, 0.71), Vec3::new(1.1, 0.9, 1.3)).unwrap();
@@ -204,7 +204,7 @@ fn a_posed_rigid_model_under_groups_is_not_moved_by_a_new_pose() {
 fn a_posed_rigid_model_is_hidden_shown_and_removed_in_place() {
     let presets = crate::default_presets_dir();
     let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new(".."), &presets, 96, 54));
-    let slide = |time| Some(crate::desc::Animation { clip: "slide".into(), time, r#loop: true, nodes: Default::default() });
+    let slide = |time| Some(crate::desc::Animation { clip: "slide".into(), time, r#loop: true, nodes: Default::default(), ..Default::default() });
     let model = |time| Kind::Model { uri: "tests/render/data/panel-slider.glb".into(), nodes: None, animation: slide(time), functions: vec![] };
     let size = Vec3::splat(0.08);
     let mut w = world();
@@ -293,7 +293,7 @@ fn a_posed_rigid_model_is_hidden_shown_and_removed_in_place() {
 fn a_model_with_emitters_is_placed_again_in_place() {
     let presets = crate::default_presets_dir();
     let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new(".."), &presets, 96, 54));
-    let slide = |time| Some(crate::desc::Animation { clip: "slide".into(), time, r#loop: true, nodes: Default::default() });
+    let slide = |time| Some(crate::desc::Animation { clip: "slide".into(), time, r#loop: true, nodes: Default::default(), ..Default::default() });
     let still = || Kind::Model { uri: "tests/render/data/panel.glb".into(), nodes: None, animation: None, functions: vec![] };
     let posed = |time| Kind::Model { uri: "tests/render/data/panel-slider.glb".into(), nodes: None, animation: slide(time), functions: vec![] };
     let mut w = world();
@@ -333,7 +333,7 @@ fn a_model_with_emitters_is_placed_again_in_place() {
         w.set_transform(id, at, glam::Quat::from_rotation_z(0.3), Vec3::splat(0.08)).unwrap();
     };
     // (One whose pose names a node moves other nodes: other parts, a build's to make.)
-    let named = crate::desc::Animation { clip: "slide".into(), time: 0.75, r#loop: true, nodes: [("panel".to_string(), vec![0.0, 0.0, 0.0, 1.0])].into() };
+    let named = crate::desc::Animation { clip: "slide".into(), time: 0.75, r#loop: true, nodes: [("panel".to_string(), vec![0.0, 0.0, 0.0, 1.0])].into(), ..Default::default() };
     w.set_object(35, "named".into(), None, Kind::Model { uri: "tests/render/data/panel-slider.glb".into(), nodes: None, animation: Some(named), functions: vec![] }, true, false).unwrap();
     w.set_transform(35, Vec3::new(0.2, 0.3, 0.8), glam::Quat::from_rotation_z(0.3), Vec3::splat(0.08)).unwrap();
     assert!(live.commit(&mut w).unwrap(), "a model whose pose names a node the clip leaves alone: a rebuild");
@@ -416,7 +416,7 @@ fn a_model_with_emitters_is_placed_again_in_place() {
 fn a_posed_rigid_model_with_a_second_mesh_is_hidden_and_removed_in_place() {
     let presets = crate::default_presets_dir();
     let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new(".."), &presets, 96, 54));
-    let model = || Kind::Model { uri: "tests/render/data/panel-decal.glb".into(), nodes: None, animation: Some(crate::desc::Animation { clip: "slide".into(), time: 0.25, r#loop: true, nodes: Default::default() }), functions: vec![] };
+    let model = || Kind::Model { uri: "tests/render/data/panel-decal.glb".into(), nodes: None, animation: Some(crate::desc::Animation { clip: "slide".into(), time: 0.25, r#loop: true, nodes: Default::default(), ..Default::default() }), functions: vec![] };
     let scene = || {
         let mut w = world();
         w.set_object(32, "posed".into(), None, model(), true, false).unwrap();
@@ -476,7 +476,7 @@ fn a_posed_rigid_model_with_a_second_mesh_is_hidden_and_removed_in_place() {
 fn posed_skinned_models_are_meshes_of_their_own() {
     let presets = crate::default_presets_dir();
     let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new(".."), &presets, 96, 54));
-    let bend = |time| Some(crate::desc::Animation { clip: "bend".into(), time, r#loop: true, nodes: Default::default() });
+    let bend = |time| Some(crate::desc::Animation { clip: "bend".into(), time, r#loop: true, nodes: Default::default(), ..Default::default() });
     let mut w = world();
     for (id, x) in [(30, -0.7), (31, 0.7)] {
         w.set_object(id, format!("arm{id}"), None, Kind::Model { uri: "tests/render/data/arm.glb".into(), nodes: None, animation: bend(0.0), functions: vec![] }, true, false).unwrap();
@@ -521,7 +521,7 @@ fn posed_skinned_models_are_meshes_of_their_own() {
 fn a_posed_skinned_models_emitters_follow_its_pose() {
     let presets = crate::default_presets_dir();
     let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new(".."), &presets, 96, 54));
-    let bend = |time| Some(crate::desc::Animation { clip: "bend".into(), time, r#loop: true, nodes: Default::default() });
+    let bend = |time| Some(crate::desc::Animation { clip: "bend".into(), time, r#loop: true, nodes: Default::default(), ..Default::default() });
     let mut w = world();
     w.set_object(30, "arm".into(), None, Kind::Model { uri: "tests/render/data/arm-glow.glb".into(), nodes: None, animation: bend(0.0), functions: vec![] }, true, false).unwrap();
     w.set_transform(30, Vec3::new(-0.3, -0.9, 0.8), glam::Quat::from_rotation_y(0.3), Vec3::splat(2.0)).unwrap();
@@ -560,7 +560,7 @@ fn a_posed_skinned_models_emitters_follow_its_pose() {
     assert!(apart(&loaded, &last) > 0.5, "the pose is in the picture ({:.2} steps)", apart(&loaded, &last));
     // A pose that leaves some of its emitters no area (the file's other clip scales the joint they follow to nothing),
     // then one that gives it back: they weigh nothing, then what a build has them weigh again.
-    let clip = |name: &str, time| Some(crate::desc::Animation { clip: name.into(), time, r#loop: true, nodes: Default::default() });
+    let clip = |name: &str, time| Some(crate::desc::Animation { clip: name.into(), time, r#loop: true, nodes: Default::default(), ..Default::default() });
     let all = its(&live).len();
     w.set_animation(30, clip("vanish", 0.0)).unwrap();
     assert!(!live.commit(&mut w).unwrap(), "its joint scaled to nothing: in place ({:?})", live.fallback);
@@ -581,7 +581,7 @@ fn a_posed_skinned_models_emitters_follow_its_pose() {
 fn a_posed_skinned_model_is_hidden_and_shown_in_place() {
     let presets = crate::default_presets_dir();
     let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new(".."), &presets, 96, 54));
-    let bend = |time| Some(crate::desc::Animation { clip: "bend".into(), time, r#loop: true, nodes: Default::default() });
+    let bend = |time| Some(crate::desc::Animation { clip: "bend".into(), time, r#loop: true, nodes: Default::default(), ..Default::default() });
     let mut w = world();
     for (id, x) in [(30, -0.7), (31, 0.7)] {
         w.set_object(id, format!("arm{id}"), None, Kind::Model { uri: "tests/render/data/arm.glb".into(), nodes: None, animation: bend(0.0), functions: vec![] }, true, true).unwrap();
@@ -639,7 +639,7 @@ fn a_posed_skinned_model_is_hidden_and_shown_in_place() {
 fn a_posed_skinned_model_is_added_in_place() {
     let presets = crate::default_presets_dir();
     let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new(".."), &presets, 96, 54));
-    let pose = |clip: &str, time| crate::desc::Animation { clip: clip.into(), time, r#loop: true, nodes: Default::default() };
+    let pose = |clip: &str, time| crate::desc::Animation { clip: clip.into(), time, r#loop: true, nodes: Default::default(), ..Default::default() };
     let bend = |time| pose("bend", time);
     let file = |name: &str| format!("tests/render/data/{name}.glb");
     let model = |name: &str, a: crate::desc::Animation| Kind::Model { uri: file(name), nodes: None, animation: Some(a), functions: vec![] };
@@ -907,7 +907,7 @@ fn a_posed_skinned_model_is_added_in_place() {
 fn a_posed_skinned_model_added_beside_particles_is_a_rebuilds() {
     let presets = crate::default_presets_dir();
     let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new(".."), &presets, 96, 54));
-    let bend = |time| Some(crate::desc::Animation { clip: "bend".into(), time, r#loop: true, nodes: Default::default() });
+    let bend = |time| Some(crate::desc::Animation { clip: "bend".into(), time, r#loop: true, nodes: Default::default(), ..Default::default() });
     let arm = |time| Kind::Model { uri: "tests/render/data/arm.glb".into(), nodes: None, animation: bend(time), functions: vec![] };
     let mut w = world();
     w.set_particle_fn("spark", "fn pf_spark(i: PIn, p: array<vec4<f32>, 8>) -> POut { return POut(vec3<f32>(0.3, 0.2, 1.0), vec3<f32>(0.05, 0.0, 0.0), vec3<f32>(0.0, 0.05, 0.0), true, vec4<f32>(0.0)); }".into(), String::new());
@@ -954,7 +954,7 @@ fn a_posed_skinned_model_added_beside_particles_is_a_rebuilds() {
 fn a_posed_skinned_model_is_removed_in_place() {
     let presets = crate::default_presets_dir();
     let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new(".."), &presets, 96, 54));
-    let bend = |time| Some(crate::desc::Animation { clip: "bend".into(), time, r#loop: true, nodes: Default::default() });
+    let bend = |time| Some(crate::desc::Animation { clip: "bend".into(), time, r#loop: true, nodes: Default::default(), ..Default::default() });
     let mut w = world();
     for (id, x) in [(30, -0.9), (31, 0.0), (32, 0.9)] {
         w.set_object(id, format!("arm{id}"), None, Kind::Model { uri: "tests/render/data/arm.glb".into(), nodes: None, animation: bend(0.0), functions: vec![] }, true, false).unwrap();
@@ -1002,6 +1002,57 @@ fn a_posed_skinned_model_is_removed_in_place() {
     against_a_build("all removed", &mut live, &w);
 }
 
+/// Morph targets and blended clips in the skinning pass. Two of tests/render/data/morph-blend.glb (a skinned strip
+/// with two targets and a quad beside the skin with one, at weight 0.5 as the file has it) and a model without
+/// targets, each a mesh of its own: after each new pose (clips blended by weights, weights from a clip, weights the
+/// pose names, a model posed alone) the GPU's triangles and shading attributes of each mesh are its model's triangles
+/// for the pose as the CPU skins them, in place, and the picture is a build's (which skins on the CPU).
+#[test]
+fn the_skinning_pass_morphs_and_blends_as_the_cpu_skin() {
+    let presets = crate::default_presets_dir();
+    let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new(".."), &presets, 96, 54));
+    let layer = |clip: &str, time, weight| crate::desc::Layer { clip: clip.into(), time, weight, r#loop: false, within: vec![], group: 0 };
+    let rest = crate::desc::Animation { layers: vec![layer("bend", 0.0, 1.0)], ..Default::default() };
+    let mut w = world();
+    for (id, uri, x) in [(30, "morph-blend", -0.7), (31, "arm", 1.5), (32, "morph-blend", 0.4)] {
+        w.set_object(id, format!("m{id}"), None, Kind::Model { uri: format!("tests/render/data/{uri}.glb"), nodes: None, animation: Some(rest.clone()), functions: vec![] }, true, false).unwrap();
+        w.set_transform(id, Vec3::new(x, -0.6, 0.8), glam::Quat::from_rotation_y(0.2), Vec3::splat(1.1)).unwrap();
+    }
+    let mut live = match open(&w) {
+        Ok(c) => c,
+        Err(e) => return eprintln!("skipped: {e}"),
+    };
+    w.take_changes();
+    assert_eq!(live.sc.morphs.verts.len(), 22, "the model's morph targets once, whatever its placements");
+    let check = |what: &str, c: &LiveCore, poses: &[(u32, &crate::desc::Animation, &crate::desc::Animation)]| {
+        for (id, now, before) in poses {
+            let sk = c.sc.tables.retained.skinned.iter().find(|sk| sk.object == *id).expect("the model's mesh");
+            skinned_is_the_cpus(&format!("{what}, object {id}"), c, sk, &format!("m{id}"), now, before);
+        }
+    };
+    check("as built", &live, &[(30, &rest, &rest), (31, &rest, &rest), (32, &rest, &rest)]);
+    // Clips blended, a clip's weights, weights the pose names.
+    let blended = crate::desc::Animation { layers: vec![layer("bend", 0.7, 0.6), layer("twist", 0.3, 0.8), layer("swell", 0.8, 1.0)], morphs: [("blob".to_string(), vec![1.0])].into(), ..Default::default() };
+    let bent = crate::desc::Animation { clip: "bend".into(), time: 0.6, ..Default::default() };
+    for (id, a) in [(30, &blended), (31, &bent), (32, &blended)] {
+        w.set_animation(id, Some(a.clone())).unwrap();
+    }
+    assert!(!live.commit(&mut w).unwrap(), "blended: in place ({:?})", live.fallback);
+    check("blended", &live, &[(30, &blended, &rest), (31, &bent, &rest), (32, &blended, &rest)]);
+    let cpu = |c: &LiveCore, id: u32, a: &crate::desc::Animation| skinned_on_cpu(c, c.sc.tables.retained.skinned.iter().find(|sk| sk.object == id).unwrap(), a).p;
+    assert!(cpu(&live, 30, &blended).iter().zip(&cpu(&live, 30, &crate::desc::Animation { morphs: Default::default(), ..blended.clone() })).any(|(a, b)| (a - b).abs() > 0.05), "the weights the pose names move the mesh");
+    // One posed alone, by weights only: the other of its model stays as it was.
+    let swollen = crate::desc::Animation { clip: "twist".into(), time: 0.6, r#loop: false, morphs: [("strip".to_string(), vec![0.7, 1.3]), ("#3".to_string(), vec![-0.5])].into(), ..Default::default() };
+    w.set_animation(32, Some(swollen.clone())).unwrap();
+    assert!(!live.commit(&mut w).unwrap(), "one posed alone: in place ({:?})", live.fallback);
+    check("one posed alone", &live, &[(32, &swollen, &blended), (30, &blended, &blended), (31, &bent, &bent)]);
+    // The picture is a build's.
+    let mut fresh = open(&w).unwrap();
+    forget(&mut live);
+    let (a, b) = (picture(&mut live, 64), picture(&mut fresh, 64));
+    assert!(apart(&a, &b) < 0.5, "posed in place: the picture is {:.2} steps from a build's", apart(&a, &b));
+}
+
 /// The skinning pass writes what the CPU skin writes. Two models (tests/render/data/skin-blend.glb: 72 triangles,
 /// vertices two joints hold, weights that do not sum to one, a primitive with tangents and one without normals, a
 /// mesh on a node beside the skin that mirrors it, a joint turned about an axis that is neither the normals' nor the
@@ -1017,7 +1068,7 @@ fn a_posed_skinned_model_is_removed_in_place() {
 fn the_skinning_pass_writes_what_the_cpu_skin_writes() {
     let presets = crate::default_presets_dir();
     let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new(".."), &presets, 96, 54));
-    let pose = |clip: &str, time| crate::desc::Animation { clip: clip.into(), time, r#loop: true, nodes: Default::default() };
+    let pose = |clip: &str, time| crate::desc::Animation { clip: clip.into(), time, r#loop: true, nodes: Default::default(), ..Default::default() };
     let bend = |time| pose("bend", time);
     let mut w = world();
     for (id, uri, x) in [(30, "skin-blend", -0.5), (31, "skin-blend", 0.9), (32, "arm", -1.5), (33, "arm", 1.6)] {
@@ -1191,7 +1242,7 @@ fn models_posed_node_by_node_are_posed_in_place() {
     let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new(".."), &presets, 96, 54));
     let turn = |a: f32| {
         let q = glam::Quat::from_rotation_z(a);
-        Some(crate::desc::Animation { clip: String::new(), time: 0.0, r#loop: true, nodes: [("tip".to_string(), q.to_array().to_vec())].into() })
+        Some(crate::desc::Animation { clip: String::new(), time: 0.0, r#loop: true, nodes: [("tip".to_string(), q.to_array().to_vec())].into(), ..Default::default() })
     };
     let mut w = world();
     for (id, x) in [(30, -0.7), (31, 0.7)] {
@@ -1252,7 +1303,7 @@ fn a_hidden_volumes_passes_are_made_at_load() {
 fn models_hidden_at_the_build_are_shown_in_place() {
     let presets = crate::default_presets_dir();
     let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new(".."), &presets, 96, 54));
-    let clip = |name: &str, time| Some(crate::desc::Animation { clip: name.into(), time, r#loop: true, nodes: Default::default() });
+    let clip = |name: &str, time| Some(crate::desc::Animation { clip: name.into(), time, r#loop: true, nodes: Default::default(), ..Default::default() });
     let model = |file: &str, animation| Kind::Model { uri: format!("tests/render/data/{file}"), nodes: None, animation, functions: vec![] };
     let mut w = world();
     w.set_object(30, "skinned".into(), None, model("arm.glb", clip("bend", 0.0)), true, true).unwrap();
