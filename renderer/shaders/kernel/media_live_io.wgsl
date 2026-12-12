@@ -102,18 +102,12 @@ fn fog_depth(o: vec3<f32>, d: vec3<f32>, t0: f32, t1: f32) -> f32 {
     return a * (1.0 - exp(clamp(-k * len, -80.0, 80.0))) / k;
 }
 
-// Single scattering along a camera ray segment: one distance sampled by optical depth, then lights (RIS), one
-// emissive point and the directional lights, each with a shadow ray. `tr` = segment transmittance.
-fn fog_scatter(o: vec3<f32>, d: vec3<f32>, t0: f32, t1: f32, tr: f32, rd: u32) -> vec3<f32> {
+// The light a point x of the fog sends on along d (toward a viewer who looks along d), for a unit of scattering: the
+// directional lights, and a shadow ray more for the local lights (RIS) or for one emissive point, resampled from
+// `candidates` of them: one of the two, chosen with equal odds (a camera ray's sample), or `both` (a cell of the
+// fog's volume, which many pixels read for many frames).
+fn fog_light(x: vec3<f32>, d: vec3<f32>, rd: u32, both_rays: bool, candidates: u32) -> vec3<f32> {
     let r2 = rng2(rd);
-    let pe = 1.0 - tr;
-    if (pe < 1e-4) { return vec3<f32>(0.0); }
-    let tau = -log(max(1.0 - r2.x * pe, 1e-8));
-    let a = fog_base(o, d, t0) * max(P.vol.z, 1e-3);
-    let k = P.fog.y * d.y;
-    var t = tau / max(a, 1e-12);
-    if (abs(k) > 1e-6) { t = -log(max(1.0 - tau * k / a, 1e-8)) / k; }
-    let x = o + d * (t0 + clamp(t, 0.0, t1 - t0));
     var ls = vec3<f32>(0.0);
     for (var i = 0u; i < P.counts2.x; i++) {
         let li = light_at(i);
@@ -126,15 +120,15 @@ fn fog_scatter(o: vec3<f32>, d: vec3<f32>, t0: f32, t1: f32, tr: f32, rd: u32) -
     let has_l = P.counts.x > P.counts2.x;
     let has_e = emitters_on();
     let both = has_l && has_e;
-    let use_e = has_e && (!has_l || r2.y < 0.5);
-    let wk = select(1.0, 2.0, both);
+    let use_e = has_e && (!has_l || both_rays || r2.y < 0.5);
+    let wk = select(1.0, 2.0, both && !both_rays);
     if (use_e) {
-        // Emitters picked by global power are mostly far away from a fog point: resample 4 candidates by their
+        // Emitters picked by global power are mostly far away from a fog point: resample the candidates by their
         // unshadowed contribution here (RIS), one shadow ray for the winner.
         var wsum = 0.0;
         var pick: ES;
         var pick_t = 0.0;
-        for (var c = 0u; c < 4u; c++) {
+        for (var c = 0u; c < candidates; c++) {
             mis_x = x;
             mis_n = vec3<f32>(0.0);
             let es = sample_emitter(x, vec3<f32>(0.0), rng_sub(rd, 0x10u + c));
@@ -150,14 +144,30 @@ fn fog_scatter(o: vec3<f32>, d: vec3<f32>, t0: f32, t1: f32, tr: f32, rd: u32) -
         }
         if (pick_t > 0.0) {
             let vis = any_tr(x, pick.l, pick.dist * 0.999, rng_sub(rd, 0x40u));
-            if (vis > 0.0) { ls += wk * pick.le * hg_phase(P.vol.y, dot(pick.l, d)) * (wsum / (4.0 * pick_t)) * tr1(vis); }
+            if (vis > 0.0) { ls += wk * pick.le * hg_phase(P.vol.y, dot(pick.l, d)) * (wsum / (f32(candidates) * pick_t)) * tr1(vis) * fog_soft(pick.dist); }
         }
-    } else if (has_l) {
+    }
+    if (has_l && (both_rays || !use_e)) {
         var dummy_s: Surface;
         var dummy_l: Lobes;
         ls += wk * local_lights(dummy_s, dummy_l, -d, x, x, true, d, rng_sub(rd, 0x50u));
     }
-    return P.vol.x * P.vol2.rgb * pe * ls;
+    return ls;
+}
+
+// Single scattering along a camera ray segment: one distance sampled by optical depth, then its light (`fog_light`).
+// `tr` = segment transmittance.
+fn fog_scatter(o: vec3<f32>, d: vec3<f32>, t0: f32, t1: f32, tr: f32, rd: u32) -> vec3<f32> {
+    let r2 = rng2(rd);
+    let pe = 1.0 - tr;
+    if (pe < 1e-4) { return vec3<f32>(0.0); }
+    let tau = -log(max(1.0 - r2.x * pe, 1e-8));
+    let a = fog_base(o, d, t0) * max(P.vol.z, 1e-3);
+    let k = P.fog.y * d.y;
+    var t = tau / max(a, 1e-12);
+    if (abs(k) > 1e-6) { t = -log(max(1.0 - tau * k / a, 1e-8)) / k; }
+    let x = o + d * (t0 + clamp(t, 0.0, t1 - t0));
+    return P.vol.x * P.vol2.rgb * pe * fog_light(x, d, rd, false, 4u);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -892,6 +902,23 @@ fn surf_room() -> bool {
 // before the surface and its transmittance (`media_composite`).
 fn guide_at(pix: u32) -> u32 { return P.ltile2.z + 2u * pix; }
 fn seen_medium_at(pix: u32) -> u32 { return 3u * P.ltile2.z + pix; }
+// The fog's scattered light on the camera's way to the surface is the air's and not the surface's: where the live
+// frame filters and composes its lighting (live/frame.rs `fog`) no camera ray samples it. It is kept in a volume of
+// the view's own (live.wgsl "The fog's volume"), whose cells `fog_cells` lights: a record a cell in the slot of the
+// output's pixels that P.vol.w names (one more than the slot).
+fn fog_apart() -> bool { return LIVE && P.vol.w > 0.5; }
+fn fog_cell_at(cell: u32) -> u32 { return (u32(P.vol.w) - 1u) * P.ltile2.z + cell; }
+// The volume's grid (live/frame.rs `fog_grid`; bits of P.ltree.x): cells across, down and along the view; and which
+// quarter of them this frame lights (w; 4: all of them, a frame whose volume has no history).
+fn fog_grid() -> vec4<u32> {
+    let b = bitcast<u32>(P.ltree.x);
+    return vec4<u32>(b & 0x3ffu, (b >> 10u) & 0x3ffu, (b >> 23u) & 0xffu, (b >> 20u) & 7u);
+}
+// How far it reaches (the fog's volumetric range, else FOG_REACH), and how much wider than the view it is (a cell that
+// comes into the picture under a turning camera has a history by then). live.wgsl has the same two.
+const FOG_REACH: f32 = 128.0;
+const FOG_GUARD: f32 = 1.15;
+fn fog_reach() -> f32 { return select(FOG_REACH, P.vol2.w, P.vol2.w > 0.0); }
 // Two numbers of 0..1 as one whole number a float keeps: `bits` of the 24 for the second.
 fn pair_pack(a: f32, b: f32, bits: u32) -> f32 {
     let nb = f32(1u << bits);

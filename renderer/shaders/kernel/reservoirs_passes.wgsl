@@ -1440,6 +1440,47 @@ fn media_composite(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (direct_len() >= w * h) { direct_store(pix, vec4<f32>(direct_load(pix).rgb * mm.tr, direct_load(pix).w)); }
 }
 
+// The fog's volume (live.wgsl "The fog's volume"): this frame's quarter of its cells lit, a point each. A cell is a
+// tile of the view (FOG_GUARD wider than the picture each way) between two view distances, which grow with the
+// square of the slice (the near air has the finer cells); its point is jittered within it, and its light is the
+// light that point sends toward the camera (`fog_light`: the lights' phase is the camera's). The record is for a unit
+// of scattering: the volume's passes weigh it with the fog along the ray.
+// Of each row of four cells along x one is lit a frame: (i + 2 j + 3 k) & 3 is the frame's phase; all of them in a
+// frame whose volume has no history (the first, and the one after a cut).
+// A lamp's light at a cell's point is softened by the cell's size (`fog_soft`): a point a hand from a lamp is not what
+// the cell holds, and the spike it gives is the flicker of the cells about a lamp.
+// (The emissive points a cell's sample is resampled from. Sixteen cost three times the pass, 2.5 ms for 0.8, and the
+// picture was the same: what took the spots of single cells away was both shadow rays and the columns' smoothing.)
+const FOG_CELL_CANDIDATES: u32 = 4u;
+@compute @workgroup_size(4, 4, 4)
+fn fog_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let g = fog_grid();
+    if (!has(F_VOLUME) || !fog_apart() || gid.y >= g.y || gid.z >= g.z) { return; }
+    var i = gid.x;
+    if (g.w < 4u) { i = 4u * gid.x + ((g.w + 8u - ((2u * gid.y + 3u * gid.z) & 3u)) & 3u); }
+    if (i >= g.x) { return; }
+    let cell = (gid.z * g.y + gid.y) * g.x + i;
+    rng_start(vec2<u32>(i + g.x * gid.z, gid.y), P.size.z, P.size.w ^ 0x2f0c9e41u, 6u);
+    cur_depth = 0u;
+    mirror_path = false;
+    rays_off = LIVE && P.jitter.z > 0.5;
+    let u = (vec3<f32>(f32(i), f32(gid.y), f32(gid.z)) + rng3(rng_dim(D_FOG))) / vec3<f32>(g.xyz);
+    let ndc = vec2<f32>(u.x * 2.0 - 1.0, 1.0 - u.y * 2.0) * FOG_GUARD;
+    let ray = P.cam_fwd.xyz + P.cam_right.xyz * (ndc.x * P.cam_pos.w * P.cam_fwd.w) + P.cam_up.xyz * (ndc.y * P.cam_pos.w);
+    let x = P.cam_pos.xyz + ray * (fog_reach() * u.z * u.z);
+    // (Half the cell's width there.)
+    let half_cell = fog_reach() * u.z * u.z * FOG_GUARD * P.cam_pos.w * P.cam_fwd.w / f32(g.x);
+    fog_near2 = half_cell * half_cell;
+    var ls = fog_light(x, normalize(ray), rng_sub(rng_dim(D_FOG), 0x77u), true, FOG_CELL_CANDIDATES);
+    // Firefly clamp, as the camera ray's sample has it: on what the cell gives a pixel through the fog of a slice
+    // (a point next to a sign is rare and bright; a cell's light is a share of a few nits of haze).
+    let thick = fog_reach() * (2.0 * u.z + 1.0 / f32(g.z)) / f32(g.z) * length(ray);
+    let gives = luminance(P.vol.x * P.vol2.rgb * ls) * min(fog_base(x, vec3<f32>(0.0), 0.0) * max(P.vol.z, 1e-3) * thick, 1.0);
+    let most = 0.02 * P.misc.x;
+    if (gives > most) { ls *= most / gives; }
+    direct_store(fog_cell_at(cell), vec4<f32>(select(ls, vec3<f32>(0.0), non_finite(ls)), 1.0));
+}
+
 // Once per frame after the trace: folds the frame's training sums into each entry (history capped at P.cache.y
 // samples and P.cache.z frames, so lighting changes show within a few frames), ages entries, frees stale ones.
 @compute @workgroup_size(256, 1, 1)

@@ -33,7 +33,10 @@ fn compose(@builtin(global_invocation_id) gid: vec3<u32>) {
     let m_tr = clamp(fract(nw) * 2.0, 0.0, 1.0);
     let m_sh = floor(nw) / 255.0;
     let em_c = finite_or_zero(em0 / max(L.misc2.w, 1.0));
-    let c = lighting * m_tr + em_c + direct_in[q].rgb;
+    var c = lighting * m_tr + em_c + direct_in[q].rgb;
+    // (The fog's light before the surface, where it has its volume: `fog_up` left this sample's in `fb`, which this
+    // pass writes below.)
+    if (fog_on()) { c += fb[q].rgb * m_tr; }
     let sp = sample_pos(i32(gid.x), i32(gid.y));
     let dir = ray_dir(L.cur, sp.x, sp.y);
     var p = L.cur.pos.xyz + dir * 1.0e6;
@@ -107,6 +110,203 @@ fn lit_tap(qx: i32, qy: i32, ws: f32, pg: vec3<f32>, ng: vec3<f32>, tg: f32, gui
     return Lit(fa[q].rgb * wt, spec_load(1u, q).rgb * wt, wt);
 }
 
+// ------------------------------------------------------------------------------------------------ the fog's volume
+// The light the fog scatters toward the camera on the way to a surface is light in the air, not the surface's. Where
+// a frame's lighting is filtered and composed here no camera ray samples it (pathtrace.wgsl `fog_apart`): it is kept
+// in a volume of the view's own and composed from it, before the sky as before a wall, with no albedo taken out of
+// it or put under it. (In the surface's diffuse signal, where it was until 2026-12, it was divided by the traced
+// sample's albedo, filtered with the irradiance and multiplied by the pixel's albedo again: the haze before a brick
+// wall showed the bricks, and where the output is composed from its own guides a sky pixel had none of it.)
+// The volume is the view's frustum in cells: tiles of 16 output pixels (FOG_GUARD wider than the picture each way,
+// so a cell that a turning camera brings in has a history), L.fogc.z slices whose view distance grows with the
+// square of the slice, out to the fog's reach (L.fogv.z).
+// - The kernel's `fog_cells` lights a quarter of the cells a frame (all of them where the volume has no history: the
+//   first frame, a cut), a jittered point each: the light that point sends toward the camera, for a unit of
+//   scattering (a record a cell in `direct_in`, `fog_records`).
+// - `fog_blend` keeps each cell's history: fetched where the cell's middle was in the previous frame's volume (the
+//   air does not move with a surface: nothing is lost behind a thing that passes), and this frame's sample blended
+//   into it, of up to FOG_SAMPLES samples.
+// - `fog_march` sums each column from the camera outward: a slice gives its cell's light times the albedo times the
+//   share of the ray that the fog of the slice scatters, e^(-tau near) - e^(-tau far), tau the fog's optical depth
+//   along the column's ray (the kernel's own formula, `fog_tau`). `fog_acc` holds the sum to each cell's far side.
+//   Past the volume's reach the fog goes on (where it names no range of its own, L.fogv.w): there it is taken to be
+//   lit as the column's last cell is, and a column's entry after its last slice holds that light and the
+//   transmittance at the reach.
+// - `gcompose` reads the sum at each output pixel's own distance, between the columns and slices around it
+//   (`fog_at`): a pole has the air before the pole, the sky all of it. `compose`, which has no binding to spare,
+//   reads what `fog_up` left of it in `fb` for its traced sample (the filter's scratch until `compose` writes the
+//   sample's colour there).
+const FOG_GUARD: f32 = 1.15;
+// The most samples a cell's history holds (four frames a sample): a third of them while the scene's lighting changes.
+const FOG_SAMPLES: f32 = 8.0;
+// (The sky's distance: beyond any surface's.)
+const FOG_SKY: f32 = 6.0e4;
+fn fog_on() -> bool { return (L.lt.z & 0xffu) != 0u; }
+// Where the kernel's records start in `direct_in`.
+fn fog_records() -> u32 { return ((L.lt.z & 0xffu) - 1u) * L.size.x * L.size.y; }
+fn fog_cell(c: vec3<u32>) -> u32 { return (c.z * L.fogc.y + c.y) * L.fogc.x + c.x; }
+fn fog_half(half: u32, cell: u32) -> u32 { return half * (L.fogc.x * L.fogc.y * L.fogc.z) + cell; }
+// The ray of a place in the volume's face (0 .. 1 each way), a unit along the view; a place in the volume (z: 0 .. 1,
+// the root of its share of the reach) as a point under camera c, and a point as a place (z < 0: behind the camera).
+fn fog_ray(c: Cam, u: vec2<f32>) -> vec3<f32> {
+    let ndc = vec2<f32>(u.x * 2.0 - 1.0, 1.0 - u.y * 2.0) * FOG_GUARD;
+    return c.fwd.xyz + c.right.xyz * (ndc.x * c.pos.w * c.fwd.w) + c.up.xyz * (ndc.y * c.pos.w);
+}
+fn fog_point(c: Cam, u: vec3<f32>) -> vec3<f32> { return c.pos.xyz + fog_ray(c, u.xy) * (L.fogv.z * u.z * u.z); }
+fn fog_place(c: Cam, p: vec3<f32>) -> vec3<f32> {
+    let v = p - c.pos.xyz;
+    let z = dot(v, c.fwd.xyz);
+    if (z <= 1.0e-4) { return vec3<f32>(-1.0); }
+    let nx = dot(v, c.right.xyz) / (z * c.pos.w * c.fwd.w * FOG_GUARD);
+    let ny = dot(v, c.up.xyz) / (z * c.pos.w * FOG_GUARD);
+    return vec3<f32>(nx * 0.5 + 0.5, 0.5 - ny * 0.5, sqrt(z / L.fogv.z));
+}
+// The scattering fog's optical depth from the camera to t along o + d t (pathtrace.wgsl `fog_depth`, from the fog's
+// start distance, times the extinction's scale where it scatters).
+fn fog_tau(o: vec3<f32>, d: vec3<f32>, t: f32) -> f32 {
+    let len = t - L.fog.w;
+    if (len <= 0.0) { return 0.0; }
+    let a = L.fog.x * exp(clamp(-L.fog.y * (o.y + d.y * L.fog.w - L.fog.z), -80.0, 80.0));
+    let k = L.fog.y * d.y;
+    if (abs(k * len) < 1.0e-4) { return a * len * L.fogv.y; }
+    return a * (1.0 - exp(clamp(-k * len, -80.0, 80.0))) / k * L.fogv.y;
+}
+
+// A half of the cells' light at a place of the volume: between the eight cells around that have a history (w: the
+// samples theirs hold; 0: none of them has one, or the place is outside the volume).
+fn fog_fetch(half: u32, u: vec3<f32>) -> vec4<f32> {
+    if (any(u < vec3<f32>(0.0)) || any(u > vec3<f32>(1.0))) { return vec4<f32>(0.0); }
+    let g = vec3<i32>(L.fogc.xyz);
+    let c = u * vec3<f32>(g) - 0.5;
+    let c0 = vec3<i32>(floor(c));
+    let f = c - floor(c);
+    var sum = vec4<f32>(0.0);
+    var wsum = 0.0;
+    for (var k = 0; k < 8; k++) {
+        let o = vec3<i32>(k & 1, (k >> 1u) & 1, k >> 2u);
+        let q = clamp(c0 + o, vec3<i32>(0), g - 1);
+        let v = fog_pp[fog_half(half, fog_cell(vec3<u32>(q)))];
+        if (v.w < 0.5) { continue; }
+        let wt = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1) * select(1.0 - f.z, f.z, o.z == 1);
+        sum += v * wt;
+        wsum += wt;
+    }
+    if (wsum < 0.05 || non_finite(sum.rgb)) { return vec4<f32>(0.0); }
+    return sum / wsum;
+}
+
+// A cell's history, and this frame's sample into it. Over the cells: a row of them a slice after another (gid.y).
+@compute @workgroup_size(8, 8, 1)
+fn fog_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let g = L.fogc;
+    if (!fog_on() || gid.x >= g.x || gid.y >= g.y * g.z) { return; }
+    let c = vec3<u32>(gid.x, gid.y % g.y, gid.y / g.y);
+    let cell = fog_cell(c);
+    var v = vec4<f32>(0.0);
+    // (A history only of a frame that kept one. Under a camera that holds still the cell reads the one it wrote.)
+    if (L.size.w == 0u && (L.lt.z >> 8u) != 0u) {
+        if (camera_moves()) {
+            v = fog_fetch(1u - L.state.x, fog_place(L.prev, fog_point(L.cur, (vec3<f32>(c) + 0.5) / vec3<f32>(g.xyz))));
+        } else {
+            v = fog_pp[fog_half(1u - L.state.x, cell)];
+        }
+    }
+    if (g.w >= 4u || ((c.x + 2u * c.y + 3u * c.z) & 3u) == g.w) {
+        let rec = direct_in[fog_records() + cell];
+        if (rec.w > 0.5 && !non_finite(rec.rgb)) {
+            let n = min(v.w + 1.0, max(min(FOG_SAMPLES, L.misc.y / 4.0), 1.0));
+            v = vec4<f32>(mix(v.rgb, rec.rgb, 1.0 / n), n);
+        }
+    }
+    if (non_finite(v.rgb)) { v = vec4<f32>(0.0); }
+    fog_pp[fog_half(L.state.x, cell)] = v;
+}
+
+// Each column summed from the camera outward. Over the volume's face (the output's 16 x 16 tiles).
+@compute @workgroup_size(8, 8, 1)
+fn fog_march(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let g = L.fogc;
+    if (!fog_on() || gid.x >= g.x || gid.y >= g.y) { return; }
+    let ray = fog_ray(L.cur, (vec2<f32>(gid.xy) + 0.5) / vec2<f32>(g.xy));
+    let len = length(ray);
+    let d = ray / len;
+    let albedo = L.fogv.x * L.fogt.rgb;
+    var sum = vec3<f32>(0.0);
+    var near = 1.0;
+    // (A cell without a history yet has the light of the one before it on the ray.)
+    var light = vec3<f32>(0.0);
+    for (var k = 0u; k < g.z; k++) {
+        let cell = fog_cell(vec3<u32>(gid.xy, k));
+        // The slice's cells about the column's (1 2 1 each way), each by the samples its history holds: a cell's
+        // few samples are of points next to a lamp or far from it, and the fog between two columns is one air.
+        var v = vec4<f32>(0.0);
+        for (var n = 0; n < 9; n++) {
+            let o = vec2<i32>(n % 3 - 1, n / 3 - 1);
+            let q = vec2<i32>(gid.xy) + o;
+            if (q.x < 0 || q.y < 0 || q.x >= i32(g.x) || q.y >= i32(g.y)) { continue; }
+            let s = fog_pp[fog_half(L.state.x, fog_cell(vec3<u32>(vec2<u32>(q), k)))];
+            let wt = f32((2 - abs(o.x)) * (2 - abs(o.y))) * s.w;
+            v += vec4<f32>(s.rgb, 1.0) * wt;
+        }
+        if (v.w > 0.0) { v = vec4<f32>(v.rgb / v.w, 1.0); }
+        if (v.w >= 0.5) { light = v.rgb; }
+        let w1 = f32(k + 1u) / f32(g.z);
+        let far = exp(-fog_tau(L.cur.pos.xyz, d, L.fogv.z * w1 * w1 * len));
+        sum += albedo * light * (near - far);
+        fog_acc[cell] = vec4<f32>(sum, far);
+        near = far;
+    }
+    fog_acc[fog_cell(vec3<u32>(gid.xy, g.z))] = vec4<f32>(albedo * light, near);
+}
+
+// The fog's light before a surface at view distance `far`, seen at `uv` of the picture (0 .. 1): between the four
+// columns around, and along each between the sums at the two slices' far sides around the distance (none at the camera).
+fn fog_at(uv: vec2<f32>, far: f32) -> vec3<f32> {
+    let g = vec3<f32>(L.fogc.xyz);
+    let u = (uv - 0.5) / FOG_GUARD + 0.5;
+    let c = clamp(u * g.xy - 0.5, vec2<f32>(0.0), g.xy - 1.0);
+    let c0 = vec2<u32>(floor(c));
+    let c1 = min(c0 + 1u, L.fogc.xy - 1u);
+    let f = c - floor(c);
+    let z = sqrt(clamp(far / L.fogv.z, 0.0, 1.0)) * g.z - 1.0;
+    let k1 = u32(clamp(ceil(z), 0.0, g.z - 1.0));
+    let fz = clamp(z - floor(z), 0.0, 1.0);
+    // Past the reach: what is left of the ray's fog there (the sky: as far as the kernel takes its fog).
+    let beyond = L.fogv.w > 0.5 && far > L.fogv.z;
+    var left = 0.0;
+    if (beyond) {
+        let ray = fog_ray(L.cur, u);
+        left = exp(-fog_tau(L.cur.pos.xyz, normalize(ray), min(far, 2.0e4) * length(ray)));
+    }
+    var sum = vec3<f32>(0.0);
+    for (var k = 0u; k < 4u; k++) {
+        let q = vec2<u32>(select(c0.x, c1.x, (k & 1u) == 1u), select(c0.y, c1.y, (k >> 1u) == 1u));
+        let b = fog_acc[fog_cell(vec3<u32>(q, k1))].rgb;
+        var a = vec3<f32>(0.0);
+        if (z >= 0.0 && k1 > 0u) { a = fog_acc[fog_cell(vec3<u32>(q, k1 - 1u))].rgb; }
+        // (Past the last slice: all of it, and the fog beyond.)
+        var along = select(mix(a, b, fz), b, z >= g.z - 1.0);
+        if (beyond) {
+            let tail = fog_acc[fog_cell(vec3<u32>(q, L.fogc.z))];
+            along += tail.rgb * max(tail.w - left, 0.0);
+        }
+        sum += along * select(1.0 - f.x, f.x, (k & 1u) == 1u) * select(1.0 - f.y, f.y, (k >> 1u) == 1u);
+    }
+    return select(sum, vec3<f32>(0.0), non_finite(sum));
+}
+
+// The fog's light at each traced sample, for `compose`. Over the traced grid.
+@compute @workgroup_size(8, 8, 1)
+fn fog_up(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (!fog_on() || gid.x >= L.isz.x || gid.y >= L.isz.y) { return; }
+    let q = gid.y * L.isz.x + gid.x;
+    // (The first-hit distance as `dtemporal` left it, `traced_surface`: a sixth of a sample to read.)
+    let t = traced_surface(q).w;
+    let sp = sample_pos(i32(gid.x), i32(gid.y));
+    let far = select(FOG_SKY, t * dot(ray_dir(L.cur, sp.x, sp.y), L.cur.fwd.xyz), t > 0.0);
+    fb[q] = vec4<f32>(fog_at(sp / vec2<f32>(f32(L.size.x), f32(L.size.y)), far), 0.0);
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn gcompose(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = L.size.x;
@@ -136,8 +336,10 @@ fn gcompose(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     med = select(vec4<f32>(0.0, 0.0, 0.0, 1.0), med / mw, mw > 1e-4);
     if (non_finite(med.rgb) || non_finite(vec3<f32>(med.w))) { med = vec4<f32>(0.0, 0.0, 0.0, 1.0); }
-    // The pixel's own light: what the camera sees directly, and the directional lights' light on the surface.
+    // The pixel's own light: what the camera sees directly, and the directional lights' light on the surface; and
+    // the fog's before it ("The fog's volume"), under a medium as the rest is.
     var c = finite_or_zero(g.own) * med.w + med.rgb;
+    if (fog_on()) { c += fog_at(e / vec2<f32>(f32(w), f32(h)), select(FOG_SKY, tg * dot(ray_dir(L.cur, e.x, e.y), L.cur.fwd.xyz), tg > 0.0)) * med.w; }
     if (tg > 0.0) {
         let pg = L.cur.pos.xyz + ray_dir(L.cur, e.x, e.y) * tg;
         let ng = g.n;

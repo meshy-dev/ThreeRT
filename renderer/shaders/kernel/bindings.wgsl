@@ -117,7 +117,7 @@ struct Params {
     time: vec4<f32>,      // scene time (s), wetness, rain, -
     fog: vec4<f32>,       // density at fog height (1/m), height falloff (1/m), fog height, start distance (m)
     fog_color: vec4<f32>, // ambient inscattering radiance, max opacity
-    vol: vec4<f32>,       // volumetric scattering albedo (0 = off), HG anisotropy, extinction scale in range, -
+    vol: vec4<f32>,       // volumetric scattering albedo (0 = off), HG anisotropy, extinction scale in range; live: the fog's volume has its light (`fog_apart`: one more than its cells' records' slot; 0: a camera ray samples it)
     vol2: vec4<f32>,      // volumetric albedo tint rgb, range (m, 0 = unlimited)
     jitter: vec4<f32>,    // live: this frame's sub-pixel jitter x, y (every camera ray's); ray tracing off (1); -
     cache: vec4<f32>,     // live radiance cache (1 = on), history cap in samples, history cap in frames; the output is composed from its own guides (1: `seen_medium_at`)
@@ -125,7 +125,7 @@ struct Params {
     light_lod: vec4<f32>, // live light LOD (lib.rs emitter_lod): reference position, d0 (0 = off)
     emit_power: vec4<f32>, // the emitter CDF's power and cull as the CPU built it (lib.rs `EmitterCull`); not read here
     lod_view: vec4<f32>,   // emitter cull's view cone (lib.rs EmitterCull): forward direction, cos of the half-angle
-    ltree: vec4<f32>,      // light tree (ltree.rs): -, its entry count (bits: the moving emitters' first), - (the tail's share is the table's: `emitter_totals`), candidates at camera hits (0 = off)
+    ltree: vec4<f32>,      // light tree (ltree.rs): the fog's volume's grid (bits: `fog_grid`), its entry count (bits: the moving emitters' first), - (the tail's share is the table's: `emitter_totals`), candidates at camera hits (0 = off)
     procs: vec4<u32>,      // procedural geometry (F_PROC): -, object count, first record in `instances`, -
     aerial: vec4<f32>,     // the sky's aerial perspective (F_AERIAL): density multiple, Rayleigh scale, Mie scale, -
     background: vec4<f32>, // three.js scene.background (radiance), 1 (F_BACKGROUND)
@@ -480,6 +480,11 @@ var<private> split_frac: vec3<f32>;
 // by the light tree's pmf there (emit_mis).
 var<private> mis_x: vec3<f32>;
 var<private> mis_n: vec3<f32>;
+// A cell of the fog's volume holds no point nearer a lamp than its own half width, on average: its light from a lamp
+// at distance d is taken with d^2 + this (the square of that half width) for d^2, which has no spike at the lamp
+// (`fog_cells` sets it; 0, as everywhere else: the light as it is).
+var<private> fog_near2: f32 = 0.0;
+fn fog_soft(dist: f32) -> f32 { return select(1.0, dist * dist / (dist * dist + fog_near2), fog_near2 > 0.0); }
 var<private> dl_spec: vec3<f32>;
 // At camera hits, the direct light from directional lights (the sun: a tiny disk, so nearly deterministic) and its
 // specular part: the live viewport keeps it in a signal of its own (no denoiser; short history while things change).

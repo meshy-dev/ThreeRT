@@ -35,10 +35,14 @@ struct LiveParams {
     dof: vec4<f32>,    // depth of field: CoC radius of infinity (output px; 0 = off), focus distance (m), max radius (px), -
     jit: vec4<f32>,    // this frame's sub-pixel jitter (every traced sample's: x, y in 0 .. 1 of a traced pixel); the output grid's guides' (z, w in 0 .. 1 of an output pixel: `gcompose`)
     state: vec4<u32>,  // which half of the lasting buffers is this frame's (0 / 1; `this_half`), the output grid is composed from its own guides (1; `gcompose`, `gupscale`), the scene has media the camera's rays are marched through (1), the previous frame's output was composed so too (1: `Thin`'s records of it are there)
-    lt: vec4<u32>,     // the light tiles (`light_tiles`): this frame's grid offset x, y (traced pixels), -, tiles a row
+    lt: vec4<u32>,     // the light tiles (`light_tiles`): this frame's grid offset x, y (traced pixels); the fog's volume (`fog_blend`; 0: none; the low byte one more than its cells' records' slot in `direct_in`, bit 8: the frame before kept one); tiles a row
     lens: vec4<f32>,   // lens flare (post.rs `lens_flare_at`): intensity (0 = off), threshold, ghost dispersal, halo radius
     lens2: vec4<f32>,  // lens flare chroma shift, lens dirt intensity (0 = off), lens dirt UV scale, -
     lens3: vec4<f32>,  // lens dirt linear RGB tint, -
+    fog: vec4<f32>,    // the height fog as the kernel has it: density at its height (1/m), height falloff (1/m), its height (m), start distance (m)
+    fogv: vec4<f32>,   // its scattering: the albedo, the extinction's scale where it scatters, the volume's reach (m), the fog scatters past it (1: it names no range of its own)
+    fogt: vec4<f32>,   // the albedo's tint rgb, -
+    fogc: vec4<u32>,   // the fog's volume: cells across, down and along the view; the quarter of them lit this frame (4: all)
 };
 // (`Pixel`, a sample of the trace: records.wgsl, a part of this module. normal.w: `medium_tr`, `medium_share`.)
 
@@ -130,6 +134,12 @@ struct LiveParams {
 // as a lasting buffer's), then the best of the previous frame's records that land on the nine pixels around it now
 // (`gcompose` clears it, `gcarry` writes, `gupscale` reads).
 @group(0) @binding(31) var<storage, read_write> thin: array<atomic<u32>>;
+// The fog's volume (compose_upscale.wgsl "The fog's volume"), a vec4 a cell (`fog_cell`): the cells' light in two
+// halves, this frame's and the previous one's (rgb; w: the samples its history holds), and each column's light summed
+// from the camera to a cell's far side (rgb; w: the fog's transmittance there), with an entry a column after its last
+// slice for the fog past the volume's reach.
+@group(0) @binding(34) var<storage, read_write> fog_pp: array<vec4<f32>>;
+@group(0) @binding(35) var<storage, read_write> fog_acc: array<vec4<f32>>;
 // Procedural lens-dirt mask (post.rs `lens_dirt_mask`, 256x256 RGBA8) and its repeating linear sampler (`post`).
 @group(0) @binding(32) var dirt_tex: texture_2d<f32>;
 @group(0) @binding(33) var dirt_samp: sampler;

@@ -836,7 +836,7 @@ fn shade_local_sample(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>, vol: bo
     if (!(w_final > 0.0)) { return ShadeOut(vec3<f32>(0.0), false); }
     let li = light_at(idx);
     var c: vec3<f32>;
-    if (vol) { c = ls.c * hg_phase(P.vol.y, dot(ls.l, d)) * li.x.x; } else { c = ls.c * eval_bsdf_k(s, lb, v, ls.l, li.x.y); }
+    if (vol) { c = ls.c * hg_phase(P.vol.y, dot(ls.l, d)) * li.x.x * fog_soft(ls.dist); } else { c = ls.c * eval_bsdf_k(s, lb, v, ls.l, li.x.y); }
     if (any(c > vec3<f32>(0.0))) {
         let vis = light_vis(li.ext.w >= 0.5, light_origin(s, o, ls.l), ls.sl, ls.dist * 0.999, rng_sub(rd, 0xffffffffu));
         if (any(vis > vec3<f32>(0.0))) {
