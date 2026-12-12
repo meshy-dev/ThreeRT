@@ -1229,15 +1229,24 @@ export class ThreeRTRenderer {
     const std = mat as THREE.MeshPhysicalMaterial;
     const phong = mat as THREE.MeshPhongMaterial;
     const basic = mat as THREE.MeshBasicMaterial;
+    // A three.js node material (TSL): its surface slots as a material function.
+    const nodeShader = this.nodeMaterialShader(mat);
+    const nodeType = mat as { isMeshBasicNodeMaterial?: boolean; isPointsNodeMaterial?: boolean; isLineBasicNodeMaterial?: boolean; isSpriteNodeMaterial?: boolean };
+    // A material that shows its colour, lit by nothing: three.js's unlit types, their node-material counterparts,
+    // and a node material whose function writes the colour it shows (an outputNode, a fragmentNode).
     const isUnlit =
       basic.isMeshBasicMaterial === true ||
       (mat as THREE.PointsMaterial).isPointsMaterial === true ||
-      (mat as THREE.LineBasicMaterial).isLineBasicMaterial === true;
+      (mat as THREE.LineBasicMaterial).isLineBasicMaterial === true ||
+      nodeType.isMeshBasicNodeMaterial === true ||
+      nodeType.isPointsNodeMaterial === true ||
+      nodeType.isLineBasicNodeMaterial === true ||
+      nodeType.isSpriteNodeMaterial === true ||
+      nodeShader?.shown === true;
 
-    // A three.js node material (TSL): its surface slots as a material function. Where its emission is a node, the
-    // material's own emissive colour is not used by three.js; it is sent as 1, the unit the function's emission is in.
-    const nodeShader = this.nodeMaterialShader(mat);
-    const color: Vec3 = std.color ? colorToVec3(std.color) : [1, 1, 1];
+    // Where a node says the emission or the colour shown, three.js does not use the material's own emissive colour
+    // or colour and map: they are sent as 1, the unit the function's own value is in.
+    const color: Vec3 = nodeShader?.shown ? [1, 1, 1] : std.color ? colorToVec3(std.color) : [1, 1, 1];
     const emissive: Vec3 = nodeShader?.emits ? [1, 1, 1] : std.emissive ? colorToVec3(std.emissive) : [0, 0, 0];
     const emissiveIntensity = nodeShader?.emits ? 1 : typeof std.emissiveIntensity === "number" ? std.emissiveIntensity : 1;
 
@@ -1269,7 +1278,7 @@ export class ThreeRTRenderer {
     const normalScale: Vec2 = std.normalScale ? [std.normalScale.x, std.normalScale.y] : [1, 1];
 
     // Synchronize referenced textures first (picks up dynamic CanvasTexture / DataTexture `.version` updates too)
-    const mapId = this.textures.syncTexture(std.map ?? null, true)?.id;
+    const mapId = nodeShader?.shown ? undefined : this.textures.syncTexture(std.map ?? null, true)?.id;
     const normalMapId = isUnlit ? undefined : this.textures.syncTexture(std.normalMap ?? null, false)?.id;
     const roughnessMapId = isUnlit ? undefined : this.textures.syncTexture(std.roughnessMap ?? null, false)?.id;
     const metalnessMapId = isUnlit ? undefined : this.textures.syncTexture(std.metalnessMap ?? null, false)?.id;
@@ -1380,7 +1389,7 @@ export class ThreeRTRenderer {
    * The material function of a three.js node material, with its parameters as its uniforms are this frame; null for
    * any other material, without a compiler (`nodeMaterials`), and where no slot could be compiled.
    */
-  private nodeMaterialShader(mat: THREE.Material): { shader: AttachedMaterialShader; emits: boolean } | null {
+  private nodeMaterialShader(mat: THREE.Material): { shader: AttachedMaterialShader; emits: boolean; shown: boolean } | null {
     if (this.nodeMaterials === null || (mat as { isNodeMaterial?: boolean }).isNodeMaterial !== true) return null;
     let bound = this.nodeShaders.get(mat.uuid);
     if (!bound || bound.version !== mat.version) {
@@ -1404,6 +1413,7 @@ export class ThreeRTRenderer {
     return {
       shader: { name: c.name, code: c.code, helpers: c.helpers, params: c.params(this.nodeFrame), textures },
       emits: c.used.includes("emissiveNode"),
+      shown: c.shown,
     };
   }
 

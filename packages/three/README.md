@@ -112,11 +112,12 @@ What is compiled is what says what the surface is; the lighting is the path trac
 | | |
 |---|---|
 | Slots compiled | `colorNode` (and its alpha), `opacityNode`, `roughnessNode`, `metalnessNode`, `emissiveNode`, `normalNode` |
+| Materials that show a colour | an unlit type (`MeshBasicNodeMaterial`, and the points and line types) shows its `colorNode`; any material with a `fragmentNode` or an `outputNode` shows that. They are the engine's unlit material: seen by the camera and in mirrors, lit by nothing, lighting nothing. An `outputNode` made from the lit colour (`output`) cannot be compiled |
 | Inputs at a hit | `positionWorld`, `normalWorld` / `normalView`, `positionViewDirection`, tangents, `uv()`, `time`, `cameraPosition` |
 | Nodes | math, `Fn` with `Loop` and `If`, `wgslFn`, MaterialX noise (`mx_*`), `texture()` with its repeat and offset, `normalMap()`, `matcapUV`, uniforms of float / vector / colour / matrix type |
 | Limits | 32 parameter floats (a matrix uniform takes a vec4 a column) and 8 textures a material |
 | Close, not the same | view space has the world's axes: products of two directions (a Fresnel term, a matcap) are what they were, `positionView.z` is not depth; an explicit mip level or texture gradient becomes the ray's own mip |
-| Left to the standard material | a slot that reads screen space (`screenUV`, `dFdx` / `fwidth`), a vertex attribute other than uv and normal (vertex colours, `uv(1)`, `positionLocal`, custom attributes), a value of each object (`modelWorldMatrix`, `instanceIndex`), a cube texture; and `positionNode`, `outputNode`, `lightsNode`, `envNode`, `aoNode`, `backdropNode` |
+| Left to the standard material | a slot that reads screen space (`screenUV`, `dFdx` / `fwidth`), a vertex attribute other than uv and normal (vertex colours, `uv(1)`, `positionLocal`, custom attributes), a value of each object (`modelWorldMatrix`, `instanceIndex`), a cube texture; `positionNode`, `vertexNode`, `lightsNode`, `envNode`, `aoNode`, `backdropNode`; and a material type's other slots (a sprite's `scaleNode`, the physical material's `clearcoatNode`) |
 
 A slot that cannot be compiled does not stop the others: the standard material shows in its place, the renderer warns
 once with what the slot needed, and `renderer.getNodeMaterialReport(material)` returns `{ used, dropped, approximations }`.

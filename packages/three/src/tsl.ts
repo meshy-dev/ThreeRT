@@ -12,7 +12,10 @@
 // A rasterizer runs a material's nodes in a vertex and a fragment shader and lights the result itself. The path
 // tracer asks a surface for its properties at a ray's hit and does the lighting. So what is compiled is the part of
 // a node material that says what the surface is (colorNode, opacityNode, roughnessNode, metalnessNode, emissiveNode,
-// normalNode), as the body of `fn mf_<name>(i: MatIn, m: Material, base: MatOut) -> MatOut`:
+// normalNode), as the body of `fn mf_<name>(i: MatIn, m: Material, base: MatOut) -> MatOut`. A material that says
+// what colour it shows instead (an unlit type such as MeshBasicNodeMaterial, or any material with an outputNode or a
+// fragmentNode) is the engine's unlit material with that colour: shown to the camera and in mirrors, lit by nothing,
+// lighting nothing.
 //   - what a rasterizer interpolates from the vertices is read at the hit (three.js's `overrideNodes`, `inlineVaryings`
 //     and `getAttribute` context: the way its meshlet pipeline example evaluates a material on a surface it
 //     reconstructs);
@@ -46,7 +49,15 @@ const SLOTS: [slot: string, type: string, write: (value: string) => string][] = 
   ["normalNode", "vec3", (v) => `o.normal = normalize(${v});`],
 ];
 /** Slots a material function has nothing for. */
-const NO_SLOT = ["positionNode", "outputNode", "fragmentNode", "vertexNode", "lightsNode", "envNode", "aoNode", "backdropNode", "maskNode", "geometryNode", "depthNode"];
+const NO_SLOT = ["positionNode", "vertexNode", "lightsNode", "envNode", "aoNode", "backdropNode", "maskNode", "geometryNode", "depthNode"];
+/** The slots that say the colour a material shows, whatever lights it: the first that is set is the material's. */
+const FINAL = ["fragmentNode", "outputNode"];
+/**
+ * What a material that shows its colour writes: the colour as emission, in the unit the engine gives an unlit
+ * material's own colour (which the renderer sends as 1) and only where it shows one (the camera's ray, a mirror's),
+ * and nothing for light to fall on.
+ */
+const shows = (v: string) => `o.emissive = (${v}).rgb * base.emissive;\n    o.base = vec3<f32>(0.0);\n    o.metallic = 0.0;\n    o.specular = 0.0;`;
 /**
  * The vertex attributes a hit carries (`hit` is the function's `i`). The engine keeps a mesh's uv with v down (it
  * turns three.js's over when it takes the mesh in, and a texture with it): three.js's own is 1 - v of it.
@@ -78,6 +89,8 @@ function hitInputs(builder: any): [Node, () => Node][] {
     ["tangentView", e("hit.t", "vec3")],
     ["bitangentView", e("hit.b", "vec3")],
     ["time", e("hit.time", "float")],
+    // The colour after lighting is the path tracer's to make: a final colour that is made from it cannot be compiled.
+    ["output", () => { builder.missing("the lit colour (output)"); return T.expression("vec4<f32>(0.0)", "vec4"); }],
     // A value three.js keeps for each object is not a material's: the function has the material's parameters, and of
     // the object its pivot and bounds.
     ...["modelWorldMatrix", "modelWorldMatrixInverse", "modelViewMatrix"].map((name): [string, () => Node] => [name, () => { builder.missing(`${name} (a matrix of each object)`); return T.expression("mat4x4<f32>()", "mat4"); }]),
@@ -204,28 +217,53 @@ export function compileNodeMaterial(material: THREE.Material): CompiledNodeMater
   const used: string[] = [];
   const dropped: CompiledNodeMaterial["dropped"] = [];
   let vars = "";
-  for (const [slot, type, write] of SLOTS) {
-    const node = source[slot];
-    if (node === null || node === undefined) continue;
+  const has = (slot: string) => source[slot] !== null && source[slot] !== undefined;
+  /** Builds one slot; null (and the slot in `dropped`, what it took given back) where it needs what a hit does not have. */
+  const slotValue = (slot: string, type: string): string | null => {
     const kept = { params: builder.hit.params.length, slots: [...builder.hit.slots], textures: builder.hit.textures.length };
     builder.hit.missing = [];
     let flow: { code: string; result: string; vars?: string } | null = null;
     try {
-      flow = builder.flowStagesNode(T.overrideNodes(hitInputs(builder), T.context(node, { getAttribute }), "fragment"), type);
+      flow = builder.flowStagesNode(T.overrideNodes(hitInputs(builder), T.context(source[slot], { getAttribute }), "fragment"), type);
     } catch (err) {
       builder.missing(`something three.js could not build outside a rasterizer (${String((err as Error)?.message ?? err).split("\n")[0]!.slice(0, 100)})`);
     }
     if (builder.hit.missing.length > 0 || flow === null) {
-      // What the slot took is given back.
       dropped.push({ slot, needs: builder.hit.missing });
       builder.hit.params.length = kept.params;
       builder.hit.slots = kept.slots;
       builder.hit.textures.length = kept.textures;
-      continue;
+      return null;
     }
     used.push(slot);
     vars += flow.vars ?? "";
-    lines.push(`    // ${slot}\n${flow.code.replace(/^\t+/gm, "    ")}    ${write(flow.result)}`);
+    lines.push(`    // ${slot}\n${flow.code.replace(/^\t+/gm, "    ")}`);
+    return flow.result;
+  };
+  const write = (text: string) => { lines[lines.length - 1] += `    ${text}`; };
+
+  // A material that shows a colour: a final colour (fragmentNode replaces the whole material, outputNode its result),
+  // or the colour of a type no light falls on.
+  const unlitType = source.isMeshBasicNodeMaterial === true || source.isLineBasicNodeMaterial === true || source.isPointsNodeMaterial === true || source.isSpriteNodeMaterial === true;
+  const final = FINAL.find(has);
+  let shown = false;
+  if (final !== undefined) {
+    const v = slotValue(final, "vec4");
+    if (v !== null) { shown = true; write(`${shows(v)}${final === "fragmentNode" ? `\n    o.opacity = (${v}).a;` : ""}`); }
+  }
+  if (!(shown && final === "fragmentNode")) {
+    for (const [slot, type, lit] of SLOTS) {
+      if (!has(slot)) continue;
+      const colour = slot === "colorNode", opacity = slot === "opacityNode";
+      // Under a final colour, and on an unlit type, only what cuts the surface out is the material's still: the
+      // colour's alpha and the opacity. (three.js lights a material with an outputNode and throws the result away.)
+      if ((shown || unlitType) && !colour && !opacity) { if (unlitType && !shown) dropped.push({ slot, needs: ["a lit material (this type shows its colour, no light falls on it)"] }); continue; }
+      const v = slotValue(slot, type);
+      if (v === null) continue;
+      if (colour && shown) write(`o.opacity = (${v}).a;`);
+      else if (colour && unlitType) { shown = true; write(`${shows(v)}\n    o.opacity = (${v}).a;`); }
+      else write(lit(v));
+    }
   }
   for (const slot of NO_SLOT) {
     if (source[slot] !== null && source[slot] !== undefined) dropped.push({ slot, needs: ["a slot a material function does not have"] });
@@ -235,7 +273,7 @@ export function compileNodeMaterial(material: THREE.Material): CompiledNodeMater
   for (const slot in source) {
     const node = source[slot];
     if (!slot.endsWith("Node") || node === null || typeof node !== "object" || node.isNode !== true) continue;
-    if (SLOTS.some(([known]) => known === slot) || NO_SLOT.includes(slot)) continue;
+    if (SLOTS.some(([known]) => known === slot) || NO_SLOT.includes(slot) || FINAL.includes(slot)) continue;
     dropped.push({ slot, needs: ["a slot the compiler does not know"] });
   }
 
@@ -269,7 +307,7 @@ export function compileNodeMaterial(material: THREE.Material): CompiledNodeMater
     }
     return out;
   };
-  return { name, code, helpers, params, textures: hit.textures, used, dropped, approximations: hit.approximations };
+  return { name, code, helpers, params, textures: hit.textures, used, dropped, approximations: hit.approximations, shown };
 }
 
 /**

@@ -343,6 +343,11 @@ export interface CompiledNodeMaterial {
   dropped: { slot: string; needs: string[] }[];
   /** What is carried over as something close, not the same. */
   approximations: string[];
+  /**
+   * The function writes the colour the material shows (an unlit type's colorNode, an outputNode, a fragmentNode):
+   * the material is sent as the engine's unlit one, its own colour as 1 (the unit of the function's).
+   */
+  shown: boolean;
 }
 
 export type NodeMaterialCompiler = (material: import("three").Material) => CompiledNodeMaterial;
