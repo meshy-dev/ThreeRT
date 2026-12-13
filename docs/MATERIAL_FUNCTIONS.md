@@ -778,3 +778,17 @@ of the live frame. The usual lever is cheaper evaluation at `i.depth > 0` (indir
 
 Names must be WGSL identifiers. Two different bodies with the same name are rejected, and an unknown `$Name` or an
 unbound texture slot is an error in the scene binding, before anything reaches the renderer.
+
+What a scene is built with is read from its functions' text, before there is a kernel to ask (`renderer/src/fn_text.rs`,
+the one place that reads it):
+
+| The function | The scene |
+|---|---|
+| calls `object_matrix`, `object_matrix_inverse`, `object_normal_matrix`, an `object_local_...` helper or `object_copy_index`, in its code or its helpers | keeps each object's matrix (the kernel's `F_OBJECT`) |
+| a volume function calls `vgrid` | has the grid's bindings (`F_GRID`) |
+| writes `o.opacity` / `o.emissive` (or uses `o` whole: an assignment, a pointer passed on) | has it in the alpha test's / the emitters' dispatch |
+| a vertex function reads a member `time` | runs it again each frame |
+| is declared `fn vf_<name>` | takes it as a vertex function (`fn mf_<name>`: a material function) |
+
+It is read as WGSL's tokens: a name in a comment, or inside a longer name, is not a use. It is not parsed further: a
+member `time` of anything counts.

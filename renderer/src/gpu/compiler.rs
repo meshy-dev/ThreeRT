@@ -751,19 +751,6 @@ pub fn live_bind_group(d: &wgpu::Device, layout: &wgpu::BindGroupLayout, b: &Ker
     }
 }
 
-/// Whether a material function's WGSL (`fn mf_<name>(...) -> MatOut { var o = base; ... return o; }`) can change its
-/// result's `field`: it names `o.<field>`, or uses `o` otherwise than as `o.<another field>` (a whole assignment, a
-/// pointer passed on) beyond its declaration and its return.
-pub(super) fn writes_field(code: &str, field: &str) -> bool {
-    if code.contains(&format!("o.{field}")) {
-        return true;
-    }
-    let body = code.replacen("var o = base;", "", 1).replace("return o;", "");
-    let b = body.as_bytes();
-    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    (0..b.len()).any(|k| b[k] == b'o' && (k == 0 || !ident(b[k - 1])) && b.get(k + 1).is_none_or(|&c| !ident(c) && c != b'.'))
-}
-
 /// What the path-tracing kernel is specialised on: the scene's feature mask and its material functions (WGSL).
 #[derive(Clone)]
 pub struct Kernel {
@@ -827,7 +814,7 @@ impl Kernel {
             for (name, field) in [("alpha_material_function", "opacity"), ("emissive_material_function", "emissive")] {
                 functions.push_str(&format!("fn {name}(f: i32, i: MatIn, m: Material, base: MatOut) -> MatOut {{\n    switch f {{\n"));
                 for (k, (id, code, _)) in shaders.iter().enumerate() {
-                    if writes_field(code, field) {
+                    if crate::fn_text::writes_field(code, field) {
                         functions.push_str(&format!("        case {k} {{ return mf_{id}(i, m, base); }}\n"));
                     }
                 }

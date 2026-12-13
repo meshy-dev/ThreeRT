@@ -14,6 +14,7 @@ pub mod denoise;
 pub mod cutout;
 pub mod desc;
 pub mod files;
+pub mod fn_text;
 pub mod gpu;
 pub mod heap;
 #[cfg(not(target_arch = "wasm32"))]

@@ -513,9 +513,10 @@ fn mark_structural(c: &mut Changes, line: u32) {
     c.structural = true;
 }
 
-/// Whether a function's code is a vertex function's (`World::set_shader`): declared `fn vf_<name>`.
+/// Whether a function's code is a vertex function's (`World::set_shader`): what it declares is `fn vf_<name>`
+/// (a material function's is `fn mf_<name>`).
 pub fn is_vertex_fn(code: &str) -> bool {
-    code.trim_start().starts_with("fn vf_")
+    crate::fn_text::declared(code).is_some_and(|name| name.starts_with("vf_"))
 }
 
 impl World {

@@ -2,6 +2,7 @@
 //! lights).
 
 use crate::desc::{self, Light, Sky};
+use crate::fn_text;
 use crate::skin;
 use crate::world::{self, Kind, World};
 use anyhow::{anyhow, Context, Result};
@@ -28,6 +29,26 @@ pub const TRI_MASKED: u32 = 2;
 /// with a material function that reads the object's own space (`Scene::object_space`, the kernel's F_OBJECT) the 4
 /// and three more, the rows of the object's world matrix (`object_matrix`). Other scenes keep the 3 and the kernel as
 /// they were.
+/// The kernel's helpers that read the object table's matrix rows and a copy's index (geometry_surface.wgsl, under
+/// F_OBJECT): a scene with a material function that calls one, in its code or its helpers, is `Scene::object_space`.
+/// (`the_object_space_helpers_are_the_kernels` holds the list to the kernel's source.)
+pub const OBJECT_SPACE_HELPERS: [&str; 8] = [
+    "object_matrix",
+    "object_matrix_inverse",
+    "object_normal_matrix",
+    "object_local_point",
+    "object_local_vector",
+    "object_local_position",
+    "object_local_normal",
+    "object_copy_index",
+];
+
+/// Whether a volume function reads a grid (the kernel's `vgrid`, in its code or its helpers): the kernel of a scene
+/// with media then has the grid's bindings (F_GRID), on a node without a grid too (it reads zeros there).
+pub fn reads_grid(volume_fns: &[(String, String, String)]) -> bool {
+    fn_text::calls_any(fn_text::texts(volume_fns), &["vgrid"])
+}
+
 pub fn object_stride(tinted: bool, object_space: bool) -> usize {
     if object_space {
         7
@@ -695,9 +716,9 @@ pub struct Scene {
     /// Some object has instance colours (`InstanceTable::colors`): the kernel's F_TINT, 4 vec4s an object
     /// (`object_stride`).
     pub tinted: bool,
-    /// A material function reads the object's own space or which copy it is (it calls `object_matrix`,
-    /// `object_matrix_inverse`, `object_normal_matrix`, an `object_local_...` helper or `object_copy_index`):
-    /// the kernel's F_OBJECT, 7 vec4s an object (`object_stride`), the last three its world matrix's rows.
+    /// A material function reads the object's own space or which copy it is (it calls one of
+    /// `OBJECT_SPACE_HELPERS`): the kernel's F_OBJECT, 7 vec4s an object (`object_stride`), the last three its
+    /// world matrix's rows.
     pub object_space: bool,
     /// The meshes (model-space triangles, attributes), one after another, and their placements.
     pub pool_tris: Vec<[Vec3A; 3]>,
@@ -1814,8 +1835,8 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
     // Instance colours anywhere: object entries of 4 vec4s, and the kernel's F_TINT.
     let tinted = w.instanced.iter().any(|(id, t)| t.colors.is_some() && w.shown(*id) && matches!(w.objects.get(id).map(|o| &o.kind), Some(Kind::Instanced { .. })));
     // A material function that reads the object's own space: object entries with the object's world matrix, and the
-    // kernel's F_OBJECT. (Told by the helpers it calls, as a volume function's grid is by `vgrid(`.)
-    let object_space = shaders.iter().any(|(_, code, helpers)| [code, helpers].iter().any(|t| ["object_matrix(", "object_matrix_inverse(", "object_normal_matrix(", "object_local_", "object_copy_index("].iter().any(|helper| t.contains(helper))));
+    // kernel's F_OBJECT. (Told by the helpers it calls, as a volume function's grid is by `vgrid`.)
+    let object_space = fn_text::calls_any(fn_text::texts(&shaders), &OBJECT_SPACE_HELPERS);
     let stride = object_stride(tinted, object_space);
     for id in &order {
         let n = &w.objects[id];
@@ -1842,7 +1863,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                 let moved_by = w.materials.get(material).and_then(|m| m.vertex.as_ref()).and_then(|v| {
                     let index = vertex_fns.iter().position(|(k, _, _)| *k == v.id)?;
                     // (It reads the clock: `time` of its `VertIn`, under whatever name it holds that.)
-                    let animated = [&vertex_fns[index].1, &vertex_fns[index].2].iter().any(|t| t.contains(".time"));
+                    let animated = [&vertex_fns[index].1, &vertex_fns[index].2].iter().any(|t| fn_text::reads_member(t, "time"));
                     Some(VertexFunction { index: index as u32, material: *material, animated, sent: None })
                 });
                 let mut moved_source = None;
@@ -2882,6 +2903,38 @@ mod spot_cone_tests {
 #[cfg(test)]
 mod instance_tests {
     use super::*;
+
+    /// What a scene is built with is told by the helpers its functions call (`fn_text`): the names are the
+    /// kernel's own, every one of them, so a helper added there without its name here fails this.
+    #[test]
+    fn the_object_space_helpers_are_the_kernels() {
+        use fn_text::Token::{Ident, Punct};
+        let kernel: Vec<fn_text::Token> = fn_text::tokens(include_str!("../shaders/kernel/geometry_surface.wgsl")).collect();
+        // (What a material function is given to call: `fn object_<...>(i: MatIn ...`.)
+        let mut theirs: Vec<&str> = kernel
+            .windows(6)
+            .filter_map(|w| match w {
+                [Ident("fn"), Ident(name), Punct('('), Ident(_), Punct(':'), Ident("MatIn")] if name.starts_with("object_") => Some(*name),
+                _ => None,
+            })
+            .collect();
+        let mut ours = OBJECT_SPACE_HELPERS.to_vec();
+        theirs.sort_unstable();
+        ours.sort_unstable();
+        assert_eq!(theirs, ours, "geometry_surface.wgsl's `object_...(i: MatIn)` helpers and scene.rs OBJECT_SPACE_HELPERS");
+        let media = include_str!("../shaders/kernel/media_live_io.wgsl");
+        assert!(fn_text::tokens(media).collect::<Vec<_>>().windows(3).any(|w| w == [Ident("fn"), Ident("vgrid"), Punct('(')]), "the kernel's `vgrid`, which `reads_grid` looks for");
+    }
+
+    #[test]
+    fn a_grid_is_read_by_a_call_not_by_a_mention() {
+        let f = |code: &str, helpers: &str| vec![("fog".to_string(), code.to_string(), helpers.to_string())];
+        assert!(reads_grid(&f("o.extinction = vgrid(i, i.lp).x;", "")));
+        assert!(reads_grid(&f("o.extinction = density(i);", "fn density(i: VIn) -> f32 { return vgrid(i, i.lp).x; }")), "in a helper");
+        assert!(!reads_grid(&f("o.extinction = 1.0; // vgrid(i, i.lp) later", "")));
+        assert!(!reads_grid(&f("o.extinction = my_vgrid(i);", "fn my_vgrid(i: VIn) -> f32 { return 1.0; }")));
+        assert!(!reads_grid(&[]));
+    }
 
     /// The kernel's procedural data (pathtrace.wgsl `proc_box`, `surface_proc`, `trace_procs`): per object a header,
     /// then materials, boxes and data, the header pointing at each.

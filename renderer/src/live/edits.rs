@@ -1633,7 +1633,7 @@ impl LiveCore {
         }
         let regridded = self.g.put_grids(&mut sc.up, &grids, &media, &programs);
         // (As `gpu::instance_features` has them: any medium, a homogeneous one, a grid or a function that reads one.)
-        let reads_grid = !media.is_empty() && sc.volume_fns.iter().any(|(_, code, helpers)| code.contains("vgrid(") || helpers.contains("vgrid("));
+        let reads_grid = !media.is_empty() && scene::reads_grid(&sc.volume_fns);
         let bits = if media.is_empty() { 0 } else { gpu::F_MEDIA } | if media.iter().any(|m| m.a[2] != 0) { gpu::F_HMEDIA } else { 0 } | if sc.up.grids.is_some() || reads_grid { gpu::F_GRID } else { 0 };
         sc.instance_features = sc.instance_features & !(gpu::F_MEDIA | gpu::F_HMEDIA | gpu::F_GRID) | bits;
         sc.base.time[3] = media.len() as f32;

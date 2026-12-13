@@ -1,6 +1,6 @@
 //! Unit and GPU validation tests for shader variants, bind-group layouts, texel density, and runtime options.
 
-use super::compiler::{guard_limit, kernel_checks_of, writes_field, RECORDS};
+use super::compiler::{guard_limit, kernel_checks_of, RECORDS};
 use super::effects::{LeafJob, SkinJob, SKIN_BLOCK, SKIN_ROW};
 use super::*;
 
@@ -24,18 +24,6 @@ fn a_package_with_the_old_scene_library_still_compiles() {
     naga_valid(&wgsl);
     // What is not the old library is left alone.
     assert_eq!(legacy_wgsl("fn f() -> u32 { return 1u ^ 2u; }".into()), "fn f() -> u32 { return 1u ^ 2u; }");
-}
-#[test]
-fn material_functions_by_the_fields_they_write() {
-    let f = |body: &str| format!("fn mf_x(i: MatIn, m: Material, base: MatOut) -> MatOut {{\n    var o = base;\n{body}\n    return o;\n}}\n");
-    let wet = f("    o.base = base.base * 0.5;\n    o.roughness = 0.1;\n    o.normal = i.ng;");
-    assert!(!writes_field(&wet, "emissive") && !writes_field(&wet, "opacity"));
-    assert!(writes_field(&f("    o.emissive = vec3<f32>(1.0);"), "emissive"));
-    assert!(writes_field(&f("    o.opacity *= 0.5;"), "opacity"));
-    // A whole assignment or a pointer passed on may change any field.
-    assert!(writes_field(&f("    o = base;"), "emissive"));
-    assert!(writes_field(&f("    helper(&o);"), "opacity"));
-    assert!(!writes_field(&f("    let no = 1.0;\n    o.base = vec3<f32>(no);"), "opacity"));
 }
 
 /// The kernel features are one bit each, no two the same (`override FEAT` gets them all, the source-patching ones
