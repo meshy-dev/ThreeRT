@@ -203,6 +203,18 @@ console.log(
   `[check:path] 1/8 studio showcase OK: ${sampleShot} (960x540, lum=[${sStats.minLum},${sStats.maxLum}], mean=${sStats.meanLum.toFixed(1)})`
 );
 
+// A script that throws as it is set up: the host says what was thrown and exits 1. (It ended on a fault: its page was
+// reset after the script's context was gone.)
+{
+  const thrower = join(outDir, "throws.js");
+  writeFileSync(thrower, 'throw new Error("thrown as the script is set up");\n');
+  const res = spawnSync(bin, ["--runtime", rt, "--script", thrower, "--assets", join(root, "assets"), "--presets", join(root, "presets"), "--size", "64x64@1", "--frames", "1"], { cwd: root, encoding: "utf8" });
+  if (res.status !== 1 || res.signal || !(res.stderr || "").includes("thrown as the script is set up")) {
+    throw new Error(`a script that throws as it is set up: expected exit 1 with its error, got exit ${res.status}${res.signal ? ` (${res.signal})` : ""}:\n${res.stderr || res.stdout}`);
+  }
+  console.log("[check:path] a script that throws as it is set up OK: exit 1, its error said");
+}
+
 // 2. Rigged SkinnedMesh + AnimationMixer + ThreeRTSkyAtmosphere + shear Matrix4 + Points + Line + attachMaterialFunction + pick()
 function makeSkinnedSceneCode(poseTime: number): string {
   return `
