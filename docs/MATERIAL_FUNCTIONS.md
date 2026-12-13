@@ -80,7 +80,7 @@ or only adjust a part.
 | `view` | unit vector toward the ray origin |
 | `op`, `ob` | object pivot and world bounds size (UE `ObjectPositionWS` / `ObjectBounds`) |
 | `time`, `wetness`, `rain` | scene clock (s) and the scene's weather (0..1) |
-| `lod`, `depth` | log2 ray footprint (m); path vertex (0 = camera hit; skip expensive detail when > 0) |
+| `lod`, `depth` | log2 of the pixel's footprint on the surface (m): the mean of its width across the view and its length along it ("Detail smaller than a pixel" below; wider on the bounces the live view shortens); path vertex (0 = camera hit; skip expensive detail when > 0) |
 | `near` | seen directly or in mirror-like reflections (puddles, glass, chrome): where fine detail (normal maps, grime, windows) shows; false on diffuse / glossy bounces |
 | `power` | node power (`tx.write("nodes/<id>/power", p)` from gameplay; multiply emission by it) |
 | `custom` | per-instance data (UE `PerInstanceCustomData`): the node's `customData` (four floats, default 0; `engine.customData(id, v)` changes it live), for an `InstancedMesh`'s instance its `setCustomDataAt` data (else the mesh's `customData`), or for a particle its particle function's `o.custom` |
@@ -98,6 +98,41 @@ texture name `$Tex` becomes its slot index. Helpers: `msample(m, i, slot, uv, uv
 `msample_color` (sRGB → linear) with ray-cone mips; `tangent_normal`; `ue_pos(p)` / `ue_vec(v)` / `from_ue_vec(v)`
 convert to and from UE world space (cm, Z up), so hashes and world-aligned mappings ported from a UE material produce
 the same patterns.
+
+### Detail smaller than a pixel
+
+A texture has mips for what a pixel holds many texels of, and `msample` picks the level from the ray's footprint.
+What a function computes (an edge, stripes, noise, a value drawn per cell) has none: where a pixel holds many of
+them, its one ray shows whichever it met, and the surface sparkles far off and along the view. A function takes such
+detail over the footprint instead, so that one ray shows what many would:
+
+| helper | gives |
+|---|---|
+| `pixel_footprint(i)` | `Footprint { mean, minor, major, axis }`, m: the ellipse the pixel's cone makes on the surface, `minor` across the view, `major` along it (`axis`: that direction on the surface), `mean` the width of a round one of the same area |
+| `footprint_along(f, u)` | its width along the unit direction `u` on the surface, m; times a pattern's units per metre, the footprint in the pattern's coordinate |
+| `footprint_change(f, g)` | how far a value whose gradient is `g` (per m) runs across it |
+| `fstep(edge, x, w)`, `fsmoothstep(e0, e1, x, w)` | `step` / `smoothstep` of a value that runs over `w` across the footprint: the part of the footprint past the edge |
+| `fpulse(x, e0, e1, w)` | the part of a footprint `w` wide at `x` that is inside `[e0, e1]` of every unit of `x` (stripes, bars, a window in its bay) |
+| `detail_kept(width, feature)` | what a footprint `width` wide still shows of a wave `feature` long, 1 to 0: fade a detail to its mean with it |
+| `footprint_probes(f)`, `footprint_part(f, n)`, `footprint_part_at(f, k, n)` | a long footprint as `n` shorter parts (4 at most), and where part `k` is from the hit: take the detail at each and average, where fading it by `major` would blur it across the view too |
+
+```wgsl
+let fp = pixel_footprint(i);
+// Stripes 0.2 m apart along +u, half of each lit: the lit part of what the pixel holds.
+let lit = fpulse(dot(i.wp, i.t) / 0.2, 0.0, 0.5, footprint_along(fp, i.t) / 0.2);
+// Ripples 5 cm from crest to crest: flat where a pixel holds several.
+n = normalize(n + bump * detail_kept(fp.major, 0.05));
+```
+
+- Average what adds up as light does: a colour, an emission, the part of the footprint a thing covers. A normal
+  fades to its mean. A value drawn per cell (which windows are lit) is the mean over the cells the footprint holds,
+  not one cell's.
+- Two limits are the single lobe's. A pixel half mirror and half matte gets the roughness between the two, which
+  reflects less along the view than half a mirror does (the library's puddles: 5 % less light over
+  `footprint/puddles`' ground, 13 % at its far end). A normal that has faded has lost its slopes' spread (the rain's
+  rings: 3 % either way in `footprint/wet-ground`).
+- A render test checks both sides with `prefiltered` (tests/render/lib.ts): one ray a pixel against many, and many
+  against the same scene at eight times the resolution. The library's own are `footprint/*`.
 
 ## Per-instance data and particles
 

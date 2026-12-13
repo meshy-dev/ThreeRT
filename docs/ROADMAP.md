@@ -4573,6 +4573,31 @@ dynamic-resolution floor, 60 Hz camera input.
   - Left as it was: rain ripples on a material function don't mark pixels as animated (the kernel's built-in did),
     so the live history smooths them, as it already did on `WetGroundMaterial`. A `MatOut` flag for animated
     non-emissive output would fix both.
+- Detail smaller than a pixel (2026-12-13). What the library computes (a puddle's shore, rain rings, grime, lit
+  windows, an LED screen's cells) had no counterpart of a texture's mips: where a pixel held many of them its one ray
+  showed whichever it met, and wet ground and far facades sparkled, most at a low render scale.
+  - The kernel has the pixel's footprint for material functions (`pixel_footprint`: an ellipse, across the view and
+    along it) and what a function takes over it: `fstep`, `fsmoothstep`, `fpulse`, `detail_kept`, and a long
+    footprint as up to four parts (docs/MATERIAL_FUNCTIONS.md, "Detail smaller than a pixel"). `MatIn.lod` is what
+    it was; the doc now says what that is.
+  - The library uses them: puddles (the part of the footprint under water, its shore as wide as the height runs
+    across it), ripples and `WetGroundMaterial`'s rings (they fade to flat water), grime, `SurfaceMaterial`'s windows
+    and `FacadeMaterial`'s (the wall's, the frame's and the glass's shares; lit rooms as the mean over the bays a
+    pixel holds), `LedScreenMaterial`'s cells and bars.
+  - A render test can ask both sides (`prefiltered`, tests/render/lib.ts): one ray a pixel against the converged
+    picture, and the converged picture against the same scene at eight times the resolution. Seven tests,
+    `footprint/*`, each with its region's mean pinned to what the unfiltered library converges to. On an M4, one ray
+    against many, before -> now: the LED screen 0.58 -> 0.04, the rings 0.18 -> 0.04, windows 0.55 -> 0.32, the
+    facade 0.51 -> 0.27, ripples 0.070 -> 0.051 (the same scene without rain: 0.052). Puddles and grime are on
+    rough surfaces whose own shading is noise at one ray: only the second side is asked of them.
+  - What it costs in the picture. A pixel half water and half matte ground gets the roughness between the two,
+    which reflects less along the view than half a mirror does: 5 % less light over `footprint/puddles`' ground,
+    13 % at its far end (the part under water itself is right to 0.3 %). Mixing the two lobes would not have it; a
+    material function has one. Rings that have faded have lost their slopes' spread: 3 % either way. Adding that
+    spread to the roughness was tried and was 46 % too dark: the water is flat between the rings.
+  - What it costs in time (an M4, with the next entry's change in as well): a rainy night street at 1280 x 720,
+    render scale 0.4, 0.1 to 1.4 ms a frame more on 20 to 22, the paths 0.3 to 0.5 of it; a scene without such
+    materials as before (31.7 and 31.8 ms).
 
 ## 4. Dev loop (the 300 ms rule)
 
