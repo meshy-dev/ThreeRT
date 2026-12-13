@@ -724,6 +724,11 @@ impl LiveCore {
 
     pub fn requested_frame_generation(&self) -> FrameGeneration { self.frame_gen.requested }
 
+    /// Holds `frameGeneration: auto` back for a reason the status then gives (`detail`), or lets it run (None):
+    /// whether generated frames help is the frame rate's to say, which whoever shows the frames knows (view.rs
+    /// `generation_held`).
+    pub fn hold_frame_generation(&mut self, why: Option<String>) { self.frame_gen.hold(why); }
+
     pub fn frame_generation_status(&self) -> FrameGenerationStatus { self.frame_gen.status() }
 
     /// Whether a frame-generation provider is active for the view.
@@ -759,11 +764,10 @@ impl LiveCore {
         }
     }
 
-    /// Frames the CPU may record ahead of the GPU: one with low latency on (or frames generated, which need it).
+    /// Frames the CPU may record ahead of the GPU: one with low latency on, else two (`Latency`).
     pub(crate) fn frames_in_flight(&self) -> usize {
         match self.latency {
             Latency::On => 1,
-            Latency::Auto if self.frame_gen.is_active() => 1,
             Latency::Off | Latency::Auto => 2,
         }
     }

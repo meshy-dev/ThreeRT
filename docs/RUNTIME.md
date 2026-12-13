@@ -2046,6 +2046,41 @@ renderer/target/release/threert-render play out/bundles/neon-reflections.js \
   --quality performance --reconstruction metalfx-denoised,metalfx,builtin --latency on
 ```
 
+### Generated frames: how they are shown
+
+Frame generation makes a picture; showing it is the viewer's (renderer/src/view.rs). A frame that has a generated
+one before it is two images on the display, the generated one and then the rendered one, and what makes that smooth
+is that each is on screen for the same time. The rules:
+
+- **The content runs at half the display's refresh rate at most** while frames are generated (`content_rate`: 30 on
+  a 60 Hz display, whatever `--fps` asks above it). The governors (render scale, bounces, samples) hold the frame
+  to that rate's period, with the generation's own time inside the frame time they measure.
+- **Each image is on screen for half the content's period at least, in whole refreshes** (one at least), less a
+  margin under a millisecond (`generated_shown_for`; `Queue::present_after`). At half the display's rate that is
+  one refresh each; a lower rate asked for gets the refreshes that fit in half its period (24 frames a second on a
+  60 Hz display: one, since 20.8 ms would be rounded up to two). That time is of the target, never of the frames'
+  measured interval: the measured interval is what those two times make it, and on a display of fixed refresh,
+  where a time rounds up to whole refreshes, a time taken from it only grows (33 ms, 50, 67, 100).
+- **No drawable is held while the frame is traced.** Both are taken once the frame's work is submitted, and both
+  presents are committed before the next frame's work (one command queue and one output: a present committed
+  after the next frame's passes would wait behind them, and show their picture).
+- **The display paces the content, not the loop's clock**, while frames are generated at half its rate
+  (`display_paced`): each of the two presents waits for a refresh, and the next frame is begun once both are
+  handed over. A clock set to the same rate is a second clock beside the display's, and the queue of images runs
+  out wherever it is the slower of the two. A rate asked for under half the refresh is the clock's to hold, as it
+  is without generated frames; the clock keeps due times (`next_due`: a frame begun late by the wake's delay does
+  not make the next ones late).
+- **Two frames in flight** (`latency: auto` is `off`): the CPU's part of a frame overlaps the GPU's part of the
+  one before. One in flight (`latency: on`) puts them one after the other.
+- **`frameGeneration: auto` is the frame rate's to say** (`generation_held`), over stretches of two seconds and
+  for five at least once changed. It is held back while the content cannot hold its rate with generated frames
+  (under 95 % of it: on a fixed refresh some image then stays for two refreshes and the next for one, a stutter
+  with no frame dropped), let go once a frame and its generated one would end inside the content's period with a
+  tenth to spare, and never runs where the content's rate is under 30 frames a second, which is too few to put a
+  frame between. The status's `detail` says why it is held. `2x` asked for by name runs whatever the rate.
+
+The viewer's `stats` count the two apart: `fps` is frames rendered a second, `shown_fps` images shown a second.
+
 ### Reconstruction: two contracts
 
 A path tracer's frame needs two jobs before post: remove the samples' noise, then bring the image to the output size
@@ -2170,7 +2205,8 @@ Set `THREERT_RECONSTRUCTION` for a native process that embeds `LiveCore`, call `
 `set_reconstruction`), or send `{"cmd":"rendering","reconstruction":["metalfx-denoised","builtin"],"quality":"balanced"}`
 to a running `live` or `play` session (`{"cmd":"reconstruction","mode":"fsr"}` is the same with one setting). Launch
 flags (`--quality`, `--reconstruction`, `--frame-generation`, `--latency`) set the initial values. Viewer `stats` have
-the whole status under `rendering`, and `reconstruction`, `requested_reconstruction` and `reconstruction_fallback`;
+the whole status under `rendering`, and `reconstruction`, `requested_reconstruction` and `reconstruction_fallback`
+(and `fps`, `shown_fps`: "Generated frames" above);
 the `live --frame-log` records the method each frame ran and its fallback. Live `serve` jobs accept `reconstruction`
 (a method, a list or `auto`) and a numeric `scale`.
 

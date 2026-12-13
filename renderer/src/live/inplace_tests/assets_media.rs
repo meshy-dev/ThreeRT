@@ -147,7 +147,7 @@ fn reconstruction_takes_the_first_method_that_runs_and_says_why() {
 }
 
 #[test]
-fn frame_generation_interpolates_midframes_and_links_latency() {
+fn frame_generation_interpolates_midframes_and_leaves_latency_as_asked() {
     let Ok(g) = gpu::Gpu::new() else { return };
     // A bright emissive vertical bar in front of a dark matte backdrop so horizontal camera pans shift a sharp feature.
     let mut w = World::default();
@@ -186,7 +186,7 @@ fn frame_generation_interpolates_midframes_and_links_latency() {
     assert_eq!(live.frames_in_flight(), 2);
     assert_eq!(st0["latency"]["active"], "off");
 
-    // Request `auto`: activates `2x` where MetalFX Frame Interpolation is supported and switches Latency::Auto -> 1.
+    // Request `auto`: activates `2x` where MetalFX Frame Interpolation is supported. Latency::Auto stays at 2.
     live.set_rendering(RenderingRequest::from_json(&serde_json::json!({ "frameGeneration": "auto", "latency": "auto" })).unwrap());
     live.render(1, |_, _| {});
     let st_auto = control.status();
@@ -202,15 +202,17 @@ fn frame_generation_interpolates_midframes_and_links_latency() {
     }
     assert_eq!(st_auto["frameGeneration"]["method"], "metalfx");
     assert!(st_auto["frameGeneration"]["fallback"].is_null());
-    assert_eq!(live.frames_in_flight(), 1, "Latency::Auto drops to 1 frame in flight while generating frames");
-    assert_eq!(st_auto["latency"]["active"], "on");
-    assert_eq!(st_auto["latency"]["framesInFlight"], 1);
+    assert_eq!(live.frames_in_flight(), 2, "Latency::Auto keeps two frames in flight while frames are generated");
+    assert_eq!(st_auto["latency"]["active"], "off");
+    assert_eq!(st_auto["latency"]["framesInFlight"], 2);
 
-    // Explicit Latency::Off overrides the automatic 1-frame cap; Latency::Auto restores it.
+    // Latency::On is one frame in flight, with frames generated as without; Off and Auto are two.
+    live.set_rendering(RenderingRequest { latency: Some(Latency::On), ..Default::default() });
+    assert_eq!(live.frames_in_flight(), 1);
     live.set_rendering(RenderingRequest { latency: Some(Latency::Off), ..Default::default() });
     assert_eq!(live.frames_in_flight(), 2);
     live.set_rendering(RenderingRequest { latency: Some(Latency::Auto), ..Default::default() });
-    assert_eq!(live.frames_in_flight(), 1);
+    assert_eq!(live.frames_in_flight(), 2);
 
     // Requesting `3x` runs `2x` on MetalFX and reports `unsupported` rather than failing silently.
     live.set_frame_generation(FrameGeneration::Multiply(3));
@@ -318,34 +320,18 @@ fn frame_generation_interpolates_midframes_and_links_latency() {
     assert!(live.has_generated_frame());
     assert_eq!(live.read_interpolated_bgra().unwrap().unwrap().len(), 192 * 112 * 4);
 
-    // Midpoint present callback (`render_present_paced`) runs halfway through the GPU trace while `targets.out`
-    // still holds the previous real frame F_{k-1}, before post-processing overwrites `targets.out` with F_k.
+    // A frame that has a generated one before it hands both pictures to what presents them (`render_present`): the
+    // generated frame's pixels beside the output's, which by then is this frame's (the viewer shows the two after the
+    // frame's work is submitted: view.rs).
     let before_out = read_out(&live);
-    let out_handle = live.targets.out.clone();
-    let mid_staging = live.g.device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: out_handle.size(),
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut mid_called = false;
+    let mut handed = None;
     live.set_camera(Camera { pos: Vec3::new(0.45, 0.0, 3.0), fwd: -Vec3::Z, right: Vec3::X, up: Vec3::Y, tan_half_fov: tan });
-    {
-        let mut mid_cb = |g: &gpu::Gpu| {
-            mid_called = true;
-            let mut me = g.device.create_command_encoder(&Default::default());
-            me.copy_buffer_to_buffer(&out_handle, 0, &mid_staging, 0, out_handle.size());
-            g.queue.submit([me.finish()]);
-        };
-        live.render_present_paced(1, Some(&mut mid_cb), |_, _, _| {});
-    }
-    assert!(mid_called, "mid_present callback must execute during render_present_paced");
+    live.render_present(1, |_, out, generated| handed = Some((out.size(), generated.map(|g| g.size()))));
+    assert_eq!(handed, Some((192 * 112 * 4, Some(192 * 112 * 4))), "the output's pixels and the generated frame's");
     let after_out = read_out(&live);
-    mid_staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    live.g.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    let mid_captured = mid_staging.slice(..).get_mapped_range().unwrap().to_vec();
-    assert_eq!(mid_captured, before_out, "mid_present must observe untouched previous real frame in targets.out");
-    assert_ne!(after_out, before_out, "completed frame must update targets.out after mid_present");
+    let generated = live.read_interpolated_bgra().unwrap().unwrap();
+    assert_ne!(after_out, before_out, "the output is this frame's");
+    assert!(generated != before_out && generated != after_out, "the generated frame is neither of the two it lies between");
 
     // Continuous high-speed translation (> 2 m/frame = 192 m/s at 60 Hz) must preserve temporal history and 2x FG.
     live.reset_history();

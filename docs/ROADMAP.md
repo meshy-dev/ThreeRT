@@ -2873,6 +2873,61 @@ lights the fog on the other. Reflections have the fog's attenuation and ambient 
 particles are lit by the cache's voxels, not by it. The cells behind what the picture shows are lit like the rest.
 Not checked on Vulkan, nor in a browser (both of its modules build).
 
+**Generated frames are shown by the display's clock (2026-12-13, after it).** With `frameGeneration: 2x` the
+night street of the entry above stuttered in the window with no frame dropped, and the window's title said 30
+frames a second where 15 were rendered. Measured in the window (an M4, a 60 Hz display, 1280 x 720, the camera
+walking the pavement, the builtin reconstruction; frames rendered counted by the frame counter over the clock):
+
+| | before | after |
+|---|---|---|
+| scale 0.4, 2 bounces, no generated frames | 37.3 rendered (GPU 23.5 ms) | 37.8 (23.2 ms) |
+| scale 0.4, 2 bounces, `2x` | **15.0 rendered, 30 shown** (29.3 ms) | **30.0 rendered, 60.0 shown** (26.5 ms) |
+| scale 0.4, 2 bounces, `auto` | as `2x` | 30.0 rendered, 60.0 shown |
+| scale 0.5, `2x` | 10 and 15 rendered, 20 and 30 shown (34.0 ms) | 25.1 rendered, 50.3 shown (33.7 ms) |
+| scale 0.5, `auto` | as `2x` | held: 29.8 rendered, none generated (30.7 ms) |
+| dynamic scale (it stays at its floor, 0.5), `auto` | 15.0 rendered, 30 shown (33.0 ms) | held: 29.1 rendered (31.0 ms) |
+| a Cornell box, scale 0.5, no generated frames | 56.6 rendered (14 ms) | 60.0 |
+
+At 30 rendered the frames began 33.33 ms apart on average and 35.7 at most, 406 in a row. Five causes, each
+measured, and what is done about each (RUNTIME.md "Generated frames: how they are shown"):
+
+- **The time each image stays on screen was taken from the frames' measured interval** (half of the larger of the
+  target's period and the interval). The interval is what those times make it, and a 60 Hz display rounds a time
+  up to whole refreshes, so it only grew: 33 ms, 50, 67, 100. It is half the content's period now, in whole
+  refreshes, of the target alone.
+- **The content's rate was the `--fps` asked for, 60**, with two images a frame on a 60 Hz display. It is half the
+  display's rate at most while frames are generated, and the governors (scale, bounces, samples) hold the frame to
+  that period.
+- **A drawable was taken before the frame was traced**: one of the display's three held for a frame's length with
+  nothing to show. Both are taken once the frame's work is submitted, and both presents are committed before the
+  next frame's work.
+- **One frame in flight while frames are generated** (`latency: auto`) put the CPU's part of a frame (13 ms here:
+  the game's script, the edits, recording) after the GPU's part of the frame before (25 ms): 38 ms a frame,
+  26.0 rendered and 52.0 shown with all else as it is now (`latency: on`). `auto` is two in flight now, as without
+  generated frames; `on` is one as it was.
+- **The loop's clock counted a period from each frame's start**, and a start is late by the wake's delay: 33.9 ms
+  for 33.3, so 29.0 rendered and 58.1 shown, one image a second on screen a refresh longer; and without generated
+  frames 17.7 ms for 16.7, the Cornell box's 56.6. The clock keeps due times now, and while frames are generated
+  at half the display's rate it is not asked at all: the two presents wait for the display, and the next frame is
+  begun when both are handed over.
+
+The viewer's `fps` counted presents, which is how 15 rendered frames read as 30; it counts rendered frames now,
+and `shown_fps` the images. `frameGeneration: auto` is held where the content does not hold its rate with generated
+frames (under 95 % of it over two seconds), let go once a frame and its generated one would end in the period
+with a tenth to spare, and does not run from a content rate under 30: the two rows above where it is held read
+29-30 rendered frames evenly instead of 25 with every second or third frame 50 ms long.
+
+Not done. Where a frame's GPU time is just over two refreshes and `2x` is asked for by name (the row of 33.7 ms),
+the loop waits for a drawable while the GPU has nothing to do, and 25 are rendered where the GPU's time allows
+29: presents from a thread of their own, with the last outputs kept in a ring so that a present may come after
+the next frame's passes, would let the next frame be recorded meanwhile. On a display of variable refresh the
+rendered image should follow the generated one by half the frames' measured interval; no such display was at hand
+and none of this was run on one. `latency: on` still puts the CPU's part after the GPU's (a start timed to end
+as the GPU comes free is not built). With the dynamic scale's floor at 0.5 this street's frame is 31 ms on this
+machine, over the 30 ms a generated frame is let go at, so `auto` with the dynamic scale stays held here; at 0.4
+it runs. The thresholds (95 %, a tenth, two seconds, five between changes) are set, not searched. Timed presents
+on Vulkan were not run.
+
 **The live passes from one place (2026-11-14, after it).** A buffer and a pass more (the locks' carry, above) took
 seven edits that had to agree: the declaration in live.wgsl, the bind group layout's entries, the pass list, the
 buffers' sizes and order, the bind group's entries, the dispatch grid (in two copies), and the merged layout's table.

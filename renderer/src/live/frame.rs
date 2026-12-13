@@ -306,16 +306,9 @@ impl LiveCore {
         self.render_present(spp, |e, out, _| extra(e, out));
     }
 
+    /// A frame; `extra` adds to its last encoder with the output's pixels and, where a frame was generated before
+    /// this one (`frame_gen`), that frame's.
     pub fn render_present(&mut self, spp: u32, extra: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Buffer, Option<&wgpu::Buffer>)) {
-        self.render_present_paced(spp, None, extra);
-    }
-
-    pub fn render_present_paced(
-        &mut self,
-        spp: u32,
-        mut mid_present: Option<&mut dyn FnMut(&gpu::Gpu)>,
-        extra: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Buffer, Option<&wgpu::Buffer>),
-    ) {
         // A dynamic sky's bake that finished since the last frame (time of day).
         self.take_sky();
         // Runs of the light list retired since the last frame: their records say so, and the weights follow.
@@ -740,14 +733,13 @@ impl LiveCore {
                 e = g.device.create_command_encoder(&Default::default());
             }
             {
-                let pace_split = !split && k == 0 && mid_present.is_some();
                 let begin = |i: u32| gp.is_none().then_some(i);
                 let tw = match (&self.profile, &self.timer, timed) {
                     (Some(_), _, _) => stage(1),
                     (None, Some(t), Some(slot)) if k == 0 => Some(wgpu::ComputePassTimestampWrites {
                         query_set: &t.queries,
                         beginning_of_pass_write_index: begin(slot as u32 * TIMER_QUERIES),
-                        end_of_pass_write_index: (!pace_split).then_some(slot as u32 * TIMER_QUERIES + 1),
+                        end_of_pass_write_index: Some(slot as u32 * TIMER_QUERIES + 1),
                     }),
                     _ => None,
                 };
@@ -769,23 +761,6 @@ impl LiveCore {
                 }
                 pass.set_pipeline(&pipeline);
                 pass.dispatch_workgroups(iw.div_ceil(8), ih.div_ceil(8), 1);
-                if pace_split {
-                    drop(pass);
-                    g.queue.submit([e.finish()]);
-                    if let Some(cb) = mid_present.take() {
-                        cb(g);
-                    }
-                    e = g.device.create_command_encoder(&Default::default());
-                    let tw_rest = match (&self.profile, &self.timer, timed) {
-                        (None, Some(t), Some(slot)) => Some(wgpu::ComputePassTimestampWrites {
-                            query_set: &t.queries,
-                            beginning_of_pass_write_index: None,
-                            end_of_pass_write_index: Some(slot as u32 * TIMER_QUERIES + 1),
-                        }),
-                        _ => None,
-                    };
-                    pass = kernel_compute_pass(&mut e, "live trace rest", tw_rest, scene, targets);
-                }
                 if use_adaptive_guides {
                     if split {
                         drop(pass);
@@ -877,9 +852,6 @@ impl LiveCore {
                 e.copy_buffer_to_buffer(&p.grid.1, wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT, &p.grid.2, 32, 16);
             }
             g.queue.submit([e.finish()]);
-        }
-        if let Some(cb) = mid_present.take() {
-            cb(g);
         }
         let b = &self.bloom;
         // Motion blur's length over this frame's motion: the shutter is open `amount` of a frame; with a target

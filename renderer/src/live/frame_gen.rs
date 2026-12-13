@@ -3,7 +3,8 @@
 //!
 //! On macOS 26 and iOS 26 (Apple silicon), MetalFX Frame Interpolation (`MTLFXFrameInterpolator`) generates one
 //! intermediate frame (`2x`) halfway between the previous and current post-processed frames using render-resolution
-//! depth and motion vectors (`sample_vel`). When active, `Latency::Auto` switches `LiveCore` to one frame in flight.
+//! depth and motion vectors (`sample_vel`). How the two frames are shown is the viewer's (view.rs, RUNTIME.md
+//! "Generated frames: how they are shown").
 
 use super::reconstruction::{ReconstructionSize, Skip};
 use super::rendering::FrameGeneration;
@@ -46,6 +47,8 @@ impl FrameGenerationStatus {
 
 pub(super) struct FrameGenerator {
     pub(super) requested: FrameGeneration,
+    /// Why an `auto` request generates nothing for now (`hold`: the frame rate's say, which is the viewer's).
+    held: Option<String>,
     active: bool,
     prepared: bool,
     generated: bool,
@@ -67,6 +70,7 @@ impl Default for FrameGenerator {
     fn default() -> Self {
         Self {
             requested: FrameGeneration::Off,
+            held: None,
             active: false,
             prepared: false,
             generated: false,
@@ -102,6 +106,15 @@ impl FrameGenerator {
             {
                 self.seeded = 0;
             }
+        }
+    }
+
+    /// Holds an `auto` request back (`why`), or lets it run again (None). What is asked for by name (`2x`) runs
+    /// whatever is said here.
+    pub(super) fn hold(&mut self, why: Option<String>) {
+        if self.held != why {
+            self.held = why;
+            self.prepared = false;
         }
     }
 
@@ -171,6 +184,17 @@ impl FrameGenerator {
             self.generated = false;
             self.fallback = None;
             self.detail = None;
+            #[cfg(metalfx)]
+            {
+                self.seeded = 0;
+            }
+            return;
+        }
+        if let (FrameGeneration::Auto, Some(why)) = (self.requested, &self.held) {
+            self.active = false;
+            self.generated = false;
+            self.fallback = None;
+            self.detail = Some(why.clone());
             #[cfg(metalfx)]
             {
                 self.seeded = 0;
