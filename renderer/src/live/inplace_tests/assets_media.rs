@@ -1148,6 +1148,49 @@ fn a_translucent_particle_of_an_unlit_material_shows_its_colour() {
     assert!(control_dark < 1.0 && control_lit > control_dark + 20.0, "(a lit card is black in the dark and takes the sun's light: {control_dark:.1} and {control_lit:.1})");
 }
 
+/// A material function on a particle is told which of its node's particles it is on (`object_copy_index`) and the
+/// node's matrix as it is this frame (`object_matrix`): the node moved in place, the next frame's hits have its new
+/// matrix. On a surface of the scene and in the translucency pass.
+#[test]
+fn a_material_function_on_a_particle_is_told_which_particle_and_its_nodes_matrix() {
+    let presets = crate::default_presets_dir();
+    let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new("."), &presets, 96, 54));
+    for transparent in [false, true] {
+        let mut w = wall_world(3.0, serde_json::json!({ "name": "card", "color": [1, 1, 1], "opacity": 1, "transparent": transparent, "unlit": true, "metalness": 0, "roughness": 1, "emissive": [0, 0, 0], "emissiveIntensity": 0, "doubleSided": true,
+            "shader": { "id": "which", "params": [], "textures": [] } }));
+        // The node's first particle shows how far the node is along x, its second along y.
+        w.set_shader("which", "fn mf_which(i: MatIn, m: Material, base: MatOut) -> MatOut {\n    var o = base;\n    let at = object_matrix(i)[3].xyz;\n    o.emissive = base.emissive * select(at.x, at.y, object_copy_index(i) == 1u);\n    return o;\n}\n".into(), String::new());
+        // (Two cards that stand where they are whatever the node does: left and right of the picture's centre.)
+        w.set_particle_fn("pair", "fn pf_pair(i: PIn, p: array<vec4<f32>, 8>) -> POut { return POut(vec3<f32>(-0.4 + 0.8 * f32(i.index), 0.0, 0.5), vec3<f32>(0.3, 0.0, 0.0), vec3<f32>(0.0, 0.3, 0.0), true, vec4<f32>(0.0)); }".into(), String::new());
+        w.set_object(30, "cards".into(), None, Kind::Particles { count: 2, emitter: "pair".into(), params: vec![], material: 3, emitter_area: 0.0 }, true, false).unwrap();
+        w.set_object(10, "wall".into(), None, Kind::Mesh { geometry: 1, material: 2, own_blas: false, materials: vec![] }, true, false).unwrap();
+        let mut live = match open(&w) {
+            Ok(c) if c.g.hwrt => c,
+            Ok(_) => return eprintln!("skipped: no hardware RT"),
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        w.take_changes();
+        assert_eq!(live.sc.up.translucent.is_some(), transparent, "the translucency pass's where its material blends");
+        // (A card is 0.3 m a side half, 2.5 m before a 50 degree camera: about 7 pixels each way from its centre, 9 from the picture's.)
+        let (left, right) = ([36, 23, 42, 31], [54, 23, 60, 31]);
+        let seen = |live: &mut LiveCore| {
+            forget(live);
+            let p = picture(live, 32);
+            (region_mean(&p, left), region_mean(&p, right))
+        };
+        let (a, b) = seen(&mut live);
+        assert!(a < 1.0 && b < 1.0, "transparent {transparent}: the node at the origin, both dark: {a:.1} and {b:.1} (of 255)");
+        w.set_transform(30, Vec3::new(1.0, 0.0, 0.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        assert!(!live.commit(&mut w).unwrap(), "the node moved: in place ({:?})", live.fallback);
+        let (a, b) = seen(&mut live);
+        assert!(a > 100.0 && b < 1.0, "transparent {transparent}: the node along x: its first particle shows it, {a:.1} and {b:.1}");
+        w.set_transform(30, Vec3::new(0.0, 1.0, 0.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+        assert!(!live.commit(&mut w).unwrap(), "the node moved again: in place ({:?})", live.fallback);
+        let (a, b) = seen(&mut live);
+        assert!(a < 1.0 && b > 100.0, "transparent {transparent}: the node along y: its second, {a:.1} and {b:.1}");
+    }
+}
+
 /// Volumes come, change and go in place, in a scene that had none: a box of haze (a volume function the scene had
 /// not, the scene's first medium), a homogeneous glowing sphere whose function's name sorts before the first's (a
 /// build numbers them by name, the view in the order they came), a third (the table grows), the first set again

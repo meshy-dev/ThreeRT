@@ -66,7 +66,8 @@ struct System { a: vec4<u32>, b: vec4<u32>, c: vec4<f32>, p: array<vec4<f32>, 8>
 // another (`System::b`).
 @group(0) @binding(8) var<storage, read> particle_data: array<vec4<f32>>;
 
-// vec4s an object in `objects` (scene.rs `object_stride`: 4 in a scene with instance colours), the pipeline's constant.
+// vec4s an object in `objects` (scene.rs `object_stride`: 4 in a scene with instance colours, 7 where its material
+// functions ask for an object's matrix), the pipeline's constant.
 override OBJECT_STRIDE: u32 = 3u;
 
 fn pcg(v: u32) -> u32 {
@@ -151,4 +152,12 @@ fn particles(@builtin(global_invocation_id) gid: vec3<u32>) {
     objects[oi] = vec4<f32>(o.center, objects[oi].w);
     objects[oi + 1u] = vec4<f32>(2.0 * (abs(o.u) + abs(o.v)), objects[oi + 1u].w);
     objects[oi + 2u] = o.custom;
+    // (A scene whose material functions ask for an object's matrix keeps its rows last in the object: the node's, as
+    // it is this frame.)
+    if (OBJECT_STRIDE >= 7u) {
+        let rows = transpose(s.m);
+        objects[oi + 4u] = rows[0];
+        objects[oi + 5u] = rows[1];
+        objects[oi + 6u] = rows[2];
+    }
 }

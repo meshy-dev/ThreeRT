@@ -84,8 +84,8 @@ pub fn in_space(mut row: ObjectRow, space: impl Into<Mat4>) -> ObjectRow {
     row
 }
 
-/// An instanced object's copy's entry: its node's space (`in_space`), and which of the copies it is, from 0, after
-/// its colour (three.js `instanceIndex`; the kernel's `object_copy_index`. Any other object's is 0).
+/// An instanced object's copy's entry, or a particle's: its node's space (`in_space`), and which of the copies it is,
+/// from 0, after its colour (three.js `instanceIndex`; the kernel's `object_copy_index`. Any other object's is 0).
 pub fn copy_in_space(row: ObjectRow, space: impl Into<Mat4>, copy: usize) -> ObjectRow {
     let mut row = in_space(row, space);
     row[3][3] = copy as f32;
@@ -2317,8 +2317,11 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                 for (k, v) in params.iter().take(32).enumerate() {
                     pf[k] = *v;
                 }
-                for _ in 0..*count {
-                    objects.extend_from_slice(&object_row(m, n.power, Vec3::ZERO, n.custom, [1.0; 3])[..stride]);
+                // (Each as a copy of the node: which of its particles it is, and the node's space, for the material
+                // functions that ask, `object_copy_index` and `object_matrix`. The pass keeps the matrix as the node
+                // moves.)
+                for k in 0..*count {
+                    objects.extend_from_slice(&copy_in_space(object_row(m, n.power, Vec3::ZERO, n.custom, [1.0; 3]), m, k as usize)[..stride]);
                 }
                 let mesh = particle_mesh(*count, pivot.into(), mat, object, !translucent && *emitter_area > 0.0, n, &materials, &mut Pool { tris: &mut pool_tris, attrs: &mut pool_attrs, meshes: &mut meshes, sections: &mut sections, instances: &mut instances, rows: &mut rows });
                 // (A translucent system is the translucency pass's: its instance is in that pass's acceleration

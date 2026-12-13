@@ -782,6 +782,16 @@ impl Gpu {
         }
     }
 
+    /// A particle node was given other parameters for its function (`p`, 8 vec4): its systems' row of the table, read
+    /// by the next run.
+    pub fn set_particle_params(&self, up: &Uploaded, node: u32, params: &[f32; 32]) {
+        let Some(p) = &up.particles else { return };
+        for (k, _) in p.nodes.iter().enumerate().filter(|(_, n)| **n == node) {
+            let at = (k * std::mem::size_of::<ParticleSystemGpu>() + std::mem::offset_of!(ParticleSystemGpu, p)) as u64;
+            self.queue.write_buffer(&p.table, at, bytemuck::cast_slice(params));
+        }
+    }
+
     /// A particle node's data changed (`World::set_particle_data`; `rows`: all of it, a particle after another): its
     /// system's rows of the pass's buffer, read by its next run. A node the build has no system of has nothing to
     /// write. False where the build has it with another number of rows (a rebuild's).

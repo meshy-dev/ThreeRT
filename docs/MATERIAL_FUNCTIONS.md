@@ -109,7 +109,8 @@ in their node's space (a copy's own place is `i.op`). A scene keeps the matrices
 one of these (7 vec4s an object in place of 3: `scene::object_stride`), so other scenes pay nothing.
 
 Which of an instanced object's copies the hit is on: `object_copy_index(i)`, from 0 (three.js `instanceIndex`; 0 for
-any other object). It is kept with the matrices above, in the scenes whose functions ask for either.
+any other object). It is kept with the matrices above, in the scenes whose functions ask for either. A particle is a
+copy of its node in the same way: its index among the node's particles (`PIn.index`), in the node's space.
 
 The geometry's vertex colours at the hit: `vertex_color(i)`, linear; white where the mesh carries none. A mesh carries
 them where its material has `vertexColors` (three.js: its colour is multiplied by them) or `vertexColorData` (carried
@@ -185,7 +186,8 @@ re-rendered. A particle system is
 a mesh of its own, a quad a particle, and one instance of it; each particle has an object of its own. A compute pass
 (`renderer/shaders/particles.wgsl`) writes the mesh's vertices (positions, shading normal and tangent from `u` / `v`)
 and last frame's positions (motion vectors), then the system's BLAS and the TLAS are built again. Moving the node
-changes `i.matrix` and `i.pivot` in place. Offline renders
+changes `i.matrix` and `i.pivot` in place, and so does setting the node again with other parameters for its function
+and nothing else (another count, function or material rebuilds the scene). Offline renders
 place the particles once, at the scene time. Particles need hardware ray tracing (with software traversal they stay
 collapsed at the pivot) and cast no shadow by default.
 

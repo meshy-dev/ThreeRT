@@ -794,6 +794,19 @@ impl LiveCore {
                 }
             }
         }
+        // Particle nodes given other parameters for their function: their rows of the pass's table, in place. (A node
+        // the build left out has none to write.)
+        if !changes.structural {
+            for id in std::mem::take(&mut changes.particle_params) {
+                if let Some(crate::world::Kind::Particles { params, .. }) = world.objects.get(&id).map(|o| &o.kind) {
+                    let mut pf = [0.0f32; 32];
+                    for (k, v) in params.iter().take(32).enumerate() {
+                        pf[k] = *v;
+                    }
+                    self.g.set_particle_params(&self.sc.up, id, &pf);
+                }
+            }
+        }
         // Particle nodes given other data for their particles, its rows the same: the pass's rows of it, in place. (A
         // node the build left out has none to write; one it has in another size is the rebuild's.)
         if !changes.structural {
