@@ -54,7 +54,8 @@ renderer.setAnimationLoop(() => {
   - `THREE.InstancedMesh` (`instanceMatrix` + optional `instanceColor`).
   - `THREE.SkinnedMesh` + `THREE.Skeleton` + `THREE.AnimationMixer` (real-time linear-blend skinning streamed to in-place dynamic BLAS rebuilds).
   - Morph targets (`morphAttributes.position`, `morphAttributes.normal`, `morphTargetInfluences`).
-  - `THREE.Points` (`PointsMaterial`) and `THREE.Line` / `LineSegments` / `LineLoop` (`LineBasicMaterial`), automatically tessellated into ray-traceable 3D micro-primitives.
+  - `THREE.Points` (`PointsMaterial`: `size`, `sizeAttenuation`, `color`, `map`, `vertexColors`, `opacity` / `transparent`, `alphaTest`; the geometry's index and `drawRange`), a quad each point of three.js's size, and a `PointsNodeMaterial`'s nodes on a `Points`, a sprite, a mesh or an instanced mesh. See [Points](#points).
+  - `THREE.Line` / `LineSegments` / `LineLoop` (`LineBasicMaterial`), automatically tessellated into ray-traceable 3D ribbons.
   - `THREE.Sprite` (`SpriteMaterial`: `color`, `map`, `opacity` / `transparent`, `alphaTest`, `rotation`, `sizeAttenuation`; the sprite's `center`, its world position and scale), and a `SpriteNodeMaterial`'s quads on a sprite, a mesh or an instanced mesh, placed by its `positionNode`, `scaleNode` and `rotationNode` and drawn `count` times. See [Sprites](#sprites).
 - **Materials & textures**:
   - `MeshStandardMaterial` & `MeshPhysicalMaterial` (`color`, `roughness`, `metalness`, `ior`, `transmission`, `opacity`/`transparent`, `alphaTest`, `clearcoat`, `clearcoatRoughness`, `sheen`, `sheenColor`, `sheenRoughness`, `emissive`, `emissiveIntensity`, `side`, `flatShading`, and `map` / `normalMap` / `roughnessMap` / `metalnessMap` / `aoMap` / `emissiveMap` + UV `offset`/`repeat`/`rotation`).
@@ -98,7 +99,32 @@ fountain.count = 300;
 - **The quad.** A sprite's is one unit, held at its `center`. A mesh's is its geometry's extent in x and y, about the geometry's origin; an instanced mesh's instance matrices are not read, as three.js's sprite does not read them. A sprite casts no shadow, as in three.js; a mesh of quads does where its `castShadow` is set.
 - **What a change costs.** A uniform, a changed `userData`, the object's own movement and an attribute (`needsUpdate`) are sent in place. A new object of quads, and a change of its `count`, build the scene again once.
 - **One object or many.** A sprite whose material's nodes place nothing and read nothing of the object is a row of its material's system, as above. Every other object is a system of its own: many quads are one object with a `count` and attributes, not many sprites.
-- **Not compiled.** In a placement slot, a value of each corner (`positionLocal`, `uv()`: the function places a quad whole) and a texture: the quads are placed without that slot, and the renderer says so. A geometry that is not a quad is drawn as the quad of its extent. Storage buffers written by a compute pass are not read. A `PointsNodeMaterial` (a size in pixels, `sizeNode`) is not drawn this way.
+- **Not compiled.** In a placement slot, a value of each corner (`positionLocal`, `uv()`: the function places a quad whole) and a texture: the quads are placed without that slot, and the renderer says so. A geometry that is not a quad is drawn as the quad of its extent. Storage buffers written by a compute pass are not read. A `PointsNodeMaterial`'s quads have a size in pixels: see [Points](#points).
+
+## Points
+
+A point is a square in the plane of the view, of the size three.js gives it:
+
+- `size` is in the renderer's logical pixels (`renderer.getSize()`, whatever the pixel ratio and whatever resolution is traced).
+- With `sizeAttenuation` (the default) under a perspective camera it is `size` times half the renderer's height over the point's depth, as three.js's `WebGLRenderer` has it: a point then spans `size` times the tangent of half the camera's `fov` in the world, at any distance. An orthographic camera attenuates nothing.
+- The object's matrix says where its points are, not how large they are.
+
+A `THREE.Points` is one particle system of the engine, a particle each vertex (each entry of the geometry's index where it has one), which places the squares on the GPU every frame. A `PointsMaterial` shows its `color` and `map` lit by nothing, times each point's own colour with `vertexColors` (and its alpha where the geometry's colours have four numbers); a `transparent` one is blended over what is behind it, any other is a surface of the scene, cut out by `alphaTest`, that casts a shadow where the object's `castShadow` is set.
+
+- **What a change costs.** Points that move or change colour (`needsUpdate` on `position` or `color`) send the system's rows, in place. The geometry's `drawRange`, the material's `size` and `sizeAttenuation`, the renderer's size and the camera's projection are the particle function's parameters, in place too. A new `Points`, and one whose geometry gets another number of vertices, build the scene again once.
+- **What a frame costs.** The squares are placed, and their acceleration structure built, every frame, because they follow the camera. On an Apple M4 at 1280 x 720: 100 000 points take 1.3 ms to place and 8.7 ms to build, a million 14 ms and 88 ms. A cloud of a million points is not a real-time one here.
+- Rays other than the camera's see the squares as they face the camera.
+
+Not drawn of a `Points`: `alphaMap`, `depthTest: false` and `depthWrite` (as of a [sprite](#sprites)), morph targets, and a second material (the first is used). Blended points are blended in linear light, as three.js's `WebGPURenderer` blends; its `WebGLRenderer` blends the display's values, so points of a low opacity look darker there.
+
+### A points node material
+
+A `PointsNodeMaterial` is compiled as a [sprite node material](#quads-placed-by-nodes) is (with `@threert/three/tsl`), with a point's size in place of a sprite's scale: `sizeNode` (the material's `size` without one) times `scaleNode`, in pixels, attenuated as above. `rotationNode` turns the square's corners before they are sized, as three.js has it: a point made wide by its `scaleNode` stays wide however it is turned. The material's `rotation`, the object's scale and a sprite's `center` are not a point's.
+
+- **On a `THREE.Points`**, a quad is a vertex: it is where its `position` is unless a `positionNode` says (which reads `positionLocal`), every attribute of the geometry is a value of each point (`attribute("scale", "float")`, `vertexColor()`), and the points drawn are the geometry's `drawRange`. At the surface `positionLocal` and `positionWorld` are the point's own place, the same all over its square; a colour node is multiplied by the vertex's colour on a material with `vertexColors`. A material none of whose nodes is compiled is read as a `PointsMaterial`.
+- **On a sprite, a mesh or an instanced mesh** it is three.js's way to points of a size with its WebGPU backend: the object is drawn `count` times, a quad each time, placed by `positionNode` (see [Quads placed by nodes](#quads-placed-by-nodes)). A mesh's quad is its geometry's extent, in units of the point's size.
+
+three.js's `WebGPURenderer` draws a `THREE.Points` one pixel wide whatever its material says, since WebGPU has no points of a size. Here a `Points` has its `size` and `sizeNode` with either kind of material, as three.js's `WebGLRenderer` gives a `PointsMaterial` its `size`.
 
 ## Path-Tracing Addons
 
@@ -147,7 +173,7 @@ What is compiled is what says what the surface is; the lighting is the path trac
 | | |
 |---|---|
 | Slots compiled | `colorNode` (and its alpha), `opacityNode`, `roughnessNode`, `metalnessNode`, `emissiveNode`, `normalNode` |
-| `positionNode` | the mesh's vertices moved in the mesh's own space, by a vertex function of the engine's skinning pass: the moved shape is what rays hit, so it casts and takes shadows and is seen in reflections. From `positionLocal`, `normalLocal`, `uv()`, `time`, uniforms and the nodes above without textures. On a plain mesh only: an instanced, skinned or morphed mesh, points and lines are drawn where their geometry is (the renderer says so once). The normals stay the geometry's, as in three.js |
+| `positionNode` | the mesh's vertices moved in the mesh's own space, by a vertex function of the engine's skinning pass: the moved shape is what rays hit, so it casts and takes shadows and is seen in reflections. From `positionLocal`, `normalLocal`, `uv()`, `time`, uniforms and the nodes above without textures. On a plain mesh only: an instanced, skinned or morphed mesh and lines are drawn where their geometry is (the renderer says so once); of a sprite or points node material it is where each quad is ([Sprites](#quads-placed-by-nodes), [Points](#a-points-node-material)). The normals stay the geometry's, as in three.js |
 | Materials that show a colour | an unlit type (`MeshBasicNodeMaterial`, and the points and line types) shows its `colorNode`; any material with a `fragmentNode` or an `outputNode` shows that. They are the engine's unlit material: seen by the camera and in mirrors, lit by nothing, lighting nothing. An `outputNode` made from the lit colour (`output`) cannot be compiled |
 | Inputs at a hit | `positionWorld`, `normalWorld` / `normalView`, `positionViewDirection`, tangents, `uv()`, `time`, `cameraPosition`; the object's own space: `positionLocal`, `normalLocal`, `modelWorldMatrix`, `modelWorldMatrixInverse`, `modelNormalMatrix`, `modelPosition`, `modelScale` (an instanced mesh's copies are in the mesh's space, as in three.js); `instanceIndex`; the geometry's vertex colours (`vertexColor()`, `attribute("color")`; a colour node is multiplied by them on a material with `vertexColors`, as in three.js); on an instanced mesh, the attributes that are a value of each instance (`InstancedBufferAttribute`, read by name: `attribute("paint", "vec3")`), up to four floats an instance |
 | Nodes | math, `Fn` with `Loop` and `If`, `wgslFn`, MaterialX noise (`mx_*`), `texture()` with its repeat and offset, `normalMap()`, `matcapUV`, uniforms of float / integer / vector / colour / matrix type, and what three.js keeps of the material itself (`materialColor`, `materialRotation`, ...) |

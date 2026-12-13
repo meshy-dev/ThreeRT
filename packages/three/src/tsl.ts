@@ -38,6 +38,7 @@
 import * as THREE from "three/webgpu";
 import * as TSL from "three/tsl";
 import { ThreeRTRenderer as PathRenderer } from "./renderer.ts";
+import { pointLens, pointSize, pointsDrawn } from "./points.ts";
 import { spriteQuad } from "./sprites.ts";
 import type { CompiledNodeMaterial, CompiledParticleFunction, NodeMaterialContext, NodeMaterialFrame, ThreeRTRendererParameters } from "./types.ts";
 
@@ -86,12 +87,21 @@ const ATTRIBUTES: Record<string, [code: string, type: string]> = {
 };
 /** three.js's texture coordinate -> the engine's, for a lookup (a helper of the function that samples a texture). */
 const TO_ENGINE_UV = "fn engine_uv ( uv : vec2<f32> ) -> vec2<f32> { return vec2<f32>( uv.x, 1.0 - uv.y ); }\n";
+/**
+ * Where a point of a `THREE.Points` is in its object's space: the particle's centre (the pivot the engine gives a
+ * hit on a particle) taken back by the object's matrix. A helper of the function that reads it, as the kernel's
+ * `object_local_position` is of the hit's own place: Metal's compiler fails on the translucency pass's kernel where a
+ * material function calls `object_local_point` itself at more than one place.
+ */
+const POINT_PLACE = "fn point_place ( i : MatIn ) -> vec3<f32> { return object_local_point( i, i.op ); }\n";
 
 /** three.js's standard surface inputs -> what the path tracer knows at a hit. */
 function hitInputs(builder: any): [Node, () => Node][] {
   const e = (code: string, type: string) => () => T.expression(code, type);
   const list: [string, () => Node][] = [
-    ["positionWorld", e("hit.wp", "vec3")],
+    // (A point of a `THREE.Points` is one vertex: what three.js has of it is the same all over its quad, and its
+    // place the particle's centre, which the engine gives a hit on a particle as the object's pivot.)
+    ["positionWorld", e(builder.vertices === true ? "hit.op" : "hit.wp", "vec3")],
     ["normalWorld", e("hit.n", "vec3")],
     ["normalWorldGeometry", e("hit.ng", "vec3")],
     // There is no one view space for a ray that has bounced. Directions are given in the world's axes, which keeps
@@ -118,7 +128,8 @@ function hitInputs(builder: any): [Node, () => Node][] {
     // What three.js keeps for each object: the object's matrix is the engine's own (`object_matrix`), its position
     // the object's pivot, its scale the lengths of the matrix's columns.
     ["modelWorldMatrix", e("object_matrix(hit)", "mat4")],
-    ["modelPosition", e("hit.op", "vec3")],
+    // (At a hit on a particle the pivot is the particle's own centre: its object's place is the matrix's.)
+    ["modelPosition", e(builder.carries === true ? "object_matrix(hit)[3].xyz" : "hit.op", "vec3")],
     ["modelScale", e("vec3<f32>(length(object_matrix(hit)[0].xyz), length(object_matrix(hit)[1].xyz), length(object_matrix(hit)[2].xyz))", "vec3")],
     ["modelWorldMatrixInverse", e("object_matrix_inverse(hit)", "mat4")],
     // (three.js's takes a normal to view space, which here has the world's axes.)
@@ -167,6 +178,8 @@ const PART_PARAMS = "threert_p";
 function particleInputs(builder: any): [Node, () => Node][] {
   const e = (code: string, type: string) => () => T.expression(code, type);
   const corner = (name: string, type: string, zero: string): [string, () => Node] => [name, () => { builder.missing(`${name} (a value of each corner: a particle function places the quad whole)`); return T.expression(zero, type); }];
+  // (The quads of a `THREE.Points` are its vertices: where one is in the object's space is a row of its data.)
+  const vertex = (name: string): [string, () => Node] => (builder.vertices === true ? [name, () => T.expression(builder.row("position", "vec3"), "vec3")] : corner(name, "vec3", "vec3<f32>(0.0)"));
   const list: [string, () => Node][] = [
     ["time", e(`${PART}.time`, "float")],
     ["instanceIndex", e(`${PART}.index`, "uint")],
@@ -177,7 +190,8 @@ function particleInputs(builder: any): [Node, () => Node][] {
     ["cameraPosition", e(`${PART}.cam`, "vec3")],
     // (The camera's matrix is one of three.js's uniforms: a parameter.)
     ["modelViewMatrix", () => T.cameraViewMatrix.mul(T.expression(`${PART}.matrix`, "mat4"))],
-    ...["positionLocal", "positionGeometry", "positionWorld", "positionView", "positionViewDirection", "positionWorldDirection", "normalLocal", "normalGeometry", "normalWorld", "normalWorldGeometry", "normalView", "normalViewGeometry", "tangentWorld", "bitangentWorld", "tangentView", "bitangentView"].map((name) => corner(name, "vec3", "vec3<f32>(0.0)")),
+    ...["positionLocal", "positionGeometry"].map(vertex),
+    ...["positionWorld", "positionView", "positionViewDirection", "positionWorldDirection", "normalLocal", "normalGeometry", "normalWorld", "normalWorldGeometry", "normalView", "normalViewGeometry", "tangentWorld", "bitangentWorld", "tangentView", "bitangentView"].map((name) => corner(name, "vec3", "vec3<f32>(0.0)")),
     ...["modelWorldMatrixInverse"].map((name): [string, () => Node] => [name, () => { builder.missing(`${name} (a particle function is given the object's matrix, not its inverse)`); return T.expression("mat4x4<f32>()", "mat4"); }]),
     ...["modelDirection", "modelViewPosition"].map((name): [string, () => Node] => [name, () => { builder.missing(`${name} (a value a particle function is not given)`); return T.expression("vec3<f32>(0.0)", "vec3"); }]),
   ];
@@ -293,7 +307,12 @@ class HitBuilder extends Builder {
    * carried to the hit by that function, in the particle's four custom floats.
    */
   carries = false;
-  hit: { params: Param[]; slots: number[]; textures: THREE.Texture[]; missing: string[]; approximations: string[]; samples: boolean; colors: boolean; carried: Carried[]; rows: Row[]; rowsUsed: number[]; updates: Set<Node> } = { params: [], slots: [], textures: [], missing: [], approximations: [], samples: false, colors: false, carried: [], rows: [], rowsUsed: [], updates: new Set() };
+  /**
+   * The functions of a `THREE.Points`, a quad each vertex: a particle function's `positionLocal` is the vertex's
+   * row of the data, and a material function's the particle's centre.
+   */
+  vertices = false;
+  hit: { params: Param[]; slots: number[]; textures: THREE.Texture[]; missing: string[]; approximations: string[]; samples: boolean; places: boolean; colors: boolean; carried: Carried[]; rows: Row[]; rowsUsed: number[]; updates: Set<Node> } = { params: [], slots: [], textures: [], missing: [], approximations: [], samples: false, places: false, colors: false, carried: [], rows: [], rowsUsed: [], updates: new Set() };
 
   /** The nodes three.js updates as a frame, a render or an object begins, as the slots built have them. */
   addNode(node: Node): void {
@@ -548,8 +567,14 @@ function compileVertex(material: THREE.Material, node: Node, needs: string[]): C
   return { name, code: body, helpers, params: paramsOf(builder) };
 }
 
-/** The slots of a sprite node material that say where its quads are: a particle function's. */
-const PLACEMENT = ["positionNode", "scaleNode", "rotationNode"];
+/** The slots of a sprite node material that say where its quads are: a particle function's (`sizeNode`: a points material's). */
+const PLACEMENT = ["positionNode", "scaleNode", "rotationNode", "sizeNode"];
+/** Half of what the renderer draws to, across and up, in three.js's logical units: a point's size is in them. */
+const HALF_SCREEN = T.uniform(new THREE.Vector2(1, 1)).onRenderUpdate(({ renderer }: { renderer: { getSize(v: THREE.Vector2): THREE.Vector2 } }, self: { value: THREE.Vector2 }) => { renderer.getSize(self.value).multiplyScalar(0.5); });
+/** The camera's projection across and up, and whether it is a perspective (points.ts `pointLens`). */
+const LENS = T.uniform(new THREE.Vector3(1, 1, 1)).onRenderUpdate(({ camera }: { camera: THREE.Camera }, self: { value: THREE.Vector3 }) => { pointLens(camera, self.value); });
+/** The points drawn of a `THREE.Points`' geometry, from one up to another (its `drawRange`): the object's. */
+const DRAWN = T.uniform(new THREE.Vector2(0, 0)).onObjectUpdate(({ object }: { object: THREE.Points }, self: { value: THREE.Vector2 }) => { const d = pointsDrawn(object.geometry); self.value.set(d.first, d.end); });
 
 /**
  * A sprite node material's vertex stage as a particle function (particles.wgsl `pf_<name>`): where three.js puts the
@@ -557,6 +582,14 @@ const PLACEMENT = ["positionNode", "scaleNode", "rotationNode"];
  * scale) and rotationNode (the material's `rotation` without one), in the plane of the view. `carried`: what the
  * material's surface reads of an instance or of the object, which the function writes into the particle's custom
  * floats. A slot that needs what the function is not given is dropped: the quad is placed without it.
+ *
+ * A points node material's (`on.points`) quad has a size in pixels instead: its sizeNode or the material's `size`,
+ * times the scaleNode, in the renderer's logical pixels; with `sizeAttenuation`, under a perspective camera, times
+ * half the renderer's height over the depth along the view, as three.js has it from its WebGL renderer (so a size
+ * of 1 spans the tangent of half the view's angle, at any distance). What a pixel spans in the world is the
+ * camera's projection's to say, not the engine's output's: the size is three.js's whatever resolution is traced.
+ * The quad is turned by a rotationNode only, before it is sized (three.js turns the corner, then scales it along
+ * the screen's axes), and the object's scale is not its.
  */
 function compileParticle(material: THREE.Material, on: NonNullable<NodeMaterialContext["particles"]>, instanced: Record<string, number> | undefined, carried: Carried[], used: string[], dropped: CompiledNodeMaterial["dropped"]): CompiledParticleFunction {
   const source = material as unknown as Record<string, Node>;
@@ -600,11 +633,25 @@ function compileParticle(material: THREE.Material, on: NonNullable<NodeMaterialC
     else dropped.push({ slot: name, needs, alternative: true });
   };
   const has = (name: string) => source[name] !== null && source[name] !== undefined;
-  if (has("positionNode")) slot("positionNode", T.vec3(source.positionNode), "vec3", (v) => `q_position = ${v};`);
+  const vertices = on.vertices === true;
+  builder.vertices = vertices;
+  const placed = has("positionNode") && (slot("positionNode", T.vec3(source.positionNode), "vec3", (v) => `q_position = ${v};`), used.includes("positionNode"));
+  // (A point of a `THREE.Points` is where its vertex is, unless a positionNode says.)
+  if (!placed && vertices) value(T.expression(builder.row("position", "vec3"), "vec3"), "vec3", (v) => `q_position = ${v};`);
   if (has("scaleNode")) slot("scaleNode", T.vec2(source.scaleNode), "vec2", (v) => `q_scale = ${v};`);
-  // (Without a rotationNode, or where it could not be built: the material's `rotation`, as three.js has it.)
+  const points = on.points === true;
+  const attenuated = (material as unknown as { sizeAttenuation?: boolean }).sizeAttenuation !== false;
+  // (Without a rotationNode, or where it could not be built: the material's `rotation`, as three.js has it. A points
+  // material's quad is turned by a node only.)
   const turned = has("rotationNode") && (slot("rotationNode", T.float(source.rotationNode), "float", (v) => `q_turn = ${v};`), used.includes("rotationNode"));
-  if (!turned) value(T.float(T.materialRotation), "float", (v) => `q_turn = ${v};`);
+  if (!turned && !points) value(T.float(T.materialRotation), "float", (v) => `q_turn = ${v};`);
+  if (points) {
+    const sized = has("sizeNode") && (slot("sizeNode", T.vec2(source.sizeNode), "vec2", (v) => `q_pixels = ${v};`), used.includes("sizeNode"));
+    if (!sized) value(T.vec2(T.materialPointSize), "vec2", (v) => `q_pixels = ${v};`);
+    value(HALF_SCREEN, "vec2", (v) => `q_screen = ${v};`);
+    value(LENS, "vec3", (v) => `q_lens = ${v};`);
+  }
+  if (vertices) value(DRAWN, "vec2", (v) => `q_drawn = ${v};`);
   // The point the quad is held at (a sprite's `center`), and the quad's extent where it is a geometry's.
   if (on.center) value(T.reference("center", "vec2"), "vec2", (v) => `q_center = ${v};`);
   if (on.rect) {
@@ -625,11 +672,14 @@ function compileParticle(material: THREE.Material, on: NonNullable<NodeMaterialC
     // (The surface built it; a particle function is given less of some things, and says so: the surface reads zero.)
     if (!ok) dropped.push({ slot: "what the surface reads of each instance or object", needs, alternative: true });
   }
-  const attenuated = (material as unknown as { sizeAttenuation?: boolean }).sizeAttenuation !== false;
   let helpers: string = builder.getCodes("fragment");
-  let body = `    let ${PART} = i;\n    let ${PART_PARAMS} = p;\n    var q_position = vec3<f32>(0.0);\n    var q_scale = vec2<f32>(1.0);\n    var q_turn = 0.0;\n    var q_center = vec2<f32>(0.5);\n    var q_rect = vec4<f32>(-0.5, -0.5, 0.5, 0.5);\n    var q_custom = vec4<f32>(0.0);\n${blocks.join("")}`
+  // A sprite's unit is the object's scale; a point's is pixels (points.ts `pointSize`).
+  const sized = points
+    ? pointSize({ pixels: "q_pixels * q_scale", screen: "q_screen", lens: "q_lens", attenuated: attenuated ? "true" : "false" })
+    : { size: "vec2<f32>(length(i.matrix[0].xyz), length(i.matrix[1].xyz)) * q_scale", onScreen: attenuated ? "false" : "true" };
+  let body = `    let ${PART} = i;\n    let ${PART_PARAMS} = p;\n    var q_position = vec3<f32>(0.0);\n    var q_scale = vec2<f32>(1.0);\n    var q_turn = 0.0;\n    var q_center = vec2<f32>(0.5);\n    var q_rect = vec4<f32>(-0.5, -0.5, 0.5, 0.5);\n    var q_custom = vec4<f32>(0.0);\n${points ? "    var q_pixels = vec2<f32>(1.0);\n    var q_screen = vec2<f32>(1.0);\n    var q_lens = vec3<f32>(1.0);\n" : ""}${vertices ? "    var q_drawn = vec2<f32>(0.0);\n" : ""}${blocks.join("")}`
     + `    let q_at = (i.matrix * vec4<f32>(q_position, 1.0)).xyz;\n`
-    + spriteQuad({ at: "q_at", turn: "q_turn", size: "vec2<f32>(length(i.matrix[0].xyz), length(i.matrix[1].xyz)) * q_scale", onScreen: attenuated ? "false" : "true", offset: "0.5 * (q_rect.xy + q_rect.zw) - (q_center - vec2<f32>(0.5))", extent: "q_rect.zw - q_rect.xy" })
+    + spriteQuad({ at: "q_at", turn: "q_turn", size: sized.size, onScreen: sized.onScreen, offset: "0.5 * (q_rect.xy + q_rect.zw) - (q_center - vec2<f32>(0.5))", extent: "q_rect.zw - q_rect.xy", sizedAfter: points, ...(vertices ? { visible: "f32(i.index) >= q_drawn.x && f32(i.index) < q_drawn.y" } : {}) })
     + `    o.custom = q_custom;\n`;
   const name = `tslp_${fnv1a(body + helpers)}`;
   const own = [...helpers.matchAll(/\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)].map((x) => x[1]!);
@@ -660,20 +710,23 @@ function compileParticle(material: THREE.Material, on: NonNullable<NodeMaterialC
     helpers,
     params: paramsOf(builder),
     rows: count,
-    data(object, particles) {
+    data(object, particles, element) {
       const out = new Float32Array(particles * count * 4);
       for (const r of rows) {
         const a = attributeOf(r, object);
         if (a === null) continue;
-        const n = Math.min(particles, a.count);
-        for (let k = 0; k < n; k++) for (let c = 0; c < r.size; c++) out[(k * count + r.row) * 4 + r.at + c] = a.get(k, c);
+        for (let k = 0; k < particles; k++) {
+          const e = element ? element(k) : k;
+          if (!(e >= 0 && e < a.count)) continue;
+          for (let c = 0; c < r.size; c++) out[(k * count + r.row) * 4 + r.at + c] = a.get(e, c);
+        }
       }
       return out;
     },
     dataVersion(object) {
       return rows.map((r) => attributeOf(r, object)?.version ?? -1).join(",");
     },
-    own: PLACEMENT.some(has) || carried.length > 0,
+    own: points || PLACEMENT.some(has) || carried.length > 0,
   };
 }
 
@@ -699,12 +752,15 @@ export function compileNodeMaterial(material: THREE.Material, on: NodeMaterialCo
   builder.scene = new THREE.Scene();
   builder.setShaderStage("fragment");
   builder.carries = on.particles !== undefined;
+  builder.vertices = on.particles?.vertices === true;
   // An attribute that is a value of each instance: among the instance's four custom floats (the engine's
   // per-instance data, `MatIn.custom`), each after the one before it. On quads a particle function places, that
   // function carries it there with whatever else the surface reads of the instance.
   const instanced: CompiledNodeMaterial["instanced"] = [];
   const named = new Map<string, Node>();
   const getAttribute = (name: string): Node => {
+    // (Where a point of a `THREE.Points` is in its object's space: the particle's centre taken back, not carried.)
+    if (builder.vertices && name === "position") { builder.hit.places = true; return T.expression("point_place(hit)", "vec3"); }
     const size = on.instanced?.[name];
     if (size !== undefined && on.particles !== undefined && size >= 1 && size <= 4) {
       const type = ["float", "vec2", "vec3", "vec4"][size - 1]!;
@@ -787,6 +843,25 @@ export function compileNodeMaterial(material: THREE.Material, on: NodeMaterialCo
   for (const slot of NO_SLOT) {
     if (source[slot] !== null && source[slot] !== undefined) dropped.push({ slot, needs: ["a slot a material function does not have"] });
   }
+  // The points of a `THREE.Points` whose material shows its geometry's colours: three.js multiplies what the material
+  // shows by the vertex's colour, here a value of each point that its particle function carries to the hit (a
+  // mesh's vertex colours are the engine's to multiply by).
+  let tints = false;
+  const colours = on.particles?.vertices === true && tinted ? on.instanced?.color : undefined;
+  if (colours === 3 || colours === 4) {
+    const type = colours === 4 ? "vec4" : "vec3";
+    if (!named.has("color")) named.set("color", T.attribute("color", type));
+    const back = builder.keep();
+    builder.hit.missing = [];
+    const c = builder.carry(named.get("color"), type);
+    if (builder.hit.missing.length > 0) {
+      dropped.push({ slot: "vertexColors", needs: builder.hit.missing });
+      back();
+    } else {
+      lines.push(`    // vertexColors\n    o.emissive = o.emissive * (${c}).rgb;\n    o.base = o.base * (${c}).rgb;${colours === 4 ? `\n    o.opacity = o.opacity * (${c}).a;` : ""}`);
+      tints = true;
+    }
+  }
   // positionNode: the mesh's vertices moved in its own space, by a vertex function of the engine's skinning pass.
   // (Of quads that face the view it is where each quad is: the particle function's, below.)
   let vertex: CompiledNodeMaterial["vertex"] = null;
@@ -795,7 +870,7 @@ export function compileNodeMaterial(material: THREE.Material, on: NodeMaterialCo
     vertex = compileVertex(material, source.positionNode, needs);
     if (vertex === null) dropped.push({ slot: "positionNode", needs, alternative: true });
   }
-  const surface = used.length > 0;
+  const surface = used.length > 0 || tints;
   if (vertex !== null) used.push("positionNode");
   // The placement of quads that face the view, with what the surface reads of each instance and of the object.
   const particle = on.particles === undefined ? null : compileParticle(material, on.particles, on.instanced, builder.hit.carried, used, dropped);
@@ -809,7 +884,7 @@ export function compileNodeMaterial(material: THREE.Material, on: NodeMaterialCo
   }
 
   // (`hit`, not `i`: three.js names a loop's counter `i`.)
-  let helpers: string = surface ? (builder.hit.samples ? TO_ENGINE_UV : "") + builder.getCodes("fragment") : "";
+  let helpers: string = surface ? (builder.hit.samples ? TO_ENGINE_UV : "") + (builder.hit.places ? POINT_PLACE : "") + builder.getCodes("fragment") : "";
   let body = lines.map(block).join("\n");
   const animated = /\bhit\.time\b/.test(body + helpers);
   // The helpers of every material share one module in the kernel: their names are made this function's own.

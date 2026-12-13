@@ -24,6 +24,8 @@
 //   5. `THREE.Sprite`: the sprites of a material as one particle system of the engine.
 //   6. Sprite node materials: quads placed by the material's positionNode, scaleNode and rotationNode, compiled into
 //      a particle function; a sprite, a mesh and an instanced mesh drawn as many times as three.js draws them.
+//   7. Points: a `THREE.Points` as a quad each point of three.js's size (`PointsMaterial`, and a points node
+//      material's nodes), and a points node material on a sprite and a mesh.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -194,7 +196,7 @@ const sStats = inspectPng(sampleShot, 960, 540);
   }
 }
 console.log(
-  `[check:path] 1/6 studio showcase OK: ${sampleShot} (960x540, lum=[${sStats.minLum},${sStats.maxLum}], mean=${sStats.meanLum.toFixed(1)})`
+  `[check:path] 1/7 studio showcase OK: ${sampleShot} (960x540, lum=[${sStats.minLum},${sStats.maxLum}], mean=${sStats.meanLum.toFixed(1)})`
 );
 
 // 2. Rigged SkinnedMesh + AnimationMixer + ThreeRTSkyAtmosphere + shear Matrix4 + Points + Line + attachMaterialFunction + pick()
@@ -327,7 +329,7 @@ if (changedPixels < 250) {
   );
 }
 console.log(
-  `[check:path] 2/6 SkinnedMesh + SkyAtmosphere + WGSL material fn + pick() OK: ${changedPixels} deformed character pixels between t=0.0s and t=0.35s`
+  `[check:path] 2/7 SkinnedMesh + SkyAtmosphere + WGSL material fn + pick() OK: ${changedPixels} deformed character pixels between t=0.0s and t=0.35s`
 );
 
 // 3. Official THREE.HDRLoader + equirectangular .hdr environment IBL
@@ -392,7 +394,7 @@ main().catch((err) => { console.error(err); throw err; });
 runShot(bin, rt, hdrJs, hdrShot, ["--size", "640x360@1", "--spp", "4", "--frames", "8"], outDir);
 const hStats = inspectPng(hdrShot, 640, 360);
 console.log(
-  `[check:path] 3/6 THREE.HDRLoader (.hdr RGBE) environment IBL OK: ${hdrShot} (640x360, lum=[${hStats.minLum},${hStats.maxLum}], mean=${hStats.meanLum.toFixed(1)})`
+  `[check:path] 3/7 THREE.HDRLoader (.hdr RGBE) environment IBL OK: ${hdrShot} (640x360, lum=[${hStats.minLum},${hStats.maxLum}], mean=${hStats.meanLum.toFixed(1)})`
 );
 
 // 4. three.js node materials (TSL) compiled into material functions
@@ -650,7 +652,7 @@ expectColour("vertex colours read by a node, the right vertices' (blue)", at(0, 
 expectColour("a colour node times the vertex colours of a material with vertexColors, the right (green)", at(1, 2, 0.27), [1]);
 expectColour("vertex colours read on a geometry that has none (white)", at(2, 2), [0, 1, 2]);
 tslShot = join(outDir, "tsl.png");
-console.log(`[check:path] 4/6 node materials (TSL) as material functions OK: ${tslShot} (constant, wgslFn, texture rows, live uniform, dropped slot, the direction of v, shown colours, the object's own space, positionNode, rayTraced; and in tsl-inputs.png the copy's index, per-instance attributes, vertex colours)`);
+console.log(`[check:path] 4/7 node materials (TSL) as material functions OK: ${tslShot} (constant, wgslFn, texture rows, live uniform, dropped slot, the direction of v, shown colours, the object's own space, positionNode, rayTraced; and in tsl-inputs.png the copy's index, per-instance attributes, vertex colours)`);
 
 // 5. THREE.Sprite: the sprites of a material as one particle system of the engine. Nothing lights the scene: what is
 // seen of a sprite is its material's colour. The panels' grid is the one above (five columns, rows of 0.8).
@@ -760,7 +762,7 @@ expectDark("a size on screen, past its size", at(3, 2, 0.42));
 // (0.3 x 0.1 under a parent of twice the size: 0.6 wide, 0.2 tall; the parent's turn is not the sprite's.)
 expectColour("a sprite under a parent twice the size, its side (red)", at(4, 2, 0.2), [0]);
 expectDark("a sprite under a parent twice the size, above it", at(4, 2, 0, 0.27));
-console.log(`[check:path] 5/6 THREE.Sprite as particle systems OK: ${tslShot} (a surface and a blended one, size, anchor, turn, coming, going, moving, hiding and turning while running, a map's directions, a size on screen, a parent's scale)`);
+console.log(`[check:path] 5/7 THREE.Sprite as particle systems OK: ${tslShot} (a surface and a blended one, size, anchor, turn, coming, going, moving, hiding and turning while running, a map's directions, a size on screen, a parent's scale)`);
 
 
 // 6. Sprite node materials: the quads placed by the material's nodes, compiled into a particle function. The same
@@ -913,4 +915,152 @@ expectDark("a quad cut out by its opacityNode, the half cut", at(2, 3, 0.17));
 expectColour("an attribute changed while running (blue -> green)", at(3, 3), [1]);
 expectColour("a count changed while running, the first quad (white)", at(4, 3, 0, -0.2), [0, 1, 2]);
 expectColour("a count changed while running, the second quad (white)", at(4, 3, 0, 0.2), [0, 1, 2]);
-console.log(`[check:path] 6/6 sprite node materials as particle functions OK: ${tslShot} (attributes and the index of each instance, scale and turn, userData of each object, a parent, a mesh's and an instanced mesh's quads, an instanced geometry, a size on screen, range(), blended and cut out, a uniform, userData, an attribute and a count changed while running)`);
+console.log(`[check:path] 6/7 sprite node materials as particle functions OK: ${tslShot} (attributes and the index of each instance, scale and turn, userData of each object, a parent, a mesh's and an instanced mesh's quads, an instanced geometry, a size on screen, range(), blended and cut out, a uniform, userData, an attribute and a count changed while running)`);
+
+
+// 7. Points: a `THREE.Points` drawn as a quad each point of three.js's size (a `PointsMaterial`, and a points node
+// material's nodes), and a points node material on a sprite and on a mesh. The same grid, nothing lights the scene.
+// (At 640 x 360 and 30 degrees a pixel is 0.00893 of the panels' units where they are: 60 pixels are 0.536, and an
+// attenuated size of 2 is twice the tangent of 15 degrees, 0.536 too.)
+const pointsJs = join(outDir, "verify-points.js");
+tslShot = join(outDir, "points.png");
+await bundleScript(
+  `
+import * as THREE from "three/webgpu";
+import { vec2, vec3, vec4, float, step, uniform, instanceIndex, attribute, positionLocal } from "three/tsl";
+import { ThreeRTRenderer } from "@threert/three/tsl";
+
+const renderer = new ThreeRTRenderer({ antialias: true });
+renderer.setPixelRatio(1);
+renderer.setSize(window.innerWidth, window.innerHeight);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+const camera = new THREE.PerspectiveCamera(30, window.innerWidth / window.innerHeight, 0.1, 100);
+camera.position.set(0, 0, 6);
+camera.lookAt(0, 0, 0);
+const rowY = [1.2, 0.4, -0.4, -1.2];
+const x = (column) => (column - 2) * 1.1;
+const at = (object, column, row) => { object.position.set(x(column), rowY[row], 0); scene.add(object); return object; };
+const cloud = (places, colours, more = {}) => {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.Float32BufferAttribute(places, 3));
+  if (colours) g.setAttribute("color", new THREE.Float32BufferAttribute(colours, 3));
+  for (const [name, [values, size]] of Object.entries(more)) g.setAttribute(name, new THREE.Float32BufferAttribute(values, size));
+  return g;
+};
+const nodes = (set, options = {}) => { const m = new THREE.PointsNodeMaterial(options); set(m); return m; };
+const index = float(instanceIndex);
+
+// Row 0, columns 0 to 2: one cloud of three points, each its own colour, under an object three times the size
+// (where the points are is the object's, a point's size is not).
+{
+  const c = new THREE.Points(cloud([x(0) / 3, 0, 0, x(1) / 3, 0, 0, x(2) / 3, 0, 0], [1, 0, 0, 0, 1, 0, 0, 0, 1]), new THREE.PointsMaterial({ size: 2, vertexColors: true }));
+  c.position.y = rowY[0];
+  c.scale.setScalar(3);
+  scene.add(c);
+}
+// Column 3: a size in pixels (sizeAttenuation: false), far behind the panels.
+{
+  const c = new THREE.Points(cloud([x(3) * 16 / 6, rowY[0] * 16 / 6, 0]), new THREE.PointsMaterial({ size: 60, sizeAttenuation: false, color: 0x00ffff }));
+  c.position.z = -10;
+  scene.add(c);
+}
+// Column 4: a picture. Its first row is the bottom one (red, blue), its second the top (green).
+{
+  const picture = new THREE.DataTexture(new Uint8Array([255, 0, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255, 0, 255, 0, 255]), 2, 2);
+  picture.colorSpace = THREE.SRGBColorSpace;
+  picture.needsUpdate = true;
+  at(new THREE.Points(cloud([0, 0, 0]), new THREE.PointsMaterial({ size: 2, map: picture })), 4, 0);
+}
+
+// Row 1, columns 0 and 1: a point moved while running. Columns 2 and 3: two points of which the first is drawn,
+// then the second (drawRange). Column 4: a size changed while running.
+const moves = at(new THREE.Points(cloud([0, 0, 0]), new THREE.PointsMaterial({ size: 2, color: 0xff0000 })), 0, 1);
+const ranged = new THREE.Points(cloud([x(2), 0, 0, x(3), 0, 0], [1, 1, 0, 1, 0, 1]), new THREE.PointsMaterial({ size: 2, vertexColors: true }));
+ranged.geometry.setDrawRange(0, 1);
+ranged.position.y = rowY[1];
+scene.add(ranged);
+const grows = at(new THREE.Points(cloud([0, 0, 0]), new THREE.PointsMaterial({ size: 0.6, color: 0x00ff00 })), 4, 1);
+
+// Row 2: a points node material on a sprite and on a mesh. Column 0: a size in pixels. Column 1: attenuated, on a
+// sprite three times the size (not the point's).
+at(new THREE.Sprite(nodes((m) => { m.colorNode = vec4(1, 0, 0, 1); }, { size: 60, sizeAttenuation: false })), 0, 2);
+at(new THREE.Sprite(nodes((m) => { m.colorNode = vec4(0, 1, 0, 1); }, { size: 2 })), 1, 2).scale.set(3, 3, 1);
+// Column 2: wide by its scaleNode and turned a quarter: three.js turns a point's corner before it sizes it, so it
+// stays wide.
+at(new THREE.Sprite(nodes((m) => { m.sizeNode = float(2); m.scaleNode = vec2(1, 0.3); m.rotationNode = float(Math.PI / 2); m.colorNode = vec4(0, 0, 1, 1); })), 2, 2);
+// Column 3: a mesh's quad is its geometry's, in units of the point's size: wide, right of where it is held.
+{
+  const g = new THREE.PlaneGeometry(1, 0.3);
+  g.translate(0.5, 0, 0);
+  at(new THREE.Mesh(g, nodes((m) => { m.colorNode = vec4(1, 1, 0, 1); }, { size: 50, sizeAttenuation: false })), 3, 2);
+}
+// Column 4: two points by the instance's index, the lower magenta, the upper cyan.
+at(new THREE.Sprite(nodes((m) => { m.positionNode = vec3(0, index.mul(0.5).sub(0.25), 0); m.colorNode = vec4(step(index, 0.5), step(0.5, index), 1, 1); }, { size: 0.9 })), 4, 2).count = 2;
+
+// Row 3: a points node material on a THREE.Points. Column 0: a colour node. Column 1: white times the vertex's
+// colour (vertexColors).
+at(new THREE.Points(cloud([0, 0, 0]), nodes((m) => { m.colorNode = vec4(1, 0, 1, 1); }, { size: 2 })), 0, 3);
+at(new THREE.Points(cloud([0, 0, 0], [0, 1, 0]), nodes((m) => { m.colorNode = vec4(1, 1, 1, 1); }, { size: 2, vertexColors: true })), 1, 3);
+// Columns 2 and 3: a size of each vertex (an attribute by its name): the first large, the second small.
+{
+  const c = new THREE.Points(cloud([x(2), 0, 0, x(3), 0, 0], null, { scale: [[2, 0.5], 1] }), nodes((m) => { m.sizeNode = attribute("scale", "float"); m.colorNode = vec4(1, 1, 0, 1); }));
+  c.position.y = rowY[3];
+  scene.add(c);
+}
+// Column 4: a vertex lifted by a positionNode whose uniform changes while running; its colour where it is in the
+// object's space (blue below the object's origin, red at it).
+const lift = uniform(0);
+at(new THREE.Points(cloud([0, -0.36, 0]), nodes((m) => { m.positionNode = positionLocal.add(vec3(0, lift, 0)); m.colorNode = vec4(step(-0.1, positionLocal.y), 0, step(positionLocal.y, -0.1), 1); }, { size: 1 })), 4, 3);
+
+let frame = 0;
+renderer.setAnimationLoop(() => {
+  if (frame === 10) {
+    moves.geometry.getAttribute("position").setX(0, 1.1).needsUpdate = true;
+    ranged.geometry.setDrawRange(1, 1);
+    grows.material.size = 2;
+    lift.value = 0.36;
+  }
+  renderer.render(scene, camera);
+  frame++;
+});
+`,
+  pointsJs
+);
+runShot(bin, rt, pointsJs, tslShot, ["--size", "640x360@1", "--spp", "4", "--frames", "30"], outDir);
+tslPng = PNG.sync.read(readFileSync(tslShot));
+expectColour("a cloud's first point, by its vertex's colour (red)", at(0, 0), [0]);
+expectColour("its second (green)", at(1, 0), [1]);
+expectColour("its third (blue)", at(2, 0), [2]);
+expectColour("an attenuated point's size: a size of 2 is 0.536 across, inside it (red)", at(0, 0, 0.17), [0]);
+expectDark("an attenuated point's size is not its object's scale: past it", at(0, 0, 0.42));
+expectColour("a point of a size in pixels, far behind: 60 pixels across, inside it (cyan)", at(3, 0, 0.17), [1, 2]);
+expectDark("a point of a size in pixels, past its size", at(3, 0, 0.42));
+expectColour("a point's picture, bottom left (red)", at(4, 0, -0.134, -0.134), [0]);
+expectColour("a point's picture, bottom right (blue)", at(4, 0, 0.134, -0.134), [2]);
+expectColour("a point's picture, top (green)", at(4, 0, 0, 0.134), [1]);
+expectDark("a point moved while running, where it was", at(0, 1));
+expectColour("a point moved while running, where it is (red)", at(1, 1), [0]);
+expectDark("a point no longer in the drawRange", at(2, 1));
+expectColour("a point that came into the drawRange while running (magenta)", at(3, 1), [0, 2]);
+expectColour("a point whose size changed while running, inside the new size (green)", at(4, 1, 0.17), [1]);
+expectColour("a points node material on a sprite, a size in pixels, inside it (red)", at(0, 2, 0.17), [0]);
+expectDark("a points node material on a sprite, past its size", at(0, 2, 0.42));
+expectColour("an attenuated point on a sprite three times the size, inside it (green)", at(1, 2, 0.17), [1]);
+expectDark("an attenuated point on a sprite three times the size: the sprite's scale is not the point's", at(1, 2, 0.42));
+expectColour("a wide point turned a quarter stays wide, its side (blue)", at(2, 2, 0.17), [2]);
+expectDark("a wide point turned a quarter stays wide, above it", at(2, 2, 0, 0.2));
+expectColour("a mesh's point is its geometry's, right of where it is held (yellow)", at(3, 2, 0.22), [0, 1]);
+expectDark("a mesh's point, left of where it is held", at(3, 2, -0.2));
+expectDark("a mesh's point, above it", at(3, 2, 0.22, 0.2));
+expectColour("two points by the instance's index, the lower (magenta)", at(4, 2, 0, -0.25), [0, 2]);
+expectColour("two points by the instance's index, the upper (cyan)", at(4, 2, 0, 0.25), [1, 2]);
+expectColour("a colour node on a THREE.Points (magenta)", at(0, 3), [0, 2]);
+expectDark("a node material's point on a THREE.Points, past its size", at(0, 3, 0.42));
+expectColour("vertexColors on a node material: white times the vertex's colour (green)", at(1, 3), [1]);
+expectColour("a size of each vertex, the large one, inside it (yellow)", at(2, 3, 0.17), [0, 1]);
+expectColour("a size of each vertex, the small one (yellow)", at(3, 3), [0, 1]);
+expectDark("a size of each vertex, the small one, past its size", at(3, 3, 0.17));
+expectColour("a vertex lifted by a positionNode's uniform changed while running, where it is (red: the object's origin)", at(4, 3), [0]);
+expectDark("a vertex lifted while running, where it was", at(4, 3, 0, -0.41));
+console.log(`[check:path] 7/7 points OK: ${tslShot} (a THREE.Points' vertex colours, attenuated and pixel sizes, a picture's directions, a point moved, the drawRange and a size changed while running; a points node material on a sprite and a mesh; nodes on a THREE.Points: a colour, vertexColors, a size of each vertex, a positionNode)`);

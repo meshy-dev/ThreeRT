@@ -25,21 +25,28 @@ export const SPRITE_ROWS = 2;
  * axes; `onScreen` (a condition): that size is one on screen, so it grows with the distance along the view
  * (`sizeAttenuation: false`). The quad is `extent` units, its middle `offset` units from the point it is held at (a
  * sprite: one unit, `0.5 - center`).
+ *
+ * `sizedAfter`: the size is along the view's right and up, applied after the turn, as three.js sizes a point (a
+ * point wider than it is tall stays wide however it is turned); a sprite is sized along its own axes, then turned.
+ * `visible` (a condition): whether the quad is drawn at all; it is without one.
  */
-export function spriteQuad(v: { at: string; turn: string; size: string; onScreen: string; offset: string; extent: string }): string {
+export function spriteQuad(v: { at: string; turn: string; size: string; onScreen: string; offset: string; extent: string; sizedAfter?: boolean; visible?: string }): string {
+  const [x, y] = v.sizedAfter === true
+    ? ["q_right * (q_size.x * q_cos) + i.up * (q_size.y * q_sin)", "i.up * (q_size.y * q_cos) - q_right * (q_size.x * q_sin)"]
+    : ["(q_right * q_cos + i.up * q_sin) * q_size.x", "(i.up * q_cos - q_right * q_sin) * q_size.y"];
   return `    var q_size: vec2<f32> = ${v.size};
     if (${v.onScreen}) { q_size *= dot(${v.at} - i.cam, i.fwd); }
     let q_right = cross(i.fwd, i.up);
     let q_cos = cos(${v.turn});
     let q_sin = sin(${v.turn});
-    let q_x = q_right * q_cos + i.up * q_sin;
-    let q_y = i.up * q_cos - q_right * q_sin;
-    let q_held = (${v.offset}) * q_size;
-    let q_half = 0.5 * (${v.extent}) * q_size;
+    let q_x = ${x};
+    let q_y = ${y};
+    let q_held = ${v.offset};
+    let q_half = 0.5 * (${v.extent});
     o.center = ${v.at} + q_x * q_held.x + q_y * q_held.y;
     o.u = q_x * q_half.x;
     o.v = q_y * q_half.y;
-    o.visible = true;
+    o.visible = ${v.visible ?? "true"};
 `;
 }
 

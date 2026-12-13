@@ -487,6 +487,110 @@ test("the sprites of a material are one particle system, a row each that the spr
   renderer.dispose();
 });
 
+test("a THREE.Points is one particle system: a quad a point of three.js's size, where the points are and which are drawn in place", () => {
+  const engine = new RecordingPathEngine();
+  const renderer = new ThreeRTRenderer({ engine });
+  renderer.setSize(800, 400, false);
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(60, 2, 0.1, 100);
+  camera.position.set(0, 0, 5);
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array([0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3]), 3));
+  geometry.setAttribute("color", new THREE.BufferAttribute(new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0.5, 0.5, 0.5]), 3));
+  const material = new THREE.PointsMaterial({ color: 0x808080, size: 12, sizeAttenuation: false, vertexColors: true });
+  const cloud = new THREE.Points(geometry, material);
+  cloud.position.set(0, 1, 0);
+  scene.add(cloud);
+  renderer.render(scene, camera);
+
+  const systems = () => [...engine.objects].filter(([, o]) => o.kind === "particles") as [number, Extract<ObjectDesc, { kind: "particles" }>][];
+  assert.equal(systems().length, 1);
+  const [id, system] = systems()[0]!;
+  assert.ok(system.count === 4 && system.castShadow === false && system.emitter.id === "three_points");
+  assert.equal(engine.calls.filter((c) => c.op === "geometry").length, 0, "no mesh is made of the points");
+  // The function's parameters: the size in pixels and whether it is attenuated, half the renderer's size in
+  // three.js's logical units, the camera's projection (a perspective), and the points drawn.
+  const e = camera.projectionMatrix.elements;
+  assert.deepEqual(system.emitter.params.slice(0, 10), [12, 0, 400, 200, e[0], e[5], 1, 0, 0, 4]);
+  const sent = engine.calls.filter((c) => c.op === "particleFunction");
+  assert.ok(sent.length === 1 && sent[0]!.args[0] === "three_points");
+  const code = String(sent[0]!.args[1]).replace(/\s+/g, " ");
+  assert.ok(code.startsWith("fn pf_three_points(i: PIn, p: array<vec4<f32>, 8>) -> POut {"));
+  assert.match(code, /let q_at = \(i\.matrix \* vec4<f32>\(pdata\(i, 0u\)\.xyz, 1\.0\)\)\.xyz;/);
+  assert.match(code, /o\.visible = q_number >= p\[2\]\.x && q_number < p\[2\]\.y && p\[0\]\.x > 0\.0;/);
+  assert.match(code, /var q_size: vec2<f32> = vec2<f32>\(p\[0\]\.x\) \* select\(1\.0, mix\(1\.0, p\[0\]\.zw\.y, p\[1\]\.z\), p\[0\]\.y > 0\.5\) \/ \(p\[0\]\.zw \* p\[1\]\.xy\); if \(!\(p\[0\]\.y > 0\.5\) && p\[1\]\.z > 0\.5\) \{ q_size \*= dot\(q_at - i\.cam, i\.fwd\); \}/);
+  assert.match(code, /if \(i\.rows > 1u\) \{ o\.custom = pdata\(i, 1u\); \}/);
+  // The material shows its colour, lit by nothing, times each point's own: a function that reads what the points
+  // function carries (the engine's vertex colours are a mesh's).
+  const m = engine.materials.get(system.material)!;
+  assert.ok(m.unlit === true && m.vertexColors === undefined && m.shader?.id === "three_point_colors", JSON.stringify(m));
+  const shaders = engine.calls.filter((c) => c.op === "shader");
+  assert.ok(shaders.length === 1 && shaders[0]!.args[0] === "three_point_colors" && /o\.emissive = base\.emissive \* i\.custom\.rgb;/.test(String(shaders[0]!.args[1])));
+  // Its rows: where a point is in the object's space, and its colour.
+  const rows = () => engine.particleRows.get(id)!;
+  assert.equal(rows().rows, 2);
+  assert.deepEqual(rows().data, [0, 0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0, 1, 0, 2, 0, 0, 0, 0, 1, 1, 0, 0, 3, 0, 0.5, 0.5, 0.5, 1]);
+
+  // Nothing changed: nothing sent. A point moved: the rows alone.
+  engine.clearCalls();
+  renderer.render(scene, camera);
+  assert.equal(engine.calls.length, 0);
+  (geometry.getAttribute("position") as THREE.BufferAttribute).setXYZ(1, 4, 5, 6).needsUpdate = true;
+  renderer.render(scene, camera);
+  assert.deepEqual(engine.calls.map((c) => c.op), ["particleData"]);
+  assert.deepEqual(rows().data.slice(8, 12), [4, 5, 6, 0]);
+  // Fewer drawn, another size, another size of the renderer: the object again with its parameters alone, which
+  // the engine takes in place.
+  engine.clearCalls();
+  geometry.setDrawRange(1, 2);
+  material.size = 3;
+  material.sizeAttenuation = true;
+  renderer.setSize(640, 360, false);
+  renderer.render(scene, camera);
+  const again = engine.calls.filter((c) => c.op === "object");
+  assert.ok(again.length === 1 && again[0]!.args[0] === id);
+  assert.deepEqual((again[0]!.args[1] as typeof system).emitter.params.slice(0, 4), [3, 1, 320, 180]);
+  assert.deepEqual((again[0]!.args[1] as typeof system).emitter.params.slice(8, 10), [1, 3]);
+  assert.equal((again[0]!.args[1] as typeof system).count, 4);
+  assert.deepEqual(engine.calls.filter((c) => ["particleData", "particleFunction", "remove", "material"].includes(c.op)), []);
+
+  // Without `vertexColors` a point has its place alone, and the material no function. Through an index the points
+  // are its entries, in its order; a cloud that casts a shadow says so.
+  const indexed = new THREE.BufferGeometry();
+  indexed.setAttribute("position", geometry.getAttribute("position"));
+  indexed.setAttribute("color", geometry.getAttribute("color"));
+  indexed.setIndex([3, 0]);
+  const plain = new THREE.Points(indexed, new THREE.PointsMaterial({ size: 0.5 }));
+  plain.castShadow = true;
+  scene.add(plain);
+  engine.clearCalls();
+  renderer.render(scene, camera);
+  const second = systems().find(([k]) => k !== id)!;
+  assert.ok(second[1].count === 2 && second[1].castShadow === true && second[1].emitter.id === "three_points");
+  assert.deepEqual(second[1].emitter.params.slice(0, 2), [0.5, 1]);
+  assert.equal(engine.materials.get(second[1].material)!.shader, undefined);
+  assert.deepEqual(engine.particleRows.get(second[0]), { rows: 1, data: [0, 0, 3, 0, 0, 0, 0, 0] });
+  assert.equal(engine.calls.filter((c) => c.op === "particleFunction").length, 0, "the one function");
+
+  // A material that is not a points material has no size: a pixel, as three.js draws it.
+  const bare = new THREE.Points(indexed, new THREE.MeshBasicMaterial() as unknown as THREE.PointsMaterial);
+  scene.add(bare);
+  renderer.render(scene, camera);
+  assert.deepEqual(systems().find(([k]) => k !== id && k !== second[0])![1].emitter.params.slice(0, 2), [1, 0]);
+  scene.remove(bare);
+  renderer.render(scene, camera);
+
+  // A cloud of no points is nothing drawn; with points given later it is a system.
+  const none = new THREE.Points(new THREE.BufferGeometry(), material);
+  scene.add(none);
+  renderer.render(scene, camera);
+  assert.equal(systems().length, 2);
+  none.geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array([7, 8, 9]), 3));
+  renderer.render(scene, camera);
+  assert.equal(systems().length, 3);
+  renderer.dispose();
+});
+
 test("an object made again as another kind keeps what the engine keeps of it: shown the frame it changes", () => {
   const engine = new RecordingPathEngine();
   const renderer = new ThreeRTRenderer({ engine });

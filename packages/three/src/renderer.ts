@@ -16,8 +16,8 @@ import {
   deformationSignature,
   extractLineGeometry,
   extractMeshGeometry,
-  extractPointsGeometry,
 } from "./geometry.ts";
+import { POINTS, POINT_COLORS, pointsDrawn } from "./points.ts";
 import { SpriteBatches } from "./sprites.ts";
 import { TextureSync, unwrapEquirectTexture } from "./textures.ts";
 import type {
@@ -86,7 +86,7 @@ interface BoundNode {
   /** The versions of the per-instance attributes a node material reads, as they were last sent as custom data. */
   instAttrVersion?: string;
   /**
-   * Where the object is quads that a particle function of its material places (`quadSystem`): how many, the
+   * Where the object is quads that a particle function places (`quadSystem`, `pointSystem`): how many, the
    * function's parameters as they were last sent, and what its particles' data was made of.
    */
   quads?: { count: number; params: string; data: string };
@@ -96,13 +96,21 @@ interface BoundNode {
 
 /** A sprite as a node material is compiled for it: it has a `center`, and its quad is a unit about its origin. */
 const ON_SPRITE: NodeMaterialContext = { particles: { center: true, rect: false } };
+/** A sprite of a points node material: a quad of a size in pixels (three.js does not read a point's `center`). */
+const ON_POINT_SPRITE: NodeMaterialContext = { particles: { center: false, rect: false, points: true } };
 
-/** What an object that is drawn as quads of its own particle system is made with (`ThreeRTRenderer.quadSystem`). */
+/**
+ * What an object that is drawn as quads of its own particle system is made with (`ThreeRTRenderer.quadSystem`,
+ * `pointSystem`). `element`, `version`: which element of the geometry's attributes a particle is, where it is not
+ * the one of its number (the points of an indexed geometry), and what changes when that does.
+ */
 interface QuadSystem {
   fn: CompiledParticleFunction;
   count: number;
   params: number[];
   material: number;
+  element?: (k: number) => number;
+  version?: string;
 }
 
 /**
@@ -202,7 +210,6 @@ export class ThreeRTRenderer {
   exposureMode: "manual" | "auto";
   preset: PresetName;
   presetOverrides: Record<string, unknown> | undefined;
-  pointSizeScale: number;
   lineThickness: number;
 
   /** Accepted for `THREE.WebGLRenderer` / `THREE.WebGPURenderer` compatibility; path tracing always traces shadows. */
@@ -293,7 +300,6 @@ export class ThreeRTRenderer {
     this.presetOverrides = parameters.presetOverrides;
     this.explicitExposureMode = parameters.exposureMode !== undefined;
     this.exposureMode = parameters.exposureMode ?? "manual";
-    this.pointSizeScale = parameters.pointSizeScale ?? 0.025;
     this.lineThickness = parameters.lineThickness ?? 0.006;
     this.nodeMaterials = parameters.nodeMaterials ?? null;
 
@@ -742,12 +748,12 @@ export class ThreeRTRenderer {
       }
     }
 
-    // The attributes that are a value of each instance, as its particles' rows of data.
+    // The attributes that are a value of each instance (of each point), as its particles' rows of data.
     if (quads && b.quads && quads.fn.rows > 0 && quads.count > 0) {
-      const data = `${quads.fn.name}:${quads.count}:${quads.fn.dataVersion(obj)}`;
+      const data = `${quads.fn.name}:${quads.count}:${quads.fn.dataVersion(obj)}:${quads.version ?? ""}`;
       if (data !== b.quads.data) {
         b.quads.data = data;
-        this.engine.particleData(b.id, quads.fn.rows, quads.fn.data(obj, quads.count));
+        this.engine.particleData(b.id, quads.fn.rows, quads.fn.data(obj, quads.count, quads.element));
         stats.updated++;
       }
     }
@@ -958,8 +964,9 @@ export class ThreeRTRenderer {
       return { desc, kindKey, ownGeo: null, lightKey: "", cameraKey: "" };
     }
 
-    // 2. Quads that face the view, placed by their material's nodes: a particle system of the object's own.
-    const quads = this.quadSystem(obj, stats);
+    // 2. Quads that face the view: a particle system of the object's own. Those a material's nodes place (a sprite
+    // node material's), and the points of a `THREE.Points`.
+    const quads = this.quadSystem(obj, stats) ?? this.pointSystem(obj, stats);
     // (None of them drawn: a node that shows nothing.)
     if (quads && quads.count === 0) return { desc: { ...base, kind: "group" }, kindKey: `quads:none:${base.castShadow}`, ownGeo: null, lightKey: "", cameraKey: "", quads };
     if (quads) {
@@ -976,7 +983,7 @@ export class ThreeRTRenderer {
       return { desc, kindKey, ownGeo: null, lightKey: "", cameraKey: "", quads };
     }
 
-    // 2. `THREE.InstancedMesh`
+    // 3. `THREE.InstancedMesh`
     if ((obj as THREE.InstancedMesh).isInstancedMesh) {
       const im = obj as THREE.InstancedMesh;
       const instanced = this.instancedAttributes(im);
@@ -997,7 +1004,7 @@ export class ThreeRTRenderer {
       }
     }
 
-    // 3. `THREE.Mesh` & `THREE.SkinnedMesh`
+    // 4. `THREE.Mesh` & `THREE.SkinnedMesh`
     if ((obj as THREE.Mesh).isMesh) {
       const mesh = obj as THREE.Mesh;
       // (A positionNode moves the vertices of a mesh whose geometry stands: one that is skinned, morphed or sent again
@@ -1049,40 +1056,13 @@ export class ThreeRTRenderer {
       }
     }
 
-    // 4. `THREE.Points`
-    if ((obj as THREE.Points).isPoints) {
-      const pts = obj as THREE.Points;
-      const pMat = (Array.isArray(pts.material) ? pts.material[0] : pts.material) as THREE.PointsMaterial | undefined;
-      const halfSize = Math.max(1e-4, ((pMat?.size ?? 0.05) * this.pointSizeScale) * 0.5);
-      const matId = pMat ? this.syncMaterial(pMat, Boolean(pts.geometry.getAttribute("color")), stats) : this.getUnlitWhiteMaterial();
-      const ownGeo = this.syncPointsOrLineGeometry(
-        pts.geometry,
-        `pts:${halfSize.toFixed(5)}`,
-        existing?.ownGeo ?? null,
-        () => extractPointsGeometry(pts.geometry, halfSize),
-        stats,
-      );
-      if (ownGeo) {
-        const desc: ObjectDesc = {
-          ...base,
-          castShadow: obj.castShadow === true,
-          kind: "mesh",
-          geometry: ownGeo.id,
-          material: matId,
-          ...(ownGeo.posVersion >= 0 && this.isDynamicGeometry(pts.geometry) ? { dynamicGeometry: true } : {}),
-        };
-        const kindKey = `points:${ownGeo.id}:${matId}:${desc.castShadow}`;
-        return { desc, kindKey, ownGeo, lightKey: "", cameraKey: "" };
-      }
-    }
-
     // 5. `THREE.Line` / `THREE.LineSegments` / `THREE.LineLoop`
     if ((obj as THREE.Line).isLine) {
       const line = obj as THREE.Line;
       const lMat = (Array.isArray(line.material) ? line.material[0] : line.material) as THREE.LineBasicMaterial | undefined;
       const halfWidth = Math.max(1e-4, this.lineThickness * (lMat?.linewidth ?? 1) * 0.5);
       const matId = lMat ? this.syncMaterial(lMat, Boolean(line.geometry.getAttribute("color")), stats) : this.getUnlitWhiteMaterial();
-      const ownGeo = this.syncPointsOrLineGeometry(
+      const ownGeo = this.syncLineGeometry(
         line.geometry,
         `line:${halfWidth.toFixed(5)}:${(line as THREE.LineSegments).isLineSegments ? "seg" : (line as THREE.LineLoop).isLineLoop ? "loop" : "strip"}`,
         existing?.ownGeo ?? null,
@@ -1263,11 +1243,11 @@ export class ThreeRTRenderer {
     };
   }
 
-  private syncPointsOrLineGeometry(
+  private syncLineGeometry(
     g: THREE.BufferGeometry,
     tag: string,
     prev: BoundGeometry | null,
-    build: () => ReturnType<typeof extractPointsGeometry>,
+    build: () => ReturnType<typeof extractLineGeometry>,
     stats: SyncStats,
   ): BoundGeometry | null {
     const pos = g.getAttribute("position") as THREE.BufferAttribute | undefined;
@@ -1372,14 +1352,14 @@ export class ThreeRTRenderer {
    * `moves`: the material is on a mesh whose vertices its positionNode may move (a plain mesh: not an instanced,
    * skinned or morphed one, nor points or lines). Elsewhere the material is sent without its vertex function.
    */
-  private syncMaterial(mat: THREE.Material, geometryHasVertexColors: boolean, stats: SyncStats, moves = false, on?: NodeMaterialContext): number {
+  private syncMaterial(mat: THREE.Material, geometryHasVertexColors: boolean, stats: SyncStats, moves = false, on?: NodeMaterialContext, pointColors = false): number {
     const useVertexColors = Boolean(mat.vertexColors && geometryHasVertexColors);
     // A three.js node material (TSL): its surface slots as a material function (`on`: what the object it is on
     // gives it, the per-instance attributes of an instanced mesh, or quads that a particle function places).
     const nodeShader = this.nodeMaterialShader(mat, on);
     // (A function that reads the vertex colours of a material without `vertexColors`: its meshes carry them.)
     const carriesColors = !useVertexColors && geometryHasVertexColors && nodeShader?.vertexColors === true;
-    const cacheKey = `${mat.uuid}:${useVertexColors ? 1 : 0}${moves ? ":moves" : ""}${carriesColors ? ":colors" : ""}${on ? ":" + JSON.stringify(on) : ""}`;
+    const cacheKey = `${mat.uuid}:${useVertexColors ? 1 : 0}${moves ? ":moves" : ""}${carriesColors ? ":colors" : ""}${pointColors ? ":points" : ""}${on ? ":" + JSON.stringify(on) : ""}`;
     const existing = this.materials.get(cacheKey);
 
     const std = mat as THREE.MeshPhysicalMaterial;
@@ -1446,8 +1426,9 @@ export class ThreeRTRenderer {
 
     const mapKeys = `${mapId ?? ""}:${normalMapId ?? ""}:${roughnessMapId ?? ""}:${metalnessMapId ?? ""}:${aoMapId ?? ""}:${emissiveMapId ?? ""}:${transmissionMapId ?? ""}`;
 
-    // Optional attached ThreeRT WGSL `MaterialFunction` (one attached by hand is the material's, before its nodes')
-    const attachedShader = (mat.userData?.[MATERIAL_SHADER_KEY] as AttachedMaterialShader | undefined) ?? nodeShader?.shader ?? undefined;
+    // Optional attached ThreeRT WGSL `MaterialFunction` (one attached by hand is the material's, before its nodes'),
+    // else what shows a point's own colour (`pointColors`: a `THREE.Points` whose material shows its geometry's).
+    const attachedShader = (mat.userData?.[MATERIAL_SHADER_KEY] as AttachedMaterialShader | undefined) ?? nodeShader?.shader ?? (pointColors ? POINT_COLORS : undefined);
     let shaderDesc: MaterialDesc["shader"] | undefined;
     let shaderKey = "";
     if (attachedShader) {
@@ -1572,7 +1553,7 @@ export class ThreeRTRenderer {
         // (What a slot's nodes read and a hit does not have is the material's to stand in for: the warning names the way.)
         const way = d.alternative === true ? ` Where the path tracer is to have a node of its own in its place: rayTraced(raster, traced) of "@threert/three/nodes".` : "";
         // (A slot that says where quads are is their particle function's: without it they are placed as a plain sprite is.)
-        const without = compiled?.particle && /^(position|scale|rotation)Node$/.test(d.slot) ? "the quads are placed without it" : "the standard material shows there";
+        const without = compiled?.particle && /^(position|scale|rotation|size)Node$/.test(d.slot) ? "the quads are placed without it" : "the standard material shows there";
         console.warn(`ThreeRTRenderer: ${d.slot} of the node material "${mat.name || mat.type}" is not compiled (it needs ${d.needs.join("; ")}): ${without}.${way}`);
       }
       bound = { version: mat.version, compiled: compiled !== null && compiled.used.length > 0 ? compiled : null, report: compiled };
@@ -1582,12 +1563,13 @@ export class ThreeRTRenderer {
   }
 
   /**
-   * What a sprite's material is compiled for: a sprite node material, whose placement is its particle function's.
-   * (A points node material sizes its quads in pixels: not compiled as a sprite's.)
+   * What a sprite's material is compiled for: a sprite node material, whose placement is its particle function's
+   * (a points node material is one, with quads of a size in pixels).
    */
   private spriteContext(mat: THREE.Material): NodeMaterialContext | undefined {
     const t = mat as { isSpriteNodeMaterial?: boolean; isPointsNodeMaterial?: boolean };
-    return this.nodeMaterials !== null && t.isSpriteNodeMaterial === true && t.isPointsNodeMaterial !== true ? ON_SPRITE : undefined;
+    if (this.nodeMaterials === null || t.isSpriteNodeMaterial !== true) return undefined;
+    return t.isPointsNodeMaterial === true ? ON_POINT_SPRITE : ON_SPRITE;
   }
 
   /**
@@ -1605,7 +1587,8 @@ export class ThreeRTRenderer {
     if (!sprite && (obj as THREE.Mesh).isMesh !== true) return null;
     const m = (obj as THREE.Mesh).material;
     const mat = Array.isArray(m) ? m[0] : m;
-    if (!mat || this.spriteContext(mat) === undefined) return null;
+    const onSprite = mat ? this.spriteContext(mat) : undefined;
+    if (!mat || onSprite === undefined) return null;
     const geometry = (obj as THREE.Mesh).geometry;
     const instanced: Record<string, number> = {};
     if (!sprite) {
@@ -1613,7 +1596,7 @@ export class ThreeRTRenderer {
         if ((a as THREE.InstancedBufferAttribute).isInstancedBufferAttribute === true) instanced[name] = a.itemSize;
       }
     }
-    const on: NodeMaterialContext = sprite ? ON_SPRITE : { particles: { center: false, rect: true }, ...(Object.keys(instanced).length > 0 ? { instanced } : {}) };
+    const on: NodeMaterialContext = sprite ? onSprite : { particles: { ...onSprite.particles!, center: false, rect: true }, ...(Object.keys(instanced).length > 0 ? { instanced } : {}) };
     const fn = this.nodeMaterialCompiled(mat, on)?.report?.particle ?? null;
     if (fn === null) return null;
     const count = drawnInstances(obj);
@@ -1626,6 +1609,49 @@ export class ThreeRTRenderer {
     const params = fn.params(this.nodeFrame);
     this.nodeFrame.object = null;
     return { fn, count, params, material };
+  }
+
+  /**
+   * The particle system a `THREE.Points` is drawn as: a quad each point that faces the view, of three.js's size (the
+   * material's `size` in pixels, attenuated as its WebGL renderer has it). A particle is an entry of the geometry's
+   * index, else a vertex: where it is, and its colour where the material shows the geometry's, are its rows of
+   * data, sent again as the attributes change; which are drawn (`drawRange`) is the function's parameters. So
+   * neither is a scene built again.
+   *
+   * A points node material's nodes are compiled as on a sprite (`quadSystem`), with every attribute of the geometry
+   * a value of each point; any other material is read as a `PointsMaterial`.
+   */
+  private pointSystem(obj: THREE.Object3D, stats: SyncStats): QuadSystem | null {
+    if ((obj as THREE.Points).isPoints !== true) return null;
+    const points = obj as THREE.Points;
+    const geometry = points.geometry;
+    const mat = Array.isArray(points.material) ? points.material[0] : points.material;
+    const drawn = pointsDrawn(geometry);
+    let fn: CompiledParticleFunction | null = null;
+    let on: NodeMaterialContext | undefined;
+    if (mat && this.spriteContext(mat)?.particles?.points === true) {
+      const attributes: Record<string, number> = {};
+      for (const [name, a] of Object.entries(geometry.attributes)) {
+        if (a.itemSize >= 1 && a.itemSize <= 4) attributes[name] = a.itemSize;
+      }
+      on = { particles: { center: false, rect: false, points: true, vertices: true }, instanced: attributes };
+      // (A node material none of whose nodes is compiled is read as a `PointsMaterial`: its `size`, `color`, `map`.)
+      const report = this.nodeMaterialCompiled(mat, on)?.report ?? null;
+      fn = report !== null && report.used.length > 0 ? report.particle : null;
+      if (fn === null) on = undefined;
+    }
+    // (The geometry's colours are the material's to show or not, as three.js has it.)
+    const colors = fn === null && mat?.vertexColors === true && geometry.getAttribute("color") !== undefined;
+    fn ??= POINTS[colors ? 1 : 0];
+    const count = drawn.capacity;
+    if (count === 0) return { fn, count, params: [], material: -1 };
+    const material = mat ? this.syncMaterial(mat, false, stats, false, on, colors) : this.getUnlitWhiteMaterial();
+    this.ensureParticleFunction(fn);
+    this.nodeFrame.material = mat ?? null;
+    this.nodeFrame.object = obj;
+    const params = fn.params(this.nodeFrame);
+    this.nodeFrame.object = null;
+    return { fn, count, params, material, element: drawn.vertex, version: drawn.version };
   }
 
   /** Registers a particle function with the engine once (its code is the body of `fn pf_<name>`: particles.wgsl). */

@@ -632,6 +632,10 @@ test("a sprite node material's placement is a particle function: positionNode, s
   assert.equal(cornered.dropped[0]!.slot, "positionNode");
   assert.doesNotMatch(flat(cornered.particle!.code), /\{ q_position =/);
 
+  // At a hit on a particle the engine's pivot is the particle's own centre: the object's place is its matrix's.
+  assert.match(flat(compileNodeMaterial(sprite((m) => { m.colorNode = vec4(modelPosition, 1); }), ON_SPRITE).code), /vec4<f32>\( object_matrix\(hit\)\[3\]\.xyz, 1\.0 \)/);
+  assert.match(flat(compileNodeMaterial(standard((m) => { m.colorNode = vec4(modelPosition, 1); })).code), /vec4<f32>\( hit\.op, 1\.0 \)/);
+
   // Off quads: an attribute given as a buffer is not read (a mesh's copies have theirs by name), and there is no
   // particle function.
   const loose = compileNodeMaterial(standard((m) => { m.colorNode = vec4(v3(instancedBufferAttribute(colours)), 1); }));
@@ -701,6 +705,116 @@ test("a value of each object is a parameter of the object's particle function, c
   }), ON_SPRITE);
   assert.deepEqual(many.used, ["colorNode"]);
   assert.match(many.dropped.find((d) => d.slot === "opacityNode")!.needs[0]!, /more than four floats of each instance's and the object's values at a hit/);
+});
+
+const ON_POINT_SPRITE: NodeMaterialContext = { particles: { center: false, rect: false, points: true } };
+const points = (set: (m: THREE.PointsNodeMaterial) => void, parameters: THREE.PointsNodeMaterialParameters = {}) => { const m = new THREE.PointsNodeMaterial(parameters); set(m); return m; };
+/** A renderer as a point's size asks of one: its size in three.js's logical units. */
+const sized = (width: number, height: number) => ({ getSize: (v: THREE.Vector2) => v.set(width, height) });
+
+test("a points node material's quads have a size in pixels: sizeNode or `size`, attenuated as three.js has it, turned before they are sized", () => {
+  const places = new THREE.InstancedBufferAttribute(new Float32Array([1, 2, 3, 4, 5, 6]), 3);
+  const material = points((m) => {
+    m.positionNode = instancedBufferAttribute(places);
+    m.sizeNode = float(instanceIndex).add(4);
+    m.scaleNode = vec2(1.5, 0.5);
+    m.rotationNode = uniform(0.4);
+    m.colorNode = vec4(1, 0, 0, 1);
+  });
+  const r = compileNodeMaterial(material, ON_POINT_SPRITE);
+  assert.deepEqual(r.used, ["colorNode", "positionNode", "scaleNode", "rotationNode", "sizeNode"]);
+  assert.deepEqual(r.dropped, []);
+  const f = r.particle!;
+  const code = flat(f.code);
+  assert.match(code, /\{ q_pixels = vec2<f32>\( \( f32\( threert_i\.index \) \+ 4\.0 \) \); \}/);
+  assert.match(code, /\{ q_turn = threert_p\[0\]\.x; \} \{ q_pixels = [^}]*\} \{ q_screen = threert_p\[0\]\.yz; \} \{ q_lens = threert_p\[1\]\.xyz; \}/);
+  assert.doesNotMatch(code, /\{ q_center =/, "three.js does not read a point's centre");
+  // Pixels over half the screen: what the point spans of the view; over the projection: in the world, a unit of depth
+  // away. Attenuated they are times half the screen's height over the depth, so the depth is not in it (a
+  // perspective's: an orthographic camera attenuates nothing, and its sizes do not grow with the depth).
+  assert.match(code, /var q_size: vec2<f32> = q_pixels \* q_scale \* select\(1\.0, mix\(1\.0, q_screen\.y, q_lens\.z\), true\) \/ \(q_screen \* q_lens\.xy\); if \(!\(true\) && q_lens\.z > 0\.5\) \{/);
+  // Turned, then sized along the view's right and up; the quad a unit about the point.
+  assert.match(code, /let q_x = q_right \* \(q_size\.x \* q_cos\) \+ i\.up \* \(q_size\.y \* q_sin\); let q_y = i\.up \* \(q_size\.y \* q_cos\) - q_right \* \(q_size\.x \* q_sin\); let q_held = 0\.5 \* \(q_rect\.xy \+ q_rect\.zw\) - \(q_center - vec2<f32>\(0\.5\)\); let q_half = 0\.5 \* \(q_rect\.zw - q_rect\.xy\);/);
+
+  // The screen is the renderer's size in three.js's logical units, whatever is traced; the lens the camera's.
+  const camera = new THREE.PerspectiveCamera(60, 2, 0.1, 100);
+  const s = new THREE.Sprite(material);
+  const p = f.params({ ...frame, camera, renderer: sized(640, 320), material, object: s });
+  assert.deepEqual(p.slice(0, 3), [0.4, 320, 160]);
+  assert.deepEqual(p.slice(4, 7), [camera.projectionMatrix.elements[0], camera.projectionMatrix.elements[5], 1]);
+  // (So an attenuated size of 1 spans the tangent of half the view's angle, across and up, at any depth.)
+  const spans = [1 * p[2]! / (p[1]! * p[4]!), 1 * p[2]! / (p[2]! * p[5]!)];
+  assert.ok(Math.abs(spans[0]! - Math.tan(Math.PI / 6)) < 1e-6 && Math.abs(spans[1]! - Math.tan(Math.PI / 6)) < 1e-6);
+  const ortho = new THREE.OrthographicCamera(-4, 4, 2, -2, 0.1, 100);
+  assert.deepEqual(f.params({ ...frame, camera: ortho, renderer: sized(640, 320), material, object: s }).slice(4, 7), [0.25, 0.5, 0]);
+
+  // Without a sizeNode the material's `size`; without a rotationNode no turn (a point's material has no `rotation`
+  // three.js reads); not attenuated: the size is one on screen, so it grows with the depth under a perspective.
+  const plain = points((m) => { m.colorNode = vec4(0, 1, 0, 1); m.rotation = 0.9; }, { size: 26, sizeAttenuation: false });
+  const q = compileNodeMaterial(plain, ON_POINT_SPRITE);
+  assert.deepEqual(q.used, ["colorNode"]);
+  assert.equal(q.particle!.own, true, "a point is not a plain sprite's quad: its function is its own");
+  const plainCode = flat(q.particle!.code);
+  assert.match(plainCode, /\{ q_pixels = vec2<f32>\( threert_p\[0\]\.x \); \} \{ q_screen = threert_p\[0\]\.yz; \}/);
+  assert.doesNotMatch(plainCode, /\{ q_turn =/);
+  assert.match(plainCode, /var q_size: vec2<f32> = q_pixels \* q_scale \* select\(1\.0, mix\(1\.0, q_screen\.y, q_lens\.z\), false\) \/ \(q_screen \* q_lens\.xy\); if \(!\(false\) && q_lens\.z > 0\.5\) \{ q_size \*= dot\(q_at - i\.cam, i\.fwd\); \}/);
+  assert.equal(q.particle!.params({ ...frame, camera, renderer: sized(640, 320), material: plain, object: s })[0], 26);
+  plain.size = 12;
+  assert.equal(q.particle!.params({ ...frame, camera, renderer: sized(640, 320), material: plain, object: s })[0], 12);
+
+  // On a mesh the quad is the geometry's extent, in units of the point's size.
+  const wide = compileNodeMaterial(plain, { particles: { center: false, rect: true, points: true } });
+  assert.match(flat(wide.particle!.code), /\{ q_rect = threert_p\[2\]; \}/);
+  const bar = new THREE.PlaneGeometry(3, 1);
+  bar.translate(1.5, 0, 0);
+  assert.deepEqual(wide.particle!.params({ ...frame, camera, renderer: sized(640, 320), material: plain, object: new THREE.Mesh(bar, plain) }).slice(8, 12), [0, -0.5, 3, 0.5]);
+});
+
+test("on a THREE.Points a quad is a vertex: where it is and every attribute a row of its data, those drawn the geometry's drawRange", () => {
+  const ON_POINTS: NodeMaterialContext = { particles: { center: false, rect: false, points: true, vertices: true }, instanced: { position: 3, color: 3, scale: 1, drift: 3 } };
+  const material = points((m) => {
+    m.colorNode = positionLocal.mul(3);
+    m.sizeNode = attribute("scale", "float").mul(4);
+  }, { vertexColors: true });
+  const r = compileNodeMaterial(material, ON_POINTS);
+  assert.deepEqual(r.used, ["colorNode", "sizeNode"]);
+  assert.deepEqual(r.dropped, []);
+  const code = flat(r.particle!.code);
+  // Without a positionNode a point is where its vertex is; an attribute of one float shares the row.
+  assert.match(code, /\{ q_position = pdata\(threert_i, 0u\)\.xyz; \} \{ q_pixels = vec2<f32>\( \( pdata\(threert_i, 0u\)\.w \* 4\.0 \) \); \}/);
+  assert.match(code, /\{ q_drawn = threert_p\[0\]\.zw; \}/);
+  assert.match(code, /o\.visible = f32\(i\.index\) >= q_drawn\.x && f32\(i\.index\) < q_drawn\.y; o\.custom = q_custom; $/);
+  // The surface: a point is one vertex, so its place is the same all over its quad (the particle's centre, taken
+  // back to the object's space); with `vertexColors` what it shows is times the point's colour, which the particle
+  // function carries (a mesh's vertex colours are the engine's to multiply by).
+  assert.match(flat(r.code), new RegExp(`o\\.emissive = \\(vec4<f32>\\( \\( ${r.name}_point_place\\(hit\\) \\* vec3<f32>\\( 3\\.0 \\) \\), 1\\.0 \\)\\)\\.rgb \\* base\\.emissive;`));
+  assert.match(r.helpers, new RegExp(`fn ${r.name}_point_place \\( i : MatIn \\) -> vec3<f32> \\{ return object_local_point\\( i, i\\.op \\); \\}`));
+  assert.match(flat(r.code), /\{ \/\/ vertexColors o\.emissive = o\.emissive \* \(hit\.custom\.xyz\)\.rgb; o\.base = o\.base \* \(hit\.custom\.xyz\)\.rgb; \}/);
+  assert.match(code, /\{ let q_value = pdata\(threert_i, 1u\)\.xyz; q_custom\.x = \(q_value\)\.x; q_custom\.y = \(q_value\)\.y; q_custom\.z = \(q_value\)\.z; \}/);
+
+  // The rows of an object: its geometry's attributes by name, a particle the vertex its entry of the index is; the
+  // points drawn are the object's parameters.
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array([0, 0, 0, 1, 2, 3, 4, 5, 6]), 3));
+  geometry.setAttribute("color", new THREE.BufferAttribute(new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]), 3));
+  geometry.setAttribute("scale", new THREE.BufferAttribute(new Float32Array([7, 8, 9]), 1));
+  const cloud = new THREE.Points(geometry, material);
+  assert.equal(r.particle!.rows, 2);
+  assert.deepEqual(Array.from(r.particle!.data(cloud, 3)), [0, 0, 0, 7, 1, 0, 0, 0, 1, 2, 3, 8, 0, 1, 0, 0, 4, 5, 6, 9, 0, 0, 1, 0]);
+  assert.deepEqual(Array.from(r.particle!.data(cloud, 2, (k) => [2, 0][k]!)), [4, 5, 6, 9, 0, 0, 1, 0, 0, 0, 0, 7, 1, 0, 0, 0]);
+  const of = () => r.particle!.params({ ...frame, renderer: sized(640, 320), material, object: cloud }).slice(2, 4);
+  assert.deepEqual(of(), [0, 3]);
+  geometry.setDrawRange(1, 1);
+  assert.deepEqual(of(), [1, 2]);
+
+  // A positionNode reads the vertex's own place; a colour of four floats carries its alpha to the opacity.
+  const moved = points((m) => { m.positionNode = positionLocal.add(attribute("drift", "vec3")); m.colorNode = vec4(1, 1, 1, 1); }, { vertexColors: true });
+  const g = compileNodeMaterial(moved, { ...ON_POINTS, instanced: { ...ON_POINTS.instanced, color: 4 } });
+  assert.deepEqual(g.dropped, []);
+  assert.match(flat(g.particle!.code), /\{ q_position = \( pdata\(threert_i, 0u\)\.xyz \+ pdata\(threert_i, 1u\)\.xyz \); \}/);
+  assert.match(flat(g.code), /o\.opacity = o\.opacity \* \(hit\.custom\)\.a; \}/);
+  // (On a sprite a corner's place is still not a particle function's.)
+  assert.match(compileNodeMaterial(moved, ON_POINT_SPRITE).dropped[0]!.needs[0]!, /positionLocal \(a value of each corner/);
 });
 
 test("the renderer draws an object of a sprite node material as quads: a particle system of its own, parameters and data in place", () => {
@@ -796,4 +910,46 @@ test("the renderer draws an object of a sprite node material as quads: a particl
   none.count = 3;
   renderer.render(scene, camera);
   assert.deepEqual(objects().map((o) => o.desc.count).sort((a, b) => a - b), [3, 200]);
+
+  // A sprite of a points node material is a system of its own though it is one quad and no node places it: its
+  // size is in pixels, of the renderer's size as three.js has it (a size given later: the parameters alone).
+  calls.length = 0;
+  const dot = new THREE.Sprite(points((m) => { m.colorNode = vec4(1, 1, 0, 1); }, { size: 8 }));
+  scene.add(dot);
+  renderer.setSize(640, 360, false);
+  renderer.render(scene, camera);
+  const dots = objects().filter((o) => o.desc.count === 1);
+  assert.equal(dots.length, 1);
+  assert.match(String(dots[0]!.desc.emitter.id), /^tslp_/);
+  assert.deepEqual(dots[0]!.desc.emitter.params.slice(0, 3), [8, 320, 180]);
+  calls.length = 0;
+  renderer.setSize(1280, 720, false);
+  renderer.render(scene, camera);
+  const resized = objects().filter((o) => o.id === dots[0]!.id);
+  assert.deepEqual(resized.map((o) => o.desc.emitter.params.slice(0, 3)), [[8, 640, 360]]);
+  assert.deepEqual(calls.filter((c) => ["particleData", "particleFunction", "remove"].includes(c.op)), []);
+
+  // A THREE.Points of a points node material: a system of the material's own function where one of its nodes is
+  // compiled, a particle each vertex and the geometry's attributes its rows; with no node it is read as a
+  // PointsMaterial is (the engine's points function, its size the material's).
+  calls.length = 0;
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array([0, 0, 0, 1, 2, 3]), 3));
+  geometry.setAttribute("scale", new THREE.BufferAttribute(new Float32Array([5, 6]), 1));
+  const cloudMaterial = points((m) => { m.sizeNode = attribute("scale", "float"); m.colorNode = vec4(1, 0, 0, 1); });
+  const cloud = new THREE.Points(geometry, cloudMaterial);
+  scene.add(cloud, new THREE.Points(geometry, points(() => {}, { size: 3 })));
+  renderer.render(scene, camera);
+  const clouds = objects().filter((o) => o.desc.count === 2);
+  assert.deepEqual(clouds.map((o) => (/^tslp_/.test(o.desc.emitter.id) ? "tslp" : o.desc.emitter.id)), ["tslp", "three_points"]);
+  assert.deepEqual(renderer.getNodeMaterialReport(cloudMaterial)!.used, ["colorNode", "sizeNode"]);
+  const sent = calls.filter((c) => c.op === "particleData").map((c) => [c.args[0], c.args[1], Array.from(c.args[2] as Float32Array)]);
+  assert.deepEqual(sent, [[clouds[0]!.id, 1, [0, 0, 0, 5, 1, 2, 3, 6]], [clouds[1]!.id, 1, [0, 0, 0, 0, 1, 2, 3, 0]]]);
+  assert.deepEqual([clouds[0]!.desc.emitter.params.slice(2, 4), clouds[1]!.desc.emitter.params.slice(0, 2), clouds[1]!.desc.emitter.params.slice(8, 10)], [[0, 2], [3, 1], [0, 2]]);
+  // Fewer drawn: each object again with its parameters alone.
+  calls.length = 0;
+  geometry.setDrawRange(1, 1);
+  renderer.render(scene, camera);
+  assert.deepEqual(objects().map((o) => [o.id, o.desc.emitter.params.slice(...(o.id === clouds[0]!.id ? [2, 4] : [8, 10]))]), [[clouds[0]!.id, [1, 2]], [clouds[1]!.id, [1, 2]]]);
+  assert.deepEqual(calls.filter((c) => ["particleData", "particleFunction", "remove"].includes(c.op)), []);
 });

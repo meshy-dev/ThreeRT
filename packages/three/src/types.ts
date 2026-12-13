@@ -324,8 +324,6 @@ export interface ThreeRTRendererParameters {
   exposureMode?: "manual" | "auto";
   /** Initial live rendering quality / denoiser / upscaler request. */
   rendering?: RenderingRequest;
-  /** Default radius in world units for `THREE.Points` converted into ray-traced micro-quads (default `0.025`). */
-  pointSizeScale?: number;
   /** Default half-width in world units for `THREE.Line` / `THREE.LineSegments` converted into ray-traced ribbons (default `0.006`). */
   lineThickness?: number;
   /**
@@ -397,7 +395,10 @@ export interface CompiledNodeMaterial {
   particle: CompiledParticleFunction | null;
 }
 
-/** A sprite node material's placement as a particle function of the engine (docs/MATERIAL_FUNCTIONS.md). */
+/**
+ * Where an object's quads are as a particle function of the engine (docs/MATERIAL_FUNCTIONS.md): a sprite node
+ * material's placement, or the points of a `THREE.Points`.
+ */
 export interface CompiledParticleFunction {
   /** The function's name: a hash of its code. */
   name: string;
@@ -409,8 +410,11 @@ export interface CompiledParticleFunction {
   params(frame: NodeMaterialFrame): number[];
   /** vec4s of data a particle has (`engine.particleData`): the attributes that are a value of each instance. 0: none. */
   rows: number;
-  /** The data of `count` particles of the object, `rows` vec4 each. */
-  data(object: import("three").Object3D, count: number): Float32Array;
+  /**
+   * The data of `count` particles of the object, `rows` vec4 each. `element(k)`: which element of the attributes the
+   * k-th particle is (the points of an indexed geometry: its vertices through the index); the k-th without it.
+   */
+  data(object: import("three").Object3D, count: number, element?: (k: number) => number): Float32Array;
   /** What `data` is made of, as a number that changes when it does (the attributes' versions). */
   dataVersion(object: import("three").Object3D): string;
   /**
@@ -432,9 +436,13 @@ export interface NodeMaterialContext {
    * sprite, a mesh or an instanced mesh): the material's placement is compiled too (`CompiledNodeMaterial.particle`),
    * and what its surface reads of an instance or of the object is carried to the hit by that function.
    * `center`: the object has a sprite's `center`. `rect`: the quad is its geometry's extent in x and y (a mesh's;
-   * a sprite's is one unit about its origin).
+   * a sprite's is one unit about its origin). `points`: the material is a points node material, whose quads have
+   * a size in pixels (its `sizeNode` or `size`, with `sizeAttenuation` as three.js has it) and no `center`.
+   * `vertices`: the object is a `THREE.Points`, a quad each vertex: every attribute of the geometry (all in
+   * `instanced`) is a value of each quad, a quad is where its `position` is unless a positionNode says, and those
+   * drawn are the geometry's `drawRange`.
    */
-  particles?: { center: boolean; rect: boolean };
+  particles?: { center: boolean; rect: boolean; points?: boolean; vertices?: boolean };
 }
 
 export type NodeMaterialCompiler = (material: import("three").Material, context?: NodeMaterialContext) => CompiledNodeMaterial;
