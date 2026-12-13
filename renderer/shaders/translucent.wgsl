@@ -59,9 +59,37 @@
     return t;
 }
 
+// What a pixel shows of a particle drawn wider than it is (particles.wgsl `pixel_wide`), its middle at `x` across the
+// drawn quad (0..1), the particle `kept` of the quad's width: the particle under a tent two pixels wide. A tent as
+// high as the particle is wide while that is under a pixel, then one with a flat top; over the quad's width it comes
+// to `kept`, and two pixels a pixel apart get what one in the middle would.
+@if(hwrt) fn drawn_share(x: f32, kept: f32) -> f32 {
+    if (kept >= 1.0) { return 1.0; }
+    let top = max(2.0 * kept - 1.0, 0.0);
+    return min(2.0 * kept, 1.0) * clamp((1.0 - abs(2.0 * x - 1.0)) / (1.0 - top), 0.0, 1.0);
+}
+
+// log2 of a particle's uv per metre the way they are densest (a streak's: across it), where a mesh has the mean of the
+// two ways (`mesh_density`): a pixel as wide as a streak holds the whole width of its picture, however long the
+// streak is. Of the particle itself, which is `kept` of the drawn quad along u and along v. (`d1`, `d2`: the uv's
+// change along the triangle's edges. The uv's change per metre, squared, is a form on its plane; its larger
+// eigenvalue.)
+@if(hwrt) fn particle_density(e1: vec3<f32>, e2: vec3<f32>, d1: vec2<f32>, d2: vec2<f32>, kept: vec2<f32>) -> f32 {
+    let g11 = dot(e1, e1);
+    let g12 = dot(e1, e2);
+    let g22 = dot(e2, e2);
+    let det = g11 * g22 - g12 * g12;
+    if (det < 1e-24) { return 0.0; }
+    let k = max(kept, vec2<f32>(1.0 / 4095.0));
+    let a11 = (d1.x * d1.x * g22 - 2.0 * d1.x * d2.x * g12 + d2.x * d2.x * g11) / (det * k.x * k.x);
+    let a22 = (d1.y * d1.y * g22 - 2.0 * d1.y * d2.y * g12 + d2.y * d2.y * g11) / (det * k.y * k.y);
+    let a12 = (d1.x * d1.y * g22 - (d1.x * d2.y + d2.x * d1.y) * g12 + d2.x * d2.y * g11) / (det * k.x * k.y);
+    return 0.5 * log2(max(0.5 * (a11 + a22) + sqrt(0.25 * (a11 - a22) * (a11 - a22) + a12 * a12), 1e-30));
+}
+
 // Material of a translucent particle at a hit of `tacc` (its primitive, its instance's record, barycentrics b):
-// colour, opacity and emission after maps and its material function.
-@if(hwrt) fn particle_material(prim: u32, inst: u32, b: vec2<f32>, view: vec3<f32>, lod: f32) -> MatOut {
+// colour, opacity and emission after maps and its material function. `width`: log2 of the pixel's width there, m.
+@if(hwrt) fn particle_material(prim: u32, inst: u32, b: vec2<f32>, view: vec3<f32>, width: f32) -> MatOut {
     // Its system's mesh: the triangles from the instance's record's first, one section; its particle's object from
     // the instance's first.
     let rec = instance_at(inst);
@@ -71,7 +99,19 @@
     a.x = inst_x(rec.info, a.x);
     let m = material_at(material_of(a, inst));
     let uv = mesh_uv(a, m, b.x, b.y);
-    let tl = mesh_lod(mesh_density(td.e1, td.e2, a, m), 1.0, 1.0) + lod - LOD_BIAS;
+    // The particle's shares of its drawn quad (particles.wgsl), and where on the quad the hit is (its own uv, 0..1).
+    let shares = max(object_at(object_of(a) * OBJECT_STRIDE + 1u).w, 0.0);
+    let kept = vec2<f32>(floor(shares / 4096.0), shares - 4096.0 * floor(shares / 4096.0)) / 4095.0;
+    let uv0 = vec2<f32>(a.n0.w, a.n1.w);
+    let d1 = vec2<f32>(a.n2.w, a.uv.x) - uv0;
+    let d2 = a.uv.yz - uv0;
+    let at = uv0 + d1 * b.x + d2 * b.y;
+    // The footprint on the quad, as a surface's (`MatIn.lod`): longer where the quad is turned from the view.
+    let nq = cross(td.e1, td.e2);
+    let nl = dot(nq, nq);
+    let lod = width - 0.5 * log2(select(1.0, max(abs(dot(nq, view)) * inverseSqrt(nl), 1e-3), nl > 1e-30));
+    let ud = particle_density(td.e1, td.e2, d1 * m.uv.xy, d2 * m.uv.xy, kept);
+    let tl = ud + lod - LOD_BIAS;
     var r = mat_base(m);
     if (has(F_TEX) && m.tex0.x >= 0) {
         let c = tex(m.tex0.x, uv, tl);
@@ -80,8 +120,11 @@
     }
     r.emissive = emission(m, uv, tl) * obj_power(a);
     if (has(F_FUNC) && m.tex1.w > 0) {
-        r = translucent_material_function(m.tex1.w - 1, mat_in_at(ti, inst, 0u, b.x, b.y, view, lod), m, r);
+        var i = mat_in_at(ti, inst, 0u, b.x, b.y, view, lod);
+        i.uvd = ud;
+        r = translucent_material_function(m.tex1.w - 1, i, m, r);
     }
+    r.opacity *= drawn_share(at.x, kept.x) * drawn_share(at.y, kept.y);
     // (This pass draws what the camera sees.)
     r.emissive *= no_tonemap_scale(m);
     return r;
@@ -159,8 +202,11 @@ fn translucent(@builtin(global_invocation_id) gid: vec3<u32>) {
     var tr = 1.0;
     var train = live && rng1(rng_dim(D_CACHE)) < TPS.misc.x;
     let foot = 2.0 * P.cam_pos.w / f32(h);
+    // (Live a pixel has this one ray, through its middle, and the particles no history: what it shows is its whole
+    // width's, without the sharpening the lookups have where a picture is the sum of many rays, LOD_BIAS.)
+    let whole = select(0.0, LOD_BIAS, live);
     for (var k = 0u; k < n; k++) {
-        let r = particle_material(lp[k], lc[k], lb[k], -d, log2(max(lt[k] * foot, 1e-7)));
+        let r = particle_material(lp[k], lc[k], lb[k], -d, log2(max(lt[k] * foot, 1e-7)) + whole);
         let alpha = clamp(r.opacity, 0.0, 1.0);
         if (alpha <= 0.0) { continue; }
         let x = o + d * lt[k];

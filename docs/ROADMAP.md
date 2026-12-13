@@ -4598,6 +4598,23 @@ dynamic-resolution floor, 60 Hz camera input.
   - What it costs in time (an M4, with the next entry's change in as well): a rainy night street at 1280 x 720,
     render scale 0.4, 0.1 to 1.4 ms a frame more on 20 to 22, the paths 0.3 to 0.5 of it; a scene without such
     materials as before (31.7 and 31.8 ms).
+- A translucent particle thinner than a pixel (2026-12-13, after it). Live, the translucency pass has one ray a
+  pixel, through its middle (a traced pixel, below full resolution): a streak of rain thinner than that was found
+  or missed, a row of dots that came and went. A lattice of streaks a tenth of a pixel wide read 1.292 nits for
+  1.18 (1.225 at half the resolution): the lattice's luck.
+  - The particle pass draws such a particle as a pixel shows it under a tent two pixels wide: its quad two pixels
+    wide, in the plane at its depth, and the translucency pass makes it fainter by as much, most along its middle
+    (particles.wgsl `pixel_wide`, translucent.wgsl `drawn_share`). The two pixels beside a streak's line share
+    what it covers of one: 10.06 nits every row for 10.08, 1.165 over the region (1.153 at half the resolution;
+    the streaks' ends are still found or missed). A box one pixel wide was tried first: its light was right, and a
+    slanted streak was steps.
+  - A material function in that pass sees the pixel as its footprint (live without the lookups' sharpening: the
+    pass has no history to average it) and the particle's own size the way its uv are densest, so `RainCurtain`'s
+    profile across a streak gives way to its mean where the pixel holds all of it.
+  - Offline the pass has many rays a pixel and draws the particles as they are (`translucent/thin`: 1.181).
+  - The particle's shares of its drawn quad are in its object's record, where an object of the scene's has the
+    time of its last power edit (which nothing reads of a translucent particle).
+  - Tests: `translucent/thin`, `thin-live`, `thin-half-live`.
 
 ## 4. Dev loop (the 300 ms rule)
 

@@ -669,8 +669,9 @@ fn emissive_material_function(f: i32, i: MatIn, m: Material, base: MatOut) -> Ma
 // @material-functions-end
 
 fn object_of(a: TriAttr) -> u32 { return bitcast<u32>(a.x.y); }
-// vec4s per object (scene.rs OBJECT_STRIDE): (pivot, power), (bounds size, time of the last power edit), per-instance
-// data (`MatIn.custom`).
+// vec4s per object (scene.rs OBJECT_STRIDE): (pivot, power), (bounds size, time of the last power edit; a translucent
+// particle's: its shares of its drawn quad, particles.wgsl `pixel_wide`), per-instance data
+// (`MatIn.custom`).
 override OBJECT_STRIDE: u32 = select(3u, 4u, (FEAT & F_TINT) != 0u);
 // An instanced object's instance colour (three.js `instanceColor`), white for every other object.
 fn obj_tint(oi: u32) -> vec3<f32> { return object_at(oi * OBJECT_STRIDE + 3u).rgb; }

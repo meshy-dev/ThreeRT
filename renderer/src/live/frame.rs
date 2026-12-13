@@ -698,7 +698,8 @@ impl LiveCore {
                     _ => None,
                 };
                 let blas_ts = self.profile.as_ref().map(|p| (&p.queries, n * 2 + 2));
-                g.run_particles(&self.sc.up, cam.pos.to_array(), cam.fwd.to_array(), shader_time(self.time), self.frame_dt, b.time[2], b.time[1], &mut e, pass_ts, blas_ts);
+                // (The translucency pass draws per traced pixel: `tl` below.)
+                g.run_particles(&self.sc.up, cam.pos.to_array(), cam.fwd.to_array(), shader_time(self.time), self.frame_dt, b.time[2], b.time[1], 2.0 * cam.tan_half_fov / ih as f32, &mut e, pass_ts, blas_ts);
             }
             // The particles' emitters in the light list, where the passes above placed them.
             if let (Some(f), 0) = (&self.sc.up.fills.particles, k) {

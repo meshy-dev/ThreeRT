@@ -1509,7 +1509,7 @@ impl Gpu {
                         p.copy_from_slice(&ps.params);
                         // (A system hidden at build runs nothing: its quads stay collapsed at the node.)
                         // (Its mesh's first vertex: four a particle.)
-                        ParticleSystemGpu { a: [ix.meshes[ps.mesh as usize].0, if ps.hidden { 0 } else { ps.count }, ps.object, ps.func], b: [ps.seed, ix.meshes[ps.mesh as usize].0 - ix.dynamic.0, 0, 0], c: [o[0], o[1], o[2], 0.0], p, d: ps.custom }
+                        ParticleSystemGpu { a: [ix.meshes[ps.mesh as usize].0, if ps.hidden { 0 } else { ps.count }, ps.object, ps.func], b: [ps.seed, ix.meshes[ps.mesh as usize].0 - ix.dynamic.0, ps.translucent as u32, 0], c: [o[0], o[1], o[2], 0.0], p, d: ps.custom }
                     })
                     .collect();
                 // COPY_DST: pivot updates (`set_particle_pivot`).
@@ -1788,11 +1788,12 @@ impl Gpu {
         let (w, h) = (scene.width, scene.height);
         let up = self.upload(scene, &self.accum_buffer(w, h), nodes, emitters, emitter_tris, emitter_runs, light_tree, env, env_cdf, energy, timings)?;
         let pipeline = self.pipeline(&up.kernel, false);
-        // Particles: placed once, at the scene time and camera.
+        // Particles: placed once, at the scene time and camera. (As they are, however thin: many rays a pixel find
+        // what one of them covers of it.)
         if up.particles.is_some() {
             let mut e = d.create_command_encoder(&Default::default());
             let (c, f) = (base.cam_pos, base.cam_fwd);
-            self.run_particles(&up, [c[0], c[1], c[2]], [f[0], f[1], f[2]], base.time[0], 1.0 / 60.0, base.time[2], base.time[1], &mut e, None, None);
+            self.run_particles(&up, [c[0], c[1], c[2]], [f[0], f[1], f[2]], base.time[0], 1.0 / 60.0, base.time[2], base.time[1], 0.0, &mut e, None, None);
             self.queue.submit([e.finish()]);
         }
         // Stateful particles: simulated from the scene's start to its time at 60 steps a second (the spawns of the game's

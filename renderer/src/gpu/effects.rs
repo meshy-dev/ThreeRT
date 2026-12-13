@@ -351,10 +351,13 @@ pub(super) fn particle_source(scene: &Scene) -> String {
 
 impl Gpu {
     /// The particle pass (scene time, camera, frame time, rain, wetness), then the systems' BLASes and the TLAS rebuilt.
+    /// `pixel`: a pixel of the translucency pass's grid at one metre from the camera, m (2 tan(fov / 2) / its height):
+    /// a translucent particle thinner than two of them is drawn two wide and as much fainter (particles.wgsl `pixel_wide`).
+    /// 0 where the pass has many rays a pixel (offline): the particles are drawn as they are.
     /// `pass_ts`: timestamps (q, q + 1) around the particle pass; `blas_ts`: (q, q + 1) around the BLAS build (the end of
     /// an empty pass before it, the beginning of one after it).
     #[allow(clippy::too_many_arguments)]
-    pub fn run_particles(&self, up: &Uploaded, cam: [f32; 3], fwd: [f32; 3], time: f32, dt: f32, rain: f32, wetness: f32, e: &mut wgpu::CommandEncoder, pass_ts: Option<(&wgpu::QuerySet, u32)>, blas_ts: Option<(&wgpu::QuerySet, u32)>) {
+    pub fn run_particles(&self, up: &Uploaded, cam: [f32; 3], fwd: [f32; 3], time: f32, dt: f32, rain: f32, wetness: f32, pixel: f32, e: &mut wgpu::CommandEncoder, pass_ts: Option<(&wgpu::QuerySet, u32)>, blas_ts: Option<(&wgpu::QuerySet, u32)>) {
         let (Some(p), Some(accel)) = (&up.particles, &up.accel) else { return };
         // Systems hidden in place: collapsed by last frame's pass, now idle (count 0); every system idle: no pass, no
         // BLAS builds (their quads stay collapsed).
@@ -384,7 +387,7 @@ impl Gpu {
             }
         }
         let first = if p.fresh.replace(false) { 1.0 } else { 0.0 };
-        let v = [cam[0], cam[1], cam[2], time, fwd[0], fwd[1], fwd[2], dt, rain, wetness, first, 0.0];
+        let v = [cam[0], cam[1], cam[2], time, fwd[0], fwd[1], fwd[2], dt, rain, wetness, first, pixel];
         self.queue.write_buffer(&p.params, 0, bytemuck::cast_slice(&v));
         {
             let tw = pass_ts.map(|(q, i)| wgpu::ComputePassTimestampWrites { query_set: q, beginning_of_pass_write_index: Some(i), end_of_pass_write_index: Some(i + 1) });

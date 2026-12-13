@@ -233,10 +233,20 @@ A particle node whose material is `transparent` (three.js's flag) is drawn by th
 - **Over the image.** Per output pixel, after the temporal filter (live) or over the converged image (offline), a ray
   goes as far as the opaque surface the pixel shows. Then:
   - nothing behind a wall shows;
-  - the 4 nearest particle hits are blended front to back (ordered blending, not weighted OIT);
+  - the 8 nearest particle hits are blended front to back (ordered blending, not weighted OIT);
   - there is no history, so nothing trails.
 - **Material.** The material's colour, maps and opacity (map alpha × `opacity`, or the material function's
   `o.opacity`) and its function, with `i.custom` per particle. Emission adds as usual.
+- **Thinner than a pixel.** Live, the pass has one ray a pixel, through its middle (a traced pixel, below full
+  resolution), and a streak of rain thinner than that would be found by it or missed: dots that come and go. A
+  particle thinner (or shorter) than two pixels is drawn as a pixel shows it under a tent two pixels wide instead:
+  its quad two pixels wide, fainter by as much, most along its middle. What it covers of the picture stays what it
+  was, and the two pixels beside a streak's line share it by where the line is, so a slanted streak has no steps. A
+  material function sees the pixel as its footprint (`i.lod`) and the particle's own size in `i.uvd` (its denser
+  way, a streak's across it), so a profile across a streak can give way to its mean where the pixel holds all of
+  it: `mix(0.5, profile, detail_kept(pixel_footprint(i).major * exp2(i.uvd), 1.0))`, as `RainCurtain`'s does.
+  Offline the pass has many rays a pixel and draws the particles as they are. (`translucent/thin`, `thin-live`,
+  `thin-half-live`.)
 - **Lighting.** Non-directional: `base × L + emissive`, where L is the mean radiance arriving at the hit from all
   directions, i.e. what a white isotropic scatterer there sends back (UE's "volumetric non-directional" translucency
   lighting).

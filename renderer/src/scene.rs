@@ -23,7 +23,8 @@ pub const TRI_NO_SHADOW: u32 = 1;
 /// Alpha-tested triangle (cutout material): traversal runs an any-hit test.
 pub const TRI_MASKED: u32 = 2;
 /// vec4s per object in the objects table (pathtrace.wgsl `OBJECT_STRIDE`): (pivot, power), (bounds size, time of the
-/// last power edit), per-instance data (`custom`); in a scene with instance colours (`Scene::tinted`, the kernel's
+/// last power edit; a translucent particle's: its shares of its drawn quad, particles.wgsl
+/// `pixel_wide`), per-instance data (`custom`); in a scene with instance colours (`Scene::tinted`, the kernel's
 /// F_TINT) a 4th, (colour, -): an instanced object's instance colour (`InstanceTable`), white otherwise. Other scenes
 /// keep the 3 and the kernel as they were.
 pub fn object_stride(tinted: bool) -> usize {

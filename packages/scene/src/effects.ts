@@ -44,7 +44,10 @@ const RAIN = new ParticleFunction("rain_curtain", {
 const RAIN_SURFACE = new MaterialFunction("rain_streak", {
   params: { Color: [0.55, 0.58, 0.62, 0], Emissive: [0.025, 0.025, 0.03, 0] },
   code: `
-    let prof = pow(clamp(sin(i.uv.y * 3.14159265), 0.0, 1.0), 0.8) * clamp(1.0 - abs(i.uv.x - 0.5) * 2.0, 0.0, 1.0);
+    // Across the streak, over the pixel's footprint: far off a streak is thinner than a pixel and is drawn two pixels
+    // wide, and the pixel shows the whole of the profile, its mean, wherever its ray meets the quad.
+    let across = mix(0.5, clamp(1.0 - abs(i.uv.x - 0.5) * 2.0, 0.0, 1.0), detail_kept(pixel_footprint(i).major * exp2(i.uvd), 1.0));
+    let prof = pow(clamp(sin(i.uv.y * 3.14159265), 0.0, 1.0), 0.8) * across;
     o.opacity = clamp(prof * i.custom.x, 0.0, 1.0);
     o.base = $Color.rgb;
     o.emissive = $Emissive.rgb;`,
