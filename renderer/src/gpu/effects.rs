@@ -126,23 +126,14 @@ pub struct GridsGpu {
     pub(super) step: std::cell::Cell<u32>,
 }
 
-/// grid_sim.wgsl with the scene's grid programs (`fn gp_<name>`) and their dispatch.
-pub(super) fn grid_sim_source(programs: &[(String, String, String)]) -> String {
+/// grid_sim.wgsl with the scene's grid programs (`fn gp_<name>`) and their dispatch: the programs `kept` says, by
+/// their numbers (a grid of another keeps its cells as they are).
+pub(super) fn grid_sim_source(programs: &[(String, String, String)], kept: &dyn Fn(usize) -> bool) -> String {
     let base = include_str!("../../shaders/grid_sim.wgsl");
     let mut f = String::new();
-    let mut seen = std::collections::HashSet::new();
-    for (_, _, helpers) in programs {
-        if !helpers.is_empty() && seen.insert(helpers.clone()) {
-            f.push_str(helpers);
-            f.push('\n');
-        }
-    }
-    for (_, code, _) in programs {
-        f.push_str(code);
-        f.push('\n');
-    }
+    code_of(programs, kept, &mut f);
     f.push_str("fn grid_program(f: u32, s: Cell, i: CIn, p: array<vec4<f32>, 8>) -> Cell {\n    switch f {\n");
-    for (k, (id, _, _)) in programs.iter().enumerate() {
+    for (k, (id, _, _)) in programs.iter().enumerate().filter(|&(k, _)| kept(k)) {
         f.push_str(&format!("        case {k}u {{ return gp_{id}(s, i, p); }}\n"));
     }
     f.push_str("        default { return s; }\n    }\n}\n");
@@ -182,6 +173,11 @@ const SKIN_JOB: u64 = std::mem::size_of::<SkinJob>() as u64;
 /// skin.wgsl with a scene's vertex functions (`Scene::vertex_fns`: name, code, helpers) in place of the one that moves
 /// nothing: their helpers, the functions, and `vertex_function`, which calls the one a job names (the first is 1).
 pub fn skin_wgsl(vertex_fns: &[(String, String, String)]) -> String {
+    skin_wgsl_of(vertex_fns, &|_| true)
+}
+
+/// `skin_wgsl` with the functions `kept` says, by their places in `vertex_fns` (a mesh of another is not moved by it).
+pub(super) fn skin_wgsl_of(vertex_fns: &[(String, String, String)], kept: &dyn Fn(usize) -> bool) -> String {
     let template = include_str!("../../shaders/skin.wgsl");
     if vertex_fns.is_empty() {
         return template.to_string();
@@ -189,14 +185,9 @@ pub fn skin_wgsl(vertex_fns: &[(String, String, String)]) -> String {
     let (begin, end) = ("// @vertex-functions-begin", "// @vertex-functions-end");
     let (a, b) = (template.find(begin).expect("skin.wgsl has the marker"), template.find(end).expect("skin.wgsl has the marker"));
     let mut out = String::from(&template[..a]);
-    for (_, code, helpers) in vertex_fns {
-        out.push_str(helpers);
-        out.push('\n');
-        out.push_str(code);
-        out.push('\n');
-    }
+    code_of(vertex_fns, kept, &mut out);
     out.push_str("fn vertex_function(f: u32, i: VertIn, mp: array<vec4<f32>, 8>) -> vec3<f32> {\n    switch f {\n");
-    for (k, (name, _, _)) in vertex_fns.iter().enumerate() {
+    for (k, (name, _, _)) in vertex_fns.iter().enumerate().filter(|&(k, _)| kept(k)) {
         out.push_str(&format!("        case {}u: {{ return vf_{name}(i, mp); }}\n", k + 1));
     }
     out.push_str("        default: { return i.p; }\n    }\n}\n");
@@ -339,30 +330,32 @@ pub struct GpuParticlesGpu {
     pub(super) light_sampled: Vec<(bool, u32)>,
 }
 
-/// gpu_particles.wgsl with the scene's particle programs (`fn pe_` / `pu_<name>`) and their dispatch.
-pub(super) fn gpu_particle_source(scene: &Scene) -> String {
+/// gpu_particles.wgsl with the scene's particle programs (`fn pe_` / `pu_<name>`) and their dispatch: the programs
+/// `kept` says, by their numbers (a system of another emits nothing).
+pub(super) fn gpu_particle_source(programs: &[(String, String, String, String)], kept: &dyn Fn(usize) -> bool) -> String {
     let base = include_str!("../../shaders/gpu_particles.wgsl");
     let mut f = String::new();
     let mut seen = std::collections::HashSet::new();
-    for (_, _, _, helpers) in &scene.particle_programs {
-        if !helpers.is_empty() && seen.insert(helpers.clone()) {
+    let programs = || programs.iter().enumerate().filter(|&(k, _)| kept(k));
+    for (_, (_, _, _, helpers)) in programs() {
+        if !helpers.is_empty() && seen.insert(helpers.as_str()) {
             f.push_str(helpers);
             f.push('\n');
         }
     }
-    for (_, emit, update, _) in &scene.particle_programs {
+    for (_, (_, emit, update, _)) in programs() {
         f.push_str(emit);
         f.push('\n');
         f.push_str(update);
         f.push('\n');
     }
     f.push_str("fn particle_emit(f: u32, i: EIn, p: array<vec4<f32>, 8>) -> PState {\n    switch f {\n");
-    for (k, (id, ..)) in scene.particle_programs.iter().enumerate() {
+    for (k, (id, ..)) in programs() {
         f.push_str(&format!("        case {k}u {{ return pe_{id}(i, p); }}\n"));
     }
     f.push_str("        default { var s: PState; s.pos = i.at; s.life = 0.0; return s; }\n    }\n}\n");
     f.push_str("fn particle_update(f: u32, s: PState, i: UIn, p: array<vec4<f32>, 8>) -> PState {\n    switch f {\n");
-    for (k, (id, ..)) in scene.particle_programs.iter().enumerate() {
+    for (k, (id, ..)) in programs() {
         f.push_str(&format!("        case {k}u {{ return pu_{id}(s, i, p); }}\n"));
     }
     f.push_str("        default { return s; }\n    }\n}\n");
@@ -371,23 +364,24 @@ pub(super) fn gpu_particle_source(scene: &Scene) -> String {
     format!("{RECORDS}{head}{f}{tail}")
 }
 
-/// particles.wgsl with the scene's particle functions (`fn pf_<name>`) and their dispatch.
-pub(super) fn particle_source(scene: &Scene) -> String {
+/// The scene's particle programs as their module's check sees them: each is its two functions.
+pub(super) fn gpu_particle_functions(programs: &[(String, String, String, String)]) -> Functions<'_> {
+    Functions {
+        kind: "particle program",
+        cost: "its systems emit nothing",
+        names: programs.iter().map(|(name, ..)| name.as_str()).collect(),
+        parts: programs.iter().map(|(name, emit, update, helpers)| Part { calls: vec![format!("pe_{name}"), format!("pu_{name}")], texts: vec![emit, update, helpers] }).collect(),
+    }
+}
+
+/// particles.wgsl with the scene's particle functions (`fn pf_<name>`) and their dispatch: the functions `kept` says,
+/// by their numbers (the particles of another are not drawn).
+pub(super) fn particle_source(fns: &[(String, String, String)], kept: &dyn Fn(usize) -> bool) -> String {
     let base = include_str!("../../shaders/particles.wgsl");
     let mut functions = String::new();
-    let mut seen = std::collections::HashSet::new();
-    for (_, _, helpers) in &scene.particle_fns {
-        if !helpers.is_empty() && seen.insert(helpers.clone()) {
-            functions.push_str(helpers);
-            functions.push('\n');
-        }
-    }
-    for (_, code, _) in &scene.particle_fns {
-        functions.push_str(code);
-        functions.push('\n');
-    }
+    code_of(fns, kept, &mut functions);
     functions.push_str("fn particle_function(f: u32, i: PIn, p: array<vec4<f32>, 8>) -> POut {\n    switch f {\n");
-    for (k, (id, _, _)) in scene.particle_fns.iter().enumerate() {
+    for (k, (id, _, _)) in fns.iter().enumerate().filter(|&(k, _)| kept(k)) {
         functions.push_str(&format!("        case {k}u {{ return pf_{id}(i, p); }}\n"));
     }
     functions.push_str("        default { return POut(i.pivot, vec3<f32>(0.0), vec3<f32>(0.0), false, vec4<f32>(0.0)); }\n    }\n}\n");
@@ -1013,9 +1007,12 @@ impl Gpu {
             })
             .collect::<Vec<_>>();
         let pipeline = made.iter().any(|g| g.sim.is_some()).then(|| {
-            let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("grid sim"), source: wgpu::ShaderSource::Wgsl(grid_sim_source(programs).into()) });
             let layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("grid sim"), bind_group_layouts: &[Some(&self.grid_layout)], immediate_size: 0 });
-            d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("grid sim"), layout: Some(&layout), module: &module, entry_point: Some("grid_sim"), compilation_options: Default::default(), cache: self.cache() })
+            let fns = Functions::of("grid program", "its grids keep their cells as they are", "gp_", programs);
+            made_of(d, &fns, &|kept| grid_sim_source(programs, kept), &|wgsl| self.compiler.takes(wgsl, &[]), &|wgsl| {
+                let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("grid sim"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) });
+                d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("grid sim"), layout: Some(&layout), module: &module, entry_point: Some("grid_sim"), compilation_options: Default::default(), cache: self.cache() })
+            })
         });
         let programs = if pipeline.is_some() { programs.to_vec() } else { vec![] };
         Some(GridsGpu { atlas, pipeline, programs, grids: made, step: std::cell::Cell::new(0) })
@@ -1126,8 +1123,11 @@ impl Gpu {
     /// leaves again.
     pub(super) fn skin_pass(&self, scene: &Scene, vertices: &wgpu::Buffer, tree: Option<(&wgpu::Buffer, &wgpu::Buffer)>) -> SkinGpu {
         let d = &self.device;
-        let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("skin"), source: wgpu::ShaderSource::Wgsl(skin_wgsl(&scene.vertex_fns).into()) });
-        let pipeline = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("skin"), layout: None, module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: self.cache() });
+        let fns = Functions::of("vertex function", "its meshes are not moved by it", "vf_", &scene.vertex_fns);
+        let pipeline = made_of(d, &fns, &|kept| skin_wgsl_of(&scene.vertex_fns, kept), &|wgsl| self.compiler.takes(wgsl, &[]), &|wgsl| {
+            let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("skin"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) });
+            d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("skin"), layout: None, module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: self.cache() })
+        });
         // The models' vertices one model after another (`indexed::Indexed::skins`).
         let ix = &scene.indexed;
         let mut source_first = vec![];

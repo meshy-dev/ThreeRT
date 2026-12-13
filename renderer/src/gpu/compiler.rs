@@ -139,6 +139,11 @@ pub fn wesl_wgsl(src: &str, flags: &[(&str, bool)], constants: &[(String, u32)])
 
 /// `wesl_wgsl`, with what did not compile as an error.
 pub fn try_wesl_wgsl(src: &str, flags: &[(&str, bool)], constants: &[(String, u32)]) -> Result<wesl::syntax::TranslationUnit, String> {
+    wesl_unit(src, flags, constants).map_err(|e| format!("the kernel's WESL: {e}"))
+}
+
+/// `wesl_wgsl`, with what did not compile as the compiler says it.
+fn wesl_unit(src: &str, flags: &[(&str, bool)], constants: &[(String, u32)]) -> Result<wesl::syntax::TranslationUnit, wesl::Error> {
     use wesl::{syntax::ModulePath, CompileOptions, Feature, Features};
     let mut features = Features { default: Feature::Error, ..Default::default() };
     for &(name, on) in flags {
@@ -148,7 +153,62 @@ pub fn try_wesl_wgsl(src: &str, flags: &[(&str, bool)], constants: &[(String, u3
     let resolver = KernelResolver { src, constants };
     let options = CompileOptions { imports: true, condcomp: true, strip: false, validate: false, sourcemap: false, mangler: wesl::ManglerKind::None, features, ..Default::default() };
     let path: ModulePath = "package::kernel".parse().expect("a module path");
-    wesl::compile(&path, &options, &resolver).map(|r| r.syntax).map_err(|e| format!("the kernel's WESL: {e}"))
+    wesl::compile(&path, &options, &resolver).map(|r| r.syntax)
+}
+
+/// `src` (a module of no flags and no constants) as WESL reads it, or what WESL says against it and where.
+pub fn wesl_reads(src: &str) -> Result<(), Fault> {
+    wesl_unit(src, &[], &[]).map(|_| ()).map_err(|e| wesl_fault(e, src))
+}
+
+/// What WESL said against a kernel's text `src`, and where.
+fn wesl_fault(e: wesl::Error, src: &str) -> Fault {
+    let message = format!("the kernel's WESL: {e}");
+    let d = e.diagnostic();
+    // (A place is one of the kernel's text unless the compiler says it is another module's: its constants'.)
+    let kernel = d.detail.module_path.as_ref().is_none_or(|p| p.components == ["kernel"]);
+    let place: Vec<usize> = d.detail.span.filter(|_| kernel).map(|span| span.start).into_iter().collect();
+    Fault::at(message, d.detail.declaration.clone().filter(|_| kernel), &place, src)
+}
+
+/// A kernel's WGSL from its text for a variant (`try_kernel_wgsl`), then as `device` would take it for a pipeline
+/// given `constants`.
+fn compiled(src: &str, v: &KernelVariant, device: Option<&DeviceCompiler>, constants: &[(&'static str, f64)]) -> Result<String, Fault> {
+    let mut unit = wesl_unit(src, &v.flags(), &v.constants()).map_err(|e| wesl_fault(e, src))?;
+    if v.guard.is_some() {
+        guard_loops(&mut unit);
+    }
+    let wgsl = unit.to_string();
+    if let Some(device) = device {
+        device.check(&wgsl, constants)?;
+    }
+    Ok(wgsl)
+}
+
+/// `source` (the kernel as written) with `code` between a pair of its markers, where there is any.
+fn spliced(source: &str, marker: &str, code: &str) -> String {
+    if code.is_empty() {
+        return source.to_string();
+    }
+    let (head, rest) = source.split_once(&format!("// @{marker}-begin")).unwrap();
+    let (_, tail) = rest.split_once(&format!("// @{marker}-end")).unwrap();
+    format!("{head}{code}{tail}")
+}
+
+/// The WGSL of kernel `k` for variant `v`, made of `source` and as many of the scene's functions as compile
+/// (`checked`), and what it is made without, each with the compiler's reason (`None`: every function, where the fault
+/// is nobody's by name). A material whose function is left out is drawn as its numbers say, a volume is empty, a
+/// geometry is not hit.
+pub(super) fn checked_wgsl(source: &str, k: &Kernel, v: &KernelVariant, device: Option<&DeviceCompiler>) -> (String, Vec<(Option<FunctionId>, String)>) {
+    let (fns, constants) = (&k.sources, k.constants(true));
+    let ids = fns.ids();
+    let parts: Vec<Part> = ids.iter().map(|&id| fns.part(id)).collect();
+    let text = |kept: &dyn Fn(usize) -> bool| {
+        let [material, volume, geometry] = fns.texts(&|id| ids.iter().position(|&i| i == id).is_some_and(kept));
+        spliced(&spliced(&spliced(source, "material-functions", &material), "volume-functions", &volume), "geometry-functions", &geometry)
+    };
+    let (wgsl, left) = checked(&parts, &text, &|src| compiled(src, v, device, &constants));
+    (wgsl.unwrap_or_else(|| kernel_wgsl(source, v)), left.into_iter().map(|(k, why)| (k.map(|k| ids[k]), why)).collect())
 }
 
 /// The modules a kernel's WESL sees: itself, and WESL's `constants` package (`wesl_wgsl`).
@@ -395,6 +455,8 @@ pub(super) type PipelineMap<K, V = wgpu::ComputePipeline> = std::sync::Arc<std::
 #[derive(Clone)]
 pub(super) struct KernelMaker {
     pub(super) device: wgpu::Device,
+    /// What the device's compiler is asked before the device is (`checked_wgsl`).
+    pub(super) compiler: DeviceCompiler,
     pub(super) source: std::sync::Arc<String>,
     /// The kernel as written (`Gpu::module`).
     pub(super) module: wgpu::ShaderModule,
@@ -409,50 +471,66 @@ pub(super) struct KernelMaker {
 }
 
 impl KernelMaker {
-    /// The kernel module for a scene: the shared one, or with its material functions spliced in.
+    /// The kernel module for a scene: the shared one, or with its functions spliced in, those that compile
+    /// (`checked_wgsl`).
     pub(super) fn module(&self, k: &Kernel) -> wgpu::ShaderModule {
         let patches = k.features & F_SOURCE;
-        if patches == 0 && k.functions.is_empty() && k.volume_functions.is_empty() && k.geometry_functions.is_empty() {
+        if patches == 0 && !k.has_functions() {
             return self.module.clone();
         }
         if let Some(m) = self.modules.lock().unwrap().get(&(k.hash, patches)) {
             return m.clone();
         }
-        let splice = |src: &str, marker: &str, code: &str| -> String {
-            if code.is_empty() {
-                return src.to_string();
-            }
-            let (head, rest) = src.split_once(&format!("// @{marker}-begin")).unwrap();
-            let (_, tail) = rest.split_once(&format!("// @{marker}-end")).unwrap();
-            format!("{head}{code}{tail}")
-        };
-        let src = splice(&splice(&splice(&self.source, "material-functions", &k.functions), "volume-functions", &k.volume_functions), "geometry-functions", &k.geometry_functions);
         // The variant: this device's traversal, switches, layout and loop guard, this scene's features.
         let v = KernelVariant { features: patches, guard: loop_guard_of(patches & F_UNITS != 0), ..self.variant };
-        // A scene's functions that do not compile (a game's own WGSL) cost the game its functions, not the
-        // app its renderer: the kernel is made without them, and the game's log says why. (A panic here took
-        // the engine down, and ThreeRT for Android then took the device for one without a renderer.)
-        let wgsl = try_kernel_wgsl(&src, &v).unwrap_or_else(|e| {
-            let msg = format!("this scene's material, volume or geometry functions do not compile, so it is drawn without them: {e}");
-            #[cfg(not(target_arch = "wasm32"))]
-            crate::script::engine_log("error", &msg);
-            #[cfg(target_arch = "wasm32")]
-            eprintln!("{msg}");
-            kernel_wgsl(&self.source, &v)
+        let create = |wgsl: String| unsafe { self.device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor { label: Some("pathtrace+functions"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) }, kernel_checks()) };
+        if !k.has_functions() {
+            return self.modules.lock().unwrap().entry((k.hash, patches)).or_insert(create(kernel_wgsl(&self.source, &v))).clone();
+        }
+        let (wgsl, left) = checked_wgsl(&self.source, k, &v, Some(&self.compiler));
+        for (id, why) in &left {
+            let name = id.map_or("", |id| k.sources.name(id));
+            game_error(&match id {
+                Some(FunctionId::Material(_)) => format!("material function `{name}` does not compile, so its materials are drawn without it: {why}"),
+                Some(FunctionId::Volume(_)) => format!("volume function `{name}` does not compile, so its volumes are empty: {why}"),
+                Some(FunctionId::Geometry(_)) => format!("geometry function `{name}` does not compile, so its objects are not drawn: {why}"),
+                None => format!("this scene's material, volume or geometry functions do not compile, so it is drawn without them: {why}"),
+            });
+        }
+        // What the check passed, the device takes; were it not to (its compiler another than the check's by some
+        // difference of the two), the kernel is made without the functions.
+        let m = taken(&self.device, || create(wgsl)).unwrap_or_else(|e| {
+            game_error(&format!("this device does not take the kernel with this scene's material, volume or geometry functions, so it is drawn without them: {e}"));
+            create(kernel_wgsl(&self.source, &v))
         });
-        let m = unsafe { self.device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor { label: Some("pathtrace+functions"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) }, kernel_checks()) };
         self.modules.lock().unwrap().entry((k.hash, patches)).or_insert(m).clone()
     }
 
     pub(super) fn make(&self, k: &Kernel, live: bool, entry: &str, label: &str, layout: Option<&wgpu::PipelineLayout>, cache: Option<&wgpu::PipelineCache>) -> wgpu::ComputePipeline {
-        let (module, constants) = (self.module(k), k.constants(live));
-        self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(label),
-            layout,
-            module: &module,
-            entry_point: Some(entry),
-            compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() },
-            cache,
+        let constants = k.constants(live);
+        let create = |module: &wgpu::ShaderModule| {
+            self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout,
+                module,
+                entry_point: Some(entry),
+                compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() },
+                cache,
+            })
+        };
+        let module = self.module(k);
+        // (The kernel as written is the engine's own: what the device says against it is not a game's to be told.)
+        if !k.has_functions() {
+            return create(&module);
+        }
+        // A pipeline the device's own compiler does not make of a module with a scene's functions (the driver's
+        // compiler, past the check's reach): the scene's kernel is the one without them from here on, for this
+        // pipeline and for those made after it.
+        taken(&self.device, || create(&module)).unwrap_or_else(|e| {
+            game_error(&format!("this device makes no pipeline `{label}` of the kernel with this scene's material, volume or geometry functions, so it is drawn without them: {e}"));
+            let plain = self.module(&k.without_functions());
+            self.modules.lock().unwrap().insert((k.hash, k.features & F_SOURCE), plain.clone());
+            create(&plain)
         })
     }
 
@@ -751,6 +829,69 @@ pub fn live_bind_group(d: &wgpu::Device, layout: &wgpu::BindGroupLayout, b: &Ker
     }
 }
 
+/// A function of a scene's as the scene carries it: (name, code, helpers).
+pub type Function = (String, String, String);
+
+/// One of a scene's functions: its kind, and its number among the scene's of that kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FunctionId {
+    Material(usize),
+    Volume(usize),
+    Geometry(usize),
+}
+
+/// What a kernel's functions are spliced from: the scene's functions of each kind in the order of their numbers, and
+/// what the material functions' dispatches are made by (`Kernel::material_functions`).
+#[derive(Clone, Default)]
+pub struct KernelFunctions {
+    pub material: std::sync::Arc<[Function]>,
+    /// The functions of translucent particles' materials.
+    pub translucent: std::collections::BTreeSet<i32>,
+    /// The functions of the materials that emit (`scene::emitting_functions`).
+    pub emitting: std::collections::BTreeSet<i32>,
+    pub volume: std::sync::Arc<[Function]>,
+    pub geometry: std::sync::Arc<[Function]>,
+}
+
+impl KernelFunctions {
+    /// The three texts a kernel is spliced with (the material, the volume and the geometry functions, each with its
+    /// dispatch), of the functions `kept` says: the code of another is not there and its dispatch has no case of it,
+    /// so what it would have answered is what the kernel as written answers (a material as its numbers say, a volume
+    /// empty, a geometry no hit).
+    pub(super) fn texts(&self, kept: &dyn Fn(FunctionId) -> bool) -> [String; 3] {
+        // (Functions from a package built before the kernel was WESL, as WESL reads them: `legacy_wgsl`.)
+        [
+            legacy_wgsl(Kernel::material_functions_of(&self.material, &self.translucent, &self.emitting, &|k| kept(FunctionId::Material(k)))),
+            legacy_wgsl(Kernel::volume_functions_of(&self.volume, &|k| kept(FunctionId::Volume(k)))),
+            legacy_wgsl(Kernel::geometry_functions_of(&self.geometry, &|k| kept(FunctionId::Geometry(k)))),
+        ]
+    }
+
+    /// Every function, the material ones first.
+    pub fn ids(&self) -> Vec<FunctionId> {
+        (0..self.material.len()).map(FunctionId::Material).chain((0..self.volume.len()).map(FunctionId::Volume)).chain((0..self.geometry.len()).map(FunctionId::Geometry)).collect()
+    }
+
+    fn function(&self, id: FunctionId) -> Option<(&'static str, &Function)> {
+        match id {
+            FunctionId::Material(k) => self.material.get(k).map(|f| ("mf_", f)),
+            FunctionId::Volume(k) => self.volume.get(k).map(|f| ("vf_", f)),
+            FunctionId::Geometry(k) => self.geometry.get(k).map(|f| ("gf_", f)),
+        }
+    }
+
+    /// A function's name as its scene gave it.
+    pub fn name(&self, id: FunctionId) -> &str {
+        self.function(id).map_or("", |(_, (name, _, _))| name)
+    }
+
+    /// A function as the kernel's check sees it.
+    fn part(&self, id: FunctionId) -> Part<'_> {
+        let (prefix, (name, code, helpers)) = self.function(id).expect("a function of the kernel's");
+        Part { calls: vec![format!("{prefix}{name}")], texts: vec![code, helpers] }
+    }
+}
+
 /// What the path-tracing kernel is specialised on: the scene's feature mask and its material functions (WGSL).
 #[derive(Clone)]
 pub struct Kernel {
@@ -760,6 +901,9 @@ pub struct Kernel {
     pub volume_functions: String,
     /// The scene's geometry functions and their dispatch (pathtrace.wgsl `geometry_function`), spliced like `functions`.
     pub geometry_functions: String,
+    /// What the three texts are made from. A kernel whose functions do not all compile is made from these again,
+    /// without the ones at fault (`checked_wgsl`).
+    pub sources: KernelFunctions,
     pub hash: u64,
     /// The approximations its live pipelines are compiled with (`A_*`; an offline pipeline has none): the device's
     /// (`Gpu::approx`) unless a view sets others.
@@ -780,26 +924,22 @@ impl Kernel {
     /// spliced into the kernel: `shaders` (name, code, helpers) in the order of their numbers; `translucent`: the
     /// functions of translucent particles' materials; `emitting`: those of the materials that emit
     /// (`scene::emitting_functions`).
-    pub(super) fn material_functions(shaders: &[(String, String, String)], translucent: &std::collections::BTreeSet<i32>, emitting: &std::collections::BTreeSet<i32>) -> String {
+    #[cfg(test)]
+    pub(super) fn material_functions(shaders: &[Function], translucent: &std::collections::BTreeSet<i32>, emitting: &std::collections::BTreeSet<i32>) -> String {
+        Kernel::material_functions_of(shaders, translucent, emitting, &|_| true)
+    }
+
+    /// `material_functions` with the functions `kept` says alone (by their numbers, which stay what they are).
+    fn material_functions_of(shaders: &[Function], translucent: &std::collections::BTreeSet<i32>, emitting: &std::collections::BTreeSet<i32>, kept: &dyn Fn(usize) -> bool) -> String {
         let mut functions = String::new();
         if !shaders.is_empty() {
-            let mut seen = std::collections::HashSet::new();
-            for (_, _, helpers) in shaders {
-                if !helpers.is_empty() && seen.insert(helpers.clone()) {
-                    functions.push_str(helpers);
-                    functions.push('\n');
-                }
-            }
-            for (_, code, _) in shaders {
-                functions.push_str(code);
-                functions.push('\n');
-            }
+            code_of(shaders, kept, &mut functions);
             // What a function that reads the clock emits moves with time (a sign that flickers, a screen): its result
             // says so, as one that says `animated` itself does. One that does not read it emits now what it did the
             // frame before, and the views keep their history of it. (What else moves a result, the data its object
             // or its particle carries, the function says.)
             functions.push_str("fn material_function(f: i32, i: MatIn, m: Material, base: MatOut) -> MatOut {\n    switch f {\n");
-            for (k, (id, code, helpers)) in shaders.iter().enumerate() {
+            for (k, (id, code, helpers)) in shaders.iter().enumerate().filter(|&(k, _)| kept(k)) {
                 if [code, helpers].iter().any(|text| crate::fn_text::reads_member(text, "time")) {
                     functions.push_str(&format!("        case {k} {{ var r = mf_{id}(i, m, base); r.animated = r.animated || any(r.emissive > vec3<f32>(0.0)); return r; }}\n"));
                 } else {
@@ -811,7 +951,7 @@ impl Kernel {
             // function in it, the Metal compiler failed on Tokyo's kernel once the city's ground had one (wetLayer).
             functions.push_str("fn translucent_material_function(f: i32, i: MatIn, m: Material, base: MatOut) -> MatOut {\n    switch f {\n");
             for &k in translucent {
-                if let Some((id, _, _)) = shaders.get(k as usize) {
+                if let Some((id, _, _)) = shaders.get(k as usize).filter(|_| kept(k as usize)) {
                     functions.push_str(&format!("        case {k} {{ return mf_{id}(i, m, base); }}\n"));
                 }
             }
@@ -825,7 +965,7 @@ impl Kernel {
             // colours, a sprite's) without its being a light.
             for (name, field) in [("alpha_material_function", "opacity"), ("emissive_material_function", "emissive")] {
                 functions.push_str(&format!("fn {name}(f: i32, i: MatIn, m: Material, base: MatOut) -> MatOut {{\n    switch f {{\n"));
-                for (k, (id, code, _)) in shaders.iter().enumerate() {
+                for (k, (id, code, _)) in shaders.iter().enumerate().filter(|&(k, _)| kept(k)) {
                     if crate::fn_text::writes_field(code, field) && (field != "emissive" || emitting.contains(&(k as i32))) {
                         functions.push_str(&format!("        case {k} {{ return mf_{id}(i, m, base); }}\n"));
                     }
@@ -837,23 +977,13 @@ impl Kernel {
     }
 
     /// A scene's volume functions and their dispatch (pathtrace.wgsl `volume_function`), as they are spliced into the
-    /// kernel: (name, code, helpers) in the order of their numbers.
-    fn volume_functions_of(fns: &[(String, String, String)]) -> String {
+    /// kernel: (name, code, helpers) in the order of their numbers, those `kept` says.
+    fn volume_functions_of(fns: &[Function], kept: &dyn Fn(usize) -> bool) -> String {
         let mut volume_functions = String::new();
         if !fns.is_empty() {
-            let mut seen = std::collections::HashSet::new();
-            for (_, _, helpers) in fns {
-                if !helpers.is_empty() && seen.insert(helpers.clone()) {
-                    volume_functions.push_str(helpers);
-                    volume_functions.push('\n');
-                }
-            }
-            for (_, code, _) in fns {
-                volume_functions.push_str(code);
-                volume_functions.push('\n');
-            }
+            code_of(fns, kept, &mut volume_functions);
             volume_functions.push_str("fn volume_function(f: u32, i: VIn, p: array<vec4<f32>, 8>) -> VOut {\n    switch f {\n");
-            for (k, (id, _, _)) in fns.iter().enumerate() {
+            for (k, (id, _, _)) in fns.iter().enumerate().filter(|&(k, _)| kept(k)) {
                 volume_functions.push_str(&format!("        case {k}u {{ return vf_{id}(i, p); }}\n"));
             }
             volume_functions.push_str("        default { return VOut(0.0, vec3<f32>(1.0), vec3<f32>(0.0)); }\n    }\n}\n");
@@ -861,61 +991,63 @@ impl Kernel {
         volume_functions
     }
 
-    /// This kernel with other volume functions (one that came or changed while the scene runs): another module.
-    pub fn with_volume_functions(&self, fns: &[(String, String, String)]) -> Kernel {
-        use std::hash::{Hash, Hasher};
-        let volume_functions = legacy_wgsl(Kernel::volume_functions_of(fns));
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.functions.hash(&mut h);
-        volume_functions.hash(&mut h);
-        self.geometry_functions.hash(&mut h);
-        Kernel { volume_functions, hash: h.finish(), ..self.clone() }
-    }
-
-    /// This kernel with other material functions (a function added or changed while the scene runs): another module
-    /// (`hash`), the volume and geometry functions as they are.
-    pub fn with_material_functions(&self, shaders: &[(String, String, String)], translucent: &std::collections::BTreeSet<i32>, emitting: &std::collections::BTreeSet<i32>) -> Kernel {
-        use std::hash::{Hash, Hasher};
-        let functions = legacy_wgsl(Kernel::material_functions(shaders, translucent, emitting));
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        functions.hash(&mut h);
-        self.volume_functions.hash(&mut h);
-        self.geometry_functions.hash(&mut h);
-        Kernel { functions, hash: h.finish(), ..self.clone() }
-    }
-
-    pub fn new(scene: &Scene) -> Kernel {
-        // (The translucency pass's functions: those of its particles' materials.)
-        let used: std::collections::BTreeSet<i32> = scene.translucent_mats().iter().filter_map(|&m| scene.materials.get(m as usize)).map(|m| m.tex1[3] - 1).filter(|&f| f >= 0).collect();
-        let functions = Kernel::material_functions(&scene.shaders, &used, &crate::scene::emitting_functions(&scene.materials));
-        let volume_functions = Kernel::volume_functions_of(&scene.volume_fns);
+    /// A scene's geometry functions and their dispatch (pathtrace.wgsl `geometry_function`), likewise.
+    fn geometry_functions_of(fns: &[Function], kept: &dyn Fn(usize) -> bool) -> String {
         let mut geometry_functions = String::new();
-        if !scene.geometry_fns.is_empty() {
-            let mut seen = std::collections::HashSet::new();
-            for (_, _, helpers) in &scene.geometry_fns {
-                if !helpers.is_empty() && seen.insert(helpers.clone()) {
-                    geometry_functions.push_str(helpers);
-                    geometry_functions.push('\n');
-                }
-            }
-            for (_, code, _) in &scene.geometry_fns {
-                geometry_functions.push_str(code);
-                geometry_functions.push('\n');
-            }
+        if !fns.is_empty() {
+            code_of(fns, kept, &mut geometry_functions);
             geometry_functions.push_str("fn geometry_function(f: u32, i: GIn) -> GOut {\n    switch f {\n");
-            for (k, (id, _, _)) in scene.geometry_fns.iter().enumerate() {
+            for (k, (id, _, _)) in fns.iter().enumerate().filter(|&(k, _)| kept(k)) {
                 geometry_functions.push_str(&format!("        case {k}u {{ return gf_{id}(i); }}\n"));
             }
             geometry_functions.push_str("        default { return GOut(-1.0, vec3<f32>(0.0, 1.0, 0.0), 0u, vec2<f32>(0.0)); }\n    }\n}\n");
         }
-        // (Functions from a package built before the kernel was WESL, as WESL reads them: `legacy_wgsl`.)
-        let (functions, volume_functions, geometry_functions) = (legacy_wgsl(functions), legacy_wgsl(volume_functions), legacy_wgsl(geometry_functions));
+        geometry_functions
+    }
+
+    /// The kernel of these features and functions: its texts, and the hash a module of them is kept by.
+    pub fn of(features: u32, sources: KernelFunctions, approx: u32) -> Kernel {
         use std::hash::{Hash, Hasher};
+        let [functions, volume_functions, geometry_functions] = sources.texts(&|_| true);
         let mut h = std::collections::hash_map::DefaultHasher::new();
         functions.hash(&mut h);
         volume_functions.hash(&mut h);
         geometry_functions.hash(&mut h);
-        Kernel { features: features(scene), functions, volume_functions, geometry_functions, hash: h.finish(), approx: A_LIVE }
+        Kernel { features, functions, volume_functions, geometry_functions, sources, hash: h.finish(), approx }
+    }
+
+    /// Whether the scene gave it functions of its own.
+    pub fn has_functions(&self) -> bool {
+        !(self.functions.is_empty() && self.volume_functions.is_empty() && self.geometry_functions.is_empty())
+    }
+
+    /// This kernel without the scene's functions: what is drawn when they cannot be.
+    pub fn without_functions(&self) -> Kernel {
+        Kernel::of(self.features, KernelFunctions::default(), self.approx)
+    }
+
+    /// This kernel with other volume functions (one that came or changed while the scene runs): another module.
+    pub fn with_volume_functions(&self, fns: &[Function]) -> Kernel {
+        Kernel::of(self.features, KernelFunctions { volume: fns.into(), ..self.sources.clone() }, self.approx)
+    }
+
+    /// This kernel with other material functions (a function added or changed while the scene runs): another module
+    /// (`hash`), the volume and geometry functions as they are.
+    pub fn with_material_functions(&self, shaders: &[Function], translucent: &std::collections::BTreeSet<i32>, emitting: &std::collections::BTreeSet<i32>) -> Kernel {
+        Kernel::of(self.features, KernelFunctions { material: shaders.into(), translucent: translucent.clone(), emitting: emitting.clone(), ..self.sources.clone() }, self.approx)
+    }
+
+    pub fn new(scene: &Scene) -> Kernel {
+        // (The translucency pass's functions: those of its particles' materials.)
+        let translucent: std::collections::BTreeSet<i32> = scene.translucent_mats().iter().filter_map(|&m| scene.materials.get(m as usize)).map(|m| m.tex1[3] - 1).filter(|&f| f >= 0).collect();
+        let sources = KernelFunctions {
+            material: scene.shaders.as_slice().into(),
+            translucent,
+            emitting: crate::scene::emitting_functions(&scene.materials),
+            volume: scene.volume_fns.as_slice().into(),
+            geometry: scene.geometry_fns.as_slice().into(),
+        };
+        Kernel::of(features(scene), sources, A_LIVE)
     }
 }
 

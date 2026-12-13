@@ -124,6 +124,45 @@ pub fn declared(code: &str) -> Option<&str> {
     }
 }
 
+/// What `text` declares at module scope, each with where its declaration begins: a `fn`, a `struct`, a `const`, a
+/// `var`, an `override` or an `alias` outside every brace, by its name.
+pub fn declarations(text: &str) -> Vec<(usize, &str)> {
+    let mut t = tokens(text);
+    let mut all = vec![];
+    while let Some(token) = t.next() {
+        let len = match token {
+            Token::Ident(s) | Token::Number(s) => s.len(),
+            Token::Punct(c) => c.len_utf8(),
+        };
+        all.push((t.at - len, token));
+    }
+    let (mut out, mut depth) = (vec![], 0usize);
+    for (k, &(at, token)) in all.iter().enumerate() {
+        match token {
+            Token::Punct('{') => depth += 1,
+            Token::Punct('}') => depth = depth.saturating_sub(1),
+            Token::Ident("fn" | "struct" | "const" | "var" | "override" | "alias") if depth == 0 => {
+                // (`var<private> name`: what its template names is not its name.)
+                let mut rest = all[k + 1..].iter().map(|&(_, token)| token).peekable();
+                if rest.peek() == Some(&Token::Punct('<')) {
+                    rest.by_ref().find(|&token| token == Token::Punct('>'));
+                }
+                if let Some(Token::Ident(name)) = rest.next() {
+                    out.push((at, name));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The module-scope declaration `at` is in: the last one of `text` that begins at or before it. (Text whose braces
+/// do not close declares nothing past them, so a place after such a function is still that function's.)
+pub fn declaration_at(text: &str, at: usize) -> Option<&str> {
+    declarations(text).into_iter().take_while(|&(begin, _)| begin <= at).last().map(|(_, name)| name)
+}
+
 /// The code and the helpers of a scene's functions ((name, code, helpers), as a scene carries them), each a text.
 pub fn texts(functions: &[(String, String, String)]) -> impl Iterator<Item = &str> {
     functions.iter().flat_map(|(_, code, helpers)| [code.as_str(), helpers.as_str()])
@@ -191,6 +230,26 @@ mod tests {
         assert_eq!(declared("fn mf_wet(i: MatIn, m: Material, base: MatOut) -> MatOut { return base; }"), Some("mf_wet"));
         assert_eq!(declared("// fn vf_old()\nfn mf_new(i: MatIn, m: Material, base: MatOut) -> MatOut { return base; }"), Some("mf_new"));
         assert_eq!(declared("o.base = vec3<f32>(1.0);"), None);
+    }
+
+    #[test]
+    fn the_declaration_a_place_is_in() {
+        let text = "// fn not_this() {}\nconst K: f32 = 2.0;\nstruct S { a: f32, }\nvar<private> seed: u32;\n@group(0) @binding(1) var<storage, read> rows: array<vec4<f32>>;\nfn helper(x: f32) -> f32 {\n    var y = x; { y *= K; }\n    return y;\n}\nalias V = vec3<f32>;\noverride LIVE: u32 = 0u;\nfn mf_a(i: MatIn) -> MatOut { let fn_like = 1.0; return base; }\n";
+        let names: Vec<&str> = declarations(text).into_iter().map(|(_, name)| name).collect();
+        assert_eq!(names, ["K", "S", "seed", "rows", "helper", "V", "LIVE", "mf_a"], "a comment declares nothing, a template's names are not the variable's, what a body declares is not the module's");
+        let at = |what: &str| text.find(what).unwrap();
+        assert_eq!(declaration_at(text, at("y *= K")), Some("helper"));
+        assert_eq!(declaration_at(text, at("fn helper")), Some("helper"), "where it begins is its own");
+        assert_eq!(declaration_at(text, at("fn_like")), Some("mf_a"));
+        assert_eq!(declaration_at(text, at("a: f32")), Some("S"));
+        assert_eq!(declaration_at(text, 0), None, "before the first one");
+        // A function whose braces do not close: what follows is not seen as declared, and is that function's.
+        let open = "fn mf_a(i: MatIn) -> MatOut { if (true) { return base; }\nfn mf_b(i: MatIn) -> MatOut { return base; }\n";
+        assert_eq!(declaration_at(open, open.find("fn mf_b").unwrap()), Some("mf_a"));
+        // One brace too many closes nothing.
+        let shut = "fn mf_a() { } }\nfn mf_b() { }\n";
+        assert_eq!(declaration_at(shut, shut.find("fn mf_b").unwrap() - 2), Some("mf_a"));
+        assert_eq!(declaration_at(shut, shut.find("mf_b").unwrap()), Some("mf_b"));
     }
 
     #[test]

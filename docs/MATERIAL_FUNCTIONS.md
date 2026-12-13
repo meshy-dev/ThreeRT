@@ -105,7 +105,7 @@ or only adjust a part.
 A function fills `MatOut` by its members' names; the order they are declared in is not part of the contract. A struct
 of your own (in `helpers`) does not end with a `bool`: put a member of a whole word after it, or keep the flag in a
 `u32`. A struct that ends inside a word, copied whole by a function that also writes its members, is one Metal's
-compiler has failed on, and a scene whose kernel is not compiled does not open.
+compiler has failed on (what a scene has then: "A function that does not compile", below).
 
 The object's own space (three.js `positionLocal`, `normalLocal`, `modelWorldMatrix`; UE `LocalPosition`,
 `TransformVector`): `object_matrix(i)` is the matrix that places the object in the world this frame (`object_matrix_inverse(i)` its
@@ -807,6 +807,42 @@ of the live frame. The usual lever is cheaper evaluation at `i.depth > 0` (indir
 
 Names must be WGSL identifiers. Two different bodies with the same name are rejected, and an unknown `$Name` or an
 unbound texture slot is an error in the scene binding, before anything reaches the renderer.
+
+### A function that does not compile
+
+A scene's functions are the game's code in the engine's own modules: material, volume and geometry functions in the
+kernel, particle functions and particle programs in the particle passes, vertex functions in the skinning pass, grid
+programs in the grids' pass, post functions in the post effects' pass. One that does not compile costs the scene
+that function, and the others are drawn:
+
+| The function left out | What the scene has instead |
+|---|---|
+| a material function | its materials as their own numbers say (the standard material) |
+| a volume function | its volumes empty |
+| a geometry function | its objects not hit |
+| a particle function | its particles not drawn |
+| a particle program | its systems emitting nothing |
+| a vertex function | its meshes where their vertices are |
+| a grid program | its grids with the cells they have |
+| a post function | its pass leaving the picture as it is |
+
+The game's log has a line for each, with the compiler's reason (stderr `[game error]`, the log sink): `material
+function `wet` does not compile, so its materials are drawn without it: ...`. The function given code that compiles
+is taken as any change of a function's code is, in place.
+
+How (`renderer/src/gpu/checked.rs`): before the device is given a module with functions in it, the module's text is
+read by the device's own compiler with what the device lets a module use: parsed, validated, and given a pipeline's
+constants. A fault is laid on the function whose code or helpers declare what the compiler names or what the fault's
+place is in (a fault in the module's dispatch, where a function's parameters or result are not the contract's, on
+the function that line calls); helpers several functions have take each of them out when the fault is theirs, and
+stay for the others when it is one function's own code. The module is then made again without it, until it
+compiles. A fault that is no function's by these takes all of that module's functions out, and the log says so.
+
+What the device still refuses (a driver's own compiler, past what the check reads) is taken instead of ending the
+process: that module is made without the scene's functions, and the log says so.
+
+In a browser the check is WESL's reading alone (the kernel's and the post effects'): the browser's compiler is its
+own, and what it says of a module comes later, to its console.
 
 What a scene is built with is read from its functions' text, before there is a kernel to ask (`renderer/src/fn_text.rs`,
 the one place that reads it):

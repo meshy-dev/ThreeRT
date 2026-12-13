@@ -7,17 +7,19 @@ use web_time::Instant;
 use wgpu::util::DeviceExt;
 
 
+mod checked;
 mod compiler;
 mod effects;
 mod textures_blas;
 #[cfg(test)]
 mod tests;
 
+pub use checked::*;
 pub use compiler::*;
 pub use effects::*;
 pub use textures_blas::*;
 use compiler::{guard_room, kernel_checks, KernelMaker, ModuleCache, PipelineMap};
-use effects::{gpu_particle_source, grid_texture, particle_source, GpuParticleSystemGpu, ParticleSystemGpu};
+use effects::{gpu_particle_functions, gpu_particle_source, grid_texture, particle_source, GpuParticleSystemGpu, ParticleSystemGpu};
 use textures_blas::BLAS_BATCH_TRIS;
 
 /// The uploaded texture pages of a texture set (texpack.rs).
@@ -107,6 +109,8 @@ pub struct Gpu {
     approx_default: u32,
     /// Compiled pipelines kept between runs (`GpuOptions::pipeline_cache`), where the backend has such a cache.
     pipeline_cache: Option<crate::pipeline_cache::PipelineCache>,
+    /// What this device's compiler is asked of a kernel with a scene's functions before the device is.
+    compiler: DeviceCompiler,
     /// Kernel source (hardware or software traversal spliced in); scenes with material functions get their own module.
     source: std::sync::Arc<String>,
     /// The kernel as written: a scene without features that change the source or functions of its own.
@@ -1030,13 +1034,20 @@ impl Gpu {
         } else {
             (None, None, None, None)
         };
+        let compiler = DeviceCompiler { features: device.features(), downlevel: adapter.get_downlevel_capabilities().flags };
         Ok(Gpu {
             #[cfg(dlss)]
             dlss_sdk,
             #[cfg(dlss)]
             dlss_rr,
+            compiler,
             instance, adapter, timestamps, tier, subgroups, max_stage_storage_buffers, device, queue, adapter_info, whole_tables, switches, approx, approx_default: approx, pipeline_cache, source: std::sync::Arc::new(src), module, merged, modules: Default::default(), pipeline_layout: pl, pipelines: Default::default(), warming: Default::default(), layout, live_layout, no_live, no_live_bufs, no_grid_view, grid_layout, fill: Default::default(), weigh: Default::default(), hwrt, pages: Default::default(), streams: Default::default(), tl_layout, tl_pipeline_layout, tl_live_layout, no_live_tl, tl_pipelines: Default::default(), kernel_passes: Default::default(), proc_cache: Default::default(), proc_blases: Default::default(),
         })
+    }
+
+    /// What this device's compiler is asked of a module with a scene's functions before the device is.
+    pub fn compiler(&self) -> &DeviceCompiler {
+        &self.compiler
     }
 
     /// Whether this device runs on `PipelineTier::Native` (unconstrained by the browser 8-storage-buffer baseline).
@@ -1115,6 +1126,7 @@ impl Gpu {
     fn maker(&self) -> KernelMaker {
         KernelMaker {
             device: self.device.clone(),
+            compiler: self.compiler,
             source: self.source.clone(),
             module: self.module.clone(),
             variant: KernelVariant { native_tier: self.is_native_tier(), subgroups: self.subgroups, merged: self.merged, whole_tables: self.whole_tables, ..KernelVariant::new(self.hwrt, self.switches, 0) },
@@ -1501,8 +1513,11 @@ impl Gpu {
         // Particle systems (hardware RT: the pass writes their BLASes' input).
         let particles = match &accel {
             Some(a) if !scene.particles.is_empty() => {
-                let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("particles"), source: wgpu::ShaderSource::Wgsl(particle_source(scene).into()) });
-                let pipeline = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("particles"), layout: None, module: &module, entry_point: Some("particles"), compilation_options: wgpu::PipelineCompilationOptions { constants: &object_stride, ..Default::default() }, cache: self.cache() });
+                let fns = Functions::of("particle function", "its particles are not drawn", "pf_", &scene.particle_fns);
+                let pipeline = made_of(d, &fns, &|kept| particle_source(&scene.particle_fns, kept), &|wgsl| self.compiler.takes(wgsl, &object_stride), &|wgsl| {
+                    let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("particles"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) });
+                    d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("particles"), layout: None, module: &module, entry_point: Some("particles"), compilation_options: wgpu::PipelineCompilationOptions { constants: &object_stride, ..Default::default() }, cache: self.cache() })
+                });
                 let sm = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("stamp"), source: wgpu::ShaderSource::Wgsl(STAMP_WGSL.into()) });
                 let sp = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("stamp"), layout: None, module: &sm, entry_point: Some("stamp"), compilation_options: Default::default(), cache: self.cache() });
                 // The stamps depend on what is rebuilt last: the translucent TLAS when there is one.
@@ -1551,8 +1566,10 @@ impl Gpu {
         // voxel occupancy grid they collide with (a word without one).
         let gpu_particles = match &accel {
             Some(a) if !scene.gpu_particles.is_empty() => {
-                let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gpu particles"), source: wgpu::ShaderSource::Wgsl(gpu_particle_source(scene).into()) });
-                let pipeline = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("gpu particles"), layout: None, module: &module, entry_point: Some("gpu_particles"), compilation_options: wgpu::PipelineCompilationOptions { constants: &object_stride, ..Default::default() }, cache: self.cache() });
+                let pipeline = made_of(d, &gpu_particle_functions(&scene.particle_programs), &|kept| gpu_particle_source(&scene.particle_programs, kept), &|wgsl| self.compiler.takes(wgsl, &object_stride), &|wgsl| {
+                    let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gpu particles"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) });
+                    d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("gpu particles"), layout: None, module: &module, entry_point: Some("gpu_particles"), compilation_options: wgpu::PipelineCompilationOptions { constants: &object_stride, ..Default::default() }, cache: self.cache() })
+                });
                 let systems: Vec<GpuParticleSystemGpu> = scene
                     .gpu_particles
                     .iter()

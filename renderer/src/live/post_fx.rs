@@ -32,23 +32,14 @@ pub(super) struct PostFxGpu {
     size: (u32, u32),
 }
 
-/// `post_fx.wgsl` with the scene's post functions (`fn post_<name>`) and their dispatch.
-fn post_fx_source(fns: &[(String, String, String)]) -> String {
+/// `post_fx.wgsl` with the scene's post functions (`fn post_<name>`) and their dispatch: the functions `kept` says, by
+/// their numbers (a pass of another leaves the picture as it is).
+fn post_fx_source(fns: &[(String, String, String)], kept: &dyn Fn(usize) -> bool) -> String {
     let base = include_str!("../../shaders/post_fx.wgsl");
     let mut f = String::new();
-    let mut seen = std::collections::HashSet::new();
-    for (_, _, helpers) in fns {
-        if !helpers.is_empty() && seen.insert(helpers.clone()) {
-            f.push_str(helpers);
-            f.push('\n');
-        }
-    }
-    for (_, code, _) in fns {
-        f.push_str(code);
-        f.push('\n');
-    }
+    gpu::code_of(fns, kept, &mut f);
     f.push_str("fn post_function(f: u32, c: vec3<f32>, i: PostIn, p: array<vec4<f32>, 8>) -> vec3<f32> {\n    switch f {\n");
-    for (k, (id, _, _)) in fns.iter().enumerate() {
+    for (k, (id, _, _)) in fns.iter().enumerate().filter(|&(k, _)| kept(k)) {
         f.push_str(&format!("        case {k}u {{ return post_{id}(c, i, p); }}\n"));
     }
     f.push_str("        default { return c; }\n    }\n}\n");
@@ -56,10 +47,6 @@ fn post_fx_source(fns: &[(String, String, String)]) -> String {
     let (head, rest) = base.split_once("// @post-functions-begin").unwrap();
     let (_, tail) = rest.split_once("// @post-functions-end").unwrap();
     format!("{head}{f}{tail}")
-}
-
-fn validate_post_fx_wgsl(src: &str) -> Result<(), String> {
-    gpu::try_wesl_wgsl(src, &[], &[]).map(|_| ())
 }
 
 fn make_layout(d: &wgpu::Device) -> wgpu::BindGroupLayout {
@@ -120,27 +107,20 @@ impl PostFxGpu {
     pub(super) fn new(g: &gpu::Gpu, targets: &Targets, size: (u32, u32), fns: Vec<(String, String, String)>) -> Self {
         let d = &g.device;
         let layout = make_layout(d);
-        let candidate = post_fx_source(&fns);
-        let src = match validate_post_fx_wgsl(&candidate) {
-            Ok(()) => candidate,
-            Err(e) => {
-                let msg = format!("this scene's post functions do not compile, so custom post passes are skipped: {e}");
-                #[cfg(not(target_arch = "wasm32"))]
-                crate::script::engine_log("error", &msg);
-                #[cfg(target_arch = "wasm32")]
-                eprintln!("{msg}");
-                post_fx_source(&[])
-            }
-        };
-        let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("post_fx"), source: wgpu::ShaderSource::Wgsl(src.into()) });
         let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("post_fx"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
-        let pipeline = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("post_fx"),
-            layout: Some(&pl),
-            module: &module,
-            entry_point: Some("post_fx"),
-            compilation_options: Default::default(),
-            cache: g.cache(),
+        // (WESL reads the text first, as it reads the kernel's: what it takes is the same on every target.)
+        let functions = gpu::Functions::of("post function", "its pass leaves the picture as it is", "post_", &fns);
+        let compile = |wgsl: &str| gpu::wesl_reads(wgsl).and_then(|()| g.compiler().takes(wgsl, &[]));
+        let pipeline = gpu::made_of(d, &functions, &|kept| post_fx_source(&fns, kept), &compile, &|wgsl| {
+            let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("post_fx"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) });
+            d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("post_fx"),
+                layout: Some(&pl),
+                module: &module,
+                entry_point: Some("post_fx"),
+                compilation_options: Default::default(),
+                cache: g.cache(),
+            })
         });
         let params = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("post_fx params"),
