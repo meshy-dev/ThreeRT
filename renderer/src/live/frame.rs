@@ -315,6 +315,7 @@ impl LiveCore {
         }
         self.inst_moved = false;
         self.choose_kernel(reconstruction.guides());
+        self.cull_tlas();
         let g = &self.g;
         let kernel = self.kernel.as_ref().unwrap_or(&self.sc.up.kernel);
         let t_submit = Instant::now();
@@ -736,6 +737,207 @@ impl LiveCore {
         self.light_tiles = tiles_on.then_some((layout::light_tiles(iw), tile_at.0 | tile_at.1 << 16, (iw, ih), [cu.pos, cu.fwd, cu.right, cu.up]));
         self.reset = false;
         self.frame = self.frame.wrapping_add(1);
+    }
+
+    fn cull_tlas(&mut self) {
+        let Some(accel) = self.sc.up.accel.as_ref() else { return };
+        let n = accel.tlas.get().len();
+        if self.tlas_masks.len() != n {
+            self.tlas_masks = accel.tlas.get().iter().map(|t| t.as_ref().map_or(0, |i| i.mask)).collect();
+        }
+        if std::env::var("THREERT_CULL").is_ok_and(|v| v == "0") {
+            let mut changed = false;
+            if let Some(accel) = self.sc.up.accel.as_mut() {
+                for (k, &orig) in self.tlas_masks.iter().enumerate() {
+                    if let Some(t) = accel.tlas[k].as_mut() {
+                        if t.mask != orig {
+                            t.mask = orig;
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    self.g.rebuild_tlas(accel);
+                }
+            }
+            self.tlas_masks.clear();
+            return;
+        }
+        let near_keep: f32 = std::env::var("THREERT_CULL_NEAR").ok().and_then(|v| v.parse().ok()).unwrap_or(90.0);
+        let max_dist: f32 = std::env::var("THREERT_CULL_DIST").ok().and_then(|v| v.parse().ok()).unwrap_or(500.0);
+        let cam = self.cam;
+        let tan_y = cam.tan_half_fov * 1.45 + 0.35;
+        let tan_x = tan_y * self.aspect;
+        const PAD: f32 = 8.0;
+        const GW: usize = 64;
+        const GH: usize = 36;
+        let mut depth = [f32::INFINITY; GW * GH];
+        let mut candidates: Vec<(usize, [f32; 3], [f32; 3])> = Vec::with_capacity(self.sc.instances.len());
+        let mut desired: Vec<Option<u8>> = vec![None; n];
+        let inst_count = self.sc.instances.len().min(n);
+        for k in 0..inst_count {
+            let orig_mask = self.tlas_masks[k];
+            if orig_mask == 0 || accel.tlas.get()[k].is_none() {
+                continue;
+            }
+            let inst = &self.sc.instances[k];
+            let mesh = &self.sc.meshes[inst.mesh as usize];
+            if inst.hidden || (inst.bits & scene::INST_PARTICLES != 0) || mesh.deforms {
+                continue;
+            }
+            let (lo, hi) = mesh.placed_bounds(inst.world);
+            let size = hi - lo;
+            let closest = glam::Vec3A::from(cam.pos).clamp(lo, hi);
+            let dist = closest.distance(glam::Vec3A::from(cam.pos));
+            if dist > max_dist {
+                desired[k] = Some(0);
+                continue;
+            }
+            let is_near = dist <= near_keep || size.length() > 200.0;
+            let center = (lo + hi) * 0.5;
+            let ext = (hi - lo) * 0.5;
+            let rel = glam::Vec3::from(center) - cam.pos;
+            let cz = rel.dot(cam.fwd);
+            let cx = rel.dot(cam.right);
+            let cy = rel.dot(cam.up);
+            let rz = ext.x * cam.fwd.x.abs() + ext.y * cam.fwd.y.abs() + ext.z * cam.fwd.z.abs();
+            let rx = ext.x * cam.right.x.abs() + ext.y * cam.right.y.abs() + ext.z * cam.right.z.abs();
+            let ry = ext.x * cam.up.x.abs() + ext.y * cam.up.y.abs() + ext.z * cam.up.z.abs();
+            if !is_near {
+                if cz + rz < -PAD {
+                    desired[k] = Some(0);
+                    continue;
+                }
+                let z_pos = (cz + rz).max(0.1);
+                if cx.abs() > z_pos * tan_x + rx + PAD || cy.abs() > z_pos * tan_y + ry + PAD {
+                    desired[k] = Some(0);
+                    continue;
+                }
+            }
+            let sect_count = mesh.sect_count as usize;
+            let is_emissive = self.sc.rows.get(inst.rows as usize..inst.rows as usize + sect_count)
+                .is_some_and(|rows| rows.iter().any(|r| {
+                    let m = scene::row_material(r) as usize;
+                    self.sc.tables.materials.get(m).is_some_and(scene::emissive)
+                }));
+            if inst.cast_shadow && (inst.bits & scene::INST_GLASS == 0) && !is_emissive && size.x.max(size.z) >= 4.0 && size.y >= 4.0 {
+                let inset = size * 0.15;
+                let olo = lo + inset;
+                let ohi = hi - inset;
+                let cam_a = glam::Vec3A::from(cam.pos);
+                let inside = cam_a.x >= lo.x - 1.0 && cam_a.x <= hi.x + 1.0
+                    && cam_a.y >= lo.y - 1.0 && cam_a.y <= hi.y + 1.0
+                    && cam_a.z >= lo.z - 1.0 && cam_a.z <= hi.z + 1.0;
+                if !inside && ohi.x > olo.x && ohi.y > olo.y && ohi.z > olo.z {
+                    let (mut min_u, mut max_u) = (f32::INFINITY, f32::NEG_INFINITY);
+                    let (mut min_v, mut max_v) = (f32::INFINITY, f32::NEG_INFINITY);
+                    let (mut max_z, mut all_front) = (0.0f32, true);
+                    for c in 0..8 {
+                        let p = glam::Vec3::new(
+                            if c & 1 == 0 { olo.x } else { ohi.x },
+                            if c & 2 == 0 { olo.y } else { ohi.y },
+                            if c & 4 == 0 { olo.z } else { ohi.z },
+                        ) - cam.pos;
+                        let z = p.dot(cam.fwd);
+                        if z <= 0.5 {
+                            all_front = false;
+                            break;
+                        }
+                        let u = 0.5 + 0.5 * (p.dot(cam.right) / (z * cam.tan_half_fov * self.aspect));
+                        let v = 0.5 - 0.5 * (p.dot(cam.up) / (z * cam.tan_half_fov));
+                        min_u = min_u.min(u);
+                        max_u = max_u.max(u);
+                        min_v = min_v.min(v);
+                        max_v = max_v.max(v);
+                        max_z = max_z.max(z);
+                    }
+                    if all_front {
+                        let x0 = (min_u * GW as f32).ceil().max(0.0) as isize;
+                        let x1 = (max_u * GW as f32).floor().min((GW - 1) as f32) as isize;
+                        let y0 = (min_v * GH as f32).ceil().max(0.0) as isize;
+                        let y1 = (max_v * GH as f32).floor().min((GH - 1) as f32) as isize;
+                        if x0 <= x1 && y0 <= y1 {
+                            for gy in y0 as usize..=y1 as usize {
+                                let row = gy * GW;
+                                for gx in x0 as usize..=x1 as usize {
+                                    let cell = &mut depth[row + gx];
+                                    if max_z < *cell {
+                                        *cell = max_z;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            desired[k] = Some(orig_mask);
+            if !is_near && !is_emissive {
+                candidates.push((k, lo.into(), hi.into()));
+            }
+        }
+        for (k, lo, hi) in candidates {
+            let (mut min_u, mut max_u) = (f32::INFINITY, f32::NEG_INFINITY);
+            let (mut min_v, mut max_v) = (f32::INFINITY, f32::NEG_INFINITY);
+            let mut min_z = f32::INFINITY;
+            for c in 0..8 {
+                let p = glam::Vec3::new(
+                    if c & 1 == 0 { lo[0] } else { hi[0] },
+                    if c & 2 == 0 { lo[1] } else { hi[1] },
+                    if c & 4 == 0 { lo[2] } else { hi[2] },
+                ) - cam.pos;
+                let z = p.dot(cam.fwd);
+                min_z = min_z.min(z);
+                if z <= 0.1 {
+                    continue;
+                }
+                let u = 0.5 + 0.5 * (p.dot(cam.right) / (z * cam.tan_half_fov * self.aspect));
+                let v = 0.5 - 0.5 * (p.dot(cam.up) / (z * cam.tan_half_fov));
+                min_u = min_u.min(u);
+                max_u = max_u.max(u);
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+            }
+            if min_z > 1.0 && min_u.is_finite() {
+                let x0 = (min_u * GW as f32).floor().max(0.0) as isize;
+                let x1 = (max_u * GW as f32).ceil().min((GW - 1) as f32) as isize;
+                let y0 = (min_v * GH as f32).floor().max(0.0) as isize;
+                let y1 = (max_v * GH as f32).ceil().min((GH - 1) as f32) as isize;
+                if x0 <= x1 && y0 <= y1 {
+                    let mut occluded = true;
+                    'tiles: for gy in y0 as usize..=y1 as usize {
+                        let row = gy * GW;
+                        for gx in x0 as usize..=x1 as usize {
+                            if depth[row + gx] >= min_z - 0.5 {
+                                occluded = false;
+                                break 'tiles;
+                            }
+                        }
+                    }
+                    if occluded {
+                        desired[k] = Some(0);
+                    }
+                }
+            }
+        }
+        let mut changed = false;
+        for (k, mask_opt) in desired.iter().enumerate() {
+            if let (Some(want), Some(t)) = (mask_opt, accel.tlas.get()[k].as_ref()) {
+                if t.mask != *want {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if changed {
+            if let Some(accel) = self.sc.up.accel.as_mut() {
+                for (k, mask_opt) in desired.into_iter().enumerate() {
+                    if let (Some(want), Some(t)) = (mask_opt, accel.tlas[k].as_mut()) {
+                        t.mask = want;
+                    }
+                }
+                self.g.rebuild_tlas(accel);
+            }
+        }
     }
 
 }

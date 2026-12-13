@@ -1467,6 +1467,14 @@ pub fn preset_of(w: &World, presets_dir: &Path, overrides: Option<&serde_json::V
 }
 
 pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&serde_json::Value>) -> Result<Scene> {
+    build_with(w, assets, presets_dir, overrides, false)
+}
+
+pub fn build_live(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&serde_json::Value>) -> Result<Scene> {
+    build_with(w, assets, presets_dir, overrides, true)
+}
+
+fn build_with(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&serde_json::Value>, chunk_static: bool) -> Result<Scene> {
     let t0 = web_time::Instant::now();
     let st = &w.settings;
     let preset = preset_of(w, presets_dir, overrides)?;
@@ -1588,6 +1596,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
         .map(|(g, _, grouped)| (*g, grouped))
         .collect();
     let mut mesh_of: HashMap<(String, Option<Vec<String>>), Option<u32>> = HashMap::new();
+    let mut chunk_mesh_of: HashMap<(String, Option<Vec<String>>), Vec<u32>> = HashMap::new();
     // A posed rigid model's parts, by (model, clip): its placements share their meshes.
     let mut rigid_parts: HashMap<(String, String), std::rc::Rc<Vec<RigidPart>>> = HashMap::new();
     // What the skinning pass reads, by (model, nodes, the primitives mirrored): shared by the model's placements.
@@ -1898,12 +1907,78 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                 }
                 if !posed {
                     let key = mesh_key.clone();
+                    let mut loaded_local: Option<Vec<crate::skin::ModelTri>> = None;
+                    if chunk_static && !mesh_of.contains_key(&key) {
+                        let chunks = if let Some(c) = chunk_mesh_of.get(&key) {
+                            Some(c.clone())
+                        } else {
+                            let local = glb.triangles(Mat4::IDENTITY, nodes.as_deref(), None)?;
+                            if local.len() > 20_000 {
+                                let mut cells: std::collections::BTreeMap<(i32, i32), Vec<usize>> = std::collections::BTreeMap::new();
+                                for (k, t) in local.iter().enumerate() {
+                                    let c = (t.p[0] + t.p[1] + t.p[2]) / 3.0;
+                                    cells.entry(((c.x / 64.0).floor() as i32, (c.z / 64.0).floor() as i32)).or_default().push(k);
+                                }
+                                let mut list = Vec::with_capacity(cells.len());
+                                for tri_indices in cells.into_values() {
+                                    let mut classed: [Vec<(usize, u32)>; 4] = Default::default();
+                                    let mut emitting: std::collections::HashSet<u32> = Default::default();
+                                    for k in tri_indices {
+                                        let t = &local[k];
+                                        let (mat, class, emits) = resolve(t.material.and_then(|i| doc.materials().nth(i)))?;
+                                        classed[class as usize].push((k, mat));
+                                        if emits {
+                                            emitting.insert(mat);
+                                        }
+                                    }
+                                    let over = split_coincident(&mut classed, &emitting, &|k| local[k].p);
+                                    if let Some(root) = model_meshes(&local, &classed, &over, &mut Pool { tris: &mut pool_tris, attrs: &mut pool_attrs, meshes: &mut meshes, sections: &mut sections, instances: &mut instances, rows: &mut rows }, &mut retained.mesh_rows) {
+                                        list.push(root);
+                                    }
+                                }
+                                chunk_mesh_of.insert(key.clone(), list.clone());
+                                Some(list)
+                            } else {
+                                loaded_local = Some(local);
+                                None
+                            }
+                        };
+                        if let Some(chunks) = chunks {
+                            if !chunks.is_empty() {
+                                let pivot = m.transform_point3(Vec3::ZERO);
+                                let (world, gone) = placed_world(m, pivot);
+                                let (mut olo, mut ohi) = (Vec3A::splat(f32::MAX), Vec3A::splat(f32::MIN));
+                                for &root in &chunks {
+                                    let over = meshes[root as usize].over;
+                                    for mesh in [root, over].into_iter().filter(|&k| k != NO_OVER) {
+                                        let (lo, hi) = meshes[mesh as usize].placed_bounds(world);
+                                        (olo, ohi) = (olo.min(lo), ohi.max(hi));
+                                    }
+                                }
+                                let oi = (objects.len() / stride) as u32;
+                                objects.extend_from_slice(&object_row(pivot, if gone { 0.0 } else { n.power }, (ohi - olo).max(Vec3A::ZERO), n.custom, [1.0; 3])[..stride]);
+                                retained.proxy(*id).object = Some(oi);
+                                for root in chunks {
+                                    let over = meshes[root as usize].over;
+                                    for mesh in [root, over].into_iter().filter(|&k| k != NO_OVER) {
+                                        let mine = retained.mesh_rows[&mesh].clone();
+                                        instances.push(Instance { mesh, world, object: oi, cast_shadow: rows_cast(&mine, n.cast_shadow), name: n.name.clone(), sub: None, hidden: gone, masked: gone, first_emitter: 0, rows: rows.len() as u32, bits: rows_bits(&mine), prev: 0, verts: 0 });
+                                        rows.extend(mine);
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     let mesh = match mesh_of.get(&key) {
                         Some(k) => *k,
                         None => {
                             // Model-space triangles go to the pool by section, a material of the file (one BLAS),
                             // those that only emit among them (each instance has its emitters in the light list).
-                            let local = glb.triangles(Mat4::IDENTITY, nodes.as_deref(), None)?;
+                            let local = match loaded_local {
+                                Some(l) => l,
+                                None => glb.triangles(Mat4::IDENTITY, nodes.as_deref(), None)?,
+                            };
                             let mut classed: [Vec<(usize, u32)>; 4] = Default::default();
                             let mut emitting: std::collections::HashSet<u32> = Default::default();
                             for (k, t) in local.iter().enumerate() {

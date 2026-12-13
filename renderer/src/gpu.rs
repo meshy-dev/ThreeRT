@@ -3815,6 +3815,12 @@ impl Gpu {
         accel.tlas = t;
     }
 
+    pub fn rebuild_tlas(&self, accel: &Accel) {
+        let mut e = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("cull tlas") });
+        e.build_acceleration_structures(std::iter::empty::<&wgpu::BlasBuildEntry>(), [&accel.tlas]);
+        self.queue.submit([e.finish()]);
+    }
+
     /// Mesh `k` (one an edit no longer draws) made again over `count` triangles from `first`: a new BLAS in its slot.
     pub fn set_mesh(&self, accel: &mut Accel, k: u32, first: usize, mesh: &crate::scene::InstMesh, sections: &[crate::scene::Section]) {
         let (blas, geo) = self.mesh_blas_for(first, mesh, sections);
