@@ -5,8 +5,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import * as THREE from "three/webgpu";
 import {
-  Fn, If, Loop, attribute, cameraPosition, color, cubeTexture, dot, float, fwidth, matcapUV, mix, modelWorldMatrix, mx_noise_float, normalLocal, normalMap,
-  normalWorld, oneMinus, output, positionLocal, instanceIndex, modelViewMatrix, modelPosition, modelScale, modelWorldMatrixInverse, modelNormalMatrix, positionViewDirection, positionWorld, pow, reflectVector, screenUV, sin, step, texture, time, uniform, uv, vec2, vec3,
+  Fn, If, Loop, attribute, cameraPosition, color, cubeTexture, dot, float, fwidth, matcapUV, materialColor, mix, modelWorldMatrix, mx_noise_float, normalLocal, normalMap,
+  normalWorld, oneMinus, output, positionLocal, instanceIndex, modelViewMatrix, modelPosition, modelScale, modelWorldMatrixInverse, modelNormalMatrix, positionViewDirection, positionWorld, pow, range, reflectVector, screenUV, sin, step, texture, time, uniform, userData, uv, vec2, vec3,
   vec4, vertexColor, wgslFn,
 } from "three/tsl";
 import { ThreeRTRenderer, type MaterialDesc, type NodeMaterialFrame, type PathEngine } from "../src/index.ts";
@@ -512,4 +512,58 @@ test("the renderer compiles a node material once, sends its function and emissio
   assert.equal(calls.filter((c) => c.op === "shader").length, 1);
   assert.deepEqual(nodes.getNodeMaterialReport(material)!.used, ["roughnessNode", "emissiveNode"]);
   assert.equal(new NodeRenderer({ engine, nodeMaterials: null }).nodeMaterials, null);
+});
+
+// (three.js's types do not say what type a `userData` node is of.)
+const v3 = (n: unknown) => n as ReturnType<typeof vec3>;
+
+test("each slot's code is a block of the function: what two slots declare does not meet", () => {
+  // (three.js names a slot's variables by a count that starts again with each slot.)
+  const r = compileNodeMaterial(standard((m) => {
+    m.colorNode = Fn(() => { const v = vec3(0.2, 0.4, 0.6).toVar(); v.addAssign(0.1); return vec4(v, 1); })();
+    m.roughnessNode = Fn(() => { const v = float(0.2).toVar(); v.addAssign(0.1); return v; })();
+  }));
+  assert.deepEqual(r.used, ["colorNode", "roughnessNode"]);
+  const code = flat(r.code);
+  assert.match(code, /\{ \/\/ colorNode var nodeVar0 : vec3<f32>; [^{}]* o\.opacity = [^{}]*; \} \{ \/\/ roughnessNode var nodeVar0 : f32; [^{}]* o\.roughness = nodeVar0; \}/);
+});
+
+test("an integer uniform is two floats, its halves of 16 bits; what three.js updates itself is updated as its renderer would", () => {
+  const seed = uniform(0x12345678, "uint");
+  const r = compileNodeMaterial(standard((m) => { m.roughnessNode = float(seed.bitAnd(255)).div(255); }));
+  assert.match(flat(r.code), /o\.roughness = \( f32\( \( \(u32\(\(m\.mp\[0\]\.xy\)\.x\) \| \(u32\(\(m\.mp\[0\]\.xy\)\.y\) << 16u\)\) & 255u \) \) \/ 255\.0 \);/);
+  assert.deepEqual(r.params(frame).slice(0, 2), [0x5678, 0x1234]);
+  seed.value = 0xffffffff;
+  assert.deepEqual(r.params(frame).slice(0, 2), [0xffff, 0xffff]);
+
+  // A reference to the material (its colour): followed each time the parameters are asked for.
+  const tinted = new THREE.MeshStandardNodeMaterial();
+  tinted.color.setRGB(0.25, 0.5, 1);
+  tinted.emissiveNode = materialColor.mul(0.5);
+  const t = compileNodeMaterial(tinted);
+  assert.deepEqual(t.used, ["emissiveNode"]);
+  assert.deepEqual(t.params({ ...frame, material: tinted }).slice(0, 3), [0.25, 0.5, 1]);
+  tinted.color.setRGB(1, 0.5, 0.25);
+  assert.deepEqual(t.params({ ...frame, material: tinted }).slice(0, 3), [1, 0.5, 0.25]);
+});
+
+test("a value of each object is not a material's parameter: the slot that reads one is dropped, and says so", () => {
+  const needs = ["a value of each object (userData, a uniform updated for each object): a material's parameters are the material's"];
+  const r = compileNodeMaterial(standard((m) => {
+    m.colorNode = vec4(v3(userData("tint", "color")), 1);
+    m.roughnessNode = float(0.4);
+  }));
+  assert.deepEqual(r.used, ["roughnessNode"]);
+  assert.deepEqual(r.dropped, [{ slot: "colorNode", needs, alternative: true }]);
+  assert.doesNotThrow(() => r.params(frame));
+  // range(): a value of each instance that three.js makes of the instance's index and a seed of the object.
+  const spread = compileNodeMaterial(standard((m) => { m.colorNode = vec4(range(new THREE.Color(0x202020), new THREE.Color(0xffffff)).rgb, 1); }));
+  assert.deepEqual(spread.dropped, [{ slot: "colorNode", needs, alternative: true }]);
+  assert.doesNotThrow(() => spread.params(frame));
+  // (three.js updates a texture's own matrix as it draws each object too: that one is the texture's, and a parameter.)
+  const map = new THREE.Texture();
+  map.repeat.set(3, 2);
+  const mapped = compileNodeMaterial(standard((m) => { m.colorNode = texture(map); }));
+  assert.deepEqual(mapped.dropped, []);
+  assert.deepEqual([mapped.params(frame)[0], mapped.params(frame)[5]], [3, 2]);
 });

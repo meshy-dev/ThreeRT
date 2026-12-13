@@ -146,6 +146,58 @@ function vertexInputs(builder: any): [Node, () => Node][] {
   return list.filter(([name]) => T[name] !== undefined && T[name] !== null).map(([name, f]) => [T[name], f]);
 }
 
+/**
+ * The WGSL that reads a value of `type` from the floats it is kept in (`f`). An integer of 32 bits is two floats, its
+ * halves of 16 bits: one float keeps 24 of its 32.
+ */
+function fromFloats(type: string, f: string): string {
+  if (type === "uint") return `(u32((${f}).x) | (u32((${f}).y) << 16u))`;
+  if (type === "int") return `bitcast<i32>(u32((${f}).x) | (u32((${f}).y) << 16u))`;
+  if (type === "bool") return `((${f}) != 0.0)`;
+  return f;
+}
+
+/** Two objects no scene has, placed differently: what a node makes of each tells whether its value is an object's. */
+const PROBES: [THREE.Object3D, THREE.Object3D] = [new THREE.Object3D(), new THREE.Object3D()];
+PROBES[1].position.set(1, 2, 3);
+PROBES[1].rotation.set(0.4, 0.5, 0.6);
+PROBES[1].scale.set(2, 3, 4);
+PROBES[1].updateMatrixWorld(true);
+const perObject = new WeakMap<object, boolean>();
+/**
+ * Whether a node three.js updates has a value of each object. three.js updates such a node as it draws each object
+ * (`updateType` "object"), and so it does some whose value is not the object's (a texture's matrix). Told by what the
+ * node does with two objects: a reference that follows the object (`userData`, `reference` without an object of its
+ * own) follows each, and a uniform whose update is given the object (`onObjectUpdate`) has another value for each.
+ * One that asks of an object what these two have not is taken to be an object's.
+ */
+function ofEachObject(n: Node, builder: any): boolean {
+  let v = perObject.get(n);
+  if (v === undefined) {
+    v = false;
+    if (n.updateType === "object") {
+      const frame = (object: THREE.Object3D) => ({ object, material: builder.material ?? null, camera: builder.camera ?? null, scene: builder.scene ?? null, renderer: builder.renderer ?? null, time: 0 });
+      const now = () => {
+        const x = n.value;
+        return x !== null && typeof x === "object" ? (typeof x.toArray === "function" ? x.toArray().join(",") : JSON.stringify(x)) : String(x);
+      };
+      try {
+        if (n.updateReference(frame(PROBES[0])) !== n.updateReference(frame(PROBES[1]))) v = true;
+        else if (n.isUniformNode === true && typeof n.update === "function") {
+          n.update(frame(PROBES[0]));
+          const first = now();
+          n.update(frame(PROBES[1]));
+          v = now() !== first;
+        }
+      } catch {
+        v = true;
+      }
+    }
+    perObject.set(n, v);
+  }
+  return v;
+}
+
 class HitBuilder extends Builder {
   /**
    * What is built is evaluated at the hits of rays, not by a rasterizer: what a node reads to say which of two
@@ -156,7 +208,24 @@ class HitBuilder extends Builder {
   mp = "m.mp";
   /** A vertex function's builder: it has no textures. */
   vertex = false;
-  hit: { params: Param[]; slots: number[]; textures: THREE.Texture[]; missing: string[]; approximations: string[]; samples: boolean; colors: boolean } = { params: [], slots: [], textures: [], missing: [], approximations: [], samples: false, colors: false };
+  hit: { params: Param[]; slots: number[]; textures: THREE.Texture[]; missing: string[]; approximations: string[]; samples: boolean; colors: boolean; updates: Set<Node> } = { params: [], slots: [], textures: [], missing: [], approximations: [], samples: false, colors: false, updates: new Set() };
+
+  /** The nodes three.js updates as a frame, a render or an object begins, as the slots built have them. */
+  addNode(node: Node): void {
+    super.addNode(node);
+    if (typeof node.updateType === "string" && node.updateType !== "none") this.hit.updates.add(node);
+  }
+  /** What the builder has taken for the slots built so far: given back when a slot is dropped. */
+  keep(): () => void {
+    const h = this.hit;
+    const kept = { params: h.params.length, slots: [...h.slots], textures: h.textures.length, updates: new Set(h.updates) };
+    return () => {
+      h.params.length = kept.params;
+      h.slots = kept.slots;
+      h.textures.length = kept.textures;
+      h.updates = kept.updates;
+    };
+  }
 
   /** What the slot being compiled needs and a hit does not have: the slot is dropped. */
   missing(text: string): void { if (!this.hit.missing.includes(text)) this.hit.missing.push(text); }
@@ -172,8 +241,17 @@ class HitBuilder extends Builder {
   param(uniform: any): string {
     let p = this.hit.params.find((q) => q.uniform === uniform);
     if (!p) {
+      // A value of each object (three.js updates it as it draws each): a material's parameters are the material's,
+      // one set for every object it is on.
+      let owner: Node = null;
+      for (const n of this.hit.updates) if (n === uniform.node || n.node === uniform.node) { owner = n; break; }
+      if (owner !== null && ofEachObject(owner, this)) {
+        this.missing("a value of each object (userData, a uniform updated for each object): a material's parameters are the material's");
+        return this.generateConst(uniform.type);
+      }
       const columns = ({ mat3: 3, mat4: 4 } as Record<string, number>)[uniform.type];
-      const width = columns ? 4 : ({ float: 1, int: 1, uint: 1, bool: 1, vec2: 2, vec3: 3, color: 3, vec4: 4 } as Record<string, number>)[uniform.type];
+      // (An integer is two floats, its halves of 16 bits: a float keeps 24 of its 32.)
+      const width = columns ? 4 : ({ float: 1, int: 2, uint: 2, bool: 1, vec2: 2, vec3: 3, color: 3, vec4: 4 } as Record<string, number>)[uniform.type];
       if (width === undefined) { this.missing(`a uniform of type ${uniform.type}`); return this.generateConst(uniform.type); }
       let slot = columns ? -1 : this.hit.slots.findIndex((used) => used + width <= 4);
       if (slot < 0) { slot = this.hit.slots.length; for (let c = 0; c < (columns ?? 1); c++) this.hit.slots.push(0); }
@@ -186,7 +264,7 @@ class HitBuilder extends Builder {
     if (p.columns === 3) return `mat3x3<f32>(${mp}[${p.slot}].xyz, ${mp}[${p.slot + 1}].xyz, ${mp}[${p.slot + 2}].xyz)`;
     if (p.columns === 4) return `mat4x4<f32>(${mp}[${p.slot}], ${mp}[${p.slot + 1}], ${mp}[${p.slot + 2}], ${mp}[${p.slot + 3}])`;
     const read = `${mp}[${p.slot}]${p.width === 4 ? "" : "." + "xyzw".slice(p.at, p.at + p.width)}`;
-    return ({ int: `i32(${read})`, uint: `u32(${read})`, bool: `(${read} != 0.0)` } as Record<string, string>)[uniform.type] ?? read;
+    return uniform.type === "int" || uniform.type === "uint" || uniform.type === "bool" ? fromFloats(uniform.type, read) : read;
   }
 
   // -- textures: the function's slots, the mip from the ray's footprint
@@ -245,17 +323,35 @@ function fnv1a(text: string): string {
   return (h >>> 0).toString(16).padStart(8, "0");
 }
 
-/** The 32 parameter floats of a function as its uniforms are now (`hit`: its builder's parameters and textures). */
-function paramsOf(hit: HitBuilder["hit"]): (frame: NodeMaterialFrame) => number[] {
+/**
+ * A slot's code as a block of the function (`inner`: its lines, indented as the function's own). three.js names what
+ * a slot declares by a count that starts again with each slot (`nodeVar0`): in a block each slot's names are its own.
+ */
+function block(inner: string): string {
+  const lines = inner.split("\n").filter((l) => l.trim() !== "");
+  return `    {\n${lines.map((l) => `    ${l}`).join("\n")}\n    }`;
+}
+
+/** The 32 parameter floats of a function as its uniforms are now (`builder`: the one its slots were built with). */
+function paramsOf(builder: HitBuilder): (frame: NodeMaterialFrame) => number[] {
+  const hit = builder.hit;
+  const updates = [...hit.updates].map((n) => ({ n, own: ofEachObject(n, builder) }));
   return (frame) => {
     const out = new Array<number>(32).fill(0);
     for (const t of hit.textures) if (t.matrixAutoUpdate === true) t.updateMatrix();
+    // What three.js updates itself (the camera's position, a reference to the material) is updated the way its
+    // renderer would: the node told what it follows, then updated. (A value of each object has no object to follow
+    // in a material's parameters: such a value is not among them, `HitBuilder.param`.)
+    for (const { n, own } of updates) {
+      if (own || typeof n.update !== "function") continue;
+      n.updateReference(frame);
+      n.update(frame);
+    }
     for (const p of hit.params) {
       const n = p.uniform.node;
-      // A uniform three.js updates itself (the camera's position) is updated the way its renderer would.
-      if (n.updateType && n.updateType !== "none" && typeof n.update === "function") n.update(frame);
       const v = n.value;
-      const a: number[] = typeof v === "number" ? [v] : typeof v === "boolean" ? [v ? 1 : 0] : v === null || v === undefined ? [] : v.isColor ? [v.r, v.g, v.b] : v.toArray();
+      const whole = p.uniform.type === "int" || p.uniform.type === "uint";
+      const a: number[] = whole ? [(Number(v) >>> 0) & 0xffff, (Number(v) >>> 0) >>> 16] : typeof v === "number" ? [v] : typeof v === "boolean" ? [v ? 1 : 0] : v === null || v === undefined ? [] : v.isColor ? [v.r, v.g, v.b] : v.toArray();
       if (p.columns) {
         for (let c = 0; c < p.columns; c++) for (let r = 0; r < p.columns; r++) out[(p.slot + c) * 4 + r] = a[c * p.columns + r] ?? 0;
       } else {
@@ -302,7 +398,7 @@ function compileVertex(material: THREE.Material, node: Node, needs: string[]): C
   const rename = (text: string) => own.reduce((t, n) => t.replace(new RegExp(`\\b${n}\\b(?=\\s*\\()`, "g"), `${name}_${n}`), text);
   helpers = rename(helpers);
   body = rename(body);
-  return { name, code: body, helpers, params: paramsOf(builder.hit) };
+  return { name, code: body, helpers, params: paramsOf(builder) };
 }
 
 /** Whether a material is a three.js node material with a surface slot set. */
@@ -354,11 +450,10 @@ export function compileNodeMaterial(material: THREE.Material, on: NodeMaterialCo
   const lines: string[] = [];
   const used: string[] = [];
   const dropped: CompiledNodeMaterial["dropped"] = [];
-  let vars = "";
   const has = (slot: string) => source[slot] !== null && source[slot] !== undefined;
   /** Builds one slot; null (and the slot in `dropped`, what it took given back) where it needs what a hit does not have. */
   const slotValue = (slot: string, type: string): string | null => {
-    const kept = { params: builder.hit.params.length, slots: [...builder.hit.slots], textures: builder.hit.textures.length };
+    const back = builder.keep();
     builder.hit.missing = [];
     let flow: { code: string; result: string; vars?: string } | null = null;
     try {
@@ -368,17 +463,14 @@ export function compileNodeMaterial(material: THREE.Material, on: NodeMaterialCo
     }
     if (builder.hit.missing.length > 0 || flow === null) {
       dropped.push({ slot, needs: builder.hit.missing, alternative: true });
-      builder.hit.params.length = kept.params;
-      builder.hit.slots = kept.slots;
-      builder.hit.textures.length = kept.textures;
+      back();
       return null;
     }
     used.push(slot);
-    vars += flow.vars ?? "";
-    lines.push(`    // ${slot}\n${flow.code.replace(/^\t+/gm, "    ")}`);
+    lines.push(`    // ${slot}\n${(flow.vars ?? "").replace(/^\t*/gm, "    ")}\n${flow.code.replace(/^\t+/gm, "    ")}`);
     return flow.result;
   };
-  const write = (text: string) => { lines[lines.length - 1] += `    ${text}`; };
+  const write = (text: string) => { lines[lines.length - 1] += `\n    ${text}`; };
 
   // A material that shows a colour: a final colour (fragmentNode replaces the whole material, outputNode its result),
   // or the colour of a type no light falls on.
@@ -430,18 +522,18 @@ export function compileNodeMaterial(material: THREE.Material, on: NodeMaterialCo
 
   // (`hit`, not `i`: three.js names a loop's counter `i`.)
   let helpers: string = surface ? (builder.hit.samples ? TO_ENGINE_UV : "") + builder.getCodes("fragment") : "";
-  let body = lines.join("\n");
+  let body = lines.map(block).join("\n");
   const animated = /\bhit\.time\b/.test(body + helpers);
   // The helpers of every material share one module in the kernel: their names are made this function's own.
-  const name = `tsl_${fnv1a(vars + body + helpers)}`;
+  const name = `tsl_${fnv1a(body + helpers)}`;
   const own = [...helpers.matchAll(/\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)].map((x) => x[1]!);
   const rename = (text: string) => own.reduce((t, n) => t.replace(new RegExp(`\\b${n}\\b(?=\\s*\\()`, "g"), `${name}_${n}`), text);
   helpers = rename(helpers);
   body = rename(body);
-  const code = `    let hit = i;\n${vars.replace(/^\t*/gm, "    ")}\n${body}\n${animated ? "    o.animated = true;\n" : ""}`;
+  const code = `    let hit = i;\n${body}\n${animated ? "    o.animated = true;\n" : ""}`;
 
   const hit = builder.hit;
-  const params = paramsOf(hit);
+  const params = paramsOf(builder);
   return { name, code, helpers, params, textures: hit.textures, used, dropped, approximations: hit.approximations, shown, surface, vertex, vertexColors: hit.colors, instanced };
 }
 
