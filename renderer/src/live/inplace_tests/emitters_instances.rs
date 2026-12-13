@@ -484,6 +484,56 @@ fn a_particles_node_given_other_parameters_places_by_them_in_place() {
     assert!(live.commit(&mut w).unwrap(), "another count: a rebuild");
 }
 
+/// A particles node given other parameters for its function and other rows for its particles in the same batch
+/// (a line that grows: another vertex, and one more segment drawn) is in place, and the next pass places by both.
+#[test]
+fn a_particles_node_given_other_parameters_and_other_rows_at_once_places_by_both() {
+    let presets = crate::default_presets_dir();
+    let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new("."), &presets, 96, 54));
+    let mut w = world();
+    // A card at its row's x and y, p[0].x further along x; shown while its index is below p[0].y.
+    w.set_particle_fn("at", "fn pf_at(i: PIn, p: array<vec4<f32>, 8>) -> POut { let d = pdata(i, 0u); return POut(vec3<f32>(d.x + p[0].x, d.y, 1.0), vec3<f32>(0.05, 0.0, 0.0), vec3<f32>(0.0, 0.05, 0.0), f32(i.index) < p[0].y, vec4<f32>(0.0)); }".into(), String::new());
+    let at = |shift: f32, shown: f32| {
+        let mut params = vec![0.0; 32];
+        (params[0], params[1]) = (shift, shown);
+        Kind::Particles { count: 2, emitter: "at".into(), params, material: 1, emitter_area: 0.0 }
+    };
+    w.set_object(18, "cards".into(), None, at(0.0, 1.0), true, false).unwrap();
+    w.set_particle_data(18, 1, &[-0.5, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
+    let mut live = match open(&w) {
+        Ok(c) if c.g.hwrt => c,
+        Ok(_) => return eprintln!("skipped: no hardware RT"),
+        Err(e) => return eprintln!("skipped: {e}"),
+    };
+    w.take_changes();
+    // Each particle's quad as the pass wrote it: its centre, and whether it has an extent (one not shown has none).
+    let cards = |c: &LiveCore| -> Vec<(Vec3, bool)> {
+        let (first, n) = (c.sc.dynamic_verts.0 as u64, c.sc.dynamic_verts.1 as u64);
+        let size = crate::indexed::VERTEX_BYTES as u64;
+        let v: Vec<crate::indexed::Vertex> = read_back(c, &c.sc.up.vertices, first * size, n * size);
+        let p: Vec<Vec3> = v.iter().map(|v| Vec3::new(v[0][0], v[0][1], v[0][2])).collect();
+        p.chunks(4).map(|q| ((q[0] + q[2]) * 0.5, (q[1] - q[0]).length() > 1e-6)).collect()
+    };
+    let near = |a: Vec3, b: [f32; 3]| (a - Vec3::from(b)).length() < 1e-6;
+    live.render(1, |_, _| {});
+    let c = cards(&live);
+    assert!(c.len() == 2 && near(c[0].0, [-0.5, 0.2, 1.0]) && c[0].1 && !c[1].1, "as built, the first shown: {c:?}");
+    // The node set again, then its rows; and the rows, then the node set again.
+    for (shift, rows, set_first) in [(0.1, [-0.4, 0.3, 0.0, 0.0, 0.2, -0.1, 0.0, 0.0], true), (0.3, [-0.6, 0.1, 0.0, 0.0, 0.1, -0.2, 0.0, 0.0], false)] {
+        if set_first {
+            w.set_object(18, "cards".into(), None, at(shift, 2.0), true, false).unwrap();
+        }
+        w.set_particle_data(18, 1, &rows).unwrap();
+        if !set_first {
+            w.set_object(18, "cards".into(), None, at(shift, 2.0), true, false).unwrap();
+        }
+        assert!(!live.commit(&mut w).unwrap(), "other parameters and other rows: in place ({:?})", live.fallback);
+        live.render(1, |_, _| {});
+        let c = cards(&live);
+        assert!(c.len() == 2 && c[0].1 && c[1].1 && near(c[0].0, [rows[0] + shift, rows[1], 1.0]) && near(c[1].0, [rows[4] + shift, rows[5], 1.0]), "both shown, by the rows and the parameters given at once (the node set {}): {c:?}", if set_first { "first" } else { "last" });
+    }
+}
+
 /// A stateful GPU particle that drifts, as the one above: its pass keeps its vertices' last positions too, a vertex
 /// each, and leaves their UVs.
 #[test]

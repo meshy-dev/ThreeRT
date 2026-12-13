@@ -1147,9 +1147,11 @@ impl World {
             let v = data.chunks_exact(4).map(|c| [finite(c[0]), finite(c[1]), finite(c[2]), finite(c[3])]).collect();
             self.particle_data.insert(id, ParticleData { rows, data: Arc::new(v) });
         }
+        // (A node set again in this batch too: where that is in place, its other parameters, the rows are written
+        // as any other time; where it is a rebuild, the build takes them.)
         if was != rows {
             mark_structural(&mut self.changes, line!());
-        } else if rows > 0 && !self.changes.created.contains(&id) {
+        } else if rows > 0 {
             self.changes.particle_data.insert(id);
         }
         Ok(())
@@ -2040,6 +2042,16 @@ mod tests {
         w.set_particle_data(2, 2, &[1.0; 16]).unwrap();
         w.set_object(2, "cards".into(), None, particles(2), true, false).unwrap();
         assert!(!w.take_changes().structural && w.particle_rows(2).0 == 2, "the node set again with the same count keeps its data");
+        // (Other parameters and other numbers in one batch, in either order: both are written.)
+        let reparametered = Kind::Particles { count: 2, emitter: "f".into(), params: vec![1.0], material: 1, emitter_area: 0.0 };
+        w.set_object(2, "cards".into(), None, reparametered, true, false).unwrap();
+        w.set_particle_data(2, 2, &[3.0; 16]).unwrap();
+        let c = w.take_changes();
+        assert!(!c.structural && c.particle_params.contains(&2) && c.particle_data.contains(&2), "set again with other parameters, then other numbers: {c:?}");
+        w.set_particle_data(2, 2, &[4.0; 16]).unwrap();
+        w.set_object(2, "cards".into(), None, particles(2), true, false).unwrap();
+        let c = w.take_changes();
+        assert!(!c.structural && c.particle_params.contains(&2) && c.particle_data.contains(&2) && w.particle_rows(2).1[0] == [4.0; 4], "other numbers, then set again with other parameters: {c:?}");
         w.set_object(2, "cards".into(), None, particles(3), true, false).unwrap();
         assert_eq!(w.particle_rows(2).0, 0, "another count: the data was for the other");
         w.set_particle_data(2, 1, &[0.0; 12]).unwrap();
