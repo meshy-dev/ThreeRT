@@ -359,6 +359,9 @@ pub struct Changes {
     /// Objects created (or re-created) in this batch: the rebuild builds them where they are, so setting their
     /// transform is not a move.
     pub created: HashSet<u32>,
+    /// Groups that came in this batch with nothing under them. A group draws nothing, and what comes under one of
+    /// these comes in the batch too and is placed where it is when the batch is taken: their transform is not a move.
+    pub new_groups: HashSet<u32>,
     /// Geometry edits the live view can apply in place (live/edits.rs `edit_geometry`), when nothing else is structural:
     /// geometries replaced, objects created (or re-created with other geometry or materials) and objects removed,
     /// whose objects carry their own BLAS (procedural meshes, `own_blas` meshes). The live view falls back to a
@@ -758,6 +761,13 @@ impl World {
         } else if relit {
             self.changes.lights.insert(id);
         } else if grouped {
+            // (A group that objects named as their parent before it came: where they are changes with it, which no
+            // edit says: the rebuild's.)
+            if self.kids.get(&id).is_some_and(|&n| n > 0) {
+                mark_structural(&mut self.changes, line!());
+            } else {
+                self.changes.new_groups.insert(id);
+            }
         } else if filmed {
             self.changes.camera |= self.settings.camera == Some(id);
         } else if misted {
@@ -885,8 +895,9 @@ impl World {
 
     /// Records that an object's transform changed: in place where it can be, otherwise a rebuild.
     fn note_move(&mut self, id: u32) {
-        // An object added in place in this batch is placed where it is then (live/edits.rs `edit_geometry`).
-        if self.changes.added.contains(&id) {
+        // An object added in place in this batch is placed where it is then (live/edits.rs `edit_geometry`), and so is
+        // what came under a group of this batch.
+        if self.changes.added.contains(&id) || self.changes.new_groups.contains(&id) {
             return;
         }
         let is_camera = self.settings.camera == Some(id);
@@ -1275,7 +1286,7 @@ impl World {
                 // What else this batch changed of it goes with it (a pose, a move, its visibility: there is nothing
                 // left to pose, and the renderer would rebuild for an object it cannot find).
                 let c = &mut self.changes;
-                for set in [&mut c.poses, &mut c.moved, &mut c.started, &mut c.shown, &mut c.powers, &mut c.customs, &mut c.instanced, &mut c.particle_data, &mut c.particle_params] {
+                for set in [&mut c.poses, &mut c.moved, &mut c.started, &mut c.shown, &mut c.powers, &mut c.customs, &mut c.instanced, &mut c.particle_data, &mut c.particle_params, &mut c.new_groups] {
                     set.remove(d);
                 }
             }
@@ -1927,6 +1938,46 @@ mod tests {
         w.take_changes();
         w.set_object(10, "piece".into(), Some(9), Kind::Procedural { geometry: 3, materials: vec![1] }, true, false).unwrap();
         assert!(w.take_changes().structural, "a movable ancestor");
+    }
+
+    /// A group that comes in a batch draws nothing: placing it, and what comes under it in the batch, is no rebuild,
+    /// in whatever order they are placed; from the next batch on it moves as a group that stood still does. One that
+    /// comes after an object that named it as its parent changes where that object is: a rebuild.
+    #[test]
+    fn a_group_that_comes_with_a_transform_is_not_a_rebuild() {
+        let tri = Geometry { positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], normals: vec![0.0; 9], uvs: vec![0.0; 6], indices: vec![0, 1, 2], groups: vec![], colors: vec![] };
+        let mesh = || Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] };
+        let at = |w: &mut World, id: u32, p: Vec3| w.set_transform(id, p, Quat::IDENTITY, Vec3::ONE).unwrap();
+        let mut w = World::default();
+        w.set_material(1, mat());
+        w.set_geometry(1, tri).unwrap();
+        w.set_object(9, "floor".into(), None, mesh(), true, false).unwrap();
+        assert!(w.take_changes().structural, "the first commit builds the scene");
+        w.set_object(2, "group".into(), None, Kind::Group, true, false).unwrap();
+        at(&mut w, 2, Vec3::Y);
+        w.set_object(3, "inner".into(), Some(2), Kind::Group, true, false).unwrap();
+        at(&mut w, 3, Vec3::X);
+        w.set_object(4, "mesh".into(), Some(3), mesh(), true, false).unwrap();
+        at(&mut w, 4, Vec3::Z);
+        // (Placed again, after what came under it.)
+        at(&mut w, 2, Vec3::new(0.0, 2.0, 0.0));
+        let c = w.take_changes();
+        assert!(!c.structural && c.added.contains(&4) && c.moved.is_empty() && c.started.is_empty() && c.promoted.is_empty() && !w.objects[&2].movable, "{c:?}");
+        assert_eq!(w.world_matrix(4).w_axis.truncate(), Vec3::new(1.0, 2.0, 1.0), "where the batch's taker places the mesh");
+        at(&mut w, 2, Vec3::ZERO);
+        let c = w.take_changes();
+        assert!(!c.structural && c.moved.contains(&2) && c.started.contains(&2) && w.objects[&2].movable, "the next batch: a still group's first move ({c:?})");
+        // A group that goes in the batch it came in leaves nothing of that: another object of its number is placed as
+        // any is.
+        w.set_object(7, "brief".into(), None, Kind::Group, true, false).unwrap();
+        w.remove(7);
+        assert!(w.changes.new_groups.is_empty());
+        // A parent that comes after its child.
+        w.set_object(6, "child".into(), Some(5), mesh(), true, false).unwrap();
+        assert!(!w.take_changes().structural, "a mesh whose parent is not there yet is placed as one without");
+        w.set_object(5, "late".into(), None, Kind::Group, true, false).unwrap();
+        at(&mut w, 5, Vec3::X);
+        assert!(w.take_changes().structural, "its parent comes: where the mesh is changes with it");
     }
 
     /// Instanced objects: their table checked; the table, the node's transform, power and customData change in place;
