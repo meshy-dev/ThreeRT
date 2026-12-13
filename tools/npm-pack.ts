@@ -200,6 +200,8 @@ const engine = {
   texture() { calls.push("texture"); },
   shader() { calls.push("shader"); },
   volumeFunction() { calls.push("volumeFunction"); },
+  particleFunction() { calls.push("particleFunction"); },
+  particleData() { calls.push("particleData"); },
   object() { calls.push("object"); },
   remove() { calls.push("remove"); },
   transform() { calls.push("transform"); },

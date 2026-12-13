@@ -18,6 +18,7 @@ import {
   extractMeshGeometry,
   extractPointsGeometry,
 } from "./geometry.ts";
+import { SpriteBatches } from "./sprites.ts";
 import { TextureSync, unwrapEquirectTexture } from "./textures.ts";
 import type {
   CameraDesc,
@@ -205,6 +206,8 @@ export class ThreeRTRenderer {
   private epoch = 0;
   private boundScene: THREE.Scene | null = null;
   private readonly nodes = new Map<THREE.Object3D, BoundNode>();
+  /** The scene's sprites, as the engine's particle systems. */
+  private readonly sprites: SpriteBatches;
   private readonly byName = new Map<string, THREE.Object3D>();
   private readonly nameFloor = new Map<string, number>();
   private readonly sharedGeos = new Map<string, BoundGeometry>();
@@ -259,6 +262,7 @@ export class ThreeRTRenderer {
 
     this.domElement = parameters.canvas ?? createFallbackCanvas(this.width, this.height);
     this.textures = new TextureSync(this.engine, () => this.allocId());
+    this.sprites = new SpriteBatches(this.engine, () => this.allocId());
 
     if (parameters.rendering) {
       this.setRendering(parameters.rendering);
@@ -421,6 +425,7 @@ export class ThreeRTRenderer {
 
     let triangleTotal = 0;
     let drawCalls = 0;
+    const sprites: THREE.Sprite[] = [];
     let atmosphereNode: ThreeRTSkyAtmosphere | null = null;
     scene.traverseVisible((o) => {
       if (!atmosphereNode && o instanceof ThreeRTSkyAtmosphere) atmosphereNode = o;
@@ -448,6 +453,10 @@ export class ThreeRTRenderer {
           }
         }
         drawCalls++;
+      } else if (effectiveVisible && (obj as THREE.Sprite).isSprite) {
+        sprites.push(obj as THREE.Sprite);
+        triangleTotal += 2;
+        drawCalls++;
       }
       for (let i = 0; i < obj.children.length; i++) {
         visit(obj.children[i]!, bound.id, effectiveVisible);
@@ -463,6 +472,13 @@ export class ThreeRTRenderer {
       camBound = this.bindNode(camera, null, true, stats);
       camBound.epoch = epoch;
     }
+
+    // The frame's sprites: each of them a row of its material's particle system (sprites.ts).
+    for (const sprite of sprites) {
+      const material = sprite.material ? this.syncMaterial(sprite.material, false, stats) : this.getUnlitWhiteMaterial();
+      this.sprites.add(sprite, material, epoch);
+    }
+    this.sprites.commit(epoch, stats);
 
     // Remove any previously bound nodes no longer present in `scene`
     for (const [obj, b] of this.nodes) {
@@ -536,6 +552,7 @@ export class ThreeRTRenderer {
       this.engine.remove(b.id);
     }
     this.nodes.clear();
+    this.sprites.clear();
     this.byName.clear();
     this.nameFloor.clear();
     this.sharedGeos.clear();
@@ -604,10 +621,9 @@ export class ThreeRTRenderer {
       desc.name = b.name;
       desc.parent = parentId;
       this.engine.object(b.id, desc);
+      // (An object made again keeps being shown or hidden, its power and its customData, in the engine: what was
+      // sent of them still holds.)
       b.hasMatrixSent = false;
-      b.visible = true;
-      b.power = 1;
-      b.customKey = "0,0,0,0";
       b.lightKey = desc.kind === "light" ? lightKey : "";
       b.cameraKey = desc.kind === "camera" ? cameraKey : "";
       b.instCount = -1;
@@ -1284,6 +1300,7 @@ export class ThreeRTRenderer {
     // and a node material whose function writes the colour it shows (an outputNode, a fragmentNode).
     const isUnlit =
       basic.isMeshBasicMaterial === true ||
+      (mat as THREE.SpriteMaterial).isSpriteMaterial === true ||
       (mat as THREE.PointsMaterial).isPointsMaterial === true ||
       (mat as THREE.LineBasicMaterial).isLineBasicMaterial === true ||
       nodeType.isMeshBasicNodeMaterial === true ||

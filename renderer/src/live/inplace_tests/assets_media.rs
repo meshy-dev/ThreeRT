@@ -1114,6 +1114,40 @@ fn a_translucent_particles_material_takes_another_function_in_place() {
     check("a function that comes with the edit", &mut live, &mut w);
 }
 
+/// A translucent particle of an unlit material (three.js's sprites) shows its colour, lit by nothing: the same in the
+/// dark and under a sun, where one of a lit material is black in the dark and takes the light it stands in.
+#[test]
+fn a_translucent_particle_of_an_unlit_material_shows_its_colour() {
+    let presets = crate::default_presets_dir();
+    let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new("."), &presets, 96, 54));
+    let scene = |unlit: bool, sun: f32| {
+        let mut w = wall_world(3.0, serde_json::json!({ "name": "card", "color": [0.2, 0.6, 0.1], "opacity": 1, "transparent": true, "unlit": unlit, "metalness": 0, "roughness": 1, "emissive": [0, 0, 0], "emissiveIntensity": 0, "doubleSided": true }));
+        let light = serde_json::from_value(serde_json::json!({ "type": "directional", "color": [1.0, 1.0, 1.0], "castShadow": true, "intensity": sun, "angularDiameter": 0.5 })).unwrap();
+        w.set_object(20, "sun".into(), None, Kind::Light(light), true, false).unwrap();
+        w.set_transform(20, Vec3::ZERO, glam::Quat::from_rotation_x(-0.5), Vec3::ONE).unwrap();
+        w.set_particle_fn("card", "fn pf_card(i: PIn, p: array<vec4<f32>, 8>) -> POut { return POut(vec3<f32>(0.0, 0.0, 0.5), vec3<f32>(0.3, 0.0, 0.0), vec3<f32>(0.0, 0.3, 0.0), true, vec4<f32>(0.0)); }".into(), String::new());
+        w.set_object(30, "card".into(), None, Kind::Particles { count: 1, emitter: "card".into(), params: vec![], material: 3, emitter_area: 0.0 }, true, false).unwrap();
+        // (The wall black: nothing bright around the card for the view's bloom to spread over it.)
+        w.set_object(10, "wall".into(), None, Kind::Mesh { geometry: 1, material: 2, own_blas: false, materials: vec![] }, true, false).unwrap();
+        w
+    };
+    // (The card's pixels: 0.3 m a side half, 2.5 m before a 50 degree camera, about 7 pixels each way from the centre.)
+    let card = [44, 23, 52, 31];
+    let mut seen = |unlit: bool, sun: f32| -> Option<f64> {
+        let mut live = match open(&scene(unlit, sun)) {
+            Ok(c) if c.g.hwrt => c,
+            Ok(_) => return None,
+            Err(_) => return None,
+        };
+        assert!(live.sc.up.translucent.is_some(), "the particle is the translucency pass's");
+        Some(region_mean(&picture(&mut live, 48), card))
+    };
+    let (Some(dark), Some(lit)) = (seen(true, 0.0), seen(true, 5.0)) else { return eprintln!("skipped: no hardware RT") };
+    assert!(dark > 20.0 && (dark - lit).abs() < 1.0, "an unlit card shows its colour in the dark as under the sun: {dark:.1} and {lit:.1} (of 255)");
+    let (control_dark, control_lit) = (seen(false, 0.0).unwrap(), seen(false, 5.0).unwrap());
+    assert!(control_dark < 1.0 && control_lit > control_dark + 20.0, "(a lit card is black in the dark and takes the sun's light: {control_dark:.1} and {control_lit:.1})");
+}
+
 /// Volumes come, change and go in place, in a scene that had none: a box of haze (a volume function the scene had
 /// not, the scene's first medium), a homogeneous glowing sphere whose function's name sorts before the first's (a
 /// build numbers them by name, the view in the order they came), a third (the table grows), the first set again

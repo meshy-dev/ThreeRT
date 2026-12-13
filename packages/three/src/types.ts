@@ -221,6 +221,17 @@ export type ObjectDesc =
       procedural?: boolean;
       materials: number[];
       count: number;
+    }
+  | {
+      name: string;
+      parent: number | null;
+      castShadow: boolean;
+      movable?: boolean;
+      /** `count` quads that the particle function `emitter` places every frame, drawn with `material`. */
+      kind: "particles";
+      count: number;
+      emitter: { id: string; params: number[] };
+      material: number;
     };
 
 export interface SettingsDesc {
@@ -259,6 +270,10 @@ export interface PathEngine {
   writeStream?(name: string, width: number, height: number, data: Uint8Array | null, bitmapId?: number): boolean;
   shader(name: string, code: string, helpers: string): void;
   volumeFunction(name: string, code: string, helpers: string): void;
+  /** A particle function's WGSL (`fn pf_<name>`), which places the quads of the particles objects that name it. */
+  particleFunction(name: string, code: string, helpers: string): void;
+  /** A particles object's data for its particles: `rows` vec4 each, a particle after another (`pdata` in its function). */
+  particleData(id: number, rows: number, data: Float32Array): void;
   material(id: number, desc: MaterialDesc): void;
   object(id: number, desc: ObjectDesc): void;
   transform(id: number, trs: Float32Array): void;

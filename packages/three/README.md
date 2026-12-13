@@ -55,6 +55,7 @@ renderer.setAnimationLoop(() => {
   - `THREE.SkinnedMesh` + `THREE.Skeleton` + `THREE.AnimationMixer` (real-time linear-blend skinning streamed to in-place dynamic BLAS rebuilds).
   - Morph targets (`morphAttributes.position`, `morphAttributes.normal`, `morphTargetInfluences`).
   - `THREE.Points` (`PointsMaterial`) and `THREE.Line` / `LineSegments` / `LineLoop` (`LineBasicMaterial`), automatically tessellated into ray-traceable 3D micro-primitives.
+  - `THREE.Sprite` (`SpriteMaterial`: `color`, `map`, `opacity` / `transparent`, `alphaTest`, `rotation`, `sizeAttenuation`; the sprite's `center`, its world position and scale). See [Sprites](#sprites).
 - **Materials & textures**:
   - `MeshStandardMaterial` & `MeshPhysicalMaterial` (`color`, `roughness`, `metalness`, `ior`, `transmission`, `opacity`/`transparent`, `alphaTest`, `clearcoat`, `clearcoatRoughness`, `sheen`, `sheenColor`, `sheenRoughness`, `emissive`, `emissiveIntensity`, `side`, `flatShading`, and `map` / `normalMap` / `roughnessMap` / `metalnessMap` / `aoMap` / `emissiveMap` + UV `offset`/`repeat`/`rotation`).
   - `MeshBasicMaterial`, `MeshLambertMaterial`, `MeshPhongMaterial`, `MeshToonMaterial` gracefully mapped to physical equivalents.
@@ -64,6 +65,18 @@ renderer.setAnimationLoop(() => {
   - Equirectangular HDRI environments (`HDRLoader`, `EXRLoader`, `PMREMGenerator.fromEquirectangular`, `PMREMGenerator.fromScene(new RoomEnvironment())`), `scene.background`, `scene.backgroundIntensity`, `scene.environmentIntensity`, `scene.environmentRotation`.
   - `THREE.Fog` and `THREE.FogExp2`.
 - **Cameras**: `THREE.PerspectiveCamera` (`fov`, `aspect`, `near`, `far`, physical vertical aperture).
+
+## Sprites
+
+A sprite is a quad in the plane of the view, as three.js draws it: at the object's world position, of the size its world scale says (with `sizeAttenuation: false`, a size on screen), turned by the material's `rotation` about its `center`, showing the material's colour and map lit by nothing. A sprite whose material is `transparent` (three.js's default for `SpriteMaterial`) is blended over what is behind it; with `transparent: false`, or cut out by `alphaTest`, it is a surface of the scene as a mesh is, seen in reflections too.
+
+The sprites of one material are one particle system of the engine, which places their quads on the GPU every frame; a sprite is a row of that system's data. So:
+
+- A sprite that moves, turns, changes size or is hidden costs its row, written in place. So does one that comes or goes while its material's system has room.
+- The first sprite of a material, and a system that outgrows its room (16 sprites at first, doubling), build the scene again once. A system stays, hidden, when its last sprite goes.
+- Rays other than the camera's see the quads as they face the camera.
+
+Not drawn of a sprite: `alphaMap`, `depthTest: false` (a sprite is in the scene's depth, as everything is), and a `SpriteNodeMaterial`'s `positionNode`, `scaleNode` and `rotationNode` (its surface slots are compiled as any node material's). `renderer.pick()` returns the point of a sprite it hits, without the object.
 
 ## Path-Tracing Addons
 

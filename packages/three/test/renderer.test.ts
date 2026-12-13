@@ -32,6 +32,8 @@ class RecordingPathEngine implements PathEngine {
   lastEnvironment: EnvironmentDesc | null = null;
   lastSettings: SettingsDesc | null = null;
   renderedFrames = 0;
+  /** A particles object's data as it was last given: the rows a particle has and all of them. */
+  particleRows = new Map<number, { rows: number; data: number[] }>();
 
   clearCalls(): void {
     this.calls.length = 0;
@@ -68,6 +70,15 @@ class RecordingPathEngine implements PathEngine {
 
   volumeFunction(name: string, code: string, helpers: string): void {
     this.calls.push({ op: "volumeFunction", args: [name, code, helpers] });
+  }
+
+  particleFunction(name: string, code: string, helpers: string): void {
+    this.calls.push({ op: "particleFunction", args: [name, code, helpers] });
+  }
+
+  particleData(id: number, rows: number, data: Float32Array): void {
+    this.calls.push({ op: "particleData", args: [id, rows, data.length] });
+    this.particleRows.set(id, { rows, data: Array.from(data) });
   }
 
   material(id: number, desc: MaterialDesc): void {
@@ -373,5 +384,140 @@ test("InstancedMesh, Points, LineSegments, HDRI PMREMGenerator, and ThreeRT addo
   assert.equal(engine.lastEnvironment?.sky.type, "atmosphere");
 
   controls.dispose();
+  renderer.dispose();
+});
+
+test("the sprites of a material are one particle system, a row each that the sprite keeps", () => {
+  const engine = new RecordingPathEngine();
+  const renderer = new ThreeRTRenderer({ engine });
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(50, 16 / 9, 0.1, 100);
+  camera.position.set(0, 0, 5);
+  const material = new THREE.SpriteMaterial({ color: 0x3366ff, rotation: 0.25 });
+  const group = new THREE.Group();
+  group.position.set(1, 2, 3);
+  group.scale.setScalar(2);
+  scene.add(group);
+  const a = new THREE.Sprite(material);
+  a.position.set(0.5, 0, 0);
+  a.scale.set(0.5, 0.25, 1);
+  a.center.set(0.5, 0);
+  group.add(a);
+  const b = new THREE.Sprite(material);
+  b.position.set(-1, 0, 0);
+  scene.add(b);
+  renderer.render(scene, camera);
+
+  const systems = () => [...engine.objects].filter(([, o]) => o.kind === "particles");
+  assert.equal(systems().length, 1, "two sprites of one material: one system");
+  const [id, system] = systems()[0]!;
+  assert.ok(system.kind === "particles" && system.count === 16 && system.castShadow === false);
+  assert.deepEqual(system.kind === "particles" && system.emitter, { id: "three_sprite", params: [0] });
+  const sent = engine.calls.filter((c) => c.op === "particleFunction");
+  assert.ok(sent.length === 1 && sent[0]!.args[0] === "three_sprite" && String(sent[0]!.args[1]).startsWith("fn pf_three_sprite(i: PIn, p: array<vec4<f32>, 8>) -> POut {"));
+  // A sprite's material shows its colour, lit by nothing, and is blended as three.js's is by default.
+  const m = engine.materials.get(system.kind === "particles" ? system.material : -1)!;
+  assert.ok(m.unlit === true && m.transparent === true, JSON.stringify(m));
+  // Its rows: the world position and the material's rotation, the world scale and where the sprite is held.
+  const rows = () => engine.particleRows.get(id)!;
+  const row = (k: number) => rows().data.slice(k * 8, k * 8 + 8).map((v) => Math.round(v * 1e5) / 1e5);
+  assert.ok(rows().rows === 2 && rows().data.length === 16 * 8);
+  assert.deepEqual(row(0), [2, 2, 3, 0.25, 1, 0.5, 0.5, 0]);
+  assert.deepEqual(row(1), [-1, 0, 0, 0.25, 1, 1, 0.5, 0.5]);
+  assert.deepEqual(row(2), [0, 0, 0, 0, 0, 0, 0, 0], "a row no sprite has");
+
+  // A frame in which nothing changed sends nothing; a sprite that moved sends its system's rows, in place.
+  engine.clearCalls();
+  renderer.render(scene, camera);
+  assert.equal(engine.calls.length, 0);
+  b.position.x = -2;
+  engine.clearCalls();
+  renderer.render(scene, camera);
+  assert.deepEqual(engine.calls.filter((c) => c.op !== "transform").map((c) => c.op), ["particleData"]);
+  assert.deepEqual(row(1), [-2, 0, 0, 0.25, 1, 1, 0.5, 0.5]);
+
+  // A sprite that goes gives its row back, and the others keep theirs; one that comes takes a free row.
+  group.remove(a);
+  renderer.render(scene, camera);
+  assert.deepEqual([row(0), row(1)], [[0, 0, 0, 0, 0, 0, 0, 0], [-2, 0, 0, 0.25, 1, 1, 0.5, 0.5]]);
+  const c = new THREE.Sprite(material);
+  c.position.set(0, 4, 0);
+  scene.add(c);
+  engine.clearCalls();
+  renderer.render(scene, camera);
+  assert.deepEqual([row(0), row(1)], [[0, 4, 0, 0.25, 1, 1, 0.5, 0.5], [-2, 0, 0, 0.25, 1, 1, 0.5, 0.5]]);
+  assert.ok(!engine.calls.some((c) => c.op === "object" && (c.args[1] as ObjectDesc).kind === "particles"), "no system made again");
+
+  // None drawn: the system is hidden (it runs nothing), and shown again with the next sprite.
+  b.visible = false;
+  c.visible = false;
+  engine.clearCalls();
+  renderer.render(scene, camera);
+  assert.ok(engine.calls.some((x) => x.op === "visible" && x.args[0] === id && x.args[1] === false));
+  b.visible = true;
+  engine.clearCalls();
+  renderer.render(scene, camera);
+  assert.ok(engine.calls.some((x) => x.op === "visible" && x.args[0] === id && x.args[1] === true));
+  // (A sprite that was not drawn has a row again, whichever is free.)
+  const held = () => Array.from({ length: rows().data.length / 8 }, (_, k) => k).filter((k) => row(k)[4] !== 0);
+  assert.ok(held().length === 1 && String(row(held()[0]!)) === "-2,0,0,0.25,1,1,0.5,0.5", String(held()));
+  const kept = held()[0]!;
+
+  // More sprites than the system has room for: it is made again with twice the room, the rows as they were.
+  for (let k = 0; k < 16; k++) scene.add(new THREE.Sprite(material));
+  engine.clearCalls();
+  renderer.render(scene, camera);
+  const again = engine.calls.filter((x) => x.op === "object" && (x.args[1] as ObjectDesc).kind === "particles");
+  assert.ok(again.length === 1 && again[0]!.args[0] === id && (again[0]!.args[1] as { count: number }).count === 32);
+  assert.ok(rows().data.length === 32 * 8 && engine.calls.filter((x) => x.op === "particleFunction").length === 0);
+  assert.ok(held().length === 17 && String(row(kept)) === "-2,0,0,0.25,1,1,0.5,0.5", "the sprite that was there keeps its row");
+
+  // A size on screen (`sizeAttenuation: false`) is another system's: the function is told by its parameter.
+  const fixed = new THREE.Sprite(new THREE.SpriteMaterial({ sizeAttenuation: false }));
+  scene.add(fixed);
+  renderer.render(scene, camera);
+  const second = systems().find(([k]) => k !== id)!;
+  assert.deepEqual(second[1].kind === "particles" && second[1].emitter.params, [1]);
+  assert.equal(systems().length, 2);
+
+  // Another scene: the systems go with the first.
+  engine.clearCalls();
+  renderer.render(new THREE.Scene(), camera);
+  assert.equal(systems().length, 0);
+  renderer.dispose();
+});
+
+test("an object made again as another kind keeps what the engine keeps of it: shown the frame it changes", () => {
+  const engine = new RecordingPathEngine();
+  const renderer = new ThreeRTRenderer({ engine });
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(50, 16 / 9, 0.1, 100);
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+  mesh.userData.power = 2;
+  scene.add(mesh);
+  renderer.render(scene, camera);
+  mesh.visible = false;
+  renderer.render(scene, camera);
+  // The engine keeps an object's visibility and power when it is made again. What the engine has of the mesh after
+  // each call (the recording engine: as the engine's world does).
+  const state = { visible: true, power: 1 };
+  const id = [...engine.objects].find(([, o]) => o.kind === "mesh")![0];
+  for (const c of engine.calls) {
+    if (c.op === "visible" && c.args[0] === id) state.visible = c.args[1] as boolean;
+    if (c.op === "power" && c.args[0] === id) state.power = c.args[1] as number;
+  }
+  assert.deepEqual(state, { visible: false, power: 2 });
+  // The frame it is shown again, with another material and without its power.
+  mesh.material = new THREE.MeshStandardMaterial({ color: 0xff0000 });
+  mesh.visible = true;
+  delete mesh.userData.power;
+  engine.clearCalls();
+  renderer.render(scene, camera);
+  assert.ok(engine.calls.some((c) => c.op === "object" && c.args[0] === id), "made again with the other material");
+  for (const c of engine.calls) {
+    if (c.op === "visible" && c.args[0] === id) state.visible = c.args[1] as boolean;
+    if (c.op === "power" && c.args[0] === id) state.power = c.args[1] as number;
+  }
+  assert.deepEqual(state, { visible: true, power: 1 });
   renderer.dispose();
 });

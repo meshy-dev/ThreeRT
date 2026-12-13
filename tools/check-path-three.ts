@@ -191,7 +191,7 @@ const sStats = inspectPng(sampleShot, 960, 540);
   }
 }
 console.log(
-  `[check:path] 1/4 studio showcase OK: ${sampleShot} (960x540, lum=[${sStats.minLum},${sStats.maxLum}], mean=${sStats.meanLum.toFixed(1)})`
+  `[check:path] 1/5 studio showcase OK: ${sampleShot} (960x540, lum=[${sStats.minLum},${sStats.maxLum}], mean=${sStats.meanLum.toFixed(1)})`
 );
 
 // 2. Rigged SkinnedMesh + AnimationMixer + ThreeRTSkyAtmosphere + shear Matrix4 + Points + Line + attachMaterialFunction + pick()
@@ -324,7 +324,7 @@ if (changedPixels < 250) {
   );
 }
 console.log(
-  `[check:path] 2/4 SkinnedMesh + SkyAtmosphere + WGSL material fn + pick() OK: ${changedPixels} deformed character pixels between t=0.0s and t=0.35s`
+  `[check:path] 2/5 SkinnedMesh + SkyAtmosphere + WGSL material fn + pick() OK: ${changedPixels} deformed character pixels between t=0.0s and t=0.35s`
 );
 
 // 3. Official THREE.HDRLoader + equirectangular .hdr environment IBL
@@ -389,7 +389,7 @@ main().catch((err) => { console.error(err); throw err; });
 runShot(bin, rt, hdrJs, hdrShot, ["--size", "640x360@1", "--spp", "4", "--frames", "8"], outDir);
 const hStats = inspectPng(hdrShot, 640, 360);
 console.log(
-  `[check:path] 3/4 THREE.HDRLoader (.hdr RGBE) environment IBL OK: ${hdrShot} (640x360, lum=[${hStats.minLum},${hStats.maxLum}], mean=${hStats.meanLum.toFixed(1)})`
+  `[check:path] 3/5 THREE.HDRLoader (.hdr RGBE) environment IBL OK: ${hdrShot} (640x360, lum=[${hStats.minLum},${hStats.maxLum}], mean=${hStats.meanLum.toFixed(1)})`
 );
 
 // 4. three.js node materials (TSL) compiled into material functions
@@ -647,5 +647,115 @@ expectColour("vertex colours read by a node, the right vertices' (blue)", at(0, 
 expectColour("a colour node times the vertex colours of a material with vertexColors, the right (green)", at(1, 2, 0.27), [1]);
 expectColour("vertex colours read on a geometry that has none (white)", at(2, 2), [0, 1, 2]);
 tslShot = join(outDir, "tsl.png");
-console.log(`[check:path] 4/4 node materials (TSL) as material functions OK: ${tslShot} (constant, wgslFn, texture rows, live uniform, dropped slot, the direction of v, shown colours, the object's own space, positionNode, rayTraced; and in tsl-inputs.png the copy's index, per-instance attributes, vertex colours)`);
+console.log(`[check:path] 4/5 node materials (TSL) as material functions OK: ${tslShot} (constant, wgslFn, texture rows, live uniform, dropped slot, the direction of v, shown colours, the object's own space, positionNode, rayTraced; and in tsl-inputs.png the copy's index, per-instance attributes, vertex colours)`);
+
+// 5. THREE.Sprite: the sprites of a material as one particle system of the engine. Nothing lights the scene: what is
+// seen of a sprite is its material's colour. The panels' grid is the one above (five columns, rows of 0.8).
+const spritesJs = join(outDir, "verify-sprites.js");
+tslShot = join(outDir, "sprites.png");
+await bundleScript(
+  `
+import * as THREE from "three";
+import { ThreeRTRenderer } from "@threert/three";
+
+const renderer = new ThreeRTRenderer({ antialias: true });
+renderer.setPixelRatio(1);
+renderer.setSize(window.innerWidth, window.innerHeight);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+const camera = new THREE.PerspectiveCamera(30, window.innerWidth / window.innerHeight, 0.1, 100);
+camera.position.set(0, 0, 6);
+camera.lookAt(0, 0, 0);
+const rowY = [1.2, 0.4, -0.4, -1.2];
+const put = (column, row, material, sx = 0.7, sy = sx, parent = scene) => {
+  const s = new THREE.Sprite(material);
+  s.position.set((column - 2) * 1.1, rowY[row], 0);
+  s.scale.set(sx, sy, 1);
+  parent.add(s);
+  return s;
+};
+const colour = (hex, options = {}) => new THREE.SpriteMaterial({ color: hex, ...options });
+const red = colour(0xff0000, { transparent: false }), green = colour(0x00ff00), blue = colour(0x0000ff);
+// Row 0: a surface of the scene (not blended); a blended one; a wide one; one held by its left edge; a wide one
+// turned a quarter (tall).
+put(0, 0, red);
+put(1, 0, green);
+put(2, 0, blue, 0.7, 0.2);
+put(3, 0, green, 0.5).center.set(0, 0.5);
+put(4, 0, colour(0xff00ff, { rotation: Math.PI / 2 }), 0.7, 0.2);
+// Row 1, while the frames run: one comes (its material's system has room), one goes, one moves a column, one is
+// hidden, one is turned a quarter.
+const goes = put(1, 1, green), moves = put(2, 1, blue), hides = put(4, 1, green);
+const turning = colour(0xffff00);
+put(0, 2, turning, 0.7, 0.2);
+// Row 2 (after the turning one): a map's left and right, a map's top and bottom, a size on screen far behind the
+// panels, under a parent twice the size.
+const map = (texel) => {
+  const px = new Uint8Array(4 * 4 * 4);
+  for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) px.set(texel(x, y), (y * 4 + x) * 4);
+  const t = new THREE.DataTexture(px, 4, 4, THREE.RGBAFormat);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.magFilter = THREE.NearestFilter;
+  t.minFilter = THREE.NearestFilter;
+  t.needsUpdate = true;
+  return t;
+};
+// (A DataTexture's first row is the picture's bottom.)
+put(1, 2, new THREE.SpriteMaterial({ map: map((x) => (x < 2 ? [255, 0, 0, 255] : [0, 0, 255, 255])) }));
+put(2, 2, new THREE.SpriteMaterial({ map: map((x, y) => (y < 2 ? [0, 0, 255, 255] : [0, 255, 0, 255])) }));
+const far = new THREE.Sprite(colour(0x00ffff, { sizeAttenuation: false }));
+far.position.set(1.1 * 16 / 6, rowY[2] * 16 / 6, -10);
+far.scale.set(0.1, 0.1, 1);
+scene.add(far);
+const parent = new THREE.Group();
+parent.position.set(2 * 1.1, rowY[2], 0);
+parent.scale.setScalar(2);
+parent.rotation.z = 1;
+scene.add(parent);
+parent.add(new THREE.Sprite(colour(0xff0000)));
+parent.children[0].scale.set(0.3, 0.1, 1);
+let frame = 0;
+renderer.setAnimationLoop(() => {
+  if (frame === 10) {
+    put(0, 1, red);
+    scene.remove(goes);
+    moves.position.x = (3 - 2) * 1.1;
+    hides.visible = false;
+    turning.rotation = Math.PI / 2;
+  }
+  renderer.render(scene, camera);
+  frame++;
+});
+`,
+  spritesJs
+);
+runShot(bin, rt, spritesJs, tslShot, ["--size", "640x360@1", "--spp", "4", "--frames", "30"], outDir);
+tslPng = PNG.sync.read(readFileSync(tslShot));
+expectColour("a sprite that is a surface of the scene (red)", at(0, 0), [0]);
+expectColour("a blended sprite (green)", at(1, 0), [1]);
+expectColour("a wide sprite, its middle (blue)", at(2, 0), [2]);
+expectColour("a wide sprite, its side (blue)", at(2, 0, 0.27), [2]);
+expectDark("a wide sprite, above it", at(2, 0, 0, 0.27));
+expectColour("a sprite held by its left edge, right of where it is (green)", at(3, 0, 0.27), [1]);
+expectDark("a sprite held by its left edge, left of where it is", at(3, 0, -0.2));
+expectColour("a wide sprite turned a quarter, above its middle (magenta)", at(4, 0, 0, 0.27), [0, 2]);
+expectDark("a wide sprite turned a quarter, its side", at(4, 0, 0.27));
+expectColour("a sprite that came while running (red)", at(0, 1), [0]);
+expectDark("a sprite that went while running", at(1, 1));
+expectDark("a sprite that moved while running, where it was", at(2, 1));
+expectColour("a sprite that moved while running, where it is (blue)", at(3, 1), [2]);
+expectDark("a sprite hidden while running", at(4, 1));
+expectColour("a sprite whose material was turned a quarter while running, above its middle (yellow)", at(0, 2, 0, 0.27), [0, 1]);
+expectDark("a sprite whose material was turned a quarter while running, its side", at(0, 2, 0.27));
+expectColour("a map's left half (red)", at(1, 2, -0.17), [0]);
+expectColour("a map's right half (blue)", at(1, 2, 0.17), [2]);
+expectColour("a map's top half (green)", at(2, 2, 0, 0.17), [1]);
+expectColour("a map's bottom half (blue)", at(2, 2, 0, -0.17), [2]);
+// (A tenth of the view's height times its tangent: 0.6 of the panels' units across, 16 m from the camera as 6 m.)
+expectColour("a size on screen, far behind (cyan)", at(3, 2, 0.2), [1, 2]);
+expectDark("a size on screen, past its size", at(3, 2, 0.42));
+// (0.3 x 0.1 under a parent of twice the size: 0.6 wide, 0.2 tall; the parent's turn is not the sprite's.)
+expectColour("a sprite under a parent twice the size, its side (red)", at(4, 2, 0.2), [0]);
+expectDark("a sprite under a parent twice the size, above it", at(4, 2, 0, 0.27));
+console.log(`[check:path] 5/5 THREE.Sprite as particle systems OK: ${tslShot} (a surface and a blended one, size, anchor, turn, coming, going, moving, hiding and turning while running, a map's directions, a size on screen, a parent's scale)`);
 
