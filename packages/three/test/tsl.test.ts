@@ -112,6 +112,30 @@ test("a loop's counter does not hide the hit; branches, the camera's position, a
   assert.match(flat(nm.code), /o\.normal = normalize\(/);
 });
 
+test("uniforms the function has no place for: the slot is left to the standard material, however many they are", () => {
+  // Ten vec4 are 40 floats, and a function has 32: the last two have no place, and neither has one of a type that
+  // is not floats. (Two such in one slot were one declaration to three.js's builder, which then did not return.)
+  const many = Array.from({ length: 10 }, (_, k) => uniform(new THREE.Vector4(k, 0, 0, 1)));
+  let sum = many[0]!.add(many[1]!);
+  for (const u of many.slice(2)) sum = sum.add(u);
+  const r = compileNodeMaterial(standard((m) => {
+    m.colorNode = sum;
+    m.roughnessNode = uniform(0.25);
+  }));
+  assert.deepEqual(r.used, ["roughnessNode"]);
+  assert.deepEqual(r.dropped, [{ slot: "colorNode", needs: ["more than 32 parameter floats"], alternative: true }]);
+  assert.match(flat(r.code), /o\.roughness = m\.mp\[0\]\.x;/, "what the dropped slot took is given back: the next slot's uniform is the first parameter");
+  assert.deepEqual(r.params(frame).slice(0, 2), [0.25, 0]);
+
+  const pair = [uniform(new THREE.Vector2(1, 2), "ivec2"), uniform(new THREE.Vector2(3, 4), "ivec2")];
+  const t = compileNodeMaterial(standard((m) => {
+    m.colorNode = vec4(vec2(pair[0]!.add(pair[1]!)), 0, 1);
+    m.roughnessNode = float(0.5);
+  }));
+  assert.deepEqual(t.used, ["roughnessNode"]);
+  assert.deepEqual(t.dropped, [{ slot: "colorNode", needs: ["a uniform of type ivec2"], alternative: true }]);
+});
+
 test("a slot that needs what a hit does not have is left to the standard material, and says what it needed", () => {
   const cube = new THREE.CubeTexture();
   const cases: [string, (m: THREE.MeshStandardNodeMaterial) => void, RegExp][] = [

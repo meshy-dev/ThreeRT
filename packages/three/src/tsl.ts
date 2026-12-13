@@ -169,6 +169,14 @@ class HitBuilder extends Builder {
     if (node.isNodeUniform === true && !/texture/i.test(node.type)) return this.param(node);
     return super.getPropertyName(node, shaderStage);
   }
+  /**
+   * What a uniform is declared as is its own name, not where the function reads it: two that have no place among
+   * the parameters read the same constant, and three.js renames a declaration until no other has its name.
+   */
+  getDeclarationName(node: Node): string {
+    if (node.isNodeUniform === true && !/texture/i.test(node.type)) return node.name;
+    return super.getDeclarationName(node);
+  }
   param(uniform: any): string {
     let p = this.hit.params.find((q) => q.uniform === uniform);
     if (!p) {
