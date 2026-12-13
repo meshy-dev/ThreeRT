@@ -6,6 +6,8 @@
 struct Params {
     // x: the frame's blocks.
     n: vec4<u32>,
+    // x: the scene's clock, s (the kernel's `MatIn.time`).
+    t: vec4<f32>,
 }
 
 // A mesh that deforms: its first vertex among the scene's and how many, its model's first vertex among `corners`, its
@@ -15,6 +17,12 @@ struct Job {
     count: u32,
     source: u32,
     palette: u32,
+    // The vertex function that moves its corners before its palette places them, from 1 (0: none): a script mesh's
+    // (scene.rs `VertexFunction`). Its 32 parameter floats are the 8 rows after the palette's first matrix.
+    function: u32,
+    spare0: u32,
+    spare1: u32,
+    spare2: u32,
 }
 
 struct Corner {
@@ -48,6 +56,21 @@ const ROW: u32 = 32768u;
 // among the floats of its job's palette. Its deltas, two a target: what the target adds to the position, to the normal.
 @group(0) @binding(6) var<storage, read> morph_verts: array<vec4<u32>>;
 @group(0) @binding(7) var<storage, read> morph_deltas: array<vec4<f32>>;
+
+// What a vertex function is given of a corner: its position and normal in the mesh's own space, its uv (the engine's:
+// v down) and the scene's clock.
+struct VertIn {
+    p: vec3<f32>,
+    n: vec3<f32>,
+    uv: vec2<f32>,
+    time: f32,
+}
+
+// Vertex functions: scene-supplied WGSL (three.js `positionNode`), each `fn vf_<name>(i: VertIn, mp: array<vec4<f32>, 8>)
+// -> vec3<f32>`, the corner's new position in the mesh's own space. A scene's are put here (gpu/effects.rs `skin_wgsl`).
+// @vertex-functions-begin
+fn vertex_function(f: u32, i: VertIn, mp: array<vec4<f32>, 8>) -> vec3<f32> { return i.p; }
+// @vertex-functions-end
 
 struct Placed {
     p: vec3<f32>,
@@ -115,8 +138,17 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         return;
     }
     let k = (job.first + local) * 3u;
-    let c = corners[job.source + local];
+    var c = corners[job.source + local];
     let flags = bitcast<u32>(c.t.w);
+    if job.function != 0u {
+        let base = (job.palette + 1u) * 3u;
+        var mp: array<vec4<f32>, 8>;
+        for (var q = 0u; q < 8u; q++) {
+            mp[q] = palette[base + q];
+        }
+        let moved = vertex_function(job.function, VertIn(c.p.xyz, c.n.xyz, vec2<f32>(vertices[k].w, vertices[k + 1u].w), PP.t.x), mp);
+        c.p = vec4<f32>(moved, c.p.w);
+    }
     let q = place(c, job.palette);
     // (The BLASes are built from the positions: one that is not finite is the mesh's origin there.)
     var p = q.p;

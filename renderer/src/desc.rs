@@ -26,6 +26,7 @@ pub struct ShaderRef {
     /// Material function name.
     pub id: String,
     pub params: Vec<f32>,
+    #[serde(default)]
     pub textures: Vec<Option<u32>>,
 }
 
@@ -335,6 +336,12 @@ pub struct Material {
     #[serde(default)]
     pub transparent: bool,
     pub shader: Option<ShaderRef>,
+    /// A vertex function (one registered as a material function is, its code declared `fn vf_<name>`: skin.wgsl): it
+    /// moves the vertices of a mesh of the material, in the mesh's own space, before the mesh is placed (three.js
+    /// `positionNode`). Its 32 parameter floats; it has no textures. Run again each frame it reads the clock, and
+    /// when its parameters change.
+    #[serde(default)]
+    pub vertex: Option<ShaderRef>,
     /// three.js MeshBasicMaterial: shows color x map to camera rays, lit by nothing, lighting nothing (F_UNLIT).
     #[serde(default)]
     pub unlit: bool,

@@ -380,7 +380,7 @@ impl LiveCore {
         let zoom_cut = log_zoom.abs() > 0.35 && (log_zoom - expected_zoom).abs() > 0.35;
         let cut = pos_cut || rot_cut || zoom_cut;
         // (Objects moved this frame: re-posed triangles or moved instances, e.g. a crowd's walkers.)
-        let blur = self.blur.0 > 0.0 && (moved || self.pose_reposed || self.inst_moved) && !cut;
+        let blur = self.blur.0 > 0.0 && (moved || self.pose_reposed || self.vertex_ran || self.inst_moved) && !cut;
         // Camera motion is reprojected exactly (disocclusions are rejected per pixel), so history survives motion;
         // the cap only bounds smearing of view-dependent shading (glossy reflections).
         // Diffuse lighting reprojects exactly with the camera; view-dependent specular is handled per pixel (temporal pass).
@@ -445,6 +445,11 @@ impl LiveCore {
             self.keep_prev_spans(&spans);
         }
         self.pose_reposed = false;
+        if !self.vertex_ran && !self.vertex_spans.is_empty() {
+            let spans = std::mem::take(&mut self.vertex_spans);
+            self.keep_prev_spans(&spans);
+        }
+        self.vertex_ran = false;
         // Likewise the instances the last update moved: their previous-frame rows become the current ones.
         if !self.inst_moved && !self.inst_moving.is_empty() {
             let size = std::mem::size_of::<scene::GpuInstance>() as u64;

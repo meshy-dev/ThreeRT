@@ -729,6 +729,37 @@ Files are parsed once per file version (path, length, modification time). A rend
 other files (`World::files`). Layer A: `procedural/asset`, `procedural/asset-bits` (tests/render/data/proc-two-boxes.tpg),
 `procedural/data-rebuild-live` (data moved by a rebuild).
 
+## Vertex functions
+
+A vertex function moves the vertices of a mesh in the mesh's own space, before the mesh is placed in the world (UE
+world position offset, three.js `positionNode`). It is registered as a material function is, its code declared
+`fn vf_<name>`, and named by a material's `vertex` (`{ id, params }`, 32 parameter floats):
+
+```wgsl
+fn vf_wave(i: VertIn, mp: array<vec4<f32>, 8>) -> vec3<f32> {
+    return i.p + i.n * sin(i.p.x * 4.0 + i.time) * mp[0].x;
+}
+```
+
+`VertIn`: `p` and `n`, the corner's position and normal in the mesh's own space; `uv` (v down, as `MatIn.uv`);
+`time`, the scene's clock. `mp`: the material's `vertex.params`, 8 vec4.
+
+A mesh whose first material has one is a mesh of its own that deforms, as a posed skinned model's is: the function
+runs in the skinning pass (`shaders/skin.wgsl`), a vertex each, and the mesh's BLAS is built from what it wrote, so
+shadows, reflections and bounce light see the moved shape. It runs again each frame where its code reads `time`,
+and when its parameters change; a change of parameters compiles nothing. What it does not do yet:
+
+- It moves a script mesh (`Mesh` with a geometry). An instanced mesh, a model and particles are not moved.
+- Hardware traversal only: under software traversal the mesh keeps the shape its geometry has.
+- The normals are the geometry's: a function that bends the surface far leaves them as they were (three.js does the
+  same; the triangles' own normals, which shadows go by, are the moved shape's).
+- It has no textures.
+- The mesh's triangles that emit are sampled as lights where the geometry has them, and what the CPU keeps of the
+  mesh (picking) is that shape too. Its bounds are taken as far again as its size each way.
+- A scene's vertex functions are part of its skinning pass: a new one rebuilds the scene.
+
+`@threert/three/tsl` writes one from a node material's `positionNode`.
+
 ## Compilation and cost
 
 The scene binding sends each function to the engine once (`engine.shader(name, wgsl, helpers)`) and each binding with

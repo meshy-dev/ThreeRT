@@ -12,7 +12,8 @@
 // A rasterizer runs a material's nodes in a vertex and a fragment shader and lights the result itself. The path
 // tracer asks a surface for its properties at a ray's hit and does the lighting. So what is compiled is the part of
 // a node material that says what the surface is (colorNode, opacityNode, roughnessNode, metalnessNode, emissiveNode,
-// normalNode), as the body of `fn mf_<name>(i: MatIn, m: Material, base: MatOut) -> MatOut`. A material that says
+// normalNode), as the body of `fn mf_<name>(i: MatIn, m: Material, base: MatOut) -> MatOut`; and the part that says
+// where the mesh's vertices are (positionNode), as a vertex function of the engine's skinning pass. A material that says
 // what colour it shows instead (an unlit type such as MeshBasicNodeMaterial, or any material with an outputNode or a
 // fragmentNode) is the engine's unlit material with that colour: shown to the camera and in mirrors, lit by nothing,
 // lighting nothing.
@@ -49,7 +50,7 @@ const SLOTS: [slot: string, type: string, write: (value: string) => string][] = 
   ["normalNode", "vec3", (v) => `o.normal = normalize(${v});`],
 ];
 /** Slots a material function has nothing for. */
-const NO_SLOT = ["positionNode", "vertexNode", "lightsNode", "envNode", "aoNode", "backdropNode", "maskNode", "geometryNode", "depthNode"];
+const NO_SLOT = ["vertexNode", "lightsNode", "envNode", "aoNode", "backdropNode", "maskNode", "geometryNode", "depthNode"];
 /** The slots that say the colour a material shows, whatever lights it: the first that is set is the material's. */
 const FINAL = ["fragmentNode", "outputNode"];
 /**
@@ -114,7 +115,33 @@ function hitInputs(builder: any): [Node, () => Node][] {
 
 interface Param { uniform: any; slot: number; at: number; width: number; columns?: number }
 
+/** The vertex attributes a vertex function is given (`vert` is the function's `i`: skin.wgsl `VertIn`). */
+const VERTEX_ATTRIBUTES: Record<string, [code: string, type: string]> = {
+  position: ["vert.p", "vec3"],
+  normal: ["vert.n", "vec3"],
+  uv: ["vec2<f32>(vert.uv.x, 1.0 - vert.uv.y)", "vec2"],
+};
+
+/**
+ * three.js's inputs -> what a vertex function knows: the corner in the mesh's own space, and the clock. The mesh's
+ * place in the world is not the function's (it moves the mesh before the mesh is placed).
+ */
+function vertexInputs(builder: any): [Node, () => Node][] {
+  const world = (name: string, type: string, zero: string): [string, () => Node] => [name, () => { builder.missing(`${name} (a vertex function is given the mesh's own space, not its place in the world)`); return T.expression(zero, type); }];
+  const list: [string, () => Node][] = [
+    ["time", () => T.expression("vert.time", "float")],
+    ...["positionWorld", "normalWorld", "normalWorldGeometry", "normalView", "normalViewGeometry", "positionView", "positionViewDirection", "positionWorldDirection", "tangentWorld", "bitangentWorld", "tangentView", "bitangentView", "modelPosition", "modelScale", "modelDirection", "modelViewPosition"].map((name) => world(name, "vec3", "vec3<f32>(0.0)")),
+    ...["modelWorldMatrix", "modelWorldMatrixInverse", "modelViewMatrix"].map((name) => world(name, "mat4", "mat4x4<f32>()")),
+    world("modelNormalMatrix", "mat3", "mat3x3<f32>()"),
+  ];
+  return list.filter(([name]) => T[name] !== undefined && T[name] !== null).map(([name, f]) => [T[name], f]);
+}
+
 class HitBuilder extends Builder {
+  /** The parameters' array as the function names it: a material function's material's, a vertex function's own. */
+  mp = "m.mp";
+  /** A vertex function's builder: it has no textures. */
+  vertex = false;
   hit: { params: Param[]; slots: number[]; textures: THREE.Texture[]; missing: string[]; approximations: string[]; samples: boolean } = { params: [], slots: [], textures: [], missing: [], approximations: [], samples: false };
 
   /** What the slot being compiled needs and a hit does not have: the slot is dropped. */
@@ -141,14 +168,16 @@ class HitBuilder extends Builder {
       for (let c = 0; c < (columns ?? 1); c++) this.hit.slots[slot + c]! += width;
       this.hit.params.push(p);
     }
-    if (p.columns === 3) return `mat3x3<f32>(m.mp[${p.slot}].xyz, m.mp[${p.slot + 1}].xyz, m.mp[${p.slot + 2}].xyz)`;
-    if (p.columns === 4) return `mat4x4<f32>(m.mp[${p.slot}], m.mp[${p.slot + 1}], m.mp[${p.slot + 2}], m.mp[${p.slot + 3}])`;
-    const read = `m.mp[${p.slot}]${p.width === 4 ? "" : "." + "xyzw".slice(p.at, p.at + p.width)}`;
+    const mp = this.mp;
+    if (p.columns === 3) return `mat3x3<f32>(${mp}[${p.slot}].xyz, ${mp}[${p.slot + 1}].xyz, ${mp}[${p.slot + 2}].xyz)`;
+    if (p.columns === 4) return `mat4x4<f32>(${mp}[${p.slot}], ${mp}[${p.slot + 1}], ${mp}[${p.slot + 2}], ${mp}[${p.slot + 3}])`;
+    const read = `${mp}[${p.slot}]${p.width === 4 ? "" : "." + "xyzw".slice(p.at, p.at + p.width)}`;
     return ({ int: `i32(${read})`, uint: `u32(${read})`, bool: `(${read} != 0.0)` } as Record<string, string>)[uniform.type] ?? read;
   }
 
   // -- textures: the function's slots, the mip from the ray's footprint
   sample(texture: any, uv: string, lod = ""): string {
+    if (this.vertex) { this.missing("a texture (a vertex function has none)"); return "vec4<f32>(0.0)"; }
     if (texture.isCubeTexture || texture.is3DTexture || texture.isDepthTexture || texture.isArrayTexture) { this.missing("a cube, 3D, array or depth texture"); return "vec4<f32>(0.0)"; }
     let k = this.hit.textures.indexOf(texture);
     if (k < 0) k = this.hit.textures.push(texture) - 1;
@@ -176,7 +205,7 @@ class HitBuilder extends Builder {
   getInstanceIndex(): string { this.missing("the instance's index"); return "0u"; }
   getVertexIndex(): string { this.missing("the vertex's index"); return "0u"; }
   getDrawIndex(): string { this.missing("the draw's index"); return "0u"; }
-  hasGeometryAttribute(name: string): boolean { return name in ATTRIBUTES; }
+  hasGeometryAttribute(name: string): boolean { return name in (this.vertex ? VERTEX_ATTRIBUTES : ATTRIBUTES); }
 }
 
 /** What the builder asks of a renderer while it builds a slot (nothing is drawn). */
@@ -195,6 +224,66 @@ function fnv1a(text: string): string {
   let h = 0x811c9dc5;
   for (let k = 0; k < text.length; k++) { h ^= text.charCodeAt(k); h = Math.imul(h, 0x01000193); }
   return (h >>> 0).toString(16).padStart(8, "0");
+}
+
+/** The 32 parameter floats of a function as its uniforms are now (`hit`: its builder's parameters and textures). */
+function paramsOf(hit: HitBuilder["hit"]): (frame: NodeMaterialFrame) => number[] {
+  return (frame) => {
+    const out = new Array<number>(32).fill(0);
+    for (const t of hit.textures) if (t.matrixAutoUpdate === true) t.updateMatrix();
+    for (const p of hit.params) {
+      const n = p.uniform.node;
+      // A uniform three.js updates itself (the camera's position) is updated the way its renderer would.
+      if (n.updateType && n.updateType !== "none" && typeof n.update === "function") n.update(frame);
+      const v = n.value;
+      const a: number[] = typeof v === "number" ? [v] : typeof v === "boolean" ? [v ? 1 : 0] : v === null || v === undefined ? [] : v.isColor ? [v.r, v.g, v.b] : v.toArray();
+      if (p.columns) {
+        for (let c = 0; c < p.columns; c++) for (let r = 0; r < p.columns; r++) out[(p.slot + c) * 4 + r] = a[c * p.columns + r] ?? 0;
+      } else {
+        for (let c = 0; c < p.width; c++) out[p.slot * 4 + p.at + c] = a[c] ?? 0;
+      }
+    }
+    return out;
+  };
+}
+
+/**
+ * A node material's positionNode as a vertex function (skin.wgsl `vf_<name>`): the body that sets `p`, the corner's
+ * new position in the mesh's own space, from `i: VertIn` and the function's parameters `mp`. Null, with what it
+ * needed in `needs`, where it reads what a vertex function is not given.
+ */
+function compileVertex(material: THREE.Material, node: Node, needs: string[]): CompiledNodeMaterial["vertex"] {
+  const builder = new HitBuilder(new THREE.Mesh(new THREE.BoxGeometry(), material), builderRenderer());
+  builder.camera = new THREE.PerspectiveCamera();
+  builder.scene = new THREE.Scene();
+  builder.setShaderStage("fragment");
+  builder.mp = "mp";
+  builder.vertex = true;
+  const getAttribute = (name: string): Node => {
+    const a = VERTEX_ATTRIBUTES[name];
+    if (a) return T.expression(a[0], a[1]);
+    builder.missing(`the vertex attribute "${name}"`);
+    return T.expression("vec4<f32>(0.0)", "vec4");
+  };
+  let flow: { code: string; result: string; vars?: string } | null = null;
+  try {
+    flow = builder.flowStagesNode(T.overrideNodes(vertexInputs(builder), T.context(node, { getAttribute }), "fragment"), "vec3");
+  } catch (err) {
+    builder.missing(`something three.js could not build outside a rasterizer (${String((err as Error)?.message ?? err).split("\n")[0]!.slice(0, 100)})`);
+  }
+  if (builder.hit.missing.length > 0 || flow === null) {
+    needs.push(...builder.hit.missing);
+    return null;
+  }
+  let helpers: string = builder.getCodes("fragment");
+  // (`vert`, not `i`: three.js names a loop's counter `i`.)
+  let body = `    let vert = i;\n${(flow.vars ?? "").replace(/^\t*/gm, "    ")}\n${flow.code.replace(/^\t+/gm, "    ")}    p = ${flow.result};\n`;
+  const name = `tslv_${fnv1a(body + helpers)}`;
+  const own = [...helpers.matchAll(/\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)].map((x) => x[1]!);
+  const rename = (text: string) => own.reduce((t, n) => t.replace(new RegExp(`\\b${n}\\b(?=\\s*\\()`, "g"), `${name}_${n}`), text);
+  helpers = rename(helpers);
+  body = rename(body);
+  return { name, code: body, helpers, params: paramsOf(builder.hit) };
 }
 
 /** Whether a material is a three.js node material with a surface slot set. */
@@ -280,17 +369,26 @@ export function compileNodeMaterial(material: THREE.Material): CompiledNodeMater
   for (const slot of NO_SLOT) {
     if (source[slot] !== null && source[slot] !== undefined) dropped.push({ slot, needs: ["a slot a material function does not have"] });
   }
+  // positionNode: the mesh's vertices moved in its own space, by a vertex function of the engine's skinning pass.
+  let vertex: CompiledNodeMaterial["vertex"] = null;
+  if (has("positionNode")) {
+    const needs: string[] = [];
+    vertex = compileVertex(material, source.positionNode, needs);
+    if (vertex === null) dropped.push({ slot: "positionNode", needs });
+  }
+  const surface = used.length > 0;
+  if (vertex !== null) used.push("positionNode");
   // Any other slot a material type has (a sprite's scaleNode, the physical material's clearcoatNode, mrtNode): said,
   // not passed over in silence.
   for (const slot in source) {
     const node = source[slot];
     if (!slot.endsWith("Node") || node === null || typeof node !== "object" || node.isNode !== true) continue;
-    if (SLOTS.some(([known]) => known === slot) || NO_SLOT.includes(slot) || FINAL.includes(slot)) continue;
+    if (SLOTS.some(([known]) => known === slot) || NO_SLOT.includes(slot) || FINAL.includes(slot) || slot === "positionNode") continue;
     dropped.push({ slot, needs: ["a slot the compiler does not know"] });
   }
 
   // (`hit`, not `i`: three.js names a loop's counter `i`.)
-  let helpers: string = used.length > 0 ? (builder.hit.samples ? TO_ENGINE_UV : "") + builder.getCodes("fragment") : "";
+  let helpers: string = surface ? (builder.hit.samples ? TO_ENGINE_UV : "") + builder.getCodes("fragment") : "";
   let body = lines.join("\n");
   const animated = /\bhit\.time\b/.test(body + helpers);
   // The helpers of every material share one module in the kernel: their names are made this function's own.
@@ -302,24 +400,8 @@ export function compileNodeMaterial(material: THREE.Material): CompiledNodeMater
   const code = `    let hit = i;\n${vars.replace(/^\t*/gm, "    ")}\n${body}\n${animated ? "    o.animated = true;\n" : ""}`;
 
   const hit = builder.hit;
-  const params = (frame: NodeMaterialFrame): number[] => {
-    const out = new Array<number>(32).fill(0);
-    for (const t of hit.textures) if (t.matrixAutoUpdate === true) t.updateMatrix();
-    for (const p of hit.params) {
-      const n = p.uniform.node;
-      // A uniform three.js updates itself (the camera's position) is updated the way its renderer would.
-      if (n.updateType && n.updateType !== "none" && typeof n.update === "function") n.update(frame);
-      const v = n.value;
-      const a: number[] = typeof v === "number" ? [v] : typeof v === "boolean" ? [v ? 1 : 0] : v === null || v === undefined ? [] : v.isColor ? [v.r, v.g, v.b] : v.toArray();
-      if (p.columns) {
-        for (let c = 0; c < p.columns; c++) for (let r = 0; r < p.columns; r++) out[(p.slot + c) * 4 + r] = a[c * p.columns + r] ?? 0;
-      } else {
-        for (let c = 0; c < p.width; c++) out[p.slot * 4 + p.at + c] = a[c] ?? 0;
-      }
-    }
-    return out;
-  };
-  return { name, code, helpers, params, textures: hit.textures, used, dropped, approximations: hit.approximations, shown };
+  const params = paramsOf(hit);
+  return { name, code, helpers, params, textures: hit.textures, used, dropped, approximations: hit.approximations, shown, surface, vertex };
 }
 
 /**

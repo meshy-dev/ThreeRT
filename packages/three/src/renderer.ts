@@ -214,6 +214,7 @@ export class ThreeRTRenderer {
   nodeMaterials: NodeMaterialCompiler | null;
   /** A node material's function by the material's uuid, compiled once a `material.version`; null where none came of it. */
   private readonly nodeShaders = new Map<string, { version: number; compiled: CompiledNodeMaterial | null; report: CompiledNodeMaterial | null }>();
+  private readonly unmovedWarned = new Set<string>();
   private readonly nodeFrame: NodeMaterialFrame = { camera: null, scene: null, renderer: this, material: null, time: 0 };
   private readonly volumeCode = new Map<string, string>();
   private defaultMaterialId: number | null = null;
@@ -859,7 +860,10 @@ export class ThreeRTRenderer {
     // 3. `THREE.Mesh` & `THREE.SkinnedMesh`
     if ((obj as THREE.Mesh).isMesh) {
       const mesh = obj as THREE.Mesh;
-      const mats = this.syncObjectMaterials(mesh.material, mesh.geometry, stats);
+      // (A positionNode moves the vertices of a mesh whose geometry stands: one that is skinned, morphed or sent again
+      // as it changes is moved on the CPU already, and is not put through the engine's vertex function too.)
+      const stands = !(mesh as THREE.SkinnedMesh).isSkinnedMesh && !(mesh.morphTargetInfluences && mesh.morphTargetInfluences.length > 0 && mesh.geometry.morphAttributes.position?.length) && mesh.userData?.dynamicGeometry !== true && (mesh.geometry.getAttribute("position") as THREE.BufferAttribute | undefined)?.usage !== THREE.DynamicDrawUsage && (mesh.geometry.getAttribute("position") as THREE.BufferAttribute | undefined)?.usage !== THREE.StreamDrawUsage;
+      const mats = this.syncObjectMaterials(mesh.material, mesh.geometry, stats, stands);
       const flat = this.anyFlatShading(mesh.material);
       const skinned = (mesh as THREE.SkinnedMesh).isSkinnedMesh ? (mesh as THREE.SkinnedMesh) : null;
       const hasMorphs = Boolean(
@@ -1206,24 +1210,30 @@ export class ThreeRTRenderer {
     return id;
   }
 
+  /** `moves`: the object is a mesh whose vertices a material's positionNode may move (`syncMaterial`). */
   private syncObjectMaterials(
     material: THREE.Material | THREE.Material[] | undefined,
     geometry: THREE.BufferGeometry,
     stats: SyncStats,
+    moves = false,
   ): number[] {
     if (!material) return [this.getDefaultMaterial()];
     const hasGeoColors = Boolean(geometry.getAttribute("color"));
     if (Array.isArray(material)) {
       if (material.length === 0) return [this.getDefaultMaterial()];
       const list = geometry.groups.length > 0 ? material : material.slice(0, 1);
-      return list.map((m) => (m ? this.syncMaterial(m, hasGeoColors, stats) : this.getDefaultMaterial()));
+      return list.map((m) => (m ? this.syncMaterial(m, hasGeoColors, stats, moves) : this.getDefaultMaterial()));
     }
-    return [this.syncMaterial(material, hasGeoColors, stats)];
+    return [this.syncMaterial(material, hasGeoColors, stats, moves)];
   }
 
-  private syncMaterial(mat: THREE.Material, geometryHasVertexColors: boolean, stats: SyncStats): number {
+  /**
+   * `moves`: the material is on a mesh whose vertices its positionNode may move (a plain mesh: not an instanced,
+   * skinned or morphed one, nor points or lines). Elsewhere the material is sent without its vertex function.
+   */
+  private syncMaterial(mat: THREE.Material, geometryHasVertexColors: boolean, stats: SyncStats, moves = false): number {
     const useVertexColors = Boolean(mat.vertexColors && geometryHasVertexColors);
-    const cacheKey = `${mat.uuid}:${useVertexColors ? 1 : 0}`;
+    const cacheKey = `${mat.uuid}:${useVertexColors ? 1 : 0}${moves ? ":moves" : ""}`;
     const existing = this.materials.get(cacheKey);
 
     const std = mat as THREE.MeshPhysicalMaterial;
@@ -1292,7 +1302,7 @@ export class ThreeRTRenderer {
     const mapKeys = `${mapId ?? ""}:${normalMapId ?? ""}:${roughnessMapId ?? ""}:${metalnessMapId ?? ""}:${aoMapId ?? ""}:${emissiveMapId ?? ""}:${transmissionMapId ?? ""}`;
 
     // Optional attached ThreeRT WGSL `MaterialFunction` (one attached by hand is the material's, before its nodes')
-    const attachedShader = (mat.userData?.[MATERIAL_SHADER_KEY] as AttachedMaterialShader | undefined) ?? nodeShader?.shader;
+    const attachedShader = (mat.userData?.[MATERIAL_SHADER_KEY] as AttachedMaterialShader | undefined) ?? nodeShader?.shader ?? undefined;
     let shaderDesc: MaterialDesc["shader"] | undefined;
     let shaderKey = "";
     if (attachedShader) {
@@ -1304,6 +1314,16 @@ export class ThreeRTRenderer {
         textures: shaderTexIds,
       };
       shaderKey = `${attachedShader.name}:${attachedShader.params.join(",")}:${shaderTexIds.join(",")}`;
+    }
+    // A node material's positionNode: the vertex function that moves its meshes' vertices, and its parameters now.
+    const vertexFn = moves ? (nodeShader?.vertex ?? null) : null;
+    if (nodeShader?.vertex && !moves && !this.unmovedWarned.has(mat.uuid)) {
+      this.unmovedWarned.add(mat.uuid);
+      console.warn(`ThreeRTRenderer: positionNode of the node material "${mat.name || mat.type}" moves the vertices of a plain mesh only: an instanced, skinned or morphed mesh, points and lines are drawn where their geometry is.`);
+    }
+    if (vertexFn) {
+      this.ensureVertexShader(vertexFn);
+      shaderKey += `|${vertexFn.name}:${vertexFn.params.join(",")}`;
     }
 
     const hot = this.matHotScratch;
@@ -1359,6 +1379,7 @@ export class ThreeRTRenderer {
       ...(alphaTest > 0 ? { alphaTest } : {}),
       ...(mat.transparent ? { transparent: true } : {}),
       ...(shaderDesc ? { shader: shaderDesc } : {}),
+      ...(vertexFn ? { vertex: { id: vertexFn.name, params: vertexFn.params } } : {}),
       ...(isUnlit ? { unlit: true } : {}),
       ...(useVertexColors ? { vertexColors: true } : {}),
     };
@@ -1389,7 +1410,7 @@ export class ThreeRTRenderer {
    * The material function of a three.js node material, with its parameters as its uniforms are this frame; null for
    * any other material, without a compiler (`nodeMaterials`), and where no slot could be compiled.
    */
-  private nodeMaterialShader(mat: THREE.Material): { shader: AttachedMaterialShader; emits: boolean; shown: boolean } | null {
+  private nodeMaterialShader(mat: THREE.Material): { shader: AttachedMaterialShader | null; emits: boolean; shown: boolean; vertex: { name: string; code: string; helpers: string; params: number[] } | null } | null {
     if (this.nodeMaterials === null || (mat as { isNodeMaterial?: boolean }).isNodeMaterial !== true) return null;
     let bound = this.nodeShaders.get(mat.uuid);
     if (!bound || bound.version !== mat.version) {
@@ -1411,9 +1432,11 @@ export class ThreeRTRenderer {
     const textures: (THREE.Texture | null)[] = new Array<THREE.Texture | null>(8).fill(null);
     for (let k = 0; k < Math.min(8, c.textures.length); k++) textures[k] = c.textures[k]!;
     return {
-      shader: { name: c.name, code: c.code, helpers: c.helpers, params: c.params(this.nodeFrame), textures },
+      // (A material with only a positionNode has no material function.)
+      shader: c.surface ? { name: c.name, code: c.code, helpers: c.helpers, params: c.params(this.nodeFrame), textures } : null,
       emits: c.used.includes("emissiveNode"),
       shown: c.shown,
+      vertex: c.vertex ? { name: c.vertex.name, code: c.vertex.code, helpers: c.vertex.helpers, params: c.vertex.params(this.nodeFrame) } : null,
     };
   }
 
@@ -1425,6 +1448,15 @@ export class ThreeRTRenderer {
   getNodeMaterialReport(material: THREE.Material): Pick<CompiledNodeMaterial, "used" | "dropped" | "approximations"> | null {
     const r = this.nodeShaders.get(material.uuid)?.report;
     return r ? { used: [...r.used], dropped: r.dropped.map((d) => ({ slot: d.slot, needs: [...d.needs] })), approximations: [...r.approximations] } : null;
+  }
+
+  /** Registers a vertex function with the engine once (its code declared `fn vf_<name>`: the skinning pass's). */
+  private ensureVertexShader(v: { name: string; code: string; helpers: string }): void {
+    const wgsl = `fn vf_${v.name}(i: VertIn, mp: array<vec4<f32>, 8>) -> vec3<f32> {\n    var p = i.p;\n${v.code}\n    return p;\n}\n`;
+    const key = `vertex:${v.name}`;
+    if (this.shaderCode.get(key) === wgsl) return;
+    this.shaderCode.set(key, wgsl);
+    this.engine.shader(v.name, wgsl, v.helpers);
   }
 
   private ensureMaterialShader(s: AttachedMaterialShader): void {

@@ -418,6 +418,9 @@ pub struct World {
     pub grid_sources: BTreeMap<u32, Vec<f32>>,
     /// Volume functions by name: (WGSL code, helpers) (pathtrace.wgsl `vf_<name>`).
     pub volume_fns: BTreeMap<String, (String, String)>,
+    /// Vertex functions (`set_shader` with code declared `fn vf_<name>`; `desc::Material::vertex`): name -> (code,
+    /// helpers). They are the skinning pass's (skin.wgsl), not the kernel's.
+    pub vertex_fns: BTreeMap<String, (String, String)>,
     /// Post functions by name: (WGSL code, helpers) (post_fx.wgsl `post_<name>`).
     pub post_fns: BTreeMap<String, (String, String)>,
     /// Geometry functions by name: (WGSL code, helpers) (pathtrace.wgsl `gf_<name>`).
@@ -453,6 +456,7 @@ impl Default for World {
             grid_programs: BTreeMap::new(),
             grid_sources: BTreeMap::new(),
             volume_fns: BTreeMap::new(),
+            vertex_fns: BTreeMap::new(),
             post_fns: BTreeMap::new(),
             geometry_fns: BTreeMap::new(),
             proc_geometries: HashMap::new(),
@@ -507,6 +511,11 @@ fn mark_structural(c: &mut Changes, line: u32) {
         eprintln!("world: structural at world.rs:{line}");
     }
     c.structural = true;
+}
+
+/// Whether a function's code is a vertex function's (`World::set_shader`): declared `fn vf_<name>`.
+pub fn is_vertex_fn(code: &str) -> bool {
+    code.trim_start().starts_with("fn vf_")
 }
 
 impl World {
@@ -590,6 +599,14 @@ impl World {
     /// Creates or replaces a material function. In place (`Changes::functions`): the scene's kernel is made with it
     /// while the frames go on, and a material of it is drawn as it is without a function until then.
     pub fn set_shader(&mut self, name: &str, code: String, helpers: String) {
+        // A vertex function: it moves a mesh's vertices in the skinning pass, which a scene is built with (a rebuild).
+        if is_vertex_fn(&code) {
+            if !self.vertex_fns.get(name).is_some_and(|(c, h)| *c == code && *h == helpers) {
+                self.vertex_fns.insert(name.to_string(), (code, helpers));
+                mark_structural(&mut self.changes, line!());
+            }
+            return;
+        }
         if self.shaders.get(name).is_some_and(|(c, h)| *c == code && *h == helpers) {
             return;
         }
@@ -602,11 +619,13 @@ impl World {
             // Its parameters, its textures (a texture the scene has not is placed in the pages then) and its function,
             // in place. `transparent` moves particles between the scene and the translucency pass, `vertexColors`
             // decides which triangles carry colours: a rebuild.
-            Some(old) if old.transparent == m.transparent && old.vertex_colors == m.vertex_colors => {
+            // (Which vertex function moves its meshes says which meshes deform: a rebuild. Its parameters are read each
+            // frame.)
+            Some(old) if old.transparent == m.transparent && old.vertex_colors == m.vertex_colors && old.vertex.as_ref().map(|v| &v.id) == m.vertex.as_ref().map(|v| &v.id) => {
                 self.changes.materials.insert(id);
             }
             // A new one that is not a particle's: in place, its textures and its function with it.
-            None if !m.transparent && !m.vertex_colors => {
+            None if !m.transparent && !m.vertex_colors && m.vertex.is_none() => {
                 self.changes.new_materials.insert(id);
             }
             _ => {

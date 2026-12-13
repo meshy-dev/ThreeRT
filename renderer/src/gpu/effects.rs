@@ -146,7 +146,7 @@ pub(super) const SKIN_BLOCK: u32 = 64;
 pub(super) const SKIN_ROW: u32 = 32768;
 
 /// skin.wgsl `Job`: a mesh that deforms: its first triangle in the scene's and how many, its first triangle among the
-/// corners, its palette's first matrix.
+/// corners, its palette's first matrix, and the vertex function that moves its corners first, from 1 (0: none).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct SkinJob {
@@ -154,6 +154,36 @@ pub(super) struct SkinJob {
     pub(super) count: u32,
     pub(super) source: u32,
     pub(super) palette: u32,
+    pub(super) function: u32,
+    pub(super) spare: [u32; 3],
+}
+
+/// Bytes of a `SkinJob` in the jobs' table.
+const SKIN_JOB: u64 = std::mem::size_of::<SkinJob>() as u64;
+
+/// skin.wgsl with a scene's vertex functions (`Scene::vertex_fns`: name, code, helpers) in place of the one that moves
+/// nothing: their helpers, the functions, and `vertex_function`, which calls the one a job names (the first is 1).
+pub fn skin_wgsl(vertex_fns: &[(String, String, String)]) -> String {
+    let template = include_str!("../../shaders/skin.wgsl");
+    if vertex_fns.is_empty() {
+        return template.to_string();
+    }
+    let (begin, end) = ("// @vertex-functions-begin", "// @vertex-functions-end");
+    let (a, b) = (template.find(begin).expect("skin.wgsl has the marker"), template.find(end).expect("skin.wgsl has the marker"));
+    let mut out = String::from(&template[..a]);
+    for (_, code, helpers) in vertex_fns {
+        out.push_str(helpers);
+        out.push('\n');
+        out.push_str(code);
+        out.push('\n');
+    }
+    out.push_str("fn vertex_function(f: u32, i: VertIn, mp: array<vec4<f32>, 8>) -> vec3<f32> {\n    switch f {\n");
+    for (k, (name, _, _)) in vertex_fns.iter().enumerate() {
+        out.push_str(&format!("        case {}u: {{ return vf_{name}(i, mp); }}\n", k + 1));
+    }
+    out.push_str("        default: { return i.p; }\n    }\n}\n");
+    out.push_str(&template[b..]);
+    out
 }
 
 /// leaf_gather.wgsl `Job`: a mesh: its first triangle in the scene's and how many, its first vertex.
@@ -231,19 +261,19 @@ impl SkinGpu {
                 self.palette_end - palette_len
             }
         };
-        let job = SkinJob { first, count, source: self.source_first[source as usize], palette };
+        let job = SkinJob { first, count, source: self.source_first[source as usize], palette, function: 0, spare: [0; 3] };
         if slot < self.jobs.len() {
             self.jobs[slot] = (job, palette_len);
         } else {
             self.jobs.push((job, palette_len));
         }
-        if self.jobs.len() as u64 * 16 > self.table.size() {
-            self.table = room("skin jobs", self.jobs.len() as u64 * 32);
+        if self.jobs.len() as u64 * SKIN_JOB > self.table.size() {
+            self.table = room("skin jobs", self.jobs.len() as u64 * SKIN_JOB * 2);
             let table: Vec<SkinJob> = self.jobs.iter().map(|j| j.0).collect();
             q.write_buffer(&self.table, 0, bytemuck::cast_slice(&table));
             grew = true;
         } else {
-            q.write_buffer(&self.table, slot as u64 * 16, bytemuck::bytes_of(&job));
+            q.write_buffer(&self.table, slot as u64 * SKIN_JOB, bytemuck::bytes_of(&job));
         }
         if self.palette_end as u64 * 48 > self.palette.size() {
             self.palette = room("skin palette", self.palette_end as u64 * 96);
@@ -1050,7 +1080,7 @@ impl Gpu {
     /// leaves again.
     pub(super) fn skin_pass(&self, scene: &Scene, vertices: &wgpu::Buffer, tree: Option<(&wgpu::Buffer, &wgpu::Buffer)>) -> SkinGpu {
         let d = &self.device;
-        let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("skin"), source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/skin.wgsl").into()) });
+        let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("skin"), source: wgpu::ShaderSource::Wgsl(skin_wgsl(&scene.vertex_fns).into()) });
         let pipeline = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("skin"), layout: None, module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: self.cache() });
         // The models' vertices one model after another (`indexed::Indexed::skins`).
         let ix = &scene.indexed;
@@ -1064,7 +1094,8 @@ impl Gpu {
         let (mut jobs, mut matrices, mut blocks) = (vec![], 0u32, 0u32);
         for g in &scene.retained.skinned {
             let (first, count) = ix.meshes[g.mesh as usize];
-            jobs.push((SkinJob { first, count, source: source_first[g.source as usize], palette: matrices }, g.palette_len));
+            let function = g.function.as_ref().map_or(0, |f| f.index + 1);
+            jobs.push((SkinJob { first, count, source: source_first[g.source as usize], palette: matrices, function, spare: [0; 3] }, g.palette_len));
             matrices += g.palette_len;
             blocks += count.div_ceil(SKIN_BLOCK);
         }
@@ -1073,7 +1104,7 @@ impl Gpu {
         let init = |label: &str, bytes: &[u8]| d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytes, usage: storage });
         let room = |label: &str, size: u64, usage| d.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size.max(16), usage, mapped_at_creation: false });
         let (b_corners, b_table) = (init("skin corners", bytemuck::cast_slice(&corners)), init("skin jobs", bytemuck::cast_slice(&table)));
-        let params = room("skin params", 16, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+        let params = room("skin params", 32, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
         let (b_blocks, palette) = (room("skin blocks", blocks as u64 * 8, storage), room("skin palette", matrices as u64 * 48, storage));
         // (A scene without morph targets: a table of one vertex no corner names.)
         let table_of = |label: &str, bytes: &[u8]| init(label, if bytes.is_empty() { &[0u8; 32] } else { bytes });
@@ -1094,8 +1125,9 @@ impl Gpu {
 
     /// Skins the meshes of `work` (a job and its pose's palette each) on the GPU: their triangles, shading attributes
     /// and BLAS input, in a submit of its own (before the commit builds their BLASes). False: the scene has no such
-    /// pass, or a palette is not the job's size (nothing was written).
-    pub fn skin(&self, up: &Uploaded, work: &[(u32, Vec<crate::skin::PaletteRows>)]) -> bool {
+    /// pass, or a palette is not the job's size (nothing was written). `time`: the scene's clock, for the vertex
+    /// functions that read it.
+    pub fn skin(&self, up: &Uploaded, work: &[(u32, Vec<crate::skin::PaletteRows>)], time: f32) -> bool {
         let Some(s) = &up.skin else { return false };
         if work.iter().any(|(job, rows)| s.jobs.get(*job as usize).is_none_or(|j| j.1 as usize != rows.len())) {
             return false;
@@ -1112,6 +1144,7 @@ impl Gpu {
         let n = blocks.len() as u32;
         self.queue.write_buffer(&s.blocks, 0, bytemuck::cast_slice(&blocks));
         self.queue.write_buffer(&s.params, 0, bytemuck::cast_slice(&[n, 0, 0, 0]));
+        self.queue.write_buffer(&s.params, 16, bytemuck::cast_slice(&[time, 0.0, 0.0, 0.0]));
         let mut e = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = e.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("skin"), timestamp_writes: None });

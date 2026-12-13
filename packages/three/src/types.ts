@@ -162,6 +162,8 @@ export interface MaterialDesc {
   alphaTest?: number;
   transparent?: boolean;
   shader?: { id: string; params: number[]; textures: (number | null)[] };
+  /** A vertex function (registered as a function is, its code declared `fn vf_<name>`): it moves the vertices of a mesh of the material. */
+  vertex?: { id: string; params: number[] };
   unlit?: boolean;
   vertexColors?: boolean;
 }
@@ -348,6 +350,14 @@ export interface CompiledNodeMaterial {
    * the material is sent as the engine's unlit one, its own colour as 1 (the unit of the function's).
    */
   shown: boolean;
+  /** A surface slot was compiled: `code` is a material function's body (false: the material has only a `vertex`). */
+  surface: boolean;
+  /**
+   * The material's positionNode as a vertex function of the engine's skinning pass (skin.wgsl): the body that sets
+   * `p`, the corner's new position in the mesh's own space, its helpers, and its 32 parameter floats as its
+   * uniforms are now. Null where the material has none, or it could not be compiled (`dropped`).
+   */
+  vertex: { name: string; code: string; helpers: string; params(frame: NodeMaterialFrame): number[] } | null;
 }
 
 export type NodeMaterialCompiler = (material: import("three").Material) => CompiledNodeMaterial;

@@ -754,6 +754,11 @@ impl LiveCore {
         }
         let mut changes = world.take_changes();
         if !changes.any() {
+            // (Nothing changed, but a vertex function that reads the clock moves its mesh each frame.)
+            self.run_vertex_functions(world, &mut top);
+            if top.any() {
+                self.build_top(top);
+            }
             return Ok(false);
         }
         // Objects shown or hidden by their own `visible`: in place when the build has them (a rain curtain the weather
@@ -971,7 +976,8 @@ impl LiveCore {
             dynamic.remove(k);
         }
         // Posed skinned models: their meshes skinned again (`repose_skinned`, their BLASes only); their moves place instances.
-        let shared: Vec<u32> = dynamic.iter().copied().filter(|k| self.sc.tables.retained.instance(*k).is_some_and(|i| matches!(i.mesh, scene::MeshKind::Skinned(_)))).collect();
+        // (Not a mesh a vertex function moves, which is no model: `run_vertex_functions`.)
+        let shared: Vec<u32> = dynamic.iter().copied().filter(|k| self.sc.tables.retained.instance(*k).is_some_and(|i| matches!(i.mesh, scene::MeshKind::Skinned(g) if self.sc.tables.retained.skinned[g as usize].function.is_none()))).collect();
         for k in &shared {
             dynamic.remove(k);
         }
@@ -1070,6 +1076,9 @@ impl LiveCore {
             }
         }
         self.sc.tables.reclassed.clear();
+        if applied.is_some() {
+            self.run_vertex_functions(world, &mut top);
+        }
         if applied.is_some() && !self.build_top(top) {
             if log {
                 eprintln!("edit: rebuild (the top-level build refused)");
@@ -1093,6 +1102,12 @@ impl LiveCore {
             self.pending_emitters.clear();
             self.rebuild(world)?;
             self.rebuild_ms += t.elapsed().as_secs_f32() * 1e3;
+            // (The scene made anew: the meshes a vertex function moves, before its first frame.)
+            let mut top = gpu::TopBuild::default();
+            self.run_vertex_functions(world, &mut top);
+            if top.any() {
+                self.build_top(top);
+            }
             if changes.camera {
                 self.cam = self.view.camera;
             }
@@ -2530,7 +2545,7 @@ impl LiveCore {
             };
             lit.push((sk.instance, self.sc.tables.emitter_tris[run].iter().filter_map(placed).collect()));
         }
-        if !self.g.skin(&self.sc.up, &work) {
+        if !self.g.skin(&self.sc.up, &work, shader_time(self.time)) {
             return Ok(false);
         }
         for &(at, t) in lit.iter().flat_map(|l| &l.1) {
@@ -2601,6 +2616,50 @@ impl LiveCore {
         self.weights_dirty = true;
     }
 
+    /// Meshes a vertex function moves (`scene::VertexFunction`; three.js `positionNode`): each is put through the
+    /// skinning pass again where its function reads the clock, its parameters changed (its material's
+    /// `vertex.params`, read here each commit), or it has not been run yet (after a build). `build` takes their
+    /// meshes: the commit builds their BLASes. Hardware traversal only: under software traversal they keep the shape
+    /// their geometry has. Their emitters, and what the CPU keeps of them (picking), are that shape too.
+    pub(super) fn run_vertex_functions(&mut self, world: &World, build: &mut gpu::TopBuild) {
+        if self.sc.up.skin.is_none() || self.sc.up.accel.is_none() {
+            return;
+        }
+        let (mut work, mut spans, mut sent) = (vec![], vec![], vec![]);
+        for (g, sk) in self.sc.tables.retained.skinned.iter().enumerate() {
+            let Some(f) = &sk.function else { continue };
+            if sk.mesh == u32::MAX || !world.shown(sk.object) {
+                continue;
+            }
+            let params: Vec<f32> = world.materials.get(&f.material).and_then(|m| m.vertex.as_ref()).map(|v| v.params.iter().copied().take(32).collect()).unwrap_or_default();
+            if !f.animated && f.sent.as_ref() == Some(&params) {
+                continue;
+            }
+            work.push((g as u32, scene::vertex_palette(&params)));
+            let i = &self.sc.instances[sk.instance as usize];
+            spans.push((i.verts as usize, i.prev as usize, self.sc.meshes[sk.mesh as usize].vcount as usize));
+            sent.push((g, params));
+        }
+        if work.is_empty() {
+            return;
+        }
+        // Motion vectors: the GPU still holds these meshes' vertices of the last frame (and of the last run's, if
+        // others): kept before the pass writes the new ones.
+        self.keep_prev_spans(&spans.iter().chain(&self.vertex_spans).copied().collect::<Vec<_>>());
+        if !self.g.skin(&self.sc.up, &work, shader_time(self.time)) {
+            return;
+        }
+        self.vertex_spans = spans;
+        self.vertex_ran = true;
+        for (g, params) in sent {
+            let sk = &mut self.sc.tables.retained.skinned[g];
+            if let Some(f) = sk.function.as_mut() {
+                f.sent = Some(params);
+            }
+            build.meshes.push(sk.mesh);
+        }
+    }
+
     /// Copies the GPU's current vertices of deforming meshes to the previous frame's, each where it lies: (its first
     /// vertex in the scene's, its first among the previous frame's, how many vertices).
     pub(super) fn keep_prev_spans(&self, spans: &[(usize, usize, usize)]) {
@@ -2654,6 +2713,11 @@ impl LiveCore {
                     _ => {}
                 }
             }
+        }
+        // A mesh a vertex function moves is a mesh that deforms, with its corners in the skinning pass: a build makes
+        // it (scene.rs), so one that comes, or whose geometry is replaced, is a rebuild's.
+        if todo.iter().any(|id| matches!(world.objects.get(id).map(|o| &o.kind), Some(Kind::Mesh { material, .. }) if world.materials.get(material).is_some_and(|m| m.vertex.is_some()))) {
+            return Err("a mesh a vertex function moves".into());
         }
         let proc_first = *proc_first;
         // An object's record, where an edit can place it again or take it out: an instance of a mesh that is its own,
@@ -3022,7 +3086,7 @@ impl LiveCore {
                         pool_tris[first..first + n].copy_from_slice(&t);
                         // Its slot among the skinned (one an edit took out again, else a new one), and the pass's job.
                         let slot = edit.free_skinned.pop().unwrap_or(tables.retained.skinned.len() as u32);
-                        let sk = scene::Skinned { mesh, uri: uri.clone(), nodes: nodes.clone(), animation: a.clone(), order, object: id, instance: 0, source, palette_len, mirrors };
+                        let sk = scene::Skinned { mesh, uri: uri.clone(), nodes: nodes.clone(), animation: a.clone(), order, object: id, instance: 0, source, palette_len, mirrors, function: None };
                         if slot as usize == tables.retained.skinned.len() {
                             tables.retained.skinned.push(sk);
                         } else {

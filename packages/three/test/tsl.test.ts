@@ -131,9 +131,9 @@ test("a slot that needs what a hit does not have is left to the standard materia
     assert.equal(r.textures.length, 0, `${label}: what the dropped slot took is given back`);
     assert.ok(r.params(frame).every((v) => v === 0), `${label}: no parameter is kept for it`);
   }
-  const moved = compileNodeMaterial(standard((m) => { m.positionNode = positionLocal.add(normalLocal.mul(0.1)); m.envNode = vec3(1, 1, 1); m.roughnessNode = float(0.5); }));
+  const moved = compileNodeMaterial(standard((m) => { m.vertexNode = vec4(positionLocal, 1); m.envNode = vec3(1, 1, 1); m.roughnessNode = float(0.5); }));
   assert.deepEqual(moved.used, ["roughnessNode"]);
-  assert.deepEqual(moved.dropped.map((d) => d.slot).sort(), ["envNode", "positionNode"]);
+  assert.deepEqual(moved.dropped.map((d) => d.slot).sort(), ["envNode", "vertexNode"]);
 
   // A slot of a material type the compiler has nothing for is named too, not passed over.
   const coated = new THREE.MeshPhysicalNodeMaterial();
@@ -160,6 +160,42 @@ test("the object's own space is the engine's: the hit taken back by the object's
   assert.deepEqual(back.used, ["colorNode", "normalNode"]);
   assert.match(flat(back.code), /object_matrix_inverse\(hit\) \* vec4<f32>\( hit\.wp, 1\.0 \)/);
   assert.match(flat(back.code), /object_normal_matrix\(hit\) \* /);
+});
+
+test("positionNode is a vertex function: the mesh's corners moved in the mesh's own space", () => {
+  const height = uniform(0.25);
+  const wave = compileNodeMaterial(standard((m) => { m.positionNode = positionLocal.add(normalLocal.mul(sin(positionLocal.x.mul(4).add(time)).mul(height))); m.roughnessNode = float(0.5); }));
+  assert.deepEqual(wave.used, ["roughnessNode", "positionNode"]);
+  assert.deepEqual(wave.dropped, []);
+  assert.equal(wave.surface, true);
+  const v = wave.vertex!;
+  assert.match(v.name, /^tslv_[0-9a-f]{8}$/);
+  const body = flat(v.code);
+  assert.match(body, /^ let vert = i;/);
+  assert.match(body, /normalLocal = vert\.n; p = \( vert\.p \+ \( normalLocal \* vec3<f32>\( \( sin\( \( \( vert\.p\.x \* 4\.0 \) \+ vert\.time \) \) \* mp\[0\]\.x \) \) \) \);/);
+  assert.equal(v.params(frame)[0], 0.25);
+  height.value = 0.5;
+  assert.equal(v.params(frame)[0], 0.5, "its parameters are its own, read each time");
+  assert.equal(wave.params(frame)[0], 0, "and not the material function's");
+  assert.doesNotMatch(wave.code, /vert\./);
+
+  // A material with nothing but a positionNode has no material function.
+  const only = compileNodeMaterial(standard((m) => { m.positionNode = positionLocal.mul(vec3(1, uv().y.add(1), 1)); }));
+  assert.deepEqual(only.used, ["positionNode"]);
+  assert.equal(only.surface, false);
+  assert.match(flat(only.vertex!.code), /vec2<f32>\(vert\.uv\.x, 1\.0 - vert\.uv\.y\)\.y/, "uv() is three.js's here too");
+
+  // The mesh's place in the world is not a vertex function's, nor a texture: the slot is dropped, the others kept.
+  for (const [label, set, needs] of [
+    ["the world", (m: THREE.MeshStandardNodeMaterial) => { m.positionNode = positionLocal.add(vec3(0, sin(positionWorld.x), 0)); }, /positionWorld \(a vertex function is given the mesh's own space/],
+    ["a texture", (m: THREE.MeshStandardNodeMaterial) => { m.positionNode = positionLocal.add(texture(new THREE.Texture(), uv()).xyz); }, /a texture \(a vertex function has none\)/],
+  ] as const) {
+    const r = compileNodeMaterial(standard((m) => { set(m); m.roughnessNode = float(0.5); }));
+    assert.deepEqual(r.used, ["roughnessNode"], label);
+    assert.equal(r.vertex, null, label);
+    assert.equal(r.dropped.length, 1, label);
+    assert.match(r.dropped[0]!.needs.join("; "), needs, label);
+  }
 });
 
 test("a material that says the colour it shows is the unlit material with that colour", () => {
@@ -290,6 +326,40 @@ test("the renderer compiles a node material once, sends its function and emissio
   const flatSent = calls.filter((c) => c.op === "material").map((c) => c.args[1] as MaterialDesc).find((d) => d.shader)!;
   assert.equal(flatSent.unlit, true);
   assert.deepEqual(flatSent.color, [1, 1, 1]);
+
+  // A positionNode: its vertex function is registered once (told from a material function by its declaration) and
+  // named by the material, with its parameters; a change of a uniform sends the parameters alone.
+  calls.length = 0;
+  const lift = uniform(0.5);
+  const waving = standard((m) => { m.positionNode = positionLocal.add(vec3(0, lift, 0)); });
+  const wavingScene = new THREE.Scene();
+  wavingScene.add(new THREE.Mesh(new THREE.BoxGeometry(), waving));
+  const wavingRenderer = new ThreeRTRenderer({ engine, nodeMaterials: compileNodeMaterial });
+  wavingRenderer.render(wavingScene, camera);
+  const vertexShaders = calls.filter((c) => c.op === "shader");
+  assert.equal(vertexShaders.length, 1);
+  assert.match(String(vertexShaders[0]!.args[1]), /^fn vf_tslv_[0-9a-f]{8}\(i: VertIn, mp: array<vec4<f32>, 8>\) -> vec3<f32> \{\n    var p = i\.p;/);
+  const wavingSent = calls.filter((c) => c.op === "material").map((c) => c.args[1] as MaterialDesc).find((d) => d.vertex)!;
+  assert.equal(wavingSent.vertex!.id, vertexShaders[0]!.args[0]);
+  assert.equal(wavingSent.vertex!.params[0], 0.5);
+  assert.equal(wavingSent.shader, undefined, "no material function for a material with only a positionNode");
+  calls.length = 0;
+  lift.value = 0.75;
+  wavingRenderer.render(wavingScene, camera);
+  assert.equal(calls.filter((c) => c.op === "shader").length, 0);
+  assert.equal((calls.filter((c) => c.op === "material")[0]!.args[1] as MaterialDesc).vertex!.params[0], 0.75);
+  // On an instanced mesh the material goes without its vertex function, and the renderer says so once.
+  calls.length = 0;
+  const copies = new THREE.InstancedMesh(new THREE.BoxGeometry(), waving, 2);
+  copies.setMatrixAt(0, new THREE.Matrix4());
+  copies.setMatrixAt(1, new THREE.Matrix4().makeTranslation(2, 0, 0));
+  wavingScene.add(copies);
+  const said: string[] = [];
+  console.warn = (...a: unknown[]) => { said.push(a.join(" ")); };
+  try { wavingRenderer.render(wavingScene, camera); wavingRenderer.render(wavingScene, camera); } finally { console.warn = warn; }
+  assert.equal(said.length, 1);
+  assert.match(said[0]!, /positionNode of the node material .* moves the vertices of a plain mesh only/);
+  assert.ok(calls.filter((c) => c.op === "material").map((c) => c.args[1] as MaterialDesc).every((d) => d.vertex === undefined), "the instanced mesh's material has no vertex function");
 
   // The renderer of the ./tsl entry has the compiler without being given it, and can be told to go without.
   calls.length = 0;

@@ -16,7 +16,9 @@
 //      way is up), a uniform changed while running, a slot that cannot be compiled (the standard material shows),
 //      which way `uv().y` runs, read by a node and in a lookup scaled along it, three materials that say the
 //      colour they show with no light on them (an unlit type's colorNode, an outputNode, a fragmentNode), and the
-//      object's own space (positionLocal on a turned panel, on one turned while running, modelWorldMatrix).
+//      object's own space (positionLocal on a turned panel, on one turned while running, modelWorldMatrix), and
+//      positionNode: panels narrowed by a vertex function, by one whose uniform changes while running, and by one
+//      that reads the clock.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -394,7 +396,7 @@ const tslShot = join(outDir, "tsl.png");
 await bundleScript(
   `
 import * as THREE from "three/webgpu";
-import { texture, uv, vec2, vec3, vec4, float, uniform, wgslFn, screenUV, step, positionLocal, positionWorld, normalLocal, modelWorldMatrix, modelWorldMatrixInverse, modelNormalMatrix } from "three/tsl";
+import { texture, uv, vec2, vec3, vec4, float, uniform, wgslFn, screenUV, step, positionLocal, positionWorld, normalLocal, modelWorldMatrix, modelWorldMatrixInverse, modelNormalMatrix, mix, time } from "three/tsl";
 import { ThreeRTRenderer } from "@threert/three/tsl";
 
 const renderer = new ThreeRTRenderer({ antialias: true });
@@ -408,14 +410,14 @@ camera.position.set(0, 0, 6);
 camera.lookAt(0, 0, 0);
 
 // Nothing lights the panels: what is seen of each is what its emission node says.
-// (Three rows of five: column 0..4, row 0 the upper.)
-const rowY = [1.0, 0, -1.0];
+// (Four rows of five: column 0..4, row 0 the upper.)
+const rowY = [1.2, 0.4, -0.4, -1.2];
 const panel = (column, row, set) => {
   const m = new THREE.MeshStandardNodeMaterial();
   m.colorNode = vec4(0, 0, 0, 1);
   m.roughnessNode = float(1);
   set(m);
-  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.8, 0.8), m);
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.7, 0.7), m);
   mesh.position.set((column - 2) * 1.1, rowY[row], 0);
   scene.add(mesh);
   m.userData.mesh = mesh;
@@ -442,7 +444,7 @@ panel(0, 1, (m) => { m.emissiveNode = vec3(0, step(0.5, uv().y), step(uv().y, 0.
 panel(1, 1, (m) => { m.emissiveNode = texture(rows, uv().mul(vec2(1, 0.5))).rgb; });
 // Materials that say the colour they show: seen with no light in the scene, and not by their emission slot.
 const shown = (column, material) => {
-  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.8, 0.8), material);
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.7, 0.7), material);
   mesh.position.set((column - 2) * 1.1, rowY[1], 0);
   scene.add(mesh);
 };
@@ -468,12 +470,24 @@ panel(3, 2, (m) => { m.emissiveNode = ownUp(); });
 // The matrix's inverse and its normal matrix, on a panel turned half way round: red where the world point taken back
 // has a positive x (the left), green where the object's normal taken to the world faces the camera (everywhere).
 panel(4, 2, (m) => { m.emissiveNode = vec3(step(0, modelWorldMatrixInverse.mul(vec4(positionWorld, 1)).x), step(0, modelNormalMatrix.mul(normalLocal).z), 0); }).userData.mesh.rotation.z = Math.PI;
+// positionNode: a vertex function moves the panel's corners in the panel's own space. Narrowed to half its width: its
+// middle is lit, its sides are not there.
+panel(0, 3, (m) => { m.emissiveNode = vec3(1, 0, 0); m.positionNode = positionLocal.mul(vec3(0.5, 1, 1)); });
+// By a uniform that changes while running: whole at first, then half its height.
+const squash = uniform(1);
+panel(1, 3, (m) => { m.emissiveNode = vec3(0, 1, 0); m.positionNode = positionLocal.mul(vec3(1, squash, 1)); });
+// By the clock: whole for the first quarter of a second, half its width after (the picture is taken at half a second).
+panel(2, 3, (m) => { m.emissiveNode = vec3(0, 0, 1); m.positionNode = positionLocal.mul(vec3(mix(1, 0.5, step(0.25, time)), 1, 1)); });
+// Moved as an object while its function moves its corners: narrowed, and turned a quarter (its long side lies).
+const turned = panel(3, 3, (m) => { m.emissiveNode = vec3(1, 0, 1); m.positionNode = positionLocal.mul(vec3(0.5, 1, 1)); }).userData.mesh;
 
 let frame = 0;
 renderer.setAnimationLoop(() => {
   if (++frame === 6) {
     tint.value.set(1, 0, 1); // a uniform changed while running: no compile, the parameters only
     turning.rotation.z = Math.PI;
+    squash.value = 0.5;
+    turned.rotation.z = Math.PI / 2;
   }
   renderer.render(scene, camera);
 });
@@ -484,7 +498,7 @@ renderer.setAnimationLoop(() => {
 runShot(bin, rt, tslJs, tslShot, ["--size", "640x360@1", "--spp", "4", "--frames", "30"], outDir);
 const tslPng = PNG.sync.read(readFileSync(tslShot));
 /** Where a panel is in the scene (as the script above places it). */
-const at = (column: number, row: number, dx = 0, dy = 0): [number, number] => [(column - 2) * 1.1 + dx, [1.0, 0, -1.0][row]! + dy];
+const at = (column: number, row: number, dx = 0, dy = 0): [number, number] => [(column - 2) * 1.1 + dx, [1.2, 0.4, -0.4, -1.2][row]! + dy];
 /** The mean colour of a square of the picture around a point given in the scene's units (the camera is 6 away, 30 degrees). */
 const meanAt = (x: number, y: number): [number, number, number] => {
   const halfH = 6 * Math.tan((15 * Math.PI) / 180);
@@ -503,6 +517,11 @@ const meanAt = (x: number, y: number): [number, number, number] => {
   }
   return [sum[0]! / n, sum[1]! / n, sum[2]! / n];
 };
+/** Nothing is there: every channel dark. */
+const expectDark = (label: string, at: [number, number]) => {
+  const c = meanAt(at[0], at[1]);
+  if (Math.max(...c) > 40) throw new Error(`${tslShot}: ${label}: expected nothing there, got rgb(${c.map((v) => v.toFixed(0)).join(", ")})`);
+};
 /** `on` are the channels that must be lit, the others must be well under them. */
 const expectColour = (label: string, at: [number, number], on: number[]) => {
   const c = meanAt(at[0], at[1]);
@@ -513,26 +532,36 @@ const expectColour = (label: string, at: [number, number], on: number[]) => {
   }
 };
 expectColour("a constant emission node (red)", at(0, 0), [0]);
-expectColour("a WGSL function, where uv.x < 0.5 (green)", at(1, 0, -0.2), [1]);
-expectColour("a WGSL function, where uv.x >= 0.5 (blue)", at(1, 0, 0.2), [2]);
-expectColour("a data texture's first row, at the bottom (red)", at(2, 0, 0, -0.2), [0]);
-expectColour("a data texture's second row, at the top (blue)", at(2, 0, 0, 0.2), [2]);
+expectColour("a WGSL function, where uv.x < 0.5 (green)", at(1, 0, -0.17), [1]);
+expectColour("a WGSL function, where uv.x >= 0.5 (blue)", at(1, 0, 0.17), [2]);
+expectColour("a data texture's first row, at the bottom (red)", at(2, 0, 0, -0.17), [0]);
+expectColour("a data texture's second row, at the top (blue)", at(2, 0, 0, 0.17), [2]);
 expectColour("a uniform changed while running (green -> magenta)", at(3, 0), [0, 2]);
 expectColour("a slot that is not compiled leaves the standard material (yellow)", at(4, 0), [0, 1]);
-expectColour("uv().y read by a node, above the middle (green)", at(0, 1, 0, 0.2), [1]);
-expectColour("uv().y read by a node, below the middle (blue)", at(0, 1, 0, -0.2), [2]);
-expectColour("a lookup scaled along v, at the top (the first row: red)", at(1, 1, 0, 0.27), [0]);
-expectColour("a lookup scaled along v, at the bottom (the first row: red)", at(1, 1, 0, -0.27), [0]);
+expectColour("uv().y read by a node, above the middle (green)", at(0, 1, 0, 0.17), [1]);
+expectColour("uv().y read by a node, below the middle (blue)", at(0, 1, 0, -0.17), [2]);
+expectColour("a lookup scaled along v, at the top (the first row: red)", at(1, 1, 0, 0.24), [0]);
+expectColour("a lookup scaled along v, at the bottom (the first row: red)", at(1, 1, 0, -0.24), [0]);
 expectColour("an unlit type's colorNode, with no light on it (cyan)", at(2, 1), [1, 2]);
 expectColour("a fragmentNode (magenta)", at(3, 1), [0, 2]);
 expectColour("an outputNode on a lit type (yellow)", at(4, 1), [0, 1]);
-expectColour("positionLocal on a panel turned half way round, left (its own +x: red)", at(0, 2, -0.2), [0]);
-expectColour("positionLocal on a panel turned half way round, right (its own -x: blue)", at(0, 2, 0.2), [2]);
-expectColour("positionLocal on a panel turned while running, left (red)", at(1, 2, -0.2), [0]);
-expectColour("positionLocal on a panel turned while running, right (blue)", at(1, 2, 0.2), [2]);
+expectColour("positionLocal on a panel turned half way round, left (its own +x: red)", at(0, 2, -0.17), [0]);
+expectColour("positionLocal on a panel turned half way round, right (its own -x: blue)", at(0, 2, 0.17), [2]);
+expectColour("positionLocal on a panel turned while running, left (red)", at(1, 2, -0.17), [0]);
+expectColour("positionLocal on a panel turned while running, right (blue)", at(1, 2, 0.17), [2]);
 expectColour("modelWorldMatrix of a panel turned half way round (its up points down: blue)", at(2, 2), [2]);
 expectColour("modelWorldMatrix of a panel as it was made (its up points up: green)", at(3, 2), [1]);
-expectColour("modelWorldMatrixInverse and modelNormalMatrix on a turned panel, left (yellow)", at(4, 2, -0.2), [0, 1]);
-expectColour("modelWorldMatrixInverse and modelNormalMatrix on a turned panel, right (green)", at(4, 2, 0.2), [1]);
-console.log(`[check:path] 4/4 node materials (TSL) as material functions OK: ${tslShot} (constant, wgslFn, texture rows, live uniform, dropped slot, the direction of v, shown colours, the object's own space)`);
+expectColour("modelWorldMatrixInverse and modelNormalMatrix on a turned panel, left (yellow)", at(4, 2, -0.17), [0, 1]);
+expectColour("modelWorldMatrixInverse and modelNormalMatrix on a turned panel, right (green)", at(4, 2, 0.17), [1]);
+expectColour("a panel narrowed by its positionNode, its middle (red)", at(0, 3), [0]);
+expectDark("a panel narrowed by its positionNode, its left side", at(0, 3, -0.27));
+expectDark("a panel narrowed by its positionNode, its right side", at(0, 3, 0.27));
+expectColour("a panel squashed by a uniform changed while running, its middle (green)", at(1, 3), [1]);
+expectDark("a panel squashed by a uniform changed while running, its top", at(1, 3, 0, 0.27));
+expectColour("a panel squashed by a uniform changed while running, its side (as wide as it was: green)", at(1, 3, 0.27), [1]);
+expectColour("a panel narrowed by the clock, its middle (blue)", at(2, 3), [2]);
+expectDark("a panel narrowed by the clock, its side at half a second", at(2, 3, 0.27));
+expectColour("a narrowed panel turned a quarter while running, its side (its long side lies: magenta)", at(3, 3, 0.27), [0, 2]);
+expectDark("a narrowed panel turned a quarter while running, its top", at(3, 3, 0, 0.27));
+console.log(`[check:path] 4/4 node materials (TSL) as material functions OK: ${tslShot} (constant, wgslFn, texture rows, live uniform, dropped slot, the direction of v, shown colours, the object's own space, positionNode)`);
 

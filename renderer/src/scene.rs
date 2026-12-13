@@ -733,6 +733,9 @@ pub struct Scene {
     /// Each medium's node (live pose / customData edits).
     pub media_nodes: Vec<u32>,
     pub volume_fns: Vec<(String, String, String)>,
+    /// Vertex functions (`World::vertex_fns`): name, code, helpers, in the order the skinning pass numbers them
+    /// (`VertexFunction::index`).
+    pub vertex_fns: Vec<(String, String, String)>,
     /// The density grids the media read (`Kind::Volume::grid`; gpu.rs `GridsGpu`), their programs (name, WGSL code,
     /// helpers), and the sources the game gave when the scene was built (setup's), for an offline render's first step.
     pub grids: Vec<GridBuild>,
@@ -1024,6 +1027,40 @@ pub struct Skinned {
     pub source: u32,
     pub palette_len: u32,
     pub mirrors: Vec<bool>,
+    /// Not a model's: a script mesh its material's vertex function moves (`VertexFunction`). It has no clip and no
+    /// file (`uri` is empty); its "pose" is the function's parameters and the clock.
+    pub function: Option<VertexFunction>,
+}
+
+/// What moves a script mesh's vertices (three.js `positionNode`; `desc::Material::vertex`): the function among the
+/// scene's (`Scene::vertex_fns`), the material whose parameters it takes each frame, whether it reads the clock (it
+/// is run each frame then, otherwise when its parameters change), and the parameters it was last run with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VertexFunction {
+    pub index: u32,
+    pub material: u32,
+    pub animated: bool,
+    pub sent: Option<Vec<f32>>,
+}
+
+/// The matrices of a vertex function's job in the skinning pass's palette: the one that places its corners (the
+/// identity: a script mesh is in its own space), then three rows of matrices' worth of floats, its 32 parameters.
+pub const VERTEX_PALETTE: u32 = 4;
+
+/// A vertex function's job's palette (`VERTEX_PALETTE`) with these parameters (those not given are 0).
+pub fn vertex_palette(params: &[f32]) -> Vec<skin::PaletteRows> {
+    let mut floats = [0.0f32; 36];
+    for (f, p) in floats.iter_mut().zip(params.iter().take(32)) {
+        *f = *p;
+    }
+    let mut rows = vec![[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]];
+    rows.extend(floats.chunks_exact(12).map(|m| [[m[0], m[1], m[2], m[3]], [m[4], m[5], m[6], m[7]], [m[8], m[9], m[10], m[11]]]));
+    rows
+}
+
+/// A pose description that poses nothing (a mesh a vertex function moves has none).
+fn no_animation() -> desc::Animation {
+    serde_json::from_value(serde_json::json!({})).expect("every field of a pose has a default")
 }
 
 /// pathtrace.wgsl `Medium`: world -> local affine rows (the unit box / sphere's space), (function, shape or
@@ -1724,6 +1761,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
     let particle_programs: Vec<(String, String, String, String)> = w.particle_programs.iter().map(|(k, (e, u, h))| (k.clone(), e.clone(), u.clone(), h.clone())).collect();
     let particle_fns: Vec<(String, String, String)> = w.particle_fns.iter().map(|(k, (c, h))| (k.clone(), c.clone(), h.clone())).collect();
     let volume_fns: Vec<(String, String, String)> = w.volume_fns.iter().map(|(k, (c, h))| (k.clone(), c.clone(), h.clone())).collect();
+    let vertex_fns: Vec<(String, String, String)> = w.vertex_fns.iter().map(|(k, (c, h))| (k.clone(), c.clone(), h.clone())).collect();
     let geometry_fns: Vec<(String, String, String)> = w.geometry_fns.iter().map(|(k, (c, h))| (k.clone(), c.clone(), h.clone())).collect();
     let mut procs: Vec<ProcObject> = vec![];
     let mut media: Vec<MediumGpu> = vec![];
@@ -1788,9 +1826,37 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                 let gpu_mats = mesh_mats.iter().map(|k| retained.materials.get(k).copied().ok_or_else(|| anyhow!("object {}: unknown material {k}", n.name))).collect::<Result<Vec<u32>>>()?;
                 let grouped = by_groups(g, gpu_mats.len());
                 let key = (*geometry, grouped);
-                let mesh = match retained.own_mesh.get(&key) {
-                    Some(&k) => Some(k),
-                    None => {
+                // A mesh its material's vertex function moves (three.js `positionNode`; its first material's): a mesh
+                // of its own that deforms, as a posed skinned model's is, each corner placed by the function in the
+                // skinning pass (skin.wgsl), from the geometry's corners with one matrix, the identity. (An object of
+                // the same geometry without the function shares the geometry's mesh as before.)
+                let moved_by = w.materials.get(material).and_then(|m| m.vertex.as_ref()).and_then(|v| {
+                    let index = vertex_fns.iter().position(|(k, _, _)| *k == v.id)?;
+                    // (It reads the clock: `time` of its `VertIn`, under whatever name it holds that.)
+                    let animated = [&vertex_fns[index].1, &vertex_fns[index].2].iter().any(|t| t.contains(".time"));
+                    Some(VertexFunction { index: index as u32, material: *material, animated, sent: None })
+                });
+                let mut moved_source = None;
+                let mesh = match (&moved_by, retained.own_mesh.get(&key)) {
+                    (Some(_), _) => {
+                        let d = section_mesh(g, grouped, pool_tris.len() as u32, sections.len() as u32, colored_meshes.contains(&key));
+                        (!d.tris.is_empty()).then(|| {
+                            let corner = |p: Vec3A, n: [f32; 4]| skin::SkinCorner { p: [p.x, p.y, p.z, 0.0], n: [n[0], n[1], n[2], 0.0], t: [0.0, 0.0, 0.0, f32::from_bits(skin::CORNER_NORMAL)], w: [1.0, 0.0, 0.0, 0.0] };
+                            skin_sources.push(d.tris.iter().zip(&d.attrs).map(|(t, a)| [corner(t[0], a.n0), corner(t[1], a.n1), corner(t[2], a.n2)]).collect());
+                            skin_rest.push(vertex_palette(&[]));
+                            moved_source = Some(skin_sources.len() as u32 - 1);
+                            // (The function may move it further than it stands: bounds as far as its size each way.)
+                            let pad = Vec3A::splat((d.mesh.hi - d.mesh.lo).length());
+                            meshes.push(InstMesh { lo: d.mesh.lo - pad, hi: d.mesh.hi + pad, deforms: true, ..d.mesh });
+                            sections.extend(d.sections);
+                            put_colors(&mut pool_vcolors, pool_tris.len(), d.colors);
+                            pool_tris.extend(d.tris);
+                            pool_attrs.extend(d.attrs);
+                            meshes.len() as u32 - 1
+                        })
+                    }
+                    (None, Some(&k)) => Some(k),
+                    (None, None) => {
                         let d = section_mesh(g, grouped, pool_tris.len() as u32, sections.len() as u32, colored_meshes.contains(&key));
                         (!d.tris.is_empty()).then(|| {
                             meshes.push(d.mesh);
@@ -1816,6 +1882,14 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                     let mine = section_rows(meshes[mesh as usize].sections(&sections), if grouped { &gpu_mats } else { std::slice::from_ref(&mat) }, &materials);
                     instances.push(Instance { mesh, world: m, object: oi, cast_shadow: rows_cast(&mine, n.cast_shadow), name: n.name.clone(), sub: None, hidden: unseen, masked: unseen, first_emitter: 0, rows: rows.len() as u32, bits: rows_bits(&mine), prev: 0, verts: 0 });
                     rows.extend(mine);
+                    if let (Some(function), Some(source)) = (moved_by, moved_source) {
+                        let count = meshes[mesh as usize].count;
+                        let g = retained.skinned.len() as u32;
+                        retained.skinned.push(Skinned { mesh, uri: String::new(), nodes: None, animation: no_animation(), order: Arc::new((0..count).map(|k| (k, 0, k)).collect()), object: *id, instance: instances.len() as u32 - 1, source, palette_len: VERTEX_PALETTE, mirrors: vec![], function: Some(function) });
+                        if let Draw::Instance(r) = &mut retained.proxy(*id).draw {
+                            r.mesh = MeshKind::Skinned(g);
+                        }
+                    }
                 }
             }
             Kind::Instanced { geometry, procedural, materials: mats, capacity } if shown => {
@@ -2070,7 +2144,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                         let i = instances.len() as u32;
                         instances.push(Instance { mesh, world, object: oi, cast_shadow: rows_cast(&mine, n.cast_shadow), name: n.name.clone(), sub: None, hidden: unseen, masked: unseen, first_emitter: 0, rows: rows.len() as u32, bits: rows_bits(&mine), prev: 0, verts: 0 });
                         rows.extend(mine);
-                        retained.skinned.push(Skinned { mesh, uri: uri.clone(), nodes: nodes.clone(), animation: a.clone(), order: tri_order, object: *id, instance: i, source, palette_len: glb.palette_len() as u32, mirrors });
+                        retained.skinned.push(Skinned { mesh, uri: uri.clone(), nodes: nodes.clone(), animation: a.clone(), order: tri_order, object: *id, instance: i, source, palette_len: glb.palette_len() as u32, mirrors, function: None });
                         *retained.proxy(*id) = Proxy { object: Some(oi), card: None, draw: Draw::Instance(InstanceRef { instance: i, mesh: MeshKind::Skinned(retained.skinned.len() as u32 - 1), moves: true }) };
                         if functions.is_empty() {
                             retained.skinned_model.entry((uri.clone(), nodes.clone())).or_insert(retained.skinned.len() as u32 - 1);
@@ -2299,6 +2373,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
         media,
         media_nodes,
         volume_fns,
+        vertex_fns,
         grids,
         grid_programs,
         grid_sources: w.grid_sources.clone(),
@@ -2932,6 +3007,60 @@ mod instance_tests {
         let node = Mat4::from_scale_rotation_translation(Vec3::splat(2.0), glam::Quat::IDENTITY, Vec3::new(0.0, 5.0, 0.0));
         assert_eq!((sc.objects[first][..3].to_vec(), sc.objects[first + 7][..3].to_vec()), (vec![2.0, 5.0, 0.0], vec![0.0, 5.0, 6.0]));
         assert!(rows(&sc.objects[first..first + 7], node) && rows(&sc.objects[first + 7..first + 14], node));
+    }
+
+    /// A script mesh whose material has a vertex function is a mesh of its own that deforms: its corners are the
+    /// skinning pass's, with one matrix (the identity), and its entry among the skinned says which function moves it
+    /// and whether the function reads the clock. An object of the same geometry without the function shares the
+    /// geometry's mesh as before. A material that names a function the scene has not is drawn as it stands. No GPU.
+    #[test]
+    fn a_mesh_with_a_vertex_function_is_a_mesh_of_its_own_that_deforms() {
+        let mut w = World::default();
+        let mat = |vertex: Option<&str>| -> desc::Material {
+            let mut m = serde_json::json!({ "name": "m", "color": [1, 1, 1], "opacity": 1, "metalness": 0, "roughness": 1, "emissive": [0, 0, 0], "emissiveIntensity": 0, "doubleSided": false });
+            if let Some(id) = vertex {
+                m["vertex"] = serde_json::json!({ "id": id, "params": [0.5, 2.0] });
+            }
+            serde_json::from_value(m).unwrap()
+        };
+        w.set_material(1, mat(None));
+        w.set_material(2, mat(Some("wave")));
+        w.set_material(3, mat(Some("still")));
+        w.set_material(4, mat(Some("unknown")));
+        let g = world::Geometry { positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0], normals: vec![0.0, 0.0, 1.0].repeat(4), uvs: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0], indices: vec![0, 1, 2, 2, 1, 3], groups: vec![], colors: vec![] };
+        w.set_geometry(1, g).unwrap();
+        for (id, material) in [(1, 1), (2, 2), (3, 3), (4, 4), (5, 1)] {
+            w.set_object(id, format!("o{id}"), None, Kind::Mesh { geometry: 1, material, own_blas: false, materials: vec![] }, true, false).unwrap();
+        }
+        let cam = serde_json::from_value(serde_json::json!({ "fov": 50, "near": 0.1, "far": 100, "exposure": { "mode": "manual", "ev100": 0 } })).unwrap();
+        w.set_object(9, "camera".into(), None, Kind::Camera(cam), true, false).unwrap();
+        w.set_settings(world::Settings { camera: Some(9), ..Default::default() });
+        // (A vertex function is told from a material function by its declaration; it is not the kernel's.)
+        w.set_shader("wave", "fn vf_wave(i: VertIn, mp: array<vec4<f32>, 8>) -> vec3<f32> { let vert = i; return vert.p + vert.n * sin(vert.time) * mp[0].x; }".into(), String::new());
+        w.set_shader("still", "fn vf_still(i: VertIn, mp: array<vec4<f32>, 8>) -> vec3<f32> { return i.p * mp[0].y; }".into(), String::new());
+        w.set_shader("plain", "fn mf_plain(i: MatIn, m: Material, base: MatOut) -> MatOut { return base; }".into(), String::new());
+        assert_eq!((w.vertex_fns.len(), w.shaders.len()), (2, 1));
+        let sc = build(&w, Path::new("."), &crate::default_presets_dir(), None).unwrap();
+        assert_eq!(sc.vertex_fns.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), ["still", "wave"]);
+        assert_eq!(sc.shaders.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), ["plain"]);
+        let moved: Vec<&Skinned> = sc.retained.skinned.iter().collect();
+        assert_eq!(moved.iter().map(|s| (s.object, s.function.as_ref().map(|f| (f.index, f.material, f.animated)))).collect::<Vec<_>>(), [(2, Some((1, 2, true))), (3, Some((0, 3, false)))]);
+        for s in &moved {
+            let m = sc.meshes[s.mesh as usize];
+            assert!(m.deforms && m.count == 2 && s.palette_len == VERTEX_PALETTE && s.uri.is_empty());
+            let corners = &sc.skin_sources[s.source as usize];
+            assert_eq!(corners.len(), 2);
+            assert!(corners.iter().flatten().all(|c| c.w == [1.0, 0.0, 0.0, 0.0] && c.p[3].to_bits() == 0 && c.n[..3] == [0.0, 0.0, 1.0] && c.t[3].to_bits() == skin::CORNER_NORMAL));
+            assert!(matches!(sc.retained.instance(s.object).map(|i| i.mesh), Some(MeshKind::Skinned(_))));
+            // (Its bounds: as far again as its size each way, for what the function does to it.)
+            assert!(m.lo.x < -1.0 && m.hi.x > 2.0);
+        }
+        // The meshes that deform are the pool's first; the three other objects share the geometry's one mesh.
+        assert_eq!(sc.meshes.iter().filter(|m| m.count > 0).count(), 3);
+        let own = |id: u32| sc.instances[sc.retained.instance(id).unwrap().instance as usize].mesh;
+        assert!(own(1) == own(4) && own(1) == own(5) && !sc.meshes[own(1) as usize].deforms);
+        assert!(matches!(sc.retained.instance(4).map(|i| i.mesh), Some(MeshKind::Own)), "a function the scene has not: the mesh as it stands");
+        assert_eq!(vertex_palette(&[0.5, 2.0]), vec![[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], [[0.5, 2.0, 0.0, 0.0], [0.0; 4], [0.0; 4]], [[0.0; 4]; 3], [[0.0; 4]; 3]]);
     }
 
     /// An instanced object: one shared mesh, an instance and an object entry per copy (capacity, not count), hidden

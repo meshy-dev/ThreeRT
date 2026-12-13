@@ -411,7 +411,10 @@ fn the_skinning_pass_is_valid_and_its_sizes_are_the_cpus() {
     let module = naga::front::wgsl::parse_str(src).expect("skin.wgsl parses");
     naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("skin.wgsl validates");
     assert!(src.contains(&format!("@compute @workgroup_size({SKIN_BLOCK})")) && src.contains(&format!("const ROW: u32 = {SKIN_ROW}u;")));
-    assert_eq!((std::mem::size_of::<SkinJob>(), std::mem::size_of::<crate::skin::SkinCorner>(), std::mem::size_of::<crate::skin::PaletteRows>()), (16, 64, 48));
+    // (A job: its four numbers, the vertex function that moves its corners, and three spare: skin.wgsl `Job`.)
+    assert_eq!((std::mem::size_of::<SkinJob>(), std::mem::size_of::<crate::skin::SkinCorner>(), std::mem::size_of::<crate::skin::PaletteRows>()), (32, 64, 48));
+    let job = module.types.iter().find(|(_, t)| t.name.as_deref() == Some("Job")).expect("skin.wgsl has Job").1;
+    assert_eq!(job.inner.size(module.to_ctx()) as usize, std::mem::size_of::<SkinJob>(), "the shader's job is the CPU's");
     // (The pass that takes the leaves again after it: the same blocks and rows.)
     let src = include_str!("../../shaders/leaf_gather.wgsl");
     let module = naga::front::wgsl::parse_str(src).expect("leaf_gather.wgsl parses");
@@ -514,4 +517,25 @@ fn scene_features_are_feat_bits() {
         let (_, k) = m.constants.iter().find(|(_, k)| k.name.as_deref() == Some("OBJECT_STRIDE")).expect("OBJECT_STRIDE");
         assert_eq!(m.global_expressions[k.init], naga::Expression::Literal(naga::Literal::U32(stride as u32)));
     }
+}
+
+/// The skinning pass's module with a scene's vertex functions is valid WGSL, calls each by its number, and without
+/// any is the file as it is.
+#[test]
+fn the_skinning_pass_takes_a_scenes_vertex_functions() {
+    let valid = |wgsl: &str| {
+        let m = naga::front::wgsl::parse_str(wgsl).unwrap_or_else(|e| panic!("{}", e.emit_to_string(wgsl)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&m).unwrap();
+    };
+    let plain = effects::skin_wgsl(&[]);
+    assert_eq!(plain, include_str!("../../shaders/skin.wgsl"));
+    valid(&plain);
+    let fns = vec![
+        ("still".to_string(), "fn vf_still(i: VertIn, mp: array<vec4<f32>, 8>) -> vec3<f32> { return i.p * mp[0].y; }".to_string(), String::new()),
+        ("wave".to_string(), "fn vf_wave(i: VertIn, mp: array<vec4<f32>, 8>) -> vec3<f32> { return i.p + i.n * lift(i.uv.x + i.time) * mp[0].x; }".to_string(), "fn lift(x: f32) -> f32 { return sin(x * 6.0); }".to_string()),
+    ];
+    let with = effects::skin_wgsl(&fns);
+    valid(&with);
+    assert!(with.contains("case 1u: { return vf_still(i, mp); }") && with.contains("case 2u: { return vf_wave(i, mp); }") && with.contains("fn lift(x: f32)"));
+    assert_eq!(with.matches("fn vertex_function(").count(), 1, "the one that moves nothing is replaced");
 }
