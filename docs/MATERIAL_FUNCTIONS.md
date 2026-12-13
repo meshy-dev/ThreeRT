@@ -90,6 +90,7 @@ or only adjust a part.
 | `power` | node power (`tx.write("nodes/<id>/power", p)` from gameplay; multiply emission by it) |
 | `object` | the object, for the helpers of its own space (below) |
 | `tri`, `bary` | the triangle among the scene's and where on it (its second and third corners' weights), for what its vertices carry (`vertex_color`) |
+| `inst` | the instance the hit is of, for what a particle's node gave it (`particle_row`) |
 | `custom` | per-instance data (UE `PerInstanceCustomData`): the node's `customData` (four floats, default 0; `engine.customData(id, v)` changes it live), for an `InstancedMesh`'s instance its `setCustomDataAt` data (else the mesh's `customData`), or for a particle its particle function's `o.custom` |
 
 | `MatOut` field | meaning |
@@ -120,6 +121,12 @@ copy of its node in the same way: its index among the node's particles (`PIn.ind
 The geometry's vertex colours at the hit: `vertex_color(i)`, linear; white where the mesh carries none. A mesh carries
 them where its material has `vertexColors` (three.js: its colour is multiplied by them) or `vertexColorData` (carried
 for the function alone).
+
+What a particle's node gave it, at a hit on the particle: `particle_row(i, row)`, the row its particle function reads
+with `pdata(i, row)` (below; `engine.particleData`), as it is this frame. Zero past the rows a particle has, and on
+what is not a particle. So what a particle is given and does not change with the view (a colour, a place along a
+line) is read where it is shaded, and `i.custom` (four floats, the particle function's `o.custom`) is left for what
+the function works out each frame.
 
 Parameters are written `$Name`: scalars pack four to a vec4 slot, vec4s take a slot each (8 slots in total). A
 texture name `$Tex` becomes its slot index. Helpers: `msample(m, i, slot, uv, uv_per_m)` (linear) /
@@ -173,7 +180,7 @@ vec4(0)); <code> return o; }`:
 | `center` | world position |
 | `u`, `v` | the quad's half extents: uv.x grows along `u`, image up (uv.y = 0) is at +`v` |
 | `visible` | false collapses the quad |
-| `custom` | the material function's `i.custom` for this particle; `i.op` / `i.ob` are its center and bounds |
+| `custom` | the material function's `i.custom` for this particle; `i.op` / `i.ob` are its center and bounds (its rows of data it reads itself: `particle_row`) |
 
 A quad that faces the view lies in its plane: `o.u = cross(i.fwd, i.up) * w; o.v = i.up * h;` (half extents, m). One
 of a size on screen takes `i.pixel`: `h = 0.5 * pixels * i.pixel * dot(o.center - i.cam, i.fwd)`.
@@ -183,7 +190,8 @@ A node's particles can each be given data: `engine.particleData(id, rows, data)`
 another. `pdata(i, row)` is the particle's row (zero past the rows it has), so a function can place each particle
 where the game says: `o.center = (i.matrix * vec4<f32>(pdata(i, 0u).xyz, 1.0)).xyz;`. Other numbers in the same rows
 are written in place, as often as every frame; rows appearing, or their number changing, rebuilds the scene; `rows`
-of 0 takes the data away. The data is the node's while its count is the same.
+of 0 takes the data away. The data is the node's while its count is the same. The node's material function reads the
+same rows at a hit on a particle: `particle_row(i, row)` (above).
 
 Parameters are `$Name`, as in material functions. A particle function has no state: it is a function of time, the
 camera, its random numbers and what its node was given, so every client places the same particles and a frame can be

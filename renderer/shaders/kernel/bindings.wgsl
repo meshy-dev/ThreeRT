@@ -134,7 +134,7 @@ struct Params {
     ltile2: vec4<u32>,     // the traced size they were built at; the output's pixels (`guide_at`), -
     lt_cam: array<vec4<f32>, 4>, // the camera they were built under: position (w = tan(fov/2)), forward (w = aspect), right, up
     table_first: array<vec4<u32>, 3>, // each table's first vec4 in `tables` (heap.rs `Table`): light tree (0), materials, lights, light groups; emitters, tex_info, objects, instances; media, energy LUT, glass energy, emitter triangles
-    word_first: array<vec4<u32>, 2>, // each stream's first word in `words` (heap.rs `Stream`): environment CDF (0), procedural data, vertex colours, the instances' rows; the triangles' indices, the cutouts' maps
+    word_first: array<vec4<u32>, 2>, // each stream's first word in `words` (heap.rs `Stream`): environment CDF (0), procedural data, vertex colours, the instances' rows; the triangles' indices, the cutouts' maps, the particles' data
     live_first: array<vec4<u32>, 2>, // the merged layout: each of group 1's vec4 sections' first vec4 in `ML.vecs` (heap.rs `Live`): cache values (0), refl, motion, direct; lists, first hits, (the first hits' vec4s), -
     live_len: vec4<u32>,   // and the vec4s of refl, motion, direct, lists
 };
@@ -309,7 +309,17 @@ const INST_CUTOUT: u32 = 16u;
 const INST_GLASS: u32 = 32u;
 const INST_DEFORMS: u32 = 64u;
 // The instance's mesh is a particle system's: two triangles and an object a particle, from the record's object on.
+// Its record's n0.w then says where the data its node was given for its particles is (scene.rs `particle_rows_word`):
+// the rows a particle has (its low `PARTICLE_ROWS_BITS` bits) and, above them, its first row among the particles'
+// data (`particle_data_at`), a particle after another.
 const INST_PARTICLES: u32 = 128u;
+const PARTICLE_ROWS_BITS: u32 = 4u;
+const PARTICLE_ROWS: u32 = 15u;
+// The particles' data (heap.rs `Stream::ParticleData`): row `k`, four words (floats).
+fn particle_data_at(k: u32) -> vec4<f32> {
+    let b = P.word_first[1].z + k * 4u;
+    return bitcast<vec4<f32>>(vec4<u32>(words[b], words[b + 1u], words[b + 2u], words[b + 3u]));
+}
 const ROW_MATERIAL: u32 = 0xffffffu;
 const ROW_CUTOUT: u32 = 0x1000000u;
 const ROW_GLASS: u32 = 0x2000000u;

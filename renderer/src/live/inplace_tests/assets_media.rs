@@ -1191,6 +1191,51 @@ fn a_material_function_on_a_particle_is_told_which_particle_and_its_nodes_matrix
     }
 }
 
+/// A material function on a particle reads the rows its node gave that particle (`particle_row`: the rows its
+/// particle function places it by, `pdata`), as they are this frame: other numbers in them are in place, and the next
+/// frame's hits read those. A row past those a particle has is zero, and a system's rows are its own. On a surface of
+/// the scene and in the translucency pass.
+#[test]
+fn a_material_function_on_a_particle_reads_the_rows_its_node_gave_it() {
+    let presets = crate::default_presets_dir();
+    let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new("."), &presets, 96, 54));
+    for transparent in [false, true] {
+        let mut w = wall_world(3.0, serde_json::json!({ "name": "card", "color": [1, 1, 1], "opacity": 1, "transparent": transparent, "unlit": true, "metalness": 0, "roughness": 1, "emissive": [0, 0, 0], "emissiveIntensity": 0, "doubleSided": true,
+            "shader": { "id": "rows", "params": [], "textures": [] } }));
+        // A card shows its second row's x: unless a row past the two it has is not zero.
+        w.set_shader("rows", "fn mf_rows(i: MatIn, m: Material, base: MatOut) -> MatOut {\n    var o = base;\n    o.emissive = base.emissive * particle_row(i, 1u).x * select(0.0, 1.0, all(particle_row(i, 2u) == vec4<f32>(0.0)));\n    return o;\n}\n".into(), String::new());
+        // (A card stands where its first row says: the two left and right of the picture's centre.)
+        w.set_particle_fn("at", "fn pf_at(i: PIn, p: array<vec4<f32>, 8>) -> POut { return POut(pdata(i, 0u).xyz, vec3<f32>(0.3, 0.0, 0.0), vec3<f32>(0.0, 0.3, 0.0), i.rows > 1u, vec4<f32>(0.0)); }".into(), String::new());
+        let particles = |count| Kind::Particles { count, emitter: "at".into(), params: vec![], material: 3, emitter_area: 0.0 };
+        // (A system before the cards' with a row a particle, which shows none: the cards' rows are not the first, and
+        // its row would light a card that read it.)
+        w.set_object(29, "before".into(), None, particles(3), true, false).unwrap();
+        w.set_particle_data(29, 1, &[9.0; 12]).unwrap();
+        w.set_object(30, "cards".into(), None, particles(2), true, false).unwrap();
+        w.set_particle_data(30, 2, &[-0.4, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.4, 0.0, 0.5, 0.0, 1.0, 0.0, 0.0, 0.0]).unwrap();
+        let mut live = match open(&w) {
+            Ok(c) if c.g.hwrt => c,
+            Ok(_) => return eprintln!("skipped: no hardware RT"),
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        w.take_changes();
+        assert_eq!(live.sc.up.translucent.is_some(), transparent, "the translucency pass's where its material blends");
+        let (left, right) = ([36, 23, 42, 31], [54, 23, 60, 31]);
+        let seen = |live: &mut LiveCore| {
+            forget(live);
+            let p = picture(live, 32);
+            (region_mean(&p, left), region_mean(&p, right))
+        };
+        let (a, b) = seen(&mut live);
+        assert!(a < 1.0 && b > 100.0, "transparent {transparent}: each card its own second row, the right one's lit: {a:.1} and {b:.1} (of 255)");
+        // Other numbers in the same rows: in place, read by the next frame's hits.
+        w.set_particle_data(30, 2, &[-0.4, 0.0, 0.5, 0.0, 1.0, 0.0, 0.0, 0.0, 0.4, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
+        assert!(!live.commit(&mut w).unwrap(), "other numbers in a node's rows: in place ({:?})", live.fallback);
+        let (a, b) = seen(&mut live);
+        assert!(a > 100.0 && b < 1.0, "transparent {transparent}: the rows as they are now, the left one's lit: {a:.1} and {b:.1}");
+    }
+}
+
 /// A material function that asks for its object's own space twice is compiled, on a surface of the scene and in the
 /// translucency pass, and shows what it says. Metal's compiler failed on this one on a translucent particle while
 /// `MatOut` ended inside a word (gpu/tests.rs `no_struct_ends_inside_a_word`): no pipeline, and the host aborted.

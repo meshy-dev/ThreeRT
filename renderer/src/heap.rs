@@ -63,7 +63,7 @@ impl Section for Table {
 }
 
 /// The scene's flat arrays of 32-bit words, in `Params::word_first`'s order (pathtrace.wgsl `env_cdf_at`, `pword`,
-/// `vcolor_word`). The first is at word 0 whatever grows, so the kernel reads it with no offset: the one read most.
+/// `vcolor_word`, `particle_data_at`). The first is at word 0 whatever grows, so the kernel reads it with no offset: the one read most.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Stream {
     /// The environment's sampling CDF (floats): the rows' marginal CDF, then each row's.
@@ -79,10 +79,14 @@ pub enum Stream {
     Indices,
     /// The cutouts' maps (cutout.rs): a word a triangle of each cutout section, then the maps' cells.
     Cutouts,
+    /// The data the particle nodes were given for their particles (`World::set_particle_data`; floats): four words a
+    /// row, each system's rows a particle after another. The particle pass reads it where it places them (`pdata`),
+    /// the kernel where one is hit (`particle_row`).
+    ParticleData,
 }
 
 impl Section for Stream {
-    const COUNT: usize = 6;
+    const COUNT: usize = 7;
     const UNIT: u64 = 4;
     const LABEL: &'static str = "words";
     fn index(self) -> usize {

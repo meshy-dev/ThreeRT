@@ -793,8 +793,8 @@ impl Gpu {
     }
 
     /// A particle node's data changed (`World::set_particle_data`; `rows`: all of it, a particle after another): its
-    /// system's rows of the pass's buffer, read by its next run. A node the build has no system of has nothing to
-    /// write. False where the build has it with another number of rows (a rebuild's).
+    /// system's rows of the words' section, read by the pass's next run and by the frame's hits. A node the build has
+    /// no system of has nothing to write. False where the build has it with another number of rows (a rebuild's).
     pub fn set_particle_data(&self, up: &Uploaded, node: u32, rows: &[[f32; 4]]) -> bool {
         let Some(p) = &up.particles else { return true };
         for (k, _) in p.nodes.iter().enumerate().filter(|(_, n)| **n == node) {
@@ -803,7 +803,7 @@ impl Gpu {
                 return false;
             }
             if n > 0 {
-                self.queue.write_buffer(&p.data, first as u64 * 16, bytemuck::cast_slice(rows));
+                up.words.write(&self.queue, Stream::ParticleData, first as u64 * 16, bytemuck::cast_slice(rows));
             }
         }
         true

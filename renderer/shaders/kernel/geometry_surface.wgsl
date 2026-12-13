@@ -553,6 +553,7 @@ struct MatIn {
     object: u32,     // the object, for `object_matrix`, the `object_local_...` helpers and `object_copy_index`
     tri: u32,        // the triangle among the scene's, and where on it (its second and third corners' weights): for
     bary: vec2<f32>, // what its vertices carry (`vertex_color`)
+    inst: u32,       // the instance it is of (NO_INST: none), for what a particle's node gave it (`particle_row`)
 };
 
 // (`animated` is not its last member: a struct does not end inside a word, gpu/tests.rs `no_struct_ends_inside_a_word`.)
@@ -623,6 +624,19 @@ fn object_copy_index(i: MatIn) -> u32 { return u32(object_at(i.object * OBJECT_S
 fn vertex_color(i: MatIn) -> vec3<f32> {
     if (has(F_VCOLOR)) { return vcolor(i.tri, i.bary.x, i.bary.y); }
     return vec3<f32>(1.0);
+}
+// Row `row` of the data the node of the particle hit was given for it (`World::set_particle_data`: the rows its
+// particle function reads with `pdata`, as they are now). Zero past the rows a particle has, and on what is not a
+// particle.
+fn particle_row(i: MatIn, row: u32) -> vec4<f32> {
+    if (!has(F_PART) || !has(F_INST) || i.inst == NO_INST) { return vec4<f32>(0.0); }
+    let r = instance_at(i.inst);
+    if ((bitcast<u32>(r.n1.w) & INST_PARTICLES) == 0u) { return vec4<f32>(0.0); }
+    // (Where its system's rows begin and how many a particle has: the record's n0.w; two triangles a particle.)
+    let at = bitcast<u32>(r.n0.w);
+    let rows = at & PARTICLE_ROWS;
+    if (row >= rows) { return vec4<f32>(0.0); }
+    return particle_data_at((at >> PARTICLE_ROWS_BITS) + ((i.tri - r.info.x) >> 1u) * rows + row);
 }
 // The inverse of the object's matrix (the identity where it has none), and the matrix that takes a normal of the
 // object's space to the world: the inverse's transpose (three.js `modelWorldMatrixInverse`, `modelNormalMatrix`).
@@ -699,7 +713,7 @@ fn mat_in_at(ti: u32, inst: u32, part: u32, u: f32, v: f32, view: vec3<f32>, lod
     let oi = object_of(a);
     return MatIn(p, n, ng, t, cross(n, t) * tw.w, mesh_uv(a, m, u, v), mesh_lod(mesh_density(e1, e2, a, m), 1.0, 1.0), view, object_at(oi * OBJECT_STRIDE).xyz, object_at(oi * OBJECT_STRIDE + 1u).xyz,
                  P.time.x, P.time.y, P.time.z, lod, cur_depth, object_at(oi * OBJECT_STRIDE).w, cur_depth == 0u || mirror_path,
-                 object_at(oi * OBJECT_STRIDE + 2u), oi, ti, vec2<f32>(u, v));
+                 object_at(oi * OBJECT_STRIDE + 2u), oi, ti, vec2<f32>(u, v), inst);
 }
 
 // three.js `toneMapped: false` (MAT_NO_TONEMAP): what such a material shows is a display value, so where the camera
@@ -900,7 +914,7 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
         let i = MatIn(p, select(-nv, nv, dot(nv, ng) >= 0.0), ng, t, b, mesh_uv(a, m, h.u, h.v), mesh_lod(density, 1.0, 1.0), -d,
                       object_at(oi * OBJECT_STRIDE).xyz, object_at(oi * OBJECT_STRIDE + 1u).xyz, P.time.x, P.time.y, P.time.z,
                       log2(max(width, 1e-7)) - 0.5 * log2(max(abs(dot(ng, d)), 1e-3)) + select(0.0, 2.5, fast_sec), cur_depth, object_at(oi * OBJECT_STRIDE).w, near,
-                      object_at(oi * OBJECT_STRIDE + 2u), oi, h.tri, vec2<f32>(h.u, h.v));
+                      object_at(oi * OBJECT_STRIDE + 2u), oi, h.tri, vec2<f32>(h.u, h.v), h.inst);
         let r = material_function(m.tex1.w - 1, i, m, MatOut(base, rough, metal, spec, false, s.emissive, n, m.base_color.a));
         base = r.base;
         rough = r.roughness;
@@ -979,7 +993,7 @@ fn surface_proc(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
         let t = normalize(cross(a, n));
         let i = MatIn(p, n, ng, t, cross(n, t), proc_attr(h), 0.0, -d, object_at(oi * OBJECT_STRIDE).xyz, object_at(oi * OBJECT_STRIDE + 1u).xyz,
                       P.time.x, P.time.y, P.time.z, log2(max(width, 1e-7)) - 0.5 * log2(max(abs(dot(ng, d)), 1e-3)), cur_depth,
-                      object_at(oi * OBJECT_STRIDE).w, near, object_at(oi * OBJECT_STRIDE + 2u), oi, 0u, vec2<f32>(0.0));
+                      object_at(oi * OBJECT_STRIDE).w, near, object_at(oi * OBJECT_STRIDE + 2u), oi, 0u, vec2<f32>(0.0), NO_INST);
         let f = material_function(m.tex1.w - 1, i, m, MatOut(base, rough, metal, spec, false, s.emissive, n, m.base_color.a));
         base = f.base;
         rough = f.roughness;

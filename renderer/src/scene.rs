@@ -300,6 +300,18 @@ pub struct Instance {
     pub prev: u32,
     /// Its mesh's first vertex (`indexed::Indexed::meshes`): its triangles' indices count from it.
     pub verts: u32,
+    /// A particle system's instance: where the data its node was given for its particles is (`particle_rows_word`).
+    /// 0 otherwise.
+    pub pdata: u32,
+}
+
+/// Where a particle system's rows of `Scene::particle_data` are, as its instance's record has it (the kernel's
+/// `particle_row`): the rows a particle has (at most `world::MAX_PARTICLE_ROWS`) in the low `PARTICLE_ROWS_BITS`
+/// bits, the system's first row above them.
+pub const PARTICLE_ROWS_BITS: u32 = 4;
+pub fn particle_rows_word(first: u32, rows: u32) -> u32 {
+    debug_assert!(rows < 1 << PARTICLE_ROWS_BITS && first < 1 << (32 - PARTICLE_ROWS_BITS));
+    first << PARTICLE_ROWS_BITS | rows
 }
 
 /// Kernel record of an instance (`instances` binding): world matrix rows, normal matrix rows (inverse transpose),
@@ -315,15 +327,16 @@ pub struct GpuInstance {
 }
 
 impl Instance {
-    /// Kernel record with its mesh's first triangle at `first` in the GPU order. (n0.w is left free: a unit's record
-    /// takes it for its tree's root, units.rs `unit_record`. n1.w: its bits. n2.w: `prev`, as bits.)
+    /// Kernel record with its mesh's first triangle at `first` in the GPU order. (n0.w: `pdata`, as bits; a unit's
+    /// record takes it for its tree's root, units.rs `unit_record`: a particle system's instance is no unit. n1.w: its
+    /// bits. n2.w: `prev`, as bits.)
     pub fn gpu(&self, first: u32) -> GpuInstance {
         let w = self.world;
         let nm = glam::Mat3::from_mat4(w).inverse().transpose();
         let row = |r: usize| [w.x_axis[r], w.y_axis[r], w.z_axis[r], w.w_axis[r]];
         let nrow = |r: usize, w: f32| [nm.x_axis[r], nm.y_axis[r], nm.z_axis[r], w];
         let bits = f32::from_bits(self.bits | if mirrors(w) { INST_MIRRORED } else { 0 });
-        GpuInstance { m: [row(0), row(1), row(2)], n: [nrow(0, 0.0), nrow(1, bits), nrow(2, f32::from_bits(self.prev))], info: [first, self.object, self.verts, self.rows], p: [row(0), row(1), row(2)] }
+        GpuInstance { m: [row(0), row(1), row(2)], n: [nrow(0, f32::from_bits(self.pdata)), nrow(1, bits), nrow(2, f32::from_bits(self.prev))], info: [first, self.object, self.verts, self.rows], p: [row(0), row(1), row(2)] }
     }
     /// Model-space triangle `t` of its mesh in world space.
     pub fn tri(&self, t: &[Vec3A; 3]) -> [Vec3A; 3] {
@@ -1919,7 +1932,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                     retained.edits_meshes |= *own_blas || n.driven;
                     *retained.proxy(*id) = Proxy { object: Some(oi), card: None, draw: Draw::Instance(InstanceRef { instance: instances.len() as u32, mesh: MeshKind::Own, moves: n.driven || w.movable(*id) }) };
                     let mine = section_rows(meshes[mesh as usize].sections(&sections), if grouped { &gpu_mats } else { std::slice::from_ref(&mat) }, &materials);
-                    instances.push(Instance { mesh, world: m, object: oi, cast_shadow: rows_cast(&mine, n.cast_shadow), name: n.name.clone(), sub: None, hidden: unseen, masked: unseen, first_emitter: 0, rows: rows.len() as u32, bits: rows_bits(&mine), prev: 0, verts: 0 });
+                    instances.push(Instance { pdata: 0, mesh, world: m, object: oi, cast_shadow: rows_cast(&mine, n.cast_shadow), name: n.name.clone(), sub: None, hidden: unseen, masked: unseen, first_emitter: 0, rows: rows.len() as u32, bits: rows_bits(&mine), prev: 0, verts: 0 });
                     rows.extend(mine);
                     if let (Some(function), Some(source)) = (moved_by, moved_source) {
                         let count = meshes[mesh as usize].count;
@@ -1983,7 +1996,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                     for (i, &(wm, hidden)) in placed.iter().enumerate() {
                         let (lo, hi) = meshes[mesh as usize].placed_bounds(wm);
                         objects.extend_from_slice(&copy_row(entry(i, wm, Vec3::from(hi - lo)), emits && hidden)[..stride]);
-                        instances.push(Instance { mesh, world: wm, object: object + i as u32, cast_shadow: rows_cast(&mine, n.cast_shadow), name: n.name.clone(), sub: Some(i as u32), hidden, masked: false, first_emitter: 0, rows: rows.len() as u32, bits: rows_bits(&mine), prev: 0, verts: 0 });
+                        instances.push(Instance { pdata: 0, mesh, world: wm, object: object + i as u32, cast_shadow: rows_cast(&mine, n.cast_shadow), name: n.name.clone(), sub: Some(i as u32), hidden, masked: false, first_emitter: 0, rows: rows.len() as u32, bits: rows_bits(&mine), prev: 0, verts: 0 });
                         rows.extend(mine.iter().copied());
                     }
                 }
@@ -2098,7 +2111,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                             } else {
                                 rigid.instances.push((part.node, i));
                             }
-                            instances.push(Instance { mesh, world: w_n, object: oi, cast_shadow: rows_cast(&mine, n.cast_shadow), name: n.name.clone(), sub: None, hidden: !shown, masked: !shown, first_emitter: 0, rows: rows.len() as u32, bits: rows_bits(&mine), prev: 0, verts: 0 });
+                            instances.push(Instance { pdata: 0, mesh, world: w_n, object: oi, cast_shadow: rows_cast(&mine, n.cast_shadow), name: n.name.clone(), sub: None, hidden: !shown, masked: !shown, first_emitter: 0, rows: rows.len() as u32, bits: rows_bits(&mine), prev: 0, verts: 0 });
                             rows.extend(mine);
                         }
                     }
@@ -2181,7 +2194,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                         let oi = (objects.len() / stride) as u32;
                         objects.extend_from_slice(&object_row(m, if unseen { 0.0 } else { n.power }, size, n.custom, [1.0; 3])[..stride]);
                         let i = instances.len() as u32;
-                        instances.push(Instance { mesh, world, object: oi, cast_shadow: rows_cast(&mine, n.cast_shadow), name: n.name.clone(), sub: None, hidden: unseen, masked: unseen, first_emitter: 0, rows: rows.len() as u32, bits: rows_bits(&mine), prev: 0, verts: 0 });
+                        instances.push(Instance { pdata: 0, mesh, world, object: oi, cast_shadow: rows_cast(&mine, n.cast_shadow), name: n.name.clone(), sub: None, hidden: unseen, masked: unseen, first_emitter: 0, rows: rows.len() as u32, bits: rows_bits(&mine), prev: 0, verts: 0 });
                         rows.extend(mine);
                         retained.skinned.push(Skinned { mesh, uri: uri.clone(), nodes: nodes.clone(), animation: a.clone(), order: tri_order, object: *id, instance: i, source, palette_len: glb.palette_len() as u32, mirrors, function: None });
                         *retained.proxy(*id) = Proxy { object: Some(oi), card: None, draw: Draw::Instance(InstanceRef { instance: i, mesh: MeshKind::Skinned(retained.skinned.len() as u32 - 1), moves: true }) };
@@ -2243,7 +2256,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                         }
                         for mesh in [mesh, im.over].into_iter().filter(|&k| k != NO_OVER) {
                             let mine = retained.mesh_rows[&mesh].clone();
-                            instances.push(Instance { mesh, world, object: oi, cast_shadow: rows_cast(&mine, n.cast_shadow), name: n.name.clone(), sub: None, hidden: unseen, masked: unseen, first_emitter: 0, rows: rows.len() as u32, bits: rows_bits(&mine), prev: 0, verts: 0 });
+                            instances.push(Instance { pdata: 0, mesh, world, object: oi, cast_shadow: rows_cast(&mine, n.cast_shadow), name: n.name.clone(), sub: None, hidden: unseen, masked: unseen, first_emitter: 0, rows: rows.len() as u32, bits: rows_bits(&mine), prev: 0, verts: 0 });
                             rows.extend(mine);
                         }
                         continue;
@@ -2270,7 +2283,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                     objects.extend_from_slice(&object_row(m, if gone { 0.0 } else { n.power }, hi - lo, n.custom, [1.0; 3])[..stride]);
                     *retained.proxy(*id) = Proxy { object: Some(oi), card: Some(mat), draw: Draw::Instance(InstanceRef { instance: instances.len() as u32, mesh: MeshKind::Card, moves: w.movable(*id) }) };
                     let mine = [row_of(mat, &materials)];
-                    instances.push(Instance { mesh, world, object: oi, cast_shadow: false, name: n.name.clone(), sub: None, hidden: gone, masked: gone, first_emitter: 0, rows: rows.len() as u32, bits: rows_bits(&mine), prev: 0, verts: 0 });
+                    instances.push(Instance { pdata: 0, mesh, world, object: oi, cast_shadow: false, name: n.name.clone(), sub: None, hidden: gone, masked: gone, first_emitter: 0, rows: rows.len() as u32, bits: rows_bits(&mine), prev: 0, verts: 0 });
                     rows.extend(mine);
                 }
                 _ => {}
@@ -2323,15 +2336,16 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                 for k in 0..*count {
                     objects.extend_from_slice(&copy_in_space(object_row(m, n.power, Vec3::ZERO, n.custom, [1.0; 3]), m, k as usize)[..stride]);
                 }
-                let mesh = particle_mesh(*count, pivot.into(), mat, object, !translucent && *emitter_area > 0.0, n, &materials, &mut Pool { tris: &mut pool_tris, attrs: &mut pool_attrs, meshes: &mut meshes, sections: &mut sections, instances: &mut instances, rows: &mut rows });
+                // (What the node was given for its particles, if it was: the pass reads it where it places them, a
+                // hit on one through its instance's record.)
+                let (data_rows, given) = w.particle_rows(*id);
+                let data = particle_data.len() as u32;
+                particle_data.extend_from_slice(given);
+                let mesh = particle_mesh(*count, pivot.into(), mat, object, !translucent && *emitter_area > 0.0, particle_rows_word(data, data_rows), n, &materials, &mut Pool { tris: &mut pool_tris, attrs: &mut pool_attrs, meshes: &mut meshes, sections: &mut sections, instances: &mut instances, rows: &mut rows });
                 // (A translucent system is the translucency pass's: its instance is in that pass's acceleration
                 // structure, not in the scene's.)
                 instances.last_mut().expect("the system's instance").hidden = translucent;
-                // (What the node was given for its particles, if it was.)
-                let (rows, given) = w.particle_rows(*id);
-                let data = particle_data.len() as u32;
-                particle_data.extend_from_slice(given);
-                particles.push(ParticleSystem { mesh, emitter_area: *emitter_area, translucent, count: *count, object, func, params: pf, seed: *id, custom: n.custom, matrix: m.to_cols_array(), data, rows, hidden: !shown });
+                particles.push(ParticleSystem { mesh, emitter_area: *emitter_area, translucent, count: *count, object, func, params: pf, seed: *id, custom: n.custom, matrix: m.to_cols_array(), data, rows: data_rows, hidden: !shown });
             }
             Kind::GpuParticles { capacity, program, params, material, emitter_area, rate, collide } if shown && *capacity > 0 => {
                 // As `Particles`: a mesh of quads collapsed at the node and one instance, each particle its own object.
@@ -2346,7 +2360,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                 for _ in 0..*capacity {
                     objects.extend_from_slice(&object_row(m, n.power, Vec3::ZERO, n.custom, [1.0; 3])[..stride]);
                 }
-                let mesh = particle_mesh(*capacity, pivot.into(), mat, object, *emitter_area > 0.0, n, &materials, &mut Pool { tris: &mut pool_tris, attrs: &mut pool_attrs, meshes: &mut meshes, sections: &mut sections, instances: &mut instances, rows: &mut rows });
+                let mesh = particle_mesh(*capacity, pivot.into(), mat, object, *emitter_area > 0.0, 0, n, &materials, &mut Pool { tris: &mut pool_tris, attrs: &mut pool_attrs, meshes: &mut meshes, sections: &mut sections, instances: &mut instances, rows: &mut rows });
                 gpu_particles.push(GpuParticleSystem { mesh, emitter_area: *emitter_area, node: *id, capacity: *capacity, object, program: prog, params: pf, seed: *id, pivot: pivot.to_array(), rate: *rate, collide: collide.clone() });
             }
             Kind::Camera(c) if st.camera == Some(*id) => camera = Some(camera_data(m, c)),
@@ -2807,8 +2821,10 @@ pub struct Pool<'a> {
 /// A particle system's mesh and its one instance (`ParticleSystem::mesh`): `count` quads collapsed at `pivot` until
 /// the pass places them, one section of material `mat`; the instance places nothing (the pass writes the vertices
 /// in the world), has the system's first object (`object`: one a particle) and, unless the lights are sampled by
-/// the system (`sampled`), a row that keeps the material's emission out of the light list. The mesh.
-fn particle_mesh(count: u32, pivot: Vec3A, mat: u32, object: u32, sampled: bool, n: &world::Object, materials: &[GpuMaterial], pool: &mut Pool) -> u32 {
+/// the system (`sampled`), a row that keeps the material's emission out of the light list. `pdata`: where the data
+/// its node was given for its particles is (`particle_rows_word`; 0: a system without). The mesh.
+#[allow(clippy::too_many_arguments)]
+fn particle_mesh(count: u32, pivot: Vec3A, mat: u32, object: u32, sampled: bool, pdata: u32, n: &world::Object, materials: &[GpuMaterial], pool: &mut Pool) -> u32 {
     let corners = [[Vec2::new(0.0, 1.0), Vec2::new(1.0, 1.0), Vec2::new(1.0, 0.0)], [Vec2::new(0.0, 1.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, 0.0)]];
     let first = pool.tris.len() as u32;
     for k in 0..count {
@@ -2824,7 +2840,7 @@ fn particle_mesh(count: u32, pivot: Vec3A, mat: u32, object: u32, sampled: bool,
     if !sampled {
         mine[0][3] = ROW_UNSAMPLED;
     }
-    pool.instances.push(Instance { mesh, world: Mat4::IDENTITY, object, cast_shadow: rows_cast(&mine, n.cast_shadow), name: n.name.clone(), sub: None, hidden: false, masked: false, first_emitter: 0, rows: pool.rows.len() as u32, bits: rows_bits(&mine) | INST_PARTICLES, prev: 0, verts: 0 });
+    pool.instances.push(Instance { pdata, mesh, world: Mat4::IDENTITY, object, cast_shadow: rows_cast(&mine, n.cast_shadow), name: n.name.clone(), sub: None, hidden: false, masked: false, first_emitter: 0, rows: pool.rows.len() as u32, bits: rows_bits(&mine) | INST_PARTICLES, prev: 0, verts: 0 });
     pool.rows.extend(mine);
     mesh
 }

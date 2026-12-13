@@ -419,6 +419,9 @@ fn a_particle_function_is_given_the_view_its_nodes_matrix_and_each_particles_row
     live.render(1, |_, _| {});
     let q = quads(&live);
     assert_eq!(q.len(), 5, "two systems of two particles and one of one");
+    // (Where each system's rows are, for a hit on one of its particles: its instance's record, `particle_row`.)
+    let at: Vec<u32> = live.sc.instances.iter().filter(|i| i.bits & crate::scene::INST_PARTICLES != 0).map(|i| i.pdata).collect();
+    assert_eq!(at, [crate::scene::particle_rows_word(0, 1), crate::scene::particle_rows_word(2, 2), crate::scene::particle_rows_word(6, 0)], "a row a particle from the first, two from the third, none");
     assert!((q[0][0] - Vec3::new(-0.6, -0.5, 1.0)).length() < 1e-6 && (q[1][0] - Vec3::new(-0.1, -0.5, 1.0)).length() < 1e-6, "the first system's own row: {:?}", &q[..2]);
     assert!((q[4][0] - Vec3::new(0.0, -0.5, 1.0)).length() < 1e-6, "a node that was given nothing reads zeros: {:?}", q[4]);
     let (a, b) = (expected(&live, &w, [[0.1, 0.2, 0.5, 0.0], [8.0, 0.1, 0.0, 0.0]]), expected(&live, &w, [[-0.2, 0.0, 0.4, 0.0], [4.0, 0.2, 0.0, 0.0]]));

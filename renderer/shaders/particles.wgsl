@@ -63,7 +63,8 @@ struct System { a: vec4<u32>, b: vec4<u32>, c: vec4<f32>, p: array<vec4<f32>, 8>
 // This pass's last positions of the particles' vertices (the previous positions' indexing).
 @group(0) @binding(7) var<storage, read_write> last: array<vec4<f32>>;
 // The data the nodes were given for their particles (`World::set_particle_data`): each system's rows, a particle after
-// another (`System::b`).
+// another (`System::b`). The words' section of it (heap.rs `Stream::ParticleData`) as a buffer of its own: what the
+// kernel reads at a hit on a particle (`particle_row`).
 @group(0) @binding(8) var<storage, read> particle_data: array<vec4<f32>>;
 
 // vec4s an object in `objects` (scene.rs `object_stride`: 4 in a scene with instance colours, 7 where its material
