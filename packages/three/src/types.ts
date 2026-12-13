@@ -343,8 +343,13 @@ export interface CompiledNodeMaterial {
   textures: import("three").Texture[];
   /** The slots compiled. */
   used: string[];
-  /** The slots left to the standard material, each with what it needed and a hit does not have. */
-  dropped: { slot: string; needs: string[] }[];
+  /**
+   * The slots left to the standard material, each with what it needed and a hit does not have. `alternative` where
+   * it is what the slot's nodes read (not the slot itself that the path tracer has no place for): the material can
+   * give the path tracer a node of its own around the one that reads it, `rayTraced(raster, traced)` of
+   * `@threert/three/nodes`.
+   */
+  dropped: { slot: string; needs: string[]; alternative?: boolean }[];
   /** What is carried over as something close, not the same. */
   approximations: string[];
   /**

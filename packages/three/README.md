@@ -122,9 +122,35 @@ What is compiled is what says what the surface is; the lighting is the path trac
 
 A slot that cannot be compiled does not stop the others: the standard material shows in its place, the renderer warns
 once with what the slot needed, and `renderer.getNodeMaterialReport(material)` returns `{ used, dropped, approximations }`.
+Nothing is put in its place for the application: what the path tracer is to have there is the material's to say
+(`rayTraced`, below), and the warning names it where it is what the slot's nodes read (`dropped[].alternative`).
 A node material is compiled when it is first drawn and again when `material.needsUpdate` is set; materials with the
 same nodes share one function. Where `emissiveNode` is set the material's own `emissive` colour is not used, as in
 three.js. The compiler was written against three.js r187 (its `overrideNodes` and `inlineVaryings` context).
+
+### A node of the path tracer's own: `rayTraced`
+
+Where a rasterizer evaluates a material there is a pixel: the scene's depth and colour behind it, derivatives across
+the screen. A ray's hit has none of them. A material says itself what the path tracer has instead:
+
+```ts
+import { rayTraced } from "@threert/three/nodes";
+
+// Foam where the water is shallow: from the scene's depth in a rasterizer (viewportDepthTexture()), from the height
+// of the shore under the path tracer.
+water.colorNode = mix(deep, white, rayTraced(foamFromSceneDepth, foamFromHeight));
+```
+
+`rayTraced(raster, traced)` is its first node in three.js's own renderers and its second under `ThreeRTRenderer`.
+Which one is decided when the material is compiled, as Unreal's `RayTracingQualitySwitchReplace` and Unity's
+Raytracing Quality keyword are, so the node not taken is not built: it costs nothing, and no slot is left to the
+standard material for what it reads. Both nodes are needed, of the same type; it goes anywhere in any slot, a
+`positionNode` included. It is also how a material is made cheaper where every bounce of a path runs it.
+
+`@threert/three/nodes` loads three.js's node system and nothing of this renderer: an application imports it in a
+browser preview as it is. The fact the node reads is the builder's, `isRayTraced`, true where a material is compiled
+for the hits of rays; a function of the application's own can read it too:
+`Fn(([a, b], builder) => (builder.isRayTraced === true ? b : a))`.
 
 ## Architectural Boundaries
 

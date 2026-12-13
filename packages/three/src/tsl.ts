@@ -23,7 +23,9 @@
 //   - a uniform is one of the function's 32 parameter floats (`m.mp`), a texture one of its 8 slots (`msample`);
 //   - a function written in WGSL (`wgslFn`) and the functions three.js generates (MaterialX noise) are its helpers;
 //   - a slot that needs what a hit does not have (screen space, a vertex attribute the engine does not carry) is not
-//     compiled: the standard material shows there, and `dropped` says what it needed.
+//     compiled: the standard material shows there, and `dropped` says what it needed. What stands in for it under
+//     the path tracer is the material's to say: `rayTraced(raster, traced)` (`@threert/three/nodes`) is its second
+//     node here (the builder's `isRayTraced`), and the first, which is never built, in a rasterizer.
 // This module is the only one of the package that loads three.js's WebGPU build.
 import * as THREE from "three/webgpu";
 import * as TSL from "three/tsl";
@@ -145,6 +147,11 @@ function vertexInputs(builder: any): [Node, () => Node][] {
 }
 
 class HitBuilder extends Builder {
+  /**
+   * What is built is evaluated at the hits of rays, not by a rasterizer: what a node reads to say which of two
+   * things it is here (`rayTraced` of `@threert/three/nodes`, or a function of an application's own).
+   */
+  readonly isRayTraced = true;
   /** The parameters' array as the function names it: a material function's material's, a vertex function's own. */
   mp = "m.mp";
   /** A vertex function's builder: it has no textures. */
@@ -360,7 +367,7 @@ export function compileNodeMaterial(material: THREE.Material, on: NodeMaterialCo
       builder.missing(`something three.js could not build outside a rasterizer (${String((err as Error)?.message ?? err).split("\n")[0]!.slice(0, 100)})`);
     }
     if (builder.hit.missing.length > 0 || flow === null) {
-      dropped.push({ slot, needs: builder.hit.missing });
+      dropped.push({ slot, needs: builder.hit.missing, alternative: true });
       builder.hit.params.length = kept.params;
       builder.hit.slots = kept.slots;
       builder.hit.textures.length = kept.textures;
@@ -408,7 +415,7 @@ export function compileNodeMaterial(material: THREE.Material, on: NodeMaterialCo
   if (has("positionNode")) {
     const needs: string[] = [];
     vertex = compileVertex(material, source.positionNode, needs);
-    if (vertex === null) dropped.push({ slot: "positionNode", needs });
+    if (vertex === null) dropped.push({ slot: "positionNode", needs, alternative: true });
   }
   const surface = used.length > 0;
   if (vertex !== null) used.push("positionNode");

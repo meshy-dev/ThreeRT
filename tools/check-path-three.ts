@@ -18,7 +18,8 @@
 //      colour they show with no light on them (an unlit type's colorNode, an outputNode, a fragmentNode), and the
 //      object's own space (positionLocal on a turned panel, on one turned while running, modelWorldMatrix), and
 //      positionNode: panels narrowed by a vertex function, by one whose uniform changes while running, and by one
-//      that reads the clock. A second picture: what a hit is given of the instance and of the vertices (copies
+//      that reads the clock; and a panel whose nodes are `rayTraced(raster, traced)` (`@threert/three/nodes`): the
+//      path tracer's colour and shape, where the rasterizer's node reads the screen. A second picture: what a hit is given of the instance and of the vertices (copies
 //      coloured by `instanceIndex`, by an attribute of each instance, and a mesh's vertex colours read by a node).
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -399,6 +400,7 @@ await bundleScript(
 import * as THREE from "three/webgpu";
 import { texture, uv, vec2, vec3, vec4, float, uniform, wgslFn, screenUV, step, positionLocal, positionWorld, normalLocal, modelWorldMatrix, modelWorldMatrixInverse, modelNormalMatrix, mix, time } from "three/tsl";
 import { ThreeRTRenderer } from "@threert/three/tsl";
+import { rayTraced } from "@threert/three/nodes";
 
 const renderer = new ThreeRTRenderer({ antialias: true });
 renderer.setPixelRatio(1);
@@ -481,6 +483,13 @@ panel(1, 3, (m) => { m.emissiveNode = vec3(0, 1, 0); m.positionNode = positionLo
 panel(2, 3, (m) => { m.emissiveNode = vec3(0, 0, 1); m.positionNode = positionLocal.mul(vec3(mix(1, 0.5, step(0.25, time)), 1, 1)); });
 // Moved as an object while its function moves its corners: narrowed, and turned a quarter (its long side lies).
 const turned = panel(3, 3, (m) => { m.emissiveNode = vec3(1, 0, 1); m.positionNode = positionLocal.mul(vec3(0.5, 1, 1)); }).userData.mesh;
+// A node of the path tracer's own. The rasterizer's reads the screen: compiled, it would leave the slot to the
+// standard material (red here). The path tracer's is cyan, and narrows the panel, which the rasterizer's does not.
+const own = panel(4, 3, (m) => {
+  m.emissiveNode = rayTraced(vec3(screenUV, 1), vec3(0, 1, 1));
+  m.positionNode = rayTraced(positionLocal, positionLocal.mul(vec3(0.5, 1, 1)));
+});
+own.emissive.set(1, 0, 0);
 
 let frame = 0;
 renderer.setAnimationLoop(() => {
@@ -564,6 +573,8 @@ expectColour("a panel narrowed by the clock, its middle (blue)", at(2, 3), [2]);
 expectDark("a panel narrowed by the clock, its side at half a second", at(2, 3, 0.27));
 expectColour("a narrowed panel turned a quarter while running, its side (its long side lies: magenta)", at(3, 3, 0.27), [0, 2]);
 expectDark("a narrowed panel turned a quarter while running, its top", at(3, 3, 0, 0.27));
+expectColour("rayTraced: the path tracer's node, where the rasterizer's reads the screen (cyan, not the standard material's red)", at(4, 3), [1, 2]);
+expectDark("rayTraced in a positionNode: the panel narrowed by the path tracer's node, its side", at(4, 3, 0.27));
 
 // What a hit is given of the instance and of the vertices: unlit panels, seen with no light in the scene.
 const inputsJs = join(outDir, "verify-tsl-inputs.js");
@@ -636,5 +647,5 @@ expectColour("vertex colours read by a node, the right vertices' (blue)", at(0, 
 expectColour("a colour node times the vertex colours of a material with vertexColors, the right (green)", at(1, 2, 0.27), [1]);
 expectColour("vertex colours read on a geometry that has none (white)", at(2, 2), [0, 1, 2]);
 tslShot = join(outDir, "tsl.png");
-console.log(`[check:path] 4/4 node materials (TSL) as material functions OK: ${tslShot} (constant, wgslFn, texture rows, live uniform, dropped slot, the direction of v, shown colours, the object's own space, positionNode; and in tsl-inputs.png the copy's index, per-instance attributes, vertex colours)`);
+console.log(`[check:path] 4/4 node materials (TSL) as material functions OK: ${tslShot} (constant, wgslFn, texture rows, live uniform, dropped slot, the direction of v, shown colours, the object's own space, positionNode, rayTraced; and in tsl-inputs.png the copy's index, per-instance attributes, vertex colours)`);
 

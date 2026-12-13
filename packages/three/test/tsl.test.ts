@@ -11,6 +11,8 @@ import {
 } from "three/tsl";
 import { ThreeRTRenderer, type MaterialDesc, type NodeMaterialFrame, type PathEngine } from "../src/index.ts";
 import { ThreeRTRenderer as NodeRenderer, compileNodeMaterial, hasNodeSlots } from "../src/tsl.ts";
+import { RayTracedNode, rayTraced } from "../src/nodes.ts";
+import { readFileSync } from "node:fs";
 
 const frame: NodeMaterialFrame = { camera: new THREE.PerspectiveCamera(), scene: null, renderer: null, material: null, time: 0 };
 const standard = (set: (m: THREE.MeshStandardNodeMaterial) => void) => { const m = new THREE.MeshStandardNodeMaterial(); set(m); return m; };
@@ -126,6 +128,7 @@ test("a slot that needs what a hit does not have is left to the standard materia
     assert.equal(r.dropped.length, 1, label);
     assert.equal(r.dropped[0]!.slot, "colorNode", label);
     assert.match(r.dropped[0]!.needs.join("; "), needs, label);
+    assert.equal(r.dropped[0]!.alternative, true, `${label}: it is what the slot's nodes read, which the material can stand in for`);
     assert.doesNotMatch(r.code, /o\.base/, `${label}: nothing of the dropped slot is written`);
     assert.equal(r.textures.length, 0, `${label}: what the dropped slot took is given back`);
     assert.ok(r.params(frame).every((v) => v === 0), `${label}: no parameter is kept for it`);
@@ -133,6 +136,7 @@ test("a slot that needs what a hit does not have is left to the standard materia
   const moved = compileNodeMaterial(standard((m) => { m.vertexNode = vec4(positionLocal, 1); m.envNode = vec3(1, 1, 1); m.roughnessNode = float(0.5); }));
   assert.deepEqual(moved.used, ["roughnessNode"]);
   assert.deepEqual(moved.dropped.map((d) => d.slot).sort(), ["envNode", "vertexNode"]);
+  assert.ok(moved.dropped.every((d) => d.alternative === undefined), "a slot the path tracer has no place for: no node in it would be compiled");
 
   // A slot of a material type the compiler has nothing for is named too, not passed over.
   const coated = new THREE.MeshPhysicalNodeMaterial();
@@ -234,6 +238,7 @@ test("positionNode is a vertex function: the mesh's corners moved in the mesh's 
     assert.equal(r.vertex, null, label);
     assert.equal(r.dropped.length, 1, label);
     assert.match(r.dropped[0]!.needs.join("; "), needs, label);
+    assert.equal(r.dropped[0]!.alternative, true, `${label}: it is what the slot's nodes read, which the material can stand in for`);
   }
 });
 
@@ -272,7 +277,7 @@ test("a material that says the colour it shows is the unlit material with that c
   const tinted = compileNodeMaterial(standard((m) => { m.outputNode = output.mul(vec4(1, 0.5, 0.5, 1)); m.roughnessNode = float(0.2); }));
   assert.equal(tinted.shown, false);
   assert.deepEqual(tinted.used, ["roughnessNode"]);
-  assert.deepEqual(tinted.dropped, [{ slot: "outputNode", needs: ["the lit colour (output)"] }]);
+  assert.deepEqual(tinted.dropped, [{ slot: "outputNode", needs: ["the lit colour (output)"], alternative: true }]);
 
   // The lit materials are as they were.
   assert.equal(compileNodeMaterial(standard((m) => { m.colorNode = vec4(1, 0, 0, 1); })).shown, false);
@@ -291,6 +296,65 @@ test("materials with the same nodes share one function; hasNodeSlots tells a nod
   assert.equal(hasNodeSlots(make(1)), true);
   assert.equal(hasNodeSlots(new THREE.MeshStandardNodeMaterial()), false);
   assert.equal(hasNodeSlots(new THREE.MeshStandardMaterial()), false);
+});
+
+test("rayTraced(raster, traced): the path tracer builds its second node, a rasterizer its first, and neither the other", () => {
+  // In the compiler: the second node. The first reads what a hit does not have, and is not asked for it.
+  const r = compileNodeMaterial(standard((m) => {
+    m.emissiveNode = rayTraced(vec3(screenUV, 1), vec3(0, 1, 1));
+    m.roughnessNode = mix(float(0.1), float(0.9), rayTraced(fwidth(uv().x), float(0.5)));
+    m.positionNode = rayTraced(positionWorld, positionLocal.mul(vec3(0.5, 1, 1)));
+  }));
+  assert.deepEqual(r.used, ["roughnessNode", "emissiveNode", "positionNode"]);
+  assert.deepEqual(r.dropped, [], "what the rasterizer's node reads is not missed");
+  assert.match(flat(r.code), /o\.roughness = mix\( 0\.1, 0\.9, 0\.5 \);/);
+  assert.match(flat(r.code), /o\.emissive = \(vec3<f32>\( 0\.0, 1\.0, 1\.0 \)\) \* base\.emissive;/);
+  assert.match(flat(r.vertex!.code), /p = \( vert\.p \* vec3<f32>\( 0\.5, 1\.0, 1\.0 \) \);/, "in a vertex function too");
+
+  // Without it, the same slot is left to the standard material.
+  assert.equal(compileNodeMaterial(standard((m) => { m.emissiveNode = vec3(screenUV, 1); })).dropped.length, 1);
+  // What the path tracer's own node cannot have is still said.
+  const both = compileNodeMaterial(standard((m) => { m.emissiveNode = rayTraced(vec3(1, 0, 0), vec3(screenUV, 1)); }));
+  assert.deepEqual(both.used, []);
+  assert.match(both.dropped[0]!.needs.join("; "), /pixel's coordinate/);
+
+  // The type is the taken node's.
+  const typed = compileNodeMaterial(standard((m) => { m.colorNode = rayTraced(float(1) as never, vec4(0.2, 0.4, 0.6, 1)); }));
+  assert.match(flat(typed.code), /o\.base = \(vec4<f32>\( 0\.2, 0\.4, 0\.6, 1\.0 \)\)\.rgb;/);
+
+  // In three.js's own builder (what its WebGPURenderer makes for a material): the first node, and the second is
+  // not built.
+  /* eslint-disable @typescript-eslint/no-explicit-any */
+  const stock = () => {
+    const builder = new (THREE as unknown as { WGSLNodeBuilder: new (object: unknown, renderer: unknown) => any }).WGSLNodeBuilder(new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardNodeMaterial()), {
+      backend: { utils: { getTextureSampleData: () => ({ primarySamples: 1 }) }, capabilities: { getUniformBufferLimit: () => 65536 }, compatibilityMode: false },
+      debug: { diagnostics: { keywords: false } }, hasFeature: () => false, hasCompatibility: () => false, getRenderTarget: () => null, getMRT: () => null, contextNode: null, library: null,
+    });
+    builder.camera = new THREE.PerspectiveCamera();
+    builder.scene = new THREE.Scene();
+    builder.setShaderStage("fragment");
+    return builder;
+  };
+  assert.equal(stock().isRayTraced, undefined, "three.js's builder says nothing of the kind");
+  let built = 0;
+  const counted = Fn(() => { built++; return vec3(0, 1, 1); });
+  assert.equal(flat(stock().flowStagesNode(rayTraced(vec3(1, 0, 0), counted()), "vec3").result), "vec3<f32>( 1.0, 0.0, 0.0 )");
+  assert.equal(built, 0, "a rasterizer does not build the path tracer's node");
+
+  // The fact is the builder's: a function of an application's own reads it as the node does.
+  const own = Fn(([a, b]: any[], builder: any) => (builder.isRayTraced === true ? b : a));
+  assert.match(flat(compileNodeMaterial(standard((m) => { m.roughnessNode = own(float(0.1), float(0.7)); })).code), /o\.roughness = 0\.7;/);
+  assert.equal(stock().flowStagesNode(own(float(0.1), float(0.7)), "float").result, "0.1");
+
+  // It is a node like any other, and it wants both.
+  const node = rayTraced(1 as never, vec3(0, 1, 1)) as unknown as RayTracedNode;
+  assert.ok(node instanceof RayTracedNode && node.isRayTracedNode && node.raster.isNode === true, "a plain value is made a node");
+  assert.throws(() => rayTraced(vec3(1, 0, 0), undefined as never), /both nodes are needed/);
+  assert.throws(() => rayTraced(null as never, vec3(1, 0, 0)), /both nodes are needed/);
+
+  // The entry an application's materials import in a browser too: three.js's node system, nothing of the renderer.
+  const from = [...readFileSync(new URL("../src/nodes.ts", import.meta.url), "utf8").matchAll(/^import\s[^;]*?from\s+"([^"]+)";/gm)].map((m) => m[1]!);
+  assert.deepEqual([...new Set(from)].sort(), ["three/tsl", "three/webgpu"]);
 });
 
 test("the renderer compiles a node material once, sends its function and emission unit, and only parameters after", () => {
@@ -323,7 +387,8 @@ test("the renderer compiles a node material once, sends its function and emissio
     assert.equal(withShader[0]!.emissiveIntensity, 1);
     assert.equal(warned.length, 1);
     assert.match(warned[0]!, /colorNode of the node material "screen" is not compiled \(it needs the pixel's coordinate/);
-    assert.deepEqual(renderer.getNodeMaterialReport(dropped), { used: [], dropped: [{ slot: "colorNode", needs: ["the pixel's coordinate (screen space)"] }], approximations: [] });
+    assert.match(warned[0]!, /rayTraced\(raster, traced\) of "@threert\/three\/nodes"/, "the warning names the way out");
+    assert.deepEqual(renderer.getNodeMaterialReport(dropped), { used: [], dropped: [{ slot: "colorNode", needs: ["the pixel's coordinate (screen space)"], alternative: true }], approximations: [] });
     assert.deepEqual(renderer.getNodeMaterialReport(material)!.used, ["emissiveNode"]);
     assert.equal(renderer.getNodeMaterialReport(new THREE.MeshStandardMaterial()), null);
 

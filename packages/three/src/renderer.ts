@@ -1461,7 +1461,9 @@ export class ThreeRTRenderer {
         console.warn(`ThreeRTRenderer: the node material "${mat.name || mat.type}" could not be compiled (${String((err as Error)?.message ?? err)}): its standard material is drawn.`);
       }
       for (const d of compiled?.dropped ?? []) {
-        console.warn(`ThreeRTRenderer: ${d.slot} of the node material "${mat.name || mat.type}" is not compiled (it needs ${d.needs.join("; ")}): the standard material shows there.`);
+        // (What a slot's nodes read and a hit does not have is the material's to stand in for: the warning names the way.)
+        const way = d.alternative === true ? ` Where the path tracer is to have a node of its own in its place: rayTraced(raster, traced) of "@threert/three/nodes".` : "";
+        console.warn(`ThreeRTRenderer: ${d.slot} of the node material "${mat.name || mat.type}" is not compiled (it needs ${d.needs.join("; ")}): the standard material shows there.${way}`);
       }
       bound = { version: mat.version, compiled: compiled !== null && compiled.used.length > 0 ? compiled : null, report: compiled };
       this.nodeShaders.set(key, bound);
@@ -1489,7 +1491,7 @@ export class ThreeRTRenderer {
   getNodeMaterialReport(material: THREE.Material): Pick<CompiledNodeMaterial, "used" | "dropped" | "approximations"> | null {
     // (As it is on a plain mesh; else as on the first instanced mesh it was drawn on.)
     const r = (this.nodeShaders.get(material.uuid) ?? [...this.nodeShaders].find(([k]) => k.startsWith(material.uuid + "|"))?.[1])?.report;
-    return r ? { used: [...r.used], dropped: r.dropped.map((d) => ({ slot: d.slot, needs: [...d.needs] })), approximations: [...r.approximations] } : null;
+    return r ? { used: [...r.used], dropped: r.dropped.map((d) => ({ ...d, needs: [...d.needs] })), approximations: [...r.approximations] } : null;
   }
 
   /** Registers a vertex function with the engine once (its code declared `fn vf_<name>`: the skinning pass's). */
