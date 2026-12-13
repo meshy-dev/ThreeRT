@@ -1671,13 +1671,17 @@ impl LiveCore {
     /// The scene's kernel with its material functions as they are now, after the commit's materials are made: where
     /// a function came or changed (`changed`), or where the functions of translucent particles' materials are
     /// others than the kernel was made with (the translucency pass's dispatch has those alone: a particle's material
-    /// given another function needs another kernel). Another module, made as any variant is (`choose_kernel`).
+    /// given another function needs another kernel), or those of the materials that emit are (the emitter
+    /// sampling's dispatch has those alone: a material that emits from now on, or one that emits given a function).
+    /// Another module, made as any variant is (`choose_kernel`).
     fn remake_functions(&mut self, changed: bool) {
         let sc = &mut self.sc;
         let used: std::collections::BTreeSet<i32> = sc.translucent_mats.iter().filter_map(|&m| sc.tables.materials.get(m as usize)).map(|m| m.tex1[3] - 1).filter(|&f| f >= 0).collect();
-        if changed || used != sc.translucent_used {
-            sc.up.kernel = sc.up.kernel.with_material_functions(&sc.shaders, &used);
+        let emitting = scene::emitting_functions(&sc.tables.materials);
+        if changed || used != sc.translucent_used || emitting != sc.emitting_used {
+            sc.up.kernel = sc.up.kernel.with_material_functions(&sc.shaders, &used, &emitting);
             sc.translucent_used = used;
+            sc.emitting_used = emitting;
         }
     }
 

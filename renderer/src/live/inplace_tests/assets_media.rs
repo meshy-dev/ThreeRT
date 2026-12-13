@@ -1114,6 +1114,68 @@ fn a_translucent_particles_material_takes_another_function_in_place() {
     check("a function that comes with the edit", &mut live, &mut w);
 }
 
+/// The kernel's emitter sampling has the functions of the materials that emit alone (a function's code costs every
+/// path there, where it never runs too): a function that writes its emission on a material that does not emit is not
+/// in it. A material that comes to emit, an emitting one given another function, and one that emits no more: the
+/// kernel is made again with the functions of those that emit now, in place, and the picture is a build's of the
+/// edited world (the wall is lit by what the function says the panel emits, not by the material's own emission).
+#[test]
+fn the_emitter_sampling_has_the_functions_of_the_materials_that_emit() {
+    let presets = crate::default_presets_dir();
+    let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new("."), &presets, 96, 54));
+    let json = |function: &str, emits: f32| serde_json::json!({ "name": "panel", "color": [0.0, 0.0, 0.0], "opacity": 1, "metalness": 0, "roughness": 1, "emissive": [1, 1, 1], "emissiveIntensity": emits, "doubleSided": true,
+        "shader": { "id": function, "params": [], "textures": [] } });
+    let panel = |function: &str, emits: f32| -> crate::desc::Material { serde_json::from_value(json(function, emits)).unwrap() };
+    // (What the material emits, in one colour: white without the function.)
+    let function = |name: &str, rgb: &str| format!("fn mf_{name}(i: MatIn, m: Material, base: MatOut) -> MatOut {{\n    var o = base;\n    o.emissive = base.emissive * vec3<f32>({rgb});\n    return o;\n}}\n");
+    let mut w = wall_world(3.0, json("green", 0.0));
+    w.set_shader("green", function("green", "0.02, 1.0, 0.02"), String::new());
+    w.set_shader("red", function("red", "1.0, 0.02, 0.02"), String::new());
+    // A panel close before the wall, turned to it; and a small tile of a material that does not emit with the other
+    // function (the scene has both).
+    w.set_object(11, "panel".into(), None, Kind::Mesh { geometry: 1, material: 3, own_blas: false, materials: vec![] }, true, false).unwrap();
+    w.set_transform(11, Vec3::new(0.0, 0.0, 0.5), glam::Quat::from_rotation_y(std::f32::consts::PI), Vec3::splat(0.25)).unwrap();
+    w.set_material(6, panel("red", 0.0));
+    w.set_object(12, "tile".into(), None, Kind::Mesh { geometry: 1, material: 6, own_blas: false, materials: vec![] }, true, false).unwrap();
+    w.set_transform(12, Vec3::new(-0.8, -0.8, 0.2), glam::Quat::IDENTITY, Vec3::splat(0.1)).unwrap();
+    let mut live = match open(&w) {
+        Ok(c) if c.g.hwrt => c,
+        Ok(_) => return eprintln!("skipped: no hardware RT"),
+        Err(e) => return eprintln!("skipped: {e}"),
+    };
+    w.take_changes();
+    let number = |c: &LiveCore, name: &str| c.sc.shaders.iter().position(|(id, _, _)| id == name).unwrap() as i32;
+    let (green, red) = (number(&live, "green"), number(&live, "red"));
+    // (The dispatch as the kernel has it: which functions the emitter sampling can meet.)
+    let sampled = |c: &LiveCore| -> Vec<bool> {
+        let dispatch = c.sc.up.kernel.functions.split_once("fn emissive_material_function(").unwrap().1;
+        ["green", "red"].iter().map(|name| dispatch.contains(&format!("mf_{name}(i, m, base)"))).collect()
+    };
+    assert!(live.sc.emitting_used.is_empty() && sampled(&live) == [false, false], "no material emits: {:?}", live.sc.emitting_used);
+    let dark = live.sc.up.kernel.hash;
+    let mut last = picture(&mut live, 24);
+    let mut check = |what: &str, live: &mut LiveCore, w: &mut World| {
+        assert!(!live.commit(w).unwrap(), "{what}: in place ({:?})", live.fallback);
+        let mut fresh = open(w).unwrap();
+        assert_eq!(fresh.sc.up.kernel.hash, live.sc.up.kernel.hash, "{what}: the kernel is a build's");
+        forget(live);
+        let (a, b) = (picture(live, 48), picture(&mut fresh, 48));
+        assert!(apart(&a, &b) < 0.5, "{what}: the picture is {:.2} steps from a build's", apart(&a, &b));
+        assert!(apart(&last, &b) > 0.5, "{what}: the picture is {:.2} steps from the one before", apart(&last, &b));
+        last = b;
+    };
+    w.set_material(3, panel("green", 40.0));
+    assert!(!w.changes.functions && !w.changes.structural, "a material that comes to emit: the material's change alone");
+    check("a material that comes to emit", &mut live, &mut w);
+    assert!(live.sc.emitting_used.iter().eq([&green]) && sampled(&live) == [true, false] && live.sc.up.kernel.hash != dark, "its function is the emitter sampling's: {:?}", live.sc.emitting_used);
+    w.set_material(3, panel("red", 40.0));
+    check("an emitting material given another function", &mut live, &mut w);
+    assert!(live.sc.emitting_used.iter().eq([&red]) && sampled(&live) == [false, true], "the function it has now: {:?}", live.sc.emitting_used);
+    w.set_material(3, panel("red", 0.0));
+    check("a material that emits no more", &mut live, &mut w);
+    assert!(live.sc.emitting_used.is_empty() && sampled(&live) == [false, false] && live.sc.up.kernel.hash == dark, "none again, the kernel the first: {:?}", live.sc.emitting_used);
+}
+
 /// A translucent particle of an unlit material (three.js's sprites) shows its colour, lit by nothing: the same in the
 /// dark and under a sun, where one of a lit material is black in the dark and takes the light it stands in.
 #[test]

@@ -778,8 +778,9 @@ impl Kernel {
 
     /// A scene's material functions and their dispatch (pathtrace.wgsl `material_function` and its kin), as they are
     /// spliced into the kernel: `shaders` (name, code, helpers) in the order of their numbers; `translucent`: the
-    /// functions of translucent particles' materials.
-    pub(super) fn material_functions(shaders: &[(String, String, String)], translucent: &std::collections::BTreeSet<i32>) -> String {
+    /// functions of translucent particles' materials; `emitting`: those of the materials that emit
+    /// (`scene::emitting_functions`).
+    pub(super) fn material_functions(shaders: &[(String, String, String)], translucent: &std::collections::BTreeSet<i32>, emitting: &std::collections::BTreeSet<i32>) -> String {
         let mut functions = String::new();
         if !shaders.is_empty() {
             let mut seen = std::collections::HashSet::new();
@@ -819,10 +820,13 @@ impl Kernel {
             // the functions that can change it; for the others the result's field is `base`'s. Each site inlines its
             // dispatch, and a function's code costs the kernel there even where it never runs (wetLayer's puddles:
             // ~0.8 ms on Tokyo, dry).
+            // The emitters' has those of the materials that emit alone: the light list has no triangle of another
+            // material, and what an unlit material shows is written as its emission by its function (a line's
+            // colours, a sprite's) without its being a light.
             for (name, field) in [("alpha_material_function", "opacity"), ("emissive_material_function", "emissive")] {
                 functions.push_str(&format!("fn {name}(f: i32, i: MatIn, m: Material, base: MatOut) -> MatOut {{\n    switch f {{\n"));
                 for (k, (id, code, _)) in shaders.iter().enumerate() {
-                    if crate::fn_text::writes_field(code, field) {
+                    if crate::fn_text::writes_field(code, field) && (field != "emissive" || emitting.contains(&(k as i32))) {
                         functions.push_str(&format!("        case {k} {{ return mf_{id}(i, m, base); }}\n"));
                     }
                 }
@@ -870,9 +874,9 @@ impl Kernel {
 
     /// This kernel with other material functions (a function added or changed while the scene runs): another module
     /// (`hash`), the volume and geometry functions as they are.
-    pub fn with_material_functions(&self, shaders: &[(String, String, String)], translucent: &std::collections::BTreeSet<i32>) -> Kernel {
+    pub fn with_material_functions(&self, shaders: &[(String, String, String)], translucent: &std::collections::BTreeSet<i32>, emitting: &std::collections::BTreeSet<i32>) -> Kernel {
         use std::hash::{Hash, Hasher};
-        let functions = legacy_wgsl(Kernel::material_functions(shaders, translucent));
+        let functions = legacy_wgsl(Kernel::material_functions(shaders, translucent, emitting));
         let mut h = std::collections::hash_map::DefaultHasher::new();
         functions.hash(&mut h);
         self.volume_functions.hash(&mut h);
@@ -883,7 +887,7 @@ impl Kernel {
     pub fn new(scene: &Scene) -> Kernel {
         // (The translucency pass's functions: those of its particles' materials.)
         let used: std::collections::BTreeSet<i32> = scene.translucent_mats().iter().filter_map(|&m| scene.materials.get(m as usize)).map(|m| m.tex1[3] - 1).filter(|&f| f >= 0).collect();
-        let functions = Kernel::material_functions(&scene.shaders, &used);
+        let functions = Kernel::material_functions(&scene.shaders, &used, &crate::scene::emitting_functions(&scene.materials));
         let volume_functions = Kernel::volume_functions_of(&scene.volume_fns);
         let mut geometry_functions = String::new();
         if !scene.geometry_fns.is_empty() {

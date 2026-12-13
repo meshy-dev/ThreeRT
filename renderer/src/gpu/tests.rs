@@ -42,12 +42,34 @@ fn the_dispatch_marks_the_emission_of_the_functions_that_read_the_clock() {
     .iter()
     .map(|(name, body, helpers)| (name.to_string(), function(name, body), helpers.to_string()))
     .collect();
-    let text = Kernel::material_functions(&shaders, &Default::default());
+    let text = Kernel::material_functions(&shaders, &Default::default(), &Default::default());
     let dispatch = text.split_once("fn material_function(").unwrap().1.split_once("fn translucent_material_function(").unwrap().0;
     let plain = |k: usize, name: &str| dispatch.contains(&format!("case {k} {{ return mf_{name}(i, m, base); }}"));
     let marked = |k: usize, name: &str| dispatch.contains(&format!("case {k} {{ var r = mf_{name}(i, m, base); r.animated = r.animated || any(r.emissive > vec3<f32>(0.0)); return r; }}"));
     assert!(plain(0, "steady") && plain(3, "noted") && plain(4, "timer"), "{dispatch}");
     assert!(marked(1, "beats") && marked(2, "helped"), "{dispatch}");
+}
+
+/// The dispatch of the sites that read one field of a function's result has the functions that write the field; the
+/// emitter sampling's those of them that a material that emits has (`emitting`), which are the ones a triangle of
+/// the light list can meet.
+#[test]
+fn the_emitter_samplings_dispatch_has_the_functions_of_the_materials_that_emit() {
+    let function = |name: &str, body: &str| format!("fn mf_{name}(i: MatIn, m: Material, base: MatOut) -> MatOut {{\n    var o = base;\n    {body}\n    return o;\n}}\n");
+    let shaders: Vec<(String, String, String)> = [("glows", "o.emissive = vec3<f32>(2.0);"), ("shown", "o.emissive = base.emissive * 0.5;"), ("cut", "o.opacity = 0.0;"), ("rough", "o.roughness = 1.0;")]
+        .iter()
+        .map(|(name, body)| (name.to_string(), function(name, body), String::new()))
+        .collect();
+    let cases = |emitting: &[i32], dispatch: &str| -> Vec<usize> {
+        let text = Kernel::material_functions(&shaders, &Default::default(), &emitting.iter().copied().collect());
+        let body = text.split_once(&format!("fn {dispatch}(")).unwrap().1.split_once("default").unwrap().0.to_string();
+        (0..shaders.len()).filter(|k| body.contains(&format!("case {k} {{ return mf_{}(i, m, base); }}", shaders[*k].0))).collect()
+    };
+    assert_eq!(cases(&[], "emissive_material_function"), [0usize; 0], "no material emits");
+    assert_eq!(cases(&[0], "emissive_material_function"), [0], "the function of one that does; one that writes its emission on a material that does not emit is not sampled");
+    assert_eq!(cases(&[0, 1, 2, 3], "emissive_material_function"), [0, 1], "of the materials that emit, the functions that write the emission");
+    assert_eq!(cases(&[], "alpha_material_function"), [2], "the alpha tests' has the functions that write the opacity, whatever emits");
+    assert_eq!(cases(&[], "material_function"), [0, 1, 2, 3], "and the surfaces' has them all");
 }
 
 /// The kernel features are one bit each, no two the same (`override FEAT` gets them all, the source-patching ones

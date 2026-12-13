@@ -61,6 +61,9 @@ pub(super) struct LoadedScene {
     pub(super) translucent_mats: Vec<u32>,
     /// The functions of those materials the scene's kernel was made with (`LiveCore::remake_functions`).
     pub(super) translucent_used: std::collections::BTreeSet<i32>,
+    /// The functions of the materials that emit (`scene::emitting_functions`) the scene's kernel was made with: its
+    /// emitter sampling has those alone.
+    pub(super) emitting_used: std::collections::BTreeSet<i32>,
     /// The scene's volume functions (name, code, helpers), each at its number: the build's by name, one that came
     /// while the scene runs after them (`set_volume_functions`).
     pub(super) volume_fns: Vec<(String, String, String)>,
@@ -164,6 +167,7 @@ pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &P
     let volume_fns = sc.volume_fns.clone();
     let translucent_mats = sc.translucent_mats();
     let translucent_used = translucent_mats.iter().filter_map(|&m| sc.materials.get(m as usize)).map(|m| m.tex1[3] - 1).filter(|&f| f >= 0).collect();
+    let emitting_used = scene::emitting_functions(&sc.materials);
     // (The light tree is the tables' by now: its nodes from there.)
     // (The codes the upload writes with the list: `write_emitters` sends those that change after.)
     let codes_sent: Vec<u32> = prep.gpu_emitter_tris.iter().map(|t| t.code).collect();
@@ -280,5 +284,5 @@ pub(super) fn load_scene(g: &gpu::Gpu, world: &World, assets: &Path, presets: &P
         verts: Holes::new(vertices, vertices + room.tris * 3),
         free_skinned: vec![],
     };
-    Ok((LoadedScene { timings, triangles, extent, pool_tris, dynamic_verts, skins, morphs, skin_trees, pool_place, meshes, instances, sections, rows, cutout_runs, gpu_instances, procs, proc_first, moving_instances: tables.retained.moves_instances(), instance_features, name: sc.name.clone(), up, base, tables, fixed_features, shaders, translucent_mats, translucent_used, volume_fns, edit, codes_sent }, view, env))
+    Ok((LoadedScene { timings, triangles, extent, pool_tris, dynamic_verts, skins, morphs, skin_trees, pool_place, meshes, instances, sections, rows, cutout_runs, gpu_instances, procs, proc_first, moving_instances: tables.retained.moves_instances(), instance_features, name: sc.name.clone(), up, base, tables, fixed_features, shaders, translucent_mats, translucent_used, emitting_used, volume_fns, edit, codes_sent }, view, env))
 }

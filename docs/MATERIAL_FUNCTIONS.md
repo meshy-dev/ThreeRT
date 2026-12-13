@@ -67,7 +67,8 @@ sign.set({ intensity: 14 });   // parameters are read when a material is made; s
 ```
 
 `glow` × `intensity` is what an emissive library material lights its surroundings with: the renderer samples emitters
-by their base emissive, while the function does the actual emission. A material the library doesn't cover is a
+by their base emissive, while the function does the actual emission. (A material whose own emissive is zero is no
+light, whatever its function writes: what it emits is seen, and reaches other surfaces by their BSDF rays alone.) A material the library doesn't cover is a
 `MaterialFunction` of its own; the library's functions are worked examples.
 
 ## Contract
@@ -814,7 +815,7 @@ the one place that reads it):
 |---|---|
 | calls `object_matrix`, `object_matrix_inverse`, `object_normal_matrix`, an `object_local_...` helper or `object_copy_index`, in its code or its helpers | keeps each object's matrix (the kernel's `F_OBJECT`) |
 | a volume function calls `vgrid` | has the grid's bindings (`F_GRID`) |
-| writes `o.opacity` / `o.emissive` (or uses `o` whole: an assignment, a pointer passed on) | has it in the alpha test's / the emitters' dispatch |
+| writes `o.opacity` / `o.emissive` (or uses `o` whole: an assignment, a pointer passed on) | has it in the alpha test's / the emitters' dispatch (the emitters': where a material that emits has the function) |
 | a vertex function reads a member `time` | runs it again each frame |
 | is declared `fn vf_<name>` | takes it as a vertex function (`fn mf_<name>`: a material function) |
 

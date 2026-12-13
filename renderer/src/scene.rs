@@ -2794,6 +2794,12 @@ pub fn emissive(g: &GpuMaterial) -> bool {
     g.emissive[..3].iter().any(|e| *e > 0.0)
 }
 
+/// The material functions of the materials that emit: those a triangle of the light list can have (`row_emits`),
+/// so those the kernel's emitter sampling can meet (`Kernel::material_functions`).
+pub fn emitting_functions(materials: &[GpuMaterial]) -> std::collections::BTreeSet<i32> {
+    materials.iter().filter(|m| emissive(m)).map(|m| m.tex1[3] - 1).filter(|&f| f >= 0).collect()
+}
+
 /// The class of a material, which an instance's row of it says (`row_of`): 0 opaque, 1 cutout (alpha-tested),
 /// 2 glass (shadow rays pass). A material function or emission is no class: the kernel places a
 /// function's inputs by the instance (`mat_in_at`), and the light list has an instance's emitters.
