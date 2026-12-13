@@ -26,11 +26,20 @@
 //     compiled: the standard material shows there, and `dropped` says what it needed. What stands in for it under
 //     the path tracer is the material's to say: `rayTraced(raster, traced)` (`@threert/three/nodes`) is its second
 //     node here (the builder's `isRayTraced`), and the first, which is never built, in a rasterizer.
+// A sprite node material draws quads that face the view, and its vertex stage says where each is (positionNode,
+// scaleNode, rotationNode): that part is compiled into a particle function of the engine (particles.wgsl
+// `pf_<name>`), which places the quads on the GPU every frame.
+//   - a value of each instance (`instanceIndex`, an instanced buffer attribute) is the particle's index and its rows
+//     of the system's data; a value of each object (`userData`, a uniform with `onObjectUpdate`) one of the
+//     function's parameters, which each object's system has its own of;
+//   - what the surface reads of either is carried to the hit by the particle function, in the particle's four
+//     custom floats (a rasterizer's varyings).
 // This module is the only one of the package that loads three.js's WebGPU build.
 import * as THREE from "three/webgpu";
 import * as TSL from "three/tsl";
 import { ThreeRTRenderer as PathRenderer } from "./renderer.ts";
-import type { CompiledNodeMaterial, NodeMaterialContext, NodeMaterialFrame, ThreeRTRendererParameters } from "./types.ts";
+import { spriteQuad } from "./sprites.ts";
+import type { CompiledNodeMaterial, CompiledParticleFunction, NodeMaterialContext, NodeMaterialFrame, ThreeRTRendererParameters } from "./types.ts";
 
 // three.js types neither the builder's internals nor every node: they are used as it uses them itself.
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -38,6 +47,7 @@ type Node = any;
 const T = TSL as unknown as Record<string, any>;
 const Builder = (THREE as unknown as { WGSLNodeBuilder: new (object: unknown, renderer: unknown) => any }).WGSLNodeBuilder;
 const BaseBuilder = Object.getPrototypeOf(Builder.prototype) as { getUniformFromNode(node: Node, type: string, shaderStage: string, name: string | null): any };
+const OverrideContext = (THREE as unknown as { OverrideContextNode: new (overrides: Map<Node, (builder: any) => Node>, flowNode: Node, shaderStage: string) => Node }).OverrideContextNode;
 
 /** The surface slots of a node material, the type each is built as, and what it writes of `MatOut`. */
 const SLOTS: [slot: string, type: string, write: (value: string) => string][] = [
@@ -146,15 +156,57 @@ function vertexInputs(builder: any): [Node, () => Node][] {
   return list.filter(([name]) => T[name] !== undefined && T[name] !== null).map(([name, f]) => [T[name], f]);
 }
 
+/** A particle function's input and parameters as the compiled code names them (three.js names a loop's counter `i`). */
+const PART = "threert_i";
+const PART_PARAMS = "threert_p";
+
 /**
- * The WGSL that reads a value of `type` from the floats it is kept in (`f`). An integer of 32 bits is two floats, its
- * halves of 16 bits: one float keeps 24 of its 32.
+ * three.js's inputs -> what a particle function knows: which of the object's quads it places, the object's matrix,
+ * the camera, and the clock. It places a quad whole, so what differs from one corner to the next is not its.
  */
+function particleInputs(builder: any): [Node, () => Node][] {
+  const e = (code: string, type: string) => () => T.expression(code, type);
+  const corner = (name: string, type: string, zero: string): [string, () => Node] => [name, () => { builder.missing(`${name} (a value of each corner: a particle function places the quad whole)`); return T.expression(zero, type); }];
+  const list: [string, () => Node][] = [
+    ["time", e(`${PART}.time`, "float")],
+    ["instanceIndex", e(`${PART}.index`, "uint")],
+    ...["vertexIndex", "drawIndex"].map((name): [string, () => Node] => [name, () => { builder.missing(`${name} (a rasterizer's count)`); return T.expression("0u", "uint"); }]),
+    ["modelWorldMatrix", e(`${PART}.matrix`, "mat4")],
+    ["modelPosition", e(`${PART}.pivot`, "vec3")],
+    ["modelScale", e(`vec3<f32>(length(${PART}.matrix[0].xyz), length(${PART}.matrix[1].xyz), length(${PART}.matrix[2].xyz))`, "vec3")],
+    ["cameraPosition", e(`${PART}.cam`, "vec3")],
+    // (The camera's matrix is one of three.js's uniforms: a parameter.)
+    ["modelViewMatrix", () => T.cameraViewMatrix.mul(T.expression(`${PART}.matrix`, "mat4"))],
+    ...["positionLocal", "positionGeometry", "positionWorld", "positionView", "positionViewDirection", "positionWorldDirection", "normalLocal", "normalGeometry", "normalWorld", "normalWorldGeometry", "normalView", "normalViewGeometry", "tangentWorld", "bitangentWorld", "tangentView", "bitangentView"].map((name) => corner(name, "vec3", "vec3<f32>(0.0)")),
+    ...["modelWorldMatrixInverse"].map((name): [string, () => Node] => [name, () => { builder.missing(`${name} (a particle function is given the object's matrix, not its inverse)`); return T.expression("mat4x4<f32>()", "mat4"); }]),
+    ...["modelDirection", "modelViewPosition"].map((name): [string, () => Node] => [name, () => { builder.missing(`${name} (a value a particle function is not given)`); return T.expression("vec3<f32>(0.0)", "vec3"); }]),
+  ];
+  return list.filter(([name]) => T[name] !== undefined && T[name] !== null).map(([name, f]) => [T[name], f]);
+}
+
+/** A value the surface reads of an instance or of the object, among the particle's four custom floats. */
+interface Carried { source: Node; type: string; at: number; size: number }
+/** An attribute that is a value of each instance, among a particle's rows of data. */
+interface Row { source: Node | string; row: number; at: number; size: number }
+
+/** Floats a value of a type takes where it is carried or kept in a row; an integer of 32 bits is two halves, kept whole. */
+const FLOATS: Record<string, number> = { float: 1, bool: 1, int: 2, uint: 2, vec2: 2, vec3: 3, color: 3, vec4: 4, ivec2: 2, ivec3: 3, ivec4: 4, uvec2: 2, uvec3: 3, uvec4: 4 };
+/** The WGSL that reads a value of `type` from floats (`f`: a float or a vector of the type's `FLOATS`). */
 function fromFloats(type: string, f: string): string {
   if (type === "uint") return `(u32((${f}).x) | (u32((${f}).y) << 16u))`;
   if (type === "int") return `bitcast<i32>(u32((${f}).x) | (u32((${f}).y) << 16u))`;
   if (type === "bool") return `((${f}) != 0.0)`;
-  return f;
+  const n = /^([iu])vec([234])$/.exec(type);
+  return n ? `vec${n[2]}<${n[1]}32>(${f})` : f;
+}
+/** The floats of a value `v` of `type`, each as WGSL. */
+function toFloats(type: string, v: string): string[] {
+  if (type === "uint") return [`f32((${v}) & 0xffffu)`, `f32((${v}) >> 16u)`];
+  if (type === "int") return [`f32(bitcast<u32>(${v}) & 0xffffu)`, `f32(bitcast<u32>(${v}) >> 16u)`];
+  if (type === "bool") return [`select(0.0, 1.0, ${v})`];
+  if (type === "float") return [v];
+  const n = FLOATS[type]!;
+  return [..."xyzw".slice(0, n)].map((c) => (/^[iu]vec/.test(type) ? `f32((${v}).${c})` : `(${v}).${c}`));
 }
 
 /** Two objects no scene has, placed differently: what a node makes of each tells whether its value is an object's. */
@@ -198,17 +250,50 @@ function ofEachObject(n: Node, builder: any): boolean {
   return v;
 }
 
+/** Whether a node is that of a buffer attribute (`bufferAttribute`, `instancedBufferAttribute` and their kin). */
+const isAttributeBuffer = (n: Node): boolean => typeof n.getInputType === "function" && n.isBufferNode === true && n.getInputType() === "bufferAttribute";
+
+/**
+ * three.js's overrides by node, and the nodes of buffer attributes as they are met: such a node is made where it is
+ * used, often inside a function that is called while the slot is built, so no list made before can name it.
+ */
+class Overrides extends Map<Node, (builder: any) => Node> {
+  private readonly made = new Map<Node, (builder: any) => Node>();
+  private readonly attribute: (node: Node) => Node;
+  constructor(list: [Node, () => Node][], attribute: (node: Node) => Node) {
+    super();
+    this.attribute = attribute;
+    // (As three.js's `overrideNodes` does for a stage: what flows to the other stage is the node itself.)
+    for (const [node, f] of list) this.set(node, (builder: any) => (builder.shaderStage === "fragment" ? f() : node));
+  }
+  override get(node: Node): ((builder: any) => Node) | undefined {
+    const known = super.get(node);
+    if (known !== undefined || !isAttributeBuffer(node)) return known;
+    let f = this.made.get(node);
+    if (!f) {
+      f = () => this.attribute(node);
+      this.made.set(node, f);
+    }
+    return f;
+  }
+}
+
 class HitBuilder extends Builder {
   /**
    * What is built is evaluated at the hits of rays, not by a rasterizer: what a node reads to say which of two
    * things it is here (`rayTraced` of `@threert/three/nodes`, or a function of an application's own).
    */
   readonly isRayTraced = true;
-  /** The parameters' array as the function names it: a material function's material's, a vertex function's own. */
+  /** The parameters' array as the function names it: a material function's material's, a vertex or particle function's own. */
   mp = "m.mp";
-  /** A vertex function's builder: it has no textures. */
-  vertex = false;
-  hit: { params: Param[]; slots: number[]; textures: THREE.Texture[]; missing: string[]; approximations: string[]; samples: boolean; colors: boolean; updates: Set<Node> } = { params: [], slots: [], textures: [], missing: [], approximations: [], samples: false, colors: false, updates: new Set() };
+  /** What is built: a material function (at a hit), a vertex function, or a particle function. The last two have no textures. */
+  kind: "hit" | "vertex" | "particle" = "hit";
+  /**
+   * A material function of quads that a particle function places: what it reads of an instance or of the object is
+   * carried to the hit by that function, in the particle's four custom floats.
+   */
+  carries = false;
+  hit: { params: Param[]; slots: number[]; textures: THREE.Texture[]; missing: string[]; approximations: string[]; samples: boolean; colors: boolean; carried: Carried[]; rows: Row[]; rowsUsed: number[]; updates: Set<Node> } = { params: [], slots: [], textures: [], missing: [], approximations: [], samples: false, colors: false, carried: [], rows: [], rowsUsed: [], updates: new Set() };
 
   /** The nodes three.js updates as a frame, a render or an object begins, as the slots built have them. */
   addNode(node: Node): void {
@@ -218,13 +303,70 @@ class HitBuilder extends Builder {
   /** What the builder has taken for the slots built so far: given back when a slot is dropped. */
   keep(): () => void {
     const h = this.hit;
-    const kept = { params: h.params.length, slots: [...h.slots], textures: h.textures.length, updates: new Set(h.updates) };
+    const kept = { params: h.params.length, slots: [...h.slots], textures: h.textures.length, carried: h.carried.length, rows: h.rows.length, rowsUsed: [...h.rowsUsed], updates: new Set(h.updates) };
     return () => {
       h.params.length = kept.params;
       h.slots = kept.slots;
       h.textures.length = kept.textures;
+      h.carried.length = kept.carried;
+      h.rows.length = kept.rows;
+      h.rowsUsed = kept.rowsUsed;
       h.updates = kept.updates;
     };
+  }
+
+  /**
+   * A value the surface reads of an instance or of the object (`source`: the node that is it), read at the hit from
+   * the particle's custom floats; the particle function builds the same node and writes it there.
+   */
+  carry(source: Node, type: string): string {
+    let c = this.hit.carried.find((k) => k.source === source);
+    if (!c) {
+      const size = FLOATS[type];
+      const at = this.hit.carried.reduce((n, k) => n + k.size, 0);
+      if (size === undefined) { this.missing(`a value of type ${type} of each instance or object`); return this.generateConst(type); }
+      if (at + size > 4) { this.missing("more than four floats of each instance's and the object's values at a hit"); return this.generateConst(type); }
+      c = { source, type, at, size };
+      this.hit.carried.push(c);
+    }
+    return fromFloats(c.type, `hit.custom${c.size === 4 ? "" : "." + "xyzw".slice(c.at, c.at + c.size)}`);
+  }
+  /** An attribute that is a value of each instance (`source`: its node, or its name in the geometry), read from the particle's rows of data. */
+  row(source: Node | string, type: string): string {
+    // (Two nodes of one buffer attribute are one place in the rows.)
+    const same = (a: Node | string, b: Node | string) => a === b || (typeof a !== "string" && typeof b !== "string" && a.value === b.value && a.bufferStride === b.bufferStride && a.bufferOffset === b.bufferOffset);
+    let r = this.hit.rows.find((k) => same(k.source, source));
+    if (!r) {
+      const size = { float: 1, int: 1, uint: 1, vec2: 2, vec3: 3, vec4: 4, ivec2: 2, ivec3: 3, ivec4: 4, uvec2: 2, uvec3: 3, uvec4: 4 }[type];
+      if (size === undefined) { this.missing(`an attribute of type ${type} of each instance`); return this.generateConst(type); }
+      let row = this.hit.rowsUsed.findIndex((used) => used + size <= 4);
+      if (row < 0) row = this.hit.rowsUsed.push(0) - 1;
+      if (row >= 8) { this.hit.rowsUsed.length = 8; this.missing("more than 8 vec4 of attributes of each instance"); return this.generateConst(type); }
+      r = { source, row, at: this.hit.rowsUsed[row]!, size };
+      this.hit.rowsUsed[row]! += size;
+      this.hit.rows.push(r);
+    }
+    const read = `pdata(${PART}, ${r.row}u)${r.size === 4 ? "" : "." + "xyzw".slice(r.at, r.at + r.size)}`;
+    // (The rows are floats: an attribute of integers is read back as them.)
+    const cast = type === "int" ? "i32" : type === "uint" ? "u32" : /^[iu]vec/.test(type) ? `vec${type[4]}<${type[0]}32>` : "";
+    return cast === "" ? read : `${cast}(${read})`;
+  }
+  /**
+   * Builds `node` as a value of `type` in the function: `inputs` in place of three.js's own inputs, `getAttribute`
+   * for the geometry's attributes by name, the nodes of buffer attributes as `attributeBuffer` has them.
+   */
+  flowAs(node: Node, type: string, inputs: [Node, () => Node][], getAttribute: (name: string) => Node): { code: string; result: string; vars?: string } {
+    return this.flowStagesNode(new OverrideContext(new Overrides(inputs, (n) => this.attributeBuffer(n)), T.context(node, { getAttribute }), "fragment"), type);
+  }
+  /** What stands for the node of a buffer attribute (`Overrides`). */
+  attributeBuffer(node: Node): Node {
+    const type: string = node.getNodeType(this);
+    const zero = () => T.expression(this.generateConst(type), type);
+    if (node.instanced !== true) { this.missing("a vertex attribute given as a buffer (bufferAttribute)"); return zero(); }
+    if (this.kind === "particle") return T.expression(this.row(node, type), type);
+    if (this.kind === "hit" && this.carries) return T.expression(this.carry(node, type), type);
+    this.missing("an attribute of each instance given as a buffer (instancedBufferAttribute): quads that face the view have them, a mesh's copies their geometry's attributes by name");
+    return zero();
   }
 
   /** What the slot being compiled needs and a hit does not have: the slot is dropped. */
@@ -241,11 +383,12 @@ class HitBuilder extends Builder {
   param(uniform: any): string {
     let p = this.hit.params.find((q) => q.uniform === uniform);
     if (!p) {
-      // A value of each object (three.js updates it as it draws each): a material's parameters are the material's,
-      // one set for every object it is on.
+      // A value of each object (three.js updates it as it draws each): a particle function's parameters are its
+      // object's; a material's are not, and what its function reads of the object is carried or not there.
       let owner: Node = null;
       for (const n of this.hit.updates) if (n === uniform.node || n.node === uniform.node) { owner = n; break; }
-      if (owner !== null && ofEachObject(owner, this)) {
+      if (owner !== null && this.kind !== "particle" && ofEachObject(owner, this)) {
+        if (this.kind === "hit" && this.carries) return this.carry(owner, uniform.type);
         this.missing("a value of each object (userData, a uniform updated for each object): a material's parameters are the material's");
         return this.generateConst(uniform.type);
       }
@@ -269,7 +412,7 @@ class HitBuilder extends Builder {
 
   // -- textures: the function's slots, the mip from the ray's footprint
   sample(texture: any, uv: string, lod = ""): string {
-    if (this.vertex) { this.missing("a texture (a vertex function has none)"); return "vec4<f32>(0.0)"; }
+    if (this.kind !== "hit") { this.missing(`a texture (a ${this.kind} function has none)`); return "vec4<f32>(0.0)"; }
     if (texture.isCubeTexture || texture.is3DTexture || texture.isDepthTexture || texture.isArrayTexture) { this.missing("a cube, 3D, array or depth texture"); return "vec4<f32>(0.0)"; }
     let k = this.hit.textures.indexOf(texture);
     if (k < 0) k = this.hit.textures.push(texture) - 1;
@@ -295,14 +438,14 @@ class HitBuilder extends Builder {
   getFragCoord(): string { this.missing("the pixel's coordinate (screen space)"); return "vec4<f32>(0.0)"; }
   getFrontFacing(): string { this.approx("front facing is always true (a hit's normal already faces the ray)"); return "true"; }
   getInstanceIndex(): string {
-    // Which copy of an instanced mesh a hit is on is the engine's to say (`object_copy_index`); a vertex function
-    // moves a mesh that is not instanced.
-    if (this.vertex) { this.missing("the instance's index"); return "0u"; }
-    return "object_copy_index(hit)";
+    // Which copy of an instanced mesh a hit is on is the engine's to say (`object_copy_index`), and which of its
+    // node's particles; a vertex function moves a mesh that is not instanced.
+    if (this.kind === "vertex") { this.missing("the instance's index"); return "0u"; }
+    return this.kind === "particle" ? `${PART}.index` : "object_copy_index(hit)";
   }
   getVertexIndex(): string { this.missing("the vertex's index"); return "0u"; }
   getDrawIndex(): string { this.missing("the draw's index"); return "0u"; }
-  hasGeometryAttribute(name: string): boolean { return name in (this.vertex ? VERTEX_ATTRIBUTES : ATTRIBUTES); }
+  hasGeometryAttribute(name: string): boolean { return this.kind === "particle" ? false : name in (this.kind === "vertex" ? VERTEX_ATTRIBUTES : ATTRIBUTES); }
 }
 
 /** What the builder asks of a renderer while it builds a slot (nothing is drawn). */
@@ -332,16 +475,20 @@ function block(inner: string): string {
   return `    {\n${lines.map((l) => `    ${l}`).join("\n")}\n    }`;
 }
 
-/** The 32 parameter floats of a function as its uniforms are now (`builder`: the one its slots were built with). */
+/**
+ * The 32 parameter floats of a function as its uniforms are now (`hit`: its builder's parameters and textures), for
+ * the object in `frame.object` where the function is an object's (a particle function).
+ */
 function paramsOf(builder: HitBuilder): (frame: NodeMaterialFrame) => number[] {
   const hit = builder.hit;
-  const updates = [...hit.updates].map((n) => ({ n, own: ofEachObject(n, builder) }));
+  // (A particle function's parameters are its object's: every node is updated, for the frame's object.)
+  const updates = [...hit.updates].map((n) => ({ n, own: builder.kind !== "particle" && ofEachObject(n, builder) }));
   return (frame) => {
     const out = new Array<number>(32).fill(0);
     for (const t of hit.textures) if (t.matrixAutoUpdate === true) t.updateMatrix();
-    // What three.js updates itself (the camera's position, a reference to the material) is updated the way its
-    // renderer would: the node told what it follows, then updated. (A value of each object has no object to follow
-    // in a material's parameters: such a value is not among them, `HitBuilder.param`.)
+    // What three.js updates itself (the camera's position, a reference to the material or the object) is updated
+    // the way its renderer would: the node told what it follows, then updated. (A value of each object has no
+    // object to follow in a material's parameters: such a value is not among them, `HitBuilder.param`.)
     for (const { n, own } of updates) {
       if (own || typeof n.update !== "function") continue;
       n.updateReference(frame);
@@ -373,7 +520,7 @@ function compileVertex(material: THREE.Material, node: Node, needs: string[]): C
   builder.scene = new THREE.Scene();
   builder.setShaderStage("fragment");
   builder.mp = "mp";
-  builder.vertex = true;
+  builder.kind = "vertex";
   const getAttribute = (name: string): Node => {
     const a = VERTEX_ATTRIBUTES[name];
     if (a) return T.expression(a[0], a[1]);
@@ -382,7 +529,7 @@ function compileVertex(material: THREE.Material, node: Node, needs: string[]): C
   };
   let flow: { code: string; result: string; vars?: string } | null = null;
   try {
-    flow = builder.flowStagesNode(T.overrideNodes(vertexInputs(builder), T.context(node, { getAttribute }), "fragment"), "vec3");
+    flow = builder.flowAs(node, "vec3", vertexInputs(builder), getAttribute);
   } catch (err) {
     builder.missing(`something three.js could not build outside a rasterizer (${String((err as Error)?.message ?? err).split("\n")[0]!.slice(0, 100)})`);
   }
@@ -399,6 +546,135 @@ function compileVertex(material: THREE.Material, node: Node, needs: string[]): C
   helpers = rename(helpers);
   body = rename(body);
   return { name, code: body, helpers, params: paramsOf(builder) };
+}
+
+/** The slots of a sprite node material that say where its quads are: a particle function's. */
+const PLACEMENT = ["positionNode", "scaleNode", "rotationNode"];
+
+/**
+ * A sprite node material's vertex stage as a particle function (particles.wgsl `pf_<name>`): where three.js puts the
+ * quad of each instance, by the material's positionNode (in the object's space), scaleNode (times the object's
+ * scale) and rotationNode (the material's `rotation` without one), in the plane of the view. `carried`: what the
+ * material's surface reads of an instance or of the object, which the function writes into the particle's custom
+ * floats. A slot that needs what the function is not given is dropped: the quad is placed without it.
+ */
+function compileParticle(material: THREE.Material, on: NonNullable<NodeMaterialContext["particles"]>, instanced: Record<string, number> | undefined, carried: Carried[], used: string[], dropped: CompiledNodeMaterial["dropped"]): CompiledParticleFunction {
+  const source = material as unknown as Record<string, Node>;
+  const builder = new HitBuilder(new THREE.Mesh(new THREE.BoxGeometry(), material), builderRenderer());
+  builder.camera = new THREE.PerspectiveCamera();
+  builder.scene = new THREE.Scene();
+  builder.setShaderStage("fragment");
+  builder.mp = PART_PARAMS;
+  builder.kind = "particle";
+  const getAttribute = (name: string): Node => {
+    const size = instanced?.[name];
+    if (size !== undefined && size >= 1 && size <= 4) {
+      const type = ["float", "vec2", "vec3", "vec4"][size - 1]!;
+      return T.expression(builder.row(name, type), type);
+    }
+    builder.missing(`the vertex attribute "${name}" (a value of each corner: a particle function places the quad whole)`);
+    return T.expression("vec4<f32>(0.0)", "vec4");
+  };
+  // Each value in a block of its own (three.js's names are a block's), written to a variable of the function.
+  const blocks: string[] = [];
+  const value = (node: Node, type: string, write: (v: string) => string, needs: string[] = []): boolean => {
+    const back = builder.keep();
+    builder.hit.missing = [];
+    let flow: { code: string; result: string; vars?: string } | null = null;
+    try {
+      flow = builder.flowAs(node, type, particleInputs(builder), getAttribute);
+    } catch (err) {
+      builder.missing(`something three.js could not build outside a rasterizer (${String((err as Error)?.message ?? err).split("\n")[0]!.slice(0, 100)})`);
+    }
+    if (builder.hit.missing.length > 0 || flow === null) {
+      needs.push(...builder.hit.missing);
+      back();
+      return false;
+    }
+    blocks.push(`${block(`${(flow.vars ?? "").replace(/^\t*/gm, "    ")}\n${flow.code.replace(/^\t+/gm, "    ")}\n    ${write(flow.result)}`)}\n`);
+    return true;
+  };
+  const slot = (name: string, node: Node, type: string, write: (v: string) => string) => {
+    const needs: string[] = [];
+    if (value(node, type, write, needs)) used.push(name);
+    else dropped.push({ slot: name, needs, alternative: true });
+  };
+  const has = (name: string) => source[name] !== null && source[name] !== undefined;
+  if (has("positionNode")) slot("positionNode", T.vec3(source.positionNode), "vec3", (v) => `q_position = ${v};`);
+  if (has("scaleNode")) slot("scaleNode", T.vec2(source.scaleNode), "vec2", (v) => `q_scale = ${v};`);
+  // (Without a rotationNode, or where it could not be built: the material's `rotation`, as three.js has it.)
+  const turned = has("rotationNode") && (slot("rotationNode", T.float(source.rotationNode), "float", (v) => `q_turn = ${v};`), used.includes("rotationNode"));
+  if (!turned) value(T.float(T.materialRotation), "float", (v) => `q_turn = ${v};`);
+  // The point the quad is held at (a sprite's `center`), and the quad's extent where it is a geometry's.
+  if (on.center) value(T.reference("center", "vec2"), "vec2", (v) => `q_center = ${v};`);
+  if (on.rect) {
+    const rect = T.uniform(new THREE.Vector4(-0.5, -0.5, 0.5, 0.5)).onObjectUpdate(({ object }: { object: THREE.Mesh | null }, self: { value: THREE.Vector4 }) => {
+      const g = object?.geometry;
+      if (!g) return;
+      if (g.boundingBox === null) g.computeBoundingBox();
+      const b = g.boundingBox!;
+      if (b.isEmpty()) self.value.set(-0.5, -0.5, 0.5, 0.5);
+      else self.value.set(b.min.x, b.min.y, b.max.x, b.max.y);
+    });
+    value(rect, "vec4", (v) => `q_rect = ${v};`);
+  }
+  // What the surface reads of the instance or the object: the same nodes, built here, into the custom floats.
+  for (const c of carried) {
+    const needs: string[] = [];
+    const ok = value(c.source, c.type, (v) => `let q_value = ${v};\n${toFloats(c.type, "q_value").map((f, k) => `    q_custom.${"xyzw"[c.at + k]} = ${f};`).join("\n")}`, needs);
+    // (The surface built it; a particle function is given less of some things, and says so: the surface reads zero.)
+    if (!ok) dropped.push({ slot: "what the surface reads of each instance or object", needs, alternative: true });
+  }
+  const attenuated = (material as unknown as { sizeAttenuation?: boolean }).sizeAttenuation !== false;
+  let helpers: string = builder.getCodes("fragment");
+  let body = `    let ${PART} = i;\n    let ${PART_PARAMS} = p;\n    var q_position = vec3<f32>(0.0);\n    var q_scale = vec2<f32>(1.0);\n    var q_turn = 0.0;\n    var q_center = vec2<f32>(0.5);\n    var q_rect = vec4<f32>(-0.5, -0.5, 0.5, 0.5);\n    var q_custom = vec4<f32>(0.0);\n${blocks.join("")}`
+    + `    let q_at = (i.matrix * vec4<f32>(q_position, 1.0)).xyz;\n`
+    + spriteQuad({ at: "q_at", turn: "q_turn", size: "vec2<f32>(length(i.matrix[0].xyz), length(i.matrix[1].xyz)) * q_scale", onScreen: attenuated ? "false" : "true", offset: "0.5 * (q_rect.xy + q_rect.zw) - (q_center - vec2<f32>(0.5))", extent: "q_rect.zw - q_rect.xy" })
+    + `    o.custom = q_custom;\n`;
+  const name = `tslp_${fnv1a(body + helpers)}`;
+  const own = [...helpers.matchAll(/\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)].map((x) => x[1]!);
+  const rename = (text: string) => own.reduce((t, n) => t.replace(new RegExp(`\\b${n}\\b(?=\\s*\\()`, "g"), `${name}_${n}`), text);
+  helpers = rename(helpers);
+  body = rename(body);
+
+  const rows = builder.hit.rows;
+  const count = builder.hit.rowsUsed.length;
+  /** The buffer attribute a row is read from on an object: the node's own, or the geometry's by name. */
+  const attributeOf = (r: Row, object: THREE.Object3D): { get(k: number, c: number): number; count: number; version: number } | null => {
+    if (typeof r.source === "string") {
+      const a = (object as THREE.Mesh).geometry?.getAttribute(r.source) as THREE.BufferAttribute | undefined;
+      return a ? { get: (k, c) => a.getComponent(k, c), count: a.count, version: a.version } : null;
+    }
+    const n = r.source;
+    const a = (n.attribute ?? (n.value?.isBufferAttribute === true ? n.value : null)) as THREE.BufferAttribute | THREE.InterleavedBufferAttribute | null;
+    if (a !== null) return { get: (k, c) => a.getComponent(k, c), count: a.count, version: (a as THREE.InterleavedBufferAttribute).isInterleavedBufferAttribute === true ? (a as THREE.InterleavedBufferAttribute).data.version : (a as THREE.BufferAttribute).version };
+    // (An array given as it is: `stride` numbers an instance, the value `offset` into them.)
+    const array = n.value as ArrayLike<number> | null;
+    if (array === null || typeof array.length !== "number") return null;
+    const stride = n.bufferStride || r.size;
+    return { get: (k, c) => array[k * stride + n.bufferOffset + c] ?? 0, count: Math.floor(array.length / stride), version: 0 };
+  };
+  return {
+    name,
+    code: body,
+    helpers,
+    params: paramsOf(builder),
+    rows: count,
+    data(object, particles) {
+      const out = new Float32Array(particles * count * 4);
+      for (const r of rows) {
+        const a = attributeOf(r, object);
+        if (a === null) continue;
+        const n = Math.min(particles, a.count);
+        for (let k = 0; k < n; k++) for (let c = 0; c < r.size; c++) out[(k * count + r.row) * 4 + r.at + c] = a.get(k, c);
+      }
+      return out;
+    },
+    dataVersion(object) {
+      return rows.map((r) => attributeOf(r, object)?.version ?? -1).join(",");
+    },
+    own: PLACEMENT.some(has) || carried.length > 0,
+  };
 }
 
 /** Whether a material is a three.js node material with a surface slot set. */
@@ -422,11 +698,19 @@ export function compileNodeMaterial(material: THREE.Material, on: NodeMaterialCo
   builder.camera = new THREE.PerspectiveCamera();
   builder.scene = new THREE.Scene();
   builder.setShaderStage("fragment");
+  builder.carries = on.particles !== undefined;
   // An attribute that is a value of each instance: among the instance's four custom floats (the engine's
-  // per-instance data, `MatIn.custom`), each after the one before it.
+  // per-instance data, `MatIn.custom`), each after the one before it. On quads a particle function places, that
+  // function carries it there with whatever else the surface reads of the instance.
   const instanced: CompiledNodeMaterial["instanced"] = [];
+  const named = new Map<string, Node>();
   const getAttribute = (name: string): Node => {
     const size = on.instanced?.[name];
+    if (size !== undefined && on.particles !== undefined && size >= 1 && size <= 4) {
+      const type = ["float", "vec2", "vec3", "vec4"][size - 1]!;
+      if (!named.has(name)) named.set(name, T.attribute(name, type));
+      return T.expression(builder.carry(named.get(name), type), type);
+    }
     if (size !== undefined) {
       let slot = instanced.find((k) => k.name === name);
       if (!slot) {
@@ -447,6 +731,7 @@ export function compileNodeMaterial(material: THREE.Material, on: NodeMaterialCo
     builder.missing(`the vertex attribute "${name}"`);
     return T.expression("vec4<f32>(0.0)", "vec4");
   };
+  // Each slot's code, with what is written of its value after it: a block of the function.
   const lines: string[] = [];
   const used: string[] = [];
   const dropped: CompiledNodeMaterial["dropped"] = [];
@@ -457,7 +742,7 @@ export function compileNodeMaterial(material: THREE.Material, on: NodeMaterialCo
     builder.hit.missing = [];
     let flow: { code: string; result: string; vars?: string } | null = null;
     try {
-      flow = builder.flowStagesNode(T.overrideNodes(hitInputs(builder), T.context(source[slot], { getAttribute }), "fragment"), type);
+      flow = builder.flowAs(source[slot], type, hitInputs(builder), getAttribute);
     } catch (err) {
       builder.missing(`something three.js could not build outside a rasterizer (${String((err as Error)?.message ?? err).split("\n")[0]!.slice(0, 100)})`);
     }
@@ -503,20 +788,23 @@ export function compileNodeMaterial(material: THREE.Material, on: NodeMaterialCo
     if (source[slot] !== null && source[slot] !== undefined) dropped.push({ slot, needs: ["a slot a material function does not have"] });
   }
   // positionNode: the mesh's vertices moved in its own space, by a vertex function of the engine's skinning pass.
+  // (Of quads that face the view it is where each quad is: the particle function's, below.)
   let vertex: CompiledNodeMaterial["vertex"] = null;
-  if (has("positionNode")) {
+  if (has("positionNode") && on.particles === undefined) {
     const needs: string[] = [];
     vertex = compileVertex(material, source.positionNode, needs);
     if (vertex === null) dropped.push({ slot: "positionNode", needs, alternative: true });
   }
   const surface = used.length > 0;
   if (vertex !== null) used.push("positionNode");
+  // The placement of quads that face the view, with what the surface reads of each instance and of the object.
+  const particle = on.particles === undefined ? null : compileParticle(material, on.particles, on.instanced, builder.hit.carried, used, dropped);
   // Any other slot a material type has (a sprite's scaleNode, the physical material's clearcoatNode, mrtNode): said,
   // not passed over in silence.
   for (const slot in source) {
     const node = source[slot];
     if (!slot.endsWith("Node") || node === null || typeof node !== "object" || node.isNode !== true) continue;
-    if (SLOTS.some(([known]) => known === slot) || NO_SLOT.includes(slot) || FINAL.includes(slot) || slot === "positionNode") continue;
+    if (SLOTS.some(([known]) => known === slot) || NO_SLOT.includes(slot) || FINAL.includes(slot) || slot === "positionNode" || (particle !== null && PLACEMENT.includes(slot))) continue;
     dropped.push({ slot, needs: ["a slot the compiler does not know"] });
   }
 
@@ -534,7 +822,7 @@ export function compileNodeMaterial(material: THREE.Material, on: NodeMaterialCo
 
   const hit = builder.hit;
   const params = paramsOf(builder);
-  return { name, code, helpers, params, textures: hit.textures, used, dropped, approximations: hit.approximations, shown, surface, vertex, vertexColors: hit.colors, instanced };
+  return { name, code, helpers, params, textures: hit.textures, used, dropped, approximations: hit.approximations, shown, surface, vertex, vertexColors: hit.colors, instanced, particle };
 }
 
 /**

@@ -5,16 +5,16 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import * as THREE from "three/webgpu";
 import {
-  Fn, If, Loop, attribute, cameraPosition, color, cubeTexture, dot, float, fwidth, matcapUV, materialColor, mix, modelWorldMatrix, mx_noise_float, normalLocal, normalMap,
+  Fn, If, Loop, attribute, cameraPosition, color, cubeTexture, dot, float, fwidth, instancedBufferAttribute, matcapUV, materialColor, mix, modelWorldMatrix, mx_noise_float, normalLocal, normalMap,
   normalWorld, oneMinus, output, positionLocal, instanceIndex, modelViewMatrix, modelPosition, modelScale, modelWorldMatrixInverse, modelNormalMatrix, positionViewDirection, positionWorld, pow, range, reflectVector, screenUV, sin, step, texture, time, uniform, userData, uv, vec2, vec3,
   vec4, vertexColor, wgslFn,
 } from "three/tsl";
-import { ThreeRTRenderer, type MaterialDesc, type NodeMaterialFrame, type PathEngine } from "../src/index.ts";
+import { ThreeRTRenderer, type MaterialDesc, type NodeMaterialContext, type NodeMaterialFrame, type ObjectDesc, type PathEngine } from "../src/index.ts";
 import { ThreeRTRenderer as NodeRenderer, compileNodeMaterial, hasNodeSlots } from "../src/tsl.ts";
 import { RayTracedNode, rayTraced } from "../src/nodes.ts";
 import { readFileSync } from "node:fs";
 
-const frame: NodeMaterialFrame = { camera: new THREE.PerspectiveCamera(), scene: null, renderer: null, material: null, time: 0 };
+const frame: NodeMaterialFrame = { camera: new THREE.PerspectiveCamera(), scene: null, renderer: null, material: null, object: null, time: 0 };
 const standard = (set: (m: THREE.MeshStandardNodeMaterial) => void) => { const m = new THREE.MeshStandardNodeMaterial(); set(m); return m; };
 const flat = (code: string) => code.replace(/\s+/g, " ");
 
@@ -566,4 +566,234 @@ test("a value of each object is not a material's parameter: the slot that reads 
   const mapped = compileNodeMaterial(standard((m) => { m.colorNode = texture(map); }));
   assert.deepEqual(mapped.dropped, []);
   assert.deepEqual([mapped.params(frame)[0], mapped.params(frame)[5]], [3, 2]);
+});
+
+const ON_SPRITE: NodeMaterialContext = { particles: { center: true, rect: false } };
+const ON_MESH: NodeMaterialContext = { particles: { center: false, rect: true } };
+const sprite = (set: (m: THREE.SpriteNodeMaterial) => void, parameters: THREE.SpriteNodeMaterialParameters = {}) => { const m = new THREE.SpriteNodeMaterial(parameters); set(m); return m; };
+const f1 = (n: unknown) => n as ReturnType<typeof float>;
+
+test("a sprite node material's placement is a particle function: positionNode, scaleNode, rotationNode as three.js's sprite has them", () => {
+  const places = new THREE.InstancedBufferAttribute(new Float32Array([1, 2, 3, 4, 5, 6]), 3);
+  const colours = new THREE.InstancedBufferAttribute(new Float32Array([1, 0, 0, 0, 1, 0]), 3);
+  const turn = uniform(0.6);
+  const material = sprite((m) => {
+    m.positionNode = instancedBufferAttribute(places);
+    m.rotationNode = turn.add(float(instanceIndex).mul(0.5));
+    m.scaleNode = uniform(0.34);
+    m.colorNode = vec4(v3(instancedBufferAttribute(colours)), 1);
+  });
+  const r = compileNodeMaterial(material, ON_SPRITE);
+  assert.deepEqual(r.used, ["colorNode", "positionNode", "scaleNode", "rotationNode"]);
+  assert.deepEqual(r.dropped, []);
+  assert.equal(r.vertex, null, "where the quads are is not a vertex function's");
+  const f = r.particle!;
+  assert.match(f.name, /^tslp_[0-9a-f]{8}$/);
+  assert.equal(f.own, true);
+  const code = flat(f.code);
+  // The object's space, the instance's index and its attributes, the uniforms as the function's parameters.
+  assert.match(code, /^ let threert_i = i; let threert_p = p;/);
+  assert.match(code, /\{ q_position = pdata\(threert_i, 0u\)\.xyz; \}/);
+  assert.match(code, /\{ q_scale = vec2<f32>\( threert_p\[0\]\.x \); \}/);
+  assert.match(code, /\{ q_turn = \( threert_p\[0\]\.y \+ \( f32\( threert_i\.index \) \* 0\.5 \) \); \}/);
+  assert.match(code, /\{ q_center = threert_p\[0\]\.zw; \}/, "the point a sprite is held at is the object's: a parameter");
+  // three.js's sprite: the position by the object's matrix, the scale times the object's, in the view's plane.
+  assert.match(code, /let q_at = \(i\.matrix \* vec4<f32>\(q_position, 1\.0\)\)\.xyz; var q_size: vec2<f32> = vec2<f32>\(length\(i\.matrix\[0\]\.xyz\), length\(i\.matrix\[1\]\.xyz\)\) \* q_scale; if \(false\) \{ q_size \*= dot\(q_at - i\.cam, i\.fwd\); \}/);
+  assert.match(code, /o\.center = q_at \+ q_x \* q_held\.x \+ q_y \* q_held\.y; o\.u = q_x \* q_half\.x; o\.v = q_y \* q_half\.y; o\.visible = true; o\.custom = q_custom; $/);
+  // What the surface reads of an instance is carried to the hit in the particle's custom floats.
+  assert.match(code, /\{ let q_value = pdata\(threert_i, 1u\)\.xyz; q_custom\.x = \(q_value\)\.x; q_custom\.y = \(q_value\)\.y; q_custom\.z = \(q_value\)\.z; \}/);
+  assert.match(flat(r.code), /o\.emissive = \(vec4<f32>\( hit\.custom\.xyz, 1\.0 \)\)\.rgb \* base\.emissive;/);
+  // Its parameters are an object's; its data the attributes, a row of vec4s each instance.
+  const s = new THREE.Sprite(material);
+  s.center.set(0.25, 0.75);
+  assert.deepEqual(f.params({ ...frame, material, object: s }).slice(0, 4), [0.34, 0.6, 0.25, 0.75]);
+  turn.value = 1.5;
+  assert.equal(f.params({ ...frame, material, object: s })[1], 1.5);
+  assert.equal(f.rows, 2);
+  assert.deepEqual(Array.from(f.data(s, 2)), [1, 2, 3, 0, 1, 0, 0, 0, 4, 5, 6, 0, 0, 1, 0, 0]);
+  assert.deepEqual(Array.from(f.data(s, 3)).slice(16), [0, 0, 0, 0, 0, 0, 0, 0], "an instance the attributes have nothing for");
+  const before = f.dataVersion(s);
+  places.needsUpdate = true;
+  assert.notEqual(f.dataVersion(s), before);
+
+  // Without a rotationNode the material's `rotation`; a size on screen grows with the distance along the view.
+  const plain = sprite((m) => { m.colorNode = vec4(1, 0, 0, 1); }, { sizeAttenuation: false, rotation: 0.3 });
+  const p = compileNodeMaterial(plain, ON_SPRITE);
+  assert.equal(p.particle!.own, false, "no slot says where its quads are, and its surface reads nothing of them");
+  assert.match(flat(p.particle!.code), /\{ q_turn = threert_p\[0\]\.x; \}.* if \(true\) \{ q_size \*= dot\(q_at - i\.cam, i\.fwd\); \}/);
+  assert.equal(p.particle!.params({ ...frame, material: plain, object: s })[0], 0.3);
+  plain.rotation = 0.9;
+  assert.equal(p.particle!.params({ ...frame, material: plain, object: s })[0], 0.9);
+
+  // What a particle function is not given: a value of each corner. The quad is placed without the slot.
+  const cornered = compileNodeMaterial(sprite((m) => { m.positionNode = positionLocal.mul(2); m.scaleNode = vec2(2, 1); }), ON_SPRITE);
+  assert.deepEqual(cornered.used, ["scaleNode"]);
+  assert.match(cornered.dropped[0]!.needs[0]!, /positionLocal \(a value of each corner: a particle function places the quad whole\)/);
+  assert.equal(cornered.dropped[0]!.slot, "positionNode");
+  assert.doesNotMatch(flat(cornered.particle!.code), /\{ q_position =/);
+
+  // Off quads: an attribute given as a buffer is not read (a mesh's copies have theirs by name), and there is no
+  // particle function.
+  const loose = compileNodeMaterial(standard((m) => { m.colorNode = vec4(v3(instancedBufferAttribute(colours)), 1); }));
+  assert.match(loose.dropped[0]!.needs[0]!, /an attribute of each instance given as a buffer \(instancedBufferAttribute\)/);
+  assert.equal(compileNodeMaterial(standard((m) => { m.roughnessNode = float(0.5); })).particle, null);
+});
+
+test("a value of each object is a parameter of the object's particle function, carried to the hit where the surface reads it", () => {
+  const material = sprite((m) => {
+    m.rotationNode = userData("turn", "float");
+    m.colorNode = vec4(v3(userData("tint", "color")), 1);
+  });
+  const r = compileNodeMaterial(material, ON_SPRITE);
+  assert.deepEqual(r.used, ["colorNode", "rotationNode"]);
+  assert.deepEqual(r.dropped, []);
+  const f = r.particle!;
+  assert.equal(f.own, true);
+  assert.match(flat(f.code), /\{ q_turn = threert_p\[0\]\.x; \}.*\{ let q_value = threert_p\[1\]\.xyz; q_custom\.x = \(q_value\)\.x; q_custom\.y = \(q_value\)\.y; q_custom\.z = \(q_value\)\.z; \}/);
+  assert.match(flat(r.code), /hit\.custom\.xyz/);
+  const a = new THREE.Sprite(material), b = new THREE.Sprite(material);
+  a.userData = { turn: 0.7, tint: new THREE.Color(0.25, 0.5, 0.75) };
+  b.userData = { turn: -0.2, tint: new THREE.Color(1, 0, 0) };
+  const of = (s: THREE.Sprite) => { const p = f.params({ ...frame, material, object: s }); return [p[0], p[4], p[5], p[6]]; };
+  assert.deepEqual(of(a), [0.7, 0.25, 0.5, 0.75]);
+  assert.deepEqual(of(b), [-0.2, 1, 0, 0]);
+  assert.deepEqual(of(a), [0.7, 0.25, 0.5, 0.75], "each object's own, whichever was asked last");
+
+  // range(): a value of each instance that three.js makes from the instance's index and a seed of the object. The
+  // seed is an integer of 32 bits: carried as two halves, the index the engine's to give at the hit.
+  const spread = sprite((m) => {
+    m.positionNode = range(new THREE.Vector3(-1, 0, -1), new THREE.Vector3(1, 2, 1));
+    m.colorNode = vec4(range(new THREE.Color(0x202020), new THREE.Color(0xffffff)).rgb, 1);
+  });
+  const g = compileNodeMaterial(spread, ON_MESH);
+  assert.deepEqual(g.used, ["colorNode", "positionNode"]);
+  assert.deepEqual(g.dropped, []);
+  assert.match(flat(g.code), /\( object_copy_index\(hit\) \* 4u \) \+ \( \(u32\(\(hit\.custom\.xy\)\.x\) \| \(u32\(\(hit\.custom\.xy\)\.y\) << 16u\)\) \^ \d+u \)/);
+  const spreadCode = flat(g.particle!.code);
+  assert.match(spreadCode, /\( threert_i\.index \* 4u \) \+ \( \(u32\(\(threert_p\[0\]\.xy\)\.x\) \| \(u32\(\(threert_p\[0\]\.xy\)\.y\) << 16u\)\) \^ \d+u \)/);
+  assert.match(spreadCode, /q_custom\.x = f32\(\(q_value\) & 0xffffu\); q_custom\.y = f32\(\(q_value\) >> 16u\);/);
+  assert.match(g.particle!.helpers, new RegExp(`fn ${g.particle!.name}_\\w+ \\( seed : u32 \\) -> f32`), "three.js's hash is a helper, named as the function's own");
+  // A mesh's quad is its geometry's extent in x and y, about the geometry's own origin.
+  assert.match(spreadCode, /\{ q_rect = threert_p\[1\]; \}/);
+  const bar = new THREE.PlaneGeometry(0.75, 0.25);
+  bar.translate(0.375, 0, 0);
+  const mesh = new THREE.Mesh(bar, spread), other = new THREE.Mesh(bar, spread);
+  const seedOf = (o: THREE.Object3D) => { const v = Math.imul(o.id, 0x9e3779b9) >>> 0; return [v & 0xffff, v >>> 16]; };
+  const pm = g.particle!.params({ ...frame, material: spread, object: mesh });
+  assert.deepEqual(pm.slice(0, 2), seedOf(mesh));
+  assert.deepEqual(pm.slice(4, 8), [0, -0.125, 0.75, 0.125]);
+  assert.deepEqual(g.particle!.params({ ...frame, material: spread, object: other }).slice(0, 2), seedOf(other));
+
+  // An instanced attribute by its name in the geometry (a mesh's): a row of the particles' data, carried the same.
+  const named = sprite((m) => { m.positionNode = attribute("offset", "vec3"); m.colorNode = vec4(attribute("tint", "vec3"), 1); });
+  const n = compileNodeMaterial(named, { particles: { center: false, rect: true }, instanced: { offset: 3, tint: 3 } });
+  assert.deepEqual(n.used, ["colorNode", "positionNode"]);
+  assert.equal(n.particle!.rows, 2);
+  const strip = new THREE.InstancedBufferGeometry().copy(new THREE.PlaneGeometry(1, 1) as unknown as THREE.InstancedBufferGeometry);
+  strip.setAttribute("offset", new THREE.InstancedBufferAttribute(new Float32Array([1, 2, 3, 4, 5, 6]), 3));
+  strip.setAttribute("tint", new THREE.InstancedBufferAttribute(new Float32Array([0.5, 0.25, 0, 1, 1, 0]), 3));
+  assert.deepEqual(Array.from(n.particle!.data(new THREE.Mesh(strip, named), 2)), [1, 2, 3, 0, 0.5, 0.25, 0, 0, 4, 5, 6, 0, 1, 1, 0, 0]);
+
+  // More than a particle's four custom floats: the slot that asked for the fifth is dropped.
+  const many = compileNodeMaterial(sprite((m) => {
+    m.colorNode = vec4(v3(userData("tint", "color")), 1);
+    m.opacityNode = f1(userData("a", "float")).mul(f1(userData("b", "float")));
+  }), ON_SPRITE);
+  assert.deepEqual(many.used, ["colorNode"]);
+  assert.match(many.dropped.find((d) => d.slot === "opacityNode")!.needs[0]!, /more than four floats of each instance's and the object's values at a hit/);
+});
+
+test("the renderer draws an object of a sprite node material as quads: a particle system of its own, parameters and data in place", () => {
+  const calls: { op: string; args: unknown[] }[] = [];
+  const engine = new Proxy({}, { get: (_t, op) => (op === "then" ? undefined : (...args: unknown[]) => { calls.push({ op: String(op), args }); }) }) as unknown as PathEngine;
+  const renderer = new ThreeRTRenderer({ engine, nodeMaterials: compileNodeMaterial });
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera();
+  const objects = () => calls.filter((c) => c.op === "object" && (c.args[1] as ObjectDesc).kind === "particles").map((c) => ({ id: c.args[0] as number, desc: c.args[1] as Extract<ObjectDesc, { kind: "particles" }> }));
+
+  const places = new THREE.InstancedBufferAttribute(new Float32Array(40 * 3).map((_, k) => k), 3);
+  const turn = uniform(0.6);
+  const ringMaterial = sprite((m) => { m.positionNode = instancedBufferAttribute(places); m.rotationNode = turn.add(float(instanceIndex)); m.colorNode = vec4(1, 0.5, 0, 1); });
+  const ring = new THREE.Sprite(ringMaterial);
+  ring.count = 40;
+  scene.add(ring);
+  renderer.render(scene, camera);
+  const functions = calls.filter((c) => c.op === "particleFunction");
+  assert.equal(functions.length, 1);
+  assert.match(String(functions[0]!.args[0]), /^tslp_[0-9a-f]{8}$/);
+  assert.ok(String(functions[0]!.args[1]).startsWith(`fn pf_${String(functions[0]!.args[0])}(i: PIn, p: array<vec4<f32>, 8>) -> POut {\n    var o = POut(i.pivot, vec3<f32>(0.0), vec3<f32>(0.0), false, vec4<f32>(0.0));\n    let threert_i = i;`));
+  assert.ok(String(functions[0]!.args[1]).endsWith("    o.custom = q_custom;\n    return o;\n}\n"));
+  const made = objects();
+  assert.equal(made.length, 1);
+  assert.ok(made[0]!.desc.count === 40 && made[0]!.desc.castShadow === false && made[0]!.desc.emitter.id === functions[0]!.args[0]);
+  assert.equal(made[0]!.desc.emitter.params[0], 0.6);
+  const data = calls.filter((c) => c.op === "particleData");
+  assert.ok(data.length === 1 && data[0]!.args[0] === made[0]!.id && data[0]!.args[1] === 1);
+  assert.deepEqual(Array.from(data[0]!.args[2] as Float32Array).slice(0, 8), [0, 1, 2, 0, 3, 4, 5, 0]);
+  assert.equal((data[0]!.args[2] as Float32Array).length, 40 * 4);
+  assert.deepEqual(renderer.getNodeMaterialReport(ringMaterial)!.used, ["colorNode", "positionNode", "rotationNode"]);
+  assert.equal(renderer.info.render.triangles, 80);
+
+  // Nothing changed: nothing sent. A uniform: the object again with its parameters alone (in place in the engine).
+  calls.length = 0;
+  renderer.render(scene, camera);
+  assert.deepEqual(calls.filter((c) => ["object", "particleData", "particleFunction", "material", "shader"].includes(c.op)), []);
+  turn.value = 0.9;
+  renderer.render(scene, camera);
+  const again = objects();
+  assert.ok(again.length === 1 && again[0]!.id === made[0]!.id && again[0]!.desc.emitter.params[0] === 0.9 && again[0]!.desc.count === 40);
+  assert.deepEqual(calls.filter((c) => ["particleData", "particleFunction", "remove"].includes(c.op)), []);
+  // An attribute: the particles' data alone.
+  calls.length = 0;
+  places.setXYZ(0, 9, 8, 7);
+  places.needsUpdate = true;
+  renderer.render(scene, camera);
+  assert.deepEqual(calls.filter((c) => ["object", "particleData", "particleFunction"].includes(c.op)).map((c) => c.op), ["particleData"]);
+  assert.deepEqual(Array.from(calls.find((c) => c.op === "particleData")!.args[2] as Float32Array).slice(0, 4), [9, 8, 7, 0]);
+
+  // Sprites of one material whose nodes read the object: a system each, of the one function, each with its own
+  // parameters. A sprite whose material's nodes place nothing and read nothing of it is a row of its material's system.
+  calls.length = 0;
+  const own = sprite((m) => { m.rotationNode = userData("turn", "float"); m.colorNode = vec4(0, 1, 0, 1); });
+  const turned = [0.1, 0.2, 0.3].map((t) => { const s = new THREE.Sprite(own); s.userData.turn = t; scene.add(s); return s; });
+  const batched = sprite((m) => { m.colorNode = vec4(0, 0, 1, 1); });
+  scene.add(new THREE.Sprite(batched), new THREE.Sprite(batched));
+  renderer.render(scene, camera);
+  assert.deepEqual(calls.filter((c) => c.op === "particleFunction").map((c) => /^tslp_/.test(String(c.args[0])) ? "tslp" : c.args[0]), ["tslp", "three_sprite"]);
+  const systems = objects();
+  const ownFunction = calls.find((c) => c.op === "particleFunction")!.args[0];
+  assert.deepEqual(systems.filter((o) => o.desc.emitter.id === ownFunction).map((o) => [o.desc.count, o.desc.emitter.params[0]]), [[1, 0.1], [1, 0.2], [1, 0.3]]);
+  assert.equal(systems.filter((o) => o.desc.emitter.id === "three_sprite").length, 1, "the two plain ones: one system");
+  calls.length = 0;
+  turned[1]!.userData.turn = 0.25;
+  renderer.render(scene, camera);
+  assert.deepEqual(objects().map((o) => o.desc.emitter.params[0]), [0.25]);
+
+  // A mesh and an instanced mesh of such a material are quads too: as many as three.js draws, the quad the
+  // geometry's extent, shadows as the mesh says, and no instance's matrix sent (three.js's sprite does not read it).
+  calls.length = 0;
+  const spread = sprite((m) => { m.positionNode = range(new THREE.Vector3(-1, 0, -1), new THREE.Vector3(1, 2, 1)); m.colorNode = vec4(1, 1, 1, 1); });
+  const bar = new THREE.PlaneGeometry(0.5, 0.25);
+  const fountain = new THREE.Mesh(bar, spread);
+  fountain.count = 300;
+  fountain.castShadow = true;
+  const bars = new THREE.InstancedMesh(bar, spread, 60);
+  const strip = new THREE.InstancedBufferGeometry().copy(bar as unknown as THREE.InstancedBufferGeometry);
+  strip.instanceCount = 7;
+  const none = new THREE.Mesh(bar, spread);
+  none.count = 0;
+  scene.add(fountain, bars, new THREE.Mesh(strip, spread), none);
+  renderer.render(scene, camera);
+  const quads = objects();
+  assert.deepEqual(quads.map((o) => [o.desc.count, o.desc.castShadow]), [[300, true], [60, false], [7, false]], "a count of none is none drawn");
+  assert.deepEqual(quads[0]!.desc.emitter.params.slice(4, 8), [-0.25, -0.125, 0.25, 0.125]);
+  assert.notDeepEqual(quads[0]!.desc.emitter.params.slice(0, 2), quads[1]!.desc.emitter.params.slice(0, 2), "each object's own seed");
+  assert.equal(calls.filter((c) => c.op === "instances").length, 0);
+  assert.equal(calls.filter((c) => c.op === "geometry" || c.op === "mesh").length, 0, "no mesh is made of the quad's geometry");
+  // Its count changed: the system is made again with it.
+  calls.length = 0;
+  fountain.count = 200;
+  none.count = 3;
+  renderer.render(scene, camera);
+  assert.deepEqual(objects().map((o) => o.desc.count).sort((a, b) => a - b), [3, 200]);
 });

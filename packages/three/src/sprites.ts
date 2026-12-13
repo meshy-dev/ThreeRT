@@ -19,9 +19,33 @@ export const SPRITE_FUNCTION = "three_sprite";
 export const SPRITE_ROWS = 2;
 
 /**
- * three.js's sprite, in the world: the quad is in the plane of the view (the camera's right and up), turned by the
- * material's `rotation` about the sprite's `center`, of the size the object's world scale says; with
- * `sizeAttenuation: false` (p[0].x) that size is one on screen, so it grows with the distance along the view.
+ * The WGSL that makes a sprite's quad of where it is and how it is held (`o`: the function's `POut`, `i` its `PIn`),
+ * as three.js places a sprite: the quad is in the plane of the view (the camera's right and up), turned by `turn`
+ * (rad) about the point it is held at. `at`: its place in the world. `size`: what a unit of it spans along its two
+ * axes; `onScreen` (a condition): that size is one on screen, so it grows with the distance along the view
+ * (`sizeAttenuation: false`). The quad is `extent` units, its middle `offset` units from the point it is held at (a
+ * sprite: one unit, `0.5 - center`).
+ */
+export function spriteQuad(v: { at: string; turn: string; size: string; onScreen: string; offset: string; extent: string }): string {
+  return `    var q_size: vec2<f32> = ${v.size};
+    if (${v.onScreen}) { q_size *= dot(${v.at} - i.cam, i.fwd); }
+    let q_right = cross(i.fwd, i.up);
+    let q_cos = cos(${v.turn});
+    let q_sin = sin(${v.turn});
+    let q_x = q_right * q_cos + i.up * q_sin;
+    let q_y = i.up * q_cos - q_right * q_sin;
+    let q_held = (${v.offset}) * q_size;
+    let q_half = 0.5 * (${v.extent}) * q_size;
+    o.center = ${v.at} + q_x * q_held.x + q_y * q_held.y;
+    o.u = q_x * q_half.x;
+    o.v = q_y * q_half.y;
+    o.visible = true;
+`;
+}
+
+/**
+ * A sprite placed by what it is (no node says where): its rows are (world position, the material's rotation) and
+ * (world scale x y, center x y); p[0].x says its size is one on screen.
  */
 export const SPRITE_WGSL = `fn pf_${SPRITE_FUNCTION}(i: PIn, p: array<vec4<f32>, 8>) -> POut {
     let a = pdata(i, 0u);
@@ -29,19 +53,7 @@ export const SPRITE_WGSL = `fn pf_${SPRITE_FUNCTION}(i: PIn, p: array<vec4<f32>,
     var o = POut(a.xyz, vec3<f32>(0.0), vec3<f32>(0.0), false, vec4<f32>(0.0));
     // (A row no sprite has, or a sprite of no size.)
     if (b.x == 0.0 || b.y == 0.0) { return o; }
-    var size = b.xy;
-    if (p[0].x > 0.5) { size *= dot(a.xyz - i.cam, i.fwd); }
-    let right = cross(i.fwd, i.up);
-    let c = cos(a.w);
-    let s = sin(a.w);
-    let ax = right * c + i.up * s;
-    let ay = i.up * c - right * s;
-    let held = (vec2<f32>(0.5) - b.zw) * size;
-    o.center = a.xyz + ax * held.x + ay * held.y;
-    o.u = ax * (0.5 * size.x);
-    o.v = ay * (0.5 * size.y);
-    o.visible = true;
-    return o;
+${spriteQuad({ at: "a.xyz", turn: "a.w", size: "b.xy", onScreen: "p[0].x > 0.5", offset: "vec2<f32>(0.5) - b.zw", extent: "vec2<f32>(1.0)" })}    return o;
 }
 `;
 

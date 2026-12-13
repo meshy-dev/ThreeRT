@@ -55,7 +55,7 @@ renderer.setAnimationLoop(() => {
   - `THREE.SkinnedMesh` + `THREE.Skeleton` + `THREE.AnimationMixer` (real-time linear-blend skinning streamed to in-place dynamic BLAS rebuilds).
   - Morph targets (`morphAttributes.position`, `morphAttributes.normal`, `morphTargetInfluences`).
   - `THREE.Points` (`PointsMaterial`) and `THREE.Line` / `LineSegments` / `LineLoop` (`LineBasicMaterial`), automatically tessellated into ray-traceable 3D micro-primitives.
-  - `THREE.Sprite` (`SpriteMaterial`: `color`, `map`, `opacity` / `transparent`, `alphaTest`, `rotation`, `sizeAttenuation`; the sprite's `center`, its world position and scale). See [Sprites](#sprites).
+  - `THREE.Sprite` (`SpriteMaterial`: `color`, `map`, `opacity` / `transparent`, `alphaTest`, `rotation`, `sizeAttenuation`; the sprite's `center`, its world position and scale), and a `SpriteNodeMaterial`'s quads on a sprite, a mesh or an instanced mesh, placed by its `positionNode`, `scaleNode` and `rotationNode` and drawn `count` times. See [Sprites](#sprites).
 - **Materials & textures**:
   - `MeshStandardMaterial` & `MeshPhysicalMaterial` (`color`, `roughness`, `metalness`, `ior`, `transmission`, `opacity`/`transparent`, `alphaTest`, `clearcoat`, `clearcoatRoughness`, `sheen`, `sheenColor`, `sheenRoughness`, `emissive`, `emissiveIntensity`, `side`, `flatShading`, and `map` / `normalMap` / `roughnessMap` / `metalnessMap` / `aoMap` / `emissiveMap` + UV `offset`/`repeat`/`rotation`).
   - `MeshBasicMaterial`, `MeshLambertMaterial`, `MeshPhongMaterial`, `MeshToonMaterial` gracefully mapped to physical equivalents.
@@ -76,7 +76,29 @@ The sprites of one material are one particle system of the engine, which places 
 - The first sprite of a material, and a system that outgrows its room (16 sprites at first, doubling), build the scene again once. A system stays, hidden, when its last sprite goes.
 - Rays other than the camera's see the quads as they face the camera.
 
-Not drawn of a sprite: `alphaMap`, `depthTest: false` (a sprite is in the scene's depth, as everything is), and a `SpriteNodeMaterial`'s `positionNode`, `scaleNode` and `rotationNode` (its surface slots are compiled as any node material's). `renderer.pick()` returns the point of a sprite it hits, without the object.
+Not drawn of a sprite: `alphaMap`, `depthTest: false` (a sprite is in the scene's depth, as everything is) and `depthWrite` (blended quads are composed by their depth; none hides another). `renderer.pick()` returns the point of a sprite it hits, without the object.
+
+### Quads placed by nodes
+
+A `SpriteNodeMaterial` says where its quads are: `positionNode` (in the object's space), `scaleNode` (times the object's world scale) and `rotationNode` (the material's `rotation` without one). three.js draws such an object as many times as its `count` says (a sprite's, a mesh's, an instanced mesh's; an `InstancedBufferGeometry`'s `instanceCount`), each time a quad in the plane of the view. Here those nodes are compiled into a particle function of the engine (with `@threert/three/tsl`): the object is a particle system of its own, a quad an instance, placed on the GPU every frame.
+
+```ts
+const sparks = new THREE.SpriteNodeMaterial({ transparent: false, alphaTest: 0.5 });
+const lifetime = range(0.4, 1);                                  // a value of each instance
+const life = time.mul(lifetime).mod(1).div(lifetime);
+sparks.positionNode = range(new THREE.Vector3(-1, 2, -1), new THREE.Vector3(1, 4, 1)).mul(life);
+sparks.scaleNode = range(0.05, 0.2);
+sparks.colorNode = vec4(mix(color(0xffc020), color(0x2060ff), life), 1);
+const fountain = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), sparks);
+fountain.count = 300;
+```
+
+- **What the nodes read.** `instanceIndex`; attributes that are a value of each instance (`instancedBufferAttribute(...)`, or an `InstancedBufferAttribute` of the geometry by name), up to 8 vec4 an instance; `range()`; `time`; uniforms; the object's `modelWorldMatrix`; the camera; and a value of each object (`userData(...)`, a uniform with `onObjectUpdate`). Each object's system has its own parameters, so the sprites of one material can each be turned and tinted by their own `userData`.
+- **What the surface reads of them.** What `colorNode` and `opacityNode` read of an instance or of the object is carried to the hit by the particle function: up to four floats a quad (a colour takes three, `range()` two for the object's seed).
+- **The quad.** A sprite's is one unit, held at its `center`. A mesh's is its geometry's extent in x and y, about the geometry's origin; an instanced mesh's instance matrices are not read, as three.js's sprite does not read them. A sprite casts no shadow, as in three.js; a mesh of quads does where its `castShadow` is set.
+- **What a change costs.** A uniform, a changed `userData`, the object's own movement and an attribute (`needsUpdate`) are sent in place. A new object of quads, and a change of its `count`, build the scene again once.
+- **One object or many.** A sprite whose material's nodes place nothing and read nothing of the object is a row of its material's system, as above. Every other object is a system of its own: many quads are one object with a `count` and attributes, not many sprites.
+- **Not compiled.** In a placement slot, a value of each corner (`positionLocal`, `uv()`: the function places a quad whole) and a texture: the quads are placed without that slot, and the renderer says so. A geometry that is not a quad is drawn as the quad of its extent. Storage buffers written by a compute pass are not read. A `PointsNodeMaterial` (a size in pixels, `sizeNode`) is not drawn this way.
 
 ## Path-Tracing Addons
 
@@ -131,7 +153,7 @@ What is compiled is what says what the surface is; the lighting is the path trac
 | Nodes | math, `Fn` with `Loop` and `If`, `wgslFn`, MaterialX noise (`mx_*`), `texture()` with its repeat and offset, `normalMap()`, `matcapUV`, uniforms of float / integer / vector / colour / matrix type, and what three.js keeps of the material itself (`materialColor`, `materialRotation`, ...) |
 | Limits | 32 parameter floats (a matrix uniform takes a vec4 a column) and 8 textures a material |
 | Close, not the same | view space has the world's axes: products of two directions (a Fresnel term, a matcap) are what they were, `positionView.z` is not depth; an explicit mip level or texture gradient becomes the ray's own mip |
-| Left to the standard material | a slot that reads screen space (`screenUV`, `dFdx` / `fwidth`), a vertex attribute other than position, normal, uv and colour (`uv(1)`, custom attributes of each vertex), a fifth float of per-instance attributes (or any, on a mesh with `userData.instanceCustomData` of its own), the matrix made with the camera's (`modelViewMatrix`), a cube texture; a value of each object (`userData(...)`, `range()`, a uniform with `onObjectUpdate`: a material's parameters are the material's, one set for every object it is on); `vertexNode`, `lightsNode`, `envNode`, `aoNode`, `backdropNode`; a `positionNode` that reads the mesh's place in the world or a texture; and a material type's other slots (a sprite's `scaleNode`, the physical material's `clearcoatNode`) |
+| Left to the standard material | a slot that reads screen space (`screenUV`, `dFdx` / `fwidth`), a vertex attribute other than position, normal, uv and colour (`uv(1)`, custom attributes of each vertex), a fifth float of per-instance attributes (or any, on a mesh with `userData.instanceCustomData` of its own), the matrix made with the camera's (`modelViewMatrix`), a cube texture; a value of each object on a mesh (`userData(...)`, `range()`, a uniform with `onObjectUpdate`: a material's parameters are the material's, one set for every object it is on; quads that face the view have their own, see [Sprites](#quads-placed-by-nodes)) and an attribute given as a buffer (`bufferAttribute`; `instancedBufferAttribute` is read on such quads); `vertexNode`, `lightsNode`, `envNode`, `aoNode`, `backdropNode`; a `positionNode` that reads the mesh's place in the world or a texture; and a material type's other slots (the physical material's `clearcoatNode`) |
 
 A slot that cannot be compiled does not stop the others: the standard material shows in its place, the renderer warns
 once with what the slot needed, and `renderer.getNodeMaterialReport(material)` returns `{ used, dropped, approximations }`.

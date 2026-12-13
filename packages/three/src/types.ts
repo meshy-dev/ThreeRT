@@ -341,6 +341,8 @@ export interface NodeMaterialFrame {
   scene: import("three").Scene | null;
   renderer: unknown;
   material: import("three").Material | null;
+  /** The object whose parameters are asked for (a particle function's: each object has its own); null for a material's. */
+  object: import("three").Object3D | null;
   time: number;
 }
 
@@ -387,6 +389,35 @@ export interface CompiledNodeMaterial {
   instanced: { name: string; at: number; size: number }[];
   /** The function reads the geometry's vertex colours (`vertexColor()`): the renderer has the material's meshes carry them. */
   vertexColors: boolean;
+  /**
+   * Where the material was compiled for an object drawn as quads that face the view (`NodeMaterialContext.particles`):
+   * the particle function that places them (particles.wgsl `pf_<name>`), three.js's sprite vertex stage with the
+   * material's positionNode, scaleNode and rotationNode. Null elsewhere.
+   */
+  particle: CompiledParticleFunction | null;
+}
+
+/** A sprite node material's placement as a particle function of the engine (docs/MATERIAL_FUNCTIONS.md). */
+export interface CompiledParticleFunction {
+  /** The function's name: a hash of its code. */
+  name: string;
+  /** The body of `fn pf_<name>(i: PIn, p: array<vec4<f32>, 8>) -> POut` (`o` is the result). */
+  code: string;
+  /** Module-scope WGSL the body calls. */
+  helpers: string;
+  /** The 32 parameter floats as the uniforms are now, for the object in `frame.object`. */
+  params(frame: NodeMaterialFrame): number[];
+  /** vec4s of data a particle has (`engine.particleData`): the attributes that are a value of each instance. 0: none. */
+  rows: number;
+  /** The data of `count` particles of the object, `rows` vec4 each. */
+  data(object: import("three").Object3D, count: number): Float32Array;
+  /** What `data` is made of, as a number that changes when it does (the attributes' versions). */
+  dataVersion(object: import("three").Object3D): string;
+  /**
+   * The material says where its quads are or what each shows: a placement slot is set, or its surface reads a value
+   * of each instance or object. False: every object of it is one quad placed as three.js's plain sprite is.
+   */
+  own: boolean;
 }
 
 /** What a compile is told of the object the material is on. */
@@ -396,6 +427,14 @@ export interface NodeMaterialContext {
    * size: read at a hit from the instance's four custom floats (`CompiledNodeMaterial.instanced`).
    */
   instanced?: Record<string, number>;
+  /**
+   * The object is drawn as quads that face the view, placed by a particle function (a sprite node material on a
+   * sprite, a mesh or an instanced mesh): the material's placement is compiled too (`CompiledNodeMaterial.particle`),
+   * and what its surface reads of an instance or of the object is carried to the hit by that function.
+   * `center`: the object has a sprite's `center`. `rect`: the quad is its geometry's extent in x and y (a mesh's;
+   * a sprite's is one unit about its origin).
+   */
+  particles?: { center: boolean; rect: boolean };
 }
 
 export type NodeMaterialCompiler = (material: import("three").Material, context?: NodeMaterialContext) => CompiledNodeMaterial;

@@ -21,6 +21,9 @@
 //      that reads the clock; and a panel whose nodes are `rayTraced(raster, traced)` (`@threert/three/nodes`): the
 //      path tracer's colour and shape, where the rasterizer's node reads the screen. A second picture: what a hit is given of the instance and of the vertices (copies
 //      coloured by `instanceIndex`, by an attribute of each instance, and a mesh's vertex colours read by a node).
+//   5. `THREE.Sprite`: the sprites of a material as one particle system of the engine.
+//   6. Sprite node materials: quads placed by the material's positionNode, scaleNode and rotationNode, compiled into
+//      a particle function; a sprite, a mesh and an instanced mesh drawn as many times as three.js draws them.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -191,7 +194,7 @@ const sStats = inspectPng(sampleShot, 960, 540);
   }
 }
 console.log(
-  `[check:path] 1/5 studio showcase OK: ${sampleShot} (960x540, lum=[${sStats.minLum},${sStats.maxLum}], mean=${sStats.meanLum.toFixed(1)})`
+  `[check:path] 1/6 studio showcase OK: ${sampleShot} (960x540, lum=[${sStats.minLum},${sStats.maxLum}], mean=${sStats.meanLum.toFixed(1)})`
 );
 
 // 2. Rigged SkinnedMesh + AnimationMixer + ThreeRTSkyAtmosphere + shear Matrix4 + Points + Line + attachMaterialFunction + pick()
@@ -324,7 +327,7 @@ if (changedPixels < 250) {
   );
 }
 console.log(
-  `[check:path] 2/5 SkinnedMesh + SkyAtmosphere + WGSL material fn + pick() OK: ${changedPixels} deformed character pixels between t=0.0s and t=0.35s`
+  `[check:path] 2/6 SkinnedMesh + SkyAtmosphere + WGSL material fn + pick() OK: ${changedPixels} deformed character pixels between t=0.0s and t=0.35s`
 );
 
 // 3. Official THREE.HDRLoader + equirectangular .hdr environment IBL
@@ -389,7 +392,7 @@ main().catch((err) => { console.error(err); throw err; });
 runShot(bin, rt, hdrJs, hdrShot, ["--size", "640x360@1", "--spp", "4", "--frames", "8"], outDir);
 const hStats = inspectPng(hdrShot, 640, 360);
 console.log(
-  `[check:path] 3/5 THREE.HDRLoader (.hdr RGBE) environment IBL OK: ${hdrShot} (640x360, lum=[${hStats.minLum},${hStats.maxLum}], mean=${hStats.meanLum.toFixed(1)})`
+  `[check:path] 3/6 THREE.HDRLoader (.hdr RGBE) environment IBL OK: ${hdrShot} (640x360, lum=[${hStats.minLum},${hStats.maxLum}], mean=${hStats.meanLum.toFixed(1)})`
 );
 
 // 4. three.js node materials (TSL) compiled into material functions
@@ -647,7 +650,7 @@ expectColour("vertex colours read by a node, the right vertices' (blue)", at(0, 
 expectColour("a colour node times the vertex colours of a material with vertexColors, the right (green)", at(1, 2, 0.27), [1]);
 expectColour("vertex colours read on a geometry that has none (white)", at(2, 2), [0, 1, 2]);
 tslShot = join(outDir, "tsl.png");
-console.log(`[check:path] 4/5 node materials (TSL) as material functions OK: ${tslShot} (constant, wgslFn, texture rows, live uniform, dropped slot, the direction of v, shown colours, the object's own space, positionNode, rayTraced; and in tsl-inputs.png the copy's index, per-instance attributes, vertex colours)`);
+console.log(`[check:path] 4/6 node materials (TSL) as material functions OK: ${tslShot} (constant, wgslFn, texture rows, live uniform, dropped slot, the direction of v, shown colours, the object's own space, positionNode, rayTraced; and in tsl-inputs.png the copy's index, per-instance attributes, vertex colours)`);
 
 // 5. THREE.Sprite: the sprites of a material as one particle system of the engine. Nothing lights the scene: what is
 // seen of a sprite is its material's colour. The panels' grid is the one above (five columns, rows of 0.8).
@@ -757,5 +760,157 @@ expectDark("a size on screen, past its size", at(3, 2, 0.42));
 // (0.3 x 0.1 under a parent of twice the size: 0.6 wide, 0.2 tall; the parent's turn is not the sprite's.)
 expectColour("a sprite under a parent twice the size, its side (red)", at(4, 2, 0.2), [0]);
 expectDark("a sprite under a parent twice the size, above it", at(4, 2, 0, 0.27));
-console.log(`[check:path] 5/5 THREE.Sprite as particle systems OK: ${tslShot} (a surface and a blended one, size, anchor, turn, coming, going, moving, hiding and turning while running, a map's directions, a size on screen, a parent's scale)`);
+console.log(`[check:path] 5/6 THREE.Sprite as particle systems OK: ${tslShot} (a surface and a blended one, size, anchor, turn, coming, going, moving, hiding and turning while running, a map's directions, a size on screen, a parent's scale)`);
 
+
+// 6. Sprite node materials: the quads placed by the material's nodes, compiled into a particle function. The same
+// grid, nothing lights the scene.
+const quadsJs = join(outDir, "verify-sprite-nodes.js");
+tslShot = join(outDir, "sprite-nodes.png");
+await bundleScript(
+  `
+import * as THREE from "three/webgpu";
+import { vec2, vec3, vec4, float, step, uniform, uv, instanceIndex, instancedBufferAttribute, attribute, userData, range } from "three/tsl";
+import { ThreeRTRenderer } from "@threert/three/tsl";
+
+const renderer = new ThreeRTRenderer({ antialias: true });
+renderer.setPixelRatio(1);
+renderer.setSize(window.innerWidth, window.innerHeight);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+const camera = new THREE.PerspectiveCamera(30, window.innerWidth / window.innerHeight, 0.1, 100);
+camera.position.set(0, 0, 6);
+camera.lookAt(0, 0, 0);
+const rowY = [1.2, 0.4, -0.4, -1.2];
+const x = (column) => (column - 2) * 1.1;
+const quads = (set, options = {}) => { const m = new THREE.SpriteNodeMaterial({ transparent: false, ...options }); set(m); return m; };
+const at = (object, column, row) => { object.position.set(x(column), rowY[row], 0); scene.add(object); return object; };
+const index = float(instanceIndex);
+
+// Row 0, columns 0 to 2: one sprite drawn three times, each quad placed (in the sprite's own space) and coloured by
+// an attribute of each instance.
+{
+  const places = new THREE.InstancedBufferAttribute(new Float32Array([x(0), 0, 0, x(1), 0, 0, x(2), 0, 0]), 3);
+  const colours = new THREE.InstancedBufferAttribute(new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]), 3);
+  const s = new THREE.Sprite(quads((m) => { m.positionNode = instancedBufferAttribute(places); m.colorNode = vec4(instancedBufferAttribute(colours), 1); m.scaleNode = uniform(0.7); }));
+  s.count = 3;
+  s.position.y = rowY[0];
+  scene.add(s);
+}
+// Column 3: a wide quad (scaleNode) turned a quarter by a uniform changed while running (rotationNode).
+const quarter = uniform(0);
+at(new THREE.Sprite(quads((m) => { m.scaleNode = vec2(0.7, 0.2); m.rotationNode = quarter; m.colorNode = vec4(1, 0, 1, 1); })), 3, 0);
+// Column 4: two quads by the instance's index, the lower yellow, the upper cyan.
+at(new THREE.Sprite(quads((m) => { m.positionNode = vec3(0, index.mul(0.4).sub(0.2), 0); m.scaleNode = vec2(0.3, 0.3); m.colorNode = vec4(step(index, 0.5), 1, step(0.5, index), 1); })), 4, 0).count = 2;
+
+// Row 1, columns 0 to 2: three sprites of one material, each tinted and turned by its own userData (the first is
+// wide and turned a quarter). Column 3: one whose userData changes while running.
+const own = quads((m) => { m.rotationNode = userData("turn", "float"); m.colorNode = vec4(userData("tint", "color"), 1); });
+const each = (column, tint, turn, sx, sy) => { const s = new THREE.Sprite(own); s.userData = { tint: new THREE.Color(...tint), turn }; s.scale.set(sx, sy, 1); return at(s, column, 1); };
+each(0, [1, 0, 0], Math.PI / 2, 0.7, 0.2);
+each(1, [0, 1, 0], 0, 0.7, 0.7);
+each(2, [0, 0, 1], 0, 0.7, 0.7);
+const changes = each(3, [0, 1, 0], 0, 0.7, 0.7);
+// Column 4: a quad placed by a positionNode in the space of its parent, which is twice the size and moves while running.
+const moved = new THREE.Group();
+moved.position.set(x(4) - 0.5, rowY[1], 0);
+moved.scale.setScalar(2);
+moved.add(new THREE.Sprite(quads((m) => { m.positionNode = vec3(0.1, 0, 0); m.scaleNode = vec2(0.125, 0.125); m.colorNode = vec4(1, 1, 1, 1); })));
+scene.add(moved);
+
+// Row 2, columns 0 and 1: a mesh drawn twice (count), its quad its geometry's: wide and low.
+at(new THREE.Mesh(new THREE.PlaneGeometry(0.7, 0.2), quads((m) => { m.positionNode = vec3(index.mul(1.1), 0, 0); m.colorNode = vec4(step(index, 0.5), 0, step(0.5, index), 1); })), 0, 2).count = 2;
+// Column 2: an instanced mesh whose geometry is off its origin (the quad is right of where it is held); its
+// instance's matrix is not the quad's.
+{
+  const g = new THREE.PlaneGeometry(0.3, 0.6);
+  g.translate(0.15, 0, 0);
+  const copies = new THREE.InstancedMesh(g, quads((m) => { m.colorNode = vec4(0, 1, 0, 1); }), 1);
+  copies.setMatrixAt(0, new THREE.Matrix4().makeTranslation(0, 5, 0));
+  at(copies, 2, 2);
+}
+// Column 3: a mesh of an instanced geometry: as many quads as the geometry says, placed and coloured by its
+// attributes by name (the third, white, is not drawn).
+{
+  const g = new THREE.InstancedBufferGeometry().copy(new THREE.PlaneGeometry(0.3, 0.3));
+  g.instanceCount = 2;
+  g.setAttribute("offset", new THREE.InstancedBufferAttribute(new Float32Array([0, -0.2, 0, 0, 0.2, 0, -0.45, 0, 0]), 3));
+  g.setAttribute("tint", new THREE.InstancedBufferAttribute(new Float32Array([1, 1, 0, 0, 1, 1, 1, 1, 1]), 3));
+  at(new THREE.Mesh(g, quads((m) => { m.positionNode = attribute("offset", "vec3"); m.colorNode = vec4(attribute("tint", "vec3"), 1); })), 3, 2);
+}
+// Column 4: a size on screen (sizeAttenuation: false), placed far behind the panels by a positionNode.
+{
+  const s = new THREE.Sprite(quads((m) => { m.positionNode = vec3(x(4) * 16 / 6, rowY[2] * 16 / 6, 0); m.scaleNode = vec2(0.1, 0.1); m.colorNode = vec4(0, 1, 1, 1); }, { sizeAttenuation: false }));
+  s.position.z = -10;
+  scene.add(s);
+}
+
+// Row 3, column 0: range(): sixty quads about a place, each with a green of its own (a value of each instance that
+// three.js makes of the instance's index and a seed of the object).
+at(new THREE.Mesh(new THREE.PlaneGeometry(1, 1), quads((m) => {
+  m.positionNode = range(new THREE.Vector3(-0.2, -0.05, 0), new THREE.Vector3(0.2, 0.05, 0));
+  m.scaleNode = uniform(0.3);
+  m.colorNode = vec4(range(new THREE.Color(0, 0.6, 0), new THREE.Color(0, 1, 0)).rgb, 1);
+})), 0, 3).count = 60;
+// Column 1: a blended one. Column 2: one cut out by its opacityNode, its left half left.
+at(new THREE.Sprite(quads((m) => { m.scaleNode = vec2(0.7, 0.7); m.colorNode = vec4(1, 1, 0, 1); }, { transparent: true })), 1, 3);
+at(new THREE.Sprite(quads((m) => { m.scaleNode = vec2(0.7, 0.7); m.colorNode = vec4(1, 0, 0, 1); m.opacityNode = step(uv().x, 0.5); }, { alphaTest: 0.5 })), 2, 3);
+// Column 3: an attribute changed while running (blue -> green). Column 4: a count changed while running (one quad,
+// then a second above it).
+const paint = new THREE.InstancedBufferAttribute(new Float32Array([0, 0, 1]), 3);
+at(new THREE.Sprite(quads((m) => { m.scaleNode = vec2(0.7, 0.7); m.colorNode = vec4(instancedBufferAttribute(paint), 1); })), 3, 3);
+const more = at(new THREE.Sprite(quads((m) => { m.positionNode = vec3(0, index.mul(0.4).sub(0.2), 0); m.scaleNode = vec2(0.3, 0.3); m.colorNode = vec4(1, 1, 1, 1); })), 4, 3);
+
+let frame = 0;
+renderer.setAnimationLoop(() => {
+  if (frame === 10) {
+    quarter.value = Math.PI / 2;
+    changes.userData.tint.setRGB(1, 0, 1);
+    moved.position.x = x(4);
+    paint.setXYZ(0, 0, 1, 0);
+    paint.needsUpdate = true;
+    more.count = 2;
+  }
+  renderer.render(scene, camera);
+  frame++;
+});
+`,
+  quadsJs
+);
+runShot(bin, rt, quadsJs, tslShot, ["--size", "640x360@1", "--spp", "4", "--frames", "30"], outDir);
+tslPng = PNG.sync.read(readFileSync(tslShot));
+expectColour("a sprite drawn three times, the first by its attributes (red)", at(0, 0), [0]);
+expectColour("the second (green)", at(1, 0), [1]);
+expectColour("the third (blue)", at(2, 0), [2]);
+expectColour("a wide quad turned a quarter by a uniform changed while running, above its middle (magenta)", at(3, 0, 0, 0.27), [0, 2]);
+expectDark("a wide quad turned a quarter by a uniform changed while running, its side", at(3, 0, 0.27));
+expectColour("two quads by the instance's index, the lower (yellow)", at(4, 0, 0, -0.2), [0, 1]);
+expectColour("two quads by the instance's index, the upper (cyan)", at(4, 0, 0, 0.2), [1, 2]);
+expectColour("a sprite tinted and turned by its userData, above its middle (red)", at(0, 1, 0, 0.27), [0]);
+expectDark("a sprite turned by its userData, its side", at(0, 1, 0.27));
+expectColour("the next sprite of the material, by its own userData (green)", at(1, 1), [1]);
+expectColour("the third (blue)", at(2, 1), [2]);
+expectColour("a sprite whose userData changed while running (green -> magenta)", at(3, 1), [0, 2]);
+expectColour("a quad under a parent moved while running, where it is (white)", at(4, 1, 0.2), [0, 1, 2]);
+expectDark("a quad under a parent moved while running, where it was", at(4, 1, -0.3));
+expectColour("a mesh drawn twice, the first quad (red)", at(0, 2), [0]);
+expectColour("a mesh's quad is its geometry's: its side (red)", at(0, 2, 0.27), [0]);
+expectDark("a mesh's quad is its geometry's: above it", at(0, 2, 0, 0.27));
+expectColour("a mesh drawn twice, the second quad (blue)", at(1, 2), [2]);
+expectColour("an instanced mesh whose geometry is off its origin, right of where it is held (green)", at(2, 2, 0.15), [1]);
+expectDark("an instanced mesh whose geometry is off its origin, left of where it is held", at(2, 2, -0.15));
+expectColour("an instanced geometry's first quad, by its attributes by name (yellow)", at(3, 2, 0, -0.2), [0, 1]);
+expectColour("an instanced geometry's second quad (cyan)", at(3, 2, 0, 0.2), [1, 2]);
+expectDark("an instanced geometry's third instance, past its instanceCount", at(3, 2, -0.45));
+expectColour("a size on screen placed by a positionNode, far behind (cyan)", at(4, 2, 0.2), [1, 2]);
+expectDark("a size on screen, past its size", at(4, 2, 0.42));
+expectColour("range(): quads spread to the right of the mesh (green)", at(0, 3, 0.2), [1]);
+expectColour("range(): quads spread to the left of the mesh (green)", at(0, 3, -0.2), [1]);
+expectDark("range(): past where the quads are spread", at(0, 3, 0.5));
+expectColour("a blended quad (yellow)", at(1, 3), [0, 1]);
+expectColour("a quad cut out by its opacityNode, the half left (red)", at(2, 3, -0.17), [0]);
+expectDark("a quad cut out by its opacityNode, the half cut", at(2, 3, 0.17));
+expectColour("an attribute changed while running (blue -> green)", at(3, 3), [1]);
+expectColour("a count changed while running, the first quad (white)", at(4, 3, 0, -0.2), [0, 1, 2]);
+expectColour("a count changed while running, the second quad (white)", at(4, 3, 0, 0.2), [0, 1, 2]);
+console.log(`[check:path] 6/6 sprite node materials as particle functions OK: ${tslShot} (attributes and the index of each instance, scale and turn, userData of each object, a parent, a mesh's and an instanced mesh's quads, an instanced geometry, a size on screen, range(), blended and cut out, a uniform, userData, an attribute and a count changed while running)`);
