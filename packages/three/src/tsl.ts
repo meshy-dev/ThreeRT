@@ -90,8 +90,7 @@ const TO_ENGINE_UV = "fn engine_uv ( uv : vec2<f32> ) -> vec2<f32> { return vec2
 /**
  * Where a point of a `THREE.Points` is in its object's space: the particle's centre (the pivot the engine gives a
  * hit on a particle) taken back by the object's matrix. A helper of the function that reads it, as the kernel's
- * `object_local_position` is of the hit's own place: Metal's compiler fails on the translucency pass's kernel where a
- * material function calls `object_local_point` itself at more than one place.
+ * `object_local_position` is of the hit's own place.
  */
 const POINT_PLACE = "fn point_place ( i : MatIn ) -> vec3<f32> { return object_local_point( i, i.op ); }\n";
 

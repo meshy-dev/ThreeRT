@@ -56,6 +56,7 @@ renderer.setAnimationLoop(() => {
   - Morph targets (`morphAttributes.position`, `morphAttributes.normal`, `morphTargetInfluences`).
   - `THREE.Points` (`PointsMaterial`: `size`, `sizeAttenuation`, `color`, `map`, `vertexColors`, `opacity` / `transparent`, `alphaTest`; the geometry's index and `drawRange`), a quad each point of three.js's size, and a `PointsNodeMaterial`'s nodes on a `Points`, a sprite, a mesh or an instanced mesh. See [Points](#points).
   - `THREE.Line` / `LineSegments` / `LineLoop` (`LineBasicMaterial`), automatically tessellated into ray-traceable 3D ribbons.
+  - Fat lines, `LineSegments2` / `Line2` / `Wireframe` (examples/jsm/lines) with a `LineMaterial` or a `Line2NodeMaterial`: `linewidth` in pixels or in the world's units, round ends and joints, dashes, each end's colour. See [Fat lines](#fat-lines).
   - `THREE.Sprite` (`SpriteMaterial`: `color`, `map`, `opacity` / `transparent`, `alphaTest`, `rotation`, `sizeAttenuation`; the sprite's `center`, its world position and scale), and a `SpriteNodeMaterial`'s quads on a sprite, a mesh or an instanced mesh, placed by its `positionNode`, `scaleNode` and `rotationNode` and drawn `count` times. See [Sprites](#sprites).
 - **Materials & textures**:
   - `MeshStandardMaterial` & `MeshPhysicalMaterial` (`color`, `roughness`, `metalness`, `ior`, `transmission`, `opacity`/`transparent`, `alphaTest`, `clearcoat`, `clearcoatRoughness`, `sheen`, `sheenColor`, `sheenRoughness`, `emissive`, `emissiveIntensity`, `side`, `flatShading`, and `map` / `normalMap` / `roughnessMap` / `metalnessMap` / `aoMap` / `emissiveMap` + UV `offset`/`repeat`/`rotation`).
@@ -125,6 +126,24 @@ A `PointsNodeMaterial` is compiled as a [sprite node material](#quads-placed-by-
 - **On a sprite, a mesh or an instanced mesh** it is three.js's way to points of a size with its WebGPU backend: the object is drawn `count` times, a quad each time, placed by `positionNode` (see [Quads placed by nodes](#quads-placed-by-nodes)). A mesh's quad is its geometry's extent, in units of the point's size.
 
 three.js's `WebGPURenderer` draws a `THREE.Points` one pixel wide whatever its material says, since WebGPU has no points of a size. Here a `Points` has its `size` and `sizeNode` with either kind of material, as three.js's `WebGLRenderer` gives a `PointsMaterial` its `size`.
+
+## Fat lines
+
+three.js's lines of a width (`LineSegments2`, `Line2`, `Wireframe`: a mesh whose geometry is a `LineSegmentsGeometry`) are drawn as three.js draws them, by what their material says: `color`, `linewidth`, `worldUnits`, `dashed`, `dashSize`, `gapSize`, `dashScale` (`scale` on a `Line2NodeMaterial`), `dashOffset`, `vertexColors`, `opacity` / `transparent`; and the geometry's `instanceCount`, the segments drawn. Lit by nothing; a `transparent` one is blended over what is behind it, any other is a surface of the scene that casts a shadow where the object's `castShadow` is set.
+
+- **A width in pixels** (the default) is in the renderer's logical pixels, whatever the pixel ratio and whatever resolution is traced. A segment is every pixel within half the width of it, so its ends are round and the segments of a `Line2` meet in a round joint. It is as wide at its far end as at its near one. A dashed line has no round ends: its dashes are cut square. A segment that reaches behind the camera is drawn as far as the near plane.
+- **A width in the world's units** (`worldUnits: true`) is the same from anywhere, and not the object's scale. Each segment is a round tube with half a ball at each end, geometry that stands in the scene: rays other than the camera's see it as it is. A dashed one is, as three.js draws it, a flat band with square ends that faces the view.
+- **Each end's colour** (`vertexColors`, the geometry's `setColors`): a `LineMaterial` goes from one to the other along the segment, a `Line2NodeMaterial` shows each over its half, which is how three.js's two renderers draw the same geometry.
+
+The segments of an object are one particle system of the engine, a quad each that is placed on the GPU every frame where the segment is on the screen and cut to its outline where it is shaded. The tubes of a width in the world's units are a mesh: 144 triangles a segment.
+
+- **What a change costs.** Segments that move, or other colours or distances along the line (`needsUpdate` on the geometry's attributes), send the system's rows, in place. `linewidth`, `instanceCount`, the dashes (`dashSize`, `gapSize`, `dashScale`, `dashOffset`), the renderer's size and the camera's projection are parameters, in place too: dashes that run along a line cost a material's parameters a frame. A new line, and one whose geometry gets another number of segments, build the scene again once. Tubes are made again, in place, when their segments, the number drawn, the width, the colours or the object's scale change.
+- **What a frame costs.** On an Apple M4 at 1280 x 720, in a scene that takes 17 ms a frame without them: 10 000 segments 3 pixels wide add 4 ms, 100 000 add 46 ms; 10 000 tubes add 17 ms, 100 000 (14 million triangles, 6 s to make) 48 ms. Lines by the hundred thousand are not real-time ones here.
+- Rays other than the camera's see a width in pixels as its quads face the camera.
+
+Not drawn of a fat line: a `Line2NodeMaterial`'s nodes (`colorNode`, `offsetNode`, `dashScaleNode`, `dashSizeNode`, `gapSizeNode` and the others): the material is drawn by its properties, and the renderer says so once. `alphaToCoverage`, and `resolution` (the renderer's size is what counts). Lines that blend are blended in linear light, each over what is behind it: three.js's `WebGLRenderer` blends the display's values, and its `WebGPURenderer` does not blend a line over another segment of the same object.
+
+`THREE.Line`, `LineSegments` and `LineLoop` are not these: three.js draws them one pixel wide, and here they are ribbons of a width in the world (the renderer's `lineThickness`, 0.006 by default, times the material's `linewidth`).
 
 ## Path-Tracing Addons
 

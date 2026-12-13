@@ -953,3 +953,50 @@ test("the renderer draws an object of a sprite node material as quads: a particl
   assert.deepEqual(objects().map((o) => [o.id, o.desc.emitter.params.slice(...(o.id === clouds[0]!.id ? [2, 4] : [8, 10]))]), [[clouds[0]!.id, [1, 2]], [clouds[1]!.id, [1, 2]]]);
   assert.deepEqual(calls.filter((c) => ["particleData", "particleFunction", "remove"].includes(c.op)), []);
 });
+
+test("a fat line of a Line2NodeMaterial is drawn by its properties: each end's colour over its half, and its nodes said once not to be compiled", async () => {
+  const { LineSegments2 } = await import("three/examples/jsm/lines/webgpu/LineSegments2.js");
+  const { LineSegmentsGeometry } = await import("three/examples/jsm/lines/LineSegmentsGeometry.js");
+  const calls: { op: string; args: unknown[] }[] = [];
+  const engine = new Proxy({}, { get: (_t, op) => (op === "then" ? undefined : (...args: unknown[]) => { calls.push({ op: String(op), args }); }) }) as unknown as PathEngine;
+  const renderer = new NodeRenderer({ engine });
+  renderer.setSize(800, 400, false);
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(60, 2, 0.1, 100);
+  camera.position.set(0, 0, 5);
+  const geometry = new LineSegmentsGeometry();
+  geometry.setPositions([0, 0, 0, 1, 0, 0]);
+  geometry.setColors([1, 0, 0, 0, 0, 1]);
+  const material = new THREE.Line2NodeMaterial({ color: 0xffffff, linewidth: 4, vertexColors: true, dashed: true, dashSize: 0.3, gapSize: 0.1 });
+  // (A `Line2NodeMaterial` names the dashes' scale `scale`.)
+  (material as unknown as { scale: number }).scale = 2;
+  scene.add(new LineSegments2(geometry, material));
+  const said: string[] = [];
+  const warn = console.warn;
+  console.warn = (...a: unknown[]) => { said.push(a.join(" ")); };
+  try {
+    renderer.render(scene, camera);
+    assert.deepEqual(said, [], "a line material without nodes of its own says nothing");
+    type System = Extract<ObjectDesc, { kind: "particles" }>;
+    const system = calls.filter((c) => c.op === "object").map((c) => c.args[1] as ObjectDesc).find((o) => o.kind === "particles") as System;
+    assert.ok(system.count === 1 && system.emitter.id === "three_lines");
+    assert.deepEqual(system.emitter.params.slice(0, 3), [4, 1, 1]);
+    const sent = () => calls.filter((c) => c.op === "material" && c.args[0] === system.material).map((c) => c.args[1] as MaterialDesc).at(-1)!;
+    // Dashed, the colours each over its half (2), the dashes' size, gap, scale and offset.
+    assert.ok(sent().unlit === true && sent().alphaTest === 0.5 && sent().shader?.id === "three_line_shape", JSON.stringify(sent()));
+    assert.deepEqual(sent().shader!.params.slice(0, 7), [1, 2, 0.3, 0.1, 2, 0, 0]);
+    assert.equal(calls.filter((c) => c.op === "shader").length, 1, "its nodes are not compiled: the lines' function alone");
+    assert.match(flat(String(calls.find((c) => c.op === "shader")!.args[1])), /if \(m\.mp\[0\]\.y > 1\.5\) \{ q_c = select\(q_c1, q_c0, q_g < 0\.5\); \}/);
+    // A node of its own: not compiled, and said once.
+    material.colorNode = vec4(1, 0, 0, 1);
+    material.needsUpdate = true;
+    renderer.render(scene, camera);
+    renderer.render(scene, camera);
+    assert.equal(said.length, 1);
+    assert.match(said[0]!, /colorNode of the line material .* is not compiled: a fat line is drawn by its material's properties/);
+    assert.equal(calls.filter((c) => c.op === "shader").length, 1);
+  } finally {
+    console.warn = warn;
+  }
+  renderer.dispose();
+});
