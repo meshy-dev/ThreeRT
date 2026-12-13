@@ -2873,6 +2873,35 @@ lights the fog on the other. Reflections have the fog's attenuation and ambient 
 particles are lit by the cache's voxels, not by it. The cells behind what the picture shows are lit like the rest.
 Not checked on Vulkan, nor in a browser (both of its modules build).
 
+**A joint denoiser has the fog's light as its overlay (2026-12-13, after it).** The entry above left the camera
+rays' samples of the fog with the reconstructions that take the raw signal. Under MetalFX's denoised scaler a night
+street in fog (an M4, 1280 x 720, render scale 0.5) showed what that costs: the far fronts in speckle (their change
+from frame to frame 11 to 13 of 255 where the built-in reconstruction has 4 to 5), a walker forty metres off
+dissolved in it, and the haze mostly gone (between the towers 21 of 255 for 63): a sample next to a sign is rare
+and bright, and that denoiser does not gather it. The street without its fog had none of the speckle. Before the
+sky, which is that denoiser's overlay and is not denoised at all, the samples showed as they are: at one sample a
+frame the same half of the tiles has one every frame, so a tile read twice the fog's light and the next one none
+(`fog/scatter-sky-radiance-joint-live`, one 8 x 8 block: 0.6026 for 0.3183).
+
+Under a joint denoiser the fog's light is the volume's now too: no camera ray samples it, `compose` keeps the
+sample's share beside the sample, and `rc_joint_inputs` hands it over as overlay (premultiplied: added over the
+surface the provider denoises; with the sky where the sky is the overlay). `off` keeps the camera ray's sample.
+
+- The street: between the towers 21 -> 64 of 255 (built-in 63), a far tower 41 -> 72 (72), the far street's end
+  91 -> 117 (115); the far fronts' change from frame to frame 11.2 / 12.9 / 13.2 -> 6.9 / 8.0 / 10.1 (built-in 3.8 /
+  3.8 / 5.3; the provider's picture is the sharper one, and a walking camera moves what is sharp).
+- The frame's passes, each timed, 29.5 - 31.3 -> 26.9 - 29.3 ms over four views (the paths 10.2 -> 6.8: the camera
+  rays' samples; the volume's three passes 0.5). In a window the frame is 29.0 ms with the provider's own time in it.
+- Tests: `fog/scatter-sky-joint-live` (before a black wall: 0.4614 for 0.4609), `fog/scatter-sky-radiance-joint-live`
+  (0.3184), `fog/scatter-stripes-joint-live` (0.1488 for 0.1444). Where the platform has no such denoiser they run
+  under the built-in reconstruction.
+- Found on the way: before an upright white wall that denoiser read a sixth over (0.5352 for the ratio 0.4609;
+  handed the whole frame as overlay 0.4639). Of the sun's disc the upper half grazes such a wall, a thousandth of
+  a nit in rare samples, and the denoiser makes 0.023 nits of them. Its own, not the fog's: the test's wall is black.
+
+Not done: a provider of another vendor was not run (the overlay's colour is taken to be premultiplied, as MetalFX
+takes it).
+
 **Generated frames are shown by the display's clock (2026-12-13, after it).** With `frameGeneration: 2x` the
 night street of the entry above stuttered in the window with no frame dropped, and the window's title said 30
 frames a second where 15 were rendered. Measured in the window (an M4, a 60 Hz display, 1280 x 720, the camera

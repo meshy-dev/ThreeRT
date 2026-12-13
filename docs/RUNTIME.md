@@ -1918,9 +1918,9 @@ aerial haze is; its sampled scattering from lights is kept in a volume of the vi
 attenuation is still the path's.
 
 **The fog's volume.** The light the fog scatters towards the camera on the way to a surface is not the surface's.
-Wherever a frame filters and composes its lighting (every reconstruction but `off` and a joint provider, which take
-the raw signal with that light in it, a sample a camera ray as offline; not in a view mode) no camera ray samples
-it: it is kept in a volume of the view's own, the frustum in cells. A cell is a tile of 16 output pixels (the
+Wherever a frame filters and composes its lighting, and under a joint denoiser (every reconstruction but `off`,
+which shows the raw signal with that light in it, a sample a camera ray as offline; not in a view mode), no camera
+ray samples it: it is kept in a volume of the view's own, the frustum in cells. A cell is a tile of 16 output pixels (the
 volume is a little wider than the picture each way, so a cell a turning camera brings in has a history) between two
 view distances; there are 48 slices, their distance growing with the square of the slice, out to the fog's
 volumetric range or 128 m. The kernel's `fog_cells` lights a quarter of the cells a frame (all of them in a frame
@@ -1931,7 +1931,9 @@ volume") keeps each cell's history where the cell was under the previous camera 
 while the scene's lighting changes: the air does not move with a surface, so nothing is lost behind a thing that
 passes), sums each column from the camera outward with the fog's own transmittance, the cells smoothed across
 columns (`fog_march`), and `gcompose` and `compose` read the sum at the pixel's own distance: before the sky as
-before a wall, with no albedo taken out of it or put under it, and a pole has the air before the pole. Past the
+before a wall, with no albedo taken out of it or put under it, and a pole has the air before the pole. A joint
+denoiser has it as its overlay, which it scales and does not denoise (reconstruction.wgsl `rc_joint_inputs`: added
+over the surface it denoises, the sky's own with the sky). Past the
 volume's reach the fog is taken to be lit as the column's last cell is. Its cost does not follow the render scale:
 1.1 ms of a 31.6 ms frame at 1280 × 720 on an M4 (the cells' light 0.85), and 8 MB there beside the records' slot
 (16 bytes an output pixel). Tests: `fog/scatter-sky`, `fog/scatter-stripes`, their `-live` forms and at half the

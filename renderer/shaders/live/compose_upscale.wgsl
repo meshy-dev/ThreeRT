@@ -35,8 +35,13 @@ fn compose(@builtin(global_invocation_id) gid: vec3<u32>) {
     let em_c = finite_or_zero(em0 / max(L.misc2.w, 1.0));
     var c = lighting * m_tr + em_c + direct_in[q].rgb;
     // (The fog's light before the surface, where it has its volume: `fog_up` left this sample's in `fb`, which this
-    // pass writes below.)
-    if (fog_on()) { c += fb[q].rgb * m_tr; }
+    // pass writes below. For a joint denoiser, which takes the samples as they are, it is kept beside the sample
+    // too, in `fa`: that denoiser has it as its overlay, reconstruction.wgsl `rc_joint_inputs`.)
+    if (fog_on()) {
+        let fog_light = fb[q].rgb * m_tr;
+        if (L.mode.w == 1u) { fa[q] = vec4<f32>(fog_light, 0.0); }
+        c += fog_light;
+    }
     let sp = sample_pos(i32(gid.x), i32(gid.y));
     let dir = ray_dir(L.cur, sp.x, sp.y);
     var p = L.cur.pos.xyz + dir * 1.0e6;
@@ -300,8 +305,10 @@ fn fog_at(uv: vec2<f32>, far: f32) -> vec3<f32> {
 fn fog_up(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!fog_on() || gid.x >= L.isz.x || gid.y >= L.isz.y) { return; }
     let q = gid.y * L.isz.x + gid.x;
-    // (The first-hit distance as `dtemporal` left it, `traced_surface`: a sixth of a sample to read.)
-    let t = traced_surface(q).w;
+    // (The first-hit distance as `dtemporal` left it, `traced_surface`: a sixth of a sample to read. Where the
+    // samples are taken as they are, no pass has left it: the sample's own.)
+    var t: f32;
+    if (L.mode.w == 1u) { t = sample_px[q].color.w; } else { t = traced_surface(q).w; }
     let sp = sample_pos(i32(gid.x), i32(gid.y));
     let far = select(FOG_SKY, t * dot(ray_dir(L.cur, sp.x, sp.y), L.cur.fwd.xyz), t > 0.0);
     fb[q] = vec4<f32>(fog_at(sp / vec2<f32>(f32(L.size.x), f32(L.size.y)), far), 0.0);

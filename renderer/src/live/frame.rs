@@ -334,11 +334,13 @@ impl LiveCore {
         // composed from both and kept in a history of its own (live.wgsl `gcompose`, `gupscale`).
         let decoupled = reconstruction.composes_output() && (iw, ih) != (w, h) && self.view_mode == 0;
         // The fog's scattered light in a volume of the view's own (live.wgsl "The fog's volume"), in a scene whose fog
-        // scatters light: wherever the frame's lighting is filtered and composed here (a raw signal keeps the light
-        // in the sample, a view mode shows the traced grid's buffers as the kernel left them). Its cells' records
-        // are the last of the direct light's buffer: after the guides, and the medium's in a scene that has media,
-        // where the output is composed from them, else after the traced pixels' direct light.
-        let fog = self.sc.up.kernel.features & gpu::F_VOLUME != 0 && !reconstruction.raw_signal() && self.view_mode == 0;
+        // scatters light: wherever the frame's lighting is filtered and composed here, and where a joint denoiser
+        // takes it (which has the fog's light as its overlay, not in the signal it denoises: reconstruction.wgsl
+        // `rc_joint_inputs`). `off` keeps the light in the sample, and a view mode shows the traced grid's buffers as
+        // the kernel left them. Its cells' records are the last of the direct light's buffer: after the guides, and
+        // the medium's in a scene that has media, where the output is composed from them, else after the traced
+        // pixels' direct light.
+        let fog = self.sc.up.kernel.features & gpu::F_VOLUME != 0 && (!reconstruction.raw_signal() || reconstruction.guides()) && self.view_mode == 0;
         let guides_end: u32 = if !decoupled { 1 } else if self.sc.up.kernel.features & gpu::F_MEDIA != 0 { 4 } else { 3 };
         let fog_slot = guides_end;
         self.ensure_direct((guides_end + fog as u32) as u64);
