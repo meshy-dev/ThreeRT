@@ -1017,8 +1017,60 @@ test("a fat line of a Line2NodeMaterial is drawn by its properties: each end's c
     renderer.render(scene, camera);
     renderer.render(scene, camera);
     assert.equal(said.length, 1);
-    assert.match(said[0]!, /colorNode of the line material .* is not compiled: a fat line is drawn by its material's properties/);
+    assert.match(said[0]!, /colorNode of the line material .* is not compiled: a line is drawn by its material's properties \(color, linewidth, the dashes, vertexColors, opacity\)/);
     assert.equal(calls.filter((c) => c.op === "shader").length, 1);
+  } finally {
+    console.warn = warn;
+  }
+  renderer.dispose();
+});
+
+test("a thin line of a node material is drawn by its properties: a LineDashedNodeMaterial's dashes, and its nodes said once not to be compiled", () => {
+  const calls: { op: string; args: unknown[] }[] = [];
+  const engine = new Proxy({}, { get: (_t, op) => (op === "then" ? undefined : (...args: unknown[]) => { calls.push({ op: String(op), args }); }) }) as unknown as PathEngine;
+  const renderer = new NodeRenderer({ engine });
+  renderer.setSize(800, 400, false);
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(60, 2, 0.1, 100);
+  camera.position.set(0, 0, 5);
+  const geometry = new THREE.BufferGeometry().setAttribute("position", new THREE.Float32BufferAttribute([0, 0, 0, 3, 0, 0, 3, 4, 0], 3));
+  const material = new THREE.LineDashedNodeMaterial({ color: 0x00ff00, dashSize: 0.5, gapSize: 0.25, scale: 2 });
+  material.dashOffset = 0.125;
+  const line = new THREE.Line(geometry, material);
+  line.computeLineDistances();
+  scene.add(line);
+  const said: string[] = [];
+  const warn = console.warn;
+  console.warn = (...a: unknown[]) => { said.push(a.join(" ")); };
+  try {
+    renderer.render(scene, camera);
+    assert.deepEqual(said, [], "a line material without nodes of its own says nothing");
+    type System = Extract<ObjectDesc, { kind: "particles" }>;
+    const system = calls.filter((c) => c.op === "object").map((c) => c.args[1] as ObjectDesc).find((o) => o.kind === "particles") as System;
+    assert.ok(system.count === 2 && system.emitter.id === "three_lines");
+    // A pixel wide, dashed, both segments drawn.
+    assert.deepEqual(system.emitter.params.slice(0, 3), [1, 1, 2]);
+    const sent = () => calls.filter((c) => c.op === "material" && c.args[0] === system.material).map((c) => c.args[1] as MaterialDesc).at(-1)!;
+    // Its colour, lit by nothing; dashed, no colours of the geometry's, the dashes' size, gap, scale and offset.
+    assert.ok(sent().unlit === true && sent().alphaTest === 0.5 && sent().shader?.id === "three_line_shape", JSON.stringify(sent()));
+    assert.deepEqual(sent().color, [0, 1, 0]);
+    assert.deepEqual(sent().shader!.params.slice(0, 7), [1, 0, 0.5, 0.25, 2, 0.125, 0]);
+    assert.equal(calls.filter((c) => c.op === "shader").length, 1, "the lines' function alone");
+    // A node of its own: not compiled, and said once. So for a `LineBasicNodeMaterial`.
+    material.colorNode = vec4(1, 0, 0, 1);
+    material.needsUpdate = true;
+    const plain = new THREE.LineBasicNodeMaterial({ color: 0x0000ff });
+    plain.opacityNode = float(0.5);
+    scene.add(new THREE.LineSegments(geometry, plain));
+    renderer.render(scene, camera);
+    renderer.render(scene, camera);
+    assert.equal(said.length, 2);
+    assert.match(said[0]!, /colorNode of the line material .* is not compiled: a line is drawn by its material's properties \(color, the dashes, vertexColors, opacity\)/);
+    assert.match(said[1]!, /opacityNode of the line material .* is not compiled/);
+    assert.equal(calls.filter((c) => c.op === "shader").length, 1);
+    const other = calls.filter((c) => c.op === "object").map((c) => c.args[1] as ObjectDesc).filter((o) => o.kind === "particles").at(-1) as System;
+    const its = calls.filter((c) => c.op === "material" && c.args[0] === other.material).map((c) => c.args[1] as MaterialDesc).at(-1)!;
+    assert.ok(other.count === 1 && its.unlit === true && its.shader?.id === "three_line_shape" && its.shader.params[0] === 0, JSON.stringify(its));
   } finally {
     console.warn = warn;
   }

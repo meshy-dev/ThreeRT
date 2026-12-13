@@ -13,6 +13,11 @@
 // A width in the world's units (`worldUnits`) is the same from anywhere: those segments are geometry that stands, a
 // round tube each (`fatLineTubes`). A dashed one's are, as three.js draws them, flat bands that face the view with
 // square ends: quads of the same system as a width in pixels, as wide in the world.
+//
+// three.js's own lines (`THREE.Line`, `LineSegments`, `LineLoop`) are the same quads of the same system: three.js's
+// renderers draw them one pixel of the picture wide whatever the material's `linewidth` says, and so they are here.
+// Their segments are between the entries of the geometry's index (else its vertices) as the object's kind joins
+// them, their dashes a `LineDashedMaterial`'s by the geometry's `lineDistance`, their colours the geometry's `color`.
 
 import * as THREE from "three";
 import type { AttachedMaterialShader } from "./addons.ts";
@@ -22,8 +27,11 @@ import type { CompiledParticleFunction, NodeMaterialFrame } from "./types.ts";
 
 type Attribute = THREE.BufferAttribute | THREE.InterleavedBufferAttribute;
 
-/** What a fat line's material says of its lines, whichever of three.js's two it is (a `LineMaterial`, a `Line2NodeMaterial`). */
-export interface FatLineStyle {
+/**
+ * What a line's material says of its lines: a fat line's, whichever of three.js's two it is (a `LineMaterial`, a
+ * `Line2NodeMaterial`), or a thin line's (a `LineBasicMaterial`, a `LineDashedMaterial`, their node materials).
+ */
+export interface LineStyle {
   /** The width: logical pixels, or with `worldUnits` the world's units. */
   linewidth: number;
   worldUnits: boolean;
@@ -34,8 +42,8 @@ export interface FatLineStyle {
   dashOffset: number;
   /**
    * How a segment shows its two ends' colours, where the material shows the geometry's: from one to the other along
-   * it (a `LineMaterial`, as three.js's WebGL renderer draws it), or each over its half (a `Line2NodeMaterial`, as
-   * its WebGPU renderer does).
+   * it (a `LineMaterial`, as three.js's WebGL renderer draws it, and a thin line), or each over its half (a
+   * `Line2NodeMaterial`, as its WebGPU renderer does).
    */
   colors: "none" | "blend" | "halves";
 }
@@ -48,7 +56,7 @@ export function isFatLine(obj: THREE.Object3D): obj is THREE.Mesh {
 }
 
 /** A fat line's style as its material has it now (`geometry`: whose colours it may show). */
-export function fatLineStyle(material: THREE.Material | null | undefined, geometry: THREE.BufferGeometry): FatLineStyle {
+export function fatLineStyle(material: THREE.Material | null | undefined, geometry: THREE.BufferGeometry): LineStyle {
   const m = (material ?? {}) as { linewidth?: unknown; worldUnits?: unknown; dashed?: unknown; dashScale?: unknown; scale?: unknown; dashSize?: unknown; gapSize?: unknown; dashOffset?: unknown; vertexColors?: unknown; isLine2NodeMaterial?: boolean };
   const colored = m.vertexColors === true && geometry.getAttribute("instanceColorStart") !== undefined && geometry.getAttribute("instanceColorEnd") !== undefined;
   return {
@@ -88,14 +96,76 @@ export function fatLineVersion(geometry: THREE.BufferGeometry): string {
   return `${of("instanceStart")},${of("instanceEnd")},${of("instanceDistanceStart")},${of("instanceDistanceEnd")},${of("instanceColorStart")},${of("instanceColorEnd")}`;
 }
 
-/** The engine's particle function that places the segments of a fat line the view places: one whose width is in pixels, and a dashed one of the world's units. */
+/** Whether an object is one of three.js's own lines: a `THREE.Line`, a `LineSegments` or a `LineLoop`. */
+export function isThinLine(obj: THREE.Object3D): obj is THREE.Line {
+  return (obj as THREE.Line).isLine === true;
+}
+
+/**
+ * A thin line's style as its material has it now (`geometry`: whose colours it may show). Its width is one pixel of
+ * the picture, `pixelRatio` of which are a logical one: three.js's renderers draw these lines so, and do not read
+ * the material's `linewidth`. A `LineDashedMaterial`'s line is dashed (`scale`, `dashSize`, `gapSize`).
+ */
+export function thinLineStyle(material: THREE.Material | null | undefined, geometry: THREE.BufferGeometry, pixelRatio: number): LineStyle {
+  const m = (material ?? {}) as { isLineDashedMaterial?: boolean; isLineDashedNodeMaterial?: boolean; scale?: unknown; dashSize?: unknown; gapSize?: unknown; dashOffset?: unknown; vertexColors?: unknown };
+  return {
+    linewidth: 1 / (pixelRatio > 0 ? pixelRatio : 1),
+    worldUnits: false,
+    dashed: m.isLineDashedMaterial === true || m.isLineDashedNodeMaterial === true,
+    dashScale: number(m.scale, 1),
+    dashSize: number(m.dashSize, 3),
+    gapSize: number(m.gapSize, 1),
+    // (A `LineDashedNodeMaterial` has one; a `LineDashedMaterial` does not.)
+    dashOffset: number(m.dashOffset, 0),
+    colors: m.vertexColors === true && geometry.getAttribute("color") !== undefined ? "blend" : "none",
+  };
+}
+
+/**
+ * The segments three.js draws of a thin line's geometry, between the entries of its index (else its vertices) as
+ * the object's kind joins them: each to the next (a `THREE.Line`), two by two (a `LineSegments`), or each to the
+ * next and the last to the first (a `LineLoop`). `capacity`: all the geometry has, each a particle of the object's
+ * system; `drawn` of them from `first` are drawn (its `drawRange`). `ends(k)`: the two vertices the k-th is between.
+ * `version`: what changes when which vertices a segment is between does, other than by the index.
+ */
+export function thinLineSegments(line: THREE.Line): { capacity: number; first: number; drawn: number; ends: (k: number) => readonly [number, number]; version: string } {
+  const geometry = line.geometry;
+  const index = geometry.getIndex();
+  const position = geometry.getAttribute("position") as Attribute | undefined;
+  const entries = index ? index.count : (position?.count ?? 0);
+  const range = geometry.drawRange;
+  const start = Math.min(entries, Math.max(0, Math.floor(range.start) || 0));
+  const count = Number.isFinite(range.count) ? Math.min(entries - start, Math.max(0, Math.floor(range.count))) : entries - start;
+  const vertex = index ? (entry: number) => index.getX(entry) : (entry: number) => entry;
+  if ((line as THREE.LineSegments).isLineSegments === true) {
+    // Two by two from where the range starts: one that starts at an odd entry pairs them the other way (as many
+    // particles either way: the last of them may then have no second end, and is not drawn).
+    const odd = start & 1;
+    return { capacity: entries >> 1, first: (start - odd) >> 1, drawn: count >> 1, ends: (k) => [vertex(odd + 2 * k), vertex(odd + 2 * k + 1)], version: `segments:${odd}` };
+  }
+  if ((line as THREE.LineLoop).isLineLoop === true) {
+    // Each entry of the range to the next and its last to its first: which segments there are is the range's.
+    return { capacity: entries, first: 0, drawn: count > 1 ? count : 0, ends: (k) => [vertex(start + k), vertex(start + ((k + 1) % Math.max(count, 1)))], version: `loop:${start}:${count}` };
+  }
+  return { capacity: Math.max(0, entries - 1), first: start, drawn: Math.max(0, count - 1), ends: (k) => [vertex(k), vertex(k + 1)], version: "strip" };
+}
+
+/** What a thin line's segments are made of, as a string that changes when they do: its attributes' versions, and which vertices each is between. */
+export function thinLineVersion(line: THREE.Line): string {
+  const geometry = line.geometry;
+  const of = (name: string) => version(geometry.getAttribute(name) as Attribute | undefined);
+  const index = geometry.getIndex();
+  return `${of("position")},${index ? index.version : -1},${of("lineDistance")},${of("color")}:${thinLineSegments(line).version}`;
+}
+
+/** The engine's particle function that places the segments of a line the view places: one whose width is in pixels, and a dashed one of the world's units. */
 export const LINES_FUNCTION = "three_lines";
 
 /**
  * The body of the function (`o`: its `POut`). p[0]: the width in logical pixels, whether the line is dashed, how many
- * segments are drawn, the camera's near plane; p[1]: half the screen in logical pixels, and whether the width is in
- * the world's units instead; p[2]: the camera's projection across and up, and 1 where it is a perspective
- * (`pointLens`). A particle's rows: its start and its end, in the object's space.
+ * segments are drawn, the camera's near plane; p[1]: half the screen in logical pixels, whether the width is in
+ * the world's units instead, and the first segment drawn; p[2]: the camera's projection across and up, and 1 where
+ * it is a perspective (`pointLens`). A particle's rows: its start and its end, in the object's space.
  *
  * The quad holds the segment's outline on the screen: half the width to either side of it, and past each end (the
  * round caps; a dashed line has none). Half the width is a number of pixels, so under a perspective it is more of
@@ -113,7 +183,7 @@ const LINES_CODE = `    let q_right = cross(i.fwd, i.up);
     let q_persp = p[2].z > 0.5;
     var q_ds = dot(q_s - i.cam, i.fwd);
     var q_de = dot(q_e - i.cam, i.fwd);
-    var q_shown = f32(i.index) < p[0].z && p[0].x > 0.0;
+    var q_shown = f32(i.index) >= p[1].w && f32(i.index) < p[1].w + p[0].z && p[0].x > 0.0;
     var q_kept = 0.0;
     if (q_persp) {
         let q_near = p[0].w;
@@ -173,11 +243,108 @@ function hasDistances(geometry: THREE.BufferGeometry): boolean {
 }
 
 /**
- * The particle function of a fat line the view places: two rows of data a segment, its start and its end
- * in the object's space, each with its distance along the line (0 where the geometry has none); with `colors` two
- * more, the colour of each (linear).
+ * What a kind of line gives the function it is placed by: its style as its material has it now, which of its
+ * segments are drawn, and its segments as the particles' rows (`rows`: where a segment's start and its end are,
+ * each with its distance along the line, then their colours where `colors`), with what those are made of.
  */
-function linesFunction(colors: boolean): CompiledParticleFunction {
+interface LineSource {
+  style(frame: NodeMaterialFrame): LineStyle;
+  drawn(object: THREE.Object3D): { first: number; drawn: number };
+  rows(object: THREE.Object3D, count: number, colors: boolean): Float32Array;
+  version(object: THREE.Object3D): string;
+}
+
+/** A fat line: the segments of its `LineSegmentsGeometry`, the first `instanceCount` of them drawn. */
+const FAT: LineSource = {
+  style: (frame) => fatLineStyle(frame.material, (frame.object as THREE.Mesh).geometry),
+  drawn: (object) => ({ first: 0, drawn: fatLineSegments((object as THREE.Mesh).geometry).drawn }),
+  rows(object, count, colors) {
+    const g = (object as THREE.Mesh).geometry;
+    const rows = colors ? 4 : 2;
+    const out = new Float32Array(count * rows * 4);
+    const start = g.getAttribute("instanceStart") as Attribute | undefined;
+    const end = g.getAttribute("instanceEnd") as Attribute | undefined;
+    if (!start || !end) return out;
+    const distances = hasDistances(g);
+    const ds = distances ? (g.getAttribute("instanceDistanceStart") as Attribute) : undefined;
+    const de = distances ? (g.getAttribute("instanceDistanceEnd") as Attribute) : undefined;
+    const cs = colors ? (g.getAttribute("instanceColorStart") as Attribute | undefined) : undefined;
+    const ce = colors ? (g.getAttribute("instanceColorEnd") as Attribute | undefined) : undefined;
+    const n = Math.min(count, start.count, end.count);
+    for (let k = 0; k < n; k++) {
+      const at = k * rows * 4;
+      out[at] = start.getX(k);
+      out[at + 1] = start.getY(k);
+      out[at + 2] = start.getZ(k);
+      out[at + 3] = ds && k < ds.count ? ds.getX(k) : 0;
+      out[at + 4] = end.getX(k);
+      out[at + 5] = end.getY(k);
+      out[at + 6] = end.getZ(k);
+      out[at + 7] = de && k < de.count ? de.getX(k) : 0;
+      if (rows === 2) continue;
+      const has = cs !== undefined && ce !== undefined && k < cs.count && k < ce.count;
+      out[at + 8] = has ? cs.getX(k) : 1;
+      out[at + 9] = has ? cs.getY(k) : 1;
+      out[at + 10] = has ? cs.getZ(k) : 1;
+      out[at + 12] = has ? ce.getX(k) : 1;
+      out[at + 13] = has ? ce.getY(k) : 1;
+      out[at + 14] = has ? ce.getZ(k) : 1;
+    }
+    return out;
+  },
+  version: (object) => fatLineVersion((object as THREE.Mesh).geometry),
+};
+
+/**
+ * A thin line: the segments between its geometry's vertices (`thinLineSegments`), each end with the vertex's
+ * `lineDistance` (0 where the geometry has none: three.js draws such a dashed line whole) and its `color`.
+ */
+const THIN: LineSource = {
+  style: (frame) => thinLineStyle(frame.material, (frame.object as THREE.Line).geometry, (frame.renderer as { getPixelRatio(): number }).getPixelRatio()),
+  drawn: (object) => thinLineSegments(object as THREE.Line),
+  rows(object, count, colors) {
+    const line = object as THREE.Line;
+    const g = line.geometry;
+    const rows = colors ? 4 : 2;
+    const out = new Float32Array(count * rows * 4);
+    const position = g.getAttribute("position") as Attribute | undefined;
+    if (!position) return out;
+    const distance = g.getAttribute("lineDistance") as Attribute | undefined;
+    const color = colors ? (g.getAttribute("color") as Attribute | undefined) : undefined;
+    const segments = thinLineSegments(line);
+    const n = Math.min(count, segments.capacity);
+    for (let k = 0; k < n; k++) {
+      const [a, b] = segments.ends(k);
+      // (An entry of the index that is no vertex, or a segment past a loop's range: nothing to place.)
+      if (!(a >= 0 && a < position.count && b >= 0 && b < position.count)) continue;
+      const at = k * rows * 4;
+      out[at] = position.getX(a);
+      out[at + 1] = position.getY(a);
+      out[at + 2] = position.getZ(a);
+      out[at + 3] = distance && a < distance.count ? distance.getX(a) : 0;
+      out[at + 4] = position.getX(b);
+      out[at + 5] = position.getY(b);
+      out[at + 6] = position.getZ(b);
+      out[at + 7] = distance && b < distance.count ? distance.getX(b) : 0;
+      if (rows === 2) continue;
+      for (const [end, v] of [[8, a], [12, b]] as const) {
+        const has = color !== undefined && v < color.count;
+        out[at + end] = has ? color.getX(v) : 1;
+        out[at + end + 1] = has ? color.getY(v) : 1;
+        out[at + end + 2] = has ? color.getZ(v) : 1;
+      }
+    }
+    return out;
+  },
+  version: (object) => thinLineVersion(object as THREE.Line),
+};
+
+/**
+ * The particle function of a line the view places: two rows of data a segment, its start and its end in the
+ * object's space, each with its distance along the line (0 where the geometry has none); with `colors` two more,
+ * the colour of each (linear).
+ */
+function linesFunction(colors: boolean, source: LineSource): CompiledParticleFunction {
   const rows = colors ? 4 : 2;
   return {
     name: LINES_FUNCTION,
@@ -185,16 +352,17 @@ function linesFunction(colors: boolean): CompiledParticleFunction {
     helpers: "",
     params(frame: NodeMaterialFrame): number[] {
       const out = new Array<number>(32).fill(0);
-      const geometry = (frame.object as THREE.Mesh).geometry;
-      const style = fatLineStyle(frame.material, geometry);
+      const style = source.style(frame);
+      const drawn = source.drawn(frame.object as THREE.Object3D);
       out[0] = style.linewidth;
       out[1] = style.dashed ? 1 : 0;
-      out[2] = fatLineSegments(geometry).drawn;
+      out[2] = drawn.drawn;
       out[3] = number((frame.camera as THREE.PerspectiveCamera | null)?.near, 0);
       (frame.renderer as { getSize(v: THREE.Vector2): THREE.Vector2 }).getSize(screen);
       out[4] = screen.x * 0.5;
       out[5] = screen.y * 0.5;
       out[6] = style.worldUnits ? 1 : 0;
+      out[7] = drawn.first;
       if (frame.camera) pointLens(frame.camera, lens);
       else lens.set(1, 1, 1);
       out[8] = lens.x;
@@ -203,48 +371,16 @@ function linesFunction(colors: boolean): CompiledParticleFunction {
       return out;
     },
     rows,
-    data(object, count) {
-      const g = (object as THREE.Mesh).geometry;
-      const out = new Float32Array(count * rows * 4);
-      const start = g.getAttribute("instanceStart") as Attribute | undefined;
-      const end = g.getAttribute("instanceEnd") as Attribute | undefined;
-      if (!start || !end) return out;
-      const distances = hasDistances(g);
-      const ds = distances ? (g.getAttribute("instanceDistanceStart") as Attribute) : undefined;
-      const de = distances ? (g.getAttribute("instanceDistanceEnd") as Attribute) : undefined;
-      const cs = colors ? (g.getAttribute("instanceColorStart") as Attribute | undefined) : undefined;
-      const ce = colors ? (g.getAttribute("instanceColorEnd") as Attribute | undefined) : undefined;
-      const n = Math.min(count, start.count, end.count);
-      for (let k = 0; k < n; k++) {
-        const at = k * rows * 4;
-        out[at] = start.getX(k);
-        out[at + 1] = start.getY(k);
-        out[at + 2] = start.getZ(k);
-        out[at + 3] = ds && k < ds.count ? ds.getX(k) : 0;
-        out[at + 4] = end.getX(k);
-        out[at + 5] = end.getY(k);
-        out[at + 6] = end.getZ(k);
-        out[at + 7] = de && k < de.count ? de.getX(k) : 0;
-        if (rows === 2) continue;
-        const has = cs !== undefined && ce !== undefined && k < cs.count && k < ce.count;
-        out[at + 8] = has ? cs.getX(k) : 1;
-        out[at + 9] = has ? cs.getY(k) : 1;
-        out[at + 10] = has ? cs.getZ(k) : 1;
-        out[at + 12] = has ? ce.getX(k) : 1;
-        out[at + 13] = has ? ce.getY(k) : 1;
-        out[at + 14] = has ? ce.getZ(k) : 1;
-      }
-      return out;
-    },
-    dataVersion(object) {
-      return fatLineVersion((object as THREE.Mesh).geometry);
-    },
+    data: (object, count) => source.rows(object, count, colors),
+    dataVersion: (object) => source.version(object),
     own: true,
   };
 }
 
-/** The lines function for segments without a colour at each end, and with. */
-export const LINES: readonly [CompiledParticleFunction, CompiledParticleFunction] = [linesFunction(false), linesFunction(true)];
+/** The lines function of a fat line, for segments without a colour at each end, and with. */
+export const LINES: readonly [CompiledParticleFunction, CompiledParticleFunction] = [linesFunction(false, FAT), linesFunction(true, FAT)];
+/** The same of a thin line. */
+export const THIN_LINES: readonly [CompiledParticleFunction, CompiledParticleFunction] = [linesFunction(false, THIN), linesFunction(true, THIN)];
 
 /**
  * A material function of this layer's own, attached to a material that has none (`ThreeRTRenderer.syncMaterial`).
@@ -253,6 +389,8 @@ export const LINES: readonly [CompiledParticleFunction, CompiledParticleFunction
  */
 export interface BuiltinMaterialShader extends AttachedMaterialShader {
   cutout?: boolean;
+  /** The material is drawn as a line's: unlit, and by its properties alone (a node material's nodes are not compiled). */
+  line?: boolean;
   /** Which of its forms this is, where a material may be drawn with more than one at once (on two objects). */
   variant?: string;
 }
@@ -298,7 +436,7 @@ const LINE_SHAPE_CODE = `    let q_h = max(mix(i.custom.x, i.custom.y, i.uv.x), 
     o.opacity = select(0.0, select(1.0, base.opacity, m.mp[1].z > 0.5), q_in);`;
 
 /** The material function of a fat line the view places (`LINES`), with its parameters as the material is now. */
-export function lineShape(style: FatLineStyle, blends: boolean): BuiltinMaterialShader {
+export function lineShape(style: LineStyle, blends: boolean): BuiltinMaterialShader {
   const params = new Array<number>(32).fill(0);
   params[0] = style.dashed ? 1 : 0;
   params[1] = style.colors === "none" ? 0 : style.colors === "blend" ? 1 : 2;
@@ -307,7 +445,7 @@ export function lineShape(style: FatLineStyle, blends: boolean): BuiltinMaterial
   params[4] = style.dashScale;
   params[5] = style.dashOffset;
   params[6] = blends ? 1 : 0;
-  return { name: "three_line_shape", code: LINE_SHAPE_CODE, helpers: "", params, textures: new Array<THREE.Texture | null>(8).fill(null), cutout: true, variant: style.colors };
+  return { name: "three_line_shape", code: LINE_SHAPE_CODE, helpers: "", params, textures: new Array<THREE.Texture | null>(8).fill(null), cutout: true, line: true, variant: style.colors };
 }
 
 /** Sides a tube has around, and the rings of a cap between its end's and its point. */
@@ -345,7 +483,7 @@ export function tubeScale(object: THREE.Object3D): string {
  *
  * The vertices are in the object's space: made round in the world as the object is scaled now (`tubeScale`).
  */
-export function fatLineTubes(object: THREE.Mesh, style: FatLineStyle): ExtractedGeometry | null {
+export function fatLineTubes(object: THREE.Mesh, style: LineStyle): ExtractedGeometry | null {
   const g = object.geometry;
   const start = g.getAttribute("instanceStart") as Attribute | undefined;
   const end = g.getAttribute("instanceEnd") as Attribute | undefined;

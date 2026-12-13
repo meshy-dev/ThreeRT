@@ -55,7 +55,7 @@ renderer.setAnimationLoop(() => {
   - `THREE.SkinnedMesh` + `THREE.Skeleton` + `THREE.AnimationMixer` (real-time linear-blend skinning streamed to in-place dynamic BLAS rebuilds).
   - Morph targets (`morphAttributes.position`, `morphAttributes.normal`, `morphTargetInfluences`).
   - `THREE.Points` (`PointsMaterial`: `size`, `sizeAttenuation`, `color`, `map`, `vertexColors`, `opacity` / `transparent`, `alphaTest`; the geometry's index and `drawRange`), a quad each point of three.js's size, and a `PointsNodeMaterial`'s nodes on a `Points`, a sprite, a mesh or an instanced mesh. See [Points](#points).
-  - `THREE.Line` / `LineSegments` / `LineLoop` (`LineBasicMaterial`), automatically tessellated into ray-traceable 3D ribbons.
+  - `THREE.Line` / `LineSegments` / `LineLoop` (`LineBasicMaterial`, `LineDashedMaterial`), one pixel of the picture wide as three.js draws them: `color`, `vertexColors`, dashes, `opacity` / `transparent`; the geometry's index and `drawRange`. See [Thin lines](#thin-lines).
   - Fat lines, `LineSegments2` / `Line2` / `Wireframe` (examples/jsm/lines) with a `LineMaterial` or a `Line2NodeMaterial`: `linewidth` in pixels or in the world's units, round ends and joints, dashes, each end's colour. See [Fat lines](#fat-lines).
   - `THREE.Sprite` (`SpriteMaterial`: `color`, `map`, `opacity` / `transparent`, `alphaTest`, `rotation`, `sizeAttenuation`; the sprite's `center`, its world position and scale), and a `SpriteNodeMaterial`'s quads on a sprite, a mesh or an instanced mesh, placed by its `positionNode`, `scaleNode` and `rotationNode` and drawn `count` times. See [Sprites](#sprites).
 - **Materials & textures**:
@@ -127,6 +127,18 @@ A `PointsNodeMaterial` is compiled as a [sprite node material](#quads-placed-by-
 
 three.js's `WebGPURenderer` draws a `THREE.Points` one pixel wide whatever its material says, since WebGPU has no points of a size. Here a `Points` has its `size` and `sizeNode` with either kind of material, as three.js's `WebGLRenderer` gives a `PointsMaterial` its `size`.
 
+## Thin lines
+
+`THREE.Line`, `LineSegments` and `LineLoop` are drawn as three.js's renderers draw them: one pixel of the picture wide (a pixel of the renderer's size times its pixel ratio), near or far, whatever the material's `linewidth` says. three.js does not read it either; a line of a width is a [fat line](#fat-lines). three.js's helpers are such lines (`GridHelper`, `AxesHelper`, `BoxHelper`, `CameraHelper`, `SkeletonHelper`), and so they show here as they do there.
+
+- **The segments** are between the entries of the geometry's index, or its vertices: each to the next (`Line`), two by two (`LineSegments`), each to the next and the last to the first (`LineLoop`); of the geometry's `drawRange`, as three.js draws it.
+- **The material**: `color`, `opacity` / `transparent`, and `vertexColors` (the geometry's `color`, from one end of a segment to the other). A `LineDashedMaterial` is dashed by the geometry's `lineDistance` (`computeLineDistances()`) with its `scale`, `dashSize` and `gapSize`; without the distances the line is whole, as in three.js. Lit by nothing; a `transparent` one is blended over what is behind it, any other is a surface of the scene that casts a shadow where the object's `castShadow` is set.
+- **What a change costs.** Vertices that move, other colours or distances (`needsUpdate` on the attributes) send the object's rows, in place. The `drawRange`, the renderer's size and pixel ratio and the camera's projection are parameters, in place too (a `LineLoop`'s range, and a `LineSegments`' that starts at an odd entry, send the rows as well: other segments). A new line, and one whose geometry gets another number of vertices, build the scene again once.
+
+They are the same particle system as a fat line of a width in pixels: a quad each segment, placed every frame where the segment is on the screen. So rays other than the camera's see them as their quads face the camera, and at a render scale below 1 a line is narrower than a traced pixel: how whole it is drawn there is the reconstruction's doing.
+
+Not drawn of a thin line: a node material's nodes (`LineBasicNodeMaterial`, `LineDashedNodeMaterial`: `colorNode`, `opacityNode` and the others): the material is drawn by its properties, and the renderer says so once. `linewidth`. Any material of an array but the first.
+
 ## Fat lines
 
 three.js's lines of a width (`LineSegments2`, `Line2`, `Wireframe`: a mesh whose geometry is a `LineSegmentsGeometry`) are drawn as three.js draws them, by what their material says: `color`, `linewidth`, `worldUnits`, `dashed`, `dashSize`, `gapSize`, `dashScale` (`scale` on a `Line2NodeMaterial`), `dashOffset`, `vertexColors`, `opacity` / `transparent`; and the geometry's `instanceCount`, the segments drawn. Lit by nothing; a `transparent` one is blended over what is behind it, any other is a surface of the scene that casts a shadow where the object's `castShadow` is set.
@@ -143,7 +155,7 @@ The segments of an object are one particle system of the engine, a quad each tha
 
 Not drawn of a fat line: a `Line2NodeMaterial`'s nodes (`colorNode`, `offsetNode`, `dashScaleNode`, `dashSizeNode`, `gapSizeNode` and the others): the material is drawn by its properties, and the renderer says so once. `alphaToCoverage`, and `resolution` (the renderer's size is what counts). Lines that blend are blended in linear light, each over what is behind it: three.js's `WebGLRenderer` blends the display's values, and its `WebGPURenderer` does not blend a line over another segment of the same object.
 
-`THREE.Line`, `LineSegments` and `LineLoop` are not these: three.js draws them one pixel wide, and here they are ribbons of a width in the world (the renderer's `lineThickness`, 0.006 by default, times the material's `linewidth`).
+`THREE.Line`, `LineSegments` and `LineLoop` are not these: [thin lines](#thin-lines), a pixel wide.
 
 ## Path-Tracing Addons
 

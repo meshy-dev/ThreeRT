@@ -628,7 +628,7 @@ test("a fat line whose width is in pixels is one particle system: a quad a segme
   const code = String(sent[0]!.args[1]).replace(/\s+/g, " ");
   assert.ok(code.startsWith("fn pf_three_lines(i: PIn, p: array<vec4<f32>, 8>) -> POut {"));
   assert.match(code, /var q_s = \(i\.matrix \* vec4<f32>\(pdata\(i, 0u\)\.xyz, 1\.0\)\)\.xyz; var q_e = \(i\.matrix \* vec4<f32>\(pdata\(i, 1u\)\.xyz, 1\.0\)\)\.xyz;/);
-  assert.match(code, /var q_shown = f32\(i\.index\) < p\[0\]\.z && p\[0\]\.x > 0\.0;/);
+  assert.match(code, /var q_shown = f32\(i\.index\) >= p\[1\]\.w && f32\(i\.index\) < p\[1\]\.w \+ p\[0\]\.z && p\[0\]\.x > 0\.0;/);
   assert.match(code, /o\.custom = vec4<f32>\(q_w\.x \/ q_wide, q_w\.y \/ q_wide, q_len \/ max\(q_half, 1e-9\), q_kept\);/);
   // The material: its colour, lit by nothing, cut where its function says the segment is not (a material that does
   // not blend is tested against the function's opacity), which shows each end's colour along it.
@@ -722,6 +722,164 @@ test("a fat line whose width is in pixels is one particle system: a quad a segme
   none.geometry.setPositions([0, 0, 0, 0, 0, 1]);
   renderer.render(scene, camera);
   assert.equal(systems().length, 3);
+  renderer.dispose();
+});
+
+test("a THREE.Line, a LineSegments and a LineLoop are particle systems of the lines' function: a quad a segment between its vertices, one pixel of the picture wide", () => {
+  const engine = new RecordingPathEngine();
+  const renderer = new ThreeRTRenderer({ engine });
+  renderer.setPixelRatio(2);
+  renderer.setSize(800, 400, false);
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(60, 2, 0.1, 100);
+  camera.position.set(0, 0, 5);
+  type System = Extract<ObjectDesc, { kind: "particles" }>;
+  const systems = () => [...engine.objects].filter(([, o]) => o.kind === "particles") as [number, System][];
+  const rows = (of: number) => engine.particleRows.get(of)!;
+  const positions = (...p: number[]) => new THREE.BufferGeometry().setAttribute("position", new THREE.Float32BufferAttribute(p, 3));
+
+  // A `THREE.Line`: each vertex to the next.
+  const geometry = positions(0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0);
+  const material = new THREE.LineBasicMaterial({ color: 0xff0000, linewidth: 5 });
+  const line = new THREE.Line(geometry, material);
+  scene.add(line);
+  renderer.render(scene, camera);
+  assert.equal(systems().length, 1);
+  const [id, system] = systems()[0]!;
+  assert.ok(system.count === 3 && system.castShadow === false && system.emitter.id === "three_lines");
+  assert.equal(engine.calls.filter((c) => c.op === "geometry").length, 0, "no mesh is made of the segments");
+  // The function's parameters: a pixel of the picture in logical ones (the pixel ratio is 2; the material's
+  // `linewidth` is not read, as three.js does not), not dashed, the segments drawn, the near plane; half the
+  // renderer's size, not the world's units, the first segment drawn; the camera's projection.
+  const e = camera.projectionMatrix.elements;
+  assert.deepEqual(system.emitter.params.slice(0, 11), [0.5, 0, 3, 0.1, 400, 200, 0, 0, e[0], e[5], 1]);
+  // The material: its colour, lit by nothing, cut to the segment by the lines' function; no colours, no dashes (a
+  // `LineDashedMaterial`'s defaults for their sizes).
+  const m = engine.materials.get(system.material)!;
+  assert.ok(m.unlit === true && m.alphaTest === 0.5 && m.transparent !== true && m.shader?.id === "three_line_shape", JSON.stringify(m));
+  assert.deepEqual(m.color, [1, 0, 0]);
+  assert.deepEqual(m.shader!.params.slice(0, 7), [0, 0, 3, 1, 1, 0, 0]);
+  assert.deepEqual(rows(id), { rows: 2, data: [0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0] });
+
+  // Nothing changed: nothing sent. A vertex moved: the rows alone (both segments it is an end of).
+  engine.clearCalls();
+  renderer.render(scene, camera);
+  assert.equal(engine.calls.length, 0);
+  const position = geometry.getAttribute("position") as THREE.BufferAttribute;
+  position.setXYZ(1, 2, 0, 0);
+  position.needsUpdate = true;
+  renderer.render(scene, camera);
+  assert.deepEqual(engine.calls.map((c) => c.op), ["particleData"]);
+  assert.deepEqual(rows(id).data.slice(4, 12), [2, 0, 0, 0, 2, 0, 0, 0]);
+  // A range of it drawn (vertices 1 to 3: the second and the third segment), and another pixel ratio: the
+  // function's parameters, in place.
+  engine.clearCalls();
+  geometry.setDrawRange(1, 3);
+  renderer.setPixelRatio(1);
+  renderer.render(scene, camera);
+  const again = engine.calls.filter((c) => c.op === "object");
+  assert.ok(again.length === 1 && again[0]!.args[0] === id);
+  assert.deepEqual((again[0]!.args[1] as System).emitter.params.slice(0, 8), [1, 0, 2, 0.1, 400, 200, 0, 1]);
+  assert.equal((again[0]!.args[1] as System).count, 3);
+  assert.deepEqual(engine.calls.filter((c) => ["particleData", "particleFunction", "shader", "remove", "material"].includes(c.op)), []);
+  // One that blends: its opacity where the segment is, nothing tested. One that casts a shadow says so.
+  material.transparent = true;
+  material.opacity = 0.5;
+  line.castShadow = true;
+  renderer.render(scene, camera);
+  const blended = engine.materials.get((engine.objects.get(id) as System).material)!;
+  assert.ok(blended.transparent === true && blended.opacity === 0.5 && blended.alphaTest === undefined && blended.shader!.params[6] === 1, JSON.stringify(blended));
+  assert.equal((engine.objects.get(id) as System).castShadow, true);
+  scene.remove(line);
+  renderer.render(scene, camera);
+  assert.equal(systems().length, 0);
+
+  // A `LineSegments`: the entries of its index two by two. A range that starts at an odd entry pairs them from
+  // there (three.js draws entries 1 and 2, then 3 and 4): other segments, so the rows again.
+  const pairs = positions(0, 0, 0, 1, 0, 0, 2, 0, 0, 3, 0, 0);
+  pairs.setIndex([0, 1, 2, 3, 0, 2]);
+  const segments = new THREE.LineSegments(pairs, new THREE.LineBasicMaterial());
+  scene.add(segments);
+  renderer.render(scene, camera);
+  const [sid, s] = systems()[0]!;
+  assert.ok(s.count === 3 && s.emitter.id === "three_lines");
+  assert.deepEqual(s.emitter.params.slice(0, 8), [1, 0, 3, 0.1, 400, 200, 0, 0]);
+  assert.deepEqual(rows(sid).data, [0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0]);
+  pairs.setDrawRange(1, 4);
+  engine.clearCalls();
+  renderer.render(scene, camera);
+  assert.deepEqual(engine.calls.map((c) => c.op).sort(), ["object", "particleData"], "in place: as many particles, of which the last has no second end");
+  const odd = engine.objects.get(sid) as System;
+  assert.ok(odd.count === 3 && odd.emitter.params[2] === 2 && odd.emitter.params[7] === 0, JSON.stringify(odd));
+  assert.deepEqual(rows(sid).data, [1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  // An even range: the pairs as they were, and which of them are drawn.
+  pairs.setDrawRange(2, 2);
+  renderer.render(scene, camera);
+  const even = engine.objects.get(sid) as System;
+  assert.ok(even.count === 3 && even.emitter.params[2] === 1 && even.emitter.params[7] === 1, JSON.stringify(even));
+  assert.deepEqual(rows(sid).data.slice(8, 16), [2, 0, 0, 0, 3, 0, 0, 0]);
+  // The range alone, of the same pairs: parameters alone.
+  pairs.setDrawRange(0, 4);
+  engine.clearCalls();
+  renderer.render(scene, camera);
+  assert.deepEqual(engine.calls.map((c) => c.op), ["object"]);
+  assert.deepEqual((engine.objects.get(sid) as System).emitter.params.slice(2, 8), [2, 0.1, 400, 200, 0, 0]);
+  scene.remove(segments);
+  renderer.render(scene, camera);
+
+  // A `LineLoop`: each to the next, and the last to the first. Of a range of it, that range's last to its first.
+  const ring = positions(0, 0, 0, 1, 0, 0, 1, 1, 0);
+  const loop = new THREE.LineLoop(ring, new THREE.LineBasicMaterial());
+  scene.add(loop);
+  renderer.render(scene, camera);
+  const [lid, l] = systems()[0]!;
+  assert.ok(l.count === 3 && l.emitter.params[2] === 3 && l.emitter.params[7] === 0);
+  assert.deepEqual(rows(lid).data, [0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0]);
+  ring.setDrawRange(1, 2);
+  engine.clearCalls();
+  renderer.render(scene, camera);
+  assert.deepEqual(engine.calls.map((c) => c.op).sort(), ["object", "particleData"]);
+  assert.ok((engine.objects.get(lid) as System).count === 3 && (engine.objects.get(lid) as System).emitter.params[2] === 2);
+  assert.deepEqual(rows(lid).data.slice(0, 16), [1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0]);
+  scene.remove(loop);
+  renderer.render(scene, camera);
+
+  // A `LineDashedMaterial` with the geometry's colours: dashes by the vertices' `lineDistance` (the material's
+  // `scale`, `dashSize`, `gapSize`), each end's colour along the segment; four rows a segment.
+  const path = positions(0, 0, 0, 3, 0, 0, 3, 4, 0);
+  path.setAttribute("color", new THREE.Float32BufferAttribute([1, 0, 0, 0, 1, 0, 0, 0, 1], 3));
+  const dashed = new THREE.Line(path, new THREE.LineDashedMaterial({ vertexColors: true, scale: 2, dashSize: 0.5, gapSize: 0.25 }));
+  dashed.computeLineDistances();
+  scene.add(dashed);
+  renderer.render(scene, camera);
+  const [did, d] = systems()[0]!;
+  assert.ok(d.count === 2 && d.emitter.params[1] === 1, "dashed: the function is told there are no caps");
+  const dm = engine.materials.get(d.material)!;
+  assert.ok(dm.unlit === true && dm.alphaTest === 0.5 && dm.vertexColors === undefined, JSON.stringify(dm));
+  assert.deepEqual(dm.shader!.params.slice(0, 7), [1, 1, 0.5, 0.25, 2, 0, 0]);
+  assert.deepEqual(rows(did), { rows: 4, data: [0, 0, 0, 0, 3, 0, 0, 3, 1, 0, 0, 0, 0, 1, 0, 0, 3, 0, 0, 3, 3, 4, 0, 7, 0, 1, 0, 0, 0, 0, 1, 0] });
+  scene.remove(dashed);
+  renderer.render(scene, camera);
+
+  // three.js's helpers are such lines: a grid of four divisions is ten segments with a colour at each end.
+  const grid = new THREE.GridHelper(4, 4);
+  scene.add(grid);
+  renderer.render(scene, camera);
+  const [gid, g] = systems()[0]!;
+  assert.ok(g.count === 10 && g.emitter.params[2] === 10 && rows(gid).rows === 4);
+  assert.equal(engine.materials.get(g.material)!.shader!.params[1], 1);
+  scene.remove(grid);
+
+  // A geometry of no vertices, and one of a single vertex, are nothing drawn; with vertices given later, a system.
+  const none = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial());
+  const one = new THREE.Line(positions(0, 0, 0), new THREE.LineBasicMaterial());
+  scene.add(none, one);
+  renderer.render(scene, camera);
+  assert.equal(systems().length, 0);
+  none.geometry = positions(0, 0, 0, 0, 0, 1);
+  renderer.render(scene, camera);
+  assert.deepEqual(systems().map(([, o]) => o.count), [1]);
+  assert.equal(engine.calls.filter((c) => c.op === "geometry").length, 0);
   renderer.dispose();
 });
 

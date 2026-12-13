@@ -14,10 +14,9 @@ import {
 } from "./addons.ts";
 import {
   deformationSignature,
-  extractLineGeometry,
   extractMeshGeometry,
 } from "./geometry.ts";
-import { LINES, fatLineSegments, fatLineStyle, fatLineTubes, fatLineVersion, isFatLine, lineShape, tubeScale, type BuiltinMaterialShader, type FatLineStyle } from "./lines.ts";
+import { LINES, THIN_LINES, fatLineSegments, fatLineStyle, fatLineTubes, fatLineVersion, isFatLine, isThinLine, lineShape, thinLineSegments, thinLineStyle, tubeScale, type BuiltinMaterialShader, type LineStyle } from "./lines.ts";
 import { POINTS, POINT_COLORS, pointsDrawn } from "./points.ts";
 import { SpriteBatches } from "./sprites.ts";
 import { TextureSync, unwrapEquirectTexture } from "./textures.ts";
@@ -99,7 +98,7 @@ interface BoundNode {
 const ON_SPRITE: NodeMaterialContext = { particles: { center: true, rect: false } };
 /** A sprite of a points node material: a quad of a size in pixels (three.js does not read a point's `center`). */
 const ON_POINT_SPRITE: NodeMaterialContext = { particles: { center: false, rect: false, points: true } };
-/** The slots of a `Line2NodeMaterial` whose nodes a fat line would be drawn by. */
+/** The slots of a line's node material (a `Line2NodeMaterial`, a `LineBasicNodeMaterial`, a `LineDashedNodeMaterial`) whose nodes it would be drawn by. */
 const LINE_NODE_SLOTS = ["colorNode", "opacityNode", "offsetNode", "dashScaleNode", "dashSizeNode", "gapSizeNode", "positionNode", "fragmentNode", "outputNode"] as const;
 
 /**
@@ -213,7 +212,6 @@ export class ThreeRTRenderer {
   exposureMode: "manual" | "auto";
   preset: PresetName;
   presetOverrides: Record<string, unknown> | undefined;
-  lineThickness: number;
 
   /** Accepted for `THREE.WebGLRenderer` / `THREE.WebGPURenderer` compatibility; path tracing always traces shadows. */
   readonly shadowMap = {
@@ -304,7 +302,6 @@ export class ThreeRTRenderer {
     this.presetOverrides = parameters.presetOverrides;
     this.explicitExposureMode = parameters.exposureMode !== undefined;
     this.exposureMode = parameters.exposureMode ?? "manual";
-    this.lineThickness = parameters.lineThickness ?? 0.006;
     this.nodeMaterials = parameters.nodeMaterials ?? null;
 
     const g = globalThis as { innerWidth?: number; innerHeight?: number; devicePixelRatio?: number };
@@ -969,8 +966,8 @@ export class ThreeRTRenderer {
     }
 
     // 2. Quads the view places: a particle system of the object's own. Those a material's nodes place (a sprite
-    // node material's), the points of a `THREE.Points`, and the segments of a fat line whose width is in pixels (or
-    // which is dashed).
+    // node material's), the points of a `THREE.Points`, the segments of a fat line whose width is in pixels (or
+    // which is dashed), and those of a `THREE.Line`, a `LineSegments` or a `LineLoop`.
     const quads = this.quadSystem(obj, stats) ?? this.pointSystem(obj, stats) ?? this.lineSystem(obj, stats);
     // (None of them drawn: a node that shows nothing.)
     if (quads && quads.count === 0) return { desc: { ...base, kind: "group" }, kindKey: `quads:none:${base.castShadow}`, ownGeo: null, lightKey: "", cameraKey: "", quads };
@@ -1074,34 +1071,7 @@ export class ThreeRTRenderer {
       }
     }
 
-    // 6. `THREE.Line` / `THREE.LineSegments` / `THREE.LineLoop`
-    if ((obj as THREE.Line).isLine) {
-      const line = obj as THREE.Line;
-      const lMat = (Array.isArray(line.material) ? line.material[0] : line.material) as THREE.LineBasicMaterial | undefined;
-      const halfWidth = Math.max(1e-4, this.lineThickness * (lMat?.linewidth ?? 1) * 0.5);
-      const matId = lMat ? this.syncMaterial(lMat, Boolean(line.geometry.getAttribute("color")), stats) : this.getUnlitWhiteMaterial();
-      const ownGeo = this.syncLineGeometry(
-        line.geometry,
-        `line:${halfWidth.toFixed(5)}:${(line as THREE.LineSegments).isLineSegments ? "seg" : (line as THREE.LineLoop).isLineLoop ? "loop" : "strip"}`,
-        existing?.ownGeo ?? null,
-        () => extractLineGeometry(line, halfWidth),
-        stats,
-      );
-      if (ownGeo) {
-        const desc: ObjectDesc = {
-          ...base,
-          castShadow: obj.castShadow === true,
-          kind: "mesh",
-          geometry: ownGeo.id,
-          material: matId,
-          ...(this.isDynamicGeometry(line.geometry) ? { dynamicGeometry: true } : {}),
-        };
-        const kindKey = `line:${ownGeo.id}:${matId}:${desc.castShadow}`;
-        return { desc, kindKey, ownGeo, lightKey: "", cameraKey: "" };
-      }
-    }
-
-    // 7. Punctual & Area Lights (`DirectionalLight`, `PointLight`, `SpotLight`, `RectAreaLight`)
+    // 6. Punctual & Area Lights (`DirectionalLight`, `PointLight`, `SpotLight`, `RectAreaLight`)
     const lightDesc = this.extractLightDesc(obj);
     if (lightDesc) {
       const lightKey = JSON.stringify(lightDesc);
@@ -1115,7 +1085,7 @@ export class ThreeRTRenderer {
       return { desc, kindKey, ownGeo: null, lightKey, cameraKey: "" };
     }
 
-    // 8. `THREE.Camera` (`PerspectiveCamera` & `OrthographicCamera` fallback)
+    // 7. `THREE.Camera` (`PerspectiveCamera` & `OrthographicCamera` fallback)
     if ((obj as THREE.Camera).isCamera) {
       const camDesc = this.extractCameraDesc(obj as THREE.Camera);
       const cameraKey = JSON.stringify(camDesc);
@@ -1123,7 +1093,7 @@ export class ThreeRTRenderer {
       return { desc, kindKey: "camera", ownGeo: null, lightKey: "", cameraKey };
     }
 
-    // 9. Default `Group` / `Object3D` / `Bone`
+    // 8. Default `Group` / `Object3D` / `Bone`
     return {
       desc: { ...base, kind: "group" },
       kindKey: `group:${base.castShadow}`,
@@ -1261,58 +1231,6 @@ export class ThreeRTRenderer {
     };
   }
 
-  private syncLineGeometry(
-    g: THREE.BufferGeometry,
-    tag: string,
-    prev: BoundGeometry | null,
-    build: () => ReturnType<typeof extractLineGeometry>,
-    stats: SyncStats,
-  ): BoundGeometry | null {
-    const pos = g.getAttribute("position") as THREE.BufferAttribute | undefined;
-    if (!pos || pos.count === 0) return null;
-    const col = g.getAttribute("color") as THREE.BufferAttribute | undefined;
-    const idx = g.getIndex();
-    const posV = pos.version;
-    const colV = col?.version ?? -1;
-    const idxV = idx?.version ?? -1;
-
-    if (
-      prev &&
-      prev.deformSig === tag &&
-      prev.posVersion === posV &&
-      prev.colVersion === colV &&
-      prev.idxVersion === idxV
-    ) {
-      return prev;
-    }
-
-    const extracted = build();
-    if (!extracted) return null;
-    const id = prev?.id ?? this.allocId();
-    this.engine.geometry(
-      id,
-      extracted.positions,
-      extracted.normals,
-      extracted.uvs,
-      extracted.indices,
-      extracted.groups,
-      extracted.colors,
-    );
-    if (prev) stats.updated++;
-    return {
-      id,
-      posVersion: posV,
-      normVersion: -1,
-      uvVersion: -1,
-      colVersion: colV,
-      idxVersion: idxV,
-      drawStart: g.drawRange.start,
-      drawCount: g.drawRange.count,
-      deformSig: tag,
-      triangleCount: (extracted.indices.length / 3) | 0,
-    };
-  }
-
   private getDefaultMaterial(): number {
     if (this.defaultMaterialId !== null) return this.defaultMaterialId;
     const id = this.allocId();
@@ -1373,9 +1291,10 @@ export class ThreeRTRenderer {
   private syncMaterial(mat: THREE.Material, geometryHasVertexColors: boolean, stats: SyncStats, moves = false, on?: NodeMaterialContext, builtin: BuiltinMaterialShader | null = null): number {
     const useVertexColors = Boolean(mat.vertexColors && geometryHasVertexColors);
     // A three.js node material (TSL): its surface slots as a material function (`on`: what the object it is on
-    // gives it, the per-instance attributes of an instanced mesh, or quads that a particle function places). A fat
-    // line's material is read by its properties, a node material too (`lineSystem`).
-    const line = (mat as { isLineMaterial?: boolean }).isLineMaterial === true || (mat as { isLine2NodeMaterial?: boolean }).isLine2NodeMaterial === true;
+    // gives it, the per-instance attributes of an instanced mesh, or quads that a particle function places). A
+    // line's material is read by its properties, a node material too (`lineSystem`): a fat line's, and any material
+    // on a thin line, which its function cuts to the line (`builtin.line`).
+    const line = (mat as { isLineMaterial?: boolean }).isLineMaterial === true || (mat as { isLine2NodeMaterial?: boolean }).isLine2NodeMaterial === true || builtin?.line === true;
     const nodeShader = line ? null : this.nodeMaterialShader(mat, on);
     // (A function that reads the vertex colours of a material without `vertexColors`: its meshes carry them.)
     const carriesColors = !useVertexColors && geometryHasVertexColors && nodeShader?.vertexColors === true;
@@ -1679,26 +1598,34 @@ export class ThreeRTRenderer {
   }
 
   /**
-   * The particle system a fat line the view places is drawn as (three.js's `LineSegments2`, `Line2`, `Wireframe`: a
-   * mesh of a `LineSegmentsGeometry`), one whose width is in pixels and a dashed one of the world's units: a quad
-   * each segment, placed every frame where the segment is on the screen and cut to its outline there by the
-   * material's function (lines.ts). A particle is a segment of the geometry: its ends, their distances along the
-   * line and their colours are its rows of data, sent again as the attributes change; how many are drawn
-   * (`instanceCount`), the width and the camera are the function's parameters, and the dashes the material
-   * function's. So none of them is a scene built again.
+   * The particle system a line the view places is drawn as: a quad each segment, placed every frame where the
+   * segment is on the screen and cut to its outline there by the material's function (lines.ts).
    *
-   * Null for any other object, and for a line of the world's units without dashes (geometry: `syncTubeGeometry`).
+   * A fat line (three.js's `LineSegments2`, `Line2`, `Wireframe`: a mesh of a `LineSegmentsGeometry`), one whose
+   * width is in pixels and a dashed one of the world's units. A particle is a segment of the geometry: its ends,
+   * their distances along the line and their colours are its rows of data, sent again as the attributes change; how
+   * many are drawn (`instanceCount`), the width and the camera are the function's parameters, and the dashes the
+   * material function's.
+   *
+   * A thin line (a `THREE.Line`, a `LineSegments`, a `LineLoop`), one pixel of the picture wide as three.js draws
+   * it. A particle is a segment between two of the geometry's vertices, as the object's kind joins them: where they
+   * are, their `lineDistance` and their `color` are its rows, and which are drawn (`drawRange`) the function's
+   * parameters.
+   *
+   * So none of them is a scene built again. Null for any other object, and for a fat line of the world's units
+   * without dashes (geometry: `syncTubeGeometry`).
    */
   private lineSystem(obj: THREE.Object3D, stats: SyncStats): QuadSystem | null {
-    if (!isFatLine(obj)) return null;
+    const thin = isThinLine(obj);
+    if (!thin && !isFatLine(obj)) return null;
     const geometry = obj.geometry;
     const mat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
     this.warnLineNodes(mat);
-    const style = fatLineStyle(mat, geometry);
+    const style = thin ? thinLineStyle(mat, geometry, this.pixelRatio) : fatLineStyle(mat, geometry);
     // (A width in the world's units without dashes: tubes, `classifyObject`.)
     if (style.worldUnits && !style.dashed) return null;
-    const fn = LINES[style.colors === "none" ? 0 : 1];
-    const count = fatLineSegments(geometry).capacity;
+    const fn = (thin ? THIN_LINES : LINES)[style.colors === "none" ? 0 : 1];
+    const count = thin ? thinLineSegments(obj).capacity : fatLineSegments(geometry).capacity;
     if (count === 0) return { fn, count, params: [], material: -1 };
     const material = mat ? this.syncMaterial(mat, false, stats, false, undefined, lineShape(style, mat.transparent === true)) : this.getUnlitWhiteMaterial();
     this.ensureParticleFunction(fn);
@@ -1709,13 +1636,16 @@ export class ThreeRTRenderer {
     return { fn, count, params, material, version: `${geometry.id}` };
   }
 
-  /** A fat line's node material is drawn by its properties: said once of one that has nodes of its own. */
+  /** A line's node material is drawn by its properties: said once of one that has nodes of its own. */
   private warnLineNodes(mat: THREE.Material | undefined): void {
-    if (!mat || (mat as { isLine2NodeMaterial?: boolean }).isLine2NodeMaterial !== true || this.lineNodesWarned.has(mat.uuid)) return;
+    const node = mat as { isLine2NodeMaterial?: boolean; isLineBasicNodeMaterial?: boolean; isLineDashedNodeMaterial?: boolean } | undefined;
+    if (!mat || !node || this.lineNodesWarned.has(mat.uuid)) return;
+    const fat = node.isLine2NodeMaterial === true;
+    if (!fat && node.isLineBasicNodeMaterial !== true && node.isLineDashedNodeMaterial !== true) return;
     const set = LINE_NODE_SLOTS.filter((slot) => (mat as unknown as Record<string, unknown>)[slot] != null);
     if (set.length === 0) return;
     this.lineNodesWarned.add(mat.uuid);
-    console.warn(`ThreeRTRenderer: ${set.join(", ")} of the line material "${mat.name || mat.type}" ${set.length > 1 ? "are" : "is"} not compiled: a fat line is drawn by its material's properties (color, linewidth, the dashes, vertexColors, opacity).`);
+    console.warn(`ThreeRTRenderer: ${set.join(", ")} of the line material "${mat.name || mat.type}" ${set.length > 1 ? "are" : "is"} not compiled: a line is drawn by its material's properties (color, ${fat ? "linewidth, " : ""}the dashes, vertexColors, opacity).`);
   }
 
   /**
@@ -1723,7 +1653,7 @@ export class ThreeRTRenderer {
    * `fatLineTubes`), made again when its segments, how many are drawn, its width, its colours' or the object's scale
    * change. Null where nothing of it is drawn.
    */
-  private syncTubeGeometry(obj: THREE.Mesh, style: FatLineStyle, prev: BoundGeometry | null, stats: SyncStats): BoundGeometry | null {
+  private syncTubeGeometry(obj: THREE.Mesh, style: LineStyle, prev: BoundGeometry | null, stats: SyncStats): BoundGeometry | null {
     const tag = `tubes:${obj.geometry.id}:${fatLineVersion(obj.geometry)}:${fatLineSegments(obj.geometry).drawn}:${style.linewidth}:${style.colors}:${tubeScale(obj)}`;
     if (prev && prev.deformSig === tag) return prev;
     const extracted = fatLineTubes(obj, style);

@@ -324,8 +324,6 @@ export interface ThreeRTRendererParameters {
   exposureMode?: "manual" | "auto";
   /** Initial live rendering quality / denoiser / upscaler request. */
   rendering?: RenderingRequest;
-  /** Default half-width in world units for `THREE.Line` / `THREE.LineSegments` converted into ray-traced ribbons (default `0.006`). */
-  lineThickness?: number;
   /**
    * What compiles a three.js node material (TSL) into a material function: `compileNodeMaterial` of
    * `@threert/three/tsl`. Without it a node material is drawn as the standard material it extends.

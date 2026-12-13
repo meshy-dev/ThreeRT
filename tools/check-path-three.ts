@@ -200,7 +200,7 @@ const sStats = inspectPng(sampleShot, 960, 540);
   }
 }
 console.log(
-  `[check:path] 1/8 studio showcase OK: ${sampleShot} (960x540, lum=[${sStats.minLum},${sStats.maxLum}], mean=${sStats.meanLum.toFixed(1)})`
+  `[check:path] 1/9 studio showcase OK: ${sampleShot} (960x540, lum=[${sStats.minLum},${sStats.maxLum}], mean=${sStats.meanLum.toFixed(1)})`
 );
 
 // 2. Rigged SkinnedMesh + AnimationMixer + ThreeRTSkyAtmosphere + shear Matrix4 + Points + Line + attachMaterialFunction + pick()
@@ -333,7 +333,7 @@ if (changedPixels < 250) {
   );
 }
 console.log(
-  `[check:path] 2/8 SkinnedMesh + SkyAtmosphere + WGSL material fn + pick() OK: ${changedPixels} deformed character pixels between t=0.0s and t=0.35s`
+  `[check:path] 2/9 SkinnedMesh + SkyAtmosphere + WGSL material fn + pick() OK: ${changedPixels} deformed character pixels between t=0.0s and t=0.35s`
 );
 
 // 3. Official THREE.HDRLoader + equirectangular .hdr environment IBL
@@ -398,7 +398,7 @@ main().catch((err) => { console.error(err); throw err; });
 runShot(bin, rt, hdrJs, hdrShot, ["--size", "640x360@1", "--spp", "4", "--frames", "8"], outDir);
 const hStats = inspectPng(hdrShot, 640, 360);
 console.log(
-  `[check:path] 3/8 THREE.HDRLoader (.hdr RGBE) environment IBL OK: ${hdrShot} (640x360, lum=[${hStats.minLum},${hStats.maxLum}], mean=${hStats.meanLum.toFixed(1)})`
+  `[check:path] 3/9 THREE.HDRLoader (.hdr RGBE) environment IBL OK: ${hdrShot} (640x360, lum=[${hStats.minLum},${hStats.maxLum}], mean=${hStats.meanLum.toFixed(1)})`
 );
 
 // 4. three.js node materials (TSL) compiled into material functions
@@ -656,7 +656,7 @@ expectColour("vertex colours read by a node, the right vertices' (blue)", at(0, 
 expectColour("a colour node times the vertex colours of a material with vertexColors, the right (green)", at(1, 2, 0.27), [1]);
 expectColour("vertex colours read on a geometry that has none (white)", at(2, 2), [0, 1, 2]);
 tslShot = join(outDir, "tsl.png");
-console.log(`[check:path] 4/8 node materials (TSL) as material functions OK: ${tslShot} (constant, wgslFn, texture rows, live uniform, dropped slot, the direction of v, shown colours, the object's own space, positionNode, rayTraced; and in tsl-inputs.png the copy's index, per-instance attributes, vertex colours)`);
+console.log(`[check:path] 4/9 node materials (TSL) as material functions OK: ${tslShot} (constant, wgslFn, texture rows, live uniform, dropped slot, the direction of v, shown colours, the object's own space, positionNode, rayTraced; and in tsl-inputs.png the copy's index, per-instance attributes, vertex colours)`);
 
 // 5. THREE.Sprite: the sprites of a material as one particle system of the engine. Nothing lights the scene: what is
 // seen of a sprite is its material's colour. The panels' grid is the one above (five columns, rows of 0.8).
@@ -766,7 +766,7 @@ expectDark("a size on screen, past its size", at(3, 2, 0.42));
 // (0.3 x 0.1 under a parent of twice the size: 0.6 wide, 0.2 tall; the parent's turn is not the sprite's.)
 expectColour("a sprite under a parent twice the size, its side (red)", at(4, 2, 0.2), [0]);
 expectDark("a sprite under a parent twice the size, above it", at(4, 2, 0, 0.27));
-console.log(`[check:path] 5/8 THREE.Sprite as particle systems OK: ${tslShot} (a surface and a blended one, size, anchor, turn, coming, going, moving, hiding and turning while running, a map's directions, a size on screen, a parent's scale)`);
+console.log(`[check:path] 5/9 THREE.Sprite as particle systems OK: ${tslShot} (a surface and a blended one, size, anchor, turn, coming, going, moving, hiding and turning while running, a map's directions, a size on screen, a parent's scale)`);
 
 
 // 6. Sprite node materials: the quads placed by the material's nodes, compiled into a particle function. The same
@@ -919,7 +919,7 @@ expectDark("a quad cut out by its opacityNode, the half cut", at(2, 3, 0.17));
 expectColour("an attribute changed while running (blue -> green)", at(3, 3), [1]);
 expectColour("a count changed while running, the first quad (white)", at(4, 3, 0, -0.2), [0, 1, 2]);
 expectColour("a count changed while running, the second quad (white)", at(4, 3, 0, 0.2), [0, 1, 2]);
-console.log(`[check:path] 6/8 sprite node materials as particle functions OK: ${tslShot} (attributes and the index of each instance, scale and turn, userData of each object, a parent, a mesh's and an instanced mesh's quads, an instanced geometry, a size on screen, range(), blended and cut out, a uniform, userData, an attribute and a count changed while running)`);
+console.log(`[check:path] 6/9 sprite node materials as particle functions OK: ${tslShot} (attributes and the index of each instance, scale and turn, userData of each object, a parent, a mesh's and an instanced mesh's quads, an instanced geometry, a size on screen, range(), blended and cut out, a uniform, userData, an attribute and a count changed while running)`);
 
 
 // 7. Points: a `THREE.Points` drawn as a quad each point of three.js's size (a `PointsMaterial`, and a points node
@@ -1067,7 +1067,7 @@ expectColour("a size of each vertex, the small one (yellow)", at(3, 3), [0, 1]);
 expectDark("a size of each vertex, the small one, past its size", at(3, 3, 0.17));
 expectColour("a vertex lifted by a positionNode's uniform changed while running, where it is (red: the object's origin)", at(4, 3), [0]);
 expectDark("a vertex lifted while running, where it was", at(4, 3, 0, -0.41));
-console.log(`[check:path] 7/8 points OK: ${tslShot} (a THREE.Points' vertex colours, attenuated and pixel sizes, a picture's directions, a point moved, the drawRange and a size changed while running; a points node material on a sprite and a mesh; nodes on a THREE.Points: a colour, vertexColors, a size of each vertex, a positionNode)`);
+console.log(`[check:path] 7/9 points OK: ${tslShot} (a THREE.Points' vertex colours, attenuated and pixel sizes, a picture's directions, a point moved, the drawRange and a size changed while running; a points node material on a sprite and a mesh; nodes on a THREE.Points: a colour, vertexColors, a size of each vertex, a positionNode)`);
 
 // 8. Fat lines: `LineSegments2` and `Line2` with a `LineMaterial` and a `Line2NodeMaterial`. The same grid, nothing
 // lights the scene. (At 640 x 360 and 30 degrees a pixel is 0.00893 of the panels' units where they are: a width of
@@ -1255,4 +1255,157 @@ tslPng = PNG.sync.read(readFileSync(tslShot));
     dark(`a segment that goes away, its ${end} end: past 24 pixels`, at(4, 3, dx, 0.14));
   }
 }
-console.log(`[check:path] 8/8 lines OK: ${tslShot} (widths in pixels and of the world, round ends and joints, dashes, each end's colour by both materials, a segment that goes away and one through the near plane, and an end, the drawn count, a width and the dashes changed while running)`);
+console.log(`[check:path] 8/9 lines OK: ${tslShot} (widths in pixels and of the world, round ends and joints, dashes, each end's colour by both materials, a segment that goes away and one through the near plane, and an end, the drawn count, a width and the dashes changed while running)`);
+
+// 9. Thin lines: `THREE.Line`, `LineSegments` and `LineLoop`, one pixel of the picture wide. The same grid, nothing
+// lights the scene; the renderer's pixel ratio is 2, so the picture is 1280 x 720 and a line half a logical pixel.
+const thinJs = join(outDir, "verify-thin-lines.js");
+tslShot = join(outDir, "thin-lines.png");
+await bundleScript(
+  `
+import * as THREE from "three";
+import { ThreeRTRenderer } from "@threert/three";
+
+const renderer = new ThreeRTRenderer({ antialias: true });
+renderer.setPixelRatio(2);
+renderer.setSize(window.innerWidth, window.innerHeight);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+const camera = new THREE.PerspectiveCamera(30, window.innerWidth / window.innerHeight, 0.1, 100);
+camera.position.set(0, 0, 6);
+camera.lookAt(0, 0, 0);
+const rowY = [1.2, 0.4, -0.4, -1.2];
+const x = (column) => (column - 2) * 1.1;
+const at = (object, column, row) => { object.position.set(x(column), rowY[row], 0); scene.add(object); return object; };
+const places = (p, colours) => {
+  const g = new THREE.BufferGeometry().setAttribute("position", new THREE.Float32BufferAttribute(p, 3));
+  if (colours) g.setAttribute("color", new THREE.Float32BufferAttribute(colours, 3));
+  return g;
+};
+const basic = (parameters) => new THREE.LineBasicMaterial(parameters);
+
+// Row 0. Column 0: a THREE.Line of two segments, a material whose linewidth is 8 (three.js does not read it); white,
+// as the segment that goes away is: their widths are measured.
+// Column 1: a LineSegments of two, nothing between them. Column 2: a LineLoop, closed. Column 3: a
+// LineDashedMaterial, dashes and gaps of 0.2. Column 4: the geometry's colours, from one end's to the other's.
+at(new THREE.Line(places([-0.3, -0.2, 0, 0.3, -0.2, 0, 0.3, 0.2, 0]), basic({ color: 0xffffff, linewidth: 8 })), 0, 0);
+at(new THREE.LineSegments(places([-0.3, 0.15, 0, 0.3, 0.15, 0, -0.3, -0.15, 0, 0.3, -0.15, 0]), basic({ color: 0x00ff00 })), 1, 0);
+at(new THREE.LineLoop(places([-0.3, -0.2, 0, 0.3, -0.2, 0, 0, 0.2, 0]), basic({ color: 0x0000ff })), 2, 0);
+{
+  const l = new THREE.Line(places([-0.3, 0, 0, 0.3, 0, 0]), new THREE.LineDashedMaterial({ color: 0xffffff, dashSize: 0.2, gapSize: 0.2 }));
+  l.computeLineDistances();
+  at(l, 3, 0);
+}
+at(new THREE.Line(places([-0.3, 0, 0, 0.3, 0, 0], [1, 0, 0, 0, 0, 1]), basic({ color: 0xffffff, vertexColors: true })), 4, 0);
+
+// Row 1. Column 0: a square's top and bottom by the index. Column 1: three segments, then its drawRange the middle
+// one. Column 2: an end moved while running. Column 3: a segment that goes away from the camera, its far end twice
+// as far, across the cell on the screen. Column 4: a GridHelper that faces the camera, its middle lines red and the
+// others green.
+{
+  const g = places([-0.3, 0.2, 0, 0.3, 0.2, 0, 0.3, -0.2, 0, -0.3, -0.2, 0]);
+  g.setIndex([0, 1, 2, 3]);
+  at(new THREE.LineSegments(g, basic({ color: 0xffff00 })), 0, 1);
+}
+const ranged = at(new THREE.Line(places([-0.3, 0, 0, -0.1, 0, 0, 0.1, 0, 0, 0.3, 0, 0]), basic({ color: 0x00ffff })), 1, 1);
+const moved = at(new THREE.Line(places([-0.3, 0, 0, 0, 0, 0]), basic({ color: 0xff00ff })), 2, 1);
+at(new THREE.Line(places([-0.3, 0, 0, 2 * (x(3) + 0.3) - x(3), 2 * rowY[1] - rowY[1], -6]), basic({ color: 0xffffff })), 3, 1);
+at(new THREE.GridHelper(0.6, 2, 0xff0000, 0x00ff00), 4, 1).rotation.x = Math.PI / 2;
+
+// Row 2: what the picture shows of white and of a half, a quarter, an eighth and a sixteenth of its light, to
+// measure the lines by.
+for (let k = 0; k < 5; k++) at(new THREE.Mesh(new THREE.PlaneGeometry(0.4, 0.4), new THREE.MeshBasicMaterial({ color: new THREE.Color().setRGB(0.5 ** k, 0.5 ** k, 0.5 ** k) })), k, 2);
+
+let frame = 0;
+renderer.setAnimationLoop(() => {
+  if (frame === 10) {
+    ranged.geometry.setDrawRange(1, 2);
+    const position = moved.geometry.getAttribute("position");
+    position.setX(1, 0.3);
+    position.needsUpdate = true;
+  }
+  renderer.render(scene, camera);
+  frame++;
+});
+`,
+  thinJs
+);
+runShot(bin, rt, thinJs, tslShot, ["--size", "640x360@2", "--spp", "4", "--frames", "30"], outDir);
+tslPng = PNG.sync.read(readFileSync(tslShot));
+if (tslPng.width !== 1280 || tslPng.height !== 720) throw new Error(`${tslShot}: expected a picture of 1280 x 720 at a pixel ratio of 2, got ${tslPng.width} x ${tslPng.height}`);
+{
+  const halfH = 6 * Math.tan((15 * Math.PI) / 180);
+  const pixel = ([x, y]: [number, number]): [number, number] => [(x / (halfH * (1280 / 720)) * 0.5 + 0.5) * 1280, (-y / halfH * 0.5 + 0.5) * 720];
+  const value = (px: number, py: number, k: number): number => tslPng.data[(py * tslPng.width + px) * 4 + k]!;
+  // The most of each channel within 3 pixels of a place: a line a pixel wide is on one or two of them.
+  const most = (where: [number, number]): [number, number, number] => {
+    const [cx, cy] = pixel(where).map(Math.round) as [number, number];
+    const out: [number, number, number] = [0, 0, 0];
+    for (let py = cy - 3; py <= cy + 3; py++) for (let px = cx - 3; px <= cx + 3; px++) for (let k = 0; k < 3; k++) out[k] = Math.max(out[k]!, value(px, py, k));
+    return out;
+  };
+  // What the picture shows of white and of a half, a quarter, an eighth and a sixteenth of its light (the panels):
+  // the picture's curve, by which a pixel's value says how much of the pixel a white line covers.
+  const shown = [0, 1, 2, 3, 4].map((k) => most(at(k, 2))[1]);
+  const white = shown[0]!;
+  if (white < 150 || shown.some((v, k) => k > 0 && !(v < shown[k - 1]! - 4))) throw new Error(`${tslShot}: the panels of white and of its halves read ${shown.join(", ")}`);
+  const curve: [number, number][] = [...shown.map((v, k) => [v, 0.5 ** k] as [number, number]).reverse()];
+  curve.unshift([0, 0]);
+  const covered = (v: number): number => {
+    if (v >= white) return 1;
+    const k = curve.findIndex(([value]) => value > v);
+    const [v0, c0] = curve[k - 1]!;
+    const [v1, c1] = curve[k]!;
+    return c0 + ((v - v0) / (v1 - v0)) * (c1 - c0);
+  };
+  const dark = (label: string, where: [number, number]) => {
+    const c = most(where);
+    if (Math.max(...c) > white * 0.12) throw new Error(`${tslShot}: ${label}: expected nothing there, got rgb(${c.join(", ")})`);
+  };
+  const lit = (label: string, where: [number, number], on: number[]) => {
+    const c = most(where);
+    const least = Math.min(...on.map((k) => c[k]!));
+    const others = Math.max(0, ...[0, 1, 2].filter((k) => !on.includes(k)).map((k) => c[k]!));
+    if (least < white * 0.5 || others > least * 0.5) throw new Error(`${tslShot}: ${label}: expected channels [${on.map((k) => "rgb"[k]).join("")}] lit and the others dark, got rgb(${c.join(", ")})`);
+  };
+  // How wide a line is where it crosses a place, in pixels of the picture: what it covers of the pixels across it
+  // (`up`: the line is level, so across it is up the picture), the mean of nine places along it.
+  const wide = (label: string, where: [number, number], up: boolean, channel: number) => {
+    const [cx, cy] = pixel(where).map(Math.round) as [number, number];
+    let sum = 0;
+    for (let along = -4; along <= 4; along++) for (let across = -6; across <= 6; across++) sum += covered(up ? value(cx + along, cy + across, channel) : value(cx + across, cy + along, channel));
+    const w = sum / 9;
+    if (!(w > 0.7 && w < 1.4)) throw new Error(`${tslShot}: ${label}: expected a line one pixel of the picture wide, measured ${w.toFixed(2)}`);
+    return w;
+  };
+  const widths: number[] = [];
+  lit("a THREE.Line, its first segment (white)", at(0, 0, 0, -0.2), [0, 1, 2]);
+  lit("a THREE.Line, its second segment (white)", at(0, 0, 0.3, 0), [0, 1, 2]);
+  dark("a THREE.Line is not closed: between its ends", at(0, 0, 0, 0));
+  widths.push(wide("a THREE.Line of a material whose linewidth is 8, its level segment", at(0, 0, 0, -0.2), true, 1));
+  widths.push(wide("a THREE.Line, its upright segment", at(0, 0, 0.3, 0), false, 1));
+  lit("a LineSegments, its first segment (green)", at(1, 0, 0, 0.15), [1]);
+  lit("a LineSegments, its second segment (green)", at(1, 0, 0, -0.15), [1]);
+  dark("a LineSegments, between its segments' ends", at(1, 0, 0.3, 0));
+  lit("a LineLoop, the segment from its last vertex to its first (blue)", at(2, 0, -0.15, 0), [2]);
+  lit("a LineDashedMaterial, the first dash (white)", at(3, 0, -0.2, 0), [0, 1, 2]);
+  dark("a LineDashedMaterial, the gap", at(3, 0, 0, 0));
+  lit("a LineDashedMaterial, the second dash (white)", at(3, 0, 0.2, 0), [0, 1, 2]);
+  lit("the geometry's colours, at the start (red)", at(4, 0, -0.27, 0), [0]);
+  lit("the geometry's colours, at the end (blue)", at(4, 0, 0.27, 0), [2]);
+  lit("an indexed LineSegments, the square's top (yellow)", at(0, 1, 0, 0.2), [0, 1]);
+  lit("an indexed LineSegments, the square's bottom (yellow)", at(0, 1, 0, -0.2), [0, 1]);
+  dark("an indexed LineSegments, the square's side: not in the index", at(0, 1, 0.3, 0));
+  lit("a drawRange set while running, the segment in it (cyan)", at(1, 1, 0, 0), [1, 2]);
+  dark("a drawRange set while running, the segment before it", at(1, 1, -0.2, 0));
+  dark("a drawRange set while running, the segment after it", at(1, 1, 0.2, 0));
+  lit("a vertex moved while running, where the line now is (magenta)", at(2, 1, 0.2, 0), [0, 2]);
+  for (const [end, dx] of [["near", -0.25], ["far", 0.25]] as const) {
+    lit(`a segment that goes away, its ${end} end (white)`, at(3, 1, dx, 0), [0, 1, 2]);
+    widths.push(wide(`a segment that goes away, its ${end} end`, at(3, 1, dx, 0), true, 1));
+  }
+  lit("a GridHelper, its middle line (red)", at(4, 1, 0.15, 0), [0]);
+  lit("a GridHelper, a line of its border (green)", at(4, 1, 0.15, 0.3), [1]);
+  dark("a GridHelper, between its lines", at(4, 1, 0.15, 0.15));
+  console.log(`[check:path] 9/9 thin lines OK: ${tslShot} (a Line, a LineSegments, a LineLoop, an index, dashes, the geometry's colours, a GridHelper, a drawRange and a vertex changed while running; one pixel of the picture wide at a pixel ratio of 2 whatever the material's linewidth, measured ${widths.map((w) => w.toFixed(2)).join(", ")})`);
+}
