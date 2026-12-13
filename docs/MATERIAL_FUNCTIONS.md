@@ -89,6 +89,7 @@ or only adjust a part.
 | `near` | seen directly or in mirror-like reflections (puddles, glass, chrome): where fine detail (normal maps, grime, windows) shows; false on diffuse / glossy bounces |
 | `power` | node power (`tx.write("nodes/<id>/power", p)` from gameplay; multiply emission by it) |
 | `object` | the object, for the helpers of its own space (below) |
+| `tri`, `bary` | the triangle among the scene's and where on it (its second and third corners' weights), for what its vertices carry (`vertex_color`) |
 | `custom` | per-instance data (UE `PerInstanceCustomData`): the node's `customData` (four floats, default 0; `engine.customData(id, v)` changes it live), for an `InstancedMesh`'s instance its `setCustomDataAt` data (else the mesh's `customData`), or for a particle its particle function's `o.custom` |
 
 | `MatOut` field | meaning |
@@ -106,6 +107,13 @@ inverse, `object_normal_matrix(i)` what takes a normal of the object's space to 
 `object_local_point(i, p)` / `object_local_vector(i, v)` any world point or direction. An instanced object's copies are
 in their node's space (a copy's own place is `i.op`). A scene keeps the matrices only where one of its functions calls
 one of these (7 vec4s an object in place of 3: `scene::object_stride`), so other scenes pay nothing.
+
+Which of an instanced object's copies the hit is on: `object_copy_index(i)`, from 0 (three.js `instanceIndex`; 0 for
+any other object). It is kept with the matrices above, in the scenes whose functions ask for either.
+
+The geometry's vertex colours at the hit: `vertex_color(i)`, linear; white where the mesh carries none. A mesh carries
+them where its material has `vertexColors` (three.js: its colour is multiplied by them) or `vertexColorData` (carried
+for the function alone).
 
 Parameters are written `$Name`: scalars pack four to a vec4 slot, vec4s take a slot each (8 slots in total). A
 texture name `$Tex` becomes its slot index. Helpers: `msample(m, i, slot, uv, uv_per_m)` (linear) /

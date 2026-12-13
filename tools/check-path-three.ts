@@ -18,7 +18,8 @@
 //      colour they show with no light on them (an unlit type's colorNode, an outputNode, a fragmentNode), and the
 //      object's own space (positionLocal on a turned panel, on one turned while running, modelWorldMatrix), and
 //      positionNode: panels narrowed by a vertex function, by one whose uniform changes while running, and by one
-//      that reads the clock.
+//      that reads the clock. A second picture: what a hit is given of the instance and of the vertices (copies
+//      coloured by `instanceIndex`, by an attribute of each instance, and a mesh's vertex colours read by a node).
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -392,7 +393,7 @@ console.log(
 
 // 4. three.js node materials (TSL) compiled into material functions
 const tslJs = join(outDir, "verify-tsl.js");
-const tslShot = join(outDir, "tsl.png");
+let tslShot = join(outDir, "tsl.png");
 await bundleScript(
   `
 import * as THREE from "three/webgpu";
@@ -496,7 +497,7 @@ renderer.setAnimationLoop(() => {
 );
 
 runShot(bin, rt, tslJs, tslShot, ["--size", "640x360@1", "--spp", "4", "--frames", "30"], outDir);
-const tslPng = PNG.sync.read(readFileSync(tslShot));
+let tslPng = PNG.sync.read(readFileSync(tslShot));
 /** Where a panel is in the scene (as the script above places it). */
 const at = (column: number, row: number, dx = 0, dy = 0): [number, number] => [(column - 2) * 1.1 + dx, [1.2, 0.4, -0.4, -1.2][row]! + dy];
 /** The mean colour of a square of the picture around a point given in the scene's units (the camera is 6 away, 30 degrees). */
@@ -563,5 +564,77 @@ expectColour("a panel narrowed by the clock, its middle (blue)", at(2, 3), [2]);
 expectDark("a panel narrowed by the clock, its side at half a second", at(2, 3, 0.27));
 expectColour("a narrowed panel turned a quarter while running, its side (its long side lies: magenta)", at(3, 3, 0.27), [0, 2]);
 expectDark("a narrowed panel turned a quarter while running, its top", at(3, 3, 0, 0.27));
-console.log(`[check:path] 4/4 node materials (TSL) as material functions OK: ${tslShot} (constant, wgslFn, texture rows, live uniform, dropped slot, the direction of v, shown colours, the object's own space, positionNode)`);
+
+// What a hit is given of the instance and of the vertices: unlit panels, seen with no light in the scene.
+const inputsJs = join(outDir, "verify-tsl-inputs.js");
+tslShot = join(outDir, "tsl-inputs.png");
+await bundleScript(
+  `
+import * as THREE from "three/webgpu";
+import { vec3, vec4, float, mix, step, instanceIndex, attribute, vertexColor } from "three/tsl";
+import { ThreeRTRenderer } from "@threert/three/tsl";
+
+const renderer = new ThreeRTRenderer({ antialias: true });
+renderer.setPixelRatio(1);
+renderer.setSize(window.innerWidth, window.innerHeight);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+const camera = new THREE.PerspectiveCamera(30, window.innerWidth / window.innerHeight, 0.1, 100);
+camera.position.set(0, 0, 6);
+camera.lookAt(0, 0, 0);
+const rowY = [1.2, 0.4, -0.4, -1.2];
+const unlit = (colorNode, options = {}) => { const m = new THREE.MeshBasicNodeMaterial(options); m.colorNode = colorNode; return m; };
+// Copies of one panel across a row, each at a column.
+const copies = (row, columns, geometry, material) => {
+  const mesh = new THREE.InstancedMesh(geometry, material, columns.length);
+  columns.forEach((column, k) => mesh.setMatrixAt(k, new THREE.Matrix4().makeTranslation((column - 2) * 1.1, rowY[row], 0)));
+  scene.add(mesh);
+  return mesh;
+};
+// Row 0: three copies coloured by which copy each is (0 red, 1 green, 2 blue).
+const index = float(instanceIndex);
+copies(0, [0, 1, 2], new THREE.PlaneGeometry(0.7, 0.7), unlit(vec4(step(index, 0.5), step(0.5, index).mul(step(index, 1.5)), step(1.5, index), 1)));
+// Row 1: two copies coloured by an attribute of each instance (yellow, cyan), halved by another (the second is dimmer
+// but its channels are the same).
+const painted = new THREE.PlaneGeometry(0.7, 0.7);
+painted.setAttribute("paint", new THREE.InstancedBufferAttribute(new Float32Array([1, 1, 0, 0, 1, 1]), 3));
+painted.setAttribute("strength", new THREE.InstancedBufferAttribute(new Float32Array([1, 0.6]), 1));
+copies(1, [0, 1], painted, unlit(vec4(attribute("paint", "vec3").mul(attribute("strength", "float")), 1)));
+// Row 2: a mesh's vertex colours. Its left vertices red, its right ones blue: read by a node (column 0), and
+// multiplied into a green and white colour node by a material with vertexColors (column 1: left dark, right...).
+const sided = (left, right) => {
+  const g = new THREE.PlaneGeometry(0.7, 0.7);
+  const p = g.getAttribute("position");
+  const c = new Float32Array(p.count * 3);
+  for (let k = 0; k < p.count; k++) c.set(p.getX(k) < 0 ? left : right, k * 3);
+  g.setAttribute("color", new THREE.BufferAttribute(c, 3));
+  return g;
+};
+const put = (column, row, geometry, material) => { const mesh = new THREE.Mesh(geometry, material); mesh.position.set((column - 2) * 1.1, rowY[row], 0); scene.add(mesh); };
+put(0, 2, sided([1, 0, 0], [0, 0, 1]), unlit(vertexColor()));
+put(1, 2, sided([0, 0, 0], [1, 1, 1]), unlit(vec4(0, 1, 0, 1), { vertexColors: true }));
+// (The same node on a geometry without colours: white.)
+put(2, 2, new THREE.PlaneGeometry(0.7, 0.7), unlit(vertexColor()));
+renderer.setAnimationLoop(() => renderer.render(scene, camera));
+`,
+  inputsJs
+);
+runShot(bin, rt, inputsJs, tslShot, ["--size", "640x360@1", "--spp", "4", "--frames", "30"], outDir);
+tslPng = PNG.sync.read(readFileSync(tslShot));
+expectColour("the first copy, by instanceIndex (red)", at(0, 0), [0]);
+expectColour("the second copy, by instanceIndex (green)", at(1, 0), [1]);
+expectColour("the third copy, by instanceIndex (blue)", at(2, 0), [2]);
+expectColour("a copy coloured by an attribute of each instance (yellow)", at(0, 1), [0, 1]);
+expectColour("the next copy's own (cyan)", at(1, 1), [1, 2]);
+expectColour("vertex colours read by a node, the left vertices' (red)", at(0, 2, -0.27), [0]);
+expectColour("vertex colours read by a node, the right vertices' (blue)", at(0, 2, 0.27), [2]);
+// (The colours run from the left vertices' black to the right ones' white across the panel.)
+{
+  const [left, right] = [meanAt(...at(1, 2, -0.27)), meanAt(...at(1, 2, 0.27))];
+  if (!(left[1] < right[1] * 0.5)) throw new Error(`${tslShot}: a colour node times the vertex colours of a material with vertexColors: expected the left (black vertices) well under the right, got green ${left[1].toFixed(0)} against ${right[1].toFixed(0)}`);
+}
+expectColour("a colour node times the vertex colours of a material with vertexColors, the right (green)", at(1, 2, 0.27), [1]);
+expectColour("vertex colours read on a geometry that has none (white)", at(2, 2), [0, 1, 2]);
+tslShot = join(outDir, "tsl.png");
+console.log(`[check:path] 4/4 node materials (TSL) as material functions OK: ${tslShot} (constant, wgslFn, texture rows, live uniform, dropped slot, the direction of v, shown colours, the object's own space, positionNode; and in tsl-inputs.png the copy's index, per-instance attributes, vertex colours)`);
 

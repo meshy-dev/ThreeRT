@@ -27,6 +27,7 @@ import type {
   LightDesc,
   MaterialDesc,
   NodeMaterialCompiler,
+  NodeMaterialContext,
   NodeMaterialFrame,
   ObjectDesc,
   PathEngine,
@@ -80,6 +81,8 @@ interface BoundNode {
   instMatVersion: number;
   instColVersion: number;
   instCustomVersion: number;
+  /** The versions of the per-instance attributes a node material reads, as they were last sent as custom data. */
+  instAttrVersion?: string;
   ownGeo: BoundGeometry | null;
   epoch: number;
 }
@@ -769,6 +772,20 @@ export class ThreeRTRenderer {
     stats.updated++;
   }
 
+  /**
+   * An instanced mesh's attributes that are a value of each instance (`InstancedBufferAttribute`), by name, with
+   * their size: what a node material on it may read at a hit. None where the mesh has custom data of its own
+   * (`userData.instanceCustomData`): the instances' four custom floats are that then.
+   */
+  private instancedAttributes(im: THREE.InstancedMesh): Record<string, number> | undefined {
+    if (this.nodeMaterials === null || im.userData?.instanceCustomData) return undefined;
+    const out: Record<string, number> = {};
+    for (const [name, a] of Object.entries(im.geometry.attributes)) {
+      if ((a as THREE.InstancedBufferAttribute).isInstancedBufferAttribute === true) out[name] = a.itemSize;
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  }
+
   private syncInstancedMesh(im: THREE.InstancedMesh, b: BoundNode, stats: SyncStats): void {
     const capacity = im.instanceMatrix.count;
     const count = Math.max(0, Math.min(capacity, im.count | 0));
@@ -776,8 +793,14 @@ export class ThreeRTRenderer {
     const colChanged = im.instanceColor ? im.instanceColor.version !== b.instColVersion : false;
     const udCustom = im.userData?.instanceCustomData as { version?: number; array?: Float32Array } | undefined;
     const customChanged = udCustom?.array ? (udCustom.version ?? 0) !== b.instCustomVersion : false;
+    // The per-instance attributes its node material reads (`CompiledNodeMaterial.instanced`): the instances' custom data.
+    const on = this.instancedAttributes(im);
+    const first = Array.isArray(im.material) ? im.material[0] : im.material;
+    const layout = on && first ? (this.nodeShaders.get(`${first.uuid}|${JSON.stringify(on)}`)?.compiled?.instanced ?? []) : [];
+    const attrVersion = layout.map((l) => `${l.name}:${l.at}:${(im.geometry.getAttribute(l.name) as THREE.BufferAttribute | undefined)?.version ?? -1}`).join(",");
+    const attrChanged = layout.length > 0 && attrVersion !== b.instAttrVersion;
 
-    if (!matChanged && !colChanged && !customChanged && count === b.instCount) return;
+    if (!matChanged && !colChanged && !customChanged && !attrChanged && count === b.instCount) return;
 
     const mats = matChanged
       ? im.instanceMatrix.array instanceof Float32Array
@@ -790,10 +813,20 @@ export class ThreeRTRenderer {
           ? im.instanceColor.array
           : new Float32Array(im.instanceColor.array)
         : null;
-    const cust =
+    let cust =
       customChanged && udCustom?.array && udCustom.array.length === capacity * 4
         ? udCustom.array
         : null;
+    if (attrChanged) {
+      cust = new Float32Array(capacity * 4);
+      for (const l of layout) {
+        const a = im.geometry.getAttribute(l.name);
+        for (let k = 0; k < Math.min(capacity, a.count); k++) {
+          for (let c = 0; c < l.size; c++) cust[k * 4 + l.at + c] = a.getComponent(k, c);
+        }
+      }
+      b.instAttrVersion = attrVersion;
+    }
 
     b.instCount = count;
     if (matChanged) b.instMatVersion = im.instanceMatrix.version;
@@ -840,7 +873,7 @@ export class ThreeRTRenderer {
     // 2. `THREE.InstancedMesh`
     if ((obj as THREE.InstancedMesh).isInstancedMesh) {
       const im = obj as THREE.InstancedMesh;
-      const mats = this.syncObjectMaterials(im.material, im.geometry, stats);
+      const mats = this.syncObjectMaterials(im.material, im.geometry, stats, false, this.instancedAttributes(im));
       const flat = this.anyFlatShading(im.material);
       const geoId = this.syncSharedGeometry(im.geometry, mats.length > 1, flat, stats);
       if (geoId !== null) {
@@ -1216,31 +1249,36 @@ export class ThreeRTRenderer {
     geometry: THREE.BufferGeometry,
     stats: SyncStats,
     moves = false,
+    instanced?: Record<string, number>,
   ): number[] {
     if (!material) return [this.getDefaultMaterial()];
     const hasGeoColors = Boolean(geometry.getAttribute("color"));
     if (Array.isArray(material)) {
       if (material.length === 0) return [this.getDefaultMaterial()];
       const list = geometry.groups.length > 0 ? material : material.slice(0, 1);
-      return list.map((m) => (m ? this.syncMaterial(m, hasGeoColors, stats, moves) : this.getDefaultMaterial()));
+      return list.map((m) => (m ? this.syncMaterial(m, hasGeoColors, stats, moves, instanced) : this.getDefaultMaterial()));
     }
-    return [this.syncMaterial(material, hasGeoColors, stats, moves)];
+    return [this.syncMaterial(material, hasGeoColors, stats, moves, instanced)];
   }
 
   /**
    * `moves`: the material is on a mesh whose vertices its positionNode may move (a plain mesh: not an instanced,
    * skinned or morphed one, nor points or lines). Elsewhere the material is sent without its vertex function.
    */
-  private syncMaterial(mat: THREE.Material, geometryHasVertexColors: boolean, stats: SyncStats, moves = false): number {
+  private syncMaterial(mat: THREE.Material, geometryHasVertexColors: boolean, stats: SyncStats, moves = false, instanced?: Record<string, number>): number {
     const useVertexColors = Boolean(mat.vertexColors && geometryHasVertexColors);
-    const cacheKey = `${mat.uuid}:${useVertexColors ? 1 : 0}${moves ? ":moves" : ""}`;
+    // A three.js node material (TSL): its surface slots as a material function (`instanced`: the per-instance
+    // attributes of the instanced mesh it is on, which its function reads from the instance's custom data).
+    const on = instanced && Object.keys(instanced).length > 0 ? { instanced } : undefined;
+    const nodeShader = this.nodeMaterialShader(mat, on);
+    // (A function that reads the vertex colours of a material without `vertexColors`: its meshes carry them.)
+    const carriesColors = !useVertexColors && geometryHasVertexColors && nodeShader?.vertexColors === true;
+    const cacheKey = `${mat.uuid}:${useVertexColors ? 1 : 0}${moves ? ":moves" : ""}${carriesColors ? ":colors" : ""}${on ? ":" + JSON.stringify(on.instanced) : ""}`;
     const existing = this.materials.get(cacheKey);
 
     const std = mat as THREE.MeshPhysicalMaterial;
     const phong = mat as THREE.MeshPhongMaterial;
     const basic = mat as THREE.MeshBasicMaterial;
-    // A three.js node material (TSL): its surface slots as a material function.
-    const nodeShader = this.nodeMaterialShader(mat);
     const nodeType = mat as { isMeshBasicNodeMaterial?: boolean; isPointsNodeMaterial?: boolean; isLineBasicNodeMaterial?: boolean; isSpriteNodeMaterial?: boolean };
     // A material that shows its colour, lit by nothing: three.js's unlit types, their node-material counterparts,
     // and a node material whose function writes the colour it shows (an outputNode, a fragmentNode).
@@ -1382,6 +1420,7 @@ export class ThreeRTRenderer {
       ...(vertexFn ? { vertex: { id: vertexFn.name, params: vertexFn.params } } : {}),
       ...(isUnlit ? { unlit: true } : {}),
       ...(useVertexColors ? { vertexColors: true } : {}),
+      ...(carriesColors ? { vertexColorData: true } : {}),
     };
 
     this.engine.material(id, desc);
@@ -1410,13 +1449,14 @@ export class ThreeRTRenderer {
    * The material function of a three.js node material, with its parameters as its uniforms are this frame; null for
    * any other material, without a compiler (`nodeMaterials`), and where no slot could be compiled.
    */
-  private nodeMaterialShader(mat: THREE.Material): { shader: AttachedMaterialShader | null; emits: boolean; shown: boolean; vertex: { name: string; code: string; helpers: string; params: number[] } | null } | null {
+  private nodeMaterialShader(mat: THREE.Material, on?: NodeMaterialContext): { shader: AttachedMaterialShader | null; emits: boolean; shown: boolean; vertexColors: boolean; vertex: { name: string; code: string; helpers: string; params: number[] } | null } | null {
     if (this.nodeMaterials === null || (mat as { isNodeMaterial?: boolean }).isNodeMaterial !== true) return null;
-    let bound = this.nodeShaders.get(mat.uuid);
+    const key = on ? `${mat.uuid}|${JSON.stringify(on.instanced)}` : mat.uuid;
+    let bound = this.nodeShaders.get(key);
     if (!bound || bound.version !== mat.version) {
       let compiled: CompiledNodeMaterial | null = null;
       try {
-        compiled = this.nodeMaterials(mat);
+        compiled = this.nodeMaterials(mat, on);
       } catch (err) {
         console.warn(`ThreeRTRenderer: the node material "${mat.name || mat.type}" could not be compiled (${String((err as Error)?.message ?? err)}): its standard material is drawn.`);
       }
@@ -1424,7 +1464,7 @@ export class ThreeRTRenderer {
         console.warn(`ThreeRTRenderer: ${d.slot} of the node material "${mat.name || mat.type}" is not compiled (it needs ${d.needs.join("; ")}): the standard material shows there.`);
       }
       bound = { version: mat.version, compiled: compiled !== null && compiled.used.length > 0 ? compiled : null, report: compiled };
-      this.nodeShaders.set(mat.uuid, bound);
+      this.nodeShaders.set(key, bound);
     }
     const c = bound.compiled;
     if (c === null) return null;
@@ -1436,6 +1476,7 @@ export class ThreeRTRenderer {
       shader: c.surface ? { name: c.name, code: c.code, helpers: c.helpers, params: c.params(this.nodeFrame), textures } : null,
       emits: c.used.includes("emissiveNode"),
       shown: c.shown,
+      vertexColors: c.vertexColors,
       vertex: c.vertex ? { name: c.vertex.name, code: c.vertex.code, helpers: c.vertex.helpers, params: c.vertex.params(this.nodeFrame) } : null,
     };
   }
@@ -1446,7 +1487,8 @@ export class ThreeRTRenderer {
    * Null before the material has been drawn, for a material that is not a node material, and without a compiler.
    */
   getNodeMaterialReport(material: THREE.Material): Pick<CompiledNodeMaterial, "used" | "dropped" | "approximations"> | null {
-    const r = this.nodeShaders.get(material.uuid)?.report;
+    // (As it is on a plain mesh; else as on the first instanced mesh it was drawn on.)
+    const r = (this.nodeShaders.get(material.uuid) ?? [...this.nodeShaders].find(([k]) => k.startsWith(material.uuid + "|"))?.[1])?.report;
     return r ? { used: [...r.used], dropped: r.dropped.map((d) => ({ slot: d.slot, needs: [...d.needs] })), approximations: [...r.approximations] } : null;
   }
 

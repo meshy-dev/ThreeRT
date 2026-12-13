@@ -348,6 +348,10 @@ pub struct Material {
     /// three.js `vertexColors`: the color is multiplied by the geometry's vertex colours (F_VCOLOR).
     #[serde(default)]
     pub vertex_colors: bool,
+    /// Its meshes carry the geometry's vertex colours for its material function to read (`vertex_color`), and the
+    /// colour is not multiplied by them (three.js `vertexColor()` in a node of a material without `vertexColors`).
+    #[serde(default)]
+    pub vertex_color_data: bool,
     /// Thin-walled glass (`MeshPhysicalMaterial` `thickness: 0` or `thinWalled: true`): dual-interface Air-Glass-Air
     /// Fresnel reflectance without refraction bending (MAT_THIN_WALLED).
     #[serde(default)]

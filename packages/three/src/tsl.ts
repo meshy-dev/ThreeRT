@@ -28,7 +28,7 @@
 import * as THREE from "three/webgpu";
 import * as TSL from "three/tsl";
 import { ThreeRTRenderer as PathRenderer } from "./renderer.ts";
-import type { CompiledNodeMaterial, NodeMaterialFrame, ThreeRTRendererParameters } from "./types.ts";
+import type { CompiledNodeMaterial, NodeMaterialContext, NodeMaterialFrame, ThreeRTRendererParameters } from "./types.ts";
 
 // three.js types neither the builder's internals nor every node: they are used as it uses them itself.
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -69,6 +69,8 @@ const ATTRIBUTES: Record<string, [code: string, type: string]> = {
   // kernel's `object_local_...`; a scene with a function that calls them keeps each object's matrix).
   position: ["object_local_position(hit)", "vec3"],
   normal: ["object_local_normal(hit)", "vec3"],
+  // The geometry's vertex colours (the kernel's `vertex_color`; the renderer has the mesh carry them).
+  color: ["vertex_color(hit)", "vec3"],
 };
 /** three.js's texture coordinate -> the engine's, for a lookup (a helper of the function that samples a texture). */
 const TO_ENGINE_UV = "fn engine_uv ( uv : vec2<f32> ) -> vec2<f32> { return vec2<f32>( uv.x, 1.0 - uv.y ); }\n";
@@ -96,6 +98,9 @@ function hitInputs(builder: any): [Node, () => Node][] {
     ["tangentView", e("hit.t", "vec3")],
     ["bitangentView", e("hit.b", "vec3")],
     ["time", e("hit.time", "float")],
+    // Which copy of an instanced mesh the hit is on is the engine's to say (three.js would carry it from the vertices).
+    ["instanceIndex", e("object_copy_index(hit)", "uint")],
+    ...["vertexIndex", "drawIndex"].map((name): [string, () => Node] => [name, () => { builder.missing(`${name} (a rasterizer's count)`); return T.expression("0u", "uint"); }]),
     // The colour after lighting is the path tracer's to make: a final colour that is made from it cannot be compiled.
     ["output", () => { builder.missing("the lit colour (output)"); return T.expression("vec4<f32>(0.0)", "vec4"); }],
     // What three.js keeps for each object: the object's matrix is the engine's own (`object_matrix`), its position
@@ -130,6 +135,8 @@ function vertexInputs(builder: any): [Node, () => Node][] {
   const world = (name: string, type: string, zero: string): [string, () => Node] => [name, () => { builder.missing(`${name} (a vertex function is given the mesh's own space, not its place in the world)`); return T.expression(zero, type); }];
   const list: [string, () => Node][] = [
     ["time", () => T.expression("vert.time", "float")],
+    // (A vertex function moves a mesh that is not instanced.)
+    ...["instanceIndex", "vertexIndex", "drawIndex"].map((name): [string, () => Node] => [name, () => { builder.missing(name === "instanceIndex" ? "the instance's index" : `${name} (a rasterizer's count)`); return T.expression("0u", "uint"); }]),
     ...["positionWorld", "normalWorld", "normalWorldGeometry", "normalView", "normalViewGeometry", "positionView", "positionViewDirection", "positionWorldDirection", "tangentWorld", "bitangentWorld", "tangentView", "bitangentView", "modelPosition", "modelScale", "modelDirection", "modelViewPosition"].map((name) => world(name, "vec3", "vec3<f32>(0.0)")),
     ...["modelWorldMatrix", "modelWorldMatrixInverse", "modelViewMatrix"].map((name) => world(name, "mat4", "mat4x4<f32>()")),
     world("modelNormalMatrix", "mat3", "mat3x3<f32>()"),
@@ -142,7 +149,7 @@ class HitBuilder extends Builder {
   mp = "m.mp";
   /** A vertex function's builder: it has no textures. */
   vertex = false;
-  hit: { params: Param[]; slots: number[]; textures: THREE.Texture[]; missing: string[]; approximations: string[]; samples: boolean } = { params: [], slots: [], textures: [], missing: [], approximations: [], samples: false };
+  hit: { params: Param[]; slots: number[]; textures: THREE.Texture[]; missing: string[]; approximations: string[]; samples: boolean; colors: boolean } = { params: [], slots: [], textures: [], missing: [], approximations: [], samples: false, colors: false };
 
   /** What the slot being compiled needs and a hit does not have: the slot is dropped. */
   missing(text: string): void { if (!this.hit.missing.includes(text)) this.hit.missing.push(text); }
@@ -202,7 +209,12 @@ class HitBuilder extends Builder {
   }
   getFragCoord(): string { this.missing("the pixel's coordinate (screen space)"); return "vec4<f32>(0.0)"; }
   getFrontFacing(): string { this.approx("front facing is always true (a hit's normal already faces the ray)"); return "true"; }
-  getInstanceIndex(): string { this.missing("the instance's index"); return "0u"; }
+  getInstanceIndex(): string {
+    // Which copy of an instanced mesh a hit is on is the engine's to say (`object_copy_index`); a vertex function
+    // moves a mesh that is not instanced.
+    if (this.vertex) { this.missing("the instance's index"); return "0u"; }
+    return "object_copy_index(hit)";
+  }
   getVertexIndex(): string { this.missing("the vertex's index"); return "0u"; }
   getDrawIndex(): string { this.missing("the draw's index"); return "0u"; }
   hasGeometryAttribute(name: string): boolean { return name in (this.vertex ? VERTEX_ATTRIBUTES : ATTRIBUTES); }
@@ -300,15 +312,33 @@ export function hasNodeSlots(material: THREE.Material): boolean {
  * Materials with the same nodes get the same function (its name is a hash of its code), each with its own
  * parameter values and textures.
  */
-export function compileNodeMaterial(material: THREE.Material): CompiledNodeMaterial {
+export function compileNodeMaterial(material: THREE.Material, on: NodeMaterialContext = {}): CompiledNodeMaterial {
   const source = material as unknown as Record<string, Node>;
   // (The object, camera and scene are only what three.js's nodes ask the types of their inputs from.)
   const builder = new HitBuilder(new THREE.Mesh(new THREE.BoxGeometry(), material), builderRenderer());
   builder.camera = new THREE.PerspectiveCamera();
   builder.scene = new THREE.Scene();
   builder.setShaderStage("fragment");
+  // An attribute that is a value of each instance: among the instance's four custom floats (the engine's
+  // per-instance data, `MatIn.custom`), each after the one before it.
+  const instanced: CompiledNodeMaterial["instanced"] = [];
   const getAttribute = (name: string): Node => {
+    const size = on.instanced?.[name];
+    if (size !== undefined) {
+      let slot = instanced.find((k) => k.name === name);
+      if (!slot) {
+        const at = instanced.reduce((n, k) => n + k.size, 0);
+        if (size < 1 || at + size > 4) {
+          builder.missing(`more than four floats of per-instance attributes ("${name}")`);
+          return T.expression("vec4<f32>(0.0)", "vec4");
+        }
+        slot = { name, at, size };
+        instanced.push(slot);
+      }
+      return T.expression(`hit.custom${size === 4 ? "" : "." + "xyzw".slice(slot.at, slot.at + size)}`, ["float", "vec2", "vec3", "vec4"][size - 1]!);
+    }
     const a = ATTRIBUTES[name];
+    if (name === "color") builder.hit.colors = true;
     if (a) return T.expression(a[0], a[1]);
     // (A value stands in so that three.js builds the rest of the slot without a warning of its own; the slot is dropped.)
     builder.missing(`the vertex attribute "${name}"`);
@@ -347,6 +377,9 @@ export function compileNodeMaterial(material: THREE.Material): CompiledNodeMater
   // or the colour of a type no light falls on.
   const unlitType = source.isMeshBasicNodeMaterial === true || source.isLineBasicNodeMaterial === true || source.isPointsNodeMaterial === true || source.isSpriteNodeMaterial === true;
   const final = FINAL.find(has);
+  // (three.js multiplies a colour node by the vertex colours where the material has `vertexColors`. A colour that is
+  // shown takes them with its unit: the engine's unlit colour has them already.)
+  const tinted = material.vertexColors === true;
   let shown = false;
   if (final !== undefined) {
     const v = slotValue(final, "vec4");
@@ -363,6 +396,7 @@ export function compileNodeMaterial(material: THREE.Material): CompiledNodeMater
       if (v === null) continue;
       if (colour && shown) write(`o.opacity = (${v}).a;`);
       else if (colour && unlitType) { shown = true; write(`${shows(v)}\n    o.opacity = (${v}).a;`); }
+      else if (colour && tinted) { builder.hit.colors = true; write(`o.base = (${v}).rgb * vertex_color(hit);\n    o.opacity = (${v}).a;`); }
       else write(lit(v));
     }
   }
@@ -401,7 +435,7 @@ export function compileNodeMaterial(material: THREE.Material): CompiledNodeMater
 
   const hit = builder.hit;
   const params = paramsOf(hit);
-  return { name, code, helpers, params, textures: hit.textures, used, dropped, approximations: hit.approximations, shown, surface, vertex };
+  return { name, code, helpers, params, textures: hit.textures, used, dropped, approximations: hit.approximations, shown, surface, vertex, vertexColors: hit.colors, instanced };
 }
 
 /**

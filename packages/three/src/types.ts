@@ -162,6 +162,8 @@ export interface MaterialDesc {
   alphaTest?: number;
   transparent?: boolean;
   shader?: { id: string; params: number[]; textures: (number | null)[] };
+  /** The material's meshes carry the geometry's vertex colours for its function to read; its colour is not multiplied by them. */
+  vertexColorData?: boolean;
   /** A vertex function (registered as a function is, its code declared `fn vf_<name>`): it moves the vertices of a mesh of the material. */
   vertex?: { id: string; params: number[] };
   unlit?: boolean;
@@ -358,6 +360,22 @@ export interface CompiledNodeMaterial {
    * uniforms are now. Null where the material has none, or it could not be compiled (`dropped`).
    */
   vertex: { name: string; code: string; helpers: string; params(frame: NodeMaterialFrame): number[] } | null;
+  /**
+   * The per-instance attributes the function reads, each where it is among an instance's four custom floats: the
+   * renderer sends them as the instances' custom data.
+   */
+  instanced: { name: string; at: number; size: number }[];
+  /** The function reads the geometry's vertex colours (`vertexColor()`): the renderer has the material's meshes carry them. */
+  vertexColors: boolean;
 }
 
-export type NodeMaterialCompiler = (material: import("three").Material) => CompiledNodeMaterial;
+/** What a compile is told of the object the material is on. */
+export interface NodeMaterialContext {
+  /**
+   * The geometry's attributes that are a value of each instance (`InstancedBufferAttribute`), by name, with their
+   * size: read at a hit from the instance's four custom floats (`CompiledNodeMaterial.instanced`).
+   */
+  instanced?: Record<string, number>;
+}
+
+export type NodeMaterialCompiler = (material: import("three").Material, context?: NodeMaterialContext) => CompiledNodeMaterial;

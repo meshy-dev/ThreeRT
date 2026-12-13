@@ -621,11 +621,11 @@ impl World {
             // decides which triangles carry colours: a rebuild.
             // (Which vertex function moves its meshes says which meshes deform: a rebuild. Its parameters are read each
             // frame.)
-            Some(old) if old.transparent == m.transparent && old.vertex_colors == m.vertex_colors && old.vertex.as_ref().map(|v| &v.id) == m.vertex.as_ref().map(|v| &v.id) => {
+            Some(old) if old.transparent == m.transparent && old.vertex_colors == m.vertex_colors && old.vertex_color_data == m.vertex_color_data && old.vertex.as_ref().map(|v| &v.id) == m.vertex.as_ref().map(|v| &v.id) => {
                 self.changes.materials.insert(id);
             }
             // A new one that is not a particle's: in place, its textures and its function with it.
-            None if !m.transparent && !m.vertex_colors && m.vertex.is_none() => {
+            None if !m.transparent && !m.vertex_colors && !m.vertex_color_data && m.vertex.is_none() => {
                 self.changes.new_materials.insert(id);
             }
             _ => {

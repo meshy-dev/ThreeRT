@@ -63,6 +63,14 @@ pub fn in_space(mut row: ObjectRow, space: impl Into<Mat4>) -> ObjectRow {
     row
 }
 
+/// An instanced object's copy's entry: its node's space (`in_space`), and which of the copies it is, from 0, after
+/// its colour (three.js `instanceIndex`; the kernel's `object_copy_index`. Any other object's is 0).
+pub fn copy_in_space(row: ObjectRow, space: impl Into<Mat4>, copy: usize) -> ObjectRow {
+    let mut row = in_space(row, space);
+    row[3][3] = copy as f32;
+    row
+}
+
 /// Writes the matrix rows of the entry at `at` in a table of `stride` vec4s an object, where its entries have them
 /// (`object_stride`): what moves an object in place writes its pivot and this.
 pub fn set_object_space(objects: &mut [[f32; 4]], at: usize, stride: usize, space: impl Into<Mat4>) {
@@ -687,8 +695,8 @@ pub struct Scene {
     /// Some object has instance colours (`InstanceTable::colors`): the kernel's F_TINT, 4 vec4s an object
     /// (`object_stride`).
     pub tinted: bool,
-    /// A material function reads the object's own space (it calls `object_matrix`, `object_matrix_inverse`,
-    /// `object_normal_matrix` or an `object_local_...` helper):
+    /// A material function reads the object's own space or which copy it is (it calls `object_matrix`,
+    /// `object_matrix_inverse`, `object_normal_matrix`, an `object_local_...` helper or `object_copy_index`):
     /// the kernel's F_OBJECT, 7 vec4s an object (`object_stride`), the last three its world matrix's rows.
     pub object_space: bool,
     /// The meshes (model-space triangles, attributes), one after another, and their placements.
@@ -1450,7 +1458,8 @@ pub fn build_material(id: u32, m: &desc::Material, textures: &HashMap<u32, world
         params: [m.metalness, m.roughness, 0.5 * m.specular_intensity.unwrap_or(1.0), m.normal_scale.map(|s| s[0]).unwrap_or(1.0)],
         tex0: [slot(&m.map, true)?, slot(&m.normal_map, false)?, slot(&m.roughness_map, false)?, slot(&m.metalness_map, false)?],
         tex1: [slot(&m.emissive_map, true)?, slot(&m.ao_map, false)?, flags, 0],
-        uv: [repeat[0], repeat[1], slot(&m.transmission_map, false)? as f32 + 1.0, if m.vertex_colors { 1.0 } else { 0.0 }],
+        uv: [repeat[0], repeat[1], slot(&m.transmission_map, false)? as f32 + 1.0, // (1: the colour is multiplied by the vertex colours; 2: the mesh carries them for the material's function alone.)
+            if m.vertex_colors { 1.0 } else if m.vertex_color_data { 2.0 } else { 0.0 }],
         uv2: [offset[0], offset[1], 0.0, m.alpha_test.unwrap_or(0.0)],
         layer: [m.transmission.unwrap_or(0.0).clamp(0.0, 1.0), m.ior.unwrap_or(1.5).max(1.0), m.clearcoat.unwrap_or(0.0).clamp(0.0, 1.0), m.clearcoat_roughness.unwrap_or(0.0).clamp(0.0, 1.0)],
         mp: [[0.0; 4]; 8],
@@ -1787,7 +1796,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
             Kind::Instanced { geometry, materials, procedural: false, .. } => Some((geometry, materials.iter().take(1).collect(), false)),
             _ => None,
         })
-        .filter(|(g, mats, _)| w.geometries.get(g).is_some_and(|g| !g.colors.is_empty()) && mats.iter().any(|k| w.materials.get(k).is_some_and(|m| m.vertex_colors)))
+        .filter(|(g, mats, _)| w.geometries.get(g).is_some_and(|g| !g.colors.is_empty()) && mats.iter().any(|k| w.materials.get(k).is_some_and(|m| m.vertex_colors || m.vertex_color_data)))
         .map(|(g, _, grouped)| (*g, grouped))
         .collect();
     let mut mesh_of: HashMap<(String, Option<Vec<String>>), Option<u32>> = HashMap::new();
@@ -1806,7 +1815,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
     let tinted = w.instanced.iter().any(|(id, t)| t.colors.is_some() && w.shown(*id) && matches!(w.objects.get(id).map(|o| &o.kind), Some(Kind::Instanced { .. })));
     // A material function that reads the object's own space: object entries with the object's world matrix, and the
     // kernel's F_OBJECT. (Told by the helpers it calls, as a volume function's grid is by `vgrid(`.)
-    let object_space = shaders.iter().any(|(_, code, helpers)| [code, helpers].iter().any(|t| ["object_matrix(", "object_matrix_inverse(", "object_normal_matrix(", "object_local_"].iter().any(|helper| t.contains(helper))));
+    let object_space = shaders.iter().any(|(_, code, helpers)| [code, helpers].iter().any(|t| ["object_matrix(", "object_matrix_inverse(", "object_normal_matrix(", "object_local_", "object_copy_index("].iter().any(|helper| t.contains(helper))));
     let stride = object_stride(tinted, object_space);
     for id in &order {
         let n = &w.objects[id];
@@ -1902,14 +1911,14 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                 let t = w.instanced.get(id).unwrap_or(&empty);
                 let sw = n.sway.map(|s| (s, w.sway_time));
                 let placed: Vec<(Mat4, bool)> = (0..*capacity as usize).map(|i| instance_world_swayed(m, t, i, sw)).collect();
-                let entry = |i: usize, wm: Mat4, size: Vec3| in_space(object_row(wm, n.power, size, t.custom(i, n.custom), t.color(i)), m);
+                let entry = |i: usize, wm: Mat4, size: Vec3| copy_in_space(object_row(wm, n.power, size, t.custom(i, n.custom), t.color(i)), m, i);
                 if *procedural {
                     let object = (objects.len() / stride) as u32;
                     if let Some(p) = proc_object(w, *id, m, object, &retained.materials, assets)? {
                         retained.proxy(*id).draw = Draw::Instanced(InstancedPlace { first: procs.len() as u32, capacity: *capacity, object, mesh: None, drawn: t.count });
                         for (i, &(wm, hidden)) in placed.iter().enumerate() {
                             let q = ProcObject { world: wm, object: object + i as u32, sub: Some(i as u32), hidden, ..p.clone() };
-                            objects.extend_from_slice(&in_space(q.entry(n.power, t.custom(i, n.custom), t.color(i)), m)[..stride]);
+                            objects.extend_from_slice(&copy_in_space(q.entry(n.power, t.custom(i, n.custom), t.color(i)), m, i)[..stride]);
                             procs.push(q);
                         }
                     }
@@ -3007,6 +3016,38 @@ mod instance_tests {
         let node = Mat4::from_scale_rotation_translation(Vec3::splat(2.0), glam::Quat::IDENTITY, Vec3::new(0.0, 5.0, 0.0));
         assert_eq!((sc.objects[first][..3].to_vec(), sc.objects[first + 7][..3].to_vec()), (vec![2.0, 5.0, 0.0], vec![0.0, 5.0, 6.0]));
         assert!(rows(&sc.objects[first..first + 7], node) && rows(&sc.objects[first + 7..first + 14], node));
+        // And which of the copies each is, after its colour (the kernel's `object_copy_index`); any other object: 0.
+        assert_eq!((sc.objects[first + 3][3], sc.objects[first + 7 + 3][3], sc.objects[3][3]), (0.0, 1.0, 0.0));
+        w.set_shader("local", "fn mf_local(i: MatIn, m: Material, base: MatOut) -> MatOut { var o = base; o.roughness = f32(object_copy_index(i)); return o; }".into(), String::new());
+        assert!(build(&w, Path::new("."), &crate::default_presets_dir(), None).unwrap().object_space, "a function that asks which copy it is");
+    }
+
+    /// A material with `vertexColorData` has its meshes carry the geometry's vertex colours, for its function to read,
+    /// without its colour being multiplied by them: the material says 2 where `vertexColors` says 1. No GPU.
+    #[test]
+    fn a_material_may_carry_vertex_colours_without_being_tinted_by_them() {
+        let mut w = World::default();
+        let mat = |extra: serde_json::Value| -> desc::Material {
+            let mut m = serde_json::json!({ "name": "m", "color": [1, 1, 1], "opacity": 1, "metalness": 0, "roughness": 1, "emissive": [0, 0, 0], "emissiveIntensity": 0, "doubleSided": false });
+            m.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            serde_json::from_value(m).unwrap()
+        };
+        w.set_material(1, mat(serde_json::json!({})));
+        w.set_material(2, mat(serde_json::json!({ "vertexColors": true })));
+        w.set_material(3, mat(serde_json::json!({ "vertexColorData": true })));
+        for id in 1..=3 {
+            let g = world::Geometry { positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], normals: vec![0.0, 0.0, 1.0].repeat(3), uvs: vec![0.0; 6], indices: vec![0, 1, 2], groups: vec![], colors: vec![1.0, 0.0, 0.0].repeat(3) };
+            w.set_geometry(id, g).unwrap();
+            w.set_object(id, format!("o{id}"), None, Kind::Mesh { geometry: id, material: id, own_blas: false, materials: vec![] }, true, false).unwrap();
+        }
+        let cam = serde_json::from_value(serde_json::json!({ "fov": 50, "near": 0.1, "far": 100, "exposure": { "mode": "manual", "ev100": 0 } })).unwrap();
+        w.set_object(9, "camera".into(), None, Kind::Camera(cam), true, false).unwrap();
+        w.set_settings(world::Settings { camera: Some(9), ..Default::default() });
+        let sc = build(&w, Path::new("."), &crate::default_presets_dir(), None).unwrap();
+        let mesh = |id: u32| sc.meshes[sc.instances[sc.retained.instance(id).unwrap().instance as usize].mesh as usize];
+        assert_eq!([mesh(1).colored, mesh(2).colored, mesh(3).colored], [false, true, true]);
+        let says = |id: u32| sc.materials[sc.retained.materials[&id] as usize].uv[3];
+        assert_eq!([says(1), says(2), says(3)], [0.0, 1.0, 2.0]);
     }
 
     /// A script mesh whose material has a vertex function is a mesh of its own that deforms: its corners are the
@@ -3080,7 +3121,8 @@ mod instance_tests {
         let sc = build(&w, Path::new("."), &crate::default_presets_dir(), None).unwrap();
         assert_eq!((sc.meshes.len(), sc.instances.len(), sc.objects.len() / 4), (1, 4, 4), "tinted: 4 vec4s an object");
         assert_eq!(sc.instances.iter().map(|i| (i.sub, i.hidden)).collect::<Vec<_>>(), vec![(Some(0), false), (Some(1), false), (Some(2), true), (Some(3), true)]);
-        assert_eq!((sc.objects[4][0], sc.objects[4 + 3]), (1.0, [0.5, 0.5, 0.5, 0.0]));
+        // (After a copy's colour: which of the copies it is, `copy_in_space`.)
+        assert_eq!((sc.objects[4][0], sc.objects[4 + 3]), (1.0, [0.5, 0.5, 0.5, 1.0]));
         assert!(sc.tinted && sc.retained.instanced(2).unwrap().capacity == 4);
         let mut m = m.map(|m| m.to_cols_array()).concat();
         m[0] = -1.0;

@@ -2260,7 +2260,7 @@ impl LiveCore {
                 let (mut rec, entry) = if procedural {
                     let p = &mut sc.procs[first + i];
                     (p.world, p.hidden) = (wm, hidden);
-                    (p.gpu(old.info[0]), scene::in_space(p.entry(n.power, t.custom(i, n.custom), t.color(i)), m))
+                    (p.gpu(old.info[0]), scene::copy_in_space(p.entry(n.power, t.custom(i, n.custom), t.color(i)), m, i))
                 } else {
                     let inst = &mut sc.instances[first + i];
                     if !top.has_mesh(inst.mesh) {
@@ -2273,7 +2273,7 @@ impl LiveCore {
                     casts = scene::rows_cast(mine, n.cast_shadow);
                     empty = scene::rows_empty(mine, &sc.tables.materials);
                     let (lo, hi) = im.placed_bounds(wm);
-                    let row = scene::in_space(scene::object_row(wm, n.power, hi - lo, t.custom(i, n.custom), t.color(i)), m);
+                    let row = scene::copy_in_space(scene::object_row(wm, n.power, hi - lo, t.custom(i, n.custom), t.color(i)), m, i);
                     if emits {
                         // Its emitters as it is placed now (their triangles on the GPU: `fill_moved` below).
                         let run = emitter_run(&sc.tables.emitter_tris, &sc.instances, (rec0 + i) as u32);
@@ -3357,7 +3357,7 @@ impl LiveCore {
                             let empty = tables.materials.get(mat as usize).is_some_and(scene::material_empty);
                             top.place(r0 + i, mesh, wm, inst.cast_shadow, hidden || empty);
                             let (lo, hi) = im.placed_bounds(wm);
-                            let entry = scene::copy_row(scene::in_space(scene::object_row(wm, o.power, hi - lo, t.custom(i, o.custom), t.color(i)), m), emits && hidden);
+                            let entry = scene::copy_row(scene::copy_in_space(scene::object_row(wm, o.power, hi - lo, t.custom(i, o.custom), t.color(i)), m, i), emits && hidden);
                             w_objects.put(((o0 + i) * st * 16) as u64, bytemuck::cast_slice(&entry[..st]));
                             tables.objects[(o0 + i) * st..(o0 + i + 1) * st].copy_from_slice(&entry[..st]);
                             instances[r0 + i] = inst;

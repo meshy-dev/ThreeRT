@@ -54,7 +54,7 @@ fn glass_pane_surface(o: vec3<f32>, d: vec3<f32>, h: Hit, m: Material, width: f3
     let oi = object_of(a);
     var base = m.base_color.rgb;
     if (has(F_TINT)) { base *= obj_tint(oi); }
-    if (has(F_VCOLOR) && m.uv.w > 0.0) { base *= vcolor(h.tri, h.u, h.v); }
+    if (has(F_VCOLOR) && m.uv.w == 1.0) { base *= vcolor(h.tri, h.u, h.v); }
     var rough = m.params.y;
     var metal = m.params.x;
     var trans = clamp(m.layer.x, 0.0, 1.0);

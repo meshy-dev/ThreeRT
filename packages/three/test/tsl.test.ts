@@ -6,7 +6,7 @@ import test from "node:test";
 import * as THREE from "three/webgpu";
 import {
   Fn, If, Loop, attribute, cameraPosition, color, cubeTexture, dot, float, fwidth, matcapUV, mix, modelWorldMatrix, mx_noise_float, normalLocal, normalMap,
-  normalWorld, oneMinus, output, positionLocal, modelViewMatrix, modelPosition, modelScale, modelWorldMatrixInverse, modelNormalMatrix, positionViewDirection, positionWorld, pow, reflectVector, screenUV, sin, step, texture, time, uniform, uv, vec2, vec3,
+  normalWorld, oneMinus, output, positionLocal, instanceIndex, modelViewMatrix, modelPosition, modelScale, modelWorldMatrixInverse, modelNormalMatrix, positionViewDirection, positionWorld, pow, reflectVector, screenUV, sin, step, texture, time, uniform, uv, vec2, vec3,
   vec4, vertexColor, wgslFn,
 } from "three/tsl";
 import { ThreeRTRenderer, type MaterialDesc, type NodeMaterialFrame, type PathEngine } from "../src/index.ts";
@@ -115,7 +115,6 @@ test("a slot that needs what a hit does not have is left to the standard materia
   const cases: [string, (m: THREE.MeshStandardNodeMaterial) => void, RegExp][] = [
     ["screen space", (m) => { m.colorNode = vec4(screenUV, 0, 1); }, /pixel's coordinate/],
     ["derivatives", (m) => { m.colorNode = vec4(vec3(fwidth(uv().x)), 1); }, /fwidth/],
-    ["vertex colours", (m) => { m.colorNode = vertexColor(); }, /vertex attribute "color"/],
     ["a custom attribute", (m) => { m.colorNode = vec4(attribute("aTint", "vec3"), 1); }, /vertex attribute "aTint"/],
     ["a second uv set", (m) => { m.colorNode = texture(new THREE.Texture(), uv(1)); }, /vertex attribute "uv1"/],
     ["a matrix made with the camera's", (m) => { m.colorNode = vec4(modelViewMatrix.mul(vec4(0, 1, 0, 0)).xyz, 1); }, /modelViewMatrix/],
@@ -160,6 +159,46 @@ test("the object's own space is the engine's: the hit taken back by the object's
   assert.deepEqual(back.used, ["colorNode", "normalNode"]);
   assert.match(flat(back.code), /object_matrix_inverse\(hit\) \* vec4<f32>\( hit\.wp, 1\.0 \)/);
   assert.match(flat(back.code), /object_normal_matrix\(hit\) \* /);
+});
+
+test("which copy a hit is on, and the geometry's vertex colours, are the engine's to give", () => {
+  const copy = compileNodeMaterial(standard((m) => { m.colorNode = vec4(vec3(float(instanceIndex).mul(0.1)), 1); }));
+  assert.deepEqual([copy.used, copy.dropped], [["colorNode"], []]);
+  assert.match(flat(copy.code), /f32\( object_copy_index\(hit\) \) \* 0\.1/);
+  assert.equal(copy.vertexColors, false);
+
+  // vertexColor() in a node: the function reads them, and says so (the renderer has the mesh carry them).
+  const read = compileNodeMaterial(standard((m) => { m.roughnessNode = vertexColor().r; }));
+  assert.deepEqual([read.used, read.dropped], [["roughnessNode"], []]);
+  assert.match(flat(read.code), /vertex_color\(hit\)/);
+  assert.equal(read.vertexColors, true);
+
+  // A material with vertexColors: three.js multiplies its colour node by them.
+  const tinted = new THREE.MeshStandardNodeMaterial({ vertexColors: true });
+  tinted.colorNode = vec4(1, 0.5, 0.25, 1);
+  const t = compileNodeMaterial(tinted);
+  assert.match(flat(t.code), /o\.base = \(vec4<f32>\( 1\.0, 0\.5, 0\.25, 1\.0 \)\)\.rgb \* vertex_color\(hit\);/);
+  assert.equal(t.vertexColors, true);
+  assert.doesNotMatch(compileNodeMaterial(standard((m) => { m.colorNode = vec4(1, 0.5, 0.25, 1); })).code, /vertex_color/);
+
+  // An attribute that is a value of each instance: from the instance's four custom floats, each after the one before.
+  const perInstance = (m: THREE.MeshStandardNodeMaterial) => { m.colorNode = vec4(attribute("paint", "vec3"), 1); m.roughnessNode = attribute("seed", "float"); };
+  const inst = compileNodeMaterial(standard(perInstance), { instanced: { paint: 3, seed: 1 } });
+  assert.deepEqual([inst.used, inst.dropped], [["colorNode", "roughnessNode"], []]);
+  assert.deepEqual(inst.instanced, [{ name: "paint", at: 0, size: 3 }, { name: "seed", at: 3, size: 1 }]);
+  assert.match(flat(inst.code), /o\.base = \(vec4<f32>\( hit\.custom\.xyz, 1\.0 \)\)\.rgb;/);
+  assert.match(flat(inst.code), /o\.roughness = hit\.custom\.w;/);
+  // (On a mesh that is not instanced they are vertex attributes the engine does not carry: dropped.)
+  assert.deepEqual(compileNodeMaterial(standard(perInstance)).used, []);
+  // Four floats an instance: one more is not there.
+  const many = compileNodeMaterial(standard(perInstance), { instanced: { paint: 4, seed: 1 } });
+  assert.deepEqual(many.used, ["colorNode"]);
+  assert.match(many.dropped[0]!.needs.join("; "), /more than four floats of per-instance attributes \("seed"\)/);
+
+  // A vertex function moves a mesh that is not instanced: there the instance's index is nothing it has.
+  const moved = compileNodeMaterial(standard((m) => { m.positionNode = positionLocal.add(vec3(float(instanceIndex), 0, 0)); }));
+  assert.equal(moved.vertex, null);
+  assert.match(moved.dropped[0]!.needs.join("; "), /the instance's index/);
 });
 
 test("positionNode is a vertex function: the mesh's corners moved in the mesh's own space", () => {
@@ -326,6 +365,43 @@ test("the renderer compiles a node material once, sends its function and emissio
   const flatSent = calls.filter((c) => c.op === "material").map((c) => c.args[1] as MaterialDesc).find((d) => d.shader)!;
   assert.equal(flatSent.unlit, true);
   assert.deepEqual(flatSent.color, [1, 1, 1]);
+
+  // A function that reads the vertex colours of a material without `vertexColors`: on a geometry that has colours the
+  // material is sent to carry them (not to be tinted by them); on one that has none it is sent as it is.
+  calls.length = 0;
+  const reading = standard((m) => { m.roughnessNode = vertexColor().r; });
+  const painted = new THREE.BoxGeometry();
+  painted.setAttribute("color", new THREE.BufferAttribute(new Float32Array(painted.getAttribute("position").count * 3).fill(0.5), 3));
+  const colourScene = new THREE.Scene();
+  colourScene.add(new THREE.Mesh(painted, reading), new THREE.Mesh(new THREE.BoxGeometry(), reading));
+  new ThreeRTRenderer({ engine, nodeMaterials: compileNodeMaterial }).render(colourScene, camera);
+  const colourSent = calls.filter((c) => c.op === "material").map((c) => c.args[1] as MaterialDesc).filter((d) => d.shader);
+  assert.deepEqual(colourSent.map((d) => [d.vertexColorData === true, d.vertexColors === true]), [[true, false], [false, false]]);
+
+  // An instanced mesh's per-instance attributes are sent as its instances' custom data, where its material's function
+  // reads them; again when an attribute changes.
+  calls.length = 0;
+  const painted4 = standard((m) => { m.colorNode = vec4(attribute("paint", "vec3"), 1); });
+  const crowdGeometry = new THREE.BoxGeometry();
+  const paint = new THREE.InstancedBufferAttribute(new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]), 3);
+  crowdGeometry.setAttribute("paint", paint);
+  const crowd = new THREE.InstancedMesh(crowdGeometry, painted4, 3);
+  for (let k = 0; k < 3; k++) crowd.setMatrixAt(k, new THREE.Matrix4().makeTranslation(k * 2, 0, 0));
+  const crowdScene = new THREE.Scene();
+  crowdScene.add(crowd);
+  const crowdRenderer = new ThreeRTRenderer({ engine, nodeMaterials: compileNodeMaterial });
+  crowdRenderer.render(crowdScene, camera);
+  assert.match(String(calls.find((c) => c.op === "shader")!.args[1]), /hit\.custom\.xyz/);
+  const sentInstances = calls.filter((c) => c.op === "instances");
+  assert.deepEqual(Array.from(sentInstances.at(-1)!.args[4] as Float32Array), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]);
+  assert.deepEqual(crowdRenderer.getNodeMaterialReport(painted4)!.used, ["colorNode"]);
+  calls.length = 0;
+  crowdRenderer.render(crowdScene, camera);
+  assert.equal(calls.filter((c) => c.op === "instances").length, 0, "nothing changed: nothing sent");
+  paint.setXYZ(1, 1, 1, 0);
+  paint.needsUpdate = true;
+  crowdRenderer.render(crowdScene, camera);
+  assert.deepEqual(Array.from(calls.filter((c) => c.op === "instances").at(-1)!.args[4] as Float32Array).slice(4, 8), [1, 1, 0, 0]);
 
   // A positionNode: its vertex function is registered once (told from a material function by its declaration) and
   // named by the material, with its parameters; a change of a uniform sends the parameters alone.
