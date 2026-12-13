@@ -768,8 +768,8 @@ struct LocalCand {
 };
 
 struct ShadeOut {
-    rgb: vec3<f32>,
     ok: bool,
+    rgb: vec3<f32>,
 };
 
 fn draw_local_ris(s: Surface, v: vec3<f32>, x: vec3<f32>, vol: bool, first: u32, count: u32, m_cand: u32, use_bsdf: bool, s_two: bool, rd: u32) -> LocalCand {
@@ -833,7 +833,7 @@ fn draw_local_ris(s: Surface, v: vec3<f32>, x: vec3<f32>, vol: bool, first: u32,
 }
 
 fn shade_local_sample(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>, vol: bool, d: vec3<f32>, idx: u32, ls: LS, w_final: f32, rd: u32) -> ShadeOut {
-    if (!(w_final > 0.0)) { return ShadeOut(vec3<f32>(0.0), false); }
+    if (!(w_final > 0.0)) { return ShadeOut(false, vec3<f32>(0.0)); }
     let li = light_at(idx);
     var c: vec3<f32>;
     if (vol) { c = ls.c * hg_phase(P.vol.y, dot(ls.l, d)) * li.x.x; } else { c = ls.c * eval_bsdf_k(s, lb, v, ls.l, li.x.y); }
@@ -844,10 +844,10 @@ fn shade_local_sample(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>, vol: bo
             if (!vol) { dl_spec += r * split_frac; }
             // The light tiles' report: the light the camera hit's ray found.
             if (has(F_LISTS) && !vol && cur_depth == 0u) { lt_fb = idx; }
-            return ShadeOut(r, true);
+            return ShadeOut(true, r);
         }
     }
-    return ShadeOut(vec3<f32>(0.0), false);
+    return ShadeOut(false, vec3<f32>(0.0));
 }
 
 fn local_lights(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>, x: vec3<f32>, vol: bool, d: vec3<f32>, rd: u32) -> vec3<f32> {
@@ -1069,11 +1069,11 @@ fn shade_emitter_sample(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>, es: E
                 let wgt = light_mis(es.pdf_w, s, lb, v, es.l) * tr1(vis);
                 let r = es.le * f * wgt * es.w;
                 dl_spec += r * frac;
-                return ShadeOut(r, true);
+                return ShadeOut(true, r);
             }
         }
     }
-    return ShadeOut(vec3<f32>(0.0), false);
+    return ShadeOut(false, vec3<f32>(0.0));
 }
 
 fn sample_emitter_ris(x: vec3<f32>, n: vec3<f32>, m: u32, sf: Surface, lb: Lobes, v: vec3<f32>, rd: u32) -> ES {

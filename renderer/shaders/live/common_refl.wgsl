@@ -250,7 +250,7 @@ fn oct_enc(n: vec3<f32>) -> vec2<f32> {
 // albedo / emission history): those passes are bandwidth-bound. `moves`: the surface is a moving object's and crossed
 // a traced sample this frame (`stemporal`), kept in the roughness's sign (-1 - roughness), so the next frame knows what
 // was in front of what it uncovers was moving (`judge`) and that a lock on it moved with it (`lock_carry`).
-struct GB { n: vec3<f32>, depth: f32, rough: f32, moves: bool };
+struct GB { n: vec3<f32>, moves: bool, depth: f32, rough: f32 };
 
 // The second word: view depth, roughness and `moves`.
 fn gb_dr(depth: f32, rough: f32, moves: bool) -> u32 {
@@ -264,7 +264,7 @@ fn gb_pack(n: vec3<f32>, depth: f32, rough: f32, moves: bool) -> vec2<u32> {
 fn gb_unpack(g: vec2<u32>) -> GB {
     let dr = unpack2x16float(g.y);
     let moves = dr.y < -0.5;
-    return GB(oct_dec(g.x), dr.x, select(dr.y, -1.0 - dr.y, moves), moves);
+    return GB(oct_dec(g.x), moves, dr.x, select(dr.y, -1.0 - dr.y, moves));
 }
 
 const RESOLVE_N: u32 = 8u;

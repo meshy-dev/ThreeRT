@@ -385,6 +385,70 @@ fn the_other_shaders_are_wgsl_as_the_specification_writes_it() {
     wesl_wgsl(include_str!("../../shaders/leaf_gather.wgsl"), &[], &[]);
 }
 
+/// No struct ends inside a word. One whose last member is a `bool` ends a byte into a word, and from there to the
+/// struct's end no member covers it (what Metal is given has those bytes as padding). Where a function copies such
+/// a struct whole and writes its members, Metal's compiler has failed ("unable to legalize instruction"; its report
+/// names a 24-bit integer, and the bytes from such a `bool` to the next word are three): no pipeline, and the host
+/// aborts. `MatOut` ended with `animated` until 2026-12-13, and a material function that called
+/// `object_local_point` twice was enough on a translucent particle (inplace_tests
+/// `a_material_function_that_asks_for_its_objects_space_twice_compiles`). With the `bool` before a member of a whole
+/// word, or three more of them after it, or kept in a `u32`, the same kernel compiled.
+#[test]
+fn no_struct_ends_inside_a_word() {
+    let template = kernel_template();
+    let mut sources: Vec<(String, String)> = Vec::new();
+    // (A variant has the structs its code names: every flag of the kernel's is on in one of these, and off in one.)
+    for hwrt in [false, true] {
+        for switches in [KernelSwitches::default(), KernelSwitches { strict: true, cutout_lite: 2, last_direct: true, last_sun: false, light_pick: true }, KernelSwitches { cutout_lite: 1, last_sun: true, ..Default::default() }] {
+            let all = KernelVariant::new(hwrt, switches, if hwrt { F_SOURCE & !F_UNITS } else { F_SOURCE });
+            let mut variants = vec![all, KernelVariant { whole_tables: true, guard: Some(1 << 16), ..all }];
+            if hwrt {
+                variants.push(KernelVariant { native_tier: true, subgroups: true, ..all });
+            }
+            for v in variants {
+                sources.push(("the kernel".into(), kernel_wgsl(&template, &v)));
+            }
+        }
+    }
+    sources.push(("the live passes".into(), crate::live::live_source().into()));
+    for (name, src) in [("reconstruction.wgsl", include_str!("../../shaders/reconstruction.wgsl")), ("fsr.wgsl", include_str!("../../shaders/fsr.wgsl"))] {
+        sources.push((name.into(), [crate::live::live_source(), src].concat()));
+    }
+    for (name, src) in [("particles.wgsl", include_str!("../../shaders/particles.wgsl")), ("gpu_particles.wgsl", include_str!("../../shaders/gpu_particles.wgsl"))] {
+        sources.push((name.into(), [RECORDS, src].concat()));
+    }
+    for (name, src) in [
+        ("grid_sim.wgsl", include_str!("../../shaders/grid_sim.wgsl")),
+        ("post_fx.wgsl", include_str!("../../shaders/post_fx.wgsl")),
+        ("skin.wgsl", include_str!("../../shaders/skin.wgsl")),
+        ("leaf_gather.wgsl", include_str!("../../shaders/leaf_gather.wgsl")),
+        ("emitter_fill.wgsl", include_str!("../../shaders/emitter_fill.wgsl")),
+        ("emitter_weights.wgsl", include_str!("../../shaders/emitter_weights.wgsl")),
+    ] {
+        sources.push((name.into(), src.into()));
+    }
+    let (mut structs, mut inside) = (0, Vec::<String>::new());
+    for (name, src) in &sources {
+        let m = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
+        for (_, ty) in m.types.iter() {
+            let naga::TypeInner::Struct { members, .. } = &ty.inner else { continue };
+            let Some(last) = members.last() else { continue };
+            structs += 1;
+            let end = last.offset + m.types[last.ty].inner.size(m.to_ctx());
+            // (`__...`: a type of the language's own, the result of a builtin.)
+            let of = ty.name.as_deref().unwrap_or("?");
+            if end % 4 != 0 && !of.starts_with("__") {
+                let found = format!("{name}: {of} ends with `{}`, {} bytes into a word", last.name.as_deref().unwrap_or("?"), end % 4);
+                if !inside.contains(&found) {
+                    inside.push(found);
+                }
+            }
+        }
+    }
+    assert!(structs > 100, "{structs} structs");
+    assert!(inside.is_empty(), "{}", inside.join("\n"));
+}
+
 /// The kernel is compiled with its loops bounded and nothing else checked, unless asked.
 #[test]
 fn the_kernels_loops_are_bounded() {

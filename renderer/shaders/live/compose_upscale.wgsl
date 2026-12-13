@@ -306,7 +306,7 @@ fn track(@builtin(global_invocation_id) gid: vec3<u32>) {
     let thin = across && (like & 27u) != 27u && (like & 54u) != 54u && (like & 216u) != 216u && (like & 432u) != 432u;
     let fw = atomicLoad(&lock_fwd[q]);
     if (fw != 0u) { atomicStore(&lock_fwd[q], 0u); }
-    var was = Carried(0.0, 0.0, 0.0, vec2<f32>(0.0), false);
+    var was = Carried(0.0, 0.0, 0.0, false, vec2<f32>(0.0));
     // (Not onto a moving object's surface: the thing locked there a frame ago has moved, likely with the object that
     // started moving under it.)
     if (fw != 0u && L.size.w == 0u && ps.x > 0 && !gb_unpack(gbuffer[this_half(q)]).moves) { was = carry((fw & 0x1ffffffu) - 1u); }
@@ -463,14 +463,14 @@ fn locked(q: u32) -> f32 { return clamp(2.0 * unpack2x16float(up_state[this_half
 // The previous frame's lock at its traced sample p (`Lock`): its life, the view depth of what it is for in the previous
 // frame's view (`was`: the previous g-buffer's) and in this frame's (`depth`; 0 both: the sky), and where it is now,
 // in this frame's traced coordinates (sample q sits at q + L.jit.xy); `ahead`: in front of the camera.
-struct Carried { life: f32, was: f32, depth: f32, at: vec2<f32>, ahead: bool };
+struct Carried { life: f32, was: f32, depth: f32, ahead: bool, at: vec2<f32> };
 fn carry(p: u32) -> Carried {
     let ps = vec2<f32>(L.isz.zw);
     let v = up_state[last_half(p)];
     let lz = unpack2x16float(v.z);
     let was = (vec2<f32>(f32(p % L.isz.z), f32(p / L.isz.z)) + unpack2x16float(v.w)) * vec2<f32>(f32(L.size.x), f32(L.size.y)) / ps;
     let c = cur_pixel(view_point(L.prev, was, lz.y));
-    return Carried(lz.x, lz.y, select(0.0, c.z, lz.y > 0.0), (c.xy + 0.5) * vec2<f32>(f32(L.isz.x), f32(L.isz.y)) / vec2<f32>(f32(L.size.x), f32(L.size.y)), c.z > 0.0);
+    return Carried(lz.x, lz.y, select(0.0, c.z, lz.y > 0.0), c.z > 0.0, (c.xy + 0.5) * vec2<f32>(f32(L.isz.x), f32(L.isz.y)) / vec2<f32>(f32(L.size.x), f32(L.size.y)));
 }
 
 // Each lock of the previous frame onto the traced sample its point falls in now (`Lock`), the longest-lived where two

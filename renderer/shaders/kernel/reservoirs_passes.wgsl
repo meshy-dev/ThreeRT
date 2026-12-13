@@ -13,9 +13,9 @@ struct EmitTarget {
     e1: vec3<f32>,
     e2: vec3<f32>,
     ln: vec3<f32>,
-    le: f32,
     card: bool,
     ok: bool,
+    le: f32,
 };
 
 fn load_emit_target(idx: u32) -> EmitTarget {

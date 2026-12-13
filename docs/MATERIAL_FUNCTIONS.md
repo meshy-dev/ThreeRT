@@ -100,6 +100,11 @@ or only adjust a part.
 | `opacity` | alpha-tested against the material's `alphaTest` |
 | `animated` | the shading here moves with time (wave normals): the live view keeps a short history, as it does for animated emission (default false) |
 
+A function fills `MatOut` by its members' names; the order they are declared in is not part of the contract. A struct
+of your own (in `helpers`) does not end with a `bool`: put a member of a whole word after it, or keep the flag in a
+`u32`. A struct that ends inside a word, copied whole by a function that also writes its members, is one Metal's
+compiler has failed on, and a scene whose kernel is not compiled does not open.
+
 The object's own space (three.js `positionLocal`, `normalLocal`, `modelWorldMatrix`; UE `LocalPosition`,
 `TransformVector`): `object_matrix(i)` is the matrix that places the object in the world this frame (`object_matrix_inverse(i)` its
 inverse, `object_normal_matrix(i)` what takes a normal of the object's space to the world),

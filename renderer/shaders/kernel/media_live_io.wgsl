@@ -868,7 +868,7 @@ const MIRROR_CHAIN: u32 = 8u;
 //  - not its emission, which no light sample asks for, nor the way to the viewer, which the pass has from the
 //    pixel's camera ray (and a chain's turns: `SURF_CHAIN`, `SURF_ODD`).
 // `lit`: `main` reached the hit's lighting this frame (not a pixel of sky, an emitter's card, a path without a bounce).
-struct Lit { s: Surface, thr: vec3<f32>, list: u32, list_n: u32, chain: bool, odd: bool, lit: bool };
+struct Lit { s: Surface, thr: vec3<f32>, chain: bool, odd: bool, lit: bool, list: u32, list_n: u32 };
 const SURF_VECS: u32 = 4u;
 const SURF_LIT: u32 = 1u;
 const SURF_FRONT: u32 = 2u;
@@ -929,7 +929,7 @@ fn surf_load(pix: u32) -> Lit {
     let d = first_vec_load(at + 3u);
     let fl = u32(d.w / 65536.0);
     var s: Surface;
-    if ((fl & SURF_LIT) == 0u) { return Lit(s, vec3<f32>(0.0), 0u, 0u, false, false, false); }
+    if ((fl & SURF_LIT) == 0u) { return Lit(s, vec3<f32>(0.0), false, false, false, 0u, 0u); }
     let a = first_vec_load(at);
     let b = first_vec_load(at + 1u);
     let c = first_vec_load(at + 2u);
@@ -953,7 +953,7 @@ fn surf_load(pix: u32) -> Lit {
     s.card = false;
     s.anim = (fl & SURF_ANIM) != 0u;
     let list = u32(c.w);
-    return Lit(s, c.xyz, list & ~(LT_LIST - 1u), list & (LT_LIST - 1u), (fl & SURF_CHAIN) != 0u, (fl & SURF_ODD) != 0u, true);
+    return Lit(s, c.xyz, (fl & SURF_CHAIN) != 0u, (fl & SURF_ODD) != 0u, true, list & ~(LT_LIST - 1u), list & (LT_LIST - 1u));
 }
 
 // The loop guard (gpu.rs `loop_guard_of`; docs/RUNTIME.md "The engine in a browser"): every loop of the kernel, the

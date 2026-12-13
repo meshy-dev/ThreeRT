@@ -555,15 +555,16 @@ struct MatIn {
     bary: vec2<f32>, // what its vertices carry (`vertex_color`)
 };
 
+// (`animated` is not its last member: a struct does not end inside a word, gpu/tests.rs `no_struct_ends_inside_a_word`.)
 struct MatOut {
     base: vec3<f32>,
     roughness: f32,
     metallic: f32,
     specular: f32,
+    animated: bool,    // the shading here moves with time (live: short history, as for animated emission)
     emissive: vec3<f32>,
     normal: vec3<f32>, // world-space shading normal
     opacity: f32,      // alpha-tested against the material's alphaTest
-    animated: bool,    // the shading here moves with time (live: short history, as for animated emission)
 };
 
 // Texture slot `slot` of the material function at `uv`, mip from the ray footprint and `uv_per_m` (uv units / m).
@@ -712,7 +713,7 @@ fn no_tonemap_scale(m: Material) -> f32 {
 }
 
 fn mat_base(m: Material) -> MatOut {
-    return MatOut(m.base_color.rgb, m.params.y, m.params.x, m.params.z, m.emissive.rgb, vec3<f32>(0.0, 1.0, 0.0), m.base_color.a, false);
+    return MatOut(m.base_color.rgb, m.params.y, m.params.x, m.params.z, false, m.emissive.rgb, vec3<f32>(0.0, 1.0, 0.0), m.base_color.a);
 }
 
 // A_CUTOUT_PATHS: rays past the camera ray and its own light samples, off mirror-like paths (whose image is still seen), take
@@ -900,7 +901,7 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
                       object_at(oi * OBJECT_STRIDE).xyz, object_at(oi * OBJECT_STRIDE + 1u).xyz, P.time.x, P.time.y, P.time.z,
                       log2(max(width, 1e-7)) - 0.5 * log2(max(abs(dot(ng, d)), 1e-3)) + select(0.0, 2.5, fast_sec), cur_depth, object_at(oi * OBJECT_STRIDE).w, near,
                       object_at(oi * OBJECT_STRIDE + 2u), oi, h.tri, vec2<f32>(h.u, h.v));
-        let r = material_function(m.tex1.w - 1, i, m, MatOut(base, rough, metal, spec, s.emissive, n, m.base_color.a, false));
+        let r = material_function(m.tex1.w - 1, i, m, MatOut(base, rough, metal, spec, false, s.emissive, n, m.base_color.a));
         base = r.base;
         rough = r.roughness;
         metal = r.metallic;
@@ -979,7 +980,7 @@ fn surface_proc(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
         let i = MatIn(p, n, ng, t, cross(n, t), proc_attr(h), 0.0, -d, object_at(oi * OBJECT_STRIDE).xyz, object_at(oi * OBJECT_STRIDE + 1u).xyz,
                       P.time.x, P.time.y, P.time.z, log2(max(width, 1e-7)) - 0.5 * log2(max(abs(dot(ng, d)), 1e-3)), cur_depth,
                       object_at(oi * OBJECT_STRIDE).w, near, object_at(oi * OBJECT_STRIDE + 2u), oi, 0u, vec2<f32>(0.0));
-        let f = material_function(m.tex1.w - 1, i, m, MatOut(base, rough, metal, spec, s.emissive, n, m.base_color.a, false));
+        let f = material_function(m.tex1.w - 1, i, m, MatOut(base, rough, metal, spec, false, s.emissive, n, m.base_color.a));
         base = f.base;
         rough = f.roughness;
         metal = f.metallic;

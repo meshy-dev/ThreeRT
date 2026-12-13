@@ -1191,6 +1191,35 @@ fn a_material_function_on_a_particle_is_told_which_particle_and_its_nodes_matrix
     }
 }
 
+/// A material function that asks for its object's own space twice is compiled, on a surface of the scene and in the
+/// translucency pass, and shows what it says. Metal's compiler failed on this one on a translucent particle while
+/// `MatOut` ended inside a word (gpu/tests.rs `no_struct_ends_inside_a_word`): no pipeline, and the host aborted.
+#[test]
+fn a_material_function_that_asks_for_its_objects_space_twice_compiles() {
+    let presets = crate::default_presets_dir();
+    let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new("."), &presets, 96, 54));
+    for transparent in [false, true] {
+        let mut w = wall_world(3.0, serde_json::json!({ "name": "card", "color": [1, 1, 1], "opacity": 1, "transparent": transparent, "unlit": true, "metalness": 0, "roughness": 1, "emissive": [0, 0, 0], "emissiveIntensity": 0, "doubleSided": true,
+            "shader": { "id": "twice", "params": [], "textures": [] } }));
+        // Red above a line of the object's own space, blue above a lower one: the card's middle is on neither.
+        w.set_shader("twice", "fn mf_twice(i: MatIn, m: Material, base: MatOut) -> MatOut {\n    var o = base;\n    o.emissive = vec3<f32>(step(0.1, object_local_point(i, i.wp).y), 0.0, step(-0.1, object_local_point(i, i.wp).y));\n    return o;\n}\n".into(), String::new());
+        w.set_particle_fn("card", "fn pf_card(i: PIn, p: array<vec4<f32>, 8>) -> POut { return POut(i.pivot + vec3<f32>(0.0, 0.0, 0.5), vec3<f32>(0.3, 0.0, 0.0), vec3<f32>(0.0, 0.3, 0.0), true, vec4<f32>(0.0)); }".into(), String::new());
+        w.set_object(30, "card".into(), None, Kind::Particles { count: 1, emitter: "card".into(), params: vec![], material: 3, emitter_area: 0.0 }, true, false).unwrap();
+        let mut live = match open(&w) {
+            Ok(c) if c.g.hwrt => c,
+            Ok(_) => return eprintln!("skipped: no hardware RT"),
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        assert_eq!(live.sc.up.translucent.is_some(), transparent, "the translucency pass's where its material blends");
+        let p = picture(&mut live, 32);
+        let mean = |[x0, y0, x1, y1]: [usize; 4], c: usize| (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).map(|(x, y)| p[(y * 96 + x) * 4 + c] as f64).sum::<f64>() / ((x1 - x0) * (y1 - y0)) as f64;
+        // (The card is 14 pixels high about row 27, the lines 2.3 above and below it; the picture is BGRA8.)
+        let (top, middle, bottom) = ([44, 21, 52, 24], [44, 26, 52, 28], [44, 31, 52, 33]);
+        let seen = [top, middle, bottom].map(|r| (mean(r, 2), mean(r, 0)));
+        assert!(seen[0].0 > 100.0 && seen[0].1 > 100.0 && seen[1].0 < 40.0 && seen[1].1 > 100.0 && seen[2].0 < 40.0 && seen[2].1 < 40.0, "transparent {transparent}: red and blue at its top, blue in its middle, neither below: {seen:.1?} (of 255)");
+    }
+}
+
 /// Volumes come, change and go in place, in a scene that had none: a box of haze (a volume function the scene had
 /// not, the scene's first medium), a homogeneous glowing sphere whose function's name sorts before the first's (a
 /// build numbers them by name, the view in the order they came), a third (the table grows), the first set again
