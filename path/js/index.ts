@@ -27,6 +27,8 @@ interface NativePathBridge {
   writeStream(name: string, width: number, height: number, data?: Uint8Array | null, bitmapId?: number): boolean;
   shader(name: string, code: string, helpers: string): void;
   volumeFunction(name: string, code: string, helpers: string): void;
+  particleFunction(name: string, code: string, helpers: string): void;
+  particleData(id: number, rows: number, data: Float32Array): void;
   material(id: number, descJson: string): void;
   object(id: number, descJson: string): void;
   transform(id: number, trs: Float32Array): void;
@@ -416,6 +418,8 @@ if (N) {
       N.writeStream(name, width, height, data ?? null, bitmapId),
     shader: (name: string, code: string, helpers: string) => N.shader(name, code, helpers),
     volumeFunction: (name: string, code: string, helpers: string) => N.volumeFunction(name, code, helpers),
+    particleFunction: (name: string, code: string, helpers: string) => N.particleFunction(name, code, helpers),
+    particleData: (id: number, rows: number, data: Float32Array) => N.particleData(id, rows, data),
     material: (id: number, desc: unknown) => N.material(id, toJson(desc)),
     object: (id: number, desc: unknown) => N.object(id, toJson(desc)),
     transform: (id: number, trs: Float32Array) => N.transform(id, trs),

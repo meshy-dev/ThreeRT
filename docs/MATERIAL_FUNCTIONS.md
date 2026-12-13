@@ -154,11 +154,13 @@ vec4(0)); <code> return o; }`:
 |---|---|
 | `index`, `count` | the particle (0 .. count) and the node's count |
 | `time`, `dt` | scene clock and frame time (s) |
-| `cam`, `fwd` | camera position and forward |
+| `cam`, `fwd`, `up` | camera position, forward and up: `fwd` and `up` are the plane of the view, its right is `cross(i.fwd, i.up)` |
+| `pixel` | what a pixel of the output spans one metre in front of the camera (m): times a distance along `fwd`, a pixel's size there |
 | `rain`, `wetness` | the scene's weather (as in `MatIn`) |
 | `rand` | four uniform random numbers, fixed per particle |
-| `pivot` | the node's world position |
+| `matrix`, `pivot` | the node's world matrix, and its translation: the node's world position |
 | `custom` | the node's `customData`, live: a game sets it without a rebuild (a burst's start time, a wind gust) |
+| `rows` | the rows of data each particle of the node was given (0: none), read with `pdata(i, row)` |
 
 | `POut` field | meaning |
 |---|---|
@@ -167,12 +169,23 @@ vec4(0)); <code> return o; }`:
 | `visible` | false collapses the quad |
 | `custom` | the material function's `i.custom` for this particle; `i.op` / `i.ob` are its center and bounds |
 
-Parameters are `$Name`, as in material functions. A particle function has no state: it is a function of time, the camera
-and its random numbers, so every client places the same particles and a frame can be re-rendered. A particle system is
+A quad that faces the view lies in its plane: `o.u = cross(i.fwd, i.up) * w; o.v = i.up * h;` (half extents, m). One
+of a size on screen takes `i.pixel`: `h = 0.5 * pixels * i.pixel * dot(o.center - i.cam, i.fwd)`.
+
+A node's particles can each be given data: `engine.particleData(id, rows, data)` with `rows` vec4 a particle (at most
+8) and `data` a `Float32Array` of 4 x `rows` numbers for each of the node's `count` particles, a particle after
+another. `pdata(i, row)` is the particle's row (zero past the rows it has), so a function can place each particle
+where the game says: `o.center = (i.matrix * vec4<f32>(pdata(i, 0u).xyz, 1.0)).xyz;`. Other numbers in the same rows
+are written in place, as often as every frame; rows appearing, or their number changing, rebuilds the scene; `rows`
+of 0 takes the data away. The data is the node's while its count is the same.
+
+Parameters are `$Name`, as in material functions. A particle function has no state: it is a function of time, the
+camera, its random numbers and what its node was given, so every client places the same particles and a frame can be
+re-rendered. A particle system is
 a mesh of its own, a quad a particle, and one instance of it; each particle has an object of its own. A compute pass
 (`renderer/shaders/particles.wgsl`) writes the mesh's vertices (positions, shading normal and tangent from `u` / `v`)
 and last frame's positions (motion vectors), then the system's BLAS and the TLAS are built again. Moving the node
-moves `i.pivot`. Offline renders
+changes `i.matrix` and `i.pivot` in place. Offline renders
 place the particles once, at the scene time. Particles need hardware ray tracing (with software traversal they stay
 collapsed at the pivot) and cast no shadow by default.
 

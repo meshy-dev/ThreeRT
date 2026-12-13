@@ -315,6 +315,8 @@ export class ThreeEngine implements Engine {
 
   particlesSpawn(): void {}
 
+  particleData(): void {}
+
   physics(op: string, args?: object): string {
     if (!this.bodies) {
       // Without the engine's physics (the measured baseline): driven objects stay where the scene put them.

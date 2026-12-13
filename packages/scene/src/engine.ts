@@ -256,6 +256,11 @@ export interface Engine extends RenderingBinding {
   particleProgram(name: string, emit: string, update: string, helpers: string): void;
   /** Particles a `GpuParticles` node gives birth to at the next frame: 8 floats each (position, tag, colour). */
   particlesSpawn(id: number, data: Float32Array): void;
+  /**
+   * A `Particles` node's data for its particles: `rows` vec4 each (4 x `rows` floats a particle, a particle after
+   * another), read by its particle function with `pdata(i, row)`. The same rows again are written in place.
+   */
+  particleData(id: number, rows: number, data: Float32Array): void;
   /** A volume function's WGSL (`fn vf_<name>`; pathtrace.wgsl `volume_function`). */
   volumeFunction(name: string, code: string, helpers: string): void;
   /** Custom WGSL post-processing function (`PostFunction`, renderer/shaders/post_fx.wgsl). */
@@ -2009,6 +2014,7 @@ export class RecordingEngine implements Engine {
   particleFunction(...a: Parameters<Engine["particleFunction"]>) { this.calls.push(["particleFunction", ...a]); }
   particleProgram(...a: Parameters<Engine["particleProgram"]>) { this.calls.push(["particleProgram", ...a]); }
   particlesSpawn(...a: Parameters<Engine["particlesSpawn"]>) { this.calls.push(["particlesSpawn", ...a]); }
+  particleData(...a: Parameters<Engine["particleData"]>) { this.calls.push(["particleData", ...a]); }
   volumeFunction(...a: Parameters<Engine["volumeFunction"]>) { this.calls.push(["volumeFunction", ...a]); }
   postFunction(...a: Parameters<Engine["postFunction"]>) { this.calls.push(["postFunction", ...a]); }
   physics(...a: Parameters<Engine["physics"]>) { this.calls.push(["physics", ...a]); return "null"; }

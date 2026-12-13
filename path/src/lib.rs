@@ -543,6 +543,22 @@ fn js_volume_fn(c: Ctx, a: &[Value]) -> NativeResult {
     Ok(c.undefined())
 }
 
+fn js_particle_fn(c: Ctx, a: &[Value]) -> NativeResult {
+    let name = str_arg(c, a, 0);
+    let code = str_arg(c, a, 1);
+    let helpers = str_arg(c, a, 2);
+    STATE.with(|s| s.borrow_mut().world.set_particle_fn(&name, code, helpers));
+    Ok(c.undefined())
+}
+
+fn js_particle_data(c: Ctx, a: &[Value]) -> NativeResult {
+    let id = u32_arg(c, a, 0);
+    let rows = u32_arg(c, a, 1);
+    let data = f32_slice(c, a, 2, "particleData")?;
+    STATE.with(|s| s.borrow_mut().world.set_particle_data(id, rows, &data).map_err(|e| format!("{e:#}")))?;
+    Ok(c.undefined())
+}
+
 fn js_material(c: Ctx, a: &[Value]) -> NativeResult {
     let id = u32_arg(c, a, 0);
     let desc = json_arg(c, a, 1, "material")?;
@@ -818,6 +834,8 @@ pub fn install(c: Ctx, native: Value) {
         ("writeStream", js_write_stream),
         ("shader", js_shader),
         ("volumeFunction", js_volume_fn),
+        ("particleFunction", js_particle_fn),
+        ("particleData", js_particle_data),
         ("material", js_material),
         ("object", js_object),
         ("transform", js_transform),

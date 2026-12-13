@@ -33,6 +33,7 @@ export interface EngineExports {
   particleFunction(name: string, code: string, helpers: string): void;
   particleProgram(name: string, emit: string, update: string, helpers: string): void;
   particlesSpawn(id: number, data: Float32Array): void;
+  particleData(id: number, rows: number, data: Float32Array): void;
   gridProgram(name: string, code: string, helpers: string): void;
   densityGrid(id: number, d: string, data?: Float32Array | null): void;
   gridSources(id: number, data: Float32Array): void;
@@ -106,6 +107,7 @@ export function webEngine(w: EngineExports): WebEngine {
     particleFunction: (name, code, helpers) => w.particleFunction(name, code, helpers),
     particleProgram: (name, emit, update, helpers) => w.particleProgram(name, emit, update, helpers),
     particlesSpawn: (id, data) => w.particlesSpawn(id, data),
+    particleData: (id, rows, data) => w.particleData(id, rows, data),
     gridProgram: (name, code, helpers) => w.gridProgram(name, code, helpers),
     densityGrid: (id, d, data) => w.densityGrid(id, json(d), data),
     gridSources: (id, data) => w.gridSources(id, data),

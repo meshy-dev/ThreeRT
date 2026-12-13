@@ -219,6 +219,11 @@ pub fn particles_spawn(id: u32, data: &[f32]) -> Result<(), JsValue> {
     engine(|e| e.world.spawn_particles(id, data)).map_err(failed)
 }
 
+#[wasm_bindgen(js_name = particleData)]
+pub fn particle_data(id: u32, rows: u32, data: &[f32]) -> Result<(), JsValue> {
+    engine(|e| e.world.set_particle_data(id, rows, data)).map_err(failed)
+}
+
 #[wasm_bindgen(js_name = gridProgram)]
 pub fn grid_program(name: &str, code: String, helpers: String) {
     engine(|e| e.world.set_grid_program(name, code, helpers))

@@ -20,6 +20,7 @@ pub struct TranslucentParams {
     pub misc: [f32; 4],
 }
 
+/// particles.wgsl `System`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct ParticleSystemGpu {
@@ -28,6 +29,23 @@ pub(super) struct ParticleSystemGpu {
     pub(super) c: [f32; 4],
     pub(super) p: [f32; 32],
     pub(super) d: [f32; 4],
+    pub(super) m: [f32; 16],
+}
+
+/// The camera as a particle function is given it (particles.wgsl `PIn`): where it is, its forward and up, and what a
+/// pixel of the output spans one metre in front of it (m; 2 tan(fov / 2) / the output's height).
+#[derive(Clone, Copy, Debug)]
+pub struct ParticleView {
+    pub pos: [f32; 3],
+    pub fwd: [f32; 3],
+    pub up: [f32; 3],
+    pub pixel: f32,
+}
+
+impl ParticleView {
+    pub fn new(pos: [f32; 3], fwd: [f32; 3], up: [f32; 3], tan_half_fov: f32, height: u32) -> Self {
+        ParticleView { pos, fwd, up, pixel: 2.0 * tan_half_fov / height.max(1) as f32 }
+    }
 }
 
 #[repr(C)]
@@ -380,11 +398,11 @@ pub(super) fn particle_source(scene: &Scene) -> String {
 
 
 impl Gpu {
-    /// The particle pass (scene time, camera, frame time, rain, wetness), then the systems' BLASes and the TLAS rebuilt.
+    /// The particle pass (the camera, scene time, frame time, rain, wetness), then the systems' BLASes and the TLAS rebuilt.
     /// `pass_ts`: timestamps (q, q + 1) around the particle pass; `blas_ts`: (q, q + 1) around the BLAS build (the end of
     /// an empty pass before it, the beginning of one after it).
     #[allow(clippy::too_many_arguments)]
-    pub fn run_particles(&self, up: &Uploaded, cam: [f32; 3], fwd: [f32; 3], time: f32, dt: f32, rain: f32, wetness: f32, e: &mut wgpu::CommandEncoder, pass_ts: Option<(&wgpu::QuerySet, u32)>, blas_ts: Option<(&wgpu::QuerySet, u32)>) {
+    pub fn run_particles(&self, up: &Uploaded, view: &ParticleView, time: f32, dt: f32, rain: f32, wetness: f32, e: &mut wgpu::CommandEncoder, pass_ts: Option<(&wgpu::QuerySet, u32)>, blas_ts: Option<(&wgpu::QuerySet, u32)>) {
         let (Some(p), Some(accel)) = (&up.particles, &up.accel) else { return };
         // Systems hidden in place: collapsed by last frame's pass, now idle (count 0); every system idle: no pass, no
         // BLAS builds (their quads stay collapsed).
@@ -414,7 +432,8 @@ impl Gpu {
             }
         }
         let first = if p.fresh.replace(false) { 1.0 } else { 0.0 };
-        let v = [cam[0], cam[1], cam[2], time, fwd[0], fwd[1], fwd[2], dt, rain, wetness, first, 0.0];
+        let (cam, fwd, vu) = (view.pos, view.fwd, view.up);
+        let v = [cam[0], cam[1], cam[2], time, fwd[0], fwd[1], fwd[2], dt, rain, wetness, first, 0.0, vu[0], vu[1], vu[2], view.pixel];
         self.queue.write_buffer(&p.params, 0, bytemuck::cast_slice(&v));
         {
             let tw = pass_ts.map(|(q, i)| wgpu::ComputePassTimestampWrites { query_set: q, beginning_of_pass_write_index: Some(i), end_of_pass_write_index: Some(i + 1) });
@@ -754,20 +773,37 @@ impl Gpu {
         }
     }
 
-    /// A particle node moved: its systems' pivot (`i.pivot`; c.w, the collapse flag, kept).
-    pub fn set_particle_pivot(&self, up: &Uploaded, node: u32, pivot: [f32; 3]) {
+    /// A particle node moved: its systems' matrix (`i.matrix`, and `i.pivot` with it).
+    pub fn set_particle_matrix(&self, up: &Uploaded, node: u32, matrix: &[f32; 16]) {
         let Some(p) = &up.particles else { return };
         for (k, _) in p.nodes.iter().enumerate().filter(|(_, n)| **n == node) {
-            let at = (k * std::mem::size_of::<ParticleSystemGpu>() + 32) as u64;
-            self.queue.write_buffer(&p.table, at, bytemuck::cast_slice(&pivot));
+            let at = (k * std::mem::size_of::<ParticleSystemGpu>() + std::mem::offset_of!(ParticleSystemGpu, m)) as u64;
+            self.queue.write_buffer(&p.table, at, bytemuck::cast_slice(matrix));
         }
+    }
+
+    /// A particle node's data changed (`World::set_particle_data`; `rows`: all of it, a particle after another): its
+    /// system's rows of the pass's buffer, read by its next run. A node the build has no system of has nothing to
+    /// write. False where the build has it with another number of rows (a rebuild's).
+    pub fn set_particle_data(&self, up: &Uploaded, node: u32, rows: &[[f32; 4]]) -> bool {
+        let Some(p) = &up.particles else { return true };
+        for (k, _) in p.nodes.iter().enumerate().filter(|(_, n)| **n == node) {
+            let (first, n) = p.data_rows[k];
+            if n as usize != rows.len() {
+                return false;
+            }
+            if n > 0 {
+                self.queue.write_buffer(&p.data, first as u64 * 16, bytemuck::cast_slice(rows));
+            }
+        }
+        true
     }
 
     /// System `k`'s particle count and flag in the table (a.y; c.w: 1 collapse, 2 first run, particles.wgsl).
     pub(super) fn write_particle_count(&self, p: &ParticleGpu, k: usize, count: u32, flag: f32) {
         let at = (k * std::mem::size_of::<ParticleSystemGpu>()) as u64;
-        self.queue.write_buffer(&p.table, at + 4, bytemuck::bytes_of(&count));
-        self.queue.write_buffer(&p.table, at + 44, bytemuck::bytes_of(&flag));
+        self.queue.write_buffer(&p.table, at + (std::mem::offset_of!(ParticleSystemGpu, a) + 4) as u64, bytemuck::bytes_of(&count));
+        self.queue.write_buffer(&p.table, at + (std::mem::offset_of!(ParticleSystemGpu, c) + 12) as u64, bytemuck::bytes_of(&flag));
     }
 
     /// A particle node shown or hidden by its own `visible`, in place: hidden, its systems' next pass collapses their

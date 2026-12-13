@@ -794,6 +794,18 @@ impl LiveCore {
                 }
             }
         }
+        // Particle nodes given other data for their particles, its rows the same: the pass's rows of it, in place. (A
+        // node the build left out has none to write; one it has in another size is the rebuild's.)
+        if !changes.structural {
+            for id in std::mem::take(&mut changes.particle_data) {
+                if !self.g.set_particle_data(&self.sc.up, id, world.particle_rows(id).1) {
+                    if std::env::var("THREERT_EDIT_LOG").is_ok_and(|v| v == "1") && !changes.structural {
+                        eprintln!("edit: structural (particle data not in place: object {id})");
+                    }
+                    changes.structural = true;
+                }
+            }
+        }
         // Material functions that came or changed: the scene's kernel with them, before the materials of them.
         if changes.functions && !changes.structural {
             self.set_functions(world);
@@ -944,10 +956,9 @@ impl LiveCore {
                     crate::world::Kind::Light(_) => {
                         changes.lights.insert(k);
                     }
-                    // Particle functions place their particles around the node (`i.pivot`).
+                    // Particle functions place their particles by the node (`i.matrix`, `i.pivot`).
                     crate::world::Kind::Particles { .. } => {
-                        let p = world.world_matrix(k).transform_point3(glam::Vec3::ZERO);
-                        self.g.set_particle_pivot(&self.sc.up, k, p.to_array());
+                        self.g.set_particle_matrix(&self.sc.up, k, &world.world_matrix(k).to_cols_array());
                     }
                     crate::world::Kind::GpuParticles { .. } => {
                         let p = world.world_matrix(k).transform_point3(glam::Vec3::ZERO);

@@ -750,6 +750,8 @@ pub struct Scene {
     /// (name, WGSL code, helpers).
     pub particles: Vec<ParticleSystem>,
     pub particle_fns: Vec<(String, String, String)>,
+    /// The systems' data, a system after another (`ParticleSystem::data`): `rows` vec4 a particle.
+    pub particle_data: Vec<[f32; 4]>,
     /// Stateful GPU particles (`Kind::GpuParticles`; gpu.rs `GpuParticlesGpu`) and their programs (name, emit, update,
     /// helpers); the voxel occupancy grid they collide with.
     pub gpu_particles: Vec<GpuParticleSystem>,
@@ -1194,6 +1196,12 @@ pub struct ParticleSystem {
     pub seed: u32,
     /// The node's customData (the particle function's `i.custom`).
     pub custom: [f32; 4],
+    /// The node's world matrix, column-major (the particle function's `i.matrix`).
+    pub matrix: [f32; 16],
+    /// The data the node was given for its particles (`World::set_particle_data`): its first row of
+    /// `Scene::particle_data`, and the rows a particle has.
+    pub data: u32,
+    pub rows: u32,
     /// Hidden by its own `visible` (`World::hidden_built`): in the build, its pass idle until it is shown.
     pub hidden: bool,
 }
@@ -1787,6 +1795,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
     let mut camera: Option<CameraData> = None;
     let mut asset_materials: HashMap<(String, usize), u32> = HashMap::new();
     let mut particles: Vec<ParticleSystem> = vec![];
+    let mut particle_data: Vec<[f32; 4]> = vec![];
     let mut gpu_particles: Vec<GpuParticleSystem> = vec![];
     let particle_programs: Vec<(String, String, String, String)> = w.particle_programs.iter().map(|(k, (e, u, h))| (k.clone(), e.clone(), u.clone(), h.clone())).collect();
     let particle_fns: Vec<(String, String, String)> = w.particle_fns.iter().map(|(k, (c, h))| (k.clone(), c.clone(), h.clone())).collect();
@@ -2315,7 +2324,11 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                 // (A translucent system is the translucency pass's: its instance is in that pass's acceleration
                 // structure, not in the scene's.)
                 instances.last_mut().expect("the system's instance").hidden = translucent;
-                particles.push(ParticleSystem { mesh, emitter_area: *emitter_area, translucent, count: *count, object, func, params: pf, seed: *id, custom: n.custom, hidden: !shown });
+                // (What the node was given for its particles, if it was.)
+                let (rows, given) = w.particle_rows(*id);
+                let data = particle_data.len() as u32;
+                particle_data.extend_from_slice(given);
+                particles.push(ParticleSystem { mesh, emitter_area: *emitter_area, translucent, count: *count, object, func, params: pf, seed: *id, custom: n.custom, matrix: m.to_cols_array(), data, rows, hidden: !shown });
             }
             Kind::GpuParticles { capacity, program, params, material, emitter_area, rate, collide } if shown && *capacity > 0 => {
                 // As `Particles`: a mesh of quads collapsed at the node and one instance, each particle its own object.
@@ -2396,6 +2409,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
         retained,
         particles,
         particle_fns,
+        particle_data,
         gpu_particles,
         particle_programs,
         voxel_occupancy: w.voxel_occupancy.clone(),

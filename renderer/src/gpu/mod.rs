@@ -562,6 +562,10 @@ pub struct ParticleGpu {
     table: wgpu::Buffer,
     /// The pass's own buffer besides: the last frame's vertices.
     last: wgpu::Buffer,
+    /// The data the nodes were given for their particles (particles.wgsl `particle_data`), and each system's rows of
+    /// it: (first, count).
+    data: wgpu::Buffer,
+    data_rows: Vec<(u32, u32)>,
     nodes: Vec<u32>,
     systems: u32,
     max_count: u32,
@@ -1506,20 +1510,21 @@ impl Gpu {
                     .particles
                     .iter()
                     .map(|ps| {
-                        let o = &scene.objects[ps.object as usize * scene.object_stride()];
                         let mut p = [0.0f32; 32];
                         p.copy_from_slice(&ps.params);
                         // (A system hidden at build runs nothing: its quads stay collapsed at the node.)
                         // (Its mesh's first vertex: four a particle.)
-                        ParticleSystemGpu { a: [ix.meshes[ps.mesh as usize].0, if ps.hidden { 0 } else { ps.count }, ps.object, ps.func], b: [ps.seed, ix.meshes[ps.mesh as usize].0 - ix.dynamic.0, 0, 0], c: [o[0], o[1], o[2], 0.0], p, d: ps.custom }
+                        ParticleSystemGpu { a: [ix.meshes[ps.mesh as usize].0, if ps.hidden { 0 } else { ps.count }, ps.object, ps.func], b: [ps.seed, ix.meshes[ps.mesh as usize].0 - ix.dynamic.0, ps.data, ps.rows], c: [0.0; 4], p, d: ps.custom, m: ps.matrix }
                     })
                     .collect();
-                // COPY_DST: pivot updates (`set_particle_pivot`).
+                // COPY_DST: the nodes' matrices as they move (`set_particle_matrix`), their data (`set_particle_data`).
                 let b_sys = buf("particle systems", bytemuck::cast_slice(&systems), edit);
-                let params = d.create_buffer(&wgpu::BufferDescriptor { label: Some("particle params"), size: 48, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+                let b_data = buf("particle data", bytemuck::cast_slice(&scene.particle_data), edit);
+                let data_rows = scene.particles.iter().map(|p| (p.data, p.count * p.rows)).collect();
+                let params = d.create_buffer(&wgpu::BufferDescriptor { label: Some("particle params"), size: 64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
                 let last = d.create_buffer(&wgpu::BufferDescriptor { label: Some("particles last"), size: last_bytes, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
                 let written = ParticleTargets { vertices: &b_vertices, prev_vertices: &b_prev, heap: &heap };
-                let pbg = particle_bind_group(d, &pipeline, "particles", &[(0, &params), (1, &b_sys), (7, &last)], &written);
+                let pbg = particle_bind_group(d, &pipeline, "particles", &[(0, &params), (1, &b_sys), (7, &last), (8, &b_data)], &written);
                 let nodes = scene.particles.iter().map(|p| p.seed).collect();
                 let meshes = scene.particles.iter().map(|p| p.mesh).collect();
                 let counts = scene.particles.iter().map(|p| p.count).collect();
@@ -1536,7 +1541,7 @@ impl Gpu {
                     })
                     .collect();
                 let customs = std::cell::RefCell::new(scene.particles.iter().map(|p| p.custom).collect());
-                Some(ParticleGpu { pipeline, stamp, bg: pbg, params, table: b_sys, last, nodes, systems: systems.len() as u32, max_count: scene.particles.iter().map(|p| p.count).max().unwrap_or(0), fresh: std::cell::Cell::new(true), meshes, counts, translucent: translucent_sys, hidden, spark_window, customs })
+                Some(ParticleGpu { pipeline, stamp, bg: pbg, params, table: b_sys, last, data: b_data, data_rows, nodes, systems: systems.len() as u32, max_count: scene.particles.iter().map(|p| p.count).max().unwrap_or(0), fresh: std::cell::Cell::new(true), meshes, counts, translucent: translucent_sys, hidden, spark_window, customs })
             }
             _ => None,
         };
@@ -1726,7 +1731,7 @@ impl Gpu {
         }
         let written = ParticleTargets { vertices: &up.vertices, prev_vertices: &up.prev_vertices, heap: &up.heap };
         if let Some(p) = &mut up.particles {
-            p.bg = particle_bind_group(&self.device, &p.pipeline, "particles", &[(0, &p.params), (1, &p.table), (7, &p.last)], &written);
+            p.bg = particle_bind_group(&self.device, &p.pipeline, "particles", &[(0, &p.params), (1, &p.table), (7, &p.last), (8, &p.data)], &written);
         }
         if let Some(p) = &mut up.gpu_particles {
             p.bg = particle_bind_group(&self.device, &p.pipeline, "gpu particles", &[(0, &p.params), (1, &p.table), (7, &p.last), (8, &p.state), (9, &p.spawns), (10, &p.grid)], &written);
@@ -1793,8 +1798,10 @@ impl Gpu {
         // Particles: placed once, at the scene time and camera.
         if up.particles.is_some() {
             let mut e = d.create_command_encoder(&Default::default());
-            let (c, f) = (base.cam_pos, base.cam_fwd);
-            self.run_particles(&up, [c[0], c[1], c[2]], [f[0], f[1], f[2]], base.time[0], 1.0 / 60.0, base.time[2], base.time[1], &mut e, None, None);
+            let (c, f, u) = (base.cam_pos, base.cam_fwd, base.cam_up);
+            // (`cam_pos.w`: tan(fov / 2).)
+            let view = ParticleView::new([c[0], c[1], c[2]], [f[0], f[1], f[2]], [u[0], u[1], u[2]], c[3], h);
+            self.run_particles(&up, &view, base.time[0], 1.0 / 60.0, base.time[2], base.time[1], &mut e, None, None);
             self.queue.submit([e.finish()]);
         }
         // Stateful particles: simulated from the scene's start to its time at 60 steps a second (the spawns of the game's

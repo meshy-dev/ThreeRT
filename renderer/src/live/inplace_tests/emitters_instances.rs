@@ -373,6 +373,74 @@ fn a_particle_that_moves_has_its_last_positions_and_keeps_its_uvs() {
     assert!(vectors.len() > 20 && vectors.iter().all(|v| (*v - step).length() < 2e-4), "{} pixels moved, each by the particle's step back {step} (the first: {:?})", vectors.len(), vectors.first());
 }
 
+/// A particle function is given the plane of the view (the camera's forward and up), what a pixel of the output spans,
+/// its node's matrix, and the rows its node was given for each of its particles: its quads are where those say. The
+/// node moving, and other numbers in the same rows, are in place, and the next pass places by them.
+#[test]
+fn a_particle_function_is_given_the_view_its_nodes_matrix_and_each_particles_rows() {
+    let presets = crate::default_presets_dir();
+    let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new("."), &presets, 96, 54));
+    let mut w = world();
+    // A card: its centre is its first row through the node's matrix; it lies in the view's plane, its second row's
+    // x pixels at one metre along the camera's right, y metres along its up. (A row past the two it has is zero.)
+    let card = "fn pf_card(i: PIn, p: array<vec4<f32>, 8>) -> POut { let d = pdata(i, 1u); return POut((i.matrix * vec4<f32>(pdata(i, 0u).xyz, 1.0)).xyz, cross(i.fwd, i.up) * d.x * i.pixel, i.up * d.y, i.rows == 2u && all(pdata(i, 2u) == vec4<f32>(0.0)), vec4<f32>(0.0)); }";
+    w.set_particle_fn("card", card.into(), String::new());
+    // (Another system before it with a row a particle, and one after it with none: the cards' rows are not the
+    // buffer's first, and a node that was given nothing reads zeros.)
+    w.set_particle_fn("still", "fn pf_still(i: PIn, p: array<vec4<f32>, 8>) -> POut { return POut(vec3<f32>(pdata(i, 0u).x, -0.5, 1.0), vec3<f32>(0.1, 0.0, 0.0), vec3<f32>(0.0, 0.1, 0.0), true, vec4<f32>(0.0)); }".into(), String::new());
+    let particles = |count, emitter: &str| Kind::Particles { count, emitter: emitter.into(), params: vec![], material: 1, emitter_area: 0.0 };
+    w.set_object(17, "still".into(), None, particles(2, "still"), true, false).unwrap();
+    w.set_particle_data(17, 1, &[-0.6, 0.0, 0.0, 0.0, -0.1, 0.0, 0.0, 0.0]).unwrap();
+    w.set_object(18, "cards".into(), None, particles(2, "card"), true, false).unwrap();
+    w.set_transform(18, Vec3::new(0.2, 0.1, 0.0), glam::Quat::from_rotation_z(0.5), Vec3::splat(2.0)).unwrap();
+    w.set_particle_data(18, 2, &[0.1, 0.2, 0.5, 0.0, 8.0, 0.1, 0.0, 0.0, -0.2, 0.0, 0.4, 0.0, 4.0, 0.2, 0.0, 0.0]).unwrap();
+    w.set_object(19, "bare".into(), None, particles(1, "still"), true, false).unwrap();
+    let mut live = match open(&w) {
+        Ok(c) if c.g.hwrt => c,
+        Ok(_) => return eprintln!("skipped: no hardware RT"),
+        Err(e) => return eprintln!("skipped: {e}"),
+    };
+    w.take_changes();
+    // Each particle's quad as the pass wrote it: its centre and its half extents (particles.wgsl: the corners are
+    // centre -u -v, +u -v, +u +v, -u +v).
+    let quads = |c: &LiveCore| -> Vec<[Vec3; 3]> {
+        let (first, n) = (c.sc.dynamic_verts.0 as u64, c.sc.dynamic_verts.1 as u64);
+        let size = crate::indexed::VERTEX_BYTES as u64;
+        let v: Vec<crate::indexed::Vertex> = read_back(c, &c.sc.up.vertices, first * size, n * size);
+        let p: Vec<Vec3> = v.iter().map(|v| Vec3::new(v[0][0], v[0][1], v[0][2])).collect();
+        p.chunks(4).map(|q| [(q[0] + q[2]) * 0.5, (q[1] - q[0]) * 0.5, (q[3] - q[0]) * 0.5]).collect()
+    };
+    // What the cards' function says of the node's matrix and a particle's two rows.
+    let expected = |c: &LiveCore, w: &World, rows: [[f32; 4]; 2]| -> [Vec3; 3] {
+        let (cam, pixel) = (c.cam, 2.0 * c.cam.tan_half_fov / 54.0);
+        [w.world_matrix(18).transform_point3(Vec3::new(rows[0][0], rows[0][1], rows[0][2])), cam.fwd.cross(cam.up) * rows[1][0] * pixel, cam.up * rows[1][1]]
+    };
+    let near = |a: &[Vec3; 3], b: &[Vec3; 3]| a.iter().zip(b).all(|(a, b)| (*a - *b).length() < 1e-5);
+    live.render(1, |_, _| {});
+    let q = quads(&live);
+    assert_eq!(q.len(), 5, "two systems of two particles and one of one");
+    assert!((q[0][0] - Vec3::new(-0.6, -0.5, 1.0)).length() < 1e-6 && (q[1][0] - Vec3::new(-0.1, -0.5, 1.0)).length() < 1e-6, "the first system's own row: {:?}", &q[..2]);
+    assert!((q[4][0] - Vec3::new(0.0, -0.5, 1.0)).length() < 1e-6, "a node that was given nothing reads zeros: {:?}", q[4]);
+    let (a, b) = (expected(&live, &w, [[0.1, 0.2, 0.5, 0.0], [8.0, 0.1, 0.0, 0.0]]), expected(&live, &w, [[-0.2, 0.0, 0.4, 0.0], [4.0, 0.2, 0.0, 0.0]]));
+    assert!(near(&q[2], &a) && near(&q[3], &b), "the cards as built: {:?}, for {a:?} and {b:?}", &q[2..4]);
+    assert!(a[1].length() > 1e-3 && a[1].dot(live.cam.fwd).abs() < 1e-6 && a[1].dot(a[2]).abs() < 1e-6, "(in the view's plane, a pixel's size not nothing: {a:?})");
+    // The node moved, and its second particle given other rows: both in place, the first system's rows as they were.
+    w.set_transform(18, Vec3::new(-0.3, 0.2, 0.1), glam::Quat::from_rotation_y(0.3), Vec3::new(1.0, 1.5, 1.0)).unwrap();
+    w.set_particle_data(18, 2, &[0.1, 0.2, 0.5, 0.0, 8.0, 0.1, 0.0, 0.0, 0.3, -0.1, 0.2, 0.0, 16.0, 0.05, 0.0, 0.0]).unwrap();
+    assert!(!live.commit(&mut w).unwrap(), "a node moved and its data: in place ({:?})", live.fallback);
+    live.render(1, |_, _| {});
+    let q = quads(&live);
+    let (a, b) = (expected(&live, &w, [[0.1, 0.2, 0.5, 0.0], [8.0, 0.1, 0.0, 0.0]]), expected(&live, &w, [[0.3, -0.1, 0.2, 0.0], [16.0, 0.05, 0.0, 0.0]]));
+    assert!(near(&q[2], &a) && near(&q[3], &b), "the cards after the edit: {:?}, for {a:?} and {b:?}", &q[2..4]);
+    assert!((q[0][0] - Vec3::new(-0.6, -0.5, 1.0)).length() < 1e-6 && (q[1][0] - Vec3::new(-0.1, -0.5, 1.0)).length() < 1e-6, "the other system's rows are its own: {:?}", &q[..2]);
+    // Another number of rows is the build's: the scene is built again with them.
+    w.set_particle_data(18, 1, &[0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.4, 0.0]).unwrap();
+    assert!(live.commit(&mut w).unwrap(), "another number of rows: a rebuild");
+    live.render(1, |_, _| {});
+    let q = quads(&live);
+    assert!(q.len() == 5 && q[2][1].length() < 1e-9 && q[3][1].length() < 1e-9, "with a row each the cards' function shows none (it asks for two): {:?}", &q[2..4]);
+}
+
 /// A stateful GPU particle that drifts, as the one above: its pass keeps its vertices' last positions too, a vertex
 /// each, and leaves their UVs.
 #[test]
