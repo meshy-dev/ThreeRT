@@ -1265,6 +1265,43 @@ fn a_material_function_that_asks_for_its_objects_space_twice_compiles() {
     }
 }
 
+/// What a material function emits moves with time where the function reads the clock, or says so itself: the camera
+/// hit's sample is marked animated there (its albedo's w is 2: the views keep a short history, and an upscaler shows
+/// this frame's picture). One that does not read the clock emits what it did the frame before, and its history is
+/// kept (w is 1), as for a material that emits without a function. Before, every function that emitted was marked:
+/// a line a pixel wide, drawn by one, was never accumulated by MetalFX, and broke into dashes at half resolution.
+#[test]
+fn what_a_function_emits_moves_with_time_only_where_it_reads_the_clock() {
+    let presets = crate::default_presets_dir();
+    let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new("."), &presets, 96, 54));
+    let glow = "vec3<f32>(2.0, 1.0, 0.5)";
+    let cases: [(&str, String, &str, f32); 6] = [
+        ("emits, no clock", format!("o.emissive = {glow};"), "", 1.0),
+        ("emits by the clock", format!("o.emissive = {glow} * (1.5 + sin(i.time));"), "", 2.0),
+        ("emits by a helper that reads the clock", format!("o.emissive = {glow} * beat(i);"), "fn beat(i: MatIn) -> f32 { return 1.5 + sin(i.time); }\n", 2.0),
+        ("reads the clock, emits nothing", "o.roughness = 0.6 + 0.2 * sin(i.time);".into(), "", 1.0),
+        ("says it is animated", "o.animated = true;".into(), "", 2.0),
+        ("the clock in a comment", format!("o.emissive = {glow}; // not i.time"), "", 1.0),
+    ];
+    for (what, body, helpers, mark) in cases {
+        let mut w = world();
+        w.set_shader("f", format!("fn mf_f(i: MatIn, m: Material, base: MatOut) -> MatOut {{\n    var o = base;\n    {body}\n    return o;\n}}\n"), helpers.into());
+        w.set_material(7, serde_json::from_value(serde_json::json!({ "name": "m", "color": [0.8, 0.8, 0.8], "opacity": 1, "metalness": 0, "roughness": 1, "emissive": [0, 0, 0], "emissiveIntensity": 0, "doubleSided": true, "shader": { "id": "f", "params": [], "textures": [] } })).unwrap());
+        w.set_object(10, "wall".into(), None, Kind::Mesh { geometry: 2, material: 7, own_blas: false, materials: vec![] }, true, false).unwrap();
+        let mut live = match open(&w) {
+            Ok(c) => c,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        live.fixed_dt = Some(1.0 / 60.0);
+        live.render(2, |_, _| {});
+        let (iw, ih) = live.internal_size();
+        let samples: Vec<[f32; 20]> = read_back(&live, &live.targets.accum, 0, (iw * ih) as u64 * gpu::SAMPLE_BYTES);
+        // (The wall fills the middle of the view; the panel and the lamp stand to its sides.)
+        let centre = samples[(ih / 2 * iw + iw / 2) as usize];
+        assert!((centre[7] - mark).abs() < 1e-3, "{what}: the sample's mark is {}, not {mark}", centre[7]);
+    }
+}
+
 /// Volumes come, change and go in place, in a scene that had none: a box of haze (a volume function the scene had
 /// not, the scene's first medium), a homogeneous glowing sphere whose function's name sorts before the first's (a
 /// build numbers them by name, the view in the order they came), a third (the table grows), the first set again

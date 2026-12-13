@@ -127,11 +127,14 @@ const SPARKS = new ParticleFunction("spark_burst", {
 /**
  * Spark streaks: emission = the material's peak x the spark's colour and fade (`i.custom`). Plain quads: at a few
  * millimetres wide a rounded outline does not show, and an alpha test would make every ray that crosses a spark test it.
+ * A spark fades as it lives, by what its particle function gives it and not by the clock, so the function says that
+ * its shading moves with time: the live view shows this frame's spark.
  */
 const SPARK_SURFACE = new MaterialFunction("spark_streak", {
   code: `
     o.base = vec3<f32>(0.0);
-    o.emissive = base.emissive * i.custom.rgb;`,
+    o.emissive = base.emissive * i.custom.rgb;
+    o.animated = true;`,
 });
 
 export interface SparkBurstOptions {

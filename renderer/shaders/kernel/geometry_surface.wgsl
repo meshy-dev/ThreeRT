@@ -922,8 +922,9 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
         spec = r.specular;
         s.emissive = r.emissive;
         n = r.normal;
-        // Shading the function says moves with time (wave normals) is as animated as emission is: short history.
-        s.anim = s.anim || any(r.emissive > vec3<f32>(0.0)) || r.animated;
+        // Shading the function says moves with time (wave normals; what one that reads the clock emits, which its
+        // dispatch says for it): short history.
+        s.anim = s.anim || r.animated;
         if (nvar_a2 > 0.0) {
             nvar_a2 *= clamp(length(n - ng) / max(pn_dev, 1e-4), 0.0, 1.0);
         }
@@ -1001,7 +1002,7 @@ fn surface_proc(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
         spec = f.specular;
         s.emissive = f.emissive;
         n = f.normal;
-        s.anim = s.anim || any(f.emissive > vec3<f32>(0.0)) || f.animated;
+        s.anim = s.anim || f.animated;
     }
     if (cur_depth == 0u) { s.emissive *= no_tonemap_scale(m); }
     if (LIVE && approx(A_PATH_REG) && cur_depth >= 1u && !mirror_path && !(metal >= 0.99 && rough < DELTA_ROUGHNESS)) {

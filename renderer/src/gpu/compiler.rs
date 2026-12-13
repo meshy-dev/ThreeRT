@@ -779,7 +779,7 @@ impl Kernel {
     /// A scene's material functions and their dispatch (pathtrace.wgsl `material_function` and its kin), as they are
     /// spliced into the kernel: `shaders` (name, code, helpers) in the order of their numbers; `translucent`: the
     /// functions of translucent particles' materials.
-    fn material_functions(shaders: &[(String, String, String)], translucent: &std::collections::BTreeSet<i32>) -> String {
+    pub(super) fn material_functions(shaders: &[(String, String, String)], translucent: &std::collections::BTreeSet<i32>) -> String {
         let mut functions = String::new();
         if !shaders.is_empty() {
             let mut seen = std::collections::HashSet::new();
@@ -793,9 +793,17 @@ impl Kernel {
                 functions.push_str(code);
                 functions.push('\n');
             }
+            // What a function that reads the clock emits moves with time (a sign that flickers, a screen): its result
+            // says so, as one that says `animated` itself does. One that does not read it emits now what it did the
+            // frame before, and the views keep their history of it. (What else moves a result, the data its object
+            // or its particle carries, the function says.)
             functions.push_str("fn material_function(f: i32, i: MatIn, m: Material, base: MatOut) -> MatOut {\n    switch f {\n");
-            for (k, (id, _, _)) in shaders.iter().enumerate() {
-                functions.push_str(&format!("        case {k} {{ return mf_{id}(i, m, base); }}\n"));
+            for (k, (id, code, helpers)) in shaders.iter().enumerate() {
+                if [code, helpers].iter().any(|text| crate::fn_text::reads_member(text, "time")) {
+                    functions.push_str(&format!("        case {k} {{ var r = mf_{id}(i, m, base); r.animated = r.animated || any(r.emissive > vec3<f32>(0.0)); return r; }}\n"));
+                } else {
+                    functions.push_str(&format!("        case {k} {{ return mf_{id}(i, m, base); }}\n"));
+                }
             }
             functions.push_str("        default { return base; }\n    }\n}\n");
             // The translucency pass's (translucent.wgsl): only the functions of its particles' materials. With every

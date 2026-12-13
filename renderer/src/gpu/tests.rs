@@ -26,6 +26,30 @@ fn a_package_with_the_old_scene_library_still_compiles() {
     assert_eq!(legacy_wgsl("fn f() -> u32 { return 1u ^ 2u; }".into()), "fn f() -> u32 { return 1u ^ 2u; }");
 }
 
+/// The dispatch marks what a function emits as moving with time for the functions that read the clock, in their
+/// code or in their helpers, and for no other: a function that emits the same every frame is called as it is, and
+/// so is one whose only mention of the clock is a comment or a longer name.
+#[test]
+fn the_dispatch_marks_the_emission_of_the_functions_that_read_the_clock() {
+    let function = |name: &str, body: &str| format!("fn mf_{name}(i: MatIn, m: Material, base: MatOut) -> MatOut {{\n    var o = base;\n    {body}\n    return o;\n}}\n");
+    let shaders: Vec<(String, String, String)> = [
+        ("steady", "o.emissive = vec3<f32>(2.0);", ""),
+        ("beats", "o.emissive = vec3<f32>(2.0) * sin(i.time);", ""),
+        ("helped", "o.emissive = vec3<f32>(2.0) * beat(i);", "fn beat(i: MatIn) -> f32 { return sin(i.time); }\n"),
+        ("noted", "o.emissive = vec3<f32>(2.0); // i.time", ""),
+        ("timer", "o.emissive = vec3<f32>(m.mp[0].x); let timer = 1.0;", ""),
+    ]
+    .iter()
+    .map(|(name, body, helpers)| (name.to_string(), function(name, body), helpers.to_string()))
+    .collect();
+    let text = Kernel::material_functions(&shaders, &Default::default());
+    let dispatch = text.split_once("fn material_function(").unwrap().1.split_once("fn translucent_material_function(").unwrap().0;
+    let plain = |k: usize, name: &str| dispatch.contains(&format!("case {k} {{ return mf_{name}(i, m, base); }}"));
+    let marked = |k: usize, name: &str| dispatch.contains(&format!("case {k} {{ var r = mf_{name}(i, m, base); r.animated = r.animated || any(r.emissive > vec3<f32>(0.0)); return r; }}"));
+    assert!(plain(0, "steady") && plain(3, "noted") && plain(4, "timer"), "{dispatch}");
+    assert!(marked(1, "beats") && marked(2, "helped"), "{dispatch}");
+}
+
 /// The kernel features are one bit each, no two the same (`override FEAT` gets them all, the source-patching ones
 /// too), and pathtrace.wgsl's constants for the ones it switches on are the same bits.
 #[test]

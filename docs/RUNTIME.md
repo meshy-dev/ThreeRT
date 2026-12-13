@@ -946,9 +946,10 @@ core.write_stream("screen", 640, 360, &rgba)?;                  // LiveCore, bef
   the picture the scene was described with.
 - **A size other than the texture's** is resized to it (the packer shrinks a power-of-two texture of 512 or more
   by its gutters).
-- **For a picture that changes every frame, emit it from a material function** (docs/MATERIAL_FUNCTIONS.md):
-  emission from a function keeps the live view's short history, so the screen shows this frame's picture and
-  not a blend of the last sixteen.
+- **For a picture that changes every frame, emit it from a material function that says `o.animated = true`**
+  (docs/MATERIAL_FUNCTIONS.md): the live view keeps a short history there, so the screen shows this frame's
+  picture and not a blend of the last sixteen. (A function that reads `i.time` need not say it: what it emits is
+  animated. One that only samples the picture does not read the clock.)
 - The script side has no call for it: pictures come from the app (`write_stream`), not through the script
   runtime. A script's own `DataTexture` with `needsUpdate` is another texture under its number: written over the
   old one where it is as large, else placed as a new one ("What comes in place", below).
