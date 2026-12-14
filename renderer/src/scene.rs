@@ -598,7 +598,7 @@ pub struct GpuMaterial {
     pub tex0: [i32; 4],       // base, normal, roughness(G), metalness(B)
     pub tex1: [i32; 4],       // emissive, occlusion(R), flags, material function + 1 (0 = none)
     pub uv: [f32; 4],         // uv repeat xy, transmission texture (R) + 1 (0 = none; glTF), 1 = it reads vertex colours
-    pub uv2: [f32; 4],        // uv offset xy, -, alpha cutoff (0 = opaque)
+    pub uv2: [f32; 4],        // uv offset xy, live: one more than the entry of the record it had in the last frame drawn (0: no edit has changed it since; tables.rs `edited_records`), alpha cutoff (0 = opaque)
     pub layer: [f32; 4],      // transmission (glass), index of refraction, clearcoat, clearcoat roughness
     pub mp: [[f32; 4]; 8],    // material function parameters
     pub mt: [i32; 8],         // material function texture slots (-1 none)

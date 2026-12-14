@@ -630,6 +630,7 @@ impl LiveCore {
             p.vol[3] = if fog { (fog_slot + 1) as f32 } else { 0.0 };
             p.ltree[0] = f32::from_bits(fog_x | fog_y << 10 | fog_phase << 20 | fog_z << 23);
             p.time[0] = shader_time(self.time);
+            p.before[0] = self.drawn_time;
             p.cam_pos = [cam.pos.x, cam.pos.y, cam.pos.z, cam.tan_half_fov];
             p.cam_fwd = [cam.fwd.x, cam.fwd.y, cam.fwd.z, self.aspect];
             p.cam_right = [cam.right.x, cam.right.y, cam.right.z, 0.0];
@@ -1120,6 +1121,12 @@ impl LiveCore {
         if provider_failed { self.history_len = 1.0; }
         if let Some(c) = &self.rendering_control { c.publish(self.rendering_status()); }
         self.inflight.push_back(done);
+        self.drawn_time = shader_time(self.time);
+        // The frame after an edit that changed a material is this one: its record points at the one before no more.
+        for mi in self.sc.tables.settle_edited() {
+            let at = mi as u64 * std::mem::size_of::<crate::scene::GpuMaterial>() as u64;
+            self.sc.up.heap.write(&self.g.queue, Table::Materials, at, bytemuck::bytes_of(&self.sc.tables.materials[mi as usize]));
+        }
         self.cpu_wait_ms = waited;
         if let (Some((read, state)), true) = (&self.guard_read, guard_free) {
             let state = state.clone();

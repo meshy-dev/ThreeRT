@@ -1862,12 +1862,18 @@ impl LiveCore {
     }
 
     pub(super) fn upload_materials(&mut self) {
-        let bytes: &[u8] = bytemuck::cast_slice(&self.sc.tables.materials);
-        if bytes.len() as u64 > self.sc.up.heap.cap(Table::Materials) {
-            self.sc.up.heap.grow(&self.g.device, &self.g.queue, Table::Materials, bytes.len() as u64 * 2);
+        // (With the records the edited ones had in the last frame drawn, after the table's: `Tables::edited_records`.)
+        let one = std::mem::size_of::<crate::scene::GpuMaterial>() as u64;
+        let (bytes, over): (&[u8], _) = (bytemuck::cast_slice(&self.sc.tables.materials), self.sc.tables.edited_records());
+        let all = bytes.len() as u64 + self.sc.tables.edited.len() as u64 * one;
+        if all > self.sc.up.heap.cap(Table::Materials) {
+            self.sc.up.heap.grow(&self.g.device, &self.g.queue, Table::Materials, all * 2);
             self.g.rebind_scene(&mut self.sc.up);
         }
         self.sc.up.heap.write(&self.g.queue, Table::Materials, 0, bytes);
+        for (at, record) in &over {
+            self.sc.up.heap.write(&self.g.queue, Table::Materials, *at as u64 * one, bytemuck::bytes_of(record));
+        }
         self.forget_stale_maps(&[]);
     }
 

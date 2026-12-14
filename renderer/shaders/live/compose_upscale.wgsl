@@ -2,8 +2,11 @@
 // denoised specular, both through the media before the surface, what the camera ray saw directly and the deterministic
 // direct light) into fb (w: first-hit distance), and its motion into `sample_vel`: screen velocity (output pixels this
 // frame; camera and object), view depth, and the upscaler's reactive mask, as FSR 2 and UE's responsive AA take one
-// (what changes there has no motion vector): 1 where the surface's shading is animated (signs, screens), and up to 1
-// with the share of the pixel that is a medium changing with time (fire, simulated smoke).
+// (what changes there has no motion vector): 1 where the surface's shading is animated (signs, screens), up to 1
+// with the share of the pixel that is a medium changing with time (fire, simulated smoke), and the share of what the
+// surface shows that an edit of its material or its function's clock has made other since the frame before, which
+// the kernel measured at the camera's hit (geometry_surface.wgsl `shown_change`). That last share is kept apart
+// beside the mask, in the same number (`mask_pack`): the history is held to this frame's samples by it (`upscale`).
 @compute @workgroup_size(8, 8, 1)
 fn compose(@builtin(global_invocation_id) gid: vec3<u32>) {
     let iw = L.isz.x;
@@ -63,8 +66,27 @@ fn compose(@builtin(global_invocation_id) gid: vec3<u32>) {
     fb[q] = vec4<f32>(shown, t);
     // (None on animated shading or bent glass in camera motion: it shows this frame's picture without refractive trail.)
     let reactive = max(select(0.0, 1.0, a0.w > 1.5 || (a0.w > 1.1 && camera_moves())), clamp(m_sh / UP_MEDIUM, 0.0, 1.0));
-    sample_vel[q] = vec4<f32>(vel, depth, reactive);
+    // (With the sample's tag, a sixteenth of it: pathtrace.wgsl `accum`.)
+    let own = select(0.0, fract(a0.w * 4.0) * 4.0, t > 0.0);
+    // The share the sample measured a frame ago holds for this frame too, where the sample is the same place (nothing
+    // moved, the same traced grid: `sample_vel` still has that frame's). The measure is of one point of the pixel, a
+    // frame against the one before: a pixel that the edge of a moving pattern lay across is part the pattern in its
+    // history, and the point may have been off the pattern in both frames. In the frame before, the point or one
+    // beside it was on the pattern still. (A share that is held is written negative, and is not held again.)
+    var held = 0.0;
+    let last = sample_vel[q].w;
+    if (L.size.w == 0u && all(L.isz.xy == L.isz.zw) && vel.x == 0.0 && vel.y == 0.0 && last > 0.0) { held = changed_share(last); }
+    let changed = max(own, held);
+    sample_vel[q] = vec4<f32>(vel, depth, mask_pack(max(reactive, changed), changed) * select(-1.0, 1.0, own >= held));
 }
+
+// `sample_vel`'s w: a traced sample's reactive mask, 0 .. 1, and beside it the share of what its surface shows that
+// is other than in the frame before (`compose`), in 127 steps: the mask plus twice the steps, negative where the
+// share is the frame before's. (The mask is 1 at most, so the halves' whole part is the steps. reconstruction.wgsl
+// and frame_gen.rs read the mask alone.)
+fn mask_pack(mask: f32, changed: f32) -> f32 { return clamp(mask, 0.0, 1.0) + 2.0 * round(clamp(changed, 0.0, 1.0) * 127.0); }
+fn reactive_mask(w: f32) -> f32 { return abs(w) - 2.0 * floor(abs(w) * 0.5); }
+fn changed_share(w: f32) -> f32 { return floor(abs(w) * 0.5) / 127.0; }
 
 // ---- The output grid composed from its own guides (live/frame.rs `decoupled`).
 // The kernel's guides pass (pathtrace.wgsl `guides`) leaves, for every OUTPUT pixel and at this frame's place in it
@@ -464,7 +486,7 @@ fn track(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sv = sample_vel[q];
     let vel = sv.xy;
     let depth = sv.z;
-    let reactive = sv.w;
+    let reactive = reactive_mask(sv.w);
     // How much this sample flickers (`Flicker`), from where its surface was in the previous frame's traced grid.
     let now = min(lum(fb[q].rgb), 6.0e4);
     var f = Flicker(vec2<f32>(0.0), 0.0, 0.0);
@@ -556,6 +578,13 @@ const UP_SHARP: f32 = 3.5;
 // A history that this frame's samples lie outside of by this share of their luminance is dropped entirely (`reject`).
 const UP_REJECT: f32 = 0.25;
 // The same on animated shading (`compose`'s reactive mask): it shows this frame's picture, not a mean of the last ones.
+// Where the kernel has measured what the surface shows to be other than in the frame before (`changed_share`: an
+// edit of its material, its function's clock), the history is also held to this frame's samples by that share, as a
+// moving pixel's is (`upscale`, `gupscale`): nothing moved there, so no motion clamps the history, and on a still
+// surface nothing else does. With the shorter history alone, a pixel that the edge of a sign's moving pattern had
+// lain in kept part of the pattern, a line a frame, fading over these four samples; over all sixteen where the
+// pattern was moved by an edit of its material's parameters, which raised no mask at all. The share is taken from
+// the samples around as well: the edge of what changed lies between samples, and a sample beside it shows what it did.
 const UP_REACTIVE: f32 = 4.0;
 // The share of a pixel a medium that changes with time takes (`medium_share`) from which the pixel is as reactive.
 const UP_MEDIUM: f32 = 0.25;
@@ -1013,6 +1042,7 @@ fn upscale(@builtin(global_invocation_id) gid: vec3<u32>) {
     // LOCK_REACH output pixels, none half a pixel further.)
     var lock = 0.0;
     var shaded = 0.0;
+    var changed = 0.0;
     let centre = vec2<f32>(f32(gid.x), f32(gid.y)) + 0.5;
     for (var k = 0; k < 9; k++) {
         let qx = bc.x + k % 3 - 1;
@@ -1026,6 +1056,7 @@ fn upscale(@builtin(global_invocation_id) gid: vec3<u32>) {
         xlo = min(xlo, c);
         xhi = max(xhi, c);
         let j = u32(qy * iw + qx);
+        changed = max(changed, changed_share(sample_vel[j].w));
         let at = (vec2<f32>(f32(qx), f32(qy)) + unpack2x16float(up_state[this_half(j)].w)) * up;
         lock = max(lock, locked(j) * clamp(LOCK_REACH + 0.5 - length(at - centre), 0.0, 1.0));
         // (A sample whose light changed lately, `track`, near enough to count: fully the frame it changed, less as its
@@ -1078,12 +1109,14 @@ fn upscale(@builtin(global_invocation_id) gid: vec3<u32>) {
     let kept = hist.w * (1.0 - verdict.w);
     if (kept > 0.0) {
         var hc = max(hist.rgb + verdict.xyz, vec3<f32>(0.0));
-        // (And where the light changed among the samples around: the history is of the light before.)
-        hc = mix(hc, clamp(hc, xlo, xhi), max(moving, shaded) * (1.0 - lock));
+        // (And where the light changed among the samples around: the history is of the light before. And by the share
+        // of what the surface shows that is other than in the frame before, UP_REACTIVE: the history is of that, a
+        // thin feature's too, so a lock does not hold against it.)
+        hc = mix(hc, clamp(hc, xlo, xhi), max(max(moving, shaded) * (1.0 - lock), changed));
         // (While the lighting changes it holds UP_LIVE, but for a thin feature.)
         var rest = UP_SAMPLES;
         if (L.mode.z != 0u) { rest = mix(UP_LIVE, UP_SAMPLES, lock); }
-        let most = min(mix(rest, UP_MOVING, moving), mix(UP_SAMPLES, UP_REACTIVE, clamp(sample_vel[u32(bc.y * iw + bc.x)].w, 0.0, 1.0)));
+        let most = min(mix(rest, UP_MOVING, moving), mix(UP_SAMPLES, UP_REACTIVE, max(reactive_mask(sample_vel[u32(bc.y * iw + bc.x)].w), changed)));
         count = min(kept + conf, most);
         let a = clamp(conf / max(count, 1e-4), 0.0, 1.0);
         outc = mix(hc, cur, a);
@@ -1199,6 +1232,7 @@ fn gupscale(@builtin(global_invocation_id) gid: vec3<u32>) {
     var vsum = 0.0;
     var gone_near = false;
     var shaded = 0.0;
+    var changed = 0.0;
     for (var k = 0; k < 4; k++) {
         let qx = f0.x + (k & 1);
         let qy = f0.y + (k >> 1u);
@@ -1213,6 +1247,13 @@ fn gupscale(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (L.mode.z != 0u && bw > 0.02) { shaded = max(shaded, clamp((LIGHT_SETTLE - unpack2x16float(up_state[this_half(j)].y).y) / (LIGHT_SETTLE - 1.0), 0.0, 1.0)); }
     }
     verdict = select(vec4<f32>(0.0, 0.0, 0.0, 1.0), verdict / vsum, vsum > 1e-4);
+    // (What the nine samples around measured other than in the frame before, UP_REACTIVE.)
+    for (var k = 0; k < 9; k++) {
+        let qx = bc.x + k % 3 - 1;
+        let qy = bc.y + k / 3 - 1;
+        if (qx < 0 || qy < 0 || qx >= iw || qy >= ih) { continue; }
+        changed = max(changed, changed_share(sample_vel[u32(qy * iw + qx)].w));
+    }
     // (A thin thing the traced samples saw a frame ago and miss now is not gone: its record says where it is.)
     if (gone_near && lock < 0.5) { verdict = vec4<f32>(0.0, 0.0, 0.0, 1.0); }
     let judged = judged_at(bq);
@@ -1269,11 +1310,12 @@ fn gupscale(@builtin(global_invocation_id) gid: vec3<u32>) {
     let kept = hist.w * (1.0 - verdict.w);
     if (kept > 0.0) {
         var hc = max(hist.rgb + verdict.xyz, vec3<f32>(0.0));
-        // (Not at a thin thing: the one no guide saw this frame is still there.)
-        hc = mix(hc, clamp(hc, xlo, xhi), max(moving, shaded) * (1.0 - lock));
+        // (Not at a thin thing: the one no guide saw this frame is still there. But where what the surface shows is
+        // other than in the frame before, UP_REACTIVE: the thing's history is of what it showed.)
+        hc = mix(hc, clamp(hc, xlo, xhi), max(max(moving, shaded) * (1.0 - lock), changed));
         var rest = UP_SAMPLES;
         if (L.mode.z != 0u) { rest = mix(UP_LIVE, UP_SAMPLES, lock); }
-        let most = min(mix(rest, UP_MOVING, moving), mix(UP_SAMPLES, UP_REACTIVE, clamp(sample_vel[bq].w, 0.0, 1.0)));
+        let most = min(mix(rest, UP_MOVING, moving), mix(UP_SAMPLES, UP_REACTIVE, max(reactive_mask(sample_vel[bq].w), changed)));
         count = min(kept + conf, most);
         outc = mix(hc, cur, clamp(conf / max(count, 1e-4), 0.0, 1.0));
     }

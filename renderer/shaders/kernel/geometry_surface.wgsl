@@ -479,6 +479,9 @@ struct Surface {
     card: bool,
     // Shading changes over time (animated emission, rain ripples): the live viewport keeps a short history here.
     anim: bool,
+    // What it shows may be other than what it showed in the frame before, with nothing moving: an edit has changed
+    // its material, or its function reads the clock and the clock has moved (live; `shown_change` says how much).
+    past: bool,
     // Glass (transmission share, index of refraction, thin-walled sheet) and clearcoat (amount, perceptual roughness).
     transmission: f32,
     ior: f32,
@@ -740,6 +743,7 @@ fn object_local_normal(i: MatIn) -> vec3<f32> {
 
 // @material-functions-begin
 fn material_function(f: i32, i: MatIn, m: Material, base: MatOut) -> MatOut { return base; }
+fn material_function_clocked(f: i32) -> bool { return false; }
 fn translucent_material_function(f: i32, i: MatIn, m: Material, base: MatOut) -> MatOut { return base; }
 fn alpha_material_function(f: i32, i: MatIn, m: Material, base: MatOut) -> MatOut { return base; }
 fn emissive_material_function(f: i32, i: MatIn, m: Material, base: MatOut) -> MatOut { return base; }
@@ -876,6 +880,14 @@ fn emission(m: Material, uv: vec2<f32>, lod: f32) -> vec3<f32> {
 }
 
 // `width` = ray-cone footprint (m) at the hit, for texture LOD.
+// The state the frame before this one was drawn in (live), for a camera's hit to be shaded in again
+// (`shown_change`). While it is set, `surface` reads a material an edit has changed since then as the record it had
+// in that frame (the material's record says where that one is: uv2.z, one more than its entry; tables.rs
+// `Tables::edited_records`), and a function is given that frame's scene time (`scene_time`).
+var<private> state_before: bool = false;
+fn scene_time() -> f32 { return select(P.time.x, P.before.x, state_before); }
+fn material_then(m: Material) -> Material { return material_at(u32(m.uv2.z) - 1u); }
+
 fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
     if (is_proc(h)) { return surface_proc(o, d, h, width); }
     let i = h.tri;
@@ -895,7 +907,9 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
     var ng = normalize(cross(e1, e2)) * side;
     var n = normalize(a.n0.xyz * w + a.n1.xyz * h.u + a.n2.xyz * h.v);
     let mi = material_of(a, h.inst);
-    let m = material_at(mi);
+    var m = material_at(mi);
+    let edited = m.uv2.z > 0.5;
+    if (edited && state_before) { m = material_then(m); }
     let front = dot(ng, d) < 0.0;
     if (!front) { ng = -ng; }
     if (dot(n, ng) < 0.0) { n = -n; }
@@ -914,6 +928,7 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
     s.front = front;
     s.card = (m.tex1.z & MAT_EMITTER_CARD) != 0;
     s.thin = false;
+    s.past = edited;
     var base = m.base_color.rgb;
     if (has(F_TINT)) { base *= obj_tint(object_of(a)); }
     if (has(F_VCOLOR) && m.uv.w == 1.0) { base *= vcolor(i, h.u, h.v); }
@@ -985,10 +1000,11 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
         }
         let nv = normalize(a.n0.xyz * w + a.n1.xyz * h.u + a.n2.xyz * h.v) * select(-1.0, 1.0, front || dot(a.n0.xyz, ng) > 0.0);
         let i = MatIn(p, select(-nv, nv, dot(nv, ng) >= 0.0), ng, t, b, mesh_uv(a, m, h.u, h.v), mesh_lod(density, 1.0, 1.0), -d,
-                      object_at(oi * OBJECT_STRIDE).xyz, object_at(oi * OBJECT_STRIDE + 1u).xyz, P.time.x, P.time.y, P.time.z,
+                      object_at(oi * OBJECT_STRIDE).xyz, object_at(oi * OBJECT_STRIDE + 1u).xyz, scene_time(), P.time.y, P.time.z,
                       log2(max(width, 1e-7)) - 0.5 * log2(max(abs(dot(ng, d)), 1e-3)) + select(0.0, 2.5, fast_sec), cur_depth, object_at(oi * OBJECT_STRIDE).w, near,
                       object_at(oi * OBJECT_STRIDE + 2u), oi, h.tri, vec2<f32>(h.u, h.v), h.inst);
         let r = material_function(m.tex1.w - 1, i, m, MatOut(base, rough, metal, spec, false, s.emissive, n, m.base_color.a));
+        s.past = s.past || (P.before.x != P.time.x && material_function_clocked(m.tex1.w - 1));
         base = r.base;
         rough = r.roughness;
         metal = r.metallic;
@@ -1042,7 +1058,9 @@ fn surface_proc(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
     let r = instance_at(h.inst);
     let hd = r.info.x;
     let mi = pword(pword(hd + 7u) + min((h.tri >> 23u) & 0xffu, pword(hd + 3u) - 1u));
-    let m = material_at(mi);
+    var m = material_at(mi);
+    let edited = m.uv2.z > 0.5;
+    if (edited && state_before) { m = material_then(m); }
     let oi = r.info.y;
     var ng = proc_normal(h);
     let front = dot(ng, d) < 0.0;
@@ -1054,6 +1072,7 @@ fn surface_proc(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
     s.front = front;
     s.card = false;
     s.thin = false;
+    s.past = edited;
     var base = m.base_color.rgb;
     if (has(F_TINT)) { base *= obj_tint(oi); }
     var rough = m.params.y;
@@ -1066,9 +1085,10 @@ fn surface_proc(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
         let a = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.x) > 0.9);
         let t = normalize(cross(a, n));
         let i = MatIn(p, n, ng, t, cross(n, t), proc_attr(h), 0.0, -d, object_at(oi * OBJECT_STRIDE).xyz, object_at(oi * OBJECT_STRIDE + 1u).xyz,
-                      P.time.x, P.time.y, P.time.z, log2(max(width, 1e-7)) - 0.5 * log2(max(abs(dot(ng, d)), 1e-3)), cur_depth,
+                      scene_time(), P.time.y, P.time.z, log2(max(width, 1e-7)) - 0.5 * log2(max(abs(dot(ng, d)), 1e-3)), cur_depth,
                       object_at(oi * OBJECT_STRIDE).w, near, object_at(oi * OBJECT_STRIDE + 2u), oi, 0u, vec2<f32>(0.0), NO_INST);
         let f = material_function(m.tex1.w - 1, i, m, MatOut(base, rough, metal, spec, false, s.emissive, n, m.base_color.a));
+        s.past = s.past || (P.before.x != P.time.x && material_function_clocked(m.tex1.w - 1));
         base = f.base;
         rough = f.roughness;
         metal = f.metallic;
@@ -1093,5 +1113,31 @@ fn surface_proc(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
         s.coat_rough = clamp(m.layer.w, 0.02, 1.0);
     }
     return s;
+}
+
+// How much of what the camera sees of the surface `now`, directly, is other than what it saw of it in the frame
+// before, 0 .. 1 (`Surface.past`: an edit has changed its material, or its function reads the clock): the hit shaded
+// again in that frame's state (`state_before`), and the two compared. What the surface shows is its colour under the
+// light on it and its emission: compared as under one display white of light, by the difference over the greater
+// (a colour a hundredth lighter is a hundredth; a sign's bar that has moved off the place is all of it). How it
+// answers the light: its normal by its turn (all of it from a quarter of a right angle), its roughness and its
+// metalness by their difference.
+// Nothing here moved, so no motion vector says any of it. The sample says it to the views (pathtrace.wgsl: with
+// `accum`'s albedo.w), which hold their history of the place to this frame's samples by this share (live.wgsl
+// `upscale`). An edit that leaves the place as it was (a parameter that moves a pattern elsewhere on the surface, a
+// colour set a thousandth lighter) costs its history nothing.
+fn shown_change(now: Surface, o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> f32 {
+    state_before = true;
+    let was = surface(o, d, h, width);
+    state_before = false;
+    let white = 1.0 / max(P.misc.y, 1e-9);
+    let a = now.base * white + now.emissive;
+    let b = was.base * white + was.emissive;
+    let dc = abs(a - b);
+    let top = max(a, b);
+    let shown = max(dc.r, max(dc.g, dc.b)) / max(max(top.r, max(top.g, top.b)), 0.02 * white);
+    let turn = (1.0 - dot(now.n, was.n)) / (1.0 - cos(0.125 * PI));
+    let lobe = max(abs(now.roughness - was.roughness), abs(now.metallic - was.metallic));
+    return clamp(max(shown, max(turn, lobe)), 0.0, 1.0);
 }
 

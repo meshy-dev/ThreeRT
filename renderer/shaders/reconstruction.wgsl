@@ -25,7 +25,9 @@ fn pack_rc_inputs(p: vec4<f32>) -> RcInputs {
     // Infinite reverse-Z perspective, near 1 cm; zero is the sky (the frame's `view_to_clip`).
     let depth = select(0.0, 0.01 / max(v.z, 0.01), v.z > 0.0);
     let motion = -v.xy * vec2<f32>(L.isz.xy) / vec2<f32>(L.size.xy);
-    return RcInputs(vec4<f32>(color, 1.0), depth, motion, v.w);
+    // (The mask alone: twice the steps of the share an edit or the clock changed are with it, and a sign: live.wgsl
+    // `mask_pack`.)
+    return RcInputs(vec4<f32>(color, 1.0), depth, motion, abs(v.w) - 2.0 * floor(abs(v.w) * 0.5));
 }
 @fragment fn rc_upscale_inputs(@builtin(position) p: vec4<f32>) -> RcInputs {
     return pack_rc_inputs(p);
