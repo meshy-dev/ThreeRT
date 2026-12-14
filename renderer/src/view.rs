@@ -119,8 +119,6 @@ struct State {
     last_hud: Option<serde_json::Value>,
     blit_bg: wgpu::BindGroup,
     blit_interp_bg: Option<(usize, wgpu::BindGroup)>,
-    /// The last rendered step presented its generated midpoint frame first; `targets.out` is queued for the next present.
-    pending_real: bool,
     /// The last frame had a surface to draw on (`acquire`): its present paces the loop.
     shown: bool,
     home: Orbit,
@@ -137,10 +135,22 @@ struct State {
     /// User-selected bounce limit; the frame governor may lower bounces below it to hold the frame rate.
     max_bounces: u32,
     status: String,
+    /// Frames rendered, and images shown (a generated frame is one more), since the last stats.
     frames: u32,
+    shown_frames: u32,
     stats_t: Instant,
+    /// Frames rendered a second, and images shown a second.
     fps: f32,
+    shown_fps: f32,
+    /// `frameGeneration: auto` (`generation_held`): held back, since when; the frames and GPU time of the stretch
+    /// being judged (its start, frames, summed milliseconds); and what a generated frame last cost, ms (2.5 before
+    /// one was timed).
+    gate: (bool, Instant),
+    gate_stretch: (Instant, u32, f32),
+    generation_ms: f32,
     last: Instant,
+    /// When the next content frame is due (`next_due`).
+    due: Instant,
     rendered_once: bool,
     smooth_dt: f32,
     snapshot: Option<PathBuf>,
@@ -323,7 +333,6 @@ impl App {
             last_hud: None,
             blit_bg,
             blit_interp_bg: None,
-            pending_real: false,
             shown: false,
             home,
             orbit: home,
@@ -338,9 +347,15 @@ impl App {
             max_bounces: a.bounces,
             status: String::new(),
             frames: 0,
+            shown_frames: 0,
             stats_t: Instant::now(),
             fps: 0.0,
+            shown_fps: 0.0,
+            gate: (false, Instant::now()),
+            gate_stretch: (Instant::now(), 0, 0.0),
+            generation_ms: 2.5,
             last: Instant::now(),
+            due: Instant::now(),
             rendered_once: false,
             smooth_dt: 1.0 / a.fps.max(1) as f32,
             snapshot: None,
@@ -609,12 +624,7 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let Some(s) = &self.state else { return };
-        let target_period = 1.0 / self.args.fps.max(1) as f64;
-        let render_due = s.last + Duration::from_secs_f64(target_period);
-        let next_due = match (s.pending_real, pending_mid_offset(target_period, s.core.gpu_ms)) {
-            (true, Some(mid)) => s.last + Duration::from_secs_f64(mid),
-            _ => render_due,
-        };
+        let next_due = s.due;
         if !s.rendered_once || Instant::now() >= next_due {
             s.window.request_redraw();
             el.set_control_flow(ControlFlow::Poll);
@@ -671,34 +681,90 @@ fn fit(s: &mut State) -> bool {
     write_blit_size(&s.core.g.queue, &s.blit_size, s.core.w, s.core.h, size.width, size.height, s.hud_size.0, s.hud_size.1, s.hud_on);
     s.blit_bg = blit_bind_group(&s.core.g.device, &s.blit_layout, &s.core.targets.out, &s.blit_size, &s.hud_buf);
     s.blit_interp_bg = None;
-    s.pending_real = false;
     if s.last_hud.is_some() {
         refresh_hud(s);
     }
     (s.core.w, s.core.h) != before
 }
 
-/// When a generated midpoint frame was just presented on a backend without hardware display timing and the GPU
-/// finished early enough to leave idle headroom before the next content frame (`0.5 * target_period + gpu_sec < target_period`),
-/// returns the wall-clock offset after `State::last` that places the real frame halfway between consecutive GPU
-/// completions. When GPU-bound, returns `None` so `LiveCore::render_present_paced` spaces the two presents halfway
-/// along the hardware command queue.
-fn pending_mid_offset(target_period: f64, gpu_ms: f32) -> Option<f64> {
-    let gpu_sec = (gpu_ms.max(0.0) as f64) * 0.001;
-    let mid = 0.5 * target_period + gpu_sec;
-    (mid + 0.001 < target_period).then_some(mid)
+/// The display's refresh rate, Hz (60 where the system does not say).
+fn refresh_hz(window: &Window) -> u32 {
+    window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map_or(60, |mhz| ((mhz as f64 / 1000.0).round() as u32).max(1))
 }
 
-/// Minimum on-screen duration passed to `Queue::present_after` for each half-step of 2x frame generation on surfaces
-/// with hardware display-compositor timing (Metal `presentDrawable:afterMinimumDuration:` and Vulkan
-/// `VK_GOOGLE_display_timing`). Leaves a small VSync snap margin (~6%, clamped to 0.25..0.75 ms) so fixed-refresh
-/// 60/120/240 Hz panels never skip a refresh edge on microsecond clock jitter while VRR / ProMotion panels pace
-/// continuously at half the effective rendered period.
-fn hardware_half_present_duration(target_period: f64, smooth_dt: f32) -> Duration {
-    let effective_period = target_period.max(smooth_dt.max(0.0) as f64);
-    let half = 0.5 * effective_period;
-    let margin = (0.06 * half).clamp(0.00025, 0.00075);
-    Duration::from_secs_f64((half - margin).max(0.001))
+/// The frames a second the content is rendered at: `--fps`, and while frames are generated no more than half the
+/// display's refresh rate, since two images are then shown a frame (`content_rate`).
+fn content_fps(s: &State, asked: u32) -> u32 {
+    content_rate(asked, s.core.generating_frames().then(|| refresh_hz(&s.window)))
+}
+
+/// `asked` frames a second, under half of `refresh` where frames are generated (2x: a generated frame before each
+/// rendered one).
+fn content_rate(asked: u32, generating_at_refresh: Option<u32>) -> u32 {
+    match generating_at_refresh {
+        Some(hz) => asked.min((hz / 2).max(1)),
+        None => asked,
+    }
+    .max(1)
+}
+
+/// Whether the display paces the content, and not the loop's clock: while frames are generated at half its refresh
+/// rate (`content_rate`: what was asked is that or above). A frame's two images each wait for a refresh, and the
+/// next frame is begun once both are handed over. A clock set to the same rate is a second clock beside the
+/// display's: started from each frame's start it ran late by the wake's delay (33.9 ms for 33.3, measured), the
+/// images queued for the display ran out about once a second, and one stayed a refresh longer.
+fn display_paced(asked: u32, generating_at_refresh: Option<u32>) -> bool {
+    generating_at_refresh.is_some_and(|hz| asked >= (hz / 2).max(1))
+}
+
+/// When the frame after one that was due at `due` and began at `now` is due: a period after the time it was DUE,
+/// so that beginning late (the wake's delay, half a millisecond and more) does not make every later frame late;
+/// or now, where that is already past (a frame longer than its period: no debt is kept).
+fn next_due(due: Instant, now: Instant, period: Duration) -> Instant {
+    (due + period).max(now)
+}
+
+/// The fewest rendered frames a second that frames are generated from: under it two frames are too far apart to
+/// put one between (what moves is torn or doubled in the generated frame).
+const GENERATE_FROM: f32 = 30.0;
+/// `frameGeneration: auto` is judged over stretches of this length, and stands for at least `GATE_REST` once changed.
+const GATE_STRETCH: Duration = Duration::from_secs(2);
+const GATE_REST: Duration = Duration::from_secs(5);
+
+/// Whether `frameGeneration: auto` is held back. Generated frames are worth showing where the content holds its
+/// rate with them, which on a display of fixed refresh is half the refresh: under that, some image stays for two
+/// refreshes and the next for one, and the picture stutters without a frame being dropped.
+/// - While frames are generated (`held` false): held from now on if the stretch's `rendered` frames a second are
+///   under 95 % of the content's rate.
+/// - While held: let go once a frame with a generated one would end inside the content's period with a tenth to
+///   spare (`gpu_ms`, a rendered frame's GPU time without generation, and `generation_ms`, what a generated one adds).
+/// - Never where the content's rate itself is under `GENERATE_FROM`.
+fn generation_held(held: bool, rendered: f32, gpu_ms: f32, generation_ms: f32, asked: u32, refresh: u32) -> bool {
+    let rate = content_rate(asked, Some(refresh)) as f32;
+    if rate < GENERATE_FROM {
+        return true;
+    }
+    if held {
+        gpu_ms + generation_ms > 0.9 * 1000.0 / rate
+    } else {
+        rendered < 0.95 * rate
+    }
+}
+
+/// The least time each of a frame's two images is on screen while frames are generated (`Queue::present_after`: Metal
+/// `presentDrawable:afterMinimumDuration:`, Vulkan `VK_GOOGLE_display_timing`): half the content's period in whole
+/// refreshes of the display, one at least. That is one refresh where the content runs at half the display's rate,
+/// and for a lower rate asked for the refreshes that fit in half its period (24 frames a second on a 60 Hz display:
+/// one refresh, not the 20.8 ms that such a display would round up to two, which made the frame 67 ms long).
+/// Of the TARGET, not of the frames' measured interval: a measured interval is itself what these two times make
+/// it, and on a display of fixed refresh, where a time rounds up to whole refreshes, it only ever grew (33 ms, 50,
+/// 67, 100: a street at ten rendered frames a second on a GPU that took 31 ms a frame). Less a margin (6 % of a
+/// refresh, 0.25 .. 0.75 ms) so that a refresh edge is not missed by the clock's jitter.
+fn generated_shown_for(content_period: f64, refresh: u32) -> Duration {
+    let refresh = 1.0 / refresh.max(1) as f64;
+    let whole = (0.5 * content_period / refresh + 0.02).floor().max(1.0) * refresh;
+    let margin = (0.06 * refresh).clamp(0.00025, 0.00075);
+    Duration::from_secs_f64((whole - margin).max(0.001))
 }
 
 /// The surface's texture to draw this frame on, each answer of `get_current_texture` taken as wgpu says. None when
@@ -833,21 +899,13 @@ fn blit_bind_group(
 
 fn frame(s: &mut State, cmds: &mpsc::Receiver<Cmd>, services: &mut dyn HostServices, args: &ViewArgs, fps: u32) -> Result<()> {
     let resized = fit(s);
-    let target_period = 1.0 / fps.max(1) as f64;
-    let elapsed = s.last.elapsed();
-    // Content runs at `fps` regardless of the display's refresh rate; fast-GPU 2x frame generation wakes once at the
-    // temporal midpoint to present `pending_real`, while idle panels sleep instead of flooding the swapchain.
-    let render_new = !s.rendered_once
-        || resized
-        || elapsed + Duration::from_micros(500) >= Duration::from_secs_f64(target_period);
+    // (The content's rate: what the governors below hold the frame to as well.)
+    let fps = content_fps(s, fps);
+    let target_period = 1.0 / fps as f64;
+    // Content runs at `fps` whatever the display's refresh rate; idle panels sleep instead of flooding the swapchain.
+    let render_new = !s.rendered_once || resized || Instant::now() + Duration::from_micros(500) >= s.due;
     if !render_new {
-        if s.pending_real {
-            if let Some(mid) = pending_mid_offset(target_period, s.core.gpu_ms) {
-                if elapsed + Duration::from_micros(500) >= Duration::from_secs_f64(mid) {
-                    return reshow(s);
-                }
-            }
-        } else if !s.shown {
+        if !s.shown {
             return reshow(s);
         }
         return Ok(());
@@ -860,6 +918,13 @@ fn frame(s: &mut State, cmds: &mpsc::Receiver<Cmd>, services: &mut dyn HostServi
         now.duration_since(s.last).as_secs_f32().clamp(1.0 / 240.0, 0.1)
     } else {
         target_period as f32
+    };
+    // When the next frame is due: by the loop's clock, or at once where the display paces the content (the frame's
+    // two presents then wait for it). Not that while there is nothing to draw on, where no present waits.
+    s.due = if s.shown && display_paced(args.fps, s.core.generating_frames().then(|| refresh_hz(&s.window))) {
+        now
+    } else {
+        next_due(s.due, now, Duration::from_secs_f64(target_period))
     };
     s.last = now;
     s.rendered_once = true;
@@ -986,11 +1051,18 @@ fn frame(s: &mut State, cmds: &mpsc::Receiver<Cmd>, services: &mut dyn HostServi
         }
     }
 
-    // When `pending_real` is still queued (GPU-bound 2x frame generation), present `targets.out` halfway through this
-    // frame's GPU path-trace submissions so the hardware command queue spaces the real frame and the next generated
-    // midpoint frame evenly, while holding at most one swapchain drawable at any instant (safe on 2-image swapchains).
-    let need_mid_present = std::mem::replace(&mut s.pending_real, false);
-    let mut pre_tex = if need_mid_present {
+    // A frame that has a generated one before it is shown as two images, each on screen for `generated_shown_for`
+    // at least: the generated one, then the rendered one. No drawable is held while such a frame is traced: both are
+    // taken once its work is submitted, and both presents are committed before the next frame's work, behind which
+    // they would otherwise wait (one command queue: what is committed later runs later). A drawable taken before
+    // the trace was one of the display's three held for a frame's length with nothing to show, and the next frame
+    // waited for it at its start. With that and the two times above, the display's refresh is what paces the
+    // content while frames are generated (`display_paced`): it runs at half of it, or as fast as its frames allow
+    // under that.
+    // (The first frame of a generation still has the drawable it took: `presented_interp` below.)
+    // (Only while the window is drawn: a frame of a window that is covered or minimised is not rendered at all,
+    // which the drawable taken first says.)
+    let mut pre_tex = if s.core.generating_frames() && s.shown {
         None
     } else {
         let Some(tex) = acquire(s)? else {
@@ -998,6 +1070,7 @@ fn frame(s: &mut State, cmds: &mpsc::Receiver<Cmd>, services: &mut dyn HostServi
         };
         Some(tex)
     };
+    let timed = s.surface.supports_timed_present();
     let device = s.core.g.device.clone();
     let instance = s.core.g.instance.clone();
     let snap = s.snapshot.take().map(|p| {
@@ -1005,9 +1078,11 @@ fn frame(s: &mut State, cmds: &mpsc::Receiver<Cmd>, services: &mut dyn HostServi
         (p, buf)
     });
     let mut presented_interp = false;
+    // The generated frame's picture, where both images are shown after the frame's work (above).
+    let mut pair: Option<wgpu::BindGroup> = None;
     let mut final_tex: Option<wgpu::SurfaceTexture> = None;
     let surface_err = {
-        let surf = std::cell::RefCell::new((&mut s.surface, &mut s.shown, &mut s.frames, None::<anyhow::Error>));
+        let surf = std::cell::RefCell::new((&mut s.surface, &mut s.shown, None::<anyhow::Error>));
         let (config, window, blit, layout, blit_size, hud_buf, bg, interp_cache) = (
             &s.config,
             &s.window,
@@ -1018,45 +1093,22 @@ fn frame(s: &mut State, cmds: &mpsc::Receiver<Cmd>, services: &mut dyn HostServi
             &s.blit_bg,
             &mut s.blit_interp_bg,
         );
-        let mut mid_cb = |g: &gpu::Gpu| {
-            let (surface, shown, frames, err_slot) = &mut *surf.borrow_mut();
-            match acquire_surface(surface, config, window, &g.device, &g.instance, shown) {
-                Ok(Some(mid_tex)) => {
-                    let mid_view = mid_tex.texture.create_view(&Default::default());
-                    let mut me = g.device.create_command_encoder(&Default::default());
-                    {
-                        let mut rp = me.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("reshow"),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &mid_view,
-                                depth_slice: None,
-                                resolve_target: None,
-                                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                            })],
-                            depth_stencil_attachment: None,
-                            timestamp_writes: None,
-                            occlusion_query_set: None,
-                            multiview_mask: None,
-                        });
-                        rp.set_pipeline(blit);
-                        rp.set_bind_group(0, bg, &[]);
-                        rp.draw(0..3, 0..1);
-                    }
-                    g.queue.submit([me.finish()]);
-                    window.pre_present_notify();
-                    g.queue.present(mid_tex);
-                    **frames += 1;
+        s.core.render_present(s.spp, |e, out, interp| {
+            let interp_bg = interp.map(|ibuf| {
+                let key = std::ptr::from_ref(ibuf) as usize;
+                if interp_cache.as_ref().is_none_or(|(k, _)| *k != key) {
+                    *interp_cache = Some((key, blit_bind_group(&device, layout, ibuf, blit_size, hud_buf)));
                 }
-                Ok(None) => {}
-                Err(err) => *err_slot = Some(err),
-            }
-        };
-        let mid_opt: Option<&mut dyn FnMut(&gpu::Gpu)> = if need_mid_present { Some(&mut mid_cb) } else { None };
-        s.core.render_present_paced(s.spp, mid_opt, |e, out, interp| {
-            let acquired = match pre_tex.take() {
-                Some(t) => Some(t),
-                None => {
-                    let (surface, shown, _, err_slot) = &mut *surf.borrow_mut();
+                interp_cache.as_ref().unwrap().1.clone()
+            });
+            let acquired = match (pre_tex.take(), &interp_bg) {
+                (Some(t), _) => Some(t),
+                (None, Some(g)) => {
+                    pair = Some(g.clone());
+                    None
+                }
+                (None, None) => {
+                    let (surface, shown, err_slot) = &mut *surf.borrow_mut();
                     match acquire_surface(surface, config, window, &device, &instance, shown) {
                         Ok(t) => t,
                         Err(err) => {
@@ -1070,16 +1122,7 @@ fn frame(s: &mut State, cmds: &mpsc::Receiver<Cmd>, services: &mut dyn HostServi
             };
             if let Some(tex) = acquired {
                 let view = tex.texture.create_view(&Default::default());
-                let chosen = if let Some(ibuf) = interp {
-                    let key = std::ptr::from_ref(ibuf) as usize;
-                    if interp_cache.as_ref().is_none_or(|(k, _)| *k != key) {
-                        *interp_cache = Some((key, blit_bind_group(&device, layout, ibuf, blit_size, hud_buf)));
-                    }
-                    presented_interp = true;
-                    &interp_cache.as_ref().unwrap().1
-                } else {
-                    bg
-                };
+                presented_interp = interp_bg.is_some();
                 let mut rp = e.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("blit"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1094,7 +1137,7 @@ fn frame(s: &mut State, cmds: &mpsc::Receiver<Cmd>, services: &mut dyn HostServi
                     multiview_mask: None,
                 });
                 rp.set_pipeline(blit);
-                rp.set_bind_group(0, chosen, &[]);
+                rp.set_bind_group(0, interp_bg.as_ref().unwrap_or(bg), &[]);
                 rp.draw(0..3, 0..1);
                 final_tex = Some(tex);
             }
@@ -1102,28 +1145,27 @@ fn frame(s: &mut State, cmds: &mpsc::Receiver<Cmd>, services: &mut dyn HostServi
                 e.copy_buffer_to_buffer(out, 0, buf, 0, buf.size());
             }
         });
-        surf.into_inner().3
+        surf.into_inner().2
     };
     if let Some(err) = surface_err {
         return Err(err);
     }
-    if let Some(tex) = final_tex {
-        if presented_interp && s.surface.supports_timed_present() {
-            // Display-compositor timed presentation (Metal `presentDrawable:afterMinimumDuration:` / Vulkan
-            // `VK_GOOGLE_display_timing`): schedule both the generated midpoint frame F_{k-0.5} and the rendered
-            // frame F_k back-to-back at exact hardware scanout half-intervals without splitting the path-trace submission
-            // or waking the CPU mid-frame.
-            let half_dur = hardware_half_present_duration(target_period, s.smooth_dt);
-            s.window.pre_present_notify();
-            s.core.g.queue.present_after(tex, half_dur);
-            s.frames += 1;
-            s.pending_real = true;
-            reshow_after(s, Some(half_dur))?;
-        } else {
-            s.pending_real = presented_interp;
-            s.window.pre_present_notify();
-            s.core.g.queue.present(tex);
-            s.frames += 1;
+    s.frames += 1;
+    let each = timed.then(|| generated_shown_for(target_period, refresh_hz(&s.window)));
+    if let Some(generated) = pair {
+        show(s, &generated, each)?;
+        let real = s.blit_bg.clone();
+        show(s, &real, each)?;
+    } else if let Some(tex) = final_tex {
+        s.window.pre_present_notify();
+        match each.filter(|_| presented_interp) {
+            Some(d) => s.core.g.queue.present_after(tex, d),
+            None => s.core.g.queue.present(tex),
+        }
+        s.shown_frames += 1;
+        if presented_interp {
+            let real = s.blit_bg.clone();
+            show(s, &real, each)?;
         }
     }
     if let Some((path, buf)) = snap {
@@ -1132,6 +1174,38 @@ fn frame(s: &mut State, cmds: &mpsc::Receiver<Cmd>, services: &mut dyn HostServi
         let px = buf.slice(..).get_mapped_range()?.to_vec();
         save_bgra(&path, &px, s.core.w, s.core.h);
         emit(serde_json::json!({ "type": "snapshot", "path": path }));
+    }
+    // `frameGeneration: auto`: whether frames are generated is the frame rate's to say (`generation_held`), a
+    // stretch at a time, and not while the view's caches fill (its first seconds).
+    if s.core.gpu_fg_ms > 0.0 {
+        s.generation_ms = s.core.gpu_fg_ms;
+    }
+    if s.core.requested_frame_generation() == crate::live::FrameGeneration::Auto {
+        s.gate_stretch.1 += 1;
+        s.gate_stretch.2 += s.core.gpu_ms;
+        let over = s.gate_stretch.0.elapsed();
+        if over >= GATE_STRETCH {
+            let (frames, gpu_sum) = (s.gate_stretch.1.max(1) as f32, s.gate_stretch.2);
+            s.gate_stretch = (Instant::now(), 0, 0.0);
+            if s.core.frame >= 120 && s.gate.1.elapsed() >= GATE_REST {
+                let hz = refresh_hz(&s.window);
+                let held = generation_held(s.gate.0, frames / over.as_secs_f32(), gpu_sum / frames, s.generation_ms, args.fps, hz);
+                if held != s.gate.0 {
+                    s.gate = (held, Instant::now());
+                    let rate = content_rate(args.fps, Some(hz));
+                    s.core.hold_frame_generation(held.then(|| {
+                        if (rate as f32) < GENERATE_FROM {
+                            format!("{rate} frames a second are too few to generate frames from ({GENERATE_FROM:.0} at least)")
+                        } else {
+                            format!("the content does not hold {rate} frames a second with generated frames ({:.1} rendered)", frames / over.as_secs_f32())
+                        }
+                    }));
+                }
+            }
+        }
+    } else if s.gate.0 {
+        s.gate = (false, Instant::now());
+        s.core.hold_frame_generation(None);
     }
     // Frame governor (UE dynamic resolution first): render scale toward the budget; full resolution before extra
     // samples per frame; at the lowest scale and 1 spp still over budget, trade bounces (and give them back later).
@@ -1148,14 +1222,15 @@ fn frame(s: &mut State, cmds: &mpsc::Receiver<Cmd>, services: &mut dyn HostServi
         }
     }
     if s.stats_t.elapsed() >= Duration::from_millis(500) {
-        s.fps = s.frames as f32 / s.stats_t.elapsed().as_secs_f32();
-        s.frames = 0;
+        let over = s.stats_t.elapsed().as_secs_f32();
+        (s.fps, s.shown_fps) = (s.frames as f32 / over, s.shown_frames as f32 / over);
+        (s.frames, s.shown_frames) = (0, 0);
         s.stats_t = Instant::now();
         let conv = if s.core.history_len >= 4096.0 { "converged".to_string() } else { format!("history {:.0}", s.core.history_len) };
         let g = &s.game;
         let status = [s.status.as_str(), g.status.as_str()].iter().filter(|t| !t.is_empty()).map(|t| format!("{t} · ")).collect::<String>() + &format!("frame script {:.2} ms", g.frame_ms);
         let fg = s.core.frame_generation_status();
-        let fg_tag = if fg.active != "off" { format!(" · FG {}", fg.active) } else { String::new() };
+        let fg_tag = if fg.active != "off" { format!(" · FG {} ({:.0} shown)", fg.active, s.shown_fps) } else { String::new() };
         s.window.set_title(&format!(
             "ThreeRT live · {:.0} fps · {} spp/frame · GPU {:.1} ms · {} @ {:.0}%{fg_tag} · {conv}{}",
             s.fps,
@@ -1167,7 +1242,9 @@ fn frame(s: &mut State, cmds: &mpsc::Receiver<Cmd>, services: &mut dyn HostServi
         ));
         let mut st = s.core.meta();
         st["type"] = "stats".into();
+        // (Frames rendered a second; images shown a second, which is more while frames are generated.)
         st["fps"] = s.fps.into();
+        st["shown_fps"] = s.shown_fps.into();
         st["spp"] = s.spp.into();
         emit(st);
     }
@@ -1184,22 +1261,23 @@ fn follow_game_camera(s: &mut State, before: Camera) {
     }
 }
 
-/// Present the queued rendered frame after its generated midpoint (`pending_real`), or re-present the last rendered
-/// image on refreshes between content frames.
+/// The last rendered image again, on a refresh between content frames.
 fn reshow(s: &mut State) -> Result<()> {
-    reshow_after(s, None)
+    let real = s.blit_bg.clone();
+    show(s, &real, None).map(|_| ())
 }
 
-fn reshow_after(s: &mut State, min_duration: Option<Duration>) -> Result<()> {
+/// A picture (`blit_bind_group`) onto the surface's next drawable, and presented: on screen for `at_least`, where
+/// given. False: there was nothing to draw on.
+fn show(s: &mut State, picture: &wgpu::BindGroup, at_least: Option<Duration>) -> Result<bool> {
     let Some(tex) = acquire(s)? else {
-        s.pending_real = false;
-        return Ok(());
+        return Ok(false);
     };
     let view = tex.texture.create_view(&Default::default());
     let mut e = s.core.g.device.create_command_encoder(&Default::default());
     {
         let mut rp = e.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("reshow"),
+            label: Some("show"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
@@ -1207,20 +1285,17 @@ fn reshow_after(s: &mut State, min_duration: Option<Duration>) -> Result<()> {
             multiview_mask: None,
         });
         rp.set_pipeline(&s.blit);
-        rp.set_bind_group(0, &s.blit_bg, &[]);
+        rp.set_bind_group(0, picture, &[]);
         rp.draw(0..3, 0..1);
     }
     s.core.g.queue.submit([e.finish()]);
     s.window.pre_present_notify();
-    match min_duration {
-        Some(dur) => s.core.g.queue.present_after(tex, dur),
+    match at_least {
+        Some(d) => s.core.g.queue.present_after(tex, d),
         None => s.core.g.queue.present(tex),
     }
-    if s.pending_real {
-        s.pending_real = false;
-        s.frames += 1;
-    }
-    Ok(())
+    s.shown_frames += 1;
+    Ok(true)
 }
 
 const BLIT: &str = r#"
@@ -1356,29 +1431,91 @@ mod tests {
     }
 
     #[test]
-    fn midpoint_present_offset_hands_off_cleanly_between_idle_and_gpu_bound_regimes() {
-        let period = 1.0 / 60.0;
-        // Fast GPU (4 ms at 60 fps cap): standalone midpoint present wakes at 8.33 ms + 4.0 ms = 12.33 ms,
-        // placing the real frame 8.33 ms after F_{k-0.5} (4.0 ms) and 8.33 ms before F_{k+0.5} (20.67 ms).
-        let mid_fast = pending_mid_offset(period, 4.0).expect("fast GPU schedules idle midpoint present");
-        assert!((mid_fast - (0.5 * period + 0.004)).abs() < 1e-6);
-        // GPU-bound (12 ms or 35 ms at 60 fps cap): returns None so `render_present_paced` splits the hardware queue.
-        assert_eq!(pending_mid_offset(period, 12.0), None);
-        assert_eq!(pending_mid_offset(period, 35.0), None);
+    fn auto_generation_is_held_where_the_content_does_not_hold_its_rate() {
+        // A 60 Hz display, 60 asked: the content runs at 30 while frames are generated.
+        // Generating and holding 30: goes on. At 27 rendered: held.
+        assert!(!generation_held(false, 30.0, 28.0, 2.0, 60, 60));
+        assert!(!generation_held(false, 28.6, 31.0, 2.0, 60, 60));
+        assert!(generation_held(false, 27.0, 33.0, 2.0, 60, 60));
+        assert!(generation_held(false, 10.0, 31.0, 1.8, 60, 60));
+        // Held: let go where a frame and its generated one end inside 30 ms (33.3 less a tenth), not before.
+        assert!(generation_held(true, 31.0, 32.0, 1.8, 60, 60));
+        assert!(generation_held(true, 34.0, 28.5, 1.8, 60, 60));
+        assert!(!generation_held(true, 38.0, 25.0, 1.8, 60, 60));
+        // A 120 Hz display: the content's rate is 60, a frame's time 15 ms.
+        assert!(!generation_held(false, 59.0, 14.0, 1.5, 120, 120));
+        assert!(generation_held(false, 48.0, 19.0, 1.5, 120, 120));
+        assert!(generation_held(true, 60.0, 14.0, 1.5, 120, 120));
+        assert!(!generation_held(true, 60.0, 13.0, 1.5, 120, 120));
+        // A content rate under what frames are generated from: never.
+        assert!(generation_held(false, 24.0, 10.0, 1.5, 24, 60));
+        assert!(generation_held(true, 24.0, 10.0, 1.5, 24, 60));
     }
 
     #[test]
-    fn hardware_half_present_duration_leaves_vsync_margin_across_refresh_rates() {
-        // 60 rendered fps -> 120 Hz display (8.333 ms VSync): strictly below 8.333 ms so fixed-refresh panels never
-        // skip a refresh edge, while above 7.5 ms so VRR / ProMotion holds the previous frame across the half-period.
-        let d120 = hardware_half_present_duration(1.0 / 60.0, 1.0 / 60.0).as_secs_f64();
-        assert!(d120 > 0.0075 && d120 < 1.0 / 120.0, "120 Hz half-duration: {d120:.6}s");
-        // 120 rendered fps -> 240 Hz display (4.167 ms VSync).
-        let d240 = hardware_half_present_duration(1.0 / 120.0, 1.0 / 120.0).as_secs_f64();
-        assert!(d240 > 0.0038 && d240 < 1.0 / 240.0, "240 Hz half-duration: {d240:.6}s");
-        // GPU-bound at 32 ms (31.25 rendered fps -> 16.0 ms displayed half-period) under a 60 fps cap.
-        let d_gpu = hardware_half_present_duration(1.0 / 60.0, 0.032).as_secs_f64();
-        assert!(d_gpu > 0.0150 && d_gpu < 0.0160, "GPU-bound half-duration: {d_gpu:.6}s");
+    fn a_frame_begun_late_does_not_make_the_next_ones_late() {
+        let (t0, period) = (Instant::now(), Duration::from_micros(33_333));
+        // Begun 0.6 ms after it was due (the wake's delay): the next is due a period after the due time.
+        let late = t0 + Duration::from_micros(600);
+        assert_eq!(next_due(t0, late, period), t0 + period);
+        // Thirty such frames are a second apart by their due times, not a second and 18 ms.
+        let mut due = t0;
+        for _ in 0..30 {
+            due = next_due(due, due + Duration::from_micros(600), period);
+        }
+        assert_eq!(due, t0 + 30 * period);
+        // A frame longer than its period: the next is due now, and no debt is kept (no burst of frames after it).
+        let long = t0 + Duration::from_millis(50);
+        assert_eq!(next_due(t0, long, period), long);
+        assert_eq!(next_due(long, long + Duration::from_micros(400), period), long + period);
+    }
+
+    #[test]
+    fn the_display_paces_the_content_while_frames_are_generated_at_half_its_rate() {
+        // Not generating: the loop's clock.
+        assert!(!display_paced(60, None));
+        // Generating, and what was asked is half the refresh or more: the display.
+        assert!(display_paced(60, Some(60)));
+        assert!(display_paced(30, Some(60)));
+        assert!(display_paced(240, Some(120)));
+        // A lower rate asked for: the clock holds it.
+        assert!(!display_paced(24, Some(60)));
+        assert!(!display_paced(30, Some(120)));
+    }
+
+    #[test]
+    fn content_runs_at_half_the_refresh_while_frames_are_generated() {
+        // Not generating: what was asked, whatever the display.
+        assert_eq!(content_rate(60, None), 60);
+        assert_eq!(content_rate(144, None), 144);
+        // Generating: two images a frame, so no more frames than half the display's refreshes.
+        assert_eq!(content_rate(60, Some(60)), 30);
+        assert_eq!(content_rate(60, Some(120)), 60);
+        assert_eq!(content_rate(240, Some(120)), 60);
+        // A lower rate asked for stands.
+        assert_eq!(content_rate(24, Some(60)), 24);
+        assert_eq!(content_rate(0, Some(60)), 1);
+    }
+
+    #[test]
+    fn a_generated_frames_time_on_screen_is_of_the_target_and_under_a_refresh() {
+        // Content at 30 on a 60 Hz display: each image a refresh (16.67 ms), the time asked just under it, so a
+        // fixed-refresh display does not round it up to two.
+        let d60 = generated_shown_for(1.0 / 30.0, 60).as_secs_f64();
+        assert!(d60 > 0.0155 && d60 < 1.0 / 60.0, "{d60:.6}");
+        // Content at 60 on a 120 Hz display, at 120 on a 240 Hz one.
+        let d120 = generated_shown_for(1.0 / 60.0, 120).as_secs_f64();
+        assert!(d120 > 0.0075 && d120 < 1.0 / 120.0, "{d120:.6}");
+        let d240 = generated_shown_for(1.0 / 120.0, 240).as_secs_f64();
+        assert!(d240 > 0.0038 && d240 < 1.0 / 240.0, "{d240:.6}");
+        // A lower rate asked for: the whole refreshes in half its period. 24 on 60 Hz is one (20.8 ms would be
+        // rounded up to two), 30 on 120 Hz two, 20 on 60 Hz one (25 ms), 15 on 60 Hz two (33.3 ms).
+        assert_eq!(generated_shown_for(1.0 / 24.0, 60), generated_shown_for(1.0 / 30.0, 60));
+        let two = generated_shown_for(1.0 / 30.0, 120).as_secs_f64();
+        assert!(two > 0.0160 && two < 2.0 / 120.0, "{two:.6}");
+        assert_eq!(generated_shown_for(1.0 / 20.0, 60), generated_shown_for(1.0 / 30.0, 60));
+        let slow = generated_shown_for(1.0 / 15.0, 60).as_secs_f64();
+        assert!(slow > 0.0325 && slow < 2.0 / 60.0, "{slow:.6}");
     }
 
     #[cfg(target_os = "macos")]
@@ -1435,7 +1572,7 @@ mod tests {
             "3-drawable CAMetalLayer swapchain must enable hardware timed presentation"
         );
         // Back-to-back hardware-timed presents `[F_{k-0.5}, F_k]` execute cleanly through `present_after`.
-        let half = hardware_half_present_duration(1.0 / 60.0, 1.0 / 60.0);
+        let half = generated_shown_for(1.0 / 60.0, 120);
         for _ in 0..2 {
             let tex = match surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,

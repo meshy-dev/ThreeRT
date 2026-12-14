@@ -753,7 +753,7 @@ impl ProviderTextures {
             d.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("reconstruction signals"), layout: &layout, entries: &entries })
         };
         let input_group = if joint {
-            bind(pipes.joint_inputs.get_bind_group_layout(0), &["L", "fb", "sample_px", "sample_vel"])
+            bind(pipes.joint_inputs.get_bind_group_layout(0), &["L", "fb", "fa", "sample_px", "sample_vel"])
         } else {
             bind(pipes.upscale_inputs.get_bind_group_layout(0), &["L", "fb", "sample_vel"])
         };

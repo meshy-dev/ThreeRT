@@ -581,6 +581,78 @@ fn msample_color(m: Material, i: MatIn, slot: u32, uv: vec2<f32>, uv_per_m: f32)
     return vec4<f32>(srgb_to_linear(c.rgb), c.a);
 }
 
+// Detail smaller than a pixel. A texture has its mips for it; what a function computes has these: the pixel's footprint
+// on the surface, and steps, pulses and fades taken over it, so that a detail the footprint holds many of shows as its
+// mean instead of as whichever of them the pixel's one ray met.
+
+// The footprint, m: an ellipse where the ray's cone meets the surface, `minor` across the view and `major` along it
+// (`axis`: the major axis' direction on the surface); `mean` is the two's geometric mean, the width of a round
+// footprint of the same area. With the texture lookups' sharpening (LOD_BIAS).
+struct Footprint { mean: f32, minor: f32, major: f32, axis: vec3<f32> };
+fn pixel_footprint(i: MatIn) -> Footprint {
+    // (`i.lod`: log2 of the cone's width over the root of the cosine, which is the mean.)
+    let mean = exp2(i.lod - LOD_BIAS);
+    let c = sqrt(max(abs(dot(i.ng, i.view)), 1e-3));
+    let a = i.view - i.ng * dot(i.ng, i.view);
+    let l = dot(a, a);
+    var axis = vec3<f32>(0.0);
+    if (l > 1e-8) { axis = a * inverseSqrt(l); }
+    return Footprint(mean, mean * c, mean / c, axis);
+}
+// The footprint's extent along a unit direction of the surface, m.
+fn footprint_along(f: Footprint, u: vec3<f32>) -> f32 {
+    let k = dot(u, f.axis);
+    return sqrt(max(f.major * f.major * k * k + f.minor * f.minor * (1.0 - k * k), 0.0));
+}
+// How far a value runs across the footprint, from its gradient on the surface (per metre).
+fn footprint_change(f: Footprint, g: vec3<f32>) -> f32 {
+    let k = dot(g, f.axis);
+    return sqrt(max(f.major * f.major * k * k + f.minor * f.minor * (dot(g, g) - k * k), 0.0));
+}
+// A footprint long along the view as a row of rounder ones along its major axis, each a part of it: what a texture's
+// anisotropic lookup does with its probes. What cannot be taken over a long footprint in one piece (a noise) is taken
+// over each part, at the part's place, and averaged: so what is still clear across the view stays clear.
+const FOOTPRINT_PROBES: i32 = 4;
+fn footprint_probes(f: Footprint) -> i32 {
+    return clamp(i32(ceil(f.major / max(f.minor, 1e-9))), 1, FOOTPRINT_PROBES);
+}
+// The footprint of one of `n` parts, and where the k-th is from the footprint's middle (m, on the surface).
+fn footprint_part(f: Footprint, n: i32) -> Footprint {
+    let major = max(f.major / f32(n), f.minor);
+    return Footprint(sqrt(major * f.minor), f.minor, major, f.axis);
+}
+fn footprint_part_at(f: Footprint, k: i32, n: i32) -> vec3<f32> {
+    return f.axis * (((f32(k) + 0.5) / f32(n) - 0.5) * f.major);
+}
+// How much of a detail `feature` wide (a wave's length, a noise's cell) a footprint `width` wide still shows: what a
+// box that wide leaves of the wave, down to none where it holds a whole one (multiply what the detail adds to its
+// mean by this).
+fn detail_kept(width: f32, feature: f32) -> f32 {
+    let x = 3.14159265 * width / max(feature, 1e-9);
+    if (x < 1e-3) { return 1.0; }
+    if (x >= 3.14159265) { return 0.0; }
+    return sin(x) / x;
+}
+// step(edge, x) over a footprint across which x runs by `w`: the part of it past the edge.
+fn fstep(edge: f32, x: f32, w: f32) -> f32 {
+    return clamp((x - edge) / max(w, 1e-6) + 0.5, 0.0, 1.0);
+}
+// smoothstep(e0, e1, x) over such a footprint.
+fn fsmoothstep(e0: f32, e1: f32, x: f32, w: f32) -> f32 {
+    return smoothstep(e0 - 0.5 * w, e1 + 0.5 * w, x);
+}
+// A train of pulses, one a period of x: 1 where fract(x) is within e0 .. e1 (0 <= e0 <= e1 <= 1). Over a footprint
+// `w` periods wide: the part of it the pulses cover (their duty where it holds many).
+fn pulse_area(x: f32, e0: f32, e1: f32) -> f32 {
+    let c = floor(x);
+    return c * (e1 - e0) + clamp(x - c - e0, 0.0, e1 - e0);
+}
+fn fpulse(x: f32, e0: f32, e1: f32, w: f32) -> f32 {
+    let h = 0.5 * max(w, 1e-4);
+    let r = x - floor(x);
+    return clamp((pulse_area(r + h, e0, e1) - pulse_area(r - h, e0, e1)) / (2.0 * h), 0.0, 1.0);
+}
+
 // Tangent-space normal (x along +u, y image-up, z out) -> world.
 fn tangent_normal(i: MatIn, tn: vec3<f32>) -> vec3<f32> {
     let w = i.t * tn.x + i.b * tn.y + i.n * tn.z;
@@ -674,8 +746,9 @@ fn emissive_material_function(f: i32, i: MatIn, m: Material, base: MatOut) -> Ma
 // @material-functions-end
 
 fn object_of(a: TriAttr) -> u32 { return bitcast<u32>(a.x.y); }
-// vec4s per object (scene.rs OBJECT_STRIDE): (pivot, power), (bounds size, time of the last power edit), per-instance
-// data (`MatIn.custom`); with F_TINT a colour; with F_OBJECT the colour and the three rows of the object's world matrix.
+// vec4s per object (scene.rs OBJECT_STRIDE): (pivot, power), (bounds size, time of the last power edit; a translucent
+// particle's: its shares of its drawn quad, particles.wgsl `pixel_wide`), per-instance data (`MatIn.custom`); with
+// F_TINT a colour; with F_OBJECT the colour and the three rows of the object's world matrix.
 override OBJECT_STRIDE: u32 = select(select(3u, 4u, (FEAT & F_TINT) != 0u), 7u, (FEAT & F_OBJECT) != 0u);
 // An instanced object's instance colour (three.js `instanceColor`), white for every other object.
 fn obj_tint(oi: u32) -> vec3<f32> { return object_at(oi * OBJECT_STRIDE + 3u).rgb; }

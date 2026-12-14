@@ -36,6 +36,15 @@ export interface TestMeta {
   requires?: string[];
   /** Why the expected value is what it is. */
   note?: string;
+  /** Detail smaller than a pixel (docs/MATERIAL_FUNCTIONS.md), checked as well as the metric: over `region`, the
+   *  picture of one ray a pixel differs from the converged one (the test's `spp`) by at most `oneRay`, and the
+   *  converged one from the same scene's at `supersample` (8) times the resolution, box-filtered down, where a
+   *  pixel's footprint is that much smaller, by at most `converged`. Each is the mean absolute difference of the
+   *  pixels' luminance over the mean luminance. A detail left unfiltered fails the first (one ray meets one of the
+   *  many a pixel holds); one filtered to anything but what many rays a pixel show fails the second. (`oneRay` left
+   *  out: the scene's own shading is noise at one ray, a rough surface's, and cannot tell.) Of an offline test: the
+   *  two more pictures are offline renders. */
+  prefiltered?: { region: Region; oneRay?: number; converged: number; supersample?: number };
 }
 
 /** The live renderer's approximations (renderer/src/gpu.rs `A_*`; docs/RUNTIME.md "How live differs from offline"):

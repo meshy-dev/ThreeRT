@@ -274,6 +274,14 @@ impl Targets {
                 let layout::Kind::Storage { stride, len, .. } = b.kind else { unreachable!("layout::check") };
                 let elements = match count {
                     layout::Count::Pixels(k) => k * n,
+                    layout::Count::FogCells(k) => {
+                        let (fx, fy, fz) = layout::fog_grid(w, h);
+                        k * (fx * fy * fz) as u64
+                    }
+                    layout::Count::FogSums => {
+                        let (fx, fy, fz) = layout::fog_grid(w, h);
+                        (fx * fy * (fz + 1)) as u64
+                    }
                     layout::Count::Quarter => quarter,
                     layout::Count::Bloom => bloom_texels,
                     layout::Count::Declared => len,

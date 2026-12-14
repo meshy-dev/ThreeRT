@@ -120,7 +120,10 @@ impl FrameGeneration {
 pub enum Latency {
     /// Two frames queued (throughput first).
     Off,
-    /// `on` while frames are generated (a generated frame needs it), else `off`.
+    /// The renderer's choice, which is `off`. (Until 2026-12-13 `on` while frames are generated. With one frame
+    /// queued the CPU's part of a frame waits for the GPU's part of the one before: 13 ms and 26 ms one after the
+    /// other, 39 ms a frame, where the two overlapped fit the 33 ms of half a 60 Hz display's rate. Generated
+    /// frames are for an even 60 images a second, and lost it to that.)
     Auto,
     /// One frame queued: the next frame's input is read as late as the GPU allows.
     On,

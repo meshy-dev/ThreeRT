@@ -193,7 +193,7 @@ pub struct Params {
     pub time: [f32; 4],      // scene time (s), wetness, rain, -
     pub fog: [f32; 4],       // density at fog height (1/m), height falloff (1/m), fog height (m), start distance (m)
     pub fog_color: [f32; 4], // ambient inscattering radiance rgb, max opacity
-    pub vol: [f32; 4],       // volumetric scattering albedo (0 = off), phase anisotropy, extinction scale in range, -
+    pub vol: [f32; 4],       // volumetric scattering albedo (0 = off), phase anisotropy, extinction scale in range; live: the fog's scattered light is kept in a volume of the view's own (one more than the slot of its cells' records in the direct light's buffer; 0: a camera ray samples it)
     pub vol2: [f32; 4],      // volumetric albedo tint rgb, range (m, 0 = unlimited)
     pub jitter: [f32; 4],    // live: this frame's sub-pixel jitter x, y (every camera ray's); ray tracing off (1); the lights a camera hit resamples in a pass of their own (1: `direct`)
     pub cache: [f32; 4],     // live radiance cache (1 = on), history cap in samples, history cap in frames, -
@@ -206,7 +206,8 @@ pub struct Params {
     /// Live emitter cull's view cone (lib.rs `EmitterCull`): the forward direction it was built for (xyz), the cosine
     /// of its half-angle (w).
     pub lod_view: [f32; 4],
-    /// Light tree (`ltree`): -, its entry count (bits: the first moving emitter's entry), the probability of picking
+    /// Light tree (`ltree`): the live fog's volume's grid (bits: pathtrace.wgsl `fog_grid`; not the tree's, the field
+    /// was free), its entry count (bits: the first moving emitter's entry), the probability of picking
     /// a moving emitter (their share of power), candidates at camera hits (0 = off).
     pub ltree: [f32; 4],
     /// Procedural geometry (F_PROC; scene::proc_data): -, object count, first record in `instances`, -.
@@ -1532,7 +1533,7 @@ impl Gpu {
                         p.copy_from_slice(&ps.params);
                         // (A system hidden at build runs nothing: its quads stay collapsed at the node.)
                         // (Its mesh's first vertex: four a particle.)
-                        ParticleSystemGpu { a: [ix.meshes[ps.mesh as usize].0, if ps.hidden { 0 } else { ps.count }, ps.object, ps.func], b: [ps.seed, ix.meshes[ps.mesh as usize].0 - ix.dynamic.0, ps.data, ps.rows], c: [0.0; 4], p, d: ps.custom, m: ps.matrix }
+                        ParticleSystemGpu { a: [ix.meshes[ps.mesh as usize].0, if ps.hidden { 0 } else { ps.count }, ps.object, ps.func], b: [ps.seed, ix.meshes[ps.mesh as usize].0 - ix.dynamic.0, ps.data, ps.rows], c: [if ps.translucent { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0], p, d: ps.custom, m: ps.matrix }
                     })
                     .collect();
                 // COPY_DST: the nodes' matrices as they move (`set_particle_matrix`).
@@ -1818,12 +1819,13 @@ impl Gpu {
         let (w, h) = (scene.width, scene.height);
         let up = self.upload(scene, &self.accum_buffer(w, h), nodes, emitters, emitter_tris, emitter_runs, light_tree, env, env_cdf, energy, timings)?;
         let pipeline = self.pipeline(&up.kernel, false);
-        // Particles: placed once, at the scene time and camera.
+        // Particles: placed once, at the scene time and camera. (As they are, however thin: many rays a pixel find
+        // what one of them covers of it.)
         if up.particles.is_some() {
             let mut e = d.create_command_encoder(&Default::default());
             let (c, f, u) = (base.cam_pos, base.cam_fwd, base.cam_up);
             // (`cam_pos.w`: tan(fov / 2).)
-            let view = ParticleView::new([c[0], c[1], c[2]], [f[0], f[1], f[2]], [u[0], u[1], u[2]], c[3], h);
+            let view = ParticleView::new([c[0], c[1], c[2]], [f[0], f[1], f[2]], [u[0], u[1], u[2]], c[3], h, None);
             self.run_particles(&up, &view, base.time[0], 1.0 / 60.0, base.time[2], base.time[1], &mut e, None, None);
             self.queue.submit([e.finish()]);
         }

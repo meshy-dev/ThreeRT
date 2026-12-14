@@ -24,11 +24,6 @@ pub const TRI_NO_SHADOW: u32 = 1;
 /// Alpha-tested triangle (cutout material): traversal runs an any-hit test.
 pub const TRI_MASKED: u32 = 2;
 /// vec4s per object in the objects table (pathtrace.wgsl `OBJECT_STRIDE`): (pivot, power), (bounds size, time of the
-/// last power edit), per-instance data (`custom`); in a scene with instance colours (`Scene::tinted`, the kernel's
-/// F_TINT) a 4th, (colour, -): an instanced object's instance colour (`InstanceTable`), white otherwise; in a scene
-/// with a material function that reads the object's own space (`Scene::object_space`, the kernel's F_OBJECT) the 4
-/// and three more, the rows of the object's world matrix (`object_matrix`). Other scenes keep the 3 and the kernel as
-/// they were.
 /// The kernel's helpers that read the object table's matrix rows and a copy's index (geometry_surface.wgsl, under
 /// F_OBJECT): a scene with a material function that calls one, in its code or its helpers, is `Scene::object_space`.
 /// (`the_object_space_helpers_are_the_kernels` holds the list to the kernel's source.)
@@ -49,6 +44,12 @@ pub fn reads_grid(volume_fns: &[(String, String, String)]) -> bool {
     fn_text::calls_any(fn_text::texts(volume_fns), &["vgrid"])
 }
 
+/// vec4s per object in the objects table (pathtrace.wgsl `OBJECT_STRIDE`): (pivot, power), (bounds size, time of the
+/// last power edit; a translucent particle's: its shares of its drawn quad, particles.wgsl `pixel_wide`),
+/// per-instance data (`custom`); in a scene with instance colours (`Scene::tinted`, the kernel's F_TINT) a 4th,
+/// (colour, -): an instanced object's instance colour (`InstanceTable`), white otherwise; in a scene with a material
+/// function that reads the object's own space (`Scene::object_space`, the kernel's F_OBJECT) the 4 and three more,
+/// the rows of the object's world matrix (`object_matrix`). Other scenes keep the 3 and the kernel as they were.
 pub fn object_stride(tinted: bool, object_space: bool) -> usize {
     if object_space {
         7

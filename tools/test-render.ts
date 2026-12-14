@@ -103,7 +103,46 @@ for (const { file, meta } of tests) {
       continue;
     }
   }
-  results.push({ id: meta.id, features: meta.features, status: ok ? "pass" : "fail", measured, expected, ms });
+  let detail: string | undefined;
+  const pf = meta.prefiltered;
+  if (pf) {
+    // The same scene twice more: one ray a pixel, and at k times the resolution (four times the samples a pixel of
+    // the converged picture), box-filtered down to it.
+    const k = pf.supersample ?? 8;
+    const again = async (tag: string, spp: number, scale: number): Promise<Float32Array> => {
+      const raw = join(out, `${name}.${tag}.raw`);
+      proc.stdin!.write(JSON.stringify({ id: ++id, game: bundle, assets, out: join(out, `${name}.${tag}.png`), hdr: raw, spp, denoise: false, approx: meta.approx, time: meta.time, width: w * scale, height: h * scale }) + "\n");
+      const r = JSON.parse((await lines.next()).value as string);
+      if (!r.ok) throw new Error(String(r.error).split("\n")[0]);
+      const b = readFileSync(raw);
+      const big = new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4);
+      if (scale === 1) return big;
+      const small = new Float32Array(w * h * 3);
+      for (let y = 0; y < h * scale; y++) for (let x = 0; x < w * scale; x++) for (let c = 0; c < 3; c++) small[(Math.floor(y / scale) * w + Math.floor(x / scale)) * 3 + c] += big[(y * w * scale + x) * 3 + c] / (scale * scale);
+      return small;
+    };
+    /** Mean absolute difference of two pictures' luminance over the region, over the second's mean there. */
+    const differs = (a: Float32Array, b: Float32Array) => {
+      const [u0, v0, u1, v1] = pf.region;
+      let d = 0, s = 0;
+      for (let y = Math.floor(v0 * h); y < Math.ceil(v1 * h); y++) for (let x = Math.floor(u0 * w); x < Math.ceil(u1 * w); x++) {
+        const at = (p: Float32Array) => lum([p[(y * w + x) * 3], p[(y * w + x) * 3 + 1], p[(y * w + x) * 3 + 2]]);
+        d += Math.abs(at(a) - at(b));
+        s += at(b);
+      }
+      return s > 1e-9 ? d / s : Infinity;
+    };
+    try {
+      const one = differs(await again("one", 1, 1), px);
+      const fine = differs(px, await again("fine", Math.max(2, Math.ceil((4 * (meta.spp ?? 64)) / (k * k))), k));
+      ok = ok && one <= (pf.oneRay ?? Infinity) && fine <= pf.converged;
+      detail = `one ray ${one.toPrecision(3)}${pf.oneRay === undefined ? "" : ` (<= ${pf.oneRay})`}, converged ${fine.toPrecision(3)} (<= ${pf.converged})`;
+    } catch (e) {
+      ok = false;
+      detail = String((e as Error).message);
+    }
+  }
+  results.push({ id: meta.id, features: meta.features, status: ok ? "pass" : "fail", measured, expected, ms: performance.now() - t, detail });
 }
 proc.stdin!.end();
 const total = performance.now() - t0;

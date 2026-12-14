@@ -53,6 +53,10 @@ pub(super) enum Res {
 pub(super) enum Count {
     /// That many per output pixel (2: a lasting buffer's halves, or two slots).
     Pixels(u64),
+    /// That many per cell of the fog's volume (`fog_grid`).
+    FogCells(u64),
+    /// One per cell of the fog's volume and one more a column (the fog past its reach).
+    FogSums,
     /// One per texel of the quarter-resolution grid.
     Quarter,
     /// One per texel of the bloom pyramid (`post::bloom_texels`).
@@ -94,6 +98,8 @@ pub(super) const RESOURCES: &[(&str, Res)] = &[
     ("lock_fwd", Res::Own(Count::Pixels(1))),
     ("gout", Res::Own(Count::Pixels(1))),
     ("thin", Res::Own(Count::Pixels(3))),
+    ("fog_pp", Res::Own(Count::FogCells(2))),
+    ("fog_acc", Res::Own(Count::FogSums)),
     ("dirt_tex", Res::DirtTex),
     ("dirt_samp", Res::DirtSampler),
 ];
@@ -103,6 +109,8 @@ pub(super) const RESOURCES: &[(&str, Res)] = &[
 pub(super) enum Grid {
     /// The traced grid.
     Traced,
+    /// The cells of the fog's volume (`fog_grid`): across, and down a slice after another.
+    FogCells,
     /// The previous frame's traced grid.
     PrevTraced,
     /// The output grid.
@@ -134,6 +142,9 @@ pub(super) const PASSES: &[(&str, Grid)] = &[
     ("sfilt0", Grid::Traced),
     ("sfilt1", Grid::Traced),
     ("sfilt2", Grid::Traced),
+    ("fog_blend", Grid::FogCells),
+    ("fog_march", Grid::Tiles16),
+    ("fog_up", Grid::Traced),
     ("lock_carry", Grid::PrevTraced),
     ("compose_track", Grid::Traced),
     ("compose", Grid::Traced),
@@ -175,6 +186,18 @@ pub(super) const VIEW_MODE_PASSES: &[&str] = &["view_raw", "view_hdr", "view_sam
 /// The output grid's own composition and its history (frame.rs `decoupled`): run only when the guides are traced
 /// for them; and the passes they stand in for (the upscaler, and the thin features' locks, which it alone reads).
 pub(super) const DECOUPLED_PASSES: &[&str] = &["gcompose", "gcarry", "gupscale"];
+/// The fog's volume (live.wgsl "The fog's volume"): run where a frame keeps the fog's scattered light in it
+/// (frame.rs `fog`).
+pub(super) const FOG_PASSES: &[&str] = &["fog_blend", "fog_march", "fog_up"];
+
+/// The fog's volume for an output of `w` x `h` (live.wgsl "The fog's volume"): tiles of 16 output pixels across and
+/// down, and FOG_SLICES cells along the view (fewer for an output so small that its pixels would not hold a record a
+/// cell, which is where the kernel leaves them).
+pub(super) const FOG_SLICES: u32 = 48;
+pub(super) fn fog_grid(w: u32, h: u32) -> (u32, u32, u32) {
+    let (fx, fy) = (w.div_ceil(16).max(1), h.div_ceil(16).max(1));
+    (fx, fy, (w * h / (fx * fy)).clamp(1, FOG_SLICES))
+}
 pub(super) const DECOUPLED_SKIPS: &[&str] = &["lock_carry", "upscale"];
 
 /// The light tiles' pass: run only in a scene whose local lights are resampled (more than the kernel sums exactly).
@@ -240,6 +263,10 @@ impl Grid {
     pub(super) fn size(self, out: (u32, u32), traced: (u32, u32), prev: (u32, u32)) -> (u32, u32) {
         match self {
             Grid::Traced => traced,
+            Grid::FogCells => {
+                let (fx, fy, fz) = fog_grid(out.0, out.1);
+                (fx, fy * fz)
+            }
             Grid::PrevTraced => (prev.0.max(1), prev.1.max(1)),
             Grid::Output => out,
             Grid::Quarter => (out.0.div_ceil(4), out.1.div_ceil(4)),

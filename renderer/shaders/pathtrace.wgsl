@@ -967,7 +967,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let tr = max(exp(-od), 1.0 - P.fog_color.w);
             // Interleaved over 8x4 tiles (one SIMD group each, so skipped tiles really idle), rotating per sample:
             // a quarter of the pixels at 4x weight; the low-frequency fog converges in the accumulation.
-            if (has(F_VOLUME) && depth == 0u && P.vol.x > 0.0 && (((gid.x >> 3u) + 2u * (gid.y >> 2u) + pcg(P.size.z)) & VOL_RATE_MASK) == 0u) {
+            // (Not where the live frame keeps this light in a volume of its own, `fog_apart`: it is the air's, before
+            // the sky as before a wall, and no surface's albedo is taken out of it.)
+            if (has(F_VOLUME) && depth == 0u && P.vol.x > 0.0 && !fog_apart() && (((gid.x >> 3u) + 2u * (gid.y >> 2u) + pcg(P.size.z)) & VOL_RATE_MASK) == 0u) {
                 // Firefly clamp: a fog point next to a bright sign is rare and huge; haze is a few nits.
                 var fs = f32(VOL_RATE_MASK + 1u) * fog_scatter(o, d, t0, max(tv, t0), trv, rng_dim(D_FOG));
                 let fl = luminance(fs);

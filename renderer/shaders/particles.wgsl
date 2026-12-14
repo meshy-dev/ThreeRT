@@ -40,7 +40,9 @@ struct POut {
 struct PP {
     cam: vec4<f32>,   // position, scene time
     fwd: vec4<f32>,   // forward, frame time
-    env: vec4<f32>,   // rain, wetness, first run (1: no last frame, motion vectors 0), -
+    // rain, wetness, first run (1: no last frame, motion vectors 0), a pixel of the translucency pass at one metre
+    // from the camera, m (translucent.wgsl: of its grid, the traced pixels'; 0 offline, which has many rays a pixel)
+    env: vec4<f32>,
     up: vec4<f32>,    // up, what an output pixel spans one metre in front of the camera
 };
 
@@ -48,9 +50,9 @@ struct PP {
 
 // a: (its mesh's first vertex (four a particle), count, first object, function); b: (seed, where its vertices'
 // previous positions begin (the instance's, `scene::Instance::prev`), its first row of `particle_data`, rows a
-// particle); c.w: 1 collapse every particle (the system was just hidden), 2 its first run since it was shown (no last
-// frame: motion vectors 0) (gpu.rs `set_particles_hidden`); p: parameters; d: the node's customData; m: the node's
-// world matrix.
+// particle); c.x: 1 the translucency pass draws it; c.w: 1 collapse every particle (the system was just hidden), 2 its
+// first run since it was shown (no last frame: motion vectors 0) (gpu.rs `set_particles_hidden`); p: parameters; d:
+// the node's customData; m: the node's world matrix.
 struct System { a: vec4<u32>, b: vec4<u32>, c: vec4<f32>, p: array<vec4<f32>, 8>, d: vec4<f32>, m: mat4x4<f32> };
 
 @group(0) @binding(0) var<uniform> PPS: PP;
@@ -88,6 +90,44 @@ fn pdata(i: PIn, row: u32) -> vec4<f32> {
 // @particle-functions-begin
 fn particle_function(f: u32, i: PIn, p: array<vec4<f32>, 8>) -> POut { return POut(i.pivot, vec3<f32>(0.0), vec3<f32>(0.0), false, vec4<f32>(0.0)); }
 // @particle-functions-end
+
+// A particle of the translucency pass that is thinner than a pixel of it, or shorter: the pass has one ray a pixel,
+// through its middle, which finds the particle or misses it, so a streak of rain far off is a row of dots that come
+// and go as it falls. A particle under two pixels wide is drawn as a pixel shows it under a tent two pixels wide
+// instead: its quad two pixels wide, and the pass makes it as much fainter, most along its middle (translucent.wgsl
+// `drawn_share`). What it covers of the picture stays what it was, and where its line is between two pixels both
+// show their part of it.
+// `kept`: the particle's share of the drawn quad, along u and along v (1: drawn as it is).
+struct Drawn { u: vec3<f32>, v: vec3<f32>, kept: vec2<f32> };
+
+fn pixel_wide(center: vec3<f32>, u: vec3<f32>, v: vec3<f32>) -> Drawn {
+    let to = center - PPS.cam.xyz;
+    let depth = dot(to, PPS.fwd.xyz);
+    // A pixel at its depth, m: the least half width drawn.
+    let px = PPS.env.w * depth;
+    if (px <= 0.0) { return Drawn(u, v, vec2<f32>(1.0)); }
+    // Its axes as the camera sees them: along the view's rays onto the plane at its depth, where every pixel is as
+    // wide. The longer of the two and the other.
+    let ua = u - to * (dot(u, PPS.fwd.xyz) / depth);
+    let va = v - to * (dot(v, PPS.fwd.xyz) / depth);
+    let u_longer = dot(ua, ua) >= dot(va, va);
+    let la = select(va, ua, u_longer);
+    let sa = select(ua, va, u_longer);
+    let along = length(la);
+    // (A collapsed quad stays collapsed.)
+    if (along < 1e-9) { return Drawn(u, v, vec2<f32>(1.0)); }
+    // Its half length along the longer axis and its half width across it, in that plane.
+    let n = normalize(cross(PPS.fwd.xyz, la));
+    let across = dot(sa, n);
+    let drawn_along = max(along, px);
+    let drawn_across = max(abs(across), px);
+    // What is missing is added in that plane: the quad stays where it is in depth.
+    let l = select(v, u, u_longer) + la * ((drawn_along - along) / along);
+    let s = select(u, v, u_longer) + n * (select(-1.0, 1.0, across >= 0.0) * (drawn_across - abs(across)));
+    let kl = along / drawn_along;
+    let ks = abs(across) / drawn_across;
+    return Drawn(select(s, l, u_longer), select(l, s, u_longer), select(vec2<f32>(ks, kl), vec2<f32>(kl, ks), u_longer));
+}
 
 // One vertex of a system's mesh (`v`; `j`: where its previous position is kept): its position, the last frame's as
 // the previous position, its normal and tangent.
@@ -131,6 +171,14 @@ fn particles(@builtin(global_invocation_id) gid: vec3<u32>) {
         o.u = vec3<f32>(0.0);
         o.v = vec3<f32>(0.0);
     }
+    let layered = s.c.x > 0.5;
+    var kept = vec2<f32>(1.0);
+    if (layered) {
+        let q = pixel_wide(o.center, o.u, o.v);
+        o.u = q.u;
+        o.v = q.v;
+        kept = q.kept;
+    }
     // The quad's corners, uv (0, 1) (1, 1) (1, 0) (0, 0) as the scene build gave them.
     let c00 = o.center - o.u - o.v;
     let c10 = o.center + o.u - o.v;
@@ -151,7 +199,10 @@ fn particles(@builtin(global_invocation_id) gid: vec3<u32>) {
     put_vertex(t + 3u, j + 3u, c01, n, tg, first);
     let oi = (s.a.z + k) * OBJECT_STRIDE;
     objects[oi] = vec4<f32>(o.center, objects[oi].w);
-    objects[oi + 1u] = vec4<f32>(2.0 * (abs(o.u) + abs(o.v)), objects[oi + 1u].w);
+    // (The translucency pass's: the particle's shares of the drawn quad, 12 bits each, along u the upper; where an
+    // object of the scene's has the time of its last power edit.)
+    let shares = floor(kept.x * 4095.0 + 0.5) * 4096.0 + floor(kept.y * 4095.0 + 0.5);
+    objects[oi + 1u] = vec4<f32>(2.0 * (abs(o.u) + abs(o.v)), select(objects[oi + 1u].w, shares, layered));
     objects[oi + 2u] = o.custom;
     // (A scene whose material functions ask for an object's matrix keeps its rows last in the object: the node's, as
     // it is this frame.)

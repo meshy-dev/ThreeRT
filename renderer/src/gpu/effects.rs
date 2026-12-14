@@ -32,19 +32,26 @@ pub(super) struct ParticleSystemGpu {
     pub(super) m: [f32; 16],
 }
 
-/// The camera as a particle function is given it (particles.wgsl `PIn`): where it is, its forward and up, and what a
-/// pixel of the output spans one metre in front of it (m; 2 tan(fov / 2) / the output's height).
+/// The camera as the particle pass is given it (particles.wgsl `PP`): where it is, its forward and up, and two sizes
+/// of a pixel one metre in front of it (m; 2 tan(fov / 2) / a height). `pixel`: a pixel of the output, a particle
+/// function's `PIn.pixel`. `traced_pixel`: a pixel of the translucency pass's grid (the traced pixels'), where that
+/// pass has one ray a pixel: a translucent particle thinner than two of them is drawn two wide and as much fainter
+/// (particles.wgsl `pixel_wide`); 0 where the pass has many rays a pixel (offline): the particles are drawn as they
+/// are.
 #[derive(Clone, Copy, Debug)]
 pub struct ParticleView {
     pub pos: [f32; 3],
     pub fwd: [f32; 3],
     pub up: [f32; 3],
     pub pixel: f32,
+    pub traced_pixel: f32,
 }
 
 impl ParticleView {
-    pub fn new(pos: [f32; 3], fwd: [f32; 3], up: [f32; 3], tan_half_fov: f32, height: u32) -> Self {
-        ParticleView { pos, fwd, up, pixel: 2.0 * tan_half_fov / height.max(1) as f32 }
+    /// `height`: the output's; `traced_height`: the translucency pass's grid's where it has one ray a pixel (live).
+    pub fn new(pos: [f32; 3], fwd: [f32; 3], up: [f32; 3], tan_half_fov: f32, height: u32, traced_height: Option<u32>) -> Self {
+        let of = |h: u32| 2.0 * tan_half_fov / h.max(1) as f32;
+        ParticleView { pos, fwd, up, pixel: of(height), traced_pixel: traced_height.map_or(0.0, of) }
     }
 }
 
@@ -427,7 +434,7 @@ impl Gpu {
         }
         let first = if p.fresh.replace(false) { 1.0 } else { 0.0 };
         let (cam, fwd, vu) = (view.pos, view.fwd, view.up);
-        let v = [cam[0], cam[1], cam[2], time, fwd[0], fwd[1], fwd[2], dt, rain, wetness, first, 0.0, vu[0], vu[1], vu[2], view.pixel];
+        let v = [cam[0], cam[1], cam[2], time, fwd[0], fwd[1], fwd[2], dt, rain, wetness, first, view.traced_pixel, vu[0], vu[1], vu[2], view.pixel];
         self.queue.write_buffer(&p.params, 0, bytemuck::cast_slice(&v));
         {
             let tw = pass_ts.map(|(q, i)| wgpu::ComputePassTimestampWrites { query_set: q, beginning_of_pass_write_index: Some(i), end_of_pass_write_index: Some(i + 1) });
