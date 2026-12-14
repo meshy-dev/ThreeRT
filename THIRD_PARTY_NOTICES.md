@@ -124,3 +124,17 @@ the AP0 / AP1 chromaticities, the blue-light-artifact-fix matrix, and the functi
 > WITHOUT LIMITING THE GENERALITY OF THE FOREGOING, THE ACADEMY SPECIFICALLY DISCLAIMS ANY REPRESENTATIONS OR WARRANTIES
 > WHATSOEVER RELATED TO PATENT OR OTHER INTELLECTUAL PROPERTY RIGHTS IN THE ACADEMY COLOR ENCODING SYSTEM, OR
 > APPLICATIONS THEREOF, HELD BY PARTIES OTHER THAN A.M.P.A.S.,WHETHER DISCLOSED OR UNDISCLOSED.
+
+### three.js: its tone mapping operators
+
+The operators `reinhard`, `cineon`, `aces-filmic`, `agx` and `neutral` of `renderer/src/post.rs` (`operators`; the
+same arithmetic in `renderer/shaders/live/post_optics.wgsl`, `tone_operator`) are written to give what three.js's
+renderers show under the tone mapping of that name, and take their constants from three.js r187
+(`src/renderers/shaders/ShaderChunk/tonemapping_pars_fragment.glsl.js`): the coefficients of the film curve, the two
+matrices and the rational fit of the ACES Filmic operator with its level of 1 / 0.6, the Rec.2020 matrices, AgX's inset
+and outset matrices, its range in stops and the polynomial of its curve, and the Neutral operator's two constants.
+That file names where three.js has them from: Reinhard et al. 2002; the film curve of Jim Hejl and Richard
+Burgess-Dawson; Stephen Hill's fit of the Academy's reference rendering; Troy Sobotka's AgX as Filament and Blender
+have it, with Benjamin Wrensch's polynomial; the Khronos PBR Neutral tone mapper; ITU-R BT.2407.
+
+    The MIT License. Copyright (c) 2010-2026 three.js authors. https://github.com/mrdoob/three.js

@@ -907,6 +907,8 @@ impl LiveCore {
             fogv: [self.sc.base.vol[0], self.sc.base.vol[2].max(1e-3), if self.sc.base.vol2[3] > 0.0 { self.sc.base.vol2[3] } else { FOG_REACH }, (self.sc.base.vol2[3] <= 0.0) as u32 as f32],
             fogt: [self.sc.base.vol2[0], self.sc.base.vol2[1], self.sc.base.vol2[2], 0.0],
             fogc: [fog_x, fog_y, fog_z, fog_phase],
+            tone: self.tone.tone,
+            grade: self.tone.grade,
         };
         g.queue.write_buffer(&self.targets.params, 0, bytemuck::bytes_of(&lp));
         // Custom WGSL post passes (`PostFunction`): prepared only when the scene binds active shaders in lit view.

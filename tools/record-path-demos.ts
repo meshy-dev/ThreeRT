@@ -130,6 +130,7 @@ async function main() {
   const renderer = new ThreeRTRenderer({
     antialias: true,
     preset: "cinematic",
+    look: "preset",
     rendering: { quality: "quality" },
   });
   renderer.setPixelRatio(window.devicePixelRatio || 1);
@@ -319,6 +320,7 @@ async function main() {
   const renderer = new ThreeRTRenderer({
     antialias: true,
     preset: "cinematic",
+    look: "preset",
     rendering: { quality: "balanced" },
   });
   renderer.setPixelRatio(window.devicePixelRatio || 1);
@@ -438,6 +440,7 @@ async function main() {
   const renderer = new ThreeRTRenderer({
     antialias: true,
     preset: "cinematic",
+    look: "preset",
     rendering: { quality: "quality" },
   });
   renderer.setPixelRatio(window.devicePixelRatio || 1);

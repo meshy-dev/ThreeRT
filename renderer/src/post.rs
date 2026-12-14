@@ -8,7 +8,8 @@
 //! - `Tonemapper`: the Academy's reference rendering as a structure (ACES 1.x RRT + ODT, AMPAS licence: working space
 //!   AP1, the "glow" and "red modifier", the 0.96 / 0.93 desaturations, the blue-light-artifact-fix matrix) around a
 //!   tone curve and a gamut expansion of our own whose free parameters are fitted to measurements of the look the
-//!   presets ask for.
+//!   presets ask for. That is the presets' operator; `tonemapper.type` names another (`operators`: none, and the
+//!   five curves three.js's renderers have, each to its definition there).
 //! - bloom: a sum of Gaussian blurs of the picture, one a stage (`bloom_stages`, `gaussian`). The live passes
 //!   approximate the same Gaussians on a 1/4 .. 1/128 image pyramid (Burt & Adelson 1983): `BloomPlan` is what they
 //!   do for a preset and an output size.
@@ -16,10 +17,11 @@
 //! - vignette (cos^4 law), chromatic aberration, film grain: own designs after the settings' public descriptions.
 //!
 //! The live passes (shaders/live.wgsl `lum_down` .. `post`) mirror `finish` step by step. They differ in two places:
-//! bloom, as said, and colour grading with the tone curve, which they read from a 3D table built here (`lut_coord`,
-//! live/targets.rs `tonemap_lut`). tools/post-live.ts measures the two against each other.
+//! bloom, as said, and colour grading with the film rendering's tone curve, which they read from a 3D table built
+//! here (`lut_coord`, live/targets.rs `tonemap_lut`; another operator they compute: `ToneUniforms`).
+//! tools/post-live.ts measures the two against each other.
 
-use crate::desc::{Exposure, LensFlare, PostPreset};
+use crate::desc::{Exposure, LensFlare, PostPreset, ToneOperator};
 use glam::{DMat3, DVec3, Mat3, Vec3};
 use rayon::prelude::*;
 use std::sync::OnceLock;
@@ -359,6 +361,94 @@ const SHADOWS_MAX: f32 = 0.09;
 const HIGHLIGHTS_MIN: f32 = 0.5;
 const HIGHLIGHTS_MAX: f32 = 1.0;
 
+// ------------------------------------------------------------------------------------------------ tone operators
+
+/// The tone operators three.js's renderers have (`ToneOperator`, all but the film rendering): exposed linear sRGB in,
+/// display-linear sRGB out, not clipped (the display clips). Each is its published definition with the constants
+/// three.js r187 renders with, so that what is shown through one is what three.js shows through it
+/// (`node tools/check-tone-mapping.ts` puts them against three.js's own shader functions):
+///
+/// - `Linear`: the picture as it is exposed;
+/// - `Reinhard`: x / (1 + x) per channel (Reinhard et al. 2002, their simple operator);
+/// - `Cineon`: the rational fit of a film stock's curve by Hejl and Burgess-Dawson, whose result is encoded for the
+///   display: taken back to linear by the power 2.2;
+/// - `AcesFilmic`: Hill's rational fit of the Academy's reference rendering between its two matrices, of the colour
+///   raised by 1 / 0.6 (three.js's choice of level);
+/// - `Agx`: Sobotka's rendering, in Rec.2020: the inset matrix, log2 over 16.5 stops about middle grey, the sigmoid
+///   as its sixth-degree polynomial fit, the outset matrix, the power 2.2;
+/// - `Neutral`: the Khronos PBR Neutral tone mapper: a toe that takes off a dielectric's 4 % floor, then the peak
+///   compressed from 0.76 toward 1, desaturating toward white.
+pub mod operators {
+    use crate::desc::ToneOperator;
+    use glam::{Mat3, Vec3};
+
+    const fn rows(m: [[f32; 3]; 3]) -> Mat3 {
+        Mat3::from_cols_array_2d(&[[m[0][0], m[1][0], m[2][0]], [m[0][1], m[1][1], m[2][1]], [m[0][2], m[1][2], m[2][2]]])
+    }
+
+    /// Hill's fit: linear sRGB to the rendering space with the reference rendering's desaturation, and back with the
+    /// output transform's.
+    const ACES_IN: Mat3 = rows([[0.59719, 0.35458, 0.04823], [0.07600, 0.90834, 0.01566], [0.02840, 0.13383, 0.83777]]);
+    const ACES_OUT: Mat3 = rows([[1.60475, -0.53108, -0.07367], [-0.10208, 1.10813, -0.00605], [-0.00327, -0.07276, 1.07602]]);
+    const ACES_LEVEL: f32 = 0.6;
+
+    /// Linear sRGB <-> linear Rec.2020 (ITU-R BT.2407), to the four places three.js has them.
+    const SRGB_TO_REC2020: Mat3 = rows([[0.6274, 0.3293, 0.0433], [0.0691, 0.9195, 0.0113], [0.0164, 0.0880, 0.8956]]);
+    const REC2020_TO_SRGB: Mat3 = rows([[1.6605, -0.5876, -0.0728], [-0.1246, 1.1329, -0.0083], [-0.0182, -0.1006, 1.1187]]);
+    const AGX_INSET: Mat3 = rows([
+        [0.856_627_153_315_983, 0.095_121_240_538_158_8, 0.048_251_606_145_858_3],
+        [0.137_318_972_929_847, 0.761_241_990_602_591, 0.101_439_036_467_562],
+        [0.111_898_212_999_95, 0.076_799_418_603_190_3, 0.811_302_368_396_859],
+    ]);
+    const AGX_OUTSET: Mat3 = rows([
+        [1.127_100_581_814_436_8, -0.110_606_643_096_603_23, -0.016_493_938_717_834_573],
+        [-0.141_329_763_498_438_3, 1.157_823_702_216_272, -0.016_493_938_717_834_257],
+        [-0.141_329_763_498_438_26, -0.110_606_643_096_602_94, 1.251_936_406_595_040_5],
+    ]);
+    /// log2 of middle grey less 10 stops, and plus 6.5.
+    const AGX_MIN_EV: f32 = -12.47393;
+    const AGX_MAX_EV: f32 = 4.026069;
+
+    /// The 4 % floor less which the Neutral operator starts to compress, and how fast what it compresses loses its
+    /// colour.
+    const NEUTRAL_START: f32 = 0.8 - 0.04;
+    const NEUTRAL_DESATURATION: f32 = 0.15;
+
+    pub fn apply(operator: ToneOperator, c: Vec3) -> Vec3 {
+        match operator {
+            // (The film rendering is `Tonemapper::apply`'s own: it needs the preset.)
+            ToneOperator::UeFilmic | ToneOperator::Linear => c,
+            ToneOperator::Reinhard => c / (Vec3::ONE + c),
+            ToneOperator::Cineon => {
+                let x = (c - 0.004).max(Vec3::ZERO);
+                ((x * (6.2 * x + 0.5)) / (x * (6.2 * x + 1.7) + 0.06)).powf(2.2)
+            }
+            ToneOperator::AcesFilmic => {
+                let v = ACES_IN * (c * (1.0 / ACES_LEVEL));
+                ACES_OUT * ((v * (v + 0.0245786) - 0.000090537) / (v * (0.983729 * v + 0.4329510) + 0.238081))
+            }
+            ToneOperator::Agx => {
+                let v = AGX_INSET * (SRGB_TO_REC2020 * c);
+                let x = ((v.max(Vec3::splat(1e-10)).map(f32::log2) - AGX_MIN_EV) / (AGX_MAX_EV - AGX_MIN_EV)).clamp(Vec3::ZERO, Vec3::ONE);
+                let (x2, x4) = (x * x, x * x * x * x);
+                let s = 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+                REC2020_TO_SRGB * (AGX_OUTSET * s).max(Vec3::ZERO).powf(2.2)
+            }
+            ToneOperator::Neutral => {
+                let floor = c.min_element();
+                let c = c - if floor < 0.08 { floor - 6.25 * floor * floor } else { 0.04 };
+                let peak = c.max_element();
+                if peak < NEUTRAL_START {
+                    return c;
+                }
+                let d = 1.0 - NEUTRAL_START;
+                let top = 1.0 - d * d / (peak + d - NEUTRAL_START);
+                (c * (top / peak)).lerp(Vec3::splat(top), 1.0 - 1.0 / (NEUTRAL_DESATURATION * (peak - top) + 1.0))
+            }
+        }
+    }
+}
+
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -385,7 +475,15 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
 ///    desaturation, back to linear sRGB (adapted to D65).
 ///
 /// Against the measured table of the previous look (6 657 colours): mean CIE dE2000 0.19, 99th percentile 1.1.
+///
+/// That is the operator the presets have (`tonemapper.type` "ue-filmic"). Under another (`operators`), steps 1 to 3
+/// are the same and the graded colour, back in linear sRGB, goes through that operator: the gamut expansion and the
+/// blue correction are the film rendering's and are not read.
 pub struct Tonemapper {
+    operator: ToneOperator,
+    /// White balance or grading is on (neither: another operator is given the colour as it came).
+    worked: bool,
+    ap1_to_srgb: Mat3,
     wb_to_ap1: Mat3,
     ap1_to_ap0: Mat3,
     ap0_to_ap1: Mat3,
@@ -422,7 +520,11 @@ impl Tonemapper {
         let blue = ap0_to_ap1 * (DMat3::IDENTITY * (1.0 - t) + rows(BLUE_LIGHT_FIX_AP0) * t) * ap1_to_ap0;
         let v = |c: crate::desc::Rgb| Vec3::from(c.0);
         let one = Vec3::ONE;
+        let graded = v(g.saturation) != one || v(g.contrast) != one || v(g.shadows_gain) != one || v(g.highlights_gain) != one;
         Tonemapper {
+            operator: p.tonemapper.operator,
+            worked: graded || g.white_temp != 6500.0 || g.white_tint != 0.0,
+            ap1_to_srgb: to_f32(ap1_to_srgb),
             wb_to_ap1: to_f32(srgb_to_ap1 * white_balance(g.white_temp, g.white_tint)),
             ap1_to_ap0: to_f32(ap1_to_ap0),
             ap0_to_ap1: to_f32(ap0_to_ap1),
@@ -437,7 +539,7 @@ impl Tonemapper {
             contrast: v(g.contrast),
             shadows_gain: v(g.shadows_gain),
             highlights_gain: v(g.highlights_gain),
-            graded: v(g.saturation) != one || v(g.contrast) != one || v(g.shadows_gain) != one || v(g.highlights_gain) != one,
+            graded,
         }
     }
 
@@ -491,12 +593,18 @@ impl Tonemapper {
     }
 
     /// Exposed linear sRGB scene colour -> display-referred linear sRGB (before the sRGB encoding; not clipped at 1:
-    /// the curve's top is `ToneCurve::white`).
+    /// the film curve's top is `ToneCurve::white`, and the display clips what an operator leaves above 1).
     pub fn apply(&self, linear: Vec3) -> Vec3 {
         let c = if linear.is_finite() { linear.max(Vec3::ZERO) } else { Vec3::ZERO };
+        if self.operator != ToneOperator::UeFilmic && !self.worked {
+            return operators::apply(self.operator, c).max(Vec3::ZERO);
+        }
         let mut a = self.wb_to_ap1 * c;
         if self.graded {
             a = self.grade(a.max(Vec3::ZERO));
+        }
+        if self.operator != ToneOperator::UeFilmic {
+            return operators::apply(self.operator, (self.ap1_to_srgb * a).max(Vec3::ZERO)).max(Vec3::ZERO);
         }
         a = self.sweeten(a);
         // Gamut expansion: by (1 - exp(-(L / L0)^2)) (1 - exp(-(d / d0)^2)), L the luminance and d the colour's
@@ -510,6 +618,41 @@ impl Tonemapper {
         let v = (self.pre * (self.blue * a).max(Vec3::ZERO)).max(Vec3::ZERO);
         let t = Vec3::new(self.curve.at(v.x), self.curve.at(v.y), self.curve.at(v.z));
         (self.post * t).max(Vec3::ZERO)
+    }
+}
+
+/// What the live final pass has of a `Tonemapper` (live.wgsl `post`, `tone_mapped`): the film rendering it reads
+/// from the colour table (`tonemap_lut`); any other operator it computes, as `apply` does.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ToneUniforms {
+    /// The operator (0: the film rendering, from the table; then `ToneOperator`'s order: linear, Reinhard, Cineon,
+    /// ACES Filmic, AgX, Neutral), white balance or grading is on (1), grading is (1), -.
+    pub tone: [u32; 4],
+    /// For an operator that is computed: rows 0 .. 2 of white balance into the grading space (w: that space's
+    /// luminance weights), saturation, contrast, the shadows' gain, the highlights', rows 0 .. 2 of the way back to
+    /// linear sRGB.
+    pub grade: [[f32; 4]; 10],
+}
+
+impl Tonemapper {
+    pub fn uniforms(&self) -> ToneUniforms {
+        let row = |m: Mat3, k: usize, w: f32| [m.row(k).x, m.row(k).y, m.row(k).z, w];
+        let v = |c: Vec3| [c.x, c.y, c.z, 0.0];
+        ToneUniforms {
+            tone: [self.operator as u32, self.worked as u32, self.graded as u32, 0],
+            grade: [
+                row(self.wb_to_ap1, 0, self.luma.x),
+                row(self.wb_to_ap1, 1, self.luma.y),
+                row(self.wb_to_ap1, 2, self.luma.z),
+                v(self.saturation),
+                v(self.contrast),
+                v(self.shadows_gain),
+                v(self.highlights_gain),
+                row(self.ap1_to_srgb, 0, 0.0),
+                row(self.ap1_to_srgb, 1, 0.0),
+                row(self.ap1_to_srgb, 2, 0.0),
+            ],
+        }
     }
 }
 
@@ -1299,6 +1442,46 @@ mod tests {
             n += 1;
         }
         assert!(sum / (n as f32) < 2.0 / 255.0, "colours off by {} on average", sum / n as f32);
+    }
+
+    /// The operators that are three.js's give what its own shader functions give (three.js r187, evaluated in its
+    /// WebGL renderer on an Apple M4: tools/check-tone-mapping.ts, which checks 1243 colours), and take a preset's
+    /// white balance and grading in front of them.
+    #[test]
+    fn the_operators_of_threejs_give_what_its_functions_give() {
+        let colours = [[0.0, 0.0, 0.0], [0.18, 0.18, 0.18], [1.0, 1.0, 1.0], [4.0, 4.0, 4.0], [0.8, 0.2, 0.05], [0.02, 0.3, 2.5], [6.0, 0.5, 0.1], [0.5, 0.0, 1.5]];
+        #[rustfmt::skip]
+        let theirs: [(&str, [[f32; 3]; 8]); 6] = [
+            ("linear", [[0.0, 0.0, 0.0], [0.18, 0.18, 0.18], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [0.8, 0.2, 0.05], [0.02, 0.3, 1.0], [1.0, 0.5, 0.1], [0.5, 0.0, 1.0]]),
+            ("reinhard", [[0.0, 0.0, 0.0], [0.152542368, 0.152542368, 0.152542368], [0.5, 0.5, 0.5], [0.8, 0.8, 0.8], [0.444444478, 0.166666672, 0.0476190522], [0.019607842, 0.230769247, 0.714285731], [0.857142925, 0.333333343, 0.0909090862], [0.333333343, 0.0, 0.600000024]]),
+            ("cineon", [[0.0, 0.0, 0.0], [0.225399718, 0.225399718, 0.225399718], [0.683541715, 0.683541715, 0.683541715], [0.901861966, 0.901861966, 0.901861966], [0.628930151, 0.249929413, 0.04278161], [0.00747052487, 0.355247825, 0.85008359], [0.932817221, 0.500699162, 0.115605325], [0.500699162, 0.0, 0.768924832]]),
+            ("aces-filmic", [[0.0, 0.0, 0.0], [0.21310547, 0.21310544, 0.213103324], [0.763397455, 0.763397515, 0.763389826], [0.952236831, 0.952236772, 0.952227294], [0.781403303, 0.27479592, 0.0644127056], [0.203743041, 0.395933002, 0.934437335], [1.0, 0.721651614, 0.371762991], [0.639613271, 0.0, 0.872271895]]),
+            ("agx", [[0.0, 0.0, 0.0], [0.21454826, 0.214502454, 0.214499176], [0.590224802, 0.590138316, 0.590099752], [0.861015797, 0.860910118, 0.860840678], [0.584600151, 0.251714736, 0.122931547], [0.208185121, 0.442286879, 0.895606697], [1.0, 0.584108233, 0.425821394], [0.440742493, 0.216959909, 0.769342601]]),
+            ("neutral", [[0.0, 0.0, 0.0], [0.140000015, 0.140000015, 0.140000015], [0.869090974, 0.869090974, 0.869090974], [0.983255744, 0.983255744, 0.983255744], [0.765496194, 0.165608719, 0.015636852], [0.180227503, 0.269468695, 0.97064966], [0.989411831, 0.466351569, 0.428310841], [0.362267524, 0.0727890357, 0.941224515]]),
+        ];
+        for (name, rows) in theirs {
+            let mut p = preset();
+            p.tonemapper = serde_json::from_value(serde_json::json!({ "type": name })).unwrap();
+            let tm = Tonemapper::new(&p);
+            for (c, want) in colours.iter().zip(rows) {
+                // (As a display has both: three.js's functions clip where ours leave it to the display.)
+                let got = tm.apply(Vec3::from(*c)).clamp(Vec3::ZERO, Vec3::ONE);
+                assert!((got - Vec3::from(want)).abs().max_element() < 5e-5, "{name} of {c:?}: {got}, three.js {want:?}");
+            }
+            // A scene lit by a 3000 K lamp rendered white turns blue under any of them, and black stays black.
+            p.color_grading.white_temp = 3000.0;
+            let warm = Tonemapper::new(&p);
+            let (lit, balanced) = (tm.apply(Vec3::splat(0.18)), warm.apply(Vec3::splat(0.18)));
+            assert!(balanced.z > lit.z && balanced.x < lit.x, "{name}: {lit} under 3000 K {balanced}");
+            assert_eq!(warm.apply(Vec3::ZERO), Vec3::ZERO);
+        }
+        // The film rendering is the one a preset without a `tonemapper` has, and the one "ue-filmic" names.
+        let named: PostPreset = serde_json::from_value(serde_json::json!({ "tonemapper": { "type": "ue-filmic", "slope": 0.88 }, "colorGrading": {}, "bloom": { "intensity": 0, "threshold": -1, "sizeScale": 4, "sizes": [], "tints": [] }, "vignette": 0, "autoExposure": { "lowPercent": 10, "highPercent": 90, "histogramLogMin": -10, "histogramLogMax": 20 } })).unwrap();
+        let mut plain = named.clone();
+        plain.tonemapper = Default::default();
+        assert_eq!(named.tonemapper, plain.tonemapper);
+        assert_eq!(Tonemapper::new(&named).uniforms().tone[0], 0);
+        assert!(serde_json::from_value::<crate::desc::ToneMapping>(serde_json::json!({ "type": "filmic" })).is_err(), "a name that is none of them is an error");
     }
 
     #[test]

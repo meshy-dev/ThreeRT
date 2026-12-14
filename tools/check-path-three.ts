@@ -30,6 +30,10 @@
 //      round ends; dashes, each end's colour (from one to the other with a `LineMaterial`, each over its half with
 //      a `Line2NodeMaterial`); a width in the world's units as round tubes, dashed as flat bands; what changes
 //      while running.
+//   9. Thin lines: `THREE.Line`, `LineSegments` and `LineLoop`, one pixel of the picture wide.
+//  10. The picture's look: three.js's by default (no tone mapping, in which `toneMappingExposure` does not count, no
+//      bloom, no vignette), and a tone mapping and its exposure set while running, each against what three.js's
+//      own shader functions give for the same colours; a material's `toneMapped: false`.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -200,7 +204,7 @@ const sStats = inspectPng(sampleShot, 960, 540);
   }
 }
 console.log(
-  `[check:path] 1/9 studio showcase OK: ${sampleShot} (960x540, lum=[${sStats.minLum},${sStats.maxLum}], mean=${sStats.meanLum.toFixed(1)})`
+  `[check:path] 1/10 studio showcase OK: ${sampleShot} (960x540, lum=[${sStats.minLum},${sStats.maxLum}], mean=${sStats.meanLum.toFixed(1)})`
 );
 
 // A script that throws as it is set up: the host says what was thrown and exits 1. (It ended on a fault: its page was
@@ -345,7 +349,7 @@ if (changedPixels < 250) {
   );
 }
 console.log(
-  `[check:path] 2/9 SkinnedMesh + SkyAtmosphere + WGSL material fn + pick() OK: ${changedPixels} deformed character pixels between t=0.0s and t=0.35s`
+  `[check:path] 2/10 SkinnedMesh + SkyAtmosphere + WGSL material fn + pick() OK: ${changedPixels} deformed character pixels between t=0.0s and t=0.35s`
 );
 
 // 3. Official THREE.HDRLoader + equirectangular .hdr environment IBL
@@ -410,7 +414,7 @@ main().catch((err) => { console.error(err); throw err; });
 runShot(bin, rt, hdrJs, hdrShot, ["--size", "640x360@1", "--spp", "4", "--frames", "8"], outDir);
 const hStats = inspectPng(hdrShot, 640, 360);
 console.log(
-  `[check:path] 3/9 THREE.HDRLoader (.hdr RGBE) environment IBL OK: ${hdrShot} (640x360, lum=[${hStats.minLum},${hStats.maxLum}], mean=${hStats.meanLum.toFixed(1)})`
+  `[check:path] 3/10 THREE.HDRLoader (.hdr RGBE) environment IBL OK: ${hdrShot} (640x360, lum=[${hStats.minLum},${hStats.maxLum}], mean=${hStats.meanLum.toFixed(1)})`
 );
 
 // 4. three.js node materials (TSL) compiled into material functions
@@ -571,7 +575,9 @@ expectColour("a uniform changed while running (green -> magenta)", at(3, 0), [0,
 expectColour("a slot that is not compiled leaves the standard material (yellow)", at(4, 0), [0, 1]);
 expectColour("uv().y read by a node, above the middle (green)", at(0, 1, 0, 0.17), [1]);
 expectColour("uv().y read by a node, below the middle (blue)", at(0, 1, 0, -0.17), [2]);
-expectColour("a lookup scaled along v, at the top (the first row: red)", at(1, 1, 0, 0.24), [0]);
+// (Toward the top the panel turns blue: the engine has no nearest filter, and the lookup ends half way between the
+// two rows. three.js, with the texture's NearestFilter, draws the whole panel red.)
+expectColour("a lookup scaled along v, above the middle (the first row: red)", at(1, 1, 0, 0.1), [0]);
 expectColour("a lookup scaled along v, at the bottom (the first row: red)", at(1, 1, 0, -0.24), [0]);
 expectColour("an unlit type's colorNode, with no light on it (cyan)", at(2, 1), [1, 2]);
 expectColour("a fragmentNode (magenta)", at(3, 1), [0, 2]);
@@ -668,7 +674,7 @@ expectColour("vertex colours read by a node, the right vertices' (blue)", at(0, 
 expectColour("a colour node times the vertex colours of a material with vertexColors, the right (green)", at(1, 2, 0.27), [1]);
 expectColour("vertex colours read on a geometry that has none (white)", at(2, 2), [0, 1, 2]);
 tslShot = join(outDir, "tsl.png");
-console.log(`[check:path] 4/9 node materials (TSL) as material functions OK: ${tslShot} (constant, wgslFn, texture rows, live uniform, dropped slot, the direction of v, shown colours, the object's own space, positionNode, rayTraced; and in tsl-inputs.png the copy's index, per-instance attributes, vertex colours)`);
+console.log(`[check:path] 4/10 node materials (TSL) as material functions OK: ${tslShot} (constant, wgslFn, texture rows, live uniform, dropped slot, the direction of v, shown colours, the object's own space, positionNode, rayTraced; and in tsl-inputs.png the copy's index, per-instance attributes, vertex colours)`);
 
 // 5. THREE.Sprite: the sprites of a material as one particle system of the engine. Nothing lights the scene: what is
 // seen of a sprite is its material's colour. The panels' grid is the one above (five columns, rows of 0.8).
@@ -778,7 +784,7 @@ expectDark("a size on screen, past its size", at(3, 2, 0.42));
 // (0.3 x 0.1 under a parent of twice the size: 0.6 wide, 0.2 tall; the parent's turn is not the sprite's.)
 expectColour("a sprite under a parent twice the size, its side (red)", at(4, 2, 0.2), [0]);
 expectDark("a sprite under a parent twice the size, above it", at(4, 2, 0, 0.27));
-console.log(`[check:path] 5/9 THREE.Sprite as particle systems OK: ${tslShot} (a surface and a blended one, size, anchor, turn, coming, going, moving, hiding and turning while running, a map's directions, a size on screen, a parent's scale)`);
+console.log(`[check:path] 5/10 THREE.Sprite as particle systems OK: ${tslShot} (a surface and a blended one, size, anchor, turn, coming, going, moving, hiding and turning while running, a map's directions, a size on screen, a parent's scale)`);
 
 
 // 6. Sprite node materials: the quads placed by the material's nodes, compiled into a particle function. The same
@@ -931,7 +937,7 @@ expectDark("a quad cut out by its opacityNode, the half cut", at(2, 3, 0.17));
 expectColour("an attribute changed while running (blue -> green)", at(3, 3), [1]);
 expectColour("a count changed while running, the first quad (white)", at(4, 3, 0, -0.2), [0, 1, 2]);
 expectColour("a count changed while running, the second quad (white)", at(4, 3, 0, 0.2), [0, 1, 2]);
-console.log(`[check:path] 6/9 sprite node materials as particle functions OK: ${tslShot} (attributes and the index of each instance, scale and turn, userData of each object, a parent, a mesh's and an instanced mesh's quads, an instanced geometry, a size on screen, range(), blended and cut out, a uniform, userData, an attribute and a count changed while running)`);
+console.log(`[check:path] 6/10 sprite node materials as particle functions OK: ${tslShot} (attributes and the index of each instance, scale and turn, userData of each object, a parent, a mesh's and an instanced mesh's quads, an instanced geometry, a size on screen, range(), blended and cut out, a uniform, userData, an attribute and a count changed while running)`);
 
 
 // 7. Points: a `THREE.Points` drawn as a quad each point of three.js's size (a `PointsMaterial`, and a points node
@@ -1079,7 +1085,7 @@ expectColour("a size of each vertex, the small one (yellow)", at(3, 3), [0, 1]);
 expectDark("a size of each vertex, the small one, past its size", at(3, 3, 0.17));
 expectColour("a vertex lifted by a positionNode's uniform changed while running, where it is (red: the object's origin)", at(4, 3), [0]);
 expectDark("a vertex lifted while running, where it was", at(4, 3, 0, -0.41));
-console.log(`[check:path] 7/9 points OK: ${tslShot} (a THREE.Points' vertex colours, attenuated and pixel sizes, a picture's directions, a point moved, the drawRange and a size changed while running; a points node material on a sprite and a mesh; nodes on a THREE.Points: a colour, vertexColors, a size of each vertex, a positionNode)`);
+console.log(`[check:path] 7/10 points OK: ${tslShot} (a THREE.Points' vertex colours, attenuated and pixel sizes, a picture's directions, a point moved, the drawRange and a size changed while running; a points node material on a sprite and a mesh; nodes on a THREE.Points: a colour, vertexColors, a size of each vertex, a positionNode)`);
 
 // 8. Fat lines: `LineSegments2` and `Line2` with a `LineMaterial` and a `Line2NodeMaterial`. The same grid, nothing
 // lights the scene. (At 640 x 360 and 30 degrees a pixel is 0.00893 of the panels' units where they are: a width of
@@ -1267,7 +1273,7 @@ tslPng = PNG.sync.read(readFileSync(tslShot));
     dark(`a segment that goes away, its ${end} end: past 24 pixels`, at(4, 3, dx, 0.14));
   }
 }
-console.log(`[check:path] 8/9 lines OK: ${tslShot} (widths in pixels and of the world, round ends and joints, dashes, each end's colour by both materials, a segment that goes away and one through the near plane, and an end, the drawn count, a width and the dashes changed while running)`);
+console.log(`[check:path] 8/10 lines OK: ${tslShot} (widths in pixels and of the world, round ends and joints, dashes, each end's colour by both materials, a segment that goes away and one through the near plane, and an end, the drawn count, a width and the dashes changed while running)`);
 
 // 9. Thin lines: `THREE.Line`, `LineSegments` and `LineLoop`, one pixel of the picture wide. The same grid, nothing
 // lights the scene; the renderer's pixel ratio is 2, so the picture is 1280 x 720 and a line half a logical pixel.
@@ -1419,5 +1425,86 @@ if (tslPng.width !== 1280 || tslPng.height !== 720) throw new Error(`${tslShot}:
   lit("a GridHelper, its middle line (red)", at(4, 1, 0.15, 0), [0]);
   lit("a GridHelper, a line of its border (green)", at(4, 1, 0.15, 0.3), [1]);
   dark("a GridHelper, between its lines", at(4, 1, 0.15, 0.15));
-  console.log(`[check:path] 9/9 thin lines OK: ${tslShot} (a Line, a LineSegments, a LineLoop, an index, dashes, the geometry's colours, a GridHelper, a drawRange and a vertex changed while running; one pixel of the picture wide at a pixel ratio of 2 whatever the material's linewidth, measured ${widths.map((w) => w.toFixed(2)).join(", ")})`);
+  console.log(`[check:path] 9/10 thin lines OK: ${tslShot} (a Line, a LineSegments, a LineLoop, an index, dashes, the geometry's colours, a GridHelper, a drawRange and a vertex changed while running; one pixel of the picture wide at a pixel ratio of 2 whatever the material's linewidth, measured ${widths.map((w) => w.toFixed(2)).join(", ")})`);
+}
+
+// 10. The picture's look. Eight unlit panels of the colours renderer/src/post.rs's unit test has (so what three.js's
+// own functions give for them is known: tools/check-tone-mapping.ts), in a scene nothing lights. First with the
+// renderer as it is made and an exposure of 3, which three.js does not apply without a tone mapping; then, half as
+// bright, with a linear tone mapping and with AgX, each with an exposure of 2, set while running. Two grey panels,
+// one at the middle and one in a corner: no vignette. Beside the panel of four times white: no bloom. A grey panel
+// whose material is not tone mapped: the exposure leaves it as it is.
+{
+  const COLOURS = [[0, 0, 0], [0.18, 0.18, 0.18], [1, 1, 1], [4, 4, 4], [0.8, 0.2, 0.05], [0.02, 0.3, 2.5], [6, 0.5, 0.1], [0.5, 0, 1.5]];
+  // three.js r187's AgXToneMapping of them (display-linear; an Apple M4's WebGL).
+  const AGX = [[0, 0, 0], [0.21454826, 0.214502454, 0.214499176], [0.590224802, 0.590138316, 0.590099752], [0.861015797, 0.860910118, 0.860840678], [0.584600151, 0.251714736, 0.122931547], [0.208185121, 0.442286879, 0.895606697], [1, 0.584108233, 0.425821394], [0.440742493, 0.216959909, 0.769342601]];
+  const encoded = (v: number) => Math.round(255 * (v < 0.0031308 ? v * 12.92 : 1.055 * Math.min(v, 1) ** (1 / 2.4) - 0.055));
+  const script = (scale: number, running: string) => `
+import * as THREE from "three";
+import { ThreeRTRenderer } from "@threert/three";
+
+const renderer = new ThreeRTRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.toneMappingExposure = 3;
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+const camera = new THREE.PerspectiveCamera(30, window.innerWidth / window.innerHeight, 0.1, 100);
+camera.position.set(0, 0, 6);
+camera.lookAt(0, 0, 0);
+const panel = (colour, x, y, size, toneMapped = true) => {
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(size, size), new THREE.MeshBasicMaterial({ color: new THREE.Color().setRGB(colour[0] * ${scale}, colour[1] * ${scale}, colour[2] * ${scale}), toneMapped }));
+  mesh.position.set(x, y, 0);
+  scene.add(mesh);
+};
+${JSON.stringify(COLOURS)}.forEach((colour, k) => panel(colour, (k - 3.5) * 0.62, 0, 0.5));
+panel([0.5, 0.5, 0.5], 0, 0.9, 0.3);
+panel([0.5, 0.5, 0.5], 2.6, 1.4, 0.3);
+panel([0.5, 0.5, 0.5], -2.6, 1.4, 0.3, false);
+let frame = 0;
+renderer.setAnimationLoop(() => {
+  if (frame === 6) { ${running} }
+  renderer.render(scene, camera);
+  frame++;
+});
+`;
+  const halfH = 6 * Math.tan((15 * Math.PI) / 180);
+  const pixel = (x: number, y: number): [number, number] => [Math.round((x / (halfH * (640 / 360)) * 0.5 + 0.5) * 640), Math.round((-y / halfH * 0.5 + 0.5) * 360)];
+  // (`grey`: what the grey panels show; `untoned`: the one that is not tone mapped. NaN: not looked at.)
+  const shots: [name: string, scale: number, running: string, grey: number, untoned: number, want: number[][]][] = [
+    ["look-default", 1, "", 0.5, 0.5, COLOURS.map((c) => c.map(encoded))],
+    ["look-linear", 0.5, "renderer.toneMapping = THREE.LinearToneMapping; renderer.toneMappingExposure = 2;", 0.5, 0.25, COLOURS.map((c) => c.map(encoded))],
+    ["look-agx", 0.5, "renderer.toneMapping = THREE.AgXToneMapping; renderer.toneMappingExposure = 2;", NaN, NaN, AGX.map((c) => c.map(encoded))],
+  ];
+  const read: string[] = [];
+  for (const [name, scale, running, grey, untoned, want] of shots) {
+    const js = join(outDir, `verify-${name}.js`);
+    const shot = join(outDir, `${name}.png`);
+    await bundleScript(script(scale, running), js);
+    runShot(bin, rt, js, shot, ["--size", "640x360@1", "--spp", "4", "--frames", "30"], outDir);
+    const png = PNG.sync.read(readFileSync(shot));
+    // The mean of the nine by nine pixels about a place.
+    const mean = (x: number, y: number): number[] => {
+      const [cx, cy] = pixel(x, y);
+      const sum = [0, 0, 0];
+      for (let py = cy - 4; py <= cy + 4; py++) for (let px = cx - 4; px <= cx + 4; px++) for (let k = 0; k < 3; k++) sum[k] += png.data[(py * png.width + px) * 4 + k]!;
+      return sum.map((v) => v / 81);
+    };
+    want.forEach((w, k) => {
+      const got = mean((k - 3.5) * 0.62, 0);
+      if (got.some((v, c) => Math.abs(v - w[c]!) > 1)) throw new Error(`${shot}: the panel of ${COLOURS[k]!.map((v) => v * scale).join(", ")}: expected rgb(${w.join(", ")}) as three.js shows it, got rgb(${got.map((v) => v.toFixed(1)).join(", ")})`);
+    });
+    if (!Number.isNaN(grey)) {
+      const [middle, corner] = [mean(0, 0.9), mean(2.6, 1.4)];
+      if (middle.some((v, c) => Math.abs(v - encoded(grey)) > 1 || Math.abs(v - corner[c]!) > 1)) throw new Error(`${shot}: a grey panel at the middle reads ${middle.map((v) => v.toFixed(1)).join(", ")} and in the corner ${corner.map((v) => v.toFixed(1)).join(", ")}: expected ${encoded(grey)} at both (no vignette)`);
+      // Between the panel of four times white and the one beside it (0.06 from each: 6.7 pixels).
+      const beside = mean((3 - 3.5) * 0.62 + 0.31, 0.2);
+      if (Math.max(...beside) > 1) throw new Error(`${shot}: beside the panel of four times white: expected nothing (no bloom), got rgb(${beside.map((v) => v.toFixed(1)).join(", ")})`);
+    }
+    if (!Number.isNaN(untoned)) {
+      const got = mean(-2.6, 1.4);
+      if (got.some((v) => Math.abs(v - encoded(untoned)) > 1)) throw new Error(`${shot}: the grey panel that is not tone mapped: expected ${encoded(untoned)} (its colour, whatever the exposure), got rgb(${got.map((v) => v.toFixed(1)).join(", ")})`);
+    }
+    read.push(shot);
+  }
+  console.log(`[check:path] 10/10 the picture's look OK: ${read.join(", ")} (as the renderer is made: no tone mapping, an exposure that does not count, no vignette, no bloom; a linear tone mapping and AgX with an exposure of 2 set while running: eight colours each as three.js's own functions give them, within one 8-bit step; a material that is not tone mapped keeps its colour under the exposure)`);
 }

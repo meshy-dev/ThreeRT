@@ -186,6 +186,10 @@ struct LiveParams {
     fogt: [f32; 4],
     /// The volume's cells across, down and along the view (`layout::fog_grid`); the quarter of them lit this frame.
     fogc: [u32; 4],
+    /// The tone operator and, for one the final pass computes, the colour grading in front of it
+    /// (`post::ToneUniforms`).
+    tone: [u32; 4],
+    grade: [[f32; 4]; 10],
 }
 
 /// Resampling candidates a vertex the camera sees takes from its pixel's light tile, beside the kernel's RIS_M
@@ -413,6 +417,8 @@ pub struct LiveCore {
     last_frame: Instant,
     /// The post preset the LUT / bloom / grain settings were built from (scenes may override it).
     post_key: String,
+    /// The tone mapper of `post_key` as the final pass has it.
+    tone: post::ToneUniforms,
     /// Traced / output resolution (UE screen percentage); the temporal pass upsamples below 1.
     pub render_scale: f32,
     /// Adjust `render_scale` to the frame budget (`govern_resolution`).
@@ -702,7 +708,7 @@ impl LiveCore {
         let mut core = LiveCore {
             kernel: None,
             more_features: Default::default(),
-            reconstructor, frame_gen, quality: Quality::Native, latency: Latency::Auto, rendering_control: None, pending_emitters: vec![], weights_dirty: true, weights: None, slot_used: false, flipped: vec![], top_builds: 0, particle_spawns: Default::default(), grid_sources: Default::default(), g, passes, targets, sc, view, adapted_exposure, env, presets: presets.to_path_buf(), assets: assets.to_path_buf(), w, h, seq: 0, aspect: w as f32 / h as f32, cam, prev_cam: cam, prev_cam_vel: glam::Vec3::ZERO, prev_cam_ang_vel: glam::Vec3::ZERO, prev_cam_zoom_vel: 0.0, prev_cam_dt: 0.0, prev_cam_time: 0.0, frame: 0, history_len: 0.0, reset: true, bloom: Default::default(), vignette: 0.0, post: [0.0; 4], lens: [0.0; 4], lens2: [0.0; 4], lens3: [1.0, 1.0, 1.0, 0.0], post_fx: None, post_shaders: vec![], blur: (0.0, 0.0), inflight: Default::default(), gpu_ms: 0.0, gpu_frame: 0, gpu_trace_ms: 0.0, gpu_fg_ms: 0.0, edit_ms: 0.0, instanced_ms: 0.0, build_ms: 0.0, edit_split: EditSplit::default(), rebuild_ms: 0.0, fallback: None, fallbacks: 0, bounces: 4, rays: true, direct_pass: std::env::var("THREERT_DIRECT_PASS").map_or(true, |v| v != "0"), light_reuse: std::env::var("THREERT_LIGHT_REUSE").map_or(true, |v| v != "0"), indirect_reuse: std::env::var("THREERT_INDIRECT_REUSE").map_or(true, |v| v != "0"), adaptive_cache: std::env::var("THREERT_ADAPTIVE_CACHE").map_or(true, |v| v != "0"), adaptive_guides: std::env::var("THREERT_ADAPTIVE_GUIDES").map_or(true, |v| v != "0"), adaptive_direct: std::env::var("THREERT_ADAPTIVE_DIRECT").map_or(true, |v| v != "0"), adaptive_finish: std::env::var("THREERT_ADAPTIVE_FINISH").map_or(true, |v| v != "0"), fast_bounce: std::env::var("THREERT_FAST_BOUNCE").map_or(true, |v| v != "0"), fuse_passes: std::env::var("THREERT_FUSE").map_or(true, |v| v != "0"), adaptive_indirect: std::env::var("THREERT_ADAPTIVE_INDIRECT").map_or(true, |v| v != "0"), lreuse_cap: 0, lreuse_fresh: true, ireuse_fresh: true, view_mode: std::env::var("THREERT_VIEW_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0), fixed_dt: None, triangles, scene_name, time: 0.0, frame_dt: 1.0 / 60.0, last_frame: Instant::now(), post_key: String::new(), render_scale: 1.0, dynamic_res: false, min_scale: MIN_SCALE, display_scale: 1.0, over_budget: (0, 0), born: Instant::now(), governed: Instant::now(), profile, timer, cache, kernel_bg, tl_kernel_bg, emitters_moved: false, emitters_reweigh: false,  pose_spans: vec![], vertex_spans: vec![], vertex_ran: false, pose_reposed: false, inst_moving: vec![], inst_moved: false, prev_isz: (0, 0), prev_decoupled: false, prev_fog: false, light_tiles: None, lit_changed: 0, cache_born: 0, spark_lights: false, shown_spp: 1, cpu_skin_ms: 0.0, cpu_upload_ms: 0.0, gpu_blas_ms: 0.0, cpu_wait_ms: 0.0, pending_wait_ms: 0.0, guard_trips: guard_read.as_ref().map(|_| 0), guard_read };
+            reconstructor, frame_gen, quality: Quality::Native, latency: Latency::Auto, rendering_control: None, pending_emitters: vec![], weights_dirty: true, weights: None, slot_used: false, flipped: vec![], top_builds: 0, particle_spawns: Default::default(), grid_sources: Default::default(), g, passes, targets, sc, view, adapted_exposure, env, presets: presets.to_path_buf(), assets: assets.to_path_buf(), w, h, seq: 0, aspect: w as f32 / h as f32, cam, prev_cam: cam, prev_cam_vel: glam::Vec3::ZERO, prev_cam_ang_vel: glam::Vec3::ZERO, prev_cam_zoom_vel: 0.0, prev_cam_dt: 0.0, prev_cam_time: 0.0, frame: 0, history_len: 0.0, reset: true, bloom: Default::default(), vignette: 0.0, post: [0.0; 4], lens: [0.0; 4], lens2: [0.0; 4], lens3: [1.0, 1.0, 1.0, 0.0], post_fx: None, post_shaders: vec![], blur: (0.0, 0.0), inflight: Default::default(), gpu_ms: 0.0, gpu_frame: 0, gpu_trace_ms: 0.0, gpu_fg_ms: 0.0, edit_ms: 0.0, instanced_ms: 0.0, build_ms: 0.0, edit_split: EditSplit::default(), rebuild_ms: 0.0, fallback: None, fallbacks: 0, bounces: 4, rays: true, direct_pass: std::env::var("THREERT_DIRECT_PASS").map_or(true, |v| v != "0"), light_reuse: std::env::var("THREERT_LIGHT_REUSE").map_or(true, |v| v != "0"), indirect_reuse: std::env::var("THREERT_INDIRECT_REUSE").map_or(true, |v| v != "0"), adaptive_cache: std::env::var("THREERT_ADAPTIVE_CACHE").map_or(true, |v| v != "0"), adaptive_guides: std::env::var("THREERT_ADAPTIVE_GUIDES").map_or(true, |v| v != "0"), adaptive_direct: std::env::var("THREERT_ADAPTIVE_DIRECT").map_or(true, |v| v != "0"), adaptive_finish: std::env::var("THREERT_ADAPTIVE_FINISH").map_or(true, |v| v != "0"), fast_bounce: std::env::var("THREERT_FAST_BOUNCE").map_or(true, |v| v != "0"), fuse_passes: std::env::var("THREERT_FUSE").map_or(true, |v| v != "0"), adaptive_indirect: std::env::var("THREERT_ADAPTIVE_INDIRECT").map_or(true, |v| v != "0"), lreuse_cap: 0, lreuse_fresh: true, ireuse_fresh: true, view_mode: std::env::var("THREERT_VIEW_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0), fixed_dt: None, triangles, scene_name, time: 0.0, frame_dt: 1.0 / 60.0, last_frame: Instant::now(), post_key: String::new(), tone: Default::default(), render_scale: 1.0, dynamic_res: false, min_scale: MIN_SCALE, display_scale: 1.0, over_budget: (0, 0), born: Instant::now(), governed: Instant::now(), profile, timer, cache, kernel_bg, tl_kernel_bg, emitters_moved: false, emitters_reweigh: false,  pose_spans: vec![], vertex_spans: vec![], vertex_ran: false, pose_reposed: false, inst_moving: vec![], inst_moved: false, prev_isz: (0, 0), prev_decoupled: false, prev_fog: false, light_tiles: None, lit_changed: 0, cache_born: 0, spark_lights: false, shown_spp: 1, cpu_skin_ms: 0.0, cpu_upload_ms: 0.0, gpu_blas_ms: 0.0, cpu_wait_ms: 0.0, pending_wait_ms: 0.0, guard_trips: guard_read.as_ref().map(|_| 0), guard_read };
         core.spark_lights = core.sc.tables.emitter_tris.iter().any(|e| e.nominal);
         core.apply_post();
         core.sync_post_fx(world);
@@ -863,13 +869,14 @@ impl LiveCore {
     }
 
     /// The post passes' settings from the view's preset (`self.view`: assigned before this): the tone-map table,
-    /// rebuilt only when `color_grading` changed (so per-frame animation of bloom / vignette / fringe / grain / motion
+    /// rebuilt only when `tonemapper` or `color_grading` changed (so per-frame animation of bloom / vignette / fringe / grain / motion
     /// blur costs no 3D LUT upload), and the scalar post uniforms.
     fn apply_post(&mut self) {
         let preset = self.view.preset.clone();
         let pp = &preset.post;
-        let key = format!("{:?}", pp.color_grading);
+        let key = format!("{:?} {:?}", pp.tonemapper, pp.color_grading);
         if key != self.post_key {
+            self.tone = post::Tonemapper::new(pp).uniforms();
             let lut = tonemap_lut(pp);
             self.g.queue.write_texture(
                 wgpu::TexelCopyTextureInfo { texture: &self.targets.lut_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },

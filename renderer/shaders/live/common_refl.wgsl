@@ -20,7 +20,7 @@ struct LiveParams {
     size: vec4<u32>,   // width, height, frame, reset history (1)
     misc: vec4<f32>,   // exposure scale, max history, vignette, the bloom pyramid is needed (1) / not (0)
     misc2: vec4<f32>,  // denoise strength, sample clamp (display units at the current exposure), motion blur's length over this frame's motion (0 = none), samples this frame
-    mode: vec4<u32>,   // view mode (0 lit, 1 base color, 2 world normal, 3 lit no denoise, 4 raw sample, 5 history), display whites a unit of a reconstruction provider's input is (reconstruction.wgsl `rc_radiance_unit`), the scene's lighting is changing (live/mod.rs `live_lighting`), -
+    mode: vec4<u32>,   // view mode (0 lit, 1 base color, 2 world normal, 3 lit no denoise, 4 raw sample, 5 history), display whites a unit of a reconstruction provider's input is (reconstruction.wgsl `rc_radiance_unit`), the scene's lighting is changing (live/mod.rs `live_lighting`), the trace leaves its raw signal (1: no demodulation, the whole specular path; `compose` writes it as it is)
     post: vec4<f32>,   // chromatic aberration, film grain, bloom threshold (exposed luminance; < 0: everything blooms), longest motion blur (output pixels)
     ae: vec4<f32>,     // auto exposure: low / high fraction of the histogram, its log2 luminance min / max
     ae2: vec4<f32>,    // compensation (2^bias; manual: the exposure), min / max average luminance, mode (1 = auto)
@@ -43,6 +43,8 @@ struct LiveParams {
     fogv: vec4<f32>,   // its scattering: the albedo, the extinction's scale where it scatters, the volume's reach (m), the fog scatters past it (1: it names no range of its own)
     fogt: vec4<f32>,   // the albedo's tint rgb, -
     fogc: vec4<u32>,   // the fog's volume: cells across, down and along the view; the quarter of them lit this frame (4: all)
+    tone: vec4<u32>,   // the tone operator (0: the film rendering, read from the colour table; 1 .. 6: `tone_operator`), white balance or grading is on (1), grading is (1), -
+    grade: array<vec4<f32>, 10>, // for an operator the final pass computes (post.rs `ToneUniforms`): white balance into the grading space, rows 0 .. 2 (w: its luminance weights); saturation; contrast; the shadows' gain; the highlights'; the way back to linear sRGB, rows 0 .. 2
 };
 // (`Pixel`, a sample of the trace: records.wgsl, a part of this module. normal.w: `medium_tr`, `medium_share`.)
 

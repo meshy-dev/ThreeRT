@@ -375,12 +375,14 @@ pub struct Preset {
 
 /// The post chain's settings (`post` of a preset; post.rs says what each does). Their names and meanings follow
 /// Unreal's Post Process Volume settings as its documentation describes them, so that a scene's look can be compared
-/// with the same settings there. The presets also carry a `tonemapper` block (Unreal's Film slope / toe / shoulder /
-/// clips) for the comparison scripts in ue5/: the renderer's tone curve (`post::ToneCurve`) is fitted to the look
-/// those values give and reads none of them.
+/// with the same settings there. Of the presets' `tonemapper` block the renderer reads `type` alone (`ToneOperator`);
+/// the rest (Unreal's Film slope / toe / shoulder / clips) is for the comparison scripts in ue5/: the film
+/// rendering's tone curve (`post::ToneCurve`) is fitted to the look those values give and reads none of them.
 #[derive(Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct PostPreset {
+    #[serde(default)]
+    pub tonemapper: ToneMapping,
     pub color_grading: ColorGrading,
     pub bloom: Bloom,
     /// Vignette (0 = off): natural cos^4 falloff toward the corners (`post::vignette`).
@@ -411,6 +413,33 @@ pub struct PostPreset {
     /// mapping (live renderer).
     #[serde(default)]
     pub shaders: Vec<PostShaderRef>,
+}
+
+/// `tonemapper` of a preset's post chain, as the renderer reads it.
+#[derive(Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToneMapping {
+    #[serde(default, rename = "type")]
+    pub operator: ToneOperator,
+}
+
+/// What takes the exposed, graded picture to display values (`tonemapper.type`; post.rs `Tonemapper`, `operators`).
+/// (Their order is the live final pass's numbers for them: live.wgsl `tone_operator`.)
+#[derive(Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToneOperator {
+    /// The film rendering the presets have: the Academy's reference rendering around the renderer's own tone curve,
+    /// with the gamut expansion and the blue correction of `colorGrading`.
+    #[default]
+    UeFilmic,
+    /// None: the picture as it is exposed, clipped at 1 by the display.
+    Linear,
+    /// The five curves three.js's renderers have, each to its definition there (`THREE.ReinhardToneMapping`,
+    /// `CineonToneMapping`, `ACESFilmicToneMapping`, `AgXToneMapping`, `NeutralToneMapping`).
+    Reinhard,
+    Cineon,
+    AcesFilmic,
+    Agx,
+    Neutral,
 }
 
 /// Camera lens flare settings (`post::lens_flare_at` and live.wgsl `post`).

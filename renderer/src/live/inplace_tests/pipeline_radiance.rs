@@ -610,6 +610,61 @@ fn post_optics_and_post_function_apply_in_place() {
     assert!(apart(&base, &restored) < 1.5, "clearing post overrides restored the picture ({:.2} steps)", apart(&base, &restored));
 }
 
+/// The final pass has each tone operator as the offline chain has it (`post::Tonemapper::apply`), ungraded and
+/// graded, and a change of operator is taken in place: a post function writes a chart of colours over the frame
+/// (each channel from 2^-9 to 2^4, a blue of 0 among them), and every pixel of the picture is within one 8-bit step
+/// of the function's value, the picture within a twentieth of a step on average.
+#[test]
+fn the_final_pass_has_each_tone_operator_as_the_offline_chain_has_it() {
+    let presets = crate::default_presets_dir();
+    let mut w = world();
+    let mut live = match gpu::Gpu::new().and_then(|g| LiveCore::new(g, &w, Path::new("."), &presets, 96, 54)) {
+        Ok(c) => c,
+        Err(e) => return eprintln!("skipped: {e}"),
+    };
+    w.take_changes();
+    picture(&mut live, 2);
+    let chart = "fn post_chart(c_in: vec3<f32>, i: PostIn, p: array<vec4<f32>, 8>) -> vec3<f32> {\n    var c = c_in;\n    let x = f32(i.px.x);\n    let y = f32(i.px.y);\n    c = vec3<f32>(exp2(-9.0 + 13.0 * (x + 0.5) / 96.0), exp2(-9.0 + 13.0 * (y + 0.5) / 54.0), exp2(-9.0 + 13.0 * fract((x * 7.0 + y * 13.0 + 0.5) / 31.0)));\n    if ((i.px.x + i.px.y) % 11u == 0u) { c.b = 0.0; }\n    c = c / i.exposure;\n    return c;\n}\n".to_string();
+    w.set_post_fn("chart", chart, String::new());
+    let colour = |x: u32, y: u32| {
+        let (fx, fy) = (x as f32, y as f32);
+        let blue = if (x + y) % 11 == 0 { 0.0 } else { 2f32.powf(-9.0 + 13.0 * ((fx * 7.0 + fy * 13.0 + 0.5) / 31.0).fract()) };
+        Vec3::new(2f32.powf(-9.0 + 13.0 * (fx + 0.5) / 96.0), 2f32.powf(-9.0 + 13.0 * (fy + 0.5) / 54.0), blue)
+    };
+    let graded = serde_json::json!({ "whiteTemp": 5000, "saturation": 1.2, "contrast": [1.1, 1.0, 0.9], "shadowsGain": 0.9, "highlightsGain": [1.05, 1.0, 1.0] });
+    let cases = [("linear", None), ("reinhard", None), ("cineon", None), ("aces-filmic", None), ("agx", None), ("neutral", None), ("agx", Some(&graded)), ("linear", Some(&graded))];
+    for (operator, grading) in cases {
+        let mut post = serde_json::json!({ "tonemapper": { "type": operator }, "bloom": { "intensity": 0.0 }, "vignette": 0.0, "shaders": [{ "id": "chart", "params": [] }] });
+        if let Some(g) = grading {
+            post["colorGrading"] = g.clone();
+        }
+        w.set_settings(Settings { overrides: Some(serde_json::json!({ "post": post })), ..w.settings.clone() });
+        assert!(!live.commit(&mut w).unwrap(), "{operator}: in place");
+        let got = picture(&mut live, 2);
+        let tm = crate::post::Tonemapper::new(&crate::scene::preset_of(&w, &presets, None).unwrap().post);
+        let (mut worst, mut sum) = (0u8, 0u64);
+        for y in 0..54u32 {
+            for x in 0..96u32 {
+                let d = tm.apply(colour(x, y));
+                let at = ((y * 96 + x) * 4) as usize;
+                // (BGRA in memory.)
+                for (k, v) in [d.z, d.y, d.x].into_iter().enumerate() {
+                    let want = (crate::post::linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
+                    let off = want.abs_diff(got[at + k]);
+                    sum += off as u64;
+                    if off > worst {
+                        worst = off;
+                    }
+                    assert!(off <= 1, "{operator}{}: the pixel {x}, {y} channel {k} is {} for {want} ({:?})", if grading.is_some() { ", graded" } else { "" }, got[at + k], colour(x, y));
+                }
+            }
+        }
+        let mean = sum as f64 / (96.0 * 54.0 * 3.0);
+        eprintln!("{operator}{}: worst {worst}, mean {mean:.4} of an 8-bit step", if grading.is_some() { ", graded" } else { "" });
+        assert!(mean < 0.05, "{operator}: {mean} of a step on average");
+    }
+}
+
 /// Multi-interface clear-glass primary chain (`GLASS_CHAIN_MAX = 4`), slab inter-reflection energy conservation,
 /// textured glass maps, and deflection-aware reprojection / rollback:
 /// 1. Two-face solid glass slabs (`chain == 2`) and four-face double-glazed windows (`chain == 4`) chain all the way to

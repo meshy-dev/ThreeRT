@@ -18,7 +18,7 @@
   },
   "post": {
     "tonemapper": {
-      "_note": "Unreal's Film settings of the look this preset is compared with (ue5/scripts send them to Unreal). The renderer's tone curve (post.rs ToneCurve) is fitted to that look and reads none of them.",
+      "_note": "type: the tone operator (docs/RUNTIME.md \"The post chain\": ue-filmic, the film rendering; or linear, reinhard, cineon, aces-filmic, agx, neutral, as three.js has them). The rest: Unreal's Film settings of the look this preset is compared with (ue5/scripts send them to Unreal). The film rendering's tone curve (post.rs ToneCurve) is fitted to that look and reads none of them.",
       "type": "ue-filmic",
       "slope": 0.88,
       "toe": 0.55,

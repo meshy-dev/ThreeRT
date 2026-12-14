@@ -196,6 +196,25 @@ function resolveDefaultEngine(): PathEngine {
   return g.__engine;
 }
 
+/** The engine's names (a preset's `post.tonemapper.type`) for three.js's tone mappings. */
+const TONE_OPERATORS: Record<number, string> = {
+  [THREE.NoToneMapping]: "linear",
+  [THREE.LinearToneMapping]: "linear",
+  [THREE.ReinhardToneMapping]: "reinhard",
+  [THREE.CineonToneMapping]: "cineon",
+  [THREE.ACESFilmicToneMapping]: "aces-filmic",
+  [THREE.AgXToneMapping]: "agx",
+  [THREE.NeutralToneMapping]: "neutral",
+};
+
+/** `over` merged over `base`, member by member, as the engine merges a scene's overrides over its preset. */
+function mergeOverrides(base: Record<string, unknown>, over: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...base };
+  const record = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+  for (const [k, v] of Object.entries(over)) out[k] = record(v) && record(out[k]) ? mergeOverrides(out[k], v) : v;
+  return out;
+}
+
 export class ThreeRTRenderer {
   readonly isThreeRTRenderer = true as const;
   readonly domElement: HTMLCanvasElement | OffscreenCanvas;
@@ -206,12 +225,18 @@ export class ThreeRTRenderer {
   autoClearStencil = true;
   sortObjects = true;
 
-  toneMapping: THREE.ToneMapping = THREE.ACESFilmicToneMapping;
+  /**
+   * three.js's tone mapping, read every frame, to three.js's own definitions: none by default, as in its own
+   * renderers. As there, `toneMappingExposure` counts with a tone mapping only. (`look: "preset"`: not read.)
+   */
+  toneMapping: THREE.ToneMapping = THREE.NoToneMapping;
   toneMappingExposure = 1.0;
   outputColorSpace: THREE.ColorSpace = THREE.SRGBColorSpace;
   exposureMode: "manual" | "auto";
   preset: PresetName;
   presetOverrides: Record<string, unknown> | undefined;
+  /** Where the picture's look comes from (`ThreeRTRendererParameters.look`). */
+  look: "three" | "preset";
 
   /** Accepted for `THREE.WebGLRenderer` / `THREE.WebGPURenderer` compatibility; path tracing always traces shadows. */
   readonly shadowMap = {
@@ -277,6 +302,7 @@ export class ThreeRTRenderer {
   private defaultMaterialId: number | null = null;
   private unlitWhiteMaterialId: number | null = null;
   private readonly explicitExposureMode: boolean;
+  private warnedToneMapping = false;
   private hasActiveAtmosphere = false;
   private envKey = "";
   private settingsKey = "";
@@ -300,6 +326,7 @@ export class ThreeRTRenderer {
     this.clearAlpha = this.alpha ? 0.0 : 1.0;
     this.preset = parameters.preset ?? "cinematic";
     this.presetOverrides = parameters.presetOverrides;
+    this.look = parameters.look ?? "three";
     this.explicitExposureMode = parameters.exposureMode !== undefined;
     this.exposureMode = parameters.exposureMode ?? "manual";
     this.nodeMaterials = parameters.nodeMaterials ?? null;
@@ -555,16 +582,17 @@ export class ThreeRTRenderer {
     // Render Settings
     const dw = Math.max(1, Math.round(this.width * this.pixelRatio));
     const dh = Math.max(1, Math.round(this.height * this.pixelRatio));
+    const overrides = this.settingsOverrides();
     const settings: SettingsDesc = {
       name: scene.name || "three_scene",
       preset: this.preset,
-      ...(this.presetOverrides ? { overrides: this.presetOverrides } : {}),
+      ...(overrides ? { overrides } : {}),
       width: dw,
       height: dh,
       time: (typeof performance !== "undefined" ? performance.now() : Date.now()) * 0.001,
       camera: camBound.id,
     };
-    const settingsKey = `${settings.name}:${settings.preset}:${dw}x${dh}:${settings.camera}:${JSON.stringify(this.presetOverrides ?? null)}`;
+    const settingsKey = `${settings.name}:${settings.preset}:${dw}x${dh}:${settings.camera}:${JSON.stringify(overrides ?? null)}`;
     if (settingsKey !== this.settingsKey) {
       this.settingsKey = settingsKey;
       this.engine.settings(settings);
@@ -577,6 +605,35 @@ export class ThreeRTRenderer {
     this.info.memory.textures = this.textures.count;
     this.lastSyncStats = stats;
     return stats;
+  }
+
+  /**
+   * The preset's overrides as the engine gets them. With `look: "three"` the post chain is what three.js's own
+   * renderers have: the tone mapping `toneMapping` names and no lens effects (the preset's bloom and vignette), with
+   * the application's `presetOverrides` over that.
+   */
+  private settingsOverrides(): Record<string, unknown> | undefined {
+    if (this.look !== "three") return this.presetOverrides;
+    const post = { tonemapper: { type: this.toneOperator() }, bloom: { intensity: 0 }, vignette: 0 };
+    return mergeOverrides({ post }, this.presetOverrides ?? {});
+  }
+
+  /** The engine's operator for `toneMapping` (a preset's `post.tonemapper.type`). */
+  private toneOperator(): string {
+    const operator = TONE_OPERATORS[this.toneMapping];
+    if (operator !== undefined) return operator;
+    if (!this.warnedToneMapping) {
+      this.warnedToneMapping = true;
+      const custom = this.toneMapping === THREE.CustomToneMapping;
+      console.warn(`ThreeRTRenderer: ${custom ? "CustomToneMapping is a GLSL function of the application's, which is not translated" : `toneMapping ${this.toneMapping} is not one this renderer knows`}; drawn as NoToneMapping`);
+    }
+    return "linear";
+  }
+
+  /** What `toneMappingExposure` scales the picture by: as in three.js, nothing without a tone mapping. */
+  private exposureScale(): number {
+    const none = this.toneMapping === THREE.NoToneMapping || TONE_OPERATORS[this.toneMapping] === undefined;
+    return this.look === "three" && none ? 1 : this.toneMappingExposure;
   }
 
   /** Renders one path-traced frame of `scene` from `camera`. */
@@ -1450,6 +1507,7 @@ export class ThreeRTRenderer {
       ...(shaderDesc ? { shader: shaderDesc } : {}),
       ...(vertexFn ? { vertex: { id: vertexFn.name, params: vertexFn.params } } : {}),
       ...(isUnlit ? { unlit: true } : {}),
+      ...(mat.toneMapped === false ? { toneMapped: false } : {}),
       ...(useVertexColors ? { vertexColors: true } : {}),
       ...(carriesColors ? { vertexColorData: true } : {}),
     };
@@ -1804,12 +1862,12 @@ export class ThreeRTRenderer {
     if (udExp) {
       exposure = udExp;
     } else if (this.exposureMode === "auto" || (!this.explicitExposureMode && this.hasActiveAtmosphere)) {
-      const bias = Math.log2(Math.max(1e-4, this.toneMappingExposure));
+      const bias = Math.log2(Math.max(1e-4, this.exposureScale()));
       exposure = { mode: "auto", compensation: bias, minEv100: -6, maxEv100: 15 };
     } else {
       // Three.js `toneMappingExposure` scales linear radiance by `toneMappingExposure`;
       // ThreeRT manual `ev100` scales linear radiance by `2^(-ev100)` -> `ev100 = -log2(toneMappingExposure)`.
-      const ev100 = -Math.log2(Math.max(1e-4, this.toneMappingExposure));
+      const ev100 = -Math.log2(Math.max(1e-4, this.exposureScale()));
       exposure = { mode: "manual", ev100 };
     }
 

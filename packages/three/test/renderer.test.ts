@@ -1001,3 +1001,96 @@ test("an object made again as another kind keeps what the engine keeps of it: sh
   assert.deepEqual(state, { visible: true, power: 1 });
   renderer.dispose();
 });
+
+test("the picture's look is three.js's renderer properties unless the preset's is asked for", () => {
+  const engine = new RecordingPathEngine();
+  const renderer = new ThreeRTRenderer({ engine });
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(50, 16 / 9, 0.1, 100);
+  scene.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial()));
+  const post = () => (engine.lastSettings!.overrides as { post: { tonemapper: { type: string }; bloom: { intensity: number }; vignette: number } }).post;
+  const ev100 = () => {
+    const exposure = [...engine.cameras.values()][0]!.exposure;
+    // (An exposure of 1 is an EV100 of -0: the same to the engine.)
+    return exposure.mode === "manual" ? exposure.ev100 + 0 : NaN;
+  };
+
+  // three.js's defaults: no tone mapping, and with none `toneMappingExposure` does not count; no lens effects.
+  assert.equal(renderer.toneMapping, THREE.NoToneMapping);
+  renderer.toneMappingExposure = 2;
+  renderer.render(scene, camera);
+  assert.deepEqual(post(), { tonemapper: { type: "linear" }, bloom: { intensity: 0 }, vignette: 0 });
+  assert.equal(ev100(), 0);
+
+  // A tone mapping is read when it is set, and the exposure counts with it. Nothing else is sent.
+  const named: [THREE.ToneMapping, string][] = [
+    [THREE.LinearToneMapping, "linear"],
+    [THREE.ReinhardToneMapping, "reinhard"],
+    [THREE.CineonToneMapping, "cineon"],
+    [THREE.ACESFilmicToneMapping, "aces-filmic"],
+    [THREE.AgXToneMapping, "agx"],
+    [THREE.NeutralToneMapping, "neutral"],
+  ];
+  for (const [mapping, operator] of named) {
+    renderer.toneMapping = mapping;
+    engine.clearCalls();
+    renderer.render(scene, camera);
+    assert.equal(post().tonemapper.type, operator);
+    assert.equal(ev100(), -1);
+    assert.deepEqual(engine.calls.map((c) => c.op).sort(), mapping === THREE.LinearToneMapping ? ["camera"] : ["settings"]);
+  }
+  engine.clearCalls();
+  renderer.render(scene, camera);
+  assert.equal(engine.calls.length, 0);
+
+  // A GLSL function of the application's is not translated: drawn as none, said once.
+  const warned: string[] = [];
+  const warn = console.warn;
+  console.warn = (m: string) => void warned.push(m);
+  try {
+    renderer.toneMapping = THREE.CustomToneMapping;
+    renderer.render(scene, camera);
+    renderer.render(scene, camera);
+  } finally {
+    console.warn = warn;
+  }
+  assert.equal(post().tonemapper.type, "linear");
+  assert.equal(ev100(), 0);
+  assert.equal(warned.length, 1);
+  assert.match(warned[0]!, /CustomToneMapping/);
+  renderer.dispose();
+
+  // The application's own overrides are over that: a bloom it asks for, with three.js's tone mapping.
+  const bloomEngine = new RecordingPathEngine();
+  const bloom = new ThreeRTRenderer({ engine: bloomEngine, presetOverrides: { native: { maxBounces: 6 }, post: { bloom: { intensity: 0.4 } } } });
+  bloom.toneMapping = THREE.AgXToneMapping;
+  bloom.render(scene, camera);
+  assert.deepEqual(bloomEngine.lastSettings!.overrides, { native: { maxBounces: 6 }, post: { tonemapper: { type: "agx" }, bloom: { intensity: 0.4 }, vignette: 0 } });
+
+  // A material that is not tone mapped says so to the engine (which keeps it out of the exposure).
+  const untoned = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ color: 0xff0000, toneMapped: false }));
+  untoned.material.name = "untoned";
+  scene.add(untoned);
+  bloom.render(scene, camera);
+  const sent = [...bloomEngine.materials.values()];
+  assert.equal(sent.find((m) => m.name === "untoned")!.toneMapped, false);
+  assert.ok(sent.filter((m) => m.name !== "untoned").every((m) => m.toneMapped === undefined));
+  scene.remove(untoned);
+  bloom.dispose();
+
+  // `look: "preset"`: the preset's post chain as it is. `toneMapping` is not read; the exposure is.
+  const filmEngine = new RecordingPathEngine();
+  const film = new ThreeRTRenderer({ engine: filmEngine, look: "preset" });
+  film.toneMapping = THREE.AgXToneMapping;
+  film.toneMappingExposure = 2;
+  film.render(scene, camera);
+  assert.equal(filmEngine.lastSettings!.preset, "cinematic");
+  assert.equal(filmEngine.lastSettings!.overrides, undefined);
+  const exposure = [...filmEngine.cameras.values()][0]!.exposure;
+  assert.deepEqual(exposure, { mode: "manual", ev100: -1 });
+  film.toneMapping = THREE.NoToneMapping;
+  filmEngine.clearCalls();
+  film.render(scene, camera);
+  assert.equal(filmEngine.calls.length, 0);
+  film.dispose();
+});

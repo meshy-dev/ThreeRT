@@ -10,6 +10,10 @@
 //!   all rows (mean, 99th percentile, largest).
 //! - `grade-<setting>-<value>.csv`: the same with one grading setting changed (`whiteTemp-3000`, `whiteTint-m0.5`,
 //!   `saturation-1.5`, `contrast-0.8`, `shadowsGain-0.7`, `highlightsGain-1.3`, `shadowsGain-rgb` = 1.2, 1, 0.8).
+//! - `operator-<name>.csv`: the same rows through the tone operator of that name alone (`tonemapper.type`; no
+//!   grading), as three.js's own function gives them (tools/check-tone-mapping.ts writes these). Reported: the
+//!   largest difference of the two as the display has them (clipped to 0 .. 1), in display-linear and in
+//!   sRGB-encoded value.
 //! - `pairs/<scene>.hdr.f32` (width x height x 3 little-endian f32, scene-linear nits, rows from the top),
 //!   `<scene>.png` (the picture it is to become) and `<scene>.stats.json` (`width`, `height`, `ev100`): `post::finish`
 //!   of the first against the second, dE2000 mean and 99th percentile per scene.
@@ -27,7 +31,9 @@ use threert_render::desc::{Preset, Rgb};
 use threert_render::post;
 
 /// Targets: neutral ramp (sRGB-encoded), colours (dE2000 mean, 99th percentile), each grading table (mean), each
-/// pair (mean, 99th percentile).
+/// pair (mean, 99th percentile), each operator (the largest difference in sRGB-encoded value: a twentieth of an
+/// 8-bit step).
+const OPERATOR: f32 = 0.05 / 255.0;
 const RAMP: f32 = 0.004;
 const COLOURS: (f32, f32) = (1.0, 4.0);
 const GRADE: f32 = 2.0;
@@ -173,6 +179,32 @@ fn main() -> anyhow::Result<()> {
         report.insert(format!("grade-{name}"), serde_json::json!({ "mean": mean, "p99": p99, "max": max }));
         if mean > GRADE {
             missed.push(format!("grade-{name}"));
+        }
+    }
+
+    // The tone operators that are three.js's.
+    let mut operators: Vec<PathBuf> = std::fs::read_dir(&dir)?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("operator-") && n.ends_with(".csv"))).collect();
+    operators.sort();
+    for path in operators {
+        let name = path.file_stem().unwrap().to_str().unwrap().trim_start_matches("operator-").to_string();
+        let mut p = preset.post.clone();
+        p.tonemapper = serde_json::from_value(serde_json::json!({ "type": name }))?;
+        p.color_grading = serde_json::from_value(serde_json::json!({}))?;
+        let tm = post::Tonemapper::new(&p);
+        let rows = table(&path)?;
+        let (mut linear, mut encoded) = (0f32, 0f32);
+        for r in &rows {
+            let d = tm.apply(Vec3::new(r[0], r[1], r[2]));
+            for k in 0..3 {
+                let (a, b) = (d[k].clamp(0.0, 1.0), r[3 + k].clamp(0.0, 1.0));
+                linear = linear.max((a - b).abs());
+                encoded = encoded.max((post::linear_to_srgb(a) - post::linear_to_srgb(b)).abs());
+            }
+        }
+        println!("operator {name:12} {} colours: max |d| {linear:.2e} display-linear, {:.4} of an 8-bit step encoded (target {:.2})", rows.len(), encoded * 255.0, OPERATOR * 255.0);
+        report.insert(format!("operator-{name}"), serde_json::json!({ "linear": linear, "encoded": encoded }));
+        if encoded > OPERATOR {
+            missed.push(format!("operator-{name}"));
         }
     }
 

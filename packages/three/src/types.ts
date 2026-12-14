@@ -167,6 +167,11 @@ export interface MaterialDesc {
   /** A vertex function (registered as a function is, its code declared `fn vf_<name>`): it moves the vertices of a mesh of the material. */
   vertex?: { id: string; params: number[] };
   unlit?: boolean;
+  /**
+   * three.js `Material.toneMapped`, where it is false: what the material shows to the camera is not scaled by the
+   * exposure. (The tone mapping is of the whole picture: with one other than none it is applied to it all the same.)
+   */
+  toneMapped?: boolean;
   vertexColors?: boolean;
 }
 
@@ -316,10 +321,17 @@ export interface ThreeRTRendererParameters {
   alpha?: boolean;
   /** Optional explicit engine implementation (defaults to `globalThis.__engine`). */
   engine?: PathEngine;
-  /** Render preset (`"cinematic"` default, or `"preview"`). */
+  /** Render preset (`"cinematic"` default, or `"preview"`): how the picture is traced and, with `look: "preset"`, its look. */
   preset?: PresetName;
   /** Optional preset overrides (e.g. `{ native: { maxBounces: 6 }, post: { bloom: { intensity: 0.4 } } }`). */
   presetOverrides?: Record<string, unknown>;
+  /**
+   * Where the picture's look comes from. `"three"` (default): three.js's renderer properties, as its own renderers
+   * show them: `toneMapping` (none by default) with `toneMappingExposure`, and no lens effects. `"preset"`: the
+   * preset's post chain as it is (the film rendering with its tone curve, bloom, a vignette); `toneMapping` is not
+   * read, and `toneMappingExposure` is the exposure.
+   */
+  look?: "three" | "preset";
   /** Exposure mode: `"manual"` (default, driven by `toneMappingExposure`) or `"auto"` (histogram auto-exposure). */
   exposureMode?: "manual" | "auto";
   /** Initial live rendering quality / denoiser / upscaler request. */

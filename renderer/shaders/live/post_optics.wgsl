@@ -674,10 +674,93 @@ fn image_bilinear(p: vec2<f32>) -> vec3<f32> {
     return mix(mix(fa[a.y * W + a.x].rgb, fa[a.y * W + b.x].rgb, f.x), mix(fa[b.y * W + a.x].rgb, fa[b.y * W + b.x].rgb, f.x), f.y);
 }
 
+// The tone operators that are not the film rendering's (post.rs `operators`, the same arithmetic; `L.tone.x`:
+// 1 linear, 2 Reinhard, 3 Cineon, 4 ACES Filmic, 5 AgX, 6 Neutral): exposed linear sRGB in, display-linear sRGB out,
+// not clipped. The matrices are written by their columns.
+const ACES_IN: mat3x3<f32> = mat3x3<f32>(vec3<f32>(0.59719, 0.07600, 0.02840), vec3<f32>(0.35458, 0.90834, 0.13383), vec3<f32>(0.04823, 0.01566, 0.83777));
+const ACES_OUT: mat3x3<f32> = mat3x3<f32>(vec3<f32>(1.60475, -0.10208, -0.00327), vec3<f32>(-0.53108, 1.10813, -0.07276), vec3<f32>(-0.07367, -0.00605, 1.07602));
+const ACES_LEVEL: f32 = 0.6;
+const SRGB_TO_REC2020: mat3x3<f32> = mat3x3<f32>(vec3<f32>(0.6274, 0.0691, 0.0164), vec3<f32>(0.3293, 0.9195, 0.0880), vec3<f32>(0.0433, 0.0113, 0.8956));
+const REC2020_TO_SRGB: mat3x3<f32> = mat3x3<f32>(vec3<f32>(1.6605, -0.1246, -0.0182), vec3<f32>(-0.5876, 1.1329, -0.1006), vec3<f32>(-0.0728, -0.0083, 1.1187));
+const AGX_INSET: mat3x3<f32> = mat3x3<f32>(
+    vec3<f32>(0.856627153315983, 0.137318972929847, 0.11189821299995),
+    vec3<f32>(0.0951212405381588, 0.761241990602591, 0.0767994186031903),
+    vec3<f32>(0.0482516061458583, 0.101439036467562, 0.811302368396859));
+const AGX_OUTSET: mat3x3<f32> = mat3x3<f32>(
+    vec3<f32>(1.1271005818144368, -0.1413297634984383, -0.14132976349843826),
+    vec3<f32>(-0.11060664309660323, 1.157823702216272, -0.11060664309660294),
+    vec3<f32>(-0.016493938717834573, -0.016493938717834257, 1.2519364065950405));
+const AGX_MIN_EV: f32 = -12.47393;
+const AGX_MAX_EV: f32 = 4.026069;
+const NEUTRAL_START: f32 = 0.76;
+const NEUTRAL_DESATURATION: f32 = 0.15;
+
+fn tone_operator(op: u32, c: vec3<f32>) -> vec3<f32> {
+    switch op {
+        case 2u { return c / (vec3<f32>(1.0) + c); }
+        case 3u {
+            let x = max(c - 0.004, vec3<f32>(0.0));
+            return pow((x * (6.2 * x + 0.5)) / (x * (6.2 * x + 1.7) + 0.06), vec3<f32>(2.2));
+        }
+        case 4u {
+            let v = ACES_IN * (c * (1.0 / ACES_LEVEL));
+            return ACES_OUT * ((v * (v + 0.0245786) - 0.000090537) / (v * (0.983729 * v + 0.4329510) + 0.238081));
+        }
+        case 5u {
+            let v = AGX_INSET * (SRGB_TO_REC2020 * c);
+            let x = clamp((log2(max(v, vec3<f32>(1e-10))) - AGX_MIN_EV) / (AGX_MAX_EV - AGX_MIN_EV), vec3<f32>(0.0), vec3<f32>(1.0));
+            let x2 = x * x;
+            let x4 = x2 * x2;
+            let s = 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+            return REC2020_TO_SRGB * pow(max(AGX_OUTSET * s, vec3<f32>(0.0)), vec3<f32>(2.2));
+        }
+        case 6u {
+            let low = min(c.r, min(c.g, c.b));
+            let t = c - select(0.04, low - 6.25 * low * low, low < 0.08);
+            let peak = max(t.r, max(t.g, t.b));
+            if (peak < NEUTRAL_START) { return t; }
+            let d = 1.0 - NEUTRAL_START;
+            let top = 1.0 - d * d / (peak + d - NEUTRAL_START);
+            return mix(t * (top / peak), vec3<f32>(top), 1.0 - 1.0 / (NEUTRAL_DESATURATION * (peak - top) + 1.0));
+        }
+        default { return c; }
+    }
+}
+
+// Colour grading's tonal ranges (post.rs `SHADOWS_MAX`, `HIGHLIGHTS_MIN`, `HIGHLIGHTS_MAX`).
+const GRADE_SHADOWS_MAX: f32 = 0.09;
+const GRADE_HIGHLIGHTS_MIN: f32 = 0.5;
+const GRADE_HIGHLIGHTS_MAX: f32 = 1.0;
+
+// Colour grading and a tone operator the pass computes (post.rs `Tonemapper::apply` for one that is not the film
+// rendering's): white balance into the grading space, there saturation about the luminance, contrast as a power
+// about middle grey and the gains of shadows and highlights, back to linear sRGB, the operator.
+fn tone_mapped(exposed: vec3<f32>) -> vec3<f32> {
+    var c = exposed;
+    if (L.tone.y == 1u) {
+        var a = vec3<f32>(dot(L.grade[0].xyz, c), dot(L.grade[1].xyz, c), dot(L.grade[2].xyz, c));
+        if (L.tone.z == 1u) {
+            a = max(a, vec3<f32>(0.0));
+            let y = dot(vec3<f32>(L.grade[0].w, L.grade[1].w, L.grade[2].w), a);
+            a = max(vec3<f32>(y) + (a - y) * L.grade[3].xyz, vec3<f32>(0.0));
+            a = pow(a / 0.18, L.grade[4].xyz) * 0.18;
+            a *= vec3<f32>(1.0) + (L.grade[5].xyz - 1.0) * (1.0 - smoothstep(0.0, GRADE_SHADOWS_MAX, y)) + (L.grade[6].xyz - 1.0) * smoothstep(GRADE_HIGHLIGHTS_MIN, GRADE_HIGHLIGHTS_MAX, y);
+        }
+        c = max(vec3<f32>(dot(L.grade[7].xyz, a), dot(L.grade[8].xyz, a), dot(L.grade[9].xyz, a)), vec3<f32>(0.0));
+    }
+    return max(tone_operator(L.tone.x, c), vec3<f32>(0.0));
+}
+
+// The sRGB encoding (post.rs `linear_to_srgb`).
+fn srgb_encoded(c: vec3<f32>) -> vec3<f32> {
+    return select(1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055, c * 12.92, c < vec3<f32>(0.0031308));
+}
+
 // The final pass: post.rs `finish`, step for step. Chromatic aberration (red and blue read from where the lens puts
 // them: magnified / reduced about the centre), exposure, local exposure, bloom added, the cos^4 vignette, colour
-// grading and the tone curve (the `lut` texture, live/targets.rs `tonemap_lut`: sRGB-encoded display values by the
-// log2 of the exposed linear colour, trilinear), film grain, 8-bit output (BGRA in memory) into `out_px`.
+// grading and the tone operator (the film rendering's from the `lut` texture, live/targets.rs `tonemap_lut`:
+// sRGB-encoded display values by the log2 of the exposed linear colour, trilinear; another computed: `tone_mapped`),
+// film grain, 8-bit output (BGRA in memory) into `out_px`.
 @compute @workgroup_size(8, 8, 1)
 fn post(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = L.size.x;
@@ -728,9 +811,14 @@ fn post(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let t = VIGNETTE_FIELD * L.misc.z * length(at) / length(centre);
     c /= (1.0 + t * t) * (1.0 + t * t);
-    let n = f32(textureDimensions(lut).x);
-    let u = clamp((log2(max(c, vec3<f32>(1e-9))) - LUT_LOG_MIN) / (LUT_LOG_MAX - LUT_LOG_MIN), vec3<f32>(0.0), vec3<f32>(1.0));
-    var d = textureSampleLevel(lut, lut_samp, (u * (n - 1.0) + 0.5) / n, 0.0).rgb;
+    var d: vec3<f32>;
+    if (L.tone.x == 0u) {
+        let n = f32(textureDimensions(lut).x);
+        let u = clamp((log2(max(c, vec3<f32>(1e-9))) - LUT_LOG_MIN) / (LUT_LOG_MAX - LUT_LOG_MIN), vec3<f32>(0.0), vec3<f32>(1.0));
+        d = textureSampleLevel(lut, lut_samp, (u * (n - 1.0) + 0.5) / n, 0.0).rgb;
+    } else {
+        d = srgb_encoded(clamp(tone_mapped(c), vec3<f32>(0.0), vec3<f32>(1.0)));
+    }
     if (L.post.y > 0.0) {
         // Film grain (post.rs `grain`): zero-mean, triangular, the same on the three channels, most in the mid-tones.
         let r = hash32(gid.x ^ hash32(gid.y ^ hash32(L.size.z)));

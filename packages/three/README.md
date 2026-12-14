@@ -24,6 +24,7 @@ import { ThreeRTRenderer, PMREMGenerator } from "@threert/three";
 const renderer = new ThreeRTRenderer({ antialias: true });
 renderer.setPixelRatio(window.devicePixelRatio);
 renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping; // as with three.js: none unless one is set
 renderer.toneMappingExposure = 1.0;
 
 const scene = new THREE.Scene();
@@ -45,6 +46,30 @@ renderer.setAnimationLoop(() => {
   renderer.render(scene, camera);
 });
 ```
+
+## The picture's look
+
+By default the picture is what three.js's own renderers show of the same light: `renderer.toneMapping`, read every
+frame and to three.js's definitions (`NoToneMapping` as there by default, `LinearToneMapping`, `ReinhardToneMapping`,
+`CineonToneMapping`, `ACESFilmicToneMapping`, `AgXToneMapping`, `NeutralToneMapping`), `renderer.toneMappingExposure`
+with a tone mapping and not without one, sRGB output, no bloom and no vignette. An application moved here from
+`WebGLRenderer` or `WebGPURenderer` keeps the look it set there.
+
+```ts
+renderer.toneMapping = THREE.AgXToneMapping;   // as in three.js
+renderer.toneMappingExposure = 1.2;
+
+// Lens effects are the engine's, asked for by the preset's settings:
+new ThreeRTRenderer({ presetOverrides: { post: { bloom: { intensity: 0.4 }, vignette: 0.3 } } });
+
+// The engine's own film look (its filmic tone curve, bloom, a vignette), as its presets have it:
+new ThreeRTRenderer({ look: "preset" });
+```
+
+With `look: "preset"` the post chain is the preset's as it is: `toneMapping` is not read, and `toneMappingExposure`
+is the exposure. Not carried: `CustomToneMapping` (a GLSL function of the application's: drawn as none, said once),
+and `outputColorSpace` other than sRGB. A material's `toneMapped: false` keeps what it shows out of the exposure;
+the tone mapping is of the whole picture, so with one other than none (or linear) it is still applied to it.
 
 ## Supported Three.js Surface
 
