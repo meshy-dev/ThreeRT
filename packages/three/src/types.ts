@@ -8,22 +8,24 @@ export type Vec2 = [number, number];
 export type Vec3 = [number, number, number];
 export type PresetName = "cinematic" | "preview";
 
+// The live view's rendering settings, as the engine takes and reports them (`@threert/scene`'s `rendering`,
+// renderer/src/live/rendering.rs): the layer's tests hold these to those.
+
 export type QualityTier = "native" | "quality" | "balanced" | "performance" | "ultra-performance";
-export type QualityRequest = "auto" | QualityTier | { scale: number };
+/** How many rays, as the render resolution: `"auto"` (dynamic resolution), a named tier, or a scale in (0, 1]. */
+export type QualityRequest = "auto" | QualityTier | number;
 
-export type ReconstructionMethod =
-  | "builtin"
-  | "builtin-upscaler"
-  | "fsr"
-  | "metalfx"
-  | "metalfx-denoised"
-  | "dlss"
-  | "dlss-rr";
-
+/** One way of reconstructing the frame. `custom:<id>` names a provider the embedding renderer registered. */
+export type ReconstructionMethod = "builtin" | "builtin-upscaler" | "off" | "fsr" | "metalfx" | "metalfx-denoised" | "dlss" | "dlss-rr" | `custom:${string}`;
+/** A method, or an order of preference. */
 export type ReconstructionRequest = "auto" | ReconstructionMethod | readonly ReconstructionMethod[];
-export type FrameGenerationRequest = "off" | "auto" | "2x";
-export type LatencyRequest = "off" | "on" | "boost";
+/** Frames shown per frame rendered. */
+export type FrameGenerationRequest = "off" | "auto" | "2x" | "3x" | "4x";
+export type FrameGenerationMethod = "metalfx";
+/** How far the CPU may run ahead of the GPU. */
+export type LatencyRequest = "off" | "auto" | "on";
 
+/** The settings to change; those left out stay as they are. */
 export interface RenderingRequest {
   quality?: QualityRequest;
   reconstruction?: ReconstructionRequest;
@@ -31,16 +33,32 @@ export interface RenderingRequest {
   latency?: LatencyRequest;
 }
 
+export type SkipReason = "unavailable" | "unsupported" | "provider-error" | "diagnostic-view";
+
+/** What the last frame ran, with requests not yet applied shown as requested. */
 export interface RenderingStatus {
-  quality: { requested: QualityRequest; renderScale: number; dynamic: boolean };
-  reconstruction: {
-    requested: ReconstructionRequest;
-    active: ReconstructionMethod;
-    available: ReconstructionMethod[];
-    skipped: { method: ReconstructionMethod; reason: string }[];
+  readonly quality: { readonly requested: string; readonly scale: number; readonly dynamic: boolean };
+  readonly reconstruction: {
+    /** The request, as a comma-separated list or "auto". */
+    readonly requested: string;
+    /** The method the last frame ran; null before the first frame. */
+    readonly active: ReconstructionMethod | null;
+    /** Who removed the noise and who upscaled: "builtin", "none" or a method. */
+    readonly denoise: string;
+    readonly upscale: string;
+    /** Why the first method asked for did not run (null when it did, or for "auto"). */
+    readonly fallback: SkipReason | null;
+    /** Every method tried before the one that ran, and why it did not. */
+    readonly skipped: readonly { readonly method: string; readonly reason: SkipReason; readonly detail: string }[];
   };
-  frameGeneration: { requested: FrameGenerationRequest; active: "off" | "2x"; available: boolean; reason?: string };
-  latency: { requested: LatencyRequest; active: LatencyRequest; available: boolean; reason?: string };
+  readonly frameGeneration: {
+    readonly requested: FrameGenerationRequest;
+    readonly active: "off" | "2x";
+    readonly method: FrameGenerationMethod | null;
+    readonly fallback: SkipReason | null;
+    readonly detail: string | null;
+  };
+  readonly latency: { readonly requested: LatencyRequest; readonly active: "on" | "off"; readonly framesInFlight: number };
 }
 
 export interface LightCommonDesc {
