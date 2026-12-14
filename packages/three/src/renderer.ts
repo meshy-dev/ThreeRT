@@ -155,6 +155,8 @@ function createFallbackCanvas(width: number, height: number): HTMLCanvasElement 
     const c = document.createElement("canvas");
     c.width = width;
     c.height = height;
+    // As three.js's renderers make theirs: a block, so that a page the canvas fills has no line's descent under it.
+    c.style.display = "block";
     return c;
   }
   // Minimal EventTarget-compatible mock canvas for headless Node tests (`OrbitControls` attaches listeners here).
