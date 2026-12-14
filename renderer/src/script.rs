@@ -523,6 +523,16 @@ impl Budget {
         let d = self.deadline.load(Ordering::Relaxed);
         d != 0 && self.epoch.elapsed().as_micros() as u64 > d
     }
+
+    /// Engine time of `took` µs is lent to the entry running now: its deadline moves by that, by what is left of
+    /// `LEND_US` when the entry has been lent nearly all of it, and by nothing after.
+    fn lend(&self, took: u64) {
+        let give = took.min(LEND_US.saturating_sub(self.lent.load(Ordering::Relaxed)));
+        // (0: no deadline is set, and none is made.)
+        if give > 0 && self.deadline.try_update(Ordering::Relaxed, Ordering::Relaxed, |d| (d != 0).then_some(d + give)).is_ok() {
+            self.lent.fetch_add(give, Ordering::Relaxed);
+        }
+    }
 }
 
 /// The engine's time inside a voxel call is not the script's: when the call returns (or throws), the deadline moves
@@ -546,12 +556,7 @@ impl<'a> Lent<'a> {
 
 impl Drop for Lent<'_> {
     fn drop(&mut self) {
-        let took = self.1.elapsed().as_micros() as u64;
-        let give = took.min(LEND_US.saturating_sub(self.0.lent.load(Ordering::Relaxed)));
-        // (0: no deadline is set, and none is made.)
-        if give > 0 && self.0.deadline.try_update(Ordering::Relaxed, Ordering::Relaxed, |d| (d != 0).then_some(d + give)).is_ok() {
-            self.0.lent.fetch_add(give, Ordering::Relaxed);
-        }
+        self.0.lend(self.1.elapsed().as_micros() as u64);
     }
 }
 
@@ -1624,7 +1629,41 @@ mod tests {
 
     /// The engine's time is lent as it was, not rounded up, and at most `LEND_US` an entry (the review of #24: each
     /// call moved the deadline by a millisecond at least, so a frame script looping on cheap voxel calls, or on ones
-    /// that throw, ran for ever). Each loop is ended within its budget, and real edits past what may be lent are too.
+    /// that throw, ran for ever): by the rule itself, and by `Lent` around nothing, of which many lend no more than
+    /// the time that passed while they were made. No clock decides this test: the sum of times measured within a
+    /// time is no more than it on any machine.
+    #[test]
+    fn the_engines_time_is_lent_as_it_was() {
+        let budget = |deadline: u64| Budget { epoch: Instant::now(), deadline: AtomicU64::new(deadline), lent: AtomicU64::new(0) };
+        let state = |b: &Budget| (b.deadline.load(Ordering::Relaxed), b.lent.load(Ordering::Relaxed));
+        let b = budget(1_000);
+        b.lend(0);
+        assert_eq!(state(&b), (1_000, 0), "a call too short to measure moves nothing");
+        b.lend(300);
+        assert_eq!(state(&b), (1_300, 300));
+        b.lend(LEND_US);
+        assert_eq!(state(&b), (1_000 + LEND_US, LEND_US), "what was left of what may be lent");
+        b.lend(5);
+        assert_eq!(state(&b), (1_000 + LEND_US, LEND_US), "and nothing after");
+        let none = budget(0);
+        none.lend(300);
+        assert_eq!(state(&none), (0, 0), "outside an entry there is no deadline, and none is made");
+        let b = budget(1_000);
+        let t = Instant::now();
+        for _ in 0..10_000 {
+            drop(Lent(&b, Instant::now()));
+        }
+        let (passed, lent) = (t.elapsed().as_micros() as u64, b.lent.load(Ordering::Relaxed));
+        assert!(lent <= passed, "{lent} µs lent in {passed} µs");
+    }
+
+    /// A frame script looping on cheap voxel calls, or on ones that throw, is ended at its budget, and real edits for
+    /// ever past what may be lent are too.
+    ///
+    /// The times asked of a loop here are those of one that was not ended when it should have been, by seconds: how
+    /// much a call is lent is `the_engines_time_is_lent_as_it_was`'s to say. (Next to the other tests on a shared
+    /// machine the thread waits for its turn, a tenth of a second and more at times, and the script's clock is the
+    /// wall's: a bound near the budget fails there with nothing wrong, as 200 ms did at 201.)
     #[test]
     fn a_script_looping_on_voxel_calls_is_ended() {
         let h = ScriptHost::new_quickjs(GAME).unwrap();
@@ -1633,7 +1672,7 @@ mod tests {
             let t = Instant::now();
             let err = h.call(FRAME_MS, |ctx| ctx.eval::<(), _>(format!("for (;;) {{ {body}; }}"))).unwrap_err();
             assert!(format!("{err}").contains("interrupted"), "{body}: {err}");
-            assert!(t.elapsed().as_millis() < 200, "{body}: ended after {} ms", t.elapsed().as_millis());
+            assert!(t.elapsed().as_millis() < 2000, "{body}: ended after {} ms", t.elapsed().as_millis());
         }
         // With a level, edits that each take real time, for ever: lent up to 250 ms, then the budget's 50.
         *h.voxels.borrow_mut() = crate::voxel::VoxelWorld::of_blocks(&[([0, 0, 0], [64, 16, 64], Some((0, 0)), true)], &mut h.world.borrow_mut(), &mut h.physics.borrow_mut());
@@ -1641,7 +1680,7 @@ mod tests {
         let err = h.call(FRAME_MS, |ctx| ctx.eval::<(), _>("for (;;) { __engine.voxelEdit({ op: 'carve', box: [0.5, 0.5, 0.5, 5.5, 1.5, 5.5] }); __engine.voxelEdit({ op: 'add', box: [0.5, 0.5, 0.5, 5.5, 1.5, 5.5], material: 1 }); }")).unwrap_err();
         assert!(format!("{err}").contains("interrupted"), "{err}");
         let ms = t.elapsed().as_millis();
-        assert!((250..800).contains(&ms), "ended after {ms} ms (50 of script and at most 250 lent)");
+        assert!((250..2000).contains(&ms), "ended after {ms} ms (50 of script and at most 250 lent)");
     }
 
     /// The engine's half of a voxel body gone under a held object (the review of #25): a level edit carves it away;
@@ -2016,32 +2055,33 @@ mod tests {
 
     /// A script that holds more memory than its cap is ended, in either engine (QuickJS refuses the allocation;
     /// JavaScriptCore's heap is looked at as the script runs), and the host goes on.
+    ///
+    /// The script takes its memory in `setup`, whose time budget is minutes, so that the cap is what ends it on any
+    /// machine: a frame has 50 ms, and next to the other tests on a shared machine they were up before the cap was
+    /// reached (the entry then fails for its time, as it should, and this test with it).
     #[test]
     fn a_script_over_its_memory_cap_is_ended() {
         let bundle = r#"
-            let mode = "";
             globalThis.__threert = {
                 describe: () => JSON.stringify({ handlers: [], frame: true, keys: {} }),
-                setup: (room) => { mode = room; return "{}"; },
-                frame: () => {
-                    if (mode === "arrays" || mode === "objects") {
+                setup: (room) => {
+                    if (room === "arrays" || room === "objects") {
                         const keep = [];
-                        for (let i = 0; i < 40; i++) keep.push(mode === "arrays" ? new Uint8Array(1 << 20).fill(1) : Array.from({ length: 1 << 17 }, (_, k) => ({ k })));
+                        for (let i = 0; i < 40; i++) keep.push(room === "arrays" ? new Uint8Array(1 << 20).fill(1) : Array.from({ length: 1 << 17 }, (_, k) => ({ k })));
                         for (;;) {}
                     }
+                    return "{}";
                 },
+                frame: () => {},
             };
         "#;
         for h in [ScriptHost::new(bundle).unwrap(), ScriptHost::new_quickjs(bundle).unwrap()] {
             h.set_memory_cap_mb(16);
             for mode in ["arrays", "objects"] {
-                h.setup(mode, None).unwrap();
-                let t = Instant::now();
-                let err = format!("{:#}", h.frame(0.016).unwrap_err());
+                let err = format!("{:#}", h.setup(mode, None).unwrap_err());
                 // (QuickJS at its limit may not have the memory to make the error that says so: the entry fails with
                 // an exception that is null.)
                 assert!(err.to_lowercase().contains("memory") || (h.engine_name() == "quickjs" && err.contains("Null")), "{} {mode}: {err}", h.engine_name());
-                assert!(t.elapsed().as_millis() < 2000, "{} {mode}: {} ms", h.engine_name(), t.elapsed().as_millis());
             }
             h.setup("", None).unwrap();
             h.frame(0.016).unwrap();
