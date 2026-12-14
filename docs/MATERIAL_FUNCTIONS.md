@@ -100,7 +100,7 @@ or only adjust a part.
 | `emissive` | nits |
 | `normal` | world-space shading normal (`tangent_normal(i, tn)` converts a tangent-space normal) |
 | `opacity` | alpha-tested against the material's `alphaTest` |
-| `animated` | the shading here moves with time (wave normals, a spark that fades by its particle's data): the live view keeps a short history, and an upscaler shows this frame's picture (default false). What a function that reads `i.time` emits is animated without it; a function that does not read the clock emits what it did the frame before, and the view keeps its history of it, as for a material that emits without a function |
+| `animated` | the shading here moves with time (wave normals, a spark that fades by its particle's data): the live view keeps a short history, and an upscaler shows this frame's picture (default false). What a function that reads `i.time` emits is animated without it; a function that does not read the clock emits what it did the frame before, and the view keeps its history of it, as for a material that emits without a function. (By how much what a function shows at a place is other than in the frame before, by its clock or by an edit of its parameters, the live view measures for itself, for its upscaler: docs/RUNTIME.md "What comes in place") |
 
 A function fills `MatOut` by its members' names; the order they are declared in is not part of the contract. A struct
 of your own (in `helpers`) does not end with a `bool`: put a member of a whole word after it, or keep the flag in a

@@ -980,6 +980,32 @@ at the end. `THREERT_EDIT_LOG=1` says where a rebuild was decided, and a frame's
   two entries, the same slot, the same pages, the picture a build's).
 - **Materials.** A new one, its maps and its function with it; a material given other maps, another function or
   none. (Not one that is a particle's, `transparent`, or has vertex colours: those say where triangles are kept.)
+- **What an edit changes on a surface that does not move.** A material whose record an edit changed (its colour,
+  its emission, a parameter of its function) shows something else in the next frame than in the last, and no motion
+  vector says so; nor does one say what a function that reads the clock shows now. For the one frame after an
+  edit, the view gives the kernel the record the material had in the frame before, beside its own
+  (`Tables::put_material`, `edited_records`, `settle_edited`), and the kernel shades the camera's hit a second time
+  as that frame had it (that record, that frame's scene time) and says by what share what shows there differs
+  (geometry_surface.wgsl `shown_change`: colour and emission as under one display white of light, the normal by
+  its turn, roughness and metalness by their difference). The share goes with the sample. A reconstruction has it
+  in its reactive mask; the built-in upscaler holds its history to this frame's samples by it, as it does a moving
+  pixel's, with the samples around and for the frame after as well (the measure is of one point of a pixel, and the
+  edge of what changed lies between points). What the edit left as it was keeps its history: a parameter that
+  moves a pattern costs the rest of the surface nothing, nor does a colour set a thousandth lighter every frame.
+  (Told by its material alone, a whole wall lit by a floor's bounce and edited so every frame lost its history:
+  its error against a converged frame went from 0.05 to 0.40 of its level, and it was a sixth darker; at half the
+  render scale 0.73 and three fifths.) A material set again as it is keeps no record. Not measured: a texture
+  whose pixels were written again (the pixels before are gone; `o.animated`, above), what an object's own data
+  changes (a power edit marks its surfaces animated for half a second), an opacity that moves the hit to another
+  surface. Checked: `a_material_an_edit_changed_keeps_the_record_it_had_until_the_frame_after_is_drawn` (no GPU),
+  `what_an_edit_of_a_material_changed_is_measured_in_the_frame_after`, and the render tests
+  `upscale/marching-bars-live`, `upscale/marching-bars-clock-live` and their `compose/` pair at half the render
+  scale (bars of light moved three pixels a frame, by a parameter and by the clock: the wall a bar has left over
+  the bar, before / now: 0.00021 / 0, 0.0034 / 0, 0.00033 / 0, 0.028 / 0.000001). Arrows of light marching 4.3
+  pixels a frame over a dark panel, 9 display whites, 1280 x 720 on an M4, 2026-12-14: of the pixels that are dark
+  in a converged frame, those above 24 of 255 in the live one, the pattern moved by the clock / by a parameter:
+  1.37 % / 4.34 % before, none / none now; at half the render scale 0.87 % / 1.51 %, none / none; under
+  `metalfx-denoised` 0.62 % / 14.89 %, 0.62 % / 2.02 %.
 - **Material functions.** The scene keeps its functions by number, and one that comes takes the next
   (`LiveCore::set_functions`). The kernel with them is another module.
 - **The kernel's variant.** A feature a scene first uses (fog, glass, a clear coat, a texture, a cutout or a

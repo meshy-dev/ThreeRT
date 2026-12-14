@@ -947,6 +947,15 @@ impl Kernel {
                 }
             }
             functions.push_str("        default { return base; }\n    }\n}\n");
+            // Which of them read the clock: what such a function gives at a place is other from one frame to the
+            // next with nothing edited, and a camera's hit is shaded in both to say how much
+            // (geometry_surface.wgsl `shown_change`).
+            let clocked: Vec<String> = shaders.iter().enumerate().filter(|&(k, (_, code, helpers))| kept(k) && [code, helpers].iter().any(|text| crate::fn_text::reads_member(text, "time"))).map(|(k, _)| k.to_string()).collect();
+            if clocked.is_empty() {
+                functions.push_str("fn material_function_clocked(f: i32) -> bool { return false; }\n");
+            } else {
+                functions.push_str(&format!("fn material_function_clocked(f: i32) -> bool {{\n    switch f {{\n        case {} {{ return true; }}\n        default {{ return false; }}\n    }}\n}}\n", clocked.join(", ")));
+            }
             // The translucency pass's (translucent.wgsl): only the functions of its particles' materials. With every
             // function in it, the Metal compiler failed on Tokyo's kernel once the city's ground had one (wetLayer).
             functions.push_str("fn translucent_material_function(f: i32, i: MatIn, m: Material, base: MatOut) -> MatOut {\n    switch f {\n");

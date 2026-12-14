@@ -58,6 +58,10 @@ pub struct Tables {
     pub stride: usize,
     /// Runs of the light list retired since the last commit's end (`retire`), for their records' `EMITTER_GONE`.
     pub retired: Vec<std::ops::Range<usize>>,
+    /// The materials an edit has changed since the last frame was drawn (`put_material`): their entries, each with
+    /// the record it had in that frame. The kernel reads the two and says how much of what the camera sees of the
+    /// material differs (`edited_records`, `settle_edited`).
+    pub edited: Vec<(u32, GpuMaterial)>,
 }
 
 impl Tables {
@@ -81,6 +85,7 @@ impl Tables {
             light_index,
             stride: sc.object_stride(),
             retired: vec![],
+            edited: vec![],
         }
     }
 
@@ -102,6 +107,37 @@ impl Tables {
             self.objects[row][3] = power;
             self.objects[row + 1][3] = now;
         }
+    }
+
+    /// A material's record over the one it had. Where the two differ, the frame drawn next shows something else on
+    /// the material's surfaces than the frame before did, with nothing moving and no motion vector to say so. How much
+    /// else, and where, is the kernel's to say, a camera's hit at a time (geometry_surface.wgsl `shown_change`): it is
+    /// given the record the last frame was drawn with beside this one (`edited_records`), until the frame after the
+    /// edit is drawn (`settle_edited`). A material set again as it is changes nothing and keeps no record.
+    fn put_material(&mut self, mi: u32, gm: GpuMaterial) {
+        let old = std::mem::replace(&mut self.materials[mi as usize], gm);
+        if bytemuck::bytes_of(&gm) != bytemuck::bytes_of(&old) && !self.edited.iter().any(|&(e, _)| e == mi) {
+            self.edited.push((mi, old));
+        }
+    }
+
+    /// What the kernel reads over the materials' table while an edit waits for its frame, by entry: after the
+    /// table's records, those the edited ones had in the last frame drawn (`edited`); and each edited record again,
+    /// saying where its own is (`uv2`'s z: one more than that entry; 0 in every other record).
+    pub fn edited_records(&self) -> Vec<(usize, GpuMaterial)> {
+        let n = self.materials.len();
+        let both = |(k, &(mi, before)): (usize, &(u32, GpuMaterial))| {
+            let mut now = self.materials[mi as usize];
+            now.uv2[2] = (n + k + 1) as f32;
+            [(mi as usize, now), (n + k, before)]
+        };
+        self.edited.iter().enumerate().flat_map(both).collect()
+    }
+
+    /// The frame after the commits' edits has been drawn: the records the edited materials had before it are kept no
+    /// more (`put_material`). Their entries, for the caller to write again as they are.
+    pub fn settle_edited(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.edited).into_iter().map(|(mi, _)| mi).collect()
     }
 
     /// Applies parameter changes; Err / Ok(None) means the scene must be rebuilt instead.
@@ -150,7 +186,7 @@ impl Tables {
                 if !self.can_emit(mat, &m) {
                     return Ok(None);
                 }
-                self.materials[mat as usize] = m;
+                self.put_material(mat, m);
                 d.materials = true;
             }
             self.update_light(w, *id, &mut d);
@@ -170,10 +206,10 @@ impl Tables {
             // A material whose class changes (it turns glass or stops being glass, becomes a cutout or stops being
             // one, gets a function or loses it): the instances with a row of it say so again, in place
             // (`Dirty::reclassed`). A particle system's cannot.
-            let old = &self.materials[mi as usize];
+            let old = self.materials[mi as usize];
             let cutout = (gm.uv2[3] > 0.0) != (old.uv2[3] > 0.0);
             let other = (gm.tex1[3] != 0) != (old.tex1[3] != 0) || (gm.layer[0] > 0.0) != (old.layer[0] > 0.0);
-            let empty = scene::material_empty(&gm) != scene::material_empty(old);
+            let empty = scene::material_empty(&gm) != scene::material_empty(&old);
             if (cutout || other) && self.moving_mats.contains(&mi) {
                 return Ok(None);
             }
@@ -181,7 +217,7 @@ impl Tables {
                 self.reclassed.push(mi);
                 d.reclassed = true;
             }
-            self.materials[mi as usize] = gm;
+            self.put_material(mi, gm);
             d.materials = true;
         }
         Ok(Some(d))
@@ -325,5 +361,62 @@ impl Tables {
         self.emissive.insert(mi);
         self.started_emitting.push(mi);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world;
+    use std::path::Path;
+
+    /// A material an edit changed is given to the kernel with the record it had in the last frame drawn, until the
+    /// frame after the edit is drawn (`put_material`, `edited_records`, `settle_edited`). One set again as it is
+    /// changes nothing and keeps no record. No GPU.
+    #[test]
+    fn a_material_an_edit_changed_keeps_the_record_it_had_until_the_frame_after_is_drawn() {
+        let mut w = World::default();
+        let mat = |color: f32| -> desc::Material {
+            serde_json::from_value(serde_json::json!({ "name": "m", "color": [color, color, color], "opacity": 1, "metalness": 0, "roughness": 1, "emissive": [0, 0, 0], "emissiveIntensity": 0, "doubleSided": false })).unwrap()
+        };
+        w.set_material(1, mat(0.8));
+        w.set_material(2, mat(0.5));
+        for id in 1..=2 {
+            let g = world::Geometry { positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], normals: vec![0.0, 0.0, 1.0].repeat(3), uvs: vec![0.0; 6], indices: vec![0, 1, 2], groups: vec![], colors: vec![] };
+            w.set_geometry(id, g).unwrap();
+            w.set_object(id, format!("o{id}"), None, Kind::Mesh { geometry: id, material: id, own_blas: false, materials: vec![] }, true, false).unwrap();
+        }
+        let cam = serde_json::from_value(serde_json::json!({ "fov": 50, "near": 0.1, "far": 100, "exposure": { "mode": "manual", "ev100": 0 } })).unwrap();
+        w.set_object(9, "camera".into(), None, Kind::Camera(cam), true, false).unwrap();
+        w.set_settings(world::Settings { camera: Some(9), ..Default::default() });
+        let sc = scene::build(&w, Path::new("."), &crate::default_presets_dir(), None).unwrap();
+        let mut t = Tables::new(&sc, vec![], None);
+        w.take_changes();
+        let entry = |t: &Tables, id: u32| t.retained.materials[&id] as usize;
+        let color = |m: &GpuMaterial| m.base_color[0];
+        let n = t.materials.len();
+        assert!(t.edited_records().is_empty() && t.materials.iter().all(|m| m.uv2[2] == 0.0), "a build's materials: no edit");
+        let edit = |t: &mut Tables, w: &mut World, id: u32, color: f32| {
+            w.set_material(id, mat(color));
+            let c = w.take_changes();
+            assert!(t.apply(w, &c, 0.0).unwrap().is_some(), "in place");
+        };
+        edit(&mut t, &mut w, 1, 0.8);
+        assert!(t.edited.is_empty(), "set again as it is");
+        edit(&mut t, &mut w, 1, 0.4);
+        let (one, two) = (entry(&t, 1), entry(&t, 2));
+        let read = |t: &Tables| t.edited_records().iter().map(|(at, m)| (*at, m.uv2[2], color(m))).collect::<Vec<_>>();
+        let (lighter, darker) = (read(&t)[1].2, color(&t.materials[one]));
+        assert!(lighter > darker, "the record before is the lighter one's");
+        assert_eq!(read(&t), [(one, (n + 1) as f32, darker), (n, 0.0, lighter)], "its colour changed: the record it had follows the table, and its own says where");
+        assert!(t.materials.iter().all(|m| m.uv2[2] == 0.0), "the table's own records say nothing");
+        edit(&mut t, &mut w, 1, 0.6);
+        assert_eq!(read(&t), [(one, (n + 1) as f32, color(&t.materials[one])), (n, 0.0, lighter)], "changed again before a frame was drawn: the record of the last frame drawn is kept");
+        edit(&mut t, &mut w, 2, 0.1);
+        assert_eq!(read(&t).iter().map(|r| (r.0, r.1)).collect::<Vec<_>>(), [(one, (n + 1) as f32), (n, 0.0), (two, (n + 2) as f32), (n + 1, 0.0)], "two materials edited");
+        assert_eq!(t.settle_edited(), [one as u32, two as u32], "the frame after is drawn");
+        assert!(t.edited.is_empty() && t.settle_edited().is_empty() && t.edited_records().is_empty());
+        edit(&mut t, &mut w, 1, 0.6);
+        assert!(t.edited.is_empty(), "set again as it is, after");
     }
 }

@@ -843,6 +843,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var albedo = vec3<f32>(0.0);
     var normal = vec3<f32>(0.0);
     var anim = false;
+    var changed = 0.0;
     var e0 = vec3<f32>(0.0); // emission / sky seen directly (camera ray): the live denoiser leaves it unfiltered
     // Diffuse / specular split at the first hit: specular direct light, the specular share of the first BSDF sample
     // (everything gathered after it scales the same way), radiance before it, roughness, reflection hit distance.
@@ -1068,6 +1069,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             albedo = select(s.base, s.emissive / max(max(s.emissive.r, max(s.emissive.g, s.emissive.b)), 1e-6), s.card);
             normal = s.n;
             anim = s.anim || ((chain_flags & (CHAIN_BENT_GLASS | CHAIN_MOVING_GLASS)) == (CHAIN_BENT_GLASS | CHAIN_MOVING_GLASS));
+            // (What an edit or the clock has changed of what shows here since the frame before: the first sample's to say.)
+            if (LIVE && s.past && P.misc.w < 0.5) { changed = shown_change(s, o, d, hit, width); }
             rough0 = s.roughness;
         }
         if (depth == 1u && spec_lobe) { spec_t = hit.t; }
@@ -1449,10 +1452,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // misc.w = index of this sample within the frame: the first one also writes the g-buffer.
         if (P.misc.w < 0.5) {
             // normal.w: no medium before the hit (`media_composite` writes it where there is one).
-            // albedo.w: 1.0 static, 1.25 stationary bent-glass refraction (clamped only during camera motion), 2.0 animated.
+            // albedo.w: 1.0 static, 1.25 stationary bent-glass refraction (clamped only during camera motion), 2.0 animated;
+            // and with it a sixteenth of the share of what shows here that is other than in the frame before
+            // (`shown_change`; live.wgsl `compose` reads it).
             let jit = 0.5;
             let bent_glass = (chain_flags & CHAIN_BENT_GLASS) != 0u;
-            let anim_tag = select(select(1.0, 1.25, bent_glass), 2.0, anim);
+            let anim_tag = select(select(1.0, 1.25, bent_glass), 2.0, anim) + min(changed, 0.996) * 0.0625;
             accum[pix] = Pixel(vec4<f32>(diff, first_t), vec4<f32>(albedo, anim_tag), vec4<f32>(normal, jit), vec4<f32>(e0, rough0), vec4<f32>(spec, spec_t));
         } else {
             var px = accum[pix];
