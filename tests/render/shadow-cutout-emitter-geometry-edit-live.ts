@@ -2,21 +2,21 @@
 // `dynamicGeometry` mesh, its sections and triangles as many as they were): the card is then cut out from x = -0.75 on
 // and solid before it. Its map (renderer/src/cutout.rs) was made of the coordinates it had, which let the panel's
 // light through to the plane's point 1.1 m to the left (the ray meets the card at x = 0.475) and stopped it for the
-// middle. A geometry an edit writes has no map: to an emitter's shadow ray the card is whole again, as a cutout was
-// before the maps (`APPROX.cutoutEmitters`), until the scene is prepared again, and the point to the left has none of
-// the panel's light. It is read against the point 1.1 m to the right, which a lamp under the card lights (0.5 m above
-// it; the card hides the panel from that point in every case but the true one): the lamp's own light at the left
-// point is 0.0024 of that, and the picture reads 0.003. With the old map still asked it read 0.25, under both
-// traversals; with the alpha tested (`THREERT_APPROX=0`), which is what a map made again would give, 0.085.
+// middle. A geometry an edit writes has no map, and a cutout the maps do not know is asked its alpha
+// (`APPROX.cutoutEmitters`): the panel's light comes through where the card is cut out now, to the left point and to
+// the point 1.1 m to the right, which a lamp under the card lights too (0.5 m above it). The left against the right
+// reads 0.085 with every ray exact (`THREERT_APPROX=0`) and 0.088 as the view ships. With the old map still asked it
+// read 0.25, under both traversals; with the card taken whole, as a cutout without a map was until 2026-12-14,
+// 0.003 (the lamp's own light at the left point is 0.0024 of what it gives the right one).
 import { Color, DataTexture, Mesh, MeshStandardMaterial, PlaneGeometry } from "@threert/scene";
 import { defineGame } from "@threert/gameplay";
 import { camera, lambert, plane, result, sceneWithSky, type TestMeta } from "./lib.ts";
 
 export const test: TestMeta = {
-  id: "shadow/cutout-emitter-geometry-edit-live", features: ["emissive", "alpha-test", "shadows", "edits"], reference: "analytic", temporal: true,
-  metric: { kind: "ratio", a: [0.1, 0.48, 0.14, 0.52], b: [0.86, 0.48, 0.9, 0.52], expected: 0, tolerance: 0.02 },
+  id: "shadow/cutout-emitter-geometry-edit-live", features: ["emissive", "alpha-test", "shadows", "edits"], reference: "converged", temporal: true,
+  metric: { kind: "ratio", a: [0.1, 0.48, 0.14, 0.52], b: [0.86, 0.48, 0.9, 0.52], expected: 0.085, tolerance: 0.015 },
   live: 120,
-  note: "the card's u mirrored after three frames, in place: no map of the old coordinates answers for it",
+  note: "the card's u mirrored after three frames, in place: no map of the old coordinates answers for it, its alpha does",
 };
 
 let elapsed = 0;

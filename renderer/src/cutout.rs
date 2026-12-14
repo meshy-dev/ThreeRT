@@ -16,9 +16,11 @@
 //!   have one map (a tree's leaves are a few sprites, placed thousands of times: of Bistro's 285,355 cutout triangles
 //!   3,195 have texture coordinates of their own).
 //!
-//! An instance's row of the section has where the run begins (`scene::Row`'s last word, `row_run`); a row without one
-//! (a material with a function that may change its opacity, a section an edit made) is a cutout the kernel takes as
-//! it did before there were maps.
+//! An instance's row of the section has where the run begins (`scene::Row`'s last word, `row_run`). A row without one
+//! is a cutout the maps do not know: a material whose function writes its opacity (`map_key`), one whose material or
+//! texture was edited since the maps were made, a mesh an edit wrote. A map that does not know says nothing of what
+//! is there: the ray that goes by the maps asks such a cutout's alpha, as a ray that reads the texture does
+//! (trace_hw.wgsl `trace`, trace_units.wgsl `unit_cutout_stops`).
 
 use crate::scene::{GpuMaterial, Scene, ROW_CUTOUT, ROW_MATERIAL};
 use glam::Vec2;
@@ -212,9 +214,14 @@ pub fn map(uv: [Vec2; 3], alpha: &Alpha, level: u32) -> (Kept, Vec<u32>) {
 }
 
 /// What of a material a map is made from: its base texture, how the texture coordinates are placed in it, its
-/// opacity and its cutoff. `None`: no map can be made (a material function may change the opacity).
-pub fn map_key(m: &GpuMaterial) -> Option<[u32; 7]> {
-    (m.tex1[3] <= 0).then(|| [m.tex0[0] as u32, m.uv[0].to_bits(), m.uv[1].to_bits(), m.uv2[0].to_bits(), m.uv2[1].to_bits(), m.base_color[3].to_bits(), m.uv2[3].to_bits()])
+/// opacity and its cutoff. `None`: no map can be made, because the material's function can change the opacity
+/// (`functions`: the scene's (name, code, helpers), by their numbers): the alpha is then what the function says at
+/// each point a ray meets, and it is asked there. A function that leaves the opacity as it finds it leaves the
+/// alpha the texture's, and the map is of that. (`fn_text::writes_field`: the functions the alpha test's dispatch
+/// has, `Kernel::material_functions`; a number the scene has no function for is taken as one that writes.)
+pub fn map_key(m: &GpuMaterial, functions: &[(String, String, String)]) -> Option<[u32; 7]> {
+    let written = m.tex1[3] > 0 && functions.get(m.tex1[3] as usize - 1).is_none_or(|(_, code, _)| crate::fn_text::writes_field(code, "opacity"));
+    (!written).then(|| [m.tex0[0] as u32, m.uv[0].to_bits(), m.uv[1].to_bits(), m.uv2[0].to_bits(), m.uv2[1].to_bits(), m.base_color[3].to_bits(), m.uv2[3].to_bits()])
 }
 
 /// The scene's cutout maps: the stream, and what each run was made from (`map_key`: a material edited since is no
@@ -244,7 +251,7 @@ pub fn maps(sc: &mut Scene) -> Maps {
                 continue;
             }
             let Some(m) = sc.materials.get((row[0] & ROW_MATERIAL) as usize) else { continue };
-            let Some(key) = map_key(m) else { continue };
+            let Some(key) = map_key(m, &sc.shaders) else { continue };
             let sec = sc.sections[mesh.sect_first as usize + si];
             let run = match runs.get(&(mesh_k, si as u32, key)) {
                 Some(&r) => r,
@@ -368,6 +375,27 @@ mod tests {
         // Without a texture the opacity alone says.
         let plain = Alpha { image: None, wrap: false, opacity: 0.4, cutoff: 0.5 };
         assert_eq!(map([Vec2::ZERO, Vec2::X, Vec2::Y], &plain, 0).0, Kept::Nothing);
+    }
+
+    #[test]
+    fn a_function_that_leaves_the_opacity_leaves_its_material_the_map() {
+        let f = |body: &str| format!("fn mf_x(i: MatIn, m: Material, base: MatOut) -> MatOut {{\n    var o = base;\n{body}\n    return o;\n}}");
+        let functions = vec![
+            ("tint".to_string(), f("    o.base = vec3<f32>(0.5);"), String::new()),
+            ("holes".to_string(), f("    o.opacity = step(0.5, i.uv.x);"), String::new()),
+        ];
+        let mut m = GpuMaterial { base_color: [1.0; 4], tex0: [3, -1, -1, -1], uv: [1.0, 1.0, 0.0, 0.0], ..Default::default() };
+        m.uv2[3] = 0.5;
+        let plain = map_key(&m, &functions).expect("a material without a function has a map");
+        // The alpha is the texture's under a function that does not write the opacity: the same map.
+        m.tex1[3] = 1;
+        assert_eq!(map_key(&m, &functions), Some(plain));
+        // One that writes it gives the alpha itself: no map says it.
+        m.tex1[3] = 2;
+        assert_eq!(map_key(&m, &functions), None);
+        // (A number the scene has no function for: taken as one that writes.)
+        m.tex1[3] = 3;
+        assert_eq!(map_key(&m, &functions), None);
     }
 
     #[test]

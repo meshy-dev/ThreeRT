@@ -1683,6 +1683,11 @@ impl LiveCore {
             sc.translucent_used = used;
             sc.emitting_used = emitting;
         }
+        // (A function whose text now writes the opacity: the maps made of its materials' textures are not their
+        // alpha any more.)
+        if changed {
+            self.forget_stale_maps(&[]);
+        }
     }
 
     /// Places in the texture pages what the commit's materials need of them (`Gpu::place_texture`), before the
@@ -1872,16 +1877,17 @@ impl LiveCore {
     }
 
     /// A cutout's maps (cutout.rs) are of the material they were made from. A row whose material now gives its
-    /// alpha otherwise (its texture, the texture coordinates' place in it, its opacity, its cutoff, a function), or
-    /// reads a texture that has been written again (`rewritten`: the textures' slots), loses its run: the kernel
-    /// then takes its cutout as one without maps. A rebuild makes the maps again.
+    /// alpha otherwise (its texture, the texture coordinates' place in it, its opacity, its cutoff, a function that
+    /// writes the opacity), or reads a texture that has been written again (`rewritten`: the textures' slots), loses
+    /// its run: its cutout is then one the maps do not know, whose alpha the rays that go by the maps ask. A rebuild
+    /// makes the maps again.
     pub(super) fn forget_stale_maps(&mut self, rewritten: &[i32]) {
         let sc = &mut self.sc;
         let mut stale = vec![];
         for (k, row) in sc.rows.iter_mut().enumerate() {
             let Some(run) = crate::cutout::row_run(row) else { continue };
             let material = sc.tables.materials.get(scene::row_material(row) as usize);
-            if material.is_some_and(|m| !rewritten.contains(&m.tex0[0]) && crate::cutout::map_key(m).as_ref() == sc.cutout_runs.get(&run)) {
+            if material.is_some_and(|m| !rewritten.contains(&m.tex0[0]) && crate::cutout::map_key(m, &sc.shaders).as_ref() == sc.cutout_runs.get(&run)) {
                 continue;
             }
             row[3] &= (1 << crate::cutout::ROW_RUN_SHIFT) - 1;
@@ -3398,7 +3404,7 @@ impl LiveCore {
                     let mut mine = scene::section_rows(im.sections(sections), &mats, &tables.materials);
                     // (A cutout section's maps: those the scene's instances of the mesh have, cutout.rs; of a mesh the
                     // build made and no edit has written since: a geometry changed where it lies has other triangles
-                    // under the same rows, and its cutout is one without maps until the scene is prepared again.)
+                    // under the same rows, and its cutout is one the maps do not know until the scene is prepared again.)
                     if !edit.remade.contains(&mesh) {
                         crate::cutout::adopt_runs(&mut mine, mesh, instances, rows);
                     }

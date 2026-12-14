@@ -441,8 +441,10 @@ fn media_shadows() -> bool { return (!approx(A_MEDIA_SHADOWS) || media_voxels) &
 // Shadow ray to an emitter sample (any surface blocks). A_CUTOUT_EMITTERS: at a camera hit it asks an alpha-cutout's
 // triangles of their maps (cutout.rs: a lattice of cells a triangle, each solid or a hole, made once from the
 // texture's alpha), in the one query it is: no read of a triangle's corners, its material or its texture, and no
-// second query past a hole (trace_hw.wgsl). A cutout without maps is opaque to it, as every cutout is to the rays of
-// deeper vertices (`cutouts_opaque`). Offline rendering always tests the alpha.
+// second query past a hole (trace_hw.wgsl). A cutout the maps do not know (its alpha is a function's, or it was
+// edited since they were made) is asked its alpha where the ray meets it, as offline rendering asks every cutout:
+// until 2026-12-14 it was opaque to these rays, and a card cut out by a material function let none of an emitter's
+// light through in a live view. To the rays of deeper vertices every cutout is opaque (`cutouts_opaque`).
 // Until 2026-12-02 every cutout was opaque to these rays at camera hits too, the leaves of a tree blocking as whole
 // cards: a bias accepted on 2026-11-09 for the Bistro crowd's 60 fps (the alpha tests of these rays were ~0.9 ms of
 // its frame), measured then at ~1.7 % of the light under foliage at one pose. Beside the potted bushes and the hedge

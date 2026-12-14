@@ -1368,3 +1368,41 @@ fn thin_walled_glass_and_unmapped_emission_preserve_straight_rays_and_display_br
 }
 
 
+
+/// A cutout's map is of its texture's alpha (cutout.rs `map_key`). A material function that leaves the opacity
+/// alone leaves the alpha the texture's: the cutout's row has its run under such a function, where the function
+/// comes in an edit and at a build. One that writes the opacity gives the alpha itself, which no map says: the row
+/// has no run at a build, and loses it where the function's text comes to write the opacity in an edit (the rays
+/// that go by the maps then ask the function: trace_hw.wgsl `trace`).
+#[test]
+fn a_cutouts_map_is_kept_under_a_function_that_leaves_its_opacity() {
+    let presets = crate::default_presets_dir();
+    let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new("."), &presets, 96, 54));
+    let mat = |function: Option<&str>| -> crate::desc::Material {
+        let shader = function.map(|id| serde_json::json!({ "id": id, "params": [], "textures": [] }));
+        serde_json::from_value(serde_json::json!({ "name": "cut", "color": [0.8, 0.8, 0.8], "opacity": 0.9, "alphaTest": 0.5, "metalness": 0, "roughness": 1, "emissive": [0, 0, 0], "emissiveIntensity": 0, "doubleSided": true, "shader": shader })).unwrap()
+    };
+    let function = |body: &str| format!("fn mf_tint(i: MatIn, m: Material, base: MatOut) -> MatOut {{\n    var o = base;\n    {body}\n    return o;\n}}\n");
+    // Whether each cutout row of the scene has a run (the wall's is the one cutout).
+    let runs = |c: &LiveCore| -> Vec<bool> { c.sc.rows.iter().filter(|r| r[0] & scene::ROW_CUTOUT != 0).map(|r| crate::cutout::row_run(r).is_some()).collect() };
+    let mut w = world();
+    w.set_material(6, mat(None));
+    w.set_object(10, "wall".into(), None, Kind::Mesh { geometry: 2, material: 6, own_blas: true, materials: vec![] }, true, false).unwrap();
+    let mut live = match open(&w) {
+        Ok(c) => c,
+        Err(e) => return eprintln!("skipped: {e}"),
+    };
+    w.take_changes();
+    assert_eq!(runs(&live), [true], "a cutout has its map");
+    // A function that writes the colour: the alpha is the material's as before.
+    w.set_shader("tint", function("o.base = vec3<f32>(0.9, 0.05, 0.05);"), String::new());
+    w.set_material(6, mat(Some("tint")));
+    assert!(!live.commit(&mut w).unwrap(), "a function that leaves the opacity: in place ({:?})", live.fallback);
+    assert_eq!(runs(&live), [true], "the map is kept under a function that leaves the opacity");
+    assert_eq!(runs(&open(&w).unwrap()), [true], "and a build makes it");
+    // Its text comes to write the opacity: the map is not the alpha any more.
+    w.set_shader("tint", function("o.opacity = 1.0;"), String::new());
+    assert!(!live.commit(&mut w).unwrap(), "the function's text changed: in place ({:?})", live.fallback);
+    assert_eq!(runs(&live), [false], "the map is dropped where the function comes to write the opacity");
+    assert_eq!(runs(&open(&w).unwrap()), [false], "and a build makes none");
+}

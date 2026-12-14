@@ -2957,6 +2957,35 @@ machine, over the 30 ms a generated frame is let go at, so `auto` with the dynam
 it runs. The thresholds (95 %, a tenth, two seconds, five between changes) are set, not searched. Timed presents
 on Vulkan were not run.
 
+**A cutout the maps do not know is asked its alpha (2026-12-14, after it).** The cutouts' maps (the entry of
+2026-12-02, above) answer an emitter's shadow ray at a camera hit. A cutout without maps was opaque to those rays:
+a material whose function writes its opacity, a material or a texture edited since the maps were made, a mesh an
+edit wrote. So a card cut out by a material function let none of an emitter's light through in a live view. A card
+kept by its function where the world x is over 0.75, a 0.2 m panel of 20,000 nits above it: the plane's point the
+panel is seen from through the hole reads 2.621 nits offline (2.627 by the panel's solid angle) and read 2.5e-8
+live, under both traversals.
+
+- The rule. A map that does not know a cutout says nothing of what is there, so that cutout's alpha is asked where
+  the ray meets it, the function's too. Hardware traversal: the ray by the maps is still one query; where what
+  stopped it is a cutout whose row has no run, it starts again as a ray that asks every cutout it meets, in order
+  (trace_hw.wgsl `trace`: no query more in the source). Software traversal asks the alpha where the map says it
+  does not know (trace_units.wgsl `unit_cutout_stops`). The rays that meet such a cutout pay for it, no other.
+- Which cutouts the maps know. A map was withheld from every material with a function. It is made now where the
+  function leaves the opacity as it finds it (`cutout::map_key`, by `fn_text::writes_field`, which is what gives
+  the alpha test's dispatch its functions): the alpha is the texture's then. A function whose text comes to write
+  the opacity in an edit drops its materials' maps.
+- Measured (an M4). The point above: 2.617 live under hardware traversal, 2.618 under software.
+  `shadow/cutout-emitter-geometry-edit-live`, a card whose texture coordinates are mirrored at run time, read 0.003
+  with the card taken whole and reads 0.088 now, for 0.085 with every ray exact. Six layers of cards under a 10 m
+  panel, 1280 x 720 at half resolution, the frame's GPU time: cut out by a texture 13.96 ms before and 13.97 after
+  (by the maps, as before); cut out by a function 12.68 ms before, the floor black, and 14.42 after (the `direct`
+  pass 0.86 -> 2.54 ms; with every ray exact 16.60). A street scene with one perforated screen beside a lamp,
+  1280 x 720 at full resolution: 41.0 -> 41.6 ms a frame, and the lamp's light lies on the wall behind the screen.
+- Not done. A function that reads neither the clock nor what moves could have its map made once, by the kernel
+  itself, and its cutout would cost what a texture's does (the stack above: 2.54 against 1.79 ms in `direct`). A
+  material or a texture edited in place still loses its maps until the scene is prepared again; it is asked its
+  alpha meanwhile, where it was opaque.
+
 **The live passes from one place (2026-11-14, after it).** A buffer and a pass more (the locks' carry, above) took
 seven edits that had to agree: the declaration in live.wgsl, the bind group layout's entries, the pass list, the
 buffers' sizes and order, the bind group's entries, the dispatch grid (in two copies), and the merged layout's table.

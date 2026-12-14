@@ -897,6 +897,7 @@ the one place that reads it):
 | calls `object_matrix`, `object_matrix_inverse`, `object_normal_matrix`, an `object_local_...` helper or `object_copy_index`, in its code or its helpers | keeps each object's matrix (the kernel's `F_OBJECT`) |
 | a volume function calls `vgrid` | has the grid's bindings (`F_GRID`) |
 | writes `o.opacity` / `o.emissive` (or uses `o` whole: an assignment, a pointer passed on) | has it in the alpha test's / the emitters' dispatch (the emitters': where a material that emits has the function) |
+| writes `o.opacity`, on an alpha-tested material | makes no cutout map of that material (`renderer/src/cutout.rs`): a live view's shadow rays to emitters, which go by the maps, ask the function there instead, as every other ray does (docs/RUNTIME.md "How live differs from offline", `A_CUTOUT_EMITTERS`). One that leaves the opacity alone leaves the material's alpha its texture's, and the map is made |
 | a vertex function reads a member `time` | runs it again each frame |
 | is declared `fn vf_<name>` | takes it as a vertex function (`fn mf_<name>`: a material function) |
 

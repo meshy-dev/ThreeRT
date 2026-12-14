@@ -33,7 +33,7 @@ const TRACE_CLOSEST: u32 = 0u;
 const TRACE_SHADOW: u32 = 1u;
 const TRACE_ANY: u32 = 2u;
 // Any hit on any surface, an alpha-cutout's triangles by their maps, with no read of their texture (live emitter
-// shadow rays: `emitter_tr`; one without a map is opaque).
+// shadow rays: `emitter_tr`); a cutout the maps do not know by its alpha.
 const TRACE_ANY_OPAQUE: u32 = 3u;
 const TRI_MASKED: u32 = 2u;
 // Highest texture-page mip (texpack::MIPS - 1) and the ray-cone LOD bias (negative = sharper; accumulation antialiases).
@@ -67,7 +67,7 @@ override APPROX: u32 = 0u;
 const A_GLASS_SHADOWS: u32 = 1u;   // shadow rays to the analytic lights and the sky pass glass in full, untinted (`shadow_tr`)
 const A_MEDIA_SHADOWS: u32 = 2u;   // of the media only the homogeneous ones dim shadow rays (`media_shadows`)
 const A_CUTOUT_PATHS: u32 = 4u;    // cutouts are opaque to rays past a camera hit's own, off mirror paths (`cutouts_opaque`)
-const A_CUTOUT_EMITTERS: u32 = 8u; // emitters' shadow rays ask a cutout's map and read no texture; one without maps is opaque to them (`emitter_tr`)
+const A_CUTOUT_EMITTERS: u32 = 8u; // emitters' shadow rays ask a cutout's map and read no texture; one the maps do not know is asked its alpha (`emitter_tr`)
 const A_FAR_EMITTERS: u32 = 16u;   // the light tree proposes no emitter beyond LT_FAR (`lt_imp`; without a tree: the emitter cull)
 const A_CUTOUT_DEEP: u32 = 32u;    // of the cutouts a ray that sees (a camera ray, a mirror path's) meets, the CUTOUT_DEEP-th stands whole: the alpha is asked of those before it alone (`trace`, `trace_units`)
 const A_PATH_REG: u32 = 64u;       // normal-map mip variance roughness compensation, secondary-bounce roughness floor, clear-glass primary chain + outer Fresnel split, and reservoir / joint-guide specular reuse
@@ -343,8 +343,9 @@ fn cutout_cell(u: f32, v: f32, n: u32) -> u32 {
     return j * (2u * n - j) + 2u * i + u32(across);
 }
 // What the map says of the point (u, v) of triangle `rank` of section `part` of an instance whose rows begin at
-// `rows`: 1 solid, 0 a hole, -1 the section has no map (a material whose function may change its opacity, a
-// section an edit made). A cell that is a part of both counts as the larger part (its state's low bit).
+// `rows`: 1 solid, 0 a hole, -1 the maps do not know the section (a material whose function writes its opacity or
+// that was edited since they were made, a mesh an edit wrote): its alpha says. A cell that is a part of both counts
+// as the larger part (its state's low bit).
 fn cutout_mapped(rows: u32, part: u32, rank: u32, u: f32, v: f32) -> i32 {
     let run = row_word(rows, part, 3u) >> 1u;
     if (run == 0u) { return -1; }
