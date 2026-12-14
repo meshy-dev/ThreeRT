@@ -1505,6 +1505,48 @@ fn what_a_function_emits_moves_with_time_only_where_it_reads_the_clock() {
     }
 }
 
+/// What an edit of a material changed of what the camera sees is measured in the frame after the edit
+/// (geometry_surface.wgsl `shown_change`): the camera hit's sample says the share with its tag (its albedo's w: a
+/// sixteenth of the share over the tag; a reconstruction's reactive mask and the upscaler's hold on its history are
+/// that share there). Nothing moved and no motion vector says the wall shows another colour. Its shading is not
+/// animated for it (the tag stays under 1.1: the views keep their histories of the light on it). In the frame after
+/// that one nothing is measured, whatever the scene's clock does (it stands still here); nor for a material set again
+/// as it is, nor on the floor beside the wall, whose material no edit touched.
+#[test]
+fn what_an_edit_of_a_material_changed_is_measured_in_the_frame_after() {
+    let presets = crate::default_presets_dir();
+    let open = |w: &World| gpu::Gpu::new().and_then(|g| LiveCore::new(g, w, Path::new("."), &presets, 96, 54));
+    let mat = |color: f32| -> crate::desc::Material { serde_json::from_value(serde_json::json!({ "name": "m", "color": [color, color, color], "opacity": 1, "metalness": 0, "roughness": 1, "emissive": [0, 0, 0], "emissiveIntensity": 0, "doubleSided": true })).unwrap() };
+    let mut w = world();
+    w.set_material(7, mat(0.8));
+    w.set_object(10, "wall".into(), None, Kind::Mesh { geometry: 2, material: 7, own_blas: false, materials: vec![] }, true, false).unwrap();
+    let mut live = match open(&w) {
+        Ok(c) => c,
+        Err(e) => return eprintln!("skipped: {e}"),
+    };
+    w.take_changes();
+    live.fixed_dt = Some(1.0 / 60.0);
+    // (The wall fills the middle of the view; the panel and the lamp stand to its sides.)
+    let tag = |live: &mut LiveCore| {
+        live.render(1, |_, _| {});
+        let (iw, ih) = live.internal_size();
+        let samples: Vec<[f32; 20]> = read_back(live, &live.targets.accum, 0, (iw * ih) as u64 * gpu::SAMPLE_BYTES);
+        samples[(ih / 2 * iw + iw / 2) as usize][7]
+    };
+    assert_eq!([tag(&mut live), tag(&mut live)], [1.0, 1.0], "a wall nothing has edited");
+    w.set_material(7, mat(0.8));
+    assert!(!live.commit(&mut w).unwrap(), "in place ({:?})", live.fallback);
+    assert_eq!(tag(&mut live), 1.0, "its material set again as it is");
+    // (The colours are the material's as given, linear: the share is their difference over the greater.)
+    for (from, to) in [(0.8f32, 0.4f32), (0.4, 0.6), (0.6, 0.594)] {
+        w.set_material(7, mat(to));
+        assert!(!live.commit(&mut w).unwrap(), "in place ({:?})", live.fallback);
+        let share = (from - to).abs() / from.max(to);
+        let (after, then) = (tag(&mut live), tag(&mut live));
+        assert!(((after - 1.0) * 16.0 - share).abs() < 0.01 && then == 1.0, "its colour {from} -> {to}: the frame after the edit says {} of it changed (expected {share}), the one after that {}", (after - 1.0) * 16.0, (then - 1.0) * 16.0);
+    }
+}
+
 /// Volumes come, change and go in place, in a scene that had none: a box of haze (a volume function the scene had
 /// not, the scene's first medium), a homogeneous glowing sphere whose function's name sorts before the first's (a
 /// build numbers them by name, the view in the order they came), a third (the table grows), the first set again

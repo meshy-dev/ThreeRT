@@ -401,7 +401,7 @@ struct FgMotionInputs {
     // displacement `-v.xy * F.isz / F.size`. Since `MTLFXFrameInterpolator` has no separate reactive-mask input,
     // attenuate motion by `(1 - reactive)` where animated shading or foreground emission-only volumes override the
     // background surface motion.
-    let motion = -v.xy * vec2<f32>(F.isz) / vec2<f32>(F.size) * (1.0 - clamp(v.w, 0.0, 1.0));
+    let motion = -v.xy * vec2<f32>(F.isz) / vec2<f32>(F.size) * (1.0 - (abs(v.w) - 2.0 * floor(abs(v.w) * 0.5)));
     return FgMotionInputs(depth, motion);
 }
 

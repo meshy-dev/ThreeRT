@@ -165,7 +165,7 @@ Not drawn of a fat line: a `Line2NodeMaterial`'s nodes (`colorNode`, `offsetNode
 - **`ThreeRTVolume`**: heterogeneous / homogeneous participating media (`box` or `sphere` bounds, extinction, albedo, phase `g`, temperature emission).
 - **`attachMaterialFunction(material, { name, code, params, textures })`**: attach a custom WGSL surface shader function (`i: MatIn, m: Material -> o: MatOut`) evaluated at ray hits on any `THREE.Material`.
 - **`renderer.pick(u, v)`**: hardware BVH ray query returning the hit `THREE.Object3D`, world point, normal, and distance.
-- **`renderer.setRendering(request)` / `renderer.getRenderingStatus()`**: live quality preset and neural/spatial denoiser & upscaler selection (`metalfx-denoised`, `dlss-rr`, `builtin`).
+- **`renderer.setRendering(request)` / `renderer.getRenderingStatus()`**: the live view's settings, as the engine takes them: `quality` (`"auto"`, a tier such as `"balanced"`, or a render scale as a number: `0.5`), `reconstruction` (`"builtin"`, `"metalfx-denoised"`, `"dlss-rr"`, ..., or a list in order of preference), `frameGeneration` (`"off"`, `"auto"`, `"2x"`), `latency` (`"off"`, `"auto"`, `"on"`). The status says what the last frame ran and why not the rest.
 
 ## Node Materials (TSL) and WGSL
 

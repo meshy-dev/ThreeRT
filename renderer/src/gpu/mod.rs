@@ -236,6 +236,10 @@ pub struct Params {
     /// the last four's lengths. As written: zeros (the kernel asks the buffers).
     pub live_first: [[u32; 4]; 2],
     pub live_len: [u32; 4],
+    /// The frame drawn before this one (live): the scene time it was drawn at (s; `time`'s then), -, -, -. A camera's
+    /// hit is shaded again as that frame had it, for how much of what it shows is other now (geometry_surface.wgsl
+    /// `shown_change`). Offline: `time`'s.
+    pub before: [f32; 4],
 }
 
 /// A vertex's bytes (`indexed::Vertex`): the stride the acceleration structures read positions by.
