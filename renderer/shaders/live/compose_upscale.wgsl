@@ -1,3 +1,132 @@
+// A joint reconstruction gets a single set of guides for two images seen in
+// glass. Condition only the transmitted glossy surface. A small tent gather
+// estimates the current pixel from compatible samples and bounds its history.
+// A steady view can average many more rays than the sharp overlay needs.
+// The fourth half in slot 1 holds 2 * samples + roughness. A negative
+// sign records consistent light across the neighbourhood. Only this
+// pixel reads and writes its history, including during a camera move.
+fn pane_specular(q: u32, xy: vec2<u32>, centre: vec3<f32>, valid: bool, ceiling: f32, speed: f32, tint: f32) -> vec4<f32> {
+    let t = sample_px[q].color.w;
+    let n = sample_px[q].normal.xyz;
+    let rough = sample_px[q].emit.w;
+    let changed = fract(abs(sample_px[q].albedo.w) * 4.0) * 4.0;
+    var edited = changed > 0.99;
+    var lo = centre;
+    var hi = centre;
+    var sum = 4.0 * centre;
+    var weight = 4.0;
+    for (var k = 0; k < 9; k++) {
+        if (k == 4) { continue; }
+        let offset = vec2<i32>(k % 3 - 1, k / 3 - 1);
+        let p = vec2<i32>(xy) + offset;
+        if (any(p < vec2<i32>(0)) || any(p >= vec2<i32>(L.isz.xy))) { continue; }
+        let j = u32(p.y) * L.isz.x + u32(p.x);
+        // Unlike the earlier incident-ray gather, these samples already
+        // include their own camera rays' transmission.
+        if (sample_px[j].albedo.w >= 0.0 || abs(motion_in[j].w) != tint ||
+            sample_px[j].emit.w >= MIRROR_ROUGHNESS || abs(sample_px[j].color.w - t) > 0.05 * t ||
+            abs(sample_px[j].emit.w - rough) > 0.15 || dot(sample_px[j].normal.xyz, n) < 0.94) { continue; }
+        var s = finite_or_zero(sample_px[j].spec.rgb);
+        edited = edited || fract(abs(sample_px[j].albedo.w) * 4.0) * 4.0 > 0.99;
+        s *= min(1.0, ceiling / max(lum(s), 1e-8));
+        lo = min(lo, s);
+        hi = max(hi, s);
+        let w = select(1.0, 2.0, any(offset == vec2<i32>(0)));
+        sum += w * s;
+        weight += w;
+    }
+    let radius = smoothstep(0.02, 0.10, rough);
+    let now = mix(centre, sum / weight, radius);
+    let evenly_lit = lum(lo) > 0.25 * lum(hi);
+    let sign_w = select(1.0, -1.0, evenly_lit);
+    let fresh = vec4<f32>(now, sign_w * (2.0 + rough));
+    if (!valid || edited || speed >= 3.0) { return fresh; }
+    let old = spec_load(1u, q);
+    let frames = floor(0.5 * abs(old.w));
+    if (frames < 1.0 || abs(abs(old.w) - 2.0 * frames - rough) > 0.15) { return fresh; }
+    // An unrelated animated lamp can keep mode.z set indefinitely. A
+    // neighbourhood of misses is evidence of a switch-off only when it
+    // was consistently lit. An explicit edit at a ray hit wins above.
+    if (L.mode.z != 0u || speed > 0.0) {
+        if (old.w < 0.0 && lum(hi) < 0.1 * lum(old.rgb)) { return fresh; }
+        if (evenly_lit && lum(lo) > 4.0 * lum(old.rgb)) { return fresh; }
+        if (evenly_lit && old.w < 0.0 && dot(old.rgb, hi) < 0.1 * length(old.rgb) * length(hi)) { return fresh; }
+    }
+    // A temporal blend with current weight a has mean age (1-a)/a.
+    // Limit the mean displacement to the tent's radius in traced pixels,
+    // fading out reuse entirely when moving past the whole footprint.
+    let motion = max(speed / max(speed + radius, 1e-6), smoothstep(2.0, 3.0, speed));
+    let count = min(frames + 1.0, 48.0);
+    let response = max(max(changed * changed, 1.0 / count), motion);
+    let retained = min(count, ceil(1.0 / response));
+    return vec4<f32>(mix(old.rgb, now, response), sign_w * (2.0 * retained + rough));
+}
+
+// During motion a short history needs more samples. Gather diffuse mesh
+// light only across the same reflected surface. Include zero samples:
+// testing a draw's brightness here would bias partial shadows.
+fn pane_sky_gather(xy: vec2<u32>, guide: vec4<f32>, centre: vec3<f32>, ceiling: f32) -> vec3<f32> {
+    let n = unpack4x8snorm(u32(guide.y)).xyz;
+    var sum = 2.0 * centre;
+    var weight = 2.0;
+    for (var k = 0; k < 9; k++) {
+        if (k == 4) { continue; }
+        let p = vec2<i32>(xy) + vec2<i32>(k % 3 - 1, k / 3 - 1);
+        if (any(p < vec2<i32>(0)) || any(p >= vec2<i32>(L.isz.xy))) { continue; }
+        let j = u32(p.y) * L.isz.x + u32(p.x);
+        let g = motion_in[j];
+        if (any(g.zw != guide.zw) || abs(g.x - guide.x) > 0.05 * guide.x ||
+            dot(n, unpack4x8snorm(u32(g.y)).xyz) < 0.94) { continue; }
+        if (sample_px[j].color.w != 0.0 || sample_px[j].albedo.w >= 0.0 || medium_share(j) > 0.0) { continue; }
+        let s = finite_or_zero(sample_px[j].spec.rgb / L.misc2.w);
+        sum += s * min(1.0, ceiling / max(lum(s), 1e-8));
+        weight += 1.0;
+    }
+    return sum / weight;
+}
+
+// Over sky the only random reflection term is diffuse mesh lighting.
+// Clamping its mean to the current samples loses energy whenever the
+// brighter parts of a large emitter were missed. Keep a separate mean
+// in slot 1. Encode 16 * frames + run length exactly in half precision,
+// positive for consecutive hits and negative for consecutive misses.
+fn pane_sky_light(q: u32, current: vec3<f32>, valid: bool, speed: f32) -> vec4<f32> {
+    // Keep the centre's evidence independent of the neighbours even
+    // when their samples have already reduced the variance of current.
+    let lit = any(sample_px[q].spec.rgb > vec3<f32>(0.0));
+    let sign_w = select(-1.0, 1.0, lit);
+    let fresh = vec4<f32>(current, sign_w * 17.0);
+    if (!valid || speed >= 3.0) { return fresh; }
+    let old = spec_load(1u, q);
+    let frames = floor(abs(old.w) / 16.0);
+    if (frames < 1.0) { return fresh; }
+    let run = abs(old.w) - 16.0 * frames;
+    let same = (old.w > 0.0) == lit;
+    // A single empty draw is normal in partial shadow. Respond to a
+    // light edit after a steady run only if nearby samples agree.
+    if (L.mode.z != 0u && !same && run >= 8.0) {
+        let iw = L.isz.x;
+        var agreed = 0u;
+        for (var tap = 0u; tap < 4u; tap++) {
+            let axis = select(1u, iw, tap >= 2u);
+            let j = select(q - axis, q + axis, (tap & 1u) != 0u);
+            if (j >= iw * L.isz.y || abs(i32(j % iw) - i32(q % iw)) > 1) { continue; }
+            if (sample_px[j].albedo.w >= 0.0 || sample_px[j].color.w > 0.0) { continue; }
+            if (any(sample_px[j].spec.rgb > vec3<f32>(0.0)) != lit) { agreed = 0u; break; }
+            agreed++;
+        }
+        if (agreed >= 3u) { return fresh; }
+    }
+    // Bound the mean displacement of a same-pixel history to one traced
+    // pixel. Carry its reduced length across a stop or a reversal.
+    let count = min(frames + 1.0, 24.0);
+    let motion = max(speed / (speed + 1.0), smoothstep(2.0, 3.0, speed));
+    let response = max(1.0 / count, motion);
+    let retained = min(count, ceil(1.0 / response));
+    let streak = select(1.0, min(run + 1.0, 15.0), same);
+    return vec4<f32>(mix(old.rgb, current, response), sign_w * (16.0 * retained + streak));
+}
+
 // The frame at render resolution: each traced sample's colour (its own albedo times the denoised irradiance, the
 // denoised specular, both through the media before the surface, what the camera ray saw directly and the deterministic
 // direct light) into fb (w: first-hit distance), and its motion into `sample_vel`: screen velocity (output pixels this
@@ -18,33 +147,9 @@ fn compose(@builtin(global_invocation_id) gid: vec3<u32>) {
     let nw = sample_px[q].normal.w;
     let em0 = sample_px[q].emit.rgb;
     let t = c0.w;
-    var lighting: vec3<f32>;
-    if (L.mode.w == 1u) {
-        // The trace kept the whole specular path, including deferred-cache lighting. No irradiance
-        // demodulation or temporal/spatial filter here. Keep the pre-reconstruction signals for snapshots.
-        var spec = finite_or_zero(sample_px[q].spec.rgb / L.misc2.w);
-        let ceiling = sample_clamp();
-        spec *= min(1.0, ceiling / max(lum(spec), 1e-8));
-        spec_store(1u, q, vec4<f32>(spec, 1.0));
-        var d_s = c0.rgb / max(L.misc2.w, 1.0);
-        if (non_finite(d_s)) { d_s = vec3<f32>(0.0); }
-        if (lum(d_s) > ceiling) { d_s *= ceiling / lum(d_s); }
-        lighting = d_s + spec;
-    } else {
-        lighting = fa[q].rgb * max(a0.rgb, vec3<f32>(0.02)) + spec_load(1u, q).rgb;
-    }
     let m_tr = clamp(fract(nw) * 2.0, 0.0, 1.0);
     let m_sh = floor(nw) / 255.0;
-    let em_c = finite_or_zero(em0 / max(L.misc2.w, 1.0));
-    var c = lighting * m_tr + em_c + direct_in[q].rgb;
-    // (The fog's light before the surface, where it has its volume: `fog_up` left this sample's in `fb`, which this
-    // pass writes below. For a joint denoiser, which takes the samples as they are, it is kept beside the sample
-    // too, in `fa`: that denoiser has it as its overlay, reconstruction.wgsl `rc_joint_inputs`.)
-    if (fog_on()) {
-        let fog_light = fb[q].rgb * m_tr;
-        if (L.mode.w == 1u) { fa[q] = vec4<f32>(fog_light, 0.0); }
-        c += fog_light;
-    }
+    var em_c = finite_or_zero(em0 / max(L.misc2.w, 1.0));
     let sp = sample_pos(i32(gid.x), i32(gid.y));
     let dir = ray_dir(L.cur, sp.x, sp.y);
     var p = L.cur.pos.xyz + dir * 1.0e6;
@@ -57,24 +162,150 @@ fn compose(@builtin(global_invocation_id) gid: vec3<u32>) {
     // so the upscaler reads its history where it wrote it.)
     var vel = vec2<f32>(0.0);
     let mv = motion_in[q];
+    let previous = sample_vel[q];
     let object_moves = mv.w > 0.5 && t > 0.0;
-    if (L.size.w == 0u && (camera_moves() || object_moves)) {
+    let moving_camera = camera_moves();
+    var in_front = true;
+    if (L.size.w == 0u && (moving_camera || object_moves)) {
         let pv = prev_pixel(p + select(vec3<f32>(0.0), mv.xyz, object_moves));
-        if (pv.z > 0.0) { vel = clamp(sp - 0.5 - pv.xy, vec2<f32>(-2048.0), vec2<f32>(2048.0)); }
+        in_front = pv.z > 0.0;
+        if (in_front) { vel = clamp(sp - 0.5 - pv.xy, vec2<f32>(-2048.0), vec2<f32>(2048.0)); }
+    }
+    // A joint frame skips both denoising and the builtin upscaler. Its spec_pp slot 0
+    // is free from one compose to the next, with one reader/writer per pixel. Average
+    // coverage of fine detail (a strip light reflected through moving drops) at rest.
+    // Reject on camera or object motion, cuts, resolution changes and changes of depth.
+    // Store a zero length everywhere else so newly revealed panes start from this frame.
+    let pane = a0.w < 0.0 && m_sh == 0.0;
+    let narrow_pane = a0.w < -NARROW_PANE_FLAG;
+    let tag = abs(a0.w) - select(0.0, NARROW_PANE_FLAG, narrow_pane);
+    var lighting: vec3<f32>;
+    if (L.mode.w == 1u) {
+        var h = vec2<u32>(0u);
+        var frames = 1.0;
+        var spec_valid = false;
+        let tint = abs(mv.w);
+        if (pane && !object_moves && tag < 1.5) {
+            var key = u32(max(tint - 1.0, 0.0));
+            if (t == 0.0 && mv.x > 0.0) {
+                // Include reflected surface identity and coarse view depth
+                // in the history test where the sky's own depth is zero.
+                let plane = mv.x * dot(dir, L.cur.fwd.xyz);
+                key ^= (u32(mv.z) ^ (bitcast<u32>(plane) >> 20u)) & 4095u;
+            }
+            // Jitter can move the hit by several percent on a stationary
+            // grazing surface. Compare the distance to its tangent plane
+            // along the fixed pixel-centre ray. Bound the correction for
+            // perturbed normals and keep the traced distance for bent rays.
+            var history_depth = depth;
+            if (t > 0.0 && tag < 1.1) {
+                let n = sample_px[q].normal.xyz;
+                let centre = (vec2<f32>(gid.xy) + 0.5) * vec2<f32>(L.size.xy) / vec2<f32>(L.isz.xy);
+                let dc = ray_dir(L.cur, centre.x, centre.y);
+                let nc = dot(n, dc);
+                if (nc < -0.05) { history_depth = t * clamp(dot(n, dir) / nc, 0.97, 1.03) * dot(dc, L.cur.fwd.xyz); }
+            }
+            if (L.size.w == 0u && in_front && all(L.isz.xy == L.isz.zw)) {
+                let prev = spec_pp[q];
+                let prior_frames = f32((prev.y >> 16u) & 15u);
+                let matched = prior_frames > 0.0 && (prev.y >> 20u) == key &&
+                    abs(previous.z - history_depth) <= 0.03 * history_depth;
+                spec_valid = matched && (!moving_camera || tag < 1.1);
+                if (matched && !moving_camera) {
+                    // A light may switch off without moving. Keep jittered edge coverage
+                    // while the current neighbours still contain that colour (neighbourhood
+                    // clamp as in the builtin upscaler, Karis 2014).
+                    var old = spec_load(0u, q).rgb;
+                    if (any(abs(old - em_c) > 0.1 * max(old, em_c))) {
+                        var lo = em_c;
+                        var hi = em_c;
+                        for (var tap = 0u; tap < 4u; tap++) {
+                            let axis = select(1u, iw, tap >= 2u);
+                            let j = select(q - axis, q + axis, (tap & 1u) != 0u);
+                            if (j >= iw * ih || abs(i32(j % iw) - i32(gid.x)) > 1) { continue; }
+                            if (sample_px[j].albedo.w >= 0.0 || abs(motion_in[j].w) != tint) { continue; }
+                            let c_j = sample_emission(j);
+                            lo = min(lo, c_j);
+                            hi = max(hi, c_j);
+                        }
+                        old = clamp(old, lo, hi);
+                        // A compact light can turn on at a single pixel while
+                        // all four neighbours remain dark. Its deterministic
+                        // contribution can respond immediately at this pixel.
+                        if (L.mode.z != 0u) {
+                            let delta = abs(old - em_c) / max(max(old, em_c), vec3<f32>(1e-6));
+                            old = mix(old, em_c, smoothstep(vec3<f32>(0.10), vec3<f32>(0.50), delta));
+                        }
+                    }
+                    frames = min(prior_frames + 1.0, 15.0);
+                    em_c = mix(old, em_c, 1.0 / frames);
+                }
+            }
+            // Half-float overlay RGB, four bits of history length and twelve
+            // of transmission. The previous view depth is in sample_vel.z.
+            let v = min(em_c, vec3<f32>(6.0e4));
+            h = vec2<u32>(pack2x16float(v.rg), pack2x16float(vec2<f32>(v.b, 0.0)) | (u32(frames) << 16u) | (key << 20u));
+        }
+        spec_pp[q] = h;
+        // The trace kept the whole specular path, including deferred lighting.
+        // Slot 1 also exposes the pre-reconstruction signal for snapshots.
+        var spec = finite_or_zero(sample_px[q].spec.rgb / L.misc2.w);
+        let ceiling = sample_clamp();
+        spec *= min(1.0, ceiling / max(lum(spec), 1e-8));
+        var record = vec4<f32>(spec, sample_px[q].emit.w);
+        if (pane && t > 0.0 && record.w < MIRROR_ROUGHNESS && L.misc2.w == 1.0 && (!moving_camera || narrow_pane)) {
+            let speed = length(vel * vec2<f32>(L.isz.xy) / vec2<f32>(L.size.xy));
+            record = pane_specular(q, gid.xy, spec, spec_valid, ceiling, speed, tint);
+            spec = record.rgb;
+        } else if (pane && t == 0.0 && mv.x > 0.0) {
+            var speed = 0.0;
+            if (moving_camera) {
+                // For a planar pane the reflected hit's virtual image is
+                // along the camera ray at the full reflected path length.
+                // Leave the actual sky motion and depth unchanged.
+                let pv = prev_pixel(L.cur.pos.xyz + dir * mv.x);
+                spec_valid = spec_valid && pv.z > 0.0;
+                speed = length((sp - 0.5 - pv.xy) * vec2<f32>(L.isz.xy) / vec2<f32>(L.size.xy));
+                spec = pane_sky_gather(gid.xy, mv, spec, ceiling);
+            }
+            record = pane_sky_light(q, spec, spec_valid, speed);
+            spec = record.rgb;
+        }
+        spec_store(1u, q, record);
+        var d_s = c0.rgb / max(L.misc2.w, 1.0);
+        if (non_finite(d_s)) { d_s = vec3<f32>(0.0); }
+        if (lum(d_s) > ceiling) { d_s *= ceiling / lum(d_s); }
+        lighting = d_s + spec;
+    } else {
+        lighting = fa[q].rgb * max(a0.rgb, vec3<f32>(0.02)) + spec_load(1u, q).rgb;
+    }
+    var c = lighting * m_tr + em_c + direct_in[q].rgb;
+    // (The fog's light before the surface, where it has its volume: `fog_up` left this sample's in `fb`, which this
+    // pass writes below. For a joint denoiser, which takes the samples as they are, it is kept beside the sample
+    // too, in `fa`: that denoiser has it as its overlay, reconstruction.wgsl `rc_joint_inputs`.)
+    var overlay_light = vec3<f32>(0.0);
+    if (fog_on()) {
+        let fog_light = fb[q].rgb * m_tr;
+        overlay_light = fog_light;
+        c += fog_light;
+    }
+    if (L.mode.w == 1u && (fog_on() || pane)) {
+        fa[q] = vec4<f32>(overlay_light + select(vec3<f32>(0.0), em_c, pane), 0.0);
     }
     let shown = finite_or_zero(max(c, vec3<f32>(0.0)));
     fb[q] = vec4<f32>(shown, t);
     // (None on animated shading or bent glass in camera motion: it shows this frame's picture without refractive trail.)
-    let reactive = max(select(0.0, 1.0, a0.w > 1.5 || (a0.w > 1.1 && camera_moves())), clamp(m_sh / UP_MEDIUM, 0.0, 1.0));
+    // Raw samples use the sign to mark glass over a lit surface (rc_joint_inputs).
+    let reactive = max(select(0.0, 1.0, tag > 1.5 || (tag > 1.1 && moving_camera)), clamp(m_sh / UP_MEDIUM, 0.0, 1.0));
     // (With the sample's tag, a sixteenth of it: pathtrace.wgsl `accum`.)
-    let own = select(0.0, fract(a0.w * 4.0) * 4.0, t > 0.0);
+    let own = select(0.0, fract(tag * 4.0) * 4.0, t > 0.0);
     // The share the sample measured a frame ago holds for this frame too, where the sample is the same place (nothing
     // moved, the same traced grid: `sample_vel` still has that frame's). The measure is of one point of the pixel, a
     // frame against the one before: a pixel that the edge of a moving pattern lay across is part the pattern in its
     // history, and the point may have been off the pattern in both frames. In the frame before, the point or one
     // beside it was on the pattern still. (A share that is held is written negative, and is not held again.)
     var held = 0.0;
-    let last = sample_vel[q].w;
+    let last = previous.w;
     if (L.size.w == 0u && all(L.isz.xy == L.isz.zw) && vel.x == 0.0 && vel.y == 0.0 && last > 0.0) { held = changed_share(last); }
     let changed = max(own, held);
     sample_vel[q] = vec4<f32>(vel, depth, mask_pack(max(reactive, changed), changed) * select(-1.0, 1.0, own >= held));

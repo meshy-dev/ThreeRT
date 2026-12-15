@@ -327,6 +327,7 @@ const BESIDE_EMITTERS: [[usize; 4]; 2] = [[34, 19, 50, 35], [49, 33, 61, 44]];
 
 mod assets_media;
 mod emitters_instances;
+mod joint_lighting;
 mod meshes_materials;
 mod pipeline_radiance;
 mod poses_skinning;

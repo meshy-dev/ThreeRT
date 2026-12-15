@@ -819,9 +819,6 @@ fn cutouts_opaque() -> bool {
     return approx(A_CUTOUT_PATHS) && cur_depth >= 1u && !mirror_path;
 }
 
-// A path stays mirror-like (`mirror_path`) through specular samples off surfaces smoother than this.
-const MIRROR_ROUGHNESS: f32 = 0.3;
-
 // Whether a cutout let the last shadow ray through (the shadow rays' functions clear it, `trace` sets it).
 var<private> shadow_hole: bool = false;
 
@@ -839,6 +836,8 @@ const DL_REST: u32 = 1u;
 const DL_SAMPLED: u32 = 2u;
 // (The directional lights alone: the guides' pass, each output pixel's own.)
 const DL_SUN: u32 = 3u;
+// A thin sheet whose mesh lighting is sampled via its reflected image.
+const DL_IMAGE: u32 = 4u;
 var<private> dl_part: u32 = 0u;
 
 // `direct_light` without the sky: a surface seen in a reflection lights itself from the lights, the sky's light
@@ -1021,7 +1020,7 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> Surface {
         }
     }
     if (shown) { s.emissive *= no_tonemap_scale(m); }
-    if (nvar_a2 > 0.0 && !(has(F_GLASS) && m.layer.x > 0.0 && rough < GLASS_DELTA)) {
+    if (nvar_a2 > 0.0 && !(has(F_GLASS) && m.layer.x > 0.0 && rough <= GLASS_DELTA)) {
         let rc = clamp(rough, 0.02, 1.0);
         let a2_new = min(rc * rc * rc * rc + nvar_a2, 0.25);
         rough = sqrt(sqrt(a2_new));

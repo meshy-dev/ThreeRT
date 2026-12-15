@@ -16,9 +16,10 @@ struct EmitTarget {
     card: bool,
     ok: bool,
     le: f32,
+    diffuse_peak: f32,
 };
 
-fn load_emit_target(idx: u32) -> EmitTarget {
+fn load_emit_target(idx: u32, kd: vec3<f32>) -> EmitTarget {
     var z: EmitTarget;
     z.ok = false;
     if (idx >= P.counts.y) { return z; }
@@ -40,6 +41,7 @@ fn load_emit_target(idx: u32) -> EmitTarget {
     z.e2 = em.e2;
     z.ln = cr / a2;
     z.le = le;
+    z.diffuse_peak = mesh_diffuse_peak(kd, m.emissive.rgb, pw);
     z.card = emitter_is_card(em);
     z.ok = true;
     return z;
@@ -55,7 +57,8 @@ fn eval_emit_target(et: EmitTarget, p: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, v
     var cos_l = dot(et.ln, -l);
     if (!et.card) { cos_l = abs(cos_l); }
     if (cos_l <= 0.0) { return 0.0; }
-    return et.le * fast_bsdf_lum(n, ng, v, l, base_lum, rough, metal, spec, 1.0, false) * cos_l / d2;
+    let usual = et.le * fast_bsdf_lum(n, ng, v, l, base_lum, rough, metal, spec, 1.0, false);
+    return mesh_target(usual, et.diffuse_peak, dot(n, l)) * cos_l / d2;
 }
 
 // Pass 1 of native two-pass reservoir resampling (ray-query free): draws each traced pixel's canonical local-light and
@@ -300,7 +303,7 @@ fn direct_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let j_idx = u32(pv1.x);
                     if (j_idx < P.counts.y) {
                         let j_b = pair_unpack(pv1.y, 12u);
-                        let j_et = load_emit_target(j_idx);
+                        let j_et = load_emit_target(j_idx, vec3<f32>(0.0));
                         if (j_et.ok) {
                             let ph_0 = eval_emit_target(j_et, s.p, s.n, s.ng, v, s_blum, s.roughness, s.metallic, s.specular, j_b);
                             let ph_p = eval_emit_target(j_et, pp, pn, pn, pv, p_blum, p_rough, p_metal, p_spec, j_b);
@@ -439,11 +442,14 @@ fn direct_spatial_resolve(gid_xy: vec2<u32>, pix: u32, s: Surface, lb: Lobes, v:
     var ph0_e = 0.0;
     var self_et: EmitTarget;
     self_et.ok = false;
+    // Use the current receiver's colour for both evaluations of each
+    // spatial pair. Neighbour records carry only a scalar base colour.
+    let kd = mesh_diffuse_chroma(s);
     if (has_emit && self_v1.x >= 0.0 && self_v1.z > 0.0) {
         pick_e = u32(self_v1.x);
         pick_b = pair_unpack(self_v1.y, 12u);
         w_emit = self_v1.z;
-        self_et = load_emit_target(pick_e);
+        self_et = load_emit_target(pick_e, kd);
         ph0_e = eval_emit_target(self_et, s.p, s.n, s.ng, v, s_blum, s.roughness, s.metallic, s.specular, pick_b);
         if (!(ph0_e > 0.0)) { w_emit = 0.0; }
     }
@@ -576,7 +582,7 @@ fn direct_spatial_resolve(gid_xy: vec2<u32>, pix: u32, s: Surface, lb: Lobes, v:
                                 ph_j = eval_emit_target(self_et, nb.p, nb.n, nb.n, nb.v, nm.x, nm.y, nm.z, nm.w, j_b);
                             }
                         } else {
-                            let j_et = load_emit_target(j_idx);
+                            let j_et = load_emit_target(j_idx, kd);
                             if (j_et.ok) {
                                 ph_0 = eval_emit_target(j_et, s.p, s.n, s.ng, v, s_blum, s.roughness, s.metallic, s.specular, j_b);
                                 ph_j = eval_emit_target(j_et, nb.p, nb.n, nb.n, nb.v, nm.x, nm.y, nm.z, nm.w, j_b);
@@ -642,8 +648,9 @@ fn direct_spatial_resolve(gid_xy: vec2<u32>, pix: u32, s: Surface, lb: Lobes, v:
                 var pre_ok = true;
                 var pick_pdf = 0.0;
                 var le = vec3<f32>(0.0);
+                let proposal = emitter_proposal(s, v);
                 if (!adapt_dir) {
-                    pick_pdf = emitter_pmf(pick_e, em, o, ne) / (0.5 * a2_sel);
+                    pick_pdf = emitter_pmf(pick_e, em, o, ne, proposal) / (0.5 * a2_sel);
                     pre_ok = pick_pdf > 0.0;
                     if (pre_ok) { le = emitter_radiance(em, pick_b.x, pick_b.y, l); }
                 }
@@ -651,16 +658,19 @@ fn direct_spatial_resolve(gid_xy: vec2<u32>, pix: u32, s: Surface, lb: Lobes, v:
                     let f = eval_bsdf(s, lb, v, l);
                     if (any(f > vec3<f32>(0.0))) {
                         let frac = split_frac;
-                        let vis = emitter_tr(light_origin(s, o, l), l, dist * 0.999, rng_dim(D_EMIT_VIS));
+                        let vis = emitter_visibility(s, o, l, dist, emitter_offset(em, ln, o, lp));
                         if (vis > 0.0) {
                             if (adapt_dir) {
-                                pick_pdf = emitter_pmf(pick_e, em, o, ne) / (0.5 * a2_sel);
+                                pick_pdf = emitter_pmf(pick_e, em, o, ne, proposal) / (0.5 * a2_sel);
                             }
                             if (pick_pdf > 0.0) {
                                 if (adapt_dir) {
                                     le = emitter_radiance(em, pick_b.x, pick_b.y, l);
                                 }
-                                let pdf_w = pick_pdf * d2 / cos_l;
+                                // The reservoir carries its sampling weight. For MIS against
+                                // this receiver's BSDF use the proposal at this receiver.
+                                let density = emitter_point(em, o, ne, proposal.lobe, pick_b, false).z;
+                                let pdf_w = pick_pdf * d2 / cos_l * density;
                                 let wgt = light_mis(pdf_w, s, lb, v, l) * tr1(vis);
                                 let r = le * f * wgt * (w_emit * cos_l / d2);
                                 sum += r;
@@ -1170,8 +1180,10 @@ fn direct(@builtin(global_invocation_id) gid: vec3<u32>) {
     lt_list = at.list;
     lt_list_n = at.list_n;
     if (has(F_LISTS)) { lt_fb = LT_NONE; }
-    let v = direct_view(at, pix, gid.xy).xyz;
-    let lb = lobes(at.s, max(dot(at.s.n, v), 1e-4));
+    let dv = direct_view(at, pix, gid.xy);
+    let v = dv.xyz;
+    let lb = path_lobes(at.s, max(dot(at.s.n, v), 1e-4), at.chain && dv.w == 0.0);
+    image_masks = at.image_masks;
     var c = vec3<f32>(0.0);
     dl_spec = vec3<f32>(0.0);
     var took_reservoirs = false;
@@ -1205,12 +1217,14 @@ fn guide_color(radiance: vec3<f32>) -> vec3<f32> {
     // Keep a dark background dark and preserve the hue of bright emitters in the albedo guide.
     return radiance / max(1.0, max(radiance.r, max(radiance.g, radiance.b)));
 }
-fn guide_hit(origin: vec3<f32>, dir: vec3<f32>, footprint: f32, through_glass: bool) -> GuideHit {
+fn guide_hit(origin: vec3<f32>, dir: vec3<f32>, footprint: f32, through_glass: bool, saved: u32) -> GuideHit {
     var o = offset_origin(origin, dir);
     var d = dir;
     var first = 0.0;
     for (var i = 0u; i < 2u; i++) {
-        let h = trace(o, d, INF, TRACE_CLOSEST);
+        var h: Hit;
+        if (i == 0u && saved != 0u) { h = hit_load(saved).hit; }
+        else { h = trace(o, d, INF, TRACE_CLOSEST); }
         if (h.tri == 0xffffffffu) {
             var sky = env_radiance(d);
             if (through_glass) { sky = sky_mis(d, 0.0); }
@@ -1259,7 +1273,13 @@ fn guide_hit(origin: vec3<f32>, dir: vec3<f32>, footprint: f32, through_glass: b
         let x0 = P.cam_pos.xyz + d0 * px.color.w;
         let v0 = -d0;
         let nov0 = max(dot(n0, v0), 1e-4);
-        let rad = clamp(r_clamp * 24.0, 1.0, 10.0);
+        // At rest the local gather feeds a temporal mean. In motion
+        // wider lobes benefit from uncorrelated spiral taps so a rare
+        // return does not light a whole block of neighbouring pixels.
+        let pane = has(F_GLASS) && px.albedo.w < 0.0 && rough < MIRROR_ROUGHNESS
+            && (P.ltile2.x == 0u || px.albedo.w < -NARROW_PANE_FLAG
+                || (all(P.cam_pos == P.lt_cam[0]) && all(P.cam_fwd == P.lt_cam[1]) && all(P.cam_right.xyz == P.lt_cam[2].xyz)));
+        let rad = reflection_radius(r_clamp);
         let rot = f32((q * 2654435761u + P.size.z * 40503u) >> 8u) / 16777216.0 * (2.0 * PI);
         var sum_s = vec3<f32>(0.0);
         var wsum_s = 0.0;
@@ -1268,7 +1288,10 @@ fn guide_hit(origin: vec3<f32>, dir: vec3<f32>, footprint: f32, through_glass: b
         var own_s = vec3<f32>(0.0);
         for (var k = 0u; k <= 8u; k++) {
             var tc = vec2<i32>(gid.xy);
-            if (k > 0u) {
+            if (pane && k > 0u) {
+                let tap = i32(k) - select(1, 0, k > 4u);
+                tc += vec2<i32>(tap % 3 - 1, tap / 3 - 1);
+            } else if (k > 0u) {
                 let rk = rad * sqrt((f32(k) - 0.5) / 8.0);
                 let ak = f32(k) * 2.3999632 + rot;
                 tc += vec2<i32>(round(vec2<f32>(cos(ak), sin(ak)) * rk));
@@ -1276,26 +1299,52 @@ fn guide_hit(origin: vec3<f32>, dir: vec3<f32>, footprint: f32, through_glass: b
             if (tc.x < 0 || tc.y < 0 || tc.x >= i32(iw) || tc.y >= i32(ih)) { continue; }
             let j = u32(tc.y) * iw + u32(tc.x);
             let ja = jspec_at(j);
-            let rj = res_load(ja);
+            let ray = res_load(ja);
+            // A zero slot kept its entire sample (coat or transmission). Adding
+            // nearby rays to it would count its specular path twice.
+            if (px.albedo.w < 0.0 && k == 0u && ray.w == 0.0) { break; }
+            let rj = reflection_sample(ray, specular.rgb);
             if (k == 0u && rj.w < 0.0) { own_s = rj.rgb; }
             if (rj.w <= 0.0) { continue; }
             let gj = res_load(ja + 1u);
-            let tj = gj.x;
-            if (k > 0u && (tj <= 0.0 || abs(tj - px.color.w) > 0.05 * px.color.w + 0.02 || dot(dir_unpack(gj.y), n0) < 0.9)) { continue; }
-            var l = dir_unpack(gj.z);
+            let tj = abs(gj.x);
+            let nj = dir_unpack(gj.y);
+            if (k > 0u && (tj <= 0.0 || abs(tj - px.color.w) > 0.05 * px.color.w + 0.02 || dot(nj, n0) < 0.9)) { continue; }
             let st = gj.w;
-            if (k > 0u && st > 0.0 && st < 1.0e3) {
-                let ndcj = ((vec2<f32>(tc) + P.jitter.xy) / vec2<f32>(P.size.xy) * 2.0 - 1.0) * vec2<f32>(1.0, -1.0);
-                let dj = normalize(P.cam_fwd.xyz + P.cam_right.xyz * ndcj.x * P.cam_pos.w * P.cam_fwd.w + P.cam_up.xyz * ndcj.y * P.cam_pos.w);
-                let xj = P.cam_pos.xyz + dj * tj;
-                l = normalize(xj + l * st - x0);
+            var wt = 1.0;
+            if (pane) {
+                if (k > 0u) {
+                    if (abs(accum[j].emit.w - rough) > 0.10) { continue; }
+                    let offset = tc - vec2<i32>(gid.xy);
+                    wt = select(0.25, 0.5, any(offset == vec2<i32>(0)));
+                }
+            } else {
+                var l = dir_unpack(gj.z);
+                if (k > 0u && st > 0.0 && st < 1.0e3) {
+                    let ndcj = ((vec2<f32>(tc) + P.jitter.xy) / vec2<f32>(P.size.xy) * 2.0 - 1.0) * vec2<f32>(1.0, -1.0);
+                    let dj = normalize(P.cam_fwd.xyz + P.cam_right.xyz * ndcj.x * P.cam_pos.w * P.cam_fwd.w + P.cam_up.xyz * ndcj.y * P.cam_pos.w);
+                    let xj = P.cam_pos.xyz + dj * tj;
+                    l = normalize(xj + l * st - x0);
+                }
+                let nol = dot(n0, l);
+                if (nol <= 0.0) { continue; }
+                let h = normalize(v0 + l);
+                let a2_k = select(a2, max(a2, 2.5e-5), k > 0u);
+                wt = d_ggx(a2_k, max(dot(n0, h), 0.0)) * vis_smith_joint_approx(a2_k, nov0, nol) * nol / rj.w;
+                if (!(wt > 0.0)) { continue; }
             }
-            let nol = dot(n0, l);
-            if (nol <= 0.0) { continue; }
-            let h = normalize(v0 + l);
-            let a2_k = select(a2, max(a2, 2.5e-5), k > 0u);
-            let wt = d_ggx(a2_k, max(dot(n0, h), 0.0)) * vis_smith_joint_approx(a2_k, nov0, nol) * nol / rj.w;
-            if (!(wt > 0.0) || non_finite(rj.rgb)) { continue; }
+            // Two dissimilar normals can give a tail direction equally low
+            // densities. Their ratio alone then gives the tap full weight.
+            // Keep overlapping lobes unchanged. Beyond their combined slope
+            // widths, reduce confidence with the fourth-power GGX falloff.
+            let dn = nj - n0;
+            let separation2 = dot(dn, dn);
+            if (k > 0u && separation2 > a2) {
+                let rough_j = accum[j].emit.w;
+                let spread = r_clamp * r_clamp + rough_j * rough_j;
+                let overlap = min(1.0, spread * spread / separation2);
+                wt *= overlap * overlap;
+            }
             sum_s += rj.rgb * wt;
             wsum_s += wt;
             if (st > 0.0 && st < 1.0e3) {
@@ -1307,7 +1356,9 @@ fn guide_hit(origin: vec3<f32>, dir: vec3<f32>, footprint: f32, through_glass: b
         let resolved_s = select(vec3<f32>(0.0), specular.rgb * (sum_s / max(wsum_s, 1e-3)), wsum_s > 1e-3);
         let add_s = mix(own_s, resolved_s, blend_s);
         if (!non_finite(add_s)) { spec_rgb += max(add_s, vec3<f32>(0.0)); }
-        if (hit_d <= 0.0 && twsum_s > 1e-3) { hit_d = tsum_s / twsum_s; }
+        // Behind clear glass there is no second guide trace. Give the joint
+        // denoiser the same neighbourhood's distance as its lighting estimate.
+        if ((hit_d <= 0.0 || pane) && twsum_s > 1e-3) { hit_d = tsum_s / twsum_s; }
     }
     // (Not behind a mirror/glass chain: there the pixel's guides are already the surface shown.)
     if (px.color.w > 0.0 && rough < MIRROR_ROUGHNESS && P.jitter.z == 0.0 && (!has_chain_room() || first_load(q).chain == 0u) &&
@@ -1318,7 +1369,10 @@ fn guide_hit(origin: vec3<f32>, dir: vec3<f32>, footprint: f32, through_glass: b
         let d = normalize(P.cam_fwd.xyz + P.cam_right.xyz * ndc.x * P.cam_pos.w * P.cam_fwd.w + P.cam_up.xyz * ndc.y * P.cam_pos.w);
         let x = P.cam_pos.xyz + d * px.color.w;
         let width = px.color.w * 2.0 * P.cam_pos.w / lod_height();
-        let reflected = guide_hit(x, reflect(d, normal), width, false);
+        // The sign is set only by this sample's write of its guide hit.
+        var saved = 0u;
+        if (jspec_on() && res_load(jspec_at(q) + 1u).x < 0.0) { saved = chain_at(q); }
+        let reflected = guide_hit(x, reflect(d, normal), width, false, saved);
         hit_d = select(mix(reflected.distance, hit_d, smoothstep(GLASS_DELTA, 0.22, rough)), reflected.distance, hit_d <= 0.0);
         // At a mirror or clear pane the visible material is the secondary surface. Preserve primary
         // depth and motion for silhouettes, disocclusions and post; only the denoiser gets virtual guides.
@@ -1331,7 +1385,7 @@ fn guide_hit(origin: vec3<f32>, dir: vec3<f32>, footprint: f32, through_glass: b
         if (diffuse.w > 0.0 && specular.w > 0.0) {
             let refracted = refract(d, normal, 1.0 / specular.w);
             if (dot(refracted, refracted) > 0.0) {
-                let transmitted = guide_hit(x, refracted, width, true);
+                let transmitted = guide_hit(x, refracted, width, true, 0u);
                 let weight = diffuse.w * (1.0 - reflection);
                 alb += sharp * weight * px.albedo.rgb * transmitted.albedo;
                 if (weight > reflection) { virtual_n = transmitted.normal; virtual_r = transmitted.rough; }

@@ -839,6 +839,8 @@ const CHAIN_VECS: u32 = 6u;
 const CHAIN_GLASS: u32 = 1u;
 const CHAIN_BENT_GLASS: u32 = 2u;
 const CHAIN_MOVING_GLASS: u32 = 4u;
+const CHAIN_SHADED_GLASS: u32 = 8u; // output guides must evaluate the material at their own sample
+const CHAIN_CLOCK_GLASS: u32 = 16u; // changing material on the pane, possibly on stationary geometry
 const GLASS_CHAIN_MAX: u32 = 4u;
 fn has_chain_room() -> bool { return has(F_MIRROR) || has(F_GLASS); }
 fn chain_at(pix: u32) -> u32 { return 2u * P.size.x * P.size.y + pix * CHAIN_VECS; }
@@ -878,7 +880,7 @@ const MIRROR_CHAIN: u32 = 8u;
 //  - not its emission, which no light sample asks for, nor the way to the viewer, which the pass has from the
 //    pixel's camera ray (and a chain's turns: `SURF_CHAIN`, `SURF_ODD`).
 // `lit`: `main` reached the hit's lighting this frame (not a pixel of sky, an emitter's card, a path without a bounce).
-struct Lit { s: Surface, thr: vec3<f32>, chain: bool, odd: bool, lit: bool, list: u32, list_n: u32 };
+struct Lit { s: Surface, thr: vec3<f32>, chain: bool, odd: bool, lit: bool, image_masks: bool, list: u32, list_n: u32 };
 const SURF_VECS: u32 = 4u;
 const SURF_LIT: u32 = 1u;
 const SURF_FRONT: u32 = 2u;
@@ -886,6 +888,8 @@ const SURF_ANIM: u32 = 4u;
 const SURF_CHAIN: u32 = 8u;
 const SURF_ODD: u32 = 16u;
 const SURF_THIN: u32 = 32u;
+// All lobes of the paired camera hit test alpha on their next segment.
+const SURF_IMAGE_MASKS: u32 = 64u;
 fn surf_at(pix: u32) -> u32 { return (2u + select(0u, CHAIN_VECS, has_chain_room())) * P.size.x * P.size.y + pix * SURF_VECS; }
 // (Where the frame says it runs the pass, `P.jitter.w`, and there are such lights now: emitters that are on, more
 // shadow-casting local lights than a camera hit sums exactly. Else the paths leave no surface and the pass has
@@ -941,13 +945,14 @@ fn dir_unpack(v: f32) -> vec3<f32> {
     return normalize(vec3<f32>(q - select(vec2<f32>(-t), vec2<f32>(t), q >= vec2<f32>(0.0)), z));
 }
 fn surf_none(pix: u32) { first_vec_store(surf_at(pix) + 3u, vec4<f32>(0.0)); }
-fn surf_store(pix: u32, s: Surface, thr: vec3<f32>, chain: u32) {
+fn surf_store(pix: u32, s: Surface, thr: vec3<f32>, chain: u32, masks: bool) {
     let at = surf_at(pix);
     first_vec_store(at, vec4<f32>(s.p, dir_pack(s.n)));
     first_vec_store(at + 1u, vec4<f32>(s.base, dir_pack(s.ng)));
     // (The list's first entry is a multiple of LT_LIST, its length under it: one number, as `finish`'s record has it.)
     first_vec_store(at + 2u, vec4<f32>(thr, f32(lt_list + lt_list_n)));
-    let fl = SURF_LIT | select(0u, SURF_FRONT, s.front) | select(0u, SURF_ANIM, s.anim) | select(0u, SURF_CHAIN, chain > 0u) | select(0u, SURF_ODD, (chain & 1u) == 1u) | select(0u, SURF_THIN, s.thin);
+    let fl = SURF_LIT | select(0u, SURF_FRONT, s.front) | select(0u, SURF_ANIM, s.anim) | select(0u, SURF_CHAIN, chain > 0u)
+        | select(0u, SURF_ODD, (chain & 1u) == 1u) | select(0u, SURF_THIN, s.thin) | select(0u, SURF_IMAGE_MASKS, masks);
     first_vec_store(at + 3u, vec4<f32>(pair_pack(s.roughness, s.metallic, 8u), pair_pack(s.specular, s.transmission, 12u), pair_pack(s.coat_rough, s.coat, 8u),
                                          f32(fl) * 65536.0 + round(saturate((s.ior - 1.0) * 0.25) * 65535.0)));
 }
@@ -956,7 +961,7 @@ fn surf_load(pix: u32) -> Lit {
     let d = first_vec_load(at + 3u);
     let fl = u32(d.w / 65536.0);
     var s: Surface;
-    if ((fl & SURF_LIT) == 0u) { return Lit(s, vec3<f32>(0.0), false, false, false, 0u, 0u); }
+    if ((fl & SURF_LIT) == 0u) { return Lit(s, vec3<f32>(0.0), false, false, false, false, 0u, 0u); }
     let a = first_vec_load(at);
     let b = first_vec_load(at + 1u);
     let c = first_vec_load(at + 2u);
@@ -980,7 +985,8 @@ fn surf_load(pix: u32) -> Lit {
     s.card = false;
     s.anim = (fl & SURF_ANIM) != 0u;
     let list = u32(c.w);
-    return Lit(s, c.xyz, (fl & SURF_CHAIN) != 0u, (fl & SURF_ODD) != 0u, true, list & ~(LT_LIST - 1u), list & (LT_LIST - 1u));
+    return Lit(s, c.xyz, (fl & SURF_CHAIN) != 0u, (fl & SURF_ODD) != 0u, true, (fl & SURF_IMAGE_MASKS) != 0u,
+               list & ~(LT_LIST - 1u), list & (LT_LIST - 1u));
 }
 
 // The loop guard (gpu.rs `loop_guard_of`; docs/RUNTIME.md "The engine in a browser"): every loop of the kernel, the

@@ -1149,7 +1149,15 @@ impl LiveCore {
         }
         if d.lights {
             if d.lights_moved {
-                self.sc.tables.regroup_lights();
+                // The sampled lights don't use group bounds at camera hits. Sorting them
+                // on every move would redirect the previous frame's tile proposals, even
+                // for stationary highlights far from the moving light. A class or count
+                // change still needs the full sort. put_lights always refreshes the bounds.
+                if !d.lights_listed && self.sc.instance_features & gpu::F_LISTS != 0 {
+                    self.sc.tables.regroup_light_prefix(self.sc.base.counts2[3] as usize);
+                } else {
+                    self.sc.tables.regroup_lights();
+                }
             }
             // (More lights than the table has room for: it grows.)
             let l = &self.sc.tables.lights;

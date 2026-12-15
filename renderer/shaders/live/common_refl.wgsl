@@ -118,7 +118,9 @@ struct LiveParams {
 // resolved specular reflection per traced pixel (`refl`).
 @group(0) @binding(23) var<storage, read> refl_in: array<vec4<f32>>;
 @group(0) @binding(24) var<storage, read_write> refl_res: array<vec4<f32>>;
-// Per traced pixel: where its surface point was the previous frame, as a world-space offset (w = 1: a moving object).
+// Per traced pixel: where its surface point was the previous frame, as a world-space offset (w > 0.5: moving).
+// On a joint pane the magnitude of w also carries the camera ray's transmission key (first_hit).
+// With sky behind that pane, xyz instead guide the sampled reflection (path length, normal, surface key).
 @group(0) @binding(25) var<storage, read> motion_in: array<vec4<f32>>;
 // Directional lights' direct light (the sun: nearly deterministic) at camera hits per traced pixel: no denoiser
 // (`compose` adds it as it is, UE lights directly).
@@ -394,7 +396,7 @@ fn refl(@builtin(global_invocation_id) gid: vec3<u32>) {
             let x = L.cur.pos.xyz + d * t;
             let v = -d;
             let nov = max(dot(n, v), 1e-4);
-            let radius = clamp(rough * 24.0, 1.0, 10.0);
+            let radius = reflection_radius(rough);
             let rot = f32((i * 2654435761u + L.size.z * 40503u) >> 8u) / 16777216.0 * 6.2831853;
             var sum = vec3<f32>(0.0);
             var wsum = 0.0;
@@ -411,7 +413,7 @@ fn refl(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
                 if (q.x < 0 || q.y < 0 || q.x >= i32(iw) || q.y >= i32(ih)) { continue; }
                 let j = u32(q.y) * iw + u32(q.x);
-                let rj = refl_in[j * 2u];
+                let rj = reflection_sample(refl_in[j * 2u], e);
                 if (k == 0u && rj.w < 0.0) { own = rj.rgb; }
                 if (rj.w <= 0.0) { continue; }
                 var tj = t;
@@ -430,7 +432,7 @@ fn refl(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (nol <= 0.0) { continue; }
                 let h = normalize(v + l);
                 let w = d_ggx(a2, max(dot(n, h), 0.0)) * vis_smith(a2, nov, nol) * nol / rj.w;
-                if (!(w > 0.0) || non_finite(rj.rgb)) { continue; }
+                if (!(w > 0.0)) { continue; }
                 sum += rj.rgb * w;
                 wsum += w;
                 if (st > 0.0 && st < 1.0e3) {

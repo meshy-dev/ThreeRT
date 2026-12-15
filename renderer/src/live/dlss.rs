@@ -200,7 +200,8 @@ impl JointProvider for DlssRr {
             specular_guide: DlssRayReconstructionSpecularGuide::SpecularHitDistance {
                 texture_view: g.specular_hit_distance, world_to_view_rows_array: frame.world_to_view, view_to_clip_rows_array: frame.view_to_clip,
             },
-            // The overlay is premultiplied: its alpha is 1 where it is the whole pixel, and 0 (with no colour) elsewhere.
+            // The premultiplied overlay has alpha 1 for a whole pixel and 0 for additive
+            // light such as fog and a clear window's reflection over a lit surface.
             transparency_overlay: Some(DlssRayReconstructionTransparencyOverlay::Premultiplied(g.overlay)),
             color_before_transparency: None, screen_space_subsurface_scattering_guide: None, depth_of_field_guide: None,
             responsivity_mask: Some(frame.reactive), alpha: None, dlss_output_alpha: None, dlss_output: frame.output,

@@ -16,7 +16,7 @@ pub struct Dirty {
     pub lights: bool,
     /// A light came, went or changed class: the table was listed again in a build's order (`list_lights`).
     pub lights_listed: bool,
-    /// A local light moved, or went dark or lit: the light groups are sorted again (`Tables::regroup_lights`).
+    /// A local light moved or switched on or off. Regroup the lights that use group bounds.
     pub lights_moved: bool,
     pub objects: bool,
     /// Emitter weights changed (powers): they are made again (live/edits.rs `commit`).
@@ -247,8 +247,8 @@ impl Tables {
         let Some(gl) = scene::gpu_light_shown(l, w.world_matrix(id), o.power, w.shown(id)) else { return };
         match self.light_index.get(&id) {
             Some(idx) => {
-                // A local light somewhere else, or lit where it was dark: the groups are sorted again
-                // (`regroup_lights`); so is the table for a light of another class (directional, local, shadowed).
+                // Motion may change group bounds. A change of class (directional, local,
+                // shadowed) also needs a new list of indices.
                 let moved = idx.iter().any(|&i| self.lights[i].pos != gl.pos || (self.lights[i].color[..3] == [0.0; 3]) != (gl.color[..3] == [0.0; 3]));
                 let reclassed = idx.iter().any(|&i| crate::light_class(&self.lights[i]) != crate::light_class(&gl));
                 for &i in idx {
@@ -305,10 +305,17 @@ impl Tables {
     /// local lights moved: a group's sphere holds every point its lights reach, and lights that have drifted apart
     /// make it large. `light_index` and the retained nodes follow.
     pub fn regroup_lights(&mut self) {
-        let order = crate::light_order(&self.lights);
+        self.regroup_light_prefix(self.lights.len());
+    }
+
+    /// Regroup just the classes summed in full. A sampled tail keeps the indices the
+    /// light tiles recorded last frame, even if one lamp crosses a spatial split.
+    pub(crate) fn regroup_light_prefix(&mut self, end: usize) {
+        let mut order = crate::light_order(&self.lights[..end]);
         if order.iter().enumerate().all(|(k, &i)| k == i) {
             return;
         }
+        order.extend(end..self.lights.len());
         self.lights = order.iter().map(|&i| self.lights[i]).collect();
         if self.retained.light_nodes.len() == order.len() {
             self.retained.light_nodes = order.iter().map(|&i| self.retained.light_nodes[i]).collect();

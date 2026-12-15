@@ -344,6 +344,23 @@ fn pdf_bsdf(s: Surface, lb: Lobes, v: vec3<f32>, l: vec3<f32>) -> f32 {
     return pg + lb.p_coat * pc + (1.0 - lb.p_coat - lb.p_trans) * (lb.p_spec * ps + (1.0 - lb.p_spec) * pd);
 }
 
+// For a paired image path both camera lobes test masks on the next
+// segment. The direct pass must use the same BSDF support as main.
+var<private> image_masks: bool = false;
+
+fn paired_reflection(s: Surface, l: vec3<f32>) -> bool {
+    return has(F_GLASS) && dl_part == DL_IMAGE && dot(s.n, l) > 0.0;
+}
+
+// The sheet still samples the sky and the directional disks. Their
+// competing ray uses the thin sheet's slope-based GGX and tests cutouts
+// even if a diffuse sample reached the sheet. Keep the opposite side's
+// rough transmission on its original material and visibility path.
+fn light_bsdf_pdf(s: Surface, lb: Lobes, v: vec3<f32>, l: vec3<f32>) -> f32 {
+    if (paired_reflection(s, l)) { return image_reflection(s, lb, v, l).y; }
+    return pdf_bsdf(s, lb, v, l);
+}
+
 // MIS weight of a light sample (solid-angle pdf `pdf_l`) against BSDF sampling. A_CUTOUT_PATHS: light that reached
 // the sample through a cutout (`shadow_hole`) is light this vertex's BSDF ray cannot bring, a cutout being opaque to
 // it, unless it is a specular or coat sample that keeps the path mirror-like (`mirror_path`). The sample takes the
@@ -352,9 +369,10 @@ fn pdf_bsdf(s: Surface, lb: Lobes, v: vec3<f32>, l: vec3<f32>) -> f32 {
 // plane with 18 % of its light.)
 fn light_mis(pdf_l: f32, s: Surface, lb: Lobes, v: vec3<f32>, l: vec3<f32>) -> f32 {
     if (nee_alone) { return 1.0; }
-    let pb = pdf_bsdf(s, lb, v, l);
+    let pb = light_bsdf_pdf(s, lb, v, l);
     let w = power_heuristic(pdf_l, pb);
     if (!approx(A_CUTOUT_PATHS) || !has(F_MASKED) || !shadow_hole) { return w; }
+    if (image_masks || paired_reflection(s, l)) { return w; }
     var see = 0.0;
     if ((cur_depth == 0u || mirror_path) && s.roughness < MIRROR_ROUGHNESS && pb > 0.0) {
         // pdf_bsdf's specular and coat terms.
@@ -569,6 +587,82 @@ fn emitter_attrs(em: EmitterTri) -> TriAttr {
 @if(hwrt) fn hit_rank(h: Hit, rows: u32) -> u32 { return h.tri - row_word(rows, h.part, 1u); }
 @if(!hwrt) fn hit_rank(h: Hit, rows: u32) -> u32 { return leaf_id(h.tri, 1u); }
 
+// A long emitter may cross a camera hit's GGX lobe in just a small part
+// of a triangle. Its central reflection direction and the change in
+// tangential light direction for one GGX slope set the sampling scale.
+fn emitter_proposal(s: Surface, v: vec3<f32>) -> EmitterProposal {
+    var proposal: EmitterProposal;
+    if (cur_depth != 0u || s.roughness >= 0.55 || s.transmission > 0.0 || s.coat > 0.0 ||
+        (s.specular <= 0.0 && s.metallic <= 0.0) || !jspec_requested()) { return proposal; }
+    let nv = dot(s.n, v);
+    proposal.lobe = vec4<f32>(2.0 * nv * s.n - v, 2.0 * nv * s.roughness * s.roughness);
+    if (lt_on() && nv > 0.0 && s.roughness < MIRROR_ROUGHNESS) {
+        // Spend half the estimated specular share on the directional
+        // proposal. The other draws retain support for diffuse light
+        // and directions outside the main lobe even if it is occluded.
+        let base = max(0.0, luminance(s.base));
+        let f0 = mix(0.08 * s.specular, base, s.metallic);
+        let a = 1.0 - saturate(nv);
+        let f = saturate(f0 + (min(50.0 * f0, 1.0) - f0) * a * a * a * a * a);
+        let diffuse = base * (1.0 - f) * (1.0 - s.metallic);
+        proposal.share = 0.5 * f / max(f + diffuse, 1e-6);
+    }
+    return proposal;
+}
+var<private> mis_emitter: EmitterProposal;
+
+// Conditional on one barycentric coordinate, the other is uniform on a
+// line. Move it toward the reflection on that line and return the density
+// relative to uniform area. A reused point or a BSDF hit needs just the
+// same density at its own coordinates.
+fn emitter_point(em: EmitterTri, x: vec3<f32>, n: vec3<f32>, lobe: vec4<f32>, b: vec2<f32>, draw: bool) -> vec3<f32> {
+    let plain = vec3<f32>(b, 1.0);
+    if (lobe.w <= 0.0) { return plain; }
+    let swap_xy = dot(em.e2, em.e2) > dot(em.e1, em.e1);
+    let uv = select(b, b.yx, swap_xy);
+    let span = 1.0 - uv.y;
+    let edge = select(em.e1, em.e2, swap_xy);
+    let start = em.v0 - x + uv.y * select(em.e2, em.e1, swap_xy);
+    let z = dot(start, lobe.xyz);
+    let dz = dot(edge, lobe.xyz);
+    // Project displacements off the reflection ray, then onto the surface
+    // tangent plane. This accounts for the narrower lobe across a grazing ray.
+    let a = start - z * lobe.xyz;
+    let d = edge - dz * lobe.xyz;
+    let p = a - dot(a, n) * n;
+    let u = d - dot(d, n) * n;
+    let uu = dot(u, u);
+    let span2 = span * span * uu;
+    // More than two segment lengths away, even the closest point
+    // misses by at least one segment. Its proposal is uniform.
+    if (span <= 0.0 || dot(p, p) >= 4.0 * span2) { return plain; }
+    let c = clamp(-dot(p, u) / uu, 0.0, span);
+    let aperture = lobe.w * (z + c * dz);
+    let miss = p + c * u;
+    let sigma2 = aperture * aperture + dot(miss, miss);
+    if (aperture <= 0.0 || sigma2 <= 0.0 || sigma2 >= span2) { return plain; }
+    // A quarter uniform at minimum for diffuse light and textured emitters.
+    // Fade to uniform as the lobe misses the line or spans the whole segment.
+    let share = 0.75 * (aperture * aperture / sigma2) * (1.0 - sigma2 / span2);
+    // The reservoirs retain twelve bits per coordinate. Normalize the
+    // primitive (t - c) / (width + abs(t - c)) over the segment.
+    let width = max(sqrt(sigma2 / uu), 1.0 / 4095.0);
+    let lo = -c / (width + c);
+    let delta = (span - c) / (width + (span - c)) - lo;
+    var t = uv.x;
+    if (draw) {
+        if (t < share * span) {
+            let q = lo + delta * (t / (share * span));
+            t = clamp(c + width * q / (1.0 - abs(q)), 0.0, span);
+        } else {
+            t = clamp((t - share * span) / (1.0 - share), 0.0, span);
+        }
+    }
+    let denom = width + abs(t - c);
+    let pdf = mix(1.0, span * width / (delta * denom * denom), share);
+    return vec3<f32>(select(vec2<f32>(t, uv.y), vec2<f32>(uv.y, t), swap_xy), pdf);
+}
+
 // The MIS weight of a BSDF ray's (pdf `pdf`) hit on an emitter against light sampling in `direct_light`: by the
 // density light sampling has for the point, the probability it picks the emitter (`emitter_pmf`, at the vertex the
 // ray left) over the triangle's area. One it never picks (no entry, no weight: switched off, culled, a procedural
@@ -585,9 +679,15 @@ fn emit_mis(hit: Hit, d: vec3<f32>, pdf: f32) -> f32 {
     let cr = cross(em.e1, em.e2);
     let area = 0.5 * length(cr);
     let cos_l = abs(dot(normalize(cr), d));
-    let sel = emitter_pmf(entry, em, mis_x, mis_n);
+    var proposal: EmitterProposal;
+    if (cur_depth == 1u) { proposal = mis_emitter; }
+    let sel = emitter_pmf(entry, em, mis_x, mis_n, proposal);
     if (!(sel > 0.0)) { return 1.0; }
-    return power_heuristic(pdf, sel / max(area, 1e-12) * hit.t * hit.t / max(cos_l, 1e-6));
+    var pdf_a = sel / max(area, 1e-12);
+    if (proposal.lobe.w > 0.0) {
+        pdf_a *= emitter_point(em, mis_x, mis_n, proposal.lobe, vec2<f32>(hit.u, hit.v), false).z;
+    }
+    return power_heuristic(pdf, pdf_a * hit.t * hit.t / max(cos_l, 1e-6));
 }
 
 // Light LOD factor of an emitter (lib.rs emitter_lod): the emitter CDF's weights carry it, so every pdf of an
@@ -710,10 +810,28 @@ const JSPEC_VECS: u32 = 2u;
 fn jspec_at(pix: u32) -> u32 {
     return 9u * (P.ltile2.w >> 7u) + pix * JSPEC_VECS;
 }
-fn jspec_on() -> bool {
-    if (!LIVE || !approx(A_PATH_REG) || P.motion.y <= 0.5 || P.misc.w >= 0.5 || (P.ltile2.w & 16u) == 0u) { return false; }
-    return res_len() >= 9u * (P.ltile2.w >> 7u) + JSPEC_VECS * P.size.x * P.size.y;
+// The frame sets this bit after checking capacity. Shared lighting code
+// also runs in pipelines whose layout omits the reservoir binding, so
+// only passes accessing the ray slots may query the buffer itself.
+fn jspec_requested() -> bool {
+    return LIVE && approx(A_PATH_REG) && P.motion.y > 0.5 && P.misc.w < 0.5 && (P.ltile2.w & 16u) != 0u;
 }
+fn jspec_on() -> bool {
+    return jspec_requested() && res_len() >= 9u * (P.ltile2.w >> 7u) + JSPEC_VECS * P.size.x * P.size.y;
+}
+
+// Through a clear pane the joint resolve has only a few matching rays at
+// grazing angles. Give a narrow specular lobe a fair share of them. Use this
+// same mixture for BSDF sampling and the direct pass's competing light pdf.
+fn path_lobes(s: Surface, nov: f32, pane: bool) -> Lobes {
+    var lb = lobes(s, nov);
+    if (has(F_GLASS) && pane && s.roughness < MIRROR_ROUGHNESS && s.transmission <= 0.0 && lb.coat <= 0.0 &&
+        any(lb.e_spec > vec3<f32>(1e-4)) && jspec_on()) {
+        lb.p_spec = max(lb.p_spec, 0.5 * (1.0 - smoothstep(0.20, MIRROR_ROUGHNESS, s.roughness)));
+    }
+    return lb;
+}
+
 fn jspec_none(pix: u32) {
     let at = jspec_at(pix);
     res_store(at, vec4<f32>(0.0));
@@ -772,14 +890,62 @@ struct ShadeOut {
     rgb: vec3<f32>,
 };
 
+struct LocalDraws {
+    first: u32,
+    count: u32,
+    weight: f32,
+};
+
+// A glossy secondary hit can be far from the lights in the camera tile.
+// Inspect the existing reach bounds and draw one complete group uniformly
+// among those that reach the hit. For large tables, sample the bounds with
+// a random offset. Each tested group then represents 'stride' groups.
+fn reflected_group(x: vec3<f32>, first: u32, count: u32, rd: u32) -> LocalDraws {
+    let groups = (count + LIGHT_GROUP - 1u) / LIGHT_GROUP;
+    let probes = min(groups, 32u);
+    let stride = f32(groups) / f32(probes);
+    let jitter = rng1(rng_sub(rd, 0x2100u));
+    var active_count = 0u;
+    var base = 0u;
+    for (var k = 0u; k < probes; k++) {
+        var g = k;
+        if (groups > probes) {
+            g = min(u32((f32(k) + jitter) * stride), groups - 1u);
+        }
+        let sphere = light_group_at(g);
+        if (distance(x, sphere.xyz) > sphere.w) { continue; }
+        active_count++;
+        if (rng1(rng_sub(rd, 0x2101u + k)) * f32(active_count) < 1.0) {
+            base = g * LIGHT_GROUP;
+        }
+    }
+    if (active_count == 0u) { return LocalDraws(); }
+    return LocalDraws(first + base, min(LIGHT_GROUP, count - base), f32(active_count) * stride);
+}
+
 fn draw_local_ris(s: Surface, v: vec3<f32>, x: vec3<f32>, vol: bool, first: u32, count: u32, m_cand: u32, use_bsdf: bool, s_two: bool, rd: u32) -> LocalCand {
     // With the pixel's list (light tiles), `nt` candidates more come from it, one in each `step` of its lights, and
     // the uniform ones keep the lights it lacks. A uniform candidate stands for count / m_cand lights (weight 1 here,
     // the factor applied at the end, as without a list), one of the list's for `step` (`listed`, relative to that).
+    // In a fresh reservoir the tile is our only hint about a bright local reflection.
+    // Give its lights as many draws as the whole table, covering small lists in full.
+    // The two sets are still disjoint (lt_in_list) and each draw still represents its
+    // interval's length in the corresponding table.
+    let fresh = use_bsdf && (P.ltile2.w & 4u) == 0u;
+    let grouped = !vol && !use_bsdf && lights_only && cur_depth == 1u && !mirror_path
+        && first == P.counts2.x && s.roughness < MIRROR_ROUGHNESS && jspec_requested();
+    var draws = LocalDraws(first, m_cand, 1.0);
+    if (grouped) {
+        draws = reflected_group(x, first, count, rd);
+        // Express this group's weight in the same units as the tile's.
+        draws.weight *= f32(m_cand) / f32(count);
+    }
     var nt = 0u;
     if (has(F_LISTS) && !vol && lt_list_n > 0u) {
         nt = min(select(P.ltile.w / 2u, P.ltile.w, seen_directly()), lt_list_n);
         if ((P.procs.x & 1u) != 0u && m_cand < RIS_M) { nt = min(nt, m_cand); }
+        if (fresh) { nt = min(m_cand, lt_list_n); }
+        if (grouped) { nt = min(RIS_M, lt_list_n); }
     }
     let step = f32(lt_list_n) / f32(max(nt, 1u));
     let listed = step * f32(m_cand) / f32(count);
@@ -791,16 +957,22 @@ fn draw_local_ris(s: Surface, v: vec3<f32>, x: vec3<f32>, vol: bool, first: u32,
     var pick_ls: LS;
     var pick_uv = vec2<f32>(0.0);
     let s_blum = max(luminance(s.base), 0.02);
-    for (var k = 0u; k < m_cand + nt; k++) {
+    for (var k = 0u; k < draws.count + nt; k++) {
         var r4: vec4<f32>;
         var idx: u32;
-        var stands = 1.0;
-        if (k < m_cand) {
+        var stands = draws.weight;
+        if (k < draws.count) {
             r4 = rng4(rng_sub(rd ^ 0x80000000u, k));
-            idx = first + min(u32(r4.x * f32(count)), count - 1u);
+            if (grouped) {
+                idx = draws.first + k;
+            } else {
+                // One jittered draw per stratum of the spatially sorted light table.
+                let u = select(r4.x, (f32(k) + r4.x) / f32(m_cand), fresh);
+                idx = first + min(u32(u * f32(count)), count - 1u);
+            }
         } else {
             r4 = rng4(rng_sub(rd ^ 0x80000000u, 0x1000u + k));
-            idx = u32(list_load(lt_list + min(u32((f32(k - m_cand) + at) * step), lt_list_n - 1u)).x);
+            idx = u32(list_load(lt_list + min(u32((f32(k - draws.count) + at) * step), lt_list_n - 1u)).x);
             if (idx < first || idx >= first + count) { continue; }
             stands = listed;
         }
@@ -808,7 +980,7 @@ fn draw_local_ris(s: Surface, v: vec3<f32>, x: vec3<f32>, vol: bool, first: u32,
         let li_k = light_at(idx);
         let ls = local_light(li_k, x, uv_k);
         var ph = luminance(ls.c);
-        if (use_bsdf) {
+        if (use_bsdf || grouped) {
             ph *= fast_bsdf_lum(s.n, s.ng, v, ls.l, s_blum, s.roughness, s.metallic, s.specular, li_k.x.y, s_two);
         } else if (vol) {
             ph *= li_k.x.x;
@@ -818,7 +990,7 @@ fn draw_local_ris(s: Surface, v: vec3<f32>, x: vec3<f32>, vol: bool, first: u32,
             ph *= max(dot(s.n, ls.l), 0.0) + 0.05 * max(dot(s.ng, ls.l), 0.0);
         }
         if (ph <= 0.0) { continue; }
-        if (nt > 0u && k < m_cand && lt_in_list(idx)) { continue; }
+        if (nt > 0u && k < draws.count && lt_in_list(idx)) { continue; }
         let w = ph * stands;
         wsum += w;
         if (r4.w * wsum < w) {
@@ -850,6 +1022,10 @@ fn shade_local_sample(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>, vol: bo
     return ShadeOut(false, vec3<f32>(0.0));
 }
 
+// A punctual highlight on a glossy surface behind a pane has no sampling
+// noise when it is evaluated exhaustively and its shadow ray is hard.
+// Keep it out of the joint reconstruction's history of scattered rays.
+var<private> pane_punctual: bool = false;
 fn local_lights(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>, x: vec3<f32>, vol: bool, d: vec3<f32>, rd: u32) -> vec3<f32> {
     let nd = P.counts2.x;
     let nl = P.counts.x - nd;
@@ -888,8 +1064,14 @@ fn local_lights(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>, x: vec3<f32>,
                 if (any(f > vec3<f32>(0.0))) {
                     let vis = light_vis(li.ext.w >= 0.5, light_origin(s, o, ls.l), ls.sl, ls.dist * 0.999, rng_sub(rd ^ 0x40000000u, i));
                     if (any(vis > vec3<f32>(0.0))) {
-                        sum += ls.c * f * tr3(vis);
-                        dl_spec += ls.c * f * tr3(vis) * split_frac;
+                        let contribution = ls.c * f * tr3(vis);
+                        let highlight = contribution * split_frac;
+                        sum += contribution;
+                        dl_spec += highlight;
+                        if (pane_punctual && li.dir.w <= 0.0 && u32(li.pos.w) != 3u) {
+                            dl_det += highlight;
+                            dl_det_spec += highlight;
+                        }
                     }
                 }
             }
@@ -908,7 +1090,29 @@ fn local_lights(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>, x: vec3<f32>,
 
 // An emitter sample: radiance, direction, distance, its source pdf (solid angle; MIS weights) and its contribution
 // weight `w` (1 / pdf, or the RIS weight).
-struct ES { le: vec3<f32>, l: vec3<f32>, dist: f32, pdf_w: f32, w: f32 };
+struct ES { le: vec3<f32>, l: vec3<f32>, dist: f32, pdf_w: f32, w: f32, end_offset: vec3<f32> };
+
+// Reserve roundoff in the emitter plane's normal direction. A fraction of
+// the ray length can skip an entire blocker near a distant light. Project
+// the coordinate and triangle scales onto the normal so the allowance is
+// in world units even for grazing rays. Eight f32 epsilons cover the point
+// interpolation, ray normalization and intersection arithmetic.
+fn emitter_offset(em: EmitterTri, n: vec3<f32>, x: vec3<f32>, y: vec3<f32>) -> vec3<f32> {
+    let scale = max(max(abs(x), abs(y)), max(abs(y - x), max(abs(em.e1), abs(em.e2))));
+    return n * (dot(abs(n), scale) * (8.0 / 8388608.0));
+}
+
+// Only the visibility ray changes. The light, BSDF and MIS use the
+// sampled point. Transmission can offset the origin to the other side
+// of the receiver, so reconnect from that origin to the same endpoint.
+fn emitter_visibility(s: Surface, o: vec3<f32>, l: vec3<f32>, dist: f32, end_offset: vec3<f32>) -> f32 {
+    let x = light_origin(s, o, l);
+    let delta = dist * l + (o - x);
+    let ray = delta + select(end_offset, -end_offset, dot(delta, end_offset) > 0.0);
+    let reach = length(ray);
+    if (!(reach > 0.0)) { return 0.0; }
+    return emitter_tr(x, ray / reach, reach, rng_dim(D_EMIT_VIS));
+}
 
 // Emitted radiance of an emitter at (b1, b2) toward -l (emissive map, animation, material function, node power).
 fn emitter_radiance(em: EmitterTri, b1: f32, b2: f32, l: vec3<f32>) -> vec3<f32> {
@@ -945,7 +1149,30 @@ struct EmitCand {
     pdf_a: f32,
 };
 
-fn emit_target_ph_em(p: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, v: vec3<f32>, base_lum: f32, rough: f32, metal: f32, spec: f32, two_side: bool, em: EmitterTri, cr: vec3<f32>, a2: f32, bb: vec2<f32>) -> f32 {
+// The product of two luminances can charge a saturated channel its
+// luminance coefficient twice. When bright glossy light competes with
+// that diffuse return, the rare winning sample then carries a large weight.
+// Retain the strongest shared colour after removing each neutral component.
+// A grey source or receiver therefore leaves the usual target intact.
+fn mesh_diffuse_chroma(s: Surface) -> vec3<f32> {
+    if (!jspec_requested() || s.roughness >= MIRROR_ROUGHNESS || s.transmission > 0.0 || s.coat > 0.0 ||
+        (s.specular <= 0.0 && s.metallic <= 0.0)) { return vec3<f32>(0.0); }
+    let neutral = min(s.base.r, min(s.base.g, s.base.b));
+    return (s.base - neutral) * ((1.0 - s.metallic) / PI);
+}
+
+fn mesh_diffuse_peak(kd: vec3<f32>, emission: vec3<f32>, power: f32) -> f32 {
+    let shared_rgb = kd * (emission - min(emission.r, min(emission.g, emission.b)));
+    return max(shared_rgb.r, max(shared_rgb.g, shared_rgb.b)) * power;
+}
+
+// Only resampling probabilities use this estimate. Keep the BSDF's
+// hemisphere rejection and the full colour and MIS of the visible sample.
+fn mesh_target(usual: f32, peak: f32, nol: f32) -> f32 {
+    return select(usual, max(usual, peak * nol), usual > 0.0);
+}
+
+fn emit_target_ph_em(p: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, v: vec3<f32>, base_lum: f32, rough: f32, metal: f32, spec: f32, two_side: bool, em: EmitterTri, cr: vec3<f32>, a2: f32, bb: vec2<f32>, kd: vec3<f32>) -> f32 {
     if ((em.flags & EMITTER_GONE) != 0u) { return 0.0; }
     let ox = offset_origin(p, ng);
     let lp = em.v0 + em.e1 * bb.x + em.e2 * bb.y;
@@ -964,7 +1191,8 @@ fn emit_target_ph_em(p: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, v: vec3<f32>, ba
     if (le <= 0.0) {
         if (has(F_FUNC) && m.tex1.w > 0) { le = max(pw, 1e-3); } else { return 0.0; }
     }
-    return le * fast_bsdf_lum(n, ng, v, l, base_lum, rough, metal, spec, 1.0, two_side) * cos_l / d2;
+    let usual = le * fast_bsdf_lum(n, ng, v, l, base_lum, rough, metal, spec, 1.0, two_side);
+    return mesh_target(usual, mesh_diffuse_peak(kd, m.emissive.rgb, pw), dot(n, l)) * cos_l / d2;
 }
 
 fn emit_target_ph(p: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, v: vec3<f32>, base_lum: f32, rough: f32, metal: f32, spec: f32, two_side: bool, idx: u32, bb: vec2<f32>) -> f32 {
@@ -973,19 +1201,25 @@ fn emit_target_ph(p: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, v: vec3<f32>, base_
     let cr = cross(em.e1, em.e2);
     let a2 = length(cr);
     if (!(a2 > 0.0)) { return 0.0; }
-    return emit_target_ph_em(p, n, ng, v, base_lum, rough, metal, spec, two_side, em, cr, a2, bb);
+    return emit_target_ph_em(p, n, ng, v, base_lum, rough, metal, spec, two_side, em, cr, a2, bb, vec3<f32>(0.0));
 }
 
 fn draw_emitter_ris(x: vec3<f32>, n: vec3<f32>, m: u32, sf: Surface, lb: Lobes, v: vec3<f32>, fast_target: bool, rd: u32) -> EmitCand {
+    return draw_emitter_candidates(x, n, m, sf, lb, v, fast_target, rd, emitter_proposal(sf, v), vec4<f32>(0.0));
+}
+
+fn draw_emitter_candidates(x: vec3<f32>, n: vec3<f32>, m: u32, sf: Surface, lb: Lobes, v: vec3<f32>, fast_target: bool, rd: u32,
+                           proposal: EmitterProposal, plane: vec4<f32>) -> EmitCand {
     var wsum = 0.0;
     var pick_b = vec2<f32>(0.0);
     var pick_ph = 0.0;
     var pick_i = 0u;
     var pick_pdf = 0.0;
     let sf_blum = max(luminance(sf.base), 0.02);
+    let kd = mesh_diffuse_chroma(sf);
     for (var k = 0u; k < m; k++) {
         let dk = rng_sub(rd, k);
-        let pk = emitter_draw(x, n, dk);
+        let pk = emitter_draw(x, n, dk, proposal, plane);
         let e = pk.e;
         let bb = rng3(rng_sub(dk, 1u));
         var b1 = bb.x;
@@ -993,20 +1227,25 @@ fn draw_emitter_ris(x: vec3<f32>, n: vec3<f32>, m: u32, sf: Surface, lb: Lobes, 
         if (pk.p <= 0.0) { continue; }
         if (b1 + b2 > 1.0) { b1 = 1.0 - b1; b2 = 1.0 - b2; }
         let ei = bitcast<u32>(e.x);
-        var qb = vec2<f32>(b1, b2);
-        if (fast_target) { qb = pair_unpack(pair_pack(b1, b2, 12u), 12u); }
         let em = emitter_tri_at(ei);
+        let sampled_b = emitter_point(em, x, n, proposal.lobe, vec2<f32>(b1, b2), true);
+        var qb = sampled_b.xy;
+        if (fast_target) { qb = pair_unpack(pair_pack(qb.x, qb.y, 12u), 12u); }
         let cr = cross(em.e1, em.e2);
         // Twice the triangle's own area (none: a particle not shown).
         let a2 = length(cr);
         if (!(a2 > 0.0)) { continue; }
         var ph = 0.0;
         if (fast_target) {
-            ph = emit_target_ph_em(sf.p, sf.n, sf.ng, v, sf_blum, sf.roughness, sf.metallic, sf.specular, false, em, cr, a2, qb);
+            ph = emit_target_ph_em(sf.p, sf.n, sf.ng, v, sf_blum, sf.roughness, sf.metallic, sf.specular, false, em, cr, a2, qb, kd);
         } else {
             let lp = em.v0 + em.e1 * qb.x + em.e2 * qb.y;
             let ln = cr / a2;
             let dl = lp - x;
+            // A point beyond the reflecting plane from the receiver
+            // cannot contribute under image_axis. Do not let it replace
+            // an eligible candidate in the reservoir.
+            if (plane.w > 0.0 && dot(plane.xyz, dl) <= plane.w) { continue; }
             let d2 = max(dot(dl, dl), 1e-8);
             let l = dl * inverseSqrt(d2);
             var g = abs(dot(ln, l)) * select(max(dot(n, l), 0.0), 1.0, dot(n, n) == 0.0) / d2;
@@ -1015,7 +1254,7 @@ fn draw_emitter_ris(x: vec3<f32>, n: vec3<f32>, m: u32, sf: Surface, lb: Lobes, 
             // with) x G. The weight: the target over the density of the point.
             ph = pk.w / (e.w * emitter_lod(em)) * g;
         }
-        let pdf_a = pk.p / (0.5 * a2);
+        let pdf_a = pk.p / (0.5 * a2) * sampled_b.z;
         let w = ph / pdf_a;
         if (!(w > 0.0)) { continue; }
         wsum += w;
@@ -1030,9 +1269,9 @@ fn draw_emitter_ris(x: vec3<f32>, n: vec3<f32>, m: u32, sf: Surface, lb: Lobes, 
     return EmitCand(pick_i, pick_b, pick_ph, w_area, pick_pdf);
 }
 
-fn eval_emitter_cand(x: vec3<f32>, n: vec3<f32>, idx: u32, b: vec2<f32>, w_area: f32, pdf_a_in: f32) -> ES {
-    var r = ES(vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0.0, 0.0, 0.0);
-    if (!(w_area > 0.0) || idx >= P.counts.y) { return r; }
+fn eval_emitter_cand(x: vec3<f32>, idx: u32, b: vec2<f32>, w_area: f32, pdf_a: f32) -> ES {
+    var r: ES;
+    if (!(w_area > 0.0) || !(pdf_a > 0.0) || idx >= P.counts.y) { return r; }
     let em = emitter_tri_at(idx);
     let cr = cross(em.e1, em.e2);
     let a2_sel = length(cr);
@@ -1046,27 +1285,25 @@ fn eval_emitter_cand(x: vec3<f32>, n: vec3<f32>, idx: u32, b: vec2<f32>, w_area:
     var cos_l = dot(ln, -l);
     if (!emitter_is_card(em)) { cos_l = abs(cos_l); }
     if (cos_l <= 0.0) { return r; }
-    var pick_pdf = pdf_a_in;
-    if (!(pick_pdf > 0.0)) {
-        pick_pdf = emitter_pmf(idx, em, x, n) / (0.5 * a2_sel);
-    }
-    if (!(pick_pdf > 0.0)) { return r; }
     r.le = emitter_radiance(em, b.x, b.y, l);
     r.l = l;
     r.dist = dist;
-    r.pdf_w = pick_pdf * d2 / cos_l;
+    r.pdf_w = pdf_a * d2 / cos_l;
     r.w = w_area * cos_l / d2;
+    r.end_offset = emitter_offset(em, ln, x, lp);
     return r;
 }
 
-fn shade_emitter_sample(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>, es: ES) -> ShadeOut {
+// bsdf_share is the fraction of the complementary BSDF estimate in the result.
+// With no such estimate the light sample carries the entire integral.
+fn shade_emitter_sample(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>, es: ES, bsdf_share: f32) -> ShadeOut {
     if (es.pdf_w > 0.0) {
         let f = eval_bsdf(s, lb, v, es.l);
         if (any(f > vec3<f32>(0.0))) {
-            let vis = emitter_tr(light_origin(s, o, es.l), es.l, es.dist * 0.999, rng_dim(D_EMIT_VIS));
+            let vis = emitter_visibility(s, o, es.l, es.dist, es.end_offset);
             if (vis > 0.0) {
                 let frac = split_frac;
-                let wgt = light_mis(es.pdf_w, s, lb, v, es.l) * tr1(vis);
+                let wgt = mix(1.0, light_mis(es.pdf_w, s, lb, v, es.l), bsdf_share) * tr1(vis);
                 let r = es.le * f * wgt * es.w;
                 dl_spec += r * frac;
                 return ShadeOut(true, r);
@@ -1078,14 +1315,14 @@ fn shade_emitter_sample(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>, es: E
 
 fn sample_emitter_ris(x: vec3<f32>, n: vec3<f32>, m: u32, sf: Surface, lb: Lobes, v: vec3<f32>, rd: u32) -> ES {
     let c = draw_emitter_ris(x, n, m, sf, lb, v, false, rd);
-    return eval_emitter_cand(x, n, c.idx, c.b, c.w_area, c.pdf_a);
+    return eval_emitter_cand(x, c.idx, c.b, c.w_area, c.pdf_a);
 }
 
 // One emissive triangle point by the emitter CDF (area x emissive-factor luminance); radiance includes the emissive
 // map (coarse mip) and animation, so signs spill their own colours.
 fn sample_emitter(x: vec3<f32>, n: vec3<f32>, rd: u32) -> ES {
-    var r = ES(vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0.0, 0.0, 0.0);
-    let pk = emitter_draw(x, n, rd);
+    var r: ES;
+    let pk = emitter_draw(x, n, rd, EmitterProposal(), vec4<f32>(0.0));
     let e = pk.e;
     if (pk.p <= 0.0) { return r; } // switched off (power 0)
     let em = emitter_tri_at(bitcast<u32>(e.x));
@@ -1112,6 +1349,7 @@ fn sample_emitter(x: vec3<f32>, n: vec3<f32>, rd: u32) -> ES {
     r.dist = dist;
     r.pdf_w = pk.p / area * d2 / cos_l;
     r.w = 1.0 / r.pdf_w;
+    r.end_offset = emitter_offset(em, ln, x, lp);
     return r;
 }
 
@@ -1176,17 +1414,40 @@ fn directional_only_unoccluded(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32>
 // Whether the sky is light-sampled.
 fn env_sampled() -> bool { return P.counts2.y != 0u && (P.env.x > 0.5 || luminance(P.sky_color.rgb) > 0.0); }
 
+fn distant_bsdf(s: Surface, lb: Lobes, v: vec3<f32>, l: vec3<f32>, k: f32) -> vec3<f32> {
+    if (paired_reflection(s, l)) {
+        split_frac = vec3<f32>(1.0);
+        return vec3<f32>(k * image_reflection(s, lb, v, l).x);
+    }
+    return eval_bsdf_k(s, lb, v, l, k);
+}
+
+fn distant_tr(s: Surface, o: vec3<f32>, l: vec3<f32>, sky: bool, shadows: bool, rd: u32) -> vec3<f32> {
+    if (!shadows) { shadow_hole = false; return vec3<f32>(1.0); }
+    let saved_path = mirror_path;
+    let saved_depth = cur_depth;
+    if (has(F_MASKED) && paired_reflection(s, l)) {
+        // Procedural alpha can also depend on the ray's depth.
+        mirror_path = true;
+        cur_depth = 2u;
+    }
+    let vis = shadow_tr(light_origin(s, o, l), l, INF, sky, rd);
+    cur_depth = saved_depth;
+    mirror_path = saved_path;
+    return vis;
+}
+
 // The sky's light sample at a surface (`o`: its shadow rays' origin): one direction by the map, MIS against the BSDF.
 fn env_light(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>) -> vec3<f32> {
     let l = sample_env(rng_dim(D_ENV));
-    let f = eval_bsdf(s, lb, v, l);
+    let f = distant_bsdf(s, lb, v, l, 1.0);
     if (any(f > vec3<f32>(0.0))) {
         let pdf_e = env_pdf(l);
         if (pdf_e > 0.0) {
             if (fast_bounce_on()) {
                 var rad_e = env_radiance(l);
                 if (all(rad_e <= vec3<f32>(0.0))) { return vec3<f32>(0.0); }
-                let w_ub = select(power_heuristic(pdf_e, pdf_bsdf(s, lb, v, l)), 1.0, nee_alone || has(F_MASKED));
+                let w_ub = select(power_heuristic(pdf_e, light_bsdf_pdf(s, lb, v, l)), 1.0, nee_alone || has(F_MASKED));
                 let ub = rad_e * f * (w_ub / pdf_e);
                 let um = max(ub.x, max(ub.y, ub.z));
                 let env_thr = 0.0012 * P.misc.x;
@@ -1195,11 +1456,11 @@ fn env_light(s: Surface, lb: Lobes, v: vec3<f32>, o: vec3<f32>) -> vec3<f32> {
                     if (rng1(rng_sub(rng_dim(D_ENV_VIS), 0x71u)) > q_e) { return vec3<f32>(0.0); }
                     rad_e /= q_e;
                 }
-                let vis = sky_tr(light_origin(s, o, l), l, rng_dim(D_ENV_VIS));
+                let vis = distant_tr(s, o, l, true, true, rng_dim(D_ENV_VIS));
                 if (any(vis > vec3<f32>(0.0))) { return rad_e * f * light_mis(pdf_e, s, lb, v, l) / pdf_e * tr3(vis); }
                 return vec3<f32>(0.0);
             }
-            let vis = sky_tr(light_origin(s, o, l), l, rng_dim(D_ENV_VIS));
+            let vis = distant_tr(s, o, l, true, true, rng_dim(D_ENV_VIS));
             if (any(vis > vec3<f32>(0.0))) { return env_radiance(l) * f * light_mis(pdf_e, s, lb, v, l) / pdf_e * tr3(vis); }
         }
     }
@@ -1228,9 +1489,9 @@ fn direct_light(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
         // A light gone black (a moon that has set, the sun at night) costs neither its BSDF nor its shadow ray.
         if (all(li.color.rgb <= vec3<f32>(0.0))) { continue; }
         sun_active += 1u;
-        let f = eval_bsdf_k(s, lb, v, l, li.x.y);
+        let f = distant_bsdf(s, lb, v, l, li.x.y);
         if (any(f > vec3<f32>(0.0))) {
-            let vis = light_vis(li.ext.w >= 0.5, light_origin(s, o, l), l, INF, rng_sub(rng_dim(D_SUN_VIS), i));
+            let vis = distant_tr(s, o, l, false, li.ext.w >= 0.5, rng_sub(rng_dim(D_SUN_VIS), i));
             if (any(vis > vec3<f32>(0.0))) {
                 sun_umbra = false;
                 if (any(vis < vec3<f32>(0.9999)) || (has(F_MASKED) && shadow_hole)) { sun_clear = false; }
@@ -1263,7 +1524,8 @@ fn direct_light(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
     // gpu.rs `KernelSwitches::light_pick`: past the camera hit, the directional lights and one of the other kinds a
     // scene has (local lights, emitters, the sky), weighted by their number.
     @if(light_pick) let has_local = P.counts.x > P.counts2.x;
-    @if(light_pick) let has_emit = emitters_on();
+    let sample_mesh = dl_part != DL_IMAGE || two_sided(lb);
+    @if(light_pick) let has_emit = sample_mesh && emitters_on();
     @if(light_pick) let has_env = P.counts2.y != 0u && (P.env.x > 0.5 || luminance(P.sky_color.rgb) > 0.0);
     @if(light_pick) var take_local = true;
     @if(light_pick) var take_emit = true;
@@ -1291,16 +1553,42 @@ fn direct_light(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
     mis_x = o;
     mis_n = ne;
     var emitters = select(0u, P.counts.y, emitters_on());
+    // Also in the split direct pass, the BSDF ray competes with the
+    // camera hit's emitter proposal even when the draw runs later.
+    if (cur_depth == 0u && emitters > 0u) {
+        var source = s;
+        if (dl_part == DL_REST && s.roughness < 0.55 + 0.5 / 65535.0 && jspec_requested() &&
+            (s.specular > 0.0 || s.metallic > 0.0)) {
+            // Use the same proposal state the deferred draw reads from
+            // surf_store, including its normal and material quantization.
+            // The conditional point density also applies without a tree.
+            let rm = pair_unpack(pair_pack(s.roughness, s.metallic, 8u), 8u);
+            let st = pair_unpack(pair_pack(s.specular, s.transmission, 12u), 12u);
+            source.roughness = rm.x;
+            source.metallic = rm.y;
+            source.specular = st.x;
+            source.transmission = st.y;
+            source.coat = round(saturate(s.coat) * 255.0) / 255.0;
+            if (source.transmission <= 0.0 && source.coat <= 0.0) {
+                source.n = dir_unpack(dir_pack(s.n));
+                mis_x = offset_origin(s.p, dir_unpack(dir_pack(s.ng)));
+                mis_n = source.n;
+            }
+        }
+        mis_emitter = emitter_proposal(source, v);
+    }
     @if(light_pick) if (!take_emit) { emitters = 0u; }
-    if (dl_part == DL_REST) { emitters = 0u; }
+    if (dl_part == DL_REST || !sample_mesh) { emitters = 0u; }
     if (emitters > 0u) {
         var es: ES;
         // With the light tree its candidates are already near the point: P.ltree.y of them at camera hits, one elsewhere.
         if (lt_on()) { es = sample_emitter_ris(o, ne, select(1u, u32(P.ltree.w), cur_depth == 0u), s, lb, v, rng_dim(D_EMIT)); } else if (seen_directly()) { es = sample_emitter_ris(o, ne, select(EMIT_RIS_M / 2u, EMIT_RIS_M, cur_depth == 0u), s, lb, v, rng_dim(D_EMIT)); } else if (P.light_lod.w > 0.0) { es = sample_emitter_ris(o, ne, 2u, s, lb, v, rng_dim(D_EMIT)); } else { es = sample_emitter(o, ne, rng_dim(D_EMIT)); }
-        if (es.pdf_w > 0.0) {
+        // The image samples reflection only. Keep directly sampled
+        // emitters on the far side of a rough sheet.
+        if (es.pdf_w > 0.0 && (dl_part != DL_IMAGE || dot(s.n, es.l) < 0.0)) {
             let f = eval_bsdf(s, lb, v, es.l);
             if (any(f > vec3<f32>(0.0))) {
-                let vis = emitter_tr(light_origin(s, o, es.l), es.l, es.dist * 0.999, rng_dim(D_EMIT_VIS));
+                let vis = emitter_visibility(s, o, es.l, es.dist, es.end_offset);
                 if (vis > 0.0) {
                     let frac = split_frac;
                     let wgt = light_mis(es.pdf_w, s, lb, v, es.l) * tr1(vis);
@@ -1343,7 +1631,7 @@ fn direct_light_sampled(s: Surface, lb: Lobes, v: vec3<f32>) -> vec3<f32> {
         if (es.pdf_w > 0.0) {
             let f = eval_bsdf(s, lb, v, es.l);
             if (any(f > vec3<f32>(0.0))) {
-                let vis = emitter_tr(light_origin(s, o, es.l), es.l, es.dist * 0.999, rng_dim(D_EMIT_VIS));
+                let vis = emitter_visibility(s, o, es.l, es.dist, es.end_offset);
                 if (vis > 0.0) {
                     let frac = split_frac;
                     let wgt = light_mis(es.pdf_w, s, lb, v, es.l) * tr1(vis);

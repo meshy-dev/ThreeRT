@@ -529,7 +529,9 @@ impl LiveCore {
         let prev_cu = self.prev_cam.uniform(self.aspect);
         for k in 0..spp.max(1) {
             let mut p = self.sc.base;
-            p.motion[1] = reconstruction.raw_signal() as u32 as f32;
+            // Both raw modes preserve the complete specular path. Only joint reconstruction
+            // separates the pane reflection into its lighting signal and additive overlay.
+            p.motion[1] = if reconstruction.guides() { 2.0 } else { reconstruction.raw_signal() as u32 as f32 };
             if let Some((row, at, size, cam)) = self.light_tiles {
                 (p.ltile[0], p.ltile[1], p.ltile[2]) = (1, row, at);
                 p.ltile2 = [size.0, size.1, 0, 0];
@@ -576,13 +578,19 @@ impl LiveCore {
                 && self.targets.kernel.reservoirs.as_ref().is_some_and(|r| {
                     r.size >= (9 * self.lreuse_cap as u64 + 2 * (iw as u64 * ih as u64)) * 16
                 });
+            // The old sample and its MIS weights refer to the previous light table. An edit can
+            // both reorder the indices and give a light support it didn't have at the old hit.
+            // A joint denoiser also needs fresh noise each frame. Keep the spatial pass in both
+            // cases, drawing its candidates from this frame alone.
+            let just_lit_edited = self.lit_changed > 0 && self.lit_changed == self.frame.max(1);
             let prev_valid = multi_lreuse
+                && !just_lit_edited
+                && !reconstruction.guides()
                 && !self.reset
                 && !cut
                 && !self.lreuse_fresh
                 && self.prev_isz.0 > 0
                 && self.lreuse_cap >= self.prev_isz.0 * self.prev_isz.1;
-            let just_lit_edited = self.lit_changed > 0 && self.lit_changed == self.frame.max(1);
             let ireuse_prev_valid = multi_ireuse
                 && !self.reset
                 && !cut

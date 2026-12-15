@@ -47,12 +47,16 @@ struct RcJointInputs {
     // Directly visible sky and emitters are deterministic: the overlay, which the provider upscales with the same
     // jitter and visibility as the denoised frame. A mixed or moving medium stays in color.
     let direct = sample_emission(q);
-    let overlay = medium_share(q) == 0.0 && (px.color.w == 0.0 || lum(direct) > max(0.001, 0.5 * lum(fb[q].rgb)));
+    // The trace marks clear glass over a lit surface in the sign of albedo.w. A comparison
+    // to that surface's noisy lighting would switch the entire pixel in and out of denoising.
+    // As for the fog below, add the sharp reflection and visible emission with alpha zero.
+    let pane = px.albedo.w < 0.0 && px.color.w > 0.0 && medium_share(q) == 0.0;
+    let overlay = !pane && medium_share(q) == 0.0 && (px.color.w == 0.0 || lum(direct) > max(0.001, 0.5 * lum(fb[q].rgb)));
     // The fog's light before the surface (the fog's volume: `compose` left this sample's in `fa`) is smooth and is
     // the air's, not the surface's: it is the overlay's too, added over what the provider denoises (the overlay's
     // colour is premultiplied: with no alpha it is added).
     var air = vec3<f32>(0.0);
-    if (fog_on()) { air = clamp(fa[q].rgb / rc_radiance_unit(), vec3<f32>(0.0), base.color.rgb); }
+    if (fog_on() || pane) { air = clamp(fa[q].rgb / rc_radiance_unit(), vec3<f32>(0.0), base.color.rgb); }
     let layer = select(air, base.color.rgb, overlay);
     let lighting = base.color.rgb - layer;
     // The bypass mask is 1 where denoising should be skipped (MetalFX's denoise-strength texture).

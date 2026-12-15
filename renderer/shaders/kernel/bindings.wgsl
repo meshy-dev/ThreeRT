@@ -560,16 +560,23 @@ const LT_FAR: f32 = 120.0;
 
 fn lt_on() -> bool { return P.ltree.w > 0.5; }
 
+// Camera hits may propose a point on the triangle near the reflection
+// direction and devote a share of the tree draws to this lobe too.
+struct EmitterProposal { lobe: vec4<f32>, share: f32 };
+struct NodeMass { encloses: bool, weight: vec2<f32> };
+struct BranchMass { can_refine: bool, left: vec2<f32>, right: vec2<f32> };
 
 // Importance of a tree node seen from x on a surface with normal n (n = 0: no hemisphere, a fog point): power x the
-// best cosine any point of its sphere can have at x / max(distance², radius²).
-fn lt_imp(nd: vec4<f32>, x: vec3<f32>, n: vec3<f32>) -> f32 {
+// best cosine any point of its sphere can have at x / max(distance², radius²). The second component also weighs
+// the node by its overlap with the glossy reflection.
+fn lt_imp(nd: vec4<f32>, x: vec3<f32>, n: vec3<f32>, proposal: EmitterProposal, plane: vec4<f32>) -> NodeMass {
     let cxy = unpack2x16float(bitcast<u32>(nd.x));
     let czr = unpack2x16float(bitcast<u32>(nd.y));
     let dv = vec3<f32>(cxy, czr.x) - x;
     let d2 = dot(dv, dv);
     let r2 = czr.y * czr.y;
     var cb = 1.0;
+    var gloss = 1.0;
     if (d2 > r2 && dot(n, n) > 0.0) {
         let inv = inverseSqrt(d2);
         let cos_t = dot(n, dv) * inv;
@@ -578,11 +585,54 @@ fn lt_imp(nd: vec4<f32>, x: vec3<f32>, n: vec3<f32>) -> f32 {
         if (cos_t < cos_b) {
             cb = max(cos_t * cos_b + sqrt(max(1.0 - cos_t * cos_t, 0.0)) * sin_b, 0.0);
         }
+        if (proposal.share > 0.0) {
+            // Broaden the GGX peak by the node's angular extent. A uniform
+            // disk of radius sin_b has variance sin_b² / 4 on each axis.
+            // Use squared chord distance and leave the factor at one
+            // for nodes enclosing the shading point.
+            let width2 = max(proposal.lobe.w * proposal.lobe.w + 0.25 * sin_b * sin_b, 1e-6);
+            let chord2 = 2.0 * max(0.0, 1.0 - dot(proposal.lobe.xyz, dv) * inv);
+            let den = width2 + chord2;
+            gloss = 4.0 * width2 / (den * den);
+        }
     }
     // A_FAR_EMITTERS: nodes wholly farther than LT_FAR from x are not proposed (their light comes by BSDF rays,
     // emit_mis weighs them 1): shadow rays across a city cost more than the light they find.
-    if (approx(A_FAR_EMITTERS) && d2 > (LT_FAR + czr.y) * (LT_FAR + czr.y)) { return 0.0; }
-    return nd.z * cb / max(d2, r2);
+    if (approx(A_FAR_EMITTERS) && d2 > (LT_FAR + czr.y) * (LT_FAR + czr.y)) { return NodeMass(); }
+    var mass = nd.z * cb / max(d2, r2);
+    if (plane.w > 0.0) {
+        // The image can only sample the side that holds the receiver.
+        // Estimate how much of the node is there by the fraction of
+        // the bounding sphere's surface on that side.
+        let height = dot(plane.xyz, dv) - plane.w;
+        mass *= saturate(0.5 + 0.5 * height / max(czr.y, 1e-12));
+    }
+    return NodeMass(d2 <= r2, vec2<f32>(mass, mass * gloss));
+}
+
+// A node enclosing the image has no angular estimate. Before preferring
+// its sibling for its glossy overlap, inspect the enclosing node's two
+// children once per descent. Use their weighted angular gain only, so
+// the original distribution retains its support for diffuse light.
+fn lt_branch(l: vec4<f32>, r: vec4<f32>, x: vec3<f32>, n: vec3<f32>, proposal: EmitterProposal,
+             plane: vec4<f32>, can_refine: bool) -> BranchMass {
+    let a = lt_imp(l, x, n, proposal, vec4<f32>(0.0));
+    let b = lt_imp(r, x, n, proposal, vec4<f32>(0.0));
+    var result = BranchMass(can_refine, a.weight, b.weight);
+    if (!can_refine || a.encloses == b.encloses) { return result; }
+    let base = select(b.weight.x, a.weight.x, a.encloses);
+    let other = select(a.weight, b.weight, a.encloses);
+    let child = bitcast<u32>(select(r.w, l.w, a.encloses));
+    if (base <= 0.0 || other.y <= max(base, other.x) || (child & LT_LEAF) != 0u) { return result; }
+    result.can_refine = false;
+    let sum = lt_imp(lt_node(child), x, n, proposal, plane).weight
+            + lt_imp(lt_node(child + 1u), x, n, proposal, plane).weight;
+    if (sum.y > sum.x && sum.x > 0.0) {
+        let directional = base * (sum.y / sum.x);
+        if (a.encloses) { result.left.y = directional; }
+        else { result.right.y = directional; }
+    }
+    return result;
 }
 
 // A CDF entry by power within entries [lo, hi) (cumulative p0 .. p1): one guide-table lookup.
@@ -606,7 +656,7 @@ fn emitter_pick_range(lo: u32, hi: u32, r: f32) -> vec4<f32> {
 // total).
 struct EPick { e: vec4<f32>, p: f32, w: f32 };
 
-fn emitter_draw(x: vec3<f32>, n: vec3<f32>, rd: u32) -> EPick {
+fn emitter_draw(x: vec3<f32>, n: vec3<f32>, rd: u32, proposal: EmitterProposal, plane: vec4<f32>) -> EPick {
     let r3 = rng3(rd);
     let tot = emitter_totals();
     if (!(tot.x > 0.0)) { return EPick(vec4<f32>(0.0), 0.0, 0.0); }
@@ -618,17 +668,24 @@ fn emitter_draw(x: vec3<f32>, n: vec3<f32>, rd: u32) -> EPick {
         let e = emitter_pick_range(bitcast<u32>(P.ltree.y), P.counts.y, r3.y);
         return EPick(e, e.z / tot.x, e.z);
     }
-    var p = 1.0 - tot.y;
+    // Pick one distribution for the entire descent. Carry both path
+    // probabilities down the chosen branch so the mixture costs one walk.
+    let glossy = r3.x >= 1.0 - (1.0 - tot.y) * proposal.share;
+    var can_refine = plane.w > 0.0 && proposal.share > 0.0;
+    var p = vec2<f32>(1.0 - tot.y);
     var u = r3.y;
     var w = bitcast<u32>(lt_node(0u).w);
     for (var k = 0u; k <= LT_PATH_BITS && (w & LT_LEAF) == 0u; k++) {
         let l = lt_node(w);
         let r = lt_node(w + 1u);
-        let il = lt_imp(l, x, n);
-        let ir = lt_imp(r, x, n);
-        if (!(il + ir > 0.0)) { return EPick(vec4<f32>(0.0), 0.0, 0.0); }
+        let pair = lt_branch(l, r, x, n, proposal, plane, can_refine);
+        can_refine = pair.can_refine;
+        let il = pair.left;
+        let ir = pair.right;
+        if (!(il.x + ir.x > 0.0)) { return EPick(vec4<f32>(0.0), 0.0, 0.0); }
         let pl = il / (il + ir);
-        if (u < pl) { w = bitcast<u32>(l.w); p *= pl; u = u / pl; } else { w = bitcast<u32>(r.w); p *= 1.0 - pl; u = (u - pl) / (1.0 - pl); }
+        let prob = select(pl.x, pl.y, glossy);
+        if (u < prob) { w = bitcast<u32>(l.w); p *= pl; u = u / prob; } else { w = bitcast<u32>(r.w); p *= vec2<f32>(1.0) - pl; u = (u - prob) / (1.0 - prob); }
         u = clamp(u, 0.0, 0.99999994);
     }
     if ((w & LT_LEAF) == 0u) { return EPick(vec4<f32>(0.0), 0.0, 0.0); }
@@ -643,28 +700,40 @@ fn emitter_draw(x: vec3<f32>, n: vec3<f32>, rd: u32) -> EPick {
         if (t < c.z) { e = c; break; }
         t -= c.z;
     }
-    return EPick(e, p * e.z / wsum, e.z);
+    return EPick(e, mix(p.x, p.y, proposal.share) * e.z / wsum, e.z);
 }
 
 // The probability that emitter_draw(x, n) picks emitter `ei` (`em`), from what the draw reads: one of the tree's
 // (its code names its path) by the same choices down the path and its weight in its leaf; any other (its code is its
 // entry in the CDF) by its entry's weight.
-fn emitter_pmf(ei: u32, em: EmitterTri, x: vec3<f32>, n: vec3<f32>) -> f32 {
+fn emitter_pmf(ei: u32, em: EmitterTri, x: vec3<f32>, n: vec3<f32>, proposal: EmitterProposal) -> f32 {
+    return emitter_pmf_plane(ei, em, x, n, proposal, vec4<f32>(0.0));
+}
+
+fn emitter_pmf_plane(ei: u32, em: EmitterTri, x: vec3<f32>, n: vec3<f32>, proposal: EmitterProposal, plane: vec4<f32>) -> f32 {
     let tot = emitter_totals();
     if (!(tot.x > 0.0)) { return 0.0; }
     let code = em.code & ~EMITTER_MOVES;
     if ((code >> LT_PATH_BITS) == 0u) { return emitter_at(code).z / tot.x; }
     let depth = (code >> LT_PATH_BITS) - 1u;
-    var p = 1.0 - tot.y;
+    var can_refine = plane.w > 0.0 && proposal.share > 0.0;
+    var p = vec2<f32>(1.0 - tot.y);
     var w = bitcast<u32>(lt_node(0u).w);
     for (var k = 0u; k < depth; k++) {
         let l = lt_node(w);
         let r = lt_node(w + 1u);
-        let il = lt_imp(l, x, n);
-        let ir = lt_imp(r, x, n);
-        if (!(il + ir > 0.0)) { return 0.0; }
+        let pair = lt_branch(l, r, x, n, proposal, plane, can_refine);
+        can_refine = pair.can_refine;
+        let il = pair.left;
+        let ir = pair.right;
+        if (!(il.x + ir.x > 0.0)) { return 0.0; }
         let right = (code >> k) & 1u;
-        p *= select(il, ir, right == 1u) / (il + ir);
+        if (proposal.share > 0.0) {
+            let pl = il / (il + ir);
+            p *= select(pl, vec2<f32>(1.0) - pl, right == 1u);
+        } else {
+            p.x *= select(il.x, ir.x, right == 1u) / (il.x + ir.x);
+        }
         w = bitcast<u32>(select(l.w, r.w, right == 1u));
     }
     let lo = w & 0x1fffffffu;
@@ -676,6 +745,6 @@ fn emitter_pmf(ei: u32, em: EmitterTri, x: vec3<f32>, n: vec3<f32>) -> f32 {
         wsum += c.z;
         if (bitcast<u32>(c.x) == ei) { we = c.z; }
     }
-    return p * we / wsum;
+    return mix(p.x, p.y, proposal.share) * we / wsum;
 }
 
