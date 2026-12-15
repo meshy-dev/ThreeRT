@@ -123,8 +123,8 @@ jobs:
   # tests, once, and the test jobs take them. The render tests are an hour of one such machine and the unit tests two,
   # nearly all of the two the edits in place: so the render tests are dealt to 32 machines and the unit tests to
   # four, and a PR waits for the slowest share; the edits in place run where a PR has landed (`gpu-inplace`). (The
-  # runners' machines differ: one without AVX-512 takes four to five times as long over the same share as one with
-  # it, and a job gets either. The shares are sized for the slow one: about ten minutes of it.)
+  # runners' machines differ: one without AVX-512 takes three to five times as long over the same share as one with
+  # it, and a job gets either. The shares are sized for the slow one: up to ten minutes of it.)
   lavapipe:
     name: "gpu: the software Vulkan device"
     needs: changes
