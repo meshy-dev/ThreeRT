@@ -119,11 +119,12 @@ jobs:
 
   # The renderer's tests on a GPU. A hosted runner has none, so they run on Mesa's software Vulkan device, which has ray
   # queries: the path a ray-tracing GPU runs (.github/actions/lavapipe says which Mesa, and why not the runner's own).
-  # `lavapipe` builds the device or finds it built, `gpu-build` builds the renderer and its unit tests once, and the
-  # test jobs take both. The render tests are an hour of one such machine and the unit tests two, nearly all of the
-  # two the edits in place: the render tests are dealt to twelve machines and a PR waits for the slowest share; the
-  # edits in place run where a PR has landed (`gpu-inplace`). (The runners' machines differ: one without AVX-512 takes
-  # three times as long over the same share as one with it, and a job gets either.)
+  # `lavapipe` builds the device or finds it built, `gpu-build` builds the renderer and `gpu-build-tests` its unit
+  # tests, once, and the test jobs take them. The render tests are an hour of one such machine and the unit tests two,
+  # nearly all of the two the edits in place: so the render tests are dealt to twenty machines and the unit tests to
+  # three, and a PR waits for the slowest share; the edits in place run where a PR has landed (`gpu-inplace`). (The
+  # runners' machines differ: one without AVX-512 takes three times as long over the same share as one with it, and a
+  # job gets either. The shares are sized for the slow one.)
   lavapipe:
     name: "gpu: the software Vulkan device"
     needs: changes
@@ -134,30 +135,45 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/lavapipe
 
+  # (The two builds start from the `renderer` job's cache: they build what it builds.)
   gpu-build:
-    name: "gpu: the renderer and its unit tests, built"
+    name: "gpu: the renderer, built"
     needs: changes
     if: needs.changes.outputs.gpu == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      # (This builds what the `renderer` job builds: it starts from that job's cache.)
+      - uses: ./.github/actions/cargo-cache
+        with:
+          workspaces: renderer
+          of: renderer
+      - run: cd renderer && cargo build --release --locked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gpu-renderer
+          path: renderer/target/release/threert-render
+          retention-days: 1
+
+  # The unit tests' binaries, as one file the test jobs run them from (.github/actions/nextest).
+  gpu-build-tests:
+    name: "gpu: the unit tests, built"
+    needs: changes
+    if: needs.changes.outputs.gpu == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/cargo-cache
         with:
           workspaces: renderer
           of: renderer
       - uses: ./.github/actions/nextest
-      - run: cd renderer && cargo build --release --locked
-      # The unit tests' binaries, as one file the test jobs run them from (.github/actions/nextest).
-      - run: |
-          mkdir -p "$RUNNER_TEMP/gpu"
-          cd renderer && cargo nextest archive --release --locked --archive-file "$RUNNER_TEMP/gpu/unit-tests.tar.zst"
-          cp target/release/threert-render "$RUNNER_TEMP/gpu/"
+      - run: cd renderer && cargo nextest archive --release --locked --archive-file "$RUNNER_TEMP/unit-tests.tar.zst"
       - uses: actions/upload-artifact@v7
         with:
-          name: gpu-build
-          path: ${{ runner.temp }}/gpu
+          name: gpu-unit-tests
+          path: ${{ runner.temp }}/unit-tests.tar.zst
           retention-days: 1
 
   # The unit tests with a device: the tests that open one render (without one they say "skipped", as in `renderer`).
@@ -165,29 +181,39 @@ jobs:
   # `gpu-inplace`'s.
   gpu-unit:
     name: "gpu: unit tests"
-    needs: [gpu-build, lavapipe]
+    needs: [gpu-build, gpu-build-tests, lavapipe]
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/lavapipe
       - uses: ./.github/actions/nextest
       - uses: actions/download-artifact@v8
         with:
-          name: gpu-build
+          name: gpu-renderer
           path: ${{ runner.temp }}/gpu
-      # (Without a device the tests that need one say "skipped" and pass: the job is of a device with ray queries.)
+      - uses: actions/download-artifact@v8
+        with:
+          name: gpu-unit-tests
+          path: ${{ runner.temp }}/gpu
+      # (Without a device the tests that need one say "skipped" and pass: the job is of a device with ray queries. And
+      # which machine it is: the hosted runners' differ, see above.)
       - run: |
+          grep -m1 'model name' /proc/cpuinfo
           chmod +x "$RUNNER_TEMP/gpu/threert-render"
           "$RUNNER_TEMP/gpu/threert-render" info | tee /dev/stderr | jq -e '.hwrt' > /dev/null
       # (Into the checkout: a test finds `presets/` beside an ancestor of its binary.)
-      - run: cd renderer && cargo-nextest nextest run --archive-file "$RUNNER_TEMP/gpu/unit-tests.tar.zst" --extract-to "$PWD" --extract-overwrite --profile gpu -E 'not test(/^live::inplace_tests::/)'
+      - run: cd renderer && cargo-nextest nextest run --archive-file "$RUNNER_TEMP/gpu/unit-tests.tar.zst" --extract-to "$PWD" --extract-overwrite --profile gpu -E 'not test(/^live::inplace_tests::/)' --partition count:${{ matrix.shard }}/3
 
   # The edits in place against a build (renderer/src/live/inplace_tests): two hours of one machine, up to five of a
   # slow one, so not a PR's to wait for. A push to main and a manual run run them, on eight machines.
   gpu-inplace:
     name: "gpu: unit tests, the edits in place"
-    needs: [gpu-build, lavapipe]
+    needs: [gpu-build, gpu-build-tests, lavapipe]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-26.04
     timeout-minutes: 90
@@ -201,10 +227,16 @@ jobs:
       - uses: ./.github/actions/nextest
       - uses: actions/download-artifact@v8
         with:
-          name: gpu-build
+          name: gpu-renderer
           path: ${{ runner.temp }}/gpu
-      # (Without a device the tests that need one say "skipped" and pass: the job is of a device with ray queries.)
+      - uses: actions/download-artifact@v8
+        with:
+          name: gpu-unit-tests
+          path: ${{ runner.temp }}/gpu
+      # (Without a device the tests that need one say "skipped" and pass: the job is of a device with ray queries. And
+      # which machine it is: the hosted runners' differ, see above.)
       - run: |
+          grep -m1 'model name' /proc/cpuinfo
           chmod +x "$RUNNER_TEMP/gpu/threert-render"
           "$RUNNER_TEMP/gpu/threert-render" info | tee /dev/stderr | jq -e '.hwrt' > /dev/null
       - run: cd renderer && cargo-nextest nextest run --archive-file "$RUNNER_TEMP/gpu/unit-tests.tar.zst" --extract-to "$PWD" --extract-overwrite --profile gpu -E 'test(/^live::inplace_tests::/)' --partition count:${{ matrix.shard }}/8
@@ -220,7 +252,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -231,15 +263,17 @@ jobs:
       - uses: ./.github/actions/lavapipe
       - uses: actions/download-artifact@v8
         with:
-          name: gpu-build
+          name: gpu-renderer
           path: ${{ runner.temp }}/gpu
-      # (Without a device the tests that need one say "skipped" and pass: the job is of a device with ray queries.)
+      # (Without a device the tests that need one say "skipped" and pass: the job is of a device with ray queries. And
+      # which machine it is: the hosted runners' differ, see above.)
       - run: |
+          grep -m1 'model name' /proc/cpuinfo
           chmod +x "$RUNNER_TEMP/gpu/threert-render"
           "$RUNNER_TEMP/gpu/threert-render" info | tee /dev/stderr | jq -e '.hwrt' > /dev/null
       - env:
           THREERT_BIN: ${{ runner.temp }}/gpu/threert-render
-        run: node tools/test-render.ts --shard ${{ matrix.shard }}/12 --known tests/render/known/lavapipe.txt
+        run: node tools/test-render.ts --shard ${{ matrix.shard }}/20 --known tests/render/known/lavapipe.txt
       - if: failure()
         uses: actions/upload-artifact@v7
         with:
@@ -405,7 +439,7 @@ jobs:
 
   # The check to read before merging (`gh pr checks <n>`: `threert`).
   threert:
-    needs: [changes, ts, renderer, lavapipe, gpu-build, gpu-unit, gpu-inplace, gpu-render, voxel, physics, wasm, web, webgpu, webgpu-linux]
+    needs: [changes, ts, renderer, lavapipe, gpu-build, gpu-build-tests, gpu-unit, gpu-inplace, gpu-render, voxel, physics, wasm, web, webgpu, webgpu-linux]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5

@@ -163,9 +163,10 @@ main. Branches are kept.
   tests that open a device skip themselves);
 - `gpu-unit`, `gpu-render`: the renderer's tests on a GPU, which on a hosted runner is Mesa's software Vulkan device
   (lavapipe, at the release `.github/actions/lavapipe` pins: it has ray queries, so this is hardware traversal). The
-  unit tests that open a device, a test a process (cargo-nextest), and `test:render` on twelve machines. What the device
-  is known to fail is named, each with why, in `tests/render/known/lavapipe.txt`: a test there that passes fails the
-  job, as any other that fails does. `lavapipe` and `gpu-build` make the device and the build the two run on;
+  unit tests that open a device, a test a process (cargo-nextest), on three machines, and `test:render` on twenty. What
+  the device is known to fail is named, each with why, in `tests/render/known/lavapipe.txt`: a test there that passes
+  fails the job, as any other that fails does. `lavapipe`, `gpu-build` and `gpu-build-tests` make the device and the
+  builds the two run on;
 - `gpu-inplace`: the edits in place against a build (`renderer/src/live/inplace_tests`), on that device. Two hours of
   one machine, so on a push to main and a manual run, on eight machines, and not on a PR: a PR that changes what an
   edit in place does runs them on a Mac before it merges (the gate above), and main's run says so if one was missed;

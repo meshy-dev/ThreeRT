@@ -28,9 +28,11 @@ voxel/granularity-region
 surface/windows
 surface/windows-mirror
 
-# Not explained. The device's pictures are further from a Mac GPU's than rounding makes them (the one-ray pictures an
-# rms of 3.5 to 11 % of the mean apart, ripples and wet ground; other windows lit, the facade), and the one-ray error
-# is over its bound by a tenth where the Mac's is under it.
+# Not explained. The rain's rings (ripples, wet ground): the one-ray picture has three to five times the black pixels
+# a Mac GPU's has (580 against 121 of 14,400, wet ground) and its error is over its bound by a tenth where the Mac's
+# is under it; the tests of the same ground without rain (footprint/puddles, /grime, /led) are the Mac's to four
+# digits. The facade: other windows are lit than on a Mac, with the library's hash of a sine or with one of integers
+# in its place.
 footprint/facade
 footprint/ripples
 footprint/wet-ground
