@@ -5,6 +5,11 @@ use crate::vulkan::{semaphore_list::SemaphoreType, DeviceShared};
 
 pub(super) use native::*;
 
+#[cfg(windows)]
+pub(super) use dxgi::*;
+
+#[cfg(windows)]
+mod dxgi;
 mod native;
 
 /// Win32 `HWND`, handed to a Win32 [`NativeSurface`] at construction so it can
@@ -81,10 +86,13 @@ pub(super) trait Swapchain: Send + Sync + 'static {
     ) -> Result<(), crate::SurfaceError>;
 
     /// Presents the given surface texture using the queue.
+    ///
+    /// See [`crate::Queue::present`] for the meaning of `damage_rects`.
     unsafe fn present(
         &mut self,
         queue: &super::Queue,
         texture: crate::vulkan::SurfaceTexture,
+        damage_rects: &[wgt::Rect<u32>],
     ) -> Result<(), crate::SurfaceError>;
 
     /// Whether hardware display-timed presentation (`VK_GOOGLE_display_timing`) is active with
@@ -98,10 +106,11 @@ pub(super) trait Swapchain: Send + Sync + 'static {
         &mut self,
         queue: &super::Queue,
         texture: crate::vulkan::SurfaceTexture,
+        damage_rects: &[wgt::Rect<u32>],
         min_duration: Option<Duration>,
     ) -> Result<(), crate::SurfaceError> {
         let _ = min_duration;
-        unsafe { self.present(queue, texture) }
+        unsafe { self.present(queue, texture, damage_rects) }
     }
 
     /// Allows downcasting to the concrete type.

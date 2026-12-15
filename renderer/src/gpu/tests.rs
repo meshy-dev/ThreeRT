@@ -118,11 +118,11 @@ fn a_function_that_does_not_compile_is_left_out_alone() {
     alone("a text WESL does not read", mf("bad", "o.base = vec3<f32>(0.1, 0.8, 0.2;", ""), "unexpected token");
     alone("a name nothing declares", mf("bad", "o.base = vec3<f32>(nothing_of_this_name);", ""), "nothing_of_this_name");
     alone("a value of another type than what takes it", mf("bad", "o.base = vec2<f32>(0.1, 0.8);", ""), "mf_bad");
-    alone("a fault in its helpers", mf("bad", "o.base = vec3<f32>(shade());", "fn shade() -> f32 { return vec2<f32>(1.0); }\n"), "shade");
+    alone("a fault in its helpers", mf("bad", "o.base = vec3<f32>(shade());", "fn shade() -> f32 { return vec2<f32>(1.0); }\n"), "return vec2<f32>(1.0)");
     alone("parameters that are not the dispatch's", ("bad".into(), "fn mf_bad(i: MatIn, m: Material) -> MatOut { var o: MatOut; return o; }\n".into(), String::new()), "mf_bad");
     alone("a result that is not the dispatch's", ("bad".into(), "fn mf_bad(i: MatIn, m: Material, base: MatOut) -> f32 { return 1.0; }\n".into(), String::new()), "mf_bad");
     alone("code that does not declare the function", ("bad".into(), "fn mf_other(i: MatIn, m: Material, base: MatOut) -> MatOut { return base; }\n".into(), String::new()), "does not declare `fn mf_bad`");
-    // (naga 30 does not take this function once a pipeline's constants are given, though it is WGSL: the two-component
+    // (naga 31 does not take this function once a pipeline's constants are given, though it is WGSL: the two-component
     // value's members are evaluated twice. The fault is the compiler's; what it must not be is the process's end.
     // When naga takes it, this case goes.)
     alone("a function the device's compiler loses with a pipeline's constants", mf("bad", "let q = vec2<f32>(1.0, 1.0); let b = max(q.x, q.y); o.base = vec3<f32>(b, 0.2, 0.2);", ""), "with a pipeline's constants");
@@ -176,7 +176,7 @@ fn a_volume_or_a_geometry_function_that_does_not_compile_is_left_out_alone() {
     let mut whose: Vec<_> = left.iter().map(|(id, _)| id.unwrap()).collect();
     whose.sort();
     assert_eq!(whose, [FunctionId::Volume(1), FunctionId::Geometry(0)], "{left:?}");
-    assert!(left.iter().all(|(id, why)| why.contains(&format!("{}_bad", if matches!(id, Some(FunctionId::Volume(_))) { "vf" } else { "gf" }))), "{left:?}");
+    assert!(left.iter().all(|(id, why)| why.contains(if matches!(id, Some(FunctionId::Volume(_))) { "VOut(vec2<f32>(0.5)" } else { "GOut(true" })), "{left:?}");
     assert!(has_code(&wgsl, "case 0u { return vf_mist(i, p); }") && has_code(&wgsl, "case 1u { return gf_ball(i); }") && has_code(&wgsl, "case 0 { return mf_red(i, m, base); }"), "the others, under their numbers");
     assert!(!wgsl.contains("vf_bad") && !wgsl.contains("gf_bad"));
     assert_eq!((k.sources.name(FunctionId::Volume(1)), k.sources.name(FunctionId::Geometry(1))), ("bad", "ball"));
@@ -233,7 +233,7 @@ fn a_pipeline_the_device_refuses_of_a_kernel_with_functions_is_made_without_them
     let Ok(g) = Gpu::new() else { return eprintln!("skipped: no GPU") };
     let module = |wgsl: &str| g.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(wgsl.to_string().into()) });
     let said = taken(&g.device, || module("fn f() -> f32 { return vec2<f32>(1.0); }")).err().expect("a module that is not valid: the device's word, not a panic");
-    assert!(said.contains("is invalid"), "{said}");
+    assert!(said.contains("create_shader_module"), "{said}");
     let said = taken(&g.device, || g.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: None, layout: None, module: &module("@compute @workgroup_size(1) fn other() {}"), entry_point: Some("main"), compilation_options: Default::default(), cache: None }));
     assert!(said.is_err(), "a pipeline of an entry point the module has not");
     assert!(taken(&g.device, || module("@compute @workgroup_size(1) fn other() {}")).is_ok(), "and what the device takes is what was made");

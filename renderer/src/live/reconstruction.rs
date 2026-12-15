@@ -736,7 +736,7 @@ impl ProviderTextures {
             label: Some(label), format,
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-            usage: Usage::RENDER_ATTACHMENT | Usage::TEXTURE_BINDING | extra, view_formats: &[],
+            usage: Usage::RENDER_ATTACHMENT | Usage::TEXTURE_BINDING | extra, view_formats: &[], texture_binding_view_dimension: None,
         }).create_view(&Default::default());
         let formats: Vec<_> = if joint { [&SIGNALS[..], &JOINT_LAYERS, &GUIDES].concat() } else { SIGNALS.to_vec() };
         let inputs = formats.into_iter().map(|f| view("reconstruction input", f, capacity, Usage::empty())).collect();

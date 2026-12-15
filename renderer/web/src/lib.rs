@@ -426,7 +426,7 @@ pub async fn start(canvas: web_sys::HtmlCanvasElement, width: u32, height: u32, 
     let surface = g.instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone())).map_err(failed)?;
     let caps = surface.get_capabilities(&g.adapter);
     // The view's output is sRGB-encoded bytes already: shown through a format that does not encode again.
-    let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).ok_or_else(|| failed("the canvas has no format"))?;
+    let format = caps.formats.iter().copied().find(|f| !f.has_srgb_suffix()).ok_or_else(|| failed("the canvas has no format"))?;
     let (sw, sh) = (canvas.width().max(1), canvas.height().max(1));
     surface.configure(
         &g.device,

@@ -1,4 +1,4 @@
-# wgpu 30.0.1, patched for ThreeRT
+# wgpu 31.0.1, patched for ThreeRT
 
 See `../wgpu-core/PATCH.md` and `../wgpu-hal/PATCH.md`:
 - partial dirty-range TLAS updates (`src/api/tlas.rs`, `src/api/device.rs`, `src/backend/wgpu_core.rs`);

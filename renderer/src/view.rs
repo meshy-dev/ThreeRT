@@ -248,7 +248,7 @@ impl App {
         let surface = g.instance.create_surface(window.clone())?;
         let caps = surface.get_capabilities(&g.adapter);
         // The renderer outputs sRGB-encoded bytes already: present through a non-sRGB format.
-        let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
+        let format = caps.formats.iter().copied().find(|f| !f.has_srgb_suffix()).unwrap_or(caps.formats[0]);
         let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -1548,7 +1548,7 @@ mod tests {
         };
         assert!(!surface.supports_timed_present(), "unconfigured surface must report false");
         let caps = surface.get_capabilities(&g.adapter);
-        let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
+        let format = caps.formats.iter().copied().find(|f| !f.has_srgb_suffix()).unwrap_or(caps.formats[0]);
         let mut cfg = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,

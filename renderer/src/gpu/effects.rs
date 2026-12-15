@@ -83,6 +83,7 @@ pub(super) fn grid_texture(d: &wgpu::Device, label: &str, dims: [u32; 3], writte
         format: GRID_FORMAT,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC | if written { wgpu::TextureUsages::STORAGE_BINDING } else { wgpu::TextureUsages::empty() },
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -899,6 +900,7 @@ impl Gpu {
             format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         self.write_env_texels(&t, env);
         t

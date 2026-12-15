@@ -960,9 +960,6 @@ impl Gpu {
         if !merged && adapter.features().contains(wgpu::Features::FLOAT32_FILTERABLE) {
             features |= wgpu::Features::FLOAT32_FILTERABLE;
         }
-        if !merged && adapter.features().contains(wgpu::Features::VULKAN_GOOGLE_DISPLAY_TIMING) {
-            features |= wgpu::Features::VULKAN_GOOGLE_DISPLAY_TIMING;
-        }
         // Compiled pipelines kept between runs, where a host gave a directory and the backend has a cache.
         let cache_feature = options.pipeline_cache.as_ref().and_then(|_| crate::pipeline_cache::PipelineCache::feature(&adapter, &adapter_info));
         features |= cache_feature.unwrap_or(wgpu::Features::empty());
@@ -970,7 +967,7 @@ impl Gpu {
             label: Some("threert"),
             required_features: features,
             required_limits: limits,
-            // Ray queries are still flagged experimental in wgpu 30.
+            // Ray queries are still flagged experimental in wgpu 31.
             experimental_features: if hwrt { unsafe { wgpu::ExperimentalFeatures::enabled() } } else { wgpu::ExperimentalFeatures::disabled() },
             ..Default::default()
         };
@@ -1471,12 +1468,12 @@ impl Gpu {
                 let row = |r: usize| [w.x_axis[r], w.y_axis[r], w.z_axis[r], w.w_axis[r]];
                 let [r0, r1, r2] = [row(0), row(1), row(2)];
                 let xf = [r0[0], r0[1], r0[2], r0[3], r1[0], r1[1], r1[2], r1[3], r2[0], r2[1], r2[2], r2[3]];
-                a.tlas[k] = Some(wgpu::TlasInstance::new(&a.meshes[inst.mesh as usize], xf, k as u32, instance_mask(inst.cast_shadow, inst.hidden)));
+                a.tlas[k] = Some(wgpu::TlasInstance::new(&a.meshes[inst.mesh as usize], xf, k as u32, instance_mask(inst.cast_shadow, inst.hidden), 0, wgpu::AccelerationStructureInstanceFlags::empty()));
             }
             for (j, p) in scene.procs.iter().enumerate() {
                 let record = (scene.gpu_instances.len() + j) as u32;
                 let k = scene.proc_layout.as_ref().map_or(j, |l| l.blob_of[j]);
-                a.tlas[proc_base + j] = Some(wgpu::TlasInstance::new(&geo_blas[k], tlas_rows(p.world), record, instance_mask(p.cast_shadow, p.hidden)));
+                a.tlas[proc_base + j] = Some(wgpu::TlasInstance::new(&geo_blas[k], tlas_rows(p.world), record, instance_mask(p.cast_shadow, p.hidden), 0, wgpu::AccelerationStructureInstanceFlags::empty()));
             }
             let mut enc = d.create_command_encoder(&Default::default());
             enc.build_acceleration_structures(std::iter::empty::<&wgpu::BlasBuildEntry>(), [&a.tlas]);
@@ -1498,7 +1495,7 @@ impl Gpu {
             Some(a) if !layered.is_empty() => {
                 let mut tlas = d.create_tlas(&wgpu::CreateTlasDescriptor { label: Some("translucent"), max_instances: layered.len() as u32, flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE, update_mode: wgpu::AccelerationStructureUpdateMode::Build });
                 for (k, &(mesh, record)) in layered.iter().enumerate() {
-                    tlas[k] = Some(wgpu::TlasInstance::new(&a.meshes[mesh as usize], [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], record, 0xff));
+                    tlas[k] = Some(wgpu::TlasInstance::new(&a.meshes[mesh as usize], [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], record, 0xff, 0, wgpu::AccelerationStructureInstanceFlags::empty()));
                 }
                 let params = d.create_buffer(&wgpu::BufferDescriptor { label: Some("translucent params"), size: 48, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
                 let points = d.create_buffer(&wgpu::BufferDescriptor { label: Some("volume points"), size: VOLUME_TRAIN_CAP as u64 * 16, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });

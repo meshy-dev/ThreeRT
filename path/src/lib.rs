@@ -140,7 +140,7 @@ pub fn init_with_window(config: PathConfig, window: Arc<winit::window::Window>) 
     let g = gpu::Gpu::new().map_err(|e| format!("{e:#}"))?;
     let surface = g.instance.create_surface(window.clone()).map_err(|e| format!("create_surface: {e}"))?;
     let caps = surface.get_capabilities(&g.adapter);
-    let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
+    let format = caps.formats.iter().copied().find(|f| !f.has_srgb_suffix()).unwrap_or(caps.formats[0]);
     let size = window.inner_size();
     let surf_cfg = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,

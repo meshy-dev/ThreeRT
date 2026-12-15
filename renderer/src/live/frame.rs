@@ -1120,7 +1120,7 @@ impl LiveCore {
         let done = g.queue.submit(before_post.into_iter().flatten().chain(before_present.into_iter().flatten()).chain([e.finish()]));
         if provider_failed { self.history_len = 1.0; }
         if let Some(c) = &self.rendering_control { c.publish(self.rendering_status()); }
-        self.inflight.push_back(done);
+        self.inflight.extend(done);
         self.drawn_time = shader_time(self.time);
         // The frame after an edit that changed a material is this one: its record points at the one before no more.
         for mi in self.sc.tables.settle_edited() {

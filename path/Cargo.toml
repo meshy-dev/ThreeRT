@@ -14,7 +14,7 @@ rt = { package = "threert-rt", path = "../runtime/crates/rt" }
 canvas2d = { package = "threert-canvas2d", path = "../runtime/crates/canvas2d" }
 net = { package = "threert-net", path = "../runtime/crates/net" }
 threert-render = { path = "../renderer", default-features = false }
-wgpu = "30"
+wgpu = "31"
 winit = "0.30"
 serde_json = "1"
 bytemuck = "1"

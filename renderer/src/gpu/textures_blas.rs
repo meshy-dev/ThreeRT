@@ -64,7 +64,7 @@ impl<'a> Top<'a> {
     /// tree's: units.rs `Unit`.)
     pub fn place(&mut self, slot: usize, k: u32, world: glam::Mat4, cast_shadow: bool, hidden: bool) {
         match self {
-            Top::Hw(a) => a.tlas[slot] = Some(wgpu::TlasInstance::new(&a.meshes[k as usize], tlas_rows(world), slot as u32, instance_mask(cast_shadow, hidden))),
+            Top::Hw(a) => a.tlas[slot] = Some(wgpu::TlasInstance::new(&a.meshes[k as usize], tlas_rows(world), slot as u32, instance_mask(cast_shadow, hidden), 0, wgpu::AccelerationStructureInstanceFlags::empty())),
             Top::Sw(u) => u.set(slot, u.unit(k, world, hidden)),
         }
     }
@@ -73,7 +73,7 @@ impl<'a> Top<'a> {
     /// procedural objects by their records (`trace_procs`), and its edits of them rebuild the scene.
     pub fn place_blas(&mut self, slot: usize, blas: &wgpu::Blas, world: glam::Mat4, mask: u8) {
         if let Top::Hw(a) = self {
-            a.tlas[slot] = Some(wgpu::TlasInstance::new(blas, tlas_rows(world), slot as u32, mask));
+            a.tlas[slot] = Some(wgpu::TlasInstance::new(blas, tlas_rows(world), slot as u32, mask, 0, wgpu::AccelerationStructureInstanceFlags::empty()));
         }
     }
 
@@ -187,6 +187,7 @@ impl Gpu {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     }
 

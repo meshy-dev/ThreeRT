@@ -2195,7 +2195,7 @@ replicated. A runtime without the live renderer binding returns `false` from `se
 
 ### NVIDIA DLSS setup
 
-Install [NVIDIA DLSS SDK 310.9.1](https://github.com/NVIDIA/DLSS/tree/v310.9.1), the Vulkan SDK, and Clang
+Install [NVIDIA DLSS SDK 310.9.16](https://github.com/NVIDIA/DLSS/tree/v310.9.16), the Vulkan SDK, and Clang
 (including libclang for bindgen). Set `DLSS_SDK` and `VULKAN_SDK` to their SDK directories, then build:
 
 ```sh

@@ -108,8 +108,11 @@
     } else {
         // Procedural boxes come up as candidates although the query forces opacity (that applies to triangles; checked
         // on Metal: one AABB candidate loop is deterministic run to run, unlike cutout-triangle candidates). Each one's
-        // geometry function answers up to the closest hit so far; the last hit generated is the committed one unless a
-        // triangle committed after it.
+        // geometry function answers up to the nearest hit generated so far, `near`: the loop's own record, since what
+        // a query has committed is not to be asked while it runs (Vulkan's answer is "none" until it is over). So the
+        // last hit generated is the nearest generated one, and it is the committed one unless a triangle is nearer
+        // (a hit generated beyond a triangle the query committed meanwhile is not taken by the query).
+        var near = tmax_in;
         while (rayQueryProceed(&rq)) {
             let c = rayQueryGetCandidateIntersection(&rq);
             if (c.kind == RAY_QUERY_INTERSECTION_TRIANGLE) {
@@ -122,14 +125,13 @@
                 continue;
             }
             if (c.kind != RAY_QUERY_INTERSECTION_AABB) { continue; }
-            let cur = rayQueryGetCommittedIntersection(&rq);
-            let tmax = select(tmax_in, cur.t, cur.kind != RAY_QUERY_INTERSECTION_NONE);
-            let g = proc_box(c.instance_custom_data, c.primitive_index, c.world_to_object * vec4<f32>(o, 1.0), c.world_to_object * vec4<f32>(d, 0.0), 0.0, tmax);
+            let g = proc_box(c.instance_custom_data, c.primitive_index, c.world_to_object * vec4<f32>(o, 1.0), c.world_to_object * vec4<f32>(d, 0.0), 0.0, near);
             // (naga: the hit distance as its own value, not `g.t`, which it scopes wrongly for the ray-query statement.)
             let gt = g.t;
             if (gt >= 0.0) {
                 pg = g;
                 pprim = c.primitive_index;
+                near = gt;
                 rayQueryGenerateIntersection(&rq, gt);
             }
         }

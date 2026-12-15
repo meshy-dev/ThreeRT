@@ -17,8 +17,7 @@ use crate::device::trace::{Action, IntoTrace};
 use crate::{
     conv,
     device::{queue::Queue, Device, DeviceError, MissingDownlevelFlags, WaitIdleError},
-    global::Global,
-    hal_label, id,
+    hal_label,
     instance::Surface,
     resource::{self, Labeled},
 };
@@ -152,17 +151,31 @@ impl WebGpuError for ConfigureSurfaceError {
     }
 }
 
-pub type ResolvedSurfaceOutput = SurfaceOutput<Arc<resource::Texture>>;
-
 #[repr(C)]
 #[derive(Debug)]
-pub struct SurfaceOutput<T = id::TextureId> {
+pub struct SurfaceOutput<T = Arc<resource::Texture>> {
     pub status: Status,
     pub texture: Option<T>,
 }
 
 impl Surface {
-    pub fn get_current_texture(&self) -> Result<ResolvedSurfaceOutput, SurfaceError> {
+    pub fn get_current_texture(self: &Arc<Self>) -> Result<SurfaceOutput, SurfaceError> {
+        let output = self.get_current_texture_inner();
+        #[cfg(feature = "trace")]
+        if let Some(present) = self.presentation.lock().as_ref() {
+            if let Some(ref mut trace) = *present.device.trace.lock() {
+                if let Some(texture) = present.acquired_texture.as_ref() {
+                    trace.add(Action::GetSurfaceTexture {
+                        id: texture.to_trace(),
+                        parent: self.to_trace(),
+                    });
+                }
+            }
+        }
+        output
+    }
+
+    pub(crate) fn get_current_texture_inner(&self) -> Result<SurfaceOutput, SurfaceError> {
         profiling::scope!("Surface::get_current_texture");
 
         let (device, config) = if let Some(ref present) = *self.presentation.lock() {
@@ -194,6 +207,7 @@ impl Surface {
                     mip_level_count: 1,
                     format: config.format,
                     dimension: wgt::TextureDimension::D2,
+                    texture_binding_view_dimension: None,
                     usage: config.usage,
                     view_formats: config.view_formats,
                 };
@@ -216,6 +230,7 @@ impl Surface {
                     dimension: wgt::TextureViewDimension::D2,
                     usage: wgt::TextureUses::COLOR_TARGET,
                     range: wgt::ImageSubresourceRange::default(),
+                    swizzle: wgt::TextureComponentSwizzle::default(),
                 };
                 let clear_view = unsafe {
                     device
@@ -236,6 +251,7 @@ impl Surface {
                         clear_view: ManuallyDrop::new(clear_view),
                     },
                     true,
+                    None,
                 );
 
                 let texture = Arc::new(texture);
@@ -276,15 +292,57 @@ impl Surface {
             ),
         };
 
-        Ok(ResolvedSurfaceOutput { status, texture })
+        Ok(SurfaceOutput { status, texture })
     }
 
-    pub fn present(&self) -> Result<Status, SurfaceError> {
-        self.present_after(None)
+    pub fn present(self: &Arc<Self>) -> Result<Status, SurfaceError> {
+        self.present_with_damage(&[])
     }
 
+    pub fn present_with_damage(
+        self: &Arc<Self>,
+        damage_rects: &[wgt::Rect<u32>],
+    ) -> Result<Status, SurfaceError> {
+        #[cfg(feature = "trace")]
+        if let Some(present) = self.presentation.lock().as_ref() {
+            if let Some(ref mut trace) = *present.device.trace.lock() {
+                trace.add(Action::Present(self.to_trace()));
+            }
+        }
+        self.present_inner(damage_rects, None)
+    }
+
+    /// ThreeRT patch: as [`Self::present`], after the image now shown has been on screen for at least `min_duration`
+    /// where the surface can time a present ([`Self::supports_timed_present`]).
     pub fn present_after(
+        self: &Arc<Self>,
+        min_duration: Option<core::time::Duration>,
+    ) -> Result<Status, SurfaceError> {
+        #[cfg(feature = "trace")]
+        if let Some(present) = self.presentation.lock().as_ref() {
+            if let Some(ref mut trace) = *present.device.trace.lock() {
+                trace.add(Action::Present(self.to_trace()));
+            }
+        }
+        self.present_inner(&[], min_duration)
+    }
+
+    /// ThreeRT patch: whether the surface, as it is configured, presents at a time the display's compositor keeps.
+    pub fn supports_timed_present(&self) -> bool {
+        let presentation = self.presentation.lock();
+        let Some(present) = presentation.as_ref() else {
+            return false;
+        };
+        if present.device.check_is_valid().is_err() {
+            return false;
+        }
+        self.raw(present.device.backend())
+            .is_some_and(|raw| raw.supports_timed_present())
+    }
+
+    pub(crate) fn present_inner(
         &self,
+        damage_rects: &[wgt::Rect<u32>],
         min_duration: Option<core::time::Duration>,
     ) -> Result<Status, SurfaceError> {
         profiling::scope!("Surface::present");
@@ -302,35 +360,42 @@ impl Surface {
             .ok_or(SurfaceError::Device(DeviceError::Lost))?;
         drop(presentation);
 
-        queue.present_after(self, min_duration)
-    }
-
-    pub fn supports_timed_present(&self) -> bool {
-        let presentation = self.presentation.lock();
-        let Some(present) = presentation.as_ref() else {
-            return false;
-        };
-        if present.device.check_is_valid().is_err() {
-            return false;
-        }
-        self.raw(present.device.backend())
-            .is_some_and(|raw| raw.supports_timed_present())
+        queue.present_timed(self, damage_rects, min_duration)
     }
 }
 
 impl Queue {
     pub fn present(&self, surface: &Surface) -> Result<Status, SurfaceError> {
-        self.present_after(surface, None)
+        self.present_with_damage(surface, &[])
     }
 
+    pub fn present_with_damage(
+        &self,
+        surface: &Surface,
+        damage_rects: &[wgt::Rect<u32>],
+    ) -> Result<Status, SurfaceError> {
+        self.present_timed(surface, damage_rects, None)
+    }
+
+    /// ThreeRT patch: as [`Self::present`], after the image now shown has been on screen for at least `min_duration`
+    /// where the surface can time a present.
     pub fn present_after(
         &self,
         surface: &Surface,
         min_duration: Option<core::time::Duration>,
     ) -> Result<Status, SurfaceError> {
+        self.present_timed(surface, &[], min_duration)
+    }
+
+    fn present_timed(
+        &self,
+        surface: &Surface,
+        damage_rects: &[wgt::Rect<u32>],
+        min_duration: Option<core::time::Duration>,
+    ) -> Result<Status, SurfaceError> {
         profiling::scope!("Queue::present");
 
-        let texture = {
+        let (texture, damage_rects) = {
             let mut presentation = surface.presentation.lock();
             let present = match presentation.as_mut() {
                 Some(present) => present,
@@ -351,10 +416,24 @@ impl Queue {
                 ))));
             }
 
-            present
+            let texture = present
                 .acquired_texture
                 .take()
-                .ok_or(SurfaceError::NothingToPresent)?
+                .ok_or(SurfaceError::NothingToPresent)?;
+
+            // hal requires damage rects to be non-empty and within the surface.
+            let surface_rect = wgt::Rect {
+                x: 0,
+                y: 0,
+                w: present.config.width,
+                h: present.config.height,
+            };
+            let damage_rects = damage_rects
+                .iter()
+                .filter_map(|rect| rect.intersect(&surface_rect))
+                .collect::<Vec<_>>();
+
+            (texture, damage_rects)
         };
 
         // If the texture was never rendered to, clear it and transition to
@@ -366,9 +445,9 @@ impl Queue {
 
         let mut exclusive_snatch_guard = device.snatchable_lock.write();
         let inner = texture
-            .inner
-            .snatch(&mut exclusive_snatch_guard)
-            .maybe_valid();
+            .state()
+            .ok()
+            .and_then(|state| state.inner.snatch(&mut exclusive_snatch_guard));
         drop(exclusive_snatch_guard);
 
         let result = match inner {
@@ -380,7 +459,7 @@ impl Queue {
                 // other present calls. Locking command indices prevents submits which must increment the
                 // submission index, and by `write`ing prevents other present calls.
                 let _command_indices = device.command_indices.write();
-                unsafe { raw_queue.present_after(raw_surface, raw, min_duration) }
+                unsafe { raw_queue.present_after(raw_surface, raw, &damage_rects, min_duration) }
             }
             _ => unreachable!(),
         };
@@ -405,7 +484,17 @@ impl Queue {
 }
 
 impl Surface {
-    pub fn discard(&self) -> Result<(), SurfaceError> {
+    pub fn discard(self: &Arc<Self>) -> Result<(), SurfaceError> {
+        #[cfg(feature = "trace")]
+        if let Some(present) = self.presentation.lock().as_ref() {
+            if let Some(ref mut trace) = *present.device.trace.lock() {
+                trace.add(Action::DiscardSurfaceTexture(self.to_trace()));
+            }
+        }
+        self.discard_inner()
+    }
+
+    pub(crate) fn discard_inner(&self) -> Result<(), SurfaceError> {
         profiling::scope!("Surface::discard");
 
         let mut presentation = self.presentation.lock();
@@ -425,9 +514,9 @@ impl Surface {
 
         let mut exclusive_snatch_guard = device.snatchable_lock.write();
         let inner = texture
-            .inner
-            .snatch(&mut exclusive_snatch_guard)
-            .maybe_valid();
+            .state()
+            .ok()
+            .and_then(|state| state.inner.snatch(&mut exclusive_snatch_guard));
         drop(exclusive_snatch_guard);
 
         match inner {
@@ -442,9 +531,19 @@ impl Surface {
         Ok(())
     }
 
+    pub fn release(self: &Arc<Self>) -> Result<(), SurfaceError> {
+        #[cfg(feature = "trace")]
+        if let Some(present) = self.presentation.lock().as_ref() {
+            if let Some(ref mut trace) = *present.device.trace.lock() {
+                trace.add(Action::ReleaseSurfaceTexture(self.to_trace()));
+            }
+        }
+        self.release_inner()
+    }
+
     /// Like `discard`, drops the inner texture reference, but skips the
     /// HAL `discard_texture` call. Safe to call during unwinding
-    pub fn release(&self) -> Result<(), SurfaceError> {
+    pub(crate) fn release_inner(&self) -> Result<(), SurfaceError> {
         profiling::scope!("Surface::release");
 
         let mut presentation = self.presentation.lock();
@@ -462,90 +561,5 @@ impl Surface {
             .ok_or(SurfaceError::NothingToPresent)?;
 
         Ok(())
-    }
-}
-
-impl Global {
-    pub fn surface_get_current_texture(
-        &self,
-        surface_id: id::SurfaceId,
-        texture_id_in: Option<id::TextureId>,
-    ) -> Result<SurfaceOutput, SurfaceError> {
-        let surface = self.surfaces.get(surface_id);
-
-        let fid = self.hub.textures.prepare(texture_id_in);
-
-        let output = surface.get_current_texture()?;
-
-        #[cfg(feature = "trace")]
-        if let Some(present) = surface.presentation.lock().as_ref() {
-            if let Some(ref mut trace) = *present.device.trace.lock() {
-                if let Some(texture) = present.acquired_texture.as_ref() {
-                    trace.add(Action::GetSurfaceTexture {
-                        id: texture.to_trace(),
-                        parent: surface.to_trace(),
-                    });
-                }
-            }
-        }
-
-        let status = output.status;
-        let texture_id = output.texture.map(|texture| fid.assign(texture));
-
-        Ok(SurfaceOutput {
-            status,
-            texture: texture_id,
-        })
-    }
-
-    pub fn surface_present(&self, surface_id: id::SurfaceId) -> Result<Status, SurfaceError> {
-        self.surface_present_after(surface_id, None)
-    }
-
-    pub fn surface_present_after(
-        &self,
-        surface_id: id::SurfaceId,
-        min_duration: Option<core::time::Duration>,
-    ) -> Result<Status, SurfaceError> {
-        let surface = self.surfaces.get(surface_id);
-
-        #[cfg(feature = "trace")]
-        if let Some(present) = surface.presentation.lock().as_ref() {
-            if let Some(ref mut trace) = *present.device.trace.lock() {
-                trace.add(Action::Present(surface.to_trace()));
-            }
-        }
-
-        surface.present_after(min_duration)
-    }
-
-    pub fn surface_supports_timed_present(&self, surface_id: id::SurfaceId) -> bool {
-        self.surfaces.get(surface_id).supports_timed_present()
-    }
-
-    pub fn surface_texture_discard(&self, surface_id: id::SurfaceId) -> Result<(), SurfaceError> {
-        let surface = self.surfaces.get(surface_id);
-
-        #[cfg(feature = "trace")]
-        if let Some(present) = surface.presentation.lock().as_ref() {
-            if let Some(ref mut trace) = *present.device.trace.lock() {
-                trace.add(Action::DiscardSurfaceTexture(surface.to_trace()));
-            }
-        }
-
-        surface.discard()
-    }
-
-    pub fn surface_texture_release(&self, surface_id: id::SurfaceId) -> Result<(), SurfaceError> {
-        let surface = self.surfaces.get(surface_id);
-
-        #[cfg(feature = "trace")]
-        if let Some(present) = surface.presentation.lock().as_ref() {
-            if let Some(ref mut trace) = *present.device.trace.lock() {
-                trace.add(Action::ReleaseSurfaceTexture(surface.to_trace()));
-            }
-        }
-
-        surface.release()
     }
 }
