@@ -121,10 +121,10 @@ jobs:
   # queries: the path a ray-tracing GPU runs (.github/actions/lavapipe says which Mesa, and why not the runner's own).
   # `lavapipe` builds the device or finds it built, `gpu-build` builds the renderer and `gpu-build-tests` its unit
   # tests, once, and the test jobs take them. The render tests are an hour of one such machine and the unit tests two,
-  # nearly all of the two the edits in place: so the render tests are dealt to twenty machines and the unit tests to
-  # three, and a PR waits for the slowest share; the edits in place run where a PR has landed (`gpu-inplace`). (The
-  # runners' machines differ: one without AVX-512 takes three times as long over the same share as one with it, and a
-  # job gets either. The shares are sized for the slow one.)
+  # nearly all of the two the edits in place: so the render tests are dealt to 32 machines and the unit tests to
+  # four, and a PR waits for the slowest share; the edits in place run where a PR has landed (`gpu-inplace`). (The
+  # runners' machines differ: one without AVX-512 takes four to five times as long over the same share as one with
+  # it, and a job gets either. The shares are sized for the slow one: about ten minutes of it.)
   lavapipe:
     name: "gpu: the software Vulkan device"
     needs: changes
@@ -187,7 +187,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/lavapipe
@@ -207,7 +207,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/gpu/threert-render"
           "$RUNNER_TEMP/gpu/threert-render" info | tee /dev/stderr | jq -e '.hwrt' > /dev/null
       # (Into the checkout: a test finds `presets/` beside an ancestor of its binary.)
-      - run: cd renderer && cargo-nextest nextest run --archive-file "$RUNNER_TEMP/gpu/unit-tests.tar.zst" --extract-to "$PWD" --extract-overwrite --profile gpu -E 'not test(/^live::inplace_tests::/)' --partition count:${{ matrix.shard }}/3
+      - run: cd renderer && cargo-nextest nextest run --archive-file "$RUNNER_TEMP/gpu/unit-tests.tar.zst" --extract-to "$PWD" --extract-overwrite --profile gpu -E 'not test(/^live::inplace_tests::/)' --partition count:${{ matrix.shard }}/${{ strategy.job-total }}
 
   # The edits in place against a build (renderer/src/live/inplace_tests): two hours of one machine, up to five of a
   # slow one, so not a PR's to wait for. A push to main and a manual run run them, on eight machines.
@@ -239,7 +239,7 @@ jobs:
           grep -m1 'model name' /proc/cpuinfo
           chmod +x "$RUNNER_TEMP/gpu/threert-render"
           "$RUNNER_TEMP/gpu/threert-render" info | tee /dev/stderr | jq -e '.hwrt' > /dev/null
-      - run: cd renderer && cargo-nextest nextest run --archive-file "$RUNNER_TEMP/gpu/unit-tests.tar.zst" --extract-to "$PWD" --extract-overwrite --profile gpu -E 'test(/^live::inplace_tests::/)' --partition count:${{ matrix.shard }}/8
+      - run: cd renderer && cargo-nextest nextest run --archive-file "$RUNNER_TEMP/gpu/unit-tests.tar.zst" --extract-to "$PWD" --extract-overwrite --profile gpu -E 'test(/^live::inplace_tests::/)' --partition count:${{ matrix.shard }}/${{ strategy.job-total }}
 
   # The render tests (tests/render: a feature each, against a known answer), on the hardware path. The tests the device
   # is known to fail are named, each with why, in tests/render/known/lavapipe.txt: one of those that passes fails the
@@ -252,7 +252,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -273,7 +273,7 @@ jobs:
           "$RUNNER_TEMP/gpu/threert-render" info | tee /dev/stderr | jq -e '.hwrt' > /dev/null
       - env:
           THREERT_BIN: ${{ runner.temp }}/gpu/threert-render
-        run: node tools/test-render.ts --shard ${{ matrix.shard }}/20 --known tests/render/known/lavapipe.txt
+        run: node tools/test-render.ts --shard ${{ matrix.shard }}/${{ strategy.job-total }} --known tests/render/known/lavapipe.txt
       - if: failure()
         uses: actions/upload-artifact@v7
         with:

@@ -163,7 +163,7 @@ main. Branches are kept.
   tests that open a device skip themselves);
 - `gpu-unit`, `gpu-render`: the renderer's tests on a GPU, which on a hosted runner is Mesa's software Vulkan device
   (lavapipe, at the release `.github/actions/lavapipe` pins: it has ray queries, so this is hardware traversal). The
-  unit tests that open a device, a test a process (cargo-nextest), on three machines, and `test:render` on twenty. What
+  unit tests that open a device, a test a process (cargo-nextest), on four machines, and `test:render` on 32. What
   the device is known to fail is named, each with why, in `tests/render/known/lavapipe.txt`: a test there that passes
   fails the job, as any other that fails does. `lavapipe`, `gpu-build` and `gpu-build-tests` make the device and the
   builds the two run on;
