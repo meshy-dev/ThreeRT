@@ -1,0 +1,13 @@
+# cargo-nextest's settings. `cargo test` runs the unit tests on a developer's machine; CI runs them with nextest
+# where they run on a GPU (.github/workflows/ci.yml, `gpu-unit` and `gpu-inplace`): a test a process, the tests of
+# one build on several machines.
+
+[profile.gpu]
+# One test at a time: the software device a hosted runner has renders on all of the machine's cores.
+test-threads = 1
+# A failure does not end the run: the others are run and said too.
+fail-fast = false
+failure-output = "immediate-final"
+# A test that has run half an hour is ended, as a failure (the slowest takes eleven minutes on the slowest of the
+# hosted runners' machines, four on the others).
+slow-timeout = { period = "300s", terminate-after = 6 }

@@ -1,0 +1,29 @@
+# The GPU of the renderer's tests on a hosted runner (which has none): Mesa's software Vulkan device, lavapipe, at a
+# pinned release. It has ray queries, so the tests run the path a ray-tracing GPU runs. The release is pinned, and
+# built here from Mesa's release archive, because the tests' results depend on it: the runner image's own package
+# (26.2.4) loses the instances after one of mask 0 in a top-level structure (drawn wrong, or a crash), which Mesa
+# fixed in 26.2.8. Built once and kept with GitHub's cache action; a job that finds it built takes seconds.
+name: lavapipe
+description: Mesa's software Vulkan device at a pinned release, as the job's Vulkan driver.
+runs:
+  using: composite
+  steps:
+    - id: k
+      shell: bash
+      run: echo "image=${ImageOS:-$(uname -s)}" >> "$GITHUB_OUTPUT"
+    - id: cache
+      uses: actions/cache@v6
+      with:
+        path: ~/.lavapipe
+        key: lavapipe-${{ steps.k.outputs.image }}-${{ runner.arch }}-${{ hashFiles('.github/actions/lavapipe/**') }}
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        "$GITHUB_ACTION_PATH/build.sh" "$HOME/.lavapipe"
+    # The loader finds this driver and no other.
+    - shell: bash
+      run: |
+        dpkg -s libvulkan1 > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libvulkan1; }
+        icd=$(ls "$HOME"/.lavapipe/share/vulkan/icd.d/lvp_icd.*.json)
+        echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
+        cat "$HOME/.lavapipe/VERSION"

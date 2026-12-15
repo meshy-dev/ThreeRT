@@ -1,0 +1,36 @@
+# The render tests that fail on Mesa's software Vulkan device (lavapipe, hardware traversal: the device of the
+# `gpu-render` job, .github/workflows/ci.yml), each with why. `tools/test-render.ts --known` reads it: a test named
+# here that fails does not fail the run, one named here that passes does (take it off), and so does any other test
+# that fails; `either` after a name: it fails on some of the job's machines and passes on others, and neither fails
+# the run. A reason is what was found, or says that nothing was: it is not a licence for the next test to join.
+
+# These fail on every device, a Mac's GPU among them: not this device's.
+compose/lamps-still-live
+light/many-shadowed-live
+
+# The frame script's budget (50 ms) is of the wall clock, and this device takes longer than that over the script's host
+# calls on the slower of the job's machines: the script is ended ("interrupted"). It passes on a GPU.
+geometry/grow-live either
+
+# Procedural boxes on Vulkan. Where a ray meets several boxes of one object and the first one it is offered is not the
+# nearest, it gets the first: naga 30's SPIR-V checks a later, nearer `rayQueryGenerateIntersection` against the
+# candidate's distance, which a box has none of, and drops it (fixed in naga 31); and the kernel's loop reads the
+# committed intersection while the query runs, which naga answers with none before the query ends on Vulkan (Metal
+# answers). Any Vulkan device, not this one alone. One box an object is right (voxel/granularity-object's left half).
+voxel/cube-mesh
+voxel/granularity-object
+voxel/granularity-region
+
+# A wall's windows take their rooms from the wall's identity, which is the floor of its plane's distance from the
+# origin in steps of 1 / 1.7 m: this wall's plane goes through the origin, and the rounding of each hit point puts it
+# on either side. Devices differ in it, and so do one device's two traversal paths (a Mac's GPU: 0.4241 by hardware
+# traversal, the expected value; 0.3943 by software traversal).
+surface/windows
+surface/windows-mirror
+
+# Not explained. The device's pictures are further from a Mac GPU's than rounding makes them (the one-ray pictures an
+# rms of 3.5 to 11 % of the mean apart, ripples and wet ground; other windows lit, the facade), and the one-ray error
+# is over its bound by a tenth where the Mac's is under it.
+footprint/facade
+footprint/ripples
+footprint/wet-ground

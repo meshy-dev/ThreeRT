@@ -30,6 +30,7 @@ jobs:
       wasm: ${{ steps.paths.outputs.wasm }}
       web: ${{ steps.paths.outputs.web }}
       webgpu: ${{ steps.paths.outputs.webgpu }}
+      gpu: ${{ steps.paths.outputs.gpu }}
     steps:
       # Each job's inputs, as patterns on the paths a PR changes (the old and the new path of a rename). A change to the
       # workflows, a PR of 3,000 files or more (the most the API lists) and any event other than a PR run every job.
@@ -71,6 +72,9 @@ jobs:
           job web '^(renderer/|presets/|games/|packages/|tools/(web-engine\.ts|bundle-game\.ts|lib/)|package(-lock)?\.json$|rust-toolchain\.toml$)'
           # The native WebGPU renderer (webgpu/), shared runtime (runtime/), build CLI, and size/isolation gate.
           job webgpu '^(runtime/|webgpu/|tools/(build\.ts|check-webgpu-gate\.ts)|package(-lock)?\.json$|rust-toolchain\.toml$)'
+          # The renderer's tests on a GPU: the renderer's inputs, the render tests, and what they make their scenes
+          # with (packages/, the bundler, the npm manifests).
+          job gpu '^(renderer/|presets/|packages/|tests/render/|tools/(test-render\.ts|bundle-game\.ts|lib/)|package(-lock)?\.json$|rust-toolchain\.toml$)' '^renderer/web/'
 
   ts:
     name: "ts: typecheck, tests"
@@ -112,6 +116,138 @@ jobs:
       # the job (the example's watchdog), it is not waited for.
       - run: cd renderer && THREERT_PHYSICS_THREADS=2 cargo run --release --locked --example physics_fuzz -- --bits --runs 0 --stress 0
       - run: cd renderer && THREERT_PHYSICS_THREADS=4 cargo run --release --locked --example physics_fuzz -- --bits --runs 10 --stress 1000000
+
+  # The renderer's tests on a GPU. A hosted runner has none, so they run on Mesa's software Vulkan device, which has ray
+  # queries: the path a ray-tracing GPU runs (.github/actions/lavapipe says which Mesa, and why not the runner's own).
+  # `lavapipe` builds the device or finds it built, `gpu-build` builds the renderer and its unit tests once, and the
+  # test jobs take both. The render tests are an hour of one such machine and the unit tests two, nearly all of the
+  # two the edits in place: the render tests are dealt to twelve machines and a PR waits for the slowest share; the
+  # edits in place run where a PR has landed (`gpu-inplace`). (The runners' machines differ: one without AVX-512 takes
+  # three times as long over the same share as one with it, and a job gets either.)
+  lavapipe:
+    name: "gpu: the software Vulkan device"
+    needs: changes
+    if: needs.changes.outputs.gpu == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/lavapipe
+
+  gpu-build:
+    name: "gpu: the renderer and its unit tests, built"
+    needs: changes
+    if: needs.changes.outputs.gpu == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      # (This builds what the `renderer` job builds: it starts from that job's cache.)
+      - uses: ./.github/actions/cargo-cache
+        with:
+          workspaces: renderer
+          of: renderer
+      - uses: ./.github/actions/nextest
+      - run: cd renderer && cargo build --release --locked
+      # The unit tests' binaries, as one file the test jobs run them from (.github/actions/nextest).
+      - run: |
+          mkdir -p "$RUNNER_TEMP/gpu"
+          cd renderer && cargo nextest archive --release --locked --archive-file "$RUNNER_TEMP/gpu/unit-tests.tar.zst"
+          cp target/release/threert-render "$RUNNER_TEMP/gpu/"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gpu-build
+          path: ${{ runner.temp }}/gpu
+          retention-days: 1
+
+  # The unit tests with a device: the tests that open one render (without one they say "skipped", as in `renderer`).
+  # A test a process, one at a time (renderer/.config/nextest.toml). All but the edits in place, which are
+  # `gpu-inplace`'s.
+  gpu-unit:
+    name: "gpu: unit tests"
+    needs: [gpu-build, lavapipe]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/lavapipe
+      - uses: ./.github/actions/nextest
+      - uses: actions/download-artifact@v8
+        with:
+          name: gpu-build
+          path: ${{ runner.temp }}/gpu
+      # (Without a device the tests that need one say "skipped" and pass: the job is of a device with ray queries.)
+      - run: |
+          chmod +x "$RUNNER_TEMP/gpu/threert-render"
+          "$RUNNER_TEMP/gpu/threert-render" info | tee /dev/stderr | jq -e '.hwrt' > /dev/null
+      # (Into the checkout: a test finds `presets/` beside an ancestor of its binary.)
+      - run: cd renderer && cargo-nextest nextest run --archive-file "$RUNNER_TEMP/gpu/unit-tests.tar.zst" --extract-to "$PWD" --extract-overwrite --profile gpu -E 'not test(/^live::inplace_tests::/)'
+
+  # The edits in place against a build (renderer/src/live/inplace_tests): two hours of one machine, up to five of a
+  # slow one, so not a PR's to wait for. A push to main and a manual run run them, on eight machines.
+  gpu-inplace:
+    name: "gpu: unit tests, the edits in place"
+    needs: [gpu-build, lavapipe]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/lavapipe
+      - uses: ./.github/actions/nextest
+      - uses: actions/download-artifact@v8
+        with:
+          name: gpu-build
+          path: ${{ runner.temp }}/gpu
+      # (Without a device the tests that need one say "skipped" and pass: the job is of a device with ray queries.)
+      - run: |
+          chmod +x "$RUNNER_TEMP/gpu/threert-render"
+          "$RUNNER_TEMP/gpu/threert-render" info | tee /dev/stderr | jq -e '.hwrt' > /dev/null
+      - run: cd renderer && cargo-nextest nextest run --archive-file "$RUNNER_TEMP/gpu/unit-tests.tar.zst" --extract-to "$PWD" --extract-overwrite --profile gpu -E 'test(/^live::inplace_tests::/)' --partition count:${{ matrix.shard }}/8
+
+  # The render tests (tests/render: a feature each, against a known answer), on the hardware path. The tests the device
+  # is known to fail are named, each with why, in tests/render/known/lavapipe.txt: one of those that passes fails the
+  # job, as does any other that fails. A failed job keeps its pictures.
+  gpu-render:
+    name: "gpu: render tests"
+    needs: [gpu-build, lavapipe]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - uses: ./.github/actions/lavapipe
+      - uses: actions/download-artifact@v8
+        with:
+          name: gpu-build
+          path: ${{ runner.temp }}/gpu
+      # (Without a device the tests that need one say "skipped" and pass: the job is of a device with ray queries.)
+      - run: |
+          chmod +x "$RUNNER_TEMP/gpu/threert-render"
+          "$RUNNER_TEMP/gpu/threert-render" info | tee /dev/stderr | jq -e '.hwrt' > /dev/null
+      - env:
+          THREERT_BIN: ${{ runner.temp }}/gpu/threert-render
+        run: node tools/test-render.ts --shard ${{ matrix.shard }}/12 --known tests/render/known/lavapipe.txt
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gpu-render-${{ matrix.shard }}
+          path: |
+            out/tests/render/*.png
+            out/tests/render/results.json
+          retention-days: 7
 
   voxel:
     name: "voxel: wasm32, tests, determinism"
@@ -269,7 +405,7 @@ jobs:
 
   # The check to read before merging (`gh pr checks <n>`: `threert`).
   threert:
-    needs: [changes, ts, renderer, voxel, physics, wasm, web, webgpu, webgpu-linux]
+    needs: [changes, ts, renderer, lavapipe, gpu-build, gpu-unit, gpu-inplace, gpu-render, voxel, physics, wasm, web, webgpu, webgpu-linux]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5

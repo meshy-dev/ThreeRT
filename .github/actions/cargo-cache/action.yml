@@ -14,6 +14,11 @@ inputs:
   key:
     description: More for the key (a hash of sources the cached build depends on).
     default: ""
+  of:
+    description: >-
+      Another job whose cache to read in place of this job's own: a job that builds what that one builds starts from
+      its cache and keeps none of its own.
+    default: ""
 runs:
   using: composite
   steps:
@@ -31,9 +36,17 @@ runs:
         { echo 'paths<<END_OF_PATHS'; echo "$paths"; echo END_OF_PATHS; } >> "$GITHUB_OUTPUT"
         echo "rustc=$(rustc -vV | sed -n 's/^commit-hash: //p' | cut -c1-12)" >> "$GITHUB_OUTPUT"
         echo "locks=$(cat "${locks[@]}" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
-    - uses: actions/cache@v6
+    - if: inputs.of == ''
+      uses: actions/cache@v6
       with:
         path: ${{ steps.k.outputs.paths }}
         key: cargo-${{ runner.os }}-${{ steps.k.outputs.rustc }}-${{ github.job }}-${{ inputs.key }}-${{ steps.k.outputs.locks }}
         restore-keys: |
           cargo-${{ runner.os }}-${{ steps.k.outputs.rustc }}-${{ github.job }}-${{ inputs.key }}-
+    - if: inputs.of != ''
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ steps.k.outputs.paths }}
+        key: cargo-${{ runner.os }}-${{ steps.k.outputs.rustc }}-${{ inputs.of }}-${{ inputs.key }}-${{ steps.k.outputs.locks }}
+        restore-keys: |
+          cargo-${{ runner.os }}-${{ steps.k.outputs.rustc }}-${{ inputs.of }}-${{ inputs.key }}-

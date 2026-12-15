@@ -1,0 +1,21 @@
+# cargo-nextest at a pinned version: the runner of the renderer's unit tests where they run on a GPU. Each test in a
+# process of its own (one that takes its process down is one failure, and the rest run), and the tests of one build
+# dealt to several machines (`cargo nextest archive`, then `run --archive-file --partition`). Built from crates.io
+# with its own lock file (`cargo install --locked`) the first time a version is asked for, and the binary kept for
+# the runs after.
+name: nextest
+description: cargo-nextest (a pinned version) in Cargo's bin directory.
+runs:
+  using: composite
+  steps:
+    - id: cache
+      uses: actions/cache@v6
+      with:
+        path: ~/.cargo/bin/cargo-nextest
+        key: cargo-nextest-${{ runner.os }}-${{ runner.arch }}-0.9.152
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: cargo install cargo-nextest --version 0.9.152 --locked
+    # (Its own binary, not through `cargo`: a job that runs an archive's tests needs no toolchain.)
+    - shell: bash
+      run: cargo-nextest nextest --version

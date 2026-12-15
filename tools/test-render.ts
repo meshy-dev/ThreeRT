@@ -2,7 +2,14 @@
 // against a known answer (physics, a converged render or UE) and passes, fails or is unsupported. One warm renderer
 // process runs them all; each is sized to ~300 ms; the layer stays under a minute.
 //
-//   node tools/test-render.ts [filter] [--assets DIR] [--json out.json] [--out DIR (default out/tests/render)]
+//   node tools/test-render.ts [filter] [--shard i/n] [--known FILE] [--assets DIR] [--json out.json] [--out DIR (default out/tests/render)]
+//
+// --shard i/n runs every n-th test from the i-th, in file order: the n runs together are the suite, and each has a
+// share of every group of tests (CI runs them on n machines).
+// --known FILE names the tests known to fail on the device the run is on (tests/render/known/: a test id a line, `#`
+// starts a comment). One of them that fails is said so and does not fail the run; one that passes does fail it, so
+// that the list is what the device does. `either` after an id: the test fails on some of the device's machines and
+// passes on others (a bound on time), and neither fails the run.
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -21,27 +28,66 @@ mkdirSync(out, { recursive: true });
 // Its renders would skew another run's timings: wait for the GPU lock (tools/lib/bench.ts) and hold it.
 await waitGpuLock("test-render");
 
-type Result = { id: string; features: string[]; status: "pass" | "fail" | "unsupported"; measured?: number | number[]; expected?: unknown; ms: number; detail?: string };
+/** (`known`: a failure the device's list names, or a pass it did not expect; `either`: a result the list takes both ways.) */
+type Result = { id: string; features: string[]; status: "pass" | "fail" | "unsupported"; known?: boolean; either?: boolean; measured?: number | number[]; expected?: unknown; ms: number; detail?: string };
 
+const shard = /^(\d+)\/(\d+)$/.exec(flag("--shard", "1/1"))?.slice(1).map(Number);
+if (!shard || shard[0] < 1 || shard[0] > shard[1]) throw new Error(`--shard i/n with 1 <= i <= n, not ${flag("--shard", "")}`);
 const files = readdirSync(dir).filter((f) => f.endsWith(".ts") && f !== "lib.ts").sort();
 const tests: { file: string; meta: TestMeta }[] = [];
 for (const f of files) {
   const meta = ((await import(join(dir, f))) as { test: TestMeta }).test;
   if (!filter || meta.id.includes(filter) || f.includes(filter)) tests.push({ file: f, meta });
 }
+const mine = tests.filter((_, k) => k % shard[1] === shard[0] - 1);
+const knownFile = flag("--known", "");
+/** The list's tests; true: `either`. */
+const known = new Map<string, boolean>();
+for (const line of knownFile ? readFileSync(knownFile, "utf8").split("\n") : []) {
+  const [id, word, ...more] = line.replace(/#.*/, "").trim().split(/\s+/);
+  if (!id) continue;
+  if ((word && word !== "either") || more.length) throw new Error(`${knownFile}: a test id, or a test id and \`either\`, not "${line.trim()}"`);
+  known.set(id, word === "either");
+}
+const strangers = [...known.keys()].filter((k) => !tests.some((t) => t.meta.id === k));
+if (strangers.length && !filter) throw new Error(`${knownFile} names no test of the suite: ${strangers.join(", ")}`);
 
 const t0 = performance.now();
-const proc = spawn(rendererBin, ["serve"], { stdio: ["pipe", "pipe", "pipe"] });
-const lines = createInterface({ input: proc.stdout! })[Symbol.asyncIterator]();
-await lines.next(); // ready
 let stderr = "";
 // (The loop guard, THREERT_LOOP_GUARD: an offline render it stopped is an error; a live test's frames it stopped are
 // only said here. Wrong pixels either way: the run fails.)
 let guardStops = "";
-proc.stderr!.on("data", (d) => {
-  stderr = (stderr + d).slice(-4000);
-  guardStops = /live: the loop guard has stopped[^\n]*/.exec(String(d))?.[0] ?? guardStops;
-});
+/** A warm renderer process, ready for jobs; `ended` says how it went once it has. */
+async function serve() {
+  const proc = spawn(rendererBin, ["serve"], { stdio: ["pipe", "pipe", "pipe"] });
+  const ended = new Promise<string>((done) => {
+    proc.on("error", (e) => done(e.message));
+    proc.on("exit", (code, signal) => done(signal ?? `exit code ${code}`));
+  });
+  // (A job written to a process that has gone: its reply never comes, which is what says so.)
+  proc.stdin!.on("error", () => {});
+  proc.stderr!.on("data", (d) => {
+    stderr = (stderr + d).slice(-4000);
+    guardStops = /live: the loop guard has stopped[^\n]*/.exec(String(d))?.[0] ?? guardStops;
+  });
+  const lines = createInterface({ input: proc.stdout! })[Symbol.asyncIterator]();
+  if ((await lines.next()).done) throw new Error(`${rendererBin} serve did not start: ${await ended}`);
+  return { proc, lines, ended };
+}
+let renderer = await serve();
+let id = 0;
+/**
+ * A job of the renderer's: its reply. A job that takes the process down is answered `ok: false` with how the process
+ * ended, and the jobs after it go to a new process: one test's crash is that test's failure.
+ */
+async function ask(job: object): Promise<{ ok: boolean; error?: string; stats?: any }> {
+  renderer.proc.stdin!.write(JSON.stringify({ id: ++id, ...job }) + "\n");
+  const line = await renderer.lines.next();
+  if (!line.done) return JSON.parse(line.value as string);
+  const how = await renderer.ended;
+  renderer = await serve();
+  return { ok: false, error: `the renderer went down (${how})` };
+}
 
 /** Mean radiance (RGB) of a region of a raw f32 RGB image. */
 function region(px: Float32Array, w: number, h: number, [u0, v0, u1, v1]: Region): [number, number, number] {
@@ -54,23 +100,33 @@ function region(px: Float32Array, w: number, h: number, [u0, v0, u1, v1]: Region
 const lum = (c: number[]) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
 
 const results: Result[] = [];
-let id = 0;
-for (const { file, meta } of tests) {
+const pad = (s: string, n: number) => s.padEnd(n);
+/** A test's result: kept, and said now (a run that is stopped has said what it had done). */
+function done(r: Result) {
+  if (known.get(r.id) && r.status !== "unsupported") r.either = true;
+  else if (known.has(r.id) && r.status !== "unsupported") {
+    r.known = true;
+    if (r.status === "pass") r.detail = [r.detail, `passes, and ${knownFile} says it fails here: take it off the list`].filter(Boolean).join("; ");
+  }
+  results.push(r);
+  const mark = r.status === "pass" ? (r.known ? "FAIL" : "PASS") : r.status === "fail" ? (r.known || r.either ? "KNOWN" : "FAIL") : "----";
+  console.log(`${mark} ${pad(r.id, 34)} ${pad(JSON.stringify(r.measured ?? ""), 24)} expected ${pad(JSON.stringify(r.expected ?? ""), 22)} ${r.ms.toFixed(0).padStart(5)} ms${r.detail ? `  ${r.detail}` : ""}`);
+}
+for (const { file, meta } of mine) {
   const t = performance.now();
   const missing = (meta.requires ?? []).filter((r) => !existsSync(join(assets, r)));
   if (missing.length) {
-    results.push({ id: meta.id, features: meta.features, status: "unsupported", ms: 0, detail: `missing ${missing.join(", ")}` });
+    done({ id: meta.id, features: meta.features, status: "unsupported", ms: 0, detail: `missing ${missing.join(", ")}` });
     continue;
   }
   const name = file.replace(/\.ts$/, "");
   const bundle = (await bundleGame(join(dir, file), join(out, `${name}.js`))).out;
   const hdr = join(out, `${name}.raw`);
-  proc.stdin!.write(JSON.stringify({ id: ++id, game: bundle, assets, out: join(out, `${name}.png`), hdr, spp: meta.spp ?? 64, denoise: false, live: meta.live, scale: meta.scale, reconstruction: meta.reconstruction, approx: meta.approx, time: meta.time }) + "\n");
-  const reply = JSON.parse((await lines.next()).value as string);
+  const reply = await ask({ game: bundle, assets, out: join(out, `${name}.png`), hdr, spp: meta.spp ?? 64, denoise: false, live: meta.live, scale: meta.scale, reconstruction: meta.reconstruction, approx: meta.approx, time: meta.time });
   const ms = performance.now() - t;
   if (!reply.ok) {
-    const unsupported = /unsupported|not supported/i.test(reply.error);
-    results.push({ id: meta.id, features: meta.features, status: unsupported ? "unsupported" : "fail", ms, detail: String(reply.error).split("\n")[0] });
+    const unsupported = /unsupported|not supported/i.test(String(reply.error));
+    done({ id: meta.id, features: meta.features, status: unsupported ? "unsupported" : "fail", ms, detail: String(reply.error).split("\n")[0] });
     continue;
   }
   const { width: w, height: h } = reply.stats;
@@ -99,7 +155,7 @@ for (const { file, meta } of tests) {
     ok = b > 1e-6 && Math.abs(measured - m.expected) <= m.tolerance;
     expected = m.expected;
     if (b <= 1e-6) {
-      results.push({ id: meta.id, features: meta.features, status: "fail", measured, expected, ms, detail: "reference region b is black" });
+      done({ id: meta.id, features: meta.features, status: "fail", measured, expected, ms, detail: "reference region b is black" });
       continue;
     }
   }
@@ -111,8 +167,7 @@ for (const { file, meta } of tests) {
     const k = pf.supersample ?? 8;
     const again = async (tag: string, spp: number, scale: number): Promise<Float32Array> => {
       const raw = join(out, `${name}.${tag}.raw`);
-      proc.stdin!.write(JSON.stringify({ id: ++id, game: bundle, assets, out: join(out, `${name}.${tag}.png`), hdr: raw, spp, denoise: false, approx: meta.approx, time: meta.time, width: w * scale, height: h * scale }) + "\n");
-      const r = JSON.parse((await lines.next()).value as string);
+      const r = await ask({ game: bundle, assets, out: join(out, `${name}.${tag}.png`), hdr: raw, spp, denoise: false, approx: meta.approx, time: meta.time, width: w * scale, height: h * scale });
       if (!r.ok) throw new Error(String(r.error).split("\n")[0]);
       const b = readFileSync(raw);
       const big = new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4);
@@ -142,16 +197,11 @@ for (const { file, meta } of tests) {
       detail = String((e as Error).message);
     }
   }
-  results.push({ id: meta.id, features: meta.features, status: ok ? "pass" : "fail", measured, expected, ms: performance.now() - t, detail });
+  done({ id: meta.id, features: meta.features, status: ok ? "pass" : "fail", measured, expected, ms: performance.now() - t, detail });
 }
-proc.stdin!.end();
+renderer.proc.stdin!.end();
 const total = performance.now() - t0;
 
-const pad = (s: string, n: number) => s.padEnd(n);
-for (const r of results) {
-  const mark = r.status === "pass" ? "PASS" : r.status === "fail" ? "FAIL" : "----";
-  console.log(`${mark} ${pad(r.id, 34)} ${pad(JSON.stringify(r.measured ?? ""), 24)} expected ${pad(JSON.stringify(r.expected ?? ""), 22)} ${r.ms.toFixed(0).padStart(5)} ms${r.detail ? `  ${r.detail}` : ""}`);
-}
 // Feature x pass rate.
 const features = new Map<string, { pass: number; total: number; unsupported: number }>();
 for (const r of results) {
@@ -165,10 +215,13 @@ for (const r of results) {
 }
 console.log("\nfeature                 pass / tests (unsupported)");
 for (const [f, e] of [...features].sort()) console.log(`${pad(f, 23)} ${e.pass} / ${e.total}${e.unsupported ? ` (${e.unsupported})` : ""}`);
-const passed = results.filter((r) => r.status === "pass").length;
-const failed = results.filter((r) => r.status === "fail").length;
+// (A failure the device's list names is not one of the run's; a pass the list did not expect is.)
+const unsupported = results.filter((r) => r.status === "unsupported").length;
+const knownFails = results.filter((r) => r.status === "fail" && (r.known || r.either)).length;
+const failed = results.filter((r) => (r.status === "fail" && !r.known && !r.either) || (r.status === "pass" && r.known)).length;
+const passed = results.length - unsupported - knownFails - failed;
 writeFileSync(flag("--json", join(out, "results.json")), JSON.stringify({ at: new Date().toISOString(), total_ms: total, results }, null, 1));
-console.log(`\n${passed} pass, ${failed} fail, ${results.length - passed - failed} unsupported of ${results.length} in ${(total / 1000).toFixed(1)} s`);
+console.log(`\n${passed} pass, ${failed} fail, ${unsupported} unsupported${knownFails ? `, ${knownFails} known to fail` : ""} of ${results.length} in ${(total / 1000).toFixed(1)} s`);
 summary("test-render A: pass rate", passed / Math.max(results.length, 1), { lowerIsBetter: false, digits: 3 });
 summary("test-render A: wall time", total / 1000, { unit: " s", digits: 1 });
 if (stderr && failed) console.error(stderr.split("\n").filter((l) => /error|panic/i.test(l)).slice(-5).join("\n"));

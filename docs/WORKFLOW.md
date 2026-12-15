@@ -161,6 +161,14 @@ main. Branches are kept.
 - `ts`: `npm run typecheck`, `npm test`;
 - `renderer`: the renderer's release build and its unit tests (`cargo test --release`; the runner has no GPU, so the
   tests that open a device skip themselves);
+- `gpu-unit`, `gpu-render`: the renderer's tests on a GPU, which on a hosted runner is Mesa's software Vulkan device
+  (lavapipe, at the release `.github/actions/lavapipe` pins: it has ray queries, so this is hardware traversal). The
+  unit tests that open a device, a test a process (cargo-nextest), and `test:render` on twelve machines. What the device
+  is known to fail is named, each with why, in `tests/render/known/lavapipe.txt`: a test there that passes fails the
+  job, as any other that fails does. `lavapipe` and `gpu-build` make the device and the build the two run on;
+- `gpu-inplace`: the edits in place against a build (`renderer/src/live/inplace_tests`), on that device. Two hours of
+  one machine, so on a push to main and a manual run, on eight machines, and not on a PR: a PR that changes what an
+  edit in place does runs them on a Mac before it merges (the gate above), and main's run says so if one was missed;
 - `voxel`: the voxel core's wasm32 build and tests, and native / wasm32 edit determinism;
 - `physics`: the physics core's wasm32 build and tests, and native / wasm32 determinism (a script and 1,200 random worlds);
 - `wasm`: the engine library's wasm32 build;
@@ -169,7 +177,7 @@ main. Branches are kept.
 A PR runs a job only when it changes that job's inputs (the paths in the workflow's `changes` job; a change to the workflows runs them all); a push to main runs them all.
 `threert` sums them up and is the check to read before merging: it fails when a job failed or was cancelled, and passes when each one passed or was skipped by its paths.
 
-The GPU checks (`test:render`, the perf smoke, the benches, the browser test `tools/web-hello.ts`) run on a Mac, per the merge gate above, on hardware traversal only: what software traversal draws (the browser's, a device without ray queries) is in no gate yet (ROADMAP "Known issues").
+The software device is a second device, not the Mac's: it says whether a change renders right by hardware traversal on Vulkan, in a PR's own checks. It says nothing of speed (a frame takes it seconds), and Metal, MetalFX and DLSS are not it. So the GPU checks of the merge gate above (`test:render`, the perf smoke, the benches, the browser test `tools/web-hello.ts`) still run on a Mac, on hardware traversal only: what software traversal draws (the browser's, a device without ray queries) is in no gate yet (ROADMAP "Known issues"). (GitHub's own macOS runners have a GPU without ray queries: they could run software traversal on Metal, and do not yet.)
 
 ## The npm packages
 
