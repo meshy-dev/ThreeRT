@@ -297,9 +297,12 @@ The supervisor never sits in `gh run watch` or `gh pr checks --watch`. Instead:
 **CI cost.** The checks run as parallel jobs, each with its own cache (`.github/actions/cargo-cache`, on GitHub's
 `actions/cache`: the organization allows GitHub's actions and verified creators' only). With warm caches a run of every
 job takes about 3 minutes (the renderer's release build and the browser module's are the longest); with none, about 8
-and a half (the physics job's five builds of Rapier). A PR runs only the jobs whose inputs it changes (a docs-only PR
-runs `ts` alone, in about a minute), and the `threert` job sums them up: it is the check to read before merging. A
-newer push to a PR cancels that PR's older run. Main runs are never cancelled and run every job.
+and a half (the physics job's five builds of Rapier). The GPU jobs are the longest: a PR that changes their inputs
+waits about 14 minutes for them (3 for the renderer's build, then the slowest share of the render tests: 10 minutes on
+the slow kind of the runners' machines, which some share always gets, 2 to 4 on the others). A PR runs only the jobs
+whose inputs it changes (a docs-only PR runs `ts` alone, in about a minute), and the `threert` job sums them up: it is
+the check to read before merging. A newer push to a PR cancels that PR's older run. Main runs are never cancelled and
+run every job.
 Conflict re-runs are the other big cost: merge independent PRs before the ones that touch the same files, so fewer
 PRs need main merged in.
 
