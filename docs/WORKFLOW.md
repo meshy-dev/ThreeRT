@@ -298,8 +298,9 @@ The supervisor never sits in `gh run watch` or `gh pr checks --watch`. Instead:
 `actions/cache`: the organization allows GitHub's actions and verified creators' only). With warm caches a run of every
 job takes about 3 minutes (the renderer's release build and the browser module's are the longest); with none, about 8
 and a half (the physics job's five builds of Rapier). The GPU jobs are the longest: a PR that changes their inputs
-waits about 14 minutes for them (3 for the renderer's build, then the slowest share of the render tests: 10 minutes on
-the slow kind of the runners' machines, which some share always gets, 2 to 4 on the others). A PR runs only the jobs
+waits about 18 minutes for them (3 for the renderer's build, 3 more until every share of the render tests has a
+machine, then the slowest share: up to 12 minutes on the slow kind of the runners' machines, which some share always
+gets, 2 to 5 on the others; nearly all of a share's time is the device compiling the kernels). A PR runs only the jobs
 whose inputs it changes (a docs-only PR runs `ts` alone, in about a minute), and the `threert` job sums them up: it is
 the check to read before merging. A newer push to a PR cancels that PR's older run. Main runs are never cancelled and
 run every job.
