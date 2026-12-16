@@ -1,0 +1,106 @@
+{
+  "schemaVersion": 1,
+  "id": "land.meshy.eight_seconds",
+  "aliases": ["bull", "8-seconds"],
+  "name": "8 Seconds",
+  "shortName": "8 Seconds",
+  "author": "Samira",
+  "genre": "sports",
+  "badge": "Solo benchmark",
+  "version": "5.0.0",
+  "entry": "assets/index-BzOy1wOu.js",
+  "cover": { "motif": "arena" },
+  "origin": {
+    "slug": "8-seconds-s3ynx3jy3qcg",
+    "upstreamVersion": "v5",
+    "rank": 5,
+    "players": 445,
+    "multiplayer": false,
+    "pageUrl": "https://meshy.land/games/8-seconds-s3ynx3jy3qcg",
+    "playUrl": "https://8-seconds-s3ynx3jy3qcg.meshy.art/landing-assets/3d-games/8-seconds-s3ynx3jy3qcg/v5/index.html",
+    "entrySha256": "74c1c2e13f4d9794438b6124df3f8d98a8beab5afbc532a7753541d423f7b4fd",
+    "renderer": "webgpu",
+    "pinnedAssets": [
+      "things.json",
+      "assets.json",
+      "models/arena/tree-1-clumps.json",
+      "models/arena/tree-2-clumps.json",
+      "models/arena/tree-3-clumps.json"
+    ]
+  },
+  "input": {
+    "gamepad": { "needs": ["input.buttons"] },
+    "touch": { "needs": ["input.touch"], "controls": "page" }
+  },
+  "controls": {
+    "stick": "wasd",
+    "aim": "pointer",
+    "bindings": {
+      "up": "KeyW",
+      "down": "KeyS",
+      "left": "KeyA",
+      "right": "KeyD",
+      "a": "Space",
+      "b": "Escape",
+      "y": "KeyV",
+      "l1": "KeyQ",
+      "r1": "KeyE",
+      "start": "Space"
+    }
+  },
+  "guide": {
+    "hint": "A opens the gate · Left stick balances · A closes the results, then A rides again",
+    "start": "Wait for the gate, then press A. After a ride, press A to close the results and A again to restart.",
+    "rows": [
+      ["A / Start", "Open gate or close results"],
+      ["Left stick / D-pad", "Balance rider"],
+      ["LB / RB", "Spur left / right"],
+      ["Y", "Camera view"],
+      ["B", "Pause"]
+    ]
+  },
+  "quality": {
+    "gpu": [
+      { "label": "ultra", "post": "full", "shadows": "full", "localLights": 6 },
+      { "label": "high", "post": "full", "shadows": "stable", "localLights": 4,
+        "omitObjects": ["coat layer 1", "coat layer 3", "coat layer 5", "coat layer 7", "coat layer 9"] },
+      { "label": "medium", "post": "inline-tonemap", "shadows": "stable", "localLights": 2, "detailPixels": 8,
+        "omitObjects": ["coat layer 1", "coat layer 2", "coat layer 3", "coat layer 5", "coat layer 6", "coat layer 7", "coat layer 9", "coat layer 10"],
+        "geometryLod": { "ratio": 0.35, "tolerance": 0.006, "preserveAttributes": ["coatColour", "coatLength"] } },
+      { "label": "low", "post": "inline-tonemap", "shadows": "stable", "rasterQuality": "performance", "localLights": 1, "detailPixels": 12,
+        "omitObjects": ["coat layer *"],
+        "geometryLod": { "ratio": 0.18, "tolerance": 0.009, "preserveAttributes": ["coatColour", "coatLength"] }, "shaderFastMath": true }
+    ]
+  },
+  "trial": {
+    "waitHidden": "#loading",
+    "boot": [
+      {
+        "label": "Opening gate",
+        "whenVisible": ".hud .lb-btn",
+        "press": "Space",
+        "waitMs": 320
+      },
+      {
+        "label": "Gate opened",
+        "release": "Space",
+        "activeWhen": [
+          { "selector": ".hud .lb-btn", "hidden": true },
+          { "selector": ".hud .result", "hidden": true }
+        ],
+        "retryAfterMs": 4200,
+        "timeoutMs": 12000
+      }
+    ],
+    "retry": [
+      { "whenVisible": ".hud .result", "tapKey": "Space", "delayMs": 850, "cooldownMs": 1000 },
+      { "whenVisible": ".hud .lb-btn", "tapKey": "Space", "delayMs": 250, "cooldownMs": 1000, "countRound": true }
+    ],
+    "loop": [
+      { "kind": "key", "target": "KeyD", "periodSec": 3, "startSec": 0, "endSec": 0.75 },
+      { "kind": "key", "target": "KeyW", "periodSec": 3, "startSec": 0.75, "endSec": 1.5 },
+      { "kind": "key", "target": "KeyA", "periodSec": 3, "startSec": 1.5, "endSec": 2.25 },
+      { "kind": "key", "target": "KeyS", "periodSec": 3, "startSec": 2.25, "endSec": 3.0 }
+    ]
+  }
+}

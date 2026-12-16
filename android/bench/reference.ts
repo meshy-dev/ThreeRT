@@ -3,11 +3,13 @@
 // GL drawing or queue submissions targeting an acquired WebGPU canvas texture.
 import { seedRandom } from "./seed.ts";
 import { pinViewport } from "./viewport.ts";
+import type { Scheme, TitleInput } from "../catalog/capabilities.ts";
 import type { TrialStatus } from "../catalog/trial.ts";
 
 interface Host {
   __boot: {
-    game: { slug: string; trial?: string; roomRequired?: boolean };
+    game: { slug: string; roomRequired?: boolean; input?: TitleInput };
+    input?: { scheme?: Scheme; mode?: Scheme };
     resolution: number; benchmark: boolean; seed: number; warmup: number; duration: number; fixed?: boolean;
     diagnostic?: boolean; probe?: string;
   };
@@ -34,7 +36,9 @@ if (boot.benchmark) seedRandom(boot.seed);
 // handheld host routes the controller itself and exposes a touch screen.
 // Match that input profile before the two titles select a desktop or touch
 // HUD. Keep browser queries for size, color, motion and other features intact.
-if ((boot.game.trial === "snowball" || boot.game.trial === "derby") && window.matchMedia) {
+import { pagePointer } from "../catalog/capabilities.ts";
+const referenceScheme = boot.input?.scheme ?? (boot.input?.mode === "touch" ? "touch" : "gamepad");
+if (pagePointer(boot.game?.input, referenceScheme) === "coarse" && window.matchMedia) {
   const media = window.matchMedia.bind(window);
   const before = media("(hover: none) and (pointer: coarse)").matches;
   const input = /^\(\s*(?:any-)?(pointer|hover)\s*:\s*(\w+)\s*\)$/i;

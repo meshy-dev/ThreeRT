@@ -1,0 +1,99 @@
+{
+  "schemaVersion": 1,
+  "id": "land.meshy.demolition_derby_smash",
+  "aliases": ["derby"],
+  "name": "Demolition Derby Smash",
+  "shortName": "Demolition Derby",
+  "author": "Qinghe",
+  "genre": "racing",
+  "version": "1.0.0",
+  "entry": "assets/index-C9yJUM3F.js",
+  "cover": { "motif": "racing" },
+  "origin": {
+    "slug": "demolition-derby-smash-sxn37j2dlhku",
+    "upstreamVersion": "v1",
+    "rank": 1,
+    "players": 506,
+    "multiplayer": false,
+    "pageUrl": "https://meshy.land/games/demolition-derby-smash-sxn37j2dlhku",
+    "playUrl": "https://demolition-derby-smash-sxn37j2dlhku.meshy.art/landing-assets/3d-games/demolition-derby-smash-sxn37j2dlhku/v1/index.html",
+    "entrySha256": "7dab14410bc82109cf031736de2f79aad697044ea4a082e225d1560399977f91",
+    "renderer": "webgpu"
+  },
+  "input": {
+    "gamepad": { "needs": ["input.buttons"] },
+    "touch": { "needs": ["input.touch"], "controls": "page" }
+  },
+  "controls": {
+    "stick": "wasd",
+    "aim": "pointer",
+    "menuConfirm": ["#resume", "#retry", "#start", "#play"],
+    "bindings": {
+      "up": "KeyW",
+      "down": "KeyS",
+      "left": "KeyA",
+      "right": "KeyD",
+      "a": "Space",
+      "b": "Escape",
+      "x": "KeyM",
+      "y": "Mouse0",
+      "l1": { "click": "#car-prev", "label": "Prev car" },
+      "r1": { "click": "#car-next", "label": "Next car" },
+      "l2": "KeyS",
+      "r2": "KeyW",
+      "start": "Enter"
+    }
+  },
+  "guide": {
+    "hint": "A starts and boosts · Left stick steers · RT accelerates · LT brakes · B pauses",
+    "start": "Press A at the title and again with an unlocked car. LB and RB preview cars. Press B to pause and A to resume.",
+    "rows": [
+      ["A", "Start, boost or resume"],
+      ["Left stick", "Steer"],
+      ["RT", "Accelerate"],
+      ["LT", "Brake"],
+      ["LB / RB", "Browse cars"],
+      ["B", "Pause"]
+    ]
+  },
+  "companion": {
+    "defaultTab": "deck",
+    "deck": [
+      { "label": "Prev car", "action": { "click": "#car-prev" } },
+      { "label": "Next car", "action": { "click": "#car-next" } },
+      { "label": "Mute", "action": "KeyM" }
+    ]
+  },
+  "quality": {
+    "gpu": [
+      { "label": "ultra", "post": "full", "shadows": "full", "localLights": 6, "detailPixels": 4, "instancePixels": 6 },
+      { "label": "high", "post": "full", "shadows": "stable", "localLights": 3, "detailPixels": 6, "instancePixels": 10 },
+      { "label": "medium", "post": "full", "shadows": "stable", "localLights": 1, "detailPixels": 10, "instancePixels": 14,
+        "geometryLod": { "ratio": 0.45, "tolerance": 0.006, "preserveAttributes": ["dmg"] } },
+      { "label": "low", "post": "inline-tonemap", "shadows": "off", "rasterQuality": "performance", "localLights": 1, "detailPixels": 14, "instancePixels": 18,
+        "geometryLod": { "ratio": 0.25, "tolerance": 0.009, "preserveAttributes": ["dmg"] }, "shaderFastMath": true }
+    ]
+  },
+  "trial": {
+    "waitHidden": "#loading",
+    "boot": [
+      { "label": "Garage", "click": "#play", "waitMs": 350 },
+      { "label": "Derby countdown", "click": "#start", "waitMs": 350 },
+      {
+        "label": "Checking acceleration and boost",
+        "whenText": { "selector": "#clock", "pattern": "^1:\\d\\d$" },
+        "requireTouchControls": ["#touch .gas-b"],
+        "recordWidthOf": "#boost-fill",
+        "press": ["KeyW", "Space"],
+        "activeWhenWidthDecreased": "#boost-fill",
+        "timeoutMs": 4500
+      }
+    ],
+    "loop": [
+      { "kind": "key", "target": "KeyW", "periodSec": 9, "startSec": 0, "endSec": 8 },
+      { "kind": "key", "target": "KeyA", "periodSec": 8, "startSec": 1, "endSec": 2.6 },
+      { "kind": "key", "target": "KeyD", "periodSec": 8, "startSec": 4.8, "endSec": 6.1 },
+      { "kind": "key", "target": "Space", "periodSec": 5, "startSec": 0, "endSec": 0.8 }
+    ]
+  }
+}

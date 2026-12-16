@@ -1,30 +1,35 @@
 import { strict as assert } from "node:assert";
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { readSources } from "../catalog/sources.ts";
 import { description, guideFor, hint, lobby, qualityNames } from "./guide.ts";
 import { Library, type Game, type Request } from "./library.ts";
 
-const catalog: { games: Game[]; supplemental: Game[]; pinned: Game[] } = JSON.parse(
-  readFileSync(new URL("../catalog/land.json", import.meta.url), "utf8"),
-);
-const titles = [...catalog.games, catalog.supplemental[0], ...catalog.pinned];
-const title = (trial: string) => titles.find(game => game.trial === trial)!;
+const titles = readSources().hosted as unknown as (Game & { aliases?: string[] })[];
+const title = (alias: string) => titles.find(g => g.slug === alias || g.aliases?.includes(alias))!;
 
-test("the shipped guides fit six rows and resolve camera bindings from the game map", () => {
+test("shipped guides read declarative threert.json rows and fall back cleanly to derived bindings", () => {
   for (const game of titles) {
+    if (game.roomRequired) continue;
     const { rows } = guideFor(game);
-    assert.ok(rows.length >= 4 && rows.length <= 6, game.title);
+    assert.ok(rows.length >= 4 && rows.length <= 7, game.title);
     for (const [key, action] of rows) assert.ok(key && action, game.title);
   }
   const bull = title("bull");
-  assert.ok(guideFor(bull).rows.some(([key, label]) => key === "Y" && label.includes("camera")));
-  assert.ok(guideFor(title("snowball")).rows.some(([key, label]) => key === "Y" && label.includes("camera")));
-  const remapped = { ...bull, controls: { ...bull.controls, y: "KeyB", x: "KeyV" } };
-  assert.ok(guideFor(remapped).rows.some(([key, label]) => key === "X" && label.includes("camera")));
+  assert.ok(guideFor(bull).rows.some(([key, label]) => key === "Y" && /camera/i.test(label)));
+  assert.ok(guideFor(title("snowball")).rows.some(([key, label]) => key === "Y" && /camera/i.test(label)));
+
+  // A title without explicit guide.rows derives rows generically from its flat controls summary.
+  const derived = guideFor({
+    slug: "custom-game",
+    title: "Custom",
+    controls: { stick: "wasd", a: "Space", b: "Escape" },
+  });
+  assert.ok(derived.rows.some(([key]) => key === "Left stick"));
+  assert.ok(derived.rows.some(([key]) => key === "A"));
 });
 
-test("Neon uses the official external page for its catalog slug and requires two signed-in players", () => {
-  const room = title("room");
+test("Neon Air Hockey uses external-lobby mode and requires two signed-in players", () => {
+  const room = title("hockey");
   assert.equal(room.pageUrl, "https://meshy.land/games/" + room.slug);
   assert.equal(lobby(room), "meshy.land");
   assert.match(hint(room), /Two signed-in friends/);

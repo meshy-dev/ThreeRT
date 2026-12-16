@@ -4,7 +4,7 @@ import {clusterIndices} from '../../raster/js/clusters.ts';
 import type {DrawLimits} from './budget.ts';
 import type {HighLimits} from './pressure.ts';
 import {visibleInstances} from '../../raster/js/instances.ts';
-import {simplifyBaseLayer} from './base-layer.ts';
+import {simplifyBaseLayer,simplifyProceduralPhysical} from './base-layer.ts';
 import type {RenderPolicy} from './policy.ts';
 
 // An instance can only change index if its shading cannot observe that index.
@@ -46,11 +46,35 @@ export function limitSampling(renderer:any,enabled:()=>boolean){
   };
 }
 
+function compileOmitMatcher(getPatterns:()=>readonly string[]|undefined){
+  let cachedRef:readonly string[]|undefined;
+  let exact=new Set<string>();
+  let prefixes:string[]=[];
+  return (name:string):boolean=>{
+    if(!name)return false;
+    const patterns=getPatterns();
+    if(patterns!==cachedRef){
+      cachedRef=patterns;
+      exact=new Set<string>();
+      prefixes=[];
+      if(patterns){
+        for(const p of patterns){
+          if(p.endsWith('*'))prefixes.push(p.slice(0,-1));
+          else exact.add(p);
+        }
+      }
+    }
+    if(exact.has(name))return true;
+    for(let i=0;i<prefixes.length;i++)if(name.startsWith(prefixes[i]))return true;
+    return false;
+  };
+}
+
 // A pool with no visible instances and small off-camera basic materials
 // often become visible together. Compile only their display variant in the
 // initial pass. r187's synchronous compile path has no draw or visibility
 // changes and uses the same light bindings as the first real frame.
-export function primeEffects(renderer:any,scene:any,camera:any,lights:any,rows:any[],omit:Set<string>){
+export function primeEffects(renderer:any,scene:any,camera:any,lights:any,rows:any[],omit:(name:string)=>boolean){
   if(!renderer._createObjectPipeline||renderer._compilationPromises!==null||
      !scene.traverseVisible||!rows.length||renderer.localClippingEnabled||
      renderer.getRenderTarget()||renderer._currentRenderBundle)return;
@@ -59,7 +83,7 @@ export function primeEffects(renderer:any,scene:any,camera:any,lights:any,rows:a
   let remaining=16;
   scene.traverseVisible((o:any)=>{
     const m=o.material,g=o.geometry;
-    if(!remaining||!o.isMesh||!m?.visible||ready.has(m)||omit.has(o.name)||
+    if(!remaining||!o.isMesh||!m?.visible||ready.has(m)||omit(o.name)||
        !g?.attributes?.position||Array.isArray(m)||protectedDraw(o,g,m)||m.side!==0||
        m.fragmentNode||m.positionNode||m.depthNode||m.alphaTestNode||m.outputNode||
        m.lightsNode||m.contextNode||m.envMap||m.clippingPlanes?.length||m.alphaTest||
@@ -79,7 +103,7 @@ export function prepareDraws(renderer:any,limits:DrawLimits,material?:RenderPoli
   const stats={instances:0,culled:0,instanceWrites:0};
   const spans=instanceSpans(renderer);
   const sprites=spriteSpans(spans);
-  const optional=new Set(limits.omitDecorations);
+  const omit=compileOmitMatcher(()=>limits.omitDecorations);
   const visible=visibleInstances(renderer,stats,(_o,g,m)=>{
     if(!m.depthWrite||m.transparent||g.attributes.position?.itemSize!==3||
        m.positionNode&&!g.attributes.color||Object.values<any>(g.attributes).some(a=>a.isInstancedBufferAttribute))return false;
@@ -175,10 +199,10 @@ export function prepareDraws(renderer:any,limits:DrawLimits,material?:RenderPoli
     try{
       for(let i=0;i<rows.length;i++){
         const row=rows[i],{object:o,geometry:g,material:m}=row;
+        if(o.name&&omit(o.name))continue;
         if(!row.group&&!o.occlusionTest&&!m.stencilWrite&&!Object.hasOwn(o,'onBeforeRender')&&
            !Object.hasOwn(o,'onAfterRender')&&!Object.hasOwn(m,'onBeforeRender')){
           if(m.colorWrite===false&&m.depthWrite===false)continue;
-          if(o.name&&optional.has(o.name))continue;
           // Dense, back-facing additive volumes are cosmetic light shafts.
           // Keep the geometry of the light sources and any depth writers.
           if(limits.skipDenseVolumes&&o.isInstancedMesh&&o.count>=32&&m.isMeshBasicNodeMaterial&&
@@ -218,7 +242,7 @@ export function prepareDraws(renderer:any,limits:DrawLimits,material?:RenderPoli
       const result=draw.call(this,list,camera,scene,...args);
       if(warmup&&!primed&&!secondary&&list.length&&!list[0].material.transparent){
         primed=true;
-        primeEffects(this,scene,camera,args[0],list,optional);
+        primeEffects(this,scene,camera,args[0],list,omit);
       }
       return result;
     }finally{list.length=0;spans?.clear();}
@@ -238,6 +262,7 @@ export function prepareDraws(renderer:any,limits:DrawLimits,material?:RenderPoli
 export function prepareHighDraws(renderer:any,limits:HighLimits){
   let active:any,primary:any;
   const stats={instances:0,culled:0,instanceWrites:0};
+  const omit=compileOmitMatcher(()=>(limits as any).omitDecorations??(globalThis as any).__boot?.renderPolicy?.drawLimits?.omitDecorations);
   const spans=instanceSpans(renderer);
   const visible=visibleInstances(renderer,stats,()=>false,spans);
   const clusters=clusterIndices(renderer);
@@ -312,6 +337,7 @@ export function prepareHighDraws(renderer:any,limits:HighLimits){
       try{
         for(let i=0;i<rows.length;i++){
           const row=rows[i],{object:o,geometry:g,material:m}=row;
+          if(o.name&&omit(o.name))continue;
           if(row.group||protectedDraw(o,g,m)){shadowList.push(row);continue;}
           if(o.isInstancedMesh){
             const item=visible(row,camera,first,0,1.05);
@@ -357,6 +383,7 @@ export function prepareHighDraws(renderer:any,limits:HighLimits){
     try{
       for(let i=0;i<rows.length;i++){
         const row=rows[i],{object:o,geometry:g,material:m}=row;
+        if(o.name&&omit(o.name))continue;
         if(!row.group&&m.colorWrite===false&&m.depthWrite===false&&!m.stencilWrite&&!o.occlusionTest)continue;
         if(row.group||protectedDraw(o,g,m)){list.push(row);continue;}
         const size=g.index?.count??g.attributes.position?.count??0;
@@ -404,12 +431,16 @@ function displayMaterials(renderer:any,enabled:()=>boolean,material?:RenderPolic
   library.fromMaterial=function(m:any){
     const source=from.call(this,m);
     if(!enabled()||!source?.setupOutput||renderer.getRenderTarget()||m.isShadowPassMaterial||
-       Object.hasOwn(source,'setupLightingModel')||(globalThis as any).threeRT?.getState?.())return source;
+       Object.hasOwn(source,'setupLightingModel')||(globalThis as any).__hasGuestQuality)return source;
     const node=Object.create(source);
     if(source.setup&&source.isMeshStandardNodeMaterial&&source.colorNode){
       node.setup=function(builder:any){
-        if(!material?.(this,builder.object))
-          simplifyBaseLayer(this,builder.object);
+        const fastMath=!!((globalThis as any).__boot?.renderPolicy?.shaderFastMath||(globalThis as any).__boot?.preset==='rapid');
+        if(!material?.(this,builder.object)){
+          if(!(fastMath&&simplifyProceduralPhysical(this))){
+            simplifyBaseLayer(this,builder.object);
+          }
+        }
         return source.setup.call(this,builder);
       };
     }

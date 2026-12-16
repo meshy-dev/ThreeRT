@@ -1,0 +1,98 @@
+{
+  "schemaVersion": 1,
+  "id": "land.meshy.snowball_showdown",
+  "aliases": ["snowball"],
+  "name": "Snowball Showdown",
+  "shortName": "Snowball Showdown",
+  "author": "simplify",
+  "genre": "party",
+  "version": "9.0.0",
+  "entry": "assets/index-B3GsCHCa.js",
+  "cover": { "motif": "snow" },
+  "origin": {
+    "slug": "snowball-showdown-aziya2emdfxl",
+    "upstreamVersion": "v9",
+    "rank": 2,
+    "players": 486,
+    "multiplayer": true,
+    "pageUrl": "https://meshy.land/games/snowball-showdown-aziya2emdfxl",
+    "playUrl": "https://snowball-showdown-aziya2emdfxl.meshy.art/landing-assets/3d-games/snowball-showdown-aziya2emdfxl/v9/index.html",
+    "entrySha256": "e07cf991181e570cfbd8253363fb3a464a7a51ea73240067e21951a389ba867b",
+    "renderer": "webgl"
+  },
+  "input": {
+    "gamepad": { "needs": ["input.buttons", "input.analog.right"], "pointer": "coarse" },
+    "touch": { "needs": ["input.touch"], "controls": "page" }
+  },
+  "controls": {
+    "stick": "wasd",
+    "aim": {
+      "mode": "touch-zone",
+      "selector": "#sb-touch.on:not(.idle) .zone.r",
+      "origin": [0.72, 0.5],
+      "bounds": [0.46, 0.02, 0.98, 0.98]
+    },
+    "menuConfirm": ["#sb-resume", "#sb-again", "#sb-go"],
+    "bindings": {
+      "up": "KeyW",
+      "down": "KeyS",
+      "left": "KeyA",
+      "right": "KeyD",
+      "a": "Space",
+      "b": "Escape",
+      "x": "KeyH",
+      "y": "KeyV",
+      "start": "Escape",
+      "r1": { "touch": "#sb-touch.on:not(.idle) .throw", "label": "Pack / throw" },
+      "r2": { "touch": "#sb-touch.on:not(.idle) .throw", "label": "Pack / throw" },
+      "l2": { "touch": "#sb-touch.on:not(.idle) .throw", "label": "Pack / throw" }
+    }
+  },
+  "guide": {
+    "hint": "A starts · Left stick moves · Right stick aims · Hold RT to pack, release to throw",
+    "start": "Press A to start a solo round. Hold RT to pack a snowball, release to throw, and press Y to switch view.",
+    "rows": [
+      ["A", "Start or break ice"],
+      ["Left stick", "Move"],
+      ["Right stick", "Aim"],
+      ["RT / RB / LT", "Hold to pack, release to throw"],
+      ["Y", "Camera view"],
+      ["X", "Help"],
+      ["B", "Pause"]
+    ]
+  },
+  "quality": {
+    "gpu": [
+      { "label": "ultra", "shadows": "full", "rasterQuality": "standard", "localLights": 6 },
+      { "label": "high", "shadows": "stable", "rasterQuality": "standard", "localLights": 3 },
+      { "label": "medium", "shadows": "stable", "rasterQuality": "performance", "localLights": 2,
+        "geometryLod": { "ratio": 0.25, "tolerance": 0.006, "minIndices": 22500, "unindexedOnly": true } },
+      { "label": "low", "post": "inline-tonemap", "shadows": "stable", "rasterQuality": "performance", "localLights": 1,
+        "geometryLod": { "ratio": 0.11, "tolerance": 0.009, "minIndices": 22500, "unindexedOnly": true } }
+    ]
+  },
+  "trial": {
+    "waitHidden": "#loading",
+    "boot": [
+      { "label": "Solo match countdown", "click": "#sb-go", "waitMs": 350 },
+      {
+        "label": "Solo match active",
+        "whenText": { "selector": "#sb-timer", "pattern": "^2:\\d\\d$" },
+        "requireTouchControls": ["#sb-touch.on:not(.idle) .throw", "#sb-touch.on .zone.r"],
+        "press": ["KeyW", { "touch": "#sb-touch.on:not(.idle) .throw" }],
+        "move": [0.51, 0.45],
+        "waitMs": 450,
+        "activeWhen": { "selector": "#sb-timer", "pattern": "^2:\\d\\d$" },
+        "timeoutMs": 5000
+      }
+    ],
+    "loop": [
+      { "kind": "key", "target": "KeyW", "periodSec": 5, "startSec": 0, "endSec": 3 },
+      { "kind": "key", "target": "KeyA", "periodSec": 6, "startSec": 0, "endSec": 1.6 },
+      { "kind": "key", "target": "KeyD", "periodSec": 6, "startSec": 3, "endSec": 4.6 },
+      { "kind": "key", "target": { "touch": "#sb-touch.on:not(.idle) .throw" }, "periodSec": 1.65, "startSec": 0, "endSec": 1.18 },
+      { "kind": "key", "target": "Space", "periodSec": 0.41, "startSec": 0, "endSec": 0.19 },
+      { "kind": "pointer-orbit", "centerX": 0.5, "centerY": 0.45, "ampX": 0.2, "ampY": 0.04, "freqX": 1.2, "freqY": 1.0, "useCosY": true }
+    ]
+  }
+}

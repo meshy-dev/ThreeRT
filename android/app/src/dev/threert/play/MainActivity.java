@@ -133,11 +133,18 @@ public final class MainActivity extends Activity implements Menu.Host {
         try{return Math.max(min,Math.min(max,Integer.parseInt(getIntent().getStringExtra(key))));}
         catch(Exception e){return fallback;}
     }
+    private static boolean hasAlias(JSONObject game,String key){
+        JSONArray list=game.optJSONArray("aliases");
+        if(list==null)return false;
+        for(int i=0;i<list.length();i++)if(key.equals(list.optString(i)))return true;
+        return false;
+    }
     private JSONObject find(String slug){
+        if(slug==null||slug.isEmpty())return null;
         JSONArray games=catalog.optJSONArray("games");
         for(int i=0;i<games.length();i++){
             JSONObject game=games.optJSONObject(i);
-            if(game.optString("slug").equals(slug)||game.optString("trial","-").equals(slug))return game;
+            if(game.optString("slug").equals(slug)||game.optString("id").equals(slug)||hasAlias(game,slug))return game;
         }
         return null;
     }
@@ -232,11 +239,11 @@ public final class MainActivity extends Activity implements Menu.Host {
         String preset=direct&&development()?getIntent().getStringExtra("trial"):null;
         GraphicsMode mode=GraphicsMode.baseline(baseline);
         if(!direct||(!bench&&baseline==null&&preset==null))mode=GraphicsMode.restore(quality);
-        boolean adaptive=mode!=null&&backend.equals("native")&&game.has("entry")&&tune.equals("handheld");
+        boolean adaptive=mode!=null&&backend.equals("native")&&(game.has("entry")||appMode||code!=null)&&tune.equals("handheld");
         boolean generic="generic".equals(baseline);
         if(adaptive){
-            JSONObject tuning=generic?null:game.optJSONObject("graphics");
-            String configured=tuning==null?null:tuning.optString(mode.key);
+            JSONObject graphics=generic?null:game.optJSONObject("graphics");
+            String configured=graphics==null?null:graphics.optString(mode.key,null);
             preset=deviceProfile!=null?deviceProfile.presetFor(mode,configured):GraphicsMode.preset(configured);
         }else if(!java.util.Arrays.asList("original","ultra","high","lod","mobile","rapid").contains(preset)){
             preset="original";

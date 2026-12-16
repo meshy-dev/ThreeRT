@@ -9,6 +9,7 @@ import android.text.TextUtils;
 import android.view.View;
 import java.util.ArrayList;
 import java.util.List;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
@@ -74,10 +75,30 @@ final class Legend extends View {
         return out;
     }
 
+    private static String normalizeGlyph(String key) {
+        return switch (key.toLowerCase(java.util.Locale.ROOT)) {
+            case "left stick" -> "ls";
+            case "right stick" -> "rs";
+            case "d-pad", "dpad" -> "dpad";
+            default -> key;
+        };
+    }
+
     void set(JSONObject game) {
         rows.clear();
+        JSONObject guide = game == null ? null : game.optJSONObject("guide");
+        JSONArray guideRows = guide == null ? null : guide.optJSONArray("rows");
         JSONObject controls = game == null ? null : game.optJSONObject("controls");
-        if (controls != null) {
+        if (guideRows != null && guideRows.length() > 0) {
+            for (int i = 0; i < guideRows.length(); i++) {
+                JSONArray pair = guideRows.optJSONArray(i);
+                if (pair != null && pair.length() == 2) {
+                    rows.add(new Row(normalizeGlyph(pair.optString(0)), pair.optString(1)));
+                }
+            }
+            intro = guide.optString("start", game.optString("start", ""));
+            hint = guide.optString("hint", game.optString("hint", ""));
+        } else if (controls != null) {
             rows.addAll(rows(controls));
             intro = game.optString("start", "");
             hint = game.optString("hint", "");

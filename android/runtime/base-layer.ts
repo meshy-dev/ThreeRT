@@ -32,3 +32,28 @@ export function simplifyBaseLayer(local:any,object:any){
   local.colorNode=blend.cNode.mix(paint,blend.bNode);
   return true;
 }
+
+const proceduralTint=(n:any)=>n?.op==='*'&&n.bNode?.method==='mix'&&n.bNode.aNode?.value===1&&
+  (n.aNode?.isUniformNode&&n.aNode?.value?.isColor||n.aNode?.node?.isVertexColorNode)?n.aNode:null;
+
+// Generic fast-math simplification for procedural two-sided / multi-cell physical
+// TSL graphs whose duplicated height derivatives can exceed mobile tile GPU TDR limits.
+export function simplifyProceduralPhysical(local:any){
+  if(!local?.isMeshPhysicalNodeMaterial||local.transparent||local.map)return false;
+  const node=local.colorNode;
+  const face=node?.condNode;
+  if(face?.type==='FrontFacingNode'){
+    const front=proceduralTint(node.ifNode),rear=proceduralTint(node.elseNode);
+    if(!front||!rear)return false;
+    local.colorNode=new node.constructor(face,front,rear);
+  }else if(local.vertexColors&&local.side===2&&node?.op==='*'&&node.aNode?.node?.isVertexColorNode&&local.normalNode){
+    local.colorNode=node.aNode;
+  }else{
+    const t=proceduralTint(node);
+    if(!t)return false;
+    local.colorNode=t;
+  }
+  local.normalNode=null;
+  if(!local.vertexColors)local.roughnessNode=null;
+  return true;
+}

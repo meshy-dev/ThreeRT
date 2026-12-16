@@ -1,10 +1,10 @@
-import {cachedBounds} from '../../../runtime/bounds.ts';
+import {cachedBounds} from './bounds.ts';
 
 type Stats={samples:number,kept:number,probes:number,batches:number,batchedRays:number,replays:number,oriented:number,rotations:number,bounds:number,edges:number,faces:number,retained:number,fallbacks:number};
 let stats:Stats|undefined;
 export const geometryStats=()=>stats;
 
-// Connect only the hooks emitted by this revision’s optional plan.
+// Generic JSC/native geometry & BVH query bridge for Three.js Raycaster and bounds.
 export function installQueries(native:any,original:Function,onHits:(n:number)=>void) {
   const kernels=geometryKernels(native);
   if (!kernels) return;
@@ -40,9 +40,6 @@ function inverseTransform(matrix:any) {
   return inverse;
 }
 
-// Optional oriented target bound for a single rigid mesh. Only the
-// digest-pinned Raycaster and registered mesh intersection method may
-// discard proven misses before entering a guest callback.
 function targetBounds(targets:any,caster:any,raycast:any,config:Float64Array) {
   const obj=targets?.length===1 ? targets[0] : null;
   const geo=obj?.geometry, matrix=obj?.matrixWorld, box=geo?.boundingBox;
@@ -51,8 +48,6 @@ function targetBounds(targets:any,caster:any,raycast:any,config:Float64Array) {
       !geo.boundingSphere || !box?.isBox3 || !matrix?.isMatrix4 || !plain(matrix,'invert') ||
       typeof raycast!=='function' || obj.raycast!==raycast || !plain(obj,'_computeIntersections') ||
       !plain(obj,'getVertexPosition') || !plain(obj.layers,'test') || !plain(caster,'intersectObjects') || !plain(caster,'set') || caster.near!==0) return false;
-  // A stale or custom local box must not remove a possible hit. Recheck
-  // actual vertices even when a caller wrote directly to the source view.
   const position=geo.attributes?.position;
   if (!position || position.count>256 || !plain(position,'getX') ||
       !plain(position,'getY') || !plain(position,'getZ') || !plain(box,'containsPoint')) return false;
@@ -72,7 +67,8 @@ export function geometryKernels(native:any) {
   if (!native?.sphere || !native?.endpointFaces) return;
   const config=new Float64Array(22),target=new Float64Array(22);
   let scratch=new Float64Array(0);
-  const counts:Stats={samples:0,kept:0,probes:0,batches:0,batchedRays:0,replays:0,oriented:0,rotations:0,bounds:0,edges:0,faces:0,retained:0,fallbacks:0};
+  const counts:Stats={samples:0,kept:0,probes:0,batches:0,batchedRays:0,replays:numberZero(),oriented:0,rotations:0,bounds:0,edges:0,faces:0,retained:0,fallbacks:0};
+  function numberZero(){return 0;}
   stats=counts;
   const probes=native.probeFaces && native.probeSegments && native.matches && native.build && native.release
     ? indexedProbes(native,counts) : undefined;
@@ -80,8 +76,6 @@ export function geometryKernels(native:any) {
   return {
     segments:probes?.segments,
     dispose:probes?.dispose,
-    // Raw triples use the source's byte layout, even when a Three normal
-    // attribute has a larger stride. Preserve the unused tail on short runs.
     rotate(dst:any,dstNormal:any,src:any,normal:any,pivots:any,axes:any,weights:any,scale:number) {
       if (!native.rotateTriples || !(dst instanceof Float32Array) || !(src instanceof Float32Array) ||
           !(pivots instanceof Float32Array) || !Number.isFinite(scale)) return fallback();
@@ -100,8 +94,6 @@ export function geometryKernels(native:any) {
       for (const v of [src,normal,pivots,axes,weights]) {
         if (v.buffer===dst.buffer || v.buffer===dstNormal.buffer) return fallback();
       }
-      // Compute trigonometry in JSC to match even the last bit at a Float32
-      // rounding boundary. Reserve the impossible (0,0) pair for direct copy.
       const length=weights.length*2;
       if (scratch.length<length) scratch=new Float64Array(length);
       let moving=false;
@@ -163,9 +155,6 @@ export function geometryKernels(native:any) {
   };
 }
 
-// A reviewed count-only loop still calls Raycaster, including its normal
-// layer, sphere, matrix and box checks. Only the final narrow phase can
-// be collected. No state is shared with the next loop or retained on error.
 export function segmentBatch(native:any,original:Function,onHits:(n:number)=>void) {
   const slots:any[]=[];
   let active:any=null, owner:any;
@@ -228,8 +217,6 @@ export function segmentBatch(native:any,original:Function,onHits:(n:number)=>voi
         const {id,object,end,data}=slots[i],geo=object.geometry;
         const result=native.batchCount(id,geo.attributes.position.array,geo.index.array,data.subarray(0,end));
         if(result!=null){total+=result;continue;}
-        // A stale byte snapshot, non-finite ray or incompatible library
-        // can always replay this slot through Three's exact implementation.
         info.replays++;
         const temp={ray:caster.ray.clone(),near:0,far:0},local=caster.ray.clone(),hits:any[]=[];
         for(let k=16;k<end;k+=11) {
@@ -249,8 +236,6 @@ export function segmentBatch(native:any,original:Function,onHits:(n:number)=>voi
   return {begin,add,get active(){return active!==null;}};
 }
 
-// Fixed-size snapshot cache, bounded further by the native store. Revalidate
-// every source byte each time, even after a raw edit without needsUpdate.
 function indexedProbes(native:any,counts:Stats) {
   const slots=new WeakMap<object,any>();
   const limit=16;
@@ -286,8 +271,6 @@ function indexedProbes(native:any,counts:Stats) {
     }
     const old=slots.get(p);
     if (old?.id && old.id===ring[old.at]) {
-      // Two instances of one geometry may have different influences.
-      // A retarget invalidating an earlier entry in this same packet is unsafe.
       if (old.pose===pose && pose && old.weight!==weight && old.relative===relative) {
         if (old.packet===packet) return 0;
         if (native.pose?.(old.id,weight)) old.weight=weight;
@@ -359,8 +342,6 @@ function indexedProbes(native:any,counts:Stats) {
         rays[k++]=v.y;
         rays[k++]=v.z;
       }
-      // Only the indexed loop omits degenerate rays. The coordinate
-      // loop must replay them according to the guest implementation.
       if (direct) {
         const x=rays[k-6]-v.x,y=rays[k-5]-v.y,z=rays[k-4]-v.z;
         if (Math.sqrt(x*x+y*y+z*z)<1e-7) return pairs;

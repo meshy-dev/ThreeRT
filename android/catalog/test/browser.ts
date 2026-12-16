@@ -3,7 +3,6 @@
 // --live --rapid --check-batch-pixels checks only the anatomy scene, in memory.
 // --live --rapid --check-lod-pixels compares the full and reduced geometry for selected games.
 // --live --rapid --check-anatomy follows animated surfaces through step three.
-import {launchModules} from '../tuning/bind.ts';
 import {readSources, type Hosted as Game} from "../sources.ts";
 import {entriesLock, readPlan} from "../../tools/plan-cache.ts";
 import { chromium, type Browser } from "playwright-core";
@@ -22,12 +21,11 @@ async function bundle(source: string) {
 }
 const engine = await bundle(
   'import "../../runtime/three.ts"; import {installRenderer as configure} from "../../runtime/renderer.ts";' +
+  'import {installProfileBridge} from "../../runtime/profile.ts";' +
   'import {materialStats} from "../../runtime/materials.ts"; import {lodStats} from "../../runtime/lod.ts";' +
-  'import {bindTuning} from "../tuning/index.ts";' +
-  'function installRenderer(post) {bindTuning(globalThis.__boot); configure(post);}' +
-  'import {batchStats,batchSourceIndices} from "../tuning/anatomy/batches.ts";' +
+  'function installRenderer(post) {installProfileBridge(globalThis, post); configure(post);}' +
   'import {checkDetail} from "./detail.ts";' +
-  'Object.assign(globalThis,{materialStats,installRenderer,lodStats,batchStats,batchSourceIndices,checkDetail})'
+  'Object.assign(globalThis,{materialStats,installRenderer,lodStats,checkDetail})'
 );
 const instrumentation = await bundle('import "../../bench/reference.ts"; import "../pad.ts";');
 const resolution = Number(process.argv.find(v => v.startsWith("--height="))?.split("=")[1] ?? 720);
@@ -347,14 +345,13 @@ try {
     const lock = entriesLock(hosted);
     const only = process.argv.find(arg => arg.startsWith("--only="))?.slice(7);
     const gamesToRun = hosted.filter(g =>
-      !g.roomRequired && (!only || g.trial === only) &&
-        (!(anatomy || compare === "batch") || g.trial === "anatomy"));
+      !g.roomRequired && (!only || g.slug === only || g.aliases?.includes(only)) &&
+        (!(anatomy || compare === "batch") || g.aliases?.includes("anatomy")));
     assert.ok(gamesToRun.length, "No matching single-player workload");
     for (const game of gamesToRun) {
-      const {additions,...revision} = readPlan(game,lock);
+      const revision = readPlan(game,lock);
       if (process.argv.includes("--both") || webglReference) await live(browser, game, revision, false);
-      const modules = launchModules(revision.modules, game.entry, additions);
-      await live(browser, game, {...revision,modules}, true);
+      await live(browser, game, revision, true);
     }
   }
 } finally {

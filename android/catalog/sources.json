@@ -1,5 +1,5 @@
 {
-  "$comment": "The sources a ThreeRT build ships with. ThreeRT is the player; sources list titles, as package sources do for a package manager. The default source fills the library on first launch with no setup. A fork replaces or adds sources here. See android/MENU.md#sources. Every title except a local project declares its input (android/INPUT.md).",
+  "$comment": "The sources a ThreeRT build ships with. Each hosted title in a manifests folder is one self-contained threert.json under android/catalog/games/<slug>/threert.json.",
   "sources": [
     {
       "id": "meshy.land",
@@ -7,7 +7,8 @@
       "kind": "included",
       "default": true,
       "url": "https://meshy.land/",
-      "catalog": "land.json",
+      "manifests": "games",
+      "updated": "Dec 16, 2026",
       "collection": "Popular games and selected titles",
       "description": "Three.js games published on Meshy Land, checked for ThreeRT."
     },

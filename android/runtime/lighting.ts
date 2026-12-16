@@ -71,7 +71,7 @@ export function installLighting(boot:any) {
       const p=ctor.prototype;
       const setup=p.setupLightingModel, variants=p.setupVariants;
       if(name==='isMeshStandardNodeMaterial')physicalVariants=variants;
-      const hasGuestProfile=()=>Boolean((globalThis as any).threeRT?.getState?.());
+      const hasGuestProfile=()=>Boolean((globalThis as any).__hasGuestQuality);
       const supported=(mat:any,builder?:any)=>lambert && !hasGuestProfile() && !mat.transmissionNode && !(mat.transmission>0) && !mat.envMap && !builder?.scene?.environment;
       p.setupLightingModel=function(builder:any){
         if(!enabled&&!reducedLighting(builder.renderer)||!supported(this,builder))return setup.call(this,builder);

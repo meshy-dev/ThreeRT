@@ -3,15 +3,14 @@
 import { parse } from 'acorn';
 import { ancestor, simple } from 'acorn-walk';
 import { createHash } from 'node:crypto';
-import { applyPlan, withEdits, type ModulePlan, type Edit } from '../runtime/modules.ts';
-export type ExtendPlan = (ast:any, digest:string, edits:Edit[]) => void;
+import { applyPlan, type ModulePlan, type Edit } from '../runtime/modules.ts';
 
 const parseModule=(code:string)=>parse(code,{ecmaVersion:'latest',sourceType:'module'});
 const literal=(n:any)=>n.type==='Literal'?n.value:
   n.type==='TemplateLiteral'&&!n.expressions.length?n.quasis[0].value.cooked:null;
 const key=(n:any)=>n?.computed?literal(n.property):n?.property?.name;
 
-export function planModule(bytes:Uint8Array, renderer?:string, extend?:ExtendPlan) {
+export function planModule(bytes:Uint8Array, renderer?:string) {
   const source=new TextDecoder('utf-8',{fatal:true}).decode(bytes);
   const ast=parseModule(source);
   const edits:Edit[]=[];
@@ -100,8 +99,6 @@ export function planModule(bytes:Uint8Array, renderer?:string, extend?:ExtendPla
       classes.set(name,{node:cls,ctor,name:varName});
     }
   } as any);
-  const additions:Edit[]=[];
-  extend?.(ast,plan.sha256,additions);
   if(imports.length)plan.imports=imports;
   if(exports.length)plan.exports=exports;
   if(renderer){
@@ -186,8 +183,5 @@ export function planModule(bytes:Uint8Array, renderer?:string, extend?:ExtendPla
       if(n.left.object?.type==='ThisExpression'&&/^isWebGL(?:Backend|Renderer)$/.test(key(n.left)))throw Error('Unconverted GL renderer');
     }
   });
-  // Verify the plain path and the optional adapter independently. The APK
-  // only ships the extra edits in the matching adapter's JavaScript.
-  if (additions.length) parseModule(applyPlan(source,withEdits(plan,additions)));
-  return {plan,children,additions};
+  return {plan,children};
 }

@@ -4,12 +4,13 @@ import {createHash, randomUUID} from 'node:crypto';
 import {readFileSync, mkdirSync, renameSync, writeFileSync, rmSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
-import type {Edit, Modules} from '../runtime/modules.ts';
+import type {Modules} from '../runtime/modules.ts';
 
 export type Entry = {
-  slug:string; playUrl:string; entry:string; entrySha256:string; renderer:string; roomRequired?:boolean;
+  slug:string; playUrl:string; entry:string; entrySha256:string; renderer:string;
+  roomRequired?:boolean; pinnedAssets?:string[];
 };
-export type Revision = {html:string; metadata?:Record<string,string>; additions?:Edit[]; modules:Modules};
+export type Revision = {html:string; metadata?:Record<string,string>; modules:Modules};
 export const lockPath = new URL('../catalog/plans.sha256', import.meta.url);
 const base = process.env.THREERT_ANDROID_HOME ?? join(homedir(),'.cache/threert-android');
 export const planCache = join(base,'plans');

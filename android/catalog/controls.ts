@@ -1,13 +1,20 @@
-// Android supplies normalized inputs. Synthesize the same DOM events for both hosts so each
-// title keeps its own steering, timing, gestures, and buttons. No per-frame work when idle.
-import type { Button, Profile } from "./profiles.ts";
+// Android supplies normalized inputs. Synthesize standard DOM events for both hosts from
+// declarative threert.json `controls` specs with zero per-game conditionals.
+import type { AimSpec, ControlTarget, ControlsSpec, GamepadButton, TrialSpec } from "./manifest.ts";
+
+export type Button = GamepadButton;
 
 export type PadEvent =
   | { type: "button"; code: Button; down: boolean }
   | { type: "axis"; lx: number; ly: number; rx: number; ry: number }
   | { type: "cancel" };
 
-export type Game = Pick<Profile, "trial" | "controls"> & { roomRequired?: boolean };
+export type Game = {
+  roomRequired?: boolean;
+  controlSpec?: ControlsSpec;
+  controls?: Record<string, string>;
+  trialSpec?: TrialSpec;
+};
 
 export function visible(selector: string): HTMLElement | undefined {
   const e = document.querySelector<HTMLElement>(selector);
@@ -19,16 +26,22 @@ export function visible(selector: string): HTMLElement | undefined {
   return e;
 }
 
-export function click(selector: string) {
-  const e = visible(selector);
-  if (e) e.click();
-  return !!e;
+export function click(selector: string | readonly string[]) {
+  const list = typeof selector === "string" ? [selector] : selector;
+  for (const s of list) {
+    const e = visible(s);
+    if (e) {
+      e.click();
+      return true;
+    }
+  }
+  return false;
 }
 
 function key(code: string, down: boolean) {
-  const key = code === "Space" ? " " : code.startsWith("Key") ? code.slice(3).toLowerCase() : code;
+  const k = code === "Space" ? " " : code.startsWith("Key") ? code.slice(3).toLowerCase() : code;
   document.dispatchEvent(new KeyboardEvent(down ? "keydown" : "keyup", {
-    bubbles: true, cancelable: true, key, code,
+    bubbles: true, cancelable: true, key: k, code,
   }));
 }
 
@@ -38,7 +51,7 @@ const curve = (v: number) => Math.sign(v) * (Math.max(Math.abs(normalized(v)) - 
 type Contact = { target: HTMLElement; id: number; x: number; y: number };
 
 // Synthetic PointerEvents do not establish browser capture. Track each
-// contact separately so an aim drag can continue while a throw is held.
+// contact separately so an aim drag can continue while an action button is held.
 function touch(point: Contact, phase: "down" | "move" | "up" | "cancel", dx = 0, dy = 0) {
   const end = phase === "up" || phase === "cancel";
   point.x += dx;
@@ -52,9 +65,34 @@ function touch(point: Contact, phase: "down" | "move" | "up" | "cancel", dx = 0,
   if (end && point.target.hasPointerCapture?.(point.id)) point.target.releasePointerCapture(point.id);
 }
 
+function normalizeControlSpec(game: Game): ControlsSpec {
+  if (game.controlSpec) return game.controlSpec;
+  const flat = game.controls ?? {};
+  const bindings: Partial<Record<GamepadButton, ControlTarget>> = {};
+  for (const [k, v] of Object.entries(flat)) {
+    if (k === "stick" || k === "aim" || typeof v !== "string") continue;
+    bindings[k as GamepadButton] = v;
+  }
+  return {
+    stick: (flat.stick as ControlsSpec["stick"]) ?? undefined,
+    aim: (flat.aim as AimSpec) ?? undefined,
+    bindings,
+  };
+}
+
+function targetKey(target: ControlTarget): string {
+  if (typeof target === "string") return target;
+  if ("touch" in target) return "touch:" + target.touch;
+  return "click:" + (Array.isArray(target.click) ? target.click.join("|") : target.click);
+}
+
 export class Controller {
   readonly game: Game;
+  readonly spec: ControlsSpec;
   private held = new Map<string, string>();
+  private targets = new Map<string, ControlTarget>();
+  private touchContacts = new Map<string, Contact>();
+  private nextTouchId = 0x7402;
   private x = .5;
   private y = .4;
   private vx = 0;
@@ -65,99 +103,115 @@ export class Controller {
   private raf = 0;
   private t = 0;
   private aim?: Contact;
-  private pack?: Contact;
 
-  constructor(game: Game) { this.game = game; }
+  constructor(game: Game) {
+    this.game = game;
+    this.spec = normalizeControlSpec(game);
+  }
 
-  // One physical button, stick direction or trigger per source. Releasing the stick cannot
-  // release a key still held via the D-pad or a trigger. Suppress Android auto-repeat too.
-  hold(source: string, action: string | undefined, down: boolean) {
+  // One physical button, stick direction, trigger or trial track per source.
+  hold(source: string, action: ControlTarget | undefined, down: boolean) {
     const previous = this.held.get(source);
     if (previous !== undefined) {
       if (down) return;
       this.held.delete(source);
-      if (previous && !this.has(previous)) this.send(previous, false);
+      if (previous && !this.has(previous)) {
+        const target = this.targets.get(previous) ?? previous;
+        this.send(previous, target, false);
+      }
     } else if (down && action) {
-      const duplicate = this.has(action);
-      this.held.set(source, action);
-      if (!duplicate) this.send(action, true);
+      const id = targetKey(action);
+      this.targets.set(id, action);
+      const duplicate = this.has(id);
+      this.held.set(source, id);
+      if (!duplicate) this.send(id, action, true);
     }
   }
 
-  private has(action: string) {
-    for (const v of this.held.values()) if (v === action) return true;
+  private has(id: string) {
+    for (const v of this.held.values()) if (v === id) return true;
     return false;
   }
 
-  private send(action: string, down: boolean) {
-    if (action === "KeyJ" && this.game.trial === "snowball") {
-      if (down) {
-        const target = document.querySelector<HTMLElement>("#sb-touch.on:not(.idle) .throw");
-        if (!target) return;
-        const b = target.getBoundingClientRect?.();
-        this.pack = { target, id: 0x7402, x: b?.width ? b.left + b.width/2 : innerWidth * .89,
-          y: b?.height ? b.top + b.height/2 : innerHeight * .89 };
-        touch(this.pack, "down");
-      } else if (this.pack) {
-        touch(this.pack, "up");
-        this.pack = undefined;
+  private send(id: string, target: ControlTarget, down: boolean) {
+    if (typeof target === "object") {
+      if ("click" in target) {
+        if (down) click(target.click);
+        return;
       }
-      return;
+      if ("touch" in target) {
+        if (down) {
+          const el = document.querySelector<HTMLElement>(target.touch);
+          if (!el) return;
+          const b = el.getBoundingClientRect?.();
+          const fb = target.fallback ?? [.89, .89];
+          const contact: Contact = {
+            target: el,
+            id: this.nextTouchId++,
+            x: b?.width ? b.left + b.width / 2 : innerWidth * fb[0],
+            y: b?.height ? b.top + b.height / 2 : innerHeight * fb[1],
+          };
+          this.touchContacts.set(id, contact);
+          touch(contact, "down");
+        } else {
+          const contact = this.touchContacts.get(id);
+          if (contact) {
+            this.touchContacts.delete(id);
+            touch(contact, "up");
+          }
+        }
+        return;
+      }
     }
-    switch (action) {
-      case "NextCar": if (down) click("#car-next"); return;
-      case "PrevCar": if (down) click("#car-prev"); return;
-      case "Mouse0": case "Mouse2": this.pointer(down ? "down" : "up", action === "Mouse0" ? 0 : 2); return;
+    switch (target) {
+      case "Mouse0": case "Mouse2":
+        this.pointer(down ? "down" : "up", target === "Mouse0" ? 0 : 2);
+        return;
       case "WheelUp": case "WheelDown":
         if (down) document.querySelector("canvas")?.dispatchEvent(new WheelEvent("wheel", {
-          deltaY: action === "WheelUp" ? -100 : 100, bubbles: true, cancelable: true,
+          deltaY: target === "WheelUp" ? -100 : 100, bubbles: true, cancelable: true,
           clientX: innerWidth * this.x, clientY: innerHeight * this.y,
         }));
         return;
-      default: key(action, down);
+      default:
+        key(target, down);
     }
   }
 
-  private menu() {
-    switch (this.game.trial) {
-      case "derby": return click("#resume") || click("#retry") || click("#start") || click("#play");
-      case "snowball": return click("#sb-resume") || click("#sb-again") || click("#sb-go");
-      case "drift": return click("#nd-hud .nd-overlay button.hit");
-      default: return false;
-    }
+  private menuConfirm() {
+    return this.spec.menuConfirm?.length ? click(this.spec.menuConfirm) : false;
   }
 
   input(e: PadEvent) {
     if (e.type === "cancel") { this.reset(); return; }
-    const controls = this.game.controls;
+    const bindings = this.spec.bindings ?? {};
     if (e.type === "button") {
       const button = e.code;
-      if (!Object.hasOwn(controls, button)) return;
-      if (e.down && (button === "a" || button === "start") && !this.held.has(button) && this.menu()) {
+      if (!Object.hasOwn(bindings, button)) return;
+      if (e.down && (button === "a" || button === "start") && !this.held.has(button) && this.menuConfirm()) {
         this.held.set(button, "");
         return;
       }
-      const action = controls[button];
-      this.hold(button, this.game.trial === "snowball" && action === "Mouse0" ? "KeyJ" : action, e.down);
+      this.hold(button, bindings[button], e.down);
       return;
     }
 
-    if (controls.stick !== "pointer") {
-      const arrow = controls.stick === "arrows";
+    if (this.spec.stick && this.spec.stick !== "pointer") {
+      const arrow = this.spec.stick === "arrows";
       this.direction("ls-up", arrow ? "ArrowUp" : "KeyW", -e.ly);
       this.direction("ls-down", arrow ? "ArrowDown" : "KeyS", e.ly);
       this.direction("ls-left", arrow ? "ArrowLeft" : "KeyA", -e.lx);
       this.direction("ls-right", arrow ? "ArrowRight" : "KeyD", e.lx);
     }
-    if (controls.aim === "arrows") {
+    if (this.spec.aim === "arrows") {
       this.direction("rs-up", "ArrowUp", -e.ry);
       this.direction("rs-down", "ArrowDown", e.ry);
       this.direction("rs-left", "ArrowLeft", -e.rx);
       this.direction("rs-right", "ArrowRight", e.rx);
       return;
     }
-    this.vx = curve(e.rx) || (controls.stick === "pointer" ? curve(e.lx) : 0);
-    this.vy = curve(e.ry) || (controls.stick === "pointer" ? curve(e.ly) : 0);
+    this.vx = curve(e.rx) || (this.spec.stick === "pointer" ? curve(e.lx) : 0);
+    this.vy = curve(e.ry) || (this.spec.stick === "pointer" ? curve(e.ly) : 0);
     if (!this.vx && !this.vy && this.aim) this.stopAim();
     if ((this.vx || this.vy) && !this.raf) {
       this.t = performance.now();
@@ -165,8 +219,12 @@ export class Controller {
     }
   }
 
-  private direction(source: string, key: string, value: number) {
-    this.hold(source, key, normalized(value) > (this.held.has(source) ? .26 : .46));
+  private direction(source: string, code: string, value: number) {
+    this.hold(source, code, normalized(value) > (this.held.has(source) ? .26 : .46));
+  }
+
+  private isRelativeAim(): boolean {
+    return this.spec.aim === "relative" || (typeof this.spec.aim === "object" && this.spec.aim.mode === "touch-zone");
   }
 
   private advance = () => {
@@ -175,7 +233,7 @@ export class Controller {
     const t = performance.now();
     const dt = Math.max(0, Math.min(50, t - this.t)) * .001;
     this.t = t;
-    if (this.game.controls.aim === "relative") {
+    if (this.isRelativeAim()) {
       this.look(this.vx * dt * 540, this.vy * dt * 420);
     } else {
       this.move(this.x + this.vx * dt * .75, this.y + this.vy * dt * .75 * innerWidth / innerHeight);
@@ -211,15 +269,23 @@ export class Controller {
   }
 
   private look(dx: number, dy: number) {
-    if (this.game.trial !== "snowball") return this.pointer("move", -1, dx, dy);
-    // Keep the virtual finger inside the right control zone. Lift and
-    // re-center for a continuous turn without a jump or pointer lock.
-    if (this.aim && (!this.aim.target.isConnected || this.aim.x + dx < innerWidth * .46 ||
-        this.aim.x + dx > innerWidth * .98 || this.aim.y + dy < 5 || this.aim.y + dy > innerHeight - 5)) this.stopAim();
+    const aim = this.spec.aim;
+    if (!aim || typeof aim === "string") return this.pointer("move", -1, dx, dy);
+    const [xMin, yMin, xMax, yMax] = aim.bounds ?? [.46, .01, .98, .99];
+    const [ox, oy] = aim.origin ?? [.72, .5];
+    if (this.aim && (
+      !this.aim.target.isConnected ||
+      this.aim.x + dx < innerWidth * xMin ||
+      this.aim.x + dx > innerWidth * xMax ||
+      this.aim.y + dy < Math.max(5, innerHeight * yMin) ||
+      this.aim.y + dy > Math.min(innerHeight - 5, innerHeight * yMax)
+    )) {
+      this.stopAim();
+    }
     if (!this.aim) {
-      const target = document.querySelector<HTMLElement>("#sb-touch.on:not(.idle) .zone.r");
+      const target = document.querySelector<HTMLElement>(aim.selector);
       if (!target) return;
-      this.aim = { target, id: 0x7401, x: innerWidth * .72, y: innerHeight * .5 };
+      this.aim = { target, id: 0x7401, x: innerWidth * ox, y: innerHeight * oy };
       touch(this.aim, "down");
     }
     touch(this.aim, "move", dx, dy);
@@ -257,12 +323,12 @@ export class Controller {
     this.cursor = undefined;
     if (this.capture) this.pointer("cancel", -1);
     this.stopAim(true);
-    if (this.pack) {
-      touch(this.pack, "cancel");
-      this.pack = undefined;
-    }
-    for (const action of new Set(this.held.values())) {
-      if (action && !action.startsWith("Mouse")) this.send(action, false);
+    for (const contact of this.touchContacts.values()) touch(contact, "cancel");
+    this.touchContacts.clear();
+    for (const id of new Set(this.held.values())) {
+      if (!id) continue;
+      const target = this.targets.get(id) ?? id;
+      if (typeof target === "string" && !target.startsWith("Mouse")) this.send(id, target, false);
     }
     this.held.clear();
   }

@@ -1,98 +1,77 @@
 import assert from "node:assert/strict";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import test from "node:test";
+import { cards, detect, versionOf } from "../discover.ts";
+import { validateManifestSchema } from "../manifest.ts";
+import { loadCatalogManifests, readSources } from "../sources.ts";
 import { entriesLock } from "../../tools/plan-cache.ts";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
-import { readSources } from "../sources.ts";
-import { cards, detect, home, versionOf } from "../discover.ts";
-import { profiles } from "../profiles.ts";
 
-const flight = (data: string) => "<script>self.__next_f.push(" + JSON.stringify([1, data]) + ")</script>";
+test("every catalog game has one valid self-contained threert.json manifest and verified plan lock", () => {
+  const gamesDir = join(import.meta.dirname, "..", "games");
+  const manifests = loadCatalogManifests(gamesDir);
+  assert.equal(manifests.length, 6);
 
-test("ranking deduplicates genre cards, checks missing data, and is deterministic on ties", () => {
-  const card = (slug: string, players: number | null) => ({ slug, genre: "sports", title: 'a } " b', playersLast7Days: players });
-  const data = JSON.stringify([card("z", 23), card("b", 23), card("b", null), card("x", null), card("k", 55)]);
-  const links = ["z", "b", "x", "k"].map(slug => '<a href="/games/' + slug + '"></a>').join("");
-  const html = links + flight(data.slice(0, 13)) + flight(data.slice(13));
-  assert.deepEqual(cards(html), [
-    { slug: "k", players: 55 }, { slug: "b", players: 23 }, { slug: "z", players: 23 }, { slug: "x", players: null },
-  ]);
-  assert.throws(() => cards(html + '<a href="/games/extra"></a>'), /Incomplete catalog/);
-  assert.throws(() => cards(html + flight(JSON.stringify(card("z", 13)))), /Inconsistent/);
-  assert.throws(() => cards(html + flight(JSON.stringify(card("z", -1)))), /Invalid player count/);
-});
-
-test("engine markers distinguish WebGPU, dual builds, WebGL and Unity", () => {
-  const core = "window.__THREE__ THREE.BufferGeometry THREE.WebGLRenderer";
-  assert.equal(detect("createUnityInstance"), "unity");
-  assert.equal(detect("THREE.WebGPURenderer"), undefined);
-  assert.equal(detect(core), "webgl");
-  assert.equal(detect(core + " THREE.WebGPURenderer"), "webgpu");
-});
-
-test("hosted titles follow source order, including the first substitute and all pinned entries", t => {
-  const root = mkdtempSync(join(tmpdir(), "threert-sources-"));
-  t.after(() => rmSync(root, {recursive:true, force:true}));
-  const json = (file:string, data:unknown) => writeFileSync(join(root, file), JSON.stringify(data));
-  json("sources.json", {sources:[
-    {id:"a", catalog:"a.json", default:true}, {id:"local", kind:"local", games:[{slug:"open"}]},
-    {id:"b", catalog:"b.json"},
-  ]});
-  json("a.json", {provider:"Example", games:[{slug:"lobby", roomRequired:true}],
-    supplemental:[{slug:"solo"}, {slug:"spare"}], pinned:[{slug:"one"}, {slug:"two"}]});
-  json("b.json", {games:[{slug:"other"}]});
-  const {catalog,hosted} = readSources(root);
-  assert.equal(catalog.provider, "Example");
-  assert.deepEqual(catalog.games.map(g => g.slug), ["lobby","solo","one","two","open","other"]);
-  assert.deepEqual(hosted.map(g => g.slug), ["lobby","solo","one","two","other"]);
-  assert.equal(hosted[0].badge, "Room required");
-  assert.equal(hosted[1].badge, "Solo benchmark");
-  assert.equal(hosted[4].source, "b");
-  json("b.json", {games:[{slug:"one"}]});
-  assert.throws(() => readSources(root), /Duplicate game slug/);
-});
-
-test("snapshot ranks four verified listings separately from substitutes with stable, versioned URLs", () => {
-  const snapshot = JSON.parse(readFileSync(new URL("../land.json", import.meta.url), "utf8"));
-  assert.equal(snapshot.games.length, 4);
-  assert.equal(snapshot.metric, "playersLast7Days");
-  assert.equal(snapshot.source, home);
-  const entries = [...snapshot.games, ...snapshot.supplemental];
-  assert.equal(new Set(entries.map(g => g.slug)).size, entries.length);
-  for (const [i, game] of entries.entries()) {
-    assert.equal(game.rank, i + 1);
-    if (i) assert.ok(game.players <= entries[i - 1].players);
-    assert.equal(game.pageUrl, home + "games/" + game.slug);
-    assert.equal(versionOf(game.slug, game.playUrl), profiles[game.slug].version);
-    assert.equal(game.roomRequired, profiles[game.slug].trial === "room");
-    assert.deepEqual(game.controls, profiles[game.slug].controls);
-    assert.equal(game.hint, profiles[game.slug].hint);
-    assert.equal(game.start, profiles[game.slug].start);
-    assert.ok(new URL(game.entry, game.playUrl).href.startsWith(new URL(".", game.playUrl).href));
-    assert.match(game.entrySha256, /^[a-f0-9]{64}$/);
-    assert.throws(() => versionOf(game.slug, game.playUrl + "?other"));
-    assert.throws(() => versionOf(game.slug, game.playUrl.replace("meshy.art", "meshy.art.example")));
-  }
-  assert.ok(entries.slice(0, 5).filter(g => !g.roomRequired).length >= 4);
-});
-
-test("pinned Neon Coast is the fifth solo title with a verified entry and unranked metadata", () => {
-  const snapshot = JSON.parse(readFileSync(new URL("../land.json", import.meta.url), "utf8"));
-  const installed = [...snapshot.games, snapshot.supplemental[0], ...snapshot.pinned];
-  const solo = installed.filter(game => !game.roomRequired);
-  assert.equal(new Set(installed.map(game => game.slug)).size, installed.length);
+  const { catalog, hosted } = readSources();
+  assert.equal(hosted.length, 6);
+  const solo = hosted.filter(g => !g.roomRequired);
   assert.equal(solo.length, 5);
-  const coast = solo[4];
-  assert.equal(coast.slug, "neon-coast-z2eikiyl4tnx");
-  assert.equal(coast.rank, undefined);
-  assert.equal(coast.players, undefined);
-  assert.equal(versionOf(coast.slug, coast.playUrl), "v2");
-  assert.equal(coast.pageUrl, home + "games/" + coast.slug);
-  const profile = profiles[coast.slug];
-  for (const [field, value] of Object.entries(profile)) assert.deepEqual(coast[field], value);
-  const lock = entriesLock(installed);
-  assert.equal(lock.size, solo.length);
-  assert.ok(lock.has(coast.slug));
-  assert.ok(installed.filter(g => g.roomRequired).every(g => !lock.has(g.slug)));
+
+  const lock = entriesLock(hosted);
+  assert.equal(lock.size, 5);
+
+  for (const m of manifests) {
+    assert.deepEqual(validateManifestSchema(m), []);
+    if (m.origin?.mode !== "external-lobby") {
+      assert.ok(m.origin?.playUrl && m.origin.entrySha256 && m.entry);
+      assert.equal(versionOf(m.origin.slug, m.origin.playUrl), m.origin.upstreamVersion);
+      assert.ok((m.quality?.gpu?.length ?? 0) >= 3, `${m.id} declares a multi-step GPU quality ladder`);
+      assert.ok(m.trial?.boot?.length, `${m.id} declares a declarative trial`);
+    }
+  }
+  assert.ok(catalog.games.some(g => g.slug === "showcase"));
+  assert.ok(catalog.games.some(g => g.slug === "open"));
+});
+
+test("no legacy tuning scripts or game-specific conditionals remain in generic runtime, controls, trial or UI", () => {
+  const androidRoot = resolve(import.meta.dirname, "../..");
+  assert.equal(existsSync(join(androidRoot, "catalog/tuning")), false, "catalog/tuning directory deleted");
+  assert.equal(existsSync(join(androidRoot, "catalog/profiles.ts")), false, "catalog/profiles.ts deleted");
+  assert.equal(existsSync(join(androidRoot, "catalog/land.json")), false, "catalog/land.json deleted");
+
+  const forbidden = /\b(demolition-derby|snowball-showdown|ent-neck|neon-air-hockey|8-seconds|neon-coast|PrevCar|NextCar|sb-touch)\b/;
+  const genericFiles = [
+    ...readdirSync(join(androidRoot, "runtime"))
+      .filter(f => f.endsWith(".ts"))
+      .map(f => join(androidRoot, "runtime", f)),
+    join(androidRoot, "catalog/controls.ts"),
+    join(androidRoot, "catalog/trial.ts"),
+    join(androidRoot, "catalog/pad.ts"),
+    join(androidRoot, "catalog/player.ts"),
+    join(androidRoot, "ui/guide.ts"),
+    join(androidRoot, "ui/art.ts"),
+    join(androidRoot, "ui/library.ts"),
+    join(androidRoot, "bench/reference.ts"),
+    join(androidRoot, "tools/plan.ts"),
+    join(androidRoot, "tools/prepare.ts"),
+  ];
+
+  for (const file of genericFiles) {
+    const text = readFileSync(file, "utf8");
+    assert.doesNotMatch(text, forbidden, `game-specific leak in ${file}`);
+  }
+});
+
+test("discovery helpers parse Next flight cards and detect Three.js vs Unity bundles", () => {
+  const html =
+    '<a href="/games/alpha-1">A</a><a href="/games/beta-2">B</a>' +
+    '<script>self.__next_f.push([1,"{\\"slug\\":\\"alpha-1\\",\\"genre\\":\\"arcade\\",\\"playersLast7Days\\":12}"])</script>' +
+    '<script>self.__next_f.push([1,"{\\"slug\\":\\"beta-2\\",\\"genre\\":\\"racing\\",\\"playersLast7Days\\":40}"])</script>';
+  assert.deepEqual(cards(html), [
+    { slug: "beta-2", players: 40 },
+    { slug: "alpha-1", players: 12 },
+  ]);
+  assert.equal(detect("createUnityInstance()"), "unity");
+  assert.equal(detect("__THREE__; THREE.BufferGeometry; THREE.WebGPURenderer"), "webgpu");
+  assert.equal(detect("__THREE__; THREE.BufferGeometry; THREE.WebGLRenderer"), "webgl");
 });

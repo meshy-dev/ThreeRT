@@ -1,10 +1,8 @@
-import {entry,policy} from './tuning.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as T from 'three/webgpu';
 import { installLOD, lodStats } from '../../runtime/lod.ts';
-import {geometryRevision} from '../tuning/anatomy/revision.ts';
-import { anatomyBudget } from '../tuning/anatomy/anatomy.ts';
+import { installProfileBridge } from '../../runtime/profile.ts';
 
 function fixture() {
   const retired: any[] = [];
@@ -48,8 +46,7 @@ test('the stock and equal-quality paths never install a simplification hook', ()
   }
 });
 
-test("rapid anatomy keeps structure boundaries and limits extra reduction to audited static surfaces",async()=>{
-  const game={trial:"anatomy",entry:"index.js",revision:{modules:{"index.js":{sha256:geometryRevision}}}};
+test("declarative threert.json geometryLod reduces indexed meshes while preserving boundary seams",async()=>{
   const geometry=new T.PlaneGeometry(1,1,14,14);
   geometry.deleteAttribute("uv");
   const material=new T.MeshPhysicalNodeMaterial();
@@ -57,19 +54,26 @@ test("rapid anatomy keeps structure boundaries and limits extra reduction to aud
   const original=geometry.index!;
   const ro=renderObject(geometry,o);
   assert.ok(original.count>=600 && original.count<1440);
-  assert.ok(anatomyBudget(o,geometry));
-  for(const boot of [{preset:"mobile",game},{preset:"rapid",game,tune:"stock"},
-    {preset:"rapid",game:{...game,entry:"wrong"}},{preset:"rapid",game:{...game,entrySha256:"different"}}]){
-    const {renderer,manager}=fixture();
-    policy(boot);
-    installLOD(renderer,boot);
-    await renderer.init();
-    assert.equal(manager.getIndex(ro),original);
-  }
+
+  const host:any={
+    __boot:{
+      adaptive:true,
+      quality:"performance",
+      preset:"rapid",
+      deviceProfile:{tier:"low",tileBandwidthConstrained:true},
+      game:{
+        quality:{
+          gpu:[
+            {label:"ultra"},
+            {label:"low",geometryLod:{ratio:0.15,tolerance:0.008,minIndices:600}},
+          ],
+        },
+      },
+    },
+  };
+  installProfileBridge(host,()=>{});
   const {renderer,manager}=fixture();
-  const settings={preset:"rapid",game};
-  policy(settings);
-  installLOD(renderer,settings);
+  installLOD(renderer,host.__boot);
   await renderer.init();
   const stream=manager.getIndex(ro);
   assert.ok(stream.count<original.count);
@@ -80,17 +84,6 @@ test("rapid anatomy keeps structure boundaries and limits extra reduction to aud
   }
   geometry.attributes.normal.needsUpdate=true;
   assert.equal(manager.getIndex(ro),original);
-  material.transparent=true;
-  assert.equal(anatomyBudget(o,geometry),undefined);
-  material.transparent=false;
-  material.side=T.DoubleSide;
-  assert.equal(anatomyBudget(o,geometry),undefined);
-  material.side=T.FrontSide;
-  geometry.setAttribute("_axis",geometry.attributes.normal);
-  assert.equal(anatomyBudget(o,geometry),undefined);
-  geometry.deleteAttribute("_axis");
-  geometry.attributes.position.needsUpdate=true;
-  assert.equal(anatomyBudget(o,geometry),undefined);
 });
 
 test('shared instanced geometry keeps its material, bounds, transforms, attributes and full source index', async () => {

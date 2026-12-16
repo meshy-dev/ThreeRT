@@ -1,0 +1,94 @@
+{
+  "schemaVersion": 1,
+  "id": "land.meshy.ent_neck_dissection",
+  "aliases": ["anatomy"],
+  "name": "ENT Neck Dissection – Surgical Anatomy",
+  "shortName": "ENT Anatomy",
+  "author": "coebert",
+  "genre": "simulation",
+  "version": "1.0.0",
+  "entry": "assets/index-DSOFI6Fm.js",
+  "cover": { "motif": "anatomy" },
+  "origin": {
+    "slug": "ent-neck-dissection-surgical-anatomy-xk34wvlnvxid",
+    "upstreamVersion": "v1",
+    "rank": 3,
+    "players": 478,
+    "multiplayer": false,
+    "pageUrl": "https://meshy.land/games/ent-neck-dissection-surgical-anatomy-xk34wvlnvxid",
+    "playUrl": "https://ent-neck-dissection-surgical-anatomy-xk34wvlnvxid.meshy.art/landing-assets/3d-games/ent-neck-dissection-surgical-anatomy-xk34wvlnvxid/v1/index.html",
+    "entrySha256": "c7964bae1368937bc67f6960a21ceb1c2d830e9aca1c5a83865eb7412e9b7e0b",
+    "renderer": "webgpu",
+    "pinnedAssets": ["things.json", "assets.json"]
+  },
+  "input": {
+    "gamepad": { "needs": ["input.buttons"] },
+    "touch": { "needs": ["input.touch"], "controls": "page" }
+  },
+  "controls": {
+    "stick": "arrows",
+    "aim": "pointer",
+    "bindings": {
+      "up": "ArrowUp",
+      "down": "ArrowDown",
+      "left": "ArrowLeft",
+      "right": "ArrowRight",
+      "a": "Space",
+      "x": "KeyL",
+      "y": "Mouse0",
+      "r2": "Mouse0",
+      "l2": "Mouse2",
+      "l1": "WheelDown",
+      "r1": "WheelUp",
+      "start": "Space"
+    }
+  },
+  "guide": {
+    "hint": "A plays · D-pad steps · X toggles labels · Hold RT and move right stick to orbit",
+    "start": "Wait for the anatomy model, then press A. Use LB and RB to zoom. Hold LT to pan.",
+    "rows": [
+      ["A / Start", "Play or pause timeline"],
+      ["D-pad / Left stick", "Previous / next surgical step"],
+      ["X", "Toggle labels"],
+      ["Right stick + RT", "Orbit camera"],
+      ["Right stick + LT", "Pan camera"],
+      ["LB / RB", "Zoom out / in"]
+    ]
+  },
+  "quality": {
+    "gpu": [
+      { "label": "ultra", "post": "full", "shadows": "full", "localLights": 6 },
+      { "label": "high", "post": "full", "shadows": "stable", "localLights": 3 },
+      { "label": "medium", "post": "inline-tonemap", "shadows": "stable", "rasterQuality": "performance", "localLights": 2, "detailPixels": 6,
+        "geometryLod": { "ratio": 0.3, "tolerance": 0.008, "minIndices": 600 }, "shaderFastMath": true },
+      { "label": "low", "post": "inline-tonemap", "shadows": "off", "rasterQuality": "performance", "localLights": 1, "detailPixels": 10,
+        "geometryLod": { "ratio": 0.2, "tolerance": 0.008, "minIndices": 600 }, "staticBatching": true, "shaderFastMath": true }
+    ]
+  },
+  "trial": {
+    "waitHidden": "#loading",
+    "waitBodyNotMatching": "Preparing the procedure|Loading anatomy",
+    "boot": [
+      {
+        "label": "Timeline running",
+        "click": ".ent .tl .top button:nth-child(2)",
+        "waitMs": 500,
+        "activeWhen": { "selector": ".ent .tl .row2", "pattern": "^(0:0[1-9]|0:[1-5]\\d|1:[012]\\d)" },
+        "retryAfterMs": 2800,
+        "timeoutMs": 15000
+      }
+    ],
+    "retry": [
+      {
+        "whenText": { "selector": ".ent .tl .top button:nth-child(2)", "pattern": "▶|^Play" },
+        "click": ".ent .tl .top button:nth-child(2)",
+        "cooldownMs": 600,
+        "countRound": true
+      }
+    ],
+    "loop": [
+      { "kind": "pointer-orbit", "centerX": 0.59, "centerY": 0.38, "ampX": 0.075, "ampY": 0.032, "freqX": 1.4, "freqY": 0.7 },
+      { "kind": "key", "target": "Mouse0", "periodSec": 6, "startSec": 0, "endSec": 4 }
+    ]
+  }
+}

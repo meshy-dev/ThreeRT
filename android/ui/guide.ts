@@ -11,7 +11,7 @@ export function description(quality: Quality) {
   }
 }
 
-interface Guide {
+export interface Guide {
   title: string;
   intro: string;
   rows: [string, string][];
@@ -34,27 +34,64 @@ export function hint(game: Game, admission?: Admission) {
   const host = lobby(game);
   if (host) return "Two signed-in friends required · Opens " + host + " in your browser";
   if (admission?.ok && admission.scheme === "touch" && game.input) return "Plays by touch · " + byTouch(game);
-  return game.hint || "";
+  return game.guide?.hint || game.hint || "";
 }
 
 const buttons: Record<string, string> = {
-  a: "A", b: "B", x: "X", y: "Y", l1: "LB", r1: "RB", l2: "LT", r2: "RT", start: "Start",
+  a: "A", b: "B", x: "X", y: "Y", l1: "LB", r1: "RB", l2: "LT", r2: "RT", start: "Start", select: "Select",
 };
 
-/** The Controls guide. By touch it leads with the touch controls, then the
- * controller's buttons when there is a controller: it keeps working. */
+function humanAction(code: string): string {
+  switch (code) {
+    case "Mouse0": return "Primary action";
+    case "Mouse2": return "Secondary drag";
+    case "WheelUp": return "Zoom in";
+    case "WheelDown": return "Zoom out";
+    case "Escape": return "Pause or back";
+    case "Enter": return "Start or confirm";
+    case "Space": return "Action";
+    default:
+      return code.startsWith("Key") ? code.slice(3) + " key" : code;
+  }
+}
+
+function deriveRowsFromControls(controls?: Record<string, string>): [string, string][] {
+  if (!controls) return [];
+  const rows: [string, string][] = [];
+  if (controls.stick) {
+    rows.push(["Left stick", controls.stick === "pointer" ? "Move pointer" : "Move / steer"]);
+  }
+  if (controls.aim) {
+    rows.push(["Right stick", controls.aim === "relative" ? "Look / aim" : "Move pointer"]);
+  }
+  const grouped = new Map<string, string[]>();
+  for (const [key, label] of Object.entries(buttons)) {
+    const target = controls[key];
+    if (!target) continue;
+    const list = grouped.get(target) ?? [];
+    list.push(label);
+    grouped.set(target, list);
+  }
+  for (const [target, glyphs] of grouped) {
+    rows.push([glyphs.join(" / "), humanAction(target)]);
+  }
+  return rows;
+}
+
+/** The Controls guide. Driven purely by `threert.json` `guide` and `controls` data with zero per-game switches. */
 export function guideFor(game: Game, admission?: Admission, capabilities?: readonly string[]): Guide {
-  const guide = controllerGuide(game);
+  const startText = game.guide?.start || game.start || "";
+  const guide = controllerGuide(game, startText);
   if (!admission?.ok || admission.scheme !== "touch" || !game.input || game.roomRequired) return guide;
   const pad = !capabilities || capabilities.includes("input.buttons");
   return {
     title: "How to play",
-    intro: byTouch(game) + "." + (pad && game.start ? " With the controller: " + game.start : ""),
+    intro: byTouch(game) + "." + (pad && startText ? " With the controller: " + startText : ""),
     rows: [["Touch", byTouch(game)], ...(pad ? guide.rows : [])],
   };
 }
 
-function controllerGuide(game: Game): Guide {
+function controllerGuide(game: Game, startText: string): Guide {
   if (game.roomRequired) return {
     title: "Official lobby",
     intro: "Both players must sign in. The browser handles graphics for this external game.",
@@ -89,57 +126,13 @@ function controllerGuide(game: Game): Guide {
     ],
   };
 
-  const controls = game.controls || {};
-  const rows: Guide["rows"] = [];
-  const add = (key: string, action: string) => { if (key) rows.push([key, action]); };
-  // Resolve action aliases from the shipped gamepad map. A title may expose
-  // the same action on a shoulder button, trigger and face button.
-  const bound = (action: string) => Object.keys(buttons)
-    .filter(b => controls[b] === action).map(b => buttons[b]).join(" / ");
-  const stick = controls.stick ? "Left stick" : "";
-  const aim = controls.aim ? "Right stick" : "";
-  switch (game.trial) {
-    case "coast":
-      add(bound("Enter"), "Start race");
-      add(stick, "Steer");
-      add(bound("KeyW") + " / " + bound("KeyS"), "Accelerate / brake");
-      add(bound("Space"), "Handbrake drift");
-      add(bound("ShiftLeft"), "Nitro");
-      add(bound("Escape"), "Pause or return");
-      break;
-    case "derby":
-      add(bound("Space"), "Start, boost or resume");
-      add(stick, "Steer");
-      add(bound("KeyW"), "Accelerate");
-      add(bound("KeyS"), "Brake");
-      if (bound("PrevCar") && bound("NextCar")) add(bound("PrevCar") + " / " + bound("NextCar"), "Browse cars");
-      add(bound("Escape"), "Pause");
-      break;
-    case "snowball":
-      add(bound("Space"), "Start or break ice");
-      add(stick, "Move");
-      add(aim, "Aim");
-      add(bound("KeyJ"), "Hold to pack, release to throw");
-      add(bound("KeyV"), "Switch camera");
-      add(bound("Escape"), "Pause");
-      break;
-    case "anatomy":
-      add(bound("Space"), "Play the sequence");
-      if (controls.left && controls.right) add("D-pad", "Step through the model");
-      add(bound("KeyL"), "Toggle labels");
-      if (controls.r2 === "Mouse0" && aim) add("RT + right stick", "Orbit");
-      if (controls.l2 === "Mouse2" && aim) add("LT + right stick", "Pan");
-      if (bound("WheelDown") && bound("WheelUp")) add(bound("WheelDown") + " / " + bound("WheelUp"), "Zoom out / in");
-      break;
-    case "bull":
-      add(bound("Space"), "Open gate or close results");
-      add(stick, "Follow the rope hand");
-      if (controls.left && controls.right) add("D-pad", "Balance in four directions");
-      add(bound("KeyV"), "Change camera");
-      break;
-  }
-  if (!rows.length) {
-    for (const line of game.hint?.split(/\s*·\s*/) || []) rows.push(["", line]);
-  }
-  return { title: "How to play", intro: game.start || "Press A to get started.", rows };
+  const rows = game.guide?.rows?.length
+    ? [...game.guide.rows]
+    : deriveRowsFromControls(game.controls);
+
+  return {
+    title: "How to play",
+    intro: startText || game.guide?.hint || game.hint || "Launch with A.",
+    rows: rows.length ? rows : [["A", "Start"]],
+  };
 }

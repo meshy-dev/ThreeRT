@@ -4,7 +4,8 @@ import {composition} from '../runtime/composition.ts';
 import {defaults,installEnvironment,reducedLighting,singleView,workload} from '../runtime/budget.ts';
 import {scenePressure,highPressure} from '../runtime/pressure.ts';
 import {limitSampling} from '../runtime/draw-budget.ts';
-import {entry,policy} from '../catalog/test/tuning.ts';
+import {installProfileBridge} from '../runtime/profile.ts';
+import {readSources} from '../catalog/sources.ts';
 
 function mock(){
   let original=0,direct=0,compiled=0;
@@ -187,19 +188,17 @@ test('automatic geometry limits respond to missed frames, recover slowly and ign
   assert.deepEqual(base,defaults);
 });
 
-test('Auto uses reviewed limits when available and falls back without a matching revision',()=>{
-  const game=entry('coast');
-  const setup={...boot, game, quality:"auto"};
-  const normal=policy(setup).drawLimits!;
-  assert.deepEqual(normal,policy({...setup,quality:"quality"}).drawLimits);
-  assert.ok(normal.detailPixels<policy({...setup,quality:"performance"}).drawLimits!.detailPixels);
-  normal.detailPixels=0;
-  assert.ok(policy(setup).drawLimits!.detailPixels>0);
-  assert.equal(policy({...setup,generic:true}).drawLimits,undefined);
-  for (const digest of ['unknown','constructor','']){
-    const other={...game,trial:'coast',revision:{modules:{fixture:{sha256:digest}}}};
-    assert.equal(policy({...setup,game:other}).drawLimits,undefined);
-  }
+test('Auto uses declarative threert.json quality limits and skips them when generic=true',()=>{
+  const coast=readSources().hosted.find(g=>g.aliases?.includes('coast'))!;
+  const runPolicy=(overrides:Record<string,unknown>)=>{
+    const host:any={__boot:{...boot,deviceProfile:{tier:'low',tileBandwidthConstrained:true},game:coast,quality:'auto',...overrides}};
+    installProfileBridge(host,()=>{});
+    return host.__boot.renderPolicy;
+  };
+  const normal=runPolicy({quality:'auto'}).drawLimits!;
+  assert.deepEqual(normal,runPolicy({quality:'quality'}).drawLimits);
+  assert.ok(normal.detailPixels<runPolicy({quality:'performance'}).drawLimits!.detailPixels);
+  assert.equal(runPolicy({generic:true}),undefined);
 });
 
 test('high and ultra presets preserve full RenderPipeline, shadows, IBL and stagger dynamic CubeCamera updates',()=>{

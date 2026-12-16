@@ -319,7 +319,43 @@ export function installRenderer(post:Notify=(m)=>host.__androidPost?.(JSON.strin
   }
   host.__threeRTGraph=composition(host.__boot,post);
   if(host.__boot?.adaptive)host.__threeRTEnvironment=installEnvironment;
-  host.__threeRTMesh=(Mesh:any)=>{installRaycast({Mesh},host.__boot);return Mesh;};
+  // Unpack padded normalized InterleavedBufferAttributes when a glTF geometry
+  // carries custom CPU-animation channels (`_*`) that read `.array` directly.
+  function unpackNormalizedChannels(geometry:any){
+    const attrs=geometry?.attributes;
+    const pos=attrs?.position;
+    if(!geometry?.isBufferGeometry||!pos?.isBufferAttribute||pos.isInterleavedBufferAttribute||
+       !(pos.array instanceof Float32Array)||pos.count<1||pos.count>65536)return;
+    const names=Object.keys(attrs);
+    if(!names.some(k=>k.startsWith('_')))return;
+    for(const name of names){
+      const a=attrs[name];
+      if(a?.isInterleavedBufferAttribute&&a.normalized&&a.offset===0&&
+         a.count===pos.count&&a.data?.stride===a.itemSize+1&&
+         (a.itemSize===1||a.itemSize===3)&&
+         (a.array instanceof Int16Array||a.array instanceof Uint16Array)){
+        const values=new Float32Array(pos.count*a.itemSize);
+        for(let i=0,k=0;i<pos.count;i++){
+          values[k++]=a.getX(i);
+          if(a.itemSize===3){values[k++]=a.getY(i);values[k++]=a.getZ(i);}
+        }
+        const unpacked=new pos.constructor(values,a.itemSize,false);
+        unpacked.name=a.name;
+        if(a.data?.usage)unpacked.setUsage(a.data.usage);
+        geometry.setAttribute(name,unpacked);
+      }
+    }
+  }
+  host.__threeRTMesh=(Mesh:any)=>{
+    class AdaptedMesh extends Mesh {
+      constructor(geometry?:any,material?:any){
+        unpackNormalizedChannels(geometry);
+        super(geometry,material);
+      }
+    }
+    installRaycast({Mesh:AdaptedMesh},host.__boot);
+    return AdaptedMesh;
+  };
   host.__threeRTConfigure=configure;
   host.__threeRTCreateRenderer=create;
 }

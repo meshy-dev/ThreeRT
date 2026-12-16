@@ -5,9 +5,8 @@ import * as TSL from 'three/src/Three.TSL.js';
 import {clusterIndices} from '../../raster/js/clusters.ts';
 import {visibleInstances} from '../../raster/js/instances.ts';
 import {unlitColor} from '../../raster/js/unlit.ts';
-import {primeEffects} from '../runtime/draw-budget.ts';
+import {prepareDraws,primeEffects} from '../runtime/draw-budget.ts';
 import {simplifyBaseLayer} from '../runtime/base-layer.ts';
-import {simplifyFacade} from '../catalog/tuning/facade.ts';
 
 test('heavy procedural base layers retain the authored mask, overlay and emission',()=>{
   const paint=TSL.attribute('color','vec3'),mask=TSL.uniform(.1),top=TSL.vec3(.1,.2,.3);
@@ -28,26 +27,47 @@ test('heavy procedural base layers retain the authored mask, overlay and emissio
     assert.equal(simplifyBaseLayer({...source,...change},object),false);
 });
 
-test('a profiled facade uses a local TSL view and retains the live emission uniform',()=>{
-  const profile={objects:['blocks'],ground:3.5,columnWidth:2.5,floorHeight:3};
-  const color=TSL.attribute('color','vec3');
-  const intensity=TSL.uniform(.8);
-  const source={isMeshStandardNodeMaterial:true,depthTest:true,depthWrite:true,
-    colorNode:color.mul(.5),emissiveNode:color.mul(intensity),normalNode:{}};
-  const object={isMesh:true,name:'blocks',geometry:{attributes:{
-    position:{itemSize:3},normal:{itemSize:3},color:{itemSize:3}}}};
-  const view=Object.create(source);
-  assert.equal(simplifyFacade(view,object,profile),true);
-  assert.equal(view.emissiveNode.bNode,intensity);
-  assert.notEqual(view.colorNode,source.colorNode);
-  assert.ok(source.normalNode);
-  assert.equal(view.normalNode,null);
-  for(const change of [{transparent:true},{alphaTest:.3},{alphaTestNode:{}},{depthNode:{}},
-    {vertexNode:{}},{map:{}},{positionNode:{}},{emissiveNode:{}},{isMeshPhysicalNodeMaterial:true}]){
-    assert.equal(simplifyFacade({...source,...change},object,profile),false);
-  }
-  assert.equal(simplifyFacade(view,{...object,name:'traffic'},profile),false);
-  assert.equal(simplifyFacade(view,object,{...profile,ground:0}),false);
+test('declarative omitDecorations supports exact names, prefix wildcards and live gpuLevel updates',()=>{
+  const drawn:string[]=[];
+  const renderer:any={
+    domElement:{height:540},
+    getRenderTarget:()=>null,
+    library:{fromMaterial:(m:any)=>m},
+    drawingPipeline:{_frustum:new THREE.Frustum(),finishRenderList:(l:any)=>l},
+    _renderObjects:(rows:any[])=>{drawn.push(...rows.map(r=>r.object.name));},
+  };
+  const limits:any={
+    detailPixels:0,instancePixels:0,reflectionHz:0,probeHz:0,localLights:2,particleLayers:1,
+    omitDecorations:['gulls','coat layer 1'],
+  };
+  const filter=prepareDraws(renderer,limits);
+  const scene=new THREE.Scene();
+  const camera=new THREE.PerspectiveCamera(60,1.7,.1,100);
+  camera.position.set(0,0,10);
+  camera.updateMatrixWorld();
+  camera.updateProjectionMatrix();
+  const make=(name:string,skinned=false)=>{
+    const g=new THREE.BoxGeometry(2,2,2);
+    g.computeBoundingSphere();
+    const m=new THREE.MeshBasicMaterial();
+    const o:any=skinned?new THREE.SkinnedMesh(g,m):new THREE.Mesh(g,m);
+    o.name=name;
+    o.frustumCulled=false;
+    return {object:o,geometry:g,material:m};
+  };
+  const rows=[make('hero'),make('gulls'),make('coat layer 1',true),make('coat layer 4',true)];
+  filter.enter(scene,camera,2,false);
+  renderer._renderObjects(rows,camera,scene,{});
+  filter.exit();
+  assert.deepEqual(drawn,['hero','coat layer 4']);
+
+  // Live quality step update: wildcard strips all coat layers without recreating filter.
+  drawn.length=0;
+  limits.omitDecorations=['gulls','coat layer *'];
+  filter.enter(scene,camera,3,false);
+  renderer._renderObjects(rows,camera,scene,{});
+  filter.exit();
+  assert.deepEqual(drawn,['hero']);
 });
 
 test('a private cluster stream is view-local and source edits and disposal invalidate it',()=>{
@@ -148,7 +168,7 @@ test('prewarms a bounded set of simple effects with no draw or scene mutation',(
   const renderer={getRenderTarget:()=>null,_compilationPromises:null,
     _createObjectPipeline:(...args:any[])=>calls.push(args)};
   const rows=[{material:ready.material,clippingContext:clip}];
-  primeEffects(renderer,scene,camera,lights,rows,new Set());
+  primeEffects(renderer,scene,camera,lights,rows,()=>false);
   assert.equal(calls.length,16);
   assert.deepEqual(calls[0],[pool,pool.material,scene,camera,lights,null,clip,null]);
   assert.ok(calls.every(args=>args[0]!==ready&&args[0]!==hidden&&args[0]!==hook));

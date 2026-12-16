@@ -1,0 +1,98 @@
+{
+  "schemaVersion": 1,
+  "id": "land.meshy.neon_coast",
+  "aliases": ["coast"],
+  "name": "Neon Coast",
+  "shortName": "Neon Coast",
+  "author": "robin",
+  "genre": "arcade",
+  "version": "2.0.0",
+  "entry": "assets/index-C0SwOS4Q.js",
+  "cover": { "motif": "coast" },
+  "origin": {
+    "slug": "neon-coast-z2eikiyl4tnx",
+    "upstreamVersion": "v2",
+    "rank": 6,
+    "multiplayer": false,
+    "pageUrl": "https://meshy.land/games/neon-coast-z2eikiyl4tnx",
+    "playUrl": "https://neon-coast-z2eikiyl4tnx.meshy.art/landing-assets/3d-games/neon-coast-z2eikiyl4tnx/v2/index.html",
+    "entrySha256": "53b7ce5276395a3cda298ece1dce05590b1266f0bda5ef7ac218ddb843b3cbfa",
+    "renderer": "webgpu",
+    "pinnedAssets": ["assets.json"]
+  },
+  "input": {
+    "gamepad": { "needs": ["input.buttons"] },
+    "touch": { "needs": ["input.touch"], "controls": "page" }
+  },
+  "controls": {
+    "stick": "wasd",
+    "aim": "pointer",
+    "bindings": {
+      "up": "KeyW",
+      "down": "KeyS",
+      "left": "KeyA",
+      "right": "KeyD",
+      "a": "Enter",
+      "start": "Enter",
+      "b": "Escape",
+      "x": "Space",
+      "y": "ShiftLeft",
+      "l1": "KeyQ",
+      "r1": "KeyE",
+      "l2": "KeyS",
+      "r2": "KeyW"
+    }
+  },
+  "guide": {
+    "hint": "A starts · Left stick steers · RT accelerates · LT brakes · X drifts · Y boosts",
+    "start": "Press A to start a three-lap time attack. Steer with the left stick. Hold RT for gas, LT to brake, X to drift or Y for nitro.",
+    "rows": [
+      ["A / Start", "Start race"],
+      ["Left stick", "Steer"],
+      ["RT / LT", "Accelerate / brake"],
+      ["X", "Handbrake drift"],
+      ["Y", "Nitro"],
+      ["B", "Pause or return"]
+    ]
+  },
+  "quality": {
+    "gpu": [
+      { "label": "ultra", "post": "full", "shadows": "full", "localLights": 8, "reflectionHz": 60, "probeHz": 15, "detailPixels": 4, "instancePixels": 6 },
+      { "label": "high", "post": "full", "shadows": "stable", "localLights": 4, "reflectionHz": 15, "probeHz": 0, "detailPixels": 8, "instancePixels": 10 },
+      { "label": "medium", "post": "full", "shadows": "stable", "localLights": 1, "reflectionHz": 0, "probeHz": 0, "detailPixels": 12, "instancePixels": 16, "particleLayers": 1.5,
+        "omitObjects": ["roof plant", "roof turbines", "cords", "alley fittings", "gulls", "pennants", "coast fittings", "roof lights", "steam", "fires"] },
+      { "label": "low", "post": "inline-tonemap", "shadows": "off", "rasterQuality": "standard", "localLights": 1, "reflectionHz": 0, "probeHz": 0, "detailPixels": 16, "instancePixels": 20, "particleLayers": 0.9,
+        "omitObjects": ["roof plant", "roof turbines", "cords", "alley fittings", "gulls", "flags", "pennants", "coast fittings", "facade trims", "roof lights", "steam", "fires", "lamp beams", "wall lanterns"] }
+    ]
+  },
+  "trial": {
+    "waitHidden": "#loading",
+    "boot": [
+      {
+        "label": "Starting time attack",
+        "whenExists": ".nc .race .total",
+        "press": "Enter",
+        "waitMs": 250
+      },
+      {
+        "label": "Race clock running and car moving",
+        "release": "Enter",
+        "press": "KeyW",
+        "activeWhen": [
+          { "selector": ".nc .race .total", "pattern": "^\\d+:\\d{2}\\.\\d{2}$" },
+          { "selector": ".nc .race .total", "pattern": "[1-9]" },
+          { "selector": ".nc .speed b", "nonZeroNumber": true }
+        ],
+        "timeoutMs": 8000
+      }
+    ],
+    "loop": [
+      { "kind": "key", "target": "KeyW" },
+      { "kind": "key", "target": "KeyD", "periodSec": 60, "startSec": 5.82, "endSec": 6.64 }
+    ],
+    "telemetry": {
+      "clockSelector": ".nc .race .total",
+      "speedSelector": ".nc .speed b"
+    }
+  }
+}

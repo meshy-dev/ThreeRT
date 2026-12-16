@@ -1,6 +1,6 @@
 // Exercise the same JSC/native bridge as the catalog, using synthetic data.
 import {Box3, BoxGeometry, BufferAttribute, BufferGeometry, Matrix4, Mesh, PlaneGeometry, Raycaster, Vector3} from 'three';
-import {geometryKernels,geometryStats} from '../../catalog/tuning/anatomy/geometry.ts';
+import {geometryKernels,geometryStats} from '../../runtime/geometry.ts';
 
 function check(value:unknown,message:string):asserts value {
   if (!value) throw Error(message);

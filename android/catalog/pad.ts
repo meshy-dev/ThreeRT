@@ -61,4 +61,6 @@ export function installPad(host: Host, game: Game) {
 }
 
 const host = globalThis as Host;
-if (host.__boot?.game?.controls) installPad(host, host.__boot.game);
+if (host.__boot?.game && (host.__boot.game.controlSpec || host.__boot.game.controls || host.__boot.game.trialSpec)) {
+  installPad(host, host.__boot.game);
+}

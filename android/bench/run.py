@@ -23,7 +23,7 @@ else:
 PACKAGE = "dev.threert.play"
 ACTIVITY = PACKAGE + "/.MainActivity"
 PREVIEW = "dev.threert.preview"
-CATALOG = Path(__file__).resolve().parents[1] / "catalog" / "land.json"
+CATALOG = Path(__file__).resolve().parents[1] / "catalog" / "games"
 HEIGHTS = (540, 720, 900, 1080)
 # Native FrameBudget steps, including sizes below the launcher's lowest cap.
 AUTO_HEIGHTS = (324, 360, 414, 468, 540, 594, 648, 720, 810, 900, 990, 1080)
@@ -34,7 +34,6 @@ PRESETS = ("original", "ultra", "high", "lod", "mobile", "rapid")
 VARIANTS = ("web", "stock", "original", "handheld")
 ADAPTIVE = {"auto": 0, "generic": 0, "pace30": 30, "pace60": 60}
 HANDHELD = ("handheld", "handheld-stock", "handheld-bridge", *ADAPTIVE)
-PROFILES = CATALOG.parent / "tuning" / "profiles.json"
 BRIDGE = ("bridge", "handheld-bridge")
 MAX_SEED = 2147483647
 STATS = "files/metrics.json"
@@ -101,22 +100,60 @@ def options(argv=None):
     return args
 
 
-def handheld_preset(profiles, digest, variant):
-    profile = profiles.get(digest) if variant != "generic" else None
-    if not profile:
+def load_catalog(path: Path):
+    """Load either a directory of <slug>/threert.json manifests or a single JSON file."""
+    if path.is_dir():
+        manifests = []
+        raw_blobs = []
+        for sub in sorted(p for p in path.iterdir() if p.is_dir() and not p.name.startswith(".")):
+            mfile = sub / "threert.json"
+            if not mfile.is_file():
+                continue
+            blob = mfile.read_bytes()
+            raw_blobs.append(blob)
+            m = json.loads(blob)
+            origin = m.get("origin") or {}
+            external = origin.get("mode") == "external-lobby"
+            manifests.append(dict(
+                id=m["id"],
+                slug=origin.get("slug", m["id"]),
+                aliases=m.get("aliases", []),
+                title=m["name"],
+                version=origin.get("upstreamVersion", m["version"]),
+                entrySha256=origin.get("entrySha256", ""),
+                renderer=origin.get("renderer", "webgpu"),
+                roomRequired=external,
+                rank=origin.get("rank", 999),
+                quality=m.get("quality"),
+                hasTrial=bool(m.get("trial")),
+            ))
+        manifests.sort(key=lambda g: (g["rank"], g["id"]))
+        return {"games": manifests}, b"".join(raw_blobs)
+    blob = path.read_bytes()
+    return json.loads(blob), blob
+
+
+def handheld_preset(game, variant):
+    if variant == "generic" or not game.get("quality"):
         return "mobile"
-    mode = {"pace30": "quality", "pace60": "performance"}.get(variant, profile["auto"])
-    return profile[mode]
+    gpu = (game.get("quality") or {}).get("gpu") or []
+    low = gpu[-1] if gpu else {}
+    if variant == "pace30":
+        return "mobile"
+    return "rapid" if low.get("rasterQuality") == "performance" else "mobile"
 
 
 def plan(args, catalog):
-    profiles = {v["sha256"]: v for v in json.loads(PROFILES.read_text()).values()}
-    # Match the titles packaged by build.ts, including the first solo reserve.
-    titles = catalog["games"] + catalog.get("supplemental", [])[:1] + catalog.get("pinned", [])
+    titles = list(catalog.get("games", [])) + list(catalog.get("supplemental", [])[:1]) + list(catalog.get("pinned", []))
     selected = []
     for name in args.games:
-        game = next((g for g in titles if name in (g["trial"], g["slug"])), None)
-        if not game or game.get("roomRequired") or game["trial"] not in GAMES:
+        def matches(g):
+            aliases = list(g.get("aliases") or [])
+            if g.get("trial"):
+                aliases.append(g["trial"])
+            return name in (g.get("slug"), g.get("id"), *aliases)
+        game = next((g for g in titles if matches(g)), None)
+        if not game or game.get("roomRequired") or (not game.get("hasTrial", True)):
             raise ValueError("not an installed solo trial: " + name)
         if game in selected:
             raise ValueError("duplicate game: " + name)
@@ -139,9 +176,10 @@ def plan(args, catalog):
                             tune = "bridge"
                         preset = variant if variant in PRESETS else "original"
                         if variant in HANDHELD:
-                            preset = handheld_preset(profiles, game["entrySha256"], variant)
+                            preset = handheld_preset(game, variant)
+                        label = (game.get("aliases") or [None])[0] or game.get("trial") or game["slug"]
                         result.append(dict(
-                            index=len(result) + 1, round=r + 1, game=game["trial"],
+                            index=len(result) + 1, round=r + 1, game=label,
                             slug=game["slug"], title=game["title"], version=game["version"],
                             revision=game["entrySha256"], sourceRenderer=game["renderer"],
                             variant=variant, renderer="web" if variant == "web" else "native",
@@ -625,8 +663,8 @@ def attempt(device, sample, root, args):
 def main(argv=None):
     args = options(argv)
     try:
-        data = args.catalog.read_bytes()
-        samples = plan(args, json.loads(data))
+        parsed_catalog, data = load_catalog(args.catalog)
+        samples = plan(args, parsed_catalog)
         device = Device(args)
         manifest = dict(schema=1, package=device.package, activity=device.activity, catalogSha256=digest(data),
                         collectorSha256=digest(Path(__file__).read_bytes()), cooldown=args.cooldown,

@@ -4,7 +4,7 @@ import { build } from 'esbuild';
 import { nativeThree } from './tools/three-plugin.ts';
 import { readSources } from './catalog/sources.ts';
 import { entriesLock, readPlan } from './tools/plan-cache.ts';
-import { graphicsPresets, profileFor } from './catalog/tuning/profiles.ts';
+import { manifestToCatalogGame, type ThreeRTManifest } from './catalog/manifest.ts';
 import { androidWgpuConfig } from './native/wgpu.ts';
 import { validateInput } from './catalog/capabilities.ts';
 import { mkdirSync, cpSync, readFileSync, writeFileSync, copyFileSync, existsSync, rmSync, readdirSync } from 'node:fs';
@@ -55,11 +55,11 @@ const js=async (file:string,entry:string|null,extra={})=>{
 await Promise.all([
   js('runtime','runtime/boot.ts'),
   js('three','runtime/three.ts',{plugins:[nativeThree()]}),
+  ...(app&&!app.controls&&!app.trial?[]:[js('pad','catalog/pad.ts')]),
   ...(app?[]:[
     js('hud','runtime/hud.ts'),
     js('ui','ui/index.ts',{target:'es2019'}),
     js('player','catalog/player.ts'),
-    js('pad','catalog/pad.ts'),
     ...(profile==='device'?[js('reference','bench/reference.ts'),js('three-reference','runtime/three.ts')]:[]),
     js('showcase','runtime/showcase.ts'),
   ]),
@@ -75,9 +75,11 @@ if(app){
   if(!existsSync(join(assets,'app/game.js')))throw Error(`${appDir} has no game.js. Run threert bundle first.`);
   const validInput=validateInput(app.input,'app.json input');
   if(validInput.length)throw Error(validInput.join('\n'));
+  const appGame=manifestToCatalogGame(app as ThreeRTManifest,'app','app');
+  delete (appGame as Record<string,unknown>).entry;
   writeFileSync(join(assets,'catalog.json'),JSON.stringify({provider:app.name,app:true,
     sources:[{id:'app',name:app.name,kind:'app',default:true}],
-    games:[{slug:'app',title:app.name,source:'app',version:app.version,input:app.input,resolution:app.resolution??720}]}));
+    games:[appGame]}));
 }else{
 const {catalog,hosted}=readSources();
 const {games,sources}=catalog;
@@ -90,18 +92,9 @@ const lock=entriesLock(hosted);
 mkdirSync(join(assets,'plans'));
 for(const game of hosted) {
   if(game.roomRequired)continue;
-  const {additions, ...plan}=readPlan(game,lock);
+  const plan=readPlan(game,lock);
   if(profile==='release')for(const module of Object.values(plan.modules))delete module.referenceOffset;
   writeFileSync(join(assets,'plans',game.entrySha256+'.json'),JSON.stringify(plan));
-  const config=profileFor(game.entrySha256);
-  if(!config)continue;
-  Object.assign(game,{graphics:graphicsPresets(game.entrySha256)});
-  // Bundle an optional extension on its own. The generic player never imports
-  // the catalog registry, and a launch evaluates only its exact revision.
-  const {adapter,sha256,auto}=config;
-  const source=JSON.stringify('./catalog/tuning/'+adapter+'.ts');
-  await js('tuning/'+sha256,null,{stdin:{resolveDir:root,loader:'ts',contents:
-    `import create from ${source};globalThis.__threeRTAdapter={...${JSON.stringify({sha256,auto,additions})},create};`}});
 }
 writeFileSync(join(assets,'catalog.json'),JSON.stringify(catalog));
 }

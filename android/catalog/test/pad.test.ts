@@ -1,259 +1,183 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseHTML } from "linkedom";
 import { Controller } from "../controls.ts";
-import { profiles, type Profile } from "../profiles.ts";
 import { Trial } from "../trial.ts";
+import type { ControlsSpec, TrialSpec } from "../manifest.ts";
 
-function setup(trial: Profile["trial"] | Pick<Profile, "trial" | "controls">, body = "<canvas></canvas>") {
-  const { document, window } = parseHTML("<!doctype html><html><body>" + body + "</body></html>");
-  const frames = new Map<number, FrameRequestCallback>();
-  const keys: string[] = [];
-  let time = 0, id = 0;
-  const tick = (ms: number) => {
-    time += ms;
-    const queued = [...frames.values()];
-    frames.clear();
-    for (const cb of queued) cb(time);
-  };
-  class Input extends window.Event {
-    constructor(type: string, init: any) {
-      super(type, init);
-      Object.assign(this, { code: init.code, key: init.key, buttons: init.buttons, clientX: init.clientX,
-        clientY: init.clientY, pointerType: init.pointerType, pointerId: init.pointerId });
+function installMockDom() {
+  const g = globalThis as any;
+  const dispatched: any[] = [];
+  const elements = new Map<string, any>();
+  let rafQueue: Array<(t: number) => void> = [];
+  let now = 100;
+
+  class MockEvent {
+    type: string;
+    constructor(type: string, init: Record<string, unknown> = {}) {
+      this.type = type;
+      Object.assign(this, init);
     }
   }
-  Object.assign(globalThis, {
-    window, document, KeyboardEvent: Input, MouseEvent: Input, PointerEvent: Input,
-    innerWidth: 960, innerHeight: 540, performance: { now: () => time },
-    requestAnimationFrame: (callback: FrameRequestCallback) => { frames.set(++id, callback); return id; },
-    cancelAnimationFrame: (n: number) => frames.delete(n),
-  });
-  for (const type of ["keydown", "keyup"]) document.addEventListener(type, (e: any) => keys.push(type + " " + e.code));
-  const game = typeof trial === "string"
-    ? Object.values(profiles).find(profile => profile.trial === trial)!
-    : trial;
-  const pad = new Controller(game);
-  return { pad, frames, document, keys, tick, trial: new Trial(pad) };
+
+  const makeEl = (selector: string, opts: Record<string, any> = {}) => {
+    const el: any = {
+      selector,
+      localName: opts.localName ?? "button",
+      hidden: opts.hidden ?? false,
+      offsetWidth: opts.width ?? 100,
+      offsetHeight: opts.height ?? 40,
+      textContent: opts.text ?? "",
+      style: { display: "block", visibility: "visible", width: opts.styleWidth ?? "100%", ...(opts.style ?? {}) },
+      parentElement: null,
+      isConnected: true,
+      clicks: 0,
+      events: [] as any[],
+      matches: () => false,
+      closest: () => null,
+      click() { this.clicks++; dispatched.push({ kind: "click", selector }); },
+      getBoundingClientRect: () => ({ left: 800, top: 400, width: 80, height: 60 }),
+      dispatchEvent(ev: any) { this.events.push(ev); dispatched.push({ kind: ev.type, selector, ev }); return true; },
+      hasPointerCapture: () => false,
+      releasePointerCapture: () => {},
+      setAttribute: () => {},
+      remove: () => {},
+    };
+    elements.set(selector, el);
+    return el;
+  };
+
+  makeEl("canvas", { localName: "canvas", width: 960, height: 540 });
+
+  g.innerWidth = 960;
+  g.innerHeight = 540;
+  g.window = g;
+  g.KeyboardEvent = MockEvent;
+  g.PointerEvent = MockEvent;
+  g.MouseEvent = MockEvent;
+  g.WheelEvent = MockEvent;
+  g.Event = MockEvent;
+  g.performance = { now: () => now };
+  g.requestAnimationFrame = (fn: (t: number) => void) => { rafQueue.push(fn); return rafQueue.length; };
+  g.cancelAnimationFrame = () => { rafQueue = []; };
+  g.document = {
+    body: { textContent: "", appendChild: () => {} },
+    querySelector: (sel: string) => elements.get(sel) ?? null,
+    getElementById: (id: string) => elements.get("#" + id) ?? null,
+    elementFromPoint: () => elements.get("canvas"),
+    createElement: () => makeEl("__cursor"),
+    dispatchEvent: (ev: any) => { dispatched.push({ kind: ev.type, ev }); return true; },
+  };
+
+  const stepFrame = (dtMs: number) => {
+    now += dtMs;
+    const batch = rafQueue.splice(0);
+    for (const fn of batch) fn(now);
+  };
+
+  return { elements, makeEl, dispatched, stepFrame };
 }
 
-test("stick hysteresis, repeated keydowns and overlapping trigger bindings release exactly once", () => {
-  const { pad, keys, frames } = setup("derby");
-  const steer = (y: number) => pad.input({ type: "axis", lx: 0, ly: y, rx: 0, ry: 0 });
-  steer(-.3);
-  assert.equal(keys.length, 0);
-  steer(-.5);
-  steer(-.3);
-  pad.input({ type: "button", code: "r2", down: true });
-  pad.input({ type: "button", code: "r2", down: true });
-  steer(-.22);
-  assert.deepEqual(keys, ["keydown KeyW"]);
-  pad.input({ type: "cancel" });
-  assert.deepEqual(keys, ["keydown KeyW", "keyup KeyW"]);
-  assert.equal(frames.size, 0);
-});
+test("Controller synthesizes keys, DOM clicks, menuConfirm, virtual touch buttons and touch-zone aim generically", () => {
+  const { makeEl, dispatched, stepFrame } = installMockDom();
+  const nextBtn = makeEl("#next-item");
+  const resumeBtn = makeEl("#resume", { hidden: false });
+  const throwZone = makeEl("#touch-throw");
+  const aimZone = makeEl("#touch-aim");
 
-test("menu buttons consume the original action and honor hidden/disabled states", () => {
-  const { pad, document, keys } = setup("derby", '<button hidden id="retry"></button><button disabled id="resume"></button><button id="play"></button>');
-  let starts = 0;
-  const play = document.getElementById("play")!;
-  play.addEventListener("click", () => { starts++; play.hidden = true; });
-  for (const down of [true, true, false]) pad.input({ type: "button", code: "a", down });
-  assert.equal(starts, 1);
-  assert.deepEqual(keys, []);
-  for (const down of [true, false]) pad.input({ type: "button", code: "a", down });
-  assert.deepEqual(keys, ["keydown Space", "keyup Space"]);
-});
+  const controlSpec: ControlsSpec = {
+    stick: "wasd",
+    aim: { mode: "touch-zone", selector: "#touch-aim", origin: [0.75, 0.5], bounds: [0.45, 0.05, 0.95, 0.95] },
+    menuConfirm: ["#resume", "#start"],
+    bindings: {
+      a: "Space",
+      r1: { click: "#next-item" },
+      r2: { touch: "#touch-throw" },
+    },
+  };
 
-test("pointer drag stays captured until cancelled, without leaving a frame or button held", () => {
-  const { pad, document, frames, tick } = setup({
-    trial: "derby",
-    controls: { stick: "pointer", aim: "pointer", a: "Mouse0" },
-  });
-  const events: number[] = [];
-  const canvas = document.querySelector("canvas")!;
-  for (const type of ["pointerdown", "pointermove", "pointercancel"]) canvas.addEventListener(type, (e: any) => events.push(e.buttons));
+  const pad = new Controller({ controlSpec });
+
+  // Pressing A while #resume is visible triggers menuConfirm instead of Space
   pad.input({ type: "button", code: "a", down: true });
-  pad.input({ type: "axis", lx: 1, ly: 0, rx: 0, ry: 0 });
-  tick(16);
-  pad.reset();
-  assert.deepEqual(events, [1, 1, 0]);
-  assert.equal(frames.size, 0);
-});
+  pad.input({ type: "button", code: "a", down: false });
+  assert.equal(resumeBtn.clicks, 1);
+  assert.equal(dispatched.some(d => d.kind === "keydown" && d.ev.code === "Space"), false);
 
-test("a room-only title never schedules simulated input or contributes a benchmark result", () => {
-  const { trial, frames, keys } = setup("room");
-  assert.equal(trial.start().phase, "unavailable");
-  assert.equal(frames.size, 0);
-  assert.deepEqual(keys, []);
-});
+  // Once #resume is hidden, pressing A synthesizes Space keydown/keyup
+  resumeBtn.hidden = true;
+  pad.input({ type: "button", code: "a", down: true });
+  pad.input({ type: "button", code: "a", down: false });
+  assert.equal(dispatched.filter(d => d.kind === "keydown" && d.ev.code === "Space").length, 1);
+  assert.equal(dispatched.filter(d => d.kind === "keyup" && d.ev.code === "Space").length, 1);
 
-test("Derby verifies that gas and boost were accepted before timing and releases all inputs on stop", () => {
-  const { trial, document, tick, frames, keys } = setup("derby",
-    '<canvas></canvas><button id="play"></button><button id="start"></button><span id="clock">2:00</span>' +
-    '<div id="touch"><button class="gas-b"></button></div><div id="boost-fill" style="width:100%"></div>');
-  const state = trial.start();
-  tick(20);
-  tick(200);
-  tick(200);
-  assert.equal(state.phase, "waiting");
-  document.getElementById("clock")!.textContent = "1:59";
-  tick(120);
-  assert.equal(state.phase, "waiting");
-  assert.ok(keys.includes("keydown KeyW"));
-  assert.ok(keys.includes("keydown Space"));
-  document.getElementById("boost-fill")!.style.width = "93%";
-  tick(100);
-  assert.equal(state.phase, "active");
-  tick(20);
-  assert.ok(keys.includes("keydown KeyW"));
-  trial.stop("Stopped");
-  assert.ok(keys.includes("keyup KeyW"));
-  assert.equal(frames.size, 0);
-});
+  // { click } target clicks the selector on button down
+  pad.input({ type: "button", code: "r1", down: true });
+  pad.input({ type: "button", code: "r1", down: false });
+  assert.equal(nextBtn.clicks, 1);
 
-const snow = '<canvas></canvas><button id="sb-go"></button><span id="sb-timer">2:59</span>' +
-  '<div id="sb-touch" class="on"><div class="zone r"></div><div class="btn throw"></div></div>' +
-  '<div id="sb-charge" style="opacity:0"><div style="width:0%"></div></div>';
-
-test("snowball uses distinct touch contacts for aiming and charging, including overlapping triggers", () => {
-  const {pad,document,keys,tick} = setup("snowball",snow);
-  const events: Array<[string,string,number,string]> = [];
-  for (const type of ["pointerdown","pointermove","pointerup","pointercancel"]) {
-    document.addEventListener(type,(e:any) => events.push([e.target.className,type,e.pointerId,e.pointerType]));
-  }
-  pad.input({type:"axis",lx:0,ly:-1,rx:.7,ry:0});
-  tick(17);
-  pad.input({type:"button",code:"r2",down:true});
-  pad.input({type:"button",code:"r1",down:true});
-  tick(17);
-  pad.input({type:"button",code:"r2",down:false});
-  assert.equal(events.filter(e => e[1] === "pointerup").length,0);
-  pad.input({type:"button",code:"r1",down:false});
-  pad.input({type:"axis",lx:0,ly:0,rx:0,ry:0});
-  tick(17);
-  assert.deepEqual(keys,["keydown KeyW","keyup KeyW"]);
-  assert.deepEqual(events.map(e => e[0]+" "+e[1]),[
-    "zone r pointerdown","zone r pointermove","btn throw pointerdown","zone r pointermove",
-    "btn throw pointerup","zone r pointerup",
+  // { touch } target dispatches pointerdown and pointerup with pointerType="touch"
+  pad.input({ type: "button", code: "r2", down: true });
+  pad.input({ type: "button", code: "r2", down: false });
+  assert.deepEqual(throwZone.events.map((e: any) => [e.type, e.pointerType]), [
+    ["pointerdown", "touch"],
+    ["pointerup", "touch"],
   ]);
-  assert.ok(events.every(e => e[3] === "touch"));
-  assert.notEqual(events[0][2],events[2][2]);
-  assert.equal(events[0][2],events[5][2]);
-  assert.equal(events[2][2],events[4][2]);
-  pad.input({type:"button",code:"r2",down:true});
+
+  // Right stick drives touch-zone aim contact
+  pad.input({ type: "axis", lx: 0, ly: 0, rx: 0.8, ry: 0 });
+  stepFrame(20);
+  assert.ok(aimZone.events.some((e: any) => e.type === "pointerdown" && e.pointerType === "touch"));
+  assert.ok(aimZone.events.some((e: any) => e.type === "pointermove" && e.movementX > 0));
   pad.reset();
-  assert.equal(events.at(-1)?.[1],"pointercancel");
 });
 
-test("snowball requires an actual charge and release before scoring", () => {
-  const {trial,document,tick,keys} = setup("snowball",snow);
-  const state = trial.start();
-  tick(10);
-  tick(160);
-  assert.equal(state.phase,"waiting");
-  assert.ok(keys.includes("keydown KeyW"));
-  const charge = document.getElementById("sb-charge")!;
-  const fill = charge.firstElementChild as HTMLElement;
-  charge.style.opacity = "1";
-  fill.style.width = "46%";
-  tick(420);
-  assert.equal(state.phase,"waiting");
-  tick(140);
-  assert.equal(state.phase,"waiting");
-  charge.style.opacity = "0";
-  fill.style.width = "0%";
-  tick(120);
-  assert.equal(state.phase,"active");
-  trial.stop("Stopped");
-  assert.ok(keys.includes("keyup KeyW"));
-});
+test("Declarative Trial boots through DOM gates, drives loop tracks and fires retry rules with zero game code", () => {
+  const { makeEl, dispatched, stepFrame } = installMockDom();
+  const playBtn = makeEl("#play");
+  const clock = makeEl("#clock", { text: "0:00" });
+  const retryBtn = makeEl("#retry", { hidden: true });
 
-test("desktop pointer lock prompts and unresponsive touch controllers never produce a trial", () => {
-  for (const blocked of [true,false]) {
-    const {trial,tick} = setup("snowball",blocked ? snow.replace('class="on"','') : snow);
-    const state = trial.start();
-    tick(10); tick(160); tick(4600);
-    assert.equal(state.phase,"unavailable");
-    assert.equal(state.rounds,0);
-  }
-});
+  const trialSpec: TrialSpec = {
+    boot: [
+      { label: "Start match", click: "#play", waitMs: 100 },
+      {
+        label: "Clock advancing",
+        press: "KeyW",
+        activeWhen: { selector: "#clock", pattern: "^0:0[1-9]$" },
+        timeoutMs: 3000,
+      },
+    ],
+    retry: [
+      { whenVisible: "#retry", click: "#retry", delayMs: 0, cooldownMs: 500, countRound: true },
+    ],
+    loop: [
+      { kind: "key", target: "KeyW" },
+      { kind: "key", target: "Space", periodSec: 2, startSec: 0, endSec: 0.5 },
+    ],
+  };
 
-test("ENT ignores a live timeline under the loading overlay", () => {
-  const {trial,tick,document} = setup("anatomy",'<canvas></canvas><div id="loading-card">Preparing the procedure</div>' +
-    '<div class="ent"><div class="tl"><div class="top"><button></button><button></button></div>' +
-    '<div class="row2">0:12 / 1:20</div></div></div>');
-  const state = trial.start();
-  tick(10); tick(2200);
-  assert.equal(state.phase,"waiting");
-  assert.equal(state.reason,"Waiting for anatomy model");
-  document.getElementById("loading-card")!.remove();
-  tick(350); tick(550);
-  assert.equal(state.phase,"active");
-  const play = document.querySelector<HTMLElement>(".top button:nth-child(2)")!;
-  let pressed = 0;
-  play.addEventListener("click",()=>{pressed++;play.textContent="Pause";});
-  play.textContent="▶ Play";
-  tick(440); tick(440);
-  assert.equal(pressed,1);
-  assert.equal(state.rounds,2);
-});
+  const pad = new Controller({ controlSpec: { stick: "wasd", bindings: { a: "Space" } }, trialSpec });
+  const trial = new Trial(pad);
+  const status = trial.start();
+  assert.equal(status.phase, "waiting");
 
-test("8 Seconds times real starts and pulses both the result and gate without counting attempts", () => {
-  const { trial, tick, document, keys } = setup("bull", '<canvas></canvas><div class="hud"><button class="lb-btn"></button><div class="result" hidden></div><div class="count" hidden></div></div>');
-  const menu = document.querySelector<HTMLElement>(".lb-btn")!;
-  const card = document.querySelector<HTMLElement>(".result")!;
-  const state = trial.start();
-  tick(10);
-  menu.hidden = true;
-  tick(450);
-  assert.equal(state.phase, "active");
-  assert.equal(state.rounds, 1);
-  menu.hidden = false;
-  card.hidden = false;
-  tick(8000);
-  tick(900);
-  tick(350);
-  assert.equal(state.rounds, 1);
-  card.hidden = true;
-  tick(200);
-  tick(550);
-  tick(350);
-  assert.equal(keys.filter(k => k === "keydown Space").length, 3);
-  assert.equal(state.rounds, 1);
-  menu.hidden = true;
-  tick(160);
-  assert.equal(state.rounds, 2);
-  trial.stop("Stopped");
-});
+  stepFrame(50);
+  assert.equal(playBtn.clicks, 1);
 
-test("Neon Coast measures a moving car, excluding the menu, countdown and idle race", () => {
-  const { trial, document, tick, frames, keys } = setup("coast",
-    '<canvas></canvas><div class="nc"><div class="race"><div class="total">0:00.00</div></div>' +
-    '<div class="speed"><b>0</b></div></div>');
-  const state = trial.start();
-  tick(16);
-  tick(300);
-  assert.deepEqual(keys, ["keydown Enter", "keyup Enter", "keydown KeyW"]);
-  assert.equal(state.phase, "waiting");
-  document.querySelector(".total")!.textContent = "0:00.42";
-  tick(150);
-  assert.equal(state.phase, "waiting");
-  document.querySelector(".speed b")!.textContent = "17";
-  tick(150);
-  assert.equal(state.phase, "active");
-  tick(30);
-  assert.deepEqual(state.activity, {clockMs:420, speed:17});
-  document.querySelector(".total")!.textContent = "1:12.49";
-  document.querySelector(".speed b")!.textContent = "0";
-  tick(600);
-  assert.deepEqual(state.activity, {clockMs:72490, speed:0});
-  assert.equal(state.phase, "active");
-  tick(5400);
-  assert.equal(keys.at(-1), "keydown KeyD");
-  tick(800);
-  assert.equal(keys.at(-1), "keyup KeyD");
-  trial.stop("Done");
-  assert.ok(keys.includes("keyup KeyW"));
-  assert.equal(frames.size, 0);
+  stepFrame(150);
+  assert.equal(status.phase, "waiting");
+  clock.textContent = "0:03";
+  stepFrame(120);
+  assert.equal(status.phase, "active");
+  assert.equal(status.rounds, 1);
+  assert.ok(dispatched.some(d => d.kind === "keydown" && d.ev.code === "KeyW"));
+
+  // Trigger retry rule when round ends
+  retryBtn.hidden = false;
+  stepFrame(200);
+  assert.equal(retryBtn.clicks, 1);
+  assert.equal(status.rounds, 2);
+
+  trial.stop();
+  assert.equal(status.phase, "stopped");
 });

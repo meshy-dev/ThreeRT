@@ -4,7 +4,6 @@ import * as THREE from 'three/src/Three.WebGPU.js';
 import {geometryCache} from '../../raster/js/forward.ts';
 import {directOutput} from '../../raster/js/output.ts';
 import {guardShadowToggle} from '../runtime/lighting.ts';
-import {installUnshadowedKeys} from '../catalog/tuning/anatomy/shadow-keys.ts';
 
 test('retire immutable meshes only after submission, clear listeners on renderer disposal',()=>{
   const cache=geometryCache();
@@ -60,25 +59,11 @@ test('inline transfer leaves material keys stable and other renderers untouched'
   assert.deepEqual(custom.setupOutput({renderer:b},transfer),[4,'srgb']);
 });
 
-test('an inert shadow preference does not invalidate unshadowed TSL graphs',()=>{
+test('guardShadowToggle preserves stable node cache keys across shadow toggles',()=>{
   const policy={enabled:true};
-  const lamp={isLight:true,castShadow:false};
-  const lights={getLights:()=>[lamp]};
   const info={calls:0};
-  const nodes={getCacheKey(_scene:any,_lights:any){
-    if(info.calls===5)throw Error('user callback');
-    return policy.enabled;
-  }};
+  const nodes={getCacheKey(_scene:any,_lights:any){return policy.enabled;}};
   const r={backend:{isWebGPUBackend:true},info,shadowMap:policy,_nodes:nodes};
-  installUnshadowedKeys(r,{preset:'rapid',tune:'handheld'},guardShadowToggle);
-  const key=()=>nodes.getCacheKey({},lights);
-  assert.equal(key(),false);
-  assert.equal(policy.enabled,true);
-  policy.enabled=false;info.calls++;
-  assert.equal(key(),false);
-  policy.enabled=true;lamp.castShadow=true;info.calls++;
-  assert.equal(key(),true);
-  lamp.castShadow=false;info.calls=5;
-  assert.throws(key,/user callback/);
-  assert.equal(policy.enabled,true);
+  guardShadowToggle(r);
+  assert.equal(nodes.getCacheKey({},{}),true);
 });

@@ -1,7 +1,15 @@
-// Standard O(N+M) declarative quality profile and trial protocol exposed to guest
-// titles as globalThis.threeRT. Games declare semantic GPU/CPU degradation steps
-// and optional shader warmup without knowing specific phone or handheld models;
-// the native FrameBudget closed loop drives levels from live cpu75/gpu75/thermal.
+// Unified O(N+M) declarative quality profile and trial protocol exposed on
+// globalThis.ThreeRT (with a legacy globalThis.threeRT alias).
+//
+// Works identically for:
+// 1. Declarative threert.json manifests (`__boot.game.quality.gpu` / `cpu`) on
+//    unmodified external games, automatically driving live DrawLimits, object
+//    omission, shadow modes and meshopt LOD levels as FrameBudget steps.
+// 2. First-party / ported games subscribing via `ThreeRT.quality.onChange(...)`
+//    or `ThreeRT.quality.register(...)` to adapt internal game-engine workloads.
+import { defaults, type DrawLimits } from './budget.ts';
+import type { RenderPolicy } from './policy.ts';
+import type { GpuQualityStep, QualityLadderSpec } from '../catalog/manifest.ts';
 
 export type DeviceTierName = 'low' | 'mid' | 'high';
 export type QualityModeName = 'auto' | 'quality' | 'performance' | 'fixed';
@@ -22,7 +30,7 @@ export type ProfileState = {
 export type GameProfileSpec = {
   gpuLevels?: number;
   cpuLevels?: number;
-  apply: (state: ProfileState) => void;
+  apply?: (state: ProfileState) => void;
   warmup?: (state: ProfileState) => Promise<void> | void;
 };
 
@@ -77,10 +85,70 @@ function resolveTier(boot: any): DeviceTierName {
   return 'mid';
 }
 
+function applyDeclarativeGpuStep(target: DrawLimits, step: GpuQualityStep | undefined) {
+  target.detailPixels = typeof step?.detailPixels === 'number' ? step.detailPixels : defaults.detailPixels;
+  target.instancePixels = typeof step?.instancePixels === 'number' ? step.instancePixels : defaults.instancePixels;
+  target.reflectionHz = typeof step?.reflectionHz === 'number' ? step.reflectionHz : defaults.reflectionHz;
+  target.probeHz = typeof step?.probeHz === 'number' ? step.probeHz : defaults.probeHz;
+  target.localLights = typeof step?.localLights === 'number' ? step.localLights : defaults.localLights;
+  target.particleLayers = typeof step?.particleLayers === 'number' ? step.particleLayers : defaults.particleLayers;
+  target.omitDecorations = step?.omitObjects ?? [];
+}
+
+function createDeclarativePolicy(steps: GpuQualityStep[], getGpuLevel: () => number): {
+  policy: RenderPolicy;
+  sync: (level: number) => void;
+} {
+  const liveLimits: DrawLimits = { ...defaults };
+  const preserved = [...new Set(steps.flatMap(s => s.geometryLod?.preserveAttributes ?? []))];
+  const sync = (level: number) => {
+    const step = steps[clampInt(level, 0, steps.length - 1, 0)];
+    applyDeclarativeGpuStep(liveLimits, step);
+  };
+  sync(getGpuLevel());
+  const current = () => steps[clampInt(getGpuLevel(), 0, steps.length - 1, 0)];
+  const initStep = current();
+  const hasAnyLod = steps.some(s => !!s.geometryLod);
+  const policy: RenderPolicy = {
+    drawLimits: liveLimits,
+    directColor: initStep?.post === 'inline-tonemap',
+    stableShadows: steps.some(s => s.shadows === 'stable') && initStep?.shadows !== 'full',
+    discardSamples: initStep?.rasterQuality === 'performance',
+    rasterQuality: initStep?.rasterQuality,
+    get shaderFastMath() { return !!current()?.shaderFastMath; },
+    ...(hasAnyLod || preserved.length ? {
+      geometry: {
+        ...(preserved.length ? {
+          indexedAttributes: preserved,
+          stableTopology: (g: any) => preserved.some(attr => !!g?.attributes?.[attr]),
+        } : {}),
+        budget(object: any, g: any) {
+          const lod = current()?.geometryLod;
+          if (!lod) return undefined;
+          if (lod.unindexedOnly) {
+            const { position, normal, uv, skinWeight, color } = g.attributes ?? {};
+            if (g.index || object?.isInstancedMesh || uv || skinWeight || color || !normal) return undefined;
+            if (lod.minIndices && (position?.count ?? 0) < lod.minIndices) return undefined;
+            return { ratio: lod.ratio, tolerance: lod.tolerance };
+          }
+          return {
+            ratio: lod.ratio,
+            tolerance: lod.tolerance,
+            ...(lod.minIndices ? { minimumIndices: lod.minIndices } : {}),
+          };
+        },
+      },
+    } : {}),
+  };
+  return { policy, sync };
+}
+
 export function installProfileBridge(host: any, post: (msg: unknown) => void) {
-  let spec: GameProfileSpec | null = null;
   let state: ProfileState | null = null;
+  let warmHandler: ((s: ProfileState) => Promise<void> | void) | null = null;
   let warmPromise: Promise<void> | null = null;
+  let syncDeclarative: ((gpuLevel: number) => void) | null = null;
+  const listeners = new Set<(s: ProfileState) => void>();
 
   const buildInitialState = (maxGpuLevel: number, maxCpuLevel: number): ProfileState => {
     const boot = host.__boot ?? {};
@@ -127,6 +195,11 @@ export function installProfileBridge(host: any, post: (msg: unknown) => void) {
     });
   };
 
+  const notifyAll = (next: ProfileState) => {
+    syncDeclarative?.(next.gpuLevel);
+    for (const fn of listeners) fn(next);
+  };
+
   const applyIfChanged = (next: ProfileState) => {
     const prev = state;
     if (
@@ -139,73 +212,145 @@ export function installProfileBridge(host: any, post: (msg: unknown) => void) {
       return prev;
     }
     state = next;
-    spec?.apply(next);
+    notifyAll(next);
     return next;
   };
 
-  const api = Object.freeze({
-    version: 1,
-    get device() {
-      const dev = host.__boot?.deviceProfile ?? {};
-      const tier = resolveTier(host.__boot);
-      return Object.freeze({
-        tier,
-        soc: typeof dev.soc === 'string' ? dev.soc : '',
-        tileBandwidthConstrained: typeof dev.tileBandwidthConstrained === 'boolean'
-          ? dev.tileBandwidthConstrained
-          : tier === 'low',
-        ramMb: typeof dev.ramMb === 'number' ? dev.ramMb : 0,
-        maxRefreshHz: typeof dev.maxRefreshHz === 'number' ? dev.maxRefreshHz : 60,
-        anisotropyCap: typeof dev.anisotropyCap === 'number' ? dev.anisotropyCap : 4,
-      });
-    },
+  const activateLevels = (gpuCount: number, cpuCount: number) => {
+    const maxGpuLevel = clampInt(gpuCount, 1, 17, 1) - 1;
+    const maxCpuLevel = clampInt(cpuCount, 1, 17, 1) - 1;
+    warmPromise = null;
+    const initial = buildInitialState(maxGpuLevel, maxCpuLevel);
+    state = initial;
+    syncDeclarative?.(initial.gpuLevel);
+    post({
+      type: 'profile',
+      maxGpuLevel,
+      maxCpuLevel,
+      gpuLevel: initial.gpuLevel,
+      cpuLevel: initial.cpuLevel,
+    });
+    return initial;
+  };
+
+  // Auto-install declarative quality ladder from threert.json (`__boot.game.quality`) if present.
+  const manifestQuality: QualityLadderSpec | undefined =
+    !host.__boot?.generic ? host.__boot?.game?.quality : undefined;
+  if (manifestQuality && (manifestQuality.gpu?.length || manifestQuality.cpu?.length)) {
+    const gpuSteps = manifestQuality.gpu ?? [{}];
+    const cpuSteps = manifestQuality.cpu ?? [{}];
+    const decl = createDeclarativePolicy(gpuSteps, () => state?.gpuLevel ?? 0);
+    syncDeclarative = decl.sync;
+    if (host.__boot) host.__boot.renderPolicy = decl.policy;
+    activateLevels(gpuSteps.length, cpuSteps.length);
+  }
+
+  const getDevice = () => {
+    const boot = host.__boot ?? {};
+    const dev = boot.deviceProfile ?? {};
+    const tier = resolveTier(boot);
+    const caps: readonly string[] = Array.isArray(boot.input?.capabilities) ? boot.input.capabilities : [];
+    const inputScheme: 'touch' | 'gamepad' = boot.input?.scheme === 'touch' ? 'touch' : 'gamepad';
+    return Object.freeze({
+      tier,
+      soc: typeof dev.soc === 'string' ? dev.soc : '',
+      tileBandwidthConstrained: typeof dev.tileBandwidthConstrained === 'boolean'
+        ? dev.tileBandwidthConstrained
+        : tier === 'low',
+      ramMb: typeof dev.ramMb === 'number' ? dev.ramMb : 0,
+      maxRefreshHz: typeof dev.maxRefreshHz === 'number' ? dev.maxRefreshHz : 60,
+      anisotropyCap: typeof dev.anisotropyCap === 'number' ? dev.anisotropyCap : 4,
+      capabilities: Object.freeze([...caps]),
+      inputScheme,
+    });
+  };
+
+  const registerQuality = (nextSpec: GameProfileSpec): ProfileState => {
+    if (!nextSpec || (nextSpec.apply !== undefined && typeof nextSpec.apply !== 'function')) {
+      throw new TypeError('ThreeRT.quality.register requires a valid spec object');
+    }
+    const manifestGpu = manifestQuality?.gpu?.length ?? 1;
+    const manifestCpu = manifestQuality?.cpu?.length ?? 1;
+    const gpuCount = clampInt(nextSpec.gpuLevels ?? manifestGpu, 1, 17, manifestGpu);
+    const cpuCount = clampInt(nextSpec.cpuLevels ?? manifestCpu, 1, 17, manifestCpu);
+    if (nextSpec.apply) {
+      host.__hasGuestQuality = true;
+      listeners.add(nextSpec.apply);
+    }
+    if (nextSpec.warmup) warmHandler = nextSpec.warmup;
+    const initial = activateLevels(gpuCount, cpuCount);
+    notifyAll(initial);
+    return initial;
+  };
+
+  const runWarmup = (force = false): Promise<void> => {
+    if (!warmHandler || !state) return Promise.resolve();
+    if (!warmPromise || force) {
+      const snapshot = state;
+      warmPromise = Promise.resolve().then(() => warmHandler!(snapshot));
+    }
+    return warmPromise;
+  };
+
+  const registerTrial = (driver: GuestTrialDriver) => {
+    if (!driver || typeof driver.start !== 'function') {
+      throw new TypeError('ThreeRT.trial.register requires a start(status, pad) function');
+    }
+    host.__guestTrial = driver;
+  };
+
+  const qualityApi = Object.freeze({
     getState(): ProfileState | null {
       return state;
     },
-    registerProfile(nextSpec: GameProfileSpec): ProfileState {
-      if (!nextSpec || typeof nextSpec.apply !== 'function') {
-        throw new TypeError('threeRT.registerProfile requires an apply(state) callback');
-      }
-      const gpuCount = clampInt(nextSpec.gpuLevels, 1, 17, 1);
-      const cpuCount = clampInt(nextSpec.cpuLevels, 1, 17, 1);
-      const maxGpuLevel = gpuCount - 1;
-      const maxCpuLevel = cpuCount - 1;
-      spec = nextSpec;
-      warmPromise = null;
-      const initial = buildInitialState(maxGpuLevel, maxCpuLevel);
-      state = initial;
-      spec.apply(initial);
-      post({
-        type: 'profile',
-        maxGpuLevel,
-        maxCpuLevel,
-        gpuLevel: initial.gpuLevel,
-        cpuLevel: initial.cpuLevel,
-      });
-      return initial;
+    register: registerQuality,
+    onChange(listener: (s: ProfileState) => void): () => void {
+      if (typeof listener !== 'function') throw new TypeError('ThreeRT.quality.onChange requires a function');
+      host.__hasGuestQuality = true;
+      listeners.add(listener);
+      if (state) listener(state);
+      return () => { listeners.delete(listener); };
     },
-    warmup(force = false): Promise<void> {
-      if (!spec?.warmup || !state) return Promise.resolve();
-      if (!warmPromise || force) {
-        const snapshot = state;
-        warmPromise = Promise.resolve().then(() => spec!.warmup!(snapshot));
-      }
-      return warmPromise;
+    onWarmup(handler: (s: ProfileState) => Promise<void> | void) {
+      if (typeof handler !== 'function') throw new TypeError('ThreeRT.quality.onWarmup requires a function');
+      warmHandler = handler;
     },
-    registerTrial(driver: GuestTrialDriver) {
-      if (!driver || typeof driver.start !== 'function') {
-        throw new TypeError('threeRT.registerTrial requires a start(status, pad) function');
-      }
-      host.__guestTrial = driver;
-    },
+    warmup: runWarmup,
   });
 
-  host.threeRT = api;
+  const trialApi = Object.freeze({
+    register: registerTrial,
+  });
+
+  const rt = host.ThreeRT ?? (host.ThreeRT = {});
+  Object.defineProperties(rt, {
+    version: { value: 1, configurable: true, enumerable: true },
+    device: { get: getDevice, configurable: true, enumerable: true },
+    quality: { value: qualityApi, configurable: true, enumerable: true },
+    trial: { value: trialApi, configurable: true, enumerable: true },
+  });
+
+  // Backwards-compatible alias for earlier drafts and unit tests.
+  const legacyApi = Object.freeze({
+    version: 1,
+    get device() { return getDevice(); },
+    getState: () => state,
+    registerProfile(nextSpec: GameProfileSpec): ProfileState {
+      if (!nextSpec || typeof nextSpec.apply !== 'function') {
+        throw new TypeError('ThreeRT.quality.register requires an apply(state) callback');
+      }
+      return registerQuality(nextSpec);
+    },
+    warmup: runWarmup,
+    registerTrial,
+  });
+  host.threeRT = legacyApi;
 
   return {
-    api,
+    api: rt,
+    legacyApi,
     onBudgetEvent(event: any) {
-      if (!state || !spec || !host.__boot?.adaptive) return;
+      if (!state || !host.__boot?.adaptive) return;
       const nextGpu = Number.isInteger(event.gpuLevel)
         ? clampInt(event.gpuLevel, 0, state.maxGpuLevel, state.gpuLevel)
         : state.gpuLevel;

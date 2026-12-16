@@ -1,5 +1,6 @@
 // Input and launch contract shared by the Android Activity and the PocketJS guest.
 import { admit, inputMode, notice, type Admission, type Scheme, type TitleInput } from "../catalog/capabilities.ts";
+import type { ControlsSpec, CoverMotif, GuideSpec } from "../catalog/manifest.ts";
 
 export interface Game {
   slug: string;
@@ -8,8 +9,10 @@ export interface Game {
   genre?: string;
   author?: string;
   hint?: string;
-  trial?: string;
   controls?: Record<string, string>;
+  controlSpec?: ControlsSpec;
+  guide?: GuideSpec;
+  coverMotif?: CoverMotif;
   pageUrl?: string;
   start?: string;
   badge?: string;

@@ -220,10 +220,6 @@ fn native_catalog_trial() {
         if asset == "three.js" && game["renderer"] != "webgl" {
             continue;
         }
-        if asset == "player.js" && game["graphics"].is_object() && config["generic"] != true {
-            let name = format!("tuning/{digest}.js");
-            c.eval(&file(&name), &name).unwrap();
-        }
         c.eval(&file(asset), asset).unwrap();
     }
     let (tx, rx) = mpsc::channel::<(Json, Option<Vec<u8>>)>();

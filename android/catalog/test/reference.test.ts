@@ -172,17 +172,25 @@ test("loss on the scoring frame aborts before a queued WebGL event arrives", () 
 });
 
 test("handheld games select coarse touch controls, retaining unrelated media queries", () => {
-  for (const trial of ["snowball","derby","anatomy"]) {
-    const {host} = setup({game:{slug:"showcase",trial}});
-    const touch = trial !== "anatomy";
-    assert.equal(host.matchMedia("(hover: none) and (pointer: coarse)").matches,touch);
-    assert.equal(host.matchMedia("(pointer: coarse)").matches,touch);
-    assert.equal(host.matchMedia("(any-pointer: fine)").matches,!touch);
-    assert.equal(host.matchMedia("(hover: hover)").matches,!touch);
-    assert.equal(host.matchMedia("(min-width: 600px)").matches,true);
-    assert.equal(host.matchMedia("(orientation: portrait)").matches,false);
-    assert.equal(host.navigator.maxTouchPoints,touch ? 5 : 0);
-    assert.equal(host.navigator.getGamepads().length,touch ? 0 : 1);
+  for (const [pointer, expectedTouch] of [["coarse", true], ["fine", false]] as const) {
+    const {host} = setup({
+      input: { scheme: "gamepad", mode: "gamepad" },
+      game: {
+        slug: "showcase",
+        input: {
+          gamepad: { needs: ["input.buttons"], pointer },
+          touch: { needs: ["input.touch"], controls: "page" },
+        },
+      },
+    });
+    assert.equal(host.matchMedia("(hover: none) and (pointer: coarse)").matches, expectedTouch);
+    assert.equal(host.matchMedia("(pointer: coarse)").matches, expectedTouch);
+    assert.equal(host.matchMedia("(any-pointer: fine)").matches, !expectedTouch);
+    assert.equal(host.matchMedia("(hover: hover)").matches, !expectedTouch);
+    assert.equal(host.matchMedia("(min-width: 600px)").matches, true);
+    assert.equal(host.matchMedia("(orientation: portrait)").matches, false);
+    assert.equal(host.navigator.maxTouchPoints, expectedTouch ? 5 : 0);
+    assert.equal(host.navigator.getGamepads().length, expectedTouch ? 0 : 1);
   }
 });
 

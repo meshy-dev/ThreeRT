@@ -34,14 +34,56 @@ interface PocketHooks {
   onInput(handler: (event: PocketInput) => void): void;
 }
 
+interface ThreeRTQualityState {
+  gpuLevel: number;
+  cpuLevel: number;
+  maxGpuLevel: number;
+  maxCpuLevel: number;
+  renderHeight: number;
+  targetFps: number;
+  qualityMode: "auto" | "quality" | "performance" | "fixed";
+  deviceTier: "low" | "mid" | "high";
+  tileBandwidthConstrained: boolean;
+  reason: string;
+}
+
+interface ThreeRTQualitySpec {
+  gpuLevels?: number;
+  cpuLevels?: number;
+  apply?: (state: ThreeRTQualityState) => void;
+  warmup?: (state: ThreeRTQualityState) => Promise<void> | void;
+}
+
+interface ThreeRTTrialDriver {
+  start: (status: any, pad?: any) => any;
+  stop?: (reason: string, status?: any, pad?: any) => void;
+}
+
 type ThreeRTRenderer = import("three/webgpu").WebGPURenderer;
 
 declare const ThreeRT: {
+  readonly version: 1;
+  readonly device: {
+    readonly tier: "low" | "mid" | "high";
+    readonly tileBandwidthConstrained: boolean;
+    readonly capabilities: readonly string[];
+    readonly inputScheme: "touch" | "gamepad";
+  };
   createRenderer(
     options: { prefer: ("raster")[]; fallback: "throw" },
     settings?: { antialias?: boolean },
   ): Promise<ThreeRTRenderer>;
   extensions: { get(name: "pocket"): { hooks: PocketHooks } | undefined };
+  quality: {
+    getState(): ThreeRTQualityState;
+    register(spec: ThreeRTQualitySpec): ThreeRTQualityState;
+    onChange(listener: (state: ThreeRTQualityState) => void): () => void;
+    onWarmup(handler: (state: ThreeRTQualityState) => Promise<void> | void): void;
+    warmup(): Promise<void>;
+  };
+  trial: {
+    register(driver: ThreeRTTrialDriver): void;
+  };
 };
 
 /** What the shell knows at launch. `input.scheme` is how this device plays the game: "touch" or "gamepad". */

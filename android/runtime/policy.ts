@@ -33,6 +33,7 @@ export interface RenderPolicy {
   material?: (local:any,object:any) => boolean;
   directColor?: boolean;
   glossy?: boolean;
+  shaderFastMath?: boolean;
   compactChoices?: (material:any,fragment:string) => boolean;
   stableShadows?: boolean;
   discardSamples?: boolean;

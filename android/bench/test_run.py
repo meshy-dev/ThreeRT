@@ -21,7 +21,8 @@ def options(*args):
 
 
 def cases(*args):
-    return bench.plan(options(*args), json.loads(bench.CATALOG.read_bytes()))
+    catalog, _ = bench.load_catalog(bench.CATALOG)
+    return bench.plan(options(*args), catalog)
 
 
 def sample(variant="original", game="snowball"):
@@ -118,9 +119,9 @@ class ScheduleTests(unittest.TestCase):
             args = bench.intent(run)
             self.assertEqual(args[args.index("baseline") + 1], variant)
             self.assertEqual(sample(variant, "coast")["preset"], "mobile")
-        catalog = json.loads(bench.CATALOG.read_bytes())
+        catalog, _ = bench.load_catalog(bench.CATALOG)
         for game in catalog["games"]:
-            game["entrySha256"] = "f" * 64
+            game["quality"] = None
         runs = bench.plan(options("--variants", "auto", "--games", "derby"), catalog)
         self.assertTrue(runs and all(run["preset"] == "mobile" for run in runs))
 

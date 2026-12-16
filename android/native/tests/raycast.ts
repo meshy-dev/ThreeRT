@@ -1,6 +1,6 @@
 // Bundled into the real JSC test host by tests::native_mesh_matches_three.
 import './geometry.ts';
-import {installQueries} from '../../catalog/tuning/anatomy/geometry.ts';
+import {installQueries} from '../../runtime/geometry.ts';
 import {
   BackSide, BoxGeometry, BufferAttribute, BufferGeometry, DoubleSide, DynamicDrawUsage, FrontSide, InterleavedBuffer,
   InterleavedBufferAttribute, Mesh, MeshBasicMaterial,

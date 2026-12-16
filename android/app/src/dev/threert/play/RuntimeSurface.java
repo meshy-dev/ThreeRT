@@ -142,15 +142,15 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
                     if (id.equals("showcase") || project || boot.optJSONObject("game").optString("renderer").equals("webgl")) {
                         check(NativeHost.eval(asset(activity,"three.js"),"three.js"));
                     }
+                    JSONObject game=boot.optJSONObject("game");
                     if (id.equals("showcase")) check(NativeHost.eval(asset(activity,"showcase.js"),"sample.js"));
-                    else if (project) check(NativeHost.eval(local,id.equals("app")?"game.js":"project.js"));
-                    else {
-                        check(NativeHost.eval(asset(activity,"pad.js"),"pad.js"));
-                        JSONObject game=boot.optJSONObject("game");
-                        if(game.has("graphics")&&!boot.optBoolean("generic")){
-                            String extension="tuning/"+game.optString("entrySha256")+".js";
-                            check(NativeHost.eval(asset(activity,extension),extension));
+                    else if (project) {
+                        if(game!=null&&(game.has("controlSpec")||game.has("trialSpec"))){
+                            check(NativeHost.eval(asset(activity,"pad.js"),"pad.js"));
                         }
+                        check(NativeHost.eval(local,id.equals("app")?"game.js":"project.js"));
+                    } else {
+                        check(NativeHost.eval(asset(activity,"pad.js"),"pad.js"));
                         check(NativeHost.eval(asset(activity,"player.js"),"player.js"));
                     }
                 }

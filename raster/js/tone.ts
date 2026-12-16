@@ -18,7 +18,15 @@ export function mobileTone(output:any,exposure:any,opaque:boolean) {
 
 export function findUniform(node:any,seen=new Set<any>()):any{
   if(!node||typeof node!=='object'||seen.has(node))return null;
-  if(node.isUniformNode)return node.constructor;
+  if(node.isUniformNode){
+    let ctor=node.constructor;
+    while(typeof ctor==='function'&&ctor.type&&ctor.type!=='UniformNode'){
+      ctor=Object.getPrototypeOf(ctor);
+    }
+    if(typeof ctor==='function'&&(ctor.type==='UniformNode'||!node.isTextureNode&&!node.isBufferNode&&ctor===node.constructor)){
+      return ctor;
+    }
+  }
   seen.add(node);
   if(typeof node.getChildren==='function'){
     for(const child of node.getChildren()){

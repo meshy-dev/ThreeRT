@@ -212,18 +212,31 @@ function orbit(c: Context) {
   disk(c, 151, 20, 11, white);
 }
 
-function paint(c: Context, slug: string) {
-  if (slug.startsWith("demolition-derby")) racing(c);
-  else if (slug.startsWith("neon-coast-")) coast(c);
-  else if (slug.startsWith("snowball-showdown")) snow(c);
-  else if (slug.startsWith("ent-neck")) anatomy(c);
-  else if (slug.startsWith("neon-air-hockey")) hockey(c);
-  else if (slug.startsWith("8-seconds")) chrono(c);
-  else if (slug === "open") {
-    wash(c, "#242933", "#303540");
-    line(c, "#ced3dc", 9, 219, 128, 293, 128);
-    line(c, "#ced3dc", 9, 256, 91, 256, 165);
-  } else orbit(c);
+function resolveMotif(slugOrMotif: string): string {
+  const games: any[] | undefined = (globalThis as any).__boot?.catalog?.games;
+  const match = games?.find(g => g?.slug === slugOrMotif || g?.id === slugOrMotif);
+  if (match?.coverMotif) return match.coverMotif;
+  return slugOrMotif;
+}
+
+function paint(c: Context, slugOrMotif: string) {
+  const motif = resolveMotif(slugOrMotif);
+  switch (motif) {
+    case "racing": racing(c); break;
+    case "coast": coast(c); break;
+    case "snow": snow(c); break;
+    case "anatomy": anatomy(c); break;
+    case "hockey": hockey(c); break;
+    case "arena": chrono(c); break;
+    case "open":
+      wash(c, "#242933", "#303540");
+      line(c, "#ced3dc", 9, 219, 128, 293, 128);
+      line(c, "#ced3dc", 9, 256, 91, 256, 165);
+      break;
+    default:
+      orbit(c);
+      break;
+  }
 }
 
 // All paths belong to this shell, including the mark from site/brand/mark.svg.

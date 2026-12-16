@@ -7,7 +7,7 @@ import {
   type Admission, type Capability, type Scheme, type TitleInput,
 } from "../capabilities.ts";
 import { cell, devices, shippedTitles } from "../admit.ts";
-import { profiles } from "../profiles.ts";
+import { loadCatalogManifests } from "../sources.ts";
 
 /** One line of admission.tsv's input column. Shared with android/tests/AdmissionTest.java. */
 function parseInput(column: string): TitleInput | undefined {
@@ -49,8 +49,9 @@ test("a device offers the modes it has the input for", () => {
 });
 
 test("the page sees a coarse pointer by touch, or when its controller mapping plays its touch controls", () => {
-  const snowball = profiles["snowball-showdown-aziya2emdfxl"].input;
-  const derby = profiles["demolition-derby-smash-sxn37j2dlhku"].input;
+  const manifests = new Map(loadCatalogManifests(join(import.meta.dirname, "..", "games")).map(m => [m.origin!.slug, m]));
+  const snowball = manifests.get("snowball-showdown-aziya2emdfxl")!.input;
+  const derby = manifests.get("demolition-derby-smash-sxn37j2dlhku")!.input;
   assert.equal(pagePointer(derby, "gamepad"), "fine");
   assert.equal(pagePointer(derby, "touch"), "coarse");
   assert.equal(pagePointer(snowball, "gamepad"), "coarse");
@@ -84,18 +85,23 @@ test("every shipped title declares valid input, except a local project", () => {
     ["x: touch needs input.touch.auxiliary without display.auxiliary"]);
 });
 
-test("controller needs follow from each profile's bindings", () => {
-  for (const [slug, profile] of Object.entries(profiles)) {
-    const needs = profile.input.gamepad?.needs ?? [];
-    const c = profile.controls;
-    // A cursor or a camera that only a stick moves needs that stick. The D-pad repeats WASD or the arrows.
-    if (c.aim === "relative") assert.ok(needs.includes("input.analog.right"), slug + " aims with the right stick");
-    if (c.stick === "pointer") assert.ok(needs.includes("input.analog.left") || needs.includes("input.analog.right"), slug + " moves a cursor with a stick");
-    if (c.stick === "wasd" || c.stick === "arrows") assert.ok(c.up && c.down && c.left && c.right, slug + " repeats the stick on the D-pad");
-    // The landing catalog carries the reviewed declaration.
-    const land = JSON.parse(readFileSync(join(import.meta.dirname, "..", "land.json"), "utf8"));
-    const listed = [...land.games, ...land.supplemental, ...land.pinned].find((g: { slug: string }) => g.slug === slug);
-    assert.deepEqual(listed.input, profile.input, slug + " in land.json");
+test("controller needs follow from each threert.json manifest's bindings", () => {
+  const manifests = loadCatalogManifests(join(import.meta.dirname, "..", "games"));
+  assert.ok(manifests.length >= 6);
+  for (const manifest of manifests) {
+    const slug = manifest.origin?.slug ?? manifest.id;
+    const needs = manifest.input.gamepad?.needs ?? [];
+    const c = manifest.controls;
+    if (!c) continue;
+    const isRelativeAim = c.aim === "relative" || (typeof c.aim === "object" && c.aim.mode === "touch-zone");
+    if (isRelativeAim) assert.ok(needs.includes("input.analog.right"), slug + " aims with the right stick");
+    if (c.stick === "pointer") {
+      assert.ok(needs.includes("input.analog.left") || needs.includes("input.analog.right"), slug + " moves a cursor with a stick");
+    }
+    if (c.stick === "wasd" || c.stick === "arrows") {
+      const b = c.bindings ?? {};
+      assert.ok(b.up && b.down && b.left && b.right, slug + " repeats the stick on the D-pad");
+    }
   }
 });
 

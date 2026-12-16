@@ -1,7 +1,8 @@
-// Offline APK builds consume land.json. Refresh explicitly with Node 24, without evaluating game code.
+// Inspect public Meshy Land listings against android/catalog/games/*/threert.json manifests,
+// without evaluating remote game code.
 import { createHash } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
-import { profiles } from "./profiles.ts";
+import { join } from "node:path";
+import { loadCatalogManifests } from "./sources.ts";
 
 export const home = "https://meshy.land/";
 const api = "https://api.meshy.ai/web/public/3d-games/games/";
@@ -26,7 +27,6 @@ async function read(url: string, limit = 8 << 20): Promise<string> {
   return text + decoder.decode();
 }
 
-// Flight strings can end mid-record. Only decode JSON strings; never run inline scripts from the page.
 export function cards(html: string): Card[] {
   let flight = "";
   for (const m of html.matchAll(/self\.__next_f\.push\((\[1,.*?\])\)<\/script>/gs)) {
@@ -53,7 +53,6 @@ export function cards(html: string): Card[] {
   );
 }
 
-// Find an object boundary, ignoring braces and escaped quotes in titles and descriptions.
 function recordEnd(text: string, start: number): number {
   let depth = 0;
   let quoted = false;
@@ -86,7 +85,6 @@ async function inspect(url: string) {
   const html = await read(url);
   const root = new URL(".", url).href;
   for (const tag of html.matchAll(/<script\b[^>]*?\ssrc\s*=\s*["']([^"']+)["'][^>]*>/gi)) {
-    // Only the title's own scripts, never a page-wide loader or telemetry file.
     const module = new URL(tag[1], url);
     if (!module.href.startsWith(root) || !/\.m?js$/.test(module.pathname)) continue;
     const js = await read(module.href, 18 << 20);
@@ -101,56 +99,31 @@ async function inspect(url: string) {
 }
 
 export async function discover() {
+  const manifests = new Map(
+    loadCatalogManifests(join(import.meta.dirname, "games"))
+      .filter(m => m.origin?.slug)
+      .map(m => [m.origin!.slug, m]),
+  );
   const list = cards(await read(home));
   const asOf = new Date().toISOString();
   const results = [];
-  const excluded = [];
   for (const { slug, players } of list) {
-    if (players === null || results.length === 6) break;
-    if (!(slug in profiles)) continue;
+    const manifest = manifests.get(slug);
+    if (!manifest) continue;
     const info: Details = JSON.parse(await read(api + slug, 250000)).result;
     if (info?.visibility !== "public" || info.slug !== slug) throw new Error(`Not a public listing: ${slug}`);
     const version = versionOf(slug, info.playUrl);
     const engine = await inspect(info.playUrl);
-    if (engine.renderer === "unity") {
-      excluded.push({ slug, players, reason: "unity" });
-      continue;
+    if (engine.renderer === "unity") continue;
+    if (manifest.origin?.upstreamVersion && manifest.origin.upstreamVersion !== version) {
+      throw new Error(`Upstream version changed for ${slug}: ${manifest.origin.upstreamVersion} -> ${version}`);
     }
-    const profile = profiles[slug];
-    if (!profile || profile.version !== version || (profile.trial === "room") !== !info.playModes.includes("single-player")) {
-      throw new Error(`Review controls and session requirements for ${slug} (${version}) before refreshing.`);
-    }
-    results.push({
-      rank: results.length + 1, slug, title: info.title, author: info.author.name,
-      genre: info.genre, multiplayer: info.playModes.includes("multiplayer"),
-      roomRequired: !info.playModes.includes("single-player"), players,
-      pageUrl: home + "games/" + slug, playUrl: info.playUrl, ...engine, ...profile,
-    });
+    results.push({ slug, title: info.title, version, players, ...engine });
   }
-  if (results.length < 6) throw new Error("Fewer than six verified titles");
-  // Hand-picked versions stay independent of the changing popularity snapshot.
-  const { pinned = [] } = JSON.parse(await readFile(new URL("./land.json", import.meta.url), "utf8"));
-  const included = new Set(results.slice(0, 5).map(game => game.slug));
-  for (const game of pinned) {
-    if (included.has(game.slug)) throw new Error("Duplicate pinned title: " + game.slug);
-    const profile = profiles[game.slug];
-    if (!profile || profile.version !== versionOf(game.slug, game.playUrl) ||
-        (profile.trial === "room") !== game.roomRequired) {
-      throw new Error("Review controls and session requirements for pinned title " + game.slug);
-    }
-    Object.assign(game, profile);
-    included.add(game.slug);
-  }
-  return {
-    provider: "Meshy Land", source: home, asOf, metric: "playersLast7Days", listed: list.length,
-    unranked: list.filter(card => card.players === null).map(card => card.slug),
-    excluded,
-    games: results.slice(0, 4), supplemental: results.slice(4), pinned,
-  };
+  return { asOf, results };
 }
 
 if (import.meta.main) {
-  const snapshot = JSON.stringify(await discover(), null, 2) + "\n";
-  if (process.argv.includes("--write")) await writeFile(new URL("./land.json", import.meta.url), snapshot);
-  else process.stdout.write(snapshot);
+  const data = await discover();
+  for (const g of data.results) console.log(`${g.players ?? 0}\t${g.version}\t${g.renderer}\t${g.slug}`);
 }

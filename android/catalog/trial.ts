@@ -1,298 +1,323 @@
-import { click, Controller, visible } from "./controls.ts";
+// Generic declarative trial runner driven entirely by `threert.json` `trial`
+// specifications (or `ThreeRT.trial.register` in first-party non-DOM games).
+// Contains zero per-game branches or title identifiers.
+import { Controller, click, visible } from "./controls.ts";
+import type { ControlTarget, TrialBootStep, TrialMatchSpec, TrialRetryRule, TrialSpec } from "./manifest.ts";
 
+export type TrialPhase = "idle" | "waiting" | "active" | "unavailable" | "stopped";
 export type TrialStatus = {
-  phase: "waiting" | "active" | "unavailable" | "ended";
+  phase: TrialPhase;
   reason: string;
   startedAt: number;
   rounds: number;
-  activity?: { clockMs: number; speed: number };
+  activity?: Record<string, number>;
 };
 
-// Only drive the controls an offline player has. Confirm a change in the title's UI
-// before starting the measurement clock. Never score a splash screen as gameplay.
+function matchesCondition(cond: TrialMatchSpec): boolean {
+  const el = document.querySelector<HTMLElement>(cond.selector);
+  if (!el) return false;
+  if (cond.hidden !== undefined) return !!el.hidden === cond.hidden;
+  if (cond.nonZeroNumber) {
+    const v = Number(visible(cond.selector)?.textContent);
+    return Number.isFinite(v) && v > 0;
+  }
+  if (cond.pattern !== undefined) {
+    const text = (visible(cond.selector) ?? el).textContent?.trim() ?? "";
+    return new RegExp(cond.pattern).test(text);
+  }
+  return !!visible(cond.selector);
+}
+
+function ruleMatches(rule: Pick<TrialRetryRule, "whenVisible" | "whenHidden" | "whenText">): boolean {
+  if (rule.whenVisible && !visible(rule.whenVisible)) return false;
+  if (rule.whenHidden) {
+    const el = document.querySelector<HTMLElement>(rule.whenHidden);
+    if (!el || !el.hidden) return false;
+  }
+  if (rule.whenText) {
+    const el = visible(rule.whenText.selector);
+    if (!el || !new RegExp(rule.whenText.pattern).test(el.textContent?.trim() ?? "")) return false;
+  }
+  return true;
+}
+
 export class Trial {
-  readonly status: TrialStatus = { phase: "waiting", reason: "Not started", startedAt: 0, rounds: 0 };
   readonly pad: Controller;
+  readonly status: TrialStatus = { phase: "idle", reason: "Ready", startedAt: 0, rounds: 0 };
+  running = false;
   private raf = 0;
-  private requestTime = 0;
-  private stepTime = 0;
   private step = 0;
+  private stepTime = 0;
+  private stepExecuted = false;
   private wake = 0;
-  private before = "";
-  private rideState = "riding";
-  private pulse = 0;
-  private lastRide = 0;
+  private deadline = 0;
   private checkAt = 0;
+  private recordedWidth = "";
+  private retryEnteredAt = new Map<number, number>();
+  private retryFiredAt = new Map<number, number>();
+  private releaseTimers = new Map<string, number>();
 
   constructor(pad: Controller) { this.pad = pad; }
 
-  get running() { return this.raf !== 0; }
-
-  start() {
-    if (this.raf || this.status.phase === "active") return this.status;
-    if (this.pad.game.roomRequired || this.pad.game.trial === "room") {
-      this.stop("Two players and a room are required", "unavailable");
-      return this.status;
+  start(): TrialStatus {
+    this.stop("Restarting");
+    if (this.pad.game.roomRequired) {
+      return this.finish("Two signed-in players and an external room are required", "unavailable");
     }
-    this.pad.reset();
-    delete this.status.activity;
-    Object.assign(this.status, { phase: "waiting", reason: "Loading game", startedAt: 0, rounds: 0 });
-    this.step = this.wake = this.checkAt = 0;
-    this.requestTime = this.stepTime = performance.now();
+    if (!this.pad.game.trialSpec) {
+      return this.finish("No declarative trial profile in threert.json", "unavailable");
+    }
+    this.running = true;
+    const t = performance.now();
+    this.step = 0;
+    this.stepTime = t;
+    this.stepExecuted = false;
+    this.wake = 0;
+    this.checkAt = 0;
+    this.recordedWidth = "";
+    this.retryEnteredAt.clear();
+    this.retryFiredAt.clear();
+    this.releaseTimers.clear();
+    this.deadline = t + 45000;
+    Object.assign(this.status, { phase: "waiting", reason: "Loading game", startedAt: 0, rounds: 0, activity: undefined });
     this.raf = requestAnimationFrame(this.frame);
     return this.status;
   }
 
-  stop(reason: string, phase: TrialStatus["phase"] = "ended") {
+  stop(reason = "Stopped") {
+    if (!this.running && this.status.phase !== "waiting" && this.status.phase !== "active") return;
+    this.finish(reason, "stopped");
+  }
+
+  private finish(reason: string, phase: TrialPhase): TrialStatus {
+    this.running = false;
     cancelAnimationFrame(this.raf);
     this.raf = 0;
+    this.releaseTimers.clear();
     this.pad.reset();
-    this.status.reason = reason;
     this.status.phase = phase;
-  }
-
-  private advance(reason: string, t: number, delay = 150) {
     this.status.reason = reason;
-    this.stepTime = t;
-    this.step++;
-    this.wake = t + delay;
+    return this.status;
   }
 
-  private active(reason: string, t: number) {
-    Object.assign(this.status, { phase: "active", reason, startedAt: t, rounds: 1 });
-    this.wake = 0;
-    this.stepTime = t;
+  private active(reason: string, now: number) {
+    this.status.phase = "active";
+    this.status.reason = reason;
+    this.status.startedAt = now;
+    this.status.rounds = 1;
+    this.checkAt = now;
+  }
+
+  private advance(reason: string, now: number, delay = 350) {
+    this.step++;
+    this.stepExecuted = false;
+    this.stepTime = now;
+    this.wake = now + delay;
+    this.status.reason = reason;
+  }
+
+  private bind(source: string, target: ControlTarget, down: boolean) {
+    this.pad.hold("trial:" + source, target, down);
   }
 
   private frame = () => {
-    const t = performance.now();
-    try {
-      if (this.status.phase === "waiting" && t - this.requestTime > 180000) {
-        this.stop("Timed out: " + this.status.reason, "unavailable");
+    this.raf = 0;
+    if (!this.running) return;
+    const spec = this.pad.game.trialSpec;
+    if (!spec) {
+      this.finish("Missing trialSpec", "unavailable");
+      return;
+    }
+    const now = performance.now();
+    for (const [key, until] of this.releaseTimers) {
+      if (now >= until) {
+        this.releaseTimers.delete(key);
+        this.bind(key, key, false);
+      }
+    }
+    if (this.status.phase === "waiting") {
+      if (now > this.deadline) {
+        this.finish(`Timed out while ${this.status.reason.toLowerCase()}`, "unavailable");
         return;
       }
-      if (t >= this.wake) {
-        if (this.status.phase === "waiting") this.launch(t);
-        else this.replay(t - this.status.startedAt);
-      }
-    } catch (error) {
-      this.stop(String(error), "unavailable");
-      return;
+      if (now >= this.wake) this.launch(spec, now);
+    } else if (this.status.phase === "active") {
+      this.evaluateRetries(spec, now);
+      if (!this.running) return;
+      this.replay(spec, now - this.status.startedAt);
     }
     if (this.status.phase === "active" || this.status.phase === "waiting") {
       this.raf = requestAnimationFrame(this.frame);
     }
   };
 
-  private bind(code: string, down: boolean) {
-    this.pad.hold("trial:" + code, code, down);
-  }
-
-  private launch(t: number) {
-    this.wake = t + 100;
-    if (!document.querySelector("canvas") || visible("#loading")) return;
-    const elapsed = t - this.stepTime;
-    switch (this.pad.game.trial) {
-      case "derby":
-        if (!this.step && click("#play")) this.advance("Garage", t);
-        else if (this.step === 1 && click("#start")) this.advance("Derby countdown", t);
-        else if (this.step === 2 && /^1:\d\d$/.test(visible("#clock")?.textContent?.trim() ?? "")) {
-          if ((globalThis as any).__boot?.input?.scheme !== "gamepad" && !visible("#touch .gas-b")) {
-            this.stop("Derby touch controls unavailable", "unavailable");
-            return;
-          }
-          this.before = document.getElementById("boost-fill")?.style.width ?? "";
-          this.bind("KeyW", true);
-          this.bind("Space", true);
-          this.advance("Checking acceleration and boost", t, 60);
-        } else if (this.step === 3) {
-          const fill = document.getElementById("boost-fill")?.style.width ?? "";
-          if (parseFloat(fill) < parseFloat(this.before)) this.active("Derby boost consumed", t);
-          else if (elapsed > 4500) this.stop("Derby boost did not respond", "unavailable");
-        }
-        break;
-      case "snowball":
-        if (!this.step && click("#sb-go")) this.advance("Solo match countdown", t);
-        else if (this.step === 1 && /^2:\d\d$/.test(visible("#sb-timer")?.textContent?.trim() ?? "")) {
-          if (!visible("#sb-touch.on:not(.idle) .throw") || !visible("#sb-touch.on .zone.r")) {
-            this.stop("Snowball touch controls unavailable", "unavailable");
-            return;
-          }
-          this.bind("KeyW", true);
-          this.bind("KeyJ", true);
-          this.pad.move(.51, .45);
-          this.advance("Checking snowball charge", t, 100);
-        } else if (this.step === 2 || this.step === 3) {
-          const charge = document.getElementById("sb-charge");
-          const width = parseFloat((charge?.firstElementChild as HTMLElement | null)?.style.width ?? "");
-          if (this.step === 2 && width > 0 && elapsed >= 400) {
-            this.bind("KeyJ", false);
-            this.advance("Checking snowball release", t, 100);
-          } else if (this.step === 3 && width === 0 && charge?.style.opacity === "0") {
-            this.active("Solo throw released", t);
-          } else if (elapsed > 4500) this.stop("Snowball charge or release did not respond", "unavailable");
-        }
-        break;
-      case "anatomy": {
-        // The timeline can start while geometry is being prepared. An active
-        // clock on the loading card is not a valid view of the model.
-        if (/Preparing the procedure|Loading anatomy/i.test(document.body?.textContent ?? "")) {
-          this.status.reason = "Waiting for anatomy model";
-          this.wake = t + 300;
-          return;
-        }
-        const play = visible(".ent .tl .top button:nth-child(2)");
-        if (this.step === 0 && play) {
-          play.click();
-          this.advance("Starting timeline", t, 500);
-        } else if (this.step > 0) {
-          const time = visible(".ent .tl .row2")?.textContent ?? "";
-          if (/0:0[1-9]|0:[1-5]\d|1:[012]\d/.test(time.split("/")[0])) this.active("Timeline running", t);
-          else if (play?.textContent?.includes("▶") && elapsed > 2500) {
-            play.click();
-            this.advance("Waiting for model", t, 500);
-          }
-        }
-        break;
-      }
-      case "bull":
-        if (!this.step && visible(".hud .lb-btn")) {
-          this.bind("Space", true);
-          this.advance("Opening gate", t, 400);
-        } else if (this.step) {
-          this.bind("Space", false);
-          if (this.ridePhase() === "riding") {
-            this.rideState = "riding";
-            this.lastRide = this.pulse = this.checkAt = t;
-            this.active("Gate opened", t);
-          }
-          else if (elapsed > 4200 && visible(".hud .lb-btn")) this.step = 0;
-        }
-        break;
-      case "coast": {
-        const clock = document.querySelector(".nc .race .total");
-        if (!clock) break;
-        if (!this.step) {
-          this.bind("Enter", true);
-          this.advance("Starting time attack", t, 250);
-        } else {
-          this.bind("Enter", false);
-          this.bind("KeyW", true);
-          const time = clock.textContent?.trim() ?? "";
-          const speed = Number(visible(".nc .speed b")?.textContent);
-          if (/^\d+:\d{2}\.\d{2}$/.test(time) && /[1-9]/.test(time) && speed > 0) {
-            this.active("Race clock running and car moving", t);
-          }
-        }
-        break;
-      }
-      case "drift":
-        if (!this.step && click("#nd-hud .nd-overlay button.hit")) this.advance("Race countdown", t);
-        else if (this.step === 1) {
-          const timer = visible("#nd-hud .nd-timing .nd-value")?.textContent;
-          if (timer && /^\d\d:\d\d\.\d+/.test(timer) && timer !== "00:00.000") this.active("Race clock running", t);
-        }
-        break;
-      default: this.stop("No isolated input profile", "unavailable");
+  private stepPreconditionMet(step: TrialBootStep): boolean {
+    if (step.whenExists && !document.querySelector(step.whenExists)) return false;
+    if (step.whenVisible && !visible(step.whenVisible)) return false;
+    if (step.whenHidden && visible(step.whenHidden)) return false;
+    if (step.whenText) {
+      const text = step.whenText.selector
+        ? (visible(step.whenText.selector)?.textContent?.trim() ?? "")
+        : (document.body?.textContent ?? "");
+      const matched = new RegExp(step.whenText.pattern, "i").test(text);
+      if (step.whenText.negate ? matched : !matched) return false;
     }
+    return true;
   }
 
-  // The visible countdown consists of absolutely positioned children. Its
-  // container has a zero layout box in Chromium even while the player rides.
-  // The rankings button hides on a successful start in both DOM hosts.
-  private ridePhase() {
-    const menu = document.querySelector<HTMLElement>(".hud .lb-btn");
-    const card = document.querySelector<HTMLElement>(".hud .result");
-    if (!menu || !card) return "loading";
-    if (!card.hidden) return "result";
-    return menu.hidden ? "riding" : "gate";
+  private executeStepActions(step: TrialBootStep): boolean {
+    if (step.requireTouchControls?.length && (globalThis as any).__boot?.input?.scheme !== "gamepad") {
+      if (step.requireTouchControls.some(sel => !visible(sel))) {
+        this.finish("Required on-screen touch controls unavailable", "unavailable");
+        return false;
+      }
+    }
+    if (step.click && !click(step.click)) return false;
+    if (step.recordWidthOf) {
+      const el = document.querySelector<HTMLElement>(step.recordWidthOf);
+      this.recordedWidth = el?.style.width ?? "";
+    }
+    if (step.release) {
+      const list = Array.isArray(step.release) ? step.release : [step.release];
+      for (const k of list) this.bind(k, k, false);
+    }
+    if (step.press) {
+      const list = Array.isArray(step.press) ? step.press : [step.press];
+      list.forEach((target, idx) => {
+        const id = typeof target === "string" ? target : `press_${this.step}_${idx}`;
+        this.bind(id, target, true);
+      });
+    }
+    if (step.move) this.pad.move(step.move[0], step.move[1]);
+    return true;
   }
 
-  private ride(now: number) {
-    if (now - this.pulse >= 300) this.bind("Space", false);
-    if (now < this.checkAt) return;
-    this.checkAt = now + 120;
-    const phase = this.ridePhase();
-    if (phase === "riding") {
-      this.lastRide = now;
-      if (this.rideState !== "riding") this.status.rounds++;
-    } else if (now - this.lastRide > 12000) {
-      this.stop("Ride did not restart", "unavailable");
+  private launch(spec: TrialSpec, t: number) {
+    this.wake = t + 100;
+    if (!document.querySelector("canvas")) return;
+    if (spec.waitHidden && visible(spec.waitHidden)) return;
+    if (spec.waitBodyNotMatching && new RegExp(spec.waitBodyNotMatching, "i").test(document.body?.textContent ?? "")) {
+      this.status.reason = "Waiting for scene preparation";
+      this.wake = t + 250;
       return;
     }
-    if (phase !== this.rideState) {
-      this.rideState = phase;
-      this.stepTime = now;
+
+    const step = spec.boot[this.step];
+    if (!step) {
+      this.active("Trial ready", t);
+      return;
     }
-    // A button press dismisses the result. A new press opens the next gate.
-    // Retry only while the corresponding UI remains, and count confirmed starts.
-    const ready = phase === "result" ? now - this.stepTime > 850 : phase === "gate" && now - this.stepTime > 250;
-    if (ready && now - this.pulse > 1000) {
-      this.bind("Space", true);
-      this.pulse = now;
+
+    const elapsed = t - this.stepTime;
+    const hasGate = !!(step.activeWhen || step.activeWhenWidthDecreased);
+
+    if (!this.stepExecuted) {
+      if (!this.stepPreconditionMet(step)) return;
+      if (!this.executeStepActions(step)) return;
+      if (!this.running) return;
+      this.stepExecuted = true;
+      this.stepTime = t;
+      if (!hasGate) {
+        if (this.step + 1 < spec.boot.length) {
+          this.advance(step.label ?? `Boot step ${this.step + 1}`, t, step.waitMs ?? 300);
+        } else {
+          this.active(step.label ?? "Gameplay active", t);
+        }
+        return;
+      }
+      if (step.waitMs) {
+        this.wake = t + step.waitMs;
+        return;
+      }
+    }
+
+    if (step.activeWhenWidthDecreased) {
+      const el = document.querySelector<HTMLElement>(step.activeWhenWidthDecreased);
+      const cur = parseFloat(el?.style.width ?? "");
+      const prev = parseFloat(this.recordedWidth);
+      if (Number.isFinite(cur) && Number.isFinite(prev) && cur < prev) {
+        this.active(step.label ?? "Gameplay active", t);
+        return;
+      }
+    }
+
+    if (step.activeWhen) {
+      const list = Array.isArray(step.activeWhen) ? step.activeWhen : [step.activeWhen];
+      if (list.every(matchesCondition)) {
+        if (this.step + 1 < spec.boot.length) {
+          this.advance(step.label ?? `Boot step ${this.step + 1}`, t, step.waitMs ?? 150);
+        } else {
+          this.active(step.label ?? "Gameplay active", t);
+        }
+        return;
+      }
+    }
+
+    if (step.retryAfterMs && elapsed >= step.retryAfterMs) {
+      this.step = 0;
+      this.stepExecuted = false;
+      this.stepTime = t;
+      return;
+    }
+    if (step.timeoutMs && elapsed > step.timeoutMs) {
+      this.finish(`${step.label ?? "Trial step"} did not respond`, "unavailable");
     }
   }
 
-  // Wall-clock input paths make slow and fast runs exercise the same controls per second.
-  // They do not change a game's PRNG, score, clock or simulation rules.
-  private replay(ms: number) {
-    const t = ms * .001;
-    switch (this.pad.game.trial) {
-      case "derby": case "drift":
-        this.bind("KeyW", t % 9 < 8);
-        this.bind("KeyA", t % 8 > 1 && t % 8 < 2.6);
-        this.bind("KeyD", t % 8 > 4.8 && t % 8 < 6.1);
-        this.bind("Space", t % 5 < .8);
-        break;
-      case "coast":
-        this.bind("KeyW", true);
-        this.bind("KeyD", t > 5.82 && t < 6.64);
-        // Record the visible race state independently of the frame counts.
-        // Keep every collision, stall and result screen in the raw trial.
-        if (ms >= this.checkAt) {
-          this.checkAt = ms + 450;
-          const time = document.querySelector(".nc .race .total")?.textContent?.trim();
-          const clock = time?.match(/^(\d+):(\d\d)\.(\d\d)$/);
-          const speed = Number(visible(".nc .speed b")?.textContent);
-          this.status.activity = {
-            clockMs: clock ? Number(clock[1]) * 60000 + Number(clock[2]) * 1000 + Number(clock[3]) * 10 : -1,
-            speed: Number.isFinite(speed) ? speed : -1,
-          };
-        }
-        break;
-      case "snowball":
-        this.bind("KeyW", t % 5 < 3);
-        this.bind("KeyA", t % 6 < 1.6);
-        this.bind("KeyD", t % 6 > 3 && t % 6 < 4.6);
-        this.bind("KeyJ", t % 1.65 < 1.18);
-        this.bind("Space", t % .41 < .19);
-        this.pad.move(.5 + .2 * Math.sin(t * 1.2), .45 + .04 * Math.cos(t));
-        break;
-      case "anatomy":
-        // Play through automatic pauses at the end of each step. Orbiting
-        // is still ordinary pointer input, including between steps.
-        if (ms >= this.checkAt) {
-          this.checkAt = ms + 350;
-          const play = visible(".ent .tl .top button:nth-child(2)");
-          if (play && /▶|^Play/i.test(play.textContent?.trim() ?? "")) {
-            play.click();
-            this.status.rounds++;
-          }
-        }
-        this.pad.move(.59 + .075 * Math.sin(t * 1.4), .38 + .032 * Math.sin(t * .7));
-        this.bind("Mouse0", t % 6 < 4);
-        break;
-      case "bull": {
-        // A ride lasts at most eight seconds. Continue through retries, including the
-        // game's own result animation and gate, rather than timing an idle scorecard.
-        this.ride(this.status.startedAt + ms);
-        if (!this.running) return;
-        this.bind("KeyD", t % 3 < .75);
-        this.bind("KeyW", t % 3 >= .75 && t % 3 < 1.5);
-        this.bind("KeyA", t % 3 >= 1.5 && t % 3 < 2.25);
-        this.bind("KeyS", t % 3 >= 2.25);
-        break;
+  private evaluateRetries(spec: TrialSpec, now: number) {
+    if (!spec.retry?.length || now < this.checkAt) return;
+    this.checkAt = now + 150;
+    spec.retry.forEach((rule, idx) => {
+      if (!ruleMatches(rule)) {
+        this.retryEnteredAt.delete(idx);
+        return;
       }
+      const entered = this.retryEnteredAt.get(idx) ?? (this.retryEnteredAt.set(idx, now), now);
+      if (now - entered < (rule.delayMs ?? 0)) return;
+      const lastFired = this.retryFiredAt.get(idx) ?? 0;
+      if (now - lastFired < (rule.cooldownMs ?? 900)) return;
+      this.retryFiredAt.set(idx, now);
+      if (rule.click) click(rule.click);
+      if (rule.tapKey) {
+        this.bind(rule.tapKey, rule.tapKey, true);
+        this.releaseTimers.set(rule.tapKey, now + 260);
+      }
+      if (rule.countRound) this.status.rounds++;
+    });
+  }
+
+  private replay(spec: TrialSpec, ms: number) {
+    const t = ms * .001;
+    for (let i = 0; i < (spec.loop?.length ?? 0); i++) {
+      const track = spec.loop![i];
+      if (track.kind === "key") {
+        let down = true;
+        if (track.periodSec && track.periodSec > 0) {
+          const phase = t % track.periodSec;
+          const start = track.startSec ?? 0;
+          const end = track.endSec ?? track.periodSec;
+          down = phase >= start && phase < end;
+        }
+        this.bind(`loop_${i}`, track.target, down);
+      } else if (track.kind === "pointer-orbit") {
+        const dx = track.ampX * Math.sin(t * track.freqX);
+        const dy = track.ampY * (track.useCosY ? Math.cos(t * track.freqY) : Math.sin(t * track.freqY));
+        this.pad.move(track.centerX + dx, track.centerY + dy);
+      }
+    }
+    if (spec.telemetry) {
+      const tel = spec.telemetry;
+      const activity: Record<string, number> = {};
+      if (tel.clockSelector) {
+        const time = document.querySelector(tel.clockSelector)?.textContent?.trim();
+        const m = time?.match(/^(\d+):(\d\d)\.(\d\d)$/);
+        activity.clockMs = m ? Number(m[1]) * 60000 + Number(m[2]) * 1000 + Number(m[3]) * 10 : -1;
+      }
+      if (tel.speedSelector) {
+        const speed = Number(visible(tel.speedSelector)?.textContent);
+        activity.speed = Number.isFinite(speed) ? speed : -1;
+      }
+      this.status.activity = activity;
     }
   }
 }
