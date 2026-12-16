@@ -96,7 +96,7 @@ final class MenuView extends FrameLayout {
         header.addView(pause, spaced(c, -2));
         restart = new Widgets.IconButton(c, "restart", "Restart", () -> menu.host.command("restart"));
         header.addView(restart, spaced(c, -2));
-        leave = new Widgets.Pill(c, "Library", null, false, 40, this::leaveTapped);
+        leave = new Widgets.Pill(c, menu.app ? "Quit" : "Library", null, false, 40, this::leaveTapped);
         header.addView(leave, spaced(c, -2));
         close = new Widgets.IconButton(c, "close", "Close the menu", menu::dismiss);
         header.addView(close, spaced(c, -2));
@@ -338,7 +338,7 @@ final class MenuView extends FrameLayout {
         } else {
             JSONObject game = menu.game();
             String slug = game == null ? "" : game.optString("slug");
-            String sub = slug.equals("open") ? "Local project" : menu.catalog.byline(game);
+            String sub = slug.equals("open") ? "Local project" : slug.equals("app") ? "Version " + game.optString("version") : menu.catalog.byline(game);
             title.set(menu.session == null ? "ThreeRT" : menu.session.optString("title"), sub);
             legend.set(game);
             perf.preset = preset(menu.session);
@@ -519,7 +519,7 @@ final class MenuView extends FrameLayout {
     private void leaveTapped() {
         if (!leave.armed) {
             leave.armed = true;
-            leave.set("Leave game?", true);
+            leave.set(menu.app ? "Quit game?" : "Leave game?", true);
             removeCallbacks(disarm);
             postDelayed(disarm, 2800);
             return;
@@ -531,7 +531,7 @@ final class MenuView extends FrameLayout {
     private void disarm() {
         if (leave == null || !leave.armed) return;
         leave.armed = false;
-        leave.set("Library", true);
+        leave.set(menu.app ? "Quit" : "Library", true);
     }
 
     /** The host is going away or the sheet closed: let go of every key and button. */
@@ -591,7 +591,7 @@ final class MenuView extends FrameLayout {
         card.addView(detail);
         LinearLayout row = new LinearLayout(ctx);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        row.addView(new Widgets.Pill(ctx, "Library", "A", true, 52, () -> menu.host.command("library")),
+        row.addView(new Widgets.Pill(ctx, menu.app ? "Quit" : "Library", "A", true, 52, () -> menu.host.command("library")),
             new LinearLayout.LayoutParams(0, -2, 1));
         LinearLayout.LayoutParams ap = new LinearLayout.LayoutParams(0, -2, 1);
         ap.leftMargin = Theme.px(ctx, 10);

@@ -11,6 +11,9 @@ mod acquire;
 mod present;
 #[cfg(target_os = "android")]
 mod android;
+// The same page in the iOS shell (ios/README.md).
+#[cfg(target_os = "ios")]
+mod ios;
 #[cfg(any(target_os = "android", test))]
 mod cache;
 mod decode_pool;
@@ -93,7 +96,9 @@ impl Guest {
     ) -> Result<Self, String> {
         let overlay = ui.is_empty()
             && match config["game"]["slug"].as_str() {
-                Some("open") => true,
+                // A local project or a packaged game (threert build): one realm
+                // for its WebGPU canvas and its retained UI.
+                Some("open" | "app") => true,
                 Some("showcase") => config["benchmark"] != true,
                 _ => false,
             };
@@ -141,7 +146,7 @@ impl Guest {
 
     fn eval(&self, source: &str, url: &str) -> Result<(), String> {
         let c = self.ctx()?;
-        if url == "project.js" && matches!(self, Self::Ui { overlay: true, .. }) {
+        if matches!(url, "project.js" | "game.js") && matches!(self, Self::Ui { overlay: true, .. }) {
             // Keep a project's local function frame() separate from the optional
             // globalThis.frame callback that PocketJS calls once per guest turn.
             c.eval(&format!("(function(){{{source}\n}}).call(globalThis)"), url)?;

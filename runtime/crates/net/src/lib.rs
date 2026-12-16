@@ -329,10 +329,6 @@ fn float_array(c: Ctx, data: &[f32]) -> Value {
 // platform trust store and cache. The host feeds results into the regular net.ts dispatcher.
 #[cfg(target_os = "android")]
 fn install_transport(c: Ctx, net: Value) {
-    net.set(c, "dispatch", c.function(|c, _, args| {
-        let f = HANDLER.with(|h| h.borrow().as_ref().map(|p| p.get())).ok_or("net handler is not installed")?;
-        c.call(f, None, args)
-    }));
     for name in ["fetch", "wsOpen", "wsSend"] {
         net.set(c, name, c.function(move |_, _, _| Err(format!("{name}: the host has no transport"))));
     }
@@ -413,6 +409,12 @@ pub fn install(c: Ctx, native: Value) {
     let net = c.object();
     native.set(c, "net", net);
     let def = |name: &str, f: Value| net.set(c, name, f);
+    // A host that answers requests itself (the Android and iOS game shells) feeds
+    // the results into the regular net.ts dispatcher.
+    def("dispatch", c.function(|c, _, args| {
+        let f = HANDLER.with(|h| h.borrow().as_ref().map(|p| p.get())).ok_or("net handler is not installed")?;
+        c.call(f, None, args)
+    }));
 
     def("setHandler", c.function(|c, _, a| {
         let f = arg(a, 0, c);

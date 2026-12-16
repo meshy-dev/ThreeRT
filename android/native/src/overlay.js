@@ -19,6 +19,12 @@
     return {
       id,
       contains: (px, py) => px >= x && px < x + w && py >= y && py < y + h,
+      // Keeps the size. A moved button is hit where it is drawn.
+      moveTo(nx, ny) {
+        x = nx; y = ny;
+        ui.setProp(id, prop.left, x);
+        ui.setProp(id, prop.top, y);
+      },
       remove: () => ui.destroyNode(id),
     };
   }

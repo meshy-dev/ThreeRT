@@ -1,0 +1,17 @@
+{
+  "name": "firefly-field",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev:android": "threert dev android",
+    "dev:ios": "threert dev ios",
+    "android": "threert run android",
+    "ios": "threert run ios",
+    "build": "threert build android --release && threert build ios --release",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/three": "0.187.0",
+    "typescript": "^5.9.3"
+  }
+}

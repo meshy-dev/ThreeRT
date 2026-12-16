@@ -119,6 +119,17 @@ adb install -r out/android/ThreeRT.apk
 
 Choose **Orbit Foundry** for the offline sample. **Open project** runs a bundled JavaScript file selected in Android Files. Catalog games fetch the published content at launch. The previous Android path-tracing demo is retired.
 
+### Package one three.js game as an Android and an iOS app
+
+The [`threert` CLI](cli/README.md) turns one three.js game into its own app on both platforms, with its name, icon and id, opening straight into the game. Start from [the template](templates/game) or port a game with the [threert-game-shell skill](.claude/skills/threert-game-shell/SKILL.md).
+
+```sh
+npm install --global ./cli
+threert init star-hop && cd star-hop
+threert dev android            # or ios: reloaded on every save
+threert build android --release && threert build ios --release
+```
+
 ### three.js on a Sony PS3
 
 The PS3 runtime and its three.js renderer are built in [PocketJS](https://github.com/pocket-nexus/pocketjs/tree/main/programs/ps3), with PSL1GHT, for a console with custom firmware. How it works and what it measured: [three.js on a Sony PS3](https://threert.dev/blog/ps3/).

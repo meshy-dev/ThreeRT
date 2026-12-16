@@ -16,8 +16,8 @@ Get the native scene renderer with `await ThreeRT.createRenderer({ prefer: ["ras
 
 | Helper | Result |
 | --- | --- |
-| `panel(x, y, width, height, rgb, radius = 0, opacity = 1)` | Retained rectangle with `setFill(rgb, opacity)` |
-| `label(x, y, width, height, text, slot = 2, rgb = 0xf5f4ef, center = false)` | Single line with `setText(text)`. Slots 0–7 use sizes 13, 14, 16, 18, 21, 26, 32 and 12. |
+| `panel(x, y, width, height, rgb, radius = 0, opacity = 1)` | Retained rectangle with `setFill(rgb, opacity)` and `moveTo(x, y)` |
+| `label(x, y, width, height, text, slot = 2, rgb = 0xf5f4ef, center = false)` | Single line with `setText(text)` and `moveTo(x, y)`. Slots 0–7 use sizes 13, 14, 16, 18, 21, 26, 32 and 12. |
 | `button(x, y, width, key, text, activate, accent = 0xff995c)` | 52 px high. Calls `activate()` on key down or touch release inside. Use lowercase face keys such as `"a"`. Change the caption with `setText(text)`. |
 | `onInput(handler)` | Receive unclaimed events. `axis` carries `lx, ly, rx, ry`, `button` carries `code, down`, and `touch` carries `id, phase, x, y`. Clear held state on `suspend`. |
 

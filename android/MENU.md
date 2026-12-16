@@ -27,7 +27,7 @@ In the library, **L3** and the menu buttons open the menu too: the sheet on a si
 | **LB** and **RB** | Previous and next page |
 | **B**, Back, **L3**, Start, Escape | Close the menu or give the controller back |
 
-The header has **Pause**, **Restart** and **Library**. Pause stops the game; closing the sheet resumes it. It is not offered during a benchmark. **Library** asks for a second press before it leaves the game. Holding Select still returns to the library directly.
+The header has **Pause**, **Restart** and **Library**. Pause stops the game; closing the sheet resumes it. It is not offered during a benchmark. **Library** asks for a second press before it leaves the game. Holding Select still returns to the library directly. In an app that packages one game ([cli/README.md](../cli/README.md)) the button is **Quit**: it asks the same way, then closes the app, and the header shows the game's version.
 
 ## Library
 

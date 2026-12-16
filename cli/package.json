@@ -1,0 +1,14 @@
+{
+  "name": "@threert/cli",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Package one three.js game as an Android and an iOS app on ThreeRT",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "threert": "threert.ts"
+  },
+  "engines": {
+    "node": ">=22.18"
+  }
+}

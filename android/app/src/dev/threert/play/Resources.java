@@ -11,8 +11,16 @@ import static dev.threert.play.Support.*;
 final class Resources {
     interface Reply { void complete(JSONObject info, byte[] body); }
     private final ResourceClient client;
+    // A packaged game (threert build) reads its own folder instead of a publisher.
+    private final BundledFiles files;
+
+    Resources(BundledFiles files) {
+        client=null;
+        this.files=files;
+    }
 
     Resources(File cacheDir,JSONObject game) {
+        files=null;
         URI base=URI.create(game.optString("playUrl","https://threert.invalid/index.html")).resolve(".");
         Map<String,String> pins=new HashMap<>();
         JSONObject revision=game.optJSONObject("revision");
@@ -44,8 +52,9 @@ final class Resources {
         if (verbose) client.setDiagnostic(Support::trace);
     }
     private final java.util.concurrent.atomic.AtomicInteger webIds=new java.util.concurrent.atomic.AtomicInteger(1_000_000);
-    boolean allowed(URI u) { return client.allowed(u); }
+    boolean allowed(URI u) { return client!=null && client.allowed(u); }
     android.webkit.WebResourceResponse webResponse(String url) {
+        if(client==null)return null;
         java.util.concurrent.CountDownLatch latch=new java.util.concurrent.CountDownLatch(1);
         int[] code={0};
         String[] contentType={null};
@@ -72,9 +81,10 @@ final class Resources {
         int sc=code[0]>=200&&code[0]<600?code[0]:200;
         return new android.webkit.WebResourceResponse(pureMime,encoding,sc,"OK",headers,new java.io.ByteArrayInputStream(payload[0]));
     }
-    void setProgress(Consumer<String> sink) { client.setProgress(sink); }
-    void setFailure(Consumer<String> sink) { client.setFailure(sink); }
+    void setProgress(Consumer<String> sink) { if(client!=null)client.setProgress(sink); }
+    void setFailure(Consumer<String> sink) { if(client!=null)client.setFailure(sink); }
     void request(JSONObject message,Reply reply) {
+        if(files!=null){files.request(message,reply);return;}
         int id=message.optInt("id");
         String url=message.optString("url");
         client.request(id,message.optString("method","GET"),url,(status,mime,data,error)->{
@@ -86,6 +96,6 @@ final class Resources {
             }
         });
     }
-    void abort(int id) { client.abort(id); }
-    void close() { client.close(); }
+    void abort(int id) { if(files!=null)files.abort(id); else client.abort(id); }
+    void close() { if(files!=null)files.close(); else client.close(); }
 }

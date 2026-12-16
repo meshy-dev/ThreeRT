@@ -1,0 +1,14 @@
+{
+  "name": "Firefly Field",
+  "id": "com.example.fireflyfield",
+  "version": "1.0.0",
+  "build": 1,
+  "entry": "src/main.ts",
+  "assets": "assets",
+  "icon": "icon.png",
+  "resolution": 720,
+  "input": {
+    "gamepad": { "needs": ["input.buttons"] },
+    "touch": { "needs": ["input.touch"], "controls": "page" }
+  }
+}

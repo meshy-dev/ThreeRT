@@ -76,6 +76,8 @@ public final class Menu implements DisplayManager.DisplayListener {
     final Console console = new Console(400);
     boolean pointerLock;
     final Stats stats = new Stats();
+    /** A packaged game (threert build): there is no library, and leaving quits the app. */
+    public boolean app;
 
     public Menu(Activity activity, Host host) {
         this.activity = activity;

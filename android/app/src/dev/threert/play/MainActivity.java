@@ -50,6 +50,11 @@ public final class MainActivity extends Activity implements Menu.Host {
     private boolean lastBench;
     private byte[] lastCode;
     private static final int OPEN=71;
+    // A packaged game (threert build, cli/README.md): no library, the game
+    // starts at launch and leaving it quits. devServer is the CLI's dev server
+    // in a development build (--es dev http://127.0.0.1:PORT).
+    private boolean appMode;
+    private String devServer;
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         Support.verbose=development();
@@ -96,13 +101,16 @@ public final class MainActivity extends Activity implements Menu.Host {
         window.addView(menu.overlayLayer(),new FrameLayout.LayoutParams(-1,-1));
         setContentView(window);
         catalog=parse(text(this,"catalog.json"));
+        appMode=catalog.optBoolean("app");
+        menu.app=appMode;
         menu.catalog(catalog);
         refreshInput();
         selected=store.getString("selected","");
         quality=GraphicsMode.restore(store.getString("quality","auto")).key;
         String id=getIntent().getStringExtra("game");
         JSONObject game=find(id);
-        if(game!=null && !game.optString("slug").equals("open") && !game.optBoolean("roomRequired")){
+        if(appMode)startApp();
+        else if(game!=null && !game.optString("slug").equals("open") && !game.optBoolean("roomRequired")){
             direct=true;
             height=resolution(option("resolution",height,540,1080));
             target=development() && "web".equals(getIntent().getStringExtra("renderer"))?"web":"native";
@@ -141,6 +149,27 @@ public final class MainActivity extends Activity implements Menu.Host {
         root.removeAllViews();
         notice=null;
     }
+    /** Reads the packaged game's script (from the APK or the dev server) and starts it. */
+    private void startApp(){
+        JSONObject game=find("app");
+        selected="app";
+        height=resolution(game.optInt("resolution",720));
+        String dev=development()?getIntent().getStringExtra("dev"):null;
+        devServer=dev;
+        clean();
+        new Thread(()->{
+            try{
+                byte[] code=BundledFiles.script(getAssets(),dev);
+                runOnUiThread(()->{if(!stopped)launch(find("app"),false,code);});
+            }catch(Exception e){
+                runOnUiThread(()->problem(dev==null?"This app has no game script: "+e.getMessage():"No game from the dev server at "+dev+": "+e.getMessage()));
+            }
+        },"ThreeRT-app").start();
+    }
+    /** Leaves the game: to the library, or out of a packaged game's app. */
+    private void leave(){if(appMode)finish();else library();}
+    /** After an end card: the library, or the packaged game again. */
+    private void again(){if(appMode)startApp();else library();}
     private void library(){
         clean();
         library=true;
@@ -184,7 +213,7 @@ public final class MainActivity extends Activity implements Menu.Host {
         clean();library=false;
         lastGame=game;lastBench=bench;lastCode=code;
         String url=game.optString("playUrl","https://threert.invalid/"+selected+"/index.html");
-        if(code!=null)url="https://threert.invalid/local/"+sha256(code)+"/index.html";
+        if(code!=null)url=appMode?Bundled.PAGE:"https://threert.invalid/local/"+sha256(code)+"/index.html";
         if(!direct)store.edit().putString("selected",selected).apply();
         String backend=bench&&development()?target:"native";
         String requested=direct&&development()?getIntent().getStringExtra("tune"):null;
@@ -249,6 +278,7 @@ public final class MainActivity extends Activity implements Menu.Host {
             "presentation",debug,
             "tune",tune,"seed",option("seed",71523,1,2147483647),"storage",bench?"{}":store.getString(url,"{}"),
             "companion",true,"input",json("capabilities",Capabilities.json(caps),"mode",inputMode,"scheme",admission.scheme));
+        if(appMode&&devServer!=null)put(boot,"devServer",devServer);
         menu.session(boot);
         if(code!=null)menu.source("project.js",code);
         trace("Launch "+selected+" "+backend+" "+height+"p"+(bench?" test":""));
@@ -275,7 +305,7 @@ public final class MainActivity extends Activity implements Menu.Host {
             // Let that callback unwind, and never pause a replacement session.
             root.post(()->{if(!stopped && notice==card && web==layer)layer.suspend();});
         }
-        card.setOnClickListener(v->{if(notice==card&&!stopped)library();});
+        card.setOnClickListener(v->{if(notice==card&&!stopped)again();});
         root.addView(card);
     }
     void pageGone(WebLayer layer,boolean crashed) {
@@ -373,7 +403,8 @@ public final class MainActivity extends Activity implements Menu.Host {
         if(terminal()){
             if("button".equals(m.optString("type")) && m.optBoolean("down")){
                 String key=m.optString("code");
-                if(key.equals("a")||key.equals("b")||key.equals("start"))library();
+                if(appMode&&key.equals("b"))finish();
+                else if(key.equals("a")||key.equals("b")||key.equals("start"))again();
             }
             return;
         }
@@ -399,7 +430,7 @@ public final class MainActivity extends Activity implements Menu.Host {
             if(event.getAction()==KeyEvent.ACTION_UP)onBackPressed();
             return true;
         }
-        if(event.getKeyCode()==KeyEvent.KEYCODE_BUTTON_SELECT&&!library&&event.getAction()==KeyEvent.ACTION_DOWN&&event.getRepeatCount()==10){
+        if(event.getKeyCode()==KeyEvent.KEYCODE_BUTTON_SELECT&&!library&&!appMode&&event.getAction()==KeyEvent.ACTION_DOWN&&event.getRepeatCount()==10){
             library();return true;
         }
         return pad.key(event)||super.dispatchKeyEvent(event);
@@ -408,9 +439,9 @@ public final class MainActivity extends Activity implements Menu.Host {
         return menu.motion(event)||pad.move(event,library)||super.dispatchGenericMotionEvent(event);
     }
     @Override public void onBackPressed(){
-        if(terminal()){library();return;}
+        if(terminal()){leave();return;}
         // In a game, Back opens the game menu; leaving is one of its actions.
-        if(!library){if(!menu.summon())library();return;}
+        if(!library){if(!menu.summon())leave();return;}
         if(runtime==null || !runtime.ready()){finish();return;}
         input(json("type","button","code","back","down",true));
     }
@@ -451,7 +482,7 @@ public final class MainActivity extends Activity implements Menu.Host {
     @Override public void command(String action){
         if(stopped)return;
         switch(action){
-            case "library"->library();
+            case "library"->leave();
             case "input"->refreshInput();
             case "restart"->{if(!library&&lastGame!=null)launch(lastGame,lastBench,lastCode);}
             case "pause","resume"->{

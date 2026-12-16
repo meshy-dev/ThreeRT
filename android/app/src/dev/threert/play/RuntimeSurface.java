@@ -39,7 +39,10 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
         this.local=local;
         this.library=!boot.has("game");
         pipeline=!library&&!"stock".equals(boot.optString("tune"));
-        resources=library ? null : new Resources(a.getCacheDir(),boot.optJSONObject("game"));
+        JSONObject game=boot.optJSONObject("game");
+        resources=library ? null : "app".equals(game.optString("slug"))
+            ? new Resources(new BundledFiles(a.getAssets(),boot.optString("devServer",null)))
+            : new Resources(a.getCacheDir(),game);
         if(resources!=null) {
             resources.setProgress(stage->a.runOnUiThread(()->{
                 if(!disposed&&!failed)activity.message(json("type","status","message",stage),false);
@@ -135,11 +138,12 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
                 started=true;
                 if(!library) {
                     String id=boot.optJSONObject("game").optString("slug");
-                    if (id.equals("showcase") || id.equals("open") || boot.optJSONObject("game").optString("renderer").equals("webgl")) {
+                    boolean project=id.equals("open")||id.equals("app");
+                    if (id.equals("showcase") || project || boot.optJSONObject("game").optString("renderer").equals("webgl")) {
                         check(NativeHost.eval(asset(activity,"three.js"),"three.js"));
                     }
                     if (id.equals("showcase")) check(NativeHost.eval(asset(activity,"showcase.js"),"sample.js"));
-                    else if (id.equals("open")) check(NativeHost.eval(local,"project.js"));
+                    else if (project) check(NativeHost.eval(local,id.equals("app")?"game.js":"project.js"));
                     else {
                         check(NativeHost.eval(asset(activity,"pad.js"),"pad.js"));
                         JSONObject game=boot.optJSONObject("game");

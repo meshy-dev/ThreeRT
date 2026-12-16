@@ -1,0 +1,7 @@
+{
+  "seconds": 45,
+  "fireflies": 14,
+  "radius": 18,
+  "speed": 7,
+  "dash": { "speed": 2.4, "seconds": 0.35, "cooldown": 1.1 }
+}
