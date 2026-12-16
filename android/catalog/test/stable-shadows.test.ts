@@ -52,7 +52,7 @@ const off=[false,.74,true,true];
 const held=[true,0,false,false];
 
 test('only the warmed direct draw retains its shadow program, then restores the disabled scene',()=>{
-  for(const [trial,preset] of [['arena','rapid'],['snowball','mobile'],['candy','rapid']]){
+  for(const [trial,preset] of [['arena','rapid'],['snowball','mobile']]){
     const f=fixture(trial as Adapter,preset);
     f.policy.enabled=false;
     assert.deepEqual(f.render(),[off,off,off]);
@@ -92,7 +92,7 @@ test('different lights, disposed maps, offscreen passes, custom shadows and othe
     change(f);
     assert.deepEqual(f.render(),[off,off,off]);
   }
-  for(const f of [fixture('arena','mobile'),fixture('candy','rapid','stock'),
+  for(const f of [fixture('arena','mobile'),fixture('snowball','rapid','stock'),
                   fixture('snowball','original'),fixture('derby','rapid')]){
     f.render();
     f.policy.enabled=false;

@@ -11,7 +11,7 @@ export type Profile = {
   shortTitle: string;
   hint: string;
   start: string;
-  trial: "candy" | "derby" | "snowball" | "anatomy" | "room" | "bull" | "drift" | "coast";
+  trial: "derby" | "snowball" | "anatomy" | "room" | "bull" | "drift" | "coast";
   controls: Controls;
   // How the title can be played and what each way needs (capabilities.ts, android/INPUT.md).
   // Review it with the controls: the gamepad needs follow from the bindings above.
@@ -29,18 +29,6 @@ const buttons: TitleInput["gamepad"] = { needs: ["input.buttons"] };
 const pageTouch: TitleInput["touch"] = { needs: ["input.touch"], controls: "page" };
 
 export const profiles: Record<string, Profile> = {
-  "christmas-crunchy-candy-w75wp7gdb54j": {
-    version: "v4", trial: "candy", shortTitle: "Crunchy Candy",
-    hint: "Stick moves cursor · A holds and drags · X picks a shape · Y advances",
-    start: "Choose a shape with X. Press Y, then drag down and back up while holding A. Use Y to start cracking the shell.",
-    // The cursor follows a stick: the D-pad sends keys, not the cursor. Touch drags on the scene itself.
-    input: { gamepad: { needs: ["input.buttons", "input.analog.left"] }, touch: { needs: ["input.touch"], controls: "direct" } },
-    controls: {
-      stick: "pointer", aim: "pointer", a: "Mouse0", b: "Escape", r2: "Mouse0",
-      x: "Shape", y: "Continue", start: "Continue", l1: "KeyA", r1: "KeyD",
-      left: "KeyA", right: "KeyD", up: "ArrowUp", down: "ArrowDown",
-    },
-  },
   "demolition-derby-smash-sxn37j2dlhku": {
     version: "v1", trial: "derby", shortTitle: "Demolition Derby",
     hint: "A starts and boosts · Left stick steers · RT accelerates · LT brakes · B pauses",

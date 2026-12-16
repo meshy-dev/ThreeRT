@@ -29,8 +29,8 @@ HEIGHTS = (540, 720, 900, 1080)
 AUTO_HEIGHTS = (324, 360, 414, 468, 540, 594, 648, 720, 810, 900, 990, 1080)
 SPEED_HEIGHTS = (270, 288)
 AUTO_COLUMNS = {"width", "height", "targetFps", "thermal", "adpf"}
-GAMES = ("candy", "derby", "snowball", "anatomy", "bull", "coast")
-PRESETS = ("original", "lod", "mobile", "rapid")
+GAMES = ("derby", "snowball", "anatomy", "bull", "coast")
+PRESETS = ("original", "ultra", "high", "lod", "mobile", "rapid")
 VARIANTS = ("web", "stock", "original", "handheld")
 ADAPTIVE = {"auto": 0, "generic": 0, "pace30": 30, "pace60": 60}
 HANDHELD = ("handheld", "handheld-stock", "handheld-bridge", *ADAPTIVE)
@@ -246,6 +246,8 @@ def validate(report, sample):
     if sample.get("runId"):
         expected["runId"] = sample["runId"]
     wrong = [k for k, v in expected.items() if type(report.get(k)) is not type(v) or report[k] != v]
+    if auto and wrong == ["preset"] and report.get("deviceTier") in ("high", "mid") and report.get("preset") in ("ultra", "high", "mobile", "rapid"):
+        wrong = []
     if wrong:
         raise Failure("missing or mismatched " + ", ".join(wrong))
     native = sample["renderer"] == "native"

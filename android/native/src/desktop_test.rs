@@ -63,7 +63,7 @@ fn native_catalog_trial() {
         });
     let file = |p: &str| std::fs::read_to_string(root.join(p)).expect("Build JS assets first");
     let json_file = |p: &str| serde_json::from_str::<Json>(&file(p)).unwrap();
-    let id = std::env::var("THREERT_TRIAL").unwrap_or("candy".into());
+    let id = std::env::var("THREERT_TRIAL").unwrap_or("derby".into());
     let catalog = json_file("catalog.json");
     let mut game = catalog["games"]
         .as_array()

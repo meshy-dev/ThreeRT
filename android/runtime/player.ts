@@ -58,6 +58,7 @@ async function start(modules:Modules, coarsePointer:boolean){
   dom.doc.readyState='complete';
   dispatchEvent(new Event('load'));
   dom.flush(performance.now());
+  await host.threeRT?.warmup?.();
   if(benchmark){
     if(!host.__startTrial)throw Error('No controller trial installed');
     host.__startTrial();

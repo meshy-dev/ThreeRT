@@ -88,7 +88,7 @@ node android/catalog/admit.ts --caps input.buttons --mode gamepad
 node android/catalog/admit.ts --json
 ```
 
-On a D-pad-only device, Candy needs a left stick or a touchscreen and Snowball needs a right stick or a touchscreen. Everything else plays everywhere in the reference set. Add a device to `devices.json` to ask about it.
+On a D-pad-only device, Snowball needs a right stick or a touchscreen. Everything else plays everywhere in the reference set. Add a device to `devices.json` to ask about it.
 
 ## The touchpad and the page
 

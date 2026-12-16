@@ -1,13 +1,14 @@
 import {renderPolicy} from './policy.ts';
-import {budgetPipeline} from './budget.ts';
+import {budgetPipeline,fullPipelineBudget,retireImperativeBudget} from './budget.ts';
 
-// These revisions use a single color pass followed by a stack of screen effects.
-// Use its own scene, lights, materials, animation and camera. Mobile omits the
-// full-size velocity/normal attachments, tracking passes and post-processing.
+// High-tier devices retain the publisher's full RenderPipeline post-processing,
+// shadows, IBL and materials with lossless culling and auxiliary pass pacing.
+// Mobile/rapid presets on entry devices omit velocity/normal MRT and post-fx.
 export function composition(boot:any, report:(m:any)=>void) {
-  const direct=renderPolicy(boot).directColor;
+  const high=['high','ultra'].includes(boot?.preset);
+  const direct=!high&&renderPolicy(boot).directColor;
   const adaptive=boot?.adaptive&&boot.tune!=='stock'&&boot.tune!=='bridge';
-  if(!['mobile','rapid'].includes(boot?.preset)||!direct&&!adaptive)return ()=>{};
+  if(!high&&!['mobile','rapid'].includes(boot?.preset)||!direct&&!adaptive)return ()=>{};
   const passes=new Set<any>();
   const pending=new Set<any>();
   const log=(data:object)=>{if(boot.diagnostic)report({type:'diagnostic',composition:data});};
@@ -24,6 +25,11 @@ export function composition(boot:any, report:(m:any)=>void) {
       // color pass. Keep this association even if the active view changes.
       const linked=pending.size===1?pending.values().next().value:null;
       pending.clear();
+      if(linked&&node.renderer)retireImperativeBudget(node.renderer);
+      if(high){
+        if(linked)fullPipelineBudget(node,linked,boot,log,()=>passes.size===1&&passes.has(linked));
+        return;
+      }
       if(!direct){
         if(linked)budgetPipeline(node,linked,boot,log,()=>passes.size===1&&passes.has(linked));
         return;

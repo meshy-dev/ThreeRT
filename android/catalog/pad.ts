@@ -5,6 +5,10 @@ type Host = typeof globalThis & {
   __boot?: { game?: Game };
   __pad?: (event: PadEvent) => void;
   __trial?: TrialStatus;
+  __guestTrial?: {
+    start: (status: TrialStatus, pad: Controller) => TrialStatus | void;
+    stop?: (reason: string, status: TrialStatus, pad: Controller) => void;
+  };
   __startTrial?: () => TrialStatus;
   __stopTrial?: () => void;
   __disposePad?: () => void;
@@ -14,10 +18,18 @@ export function installPad(host: Host, game: Game) {
   host.__disposePad?.();
   const pad = new Controller(game);
   const trial = new Trial(pad);
-  const stop = () => trial.stop("Stopped");
+  let guestActive = false;
+  const stop = (reason = "Stopped") => {
+    if (guestActive) {
+      guestActive = false;
+      host.__guestTrial?.stop?.(reason, trial.status, pad);
+    }
+    trial.stop(reason);
+  };
+  const onBlur = () => stop();
   const dispose = () => {
     stop();
-    host.removeEventListener("blur", stop);
+    host.removeEventListener("blur", onBlur);
     host.removeEventListener("pagehide", dispose);
     delete host.__disposePad;
     delete host.__startTrial;
@@ -25,18 +37,26 @@ export function installPad(host: Host, game: Game) {
     delete host.__pad;
   };
   host.__pad = e => {
-    if (trial.running) {
+    if (trial.running || guestActive) {
       if (e.type === "button" && !e.down) return;
       if (e.type === "axis" && Math.max(Math.abs(e.lx), Math.abs(e.ly), Math.abs(e.rx), Math.abs(e.ry)) < .2) return;
-      trial.stop("Manual input");
+      stop("Manual input");
     }
     pad.input(e);
   };
   host.__trial = trial.status;
-  host.__startTrial = () => trial.start();
-  host.__stopTrial = stop;
+  host.__startTrial = () => {
+    if (host.__guestTrial) {
+      guestActive = true;
+      Object.assign(trial.status, { phase: "waiting", reason: "Loading game", startedAt: 0, rounds: 0 });
+      host.__guestTrial.start(trial.status, pad);
+      return trial.status;
+    }
+    return trial.start();
+  };
+  host.__stopTrial = () => stop();
   host.__disposePad = dispose;
-  host.addEventListener("blur", stop);
+  host.addEventListener("blur", onBlur);
   host.addEventListener("pagehide", dispose);
 }
 

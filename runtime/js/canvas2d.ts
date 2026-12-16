@@ -430,7 +430,7 @@ function sourceOf(image: any, what: string): Source | null {
     const w = image.width >>> 0, h = image.height >>> 0;
     if (!w || !h) throw domError("The image argument is a canvas element with a width or height of 0.", "InvalidStateError");
     const ctx = image._context;
-    if (ctx instanceof CanvasRenderingContext2D) return { id: ctx._id, width: w, height: h };
+    if (ctx instanceof CanvasRenderingContext2D) { ctx._flushRects(); return { id: ctx._id, width: w, height: h }; }
     if (ctx && typeof ctx._readPixelsForExport === "function") {
       const px = ctx._readPixelsForExport();
       if (!px) return null;
@@ -499,6 +499,10 @@ export class CanvasRenderingContext2D extends PathMethods {
   /** @internal */ _stack: State[] = [];
   /** @internal */ _attrs: any;
   /** @internal */ _fontPx = 10;
+  /** @internal */ _rects: number[] = [];
+  /** @internal */ _intRects = true;
+  /** @internal */ _blank = true;
+  /** @internal */ _clipped = false;
 
   /** @internal */ constructor(canvas: CanvasHost, attrs?: any) {
     super();
@@ -509,10 +513,14 @@ export class CanvasRenderingContext2D extends PathMethods {
   }
 
   /** The native bitmap id (shared with images; WebGL uploads and the UI read it). */
-  get _surfaceId() { return this._id; }
-  /** @internal */ _pid() { return this._id; }
+  get _surfaceId() { this._flushRects(); return this._id; }
+  /** @internal */ _pid() { this._flushRects(); return this._id; }
   /** @internal canvas.width/height changed: reallocate, clear, reset state (as browsers do). */
   _resize(w: number, h: number) {
+    this._rects.length = 0;
+    this._intRects = true;
+    this._blank = true;
+    this._clipped = false;
     c2d.resize(this._id, w >>> 0, h >>> 0);
     this._s = initialState();
     this._stack = [];
@@ -520,23 +528,63 @@ export class CanvasRenderingContext2D extends PathMethods {
     this._canvas._setSurface("2d", this._id);
   }
 
+  /** @internal */ _flushRects() {
+    const r = this._rects;
+    if (!r.length) return;
+    const intOnly = this._intRects;
+    const wasBlank = this._blank;
+    this._rects = [];
+    this._intRects = true;
+    this._blank = false;
+    if (r.length === 4) {
+      c2d.fillRect(this._id, r[0], r[1], r[2], r[3]);
+      return;
+    }
+    const m = this._s.m;
+    const W = this._canvas.width >>> 0, H = this._canvas.height >>> 0;
+    if (wasBlank && intOnly && !this._clipped && r.length >= 16 && W > 0 && H > 0 && W * H <= 2073600 &&
+        m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1 && m[4] === 0 && m[5] === 0 &&
+        typeof this._s.fill === "string") {
+      const col = parseColor(this._s.fill);
+      if (col && col.a >= 1) {
+        const bytes = new Uint8ClampedArray(W * H * 4);
+        const u32 = new Uint32Array(bytes.buffer);
+        const packed = ((255 << 24) | (col.b << 16) | (col.g << 8) | col.r) >>> 0;
+        for (let i = 0; i < r.length; i += 4) {
+          const x0 = Math.max(0, r[i] | 0), y0 = Math.max(0, r[i + 1] | 0);
+          const x1 = Math.min(W, (r[i] + r[i + 2]) | 0), y1 = Math.min(H, (r[i + 1] + r[i + 3]) | 0);
+          if (x0 >= x1 || y0 >= y1) continue;
+          for (let y = y0; y < y1; y++) u32.fill(packed, y * W + x0, y * W + x1);
+        }
+        c2d.putImageData(this._id, bytes, W, H, 0, 0, 0, 0, W, H);
+        return;
+      }
+    }
+    const p = new Path2D();
+    for (let i = 0; i < r.length; i += 4) c2d.rect(p._id, r[i], r[i + 1], r[i + 2], r[i + 3]);
+    try { c2d.fill(this._id, p._id, false); } finally { c2d.release(p._id); }
+  }
+
   get canvas() { return this._canvas as any; }
   getContextAttributes() { return { ...this._attrs }; }
   isContextLost() { return false; }
 
   // ---- state
-  save() { this._stack.push({ ...this._s, dash: this._s.dash.slice() }); c2d.save(this._id); }
+  save() { this._flushRects(); this._stack.push({ ...this._s, dash: this._s.dash.slice(), clipped: this._clipped } as any); c2d.save(this._id); }
   restore() {
-    const s = this._stack.pop();
+    this._flushRects();
+    const s = this._stack.pop() as any;
     if (!s) return;
+    this._clipped = !!s.clipped;
+    delete s.clipped;
     this._s = s;
     c2d.restore(this._id);
     this._fontPx = 0;
   }
-  reset() { c2d.reset(this._id); this._s = initialState(); this._stack = []; this._fontPx = 10; }
+  reset() { this._rects.length = 0; this._intRects = true; this._blank = true; this._clipped = false; c2d.reset(this._id); this._s = initialState(); this._stack = []; this._fontPx = 10; }
 
   // ---- transforms
-  /** @internal */ _setM(m: M) { if (!m.every(Number.isFinite)) return; this._s.m = m; c2d.setTransform(this._id, ...m); }
+  /** @internal */ _setM(m: M) { if (!m.every(Number.isFinite)) return; this._flushRects(); this._s.m = m; c2d.setTransform(this._id, ...m); }
   scale(x: number, y: number) { this._setM(mul(this._s.m, [+x, 0, 0, +y, 0, 0])); }
   rotate(a: number) { a = +a; if (!Number.isFinite(a)) return; const c = Math.cos(a), s = Math.sin(a); this._setM(mul(this._s.m, [c, s, -s, c, 0, 0])); }
   translate(x: number, y: number) { this._setM(mul(this._s.m, [1, 0, 0, 1, +x, +y])); }
@@ -550,15 +598,15 @@ export class CanvasRenderingContext2D extends PathMethods {
 
   // ---- compositing
   get globalAlpha() { return this._s.alpha; }
-  set globalAlpha(v: number) { v = +v; if (v >= 0 && v <= 1 && v !== this._s.alpha) { this._s.alpha = v; c2d.setAlpha(this._id, v); } }
+  set globalAlpha(v: number) { v = +v; if (v >= 0 && v <= 1 && v !== this._s.alpha) { this._flushRects(); this._s.alpha = v; c2d.setAlpha(this._id, v); } }
   get globalCompositeOperation() { return this._s.composite; }
-  set globalCompositeOperation(v: string) { v = String(v); if (v !== this._s.composite && c2d.setComposite(this._id, v)) this._s.composite = v; }
+  set globalCompositeOperation(v: string) { v = String(v); if (v !== this._s.composite) { this._flushRects(); if (c2d.setComposite(this._id, v)) this._s.composite = v; } }
   get imageSmoothingEnabled() { return this._s.smoothing; }
   set imageSmoothingEnabled(v: boolean) { this._s.smoothing = !!v; c2d.setSmoothing(this._id, this._s.smoothing, this._s.quality); }
   get imageSmoothingQuality() { return QUALITY[this._s.quality]; }
   set imageSmoothingQuality(v: string) { const i = QUALITY.indexOf(String(v)); if (i >= 0) { this._s.quality = i; c2d.setSmoothing(this._id, this._s.smoothing, i); } }
   get filter() { return this._s.filter; }
-  set filter(v: string) { this._s.filter = String(v); }
+  set filter(v: string) { this._flushRects(); this._s.filter = String(v); }
 
   // ---- paint
   get fillStyle() { return this._s.fill; }
@@ -566,6 +614,7 @@ export class CanvasRenderingContext2D extends PathMethods {
   get strokeStyle() { return this._s.stroke; }
   set strokeStyle(v: any) { this._paint(v, true); }
   /** @internal */ _paint(v: any, stroke: boolean) {
+    if (!stroke) this._flushRects();
     if (v instanceof CanvasGradient || v instanceof CanvasPattern) {
       if (stroke) this._s.stroke = v; else this._s.fill = v;
       (stroke ? c2d.setStrokePaint : c2d.setFillPaint)(this._id, v._id);
@@ -634,23 +683,57 @@ export class CanvasRenderingContext2D extends PathMethods {
   get shadowColor() { return this._s.shadowColor; }
   set shadowColor(v: string) { const c = parseColor(String(v)); if (c) { this._s.shadowColor = c.css; this._shadow(); } }
   /** @internal */ _shadow() {
+    this._flushRects();
     const s = this._s, c = parseColor(s.shadowColor)!;
     c2d.setShadow(this._id, s.shadowX, s.shadowY, s.shadowBlur, c.r, c.g, c.b, c.a);
   }
 
   // ---- rects
-  clearRect(x: number, y: number, w: number, h: number) { c2d.clearRect(this._id, +x, +y, +w, +h); }
-  fillRect(x: number, y: number, w: number, h: number) { c2d.fillRect(this._id, +x, +y, +w, +h); }
-  strokeRect(x: number, y: number, w: number, h: number) { c2d.strokeRect(this._id, +x, +y, +w, +h); }
+  clearRect(x: number, y: number, w: number, h: number) {
+    x = +x; y = +y; w = +w; h = +h;
+    const m = this._s.m;
+    const full = !this._clipped && m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1 && m[4] === 0 && m[5] === 0 &&
+      x <= 0 && y <= 0 && x + w >= (this._canvas.width >>> 0) && y + h >= (this._canvas.height >>> 0);
+    if (full) {
+      this._rects.length = 0;
+      this._intRects = true;
+      if (!this._blank) {
+        c2d.clearRect(this._id, x, y, w, h);
+        this._blank = true;
+      }
+      return;
+    }
+    this._flushRects();
+    this._blank = false;
+    c2d.clearRect(this._id, x, y, w, h);
+  }
+  fillRect(x: number, y: number, w: number, h: number) {
+    x = +x; y = +y; w = +w; h = +h;
+    if (!Number.isFinite(x + y + w + h) || !w || !h) return;
+    const s = this._s;
+    if (typeof s.fill === "string" && s.alpha === 1 && s.composite === "source-over" && s.shadowBlur === 0 && s.filter === "none" && !s.fill.startsWith("rgba(")) {
+      if (w < 0) { x += w; w = -w; }
+      if (h < 0) { y += h; h = -h; }
+      if (this._intRects && ((x | 0) !== x || (y | 0) !== y || (w | 0) !== w || (h | 0) !== h)) this._intRects = false;
+      this._rects.push(x, y, w, h);
+      return;
+    }
+    this._flushRects();
+    this._blank = false;
+    c2d.fillRect(this._id, x, y, w, h);
+  }
+  strokeRect(x: number, y: number, w: number, h: number) { this._flushRects(); this._blank = false; c2d.strokeRect(this._id, +x, +y, +w, +h); }
 
   // ---- paths
   beginPath() { c2d.beginPath(this._id); }
   fill(a?: any, b?: any) {
+    this._flushRects(); this._blank = false;
     const [p, rule] = a instanceof Path2D ? [a._id, b] : [0, a];
     c2d.fill(this._id, p, rule === "evenodd");
   }
-  stroke(path?: Path2D) { c2d.stroke(this._id, path instanceof Path2D ? path._id : 0); }
+  stroke(path?: Path2D) { this._flushRects(); this._blank = false; c2d.stroke(this._id, path instanceof Path2D ? path._id : 0); }
   clip(a?: any, b?: any) {
+    this._flushRects(); this._clipped = true;
     const [p, rule] = a instanceof Path2D ? [a._id, b] : [0, a];
     c2d.clip(this._id, p, rule === "evenodd");
   }
@@ -698,9 +781,11 @@ export class CanvasRenderingContext2D extends PathMethods {
     c2d.setText(this._id, s.align, s.baseline, s.direction === "rtl", s.letterPx, s.wordPx, s.kerning !== "none");
   }
   fillText(text: string, x: number, y: number, maxWidth?: number) {
+    this._flushRects(); this._blank = false;
     c2d.fillText(this._id, String(text), +x, +y, arguments.length > 3 ? +maxWidth! : undefined);
   }
   strokeText(text: string, x: number, y: number, maxWidth?: number) {
+    this._flushRects(); this._blank = false;
     c2d.strokeText(this._id, String(text), +x, +y, arguments.length > 3 ? +maxWidth! : undefined);
   }
   measureText(text: string) { return new TextMetrics(c2d.measureText(this._id, String(text)) ?? new Array(12).fill(0)); }
@@ -720,6 +805,7 @@ export class CanvasRenderingContext2D extends PathMethods {
       if (sh < 0) { sy += sh; sh = -sh; }
       if (dw < 0) { dx += dw; dw = -dw; }
       if (dh < 0) { dy += dh; dh = -dh; }
+      this._flushRects(); this._blank = false;
       c2d.drawImage(this._id, src.id, sx, sy, sw, sh, dx, dy, dw, dh);
     }
     if (src.temp) c2d.release(src.id);
@@ -734,11 +820,13 @@ export class CanvasRenderingContext2D extends PathMethods {
     if (sw < 0) { sx += sw; sw = -sw; }
     if (sh < 0) { sy += sh; sh = -sh; }
     const img = new ImageData(sw, sh);
+    this._flushRects();
     c2d.getImageData(this._id, sx, sy, sw, sh, img.data);
     return img;
   }
   putImageData(img: ImageData, dx: number, dy: number, dirtyX = 0, dirtyY = 0, dirtyW?: number, dirtyH?: number) {
     if (!(img instanceof ImageData)) throw new TypeError("Failed to execute 'putImageData': parameter 1 is not of type 'ImageData'.");
+    this._flushRects(); this._blank = false;
     let x = dirtyX | 0, y = dirtyY | 0, w = dirtyW === undefined ? img.width : dirtyW | 0, h = dirtyH === undefined ? img.height : dirtyH | 0;
     if (w < 0) { x += w; w = -w; }
     if (h < 0) { y += h; h = -h; }
@@ -768,6 +856,7 @@ export class OffscreenCanvas {
   }
   transferToImageBitmap() {
     const ctx = this._context;
+    if (ctx instanceof CanvasRenderingContext2D) ctx._flushRects();
     const id = ctx instanceof CanvasRenderingContext2D ? c2d.copySurface(ctx._id) : 0;
     if (ctx instanceof CanvasRenderingContext2D) ctx._resize(this._w, this._h);
     return new ImageBitmap(id, this._w, this._h);
@@ -846,7 +935,7 @@ export function installCanvas2D() {
     const t = type === undefined ? "image/png" : String(type);
     const q = typeof quality === "number" ? quality : NaN;
     const ctx = canvas._context;
-    if (ctx instanceof CanvasRenderingContext2D) return c2d.toDataURL(ctx._id, t, q);
+    if (ctx instanceof CanvasRenderingContext2D) { ctx._flushRects(); return c2d.toDataURL(ctx._id, t, q); }
     if (ctx && typeof ctx._readPixelsForExport === "function") {
       const px = ctx._readPixelsForExport();
       if (px) return c2d.encodeRGBA(px.width, px.height, px.data, t, q);

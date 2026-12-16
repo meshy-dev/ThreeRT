@@ -53,9 +53,9 @@ test("hosted titles follow source order, including the first substitute and all 
   assert.throws(() => readSources(root), /Duplicate game slug/);
 });
 
-test("snapshot ranks five verified listings separately from substitutes with stable, versioned URLs", () => {
+test("snapshot ranks four verified listings separately from substitutes with stable, versioned URLs", () => {
   const snapshot = JSON.parse(readFileSync(new URL("../land.json", import.meta.url), "utf8"));
-  assert.equal(snapshot.games.length, 5);
+  assert.equal(snapshot.games.length, 4);
   assert.equal(snapshot.metric, "playersLast7Days");
   assert.equal(snapshot.source, home);
   const entries = [...snapshot.games, ...snapshot.supplemental];
@@ -74,16 +74,16 @@ test("snapshot ranks five verified listings separately from substitutes with sta
     assert.throws(() => versionOf(game.slug, game.playUrl + "?other"));
     assert.throws(() => versionOf(game.slug, game.playUrl.replace("meshy.art", "meshy.art.example")));
   }
-  assert.ok(entries.slice(0, 6).filter(g => !g.roomRequired).length >= 5);
+  assert.ok(entries.slice(0, 5).filter(g => !g.roomRequired).length >= 4);
 });
 
-test("pinned Neon Coast is the sixth solo title with a verified entry and unranked metadata", () => {
+test("pinned Neon Coast is the fifth solo title with a verified entry and unranked metadata", () => {
   const snapshot = JSON.parse(readFileSync(new URL("../land.json", import.meta.url), "utf8"));
   const installed = [...snapshot.games, snapshot.supplemental[0], ...snapshot.pinned];
   const solo = installed.filter(game => !game.roomRequired);
   assert.equal(new Set(installed.map(game => game.slug)).size, installed.length);
-  assert.equal(solo.length, 6);
-  const coast = solo[5];
+  assert.equal(solo.length, 5);
+  const coast = solo[4];
   assert.equal(coast.slug, "neon-coast-z2eikiyl4tnx");
   assert.equal(coast.rank, undefined);
   assert.equal(coast.players, undefined);

@@ -93,34 +93,11 @@ export class Trial {
     if (!document.querySelector("canvas") || visible("#loading")) return;
     const elapsed = t - this.stepTime;
     switch (this.pad.game.trial) {
-      case "candy": {
-        if (!this.step && click(".ball.drawn")) this.advance("Shape selected", t, 500);
-        else if (this.step === 1 && click(".dock .felt:not(.small)")) this.advance("Opening dip station", t, 800);
-        else if (this.step === 2 && visible(".meter")) {
-          this.before = visible(".meter")?.textContent ?? "";
-          this.pad.move(.5, .31);
-          this.bind("Mouse0", true);
-          this.advance("Dipping candy", t, 0);
-        } else if (this.step === 3) {
-          this.wake = 0;
-          const p = Math.min(elapsed / 1800, 1);
-          this.pad.move(.5, .31 + .49 * Math.sin(Math.PI * p));
-          if (p === 1) {
-            this.bind("Mouse0", false);
-            this.advance("Checking dip meter", t);
-          }
-        } else if (this.step === 4) {
-          const meter = visible(".meter")?.textContent;
-          if (meter && meter !== this.before) this.active("Dip count changed", t);
-          else if (elapsed > 2000) this.step = 2;
-        }
-        break;
-      }
       case "derby":
         if (!this.step && click("#play")) this.advance("Garage", t);
         else if (this.step === 1 && click("#start")) this.advance("Derby countdown", t);
         else if (this.step === 2 && /^1:\d\d$/.test(visible("#clock")?.textContent?.trim() ?? "")) {
-          if (!visible("#touch .gas-b")) {
+          if ((globalThis as any).__boot?.input?.scheme !== "gamepad" && !visible("#touch .gas-b")) {
             this.stop("Derby touch controls unavailable", "unavailable");
             return;
           }
@@ -261,12 +238,6 @@ export class Trial {
   private replay(ms: number) {
     const t = ms * .001;
     switch (this.pad.game.trial) {
-      case "candy": {
-        const p = t % 3;
-        this.pad.move(.5, .31 + .49 * Math.sin(Math.PI * Math.min(p / 2, 1)));
-        this.bind("Mouse0", p < 2);
-        break;
-      }
       case "derby": case "drift":
         this.bind("KeyW", t % 9 < 8);
         this.bind("KeyA", t % 8 > 1 && t % 8 < 2.6);

@@ -171,12 +171,10 @@ The second screen shares the GPU with the game. The previous version of the deck
 
 | Title | Second screen | Average FPS | P95 ms | Script p50 ms | GPU p50 ms |
 |---|---|---|---|---|---|
-| Candy | on | 35.8 | 44.2 | 11.6 | 27.2 |
-| Candy | off | 36.7 | 42.9 | 11.2 | 27.5 |
 | Derby | on | 30.4 (one round) | 54.7 | 17.3 | 28.2 |
 | Derby | off | 25.3, 31.0 | 72.1, 49.8 | 18.9, 16.9 | 38.1, 27.1 |
 
-Candy was about 2 % slower with the second screen. The two rounds without it differ by 1.3 %. The Derby rounds vary more than the difference. The second Derby round with the second screen was rejected because the controls were touched during the measurement. The current menu has not been measured again.
+The Derby rounds vary more than the difference between having the second screen on or off. The second Derby round with the second screen was rejected because the controls were touched during the measurement. The current menu has not been measured again.
 
 ## Limitations
 

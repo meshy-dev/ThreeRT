@@ -441,6 +441,36 @@ impl Path {
         }
     }
 
+    fn axis_rects(&self, extra_transform: Option<&Mat>) -> Option<Vec<Rect>> {
+        if self.segs.len() < 5 || self.segs.len() % 5 != 0 {
+            return None;
+        }
+        if let Some(m) = extra_transform {
+            if m.b != 0.0 || m.c != 0.0 {
+                return None;
+            }
+        }
+        let mut out = Vec::with_capacity(self.segs.len() / 5);
+        for chunk in self.segs.chunks_exact(5) {
+            let &[Seg::Move(x0, y0), Seg::Line(x1, y0b), Seg::Line(x1b, y1), Seg::Line(x0b, y1b), Seg::Close] = chunk else {
+                return None;
+            };
+            if y0 != y0b || x1 != x1b || y1 != y1b || x0 != x0b {
+                return None;
+            }
+            let ((ax0, ay0), (ax1, ay1)) = match extra_transform {
+                Some(m) => (m.apply(x0, y0), m.apply(x1, y1)),
+                None => ((x0, y0), (x1, y1)),
+            };
+            let (l, r) = if ax0 <= ax1 { (ax0 as f32, ax1 as f32) } else { (ax1 as f32, ax0 as f32) };
+            let (t, b) = if ay0 <= ay1 { (ay0 as f32, ay1 as f32) } else { (ay1 as f32, ay0 as f32) };
+            if let Some(rect) = Rect::from_ltrb(l, t, r, b) {
+                out.push(rect);
+            }
+        }
+        Some(out)
+    }
+
     fn to_skia(&self, extra_transform: Option<&Mat>) -> Option<tiny_skia::Path> {
         let mut pb = PathBuilder::new();
         let tr = |x: f64, y: f64| -> (f32, f32) {
@@ -646,6 +676,26 @@ impl Canvas {
 
     pub fn fill(&mut self, pixels: &mut [u8], path2d: Option<&Path>, even_odd: bool) {
         let Some(mut pm) = PixmapMut::from_bytes(pixels, self.width, self.height) else { return };
+        let opaque_solid = !even_odd
+            && self.state.blend == BlendMode::SourceOver
+            && self.state.alpha >= 1.0
+            && matches!(self.state.fill, Paint::Color([_, _, _, a]) if a >= 1.0);
+        if opaque_solid {
+            let rects = match path2d {
+                Some(p) => p.axis_rects(Some(&self.state.ctm)),
+                None => self.path.axis_rects(None),
+            };
+            if let Some(rects) = rects {
+                if let Some(sp) = self.make_paint(&self.state.fill, self.state.alpha) {
+                    let clip = self.state.clip.as_ref();
+                    for rect in rects {
+                        pm.fill_rect(rect, &sp, Transform::identity(), clip);
+                    }
+                    self.dirty = true;
+                }
+                return;
+            }
+        }
         let path = match path2d {
             Some(p) => p.to_skia(Some(&self.state.ctm)),
             None => self.path.to_skia(None),
@@ -715,8 +765,29 @@ impl Canvas {
         self.is_point_in_path(path2d, x, y, false)
     }
 
+    fn axis_rect(&self, x: f64, y: f64, w: f64, h: f64) -> Option<Rect> {
+        let m = &self.state.ctm;
+        if m.b != 0.0 || m.c != 0.0 {
+            return None;
+        }
+        let (x0, y0) = m.apply(x, y);
+        let (x1, y1) = m.apply(x + w, y + h);
+        let (l, r) = if x0 <= x1 { (x0 as f32, x1 as f32) } else { (x1 as f32, x0 as f32) };
+        let (t, b) = if y0 <= y1 { (y0 as f32, y1 as f32) } else { (y1 as f32, y0 as f32) };
+        Rect::from_ltrb(l, t, r, b)
+    }
+
     pub fn fill_rect(&mut self, pixels: &mut [u8], x: f64, y: f64, w: f64, h: f64) {
         if ![x, y, w, h].iter().all(|v| v.is_finite()) || w == 0.0 || h == 0.0 {
+            return;
+        }
+        if self.state.ctm.b == 0.0 && self.state.ctm.c == 0.0 {
+            let Some(rect) = self.axis_rect(x, y, w, h) else { return };
+            let Some(mut pm) = PixmapMut::from_bytes(pixels, self.width, self.height) else { return };
+            if let Some(sp) = self.make_paint(&self.state.fill, self.state.alpha) {
+                pm.fill_rect(rect, &sp, Transform::identity(), self.state.clip.as_ref());
+                self.dirty = true;
+            }
             return;
         }
         let mut p = Path::default();
@@ -750,6 +821,25 @@ impl Canvas {
 
     pub fn clear_rect(&mut self, pixels: &mut [u8], x: f64, y: f64, w: f64, h: f64) {
         if ![x, y, w, h].iter().all(|v| v.is_finite()) || w == 0.0 || h == 0.0 {
+            return;
+        }
+        if self.state.ctm.b == 0.0 && self.state.ctm.c == 0.0 {
+            let Some(rect) = self.axis_rect(x, y, w, h) else { return };
+            if self.state.clip.is_none()
+                && rect.left() <= 0.0
+                && rect.top() <= 0.0
+                && rect.right() >= self.width as f32
+                && rect.bottom() >= self.height as f32
+            {
+                pixels.fill(0);
+                self.dirty = true;
+                return;
+            }
+            let Some(mut pm) = PixmapMut::from_bytes(pixels, self.width, self.height) else { return };
+            let mut sp = SkPaint { anti_alias: false, blend_mode: BlendMode::Clear, ..Default::default() };
+            sp.set_color(Color::TRANSPARENT);
+            pm.fill_rect(rect, &sp, Transform::identity(), self.state.clip.as_ref());
+            self.dirty = true;
             return;
         }
         let mut p = Path::default();

@@ -24,7 +24,7 @@ def cases(*args):
     return bench.plan(options(*args), json.loads(bench.CATALOG.read_bytes()))
 
 
-def sample(variant="original", game="candy"):
+def sample(variant="original", game="snowball"):
     case = cases("--games", game, "--variants", variant)[0]
     return dict(case, runId="fedcba")
 
@@ -79,9 +79,9 @@ def timeline(case, durations, sizes=None, goals=None):
 
 
 class ScheduleTests(unittest.TestCase):
-    def test_six_solo_titles_counterbalanced_with_one_seed_per_round(self):
+    def test_five_solo_titles_counterbalanced_with_one_seed_per_round(self):
         schedule = cases("--rounds", "4", "--heights", "540", "720", "900", "1080")
-        self.assertEqual(len(schedule), 6 * 4 * 4 * 4)
+        self.assertEqual(len(schedule), 5 * 4 * 4 * 4)
         for height in bench.HEIGHTS:
             for game in bench.GAMES:
                 orders = []
@@ -107,7 +107,7 @@ class ScheduleTests(unittest.TestCase):
     def test_handheld_matches_launcher_auto_without_dynamic_scaling(self):
         runs = cases("--variants", "handheld", "--rounds", "1")
         self.assertEqual({s["game"]:s["preset"] for s in runs}, {
-            "candy": "rapid", "derby": "rapid", "snowball": "rapid", "anatomy": "rapid", "bull": "rapid", "coast": "mobile"})
+            "derby": "rapid", "snowball": "rapid", "anatomy": "rapid", "bull": "rapid", "coast": "mobile"})
         self.assertTrue(all(s["tune"] == "handheld" for s in runs))
 
     def test_profile_selection_uses_the_pinned_entry_and_keeps_generic_opt_in(self):
@@ -121,7 +121,7 @@ class ScheduleTests(unittest.TestCase):
         catalog = json.loads(bench.CATALOG.read_bytes())
         for game in catalog["games"]:
             game["entrySha256"] = "f" * 64
-        runs = bench.plan(options("--variants", "auto", "--games", "candy"), catalog)
+        runs = bench.plan(options("--variants", "auto", "--games", "derby"), catalog)
         self.assertTrue(runs and all(run["preset"] == "mobile" for run in runs))
 
     def test_auto_and_stock_control_are_paired_opt_ins(self):

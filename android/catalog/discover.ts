@@ -106,7 +106,8 @@ export async function discover() {
   const results = [];
   const excluded = [];
   for (const { slug, players } of list) {
-    if (players === null || results.length === 7) break;
+    if (players === null || results.length === 6) break;
+    if (!(slug in profiles)) continue;
     const info: Details = JSON.parse(await read(api + slug, 250000)).result;
     if (info?.visibility !== "public" || info.slug !== slug) throw new Error(`Not a public listing: ${slug}`);
     const version = versionOf(slug, info.playUrl);
@@ -126,10 +127,10 @@ export async function discover() {
       pageUrl: home + "games/" + slug, playUrl: info.playUrl, ...engine, ...profile,
     });
   }
-  if (results.length < 7) throw new Error("Fewer than seven verified titles");
+  if (results.length < 6) throw new Error("Fewer than six verified titles");
   // Hand-picked versions stay independent of the changing popularity snapshot.
   const { pinned = [] } = JSON.parse(await readFile(new URL("./land.json", import.meta.url), "utf8"));
-  const included = new Set(results.slice(0, 6).map(game => game.slug));
+  const included = new Set(results.slice(0, 5).map(game => game.slug));
   for (const game of pinned) {
     if (included.has(game.slug)) throw new Error("Duplicate pinned title: " + game.slug);
     const profile = profiles[game.slug];
@@ -144,7 +145,7 @@ export async function discover() {
     provider: "Meshy Land", source: home, asOf, metric: "playersLast7Days", listed: list.length,
     unranked: list.filter(card => card.players === null).map(card => card.slug),
     excluded,
-    games: results.slice(0, 5), supplemental: results.slice(5), pinned,
+    games: results.slice(0, 4), supplemental: results.slice(4), pinned,
   };
 }
 

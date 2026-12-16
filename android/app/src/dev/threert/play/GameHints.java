@@ -68,7 +68,7 @@ final class GameHints implements AutoCloseable {
         configure();
     }
     void target(int fps){
-        int next=fps==30||fps==60?fps:0;
+        int next=fps==30||fps==60||fps==120?fps:0;
         if(closed||requested==next)return;
         requested=next;
         configure();
@@ -215,7 +215,7 @@ final class GameHints implements AutoCloseable {
     // Preserve fractional modes (59.94 -> 29.97). Never vote 60 on a
     // 90 Hz panel, or round an unrelated panel cadence to the nearest goal.
     static float compatibleRate(float hz,int fps){
-        if(!Float.isFinite(hz)||hz<=0||(fps!=30&&fps!=60))return 0;
+        if(!Float.isFinite(hz)||hz<=0||(fps!=30&&fps!=60&&fps!=120))return 0;
         int n=Math.round(hz/fps);
         if(n<1)return 0;
         float rate=hz/n;

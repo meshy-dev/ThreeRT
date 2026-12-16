@@ -283,7 +283,7 @@ function merge(renderer:any, items:any[], surface:Surface, stat:Stats): Batch | 
 }
 
 export function installBatches(renderer:any,boot:any) {
-  if (!["mobile","rapid"].includes(boot.preset) ||
+  if (!["high","ultra","mobile","rapid"].includes(boot.preset) ||
       typeof renderer._renderObjects !== "function" || stats.has(renderer)) return;
   const stat:Stats={plans:0,groups:0,objects:0,vertices:0,bytes:0,buildMs:0,
     sourceDraws:0,submitted:0,failures:0,lifted:0};

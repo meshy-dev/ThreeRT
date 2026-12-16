@@ -55,19 +55,22 @@ let styles:Node[]=[];
 // Chromium before 128 reports boxes inside a CSS `zoom` in unzoomed pixels, and
 // pages zoom a dialog to fit (Snowball's home card). Boxes must say where the
 // page draws a node, or the touchpad lands on its neighbour.
-let unzoomed:boolean|undefined;
+let unzoomed:boolean|undefined,dprZoom=1;
 function zoomsBoxes(){
   if(unzoomed===undefined){
+    const rootZ=typeof getComputedStyle==='function'?parseFloat(getComputedStyle(document.documentElement).zoom):1;
     const outer=document.createElement('div'),inner=document.createElement('div');
     outer.style.cssText='position:fixed;left:0;top:0;visibility:hidden;zoom:2';
     inner.style.cssText='width:10px;height:10px';
     outer.appendChild(inner);
     document.documentElement.appendChild(outer);
     unzoomed=inner.getBoundingClientRect().width<15;
+    if(unzoomed&&rootZ>0)dprZoom=rootZ;
     outer.remove();
   }
   return !unzoomed;
 }
+if(typeof getComputedStyle==='function')zoomsBoxes();
 function measure(){
   if(layout)return;
   layout=true;
@@ -78,7 +81,11 @@ function measure(){
     const zoomOf=(e:Element|null):number=>{
       if(native||!e)return 1;
       let z=zooms.get(e);
-      if(z===undefined){const own=parseFloat(getComputedStyle(e).zoom);zooms.set(e,z=(own>0?own:1)*zoomOf(e.parentElement));}
+      if(z===undefined){
+        const raw=parseFloat(getComputedStyle(e).zoom);
+        const own=(raw>0?raw:1)/(e===document.documentElement?dprZoom:1);
+        zooms.set(e,z=own*zoomOf(e.parentElement));
+      }
       return z;
     };
     for(const node of document.querySelectorAll('[data-trt-id]')){

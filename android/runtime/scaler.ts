@@ -9,6 +9,13 @@ export function controlHeight(renderer:any,height:number) {
     const size=renderer.setDrawingBufferSize.bind(renderer);
     renderer.setDrawingBufferSize=(w:number,h:number)=>size(w,h,ratio);
   }
+  if(typeof renderer.setSize==='function'){
+    const setSize=renderer.setSize.bind(renderer);
+    renderer.setSize=(w:number,h:number,style?:boolean)=>{
+      const full=w>=480&&h>=270&&Math.abs(w/h-16/9)<0.05;
+      return setSize(full?960:w,full?540:h,style);
+    };
+  }
   setPixelRatio(ratio);
   return (next:number)=>{
     if(next/540!==ratio)setPixelRatio(ratio=next/540);

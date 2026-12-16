@@ -3,8 +3,9 @@
 // is never required to recognize a heavy scene.
 import {renderPolicy} from './policy.ts';
 import {installTransforms} from './transforms.ts';
-import {scenePressure} from './pressure.ts';
-import {prepareDraws} from './draw-budget.ts';
+import {highPressure,scenePressure} from './pressure.ts';
+import {prepareDraws,prepareHighDraws} from './draw-budget.ts';
+import {guardShadowToggle} from './lighting.ts';
 
 export interface DrawLimits {
   detailPixels:number;
@@ -227,5 +228,336 @@ export function budgetPipeline(pipeline:any,pass:any,boot:any,log:(data:object)=
     primary=true;
     try{return renderer.render(pass.scene,pass.camera);}
     finally{primary=false;}
+  };
+}
+
+// High-capability adaptive path: preserves the publisher's full RenderPipeline
+// (post-processing, bloom, GTAO, TRAA, dynamic shadows, IBL, reflections,
+// clearcoat and normal maps) while applying lossless cluster/span culling and
+// adaptive cadence on auxiliary cubemap, reflector and directional shadow passes.
+export function fullPipelineBudget(pipeline:any,pass:any,boot:any,log:(data:object)=>void,live:()=>boolean){
+  const renderer=pipeline.renderer;
+  if(!renderer||!renderer.shadowMap||typeof renderer.compileAsync!=='function')return;
+  const ultra=boot?.preset==='ultra';
+  const probeFaces=typeof boot?.probeFaces==='number'?boot.probeFaces:0;
+  const {limits,observe}=highPressure(ultra,String(boot?.quality??'auto'),boot?.targetFps??0,probeFaces);
+  let selected:any,frame=0,now=0,inside=0,insideReflector=0;
+  let checked:any,output:any,skip=0;
+  let filter:ReturnType<typeof prepareHighDraws>;
+  const dirtyCubes=new Set<object>();
+  const frozenCubes=new WeakSet<object>();
+
+  function eligible(){
+    if(!live()||!pass?.isPassNode||pass.scope!=='color'||!pass.scene?.isScene||
+       !pass.camera?.isPerspectiveCamera||pass.camera.isArrayCamera||
+       renderer.xr?.isPresenting||renderer.getOutputRenderTarget?.())return false;
+    if(output&&pipeline.outputNode===output)return true;
+    if(!usesPass(pipeline.outputNode,pass))return false;
+    output=pipeline.outputNode;
+    return true;
+  }
+
+  function capShadowSize(sh:any){
+    if(sh?.mapSize?.width>limits.shadowMaxSize){
+      const h=Math.max(1,Math.round(sh.mapSize.height*limits.shadowMaxSize/sh.mapSize.width));
+      sh.mapSize.set(limits.shadowMaxSize,h);
+    }
+  }
+
+  let compiledOnce=false;
+  function select(s:any){
+    if(pass.scene!==s||!eligible())return false;
+    if(s===selected)return true;
+    if(s===checked&&skip>0){skip--;return false;}
+    checked=s;
+    const load=workload(s);
+    if(load.triangles<40000&&load.draws<36){skip=29;return false;}
+    selected=s;
+    compiledOnce=true;
+    guardShadowToggle(renderer);
+    installTransforms(Object.getPrototypeOf(s),boot);
+    environments.set(renderer,()=>pass.scene===selected&&eligible()?selected.environment:undefined);
+    frozenProbes.set(renderer,texture=>!dirtyCubes.has(texture)&&frozenCubes.has(texture)&&pass.scene===selected&&eligible());
+    s.traverse((obj:any)=>{
+      if(obj.isLight&&obj.castShadow&&obj.shadow&&!obj.shadow.map)capShadowSize(obj.shadow);
+    });
+    filter??=prepareHighDraws(renderer,limits);
+    log({mode:ultra?'ultra-pipeline':'high-pipeline',...load,limits});
+    return true;
+  }
+
+  const compile=renderer.compileAsync;
+  renderer.compileAsync=function(scene:any,camera:any,...args:any[]){
+    if(scene===pass.scene&&camera===pass.camera&&(!this.getRenderTarget()||this.getRenderTarget()===pass.renderTarget)){
+      if(compiledOnce&&selected===scene&&eligible())return Promise.resolve();
+      if(pipeline.outputNode?.type!=='ConstNode')compiledOnce=true;
+    }
+    return compile.call(this,scene,camera,...args);
+  };
+
+  let auxHooked=false;
+  const reflectorLast=new WeakMap<object,number>();
+  const shadowLast=new WeakMap<object,number>();
+  function limitAuxiliaryNodes(){
+    const nodeFrame=renderer._nodes?.nodeFrame;
+    if(auxHooked||!nodeFrame?.updateBeforeNode)return;
+    auxHooked=true;
+    const update=nodeFrame.updateBeforeNode;
+    nodeFrame.updateBeforeNode=function(n:any){
+      if(inside){
+        if(n.type==='ReflectorBaseNode'&&!n.depth&&n.textureNode){
+          const last=reflectorLast.get(n);
+          if(last!==undefined&&(!limits.reflectionHz||now-last<1000/limits.reflectionHz))return;
+          reflectorLast.set(n,now);
+          const orig=n.resolutionScale;
+          n.resolutionScale=Math.min(orig,limits.reflectionScale);
+          insideReflector++;
+          try{return update.call(this,n);}finally{insideReflector--;n.resolutionScale=orig;}
+        }
+        if(n.shadow&&n.light&&typeof n.updateShadow==='function'){
+          // Reuse already-rendered shadow maps inside planar reflector passes instead
+          // of re-rendering every cascade shadow map twice in the same frame.
+          if(insideReflector>0&&n.shadowMap)return;
+          const last=shadowLast.get(n);
+          if(last===undefined)capShadowSize(n.shadow);
+          else if(limits.shadowHz<60&&(!limits.shadowHz||now-last<1000/limits.shadowHz))return;
+          shadowLast.set(n,now);
+          return update.call(this,n);
+        }
+      }
+      return update.call(this,n);
+    };
+  }
+
+  const cubeState=new WeakMap<object,{initMask:number;nextFace:number}>();
+  let facesThisFrame=0;
+  const render=renderer.render;
+  renderer.render=function(scene:any,camera:any){
+    const target=this.getRenderTarget();
+    const cube=target?.texture?.isCubeTexture&&camera!==pass.camera;
+    if(cube&&scene===pass.scene&&(selected===scene||select(scene))&&eligible()){
+      const face=this.getActiveCubeFace();
+      const tex=target.texture;
+      let st=cubeState.get(target);
+      if(!st){
+        st={initMask:0,nextFace:0};
+        cubeState.set(target,st);
+        target.addEventListener?.('dispose',()=>{cubeState.delete(target);dirtyCubes.delete(tex);frozenCubes.delete(tex);});
+      }
+      // Always complete all 6 faces on initial capture so frame 1 IBL is complete.
+      if(st.initMask!==0x3f){
+        st.initMask|=1<<face;
+        dirtyCubes.add(tex);
+        if(st.initMask===0x3f)frozenCubes.add(tex);
+        return render.call(this,scene,camera);
+      }
+      if(limits.probeFaces<=0||facesThisFrame>=limits.probeFaces||face!==st.nextFace){
+        return;
+      }
+      facesThisFrame++;
+      st.nextFace=(st.nextFace+1)%6;
+      // Re-run PMREM prefilter once per completed 6-face cycle.
+      if(st.nextFace===0)dirtyCubes.add(tex);
+      if(!inside){
+        filter.enter(scene,pass.camera);
+        try{return render.call(this,scene,camera);}
+        finally{filter.exit();}
+      }
+      return render.call(this,scene,camera);
+    }
+    if(!inside||!selected||scene!==selected)return render.call(this,scene,camera);
+    return render.call(this,scene,camera);
+  };
+
+  const original=pipeline.render;
+  pipeline.render=function(...args:any[]){
+    if(this.renderer!==renderer||renderer.getRenderTarget()||!select(pass.scene))
+      return original.apply(this,args);
+    now=performance.now();
+    const step=observe(now);
+    if(step!==undefined)log({mode:'high-detail',step,limits});
+    frame++;
+    limitAuxiliaryNodes();
+    inside++;
+    filter.enter(pass.scene,pass.camera);
+    try{
+      return original.apply(this,args);
+    }finally{
+      facesThisFrame=0;
+      dirtyCubes.clear();
+      filter.exit();
+      inside--;
+    }
+  };
+}
+
+const pipelineManaged=new WeakSet<object>();
+export function retireImperativeBudget(renderer:object){
+  pipelineManaged.add(renderer);
+}
+
+// Generic workload-driven budget for imperative single-pass and multi-pass
+// WebGL-migrated scenes that call renderer.render(scene, camera) directly
+// (including offscreen EffectComposer / custom HDR post-processing targets)
+// rather than constructing a TSL RenderPipeline.
+export function installImperativeBudget(renderer:any,boot:any){
+  if(!renderer||!boot||boot.tune==='stock'||boot.tune==='bridge')return;
+  const high=['high','ultra'].includes(boot.preset);
+  const low=['mobile','rapid'].includes(boot.preset);
+  if(!high&&!low)return;
+  const ultra=boot.preset==='ultra';
+  const rapid=boot.preset==='rapid';
+  const policy=renderPolicy(boot);
+  const probeFaces=high?(typeof boot.probeFaces==='number'?boot.probeFaces:0):0;
+  const highCtrl=high?highPressure(ultra,String(boot.quality??'auto'),boot.targetFps??0,probeFaces):null;
+  const lowBase:DrawLimits={...(policy.drawLimits??defaults),localLights:Math.max(2,(policy.drawLimits??defaults).localLights)};
+  const lowCtrl=low?scenePressure(lowBase,boot.targetFps??30):null;
+
+  let selected:any,checked:any,skip=0,frame=0,now=0,lastFrameNow=-1,inside=0,heavyScene=false;
+  let highFilter:ReturnType<typeof prepareHighDraws>|undefined;
+  let lowFilter:ReturnType<typeof prepareDraws>|undefined;
+  const cubeState=new WeakMap<object,{initMask:number;nextFace:number}>();
+  const dirtyCubes=new Set<object>();
+  const frozenCubes=new WeakSet<object>();
+  let facesThisFrame=0,localShadowsThisFrame=0;
+
+  let auxHooked=false;
+  const shadowLast=new WeakMap<object,number>();
+  const reflectorLast=new WeakMap<object,number>();
+
+  function resizeShadow(sh:any,limit:number){
+    if(sh?.mapSize?.width>limit){
+      const h=Math.max(1,Math.round(sh.mapSize.height*limit/sh.mapSize.width));
+      sh.mapSize.set(limit,h);
+    }
+  }
+
+  function hookAuxiliaryNodes(){
+    const nodeFrame=renderer._nodes?.nodeFrame;
+    if(auxHooked||!nodeFrame?.updateBeforeNode)return;
+    auxHooked=true;
+    const update=nodeFrame.updateBeforeNode;
+    nodeFrame.updateBeforeNode=function(n:any){
+      if(inside&&!pipelineManaged.has(renderer)){
+        if(n.type==='ReflectorBaseNode'&&!n.depth&&n.textureNode){
+          const hz=highCtrl?highCtrl.limits.reflectionHz:lowCtrl!.limits.reflectionHz;
+          const scale=highCtrl?highCtrl.limits.reflectionScale:.25;
+          const last=reflectorLast.get(n);
+          if(last!==undefined&&(!hz||now-last<1000/hz))return;
+          reflectorLast.set(n,now);
+          const orig=n.resolutionScale;
+          n.resolutionScale=Math.min(orig,scale);
+          try{return update.call(this,n);}finally{n.resolutionScale=orig;}
+        }
+        if(n.shadow&&n.light&&typeof n.updateShadow==='function'){
+          const isLocal=!!(n.light.isSpotLight||n.light.isPointLight);
+          const maxSz=highCtrl?highCtrl.limits.shadowMaxSize:(rapid||isLocal?512:1024);
+          if(n.shadow.mapSize?.width>maxSz){
+            resizeShadow(n.shadow,maxSz);
+          }
+          const hz=highCtrl?highCtrl.limits.shadowHz:(rapid?12:isLocal?15:20);
+          const last=shadowLast.get(n);
+          if(last!==undefined){
+            if(!hz||now-last<1000/hz)return;
+            if(low&&isLocal&&localShadowsThisFrame>=1)return;
+          }
+          if(isLocal)localShadowsThisFrame++;
+          shadowLast.set(n,now);
+          return update.call(this,n);
+        }
+      }
+      return update.call(this,n);
+    };
+  }
+
+  function select(s:any){
+    if(s===selected)return true;
+    if(s===checked&&skip>0){skip--;return false;}
+    checked=s;
+    const load=workload(s);
+    if(load.triangles<25000&&load.draws<30){skip=29;return false;}
+    selected=s;
+    heavyScene=load.heavy;
+    guardShadowToggle(renderer);
+    installTransforms(Object.getPrototypeOf(s),boot);
+    frozenProbes.set(renderer,tex=>!dirtyCubes.has(tex)&&frozenCubes.has(tex)&&!pipelineManaged.has(renderer));
+    s.traverse((obj:any)=>{
+      if(obj.isLight&&obj.castShadow&&obj.shadow){
+        const isLocal=!!(obj.isSpotLight||obj.isPointLight);
+        const maxSz=highCtrl?highCtrl.limits.shadowMaxSize:(rapid||isLocal?512:1024);
+        resizeShadow(obj.shadow,maxSz);
+      }
+    });
+    if(highCtrl)highFilter??=prepareHighDraws(renderer,highCtrl.limits);
+    else if(lowCtrl)lowFilter??=prepareDraws(renderer,lowCtrl.limits,policy.material);
+    return true;
+  }
+
+  const render=renderer.render;
+  renderer.render=function(scene:any,camera:any){
+    if(pipelineManaged.has(renderer)||!scene?.isScene||!camera?.isCamera||this.xr?.isPresenting)
+      return render.call(this,scene,camera);
+    const target=this.getRenderTarget();
+    const cube=!!target?.texture?.isCubeTexture;
+    if(cube&&(scene===selected||select(scene))){
+      const face=this.getActiveCubeFace();
+      const tex=target.texture;
+      let st=cubeState.get(target);
+      if(!st){
+        st={initMask:0,nextFace:0};
+        cubeState.set(target,st);
+        target.addEventListener?.('dispose',()=>{cubeState.delete(target);dirtyCubes.delete(tex);frozenCubes.delete(tex);});
+      }
+      if(st.initMask!==0x3f){
+        st.initMask|=1<<face;
+        dirtyCubes.add(tex);
+        if(st.initMask===0x3f)frozenCubes.add(tex);
+        return render.call(this,scene,camera);
+      }
+      const allowed=highCtrl?highCtrl.limits.probeFaces:0;
+      if(allowed<=0||facesThisFrame>=allowed||face!==st.nextFace)return;
+      facesThisFrame++;
+      st.nextFace=(st.nextFace+1)%6;
+      if(st.nextFace===0)dirtyCubes.add(tex);
+      return render.call(this,scene,camera);
+    }
+    if(inside||scene.overrideMaterial||!camera.isPerspectiveCamera||camera.isArrayCamera||!select(scene))
+      return render.call(this,scene,camera);
+
+    const t=performance.now();
+    if(t-lastFrameNow>2){
+      now=lastFrameNow=t;
+      frame++;
+      facesThisFrame=0;
+      localShadowsThisFrame=0;
+      dirtyCubes.clear();
+      if(highCtrl)highCtrl.observe(now);
+      else if(lowCtrl)lowCtrl.observe(now);
+    }
+    hookAuxiliaryNodes();
+    const shadow=this.shadowMap,shadowEnabled=shadow?.enabled;
+    if(low){
+      if(shadow){
+        shadow.type=0;
+        if(heavyScene)shadow.enabled=false;
+      }
+    }
+    inside++;
+    if(highFilter)highFilter.enter(scene,camera);
+    else if(lowFilter){
+      active.add(this);
+      lowFilter.enter(scene,camera,frame,false);
+    }
+    try{
+      return render.call(this,scene,camera);
+    }finally{
+      if(low&&heavyScene&&shadow)shadow.enabled=shadowEnabled;
+      if(highFilter)highFilter.exit();
+      else if(lowFilter){
+        active.delete(this);
+        lowFilter.exit();
+      }
+      inside--;
+    }
   };
 }

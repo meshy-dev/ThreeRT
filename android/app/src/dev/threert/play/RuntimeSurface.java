@@ -29,6 +29,8 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
     // Surface callbacks on the UI thread carry the actual negotiated size.
     // Keep the cap in boot, distinct from the current swapchain extent.
     private int lastHeight;
+    private int lastGpuLevel=-1, lastCpuLevel=-1, lastTargetFps=-1;
+    private boolean hasGuestProfile;
     RuntimeSurface(MainActivity a, Handler owner, JSONObject boot, byte[] local) {
         super(a);
         activity=a;
@@ -48,14 +50,18 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
         }
         metrics=new Metrics(a,boot);
         lastHeight=boot.optInt("initialHeight",720);
-        budget=boot.optBoolean("adaptive")?new FrameBudget(boot.optInt("resolution"),lastHeight,boot.optInt("targetFps")):null;
+        JSONObject dev=boot.optJSONObject("deviceProfile");
+        boolean highTier=dev!=null&&DeviceProfile.HIGH.equals(dev.optString("tier"));
+        budget=boot.optBoolean("adaptive")?new FrameBudget(
+            boot.optInt("resolution"),lastHeight,boot.optInt("targetFps"),
+            boot.optInt("minNormalHeight",324),highTier):null;
         presentation=switch(boot.optString("presentation")){
             case "timed"->4;
             case "late"->5;
             case "manual","vote"->0;
             default->-1;
         };
-        hints=budget==null?null:new GameHints(a,!"manual".equals(boot.optString("presentation")));
+        hints=(budget==null&&!pipeline)?null:new GameHints(a,budget!=null&&!"manual".equals(boot.optString("presentation")));
         if(library)getHolder().setSizeFromLayout();
         else {
             int height=budget==null?boot.optInt("resolution",720):lastHeight;
@@ -111,8 +117,12 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
             if (!surface.isValid()) return;
             boolean live=budget!=null && started && attached;
             if(hints!=null){
-                if(!live)budget.reset();
-                hints.target(budget.target());
+                if(budget!=null){
+                    if(!live)budget.reset();
+                    hints.target(budget.target());
+                }else{
+                    hints.target(60);
+                }
             }
             if (!started){
                 NativeHost.sink.set(this::receive);
@@ -148,7 +158,15 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
                 // Reconfigure the owner and canvas in one turn. During the
                 // UI traversal the old surface can still receive a full frame.
                 lastHeight=h;
-                check(NativeHost.event(json("type","budget","height",h).toString(),null));
+                lastTargetFps=budget.target();
+                JSONObject ev=json("type","budget","height",h,"targetFps",lastTargetFps);
+                if(hasGuestProfile){
+                    lastGpuLevel=budget.gpuLevel();
+                    lastCpuLevel=budget.cpuLevel();
+                    put(ev,"gpuLevel",lastGpuLevel);
+                    put(ev,"cpuLevel",lastCpuLevel);
+                }
+                check(NativeHost.event(ev.toString(),null));
             }
             attached=true;
             pending=3;
@@ -164,9 +182,9 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
         // Exclude an in-flight frame immediately. Only the owner may resume
         // after processing the queued interruption, even on a fast app switch.
         if(value)paused=true;
-        owner.post(()->guard(()->{
+            owner.post(()->guard(()->{
             if(hints!=null){
-                budget.reset();
+                if(budget!=null)budget.reset();
                 if(value)hints.pause();else hints.resume();
             }
             paused=value;
@@ -239,6 +257,23 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
             case "diagnostic": if(boot.optBoolean("diagnostic"))trace("Diagnostic "+msg);break;
             case "backing": metrics.backing(msg);break;
             case "materials": metrics.materials(msg);break;
+            case "profile": {
+                int maxG=Math.max(0,Math.min(16,msg.optInt("maxGpuLevel",0)));
+                int maxC=Math.max(0,Math.min(16,msg.optInt("maxCpuLevel",0)));
+                int initG=Math.max(0,Math.min(maxG,msg.optInt("gpuLevel",0)));
+                int initC=Math.max(0,Math.min(maxC,msg.optInt("cpuLevel",0)));
+                hasGuestProfile=maxG>0||maxC>0;
+                lastGpuLevel=initG;
+                lastCpuLevel=initC;
+                metrics.profile(initG,initC,maxG,maxC);
+                if(budget!=null&&hasGuestProfile){
+                    JSONObject dev=boot.optJSONObject("deviceProfile");
+                    boolean bw=dev!=null&&dev.optBoolean("tileBandwidthConstrained");
+                    budget.configureProfile(maxG,maxC,initG,initC,bw);
+                    lastTargetFps=budget.target();
+                }
+                break;
+            }
             case "trial":
                 if(!library){
                     active=msg.optString("phase").equals("active");
@@ -253,16 +288,36 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
     private void pace(long timeNanos){
         hints.frame(stats[3]);
         metrics.environment(budget.target(),hints);
-        if(!budget.frame(timeNanos,stats[3],stats[11],stats[12],hints.thermalStatus(),hints.modeHz()))return;
-        hints.target(budget.target());
+        boolean changed=budget.frame(timeNanos,stats[3],stats[11],stats[12],hints.thermalStatus(),hints.modeHz());
+        if(!changed){
+            if(!boot.optBoolean("benchmark")&&budget.stable())
+                activity.saveCalibration(boot,budget.height(),budget.target(),budget.gpuLevel(),budget.cpuLevel(),hasGuestProfile);
+            return;
+        }
+        int nextFps=budget.target();
+        hints.target(nextFps);
         int next=budget.height();
+        int nextGpu=budget.gpuLevel();
+        int nextCpu=budget.cpuLevel();
+        if(hasGuestProfile)metrics.profile(nextGpu,nextCpu,budget.maxGpuLevel(),budget.maxCpuLevel());
         if(lastHeight!=next){
             activity.runOnUiThread(()->{
                 if(ready())getHolder().setFixedSize(Math.round(next*16f/9f),next);
             });
         }
-        if(boot.optBoolean("diagnostic"))trace("Budget "+budget.target()+"Hz "+next+"p "+budget.decision+
-            " cpu="+budget.cpu75/1000000+" gpu="+budget.gpu75/1000000+" thermal="+hints.thermalStatus()+" adpf="+hints.active());
+        if(hasGuestProfile&&(lastGpuLevel!=nextGpu||lastCpuLevel!=nextCpu||lastTargetFps!=nextFps)){
+            lastGpuLevel=nextGpu;
+            lastCpuLevel=nextCpu;
+            lastTargetFps=nextFps;
+            check(NativeHost.event(json("type","budget","height",lastHeight,"targetFps",nextFps,
+                "gpuLevel",nextGpu,"cpuLevel",nextCpu,"reason",budget.decision).toString(),null));
+        }
+        if(!boot.optBoolean("benchmark")&&budget.stable())
+            activity.saveCalibration(boot,next,nextFps,nextGpu,nextCpu,hasGuestProfile);
+        if(boot.optBoolean("diagnostic"))trace("Budget "+nextFps+"Hz "+next+"p "+budget.decision+
+            " cpu="+budget.cpu75/1000000+" gpu="+budget.gpu75/1000000+
+            (hasGuestProfile?" profile="+nextGpu+"/"+nextCpu:"")+
+            " thermal="+hints.thermalStatus()+" adpf="+hints.active());
     }
 
     @Override public void doFrame(long timeNanos){
@@ -287,6 +342,7 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
             if(!library && !paused && stats[0]!=0){
                 if(metrics.first())activity.runOnUiThread(()->{if(!disposed)activity.drew();});
                 if(budget!=null)pace(timeNanos);
+                else if(hints!=null)hints.frame(stats[3]);
                 metrics.nativeFrame(timeNanos,stats,active);
                 if(!measured && metrics.finished()){
                     measured=true;

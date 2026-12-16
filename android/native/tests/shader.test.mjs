@@ -5,9 +5,18 @@ import * as TSL from 'three/tsl';
 import {entry,policy} from '../../catalog/test/tuning.ts';
 import {materialStats, prepareMaterials} from '../../runtime/materials.ts';
 
-function host(tune, trial = 'candy') {
-  const boot = {tune, game: trial==='candy' ? entry('candy') : {trial,revision:{modules:{}}}};
+function host(tune, compactPolicy = false) {
+  const boot = {
+    tune,
+    game: {trial: 'fixture', revision: {modules: {fixture: {sha256: 'a'.repeat(64)}}}, entry: 'fixture'},
+  };
   policy(boot);
+  if (compactPolicy) {
+    boot.renderPolicy = {
+      compactChoices: (material, fragment) => !!material.isMeshPhysicalMaterial &&
+        /\bfor\s*\(/.test(fragment) && /\btexture(?:2D)?\s*\(/.test(fragment),
+    };
+  }
   Object.assign(globalThis, {THREE, TSL, __boot: boot});
   const renderer = new THREE.WebGPURenderer({
     canvas:{width:64,height:64,style:{},addEventListener(){},removeEventListener(){}}
@@ -54,8 +63,8 @@ test('only the tuned coating material stores shared scalar and vector decisions'
     };
     return lit;
   };
-  for (const [mode,trial,compact] of [['handheld','candy',true],['stock','candy',false],['handheld','other',false]]) {
-    const renderer = host(mode,trial);
+  for (const [mode,useCompact,compact] of [['handheld',true,true],['stock',true,false],['handheld',false,false]]) {
+    const renderer = host(mode,useCompact);
     const material = renderer.library.fromMaterial(create());
     assert.ok(material.isMeshPhysicalNodeMaterial && material.colorNode && material.maskNode);
     assert.equal(materialStats(renderer).patches,1);

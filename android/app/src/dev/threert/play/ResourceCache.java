@@ -209,20 +209,21 @@ final class ResourceCache {
         File[] files=dir.listFiles();
         if (files==null) return;
         long bytes=0,now=System.currentTimeMillis();
-        List<File> entries=new ArrayList<>();
+        record Item(File file,long modified,long size){}
+        List<Item> entries=new ArrayList<>();
         for (File f:files) {
             if (f.getName().endsWith(".entry")) {
-                entries.add(f);
-                bytes+=f.length();
+                long size=f.length();
+                entries.add(new Item(f,f.lastModified(),size));
+                bytes+=size;
             } else if (f.getName().endsWith(".part") && now-f.lastModified()>DAY) f.delete();
         }
         if (bytes<=budget && entries.size()<=512) return;
-        entries.sort(Comparator.comparingLong(File::lastModified));
+        entries.sort(Comparator.comparingLong(Item::modified));
         int count=entries.size();
-        for (File f:entries) {
+        for (Item item:entries) {
             if (bytes<=budget && count<=512) break;
-            long size=f.length();
-            if (f.delete()) { bytes-=size; count--; }
+            if (item.file().delete()) { bytes-=item.size(); count--; }
         }
     }
 }

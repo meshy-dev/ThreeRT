@@ -71,9 +71,10 @@ export function installLighting(boot:any) {
       const p=ctor.prototype;
       const setup=p.setupLightingModel, variants=p.setupVariants;
       if(name==='isMeshStandardNodeMaterial')physicalVariants=variants;
-      const supported=(mat:any)=>lambert && !mat.transmissionNode && !(mat.transmission>0) && !mat.envMap;
+      const hasGuestProfile=()=>Boolean((globalThis as any).threeRT?.getState?.());
+      const supported=(mat:any,builder?:any)=>lambert && !hasGuestProfile() && !mat.transmissionNode && !(mat.transmission>0) && !mat.envMap && !builder?.scene?.environment;
       p.setupLightingModel=function(builder:any){
-        if(!enabled&&!reducedLighting(builder.renderer)||!supported(this))return setup.call(this,builder);
+        if(!enabled&&!reducedLighting(builder.renderer)||!supported(this,builder))return setup.call(this,builder);
         const light=(glossy&&phong?phong:lambert).setupLightingModel.call(this,builder);
         const indirect=light.indirect;
         light.indirect=function(b:any){
@@ -85,7 +86,7 @@ export function installLighting(boot:any) {
         return light;
       };
       p.setupVariants=function(builder:any){
-        if(!enabled&&!reducedLighting(builder.renderer)||!supported(this))return variants.call(this,builder);
+        if(!enabled&&!reducedLighting(builder.renderer)||!supported(this,builder))return variants.call(this,builder);
         if(glossy&&phong){
           physicalVariants.call({roughnessNode:rapidGloss,metalnessNode:.001,setupSpecular(){}});
           phong.setupVariants.call({shininessNode:12,specularNode:.055},builder);

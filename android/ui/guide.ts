@@ -99,12 +99,6 @@ function controllerGuide(game: Game): Guide {
   const stick = controls.stick ? "Left stick" : "";
   const aim = controls.aim ? "Right stick" : "";
   switch (game.trial) {
-    case "candy":
-      add(bound("Shape"), "Choose a shape");
-      add(bound("Continue"), "Continue");
-      add(stick && aim ? "Either stick" : stick || aim, "Move the cursor");
-      add(bound("Mouse0"), "Hold and drag");
-      break;
     case "coast":
       add(bound("Enter"), "Start race");
       add(stick, "Steer");

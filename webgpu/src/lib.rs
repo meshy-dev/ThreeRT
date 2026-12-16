@@ -135,11 +135,17 @@ pub fn install_with_tuning(c: Ctx, native: Value, tuned: bool) -> bool {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.tuned = tuned;
+        st.anisotropy_cap = if tuned { 2 } else { 16 };
         st.retire_views = retire_views;
     });
     js::install(c, native);
     rt::on_reset(reset);
     fast
+}
+
+pub fn set_anisotropy_cap(cap: u16) {
+    let clamped = cap.clamp(1, 16);
+    STATE.with(|s| s.borrow_mut().anisotropy_cap = clamped);
 }
 
 // ------------------------------------------------------------------------------------- state
@@ -209,6 +215,7 @@ pub struct Stats {
 #[derive(Default)]
 pub(crate) struct State {
     pub tuned: bool,
+    pub anisotropy_cap: u16,
     pub retire_views: bool,
     pub command_words: Vec<u32>,
     pub slab: Slab,

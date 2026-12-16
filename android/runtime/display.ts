@@ -3,6 +3,82 @@ import {directOutput} from '../../raster/js/output.ts';
 import {installStableShadows} from './stable-shadows.ts';
 import {installLOD} from './lod.ts';
 import {installViewport} from './scaler.ts';
+import {installImperativeBudget} from './budget.ts';
+
+// Fold imperative `setRenderTarget(rt); clear(); render(...)` sequences when
+// autoClear is false into the upcoming render pass's loadOp='clear', avoiding
+// an extra empty clear-only render pass and tiled GMEM store/reload cycle.
+function coalesceTargetClears(renderer:any){
+  const origClear=renderer.clear,origRender=renderer.render,origSetRT=renderer.setRenderTarget;
+  if(typeof origClear!=='function'||typeof origRender!=='function'||typeof origSetRT!=='function')return;
+  const hasColor=typeof renderer.getClearColor==='function'&&typeof renderer.setClearColor==='function';
+  let pending:{target:any;face:number;mip:number;c:boolean;d:boolean;s:boolean;cr:number;cg:number;cb:number;ca:number}|null=null;
+  const makeColor=()=>({r:0,g:0,b:0,isColor:true,copy(c:any){this.r=c.r;this.g=c.g;this.b=c.b;return this;}});
+  const tmpColor=makeColor(),prevColor=makeColor();
+  function withClearColor<T>(self:any,p:NonNullable<typeof pending>,fn:()=>T):T{
+    if(!hasColor||!p.c)return fn();
+    const prev=self.getClearColor(prevColor),pa=self.getClearAlpha?.()??1;
+    if(prev.r===p.cr&&prev.g===p.cg&&prev.b===p.cb&&pa===p.ca)return fn();
+    const pr=prev.r,pg=prev.g,pb=prev.b;
+    tmpColor.r=p.cr;tmpColor.g=p.cg;tmpColor.b=p.cb;
+    self.setClearColor(tmpColor,p.ca);
+    try{return fn();}finally{prevColor.r=pr;prevColor.g=pg;prevColor.b=pb;self.setClearColor(prevColor,pa);}
+  }
+  function flush(self:any){
+    if(!pending)return;
+    const p=pending;pending=null;
+    const cur=self.getRenderTarget(),cf=self.getActiveCubeFace?.()??0,cm=self.getActiveMipmapLevel?.()??0;
+    if(cur!==p.target||cf!==p.face||cm!==p.mip)origSetRT.call(self,p.target,p.face,p.mip);
+    withClearColor(self,p,()=>origClear.call(self,p.c,p.d,p.s));
+    if(cur!==p.target||cf!==p.face||cm!==p.mip)origSetRT.call(self,cur,cf,cm);
+  }
+  renderer.clear=function(color=true,depth=true,stencil=true){
+    const rt=this.getRenderTarget();
+    if(!rt||this.autoClear||this._scissorTest){
+      flush(this);
+      return origClear.call(this,color,depth,stencil);
+    }
+    const face=this.getActiveCubeFace?.()??0,mip=this.getActiveMipmapLevel?.()??0;
+    if(pending&&(pending.target!==rt||pending.face!==face||pending.mip!==mip))flush(this);
+    const col=hasColor?this.getClearColor(tmpColor):tmpColor;
+    const ca=hasColor?(this.getClearAlpha?.()??1):1;
+    if(pending){
+      if(color){pending.c=true;pending.cr=col.r;pending.cg=col.g;pending.cb=col.b;pending.ca=ca;}
+      pending.d||=!!depth;pending.s||=!!stencil;
+    }else pending={target:rt,face,mip,c:!!color,d:!!depth,s:!!stencil,cr:col.r,cg:col.g,cb:col.b,ca};
+  };
+  renderer.setRenderTarget=function(target:any,face?:number,mip?:number){
+    if(pending&&(pending.target!==target||(face??0)!==pending.face||(mip??0)!==pending.mip))flush(this);
+    return origSetRT.call(this,target,face,mip);
+  };
+  renderer.render=function(scene:any,camera:any){
+    if(pending){
+      const rt=this.getRenderTarget(),face=this.getActiveCubeFace?.()??0,mip=this.getActiveMipmapLevel?.()??0;
+      if(pending.target===rt&&pending.face===face&&pending.mip===mip&&!this._scissorTest){
+        const p=pending;pending=null;
+        const ac=this.autoClear,acc=this.autoClearColor,acd=this.autoClearDepth,acs=this.autoClearStencil;
+        this.autoClear=true;this.autoClearColor=p.c;this.autoClearDepth=p.d;this.autoClearStencil=p.s;
+        try{return withClearColor(this,p,()=>origRender.call(this,scene,camera));}
+        finally{this.autoClear=ac;this.autoClearColor=acc;this.autoClearDepth=acd;this.autoClearStencil=acs;}
+      }
+      flush(this);
+    }
+    return origRender.call(this,scene,camera);
+  };
+  for(const fn of ['readRenderTargetPixels','readRenderTargetPixelsAsync','copyFramebufferToTexture','copyTextureToTexture']){
+    const orig=renderer[fn];
+    if(typeof orig==='function')renderer[fn]=function(...args:any[]){flush(this);return orig.apply(this,args);};
+  }
+}
+
+function disableOffscreenMsaa(renderer:any){
+  const origSetRT=renderer.setRenderTarget;
+  if(typeof origSetRT!=='function')return;
+  renderer.setRenderTarget=function(target:any,...args:any[]){
+    if(target&&target.samples>0)target.samples=0;
+    return origSetRT.call(this,target,...args);
+  };
+}
 
 // Only for titles which redraw their whole output every frame. A resolve texture
 // holds the result. No subsequent pass needs to reload the multisample storage.
@@ -108,11 +184,18 @@ export function configureDisplay(renderer:any) {
   policy.beforeDisplay?.(renderer,boot);
   if(policy.stableShadows)installStableShadows(renderer,boot);
   if(boot.preset==='mobile'||boot.preset==='rapid'){
-    if(boot.tune!=='stock')discardDisplayDepth(renderer);
+    if(boot.tune!=='stock'){
+      discardDisplayDepth(renderer);
+      disableOffscreenMsaa(renderer);
+    }
     renderer._samples=0;
     directOutput(renderer);
     mobileShadows(renderer,boot.preset==='rapid');
     policy.afterDisplay?.(renderer,boot);
+  }
+  if(boot.tune!=='stock'&&boot.tune!=='bridge'){
+    coalesceTargetClears(renderer);
+    installImperativeBudget(renderer,boot);
   }
   if(boot.tune!=='stock' && policy.discardSamples){
     discardResolvedSamples(renderer);

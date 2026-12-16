@@ -18,56 +18,6 @@
   "games": [
     {
       "rank": 1,
-      "slug": "christmas-crunchy-candy-w75wp7gdb54j",
-      "title": "Christmas Crunchy Candy",
-      "author": "guohelv",
-      "genre": "creative",
-      "multiplayer": false,
-      "roomRequired": false,
-      "players": 572,
-      "pageUrl": "https://meshy.land/games/christmas-crunchy-candy-w75wp7gdb54j",
-      "playUrl": "https://christmas-crunchy-candy-w75wp7gdb54j.meshy.art/landing-assets/3d-games/christmas-crunchy-candy-w75wp7gdb54j/v4/index.html",
-      "renderer": "webgl",
-      "entry": "assets/index-BGhDmzt4.js",
-      "entrySha256": "28690137a48ef10e9c93f8be7601868d4ad2cf220ffa07679a9ddd42f34aeee0",
-      "version": "v4",
-      "trial": "candy",
-      "shortTitle": "Crunchy Candy",
-      "hint": "Stick moves cursor · A holds and drags · X picks a shape · Y advances",
-      "start": "Choose a shape with X. Press Y, then drag down and back up while holding A. Use Y to start cracking the shell.",
-      "input": {
-        "gamepad": {
-          "needs": [
-            "input.buttons",
-            "input.analog.left"
-          ]
-        },
-        "touch": {
-          "needs": [
-            "input.touch"
-          ],
-          "controls": "direct"
-        }
-      },
-      "controls": {
-        "stick": "pointer",
-        "aim": "pointer",
-        "a": "Mouse0",
-        "b": "Escape",
-        "r2": "Mouse0",
-        "x": "Shape",
-        "y": "Continue",
-        "start": "Continue",
-        "l1": "KeyA",
-        "r1": "KeyD",
-        "left": "KeyA",
-        "right": "KeyD",
-        "up": "ArrowUp",
-        "down": "ArrowDown"
-      }
-    },
-    {
-      "rank": 2,
       "slug": "demolition-derby-smash-sxn37j2dlhku",
       "title": "Demolition Derby Smash",
       "author": "Qinghe",
@@ -117,7 +67,7 @@
       }
     },
     {
-      "rank": 3,
+      "rank": 2,
       "slug": "snowball-showdown-aziya2emdfxl",
       "title": "Snowball Showdown",
       "author": "simplify",
@@ -168,7 +118,7 @@
       }
     },
     {
-      "rank": 4,
+      "rank": 3,
       "slug": "ent-neck-dissection-surgical-anatomy-xk34wvlnvxid",
       "title": "ENT Neck Dissection – Surgical Anatomy",
       "author": "coebert",
@@ -217,7 +167,7 @@
       }
     },
     {
-      "rank": 5,
+      "rank": 4,
       "slug": "neon-air-hockey-b5xlkztkiiwx",
       "title": "Neon Air Hockey",
       "author": "sasha.ksh",
@@ -263,7 +213,7 @@
   ],
   "supplemental": [
     {
-      "rank": 6,
+      "rank": 5,
       "slug": "8-seconds-s3ynx3jy3qcg",
       "title": "8 Seconds",
       "author": "Samira",
@@ -310,7 +260,7 @@
       }
     },
     {
-      "rank": 7,
+      "rank": 6,
       "slug": "nocturna-5ekur3242sm7",
       "title": "Nocturna",
       "author": "kaolhoplay",

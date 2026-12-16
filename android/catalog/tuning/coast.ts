@@ -15,7 +15,7 @@ const coast: Record<'quality' | 'performance',DrawLimits> = {
         'lamp beams','wall lanterns']}
 };
 
-const create: Factory = (boot,choice) => boot.adaptive ? {
+const create: Factory = (boot,choice) => boot.adaptive && !['high','ultra','original'].includes(boot.preset) ? {
   drawLimits:{...coast[choice]},
   material:(local,object)=>simplifyFacade(local,object,facade),
 } : {};

@@ -64,7 +64,6 @@ export class Controller {
   private cursor?: HTMLElement;
   private raf = 0;
   private t = 0;
-  private shape = 0;
   private aim?: Contact;
   private pack?: Contact;
 
@@ -106,14 +105,6 @@ export class Controller {
       return;
     }
     switch (action) {
-      case "Shape": {
-        if (down) {
-          const choices = document.querySelectorAll<HTMLElement>(".ball.drawn");
-          if (choices.length) choices[this.shape++ % choices.length].click();
-        }
-        return;
-      }
-      case "Continue": if (down) click(".dock .felt:not(.small)"); return;
       case "NextCar": if (down) click("#car-next"); return;
       case "PrevCar": if (down) click("#car-prev"); return;
       case "Mouse0": case "Mouse2": this.pointer(down ? "down" : "up", action === "Mouse0" ? 0 : 2); return;

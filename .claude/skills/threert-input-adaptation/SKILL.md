@@ -13,7 +13,7 @@ Two rules decide most declarations:
 
 - **Declare what the title needs, not what it would like.** A stick goes in `gamepad.needs` only when a binding
   needs it and nothing else covers it. The D-pad repeats the left stick's keys, so most titles need only
-  `input.buttons`. Candy needs `input.analog.left` because its cursor follows a stick, and the D-pad sends keys,
+  `input.buttons`. A cursor-driven title needs `input.analog.left` when its cursor follows a stick, and the D-pad sends keys,
   not the cursor.
 - **Touch mode changes what is shown, never what works.** The controller must keep working in touch mode, and real
   touches reach the page in controller mode too. Never gate a binding on the mode.

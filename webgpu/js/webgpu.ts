@@ -726,6 +726,9 @@ export class GPUDevice extends EventTarget {
     return new GPUBuffer(id, d);
   }
   createTexture(desc: any) {
+    if (desc?.dimension === "3d" && (desc.usage & GPUTextureUsage.RENDER_ATTACHMENT)) {
+      desc = { ...desc, usage: desc.usage & ~GPUTextureUsage.RENDER_ATTACHMENT };
+    }
     let id: number;
     try { id = N.createTexture(toJSON(desc)); } catch (e) { throw new TypeError(String((e as any)?.message ?? e)); }
     return new GPUTexture(id, desc);

@@ -531,8 +531,9 @@ fn create_sampler(c: Ctx, a: &[Value]) -> NativeResult {
     let g = gpu()?;
     let mut d = desc::sampler(&json(c, a, 0)?)?;
     Ok(id_val(c, with(|st| {
-        if st.tuned && d.anisotropy_clamp > 2 {
-            d.anisotropy_clamp = 2;
+        let cap = if st.anisotropy_cap > 0 { st.anisotropy_cap } else if st.tuned { 2 } else { 16 };
+        if d.anisotropy_clamp > cap {
+            d.anisotropy_clamp = cap;
         }
         let s = g.device.create_sampler(&d);
         st.slab.insert(Res::Sampler(s))

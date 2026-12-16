@@ -121,6 +121,33 @@ public final class FrameBudgetTest {
         }
         try { new FrameBudget(540,720,30);throw new AssertionError("bad height"); }
         catch (IllegalArgumentException expected){}
+
+        // Dual-axis declarative profile tests:
+        // 1. CPU overload steps cpuLevel up without sacrificing render resolution.
+        FrameBudgetTest cpuProf=new FrameBudgetTest(720,414,0);
+        cpuProf.budget.configureProfile(3,2,1,0,true);
+        cpuProf.simulate(60,25,2,36,11,0);
+        assert cpuProf.budget.height()==414 : "CPU profile step must preserve resolution";
+        assert cpuProf.budget.cpuLevel()>0 && cpuProf.budget.gpuLevel()==1;
+
+        // 2. Bandwidth-constrained low-tier GPU sheds heavy GPU profile before dropping below 414p.
+        FrameBudgetTest bwProf=new FrameBudgetTest(720,414,0);
+        bwProf.budget.configureProfile(3,2,1,1,true);
+        bwProf.simulate(60,25,2,12,34,0);
+        assert bwProf.budget.gpuLevel()==2 && bwProf.budget.height()==414 : "shed GPU passes before 324p";
+
+        // 3. Low-tier device with profile unlocks 60 Hz promotion even at 324p once CPU+GPU < 13.5 ms.
+        FrameBudgetTest low60=new FrameBudgetTest(720,324,0);
+        low60.budget.configureProfile(3,2,3,2,true);
+        low60.simulate(60,60,4,9,8,0);
+        assert low60.budget.target()==60 : "profile headroom unlocks 60 Hz on low tier";
+
+        // 4. Sustained >50% headroom promotes gpuLevel/cpuLevel back toward higher fidelity.
+        FrameBudgetTest recover=new FrameBudgetTest(720,414,30);
+        recover.budget.configureProfile(3,2,2,2,true);
+        recover.simulate(60,60,12,8,7,0);
+        assert recover.budget.gpuLevel()<2 || recover.budget.height()>414 : "headroom recovers detail";
+
         System.out.println("Frame budget cadence, thermal pressure, fallback and bounds passed");
     }
 }

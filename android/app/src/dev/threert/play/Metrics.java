@@ -27,8 +27,13 @@ final class Metrics {
     private JSONObject materials;
     private int rounds;
     private int target,thermal=-1;
+    private int profileGpu=-1,profileCpu=-1,profileMaxGpu,profileMaxCpu;
     private float hz;
     private boolean adpf;
+    void profile(int gpu,int cpu,int maxGpu,int maxCpu){
+        if(done||interrupted)return;
+        profileGpu=gpu;profileCpu=cpu;profileMaxGpu=maxGpu;profileMaxCpu=maxCpu;
+    }
     void environment(int rate,GameHints hints){
         if(done||interrupted)return;
         target=rate;
@@ -125,10 +130,18 @@ final class Metrics {
             put(report,"runId",boot.optString("runId"));
             put(report,"active",true);
             put(report,"adaptive",boot.optBoolean("adaptive"));
+            JSONObject devProfile=boot.optJSONObject("deviceProfile");
+            if(devProfile!=null)put(report,"deviceTier",devProfile.optString("tier"));
             if(boot.optBoolean("adaptive")) {
                 put(report,"initialHeight",boot.optInt("initialHeight"));
                 put(report,"targetFps",boot.optInt("targetFps"));
                 put(report,"refreshHz",hz);
+            }
+            if(profileGpu>=0||profileCpu>=0){
+                put(report,"profileGpuLevel",profileGpu);
+                put(report,"profileCpuLevel",profileCpu);
+                put(report,"profileMaxGpuLevel",profileMaxGpu);
+                put(report,"profileMaxCpuLevel",profileMaxCpu);
             }
             put(report,"rounds",rounds);
             put(report,"signal",signal);

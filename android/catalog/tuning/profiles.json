@@ -1,10 +1,4 @@
 {
-  "candy": {
-    "sha256": "28690137a48ef10e9c93f8be7601868d4ad2cf220ffa07679a9ddd42f34aeee0",
-    "auto": "performance",
-    "quality": "mobile",
-    "performance": "rapid"
-  },
   "derby": {
     "sha256": "7dab14410bc82109cf031736de2f79aad697044ea4a082e225d1560399977f91",
     "auto": "performance",

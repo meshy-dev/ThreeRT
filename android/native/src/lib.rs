@@ -62,6 +62,14 @@ impl Viewport {
             .or_insert_with(|| "https://threert.local/".into());
         map.entry("lang").or_insert_with(|| "en-US".into());
         map.entry("title").or_insert_with(|| "ThreeRT".into());
+        if let Some(gpu) = webgpu::gpu()
+            && let Some(dev) = map.get_mut("deviceProfile").and_then(|v| v.as_object_mut())
+        {
+            let info = gpu.adapter.get_info();
+            dev.insert("gpuName".into(), info.name.into());
+            dev.insert("gpuVendor".into(), info.vendor.into());
+            dev.insert("gpuDevice".into(), info.device.into());
+        }
         Ok(boot)
     }
 }
@@ -292,6 +300,17 @@ fn install(c: Ctx, boot: &serde_json::Value, runtime: &str) -> Result<(), String
         decode_pool::install();
     }
     let fast = webgpu::install_with_tuning(c, native, tuned);
+    if tuned {
+        let aniso = boot["deviceProfile"]["anisotropyCap"]
+            .as_u64()
+            .unwrap_or_else(|| {
+                match boot["preset"].as_str() {
+                    Some("original" | "ultra" | "high") => 8,
+                    _ => 2,
+                }
+            }) as u16;
+        webgpu::set_anisotropy_cap(aniso);
+    }
     raster::install(c, native);
     log::info!("WebGPU tuning {tuned}, calibrated JSC numbers {fast}");
     c.eval(runtime, "threert-runtime.js")

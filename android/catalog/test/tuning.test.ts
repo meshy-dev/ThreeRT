@@ -61,7 +61,7 @@ test('a pacing budget cannot override a graphics preference', () => {
   const game = entry('coast');
   assert.equal(bindTuning({game,quality:'auto',targetFps:60}),'quality');
   assert.equal(bindTuning({game,quality:'performance',targetFps:30}),'performance');
-  assert.equal(bindTuning({game:entry('candy'),quality:'auto',targetFps:30}),'performance');
+  assert.equal(bindTuning({game:entry('derby'),quality:'auto',targetFps:30}),'performance');
 });
 
 test('optional edits stay in the adapter and leave the base module unchanged', () => {

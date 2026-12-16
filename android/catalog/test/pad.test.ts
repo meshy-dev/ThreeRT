@@ -5,7 +5,7 @@ import { Controller } from "../controls.ts";
 import { profiles, type Profile } from "../profiles.ts";
 import { Trial } from "../trial.ts";
 
-function setup(trial: Profile["trial"], body = "<canvas></canvas>") {
+function setup(trial: Profile["trial"] | Pick<Profile, "trial" | "controls">, body = "<canvas></canvas>") {
   const { document, window } = parseHTML("<!doctype html><html><body>" + body + "</body></html>");
   const frames = new Map<number, FrameRequestCallback>();
   const keys: string[] = [];
@@ -30,7 +30,10 @@ function setup(trial: Profile["trial"], body = "<canvas></canvas>") {
     cancelAnimationFrame: (n: number) => frames.delete(n),
   });
   for (const type of ["keydown", "keyup"]) document.addEventListener(type, (e: any) => keys.push(type + " " + e.code));
-  const pad = new Controller(Object.values(profiles).find(profile => profile.trial === trial)!);
+  const game = typeof trial === "string"
+    ? Object.values(profiles).find(profile => profile.trial === trial)!
+    : trial;
+  const pad = new Controller(game);
   return { pad, frames, document, keys, tick, trial: new Trial(pad) };
 }
 
@@ -63,7 +66,10 @@ test("menu buttons consume the original action and honor hidden/disabled states"
 });
 
 test("pointer drag stays captured until cancelled, without leaving a frame or button held", () => {
-  const { pad, document, frames, tick } = setup("candy");
+  const { pad, document, frames, tick } = setup({
+    trial: "derby",
+    controls: { stick: "pointer", aim: "pointer", a: "Mouse0" },
+  });
   const events: number[] = [];
   const canvas = document.querySelector("canvas")!;
   for (const type of ["pointerdown", "pointermove", "pointercancel"]) canvas.addEventListener(type, (e: any) => events.push(e.buttons));

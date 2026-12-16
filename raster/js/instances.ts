@@ -64,20 +64,24 @@ export function visibleInstances(renderer:any,stats:Counts,eligible:(o:any,g:any
       v.transformed.copy(transform);
       v.local.copy(g.boundingSphere);
       sphereTmp??=g.boundingSphere.clone();
-      // Pool allocators often rewrite hundreds of already world-space
-      // matrices. Apply affine matrices directly to the local bound, with
-      // the same maximum column length used by Sphere.applyMatrix4.
-      const a=transform.elements,c=v.local.center,r=v.local.radius;
-      const translationOnly=a[0]===1&&a[5]===1&&a[10]===1&&a[15]===1&&
-        !a[1]&&!a[2]&&!a[3]&&!a[4]&&!a[6]&&!a[7]&&!a[8]&&!a[9]&&!a[11];
+      // Pool allocators and instanced batches often rewrite hundreds of affine
+      // matrices under a scaled or mirrored root (e.g. scale.z = -1). Combine
+      // 3x4 affine matrices inline with the same max column length as Sphere.applyMatrix4.
+      const a=transform.elements,cx=v.local.center.x,cy=v.local.center.y,cz=v.local.center.z,r=v.local.radius;
+      const a0=a[0],a1=a[1],a2=a[2],a4=a[4],a5=a[5],a6=a[6],a8=a[8],a9=a[9],a10=a[10],a12=a[12],a13=a[13],a14=a[14];
+      const affineRoot=a[3]===0&&a[7]===0&&a[11]===0&&a[15]===1;
       for(let i=0,t=0;i<o.count;i++,t+=4){
         const k=i*16;
-        if(translationOnly&&buf[k+3]===0&&buf[k+7]===0&&buf[k+11]===0&&buf[k+15]===1){
-          const xx=buf[k],xy=buf[k+1],xz=buf[k+2],yx=buf[k+4],yy=buf[k+5],yz=buf[k+6];
-          const zx=buf[k+8],zy=buf[k+9],zz=buf[k+10];
-          b[t]=xx*c.x+yx*c.y+zx*c.z+buf[k+12]+a[12];
-          b[t+1]=xy*c.x+yy*c.y+zy*c.z+buf[k+13]+a[13];
-          b[t+2]=xz*c.x+yz*c.y+zz*c.z+buf[k+14]+a[14];
+        if(affineRoot&&buf[k+3]===0&&buf[k+7]===0&&buf[k+11]===0&&buf[k+15]===1){
+          const b0=buf[k],b1=buf[k+1],b2=buf[k+2],b4=buf[k+4],b5=buf[k+5],b6=buf[k+6];
+          const b8=buf[k+8],b9=buf[k+9],b10=buf[k+10],b12=buf[k+12],b13=buf[k+13],b14=buf[k+14];
+          const xx=a0*b0+a4*b1+a8*b2,xy=a1*b0+a5*b1+a9*b2,xz=a2*b0+a6*b1+a10*b2;
+          const yx=a0*b4+a4*b5+a8*b6,yy=a1*b4+a5*b5+a9*b6,yz=a2*b4+a6*b5+a10*b6;
+          const zx=a0*b8+a4*b9+a8*b10,zy=a1*b8+a5*b9+a9*b10,zz=a2*b8+a6*b9+a10*b10;
+          const tx=a0*b12+a4*b13+a8*b14+a12,ty=a1*b12+a5*b13+a9*b14+a13,tz=a2*b12+a6*b13+a10*b14+a14;
+          b[t]=xx*cx+yx*cy+zx*cz+tx;
+          b[t+1]=xy*cx+yy*cy+zy*cz+ty;
+          b[t+2]=xz*cx+yz*cy+zz*cz+tz;
           b[t+3]=-r*Math.sqrt(Math.max(xx*xx+xy*xy+xz*xz,yx*yx+yy*yy+yz*yz,zx*zx+zy*zy+zz*zz));
           continue;
         }
@@ -113,7 +117,7 @@ export function visibleInstances(renderer:any,stats:Counts,eligible:(o:any,g:any
     }
     stats.instances+=o.count;
     stats.culled+=o.count-count;
-    if(!count || count===o.count) {
+    if(!count || count===o.count || (changed && o.count>=64 && count>=(o.count*7>>3))) {
       v.length=-1;
       return count?row:null;
     }
@@ -126,8 +130,11 @@ export function visibleInstances(renderer:any,stats:Counts,eligible:(o:any,g:any
       v.length=mesh.count=count;
       const out=mesh.instanceMatrix.array;
       for(let i=0;i<count;i++) {
-        const k=v.selection[i]*16;
-        out.set(buf.subarray(k,k+16),i*16);
+        const k=v.selection[i]*16,d=i*16;
+        out[d]=buf[k];out[d+1]=buf[k+1];out[d+2]=buf[k+2];out[d+3]=buf[k+3];
+        out[d+4]=buf[k+4];out[d+5]=buf[k+5];out[d+6]=buf[k+6];out[d+7]=buf[k+7];
+        out[d+8]=buf[k+8];out[d+9]=buf[k+9];out[d+10]=buf[k+10];out[d+11]=buf[k+11];
+        out[d+12]=buf[k+12];out[d+13]=buf[k+13];out[d+14]=buf[k+14];out[d+15]=buf[k+15];
       }
       mesh.instanceMatrix.needsUpdate=true;
       stats.instanceWrites++;

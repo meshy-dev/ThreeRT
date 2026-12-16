@@ -43,8 +43,7 @@ export function planModule(bytes:Uint8Array, renderer?:string, extend?:ExtendPla
     CallExpression(n:any,path:any[]){
       if(renderer!=='webgl'||key(n.callee)!=='readRenderTargetPixels')return;
       const fn=path.findLast(m=>/Function/.test(m.type));
-      if(!fn?.async)throw Error('GPU readback requires an async scope');
-      if(path[path.length-2].type!=='AwaitExpression')edits.push([n.start,n.start,'await ']);
+      if(fn?.async&&path[path.length-2].type!=='AwaitExpression')edits.push([n.start,n.start,'await ']);
     },
     ImportExpression(n:any){
       const path=literal(n.source);

@@ -39,6 +39,7 @@ public final class MainActivity extends Activity implements Menu.Host {
     private boolean direct;
     private static final int DEFAULT_HEIGHT=720;
     private int height=DEFAULT_HEIGHT;
+    private DeviceProfile deviceProfile;
     private boolean stopped;
     // The game menu: on a second screen when there is one, otherwise a side sheet.
     Menu menu;
@@ -62,6 +63,13 @@ public final class MainActivity extends Activity implements Menu.Host {
         try{android.net.http.HttpResponseCache.install(new File(getCacheDir(),"http"),256L<<20);}
         catch(IOException e){Log.w(TAG,"No persistent HTTP cache",e);}
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        deviceProfile=DeviceProfile.detect(this);
+        height=deviceProfile.resolutionCeiling();
+        if(deviceProfile.isHigh()&&deviceProfile.preferredModeId!=0){
+            WindowManager.LayoutParams lp=getWindow().getAttributes();
+            lp.preferredDisplayModeId=deviceProfile.preferredModeId;
+            getWindow().setAttributes(lp);
+        }
         immersive();
         // The web HUD, native surface and reference renderer share one measured
         // viewport. Letterbox the game once, without stretching any of its layers.
@@ -112,7 +120,7 @@ public final class MainActivity extends Activity implements Menu.Host {
         if(focus)immersive();
         else pad.release();
     }
-    private int resolution(int n) {return n==540||n==720||n==900||n==1080?n:DEFAULT_HEIGHT;}
+    private int resolution(int n) {return n==540||n==720||n==900||n==1080?n:(deviceProfile!=null?deviceProfile.resolutionCeiling():DEFAULT_HEIGHT);}
     private int option(String key,int fallback,int min,int max) {
         try{return Math.max(min,Math.min(max,Integer.parseInt(getIntent().getStringExtra(key))));}
         catch(Exception e){return fallback;}
@@ -138,7 +146,7 @@ public final class MainActivity extends Activity implements Menu.Host {
         library=true;
         target="native";
         direct=false;
-        height=DEFAULT_HEIGHT;
+        height=deviceProfile!=null?deviceProfile.resolutionCeiling():DEFAULT_HEIGHT;
         // The library lists the titles of the sources the user shows. With a second
         // screen, the list is there and this screen shows the selected title.
         JSONObject shown=menu.libraryCatalog();
@@ -199,31 +207,38 @@ public final class MainActivity extends Activity implements Menu.Host {
         boolean generic="generic".equals(baseline);
         if(adaptive){
             JSONObject tuning=generic?null:game.optJSONObject("graphics");
-            preset=GraphicsMode.preset(tuning==null?null:tuning.optString(mode.key));
-        }else if(!java.util.Arrays.asList("original","lod","mobile","rapid").contains(preset)){
+            String configured=tuning==null?null:tuning.optString(mode.key);
+            preset=deviceProfile!=null?deviceProfile.presetFor(mode,configured):GraphicsMode.preset(configured);
+        }else if(!java.util.Arrays.asList("original","ultra","high","lod","mobile","rapid").contains(preset)){
             preset="original";
         }
         int targetFps=adaptive?mode.target:0;
         boolean fixed=!adaptive&&(bench?!"adaptive".equals(baseline):game.has("entry"));
-        // Start conservatively on low-memory devices. Use measured GPU time
-        // to raise or lower the internal resolution once frames arrive.
+        // Seed initial resolution and minimum normal floor from hardware tier.
         int initial=height;
-        if(adaptive){
-            android.app.ActivityManager am=getSystemService(android.app.ActivityManager.class);
-            android.app.ActivityManager.MemoryInfo info=new android.app.ActivityManager.MemoryInfo();
-            if(am!=null){
-                am.getMemoryInfo(info);
-                if(am.isLowRamDevice()||info.totalMem<=4L<<30)initial=Math.min(targetFps==60?324:414,height);
+        int minNormal=324;
+        String debug=direct&&development()?getIntent().getStringExtra("debug"):null;
+        JSONObject calibration=null;
+        if(adaptive&&deviceProfile!=null){
+            initial=deviceProfile.initialHeight(mode,height);
+            minNormal=deviceProfile.minNormalHeight(mode,initial);
+            if(!bench&&!"cold".equals(debug)){
+                calibration=loadCalibration(game,mode);
+                if(calibration!=null){
+                    int savedH=calibration.optInt("height",initial);
+                    if(savedH>=minNormal&&savedH<=height&&savedH%18==0)initial=savedH;
+                }
             }
         }
-        String debug=direct&&development()?getIntent().getStringExtra("debug"):null;
         boolean fastDisplay=!"stock".equals(tune)&&"native".equals(backend);
         int defaultLatency="queue2".equals(debug)?2:fastDisplay?3:2;
         boolean useWorker=!"sync".equals(debug)&&!"direct".equals(debug)&&(fastDisplay||"async".equals(debug)||"prefetch".equals(debug));
         boolean usePrefetch=!"sync".equals(debug)&&!"direct".equals(debug)&&!"async".equals(debug)&&((fastDisplay&&game.has("entry"))||"prefetch".equals(debug));
         boot=json("game",game,"url",url,"title",game.optString("title"),"resolution",height,"benchmark",bench,"renderer",backend,
             "runId",development()?getIntent().getStringExtra("runId"):null,
-            "adaptive",adaptive,"initialHeight",initial,"targetFps",targetFps,
+            "adaptive",adaptive,"initialHeight",initial,"minNormalHeight",minNormal,"targetFps",targetFps,
+            "deviceProfile",deviceProfile!=null?deviceProfile.toJson():null,
+            "calibration",calibration,
             "quality",adaptive?mode.key:"","generic",generic,
             "fixed",fixed,"preset",preset,"profile",development()&&bench&&"passes".equals(debug),
             "diagnostic",development()&&"true".equals(getIntent().getStringExtra("log")),
@@ -471,6 +486,26 @@ public final class MainActivity extends Activity implements Menu.Host {
             put(boot,"input",inputState());
             if(runtime!=null)runtime.deliver(json("type","input","capabilities",Capabilities.json(caps),"mode",mode),null);
         }
+    }
+    private String calibrationKey(JSONObject game,String modeKey){
+        String rev=game==null?"":game.optString("entrySha256",game.optString("slug",""));
+        if(rev.isEmpty())return null;
+        return "cal:"+rev+":"+Build.VERSION.INCREMENTAL+":"+modeKey;
+    }
+    private JSONObject loadCalibration(JSONObject game,GraphicsMode mode){
+        String key=calibrationKey(game,mode.key);
+        if(key==null)return null;
+        String raw=store.getString(key,null);
+        return raw==null||raw.isEmpty()?null:parse(raw);
+    }
+    void saveCalibration(JSONObject session,int h,int fps,int gpuLevel,int cpuLevel,boolean hasProfile){
+        if(stopped||session==null||!session.optBoolean("adaptive")||session.optBoolean("benchmark"))return;
+        String key=calibrationKey(session.optJSONObject("game"),session.optString("quality","auto"));
+        if(key==null)return;
+        JSONObject next=json("height",h,"targetFps",fps);
+        if(hasProfile){put(next,"gpuLevel",gpuLevel);put(next,"cpuLevel",cpuLevel);}
+        String encoded=next.toString();
+        if(!encoded.equals(store.getString(key,null)))store.edit().putString(key,encoded).apply();
     }
     private JSONObject inputState(){return json("capabilities",Capabilities.json(caps),"mode",inputMode);}
     void frameSample(long vsync,long[] stats,int height,int thermal){menu.frame(vsync,stats,height,thermal);}

@@ -29,7 +29,7 @@ test("Neon uses the official external page for its catalog slug and requires two
   assert.equal(lobby(room), "meshy.land");
   assert.match(hint(room), /Two signed-in friends/);
   assert.match(guideFor(room).intro, /sign in/);
-  assert.equal(lobby(title("candy")), undefined);
+  assert.equal(lobby(title("derby")), undefined);
   const sent: Request[] = [];
   const library = new Library({ width: 720, height: 540, catalog: { provider: "Meshy Land", games: [room] } },
     request => sent.push(request));

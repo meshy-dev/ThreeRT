@@ -42,19 +42,156 @@ export async function readTargetPixels(
   }
 }
 
+function adaptUnfilterableFloatTextures(renderer:any){
+  const backend=renderer?.backend;
+  const create=backend?.createTexture;
+  if(typeof create==='function'){
+    const toHalf=host.THREE?.DataUtils?.toHalfFloat;
+    if(typeof toHalf==='function'){
+      backend.createTexture=function(texture:any,opts:any){
+        if(texture?.isDataTexture&&texture.type===1015&&!this.hasFeature?.('float32-filterable')&&
+           texture.image?.data instanceof Float32Array){
+          const src=texture.image.data;
+          const dst=new Uint16Array(src.length);
+          for(let i=0;i<src.length;i++)dst[i]=toHalf(src[i]);
+          texture.image.data=dst;
+          if(opts?.image&&opts.image!==texture.image)opts.image.data=dst;
+          texture.type=1016;
+        }
+        return create.call(this,texture,opts);
+      };
+    }
+  }
+  const liveGroups=new WeakMap<object,Set<any>>();
+  const trackGroup=(tex:any,bg:any)=>{
+    if(!tex||typeof tex!=='object')return;
+    let set=liveGroups.get(tex);
+    if(!set)liveGroups.set(tex,set=new Set());
+    set.add(bg);
+  };
+  let postInitDone=false;
+  const installPostInit=()=>{
+    if(postInitDone||!renderer?._textures||!renderer?._bindings)return;
+    postInitDone=true;
+    const textures=renderer._textures;
+    const origUpdateRT=textures.updateRenderTarget;
+    if(typeof origUpdateRT==='function'){
+      textures.updateRenderTarget=function(rt:any,...args:any[]){
+        if(rt?.depthTexture&&!rt.depthTexture.renderTarget)rt.depthTexture.renderTarget=rt;
+        return origUpdateRT.call(this,rt,...args);
+      };
+    }
+    const bindingsMgr=renderer._bindings;
+    const nodesMgr=renderer._nodes;
+    const fullRefresh=host.THREE?.RenderObjectRefreshType?.FULL??2;
+    const origNeedsRefresh=nodesMgr?.needsRefresh;
+    if(typeof origNeedsRefresh==='function'){
+      nodesMgr.needsRefresh=function(renderObject:any){
+        const t=origNeedsRefresh.call(this,renderObject);
+        if(t===fullRefresh)return t;
+        if(bindingsMgr?.get?.(renderObject)?.initialized){
+          for(const bg of renderObject.getBindings?.()??[]){
+            if(!backend?.get?.(bg)?.group)return fullRefresh;
+          }
+        }
+        return t;
+      };
+    }
+    const origUpdateForRender=bindingsMgr.updateForRender;
+    if(typeof origUpdateForRender==='function'){
+      bindingsMgr.updateForRender=function(renderObject:any){
+        const list=this.getForRender(renderObject);
+        for(const bg of list){
+          for(const b of bg.bindings??[]){
+            if(b?.isSampledTexture){
+              if(b.texture)trackGroup(b.texture,bg);
+              if(b.textureNode?.value)trackGroup(b.textureNode.value,bg);
+            }
+          }
+        }
+        origUpdateForRender.call(this,renderObject);
+        for(const bg of list){
+          const bd=this.backend?.get?.(bg);
+          if(bd&&!bd.group){
+            for(const b of bg.bindings??[]){
+              if(b?.isSampledTexture){
+                const tex=b.textureNode?.value??b.texture;
+                if(tex){
+                  b.texture=tex;
+                  b.generation=this.textures.updateTexture(tex);
+                  trackGroup(tex,bg);
+                }
+              }
+            }
+            this.backend.updateBindings(bg,list,'',0);
+          }
+        }
+      };
+    }
+  };
+  installPostInit();
+  if(typeof renderer?.init==='function'){
+    const origInit=renderer.init.bind(renderer);
+    renderer.init=function(...args:any[]){
+      const p=origInit(...args);
+      return p?.then?p.then((res:any)=>{installPostInit();return res;}):p;
+    };
+  }
+  const origDestroyTex=backend?.destroyTexture;
+  if(typeof origDestroyTex==='function'){
+    backend.destroyTexture=function(texture:any,isDefaultTexture?:boolean){
+      const sets=[renderer?._textures?.get?.(texture)?.bindGroups,texture?liveGroups.get(texture):undefined];
+      for(const set of sets){
+        if(!set)continue;
+        for(const bg of set){
+          const bd=this.get?.(bg);
+          if(bd){bd.groups=undefined;bd.versions=undefined;bd.group=undefined;}
+          for(const b of bg?.bindings??[]){
+            if(b?.groupNode&&typeof b.groupNode.version==='number')b.groupNode.version++;
+            if(b?.isSampler&&(b.texture===texture||b.textureNode?.value===texture))b.reset?.();
+          }
+        }
+      }
+      return origDestroyTex.call(this,texture,isDefaultTexture);
+    };
+  }
+  const makeBuilder=backend?.createNodeBuilder;
+  if(typeof makeBuilder==='function'){
+    backend.createNodeBuilder=function(...args:any[]){
+      const builder=makeBuilder.apply(this,args);
+      const proto=builder&&Object.getPrototypeOf(builder);
+      if(proto?.generateTextureLoad&&!proto.__trtSignedSample){
+        proto.__trtSignedSample=true;
+        const origLoad=proto.generateTextureLoad;
+        proto.generateTextureLoad=function(texture:any,...rest:any[]){
+          const s=origLoad.call(this,texture,...rest);
+          return typeof s==='string'?s.replace(/,\s*u32\(\s*([^)]+)\s*\)\s*\)/,', i32( $1 ) )'):s;
+        };
+      }
+      return builder;
+    };
+  }
+}
+
 export function installRenderer(post:Notify=(m)=>host.__androidPost?.(JSON.stringify(m))) {
   const configured=new WeakSet<object>();
-  function configure(renderer:any){
+  let primaryRenderer:any;
+  function configure(renderer:any,isPrimary=!primaryRenderer){
     if(configured.has(renderer))return renderer;
     if(!renderer.backend?.isWebGPUBackend)throw Error('ThreeRT requires a WebGPU backend');
+    if(isPrimary)primaryRenderer=renderer;
+    if(renderer.domElement)(renderer.domElement as any).__trtStage=isPrimary;
     renderer._getFallback=null;
-    host.__threeRTRaster?.(renderer);
-    configureDisplay(renderer);
-    if(typeof __DEVELOPMENT__!=='undefined'&&__DEVELOPMENT__){
-      observeCompilation(renderer,host.__boot);
-      observeWork(renderer,host.__boot);
+    if(isPrimary){
+      host.__threeRTRaster?.(renderer);
+      configureDisplay(renderer);
+      if(typeof __DEVELOPMENT__!=='undefined'&&__DEVELOPMENT__){
+        observeCompilation(renderer,host.__boot);
+        observeWork(renderer,host.__boot);
+      }
     }
     installUniformUploads(renderer,host.__boot);
+    adaptUnfilterableFloatTextures(renderer);
     if(host.__boot)reduceDynamicMips(renderer,host.__boot);
     configured.add(renderer);
     let w=0,h=0;
@@ -65,16 +202,47 @@ export function installRenderer(post:Notify=(m)=>host.__androidPost?.(JSON.strin
       if(camera?.isCamera&&!camera.updateProjectionMatrix)camera.coordinateSystem=this.coordinateSystem;
       return updateCamera.call(this,camera,useXR);
     };
-    const render=renderer.render;
-    renderer.render=function(scene:any,camera:any){
-      const canvas=this.domElement;
-      if(w!==canvas.width||h!==canvas.height){
-        w=canvas.width; h=canvas.height;
-        post({type:'backing',width:w,height:h});
-      }
-      return render.call(this,scene,camera);
-    };
+    if(isPrimary){
+      const render=renderer.render;
+      renderer.render=function(scene:any,camera:any){
+        const canvas=this.domElement;
+        if(w!==canvas.width||h!==canvas.height){
+          w=canvas.width; h=canvas.height;
+          post({type:'backing',width:w,height:h});
+        }
+        return render.call(this,scene,camera);
+      };
+    }
     return renderer;
+  }
+
+  const pmremPatched=new WeakSet<object>();
+  function allowPreInitPmrem(proto:any){
+    if(!proto||pmremPatched.has(proto))return;
+    pmremPatched.add(proto);
+    const eq=proto.fromEquirectangular,cube=proto.fromCubemap,sc=proto.fromScene;
+    if(typeof eq==='function')proto.fromEquirectangular=function(tex:any,rt:any=null){
+      if(this._renderer?.hasInitialized?.()!==false)return eq.call(this,tex,rt);
+      this._setSize((tex?.image?.width??1024)/4);
+      const out=rt||this._allocateTarget();
+      (this._renderer.__trtPreInitPmrem??=[]).push(()=>eq.call(this,tex,out));
+      return out;
+    };
+    if(typeof cube==='function')proto.fromCubemap=function(tex:any,rt:any=null){
+      if(this._renderer?.hasInitialized?.()!==false)return cube.call(this,tex,rt);
+      const w=tex?.image?.length?(tex.image[0]?.width||tex.image[0]?.image?.width||256):256;
+      this._setSize(w);
+      const out=rt||this._allocateTarget();
+      (this._renderer.__trtPreInitPmrem??=[]).push(()=>cube.call(this,tex,out));
+      return out;
+    };
+    if(typeof sc==='function')proto.fromScene=function(scene:any,sigma=0,near=0.1,far=100,options:any={}){
+      if(this._renderer?.hasInitialized?.()!==false)return sc.call(this,scene,sigma,near,far,options);
+      this._setSize(options?.size??256);
+      const out=options?.renderTarget||this._allocateTarget();
+      (this._renderer.__trtPreInitPmrem??=[]).push(()=>sc.call(this,scene,sigma,near,far,{...options,renderTarget:out}));
+      return out;
+    };
   }
 
   // Imported r187 scenes can still be synchronous. Initialize once at construction,
@@ -82,8 +250,13 @@ export function installRenderer(post:Notify=(m)=>host.__androidPost?.(JSON.strin
   function create(options:any={}){
     const T=host.THREE;
     installTransforms(T?.Object3D?.prototype,host.__boot);
+    allowPreInitPmrem(T?.PMREMGenerator?.prototype);
     const {context,forceWebGL,getFallback,...rest}=options;
-    const r=configure(new T.WebGPURenderer({...rest,canvas:rest.canvas??document.createElement('canvas')}));
+    const isPrimary=!primaryRenderer;
+    const canvas=rest.canvas??document.createElement('canvas');
+    (canvas as any).__trtStage=isPrimary;
+    const sharedDevice=!isPrimary&&primaryRenderer?._initialized?primaryRenderer.backend?.device:undefined;
+    const r=configure(new T.WebGPURenderer({...rest,...(sharedDevice&&!rest.device?{device:sharedDevice}:{}),canvas}),isPrimary);
     prepareMaterials(r,null);
     r.readRenderTargetPixels=readTargetPixels;
     r.capabilities={
@@ -105,6 +278,13 @@ export function installRenderer(post:Notify=(m)=>host.__androidPost?.(JSON.strin
     r.init().then(()=>{
       preserveBackground(r);
       ready=true;r.render=draw;
+      const pmremJobs:Array<()=>void>|undefined=r.__trtPreInitPmrem;
+      if(pmremJobs?.length){
+        r.__trtPreInitPmrem=undefined;
+        const saved=r.getRenderTarget(),face=r.getActiveCubeFace(),level=r.getActiveMipmapLevel();
+        for(const job of pmremJobs)job();
+        r.setRenderTarget(saved,face,level);
+      }
       if(!startup.length)return;
       const saved=r.getRenderTarget(),face=r.getActiveCubeFace(),level=r.getActiveMipmapLevel();
       for(const [scene,camera,target,f,l] of startup){
@@ -114,7 +294,7 @@ export function installRenderer(post:Notify=(m)=>host.__androidPost?.(JSON.strin
       r.setRenderTarget(saved,face,level);
       startup.length=0;
     }).catch((e:any)=>{console.error(String(e),e?.stack);post({type:'error',message:String(e)});});
-    if(host.__boot?.benchmark){
+    if(isPrimary&&host.__boot?.benchmark){
       let last='';
       const timer=setInterval(()=>{
         const stat=materialStats(r);
@@ -127,7 +307,16 @@ export function installRenderer(post:Notify=(m)=>host.__androidPost?.(JSON.strin
     return r;
   }
   renderPolicy(host.__boot).initialize?.(host.__boot,post);
-  host.__threeRTShade=installLighting(host.__boot);
+  const shade=installLighting(host.__boot);
+  host.__threeRTShade=shade;
+  if(host.THREE){
+    for(const [marker,key] of [
+      ['isMeshLambertNodeMaterial','MeshLambertNodeMaterial'],
+      ['isMeshPhongNodeMaterial','MeshPhongNodeMaterial'],
+      ['isMeshStandardNodeMaterial','MeshStandardNodeMaterial'],
+      ['isMeshPhysicalNodeMaterial','MeshPhysicalNodeMaterial'],
+    ] as const)if(host.THREE[key])shade(marker,host.THREE[key]);
+  }
   host.__threeRTGraph=composition(host.__boot,post);
   if(host.__boot?.adaptive)host.__threeRTEnvironment=installEnvironment;
   host.__threeRTMesh=(Mesh:any)=>{installRaycast({Mesh},host.__boot);return Mesh;};

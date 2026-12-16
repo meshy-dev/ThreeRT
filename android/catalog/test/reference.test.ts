@@ -172,9 +172,9 @@ test("loss on the scoring frame aborts before a queued WebGL event arrives", () 
 });
 
 test("handheld games select coarse touch controls, retaining unrelated media queries", () => {
-  for (const trial of ["snowball","derby","candy"]) {
+  for (const trial of ["snowball","derby","anatomy"]) {
     const {host} = setup({game:{slug:"showcase",trial}});
-    const touch = trial !== "candy";
+    const touch = trial !== "anatomy";
     assert.equal(host.matchMedia("(hover: none) and (pointer: coarse)").matches,touch);
     assert.equal(host.matchMedia("(pointer: coarse)").matches,touch);
     assert.equal(host.matchMedia("(any-pointer: fine)").matches,!touch);

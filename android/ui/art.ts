@@ -37,32 +37,6 @@ function sparks(c: Context, color: string) {
   }
 }
 
-function candy(c: Context) {
-  wash(c, "#8d1848", "#f75162");
-  for (let x = -200; x < 540; x += 72) line(c, "#ffaab024", 30, x, 280, x + 196, -10);
-  sparks(c, "#ffd593");
-  c.translate(256, 123);
-  c.rotate(-0.26);
-  for (const sign of [-1, 1]) {
-    c.save();
-    c.scale(sign, 1);
-    c.fillStyle = "#70eac8";
-    c.fill(new Path2D("M60 0 L142 -56 L138 -34 L160 -28 L150 0 L164 19 L137 30 L146 58 Z"));
-    c.fillStyle = "#05877f";
-    c.fill(new Path2D("M60 0 L144 -14 L128 3 L145 21 Z"));
-    c.restore();
-  }
-  disk(c, 0, 10, 97, "#8e143e");
-  disk(c, 0, 0, 97, white);
-  for (let i = 0; i < 9; ++i) {
-    c.rotate(tau / 9);
-    c.fillStyle = "#f22d52";
-    c.fill(new Path2D("M0 0 Q0 -64 65 -61 Q75 -50 82 -34 Q22 -51 0 0"));
-  }
-  line(c, "#ffffffc0", 7, -70, -22, -64, -36, -49, -55);
-  disk(c, -33, -64, 4, white);
-}
-
 function racing(c: Context) {
   wash(c, "#e94b13", "#ffbc31");
   for (let i = 0; i < 13; ++i) {
@@ -239,8 +213,7 @@ function orbit(c: Context) {
 }
 
 function paint(c: Context, slug: string) {
-  if (slug.startsWith("christmas-crunchy-candy")) candy(c);
-  else if (slug.startsWith("demolition-derby")) racing(c);
+  if (slug.startsWith("demolition-derby")) racing(c);
   else if (slug.startsWith("neon-coast-")) coast(c);
   else if (slug.startsWith("snowball-showdown")) snow(c);
   else if (slug.startsWith("ent-neck")) anatomy(c);

@@ -4,9 +4,11 @@ import { seedRandom } from "../bench/seed.ts";
 import './platform.ts';
 import { installCompanion } from './companion.ts';
 import { installConvolverFallback } from './audio.ts';
+import { installProfileBridge } from './profile.ts';
 installConvolverFallback();
 const g=globalThis as any;
 const post=(msg:unknown)=>g.__androidPost(JSON.stringify(msg));
+const profileBridge=installProfileBridge(g,post);
 const net=g.__native.net;
 if(net){
   net.fetch=(id:number,method:string,url:string)=>post({type:'fetch',id,method,url});
@@ -19,9 +21,12 @@ g.__androidEvent=(event:any,data:ArrayBuffer|null)=>{
     const b=g.__boot;
     const h=event.height;
     if(b.adaptive&&Number.isInteger(h)&&h>=(b.targetFps===30?288:270)&&h<=b.resolution){
-      b.initialHeight=h;
-      for(const resize of b.viewportUpdates??[])resize(h);
+      if(b.initialHeight!==h){
+        b.initialHeight=h;
+        for(const resize of b.viewportUpdates??[])resize(h);
+      }
     }
+    profileBridge.onBudgetEvent(event);
     return;
   }
   if(event.type==='net') {

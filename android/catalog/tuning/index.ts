@@ -2,14 +2,13 @@
 // separate extension matching the selected entry, or no extension at all.
 import {activate, type Factory} from './bind.ts';
 import {entryProfile, type Adapter} from './profiles.ts';
-import candy from './candy.ts';
 import derby from './derby.ts';
 import snowball from './snowball.ts';
 import arena from './arena.ts';
 import anatomy from './anatomy.ts';
 import coast from './coast.ts';
 
-const adapters:Record<Adapter,Factory> = {candy, derby, snowball, arena, anatomy, coast};
+const adapters:Record<Adapter,Factory> = {derby, snowball, arena, anatomy, coast};
 
 export function bindTuning(boot:any) {
   const p = entryProfile(boot?.game);
