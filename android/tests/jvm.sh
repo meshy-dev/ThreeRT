@@ -16,3 +16,5 @@ trap 'rm -rf "$classes"' EXIT
 "$java_home/bin/java" -ea -cp "$classes" dev.threert.play.DeviceTierTest
 "$java_home/bin/javac" -d "$classes" ../app/src/dev/threert/play/Bundled.java BundledTest.java
 "$java_home/bin/java" -ea -cp "$classes" dev.threert.play.BundledTest
+"$java_home/bin/javac" -d "$classes" ../app/src/dev/threert/play/HappyHttps.java HappyHttpsTest.java
+"$java_home/bin/java" -ea -cp "$classes" dev.threert.play.HappyHttpsTest

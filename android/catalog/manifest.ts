@@ -86,6 +86,7 @@ export interface GeometryLodSpec {
 export interface GpuQualityStep {
   label?: string;
   post?: "full" | "inline-tonemap";
+  exposure?: number;
   shadows?: "full" | "stable" | "off";
   rasterQuality?: "standard" | "performance";
   localLights?: number;
@@ -447,6 +448,9 @@ export function validateManifestSchema(raw: unknown, opts: { requireBuild?: bool
             }
             if (step.post !== undefined && step.post !== "full" && step.post !== "inline-tonemap") {
               problems.push(`quality.gpu[${idx}].post must be "full" or "inline-tonemap"`);
+            }
+            if (step.exposure !== undefined && (typeof step.exposure !== "number" || !Number.isFinite(step.exposure) || step.exposure < 0.1 || step.exposure > 8)) {
+              problems.push(`quality.gpu[${idx}].exposure must be a finite number between 0.1 and 8`);
             }
             if (step.shadows !== undefined && !["full", "stable", "off"].includes(step.shadows as string)) {
               problems.push(`quality.gpu[${idx}].shadows must be "full", "stable" or "off"`);

@@ -32,8 +32,11 @@ export interface RenderPolicy {
   raycast?: (native:any,original:Function,onHits:(count:number)=>void) => RaycastExtension | undefined;
   material?: (local:any,object:any) => boolean;
   directColor?: boolean;
+  exposure?: number;
   glossy?: boolean;
   shaderFastMath?: boolean;
+  staticBatching?: boolean;
+  shadowsOff?: boolean;
   compactChoices?: (material:any,fragment:string) => boolean;
   stableShadows?: boolean;
   discardSamples?: boolean;

@@ -47,6 +47,7 @@ export class OverlayChanges {
   private previous=new WeakMap<Element,Map<string,string|null>>();
   private labels=new WeakMap<Element,Label>();
   private badges=new WeakMap<Element,Element>();
+  private addedSinceFlush=new WeakSet<Node>();
   private styles=new Map<Element,{attr:Attr,value:string}>();
   private full=true;
   private body:Element;
@@ -89,8 +90,12 @@ export class OverlayChanges {
     fields.add(field);
   }
   private child(node:Node){
+    const ephemeral=!node.isConnected&&this.addedSinceFlush.has(node);
     if(node.nodeType!==3){
       const span=node as Element,parent=span.parentElement,old=this.badges.get(span);
+      // Ephemeral layout-measurement nodes inserted after the last snapshot/flush
+      // and already detached leave the live DOM identical to before.
+      if(ephemeral&&!old&&!parent&&!this.ids.has(span))return;
       if(span.localName!=='span'||(!old&&this.ids.has(span))||
          (parent&&(!this.labels.has(parent)||(old&&old!==parent)))||(!old&&!parent)){
         this.full=true;return;
@@ -103,6 +108,7 @@ export class OverlayChanges {
     // detached nodes have no parent. Remember the previous owner of each
     // visible text node. Intermediate values in the same turn can disappear.
     const old=this.owners.get(node),current=node.parentElement;
+    if(ephemeral&&!old&&!current)return;
     if(old&&old!==current)this.note(old,'');
     if(current){
       this.owners.set(node,current);
@@ -111,6 +117,11 @@ export class OverlayChanges {
   }
   private collect(items:MutationRecord[]){
     if(items.length)this.generation++;
+    for(const change of items){
+      if(change.type==='childList'){
+        for(const node of change.addedNodes)this.addedSinceFlush.add(node);
+      }
+    }
     for(const change of items){
       if(this.full)return;
       if(change.type==='attributes'){
@@ -144,6 +155,7 @@ export class OverlayChanges {
       this.previous=new WeakMap();
       this.badges=new WeakMap();
       this.labels=new WeakMap();
+      this.addedSinceFlush=new WeakSet();
       this.styles.clear();
       this.trackStyle(this.root);this.trackStyle(this.body);
       let n=0;
@@ -201,6 +213,7 @@ export class OverlayChanges {
         patches.push(patch);
     }
     this.changes.clear();
+    this.addedSinceFlush=new WeakSet();
     return patches;
   }
 }

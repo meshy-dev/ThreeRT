@@ -50,7 +50,7 @@ function sync(parent:Node,fragment:Node){
   while(child){const next=child.nextSibling;parent.removeChild(child);child=next;}
 }
 const nodes=new Map<number,Element>();
-let head='',last='',layout=false;
+let head='',last='',layout=false,lastPatchMeasure=-1e3;
 let styles:Node[]=[];
 // Chromium before 128 reports boxes inside a CSS `zoom` in unzoomed pixels, and
 // pages zoom a dialog to fit (Snowball's home card). Boxes must say where the
@@ -71,6 +71,7 @@ function zoomsBoxes(){
   return !unzoomed;
 }
 if(typeof getComputedStyle==='function')zoomsBoxes();
+let trailingMeasure:ReturnType<typeof setTimeout>|null=null;
 function measure(){
   if(layout)return;
   layout=true;
@@ -128,13 +129,18 @@ function measure(){
   sync(document.body,inert(msg.body));
   nodes.clear();
   for(const el of document.body.querySelectorAll('['+patchKey+']'))nodes.set(Number(el.getAttribute(patchKey)),el);
+  if(trailingMeasure!==null&&typeof clearTimeout==='function'){clearTimeout(trailingMeasure);trailingMeasure=null;}
+  lastPatchMeasure=Date.now();
   measure();
   }
+  let needMeasure=false,urgentMeasure=false;
   for(const patch of msg.patches??[]){
     const el=nodes.get(patch.id);
     if(!el)continue;
-    if(typeof patch.text==='string'&&el.childElementCount===0&&el.textContent!==patch.text)
+    if(typeof patch.text==='string'&&el.childElementCount===0&&el.textContent!==patch.text){
       el.textContent=patch.text;
+      if(el.hasAttribute('data-trt-range'))needMeasure=true;
+    }
     // Keep the same focus policy as a full sync. Never replace the slider,
     // send synthetic form events or move focus while it is being dragged.
     if(rangeValue(patch.range)&&el instanceof HTMLInputElement&&el.type==='range'){
@@ -159,6 +165,7 @@ function measure(){
         if(first.nodeValue!==prefix)first.nodeValue=prefix;
         if(span.getAttribute('class')!==cls){
           if(cls===null)span.removeAttribute('class');else span.setAttribute('class',cls);
+          needMeasure=true;
         }
         if(span.textContent!==text)span.textContent=text;
       }
@@ -167,14 +174,35 @@ function measure(){
       if(!allowedAttribute(name)||el.getAttribute(name)===value)continue;
       if(value===null)el.removeAttribute(name);
       else el.setAttribute(name,value);
+      if(name==='class'||name==='hidden'||name==='aria-hidden'){needMeasure=true;urgentMeasure=true;}
+      else if(name==='style'||name==='transform')needMeasure=true;
     }
   }
-  if(msg.patches?.length)measure();
+  if(needMeasure){
+    const now=Date.now();
+    const elapsed=now-lastPatchMeasure;
+    if(urgentMeasure||elapsed>=220||typeof setTimeout!=='function'){
+      if(trailingMeasure!==null&&typeof clearTimeout==='function'){clearTimeout(trailingMeasure);trailingMeasure=null;}
+      lastPatchMeasure=now;
+      measure();
+    }else if(trailingMeasure===null){
+      trailingMeasure=setTimeout(()=>{
+        trailingMeasure=null;
+        lastPatchMeasure=Date.now();
+        measure();
+      },Math.max(16,220-elapsed));
+      (trailingMeasure as any)?.unref?.();
+    }
+  }
   for(const [id,src] of msg.images??[]){
     const canvas=document.querySelector<HTMLCanvasElement>('canvas[data-trt-id="'+Number(id)+'"]');
     if(!canvas||!src.startsWith('data:image/'))continue;
     const img=new Image();
     img.onload=()=>{
+      if(img.naturalWidth>0&&img.naturalHeight>0&&(canvas.width!==img.naturalWidth||canvas.height!==img.naturalHeight)){
+        canvas.width=img.naturalWidth;
+        canvas.height=img.naturalHeight;
+      }
       const ctx=canvas.getContext('2d');
       ctx?.clearRect(0,0,canvas.width,canvas.height);
       ctx?.drawImage(img,0,0,canvas.width,canvas.height);

@@ -1,4 +1,4 @@
-use super::{Guest, Viewport, advance, call, dispatch, take_messages};
+use super::{Guest, Viewport, advance, call, dispatch, drain_completions, take_messages};
 use crate::cache::DriverCache;
 use crate::surface::VulkanWindow;
 use crate::trace;
@@ -45,7 +45,7 @@ impl log::Log for AndroidLog {
     fn flush(&self) {}
 }
 
-fn init() {
+fn init(env: &Env, class: &JClass) {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         if log::set_logger(&AndroidLog).is_ok() {
@@ -54,6 +54,33 @@ fn init() {
         log::info!("JSC locked group teardown enabled, worker interrupts enabled");
         std::panic::set_hook(Box::new(|panic| log::error!("native panic: {panic}")));
         webgpu::gpu::set_error_log(|kind, message| log::error!("WebGPU {kind:?}: {message}"));
+        if let (Ok(vm), Ok(host_class)) = (env.get_java_vm(), env.new_global_ref(class)) {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+            if std::thread::Builder::new()
+                .name("ThreeRT-waker".into())
+                .spawn(move || {
+                    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+                        while rx.recv().is_ok() {
+                            let _ = env.call_static_method(
+                                &host_class,
+                                jni_str!("wake"),
+                                jni_sig!("()V"),
+                                &[],
+                            );
+                            if env.exception_check() {
+                                env.exception_clear();
+                            }
+                        }
+                        Ok(())
+                    });
+                })
+                .is_ok()
+            {
+                rt::set_waker(move || {
+                    let _ = tx.try_send(());
+                });
+            }
+        }
     });
 }
 
@@ -409,11 +436,11 @@ fn operate(f: impl FnOnce(&mut Page) -> Result<(), String>) -> Result<(), String
 fn invoke<'j>(
     mut entry: EnvUnowned<'j>,
     class: JClass<'j>,
-    f: impl FnOnce(&mut Env<'j>) -> Result<(), String>,
+    f: impl FnOnce(&mut Env<'j>, &JClass<'j>) -> Result<(), String>,
 ) -> JString<'j> {
     entry
         .with_env(|env| -> jni::errors::Result<_> {
-            let result = f(env);
+            let result = f(env, &class);
             trace::stage("JNI callbacks");
             let messages = take_messages();
             if let Err(reason) = result {
@@ -450,8 +477,8 @@ pub extern "system" fn Java_dev_threert_play_NativeHost_start<'j>(
     pak: JByteArray<'j>,
     game: JByteArray<'j>,
 ) -> JString<'j> {
-    invoke(env, class, |env| {
-        init();
+    invoke(env, class, |env, class| {
+        init(env, class);
         drop(PAGE.take());
         take_messages();
         let page = Page::open(
@@ -477,7 +504,7 @@ pub extern "system" fn Java_dev_threert_play_NativeHost_attach<'j>(
     h: i32,
     scale: f32,
 ) -> JString<'j> {
-    invoke(env, class, |env| {
+    invoke(env, class, |env, _| {
         operate(|page| page.attach(window(env, &surface)?, Viewport::new(w, h, scale)?))
     })
 }
@@ -491,7 +518,7 @@ pub extern "system" fn Java_dev_threert_play_NativeHost_resize<'j>(
     h: i32,
     scale: f32,
 ) -> JString<'j> {
-    invoke(env, class, |env| {
+    invoke(env, class, |env, _| {
         operate(|page| page.resize(window(env, &surface)?, Viewport::new(w, h, scale)?))
     })
 }
@@ -503,7 +530,7 @@ pub extern "system" fn Java_dev_threert_play_NativeHost_event<'j>(
     json: JString<'j>,
     data: JByteArray<'j>,
 ) -> JString<'j> {
-    invoke(env, class, |env| {
+    invoke(env, class, |env, _| {
         operate(|page| {
             trace::stage("event");
             let payload = if data.is_null() {
@@ -515,7 +542,9 @@ pub extern "system" fn Java_dev_threert_play_NativeHost_event<'j>(
                 page.guest.ctx()?,
                 &json.try_to_string(env).map_err(|e| e.to_string())?,
                 payload,
-            )
+            )?;
+            let _ = drain_completions(page.guest.ctx()?)?;
+            Ok(())
         })
     })
 }
@@ -527,7 +556,7 @@ pub extern "system" fn Java_dev_threert_play_NativeHost_eval<'j>(
     code: JByteArray<'j>,
     url: JString<'j>,
 ) -> JString<'j> {
-    invoke(env, class, |env| {
+    invoke(env, class, |env, _| {
         operate(|page| {
             trace::stage("eval");
             page.guest.eval(
@@ -547,7 +576,7 @@ pub extern "system" fn Java_dev_threert_play_NativeHost_frame<'j>(
     desired_ns: i64,
     stats: JLongArray<'j>,
 ) -> JString<'j> {
-    invoke(env, class, |env| {
+    invoke(env, class, |env, _| {
         operate(|page| {
             let values = page.frame(vsync, desired_ns)?;
             if !stats.is_null() {
@@ -571,6 +600,41 @@ pub extern "system" fn Java_dev_threert_play_NativeHost_detach(mut env: EnvUnown
             }
         });
         Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_threert_play_NativeHost_drain<'j>(
+    env: EnvUnowned<'j>,
+    class: JClass<'j>,
+) -> JString<'j> {
+    invoke(env, class, |_, _| {
+        operate(|page| {
+            let _ = drain_completions(page.guest.ctx()?)?;
+            Ok(())
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_threert_play_NativeHost_brotli<'j>(
+    mut env: EnvUnowned<'j>,
+    _: JClass<'j>,
+    input: JByteArray<'j>,
+    max_bytes: i32,
+) -> JByteArray<'j> {
+    env.with_env(|env| -> jni::errors::Result<_> {
+        if input.is_null() || max_bytes <= 0 {
+            return Ok(JByteArray::default());
+        }
+        let Ok(compressed) = env.convert_byte_array(&input) else {
+            return Ok(JByteArray::default());
+        };
+        match net::brotli_decompress(&compressed, max_bytes as usize) {
+            Ok(decoded) => env.byte_array_from_slice(&decoded),
+            Err(_) => Ok(JByteArray::default()),
+        }
     })
     .resolve::<ThrowRuntimeExAndDefault>()
 }

@@ -68,8 +68,8 @@
     "gpu": [
       { "label": "ultra", "post": "full", "shadows": "full", "localLights": 6, "detailPixels": 4, "instancePixels": 6 },
       { "label": "high", "post": "full", "shadows": "stable", "localLights": 3, "detailPixels": 6, "instancePixels": 10 },
-      { "label": "medium", "post": "full", "shadows": "stable", "localLights": 1, "detailPixels": 10, "instancePixels": 14,
-        "geometryLod": { "ratio": 0.45, "tolerance": 0.006, "preserveAttributes": ["dmg"] } },
+      { "label": "medium", "post": "inline-tonemap", "shadows": "stable", "rasterQuality": "performance", "localLights": 1, "detailPixels": 10, "instancePixels": 14,
+        "geometryLod": { "ratio": 0.45, "tolerance": 0.006, "preserveAttributes": ["dmg"] }, "shaderFastMath": true },
       { "label": "low", "post": "inline-tonemap", "shadows": "off", "rasterQuality": "performance", "localLights": 1, "detailPixels": 14, "instancePixels": 18,
         "geometryLod": { "ratio": 0.25, "tolerance": 0.009, "preserveAttributes": ["dmg"] }, "shaderFastMath": true }
     ]

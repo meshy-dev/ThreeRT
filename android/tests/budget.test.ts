@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {composition} from '../runtime/composition.ts';
-import {defaults,installEnvironment,reducedLighting,singleView,workload} from '../runtime/budget.ts';
+import {defaults,extractPassExposure,installEnvironment,reducedLighting,singleView,workload} from '../runtime/budget.ts';
 import {scenePressure,highPressure} from '../runtime/pressure.ts';
 import {limitSampling} from '../runtime/draw-budget.ts';
 import {installProfileBridge} from '../runtime/profile.ts';
@@ -267,4 +267,45 @@ test('highPressure promotes under sustained 60Hz headroom and tightens auxiliary
   assert.equal(auto.limits.reflectionHz,20);
   step(qual,120,55);
   assert.equal(qual.limits.shadowMaxSize,3072);
+});
+
+test('extractPassExposure recovers live pre-tonemap exposure uniforms for inline-tonemap bypass',async()=>{
+  const {pass,renderer}=mock();
+  const colorTex={isTextureNode:true,passNode:pass};
+  pass._textureNodes={output:colorTex};
+  let passCompiled=0;
+  pass.compileAsync=async()=>{passCompiled++;};
+  const expUniform={isNode:true,type:'UniformNode',value:0.371};
+  const aoNode={isNode:true,type:'MathNode',getChildren:()=>[]};
+  const rgbSplit={isNode:true,type:'SplitNode',components:'rgb',node:colorTex,getChildren:()=>[colorTex]};
+  const alphaSplit={isNode:true,type:'SplitNode',components:'a',node:colorTex,getChildren:()=>[colorTex]};
+  const mulExp={isNode:true,type:'OperatorNode',op:'*',aNode:rgbSplit,bNode:expUniform,getChildren:()=>[rgbSplit,expUniform]};
+  const mulAo={isNode:true,type:'OperatorNode',op:'*',aNode:mulExp,bNode:aoNode,getChildren:()=>[mulExp,aoNode]};
+  const joined={isNode:true,type:'JoinNode',nodes:[mulAo,alphaSplit],getChildren:()=>[mulAo,alphaSplit]};
+  const bloomBranch={isNode:true,type:'BloomNode',getChildren:()=>[joined]};
+  const plusBloom={isNode:true,type:'OperatorNode',op:'+',aNode:joined,bNode:bloomBranch,getChildren:()=>[joined,bloomBranch]};
+  const traaNode={isNode:true,isTRAANode:true,type:'TRAANode',beautyNode:plusBloom,getChildren:()=>[plusBloom]};
+  const renderOut={isNode:true,isRenderOutputNode:true,colorNode:traaNode,getToneMapping:()=>4,getChildren:()=>[traaNode]};
+  const postGrade={isNode:true,type:'OperatorNode',op:'*',aNode:renderOut,bNode:{isNode:true,type:'ConstNode',value:0.85},getChildren:()=>[renderOut]};
+
+  assert.deepEqual(extractPassExposure(postGrade,pass),{scale:0.371,toneMapping:4});
+  expUniform.value=2.17;
+  assert.deepEqual(extractPassExposure(postGrade,pass),{scale:2.17,toneMapping:4});
+
+  let seenExposure=0,seenTone=0;
+  renderer.toneMapping=0;
+  renderer.toneMappingExposure=1;
+  renderer.render=()=>{seenExposure=renderer.toneMappingExposure;seenTone=renderer.toneMapping;};
+  const directBoot={adaptive:true,preset:'rapid',tune:'handheld',renderPolicy:{directColor:true}};
+  const graph=composition(directBoot,()=>{});
+  const pipeline:any={renderer,isRenderPipeline:true,outputColorTransform:false,outputNode:postGrade,render(){}};
+  graph(pass);
+  graph(pipeline);
+  await pass.compileAsync();
+  assert.equal(passCompiled,0);
+  pipeline.render();
+  assert.ok(Math.abs(seenExposure-2.17)<1e-6);
+  assert.equal(seenTone,4);
+  assert.equal(renderer.toneMappingExposure,1);
+  assert.equal(renderer.toneMapping,0);
 });

@@ -18,11 +18,27 @@ pub fn decode(bytes: &[u8], rate: f64) -> Result<BufData, String> {
     finish(src_rate, channels, rate)
 }
 
+#[cfg(target_os = "android")]
+fn prefers_mediacodec(b: &[u8]) -> bool {
+    (b.len() >= 36 && &b[0..4] == b"OggS" && b[24..b.len().min(64)].windows(8).any(|w| w == b"OpusHead"))
+        || (b.len() >= 4 && &b[0..4] == b"\x1a\x45\xdf\xa3") // WebM / Matroska
+        || (b.len() >= 8 && &b[4..8] == b"ftyp") // MP4 / M4A AAC
+}
+
 // The JS bridge already snapshotted the ArrayBuffer. Transfer ownership
 // directly into Symphonia so large tracks are not copied a second time.
 #[cfg(target_os = "android")]
 pub fn decode_owned(bytes: Vec<u8>, rate: f64) -> Result<BufData, String> {
-    let (src_rate, channels) = wav(&bytes).unwrap_or_else(|| compressed(bytes))?;
+    let (src_rate, channels) = if let Some(res) = wav(&bytes) {
+        res?
+    } else if prefers_mediacodec(&bytes) {
+        mediacodec::decode(&bytes)?
+    } else {
+        match compressed(bytes.clone()) {
+            Ok(ok) => ok,
+            Err(first) => mediacodec::decode(&bytes).map_err(|_| first)?,
+        }
+    };
     finish(src_rate, channels, rate)
 }
 
@@ -59,7 +75,11 @@ pub fn decode_native_rate(bytes: &[u8]) -> Result<(f64, Vec<Vec<f32>>), String> 
     }
     #[cfg(target_os = "android")]
     {
-        compressed(bytes.to_vec())
+        if prefers_mediacodec(bytes) {
+            mediacodec::decode(bytes)
+        } else {
+            compressed(bytes.to_vec()).or_else(|first| mediacodec::decode(bytes).map_err(|_| first))
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "android")))]
     {
@@ -415,6 +435,292 @@ pub fn encode_wav(rate: u32, channels: &[Vec<f32>], float: bool) -> Vec<u8> {
         }
     }
     w
+}
+
+#[cfg(target_os = "android")]
+mod mediacodec {
+    use super::MAX_CHANNELS;
+    use std::ffi::{CStr, c_char, c_void};
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::ptr;
+
+    type AMediaExtractor = c_void;
+    type AMediaFormat = c_void;
+    type AMediaCodec = c_void;
+
+    #[repr(C)]
+    struct AMediaCodecBufferInfo {
+        offset: i32,
+        size: i32,
+        presentation_time_us: i64,
+        flags: u32,
+    }
+
+    const BUFFER_FLAG_EOS: u32 = 4;
+    const INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
+
+    #[link(name = "mediandk")]
+    unsafe extern "C" {
+        fn AMediaExtractor_new() -> *mut AMediaExtractor;
+        fn AMediaExtractor_delete(ex: *mut AMediaExtractor) -> i32;
+        fn AMediaExtractor_setDataSourceFd(ex: *mut AMediaExtractor, fd: i32, offset: i64, length: i64) -> i32;
+        fn AMediaExtractor_getTrackCount(ex: *mut AMediaExtractor) -> usize;
+        fn AMediaExtractor_getTrackFormat(ex: *mut AMediaExtractor, idx: usize) -> *mut AMediaFormat;
+        fn AMediaExtractor_selectTrack(ex: *mut AMediaExtractor, idx: usize) -> i32;
+        fn AMediaExtractor_readSampleData(ex: *mut AMediaExtractor, buf: *mut u8, capacity: usize) -> isize;
+        fn AMediaExtractor_getSampleTime(ex: *mut AMediaExtractor) -> i64;
+        fn AMediaExtractor_advance(ex: *mut AMediaExtractor) -> bool;
+
+        fn AMediaFormat_delete(fmt: *mut AMediaFormat) -> i32;
+        fn AMediaFormat_getInt32(fmt: *mut AMediaFormat, name: *const c_char, out: *mut i32) -> bool;
+        fn AMediaFormat_getString(fmt: *mut AMediaFormat, name: *const c_char, out: *mut *const c_char) -> bool;
+
+        fn AMediaCodec_createDecoderByType(mime_type: *const c_char) -> *mut AMediaCodec;
+        fn AMediaCodec_delete(codec: *mut AMediaCodec) -> i32;
+        fn AMediaCodec_configure(
+            codec: *mut AMediaCodec,
+            format: *const AMediaFormat,
+            surface: *mut c_void,
+            crypto: *mut c_void,
+            flags: u32,
+        ) -> i32;
+        fn AMediaCodec_start(codec: *mut AMediaCodec) -> i32;
+        fn AMediaCodec_stop(codec: *mut AMediaCodec) -> i32;
+        fn AMediaCodec_dequeueInputBuffer(codec: *mut AMediaCodec, timeout_us: i64) -> isize;
+        fn AMediaCodec_getInputBuffer(codec: *mut AMediaCodec, idx: usize, out_size: *mut usize) -> *mut u8;
+        fn AMediaCodec_queueInputBuffer(
+            codec: *mut AMediaCodec,
+            idx: usize,
+            offset: i32,
+            size: usize,
+            time: u64,
+            flags: u32,
+        ) -> i32;
+        fn AMediaCodec_dequeueOutputBuffer(
+            codec: *mut AMediaCodec,
+            info: *mut AMediaCodecBufferInfo,
+            timeout_us: i64,
+        ) -> isize;
+        fn AMediaCodec_getOutputBuffer(codec: *mut AMediaCodec, idx: usize, out_size: *mut usize) -> *mut u8;
+        fn AMediaCodec_getOutputFormat(codec: *mut AMediaCodec) -> *mut AMediaFormat;
+        fn AMediaCodec_releaseOutputBuffer(codec: *mut AMediaCodec, idx: usize, render: bool) -> i32;
+    }
+
+    struct Extractor(*mut AMediaExtractor);
+    impl Drop for Extractor {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { AMediaExtractor_delete(self.0); }
+            }
+        }
+    }
+
+    struct Format(*mut AMediaFormat);
+    impl Drop for Format {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { AMediaFormat_delete(self.0); }
+            }
+        }
+    }
+
+    struct Codec {
+        ptr: *mut AMediaCodec,
+        started: bool,
+    }
+    impl Drop for Codec {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe {
+                    if self.started {
+                        AMediaCodec_stop(self.ptr);
+                    }
+                    AMediaCodec_delete(self.ptr);
+                }
+            }
+        }
+    }
+
+    fn memfd(bytes: &[u8]) -> Result<std::fs::File, String> {
+        let raw = unsafe { libc::syscall(libc::SYS_memfd_create, c"trt_audio".as_ptr(), libc::MFD_CLOEXEC) as i32 };
+        if raw < 0 {
+            return Err("memfd_create unavailable".into());
+        }
+        let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+        file.write_all(bytes).map_err(|e| e.to_string())?;
+        Ok(file)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<(f64, Vec<Vec<f32>>), String> {
+        if bytes.is_empty() || bytes.len() > 64 * 1024 * 1024 {
+            return Err("invalid audio size".into());
+        }
+        let file = memfd(bytes)?;
+        let ex = Extractor(unsafe { AMediaExtractor_new() });
+        if ex.0.is_null() {
+            return Err("AMediaExtractor unavailable".into());
+        }
+        if unsafe { AMediaExtractor_setDataSourceFd(ex.0, file.as_raw_fd(), 0, bytes.len() as i64) } != 0 {
+            return Err("unsupported audio container".into());
+        }
+        let track_count = unsafe { AMediaExtractor_getTrackCount(ex.0) };
+        let mut selected: Option<(Format, *const c_char)> = None;
+        for i in 0..track_count {
+            let fmt = Format(unsafe { AMediaExtractor_getTrackFormat(ex.0, i) });
+            if fmt.0.is_null() {
+                continue;
+            }
+            let mut mime_ptr: *const c_char = ptr::null();
+            if unsafe { AMediaFormat_getString(fmt.0, c"mime".as_ptr(), &mut mime_ptr) } && !mime_ptr.is_null() {
+                let mime = unsafe { CStr::from_ptr(mime_ptr) }.to_bytes();
+                if mime.starts_with(b"audio/") {
+                    if unsafe { AMediaExtractor_selectTrack(ex.0, i) } != 0 {
+                        return Err("could not select audio track".into());
+                    }
+                    selected = Some((fmt, mime_ptr));
+                    break;
+                }
+            }
+        }
+        let Some((track_fmt, mime_ptr)) = selected else {
+            return Err("no audio track".into());
+        };
+        let mut rate = 48_000i32;
+        let mut channels = 0i32;
+        let mut pcm_encoding = 2i32; // AudioFormat.ENCODING_PCM_16BIT
+        unsafe {
+            let _ = AMediaFormat_getInt32(track_fmt.0, c"sample-rate".as_ptr(), &mut rate);
+            let _ = AMediaFormat_getInt32(track_fmt.0, c"channel-count".as_ptr(), &mut channels);
+        }
+        let mut codec = Codec {
+            ptr: unsafe { AMediaCodec_createDecoderByType(mime_ptr) },
+            started: false,
+        };
+        if codec.ptr.is_null() {
+            return Err("unsupported audio codec".into());
+        }
+        if unsafe { AMediaCodec_configure(codec.ptr, track_fmt.0, ptr::null_mut(), ptr::null_mut(), 0) } != 0 {
+            return Err("AMediaCodec configure failed".into());
+        }
+        if unsafe { AMediaCodec_start(codec.ptr) } != 0 {
+            return Err("AMediaCodec start failed".into());
+        }
+        codec.started = true;
+
+        let mut planes: Vec<Vec<f32>> = Vec::new();
+        let mut input_eos = false;
+        let mut output_eos = false;
+        let mut idle_spins = 0u32;
+
+        while !output_eos {
+            let mut made_progress = false;
+            if !input_eos {
+                let in_idx = unsafe { AMediaCodec_dequeueInputBuffer(codec.ptr, 4_000) };
+                if in_idx >= 0 {
+                    made_progress = true;
+                    let mut cap = 0usize;
+                    let dst = unsafe { AMediaCodec_getInputBuffer(codec.ptr, in_idx as usize, &mut cap) };
+                    if dst.is_null() || cap == 0 {
+                        return Err("AMediaCodec null input buffer".into());
+                    }
+                    let n = unsafe { AMediaExtractor_readSampleData(ex.0, dst, cap) };
+                    if n < 0 {
+                        let _ = unsafe { AMediaCodec_queueInputBuffer(codec.ptr, in_idx as usize, 0, 0, 0, BUFFER_FLAG_EOS) };
+                        input_eos = true;
+                    } else {
+                        let pts = unsafe { AMediaExtractor_getSampleTime(ex.0) }.max(0) as u64;
+                        if unsafe { AMediaCodec_queueInputBuffer(codec.ptr, in_idx as usize, 0, n as usize, pts, 0) } != 0 {
+                            return Err("AMediaCodec queueInputBuffer failed".into());
+                        }
+                        unsafe { AMediaExtractor_advance(ex.0); }
+                    }
+                }
+            }
+
+            let mut info = AMediaCodecBufferInfo { offset: 0, size: 0, presentation_time_us: 0, flags: 0 };
+            let out_idx = unsafe { AMediaCodec_dequeueOutputBuffer(codec.ptr, &mut info, 4_000) };
+            if out_idx == INFO_OUTPUT_FORMAT_CHANGED {
+                made_progress = true;
+                let out_fmt = Format(unsafe { AMediaCodec_getOutputFormat(codec.ptr) });
+                if !out_fmt.0.is_null() {
+                    unsafe {
+                        let _ = AMediaFormat_getInt32(out_fmt.0, c"sample-rate".as_ptr(), &mut rate);
+                        let _ = AMediaFormat_getInt32(out_fmt.0, c"channel-count".as_ptr(), &mut channels);
+                        let _ = AMediaFormat_getInt32(out_fmt.0, c"pcm-encoding".as_ptr(), &mut pcm_encoding);
+                    }
+                }
+            } else if out_idx >= 0 {
+                made_progress = true;
+                let nch = channels as usize;
+                if !(1..=MAX_CHANNELS).contains(&nch) || !(8_000..=384_000).contains(&rate) {
+                    unsafe { AMediaCodec_releaseOutputBuffer(codec.ptr, out_idx as usize, false); }
+                    return Err("unsupported decoded audio format".into());
+                }
+                if planes.is_empty() {
+                    planes.resize_with(nch, Vec::new);
+                } else if planes.len() != nch {
+                    unsafe { AMediaCodec_releaseOutputBuffer(codec.ptr, out_idx as usize, false); }
+                    return Err("channel count changed midstream".into());
+                }
+                if info.size > 0 && info.offset >= 0 {
+                    let mut out_cap = 0usize;
+                    let src_ptr = unsafe { AMediaCodec_getOutputBuffer(codec.ptr, out_idx as usize, &mut out_cap) };
+                    let start = info.offset as usize;
+                    let end = start.saturating_add(info.size as usize);
+                    if !src_ptr.is_null() && end <= out_cap {
+                        let raw = unsafe { std::slice::from_raw_parts(src_ptr.add(start), end - start) };
+                        if pcm_encoding == 4 {
+                            let frames = raw.len() / (4 * nch);
+                            if (planes[0].len() + frames) * nch > 64 * 1024 * 1024 {
+                                unsafe { AMediaCodec_releaseOutputBuffer(codec.ptr, out_idx as usize, false); }
+                                return Err("decoded audio exceeds 256 MiB".into());
+                            }
+                            for f in 0..frames {
+                                let base = f * nch * 4;
+                                for ch in 0..nch {
+                                    let o = base + ch * 4;
+                                    planes[ch].push(f32::from_ne_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]));
+                                }
+                            }
+                        } else {
+                            let frames = raw.len() / (2 * nch);
+                            if (planes[0].len() + frames) * nch > 64 * 1024 * 1024 {
+                                unsafe { AMediaCodec_releaseOutputBuffer(codec.ptr, out_idx as usize, false); }
+                                return Err("decoded audio exceeds 256 MiB".into());
+                            }
+                            for f in 0..frames {
+                                let base = f * nch * 2;
+                                for ch in 0..nch {
+                                    let o = base + ch * 2;
+                                    let s = i16::from_ne_bytes([raw[o], raw[o + 1]]) as f32 * (1.0 / 32768.0);
+                                    planes[ch].push(s);
+                                }
+                            }
+                        }
+                    }
+                }
+                unsafe { AMediaCodec_releaseOutputBuffer(codec.ptr, out_idx as usize, false); }
+                if (info.flags & BUFFER_FLAG_EOS) != 0 {
+                    output_eos = true;
+                }
+            }
+
+            if made_progress {
+                idle_spins = 0;
+            } else {
+                idle_spins += 1;
+                if idle_spins > 750 {
+                    return Err("AMediaCodec timed out".into());
+                }
+            }
+        }
+
+        if planes.is_empty() || planes[0].is_empty() {
+            return Err("no audio frames".into());
+        }
+        Ok((rate as f64, planes))
+    }
 }
 
 #[cfg(test)]

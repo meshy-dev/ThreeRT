@@ -84,6 +84,14 @@ export function scenePressure(base:DrawLimits,target:number) {
   const limits={...base};
   let last=0,total=0,frames=0,slow=0,good=0,step=0;
   const period=1000/(target===60?60:30);
+  function syncBase(){
+    limits.detailPixels=Math.min(20,base.detailPixels+step*4);
+    limits.instancePixels=Math.min(27,base.instancePixels+step*5);
+    limits.reflectionHz=step>=2?0:base.reflectionHz/(step+1);
+    limits.particleLayers=Math.max(.65,base.particleLayers/(1+.65*step));
+    if(step>=2||base.skipDenseVolumes)limits.skipDenseVolumes=true;
+    else delete limits.skipDenseVolumes;
+  }
   function observe(now:number){
     const gap=now-last;
     last=now;
@@ -103,13 +111,8 @@ export function scenePressure(base:DrawLimits,target:number) {
     if(step===next)return;
     step=next;
     good=0;
-    limits.detailPixels=Math.min(20,base.detailPixels+step*4);
-    limits.instancePixels=Math.min(27,base.instancePixels+step*5);
-    limits.reflectionHz=step>=2?0:base.reflectionHz/(step+1);
-    limits.particleLayers=Math.max(.65,base.particleLayers/(1+.65*step));
-    if(step>=2||base.skipDenseVolumes)limits.skipDenseVolumes=true;
-    else delete limits.skipDenseVolumes;
+    syncBase();
     return step;
   }
-  return {limits,observe};
+  return {limits,observe,syncBase};
 }

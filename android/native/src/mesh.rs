@@ -36,7 +36,7 @@ impl Bounds {
     }
     fn intersects(self, ray: &Ray) -> bool {
         let mut start = 0.0_f64;
-        let mut end = f64::INFINITY;
+        let mut end = ray.max_t;
         for i in 0..3 {
             // Expand each slab conservatively for rays on shared edges and
             // corners. Extra candidates are harmless. Missing a hit is not.
@@ -68,6 +68,7 @@ struct Ray {
     inv: [f64; 3],
     permutation: [usize; 3],
     shear: [f64; 2],
+    max_t: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -79,7 +80,15 @@ struct Projected {
 }
 impl Ray {
     fn new(origin: [f64; 3], dir: [f64; 3]) -> Option<Self> {
-        if !origin.iter().chain(&dir).all(|n| n.is_finite()) || dir == [0.; 3] {
+        Self::with_max_t(origin, dir, f64::INFINITY)
+    }
+
+    fn with_max_t(origin: [f64; 3], dir: [f64; 3], max_t: f64) -> Option<Self> {
+        if !origin.iter().chain(&dir).all(|n| n.is_finite())
+            || dir == [0.; 3]
+            || max_t.is_nan()
+            || max_t < 0.0
+        {
             return None;
         }
         let inv = dir.map(f64::recip);
@@ -103,6 +112,7 @@ impl Ray {
             inv,
             permutation,
             shear: [dir[x] / dir[z], dir[y] / dir[z]],
+            max_t,
         })
     }
 
@@ -618,15 +628,24 @@ fn pose(c: Ctx, args: &[Value]) -> Option<()> {
     })
 }
 
-fn query(c: Ctx, args: &[Value]) -> Option<(u32, Ray, Vec<u32>)> {
-    let [handle, ox, oy, oz, dx, dy, dz, position, index, pose @ ..] = args else {
-        return None;
+fn query_inner(c: Ctx, args: &[Value], bounded: bool) -> Option<(u32, Ray, Vec<u32>)> {
+    let (handle, ox, oy, oz, dx, dy, dz, max_t, position, index, pose) = if bounded {
+        let [handle, ox, oy, oz, dx, dy, dz, max_t, position, index, pose @ ..] = args else {
+            return None;
+        };
+        (handle, ox, oy, oz, dx, dy, dz, js_number(c, *max_t), position, index, pose)
+    } else {
+        let [handle, ox, oy, oz, dx, dy, dz, position, index, pose @ ..] = args else {
+            return None;
+        };
+        (handle, ox, oy, oz, dx, dy, dz, f64::INFINITY, position, index, pose)
     };
     let now = Instant::now();
     let id = jsc::to_int32(js_number(c, *handle)) as u32;
-    let ray = Ray::new(
+    let ray = Ray::with_max_t(
         [ox, oy, oz].map(|v| js_number(c, *v)),
         [dx, dy, dz].map(|v| js_number(c, *v)),
+        max_t,
     )?;
     // Writes to BufferAttribute.array may bypass needsUpdate/version. Verify
     // the exact bytes before each query. Never call JSC with a store borrow.
@@ -656,6 +675,7 @@ fn query(c: Ctx, args: &[Value]) -> Option<(u32, Ray, Vec<u32>)> {
             return None;
         }
         let out = if tree.dense_for > 0
+            && ray.max_t.is_infinite()
             && tree.nodes[0].bounds.intersects(&ray)
             && s.bytes + (tree.geo.positions.len() / 12) * size_of::<Projected>() <= MAX_BYTES
         {
@@ -829,12 +849,12 @@ fn resolve(c: Ctx, id: u32, ray: &Ray, faces: &[u32], layout: Value, normals: Va
     Some(c.typed_array(Kind::Float64, out.len(), bytes))
 }
 
-fn answer(c: Ctx, a: &[Value], compact: bool, detailed: bool) -> Value {
+fn answer(c: Ctx, a: &[Value], compact: bool, detailed: bool, bounded: bool) -> Value {
     if detailed && a.len() != 11 {
         return c.null();
     }
     let args = if detailed { &a[..9] } else { a };
-    let Some((id, ray, faces)) = query(c, args) else {
+    let Some((id, ray, faces)) = query_inner(c, args, bounded) else {
         return c.null();
     };
     if detailed {
@@ -877,13 +897,18 @@ pub fn install(c: Ctx, native: Value) {
         "build",
         c.function(|c, _, a| Ok(c.num(build(c, a).unwrap_or(0) as f64))),
     );
-    mesh.set(c, "query", c.function(|c, _, a| Ok(answer(c, a, false, false))));
+    mesh.set(c, "query", c.function(|c, _, a| Ok(answer(c, a, false, false, false))));
     mesh.set(
         c,
         "queryCompact",
-        c.function(|c, _, a| Ok(answer(c, a, true, false))),
+        c.function(|c, _, a| Ok(answer(c, a, true, false, false))),
     );
-    mesh.set(c, "queryHits", c.function(|c, _, a| Ok(answer(c, a, true, true))));
+    mesh.set(
+        c,
+        "queryBounded",
+        c.function(|c, _, a| Ok(answer(c, a, true, false, true))),
+    );
+    mesh.set(c, "queryHits", c.function(|c, _, a| Ok(answer(c, a, true, true, false))));
     mesh.set(
         c,
         "release",
@@ -1093,5 +1118,20 @@ mod tests {
         nan[0][0][0] = f32::NAN;
         assert!(Tree::build(triangles(&nan), MAX_BYTES).is_none());
         assert!(Tree::build(triangles(&data), 1).is_none());
+    }
+
+    #[test]
+    fn bounded_rays_prune_distant_faces_and_keep_boundary_contacts() {
+        let faces: Vec<_> = (0..64)
+            .map(|i| {
+                let z = (i * 2) as f32;
+                [[-1., -1., z], [1., -1., z], [0., 1., z]]
+            })
+            .collect();
+        let mut tree = Tree::build(triangles(&faces), MAX_BYTES).unwrap();
+        let short = Ray::with_max_t([0., 0., -1.], [0., 0., 1.], 5.0).unwrap();
+        assert_eq!(tree.query(&short), vec![0, 1, 2]);
+        let miss = Ray::with_max_t([0., 0., -1.], [0., 0., 1.], 0.5).unwrap();
+        assert!(tree.query(&miss).is_empty());
     }
 }

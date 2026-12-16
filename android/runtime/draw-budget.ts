@@ -128,10 +128,10 @@ export function prepareDraws(renderer:any,limits:DrawLimits,material?:RenderPoli
       let keep=pinnedLocal.get(active);
       let excluded=excludedAmbient.get(active);
       if(keep){
-        // Prune any pinned light that was removed from the scene's light list.
+        // Prune any pinned light that was removed or exceeds a tightened localLights cap.
         let present=0;
         for(let i=0;i<lights.length;i++)if(keep.has(lights[i]))present++;
-        if(present===0&&keep.size>0)keep=undefined;
+        if((present===0&&keep.size>0)||keep.size>limits.localLights)keep=undefined;
       }
       if(!keep){
         let hasActive=false;
@@ -143,7 +143,9 @@ export function prepareDraws(renderer:any,limits:DrawLimits,material?:RenderPoli
           excluded=new WeakSet();
           for(let i=0;i<lights.length;i++){
             const l=lights[i];
-            if(l.isPointLight||l.isSpotLight){
+            if(!limits.probeHz&&l.isLightProbeGrid){
+              excluded.add(l);
+            }else if(l.isPointLight||l.isSpotLight){
               if(l.intensity<=0)continue;
               const le=l.matrixWorld?.elements;
               const dx=le?le[12]-cx:0,dy=le?le[13]-cy:0,dz=le?le[14]-cz:0;
@@ -165,6 +167,7 @@ export function prepareDraws(renderer:any,limits:DrawLimits,material?:RenderPoli
       let count=0,local=0;
       for(let i=0;i<lights.length;i++){
         const light=lights[i];
+        if(!limits.probeHz&&light.isLightProbeGrid)continue;
         if(light.isPointLight||light.isSpotLight){
           if(keep){
             if(!keep.has(light))continue;

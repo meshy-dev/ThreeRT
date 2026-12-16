@@ -16,12 +16,14 @@ import java.util.*;
  */
 final class ResourceCache {
     static final long DAY = 86_400_000L;
-    private static final int FORMAT = 0x54525401, MAX_ITEM = 48 << 20;
+    private static final int FORMAT = 0x54525401, MAX_ITEM = 48 << 20, MAX_ENTRIES = 8192;
     private static final Object COMMIT = new Object();
     private final File dir;
     private final long budget;
+    private long trackedBytes = -1;
+    private int trackedEntries = -1;
 
-    ResourceCache(File root) { this(root, 192L << 20); }
+    ResourceCache(File root) { this(root, 384L << 20); }
     ResourceCache(File root, long budget) {
         this.dir = root == null ? null : new File(root, "public-resources-v1");
         this.budget = budget;
@@ -172,7 +174,7 @@ final class ResourceCache {
             byte[] body=new byte[size];
             in.readFully(body);
             if (in.read()!=-1 || !digest(body).equals(hash) || (pin!=null && !pin.equals(hash))) return null;
-            file.setLastModified(now);
+            if (now - file.lastModified() > 60_000L) file.setLastModified(now);
             return new Entry(body,hash,mime,etag,modified,stored,expires,lifetime);
         } catch (IOException | SecurityException ignored) { return null; }
     }
@@ -182,7 +184,13 @@ final class ResourceCache {
         File target=new File(dir,key+".entry"), tmp=null;
         try {
             if (e==null || e.body.length>Math.min(MAX_ITEM,budget)) {
-                target.delete();
+                synchronized (COMMIT) {
+                    long oldSize=target.isFile()?target.length():0;
+                    if (target.delete() && oldSize>0 && trackedBytes>=0) {
+                        trackedBytes=Math.max(0,trackedBytes-oldSize);
+                        trackedEntries=Math.max(0,trackedEntries-1);
+                    }
+                }
                 return false;
             }
             if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) return false;
@@ -193,10 +201,16 @@ final class ResourceCache {
                 out.writeUTF(e.mime); out.writeUTF(e.hash); out.writeUTF(e.tag); out.writeUTF(e.modified);
                 out.writeInt(e.body.length); out.write(e.body);
             }
+            long incomingSize=tmp.length();
             synchronized (COMMIT) {
+                long oldSize=target.isFile()?target.length():0;
                 Files.move(tmp.toPath(),target.toPath(),StandardCopyOption.REPLACE_EXISTING,StandardCopyOption.ATOMIC_MOVE);
                 tmp=null;
-                trim();
+                if (trackedBytes>=0) {
+                    trackedBytes+=incomingSize-oldSize;
+                    if (oldSize==0) trackedEntries++;
+                }
+                if (trackedBytes<0 || trackedBytes>budget || trackedEntries>MAX_ENTRIES) trim();
                 return target.isFile();
             }
         } catch (IOException | SecurityException | UnsupportedOperationException ignored) {
@@ -218,12 +232,18 @@ final class ResourceCache {
                 bytes+=size;
             } else if (f.getName().endsWith(".part") && now-f.lastModified()>DAY) f.delete();
         }
-        if (bytes<=budget && entries.size()<=512) return;
+        if (bytes<=budget && entries.size()<=MAX_ENTRIES) {
+            trackedBytes=bytes;
+            trackedEntries=entries.size();
+            return;
+        }
         entries.sort(Comparator.comparingLong(Item::modified));
         int count=entries.size();
         for (Item item:entries) {
-            if (bytes<=budget && count<=512) break;
+            if (bytes<=budget && count<=MAX_ENTRIES) break;
             if (item.file().delete()) { bytes-=item.size(); count--; }
         }
+        trackedBytes=bytes;
+        trackedEntries=count;
     }
 }

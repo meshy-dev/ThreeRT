@@ -14,6 +14,8 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
     final boolean library;
     private final byte[] local;
     private final Resources resources;
+    private final java.util.concurrent.atomic.AtomicBoolean wakeQueued=new java.util.concurrent.atomic.AtomicBoolean();
+    private final Runnable wakeSignal=this::onNativeWake;
     private final long[] stats=new long[21];
     private volatile boolean disposed, started, failed, paused, interrupted;
     private boolean attached, queued, active, measured;
@@ -42,7 +44,7 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
         JSONObject game=boot.optJSONObject("game");
         resources=library ? null : "app".equals(game.optString("slug"))
             ? new Resources(new BundledFiles(a.getAssets(),boot.optString("devServer",null)))
-            : new Resources(a.getCacheDir(),game);
+            : new Resources(a,a.getCacheDir(),game);
         if(resources!=null) {
             resources.setProgress(stage->a.runOnUiThread(()->{
                 if(!disposed&&!failed)activity.message(json("type","status","message",stage),false);
@@ -73,6 +75,20 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
         getHolder().addCallback(this);
     }
 
+    Resources resources(){return resources;}
+    private void onNativeWake() {
+        if(!disposed && wakeQueued.compareAndSet(false,true)){
+            owner.post(()->{
+                wakeQueued.set(false);
+                guard(()->{
+                    if(!started||disposed)return;
+                    check(NativeHost.drain());
+                    pending=Math.max(pending,2);
+                    request();
+                });
+            });
+        }
+    }
     boolean ready(){return started && !disposed && !failed && !interrupted;}
     @Override public boolean onTouchEvent(MotionEvent e){
         if(!ready() || paused || getWidth()==0 || getHeight()==0)return false;
@@ -129,6 +145,7 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
             }
             if (!started){
                 NativeHost.sink.set(this::receive);
+                NativeHost.waker.set(wakeSignal);
                 JSONObject config=parse(boot.toString());
                 put(config,"cacheDir",activity.getCodeCacheDir().getAbsolutePath());
                 put(config,"gpuTiming",boot.optBoolean("benchmark")||budget!=null);
@@ -209,6 +226,7 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
     }
     void dispose() {
         disposed=true;
+        NativeHost.waker.compareAndSet(wakeSignal,null);
         getHolder().removeCallback(this);
         if(resources!=null) resources.close();
         owner.post(()->{

@@ -760,10 +760,15 @@ export class GPUDevice extends EventTarget {
     try { return N[fn](toJSON(desc)); } catch (e) { throw new TypeError(String((e as any)?.message ?? e)); }
   }
   /** @internal */ _async(fn: string, desc: any, C: any) {
-    let r: any;
-    try { r = N[fn](toJSON(desc)); } catch (e) { return Promise.reject(new TypeError(String((e as any)?.message ?? e))); }
-    if (r[1] !== null) return Promise.reject(new GPUPipelineError(r[1], { reason: "validation" }));
-    return Promise.resolve(new C(r[0], desc.label));
+    return new Promise((resolve, reject) => {
+      const finish = (id: number, err: string | null) => {
+        if (err !== null) reject(new GPUPipelineError(err, { reason: "validation" }));
+        else resolve(new C(id, desc.label));
+      };
+      let r: any;
+      try { r = N[fn](toJSON(desc), finish); } catch (e) { reject(new TypeError(String((e as any)?.message ?? e))); return; }
+      if (r !== null && r !== undefined) finish(r[0], r[1]);
+    });
   }
 }
 

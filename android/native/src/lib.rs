@@ -362,6 +362,29 @@ fn dispatch(c: Ctx, json: &str, data: Option<Vec<u8>>) -> Result<(), String> {
     c.call(f, None, &[event, body]).map(|_| ())
 }
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn drain_completions(c: Ctx) -> Result<bool, String> {
+    #[cfg(target_os = "android")]
+    trace::stage("completions");
+    let ran = rt::drain();
+    if ran > 0 {
+        let now = rt::page_now();
+        if WAKE_AT.get() <= now + 0.5 {
+            #[cfg(target_os = "android")]
+            trace::stage("timers");
+            let mut turn = now;
+            for _ in 0..8 {
+                WAKE_AT.set(f64::INFINITY);
+                call(c, "timers", &[c.num(turn)])?;
+                if !PUMP_TIMERS.get() || !WAKE_AT.get().is_finite() { break; }
+                turn = rt::page_now();
+                if turn - now >= 1.5 || WAKE_AT.get() > turn { break; }
+            }
+        }
+    }
+    Ok(FRAME.get() || WAKE_AT.get().is_finite())
+}
+
 fn advance(c: Ctx, timestamp: f64) -> Result<(), String> {
     #[cfg(target_os = "android")]
     trace::stage("completions");

@@ -193,6 +193,25 @@ pub fn call_trace() -> Option<fn(&'static str)> {
 /// Run `work` on a worker thread, then `then` on the main thread with the page context — unless
 /// the page went away meanwhile, in which case the result is dropped.
 pub fn spawn<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'static, then: impl FnOnce(Ctx, R) + 'static) {
+    spawn_on(
+        |task| {
+            if let Some(dispatch) = EXECUTOR.get() {
+                dispatch(task);
+            } else {
+                std::thread::Builder::new().name("rt-worker".into()).spawn(task).expect("spawn worker");
+            }
+        },
+        work,
+        then,
+    );
+}
+
+/// Like `spawn`, routed to a caller-supplied worker queue while keeping JS continuations on the owner thread.
+pub fn spawn_on<R: Send + 'static>(
+    submit: impl FnOnce(Box<dyn FnOnce() + Send>),
+    work: impl FnOnce() -> R + Send + 'static,
+    then: impl FnOnce(Ctx, R) + 'static,
+) {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed) as u64;
     let generation = page_gen();
     let cont: Continuation = Box::new(move |c, any| {
@@ -202,15 +221,10 @@ pub fn spawn<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'static, then:
     });
     PENDING.with(|p| p.borrow_mut().insert(id, (generation, cont)));
     let page = page_sender();
-    let task = move || {
+    submit(Box::new(move || {
         let r = work();
         page.post(move || complete(id, Box::new(r)));
-    };
-    if let Some(dispatch) = EXECUTOR.get() {
-        dispatch(Box::new(task));
-    } else {
-        std::thread::Builder::new().name("rt-worker".into()).spawn(task).expect("spawn worker");
-    }
+    }));
 }
 
 fn complete(id: u64, r: Box<dyn Any + Send>) {

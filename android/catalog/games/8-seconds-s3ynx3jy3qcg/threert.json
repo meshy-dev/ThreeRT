@@ -64,11 +64,11 @@
       { "label": "ultra", "post": "full", "shadows": "full", "localLights": 6 },
       { "label": "high", "post": "full", "shadows": "stable", "localLights": 4,
         "omitObjects": ["coat layer 1", "coat layer 3", "coat layer 5", "coat layer 7", "coat layer 9"] },
-      { "label": "medium", "post": "inline-tonemap", "shadows": "stable", "localLights": 2, "detailPixels": 8,
+      { "label": "medium", "post": "inline-tonemap", "exposure": 0.52, "shadows": "stable", "rasterQuality": "performance", "localLights": 2, "detailPixels": 8,
         "omitObjects": ["coat layer 1", "coat layer 2", "coat layer 3", "coat layer 5", "coat layer 6", "coat layer 7", "coat layer 9", "coat layer 10"],
-        "geometryLod": { "ratio": 0.35, "tolerance": 0.006, "preserveAttributes": ["coatColour", "coatLength"] } },
-      { "label": "low", "post": "inline-tonemap", "shadows": "stable", "rasterQuality": "performance", "localLights": 1, "detailPixels": 12,
-        "omitObjects": ["coat layer *"],
+        "geometryLod": { "ratio": 0.35, "tolerance": 0.006, "preserveAttributes": ["coatColour", "coatLength"] }, "shaderFastMath": true },
+      { "label": "low", "post": "inline-tonemap", "exposure": 0.52, "shadows": "stable", "rasterQuality": "performance", "localLights": 1, "detailPixels": 12,
+        "omitObjects": ["coat layer 1", "coat layer 2", "coat layer 3", "coat layer 5", "coat layer 6", "coat layer 7", "coat layer 9", "coat layer 10"],
         "geometryLod": { "ratio": 0.18, "tolerance": 0.009, "preserveAttributes": ["coatColour", "coatLength"] }, "shaderFastMath": true }
     ]
   },

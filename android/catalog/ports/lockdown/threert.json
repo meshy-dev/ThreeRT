@@ -6,7 +6,7 @@
   "shortName": "Lockdown",
   "author": "ThreeRT",
   "genre": "shooter",
-  "version": "0.1.21",
+  "version": "0.1.27",
   "entry": "app.js",
   "resolution": 1080,
   "cover": { "motif": "tactical" },
@@ -17,7 +17,7 @@
     "multiplayer": false,
     "pageUrl": "https://threert.dev/",
     "playUrl": "https://threert.dev/games/lockdown/v1/index.html",
-    "entrySha256": "3b411cc5961a7dde57cc918ab61d5342e8fddac376d61302f2803c043a66ea95",
+    "entrySha256": "855b41c18d72dde19c8f27fcb11bb19e12a7b4c23e5d49b7c929116f8a23f4a3",
     "renderer": "webgpu"
   },
   "input": {

@@ -20,9 +20,12 @@ class WebLayer extends WebView {
     boolean closed;
     private boolean ready;
     WebLayer(MainActivity a,JSONObject boot){
+        this(a,boot,null);
+    }
+    WebLayer(MainActivity a,JSONObject boot,Resources shared){
         super(a);
         parent=a;this.boot=boot;this.game=boot.optJSONObject("game");
-        resources=new Resources(a.getCacheDir(),game);
+        resources=shared!=null ? shared.retain() : new Resources(a,a.getCacheDir(),game);
         setBackgroundColor(Color.TRANSPARENT);
         setVerticalScrollBarEnabled(false); setHorizontalScrollBarEnabled(false);
         WebSettings settings=getSettings();

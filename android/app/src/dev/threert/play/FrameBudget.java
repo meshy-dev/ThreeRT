@@ -201,6 +201,14 @@ final class FrameBudget {
         if(cpuReduce){
             return changeProfile(level,fps,gpuLevel,cpuLevel+1,"cpuProfile",stamp);
         }
+        // When cpuLevel has already reached maxCpu, shedding scene/draw complexity
+        // via gpuLevel (e.g. static batching, object omission, simpler geometry)
+        // reduces CPU draw-submission work without sacrificing render resolution.
+        boolean cpuDrawReduce=!warmingUp&&gpuLevel<maxGpu&&cpuLevel==maxCpu&&
+            (cpuTime>goal*11/10 || late&&cpuTime>goal*95/100 || hot&&cpuTime>goal);
+        if(cpuDrawReduce){
+            return changeProfile(level,fps,gpuLevel+1,cpuLevel,"cpuDrawProfile",stamp);
+        }
         boolean cool=thermal<2&&!late;
         boolean autoProfilePromo=hasProfile()&&fps==30&&preference==0;
         if(autoProfilePromo){

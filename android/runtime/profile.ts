@@ -95,7 +95,11 @@ function applyDeclarativeGpuStep(target: DrawLimits, step: GpuQualityStep | unde
   target.omitDecorations = step?.omitObjects ?? [];
 }
 
-function createDeclarativePolicy(steps: GpuQualityStep[], getGpuLevel: () => number): {
+function createDeclarativePolicy(
+  steps: GpuQualityStep[],
+  getGpuLevel: () => number,
+  isTileConstrained: () => boolean,
+): {
   policy: RenderPolicy;
   sync: (level: number) => void;
 } {
@@ -107,17 +111,31 @@ function createDeclarativePolicy(steps: GpuQualityStep[], getGpuLevel: () => num
   };
   sync(getGpuLevel());
   const current = () => steps[clampInt(getGpuLevel(), 0, steps.length - 1, 0)];
-  const initStep = current();
+  const lowUsesInline = steps[steps.length - 1]?.post === 'inline-tonemap';
   const hasAnyLod = steps.some(s => !!s.geometryLod);
+  const hasAnyBatching = steps.some(s => !!s.staticBatching);
+  const hasStableShadows = steps.some(s => s.shadows === 'stable');
   const policy: RenderPolicy = {
     drawLimits: liveLimits,
-    directColor: initStep?.post === 'inline-tonemap',
-    stableShadows: steps.some(s => s.shadows === 'stable') && initStep?.shadows !== 'full',
-    discardSamples: initStep?.rasterQuality === 'performance',
-    rasterQuality: initStep?.rasterQuality,
+    get directColor() {
+      const s = current();
+      return s?.post === 'inline-tonemap' || (lowUsesInline && isTileConstrained() && getGpuLevel() >= 2);
+    },
+    get exposure() { return current()?.exposure; },
+    get shadowsOff() { return current()?.shadows === 'off'; },
+    get stableShadows() {
+      const s = current();
+      return hasStableShadows && s?.shadows !== 'full' && s?.shadows !== 'off';
+    },
+    get discardSamples() { return current()?.rasterQuality === 'performance'; },
+    get rasterQuality() { return current()?.rasterQuality; },
     get shaderFastMath() { return !!current()?.shaderFastMath; },
-    ...(hasAnyLod || preserved.length ? {
+    get staticBatching() { return !!current()?.staticBatching; },
+    ...(hasAnyLod || preserved.length || hasAnyBatching ? {
       geometry: {
+        ...(hasAnyBatching ? {
+          exclude: (g: any) => !!g?.__threeRTBatch,
+        } : {}),
         ...(preserved.length ? {
           indexedAttributes: preserved,
           stableTopology: (g: any) => preserved.some(attr => !!g?.attributes?.[attr]),
@@ -239,7 +257,11 @@ export function installProfileBridge(host: any, post: (msg: unknown) => void) {
   if (manifestQuality && (manifestQuality.gpu?.length || manifestQuality.cpu?.length)) {
     const gpuSteps = manifestQuality.gpu ?? [{}];
     const cpuSteps = manifestQuality.cpu ?? [{}];
-    const decl = createDeclarativePolicy(gpuSteps, () => state?.gpuLevel ?? 0);
+    const decl = createDeclarativePolicy(
+      gpuSteps,
+      () => state?.gpuLevel ?? 0,
+      () => state?.tileBandwidthConstrained ?? (resolveTier(host.__boot) === 'low'),
+    );
     syncDeclarative = decl.sync;
     if (host.__boot) host.__boot.renderPolicy = decl.policy;
     activateLevels(gpuSteps.length, cpuSteps.length);

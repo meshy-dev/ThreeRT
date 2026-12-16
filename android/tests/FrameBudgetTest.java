@@ -148,6 +148,13 @@ public final class FrameBudgetTest {
         recover.simulate(60,60,12,8,7,0);
         assert recover.budget.gpuLevel()<2 || recover.budget.height()>414 : "headroom recovers detail";
 
+        // 5. When cpuLevel is already at maxCpu and CPU still misses budget with fast GPU,
+        // step gpuLevel to shed draw-call complexity while preserving resolution.
+        FrameBudgetTest cpuDraw=new FrameBudgetTest(720,414,0);
+        cpuDraw.budget.configureProfile(3,2,2,2,true);
+        cpuDraw.simulate(60,22,2,34,11,0);
+        assert cpuDraw.budget.gpuLevel()==3 && cpuDraw.budget.height()==414 : "CPU draw overload steps gpuLevel at maxCpu";
+
         System.out.println("Frame budget cadence, thermal pressure, fallback and bounds passed");
     }
 }

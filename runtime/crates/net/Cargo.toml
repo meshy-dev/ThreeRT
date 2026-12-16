@@ -27,6 +27,8 @@ brotli = { version = "7", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # The app owns HTTPS and WS on Android. Web Audio uses our regular mixer, with AAudio for output.
+libc = "0.2"
+brotli = { version = "7", default-features = false, features = ["std"] }
 ndk = { version = "0.9", default-features = false, features = ["audio", "api-level-28"] }
 symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "ogg", "vorbis", "flac"] }
 

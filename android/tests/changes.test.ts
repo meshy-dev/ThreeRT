@@ -30,6 +30,16 @@ test('HUD coalesces fast text updates, keeps only the last style and does not re
   assert.deepEqual(batch.take(),[{id:1,text:''}]);
   assert.ok(!batch.dirty);
 });
+test('ephemeral measurement nodes appended and removed in the same turn do not invalidate patches',async()=>{
+  const {doc,batch,timer}=fixture();
+  timer.textContent='42';
+  const probe=doc.createElement('div');
+  probe.textContent='measure';
+  doc.body.appendChild(probe);
+  probe.remove();
+  await Promise.resolve();
+  assert.deepEqual(batch.take(),[{id:1,text:'42'}]);
+});
 test('HUD supports attribute removal and isolated text data writes',async()=>{
   const {batch,timer,bar}=fixture();
   bar.hidden=true;

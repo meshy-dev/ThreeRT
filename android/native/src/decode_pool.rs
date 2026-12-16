@@ -62,7 +62,7 @@ fn submit(task: Task) {
     let queued = POOL.with_borrow_mut(|slot| {
         let pool = slot.get_or_insert_with(|| {
             let cores = thread::available_parallelism().map_or(2, usize::from);
-            Pool::new(cores.div_ceil(2).clamp(1, 4))
+            Pool::new(cores.saturating_sub(2).clamp(2, 6))
         });
         pool.jobs.send(task)
     });

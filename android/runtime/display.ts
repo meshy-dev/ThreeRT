@@ -4,6 +4,7 @@ import {installStableShadows} from './stable-shadows.ts';
 import {installLOD} from './lod.ts';
 import {installViewport} from './scaler.ts';
 import {installImperativeBudget} from './budget.ts';
+import {installStaticBatching} from './static-batch.ts';
 
 // Fold imperative `setRenderTarget(rt); clear(); render(...)` sequences when
 // autoClear is false into the upcoming render pass's loadOp='clear', avoiding
@@ -142,9 +143,18 @@ function mobileShadows(renderer:any,small:boolean){
         seen.add(scene);
         this.shadowMap.type=0;
         const directional:any[]=[];
+        const camera=args[0];
+        const trimSun=small&&camera?.isPerspectiveCamera&&camera.far>=300;
         scene.traverse((obj:any)=>{
+          if(small&&obj.isSkyMesh&&obj.cloudCoverage?.isUniformNode&&obj.cloudCoverage.value>0){
+            obj.cloudCoverage.value=0;
+          }
           const s=obj.isLight&&obj.shadow;
           if(!s||s.map)return;
+          if(trimSun&&obj.isSunLight&&obj.castShadow&&s.isSunLightShadow&&s._viewportCount===2&&s.getViewportCount?.()===2){
+            const tiles=s.getFrameExtents?.();
+            if(tiles?.x===2&&tiles.y===1){s._viewportCount=1;tiles.x=1;}
+          }
           const limit=small&&(obj.isSunLight||obj.isDirectionalLight)?512:1024;
           if(s.mapSize.width>limit)s.mapSize.set(limit,Math.max(1,Math.round(s.mapSize.height*limit/s.mapSize.width)));
           if(small&&obj.isSunLight&&s.autoUpdate){
@@ -187,6 +197,7 @@ export function configureDisplay(renderer:any) {
     if(boot.tune!=='stock'){
       discardDisplayDepth(renderer);
       disableOffscreenMsaa(renderer);
+      installStaticBatching(renderer,boot);
     }
     renderer._samples=0;
     directOutput(renderer);

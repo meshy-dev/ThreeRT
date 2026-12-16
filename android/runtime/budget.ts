@@ -32,6 +32,87 @@ export function singleView(pass:any,renderer:any){
     name=>['output','normal','velocity','depth'].includes(name));
 }
 
+const exposureCache=new WeakMap<object,WeakMap<object,{factors:any[];toneMapping:number|null}|null>>();
+
+export function extractPassExposure(outputNode:any,pass:any):{scale:number;toneMapping:number|null}|null{
+  if(!outputNode||typeof outputNode!=='object'||!pass||typeof pass!=='object')return null;
+  let byPass=exposureCache.get(outputNode);
+  if(!byPass)exposureCache.set(outputNode,byPass=new WeakMap());
+  let cached=byPass.get(pass);
+  if(cached===undefined){
+    const colorTex=pass._textureNodes?.output??pass.getTextureNode?.('output');
+    let renderOut:any=null;
+    const stack=[outputNode],seen=new Set<any>();
+    while(stack.length&&seen.size<2048){
+      const n=stack.pop();
+      if(!n||seen.has(n))continue;
+      if(n.isRenderOutputNode&&n.colorNode){renderOut=n;break;}
+      seen.add(n);
+      if(n.isNode&&typeof n.getChildren==='function'){
+        for(const c of n.getChildren())stack.push(c);
+      }
+    }
+    if(!renderOut){
+      cached=null;
+    }else{
+      const memo=new Map<any,any[]|null>(),visiting=new Set<any>();
+      const isPosScalar=(n:any)=>
+        (n?.type==='UniformNode'||n?.type==='ConstNode')&&
+        typeof n.value==='number'&&Number.isFinite(n.value)&&n.value>0;
+      const trace=(n:any):any[]|null=>{
+        if(!n||typeof n!=='object')return null;
+        if(n===pass||(colorTex&&n===colorTex))return [];
+        if(memo.has(n))return memo.get(n)!;
+        if(visiting.has(n))return null;
+        visiting.add(n);
+        let res:any[]|null=null;
+        if(n.type==='SplitNode'){
+          if(n.components!=='a'&&n.components!=='w')res=trace(n.node);
+        }else if(n.type==='JoinNode'){
+          res=trace(n.nodes?.[0]);
+        }else if(n.type==='OperatorNode'&&n.op==='*'){
+          const a=trace(n.aNode),b=trace(n.bNode);
+          if(a&&!b)res=isPosScalar(n.bNode)?[...a,n.bNode]:a;
+          else if(b&&!a)res=isPosScalar(n.aNode)?[...b,n.aNode]:b;
+        }else if(n.type==='OperatorNode'&&n.op==='+'){
+          res=trace(n.aNode)??trace(n.bNode);
+        }else if(n.isTRAANode||n.type==='TRAANode'){
+          res=trace(n.beautyNode);
+        }else if(n.isPassTextureNode&&n.passNode&&n.passNode!==pass){
+          res=trace(n.passNode);
+        }else if(n.type==='BloomNode'||n.isBloomNode){
+          res=null;
+        }else if(n.node){
+          res=trace(n.node);
+        }else if(n.colorNode){
+          res=trace(n.colorNode);
+        }else if(n.textureNode){
+          res=trace(n.textureNode);
+        }else if(typeof n.getChildren==='function'){
+          for(const c of n.getChildren()){
+            const hit=trace(c);
+            if(hit){res=hit;break;}
+          }
+        }
+        visiting.delete(n);
+        memo.set(n,res);
+        return res;
+      };
+      const factors=trace(renderOut.colorNode);
+      const tm=typeof renderOut.getToneMapping==='function'?renderOut.getToneMapping():renderOut._toneMapping;
+      cached=factors?{factors,toneMapping:typeof tm==='number'&&tm>0?tm:null}:null;
+    }
+    byPass.set(pass,cached);
+  }
+  if(!cached)return null;
+  let scale=1;
+  for(let i=0;i<cached.factors.length;i++){
+    const v=cached.factors[i]?.value;
+    if(typeof v==='number'&&Number.isFinite(v)&&v>0)scale*=v;
+  }
+  return {scale,toneMapping:cached.toneMapping};
+}
+
 // Creation order alone cannot identify the input of a postprocessing graph.
 // Follow r187's public node edges, including pass texture references. Opaque
 // closures and unusually deep or unrelated graphs keep the publisher path.
@@ -200,7 +281,10 @@ export function budgetPipeline(pipeline:any,pass:any,boot:any,log:(data:object)=
         active.add(this);
         shadow.enabled=false;
         scene.environment=null;
-        this.toneMappingExposure=exposure*1.18;
+        const passExp=pipeline.outputColorTransform===false?extractPassExposure(pipeline.outputNode,pass):null;
+        const pipeScale=passExp?passExp.scale:1;
+        const envLift=passExp?1.0:1.18;
+        this.toneMappingExposure=exposure*pipeScale*envLift;
         limitUpdates();
         filter.enter(scene,camera,frame,!!cube);
       }
@@ -408,9 +492,10 @@ export function installImperativeBudget(renderer:any,boot:any){
   const ultra=boot.preset==='ultra';
   const rapid=boot.preset==='rapid';
   const policy=renderPolicy(boot);
+  const liveDraw=policy.drawLimits;
   const probeFaces=high?(typeof boot.probeFaces==='number'?boot.probeFaces:0):0;
   const highCtrl=high?highPressure(ultra,String(boot.quality??'auto'),boot.targetFps??0,probeFaces):null;
-  const lowBase:DrawLimits={...(policy.drawLimits??defaults),localLights:Math.max(2,(policy.drawLimits??defaults).localLights)};
+  const lowBase:DrawLimits=liveDraw?{...liveDraw}:{...defaults,localLights:Math.max(2,defaults.localLights)};
   const lowCtrl=low?scenePressure(lowBase,boot.targetFps??30):null;
 
   let selected:any,checked:any,skip=0,frame=0,now=0,lastFrameNow=-1,inside=0,heavyScene=false;
@@ -441,9 +526,10 @@ export function installImperativeBudget(renderer:any,boot:any){
       if(inside&&!pipelineManaged.has(renderer)){
         if(n.type==='ReflectorBaseNode'&&!n.depth&&n.textureNode){
           const hz=highCtrl?highCtrl.limits.reflectionHz:lowCtrl!.limits.reflectionHz;
+          if(!hz)return;
           const scale=highCtrl?highCtrl.limits.reflectionScale:.25;
           const last=reflectorLast.get(n);
-          if(last!==undefined&&(!hz||now-last<1000/hz))return;
+          if(last!==undefined&&now-last<1000/hz)return;
           reflectorLast.set(n,now);
           const orig=n.resolutionScale;
           n.resolutionScale=Math.min(orig,scale);
@@ -475,11 +561,15 @@ export function installImperativeBudget(renderer:any,boot:any){
     if(s===checked&&skip>0){skip--;return false;}
     checked=s;
     const load=workload(s);
-    if(load.triangles<25000&&load.draws<30){skip=29;return false;}
+    const hasDeclarative=!!(liveDraw||policy.shaderFastMath||policy.staticBatching);
+    if(!hasDeclarative&&load.triangles<25000&&load.draws<30){skip=29;return false;}
     selected=s;
     heavyScene=load.heavy;
     guardShadowToggle(renderer);
     installTransforms(Object.getPrototypeOf(s),boot);
+    if(lowCtrl){
+      environments.set(renderer,()=>!pipelineManaged.has(renderer)&&!(globalThis as any).__hasGuestQuality?selected?.environment:undefined);
+    }
     frozenProbes.set(renderer,tex=>!dirtyCubes.has(tex)&&frozenCubes.has(tex)&&!pipelineManaged.has(renderer));
     s.traverse((obj:any)=>{
       if(obj.isLight&&obj.castShadow&&obj.shadow){
@@ -491,6 +581,17 @@ export function installImperativeBudget(renderer:any,boot:any){
     if(highCtrl)highFilter??=prepareHighDraws(renderer,highCtrl.limits);
     else if(lowCtrl)lowFilter??=prepareDraws(renderer,lowCtrl.limits,policy.material);
     return true;
+  }
+
+  const compile=renderer.compileAsync;
+  if(typeof compile==='function'&&lowCtrl){
+    renderer.compileAsync=function(scene:any,camera:any,...args:any[]){
+      if(!pipelineManaged.has(renderer)&&!(globalThis as any).__hasGuestQuality&&
+         scene?.isScene&&camera?.isPerspectiveCamera&&select(scene)){
+        return Promise.resolve();
+      }
+      return compile.call(this,scene,camera,...args);
+    };
   }
 
   const render=renderer.render;
@@ -531,16 +632,35 @@ export function installImperativeBudget(renderer:any,boot:any){
       facesThisFrame=0;
       localShadowsThisFrame=0;
       dirtyCubes.clear();
+      if(lowCtrl&&liveDraw){
+        lowBase.detailPixels=liveDraw.detailPixels;
+        lowBase.instancePixels=liveDraw.instancePixels;
+        lowBase.reflectionHz=liveDraw.reflectionHz;
+        lowBase.probeHz=liveDraw.probeHz;
+        lowBase.localLights=liveDraw.localLights;
+        lowBase.particleLayers=liveDraw.particleLayers;
+        lowCtrl.limits.localLights=liveDraw.localLights;
+        lowCtrl.limits.probeHz=liveDraw.probeHz;
+        if(liveDraw.omitDecorations!==undefined)lowCtrl.limits.omitDecorations=liveDraw.omitDecorations;
+        lowCtrl.syncBase();
+      }
       if(highCtrl)highCtrl.observe(now);
       else if(lowCtrl)lowCtrl.observe(now);
     }
     hookAuxiliaryNodes();
     const shadow=this.shadowMap,shadowEnabled=shadow?.enabled;
-    if(low){
-      if(shadow){
-        shadow.type=0;
-        if(heavyScene)shadow.enabled=false;
-      }
+    const disableShadows=low&&!!shadow&&(policy.shadowsOff||(!policy.stableShadows&&heavyScene));
+    if(low&&shadow){
+      shadow.type=0;
+      if(disableShadows)shadow.enabled=false;
+    }
+    const savedEnv=scene.environment,savedExp=this.toneMappingExposure;
+    const stripEnv=!!lowFilter&&!(globalThis as any).__hasGuestQuality&&savedEnv!=null;
+    if(stripEnv){
+      scene.environment=null;
+      const pipeScale=(this as any).__trtPipelineExp;
+      const envLift=typeof pipeScale==='number'?1.0:1.18;
+      if(envLift!==1.0)this.toneMappingExposure=savedExp*envLift;
     }
     inside++;
     if(highFilter)highFilter.enter(scene,camera);
@@ -551,7 +671,11 @@ export function installImperativeBudget(renderer:any,boot:any){
     try{
       return render.call(this,scene,camera);
     }finally{
-      if(low&&heavyScene&&shadow)shadow.enabled=shadowEnabled;
+      if(stripEnv){
+        scene.environment=savedEnv;
+        this.toneMappingExposure=savedExp;
+      }
+      if(disableShadows&&shadow)shadow.enabled=shadowEnabled;
       if(highFilter)highFilter.exit();
       else if(lowFilter){
         active.delete(this);

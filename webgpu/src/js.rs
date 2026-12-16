@@ -746,10 +746,88 @@ fn async_result(c: Ctx, r: (Result<Result<u32, String>, String>, Option<String>)
 }
 
 fn create_render_pipeline_async(c: Ctx, a: &[Value]) -> NativeResult {
+    if let (Some(page_ctx), Some(&cb)) = (rt::ctx(), a.get(1))
+        && cb.is_function(c)
+    {
+        let g = gpu()?;
+        let (prep, err) = gpu::capture(|| -> Result<Result<desc::PreparedRenderPipeline, String>, String> {
+            let spec = desc::render_pipeline(&json(c, a, 0)?)?;
+            Ok(with(|st| spec.prepare(&g.device, &st.slab, st.pipeline_cache.as_ref())))
+        });
+        let prep = match prep? {
+            Ok(p) if err.is_none() => p,
+            Ok(_) => return Ok(c.array(&[id_val(c, 0), c.str(err.as_deref().unwrap_or("pipeline error"))])),
+            Err(e) => return Ok(c.array(&[id_val(c, 0), c.str(&e)])),
+        };
+        let cb = jsc::Persistent::new(page_ctx, cb);
+        rt::spawn(
+            move || {
+                let begin = Instant::now();
+                let (pipeline, err) = gpu::capture(|| prep.compile());
+                (pipeline, err, begin.elapsed().as_nanos() as u64)
+            },
+            move |c, (pipeline, err, elapsed_ns)| {
+                let args = match err {
+                    Some(msg) => [id_val(c, 0), c.str(&msg)],
+                    None => {
+                        let id = with(|st| {
+                            st.stats.pipelines += 1;
+                            st.stats.pipeline_ns += elapsed_ns;
+                            st.slab.insert(Res::RenderPipeline(pipeline))
+                        });
+                        [id_val(c, id), c.null()]
+                    }
+                };
+                if let Err(e) = c.call(cb.get(), None, &args) {
+                    rt::report("createRenderPipelineAsync", &e);
+                }
+            },
+        );
+        return Ok(c.null());
+    }
     async_result(c, gpu::capture(|| render_pipeline(c, a)))
 }
 
 fn create_compute_pipeline_async(c: Ctx, a: &[Value]) -> NativeResult {
+    if let (Some(page_ctx), Some(&cb)) = (rt::ctx(), a.get(1))
+        && cb.is_function(c)
+    {
+        let g = gpu()?;
+        let (prep, err) = gpu::capture(|| -> Result<Result<desc::PreparedComputePipeline, String>, String> {
+            let spec = desc::compute_pipeline(&json(c, a, 0)?)?;
+            Ok(with(|st| spec.prepare(&g.device, &st.slab, st.pipeline_cache.as_ref())))
+        });
+        let prep = match prep? {
+            Ok(p) if err.is_none() => p,
+            Ok(_) => return Ok(c.array(&[id_val(c, 0), c.str(err.as_deref().unwrap_or("pipeline error"))])),
+            Err(e) => return Ok(c.array(&[id_val(c, 0), c.str(&e)])),
+        };
+        let cb = jsc::Persistent::new(page_ctx, cb);
+        rt::spawn(
+            move || {
+                let begin = Instant::now();
+                let (pipeline, err) = gpu::capture(|| prep.compile());
+                (pipeline, err, begin.elapsed().as_nanos() as u64)
+            },
+            move |c, (pipeline, err, elapsed_ns)| {
+                let args = match err {
+                    Some(msg) => [id_val(c, 0), c.str(&msg)],
+                    None => {
+                        let id = with(|st| {
+                            st.stats.pipelines += 1;
+                            st.stats.pipeline_ns += elapsed_ns;
+                            st.slab.insert(Res::ComputePipeline(pipeline))
+                        });
+                        [id_val(c, id), c.null()]
+                    }
+                };
+                if let Err(e) = c.call(cb.get(), None, &args) {
+                    rt::report("createComputePipelineAsync", &e);
+                }
+            },
+        );
+        return Ok(c.null());
+    }
     async_result(c, gpu::capture(|| compute_pipeline(c, a)))
 }
 

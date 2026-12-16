@@ -3,9 +3,11 @@
 // intersection paths, including UVs, morphs and material groups.
 import {renderPolicy, type RaycastExtension} from './policy.ts';
 import {installTransforms} from './transforms.ts';
+import {installQueries} from './geometry.ts';
 
 const g = globalThis as any;
 const installed = new WeakSet<object>();
+const sphereInstalled = new WeakSet<object>();
 const cache = new WeakMap<object, Entry>();
 const poses = new WeakMap<object, Entry>();
 const lastWeight = new WeakMap<object, number>();
@@ -140,8 +142,38 @@ export function installRaycast(THREE:any, boot:any) {
       (boot?.tune === 'stock' && boot?.accelerateRays !== true)) return;
   const original = proto._computeIntersections;
   const query = native.queryCompact ?? native.query;
+  const queryBounded = native.queryBounded;
   if (typeof original !== 'function' || typeof proto.getVertexPosition !== 'function') return;
-  const queries=renderPolicy(boot).raycast?.(native,original,n=>counts.hits+=n);
+  if (typeof native.sphere === 'function') {
+    let geoProto: any = g.THREE?.BufferGeometry?.prototype;
+    if (!geoProto) {
+      try { geoProto = Object.getPrototypeOf(new proto.constructor().geometry); } catch {}
+    }
+    const origSphere = geoProto?.computeBoundingSphere;
+    if (geoProto && typeof origSphere === 'function' && !sphereInstalled.has(geoProto)) {
+      sphereInstalled.add(geoProto);
+      geoProto.computeBoundingSphere = function (this: any) {
+        const pos = this.attributes?.position;
+        if (!this.morphAttributes?.position?.length && pos?.isBufferAttribute &&
+            !pos.isInterleavedBufferAttribute && !pos.normalized && pos.itemSize === 3 &&
+            pos.array instanceof Float32Array && pos.count > 0 && pos.count * 3 === pos.array.length &&
+            standardReaders(pos)) {
+          if (!this.boundingSphere) origSphere.call(this);
+          else {
+            const s = native.sphere(pos.array);
+            if (s) {
+              this.boundingSphere.center.set(s[0], s[1], s[2]);
+              this.boundingSphere.radius = s[3];
+              return;
+            }
+          }
+        }
+        return origSphere.call(this);
+      };
+    }
+  }
+  const raycastExt=renderPolicy(boot).raycast??(boot?.tune!=='stock'?installQueries:undefined);
+  const queries=raycastExt?.(native,original,n=>counts.hits+=n);
   const batch=queries?.batch;
   if (queries) queryStats=queries.stats;
   // Only opt into exact hit arithmetic on r187 or its pinned catalog builds.
@@ -235,8 +267,28 @@ export function installRaycast(THREE:any, boot:any) {
     // one/two-face picks pay no normal-layout checks or extra native calls.
     const normals = entry.dense > 0 && layout && !morph && !groups &&
       range.start === 0 && range.count === Infinity && hitLayout(layout, this, caster, ray, position, index);
+    let maxLocalT = Infinity;
+    if (!normals && queryBounded && elements > 4096 && typeof caster?.far === 'number' &&
+        Number.isFinite(caster.far) && caster.far >= 0) {
+      const e = this.matrixWorld?.elements;
+      if (e?.length === 16 && e[3] === 0 && e[7] === 0 && e[11] === 0 && e[15] === 1) {
+        const a0 = e[0], a1 = e[1], a2 = e[2], a4 = e[4], a5 = e[5], a6 = e[6], a8 = e[8], a9 = e[9], a10 = e[10];
+        const det = a0 * (a5 * a10 - a6 * a9) - a4 * (a1 * a10 - a2 * a9) + a8 * (a1 * a6 - a2 * a5);
+        if (Number.isFinite(det) && Math.abs(det) > 1e-12) {
+          const c0 = a5 * a10 - a6 * a9, c1 = a2 * a9 - a1 * a10, c2 = a1 * a6 - a2 * a5;
+          const c3 = a6 * a8 - a4 * a10, c4 = a0 * a10 - a2 * a8, c5 = a2 * a4 - a0 * a6;
+          const c6 = a4 * a9 - a5 * a8,  c7 = a1 * a8 - a0 * a9,  c8 = a0 * a5 - a1 * a4;
+          const frob = Math.sqrt(c0*c0 + c1*c1 + c2*c2 + c3*c3 + c4*c4 + c5*c5 + c6*c6 + c7*c7 + c8*c8) / Math.abs(det);
+          if (Number.isFinite(frob)) maxLocalT = caster.far * frob * 1.002 + 1e-4;
+        }
+      }
+    }
     const result:Uint32Array|Float64Array|number|null = normals
       ? native.queryHits(entry.id,o.x,o.y,o.z,d.x,d.y,d.z,array,index?.array ?? null,layout,normals)
+      : Number.isFinite(maxLocalT)
+      ? (morph
+          ? queryBounded(entry.id,o.x,o.y,o.z,d.x,d.y,d.z,maxLocalT,array,index?.array ?? null,morph.array,weight,relative)
+          : queryBounded(entry.id,o.x,o.y,o.z,d.x,d.y,d.z,maxLocalT,array,index?.array ?? null))
       : morph
       ? query(entry.id,o.x,o.y,o.z,d.x,d.y,d.z,array,index?.array ?? null,morph.array,weight,relative)
       : query(entry.id,o.x,o.y,o.z,d.x,d.y,d.z,array,index?.array ?? null);

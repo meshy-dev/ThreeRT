@@ -13,6 +13,8 @@ const host=globalThis as any;
 
 type Notify=(msg:Record<string,unknown>)=>void;
 
+let readingPixels=0;
+
 // The migration plan awaits this method only in already asynchronous contexts.
 // Read the GPU's tightly packed top-down rows into a GL-style bottom-up buffer.
 export async function readTargetPixels(
@@ -27,6 +29,7 @@ export async function readTargetPixels(
   const level = this.getActiveMipmapLevel();
   // Avoid leaving a thumbnail target selected during asynchronous GPU mapping.
   if (selected) this.setRenderTarget(null);
+  readingPixels++;
   try {
     if (!this.hasInitialized()) await this.init();
     const data = await this.readRenderTargetPixelsAsync(target, x, target.height - y - height,
@@ -38,8 +41,67 @@ export async function readTargetPixels(
       output.set(data.subarray(src, src + stride), row * stride);
     }
   } finally {
+    readingPixels--;
     if (selected && this.getRenderTarget() === null) this.setRenderTarget(target, currentFace, level);
   }
+}
+
+function installAsyncLivePipelines(renderer:any){
+  if(host.__boot?.tune==='stock')return;
+  const backend=renderer?.backend;
+  const origCreate=backend?.createRenderPipeline;
+  const origDraw=backend?.draw;
+  if(typeof origCreate!=='function'||typeof origDraw!=='function')return;
+  let screenFrame=0,lastScreenAt=-100,renderDepth=0;
+  const targetStats=new WeakMap<object,{frames:number;lastScreen:number}>();
+  const origRender=renderer.render;
+  if(typeof origRender==='function'){
+    renderer.render=function(scene:any,camera:any){
+      const rt=this.getRenderTarget?.()??null;
+      const topScreen=renderDepth===0&&rt===null;
+      if(rt&&typeof rt==='object'&&!scene?.isQuadMesh){
+        let st=targetStats.get(rt);
+        if(!st)targetStats.set(rt,st={frames:0,lastScreen:-1});
+        if(st.lastScreen!==screenFrame){
+          st.lastScreen=screenFrame;
+          if(st.frames<16)st.frames++;
+        }
+      }
+      renderDepth++;
+      try{
+        return origRender.call(this,scene,camera);
+      }finally{
+        renderDepth--;
+        if(topScreen){
+          const now=performance.now();
+          if(now-lastScreenAt>=4){
+            lastScreenAt=now;
+            if(screenFrame<16)screenFrame++;
+          }
+        }
+      }
+    };
+  }
+  backend.createRenderPipeline=function(renderObject:any,promises:any){
+    if(promises===null&&screenFrame>=3&&readingPixels===0){
+      const ctx=renderObject?.context;
+      const rt=ctx?.renderTarget;
+      const isFullscreen=ctx?.fullscreenPass===true||renderObject?.object?.isQuadMesh===true;
+      const isArrayCam=renderObject?.camera?.isArrayCamera===true;
+      const isCube=rt?.isCubeRenderTarget===true||renderObject?.camera?.isCubeCamera===true;
+      const isLiveTarget=!rt||rt.isPostProcessingRenderTarget===true||(targetStats.get(rt)?.frames??0)>=3;
+      const isLiveShadow=renderObject?.material?.isShadowPassMaterial===true&&renderer.shadowMap?.autoUpdate!==false;
+      if(!isFullscreen&&!isArrayCam&&!isCube&&(isLiveTarget||isLiveShadow)){
+        return origCreate.call(this,renderObject,[]);
+      }
+    }
+    return origCreate.call(this,renderObject,promises);
+  };
+  backend.draw=function(renderObject:any,info:any){
+    const pipe=renderObject?.pipeline;
+    if(pipe&&!this.get?.(pipe)?.pipeline)return;
+    return origDraw.call(this,renderObject,info);
+  };
 }
 
 function adaptUnfilterableFloatTextures(renderer:any){
@@ -185,6 +247,7 @@ export function installRenderer(post:Notify=(m)=>host.__androidPost?.(JSON.strin
     if(isPrimary){
       host.__threeRTRaster?.(renderer);
       configureDisplay(renderer);
+      installAsyncLivePipelines(renderer);
       if(typeof __DEVELOPMENT__!=='undefined'&&__DEVELOPMENT__){
         observeCompilation(renderer,host.__boot);
         observeWork(renderer,host.__boot);

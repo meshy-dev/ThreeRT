@@ -38,6 +38,41 @@ function cacheLabels(doc:Document,element:any){
 }
 
 export function installDocument(html:string, coarse=true) {
+  if(!g.requestIdleCallback) {
+    let lastRafAt=0;
+    const origRaf=g.requestAnimationFrame;
+    if(typeof origRaf==='function'){
+      g.requestAnimationFrame=function(cb:FrameRequestCallback){
+        return origRaf.call(g,(t:number)=>{lastRafAt=performance.now();return cb(t);});
+      };
+    }
+    let nextIdleId=1;
+    const idleTimers=new Map<number,any>();
+    g.requestIdleCallback=function(cb:(deadline:{didTimeout:boolean;timeRemaining:()=>number})=>void,opts?:{timeout?:number}){
+      const id=nextIdleId++;
+      const created=performance.now();
+      const maxWait=typeof opts?.timeout==='number'&&opts.timeout>0?opts.timeout:2500;
+      const poll=()=>{
+        const now=performance.now();
+        const sinceRaf=now-lastRafAt;
+        const timedOut=now-created>=maxWait;
+        if(sinceRaf<48&&!timedOut){
+          idleTimers.set(id,setTimeout(poll,Math.min(120,Math.max(32,maxWait-(now-created)))));
+          return;
+        }
+        idleTimers.delete(id);
+        const budget=timedOut&&sinceRaf<48?2:Math.min(16,Math.max(4,sinceRaf-16));
+        const start=now;
+        cb({didTimeout:timedOut,timeRemaining:()=>Math.max(0,budget-(performance.now()-start))});
+      };
+      idleTimers.set(id,setTimeout(poll,32));
+      return id;
+    };
+    g.cancelIdleCallback=function(id:number){
+      const t=idleTimers.get(id);
+      if(t!==undefined){clearTimeout(t);idleTimers.delete(id);}
+    };
+  }
   if(!g.MessageChannel) {
     class Port extends EventTarget {
       peer?:Port;
@@ -403,29 +438,21 @@ export function installDocument(html:string, coarse=true) {
       this.setAttribute('data-trt-surface','');
       return this._context;
     }
-    if(kind==='webgpu'){
-      let cfg:any,tex:any,tw=0,th=0;
-      this._kind=kind;
-      this._onResize=()=>{tex?.destroy?.();tex=null;};
-      return this._context={
-        canvas:this,
-        configure(c:any){cfg=c;tex?.destroy?.();tex=null;},
-        unconfigure(){tex?.destroy?.();tex=null;cfg=null;},
-        getConfiguration:()=>cfg??null,
-        getCurrentTexture:()=>{
-          const w=Math.max(1,this.width|0),h=Math.max(1,this.height|0);
-          if(!tex||tw!==w||th!==h){
-            tex?.destroy?.();tw=w;th=h;
-            tex=cfg.device.createTexture({size:[w,h,1],format:cfg.format,usage:cfg.usage});
-          }
-          return tex;
-        },
-      };
-    }
     const make=surfaces.contextFactories.get(kind);
     if(!make)return null;
     this._kind=kind;
-    return this._context=make(this,opts);
+    const ctx=this._context=make(this,opts);
+    if(kind==='webgpu'&&ctx&&typeof ctx.getCurrentTexture==='function'){
+      const canvas=this;
+      const origGet=ctx.getCurrentTexture.bind(ctx);
+      ctx.getCurrentTexture=function(){
+        canvas.__trtGpuDirty=true;
+        previews.watchGpu(canvas);
+        return origGet();
+      };
+      previews.watchGpu(canvas);
+    }
+    return ctx;
   };
   const ip=Object.getPrototypeOf(doc.createElement('img'));
   ip._imageId=0;
@@ -484,12 +511,13 @@ export function installDocument(html:string, coarse=true) {
   const smallCanvases=new Set<any>();
   const bitmaps=new WeakMap<any,string>();
   let sentHead:string|undefined,sentBody='';
-  let lastTime=-1e3,lastCanvasTime=-1e3;
+  let lastTime=-1e3,lastCanvasTime=-1e3,lastGpuTime=-1e3;
   function flush(time:number) {
     // Reduce bridge work on unchanged HUDs. Only the DOM, never a captured 3D frame, is sent.
     if(time-lastTime<80)return;
     const dueCanvases=smallCanvases.size>0&&time-lastCanvasTime>=160;
-    if(!mutations.dirty&&!dueCanvases&&!previews.pending)return;
+    const dueGpu=previews.hasDirtyGpu()&&time-lastGpuTime>=110;
+    if(!mutations.dirty&&!dueCanvases&&!dueGpu&&!previews.pending)return;
     lastTime=time;
     const patches=mutations.take();
     if(!patches)mutations.snapshot(()=>{
@@ -500,11 +528,17 @@ export function installDocument(html:string, coarse=true) {
         if(e.localName==='canvas'&&e._kind==='2d'){
           if(e.width*e.height<=widgetPixels)smallCanvases.add(e);
           else previews.attach(e);
+        }else if(e.localName==='canvas'&&e._kind==='webgpu'&&e!==primary){
+          previews.attach(e);
         }
       }
     });
     const images:Array<[number,string]>=[];
     if(previews.pending)previews.take(images);
+    if(dueGpu||!patches){
+      lastGpuTime=time;
+      previews.takeGpu(images);
+    }
     // A game's tiny 2D widgets (such as a radar) are independent of its GPU surface.
     if(!patches||dueCanvases){
       if(smallCanvases.size)lastCanvasTime=time;
@@ -538,7 +572,7 @@ export function installDocument(html:string, coarse=true) {
   const touch=installTouch(g,e=>active.get(e.target??0)??chosen(e.x,e.y),captures);
   g.__inputEvent=(e:any)=>{
     if(e.type==='hud-ready'){
-      mutations.invalidate();sentHead=undefined;sentBody='';lastTime=-1e3;lastCanvasTime=-1e3;
+      mutations.invalidate();sentHead=undefined;sentBody='';lastTime=-1e3;lastCanvasTime=-1e3;lastGpuTime=-1e3;
       previews.reset();
       for(const canvas of smallCanvases)bitmaps.delete(canvas);
       flush(performance.now());

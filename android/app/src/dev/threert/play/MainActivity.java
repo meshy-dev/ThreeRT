@@ -368,7 +368,7 @@ public final class MainActivity extends Activity implements Menu.Host {
             }else launch(game,msg.optBoolean("benchmark"),null);
         } else if(type.equals("overlay")){
             if(web==null){
-                web=new WebLayer(this,boot);
+                web=new WebLayer(this,boot,runtime!=null?runtime.resources():null);
                 root.addView(web);
                 web.startHud();
             }

@@ -1,5 +1,6 @@
 //! The process-wide wgpu instance/adapter/device/queue, and the error sink that turns wgpu's
 //! errors into WebGPU error scopes and `uncapturederror` events.
+use std::cell::{Cell, RefCell};
 use std::sync::{Mutex, OnceLock};
 
 use crate::fmt;
@@ -201,9 +202,28 @@ pub(crate) fn sink_wgpu(e: wgpu::Error) {
     report(kind, msg);
 }
 
+thread_local! {
+    static LOCAL_SUPPRESS: Cell<u32> = const { Cell::new(0) };
+    static LOCAL_CAPTURE: RefCell<Vec<Option<String>>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Report an error the WebGPU way: into the innermost matching error scope, else as an
 /// uncaptured error (logged, and dispatched to the page's `onuncapturederror`).
 pub fn report(kind: ErrKind, msg: String) {
+    if LOCAL_SUPPRESS.get() > 0 {
+        return;
+    }
+    let captured = LOCAL_CAPTURE.with(|stack| {
+        if let Some(slot) = stack.borrow_mut().last_mut() {
+            slot.get_or_insert_with(|| msg.clone());
+            true
+        } else {
+            false
+        }
+    });
+    if captured {
+        return;
+    }
     let mut s = sink();
     if s.suppress > 0 {
         return;
@@ -251,24 +271,29 @@ pub fn has_uncaptured() -> bool {
 
 /// Run `f` with errors swallowed (internal bookkeeping calls that may legitimately fail).
 pub fn quietly<R>(f: impl FnOnce() -> R) -> R {
-    sink().suppress += 1;
-    let r = f();
-    sink().suppress -= 1;
-    r
+    struct Guard(u32);
+    impl Drop for Guard {
+        fn drop(&mut self) { LOCAL_SUPPRESS.set(self.0); }
+    }
+    let prev = LOCAL_SUPPRESS.get();
+    LOCAL_SUPPRESS.set(prev + 1);
+    let _guard = Guard(prev);
+    f()
 }
 
-/// Run `f` inside a private validation scope; returns its result and the first error.
+/// Run `f` inside a thread-local private validation scope; returns its result and the first error.
 pub fn capture<R>(f: impl FnOnce() -> R) -> (R, Option<String>) {
-    push_scope(ErrKind::Validation);
-    push_scope(ErrKind::Internal);
-    push_scope(ErrKind::OutOfMemory);
-    let r = f();
-    let mut first = None;
-    for _ in 0..3 {
-        if let Ok(Some((_, m))) = pop_scope() {
-            first.get_or_insert(m);
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            LOCAL_CAPTURE.with(|stack| { let _ = stack.borrow_mut().pop(); });
         }
     }
+    LOCAL_CAPTURE.with(|stack| stack.borrow_mut().push(None));
+    let guard = Guard;
+    let r = f();
+    std::mem::forget(guard);
+    let first = LOCAL_CAPTURE.with(|stack| stack.borrow_mut().pop().flatten());
     (r, first)
 }
 

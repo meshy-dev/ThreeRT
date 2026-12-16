@@ -551,9 +551,75 @@ fn options<'a>(c: &'a [(&'a str, f64)]) -> wgpu::PipelineCompilationOptions<'a> 
     wgpu::PipelineCompilationOptions { constants: c, zero_initialize_workgroup_memory: true }
 }
 
+pub(crate) struct PreparedRenderPipeline {
+    spec: RenderPipelineSpec,
+    device: wgpu::Device,
+    cache: Option<wgpu::PipelineCache>,
+    layout: Option<wgpu::PipelineLayout>,
+    vertex_module: wgpu::ShaderModule,
+    fragment_module: Option<wgpu::ShaderModule>,
+}
+
+impl PreparedRenderPipeline {
+    pub(crate) fn compile(self) -> wgpu::RenderPipeline {
+        let vconst = constants(&self.spec.vertex);
+        let buffers: Vec<wgpu::VertexBufferLayout> = self
+            .spec
+            .buffers
+            .iter()
+            .map(|b| wgpu::VertexBufferLayout { array_stride: b.stride, step_mode: b.step, attributes: &b.attributes })
+            .collect();
+        let fconst = self.spec.fragment.as_ref().map(|(s, _)| constants(s)).unwrap_or_default();
+        let fragment = match (&self.spec.fragment, &self.fragment_module) {
+            (Some((s, targets)), Some(module)) => Some(wgpu::FragmentState {
+                module,
+                entry_point: s.entry.as_deref(),
+                compilation_options: options(&fconst),
+                targets,
+            }),
+            _ => None,
+        };
+        self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: self.spec.label.as_deref(),
+            layout: self.layout.as_ref(),
+            vertex: wgpu::VertexState {
+                module: &self.vertex_module,
+                entry_point: self.spec.vertex.entry.as_deref(),
+                compilation_options: options(&vconst),
+                buffers: &buffers,
+            },
+            primitive: self.spec.primitive,
+            depth_stencil: self.spec.depth_stencil.clone(),
+            multisample: self.spec.multisample,
+            fragment,
+            multiview: None,
+            cache: self.cache.as_ref(),
+        })
+    }
+}
+
 impl RenderPipelineSpec {
     pub fn create(&self, dev: &wgpu::Device, slab: &Slab) -> R<wgpu::RenderPipeline> {
         self.create_cached(dev, slab, None)
+    }
+    pub(crate) fn prepare(self, dev: &wgpu::Device, slab: &Slab, cache: Option<&wgpu::PipelineCache>) -> R<PreparedRenderPipeline> {
+        let layout = match self.layout {
+            Some(id) => Some(slab.pipeline_layout(id)?.clone()),
+            None => None,
+        };
+        let vertex_module = slab.shader(self.vertex.module)?.module.clone();
+        let fragment_module = match &self.fragment {
+            Some((s, _)) => Some(slab.shader(s.module)?.module.clone()),
+            None => None,
+        };
+        Ok(PreparedRenderPipeline {
+            spec: self,
+            device: dev.clone(),
+            cache: cache.cloned(),
+            layout,
+            vertex_module,
+            fragment_module,
+        })
     }
     pub(crate) fn create_cached(&self, dev: &wgpu::Device, slab: &Slab, cache: Option<&wgpu::PipelineCache>) -> R<wgpu::RenderPipeline> {
         let layout = match self.layout {
@@ -600,9 +666,45 @@ pub fn compute_pipeline(j: &J) -> R<ComputePipelineSpec> {
     Ok(ComputePipelineSpec { label: label(j), layout: layout_ref(j)?, stage: stage(c)? })
 }
 
+pub(crate) struct PreparedComputePipeline {
+    spec: ComputePipelineSpec,
+    device: wgpu::Device,
+    cache: Option<wgpu::PipelineCache>,
+    layout: Option<wgpu::PipelineLayout>,
+    module: wgpu::ShaderModule,
+}
+
+impl PreparedComputePipeline {
+    pub(crate) fn compile(self) -> wgpu::ComputePipeline {
+        let c = constants(&self.spec.stage);
+        self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: self.spec.label.as_deref(),
+            layout: self.layout.as_ref(),
+            module: &self.module,
+            entry_point: self.spec.stage.entry.as_deref(),
+            compilation_options: options(&c),
+            cache: self.cache.as_ref(),
+        })
+    }
+}
+
 impl ComputePipelineSpec {
     pub fn create(&self, dev: &wgpu::Device, slab: &Slab) -> R<wgpu::ComputePipeline> {
         self.create_cached(dev, slab, None)
+    }
+    pub(crate) fn prepare(self, dev: &wgpu::Device, slab: &Slab, cache: Option<&wgpu::PipelineCache>) -> R<PreparedComputePipeline> {
+        let layout = match self.layout {
+            Some(id) => Some(slab.pipeline_layout(id)?.clone()),
+            None => None,
+        };
+        let module = slab.shader(self.stage.module)?.module.clone();
+        Ok(PreparedComputePipeline {
+            spec: self,
+            device: dev.clone(),
+            cache: cache.cloned(),
+            layout,
+            module,
+        })
     }
     pub(crate) fn create_cached(&self, dev: &wgpu::Device, slab: &Slab, cache: Option<&wgpu::PipelineCache>) -> R<wgpu::ComputePipeline> {
         let layout = match self.layout {
