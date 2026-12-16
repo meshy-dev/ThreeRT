@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "id": "org.threert.lockdown",
+  "aliases": ["lockdown"],
+  "name": "Lockdown",
+  "shortName": "Lockdown",
+  "author": "ThreeRT",
+  "genre": "shooter",
+  "version": "0.1.21",
+  "entry": "app.js",
+  "resolution": 1080,
+  "cover": { "motif": "tactical" },
+  "origin": {
+    "slug": "lockdown",
+    "upstreamVersion": "v1",
+    "rank": 1,
+    "multiplayer": false,
+    "pageUrl": "https://threert.dev/",
+    "playUrl": "https://threert.dev/games/lockdown/v1/index.html",
+    "entrySha256": "3b411cc5961a7dde57cc918ab61d5342e8fddac376d61302f2803c043a66ea95",
+    "renderer": "webgpu"
+  },
+  "input": {
+    "gamepad": { "needs": ["input.buttons", "input.analog.left", "input.analog.right"] },
+    "touch": { "needs": ["input.touch"], "controls": "page" }
+  },
+  "controls": {
+    "stick": "wasd",
+    "aim": "relative",
+    "bindings": {
+      "up": "KeyW",
+      "down": "KeyS",
+      "left": "KeyA",
+      "right": "KeyD",
+      "a": "Space",
+      "b": "Escape",
+      "x": "KeyR",
+      "y": "Digit1",
+      "l1": "KeyQ",
+      "r1": "KeyE",
+      "l2": "Mouse2",
+      "r2": "Mouse0",
+      "start": "Enter"
+    }
+  },
+  "guide": {
+    "hint": "Start confirms · Left stick moves · Right stick aims · RT fires · X reloads · A jumps",
+    "start": "Use the left stick and Start (or right stick cursor + RT) to deploy into a solo wave.",
+    "rows": [
+      ["Left stick", "Move"],
+      ["Right stick", "Aim"],
+      ["RT / LT", "Fire / aim down sights"],
+      ["X", "Reload"],
+      ["A / Start", "Jump / confirm menu"],
+      ["Y", "Switch weapon"],
+      ["B", "Pause / back"]
+    ]
+  },
+  "companion": {
+    "defaultTab": "deck",
+    "deck": [
+      { "label": "Reload", "action": "KeyR" },
+      { "label": "Primary", "action": "Digit1" },
+      { "label": "Sidearm", "action": "Digit2" },
+      { "label": "Interact", "action": "KeyF" }
+    ]
+  },
+  "quality": {
+    "maxResolution": 1080,
+    "gpu": [
+      { "label": "ultra", "post": "full", "shadows": "full", "localLights": 64, "reflectionHz": 30 },
+      { "label": "high", "post": "full", "shadows": "stable", "localLights": 64, "reflectionHz": 15 },
+      { "label": "medium", "post": "inline-tonemap", "shadows": "off", "localLights": 3, "reflectionHz": 0 },
+      { "label": "low", "post": "inline-tonemap", "shadows": "off", "rasterQuality": "performance", "localLights": 0, "reflectionHz": 0 }
+    ],
+    "cpu": [
+      { "label": "full", "animDecimation": 0, "audioVoices": 32 },
+      { "label": "balanced", "animDecimation": 1, "audioVoices": 16 },
+      { "label": "lean", "animDecimation": 2, "audioVoices": 8, "deferBackgroundPreload": true }
+    ]
+  },
+  "trial": "guest"
+}

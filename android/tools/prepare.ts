@@ -33,9 +33,12 @@ async function pinMetadata(game: Entry, base: URL) {
   return { metadata: Object.fromEntries(pairs) };
 }
 
+const allowedCatalogHost = (host: string) =>
+  host.endsWith('.meshy.art') || host === 'threert.dev' || host === 'games.threert.dev';
+
 async function prepare(game: Entry) {
   const base = new URL('.', game.playUrl);
-  if (base.protocol !== 'https:' || !base.hostname.endsWith('.meshy.art')) throw Error('Invalid catalog host');
+  if (base.protocol !== 'https:' || !allowedCatalogHost(base.hostname)) throw Error('Invalid catalog host');
   const modules: Modules = {};
   const work = [game.entry];
   const html = await download(game.playUrl);

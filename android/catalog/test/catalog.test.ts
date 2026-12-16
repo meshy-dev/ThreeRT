@@ -9,24 +9,33 @@ import { entriesLock } from "../../tools/plan-cache.ts";
 
 test("every catalog game has one valid self-contained threert.json manifest and verified plan lock", () => {
   const gamesDir = join(import.meta.dirname, "..", "games");
-  const manifests = loadCatalogManifests(gamesDir);
-  assert.equal(manifests.length, 6);
+  const portsDir = join(import.meta.dirname, "..", "ports");
+  const meshyManifests = loadCatalogManifests(gamesDir);
+  const portManifests = loadCatalogManifests(portsDir);
+  assert.equal(meshyManifests.length, 5);
+  assert.equal(meshyManifests[0].origin?.slug, "neon-coast-z2eikiyl4tnx", "Neon Coast is listed first");
+  assert.equal(portManifests.length, 2);
 
-  const { catalog, hosted } = readSources();
-  assert.equal(hosted.length, 6);
+  const { catalog, hosted, manifests } = readSources();
+  assert.equal(hosted.length, 7);
+  assert.equal(catalog.games[0].slug, "neon-coast-z2eikiyl4tnx");
+  assert.ok(catalog.games.some(g => g.slug === "lockdown"));
+  assert.ok(catalog.games.some(g => g.slug === "brick-siege"));
   const solo = hosted.filter(g => !g.roomRequired);
-  assert.equal(solo.length, 5);
+  assert.equal(solo.length, 7);
 
   const lock = entriesLock(hosted);
-  assert.equal(lock.size, 5);
+  assert.equal(lock.size, 7);
 
   for (const m of manifests) {
     assert.deepEqual(validateManifestSchema(m), []);
     if (m.origin?.mode !== "external-lobby") {
       assert.ok(m.origin?.playUrl && m.origin.entrySha256 && m.entry);
-      assert.equal(versionOf(m.origin.slug, m.origin.playUrl), m.origin.upstreamVersion);
+      if (m.origin.playUrl.includes(".meshy.art/")) {
+        assert.equal(versionOf(m.origin.slug, m.origin.playUrl), m.origin.upstreamVersion);
+      }
       assert.ok((m.quality?.gpu?.length ?? 0) >= 3, `${m.id} declares a multi-step GPU quality ladder`);
-      assert.ok(m.trial?.boot?.length, `${m.id} declares a declarative trial`);
+      assert.ok(m.trial === "guest" || m.trial?.boot?.length, `${m.id} declares a declarative or guest trial`);
     }
   }
   assert.ok(catalog.games.some(g => g.slug === "showcase"));
@@ -39,7 +48,7 @@ test("no legacy tuning scripts or game-specific conditionals remain in generic r
   assert.equal(existsSync(join(androidRoot, "catalog/profiles.ts")), false, "catalog/profiles.ts deleted");
   assert.equal(existsSync(join(androidRoot, "catalog/land.json")), false, "catalog/land.json deleted");
 
-  const forbidden = /\b(demolition-derby|snowball-showdown|ent-neck|neon-air-hockey|8-seconds|neon-coast|PrevCar|NextCar|sb-touch)\b/;
+  const forbidden = /\b(demolition-derby|snowball-showdown|ent-neck|8-seconds|neon-coast|brick-siege|lockdown|PrevCar|NextCar|sb-touch)\b/;
   const genericFiles = [
     ...readdirSync(join(androidRoot, "runtime"))
       .filter(f => f.endsWith(".ts"))

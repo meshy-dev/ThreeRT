@@ -23,7 +23,7 @@ else:
 PACKAGE = "dev.threert.play"
 ACTIVITY = PACKAGE + "/.MainActivity"
 PREVIEW = "dev.threert.preview"
-CATALOG = Path(__file__).resolve().parents[1] / "catalog" / "games"
+CATALOG = Path(__file__).resolve().parents[1] / "catalog" / "sources.json"
 HEIGHTS = (540, 720, 900, 1080)
 # Native FrameBudget steps, including sizes below the launcher's lowest cap.
 AUTO_HEIGHTS = (324, 360, 414, 468, 540, 594, 648, 720, 810, 900, 990, 1080)
@@ -100,37 +100,53 @@ def options(argv=None):
     return args
 
 
+def _read_manifest_dir(directory: Path):
+    manifests = []
+    raw_blobs = []
+    for sub in sorted(p for p in directory.iterdir() if p.is_dir() and not p.name.startswith(".")):
+        mfile = sub / "threert.json"
+        if not mfile.is_file():
+            continue
+        blob = mfile.read_bytes()
+        raw_blobs.append(blob)
+        m = json.loads(blob)
+        origin = m.get("origin") or {}
+        external = origin.get("mode") == "external-lobby"
+        manifests.append(dict(
+            id=m["id"],
+            slug=origin.get("slug", m["id"]),
+            aliases=m.get("aliases", []),
+            title=m["name"],
+            version=origin.get("upstreamVersion", m["version"]),
+            entrySha256=origin.get("entrySha256", ""),
+            renderer=origin.get("renderer", "webgpu"),
+            roomRequired=external,
+            rank=origin.get("rank", 999),
+            quality=m.get("quality"),
+            hasTrial=bool(m.get("trial")),
+        ))
+    manifests.sort(key=lambda g: (g["rank"], g["id"]))
+    return manifests, raw_blobs
+
+
 def load_catalog(path: Path):
-    """Load either a directory of <slug>/threert.json manifests or a single JSON file."""
+    """Load sources.json, a directory of <slug>/threert.json manifests, or a single catalog JSON file."""
     if path.is_dir():
-        manifests = []
-        raw_blobs = []
-        for sub in sorted(p for p in path.iterdir() if p.is_dir() and not p.name.startswith(".")):
-            mfile = sub / "threert.json"
-            if not mfile.is_file():
-                continue
-            blob = mfile.read_bytes()
-            raw_blobs.append(blob)
-            m = json.loads(blob)
-            origin = m.get("origin") or {}
-            external = origin.get("mode") == "external-lobby"
-            manifests.append(dict(
-                id=m["id"],
-                slug=origin.get("slug", m["id"]),
-                aliases=m.get("aliases", []),
-                title=m["name"],
-                version=origin.get("upstreamVersion", m["version"]),
-                entrySha256=origin.get("entrySha256", ""),
-                renderer=origin.get("renderer", "webgpu"),
-                roomRequired=external,
-                rank=origin.get("rank", 999),
-                quality=m.get("quality"),
-                hasTrial=bool(m.get("trial")),
-            ))
-        manifests.sort(key=lambda g: (g["rank"], g["id"]))
+        manifests, raw_blobs = _read_manifest_dir(path)
         return {"games": manifests}, b"".join(raw_blobs)
     blob = path.read_bytes()
-    return json.loads(blob), blob
+    parsed = json.loads(blob)
+    if isinstance(parsed, dict) and isinstance(parsed.get("sources"), list) and "games" not in parsed:
+        manifests = []
+        raw_blobs = [blob]
+        for src in parsed["sources"]:
+            mdir = src.get("manifests")
+            if mdir:
+                items, blobs = _read_manifest_dir(path.parent / mdir)
+                manifests.extend(items)
+                raw_blobs.extend(blobs)
+        return {"games": manifests}, b"".join(raw_blobs)
+    return parsed, blob
 
 
 def handheld_preset(game, variant):

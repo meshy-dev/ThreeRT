@@ -28,9 +28,13 @@ test("shipped guides read declarative threert.json rows and fall back cleanly to
   assert.ok(derived.rows.some(([key]) => key === "A"));
 });
 
-test("Neon Air Hockey uses external-lobby mode and requires two signed-in players", () => {
-  const room = title("hockey");
-  assert.equal(room.pageUrl, "https://meshy.land/games/" + room.slug);
+test("external-lobby titles open in the browser without running a solo benchmark", () => {
+  const room: Game = {
+    slug: "sample-lobby",
+    title: "Sample Lobby",
+    roomRequired: true,
+    pageUrl: "https://meshy.land/games/sample-lobby",
+  };
   assert.equal(lobby(room), "meshy.land");
   assert.match(hint(room), /Two signed-in friends/);
   assert.match(guideFor(room).intro, /sign in/);

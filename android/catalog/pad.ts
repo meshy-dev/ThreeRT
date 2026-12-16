@@ -38,6 +38,7 @@ export function installPad(host: Host, game: Game) {
   };
   host.__pad = e => {
     if (trial.running || guestActive) {
+      if (e.type === "cancel") { pad.input(e); return; }
       if (e.type === "button" && !e.down) return;
       if (e.type === "axis" && Math.max(Math.abs(e.lx), Math.abs(e.ly), Math.abs(e.rx), Math.abs(e.ry)) < .2) return;
       stop("Manual input");
@@ -61,6 +62,6 @@ export function installPad(host: Host, game: Game) {
 }
 
 const host = globalThis as Host;
-if (host.__boot?.game && (host.__boot.game.controlSpec || host.__boot.game.controls || host.__boot.game.trialSpec)) {
+if (host.__boot?.game && (host.__boot.game.controlSpec || host.__boot.game.controls || host.__boot.game.trialSpec || host.__boot.game.guestTrial)) {
   installPad(host, host.__boot.game);
 }

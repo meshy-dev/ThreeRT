@@ -7,7 +7,7 @@ export const RESOLUTIONS = [540, 720, 900, 1080] as const;
 export type ResolutionHeight = typeof RESOLUTIONS[number];
 
 export const COVER_MOTIFS = [
-  "racing", "coast", "snow", "anatomy", "arena", "hockey", "arcade", "minimal",
+  "racing", "coast", "snow", "anatomy", "arena", "tactical", "siege", "arcade", "minimal",
 ] as const;
 export type CoverMotif = typeof COVER_MOTIFS[number];
 
@@ -210,7 +210,7 @@ export interface ThreeRTManifest {
   guide?: GuideSpec;
   companion?: CompanionSpec;
   quality?: QualityLadderSpec;
-  trial?: TrialSpec;
+  trial?: TrialSpec | "guest";
   pgo?: string;
 }
 
@@ -475,9 +475,9 @@ export function validateManifestSchema(raw: unknown, opts: { requireBuild?: bool
     }
   }
 
-  if (m.trial !== undefined) {
+  if (m.trial !== undefined && m.trial !== "guest") {
     if (!isRecord(m.trial) || !Array.isArray(m.trial.boot) || m.trial.boot.length === 0) {
-      problems.push("trial must be an object with a non-empty boot step array");
+      problems.push('trial must be "guest" or an object with a non-empty boot step array');
     }
   }
 
@@ -554,6 +554,6 @@ export function manifestToCatalogGame(m: ThreeRTManifest, sourceId: string, slug
     } : {}),
     ...(m.companion ? { companion: m.companion } : {}),
     ...(m.quality ? { quality: m.quality, graphics: deriveGraphicsPresets(m.quality) } : {}),
-    ...(m.trial ? { trialSpec: m.trial } : {}),
+    ...(m.trial === "guest" ? { hasTrial: true, guestTrial: true } : m.trial ? { trialSpec: m.trial, hasTrial: true } : {}),
   };
 }

@@ -77,9 +77,8 @@ export function readSources(root = import.meta.dirname) {
         hosted.push(game);
         games.push(game);
       }
-    } else {
-      for (const entry of listed) games.push({ ...entry, source: source.id });
     }
+    for (const entry of listed) games.push({ ...entry, source: source.id });
     sources.push(source);
   }
 

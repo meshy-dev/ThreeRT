@@ -1,25 +1,22 @@
 # Meshy Land catalog for ThreeRT
 
-Meshy Land is the default source of hosted projects in the Android library: it ships with the app and needs no setup. [`sources.json`](./sources.json) declares it as the build's `default` source next to the built-in sample and local files. The packaged `catalog.json` lists the sources, and each title names its source (see [Sources](../MENU.md#sources)). The five solo titles run in ThreeRT with the native WebGPU renderer. Neon Air Hockey opens a multiplayer lobby in the system browser. Local projects and the built-in scene work independently of this catalog.
+Meshy Land is the default source of hosted projects in the Android library: it ships with the app and needs no setup. [`sources.json`](./sources.json) declares it as the build's `default` source next to ThreeRT's own WebGPU games (`Lockdown`, `Brick Siege`, and the offline `Orbit Foundry` sample) and local files. The packaged `catalog.json` lists the sources, and each title names its source (see [Sources](../MENU.md#sources)). All seven hosted titles run in ThreeRT with the native WebGPU renderer, starting with Neon Coast at the front of the library. Local projects and the built-in scene work independently of this catalog.
 
 ## Selection and controls
 
 [`land.json`](./land.json) records a snapshot of the [public home page](https://meshy.land/) at **2026-12-13 12:21:29.564 UTC**. Discovery found 112 unique linked listings across the displayed categories. Two lacked a seven-day count. The script sorts by descending `playersLast7Days`, breaking ties by ascending slug, and inspects the leading titles until it finds seven verified Three.js projects. Paws Clash had 525 players and used Unity, so it was excluded from this ranking. The counts describe that snapshot of the home page. The app does not rerank at launch.
 
-| Three.js rank | Published title | Version | Players | Publisher renderer | First steps on the handheld |
+| Order | Published title | Version | Players | Source | First steps on the handheld |
 | ---: | --- | --- | ---: | --- | --- |
-| 1 | [Demolition Derby Smash](https://meshy.land/games/demolition-derby-smash-sxn37j2dlhku) | v1 | 506 | WebGPU | A enters the garage and starts an unlocked car. Steer with the left stick, accelerate with RT, brake with LT and boost with A. |
-| 2 | [Snowball Showdown](https://meshy.land/games/snowball-showdown-aziya2emdfxl) | v9 | 486 | WebGL | A starts a solo round. Move with the left stick and aim with the right. Hold RT to pack, release to throw. |
-| 3 | [ENT Neck Dissection – Surgical Anatomy](https://meshy.land/games/ent-neck-dissection-surgical-anatomy-xk34wvlnvxid) | v1 | 478 | WebGPU | A starts playback. Use the D-pad to step, X for labels, RT + right stick to orbit and LT + right stick to pan. |
-| 4 | [Neon Air Hockey](https://meshy.land/games/neon-air-hockey-b5xlkztkiiwx) | v1 | 454 | WebGPU | A opens the official lobby. Both people sign in, one hosts and the other follows the invitation. |
-| 5 | [8 Seconds](https://meshy.land/games/8-seconds-s3ynx3jy3qcg) | v5 | 445 | WebGPU | A opens the gate. Balance with the left stick or D-pad. Press A to close results and A again to retry. |
-| 6 | [Nocturna](https://meshy.land/games/nocturna-5ekur3242sm7) | v1 | 405 | WebGPU | Reserve metadata only. The APK omits this title. |
+| 1 | [Neon Coast](https://meshy.land/games/neon-coast-z2eikiyl4tnx) | v2 | — | Meshy Land | A starts a three-lap time attack. Steer with the left stick, accelerate with RT, brake with LT, drift with X and boost with Y. |
+| 2 | [Demolition Derby Smash](https://meshy.land/games/demolition-derby-smash-sxn37j2dlhku) | v1 | 506 | Meshy Land | A enters the garage and starts an unlocked car. Steer with the left stick, accelerate with RT, brake with LT and boost with A. |
+| 3 | [Snowball Showdown](https://meshy.land/games/snowball-showdown-aziya2emdfxl) | v9 | 486 | Meshy Land | A starts a solo round. Move with the left stick and aim with the right. Hold RT to pack, release to throw. |
+| 4 | [ENT Neck Dissection – Surgical Anatomy](https://meshy.land/games/ent-neck-dissection-surgical-anatomy-xk34wvlnvxid) | v1 | 478 | Meshy Land | A starts playback. Use the D-pad to step, X for labels, RT + right stick to orbit and LT + right stick to pan. |
+| 5 | [8 Seconds](https://meshy.land/games/8-seconds-s3ynx3jy3qcg) | v5 | 445 | Meshy Land | A opens the gate. Balance with the left stick or D-pad. Press A to close results and A again to retry. |
+| 6 | Lockdown | v1 | — | ThreeRT | Deploy into a solo sector wave. Move with the left stick, aim with the right stick, fire with RT and reload with X. |
+| 7 | Brick Siege | v1 | — | ThreeRT | Aim with the right stick or touch, launch projectiles with RT or A, orbit with the left stick and swap ammo with Y. |
 
-The `games` array preserves ranks 1–4. The [official Neon Air Hockey listing](https://api.meshy.ai/web/public/3d-games/games/neon-air-hockey-b5xlkztkiiwx) requires a room and two players. A public play URL does not grant a seat or supply a multiplayer host. ThreeRT leaves authentication and invitations to the official site. It does not join rooms, substitute a bot or time the lobby. The APK includes rank 5 from `supplemental` and hand-picked titles from `pinned`. Catalog refreshes keep these pins separate from the ranking.
-
-The fifth solo title is [Neon Coast](https://meshy.land/games/neon-coast-z2eikiyl4tnx) v2 by robin. Press A to start. Steer with the left stick, accelerate with RT, brake with LT, drift with X and boost with Y. Auto uses this revision's [recommended visual limits](tuning/coast.ts) and adapts pacing as you play. Without a matching profile, the same renderer chooses general adaptive limits. On Android hosts without Web Audio convolution, the reverb branch is silent and any parallel dry signal stays connected.
-
-Each profile also declares the title's `input`: whether it plays with a controller, by touch or both, and what each needs. All five solo titles and the lobby play both ways. Snowball's aim needs a right stick, so a D-pad-only device cannot play it without a touchscreen. `node android/catalog/admit.ts` prints the matrix ([Input capabilities](../INPUT.md)).
+Each `threert.json` manifest declares the title's `input` capabilities, declarative `controls` / `guide`, dual-axis `quality` ladder (`gpu` × `cpu`) and `trial` specification. All seven hosted solo titles play with a controller or by touch. Snowball Showdown and Lockdown need analog sticks in controller mode, so a D-pad-only device plays them by touch when a touchscreen is present. `node android/catalog/admit.ts` prints the matrix ([Input capabilities](../INPUT.md)).
 
 ## How a hosted project starts
 

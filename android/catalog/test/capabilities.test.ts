@@ -7,7 +7,7 @@ import {
   type Admission, type Capability, type Scheme, type TitleInput,
 } from "../capabilities.ts";
 import { cell, devices, shippedTitles } from "../admit.ts";
-import { loadCatalogManifests } from "../sources.ts";
+import { loadCatalogManifests, readSources } from "../sources.ts";
 
 /** One line of admission.tsv's input column. Shared with android/tests/AdmissionTest.java. */
 function parseInput(column: string): TitleInput | undefined {
@@ -86,8 +86,8 @@ test("every shipped title declares valid input, except a local project", () => {
 });
 
 test("controller needs follow from each threert.json manifest's bindings", () => {
-  const manifests = loadCatalogManifests(join(import.meta.dirname, "..", "games"));
-  assert.ok(manifests.length >= 6);
+  const { manifests } = readSources();
+  assert.ok(manifests.length >= 7);
   for (const manifest of manifests) {
     const slug = manifest.origin?.slug ?? manifest.id;
     const needs = manifest.input.gamepad?.needs ?? [];

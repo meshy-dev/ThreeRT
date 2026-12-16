@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "id": "org.threert.bricksiege",
+  "aliases": ["brick-siege", "siege"],
+  "name": "Brick Siege",
+  "shortName": "Brick Siege",
+  "author": "ThreeRT",
+  "genre": "strategy",
+  "version": "0.1.0",
+  "entry": "main.js",
+  "resolution": 1080,
+  "cover": { "motif": "siege" },
+  "origin": {
+    "slug": "brick-siege",
+    "upstreamVersion": "v1",
+    "rank": 2,
+    "multiplayer": false,
+    "pageUrl": "https://threert.dev/",
+    "playUrl": "https://threert.dev/games/brick-siege/v1/index.html",
+    "entrySha256": "b88cf09b42a3dec947eb8df9ae9977c3f9049391e6c37736d2daf88ee4c37816",
+    "renderer": "webgpu"
+  },
+  "input": {
+    "gamepad": { "needs": ["input.buttons"] },
+    "touch": { "needs": ["input.touch"], "controls": "page" }
+  },
+  "controls": {
+    "stick": "wasd",
+    "aim": "pointer",
+    "bindings": {
+      "up": "KeyW",
+      "down": "KeyS",
+      "left": "KeyA",
+      "right": "KeyD",
+      "a": "Space",
+      "b": "Escape",
+      "x": "KeyR",
+      "y": "Digit2",
+      "l1": "WheelDown",
+      "r1": "WheelUp",
+      "l2": "Mouse2",
+      "r2": "Mouse0",
+      "start": "Escape"
+    }
+  },
+  "guide": {
+    "hint": "Right stick aims · RT fires · Left stick orbits camera · LB / RB zooms · Y swaps ammo",
+    "start": "Select a siege stage and press RT or A to launch projectiles at weak structural joints.",
+    "rows": [
+      ["Right stick", "Aim cursor"],
+      ["RT / A", "Launch projectile"],
+      ["Left stick", "Orbit siege camera"],
+      ["LB / RB", "Zoom out / in"],
+      ["Y", "Next ammo type"],
+      ["X", "Restart stage"],
+      ["B / Start", "Pause"]
+    ]
+  },
+  "companion": {
+    "defaultTab": "deck",
+    "deck": [
+      { "label": "Ammo 1", "action": "Digit1" },
+      { "label": "Ammo 2", "action": "Digit2" },
+      { "label": "Ammo 3", "action": "Digit3" },
+      { "label": "Restart", "action": "KeyR" }
+    ]
+  },
+  "quality": {
+    "maxResolution": 1080,
+    "gpu": [
+      { "label": "ultra", "post": "full", "shadows": "full", "localLights": 8 },
+      { "label": "high", "post": "full", "shadows": "stable", "localLights": 4 },
+      { "label": "medium", "post": "full", "shadows": "stable", "localLights": 2 },
+      { "label": "low", "post": "inline-tonemap", "shadows": "off", "rasterQuality": "performance", "localLights": 1 }
+    ],
+    "cpu": [
+      { "label": "full", "animDecimation": 1, "audioVoices": 24 },
+      { "label": "balanced", "animDecimation": 2, "audioVoices": 16 },
+      { "label": "lean", "animDecimation": 4, "audioVoices": 8 }
+    ]
+  },
+  "trial": "guest"
+}

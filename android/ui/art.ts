@@ -139,30 +139,50 @@ function anatomy(c: Context) {
   }
 }
 
-function hockey(c: Context) {
-  wash(c, "#2f145c", "#6d1960");
+function tactical(c: Context) {
+  wash(c, "#141820", "#26313a");
+  for (let i = 0; i < 17; ++i) line(c, "#94ce131a", 1, i * 32, 0, i * 32, 256);
+  for (let i = 0; i < 9; ++i) line(c, "#94ce131a", 1, 0, i * 32, 512, i * 32);
   c.translate(256, 128);
-  c.transform(1, -0.3, 0.35, 0.87, 0, 0);
-  for (let i = -5; i <= 5; ++i) {
-    line(c, "#cfaffb34", 2, i * 56, -255, i * 56, 255);
-    line(c, "#cfaffb34", 2, -320, i * 56, 320, i * 56);
+  disk(c, 0, 0, 92, "#94ce1324");
+  disk(c, 0, 0, 88, "#161c22");
+  for (let i = 0; i < 4; ++i) {
+    c.rotate(tau / 4);
+    line(c, "#94ce13", 7, 0, -104, 0, -56);
+    line(c, "#ff5900", 5, 42, -74, 74, -74, 74, -42);
   }
-  line(c, "#cea8fa", 4, 0, -256, 0, 256);
-  disk(c, 0, 0, 69, "#c391f9");
-  disk(c, 0, 0, 65, "#4f175e");
-  for (const sign of [-1, 1]) {
-    const x = sign * 121;
-    const color = sign === 1 ? "#00f2ff" : "#ff4d97";
-    disk(c, x, 12, 54, "#201141");
-    disk(c, x, 0, 54, color);
-    disk(c, x, 0, 45, "#351652");
-    disk(c, x, -4, 29, color);
-    disk(c, x, -13, 26, "#fff6ff");
-    disk(c, x, -12, 22, color);
+  disk(c, 0, 0, 38, "#94ce13");
+  disk(c, 0, 0, 31, "#161c22");
+  disk(c, 0, 0, 10, "#ff5900");
+}
+
+function siege(c: Context) {
+  wash(c, "#182444", "#3d5488");
+  sparks(c, "#ffd16688");
+  c.beginPath();
+  c.arc(236, 250, 165, Math.PI * 1.12, Math.PI * 1.78);
+  c.strokeStyle = "#ffd166";
+  c.lineWidth = 7;
+  c.setLineDash([14, 12]);
+  c.stroke();
+  c.setLineDash([]);
+  disk(c, 198, 92, 16, "#ffd166");
+  const rows = [
+    [282, 186, 148, 34, "#d94e2a"],
+    [300, 150, 114, 34, "#f0643b"],
+    [318, 114, 78, 34, "#d94e2a"],
+  ] as const;
+  for (const [x, y, w, h, color] of rows) {
+    c.fillStyle = "#10172b";
+    c.fillRect(x + 5, y + 6, w, h);
+    c.fillStyle = color;
+    c.fillRect(x, y, w, h);
+    line(c, "#ffba92", 3, x + 4, y + 4, x + w - 4, y + 4);
   }
-  line(c, "#ffaac571", 24, -11, -63, 40, -26);
-  disk(c, 37, -25, 22, "#281538");
-  disk(c, 37, -32, 22, white);
+  for (const bx of [324, 350, 376]) {
+    c.fillStyle = "#f0643b";
+    c.fillRect(bx, 98, 18, 16);
+  }
 }
 
 function chrono(c: Context) {
@@ -226,7 +246,8 @@ function paint(c: Context, slugOrMotif: string) {
     case "coast": coast(c); break;
     case "snow": snow(c); break;
     case "anatomy": anatomy(c); break;
-    case "hockey": hockey(c); break;
+    case "tactical": tactical(c); break;
+    case "siege": siege(c); break;
     case "arena": chrono(c); break;
     case "open":
       wash(c, "#242933", "#303540");

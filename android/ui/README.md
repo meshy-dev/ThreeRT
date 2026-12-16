@@ -7,7 +7,7 @@ On a single screen the library is a grid. On a dual-screen handheld the second s
 | Input | Library action |
 |---|---|
 | D-pad, left stick or tap | Select a title. The orange border and title show focus. Tap the selected tile again to open it. |
-| **A**, Start or **Play** | Launch in native ThreeRT. **Lobby** opens the [official Neon Air Hockey page](https://meshy.land/games/neon-air-hockey-b5xlkztkiiwx) in your browser. It takes two signed-in friends. **Browse** opens Android Files. |
+| **A**, Start or **Play** | Launch in native ThreeRT. **Lobby** opens an external multiplayer title's official lobby page in your browser when applicable. **Browse** opens Android Files. |
 | **X** or **Controls** | Read the selected title's instructions. Change titles with the D-pad while the guide is open. Press **X**, **B** or tap **Library** to close it. |
 | **Select** or **Graphics** | Cycle Auto, Quality and Performance. In Controls, tap a mode to select it directly. Changes are saved immediately. |
 | **L1** and **R1** | Move to the previous or next page of titles. |

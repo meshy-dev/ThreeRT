@@ -536,7 +536,70 @@ pub struct State {
     pub letter_spacing: f64,
     pub word_spacing: f64,
     pub kerning: bool,
-    pub clip: Option<Mask>,
+    pub clip: Option<ClipState>,
+}
+
+#[derive(Clone)]
+pub struct ClipState {
+    pub mask: Rc<Mask>,
+    /// Tight active device-space clip bounds `[x0, y0, x1, y1]`.
+    pub bounds: [u32; 4],
+    /// Superset device-space bounds `[x0, y0, x1, y1]` where `mask` may contain non-zero bytes.
+    pub dirty: [u32; 4],
+}
+
+impl ClipState {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.bounds[0] >= self.bounds[2] || self.bounds[1] >= self.bounds[3]
+    }
+}
+
+fn path_device_bounds(path: &tiny_skia::Path, width: u32, height: u32) -> [u32; 4] {
+    let b = path.bounds();
+    if !b.left().is_finite() || !b.top().is_finite() || !b.right().is_finite() || !b.bottom().is_finite() {
+        return [0, 0, 0, 0];
+    }
+    let w = width as i64;
+    let h = height as i64;
+    let x0 = (b.left().floor() as i64 - 2).clamp(0, w) as u32;
+    let y0 = (b.top().floor() as i64 - 2).clamp(0, h) as u32;
+    let x1 = (b.right().ceil() as i64 + 2).clamp(0, w) as u32;
+    let y1 = (b.bottom().ceil() as i64 + 2).clamp(0, h) as u32;
+    if x0 >= x1 || y0 >= y1 {
+        [0, 0, 0, 0]
+    } else {
+        [x0, y0, x1, y1]
+    }
+}
+
+fn intersect_bounds(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = a[2].min(b[2]);
+    let y1 = a[3].min(b[3]);
+    if x0 >= x1 || y0 >= y1 {
+        [0, 0, 0, 0]
+    } else {
+        [x0, y0, x1, y1]
+    }
+}
+
+fn clear_mask_rect(mask: &mut Mask, rect: [u32; 4]) {
+    let stride = mask.width() as usize;
+    let height = mask.height() as usize;
+    let x0 = (rect[0] as usize).min(stride);
+    let x1 = (rect[2] as usize).min(stride);
+    let y0 = (rect[1] as usize).min(height);
+    let y1 = (rect[3] as usize).min(height);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let data = mask.data_mut();
+    for y in y0..y1 {
+        let row = y * stride;
+        data[row + x0..row + x1].fill(0);
+    }
 }
 
 impl State {
@@ -587,6 +650,7 @@ pub struct Canvas {
     pub stack: Vec<State>,
     pub path: Path,
     pub dirty: bool,
+    mask_pool: Vec<(Mask, [u32; 4])>,
 }
 
 fn color_from_rgba(rgba: [f64; 4], alpha_mul: f64) -> Color {
@@ -596,13 +660,48 @@ fn color_from_rgba(rgba: [f64; 4], alpha_mul: f64) -> Color {
 
 impl Canvas {
     pub fn new(width: u32, height: u32) -> Self {
-        Self { width, height, state: State::default(), stack: Vec::new(), path: Path::default(), dirty: false }
+        Self { width, height, state: State::default(), stack: Vec::new(), path: Path::default(), dirty: false, mask_pool: Vec::new() }
+    }
+
+    #[inline]
+    fn clip_mask(&self) -> Option<&Mask> {
+        self.state.clip.as_ref().map(|c| c.mask.as_ref())
+    }
+
+    #[inline]
+    fn clip_empty(&self) -> bool {
+        self.state.clip.as_ref().is_some_and(ClipState::is_empty)
+    }
+
+    fn recycle_clip(&mut self, clip: Option<ClipState>) {
+        if let Some(c) = clip {
+            if self.mask_pool.len() < 4 && c.mask.width() == self.width && c.mask.height() == self.height {
+                if let Ok(mask) = Rc::try_unwrap(c.mask) {
+                    self.mask_pool.push((mask, c.dirty));
+                }
+            }
+        }
+    }
+
+    fn acquire_clean_mask(&mut self) -> Option<Mask> {
+        while let Some((mut mask, dirty)) = self.mask_pool.pop() {
+            if mask.width() == self.width && mask.height() == self.height {
+                clear_mask_rect(&mut mask, dirty);
+                return Some(mask);
+            }
+        }
+        Mask::new(self.width, self.height)
     }
 
     pub fn reset(&mut self, pixels: &mut [u8]) {
         pixels.fill(0);
+        let old_clip = self.state.clip.take();
+        self.recycle_clip(old_clip);
+        let drained: Vec<Option<ClipState>> = self.stack.drain(..).map(|mut s| s.clip.take()).collect();
+        for c in drained {
+            self.recycle_clip(c);
+        }
         self.state = State::default();
-        self.stack.clear();
         self.path.clear();
         self.dirty = true;
     }
@@ -613,7 +712,8 @@ impl Canvas {
 
     pub fn restore(&mut self) {
         if let Some(prev) = self.stack.pop() {
-            self.state = prev;
+            let old_clip = std::mem::replace(&mut self.state, prev).clip;
+            self.recycle_clip(old_clip);
         }
     }
 
@@ -675,6 +775,9 @@ impl Canvas {
     }
 
     pub fn fill(&mut self, pixels: &mut [u8], path2d: Option<&Path>, even_odd: bool) {
+        if self.clip_empty() {
+            return;
+        }
         let Some(mut pm) = PixmapMut::from_bytes(pixels, self.width, self.height) else { return };
         let opaque_solid = !even_odd
             && self.state.blend == BlendMode::SourceOver
@@ -687,7 +790,7 @@ impl Canvas {
             };
             if let Some(rects) = rects {
                 if let Some(sp) = self.make_paint(&self.state.fill, self.state.alpha) {
-                    let clip = self.state.clip.as_ref();
+                    let clip = self.clip_mask();
                     for rect in rects {
                         pm.fill_rect(rect, &sp, Transform::identity(), clip);
                     }
@@ -703,12 +806,15 @@ impl Canvas {
         let Some(path) = path else { return };
         let rule = if even_odd { FillRule::EvenOdd } else { FillRule::Winding };
         if let Some(sp) = self.make_paint(&self.state.fill, self.state.alpha) {
-            pm.fill_path(&path, &sp, rule, Transform::identity(), self.state.clip.as_ref());
+            pm.fill_path(&path, &sp, rule, Transform::identity(), self.clip_mask());
             self.dirty = true;
         }
     }
 
     pub fn stroke(&mut self, pixels: &mut [u8], path2d: Option<&Path>) {
+        if self.clip_empty() {
+            return;
+        }
         let Some(mut pm) = PixmapMut::from_bytes(pixels, self.width, self.height) else { return };
         let path = match path2d {
             Some(p) => p.to_skia(Some(&self.state.ctm)),
@@ -724,7 +830,7 @@ impl Canvas {
             stroke.width *= scale;
         }
         if let Some(sp) = self.make_paint(&self.state.stroke, self.state.alpha) {
-            pm.stroke_path(&path, &sp, &stroke, Transform::identity(), self.state.clip.as_ref());
+            pm.stroke_path(&path, &sp, &stroke, Transform::identity(), self.clip_mask());
             self.dirty = true;
         }
     }
@@ -739,11 +845,42 @@ impl Canvas {
         };
         let Some(path) = path else { return };
         let rule = if even_odd { FillRule::EvenOdd } else { FillRule::Winding };
-        if let Some(mask) = self.state.clip.as_mut() {
-            mask.intersect_path(&path, rule, true, Transform::identity());
-        } else if let Some(mut mask) = Mask::new(self.width, self.height) {
-            mask.fill_path(&path, rule, true, Transform::identity());
-            self.state.clip = Some(mask);
+        let pb = path_device_bounds(&path, self.width, self.height);
+        if let Some(prev) = self.state.clip.take() {
+            let next_bounds = intersect_bounds(prev.bounds, pb);
+            if next_bounds[0] >= next_bounds[2] || next_bounds[1] >= next_bounds[3] {
+                self.recycle_clip(Some(prev));
+                if let Some(mask) = self.acquire_clean_mask() {
+                    self.state.clip = Some(ClipState { mask: Rc::new(mask), bounds: [0, 0, 0, 0], dirty: [0, 0, 0, 0] });
+                }
+                return;
+            }
+            match Rc::try_unwrap(prev.mask) {
+                Ok(mut mask) => {
+                    mask.intersect_path(&path, rule, true, Transform::identity());
+                    self.state.clip = Some(ClipState { mask: Rc::new(mask), bounds: next_bounds, dirty: prev.dirty });
+                }
+                Err(shared_mask) => {
+                    if let Some(mut mask) = self.acquire_clean_mask() {
+                        let stride = self.width as usize;
+                        let x0 = prev.bounds[0] as usize;
+                        let x1 = prev.bounds[2] as usize;
+                        let src = shared_mask.data();
+                        let dst = mask.data_mut();
+                        for y in (prev.bounds[1] as usize)..(prev.bounds[3] as usize) {
+                            let row = y * stride;
+                            dst[row + x0..row + x1].copy_from_slice(&src[row + x0..row + x1]);
+                        }
+                        mask.intersect_path(&path, rule, true, Transform::identity());
+                        self.state.clip = Some(ClipState { mask: Rc::new(mask), bounds: next_bounds, dirty: prev.bounds });
+                    }
+                }
+            }
+        } else if let Some(mut mask) = self.acquire_clean_mask() {
+            if pb[0] < pb[2] && pb[1] < pb[3] {
+                mask.fill_path(&path, rule, true, Transform::identity());
+            }
+            self.state.clip = Some(ClipState { mask: Rc::new(mask), bounds: pb, dirty: pb });
         }
     }
 
@@ -778,14 +915,14 @@ impl Canvas {
     }
 
     pub fn fill_rect(&mut self, pixels: &mut [u8], x: f64, y: f64, w: f64, h: f64) {
-        if ![x, y, w, h].iter().all(|v| v.is_finite()) || w == 0.0 || h == 0.0 {
+        if ![x, y, w, h].iter().all(|v| v.is_finite()) || w == 0.0 || h == 0.0 || self.clip_empty() {
             return;
         }
         if self.state.ctm.b == 0.0 && self.state.ctm.c == 0.0 {
             let Some(rect) = self.axis_rect(x, y, w, h) else { return };
             let Some(mut pm) = PixmapMut::from_bytes(pixels, self.width, self.height) else { return };
             if let Some(sp) = self.make_paint(&self.state.fill, self.state.alpha) {
-                pm.fill_rect(rect, &sp, Transform::identity(), self.state.clip.as_ref());
+                pm.fill_rect(rect, &sp, Transform::identity(), self.clip_mask());
                 self.dirty = true;
             }
             return;
@@ -795,13 +932,13 @@ impl Canvas {
         let Some(sk) = p.to_skia(None) else { return };
         let Some(mut pm) = PixmapMut::from_bytes(pixels, self.width, self.height) else { return };
         if let Some(sp) = self.make_paint(&self.state.fill, self.state.alpha) {
-            pm.fill_path(&sk, &sp, FillRule::Winding, Transform::identity(), self.state.clip.as_ref());
+            pm.fill_path(&sk, &sp, FillRule::Winding, Transform::identity(), self.clip_mask());
             self.dirty = true;
         }
     }
 
     pub fn stroke_rect(&mut self, pixels: &mut [u8], x: f64, y: f64, w: f64, h: f64) {
-        if ![x, y, w, h].iter().all(|v| v.is_finite()) || (w == 0.0 && h == 0.0) {
+        if ![x, y, w, h].iter().all(|v| v.is_finite()) || (w == 0.0 && h == 0.0) || self.clip_empty() {
             return;
         }
         let mut p = Path::default();
@@ -814,13 +951,13 @@ impl Canvas {
             stroke.width *= scale;
         }
         if let Some(sp) = self.make_paint(&self.state.stroke, self.state.alpha) {
-            pm.stroke_path(&sk, &sp, &stroke, Transform::identity(), self.state.clip.as_ref());
+            pm.stroke_path(&sk, &sp, &stroke, Transform::identity(), self.clip_mask());
             self.dirty = true;
         }
     }
 
     pub fn clear_rect(&mut self, pixels: &mut [u8], x: f64, y: f64, w: f64, h: f64) {
-        if ![x, y, w, h].iter().all(|v| v.is_finite()) || w == 0.0 || h == 0.0 {
+        if ![x, y, w, h].iter().all(|v| v.is_finite()) || w == 0.0 || h == 0.0 || self.clip_empty() {
             return;
         }
         if self.state.ctm.b == 0.0 && self.state.ctm.c == 0.0 {
@@ -838,7 +975,7 @@ impl Canvas {
             let Some(mut pm) = PixmapMut::from_bytes(pixels, self.width, self.height) else { return };
             let mut sp = SkPaint { anti_alias: false, blend_mode: BlendMode::Clear, ..Default::default() };
             sp.set_color(Color::TRANSPARENT);
-            pm.fill_rect(rect, &sp, Transform::identity(), self.state.clip.as_ref());
+            pm.fill_rect(rect, &sp, Transform::identity(), self.clip_mask());
             self.dirty = true;
             return;
         }
@@ -848,7 +985,7 @@ impl Canvas {
         let Some(mut pm) = PixmapMut::from_bytes(pixels, self.width, self.height) else { return };
         let mut sp = SkPaint { anti_alias: false, blend_mode: BlendMode::Clear, ..Default::default() };
         sp.set_color(Color::TRANSPARENT);
-        pm.fill_path(&sk, &sp, FillRule::Winding, Transform::identity(), self.state.clip.as_ref());
+        pm.fill_path(&sk, &sp, FillRule::Winding, Transform::identity(), self.clip_mask());
         self.dirty = true;
     }
 
@@ -998,11 +1135,46 @@ impl Canvas {
 
     #[allow(clippy::too_many_arguments)]
     pub fn draw_image(&mut self, pixels: &mut [u8], src_data: &[u8], iw: u32, ih: u32, sx: f64, sy: f64, sw: f64, sh: f64, dx: f64, dy: f64, dw: f64, dh: f64) {
-        let Some(mut pm) = PixmapMut::from_bytes(pixels, self.width, self.height) else { return };
-        let Some(src_pm) = PixmapRef::from_bytes(src_data, iw, ih) else { return };
-        if sw <= 0.0 || sh <= 0.0 || dw == 0.0 || dh == 0.0 {
+        if sw <= 0.0 || sh <= 0.0 || dw == 0.0 || dh == 0.0 || self.clip_empty() {
             return;
         }
+        let Some(inv) = self.state.ctm.invert() else { return };
+        let (mut rx, mut rw) = if dw >= 0.0 { (dx, dw) } else { (dx + dw, -dw) };
+        let (mut ry, mut rh) = if dh >= 0.0 { (dy, dh) } else { (dy + dh, -dh) };
+        let dev_bounds = match self.state.clip.as_ref() {
+            Some(c) => [c.bounds[0] as f64, c.bounds[1] as f64, c.bounds[2] as f64, c.bounds[3] as f64],
+            None => [0.0, 0.0, self.width as f64, self.height as f64],
+        };
+        let vx0 = dev_bounds[0] - 2.0;
+        let vy0 = dev_bounds[1] - 2.0;
+        let vx1 = dev_bounds[2] + 2.0;
+        let vy1 = dev_bounds[3] + 2.0;
+        let corners = [
+            inv.apply(vx0, vy0),
+            inv.apply(vx1, vy0),
+            inv.apply(vx0, vy1),
+            inv.apply(vx1, vy1),
+        ];
+        let u_min_x = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        let u_max_x = corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+        let u_min_y = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        let u_max_y = corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+        if u_min_x.is_finite() && u_max_x.is_finite() && u_min_y.is_finite() && u_max_y.is_finite() {
+            let x0 = rx.max(u_min_x);
+            let y0 = ry.max(u_min_y);
+            let x1 = (rx + rw).min(u_max_x);
+            let y1 = (ry + rh).min(u_max_y);
+            if x0 >= x1 || y0 >= y1 {
+                return;
+            }
+            rx = x0;
+            ry = y0;
+            rw = x1 - x0;
+            rh = y1 - y0;
+        }
+        let Some(rect) = Rect::from_xywh(rx as f32, ry as f32, rw as f32, rh as f32) else { return };
+        let Some(mut pm) = PixmapMut::from_bytes(pixels, self.width, self.height) else { return };
+        let Some(src_pm) = PixmapRef::from_bytes(src_data, iw, ih) else { return };
         let scale_x = dw / sw;
         let scale_y = dh / sh;
         let pat_tr = self.state.ctm.concat(&Mat {
@@ -1020,10 +1192,8 @@ impl Canvas {
             anti_alias: true,
             ..Default::default()
         };
-        let (rx, rw) = if dw >= 0.0 { (dx, dw) } else { (dx + dw, -dw) };
-        let (ry, rh) = if dh >= 0.0 { (dy, dh) } else { (dy + dh, -dh) };
-        let Some(rect) = Rect::from_xywh(rx as f32, ry as f32, rw as f32, rh as f32) else { return };
-        pm.fill_rect(rect, &paint, self.state.ctm.to_skia(), self.state.clip.as_ref());
+        let clip = self.clip_mask();
+        pm.fill_rect(rect, &paint, self.state.ctm.to_skia(), clip);
         self.dirty = true;
     }
 
@@ -1138,5 +1308,48 @@ mod tests {
         assert!(min_x < max_x, "expected rendered glyph pixels");
         let mid = (min_x + max_x) as f64 * 0.5;
         assert!((mid - 64.0).abs() <= 3.0, "expected centered glyph near x=64, got bounds {min_x}..={max_x} (mid={mid})");
+    }
+
+    #[test]
+    fn clipped_affine_draw_image_matches_full_mask_and_recycles_cleanly() {
+        let (w, h) = (512u32, 512u32);
+        let (iw, ih) = (256u32, 256u32);
+        let mut src = vec![0u8; (iw * ih * 4) as usize];
+        for y in 0..ih {
+            for x in 0..iw {
+                let i = ((y * iw + x) * 4) as usize;
+                src[i] = (x & 255) as u8;
+                src[i + 1] = (y & 255) as u8;
+                src[i + 2] = ((x ^ y) & 255) as u8;
+                src[i + 3] = 255;
+            }
+        }
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        let mut cv = Canvas::new(w, h);
+
+        // Two non-overlapping clipped affine triangles reusing the pooled mask across save/restore.
+        for &(tx, ty) in &[(60.0, 70.0), (280.0, 310.0)] {
+            cv.save();
+            cv.path.clear();
+            cv.path.move_to(&IDENTITY, tx, ty);
+            cv.path.line_to(&IDENTITY, tx + 48.0, ty + 12.0);
+            cv.path.line_to(&IDENTITY, tx + 18.0, ty + 64.0);
+            cv.path.close();
+            cv.clip(None, false);
+            cv.state.ctm = Mat { a: 0.92, b: 0.18, c: -0.14, d: 1.05, tx: tx - 30.0, ty: ty - 25.0 };
+            cv.draw_image(&mut pixels, &src, iw, ih, 0.0, 0.0, iw as f64, ih as f64, 0.0, 0.0, iw as f64, ih as f64);
+            cv.restore();
+        }
+        assert_eq!(cv.mask_pool.len(), 1, "expected clip mask to recycle into pool on restore");
+
+        // Pixels outside both triangle bounding boxes must remain strictly transparent.
+        for y in 160..280 {
+            for x in 0..w {
+                assert_eq!(pixels[((y * w + x) * 4 + 3) as usize], 0, "unexpected leaked mask alpha at ({x}, {y})");
+            }
+        }
+        // Pixels well inside both triangles must be opaque.
+        assert_eq!(pixels[((90 * w + 82) * 4 + 3) as usize], 255);
+        assert_eq!(pixels[((330 * w + 302) * 4 + 3) as usize], 255);
     }
 }

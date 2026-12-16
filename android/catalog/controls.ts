@@ -14,6 +14,7 @@ export type Game = {
   controlSpec?: ControlsSpec;
   controls?: Record<string, string>;
   trialSpec?: TrialSpec;
+  guestTrial?: boolean;
 };
 
 export function visible(selector: string): HTMLElement | undefined {
@@ -224,7 +225,8 @@ export class Controller {
   }
 
   private isRelativeAim(): boolean {
-    return this.spec.aim === "relative" || (typeof this.spec.aim === "object" && this.spec.aim.mode === "touch-zone");
+    if (typeof this.spec.aim === "object" && this.spec.aim.mode === "touch-zone") return true;
+    return this.spec.aim === "relative" && !!document.pointerLockElement;
   }
 
   private advance = () => {
@@ -234,6 +236,10 @@ export class Controller {
     const dt = Math.max(0, Math.min(50, t - this.t)) * .001;
     this.t = t;
     if (this.isRelativeAim()) {
+      if (this.cursor) {
+        this.cursor.remove();
+        this.cursor = undefined;
+      }
       this.look(this.vx * dt * 540, this.vy * dt * 420);
     } else {
       this.move(this.x + this.vx * dt * .75, this.y + this.vy * dt * .75 * innerWidth / innerHeight);
@@ -293,7 +299,7 @@ export class Controller {
 
   private pointer(kind: "down" | "move" | "up" | "cancel", button: number, dx = 0, dy = 0) {
     const clientX = this.x * innerWidth, clientY = this.y * innerHeight;
-    const target = this.capture ?? document.elementFromPoint?.(clientX, clientY) ?? document.querySelector("canvas");
+    const target = (document.pointerLockElement as Element | null) ?? this.capture ?? document.elementFromPoint?.(clientX, clientY) ?? document.querySelector("canvas");
     if (!target) return;
     const bit = button === 0 ? 1 : 2;
     if (kind === "down") {

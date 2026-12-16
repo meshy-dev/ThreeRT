@@ -16,7 +16,9 @@
       "id": "threert",
       "name": "ThreeRT",
       "kind": "builtin",
-      "description": "A sample scene that runs offline.",
+      "url": "https://threert.dev/",
+      "manifests": "ports",
+      "description": "WebGPU games and sample scenes built for ThreeRT.",
       "games": [
         {"slug": "showcase", "title": "Orbit Foundry", "genre": "Sample", "author": "ThreeRT",
          "hint": "Left stick or drag to orbit · A changes the light", "badge": "Offline",
