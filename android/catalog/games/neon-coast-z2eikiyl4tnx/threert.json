@@ -58,11 +58,11 @@
   "quality": {
     "gpu": [
       { "label": "ultra", "post": "full", "shadows": "full", "localLights": 8, "reflectionHz": 60, "probeHz": 15, "detailPixels": 4, "instancePixels": 6 },
-      { "label": "high", "post": "inline-tonemap", "exposure": 1.55, "shadows": "stable", "localLights": 4, "reflectionHz": 15, "probeHz": 0, "detailPixels": 8, "instancePixels": 10 },
-      { "label": "medium", "post": "inline-tonemap", "exposure": 0.92, "shadows": "off", "rasterQuality": "performance", "localLights": 2, "reflectionHz": 0, "probeHz": 0, "detailPixels": 12, "instancePixels": 16, "particleLayers": 1.5,
+      { "label": "high", "post": "inline-tonemap", "exposure": 0.95, "shadows": "stable", "localLights": 4, "reflectionHz": 15, "probeHz": 0, "detailPixels": 8, "instancePixels": 10 },
+      { "label": "medium", "post": "inline-tonemap", "exposure": 0.78, "shadows": "off", "rasterQuality": "performance", "localLights": 2, "reflectionHz": 0, "probeHz": 0, "detailPixels": 12, "instancePixels": 16, "particleLayers": 1.5,
         "shaderFastMath": true,
         "omitObjects": ["roof plant", "roof turbines", "cords", "alley fittings", "gulls", "pennants", "coast fittings", "roof lights", "steam", "fires"] },
-      { "label": "low", "post": "inline-tonemap", "exposure": 0.92, "shadows": "off", "rasterQuality": "performance", "localLights": 2, "reflectionHz": 0, "probeHz": 0, "detailPixels": 21, "instancePixels": 26, "particleLayers": 0.7,
+      { "label": "low", "post": "inline-tonemap", "exposure": 0.78, "shadows": "off", "rasterQuality": "performance", "localLights": 2, "reflectionHz": 0, "probeHz": 0, "detailPixels": 21, "instancePixels": 26, "particleLayers": 0.7,
         "geometryLod": { "ratio": 0.15, "tolerance": 0.006, "minIndices": 420 }, "shaderFastMath": true,
         "omitObjects": ["roof plant", "roof turbines", "cords", "alley fittings", "gulls", "flags", "pennants", "coast fittings", "facade trims", "roof lights", "steam", "fires", "lamp beams", "wall lanterns"] }
     ]

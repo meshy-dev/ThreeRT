@@ -5,6 +5,7 @@ import * as TSL from 'three/src/Three.TSL.js';
 import {clusterIndices} from '../../raster/js/clusters.ts';
 import {visibleInstances} from '../../raster/js/instances.ts';
 import {unlitColor} from '../../raster/js/unlit.ts';
+import {mobileTone} from '../../raster/js/tone.ts';
 import {prepareDraws,primeEffects} from '../runtime/draw-budget.ts';
 import {simplifyBaseLayer,simplifyProceduralPhysical} from '../runtime/base-layer.ts';
 
@@ -75,6 +76,44 @@ test('heavy procedural base layers retain the authored mask, overlay and emissio
   assert.equal(simplifyBaseLayer({...source,colorNode:sampled},object),false);
   for(const change of [{transparent:true},{maskNode:{}},{positionNode:{}},{map:{}}])
     assert.equal(simplifyBaseLayer({...source,...change},object),false);
+});
+
+test('mobileTone binds r187 TSL mix weights and split-tone grading in correct operand order',()=>{
+  const exposure=TSL.uniform(1.5);
+  const grade={
+    tint:TSL.uniform(new THREE.Vector3(1.02,1.0,0.97)),
+    luma:TSL.uniform(new THREE.Vector3(0.2126,0.7152,0.0722)),
+    saturation:TSL.uniform(1.08),
+    contrast:TSL.uniform(1.10),
+    shadows:TSL.uniform(new THREE.Vector3(-0.035,0.01,0.045)),
+    highlights:TSL.uniform(new THREE.Vector3(0.045,0.015,-0.035)),
+  };
+  const opaqueIn={
+    isRenderOutputNode:true,
+    outputColorSpace:'srgb',
+    premultipliedAlpha:false,
+    getToneMapping:()=>4,
+    colorNode:TSL.vec4(0.18,0.07,0.16,1.0),
+  };
+  const opaqueOut=mobileTone(opaqueIn,exposure,true,grade);
+  assert.notEqual(opaqueOut,opaqueIn);
+  const mixes:any[]=[];
+  const seen=new Set<any>();
+  const visit=(n:any)=>{
+    if(!n||typeof n!=='object'||seen.has(n))return;
+    seen.add(n);
+    if(n.method==='mix')mixes.push(n);
+    if(typeof n.getChildren==='function')for(const c of n.getChildren())visit(c);
+  };
+  visit(opaqueOut);
+  assert.equal(mixes.length,2);
+  assert.equal(mixes[0].cNode,grade.saturation);
+  assert.equal(mixes[1].aNode,grade.shadows);
+  assert.equal(mixes[1].bNode,grade.highlights);
+
+  const straightIn={...opaqueIn,colorNode:TSL.vec4(0.18,0.07,0.16,0.35)};
+  const straightOut=mobileTone(straightIn,exposure,false,grade);
+  assert.notEqual(straightOut,straightIn);
 });
 
 test('declarative omitDecorations supports exact names, prefix wildcards and live gpuLevel updates',()=>{

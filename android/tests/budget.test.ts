@@ -126,15 +126,19 @@ test('reuses only the active, previously generated environment target',()=>{
   let captures=0;
   const generator:any={_renderer:renderer,fromScene(){captures++;return target;}};
   installEnvironment(generator);
-  const sky={};
+  const sky:any={children:[{sunPosition:{value:{x:0,y:0.65,z:0.76}}}]};
   const bake=(s:object)=>generator.fromScene(s,0,.1,100,{renderTarget:target});
   bake(sky);pipeline.render();bake(sky);bake(sky);
   assert.equal(captures,1);
+  // A significant sun elevation shift (e.g. afternoon boot -> night gameplay) triggers a fresh PMREM bake.
+  sky.children[0].sunPosition.value={x:-0.98,y:-0.10,z:0.18};
+  bake(sky);bake(sky);
+  assert.equal(captures,2);
   scene.environment={isPMREMTexture:true};
   bake(sky);
   scene.environment=environment;
   bake({});
-  assert.equal(captures,3);
+  assert.equal(captures,4);
 });
 
 test('only a fully captured probe reuses its own prefilter, through material changes',()=>{
@@ -567,4 +571,52 @@ test('an imperative low tier preserves the original shadow filter across recover
     assert.equal(renderer.shadowMap.enabled,true);
   }
   assert.deepEqual(states,[[true,2],[true,0],[false,0],[true,2]]);
+});
+
+test('extractPassExposure handles motion-blur velocity MRT taps and extracts live post-tonemap grade',()=>{
+  const {pass}=mock();
+  const colorTex={isTextureNode:true,isPassTextureNode:true,passNode:pass};
+  const velocityTex={isTextureNode:true,isPassTextureNode:true,passNode:pass};
+  pass._textureNodes={output:colorTex,velocity:velocityTex};
+  const expUniform={isNode:true,isUniformNode:true,type:'UniformNode',value:1.63};
+  const tapWeight={isNode:true,type:'ConstNode',value:0.25};
+  const colorBranch={isNode:true,type:'OperatorNode',op:'*',aNode:colorTex,bNode:expUniform,getChildren:()=>[colorTex,expUniform]};
+  const velWeight={isNode:true,type:'OperatorNode',op:'+',aNode:velocityTex,bNode:tapWeight,getChildren:()=>[velocityTex,tapWeight]};
+  const tapA={isNode:true,type:'OperatorNode',op:'*',aNode:colorBranch,bNode:velWeight,getChildren:()=>[colorBranch,velWeight]};
+  const tapB={isNode:true,type:'OperatorNode',op:'*',aNode:colorBranch,bNode:tapWeight,getChildren:()=>[colorBranch,tapWeight]};
+  const blurred={isNode:true,type:'OperatorNode',op:'+',aNode:tapA,bNode:tapB,getChildren:()=>[tapA,tapB]};
+  const traa={isNode:true,isTRAANode:true,type:'TRAANode',beautyNode:blurred,getChildren:()=>[]};
+  const renderOut={isNode:true,isRenderOutputNode:true,colorNode:traa,getToneMapping:()=>4,getChildren:()=>[traa]};
+
+  class MockVec3 {
+    x:number;y:number;z:number;
+    constructor(x=0,y=0,z=0){this.x=x;this.y=y;this.z=z;}
+    set(x:number,y:number,z:number){this.x=x;this.y=y;this.z=z;return this;}
+  }
+  const tintU={isNode:true,isUniformNode:true,type:'UniformNode',value:new MockVec3(1.02,1,0.97)};
+  const satU={isNode:true,isUniformNode:true,type:'UniformNode',value:1.08};
+  const conU={isNode:true,isUniformNode:true,type:'UniformNode',value:1.10};
+  const shU={isNode:true,isUniformNode:true,type:'UniformNode',value:new MockVec3(-0.035,0.01,0.045)};
+  const hiU={isNode:true,isUniformNode:true,type:'UniformNode',value:new MockVec3(0.045,0.015,-0.035)};
+  const lumaC={isNode:true,type:'ConstNode',value:new MockVec3(0.2126,0.7152,0.0722)};
+  const tinted={isNode:true,type:'OperatorNode',op:'*',aNode:renderOut,bNode:tintU,getChildren:()=>[renderOut,tintU]};
+  const lum={isNode:true,type:'MathNode',method:'dot',aNode:tinted,bNode:lumaC,getChildren:()=>[tinted,lumaC]};
+  const satMix={isNode:true,type:'MathNode',method:'mix',aNode:lum,bNode:tinted,cNode:satU,getChildren:()=>[lum,tinted,satU]};
+  const minusHalf={isNode:true,type:'OperatorNode',op:'-',aNode:satMix,bNode:{isNode:true,type:'ConstNode',value:0.5},getChildren:()=>[satMix]};
+  const contrasted={isNode:true,type:'OperatorNode',op:'*',aNode:minusHalf,bNode:conU,getChildren:()=>[minusHalf,conU]};
+  const smoothLum={isNode:true,type:'MathNode',method:'smoothstep',getChildren:()=>[lum]};
+  const splitMix={isNode:true,type:'MathNode',method:'mix',aNode:shU,bNode:hiU,cNode:smoothLum,getChildren:()=>[shU,hiU,smoothLum]};
+  const graded={isNode:true,type:'OperatorNode',op:'+',aNode:contrasted,bNode:splitMix,getChildren:()=>[contrasted,splitMix]};
+
+  const info=extractPassExposure(graded,pass);
+  assert.ok(info);
+  assert.ok(Math.abs(info.scale-1.63)<1e-6);
+  assert.equal(info.toneMapping,4);
+  assert.ok(info.grade);
+  assert.deepEqual(info.grade.tint,[1.02,1,0.97]);
+  assert.equal(info.grade.saturation,1.08);
+  assert.equal(info.grade.contrast,1.10);
+  assert.deepEqual(info.grade.shadows,[-0.035,0.01,0.045]);
+  assert.deepEqual(info.grade.highlights,[0.045,0.015,-0.035]);
+  assert.equal(info.grade.vec3Ctor,MockVec3);
 });

@@ -120,11 +120,13 @@ export function composition(boot:any, report:(m:any)=>void) {
         const pipeScale=passExp?passExp.scale:1;
         r.toneMappingExposure=prevExp*pipeScale*displayExposure(policy);
         if(prevTone===0&&passExp?.toneMapping)r.toneMapping=passExp.toneMapping;
+        (r as any).__trtPipelineGrade=passExp?.grade??undefined;
         try{
           return withColorOutput(r,plan,()=>renderInline(r,pass.scene,pass.camera,!!passExp));
         }finally{
           r.toneMappingExposure=prevExp;
           r.toneMapping=prevTone;
+          (r as any).__trtPipelineGrade=undefined;
         }
       };
     }

@@ -75,15 +75,33 @@ const frozenProbes=new WeakMap<object,(texture:object)=>boolean>();
 const filtered=new WeakMap<object,{source:object;renderer:object}>();
 export function installEnvironment(generator:any){
   const capture=generator.fromScene;
-  const sources=new WeakMap<object,object>();
+  const sources=new WeakMap<object,{scene:object;at:number;sx:number;sy:number;sz:number}>();
+  function readSun(scene:any):[number,number,number]{
+    let sx=NaN,sy=NaN,sz=NaN;
+    const children=scene?.children;
+    if(Array.isArray(children)){
+      for(let i=0;i<children.length;i++){
+        const v=children[i]?.sunPosition?.value;
+        if(v&&typeof v.x==='number'){sx=v.x;sy=v.y;sz=v.z;break;}
+      }
+    }
+    return [sx,sy,sz];
+  }
   generator.fromScene=function(scene:any,...args:any[]){
     const dest=args[3]?.renderTarget;
-    if(dest?.texture?.isPMREMTexture&&sources.get(dest)===scene&&
-       environments.get(this._renderer)?.()===dest.texture)return dest;
+    const [sx,sy,sz]=readSun(scene);
+    const now=typeof performance==='object'?performance.now():0;
+    const prev=dest?sources.get(dest):undefined;
+    if(dest?.texture?.isPMREMTexture&&prev&&prev.scene===scene&&
+       environments.get(this._renderer)?.()===dest.texture){
+      const sameSun=(Number.isNaN(sx)&&Number.isNaN(prev.sx))||
+        (Math.abs(sx-prev.sx)+Math.abs(sy-prev.sy)+Math.abs(sz-prev.sz)<0.04);
+      if(sameSun&&now-prev.at<4000)return dest;
+    }
     const result=capture.call(this,scene,...args);
-    if(result?.texture?.isPMREMTexture&&sources.get(result)!==scene){
-      sources.set(result,scene);
-      result.addEventListener?.('dispose',()=>sources.delete(result));
+    if(result?.texture?.isPMREMTexture){
+      if(!sources.has(result))result.addEventListener?.('dispose',()=>sources.delete(result));
+      sources.set(result,{scene,at:now,sx,sy,sz});
     }
     return result;
   };
@@ -205,6 +223,7 @@ export function budgetPipeline(pipeline:any,pass:any,boot:any,log:(data:object)=
         const pipeScale=passExp?passExp.scale:1;
         const envLift=passExp?1.0:1.18;
         this.toneMappingExposure=exposure*pipeScale*envLift;
+        (this as any).__trtPipelineGrade=passExp?.grade??undefined;
         limitUpdates();
         filter.enter(scene,camera,frame,!!cube);
       }
@@ -216,6 +235,7 @@ export function budgetPipeline(pipeline:any,pass:any,boot:any,log:(data:object)=
         active.delete(this);
         shadow.enabled=enabled;
         this.toneMappingExposure=exposure;
+        (this as any).__trtPipelineGrade=undefined;
         scene.environment=env;
         filter.exit();
       }
@@ -630,7 +650,7 @@ export function installImperativeBudget(renderer:any,boot:any){
     const savedEnv=scene.environment,savedExp=this.toneMappingExposure;
     // The environment may be the only source of indirect light. A request
     // for cheaper surface detail alone must not also remove that light.
-    const stripEnv=direct&&!!lowFilter&&reducedAttributes(boot)&&(rapid||!!policy.current)&&savedEnv!=null;
+    const stripEnv=direct&&!!lowFilter&&reducedAttributes(boot)&&(rapid||!!policy.staticBatching)&&savedEnv!=null;
     if(stripEnv)scene.environment=null;
     const display=!target&&!this.getOutputRenderTarget?.();
     const scale=display&&!drawingInline(renderer)?displayExposure(policy):1;

@@ -342,7 +342,7 @@ function displayMaterials(renderer:any,enabled:()=>boolean,boot:any){
       return enabled()&&!renderer.getRenderTarget()?-1-key:key;
     };
   }
-  let exposure:any,Uniform:any;
+  let exposure:any,grade:any,Uniform:any;
   library.fromMaterial=function(m:any){
     const source=from.call(this,m);
     if(!enabled()||!source?.setupOutput||renderer.getRenderTarget()||m.isShadowPassMaterial||
@@ -408,7 +408,32 @@ function displayMaterials(renderer:any,enabled:()=>boolean,boot:any){
         exposure=new Uniform(renderer.toneMappingExposure);
         exposure.onRenderUpdate(({renderer}:any)=>renderer.toneMappingExposure);
       }
-      const output=mobileTone(result,exposure,!m.transparent&&!m.alphaToCoverage);
+      const pg=(renderer as any).__trtPipelineGrade;
+      if(!grade&&pg?.vec3Ctor){
+        const Vec3=pg.vec3Ctor;
+        const tint=new Uniform(new Vec3(pg.tint[0],pg.tint[1],pg.tint[2]));
+        tint.onRenderUpdate(({renderer}:any)=>{
+          const g=renderer.__trtPipelineGrade;
+          return g?tint.value.set(g.tint[0],g.tint[1],g.tint[2]):tint.value.set(1,1,1);
+        });
+        const luma=new Uniform(new Vec3(.2126,.7152,.0722));
+        const saturation=new Uniform(pg.saturation);
+        saturation.onRenderUpdate(({renderer}:any)=>renderer.__trtPipelineGrade?.saturation??1);
+        const contrast=new Uniform(pg.contrast);
+        contrast.onRenderUpdate(({renderer}:any)=>renderer.__trtPipelineGrade?.contrast??1);
+        const shadows=new Uniform(new Vec3(pg.shadows[0],pg.shadows[1],pg.shadows[2]));
+        shadows.onRenderUpdate(({renderer}:any)=>{
+          const g=renderer.__trtPipelineGrade;
+          return g?shadows.value.set(g.shadows[0],g.shadows[1],g.shadows[2]):shadows.value.set(0,0,0);
+        });
+        const highlights=new Uniform(new Vec3(pg.highlights[0],pg.highlights[1],pg.highlights[2]));
+        highlights.onRenderUpdate(({renderer}:any)=>{
+          const g=renderer.__trtPipelineGrade;
+          return g?highlights.value.set(g.highlights[0],g.highlights[1],g.highlights[2]):highlights.value.set(0,0,0);
+        });
+        grade={tint,luma,saturation,contrast,shadows,highlights};
+      }
+      const output=mobileTone(result,exposure,!m.transparent&&!m.alphaToCoverage,pg?grade:undefined);
       if(volume&&output!==result){
         // This graph is resolved lazily. Use the same material-local scope
         // as the depth replacement.
