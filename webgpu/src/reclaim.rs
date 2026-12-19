@@ -25,12 +25,14 @@ mod imp {
         static PENDING: RefCell<Vec<(Arc<AtomicBool>, Vec<Texture>)>> = const { RefCell::new(Vec::new()) };
     }
 
-    pub fn texture(tex: &wgpu::Texture) {
+    pub fn texture(tex: &wgpu::Texture) -> bool {
         // SAFETY: the handle is only retained and marked purgeable, never destroyed by us
         let raw = unsafe { tex.as_hal::<wgpu::hal::api::Metal>() }.map(|h| h.raw_handle().retain());
         if let Some(raw) = raw {
             STAGED.with(|s| s.borrow_mut().push(raw));
+            return true;
         }
+        false
     }
 
     pub fn arm(queue: &wgpu::Queue) {
@@ -68,7 +70,7 @@ mod imp {
 
 #[cfg(not(target_os = "macos"))]
 mod imp {
-    pub fn texture(_: &wgpu::Texture) {}
+    pub fn texture(_: &wgpu::Texture) -> bool { false }
     pub fn arm(_: &wgpu::Queue) {}
     pub fn poll() {}
 }

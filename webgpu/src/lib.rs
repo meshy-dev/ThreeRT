@@ -51,7 +51,6 @@
 //! own errors should use wgpu error scopes (they take precedence over the handler).
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -59,6 +58,8 @@ use jsc::{Ctx, Value};
 
 mod args;
 mod canvas;
+mod completions;
+pub use completions::idle_until_callback;
 pub mod cmd;
 pub mod desc;
 pub mod fmt;
@@ -163,9 +164,18 @@ pub(crate) struct Writes {
     /// mapped staging memory the batches are copied from, reused once the GPU is done with it
     /// (created on first use)
     pub belt: Option<wgpu::util::StagingBelt>,
+    // A native encoder may cross to the worker before a queue callback.
+    belt_active: bool,
 }
 
 impl Writes {
+    fn finish_belt(&mut self) {
+        if let Some(belt) = self.belt.as_mut() {
+            belt.finish();
+        }
+        self.belt_active = false;
+    }
+
     /// Forget the copied writes. A one-off asset upload (hundreds of MB of geometry in a frame)
     /// doesn't keep its batch's capacity for the rest of the page.
     fn clear(&mut self) {
@@ -232,6 +242,8 @@ pub struct Stats {
     /// Replay runs concurrently with the page. Only enqueue and join time
     /// are included in submit_ns, never the worker's CPU time.
     pub async_submits: u64,
+    /// Ordered map or work-done requests registered without joining replay.
+    pub async_callbacks: u64,
     pub replay_ns: u64,
     pub replay_wait_ns: u64,
     /// Worker staging and physical queue submission are subsets of replay_ns.
@@ -310,42 +322,23 @@ pub(crate) struct Window {
 thread_local! {
     pub(crate) static STATE: ManuallyDrop<RefCell<State>> = ManuallyDrop::new(RefCell::default());
     pub(crate) static WINDOW: ManuallyDrop<RefCell<Window>> = const { ManuallyDrop::new(RefCell::new(Window { target: None, lazy: None, drew: false, blitter: None })) };
-    static EVENTS: RefCell<Arc<Mutex<Vec<Event>>>> = RefCell::default();
 }
 
-/// Completed async operations (token, status 0 ok / 1 failed, buffer id or 0), filled by wgpu
-/// callbacks on any thread.
-type Event = (f64, u32, u32);
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn token() -> f64 {
     NEXT_TOKEN.fetch_add(1, Ordering::Relaxed) as f64
 }
 
-/// Capture the owning page, never the thread from which the driver calls
-/// back. A map can complete during a later page's poll, after IDs are reused.
-fn completion(token: f64, buffer: u32) -> impl FnOnce(u32) + Send + 'static {
-    let page = EVENTS.with_borrow(Arc::downgrade);
-    move |status| {
-        if let Some(events) = page.upgrade() {
-            events.lock().unwrap_or_else(|e| e.into_inner()).push((token, status, buffer));
-        }
-    }
-}
-
-fn events<R>(f: impl FnOnce(&mut Vec<Event>) -> R) -> R {
-    EVENTS.with_borrow(|events| f(&mut events.lock().unwrap_or_else(|e| e.into_inner())))
-}
-
 fn reset_page(reuse_upload_pool: bool) {
-    EVENTS.set(Arc::default());
+    completions::reset();
     let mut old = STATE.with(|s| s.take());
     drop(std::mem::take(&mut old.replay));
     if reuse_upload_pool {
         old.writes.ops.clear();
         old.writes.staging.clear();
+        old.writes.finish_belt();
         if let Some(belt) = old.writes.belt.as_mut() {
-            belt.finish();
             belt.recall();
         }
         STATE.with(|s| s.borrow_mut().writes = old.writes);
@@ -382,6 +375,7 @@ pub(crate) fn encode_writes(st: &mut State, g: &Gpu, enc: &mut wgpu::CommandEnco
     let mapped = if need <= staging_limit {
         let belt = w.belt.get_or_insert_with(|| wgpu::util::StagingBelt::new(g.device.clone(), BELT_CHUNK));
         let size = wgpu::BufferSize::new(need).expect("writes are not empty");
+        w.belt_active = true;
         let slice = belt.allocate(size, wgpu::BufferSize::new(wgpu::COPY_BUFFER_ALIGNMENT).unwrap());
         let ok = slice.get_mapped_range_mut().map(|mut range| range.copy_from_slice(&w.staging)).is_ok();
         ok.then(|| (slice.buffer().clone(), slice.offset()))
@@ -417,7 +411,7 @@ pub(crate) fn frame_encoder<'a>(frame: &'a mut Option<wgpu::CommandEncoder>, g: 
 
 /// Put everything the page submitted and wrote so far on the queue with one `submit`. Called at
 /// the end of a frame and before anything that must observe or follow that work in queue order
-/// (mapping, work-done, destroy, readback, `writeTexture`, image uploads).
+/// (destroy, readback, `writeTexture`, image uploads).
 pub(crate) fn flush_writes_now(st: &mut State, g: &Gpu) {
     flush(st, g, false);
 }
@@ -439,8 +433,8 @@ fn flush(st: &mut State, g: &Gpu, end_frame: bool) {
     }
 }
 
-fn flush_inline(st: &mut State, g: &Gpu, end_frame: bool) {
-    if gpu::is_lost() { return; }
+fn flush_inline(st: &mut State, g: &Gpu, end_frame: bool) -> Option<wgpu::SubmissionIndex> {
+    if gpu::is_lost() { return None; }
     if st.frame.is_none() && st.finished.is_empty() && st.writes.ops.len() <= 2 {
         // nothing deferred: a couple of writes go straight to the queue
         for &(id, dst, src, size) in &st.writes.ops {
@@ -453,7 +447,7 @@ fn flush_inline(st: &mut State, g: &Gpu, end_frame: bool) {
         }
         st.writes.clear();
         if !st.pending_uploads && !(end_frame && st.timer.is_some()) {
-            return;
+            return None;
         }
     }
     // A frame-end stall can originate in the staging belt, the actual queue
@@ -471,22 +465,21 @@ fn flush_inline(st: &mut State, g: &Gpu, end_frame: bool) {
     }
     let has_commands = st.pending_uploads || !st.finished.is_empty();
     let read_timer = st.timer.as_mut().is_some_and(|timer| timer.mark(g, &mut st.finished, end_frame, &st.stats));
+    let mut submission = None;
     if st.pending_uploads || !st.finished.is_empty() {
         let t0 = std::time::Instant::now();
         // the belt's chunks are unmapped for the GPU, and mapped again once it is done with them
-        if let Some(b) = st.writes.belt.as_mut() {
-            b.finish();
-        }
+        st.writes.finish_belt();
         if let Some(f) = trace { f("wgpu.submit"); }
-        if st.tuned {
-            g.queue.submit(st.finished.drain(..));
+        submission = if st.tuned {
+            g.queue.submit(st.finished.drain(..))
         } else {
-            g.queue.submit(std::mem::take(&mut st.finished));
-        }
+            g.queue.submit(std::mem::take(&mut st.finished))
+        };
         st.pending_uploads = false;
         if gpu::is_lost() {
             if let Some(f) = trace { f(""); }
-            return;
+            return None;
         }
         if let Some(b) = st.writes.belt.as_mut() {
             if let Some(f) = trace { f("belt.recall"); }
@@ -500,6 +493,7 @@ fn flush_inline(st: &mut State, g: &Gpu, end_frame: bool) {
         st.timer.as_mut().unwrap().read_async(g);
     }
     if let Some(f) = trace { f(""); }
+    submission
 }
 
 /// Batched modes preserve queue order and isolate invalid submissions.
@@ -633,6 +627,10 @@ pub fn end_window_frame() -> WindowFrame {
     let mut out = WindowFrame::default();
     STATE.with(|s| {
         let mut st = s.borrow_mut();
+        if replay::frame_submitted(&st) {
+            replay::idle(&mut st);
+            return;
+        }
         let replayed = st.replay.pending();
         flush(&mut st, g.as_ref(), true);
         let wid = st.window_canvas;
@@ -698,6 +696,9 @@ pub fn poll() {
 /// Block until the GPU finished all submitted work (headless pacing, measurements).
 pub fn wait_idle() {
     if let Some(g) = gpu::get() {
+        // Register previously queued callbacks before waiting for the GPU.
+        // A snapshot preserves batching and first-use clears.
+        STATE.with(|s| replay::snapshot(&mut s.borrow_mut()));
         let _ = g.device.poll(wgpu::PollType::wait_indefinitely());
     }
     reclaim::poll();
@@ -757,7 +758,7 @@ pub fn poll_for(d: Duration) {
     let t0 = std::time::Instant::now();
     while t0.elapsed() < d {
         poll();
-        if events(|e| !e.is_empty()) {
+        if completions::ready() {
             return;
         }
         std::thread::yield_now();
@@ -809,8 +810,8 @@ mod write_tests {
     #[test]
     fn reload_releases_android_allocations_and_isolates_pending_maps() {
         let (dev, _) = wgpu::Device::noop(&Default::default());
-        let stale = completion(11., 1);
-        completion(12., 0)(0);
+        let stale = completions::completion(11., 1);
+        completions::completion(12., 0).finish(0);
         for _ in 0..8 {
             STATE.with(|s| {
                 let mut st = s.borrow_mut();
@@ -835,13 +836,13 @@ mod write_tests {
                 assert_eq!(st.slab.live, 0);
             });
         }
-        let current = completion(13., 1);
+        let current = completions::completion(13., 1);
         std::thread::spawn(move || {
-            stale(1);
-            current(0);
-            assert!(events(|e| e.is_empty()));
+            stale.finish(1);
+            current.finish(0);
+            assert!(completions::take().is_empty());
         }).join().unwrap();
-        assert_eq!(events(std::mem::take), [(13., 0, 1)]);
+        assert_eq!(completions::take(), [(13., 0, 1)]);
     }
 
     #[test]

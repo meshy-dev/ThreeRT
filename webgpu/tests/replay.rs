@@ -60,7 +60,9 @@ fn ordered_page_submissions() {
         const token = n.mapAsync(dst, 1, 0, 128);
         check(token>0, "map pending");
     "#);
-    webgpu::wait_idle();
+    // An idle page can wake for a completed map without joining later work.
+    assert!(webgpu::idle_until_callback(std::time::Duration::from_secs(5)));
+    assert!(!webgpu::idle_until_callback(std::time::Duration::ZERO));
     js(r#"
         const result = n.poll();
         check(result && result[0]===token && result[1]===0, "map completion");
@@ -82,6 +84,49 @@ fn ordered_page_submissions() {
         Err(_) if cfg!(windows) => assert_eq!((stats.async_submits, stats.submits), (32, 1)),
         _ => assert_eq!((stats.async_submits, stats.submits), (0, 1)),
     }
+
+    let threaded = stats.async_submits != 0;
+    assert_eq!(stats.async_callbacks, u64::from(threaded));
+    js(r#"
+        // The map must see the first write. A subsequent submit still owns
+        // its own upload, even while the first completion is pending.
+        submit(copy(0));
+        const firstDone = n.workDone();
+        const firstMap = n.mapAsync(dst, 1, 0, 4);
+        const secondDone = n.workDone();
+        data[0] = 71;
+        n.writeBuffer(src, 0, data, 0, 4);
+        submit(commands([]));
+        const lastDone = n.workDone();
+    "#);
+    webgpu::wait_idle();
+    js(r#"
+        const completed = n.poll();
+        check(completed.length===8 && completed.every((v,i)=>i%2===0 || !v), "callback status");
+        check(completed.indexOf(firstDone)<completed.indexOf(secondDone), "fence order");
+        check(completed.indexOf(firstMap)<completed.indexOf(secondDone), "map before fence");
+        check(completed.indexOf(secondDone)<completed.indexOf(lastDone), "later fence");
+        function readWord(){
+            const v = n.getMappedRange(dst,0,4);
+            return new Uint32Array(v.buffer,v.byteOffset,1)[0];
+        }
+        check(readWord()===11, "earlier copy");
+        n.unmap(dst,[]);
+        submit(commands([COPY, src, 0, dst, 0, 4]));
+        const canceled = n.mapAsync(dst, 1, 0, 4);
+        n.unmap(dst,[]);
+        const remap = n.mapAsync(dst, 1, 0, 4);
+    "#);
+    webgpu::wait_idle();
+    js(r#"
+        const again = n.poll();
+        check(again.includes(remap) && again[again.indexOf(remap)+1]===0, "remap");
+        check(readWord()===71, "write after fence");
+        n.unmap(dst,[]);
+        check(!n.takeErrors(), "unexpected cancellation error");
+    "#);
+    let callbacks = webgpu::take_stats();
+    assert_eq!(callbacks.async_callbacks, if threaded { 5 } else { 0 });
 
     let target = webgpu::Offscreen::new(4, 4, wgpu::TextureFormat::Rgba8Unorm);
     webgpu::set_window_target(target.texture(), 4., 4.);
@@ -113,7 +158,11 @@ fn ordered_page_submissions() {
         // The invalid submit never drew, and an unrelated flush must
         // preserve the still-pending clear before the first load.
         submit(draw(1), commands([0xffffffff]));
-        n.workDone();
+        const rejected = n.workDone();
+    "#);
+    webgpu::wait_idle();
+    js(r#"
+        check(n.poll()?.includes(rejected), "missing work completion");
         check(n.takeErrors()?.length===2, "invalid multi-buffer submit");
         paint(0);
     "#);
@@ -133,10 +182,14 @@ fn ordered_page_submissions() {
         submit(draw(0,other));
         n.canvasUnconfigure(other);
         n.canvasRelease(other);
-        n.workDone();
+        const released = n.workDone();
+    "#);
+    webgpu::wait_idle();
+    js(r#"
+        check(n.poll()?.includes(released), "canvas work completion");
         check(!n.takeErrors(), "in-flight canvas destroyed before submission");
     "#);
     // Reset with a partially filled queue must join the worker before
     // clearing the error sink or allowing a new page to recycle ids.
-    js("for(let i=0;i<12;++i) submit(commands([]));");
+    js("for(let i=0;i<12;++i) { submit(commands([])); n.workDone(); }");
 }

@@ -68,3 +68,55 @@ test("ray-scene preparation uses the compiler queue only when supplied by the ho
   });
   assert.equal(device.createShaderModule({ code: "ok" })._id, 7);
 });
+
+test("a GPU wake replaces the timer without losing pending work or polling twice", async () => {
+  const results: number[] = [];
+  const timers = new Map<number, () => void>();
+  const rt: { gpu?: () => void } = {};
+  let timer = 0, token = 0, polls = 0;
+  const native = {
+    takeErrors: () => null,
+    workDone: () => ++token,
+    poll() { polls++; return results.splice(0); },
+  };
+  const api = runInNewContext(script + "\nbridge", {
+    __native: { gpu: native }, __rt: rt,
+    setTimeout(fn: () => void) { timers.set(++timer, fn); return timer; },
+    clearTimeout(id: number) { timers.delete(id); },
+  });
+  api.installWebGPU();
+  const queue = new api.GPUDevice(new Set(), {}, {}).queue;
+  const first = queue.onSubmittedWorkDone(), next = queue.onSubmittedWorkDone();
+  assert.deepEqual([...timers.keys()], [1]);
+  results.push(1, 0);
+  rt.gpu!();
+  await first;
+  assert.deepEqual([...timers.keys()], [2]);
+  results.push(2, 0);
+  // A runtime without a second wake still has a timer as a fallback.
+  const fn = timers.get(2)!;
+  timers.delete(2);
+  fn();
+  await next;
+  assert.equal(timers.size, 0);
+  assert.equal(polls, 2);
+});
+
+test("a dropped work-done registration rejects only its own promise", async () => {
+  const events: number[] = [];
+  let token = 0;
+  const native = {
+    workDone: () => ++token,
+    poll: () => events.splice(0),
+    takeErrors: () => null,
+  };
+  const api = runInNewContext(script + "\nbridge", { __native: { gpu: native }, setTimeout });
+  api.installWebGPU();
+  const queue = new api.GPUDevice(new Set(), {}, {}).queue;
+
+  const dropped = queue.onSubmittedWorkDone();
+  const next = queue.onSubmittedWorkDone();
+  events.push(1, 1, 2, 0);
+  await assert.rejects(dropped, { name: "OperationError" });
+  assert.equal(await next, undefined);
+});

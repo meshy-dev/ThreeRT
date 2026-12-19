@@ -16,7 +16,7 @@ use crate::fmt;
 use crate::gpu::{self, ErrKind};
 use crate::image;
 use crate::res::{BufferRes, MapState, QuerySetRes, Res, TextureRes, ViewRes};
-use crate::{STATE, State, WINDOW, completion, flush_writes_now, token};
+use crate::{STATE, State, WINDOW, completions, flush_writes_now, token};
 
 type F = fn(Ctx, &[Value]) -> NativeResult;
 
@@ -434,7 +434,6 @@ fn map_async(c: Ctx, a: &[Value]) -> NativeResult {
     let size = opt_u64(c, a, 3);
     let tok = token();
     let r = with(|st| -> Result<(), String> {
-        flush_writes_now(st, g.as_ref());
         let b = st.slab.buffer_mut(id)?;
         if b.map != MapState::Unmapped {
             return Err("mapAsync: the buffer is already mapped or has a pending map".into());
@@ -461,12 +460,14 @@ fn map_async(c: Ctx, a: &[Value]) -> NativeResult {
         b.map_range = off..end;
         b.map_write = mode == 2;
         b.map_token = tok;
-        let done = completion(tok, id);
-        if end == off {
-            done(0);
-        } else {
-            b.buf.slice(off..end).map_async(m, move |r| done(u32::from(r.is_err())));
-        }
+        let buffer = b.buf.clone();
+        completions::completion(tok, id).after_submit(st, g.as_ref(), move |_, done| {
+            if end == off {
+                done.finish(0);
+            } else {
+                buffer.slice(off..end).map_async(m, move |r| done.finish(u32::from(r.is_err())));
+            }
+        });
         Ok(())
     });
     match r {
@@ -484,7 +485,7 @@ fn map_async(c: Ctx, a: &[Value]) -> NativeResult {
 fn poll(c: Ctx, _a: &[Value]) -> NativeResult {
     let g = gpu()?;
     let _ = g.device.poll(wgpu::PollType::Poll);
-    let events = crate::events(std::mem::take);
+    let events = completions::take();
     let mut out = Vec::with_capacity(events.len() * 2);
     with(|st| {
         if let Some(compiler) = &st.compiler {
@@ -529,9 +530,9 @@ fn poll(c: Ctx, _a: &[Value]) -> NativeResult {
 fn work_done(c: Ctx, _a: &[Value]) -> NativeResult {
     let g = gpu()?;
     let tok = token();
-    with(|st| flush_writes_now(st, g.as_ref()));
-    let done = completion(tok, 0);
-    g.queue.on_submitted_work_done(move || done(0));
+    with(|st| completions::completion(tok, 0).after_submit(st, g.as_ref(), |queue, done| {
+        queue.on_submitted_work_done(move || done.finish(0));
+    }));
     Ok(args::num_val(c, tok))
 }
 
@@ -576,6 +577,10 @@ fn unmap(c: Ctx, a: &[Value]) -> NativeResult {
         }
     }
     with(|st| {
+        // Cancellation must not overtake registration on the render thread.
+        if st.replay.pending() && st.slab.buffer(id).is_ok_and(|b| b.map == MapState::Pending) {
+            replay::flush(st);
+        }
         let Ok(b) = st.slab.buffer_mut(id) else { return };
         match b.map {
             MapState::Unmapped => {}
@@ -1199,15 +1204,14 @@ fn release(c: Ctx, a: &[Value]) -> NativeResult {
                 Some(Res::Buffer(_)) => st.history.forget(id),
                 Some(Res::Texture(t)) if t.canvas => continue,
                 Some(Res::Texture(t)) => {
-                    crate::reclaim::texture(&t.tex);
-                    textures = true;
+                    textures |= crate::reclaim::texture(&t.tex);
                 }
                 _ => {}
             }
             st.slab.remove(id);
         }
-        // their memory goes back once the work the page submitted so far is done: put that work
-        // on the queue first (a batched frame may still hold it)
+        // Only platforms that staged a native allocation for reclamation
+        // require a submission here. The mirror owns every in-flight handle.
         if let Some(g) = gpu::get().filter(|_| textures) {
             flush_writes_now(st, g.as_ref());
             crate::reclaim::arm(&g.queue);
@@ -1403,6 +1407,7 @@ fn stats(c: Ctx, _a: &[Value]) -> NativeResult {
         "pipelines": s.pipelines, "pipelineMs": s.pipeline_ns as f64 / 1e6,
         "uploadOps": s.upload_ops, "uploadBytes": s.upload_bytes,
         "replayStageMs": s.replay_stage_ns as f64 / 1e6, "replayQueueMs": s.replay_queue_ns as f64 / 1e6,
+        "asyncCallbacks": s.async_callbacks,
         "asyncSubmits": s.async_submits, "replayMs": s.replay_ns as f64 / 1e6, "replayWaitMs": s.replay_wait_ns as f64 / 1e6,
         "asyncShaders": s.async_shaders, "asyncShaderMs": s.async_shader_ns as f64 / 1e6,
         "asyncPipelines": s.async_pipelines, "asyncPipelineMs": s.async_pipeline_ns as f64 / 1e6,

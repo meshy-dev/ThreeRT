@@ -197,11 +197,11 @@ class GPURayScene extends GPUObjectBase {
 type PipelineResult = [number, string | null, ("internal" | "validation")?];
 type Completion = number | PipelineResult;
 const waiting = new Map<number, (status: Completion) => void>();
-let polling = false;
+let pollTimer: number | undefined;
 
 function wait(token: number, cb: (status: Completion) => void) {
   waiting.set(token, cb);
-  if (!polling) { polling = true; g.setTimeout(pollTick, 0); }
+  if (pollTimer === undefined) pollTimer = g.setTimeout(pollTick, 0);
 }
 
 async function compilationResult(request: number | PipelineResult) {
@@ -215,7 +215,7 @@ async function compilationResult(request: number | PipelineResult) {
 }
 
 function pollTick() {
-  polling = false;
+  pollTimer = undefined;
   const ev = N.poll();
   if (ev) {
     for (let i = 0; i < ev.length; i += 2) {
@@ -224,7 +224,7 @@ function pollTick() {
     }
   }
   drainErrors();
-  if (waiting.size) { polling = true; g.setTimeout(pollTick, 1); }
+  if (waiting.size && pollTimer === undefined) pollTimer = g.setTimeout(pollTick, 1);
 }
 
 // -------------------------------------------------------------------------------------- command streams
@@ -758,8 +758,12 @@ export class GPUQueue {
     } catch (x) { rethrow(x); }
   }
   onSubmittedWorkDone(): Promise<undefined> {
-    const token = N.workDone();
-    return new Promise((resolve) => wait(token, () => resolve(undefined)));
+    return new Promise((resolve, reject) => {
+      wait(N.workDone(), (status) => {
+        if (status === 0) resolve(undefined);
+        else reject(domError("Unable to confirm completion of submitted work", "OperationError"));
+      });
+    });
   }
 }
 
@@ -1030,6 +1034,12 @@ export class WindowGpuCanvas extends EventTarget implements CanvasHost {
 export function installWebGPU() {
   N = g.__native?.gpu;
   if (!N) return;
+  // The host can signal a ready queue callback before the next timer fires.
+  // Keep the timer for compilation and runtimes without a wake hook.
+  if (g.__rt) g.__rt.gpu = () => {
+    if (pollTimer !== undefined) g.clearTimeout(pollTimer);
+    pollTick();
+  };
   if (N.raster === 1) Object.defineProperty(GPURenderPassEncoder.prototype, "_raster", {value: raster, configurable: true});
   else if (GPURenderPassEncoder.prototype._raster === raster) delete GPURenderPassEncoder.prototype._raster;
   N.reportError ??= (_k: number, m: string) => console.warn("[webgpu]", m);

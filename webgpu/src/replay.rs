@@ -1,7 +1,7 @@
 //! One ordered, bounded command stream per page. Only owned data crosses the
 //! thread boundary. The worker never enters the VM or borrows a typed array.
-//! Present and operations that observe queue order join the CPU work, without
-//! waiting for the GPU or letting the producer get a frame ahead.
+//! Asynchronous observers register in submission order on the worker.
+//! Present and synchronous observers join the CPU work without waiting for the GPU.
 
 use crate::canvas::Canvas;
 use crate::res::Change;
@@ -13,18 +13,26 @@ use std::{
     time::Instant,
 };
 
+#[derive(Default, PartialEq, Eq)]
+enum Progress {
+    #[default]
+    Idle,
+    Encoding,
+    FlushQueued,
+}
+
 #[derive(Default)]
 pub(crate) struct Dispatcher {
     worker: Option<Worker>,
     unavailable: bool,
-    pending: bool,
+    progress: Progress,
     // The page owns first-use clears until a successful flush acknowledges them.
     sent_clears: Vec<u32>,
 }
 
 impl Dispatcher {
     pub(crate) fn pending(&self) -> bool {
-        self.pending
+        self.progress != Progress::Idle
     }
 
     fn ready(&mut self) -> bool {
@@ -39,7 +47,7 @@ impl Dispatcher {
         // An interrupted packet cannot safely be replayed twice. Report
         // the loss, join the thread and handle future submissions inline.
         self.unavailable = true;
-        self.pending = false;
+        self.progress = Progress::Idle;
         self.sent_clears.clear();
         self.worker = None;
         gpu::report(
@@ -69,8 +77,11 @@ struct Worker {
     thread: Option<JoinHandle<()>>,
 }
 
+type Callback = Box<dyn FnOnce(&wgpu::Queue, Option<wgpu::SubmissionIndex>) + Send>;
+
 enum Job {
     Submit(Packet, Vec<Vec<u32>>),
+    AfterSubmit(Packet, Callback),
     Flush(Packet, Vec<u32>),
     Snapshot,
     Resources(Vec<Change>),
@@ -156,6 +167,15 @@ impl Worker {
                             st.stats.replay_ns += start.elapsed().as_nanos() as u64;
                             continue;
                         }
+                        Job::AfterSubmit(packet, register) => {
+                            packet.apply(&mut st, &mut clears);
+                            let submission = flush_inline(&mut st, g.as_ref(), false);
+                            register(&g.queue, submission);
+                            st.stats.replay_ns += start.elapsed().as_nanos() as u64;
+                            // The page can keep recording against the same canvas.
+                            // Only a synchronous flush acknowledges the pending clears.
+                            continue;
+                        }
                         Job::Flush(packet, release) => {
                             packet.apply(&mut st, &mut clears);
                             flush_inline(&mut st, g.as_ref(), false);
@@ -208,7 +228,7 @@ fn enqueue(st: &mut State, streams: &mut Vec<Vec<u32>>) -> bool {
         *streams = original;
         return false;
     }
-    st.replay.pending = true;
+    st.replay.progress = Progress::Encoding;
     st.stats.async_submits += 1;
     true
 }
@@ -225,10 +245,57 @@ pub(crate) fn submit(st: &mut State, g: &Gpu, streams: &mut Vec<Vec<u32>>) {
     {
         return;
     }
-    if st.replay.pending {
+    if st.replay.pending() {
         flush(st);
     }
     encode(st, g, streams, &mut Vec::new());
+}
+
+/// Flush all earlier commands and register the observer before later work.
+/// Keep the worker pending until the next synchronous boundary. No reply is
+/// needed to deliver a completion to the page's thread-safe event queue.
+pub(crate) fn after_submit(
+    st: &mut State,
+    g: &Gpu,
+    register: impl FnOnce(&wgpu::Queue, Option<wgpu::SubmissionIndex>) + Send + 'static,
+) {
+    if !st.replay.pending() {
+        let submission = flush_inline(st, g, false);
+        register(&g.queue, submission);
+        return;
+    }
+    // Native work can already reference chunks allocated on the page. Attach
+    // their remapping to the last encoder in this submission, so future writes
+    // can proceed without either reusing them early or awaiting a page join.
+    if st.writes.belt_active {
+        let encoder = frame_encoder(&mut st.frame, g);
+        st.writes
+            .belt
+            .as_mut()
+            .unwrap()
+            .finish_and_recall_on_submit(encoder);
+        st.writes.belt_active = false;
+    }
+    if let Err(register) = enqueue_callback(st, Box::new(register)) {
+        let submission = flush_inline(st, g, false);
+        register(&g.queue, submission);
+    }
+}
+
+fn enqueue_callback(st: &mut State, register: Callback) -> Result<(), Callback> {
+    let start = Instant::now();
+    let job = Job::AfterSubmit(Packet::take(st), register);
+    if let Err(job) = st.replay.send(job) {
+        let Job::AfterSubmit(packet, register) = *job else {
+            unreachable!()
+        };
+        packet.restore(st);
+        return Err(register);
+    }
+    st.replay.progress = Progress::FlushQueued;
+    st.stats.async_callbacks += 1;
+    st.stats.submit_ns += start.elapsed().as_nanos() as u64;
+    Ok(())
 }
 
 fn join(st: &mut State, job: Job) -> Option<Vec<u32>> {
@@ -263,9 +330,23 @@ fn join(st: &mut State, job: Job) -> Option<Vec<u32>> {
     Some(clears)
 }
 
+/// A timer turn that only queued an asynchronous observer has no canvas
+/// to present. Its flush is already in the FIFO. Later commands, writes,
+/// uploads or an acquired canvas still require the ordinary boundary.
+pub(crate) fn frame_submitted(st: &State) -> bool {
+    st.replay.progress == Progress::FlushQueued
+        && st.replay.sent_clears.is_empty()
+        && st.writes.ops.is_empty()
+        && st.frame.is_none()
+        && st.finished.is_empty()
+        && !st.pending_uploads
+        && st.timer.is_none()
+        && st.canvases.iter().flatten().all(|c| c.current == 0)
+}
+
 /// Inspect the counters without making an observable queue submission.
 pub(crate) fn snapshot(st: &mut State) {
-    if st.replay.pending {
+    if st.replay.pending() {
         join(st, Job::Snapshot);
     }
 }
@@ -295,11 +376,9 @@ pub(crate) fn flush(st: &mut State) {
         st.slab.resend(id);
     }
     // Native encoding on the producer can also have used its own staging belt.
-    if let Some(belt) = &mut st.writes.belt {
-        belt.finish();
-    }
+    st.writes.finish_belt();
     let clears = join(st, Job::Flush(packet, release));
-    st.replay.pending = false;
+    st.replay.progress = Progress::Idle;
     st.replay.sent_clears.clear();
     if !gpu::is_lost() {
         if let Some(belt) = &mut st.writes.belt {
@@ -458,6 +537,72 @@ mod tests {
         assert_eq!(st.writes.staging, [1, 2, 3, 4]);
         assert_eq!(st.writes.ops, [(42, 0, 0, 4)]);
         assert!(st.pending_uploads);
+        assert!(st.canvases[0].as_ref().unwrap().pending_clear);
+    }
+
+    #[test]
+    fn callbacks_queue_in_order_without_an_ack_or_a_second_clear() {
+        let (mut st, rx, _tx) = page();
+        assert!(enqueue(&mut st, &mut vec![vec![1]]));
+        st.writes.staging = vec![4; 4];
+        st.writes.ops.push((1, 0, 0, 4));
+        assert!(enqueue_callback(&mut st, Box::new(|_, _| {})).is_ok());
+        assert!(enqueue(&mut st, &mut vec![vec![2]]));
+        assert!(st.replay.pending());
+        assert!(st.canvases[0].as_ref().unwrap().pending_clear);
+        assert_eq!((st.stats.async_callbacks, st.stats.replay_wait_ns), (1, 0));
+        let Job::Submit(before, a) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        let Job::AfterSubmit(packet, _) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        let Job::Submit(after, b) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!((a, b), (vec![vec![1]], vec![vec![2]]));
+        assert_eq!(before.clears, [17]);
+        assert!(packet.clears.is_empty() && after.clears.is_empty());
+        assert_eq!(packet.staging, [4; 4]);
+        assert!(before.ops.is_empty() && after.ops.is_empty());
+    }
+
+    #[test]
+    fn only_an_already_submitted_offscreen_turn_can_skip_the_join() {
+        let (mut st, _rx, _tx) = page();
+        st.canvases.clear();
+        assert!(enqueue(&mut st, &mut Vec::new()));
+        assert!(!frame_submitted(&st));
+        assert!(enqueue_callback(&mut st, Box::new(|_, _| {})).is_ok());
+        assert!(frame_submitted(&st));
+        st.pending_uploads = true;
+        assert!(!frame_submitted(&st));
+        st.pending_uploads = false;
+        st.writes.ops.push((2, 0, 0, 4));
+        assert!(!frame_submitted(&st));
+        st.writes.ops.clear();
+        let mut canvas = Canvas::new(false, 1, 1);
+        canvas.current = 8;
+        st.canvases.push(Some(canvas));
+        assert!(!frame_submitted(&st));
+        st.canvases.clear();
+        assert!(enqueue(&mut st, &mut Vec::new()));
+        assert!(!frame_submitted(&st));
+    }
+
+    #[test]
+    fn rejected_callback_returns_the_registration_and_its_writes() {
+        let (mut st, rx, _tx) = page();
+        assert!(enqueue(&mut st, &mut Vec::new()));
+        drop(rx);
+        st.writes.staging = vec![5; 4];
+        st.writes.ops.push((2, 0, 0, 4));
+        let (result, error) = gpu::capture(|| enqueue_callback(&mut st, Box::new(|_, _| {})));
+        assert!(result.is_err() && error.is_some());
+        assert!(!st.replay.pending() && !st.replay.ready());
+        assert_eq!(st.stats.async_callbacks, 0);
+        assert_eq!(st.writes.staging, [5; 4]);
+        assert_eq!(st.writes.ops, [(2, 0, 0, 4)]);
         assert!(st.canvases[0].as_ref().unwrap().pending_clear);
     }
 

@@ -73,7 +73,7 @@ interface Point {
   rayBytes: number; raySectionBytes?: number; writeBytes: number; commandBytes: number; submitBytes: number; uploadBytes: number;
   rayReadNs: number; writeReadNs: number; commandReadNs: number; submitReadNs: number;
   stageNs: number; submitWorkNs: number; rayWorkNs: number; rayStagingNs: number;
-  asyncSubmits?: number; replayNs?: number; replayWaitNs?: number; replayStageNs?: number; replayQueueNs?: number;
+  asyncSubmits?: number; asyncCallbacks?: number; replayNs?: number; replayWaitNs?: number; replayStageNs?: number; replayQueueNs?: number;
   js: { calls: number; bulkCalls: number; textureCalls: number; nativeMs: number; bulkMs: number;
     sceneMs: number; nestedMs: number; rayCallMs: number; views: number;
     nodeBuilds?: Record<string, { count: number; ms: number; peakMs: number; object?: string; material?: string; materialId?: number }>;
@@ -95,6 +95,7 @@ function metrics(s: Point) {
     read, bulk, readPct: read * 100 / frame, bulkPct: bulk * 100 / frame, bulkPctTurn: bulk * 100 / turn,
     scenePct: scene * 100 / frame, rayRead: s.rayReadNs / 1e6, rayTransfer: s.js.rayCallMs - s.rayWorkNs / 1e6,
     rayWork: (s.rayWorkNs - s.rayStagingNs) / 1e6, stage: s.stageNs / 1e6,
+    asyncCallbacks: s.asyncCallbacks ?? 0,
     asyncSubmits: s.asyncSubmits ?? 0, replay: (s.replayNs ?? 0) / 1e6, replayWait: (s.replayWaitNs ?? 0) / 1e6,
     replayStage: (s.replayStageNs ?? 0) / 1e6, replayQueue: (s.replayQueueNs ?? 0) / 1e6,
     submitWork: s.submitWorkNs / 1e6, drawItems: s.js.draws ?? 0, renderLists: s.js.lists ?? 0,

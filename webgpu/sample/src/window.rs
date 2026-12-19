@@ -847,6 +847,9 @@ impl ApplicationHandler for Preview<'_> {
         }
         rt::drain();
         webgpu::poll();
+        if webgpu::idle_until_callback(Duration::ZERO) {
+            call_rt(self.ctx, "gpu", rt::page_now());
+        }
         let now = rt::page_now();
         if WAKE_AT.with(|w| w.get()) <= now + 0.5 {
             WAKE_AT.with(|w| w.set(f64::INFINITY));

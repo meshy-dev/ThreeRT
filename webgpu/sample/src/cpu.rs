@@ -33,6 +33,7 @@ pub fn sample(c: Ctx, sys: Value, frame: u32, callback: Duration, turn: Duration
         "commandBytes": b.command_bytes, "commandReadNs": stats.finish_ns,
         "submitBytes": b.submit_bytes, "submitReadNs": b.submit_read_ns,
         "submitWorkNs": b.submit_work_ns, "rayBytes": b.ray_bytes,
+        "asyncCallbacks": stats.async_callbacks,
         "asyncSubmits": stats.async_submits, "replayNs": stats.replay_ns, "replayWaitNs": stats.replay_wait_ns,
         "replayStageNs": stats.replay_stage_ns, "replayQueueNs": stats.replay_queue_ns,
         "raySectionBytes": b.ray_section_bytes,

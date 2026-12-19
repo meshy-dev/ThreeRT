@@ -419,8 +419,8 @@ fn main() {
         webgpu::poll();
         let wake = WAKE_AT.with(|w| w.get()).min(if WANT_FRAME.with(|w| w.get()) { next_frame } else { f64::INFINITY });
         let sleep = (wake - rt::page_now()).clamp(0.0, 2.0);
-        if sleep > 0.05 {
-            std::thread::sleep(Duration::from_secs_f64(sleep / 1000.0));
+        if sleep > 0.05 && webgpu::idle_until_callback(Duration::from_secs_f64(sleep / 1000.0)) {
+            turn(&mut || call_rt(c, "gpu", rt::page_now()));
         }
     };
 

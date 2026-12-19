@@ -50,7 +50,12 @@ async function main() {
   pass.end();
   enc.copyBufferToBuffer(dst,0,read,0,4);
   device.queue.submit([enc.finish()]);
-  await Promise.all([read.mapAsync(GPUMapMode.READ),device.createRenderPipelineAsync(draw)]);
+  const order: string[] = [];
+  const first = device.queue.onSubmittedWorkDone().then(() => order.push("first"));
+  const mapped = read.mapAsync(GPUMapMode.READ).then(() => order.push("map"));
+  const last = device.queue.onSubmittedWorkDone().then(() => order.push("last"));
+  await Promise.all([first, mapped, last, device.createRenderPipelineAsync(draw)]);
+  check(order[2] === "last", "queue completion order " + order);
   check(new Uint32Array(read.getMappedRange())[0]===12345,"wrong pipeline binding or completion");
   read.unmap(); read.destroy(); dst.destroy();
   console.log("pipeline API checks passed",!!__native.gpu.queuePipeline,submitMs,readyMs);
