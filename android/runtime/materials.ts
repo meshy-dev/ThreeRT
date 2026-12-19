@@ -1,3 +1,4 @@
+import { lightingSource, installLightingPatch } from './lighting-glsl.ts';
 import {sessionBoot} from './launch.ts';
 // Translate a useful subset of Three r187 ShaderMaterial at program construction.
 // No per-frame scene walk, second renderer, source evaluation, or game-specific shaders.
@@ -94,6 +95,9 @@ function staticInt(n: any, consts?: Map<string, number>): number | null {
 // Conservative dataflow interpreter. Build nodes immediately so an unsupported operation
 // can fall back before NodeBuilder compiles the material. The AST never executes as JS.
 class Graph {
+  // GLSL helpers have lexical scope. A caller may declare a local with
+  // the same name as a global sampler used by a different helper.
+  private globals?: Env;
   T: any;
   scope: Env;
   consts: Map<string, number>;
@@ -116,8 +120,15 @@ class Graph {
     this.consts = consts;
   }
 
-  select(condition: any, yes: any, no: any) {
+  select(condition: any, yes: any, no: any): any {
     ++this.budget.choices;
+    // Struct fields are independent expression nodes. A branch can update
+    // one field without converting the entire GLSL record to a scalar.
+    if (yes && no && !yes.isNode && !no.isNode && typeof yes === "object" && typeof no === "object" &&
+        !Array.isArray(yes) && Object.values(yes).every((v: any) => v?.isNode)) {
+      return Object.fromEntries(Object.keys(yes).map(k =>
+        [k, yes[k] === no[k] ? yes[k] : this.select(condition, yes[k], no[k])]));
+    }
     const choice = this.T.select(condition, yes, no);
     // Each iteration of a translated loop can read a value from the previous
     // branch. Building that value again inside both arms duplicates sampling
@@ -179,8 +190,12 @@ class Graph {
       if (this.activeFunctions.has(fn)) throw new Unsupported("recursion " + name);
       const local: Env = new Map(this.scope);
       local.delete("__return");
+      if (this.globals) for (const [key, value] of this.globals) {
+        if (value?.isUniformNode || value?.isTextureNode) local.set(key, value);
+      }
       for (let i = 0; i < fn.params.length; i++) local.set(fn.params[i].name, args[i]);
       const sub = new Graph(T, local, this.compactChoices, this.funcs, this.budget, new Map(this.consts));
+      sub.globals = this.globals;
       sub.activeFunctions = new Set(this.activeFunctions).add(fn);
       sub.types = new Map(this.types);
       for (const param of fn.params) sub.types.set(param.name, param.type);
@@ -235,7 +250,10 @@ class Graph {
     if (name === "packNormalToRGB") return T.normalize(args[0]).mul(0.5).add(0.5);
     if (name === "unpackRGBToNormal") return T.normalize(args[0].xyz.mul(2.0).sub(1.0));
     if (name === "luminance") return T.dot(args[0], T.vec3(0.2126729, 0.7151522, 0.072175));
-    if (name === "transformNormalByInverseViewMatrix") return T.normalize(T.vec4(args[0], 0.0).mul(args[1]).xyz);
+    if (name === "unpackRGBAToDepth") {
+      return T.dot(args[0], T.vec4(255 / 256, 255 / 65536, 255 / 16777216, 1 / 16777216));
+    }
+    if (name === "inverseTransformDirection" || name === "transformNormalByInverseViewMatrix") return T.normalize(T.vec4(args[0], 0.0).mul(args[1]).xyz);
     const [tex, uv, lod] = args;
     if (name === "textureSize") return T.ivec2(T.textureSize(tex, uv));
     if (name === "textureCube" || name === "textureCubeLod") {
@@ -511,6 +529,13 @@ class Graph {
     const decoder = new GLSLDecoder();
     // The decoder's default gl_FragCoord polyfill assumes normalized coordinates.
     (decoder as any).keywords = [];
+    // A braceless loop can have another for as its entire body. The r187
+    // decoder otherwise reads that inner loop as an expression.
+    const parser = decoder as any;
+    const expression = parser.parseExpression;
+    parser.parseExpression = function (...args: unknown[]) {
+      return this.getToken()?.str === "for" ? this.parseFor() : expression.apply(this, args);
+    };
     // Standalone scopes from chunk injections are otherwise parsed as array
     // literals by r187. A constant condition keeps the block's statements intact.
     // A leading unary minus after "return" is otherwise parsed as
@@ -519,7 +544,10 @@ class Graph {
       .replace(/\breturn\s*(-[^;{}]+);/g, "return ($1);"));
     for (const stmt of program.body) {
       if (stmt.isFunctionDeclaration) {
-        if (stmt.name === "main") return this.run(stmt.body, true);
+        if (stmt.name === "main") {
+          this.globals = new Map(this.scope);
+          return this.run(stmt.body, true);
+        }
         const overloads = this.funcs.get(stmt.name) ?? [];
         overloads.push(stmt);
         this.funcs.set(stmt.name, overloads);
@@ -540,10 +568,12 @@ const fragmentTemplate = [
   "#include <color_fragment>",
   "#include <map_fragment>",
   "#include <alphamap_fragment>",
+  "#include <alphatest_fragment>",
   "#include <roughnessmap_fragment>",
   "#include <metalnessmap_fragment>",
   "#include <normal_fragment_maps>",
   "#include <emissivemap_fragment>",
+  "/*trtLights*/#include <lights_fragment_begin>/*trtEndLights*/",
   "#include <lights_fragment_maps>",
   "#include <lights_fragment_end>",
   "#include <aomap_fragment>",
@@ -565,9 +595,9 @@ const ALLOWED_CHUNKS = new Set([
   "common", "packing", "beginnormal_vertex", "begin_vertex", "project_vertex", "worldpos_vertex",
   "skinning_pars_vertex", "skinbase_vertex", "skinnormal_vertex", "skinning_vertex",
   "fog_pars_vertex", "fog_vertex", "fog_pars_fragment", "fog_fragment",
-  "clipping_planes_fragment", "color_fragment", "map_fragment", "alphamap_fragment",
+  "clipping_planes_fragment", "color_fragment", "map_fragment", "alphamap_fragment", "alphatest_fragment",
   "roughnessmap_fragment", "metalnessmap_fragment", "normal_fragment_maps", "emissivemap_fragment",
-  "envmap_physical_pars_fragment", "lights_fragment_maps", "lights_fragment_end",
+  "envmap_physical_pars_fragment", "lights_fragment_begin", "lights_fragment_maps", "lights_fragment_end",
   "aomap_fragment", "opaque_fragment", "tonemapping_fragment", "colorspace_fragment",
   "tonemapping_pars_fragment", "colorspace_pars_fragment",
 ]);
@@ -669,13 +699,14 @@ function compile(state: State, material: any, node: any, shader: Program, sprite
     gl_FragCoord: T.vec4(T.screenCoordinate.x, T.screenSize.y.sub(T.screenCoordinate.y), T.depth, 1),
     position: sprites ? T.attribute("trtPosition", "vec3") : T.positionLocal,
     gl_PointCoord: sprites ? T.uv().flipY() : T.vec2(0.5),
-    transformed: T.positionLocal, normal: T.normalLocal, objectNormal: T.normalLocal, uv: T.uv(), color: T.vertexColor(),
+    transformed: T.positionLocal, normal: T.normalLocal, objectNormal: T.normalLocal, uv: T.uv(), color: material.defines?.USE_COLOR_ALPHA ? T.vertexColor() : T.vertexColor().rgb,
     modelViewMatrix: T.modelViewMatrix, projectionMatrix: T.cameraProjectionMatrix,
     modelMatrix: T.modelWorldMatrix, viewMatrix: T.cameraViewMatrix,
     normalMatrix: T.modelNormalMatrix, cameraPosition: T.cameraPosition,
     // setupPosition has already transformed positionLocal and normalLocal.
     instanceMatrix: T.mat4(), instanceColor: T.instanceColor,
   }));
+  const declared = new Set<string>();
   const stage = (source: string, vertex: boolean): [string, string[]] => {
     if (source.length > 65536) throw new Unsupported("source limit");
     let src = source.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "")
@@ -724,7 +755,11 @@ function compile(state: State, material: any, node: any, shader: Program, sprite
         const orig = rawName(name);
         if (d === "uniform") {
           if (size && +size > 64) throw new Unsupported("uniform array limit");
-          if (!symbols.has(name)) symbols.set(name, size
+          // A declared uniform (notably vec3 color) has priority over
+          // implicit renderer attributes. Bind it only once across stages.
+          if (declared.has(name)) continue;
+          declared.add(name);
+          symbols.set(name, size
             ? Array.from({ length: +size }, (_, i) => uniform(state, material, orig, type, i))
             : uniform(state, material, orig, type));
         } else if (d === "attribute" || (vertex && d === "in")) {
@@ -742,7 +777,7 @@ function compile(state: State, material: any, node: any, shader: Program, sprite
     return [src, outputs];
   };
   const [vertex, varyings] = stage(shader.vertexShader, true);
-  const [fragment, outputs] = stage(shader.fragmentShader, false);
+  const [fragment, outputs] = stage(material.isShaderMaterial ? shader.fragmentShader : lightingSource(shader.fragmentShader, symbols, T), false);
   let vert = new Graph(T, new Map(symbols));
   vert.outputs = new Set(varyings);
   vert.compile(vertex);
@@ -768,6 +803,9 @@ function compile(state: State, material: any, node: any, shader: Program, sprite
   symbols.set("vAoMapUv", symbols.get("vAoMapUv") ?? T.uv());
   symbols.set("normal", T.normalViewGeometry);
   symbols.set("geometryNormal", T.normalView);
+  symbols.set("geometryViewDir", T.positionViewDirection);
+  symbols.set("vNormal", T.normalViewGeometry);
+  symbols.set("fogDensity", T.uniform(0, "float").onRenderUpdate((f: any) => f.scene?.fog?.density ?? 0));
   symbols.set("tbn", T.TBNViewMatrix);
   symbols.set("vViewPosition", T.positionView.negate());
   symbols.set("diffuseColor", T.vec4(T.materialColor));
@@ -784,11 +822,39 @@ function compile(state: State, material: any, node: any, shader: Program, sprite
     const normTex = T.uniformTexture(material.normalMap ?? emptyNormal).setUpdateMatrix(false)
       .onObjectUpdate((frame: any) => frame.material?.normalMap ?? emptyNormal);
     symbols.set("map", mapTex);
-    const vMapUv = symbols.get("vMapUv");
-    symbols.set("sampledDiffuseColor", material.map
+    let vMapUv = symbols.get("vMapUv");
+    if (material.map && !varyings.includes("vMapUv") && /\b(?:map|sampledDiffuseColor|vMapUv)\b/.test(fragment)) {
+      // Use the same sampler for Three's base color and explicit GLSL map
+      // reads. Otherwise a detail layer costs two fragment bindings.
+      const transform = T.uniform(material.map.matrix, "mat3").onObjectUpdate((frame: any) => {
+        const map = frame.material?.map ?? emptyWhite;
+        if (map.matrixAutoUpdate) map.updateMatrix();
+        return map.matrix;
+      });
+      vMapUv = transform.mul(T.vec3(T.uv(material.map.channel ?? 0), 1)).xy;
+      symbols.set("vMapUv", vMapUv);
+    }
+    const sample = material.map
       ? mapTex.sample(T.vec2(vMapUv.x, T.mix(vMapUv.y, T.sub(1.0, vMapUv.y), flipMap)))
-      : T.vec4(1));
+      : T.vec4(1);
+    symbols.set("sampledDiffuseColor", sample);
+    // onBeforeCompile may replace map_fragment entirely. Such a shader
+    // starts with the tint, then supplies its own (often blended) texels.
+    // Applying Three's default materialColor here would multiply them twice.
+    if (material.map && material.color) {
+      const tint = T.vec4(T.materialReference("color", "color"), 1);
+      if (!/#include\s*<map_fragment>/.test(shader.fragmentShader)) symbols.set("diffuseColor", tint);
+      else if (/\b(?:map|sampledDiffuseColor)\b/.test(fragment)) symbols.set("diffuseColor", tint.mul(sample));
+    }
+    // A custom coverage test replaces the fixed cutoff, including in
+    // distant mip levels where coverage can be below the fixed threshold.
+    if (!/#include\s*<alphatest_fragment>/.test(shader.fragmentShader)) node.alphaTest = 0;
     symbols.set("normalMap", normTex);
+    const unit = new THREE.Vector2(1, 1);
+    symbols.set("normalScale", T.uniform(material.normalScale ?? unit, "vec2")
+      .onObjectUpdate((f: any) => f.material?.normalScale ?? unit));
+    symbols.set("material", { specularColor: T.specularColor });
+    symbols.set("outgoingLight", T.property("vec3"));
     symbols.set("roughnessFactor", T.materialRoughness);
     symbols.set("metalnessFactor", T.materialMetalness);
     symbols.set("ambientOcclusion", T.float(1));
@@ -799,9 +865,10 @@ function compile(state: State, material: any, node: any, shader: Program, sprite
       .normalize().transformDirection(T.cameraWorldMatrix);
     symbols.set("reflectVec", defaultReflect);
     symbols.set("reflectedLight", {
-      indirectDiffuse: T.vec3(1), indirectSpecular: T.vec3(1), directDiffuse: T.vec3(1), directSpecular: T.vec3(1),
+      indirectDiffuse: T.property("vec3"), indirectSpecular: T.property("vec3"),
+      directDiffuse: T.property("vec3"), directSpecular: T.property("vec3"),
     });
-    symbols.set("clearcoatSpecularIndirect", T.vec3(1));
+    symbols.set("clearcoatSpecularIndirect", T.property("vec3"));
     symbols.set("gl_FragColor", T.output);
   }
   // Keep lazy branches for short shaders. Compact long choice graphs to bound pipeline size.
@@ -840,6 +907,7 @@ function compile(state: State, material: any, node: any, shader: Program, sprite
     ]) {
       if (frag.lookup(symbol) !== symbols.get(symbol)) node[output] = frag.lookup(symbol);
     }
+    installLightingPatch(node, symbols, frag.scope, T, fragment);
     if (frag.discarded) node.maskNode = T.not(frag.discarded);
     const irr = frag.lookup("irradiance"), ibl = frag.lookup("iblIrradiance"), rad = frag.lookup("radiance");
     const refl = frag.lookup("reflectVec");
@@ -989,7 +1057,14 @@ export function prepareMaterials(renderer: any, _scene: any, boot = sessionBoot)
   library.fromMaterial = function (material: any) {
     if (material.isNodeMaterial) return material;
     const custom = material.isShaderMaterial;
-    const node = custom ? basicNode(THREE, material) : stock.call(this, material);
+    // A depth-only override (e.g. for a contact shadow target) still
+    // needs geometry and depth writes, but no lighting or color attachment.
+    const depthOnly = material.isMeshDepthMaterial && material.colorWrite === false;
+    const node = custom || depthOnly ? basicNode(THREE, material) : stock.call(this, material);
+    if (depthOnly) {
+      node.colorWrite = false;
+      node.colorNode = T.vec4(0, 0, 0, 1);
+    }
     if (!node) return node;
     if (!custom && !Object.hasOwn(material, "onBeforeCompile")) {
       if (!node.colorNode && isRt2D(material.map) && !(material.map?.repeat?.y < 0)) {

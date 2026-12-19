@@ -74,6 +74,20 @@ export class OverlayChanges {
   private body:Element;
   private observer:MutationObserver;
   private root:Element;
+  // Shadow DOM is not a child subtree of the host. Keep the same private
+  // element id space for snapshots, incremental patches and hit testing.
+  readonly shadows:ShadowRoot[]=[];
+  private *elements(){
+    this.shadows.length=0;
+    const queue:Array<Element|ShadowRoot>=[this.body];
+    for(const root of queue)for(const el of root.querySelectorAll('*')){
+      if(el.shadowRoot){
+        this.shadows.push(el.shadowRoot);
+        queue.push(el.shadowRoot);
+      }
+      yield el;
+    }
+  }
   generation=1;
   constructor(doc:Document, Observer:typeof MutationObserver, eventTargets=false){
     if(eventTargets)this.nodes=new Map();
@@ -83,7 +97,9 @@ export class OverlayChanges {
     this.watch();
   }
   private watch(){
-    this.observer.observe(this.root,{subtree:true,attributes:true,childList:true,characterData:true});
+    const config={subtree:true,attributes:true,childList:true,characterData:true};
+    this.observer.observe(this.root,config);
+    for(const shadow of this.shadows)this.observer.observe(shadow,config);
   }
   // Linkedom updates the backing Attr directly on subsequent style.left etc.
   // writes. MutationObserver only sees the first assignment. Sample the small
@@ -173,8 +189,11 @@ export class OverlayChanges {
   snapshot(prepare:()=>void) {
     this.observer.disconnect();
     try{
-      prepare();
       this.body=this.root.ownerDocument.body;
+      // Discover roots before measuring press targets. A shadow host can
+      // itself be inside a shadow tree.
+      const elements=Array.from(this.elements());
+      prepare();
       const previousIds=this.ids;
       this.ids=new WeakMap();
       this.nodes?.clear();
@@ -187,7 +206,7 @@ export class OverlayChanges {
       this.trackStyle(this.root);this.trackStyle(this.body);
       this.choices=[];
       let index=0;
-      for(const el of this.body.querySelectorAll('*')){
+      for(const el of elements){
         if(/^(?:script|style|meta|link|iframe|object|embed|template|audio|video|foreignobject|textarea|option)$/i.test(el.localName))continue;
         const n=this.nodes?(previousIds.get(el)??++this.nextId):++index;
         this.ids.set(el,n);

@@ -55,3 +55,27 @@ test('incomplete, multisampled, partial and incompatible blits never submit a co
   copy(gl.DEPTH_BUFFER_BIT|gl.STENCIL_BUFFER_BIT);
   assert.deepEqual(calls.at(-1),[depth,output]);
 });
+
+test('fence polls track queue completion without accepting blocking waits or stale handles',async()=>{
+  const {renderer,gl}=fixture();
+  assert.equal(renderer.extensions.has('EXT_color_buffer_float'),true);
+  const fence=()=>gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0);
+  assert.equal(fence(),null);
+  let resolve!:()=>void;
+  renderer.backend.device={queue:{onSubmittedWorkDone:()=>new Promise<void>(ok=>{resolve=ok;})}};
+  const one=fence();
+  assert.equal(gl.clientWaitSync(one,0,0),gl.TIMEOUT_EXPIRED);
+  assert.equal(gl.clientWaitSync(one,0,10),gl.WAIT_FAILED);
+  resolve();
+  await Promise.resolve();
+  assert.equal(gl.clientWaitSync(one,0,0),gl.ALREADY_SIGNALED);
+  const two=fence();
+  gl.deleteSync(two);
+  resolve();
+  await Promise.resolve();
+  assert.equal(gl.clientWaitSync(two,0,0),gl.WAIT_FAILED);
+  renderer.backend.device.queue.onSubmittedWorkDone=()=>Promise.reject(Error('device lost'));
+  const three=fence();
+  await Promise.resolve();
+  assert.equal(gl.clientWaitSync(three,0,0),gl.WAIT_FAILED);
+});

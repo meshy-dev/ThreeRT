@@ -204,3 +204,23 @@ test("a live uniform test can bypass only a proven identity reduction", () => {
   }
   assert.doesNotMatch(build("value>0.", "total+=.1;"), /!= 0\.0/);
 });
+
+test("nested loops, lexical samplers and an explicit color uniform translate without a fallback", () => {
+  const r = setup();
+  const image = new THREE.Texture();
+  const source = new THREE.ShaderMaterial({
+    vertexShader,
+    uniforms: { albedo: { value: image }, color: { value: new THREE.Color(0.4,0.3,0.2) } },
+    fragmentShader: [
+      "uniform sampler2D albedo; uniform vec3 color; varying vec2 v;",
+      "vec3 sampleAt(vec2 p){return texture2D(albedo,p).rgb;}",
+      "void main(){float albedo=.1; vec3 total=vec3(0.);",
+      "for(int i=0;i<2;i++) for(int j=0;j<2;j++) total+=sampleAt(v+vec2(float(i),float(j))*.003);",
+      "gl_FragColor=vec4(color+total*albedo,1.);}",
+    ].join("\n"),
+  });
+  const node=r.library.fromMaterial(source);
+  assert.equal(materialStats(r)?.fallbacks,0);
+  assert.equal(materialStats(r)?.shaders,1);
+  assert.ok(node.fragmentNode?.isNode);
+});

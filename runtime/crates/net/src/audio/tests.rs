@@ -536,3 +536,50 @@ fn device_lifecycle() {
     }
     capture_output(false);
 }
+
+#[test]
+fn stereo_fractional_delay_and_zero_delay() {
+    for frames in [0.0, 2.5, 145.5, 479.5] {
+        let mut m = mixer();
+        add(&mut m, 2, NODE_BUFFER_SOURCE);
+        m.apply(Cmd::Node(3, new_node_with_delay(CTX, NODE_DELAY, RATE, 0.01)));
+        let mut a = vec![0.0; 768];
+        a[0] = 1.0;
+        a[512] = 0.25;
+        let b = a.iter().map(|v| -v * 0.5).collect();
+        m.apply(Cmd::Buffer(2, buf(RATE, vec![a, b])));
+        param(&mut m, 3, 0, (frames / RATE) as f32);
+        m.apply(Cmd::Connect(2, 3, -1));
+        m.apply(Cmd::Connect(3, CTX, -1));
+        m.apply(Cmd::Start(2, 0., 0., -1.));
+        let [l, r] = m.render_frames(0.0, 1280);
+        for (i, (&left, &right)) in l.iter().zip(&r).enumerate() {
+            let impulse = |x: f64| (1.0 - (x - frames).abs()).max(0.0) as f32;
+            let expected = impulse(i as f64) + 0.25 * impulse(i as f64 - 512.);
+            assert!((left - expected).abs() < 0.0001 && (right + expected * 0.5).abs() < 0.0001, "{frames} @ {i}: {left} {right}");
+        }
+    }
+}
+
+#[test]
+fn delay_feedback_reads_before_writing_the_quantum() {
+    for frames in [0, 350] {
+        let mut m = mixer();
+        add(&mut m, 2, NODE_BUFFER_SOURCE);
+        add(&mut m, 3, NODE_DELAY);
+        add(&mut m, 4, NODE_GAIN);
+        add(&mut m, 5, NODE_GAIN);
+        m.apply(Cmd::Buffer(2, buf(RATE, vec![vec![1.]])));
+        param(&mut m, 3, 0, (frames as f64 / RATE) as f32);
+        param(&mut m, 5, 0, 0.5);
+        for (a, b) in [(2, 3), (3, 4), (4, 5), (5, 3), (4, CTX)] {
+            m.apply(Cmd::Connect(a, b, -1));
+        }
+        m.apply(Cmd::Start(2, 0., 0., -1.));
+        let [l, _] = m.render_frames(0.0, 1536);
+        let gap = frames.max(QUANTUM);
+        for k in 1..=4 {
+            assert!((l[k * gap] - 0.5f32.powi(k as i32 - 1)).abs() < 0.0001, "gap {gap}, k {k}");
+        }
+    }
+}

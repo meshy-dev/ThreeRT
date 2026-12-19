@@ -1,7 +1,7 @@
 // A transparent CSS view with no game script or Java interface. Only styles,
 // text, inert presentation elements and input geometry cross this boundary.
 import {rootSelector,allowedAttribute,patchKey,rangeValue,type Patch} from './changes.ts';
-interface HUD {bodyAttrs?:Record<string,string>;htmlAttrs?:Record<string,string>;probes?:Array<[string,string,string]>;patches?:Patch[];images?:Array<[number,string]>;head?:string;body?:string;cls?:string;style?:string;htmlClass?:string;htmlStyle?:string;focus?:number;}
+interface HUD {pointer?:'coarse'|'fine';shadows?:Array<[number,string]>;bodyAttrs?:Record<string,string>;htmlAttrs?:Record<string,string>;probes?:Array<[string,string,string]>;patches?:Patch[];images?:Array<[number,string]>;head?:string;body?:string;cls?:string;style?:string;htmlClass?:string;htmlStyle?:string;focus?:number;}
 // Only the handheld uses a fixed stage. Desktop CSS coordinates follow
 // the window, including changes to the monitor backing scale.
 export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:number}){
@@ -73,7 +73,54 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
       if(rootSelector(name)&&typeof value==='string'&&el.getAttribute(name)!==value)el.setAttribute(name,value);
     }
   }
+  // A touchscreen WebView may still be presenting a controller session.
+  // Align CSS pointer tests with the guest's matchMedia without altering
+  // width, orientation, motion preferences or access to real touch input.
+  const adjusted=new WeakSet<CSSStyleSheet>();
+  const waiting=new WeakSet<Element>();
+  function applyPointer(pointer:'coarse'|'fine'){
+    if(typeof matchMedia!=='function'||matchMedia('(pointer: '+pointer+')').matches)return;
+    function visit(rules:CSSRuleList){
+      for(const rule of rules){
+        if(rule instanceof CSSMediaRule){
+          const media=rule.media, before=media.mediaText;
+          const after=before.replace(/\((?:any-)?(pointer|hover)\s*:\s*(fine|coarse|none|hover)\)/gi,(_,key,value)=>{
+            const test=key.toLowerCase()==='pointer'?pointer:pointer==='fine'?'hover':'none';
+            return test===value.toLowerCase()?'(min-width: 0px)':'(max-width: 0px)';
+          });
+          if(after!==before)media.mediaText=after;
+        }
+        if('cssRules' in rule)visit((rule as CSSGroupingRule).cssRules);
+      }
+    }
+    for(const tag of all<HTMLStyleElement|HTMLLinkElement>('style,link[rel=stylesheet]')){
+      const css=tag.sheet;
+      if(!css){
+        if(tag.localName==='link'&&!waiting.has(tag)){
+          waiting.add(tag);
+          tag.addEventListener('load',()=>{applyPointer(pointer);measure(true);},{once:true});
+        }
+        continue;
+      }
+      if(adjusted.has(css))continue;
+      adjusted.add(css);
+      try{visit(css.cssRules);}catch{/* An opaque stylesheet keeps its browser defaults. */}
+    }
+  }
   const nodes=new Map<number,Element>();
+  const roots:ShadowRoot[]=[];
+  function* all<T extends Element=Element>(selector:string):Generator<T>{
+    for(const scope of [document,...roots])yield* scope.querySelectorAll<T>(selector);
+  }
+  function first<T extends Element=Element>(selector:string):T|undefined{
+    for(const scope of [document,...roots]){
+      const match=scope.querySelector<T>(selector);
+      if(match)return match;
+    }
+  }
+  function index(root:Element|ShadowRoot){
+    for(const el of root.querySelectorAll('['+patchKey+']'))nodes.set(Number(el.getAttribute(patchKey)),el);
+  }
   let head='',last='',layout=false,lastPatchMeasure=-1e3;
   let styles:Node[]=[];
   // Chromium before 128 reports boxes inside a CSS `zoom` in unzoomed pixels, and
@@ -115,7 +162,7 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
         }
         return z;
       };
-      for(const node of document.querySelectorAll('[data-trt-id]')){
+      for(const node of all('[data-trt-id]')){
         const z=zoomOf(node),raw=node.getBoundingClientRect();
         const r={left:raw.left*z,top:raw.top*z,width:raw.width*z,height:raw.height*z};
         const id=Number(node.getAttribute('data-trt-id'));
@@ -124,7 +171,13 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
         // A press at its centre would land elsewhere: a dialog covers it, or CSS
         // turns its pointer events off. The game menu's touchpad skips it (hit.ts).
         if(r.width>0&&r.height>0){
-          const top=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
+          const x=r.left+r.width/2,y=r.top+r.height/2;
+          let top=document.elementFromPoint(x,y);
+          while(top?.shadowRoot?.elementFromPoint){
+            const deeper=top.shadowRoot.elementFromPoint(x,y);
+            if(!deeper||deeper===top)break;
+            top=deeper;
+          }
           if(!top||!node.contains(top))covered.push(id);
         }
         if(node.hasAttribute('data-trt-range')){
@@ -188,15 +241,31 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
       document.documentElement.className=msg.htmlClass??'';
       document.documentElement.style.cssText=msg.htmlStyle??'';
       sync(document.body,inert(msg.body));
-      for(const el of document.querySelectorAll<HTMLSelectElement>('select[data-trt-unselected]'))el.selectedIndex=-1;
+      nodes.clear();
+      const previous=new Set(roots);
+      roots.length=0;
+      index(document.body);
+      for(const [id,markup] of msg.shadows??[]){
+        const host=nodes.get(id);
+        if(!host||typeof markup!=='string'||!(host instanceof HTMLElement))continue;
+        let shadow:ShadowRoot;
+        try{shadow=host.shadowRoot??host.attachShadow({mode:'open'});}catch{continue;}
+        // Apply identical sanitization at every shadow boundary. The page
+        // cannot execute scripts or register event handlers in the HUD.
+        sync(shadow,inert(markup));
+        index(shadow);
+        roots.push(shadow);
+        previous.delete(shadow);
+      }
+      for(const stale of previous)if(stale.host.isConnected)stale.replaceChildren();
+      if(stage&&msg.pointer)applyPointer(msg.pointer);
+      for(const el of all<HTMLSelectElement>('select[data-trt-unselected]'))el.selectedIndex=-1;
       if(!stage){
         for(const el of [document.documentElement,document.body])
           el.style.setProperty('background','transparent','important');
         for(const el of document.querySelectorAll<HTMLElement>('canvas[data-trt-surface]'))
           el.style.setProperty('opacity','0','important');
       }
-      nodes.clear();
-      for(const el of document.body.querySelectorAll('['+patchKey+']'))nodes.set(Number(el.getAttribute(patchKey)),el);
       if(trailingMeasure!==null&&typeof clearTimeout==='function'){clearTimeout(trailingMeasure);trailingMeasure=null;}
       lastPatchMeasure=Date.now();
       measure(newStyles);
@@ -253,7 +322,7 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
       }
     }
     if(!stage&&msg.focus!==undefined){
-      if(msg.focus)document.querySelector<HTMLElement>('[data-trt-id="'+Number(msg.focus)+'"]')?.focus();
+      if(msg.focus)first<HTMLElement>('[data-trt-id="'+Number(msg.focus)+'"]')?.focus();
       else if(document.activeElement instanceof HTMLElement)document.activeElement.blur();
     }
     if(needMeasure){
@@ -273,11 +342,13 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
       }
     }
     for(const [id,src] of msg.images??[]){
-      const canvas=document.querySelector<HTMLCanvasElement>('canvas[data-trt-id="'+Number(id)+'"]');
+      const canvas=first<HTMLCanvasElement>('canvas[data-trt-id="'+Number(id)+'"]');
       if(!canvas||!src.startsWith('data:image/'))continue;
       const img=new Image();
       img.onload=()=>{
-        if(img.naturalWidth>0&&img.naturalHeight>0&&(canvas.width!==img.naturalWidth||canvas.height!==img.naturalHeight)){
+        const sized=canvas.hasAttribute('width')&&canvas.hasAttribute('height')&&
+          Math.abs(canvas.width*img.naturalHeight-canvas.height*img.naturalWidth)<=Math.max(canvas.width,canvas.height);
+        if(!sized&&img.naturalWidth>0&&img.naturalHeight>0&&(canvas.width!==img.naturalWidth||canvas.height!==img.naturalHeight)){
           canvas.width=img.naturalWidth;
           canvas.height=img.naturalHeight;
         }
@@ -307,7 +378,7 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
   }
   for(const event of ['input','change']){
     document.addEventListener(event,e=>{
-      const el=e.target as HTMLInputElement;
+      const el=(e.composedPath?.()[0]??e.target) as HTMLInputElement;
       if(!el?.matches('input,select,textarea'))return;
       const edit=!stage&&e instanceof InputEvent?{
         data:e.data?.slice(0,16384)??null,inputType:e.inputType,isComposing:e.isComposing,

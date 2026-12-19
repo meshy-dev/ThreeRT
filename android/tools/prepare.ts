@@ -5,6 +5,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { readSources, type Hosted } from '../catalog/sources.ts';
 import { entriesLock, lockPath, readPlan, serialize, writePlan, type Entry } from './plan-cache.ts';
+import { pinPageFiles } from './page-files.ts';
 import { planGraph } from './graph.ts';
 import { createHash } from 'node:crypto';
 
@@ -40,6 +41,8 @@ async function prepare(game: Hosted) {
   if (base.protocol !== 'https:' || !allowedCatalogHost(base.hostname)) throw Error('Invalid catalog host');
   const html = await download(game.playUrl);
   const modules = await planGraph(html.toString('utf8'), game.playUrl, game.entry, download, game.quality?.geometry);
+  const files = await pinPageFiles(base, game.pageFiles, download);
+  if (files && Object.keys(files).some(path => Object.hasOwn(modules,path))) throw Error('Duplicate module and page file');
   const entry = modules[game.entry];
   if (entry.sha256 !== game.entrySha256) throw Error('Catalog digest changed ' + game.slug);
   if (entry.path !== (game.renderer === 'webgl' ? 'migrated' : 'webgpu'))
@@ -48,6 +51,7 @@ async function prepare(game: Hosted) {
   return {
     html: createHash('sha256').update(html).digest('hex'),
     ...await pinMetadata(game, base),
+    ...(files ? { files } : {}),
     modules,
   };
 }

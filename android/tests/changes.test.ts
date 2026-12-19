@@ -175,15 +175,23 @@ test('a recreated HUD receives styles again, preserves badges through patches an
   const messages:any[]=[];
   // The runtime's EventTarget methods operate on DOM nodes. The built-in
   // Node.js implementation requires a branded EventTarget receiver.
-  const {Event,UIEvent,EventTarget}=runInNewContext(bundle('../../runtime/js/core/events')+'\napi;',
+  const {Event,UIEvent,EventTarget,PointerEvent,MouseEvent}=runInNewContext(bundle('../../runtime/js/core/events')+'\napi;',
     {__native:{sys:{now:()=>performance.now()}}});
   const events=new EventTarget();
-  const guest:any={Event,UIEvent,EventTarget,performance,atob,btoa,navigator:{},location:{href:'https://example.test/'},
+  const guest:any={Event,UIEvent,EventTarget,PointerEvent,MouseEvent,performance,atob,btoa,navigator:{},location:{href:'https://example.test/'},
     innerWidth:960,innerHeight:540,addEventListener:events.addEventListener.bind(events),
     dispatchEvent:events.dispatchEvent.bind(events),__androidPost:(s:string)=>messages.push(JSON.parse(s))};
   runInNewContext(bundle('dom'),guest);
   const dom=guest.api.installDocument('<html><head><style>.badge{color:red}</style></head>'+
     '<body><div>A<span class="badge">1</span></div></body></html>');
+  const panelCanvas=dom.doc.createElement('div');
+  panelCanvas.innerHTML='<canvas width="480" height="548"></canvas>';
+  const instrument=panelCanvas.firstElementChild;
+  assert.deepEqual([instrument.width,instrument.height],[480,548]);
+  instrument.width=240;
+  instrument.removeAttribute('height');
+  assert.deepEqual([instrument.width,instrument.height],[240,150]);
+  assert.equal(instrument.getAttribute('width'),'240');
   const sample=dom.doc.createElement('span');
   sample.setAttribute('data-i18n','greeting');
   const data=sample.dataset;
@@ -201,7 +209,7 @@ test('a recreated HUD receives styles again, preserves badges through patches an
     const doc=new DOMParser().parseFromString('<html><head></head><body></body></html>','text/html');
     const w=doc.defaultView;
     const overlay:any={document:doc,Node:w.Node,Element:w.Element,HTMLInputElement:w.HTMLInputElement,
-      HTMLSelectElement:w.HTMLSelectElement,requestAnimationFrame:()=>{},addEventListener:()=>{}};
+      HTMLElement:w.HTMLElement,HTMLSelectElement:w.HTMLSelectElement,requestAnimationFrame:()=>{},addEventListener:()=>{}};
     runInNewContext(hud,overlay);
     return overlay;
   }
@@ -329,6 +337,50 @@ test('a recreated HUD receives styles again, preserves badges through patches an
   layout(380,true);
   layout(380,true);
   assert.deepEqual(sizes,[360,380]);
+
+  const host=dom.doc.createElement('div');
+  host.id='front';
+  dom.doc.body.appendChild(host);
+  const shadow=host.attachShadow({mode:'open'});
+  shadow.innerHTML='<button onclick="forbidden()">Confirm</button><script>forbidden()</script>';
+  const confirm=shadow.querySelector('button');
+  confirm.focus();
+  assert.equal(shadow.activeElement,confirm);
+  assert.equal(dom.doc.activeElement,host);
+  assert.equal(confirm.matches(':focus-visible'),true);
+  assert.equal(shadow.querySelector(':focus'),confirm);
+  assert.equal(host.matches(':focus-within'),true);
+  confirm.blur();
+  assert.equal(confirm.matches(':focus'),false);
+  let releases=0;
+  confirm.onpointerdown=(event:any)=>confirm.setPointerCapture(event.pointerId);
+  confirm.onlostpointercapture=(event:any)=>{
+    assert.equal(confirm.hasPointerCapture(event.pointerId),false);
+    releases++;
+  };
+  await Promise.resolve();
+  dom.flush(performance.now()+1400);
+  const snapshot=messages.shift();
+  assert.equal(snapshot.shadows.length,1);
+  assert.equal(snapshot.pointer,'coarse');
+  fresh.applyHUD(snapshot);
+  const mirror=fresh.document.querySelector('#front').shadowRoot;
+  assert.equal(mirror.querySelector('script'),null);
+  assert.equal(mirror.querySelector('button').hasAttribute('onclick'),false);
+  assert.equal(mirror.querySelector('button').textContent,'Confirm');
+  for(const end of ['up','cancel']){
+    const input={type:'touch',id:5,x:5,y:5,target:confirm.__trtKey};
+    guest.__inputEvent({...input,phase:'down'});
+    assert.equal(confirm.hasPointerCapture(7),true);
+    guest.__inputEvent({...input,phase:end});
+    assert.equal(confirm.hasPointerCapture(7),false);
+  }
+  assert.equal(releases,2);
+  confirm.textContent='Resume';
+  await Promise.resolve();
+  dom.flush(performance.now()+1600);
+  fresh.applyHUD(messages.shift());
+  assert.equal(mirror.querySelector('button').textContent,'Resume');
 
 });
 

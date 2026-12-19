@@ -63,6 +63,16 @@ final class Resources {
                 }
             }
         }
+        JSONObject pageFiles=revision==null?null:revision.optJSONObject("files");
+        if(pageFiles!=null){
+            for(Iterator<String> it=pageFiles.keys();it.hasNext();){
+                String name=it.next();
+                URI resolved=base.resolve(name);
+                if(resolved.toString().startsWith(base.toString())){
+                    pins.put(resolved.getPath(),pageFiles.optJSONObject(name).optString("sha256"));
+                }
+            }
+        }
         JSONObject metadata=revision==null?null:revision.optJSONObject("metadata");
         if(metadata!=null){
             for(Iterator<String> it=metadata.keys();it.hasNext();){

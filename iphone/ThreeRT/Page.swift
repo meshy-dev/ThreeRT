@@ -740,6 +740,7 @@ final class Page: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             send(["type": "suspend"])
         }
         PageThread.shared.post { engine.visible(!on) }
+        if !on { send(["type": "resume"]) }
     }
 
     private func letGo() {

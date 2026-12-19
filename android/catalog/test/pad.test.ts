@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Controller } from "../controls.ts";
+import { installPad } from "../pad.ts";
 import { Trial } from "../trial.ts";
 import type { ControlsSpec, TrialSpec } from "../manifest.ts";
+
+const NativeEvent = Event;
 
 function installMockDom() {
   const g = globalThis as any;
@@ -297,4 +300,60 @@ test("A ramped key nudges on a tap and holds steady after its ramp", () => {
   assert.equal(events().at(-1)?.kind, "keyup");
   assert.equal(events().length, before, "no pulses after both are released");
   pad.reset();
+});
+
+test("standard polling preserves taps, steering and trigger travel without double binding", () => {
+  const { dispatched, stepFrame } = installMockDom();
+  const pad = new Controller({
+    controlSpec: { gamepad: "standard", bindings: { r3: "KeyH" } },
+    companion: { deck: [{ label: "HUD", action: "KeyH" }] },
+  });
+  const poll = pad.standard!.poll;
+  assert.deepEqual(poll(), []);
+  pad.input({ type: "button", code: "a", down: true });
+  pad.input({ type: "button", code: "a", down: false });
+  const first = poll()[0]!;
+  assert.equal(first.mapping, "standard");
+  assert.equal(first.buttons[0].pressed, true);
+  assert.equal(poll()[0]!.buttons[0].pressed, false);
+  assert.equal(first.buttons[0].pressed, true, "snapshots do not mutate");
+  pad.input({ type: "button", code: "r2", down: true });
+  pad.input({ type: "axis", lx: -.22, ly: .35, rx: -2, ry: NaN, lt: .125, rt: .625 });
+  const sample = poll()[0]!;
+  assert.deepEqual(sample.axes, [-.22, .35, -1, 0]);
+  assert.equal(sample.buttons[6].value, .125);
+  assert.equal(sample.buttons[7].value, .625);
+  assert.equal(sample.buttons[7].pressed, true);
+  pad.input({ type: "button", code: "r2", down: false });
+  pad.input({ type: "axis", lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0 });
+  assert.equal(poll()[0]!.buttons[7].value, 0);
+  pad.input({ type: "button", code: "start", down: true });
+  pad.input({ type: "button", code: "start", down: false });
+  stepFrame(500);
+  assert.equal(poll()[0]!.buttons[9].pressed, false, "old load-screen taps expire");
+  assert.equal(dispatched.length, 0);
+  pad.input({ type: "button", code: "r3", down: true });
+  pad.input({ type: "deck", index: 0, down: true });
+  pad.input({ type: "deck", index: 77, down: true });
+  assert.equal(poll()[0]!.buttons[11].pressed, false);
+  pad.input({ type: "button", code: "r3", down: false });
+  assert.deepEqual(dispatched.map(d => d.kind), ["keydown"]);
+  pad.input({ type: "cancel" });
+  assert.deepEqual(dispatched.map(d => d.kind), ["keydown", "keyup"]);
+  assert.deepEqual(poll(), []);
+});
+
+test("the polled controller is scoped to its game and restored after pagehide", () => {
+  installMockDom();
+  const host: any = new EventTarget();
+  const original = () => ["native"];
+  host.navigator = { getGamepads: original };
+  installPad(host, { controlSpec: { gamepad: "standard" } });
+  host.__pad({ type: "button", code: "down", down: true });
+  assert.equal(host.navigator.getGamepads()[0].buttons[13].pressed, true);
+  host.dispatchEvent(new NativeEvent("blur"));
+  assert.deepEqual(host.navigator.getGamepads(), []);
+  host.dispatchEvent(new NativeEvent("pagehide"));
+  assert.equal(host.navigator.getGamepads, original);
+  assert.equal(host.__pad, undefined);
 });

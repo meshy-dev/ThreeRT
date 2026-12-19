@@ -14,6 +14,7 @@ import android.widget.*;
 import dev.threert.play.GraphicsMode;
 import java.text.SimpleDateFormat;
 import java.util.*;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
@@ -57,7 +58,7 @@ final class MenuView extends FrameLayout {
     private LibraryPages.Settings settings;
     // Game pages.
     private Touchpad pad;
-    private KeyDeck keyGrid;
+    private KeyDeck keyGrid, shortcuts;
     // The second screen's keyboard: the top half while it is open, the touchpad moved below it.
     private Keyboard keyboard;
     private LinearLayout typing;
@@ -183,8 +184,14 @@ final class MenuView extends FrameLayout {
         }
 
         Widgets.ScrollPane controls = new Widgets.ScrollPane(ctx);
+        LinearLayout bindings = new LinearLayout(ctx);
+        bindings.setOrientation(LinearLayout.VERTICAL);
+        shortcuts = new KeyDeck(ctx, 4, (index, down) ->
+            menu.sendGuest("op", "deck", "index", Integer.parseInt(index), "down", down));
+        bindings.addView(shortcuts, new LinearLayout.LayoutParams(-1, -2));
         legend = new Legend(ctx);
-        controls.addView(legend);
+        bindings.addView(legend, new LinearLayout.LayoutParams(-1, -2));
+        controls.addView(bindings);
         page("controls", controls);
 
         perf = new PerfView(ctx, menu.stats);
@@ -341,6 +348,7 @@ final class MenuView extends FrameLayout {
         if (!id.equals("touchpad") && pad != null) { pad.releaseAll(); closeTyping(); }
         else if (pad != null) restoreTyping();
         if (!id.equals("keys") && keyGrid != null) keyGrid.releaseAll();
+        if (!id.equals("controls") && shortcuts != null) shortcuts.releaseAll();
         if (gameMode && pageChosen) remember(id);
         if (!gameMode) libraryTitle(id);
         if (id.equals("performance")) { removeCallbacks(tick); tick(); }
@@ -397,6 +405,20 @@ final class MenuView extends FrameLayout {
         return game == null ? "" : prefs.getString((docked ? "page:" : "sheet:") + game.optString("slug"), "");
     }
 
+    // Shortcuts and the controller legend share a page. Saved choices
+    // for the lower screen and the single-screen sheet still take priority.
+    private String firstGamePage() {
+        JSONObject game = menu.game();
+        JSONObject spec = game == null ? null : game.optJSONObject("companion");
+        if (spec != null) {
+            switch (spec.optString("defaultTab")) {
+                case "controls", "deck": return "controls";
+                case "perf": return "performance";
+            }
+        }
+        return docked ? "touchpad" : !menu.keys.isEmpty() ? "keys" : "controls";
+    }
+
     // ---- Model → views ---------------------------------------------------------
 
     void render() {
@@ -425,6 +447,15 @@ final class MenuView extends FrameLayout {
             String slug = game == null ? "" : game.optString("slug");
             String sub = slug.equals("open") ? "Local project" : slug.equals("app") ? "Version " + game.optString("version") : menu.catalog.byline(game);
             title.set(menu.session == null ? "ThreeRT" : menu.session.optString("title"), sub);
+            JSONObject spec = game == null ? null : game.optJSONObject("companion");
+            JSONArray deck = spec == null ? null : spec.optJSONArray("deck");
+            List<String> labels = new ArrayList<>();
+            for (int i = 0; deck != null && i < deck.length() && i < 32; i++) {
+                JSONObject button = deck.optJSONObject(i);
+                labels.add(button == null ? "" : button.optString("label"));
+            }
+            shortcuts.setLabels(labels);
+            shortcuts.setVisibility(labels.isEmpty() ? GONE : VISIBLE);
             legend.set(game);
             perf.preset = preset(menu.session);
             rayTracingChanged();
@@ -432,7 +463,7 @@ final class MenuView extends FrameLayout {
             keysChanged();
             pointerLockChanged();
             consoleRevision = -1;
-            String first = docked ? "touchpad" : !menu.keys.isEmpty() ? "keys" : "controls";
+            String first = firstGamePage();
             String page = menu.mode == Menu.Mode.LOADING ? "controls" : saved().isEmpty() ? first : saved();
             rebuildRail(page);
             show(rail.selectedId(), false);
@@ -512,7 +543,7 @@ final class MenuView extends FrameLayout {
         title.busy = false;
         title.invalidate();
         if (!pageChosen) {
-            String first = docked ? "touchpad" : !menu.keys.isEmpty() ? "keys" : "controls";
+            String first = firstGamePage();
             show(saved().isEmpty() ? first : saved(), true);
         }
         restoreTyping();
@@ -650,6 +681,7 @@ final class MenuView extends FrameLayout {
         if (pad != null) pad.releaseAll();
         if (keyboard != null) keyboard.releaseAll();
         if (keyGrid != null) keyGrid.releaseAll();
+        if (shortcuts != null) shortcuts.releaseAll();
     }
 
     // ---- Pointer ----------------------------------------------------------------

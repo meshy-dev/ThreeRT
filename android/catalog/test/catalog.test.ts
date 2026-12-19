@@ -10,11 +10,11 @@ import { entriesLock } from "../../tools/plan-cache.ts";
 
 test("every catalog game has one valid self-contained threert.json manifest and verified plan lock", () => {
   const gamesDir = join(import.meta.dirname, "..", "games");
-  assert.equal(loadCatalogManifests(gamesDir).length, 4);
+  assert.equal(loadCatalogManifests(gamesDir).length, 5);
   assert.equal(existsSync(join(import.meta.dirname, "..", "ports")), false, "every hosted title is a Meshy Land title");
 
   const { catalog, hosted, manifests } = readSources();
-  assert.equal(hosted.length, 4);
+  assert.equal(hosted.length, 5);
   // GitHub projects first (EdinburghRT ships listed), then Meshy Land, which shows by default only on handhelds.
   assert.deepEqual(catalog.sources.map(s => s.id), ["github", "meshy.land", "device"]);
   assert.deepEqual(catalog.sources.filter(s => s.handheldsOnly).map(s => s.id), ["meshy.land"]);
@@ -22,7 +22,7 @@ test("every catalog game has one valid self-contained threert.json manifest and 
   assert.deepEqual(catalog.games.map(g => [g.slug, g.source]), [
     ["github.com/threert/EdinburghRT", "github"],
     ["lockdown", "meshy.land"], ["neon-coast-z2eikiyl4tnx", "meshy.land"], ["brick-siege", "meshy.land"],
-    ["snowball-showdown-aziya2emdfxl", "meshy.land"], ["open", "device"],
+    ["snowball-showdown-aziya2emdfxl", "meshy.land"], ["fall-line-x34scp663a2r", "meshy.land"], ["open", "device"],
   ]);
   const edinburgh = catalog.games[0] as Record<string, any>;
   assert.equal(edinburgh.repo, "threert/EdinburghRT");
@@ -30,10 +30,10 @@ test("every catalog game has one valid self-contained threert.json manifest and 
   assert.match(edinburgh.package, /^https:\/\//);
   for (const g of hosted) assert.match(g.pageUrl, new RegExp("^https://meshy\\.land/games/"), g.slug);
   const solo = hosted.filter(g => !g.roomRequired);
-  assert.equal(solo.length, 4);
+  assert.equal(solo.length, 5);
 
   const lock = entriesLock(hosted);
-  assert.equal(lock.size, 4);
+  assert.equal(lock.size, 5);
 
   for (const m of manifests) {
     assert.deepEqual(validateManifestSchema(m), []);
@@ -48,7 +48,7 @@ test("every catalog game has one valid self-contained threert.json manifest and 
   }
 });
 
-test("each hosted title carries its Meshy Land cover, a 2:1 WebP beside its manifest", () => {
+test("each hosted title carries a library cover, a 2:1 WebP beside its manifest", () => {
   const { catalog, hosted } = readSources();
   // And EdinburghRT, listed with its own cover (catalog/github/).
   assert.deepEqual(Object.keys(catalog.coverImages).sort(), [...hosted.map(g => g.slug), "github.com/threert/EdinburghRT"].sort());
@@ -183,7 +183,12 @@ test("the quality schema rejects unconsumed fields, contradictory inputs and uns
   const [game] = readSources().manifests;
   const errors = (quality: unknown) => validateManifestSchema({ ...game, resolution: 720, quality }).join("\n");
   assert.equal(errors({maxResolution: 720, gpu: [{post: "full"}]}), "");
+  assert.equal(errors({pageSelect: {id: "detail", auto: "0", performance: "low"}}), "");
+  for (const pageSelect of [{id: "detail"}, {id: "#quality", auto: "low"}, {id: "a", quality: 0},
+    {id: "a", auto: ""}, {id: "a", auto: "1", click: "#start"}])
+    assert.match(errors({pageSelect}), /quality\.pageSelect/);
   for (const bad of [
+    {hudCanvases: ["#map"]}, {hudCanvases: ["a","a"]}, {hudCanvases: []},
     {maxResolution: 540}, {variants: {}}, {devices: {}}, {gpu: []}, {cpu: Array(9).fill({})},
     {geometry: {packedAttributes: ["normal","normal"]}}, {geometry: {versionedQueries: "yes"}},
     {cpu: [{animDecimation: .5}]}, {cpu: [{audioVoices: -1}]}, {gpu: [{localLights: -1}]},
@@ -191,4 +196,16 @@ test("the quality schema rejects unconsumed fields, contradictory inputs and uns
     {gpu: [{geometryLod: {ratio: .2, tolerance: .1, unknown: true}}]},
     {gpu: [{shaderFastMath: 1}]}, {gpu: [{exposure: NaN}]}, {gpu: [{shadows: "per-device"}]},
   ]) assert.match(errors(bad), /quality/, JSON.stringify(bad));
+});
+
+test("a standard gamepad needs controller input and has one stick owner", () => {
+  const base = { id: "com.example.g", name: "G", version: "1", entry: "index.js",
+    input: { gamepad: { needs: ["input.buttons"] } }, controls: { gamepad: "standard" } };
+  const errors = (overrides: object) => validateManifestSchema({ ...base, ...overrides }).join("\n");
+  assert.doesNotMatch(errors({}), /controls|companion/);
+  assert.match(errors({ input: { touch: { needs: ["input.touch"], controls: "page" } } }), /requires input.gamepad/);
+  assert.match(errors({ controls: { ...base.controls, stick: "wasd" } }), /cannot also synthesize/);
+  assert.match(errors({ controls: { gamepad: "custom" } }), /must be "standard"/);
+  for (const defaultTab of ["missing", ["controls"], 0])
+    assert.match(errors({ companion: { defaultTab } }), /companion.defaultTab/);
 });

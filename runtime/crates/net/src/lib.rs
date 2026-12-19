@@ -546,10 +546,12 @@ pub fn install(c: Ctx, native: Value) {
         audio::close_context(arg(a, 0, c).to_u32(c));
         Ok(c.undefined())
     }));
-    // audioNode(ctx, kind: 1 gain | 2 oscillator | 3 buffer source | 4 biquad | 5 compressor | 6 stereo panner) -> id
+    // audioNode(ctx, kind: 1 gain | 2 oscillator | 3 buffer source | 4 biquad | 5 compressor | 6 stereo panner | 7 delay, maxDelayTime?) -> id
     def("audioNode", c.function(|c, _, a| {
-        let kind = arg(a, 1, c).to_u32(c).clamp(1, audio::NODE_STEREO_PANNER as u32) as u8;
-        Ok(c.num(audio::create_node(arg(a, 0, c).to_u32(c), kind) as f64))
+        let kind = arg(a, 1, c).to_u32(c).clamp(1, audio::NODE_DELAY as u32) as u8;
+        let ctx = arg(a, 0, c).to_u32(c);
+        let id = if kind == audio::NODE_DELAY { audio::create_node_with_delay(ctx, kind, arg(a, 2, c).to_num(c)) } else { audio::create_node(ctx, kind) };
+        Ok(c.num(id as f64))
     }));
     // audioConnect(from, to, paramIndex | -1)
     def("audioConnect", c.function(|c, _, a| {

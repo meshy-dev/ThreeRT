@@ -73,6 +73,7 @@ final class Legend extends View {
         return switch (key.toLowerCase(java.util.Locale.ROOT)) {
             case "left stick" -> "ls";
             case "right stick" -> "rs";
+            case "a", "b", "x", "y", "start", "select" -> key.toLowerCase(java.util.Locale.ROOT);
             case "d-pad", "dpad" -> "dpad";
             default -> key;
         };
@@ -87,37 +88,43 @@ final class Legend extends View {
             for (int i = 0; i < guideRows.length(); i++) {
                 JSONArray pair = guideRows.optJSONArray(i);
                 if (pair != null && pair.length() == 2) {
-                    rows.add(new Row(normalizeGlyph(pair.optString(0)), pair.optString(1)));
+                    // The launcher groups related bindings on one line.
+                    // Expand matching pairs into readable individual keycaps.
+                    String[] keys = pair.optString(0).split(" / ");
+                    String[] actions = pair.optString(1).split(" / ");
+                    if (keys.length > 1 && keys.length == actions.length) {
+                        for (int j = 0; j < keys.length; j++) rows.add(new Row(normalizeGlyph(keys[j]), actions[j]));
+                    } else rows.add(new Row(normalizeGlyph(pair.optString(0)), pair.optString(1)));
                 }
             }
         } else if (controls != null) {
             rows.addAll(rows(controls));
         }
-        rows.add(new Row("L3", "Game menu, as Back does"));
+        rows.add(new Row("L3", "Game menu"));
         requestLayout();
         invalidate();
     }
 
     @Override protected void onMeasure(int w, int h) {
         int width = MeasureSpec.getSize(w);
-        int perRow = compact ? 3 : 2;
+        int perRow = compact || rows.size() > 10 && width >= 408 * d ? 3 : 2;
         float grid = 30 * d + (float) Math.ceil(rows.size() / (double) perRow) * 46 * d;
         setMeasuredDimension(width, Math.round(grid + 2 * d));
     }
 
     @Override protected void onDraw(Canvas c) {
-        float w = getWidth();
+        int width = getWidth();
+        float w = width;
         float y = 30 * d;
         c.drawText("CONTROLLER", 2 * d, y - 6 * d, caption);
-        int perRow = compact ? 3 : 2;
+        int perRow = compact || rows.size() > 10 && width >= 408 * d ? 3 : 2;
         float cw = (w - (perRow - 1) * 12 * d) / perRow, gh = 26 * d;
         for (int i = 0; i < rows.size(); i++) {
             Row r = rows.get(i);
             float x = (i % perRow) * (cw + 12 * d), top = y + (i / perRow) * 46 * d;
             fill.setColor(Theme.SURFACE);
             c.drawRoundRect(x, top, x + cw, top + 40 * d, 12 * d, 12 * d, fill);
-            float gw = r.button.equals("L3") ? Theme.glyph(c, getContext(), fill, glyphInk, "ls", x + 8 * d, top + 20 * d, gh)
-                : Theme.glyph(c, getContext(), fill, glyphInk, r.button, x + 8 * d, top + 20 * d, gh);
+            float gw = Theme.glyph(c, getContext(), fill, glyphInk, r.button, x + 8 * d, top + 20 * d, gh);
             label.setColor(r.button.equals("L3") ? Theme.MUTED : Theme.IVORY);
             Theme.line(c, label, r.action, x + gw + 18 * d, Theme.centerBaseline(label, top + 20 * d), cw - gw - 26 * d);
         }

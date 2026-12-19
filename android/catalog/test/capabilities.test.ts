@@ -105,7 +105,7 @@ test("every shipped title declares valid input, except a local project", () => {
 
 test("controller needs follow from each threert.json manifest's bindings", () => {
   const { manifests } = readSources();
-  assert.equal(manifests.length, 4);
+  assert.equal(manifests.length, 5);
   for (const manifest of manifests) {
     const slug = manifest.origin?.slug ?? manifest.id;
     const needs = manifest.input.gamepad?.needs ?? [];
@@ -132,7 +132,7 @@ test("the static matrix: what each reference device can play before anything is 
   // EdinburghRT (the GitHub source) plays by its page's touch controls or with a keyboard and a mouse: a handheld
   // in controller mode plays it by touch, a device with neither cannot.
   const edinburgh = "github.com/threert/EdinburghRT";
-  for (const device of ["retroid-pocket-duo-lite", "touch-handheld", "controller-only"]) {
+  for (const device of ["ayn-thor", "retroid-pocket-duo-lite", "touch-handheld", "controller-only"]) {
     for (const [slug, value] of Object.entries(row(device, "gamepad"))) {
       if (slug === edinburgh) continue;
       assert.match(value, slug === "open" ? /^\? gamepad/ : /^✓ gamepad$/, `${device} ${slug}`);
@@ -148,6 +148,10 @@ test("the static matrix: what each reference device can play before anything is 
   assert.equal(row("phone", "touch")["neon-coast-z2eikiyl4tnx"], "✓ touch");
   assert.equal(remote["snowball-showdown-aziya2emdfxl"], "✗ Needs a controller with a right stick or a touchscreen or a keyboard and a mouse");
   assert.equal(remote["brick-siege"], "✓ gamepad");
+  const downhill = "fall-line-x34scp663a2r";
+  assert.match(remote[downhill], /^✗ Needs a controller with a left stick/);
+  assert.equal(row("ayn-thor", "gamepad")[downhill], "✓ gamepad");
+  assert.equal(row("ayn-thor", "touch")[downhill], "✓ touch");
   // The other clients: a desktop plays every title as the page was written, a phone by touch.
   for (const [slug, value] of Object.entries(row("desktop", "keyboard"))) assert.match(value, slug === "open" ? /^\? keyboard/ : /^✓ keyboard$/, slug);
   for (const [slug, value] of Object.entries(row("iphone", "touch"))) assert.match(value, slug === "open" ? /^\? touch/ : /^✓ touch$/, slug);

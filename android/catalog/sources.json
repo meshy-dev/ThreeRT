@@ -47,7 +47,7 @@
       "default": true,
       "url": "https://meshy.land/",
       "manifests": "games",
-      "updated": "Dec 18, 2026",
+      "updated": "Dec 20, 2026",
       "collection": "Popular games and selected titles",
       "description": "Three.js games published on Meshy Land, checked for ThreeRT.",
       "handheldsOnly": true

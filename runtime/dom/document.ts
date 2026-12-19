@@ -1,10 +1,12 @@
 // DOM surface for the JS realm. Three.js still owns its scene and materials.
 // HTML writes are mirrored as presentation data. GPU commands never cross a WebView.
-import { OverlayChanges, inlineText, rootAttributes } from './changes.ts';
-import { CanvasPreviews, widgetPixels, installHudBlobs } from './previews.ts';
+import { OverlayChanges, inlineText, rootAttributes, patchKey } from './changes.ts';
+import { CanvasPreviews, widgetPixels, widgetSourcePixels, installHudBlobs } from './previews.ts';
 import { installTouch } from './touch.ts';
 import { pick, PRESS_EVENTS } from './hit.ts';
-import { DOMParser } from 'linkedom';
+import { svgPathProperties } from 'svg-path-properties';
+import { DOMParser, NodeFilter } from 'linkedom';
+import { pseudos } from 'css-select';
 import { textBox, canvasMeasure, approximate, FontCalibration } from './text-box.ts';
 import { installOptions } from './options.ts';
 const g=globalThis as any;
@@ -73,9 +75,11 @@ interface DocumentHost {
   // The desktop renderer explicitly adopts a canvas. Other WebGPU canvases
   // remain offscreen even when created before the renderer.
   desktop?:boolean;
+  pointer?:'coarse'|'fine';
+  hudCanvases?:string[];
 }
 
-export function installDocument(html:string, {surfaces,post,optimize,desktop}:DocumentHost) {
+export function installDocument(html:string, {surfaces,post,optimize,desktop,pointer,hudCanvases}:DocumentHost) {
   if(!g.requestIdleCallback) {
     let lastRafAt=0;
     const origRaf=g.requestAnimationFrame;
@@ -162,6 +166,21 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop}:Do
   const view=doc.defaultView;
   const constructors=['HTMLCanvasElement','HTMLImageElement','HTMLElement','HTMLInputElement','HTMLTextAreaElement','HTMLSelectElement','HTMLOptionElement','HTMLFormElement','HTMLButtonElement','HTMLLinkElement','HTMLStyleElement','HTMLSpanElement','HTMLParagraphElement','HTMLLabelElement','HTMLHeadingElement','HTMLUListElement','HTMLOListElement','HTMLLIElement','HTMLTableElement','HTMLTableRowElement','HTMLTableCellElement','HTMLIFrameElement','HTMLScriptElement','HTMLAudioElement','HTMLVideoElement','HTMLMediaElement','HTMLAnchorElement','HTMLDivElement','Element','Node','SVGElement','MutationObserver','DOMParser','Document','DocumentFragment','CharacterData','Text','Comment','XMLSerializer'];
   for(const name of constructors) if(view[name])g[name]=view[name];
+  g.NodeFilter=NodeFilter;
+  // SVG artwork remains in the overlay. Games place labels and checkpoints
+  // along the same paths in their JS realm, often many times for one curve.
+  const curves=new WeakMap<Element,{d:string;path:InstanceType<typeof svgPathProperties>}>();
+  const curve=(el:Element)=>{
+    const d=el.getAttribute('d')||'M0 0';
+    let entry=curves.get(el);
+    if(entry?.d!==d)curves.set(el,entry={d,path:new svgPathProperties(d)});
+    return entry.path;
+  };
+  const svg=g.SVGElement?.prototype;
+  if(svg&&!svg.getTotalLength){
+    svg.getTotalLength=function(){return curve(this).getTotalLength();};
+    svg.getPointAtLength=function(distance:number){return curve(this).getPointAtLength(distance);};
+  }
   g.document=doc;
   set(doc,'defaultView',{value:g});
   set(doc,'baseURI',{value:g.location.href});
@@ -230,7 +249,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop}:Do
   Object.assign(both,{addEventListener:EventTarget.prototype.addEventListener,
     removeEventListener:EventTarget.prototype.removeEventListener,
     dispatchEvent:EventTarget.prototype.dispatchEvent,
-    _eventParent(this:any){return this===doc?win:this.parentNode;}});
+    _eventParent(this:any){return this===doc?win:this.parentNode??(this.nodeType===11?this.host:undefined);}});
   const element=g.Element.prototype;
   installDataset(element);
   if(optimize)cacheInlineText(doc,element);
@@ -384,7 +403,11 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop}:Do
   }
   element.setPointerCapture=function(id:number){captures.set(id,this);};
   element.hasPointerCapture=function(id:number){return captures.get(id)===this;};
-  element.releasePointerCapture=function(id:number){captures.delete(id);};
+  element.releasePointerCapture=function(id:number){
+    if(captures.get(id)!==this)return;
+    captures.delete(id);
+    this.dispatchEvent(new g.PointerEvent('lostpointercapture',{pointerId:id,bubbles:true}));
+  };
   // The Android companion turns its touchpad into a relative input device.
   // Desktop entries wait for the window system to grant the lock.
   if(!desktop){
@@ -408,8 +431,50 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop}:Do
   };
   if(!element.getAnimations)element.getAnimations=()=>[];
   he.click=function(){if(!this.disabled)this.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true}));};
-  he.focus=function(){doc.activeElement=this;this.dispatchEvent(new Event('focus'));};
-  he.blur=function(){doc.activeElement=doc.body;this.dispatchEvent(new Event('blur'));};
+  // Linkedom delegates matches(), closest() and querySelector to css-select.
+  // Its default adapter has no focus state. Use the active element of each
+  // tree, including the host of an open shadow tree, for all three APIs.
+  let keyboardFocus=true;
+  doc.addEventListener('keydown',()=>{keyboardFocus=true;},true);
+  doc.addEventListener('pointerdown',()=>{keyboardFocus=false;},true);
+  const focused=(el:any)=>el.getRootNode()?.activeElement===el;
+  Object.assign(pseudos,{
+    focus:focused,
+    'focus-visible':(el:any)=>focused(el)&&(keyboardFocus||el.matches('input,textarea,[contenteditable]')),
+    'focus-within':(el:any)=>el.contains(el.getRootNode()?.activeElement??null),
+  });
+  he.focus=function(){
+    if(this.disabled||focused(this))return;
+    let prior=doc.activeElement;
+    while(prior?.shadowRoot?.activeElement)prior=prior.shadowRoot.activeElement;
+    if(prior&&prior!==doc.body&&prior!==this)prior.blur?.();
+    let current=this,root;
+    while((root=current.getRootNode?.())?.host){root.activeElement=current;current=root.host;}
+    doc.activeElement=current;
+    this.dispatchEvent(new Event('focus'));
+    this.dispatchEvent(new Event('focusin',{bubbles:true}));
+  };
+  he.blur=function(){
+    if(!focused(this))return;
+    let current=this,root;
+    while((root=current.getRootNode?.())?.host){root.activeElement=null;current=root.host;}
+    doc.activeElement=doc.body;
+    this.dispatchEvent(new Event('blur'));
+    this.dispatchEvent(new Event('focusout',{bubbles:true}));
+  };
+  doc.getAnimations??=()=>[];
+  // Linkedom uses HTMLElement for dialogs. Keep state on the individual
+  // element and forward it as an inert attribute in structural snapshots.
+  he.showModal??=he.show??=function(){
+    if(this.localName!=='dialog')return;
+    this.open=true;this.setAttribute('open','');
+  };
+  he.close??=function(value?:string){
+    if(this.localName!=='dialog'||!this.hasAttribute('open'))return;
+    this.open=false;this.removeAttribute('open');
+    if(value!==undefined)this.returnValue=String(value);
+    this.dispatchEvent(new Event('close'));
+  };
   // Route every ordinary 2D canvas to the same ThreeRT canvas implementation used on desktop.
   const cp=Object.getPrototypeOf(doc.createElement('canvas'));
   const previews=new CanvasPreviews();
@@ -435,8 +500,14 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop}:Do
     primary=undefined;
   }
   for(const k of ['width','height']){
+    // Linkedom's backing canvas has a fixed 300 x 150 initial size, even
+    // when a parsed page or a shadow template specifies a HiDPI canvas.
     const d=Object.getOwnPropertyDescriptor(cp,k)!;
-    set(cp,k,{get:d.get,set(this:any,n:number){
+    set(cp,k,{get(this:any){
+      const value=this.getAttribute(k);
+      const size=value===null?NaN:parseInt(value,10);
+      return size>=0?Math.max(1,Math.min(8192,size)):k==='width'?300:150;
+    },set(this:any,n:number){
       n=Math.max(1,Math.min(8192,Math.floor(+n||0)));
       d.set!.call(this,n);
       if(primary===this)windowCanvas[k]=n;
@@ -471,6 +542,10 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop}:Do
     const make=surfaces.contextFactories.get(kind);
     if(!make)return null;
     this._kind=kind;
+    if(kind==='2d'&&hudCanvases?.includes(this.id)&&this.isConnected&&!opts?.willReadFrequently){
+      const pixels=this.width*this.height;
+      this._hudHalfSize=pixels>widgetPixels&&pixels<=widgetSourcePixels&&!(this.width%2||this.height%2);
+    }
     const ctx=this._context=make(this,opts);
     if(kind==='webgpu'&&ctx&&typeof ctx.getCurrentTexture==='function'){
       const canvas=this;
@@ -503,6 +578,12 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop}:Do
 
   const tracked='button,a,input,select,textarea,label,canvas,[role=button],[data-action],[tabindex],[data-trt-id]';
   const mutations=new OverlayChanges(doc,g.MutationObserver,desktop);
+  const attach=element.attachShadow;
+  if(attach)element.attachShadow=function(options:any){
+    const root=attach.call(this,options);
+    if(options.mode==='open')mutations.invalidate();
+    return root;
+  };
   installOptions(doc,g,el=>mutations.selection(el));
   const rewriteHudBlobs=installHudBlobs(g,()=>mutations.invalidate());
   if(optimize){
@@ -540,6 +621,22 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop}:Do
     }
   }
   const smallCanvases=new Set<any>();
+  const thumbnails=new WeakMap<HTMLCanvasElement,HTMLCanvasElement>();
+  function widgetImage(c:HTMLCanvasElement){
+    // Keep bridge traffic bounded even for high-density 2D instruments.
+    const scale=Math.sqrt(widgetPixels/(c.width*c.height));
+    if(scale>=1||(c as any)._context?._hudHalfSize)return c.toDataURL();
+    let out=thumbnails.get(c);
+    if(!out){out=c.ownerDocument.createElement('canvas');thumbnails.set(c,out);}
+    const w=Math.max(1,Math.floor(c.width*scale)),h=Math.max(1,Math.floor(c.height*scale));
+    if(out.width!==w)out.width=w;
+    if(out.height!==h)out.height=h;
+    const ctx=out.getContext('2d');
+    if(!ctx)return '';
+    ctx.clearRect(0,0,w,h);
+    ctx.drawImage(c,0,0,w,h);
+    return out.toDataURL();
+  }
   const bitmaps=new WeakMap<any,string>();
   let sentHead:string|undefined,sentBody='';
   let started=false;
@@ -567,10 +664,10 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop}:Do
     if(!patches)mutations.snapshot(()=>{
       active.clear();
       smallCanvases.clear();
-      for (const e of doc.querySelectorAll(tracked)) {
+      for (const scope of [doc,...mutations.shadows]) for (const e of scope.querySelectorAll(tracked)) {
         track(e);
         if(e.localName==='canvas'&&e._kind==='2d'){
-          if(e.width*e.height<=widgetPixels)smallCanvases.add(e);
+          if(e.width*e.height<=widgetSourcePixels)smallCanvases.add(e);
           else previews.attach(e);
         }else if(e.localName==='canvas'&&e._kind==='webgpu'&&e!==primary){
           previews.attach(e);
@@ -587,9 +684,9 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop}:Do
     if(!patches||dueCanvases){
       if(smallCanvases.size)lastCanvasTime=time;
       for(const c of smallCanvases){
-        if(!c.isConnected||c.width*c.height>widgetPixels){smallCanvases.delete(c);continue;}
-        const data=c.toDataURL();
-        if(data!==bitmaps.get(c)){bitmaps.set(c,data);images.push([c.__trtKey,data]);}
+        if(!c.isConnected||c.width*c.height>widgetSourcePixels){smallCanvases.delete(c);continue;}
+        const data=widgetImage(c);
+        if(data&&data!==bitmaps.get(c)){bitmaps.set(c,data);images.push([c.__trtKey,data]);}
       }
     }
     const probes=calibration.pending?calibration.take():undefined;
@@ -604,15 +701,18 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop}:Do
     const head=rewriteHudBlobs(Array.from(doc.head.querySelectorAll('style,link[rel=stylesheet]'),(e:any)=>e.outerHTML).join(''));
     const rawBody=Array.from(doc.body.childNodes,(e:any)=>e.localName==='script'?'':e.outerHTML??(e.nodeType===3?e.toString():'')).join('');
     const body=rewriteHudBlobs(rawBody);
+    const shadows=mutations.shadows.length?mutations.shadows.map(root=>[
+      Number(root.host.getAttribute(patchKey)),rewriteHudBlobs(root.innerHTML)
+    ]):undefined;
     const cls=doc.body.className,style=doc.body.getAttribute('style')||'';
     const htmlClass=doc.documentElement.className,htmlStyle=doc.documentElement.getAttribute('style')||'';
     const bodyAttrs=rootAttributes(doc.body),htmlAttrs=rootAttributes(doc.documentElement);
     const choices=mutations.choices;
-    const combined=JSON.stringify([cls,style,htmlClass,htmlStyle,bodyAttrs,htmlAttrs,choices])+'|'+body;
+    const combined=JSON.stringify([cls,style,htmlClass,htmlStyle,bodyAttrs,htmlAttrs,choices,shadows])+'|'+body;
     if(head!==sentHead||combined!==sentBody){
       // A structural HUD change does not invalidate a previously sent
       // stylesheet. Keep an empty string significant when styles are removed.
-      post({type:'overlay',head:head===sentHead?undefined:head,body,cls,style,htmlClass,htmlStyle,bodyAttrs,htmlAttrs,images,probes,patches:choices.length?choices:undefined});
+      post({type:'overlay',head:head===sentHead?undefined:head,body,shadows,pointer,cls,style,htmlClass,htmlStyle,bodyAttrs,htmlAttrs,images,probes,patches:choices.length?choices:undefined});
       sentHead=head;sentBody=combined;
     }else if(images.length||probes)post({type:'overlay',images,probes});
   }

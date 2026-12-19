@@ -503,12 +503,16 @@ export class CanvasRenderingContext2D extends PathMethods {
   /** @internal */ _intRects = true;
   /** @internal */ _blank = true;
   /** @internal */ _clipped = false;
+  /** @internal */ _hudHalfSize = false;
 
   /** @internal */ constructor(canvas: CanvasHost, attrs?: any) {
     super();
     this._canvas = canvas;
     this._attrs = { alpha: attrs?.alpha !== false, colorSpace: "srgb", desynchronized: false, willReadFrequently: !!attrs?.willReadFrequently };
-    this._id = c2d.create(canvas.width >>> 0, canvas.height >>> 0);
+    this._hudHalfSize = canvas._hudHalfSize === true;
+    const shift = this._hudHalfSize ? 1 : 0;
+    this._id = c2d.create(canvas.width >>> shift, canvas.height >>> shift);
+    if (this._hudHalfSize) this._setM(this._s.m);
     track(this, this._id);
   }
 
@@ -521,6 +525,8 @@ export class CanvasRenderingContext2D extends PathMethods {
     this._intRects = true;
     this._blank = true;
     this._clipped = false;
+    // A resized widget may now be an ordinary canvas. Revert to 1:1.
+    this._hudHalfSize = false;
     c2d.resize(this._id, w >>> 0, h >>> 0);
     this._s = initialState();
     this._stack = [];
@@ -542,7 +548,7 @@ export class CanvasRenderingContext2D extends PathMethods {
     }
     const m = this._s.m;
     const W = this._canvas.width >>> 0, H = this._canvas.height >>> 0;
-    if (wasBlank && intOnly && !this._clipped && r.length >= 16 && W > 0 && H > 0 && W * H <= 2073600 &&
+    if (wasBlank && intOnly && !this._clipped && !this._hudHalfSize && r.length >= 16 && W > 0 && H > 0 && W * H <= 2073600 &&
         m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1 && m[4] === 0 && m[5] === 0 &&
         typeof this._s.fill === "string") {
       const col = parseColor(this._s.fill);
@@ -581,10 +587,21 @@ export class CanvasRenderingContext2D extends PathMethods {
     c2d.restore(this._id);
     this._fontPx = 0;
   }
-  reset() { this._rects.length = 0; this._intRects = true; this._blank = true; this._clipped = false; c2d.reset(this._id); this._s = initialState(); this._stack = []; this._fontPx = 10; }
+  reset() {
+    this._rects.length = 0; this._intRects = true; this._blank = true; this._clipped = false;
+    c2d.reset(this._id); this._s = initialState(); this._stack = []; this._fontPx = 10;
+    if (this._hudHalfSize) this._setM(this._s.m);
+  }
 
   // ---- transforms
-  /** @internal */ _setM(m: M) { if (!m.every(Number.isFinite)) return; this._flushRects(); this._s.m = m; c2d.setTransform(this._id, ...m); }
+  /** @internal */ _setM(m: M) {
+    if (!m.every(Number.isFinite)) return;
+    this._flushRects(); this._s.m = m;
+    // The guest retains its original coordinates, transform and hit areas.
+    // Only the display bitmap is sampled at the HUD's transmission size.
+    if (this._hudHalfSize) c2d.setTransform(this._id, m[0]/2, m[1]/2, m[2]/2, m[3]/2, m[4]/2, m[5]/2);
+    else c2d.setTransform(this._id, ...m);
+  }
   scale(x: number, y: number) { this._setM(mul(this._s.m, [+x, 0, 0, +y, 0, 0])); }
   rotate(a: number) { a = +a; if (!Number.isFinite(a)) return; const c = Math.cos(a), s = Math.sin(a); this._setM(mul(this._s.m, [c, s, -s, c, 0, 0])); }
   translate(x: number, y: number) { this._setM(mul(this._s.m, [1, 0, 0, 1, +x, +y])); }

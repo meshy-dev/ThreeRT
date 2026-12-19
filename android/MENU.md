@@ -53,7 +53,7 @@ If the second screen goes away, the main screen returns to the grid. If it comes
 
 ## Sources
 
-ThreeRT is the player. Sources supply titles, as package sources do for a package manager. **GitHub** lists projects that publish a ThreeRT package ([docs/PROJECTS.md](../docs/PROJECTS.md)): EdinburghRT ships listed, and a `threert://github.com/<owner>/<repo>` link adds a repository. **Meshy Land** is the default source: it ships with the app. Every hosted title, Lockdown, Neon Coast, Brick Siege and Snowball Showdown, comes from Meshy Land, and **Open project** from **This device**.
+ThreeRT is the player. Sources supply titles, as package sources do for a package manager. **GitHub** lists projects that publish a ThreeRT package ([docs/PROJECTS.md](../docs/PROJECTS.md)): EdinburghRT ships listed, and a `threert://github.com/<owner>/<repo>` link adds a repository. **Meshy Land** is enabled by default on game handhelds. It lists Lockdown, Neon Coast, Brick Siege, Snowball Showdown and Fall Line. **This device** supplies **Open project**.
 
 Meshy Land is `handheldsOnly`: it shows by default only on game handhelds, devices with a built-in controller and no phone (Capabilities.handheld). On phones and tablets it starts off, and its Sources card says so; its switch turns it on, and the choice persists. GitHub projects and EdinburghRT show everywhere.
 

@@ -57,3 +57,16 @@ test('offline plans reject tampering, missing inputs, digest drift and origin ch
   writePlan(game,revision,digest,dir);
   assert.deepEqual(readPlan(game,lock,dir),revision);
 });
+
+test('the lock binds additional page files, their roles, content and order',()=>{
+  const page={...game,pageFiles:[{path:'a.js',kind:'script' as const},{path:'ui.css',kind:'style' as const}]};
+  const files={'a.js':{kind:'script' as const,sha256:'4'.repeat(64)},'ui.css':{kind:'style' as const,sha256:'5'.repeat(64)}};
+  const hash=serialize(page,{...revision,files}).digest;
+  assert.notEqual(hash,digest);
+  assert.throws(()=>serialize(page,{...revision,files:{...files,'a.js':{...files['a.js'],sha256:''}}}),/page file digest/);
+  assert.throws(()=>serialize(page,revision),/Page file list/);
+  assert.throws(()=>serialize(game,{...revision,files}),/Page file list/);
+  assert.throws(()=>serialize(page,{...revision,files:{...files,'a.js':{...files['a.js'],kind:'worker'}}}),/Page file list/);
+  assert.throws(()=>serialize({...page,pageFiles:page.pageFiles.slice().reverse()},{...revision,files}),/Page file list/);
+  assert.notEqual(serialize(page,{...revision,files:{...files,'a.js':{...files['a.js'],sha256:'6'.repeat(64)}}}).digest,hash);
+});

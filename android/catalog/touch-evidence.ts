@@ -46,6 +46,11 @@ export async function touchEvidence(game: Game, lock: Map<string, string>, cache
   const pattern = controls === "direct" ? DIRECT : PAGE;
   const files: [URL, string][] = [[new URL(game.playUrl), (plan as any).html],
     ...Object.entries(plan.modules).map(([path, m]) => [new URL(path, game.playUrl), (m as any).sha256] as [URL, string])];
+  // A responsive page can expose its controls entirely with a linked media
+  // query. Inspect only reviewed CSS with an exact hash in this plan.
+  if (controls === "page") for (const [path, file] of Object.entries(plan.files ?? {})) {
+    if (file.kind === "style") files.push([new URL(path, game.playUrl), file.sha256]);
+  }
   let found: string | null = null;
   for (const [url, sha] of files) {
     if (!sha) continue;

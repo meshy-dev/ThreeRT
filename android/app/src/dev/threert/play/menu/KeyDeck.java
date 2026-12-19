@@ -17,6 +17,7 @@ import java.util.function.BiConsumer;
  */
 final class KeyDeck extends View implements Nav.Target {
     final List<String> codes = new ArrayList<>();
+    private List<String> labels;
     private final SparseIntArray touching = new SparseIntArray(); // pointer → cap
     private final int[] holds = new int[32];
     private final BiConsumer<String, Boolean> sink;
@@ -35,7 +36,15 @@ final class KeyDeck extends View implements Nav.Target {
         small = Theme.ink(c, Theme.MEDIUM, 12.5f, Theme.IVORY);
     }
 
+    void setLabels(List<String> labels) {
+        List<String> indices = new ArrayList<>();
+        for (int i = 0; i < labels.size(); i++) indices.add(String.valueOf(i));
+        set(indices);
+        this.labels = labels;
+    }
+
     void set(List<String> next) {
+        labels = null;
         releaseAll();
         focusCap = Math.min(focusCap, next.size() - 1);
         codes.clear();
@@ -145,7 +154,7 @@ final class KeyDeck extends View implements Nav.Target {
             float lift = down ? edge : 0;
             fill.setColor(down ? Theme.PRESSED : Theme.RAISED);
             c.drawRoundRect(x, y + lift, x + cw, y + ch - edge + lift, r, r, fill);
-            String label = Theme.action(codes.get(i));
+            String label = labels == null ? Theme.action(codes.get(i)) : labels.get(i);
             TextPaint p = label.length() > 2 ? small : ink;
             p.setColor(down ? Theme.ACCENT : Theme.IVORY);
             float tw = Math.min(p.measureText(label), cw - 10 * d);

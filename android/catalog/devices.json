@@ -2,6 +2,11 @@
   "$comment": "Reference devices for the static input matrix (node android/catalog/admit.ts). Each lists the capability ids its shell provides (capabilities.ts). On a device the client detects them (Capabilities.java, iphone/ThreeRT/Page.swift, macos/ThreeRT/Page.swift, windows/app/Page.cs); this file only answers 'would it run there?' before anything is installed.",
   "devices": [
     {
+      "id": "ayn-thor",
+      "name": "AYN Thor",
+      "capabilities": ["input.buttons", "input.analog.left", "input.analog.right", "input.touch", "input.touch.auxiliary", "display.auxiliary"]
+    },
+    {
       "id": "retroid-pocket-duo-lite",
       "name": "Retroid Pocket Duo Lite",
       "capabilities": ["input.buttons", "input.analog.left", "input.analog.right", "input.touch", "input.touch.auxiliary", "display.auxiliary"]

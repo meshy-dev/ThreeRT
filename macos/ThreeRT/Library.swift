@@ -223,7 +223,8 @@ final class Library: ObservableObject {
         game["revision"] = revision
         let base = url.deletingLastPathComponent()
         var pins: [URL: String] = [:]
-        for (path, plan) in modules {
+        let pageFiles = revision["files"] as? [String: Any] ?? [:]
+        for (path, plan) in modules.merging(pageFiles, uniquingKeysWith: { module, _ in module }) {
             if let plan = plan as? [String: Any], let sha = plan["sha256"] as? String, let u = URL(string: path, relativeTo: url)?.absoluteURL { pins[u] = sha }
         }
         if let metadata = revision["metadata"] as? [String: String] {

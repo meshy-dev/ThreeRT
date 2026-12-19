@@ -286,7 +286,7 @@ fn native_catalog_trial() {
                     let path = url.strip_prefix(&base);
                     let digest = path
                         .or_else(|| url.strip_prefix(&origin))
-                        .and_then(|p| rev["modules"].get(p))
+                        .and_then(|p| rev["modules"].get(p).or_else(|| rev["files"].get(p)))
                         .and_then(|v| v["sha256"].as_str())
                         .map(String::from);
                     let allowed = path.is_some()

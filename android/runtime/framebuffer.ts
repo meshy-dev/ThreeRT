@@ -11,7 +11,27 @@ export function framebufferAccess(renderer:any,options:any={}) {
   const READ_FRAMEBUFFER=0x8ca8,DRAW_FRAMEBUFFER=0x8ca9,DEPTH_BUFFER_BIT=0x100,STENCIL_BUFFER_BIT=0x400,NEAREST=0x2600;
   const buffers=new WeakMap<object,{__webglFramebuffer:object}>();
   let read:any,draw:any;
+  // The WebGPU renderer submits at the end of each render. Some pages
+  // poll a GL fence before hiding their loading screen. This is deliberately
+  // non-blocking: waiting synchronously would also stop promise callbacks.
+  const SYNC_GPU_COMMANDS_COMPLETE=0x9117,ALREADY_SIGNALED=0x911a,TIMEOUT_EXPIRED=0x911b,WAIT_FAILED=0x911d;
+  const fences=new WeakMap<object,number>();
   const queries=Object.freeze({
+    SYNC_GPU_COMMANDS_COMPLETE,ALREADY_SIGNALED,TIMEOUT_EXPIRED,WAIT_FAILED,
+    fenceSync(condition:number,flags:number){
+      const queue=renderer.backend?.device?.queue;
+      if(condition!==SYNC_GPU_COMMANDS_COMPLETE||flags!==0||!queue?.onSubmittedWorkDone)return null;
+      const fence=Object.freeze({});
+      fences.set(fence,TIMEOUT_EXPIRED);
+      const mark=(status:number)=>{ if(fences.has(fence))fences.set(fence,status); };
+      queue.onSubmittedWorkDone().then(()=>mark(ALREADY_SIGNALED),()=>mark(WAIT_FAILED));
+      return fence;
+    },
+    flush(){}, // No pending GL command buffer.
+    clientWaitSync(fence:object,flags:number,timeout:number){
+      return flags===0&&timeout===0 ? fences.get(fence)??WAIT_FAILED : WAIT_FAILED;
+    },
+    deleteSync(fence:object){fences.delete(fence);},
     canvas,getContextAttributes:attributes,getExtension:()=>null,
     READ_FRAMEBUFFER,DRAW_FRAMEBUFFER,DEPTH_BUFFER_BIT,STENCIL_BUFFER_BIT,NEAREST,
     bindFramebuffer(binding:number,target:any){
@@ -49,5 +69,7 @@ export function framebufferAccess(renderer:any,options:any={}) {
   }};
   renderer.getContext=()=>queries;
   renderer.getContextAttributes=attributes;
-  renderer.extensions={has:()=>false,get:()=>null};
+  // WebGPU guarantees the half-float color attachment used by Three's
+  // off-screen HDR targets. Keep extension queries capability-based.
+  renderer.extensions={has:(name:string)=>name==='EXT_color_buffer_float',get:()=>null};
 }

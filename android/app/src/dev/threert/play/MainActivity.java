@@ -267,6 +267,7 @@ public final class MainActivity extends Activity implements Menu.Host {
     private void again(){if(appMode)startApp();else library();}
     private void library(){
         clean();
+        pad.standard=false;
         library=true;
         target="native";
         direct=false;
@@ -306,6 +307,8 @@ public final class MainActivity extends Activity implements Menu.Host {
             return;
         }
         clean();library=false;
+        JSONObject controls=game.optJSONObject("controlSpec");
+        pad.standard=controls!=null && "standard".equals(controls.optString("gamepad"));
         lastGame=game;lastBench=bench;lastCode=code;
         String url=game.optString("playUrl","https://threert.invalid/"+selected+"/index.html");
         if(code!=null)url=appMode?Bundled.PAGE:"https://threert.invalid/local/"+sha256(code)+"/index.html";

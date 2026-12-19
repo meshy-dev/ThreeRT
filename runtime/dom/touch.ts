@@ -68,7 +68,13 @@ export function installTouch(host:any, hit:(e:Contact)=>any, captures:Map<number
       dispatch(new host.MouseEvent('mouse'+phase,{...p,button:0}));
       if(phase==='up'&&!finger.dragged&&!current.disabled)dispatch(new host.MouseEvent('click',p));
     }
-    if(end)captures.delete(id);
+    if(end){
+      const owner=captures.get(id);
+      if(owner){
+        captures.delete(id);
+        owner.dispatchEvent(new host.PointerEvent('lostpointercapture',{...p,cancelable:false}));
+      }
+    }
   }
   function cancel(){
     for(const [id,{touch}] of fingers)send({phase:'cancel',id:id-2,x:touch.clientX,y:touch.clientY});

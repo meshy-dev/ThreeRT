@@ -216,7 +216,13 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
                 if(value)hints.pause();else hints.resume();
             }
             paused=value;
-            if(!value){pending=2;request();return;}
+            if(!value){
+                // A page may ignore gamepads between window blur and focus.
+                if(started&&!library)check(NativeHost.event("{\"type\":\"resume\"}",null));
+                pending=2;
+                request();
+                return;
+            }
             if(queued){
                 Choreographer.getInstance().removeFrameCallback(this);
                 queued=false;

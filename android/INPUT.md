@@ -62,6 +62,12 @@ A title lists the ways it can be played and what each way needs. A scheme it lea
 
 The build rejects a shipped title without a valid `input` (unknown ids or schemes, a gamepad without `input.buttons`, a keyboard scheme needing anything but `input.text` and `input.pointer`, `input.touch.auxiliary` without `display.auxiliary`, a missing `controls`). It also reads each hosted title's planned HTML and modules ([`catalog/touch-evidence.ts`](catalog/touch-evidence.ts), cached per plan) and rejects a touch declaration the code does not back: `page` needs a coarse-pointer or touch test, `direct` needs a `pointerdown`, `touchstart` or `mousedown` listener. Run it alone with `node android/catalog/touch-evidence.ts`. The check catches a declaration with nothing behind it; whether the controls finish a session is still checked on a device. An opened local project declares nothing. It is admitted in the device's mode, because nothing about it is known before it runs.
 
+### Games that poll a controller
+
+Set `controls.gamepad` to `"standard"` for pages that read `navigator.getGamepads()`. The standard layout forwards both sticks and analog brake and gas values. A tap that finishes between polls stays visible for one sample, up to 250 ms. Cancel, focus loss and disconnect clear held inputs. Explicit bindings override individual buttons. The host keeps L3 for the game menu. Fall Line uses a left stick and buttons. Its R3 binding sends `KeyH` and the rest of its driving controls go through the page’s own controller support.
+
+The `companion.defaultTab` field selects the starting panel on a second display. A `companion.deck` entry routes its labeled action through the same bindings and release handling as the game controller. A deck never changes the capabilities required to start the game.
+
 ## Input mode
 
 A device offers a mode for each way it can play: the controller with buttons, touch with a touchscreen, the keyboard with a keyboard and a mouse. A device with buttons and a touchscreen offers both of the first two. **Settings › Controls** switches between **Controller** (the default) and **Touch**. The choice persists. A device without a touchscreen is always in controller mode and one without buttons is always in touch mode; Settings says so instead of offering a switch.
@@ -105,7 +111,7 @@ node android/catalog/admit.ts --caps input.buttons --mode gamepad
 node android/catalog/admit.ts --json
 ```
 
-The reference set has the clients too: `iphone`, `iphone-controller` and `desktop`. On a D-pad-only device, Snowball needs a right stick, a touchscreen, or a keyboard and a mouse. Everything else plays everywhere in the reference set. Add a device to `devices.json` to ask about it.
+The reference set has the clients too: `iphone`, `iphone-controller` and `desktop`. On a device with only a D-pad and buttons, games that require a stick need another input scheme. Fall Line requires the left stick in Controller mode and supports a touchscreen on its own. Add a device to `devices.json` to ask about it.
 
 ## The touchpad and the page
 
@@ -140,7 +146,7 @@ The log reports `Input <mode> [<capabilities>]` whenever either changes.
 
 ## Limitations
 
-- Every reference device is a guess at its capabilities. Only the Retroid Pocket Duo Lite was checked against `Capabilities.detect`.
-- `input.pointer`, `input.text` and `input.touch.auxiliary` are detected, but no title needs them yet.
+- Reference devices describe the controllers and screens present at test time. The Retroid Pocket Duo Lite and AYN Thor profiles have been checked against `Capabilities.detect`.
+- `input.pointer`, `input.text` and `input.touch.auxiliary` are separate capabilities. Hosted desktop games request keyboard and pointer input. The second screen is optional.
 - A title whose page reads touch support in a way `runtime/dom.ts` does not answer, such as a user-agent check, keeps its own idea of the device. Read its source before declaring `page`.
 - Benchmarks run in the device's mode. Most titles now measure with a fine pointer and without their touch controls, where they used to always run with a coarse one.

@@ -151,7 +151,8 @@ export function planModule(bytes:Uint8Array, renderer?:string,
     },
     AssignmentExpression(n:any,path:any[]){
       const name=key(n.left);
-      if(n.left.object?.type!=='ThisExpression'||!/^is(?:BufferGeometry|Mesh|Mesh(?:Lambert|Standard|Physical|Phong)NodeMaterial|RenderPipeline|PassNode|WebGLRenderer|WebGLRenderTarget|WebGPUBackend|WebGLBackend|WebGPURenderer|(?:Point|Directional|Spot|RectArea|Ambient|Hemisphere)Light|LightProbe)$/.test(name))return;
+      const matrix=name==='isMatrix4'&&key(n.left.object)==='prototype';
+      if(!matrix&&(n.left.object?.type!=='ThisExpression'||!/^is(?:Material|Texture|RenderTarget|BufferAttribute|WebGLCubeRenderTarget|(?:Directional|Point|Spot)LightShadow|Matrix4|Sprite|Line|Points|BufferGeometry|Mesh|Mesh(?:Lambert|Standard|Physical|Phong)NodeMaterial|RenderPipeline|PassNode|WebGLRenderer|WebGLRenderTarget|WebGPUBackend|WebGLBackend|WebGPURenderer|(?:Point|Directional|Spot|RectArea|Ambient|Hemisphere)Light|LightProbe)$/.test(name)))return;
       const cls=path.findLast(m=>m.type==='ClassExpression'||m.type==='ClassDeclaration');
       if(!cls)return;
       const parent=path[path.indexOf(cls)-1];
@@ -184,6 +185,46 @@ export function planModule(bytes:Uint8Array, renderer?:string,
       }else{
         const at=cls.node.end;
         edits.push([at,at,';'+cls.name+'='+call+cls.name+');']);
+      }
+    }
+    // Pre-update-range Three builds (e.g. r170) lack hooks used by the
+    // r187 WebGPU backend. Only touch a complete, structurally recognized
+    // legacy core. In particular, allowOverride is required for depth-only
+    // shadow passes, otherwise materials sample the attachment being drawn.
+    const texture=classes.get('isTexture');
+    const hasMethod=(cls:any,method:string)=>cls.node.body.body.some((m:any)=>m.key?.name===method);
+    if(mode==='webgl'&&texture&&!hasMethod(texture,'clearUpdateRanges')&&
+        classes.has('isMaterial')&&classes.has('isBufferAttribute')&&classes.has('isRenderTarget')){
+      const init=(cls:NonNullable<typeof gl>,body:string)=>{
+        const at=cls.ctor.body.end-1;
+        edits.push([at,at,';'+body+';']);
+      };
+      for(const name of ['RenderTarget','BufferAttribute','Matrix4','WebGLCubeRenderTarget']){
+        const cls=classes.get('is'+name);
+        if(cls)substitute(cls,'globalThis.THREE.'+name.replace(/^WebGL/,''));
+      }
+      // Older builds opt in via generateMipmaps alone. r187 separately
+      // checks mipmapsAutoUpdate before it populates the smaller levels.
+      init(texture,'this.updateRanges=[];this.renderTarget=null;this.mipmapsAutoUpdate??=true');
+      init(classes.get('isMaterial')!,'this.allowOverride??=true');
+      const at=texture.node.body.end-1;
+      edits.push([at,at,';clearUpdateRanges(){this.updateRanges.length=0}addUpdateRange(start,count){this.updateRanges.push({start,count})}']);
+      for(const kind of ['Directional','Spot','Point']){
+        const shadow=classes.get('is'+kind+'LightShadow');
+        if(shadow){
+          // GL light matrices bias depth from [-1,1] to [0,1]. The WebGPU
+          // projection already did this. Apply the r187 depth convention.
+          const base='globalThis.THREE.LightShadow.prototype';
+          init(shadow,'this.mapType??=globalThis.THREE.UnsignedByteType'+
+            (kind==='Directional'?';this._updateMatrix='+base+'._updateMatrix;this.updateMatrices='+base+'.updateMatrices':''));
+        }
+      }
+      for(const kind of ['Mesh','Sprite','Line','Points']){
+        const cls=classes.get('is'+kind);
+        if(!cls||hasMethod(cls,'intersectsFrustum'))continue;
+        const at=cls.node.body.end-1;
+        const test=kind==='Sprite'?'intersectsSprite':'intersectsObject';
+        edits.push([at,at,';intersectsFrustum(f){return f.'+test+'(this)}']);
       }
     }
     if(mode==='webgl')for(const at of reads)edits.push([at,at,'await ']);

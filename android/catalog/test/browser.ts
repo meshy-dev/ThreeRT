@@ -4,7 +4,7 @@
 // --live --rapid --check-lod-pixels compares the full and reduced geometry for selected games.
 import { portablePixels } from "./optimizer.ts";
 import {readSources, type Hosted as Game} from "../sources.ts";
-import {entriesLock, readPlan} from "../../tools/plan-cache.ts";
+import {entriesLock, readPlan, type Revision} from "../../tools/plan-cache.ts";
 import { chromium, type Browser } from "playwright-core";
 import { build } from "esbuild";
 import assert from "node:assert/strict";
@@ -28,6 +28,9 @@ const engine = await bundle(
   'Object.assign(globalThis,{materialStats,installRenderer,lodStats,checkDetail})'
 );
 const instrumentation = await bundle('import "../../bench/reference.ts"; import "../pad.ts";');
+// A guest-driven trial registers against the same host API on the reference
+// path. Keep its own renderer and shaders, even when comparing both paths.
+const guestRegistration = await bundle('import {installProfileBridge} from "../../runtime/profile.ts"; installProfileBridge(globalThis, () => {});');
 const resolution = Number(process.argv.find(v => v.startsWith("--height="))?.split("=")[1] ?? 720);
 assert.ok([540, 720, 900, 1080].includes(resolution));
 const fixed = !process.argv.includes("--adaptive");
@@ -182,15 +185,35 @@ async function pixels(browser: Browser) {
       r.render(scene, camera);
       states.push([...(await r.readRenderTargetPixelsAsync(src, 0, 0, 1, 1))]);
     }
+    // A GL final pass that already writes display values should keep its
+    // midtones. Compare a real presentation pixel, not an offscreen target.
+    const finalQuad = new T.ShaderMaterial({
+      vertexShader, uniforms: { source: { value: dst.texture } },
+      fragmentShader: [
+        "uniform sampler2D source; varying vec2 v;",
+        "void main(){float c=texture2D(source, v).r;",
+        "gl_FragColor=vec4(c,.25,.5,1.);}",
+      ].join("\n"),
+    });
+    quad.material = finalQuad;
+    r.setRenderTarget(null);
+    const saved = r.outputColorSpace;
+    r.render(scene, new T.OrthographicCamera(-1, 1, 1, -1, 0, 1));
+    const probe = document.createElement('canvas').getContext('2d')!;
+    probe.drawImage(r.domElement, 0, 0);
+    const display = [...probe.getImageData(0, 0, 1, 1).data];
+    const restored = saved === r.outputColorSpace;
     const validation = (await device.popErrorScope())?.message;
     const stats = g.materialStats(r);
     r.dispose();
-    return { top: [...top], bottom: [...bottom], mixed: [...mixed], states, stats, validation };
+    return { top: [...top], bottom: [...bottom], mixed: [...mixed], states, stats, validation, display, restored };
   });
   assert.equal(result.validation, undefined);
   assert.equal(result.stats.fallbacks, 0);
   const near = (pixels: number[], expected: number[]) =>
     assert.ok(pixels.every((v, i) => Math.abs(v - expected[i]) <= 2), JSON.stringify({ pixels, expected }));
+  near(result.display, [8, 64, 128, 255]);
+  assert.equal(result.restored, true);
   near(result.top, [8, 247, 0, 191]);
   near(result.bottom, [8, 8, 0, 191]);
   near(result.mixed, [131, 124, 0, 191]);
@@ -198,11 +221,10 @@ async function pixels(browser: Browser) {
   near(result.states[1], [64, 175, 128, 255]);
   near(result.states[2], result.states[0]);
   near(result.states[3], [16, 112, 32, 255]);
-  console.log("WebGPU pixel orientation, readback, alpha, guarded loops and dynamic uniforms passed");
+  console.log("WebGPU pixel orientation, readback, display transfer, alpha, guarded loops and dynamic uniforms passed");
   await page.close();
 }
 
-type Revision = { modules: Modules; html: string };
 
 // An actual website CSP may disallow a dynamic JS function. Keep it in force and
 // load the identical plan output through the browser's regular ES module loader.
@@ -234,16 +256,18 @@ async function live(browser: Browser, game: Game, revision: Revision, migrated: 
       const url = req.url();
       if (new URL(url).origin !== new URL(root).origin || req.method() !== "GET" || req.redirectedFrom()) return route.abort();
       const path = url.startsWith(root) ? url.slice(root.length) : url.slice(new URL(root).origin.length);
-      const plan = revision.modules[path];
+      const plan = Object.hasOwn(revision.modules, path) ? revision.modules[path] : undefined;
+      const pageFile = revision.files && Object.hasOwn(revision.files, path) ? revision.files[path] : undefined;
       if (!url.startsWith(root) && !plan) return route.abort();
       const html = url === game.playUrl;
-      if (!html && !plan) return req.resourceType() === "script" ? route.abort() : route.continue();
+      if (req.resourceType() === "script" && !plan && pageFile?.kind !== "script" && pageFile?.kind !== "worker") return route.abort();
+      if (!html && !plan && !pageFile) return route.continue();
       // Match the catalog fetch. Asking specifically for text/html adds a CDN
       // analytics tag to the response and changes the pinned document digest.
       const response = await route.fetch({ maxRedirects: 0, headers: { ...req.headers(), accept: "*/*" } });
       const bytes = await response.body();
       const digest = createHash("sha256").update(bytes).digest("hex");
-      if (digest !== (html ? revision.html : plan.sha256)) {
+      if (digest !== (html ? revision.html : plan?.sha256 ?? pageFile?.sha256)) {
         errors.push("Digest changed for " + path);
         return route.abort();
       }
@@ -266,24 +290,34 @@ async function live(browser: Browser, game: Game, revision: Revision, migrated: 
     const setup = "globalThis.__boot=" + JSON.stringify(boot) + ";\n" + instrumentation;
     const migrate = '\n' + engine + '\ninstallRenderer(m => console.log("TRT:" + JSON.stringify(m)));';
     const observe = detailPreset ? "\n(" + inspectDetail.toString() + ")(" + JSON.stringify(compare) + ");" : "";
-    await context.addInitScript({ content: setup + (migrated ? migrate + observe : "") });
+    await context.addInitScript({ content: setup + (migrated ? migrate + observe : game.guestTrial ? guestRegistration : "") });
     // Exercise Three's original fallback on a browser without navigator.gpu.
     if (!migrated && webglReference) {
       await context.addInitScript(() => { Reflect.deleteProperty(Object.getPrototypeOf(navigator), "gpu"); });
     }
-    await context.addInitScript(() => {
+    await context.addInitScript((migrated: boolean) => {
       const g = globalThis as any;
       g.trtErrors = [];
       if (!g.GPUAdapter) return;
       const request = g.GPUAdapter.prototype.requestDevice;
       g.GPUAdapter.prototype.requestDevice = async function (...args: any[]) {
+        // The native WGPU adapter exposes its sampled-texture and sampler
+        // counts. Match those limits on migrated browser runs as well.
+        if (migrated) {
+          const descriptor = args[0] ?? {};
+          args[0] = { ...descriptor, requiredLimits: {
+            maxSampledTexturesPerShaderStage: this.limits.maxSampledTexturesPerShaderStage,
+            maxSamplersPerShaderStage: this.limits.maxSamplersPerShaderStage,
+            ...descriptor.requiredLimits,
+          } };
+        }
         const device = await request.apply(this, args);
         device.addEventListener("uncapturederror", (e: any) => {
           if (g.trtErrors.length < 3) g.trtErrors.push(e.error.message.slice(0, 130));
         });
         return device;
       };
-    });
+    }, migrated);
     const page = await context.newPage();
     let complete!: (value: any) => void;
     const result = new Promise<any>(resolve => { complete = resolve; });

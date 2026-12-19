@@ -19,7 +19,7 @@ class Mouse extends DomEvent {
   constructor(type:string,init:any={}){super(type,init);own(this,{button:0,buttons:0,clientX:0,clientY:0,...init});}
 }
 
-function page(){
+function page(game:object={slug:'test'}){
   const doc:any=new DOMParser().parseFromString(html,'text/html');
   const posts:any[]=[];
   Object.assign(g,{
@@ -27,7 +27,7 @@ function page(){
     MouseEvent:Mouse,PointerEvent:Mouse,WheelEvent:Mouse,
     Event:DomEvent,
     KeyboardEvent:class extends DomEvent{constructor(t:string,i:any={}){super(t,i);own(this,i);}},
-    __boot:{companion:true,game:{slug:'test'}},
+    __boot:{companion:true,game},
     __androidPost:(s:string)=>posts.push(JSON.parse(s)),
     __domBridge:{
       captures:new Map(),
@@ -118,4 +118,19 @@ test('without a DOM the touchpad and keys reach the window and never throw',()=>
   assert.deepEqual(seen,['pointermove','pointerdown','pointerup','click','wheel','keydown:w','keyup:w']);
   dispose?.();
   Object.assign(g,saved);
+});
+
+test('the named action deck uses manifest indices, releases on blur and ignores unknown keys',()=>{
+  const {dispose}=page({companion:{deck:[{label:'Map',action:'KeyM'}]}});
+  const received:any[]=[];
+  delete g.__boot;
+  g.__pad=(event:unknown)=>received.push(event);
+  try{
+    for(const index of [-1,1,0,0,'0'])g.__companion({op:'deck',index,down:true});
+    g.__companionRelease();
+    assert.deepEqual(received,[
+      {type:'deck',index:0,down:true},
+      {type:'deck',index:0,down:false},
+    ]);
+  }finally{delete g.__pad;dispose();}
 });

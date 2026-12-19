@@ -4,7 +4,8 @@
 type Canvas = HTMLCanvasElement & { _kind?: string; __trtKey?: number; __trtStage?: boolean; __trtGpuDirty?: boolean; _context?: any };
 
 export const widgetPixels = 256 * 256;
-const eligible2d = (c: Canvas) => c._kind === "2d" && c.width * c.height > widgetPixels;
+export const widgetSourcePixels = 576 * 576;
+const eligible2d = (c: Canvas) => c._kind === "2d" && c.width * c.height > widgetSourcePixels;
 const eligibleGpu = (c: Canvas) => c._kind === "webgpu" && !c.__trtStage;
 
 function sampleSignature(width: number, height: number, data: Uint8Array): string {

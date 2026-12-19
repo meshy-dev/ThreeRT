@@ -16,6 +16,23 @@ export interface CoverSpec {
   accent?: string;
 }
 
+export type PageFileKind = "script" | "worker" | "style" | "markup";
+
+export type PageFile = { path: string; kind: PageFileKind };
+
+/** Canonical paths in the same version directory as the hosted entry. */
+export function validPageFile(file: PageFile): boolean {
+  if (!file || typeof file.path !== "string" ||
+      !/^(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*\.(?:js|mjs|css|html)$/.test(file.path)) return false;
+  switch (file.kind) {
+    case "style": return file.path.endsWith(".css");
+    case "markup": return file.path.endsWith(".html");
+    case "script": return file.path.endsWith(".js");
+    case "worker": return /\.m?js$/.test(file.path);
+    default: return false;
+  }
+}
+
 export interface OriginSpec {
   mode?: "native" | "external-lobby";
   slug: string;
@@ -25,6 +42,8 @@ export interface OriginSpec {
   entrySha256?: string;
   renderer?: "webgpu" | "webgl";
   pinnedAssets?: string[];
+  /** Stylesheets, templates, classic scripts (in load order) and standalone workers. */
+  pageFiles?: PageFile[];
   rank?: number;
   players?: number;
   multiplayer?: boolean;
@@ -52,7 +71,7 @@ export interface LimitsSpec {
 
 export const GAMEPAD_BUTTONS = [
   "a", "b", "x", "y", "l1", "r1", "l2", "r2",
-  "up", "down", "left", "right", "start", "select",
+  "up", "down", "left", "right", "start", "select", "l3", "r3",
 ] as const;
 export type GamepadButton = typeof GAMEPAD_BUTTONS[number];
 
@@ -75,6 +94,8 @@ export type AimSpec =
     };
 
 export interface ControlsSpec {
+  /** The page handles these buttons itself. Explicit bindings replace individual buttons. */
+  gamepad?: "standard";
   stick?: "wasd" | "arrows" | "pointer";
   aim?: AimSpec;
   menuConfirm?: string[];
@@ -130,6 +151,12 @@ export interface CpuQualityStep {
 export interface QualityLadderSpec {
   /** @deprecated Read-only input alias for top-level resolution. */
   maxResolution?: ResolutionHeight;
+  /** Initial value of the page's graphics selector in adaptive modes.
+   * Set before the page restores its own preferences. */
+  pageSelect?: { id: string; auto?: string; quality?: string; performance?: string };
+  /** High-density, display-only 2D instruments. Never supply a canvas
+   * that is itself read for pixel data, textures, printing or export. */
+  hudCanvases?: string[];
   /** Geometry layout and query invariants apply at every quality level. */
   geometry?: {
     packedAttributes?: string[];
@@ -206,6 +233,8 @@ export interface TrialTelemetrySpec {
 }
 
 export interface TrialSpec {
+  /** Wall time for a cold start including network and GPU pipeline creation. */
+  bootTimeoutMs?: number;
   waitHidden?: string;
   waitBodyNotMatching?: string;
   boot: TrialBootStep[];
@@ -363,7 +392,29 @@ function validateQuality(value: unknown, problems: string[], resolution: unknown
       problems.push(`${path} must contain unique, non-empty names${patterns ? " or prefixes ending in *" : ""}`);
   }
 
-  fields(value, "quality", ["maxResolution", "gpu", "cpu", "geometry"]);
+  fields(value, "quality", ["maxResolution", "gpu", "cpu", "geometry", "pageSelect", "hudCanvases"]);
+  if (value.hudCanvases !== undefined) {
+    const ids = value.hudCanvases;
+    if (!Array.isArray(ids) || !ids.length || ids.length > 8 || new Set(ids).size !== ids.length ||
+        !ids.every(id => typeof id === "string" && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(id)))
+      problems.push("quality.hudCanvases needs one to eight unique element ids");
+  }
+  if (value.pageSelect !== undefined) {
+    const select = value.pageSelect;
+    if (!isRecord(select)) problems.push("quality.pageSelect must be an object");
+    else {
+      const modes = ["auto", "quality", "performance"];
+      fields(select, "quality.pageSelect", ["id", ...modes]);
+      if (typeof select.id !== "string" || !/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(select.id))
+        problems.push("quality.pageSelect needs a select element id");
+      if (!modes.some(key => select[key] !== undefined)) problems.push("quality.pageSelect needs at least one mode");
+      for (const key of modes) {
+        const v = select[key];
+        if (v !== undefined && (typeof v !== "string" || !v.trim() || v.length > 64))
+          problems.push("quality.pageSelect values must be short strings");
+      }
+    }
+  }
   if (value.maxResolution !== undefined) {
     if (!RESOLUTIONS.includes(value.maxResolution as ResolutionHeight))
       problems.push(`quality.maxResolution must be one of ${RESOLUTIONS.join(", ")}`);
@@ -533,6 +584,11 @@ export function validateManifestSchema(raw: unknown, opts: { requireBuild?: bool
       } else if (typeof o.pageUrl !== "string" || !o.pageUrl.startsWith("https://")) {
         problems.push("origin.pageUrl must be an https:// URL for external-lobby titles");
       }
+      if (o.pageFiles !== undefined && (!Array.isArray(o.pageFiles) || o.pageFiles.length > 32 ||
+          new Set(o.pageFiles.map(f => f?.path)).size !== o.pageFiles.length ||
+          o.pageFiles.some(f => !validPageFile(f) || f.path === m.entry || f.path === "index.html"))) {
+        problems.push("origin.pageFiles must be distinct relative scripts, stylesheets or HTML templates");
+      }
       if (o.pinnedAssets !== undefined) {
         if (!Array.isArray(o.pinnedAssets) || !o.pinnedAssets.every(p => typeof p === "string" && p.length > 0 && !p.startsWith("/"))) {
           problems.push("origin.pinnedAssets must be relative asset paths");
@@ -568,6 +624,12 @@ export function validateManifestSchema(raw: unknown, opts: { requireBuild?: bool
       problems.push("controls must be an object");
     } else {
       const c = m.controls;
+      if (c.gamepad !== undefined) {
+        if (c.gamepad !== "standard") problems.push('controls.gamepad must be "standard"');
+        if (!isRecord(m.input) || !m.input.gamepad) problems.push("controls.gamepad requires input.gamepad");
+        if (c.stick || c.aim || c.menuBindings || c.menuConfirm)
+          problems.push("controls.gamepad cannot also synthesize stick, aim or menu input");
+      }
       if (c.stick !== undefined && !["wasd", "arrows", "pointer"].includes(c.stick as string)) {
         problems.push('controls.stick must be "wasd", "arrows" or "pointer"');
       }
@@ -625,10 +687,14 @@ export function validateManifestSchema(raw: unknown, opts: { requireBuild?: bool
   if (m.companion !== undefined) {
     if (!isRecord(m.companion)) {
       problems.push("companion must be an object");
+    } else if (m.companion.defaultTab !== undefined &&
+        (typeof m.companion.defaultTab !== "string" || !["touchpad", "deck", "controls", "perf"].includes(m.companion.defaultTab))) {
+      problems.push("companion.defaultTab must be touchpad, deck, controls or perf");
     } else if (m.companion.deck !== undefined) {
       if (!Array.isArray(m.companion.deck)) {
         problems.push("companion.deck must be an array");
       } else {
+        if (m.companion.deck.length > 32) problems.push("companion.deck supports at most 32 actions");
         m.companion.deck.forEach((item, idx) => {
           if (!isRecord(item) || typeof item.label !== "string" || !item.label.trim()) {
             problems.push(`companion.deck[${idx}] needs a non-empty label`);
@@ -719,6 +785,7 @@ export function manifestToCatalogGame(m: ThreeRTManifest, sourceId: string, slug
     ...(m.origin?.renderer ? { renderer: m.origin.renderer } : {}),
     ...(!externalLobby && m.entry ? { entry: m.entry } : {}),
     ...(m.origin?.entrySha256 ? { entrySha256: m.origin.entrySha256 } : {}),
+    ...(m.origin?.pageFiles?.length ? { pageFiles: m.origin.pageFiles } : {}),
     ...(m.origin?.pinnedAssets?.length ? { pinnedAssets: m.origin.pinnedAssets } : {}),
     ...(typeof m.cover === "object" && m.cover ? { coverMotif: m.cover.motif, ...(m.cover.accent ? { coverAccent: m.cover.accent } : {}) } : {}),
     ...(typeof m.splash === "object" && m.splash ? { splash: m.splash } : {}),

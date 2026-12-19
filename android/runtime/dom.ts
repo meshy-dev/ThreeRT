@@ -22,13 +22,16 @@ export function installDocument(html:string,coarse=true){
   // and keyboard or controller hints for a fine one. Touches reach the page either way.
   g.navigator.maxTouchPoints=coarse?5:0;
   if(coarse)g.ontouchstart=null;else delete g.ontouchstart;
-  g.navigator.getGamepads=()=>[];
+  g.navigator.getGamepads??=()=>[];
   if(sessionBoot&&(sessionBoot.adaptive||sessionBoot.fixed)&&sessionBoot.tune!=='stock'){
     const initH=sessionBoot.adaptive?sessionBoot.initialHeight:sessionBoot.resolution;
     if(initH>0)Object.defineProperty(g,'devicePixelRatio',{value:initH/540,configurable:true,writable:true});
   }
   const dom=install(html,{
     surfaces:g.__androidSurfaces,
+    pointer:coarse?'coarse':'fine',
+    hudCanvases:sessionBoot?.adaptive&&!sessionBoot.generic&&sessionBoot.tune!=='stock'
+      ?sessionBoot.game.quality?.hudCanvases:undefined,
     post:message=>g.__androidPost(JSON.stringify(message)),
     optimize:sessionBoot?.tune!=='stock',
   });

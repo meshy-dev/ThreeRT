@@ -1,7 +1,7 @@
 // Network, clipboard and audio globals on top of `__native.net` (crates/net):
 //   fetch / Request / Response / Headers / Blob / File / FormData, WebSocket, and Web Audio (AudioContext,
 //   AudioParam, GainNode, OscillatorNode, AudioBuffer, AudioBufferSourceNode, BiquadFilterNode,
-//   DynamicsCompressorNode, StereoPannerNode, decodeAudioData; docs/WEB-AUDIO.md).
+//   DynamicsCompressorNode, DelayNode, StereoPannerNode, decodeAudioData; docs/WEB-AUDIO.md).
 //
 // Native work happens on worker threads; results come back through one handler installed with
 // `setHandler(fn)`: `fn(kind, id, ...)`. Bodies and binary messages arrive as ArrayBuffers and are
@@ -28,7 +28,7 @@ interface NativeNet {
   audioSuspend(ctx: number): void;
   audioResume(ctx: number): void;
   audioClose(ctx: number): void;
-  audioNode(ctx: number, kind: number): number;
+  audioNode(ctx: number, kind: number, maxDelayTime?: number): number;
   audioConnect(from: number, to: number, param: number): void;
   audioDisconnect(from: number, to: number, param: number): void;
   audioParam(node: number, index: number, intrinsic: number, events: Float64Array): void;
@@ -1364,6 +1364,19 @@ export class DynamicsCompressorNode extends AudioNode {
   get reduction() { return Math.fround(native.audioReduction(this._id)); }
 }
 
+export class DelayNode extends AudioNode {
+  readonly delayTime: AudioParam;
+  constructor(context: AudioContext, options: { maxDelayTime?: number; delayTime?: number } = {}) {
+    const maximum = Number(options.maxDelayTime ?? 1);
+    if (!Number.isFinite(maximum)) throw new TypeError("maxDelayTime must be finite");
+    if (maximum <= 0 || maximum >= 180) throw new DOMException("Invalid maximum delay", "NotSupportedError");
+    super(context, native.audioNode(context._id, 7, maximum), 1, 1);
+    this.delayTime = new AudioParam(this, 0, 0, 0, maximum);
+    if (options.delayTime !== undefined) this.delayTime.value = options.delayTime;
+    nodeRegistry?.register(this, this._id);
+  }
+}
+
 export class StereoPannerNode extends AudioNode {
   readonly pan: AudioParam;
   constructor(context: AudioContext, options: { pan?: number } = {}) {
@@ -1416,6 +1429,7 @@ export class AudioContext extends EventTarget {
   createBufferSource() { return new AudioBufferSourceNode(this); }
   createBiquadFilter() { return new BiquadFilterNode(this); }
   createDynamicsCompressor() { return new DynamicsCompressorNode(this); }
+  createDelay(maxDelayTime = 1) { return new DelayNode(this, { maxDelayTime }); }
   createStereoPanner() { return new StereoPannerNode(this); }
   /** Decodes on a worker thread (WAV everywhere; on macOS whatever Core Audio reads: MP3, AAC,
    *  FLAC, AIFF, CAF, ...), resampled to this context's rate. Detaches `audioData`, as the spec does. */
@@ -1533,6 +1547,6 @@ export function installNet() {
     fetch, Request, Response, Headers, Blob, File, FormData, WebSocket,
     AudioContext, webkitAudioContext: AudioContext, BaseAudioContext: AudioContext, AudioNode, AudioParam, GainNode, OscillatorNode,
     AudioScheduledSourceNode, AudioDestinationNode, PeriodicWave, AudioBuffer, AudioBufferSourceNode, BiquadFilterNode,
-    DynamicsCompressorNode, StereoPannerNode,
+    DynamicsCompressorNode, DelayNode, StereoPannerNode,
   });
 }

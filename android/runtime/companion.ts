@@ -88,6 +88,14 @@ export function keyOf(code: string, shift = false) {
 }
 
 const held = new Set<string>();
+const deck = new Set<number>();
+let actionCount = 0;
+function action(index: number, down: boolean) {
+  // Only an index crosses the menu bridge. Resolve it in the loaded manifest.
+  if (!Number.isInteger(index) || index < 0 || index >= actionCount || deck.has(index) === down) return;
+  if (down) deck.add(index); else deck.delete(index);
+  g.__pad?.({ type: 'deck', index, down });
+}
 const modifiers = () => ({
   shiftKey: held.has('ShiftLeft') || held.has('ShiftRight'),
   ctrlKey: held.has('ControlLeft') || held.has('ControlRight'),
@@ -209,6 +217,7 @@ function wheel(e: any) {
 
 /** Releases everything the menu holds, as a window blur would. */
 function release() {
+  for (const index of Array.from(deck)) action(index, false);
   for (const code of Array.from(held)) key(code, false);
   if (buttons) {
     const t = downTarget ?? hover ?? g;
@@ -224,12 +233,16 @@ export function installCompanion(): (() => void) | undefined {
   const boot = g.__boot, doc = g.document;
   if (!boot?.companion || !boot.game || !doc) return;
   locked = false;
-  buttons = 0; hover = downTarget = undefined; held.clear();
+  // player.ts removes __boot before the page runs. Capture only the
+  // declared count here, not the setup object or the game's private state.
+  actionCount = boot.game.companion?.deck?.length ?? 0;
+  buttons = 0; hover = downTarget = undefined; held.clear(); deck.clear();
   installConsole();
   g.__companion = (e: any) => {
     switch (e.op) {
       case 'pointer': return pointer(e);
       case 'wheel': return wheel(e);
+      case 'deck': return action(e.index, !!e.down);
       case 'key': return key(e.code, !!e.down);
     }
   };

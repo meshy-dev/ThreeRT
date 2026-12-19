@@ -239,6 +239,9 @@ public sealed class Library
         var pins = new Dictionary<Uri, string>();
         foreach (var (path, plan) in modules)
             if (J.S(plan?["sha256"]) is { } s && Uri.TryCreate(url, path, out var u)) pins[u] = s;
+        if (revision["files"] is JsonObject pageFiles)
+            foreach (var (path, plan) in pageFiles)
+                if (J.S(plan?["sha256"]) is { } sha256 && Uri.TryCreate(url, path, out var file) && file.AbsoluteUri.StartsWith(b.AbsoluteUri)) pins.TryAdd(file, sha256);
         if (revision["metadata"] is JsonObject metadata)
             foreach (var (name, s) in metadata)
                 if (name.EndsWith(".json") && J.S(s) is { } digest && Uri.TryCreate(url, name, out var u) && u.AbsoluteUri.StartsWith(b.AbsoluteUri)) pins[u] = digest;

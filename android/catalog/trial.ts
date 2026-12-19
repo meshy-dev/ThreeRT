@@ -79,7 +79,7 @@ export class Trial {
     this.retryEnteredAt.clear();
     this.retryFiredAt.clear();
     this.releaseTimers.clear();
-    this.deadline = t + 45000;
+    this.deadline = t + Math.min(180000, Math.max(1000, this.pad.game.trialSpec.bootTimeoutMs ?? 45000));
     Object.assign(this.status, { phase: "waiting", reason: "Loading game", startedAt: 0, rounds: 0, activity: undefined });
     this.raf = requestAnimationFrame(this.frame);
     return this.status;

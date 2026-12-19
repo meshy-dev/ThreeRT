@@ -1,0 +1,102 @@
+{
+  "schemaVersion": 1,
+  "id": "land.meshy.fall_line",
+  "aliases": ["fall-line", "fall"],
+  "name": "Fall Line",
+  "shortName": "Fall Line",
+  "author": "YorgLas",
+  "genre": "racing",
+  "version": "1.0.0",
+  "entry": "assets/index-UGVMWSZf.js",
+  "cover": "cover.webp",
+  "origin": {
+    "slug": "fall-line-x34scp663a2r",
+    "upstreamVersion": "v1",
+    "rank": 5,
+    "multiplayer": false,
+    "pageUrl": "https://meshy.land/games/fall-line-x34scp663a2r",
+    "playUrl": "https://fall-line-x34scp663a2r.meshy.art/landing-assets/3d-games/fall-line-x34scp663a2r/v1/index.html",
+    "entrySha256": "fe4d5d5c956a1127d6067ced19c80e20ce7392b6e7529423b8f53e1dbf2da084",
+    "renderer": "webgl",
+    "pageFiles": [
+      { "path": "assets/index-BSfHXdd-.css", "kind": "style" },
+      { "path": "Fall-Line-UI/index.html", "kind": "markup" },
+      { "path": "Fall-Line-UI/style.css", "kind": "style" },
+      { "path": "Fall-Line-UI/navigation.css", "kind": "style" },
+      { "path": "Fall-Line-UI/host.css", "kind": "style" },
+      { "path": "Fall-Line-UI/courses.js", "kind": "script" },
+      { "path": "Fall-Line-UI/terrain.js", "kind": "script" },
+      { "path": "Fall-Line-UI/flags.js", "kind": "script" },
+      { "path": "Fall-Line-UI/motion.js", "kind": "script" },
+      { "path": "Fall-Line-UI/host.js", "kind": "script" },
+      { "path": "Fall-Line-UI/app.js", "kind": "script" },
+      { "path": "assets/trailWorker-DUJqi3w7.js", "kind": "worker" }
+    ]
+  },
+  "input": {
+    "gamepad": { "needs": ["input.buttons", "input.analog.left"] },
+    "touch": { "needs": ["input.touch"], "controls": "page" },
+    "keyboard": { "needs": ["input.text", "input.pointer"] }
+  },
+  "controls": {
+    "gamepad": "standard",
+    "bindings": { "r3": "KeyH" }
+  },
+  "guide": {
+    "hint": "A confirms · Left stick steers · RT pedals · LT rear brake · LB front brake",
+    "start": "Press A on the title, choose Time Trial, then use up or down to pick a trail. Press A to ride. RT pedals, LT brakes at the rear and LB brakes at the front.",
+    "rows": [
+      ["D-pad / A / B", "Select / Confirm / Back"],
+      ["Left stick", "Steer"],
+      ["RT / RB", "Pedal / Tuck"],
+      ["LT / LB", "Rear brake / Front brake"],
+      ["A / X / Y", "Jump / Recover / Camera"],
+      ["Start / Select", "Pause / Map"],
+      ["R3", "HUD"]
+    ]
+  },
+  "companion": {
+    "defaultTab": "controls",
+    "deck": [
+      { "label": "Map", "action": "KeyM" },
+      { "label": "HUD", "action": "KeyH" },
+      { "label": "Recover", "action": "KeyR" },
+      { "label": "Pause", "action": "Escape" }
+    ]
+  },
+  "resolution": 720,
+  "quality": {
+    "hudCanvases": ["mini"],
+    "pageSelect": { "id": "quality", "auto": "0", "performance": "0", "quality": "1" },
+    "gpu": [
+      { "label": "full", "post": "full", "shadows": "full" },
+      { "label": "balanced", "post": "full", "shadows": "stable" },
+      { "label": "fast", "post": "full", "shadows": "stable", "rasterQuality": "performance" }
+    ]
+  },
+  "trial": {
+    "bootTimeoutMs": 135000,
+    "boot": [
+      { "label": "Opening menu", "whenExists": "body.ready", "press": "Enter", "waitMs": 950 },
+      { "label": "Selecting time trial", "release": "Enter", "waitMs": 100 },
+      { "label": "Opening trails", "press": "Enter", "waitMs": 1050 },
+      { "label": "Selecting trail", "release": "Enter", "waitMs": 100 },
+      { "label": "Starting downhill", "press": "Enter", "waitMs": 400 },
+      {
+        "label": "Riding with a running timer",
+        "whenExists": "#hud:not([hidden])",
+        "whenText": { "selector": "#time", "pattern": "[1-9]" },
+        "release": "Enter",
+        "press": "KeyW",
+        "activeWhen": [
+          { "selector": "#hud", "hidden": false },
+          { "selector": "#time", "pattern": "[1-9]" },
+          { "selector": "#speed", "pattern": "[1-9]" }
+        ],
+        "timeoutMs": 16000
+      }
+    ],
+    "loop": [{ "kind": "key", "target": "KeyW" }],
+    "telemetry": { "clockSelector": "#time", "speedSelector": "#speed" }
+  }
+}

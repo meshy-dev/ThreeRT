@@ -324,6 +324,24 @@ export function installRenderer(post:Notify=(m)=>host.__androidPost?.(JSON.strin
     };
   }
 
+  // A standalone GL composite that writes its own display pixels does not
+  // get an implicit sRGB conversion. WebGPU normally adds one extra pass.
+  // Recognize a single opaque clip-space quad and leave all offscreen draws,
+  // mixed scenes, explicit output chunks and native WebGPU projects alone.
+  const outputs=new WeakMap<object,{version:number;direct:boolean}>();
+  function directComposite(scene:any,camera:any){
+    if(!camera?.isOrthographicCamera||!scene?.isScene||scene.children?.length!==1||scene.background||scene.overrideMaterial)return false;
+    const quad=scene.children[0],mat=quad.material;
+    if(!quad.isMesh||quad.children?.length||!mat?.isShaderMaterial||mat.transparent||mat.isRawShaderMaterial)return false;
+    const cached=outputs.get(mat);
+    if(cached&&cached.version===mat.version)return cached.direct;
+    const direct=/\bgl_Position\s*=\s*vec4\s*\(\s*position\.xy\s*,\s*0\.?0*\s*,\s*1\.?0*\s*\)/.test(mat.vertexShader)
+      && /\btexture(?:2D)?\s*\(/.test(mat.fragmentShader)
+      && !/#include\s*<(?:colorspace|tonemapping)_fragment>|\b(?:linearToOutputTexel|sRGBTransferOETF)\s*\(/.test(mat.fragmentShader);
+    outputs.set(mat,{version:mat.version,direct});
+    return direct;
+  }
+
   // Imported r187 scenes can still be synchronous. Initialize once at construction,
   // preserve pre-init passes and their targets, then use the ordinary synchronous renderer.
   function create(options:any={}){
@@ -345,7 +363,16 @@ export function installRenderer(post:Notify=(m)=>host.__androidPost?.(JSON.strin
       getMaxPrecision:()=> 'highp',
       precision:'highp',maxTextureSize:8192,maxTextures:16
     };
-    const draw=r.render;
+    const render=r.render;
+    const draw=function(this:any,scene:any,camera:any){
+      if(this.getRenderTarget() || this.getOutputRenderTarget?.() || this.toneMapping!==T.NoToneMapping ||
+          this.outputColorSpace!==T.SRGBColorSpace || !directComposite(scene,camera))
+        return render.call(this,scene,camera);
+      const saved=this.outputColorSpace;
+      this.outputColorSpace=T.LinearSRGBColorSpace;
+      try{return render.call(this,scene,camera);}
+      finally{this.outputColorSpace=saved;}
+    };
     const startup:Array<[any,any,any,number,number]>=[];
     let ready=false,disposed=false;
     r.render=function(scene:any,camera:any){

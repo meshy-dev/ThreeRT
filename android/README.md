@@ -4,7 +4,7 @@ This experimental ARM64 host runs three.js r187 on JavaScriptCore and presents a
 
 - [Build, sign and install](SETUP.md), including the [development key](SETUP.md#development-signing) and [JavaScriptCore build](JSC.md).
 - [Try a local project](examples/README.md) or learn the [library controls](ui/README.md). Only run code you trust.
-- [Catalog selection, controls and limitations](catalog/README.md). Lockdown, Neon Coast, Brick Siege and Snowball Showdown, all from Meshy Land, with their Meshy Land covers.
+- [Catalog selection, controls and limitations](catalog/README.md). The Meshy Land library includes Lockdown, Neon Coast, Brick Siege, Snowball Showdown and Fall Line.
 - [Use the game menu](MENU.md): on the second screen of a dual-screen handheld or as a side sheet on one screen, with touchpad, keys, controls, stats and console, and the library's sources and covers. Games need no changes.
 - [Input capabilities](INPUT.md): what each title needs, what the device has, controller and touch modes, and the matrix of which titles run where before anything is installed.
 - [Open a GitHub project](../docs/PROJECTS.md): the **GitHub** source lists EdinburghRT and any repository opened with a `threert://github.com/<owner>/<repo>` link. The first Play downloads the project's package (every file checked against its digest, Brotli on the wire), later ones fetch only what changed. `"renderer": "hybrid"` projects are ray traced with Vulkan ray queries where the GPU has them (Adreno 740 and later); the game menu's **Stats** page has the ray tracing switch, and **Settings › Diagnostics** adds the GPU, ray queries and `rasterReason` to it.

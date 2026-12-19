@@ -4,13 +4,15 @@ import {createHash, randomUUID} from 'node:crypto';
 import {readFileSync, mkdirSync, renameSync, writeFileSync, rmSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
+import type {PageFile} from '../catalog/manifest.ts';
+import type {PageFiles} from './page-files.ts';
 import type {Modules} from '../runtime/modules.ts';
 
 export type Entry = {
   slug:string; playUrl:string; entry:string; entrySha256:string; renderer:string;
-  roomRequired?:boolean; pinnedAssets?:string[];
+  roomRequired?:boolean; pinnedAssets?:string[]; pageFiles?:PageFile[];
 };
-export type Revision = {html:string; metadata?:Record<string,string>; modules:Modules};
+export type Revision = {html:string; metadata?:Record<string,string>; files?:PageFiles; modules:Modules};
 export const lockPath = new URL('../catalog/plans.sha256', import.meta.url);
 const base = process.env.THREERT_ANDROID_HOME ?? join(homedir(),'.cache/threert-android');
 export const planCache = join(base,'plans');
@@ -43,6 +45,11 @@ export function serialize(game:Entry, revision:Revision) {
   const main = revision.modules[game.entry];
   if (!main?.path || main.sha256 !== game.entrySha256 || !/^[a-f0-9]{64}$/.test(main.sha256))
     throw Error('Invalid catalog entry ' + game.slug);
+  if (Object.values(revision.files ?? {}).some(f=>!/^[a-f0-9]{64}$/.test(f.sha256)))
+    throw Error('Invalid page file digest for ' + game.slug);
+  if (JSON.stringify(Object.entries(revision.files ?? {}).map(([path, f])=>[path,f.kind])) !==
+      JSON.stringify((game.pageFiles ?? []).map(f=>[f.path,f.kind])))
+    throw Error('Page file list changed for ' + game.slug);
   // Bind origins as well as all transitive dependencies, transforms and metadata.
   const content = JSON.stringify({playUrl:game.playUrl, entry:game.entry, revision});
   return {content, digest:hash(content)};

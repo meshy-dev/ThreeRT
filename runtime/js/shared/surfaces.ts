@@ -5,6 +5,8 @@
 export interface CanvasHost {
   width: number;
   height: number;
+  /** Opt-in only for a display-only 2D instrument on a fixed CSS stage. */
+  _hudHalfSize?: boolean;
   /** set by a context module when a context is created: tells the UI engine what to draw */
   _setSurface(kind: "2d" | "webgpu", id: number): void;
   /** the current context, if any */

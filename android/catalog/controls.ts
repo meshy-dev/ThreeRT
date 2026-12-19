@@ -1,17 +1,20 @@
 // Android supplies normalized inputs. Synthesize standard DOM events for both hosts from
 // declarative threert.json `controls` specs with zero per-game conditionals.
-import type { AimSpec, ControlTarget, ControlsSpec, GamepadButton, TrialSpec } from "./manifest.ts";
+import { StandardPad } from "./standard-pad.ts";
+import type { AimSpec, CompanionSpec, ControlTarget, ControlsSpec, GamepadButton, TrialSpec } from "./manifest.ts";
 
 export type Button = GamepadButton;
 
 export type PadEvent =
   | { type: "button"; code: Button; down: boolean }
-  | { type: "axis"; lx: number; ly: number; rx: number; ry: number }
+  | { type: "axis"; lx: number; ly: number; rx: number; ry: number; lt?: number; rt?: number }
+  | { type: "deck"; index: number; down: boolean }
   | { type: "cancel" };
 
 export type Game = {
   roomRequired?: boolean;
   controlSpec?: ControlsSpec;
+  companion?: CompanionSpec;
   controls?: Record<string, string>;
   trialSpec?: TrialSpec;
   guestTrial?: boolean;
@@ -41,7 +44,7 @@ export function click(selector: string | readonly string[]) {
 
 function key(code: string, down: boolean, repeat = false) {
   const k = code === "Space" ? " " : code.startsWith("Key") ? code.slice(3).toLowerCase() : code;
-  document.dispatchEvent(new KeyboardEvent(down ? "keydown" : "keyup", {
+  (typeof document.body?.dispatchEvent === "function" ? document.body : document).dispatchEvent(new KeyboardEvent(down ? "keydown" : "keyup", {
     bubbles: true, cancelable: true, key: k, code, repeat,
   }));
 }
@@ -104,6 +107,7 @@ function targetKey(target: ControlTarget): string {
 export class Controller {
   readonly game: Game;
   readonly spec: ControlsSpec;
+  readonly standard?: StandardPad;
   private held = new Map<string, string>();
   private targets = new Map<string, ControlTarget>();
   private touchContacts = new Map<string, Contact>();
@@ -125,6 +129,7 @@ export class Controller {
   constructor(game: Game) {
     this.game = game;
     this.spec = normalizeControlSpec(game);
+    if (this.spec.gamepad === "standard") this.standard = new StandardPad();
   }
 
   // One physical button, stick direction, trigger or trial track per source.
@@ -253,6 +258,16 @@ export class Controller {
 
   input(e: PadEvent) {
     if (e.type === "cancel") { this.reset(); return; }
+    if (e.type === "deck") {
+      if (Number.isInteger(e.index) && e.index >= 0) {
+        this.hold("deck:" + e.index, this.game.companion?.deck?.[e.index]?.action, e.down);
+      }
+      return;
+    }
+    if (this.standard && (e.type === "axis" || !Object.hasOwn(this.spec.bindings ?? {}, e.code))) {
+      this.standard.input(e);
+      return;
+    }
     if (e.type === "button") {
       const button = e.code;
       const bindings = this.bindings();
@@ -406,6 +421,7 @@ export class Controller {
   }
 
   reset() {
+    this.standard?.reset();
     cancelAnimationFrame(this.raf);
     cancelAnimationFrame(this.pulse);
     this.raf = this.vx = this.vy = this.rim = this.pulse = 0;

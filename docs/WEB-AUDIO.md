@@ -34,6 +34,7 @@ const music = await ctx.decodeAudioData(await (await fetch("theme.m4a")).arrayBu
 | `AudioContext` (`webkitAudioContext`, `BaseAudioContext`) | `currentTime`, `sampleRate` (the device's), `state`, `resume` / `suspend` / `close`, `onstatechange`, every `create*` below, `decodeAudioData`, `getOutputTimestamp` |
 | `AudioParam` | `value`, `setValueAtTime`, `linearRampToValueAtTime`, `exponentialRampToValueAtTime`, `setTargetAtTime`, `setValueCurveAtTime`, `cancelScheduledValues`, `cancelAndHoldAtTime`; a node's output connected to a param (modulation); computed values clamped to the nominal range; `automationRate` as the spec fixes it |
 | `GainNode` | `gain` |
+| `DelayNode` | `createDelay(maxDelayTime)`, a-rate `delayTime`, fractional stereo delay and feedback |
 | `OscillatorNode` | `type` sine / square / sawtooth / triangle (band-limited), `frequency`, `detune`; `setPeriodicWave` plays a sine |
 | `AudioBuffer` | `new AudioBuffer(…)`, `createBuffer`, `numberOfChannels` (1–32), `length`, `sampleRate`, `duration`, `getChannelData`, `copyFromChannel`, `copyToChannel` |
 | `AudioBufferSourceNode` | `buffer`, `loop`, `loopStart`, `loopEnd`, `playbackRate` and `detune` (k-rate), `start(when, offset, duration)`, `stop(when)`; buffers at any rate (interpolated) |
@@ -55,7 +56,9 @@ AIFF, CAF, Opus, µ-law and ADPCM WAV. Failures reject with `EncodingError`, a d
   a quantum's start; a-rate params are evaluated per frame. Each node's output is mono or stereo: a node takes as
   many channels as its widest input (the destination is always stereo), mono up-mixes to both speakers, stereo
   down-mixes as (L + R) / 2 where mono is wanted (param inputs), quad and 5.1 buffers down-mix by the speaker
-  rules. A cycle hears silence from the part not yet rendered (there is no `DelayNode`).
+  rules. A feedback path through a delay reads the previous samples before writing the current block.
+  The minimum delay in a feedback cycle is one render quantum. Other cycles hear silence from any part
+  that has yet to render.
 - **Buffer sources** follow the spec's playback algorithm (§1.9.5): playhead in buffer frames, linear
   interpolation, `offset` and `duration` in buffer time (loops included), loop points clamped to the buffer, the
   source ends at the end of a non-looping buffer, when `duration` is used up, or at its stop time.
@@ -84,7 +87,7 @@ device is off, `currentTime` follows the monotonic clock.
 
 ## Not there yet
 
-`AudioWorklet`, `ScriptProcessorNode`, `OfflineAudioContext`, `AnalyserNode`, `ConvolverNode`, `DelayNode`,
+`AudioWorklet`, `ScriptProcessorNode`, `OfflineAudioContext`, `AnalyserNode`, `ConvolverNode`,
 `WaveShaperNode`, `PannerNode` and `AudioListener`, `ConstantSourceNode`, `IIRFilterNode`, channel splitters and
 mergers, media element and media stream nodes, custom `PeriodicWave` shapes (they play as a sine), the
 `channelCount` / `channelCountMode` / `channelInterpretation` settings (reported, not applied), more than two output

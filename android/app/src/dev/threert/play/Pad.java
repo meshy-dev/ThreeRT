@@ -15,13 +15,15 @@ final class Pad implements InputManager.InputDeviceListener {
     private static final class Device {
         final HashSet<Integer> keys=new HashSet<>();
         int axes;
-        float lx,ly,rx,ry;
+        float lx,ly,rx,ry,lt,rt;
     }
     private final HashMap<Integer,Device> devices=new HashMap<>();
     private final HashMap<String,Integer> counts=new HashMap<>();
     private final Consumer<JSONObject> sink;
-    private float lx,ly,rx,ry;
+    private float lx,ly,rx,ry,lt,rt;
 
+    // Pages polling a standard Gamepad apply their own steering dead zone.
+    boolean standard;
     Pad(Consumer<JSONObject> sink){this.sink=sink;}
 
     private void button(String name,boolean down) {
@@ -46,6 +48,8 @@ final class Pad implements InputManager.InputDeviceListener {
             case KeyEvent.KEYCODE_DPAD_DOWN -> "down";
             case KeyEvent.KEYCODE_DPAD_RIGHT -> "right";
             case KeyEvent.KEYCODE_DPAD_LEFT -> "left";
+            case KeyEvent.KEYCODE_BUTTON_THUMBL -> "l3";
+            case KeyEvent.KEYCODE_BUTTON_THUMBR -> "r3";
             case KeyEvent.KEYCODE_BUTTON_START -> "start";
             case KeyEvent.KEYCODE_BUTTON_SELECT -> "select";
             default -> null;
@@ -60,8 +64,9 @@ final class Pad implements InputManager.InputDeviceListener {
         if(e.getAction()==KeyEvent.ACTION_UP && d.keys.remove(key))button(name,false);
         return true;
     }
-    private static float axis(MotionEvent e,int id){
-        float f=e.getAxisValue(id);
+    private float axis(MotionEvent e,int id){
+        float f=Math.max(-1f,Math.min(1f,e.getAxisValue(id)));
+        if(standard)return f;
         return Math.abs(f)<.14f ? 0 : Math.copySign((Math.abs(f)-.14f)/.86f,f);
     }
     private static int bit(Device d,int index,float value){
@@ -76,21 +81,22 @@ final class Pad implements InputManager.InputDeviceListener {
         }
     }
     private void sticks() {
-        float x=0,y=0,z=0,r=0;
+        float x=0,y=0,z=0,r=0,l=0,t=0;
         for(Device d:devices.values()){
+            l=Math.max(l,d.lt); t=Math.max(t,d.rt);
             if(d.lx*d.lx+d.ly*d.ly>x*x+y*y){x=d.lx;y=d.ly;}
             if(d.rx*d.rx+d.ry*d.ry>z*z+r*r){z=d.rx;r=d.ry;}
         }
-        if(x==lx && y==ly && z==rx && r==ry)return;
-        lx=x;ly=y;rx=z;ry=r;
-        sink.accept(json("type","axis","lx",lx,"ly",ly,"rx",rx,"ry",ry));
+        if(x==lx && y==ly && z==rx && r==ry && l==lt && t==rt)return;
+        lx=x;ly=y;rx=z;ry=r;lt=l;rt=t;
+        sink.accept(json("type","axis","lx",lx,"ly",ly,"rx",rx,"ry",ry,"lt",lt,"rt",rt));
     }
     boolean move(MotionEvent e,boolean library) {
         if(!e.isFromSource(InputDevice.SOURCE_JOYSTICK))return false;
         Device d=devices.computeIfAbsent(e.getDeviceId(),id->new Device());
         if(e.getActionMasked()==MotionEvent.ACTION_CANCEL){
             update(d,0);
-            d.lx=d.ly=d.rx=d.ry=0;
+            d.lx=d.ly=d.rx=d.ry=d.lt=d.rt=0;
             sticks();
             return true;
         }
@@ -108,7 +114,7 @@ final class Pad implements InputManager.InputDeviceListener {
         float rt=Math.max(axis(e,MotionEvent.AXIS_RTRIGGER),axis(e,MotionEvent.AXIS_GAS));
         update(d,bit(d,0,-x)|bit(d,1,x)|bit(d,2,-y)|bit(d,3,y)|bit(d,4,lt)|bit(d,5,rt));
         if(!library){
-            d.lx=left;d.ly=up;
+            d.lx=left;d.ly=up;d.lt=lt;d.rt=rt;
             InputDevice device=e.getDevice();
             boolean alt=device!=null && device.getMotionRange(MotionEvent.AXIS_Z)==null;
             d.rx=axis(e,alt?MotionEvent.AXIS_RX:MotionEvent.AXIS_Z);
@@ -121,7 +127,7 @@ final class Pad implements InputManager.InputDeviceListener {
     void clear() {
         devices.clear();
         counts.clear();
-        lx=ly=rx=ry=0;
+        lx=ly=rx=ry=lt=rt=0;
     }
     void release() {
         for(String name:counts.keySet())sink.accept(json("type","button","code",name,"down",false));

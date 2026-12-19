@@ -1,13 +1,13 @@
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 //! The Web Audio subset pages use, mixed into the default output device (AUHAL or AAudio): oscillators,
-//! buffer sources, gains, biquad filters, a dynamics compressor and a stereo panner, with
+//! buffer sources, gains, biquad filters, a dynamics compressor, delay lines and a stereo panner, with
 //! AudioParam automation, in stereo.
 //!
 //! Rendering follows the spec's model: the graph renders 128-frame quanta (k-rate params take
 //! their value at a quantum's start), each node's output is mono or stereo (mono up-mixes to both
 //! speakers, stereo down-mixes to (L + R) / 2 where one channel is wanted), and the destination
-//! sums what reaches it. Nodes are processed in dependency order; a node in a cycle hears silence
-//! from the part not yet rendered (there is no DelayNode to make cycles legal).
+//! sums what reaches it. A delay in a feedback cycle reads before the rest of the cycle and writes
+//! after it. A cycle without a delay hears silence from the part not yet rendered.
 //!
 //! Energy: the device runs only while something can sound. It starts on the first `start()`
 //! (on a helper thread, so the main thread never waits for CoreAudio) and is torn down after 1 s
@@ -177,6 +177,7 @@ pub const NODE_BUFFER_SOURCE: u8 = 3;
 pub const NODE_BIQUAD: u8 = 4;
 pub const NODE_COMPRESSOR: u8 = 5;
 pub const NODE_STEREO_PANNER: u8 = 6;
+pub const NODE_DELAY: u8 = 7;
 
 /// One node's output for the current quantum.
 struct Bus {
@@ -225,6 +226,53 @@ struct Compressor {
     meter: Arc<AtomicU32>,
 }
 
+/// Frame pairs are interleaved in a ring allocated on the page thread.
+struct Delay {
+    ring: Vec<[f32; 2]>,
+    write: usize,
+    channels: usize,
+    feedback: bool,
+    tail: usize,
+}
+
+impl Delay {
+    fn new(rate: f64, maximum: f64) -> Self {
+        let frames = ((rate * maximum).ceil() as usize).max(QUANTUM) + 2;
+        Self { ring: vec![[0.; 2]; frames], write: 0, channels: 1, feedback: false, tail: 0 }
+    }
+
+    fn store(&mut self, left: f32, right: f32) {
+        self.ring[self.write] = [left, right];
+        self.write = (self.write + 1) % self.ring.len();
+        self.tail = if left.abs().max(right.abs()) > 1e-7 { self.ring.len() } else { self.tail.saturating_sub(1) };
+    }
+
+    fn render(&mut self, bus: &mut Bus, delay: &[f32; QUANTUM], rate: f64) {
+        let n = self.ring.len();
+        let input = bus.ch;
+        if !self.feedback {
+            self.channels = if self.tail > 0 { self.channels.max(input) } else { input };
+        }
+        bus.ch = self.channels;
+        for (i, time) in delay.iter().enumerate() {
+            let samples = (*time as f64 * rate).clamp(if self.feedback { QUANTUM as f64 } else { 0.0 }, (n - 2) as f64);
+            let whole = samples as usize;
+            let fraction = (samples - whole as f64) as f32;
+            // On a feed-forward path a zero delay reads the current input.
+            // A cycle always reads at least a quantum into the past.
+            let at = (self.write + n + if self.feedback { i } else { 0 } - whole) % n;
+            if !self.feedback {
+                self.store(bus.data[0][i], bus.data[input - 1][i]);
+            }
+            for c in 0..bus.ch {
+                let a = self.ring[at][c];
+                let b = self.ring[(at + n - 1) % n][c];
+                bus.data[c][i] = a + fraction * (b - a);
+            }
+        }
+    }
+}
+
 enum Kind {
     Destination,
     Gain,
@@ -232,6 +280,7 @@ enum Kind {
     Source(Box<Source>),
     Biquad { ty: FilterType, state: [BiquadState; 2] },
     Compressor(Box<Compressor>),
+    Delay(Box<Delay>),
     Panner,
 }
 
@@ -262,6 +311,10 @@ impl Node {
 /// A node as the main thread builds it: params with their defaults and ranges, a bus, and for a
 /// compressor its delay line, so applying `Cmd::Node` on the render thread allocates nothing.
 fn new_node(ctx: u32, kind: u8, rate: f64) -> Node {
+    new_node_with_delay(ctx, kind, rate, 1.0)
+}
+
+fn new_node_with_delay(ctx: u32, kind: u8, rate: f64, maximum: f64) -> Node {
     const BIG: f32 = f32::MAX;
     const DETUNE: f32 = 153_600.0; // 1200 · log2(FLT_MAX)
     let nyquist = (rate / 2.0) as f32;
@@ -283,7 +336,12 @@ fn new_node(ctx: u32, kind: u8, rate: f64) -> Node {
             let c = Compressor { env: Envelope::default(), delay: vec![0.0; frames * 2], frames, write: 0, meter: Arc::new(AtomicU32::new(0)) };
             (Kind::Compressor(Box::new(c)), vec![p(-24.0, -100.0, 0.0), p(30.0, 0.0, 40.0), p(12.0, 1.0, 20.0), p(0.003, 0.0, 1.0), p(0.25, 0.0, 1.0)])
         }
-        _ => (Kind::Panner, vec![p(0.0, -1.0, 1.0)]),
+        NODE_DELAY => {
+            let maximum = if maximum > 0.0 && maximum < 180.0 { maximum } else { 1.0 };
+            (Kind::Delay(Box::new(Delay::new(rate, maximum))), vec![p(0.0, 0.0, maximum as f32)])
+        }
+        NODE_STEREO_PANNER => (Kind::Panner, vec![p(0.0, -1.0, 1.0)]),
+        _ => unreachable!("unknown audio node"),
     };
     Node {
         ctx,
@@ -352,6 +410,8 @@ struct Mixer {
     rate: f64,
     stamp: u64,
     order: Vec<u32>,
+    path: Vec<u32>,
+    feedback: Vec<u32>,
     roots: Vec<u32>,
     /// the bus being written (swapped with the node's own while it renders)
     scratch: Box<Bus>,
@@ -374,6 +434,8 @@ impl Mixer {
             rate,
             stamp: 0,
             order: Vec::with_capacity(1024),
+            path: Vec::with_capacity(128),
+            feedback: Vec::with_capacity(16),
             roots: Vec::with_capacity(1024),
             scratch: Bus::new(),
             pv: Box::new([[0.0; QUANTUM]; 5]),
@@ -504,7 +566,10 @@ impl Mixer {
 
     /// Any source that is playing or scheduled in a running context?
     fn active(&self) -> bool {
-        self.nodes.values().any(|n| n.source_alive() && self.ctxs.get(&n.ctx).is_some_and(|c| c.running()))
+        self.nodes.values().any(|n| {
+            (n.source_alive() || matches!(&n.kind, Kind::Delay(d) if d.tail > 0 && n.done == self.stamp))
+                && self.ctxs.get(&n.ctx).is_some_and(|c| c.running())
+        })
     }
 
     /// Drop nodes the page released that can no longer sound.
@@ -517,6 +582,7 @@ impl Mixer {
                     && match n.kind {
                         Kind::Destination => false,
                         Kind::Osc { .. } | Kind::Source(_) => n.sched.ended || n.sched.start.is_nan(),
+                        Kind::Delay(ref d) if d.tail > 0 && n.done == self.stamp => false,
                         _ => n.inputs.is_empty() && n.params.iter().all(|p| p.inputs.is_empty()),
                     };
                 if gone {
@@ -542,11 +608,26 @@ impl Mixer {
 
     fn visit(&mut self, id: u32) {
         let Some(n) = self.nodes.get_mut(&id) else { return };
-        if n.stamp == self.stamp || n.visiting {
-            return; // ordered already, or a cycle
+        if n.stamp == self.stamp {
+            return;
         }
+        if n.visiting {
+            // Mark only delays on this cycle. An ordinary short delay on
+            // the way to the destination keeps its sub-quantum resolution.
+            for &d in self.path.iter().rev() {
+                if let Kind::Delay(delay) = &mut self.nodes.get_mut(&d).unwrap().kind {
+                    if !delay.feedback {
+                        delay.feedback = true;
+                        self.feedback.push(d);
+                    }
+                }
+                if d == id { break; }
+            }
+            return;
+        }
+        self.path.push(id);
         n.visiting = true;
-        let ni = n.inputs.len();
+        let ni = if matches!(&n.kind, Kind::Delay(d) if d.feedback) { 0 } else { n.inputs.len() };
         for i in 0..ni {
             let d = self.nodes[&id].inputs[i];
             self.visit(d);
@@ -560,6 +641,7 @@ impl Mixer {
             }
         }
         let n = self.nodes.get_mut(&id).unwrap();
+        self.path.pop();
         n.visiting = false;
         n.stamp = self.stamp;
         self.order.push(id);
@@ -582,10 +664,35 @@ impl Mixer {
         for &r in &roots {
             self.visit(r);
         }
+        // Split each cyclic delay into an early read and a deferred write.
+        // Reorder only a graph containing such a cycle.
+        if !self.feedback.is_empty() {
+            self.stamp += 1;
+            self.order.clear();
+            for &r in &roots {
+                self.visit(r);
+            }
+            for i in 0..self.feedback.len() {
+                let d = self.feedback[i];
+                for j in 0..self.nodes[&d].inputs.len() {
+                    self.visit(self.nodes[&d].inputs[j]);
+                }
+            }
+        }
         self.roots = roots;
         let order = std::mem::take(&mut self.order);
         for &id in &order {
             self.process(id, dev);
+        }
+        for d in self.feedback.drain(..) {
+            sum_inputs(&self.nodes, &self.nodes[&d], self.stamp, &mut self.scratch, None);
+            if let Kind::Delay(delay) = &mut self.nodes.get_mut(&d).unwrap().kind {
+                delay.feedback = false;
+                delay.channels = self.scratch.ch;
+                for i in 0..QUANTUM {
+                    delay.store(self.scratch.data[0][i], self.scratch.data[delay.channels - 1][i]);
+                }
+            }
         }
         self.order = order;
     }
@@ -707,6 +814,13 @@ impl Mixer {
                     cmp.write = if w + 1 == frames { 0 } else { w + 1 };
                 }
                 cmp.meter.store(dsp::linear_to_db(cmp.env.compressor_gain).to_bits(), Ordering::Relaxed);
+            }
+            Kind::Delay(delay) => {
+                if !delay.feedback {
+                    sum_inputs(nodes, node, stamp, out, None);
+                }
+                param_block(nodes, stamp, &node.params[0], t0, dt, &mut pv[0]);
+                delay.render(out, &pv[0], rate);
             }
             Kind::Panner => {
                 sum_inputs(nodes, node, stamp, out, None);
@@ -1122,8 +1236,12 @@ pub fn close_context(id: u32) {
 
 /// `kind`: one of the `NODE_*` constants.
 pub fn create_node(ctx: u32, kind: u8) -> u32 {
+    create_node_with_delay(ctx, kind, 1.0)
+}
+
+pub fn create_node_with_delay(ctx: u32, kind: u8, maximum: f64) -> u32 {
     let id = next_id();
-    let node = new_node(ctx, kind, sample_rate());
+    let node = new_node_with_delay(ctx, kind, sample_rate(), maximum);
     if let Kind::Compressor(c) = &node.kind {
         METERS.with(|m| m.borrow_mut().insert(id, c.meter.clone()));
     }

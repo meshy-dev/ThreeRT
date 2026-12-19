@@ -1,5 +1,6 @@
 // Code runs in ThreeRT's per-page JavaScriptCore realm. Publisher HTML supplies
-// markup and JSON. Only the digest-checked module graph is executable.
+// markup and JSON. Only digest-checked scripts are executable.
+import { applyPageQuality, installPageScripts } from './page-scripts.ts';
 import { installDocument } from './dom.ts';
 import { installRenderer } from './renderer.ts';
 import { moduleLoader, type Modules } from './modules.ts';
@@ -29,6 +30,8 @@ async function start(modules:Modules, coarsePointer:boolean){
   // Fetch in parallel but do not evaluate the script before host and DOM installation.
   const [html,main]=await Promise.all([read(url),read(entry)]);
   const dom=installDocument(html,coarsePointer);
+  applyPageQuality(dom.doc,host.__boot);
+  installPageScripts(dom.doc,url,game.revision?.files,game.pageFiles,read,fail);
   installRenderer(send);
   const load=moduleLoader(url,modules,(u:string)=>u===entry?Promise.resolve(main):read(u));
   let lastPhase='',lastReason='',rounds=-1;
