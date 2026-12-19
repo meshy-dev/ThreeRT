@@ -259,6 +259,8 @@ pub fn install(c: Ctx, native: Value) {
         ("getBindGroupLayout", get_bind_group_layout),
         ("createQuerySet", create_query_set),
         ("querySetDestroy", query_set_destroy),
+        ("createRenderBundleEncoder", create_render_bundle_encoder),
+        ("finishBundle", finish_bundle),
         ("finish", finish),
         ("submit", submit),
         ("writeBuffer", write_buffer),
@@ -948,18 +950,52 @@ fn query_set_destroy(c: Ctx, a: &[Value]) -> NativeResult {
 
 // ------------------------------------------------------------------------------------- encoding, submission
 
+fn create_render_bundle_encoder(c: Ctx, a: &[Value]) -> NativeResult {
+    let encoder = desc::render_bundle_encoder(&gpu()?.device, &json(c, a, 0)?)?;
+    let id = with(|st| {
+        let id = st.slab.insert(Res::RenderBundleEncoder);
+        if id != 0 {
+            st.bundle_encoders.insert(id, encoder);
+        }
+        id
+    });
+    Ok(id_val(c, id))
+}
+
+fn finish_bundle(c: Ctx, a: &[Value]) -> NativeResult {
+    let id = u(c, a, 0);
+    let n = u(c, a, 2) as usize;
+    let label = string(c, a, 3);
+    let bytes = args::view(c, arg(a, 1)).ok_or("finishBundle: expected a Uint32Array")?;
+    let result = with(|st| {
+        let encoder = st.bundle_encoders.remove(&id).ok_or("invalid or finished bundle encoder")?;
+        st.slab.remove(id);
+        let words = command_words(bytes, n)?;
+        let bundle = crate::cmd::bundle(encoder, &st.slab, words, Some(&label))?;
+        Ok::<_, String>(st.slab.insert(Res::RenderBundle(bundle)))
+    });
+    match result {
+        Ok(id) => Ok(id_val(c, id)),
+        Err(e) => invalid(c, format!("GPURenderBundleEncoder.finish: {e}")),
+    }
+}
+
+/// Read the words before any further calls into JavaScriptCore.
+fn command_words(bytes: &[u8], n: usize) -> Result<&[u32], String> {
+    if n > bytes.len() / 4 || bytes.as_ptr() as usize % 4 != 0 {
+        return Err("finish: bad command stream length".into());
+    }
+    // SAFETY: the view is aligned, has at least n words and stays on the page thread.
+    Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u32>(), n) })
+}
+
 /// finish(words: Uint32Array, length) → command buffer id. The stream is kept and replayed at
 /// submit, into the frame's encoder.
 fn finish(c: Ctx, a: &[Value]) -> NativeResult {
     let t0 = Instant::now();
     let n = u(c, a, 1) as usize;
-    let Some(bytes) = args::view(c, arg(a, 0)) else { return Err("finish: expected a Uint32Array".into()) };
-    if n * 4 > bytes.len() || bytes.as_ptr() as usize % 4 != 0 {
-        return Err("finish: bad command stream length".into());
-    }
-    // SAFETY: the view is a Uint32Array (4-byte aligned, checked above) of at least n words, and
-    // nothing calls into JavaScriptCore while the slice is alive.
-    let src = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u32, n) };
+    let bytes = args::view(c, arg(a, 0)).ok_or("finish: expected a Uint32Array")?;
+    let src = command_words(bytes, n)?;
     let id = with(|st| {
         let mut words = if st.tuned { std::mem::take(&mut st.command_words) } else { Vec::new() };
         words.extend_from_slice(src);
@@ -1196,6 +1232,7 @@ fn release(c: Ctx, a: &[Value]) -> NativeResult {
             }
             // canvas textures are owned by their canvas
             match st.slab.get(id) {
+                Some(Res::RenderBundleEncoder) => { st.bundle_encoders.remove(&id); }
                 Some(Res::Buffer(_)) => st.history.forget(id),
                 Some(Res::Texture(t)) if t.canvas => continue,
                 Some(Res::Texture(t)) => {
@@ -1401,6 +1438,7 @@ fn stats(c: Ctx, _a: &[Value]) -> NativeResult {
         "calls": s.calls, "finishMs": s.finish_ns as f64 / 1e6, "submitMs": s.submit_ns as f64 / 1e6, "writeMs": s.write_ns as f64 / 1e6,
         "writes": s.writes, "writeBytes": s.write_bytes, "passes": s.passes, "draws": s.draws, "submits": s.submits, "liveObjects": live,
         "pipelines": s.pipelines, "pipelineMs": s.pipeline_ns as f64 / 1e6,
+        "bundleDraws": s.bundle_draws, "cachedDraws": s.cached_draws, "bundleBuilds": s.bundle_builds,
         "uploadOps": s.upload_ops, "uploadBytes": s.upload_bytes,
         "replayStageMs": s.replay_stage_ns as f64 / 1e6, "replayQueueMs": s.replay_queue_ns as f64 / 1e6,
         "asyncSubmits": s.async_submits, "replayMs": s.replay_ns as f64 / 1e6, "replayWaitMs": s.replay_wait_ns as f64 / 1e6,

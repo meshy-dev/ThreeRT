@@ -81,6 +81,9 @@ pub enum Res {
     BindGroup(wgpu::BindGroup),
     Shader(ShaderRes),
     RenderPipeline(wgpu::RenderPipeline),
+    // Only the id is shared with the page. The unfinished encoder is thread-local.
+    RenderBundleEncoder,
+    RenderBundle(crate::cmd::Bundle),
     ComputePipeline(ComputeRes),
     QuerySet(QuerySetRes),
     /// `None` once submitted (a command buffer can be submitted once) or when encoding failed
@@ -89,6 +92,10 @@ pub enum Res {
 }
 
 impl Res {
+    fn in_draw(&self) -> bool {
+        matches!(self, Self::Buffer(_) | Self::BindGroup(_) | Self::RenderPipeline(_))
+    }
+
     // Only objects read by cmd::encode_into or the staging copies are mirrored.
     // In particular, a ray scene, pipeline descriptor or command stream stays on its owner.
     fn for_replay(&self) -> Option<Self> {
@@ -98,6 +105,7 @@ impl Res {
             Self::View(v) => Self::View(v.clone()),
             Self::BindGroup(v) => Self::BindGroup(v.clone()),
             Self::RenderPipeline(v) => Self::RenderPipeline(v.clone()),
+            Self::RenderBundle(v) => Self::RenderBundle(v.clone()),
             Self::ComputePipeline(v) => Self::ComputePipeline(v.clone()),
             Self::QuerySet(v) => Self::QuerySet(v.clone()),
             _ => return None,
@@ -117,6 +125,8 @@ impl Res {
             Res::BindGroup(_) => "GPUBindGroup",
             Res::Shader(_) => "GPUShaderModule",
             Res::RenderPipeline(_) => "GPURenderPipeline",
+            Res::RenderBundleEncoder => "GPURenderBundleEncoder",
+            Res::RenderBundle(_) => "GPURenderBundle",
             Res::ComputePipeline(_) => "GPUComputePipeline",
             Res::QuerySet(_) => "GPUQuerySet",
             Res::CommandBuffer(_) => "GPUCommandBuffer",
@@ -147,6 +157,8 @@ pub struct Slab {
     free: Vec<u32>,
     pub live: usize,
     changes: Option<Vec<u32>>,
+    // The page and the replay mirror have independent resource lifetimes.
+    pub(crate) bundles: crate::cmd::cache::Cache,
 }
 
 macro_rules! getter {
@@ -211,7 +223,10 @@ impl Slab {
     /// The mirror never allocates ids, so it needs no free list.
     pub(crate) fn discard(&mut self, id: u32) {
         if let Some(slot) = self.slots.get_mut((id & INDEX_MASK) as usize) {
-            if slot.generation == id >> INDEX_BITS && slot.res.take().is_some() {
+            if slot.generation == id >> INDEX_BITS && let Some(res) = slot.res.take() {
+                if res.in_draw() {
+                    self.bundles.clear();
+                }
                 self.live -= 1;
             }
         }
@@ -224,6 +239,9 @@ impl Slab {
                 self.slots.resize_with(index + 1, Slot::default);
             }
             let slot = &mut self.slots[index];
+            if slot.res.as_ref().is_some_and(Res::in_draw) && (slot.generation != generation || res.is_none()) {
+                self.bundles.clear();
+            }
             self.live -= slot.res.is_some() as usize;
             self.live += res.is_some() as usize;
             slot.generation = generation;
@@ -299,6 +317,9 @@ impl Slab {
         }
         mark(&mut self.changes, index, slot);
         let res = slot.res.take();
+        if res.as_ref().is_some_and(Res::in_draw) {
+            self.bundles.clear();
+        }
         #[cfg(feature = "native-raster")]
         { slot.raster = None; }
         // A retained draw or a delayed JS finalizer for a presented canvas
@@ -313,6 +334,7 @@ impl Slab {
     }
 
     pub fn clear(&mut self) {
+        self.bundles.clear();
         self.changes = None;
         self.slots.clear();
         self.free.clear();
@@ -328,6 +350,7 @@ impl Slab {
     getter!(bind_group, BindGroup, wgpu::BindGroup);
     getter!(shader, Shader, ShaderRes);
     getter!(render_pipeline, RenderPipeline, wgpu::RenderPipeline);
+    getter!(render_bundle, RenderBundle, crate::cmd::Bundle);
     getter!(compute_resource, ComputePipeline, ComputeRes);
 
     pub fn compute_pipeline(&self, id: u32) -> Result<&wgpu::ComputePipeline, String> {

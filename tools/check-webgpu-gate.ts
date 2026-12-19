@@ -167,6 +167,7 @@ function checkRendererContracts(runtime: string) {
   mkdirSync(folder, {recursive: true});
   for (const [name, success] of [
     ["pipeline-api", "pipeline API checks passed true"],
+    ["render-bundle", "render bundle checks passed"],
     ["pass-node", "raster pass node checks passed"],
   ]) {
     const script = join(folder, name + ".js");

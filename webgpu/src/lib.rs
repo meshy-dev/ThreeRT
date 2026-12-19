@@ -220,6 +220,9 @@ pub struct Stats {
     pub upload_bytes: u64,
     pub passes: u64,
     pub draws: u64,
+    pub bundle_draws: u64,
+    pub cached_draws: u64,
+    pub bundle_builds: u64,
     pub submits: u64,
     /// Pipeline construction (including descriptor validation), measured on the CPU.
     pub pipelines: u64,
@@ -277,6 +280,9 @@ pub(crate) struct State {
     pub anisotropy_cap: u16,
     pub command_words: Vec<u32>,
     pub slab: Slab,
+    // A wgpu encoder cannot leave its creating thread. Only finished bundles
+    // are mirrored into the replay worker.
+    bundle_encoders: std::collections::HashMap<u32, wgpu::RenderBundleEncoder<'static>>,
     replay: replay::Dispatcher,
     /// canvas contexts by id (index 0 unused)
     pub canvases: Vec<Option<Canvas>>,

@@ -256,6 +256,9 @@ fn join(st: &mut State, job: Job) -> Option<Vec<u32>> {
     st.stats.upload_bytes += stats.upload_bytes;
     st.stats.upload_ops += stats.upload_ops;
     st.stats.draws += stats.draws;
+    st.stats.bundle_draws += stats.bundle_draws;
+    st.stats.cached_draws += stats.cached_draws;
+    st.stats.bundle_builds += stats.bundle_builds;
     st.stats.passes += stats.passes;
     st.stats.submits += stats.submits;
     #[cfg(feature = "native-raster")]
@@ -385,8 +388,10 @@ fn encode(st: &mut State, g: &Gpu, streams: &[Vec<u32>], pending: &mut Vec<u32>)
         history,
     };
     let mut decoded = Ok(());
+    let mut bundles = mem::take(&mut slab.bundles);
     for words in streams {
-        if let Err(e) = cmd::encode_into(&mut enc, slab, words, &mut hooks, &mut counts) {
+        let cache = Some((&g.device, &mut bundles));
+        if let Err(e) = cmd::encode_stream(&mut enc, slab, words, &mut hooks, &mut counts, cache) {
             decoded = Err(e);
             break;
         }
@@ -401,6 +406,7 @@ fn encode(st: &mut State, g: &Gpu, streams: &[Vec<u32>], pending: &mut Vec<u32>)
     }
     match (decoded, invalid) {
         (Ok(()), None) => {
+            slab.bundles = bundles;
             // An invalid submit must not consume a canvas's first-use clear.
             if !used.is_empty() {
                 pending.retain(|id| !used.contains(id));
@@ -419,6 +425,9 @@ fn encode(st: &mut State, g: &Gpu, streams: &[Vec<u32>], pending: &mut Vec<u32>)
     }
     stats.passes += counts.passes as u64;
     stats.draws += counts.draws as u64;
+    stats.bundle_draws += counts.bundle_draws as u64;
+    stats.cached_draws += counts.cached_draws as u64;
+    stats.bundle_builds += counts.bundle_builds as u64;
 }
 
 #[cfg(test)]

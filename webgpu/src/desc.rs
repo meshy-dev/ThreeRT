@@ -224,6 +224,32 @@ impl ViewSpec {
     }
 }
 
+/// Consume the layout now: the caller can reuse its descriptor immediately.
+pub(crate) fn render_bundle_encoder(device: &wgpu::Device, j: &J) -> R<wgpu::RenderBundleEncoder<'static>> {
+    let formats = j["colorFormats"].as_array().ok_or("'colorFormats' must be an array")?;
+    let colors = formats.iter().map(|v| {
+        if v.is_null() { return Ok(None); }
+        v.as_str().and_then(fmt::texture_format).map(Some)
+            .ok_or_else(|| format!("invalid render bundle color format {v}"))
+    }).collect::<R<Vec<_>>>()?;
+    let depth_stencil = if get(j, "depthStencilFormat").is_some() {
+        Some(wgpu::RenderBundleDepthStencil {
+            format: req_enum(j, "depthStencilFormat", fmt::texture_format)?,
+            depth_read_only: boolean(j, "depthReadOnly", false),
+            stencil_read_only: boolean(j, "stencilReadOnly", false),
+        })
+    } else {
+        None
+    };
+    Ok(device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+        label: string(j, "label"),
+        color_formats: &colors,
+        depth_stencil,
+        sample_count: u32_of(j, "sampleCount", 1)?,
+        multiview: None,
+    }))
+}
+
 pub fn sampler(j: &J) -> R<wgpu::SamplerDescriptor<'static>> {
     let am = |k: &str| enum_of(j, k, wgpu::AddressMode::ClampToEdge, fmt::address_mode);
     let f = |k: &str| enum_of(j, k, wgpu::FilterMode::Nearest, fmt::filter);

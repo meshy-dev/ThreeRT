@@ -25,9 +25,11 @@
 //! SET_INDEX_BUFFER id fmt(0 u16/1 u32) off size · DRAW vc ic fv fi · DRAW_INDEXED ic inst fi base(i32) finst ·
 //! DRAW_INDIRECT id off · DRAW_INDEXED_INDIRECT id off · SET_VIEWPORT x y w h min max (f32) ·
 //! SET_SCISSOR x y w h · SET_BLEND_CONSTANT r g b a (f32) · SET_STENCIL_REF ref ·
-//! RASTER nWords { nChunkWords packet×N }×M (native-raster feature, see raster.rs)
+//! EXECUTE_BUNDLES n id×n · RASTER nWords { nChunkWords packet×N }×M (native-raster feature, see raster.rs)
 //! BEGIN_OCCLUSION index · END_OCCLUSION · DISPATCH x y z · DISPATCH_INDIRECT id off · END_PASS
 //! ```
+pub(crate) mod cache;
+
 use crate::fmt;
 use crate::res::Slab;
 
@@ -62,6 +64,7 @@ pub mod op {
     pub const DISPATCH_INDIRECT: u32 = 31;
     #[cfg(feature = "native-raster")]
     pub const RASTER: u32 = 32;
+    pub const EXECUTE_BUNDLES: u32 = 33;
 }
 
 /// Bounds-checked reader over the words.
@@ -137,6 +140,9 @@ pub struct Counts {
     pub passes: u32,
     pub draws: u32,
     pub commands: u32,
+    pub bundle_draws: u32,
+    pub cached_draws: u32,
+    pub bundle_builds: u32,
     #[cfg(feature = "native-raster")]
     pub raster: crate::raster::Counters,
 }
@@ -185,18 +191,30 @@ fn timestamp_set<'s>(slab: &'s Slab, r: &mut Reader) -> Result<Option<(&'s wgpu:
 /// wgpu's own validation errors go to the error sink as usual.
 pub fn encode(dev: &wgpu::Device, slab: &Slab, words: &[u32], hooks: &mut dyn Hooks, counts: &mut Counts) -> Result<wgpu::CommandBuffer, String> {
     let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    encode_into(&mut enc, slab, words, hooks, counts)?;
+    encode_stream(&mut enc, slab, words, hooks, counts, Some((dev, &mut cache::Cache::default())))?;
     Ok(enc.finish())
 }
 
 /// Replay a recorded stream into `enc`.
 pub fn encode_into(enc: &mut wgpu::CommandEncoder, slab: &Slab, words: &[u32], hooks: &mut dyn Hooks, counts: &mut Counts) -> Result<(), String> {
+    encode_stream(enc, slab, words, hooks, counts, None)
+}
+
+pub(crate) fn encode_stream(
+    enc: &mut wgpu::CommandEncoder,
+    slab: &Slab,
+    words: &[u32],
+    hooks: &mut dyn Hooks,
+    counts: &mut Counts,
+    mut cache: Option<(&wgpu::Device, &mut cache::Cache)>,
+) -> Result<(), String> {
     let mut enc = enc;
     let mut r = Reader::new(words);
     while !r.done() {
         counts.commands += 1;
         match r.u()? {
-            op::BEGIN_RENDER_PASS => render_pass(&mut enc, slab, &mut r, hooks, counts)?,
+            op::BEGIN_RENDER_PASS => render_pass(&mut enc, slab, &mut r, hooks, counts,
+                cache.as_mut().map(|(device, cache)| (*device, &mut **cache)))?,
             op::BEGIN_COMPUTE_PASS => compute_pass(&mut enc, slab, &mut r, counts, hooks)?,
             op::COPY_B2B => {
                 let src = slab.buffer(r.u()?)?;
@@ -260,13 +278,123 @@ fn depth_ops<V>(load: u32, store: u32, clear: V) -> Option<wgpu::Operations<V>> 
     })
 }
 
-fn render_pass(enc: &mut wgpu::CommandEncoder, slab: &Slab, r: &mut Reader, hooks: &mut dyn Hooks, counts: &mut Counts) -> Result<(), String> {
+#[derive(Clone, Copy, Default)]
+struct DrawStats {
+    draws: u32,
+    vertices: u64,
+    indirect: u32,
+}
+
+impl DrawStats {
+    fn add(&mut self, other: Self) {
+        self.draws = self.draws.saturating_add(other.draws);
+        self.vertices = self.vertices.saturating_add(other.vertices);
+        self.indirect = self.indirect.saturating_add(other.indirect);
+    }
+}
+
+/// WebGPU render bundles are immutable. Their draws contribute to every execution.
+#[derive(Clone)]
+pub struct Bundle {
+    raw: wgpu::RenderBundle,
+    stats: DrawStats,
+}
+
+pub(crate) fn bundle(
+    mut encoder: wgpu::RenderBundleEncoder<'_>,
+    slab: &Slab,
+    words: &[u32],
+    label: Option<&str>,
+) -> Result<Bundle, String> {
+    let mut r = Reader::new(words);
+    let mut stats = DrawStats::default();
+    while !r.done() {
+        draw_command(r.u()?, &mut encoder, slab, &mut r, &mut stats)?;
+    }
+    let raw = encoder.finish(&wgpu::RenderBundleDescriptor { label });
+    Ok(Bundle { raw, stats })
+}
+
+// Use one decoder for shared pass and bundle commands, including signed base
+// vertices, dynamic offsets and the exact buffer ranges.
+fn draw_command<'a>(
+    op: u32,
+    pass: &mut impl wgpu::util::RenderEncoder<'a>,
+    slab: &Slab,
+    r: &mut Reader,
+    stats: &mut DrawStats,
+) -> Result<(), String> {
+    match op {
+        op::SET_PIPELINE => pass.set_pipeline(slab.render_pipeline(r.u()?)?),
+        op::SET_BIND_GROUP => {
+            let index = r.u()?;
+            let id = r.u()?;
+            let n = r.u()? as usize;
+            let offsets = r.take(n)?;
+            let bg = if id == 0 { None } else { Some(slab.bind_group(id)?) };
+            pass.set_bind_group(index, bg, offsets);
+        }
+        op::SET_VERTEX_BUFFER => {
+            let slot = r.u()?;
+            let (id, off, size) = (r.u()?, r.u()?, r.u()?);
+            if id == 0 {
+                pass.set_vertex_buffer(slot, None);
+            } else if size != 0 {
+                pass.set_vertex_buffer(slot, Some(buffer_slice(slab, id, off, size)?));
+            }
+        }
+        op::SET_INDEX_BUFFER => {
+            let id = r.u()?;
+            let f = if r.u()? == 1 { wgpu::IndexFormat::Uint32 } else { wgpu::IndexFormat::Uint16 };
+            let (off, size) = (r.u()?, r.u()?);
+            if size != 0 {
+                pass.set_index_buffer(buffer_slice(slab, id, off, size)?, f);
+            }
+        }
+        op::DRAW => {
+            let (vc, ic, fv, fi) = (r.u()?, r.u()?, r.u()?, r.u()?);
+            stats.vertices = stats.vertices.saturating_add(vc as u64 * ic as u64);
+            stats.draws += 1;
+            pass.draw(fv..fv.saturating_add(vc), fi..fi.saturating_add(ic));
+        }
+        op::DRAW_INDEXED => {
+            let (ic, inst, fi, base, finst) = (r.u()?, r.u()?, r.u()?, r.i()?, r.u()?);
+            stats.vertices = stats.vertices.saturating_add(ic as u64 * inst as u64);
+            stats.draws += 1;
+            pass.draw_indexed(fi..fi.saturating_add(ic), base, finst..finst.saturating_add(inst));
+        }
+        op::DRAW_INDIRECT => {
+            stats.indirect += 1;
+            let b = slab.buffer(r.u()?)?;
+            stats.draws += 1;
+            pass.draw_indirect(&b.buf, r.u()? as u64);
+        }
+        op::DRAW_INDEXED_INDIRECT => {
+            stats.indirect += 1;
+            let b = slab.buffer(r.u()?)?;
+            stats.draws += 1;
+            pass.draw_indexed_indirect(&b.buf, r.u()? as u64);
+        }
+        o => return Err(format!("command {o} is not a render command")),
+    }
+    Ok(())
+}
+
+fn render_pass(
+    enc: &mut wgpu::CommandEncoder,
+    slab: &Slab,
+    r: &mut Reader,
+    hooks: &mut dyn Hooks,
+    counts: &mut Counts,
+    mut cache: Option<(&wgpu::Device, &mut cache::Cache)>,
+) -> Result<(), String> {
     counts.passes += 1;
     let n = r.u()? as usize;
     if n > 8 {
         return Err(format!("{n} color attachments"));
     }
     let mut profile = hooks.profile();
+    let mut layout = cache::Layout { len: n, ..Default::default() };
     let mut colors: Vec<Option<wgpu::RenderPassColorAttachment>> = Vec::with_capacity(n);
     for _ in 0..n {
         let view = r.u()?;
@@ -279,6 +407,8 @@ fn render_pass(enc: &mut wgpu::CommandEncoder, slab: &Slab, r: &mut Reader, hook
             continue;
         }
         let v = slab.view(view)?;
+        layout.colors[colors.len()] = Some(v.format);
+        layout.samples = v.view.texture().sample_count();
         let resolve_target = if resolve == 0 {
             None
         } else {
@@ -303,6 +433,12 @@ fn render_pass(enc: &mut wgpu::CommandEncoder, slab: &Slab, r: &mut Reader, hook
         let (dl, ds, dc, _dro) = (r.u()?, r.u()?, r.f()?, r.u()?);
         let (sl, ss, sc, _sro) = (r.u()?, r.u()?, r.u()?, r.u()?);
         let ops = depth_ops(dl, ds, dc);
+        layout.depth = Some(wgpu::RenderBundleDepthStencil {
+            format: v.format,
+            depth_read_only: ops.is_none(),
+            stencil_read_only: sl == 0 && ss == 0,
+        });
+        layout.samples = v.view.texture().sample_count();
         if let Some(p) = profile.as_mut() {
             p.depth = crate::timing::attachment(slab, v, ops.as_ref(), false);
         }
@@ -320,76 +456,74 @@ fn render_pass(enc: &mut wgpu::CommandEncoder, slab: &Slab, r: &mut Reader, hook
     if timestamp_writes.is_some() {
         profile = None; // Never replace timestamps requested by the application.
     }
+    let device = cache.as_ref().map(|(device, _)| *device);
+    if occ != 0 || timestamp_writes.is_some() || !cache::enabled() {
+        cache = None;
+    }
     let timestamp_writes = timestamp_writes.or_else(|| profile.as_ref().map(|p| p.timestamps()));
     let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor { label: None, color_attachments: &colors, depth_stencil_attachment, timestamp_writes, occlusion_query_set, multiview_mask: None });
     let initial_draws = counts.draws;
+    let mut draws = DrawStats::default();
+    let mut start = None;
     loop {
+        let code = r.u()?;
+        if let Some((device, cache_ref)) = &mut cache {
+            match code {
+                op::SET_VIEWPORT | op::SET_SCISSOR if start.is_none() => {}
+                op::SET_PIPELINE | op::SET_BIND_GROUP | op::SET_VERTEX_BUFFER | op::SET_INDEX_BUFFER |
+                op::DRAW | op::DRAW_INDEXED => {
+                    if start.is_none() {
+                        let offset = r.pos - 1;
+                        if let Some((n, saved)) = cache_ref.execute(device, slab, &layout, &r.w[offset..], &mut pass, counts) {
+                            draws = saved;
+                            r.pos = offset + n;
+                            cache = None;
+                            continue;
+                        }
+                        start = Some((offset, counts.commands));
+                    }
+                }
+                op::END_PASS => {}
+                _ => cache = None,
+            }
+        }
         counts.commands += 1;
-        match r.u()? {
+        match code {
             op::END_PASS => {
+                if let (Some((_, cache)), Some((offset, commands))) = (cache, start) {
+                    cache.observe(layout, &r.w[offset..r.pos], draws.draws, counts.commands - commands - 1);
+                }
+                counts.draws = counts.draws.saturating_add(draws.draws);
                 if let Some(mut p) = profile {
+                    p.vertices = p.vertices.saturating_add(draws.vertices);
+                    p.indirect = p.indirect.saturating_add(draws.indirect);
                     p.draws = counts.draws - initial_draws;
                     hooks.finish_profile(p);
                 }
                 return Ok(());
             }
-            op::SET_PIPELINE => pass.set_pipeline(slab.render_pipeline(r.u()?)?),
             #[cfg(feature = "native-raster")]
             op::RASTER => {
                 let n = r.u()? as usize;
                 crate::raster::encode(&mut pass, slab, r.take(n)?, counts, profile.as_mut())
                     .map_err(|e| format!("native raster: {e}"))?;
             }
-            op::SET_BIND_GROUP => {
-                let index = r.u()?;
-                let id = r.u()?;
+            op::EXECUTE_BUNDLES => {
                 let n = r.u()? as usize;
-                let offsets = r.take(n)?;
-                let bg = if id == 0 { None } else { Some(slab.bind_group(id)?) };
-                pass.set_bind_group(index, bg, offsets);
-            }
-            op::SET_VERTEX_BUFFER => {
-                let slot = r.u()?;
-                let (id, off, size) = (r.u()?, r.u()?, r.u()?);
-                if id != 0 && size != 0 {
-                    pass.set_vertex_buffer(slot, buffer_slice(slab, id, off, size)?);
+                let ids = r.take(n)?;
+                for &id in ids {
+                    let bundle = slab.render_bundle(id)?;
+                    draws.add(bundle.stats);
+                    counts.bundle_draws += bundle.stats.draws;
+                    pass.execute_bundles([&bundle.raw]);
                 }
-            }
-            op::SET_INDEX_BUFFER => {
-                let id = r.u()?;
-                let f = if r.u()? == 1 { wgpu::IndexFormat::Uint32 } else { wgpu::IndexFormat::Uint16 };
-                let (off, size) = (r.u()?, r.u()?);
-                if size != 0 {
-                    pass.set_index_buffer(buffer_slice(slab, id, off, size)?, f);
+                if ids.is_empty() {
+                    // WebGPU clears bindings even for an empty sequence. The
+                    // native backend resets state only on an actual execution.
+                    let device = device.ok_or("empty executeBundles requires a device")?;
+                    let empty = layout.encoder(device).finish(&Default::default());
+                    pass.execute_bundles([&empty]);
                 }
-            }
-            op::DRAW => {
-                let (vc, ic, fv, fi) = (r.u()?, r.u()?, r.u()?, r.u()?);
-                if let Some(p) = profile.as_mut() {
-                    p.vertices = p.vertices.saturating_add(vc as u64 * ic as u64);
-                }
-                counts.draws += 1;
-                pass.draw(fv..fv.saturating_add(vc), fi..fi.saturating_add(ic));
-            }
-            op::DRAW_INDEXED => {
-                let (ic, inst, fi, base, finst) = (r.u()?, r.u()?, r.u()?, r.i()?, r.u()?);
-                if let Some(p) = profile.as_mut() {
-                    p.vertices = p.vertices.saturating_add(ic as u64 * inst as u64);
-                }
-                counts.draws += 1;
-                pass.draw_indexed(fi..fi.saturating_add(ic), base, finst..finst.saturating_add(inst));
-            }
-            op::DRAW_INDIRECT => {
-                if let Some(p) = profile.as_mut() { p.indirect += 1; }
-                let b = slab.buffer(r.u()?)?;
-                counts.draws += 1;
-                pass.draw_indirect(&b.buf, r.u()? as u64);
-            }
-            op::DRAW_INDEXED_INDIRECT => {
-                if let Some(p) = profile.as_mut() { p.indirect += 1; }
-                let b = slab.buffer(r.u()?)?;
-                counts.draws += 1;
-                pass.draw_indexed_indirect(&b.buf, r.u()? as u64);
             }
             op::SET_VIEWPORT => {
                 let v = [r.f()?, r.f()?, r.f()?, r.f()?, r.f()?, r.f()?];
@@ -406,7 +540,7 @@ fn render_pass(enc: &mut wgpu::CommandEncoder, slab: &Slab, r: &mut Reader, hook
             op::SET_STENCIL_REF => pass.set_stencil_reference(r.u()?),
             op::BEGIN_OCCLUSION => pass.begin_occlusion_query(r.u()?),
             op::END_OCCLUSION => pass.end_occlusion_query(),
-            o => return Err(format!("command {o} is not valid in a render pass")),
+            o => draw_command(o, &mut pass, slab, r, &mut draws)?,
         }
     }
 }
@@ -498,6 +632,7 @@ pub fn validate(words: &[u32]) -> Result<Counts, String> {
                 r.take(2)?;
                 r.u()? as usize
             }
+            (Some(true), op::EXECUTE_BUNDLES) => r.u()? as usize,
             (Some(true), op::SET_VERTEX_BUFFER) => 4,
             (Some(true), op::SET_INDEX_BUFFER) => 4,
             #[cfg(feature = "native-raster")]
@@ -580,6 +715,16 @@ mod tests {
         assert_eq!(r.i().unwrap(), -4);
         assert!(r.u().is_err(), "reads past the end fail instead of panicking");
         assert!(Reader::new(&[1, 2]).take(3).is_err());
+    }
+
+    #[test]
+    fn bundles_are_length_delimited_render_pass_commands() {
+        let mut pass = vec![op::BEGIN_RENDER_PASS, 0, 0, 0, 0, NONE, NONE];
+        pass.extend([op::EXECUTE_BUNDLES, 2, 15, 29, op::EXECUTE_BUNDLES, 0, op::END_PASS]);
+        assert_eq!(validate(&pass).unwrap().passes, 1);
+        pass[8] = u32::MAX;
+        assert!(validate(&pass).is_err());
+        assert!(validate(&[op::BEGIN_COMPUTE_PASS, 0, NONE, NONE, op::EXECUTE_BUNDLES, 0, op::END_PASS]).is_err());
     }
 
     #[test]
