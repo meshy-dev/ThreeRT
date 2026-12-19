@@ -33,6 +33,37 @@ function materials(visibilityOnly = false) {
   return hits;
 }
 
+test("an inactive pending cutout can reuse the ready switch only with matching bindings and visible cases", () => {
+  const hits = materials();
+  const geometry = new T.PlaneGeometry();
+  const cutout = (axis: "x" | "y") => {
+    const material = new T.MeshBasicNodeMaterial({ alphaTest: 0.5 });
+    material.opacityNode = uv()[axis];
+    return new T.Mesh(geometry, material);
+  };
+  const first = cutout("x"), second = cutout("y");
+  const gather = (meshes: typeof first[], groups = false) => {
+    hits.begin(new T.Scene(), new T.PerspectiveCamera(), new Float32Array(512), 0);
+    for (const mesh of meshes) hits.reserve(mesh.material, geometry, mesh);
+    hits.candidates = true;
+    hits.assemble(groups);
+  };
+  gather([first]);
+  const ready = hits.dispatch!;
+  gather([first, second]);
+  assert.equal(hits.canReuseForSubset(ready), false);
+  gather([first]);
+  assert.equal(hits.canReuseForSubset(ready), true);
+  gather([second]);
+  assert.equal(hits.canReuseForSubset(ready), false);
+  gather([first], true);
+  assert.equal(hits.canReuseForSubset(ready), false);
+  hits.dispose();
+  first.material.dispose();
+  second.material.dispose();
+  geometry.dispose();
+});
+
 test("a scene light diagnostic preserves the stage and disappears after the light is ready", () => {
   class Deferred extends T.Light {}
   let ready = false;

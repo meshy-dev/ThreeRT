@@ -41,10 +41,11 @@ function fixture() {
   const slots = new Map<number, number>();
   const submitted: Parameters<RayScene["add"]>[] = [];
   const retained: number[] = [];
+  const ranges: number[][] = [];
   const rays = {
     supportsSections: true,
     begin() {
-      submitted.length = retained.length = 0;
+      submitted.length = retained.length = ranges.length = 0;
     },
     add(...args: Parameters<RayScene["add"]>) {
       submitted.push(args);
@@ -53,6 +54,12 @@ function fixture() {
     },
     retain(slot: number) {
       retained.push(slot);
+    },
+    retainRange(ids: Int32Array, start: number, end: number) {
+      const run = ids.subarray(start, end);
+      ranges.push([start, end]);
+      retained.push(...run);
+      return Math.max(...run);
     },
   } as RayScene;
   const draws = new SceneDraws({
@@ -87,7 +94,7 @@ function fixture() {
     assert.equal(stats.reusedInstances, retained.length);
     return stats;
   }
-  return { scene, camera, frame, draws, submitted, retained, motion, buffers };
+  return { scene, camera, frame, draws, submitted, retained, ranges, motion, buffers, rays };
 }
 
 test("retained scalar draws follow visibility, parents, layers, buffer replacement and failed frames", () => {
@@ -182,6 +189,43 @@ test("a partial draw keeps its section packet until its range or coverage change
   assert.equal(frame().reusedInstances, 3);
   mesh.geometry.setDrawRange(0, 0);
   assert.equal(frame().instances, 0);
+});
+
+test("retained runs split at edits and singular transforms, then recover across reordering", () => {
+  const { scene, frame, submitted, ranges, motion, rays } = fixture();
+  const parent = new T.Mesh(new T.PlaneGeometry(), new T.MeshBasicMaterial());
+  const mesh = new T.InstancedMesh(new T.PlaneGeometry(), new T.MeshStandardMaterial(), 64);
+  mesh.setColorAt(0, new T.Color(0xffffff));
+  scene.add(parent, mesh);
+  frame();
+  assert.equal(frame().reusedInstances, 65);
+  assert.deepEqual(ranges, [[0, 64]]);
+  mesh.instanceMatrix.array[16 * 8 + 12] = 1;
+  mesh.instanceColor!.array[3 * 16] = 0.5;
+  mesh.setMatrixAt(32, new T.Matrix4().makeScale(0, 0, 0));
+  const result = frame();
+  assert.equal(result.instances, 64);
+  assert.equal(result.reusedInstances, 62);
+  assert.equal(submitted.length, 2);
+  assert.equal(motion.moving, 1);
+  assert.deepEqual(ranges, [[0, 8], [9, 16], [17, 32], [33, 64]]);
+  assert.equal(frame().reusedInstances, 64);
+  assert.equal(motion.moving, 0);
+  assert.deepEqual(ranges, [[0, 32], [33, 64]]);
+  scene.children.reverse();
+  mesh.setMatrixAt(32, new T.Matrix4());
+  assert.equal(frame().reusedInstances, 64);
+  assert.equal(motion.moving, 0);
+  assert.equal(frame().reusedInstances, 65);
+  assert.deepEqual(ranges, [[0, 64]]);
+  mesh.material.color.g = 0.25;
+  assert.equal(frame().reusedInstances, 65);
+  assert.deepEqual(ranges, []);
+  assert.equal(frame(false).reusedInstances, 65);
+  assert.equal(frame().reusedInstances, 0);
+  rays.retainRange = undefined;
+  assert.equal(frame().reusedInstances, 65);
+  assert.deepEqual(ranges, []);
 });
 
 test("group changes invalidate the slot and each material retains its own history", () => {

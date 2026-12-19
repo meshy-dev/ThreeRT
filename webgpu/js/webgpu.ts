@@ -169,6 +169,9 @@ class GPURayScene extends GPUObjectBase {
 
   get supportsSections(): boolean { return !!N.raySections; }
   retain(slot: number) { this.updates.retain(slot); }
+  retainRange(slots: Int32Array, start: number, end: number) {
+    return this.updates.retainRange(slots, start, end);
+  }
 
   add(key: number, position: GPUBuffer, vertices: number, positionVersion: number,
       index: GPUBuffer | null, indices: number, indexSize: number, indexVersion: number,

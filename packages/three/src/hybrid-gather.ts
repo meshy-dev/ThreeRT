@@ -810,8 +810,7 @@ export class SceneDraws {
         !moving && !deformed && !particle && owner === o && o.count === count && positions && rays.retain
           ? this.instances.begin(o, this.frame, geometry, positions, indices, mask, history, sections, tracks)
           : undefined;
-      let surface: Float32Array | undefined;
-      let sameSurface = false;
+      const reuse = this.input.reflections?.mode === "hit-reuse";
       const start = stats.instances;
       // Object3D.id is independent of traversal order. Reserve 20 bits for the instance.
       // A separate projection gets the last key in this object's range,
@@ -850,7 +849,6 @@ export class SceneDraws {
             motion!.add(o, history, i, world, geometry, undefined, deformed.historyRevision);
         }
         if (slot >= 0 && first.hit) {
-          const reuse = this.input.reflections?.mode === "hit-reuse";
           const shared = !!packet.trianglesPerCopy && !reuse && (!tint || !!first.hit.attr?.morphed);
           hits.startGroup(slot, packet.trianglesPerCopy, shared);
           for (let i = 0; i < (shared ? 1 : count); i++) {
@@ -867,11 +865,33 @@ export class SceneDraws {
         }
         continue;
       }
+      const surface = first.hit && parts.length === 1
+        ? hits.surface(first.hit, first.start / 3, first.decal, first.side, first.layer)
+        : undefined;
+      // Compare the shared surface before applying a per-instance tint.
+      // Group rows, unlike ordinary hit rows, are packed in traversal order.
+      const sameSurface = surface && instances && batch?.sameSurface(surface) && !(history?.recolored && reuse);
+      // Short pools cost less to visit directly than to scan for runs.
+      const runs = count >= 32 && !tracks && (!first.hit || sameSurface) && rays.retainRange
+        ? batch?.slots : undefined;
       for (let i = 0; i < count; i++) {
         let slot = batch ? batch.slots[i] : CHANGED;
         const retained = slot !== CHANGED;
         if (retained) {
           if (slot < 0) continue;
+          if (runs && i + 1 < count && runs[i + 1] >= 0) {
+            // Split at edited copies and singular transforms. Retained slot
+            // IDs may still be sparse after removals or a pool resize.
+            let end = i + 2;
+            while (end < count && runs[end] >= 0) end++;
+            const highest = rays.retainRange!(runs, i, end);
+            if (history) motion!.retainRange(history, i, end);
+            if (first.hit) hits.retain(highest);
+            stats.reusedInstances += end - i;
+            stats.instances += end - i;
+            i = end - 1;
+            continue;
+          }
           rays.retain!(slot);
           if (tracks) {
             for (const track of tracks.values()) motion!.retain(track, i);
@@ -910,23 +930,14 @@ export class SceneDraws {
           if (batch) batch.slots[i] = slot;
         }
         if (first.hit) {
-          const reuse = this.input.reflections?.mode === "hit-reuse";
-          if (parts.length > 1) {
+          if (!surface) {
             hits.startGroup(slot);
             for (const part of parts) {
               const data = hits.surface(part.hit!, part.start / 3, part.decal, part.side, part.layer);
               hits.add(data, slot, tint ?? undefined, i, reuse ? part.history?.instances[i]?.id : undefined, true);
             }
-          } else {
-            if (!surface) {
-              surface = hits.surface(first.hit, first.start / 3, first.decal, first.side, first.layer);
-              // The row table already compares a single hit. A separate
-              // surface snapshot pays for itself only across multiple copies.
-              sameSurface = !!instances && !!batch?.sameSurface(surface);
-            }
-            if (retained && sameSurface && !(history?.recolored && reuse)) hits.retain(slot);
-            else hits.add(surface, slot, tint ?? undefined, i, reuse ? history?.instances[i]?.id : undefined);
-          }
+          } else if (retained && sameSurface) hits.retain(slot);
+          else hits.add(surface, slot, tint ?? undefined, i, reuse ? history?.instances[i]?.id : undefined);
         }
         stats.instances++;
       }

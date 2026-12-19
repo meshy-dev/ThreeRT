@@ -315,7 +315,7 @@ export class VisibilityPass {
     });
   }
 
-  private prepare(stats: HybridStats) {
+  private prepare(stats: HybridStats, reusePipeline: boolean) {
     const { device, hits: bounce } = this;
     const motion = this.temporal?.motion;
     if (motion) {
@@ -347,10 +347,10 @@ export class VisibilityPass {
       }
     }
     const variant = this.variant(bounce, this.origins, stats);
-    const { batch, source, switched } = stats.pendingPrograms
+    const { batch, source, switched } = reusePipeline
       ? this.pipelines.reuse()
       : this.pipelines.use(variant.key, variant.code);
-    if (!stats.pendingPrograms && (switched || this.current?.dispatch !== bounce.dispatch)) {
+    if (!reusePipeline && (switched || this.current?.dispatch !== bounce.dispatch)) {
       this.current = bounce.dispatch && { features: variant.features, dispatch: bounce.dispatch };
     }
     this.scattering = stats.fogScattering;
@@ -755,9 +755,9 @@ export class VisibilityPass {
     }
   }
 
-  private trace(scene: THREE.Scene, camera: THREE.Camera, stats: HybridStats, color?: GPUTexture) {
+  private trace(scene: THREE.Scene, camera: THREE.Camera, stats: HybridStats, reusePipeline: boolean, color?: GPUTexture) {
     const { rays, device, renderer, backend, uniform, lights, params, position, gbuffer, size } = this;
-    const batch = this.prepare(stats);
+    const batch = this.prepare(stats, reusePipeline);
     const { main: pipeline, indirectLight, resolveIrradiance, thinHorizontal, thinVertical, coverageRepair } = batch;
     const repair = coverageRepair ? this.repair : undefined;
     const adaptive = stats.raySampling === "adaptive";
@@ -1160,6 +1160,7 @@ export class VisibilityPass {
     )
       return "storage-limit";
     if (!this.prepareVisibility(this.hits, stats)) return "storage-limit";
+    let reusePipeline = !!pending;
     // A loader can add materials between compileAsync and the first draw.
     // Only defer when a subsequent frame can actually consume the result.
     if (background) {
@@ -1171,7 +1172,16 @@ export class VisibilityPass {
         stats.pendingPrograms = pending.slots.size;
       } else {
         const reason = this.pipelines.defer(variant.key, variant.code, this.draws.frame);
-        if (reason) return reason;
+        if (reason) {
+          // A pending surface may leave before the new switch is ready.
+          // Keep the current dispatch without reporting any skipped meshes.
+          if (
+            reason !== "pipeline-compiling" ||
+            this.current?.features !== variant.features ||
+            !this.hits.canReuseForSubset(this.current.dispatch)
+          ) return reason;
+          reusePipeline = true;
+        }
       }
     }
     stats.bounce = !!this.bounce;
@@ -1197,7 +1207,7 @@ export class VisibilityPass {
     stats.tlasRefit = this.rays.tlasRefit ?? false;
     stats.instanceUpdates = this.rays.changes;
     stats.tlasBuilt = builds >= 0 && this.rays.blasCount !== 0;
-    const draw = (color?: GPUTexture) => this.draw(scene, camera, stats, color);
+    const draw = (color?: GPUTexture) => this.draw(scene, camera, stats, reusePipeline, color);
     if (this.reconstruction) {
       this.reconstruction.render(
         camera,
@@ -1245,7 +1255,7 @@ export class VisibilityPass {
     }
   };
 
-  private draw(scene: THREE.Scene, camera: THREE.Camera, stats: HybridStats, color?: GPUTexture) {
+  private draw(scene: THREE.Scene, camera: THREE.Camera, stats: HybridStats, reusePipeline: boolean, color?: GPUTexture) {
     const { renderer } = this;
     const original = renderer.contextNode;
     const enabled = renderer.shadowMap.enabled;
@@ -1265,7 +1275,7 @@ export class VisibilityPass {
         });
       }
       this.prepass(scene, camera, stats);
-      this.trace(scene, camera, stats, color);
+      this.trace(scene, camera, stats, reusePipeline, color);
       renderer.contextNode = this.context(original, enabled);
       const before = this.warmup?.prepared ?? 0;
       const lit = this.warmup && !this.inspector?.visual ? this.warmup.wrap(scene, camera, this.drawLit, true) : this.drawLit;

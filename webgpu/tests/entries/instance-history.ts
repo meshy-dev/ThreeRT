@@ -26,7 +26,9 @@ floor.receiveShadow = true;
 const parent = new THREE.Group();
 const geometry = new THREE.BoxGeometry(0.64, 0.9, 0.64);
 const material = new THREE.MeshStandardMaterial({ color: 0xffdddd });
-const cubes = new Mesh(geometry, material, 4);
+// Cross the run threshold and shrink below it during the sequence.
+const copies = 36;
+const cubes = new Mesh(geometry, material, copies);
 const other = new Mesh(geometry, material.clone(), 1);
 cubes.castShadow = other.castShadow = true;
 cubes.frustumCulled = other.frustumCulled = false;
@@ -34,6 +36,12 @@ const pose = new THREE.Matrix4();
 for (let i = 0; i < 4; i++) {
   cubes.setMatrixAt(i, pose.makeTranslation(i - 1.5, 0.45, 0));
   cubes.setColorAt(i, new THREE.Color().setHSL(i / 4, 0.8, 0.5));
+}
+for (let i = 4; i < copies; i++) {
+  const x = ((i - 4) % 8 - 3.5) * 0.55;
+  const z = 1.25 + Math.floor((i - 4) / 8) * 0.5;
+  cubes.setMatrixAt(i, pose.makeScale(0.4, 0.4, 0.4).setPosition(x, 0.18, z));
+  cubes.setColorAt(i, new THREE.Color().setHSL(i / copies, 0.6, 0.5));
 }
 other.position.set(0, 0.45, -1.25);
 parent.add(cubes);
@@ -53,7 +61,7 @@ renderer.setAnimationLoop(() => {
     case 8: scene.remove(parent); scene.add(parent); break;
     case 9: cubes.count = 2; break;
     case 10: other.visible = false; break;
-    case 11: cubes.count = 4; break;
+    case 11: cubes.count = copies; break;
     case 12: other.visible = true; break;
     case 13: cubes.castShadow = false; break;
     case 14: cubes.setMatrixAt(1, pose.makeScale(0, 0, 0)); cubes.instanceMatrix.needsUpdate = true; break;

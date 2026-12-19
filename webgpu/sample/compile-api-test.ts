@@ -179,6 +179,28 @@ async function main(){
       check(live.stats.active && live.stats.pipelineSource==="cache" && live.stats.instances===(visible?4:3) &&
         !live.stats.pendingPrograms,"reuse subset of coverage cases");
     }
+    second.material.opacityNode=uv().x.mul(uv().y);
+    second.material.needsUpdate=true;
+    await next();
+    live.render(scene,camera);
+    check(live.stats.active && live.stats.pendingMeshes===1 && live.stats.pendingPrograms===1,
+      "changed mask did not wait for a new case");
+    // The resident switch still contains the new case when it leaves view.
+    // The active pipeline covers every visible surface again.
+    second.visible=false;
+    await next();
+    live.render(scene,camera);
+    check(live.stats.active && live.stats.pipelineSource==="cache" && live.stats.instances===3 &&
+      !live.stats.pendingMeshes && !live.stats.pendingPrograms,"hidden pending surface forced a raster frame");
+    second.visible=true;
+    await next();
+    live.render(scene,camera);
+    check(live.stats.active && live.stats.pipelineSource==="cache" && live.stats.instances===3 &&
+      live.stats.pendingMeshes===1 && live.stats.pendingPrograms===1,"returning surface bypassed the active switch");
+    await live.compileAsync(scene,camera);
+    await next();
+    live.render(scene,camera);
+    check(live.stats.active && live.stats.instances===4 && !live.stats.pendingPrograms,"activate changed mask");
     scene.remove(first,second);
     for(const o of [first,second]){o.material.dispose();o.geometry.dispose();}
   } finally {

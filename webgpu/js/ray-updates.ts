@@ -53,6 +53,21 @@ export class RayUpdates {
     this.visit(slot);
   }
 
+  // Runs are contiguous in the source mesh, not necessarily in the TLAS.
+  // Keep the same membership and duplicate checks as individual visits.
+  // The highest visited slot also bounds the unchanged surface rows.
+  retainRange(slots: Int32Array, start: number, end: number) {
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= end || end > slots.length)
+      throw new RangeError("Invalid ray instance range");
+    let highest = -1;
+    for (let i = start; i < end; i++) {
+      const slot = slots[i];
+      this.retain(slot);
+      highest = Math.max(highest, slot);
+    }
+    return highest;
+  }
+
   private reserve() {
     if (this.count === this.words.length) {
       const words = new Uint32Array(this.words.length * 2);

@@ -35,6 +35,38 @@ test("retained slots participate in removals, duplicate checks and failed transa
   assert.equal(u.changes, 1);
 });
 
+test("retained runs use actual slot ids and respect holes, duplicates and rollback", () => {
+  const u = new RayUpdates();
+  const add = (key: number) => u.add(key, 3, 3, 0, 0, 0, 0, 0, 1, matrix);
+  u.begin();
+  const slots = new Int32Array([add(1), add(2), add(3), add(4), add(5)]);
+  assert.throws(() => u.retainRange(slots, 0, 5), /Uncommitted/);
+  u.build(() => 1);
+  u.begin();
+  const shuffled = new Int32Array([0, 4, 1, 3, 2]);
+  assert.equal(u.retainRange(shuffled, 1, 4), 4);
+  assert.throws(() => u.retain(3), /Duplicate/);
+  u.retain(0);
+  assert.throws(() => u.retainRange(slots, 0, 1), /Duplicate/);
+  assert.throws(() => u.build(() => { throw Error("retry"); }), /retry/);
+  u.begin();
+  u.retainRange(slots, 0, 5);
+  assert.equal(u.build(() => assert.fail("unchanged retry")), -1);
+  u.begin();
+  u.retainRange(shuffled, 0, 4);
+  u.build(() => 1);
+  assert.equal(u.changes, 1);
+  u.begin();
+  assert.throws(() => u.retainRange(slots, 2, 3), /Uncommitted/);
+  assert.throws(() => u.retainRange(slots, 0, 6), RangeError);
+  assert.throws(() => u.retainRange(slots, -1, 1), RangeError);
+  assert.throws(() => u.retainRange(slots, 0, 0), RangeError);
+  assert.equal(add(6), 2);
+  u.retainRange(shuffled, 0, 4);
+  u.build(() => 0);
+  assert.equal(u.changes, 1);
+});
+
 test("one moved instance out of 100,000 sends just its slot despite reordering", () => {
   const u = new RayUpdates();
   const add = (i: number) => u.add(i, 6, 3, 1, 0, 0, 0, 0, 5, matrix);

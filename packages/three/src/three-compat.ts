@@ -58,6 +58,8 @@ export interface RayScene extends ReconstructionAPI {
   prepareShader?(descriptor: { code: string; label: string }): Promise<GPUShaderModule>;
   vertexInputLimit?(shader: string): number;
   retain?(slot: number): void;
+  /** Mark a run of unchanged copies and return the highest slot visited. */
+  retainRange?(slots: Int32Array, start: number, end: number): number;
   add(
     key: number,
     position: GPUBuffer,

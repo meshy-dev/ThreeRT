@@ -23,9 +23,14 @@ class Batch {
   private readonly local?: Uint32Array;
   private colors?: Uint32Array;
   private readonly world = new THREE.Matrix4();
-  private readonly bindings: unknown[] = [];
-  private cursor = 0;
-  private changed = false;
+  private bindings?: {
+    mask: number; geometry: THREE.BufferGeometry; sections?: Uint32Array;
+    positions: GPUBuffer; position: THREE.BufferAttribute; pv: number; vertices: number;
+    indices: GPUBuffer | null; index: THREE.BufferAttribute | null; iv?: number; elements?: number; width?: number;
+    material: THREE.Mesh["material"]; version?: number; history?: object;
+    matrix?: THREE.InstancedBufferAttribute; color?: THREE.InstancedBufferAttribute | null;
+  };
+  private groups?: { material: THREE.Material; version: number; track: object }[];
   private surface?: Float32Array;
   frame = -1;
 
@@ -48,15 +53,22 @@ class Batch {
     }
   }
 
-  // Compare the same sequence of dependencies without allocating a new
-  // array per mesh per frame. Live references also disambiguate replacement
-  // buffers whose versions and dimensions happen to be identical.
-  private check(value: unknown) {
-    const at = this.cursor++;
-    if (this.bindings[at] !== value) {
-      this.bindings[at] = value;
-      this.changed = true;
+  // Geometry groups share one slot, but each receiving material has its
+  // own motion identity. Detect in-place edits to a material array.
+  private sameGroups(groups?: ReadonlyMap<THREE.Material, object>) {
+    if (!groups?.size && !this.groups?.length) return true;
+    const records = this.groups ??= [];
+    let i = 0, same = records.length === (groups?.size ?? 0);
+    if (groups) for (const [material, track] of groups) {
+      const prev = records[i];
+      if (!prev || prev.material !== material || prev.version !== material.version || prev.track !== track) {
+        records[i] = { material, version: material.version, track };
+        same = false;
+      }
+      i++;
     }
+    records.length = i;
+    return same;
   }
 
   begin(mesh: THREE.Mesh, continuous: boolean, geometry: THREE.BufferGeometry, positions: GPUBuffer,
@@ -65,39 +77,22 @@ class Batch {
     const instances = mesh instanceof THREE.InstancedMesh ? mesh : undefined;
     const p = geometry.getAttribute("position") as THREE.BufferAttribute;
     const idx = geometry.index;
-    this.cursor = 0;
-    this.changed = !continuous;
-    this.check(mask);
-    this.check(geometry);
-    this.check(sections);
-    this.check(positions);
-    this.check(p);
-    this.check(p.version);
-    this.check(p.count);
-    this.check(indices);
-    this.check(idx);
-    this.check(idx?.version);
-    this.check(idx?.count);
-    this.check(idx?.array.BYTES_PER_ELEMENT);
-    this.check(mesh.material);
-    this.check(Array.isArray(mesh.material) ? undefined : mesh.material.version);
-    this.check(history);
-    if (instances) {
-      this.check(instances.instanceMatrix);
-      this.check(instances.instanceColor);
-    }
-    // Geometry groups share a slot. Each receiving material owns its
-    // motion sequence, even after in-place changes to a material array.
-    if (groups) for (const [m, track] of groups) {
-      this.check(m);
-      this.check(m.version);
-      this.check(track);
-    }
-    if (this.bindings.length !== this.cursor) {
-      this.bindings.length = this.cursor;
-      this.changed = true;
-    }
-    const reuse = !this.changed && this.world.equals(mesh.matrixWorld);
+    const material = mesh.material;
+    const version = Array.isArray(material) ? undefined : material.version;
+    const b = this.bindings;
+    // Do not rebuild a dependency list for a moving object. Attribute or
+    // buffer replacement must invalidate even at the same revision.
+    const bound = !!b && b.mask === mask && b.geometry === geometry && b.sections === sections &&
+      b.positions === positions && b.position === p && b.pv === p.version && b.vertices === p.count &&
+      b.indices === indices && b.index === idx && b.iv === idx?.version && b.elements === idx?.count &&
+      b.width === idx?.array.BYTES_PER_ELEMENT && b.material === material && b.version === version &&
+      b.history === history && b.matrix === instances?.instanceMatrix && b.color === instances?.instanceColor;
+    if (!bound) this.bindings = {
+      mask, geometry, sections, positions, position: p, pv: p.version, vertices: p.count,
+      indices, index: idx, iv: idx?.version, elements: idx?.count, width: idx?.array.BYTES_PER_ELEMENT,
+      material, version, history, matrix: instances?.instanceMatrix, color: instances?.instanceColor,
+    };
+    const reuse = this.sameGroups(groups) && continuous && bound && this.world.equals(mesh.matrixWorld);
     if (!reuse) this.world.copy(mesh.matrixWorld);
     if (!instances) {
       if (!reuse) this.slots[0] = CHANGED;

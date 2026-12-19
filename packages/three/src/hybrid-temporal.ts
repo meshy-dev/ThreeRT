@@ -17,7 +17,6 @@ type Previous = {
   id: number;
   tint?: THREE.Color;
   colorWeights?: Float32Array;
-  frame: number;
   geometry: THREE.BufferGeometry;
   material: THREE.Material;
   materialVersion: number;
@@ -29,6 +28,8 @@ type Previous = {
 
 type MotionBatch = {
   instances: Previous[];
+  frame: number;
+  frames?: Float64Array;
   copies: number;
   span: number;
   offset: number;
@@ -208,7 +209,7 @@ export class MotionTable {
     if (material && !groups) this.groups.set(mesh, groups = new WeakMap());
     let batch = material ? groups!.get(material) : this.objects.get(mesh);
     if (!batch) {
-      batch = { offset: 0, instances: [], copies: 1, span: 1, roughness: 0,
+      batch = { offset: 0, instances: [], frame: 0, copies: 1, span: 1, roughness: 0,
         skipReflection: false, color: 0, metalness: 0, rewrite: false };
       if (material) groups!.set(material, batch);
       else this.objects.set(mesh, batch);
@@ -256,13 +257,23 @@ export class MotionTable {
     this.records += Math.ceil(count / span);
     if (batch.copies !== copies) batch.instances.length = 0;
     batch.copies = copies;
-    batch.instances.length = count / copies;
+    const length = count / copies;
+    batch.instances.length = length;
+    // Keep timestamps contiguous for retained runs, without allocating a
+    // separate array for a single mesh. Negative stamps mark moving rows.
+    if (length > 1 && (!batch.frames || batch.frames.length < length)) {
+      const frames = new Float64Array(Math.max(length, (batch.frames?.length ?? 0) * 2));
+      if (batch.frames) frames.set(batch.frames);
+      else frames[0] = batch.frame;
+      batch.frames = frames;
+    }
     return batch;
   }
 
   retain(batch: MotionBatch, instance: number) {
     const old = batch.instances[instance];
-    old.frame = this.frame;
+    if (batch.frames) batch.frames[instance] = this.frame;
+    else batch.frame = this.frame;
     // A stopped instance must cease reprojecting to its last moving pose.
     if (batch.recolored) old.id = ++this.next;
     if (old.moved || batch.rewrite || batch.recolored) {
@@ -272,18 +283,34 @@ export class MotionTable {
     } else this.rows.retain(batch.offset + instance);
   }
 
+  // A retained run has one history entry per copy. A stopped copy still
+  // needs one identity transform, even when both neighbours are static.
+  retainRange(batch: MotionBatch, start: number, end: number) {
+    const frames = batch.frames;
+    if (!frames || batch.rewrite || batch.recolored) {
+      for (let i = start; i < end; i++) this.retain(batch, i);
+      return;
+    }
+    for (let i = start; i < end; i++) {
+      if (frames[i] < 0) this.retain(batch, i);
+      else frames[i] = this.frame;
+    }
+    this.rows.retain(batch.offset + end - 1);
+  }
+
   add(mesh: THREE.Mesh, batch: MotionBatch, instance: number, world: THREE.Matrix4, g = mesh.geometry, material?: THREE.Material, positionVersion?: number) {
     const m = (material ?? mesh.material) as THREE.MeshStandardMaterial;
     const p = g.getAttribute("position") as THREE.BufferAttribute;
     const idx = g.index?.version ?? 0;
     const revision = positionVersion ?? p.version;
     let old = batch.instances[instance];
-    let valid = old && !batch.recolored && old.frame === this.frame - 1 && old.geometry === g && old.material === m &&
+    const previous = old ? Math.abs(batch.frames ? batch.frames[instance] : batch.frame) : -1;
+    let valid = old && !batch.recolored && previous === this.frame - 1 && old.geometry === g && old.material === m &&
       old.materialVersion === m.version && old.positions === p && old.indices === g.index &&
       old.position === revision && old.index === idx && p.usage !== THREE.DynamicDrawUsage &&
       g.index?.usage !== THREE.DynamicDrawUsage;
     if (!old) {
-      old = batch.instances[instance] = { id: 0, matrix: new THREE.Matrix4(), frame: -1, moved: false,
+      old = batch.instances[instance] = { id: 0, matrix: new THREE.Matrix4(), moved: false,
         material: m, materialVersion: m.version, geometry: g, positions: p, indices: g.index,
         position: revision, index: idx };
     }
@@ -327,7 +354,7 @@ export class MotionTable {
     } else this.transform.identity();
     // Invalidate the identity across a missing frame or vertex edit. A
     // reused TLAS slot must never inherit another object's history.
-    if (!valid && old.frame !== this.frame) {
+    if (!valid && previous !== this.frame) {
       old.id = this.next + 1;
       this.next += batch.copies;
     }
@@ -337,7 +364,9 @@ export class MotionTable {
     } else {
       for (let i = 0; i < batch.copies; i += batch.span) this.write(batch, i / batch.span, old.id + i);
     }
-    old.frame = this.frame;
+    const stamp = old.moved ? -this.frame : this.frame;
+    if (batch.frames) batch.frames[instance] = stamp;
+    else batch.frame = stamp;
     old.material = m;
     old.materialVersion = m.version;
     old.geometry = g;

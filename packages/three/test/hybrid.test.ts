@@ -160,6 +160,52 @@ test("motion IDs reject replacement buffers, material edits, missing frames and 
   motion.dispose();
 });
 
+test("retained motion runs write the same rows as individual visits after stops, edits and resizing", () => {
+  const mesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(), new THREE.MeshStandardMaterial(), 96);
+  const other = new THREE.Mesh(new THREE.PlaneGeometry(), new THREE.MeshBasicMaterial());
+  const trial = (runs: boolean) => {
+    const motion = new MotionTable(true);
+    const gpu = new Float32Array(97 * 16);
+    motion.rows.buffer = {size:gpu.byteLength} as GPUBuffer;
+    const device = {queue:{writeBuffer(_b: GPUBuffer, offset: number, data: Float32Array, first: number, count: number) {
+      gpu.set(data.subarray(first,first+count),offset/4);
+    }}} as unknown as GPUDevice;
+    return (count: number, move: boolean, prefix: boolean) => {
+      motion.begin();
+      if (prefix) motion.add(other,motion.register(other,1),0,other.matrixWorld);
+      const batch = motion.register(mesh,count);
+      for (let i=0; i<count;) {
+        if (!batch.instances[i] || (move && i === 4)) {
+          motion.add(mesh,batch,i,new THREE.Matrix4().makeTranslation(i,move ? 2 : 0,0));
+          i++;
+        } else {
+          let end = i + 1;
+          while (end < count && batch.instances[end] && !(move && end === 4)) end++;
+          if (runs && end > i+1) motion.retainRange(batch,i,end);
+          else for (let j=i; j<end; j++) motion.retain(batch,j);
+          i = end;
+        }
+      }
+      motion.rows.upload(device);
+      return [motion.moving, gpu.slice(0,motion.rows.bytes/4)];
+    };
+  };
+  const scalar = trial(false), ranged = trial(true);
+  const step = (count: number, move = false, prefix = false) =>
+    assert.deepEqual(ranged(count,move,prefix), scalar(count,move,prefix));
+  step(1);
+  step(40);
+  step(40,true);
+  step(40);
+  step(40,false,true);
+  mesh.material.color.r = 0.5;
+  step(40,false,true);
+  step(1);
+  step(96);
+  step(96,true);
+  step(96);
+});
+
 test("color history follows individual tints, unversioned material edits and retained rows", () => {
   const motion = new MotionTable(true);
   const material = new THREE.MeshStandardMaterial({ map: new THREE.Texture() });
