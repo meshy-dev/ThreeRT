@@ -1,10 +1,11 @@
 // After npm run build:hybrid. The default measures JS through a GPU wait.
-// --window measures intervals between returns from present on a hidden
-// swapchain. It keeps the GPU pipelined and never measures display scan-out.
+// --window measures intervals between returns from present. The GPU stays
+// pipelined. Add --visible to show the window while timing.
 import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { frameBudget, pacing, windowOptions, windowSample, type WindowSample } from "./three/presentation.ts";
 
 const root = join(import.meta.dirname, "..");
 const vendor = process.argv.includes("--vendor");
@@ -15,7 +16,11 @@ if (!existsSync(bin)) throw new Error("Run npm run build:hybrid first");
 // --sustained covers a minute of simulated play for both live presets.
 const sustained = process.argv.includes("--sustained");
 const full = process.argv.includes("--full-rays");
-const windowed = process.argv.includes("--window");
+const options = windowOptions(process.argv);
+const { windowed, visible } = options;
+if (process.argv.includes("--frames-in-flight")) {
+  throw new Error("Use profile:hybrid -- --app <dir> --frames-in-flight N for offscreen queue timing");
+}
 const scaling = process.argv.includes("--scaling");
 if ([sustained, windowed, vendor, scaling].filter(Boolean).length > 1) {
   throw new Error("Run --window, --scaling, --sustained and --vendor separately");
@@ -64,7 +69,11 @@ function preset(mode: string) {
 }
 
 let adapter = "";
-const runs: { scene: string; mode: string; size: string; trial: number; us: number[]; first: number; stats: unknown; swapchain?: string; drainUs?: number; pipelines?: number; createUs?: number }[] = [];
+const runs: {
+  scene: string; mode: string; size: string; trial: number; us: number[]; first: number; stats: unknown;
+  partsUs?: number[][]; window?: WindowSample["window"]; swapchain?: string;
+  drainUs?: number; pipelines?: number; createUs?: number;
+}[] = [];
 for (let trial = 0; trial < trials; trial++) {
   for (const size of trial ? [...sizes].reverse() : sizes) {
     for (const scene of trial ? [...scenes].reverse() : scenes) {
@@ -73,6 +82,7 @@ for (let trial = 0; trial < trials; trial++) {
       for (const mode of trial ? list.reverse() : list) {
         const r = spawnSync(bin, [
           windowed ? "--window-bench" : "--bench",
+          ...options.flags,
           ...(scene === "entry" ? ["--script", entryPath] : ["--scene", scene]),
           "--mode", ["raster", "maps", "visibility"].includes(mode) ? mode : "hybrid",
           "--frames", String(frames), "--fps", "1000", "--timeout", String(timeout), "--size", size,
@@ -115,12 +125,13 @@ for (let trial = 0; trial < trials; trial++) {
         const swapchain = log.match(/\[swapchain\] (\d+x\d+) (\w+) drain_us=(\d+)/);
         if (windowed) assert.equal(swapchain?.[1], size, log);
         const creation = log.match(/\[first-pipelines\] count=(\d+) create_us=(\d+)/);
-        const pattern = windowed ? /\[present-us\] (\[[^\n]+\])/ : /\[frame-us\] (\[[^\n]+\])/;
-        const costs: number[] = JSON.parse(log.match(pattern)![1]);
-        assert.equal(costs.length, frames);
+        const timing = windowed ? windowSample(log, warmup, measured, options) : undefined;
+        const costs: number[] = timing ? [] : JSON.parse(log.match(/\[frame-us\] (\[[^\n]+\])/)![1]);
+        if (!timing) assert.equal(costs.length, frames);
         // Omit the exit/disposal frame as well as startup.
-        const us = costs.slice(warmup, -1);
-        runs.push({ trial, scene, mode, size, us, first: costs[0], stats,
+        const us = timing?.us ?? costs.slice(warmup, -1);
+        runs.push({ trial, scene, mode, size, us, first: timing?.first ?? costs[0], stats,
+          ...(timing && { window: timing.window, partsUs: timing.partsUs }),
           ...(creation && { pipelines: Number(creation[1]), createUs: Number(creation[2]) }),
           ...(swapchain && { swapchain: swapchain[2], drainUs: Number(swapchain[3]) }) });
         const ms = us.reduce((s,x) => s+x, 0)/us.length/1000;
@@ -134,13 +145,14 @@ for (let trial = 0; trial < trials; trial++) {
 const results = runs.filter(x => x.trial === 0).map(item => {
   const { scene, size, mode } = item;
   const set = runs.filter(r => r.scene === scene && r.mode === mode && r.size === size);
+  assert.equal(set.length, trials);
   const us = set.flatMap(r => r.us).sort((a,b) => a-b);
   const p = (q: number) => us[Math.ceil(q*us.length)-1]/1000;
   const mean = us.reduce((s,x) => s+x, 0)/us.length/1000;
-  return { scene, size, mode, frames: us.length, mean, p50:p(0.5), p95:p(0.95), p99:p(0.99),
-    over60:us.filter(t=>t>1e6/60).length, over30:us.filter(t=>t>1e6/30).length,
+  return { scene, size, mode, mean, p50:p(0.5), p95:p(0.95), p99:p(0.99),
+    ...(windowed ? pacing(set) : frameBudget(us)),
     first:set.map(r=>r.first/1000), stats:item.stats,
     ...(windowed && {swapchain:item.swapchain, drainMs:set.map(r=>r.drainUs!/1000)}) };
 });
-writeFileSync(join(out, stem + ".json"), JSON.stringify({ adapter, warmup, measured, trials, results }, null, 2));
+writeFileSync(join(out, stem + ".json"), JSON.stringify({ adapter, warmup, measured, trials, visible, results }, null, 2));
 console.log("[bench] " + adapter + "  " + join(out, stem + ".json"));

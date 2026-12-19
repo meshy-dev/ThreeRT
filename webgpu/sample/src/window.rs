@@ -16,6 +16,7 @@ use winit::window::{Window, WindowId};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod hud;
 mod pointer_lock;
+mod presentation;
 
 const SCENES: [&str; 5] = ["circuit", "gallery", "kaleido", "studio", "orrery"];
 
@@ -51,6 +52,7 @@ pub fn install_assets(c: Ctx, sys: Value, script: &str) {
 pub struct Demo {
     pub window: bool,
     pub bench: bool,
+    pub frames_in_flight: Option<u8>,
     pub profile: bool,
     pub cpu_profile: bool,
     scene: usize,
@@ -76,6 +78,7 @@ pub struct Demo {
     live: bool,
     smoke: bool,
     window_bench: bool,
+    visible: bool,
     present_mode: Option<wgpu::PresentMode>,
     polished: bool,
     mode: String,
@@ -88,6 +91,11 @@ impl Demo {
     pub fn parse(args: &[String], get: impl Fn(&str) -> Option<String>) -> Self {
         let smoke = args.iter().any(|s| s == "--window-test");
         let window_bench = args.iter().any(|s| s == "--window-bench");
+        let visible = args.iter().any(|s| s == "--visible");
+        if visible && !window_bench {
+            eprintln!("--visible requires --window-bench");
+            std::process::exit(1);
+        }
         if smoke && window_bench {
             eprintln!("Choose either --window-test or --window-bench");
             std::process::exit(1);
@@ -174,6 +182,11 @@ impl Demo {
             std::process::exit(1);
         }
         let bench = args.iter().any(|s| s == "--bench") || profile || cpu_profile;
+        let frames_in_flight = budget("--frames-in-flight", 1, u8::MAX);
+        if frames_in_flight.is_some() && (!bench || profile || cpu_profile) {
+            eprintln!("--frames-in-flight requires --bench without CPU or GPU profiling");
+            std::process::exit(1);
+        }
         let bounces = budget("--bounces", 1, 4);
         if bench && (window || get("--sequence").is_some() || get("--shot").is_some()) {
             eprintln!("--bench requires headless playback without PNG readback");
@@ -208,6 +221,7 @@ impl Demo {
         Self {
             window,
             bench,
+            frames_in_flight,
             profile,
             cpu_profile,
             bounces,
@@ -233,6 +247,7 @@ impl Demo {
             duration: get("--duration").and_then(|s| s.parse().ok()),
             smoke,
             window_bench,
+            visible: !smoke && (!window_bench || visible),
             present_mode,
             polished: args.iter().any(|s| s == "--polished"),
             mode,
@@ -341,9 +356,7 @@ struct Preview<'a> {
     last: Option<(bool, bool, bool, usize, bool, bool)>,
     frames: u32,
     start: Instant,
-    previous_present_us: u64,
-    present_times: Vec<u64>,
-    present_parts: Vec<[u64; 6]>,
+    timing: presentation::PresentTiming,
 }
 
 impl Preview<'_> {
@@ -392,7 +405,7 @@ impl Preview<'_> {
                 (self.opts.height as f64 * dpr) as u32,
             ))
             .with_resizable(true)
-            .with_visible(!self.opts.demo.smoke && !self.opts.demo.window_bench)
+            .with_visible(self.opts.demo.visible)
             .with_title("ThreeRT | WebGPU + hardware ray queries");
         // WS_CLIPCHILDREN excludes the entire WebView2 rectangle from
         // presentation, including its transparent pixels. The swapchain
@@ -446,7 +459,7 @@ impl Preview<'_> {
             el.set_control_flow(ControlFlow::Wait);
             return Ok(());
         }
-        // Timestamp a hidden benchmark only. Separate time spent waiting
+        // Timestamp benchmarks only. Separate time spent waiting
         // for the next surface image from the event loop and the JS turn.
         let benchmark = self.opts.demo.window_bench;
         let start = self.start;
@@ -530,6 +543,7 @@ impl Preview<'_> {
         }
         win.pre_present_notify();
         webgpu::queue().present(frame);
+        let presented = tick();
         if suboptimal {
             surface.configure(webgpu::device(), config);
         }
@@ -537,30 +551,14 @@ impl Preview<'_> {
             el.set_control_flow(ControlFlow::Wait);
         }
         self.frames += 1;
-        if self.opts.demo.window_bench {
-            // Time successive returns from present, including event handling
-            // and swapchain back-pressure. Leave the GPU pipelined as in play.
-            // The window is hidden, so these are not scan-out timestamps.
-            let now = self.start.elapsed().as_micros() as u64;
-            self.present_times.push(now - self.previous_present_us);
-            self.present_parts.push([
-                enter - self.previous_present_us,
-                acquire_us,
-                callback - enter,
-                returned - callback - acquire_us,
-                encoded - returned,
-                now - encoded,
-            ]);
-            self.previous_present_us = now;
+        if benchmark {
+            self.timing
+                .record(win, [enter, callback, returned, encoded, presented], acquire_us);
             if self.frames == self.opts.demo.frames {
+                let before = tick();
                 webgpu::wait_idle();
-                let drain = self.start.elapsed().as_micros() as u64 - now;
-                eprintln!(
-                    "[swapchain] {}x{} {:?} drain_us={drain}",
-                    config.width, config.height, config.present_mode
-                );
-                eprintln!("[present-us] {:?}", self.present_times);
-                eprintln!("[present-parts-us] {:?}", self.present_parts);
+                let drain = tick() - before;
+                self.timing.report(win, self.opts.demo.visible, config, drain);
                 el.exit();
             }
         }
@@ -999,9 +997,7 @@ pub fn run(opts: &Opts, ctx: Ctx, sys: Value) -> i32 {
         last: None,
         frames: 0,
         start: Instant::now(),
-        previous_present_us: 0,
-        present_times: Vec::new(),
-        present_parts: Vec::new(),
+        timing: presentation::PresentTiming::default(),
     };
     if let Err(e) = EventLoop::new().and_then(|el| el.run_app(&mut preview)) {
         eprintln!("[hybrid] window: {e}");

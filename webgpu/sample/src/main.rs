@@ -12,7 +12,7 @@
 //!                  [--ray-sampling fixed|sobol|adaptive] [--radiance-cache] [--reflection-samples 0..64] [--sampling-counters]
 //!                  [--reflection-mode hardware|screen-first|hit-reuse] [--reflection-counters]
 //!                  [--upscaler auto|off|fsr|dlss|metalfx] [--denoiser off|spatial|temporal|dlss-rr|metalfx-denoised|oidn]
-//!                  [--live | --balanced] [--diffuse-bounces 1..4] [--shadow-lights 1..11] [--bounces 1..4] [--transparent-layers 1..16] [--transmission-crossings 1..16] [--polished] [--bench | --window-bench] [--frames 180] [--gpu-profile | --cpu-profile]
+//!                  [--live | --balanced] [--diffuse-bounces 1..4] [--shadow-lights 1..11] [--bounces 1..4] [--transparent-layers 1..16] [--transmission-crossings 1..16] [--polished] [--bench [--frames-in-flight N] | --window-bench [--visible]] [--frames 180] [--gpu-profile | --cpu-profile]
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,8 @@ use threert_webgpu as webgpu;
 mod window;
 #[cfg(feature = "hybrid")]
 mod cpu;
+#[cfg(feature = "hybrid")]
+mod frame_queue;
 
 thread_local! {
     static WAKE_AT: Cell<f64> = const { Cell::new(f64::INFINITY) };
@@ -253,6 +255,14 @@ fn main() {
     // to a particular three.js method.
     let drawn = Cell::new(0u32);
     let mut shot_written = false;
+    #[cfg(feature = "hybrid")]
+    let mut queue = o.demo.frames_in_flight.map(|depth| {
+        let Ok(timeout) = Duration::try_from_secs_f64(o.timeout) else {
+            eprintln!("invalid --timeout");
+            std::process::exit(1);
+        };
+        frame_queue::FrameQueue::new(depth, timeout)
+    });
 
     let mut turn = |f: &mut dyn FnMut()| -> webgpu::WindowFrame {
         webgpu::set_window_target(off.texture(), lw, lh);
@@ -270,6 +280,13 @@ fn main() {
                 }
             }
             drawn.set(drawn.get() + 1);
+            #[cfg(feature = "hybrid")]
+            if let Some(queue) = &mut queue
+                && let Err(e) = queue.record()
+            {
+                eprintln!("[hybrid] {e}");
+                EXIT.with(|exit| exit.set(Some(1)));
+            }
         }
         if let Some(path) = SHOT.with(|s| s.borrow_mut().take()) {
             shot_written = write_shot(&off, &path, last_opaque, pw, ph);
@@ -312,7 +329,8 @@ fn main() {
     }
 
     #[cfg(feature = "hybrid")]
-    let frame_limit = (sys.get(c, "userEntry").to_i32(c) == 1).then_some(o.demo.entry_frames);
+    let frame_limit = (o.demo.frames_in_flight.is_some() || sys.get(c, "userEntry").to_i32(c) == 1)
+        .then_some(o.demo.entry_frames);
     #[cfg(not(feature = "hybrid"))]
     let frame_limit: Option<u32> = None;
     let start = Instant::now();
@@ -370,7 +388,8 @@ fn main() {
                 cpu::begin(c, sys);
             }
             #[cfg(feature = "hybrid")]
-            let first_pipelines = (o.demo.bench && frames == 0).then(webgpu::stats);
+            let first_pipelines = (o.demo.bench && o.demo.frames_in_flight.is_none() && frames == 0)
+                .then(webgpu::stats);
             #[cfg(feature = "hybrid")]
             let frame_start = Instant::now();
             #[cfg(feature = "hybrid")]
@@ -386,6 +405,11 @@ fn main() {
             let cpu_end = o.demo.cpu_profile.then(|| frame_start.elapsed());
             if frame_limit.is_some() && !frame.drew { webgpu::poll(); continue; }
             frames += 1;
+            #[cfg(feature = "hybrid")]
+            if o.demo.frames_in_flight.is_some() {
+                webgpu::poll();
+                continue;
+            }
             webgpu::wait_idle();
             #[cfg(feature = "hybrid")]
             if o.demo.bench {
@@ -425,9 +449,20 @@ fn main() {
     };
 
     #[cfg(feature = "hybrid")]
-    if o.demo.bench {
-        eprintln!("[frame-us] {costs:?}");
-    }
+    let code = if let Some(queue) = queue {
+        match queue.finish() {
+            Ok(()) => code,
+            Err(e) => {
+                eprintln!("[hybrid] {e}");
+                1
+            }
+        }
+    } else {
+        if o.demo.bench {
+            eprintln!("[frame-us] {costs:?}");
+        }
+        code
+    };
     if let Some(out) = &o.shot {
         if !shot_written {
             if !write_shot(&off, out, last_opaque, pw, ph) {

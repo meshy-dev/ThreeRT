@@ -336,7 +336,21 @@ ThreeRT 默认从光栅表面发射硬件射线，三维加速结构中保留画
 
 “普通入口”由 `circuit-app.ts` 重新打包，保留原来的 `setAnimationLoop`、输入和主视图。赛道展示程序在主视图之后还会处理辉光，二者的工作量有区别。窗口循环不逐帧等待 GPU，因此 CPU 和 GPU 的工作可以重叠。主机将呈现模式报告为 `Fifo`。桌面合成器可能跳过隐藏窗口，无法从这里推断屏幕实际刷新率、丢帧数或输入到显示的延迟。首个间隔包含建窗，结束时单独等 GPU，两者均不纳入分位数。
 
-**窗口流畅性仍需验证。** 本机默认 Vulkan 交换链有 73 个提交间隔超过 100 ms，最长 500.17 ms。单独定位时，停顿发生在取下一张交换链图像的步骤。只有隐藏窗口数据，无法断言可见窗口也会出现同样的停顿。Windows 驱动支持时可以通过 `WGPU_VULKAN_SWAPCHAIN_KIND=dxgi-visual` 对照另一种呈现方式，仍由 Vulkan 负责渲染。默认值保持 wgpu 的选择，没有按场景或 GPU 名称改策略。
+**窗口流畅性仍需验证。** 本机默认 Vulkan 交换链有 73 个提交间隔超过 100 ms，最长 500.17 ms。单独定位时，停顿发生在取下一张交换链图像的步骤。这组结果来自隐藏窗口，前台表现仍需单独测量。
+
+### 分开测量离屏吞吐和窗口等待
+
+对同一个持续绘制的应用固定画质、分辨率和运动轨迹，先比较离屏队列深度 1 和 2，再单独测窗口。每次运行都会覆盖应用目录下的 `app-timings.json`，比较前请保存上一轮报告。
+
+```sh
+npm run profile:hybrid -- --app out/hybrid-app --frames-in-flight 1 --require-rt
+npm run profile:hybrid -- --app out/hybrid-app --frames-in-flight 2 --require-rt
+npm run profile:hybrid -- --app out/hybrid-app --window --visible --require-rt
+```
+
+- `results[].queue` 记录离屏帧间隔、等待最早提交完成的时间和末尾排空耗时。两种深度都包含帧标记开销。深度 2 允许 CPU 与 GPU 重叠执行。游戏窗口原本就允许重叠，离屏差异不能当作游戏提速。
+- `results[].pacing` 记录窗口统计，`queue.pacing` 记录离屏统计。`over60` 和 `over30` 分别统计超过 60 和 30 FPS 帧预算的次数。`framesAtLeast100ms` 统计至少 100 ms 的整帧间隔。窗口另列耗时至少 100 ms 的取图次数和累计时间，两者和整帧耗时有重叠。
+- 窗口测试默认隐藏。`--visible` 请求显示窗口。检查 `focusedFrames`，锁屏或切到其他应用时，窗口可能一直没有焦点。相邻两次 `present` 返回的间隔只反映宿主提交节奏。
 
 ### 应用管线缓存的收益
 

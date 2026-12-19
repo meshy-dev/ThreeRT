@@ -7,6 +7,7 @@ import { join, resolve } from "node:path";
 import { build } from "esbuild";
 import { PNG } from "pngjs";
 import { bundleHybridEntry } from "./hybrid-entry.ts";
+import { readPresentation, readQueue } from "./three/presentation.ts";
 import { verifyRefit, type Frame as RefitFrame } from "./refit-checks.ts";
 
 const root = join(import.meta.dirname, "..");
@@ -49,7 +50,7 @@ if (application) {
   const window = process.argv.includes("--window");
   if (window) {
     const log = run(["--window-bench", "--frames", String(frames)], true);
-    assert.equal(JSON.parse(log.match(/\[present-us\] (\[[^\n]+\])/)![1]).length, frames);
+    readPresentation(log, frames, false);
   }
   const report = join(dest, "report.json");
   writeFileSync(report, JSON.stringify({ size, frames, window, automatic, raster, fallback }, null, 2));
@@ -60,12 +61,18 @@ if (application) {
   if (requireOIDN) assert.ok(automatic.calls.some(s => s.denoiser === "oidn"));
   process.exit(0);
 }
-for (const [flag, ...value] of [["--ray-sampling"],["--ray-sampling","random"],["--reflection-samples"],
+for (const [flag, ...value] of [["--frames-in-flight","0"],["--frames-in-flight","256"],["--ray-sampling"],["--ray-sampling","random"],["--reflection-samples"],
                                     ["--transparent-layers","0"],["--transparent-layers","17"],["--transmission-crossings","2.5"],["--bounces","5"],
                                     ["--reflection-samples","-1"],["--reflection-samples","1.5"],["--reflection-samples","65"]]) {
   const invalid = spawnSync(bin,["--frames","1",flag,...value],{cwd:root,encoding:"utf8",timeout:10_000,windowsHide:true});
   assert.equal(invalid.status,1);
   assert.ok(invalid.stderr.includes("expected " + flag), invalid.stderr);
+}
+for (const args of [["--frames-in-flight", "2"], ["--gpu-profile", "--frames-in-flight", "2"],
+                    ["--cpu-profile", "--frames-in-flight", "2"], ["--visible"]]) {
+  const invalid = spawnSync(bin, args, { cwd: root, encoding: "utf8", timeout: 10_000, windowsHide: true });
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /--(frames-in-flight|visible) requires/);
 }
 const script = join(out, "test.js");
 const file = (name: string) => join(out, "test", name + ".png");
@@ -144,6 +151,15 @@ const image = PNG.sync.read(readFileSync(file("still")));
 assert.equal(image.width, 641);
 assert.equal(image.height, 401);
 assert.ok(image.data[4 * (200 * image.width + 320)] > image.data[0] + 40, "blank on-demand image");
+// A synchronous draw may exit before the queue fills. The final drain
+// must still complete it, with no extra frames counted for idle callbacks.
+for (const [script, frames, depth] of [[still, 1, 2], [canvas, 5, 2], [canvas, 4, 1]] as const) {
+  const queued = run(["--script", script, "--bench", "--frames", String(frames), "--frames-in-flight", String(depth)], true);
+  const { drainUs, waitUs } = readQueue(queued, frames, depth);
+  if (depth === 1) assert.equal(drainUs, 0, "a serial queue has no pending frames");
+  assert.ok(waitUs.slice(0, depth - 1).every(t => t === 0), "waited before reaching the queue depth");
+  assert.doesNotMatch(queued, /\[frame-us\]|\[present-us\]/);
+}
 const multi = ["--script", canvas, "--frames", "4"];
 const sequence = join(out, "test", "sequence");
 mkdirSync(sequence, { recursive: true });
@@ -1472,11 +1488,11 @@ if (process.argv.includes("--window") || checkDx12) {
   const once = run(["--window-bench", "--frames", "1", "--script", still], true);
   assert.match(once, /\[present-us\] \[\d+\]/);
   const clear = run(["--window-bench", "--frames", "4", "--script", join(root, "webgpu/tests/present-clear.js")], true);
-  const intervalsUs: number[] = JSON.parse(clear.match(/\[present-us\] (\[[^\n]+\])/)![1]);
-  const stagesUs: number[][] = JSON.parse(clear.match(/\[present-parts-us\] (\[[^\n]+\])/)![1]);
-  assert.equal(intervalsUs.length, 4);
-  assert.ok(stagesUs.every(row => row.length === 6));
-  assert.deepEqual(stagesUs.map(row => row.reduce((a, b) => a + b, 0)), intervalsUs);
+  const { info, partsUs } = readPresentation(clear, 4, false);
+  assert.equal(partsUs.length, 4);
+  assert.ok(info && !info.requestedVisible);
+  assert.ok(info.visibleAtEnd !== true);
+  assert.deepEqual(info.focused, [false, false, false, false]);
   const events = run(["--window-test", "--script", canvas], true);
   assert.match(events, /canvas pointer true/);
   assert.match(events, /presented 18 application frames/);

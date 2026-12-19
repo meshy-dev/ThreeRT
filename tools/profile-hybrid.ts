@@ -12,6 +12,11 @@ if (process.argv.includes("--app")) {
   process.exit(0);
 }
 
+if (process.argv.includes("--frames-in-flight")) throw new Error("--frames-in-flight needs --app <dir>");
+if (["--window", "--visible", "--present-mode"].some(k => process.argv.includes(k))) {
+  throw new Error("Window timing options need --app <dir> --window");
+}
+
 interface Sample {
   frame: number;
   ns: number | null;
