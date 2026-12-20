@@ -460,8 +460,16 @@ export class HitTextures {
         const sampler = this.filter(Number(mag) + 2*Number(min) + 4*Number(mip));
         if (this.boundFilters[i] !== sampler) { this.boundFilters[i] = sampler; this.version++; }
       } else layer = this.bank.add(gpu,t,this.filter(mag ? 3 : 4));
-      this.values.set([m[0], m[3], m[6], flags, m[1], m[4], m[7], layer]);
-      this.transforms.set(i, this.values);
+      const v = this.values;
+      v[0] = m[0];
+      v[1] = m[3];
+      v[2] = m[6];
+      v[3] = flags;
+      v[4] = m[1];
+      v[5] = m[4];
+      v[6] = m[7];
+      v[7] = layer;
+      this.transforms.set(i, v);
     }
     this.bank.submit();
     const bytes = this.transforms.upload(this.device);

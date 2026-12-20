@@ -59,6 +59,7 @@ type MaterialInfo = {
   lights?: ReturnType<MaterialLights["add"]>;
 };
 const instanceFloats = 24;
+const layerBase: Record<Exclude<BlendLayer, "custom">, number> = { normal: 2, additive: 5, node: 8, multiply: 11, subtract: 14 };
 const surfaceMaps = [
   "map", "alphaMap", "normalMap", "emissiveMap", "metalnessMap", "roughnessMap",
   "clearcoatMap", "clearcoatRoughnessMap", ...physicalMaps,
@@ -145,6 +146,9 @@ export class BounceMaterials {
   private readonly tinted = new Float32Array(instanceFloats);
   private readonly properties = new Float32Array(propertyFloats);
   private readonly overflow = new Float32Array(propertyFloats);
+  private lightProps?: Float32Array;
+  private readonly valuePool: Float32Array[] = [];
+  private nextValue = 0;
   private readonly storage: THREE.BufferAttribute[] = [];
   private readonly bindings: GPUBuffer[] = [];
   private nextProperty = 0;
@@ -153,6 +157,7 @@ export class BounceMaterials {
   private readonly rotation = new THREE.Matrix4();
   version = 0;
   code = "";
+  shaderKey = "";
   private program = "";
   dispatch?: SurfaceDispatch;
   uploadBytes = 0;
@@ -174,6 +179,7 @@ export class BounceMaterials {
       this.dispatch = previous.dispatch;
       this.coverage = previous.coverage;
       this.code = previous.code;
+      this.shaderKey = previous.shaderKey;
     }
     this.renderer = renderer;
     this.functions = new SurfacePrograms(previous?.functions);
@@ -199,6 +205,7 @@ export class BounceMaterials {
     params[99] = 0;
     this.materials.begin();
     this.nextProperty = 0;
+    this.nextValue = 0;
     this.storage.length = 0;
     this.physicalFlags = this.mapFlags = 0;
     this.normals.begin();
@@ -320,7 +327,8 @@ export class BounceMaterials {
       return { missing: failureMessage("light bindings", error) };
     }
     const rows = bindings.map(({program,direct,maps,values})=>{
-      const props = new Float32Array(propertyFloats);
+      const props = this.lightProps ??= new Float32Array(propertyFloats);
+      props.fill(0);
       this.parameters(props,values);
       props.set(maps,32);
       const properties = this.nextProperty++;
@@ -371,9 +379,8 @@ export class BounceMaterials {
     }
     const base = m.colorNode || m.fragmentNode ? null : m.map;
     const opacity = m.opacityNode || m.fragmentNode ? null : m.alphaMap;
-    for (const map of [base,opacity]) {
-      if (map && inputShape(geometry,count,map.channel ? "uv"+map.channel : "uv") !== 2) return "alpha-uv";
-    }
+    if (base && inputShape(geometry,count,base.channel ? "uv"+base.channel : "uv") !== 2) return "alpha-uv";
+    if (opacity && inputShape(geometry,count,opacity.channel ? "uv"+opacity.channel : "uv") !== 2) return "alpha-uv";
     if (base && ((base as THREE.CubeTexture).isCubeTexture || !this.textures.add(base))) return "alpha-map";
     if (opacity && ((opacity as THREE.CubeTexture).isCubeTexture || !this.textures.add(opacity))) return "alpha-alphaMap";
   }
@@ -450,6 +457,16 @@ export class BounceMaterials {
     this.materials.set(this.nextProperty++,extra);
   }
 
+  private allocRow() {
+    let row = this.valuePool[this.nextValue];
+    if (!row) {
+      row = new Float32Array(instanceFloats);
+      this.valuePool[this.nextValue] = row;
+    } else row.fill(0);
+    this.nextValue++;
+    return row;
+  }
+
   private material(mat: Surface, geometry: THREE.BufferGeometry, object: THREE.Mesh, particles?: ParticleBatch,
       program?: Program): MaterialInfo {
     const result = particles?.plan.program;
@@ -494,7 +511,7 @@ export class BounceMaterials {
     const alpha = (cutout || mat.transparent || customBlend !== undefined || mat instanceof THREE.PointsMaterial) && !replacesAlpha ? this.textures.add(mat.alphaMap) : 0;
     storeVec4(props, 48, replacesAlpha ? 1 : mat.opacity ?? 1, mat.alphaTest ?? 0, alpha, 0);
     if (this.visibilityOnly && !coverage && !mat.maskShadowNode && !mat.castShadowNode) {
-      const row = new Float32Array(instanceFloats);
+      const row = this.allocRow();
       if (mat.color) mat.color.toArray(row);
       row[18] = customBlend ?? 0;
       row[12] = (cutout || mat.transparent || customBlend !== undefined) ? this.textures.add(mat.map) : 0;
@@ -547,7 +564,7 @@ export class BounceMaterials {
     // implicit material.vertexColors multiplication. >0.5 still means unlit.
     const explicit = fn?.vertexColors && !mat.vertexColors;
     const mode = unlit ? (explicit ? 2 : 1) : (explicit ? -1 : 0);
-    const row = new Float32Array(instanceFloats);
+    const row = this.allocRow();
     storeVec4(row, 0, mat.color?.r ?? 1, mat.color?.g ?? 1, mat.color?.b ?? 1, unlit ? 1 : mat.metalness ?? 0);
     storeVec4(row, 4,
       emissionNode ? 1 : (e?.r ?? 0) * power,
@@ -768,7 +785,7 @@ export class BounceMaterials {
       row[19] = decal.minNormalDot + 2 * side;
     }
     if (layer === "custom") row[18] += side;
-    else if (layer) row[18] = ({normal:2,additive:5,node:8,multiply:11,subtract:14}[layer]) + side;
+    else if (layer) row[18] = layerBase[layer] + side;
     if (attr) {
       // The signs tag all three layouts without losing the zero offset.
       const offset = attr.offset + (firstTriangle+copyOffset) * attr.stride;
@@ -838,7 +855,7 @@ export class BounceMaterials {
       if (this.bindings[k]!==gpu) { this.version++; this.bindings[k]=gpu; }
     }
     if (this.visibilityOnly && !this.candidates) {
-      this.program = this.coverage = this.code = "";
+      this.program = this.coverage = this.code = this.shaderKey = "";
       this.materialBinning = false;
       this.dispatch = undefined;
       return 0;
@@ -889,7 +906,7 @@ export class BounceMaterials {
       chooseBinning?: (recommended: boolean) => boolean) {
     this.materialBinning = false;
     if (this.visibilityOnly && !this.candidates) {
-      this.program = this.coverage = this.code = "";
+      this.program = this.coverage = this.code = this.shaderKey = "";
       this.dispatch = undefined;
       return;
     }
@@ -905,16 +922,32 @@ export class BounceMaterials {
     const programs = this.functions.finish();
     if (chooseBinning && !this.visibilityOnly)
       this.materialBinning = chooseBinning(this.separateCoverage && this.functions.textureHeavy);
-    const layout = [this.materialBinning, diffuseBounces, reflected, listed, textures.bindings, !!textures.packed, textures.cubes, textures.volumes, !!corners.bytes, groups,
-      this.candidates, this.decals, this.layers, this.tintedShadows, this.physicalFlags, this.mapFlags, !!attributes.bytes, this.channels,
-      this.particles, this.soft, this.soft && this.solidCandidates, this.media.fog, mediumLayout, "vol", ...this.volumeSlots,
-      "mask", this.customBlending, this.spatialCoverage, this.solidCoverage, !!this.coverageSlots.size, this.coverageSlots.has(0),
-      "light", ...Array.from(this.lightSlots).sort((a,b)=>a-b), "storage", this.storage.length].join(",");
+    let layout = `${this.materialBinning},${diffuseBounces},${reflected},${listed},${textures.bindings},${!!textures.packed},${textures.cubes},${textures.volumes},${!!corners.bytes},${groups},${this.candidates},${this.decals},${this.layers},${this.tintedShadows},${this.physicalFlags},${this.mapFlags},${!!attributes.bytes},${this.channels},${this.particles},${this.soft},${this.soft && this.solidCandidates},${this.media.fog},${mediumLayout},vol`;
+    if (this.volumeSlots.size === 1) {
+      for (const s of this.volumeSlots) layout += "," + s;
+    } else if (this.volumeSlots.size > 1) {
+      const sorted = Array.from(this.volumeSlots).sort((a,b)=>a-b);
+      for (let i = 0; i < sorted.length; i++) layout += "," + sorted[i];
+    }
+    layout += `,mask,${this.customBlending},${this.spatialCoverage},${this.solidCoverage},${!!this.coverageSlots.size},${this.coverageSlots.has(0)},light`;
+    if (this.lightSlots.size === 1) {
+      for (const s of this.lightSlots) layout += "," + s;
+    } else if (this.lightSlots.size > 1) {
+      const sorted = Array.from(this.lightSlots).sort((a,b)=>a-b);
+      for (let i = 0; i < sorted.length; i++) layout += "," + sorted[i];
+    }
+    layout += `,storage,${this.storage.length}`;
     const variant = layout + "," + programs;
     // A masked mesh leaving the view does not require a new switch. Check
     // coverage for every still active case, including a change to opaque.
     if (this.program === variant && this.dispatch && !this.dispatch.missing(this.functions, this.coverageSlots)) return;
     this.program = variant;
+    const coverageKey = this.coverageSlots.size
+      ? (this.coverageSlots.size === 1
+        ? String(this.coverageSlots.values().next().value)
+        : Array.from(this.coverageSlots).sort((a,b)=>a-b).join(","))
+      : "";
+    this.shaderKey = Number(this.visibilityOnly) + "|" + variant + "|" + coverageKey;
     this.dispatch = new SurfaceDispatch(layout, this.functions, this.coverageSlots);
     const tables = tablesWGSL(textures.bindings, !!textures.packed, textures.cubes, textures.volumes, !!corners.bytes, groups, !!attributes.bytes, this.channels);
     const { functions } = this;
@@ -987,6 +1020,8 @@ export class BounceMaterials {
     this.corners.dispose();
     this.attributes.dispose();
     this.seen.clear();
+    this.valuePool.length = 0;
+    this.lightProps = undefined;
     this.frame.camera = this.frame.scene = this.frame.material = this.frame.object = null;
   }
 }

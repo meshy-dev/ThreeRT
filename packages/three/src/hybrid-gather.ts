@@ -93,6 +93,28 @@ export class SceneDraws {
   private readonly input: Readonly<SceneInput>;
   private readonly matrix = new THREE.Matrix4();
   private readonly local = new THREE.Matrix4();
+  private readonly size = new THREE.Vector2();
+  private readonly sectionState = {
+    view: null as unknown as View,
+    o: null as unknown as THREE.Mesh,
+    effect: undefined as EffectObject | undefined,
+    batch: undefined as ParticleBatch | undefined,
+    shadowOnly: false,
+    copies: 0,
+    issue: undefined as ReturnType<typeof geometryIssue>,
+    instanceMorph: false,
+    pose: false,
+    animated: false,
+    colorMorph: false,
+    parts: [] as Part[],
+    glass: false,
+    layers: false,
+    tinted: false,
+    opaque: false,
+    masked: false,
+    decals: false,
+    triangles: 0,
+  };
   private readonly receivers = new Map<THREE.Object3D, THREE.Material | Set<THREE.Material>>();
   readonly reflectionSurfaces = new Set<THREE.Material>();
   private readonly panes = new Map<THREE.Object3D, Set<THREE.Material>>();
@@ -149,7 +171,7 @@ export class SceneDraws {
     }
     const clock = rendererTime(renderer);
     const target = renderer.getRenderTarget();
-    const size = target ?? renderer.getDrawingBufferSize(new THREE.Vector2());
+    const size = target ?? renderer.getDrawingBufferSize(this.size);
     effects.begin(camera, size.height);
     particles.begin(scene, camera, clock, size.width, size.height);
     if (!preview) this.input.deformations.begin(scene, camera, clock);
@@ -302,9 +324,149 @@ export class SceneDraws {
       }
     }
     stats.lights = this.input.shadows ? lights.length : 0;
+    const s = this.sectionState;
+    s.view = null as unknown as View;
+    s.o = null as unknown as THREE.Mesh;
+    s.effect = undefined;
+    s.batch = undefined;
+    s.parts = [];
 
     return view;
   }
+
+  private readonly visitSection: Parameters<typeof drawSections>[1] = (material, group, start, count) => {
+    const s = this.sectionState;
+    const { renderer, rays } = this.input;
+    const { view, o, effect, batch, shadowOnly, copies, issue, animated, colorMorph, parts } = s;
+    const { hits, params, inspector, stats } = view;
+    if (batch) count = batch.vertices;
+    const decal = batch ? undefined : decalSettings(o, material);
+    const m = material as Surface;
+    const layer = decal ? undefined : blendLayer(o, m, !!effect, this.input.worldEffects);
+    // A TSL Fn can discard inside an otherwise opaque color. Compile
+    // once per layout before choosing opaque versus candidate sections.
+    const surface =
+      !batch && !issue && (m.positionNode || m.colorNode || m.opacityNode || m.fragmentNode || m.alphaTestNode)
+        ? hits.compileMaterial(m, o.geometry, copies)
+        : undefined;
+    const program = m.positionNode ? surface : undefined;
+    const discards = !!surface?.fn?.discards;
+    const vertex = program
+      ? program.result?.vertex
+      : !issue && (m.displacementMap || animated)
+        ? this.input.deformations.displacement(m, animated)
+        : undefined;
+    const reason = compositeOnly(o, material)
+      ? "overlay"
+      : (issue ??
+        (vertex && placedVertex(o, vertex) && !rays.supportsSections ? "native-sections" : undefined) ??
+        (program || m.displacementMap || animated ? deformationIssue(o, material, vertex) : undefined) ??
+        materialIssue(material, this.input.bounce, decal, !!vertex || !!batch, layer, !!batch) ??
+        (layer && !this.input.bounce && !(layer !== "additive" && o.castShadow && this.input.shadows)
+          ? "transparent"
+          : undefined) ??
+        (layer && !rays.supportsSections ? "native-sections" : undefined) ??
+        (!Number.isInteger(start) ? "draw-range" : undefined) ??
+        (!rays.supportsSections && (discards || group >= 0 || needsSections(o.geometry, start, count, material))
+          ? "native-sections"
+          : undefined) ??
+        hits.alphaIssue(material, o.geometry, layer, copies, batch, discards, colorMorph, surface));
+    const diagnostic = inspector?.record(effect ?? o, material, group, start, count, reason);
+    if (!shadowOnly && !reason && o.receiveShadow && this.input.shadows && !layer && !decal && !transmits(m)) {
+      // A shadow catcher or a custom node can read a shadow mask even
+      // where the standard BRDF multiplies it by zero. The unused
+      // ground.w lane disables light culling for those views.
+      if (usesShadowMask(material, o)) params[59] = 1;
+      if (typeof m.receivedShadowNode === "function") diagnostic?.compiled.push("receivedShadowNode");
+      if (m.receivedShadowPositionNode) {
+        if (view.origins || !this.input.reflections?.reuse || hits.textures.reserveOrigin()) {
+          view.origins = true;
+          diagnostic?.compiled.push("receivedShadowPositionNode");
+        } else if (diagnostic) {
+          diagnostic.coverage = "partial";
+          diagnostic.issues.push(problem("texture", "receivedShadowPositionNode", ["shadow origin texture budget"]));
+        }
+      }
+    }
+    if (diagnostic && !reason && o.castShadow && m.castShadowNode && !renderer.shadowMap.transmitted) {
+      diagnostic.coverage = "partial";
+      diagnostic.issues.push(problem("shadow-transmission", "castShadowNode"));
+    }
+    if (diagnostic && effect) {
+      diagnostic.instances = batch?.count ?? (o as THREE.InstancedMesh).count;
+      if (batch && !reason)
+        diagnostic.compiled.push(
+          ...batch.plan.program.used.filter(slot =>
+            ["positionNode", "scaleNode", "rotationNode", "sizeNode", "vertexNode"].includes(slot)
+          )
+        );
+    }
+    if (diagnostic && reason === "custom-alpha" && !batch) {
+      const entry = surface ?? hits.compileMaterial(m, o.geometry, copies);
+      const failed = missingCoverage(entry.result);
+      diagnostic.issues[0].slot = failed?.slot;
+      diagnostic.issues[0].needs = failed?.needs ?? [entry.failure ?? "camera-only coverage"];
+    }
+    if (diagnostic && program && reason === "positionNode") {
+      diagnostic.issues[0].slot = "positionNode";
+      diagnostic.issues[0].needs = program.result?.dropped.find(d => d.slot === "positionNode")?.needs ?? [
+        program.failure ?? "unknown vertex input",
+      ];
+    }
+    if (reason) return;
+    // Transmissive surfaces participate in secondary paths only.
+    if (decal) {
+      if (diagnostic) diagnostic.role = "decal";
+      params[99] = Math.max(params[99], decal.depth);
+      hits.decals = s.decals = true;
+      stats.decalGroups++;
+    } else if (layer) {
+      s.layers = true;
+      s.tinted ||= layer !== "additive" && o.castShadow;
+      stats.transparentGroups++;
+      if (diagnostic) {
+        diagnostic.role = effect ? "effect" : "blend";
+        diagnostic.coverage = "partial";
+        diagnostic.issues.push(problem(effect ? "effect" : "blend"));
+        if (effect && m.alphaToCoverage) diagnostic.issues.push(problem("effect-coverage", "alphaToCoverage"));
+      }
+    } else if (transmits(m)) s.glass = true;
+    else s.opaque = true;
+    if (m.castShadowNode && o.castShadow && renderer.shadowMap.transmitted) s.tinted = true;
+    if (diagnostic) {
+      for (const slot of ["alphaHash", "alphaToCoverage", "wireframe"] as const) {
+        if (!m[slot] || (effect && slot === "alphaToCoverage")) continue;
+        diagnostic.coverage = "partial";
+        diagnostic.issues.push(problem("ray-coverage", slot));
+      }
+      if (layer === "custom") diagnostic.issues.push(problem("blend-rgb", "blending"));
+    }
+    if (discards) hits.discards.add(material);
+    if (discards || rayCutout(material)) {
+      s.masked = true;
+      stats.maskedGroups++;
+    }
+    if (group >= 0) stats.materialGroups++;
+    s.triangles += count / 3;
+    // The screen-facing quad is generated geometry. An observer on the
+    // opposite side of the camera still sees the front of a billboard.
+    // Preserve the side of real meshes and explicit back-face draws.
+    const side = effect && material.side === THREE.FrontSide ? THREE.DoubleSide : material.side;
+    if (diagnostic && shadowOnly) diagnostic.role = "shadow";
+    parts.push({
+      material,
+      group,
+      start,
+      count,
+      diagnostic,
+      program: surface,
+      decal,
+      layer,
+      side,
+      discards,
+      vertex: vertex ?? undefined,
+    });
+  };
 
   // Classify sections first. A failed material must not turn the other
   // sections of the same mesh into opaque occluders.
@@ -316,8 +478,6 @@ export class SceneDraws {
     split?: PositionGroup,
     shadowOnly = false
   ) {
-    const { renderer, rays } = this.input;
-    const { hits, params, inspector, stats } = view;
     const copies = drawInstances(o);
     // Three emits no draw for an empty instance range. Skip it before
     // compiling a material or retaining the previous frame's geometry.
@@ -327,164 +487,28 @@ export class SceneDraws {
     const pose = !issue && !batch && meshPose(o, this.input.device.limits);
     const animated = instanceMorph || pose;
     const colorMorph = animated && !!o.geometry.morphAttributes.color?.length;
-    const parts: Part[] = [];
-    let glass = false,
-      layers = false,
-      tinted = false,
-      opaque = false,
-      masked = false,
-      decals = false,
-      triangles = 0;
-    const visit: Parameters<typeof drawSections>[1] = (material, group, start, count) => {
-      if (batch) count = batch.vertices;
-      const decal = batch ? undefined : decalSettings(o, material);
-      const m = material as Surface;
-      const layer = decal ? undefined : blendLayer(o, m, !!effect, this.input.worldEffects);
-      // A TSL Fn can discard inside an otherwise opaque color. Compile
-      // once per layout before choosing opaque versus candidate sections.
-      const surface =
-        !batch && !issue && (m.positionNode || m.colorNode || m.opacityNode || m.fragmentNode || m.alphaTestNode)
-          ? hits.compileMaterial(m, o.geometry, copies)
-          : undefined;
-      const program = m.positionNode ? surface : undefined;
-      const discards = !!surface?.fn?.discards;
-      const vertex = program
-        ? program.result?.vertex
-        : !issue && (m.displacementMap || animated)
-          ? this.input.deformations.displacement(m, animated)
-          : undefined;
-      const reason = compositeOnly(o, material)
-        ? "overlay"
-        : (issue ??
-          (vertex && placedVertex(o, vertex) && !rays.supportsSections ? "native-sections" : undefined) ??
-          (program || m.displacementMap || animated ? deformationIssue(o, material, vertex) : undefined) ??
-          materialIssue(material, this.input.bounce, decal, !!vertex || !!batch, layer, !!batch) ??
-          (layer && !this.input.bounce && !(layer !== "additive" && o.castShadow && this.input.shadows)
-            ? "transparent"
-            : undefined) ??
-          (layer && !rays.supportsSections ? "native-sections" : undefined) ??
-          (!Number.isInteger(start) ? "draw-range" : undefined) ??
-          (!rays.supportsSections && (discards || group >= 0 || needsSections(o.geometry, start, count, material))
-            ? "native-sections"
-            : undefined) ??
-          hits.alphaIssue(material, o.geometry, layer, copies, batch, discards, colorMorph, surface));
-      const diagnostic = inspector?.record(effect ?? o, material, group, start, count, reason);
-      if (!shadowOnly && !reason && o.receiveShadow && this.input.shadows && !layer && !decal && !transmits(m)) {
-        // A shadow catcher or a custom node can read a shadow mask even
-        // where the standard BRDF multiplies it by zero. The unused
-        // ground.w lane disables light culling for those views.
-        if (usesShadowMask(material, o)) params[59] = 1;
-        if (typeof m.receivedShadowNode === "function") diagnostic?.compiled.push("receivedShadowNode");
-        if (m.receivedShadowPositionNode) {
-          if (view.origins || !this.input.reflections?.reuse || hits.textures.reserveOrigin()) {
-            view.origins = true;
-            diagnostic?.compiled.push("receivedShadowPositionNode");
-          } else if (diagnostic) {
-            diagnostic.coverage = "partial";
-            diagnostic.issues.push(problem("texture", "receivedShadowPositionNode", ["shadow origin texture budget"]));
-          }
-        }
-      }
-      if (diagnostic && !reason && o.castShadow && m.castShadowNode && !renderer.shadowMap.transmitted) {
-        diagnostic.coverage = "partial";
-        diagnostic.issues.push(problem("shadow-transmission", "castShadowNode"));
-      }
-      if (diagnostic && effect) {
-        diagnostic.instances = batch?.count ?? (o as THREE.InstancedMesh).count;
-        if (batch && !reason)
-          diagnostic.compiled.push(
-            ...batch.plan.program.used.filter(s =>
-              ["positionNode", "scaleNode", "rotationNode", "sizeNode", "vertexNode"].includes(s)
-            )
-          );
-      }
-      if (diagnostic && reason === "custom-alpha" && !batch) {
-        const entry = surface ?? hits.compileMaterial(m, o.geometry, copies);
-        const failed = missingCoverage(entry.result);
-        diagnostic.issues[0].slot = failed?.slot;
-        diagnostic.issues[0].needs = failed?.needs ?? [entry.failure ?? "camera-only coverage"];
-      }
-      if (diagnostic && program && reason === "positionNode") {
-        diagnostic.issues[0].slot = "positionNode";
-        diagnostic.issues[0].needs = program.result?.dropped.find(d => d.slot === "positionNode")?.needs ?? [
-          program.failure ?? "unknown vertex input",
-        ];
-      }
-      if (reason) return;
-      // Transmissive surfaces participate in secondary paths only.
-      if (decal) {
-        if (diagnostic) diagnostic.role = "decal";
-        params[99] = Math.max(params[99], decal.depth);
-        hits.decals = decals = true;
-        stats.decalGroups++;
-      } else if (layer) {
-        layers = true;
-        tinted ||= layer !== "additive" && o.castShadow;
-        stats.transparentGroups++;
-        if (diagnostic) {
-          diagnostic.role = effect ? "effect" : "blend";
-          diagnostic.coverage = "partial";
-          diagnostic.issues.push(problem(effect ? "effect" : "blend"));
-          if (effect && m.alphaToCoverage) diagnostic.issues.push(problem("effect-coverage", "alphaToCoverage"));
-        }
-      } else if (transmits(m)) glass = true;
-      else opaque = true;
-      if (m.castShadowNode && o.castShadow && renderer.shadowMap.transmitted) tinted = true;
-      if (diagnostic) {
-        for (const slot of ["alphaHash", "alphaToCoverage", "wireframe"] as const) {
-          if (!m[slot] || (effect && slot === "alphaToCoverage")) continue;
-          diagnostic.coverage = "partial";
-          diagnostic.issues.push(problem("ray-coverage", slot));
-        }
-        if (layer === "custom") diagnostic.issues.push(problem("blend-rgb", "blending"));
-      }
-      if (discards) hits.discards.add(material);
-      if (discards || rayCutout(material)) {
-        masked = true;
-        stats.maskedGroups++;
-      }
-      if (group >= 0) stats.materialGroups++;
-      triangles += count / 3;
-      // The screen-facing quad is generated geometry. An observer on the
-      // opposite side of the camera still sees the front of a billboard.
-      // Preserve the side of real meshes and explicit back-face draws.
-      const side = effect && material.side === THREE.FrontSide ? THREE.DoubleSide : material.side;
-      if (diagnostic && shadowOnly) diagnostic.role = "shadow";
-      parts.push({
-        material,
-        group,
-        start,
-        count,
-        diagnostic,
-        program: surface,
-        decal,
-        layer,
-        side,
-        discards,
-        vertex: vertex ?? undefined,
-      });
-    };
-    if (split) for (const d of split.draws) visit(d.material, d.group, d.start, d.count);
-    else drawSections(o, visit);
-    if (!parts.length) {
-      stats.skippedMeshes++;
+    const s = this.sectionState;
+    s.view = view;
+    s.o = o;
+    s.effect = effect;
+    s.batch = batch;
+    s.shadowOnly = shadowOnly;
+    s.copies = copies;
+    s.issue = issue;
+    s.instanceMorph = instanceMorph;
+    s.pose = pose;
+    s.animated = animated;
+    s.colorMorph = colorMorph;
+    s.parts = [];
+    s.glass = s.layers = s.tinted = s.opaque = s.masked = s.decals = false;
+    s.triangles = 0;
+    if (split) for (const d of split.draws) this.visitSection(d.material, d.group, d.start, d.count);
+    else drawSections(o, this.visitSection);
+    if (!s.parts.length) {
+      view.stats.skippedMeshes++;
       return;
     }
-    return {
-      parts,
-      copies,
-      instanceMorph,
-      pose,
-      animated,
-      colorMorph,
-      glass,
-      layers,
-      tinted,
-      opaque,
-      masked,
-      decals,
-      triangles,
-    };
+    return s;
   }
 
   private addGroup(
@@ -605,7 +629,13 @@ export class SceneDraws {
     // A shadow projection replaces positionNode in local space. It must
     // neither move the camera mesh nor be intersected by AO and mirrors.
     let shadowVertex: Part["vertex"];
-    if (mask & 1 && parts.some(part => (part.material as Surface).castShadowPositionNode)) {
+    let hasCastShadowPos = !!first.castShadowPositionNode;
+    if (!hasCastShadowPos && parts.length > 1) {
+      for (let i = 1; i < parts.length; i++) {
+        if ((parts[i].material as Surface).castShadowPositionNode) { hasCastShadowPos = true; break; }
+      }
+    }
+    if (mask & 1 && hasCastShadowPos) {
       const same = first.castShadowPositionNode && first.castShadowPositionNode === first.positionNode;
       const compiled = hits.compileMaterial(first, o.geometry, copies).result;
       const projection = compiled?.shadowVertex;
@@ -870,7 +900,7 @@ export class SceneDraws {
         : undefined;
       // Compare the shared surface before applying a per-instance tint.
       // Group rows, unlike ordinary hit rows, are packed in traversal order.
-      const sameSurface = surface && instances && batch?.sameSurface(surface) && !(history?.recolored && reuse);
+      const sameSurface = surface && batch?.sameSurface(surface) && !(history?.recolored && reuse);
       // Short pools cost less to visit directly than to scan for runs.
       const runs = count >= 32 && !tracks && (!first.hit || sameSurface) && rays.retainRange
         ? batch?.slots : undefined;
@@ -961,5 +991,11 @@ export class SceneDraws {
     this.reflectionSurfaces.clear();
     this.shadowCandidates.length = 0;
     this.visible.length = 0;
+    const s = this.sectionState;
+    s.view = null as unknown as View;
+    s.o = null as unknown as THREE.Mesh;
+    s.effect = undefined;
+    s.batch = undefined;
+    s.parts = [];
   }
 }

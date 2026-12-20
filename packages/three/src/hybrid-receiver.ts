@@ -270,18 +270,25 @@ export function syncReceiver(target: T.MeshStandardNodeMaterial, source: T.Mater
   proxy.normalScale = m.normalScale;
   proxy.bumpScale = m.bumpScale;
   proxy.normalMapType = m.normalMapType;
-  for (const slot of m.isMeshPhysicalMaterial ? physicalMaps : maps) {
+  const mapList = m.isMeshPhysicalMaterial ? physicalMaps : maps;
+  for (let i = 0; i < mapList.length; i++) {
+    const slot = mapList[i];
     const map = !color && (slot === "map" || slot === "metalnessMap") ? null : m[slot];
     if (proxy[slot] !== map) {
       proxy[slot] = map;
       changed = true;
     }
   }
-  for (const slot of m.isMeshPhysicalMaterial ? physicalNodes : nodes) {
-    const graph = sourceGraph(source, m[slot] ?? null);
-    if (proxy[slot] !== graph) {
-      Object.assign(proxy, { [slot]: graph });
-      changed = true;
+  if (m.isNodeMaterial) {
+    const nodeList = m.isMeshPhysicalMaterial ? physicalNodes : nodes;
+    for (let i = 0; i < nodeList.length; i++) {
+      const slot = nodeList[i];
+      const raw = m[slot];
+      const graph = raw ? sourceGraph(source, raw) : null;
+      if (proxy[slot] !== graph) {
+        Object.assign(proxy, { [slot]: graph });
+        changed = true;
+      }
     }
   }
   if (m.isMeshPhysicalMaterial) {

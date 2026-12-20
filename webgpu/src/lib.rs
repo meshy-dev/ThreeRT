@@ -365,29 +365,35 @@ fn reset() {
     }
 }
 
-/// Encode the queued `writeBuffer`s into `enc` as copies from mapped staging memory, so they
-/// land between the commands submitted before and after them. The staging memory is reused (no
-/// buffer is created per frame, and no extra command buffer as `queue.write_buffer` would add).
-pub(crate) fn encode_writes(st: &mut State, g: &Gpu, enc: &mut wgpu::CommandEncoder) {
-    let w = &mut st.writes;
-    if w.ops.is_empty() {
+/// Encode explicit `(staging, ops)` writes into `enc` as copies from mapped staging memory
+/// without clearing the caller's slices. Returns `false` if staging allocation failed (lost device).
+pub(crate) fn encode_writes_slice(
+    slab: &Slab,
+    writes: &mut Writes,
+    stats: &mut Stats,
+    device: &wgpu::Device,
+    enc: &mut wgpu::CommandEncoder,
+    staging_bytes: &[u8],
+    ops: &[(u32, u64, u32, u32)],
+) {
+    if ops.is_empty() {
         return;
     }
     let t0 = std::time::Instant::now();
-    let need = w.staging.len() as u64; // a multiple of 4, as every write's size and offset
+    let need = staging_bytes.len() as u64; // a multiple of 4, as every write's size and offset
     // Animated geometry can exceed one 64 KiB chunk. Reuse medium-sized
     // allocations too, while keeping one-off asset uploads out of the pool.
     let staging_limit = 4 * BELT_CHUNK;
     let mapped = if need <= staging_limit {
-        let belt = w.belt.get_or_insert_with(|| wgpu::util::StagingBelt::new(g.device.clone(), BELT_CHUNK));
+        let belt = writes.belt.get_or_insert_with(|| wgpu::util::StagingBelt::new(device.clone(), BELT_CHUNK));
         let size = wgpu::BufferSize::new(need).expect("writes are not empty");
-        w.belt_active = true;
+        writes.belt_active = true;
         let slice = belt.allocate(size, wgpu::BufferSize::new(wgpu::COPY_BUFFER_ALIGNMENT).unwrap());
-        let ok = slice.get_mapped_range_mut().map(|mut range| range.copy_from_slice(&w.staging)).is_ok();
+        let ok = slice.get_mapped_range_mut().map(|mut range| range.copy_from_slice(staging_bytes)).is_ok();
         ok.then(|| (slice.buffer().clone(), slice.offset()))
     } else {
-        let buf = g.device.create_buffer(&wgpu::BufferDescriptor { label: Some("writeBuffer staging"), size: need, usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: true });
-        let ok = buf.slice(..).get_mapped_range_mut().map(|mut range| range.copy_from_slice(&w.staging)).is_ok();
+        let buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("writeBuffer staging"), size: need, usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: true });
+        let ok = buf.slice(..).get_mapped_range_mut().map(|mut range| range.copy_from_slice(staging_bytes)).is_ok();
         if ok {
             buf.unmap();
         }
@@ -396,18 +402,35 @@ pub(crate) fn encode_writes(st: &mut State, g: &Gpu, enc: &mut wgpu::CommandEnco
     // A lost device hands out invalid staging buffers (the Adreno 740 loses it when a pipeline fails to
     // build). The writes go nowhere; the page learns of the loss from the device.
     let Some((staging, base)) = mapped else {
-        w.clear();
         return;
     };
-    for &(id, dst, src, size) in &w.ops {
-        if let Ok(b) = st.slab.buffer(id) {
+    for &(id, dst, src, size) in ops {
+        if let Ok(b) = slab.buffer(id) {
             enc.copy_buffer_to_buffer(&staging, base + src as u64, &b.buf, dst, size as u64);
-            st.stats.upload_ops += 1;
-            st.stats.upload_bytes += size as u64;
+            stats.upload_ops += 1;
+            stats.upload_bytes += size as u64;
         }
     }
-    w.clear();
-    st.stats.write_ns += t0.elapsed().as_nanos() as u64;
+    stats.write_ns += t0.elapsed().as_nanos() as u64;
+}
+
+/// Encode the queued `writeBuffer`s into `enc` as copies from mapped staging memory, so they
+/// land between the commands submitted before and after them. The staging memory is reused (no
+/// buffer is created per frame, and no extra command buffer as `queue.write_buffer` would add).
+pub(crate) fn encode_writes_device(st: &mut State, device: &wgpu::Device, enc: &mut wgpu::CommandEncoder) {
+    if st.writes.ops.is_empty() {
+        return;
+    }
+    let staging = std::mem::take(&mut st.writes.staging);
+    let ops = std::mem::take(&mut st.writes.ops);
+    encode_writes_slice(&st.slab, &mut st.writes, &mut st.stats, device, enc, &staging, &ops);
+    st.writes.staging = staging;
+    st.writes.ops = ops;
+    st.writes.clear();
+}
+
+pub(crate) fn encode_writes(st: &mut State, g: &Gpu, enc: &mut wgpu::CommandEncoder) {
+    encode_writes_device(st, &g.device, enc);
 }
 
 /// The frame's encoder, created on first use.
