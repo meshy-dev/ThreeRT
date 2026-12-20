@@ -13,7 +13,8 @@
 //                              the page's)
 //   THREERT_STATE=<path>       writes where the app is as JSON every second
 //                              (screen, stage, presented, failure, rayTracing; ray: the switch's case,
-//                              rayNotice, rayReason, rayTracingPreference, gpu {name, traces})
+//                              rayNotice, rayReason, rayTracingPreference, gpu {name, traces};
+//                              hud {shown, focused, x, y, width, height, clip}: the HUD's window; at: when written)
 //   THREERT_QUIT=<seconds>     quits that long after the first frame
 using System.Text.Json.Nodes;
 
@@ -153,6 +154,7 @@ public static class Hooks
             ["locked"] = s.Locked, ["received"] = s.Received, ["notice"] = w.NoticeText,
             ["installs"] = installs, ["window"] = w.Hwnd.ToInt64().ToString(),
             ["drawn"] = s.Drawn, ["served"] = s.Served, ["expected"] = s.Expected, ["sizes"] = sizes, ["httpReceived"] = Http.Received,
+            ["hud"] = Page.Shared.HudInfo, ["at"] = DateTime.UtcNow.ToString("o"),
         };
         try
         {
