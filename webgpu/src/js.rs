@@ -1754,7 +1754,7 @@ fn release(c: Ctx, a: &[Value]) -> NativeResult {
             crate::reclaim::arm(&g.queue);
         }
     });
-    Ok(args::undef(c))
+    Ok(args::int_val(c, gpu::has_uncaptured() as i32))
 }
 
 // ------------------------------------------------------------------------------------- canvases

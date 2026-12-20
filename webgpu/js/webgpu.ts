@@ -96,8 +96,8 @@ function validationError(msg: string) { N.reportError(0, msg); }
 
 const released: number[] = [];
 const registry = typeof FinalizationRegistry === "function" ? new FinalizationRegistry<number>((id) => { released.push(id); }) : null;
-function flushReleased() {
-  if (!released.length) return;
+function flushReleased(): boolean {
+  if (!released.length) return false;
   if (activeStreams.length) {
     // A nested submit can run between another encoder's begin and submit.
     // Its live words include all referenced IDs, even in native draw lists.
@@ -108,17 +108,18 @@ function flushReleased() {
       const s = activeStreams[k];
       for (let i = 0; i < s.n && ready.size; i++) ready.delete(s.u[i]);
     }
-    if (!ready.size) return;
+    if (!ready.size) return false;
     if (wbOps) flushWriteBatch();
-    N.release(Array.from(ready), ready.size);
+    const relErr = Boolean(N.release(Array.from(ready), ready.size));
     let keep = 0;
     for (const id of released) if (!ready.has(id)) released[keep++] = id;
     released.length = keep;
-    return;
+    return relErr;
   }
   if (wbOps) flushWriteBatch();
-  N.release(released, released.length);
+  const relErr = Boolean(N.release(released, released.length));
   released.length = 0;
+  return relErr;
 }
 
 /** Base of native-backed objects; JSON descriptors replace them with their id. */
@@ -1046,8 +1047,8 @@ export class GPUQueue {
         else { submitId1[0] = cb._id; hasErr = N.submit(submitId1, 1); }
       }
       cb._retire();
-      if (released.length) flushReleased();
-      if (hasErr === undefined || hasErr) drainErrors();
+      const relErr = released.length ? flushReleased() : false;
+      if (hasErr === undefined || hasErr || relErr) drainErrors();
       return;
     }
     if (n > submitIds.length) submitIds = new Uint32Array(Math.max(submitIds.length * 2, n));
@@ -1059,8 +1060,8 @@ export class GPUQueue {
     if (wbOps) flushWriteBatch();
     const hasErr = N.submit(n === 0 ? submitId0 : submitIds.subarray(0, n), n);
     for (let i = 0; i < n; i++) commands[i]._retire();
-    if (released.length) flushReleased();
-    if (hasErr === undefined || hasErr) drainErrors();
+    const relErr = released.length ? flushReleased() : false;
+    if (hasErr === undefined || hasErr || relErr) drainErrors();
   }
   writeBuffer(b: GPUBuffer, offset: number, data: any, dataOffset?: number, size?: number) {
     if (
@@ -1145,6 +1146,9 @@ export class GPUQueue {
       }
     }
     if (wbOps) flushWriteBatch();
+    if (ArrayBuffer.isView(data) && data.byteLength === 0 && (data.buffer as any).detached) {
+      throwWriteError(1);
+    }
     let byteOffset = 0, byteSize = -1;
     if (dataOffset !== undefined || size !== undefined) {
       const bpe = ArrayBuffer.isView(data) ? ((data as any).BYTES_PER_ELEMENT ?? 1) : 1;

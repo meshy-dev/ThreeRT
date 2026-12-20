@@ -785,14 +785,25 @@ impl Value {
         let view = unsafe { v8::Local::<v8::ArrayBufferView>::cast_unchecked(v) };
         let mut stack = [0u8; v8::TYPED_ARRAY_MAX_SIZE_IN_HEAP];
         let bytes = view.get_contents(&mut stack);
+        if bytes.is_empty() && view.has_buffer() {
+            let scope = unsafe { _ctx.scope() };
+            if let Some(ab) = view.buffer(scope) {
+                if ab.was_detached() {
+                    return None;
+                }
+            }
+        }
         Some(f(bytes))
     }
 
     /// Zero-alloc read access to the bytes viewed by an `ArrayBufferView` or `ArrayBuffer`,
     /// using `view_bytes_stack` with a stack buffer for small on-heap views.
     #[inline]
-    pub fn with_buffer_or_view_bytes<R>(self, _ctx: Ctx, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    pub fn with_buffer_or_view_bytes<R>(self, ctx: Ctx, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         let v = self.0?;
+        if v.is_array_buffer_view() {
+            return self.with_view_bytes(ctx, f);
+        }
         let mut stack = [0u8; v8::TYPED_ARRAY_MAX_SIZE_IN_HEAP];
         let bytes = view_bytes_stack(v, &mut stack)?;
         Some(f(bytes))
@@ -1215,6 +1226,17 @@ mod tests {
         let empty_ta = c.eval("new Uint8Array(0)", "t.js").unwrap();
         assert_eq!(empty_ta.with_view_bytes(c, |b| b.len()), Some(0));
         assert_eq!(empty_ta.with_buffer_or_view_bytes(c, |b| b.len()), Some(0));
+
+        // 5b. Detached ArrayBuffer and detached TypedArray return None
+        let detached_ab = c
+            .eval("(() => { const ab = new ArrayBuffer(16); ab.transfer(); return ab; })()", "t.js")
+            .unwrap();
+        assert!(detached_ab.with_buffer_or_view_bytes(c, |_| ()).is_none());
+        let detached_ta = c
+            .eval("(() => { const ab = new ArrayBuffer(16); const ta = new Uint8Array(ab); ab.transfer(); return ta; })()", "t.js")
+            .unwrap();
+        assert!(detached_ta.with_view_bytes(c, |_| ()).is_none());
+        assert!(detached_ta.with_buffer_or_view_bytes(c, |_| ()).is_none());
 
         // 6. Non-buffer values return None
         for expr in ["42", "'hello'", "null", "undefined", "({})"] {
