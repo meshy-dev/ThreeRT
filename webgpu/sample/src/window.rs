@@ -495,7 +495,7 @@ impl Preview<'_> {
             call_rt(self.ctx, "frame", rt::page_now());
         }
         let returned = tick();
-        webgpu::materialize_window_canvas();
+        let _ = webgpu::materialize_window_canvas();
         let Some((result, acquire_us)) = acquired.take() else {
             webgpu::end_window_frame();
             webgpu::clear_window_target();

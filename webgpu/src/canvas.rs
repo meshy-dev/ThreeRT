@@ -68,13 +68,11 @@ impl Canvas {
 
     /// Hand out a deferred placeholder texture id without acquiring the host
     /// swapchain image yet; [`materialize`] swaps it in-place on first use.
+    /// Any existing `owned` intermediate stays alive until [`materialize`]
+    /// knows whether the acquired surface can be rendered to directly.
     pub fn defer_texture(&mut self, slab: &mut Slab) -> u32 {
         if self.current != 0 && slab.get(self.current).is_some() {
             return self.current;
-        }
-        if let Some((id, tex)) = self.owned.take() {
-            tex.destroy();
-            slab.remove(id);
         }
         let id = slab.insert(Res::DeferredCanvas);
         self.current = id;
@@ -84,7 +82,8 @@ impl Canvas {
     }
 
     /// Replace a deferred canvas texture and all its deferred views in-place with
-    /// real `wgpu::Texture` / `wgpu::TextureView` handles (or an owned fallback).
+    /// real `wgpu::Texture` / `wgpu::TextureView` handles (or reuse/allocate an
+    /// owned fallback when direct rendering is unavailable).
     pub fn materialize(&mut self, dev: &wgpu::Device, slab: &mut Slab, target: Option<&Target>) {
         if !self.deferred {
             return;
@@ -97,6 +96,11 @@ impl Canvas {
         let Some(cfg) = self.config.clone() else { return };
         let (tex, format, size, usage) = match target.filter(|t| self.window && self.direct_ok(t)) {
             Some(t) => {
+                // Direct swapchain target: drop any stale owned intermediate now.
+                if let Some((old_id, old_tex)) = self.owned.take() {
+                    old_tex.destroy();
+                    slab.remove(old_id);
+                }
                 let tex = t.texture.clone();
                 let fmt = tex.format();
                 let sz = tex.size();
@@ -108,17 +112,33 @@ impl Canvas {
                     | wgpu::TextureUsages::COPY_SRC
                     | if self.window { wgpu::TextureUsages::TEXTURE_BINDING } else { wgpu::TextureUsages::empty() };
                 let size = wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 };
-                let tex = dev.create_texture(&wgpu::TextureDescriptor {
-                    texture_binding_view_dimension: None,
-                    label: Some("canvas"),
-                    size,
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: cfg.format,
-                    usage,
-                    view_formats: &cfg.view_formats,
+                let reusable = self.owned.as_ref().is_some_and(|(_, t)| {
+                    t.width() == self.width && t.height() == self.height && t.format() == cfg.format && t.usage() == usage
                 });
+                let tex = if reusable {
+                    let (old_id, old_tex) = self.owned.take().unwrap();
+                    // Move the existing GPU texture handle into `tex_id` without destroying it.
+                    if old_id != tex_id {
+                        slab.remove(old_id);
+                    }
+                    old_tex
+                } else {
+                    if let Some((old_id, old_tex)) = self.owned.take() {
+                        old_tex.destroy();
+                        slab.remove(old_id);
+                    }
+                    dev.create_texture(&wgpu::TextureDescriptor {
+                        texture_binding_view_dimension: None,
+                        label: Some("canvas"),
+                        size,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: cfg.format,
+                        usage,
+                        view_formats: &cfg.view_formats,
+                    })
+                };
                 self.owned = Some((tex_id, tex.clone()));
                 (tex, cfg.format, size, usage)
             }
@@ -136,6 +156,9 @@ impl Canvas {
                 tex: tex.clone(),
             }),
         );
+        // Materialize every deferred view created against `tex_id` in-place.
+        // Keep `direct_views` populated so `release_current` cleans up these
+        // frame-scoped views at end-of-frame on both direct and owned paths.
         for &vid in &self.direct_views {
             let spec_opt = match slab.get(vid) {
                 Some(Res::DeferredCanvasView { texture, desc }) if *texture == tex_id => Some(desc.clone()),
@@ -148,9 +171,6 @@ impl Canvas {
                 };
                 slab.replace(vid, Res::View(crate::res::ViewRes { view, texture: tex_id, base_mip, format: vfmt }));
             }
-        }
-        if self.owned.is_some() {
-            self.direct_views.clear();
         }
     }
 

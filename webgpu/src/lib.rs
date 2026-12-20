@@ -626,7 +626,9 @@ pub struct WindowFrame {
 /// End of the page's frame: flush pending writes, copy the window canvas into the target if it
 /// rendered into an intermediate, and release this frame's textures. Then composite and present.
 pub fn end_window_frame() -> WindowFrame {
-    materialize_window_canvas();
+    if let Err(e) = materialize_window_canvas() {
+        gpu::report(gpu::ErrKind::Internal, format!("window surface acquire: {e}"));
+    }
     let Some(g) = gpu::get() else { return WindowFrame::default() };
     let mut out = WindowFrame::default();
     STATE.with(|s| {
@@ -673,7 +675,9 @@ pub fn end_window_frame() -> WindowFrame {
 /// Falls back to synchronous [`end_window_frame`] + `queue.present` when a blit
 /// is needed, replay is inactive, or the device is lost.
 pub fn end_window_frame_present(frame: wgpu::SurfaceTexture) -> WindowFrame {
-    materialize_window_canvas();
+    if let Err(e) = materialize_window_canvas() {
+        gpu::report(gpu::ErrKind::Internal, format!("window surface acquire: {e}"));
+    }
     let Some(g) = gpu::get() else {
         drop(frame);
         return WindowFrame::default();
@@ -739,7 +743,11 @@ pub fn wait_present() {
 /// If the window canvas handed out a deferred texture id this frame, acquire the
 /// host surface image now (outside any `STATE` borrow) and replace the deferred
 /// slab slots in-place with real `wgpu::Texture` and `wgpu::TextureView` handles.
-pub fn materialize_window_canvas() {
+///
+/// On acquire failure, the unmaterialized placeholder is released without
+/// installing an owned fallback, leaving `LazyWindow::attempted = false` so a
+/// subsequent `getCurrentTexture()` call can retry, and the error is returned.
+pub fn materialize_window_canvas() -> Result<(), String> {
     let is_deferred = STATE.with(|s| {
         let st = s.borrow();
         st.canvases
@@ -748,12 +756,22 @@ pub fn materialize_window_canvas() {
             .is_some_and(|cv| cv.deferred)
     });
     if !is_deferred {
-        return;
+        return Ok(());
     }
-    let Some(g) = gpu::get() else { return };
+    let Some(g) = gpu::get() else { return Ok(()) };
     WINDOW.with(|w| {
         let mut w = w.borrow_mut();
-        let _ = w.acquire();
+        if let Err(e) = w.acquire() {
+            STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                let wid = st.window_canvas as usize;
+                let State { canvases, slab, .. } = &mut *st;
+                if let Some(Some(cv)) = canvases.get_mut(wid) {
+                    cv.release_current(slab);
+                }
+            });
+            return Err(e);
+        }
         STATE.with(|s| {
             let mut st = s.borrow_mut();
             let wid = st.window_canvas as usize;
@@ -762,7 +780,8 @@ pub fn materialize_window_canvas() {
                 cv.materialize(&g.device, slab, w.target.as_ref());
             }
         });
-    });
+        Ok(())
+    })
 }
 
 /// A page can draw once at startup, from an input event, or after a loader
@@ -973,5 +992,101 @@ mod write_tests {
         assert_eq!(stock.0, tuned.0);
         assert_eq!(tuned.1, 5);
         assert!(tuned.2 < stock.2);
+    }
+
+    #[test]
+    fn deferred_canvas_reuses_owned_fallback_and_cleans_up_views() {
+        let (dev, _) = wgpu::Device::noop(&Default::default());
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let mut slab = res::Slab::default();
+        let mut cv = canvas::Canvas::new(true, 16, 16);
+        cv.config = Some(canvas::Config {
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            premultiplied: true,
+            view_formats: Vec::new(),
+        });
+
+        // Frame 1: deferred -> non-direct fallback allocates one owned texture + materializes view.
+        let t1 = cv.defer_texture(&mut slab);
+        let v1 = slab.insert(res::Res::DeferredCanvasView { texture: t1, desc: None });
+        cv.direct_views.push(v1);
+        cv.materialize(&dev, &mut slab, None);
+        assert!(!cv.deferred);
+        let owned_tex_1 = cv.owned.as_ref().unwrap().1.clone();
+        assert_eq!(cv.owned.as_ref().unwrap().0, t1);
+        assert!(slab.texture(t1).is_ok());
+        assert!(slab.view(v1).is_ok());
+        cv.release_current(&mut slab);
+        assert!(slab.get(v1).is_none(), "frame view must be removed at end of frame");
+        assert!(slab.texture(t1).is_ok(), "owned texture stays live across frames");
+
+        // Frame 2: deferred -> non-direct fallback reuses the exact same owned GPU texture without reallocating.
+        let t2 = cv.defer_texture(&mut slab);
+        assert_ne!(t2, t1);
+        let v2 = slab.insert(res::Res::DeferredCanvasView { texture: t2, desc: None });
+        cv.direct_views.push(v2);
+        cv.materialize(&dev, &mut slab, None);
+        assert_eq!(cv.owned.as_ref().unwrap().1, owned_tex_1, "owned texture must be reused");
+        assert_eq!(cv.owned.as_ref().unwrap().0, t2);
+        assert!(slab.get(t1).is_none(), "old owned slot replaced cleanly");
+        assert!(slab.view(v2).is_ok());
+        cv.release_current(&mut slab);
+        assert!(slab.get(v2).is_none());
+
+        // Frame 3: deferred -> direct swapchain target drops stale owned texture and releases both on frame end.
+        let direct_tex = dev.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let target = canvas::Target { texture: direct_tex, logical: (16., 16.) };
+        let t3 = cv.defer_texture(&mut slab);
+        let v3 = slab.insert(res::Res::DeferredCanvasView { texture: t3, desc: None });
+        cv.direct_views.push(v3);
+        cv.materialize(&dev, &mut slab, Some(&target));
+        assert!(cv.owned.is_none(), "stale owned texture dropped on direct path");
+        assert!(slab.get(t2).is_none());
+        assert!(slab.texture(t3).is_ok());
+        assert!(slab.view(v3).is_ok());
+        cv.release_current(&mut slab);
+        assert!(slab.get(t3).is_none());
+        assert!(slab.get(v3).is_none());
+        assert_eq!(slab.live, 0);
+    }
+
+    #[test]
+    fn failed_acquire_releases_deferred_placeholder_and_allows_retry() {
+        use std::{cell::Cell, rc::Rc};
+        let calls = Rc::new(Cell::new(0));
+        let calls_ref = calls.clone();
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        set_optional_window_surface((8, 4), (4., 2.), format, move || {
+            let n = calls_ref.get() + 1;
+            calls_ref.set(n);
+            if n == 1 {
+                Err("transient surface error".into())
+            } else {
+                Ok(None)
+            }
+        });
+        WINDOW.with(|w| {
+            let mut w = w.borrow_mut();
+            let err = w.acquire().unwrap_err();
+            assert!(err.contains("transient surface error"));
+            assert!(!w.lazy.as_ref().unwrap().attempted, "failed acquire must leave attempted=false");
+            assert!(w.target.is_none());
+            // Retry succeeds on second call.
+            w.acquire().unwrap();
+            assert!(w.lazy.as_ref().unwrap().attempted);
+            assert_eq!(calls.get(), 2);
+        });
+        clear_window_target();
     }
 }

@@ -1023,7 +1023,10 @@ fn texture_destroy(c: Ctx, a: &[Value]) -> NativeResult {
             .and_then(Option::as_ref)
             .is_some_and(|cv| cv.deferred && cv.current == id)
     }) {
-        crate::materialize_window_canvas();
+        if let Err(e) = crate::materialize_window_canvas() {
+            gpu::report(gpu::ErrKind::Internal, format!("window surface acquire: {e}"));
+            return Ok(args::undef(c));
+        }
     }
     with(|st| {
         if let Some(g) = gpu::get() {
@@ -1208,12 +1211,15 @@ fn create_bind_group(c: Ctx, a: &[Value]) -> NativeResult {
             .is_some_and(|cv| {
                 cv.deferred
                     && spec.entries.iter().any(|(_, r)| match r {
-                        desc::BgResource::Object(id) => cv.direct_views.contains(id),
+                        desc::BgResource::Object(id) => *id == cv.current || cv.direct_views.contains(id),
                         _ => false,
                     })
             })
     }) {
-        crate::materialize_window_canvas();
+        if let Err(e) = crate::materialize_window_canvas() {
+            gpu::report(gpu::ErrKind::Internal, format!("window surface acquire: {e}"));
+            return invalid(c, format!("createBindGroup: {e}"));
+        }
     }
     let r = with(|st| -> Result<u32, String> {
         let bg = spec.create(&g.device, &st.slab)?;
@@ -1529,7 +1535,16 @@ fn submit_one_core(id: u32) -> u32 {
         }
     });
     if need_materialize {
-        crate::materialize_window_canvas();
+        if let Err(e) = crate::materialize_window_canvas() {
+            with(|st| {
+                if let Some(Res::CommandBuffer(cb)) = st.slab.get_mut(id) {
+                    let _ = cb.take();
+                    st.slab.remove(id);
+                }
+            });
+            gpu::report(gpu::ErrKind::Internal, format!("window surface acquire: {e}"));
+            return gpu::has_uncaptured() as u32;
+        }
     }
     with(|st| {
         #[cfg(feature = "ray-query")]
@@ -1606,7 +1621,18 @@ fn submit(c: Ctx, a: &[Value]) -> NativeResult {
         })
     });
     if need_materialize {
-        crate::materialize_window_canvas();
+        if let Err(e) = crate::materialize_window_canvas() {
+            with(|st| {
+                for id in &list {
+                    if let Some(Res::CommandBuffer(cb)) = st.slab.get_mut(*id) {
+                        let _ = cb.take();
+                        st.slab.remove(*id);
+                    }
+                }
+            });
+            gpu::report(gpu::ErrKind::Internal, format!("window surface acquire: {e}"));
+            return Ok(args::int_val(c, gpu::has_uncaptured() as i32));
+        }
     }
     with(|st| {
         #[cfg(feature = "ray-query")]
@@ -1672,7 +1698,10 @@ fn write_texture(c: Ctx, a: &[Value]) -> NativeResult {
             .and_then(Option::as_ref)
             .is_some_and(|cv| cv.deferred && cv.current == tex)
     }) {
-        crate::materialize_window_canvas();
+        if let Err(e) = crate::materialize_window_canvas() {
+            gpu::report(gpu::ErrKind::Internal, format!("window surface acquire: {e}"));
+            return Ok(args::undef(c));
+        }
     }
     args::with_buffer_or_view_bytes(c, data, |bytes| {
         if off > bytes.len() {
@@ -1723,7 +1752,10 @@ fn copy_external(c: Ctx, a: &[Value]) -> NativeResult {
             .and_then(Option::as_ref)
             .is_some_and(|cv| cv.deferred && (cv.current == tex || (kind == 3 && u(c, a, 1) == st.window_canvas)))
     }) {
-        crate::materialize_window_canvas();
+        if let Err(e) = crate::materialize_window_canvas() {
+            gpu::report(gpu::ErrKind::Internal, format!("window surface acquire: {e}"));
+            return Ok(args::undef(c));
+        }
     }
     let params = image::CopyParams { origin: (sx, sy), flip_y, size, dst_premultiplied };
     let Some((format, dst, tuned)) = with(|st| st.slab.texture(tex).ok().map(|t| (t.format, t.tex.clone(), st.tuned))) else {
@@ -1908,7 +1940,9 @@ fn canvas_resize(c: Ctx, a: &[Value]) -> NativeResult {
                 .and_then(Option::as_ref)
                 .is_some_and(|cv| cv.deferred && (cv.width != w || cv.height != h))
     }) {
-        crate::materialize_window_canvas();
+        if let Err(e) = crate::materialize_window_canvas() {
+            gpu::report(gpu::ErrKind::Internal, format!("window surface acquire: {e}"));
+        }
     }
     with(|st| {
         before_canvas_change(st, id, |cv| cv.width != w || cv.height != h);
@@ -1950,7 +1984,9 @@ fn canvas_configure(c: Ctx, a: &[Value]) -> NativeResult {
                 .and_then(Option::as_ref)
                 .is_some_and(|cv| cv.deferred)
     }) {
-        crate::materialize_window_canvas();
+        if let Err(e) = crate::materialize_window_canvas() {
+            gpu::report(gpu::ErrKind::Internal, format!("window surface acquire: {e}"));
+        }
     }
     with(|st| {
         let cfg = Config { format, usage, premultiplied, view_formats };
@@ -1975,7 +2011,9 @@ fn canvas_unconfigure(c: Ctx, a: &[Value]) -> NativeResult {
                 .and_then(Option::as_ref)
                 .is_some_and(|cv| cv.deferred)
     }) {
-        crate::materialize_window_canvas();
+        if let Err(e) = crate::materialize_window_canvas() {
+            gpu::report(gpu::ErrKind::Internal, format!("window surface acquire: {e}"));
+        }
     }
     with(|st| {
         before_canvas_change(st, id, |_| true);
@@ -2079,7 +2117,10 @@ fn canvas_read(c: Ctx, a: &[Value]) -> NativeResult {
                 .and_then(Option::as_ref)
                 .is_some_and(|cv| cv.deferred)
     }) {
-        crate::materialize_window_canvas();
+        if let Err(e) = crate::materialize_window_canvas() {
+            gpu::report(gpu::ErrKind::Internal, format!("window surface acquire: {e}"));
+            return Ok(args::null(c));
+        }
     }
     let src = with(|st| {
         flush_writes_now(st, g.as_ref());
