@@ -22,6 +22,7 @@ export class RayUpdates {
   // alpha-tested meshes. A triple is (first element, element count, flags).
   private readonly layouts = new Map<number, Uint32Array>();
   private readonly changed = new Map<number, Uint32Array>();
+  private sectionScratch = new Uint32Array(0);
   private count = 0;
   private high = 0;
   private frame = 0;
@@ -125,7 +126,12 @@ export class RayUpdates {
     if (!this.changed.size) return;
     let length = 0;
     for (const values of this.changed.values()) length += values.length + 2;
-    const detail = new Uint32Array(length);
+    if (length > this.sectionScratch.length) {
+      let cap = Math.max(64, this.sectionScratch.length);
+      while (cap < length) cap *= 2;
+      this.sectionScratch = new Uint32Array(cap);
+    }
+    const detail = this.sectionScratch;
     let pos = 0;
     for (const [slot, values] of this.changed) {
       detail[pos++] = slot;
@@ -133,7 +139,7 @@ export class RayUpdates {
       detail.set(values, pos);
       pos += values.length;
     }
-    return detail;
+    return detail.subarray(0, length);
   }
 
   build(send: (data: Uint32Array, length: number, sections?: Uint32Array) => BuildResult): number {

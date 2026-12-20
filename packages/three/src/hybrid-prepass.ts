@@ -74,6 +74,8 @@ export function normalTarget(origins = false, motion = false, guide = false) {
   return target;
 }
 
+const cutoutNodes = ["alphaTestNode", "maskNode", "colorNode", "opacityNode"] as const;
+
 // Shared by side and shading for ordinary draws. A group needs the source
 // material's own motion index. For cutouts use Three's normal diffuse/alpha
 // setup, then replace only outputNode. fragmentNode would bypass discard.
@@ -84,14 +86,16 @@ export class NormalMaterials {
   private frame = 0;
   private origins = false;
   private attachments = false;
+  private cachePerFrame = false;
 
   private surfaces?: ReadonlySet<THREE.Material>;
 
-  begin(origins = false, motion = false, surfaces?: ReadonlySet<THREE.Material>) {
+  begin(origins = false, motion = false, surfaces?: ReadonlySet<THREE.Material>, cachePerFrame = false) {
     this.frame++;
     this.origins = origins;
     this.surfaces = surfaces;
     this.attachments = origins || motion || !!surfaces;
+    this.cachePerFrame = cachePerFrame;
   }
 
   get(
@@ -103,22 +107,23 @@ export class NormalMaterials {
     vertices?: { delta?: THREE.Node<"vec3">; position?: THREE.Node<"vec3"> },
     object?: THREE.Object3D
   ) {
-    const { delta, position } = vertices ?? {};
+    const delta = vertices?.delta;
+    const position = vertices?.position;
     const mat = source as THREE.MeshStandardMaterial;
     const flat = !!mat.flatShading || !geometry.hasAttribute("normal");
     const cutout = hasCutout(mat) || discards;
     const origin = this.origins ? ((source as Surface).receivedShadowPositionNode ?? null) : null;
     const surface = this.surfaces?.has(source) && !updatesMaterial(object);
-    const variant =
+    const coat = surface && ((source as Surface).clearcoat > 0 || (source as Surface).clearcoatNode);
+    const base =
       mat.side +
       (flat ? 3 : 0) +
       (grouped ? 6 : 0) +
       (cutout ? 12 : 0) +
       (this.attachments ? 24 : 0) +
-      (grouped || cutout || origin || surface ? 48 * (mat.id + 1) : 0);
-    const slot = delta || position ? variant + ":" + (delta?.id ?? "") + ":" + (position?.id ?? "") : variant;
-    const coat = surface && ((source as Surface).clearcoat > 0 || (source as Surface).clearcoatNode);
-    const key = surface ? (coat ? "coat:" : "surface:") + slot : slot;
+      (surface ? (coat ? 96 : 48) : 0);
+    const variant = grouped || cutout || origin || surface ? base + 144 * (mat.id + 1) : base;
+    const key = delta || position ? variant + ":" + (delta?.id ?? "") + ":" + (position?.id ?? "") : variant;
     let entry = this.entries.get(key);
     if (!entry) {
       const normal = surface ? createReceiver(source) : new THREE.MeshBasicNodeMaterial();
@@ -142,10 +147,11 @@ export class NormalMaterials {
       const data = motion ? motion.pack(n, group) : metal ? vec4(packNormal(n), metal, width) : vec4(n, width);
       if (cutout || this.attachments) normal.outputNode = data;
       else normal.fragmentNode = data;
-      this.entries.set(key, (entry = { frame: this.frame, version: source.version, material: normal }));
+      this.entries.set(key, (entry = { frame: -1, version: source.version, material: normal }));
     }
-    entry.frame = this.frame;
     const normal = entry.material;
+    if (this.cachePerFrame && entry.frame === this.frame) return normal;
+    entry.frame = this.frame;
     if (surface) {
       if (entry.version !== source.version) {
         normal.needsUpdate = true;
@@ -181,15 +187,18 @@ export class NormalMaterials {
         normal.vertexColors = mat.vertexColors;
         normal.needsUpdate = true;
       }
-      for (const slot of ["alphaTestNode","maskNode","colorNode","opacityNode"] as const) {
-        // A custom fragment replaces the entire diffuse flow. Evaluate
-        // just that graph in the override so its control flow still runs.
+      if ((source as THREE.NodeMaterial).isNodeMaterial) {
         const graph = source as Surface;
-        const value = graph.fragmentNode && discards ? (slot === "colorNode" ? graph.fragmentNode : null) : graph[slot];
-        const node = sourceGraph(source,value ?? null);
-        if (normal[slot] !== node) {
-          Object.assign(normal,{[slot]:node});
-          normal.needsUpdate = true;
+        for (let i = 0; i < cutoutNodes.length; i++) {
+          const slot = cutoutNodes[i];
+          // A custom fragment replaces the entire diffuse flow. Evaluate
+          // just that graph in the override so its control flow still runs.
+          const value = graph.fragmentNode && discards ? (slot === "colorNode" ? graph.fragmentNode : null) : graph[slot];
+          const node = value ? sourceGraph(source, value) : null;
+          if (normal[slot] !== node) {
+            Object.assign(normal, { [slot]: node });
+            normal.needsUpdate = true;
+          }
         }
       }
       normal.alphaTest = mat.alphaTest;
@@ -199,6 +208,7 @@ export class NormalMaterials {
   }
 
   end(retained?: ReadonlySet<THREE.Material>) {
+    this.cachePerFrame = false;
     for (const [key, entry] of this.entries) {
       if ((typeof key === "string" || key >= 48) && this.frame - entry.frame > 1 && !retained?.has(entry.material)) {
         entry.material.dispose();

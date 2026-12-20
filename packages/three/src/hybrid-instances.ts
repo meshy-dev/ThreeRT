@@ -22,6 +22,8 @@ class Batch {
   private count = 0;
   private readonly local?: Uint32Array;
   private colors?: Uint32Array;
+  private localView?: Uint32Array;
+  private colorView?: Uint32Array;
   private readonly world = new THREE.Matrix4();
   private bindings?: {
     mask: number; geometry: THREE.BufferGeometry; sections?: Uint32Array;
@@ -41,15 +43,38 @@ class Batch {
 
   // A raster upload can consume updateRanges before us. Compare exact words,
   // including unannounced writes, without materializing Matrix4s or hashing.
-  private diff(a: THREE.InstancedBufferAttribute, previous: Uint32Array, count: number, reuse: boolean) {
+  private diff(a: THREE.InstancedBufferAttribute, previous: Uint32Array, count: number, reuse: boolean, color: boolean) {
     const width = a.itemSize;
-    const now = new Uint32Array(a.array.buffer, a.array.byteOffset, count * width);
+    const len = count * width;
+    const src = a.array;
+    let now = color ? this.colorView : this.localView;
+    if (!now || now.buffer !== src.buffer || now.byteOffset !== src.byteOffset || now.length !== len) {
+      now = new Uint32Array(src.buffer, src.byteOffset, len);
+      if (color) this.colorView = now;
+      else this.localView = now;
+    }
     if (!reuse) { previous.set(now); return; }
     const slots = this.slots;
-    for (let i = 0; i < now.length; i++) {
-      if (previous[i] === now[i]) continue;
-      previous[i] = now[i];
-      slots[Math.floor(i / width)] = CHANGED;
+    if (width === 16) {
+      for (let i = 0; i < len; i++) {
+        const v = now[i];
+        if (previous[i] !== v) {
+          previous[i] = v;
+          slots[i >>> 4] = CHANGED;
+        }
+      }
+    } else {
+      for (let inst = 0, off = 0; inst < count; inst++, off += width) {
+        let dirty = false;
+        for (let k = 0; k < width; k++) {
+          const v = now[off + k];
+          if (previous[off + k] !== v) {
+            previous[off + k] = v;
+            dirty = true;
+          }
+        }
+        if (dirty) slots[inst] = CHANGED;
+      }
     }
   }
 
@@ -102,23 +127,24 @@ class Batch {
     // slots may have been freed and assigned to a different mesh in between.
     this.slots.fill(CHANGED, reuse ? this.count : 0, mesh.count);
     this.count = mesh.count;
-    this.diff(instances.instanceMatrix, this.local!, mesh.count, reuse);
+    this.diff(instances.instanceMatrix, this.local!, mesh.count, reuse, false);
     if (instances.instanceColor) {
       this.colors ??= new Uint32Array(this.slots.length * 3);
-      this.diff(instances.instanceColor, this.colors, mesh.count, reuse);
-    } else this.colors = undefined;
+      this.diff(instances.instanceColor, this.colors, mesh.count, reuse, true);
+    } else this.colors = this.colorView = undefined;
   }
 
   // Material fields, texture indices, and triangle/UV offsets can all change
   // independently of transforms. The hit row is shared before per-instance tint.
   sameSurface(row: Float32Array) {
-    if (this.surface) {
-      let i=0;
-      while (i < row.length && row[i] === this.surface[i]) i++;
-      if (i === row.length) return true;
+    const prev = this.surface;
+    const len = row.length;
+    if (prev) {
+      let i = 0;
+      while (i < len && row[i] === prev[i]) i++;
+      if (i === len) return true;
     }
-    this.surface ??= new Float32Array(row.length);
-    this.surface.set(row);
+    (this.surface ??= new Float32Array(len)).set(row);
     return false;
   }
 }

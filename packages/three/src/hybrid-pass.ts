@@ -422,7 +422,7 @@ export class VisibilityPass {
       Number(split) +
       Number(materialBinning) +
       Number(stats.lights > 3);
-    const key = features + bounceCode + coverage;
+    const key = features + "|" + bounce.shaderKey;
     const code = () => {
       const options = {
         bounce: bounceCode,
@@ -632,28 +632,37 @@ export class VisibilityPass {
     return this.draws.receives(object, material);
   }
 
-  private normalFor(object: THREE.Object3D, geometry: THREE.BufferGeometry, material: THREE.Material) {
+  private normalFor(object: THREE.Object3D, geometry: THREE.BufferGeometry, material: THREE.Material, deformed?: boolean) {
+    const discards = this.hits.discards.size > 0 && this.hits.discards.has(material);
     return this.normals.get(
       material,
       geometry,
       Array.isArray((object as THREE.Mesh).material),
       this.temporal?.motion,
-      this.hits.discards.has(material),
-      this.deformations.prepass(object, material),
+      discards,
+      deformed === false ? undefined : this.deformations.prepass(object, material),
       object
     );
   }
 
   private drawNormals: Draw = (object, scene, camera, geometry, material, group, lights, clipping, id) => {
     if (!this.receives(object, material)) return;
-    const normal = this.normalFor(object, geometry, material);
+    const deformed = this.deformations.has(object);
+    const normal = this.normalFor(object, geometry, material, deformed);
     this.staged?.drawn(object, normal);
     const restore = mutePrepassCallbacks(object);
     try {
-      if (this.deformations.has(object)) {
+      if (deformed) {
         this.deformations.draw(
           this.renderer,
-          [object, scene, camera, geometry, material, group, lights, clipping, id],
+          object,
+          scene,
+          camera,
+          geometry,
+          material,
+          group,
+          lights,
+          clipping,
           normal,
           id ?? "threeRT:normal"
         );
@@ -665,8 +674,9 @@ export class VisibilityPass {
 
   private drawPanes: Draw = (object, scene, camera, geometry, material, group, lights, clipping, id) => {
     if (!this.draws.thinReceiver(object,material)) return;
+    const discards = this.hits.discards.size > 0 && this.hits.discards.has(material);
     const guide = this.paneNormals.get(material,geometry,Array.isArray((object as THREE.Mesh).material),
-      undefined,this.hits.discards.has(material),undefined,object);
+      undefined,discards,undefined,object);
     const restore = mutePrepassCallbacks(object);
     try {
       this.renderer.renderObject(object,scene,camera,geometry,guide,group,lights,clipping,id ?? "threeRT:pane");
@@ -727,7 +737,7 @@ export class VisibilityPass {
       renderer.autoClear = renderer.autoClearColor = renderer.autoClearDepth = true;
       renderer.setMRT(normalMRT(this.origins, this.vertexMotion, this.guide));
       renderer.setRenderTarget(gbuffer);
-      this.normals.begin(this.origins, this.vertexMotion, this.guide ? this.draws.reflectionSurfaces : undefined);
+      this.normals.begin(this.origins, this.vertexMotion, this.guide ? this.draws.reflectionSurfaces : undefined, true);
       renderer.setRenderObjectFunction(this.stage(scene, camera, stats, this.drawNormals, false));
       renderer.render(scene, camera);
       if (this.thinReflections) {
@@ -735,7 +745,7 @@ export class VisibilityPass {
         guide.setSize(size.x,size.y);
         renderer.setMRT(paneMRT);
         renderer.setRenderTarget(guide);
-        this.paneNormals.begin();
+        this.paneNormals.begin(false, false, undefined, true);
         renderer.setRenderObjectFunction(this.drawPanes);
         renderer.render(scene,camera);
       }
@@ -974,16 +984,8 @@ export class VisibilityPass {
     const pool = this.draws.shadowCandidates;
     const routed = !enabled && pool.length > 0 && this.lights.length > 0 && !flow(original).getShadow;
     const candidates = routed ? pool : this.lights;
-    const key = [
-      original.version,
-      tracedEnvironment,
-      media.cameraCount,
-      this.scattering,
-      this.thinReflections,
-      this.colored,
-      routed,
-      ...candidates.map(l => l.id),
-    ].join(",");
+    let key = `${original.version},${tracedEnvironment},${media.cameraCount},${this.scattering},${this.thinReflections},${this.colored},${routed}`;
+    for (let i = 0; i < candidates.length; i++) key += "," + candidates[i].id;
     if (!this.lighting || original !== this.previousContext || this.lightKey !== key) {
       const [mask, diffuse, specular] = this.outputs.map(t => textureLoad(t, ivec2(screenCoordinate)));
       const traceSky = !!this.diffuseBounces && tracedEnvironment;
@@ -1245,7 +1247,14 @@ export class VisibilityPass {
       if (deformed) {
         this.deformations.draw(
           renderer,
-          [object, scene, camera, geometry, material, group, lights, clipping, id],
+          object,
+          scene,
+          camera,
+          geometry,
+          material,
+          group,
+          lights,
+          clipping,
           output,
           passId
         );
@@ -1259,7 +1268,12 @@ export class VisibilityPass {
     const { renderer } = this;
     const original = renderer.contextNode;
     const enabled = renderer.shadowMap.enabled;
+    const autoUpdate = scene.matrixWorldAutoUpdate;
     try {
+      // SceneDraws.collect() already ran scene.updateMatrixWorld() when
+      // matrixWorldAutoUpdate was enabled. Skip redundant scene-graph walks
+      // in prepass(), thin-reflection prepass, and the primary camera draw.
+      scene.matrixWorldAutoUpdate = false;
       // The same cutout and vertex graphs run in both camera passes. They
       // must see the same effective shadow state. Three's analytic lights
       // only invoke getShadow when shadows are enabled.
@@ -1267,8 +1281,8 @@ export class VisibilityPass {
       const staged = this.staged;
       if (this.inspector?.visual) staged?.clear();
       else if (staged) {
-        const key = [original.id, original.version, this.gbuffer.texture.id, renderer.getMRT()?.id,
-          renderer.getRenderTarget()?.texture.id, enabled, ...this.lights.map(l => l.id)].join("/");
+        let key = `${original.id}/${original.version}/${this.gbuffer.texture.id}/${renderer.getMRT()?.id ?? ""}/${renderer.getRenderTarget()?.texture.id ?? ""}/${enabled}`;
+        for (let i = 0; i < this.lights.length; i++) key += "/" + this.lights[i].id;
         staged.begin(scene, camera, key);
         this.deformations.forEachDraw((o, buffer) => {
           if (!Array.isArray(o.material) && this.draws.receives(o, o.material)) staged.consider(scene, o, buffer);
@@ -1284,6 +1298,7 @@ export class VisibilityPass {
       stats.prewarmedDraws = (this.warmup?.prepared ?? 0) - before;
       stats.active = true;
     } finally {
+      scene.matrixWorldAutoUpdate = autoUpdate;
       this.staged?.end();
       renderer.setRenderObjectFunction(null);
       renderer.contextNode = original;

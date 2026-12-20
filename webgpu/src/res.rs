@@ -255,6 +255,15 @@ impl Slab {
         }
     }
 
+    /// True if any change removes or overwrites a currently occupied slot.
+    pub(crate) fn changes_modify_live(&self, changes: &[Change]) -> bool {
+        changes.iter().any(|c| {
+            self.slots
+                .get(c.index as usize)
+                .is_some_and(|slot| slot.res.is_some())
+        })
+    }
+
     pub(crate) fn apply(&mut self, changes: Vec<Change>) {
         for Change { index, generation, res } in changes {
             let index = index as usize;

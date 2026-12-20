@@ -867,7 +867,7 @@ export class DeformationPass {
     return this.originals.get(material) ?? material;
   }
 
-  has(o: T.Object3D) { return this.draws.has(o); }
+  has(o: T.Object3D) { return this.draws.size > 0 && this.draws.has(o); }
 
   private lookup(o: T.Object3D, material:T.Material) {
     const views = this.draws.get(o);
@@ -881,15 +881,17 @@ export class DeformationPass {
     });
   }
 
+  private readonly prepassVertices: { position?: T.Node<"vec3">; delta?: T.Node<"vec3"> } = {};
+
   prepass(o: T.Object3D, material: T.Material) {
+    if (!this.draws.size) return;
     const d = this.lookup(o, material);
     if (!d) return;
     const reader = this.vertexNodes();
     // A varying writer still needs the authored graph on its material view.
-    return {
-      position: !d.varyingSource && replacesPosition(o, material) ? reader.position : undefined,
-      delta: d.track ? reader.delta : undefined,
-    };
+    this.prepassVertices.position = !d.varyingSource && replacesPosition(o, material) ? reader.position : undefined;
+    this.prepassVertices.delta = d.track ? reader.delta : undefined;
+    return this.prepassVertices;
   }
 
   // Only draws collected for the current view. Grouped materials and
@@ -951,8 +953,19 @@ export class DeformationPass {
     return output;
   }
 
-  draw(renderer: T.WebGPURenderer, args: Parameters<Draw>, output: T.Material, passId: string) {
-    const [o,scene,camera,geometry,source,group,lights,clip] = args;
+  draw(
+    renderer: T.WebGPURenderer,
+    o: Parameters<Draw>[0],
+    scene: Parameters<Draw>[1],
+    camera: Parameters<Draw>[2],
+    geometry: Parameters<Draw>[3],
+    source: Parameters<Draw>[4],
+    group: Parameters<Draw>[5],
+    lights: Parameters<Draw>[6],
+    clip: Parameters<Draw>[7],
+    output: T.Material,
+    passId: string
+  ) {
     output = this.material(o,source,output);
     if (Array.isArray((o as T.Mesh).material)) this.groupSources.set(output, source);
     if (o instanceof T.InstancedMesh && o.morphTexture) {

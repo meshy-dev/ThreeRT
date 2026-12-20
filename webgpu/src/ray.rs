@@ -191,6 +191,25 @@ fn part_sizes(
     Ok(parts)
 }
 
+fn validate_mesh_buffers(slab: &Slab, key: &Geometry) -> Result<(), String> {
+    let [pos, vertices, _, idx, count, width, _] = key.buffers;
+    buffer(
+        slab,
+        pos,
+        wgpu::BufferUsages::VERTEX,
+        u64::from(vertices) * 12,
+    )?;
+    if idx != 0 {
+        buffer(
+            slab,
+            idx,
+            wgpu::BufferUsages::INDEX,
+            u64::from(count) * u64::from(width),
+        )?;
+    }
+    Ok(())
+}
+
 fn mesh(slab: &Slab, key: &Geometry, max_parts: u32, max_triangles: u32) -> Result<Mesh, String> {
     let [pos, vertices, _, idx, count, width, _] = key.buffers;
     let parts = part_sizes(key, max_parts, max_triangles)?;
@@ -314,7 +333,7 @@ pub(crate) fn build(
     let Some(Res::RayScene(old)) = st.slab.get(id) else {
         return Err("buildRayScene: invalid scene".into());
     };
-    let mut inputs = BTreeMap::new();
+    let mut inputs: BTreeMap<Geometry, (Option<Mesh>, [u32; 2])> = BTreeMap::new();
     let mut required = 0;
     for change in &mut updates {
         if let Some(key) = &mut change.geometry {
@@ -322,7 +341,19 @@ pub(crate) fn build(
             let revisions = key.take_revisions();
             match inputs.entry(key.clone()) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    let data = mesh(&st.slab, key, max_parts, g.capabilities.max_primitives)?;
+                    // Transform/mask-only updates for an already-built geometry at the
+                    // same revisions only need buffer liveness validation — skip `mesh()`
+                    // to avoid `part_sizes` Vec allocation and `wgpu::Buffer` Arc clones.
+                    let unchanged = old
+                        .geometries
+                        .get(key)
+                        .is_some_and(|g_entry| g_entry.revisions == Some(revisions));
+                    let data = if unchanged {
+                        validate_mesh_buffers(&st.slab, key)?;
+                        None
+                    } else {
+                        Some(mesh(&st.slab, key, max_parts, g.capabilities.max_primitives)?)
+                    };
                     entry.insert((data, revisions));
                 }
                 std::collections::btree_map::Entry::Occupied(entry) => {
@@ -343,7 +374,7 @@ pub(crate) fn build(
         let added: u64 = inputs
             .iter()
             .filter(|(key, _)| !scene.geometries.contains_key(*key))
-            .flat_map(|(_, (m, _))| &m.parts)
+            .flat_map(|(_, (m, _))| m.as_ref().into_iter().flat_map(|m| &m.parts))
             .map(|(_, s)| u64::from(s.index_count.unwrap_or(s.vertex_count) / 3))
             .sum();
         added > BATCH_TRIANGLES
@@ -360,6 +391,9 @@ pub(crate) fn build(
     };
     let mut pending = Vec::new();
     for (key, (input, revisions)) in inputs {
+        let Some(input) = input else {
+            continue;
+        };
         let entry = scene.geometries.entry(key.clone()).or_insert_with(|| {
             let usage = if key.deforming {
                 scene.policy.deforming()
@@ -727,5 +761,85 @@ mod tests {
             assert_eq!(size.index_format, Some(format));
             assert_eq!(size.index_count, Some(6));
         }
+    }
+
+    #[test]
+    fn validate_mesh_buffers_checks_liveness_mapping_size_and_usage() {
+        let (device, _) = wgpu::Device::noop(&Default::default());
+        let mut slab = Slab::default();
+        let make = |size: u64, usage: wgpu::BufferUsages, map: MapState, destroyed: bool| {
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size,
+                usage: wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            Res::Buffer(crate::res::BufferRes {
+                buf,
+                size,
+                usage,
+                map,
+                map_range: 0..0,
+                map_write: false,
+                map_token: 0.0,
+                destroyed,
+            })
+        };
+        let pos_ok = slab.insert(make(
+            36,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::BLAS_INPUT,
+            MapState::Unmapped,
+            false,
+        ));
+        let idx_ok = slab.insert(make(
+            12,
+            wgpu::BufferUsages::INDEX | wgpu::BufferUsages::BLAS_INPUT,
+            MapState::Unmapped,
+            false,
+        ));
+        let pos_small = slab.insert(make(
+            24,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::BLAS_INPUT,
+            MapState::Unmapped,
+            false,
+        ));
+        let pos_mapped = slab.insert(make(
+            36,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::BLAS_INPUT,
+            MapState::Mapped,
+            false,
+        ));
+        let idx_destroyed = slab.insert(make(
+            12,
+            wgpu::BufferUsages::INDEX | wgpu::BufferUsages::BLAS_INPUT,
+            MapState::Unmapped,
+            true,
+        ));
+        let idx_no_blas = slab.insert(make(
+            12,
+            wgpu::BufferUsages::INDEX,
+            MapState::Unmapped,
+            false,
+        ));
+
+        let geo = |buffers| Geometry {
+            buffers,
+            deforming: false,
+            sections: None,
+        };
+        // Unindexed valid
+        assert!(validate_mesh_buffers(&slab, &geo([pos_ok, 3, 0, 0, 0, 0, 0])).is_ok());
+        // Indexed valid (6 u16 indices = 12 bytes)
+        assert!(validate_mesh_buffers(&slab, &geo([pos_ok, 3, 0, idx_ok, 6, 2, 0])).is_ok());
+        // Undersized vertex buffer
+        assert!(validate_mesh_buffers(&slab, &geo([pos_small, 3, 0, 0, 0, 0, 0])).is_err());
+        // Mapped vertex buffer
+        assert!(validate_mesh_buffers(&slab, &geo([pos_mapped, 3, 0, 0, 0, 0, 0])).is_err());
+        // Destroyed index buffer
+        assert!(validate_mesh_buffers(&slab, &geo([pos_ok, 3, 0, idx_destroyed, 6, 2, 0])).is_err());
+        // Missing BLAS_INPUT usage on index buffer
+        assert!(validate_mesh_buffers(&slab, &geo([pos_ok, 3, 0, idx_no_blas, 6, 2, 0])).is_err());
+        // Undersized index buffer (6 u32 indices = 24 > 12 bytes)
+        assert!(validate_mesh_buffers(&slab, &geo([pos_ok, 3, 0, idx_ok, 6, 4, 0])).is_err());
     }
 }

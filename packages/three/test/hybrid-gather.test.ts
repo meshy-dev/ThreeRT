@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import * as T from "three/webgpu";
-import { positionLocal } from "three/tsl";
+import { float, positionLocal, uniform } from "three/tsl";
 import { BounceMaterials } from "../src/hybrid-bounce.ts";
 import { DeformationPass } from "../src/hybrid-deform.ts";
 import { RayEffects } from "../src/hybrid-effects.ts";
 import { SceneDraws } from "../src/hybrid-gather.ts";
 import { emptyStats } from "../src/hybrid-options.ts";
 import { ParticlePass } from "../src/hybrid-particles.ts";
+import { NormalMaterials } from "../src/hybrid-prepass.ts";
 import { MotionTable } from "../src/hybrid-temporal.ts";
 import type { RayScene } from "../src/three-compat.ts";
 
@@ -94,7 +95,7 @@ function fixture() {
     assert.equal(stats.reusedInstances, retained.length);
     return stats;
   }
-  return { scene, camera, frame, draws, submitted, retained, ranges, motion, buffers, rays };
+  return { scene, camera, frame, draws, hits, submitted, retained, ranges, motion, buffers, rays };
 }
 
 test("retained scalar draws follow visibility, parents, layers, buffer replacement and failed frames", () => {
@@ -421,4 +422,122 @@ test("growing placement buffers retains the material view and distinguishes expl
   pass.begin(scene, camera, 0);
   pass.end();
   assert.equal(disposed, 1);
+});
+
+test("single meshes reuse unchanged hit rows via retain() and rewrite on surface edits", () => {
+  const { scene, frame, hits } = fixture();
+  const material = new T.MeshStandardMaterial({ color: 0x336699, roughness: 0.4 });
+  const mesh = new T.Mesh(new T.BoxGeometry(), material);
+  scene.add(mesh);
+  let adds = 0, retains = 0;
+  const origAdd = hits.add.bind(hits);
+  const origRetain = hits.retain.bind(hits);
+  hits.add = (...args) => { adds++; return origAdd(...args); };
+  hits.retain = slot => { retains++; return origRetain(slot); };
+
+  assert.equal(frame().reusedInstances, 0);
+  assert.deepEqual([adds, retains], [1, 0]);
+  adds = retains = 0;
+  assert.equal(frame().reusedInstances, 1);
+  assert.deepEqual([adds, retains], [0, 1]);
+  adds = retains = 0;
+  // Unversioned material property change must invalidate sameSurface and write the hit row.
+  material.roughness = 0.8;
+  assert.equal(frame().reusedInstances, 1);
+  assert.deepEqual([adds, retains], [1, 0]);
+  adds = retains = 0;
+  assert.equal(frame().reusedInstances, 1);
+  assert.deepEqual([adds, retains], [0, 1]);
+  adds = retains = 0;
+  // Moving the mesh must not retain its row.
+  mesh.position.x = 2;
+  assert.equal(frame().reusedInstances, 0);
+  assert.deepEqual([adds, retains], [1, 0]);
+  adds = retains = 0;
+  assert.equal(frame().reusedInstances, 1);
+  assert.deepEqual([adds, retains], [0, 1]);
+});
+
+test("BounceMaterials.shaderKey is deterministic across instances and tracks coverage slot changes", () => {
+  const scene = new T.Scene();
+  const camera = new T.PerspectiveCamera();
+  const device = { limits: { maxSampledTexturesPerShaderStage: 16, maxSamplersPerShaderStage: 16 } } as GPUDevice;
+  const renderer = {
+    getRenderTarget: () => null,
+    shadowMap: { transmitted: false },
+  } as unknown as T.WebGPURenderer;
+  const unused = (): never => { throw Error("unexpected GPU allocation"); };
+  const make = (visibilityOnly = false, prev?: BounceMaterials) =>
+    new BounceMaterials(renderer, device, unused, "hardware", false, visibilityOnly, prev);
+
+  const g = new T.PlaneGeometry();
+  const a = new T.MeshStandardNodeMaterial({ alphaTest: 0.5 });
+  a.opacityNode = uniform(0.8);
+  const b = new T.MeshStandardNodeMaterial({ alphaTest: 0.5 });
+  b.opacityNode = float(0.6).mul(uniform(0.5));
+  const meshA = new T.Mesh(g, a);
+  const meshB = new T.Mesh(g, b);
+
+  const run = (hits: BounceMaterials, list: T.Mesh[], candidates: boolean) => {
+    const params = new Float32Array(128);
+    hits.begin(scene, camera, params, 0);
+    hits.candidates = candidates;
+    for (const m of list) hits.reserve(m.material as T.Material, g, m);
+    hits.layout(1 << 20);
+    hits.assemble(false, 1, 1);
+    return hits.shaderKey;
+  };
+
+  const main = make();
+  const preview = make(false, main);
+  const keyPreview = run(preview, [meshA, meshB], true);
+  const keyMain = run(main, [meshA, meshB], true);
+  assert.ok(keyMain.length > 0 && keyMain.length < 512);
+  assert.equal(keyPreview, keyMain);
+
+  // Leaving the view preserves the resident switch and keeps shaderKey stable.
+  assert.equal(run(main, [meshB], true), keyMain);
+
+  // Changing meshA from masked to opaque changes candidateSurface and must change shaderKey.
+  a.alphaTest = 0;
+  a.needsUpdate = true;
+  const keyChanged = run(main, [meshA, meshB], true);
+  assert.notEqual(keyChanged, keyMain);
+
+  // Switching meshA back to masked produces the exact original deterministic key.
+  a.alphaTest = 0.5;
+  a.needsUpdate = true;
+  assert.equal(run(main, [meshA, meshB], true), keyMain);
+
+  // Visibility-only without candidates clears shaderKey to empty string.
+  const vis = make(true);
+  assert.equal(run(vis, [], false), "");
+  main.dispose();
+  preview.dispose();
+  vis.dispose();
+});
+
+test("NormalMaterials per-frame cache reuses synced receiver within a frame and refreshes next frame", () => {
+  const map = new T.Texture();
+  const m = new T.MeshStandardMaterial({ roughness: 0.3, normalMap: map });
+  const g = new T.PlaneGeometry();
+  const normals = new NormalMaterials();
+  normals.begin(false, false, new Set([m]), true);
+  const first = normals.get(m, g, false) as T.MeshStandardNodeMaterial;
+  assert.equal(first.roughness, 0.3);
+  assert.equal(first.normalMap, map);
+  // Same frame with cachePerFrame=true reuses synced proxy immediately.
+  assert.equal(normals.get(m, g, false), first);
+  normals.end();
+  // Next frame picks up unversioned edits.
+  m.roughness = 0.7;
+  normals.begin(false, false, new Set([m]), true);
+  const second = normals.get(m, g, false) as T.MeshStandardNodeMaterial;
+  assert.equal(second, first);
+  assert.equal(second.roughness, 0.7);
+  normals.end();
+  normals.dispose();
+  map.dispose();
+  m.dispose();
+  g.dispose();
 });
