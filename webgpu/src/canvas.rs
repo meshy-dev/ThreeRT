@@ -84,17 +84,20 @@ impl Canvas {
     /// Replace a deferred canvas texture and all its deferred views in-place with
     /// real `wgpu::Texture` / `wgpu::TextureView` handles (or reuse/allocate an
     /// owned fallback when direct rendering is unavailable).
-    pub fn materialize(&mut self, dev: &wgpu::Device, slab: &mut Slab, target: Option<&Target>) {
+    ///
+    /// Returns `Some(tex)` when an existing owned fallback texture was reused so
+    /// the caller can clear stale texels from the previous frame in queue order.
+    pub fn materialize(&mut self, dev: &wgpu::Device, slab: &mut Slab, target: Option<&Target>) -> Option<wgpu::Texture> {
         if !self.deferred {
-            return;
+            return None;
         }
         self.deferred = false;
         let tex_id = self.current;
         if tex_id == 0 {
-            return;
+            return None;
         }
-        let Some(cfg) = self.config.clone() else { return };
-        let (tex, format, size, usage) = match target.filter(|t| self.window && self.direct_ok(t)) {
+        let Some(cfg) = self.config.clone() else { return None };
+        let (tex, format, size, usage, reused_owned) = match target.filter(|t| self.window && self.direct_ok(t)) {
             Some(t) => {
                 // Direct swapchain target: drop any stale owned intermediate now.
                 if let Some((old_id, old_tex)) = self.owned.take() {
@@ -105,16 +108,19 @@ impl Canvas {
                 let fmt = tex.format();
                 let sz = tex.size();
                 let u = tex.usage();
-                (tex, fmt, sz, u)
+                (tex, fmt, sz, u, None)
             }
             None => {
                 let usage = cfg.usage
                     | wgpu::TextureUsages::COPY_SRC
                     | if self.window { wgpu::TextureUsages::TEXTURE_BINDING } else { wgpu::TextureUsages::empty() };
                 let size = wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 };
-                let reusable = self.owned.as_ref().is_some_and(|(_, t)| {
-                    t.width() == self.width && t.height() == self.height && t.format() == cfg.format && t.usage() == usage
-                });
+                // Only reuse when RENDER_ATTACHMENT allows clearing stale pixels; otherwise
+                // allocate a fresh zero-initialized texture.
+                let reusable = usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+                    && self.owned.as_ref().is_some_and(|(_, t)| {
+                        t.width() == self.width && t.height() == self.height && t.format() == cfg.format && t.usage() == usage
+                    });
                 let tex = if reusable {
                     let (old_id, old_tex) = self.owned.take().unwrap();
                     // Move the existing GPU texture handle into `tex_id` without destroying it.
@@ -140,7 +146,8 @@ impl Canvas {
                     })
                 };
                 self.owned = Some((tex_id, tex.clone()));
-                (tex, cfg.format, size, usage)
+                let reused = reusable.then(|| tex.clone());
+                (tex, cfg.format, size, usage, reused)
             }
         };
         slab.replace(
@@ -172,6 +179,7 @@ impl Canvas {
                 slab.replace(vid, Res::View(crate::res::ViewRes { view, texture: tex_id, base_mip, format: vfmt }));
             }
         }
+        reused_owned
     }
 
     /// The window canvas can render straight into the host's texture.

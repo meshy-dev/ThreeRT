@@ -775,9 +775,37 @@ pub fn materialize_window_canvas() -> Result<(), String> {
         STATE.with(|s| {
             let mut st = s.borrow_mut();
             let wid = st.window_canvas as usize;
-            let State { canvases, slab, .. } = &mut *st;
-            if let Some(Some(cv)) = canvases.get_mut(wid) {
-                cv.materialize(&g.device, slab, w.target.as_ref());
+            let reused = {
+                let State { canvases, slab, .. } = &mut *st;
+                canvases
+                    .get_mut(wid)
+                    .and_then(Option::as_mut)
+                    .and_then(|cv| cv.materialize(&g.device, slab, w.target.as_ref()))
+            };
+            // A reused owned fallback retains the previous frame's texels. Clear it in queue
+            // order before any subsequent draw, copy, writeTexture, or end-of-frame blit.
+            if let Some(tex) = reused && !gpu::is_lost() {
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let enc = frame_encoder(&mut st.frame, g.as_ref());
+                let _ = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("canvas clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                if let Some(Some(cv)) = st.canvases.get_mut(wid) {
+                    cv.pending_clear = false;
+                }
             }
         });
         Ok(())
@@ -1011,7 +1039,7 @@ mod write_tests {
         let t1 = cv.defer_texture(&mut slab);
         let v1 = slab.insert(res::Res::DeferredCanvasView { texture: t1, desc: None });
         cv.direct_views.push(v1);
-        cv.materialize(&dev, &mut slab, None);
+        assert!(cv.materialize(&dev, &mut slab, None).is_none(), "fresh owned texture needs no explicit clear");
         assert!(!cv.deferred);
         let owned_tex_1 = cv.owned.as_ref().unwrap().1.clone();
         assert_eq!(cv.owned.as_ref().unwrap().0, t1);
@@ -1021,18 +1049,27 @@ mod write_tests {
         assert!(slab.get(v1).is_none(), "frame view must be removed at end of frame");
         assert!(slab.texture(t1).is_ok(), "owned texture stays live across frames");
 
-        // Frame 2: deferred -> non-direct fallback reuses the exact same owned GPU texture without reallocating.
+        // Frame 2: deferred -> non-direct fallback reuses the exact same owned GPU texture and signals clear.
         let t2 = cv.defer_texture(&mut slab);
         assert_ne!(t2, t1);
         let v2 = slab.insert(res::Res::DeferredCanvasView { texture: t2, desc: None });
         cv.direct_views.push(v2);
-        cv.materialize(&dev, &mut slab, None);
+        let reused = cv.materialize(&dev, &mut slab, None);
+        assert_eq!(reused.as_ref(), Some(&owned_tex_1), "reused owned texture must be returned for clearing");
         assert_eq!(cv.owned.as_ref().unwrap().1, owned_tex_1, "owned texture must be reused");
         assert_eq!(cv.owned.as_ref().unwrap().0, t2);
         assert!(slab.get(t1).is_none(), "old owned slot replaced cleanly");
         assert!(slab.view(v2).is_ok());
         cv.release_current(&mut slab);
         assert!(slab.get(v2).is_none());
+
+        // Frame 2b: non-RENDER_ATTACHMENT owned fallback allocates a fresh zeroed texture instead of reusing.
+        cv.config.as_mut().unwrap().usage = wgpu::TextureUsages::COPY_DST;
+        let t2b = cv.defer_texture(&mut slab);
+        assert!(cv.materialize(&dev, &mut slab, None).is_none(), "non-render-attachment fallback must allocate fresh");
+        assert_ne!(cv.owned.as_ref().unwrap().1, owned_tex_1);
+        cv.release_current(&mut slab);
+        cv.config.as_mut().unwrap().usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
 
         // Frame 3: deferred -> direct swapchain target drops stale owned texture and releases both on frame end.
         let direct_tex = dev.create_texture(&wgpu::TextureDescriptor {
@@ -1050,9 +1087,9 @@ mod write_tests {
         let t3 = cv.defer_texture(&mut slab);
         let v3 = slab.insert(res::Res::DeferredCanvasView { texture: t3, desc: None });
         cv.direct_views.push(v3);
-        cv.materialize(&dev, &mut slab, Some(&target));
+        assert!(cv.materialize(&dev, &mut slab, Some(&target)).is_none());
         assert!(cv.owned.is_none(), "stale owned texture dropped on direct path");
-        assert!(slab.get(t2).is_none());
+        assert!(slab.get(t2b).is_none());
         assert!(slab.texture(t3).is_ok());
         assert!(slab.view(v3).is_ok());
         cv.release_current(&mut slab);
