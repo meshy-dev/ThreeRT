@@ -154,6 +154,7 @@ export class BounceMaterials {
   private nextProperty = 0;
   private readonly frame: NodeMaterialFrame;
   private readonly reflection: ReturnType<typeof reflectionWGSL>;
+  private readonly reflectionKey: string;
   private readonly rotation = new THREE.Matrix4();
   version = 0;
   code = "";
@@ -186,6 +187,7 @@ export class BounceMaterials {
     this.visibilityOnly = previous?.visibilityOnly ?? visibilityOnly;
     this.lightWriter = previous?.lightWriter ?? new LightWriter();
     this.reflection = previous?.reflection ?? reflectionWGSL(mode, counters);
+    this.reflectionKey = previous?.reflectionKey ?? `${mode}:${Number(counters)}`;
     this.textures = new HitTextures(renderer, device, get);
     this.frame = { camera: null, scene: null, renderer, material: null, object: null, time: 0 };
   }
@@ -947,7 +949,7 @@ export class BounceMaterials {
         ? String(this.coverageSlots.values().next().value)
         : Array.from(this.coverageSlots).sort((a,b)=>a-b).join(","))
       : "";
-    this.shaderKey = Number(this.visibilityOnly) + "|" + variant + "|" + coverageKey;
+    this.shaderKey = Number(this.visibilityOnly) + "|" + this.reflectionKey + "|" + variant + "|" + coverageKey;
     this.dispatch = new SurfaceDispatch(layout, this.functions, this.coverageSlots);
     const tables = tablesWGSL(textures.bindings, !!textures.packed, textures.cubes, textures.volumes, !!corners.bytes, groups, !!attributes.bytes, this.channels);
     const { functions } = this;

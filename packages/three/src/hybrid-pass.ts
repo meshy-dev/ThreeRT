@@ -720,7 +720,7 @@ export class VisibilityPass {
       this.paneScratch?.destroy();
       this.paneScratch = undefined;
     }
-    const { background, backgroundNode } = scene;
+    const { background, backgroundNode, matrixWorldAutoUpdate } = scene;
     const { autoClear, autoClearColor, autoClearDepth, contextNode } = renderer;
     if (this.dataSource !== contextNode || this.dataVersion !== contextNode.version) {
       const { getOutput, getShadow, getAO, getGI, ...coordinates } = flow(contextNode);
@@ -730,6 +730,9 @@ export class VisibilityPass {
     }
     const restore = mutePrepassCallbacks(scene);
     try {
+      // SceneDraws.collect() already updated world matrices and prepass mutes
+      // callbacks, so skip redundant scene-graph walks in the G-buffer passes.
+      scene.matrixWorldAutoUpdate = false;
       // Do not run application lighting or color grading on packed data.
       renderer.contextNode = this.dataContext!;
       scene.background = null;
@@ -751,6 +754,7 @@ export class VisibilityPass {
       }
     } finally {
       restore?.();
+      scene.matrixWorldAutoUpdate = matrixWorldAutoUpdate;
       renderer.setRenderObjectFunction(null);
       this.normals.end(this.staged?.retained);
       this.paneNormals.end();
@@ -1268,12 +1272,7 @@ export class VisibilityPass {
     const { renderer } = this;
     const original = renderer.contextNode;
     const enabled = renderer.shadowMap.enabled;
-    const autoUpdate = scene.matrixWorldAutoUpdate;
     try {
-      // SceneDraws.collect() already ran scene.updateMatrixWorld() when
-      // matrixWorldAutoUpdate was enabled. Skip redundant scene-graph walks
-      // in prepass(), thin-reflection prepass, and the primary camera draw.
-      scene.matrixWorldAutoUpdate = false;
       // The same cutout and vertex graphs run in both camera passes. They
       // must see the same effective shadow state. Three's analytic lights
       // only invoke getShadow when shadows are enabled.
@@ -1298,7 +1297,6 @@ export class VisibilityPass {
       stats.prewarmedDraws = (this.warmup?.prepared ?? 0) - before;
       stats.active = true;
     } finally {
-      scene.matrixWorldAutoUpdate = autoUpdate;
       this.staged?.end();
       renderer.setRenderObjectFunction(null);
       renderer.contextNode = original;

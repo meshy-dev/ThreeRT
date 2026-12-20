@@ -509,11 +509,22 @@ test("BounceMaterials.shaderKey is deterministic across instances and tracks cov
   a.needsUpdate = true;
   assert.equal(run(main, [meshA, meshB], true), keyMain);
 
+  // Reflection mode and reflection counters must produce distinct shaderKeys.
+  const screenFirst = new BounceMaterials(renderer, device, unused, "screen-first", false, false);
+  const counted = new BounceMaterials(renderer, device, unused, "hardware", true, false);
+  const keyScreenFirst = run(screenFirst, [meshA, meshB], true);
+  const keyCounted = run(counted, [meshA, meshB], true);
+  assert.notEqual(keyScreenFirst, keyMain);
+  assert.notEqual(keyCounted, keyMain);
+  assert.notEqual(keyScreenFirst, keyCounted);
+
   // Visibility-only without candidates clears shaderKey to empty string.
   const vis = make(true);
   assert.equal(run(vis, [], false), "");
   main.dispose();
   preview.dispose();
+  screenFirst.dispose();
+  counted.dispose();
   vis.dispose();
 });
 
