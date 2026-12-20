@@ -432,6 +432,7 @@ pub(crate) fn before_texture_upload(st: &mut State, g: &Gpu) {
 }
 
 fn flush(st: &mut State, g: &Gpu, end_frame: bool) {
+    replay::poll_present(st);
     if st.replay.pending() {
         replay::flush(st);
     } else {
@@ -666,6 +667,73 @@ pub fn end_window_frame() -> WindowFrame {
     out
 }
 
+/// End of the page's frame with asynchronous presentation on the replay worker
+/// when the window canvas rendered directly into the host surface texture.
+/// Falls back to synchronous [`end_window_frame`] + `queue.present` when a blit
+/// is needed, replay is inactive, or the device is lost.
+pub fn end_window_frame_present(frame: wgpu::SurfaceTexture) -> WindowFrame {
+    let Some(g) = gpu::get() else {
+        drop(frame);
+        return WindowFrame::default();
+    };
+    let mut frame = Some(frame);
+    let mut async_out = None;
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        replay::poll_present(&mut st);
+        let wid = st.window_canvas;
+        let (drew, opaque, needs_blit) = st
+            .canvases
+            .get(wid as usize)
+            .and_then(Option::as_ref)
+            .map(|c| {
+                let drew = c.current != 0;
+                let opaque = c.config.as_ref().is_some_and(|cfg| !cfg.premultiplied);
+                let needs_blit = drew && c.owned.as_ref().is_some_and(|o| o.0 == c.current);
+                (drew, opaque, needs_blit)
+            })
+            .unwrap_or((false, false, false));
+        if drew && !needs_blit && !gpu::is_lost() && st.replay.pending() {
+            let mut release = Vec::new();
+            for c in st.canvases.iter().flatten() {
+                if c.current != 0 && c.owned.as_ref().map(|o| o.0) != Some(c.current) {
+                    release.push(c.current);
+                    release.extend_from_slice(&c.direct_views);
+                }
+            }
+            replay::present(&mut st, g.as_ref(), release, frame.take().unwrap());
+            let State { canvases, slab, .. } = &mut *st;
+            for c in canvases.iter_mut().flatten() {
+                c.release_current(slab);
+            }
+            async_out = Some(WindowFrame { drew: true, opaque, blitted: false });
+        }
+    });
+    if let Some(out) = async_out {
+        WINDOW.with(|w| {
+            let mut w = w.borrow_mut();
+            w.drew = out.drew;
+            w.target = None;
+            if let Some(l) = &mut w.lazy {
+                l.attempted = false;
+            }
+        });
+        return out;
+    }
+    let out = end_window_frame();
+    if let Some(frame) = frame {
+        if out.drew && !gpu::is_lost() {
+            g.queue.present(frame);
+        }
+    }
+    out
+}
+
+/// Wait for any in-flight asynchronous frame presentation on the replay worker.
+pub fn wait_present() {
+    STATE.with(|s| replay::wait_present(&mut s.borrow_mut()));
+}
+
 /// A page can draw once at startup, from an input event, or after a loader
 /// completes without scheduling another animation frame. Such draws use an
 /// owned canvas until the host binds the next target and ends the frame.
@@ -689,6 +757,7 @@ pub fn window_canvas_size() -> Option<(u32, u32)> {
 /// Process completed GPU work (map callbacks, work-done); pages also poll on their own while
 /// they wait for something.
 pub fn poll() {
+    STATE.with(|s| replay::poll_present(&mut s.borrow_mut()));
     if let Some(g) = gpu::get() {
         let _ = g.device.poll(wgpu::PollType::Poll);
     }

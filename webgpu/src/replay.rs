@@ -26,6 +26,7 @@ pub(crate) struct Dispatcher {
     worker: Option<Worker>,
     unavailable: bool,
     progress: Progress,
+    present_in_flight: bool,
     // The page owns first-use clears until a successful flush acknowledges them.
     sent_clears: Vec<u32>,
     free_staging: Vec<Vec<u8>>,
@@ -35,19 +36,19 @@ pub(crate) struct Dispatcher {
 
 impl Dispatcher {
     pub(crate) fn pending(&self) -> bool {
-        self.progress != Progress::Idle
+        self.progress != Progress::Idle || self.present_in_flight
     }
 
     fn drain_recycled(&mut self) {
         let Some(w) = &self.worker else { return };
         while let Ok(r) = w.recycled.try_recv() {
-            if r.staging.capacity() > 0 && self.free_staging.len() < 4 {
+            if r.staging.capacity() > 0 && self.free_staging.len() < 32 {
                 self.free_staging.push(r.staging);
             }
-            if r.ops.capacity() > 0 && self.free_ops.len() < 4 {
+            if r.ops.capacity() > 0 && self.free_ops.len() < 32 {
                 self.free_ops.push(r.ops);
             }
-            if r.words.capacity() > 0 && self.free_words.len() < 4 {
+            if r.words.capacity() > 0 && self.free_words.len() < 32 {
                 self.free_words.push(r.words);
             }
         }
@@ -66,6 +67,7 @@ impl Dispatcher {
         // the loss, join the thread and handle future submissions inline.
         self.unavailable = true;
         self.progress = Progress::Idle;
+        self.present_in_flight = false;
         self.sent_clears.clear();
         self.free_staging.clear();
         self.free_ops.clear();
@@ -101,6 +103,7 @@ struct Recycled {
 struct Worker {
     jobs: SyncSender<Job>,
     done: Receiver<Reply>,
+    present_done: Receiver<PresentReply>,
     recycled: Receiver<Recycled>,
     thread: Option<JoinHandle<()>>,
 }
@@ -109,8 +112,10 @@ type Callback = Box<dyn FnOnce(&wgpu::Queue, Option<wgpu::SubmissionIndex>) + Se
 
 enum Job {
     Submit(Packet, Vec<Vec<u32>>),
+    SubmitOne(Packet, Vec<u32>),
     AfterSubmit(Packet, Callback),
     Flush(Packet, Vec<u32>),
+    Present(Packet, Vec<u32>, Option<wgpu::SurfaceTexture>),
     Snapshot,
     Resources(Vec<Change>),
     Stop,
@@ -189,7 +194,11 @@ struct Reply {
     clears: Vec<u32>,
 }
 
-fn send_recycled(tx: &SyncSender<Recycled>, st: &mut State, mut streams: Vec<Vec<u32>>) {
+struct PresentReply {
+    stats: Stats,
+}
+
+fn send_recycled(tx: &SyncSender<Recycled>, st: &mut State, words: Option<Vec<u32>>) {
     let staging = if st.writes.staging.is_empty()
         && st.writes.staging.capacity() > 0
         && st.writes.staging.capacity() <= 16 << 20
@@ -206,8 +215,7 @@ fn send_recycled(tx: &SyncSender<Recycled>, st: &mut State, mut streams: Vec<Vec
     } else {
         Vec::new()
     };
-    let words = streams
-        .pop()
+    let words = words
         .filter(|v| v.capacity() > 0 && v.capacity() <= 256 * 1024)
         .map(|mut v| {
             v.clear();
@@ -221,9 +229,10 @@ fn send_recycled(tx: &SyncSender<Recycled>, st: &mut State, mut streams: Vec<Vec
 
 impl Worker {
     fn start(g: gpu::Handle) -> Option<Self> {
-        let (jobs, rx) = mpsc::sync_channel(8);
+        let (jobs, rx) = mpsc::sync_channel(64);
         let (tx, done) = mpsc::channel();
-        let (recycle_tx, recycled) = mpsc::sync_channel(8);
+        let (present_tx, present_done) = mpsc::channel();
+        let (recycle_tx, recycled) = mpsc::sync_channel(64);
         let thread = thread::Builder::new()
             .name("webgpu-render".into())
             .spawn(move || {
@@ -237,10 +246,17 @@ impl Worker {
                             st.slab.apply(changes);
                             continue;
                         }
-                        Job::Submit(packet, streams) => {
+                        Job::Submit(packet, mut streams) => {
                             packet.apply(&mut st, &mut clears);
                             encode(&mut st, g.as_ref(), &streams, &mut clears);
-                            send_recycled(&recycle_tx, &mut st, streams);
+                            send_recycled(&recycle_tx, &mut st, streams.pop());
+                            st.stats.replay_ns += start.elapsed().as_nanos() as u64;
+                            continue;
+                        }
+                        Job::SubmitOne(packet, words) => {
+                            packet.apply(&mut st, &mut clears);
+                            encode(&mut st, g.as_ref(), std::slice::from_ref(&words), &mut clears);
+                            send_recycled(&recycle_tx, &mut st, Some(words));
                             st.stats.replay_ns += start.elapsed().as_nanos() as u64;
                             continue;
                         }
@@ -248,7 +264,7 @@ impl Worker {
                             packet.apply(&mut st, &mut clears);
                             let submission = flush_inline(&mut st, g.as_ref(), false);
                             register(&g.queue, submission);
-                            send_recycled(&recycle_tx, &mut st, Vec::new());
+                            send_recycled(&recycle_tx, &mut st, None);
                             st.stats.replay_ns += start.elapsed().as_nanos() as u64;
                             // The page can keep recording against the same canvas.
                             // Only a synchronous flush acknowledges the pending clears.
@@ -257,7 +273,7 @@ impl Worker {
                         Job::Flush(packet, release) => {
                             packet.apply(&mut st, &mut clears);
                             flush_inline(&mut st, g.as_ref(), false);
-                            send_recycled(&recycle_tx, &mut st, Vec::new());
+                            send_recycled(&recycle_tx, &mut st, None);
                             // Release direct swapchain references before the host can
                             // present or resize, even if the page never submits again.
                             for id in release {
@@ -265,6 +281,32 @@ impl Worker {
                             }
                             st.stats.replay_ns += start.elapsed().as_nanos() as u64;
                             mem::take(&mut clears)
+                        }
+                        Job::Present(packet, release, frame) => {
+                            packet.apply(&mut st, &mut clears);
+                            flush_inline(&mut st, g.as_ref(), false);
+                            send_recycled(&recycle_tx, &mut st, None);
+                            for id in release {
+                                st.slab.discard(id);
+                            }
+                            clears.clear();
+                            st.stats.replay_ns += start.elapsed().as_nanos() as u64;
+                            if let Some(frame) = frame {
+                                if !crate::gpu::is_lost() {
+                                    g.queue.present(frame);
+                                } else {
+                                    drop(frame);
+                                }
+                            }
+                            if present_tx
+                                .send(PresentReply {
+                                    stats: mem::take(&mut st.stats),
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
                         }
                         Job::Snapshot => Vec::new(),
                     };
@@ -283,6 +325,7 @@ impl Worker {
         Some(Self {
             jobs,
             done,
+            present_done,
             recycled,
             thread: Some(thread),
         })
@@ -324,6 +367,20 @@ fn enqueue(st: &mut State, streams: &mut Vec<Vec<u32>>) -> bool {
     true
 }
 
+fn enqueue_one(st: &mut State, words: Vec<u32>) -> Result<(), Vec<u32>> {
+    let job = Job::SubmitOne(Packet::take(st), words);
+    if let Err(job) = st.replay.send(job) {
+        let Job::SubmitOne(packet, original) = *job else {
+            unreachable!()
+        };
+        packet.restore(st);
+        return Err(original);
+    }
+    st.replay.progress = Progress::Encoding;
+    st.stats.async_submits += 1;
+    Ok(())
+}
+
 pub(crate) fn submit(st: &mut State, g: &Gpu, streams: &mut Vec<Vec<u32>>) {
     // Upload deduplication needs immediate buffer-write feedback, and GPU
     // timestamp queries and page error scopes are local to their owner.
@@ -340,6 +397,28 @@ pub(crate) fn submit(st: &mut State, g: &Gpu, streams: &mut Vec<Vec<u32>>) {
         flush(st);
     }
     encode(st, g, streams, &mut Vec::new());
+}
+
+pub(crate) fn submit_one(st: &mut State, g: &Gpu, mut words: Vec<u32>) {
+    if crate::submit_mode() == SubmitMode::Threaded
+        && !st.tuned
+        && st.timer.is_none()
+        && !gpu::has_scope()
+        && st.replay.ready()
+    {
+        match enqueue_one(st, words) {
+            Ok(()) => return,
+            Err(original) => words = original,
+        }
+    }
+    if st.replay.pending() {
+        flush(st);
+    }
+    encode(st, g, std::slice::from_ref(&words), &mut Vec::new());
+    if words.capacity() > 0 && words.capacity() <= 256 * 1024 {
+        words.clear();
+        st.command_words = words;
+    }
 }
 
 /// Flush all earlier commands and register the observer before later work.
@@ -389,6 +468,125 @@ fn enqueue_callback(st: &mut State, register: Callback) -> Result<(), Callback> 
     Ok(())
 }
 
+fn merge_stats(dst: &mut Stats, src: Stats) {
+    dst.replay_ns += src.replay_ns;
+    dst.replay_stage_ns += src.write_ns;
+    dst.replay_queue_ns += src.submit_ns;
+    dst.upload_bytes += src.upload_bytes;
+    dst.upload_ops += src.upload_ops;
+    dst.draws += src.draws;
+    dst.bundle_draws += src.bundle_draws;
+    dst.cached_draws += src.cached_draws;
+    dst.bundle_builds += src.bundle_builds;
+    dst.passes += src.passes;
+    dst.submits += src.submits;
+    #[cfg(feature = "native-raster")]
+    dst.raster.add(src.raster);
+}
+
+pub(crate) fn poll_present(st: &mut State) {
+    if !st.replay.present_in_flight {
+        return;
+    }
+    let reply = match st.replay.worker.as_ref().map(|w| w.present_done.try_recv()) {
+        Some(Ok(reply)) => reply,
+        Some(Err(mpsc::TryRecvError::Empty)) => return,
+        Some(Err(mpsc::TryRecvError::Disconnected)) | None => {
+            st.replay.failed();
+            return;
+        }
+    };
+    st.replay.present_in_flight = false;
+    merge_stats(&mut st.stats, reply.stats);
+    st.replay.drain_recycled();
+}
+
+pub(crate) fn wait_present(st: &mut State) {
+    if !st.replay.present_in_flight {
+        return;
+    }
+    let reply = match st.replay.worker.as_ref().map(|w| w.present_done.try_recv()) {
+        Some(Ok(reply)) => reply,
+        Some(Err(mpsc::TryRecvError::Empty)) => {
+            let start = Instant::now();
+            let received = st
+                .replay
+                .worker
+                .as_ref()
+                .and_then(|w| w.present_done.recv().ok());
+            let wait = start.elapsed().as_nanos() as u64;
+            let Some(reply) = received else {
+                st.replay.failed();
+                return;
+            };
+            st.stats.replay_wait_ns += wait;
+            st.stats.submit_ns += wait;
+            reply
+        }
+        Some(Err(mpsc::TryRecvError::Disconnected)) | None => {
+            st.replay.failed();
+            return;
+        }
+    };
+    st.replay.present_in_flight = false;
+    merge_stats(&mut st.stats, reply.stats);
+    st.replay.drain_recycled();
+}
+
+fn enqueue_present(
+    st: &mut State,
+    release: Vec<u32>,
+    frame: Option<wgpu::SurfaceTexture>,
+) -> Result<(), Option<wgpu::SurfaceTexture>> {
+    let packet = Packet::take(st);
+    st.replay.sent_clears.clear();
+    st.replay.progress = Progress::Idle;
+    if let Err(job) = st.replay.send(Job::Present(packet, release, frame)) {
+        let Job::Present(packet, _, frame) = *job else {
+            unreachable!()
+        };
+        packet.restore(st);
+        return Err(frame);
+    }
+    st.replay.present_in_flight = true;
+    Ok(())
+}
+
+pub(crate) fn present(
+    st: &mut State,
+    g: &Gpu,
+    release: Vec<u32>,
+    frame: wgpu::SurfaceTexture,
+) {
+    if st.replay.present_in_flight {
+        wait_present(st);
+    }
+    if st.replay.worker.is_none() {
+        flush_inline(st, g, true);
+        if !gpu::is_lost() {
+            g.queue.present(frame);
+        }
+        return;
+    }
+    if st.writes.belt_active {
+        let encoder = frame_encoder(&mut st.frame, g);
+        st.writes
+            .belt
+            .as_mut()
+            .unwrap()
+            .finish_and_recall_on_submit(encoder);
+        st.writes.belt_active = false;
+    }
+    if let Err(frame) = enqueue_present(st, release, Some(frame)) {
+        flush_inline(st, g, true);
+        if let Some(frame) = frame {
+            if !gpu::is_lost() {
+                g.queue.present(frame);
+            }
+        }
+    }
+}
+
 fn join(st: &mut State, job: Job) -> Option<Vec<u32>> {
     let start = Instant::now();
     if let Err(job) = st.replay.send(job) {
@@ -400,6 +598,19 @@ fn join(st: &mut State, job: Job) -> Option<Vec<u32>> {
         }
         return None;
     }
+    if st.replay.present_in_flight {
+        let Some(PresentReply { stats }) = st
+            .replay
+            .worker
+            .as_ref()
+            .and_then(|w| w.present_done.recv().ok())
+        else {
+            st.replay.failed();
+            return None;
+        };
+        st.replay.present_in_flight = false;
+        merge_stats(&mut st.stats, stats);
+    }
     let Some(Reply { stats, clears }) = st.replay.worker.as_ref().and_then(|w| w.done.recv().ok())
     else {
         st.replay.failed();
@@ -408,19 +619,7 @@ fn join(st: &mut State, job: Job) -> Option<Vec<u32>> {
     let wait = start.elapsed().as_nanos() as u64;
     st.stats.replay_wait_ns += wait;
     st.stats.submit_ns += wait;
-    st.stats.replay_ns += stats.replay_ns;
-    st.stats.replay_stage_ns += stats.write_ns;
-    st.stats.replay_queue_ns += stats.submit_ns;
-    st.stats.upload_bytes += stats.upload_bytes;
-    st.stats.upload_ops += stats.upload_ops;
-    st.stats.draws += stats.draws;
-    st.stats.bundle_draws += stats.bundle_draws;
-    st.stats.cached_draws += stats.cached_draws;
-    st.stats.bundle_builds += stats.bundle_builds;
-    st.stats.passes += stats.passes;
-    st.stats.submits += stats.submits;
-    #[cfg(feature = "native-raster")]
-    st.stats.raster.add(stats.raster);
+    merge_stats(&mut st.stats, stats);
     Some(clears)
 }
 
@@ -429,6 +628,7 @@ fn join(st: &mut State, job: Job) -> Option<Vec<u32>> {
 /// uploads or an acquired canvas still require the ordinary boundary.
 pub(crate) fn frame_submitted(st: &State) -> bool {
     st.replay.progress == Progress::FlushQueued
+        && !st.replay.present_in_flight
         && st.replay.sent_clears.is_empty()
         && st.writes.ops.is_empty()
         && st.frame.is_none()
@@ -440,7 +640,10 @@ pub(crate) fn frame_submitted(st: &State) -> bool {
 
 /// Inspect the counters without making an observable queue submission.
 pub(crate) fn snapshot(st: &mut State) {
-    if st.replay.pending() {
+    poll_present(st);
+    if st.replay.progress == Progress::Idle {
+        wait_present(st);
+    } else {
         join(st, Job::Snapshot);
     }
 }
@@ -620,15 +823,18 @@ fn encode(st: &mut State, g: &Gpu, streams: &[Vec<u32>], pending: &mut Vec<u32>)
 mod tests {
     use super::*;
     use std::sync::mpsc::Sender;
+    use std::time::Duration;
 
-    fn page() -> (State, Receiver<Job>, Sender<Reply>) {
+    fn page() -> (State, Receiver<Job>, Sender<Reply>, Sender<PresentReply>) {
         let mut st = State::default();
-        let (jobs, rx) = mpsc::sync_channel(8);
+        let (jobs, rx) = mpsc::sync_channel(64);
         let (tx, done) = mpsc::channel();
-        let (_rtx, recycled) = mpsc::sync_channel(8);
+        let (present_tx, present_done) = mpsc::channel();
+        let (_rtx, recycled) = mpsc::sync_channel(64);
         st.replay.worker = Some(Worker {
             jobs,
             done,
+            present_done,
             recycled,
             thread: None,
         });
@@ -636,12 +842,12 @@ mod tests {
         canvas.current = 17;
         canvas.pending_clear = true;
         st.canvases.push(Some(canvas));
-        (st, rx, tx)
+        (st, rx, tx, present_tx)
     }
 
     #[test]
     fn rejected_submit_returns_the_unstarted_work_for_inline_encoding() {
-        let (mut st, rx, _tx) = page();
+        let (mut st, rx, _tx, _ptx) = page();
         drop(rx);
         st.writes.staging = vec![1, 2, 3, 4];
         st.writes.ops.push((42, 0, 0, 4));
@@ -659,8 +865,25 @@ mod tests {
     }
 
     #[test]
+    fn rejected_submit_one_returns_words_and_packet() {
+        let (mut st, rx, _tx, _ptx) = page();
+        drop(rx);
+        st.writes.staging = vec![1, 2, 3, 4];
+        st.writes.ops.push((42, 0, 0, 4));
+        st.pending_uploads = true;
+        let (result, error) = gpu::capture(|| enqueue_one(&mut st, vec![7, 8, 9]));
+        assert!(error.is_some());
+        assert_eq!(result, Err(vec![7, 8, 9]));
+        assert!(!st.replay.pending() && !st.replay.ready());
+        assert_eq!(st.stats.async_submits, 0);
+        assert_eq!(st.writes.staging, [1, 2, 3, 4]);
+        assert_eq!(st.writes.ops, [(42, 0, 0, 4)]);
+        assert!(st.pending_uploads);
+    }
+
+    #[test]
     fn callbacks_queue_in_order_without_an_ack_or_a_second_clear() {
-        let (mut st, rx, _tx) = page();
+        let (mut st, rx, _tx, _ptx) = page();
         assert!(enqueue(&mut st, &mut vec![vec![1]]));
         st.writes.staging = vec![4; 4];
         st.writes.ops.push((1, 0, 0, 4));
@@ -687,12 +910,15 @@ mod tests {
 
     #[test]
     fn only_an_already_submitted_offscreen_turn_can_skip_the_join() {
-        let (mut st, _rx, _tx) = page();
+        let (mut st, _rx, _tx, _ptx) = page();
         st.canvases.clear();
         assert!(enqueue(&mut st, &mut Vec::new()));
         assert!(!frame_submitted(&st));
         assert!(enqueue_callback(&mut st, Box::new(|_, _| {})).is_ok());
         assert!(frame_submitted(&st));
+        st.replay.present_in_flight = true;
+        assert!(!frame_submitted(&st));
+        st.replay.present_in_flight = false;
         st.pending_uploads = true;
         assert!(!frame_submitted(&st));
         st.pending_uploads = false;
@@ -710,7 +936,7 @@ mod tests {
 
     #[test]
     fn rejected_callback_returns_the_registration_and_its_writes() {
-        let (mut st, rx, _tx) = page();
+        let (mut st, rx, _tx, _ptx) = page();
         assert!(enqueue(&mut st, &mut Vec::new()));
         drop(rx);
         st.writes.staging = vec![5; 4];
@@ -726,7 +952,7 @@ mod tests {
 
     #[test]
     fn rejected_flush_preserves_both_old_and_new_canvas_state() {
-        let (mut st, rx, _tx) = page();
+        let (mut st, rx, _tx, _ptx) = page();
         assert!(enqueue(&mut st, &mut Vec::new()));
         drop(rx);
         // Another canvas acquired its target between submit and flush.
@@ -749,7 +975,7 @@ mod tests {
 
     #[test]
     fn interrupted_flush_keeps_unconfirmed_clears() {
-        let (mut st, rx, tx) = page();
+        let (mut st, rx, tx, _ptx) = page();
         assert!(enqueue(&mut st, &mut vec![vec![123]]));
         // The worker accepted the commands but stopped before replying.
         drop(tx);
@@ -763,7 +989,7 @@ mod tests {
 
     #[test]
     fn only_flush_acknowledges_a_clear_once_per_batch() {
-        let (mut st, rx, tx) = page();
+        let (mut st, rx, tx, _ptx) = page();
         for expected in [vec![17], vec![]] {
             assert!(enqueue(&mut st, &mut Vec::new()));
             let Ok(Job::Submit(packet, _)) = rx.recv() else {
@@ -784,5 +1010,172 @@ mod tests {
         acknowledge();
         flush(&mut st);
         assert!(!st.canvases[0].as_ref().unwrap().pending_clear);
+    }
+
+    #[test]
+    fn async_present_and_poll_present_drain_reply_and_merge_stats() {
+        let (mut st, rx, _tx, ptx) = page();
+        assert!(enqueue_one(&mut st, vec![10, 20]).is_ok());
+        assert!(enqueue_present(&mut st, vec![17, 18], None).is_ok());
+        assert!(st.replay.present_in_flight);
+        assert!(st.replay.progress == Progress::Idle);
+        assert!(st.replay.pending());
+        assert!(st.replay.sent_clears.is_empty());
+
+        let Job::SubmitOne(sub_pkt, words) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(sub_pkt.clears, [17]);
+        assert_eq!(words, [10, 20]);
+        let Job::Present(pres_pkt, release, frame) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(pres_pkt.clears.is_empty());
+        assert_eq!(release, [17, 18]);
+        assert!(frame.is_none());
+
+        // Non-blocking poll leaves present_in_flight set while reply is pending.
+        poll_present(&mut st);
+        assert!(st.replay.present_in_flight);
+        assert!(st.replay.pending());
+
+        ptx.send(PresentReply {
+            stats: Stats {
+                draws: 7,
+                submits: 1,
+                replay_ns: 500,
+                write_ns: 100,
+                submit_ns: 200,
+                ..Stats::default()
+            },
+        })
+        .unwrap();
+        poll_present(&mut st);
+        assert!(!st.replay.present_in_flight);
+        assert!(!st.replay.pending());
+        assert_eq!(st.stats.draws, 7);
+        assert_eq!(st.stats.submits, 1);
+        assert_eq!(st.stats.replay_ns, 500);
+        assert_eq!(st.stats.replay_stage_ns, 100);
+        assert_eq!(st.stats.replay_queue_ns, 200);
+        assert_eq!(st.stats.replay_wait_ns, 0);
+    }
+
+    #[test]
+    fn wait_present_with_next_frame_submit_one_queued_behind_present() {
+        let (mut st, rx, _tx, ptx) = page();
+        assert!(enqueue_one(&mut st, vec![1]).is_ok());
+        assert!(enqueue_present(&mut st, vec![17], None).is_ok());
+        // Frame N+1 enqueues work behind Frame N's Job::Present.
+        assert!(enqueue_one(&mut st, vec![2, 3]).is_ok());
+        assert!(st.replay.present_in_flight);
+        assert!(st.replay.progress == Progress::Encoding);
+
+        assert!(matches!(rx.try_recv(), Ok(Job::SubmitOne(_, w)) if w == [1]));
+        assert!(matches!(rx.try_recv(), Ok(Job::Present(_, r, None)) if r == [17]));
+        assert!(matches!(rx.try_recv(), Ok(Job::SubmitOne(_, w)) if w == [2, 3]));
+
+        // Fast path: reply already queued records 0 wait.
+        ptx.send(PresentReply {
+            stats: Stats {
+                draws: 3,
+                ..Stats::default()
+            },
+        })
+        .unwrap();
+        wait_present(&mut st);
+        assert!(!st.replay.present_in_flight);
+        assert!(st.replay.progress == Progress::Encoding);
+        assert!(st.replay.pending());
+        assert_eq!(st.stats.draws, 3);
+        assert_eq!(st.stats.replay_wait_ns, 0);
+
+        // Blocking path: reply arrives after try_recv sees Empty and records wait time.
+        assert!(enqueue_present(&mut st, vec![19], None).is_ok());
+        assert!(matches!(rx.try_recv(), Ok(Job::Present(_, r, None)) if r == [19]));
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(5));
+            ptx.send(PresentReply {
+                stats: Stats {
+                    draws: 5,
+                    ..Stats::default()
+                },
+            })
+            .unwrap();
+        });
+        wait_present(&mut st);
+        sender.join().unwrap();
+        assert!(!st.replay.present_in_flight);
+        assert!(!st.replay.pending());
+        assert_eq!(st.stats.draws, 8);
+        assert!(st.stats.replay_wait_ns > 0);
+        assert!(st.stats.submit_ns >= st.stats.replay_wait_ns);
+    }
+
+    #[test]
+    fn flush_and_snapshot_drain_present_and_done_replies_in_order() {
+        // 1. snapshot() while Idle + present_in_flight drains present_done without Job::Snapshot.
+        let (mut st, rx, _tx, ptx) = page();
+        assert!(enqueue_present(&mut st, vec![17], None).is_ok());
+        assert!(matches!(rx.try_recv(), Ok(Job::Present(..))));
+        ptx.send(PresentReply {
+            stats: Stats {
+                draws: 4,
+                ..Stats::default()
+            },
+        })
+        .unwrap();
+        snapshot(&mut st);
+        assert!(rx.try_recv().is_err());
+        assert!(!st.replay.present_in_flight);
+        assert_eq!(st.stats.draws, 4);
+
+        // 2. flush() with present_in_flight + Frame N+1 SubmitOne drains present_done before done.
+        let (mut st, rx, tx, ptx) = page();
+        assert!(enqueue_present(&mut st, vec![17], None).is_ok());
+        assert!(enqueue_one(&mut st, vec![9]).is_ok());
+        let worker = thread::spawn(move || {
+            assert!(matches!(rx.recv(), Ok(Job::Present(..))));
+            assert!(matches!(rx.recv(), Ok(Job::SubmitOne(..))));
+            assert!(matches!(rx.recv(), Ok(Job::Flush(..))));
+            ptx.send(PresentReply {
+                stats: Stats {
+                    passes: 2,
+                    ..Stats::default()
+                },
+            })
+            .unwrap();
+            tx.send(Reply {
+                stats: Stats {
+                    passes: 5,
+                    ..Stats::default()
+                },
+                clears: vec![],
+            })
+            .unwrap();
+        });
+        flush(&mut st);
+        worker.join().unwrap();
+        assert!(!st.replay.present_in_flight);
+        assert!(!st.replay.pending());
+        assert_eq!(st.stats.passes, 7);
+        assert!(!st.canvases[0].as_ref().unwrap().pending_clear);
+    }
+
+    #[test]
+    fn rejected_present_restores_packet_and_marks_worker_failed() {
+        let (mut st, rx, _tx, _ptx) = page();
+        assert!(enqueue_one(&mut st, vec![1]).is_ok());
+        drop(rx);
+        st.writes.staging = vec![9, 8, 7, 6];
+        st.writes.ops.push((3, 0, 0, 4));
+        st.pending_uploads = true;
+        let (result, error) = gpu::capture(|| enqueue_present(&mut st, vec![17], None));
+        assert!(result.is_err() && error.is_some());
+        assert!(!st.replay.present_in_flight);
+        assert!(!st.replay.pending() && !st.replay.ready());
+        assert_eq!(st.writes.staging, [9, 8, 7, 6]);
+        assert_eq!(st.writes.ops, [(3, 0, 0, 4)]);
+        assert!(st.pending_uploads);
     }
 }

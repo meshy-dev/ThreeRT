@@ -162,10 +162,25 @@ async function linkEntry(path: string, base: string, opts: EntryOptions, vite?: 
     html = /<(head|body)[\s>]/i.test(html) ? `<html>${html}</html>` : `<html><head></head><body>${html}</body></html>`;
   }
   const shim = join(root, "webgpu/entry/renderer.ts");
+  const reservedGlobals =
+    "window,self,top,parent,frames,origin,closed,name,open,close,stop,focus,blur," +
+    "scrollX,scrollY,pageXOffset,pageYOffset,screenX,screenY,innerWidth,innerHeight," +
+    "outerWidth,outerHeight,devicePixelRatio,isSecureContext,location,history," +
+    "navigator,screen,localStorage,sessionStorage,Storage,performance,console," +
+    "document,alert,confirm,prompt,postMessage,matchMedia,print,scrollTo,scroll,scrollBy";
   const bundle = await build({
-    // Import for side effects. Wrapping the linked module in an async function
-    // permits top-level await renderer.init() in the original application.
-    stdin: { contents: "import " + JSON.stringify(join(root, "webgpu/entry/platform.ts")) + "; import " + JSON.stringify(path), resolveDir: dirname(path) },
+    // Keep Three.js, platform, and renderer declarations at top-level script
+    // scope rather than wrapping the entire bundle in an async IIFE (which
+    // puts every module binding into a giant V8 FunctionContext and blocks
+    // constant folding). Loading the entry via import() preserves top-level
+    // await support in both JSC and V8 classic script evaluation.
+    stdin: {
+      contents:
+        "if(!globalThis)__native.sys._r(" + reservedGlobals + ");\n" +
+        "import " + JSON.stringify(join(root, "webgpu/entry/platform.ts")) + ";\n" +
+        "__native.sys._run=()=>import(" + JSON.stringify(path) + ");",
+      resolveDir: dirname(path),
+    },
     bundle: true, format: "esm", platform: "browser", target: "es2022",
     outfile: "sample.js", minify: true, write: false, metafile: true,
     loader: { ".glb": "binary", ".png": "dataurl", ".jpg": "dataurl", ".jpeg": "dataurl", ".webp": "dataurl",
@@ -221,6 +236,6 @@ async function linkEntry(path: string, base: string, opts: EntryOptions, vite?: 
   }
   const page = { files: collectAssets(base, opts, vite), html, css: vite?.css ?? css, documentURL };
   const source = bundle.outputFiles.find(file => file.path.endsWith(".js"))!.text;
-  return "Object.assign(__native.sys," + JSON.stringify(page) + ");\n(async()=>{\n" + source +
-    "\n__native.sys.documentReady();\n})().catch(e=>{ console.error('native entry failed', e, e.stack); __native.sys.exit(1); });\n";
+  return "Object.assign(__native.sys," + JSON.stringify(page) + ");\n" + source +
+    "\n__native.sys._run().then(()=>{ __native.sys.documentReady(); },e=>{ console.error('native entry failed', e, e.stack); __native.sys.exit(1); });\n";
 }

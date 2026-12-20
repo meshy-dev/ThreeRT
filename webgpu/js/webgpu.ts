@@ -13,6 +13,10 @@ import { surfaces, type CanvasHost } from "../../runtime/js/shared/surfaces.ts";
 
 const g = globalThis as any;
 let N: any;
+let hasSubmitOne = false;
+let hasWriteBuffers = false;
+let hasWriteBuffersSubmitOne = false;
+let hasCreateDefaultView = false;
 
 // -------------------------------------------------------------------------------------- constants
 
@@ -94,22 +98,25 @@ const released: number[] = [];
 const registry = typeof FinalizationRegistry === "function" ? new FinalizationRegistry<number>((id) => { released.push(id); }) : null;
 function flushReleased() {
   if (!released.length) return;
-  if (recordings.size) {
+  if (activeStreams.length) {
     // A nested submit can run between another encoder's begin and submit.
     // Its live words include all referenced IDs, even in native draw lists.
     // A matching literal only defers that release until the stream retires.
     // The usual single-encoder path never scans or allocates this set.
     const ready = new Set(released);
-    for (const s of recordings) {
+    for (let k = 0; k < activeStreams.length && ready.size; k++) {
+      const s = activeStreams[k];
       for (let i = 0; i < s.n && ready.size; i++) ready.delete(s.u[i]);
     }
     if (!ready.size) return;
+    if (wbOps) flushWriteBatch();
     N.release(Array.from(ready), ready.size);
     let keep = 0;
     for (const id of released) if (!ready.has(id)) released[keep++] = id;
     released.length = keep;
     return;
   }
+  if (wbOps) flushWriteBatch();
   N.release(released, released.length);
   released.length = 0;
 }
@@ -155,6 +162,7 @@ class GPURayScene extends GPUObjectBase {
   }
   reconstruct(color: GPUTexture, output: GPUTexture, depth: GPUTexture, normals: GPUTexture,
       velocity: GPUTexture | undefined, movement: GPUBuffer | undefined, specular: GPUTexture | undefined, camera: Float32Array) {
+    if (wbOps) flushWriteBatch();
     return JSON.parse(N.reconstruct(this._id, color._id, output._id, depth._id, normals._id,
       velocity?._id ?? 0, movement?._id ?? 0, specular?._id ?? 0, camera));
   }
@@ -191,6 +199,7 @@ class GPURayScene extends GPUObjectBase {
   }
 
   build(): number {
+    if (wbOps) flushWriteBatch();
     const result = this.updates.build((words, used, sections) =>
       N.buildRayScene(this._id, words, used, sections, sections?.length ?? 0, N.rayRefit));
     N.profileScene?.(false);
@@ -199,6 +208,7 @@ class GPURayScene extends GPUObjectBase {
 
   destroy() {
     if (!this._id) return;
+    if (wbOps) flushWriteBatch();
     registry?.unregister(this);
     N.release([this._id], 1);
     this._id = 0;
@@ -243,22 +253,23 @@ function pollTick() {
 // -------------------------------------------------------------------------------------- command streams
 
 class Stream {
-  u: Uint32Array; f: Float32Array; i: Int32Array; n = 0;
+  u: Uint32Array; f: Float32Array; n = 0;
   commandId = 0;
   owner: GPUCommandEncoder | GPUCommandBuffer | null = null;
   queued = false;
-  constructor(cap = 2048) { this.u = new Uint32Array(cap); this.f = new Float32Array(this.u.buffer); this.i = new Int32Array(this.u.buffer); }
+  active = false;
+  constructor(cap = 2048) { this.u = new Uint32Array(cap); this.f = new Float32Array(this.u.buffer); }
   grow(k: number) {
     const u = new Uint32Array(Math.max(this.u.length * 2, this.n + k + 64));
     u.set(this.u.subarray(0, this.n));
-    this.u = u; this.f = new Float32Array(u.buffer); this.i = new Int32Array(u.buffer);
+    this.u = u; this.f = new Float32Array(u.buffer);
   }
   /** append raw words (bundles) */
   append(w: Uint32Array) { if (this.n + w.length > this.u.length) this.grow(w.length); this.u.set(w, this.n); this.n += w.length; }
 }
 const streamPool: Stream[] = [];
 const takeStream = () => streamPool.pop() ?? new Stream();
-function giveStream(s: Stream) { s.n = s.commandId = 0; s.owner = null; if (streamPool.length < 8 && s.u.length <= 1 << 20) streamPool.push(s); }
+function giveStream(s: Stream) { s.n = s.commandId = 0; s.owner = null; s.active = false; if (streamPool.length < 8 && s.u.length <= 1 << 20) streamPool.push(s); }
 
 // The lifetime token follows an encoder into its one command buffer. The
 // stream holds only numeric words, so it cannot keep its owner alive. An
@@ -266,9 +277,20 @@ function giveStream(s: Stream) { s.n = s.commandId = 0; s.owner = null; if (stre
 // Registration in FinalizationRegistry is deferred to a microtask so normal
 // same-turn createCommandEncoder -> finish -> submit lifecycles avoid any
 // register/unregister churn or token allocation.
-const recordings = new Set<Stream>();
+const activeStreams: Stream[] = [];
+function removeActiveStream(s: Stream) {
+  if (!s.active) return;
+  s.active = false;
+  const last = activeStreams.length - 1;
+  if (last < 0) return;
+  if (activeStreams[last] === s) { activeStreams.pop(); return; }
+  const idx = activeStreams.indexOf(s);
+  if (idx >= 0) { activeStreams[idx] = activeStreams[last]; activeStreams.pop(); }
+}
+const deferTrack = typeof g.queueMicrotask === "function" && typeof FinalizationRegistry === "function"
+  && Function.prototype.toString.call(FinalizationRegistry).includes("[native code]");
 const abandoned = typeof FinalizationRegistry === "function" ? new FinalizationRegistry<Stream>((s) => {
-  recordings.delete(s);
+  removeActiveStream(s);
   if (s.commandId) released.push(s.commandId);
 }) : null;
 const pendingTrack: Stream[] = [];
@@ -280,7 +302,7 @@ function flushPendingTracks() {
     s.queued = false;
     const owner = s.owner;
     s.owner = null;
-    if (owner && abandoned && recordings.has(s)) {
+    if (owner && abandoned && s.active) {
       const token = {};
       owner._token = token;
       abandoned.register(token, s, token);
@@ -289,17 +311,22 @@ function flushPendingTracks() {
   pendingTrack.length = 0;
 }
 function trackStream(s: Stream, owner: GPUCommandEncoder) {
-  recordings.add(s);
+  s.active = true;
+  activeStreams.push(s);
   if (!abandoned) return;
+  if (!deferTrack) {
+    const token = {};
+    owner._token = token;
+    abandoned.register(token, s, token);
+    return;
+  }
   s.owner = owner;
   if (!s.queued) {
     s.queued = true;
     pendingTrack.push(s);
     if (!trackScheduled) {
       trackScheduled = true;
-      const qm = g.queueMicrotask;
-      if (typeof qm === "function") qm(flushPendingTracks);
-      else Promise.resolve().then(flushPendingTracks);
+      g.queueMicrotask(flushPendingTracks);
     }
   }
 }
@@ -322,7 +349,7 @@ function retireStream(s: Stream, token?: object) {
       s.queued = false;
     }
   }
-  recordings.delete(s);
+  removeActiveStream(s);
   giveStream(s);
 }
 
@@ -330,7 +357,11 @@ const vu32 = (v: any) => (v === undefined ? NONE : v >>> 0);
 
 function colorOf(c: any): [number, number, number, number] {
   if (!c) return [0, 0, 0, 0];
-  if (Array.isArray(c) || ArrayBuffer.isView(c as any)) return [+c[0] || 0, +c[1] || 0, +c[2] || 0, +c[3] || 0];
+  if (c.r !== undefined) return [+c.r || 0, +c.g || 0, +c.b || 0, +c.a || 0];
+  if (Array.isArray(c) || ArrayBuffer.isView(c)) {
+    const seq = c as ArrayLike<number>;
+    return [+seq[0] || 0, +seq[1] || 0, +seq[2] || 0, +seq[3] || 0];
+  }
   return [+c.r || 0, +c.g || 0, +c.b || 0, +c.a || 0];
 }
 function originOf(o: any): [number, number, number] {
@@ -343,7 +374,7 @@ function extentOf(e: any): [number, number, number] {
   return [e.width >>> 0, e.height === undefined ? 1 : e.height >>> 0, e.depthOrArrayLayers === undefined ? 1 : e.depthOrArrayLayers >>> 0];
 }
 const aspectCode = (a: any) => (a === "stencil-only" ? 1 : a === "depth-only" ? 2 : 0);
-const viewId = (v: any) => (v instanceof GPUTexture ? v.createView()._id : v ? v._id : 0);
+const viewId = (v: any) => (v ? (v instanceof GPUTexture ? v.createView()._id : v._id) : 0);
 
 // -------------------------------------------------------------------------------------- pass encoders
 
@@ -356,13 +387,20 @@ class RenderCommands {
     const s = this._s; if (s.n + 2 > s.u.length) s.grow(2);
     const u = s.u, n = s.n; u[n] = OP.SET_PIPELINE; u[n + 1] = p._id; s.n = n + 2;
   }
-  setBindGroup(index: number, bg: GPUBindGroup | null, offsets?: any, start?: number, length?: number) {
-    let k = 0;
-    if (offsets) { k = length !== undefined ? length >>> 0 : offsets.length - (start ?? 0); }
-    const s = this._s; if (s.n + 4 + k > s.u.length) s.grow(4 + k);
+  setBindGroup(index: number, bg: GPUBindGroup | null, offsets?: any, offStart?: number, offLen?: number) {
+    const s = this._s;
+    if (offsets === undefined) {
+      if (s.n + 4 > s.u.length) s.grow(4);
+      const u = s.u, n = s.n;
+      u[n] = OP.SET_BIND_GROUP; u[n + 1] = index >>> 0; u[n + 2] = bg ? bg._id : 0; u[n + 3] = 0;
+      s.n = n + 4;
+      return;
+    }
+    const k = offsets ? (offLen !== undefined ? offLen >>> 0 : offsets.length - (offStart ?? 0)) : 0;
+    if (s.n + 4 + k > s.u.length) s.grow(4 + k);
     const u = s.u; let n = s.n;
     u[n++] = OP.SET_BIND_GROUP; u[n++] = index >>> 0; u[n++] = bg ? bg._id : 0; u[n++] = k;
-    if (k) { const o = start ?? 0; for (let j = 0; j < k; j++) u[n++] = offsets[o + j] >>> 0; }
+    if (k) { const o = offStart ?? 0; for (let j = 0; j < k; j++) u[n++] = offsets[o + j] >>> 0; }
     s.n = n;
   }
   setVertexBuffer(slot: number, b: GPUBuffer | null, offset = 0, size?: number) {
@@ -379,7 +417,7 @@ class RenderCommands {
   }
   drawIndexed(indexCount: number, instanceCount = 1, firstIndex = 0, baseVertex = 0, firstInstance = 0) {
     const s = this._s; if (s.n + 6 > s.u.length) s.grow(6);
-    const u = s.u, n = s.n; u[n] = OP.DRAW_INDEXED; u[n + 1] = indexCount >>> 0; u[n + 2] = instanceCount >>> 0; u[n + 3] = firstIndex >>> 0; s.i[n + 4] = baseVertex | 0; u[n + 5] = firstInstance >>> 0; s.n = n + 6;
+    const u = s.u, n = s.n; u[n] = OP.DRAW_INDEXED; u[n + 1] = indexCount >>> 0; u[n + 2] = instanceCount >>> 0; u[n + 3] = firstIndex >>> 0; u[n + 4] = baseVertex | 0; u[n + 5] = firstInstance >>> 0; s.n = n + 6;
   }
   drawIndirect(b: GPUBuffer, offset: number) { this._op2(OP.DRAW_INDIRECT, b._id, offset >>> 0); }
   drawIndexedIndirect(b: GPUBuffer, offset: number) { this._op2(OP.DRAW_INDEXED_INDIRECT, b._id, offset >>> 0); }
@@ -485,13 +523,34 @@ export class GPUComputePassEncoder {
   /** @internal */ _ended = false;
   label = "";
   /** @internal */ constructor(enc: GPUCommandEncoder) { this._enc = enc; this._s = enc._s; }
-  setPipeline(p: GPUComputePipeline) { RenderCommands.prototype.setPipeline.call(this as any, p as any); }
-  setBindGroup(index: number, bg: GPUBindGroup | null, offsets?: any, start?: number, length?: number) { RenderCommands.prototype.setBindGroup.call(this as any, index, bg, offsets, start, length); }
+  setPipeline(p: GPUComputePipeline) {
+    const s = this._s; if (s.n + 2 > s.u.length) s.grow(2);
+    const u = s.u, n = s.n; u[n] = OP.SET_PIPELINE; u[n + 1] = p._id; s.n = n + 2;
+  }
+  setBindGroup(index: number, bg: GPUBindGroup | null, offsets?: any, offStart?: number, offLen?: number) {
+    const s = this._s;
+    if (offsets === undefined) {
+      if (s.n + 4 > s.u.length) s.grow(4);
+      const u = s.u, n = s.n;
+      u[n] = OP.SET_BIND_GROUP; u[n + 1] = index >>> 0; u[n + 2] = bg ? bg._id : 0; u[n + 3] = 0;
+      s.n = n + 4;
+      return;
+    }
+    const k = offsets ? (offLen !== undefined ? offLen >>> 0 : offsets.length - (offStart ?? 0)) : 0;
+    if (s.n + 4 + k > s.u.length) s.grow(4 + k);
+    const u = s.u; let n = s.n;
+    u[n++] = OP.SET_BIND_GROUP; u[n++] = index >>> 0; u[n++] = bg ? bg._id : 0; u[n++] = k;
+    if (k) { const o = offStart ?? 0; for (let j = 0; j < k; j++) u[n++] = offsets[o + j] >>> 0; }
+    s.n = n;
+  }
   dispatchWorkgroups(x: number, y = 1, z = 1) {
     const s = this._s; if (s.n + 4 > s.u.length) s.grow(4);
     const u = s.u, n = s.n; u[n] = OP.DISPATCH; u[n + 1] = x >>> 0; u[n + 2] = y >>> 0; u[n + 3] = z >>> 0; s.n = n + 4;
   }
-  dispatchWorkgroupsIndirect(b: GPUBuffer, offset: number) { RenderCommands.prototype._op2.call(this as any, OP.DISPATCH_INDIRECT, b._id, offset >>> 0); }
+  dispatchWorkgroupsIndirect(b: GPUBuffer, offset: number) {
+    const s = this._s; if (s.n + 3 > s.u.length) s.grow(3);
+    const u = s.u, n = s.n; u[n] = OP.DISPATCH_INDIRECT; u[n + 1] = b._id; u[n + 2] = offset >>> 0; s.n = n + 3;
+  }
   pushDebugGroup(_l: string) {}
   popDebugGroup() {}
   insertDebugMarker(_l: string) {}
@@ -566,9 +625,15 @@ export class GPURenderBundleEncoder extends RenderCommands {
 // -------------------------------------------------------------------------------------- command encoder
 
 export class GPUCommandBuffer extends GPUObjectBase {
-  /** @internal */ declare _bundles?: GPURenderBundle[];
-  /** @internal */ _s?: Stream;
-  /** @internal */ _token?: object;
+  /** @internal */ _bundles: GPURenderBundle[] | undefined = undefined;
+  /** @internal */ _s: Stream | undefined = undefined;
+  /** @internal */ _token: object | undefined = undefined;
+  /** @internal */ constructor(id: number, label?: string, track = true) {
+    super(id, label, track);
+    this._bundles = undefined;
+    this._s = undefined;
+    this._token = undefined;
+  }
   /** @internal */ _retire() {
     if (!this._s) return;
     retireStream(this._s, this._token);
@@ -578,12 +643,19 @@ export class GPUCommandBuffer extends GPUObjectBase {
 }
 
 export class GPUCommandEncoder {
-  /** @internal */ declare _bundles?: GPURenderBundle[];
+  /** @internal */ _bundles: GPURenderBundle[] | undefined = undefined;
   /** @internal */ _s: Stream;
-  /** @internal */ _token?: object;
+  /** @internal */ _token: object | undefined = undefined;
   /** @internal */ _state: "open" | "locked" | "ended" = "open";
   label: string;
-  /** @internal */ constructor(desc: any) { this._s = takeStream(); trackStream(this._s, this); this.label = desc?.label ?? ""; }
+  /** @internal */ constructor(desc: any) {
+    this._bundles = undefined;
+    this._token = undefined;
+    this._s = takeStream();
+    this._state = "open";
+    this.label = desc?.label ?? "";
+    trackStream(this._s, this);
+  }
 
   /** @internal */ _begin(what: string) {
     if (this._state !== "open") { validationError(`GPUCommandEncoder.${what}: the encoder is ${this._state === "locked" ? "locked by an open pass" : "finished"}`); return false; }
@@ -609,6 +681,8 @@ export class GPUCommandEncoder {
       const c = a.clearValue;
       if (!c) {
         f[n++] = 0; f[n++] = 0; f[n++] = 0; f[n++] = 0;
+      } else if (c.r !== undefined) {
+        f[n++] = +c.r || 0; f[n++] = +c.g || 0; f[n++] = +c.b || 0; f[n++] = +c.a || 0;
       } else if (Array.isArray(c) || ArrayBuffer.isView(c)) {
         const seq = c as ArrayLike<number>;
         f[n++] = +seq[0] || 0; f[n++] = +seq[1] || 0; f[n++] = +seq[2] || 0; f[n++] = +seq[3] || 0;
@@ -752,6 +826,7 @@ export class GPUBuffer extends GPUObjectBase {
       validationError("GPUBuffer.mapAsync: the buffer is already mapped or has a pending map");
       return Promise.reject(domError("The buffer is already mapped or has a pending map", "OperationError"));
     }
+    if (wbOps) flushWriteBatch();
     const token = N.mapAsync(this._id, mode, offset, size === undefined ? -1 : size);
     if (!token) return Promise.reject(domError("mapAsync failed validation", "OperationError"));
     this._state = "pending";
@@ -781,10 +856,12 @@ export class GPUBuffer extends GPUObjectBase {
   }
   unmap() {
     if (this._state === "pending") {
+      if (wbOps) flushWriteBatch();
       const p = this._pending; this._pending = null;
       p?.reject(domError("The buffer was unmapped before mapAsync completed", "AbortError"));
       N.unmap(this._id, null);
     } else if (this._state === "mapped") {
+      if (wbOps) flushWriteBatch();
       // Detach the page's buffers like a real unmap does; for write mappings their contents move
       // (transfer) into the buffers handed to native.
       const write = this._mode === GPUMapMode.WRITE;
@@ -804,6 +881,7 @@ export class GPUBuffer extends GPUObjectBase {
     if (this._destroyed) return;
     if (this._state !== "unmapped") this.unmap();
     this._destroyed = true;
+    if (wbOps) flushWriteBatch();
     N.bufferDestroy(this._id);
   }
 }
@@ -825,20 +903,20 @@ export class GPUTexture extends GPUObjectBase {
   createView(desc?: any) {
     if (desc == null) {
       if (this._view) return this._view;
-      const v = new GPUTextureView(N.createDefaultView ? N.createDefaultView(this._id) : N.createView(this._id, null), undefined);
+      const v = new GPUTextureView(hasCreateDefaultView ? N.createDefaultView(this._id) : N.createView(this._id, null), undefined);
       dependencies.set(v, this);
       this._view = v;
       return v;
     }
     const plain = desc.format === undefined && desc.dimension === undefined && (desc.aspect ?? "all") === "all" && !desc.baseMipLevel && desc.mipLevelCount === undefined && !desc.baseArrayLayer && desc.arrayLayerCount === undefined && !desc.usage;
     if (plain && this._view) return this._view;
-    const id = plain && N.createDefaultView ? N.createDefaultView(this._id) : N.createView(this._id, plain ? null : toJSON(desc));
+    const id = plain && hasCreateDefaultView ? N.createDefaultView(this._id) : N.createView(this._id, plain ? null : toJSON(desc));
     const v = new GPUTextureView(id, desc.label);
     dependencies.set(v, this);
     if (plain) this._view = v;
     return v;
   }
-  destroy() { N.textureDestroy(this._id); }
+  destroy() { if (wbOps) flushWriteBatch(); N.textureDestroy(this._id); }
 }
 
 export class GPUSampler extends GPUObjectBase {}
@@ -882,7 +960,49 @@ function imageSource(src: any): [number, any, number, number] | null {
   return null;
 }
 
+const submitId0 = new Uint32Array(0);
+const submitId1 = new Uint32Array(1);
 let submitIds = new Uint32Array(16);
+
+const WB_MAX_OP_BYTES = 65536;
+const WB_MAX_BUF_BYTES = 4 * 1024 * 1024;
+let wbBuf = new ArrayBuffer(131072);
+let wbU8 = new Uint8Array(wbBuf);
+let wbF32 = new Float32Array(wbBuf);
+let wbU32 = new Uint32Array(wbBuf);
+let wbI32 = new Int32Array(wbBuf);
+let wbMeta = new Uint32Array(4096);
+let wbOps = 0;
+let wbBytes = 0;
+let wbErrorScopeDepth = 0;
+let wbMicrotaskScheduled = false;
+
+function flushWriteBatch() {
+  if (wbOps === 0) return;
+  const ops = wbOps, bytes = wbBytes;
+  wbOps = 0; wbBytes = 0;
+  N.writeBuffers(wbMeta, ops, wbU8, bytes);
+}
+function flushWriteBatchMicrotask() {
+  wbMicrotaskScheduled = false;
+  flushWriteBatch();
+}
+function scheduleWriteBatchFlush() {
+  if (wbMicrotaskScheduled) return;
+  wbMicrotaskScheduled = true;
+  const qm = g.queueMicrotask;
+  if (typeof qm === "function") qm(flushWriteBatchMicrotask);
+  else Promise.resolve().then(flushWriteBatchMicrotask);
+}
+function growWriteBatchBuf(need: number) {
+  let next = wbBuf.byteLength * 2;
+  while (next < need) next *= 2;
+  if (next > WB_MAX_BUF_BYTES) next = WB_MAX_BUF_BYTES;
+  const nb = new ArrayBuffer(next);
+  const nu8 = new Uint8Array(nb);
+  if (wbBytes) nu8.set(wbU8.subarray(0, wbBytes));
+  wbBuf = nb; wbU8 = nu8; wbF32 = new Float32Array(nb); wbU32 = new Uint32Array(nb); wbI32 = new Int32Array(nb);
+}
 
 function throwWriteError(err: number): never {
   if (err === 1) throw new TypeError("writeBuffer data must be an ArrayBuffer or ArrayBufferView");
@@ -895,7 +1015,16 @@ export class GPUQueue {
     if (Array.isArray(cbs) && cbs.length === 1) {
       const cb = cbs[0];
       if (!(cb instanceof GPUCommandBuffer)) throw new TypeError("Expected a GPUCommandBuffer");
-      const hasErr = N.submitOne ? N.submitOne(cb._id) : (submitIds[0] = cb._id, N.submit(submitIds, 1));
+      let hasErr: number | undefined;
+      if (wbOps > 0 && hasWriteBuffersSubmitOne) {
+        const ops = wbOps, bytes = wbBytes;
+        wbOps = 0; wbBytes = 0;
+        hasErr = N.writeBuffersSubmitOne(wbMeta, ops, wbU8, bytes, cb._id);
+      } else {
+        if (wbOps) flushWriteBatch();
+        if (hasSubmitOne) hasErr = N.submitOne(cb._id);
+        else { submitId1[0] = cb._id; hasErr = N.submit(submitId1, 1); }
+      }
       cb._retire();
       if (released.length) flushReleased();
       if (hasErr === undefined || hasErr) drainErrors();
@@ -903,18 +1032,119 @@ export class GPUQueue {
     }
     const commands = Array.isArray(cbs) ? cbs : Array.from(cbs);
     const n = commands.length;
+    if (n === 1) {
+      const cb = commands[0];
+      if (!(cb instanceof GPUCommandBuffer)) throw new TypeError("Expected a GPUCommandBuffer");
+      let hasErr: number | undefined;
+      if (wbOps > 0 && hasWriteBuffersSubmitOne) {
+        const ops = wbOps, bytes = wbBytes;
+        wbOps = 0; wbBytes = 0;
+        hasErr = N.writeBuffersSubmitOne(wbMeta, ops, wbU8, bytes, cb._id);
+      } else {
+        if (wbOps) flushWriteBatch();
+        if (hasSubmitOne) hasErr = N.submitOne(cb._id);
+        else { submitId1[0] = cb._id; hasErr = N.submit(submitId1, 1); }
+      }
+      cb._retire();
+      if (released.length) flushReleased();
+      if (hasErr === undefined || hasErr) drainErrors();
+      return;
+    }
     if (n > submitIds.length) submitIds = new Uint32Array(Math.max(submitIds.length * 2, n));
     for (let i = 0; i < n; i++) {
       const cb = commands[i];
       if (!(cb instanceof GPUCommandBuffer)) throw new TypeError("Expected a GPUCommandBuffer");
       submitIds[i] = cb._id;
     }
-    const hasErr = N.submit(submitIds, n);
+    if (wbOps) flushWriteBatch();
+    const hasErr = N.submit(n === 0 ? submitId0 : submitIds.subarray(0, n), n);
     for (let i = 0; i < n; i++) commands[i]._retire();
     if (released.length) flushReleased();
     if (hasErr === undefined || hasErr) drainErrors();
   }
   writeBuffer(b: GPUBuffer, offset: number, data: any, dataOffset?: number, size?: number) {
+    if (
+      wbErrorScopeDepth === 0 && hasWriteBuffers &&
+      b instanceof GPUBuffer && b._id !== 0 && !b._destroyed && b._state === "unmapped" && (b.usage & 8) !== 0 &&
+      typeof offset === "number" && (offset >>> 0) === offset && (offset & 3) === 0 &&
+      data != null
+    ) {
+      let kind = 0;
+      let bpe = 4;
+      if (data instanceof Float32Array) kind = 1;
+      else if (data instanceof Uint32Array) kind = 2;
+      else if (data instanceof Int32Array) kind = 3;
+      else if (data instanceof Uint8Array) { kind = 4; bpe = 1; }
+      if (kind !== 0 && data.byteLength > 0) {
+        const elemStart = dataOffset === undefined ? 0 : dataOffset;
+        const len = data.length;
+        if (typeof elemStart === "number" && (elemStart >>> 0) === elemStart && elemStart <= len) {
+          const elemCount = size === undefined ? len - elemStart : size;
+          if (typeof elemCount === "number" && (elemCount >>> 0) === elemCount && elemStart + elemCount <= len) {
+            const byteSize = elemCount * bpe;
+            if (byteSize > 0 && byteSize <= WB_MAX_OP_BYTES && (byteSize & 3) === 0 && offset + byteSize <= b.size) {
+              const id = b._id;
+              let dstByte = wbBytes;
+              let overwrite = false;
+              if (wbOps > 0) {
+                const prev = (wbOps - 1) * 3;
+                if (wbMeta[prev] === id && wbMeta[prev + 1] === offset && wbMeta[prev + 2] === byteSize) {
+                  dstByte = wbBytes - byteSize;
+                  overwrite = true;
+                }
+              }
+              if (!overwrite) {
+                if (wbBytes + byteSize > WB_MAX_BUF_BYTES) flushWriteBatch();
+                else if (wbBytes + byteSize > wbBuf.byteLength) growWriteBatchBuf(wbBytes + byteSize);
+                dstByte = wbBytes;
+                if (wbOps > 0) {
+                  const prev = (wbOps - 1) * 3;
+                  if (wbMeta[prev] === id && wbMeta[prev + 1] + wbMeta[prev + 2] === offset) {
+                    wbMeta[prev + 2] += byteSize;
+                  } else {
+                    const m = wbOps * 3;
+                    if (m + 3 > wbMeta.length) {
+                      const nm = new Uint32Array(wbMeta.length * 2);
+                      nm.set(wbMeta);
+                      wbMeta = nm;
+                    }
+                    wbMeta[m] = id; wbMeta[m + 1] = offset; wbMeta[m + 2] = byteSize;
+                    wbOps++;
+                  }
+                } else {
+                  wbMeta[0] = id; wbMeta[1] = offset; wbMeta[2] = byteSize;
+                  wbOps = 1;
+                }
+                wbBytes = dstByte + byteSize;
+              }
+              if (kind === 1) {
+                const dst = dstByte >>> 2;
+                if (elemStart === 0 && elemCount === len) wbF32.set(data, dst);
+                else if (elemCount <= 32) { for (let i = 0; i < elemCount; i++) wbF32[dst + i] = data[elemStart + i]; }
+                else wbF32.set(data.subarray(elemStart, elemStart + elemCount), dst);
+              } else if (kind === 2) {
+                const dst = dstByte >>> 2;
+                if (elemStart === 0 && elemCount === len) wbU32.set(data, dst);
+                else if (elemCount <= 32) { for (let i = 0; i < elemCount; i++) wbU32[dst + i] = data[elemStart + i]; }
+                else wbU32.set(data.subarray(elemStart, elemStart + elemCount), dst);
+              } else if (kind === 3) {
+                const dst = dstByte >>> 2;
+                if (elemStart === 0 && elemCount === len) wbI32.set(data, dst);
+                else if (elemCount <= 32) { for (let i = 0; i < elemCount; i++) wbI32[dst + i] = data[elemStart + i]; }
+                else wbI32.set(data.subarray(elemStart, elemStart + elemCount), dst);
+              } else {
+                if (elemStart === 0 && elemCount === len) wbU8.set(data, dstByte);
+                else if (elemCount <= 32) { for (let i = 0; i < elemCount; i++) wbU8[dstByte + i] = data[elemStart + i]; }
+                else wbU8.set(data.subarray(elemStart, elemStart + elemCount), dstByte);
+              }
+              scheduleWriteBatchFlush();
+              return;
+            }
+          }
+        }
+      }
+    }
+    if (wbOps) flushWriteBatch();
     let byteOffset = 0, byteSize = -1;
     if (dataOffset !== undefined || size !== undefined) {
       const bpe = ArrayBuffer.isView(data) ? ((data as any).BYTES_PER_ELEMENT ?? 1) : 1;
@@ -926,12 +1156,14 @@ export class GPUQueue {
     if (err) throwWriteError(err);
   }
   writeTexture(dst: any, data: any, layout: any, size: any) {
+    if (wbOps) flushWriteBatch();
     const o = originOf(dst.origin), e = extentOf(size);
     try {
       N.writeTexture(dst.texture._id, (dst.mipLevel ?? 0) >>> 0, o[0], o[1], o[2], aspectCode(dst.aspect), data, (layout.offset ?? 0), layout.bytesPerRow ?? -1, layout.rowsPerImage ?? -1, e[0], e[1], e[2]);
     } catch (x) { rethrow(x); }
   }
   copyExternalImageToTexture(source: any, dst: any, size: any) {
+    if (wbOps) flushWriteBatch();
     const s = imageSource(source.source);
     const so = Array.isArray(source.origin) ? source.origin : [source.origin?.x ?? 0, source.origin?.y ?? 0];
     const o = originOf(dst.origin), e = extentOf(size);
@@ -941,6 +1173,7 @@ export class GPUQueue {
     } catch (x) { rethrow(x); }
   }
   onSubmittedWorkDone(): Promise<undefined> {
+    if (wbOps) flushWriteBatch();
     return new Promise((resolve, reject) => {
       wait(N.workDone(), (status) => {
         if (status === 0) resolve(undefined);
@@ -1034,10 +1267,16 @@ export class GPUDevice extends EventTarget {
     return new GPUQuerySet(id, desc);
   }
   importExternalTexture(_d: any): any { throw domError("importExternalTexture is not supported", "NotSupportedError"); }
-  pushErrorScope(filter: string) { try { N.pushErrorScope(filter); } catch (e) { rethrow(e); } }
+  pushErrorScope(filter: string) {
+    if (wbOps) flushWriteBatch();
+    try { N.pushErrorScope(filter); } catch (e) { rethrow(e); }
+    wbErrorScopeDepth++;
+  }
   popErrorScope(): Promise<GPUError | null> {
+    if (wbOps) flushWriteBatch();
     let r: any;
     try { r = N.popErrorScope(); } catch (e) { return Promise.reject(domError(String((e as any).message).replace(/^OperationError: /, ""), "OperationError")); }
+    if (wbErrorScopeDepth > 0) wbErrorScopeDepth--;
     return Promise.resolve(r ? new ERROR_KINDS[r[0]](r[1]) : null);
   }
   /** @internal */ _create(fn: string, desc: any, refs?: GPUObjectBase[]): number {
@@ -1102,7 +1341,7 @@ export class GPU {
 
 // -------------------------------------------------------------------------------------- canvas
 
-const canvasRegistry = typeof FinalizationRegistry === "function" ? new FinalizationRegistry<number>((id) => { try { N.canvasRelease(id); } catch { /* */ } }) : null;
+const canvasRegistry = typeof FinalizationRegistry === "function" ? new FinalizationRegistry<number>((id) => { try { if (wbOps) flushWriteBatch(); N.canvasRelease(id); } catch { /* */ } }) : null;
 
 export class GPUCanvasContext {
   readonly canvas: any;
@@ -1115,12 +1354,13 @@ export class GPUCanvasContext {
   }
   configure(config: any) {
     if (!config?.device) throw new TypeError("configure: device is required");
+    if (wbOps) flushWriteBatch();
     const usage = config.usage ?? GPUTextureUsage.RENDER_ATTACHMENT;
     try { N.canvasConfigure(this._cid, String(config.format), usage, config.alphaMode === "premultiplied", JSON.stringify(config.viewFormats ?? [])); } catch (e) { rethrow(e); }
     this._config = { ...config, usage, alphaMode: config.alphaMode ?? "opaque", viewFormats: config.viewFormats ?? [] };
     this._tex = null;
   }
-  unconfigure() { N.canvasUnconfigure(this._cid); this._config = null; this._tex = null; }
+  unconfigure() { if (wbOps) flushWriteBatch(); N.canvasUnconfigure(this._cid); this._config = null; this._tex = null; }
   getConfiguration() { return this._config ? { ...this._config } : null; }
   getCurrentTexture(): GPUTexture {
     if (!this._config) throw domError("getCurrentTexture: the context is not configured", "InvalidStateError");
@@ -1134,6 +1374,7 @@ export class GPUCanvasContext {
   }
   /** @internal canvas.toDataURL / drawImage / texImage2D of this canvas */
   _readPixelsForExport() {
+    if (wbOps) flushWriteBatch();
     const r = N.canvasRead(this._cid);
     return r ? { width: r[0], height: r[1], data: r[2] } : null;
   }
@@ -1164,11 +1405,14 @@ export class WindowGpuCanvas extends EventTarget implements CanvasHost {
     if (this.windowSurface) return;
     if (this._context) throw new Error("Cannot present a canvas that already has an offscreen context");
     this.windowSurface = true;
+    if (wbOps) flushWriteBatch();
     N.canvasResize(this._id(), this._w, this._h);
   }
   private resize() {
-    if (this.windowSurface) N.canvasResize(this._id(), this._w, this._h);
-    else this._onResize?.(this._w, this._h);
+    if (this.windowSurface) {
+      if (wbOps) flushWriteBatch();
+      N.canvasResize(this._id(), this._w, this._h);
+    } else this._onResize?.(this._w, this._h);
   }
   /** @internal */ _id() {
     if (!this._cid) this._cid = N.windowCanvas();
@@ -1180,6 +1424,7 @@ export class WindowGpuCanvas extends EventTarget implements CanvasHost {
     const dpr = g.devicePixelRatio || 1;
     this._w = i[0] || Math.round((g.innerWidth || 300) * dpr);
     this._h = i[1] || Math.round((g.innerHeight || 150) * dpr);
+    if (wbOps) flushWriteBatch();
     N.canvasResize(this._id(), this._w, this._h);
   }
   get width() { this._init(); return this._w; }
@@ -1230,12 +1475,20 @@ export class WindowGpuCanvas extends EventTarget implements CanvasHost {
 export function installWebGPU() {
   N = g.__native?.gpu;
   if (!N) return;
+  hasSubmitOne = typeof N.submitOne === "function";
+  hasWriteBuffers = typeof N.writeBuffers === "function";
+  hasWriteBuffersSubmitOne = typeof N.writeBuffersSubmitOne === "function";
+  hasCreateDefaultView = typeof N.createDefaultView === "function";
+  wbOps = 0; wbBytes = 0; wbErrorScopeDepth = 0; wbMicrotaskScheduled = false;
   // The host can signal a ready queue callback before the next timer fires.
   // Keep the timer for compilation and runtimes without a wake hook.
-  if (g.__rt) g.__rt.gpu = () => {
-    if (pollTimer !== undefined) g.clearTimeout(pollTimer);
-    pollTick();
-  };
+  if (g.__rt) {
+    g.__rt.gpu = () => {
+      if (pollTimer !== undefined) g.clearTimeout(pollTimer);
+      pollTick();
+    };
+    g.__rt.flushGpu = flushWriteBatch;
+  }
   if (N.raster === 1) Object.defineProperty(GPURenderPassEncoder.prototype, "_raster", {value: raster, configurable: true});
   else if (GPURenderPassEncoder.prototype._raster === raster) delete GPURenderPassEncoder.prototype._raster;
   N.reportError ??= (_k: number, m: string) => console.warn("[webgpu]", m);
@@ -1254,7 +1507,7 @@ export function installWebGPU() {
   surfaces.contextFactories.set("webgpu", (canvas: CanvasHost) => {
     if (canvas._context instanceof GPUCanvasContext) return canvas._context;
     const ctx = new GPUCanvasContext(canvas, N.canvasCreate(canvas.width >>> 0, canvas.height >>> 0));
-    canvas._onResize = (w, h) => N.canvasResize(ctx._cid, w >>> 0, h >>> 0);
+    canvas._onResize = (w, h) => { if (wbOps) flushWriteBatch(); N.canvasResize(ctx._cid, w >>> 0, h >>> 0); };
     return ctx;
   });
   // toDataURL of a WebGPU canvas goes through `_readPixelsForExport` (runtime/js/canvas2d.ts)

@@ -4,16 +4,17 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::pin::Pin;
-use std::sync::Once;
+use std::sync::OnceLock;
 
-static V8_INIT: Once = Once::new();
+static PLATFORM: OnceLock<v8::SharedRef<v8::Platform>> = OnceLock::new();
 
-fn init_v8() {
-    V8_INIT.call_once(|| {
+fn init_v8() -> &'static v8::SharedRef<v8::Platform> {
+    PLATFORM.get_or_init(|| {
         let platform = v8::new_default_platform(0, false).make_shared();
-        v8::V8::initialize_platform(platform);
+        v8::V8::initialize_platform(platform.clone());
         v8::V8::initialize();
-    });
+        platform
+    })
 }
 
 #[repr(u32)]
@@ -453,6 +454,15 @@ impl Ctx {
         let scope = unsafe { self.scope() };
         scope.low_memory_notification();
     }
+
+    /// Drain pending V8 foreground platform tasks (concurrent TurboFan code
+    /// installation, incremental GC/sweeping, FinalizationRegistry).
+    pub fn pump_platform(self) {
+        if let Some(platform) = PLATFORM.get() {
+            let scope = unsafe { self.scope() };
+            while v8::Platform::pump_message_loop(platform, &*scope, false) {}
+        }
+    }
 }
 
 unsafe extern "C" fn fn_trampoline(info: *const v8::FunctionCallbackInfo) {
@@ -874,8 +884,11 @@ pub struct Context {
 
 impl Context {
     pub fn new(_name: &str) -> Self {
-        init_v8();
-        let isolate = Box::into_raw(Box::new(v8::Isolate::new(Default::default())));
+        let _ = init_v8();
+        let params = v8::CreateParams::default()
+            .set_initial_young_generation_size_in_bytes(16 * 1024 * 1024)
+            .set_max_young_generation_size_in_bytes(64 * 1024 * 1024);
+        let isolate = Box::into_raw(Box::new(v8::Isolate::new(params)));
         let root_hs_storage = Box::into_raw(Box::new(v8::HandleScope::new(unsafe { &mut *isolate })));
         let root_hs_pin = unsafe { Pin::new_unchecked(&mut *root_hs_storage) };
         let root_hs = Box::into_raw(Box::new(root_hs_pin.init()));
@@ -903,6 +916,10 @@ impl Context {
 
     pub fn ctx(&self) -> Ctx {
         Ctx(self.state)
+    }
+
+    pub fn pump_platform(&self) {
+        self.ctx().pump_platform();
     }
 }
 

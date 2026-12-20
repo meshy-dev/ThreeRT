@@ -464,6 +464,7 @@ impl Preview<'_> {
             let surface = surface.clone();
             move || {
                 let before = tick();
+                webgpu::wait_present();
                 let result = surface.get_current_texture();
                 let elapsed = tick() - before;
                 let texture = match &result {
@@ -522,17 +523,27 @@ impl Preview<'_> {
                 return Ok(());
             }
         };
-        let result = webgpu::end_window_frame();
-        webgpu::clear_window_target();
-        let encoded = tick();
-        if !result.drew {
-            return Err("no window draw".into());
-        }
-        win.pre_present_notify();
-        webgpu::queue().present(frame);
-        if suboptimal {
+        let encoded = if suboptimal {
+            let result = webgpu::end_window_frame();
+            webgpu::clear_window_target();
+            let encoded = tick();
+            if !result.drew {
+                return Err("no window draw".into());
+            }
+            win.pre_present_notify();
+            webgpu::queue().present(frame);
             surface.configure(webgpu::device(), config);
-        }
+            encoded
+        } else {
+            win.pre_present_notify();
+            let result = webgpu::end_window_frame_present(frame);
+            webgpu::clear_window_target();
+            let encoded = tick();
+            if !result.drew {
+                return Err("no window draw".into());
+            }
+            encoded
+        };
         if self.paused {
             el.set_control_flow(ControlFlow::Wait);
         }
@@ -691,6 +702,7 @@ impl ApplicationHandler for Preview<'_> {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        webgpu::wait_present();
         self.release_pointer_lock();
     }
 
@@ -831,6 +843,7 @@ impl ApplicationHandler for Preview<'_> {
                     }
                     config.width = size.width;
                     config.height = size.height;
+                    webgpu::wait_present();
                     surface.configure(webgpu::device(), config);
                     self.window_event_js("resize", size.width, size.height);
                 }
@@ -960,6 +973,12 @@ impl ApplicationHandler for Preview<'_> {
         if let Err(e) = self.frame(el) {
             self.fail(el, &e);
         }
+    }
+}
+
+impl Drop for Preview<'_> {
+    fn drop(&mut self) {
+        webgpu::wait_present();
     }
 }
 

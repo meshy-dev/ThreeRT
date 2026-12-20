@@ -27,7 +27,8 @@ export class WebGPURenderer extends Base {
   private readonly warmup = prewarm ? new MaterialWarmup() : undefined;
   private drawing = false;
   private released = false;
-  private readonly releaseSources = retainShadowSources(this);
+  private releaseSources?: () => void;
+  private auxScenes?: WeakSet<Scene>;
   private skipped = false;
   private analyzing: "off" | "report" | "coverage" = "off";
   private reasons = new Set<string | null>();
@@ -59,6 +60,7 @@ export class WebGPURenderer extends Base {
   }
 
   private ensurePass() {
+    this.releaseSources ??= retainShadowSources(this);
     const changed = this.changed();
     if (!this.pass || changed) {
       this.pass?.dispose();
@@ -87,6 +89,25 @@ export class WebGPURenderer extends Base {
 
   override render(scene: Object3D, camera: Camera) {
     if (this.drawing || !this.initialized) return super.render(scene,camera);
+    if (sys.mode === "raster" && !this.warmup) {
+      this.skipped = true;
+      const target = this.getRenderTarget();
+      if (target && scene instanceof Scene) {
+        if (target.texture?.userData?.threeRTMainView === true) {
+          if (this.auxScenes?.has(scene)) {
+            this.drawing = true;
+            try {
+              return renderRasterView(this, () => super.render(scene, camera), undefined, scene, camera, true);
+            } finally {
+              this.drawing = false;
+            }
+          }
+        } else {
+          (this.auxScenes ??= new WeakSet()).add(scene);
+        }
+      }
+      return super.render(scene, camera);
+    }
     if (scene instanceof QuadMesh) {
       this.views.present(this, scene, () => super.render(scene, camera));
       if (sys.analyze && sys.frameIndex === sys.frames - 1 && this.views.viewFailure) {
@@ -144,7 +165,9 @@ export class WebGPURenderer extends Base {
 
   override dispose() {
     this.released = true;
-    this.releaseSources();
+    this.releaseSources?.();
+    this.releaseSources = undefined;
+    this.auxScenes = undefined;
     this.pass?.dispose();
     this.pass = undefined;
     unbindWindow(this.domElement);
