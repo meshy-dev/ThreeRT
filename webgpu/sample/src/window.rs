@@ -535,6 +535,11 @@ impl Preview<'_> {
             surface.configure(webgpu::device(), config);
             encoded
         } else {
+            if !webgpu::pending_window_frame() {
+                webgpu::end_window_frame();
+                webgpu::clear_window_target();
+                return Err("no window draw".into());
+            }
             win.pre_present_notify();
             let result = webgpu::end_window_frame_present(frame);
             webgpu::clear_window_target();

@@ -91,22 +91,23 @@ export class WebGPURenderer extends Base {
     if (this.drawing || !this.initialized) return super.render(scene,camera);
     if (sys.mode === "raster" && !this.warmup) {
       this.skipped = true;
+      if (!(scene instanceof Scene)) return super.render(scene, camera);
       const target = this.getRenderTarget();
-      if (target && scene instanceof Scene) {
-        if (target.texture?.userData?.threeRTMainView === true) {
-          if (this.auxScenes?.has(scene)) {
-            this.drawing = true;
-            try {
+      this.drawing = true;
+      try {
+        if (target) {
+          if (target.texture?.userData?.threeRTMainView === true) {
+            if (this.auxScenes?.has(scene)) {
               return renderRasterView(this, () => super.render(scene, camera), undefined, scene, camera, true);
-            } finally {
-              this.drawing = false;
             }
+          } else {
+            (this.auxScenes ??= new WeakSet()).add(scene);
           }
-        } else {
-          (this.auxScenes ??= new WeakSet()).add(scene);
         }
+        return super.render(scene, camera);
+      } finally {
+        this.drawing = false;
       }
-      return super.render(scene, camera);
     }
     if (scene instanceof QuadMesh) {
       this.views.present(this, scene, () => super.render(scene, camera));
