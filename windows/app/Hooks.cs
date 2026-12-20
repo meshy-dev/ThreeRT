@@ -12,7 +12,7 @@
 //                              {"type":"report","enabled":b,"available":b,"reason":…} a ray tracing report as
 //                              the page's)
 //   THREERT_STATE=<path>       writes where the app is as JSON every second
-//                              (screen, stage, presented, failure, rayTracing; ray: the switch's case,
+//                              (screen, stage, presented, drawn, loadingPoster, failure, rayTracing; ray: the switch's case,
 //                              rayNotice, rayReason, rayTracingPreference, gpu {name, traces};
 //                              hud {shown, focused, x, y, width, height, clip}: the HUD's window; at: when written)
 //   THREERT_QUIT=<seconds>     quits that long after the first frame
@@ -145,6 +145,7 @@ public static class Hooks
         {
             ["listing"] = listing,
             ["screen"] = screen, ["stage"] = s.Stage, ["presented"] = s.Presented, ["failure"] = s.Failure,
+            ["loadingPoster"] = w.LoadingPosterVisible,
             ["rayTracing"] = s.RayTracing, ["rayTracingAvailable"] = s.RayTracingAvailable,
             ["ray"] = s.Switch(Preferences.Shared.RayTracing)?.Name(), ["rayNotice"] = s.Notice?.Text(), ["rayReason"] = s.RayReason,
             ["rayPill"] = w.RayPillText,

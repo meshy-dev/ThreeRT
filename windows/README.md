@@ -25,6 +25,18 @@ When a title does not work, start with its report: the checklist button in the p
 
 Logs: `%LOCALAPPDATA%\ThreeRT\Logs\client.log` (the shell, with the ray tracing switch's `ray tracing:` lines) and `page.log` (the page, `THREERT_LOG`). Test hooks as on macOS: `THREERT_OPEN`, `THREERT_DRIVE` (also `settings`, `fail`, `report`, `compatibilityReport`), `THREERT_STATE` (also `ray`, `rayNotice`, `gpu`, `report`), `THREERT_QUIT`, `THREERT_DIAGNOSTIC=1` (`app/Hooks.cs`).
 
+## Check Windows loading
+
+With ThreeRT closed, run `node windows/tests/loading.ts <path-to-ThreeRT.exe>` on Windows. It opens EdinburghRT
+using the regular library, downloads it if needed, checks the loading poster and HUD, and waits for a clean exit.
+The first HUD layout sets `presented`, sometimes many seconds before the first game frame sets `drawn`.
+Until that frame, `loadingPoster` must stay true even when the HUD is already visible. The poster sits above
+the swap chain and below the HUD window. On an unlocked desktop, also verify that the street shows through
+the HUD after loading. The state file alone cannot detect an opaque WebView.
+
+Project and package manifests have a 45-second deadline. For large package files the 45 seconds measure
+inactivity instead, so a slow transfer that keeps moving can finish.
+
 ## Build
 
 On Windows, everything runs on the one machine: Node 24, Rust with Visual Studio's C++ tools (the toolchain

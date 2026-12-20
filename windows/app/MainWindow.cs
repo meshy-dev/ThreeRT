@@ -39,8 +39,10 @@ public sealed class MainWindow : Window
     readonly Grid detailHost = new() { Visibility = Visibility.Collapsed };
     readonly Grid playerHost = new() { Visibility = Visibility.Collapsed, Background = new SolidColorBrush(Colors.Black) };
     readonly Grid overlay = new();
-    /// The title's poster under the page's view until its first frame (the view is clear until then).
-    readonly Grid backdrop = new() { IsHitTestVisible = false };
+    // An attached swap chain can be opaque black before the first Present. Keep the poster above it,
+    // but below the HUD's child window, so an early CSS menu remains visible and interactive.
+    readonly Grid loadingPoster = new() { IsHitTestVisible = false };
+    internal bool LoadingPosterVisible => Playing && loadingPoster.Children.Count != 0;
     readonly Grid noticeHost = new() { VerticalAlignment = VerticalAlignment.Bottom, HorizontalAlignment = HorizontalAlignment.Center, MaxWidth = 560, Margin = new Thickness(20) };
     /// The ray tracing notice over the picture's top centre after a change (RayTracing.cs).
     readonly Border rayNotice = new()
@@ -327,8 +329,13 @@ public sealed class MainWindow : Window
             Page.Shared.AttachInput(Hwnd);
             var view = Page.Shared.Open(launch);
             playerHost.Children.Clear();
-            playerHost.Children.Add(backdrop);
             playerHost.Children.Add(view);
+            loadingPoster.Children.Clear();
+            var cover = UI.Picture(lib.Covers.GetValueOrDefault(id), 44);
+            cover.Opacity = 0.5;
+            loadingPoster.Children.Add(cover);
+            loadingPoster.Children.Add(new Border { Background = new SolidColorBrush(Ink.C(0x060709, 0.55)) });
+            playerHost.Children.Add(loadingPoster);
             playerHost.Children.Add(overlay);
             noticeShown = null;
             rayNotice.Opacity = 0;
@@ -372,6 +379,7 @@ public sealed class MainWindow : Window
     public void Stop()
     {
         Page.Shared.Close();
+        loadingPoster.Children.Clear();
         playerHost.Children.Clear();
         if (FullScreen) ToggleFullScreen();
         var (kind, id) = returnTo;
@@ -382,16 +390,14 @@ public sealed class MainWindow : Window
     /// The loading line's stage text (its clock ticks without a rebuild).
     TextBlock? stageLine;
 
-    /// The loading card until the first frame, or a card when the game stops. Before anything shows, the card covers
-    /// the player; once the page's HUD has laid out (a menu may come before the first frame), the poster stays under
-    /// the page's view and the loading line runs along the bottom, out of the menu's way.
+    /// A HUD layout can precede the game's first frame. Move just the loading line out of the menu's way.
     void RebuildOverlay()
     {
         overlay.Children.Clear();
-        backdrop.Children.Clear();
         stageLine = null;
         Page.Shared.HudFloor(null);
         var state = Page.Shared.State;
+        if (state.Drawn || state.Failure != null) loadingPoster.Children.Clear();
         var lib = Library.Shared;
         var name = lib.Titles.FirstOrDefault(t => t.Id == ScreenId)?.Name ?? lib.Project(ScreenId)?.Name ?? "";
         if (state.Failure is { } failure)
@@ -413,11 +419,6 @@ public sealed class MainWindow : Window
             return;
         }
         if (state.Drawn) return;
-        var under = state.Presented ? backdrop : overlay;
-        var cover = UI.Picture(lib.Covers.GetValueOrDefault(ScreenId), 44);
-        cover.Opacity = 0.5;
-        under.Children.Add(cover);
-        under.Children.Add(new Border { Background = new SolidColorBrush(Ink.C(0x060709, 0.55)) });
         stageLine = UI.Caption(state.Line, Ink.Bone2);
         var line = UI.H(10, new ProgressRing { IsActive = true, Width = 16, Height = 16, Foreground = Ink.Bone2 }, stageLine);
         var reading = state.Reading && state.Expected > 0;

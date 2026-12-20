@@ -64,7 +64,7 @@ public sealed class PlayerView : Grid
 
     public PlayerView()
     {
-        // Clear until the first frame (Drawn): the player's poster backdrop shows in the bars and under the HUD.
+        // The loading poster covers the swap chain until Drawn, including the bars around it.
         Background = new SolidColorBrush(Colors.Transparent);
         IsTabStop = true;
         AllowFocusOnInteraction = true;
