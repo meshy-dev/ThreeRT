@@ -1017,6 +1017,14 @@ fn create_texture(c: Ctx, a: &[Value]) -> NativeResult {
 
 fn texture_destroy(c: Ctx, a: &[Value]) -> NativeResult {
     let id = u(c, a, 0);
+    if with(|st| {
+        st.canvases
+            .get(st.window_canvas as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|cv| cv.deferred && cv.current == id)
+    }) {
+        crate::materialize_window_canvas();
+    }
     with(|st| {
         if let Some(g) = gpu::get() {
             flush_writes_now(st, g.as_ref());
@@ -1039,6 +1047,15 @@ fn texture_destroy(c: Ctx, a: &[Value]) -> NativeResult {
 
 fn create_default_view_core(tex: u32) -> u32 {
     let r = with(|st| -> Result<u32, String> {
+        if matches!(st.slab.get(tex), Some(Res::DeferredCanvas)) {
+            let id = st.slab.insert(Res::DeferredCanvasView { texture: tex, desc: None });
+            if let Some(Some(cv)) = st.canvases.get_mut(st.window_canvas as usize) {
+                if cv.current == tex {
+                    cv.direct_views.push(id);
+                }
+            }
+            return Ok(id);
+        }
         let t = st.slab.texture(tex)?;
         let view = t.tex.create_view(&wgpu::TextureViewDescriptor::default());
         let canvas = t.canvas;
@@ -1078,6 +1095,15 @@ fn create_view(c: Ctx, a: &[Value]) -> NativeResult {
     let tex = u(c, a, 0);
     let spec = desc::view(&json(c, a, 1)?)?;
     let r = with(|st| -> Result<u32, String> {
+        if matches!(st.slab.get(tex), Some(Res::DeferredCanvas)) {
+            let id = st.slab.insert(Res::DeferredCanvasView { texture: tex, desc: Some(spec) });
+            if let Some(Some(cv)) = st.canvases.get_mut(st.window_canvas as usize) {
+                if cv.current == tex {
+                    cv.direct_views.push(id);
+                }
+            }
+            return Ok(id);
+        }
         let t = st.slab.texture(tex)?;
         let view = t.tex.create_view(&spec.desc());
         let canvas = t.canvas;
@@ -1175,6 +1201,20 @@ fn create_pipeline_layout(c: Ctx, a: &[Value]) -> NativeResult {
 fn create_bind_group(c: Ctx, a: &[Value]) -> NativeResult {
     let g = gpu()?;
     let spec = desc::bind_group(&json(c, a, 0)?)?;
+    if with(|st| {
+        st.canvases
+            .get(st.window_canvas as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|cv| {
+                cv.deferred
+                    && spec.entries.iter().any(|(_, r)| match r {
+                        desc::BgResource::Object(id) => cv.direct_views.contains(id),
+                        _ => false,
+                    })
+            })
+    }) {
+        crate::materialize_window_canvas();
+    }
     let r = with(|st| -> Result<u32, String> {
         let bg = spec.create(&g.device, &st.slab)?;
         Ok(st.slab.insert(Res::BindGroup(bg)))
@@ -1474,6 +1514,23 @@ fn submit_one_core(id: u32) -> u32 {
         gpu::validation("no GPU device");
         return gpu::has_uncaptured() as u32;
     };
+    let need_materialize = with(|st| {
+        let Some(Some(cv)) = st.canvases.get(st.window_canvas as usize) else {
+            return false;
+        };
+        if !cv.deferred {
+            return false;
+        }
+        match st.slab.get(id) {
+            Some(Res::CommandBuffer(Some(words))) => {
+                crate::cmd::stream_references_canvas(words, cv.current, &cv.direct_views)
+            }
+            _ => false,
+        }
+    });
+    if need_materialize {
+        crate::materialize_window_canvas();
+    }
     with(|st| {
         #[cfg(feature = "ray-query")]
         let t0 = st.stats.bridge.as_mut().map(|b| {
@@ -1534,6 +1591,23 @@ fn submit(c: Ctx, a: &[Value]) -> NativeResult {
     let g = gpu()?;
     let t0 = Instant::now();
     let list = ids(c, arg(a, 0), u(c, a, 1) as usize);
+    let need_materialize = with(|st| {
+        let Some(Some(cv)) = st.canvases.get(st.window_canvas as usize) else {
+            return false;
+        };
+        if !cv.deferred {
+            return false;
+        }
+        list.iter().any(|id| match st.slab.get(*id) {
+            Some(Res::CommandBuffer(Some(words))) => {
+                crate::cmd::stream_references_canvas(words, cv.current, &cv.direct_views)
+            }
+            _ => false,
+        })
+    });
+    if need_materialize {
+        crate::materialize_window_canvas();
+    }
     with(|st| {
         #[cfg(feature = "ray-query")]
         let read = st.stats.bridge.as_mut().map(|b| {
@@ -1592,6 +1666,14 @@ fn write_texture(c: Ctx, a: &[Value]) -> NativeResult {
     let bpr = opt_u64(c, a, 8).map(|v| v as u32);
     let rpi = opt_u64(c, a, 9).map(|v| v as u32);
     let size = wgpu::Extent3d { width: u(c, a, 10), height: u(c, a, 11), depth_or_array_layers: u(c, a, 12) };
+    if with(|st| {
+        st.canvases
+            .get(st.window_canvas as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|cv| cv.deferred && cv.current == tex)
+    }) {
+        crate::materialize_window_canvas();
+    }
     args::with_buffer_or_view_bytes(c, data, |bytes| {
         if off > bytes.len() {
             gpu::validation("writeTexture: data offset is past the end of the data");
@@ -1634,6 +1716,14 @@ fn copy_external(c: Ctx, a: &[Value]) -> NativeResult {
     let size = (u(c, a, 13), u(c, a, 14));
     if size.0 == 0 || size.1 == 0 {
         return Ok(args::undef(c));
+    }
+    if with(|st| {
+        st.canvases
+            .get(st.window_canvas as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|cv| cv.deferred && (cv.current == tex || (kind == 3 && u(c, a, 1) == st.window_canvas)))
+    }) {
+        crate::materialize_window_canvas();
     }
     let params = image::CopyParams { origin: (sx, sy), flip_y, size, dst_premultiplied };
     let Some((format, dst, tuned)) = with(|st| st.slab.texture(tex).ok().map(|t| (t.format, t.tex.clone(), st.tuned))) else {
@@ -1811,6 +1901,15 @@ fn before_canvas_change(st: &mut State, id: u32, changed: impl FnOnce(&Canvas) -
 
 fn canvas_resize(c: Ctx, a: &[Value]) -> NativeResult {
     let (id, w, h) = (u(c, a, 0), u(c, a, 1), u(c, a, 2));
+    if with(|st| {
+        id == st.window_canvas
+            && st.canvases
+                .get(id as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|cv| cv.deferred && (cv.width != w || cv.height != h))
+    }) {
+        crate::materialize_window_canvas();
+    }
     with(|st| {
         before_canvas_change(st, id, |cv| cv.width != w || cv.height != h);
         let State { canvases, slab, .. } = st;
@@ -1844,6 +1943,15 @@ fn canvas_configure(c: Ctx, a: &[Value]) -> NativeResult {
             view_formats.push(fmt::texture_format(s).ok_or_else(|| format!("TypeError: '{s}' is not a valid GPUTextureFormat"))?);
         }
     }
+    if with(|st| {
+        id == st.window_canvas
+            && st.canvases
+                .get(id as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|cv| cv.deferred)
+    }) {
+        crate::materialize_window_canvas();
+    }
     with(|st| {
         let cfg = Config { format, usage, premultiplied, view_formats };
         before_canvas_change(st, id, |cv| cv.config.as_ref() != Some(&cfg));
@@ -1860,6 +1968,15 @@ fn canvas_configure(c: Ctx, a: &[Value]) -> NativeResult {
 
 fn canvas_unconfigure(c: Ctx, a: &[Value]) -> NativeResult {
     let id = u(c, a, 0);
+    if with(|st| {
+        id == st.window_canvas
+            && st.canvases
+                .get(id as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|cv| cv.deferred)
+    }) {
+        crate::materialize_window_canvas();
+    }
     with(|st| {
         before_canvas_change(st, id, |_| true);
         let State { canvases, slab, .. } = st;
@@ -1873,6 +1990,47 @@ fn canvas_unconfigure(c: Ctx, a: &[Value]) -> NativeResult {
 
 fn canvas_texture_core(id: u32) -> Result<u32, String> {
     let g = gpu()?;
+    // Fast path: already handed out a texture (real or deferred) for this frame.
+    let existing = with(|st| {
+        let cv = st.canvases.get(id as usize)?.as_ref()?;
+        if cv.current != 0 && st.slab.get(cv.current).is_some() {
+            Some(cv.current)
+        } else {
+            None
+        }
+    });
+    if let Some(tex) = existing {
+        return Ok(tex);
+    }
+    // Defer swapchain acquire until the first command buffer / API call actually
+    // uses the canvas texture so earlier offscreen passes overlap with the prior
+    // frame's asynchronous present on the replay worker.
+    let can_defer = WINDOW.with(|w| {
+        let w = w.borrow();
+        if w.target.is_some() {
+            return None;
+        }
+        let l = w.lazy.as_ref()?;
+        if l.attempted {
+            return None;
+        }
+        Some((l.physical, l.format))
+    });
+    if let Some((phys, fmt)) = can_defer {
+        let deferred = with(|st| {
+            let State { canvases, slab, .. } = st;
+            let cv = canvases.get_mut(id as usize)?.as_mut()?;
+            let cfg = cv.config.as_ref()?;
+            if cv.window && cv.width == phys.0 && cv.height == phys.1 && cfg.format == fmt && cv.width > 0 && cv.height > 0 {
+                Some(cv.defer_texture(slab))
+            } else {
+                None
+            }
+        });
+        if let Some(tex) = deferred {
+            return Ok(tex);
+        }
+    }
     let need_acquire = with(|st| {
         st.canvases
             .get(id as usize)
@@ -1914,6 +2072,15 @@ extern "C" fn canvas_texture_fast(
 fn canvas_read(c: Ctx, a: &[Value]) -> NativeResult {
     let g = gpu()?;
     let id = u(c, a, 0);
+    if with(|st| {
+        id == st.window_canvas
+            && st.canvases
+                .get(id as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|cv| cv.deferred)
+    }) {
+        crate::materialize_window_canvas();
+    }
     let src = with(|st| {
         flush_writes_now(st, g.as_ref());
         let cv = st.canvases.get(id as usize)?.as_ref()?;

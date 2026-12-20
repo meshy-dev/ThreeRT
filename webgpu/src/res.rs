@@ -75,6 +75,13 @@ pub enum Res {
     Buffer(BufferRes),
     Texture(TextureRes),
     View(ViewRes),
+    /// Placeholder for a deferred window canvas texture until the first command
+    /// buffer or API call actually accesses the swapchain image.
+    DeferredCanvas,
+    DeferredCanvasView {
+        texture: u32,
+        desc: Option<crate::desc::ViewSpec>,
+    },
     Sampler(wgpu::Sampler),
     BindGroupLayout(wgpu::BindGroupLayout),
     PipelineLayout(wgpu::PipelineLayout),
@@ -117,8 +124,8 @@ impl Res {
             #[cfg(feature = "ray-query")]
             Res::RayScene(_) => "GPURayScene",
             Res::Buffer(_) => "GPUBuffer",
-            Res::Texture(_) => "GPUTexture",
-            Res::View(_) => "GPUTextureView",
+            Res::Texture(_) | Res::DeferredCanvas => "GPUTexture",
+            Res::View(_) | Res::DeferredCanvasView { .. } => "GPUTextureView",
             Res::Sampler(_) => "GPUSampler",
             Res::BindGroupLayout(_) => "GPUBindGroupLayout",
             Res::PipelineLayout(_) => "GPUPipelineLayout",
@@ -218,6 +225,22 @@ impl Slab {
                 mark(&mut self.changes, index, slot);
             }
         }
+    }
+
+    /// Replace an existing live slot in-place without changing its id or generation,
+    /// marking it dirty for replay mirroring.
+    pub(crate) fn replace(&mut self, id: u32, res: Res) -> bool {
+        let index = id & INDEX_MASK;
+        let generation = id >> INDEX_BITS;
+        let Some(slot) = self.slots.get_mut(index as usize) else {
+            return false;
+        };
+        if slot.generation != generation || slot.res.is_none() {
+            return false;
+        }
+        slot.res = Some(res);
+        mark(&mut self.changes, index, slot);
+        true
     }
 
     /// The mirror never allocates ids, so it needs no free list.

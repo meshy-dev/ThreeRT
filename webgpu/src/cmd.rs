@@ -669,6 +669,110 @@ pub fn validate(words: &[u32]) -> Result<Counts, String> {
     Ok(c)
 }
 
+/// Fast structural scan checking whether a command buffer stream references a
+/// deferred window canvas texture (`tex_id`) or any of its deferred views
+/// (`view_ids`). Returns `true` fail-safely on malformed streams so validation
+/// still runs normally after materialization.
+pub(crate) fn stream_references_canvas(words: &[u32], tex_id: u32, view_ids: &[u32]) -> bool {
+    let has_view = |id: u32| id != 0 && view_ids.contains(&id);
+    let mut r = Reader::new(words);
+    let mut in_pass: Option<bool> = None;
+    while !r.done() {
+        let Ok(o) = r.u() else { return true };
+        let skip = match (in_pass, o) {
+            (None, op::BEGIN_RENDER_PASS) => {
+                let Ok(k) = r.u() else { return true };
+                if k > 8 {
+                    return true;
+                }
+                for _ in 0..k {
+                    let Ok(att) = r.take(8) else { return true };
+                    if has_view(att[0]) || has_view(att[1]) {
+                        return true;
+                    }
+                }
+                let Ok(has_ds) = r.u() else { return true };
+                if has_ds != 0 {
+                    let Ok(ds) = r.take(9) else { return true };
+                    if has_view(ds[0]) {
+                        return true;
+                    }
+                }
+                if r.take(4).is_err() {
+                    return true;
+                }
+                in_pass = Some(true);
+                0
+            }
+            (None, op::BEGIN_COMPUTE_PASS) => {
+                in_pass = Some(false);
+                3
+            }
+            (None, op::COPY_B2B) => 5,
+            (None, op::COPY_B2T) => {
+                let Ok(s) = r.take(4 + 6 + 3) else { return true };
+                if s[4] == tex_id {
+                    return true;
+                }
+                0
+            }
+            (None, op::COPY_T2B) => {
+                let Ok(s) = r.take(6 + 4 + 3) else { return true };
+                if s[0] == tex_id {
+                    return true;
+                }
+                0
+            }
+            (None, op::COPY_T2T) => {
+                let Ok(s) = r.take(6 + 6 + 3) else { return true };
+                if s[0] == tex_id || s[6] == tex_id {
+                    return true;
+                }
+                0
+            }
+            (None, op::CLEAR_BUFFER) => 3,
+            (None, op::RESOLVE_QUERY_SET) => 5,
+            (Some(_), op::END_PASS) => {
+                in_pass = None;
+                0
+            }
+            (Some(_), op::SET_PIPELINE) => 1,
+            (Some(_), op::SET_BIND_GROUP) => {
+                if r.take(2).is_err() {
+                    return true;
+                }
+                let Ok(n) = r.u() else { return true };
+                n as usize
+            }
+            (Some(true), op::EXECUTE_BUNDLES) => {
+                let Ok(n) = r.u() else { return true };
+                n as usize
+            }
+            (Some(true), op::SET_VERTEX_BUFFER) => 4,
+            (Some(true), op::SET_INDEX_BUFFER) => 4,
+            #[cfg(feature = "native-raster")]
+            (Some(true), op::RASTER) => {
+                let Ok(n) = r.u() else { return true };
+                n as usize
+            }
+            (Some(true), op::DRAW) => 4,
+            (Some(true), op::DRAW_INDEXED) => 5,
+            (Some(true), op::DRAW_INDIRECT | op::DRAW_INDEXED_INDIRECT) => 2,
+            (Some(true), op::SET_VIEWPORT) => 6,
+            (Some(true), op::SET_SCISSOR | op::SET_BLEND_CONSTANT) => 4,
+            (Some(true), op::SET_STENCIL_REF | op::BEGIN_OCCLUSION) => 1,
+            (Some(true), op::END_OCCLUSION) => 0,
+            (Some(false), op::DISPATCH) => 3,
+            (Some(false), op::DISPATCH_INDIRECT) => 2,
+            _ => return true,
+        };
+        if r.take(skip).is_err() {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -742,5 +846,23 @@ mod tests {
         assert!(validate(&[op::BEGIN_COMPUTE_PASS, 0, NONE, NONE]).unwrap_err().contains("not ended"));
         assert!(validate(&[99]).is_err());
         assert!(validate(&[op::BEGIN_RENDER_PASS, u32::MAX]).is_err(), "absurd attachment counts fail cleanly");
+    }
+
+    #[test]
+    fn deferred_canvas_scan_detects_direct_and_copy_uses() {
+        let s = sample();
+        // sample() uses color view 7, resolve view 8, depth view 9
+        assert!(stream_references_canvas(&s, 99, &[7]));
+        assert!(stream_references_canvas(&s, 99, &[8]));
+        assert!(stream_references_canvas(&s, 99, &[9]));
+        assert!(!stream_references_canvas(&s, 99, &[100, 101]));
+        // COPY_B2T targeting tex 55
+        let mut copy = vec![op::COPY_B2T, 1, 0, 0, 0, 55, 0, 0, 0, 0, 0, 4, 4, 1];
+        assert!(stream_references_canvas(&copy, 55, &[]));
+        assert!(!stream_references_canvas(&copy, 56, &[]));
+        // COPY_T2T with dst tex 77
+        copy = vec![op::COPY_T2T, 10, 0, 0, 0, 0, 0, 77, 0, 0, 0, 0, 0, 4, 4, 1];
+        assert!(stream_references_canvas(&copy, 77, &[]));
+        assert!(!stream_references_canvas(&copy, 78, &[]));
     }
 }

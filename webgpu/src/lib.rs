@@ -626,6 +626,7 @@ pub struct WindowFrame {
 /// End of the page's frame: flush pending writes, copy the window canvas into the target if it
 /// rendered into an intermediate, and release this frame's textures. Then composite and present.
 pub fn end_window_frame() -> WindowFrame {
+    materialize_window_canvas();
     let Some(g) = gpu::get() else { return WindowFrame::default() };
     let mut out = WindowFrame::default();
     STATE.with(|s| {
@@ -672,6 +673,7 @@ pub fn end_window_frame() -> WindowFrame {
 /// Falls back to synchronous [`end_window_frame`] + `queue.present` when a blit
 /// is needed, replay is inactive, or the device is lost.
 pub fn end_window_frame_present(frame: wgpu::SurfaceTexture) -> WindowFrame {
+    materialize_window_canvas();
     let Some(g) = gpu::get() else {
         drop(frame);
         return WindowFrame::default();
@@ -732,6 +734,35 @@ pub fn end_window_frame_present(frame: wgpu::SurfaceTexture) -> WindowFrame {
 /// Wait for any in-flight asynchronous frame presentation on the replay worker.
 pub fn wait_present() {
     STATE.with(|s| replay::wait_present(&mut s.borrow_mut()));
+}
+
+/// If the window canvas handed out a deferred texture id this frame, acquire the
+/// host surface image now (outside any `STATE` borrow) and replace the deferred
+/// slab slots in-place with real `wgpu::Texture` and `wgpu::TextureView` handles.
+pub fn materialize_window_canvas() {
+    let is_deferred = STATE.with(|s| {
+        let st = s.borrow();
+        st.canvases
+            .get(st.window_canvas as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|cv| cv.deferred)
+    });
+    if !is_deferred {
+        return;
+    }
+    let Some(g) = gpu::get() else { return };
+    WINDOW.with(|w| {
+        let mut w = w.borrow_mut();
+        let _ = w.acquire();
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            let wid = st.window_canvas as usize;
+            let State { canvases, slab, .. } = &mut *st;
+            if let Some(Some(cv)) = canvases.get_mut(wid) {
+                cv.materialize(&g.device, slab, w.target.as_ref());
+            }
+        });
+    });
 }
 
 /// A page can draw once at startup, from an input event, or after a loader
