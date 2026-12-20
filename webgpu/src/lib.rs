@@ -759,7 +759,7 @@ pub fn materialize_window_canvas() -> Result<(), String> {
         return Ok(());
     }
     let Some(g) = gpu::get() else { return Ok(()) };
-    WINDOW.with(|w| {
+    let reused = WINDOW.with(|w| {
         let mut w = w.borrow_mut();
         if let Err(e) = w.acquire() {
             STATE.with(|s| {
@@ -772,22 +772,26 @@ pub fn materialize_window_canvas() -> Result<(), String> {
             });
             return Err(e);
         }
-        STATE.with(|s| {
+        let reused = STATE.with(|s| {
             let mut st = s.borrow_mut();
             let wid = st.window_canvas as usize;
-            let reused = {
-                let State { canvases, slab, .. } = &mut *st;
-                canvases
-                    .get_mut(wid)
-                    .and_then(Option::as_mut)
-                    .and_then(|cv| cv.materialize(&g.device, slab, w.target.as_ref()))
-            };
-            // A reused owned fallback retains the previous frame's texels. Submit the clear
-            // immediately on the queue (previous frame's owned work is already submitted at
-            // end_window_frame, and no current-frame work can reference this texture before
-            // materialization) so direct queue ops like copyExternalImageToTexture, writeTexture,
-            // and read_rgba also observe a cleared texture in strict order.
-            if let Some(tex) = reused && !gpu::is_lost() {
+            let State { canvases, slab, .. } = &mut *st;
+            canvases
+                .get_mut(wid)
+                .and_then(Option::as_mut)
+                .and_then(|cv| cv.materialize(&g.device, slab, w.target.as_ref()))
+        });
+        Ok(reused)
+    })?;
+    // A reused owned fallback retains the previous frame's texels. Flush any earlier batched
+    // or replay-queued work first (so prior readers of the owned texture see the previous frame),
+    // then submit the transparent clear immediately on the queue before any subsequent render,
+    // copy, writeTexture, read_rgba, or end-of-frame blit.
+    if let Some(tex) = reused {
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            flush(&mut st, g.as_ref(), false);
+            if !gpu::is_lost() {
                 let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
                 let mut enc = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("canvas clear"),
@@ -811,13 +815,14 @@ pub fn materialize_window_canvas() -> Result<(), String> {
                     });
                 }
                 g.queue.submit(std::iter::once(enc.finish()));
+                let wid = st.window_canvas as usize;
                 if let Some(Some(cv)) = st.canvases.get_mut(wid) {
                     cv.pending_clear = false;
                 }
             }
         });
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 /// A page can draw once at startup, from an input event, or after a loader
