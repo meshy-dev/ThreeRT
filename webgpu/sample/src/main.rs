@@ -82,6 +82,36 @@ fn opts() -> Opts {
     }
 }
 
+#[cfg(feature = "v8")]
+extern "C" fn now_fast(_recv: jsc::v8::Local<jsc::v8::Object>) -> f64 {
+    rt::page_now()
+}
+
+#[cfg(feature = "v8")]
+extern "C" fn request_frame_fast(_recv: jsc::v8::Local<jsc::v8::Object>) {
+    WANT_FRAME.with(|w| w.set(true));
+}
+
+#[cfg(feature = "v8")]
+const FAST_NOW: &[jsc::v8::fast_api::CFunction] = &[jsc::v8::fast_api::CFunction::new(
+    now_fast as _,
+    &jsc::v8::fast_api::CFunctionInfo::new(
+        jsc::v8::fast_api::Type::Float64.as_info(),
+        &[jsc::v8::fast_api::Type::V8Value.as_info()],
+        jsc::v8::fast_api::Int64Representation::Number,
+    ),
+)];
+
+#[cfg(feature = "v8")]
+const FAST_REQUEST_FRAME: &[jsc::v8::fast_api::CFunction] = &[jsc::v8::fast_api::CFunction::new(
+    request_frame_fast as _,
+    &jsc::v8::fast_api::CFunctionInfo::new(
+        jsc::v8::fast_api::Type::Void.as_info(),
+        &[jsc::v8::fast_api::Type::V8Value.as_info()],
+        jsc::v8::fast_api::Int64Representation::Number,
+    ),
+)];
+
 fn install_sys(c: Ctx, sys: Value) {
     let def = |name: &str, f: Value| sys.set(c, name, f);
     #[cfg(feature = "hybrid")]
@@ -91,14 +121,33 @@ fn install_sys(c: Ctx, sys: Value) {
     if std::env::args().any(|arg| arg == "--analyze") {
         def("analyze", c.num(1.0));
     }
-    def("now", c.function(|c, _, _| Ok(c.num(rt::page_now()))));
+    #[cfg(feature = "v8")]
+    {
+        if rt::call_trace().is_none() {
+            def("now", c.fast_function(|c, _, _| Ok(c.num(rt::page_now())), FAST_NOW));
+            def("requestFrame", c.fast_function(|c, _, _| {
+                WANT_FRAME.with(|w| w.set(true));
+                Ok(c.undefined())
+            }, FAST_REQUEST_FRAME));
+        } else {
+            def("now", c.function(|c, _, _| Ok(c.num(rt::page_now()))));
+            def("requestFrame", c.function(|c, _, _| {
+                WANT_FRAME.with(|w| w.set(true));
+                Ok(c.undefined())
+            }));
+        }
+    }
+    #[cfg(not(feature = "v8"))]
+    {
+        def("now", c.function(|c, _, _| Ok(c.num(rt::page_now()))));
+        def("requestFrame", c.function(|c, _, _| {
+            WANT_FRAME.with(|w| w.set(true));
+            Ok(c.undefined())
+        }));
+    }
     def("wakeAt", c.function(|c, _, a| {
         let t = a.first().map(|v| v.to_num(c)).unwrap_or(f64::INFINITY);
         WAKE_AT.with(|w| w.set(if t.is_nan() { f64::INFINITY } else { t }));
-        Ok(c.undefined())
-    }));
-    def("requestFrame", c.function(|c, _, _| {
-        WANT_FRAME.with(|w| w.set(true));
         Ok(c.undefined())
     }));
     def("log", c.function(|c, _, a| {

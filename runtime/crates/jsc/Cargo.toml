@@ -1,9 +1,15 @@
 [package]
 name = "threert-jsc"
-description = "JavaScriptCore bindings for ThreeRT runtime, shared with PocketJS's JavaScriptCore guest"
+description = "JavaScript engine bindings for ThreeRT runtime (JSC on Apple / optional V8 backend)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["jsc"]
+jsc = ["dep:pocket-guest-jsc"]
+v8 = ["dep:v8"]
+
 [dependencies]
-pocket-guest-jsc.workspace = true
+pocket-guest-jsc = { workspace = true, optional = true }
+v8 = { version = "158.1.0", optional = true }

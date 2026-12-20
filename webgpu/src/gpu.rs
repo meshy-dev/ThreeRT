@@ -1,6 +1,7 @@
 //! The process-wide wgpu instance/adapter/device/queue, and the error sink that turns wgpu's
 //! errors into WebGPU error scopes and `uncapturederror` events.
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::fmt;
@@ -198,6 +199,8 @@ struct Sink {
 }
 
 static SINK: Mutex<Sink> = Mutex::new(Sink { scopes: Vec::new(), uncaptured: Vec::new(), suppress: 0, logged: 0, seen: Vec::new() });
+static HAS_UNCAPTURED: AtomicBool = AtomicBool::new(false);
+static SCOPE_DEPTH: AtomicU32 = AtomicU32::new(0);
 
 fn sink() -> std::sync::MutexGuard<'static, Sink> {
     SINK.lock().unwrap_or_else(|e| e.into_inner())
@@ -255,6 +258,7 @@ pub fn report(kind: ErrKind, msg: String) {
     }
     if s.uncaptured.len() < 256 {
         s.uncaptured.push((kind, msg));
+        HAS_UNCAPTURED.store(true, Ordering::Relaxed);
     }
 }
 
@@ -263,24 +267,31 @@ pub fn validation(msg: impl Into<String>) {
 }
 
 pub(crate) fn has_scope() -> bool {
-    !sink().scopes.is_empty()
+    SCOPE_DEPTH.load(Ordering::Relaxed) != 0
 }
 
 pub fn push_scope(filter: ErrKind) {
-    sink().scopes.push((filter, None));
+    let mut s = sink();
+    s.scopes.push((filter, None));
+    SCOPE_DEPTH.store(s.scopes.len() as u32, Ordering::Relaxed);
 }
 
 /// `Err` when the stack is empty (an OperationError for the page).
 pub fn pop_scope() -> Result<Option<(ErrKind, String)>, ()> {
-    sink().scopes.pop().map(|(_, e)| e).ok_or(())
+    let mut s = sink();
+    let popped = s.scopes.pop().map(|(_, e)| e).ok_or(());
+    SCOPE_DEPTH.store(s.scopes.len() as u32, Ordering::Relaxed);
+    popped
 }
 
 pub fn take_uncaptured() -> Vec<(ErrKind, String)> {
-    std::mem::take(&mut sink().uncaptured)
+    let mut s = sink();
+    HAS_UNCAPTURED.store(false, Ordering::Relaxed);
+    std::mem::take(&mut s.uncaptured)
 }
 
 pub fn has_uncaptured() -> bool {
-    !sink().uncaptured.is_empty()
+    HAS_UNCAPTURED.load(Ordering::Relaxed)
 }
 
 /// Run `f` with errors swallowed (internal bookkeeping calls that may legitimately fail).
@@ -318,6 +329,8 @@ pub fn reset_errors() {
     s.uncaptured.clear();
     s.logged = 0;
     s.seen.clear();
+    SCOPE_DEPTH.store(0, Ordering::Relaxed);
+    HAS_UNCAPTURED.store(false, Ordering::Relaxed);
 }
 
 #[cfg(test)]

@@ -7,3 +7,6 @@ license.workspace = true
 
 [dependencies]
 jsc.workspace = true
+
+[dev-dependencies]
+jsc = { package = "threert-jsc", path = "../jsc", features = ["jsc"] }

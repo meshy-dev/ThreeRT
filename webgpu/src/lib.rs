@@ -377,7 +377,7 @@ pub(crate) fn encode_writes(st: &mut State, g: &Gpu, enc: &mut wgpu::CommandEnco
     let need = w.staging.len() as u64; // a multiple of 4, as every write's size and offset
     // Animated geometry can exceed one 64 KiB chunk. Reuse medium-sized
     // allocations too, while keeping one-off asset uploads out of the pool.
-    let staging_limit = if st.tuned { 4 * BELT_CHUNK } else { BELT_CHUNK };
+    let staging_limit = 4 * BELT_CHUNK;
     let mapped = if need <= staging_limit {
         let belt = w.belt.get_or_insert_with(|| wgpu::util::StagingBelt::new(g.device.clone(), BELT_CHUNK));
         let size = wgpu::BufferSize::new(need).expect("writes are not empty");
@@ -477,11 +477,7 @@ fn flush_inline(st: &mut State, g: &Gpu, end_frame: bool) -> Option<wgpu::Submis
         // the belt's chunks are unmapped for the GPU, and mapped again once it is done with them
         st.writes.finish_belt();
         if let Some(f) = trace { f("wgpu.submit"); }
-        submission = if st.tuned {
-            g.queue.submit(st.finished.drain(..))
-        } else {
-            g.queue.submit(std::mem::take(&mut st.finished))
-        };
+        submission = g.queue.submit(st.finished.drain(..));
         st.pending_uploads = false;
         if gpu::is_lost() {
             if let Some(f) = trace { f(""); }

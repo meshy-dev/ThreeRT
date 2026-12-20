@@ -1,7 +1,18 @@
-//! JavaScriptCore for the desktop runtime: the C API and handle layer of PocketJS's JavaScriptCore
-//! guest (`pocket-guest-jsc`), so every native binding (net, Canvas 2D, WebGPU) and the PocketJS
-//! `ui` namespace share one realm and one value type.
+//! JavaScript engine bindings for the desktop runtime.
 //!
-//! JavaScriptCore ships with macOS, so the engine costs nothing on disk; with the
-//! `com.apple.security.cs.allow-jit` entitlement it runs with its full JIT tiers.
+//! By default this re-exports PocketJS's JavaScriptCore guest (`pocket-guest-jsc`), which ships
+//! with macOS/iOS at zero disk cost with full Apple ARM64 JIT tiers.
+//! With `--features v8` it exposes the same handle/context API over V8 (`v8` crate) for Windows
+//! and Linux A/B validation and deployment.
+#[cfg(all(feature = "jsc", not(feature = "v8")))]
 pub use pocket_guest_jsc::jsc::*;
+
+#[cfg(feature = "v8")]
+mod v8_backend;
+#[cfg(feature = "v8")]
+pub use v8_backend::*;
+#[cfg(feature = "v8")]
+pub use v8;
+
+#[cfg(not(any(feature = "jsc", feature = "v8")))]
+compile_error!("threert-jsc requires either the `jsc` or `v8` feature");

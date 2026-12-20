@@ -9,3 +9,6 @@ license.workspace = true
 jsc.workspace = true
 rt.workspace = true
 canvas2d-core.workspace = true
+
+[dev-dependencies]
+jsc = { package = "threert-jsc", path = "../jsc", features = ["jsc"] }

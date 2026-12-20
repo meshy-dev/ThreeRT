@@ -245,6 +245,8 @@ function pollTick() {
 class Stream {
   u: Uint32Array; f: Float32Array; i: Int32Array; n = 0;
   commandId = 0;
+  owner: GPUCommandEncoder | GPUCommandBuffer | null = null;
+  queued = false;
   constructor(cap = 2048) { this.u = new Uint32Array(cap); this.f = new Float32Array(this.u.buffer); this.i = new Int32Array(this.u.buffer); }
   grow(k: number) {
     const u = new Uint32Array(Math.max(this.u.length * 2, this.n + k + 64));
@@ -256,28 +258,71 @@ class Stream {
 }
 const streamPool: Stream[] = [];
 const takeStream = () => streamPool.pop() ?? new Stream();
-function giveStream(s: Stream) { s.n = s.commandId = 0; if (streamPool.length < 8 && s.u.length <= 1 << 20) streamPool.push(s); }
+function giveStream(s: Stream) { s.n = s.commandId = 0; s.owner = null; if (streamPool.length < 8 && s.u.length <= 1 << 20) streamPool.push(s); }
 
 // The lifetime token follows an encoder into its one command buffer. The
 // stream holds only numeric words, so it cannot keep its owner alive. An
 // abandoned finish() must release its native copy on the next submit too.
+// Registration in FinalizationRegistry is deferred to a microtask so normal
+// same-turn createCommandEncoder -> finish -> submit lifecycles avoid any
+// register/unregister churn or token allocation.
 const recordings = new Set<Stream>();
 const abandoned = typeof FinalizationRegistry === "function" ? new FinalizationRegistry<Stream>((s) => {
   recordings.delete(s);
   if (s.commandId) released.push(s.commandId);
 }) : null;
-function trackStream(s: Stream) {
-  if (!abandoned) return;
-  const token = {};
-  abandoned.register(token, s, token);
+const pendingTrack: Stream[] = [];
+let trackScheduled = false;
+function flushPendingTracks() {
+  trackScheduled = false;
+  for (let i = 0; i < pendingTrack.length; i++) {
+    const s = pendingTrack[i];
+    s.queued = false;
+    const owner = s.owner;
+    s.owner = null;
+    if (owner && abandoned && recordings.has(s)) {
+      const token = {};
+      owner._token = token;
+      abandoned.register(token, s, token);
+    }
+  }
+  pendingTrack.length = 0;
+}
+function trackStream(s: Stream, owner: GPUCommandEncoder) {
   recordings.add(s);
-  return token;
+  if (!abandoned) return;
+  s.owner = owner;
+  if (!s.queued) {
+    s.queued = true;
+    pendingTrack.push(s);
+    if (!trackScheduled) {
+      trackScheduled = true;
+      const qm = g.queueMicrotask;
+      if (typeof qm === "function") qm(flushPendingTracks);
+      else Promise.resolve().then(flushPendingTracks);
+    }
+  }
+}
+function transferStream(s: Stream, cb: GPUCommandBuffer, token?: object) {
+  cb._s = s;
+  if (token) {
+    cb._token = token;
+  } else if (s.owner) {
+    s.owner = cb;
+  }
 }
 function retireStream(s: Stream, token?: object) {
   if (token) {
     abandoned!.unregister(token);
-    recordings.delete(s);
   }
+  if (s.owner) {
+    s.owner = null;
+    if (pendingTrack.length && pendingTrack[pendingTrack.length - 1] === s) {
+      pendingTrack.pop();
+      s.queued = false;
+    }
+  }
+  recordings.delete(s);
   giveStream(s);
 }
 
@@ -538,7 +583,7 @@ export class GPUCommandEncoder {
   /** @internal */ _token?: object;
   /** @internal */ _state: "open" | "locked" | "ended" = "open";
   label: string;
-  /** @internal */ constructor(desc: any) { this._s = takeStream(); this._token = trackStream(this._s); this.label = desc?.label ?? ""; }
+  /** @internal */ constructor(desc: any) { this._s = takeStream(); trackStream(this._s, this); this.label = desc?.label ?? ""; }
 
   /** @internal */ _begin(what: string) {
     if (this._state !== "open") { validationError(`GPUCommandEncoder.${what}: the encoder is ${this._state === "locked" ? "locked by an open pass" : "finished"}`); return false; }
@@ -561,8 +606,15 @@ export class GPUCommandEncoder {
       if (!a) { for (let j = 0; j < 8; j++) u[n++] = 0; continue; }
       u[n++] = viewId(a.view); u[n++] = viewId(a.resolveTarget);
       u[n++] = a.loadOp === "clear" ? 1 : 0; u[n++] = a.storeOp === "discard" ? 1 : 0;
-      const c = colorOf(a.clearValue);
-      f[n++] = c[0]; f[n++] = c[1]; f[n++] = c[2]; f[n++] = c[3];
+      const c = a.clearValue;
+      if (!c) {
+        f[n++] = 0; f[n++] = 0; f[n++] = 0; f[n++] = 0;
+      } else if (Array.isArray(c) || ArrayBuffer.isView(c)) {
+        const seq = c as ArrayLike<number>;
+        f[n++] = +seq[0] || 0; f[n++] = +seq[1] || 0; f[n++] = +seq[2] || 0; f[n++] = +seq[3] || 0;
+      } else {
+        f[n++] = +c.r || 0; f[n++] = +c.g || 0; f[n++] = +c.b || 0; f[n++] = +c.a || 0;
+      }
     }
     const ds = desc.depthStencilAttachment;
     if (ds) {
@@ -587,7 +639,13 @@ export class GPUCommandEncoder {
     if (!ok) { pass._s = new Stream(64); pass._ended = true; return pass; }
     this._state = "locked";
     const tw = desc?.timestampWrites;
-    this._w([OP.BEGIN_COMPUTE_PASS, tw?.querySet ? tw.querySet._id : 0, vu32(tw?.beginningOfPassWriteIndex), vu32(tw?.endOfPassWriteIndex)]);
+    const s = this._s; if (s.n + 4 > s.u.length) s.grow(4);
+    const u = s.u, n = s.n;
+    u[n] = OP.BEGIN_COMPUTE_PASS;
+    u[n + 1] = tw?.querySet ? tw.querySet._id : 0;
+    u[n + 2] = vu32(tw?.beginningOfPassWriteIndex);
+    u[n + 3] = vu32(tw?.endOfPassWriteIndex);
+    s.n = n + 4;
     return pass;
   }
 
@@ -603,7 +661,15 @@ export class GPUCommandEncoder {
     let so = 0, dst: GPUBuffer, dOff = 0, size: number;
     if (a instanceof GPUBuffer) { dst = a; size = b === undefined ? src.size : b; }
     else { so = a; dst = b; dOff = c; size = d === undefined ? src.size - so : d; }
-    this._w([OP.COPY_B2B, src._id, so >>> 0, dst._id, dOff >>> 0, size >>> 0]);
+    const s = this._s; if (s.n + 6 > s.u.length) s.grow(6);
+    const u = s.u, n = s.n;
+    u[n] = OP.COPY_B2B;
+    u[n + 1] = src._id;
+    u[n + 2] = so >>> 0;
+    u[n + 3] = dst._id;
+    u[n + 4] = dOff >>> 0;
+    u[n + 5] = size >>> 0;
+    s.n = n + 6;
   }
   /** @internal */ _texInfo(t: any) { const o = originOf(t.origin); return [t.texture._id, (t.mipLevel ?? 0) >>> 0, o[0], o[1], o[2], aspectCode(t.aspect)]; }
   /** @internal */ _bufInfo(b: any) { return [b.buffer._id, (b.offset ?? 0) >>> 0, vu32(b.bytesPerRow), vu32(b.rowsPerImage)]; }
@@ -635,12 +701,20 @@ export class GPUCommandEncoder {
   finish(desc?: any) {
     let id = 0;
     if (this._state !== "open") validationError(`GPUCommandEncoder.finish: the encoder is ${this._state === "locked" ? "locked by an open pass" : "already finished"}`);
-    else id = N.finish(this._s.u, this._s.n);
+    else {
+      id = N.finish(this._s.u, this._s.n);
+      if (!id) {
+        retireStream(this._s, this._token);
+        this._token = undefined;
+        this._bundles = undefined;
+        this._state = "ended";
+        throw new Error("finish: bad command stream");
+      }
+    }
     const cb = new GPUCommandBuffer(id, desc?.label, false);
     if (id) {
       this._s.commandId = id;
-      cb._s = this._s;
-      cb._token = this._token;
+      transferStream(this._s, cb, this._token);
       cb._bundles = this._bundles;
     } else if (this._state !== "ended") {
       retireStream(this._s, this._token);
@@ -749,9 +823,17 @@ export class GPUTexture extends GPUObjectBase {
     this.dimension = desc.dimension ?? "2d"; this.format = desc.format; this.usage = desc.usage;
   }
   createView(desc?: any) {
-    const plain = !desc || (desc.format === undefined && desc.dimension === undefined && (desc.aspect ?? "all") === "all" && !desc.baseMipLevel && desc.mipLevelCount === undefined && !desc.baseArrayLayer && desc.arrayLayerCount === undefined && !desc.usage);
+    if (desc == null) {
+      if (this._view) return this._view;
+      const v = new GPUTextureView(N.createDefaultView ? N.createDefaultView(this._id) : N.createView(this._id, null), undefined);
+      dependencies.set(v, this);
+      this._view = v;
+      return v;
+    }
+    const plain = desc.format === undefined && desc.dimension === undefined && (desc.aspect ?? "all") === "all" && !desc.baseMipLevel && desc.mipLevelCount === undefined && !desc.baseArrayLayer && desc.arrayLayerCount === undefined && !desc.usage;
     if (plain && this._view) return this._view;
-    const v = new GPUTextureView(N.createView(this._id, plain ? null : toJSON(desc)), desc?.label);
+    const id = plain && N.createDefaultView ? N.createDefaultView(this._id) : N.createView(this._id, plain ? null : toJSON(desc));
+    const v = new GPUTextureView(id, desc.label);
     dependencies.set(v, this);
     if (plain) this._view = v;
     return v;
@@ -800,23 +882,48 @@ function imageSource(src: any): [number, any, number, number] | null {
   return null;
 }
 
+let submitIds = new Uint32Array(16);
+
+function throwWriteError(err: number): never {
+  if (err === 1) throw new TypeError("writeBuffer data must be an ArrayBuffer or ArrayBufferView");
+  throw domError("writeBuffer data range is out of bounds", "OperationError");
+}
+
 export class GPUQueue {
   label = "";
   submit(cbs: Iterable<GPUCommandBuffer>) {
-    const commands = Array.from(cbs);
-    const ids: number[] = [];
-    for (const cb of commands) {
+    if (Array.isArray(cbs) && cbs.length === 1) {
+      const cb = cbs[0];
       if (!(cb instanceof GPUCommandBuffer)) throw new TypeError("Expected a GPUCommandBuffer");
-      ids.push(cb._id);
+      const hasErr = N.submitOne ? N.submitOne(cb._id) : (submitIds[0] = cb._id, N.submit(submitIds, 1));
+      cb._retire();
+      if (released.length) flushReleased();
+      if (hasErr === undefined || hasErr) drainErrors();
+      return;
     }
-    N.submit(ids, ids.length);
-    for (const cb of commands) cb._retire();
-    flushReleased();
-    drainErrors();
+    const commands = Array.isArray(cbs) ? cbs : Array.from(cbs);
+    const n = commands.length;
+    if (n > submitIds.length) submitIds = new Uint32Array(Math.max(submitIds.length * 2, n));
+    for (let i = 0; i < n; i++) {
+      const cb = commands[i];
+      if (!(cb instanceof GPUCommandBuffer)) throw new TypeError("Expected a GPUCommandBuffer");
+      submitIds[i] = cb._id;
+    }
+    const hasErr = N.submit(submitIds, n);
+    for (let i = 0; i < n; i++) commands[i]._retire();
+    if (released.length) flushReleased();
+    if (hasErr === undefined || hasErr) drainErrors();
   }
-  writeBuffer(b: GPUBuffer, offset: number, data: any, dataOffset = 0, size?: number) {
-    const bpe = ArrayBuffer.isView(data) ? ((data as any).BYTES_PER_ELEMENT ?? 1) : 1;
-    try { N.writeBuffer(b._id, offset, data, dataOffset * bpe, size === undefined ? -1 : size * bpe); } catch (e) { rethrow(e); }
+  writeBuffer(b: GPUBuffer, offset: number, data: any, dataOffset?: number, size?: number) {
+    let byteOffset = 0, byteSize = -1;
+    if (dataOffset !== undefined || size !== undefined) {
+      const bpe = ArrayBuffer.isView(data) ? ((data as any).BYTES_PER_ELEMENT ?? 1) : 1;
+      byteOffset = (dataOffset ?? 0) * bpe;
+      if (size !== undefined) byteSize = size * bpe;
+    }
+    let err: number | undefined;
+    try { err = N.writeBuffer(b._id, offset, data, byteOffset, byteSize); } catch (e) { rethrow(e); }
+    if (err) throwWriteError(err);
   }
   writeTexture(dst: any, data: any, layout: any, size: any) {
     const o = originOf(dst.origin), e = extentOf(size);
@@ -1019,6 +1126,7 @@ export class GPUCanvasContext {
     if (!this._config) throw domError("getCurrentTexture: the context is not configured", "InvalidStateError");
     let id: number;
     try { id = N.canvasTexture(this._cid); } catch (e) { rethrow(e); }
+    if (!id) throw domError("getCurrentTexture: canvas texture unavailable", "InvalidStateError");
     if (this._tex && this._tex._id === id) return this._tex;
     const c = this._config;
     this._tex = new GPUTexture(id, { size: [this.canvas.width >>> 0, this.canvas.height >>> 0, 1], format: c.format, usage: c.usage, label: "canvas" }, false);

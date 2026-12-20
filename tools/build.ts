@@ -28,6 +28,7 @@ type BuildOptions = {
   analyzeAll?: boolean;
   dlss: boolean;
   oidn: boolean;
+  v8: boolean;
 };
 const choices = {
   effects: ["marked","world"],
@@ -42,7 +43,7 @@ function parseArgs(argv: string[]) {
   let renderer: "path" | "webgpu" | "hybrid" = "path";
   let debug = false;
   let jsOnly = false;
-  const opts: BuildOptions = { defaults: {}, dlss: false, oidn: false };
+  const opts: BuildOptions = { defaults: {}, dlss: false, oidn: false, v8: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--renderer" || a.startsWith("--renderer=")) {
@@ -106,6 +107,8 @@ function parseArgs(argv: string[]) {
     } else if (a === "--with-dlss" || a === "--with-oidn") {
       if (a === "--with-dlss") opts.dlss = true;
       else opts.oidn = true;
+    } else if (a === "--v8") {
+      opts.v8 = true;
     } else if (a === "--debug") {
       debug = true;
     } else if (a === "--js-only") {
@@ -250,12 +253,18 @@ async function buildWebGpu(renderer: "webgpu" | "hybrid", debug: boolean, jsOnly
   }
   if (opts.dlss && (!process.env.DLSS_SDK || !process.env.VULKAN_SDK)) throw new Error("--with-dlss requires DLSS_SDK and VULKAN_SDK");
   if (opts.oidn && !process.env.OIDN_DIR) throw new Error("--with-oidn requires OIDN_DIR");
-  const env = windows ? windowsJsc(root, out) : process.env;
+  const env = windows && !opts.v8 ? windowsJsc(root, out) : process.env;
   const cargoArgs = ["build", "--locked"];
-  if (renderer === "hybrid") cargoArgs.push("-p", "threert-webgpu-sample", "--features", [
-    "hybrid", opts.dlss && "dlss", opts.oidn && "oidn",
-  ].filter(Boolean).join(","));
-  else cargoArgs.push("--workspace");
+  if (renderer === "hybrid") {
+    cargoArgs.push("-p", "threert-webgpu-sample");
+    if (opts.v8) cargoArgs.push("--no-default-features");
+    cargoArgs.push("--features", [
+      "hybrid", opts.dlss && "dlss", opts.oidn && "oidn", opts.v8 && "v8",
+    ].filter(Boolean).join(","));
+  } else {
+    cargoArgs.push("--workspace");
+    if (opts.v8) cargoArgs.push("--no-default-features", "--features", "v8");
+  }
   if (!debug) cargoArgs.push("--release");
   run("cargo", cargoArgs, join(root, "webgpu"), env);
 

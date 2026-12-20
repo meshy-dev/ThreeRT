@@ -28,11 +28,29 @@ pub(crate) struct Dispatcher {
     progress: Progress,
     // The page owns first-use clears until a successful flush acknowledges them.
     sent_clears: Vec<u32>,
+    free_staging: Vec<Vec<u8>>,
+    free_ops: Vec<Vec<(u32, u64, u32, u32)>>,
+    free_words: Vec<Vec<u32>>,
 }
 
 impl Dispatcher {
     pub(crate) fn pending(&self) -> bool {
         self.progress != Progress::Idle
+    }
+
+    fn drain_recycled(&mut self) {
+        let Some(w) = &self.worker else { return };
+        while let Ok(r) = w.recycled.try_recv() {
+            if r.staging.capacity() > 0 && self.free_staging.len() < 4 {
+                self.free_staging.push(r.staging);
+            }
+            if r.ops.capacity() > 0 && self.free_ops.len() < 4 {
+                self.free_ops.push(r.ops);
+            }
+            if r.words.capacity() > 0 && self.free_words.len() < 4 {
+                self.free_words.push(r.words);
+            }
+        }
     }
 
     fn ready(&mut self) -> bool {
@@ -49,6 +67,9 @@ impl Dispatcher {
         self.unavailable = true;
         self.progress = Progress::Idle;
         self.sent_clears.clear();
+        self.free_staging.clear();
+        self.free_ops.clear();
+        self.free_words.clear();
         self.worker = None;
         gpu::report(
             gpu::ErrKind::Internal,
@@ -71,9 +92,16 @@ impl Dispatcher {
     }
 }
 
+struct Recycled {
+    staging: Vec<u8>,
+    ops: Vec<(u32, u64, u32, u32)>,
+    words: Vec<u32>,
+}
+
 struct Worker {
     jobs: SyncSender<Job>,
     done: Receiver<Reply>,
+    recycled: Receiver<Recycled>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -112,10 +140,25 @@ impl Packet {
                 clears.push(canvas.current);
             }
         }
+        let (staging, ops) = if st.writes.ops.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            st.replay.drain_recycled();
+            (
+                mem::replace(
+                    &mut st.writes.staging,
+                    st.replay.free_staging.pop().unwrap_or_default(),
+                ),
+                mem::replace(
+                    &mut st.writes.ops,
+                    st.replay.free_ops.pop().unwrap_or_default(),
+                ),
+            )
+        };
         Self {
             changes: st.slab.changes(),
-            staging: mem::take(&mut st.writes.staging),
-            ops: mem::take(&mut st.writes.ops),
+            staging,
+            ops,
             frame: st.frame.take(),
             finished: mem::take(&mut st.finished),
             uploads: mem::take(&mut st.pending_uploads),
@@ -131,8 +174,10 @@ impl Packet {
 
     // The page already owns the authoritative slab and canvas state.
     fn restore(self, st: &mut State) {
-        st.writes.staging = self.staging;
-        st.writes.ops = self.ops;
+        if !self.ops.is_empty() || !self.staging.is_empty() {
+            st.writes.staging = self.staging;
+            st.writes.ops = self.ops;
+        }
         st.frame = self.frame;
         st.finished.extend(self.finished);
         st.pending_uploads |= self.uploads;
@@ -144,10 +189,41 @@ struct Reply {
     clears: Vec<u32>,
 }
 
+fn send_recycled(tx: &SyncSender<Recycled>, st: &mut State, mut streams: Vec<Vec<u32>>) {
+    let staging = if st.writes.staging.is_empty()
+        && st.writes.staging.capacity() > 0
+        && st.writes.staging.capacity() <= 16 << 20
+    {
+        mem::take(&mut st.writes.staging)
+    } else {
+        Vec::new()
+    };
+    let ops = if st.writes.ops.is_empty()
+        && st.writes.ops.capacity() > 0
+        && st.writes.ops.capacity() <= 65536
+    {
+        mem::take(&mut st.writes.ops)
+    } else {
+        Vec::new()
+    };
+    let words = streams
+        .pop()
+        .filter(|v| v.capacity() > 0 && v.capacity() <= 256 * 1024)
+        .map(|mut v| {
+            v.clear();
+            v
+        })
+        .unwrap_or_default();
+    if staging.capacity() > 0 || ops.capacity() > 0 || words.capacity() > 0 {
+        let _ = tx.try_send(Recycled { staging, ops, words });
+    }
+}
+
 impl Worker {
     fn start(g: gpu::Handle) -> Option<Self> {
         let (jobs, rx) = mpsc::sync_channel(8);
         let (tx, done) = mpsc::channel();
+        let (recycle_tx, recycled) = mpsc::sync_channel(8);
         let thread = thread::Builder::new()
             .name("webgpu-render".into())
             .spawn(move || {
@@ -164,6 +240,7 @@ impl Worker {
                         Job::Submit(packet, streams) => {
                             packet.apply(&mut st, &mut clears);
                             encode(&mut st, g.as_ref(), &streams, &mut clears);
+                            send_recycled(&recycle_tx, &mut st, streams);
                             st.stats.replay_ns += start.elapsed().as_nanos() as u64;
                             continue;
                         }
@@ -171,6 +248,7 @@ impl Worker {
                             packet.apply(&mut st, &mut clears);
                             let submission = flush_inline(&mut st, g.as_ref(), false);
                             register(&g.queue, submission);
+                            send_recycled(&recycle_tx, &mut st, Vec::new());
                             st.stats.replay_ns += start.elapsed().as_nanos() as u64;
                             // The page can keep recording against the same canvas.
                             // Only a synchronous flush acknowledges the pending clears.
@@ -179,6 +257,7 @@ impl Worker {
                         Job::Flush(packet, release) => {
                             packet.apply(&mut st, &mut clears);
                             flush_inline(&mut st, g.as_ref(), false);
+                            send_recycled(&recycle_tx, &mut st, Vec::new());
                             // Release direct swapchain references before the host can
                             // present or resize, even if the page never submits again.
                             for id in release {
@@ -204,6 +283,7 @@ impl Worker {
         Some(Self {
             jobs,
             done,
+            recycled,
             thread: Some(thread),
         })
     }
@@ -216,6 +296,17 @@ impl Drop for Worker {
             let _ = thread.join();
         }
     }
+}
+
+/// Reuse a previously allocated command-word buffer (from inline or threaded replay).
+pub(crate) fn take_command_words(st: &mut State) -> Vec<u32> {
+    if st.command_words.capacity() > 0 {
+        let mut v = mem::take(&mut st.command_words);
+        v.clear();
+        return v;
+    }
+    st.replay.drain_recycled();
+    st.replay.free_words.pop().unwrap_or_default()
 }
 
 fn enqueue(st: &mut State, streams: &mut Vec<Vec<u32>>) -> bool {
@@ -383,6 +474,22 @@ pub(crate) fn flush(st: &mut State) {
     let clears = join(st, Job::Flush(packet, release));
     st.replay.progress = Progress::Idle;
     st.replay.sent_clears.clear();
+    st.replay.drain_recycled();
+    if st.writes.staging.capacity() == 0 {
+        if let Some(buf) = st.replay.free_staging.pop() {
+            st.writes.staging = buf;
+        }
+    }
+    if st.writes.ops.capacity() == 0 {
+        if let Some(ops) = st.replay.free_ops.pop() {
+            st.writes.ops = ops;
+        }
+    }
+    if st.command_words.capacity() == 0 {
+        if let Some(words) = st.replay.free_words.pop() {
+            st.command_words = words;
+        }
+    }
     if !gpu::is_lost() {
         if let Some(belt) = &mut st.writes.belt {
             belt.recall();
@@ -518,9 +625,11 @@ mod tests {
         let mut st = State::default();
         let (jobs, rx) = mpsc::sync_channel(8);
         let (tx, done) = mpsc::channel();
+        let (_rtx, recycled) = mpsc::sync_channel(8);
         st.replay.worker = Some(Worker {
             jobs,
             done,
+            recycled,
             thread: None,
         });
         let mut canvas = Canvas::new(false, 1, 1);
