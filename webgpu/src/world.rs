@@ -541,7 +541,7 @@ pub struct VisibleDraw {
     pub route: DrawRoute,
     pub transparent: bool,
     pub depth: f64,
-    ordinal: usize,
+    ordinal: u64,
     object_id: u64,
     group_order: f64,
     render_order: f64,
@@ -672,6 +672,8 @@ struct PrimitiveSoA {
     material: Vec<MaterialId>,
     group_order: Vec<f64>,
     render_order: Vec<f64>,
+    ordinal: Vec<u64>,
+    has_custom_cull_sphere: Vec<bool>,
     local_cull_sphere: Vec<[f32; 4]>,
     world_matrix: Vec<[f32; 16]>,
     world_sphere: Vec<[f64; 4]>,
@@ -696,6 +698,8 @@ impl PrimitiveSoA {
             material: vec![MaterialId(0)],
             group_order: vec![0.0],
             render_order: vec![0.0],
+            ordinal: vec![0],
+            has_custom_cull_sphere: vec![false],
             local_cull_sphere: vec![[0.0; 4]],
             world_matrix: vec![IDENTITY_4X4],
             world_sphere: vec![[0.0; 4]],
@@ -793,6 +797,7 @@ pub struct RetainedWorld {
     visible: Vec<VisibleDraw>,
     dirty_instances: Vec<u32>,
     epoch: u64,
+    next_ordinal: u64,
     #[cfg(feature = "native-raster")]
     gpu_instances: GpuSceneBuffer,
 }
@@ -813,6 +818,7 @@ impl RetainedWorld {
             visible: Vec::new(),
             dirty_instances: Vec::new(),
             epoch: 0,
+            next_ordinal: 1,
             #[cfg(feature = "native-raster")]
             gpu_instances: GpuSceneBuffer::default(),
         }
@@ -840,7 +846,24 @@ impl RetainedWorld {
         let Some(slot) = self.meshes.get_mut(id.0) else {
             return false;
         };
+        let bounds_changed =
+            slot.local_sphere != record.local_sphere || slot.depth_center != record.depth_center;
+        let new_local_sphere = record.local_sphere;
+        let new_depth_center = record.depth_center;
         *slot = record;
+        if bounds_changed {
+            for idx in 1..self.prims.alive.len() {
+                if self.prims.alive[idx] && self.prims.mesh[idx] == id {
+                    if !self.prims.has_custom_cull_sphere[idx] {
+                        self.prims.local_cull_sphere[idx] = new_local_sphere;
+                        self.prims.world_sphere[idx] =
+                            transform_sphere_f64(&self.prims.world_matrix[idx], new_local_sphere);
+                    }
+                    self.prims.depth_point[idx] =
+                        transform_point_f64(&self.prims.world_matrix[idx], new_depth_center);
+                }
+            }
+        }
         true
     }
 
@@ -879,6 +902,7 @@ impl RetainedWorld {
     pub fn insert_primitive(&mut self, desc: PrimitiveDesc) -> Option<PrimitiveId> {
         let mesh = self.meshes.get(desc.mesh.0)?;
         let _mat = self.materials.get(desc.material.0)?;
+        let has_custom_cull = desc.local_cull_sphere.is_some();
         let local_sphere = desc.local_cull_sphere.unwrap_or(mesh.local_sphere);
         let depth_center = mesh.depth_center;
 
@@ -886,6 +910,8 @@ impl RetainedWorld {
         let offset = self.instances.alloc(count);
         let mut shadow = InstanceShadow::default();
         shadow.resize(count as usize, count > 1, false);
+        let ordinal = self.next_ordinal;
+        self.next_ordinal += 1;
 
         let idx = if let Some(free_idx) = self.prims.free.pop() {
             self.prims.alive[free_idx] = true;
@@ -897,6 +923,8 @@ impl RetainedWorld {
             self.prims.material[free_idx] = desc.material;
             self.prims.group_order[free_idx] = desc.group_order;
             self.prims.render_order[free_idx] = desc.render_order;
+            self.prims.ordinal[free_idx] = ordinal;
+            self.prims.has_custom_cull_sphere[free_idx] = has_custom_cull;
             self.prims.local_cull_sphere[free_idx] = local_sphere;
             self.prims.world_matrix[free_idx] = IDENTITY_4X4;
             self.prims.world_sphere[free_idx] = transform_sphere_f64(&IDENTITY_4X4, local_sphere);
@@ -922,6 +950,8 @@ impl RetainedWorld {
             self.prims.material.push(desc.material);
             self.prims.group_order.push(desc.group_order);
             self.prims.render_order.push(desc.render_order);
+            self.prims.ordinal.push(ordinal);
+            self.prims.has_custom_cull_sphere.push(has_custom_cull);
             self.prims.local_cull_sphere.push(local_sphere);
             self.prims.world_matrix.push(IDENTITY_4X4);
             self.prims
@@ -955,6 +985,7 @@ impl RetainedWorld {
         if self.materials.get(desc.material.0).is_none() {
             return false;
         }
+        let has_custom_cull = desc.local_cull_sphere.is_some();
         let local_sphere = desc.local_cull_sphere.unwrap_or(mesh.local_sphere);
         let depth_center = mesh.depth_center;
 
@@ -962,6 +993,8 @@ impl RetainedWorld {
         let old_offset = self.prims.instance_offset[idx];
         let mut offset = old_offset;
         if desc.instance_count != old_count {
+            self.dirty_instances
+                .retain(|&s| s < old_offset || s >= old_offset + old_count);
             self.instances.free(old_offset, old_count);
             offset = self.instances.alloc(desc.instance_count);
             self.prims.instance_offset[idx] = offset;
@@ -981,6 +1014,7 @@ impl RetainedWorld {
         self.prims.material[idx] = desc.material;
         self.prims.group_order[idx] = desc.group_order;
         self.prims.render_order[idx] = desc.render_order;
+        self.prims.has_custom_cull_sphere[idx] = has_custom_cull;
         self.prims.local_cull_sphere[idx] = local_sphere;
         self.prims.world_sphere[idx] =
             transform_sphere_f64(&self.prims.world_matrix[idx], local_sphere);
@@ -1006,6 +1040,8 @@ impl RetainedWorld {
         self.prims.alive[idx] = false;
         let off = self.prims.instance_offset[idx];
         let count = self.prims.instance_count[idx];
+        self.dirty_instances
+            .retain(|&s| s < off || s >= off + count);
         self.instances.free(off, count);
         self.prims.instance_offset[idx] = 0;
         self.prims.instance_count[idx] = 0;
@@ -1062,10 +1098,13 @@ impl RetainedWorld {
         }
 
         let shadow = &mut self.prims.shadow[idx];
+        let was_instanced = !shadow.local_bits.is_empty();
         let had_color = !shadow.color_bits.is_empty();
         let has_color = local_colors.is_some();
+        let instanced_changed = was_instanced != is_instanced;
         if shadow.prev_worlds.len() != count
             || (is_instanced && shadow.local_bits.len() != count * 16)
+            || (!is_instanced && was_instanced)
             || (has_color && shadow.color_bits.len() != count * 3)
             || (!has_color && had_color)
         {
@@ -1087,7 +1126,13 @@ impl RetainedWorld {
         let mut outcome = SyncOutcome::default();
 
         // Fast path for non-instanced rigid mesh with unchanged parent matrix.
-        if !is_instanced && count == 1 && !parent_changed && !has_color && !had_color {
+        if !is_instanced
+            && !was_instanced
+            && count == 1
+            && !parent_changed
+            && !has_color
+            && !had_color
+        {
             let slot = base_offset as usize;
             if shadow.was_moving[0] {
                 self.instances.records[slot].motion_3x4 = IDENTITY_3X4;
@@ -1137,7 +1182,8 @@ impl RetainedWorld {
                 color_changed = true;
             }
 
-            let transform_dirty = !shadow.has_prev[i] || parent_changed || local_changed;
+            let transform_dirty =
+                !shadow.has_prev[i] || parent_changed || local_changed || instanced_changed;
             if !transform_dirty {
                 let mut touched = color_changed;
                 if shadow.was_moving[i] {
@@ -1186,9 +1232,11 @@ impl RetainedWorld {
                 shadow.valid[i] = true;
                 outcome.valid += 1;
             } else {
-                // Singular or non-finite transform: mark invalid so TLAS skips it
-                // and GPU shaders never consume NaN/Inf.
-                rec.world_3x4 = IDENTITY_3X4;
+                // Singular or non-finite transform: zero out the transform so
+                // GPU instanced draws collapse degenerate vertices to invisible
+                // instead of rendering full size at the origin, and mark invalid
+                // so TLAS / `project_visible` skip it.
+                rec.world_3x4 = [0.0; 12];
                 rec.motion_3x4 = IDENTITY_3X4;
                 rec.meta = [0; 4];
                 if shadow.was_moving[i] {
@@ -1234,7 +1282,7 @@ impl RetainedWorld {
                 continue;
             }
             let count = self.prims.instance_count[idx];
-            if count == 0 {
+            if count == 0 || !self.prims.shadow[idx].valid.iter().any(|&v| v) {
                 continue;
             }
             if flags.contains(PrimFlags::FRUSTUM_CULL) {
@@ -1271,7 +1319,7 @@ impl RetainedWorld {
                 route,
                 transparent,
                 depth,
-                ordinal: idx,
+                ordinal: self.prims.ordinal[idx],
                 object_id: self.prims.object_id[idx],
                 group_order: self.prims.group_order[idx],
                 render_order: self.prims.render_order[idx],
@@ -1649,5 +1697,129 @@ mod tests {
         crate::STATE.with(|s| {
             *s.borrow_mut() = crate::State::default();
         });
+    }
+
+    #[test]
+    fn bugbot_edge_cases_singular_drop_local_mesh_bounds_dirty_prune_ordinal() {
+        let mut world = RetainedWorld::new();
+        let mesh = world.insert_mesh(unit_mesh()).unwrap();
+        let mat = world.insert_material(std_material()).unwrap();
+        let std_flags = PrimFlags::VISIBLE.union(PrimFlags::STANDARD_OPAQUE);
+        let planes = [
+            [1.0, 0.0, 0.0, 100.0],
+            [-1.0, 0.0, 0.0, 100.0],
+            [0.0, 1.0, 0.0, 100.0],
+            [0.0, -1.0, 0.0, 100.0],
+            [0.0, 0.0, 1.0, 100.0],
+            [0.0, 0.0, -1.0, 100.0],
+        ];
+        let proj_z = [0.0, 0.0, 1.0, 0.0];
+
+        // 1. Singular transform writes zero matrix and is excluded by project_visible.
+        let p_sing = world
+            .insert_primitive(PrimitiveDesc {
+                object_id: 1,
+                flags: std_flags,
+                layers: 1,
+                rt_mask: 1,
+                mesh,
+                material: mat,
+                group_order: 0.0,
+                render_order: 0.0,
+                instance_count: 1,
+                local_cull_sphere: None,
+            })
+            .unwrap();
+        world.begin_frame();
+        world
+            .sync_primitive_transforms(p_sing, &[0.0; 16], false, None, None)
+            .unwrap();
+        assert_eq!(world.instance_records()[0].world_3x4, [0.0; 12]);
+        assert!(world.project_visible(&planes, proj_z, 1, false, true).is_empty());
+
+        // 2. Dropping local_matrices recomputes world transform back to parent.
+        let mut local = [0u32; 16];
+        let offset_m = translate(7.0, 0.0, 0.0);
+        for k in 0..16 {
+            local[k] = offset_m[k].to_bits();
+        }
+        world.begin_frame();
+        world
+            .sync_primitive_transforms(p_sing, &IDENTITY_4X4, false, Some(&local), None)
+            .unwrap();
+        assert!((world.instance_records()[0].world_3x4[3] - 7.0).abs() < 1e-6);
+        world.begin_frame();
+        let drop_out = world
+            .sync_primitive_transforms(p_sing, &IDENTITY_4X4, false, None, None)
+            .unwrap();
+        assert_eq!(drop_out.updated, 1);
+        assert!((world.instance_records()[0].world_3x4[3] - 0.0).abs() < 1e-6);
+
+        // 3. update_mesh updates depth_point and local_sphere on static primitives immediately.
+        let mut moved_mesh = unit_mesh();
+        moved_mesh.depth_center = [0.0, 0.0, 42.0];
+        assert!(world.update_mesh(mesh, moved_mesh));
+        let vis = world.project_visible(&planes, proj_z, 1, false, true);
+        assert_eq!(vis.len(), 1);
+        assert!((vis[0].depth - 42.0).abs() < 1e-6);
+
+        // 4. Removing a primitive prunes its indices from dirty_instances.
+        assert!(!world.dirty_instances().is_empty());
+        assert!(world.remove_primitive(p_sing));
+        assert!(world.dirty_instances().is_empty());
+
+        // 5. Recycled SoA slot gets a strictly larger monotonic ordinal.
+        let p_a = world
+            .insert_primitive(PrimitiveDesc {
+                object_id: 10,
+                flags: std_flags,
+                layers: 1,
+                rt_mask: 1,
+                mesh,
+                material: mat,
+                group_order: 0.0,
+                render_order: 0.0,
+                instance_count: 1,
+                local_cull_sphere: None,
+            })
+            .unwrap();
+        let p_b = world
+            .insert_primitive(PrimitiveDesc {
+                object_id: 10,
+                flags: std_flags,
+                layers: 1,
+                rt_mask: 1,
+                mesh,
+                material: mat,
+                group_order: 0.0,
+                render_order: 0.0,
+                instance_count: 1,
+                local_cull_sphere: None,
+            })
+            .unwrap();
+        world.sync_primitive_transforms(p_a, &IDENTITY_4X4, false, None, None);
+        world.sync_primitive_transforms(p_b, &IDENTITY_4X4, false, None, None);
+        assert!(world.remove_primitive(p_a));
+        let p_c = world
+            .insert_primitive(PrimitiveDesc {
+                object_id: 10,
+                flags: std_flags,
+                layers: 1,
+                rt_mask: 1,
+                mesh,
+                material: mat,
+                group_order: 0.0,
+                render_order: 0.0,
+                instance_count: 1,
+                local_cull_sphere: None,
+            })
+            .unwrap();
+        world.sync_primitive_transforms(p_c, &IDENTITY_4X4, false, None, None);
+        let ordered: Vec<_> = world
+            .project_visible(&planes, proj_z, 1, false, true)
+            .iter()
+            .map(|d| d.primitive)
+            .collect();
+        assert_eq!(ordered, vec![p_b, p_c]);
     }
 }
