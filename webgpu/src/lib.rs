@@ -782,27 +782,35 @@ pub fn materialize_window_canvas() -> Result<(), String> {
                     .and_then(Option::as_mut)
                     .and_then(|cv| cv.materialize(&g.device, slab, w.target.as_ref()))
             };
-            // A reused owned fallback retains the previous frame's texels. Clear it in queue
-            // order before any subsequent draw, copy, writeTexture, or end-of-frame blit.
+            // A reused owned fallback retains the previous frame's texels. Submit the clear
+            // immediately on the queue (previous frame's owned work is already submitted at
+            // end_window_frame, and no current-frame work can reference this texture before
+            // materialization) so direct queue ops like copyExternalImageToTexture, writeTexture,
+            // and read_rgba also observe a cleared texture in strict order.
             if let Some(tex) = reused && !gpu::is_lost() {
                 let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-                let enc = frame_encoder(&mut st.frame, g.as_ref());
-                let _ = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                let mut enc = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("canvas clear"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
                 });
+                {
+                    let _ = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("canvas clear"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                }
+                g.queue.submit(std::iter::once(enc.finish()));
                 if let Some(Some(cv)) = st.canvases.get_mut(wid) {
                     cv.pending_clear = false;
                 }
