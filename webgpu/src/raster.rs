@@ -117,8 +117,23 @@ pub fn insert_buffer(buf: wgpu::Buffer) -> u32 {
     }))
 }
 
-/// Queue a write to a native vertex or uniform buffer. The caller retains
-/// the ID through queue.submit, just as for a draw. Copy now into the same
+/// Add `BLAS_INPUT` when ray queries are compiled in and enabled on `device`
+/// so native-owned geometry buffers can be shared directly with hardware
+/// acceleration structures without failing on non-RT adapters.
+#[inline]
+pub fn geometry_usage(device: &wgpu::Device, base: wgpu::BufferUsages) -> wgpu::BufferUsages {
+    #[cfg(feature = "ray-query")]
+    if base.intersects(wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX)
+        && device.features().contains(crate::ray::FEATURES)
+    {
+        return base | wgpu::BufferUsages::BLAS_INPUT;
+    }
+    let _ = device;
+    base
+}
+
+/// Queue a write to a native vertex, index, uniform, or storage buffer. The caller
+/// retains the ID through queue.submit, just as for a draw. Copy now into the same
 /// staging stream used by JS so the order of writes and submits is preserved.
 /// A valid empty write succeeds without adding an upload or advancing stats.
 pub fn upload(id: u32, offset: u64, bytes: &[u8]) -> bool {
@@ -139,7 +154,7 @@ pub fn upload(id: u32, offset: u64, bytes: &[u8]) -> bool {
         if b.destroyed
             || b.map != MapState::Unmapped
             || !b.usage.contains(Usage::COPY_DST)
-            || !b.usage.intersects(Usage::VERTEX | Usage::UNIFORM)
+            || !b.usage.intersects(Usage::VERTEX | Usage::UNIFORM | Usage::STORAGE | Usage::INDEX)
             || offset.checked_add(size).is_none_or(|end| end > b.size)
             || st.writes.staging.len().saturating_add(bytes.len()) > u32::MAX as usize
         {

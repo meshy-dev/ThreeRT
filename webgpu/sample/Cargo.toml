@@ -14,7 +14,7 @@ default = ["jsc"]
 jsc = ["threert-webgpu/jsc"]
 dlss = ["hybrid", "threert-webgpu/dlss"]
 oidn = ["hybrid", "threert-webgpu/oidn"]
-hybrid = ["threert-webgpu/ray-query", "dep:winit", "dep:serde_json", "dep:wry", "dep:percent-encoding", "dep:windows"]
+hybrid = ["threert-webgpu/ray-query", "threert-webgpu/native-raster", "dep:winit", "dep:serde_json", "dep:wry", "dep:percent-encoding", "dep:windows"]
 v8 = ["threert-webgpu/v8"]
 
 [dependencies]

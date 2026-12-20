@@ -80,6 +80,7 @@ pub mod res;
 mod shader;
 pub mod timing;
 mod uploads;
+pub mod world;
 
 pub use gpu::{Gpu, GpuOptions};
 /// Other native bindings on this VM can reuse the same calibrated numeric
