@@ -145,6 +145,16 @@ assert.equal(image.width, 641);
 assert.equal(image.height, 401);
 assert.ok(image.data[4 * (200 * image.width + 320)] > image.data[0] + 40, "blank on-demand image");
 const multi = ["--script", canvas, "--frames", "4"];
+// Offscreen throughput counts draws even outside animation callbacks.
+// It must not silently replace window or per-frame latency measurements.
+const clearEntry = join(root, "webgpu/tests/present-clear.js");
+for (const [entry, count] of [[still, 1], [canvas, 4], [clearEntry, 8]] as const) {
+  const log = run(["--offscreen-bench", "--script", entry, "--frames", String(count)], true);
+  assert.match(log, /\[offscreen\] in_flight=2 drain_us=\d+/);
+  const intervals = JSON.parse(log.match(/\[offscreen-us\] (\[[^\n]+\])/)![1]);
+  assert.equal(intervals.length, count);
+  assert.doesNotMatch(log, /\[(?:present|frame)-us\]/);
+}
 const sequence = join(out, "test", "sequence");
 mkdirSync(sequence, { recursive: true });
 for (let i = 0; i <= 4; i++) {
@@ -1510,9 +1520,15 @@ if (process.argv.includes("--window") || checkDx12) {
   const clear = run(["--window-bench", "--frames", "4", "--script", join(root, "webgpu/tests/present-clear.js")], true);
   const intervalsUs: number[] = JSON.parse(clear.match(/\[present-us\] (\[[^\n]+\])/)![1]);
   const stagesUs: number[][] = JSON.parse(clear.match(/\[present-parts-us\] (\[[^\n]+\])/)![1]);
+  const attempts: number[][] = JSON.parse(clear.match(/\[acquire-attempts\] (\[[^\n]+\])/)![1]);
   assert.equal(intervalsUs.length, 4);
   assert.ok(stagesUs.every(row => row.length === 6));
   assert.deepEqual(stagesUs.map(row => row.reduce((a, b) => a + b, 0)), intervalsUs);
+  assert.equal(attempts.length, intervalsUs.length);
+  for (const [i, [count, longestUs]] of attempts.entries()) {
+    assert.ok(count >= 1 && longestUs >= 0 && longestUs <= stagesUs[i][1]);
+    if (count === 1) assert.equal(longestUs, stagesUs[i][1]);
+  }
   const events = run(["--window-test", "--script", canvas], true);
   assert.match(events, /canvas pointer true/);
   assert.match(events, /presented 18 application frames/);

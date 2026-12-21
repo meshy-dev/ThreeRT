@@ -774,6 +774,12 @@ pub fn wait_present() {
     STATE.with(|s| replay::wait_present(&mut s.borrow_mut()));
 }
 
+/// Wait up to the given duration for the last asynchronous present.
+/// On timeout, keep the current draw pending and retry before acquiring an image.
+pub fn wait_present_for(budget: std::time::Duration) -> bool {
+    STATE.with(|s| replay::wait_present_for(&mut s.borrow_mut(), Some(budget)))
+}
+
 /// If the window canvas handed out a deferred texture id this frame, acquire the
 /// host surface image now (outside any `STATE` borrow) and replace the deferred
 /// slab slots in-place with real `wgpu::Texture` and `wgpu::TextureView` handles.
@@ -887,6 +893,17 @@ pub fn poll() {
         let _ = g.device.poll(wgpu::PollType::Poll);
     }
     reclaim::poll();
+}
+
+/// Register a GPU completion after earlier page submissions, including work
+/// still queued for replay. The callback may run on a worker or polling thread.
+pub fn on_submitted_work_done(done: impl FnOnce() + Send + 'static) {
+    let gpu = g();
+    STATE.with(|s| {
+        replay::after_submit(&mut s.borrow_mut(), gpu.as_ref(), move |queue, _| {
+            queue.on_submitted_work_done(done);
+        });
+    });
 }
 
 /// Block until the GPU finished all submitted work (headless pacing, measurements).

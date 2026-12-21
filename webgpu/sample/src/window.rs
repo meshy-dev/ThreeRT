@@ -16,6 +16,8 @@ use winit::window::{Window, WindowId};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod hud;
 mod pointer_lock;
+#[cfg(windows)]
+mod session;
 
 const SCENES: [&str; 5] = ["circuit", "gallery", "kaleido", "studio", "orrery"];
 
@@ -51,6 +53,7 @@ pub fn install_assets(c: Ctx, sys: Value, script: &str) {
 pub struct Demo {
     pub window: bool,
     pub bench: bool,
+    pub offscreen_bench: bool,
     pub profile: bool,
     pub cpu_profile: bool,
     scene: usize,
@@ -88,6 +91,7 @@ impl Demo {
     pub fn parse(args: &[String], get: impl Fn(&str) -> Option<String>) -> Self {
         let smoke = args.iter().any(|s| s == "--window-test");
         let window_bench = args.iter().any(|s| s == "--window-bench");
+        let offscreen_bench = args.iter().any(|s| s == "--offscreen-bench");
         if smoke && window_bench {
             eprintln!("Choose either --window-test or --window-bench");
             std::process::exit(1);
@@ -96,6 +100,7 @@ impl Demo {
             matches!(
                 s.as_str(),
                 "--bench"
+                    | "--offscreen-bench"
                     | "--cpu-profile"
                     | "--gpu-profile"
                     | "--frames"
@@ -174,6 +179,12 @@ impl Demo {
             std::process::exit(1);
         }
         let bench = args.iter().any(|s| s == "--bench") || profile || cpu_profile;
+        if offscreen_bench && (window || bench || present_mode.is_some()
+            || get("--sequence").is_some() || get("--shot").is_some())
+        {
+            eprintln!("--offscreen-bench requires a separate run without presentation, profiling or readback");
+            std::process::exit(1);
+        }
         let bounces = budget("--bounces", 1, 4);
         if bench && (window || get("--sequence").is_some() || get("--shot").is_some()) {
             eprintln!("--bench requires headless playback without PNG readback");
@@ -208,6 +219,7 @@ impl Demo {
         Self {
             window,
             bench,
+            offscreen_bench,
             profile,
             cpu_profile,
             bounces,
@@ -227,7 +239,7 @@ impl Demo {
             render_scale,
             balanced: args.iter().any(|s| s == "--balanced"),
             merged: args.iter().any(|s| s == "--merged"),
-            live: window || bench || args.iter().any(|s| s == "--live" || s == "--balanced"),
+            live: window || bench || offscreen_bench || args.iter().any(|s| s == "--live" || s == "--balanced"),
             scene,
             at: get("--at").and_then(|s| s.parse().ok()),
             duration: get("--duration").and_then(|s| s.parse().ok()),
@@ -239,7 +251,7 @@ impl Demo {
             frames: frames.unwrap_or(4),
             // A normal application can draw on demand. Do not wait for more
             // images unless the caller requested a sequence or benchmark.
-            entry_frames: frames.unwrap_or(if bench || get("--sequence").is_some() {
+            entry_frames: frames.unwrap_or(if bench || offscreen_bench || get("--sequence").is_some() {
                 4
             } else {
                 1
@@ -313,6 +325,51 @@ impl Demo {
     }
 }
 
+// Allow a normal 60 Hz refresh plus scheduling slack before switching to
+// the owned canvas and paying for a blit. Longer stalls yield to the event
+// loop between attempts without starting a second animation callback.
+const WINDOW_WAIT: Duration = Duration::from_millis(24);
+
+fn configure_surface(surface: &wgpu::Surface<'_>, config: &wgpu::SurfaceConfiguration) {
+    surface.configure(webgpu::device(), config);
+    #[cfg(windows)]
+    // SAFETY: the guard is scoped to the configured surface. No raw handles
+    // escape and no resources or synchronization objects are manipulated.
+    if let Some(raw) = unsafe { surface.as_hal::<wgpu::hal::api::Vulkan>() } {
+        raw.set_acquire_budget(WINDOW_WAIT);
+    }
+}
+
+#[derive(Default)]
+struct FrameTiming {
+    acquire: u64,
+    setup: u64,
+    callback: u64,
+    attempts: u64,
+    longest: u64,
+}
+
+impl FrameTiming {
+    fn record(&mut self, enter: u64, callback: u64, returned: u64, acquire: u64) {
+        self.acquire += acquire;
+        self.setup += callback - enter;
+        self.callback += returned - callback - acquire;
+        self.attempts += 1;
+        self.longest = self.longest.max(acquire);
+    }
+
+    fn parts(&self, previous: u64, returned: u64, encoded: u64, now: u64) -> [u64; 6] {
+        [
+            returned - previous - self.acquire - self.setup - self.callback,
+            self.acquire,
+            self.setup,
+            self.callback,
+            encoded - returned,
+            now - encoded,
+        ]
+    }
+}
+
 struct Preview<'a> {
     opts: &'a Opts,
     ctx: Ctx,
@@ -321,6 +378,8 @@ struct Preview<'a> {
     // Drop the child view before its parent and the native GPU surface.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     hud: hud::Hud,
+    #[cfg(windows)]
+    session: Option<session::Session>,
     window: Option<Arc<Window>>,
     surface: Option<Rc<wgpu::Surface<'static>>>,
     config: Option<wgpu::SurfaceConfiguration>,
@@ -344,6 +403,9 @@ struct Preview<'a> {
     previous_present_us: u64,
     present_times: Vec<u64>,
     present_parts: Vec<[u64; 6]>,
+    timing: FrameTiming,
+    acquire_attempts: Vec<[u64; 2]>,
+    bounded_present: bool,
 }
 
 impl Preview<'_> {
@@ -403,6 +465,14 @@ impl Preview<'_> {
             attrs.with_clip_children(!self.user_entry)
         };
         let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
+        #[cfg(windows)]
+        if self.opts.demo.window_bench {
+            if session::locked_at_start() {
+                eprintln!("[window] locked session, presentation timing may be throttled");
+            }
+        } else if !self.opts.demo.smoke {
+            self.session = session::Session::watch(&window);
+        }
         let surface = webgpu::instance()
             .create_surface(window.clone())
             .map_err(|e| e.to_string())?;
@@ -424,7 +494,7 @@ impl Preview<'_> {
             config.present_mode = mode;
         }
         config.usage |= caps.usages & wgpu::TextureUsages::COPY_SRC;
-        surface.configure(webgpu::device(), &config);
+        configure_surface(&surface, &config);
         self.config = Some(config);
         if size.width != (self.opts.width as f64 * dpr) as u32
             || size.height != (self.opts.height as f64 * dpr) as u32
@@ -458,14 +528,24 @@ impl Preview<'_> {
         // Three keeps requesting animation frames during compileAsync, even
         // before it has anything to present. Acquiring and discarding a
         // Vulkan image on every empty callback can exhaust the swapchain.
+        let bounded = self.bounded_present;
         let acquired = Rc::new(Cell::new(None));
         let acquire = {
             let slot = acquired.clone();
             let surface = surface.clone();
             move || {
                 let before = tick();
-                webgpu::wait_present();
-                let result = surface.get_current_texture();
+                let ready = if bounded {
+                    webgpu::wait_present_for(WINDOW_WAIT)
+                } else {
+                    webgpu::wait_present();
+                    true
+                };
+                let result = if ready {
+                    surface.get_current_texture()
+                } else {
+                    wgpu::CurrentSurfaceTexture::Timeout
+                };
                 let elapsed = tick() - before;
                 let texture = match &result {
                     wgpu::CurrentSurfaceTexture::Success(f)
@@ -494,8 +574,8 @@ impl Preview<'_> {
             }
             call_rt(self.ctx, "frame", rt::page_now());
         }
-        let returned = tick();
         let _ = webgpu::materialize_window_canvas();
+        let returned = tick();
         let Some((result, acquire_us)) = acquired.take() else {
             webgpu::end_window_frame();
             webgpu::clear_window_target();
@@ -507,6 +587,9 @@ impl Preview<'_> {
             }
             return Err("no window draw".into());
         };
+        if benchmark {
+            self.timing.record(enter, callback, returned, acquire_us);
+        }
         let (frame, suboptimal) = match result {
             wgpu::CurrentSurfaceTexture::Success(frame) => (frame, false),
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => (frame, true),
@@ -516,7 +599,7 @@ impl Preview<'_> {
                 webgpu::clear_window_target();
                 match other {
                     wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                        surface.configure(webgpu::device(),config);
+                        configure_surface(surface, config);
                     }
                     wgpu::CurrentSurfaceTexture::Validation => return Err("invalid window surface".into()),
                     _ => {}
@@ -533,7 +616,7 @@ impl Preview<'_> {
             }
             win.pre_present_notify();
             webgpu::queue().present(frame);
-            surface.configure(webgpu::device(), config);
+            configure_surface(surface, config);
             encoded
         } else {
             if !webgpu::pending_window_frame() {
@@ -560,14 +643,11 @@ impl Preview<'_> {
             // The window is hidden, so these are not scan-out timestamps.
             let now = self.start.elapsed().as_micros() as u64;
             self.present_times.push(now - self.previous_present_us);
-            self.present_parts.push([
-                enter - self.previous_present_us,
-                acquire_us,
-                callback - enter,
-                returned - callback - acquire_us,
-                encoded - returned,
-                now - encoded,
-            ]);
+            // Charge every retry to this frame, including time spent servicing
+            // events. Only a completed present advances the frame count.
+            let timing = std::mem::take(&mut self.timing);
+            self.present_parts.push(timing.parts(self.previous_present_us, returned, encoded, now));
+            self.acquire_attempts.push([timing.attempts, timing.longest]);
             self.previous_present_us = now;
             if self.frames == self.opts.demo.frames {
                 webgpu::wait_idle();
@@ -578,6 +658,7 @@ impl Preview<'_> {
                 );
                 eprintln!("[present-us] {:?}", self.present_times);
                 eprintln!("[present-parts-us] {:?}", self.present_parts);
+                eprintln!("[acquire-attempts] {:?}", self.acquire_attempts);
                 el.exit();
             }
         }
@@ -850,7 +931,7 @@ impl ApplicationHandler for Preview<'_> {
                     config.width = size.width;
                     config.height = size.height;
                     webgpu::wait_present();
-                    surface.configure(webgpu::device(), config);
+                    configure_surface(surface, config);
                     self.window_event_js("resize", size.width, size.height);
                 }
             }
@@ -893,6 +974,13 @@ impl ApplicationHandler for Preview<'_> {
             self.fail(el, "window test timeout");
             return;
         }
+        #[cfg(windows)]
+        if self.session.as_ref().is_some_and(session::Session::locked) {
+            // Leave both one-shot draws and animation requests pending. Input,
+            // timers and completions still run until the desktop is unlocked.
+            el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(32)));
+            return;
+        }
         if !WANT_FRAME.with(|w| w.get()) && !webgpu::pending_window_frame() {
             el.set_control_flow(ControlFlow::WaitUntil(
                 Instant::now() + Duration::from_millis(2),
@@ -908,7 +996,9 @@ impl ApplicationHandler for Preview<'_> {
             self.balanced,
             self.maps,
         );
-        if self.paused && self.last == Some(state) && self.warmup == 0 {
+        if self.paused && self.last == Some(state) && self.warmup == 0
+            && !webgpu::pending_window_frame()
+        {
             el.set_control_flow(ControlFlow::Wait);
             return;
         }
@@ -1002,6 +1092,8 @@ pub fn run(opts: &Opts, ctx: Ctx, sys: Value) -> i32 {
         pointer_lock,
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         hud: hud::Hud::default(),
+        #[cfg(windows)]
+        session: None,
         window: None,
         surface: None,
         config: None,
@@ -1030,10 +1122,29 @@ pub fn run(opts: &Opts, ctx: Ctx, sys: Value) -> i32 {
         previous_present_us: 0,
         present_times: Vec::new(),
         present_parts: Vec::new(),
+        timing: FrameTiming::default(),
+        acquire_attempts: Vec::new(),
+        bounded_present: cfg!(windows) && webgpu::adapter().get_info().backend == wgpu::Backend::Vulkan,
     };
     if let Err(e) = EventLoop::new().and_then(|el| el.run_app(&mut preview)) {
         eprintln!("[hybrid] window: {e}");
         return 1;
     }
     EXIT.with(|e| e.get()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::FrameTiming;
+
+    #[test]
+    fn a_retry_preserves_the_first_callback_and_all_acquire_waits() {
+        let mut timing = FrameTiming::default();
+        timing.record(110, 115, 140, 20);
+        timing.record(150, 151, 159, 8);
+        let parts = timing.parts(100, 159, 162, 165);
+        assert_eq!(parts, [20, 28, 6, 5, 3, 3]);
+        assert_eq!(parts.iter().sum::<u64>(), 65);
+        assert_eq!((timing.attempts, timing.longest), (2, 20));
+    }
 }

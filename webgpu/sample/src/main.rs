@@ -6,6 +6,7 @@
 //!   threert-webgpu-sample --runtime <runtime.js> --script <scene.js>
 //!                         [--size 800x600@2] [--timeout 30] [--fps 60]
 //!                         [--format bgra8unorm|rgba8unorm] [--shot <out.png>]
+//!   threert-hybrid --offscreen-bench [--frames 660] [--script <scene.js>] [--size 1280x720]
 //!   threert-hybrid [--window | --shot <out.png>] [--scene circuit|gallery|kaleido|studio|orrery]
 //!                  [--mode raster|maps|shadows|ao|visibility|reflection|indirect|hybrid]
 //!                  [--quality performance|balanced|quality|ultra] [--render-scale <1/3..1>]
@@ -23,6 +24,8 @@ use threert_webgpu as webgpu;
 mod window;
 #[cfg(feature = "hybrid")]
 mod cpu;
+#[cfg(feature = "hybrid")]
+mod throughput;
 
 thread_local! {
     static WAKE_AT: Cell<f64> = const { Cell::new(f64::INFINITY) };
@@ -307,12 +310,26 @@ fn main() {
     let drawn = Cell::new(0u32);
     let mut shot_written = false;
 
+    #[cfg(feature = "hybrid")]
+    let pipelined = o.demo.offscreen_bench;
+    #[cfg(not(feature = "hybrid"))]
+    let pipelined = false;
+    #[cfg(feature = "hybrid")]
+    let mut throughput = pipelined.then(throughput::Throughput::default);
     let mut turn = |f: &mut dyn FnMut()| -> webgpu::WindowFrame {
+        #[cfg(feature = "hybrid")]
+        if let Some(bench) = &mut throughput {
+            bench.before_turn();
+        }
         webgpu::set_window_target(off.texture(), lw, lh);
         f();
         let fr = webgpu::end_window_frame();
         if fr.drew {
             last_opaque = fr.opaque;
+            #[cfg(feature = "hybrid")]
+            if let Some(bench) = &mut throughput {
+                bench.submitted();
+            }
             #[cfg(feature = "hybrid")]
             if let Some(dir) = &o.demo.sequence {
                 if sys.get(c, "userEntry").to_i32(c) == 1 {
@@ -365,11 +382,14 @@ fn main() {
     }
 
     #[cfg(feature = "hybrid")]
-    let frame_limit = (sys.get(c, "userEntry").to_i32(c) == 1).then_some(o.demo.entry_frames);
+    // Raw canvas scripts can run an unbounded animation loop without setting
+    // userEntry. Count actual canvas draws for offscreen throughput as well.
+    let frame_limit = (pipelined || sys.get(c, "userEntry").to_i32(c) == 1)
+        .then_some(o.demo.entry_frames);
     #[cfg(not(feature = "hybrid"))]
     let frame_limit: Option<u32> = None;
     let start = Instant::now();
-    let frame_ms = 1000.0 / o.fps.max(1.0);
+    let frame_ms = if pipelined { 0.0 } else { 1000.0 / o.fps.max(1.0) };
     let mut next_frame = rt::page_now();
     let mut frames = 0u32;
     #[cfg(feature = "hybrid")]
@@ -439,7 +459,9 @@ fn main() {
             let cpu_end = o.demo.cpu_profile.then(|| frame_start.elapsed());
             if frame_limit.is_some() && !frame.drew { webgpu::poll(); continue; }
             frames += 1;
-            webgpu::wait_idle();
+            if !pipelined {
+                webgpu::wait_idle();
+            }
             #[cfg(feature = "hybrid")]
             if o.demo.bench {
                 let elapsed = frame_start.elapsed();
@@ -477,6 +499,10 @@ fn main() {
         }
     };
 
+    #[cfg(feature = "hybrid")]
+    if let Some(bench) = throughput {
+        bench.finish();
+    }
     #[cfg(feature = "hybrid")]
     if o.demo.bench {
         eprintln!("[frame-us] {costs:?}");

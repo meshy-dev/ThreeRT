@@ -249,6 +249,20 @@ pub struct Surface {
 }
 
 impl Surface {
+    /// Limit synchronous waits when acquiring from the current native swapchain.
+    /// A timeout after acquisition resumes the same image on the next call.
+    /// This setting is reset by surface reconfiguration.
+    #[cfg(windows)]
+    pub fn set_acquire_budget(&self, budget: core::time::Duration) {
+        let mut swapchain = self.swapchain.write();
+        if let Some(native) = swapchain
+            .as_mut()
+            .and_then(|sc| sc.as_any_mut().downcast_mut::<swapchain::NativeSwapchain>())
+        {
+            native.acquire_budget = Some(budget);
+        }
+    }
+
     /// Returns the raw Vulkan surface handle.
     ///
     /// Returns `None` if the surface is a DXGI surface.

@@ -40,7 +40,8 @@ export function applicationTimings() {
   const presentMode = option("--present-mode");
   if (presentMode && !window) throw new Error("--present-mode needs --window");
   const stages = ["events","acquire","setup","callback","endFrame","present"];
-  const samples: {trial:number; mode:string; device:Sample[]; present:number[]; parts:number[][]; swapchain?:string}[] = [];
+  type Acquire = { attempts: number; longestAttemptMs: number };
+  const samples: {trial:number; mode:string; device:Sample[]; present:number[]; parts:number[][]; acquire?:Acquire[]; swapchain?:string}[] = [];
   let adapter = "";
   const modes = ["raster","hybrid"];
   for (const trial of [0,1]) for (const mode of trial ? modes.toReversed() : modes) {
@@ -72,6 +73,7 @@ export function applicationTimings() {
     const present:number[] = [];
     const parts:number[][] = [];
     let swapchain:string|undefined;
+    let acquire:Acquire[]|undefined;
     if (window) {
       const log = run("--window-bench");
       const us:number[] = JSON.parse(log.match(/\[present-us\] (\[[^\n]+\])/)![1]);
@@ -87,9 +89,17 @@ export function applicationTimings() {
         });
         parts.push(...raw.slice(warmup,-1).map(row=>row.map(n=>n/1000)));
       }
+      const attempts = log.match(/\[acquire-attempts\] (\[[^\n]+\])/);
+      if (attempts) {
+        const rows: number[][] = JSON.parse(attempts[1]);
+        assert.equal(rows.length, us.length);
+        acquire = rows.slice(warmup,-1).map(([count, longestUs]) => ({
+          attempts: count, longestAttemptMs: longestUs / 1000,
+        }));
+      }
       swapchain = log.match(/\[swapchain\] (.+)/)?.[1];
     }
-    samples.push({trial,mode,device,present,parts,swapchain});
+    samples.push({trial,mode,device,present,parts,acquire,swapchain});
     console.log("[timing]",mode,trial+1,"GPU p50",times(device.map(d=>d.ns!/1e6)).p50,"ms",swapchain ?? "");
   }
   const results = modes.map(mode=>{
@@ -105,6 +115,7 @@ export function applicationTimings() {
       trial: group[Math.floor(peak / measured)].trial,
       frame: warmup + peak % measured,
       ms: present[peak],
+      acquire: group[Math.floor(peak / measured)].acquire?.[peak % measured],
       stages: parts.length === present.length
         ? Object.fromEntries(stages.map((name, i) => [name, parts[peak][i]])) : undefined,
     };

@@ -13,7 +13,7 @@ use std::{
     mem,
     sync::mpsc::{self, Receiver, SyncSender},
     thread::{self, JoinHandle},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[derive(Default, PartialEq, Eq)]
@@ -761,52 +761,53 @@ fn merge_stats(dst: &mut Stats, src: Stats) {
 }
 
 pub(crate) fn poll_present(st: &mut State) {
-    if !st.replay.present_in_flight {
-        return;
-    }
-    let reply = match st.replay.worker.as_ref().map(|w| w.present_done.try_recv()) {
-        Some(Ok(reply)) => reply,
-        Some(Err(mpsc::TryRecvError::Empty)) => return,
-        Some(Err(mpsc::TryRecvError::Disconnected)) | None => {
-            st.replay.failed();
-            return;
-        }
-    };
-    st.replay.present_in_flight = false;
-    merge_stats(&mut st.stats, reply.stats);
-    st.replay.drain_recycled();
+    wait_present_for(st, Some(Duration::ZERO));
 }
 
 pub(crate) fn wait_present(st: &mut State) {
+    wait_present_for(st, None);
+}
+
+/// A timeout leaves both the reply and any following frame's commands in order.
+pub(crate) fn wait_present_for(st: &mut State, budget: Option<Duration>) -> bool {
     if !st.replay.present_in_flight {
-        return;
+        return true;
     }
-    let reply = match st.replay.worker.as_ref().map(|w| w.present_done.try_recv()) {
-        Some(Ok(reply)) => reply,
-        Some(Err(mpsc::TryRecvError::Empty)) => {
+    let Some(worker) = &st.replay.worker else {
+        st.replay.failed();
+        return true;
+    };
+    let rx = &worker.present_done;
+    let reply = match rx.try_recv() {
+        Ok(reply) => Some(reply),
+        Err(mpsc::TryRecvError::Disconnected) => None,
+        Err(mpsc::TryRecvError::Empty) => {
+            if budget == Some(Duration::ZERO) {
+                return false;
+            }
             let start = Instant::now();
-            let received = st
-                .replay
-                .worker
-                .as_ref()
-                .and_then(|w| w.present_done.recv().ok());
-            let wait = start.elapsed().as_nanos() as u64;
-            let Some(reply) = received else {
-                st.replay.failed();
-                return;
+            let received = match budget {
+                Some(limit) => rx.recv_timeout(limit),
+                None => rx.recv().map_err(Into::into),
             };
+            let wait = start.elapsed().as_nanos() as u64;
             st.stats.replay_wait_ns += wait;
             st.stats.submit_ns += wait;
-            reply
-        }
-        Some(Err(mpsc::TryRecvError::Disconnected)) | None => {
-            st.replay.failed();
-            return;
+            match received {
+                Ok(reply) => Some(reply),
+                Err(mpsc::RecvTimeoutError::Timeout) => return false,
+                Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            }
         }
     };
-    st.replay.present_in_flight = false;
-    merge_stats(&mut st.stats, reply.stats);
-    st.replay.drain_recycled();
+    if let Some(reply) = reply {
+        st.replay.present_in_flight = false;
+        merge_stats(&mut st.stats, reply.stats);
+        st.replay.drain_recycled();
+    } else {
+        st.replay.failed();
+    }
+    true
 }
 
 fn enqueue_present(
@@ -1336,6 +1337,24 @@ mod tests {
         assert_eq!(st.stats.replay_stage_ns, 100);
         assert_eq!(st.stats.replay_queue_ns, 200);
         assert_eq!(st.stats.replay_wait_ns, 0);
+    }
+
+    #[test]
+    fn timed_out_present_preserves_the_reply_and_following_work() {
+        let (mut st, _rx, _tx, ptx) = page();
+        assert!(enqueue_present(&mut st, vec![], None).is_ok());
+        assert!(enqueue_one(&mut st, vec![1]).is_ok());
+        assert!(!wait_present_for(&mut st, Some(Duration::from_millis(1))));
+        assert!(st.replay.present_in_flight);
+        assert!(st.replay.progress == Progress::Encoding);
+        ptx.send(PresentReply {
+            stats: Stats { draws: 3, ..Stats::default() },
+        }).unwrap();
+        assert!(wait_present_for(&mut st, Some(Duration::ZERO)));
+        assert!(!st.replay.present_in_flight);
+        assert!(st.replay.progress == Progress::Encoding);
+        wait_present(&mut st);
+        assert_eq!(st.stats.draws, 3);
     }
 
     #[test]

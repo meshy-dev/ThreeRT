@@ -44,3 +44,12 @@ and answers `VK_ERROR_UNKNOWN` for a three.js physical material with clearcoat a
 lights (EdinburghRT's avatar with ray tracing off). With the change, the page gets an internal error for that one
 pipeline (`webgpu/src/js.rs` reports it as a validation error, the scope three.js watches) and everything else keeps
 drawing. Other results of pipeline creation still map as upstream.
+
+## Bounded image acquisition on Windows
+
+The Vulkan window host opts into `Surface::set_acquire_budget` after each configuration.
+The native swapchain shares the budget across semaphore reuse, image acquisition and the
+image availability fence. A timeout after acquisition retains the image index, suboptimal
+flag and semaphore slot. The next attempt waits for the same fence. Teardown waits for
+any outstanding signal before freeing synchronization resources. Other hosts keep their
+existing wait budgets.

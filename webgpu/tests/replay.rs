@@ -128,6 +128,17 @@ fn ordered_page_submissions() {
     let callbacks = webgpu::take_stats();
     assert_eq!(callbacks.async_callbacks, if threaded { 5 } else { 0 });
 
+    // Register while the copy can still be on the replay worker. A callback
+    // attached to the raw queue would miss the deferred submission boundary.
+    js("submit(copy(0));");
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    webgpu::on_submitted_work_done(move || tx.send(()).unwrap());
+    webgpu::wait_idle();
+    rx.try_recv().expect("host completion after the copy");
+    let host = webgpu::take_stats();
+    assert_eq!(host.async_callbacks, u64::from(threaded));
+    assert_eq!(host.submits, 1);
+
     let target = webgpu::Offscreen::new(4, 4, wgpu::TextureFormat::Rgba8Unorm);
     webgpu::set_window_target(target.texture(), 4., 4.);
     js(r#"

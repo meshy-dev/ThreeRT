@@ -325,6 +325,8 @@ impl Surface for NativeSurface {
             device: Arc::clone(&device.shared),
             images,
             fence,
+            acquire_budget: None,
+            pending_acquire: None,
             config: config.clone(),
             acquire_semaphores,
             next_acquire_index: 0,
@@ -355,6 +357,10 @@ pub(crate) struct NativeSwapchain {
     images: Vec<vk::Image>,
     /// Fence used to wait on the acquired image.
     fence: Option<vk::Fence>,
+    pub(crate) acquire_budget: Option<Duration>,
+    /// An acquired image waiting for its availability fence. Its acquire
+    /// semaphore stays at the current slot until the image is handed out.
+    pending_acquire: Option<(u32, bool)>,
     config: crate::SurfaceConfiguration,
 
     /// Semaphores used between image acquisition and the first submission
@@ -463,6 +469,11 @@ impl Swapchain for NativeSwapchain {
         };
 
         if let Some(fence) = self.fence {
+            if self.pending_acquire.is_some() {
+                // A timed-out acquire has no queue submission. Device idle alone
+                // does not retire its presentation-engine signal operations.
+                let _ = unsafe { device.shared.raw.wait_for_fences(&[fence], true, u64::MAX) };
+            }
             unsafe { device.shared.raw.destroy_fence(fence, None) }
         }
 
@@ -475,7 +486,7 @@ impl Swapchain for NativeSwapchain {
 
     unsafe fn acquire(
         &mut self,
-        timeout: Option<core::time::Duration>,
+        timeout: Option<Duration>,
         fence: &crate::vulkan::Fence,
     ) -> Result<crate::AcquiredSurfaceTexture<crate::api::Vulkan>, crate::SurfaceError> {
         let mut timeout_ns = match timeout {
@@ -496,6 +507,16 @@ impl Swapchain for NativeSwapchain {
             timeout_ns = u64::MAX;
         }
 
+        // Spend a single budget across semaphore reuse, acquisition and image
+        // readiness. Keep the driver's original timeouts for other callers.
+        let budget = self.acquire_budget.map(|limit| {
+            (std::time::Instant::now(), limit.min(Duration::from_nanos(timeout_ns)))
+        });
+        let remaining = || match budget {
+            Some((start, limit)) => limit.saturating_sub(start.elapsed()).as_nanos() as u64,
+            None => timeout_ns,
+        };
+
         let acquire_semaphore_arc = self.get_acquire_semaphore();
         // Nothing should be using this, so we don't block, but panic if we fail to lock.
         let acquire_semaphore_guard = acquire_semaphore_arc
@@ -515,27 +536,28 @@ impl Swapchain for NativeSwapchain {
         // thus waited for `locked_swapchain_semaphores.acquire`, wait for all
         // of them to finish, thus ensuring that it's okay to pass `acquire` to
         // `vkAcquireNextImageKHR` again.
-        let completed = self.device.wait_for_fence(
-            fence,
-            acquire_semaphore_guard.previously_used_submission_index,
-            timeout_ns,
-        )?;
-        if !completed {
-            return Err(crate::SurfaceError::Timeout);
-        }
+        let acquired = if let Some(image) = self.pending_acquire {
+            Ok(image)
+        } else {
+            if !self.device.wait_for_fence(
+                fence,
+                acquire_semaphore_guard.previously_used_submission_index,
+                remaining(),
+            )? {
+                return Err(crate::SurfaceError::Timeout);
+            }
 
-        let acquire_fence = self.fence.unwrap_or_else(vk::Fence::null);
-
-        // will block if no image is available
-        let (index, suboptimal) = match unsafe {
             profiling::scope!("vkAcquireNextImageKHR");
-            self.functor.acquire_next_image(
-                self.raw,
-                timeout_ns,
-                acquire_semaphore_guard.acquire,
-                acquire_fence,
-            )
-        } {
+            unsafe {
+                self.functor.acquire_next_image(
+                    self.raw,
+                    remaining(),
+                    acquire_semaphore_guard.acquire,
+                    self.fence.unwrap_or_else(vk::Fence::null),
+                )
+            }
+        };
+        let (index, suboptimal) = match acquired {
             // We treat `VK_SUBOPTIMAL_KHR` as `VK_SUCCESS` on Android.
             // See the comment in `Queue::present`.
             #[cfg(target_os = "android")]
@@ -544,8 +566,8 @@ impl Swapchain for NativeSwapchain {
             Ok(pair) => pair,
             Err(error) => {
                 return match error {
-                    vk::Result::TIMEOUT => Err(crate::SurfaceError::Timeout),
-                    vk::Result::NOT_READY | vk::Result::ERROR_OUT_OF_DATE_KHR => {
+                    vk::Result::TIMEOUT | vk::Result::NOT_READY => Err(crate::SurfaceError::Timeout),
+                    vk::Result::ERROR_OUT_OF_DATE_KHR => {
                         Err(crate::SurfaceError::Outdated)
                     }
                     vk::Result::ERROR_SURFACE_LOST_KHR => Err(crate::SurfaceError::Lost),
@@ -559,10 +581,12 @@ impl Swapchain for NativeSwapchain {
         if let Some(fence) = self.fence {
             unsafe {
                 // The `wait_all` argument must be `true` to avoid crash on some Android devices. See https://github.com/gfx-rs/wgpu/pull/8769
-                self.device
-                    .raw
-                    .wait_for_fences(&[fence], true, timeout_ns)
-                    .map_err(map_host_device_oom_and_lost_err)?;
+                self.pending_acquire = Some((index, suboptimal));
+                match self.device.raw.wait_for_fences(&[fence], true, remaining()) {
+                    Ok(()) => self.pending_acquire = None,
+                    Err(vk::Result::TIMEOUT) => return Err(crate::SurfaceError::Timeout),
+                    Err(error) => return Err(map_host_device_oom_and_lost_err(error).into()),
+                }
 
                 self.device
                     .raw
