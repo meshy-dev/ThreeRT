@@ -49,6 +49,14 @@ function fixture(t: TestContext) {
   return { root, save, entry, out };
 }
 
+test("hybrid bundles carry both device hints through the final build", async t => {
+  const { save } = fixture(t);
+  const entry = save("src/main.ts", sample);
+  const defaults = { upscaler: "off", denoiser: "dlss-rr", reflectionSamples: 3 } as const;
+  const code = await bundleHybridEntry(entry, { defaults, bundler: "esbuild" });
+  assert.equal(code.trimEnd().split("\n").at(-1), '// threert:reconstruction {"upscaler":"off","denoiser":"dlss-rr"}');
+});
+
 test("Vite auto-detection stops at project and package boundaries and respects --bundler", t => {
   const { root, save, entry } = fixture(t);
   save("vite.config.mts", "throw Error('unexpected config execution')");

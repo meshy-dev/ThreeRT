@@ -38,6 +38,9 @@ pub struct GpuOptions {
     pub power_preference: wgpu::PowerPreference,
     /// Memory allocation hint (`Performance` by default; `MemoryUsage` for low-footprint hosts).
     pub memory_hints: wgpu::MemoryHints,
+    /// Allow NGX extension negotiation before the shared device is created.
+    #[cfg(feature = "ray-query")]
+    pub allow_dlss: bool,
 }
 
 impl Default for GpuOptions {
@@ -47,6 +50,8 @@ impl Default for GpuOptions {
             debug: false,
             power_preference: wgpu::PowerPreference::HighPerformance,
             memory_hints: wgpu::MemoryHints::Performance,
+            #[cfg(feature = "ray-query")]
+            allow_dlss: true,
         }
     }
 }
@@ -107,7 +112,9 @@ pub fn init(opts: &GpuOptions) -> Result<Handle, String> {
     }
     let descriptor = threert_gpu::device_descriptor("threert-webgpu", want, adapter.limits(), opts.memory_hints.clone());
     #[cfg(feature = "ray-query")]
-    let request = threert_reconstruction::Context::request(instance, adapter, descriptor, crate::ray::FEATURES, cache_dir.as_deref());
+    let request = threert_reconstruction::Context::request_with_dlss(
+        instance, adapter, descriptor, crate::ray::FEATURES, cache_dir.as_deref(), opts.allow_dlss,
+    );
     #[cfg(not(feature = "ray-query"))]
     let request = threert_gpu::GpuContext::request(instance, adapter, descriptor, wgpu::Features::empty(), cache_dir.as_deref());
     let context = pollster::block_on(request).map_err(|e| format!("request_device: {e}"))?;

@@ -26,6 +26,8 @@ mod window;
 mod cpu;
 #[cfg(feature = "hybrid")]
 mod throughput;
+#[cfg(all(windows, feature = "dlss"))]
+mod test_job;
 
 thread_local! {
     static WAKE_AT: Cell<f64> = const { Cell::new(f64::INFINITY) };
@@ -240,8 +242,11 @@ fn write_shot(off: &webgpu::Offscreen, path: &str, opaque: bool, w: u32, h: u32)
 
 fn main() {
     let o = opts();
+    let script = std::fs::read_to_string(&o.script).unwrap_or_else(|e| panic!("read {}: {e}", o.script));
     let (pw, ph) = ((o.width as f64 * o.dpr).round() as u32, (o.height as f64 * o.dpr).round() as u32);
     let gpu_options = webgpu::GpuOptions {
+        #[cfg(feature = "dlss")]
+        allow_dlss: o.demo.allow_dlss(&script),
         // The hybrid view retains several HDR and temporal images. Prefer
         // smaller allocation blocks for this host, including on resize.
         #[cfg(feature = "hybrid")]
@@ -255,6 +260,13 @@ fn main() {
         } else { wgpu::Features::empty() },
         ..Default::default()
     };
+    #[cfg(all(windows, feature = "dlss"))]
+    if gpu_options.allow_dlss && o.demo.test_job {
+        if let Err(e) = test_job::isolate() {
+            eprintln!("[hybrid] cannot isolate test processes: {e}");
+            std::process::exit(2);
+        }
+    }
     if let Err(e) = webgpu::init(&gpu_options) {
         eprintln!("[threert-webgpu-sample] GPU unavailable: {e}");
         std::process::exit(2);
@@ -267,7 +279,6 @@ fn main() {
             features.contains(webgpu::ray::FEATURES));
     }
     let runtime = std::fs::read_to_string(&o.runtime).unwrap_or_else(|e| panic!("read {}: {e}", o.runtime));
-    let script = std::fs::read_to_string(&o.script).unwrap_or_else(|e| panic!("read {}: {e}", o.script));
 
     let cx = jsc::Context::new("threert-webgpu-sample");
     let c = cx.ctx();

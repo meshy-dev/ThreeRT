@@ -10,7 +10,7 @@ import { spawnSync } from "node:child_process";
 import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { build } from "esbuild";
-import { bundleHybridEntry, type HybridBuildDefaults } from "./hybrid-entry.ts";
+import { bundleHybridEntry, reconstructionHint, type HybridBuildDefaults } from "./hybrid-entry.ts";
 import type { EntryBundler } from "./hybrid-vite.ts";
 import { windowsJsc } from "./windows-jsc.ts";
 
@@ -208,7 +208,7 @@ async function bundleWebGpuJs(renderer: "webgpu" | "hybrid", opts: BuildOptions)
     logLevel: "warning",
   });
   const samplePath = join(outDir, "sample.js");
-  writeFileSync(samplePath, sampleRes.outputFiles[0].text);
+  writeFileSync(samplePath, sampleRes.outputFiles[0].text + (renderer === "hybrid" ? reconstructionHint(defaults) : ""));
 
   console.log(
     `[build --renderer ${renderer}] JS bundles: runtime.js (${(rtRes.outputFiles[0].contents.length / 1024).toFixed(1)} KiB), ` +

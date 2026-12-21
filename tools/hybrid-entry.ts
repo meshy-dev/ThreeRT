@@ -6,6 +6,7 @@ import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { rayTracingOptions } from "../packages/three/src/hybrid-options.ts";
 import { checkScriptOutput, entryRoot, viteProject, withViteEntry, type EntryBundler, type ViteEntry } from "./hybrid-vite.ts";
 
 export interface HybridBuildDefaults {
@@ -26,6 +27,13 @@ export interface HybridBuildDefaults {
   upscaler?: string;
   denoiser?: string;
   renderScale?: number;
+}
+
+// Vulkan extensions are negotiated before the host can run the script.
+// Keep the two launch defaults with the bundle when it is copied or renamed.
+export function reconstructionHint(defaults: HybridBuildDefaults = {}) {
+  const upscaler = defaults.upscaler ?? rayTracingOptions().upscaler ?? "off";
+  return "\n// threert:reconstruction " + JSON.stringify({ upscaler, denoiser: defaults.denoiser }) + "\n";
 }
 
 interface EntryOptions {
@@ -238,5 +246,6 @@ async function linkEntry(path: string, base: string, opts: EntryOptions, vite?: 
   const page = { files: collectAssets(base, opts, vite), html, css: vite?.css ?? css, documentURL };
   const source = bundle.outputFiles.find(file => file.path.endsWith(".js"))!.text;
   return "Object.assign(__native.sys," + JSON.stringify(page) + ");\n" + source +
-    "\n__native.sys._run().then(()=>{ __native.sys.documentReady(); },e=>{ console.error('native entry failed', e, e.stack); __native.sys.exit(1); });\n";
+    "\n__native.sys._run().then(()=>{ __native.sys.documentReady(); },e=>{ console.error('native entry failed', e, e.stack); __native.sys.exit(1); });" +
+    reconstructionHint(opts.defaults);
 }

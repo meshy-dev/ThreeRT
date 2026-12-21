@@ -446,6 +446,12 @@ npm run build:hybrid -- --with-dlss --with-oidn
 npm run check:hybrid -- --require-rt --require-dlss --require-oidn --window
 ```
 
+### DLSS device initialization
+
+Vulkan needs the reconstruction provider's extensions before the application loads. Hybrid bundles carry their upscaler and denoiser defaults in a final `// threert:reconstruction` line. Each launch flag overrides the corresponding default. DLSS and automatic selection allow NGX probing. A joint denoiser selects the provider even with `--upscaler off`. Handwritten scripts without a hint keep access to DLSS unless explicitly disabled. Use `THREERT_DLSS=0` to disable NGX for the process.
+
+On Windows, driver updates can start during extension discovery. DLSS builds isolate tests, benchmarks and finite headless captures (`--frames`, `--shot` or `--sequence`) in a private job when NGX may run. Child processes end with the host, including on timeout. Add `--test-job` to opt in for a custom test. Ordinary interactive sessions keep their normal process lifetime.
+
 ## Data flow and limits
 
 1. [Gather](../packages/three/src/hybrid-gather.ts) walks visible layer-matched meshes, including off-camera casters. Direct float XYZ geometry uses the existing WebGPU buffer. [GPU deformation](../packages/three/src/hybrid-deform.ts) computes supported poses and vertex programs once for both passes. [CPU preparation](../packages/three/src/hybrid-geometry.ts) handles interleaved or normalized positions and poses that require Three.js CPU transforms. Update attribute versions through `needsUpdate`. The pass depends on r187 internals.

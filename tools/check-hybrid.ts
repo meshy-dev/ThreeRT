@@ -82,7 +82,7 @@ await build({
 });
 
 function run(extra: string[], hw: boolean, env: NodeJS.ProcessEnv = {}) {
-  const res = spawnSync(bin, ["--size", application ? option("--size") ?? "1280x720" : "641x401", "--timeout", "100", ...extra], {
+  const res = spawnSync(bin, ["--test-job", "--size", application ? option("--size") ?? "1280x720" : "641x401", "--timeout", "100", ...extra], {
     cwd: root, encoding: "utf8", timeout: 120_000, windowsHide: true, env: { ...process.env, ...env, THREERT_HWRT: hw ? "1" : "0" },
   });
   const log = res.stdout + res.stderr;

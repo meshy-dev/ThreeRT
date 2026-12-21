@@ -54,6 +54,8 @@ pub struct Demo {
     pub window: bool,
     pub bench: bool,
     pub offscreen_bench: bool,
+    #[cfg(all(windows, feature = "dlss"))]
+    pub test_job: bool,
     pub profile: bool,
     pub cpu_profile: bool,
     scene: usize,
@@ -220,6 +222,13 @@ impl Demo {
             window,
             bench,
             offscreen_bench,
+            #[cfg(all(windows, feature = "dlss"))]
+            test_job: smoke
+                || window_bench
+                || bench
+                || offscreen_bench
+                || (!window && (frames.is_some() || get("--shot").is_some() || get("--sequence").is_some()))
+                || args.iter().any(|s| s == "--test-job"),
             profile,
             cpu_profile,
             bounces,
@@ -257,6 +266,30 @@ impl Demo {
                 1
             }),
             sequence: get("--sequence"),
+        }
+    }
+
+    #[cfg(any(feature = "dlss", test))]
+    pub fn allow_dlss(&self, script: &str) -> bool {
+        // Interactive views can switch back to tracing without a new device.
+        if (!self.window || self.window_bench) && matches!(self.mode.as_str(), "raster" | "maps") {
+            return false;
+        }
+        let hint = script
+            .trim_end()
+            .rsplit_once('\n')
+            .and_then(|(_, line)| line.strip_prefix("// threert:reconstruction "))
+            .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok());
+        let setting = |name: &str| hint.as_ref()?.get(name)?.as_str();
+        // A joint denoiser owns reconstruction even when upscaling is off.
+        match self.denoiser.as_deref().or_else(|| setting("denoiser")) {
+            Some("dlss-rr") => true,
+            Some("metalfx-denoised") => false,
+            // Hand-written scripts may choose DLSS at runtime.
+            _ => matches!(
+                self.upscaler.as_deref().or_else(|| setting("upscaler")),
+                None | Some("auto" | "dlss")
+            ),
         }
     }
 
@@ -1131,6 +1164,57 @@ pub fn run(opts: &Opts, ctx: Ctx, sys: Value) -> i32 {
         return 1;
     }
     EXIT.with(|e| e.get()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::Demo;
+
+    fn launch(args: &[&str]) -> Demo {
+        let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
+        Demo::parse(&args, |key| {
+            let i = args.iter().position(|s| s == key)?;
+            args.get(i + 1).cloned()
+        })
+    }
+
+    const OFF: &str = "app();\n// threert:reconstruction {\"upscaler\":\"off\"}\n";
+    const AUTO: &str = "app();\n// threert:reconstruction {\"upscaler\":\"auto\"}\n";
+    const RR: &str = "app();\n// threert:reconstruction {\"upscaler\":\"off\",\"denoiser\":\"dlss-rr\"}\n";
+
+    #[test]
+    fn choose_extensions_before_running_the_bundle() {
+        let default = launch(&[]);
+        assert!(!default.allow_dlss(OFF));
+        assert!(default.allow_dlss(AUTO));
+        assert!(default.allow_dlss(RR));
+        assert!(default.allow_dlss("customApp();"));
+        assert!(default.allow_dlss("app();\n// threert:reconstruction bad"));
+        assert!(!launch(&["--upscaler", "off"]).allow_dlss(AUTO));
+        assert!(!launch(&["--upscaler", "fsr"]).allow_dlss(AUTO));
+        assert!(launch(&["--upscaler", "dlss"]).allow_dlss(OFF));
+        assert!(launch(&["--denoiser", "dlss-rr"]).allow_dlss(OFF));
+        assert!(launch(&["--upscaler", "off"]).allow_dlss(RR));
+        assert!(!launch(&["--denoiser", "temporal"]).allow_dlss(RR));
+    }
+
+    #[cfg(all(windows, feature = "dlss"))]
+    #[test]
+    fn isolate_bounded_runs_and_tests_but_leave_regular_sessions_alone() {
+        assert!(!launch(&[]).test_job);
+        assert!(!launch(&["--script", "game.js"]).test_job);
+        assert!(launch(&["--test-job"]).test_job);
+        assert!(launch(&["--frames", "2"]).test_job);
+        assert!(launch(&["--bench"]).test_job);
+        assert!(launch(&["--window-bench"]).test_job);
+    }
+
+    #[test]
+    fn only_interactive_raster_can_toggle_back_to_tracing() {
+        assert!(launch(&["--mode", "raster"]).allow_dlss(AUTO));
+        assert!(!launch(&["--mode", "raster", "--frames", "1"]).allow_dlss(AUTO));
+        assert!(!launch(&["--mode", "maps", "--window-bench"]).allow_dlss(AUTO));
+    }
 }
 
 #[cfg(test)]

@@ -34,17 +34,21 @@ impl std::ops::Deref for Context {
 }
 
 impl Context {
-    pub async fn request(
+    /// The host knows whether any view can use DLSS before opening Vulkan.
+    /// Even querying NGX extensions can launch driver update processes.
+    pub async fn request_with_dlss(
         instance: wgpu::Instance,
         adapter: wgpu::Adapter,
         desc: wgpu::DeviceDescriptor<'_>,
         optional: wgpu::Features,
         cache_dir: Option<&std::path::Path>,
+        allow_dlss: bool,
     ) -> Result<Self, wgpu::RequestDeviceError> {
         #[cfg(dlss)]
         {
             let info = adapter.get_info();
-            if info.backend == wgpu::Backend::Vulkan
+            if allow_dlss
+                && info.backend == wgpu::Backend::Vulkan
                 && info.vendor == 0x10de
                 && std::env::var("THREERT_DLSS").map_or(
                     cfg!(feature = "hybrid")
@@ -64,6 +68,8 @@ impl Context {
                 }
             }
         }
+        #[cfg(not(dlss))]
+        let _ = allow_dlss;
         Ok(Self {
             gpu: GpuContext::request(instance, adapter, desc, optional, cache_dir).await?,
             #[cfg(dlss)]
@@ -71,6 +77,16 @@ impl Context {
             #[cfg(dlss)]
             dlss_rr: false,
         })
+    }
+
+    pub async fn request(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        desc: wgpu::DeviceDescriptor<'_>,
+        optional: wgpu::Features,
+        cache_dir: Option<&std::path::Path>,
+    ) -> Result<Self, wgpu::RequestDeviceError> {
+        Self::request_with_dlss(instance, adapter, desc, optional, cache_dir, true).await
     }
 
     pub fn dlss_supported(&self) -> bool {
