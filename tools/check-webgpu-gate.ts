@@ -47,8 +47,9 @@ const FORBIDDEN_CRATES = [
 ];
 
 // Budget for the release, fat-LTO, stripped `threert-webgpu-sample` native binary.
-// (Skia and HarfBuzz's port are in it on every platform; still zero path-tracer.)
-const MAX_SAMPLE_BYTES = Math.round(8.5 * 1024 * 1024);
+// Skia and HarfBuzz's port are in it on every platform. macOS decodes images with the system's ImageIO; Linux links
+// decoders of its own (9.53 MiB).
+const MAX_SAMPLE_BYTES = Math.round((process.platform === "darwin" ? 8.5 : 10) * 1024 * 1024);
 
 function walkTs(dir: string): string[] {
   const out: string[] = [];
