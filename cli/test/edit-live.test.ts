@@ -6,7 +6,9 @@ import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { test, before, after, afterEach } from "node:test";
 import { buildLive, type LiveBuild } from "../src/edit-build.ts";
-import { Session, type NoteWriter } from "../src/edit-play.ts";
+import { LimitError, Recorded } from "../src/edit-claude.ts";
+import { noteWriter } from "../src/edit-llm.ts";
+import { Session, type NoteWriter, type Timing } from "../src/edit-play.ts";
 import type { Plan } from "../src/edit-plan.ts";
 import type { TestRun } from "../live-edit/messages.ts";
 
@@ -43,9 +45,9 @@ const hand = (plans: Record<string, Plan>): NoteWriter => ({
   close() {},
 });
 
-async function play(build: LiveBuild, plans: Record<string, Plan> = {}, run?: TestRun, keep = false) {
+async function play(build: LiveBuild, plans: Record<string, Plan> | NoteWriter = {}, run?: TestRun, keep = false) {
   if (!keep) rmSync(join(build.project, "edits"), { recursive: true, force: true });
-  const s = new Session(build, hand(plans));
+  const s = new Session(build, typeof plans.plan === "function" ? plans as NoteWriter : hand(plans as Record<string, Plan>));
   running.add(s);
   await s.start(["--frames", "1000000", "--timeout", "110", "--size", "480x300"], { test: run });
   return s;
@@ -126,7 +128,7 @@ test("a pause with an edit leaves the game's course exactly as it was", { skip, 
 
 /** A second game at the same time needs its own message files. */
 let twin: Promise<LiveBuild> | undefined;
-async function other(run?: TestRun, plans: Record<string, Plan> = {}) { return play(await (twin ??= copyOf("twin", "cli/live-edit/sample/rock-yard")), plans, run); }
+async function other(run?: TestRun, plans: Record<string, Plan> | NoteWriter = {}) { return play(await (twin ??= copyOf("twin", "cli/live-edit/sample/rock-yard")), plans, run); }
 
 test("a key let go during the pause counts as let go", { skip, timeout: 110000 }, async () => {
   const early = script.filter(a => !(a.code === "KeyD" && !a.down));
@@ -318,6 +320,66 @@ test("a bad plan, a silent model or a broken edit leaves the paused game as it w
   await new Promise(r => setTimeout(r, 500));
   assert.deepEqual(await s.do("scene"), was);
   assert.deepEqual(await s.do("game"), game);
+  await end(s);
+});
+
+test("a model's answer: the edit shows before its sliders, and a refused, late or missing answer does no harm", { skip, timeout: 110000 }, async () => {
+  const flat = { op: "flatten", where: "top", amount: 1, depth: 0.4 }, moss = { op: "cover", with: "moss", where: "top" }, slider = { step: "1", param: "depth", label: "How flat" };
+  const s = await play(yard, noteWriter({ use: new Recorded({
+    "a flat top": [{ add: [flat], sliders: [slider] }],
+    "moss": [{ add: [moss], cannot: "I can't make it grow.", sliders: [{ step: "1", param: "amount", label: "Moss" }] }],
+    "wrong once": [{ add: [{ ...flat, depth: 7 }], sliders: [slider] }, { add: [flat], sliders: [slider] }],
+    "wrong twice": [{ add: [{ ...flat, depth: 7 }], sliders: [slider] }, { add: [{ ...flat, part: "Roof" }] }],
+    "used up": [new LimitError("The model's usage limit is reached: resets at 5")],
+    "sing": [{ add: [], cannot: "I can't add sound." }],
+  }, 1200) }));
+  await drawn(s);
+  await s.do("pause");
+  const { key } = await pick(s, "rock-a", 0.3, "rock#1"), was = look(await s.do("scene"), "rock#1"), at = await s.do("clock");
+  const row = async () => { const rows = await s.do<{ status: string; bad?: boolean; busy?: boolean }[]>("rows"); return rows[rows.length - 1]; };
+  const rock = async () => look(await s.do("scene"), "rock#1"), answered = () => new Promise<{ error?: string }>(r => s.once("noted", r));
+
+  let over = answered(), time: Timing | undefined;
+  s.once("timing", t => { time = t; });
+  await note(s, "a flat top");
+  const flatter = await rock();
+  assert.notDeepEqual(flatter, was);
+  assert.deepEqual(s.store.get(key).sliders, [], "on screen while the sliders are still on their way");
+  await over;
+  assert.equal(s.store.get(key).sliders[0].label, "How flat");
+  assert.ok(s.store.get(key).sliders.length >= 2);
+  await until(s, async () => /How flat/.test((await s.do("panel")).text), "the slider in the panel");
+  assert.deepEqual(await rock(), flatter);
+  assert.equal(s.store.get(key).history.length, 1, "one note is one version");
+  assert.ok(time!.frame < time!.answered);
+
+  // Undone before the sliders came: it stays undone.
+  over = answered();
+  await note(s, "moss");
+  assert.match((await row()).status, /Added moss.*Not done: I can't make it grow/);
+  await s.do("undo");
+  await until(s, async () => JSON.stringify(await rock()) === JSON.stringify(flatter), "the undo");
+  await over;
+  await new Promise(r => setTimeout(r, 200));
+  assert.deepEqual(await rock(), flatter);
+  await s.do("undo");
+  await until(s, async () => JSON.stringify(await rock()) === JSON.stringify(was), "the second undo");
+
+  over = answered();
+  await note(s, "wrong once");
+  await over;
+  assert.deepEqual(await rock(), flatter, "the repaired plan");
+  for (const [text, says] of [["wrong twice", /does not work, even after a second try.*Roof/], ["used up", /usage limit/], ["sing", /Not done: I can't add sound/]] as const) {
+    over = answered();
+    await s.do("note", { text });
+    await over;
+    await until(s, async () => !(await row()).busy, "the end of " + text);
+    assert.match((await row()).status, says);
+    assert.ok((await row()).bad);
+    assert.deepEqual(await rock(), flatter, text);
+  }
+  const now = await s.do("clock");
+  assert.deepEqual([now.frames, now.now], [at.frames, at.now]);
   await end(s);
 });
 

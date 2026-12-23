@@ -93,6 +93,8 @@ export class Session extends EventEmitter {
     return ready;
   }
 
+  get pid() { return this.child?.pid; }
+
   stop() { clearInterval(this.watching); this.child?.kill(); }
 
   private clear() {

@@ -82,6 +82,13 @@ export class Driver {
       case "panel": return { html: live.panel.root.outerHTML.length, text: live.panel.root.textContent };
       case "times": return this.times;
       case "boxes": return Object.fromEntries([...live.panel.root.querySelectorAll("[data-act]")].map(e => { const b = e.getBoundingClientRect(); return [[e.getAttribute("data-act"), e.getAttribute("data-param")].filter(Boolean).join(":"), [b.x, b.y, b.width, b.height].map(Math.round)]; }));
+      case "page": {
+        // Asks the script that window.ts has added to the overlay's page to type, click or drag there.
+        let e = document.getElementById("live-edit-test");
+        if (!e) { e = document.createElement("i"); e.id = "live-edit-test"; e.setAttribute("style", "display:none"); document.body.appendChild(e); }
+        e.setAttribute("data-do", JSON.stringify(a.do));
+        return;
+      }
       case "slides": return live.slides;
       case "slideStages": return live.slideStages;
       case "below": {
