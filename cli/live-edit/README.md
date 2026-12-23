@@ -126,7 +126,7 @@ sample without a window, with fixed steps and scripted keys, and compare the gam
 node --test cli/test/edit-game.test.ts                    # the in-game code with three.js alone, without the host
 node --test cli/test/edit-draw.test.ts                    # what a paused game draws again, and what a click hits
 node --test cli/test/edit-live.test.ts                    # pause, swap, colliders, undo, restart, failures
-node cli/live-edit/bench/window.ts                        # the same loop in a real window, about a minute
+node cli/live-edit/bench/window.ts                        # the same loop in a real window, about a minute; keep it in front
 node cli/live-edit/bench/run.ts base,haiku --runs 5       # test notes through one or more setups
 node cli/live-edit/bench/report.ts base,haiku --fails     # judge the answers
 node cli/live-edit/bench/loop.ts --window                 # every stage of the loop timed in the running game
