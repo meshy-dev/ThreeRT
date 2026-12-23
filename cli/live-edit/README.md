@@ -57,9 +57,13 @@ plan with a field it does not know.
   show with shadows and reflections. Keys and clicks stay with the panel, and a locked pointer is let go. On resume the clock goes on from the same millisecond.
 - **Which object** ([track.ts](track.ts), [pick.ts](pick.ts)). `GLTFLoader` is caught as three.js announces it. Its meshes
   carry a tag that survives `clone()`. Copies are named by the order they come to be, such as `rock#2`. A mesh made in
-  code gets a GLB of its own on its first edit.
+  code, or a GLB that the game parses from bytes of its own, gets a file in the project on its first edit. A click goes
+  through post-processing, and through a surface that shows the picture of another scene.
 - **Swap** ([swap.ts](swap.ts)). The game keeps its own meshes. They get a new geometry with the same attributes and
-  formats, so nothing has to compile, and undo gives them back the very buffers they had.
+  formats, so nothing has to compile, and undo gives them back the very buffers they had. No edit is written to the
+  game's materials: the edited look is put on while a picture is drawn and taken off again. A hit flash or a flicker
+  that the game puts on a material therefore still shows, and a material shared with other objects stays as it is. (One switch is set: a loaded mesh without
+  vertex colours gets white ones before its first picture, so that moss needs no new shader later.)
   An animated object that is scaled keeps its skeleton: the scale sits above the top bones, in the game and in the saved
   GLB, and the clip plays on.
 - **Colliders** ([physics.ts](physics.ts)). Rapier colliders that were made from an object's surface or box follow its new
@@ -76,6 +80,7 @@ else of the project.
 
 `npm test` runs the engine, command line and note tests, and the live ones when a desktop host is built. They play the
 sample without a window, with fixed steps and scripted keys, and compare the game's state after every step.
+[sample/odd-game](sample/odd-game/src/world.ts) is a second game for them, built in ways that are hard on a live editor.
 
 ```sh
 node --test cli/test/edit-game.test.ts                    # the in-game code with three.js alone, without the host
@@ -99,6 +104,10 @@ The notes and how they are judged are in [notes/](notes/README.md), the measurem
 - `onBeforeRender`, `onAfterRender` and `onRenderUpdate` run whenever a picture is drawn, also during a pause. Game code
   that counts or moves something there goes on counting.
 - A mesh whose vertices the game rewrites while it runs can't be edited: the game would undo the edit. The panel says so.
+- A mesh with several materials, and a `BatchedMesh`, can't be edited. The panel says so.
+- When the game gives an edited object another look and leaves it on for half a second, the edit is worked out again from
+  the new look. Until then the object shows the game's look where the two disagree.
+- “Wider” works on both horizontal directions: an object that is made twice as wide is twice as deep as well.
 - All instances of an `InstancedMesh` change together. The panel says how many there are.
 - Copies are told apart by the order in which the game makes them. In a game that makes them in another order every time,
   an edit of “only this one” can return on another copy after a restart. An edit of all copies is not affected.
@@ -109,4 +118,4 @@ The notes and how they are judged are in [notes/](notes/README.md), the measurem
   no Edit menu, so Cmd+V into a note may do nothing. Nobody has tried it yet.
 - An asset compressed with Draco, meshopt or Basis textures can be clicked, but its compressed parts can't be edited.
 - Colliders follow for Rapier only. A collider the game made from numbers of its own, not from the mesh, stays as it is.
-- Colours are written into the material and the vertices. On a part with a picture texture a new colour tints the picture.
+- A new colour is a tint. On a part with a picture texture a new colour tints the picture.

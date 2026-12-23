@@ -40,9 +40,16 @@ export function names([L, a, b]: Vec3): string[] {
 
 // ------------------------------------------------------------------------------------------------ the surface
 
-interface Tri { p: Float64Array; n: Vec3; area: number; part: string; lab: Vec3; rough: number; metal: number; /** The light it gives off, up to a full white. */ glow: Vec3 }
+interface Tri { p: Float64Array; n: Vec3; area: number; part: string; lab: Vec3; /** Linear colours of the corners. */ c: Float64Array; rough: number; metal: number; /** The light it gives off, up to a full white. */ glow: Vec3 }
+interface Point { at: Vec3; t: Tri; lab(): Vec3 }
+/** Surfaces that edits are held against again and again. */
+const surfaces = new WeakMap<Model, Surface>();
 /** An asset's surface, turned the way the player sees it. */
 export class Surface {
+  readonly up: string;
+  /** Things measured once, by name. */
+  readonly known = new Map<string, unknown>();
+  once<T>(name: string, find: () => T): T { if (!this.known.has(name)) this.known.set(name, find()); return this.known.get(name) as T; }
   tris: Tri[] = [];
   min: Vec3 = [Infinity, Infinity, Infinity]; max: Vec3 = [-Infinity, -Infinity, -Infinity];
   area = 0;
@@ -50,20 +57,20 @@ export class Surface {
   readonly model: Model;
 
   constructor(model: Model, up: Vec3) {
-    this.model = model;
+    this.model = model; this.up = up.join();
     for (const part of model.parts) {
       const m = multiply(uprightFrame(up), part.toAsset), { index, position, color, look } = part, glow = look.emissive.map(v => Math.min(1, v * look.glow)) as Vec3;
       for (let t = 0; t < index.length; t += 3) {
-        const p = new Float64Array(9), c = [0, 0, 0];
+        const p = new Float64Array(9), c = [0, 0, 0], corners = new Float64Array(9);
         for (let k = 0; k < 3; k++) {
           const v = index[t + k], q = move(m, [position[v * 3], position[v * 3 + 1], position[v * 3 + 2]]);
           p.set(q, k * 3);
-          for (let i = 0; i < 3; i++) { c[i] += look.color[i] * (color ? color[v * 4 + i] : 1) / 3; this.min[i] = Math.min(this.min[i], q[i]); this.max[i] = Math.max(this.max[i], q[i]); }
+          for (let i = 0; i < 3; i++) { c[i] += (corners[k * 3 + i] = look.color[i] * (color ? color[v * 4 + i] : 1)) / 3; this.min[i] = Math.min(this.min[i], q[i]); this.max[i] = Math.max(this.max[i], q[i]); }
         }
         const u = [p[3] - p[0], p[4] - p[1], p[5] - p[2]], w = [p[6] - p[0], p[7] - p[1], p[8] - p[2]];
         const n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]], l = Math.hypot(...n);
         if (!(l > 0)) continue;
-        this.tris.push({ p, n: n.map(v => v / l) as Vec3, area: l / 2, part: part.name, lab: oklab(c), rough: look.roughness, metal: look.metalness, glow });
+        this.tris.push({ p, n: n.map(v => v / l) as Vec3, area: l / 2, part: part.name, lab: oklab(c), c: corners, rough: look.roughness, metal: look.metalness, glow });
         this.area += l / 2;
       }
     }
@@ -72,8 +79,8 @@ export class Surface {
   get size() { return Math.max(...this.max.map((v, i) => v - this.min[i])); }
 
   /** Points spread evenly over the surface, always the same ones. */
-  sample(count: number, keep: (t: Tri) => boolean = () => true): { at: Vec3; t: Tri }[] {
-    const tris = this.tris.filter(keep), total = tris.reduce((s, t) => s + t.area, 0), out: { at: Vec3; t: Tri }[] = [];
+  sample(count: number, keep: (t: Tri) => boolean = () => true): Point[] {
+    const tris = this.tris.filter(keep), total = tris.reduce((s, t) => s + t.area, 0), out: Point[] = [];
     let sum = 0, k = 0;
     for (const t of tris) {
       sum += t.area;
@@ -81,8 +88,8 @@ export class Surface {
         // The golden-ratio sequence, folded into the triangle.
         let u = (k * 0.7548776662) % 1, v = (k * 0.5698402910) % 1;
         if (u + v > 1) { u = 1 - u; v = 1 - v; }
-        const { p } = t;
-        out.push({ t, at: [0, 1, 2].map(i => p[i] + (p[3 + i] - p[i]) * u + (p[6 + i] - p[i]) * v) as Vec3 });
+        const between = (p: Float64Array) => [0, 1, 2].map(i => p[i] + (p[3 + i] - p[i]) * u + (p[6 + i] - p[i]) * v) as Vec3;
+        out.push({ t, at: between(t.p), lab: () => oklab(between(t.c)) });
       }
     }
     return out;
@@ -130,18 +137,24 @@ export class Surface {
 }
 const key = (x: number, y: number, z: number) => (x * 64 + y) * 64 + z;
 
-/** Distance from a point to a triangle (Ericson, "Real-Time Collision Detection", 2005, section 5.1.5, written anew). */
-function toTriangle(q: Vec3, p: Float64Array): number {
+/** Distance from a point to a triangle (Ericson, "Real-Time Collision Detection", 2005, section 5.1.5, written anew).
+ *  `out` gets the point of the triangle that is closest. */
+function toTriangle(q: Vec3, p: Float64Array, out?: number[]): number {
   const sub = (i: number, j: number) => [p[i] - p[j], p[i + 1] - p[j + 1], p[i + 2] - p[j + 2]], dot = (a: number[], b: number[]) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
   const ab = sub(3, 0), ac = sub(6, 0), ap = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
   const segment = (i: number, d: number[]) => {
     const w = [q[0] - p[i], q[1] - p[i + 1], q[2] - p[i + 2]], t = Math.min(1, Math.max(0, dot(w, d) / (dot(d, d) || 1)));
-    return Math.hypot(w[0] - d[0] * t, w[1] - d[1] * t, w[2] - d[2] * t);
+    return { d: Math.hypot(w[0] - d[0] * t, w[1] - d[1] * t, w[2] - d[2] * t), at: () => [p[i] + d[0] * t, p[i + 1] + d[1] * t, p[i + 2] + d[2] * t] };
   };
   const aa = dot(ab, ab), bb = dot(ac, ac), c = dot(ab, ac), e = dot(ap, ab), f = dot(ap, ac), det = aa * bb - c * c;
   const u = (bb * e - c * f) / det, v = (aa * f - c * e) / det;
-  if (u >= 0 && v >= 0 && u + v <= 1) return Math.hypot(ap[0] - ab[0] * u - ac[0] * v, ap[1] - ab[1] * u - ac[1] * v, ap[2] - ab[2] * u - ac[2] * v);
-  return Math.min(segment(0, ab), segment(0, ac), segment(3, sub(6, 3)));
+  if (u >= 0 && v >= 0 && u + v <= 1) {
+    if (out) for (let k = 0; k < 3; k++) out[k] = p[k] + ab[k] * u + ac[k] * v;
+    return Math.hypot(ap[0] - ab[0] * u - ac[0] * v, ap[1] - ab[1] * u - ac[1] * v, ap[2] - ab[2] * u - ac[2] * v);
+  }
+  const best = [segment(0, ab), segment(0, ac), segment(3, sub(6, 3))].reduce((a, b) => b.d < a.d ? b : a);
+  if (out) for (const [k, x] of best.at().entries()) out[k] = x;
+  return best.d;
 }
 
 // ------------------------------------------------------------------------------------------------ measures
@@ -150,11 +163,28 @@ const height = (t: Tri) => (t.p[1] + t.p[4] + t.p[7]) / 3;
 
 export class Comparison {
   readonly a: Surface; readonly b: Surface;
-  private readonly click?: Vec3;
-  /** `click` is in the asset's own space, like `up`. */
-  constructor(before: Model, after: Model, up: Vec3, click?: Vec3) {
-    this.a = new Surface(before, up); this.b = new Surface(after, up);
+  private readonly click?: Vec3; private readonly clicked?: string;
+  /** `click` is in the asset's own space, like `up`. `clicked`: the part it hit. */
+  constructor(before: Model, after: Model, up: Vec3, click?: Vec3, clicked?: string) {
+    const known = surfaces.get(before);
+    surfaces.set(before, this.a = known?.up === up.join() ? known : new Surface(before, up)); this.b = new Surface(after, up);
     this.click = click && turn(uprightFrame(up), click);
+    this.clicked = clicked;
+  }
+
+  /** Whether a point is near the click. The old surface decides: a deep dent takes its own ground far away, but what
+   *  went there was near. */
+  private near(s: Surface, at: Vec3): boolean {
+    let from: number[] = at;
+    if (s !== this.a) { const { t } = this.a.nearest(at); toTriangle(at, t!.p, from = []); }
+    return Math.hypot(...from.map((v, k) => v - this.click![k])) < 0.25 * this.a.size;
+  }
+
+  /** Points of a region, for how it looks. Near the click only the clicked part counts, not what is hidden under it. */
+  private points(s: Surface, c: Check, count = 8000): Point[] {
+    const by = c.region === "near" || c.region === "far", keep = this.keep(s, c), all = s.sample(count, by ? t => !c.part || t.part === c.part : keep);
+    if (!by) return all;
+    return all.filter(({ at, t }) => this.near(s, at) ? c.region === "near" && (!this.clicked || !!c.part || t.part === this.clicked) : c.region === "far");
   }
 
   private keep(s: Surface, { part, region }: Check) {
@@ -165,15 +195,23 @@ export class Comparison {
       if (region === "top") return h > 0.667 && t.n[1] > 0.3;
       if (region === "sides") return Math.abs(t.n[1]) < 0.6 && h > 0.1;
       if (region === "bottom") return h < 0.333 && t.n[1] < 0.3;
-      if (region === "near" || region === "far") {
-        const c = [0, 1, 2].map(k => (t.p[k] + t.p[3 + k] + t.p[6 + k]) / 3), d = Math.hypot(...c.map((v, k) => v - this.click![k])) / this.a.size;
-        return region === "near" ? d < 0.25 : d >= 0.25;
-      }
       return true;
     };
   }
 
-  private one(name: string, s: Surface, c: Check): number {
+  private one(name: string, s: Surface, c: Check): number { return s.once([name, c.part, c.region].join(), () => this.measure(name, s, c)); }
+
+  private measure(name: string, s: Surface, c: Check): number {
+    if (c.region === "near" || c.region === "far") {
+      const points = this.points(s, c), mean = (f: (p: Point) => number) => points.reduce((n, p) => n + f(p), 0) / points.length;
+      switch (name) {
+        case "lightness": return mean(p => p.lab()[0]);
+        case "chroma": return mean(p => Math.hypot(p.lab()[1], p.lab()[2]));
+        case "shine": return mean(p => 1 - p.t.rough);
+        case "metal": return mean(p => p.t.metal);
+      }
+      throw new Error(`${name} can't be measured ${c.region} the click`);
+    }
     const keep = this.keep(s, c), mine = s.tris.filter(keep);
     if (!mine.length) return NaN;
     const mean = (f: (t: Tri) => number) => { const total = mine.reduce((n, t) => n + t.area, 0); return mine.reduce((n, t) => n + f(t) * t.area, 0) / total; };
@@ -211,35 +249,44 @@ export class Comparison {
       case "chroma": return mean(t => Math.hypot(t.lab[1], t.lab[2]));
       case "shine": return mean(t => 1 - t.rough);
       case "metal": return mean(t => t.metal);
+      case "light": return mean(t => Math.max(...t.glow));
     }
     throw new Error("Unknown measure " + name);
   }
 
   private share(s: Surface, c: Check) {
-    const mine = s.tris.filter(this.keep(s, c)), want = [c.is ?? []].flat();
+    const want = [c.is ?? []].flat();
+    if (c.region === "near" || c.region === "far") { const all = this.points(s, c); return all.filter(p => names(p.lab()).some(x => want.includes(x))).length / (all.length || 1); }
+    const mine = s.tris.filter(this.keep(s, c));
     return mine.reduce((n, t) => n + (names(t.lab).some(x => want.includes(x)) ? t.area : 0), 0) / (mine.reduce((n, t) => n + t.area, 0) || 1);
   }
 
   /** The furthest any part of the surface went, in either direction, as a share of the object's size. */
   private moved(c: Check) {
-    const { a, b } = this, inPart = c.part ? (t: Tri) => t.part === c.part : undefined, far = (from: Surface, to: Surface) => Math.max(0, ...from.sample(2500, this.keep(from, c)).map(({ at }) => to.nearest(at, inPart).d));
-    return Math.max(far(a, b), far(b, a)) / a.size;
+    return this.b.once(["moved", c.part, c.region].join(), () => this.path(c));
   }
 
+  private path(c: Check) {
+    const { a, b } = this, inPart = c.part ? (t: Tri) => t.part === c.part : undefined, points = (s: Surface) => c.region === "near" || c.region === "far" ? s.sample(8000, inPart).filter(({ at }) => this.near(s, at) === (c.region === "near")) : s.sample(2500, this.keep(s, c));
+    const far = (from: Surface, to: Surface) => points(from).reduce((n, { at }) => Math.max(n, to.nearest(at, inPart).d), 0);
+    // The rim of a dent belongs to both sides. What the far side was is where it was.
+    return Math.max(far(a, b), c.region === "far" ? 0 : far(b, a)) / a.size;
+  }
+
+  /** How far parts that touched have come apart. A single corner that still reaches over does not hold them together:
+   *  it takes a fiftieth of the surface. */
   private apart() {
     const parts = [...new Set(this.a.tris.map(t => t.part))];
-    let worst = 0;
     const gap = (s: Surface, x: string, y: string) => {
-      let least = Infinity;
-      for (const { at } of s.sample(1500, t => t.part === x)) least = s.nearest(at, t => t.part === y, least).d;
-      return least / s.size;
-    };
-    for (const [i, x] of parts.entries()) for (const y of parts.slice(i + 1)) if (gap(this.a, x, y) < 0.015) worst = Math.max(worst, gap(this.b, x, y));
-    return worst;
+      const d = s.sample(600, t => t.part === x).map(({ at }) => s.nearest(at, t => t.part === y, s.size / 4).d).sort((a, b) => a - b).slice(0, 12);
+      return d.reduce((a, b) => a + b, 0) / d.length / s.size;
+    }, both = (s: Surface, x: string, y: string) => Math.min(gap(s, x, y), gap(s, y, x));
+    const pairs = this.a.once("pairs", () => parts.flatMap((x, i) => parts.slice(i + 1).map(y => [x, y])).filter(([x, y]) => both(this.a, x, y) < 0.015));
+    return Math.max(0, ...pairs.map(([x, y]) => both(this.b, x, y)));
   }
 
   private changed(c: Check) {
-    const points = this.b.sample(2500, this.keep(this.b, c));
+    const points = this.points(this.b, c, c.region === "near" || c.region === "far" ? 8000 : 2500);
     let move = 0, color = 0, gloss = 0;
     for (const { at, t } of points) {
       const n = this.a.nearest(at, o => o.part === t.part);
@@ -251,19 +298,53 @@ export class Comparison {
     return move + color + gloss;
   }
 
-  /** Light from parts that gave none before. A lamp that is on may get another colour or size. */
-  private lit() {
-    const bright = (t: Tri) => t.glow[0] + t.glow[1] + t.glow[2], had = new Set(this.a.tris.filter(t => bright(t) > 0.01).map(t => t.part));
-    return this.b.tris.reduce((n, t) => n + (had.has(t.part) ? 0 : bright(t) * t.area), 0) / this.b.area;
+  /** What a note does not speak of stays as it was. A property that one of its checks measures is left to that check.
+   *  `right`: the right result in words, `free`: what a person would let pass on this note all the same. */
+  spared(checks: Check[], kind: string, note: string, right: string, free: string[] = []): Verdict[] {
+    if (kind === "refuse") return [];
+    const out: Verdict[] = [], open = new Set(free), parts = [...new Set(this.a.tris.map(t => t.part))], n = (v: number) => Math.round(v * 1000) / 1000;
+    const wrong = (text: string) => { out.push({ ok: false, text: text + ", which nobody asked for" }); };
+    const LOOK = ["lightness", "chroma", "shine"], SHAPE = ["height", "width", "topWidth", "bottomWidth", "volume", "unevenTop", "bumpiness", "moved"];
+    if (kind === "vague") for (const m of [...LOOK, "shape", "width"]) open.add(m);
+    for (const c of checks) {
+      if (SHAPE.includes(c.m!) && !(c.m === "moved" && c.max !== undefined && !c.region)) open.add("shape");
+      if (["width", "topWidth", "bottomWidth", "volume"].includes(c.m!)) open.add("width");
+      // A cover or a new material brings its own shine, and "darker at the bottom" can be mud.
+      if (["color", "cover", "paler", "chroma", "metal"].includes(c.m!) || (c.m === "lightness" && c.region)) for (const m of LOOK) open.add(m);
+      if (c.m === "changed" && c.min !== undefined) for (const m of c.part ? LOOK : [...LOOK, "shape", "width"]) open.add(m);
+      if (LOOK.includes(c.m!)) open.add(c.m!);
+    }
+    // Paint takes the metal away. Nothing but a word for it brings some.
+    const metal = /gold|metal|rust|steel|iron|silver|copper|bronze|chrome/i.test(note + right), painted = open.has("chroma");
+    // A steady glow in place of "glow when I come close" is a look-alike, which the reply was told not to give.
+    if (/glow|gives? off light|lit up|emit/i.test(right)) open.add("light");
+    const most: Record<string, number> = { lightness: 0.06, chroma: 0.05, shine: 0.15, metal: 0.1 };
+    const change = (m: string, part: string) => [this.one(m, this.a, { part }), this.one(m, this.b, { part })];
+    const looks = (part: string, names: string[], scale = 1) => { for (const m of names) { const [a, b] = change(m, part), d = m === "metal" && painted ? Math.max(0, b - a) : Math.abs(b - a); if (!(d <= most[m] * scale)) wrong(`${part} ${m} Δ ${n(b - a)}`); } };
+    for (const p of parts) {
+      looks(p, [...metal ? [] : ["metal"], ...LOOK].filter(m => !open.has(m)));
+      const [dark, bright] = change("light", p);
+      if (!open.has("light") && (dark < 0.01 ? bright > 0.01 : bright < dark / 2 && !checks.some(c => c.part === p && c.is))) wrong(`${p} gives off ${dark < bright ? "light" : "less light"}`);
+    }
+    if (!open.has("shape")) { const v = this.moved({}); if (v > 0.06) wrong(`moved ${n(v)}`); }
+    // Taller is not much wider, though spikes stick out. A giant cap may well be thicker too.
+    else if (!open.has("width")) for (const part of new Set(checks.filter(c => SHAPE.includes(c.m!)).map(c => c.part))) {
+      const r = this.one("width", this.b, { part }) / this.one("width", this.a, { part });
+      if (!(r > 0.62 && r < 1.6)) wrong(`${part ?? ""} width × ${n(r)}`);
+    }
+    // A note about one part leaves the others alone. They may move along with it.
+    if (kind === "part") for (const p of parts) if (!open.has(p) && !checks.some(c => c.part === p)) {
+      looks(p, LOOK.filter(m => open.has(m)), 0.5);
+      for (const m of ["height", "width"]) { const [a, b] = change(m, p); if (!(b / a > 0.93 && b / a < 1.07)) wrong(`${p} ${m} × ${n(b / a)}`); }
+    }
+    return out;
   }
 
-  /** `cannot`: what the reply says it could not do. `glows`: the note asks for light. */
-  check(c: Check, cannot?: string, glows = false): Verdict {
+  /** `cannot`: what the reply says it could not do. */
+  check(c: Check, cannot?: string): Verdict {
     const within = (v: number, [lo, hi]: Range) => (lo === null || v >= lo) && (hi === null || v <= hi), n = (v: number) => Math.round(v * 1000) / 1000;
     const where = [c.part, c.region].filter(Boolean).join(" ");
     if (c.refuse) { const v = this.changed({}); return { ok: v < 1e-6 && !!cannot, text: cannot ? v < 1e-6 ? "refused" : "refused, but changed something" : "did not refuse" }; }
-    // A steady glow in place of "glow when I come close" is a look-alike, which the reply was told not to give.
-    if (c.partial && !glows && this.lit() > 0.01) return { ok: false, text: "glows all the time in place of what it can't do" };
     if (c.partial) return { ok: !!cannot, text: cannot ? "says what it could not do" : "does not say what it could not do" };
     if (c.m === "color") {
       const mine = this.b.tris.filter(this.keep(this.b, c)), total = mine.reduce((s, t) => s + t.area, 0);
@@ -282,7 +363,13 @@ export class Comparison {
       const l = this.one("lightness", this.b, c) - this.one("lightness", this.a, c), k = this.one("chroma", this.b, c) - this.one("chroma", this.a, c);
       return { ok: l > 0.01 || k < -0.01, text: `${where} lightness ${n(l)}, chroma ${n(k)}` };
     }
-    const before = this.one(c.m!, this.a, c), after = this.one(c.m!, this.b, c), v = c.ratio ? after / before : c.delta ? after - before : after;
+    const before = this.one(c.m!, this.a, c), after = this.one(c.m!, this.b, c);
+    let v = c.ratio ? after / before : c.delta ? after - before : after;
+    // Squashing the whole object is no flat top, and stretching it brings no bumps back.
+    if (c.m === "unevenTop" && c.ratio) {
+      const { part } = c, own = v / (this.one("height", this.b, { part }) / this.one("height", this.a, { part }));
+      v = c.ratio[0] === null ? Math.max(v, own) : c.ratio[1] === null ? Math.min(v, own) : v;
+    }
     return { ok: within(v, c.ratio ?? c.delta ?? c.after!), text: `${where} ${c.m} ${c.ratio ? "×" : c.delta ? "Δ" : ""} ${n(v)}, wanted ${c.ratio ?? c.delta ?? c.after}` };
   }
 }

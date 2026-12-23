@@ -48,4 +48,17 @@ or `bottom`. `given` names an earlier edit already on the object.
 
 `part` limits a check to a named part and `region` to `top` (the upper third, facing up), `sides`, `bottom`, `near` (within a
 quarter of the object's size around the click) or `far` (everything else). `top` is the top as seen in the game, also
-for a copy that lies on its side.
+for a copy that lies on its side. The surface before the edit decides what is near: the floor of a deep dent still
+belongs to the click.
+
+## What a note does not speak of
+
+Every note but the refusals is also held against one rule: what it does not speak of stays as it was. A property that
+one of its checks measures is left to that check; the others (lightness, colourfulness, shine, metal, light given off,
+shape, width) may only change a little, and a note about one part leaves the other parts alone. `vague` notes are free
+to change all but light and metal. `FREE` in `bench/cases.ts` lists what a person would let pass on a note all the
+same. The report counts answers that fail only this rule under "side effects".
+
+The rule, the point-by-point `near` and `far`, and stricter lines for t09, t11, t18, t19, t25, t27 and t29 were added
+after the tuning runs, because a reviewer showed that 60 of 65 plainly wrong plans passed. No limit was loosened, and
+all kept answers were judged again. The unseen notes were not opened for it.

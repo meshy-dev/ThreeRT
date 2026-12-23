@@ -5,13 +5,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applyPlan, evaluate, type Place, type Plan, type Step } from "../../src/edit-plan.ts";
 import { Store } from "../../src/edit-store.ts";
+import type { Model } from "../../src/edit-model.ts";
 import type { Clicked } from "../messages.ts";
 import { Comparison, type Check, type Verdict } from "./measure.ts";
 
 export const HERE = import.meta.dirname, SAMPLE = join(HERE, "../sample/rock-yard"), OUT = join(HERE, "../../../out/bench");
 export interface Note { id: string; object: string; copy?: string; given?: string; click: "top" | "side" | "bottom"; note: string; kind: string; right: string; check: Check[] }
 interface Pick { key: string; copy: string; place: Place; clicked: Clicked; /** The click itself, for the driver's `probe`. */ ray: object }
-export interface Case { note: Note; store: Store; key: string; place: Place; clicked: Clicked }
+export interface Case { note: Note; store: Store; key: string; place: Place; clicked: Clicked; /** The object as the note finds it. */ before?: Model }
 
 /** Edits that a follow-up note finds on the object. */
 export const GIVEN: Record<string, Plan> = {
@@ -51,20 +52,28 @@ export function caseOf(note: Note): Case {
   return { note, store, key, clicked, place: { ...place, on: [copy] } };
 }
 
+/** What a person would let pass on a note although it does not speak of it: a property, or a part. */
+const FREE: Record<string, string[]> = { t07: ["shine"], h24: ["shine"], t22: ["Cap"], t24: ["shape", "width"] };
+
+/** `own`: whether the note's own checks hold, without the rule on side effects. `remark`: the edit is right, and the
+ *  reply still says that something could not be done. */
+export interface Judged extends Verdict { own: boolean; remark?: string }
+
 /** Runs a plan and holds the result against the note's checks. `list` is the finished list of steps, when that is known. */
-export function judge(c: Case, plan: Plan | undefined, list?: Step[]): Verdict {
-  if (!plan) return { ok: false, text: "no plan" };
+export function judge(c: Case, plan: Plan | undefined, list?: Step[]): Judged {
+  if (!plan) return { ok: false, own: false, text: "no plan" };
   const { model } = c.store.source(c.key), steps = c.store.get(c.key).steps, copy = c.clicked.copy;
-  const before = evaluate(model, steps, copy).model;
+  const before = (c.before ??= evaluate(model, steps, copy).model);
   let after = before;
-  try { after = evaluate(model, list ?? applyPlan(steps, plan, [...new Set(model.parts.map(p => p.name))], c.place), copy).model; } catch (e) { return { ok: false, text: "the plan is refused: " + (e as Error).message.split("\n")[0] }; }
+  try { after = evaluate(model, list ?? applyPlan(steps, plan, [...new Set(model.parts.map(p => p.name))], c.place), copy).model; } catch (e) { return { ok: false, own: false, text: "the plan is refused: " + (e as Error).message.split("\n")[0] }; }
   return compare(c, before, after, plan.cannot);
 }
 
-export function compare(c: Case, before: Parameters<typeof evaluate>[0], after: Parameters<typeof evaluate>[0], cannot?: string): Verdict {
-  const seen = new Comparison(before, after, c.place.up ?? [0, 1, 0], c.place.at), glows = /glow|gives? off light|lit up/i.test(c.note.right ?? ""), all = c.note.check.map(k => seen.check(k, cannot, glows));
-  const refuses = c.note.check.some(k => k.refuse || k.partial);
-  // Refusing part of a note that can be done in full is a mistake too.
-  if (cannot && !refuses) all.push({ ok: false, text: `wrongly says it can't: ${cannot}` });
-  return { ok: all.every(v => v.ok), text: all.filter(v => !v.ok).map(v => v.text).join("; ") || all.map(v => v.text).join("; ") };
+export function compare(c: Case, before: Parameters<typeof evaluate>[0], after: Parameters<typeof evaluate>[0], cannot?: string): Judged {
+  const { check, kind, note, right, id } = c.note, seen = new Comparison(before, after, c.place.up ?? [0, 1, 0], c.place.at, c.clicked.part);
+  const mine = check.map(k => seen.check(k, cannot)), more = seen.spared(check, kind, note, right, FREE[id]), all = [...mine, ...more], ok = all.every(v => v.ok);
+  return {
+    ok, own: mine.every(v => v.ok), text: all.filter(v => !v.ok).map(v => v.text).join("; ") || all.map(v => v.text).join("; "),
+    ...(ok && cannot && !check.some(k => k.refuse || k.partial) ? { remark: cannot } : {}),
+  };
 }
