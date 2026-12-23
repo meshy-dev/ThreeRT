@@ -3,7 +3,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { tmpdir } from "node:os";
 
-export interface Setup { model: string; effort: string; system: string; schema: object; /** A question asked ahead of time, so that the player's one meets an open connection and a cache that is warm. */ primer?: string }
+export interface Setup { model: string; effort: string; system: string; schema: object }
 export interface Reply { value: unknown; ms: number; inputTokens?: number; outputTokens?: number; thinkingTokens?: number; /** Share of the account's window that is used up. */ window?: number }
 /** One note and its repair. `draft` gets the answer without its sliders as soon as that much of it has arrived. */
 export interface Talk { ask(content: string | object[], draft?: (value: unknown) => void): Promise<Reply>; close(): void }
@@ -30,11 +30,7 @@ class ClaudeProcess implements Talk {
   private dead?: Error;
   private resetsAt?: number;
   private window?: number;
-  /** The answer to the primer is still to come. */
-  private priming = false;
   readonly born = performance.now();
-  /** When it was ready to be asked. */
-  rested = performance.now();
 
   constructor(s: Setup) {
     // It runs in an empty place, so that no project's files or settings end up in the request.
@@ -49,14 +45,10 @@ class ClaudeProcess implements Talk {
     this.child.stderr.setEncoding("utf8").on("data", (d: string) => { this.errors = (this.errors + d).slice(-2000); });
     this.child.stdin.on("error", () => {});
     this.child.on("error", e => this.end(new Error(`The claude command can't be started: ${e.message}`)));
-    if (s.primer) { this.priming = true; this.send(s.primer); }
     this.child.on("exit", code => this.end(new Error(`The model stopped without an answer (code ${code}). ${this.errors.trim().split("\n").at(-1) ?? ""}`.trim())));
   }
 
   get alive() { return !this.dead; }
-  get primed() { return !this.priming; }
-
-  private send(content: string | object[]) { this.child.stdin.write(JSON.stringify({ type: "user", message: { role: "user", content } }) + "\n"); }
 
   private end(e: Error) { this.dead ??= e; this.waiting?.fail(this.dead); this.waiting = undefined; }
 
@@ -66,10 +58,6 @@ class ClaudeProcess implements Talk {
     if (m.type === "rate_limit_event") {
       this.window = m.rate_limit_info?.unifiedWindows?.five_hour?.utilization;
       if (m.rate_limit_info?.status === "rejected") this.resetsAt = m.rate_limit_info.resetsAt;
-    }
-    if (this.priming) {
-      if (m.type === "result") { this.priming = false; this.rested = performance.now(); if (this.waiting) this.waiting.text = ""; }
-      return;
     }
     const part = m.type === "stream_event" && m.event?.delta?.partial_json;
     if (part && this.waiting?.draft) {
@@ -94,7 +82,7 @@ class ClaudeProcess implements Talk {
       const timer = setTimeout(() => { this.end(new Error(`The model did not answer within ${limit / 1000} seconds. Try again.`)); this.close(); }, limit);
       const stop = <T>(f: (v: T) => void) => (v: T) => { clearTimeout(timer); f(v); };
       this.waiting = { done: stop(done), fail: stop(fail), from: performance.now(), text: "", draft };
-      this.send(content);
+      this.child.stdin.write(JSON.stringify({ type: "user", message: { role: "user", content } }) + "\n");
     });
   }
 
@@ -119,7 +107,7 @@ export class Claude implements Model {
   /** Resolves when the next processes have been up for a while, as they have when a player finishes typing. */
   async rested(ms: number, count = 1) {
     this.warm();
-    while (!this.ready[count - 1]?.primed || performance.now() - this.ready[count - 1].rested < ms) { await new Promise(r => setTimeout(r, 50)); this.warm(); }
+    while (!this.ready[count - 1] || performance.now() - this.ready[count - 1].born < ms) { await new Promise(r => setTimeout(r, 50)); this.warm(); }
   }
 
   open(): Talk {

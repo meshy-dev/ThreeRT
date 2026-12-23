@@ -22,8 +22,6 @@ export const SETUPS: Record<string, Setup> = {
   "format-strict": { format: "strict" }, "format-pairs": { format: "pairs" }, "sliders-code": { sliders: "code" },
   // Candidates.
   "race-2": { race: 2 }, "race-3": { race: 3 },
-  // Every process has answered an example before the note comes.
-  primed: { primed: true }, "primed-race-2": { primed: true, race: 2 },
   // Effort and model.
   "effort-medium": { effort: "medium" }, "effort-high": { effort: "high" },
   sonnet: { model: "claude-sonnet-5-6" }, "sonnet-medium": { model: "claude-sonnet-5-6", effort: "medium" },

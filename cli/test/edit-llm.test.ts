@@ -60,7 +60,7 @@ test("no answer, an empty answer and a used-up account are clear errors", async 
   await assert.rejects(ask([new LimitError("The model's usage limit is reached: resets at 5")]), /usage limit/);
 });
 
-test("the claude command: its answer is read as it streams, and a warm-up question's answer goes to nobody", async () => {
+test("the claude command: its answer is read as it streams, a repair goes to the same process, and a limit says when it ends", async () => {
   // Stands in for the command. It answers a question with the question, in two pieces and after a while.
   const bin = join(dir, "bin"), path = process.env.PATH;
   mkdirSync(bin);
@@ -77,20 +77,12 @@ process.stdin.on("end", () => process.exit(0));
 `, { mode: 0o755 });
   process.env.PATH = bin + delimiter + path;
   try {
-    for (const primer of [undefined, "warm up"]) {
-      const model = new Claude({ model: "m", effort: "low", system: "s", schema: {}, primer }, 1), early: unknown[] = [];
-      // The first note comes while the warm-up is still being answered.
-      const talk = model.open(), reply = await talk.ask("one", v => early.push(v));
-      assert.deepEqual([reply.value, early, reply.outputTokens], [{ add: ["one"], sliders: [] }, [{ add: ["one"] }], 7]);
-      assert.deepEqual((await talk.ask("again")).value, { add: ["again"], sliders: [] });
-      await model.rested(50);
-      const next = model.open(), late: unknown[] = [];
-      assert.deepEqual((await next.ask("two", v => late.push(v))).value, { add: ["two"], sliders: [] });
-      assert.deepEqual(late, [{ add: ["two"] }]);
-      await assert.rejects(next.ask("limit"), (e: Error) => e instanceof LimitError && e.resetsAt === 99);
-      for (const t of [talk, next]) t.close();
-      model.close();
-    }
+    const model = new Claude({ model: "m", effort: "low", system: "s", schema: {} }, 1), early: unknown[] = [], talk = model.open(), reply = await talk.ask("one", v => early.push(v));
+    assert.deepEqual([reply.value, early, reply.outputTokens], [{ add: ["one"], sliders: [] }, [{ add: ["one"] }], 7]);
+    assert.deepEqual((await talk.ask("again")).value, { add: ["again"], sliders: [] });
+    await assert.rejects(talk.ask("limit"), (e: Error) => e instanceof LimitError && e.resetsAt === 99);
+    talk.close();
+    model.close();
   } finally { process.env.PATH = path; }
 });
 
