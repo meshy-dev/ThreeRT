@@ -1,7 +1,7 @@
 // The live editor in a real running game, without a window. Needs the native desktop host: build it once as
 // cli/live-edit/README.md says, or name it in THREERT_HYBRID_HOST. Without one these tests are skipped.
 import assert from "node:assert/strict";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { test, before, after, afterEach } from "node:test";
@@ -57,8 +57,17 @@ const until = async (s: Session, ready: () => Promise<boolean>, what: string) =>
 const drawn = (s: Session) => until(s, async () => { const st = await s.do("stats"); return !!st?.active && !st.rasterReason && !st.pendingPrograms; }, "a finished frame");
 /** Writes a note as a player would and waits until its edit is on screen. */
 async function note(s: Session, text: string, all = false) {
-  const shown = s.next("shown"), id = await s.do("note", { text, all });
-  return Promise.race([shown, new Promise<never>((_, fail) => s.on("noted", (n: { note: number; error?: string }) => { if (n.note === id && n.error) fail(new Error(n.error)); }))]);
+  const refused: { note: number; error?: string }[] = [], hear = (n: { note: number; error?: string }) => refused.push(n);
+  s.on("noted", hear);
+  let seen: { note?: number } | undefined;
+  const shown = s.next("shown", m => { seen = m; return true; });
+  shown.catch(() => {});
+  const id = await s.do("note", { text, all });
+  await until(s, async () => !!seen || refused.some(n => n.note === id && n.error), "an answer to the note");
+  s.off("noted", hear);
+  const no = refused.find(n => n.note === id)?.error;
+  if (no) throw new Error(no);
+  return shown;
 }
 async function pick(s: Session, object: string, lift = 0, copy?: string) {
   const p = await s.do("pick", { object, lift });
@@ -127,4 +136,179 @@ test("a key let go during the pause counts as let go", { skip, timeout: 110000 }
     other(run([{ frame: 120, act: "pause", hold: 30, during: [{ act: "key", code: "KeyQ", down: true }, { act: "key", code: "KeyD", down: false }, { act: "key", code: "KeyQ", down: false }] }])).then(traced),
   ]);
   same(plain, paused, "let go during the pause");
+});
+
+// ---------------------------------------------------------------------------------------------- the right object
+
+test("only this one, or all copies; undo and restart bring back exactly what was there", { skip, timeout: 110000 }, async () => {
+  let s = await play(yard, { flat: FLAT, moss: MOSS, less: { change: [{ step: "cover1", amount: 0.3 }] } });
+  await drawn(s);
+  await s.do("pause");
+  const first = await s.do("scene") as Scene;
+  await pick(s, "rock-b", 0.35, "rock#2");
+  await note(s, "flat");
+  const one = await s.do("scene") as Scene;
+  assert.deepEqual(look(one, "rock#1"), look(first, "rock#1"), "the other rock is as it was");
+  assert.notDeepEqual(look(one, "rock#2"), look(first, "rock#2"));
+  await pick(s, "rock-a", 0.2, "rock#1");
+  await note(s, "moss", true);
+  const both = await s.do("scene") as Scene;
+  assert.notDeepEqual(look(both, "rock#1"), look(one, "rock#1"));
+  assert.notDeepEqual(look(both, "rock#2"), look(one, "rock#2"));
+  assert.notDeepEqual(look(both, "rock#1"), look(both, "rock#2"));
+  // One copy goes its own way after an edit of all.
+  await note(s, "less");
+  const split = await s.do("scene") as Scene;
+  assert.notDeepEqual(look(split, "rock#1"), look(both, "rock#1"));
+  assert.deepEqual(look(split, "rock#2"), look(both, "rock#2"));
+
+  // Nothing else in the yard has changed.
+  for (const id of ["crate#1", "lantern#1", "mushroom#1", "mushroom#2", "sprout#1"]) assert.deepEqual(look(split, id), look(first, id), id);
+  const back = async (act: string) => { const shown = s.next("shown"); await s.do(act); await shown; return await s.do("scene") as Scene; };
+  const all = (x: Scene) => ["rock#1", "rock#2"].map(id => look(x, id));
+  assert.deepEqual(all(await back("undo")), all(both));
+  assert.deepEqual(all(await back("undo")), all(one));
+  assert.deepEqual(all(await back("undo")), all(first));
+  assert.deepEqual(all(await back("redo")), all(one));
+  assert.deepEqual(all(await back("redo")), all(both));
+  await end(s);
+
+  s = await play(yard, {}, undefined, true);
+  await drawn(s);
+  assert.deepEqual(all(await s.do("scene") as Scene), all(both), "the edits are back on the right copies");
+  await end(s);
+});
+
+test("the player lands on the new surface", { skip, timeout: 110000 }, async () => {
+  const s = await play(yard, { flat: FLAT, tall: TALL, lid: { add: [{ op: "scale", part: "Lid", height: 6 }] } }, { step: 1000 / 60, seed: 3 });
+  const feet = async (x: number, z: number, object: string) => {
+    await s.do("call", { name: "teleport", args: [x, 6, z] });
+    if ((await s.do("clock")).paused) await s.do("resume");
+    let last = 9, still = 0;
+    await until(s, async () => { const { y } = (await s.do("game")).bodies[0].at; still = Math.abs(y - last) < 1e-4 ? still + 1 : 0; last = y; return still > 4 && y < 5; }, "standing still");
+    return { feet: last - 0.53, surface: await s.do("below", { object, x: (await s.do("game")).bodies[0].at.x, z: (await s.do("game")).bodies[0].at.z }) as number };
+  };
+  await drawn(s);
+  let before = await feet(-2.4, -0.6, "rock-a");
+  assert.ok(Math.abs(before.feet - before.surface) < 0.06, `stands at ${before.feet} on ${before.surface}`);
+  for (const [text, object, copy] of [["flat", "rock-a", "rock#1"], ["tall", "rock-a", "rock#1"]] as const) {
+    await s.do("call", { name: "teleport", args: [-6, 0.6, 4] });
+    await new Promise(r => setTimeout(r, 1500));
+    await s.do("pause");
+    await pick(s, object, 0.2, copy);
+    await note(s, text);
+    const now = await feet(-2.4, -0.6, object);
+    assert.ok(Math.abs(now.surface - before.surface) > 0.15, `${text}: the surface moved, from ${before.surface} to ${now.surface}`);
+    assert.ok(Math.abs(now.feet - now.surface) < 0.06, `${text}: stands at ${now.feet} on ${now.surface}`);
+    before = now;
+  }
+  await end(s);
+});
+
+test("a crate's box collider grows with it, and the body keeps its place and speed", { skip, timeout: 110000 }, async () => {
+  const s = await play(yard, { tall: { add: [{ op: "scale", height: 1.4 }] } }, { step: 1000 / 60, seed: 3, script: [{ frame: 60, act: "pause" }] });
+  await until(s, async () => (await s.do("clock")).paused, "the pause");
+  const was = await s.do("game");
+  const p = await pick(s, "crate-c", 0.2, "crate#3");
+  assert.equal(p.clicked.copies, 3);
+  await note(s, "tall");
+  assert.deepEqual(await s.do("game"), was, "an edit moves nothing");
+  await s.do("call", { name: "teleport", args: [1.5, 6, 1.65] });
+  await s.do("resume");
+  await new Promise(r => setTimeout(r, 2500));
+  const { bodies } = await s.do("game"), top = await s.do("below", { object: "crate-c", x: bodies[0].at.x, z: bodies[0].at.z });
+  assert.ok(Math.abs(bodies[0].at.y - 0.53 - top) < 0.08, `stands at ${bodies[0].at.y - 0.53} on ${top}`);
+  await end(s);
+});
+
+test("a skinned object edited mid-clip keeps its pose and the clip's time", { skip, timeout: 110000 }, async () => {
+  const s = await play(yard, { blue: TALL }, { step: 1000 / 60, seed: 5, script: [{ frame: 50, act: "pause" }] });
+  await until(s, async () => (await s.do("clock")).paused, "the pause");
+  const was = await s.do("game");
+  assert.ok(was.clip > 0.5 && was.bones.some((b: number[]) => Math.abs(b[2]) > 0.02), "the clip is under way");
+  await pick(s, "sprout", 0.3, "sprout#1");
+  await note(s, "blue");
+  const now = await s.do("game");
+  assert.deepEqual([now.clip, now.bones], [was.clip, was.bones]);
+  await s.do("resume");
+  await new Promise(r => setTimeout(r, 300));
+  assert.ok((await s.do("game")).clip > was.clip);
+  await end(s);
+});
+
+// ---------------------------------------------------------------------------------------------- other ways in, and out
+
+test("an edit made outside shows in the paused game; a mesh built in code can be edited and comes back", { skip, timeout: 110000 }, async () => {
+  let s = await play(yard, { red: { add: [{ op: "recolor", color: "#c02020" }, { op: "scale", height: 1.8 }] } });
+  await drawn(s);
+  await s.do("pause");
+  const was = await s.do("scene") as Scene, shown = s.next("shown");
+  // What the command line does: write to the project's edits folder.
+  new Session(yard).store.apply("assets/mushroom.glb", { add: [{ op: "cover", with: "snow", part: "Cap", where: "top" }] }, {}, "cli");
+  await shown;
+  assert.notDeepEqual(look(await s.do("scene"), "mushroom#2"), look(was, "mushroom#2"));
+
+  const p = await s.do("pick", { at: [-1, 0.8, -7.4] });
+  assert.match(p.key ?? p.error, /^code:Post-/, "a fence post, one of twelve alike");
+  assert.equal(p.clicked.copies, 12);
+  await note(s, "red");
+  const now = await s.do("scene") as Scene, posts = now.find(a => a.key === p.key)!;
+  assert.equal(new Set(posts.copies.map(c => c.meshes[0].position)).size, 2, "one post differs from the others");
+  await end(s);
+  s = await play(yard, {}, undefined, true);
+  await drawn(s);
+  const again = (await s.do("scene") as Scene).find(a => a.key === p.key)!;
+  const strip = (c: Scene[0]["copies"][0]) => ({ id: c.id, ...c.meshes[0], uuid: 0, geometry: 0, material: 0 });
+  assert.deepEqual(again.copies.map(strip), posts.copies.map(strip), "the same post is red after a restart");
+  await end(s);
+});
+
+test("a bad plan, a silent model or a broken edit leaves the paused game as it was, and says why", { skip, timeout: 110000 }, async () => {
+  const s = await play(yard, {
+    bad: { add: [{ op: "cover", with: "moss" }, { op: "flatten", amount: 7 }] }, unknown: { add: [{ op: "explode" }] },
+    no: { cannot: "Making it chase you needs new game code. I can only change how objects look." },
+  });
+  await drawn(s);
+  await s.do("pause");
+  const was = await s.do("scene"), game = await s.do("game");
+  await pick(s, "rock-a", 0.2, "rock#1");
+  const row = async () => (await s.do("rows")).at(-1);
+  await assert.rejects(note(s, "bad"), /flatten.*amount is 7.*0 to 1/s);
+  await assert.rejects(note(s, "unknown"), /no operation "explode".*flatten, scale/s);
+  await assert.rejects(note(s, "nobody answers this"), /did not answer/);
+  await until(s, async () => (await row()).bad, "the message in the panel");
+  assert.match((await row()).status, /did not answer/);
+  const noted = new Promise(r => s.once("noted", r));
+  await s.do("note", { text: "no" });
+  await noted;
+  await until(s, async () => /new game code/.test((await row()).status), "the refusal in the panel");
+  // An edits file that somebody broke by hand.
+  mkdirSync(join(yard.project, "edits"), { recursive: true });
+  writeFileSync(join(yard.project, "edits", "assets-rock.json"), "{ not json");
+  await new Promise(r => setTimeout(r, 500));
+  assert.deepEqual(await s.do("scene"), was);
+  assert.deepEqual(await s.do("game"), game);
+  await end(s);
+});
+
+test("a game that was not written for this can be paused, picked and edited", { skip, timeout: 110000 }, async () => {
+  const project = join(dir, "museum");
+  mkdirSync(join(project, "src"), { recursive: true });
+  mkdirSync(join(project, "assets"));
+  cpSync(join(repo, "webgpu/sample/loader-test.ts"), join(project, "src/main.ts"));
+  cpSync(join(repo, "showcase/museum/assets/horse_statue_01_1k.glb"), join(project, "assets/Horse sculpture.glb"));
+  symlinkSync(join(repo, "node_modules"), join(project, "node_modules"));
+  const s = await play(await buildLive({ project, out: join(dir, "museum-out"), binary: host, assets: "assets" }), { moss: MOSS, blue: TALL });
+  await drawn(s);
+  await s.do("pause");
+  const was = await s.do("scene") as Scene, p = await s.do("pick", { x: 0.5, y: 0.5 });
+  assert.equal(p.key, "assets/Horse sculpture.glb", p.error);
+  const shown = await note(s, "moss");
+  assert.equal(shown.stats && (shown.stats as { rasterReason: unknown }).rasterReason, null);
+  await note(s, "blue");
+  const now = await s.do("scene") as Scene;
+  assert.notDeepEqual(look(now, p.copy), look(was, p.copy));
+  await s.do("resume");
+  await until(s, async () => (await s.do("clock")).frames > 5, "the game going on");
+  await end(s);
 });

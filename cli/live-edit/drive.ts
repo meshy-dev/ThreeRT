@@ -52,7 +52,7 @@ export class Driver {
       case "key": sys().key(a.code, a.key ?? a.code, a.down ? 1 : 0, 0, 0); return;
       case "pointer": sys().pointer(a.type, a.x, a.y, a.button ?? 0, a.buttons ?? 0, a.dx ?? 0, a.dy ?? 0, 0); return;
       case "pick": {
-        const at = a.object ? this.screen(a.object, a.lift) : { x: a.x * innerWidth, y: a.y * innerHeight };
+        const at = a.object ? this.screen(a.object, a.lift) : a.at ? this.project(new THREE.Vector3(...a.at as [number, number, number])) : { x: a.x * innerWidth, y: a.y * innerHeight };
         const p = live.pickAt(at.x, at.y);
         return typeof p === "string" ? { error: p, at } : { key: p.asset.key, copy: p.copy.id, place: p.place, clicked: p.clicked, at };
       }
@@ -81,11 +81,15 @@ export class Driver {
 
   /** Where the middle of an object is on screen. `lift` moves up by a share of its height. */
   private screen(name: string, lift = 0) {
-    const { camera, scene } = this.live.stage.view!, o = scene.getObjectByName(name) ?? this.copyRoot(name);
+    const { scene } = this.live.stage.view!, o = scene.getObjectByName(name) ?? this.copyRoot(name);
     if (!o) throw new Error("No object " + name);
     const box = new THREE.Box3().setFromObject(o, true), p = box.getCenter(new THREE.Vector3());
     p.y += (box.max.y - box.min.y) * lift;
-    p.project(camera);
+    return this.project(p);
+  }
+
+  private project(p: THREE.Vector3) {
+    p.project(this.live.stage.view!.camera);
     return { x: (p.x + 1) / 2 * innerWidth, y: (1 - p.y) / 2 * innerHeight };
   }
 
