@@ -15,6 +15,8 @@ export class Driver {
   private last = -1;
   /** When the last game frames began: the game's time and the real one. */
   private readonly times: [number, number][] = [];
+  /** What the renderer said about itself at the frames a test asked for. */
+  private readonly kept: unknown[] = [];
   private held?: { left: number; acts: Act[] };
 
   constructor(live: LiveEdit, test: TestRun = {}) { this.live = live; this.test = test; }
@@ -89,6 +91,8 @@ export class Driver {
         return new THREE.Raycaster(new THREE.Vector3(a.x, 50, a.z), new THREE.Vector3(0, -1, 0)).intersectObject(o, true)[0]?.point.y;
       }
       case "stats": return (live.stage.view?.renderer as any)?.getHybridStats?.();
+      case "keep": this.kept.push({ ...this.act({ act: "stats" }) as object, frames: live.clock.frames, paused: live.clock.paused, prize: (this.act({ act: "game" }) as any)?.prize }); return;
+      case "kept": return this.kept;
       case "shot": sys().shot(a.path); return;
       case "exit": setTimeout(() => sys().exit(a.code ?? 0), 0); return;
     }

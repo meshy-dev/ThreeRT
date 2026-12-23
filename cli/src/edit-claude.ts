@@ -5,8 +5,8 @@ import { tmpdir } from "node:os";
 
 export interface Setup { model: string; effort: string; system: string; schema: object }
 export interface Reply { value: unknown; ms: number; inputTokens?: number; outputTokens?: number; thinkingTokens?: number; /** Share of the account's window that is used up. */ window?: number }
-/** One note and its repair. */
-export interface Talk { ask(content: string | object[]): Promise<Reply>; close(): void }
+/** One note and its repair. `draft` gets the answer without its sliders as soon as that much of it has arrived. */
+export interface Talk { ask(content: string | object[], draft?: (value: unknown) => void): Promise<Reply>; close(): void }
 export interface Model { open(): Talk; warm?(): void; close(): void }
 
 export class LimitError extends Error {
@@ -14,11 +14,19 @@ export class LimitError extends Error {
   constructor(message: string, resetsAt?: number) { super(message); this.resetsAt = resetsAt; }
 }
 
+/** The fields before the sliders, which come last. Undefined until they are complete. */
+export function beforeSliders(text: string): unknown {
+  const at = text.search(/[\]"]\s*,\s*"sliders"\s*:/);
+  if (at < 0) return undefined;
+  // The same characters inside a string leave something that is no JSON.
+  try { return JSON.parse(text.slice(0, at + 1) + "}"); } catch { return undefined; }
+}
+
 class ClaudeProcess implements Talk {
   private readonly child: ChildProcessWithoutNullStreams;
   private rest = "";
   private errors = "";
-  private waiting?: { done(r: Reply): void; fail(e: Error): void; from: number };
+  private waiting?: { done(r: Reply): void; fail(e: Error): void; from: number; text: string; draft?: (value: unknown) => void };
   private dead?: Error;
   private resetsAt?: number;
   private window?: number;
@@ -26,7 +34,7 @@ class ClaudeProcess implements Talk {
 
   constructor(s: Setup) {
     // It runs in an empty place, so that no project's files or settings end up in the request.
-    this.child = spawn("claude", ["-p", "--model", s.model, "--effort", s.effort, "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+    this.child = spawn("claude", ["-p", "--model", s.model, "--effort", s.effort, "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
       "--json-schema", JSON.stringify(s.schema), "--system-prompt", s.system, "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"],
       { cwd: tmpdir(), stdio: ["pipe", "pipe", "pipe"] });
     this.child.stdout.setEncoding("utf8").on("data", (d: string) => {
@@ -51,6 +59,11 @@ class ClaudeProcess implements Talk {
       this.window = m.rate_limit_info?.unifiedWindows?.five_hour?.utilization;
       if (m.rate_limit_info?.status === "rejected") this.resetsAt = m.rate_limit_info.resetsAt;
     }
+    const part = m.type === "stream_event" && m.event?.delta?.partial_json;
+    if (part && this.waiting?.draft) {
+      const w = this.waiting, value = (w.text += part, beforeSliders(w.text));
+      if (value) { w.draft!(value); w.draft = undefined; }
+    }
     if (m.type !== "result" || !this.waiting) return;
     const { done, fail, from } = this.waiting;
     this.waiting = undefined;
@@ -63,12 +76,12 @@ class ClaudeProcess implements Talk {
       outputTokens: m.usage?.output_tokens, thinkingTokens: m.usage?.output_tokens_details?.thinking_tokens, window: this.window });
   }
 
-  ask(content: string | object[], limit = 60000): Promise<Reply> {
+  ask(content: string | object[], draft?: (value: unknown) => void, limit = 60000): Promise<Reply> {
     if (this.dead) return Promise.reject(this.dead);
     return new Promise((done, fail) => {
       const timer = setTimeout(() => { this.end(new Error(`The model did not answer within ${limit / 1000} seconds. Try again.`)); this.close(); }, limit);
       const stop = <T>(f: (v: T) => void) => (v: T) => { clearTimeout(timer); f(v); };
-      this.waiting = { done: stop(done), fail: stop(fail), from: performance.now() };
+      this.waiting = { done: stop(done), fail: stop(fail), from: performance.now(), text: "", draft };
       this.child.stdin.write(JSON.stringify({ type: "user", message: { role: "user", content } }) + "\n");
     });
   }
@@ -91,10 +104,10 @@ export class Claude implements Model {
     while (!this.closed && this.ready.length < this.spare) this.ready.push(new ClaudeProcess(this.setup));
   }
 
-  /** Resolves when the next process has been up for a while, as it has when a player finishes typing. */
-  async rested(ms: number) {
+  /** Resolves when the next processes have been up for a while, as they have when a player finishes typing. */
+  async rested(ms: number, count = 1) {
     this.warm();
-    while (!this.ready[0] || performance.now() - this.ready[0].born < ms) { await new Promise(r => setTimeout(r, 50)); this.warm(); }
+    while (!this.ready[count - 1] || performance.now() - this.ready[count - 1].born < ms) { await new Promise(r => setTimeout(r, 50)); this.warm(); }
   }
 
   open(): Talk {
@@ -114,11 +127,13 @@ export class Recorded implements Model {
   open(): Talk {
     let left: unknown[] | undefined;
     return {
-      ask: content => {
+      ask: (content, draft) => {
         left ??= [...this.replies[String(content).split("\n").at(-1)!.replace(/^Note: /, "")] ?? []];
         const value = left.shift();
         if (value instanceof Error || value === undefined) return Promise.reject(value ?? new Error("The model did not answer within 60 seconds. Try again."));
-        return Promise.resolve({ value, ms: 1 });
+        const early = draft && beforeSliders(JSON.stringify(value));
+        if (early) draft(early);
+        return new Promise(done => setTimeout(() => done({ value, ms: 1 }), 1));
       },
       close() {},
     };

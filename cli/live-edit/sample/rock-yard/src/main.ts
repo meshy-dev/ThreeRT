@@ -1,6 +1,7 @@
 // Rock Yard: run and jump around a small yard and collect the coins. An ordinary three.js game with ordinary physics.
 // It knows nothing of the live editor.
 import * as THREE from "three/webgpu";
+import { color, mix, positionLocal, sin } from "three/tsl";
 import { GLTFLoader, type GLTF } from "three/addons/loaders/GLTFLoader.js";
 import RAPIER from "@dimforge/rapier3d-compat";
 
@@ -102,6 +103,19 @@ const coins = [[-2.4, 2.1, -0.6], [2.7, 2.6, -1.4], [-6, 0.7, -3], [6.5, 0.7, -3
   return coin;
 });
 
+/** The prize for the last coin. Its shader is compiled before it appears, so that the game does not stutter. */
+let trophy: THREE.Mesh | undefined;
+async function win(stripes = 28) {
+  const candy = new THREE.MeshStandardNodeMaterial({ roughness: 0.2 });
+  candy.colorNode = mix(color("#ff5fa2"), color("#fff4f8"), sin(positionLocal.y.add(positionLocal.x).mul(stripes)).mul(4).clamp(0, 1));
+  const prize = new THREE.Mesh(new THREE.TorusKnotGeometry(0.34, 0.11, 96, 16), candy);
+  prize.name = "Trophy";
+  prize.position.set(-0.6, 1.5, -1.2);
+  prize.castShadow = true;
+  await renderer.compileAsync(prize, camera, scene);
+  scene.add(trophy = prize);
+}
+
 const player = new THREE.Group();
 player.name = "Player";
 const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.28, 0.5, 6, 16), new THREE.MeshStandardMaterial({ color: "#d9573f", roughness: 0.5 }));
@@ -161,8 +175,9 @@ function step(dt: number) {
   }
   for (const c of coins) if (c.visible) {
     c.rotation.y += dt * 2.4;
-    if (c.position.distanceTo(player.position) < 0.8) { c.visible = false; score++; write(); }
+    if (c.position.distanceTo(player.position) < 0.8) { c.visible = false; score++; write(); if (score === coins.length) void win(); }
   }
+  if (trophy) trophy.rotation.y += dt;
   wind += (Math.random() - 0.5) * dt;
   sway.timeScale = 1 + wind * 0.3;
   mixer.update(dt);
@@ -179,8 +194,9 @@ renderer.setAnimationLoop(() => {
 // For the browser console, as many games have it.
 const all = () => [hero, ...crates.map(c => c.body)].map(b => ({ at: b.translation(), turn: b.rotation(), speed: b.linvel(), spin: b.angvel() }));
 export const game = {
-  state: () => ({ bodies: all(), grounded, jumps, score, seconds, wind, clip: sway.time, scale: sway.timeScale, heading: player.rotation.y,
+  state: () => ({ bodies: all(), grounded, jumps, score, seconds, wind, prize: trophy?.rotation.y, clip: sway.time, scale: sway.timeScale, heading: player.rotation.y,
     camera: camera.position.toArray(), bones: (sprout.scene.getObjectByProperty("isSkinnedMesh", true) as THREE.SkinnedMesh).skeleton.bones.map(b => b.quaternion.toArray()) }),
+  win,
   teleport(x: number, y: number, z: number) { hero.setTranslation({ x, y, z }, true); hero.setLinvel({ x: 0, y: 0, z: 0 }, true); },
 };
 Object.assign(globalThis, { game });

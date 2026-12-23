@@ -4,8 +4,6 @@ import type { Style } from "../../src/edit-llm.ts";
 export interface Setup extends Partial<Style> {
   /** Send a picture of the object along. */
   picture?: boolean;
-  /** Ask this many at once and take the first plan that passes the validator. */
-  race?: number;
   /** An agent with the command line instead of one call. */
   agent?: "cli" | "cli-eyes";
 }

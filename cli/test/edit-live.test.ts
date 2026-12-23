@@ -139,28 +139,36 @@ test("a key let go during the pause counts as let go", { skip, timeout: 110000 }
 });
 
 test("a pause in the middle of a compile, and a compile in the middle of a pause", { skip, timeout: 110000 }, async () => {
-  const glow: Plan = { add: [{ op: "glow", color: "#40ff80", strength: 6 }, { op: "finish", shine: 0.9, metal: 1 }, { op: "cover", with: "moss", where: "top" }] };
-  const compiling = async (s: Session) => { const st = await s.do("stats"); return !st || !st.active || !!st.rasterReason || !!st.pendingPrograms || !!st.pendingMeshes; };
-  const plain = play(yard, {}, fixed()).then(traced), s = await other(fixed([{ frame: 2, act: "pause" }]), { glow });
+  const glow: Plan = { add: [{ op: "glow", color: "#40ff80", strength: 6 }, { op: "finish", shine: 0.9, metal: 1 }] };
+  // The game compiles the trophy's shader ahead of time, over several frames, and then shows it. The system keeps
+  // compiled shaders, so every run needs one that is new.
+  const win = () => ({ frame: 100, act: "call", name: "win", args: [20 + Math.random() * 10] }), keep = { act: "keep" }, course = (t: Awaited<ReturnType<typeof traced>>) => t.map(({ game, ...rest }) => ({ ...rest, game: { ...game, prize: undefined } }));
+  const plain = play(yard, {}, fixed([win()])).then(traced);
   plain.catch(() => {});
+  const s = await other(fixed([win(), { frame: 101, ...keep }, { frame: 101, act: "pause" }]), { glow });
   await until(s, async () => (await s.do("clock")).paused, "the pause");
   const at = await s.do("clock");
-  assert.equal(at.frames, 2);
-  assert.ok(await compiling(s), "the first shaders were still compiling");
-  await drawn(s);
-  assert.equal((await s.do("clock")).now, at.now, "the compile ran on, the game did not");
-  // One crate of three gets a material of its own, which has to be compiled now.
+  assert.equal(at.frames, 101);
+  assert.equal((await s.do("kept"))[0].prize, undefined, "the trophy's shader was still compiling at the pause");
+  await until(s, async () => (await s.do("game")).prize !== undefined, "the compile that ran on during the pause");
+  // One crate of three gets a material of its own. Its shape stays, or the crates would settle differently.
   await pick(s, "crate-c", 0.2, "crate#3");
   const seen = await note(s, "glow");
-  const { rasterReason, pendingPrograms } = seen.stats as { rasterReason?: string; pendingPrograms?: number };
-  assert.ok(!rasterReason && !pendingPrograms, "the edit counts as shown only once its shaders are ready");
+  const { rasterReason, pendingPrograms, pendingMeshes } = seen.stats as Record<string, unknown>;
+  assert.ok(!rasterReason && !pendingPrograms && !pendingMeshes, "the edit counts as shown only once its shaders are ready");
   const clock = await s.do("clock");
-  assert.deepEqual([clock.frames, clock.now], [2, at.now]);
+  assert.deepEqual([clock.frames, clock.now], [101, at.now], "the compile ran on, the game did not");
   await s.do("resume");
-  same(await plain, await traced(s), "a run paused during its first compile");
-});
+  const one = course(await plain);
+  same(one, course(await traced(s)), "a run paused during a compile");
 
-// ---------------------------------------------------------------------------------------------- the right object
+  // A pause that is over before the compile is.
+  const brief = await other(fixed([win(), { frame: 101, act: "pause", hold: 2, during: [keep] }, { frame: 102, ...keep }, { frame: 299, ...keep }]));
+  await until(brief, async () => (await brief.do("kept")).length === 3, "the end of the run");
+  const [inside, , last] = await brief.do("kept");
+  assert.ok(inside.paused && inside.prize === undefined && last.prize > 0, "the compile outlasted the pause and the trophy came");
+  same(one, course(await traced(brief)), "a run with a pause shorter than the compile");
+});
 
 test("only this one, or all copies; undo and restart bring back exactly what was there", { skip, timeout: 110000 }, async () => {
   let s = await play(yard, { flat: FLAT, moss: MOSS, less: { change: [{ step: "cover1", amount: 0.3 }] } });

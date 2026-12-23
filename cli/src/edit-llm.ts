@@ -1,6 +1,6 @@
 // Notes to plans with one model call. The operations come from the catalogue, the object from edit-describe.ts, and
 // the answer goes through the same validator as a plan from the command line. A refused plan gets one repair.
-import { Claude, type Model, type Reply, type Setup } from "./edit-claude.ts";
+import { Claude, type Model, type Setup, type Talk } from "./edit-claude.ts";
 import { describe } from "./edit-describe.ts";
 import { OPERATIONS, type Param } from "./edit-ops.ts";
 import { applyPlan, evaluate, PlanError, type Plan, type Step } from "./edit-plan.ts";
@@ -20,8 +20,10 @@ export interface Style {
   examples: boolean;
   /** Who picks the sliders: the model, or code that goes by the operations. */
   sliders: "model" | "code";
+  /** Ask this many at once. The first plan that passes the validator is taken. */
+  race: number;
 }
-export const DEFAULT: Style = { model: "claude-opus-5-6", effort: "low", wording: "full", object: "full", format: "flat", examples: true, sliders: "model" };
+export const DEFAULT: Style = { model: "claude-opus-5-6", effort: "low", wording: "full", object: "full", format: "flat", examples: true, sliders: "model", race: 1 };
 
 const range = (p: Param) => p.kind === "number" ? `${p.min}..${p.max}, normally ${p.default}` : p.kind === "choice" ? p.choices.join(" | ") : "#rrggbb";
 
@@ -37,7 +39,7 @@ const EXAMPLES: [string, Plan][] = [
   ["I want an icy helipad up there", { add: [{ op: "flatten", where: "top", amount: 1, depth: 0.4 }, { op: "cover", with: "ice", where: "top", amount: 0.9, patchy: 0.2 }],
     sliders: [{ step: "1", param: "depth", label: "How flat" }, { step: "2", param: "amount", label: "Ice" }] }],
   ["not that rusty (when step cover1 is there with rust and amount 0.75)", { change: [{ step: "cover1", amount: 0.4 }], sliders: [{ step: "cover1", param: "amount", label: "Rust" }] }],
-  ["it should hum and be turquoise", { add: [{ op: "recolor", color: "#2fb5a8" }], sliders: [{ step: "1", param: "amount", label: "Turquoise" }], cannot: "I can't add a sound, only change how it looks." }],
+  ["it should hum and be turquoise", { add: [{ op: "recolor", color: "#2fb5a8" }], cannot: "I can't add a sound, only change how it looks.", sliders: [{ step: "1", param: "amount", label: "Turquoise" }] }],
 ];
 
 export function systemPrompt(style: Style): string {
@@ -58,9 +60,9 @@ How to answer:
 - remove: steps to take away, when the player wants something back as it was.
 - Choose values that make a clearly visible difference. "a bit" is small, "way more" or "much" is large.
 - Words about a part ("the roof", "its hat", "the light") mean the listed part that fits best.
-${style.sliders === "model" ? `- sliders: 2 to 5 numbers of the operations you added or changed that the player will most likely want to adjust. step is the step's name, or "1" for the first operation in add. label is two or three plain words.
-` : ""}- cannot: only when the note asks for something these operations can't do: how the game behaves, movement, sound, animation, text, new objects or new parts, or replacing it by something else. Say so in one short sentence to the player. Do the rest of the note, and if nothing is left, send no operations at all. Never put a look-alike in its place.
-${style.examples ? "\nExamples:\n" + EXAMPLES.map(([note, plan]) => `${note}\n${JSON.stringify(write(plan))}`).join("\n") + "\n" : ""}`;
+- cannot: only when the note asks for something these operations can't do: how the game behaves, movement, sound, animation, text, new objects or new parts, or replacing it by something else. Say so in one short sentence to the player. Do the rest of the note, and if nothing is left, send no operations at all. Never put a look-alike in its place.
+${style.sliders === "model" ? `- sliders: 2 to 5 numbers of the operations you added or changed that the player will most likely want to adjust. step is the step's name, or "1" for the first operation in add. label is two or three plain words. Write this field last.
+` : ""}${style.examples ? "\nExamples:\n" + EXAMPLES.map(([note, plan]) => `${note}\n${JSON.stringify(write(plan))}`).join("\n") + "\n" : ""}`;
 }
 
 const pairs = (v: Record<string, unknown>) => Object.entries(v).map(([name, value]) => ({ name, value }));
@@ -79,8 +81,8 @@ export function answerSchema(style: Style): object {
   const change = object({ step: { type: "string" }, ...target, where: { type: "string", enum: wheres }, ...(style.format === "pairs" ? { values } : all) }, ["step"]);
   return object({
     add: { type: "array", items: add }, change: { type: "array", items: change }, remove: { type: "array", items: { type: "string" } },
-    ...(style.sliders === "model" ? { sliders: { type: "array", items: object({ step: { type: "string" }, param: { type: "string" }, label: { type: "string" } }, ["step", "param", "label"]) } } : {}),
     cannot: { type: "string" },
+    ...(style.sliders === "model" ? { sliders: { type: "array", items: object({ step: { type: "string" }, param: { type: "string" }, label: { type: "string" } }, ["step", "param", "label"]) } } : {}),
   }, []);
 }
 
@@ -108,33 +110,50 @@ export function summary(before: Step[], after: Step[]): string {
 
 export function noteWriter(opts: { model?: string; effort?: string; style?: Partial<Style>; use?: Model } = {}): NoteWriter {
   const style: Style = { ...DEFAULT, ...opts.style, ...(opts.model ? { model: opts.model } : {}), ...(opts.effort ? { effort: opts.effort } : {}) };
-  const model = opts.use ?? new Claude(setupOf(style));
+  const model = opts.use ?? new Claude(setupOf(style), 2 * style.race);
   model.warm?.();
   return {
     prepare: () => model.warm?.(),
-    async plan({ store, key, note, place, clicked, picture }, on): Promise<Answer> {
+    async plan({ store, key, note, place, clicked, picture }, on, early): Promise<Answer> {
       const from = performance.now(), { steps } = store.get(key), { model: source } = store.source(key);
       const text = describe({ name: clicked?.copy.split("#")[0] ?? key.replace(/^.*\//, "").replace(/\.glb$/i, ""), source, steps, place, clicked, brief: style.object !== "full" });
       on?.("described");
       const described = performance.now(), names = [...new Set(source.parts.map(p => p.name))];
       const check = (plan: Plan) => { evaluate(source, applyPlan(steps, plan, names, place), place.on?.[0]); };
-      const talk = model.open();
+      const question = `${text}\nNote: ${note}`, content = picture ? [{ type: "image", source: { type: "base64", media_type: "image/jpeg", data: Buffer.from(picture).toString("base64") } }, { type: "text", text: question }] : question;
+      const talks = Array.from({ length: style.race }, () => model.open());
+      let winner: Talk | undefined;
+      const wins = (t: Talk) => { if (!winner) { winner = t; for (const o of talks) if (o !== t) o.close(); } return winner === t; };
+      const refusals: { talk: Talk; error: Error }[] = [];
       try {
-        const question = `${text}\nNote: ${note}`;
-        let reply: Reply = await talk.ask(picture ? [{ type: "image", source: { type: "base64", media_type: "image/jpeg", data: Buffer.from(picture).toString("base64") } }, { type: "text", text: question }] : question);
-        let plan = readAnswer(reply.value), refused: string | undefined;
-        const first = performance.now();
-        try { check(plan); } catch (e) {
-          refused = (e as Error).message;
-          reply = await talk.ask(repairText(e as Error));
-          plan = readAnswer(reply.value);
+        let first = 0;
+        const tries = talks.map(async talk => {
+          const reply = await talk.ask(content, early && (value => {
+            // The operations are there well before the sliders are. A first answer that is wrong waits for its repair.
+            const plan = readAnswer(value);
+            if (!plan.add && !plan.change && !plan.remove) return;
+            try { check(plan); } catch { return; }
+            if (wins(talk)) early(plan, summary(steps, applyPlan(steps, plan, names, place)));
+          })), plan = readAnswer(reply.value);
+          first ||= performance.now();
+          try { check(plan); } catch (error) { refusals.push({ talk, error: error as Error }); throw error; }
+          if (!wins(talk)) throw new Error("Another answer was first.");
+          return { reply, plan };
+        });
+        let refused: string | undefined;
+        const { reply, plan } = await Promise.any(tries).catch(async (all: AggregateError) => {
+          const [r] = refusals;
+          if (!r) throw all.errors[0];
+          refused = r.error.message;
+          const reply = await r.talk.ask(repairText(r.error)), plan = readAnswer(reply.value);
           try { check(plan); } catch (again) {
             throw new Error(`The model's plan does not work, even after a second try. ${again instanceof PlanError ? again.problems[0].message : (again as Error).message} Try other words.`);
           }
-        }
+          return { reply, plan };
+        });
         if (!plan.add && !plan.change && !plan.remove && !plan.cannot) throw new Error("The model found nothing to change. Try other words.");
         return { plan, said: summary(steps, applyPlan(steps, plan, names, place)) || undefined, check, repaired: refused !== undefined, refused, reply, ms: { describe: described - from, first: first - described, total: performance.now() - from } };
-      } finally { talk.close(); }
+      } finally { for (const t of talks) t.close(); }
     },
     close: () => model.close(),
   };

@@ -33,11 +33,11 @@ const verdict = (t: Trial) => t.plan ? cache[keyOf(t)] : { ok: false, text: t.er
 const at = (v: number[], q: number) => [...v].sort((a, b) => a - b)[Math.min(v.length - 1, Math.floor(q * v.length))] ?? NaN, s = (ms: number) => (ms / 1000).toFixed(2);
 /** Wilson's 95 % interval for a share. */
 const interval = (k: number, n: number) => { const z = 1.96, p = k / n, d = 1 + z * z / n, m = p + z * z / (2 * n), r = z * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)); return [(m - r) / d, (m + r) / d].map(x => Math.round(x * 100)); };
-console.log("setup               n   right  (95 %)   notes always right   median s  90 %   worst   asked twice  errors  out tok  think");
+console.log("setup               n   right  (95 %)   notes always right   edit s  90 %   worst   answer s  asked twice  errors  out tok  think");
 for (const { name, trials } of sets) {
-  const right = trials.filter(t => verdict(t).ok).length, ids = [...new Set(trials.map(t => t.note))], ms = trials.map(t => t.ms), mean = (f: (t: Trial) => number | undefined) => { const v = trials.map(f).filter(x => x !== undefined) as number[]; return v.length ? Math.round(v.reduce((a, b) => a + b, 0) / v.length) : 0; };
+  const right = trials.filter(t => verdict(t).ok).length, ids = [...new Set(trials.map(t => t.note))], ms = trials.map(t => t.early ?? t.ms), mean = (f: (t: Trial) => number | undefined) => { const v = trials.map(f).filter(x => x !== undefined) as number[]; return v.length ? Math.round(v.reduce((a, b) => a + b, 0) / v.length) : 0; };
   console.log(`${name.padEnd(17)} ${String(trials.length).padStart(3)}   ${(right / trials.length * 100).toFixed(1).padStart(5)} %  ${interval(right, trials.length).join("–").padEnd(7)}  ${String(ids.filter(id => trials.filter(t => t.note === id).every(t => verdict(t).ok)).length).padStart(3)}/${ids.length}` +
-    `                ${s(at(ms, 0.5)).padStart(5)}  ${s(at(ms, 0.9)).padStart(5)}  ${s(at(ms, 1)).padStart(6)}  ${String(trials.filter(t => t.refused).length).padStart(6)}  ${String(trials.filter(t => t.error).length).padStart(8)}  ${String(mean(t => t.output)).padStart(6)}  ${String(mean(t => t.thinking)).padStart(5)}`);
+    `              ${s(at(ms, 0.5)).padStart(5)}  ${s(at(ms, 0.9)).padStart(5)}  ${s(at(ms, 1)).padStart(6)}  ${s(at(trials.map(t => t.ms), 0.5)).padStart(8)}  ${String(trials.filter(t => t.refused).length).padStart(6)}  ${String(trials.filter(t => t.error).length).padStart(8)}  ${String(mean(t => t.output)).padStart(6)}  ${String(mean(t => t.thinking)).padStart(5)}`);
 }
 if (o.fails) for (const { name, trials } of sets) {
   console.log("\n" + name);

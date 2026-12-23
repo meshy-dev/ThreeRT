@@ -4,7 +4,7 @@ import { cpSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { LimitError, Recorded } from "../src/edit-claude.ts";
+import { beforeSliders, LimitError, Recorded } from "../src/edit-claude.ts";
 import { describe } from "../src/edit-describe.ts";
 import { answerSchema, DEFAULT, noteWriter, readAnswer, summary, systemPrompt, type Style } from "../src/edit-llm.ts";
 import { OPERATIONS } from "../src/edit-ops.ts";
@@ -29,6 +29,29 @@ test("a refused plan is sent back once, with the reason", async () => {
   assert.equal(a.repaired, true);
   assert.match(a.refused!, /color is "red".*Allowed: a colour such as/s);
   await assert.rejects(ask([{ add: [{ op: "recolor", color: "red" }] }, { add: [{ op: "recolor", part: "Roof", color: "#cc2211" }] }]), /does not work, even after a second try.*Roof/s);
+});
+
+test("the operations are known before the sliders, and only when they pass", async () => {
+  const early: unknown[] = [], writer = (replies: unknown[], race = 1) => { early.length = 0; return noteWriter({ use: new Recorded({ "make it red": replies }), style: { race } }).plan({ store, key, note: "make it red", place }, undefined, (plan, said) => early.push([plan, said])); };
+  const red = { op: "recolor", color: "#cc2211" }, sliders = [{ step: "1", param: "amount", label: "Red" }];
+  const a = await writer([{ add: [red], sliders }]);
+  assert.deepEqual(early, [[{ add: [red] }, "Added new colour."]]);
+  assert.deepEqual(a.plan, { add: [red], sliders });
+  // Three at once: only the first one counts.
+  assert.deepEqual((await writer([{ add: [red], sliders }], 3)).plan, { add: [red], sliders });
+  assert.equal(early.length, 1);
+  assert.equal((await writer([{ add: [{ op: "recolor", color: "red" }], sliders }, { add: [red], sliders }])).repaired, true);
+  assert.equal(early.length, 0);
+  await writer([{ add: [], cannot: "I can't.", sliders: [] }]);
+  assert.equal(early.length, 0);
+});
+
+test("half an answer is read only when all but the sliders is there", () => {
+  assert.equal(beforeSliders('{"add":[{"op":"smooth"}]'), undefined);
+  assert.equal(beforeSliders('{"add":[{"op":"smooth"}],"cannot":"no'), undefined);
+  assert.deepEqual(beforeSliders('{"add":[{"op":"smooth"}], "sliders": [{"st'), { add: [{ op: "smooth" }] });
+  assert.deepEqual(beforeSliders('{"add":[],"cannot":"no \\"x\\"","sliders":['), { add: [], cannot: 'no "x"' });
+  assert.equal(beforeSliders('{"cannot":"a \\"],\\"sliders\\": b'), undefined);
 });
 
 test("no answer, an empty answer and a used-up account are clear errors", async () => {

@@ -12,7 +12,7 @@ import { caseOf, OUT, readNotes, type Note } from "./cases.ts";
 import { pictureOf } from "./pictures.ts";
 import { SETUPS } from "./setups.ts";
 
-export interface Trial { note: string; run: number; at: string; plan?: Answer["plan"]; error?: string; refused?: string; ms: number; first?: number; describe?: number; input?: number; output?: number; thinking?: number; load?: string }
+export interface Trial { note: string; run: number; at: string; /** Milliseconds until the operations were known; ms is until the whole answer was. */ early?: number; plan?: Answer["plan"]; error?: string; refused?: string; ms: number; first?: number; describe?: number; input?: number; output?: number; thinking?: number; load?: string }
 
 const { values: o, positionals } = parseArgs({ allowPositionals: true, options: { runs: { type: "string", default: "5" }, jobs: { type: "string", default: "8" }, notes: { type: "string", default: "tuning" }, only: { type: "string" }, tag: { type: "string", default: "" } } });
 const names = (positionals[0] ?? "base").split(","), notes = readNotes(o.notes).filter(n => !o.only || o.only.split(",").includes(n.id));
@@ -43,17 +43,15 @@ async function one({ lane, note, run }: (typeof jobs)[number]) {
     try {
       if (setup.agent) Object.assign(trial, await askAgent(c, setup.agent, { ...DEFAULT, ...setup }));
       else {
-        for (let i = 0; i < (setup.race ?? 1); i++) await model!.rested(2500);
+        await model!.rested(2500, setup.race);
         from = performance.now();
-        const ask = () => writer!.plan({ store: c.store, key: c.key, note: note.note, place: c.place, clicked: c.clicked, picture });
-        const a = setup.race ? await Promise.any(Array.from({ length: setup.race }, ask)) : await ask(), r = a.reply;
+        const a = await writer!.plan({ store: c.store, key: c.key, note: note.note, place: c.place, clicked: c.clicked, picture }, undefined, () => { trial.early = Math.round(performance.now() - from); }), r = a.reply;
         window = r?.window ?? window;
         Object.assign(trial, { plan: a.plan, refused: a.refused, first: Math.round(a.ms.first), describe: Math.round(a.ms.describe), input: r?.inputTokens, output: r?.outputTokens, thinking: r?.thinkingTokens });
       }
     } catch (e) {
-      const limit = e instanceof LimitError ? e : e instanceof AggregateError ? e.errors.find(x => x instanceof LimitError) as LimitError : undefined;
-      if (limit) {
-        resume = Math.max(resume, limit.resetsAt ? limit.resetsAt * 1000 + 30000 : Date.now() + 5 * 60000);
+      if (e instanceof LimitError) {
+        resume = Math.max(resume, e.resetsAt ? e.resetsAt * 1000 + 30000 : Date.now() + 5 * 60000);
         console.log(`Usage limit. Going on at ${new Date(resume).toISOString()}.`);
         continue;
       }

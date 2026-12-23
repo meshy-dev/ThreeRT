@@ -15,13 +15,15 @@ import { Store, writeWhole } from "./edit-store.ts";
 export interface NoteWriter {
   /** An object was clicked: whatever can be prepared for its first note can start now. */
   prepare?(): void;
-  plan(ask: { store: Store; key: string; note: string; place: Place; clicked?: Clicked; /** A JPEG of the object. */ picture?: Uint8Array }, on?: (stage: string) => void): Promise<Answer>;
+  plan(ask: { store: Store; key: string; note: string; place: Place; clicked?: Clicked; /** A JPEG of the object. */ picture?: Uint8Array }, on?: (stage: string) => void,
+    /** Gets a plan that has passed the check, before its sliders are known. The full answer follows. */
+    early?: (plan: Plan, said: string) => void): Promise<Answer>;
   close(): void;
 }
 export interface Answer { plan: Plan; said?: string; check(plan: Plan): void; repaired: boolean; /** Why the first plan was refused. */ refused?: string; reply?: Reply; ms: Record<string, number> }
 
 /** One note's way, all on the same clock: milliseconds after the note was sent (the click comes before). */
-export interface Timing { note: string; key: string; ok: boolean; click: number; described: number; reply: number; applied: number; frame: number; saved: number; build: number; repaired: boolean }
+export interface Timing { note: string; key: string; ok: boolean; click: number; described: number; /** The operations are known. */ reply: number; /** The whole answer is there. */ answered: number; applied: number; frame: number; saved: number; build: number; repaired: boolean }
 
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const epoch = () => performance.timeOrigin + performance.now();
@@ -187,23 +189,45 @@ export class Session extends EventEmitter {
     const t: Partial<Timing> & { at: number } = { at: m.at, note: m.text, key: m.key, click: m.clickAt - m.at };
     this.times.set(m.note, t);
     this.send({ t: "status", note: m.note, text: "Thinking…" });
-    const answer = await this.writer.plan({ store: this.store, key: m.key, note: m.text, place: m.place, clicked: m.clicked }, stage => {
-      if (stage === "described") t.described = epoch() - m.at;
-    });
-    t.reply = epoch() - m.at;
+    const show = (plan: Plan, said?: string) => {
+      const done = this.store.apply(m.key, plan, m.place, "note", m.text);
+      this.answer(m.key, { note: m.note, said, cannot: plan.cannot, warnings: done.warnings.map(w => w.message) });
+      if (done.changed) { this.export(m.key); t.saved = epoch() - m.at; }
+      return done;
+    };
+    let first: { plan: Plan; done: ReturnType<typeof show> } | undefined, answer: Answer;
+    try {
+      answer = await this.writer.plan({ store: this.store, key: m.key, note: m.text, place: m.place, clicked: m.clicked }, stage => {
+        if (stage === "described") t.described = epoch() - m.at;
+      }, (plan, said) => {
+        t.reply = epoch() - m.at;
+        // What goes wrong here goes wrong again with the whole answer, and is reported then.
+        try { first = { plan, done: show({ ...plan, sliders: [] }, said) }; } catch { /* see above */ }
+      });
+    } catch (e) {
+      // The edit is on screen. That its sliders never came is no reason to take it back.
+      if (!first?.done.changed) throw e;
+      answer = { plan: first.plan, check() {}, repaired: false, ms: {} };
+    }
+    t.answered = epoch() - m.at;
+    t.reply ??= t.answered;
     t.repaired = answer.repaired;
-    const done = this.store.apply(m.key, answer.plan, m.place, "note", m.text);
-    this.answer(m.key, { note: m.note, said: answer.said, cannot: answer.plan.cannot, warnings: done.warnings.map(w => w.message) });
-    if (!done.changed) { this.times.delete(m.note); this.emit("noted", { note: m.note, answer, done }); return; }
-    this.export(m.key);
-    t.saved = epoch() - m.at;
-    this.finish(m.note);
+    const { sliders, ...rest } = answer.plan;
+    let done: ReturnType<typeof show>;
+    if (first?.done.changed && JSON.stringify(rest) === JSON.stringify(first.plan)) {
+      done = { ...first.done, sliders: this.store.setSliders(m.key, first.done.version, { ...rest, sliders }) };
+      this.answer(m.key, {});
+    } else {
+      if (first?.done.changed) { this.store.drop(m.key, first.done.version); t.frame = undefined; }
+      done = show(answer.plan, answer.said);
+    }
+    if (!done.changed) this.times.delete(m.note); else this.finish(m.note);
     this.emit("noted", { note: m.note, answer, done });
   }
 
   private finish(note: number) {
     const t = this.times.get(note);
-    if (!t || t.saved === undefined || t.frame === undefined) return;
+    if (!t || t.saved === undefined || t.answered === undefined || t.frame === undefined) return;
     this.times.delete(note);
     const { at, ...timing } = t;
     void at;

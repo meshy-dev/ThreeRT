@@ -20,7 +20,7 @@ cpSync(SAMPLE, project, { recursive: true, filter: f => !/[\\/](\.threert|edits)
 symlinkSync(join(repo, "node_modules"), join(project, "node_modules"));
 const [part, parts] = o.part.split("/").map(Number), all = readNotes(o.notes).filter(n => !o.only || o.only.split(",").includes(n.id));
 const notes = Array.from({ length: Number(o.runs) }, () => all).flat().filter((_, i) => i % parts === part - 1);
-const style: Style = { ...DEFAULT, ...SETUPS[o.setup] }, model = new Claude(setupOf(style));
+const style: Style = { ...DEFAULT, ...SETUPS[o.setup] }, model = new Claude(setupOf(style), 2 * style.race);
 const s = new Session(await buildLive({ project, out: join(dir, "out"), binary: process.env.THREERT_HYBRID_HOST ?? join(repo, "out/host/threert-hybrid") }), noteWriter({ style, use: model }));
 const wait = (ms: number) => new Promise(r => setTimeout(r, ms));
 process.on("exit", () => { s.stop(); rmSync(dir, { recursive: true, force: true }); });
@@ -38,7 +38,7 @@ for (const n of notes) {
   if (n.given) { s.store.apply(c.key, GIVEN[n.given], { ...c.place, on: undefined }, "cli"); await s.next("shown"); await s.do("probe", { ...ray, select: true }); }
   const version = s.store.get(c.key).version, before = s.store.get(c.key).steps, copy = c.clicked.copy;
   // A person needs a few seconds to type a note. The model's process gets the same time to start.
-  await model.rested(2500);
+  await model.rested(2500, style.race);
   const timing = new Promise<Timing>(r => s.once("timing", r)), noted = new Promise<any>(r => s.once("noted", r)), sent = performance.now();
   await s.do("note", { text: n.note });
   const m = await noted, ms = performance.now() - sent, t = m.error || !m.done.changed ? undefined : await timing;
@@ -63,7 +63,8 @@ const at = (v: number[], q: number) => [...v].sort((a, b) => a - b)[Math.min(v.l
 const timed = done.filter(t => t.frame !== undefined) as Timing[];
 console.log(`\n${done.filter(d => d.ok).length} of ${done.length} right. Milliseconds:`);
 line("note sent to description ready", timed.map(t => t.described));
-line("description to the model's answer", timed.map(t => t.reply - t.described));
+line("description to the operations", timed.map(t => t.reply - t.described));
+line("  the sliders after that", timed.map(t => t.answered - t.reply));
 line("answer to edit applied in the game", timed.map(t => t.applied - t.reply));
 line("  of which building the mesh", timed.map(t => t.build));
 line("applied to on screen", timed.map(t => t.frame - t.applied));

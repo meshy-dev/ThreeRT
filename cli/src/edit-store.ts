@@ -112,12 +112,21 @@ export class Store {
   apply(key: string, plan: Plan, place: Place, by: Version["by"], note?: string, dry = false) {
     const before = this.get(key), { model } = this.source(key), names = [...new Set(model.parts.map(p => p.name))];
     if (!model.parts.length) throw new Error(`${key} has nothing that can be edited: ${model.skipped.join(", ") || "no meshes"}`);
-    const steps = applyPlan(before.steps, plan, names, place), sliders = slidersFor(steps, before.steps, plan);
+    const steps = applyPlan(before.steps, plan, names, place), sliders = plan.sliders?.length === 0 ? [] : slidersFor(steps, before.steps, plan);
     const copy = place.on?.[0], old = evaluate(model, before.steps, copy).model, now = evaluate(model, steps, copy);
     for (const p of now.model.parts) if (p.position.some(v => !Number.isFinite(v))) throw new Error(`The edit would break the surface of ${p.name}`);
     const changed = JSON.stringify(steps) !== JSON.stringify(before.steps);
     const version = changed && !dry ? this.commit(key, { by, note, steps, sliders }) : before.version;
     return { key, version, changed, steps, sliders, warnings: now.warnings, change: measureChange(old, now.model) };
+  }
+
+  /** Gives a version the sliders that came after it. Returns them. */
+  setSliders(key: string, id: number, plan: Plan): Slider[] {
+    const file = this.read(key), at = file.versions.findIndex(v => v.id === id), v = file.versions[at];
+    if (!v) return [];
+    v.sliders = slidersFor(v.steps, file.versions[at - 1]?.steps ?? [], plan);
+    this.write(file);
+    return v.sliders;
   }
 
   set(key: string, stepId: string, param: string, value: number, by: Version["by"] = "slider") {
