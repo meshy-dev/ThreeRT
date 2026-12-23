@@ -448,6 +448,24 @@ test("a new colour says where a picture's own hue gives way to it", () => {
   assert.ok(loadModel(saveModel(bytesOf("crate"), plain, blue, {})).parts.every(p => !p.fade));
 });
 
+test("an edit goes onto a shape in other colours without being worked out again, and comes out the same", () => {
+  for (const name of ["crate", "lantern", "sprout"]) {
+    const plain = loadModel(bytesOf(name)), spots = plain.parts.map(p => Float32Array.from({ length: p.position.length / 3 * 4 }, (_, i) => i % 4 === 3 ? 1 : (i * 7 % 11) / 11));
+    // Another look on every part, and paint of its own on every other one.
+    const other: Model = { ...plain, parts: plain.parts.map((p, i) => ({ ...p, look: { ...p.look, color: [0.2, 0.5, 0.1 * (i % 9)], roughness: 0.33, metalness: 0.4 }, color: i % 2 ? spots[i] : undefined })) };
+    const lists: Plan["add"][] = [...Object.entries(OPERATIONS).map(([op, { where }]) => [{ op, where: where[0] }]),
+      [{ op: "cover", with: "snow", where: "top" }, { op: "recolor", color: "#3050ff", amount: 0.6, below: 0.4 }, { op: "twist", angle: 60 }, { op: "glow" }, { op: "shade", lightness: -0.3 }], [{ op: "finish", shine: 1 - plain.parts[0].look.roughness, metal: plain.parts[0].look.metalness }]];
+    for (const add of lists) {
+      const steps = applyPlan([], { add }, partsOf(plain), click(plain)), done = evaluate(plain, steps), again = done.recoat(other), straight = evaluate(other, steps).model, what = `${name}: ${add!.map(s => s.op)}`;
+      for (const [i, p] of straight.parts.entries()) {
+        for (const key of Object.keys({ ...p, ...again.parts[i] }) as (keyof typeof p)[]) assert.deepEqual(again.parts[i][key], p[key], `${what}, ${p.name}'s ${key}`);
+        assert.equal(again.parts[i] === other.parts[i], p === other.parts[i], `${what}: ${p.name} is left alone`);
+        if (p !== other.parts[i]) assert.equal(again.parts[i].position, done.model.parts[i].position, "one shape for all");
+      }
+    }
+  }
+});
+
 test("lines that share a part's material keep their colour", () => {
   const bytes = file([{ name: "Box", ...box(1) }, { name: "Lines", ...box(1) }], w => {
     w.json.materials = [{ name: "Wood", pbrMetallicRoughness: { baseColorFactor: [0.5, 0.3, 0.2, 1] } }];

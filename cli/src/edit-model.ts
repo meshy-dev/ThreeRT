@@ -377,6 +377,11 @@ export const NO_POINT = 0xffffffff;
 /** One part inside a Body. `point[v]` is the joined point that vertex v stands on. */
 export interface Limb { part: Part; point: Uint32Array; moved: boolean; painted: boolean; /** Its node mirrors it, so its faces are wound the other way round. */ mirrored: boolean }
 export interface Bounds { min: Vec3; max: Vec3 }
+/** The colours of a part. No step looks at them to shape anything. */
+export type Coat = Pick<Part, "look" | "color" | "fade">;
+/** Something done to the colours of one limb. It knows them only from the coat it gets, so it does the same to a part
+ *  of the same shape that has others. */
+interface Stroke { limb: number; run(coat: Coat): void }
 
 export class Body {
   limbs: Limb[] = [];
@@ -388,6 +393,7 @@ export class Body {
   sheet?: Uint8Array;
   /** From the asset's space to the one `p` is in. */
   private frame = IDENTITY;
+  private strokes: Stroke[] = [];
 
   constructor(model: Model) {
     this.limbs = model.parts.map(part => ({ part: { ...part, look: { ...part.look } }, point: new Uint32Array(0), moved: false, painted: false, mirrored: volume(part.toAsset) < 0 }));
@@ -492,6 +498,12 @@ export class Body {
       const own = multiply(multiply(invert(part.toAsset), m), part.toAsset);
       part.targets = part.targets.map(t => !t.POSITION ? t : { ...t, POSITION: t.POSITION.map((_, i, all) => { const at = i - i % 3, r = i % 3; return own[r] * all[at] + own[4 + r] * all[at + 1] + own[8 + r] * all[at + 2]; }) });
     }
+  }
+
+  /** Changes a limb's colours, now and in every `recoat`. */
+  paint(limb: Limb, run: Stroke["run"]) {
+    run(limb.part);
+    this.strokes.push({ limb: this.limbs.indexOf(limb), run });
   }
 
   /** Marks the limbs that own a point with some weight as reshaped. */
@@ -660,7 +672,13 @@ export class Body {
         mask = more;
       }
       this.p = wider;
-      for (const limb of this.limbs) splitLimb(limb, (a, b) => split.get(key(a, b)));
+      for (const limb of this.limbs) {
+        const blend = splitLimb(limb, (a, b) => split.get(key(a, b)));
+        if (blend) this.paint(limb, coat => {
+          if (coat.color) coat.color = blend(coat.color, 4);
+          if (coat.fade) coat.fade = blend(coat.fade, 1);
+        });
+      }
     }
     if (changed) this.n = undefined;
     return changed;
@@ -671,6 +689,7 @@ export class Body {
     const copy: Body = Object.create(Body.prototype);
     Object.assign(copy, this, {
       p: this.p.slice(),
+      strokes: this.strokes.slice(),
       limbs: this.limbs.map(l => ({ ...l, part: { ...l.part, look: { ...l.part.look } } })),
     });
     return copy;
@@ -686,6 +705,17 @@ export class Body {
       return part;
     });
     return { parts, skipped: source.skipped };
+  }
+
+  /** The way to the same edit of a model that differs from `source` in its colours only, without shaping it once more.
+   *  `done`: the edited one. */
+  recoat(source: Model, done: Model): (other: Model) => Model {
+    const { strokes } = this, mine = this.limbs.map((l, i) => l.moved || l.painted || l.part.index !== source.parts[i].index);
+    return other => {
+      const coats: Coat[] = other.parts.map(({ look, color, fade }) => ({ look: { ...look }, color, fade }));
+      for (const { limb, run } of strokes) run(coats[limb]);
+      return { parts: other.parts.map((was, i) => mine[i] || !sameLook(coats[i].look, was.look) ? { ...done.parts[i], ...coats[i] } : was), skipped: other.skipped };
+    };
   }
 }
 
@@ -724,8 +754,9 @@ function angle(cos: number) {
   return cos < 0 ? 3.141592653589793 - a : a;
 }
 
-/** Splits a limb's faces at the marked edges and blends every vertex attribute at the new vertices. */
-function splitLimb(limb: Limb, middle: (a: number, b: number) => number | undefined) {
+/** Splits a limb's faces at the marked edges and blends every vertex attribute at the new vertices. Its colours are left
+ *  to what it returns, if there are new ones. */
+function splitLimb(limb: Limb, middle: (a: number, b: number) => number | undefined): ((array: Float32Array, size: number) => Float32Array) | undefined {
   const { part, point } = limb, { index } = part;
   const from: number[] = [], points: number[] = [], faces: number[] = [];
   const count = part.position.length / 3;
@@ -775,13 +806,12 @@ function splitLimb(limb: Limb, middle: (a: number, b: number) => number | undefi
     part.tangent = unit(tangent, 4);
     for (let i = tangent.length + 3, k = 0; i < part.tangent.length; i += 4, k += 2) part.tangent[i] = tangent[from[k] * 4 + 3];
   }
-  if (part.color) part.color = blend(part.color, 4);
-  if (part.fade) part.fade = blend(part.fade, 1);
   part.rest = blendRest(part.rest, from, blend);
   part.targets = part.targets.map(t => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, blend(v, 3)])));
   const joined = new Uint32Array(point.length + points.length);
   joined.set(point); joined.set(points, point.length);
   limb.point = joined;
+  return blend;
 }
 
 /** Texture coordinates and the like are averaged. Joints can't be: the new vertex gets the strongest four of both. */

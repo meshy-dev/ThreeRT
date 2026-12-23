@@ -238,13 +238,14 @@ const sliderName = (s: Step, param: string) => {
   return (s.part ? s.part + ": " : "") + thing + " " + param;
 };
 
-export interface Result { model: Model; warnings: { step: string; message: string }[] }
+/** `recoat`: the same edit of a model that differs from the source in its colours only, for a fraction of the work. */
+export interface Result { model: Model; warnings: { step: string; message: string }[]; recoat(other: Model): Model }
 
 /** Runs the steps that concern one copy. The same steps and source give the same mesh in the game and in the CLI. */
 export function evaluate(source: Model, steps: Step[], copy?: string, cache?: StepCache): Result {
   const warnings: Result["warnings"] = [];
   const mine = steps.filter(s => applies(s, copy));
-  if (!mine.length) return { model: source, warnings };
+  if (!mine.length) return { model: source, warnings, recoat: other => other };
   let start = 0, body: Body | undefined;
   const keys: string[] = [];
   for (const s of mine) keys.push((keys.at(-1) ?? "") + JSON.stringify([s.op, s.part, s.within, s.where, s.above, s.below, s.values, s.seed, upFor(s, copy), s.at, s.facing, s.right, s.away]));
@@ -270,7 +271,8 @@ export function evaluate(source: Model, steps: Step[], copy?: string, cache?: St
     });
     if (join) join();
   }
-  return { model: body.finish(source), warnings };
+  const model = body.finish(source);
+  return { model, warnings, recoat: body.recoat(source, model) };
 }
 export interface StepCache { key?: string; body?: Body }
 

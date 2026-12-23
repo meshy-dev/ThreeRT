@@ -196,7 +196,7 @@ test("paint shows its colour on a picture and on coloured instances, whose hues 
 });
 
 test("a shader that the game has changed goes on hearing from it, in both of its materials", async () => {
-  const { scene, root, mesh } = await game("rock"), own = mesh.material, compiled = new Map<any, any>(), renderer = { properties: { has: (m: any) => compiled.has(m), get: (m: any) => compiled.get(m) } };
+  const { scene, root, mesh } = await game("rock"), own = mesh.material, compiled = new Map<any, any>(), renderer = { properties: { get: (m: any) => compiled.get(m) ?? compiled.set(m, {}).get(m) } };
   let kept: any;
   own.onBeforeCompile = (shader: any) => { shader.uniforms.wind = { value: 0 }; kept = shader; };
   /** What WebGLRenderer does with a material that it has not drawn yet. */
@@ -894,6 +894,71 @@ test("bullets with a geometry each leave no edited shapes behind", async () => {
   }
   tracker.meshes = meshes;
   assert.ok(most <= 256, `${most} shapes kept`);
+});
+
+test("copies in colours of their own share the edited shape, and lose nothing when one of them goes", async () => {
+  const { scene, root, mesh } = await game("rock"), SNOW = plan([{ op: "cover", with: "snow", where: "top" }]);
+  const rocks = [0.1, 0.4, 0.9].map(g => { const rock = mesh.clone(); rock.material = mesh.material.clone(); rock.material.color.setRGB(0.5, g, 0.2); return rock; });
+  scene.add(root, ...rocks);
+  draw(scene);
+  const { asset } = copies[0];
+  show(asset, SNOW);
+  const buffers = (name: string) => new Set(rocks.map(r => r.geometry.attributes[name])).size;
+  assert.deepEqual([buffers("position"), buffers("normal"), buffers("color"), new Set(rocks.map(r => r.geometry.index)).size], [1, 1, 3, 1]);
+  // The shape is freed only with the last one that shows it.
+  const [gone, stays] = rocks, lost = new Set<any>(), old = gone.geometry;
+  old.addEventListener("dispose", () => { for (const a of [...Object.values(old.attributes), old.index]) lost.add(a); });
+  swapper.free(old);
+  assert.ok(lost.has(old.attributes.color) && !lost.has(old.attributes.position) && !lost.has(old.index), "only its own colours");
+  assert.ok(old.attributes.position === stays.geometry.attributes.position && old.index === stays.geometry.index);
+});
+
+test("a dent in one object is not in the others that show the same edit", async () => {
+  const make = () => new THREE.Mesh(new THREE.BoxGeometry(2, 1, 4), new THREE.MeshStandardMaterial()), { scene } = await game("rock");
+  const front = (m: any) => { const p = m.geometry.attributes.position; return Math.max(...Array.from({ length: p.count }, (_, i) => p.getZ(i))); };
+  const cars = [make(), make()];
+  scene.add(...cars);
+  draw(scene);
+  tracker.adoptMade(cars[0], () => saveMesh(cars[0]));
+  const { asset } = tracker.tag(cars[0]).copy;
+  show(asset, TALL);
+  const { position } = cars[0].geometry.attributes;
+  for (let i = 0; i < position.count; i++) if (position.getZ(i) > 1.5) position.setZ(i, 1.2);
+  assert.deepEqual(cars.map(front).map(v => +v.toFixed(3)), [1.2, 2]);
+  const late = make();
+  saved = TALL;
+  scene.add(late);
+  draw(scene, TALL);
+  near(front(late), 2, "a car that comes later");
+  near(top(late), 1.5, "and it is as tall");
+});
+
+test("a picture or colours that the game sets after the edit give way to its paint too", async () => {
+  const { scene, root, mesh } = await game("rock"), BLUE = plan([{ op: "recolor", color: "#0000ff" }]), trees = new THREE.InstancedMesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial(), 2);
+  scene.add(root, trees);
+  draw(scene);
+  tracker.adoptMade(trees, () => saveMesh(trees));
+  for (const { asset } of copies) show(asset, BLUE);
+  const fades = () => { let out: any; draw(scene, BLUE, () => { out = [mesh, trees].map(o => [!!o.geometry.attributes.editFade, !!o.material.colorNode?.isNode]); }); return out; };
+  assert.deepEqual(fades(), [[false, false], [false, false]]);
+  mesh.geometry.attributes.uv ?? mesh.geometry.setAttribute("uv", new THREE.BufferAttribute(new Float32Array(mesh.geometry.attributes.position.count * 2), 2));
+  mesh.material.map = new THREE.DataTexture(new Uint8Array(64).fill(90), 4, 4);
+  mesh.material.needsUpdate = true;
+  trees.setColorAt(0, new THREE.Color(0x336611));
+  assert.deepEqual(fades(), [[true, true], [true, true]]);
+  // Once is enough.
+  assert.equal(swapper.restless(time += 16).size, 0);
+});
+
+test("an object that the game never wants left out is not left out with an edit either", async () => {
+  const { scene } = await game("rock"), grass = new THREE.Mesh(new THREE.PlaneGeometry(0.1, 0.5).translate(0, 0.25, 0), new THREE.MeshStandardMaterial());
+  grass.geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(), Infinity);
+  scene.add(grass);
+  draw(scene);
+  tracker.adoptMade(grass, () => saveMesh(grass));
+  show(tracker.tag(grass).copy.asset, TALL);
+  near(top(grass), 1, "it is taller");
+  assert.equal(grass.geometry.boundingSphere.radius, Infinity);
 });
 
 // ---------------------------------------------------------------------------------------------- what is drawn

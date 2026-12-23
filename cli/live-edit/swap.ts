@@ -32,12 +32,14 @@ interface Put {
   left?: THREE.BufferGeometry; again: number; when: number;
   /** What is not as it was, by the value's name. */
   moves: Map<string, Move>;
+  /** Fresh paint: whose hue the mesh had that has to give way to it. */
+  hues?: number;
   /** Put on in the middle of a picture, for which the game may have dressed its objects up. */
   early?: boolean;
   /** three.js records what is in here once and plays it again until it hears of a change. */
   bundle?: THREE.Object3D & { needsUpdate: boolean }; drawn?: AnyMaterial;
 }
-interface Built extends Result { key: string; geometries: Map<string, THREE.BufferGeometry>; used: number }
+interface Built extends Result { key: string; /** The version without its colours. */ shape: string; geometries: Map<string, THREE.BufferGeometry>; used: number }
 /** What one mesh is to look like. */
 interface Dress { mesh: THREE.Mesh; home: Home; built?: Built; geometry: THREE.BufferGeometry; part: Part; was: Part; /** It shows the shape only, like an outline. */ plain?: boolean; /** Its bones are another asset's. */ foreign?: boolean }
 /** An edit that is ready to show. `notes`: what this game keeps from showing, in words for the player. `late`: how many
@@ -94,6 +96,13 @@ export class Swapper {
   private readonly homes = new WeakMap<THREE.Mesh, Home>();
   private readonly madeFrom = new WeakMap<THREE.BufferGeometry, THREE.BufferGeometry>();
   private readonly built = new Map<string, Built>();
+  /** What gives a version of a shape other colours, by the shape's name. */
+  private readonly shapes = new Map<string, Result["recoat"]>();
+  /** The buffers made for each of the game's geometries, by the numbers they were made from. Versions in other colours
+   *  share them, as the game's meshes do theirs. Two geometries never do: the game may write into one of them. */
+  private readonly buffers = new WeakMap<THREE.BufferGeometry, WeakMap<object, THREE.BufferAttribute>>();
+  /** How many geometries use one of them. */
+  private readonly users = new WeakMap<THREE.BufferAttribute, number>();
   /** `round`: the last prepareChange() that needed it. */
   private readonly models = new WeakMap<THREE.BufferGeometry | Asset, Map<string, { model: Model; round: number }>>();
   private readonly reads = new WeakMap<object, { version: number; array: Float32Array }>();
@@ -185,8 +194,8 @@ export class Swapper {
   }
 
   /** The asset as the engine should see it in this copy: the file's shape with what the game shows on it. */
-  private model(copy: Copy): { model: Model; key: string } {
-    const { asset } = copy, source = asset.model(), parts = new Map<Part, Part>(), what: unknown[] = [];
+  private model(copy: Copy): { model: Model; key: string; shape: string } {
+    const { asset } = copy, source = asset.model(), parts = new Map<Part, Part>(), what: unknown[] = [], more: unknown[] = [];
     let first: THREE.Mesh | undefined;
     for (const [id, ref] of copy.meshes) {
       const mesh = ref.deref(), part = source.parts.find(p => p.id === id);
@@ -206,9 +215,12 @@ export class Swapper {
       const changed = rest.filter((r, i) => r.array !== part.rest[i]?.array);
       if (look === part.look && color === part.color && !changed.length) continue;
       parts.set(part, { ...part, look, color, rest });
-      what.push([id, look, color && this.id(color), changed.map(r => [r.name, this.id(r.array)])]);
+      const others = changed.map(r => [r.name, this.id(r.array)]);
+      what.push([id, look, color && this.id(color), others]);
+      if (others.length) more.push([id, others]);
     }
-    if (!parts.size) return { model: source, key: asset.key };
+    const shape = asset.key + (more.length ? JSON.stringify(more) : "");
+    if (!parts.size) return { model: source, key: asset.key, shape };
     // Copies that look the same share one, however many looks there are.
     const at = first ? this.home(first).geometry : asset, look = JSON.stringify(what), known = this.models.get(at) ?? new Map<string, { model: Model; round: number }>();
     const model = known.get(look)?.model ?? { ...source, parts: source.parts.map(p => parts.get(p) ?? p) };
@@ -217,7 +229,7 @@ export class Swapper {
     // What the change at hand needs stays, or it would never come to an end.
     if (known.size > MODELS) { const [oldest, { round }] = known.entries().next().value!; if (round < this.changes) known.delete(oldest); }
     this.models.set(at, known);
-    return { model, key: asset.key + this.id(model) };
+    return { model, key: asset.key + this.id(model), shape };
   }
 
   /** The numbers in one of the game's buffers, filled up with ones to `size`. The file's own when they are the same. */
@@ -243,13 +255,13 @@ export class Swapper {
     this.changes++;
     for (const copy of first?.asset === asset ? [first, ...asset.copies.filter(c => c !== first)] : asset.copies) {
       if (this.waiting.has(copy)) continue;
-      const { model: original, key } = this.model(copy), mine = steps.filter(s => applies(s, copy.id)), version = key + variant(mine, copy.id);
+      const { model: original, key, shape } = this.model(copy), mine = steps.filter(s => applies(s, copy.id)), version = key + variant(mine, copy.id);
       let built = mine.length ? this.built.get(version) : undefined;
       if (mine.length && !built) {
         // At least one every time, however long it takes to look at the others.
         if (fresh && enough()) { late++; continue; }
         fresh++;
-        built = this.build(original, mine, copy.id, version, key + variant(mine.map((s, i) => i === mine.length - 1 ? { ...s, values: {} } : s), copy.id));
+        built = this.build(original, mine, copy.id, version, shape + variant(mine, copy.id), key + variant(mine.map((s, i) => i === mine.length - 1 ? { ...s, values: {} } : s), copy.id));
       }
       if (built) built.used = ++this.uses;
       models.set(copy, built?.model ?? original);
@@ -288,16 +300,23 @@ export class Swapper {
   }
 
   /** `slot`: the version's name without the values of its last step, which is the one that a slider moves. */
-  private build(model: Model, steps: Step[], copy: string, key: string, slot: string): Built {
+  private build(model: Model, steps: Step[], copy: string, key: string, shape: string, slot: string): Built {
+    const recoat = this.shapes.get(shape), more = { key, shape, geometries: new Map(), used: 0 };
+    if (recoat) {
+      const like = [...this.built.values()].find(b => b.shape === shape)!, built = { ...more, model: recoat(model), warnings: like.warnings, recoat };
+      this.built.set(key, built);
+      return built;
+    }
     const cache = this.caches.get(slot) ?? {};
     this.caches.delete(slot);
     this.caches.set(slot, cache);
     if (this.caches.size > 8) this.caches.delete(this.caches.keys().next().value!);
-    const built: Built = { ...evaluate(model, steps, copy, cache), key, geometries: new Map(), used: 0 };
+    const built: Built = { ...evaluate(model, steps, copy, cache), ...more };
     for (const p of built.model.parts) for (const array of [p.position, p.normal]) {
       for (let i = 0; i < array.length; i++) if (!Number.isFinite(array[i])) throw new Error(`The edit gave ${p.name} a broken surface`);
     }
     this.built.set(key, built);
+    this.shapes.set(shape, built.recoat);
     return built;
   }
 
@@ -322,7 +341,7 @@ export class Swapper {
       if ((mesh as THREE.SkinnedMesh).isSkinnedMesh && !foreign) { const m = aboveBones(part); growBones(mesh as THREE.SkinnedMesh, m && new THREE.Matrix4().fromArray(m)); }
       const { base, look } = this.rest(mesh), values = plain ? {} : changes(look, part, was);
       let outfit: Outfit | undefined;
-      const fade = !plain && part.fade && part.fade !== was.fade ? hues(mesh, look) : 0;
+      const fresh = !plain && !!part.fade && part.fade !== was.fade, fade = fresh ? hues(mesh, look) : 0;
       if (!plain && (fade || part.look !== was.look || part.color !== was.color)) {
         // Also a colour that the edit has left as it is: paint is mixed with the one under it, and what is white already may
         // not stay so. No edit is made from the others, and working it out again for each of them would stop the game.
@@ -338,7 +357,7 @@ export class Swapper {
       }
       const bundle = bundleOf(mesh);
       if (bundle) bundle.needsUpdate = true;
-      this.put.set(mesh, { from: home.geometry, geometry, outfit, built, again, when, early: old ? early : drawing, bundle, moves: new Map([...moves ?? []].filter(([n, m]) => outfit && m.since !== Infinity && (n === MATERIAL || n in outfit.was))) });
+      this.put.set(mesh, { from: home.geometry, geometry, outfit, built, again, when, ...(fresh ? { hues: fade } : {}), early: old ? early : drawing, bundle, moves: new Map([...moves ?? []].filter(([n, m]) => outfit && m.since !== Infinity && (n === MATERIAL || n in outfit.was))) });
     }
     for (const clones of had) if (!kept.has(clones)) for (const { clone } of clones.values()) this.old.push(clone);
     this.shown.set(asset, steps);
@@ -405,6 +424,8 @@ export class Swapper {
         else moves.delete(name);
       };
       check(MATERIAL, material, outfit.base);
+      // A picture that has come since, or the instances' first colours.
+      if (put.hues !== undefined && material === outfit.base && hues(mesh, material) & ~put.hues) out.add(asset);
       for (const name in outfit.was) check(name, material[name], outfit.was[name]);
     });
     return out;
@@ -483,38 +504,46 @@ export class Swapper {
     if (still && faces && !stretched && part.normal === was.normal && part.tangent === was.tangent && part.color === was.color && !fade && part.targets === was.targets) return old;
     return this.tracker.silently(() => {
       const many = (old as THREE.InstancedBufferGeometry).isInstancedBufferGeometry, out = many ? new THREE.InstancedBufferGeometry() : new THREE.BufferGeometry();
-      const attribute = (name: string, array: Numbers, size: number, normalized = false) => {
-        const like = old.getAttribute(name) as THREE.BufferAttribute | undefined;
-        const a = new THREE.BufferAttribute(array as Float32Array, size, normalized);
-        if (like) a.gpuType = like.gpuType;
-        out.setAttribute(name, a);
+      let known = this.buffers.get(old);
+      if (!known) this.buffers.set(old, known = new WeakMap());
+      const buffer = (from: Numbers, make: () => THREE.BufferAttribute) => {
+        let a = known!.get(from);
+        if (!a || !this.users.get(a)) known!.set(from, a = make());
+        this.users.set(a, (this.users.get(a) ?? 0) + 1);
+        return a;
       };
+      const attribute = (name: string, from: Numbers, size: number, normalized = false, to = (v: any): Numbers => v) => out.setAttribute(name, buffer(from, () => {
+        const like = old.getAttribute(name) as THREE.BufferAttribute | undefined, array = to(from);
+        const a = new THREE.BufferAttribute((array === from ? array.slice() : array) as Float32Array, size, normalized);
+        if (like) a.gpuType = like.gpuType;
+        return a;
+      }));
       for (const [name, a] of Object.entries(old.attributes) as [string, THREE.BufferAttribute][]) {
         const same = part.position.length === was.position.length, own = () => { out.setAttribute(name, a); };
         if (!perVertex(a, count)) own();
         else if (name === "position") {
-          if (still) own(); else attribute(name, moved ? transform(part.position, fit, 3) : part.position, 3);
+          if (still) own(); else attribute(name, part.position, 3, false, v => moved ? transform(v, fit, 3) : v);
         } else if (name === "normal") {
-          if (part.normal === was.normal) own(); else attribute(name, moved ? directions(part.normal, new THREE.Matrix3().getNormalMatrix(fit), 3) : part.normal, 3);
+          if (part.normal === was.normal) own(); else attribute(name, part.normal, 3, false, v => moved ? directions(v, new THREE.Matrix3().getNormalMatrix(fit), 3) : v);
         } else if (name === "tangent" && part.tangent) {
-          if (part.tangent === was.tangent) own(); else attribute(name, moved ? directions(part.tangent, new THREE.Matrix3().setFromMatrix4(fit), 4) : part.tangent, 4);
+          if (part.tangent === was.tangent) own(); else attribute(name, part.tangent, 4, false, v => moved ? directions(v, new THREE.Matrix3().setFromMatrix4(fit), 4) : v);
         } else if (name === "color") {
           if (same && part.color === was.color) { own(); continue; }
           const rgba = part.color ?? new Float32Array(part.position.length / 3 * 4).fill(1);
-          attribute(name, a.itemSize === 4 ? as(a, rgba) : as(a, rgba.filter((_, i) => i % 4 !== 3)), a.itemSize, a.normalized);
+          attribute(name, rgba, a.itemSize, a.normalized, v => as(a, a.itemSize === 4 ? v : v.filter((_: number, i: number) => i % 4 !== 3)));
         } else {
           const i = part.rest.findIndex(r => named(r, name));
-          if (i >= 0 && part.rest[i].array !== was.rest[i].array) attribute(name, as(a, part.rest[i].array), a.itemSize, a.normalized);
+          if (i >= 0 && part.rest[i].array !== was.rest[i].array) attribute(name, part.rest[i].array, a.itemSize, a.normalized, v => as(a, v));
           else if (same) own();
         }
       }
       if (part.color && !out.hasAttribute("color")) attribute("color", part.color, 4);
       if (fade) attribute(FADE, Float32Array.from({ length: part.fade!.length * 3 }, (_, i) => i % 3 ? fade[i % 3 - 1] : part.fade![i / 3]), 3);
       const Index = old.index?.array instanceof Uint16Array && part.position.length / 3 < 65535 ? Uint16Array : Uint32Array;
-      if (!faces) out.setIndex(new THREE.BufferAttribute(Index.from(part.index), 1)); else if (old.index) out.setIndex(old.index);
+      if (!faces) out.setIndex(buffer(part.index, () => new THREE.BufferAttribute(Index.from(part.index), 1))); else if (old.index) out.setIndex(old.index);
       for (const [name, key] of [["position", "POSITION"], ["normal", "NORMAL"], ["tangent", "TANGENT"]] as const) {
         const from = old.morphAttributes as Record<string, THREE.BufferAttribute[] | undefined>, targets = from[name];
-        if (targets) (out.morphAttributes as typeof from)[name] = targets.map((t, i) => part.targets[i]?.[key] ? new THREE.BufferAttribute(part.targets[i][key], 3) : t);
+        if (targets) (out.morphAttributes as typeof from)[name] = targets.map((t, i) => part.targets[i]?.[key] ? buffer(part.targets[i][key], () => new THREE.BufferAttribute(part.targets[i][key].slice(), 3)) : t);
       }
       out.morphTargetsRelative = old.morphTargetsRelative;
       out.name = old.name;
@@ -561,6 +590,8 @@ export class Swapper {
       for (const g of b.geometries.values()) this.free(g);
       this.built.delete(key);
     }
+    const shapes = new Set([...this.built.values()].map(b => b.shape));
+    for (const shape of this.shapes.keys()) if (!shapes.has(shape)) this.shapes.delete(shape);
   }
 
   /** What the game's meshes show, and what edits have put on them. */
@@ -578,10 +609,17 @@ export class Swapper {
   }
 
   private free(g: THREE.BufferGeometry) {
-    // dispose() takes the buffers along, so what the original uses too has to be off the geometry meanwhile.
     const home = this.madeFrom.get(g) as THREE.BufferGeometry, attributes = { ...g.attributes }, { index } = g;
-    for (const [name, a] of Object.entries(attributes)) if (home.attributes[name] === a) g.deleteAttribute(name);
-    if (index === home.index) g.setIndex(null);
+    const all = [...Object.values(attributes), ...index ? [index] : [], ...Object.values(g.morphAttributes).flat()] as THREE.BufferAttribute[];
+    for (const a of all) if (this.users.has(a)) this.users.set(a, this.users.get(a)! - 1);
+    // Before r188, WebGPU loses the buffers of whatever a mesh shows now along with those of a shape that it showed
+    // before. There, they go when nothing has them any more.
+    if (NODES && Number.parseInt(THREE.REVISION) < 188) return;
+    // dispose() takes the buffers along, so what the original or another version uses too has to be off the geometry
+    // meanwhile.
+    const used = (a: any, own: unknown) => a === own || !!this.users.get(a);
+    for (const [name, a] of Object.entries(attributes)) if (used(a, home.attributes[name])) g.deleteAttribute(name);
+    if (index && used(index, home.index)) g.setIndex(null);
     g.dispose();
     Object.assign(g.attributes, attributes);
     g.setIndex(index);
@@ -643,7 +681,8 @@ function bounds(out: THREE.BufferGeometry, old: THREE.BufferGeometry) {
   }
   if (ball) {
     out.computeBoundingSphere(); tight.computeBoundingSphere();
-    if (ball.radius > tight.boundingSphere!.radius * 1.01) out.boundingSphere!.union(ball);
+    // union() can't reckon with one that has no end, which keeps an object from ever being left out.
+    if (ball.radius === Infinity) out.boundingSphere!.copy(ball); else if (ball.radius > tight.boundingSphere!.radius * 1.01) out.boundingSphere!.union(ball);
   }
 }
 

@@ -123,7 +123,7 @@ class Shared {
   private uniforms?: Uniforms;
   private added: string[] = [];
   private seen?: Uniforms;
-  private renderer?: { properties?: { has(m: unknown): boolean; get(m: unknown): { uniforms?: Uniforms } } };
+  private renderer?: { properties?: { get(m: unknown): { uniforms?: Uniforms } } };
   private readonly base: AnyMaterial;
   constructor(base: AnyMaterial) { this.base = base; }
 
@@ -144,7 +144,7 @@ class Shared {
     this.seen = own;
   }
 
-  private own() { return this.renderer?.properties?.has(this.base) ? this.renderer.properties.get(this.base).uniforms : undefined; }
+  private own() { return this.renderer?.properties?.get(this.base).uniforms; }
 }
 
 /** Which uniform's value another one shows. */

@@ -165,36 +165,37 @@ function needPoints(job: Job, w: Float64Array) {
  *  vertex colours stay within 0..1 as glTF wants them. `fresh`: how much of the old colour the new one replaces, also
  *  where a picture has it. */
 function repaint(job: Job, limb: Limb, weight: Float64Array, colour: (now: Vec3, w: number, point: number) => Vec3, fresh = 0) {
-  const { part, point } = limb, { body } = job, where = job.target.where, sign = where === "top" ? 1 : where === "bottom" ? -1 : 0;
+  const { point } = limb, { body } = job, where = job.target.where, sign = where === "top" ? 1 : where === "bottom" ? -1 : 0;
   // Snow on a leaf lies on its upper side only, though both sides share their points.
   const side = sign && body.sheet && limb.point.some(i => body.sheet![i]) ? body.facing(limb) : undefined;
   if (!point.some(i => weight[i] > 0)) return;
-  const base = part.look.color, count = point.length, want = new Float64Array(count * 3), most: Vec3 = [0, 0, 0];
-  const fade = fresh ? part.fade?.slice() ?? new Float32Array(count) : undefined;
-  let same = true;
-  for (let v = 0; v < count; v++) {
-    const c = part.color;
-    const now: Vec3 = c ? [base[0] * c[v * 4], base[1] * c[v * 4 + 1], base[2] * c[v * 4 + 2]] : base;
-    const w = weight[point[v]] * (side && body.sheet![point[v]] && side[v * 3 + 1] * sign < 0 ? 0 : 1), next = w > 0 ? colour(now, w, point[v]) : now;
-    if (point[v] === NO_POINT) continue;
-    if (fade) fade[v] = mix(fade[v], 1, w * fresh);
-    for (let k = 0; k < 3; k++) {
-      want[v * 3 + k] = clamp(next[k]);
-      most[k] = Math.max(most[k], want[v * 3 + k]);
-      if (want[v * 3 + k] !== want[k]) same = false;
-    }
-  }
-  const alpha = part.color;
-  part.look = { ...part.look, color: most.map(v => Math.round(v * 1e6) / 1e6) as Vec3 };
+  const count = point.length, amount = Float64Array.from(point, (i, v) => weight[i] * (side && body.sheet![i] && side[v * 3 + 1] * sign < 0 ? 0 : 1));
   limb.painted = true;
-  if (fade) part.fade = fade;
-  if (same && !alpha) return;
-  const color = new Float32Array(count * 4);
-  for (let v = 0; v < count; v++) {
-    for (let k = 0; k < 3; k++) color[v * 4 + k] = same || !part.look.color[k] ? 1 : Math.min(1, want[v * 3 + k] / part.look.color[k]);
-    color[v * 4 + 3] = alpha ? alpha[v * 4 + 3] : 1;
-  }
-  part.color = color;
+  body.paint(limb, coat => {
+    const base = coat.look.color, want = new Float64Array(count * 3), most: Vec3 = [0, 0, 0], c = coat.color;
+    const fade = fresh ? coat.fade?.slice() ?? new Float32Array(count) : undefined;
+    let same = true;
+    for (let v = 0; v < count; v++) {
+      if (point[v] === NO_POINT) continue;
+      const now: Vec3 = c ? [base[0] * c[v * 4], base[1] * c[v * 4 + 1], base[2] * c[v * 4 + 2]] : base;
+      const w = amount[v], next = w > 0 ? colour(now, w, point[v]) : now;
+      if (fade) fade[v] = mix(fade[v], 1, w * fresh);
+      for (let k = 0; k < 3; k++) {
+        want[v * 3 + k] = clamp(next[k]);
+        most[k] = Math.max(most[k], want[v * 3 + k]);
+        if (want[v * 3 + k] !== want[k]) same = false;
+      }
+    }
+    coat.look = { ...coat.look, color: most.map(v => Math.round(v * 1e6) / 1e6) as Vec3 };
+    if (fade) coat.fade = fade;
+    if (same && !c) return;
+    const color = new Float32Array(count * 4);
+    for (let v = 0; v < count; v++) {
+      for (let k = 0; k < 3; k++) color[v * 4 + k] = same || !coat.look.color[k] ? 1 : Math.min(1, want[v * 3 + k] / coat.look.color[k]);
+      color[v * 4 + 3] = c ? c[v * 4 + 3] : 1;
+    }
+    coat.color = color;
+  });
 }
 
 const lightness = ([r, g, b]: Vec3) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
@@ -502,7 +503,7 @@ export const OPERATIONS: Record<string, Operation> = {
       if (names.length) job.warn(`${names.slice(0, 3).join(", ")} ${names.length > 1 ? "have" : "has"} a texture for shine and metal, which can only be weakened, not replaced`);
       for (const limb of limbsOf(job)) {
         // A roughness of exactly 0 would change the material's shader.
-        limb.part.look = { ...limb.part.look, roughness: Math.max(0.02, 1 - job.n("shine")), metalness: job.n("metal") };
+        job.body.paint(limb, coat => { coat.look = { ...coat.look, roughness: Math.max(0.02, 1 - job.n("shine")), metalness: job.n("metal") }; });
       }
     },
   },
@@ -532,7 +533,7 @@ export const OPERATIONS: Record<string, Operation> = {
     run(job) {
       const on = job.n("strength") > 0;
       for (const limb of limbsOf(job)) {
-        limb.part.look = { ...limb.part.look, emissive: on ? hexToLinear(job.s("color")) : [0, 0, 0], glow: on ? job.n("strength") : 1 };
+        job.body.paint(limb, coat => { coat.look = { ...coat.look, emissive: on ? hexToLinear(job.s("color")) : [0, 0, 0], glow: on ? job.n("strength") : 1 }; });
       }
     },
   },
@@ -606,8 +607,8 @@ function cover(job: Job) {
       const t = clamp(0.5 + noise[i] * 0.9);
       return now.map((v, c) => mix(v, mix(first[c], second[c], t), w)) as Vec3;
     }, 1);
-    const k = covered / all, { roughness, metalness } = limb.part.look;
-    limb.part.look = { ...limb.part.look, roughness: mix(roughness, kind.roughness, k), metalness: mix(metalness, 0, k) };
+    const k = covered / all;
+    body.paint(limb, coat => { coat.look = { ...coat.look, roughness: mix(coat.look.roughness, kind.roughness, k), metalness: mix(coat.look.metalness, 0, k) }; });
   }
 }
 
