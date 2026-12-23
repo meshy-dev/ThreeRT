@@ -269,14 +269,15 @@ fn shadowRegion(lamp: ShadowLamp, lightIndex: u32, distance: f32, dir: vec3f) ->
 
 fn shadow(pos: vec3f, front: vec3f, normal: vec3f, bias: f32, lightUse: u32, lamp: ShadowLamp,
     cell: vec2u, flags: u32, lightIndex: u32) -> vec3f {
-  let toLight = lamp.light.xyz - pos * lamp.light.w;
+  let behind = dot(normal, lamp.light.xyz - pos * lamp.light.w) <= 0.0;
+  if (behind && lightUse == ${lightUse.front}u) { return vec3f(0); }
+  // The rays leave on the side of the surface that the light is on. Measure
+  // from there, since the bias of a distant receiver can exceed the lamp.
+  let origin = select(front, pos - normal * bias, behind);
+  let toLight = lamp.light.xyz - origin * lamp.light.w;
   let lengthToLight = max(length(toLight), 1e-5);
   let dir = toLight / lengthToLight;
-  let behind = dot(normal, dir) <= 0.0;
-  if (behind && lightUse == ${lightUse.front}u) { return vec3f(0); }
   if (lightUse != ${lightUse.raw}u && !shadowRegion(lamp, lightIndex, lengthToLight, dir)) { return vec3f(1); }
-  // The rays leave on the side of the surface that the light is on.
-  let origin = select(front, pos - normal * bias, behind);
   let radius = lamp.shape.x;
   ${sampler.shadow}
   let casterMask = u32(lamp.shape.y);

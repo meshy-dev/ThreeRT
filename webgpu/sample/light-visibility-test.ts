@@ -26,13 +26,13 @@ async function main() {
   const plate = new T.PlaneGeometry(4, 4), cube = new T.BoxGeometry(1, 1, 1);
   const base: Options = { shadows: true, denoiser: "off", upscaler: "off", rayScale: 1, aoSamples: 0, shadowSamples: 1, lightRadius: 0 };
   // The mean green value of a square around each place of the picture, in world units.
-  const draw = async (scene: T.Scene, places: [number, number][], options: Options = {}, frames = 1, between?: () => void) => {
+  const draw = async (scene: T.Scene, places: [number, number][], options: Options = {}, frames = 1, between?: () => void, view: T.Camera = camera) => {
     const pass = createHybridPass(renderer, { ...base, ...options });
     renderer.setRenderTarget(target);
     for (let i = 0; i < frames; i++) {
       await next();
       if (i) between?.();
-      pass.render(scene, camera);
+      pass.render(scene, view);
       if ((!pass.stats.active && pass.stats.rasterReason !== "no-geometry") || pass.stats.skippedMeshes) throw Error("not traced " + JSON.stringify(pass.stats));
     }
     const pixels = await renderer.readRenderTargetPixelsAsync(target, 0, 0, n, n) as Uint16Array;
@@ -202,7 +202,12 @@ async function main() {
   }
 
   // A lamp in a bulb of its own size, one in a box a little larger, and a mirror's view of the first.
-  for (const [name, size, radius] of [["bulb", 0.05, 0.06], ["box", 0.2, 0.06], ["point", 0.05, 0]] as const) {
+  // From far away the depth is coarse, and the rays start well above the wall.
+  const far = new T.PerspectiveCamera(T.MathUtils.radToDeg(2 * Math.atan(2 / 300)), 1, 0.1, 1000);
+  far.position.z = 300;
+  for (const [name, size, radius, view] of [
+    ["bulb", 0.05, 0.06, camera], ["bulb", 0.05, 0.06, far], ["box", 0.2, 0.06, camera], ["box", 0.2, 0.06, far], ["point", 0.05, 0, camera],
+  ] as const) {
     const scene = new T.Scene();
     mesh(scene, plate, new T.MeshStandardMaterial(), [0, 0, 0]);
     const shell = mesh(scene, name === "box" ? cube : new T.SphereGeometry(1, 24, 16), new T.MeshStandardMaterial(), [0, 0, 1.5]);
@@ -213,11 +218,11 @@ async function main() {
     scene.add(lamp);
     const places: [number, number][] = [[1, 1], [-1, 0.5]];
     const options: Options = { lightRadius: radius, shadowSamples: 8 };
-    const got = (await draw(scene, places, options)).values;
+    const got = (await draw(scene, places, options, 1, undefined, view)).values;
     shell.castShadow = false;
-    const open = (await draw(scene, places, options)).values;
+    const open = (await draw(scene, places, options, 1, undefined, view)).values;
     const free = got.every((v, i) => near(v, open[i]!)), shut = got.every(v => v < 0.003);
-    check(name === "bulb" ? free : shut, "lamp in a " + name + " " + got.map(v => v.toFixed(3)) + " open " + open.map(v => v.toFixed(3)));
+    check(name === "bulb" ? free : shut, "lamp in a " + name + (view === far ? " far away " : " ") + got.map(v => v.toFixed(3)) + " open " + open.map(v => v.toFixed(3)));
   }
   // The same bulb in a mirror. The camera looks at the mirror only, and the wall it shows is behind the camera.
   {
