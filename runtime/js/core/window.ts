@@ -107,6 +107,9 @@ export class Storage {
   }
 }
 
+/** Whether what `localStorage` keeps is there on the next visit. */
+export let localStoragePersists = false;
+
 /** The page's own from its host's file, where it has one (runtime/crates/saves); else for as long as it runs. */
 function openLocalStorage() {
   const items = new Map<string, string>();
@@ -120,6 +123,7 @@ function openLocalStorage() {
     lost(e);
     return new Storage(items, () => {});
   }
+  localStoragePersists = true;
   // A task's changes are handed over together, at its end.
   let due = false;
   return new Storage(items, () => {

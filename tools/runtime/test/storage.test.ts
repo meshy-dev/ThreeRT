@@ -69,8 +69,9 @@ test("more than a browser keeps is refused, and what was there stays", async () 
 
 test("a file that cannot be read is said, and not written over", async () => {
   for (const file of [{ text: "{broken", writes: 0 }, { text: null, writes: 0, read: () => { throw new Error("denied"); } }]) {
-    const { store, log } = page(file);
+    const { g, store, log } = page(file);
     assert.match(log.join(), /localStorage is not kept/);
+    assert.deepEqual([...g.ThreeRT.capabilities.storage], ["local"]);
     store.a = "1";
     await task();
     assert.deepEqual([store.a, file.writes], ["1", 0]);
