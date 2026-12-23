@@ -17,7 +17,7 @@ const out: Record<string, unknown> = {}, copyOf: Record<string, string> = { "cra
 for (const [object, copies] of Object.entries({ rock: ["rock-a", "rock-b"], lantern: ["lantern"], crate: ["crate-a", "crate-b", "crate-c"], mushroom: ["mushroom-a", "mushroom-b"], sprout: ["sprout"] })) {
   for (const name of copies) for (const [side, ray] of Object.entries(SIDES)) {
     let p: any;
-    for (const shift of aims(side)) { p = await s.do("probe", { object: name, ...ray, shift }); if (p.key?.endsWith(`/${object}.glb`)) break; }
+    for (const shift of aims(side)) { p = await s.do("probe", { object: name, ...ray, shift }); if (p.key?.endsWith(`/${object}.glb`)) { p.ray = { object: name, ...ray, shift }; break; } }
     if (p.error || !p.key.endsWith(`/${object}.glb`)) { console.log(`${name} ${side}: ${p.error ?? p.copy}`); continue; }
     // A crate that carries another one can't be clicked from above: that click is on the other crate.
     copyOf[name] ??= p.copy;

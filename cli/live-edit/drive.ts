@@ -60,7 +60,8 @@ export class Driver {
         // A click on a given side of an object, whether or not the camera can see it now.
         const view = live.stage.view!, o = view.scene.getObjectByName(a.object)!, box = new THREE.Box3().setFromObject(o, true), middle = box.getCenter(new THREE.Vector3()).add(new THREE.Vector3(...a.shift as [number, number, number]).multiply(box.getSize(new THREE.Vector3())));
         const from = new THREE.Vector3(...a.from as [number, number, number]).normalize(), reach = box.getSize(new THREE.Vector3()).length() * 0.75;
-        const p = live.picker.along(new THREE.Raycaster(middle.clone().addScaledVector(from, reach), from.clone().negate()), view);
+        const ray = new THREE.Raycaster(middle.clone().addScaledVector(from, reach), from.clone().negate());
+        const found = live.tracker.silently(() => live.picker.along(ray, view)), p = a.select ? live.choose(found, innerWidth / 2, innerHeight / 2) : found;
         return typeof p === "string" ? { error: p } : { key: p.asset.key, copy: p.copy.id, place: p.place, clicked: p.clicked };
       }
       case "note": return live.submit(a.text, a.all);

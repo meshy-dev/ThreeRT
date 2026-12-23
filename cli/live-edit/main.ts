@@ -136,7 +136,11 @@ export class LiveEdit {
   pickAt(x: number, y: number): Picked | string {
     this.tidySlide();
     const { view } = this.stage;
-    const found = view ? this.tracker.silently(() => this.picker.pick(view, x, y)) : "The game has not drawn anything yet.";
+    return this.choose(view ? this.tracker.silently(() => this.picker.pick(view, x, y)) : "The game has not drawn anything yet.", x, y);
+  }
+
+  /** Makes what was found the thing that notes and sliders are about. */
+  choose(found: Picked | string, x: number, y: number): Picked | string {
     this.pickedAt = epoch();
     if (typeof found === "string") { this.error = found; this.selected = undefined; this.mark = undefined; }
     else {

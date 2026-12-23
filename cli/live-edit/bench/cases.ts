@@ -10,11 +10,11 @@ import { Comparison, type Check, type Verdict } from "./measure.ts";
 
 export const HERE = import.meta.dirname, SAMPLE = join(HERE, "../sample/rock-yard"), OUT = join(HERE, "../../../out/bench");
 export interface Note { id: string; object: string; copy?: string; given?: string; click: "top" | "side" | "bottom"; note: string; kind: string; right: string; check: Check[] }
-interface Pick { key: string; copy: string; place: Place; clicked: Clicked }
+interface Pick { key: string; copy: string; place: Place; clicked: Clicked; /** The click itself, for the driver's `probe`. */ ray: object }
 export interface Case { note: Note; store: Store; key: string; place: Place; clicked: Clicked }
 
 /** Edits that a follow-up note finds on the object. */
-const GIVEN: Record<string, Plan> = {
+export const GIVEN: Record<string, Plan> = {
   "rock-moss": { add: [{ op: "cover", with: "moss", where: "top", amount: 0.8, patchy: 0.4 }] },
   "rock-flat": { add: [{ op: "flatten", where: "top", amount: 1, depth: 0.45 }] },
   "rock-tall-dark": { add: [{ op: "scale", height: 1.6 }, { op: "shade", lightness: -0.35 }] },
