@@ -1,6 +1,7 @@
 // Where edits live in a game project.
 //
 //   edits/<asset>.json         the versions of one asset's operation list, tracked by git
+//   edits/map.json             which copies of an asset the game shows, and which way up they stand
 //   edits/made/<asset>.glb     the source of a mesh that the game builds in code, saved on its first edit
 //   .threert/edit/<asset>-*.glb  generated files, ignored by git
 //
@@ -8,12 +9,14 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { loadModel, saveModel, type Model } from "./edit-model.ts";
+import { loadModel, saveModel, type Model, type Vec3 } from "./edit-model.ts";
 import { applies, applyPlan, evaluate, measureChange, slidersFor, variant, type Place, type Plan, type Slider, type Step } from "./edit-plan.ts";
 import { OPERATIONS } from "./edit-ops.ts";
 
 export interface Version { id: number; by: "note" | "slider" | "cli"; note?: string; steps: Step[]; sliders: Slider[] }
-interface File { asset: string; source: string; current: number; versions: Version[]; copies?: string[] }
+interface File { asset: string; source: string; current: number; versions: Version[] }
+export interface CopyInfo { id: string; up: Vec3 }
+type AssetMap = Record<string, { name: string; copies: CopyInfo[] }>;
 
 const sha = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const fileName = (key: string) => key.replace(/\.glb$/i, "").replace(/[^\w.-]+/g, "-").replace(/^-+/, "") || "asset";
@@ -38,7 +41,7 @@ export class Store {
   /** The assets with edits. */
   keys(): string[] {
     if (!existsSync(this.folder)) return [];
-    return readdirSync(this.folder).filter(f => f.endsWith(".json")).map(f => (JSON.parse(readFileSync(join(this.folder, f), "utf8")) as File).asset);
+    return readdirSync(this.folder).filter(f => f.endsWith(".json") && f !== "map.json").map(f => (JSON.parse(readFileSync(join(this.folder, f), "utf8")) as File).asset);
   }
 
   /** The key of an asset named on a command line: its path, or its file's name when only one asset has it. */
@@ -84,7 +87,7 @@ export class Store {
   /** The list in force, and what can be undone or done again. */
   get(key: string) {
     const file = this.read(key), at = file.versions.findIndex(v => v.id === file.current), now = file.versions[at];
-    return { key, version: file.current, steps: now?.steps ?? [], sliders: now?.sliders ?? [], undo: at >= 0, redo: at + 1 < file.versions.length, copies: file.copies ?? [],
+    return { key, version: file.current, steps: now?.steps ?? [], sliders: now?.sliders ?? [], undo: at >= 0, redo: at + 1 < file.versions.length, copies: this.copies(key),
       changedSource: file.source !== this.source(key).hash, history: file.versions.map(v => ({ id: v.id, by: v.by, note: v.note, steps: v.steps.map(s => s.id), current: v.id === file.current })) };
   }
 
@@ -146,19 +149,30 @@ export class Store {
     if (file.versions.length) this.write(file); else rmSync(this.file(key), { force: true });
   }
 
-  noteCopies(key: string, copies: string[]) {
-    if (!existsSync(this.file(key))) return;
-    const file = this.read(key);
-    if (JSON.stringify(file.copies) === JSON.stringify(copies)) return;
-    file.copies = copies;
-    this.write(file);
+  private get mapFile() { return join(this.folder, "map.json"); }
+  private map(): AssetMap { return existsSync(this.mapFile) ? JSON.parse(readFileSync(this.mapFile, "utf8")) as AssetMap : {}; }
+
+  /** The copies the game showed when one of them was last clicked. */
+  copies(key: string): CopyInfo[] { return this.map()[key]?.copies ?? []; }
+
+  noteCopies(key: string, name: string, copies: CopyInfo[]) {
+    const map = this.map(), entry = { name, copies };
+    if (JSON.stringify(map[key]) !== JSON.stringify(entry)) writeWhole(this.mapFile, JSON.stringify({ ...map, [key]: entry }, null, 1) + "\n");
+  }
+
+  /** Where an edit from the command line goes: some copies or all, each with its own way up. */
+  place(key: string, on?: string[]): Place {
+    const known = this.copies(key), bad = on?.filter(id => !known.some(c => c.id === id)) ?? [];
+    if (bad.length) throw new Error(`${key} has no copy ${bad.join(", ")}. ${known.length ? `Known: ${known.map(c => c.id).join(", ")}.` : "Click one in the game first: that is how copies become known."}`);
+    const mine = on ? known.filter(c => on.includes(c.id)) : known, up = mine[0]?.up ?? [0, 1, 0];
+    return { up, ups: Object.fromEntries(mine.filter(c => c.up.join() !== up.join()).map(c => [c.id, c.up])), ...(on && on.length < known.length ? { on } : {}) };
   }
 
   /** The finished GLB files of the version in force: one per shape, named after the copies it is for. */
   export(key: string, out = join(this.project, ".threert", "edit")): { path: string; copies: string[] | "all" }[] {
     const { steps, version, copies } = this.get(key), { bytes, model } = this.source(key);
-    const named = [...new Set([...copies, ...steps.flatMap(s => [...s.on ?? [], ...s.except ?? []])])].sort(), groups = new Map<string, string[]>();
-    const split = steps.some(s => s.on || s.except);
+    const named = [...new Set([...copies.map(c => c.id), ...steps.flatMap(s => [...s.on ?? [], ...s.except ?? []])])].sort(), groups = new Map<string, string[]>();
+    const split = steps.some(s => s.on || s.except || s.ups);
     for (const c of split ? named : []) { const v = variant(steps, c); groups.set(v, [...groups.get(v) ?? [], c]); }
     const jobs: { copies: string[] | "all"; copy?: string }[] = split ? [...groups.values()].map(g => ({ copies: g, copy: g[0] })) : [{ copies: "all" }];
     return jobs.map(j => {

@@ -118,7 +118,8 @@ export class Session extends EventEmitter {
   /** The next message of a kind. */
   next<T extends ToTool["t"]>(t: T, fits: (m: ToTool & { t: T }) => boolean = () => true, ms = 30000): Promise<ToTool & { t: T }> {
     return new Promise((done, fail) => {
-      const timer = setTimeout(() => { this.off(t, see); fail(new Error(`No "${t}" from the game in ${ms} ms.\n${this.log.slice(-8).join("\n")}`)); }, ms);
+      const timer = setTimeout(() => { this.off(t, see); fail(new Error(`No "${t}" from the game in ${ms} ms.\n${this.log.filter(l => !/rasterReason/.test(l)).slice(-8).join("\n")}`)); }, ms);
+      timer.unref();
       const see = (m: ToTool & { t: T }) => { if (fits(m)) { clearTimeout(timer); this.off(t, see); done(m); } };
       this.on(t, see);
     });
@@ -146,7 +147,7 @@ export class Session extends EventEmitter {
       }
       case "trace": this.trace.push(...m.frames); return;
       case "picked": this.writer?.prepare?.(); return;
-      case "copies": store.noteCopies(m.key, m.copies); this.look(); return;
+      case "copies": store.noteCopies(m.key, m.name, m.copies); return;
       case "made": store.saveMade(m.key, new Uint8Array(Buffer.from(m.glb, "base64"))); return;
       case "set": store.set(m.key, m.step, m.param, m.value); this.answer(m.key, { from: "set" }); this.export(m.key); return;
       case "undo": case "redo": store.move(m.key, m.t === "undo" ? -1 : 1); this.answer(m.key, { from: m.t }); this.export(m.key); return;
@@ -221,7 +222,7 @@ export class Session extends EventEmitter {
   private files() {
     const out = new Map<string, number>();
     if (existsSync(this.store.folder)) for (const f of readdirSync(this.store.folder)) {
-      if (f.endsWith(".json")) try { out.set(f, statSync(join(this.store.folder, f)).mtimeMs); } catch { /* just replaced */ }
+      if (f.endsWith(".json") && f !== "map.json") try { out.set(f, statSync(join(this.store.folder, f)).mtimeMs); } catch { /* just replaced */ }
     }
     return out;
   }

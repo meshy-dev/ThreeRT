@@ -25,7 +25,7 @@ export function gameNames(file: string): Record<string, string> | undefined {
 
 // Loaded by path: these belong to the desktop build and pull in browser types that the CLI is not checked with.
 interface Bundler {
-  bundleHybridEntry(entry: string, opts: { base: string; html?: string; assets?: string; out: string; bundler: "esbuild"; before: string; define: typeof gameNames; defaults?: unknown }): Promise<string>;
+  bundleHybridEntry(entry: string, opts: { base: string; html?: string; assets?: string; out: string; bundler: "esbuild"; before?: string; define?: typeof gameNames; defaults?: unknown }): Promise<string>;
 }
 const tool = <T>(name: string) => import(join(REPO, "tools", name)) as Promise<T>;
 
@@ -73,9 +73,16 @@ export async function buildLive(opts: { project: string; out?: string; entry?: s
   return { out, binary: opts.binary ?? join(out, process.platform === "win32" ? "threert-hybrid.exe" : "threert-hybrid"), runtime: join(live, "runtime.js"), script: join(out, "live.js"), project, assets, name: opts.name ?? manifest?.name ?? "Game" };
 }
 
-async function bundleOf(file: string, platform: "neutral" | "browser", target: string) {
+export async function bundleOf(file: string, platform: "neutral" | "browser", target: string) {
   const result = await build({ entryPoints: [join(REPO, file)], bundle: true, format: "iife", platform, target, minify: true, legalComments: "none", write: false, logLevel: "warning" });
   return result.outputFiles[0].text;
+}
+
+/** A page of the tool's own, without the editor in it. */
+export async function bundlePlain(entry: string, base: string, out: string): Promise<string> {
+  const { bundleHybridEntry } = await tool<Bundler>("hybrid-entry.ts");
+  mkdirSync(out, { recursive: true });
+  return bundleHybridEntry(entry, { base, out, bundler: "esbuild" });
 }
 
 export function clearMessages(out: string) {

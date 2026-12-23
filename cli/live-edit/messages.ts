@@ -31,7 +31,7 @@ export type ToTool =
   /** The edit is on screen, or it could not be shown and must be taken back. */
   | { t: "shown"; key: string; note?: number; received: number; applied: number; frame: number; build: number; stats?: object }
   | { t: "refused"; key: string; note?: number; message: string }
-  | { t: "copies"; key: string; name: string; copies: string[] }
+  | { t: "copies"; key: string; name: string; copies: { id: string; up: [number, number, number] }[] }
   | { t: "did"; id: number; result?: unknown; error?: string }
   | { t: "trace"; frames: unknown[] };
 

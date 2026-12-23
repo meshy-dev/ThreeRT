@@ -143,16 +143,17 @@ export class LiveEdit {
       this.error = undefined; this.selected = found; this.mark = { x, y }; this.all = false;
       if (found.made) this.link.send({ t: "made", key: found.asset.key, name: found.asset.name, glb: found.made });
       this.link.send({ t: "picked", key: found.asset.key, copy: found.copy.id, clicked: found.clicked, at: this.pickedAt });
-      this.sendCopies(found.asset);
+      this.sendCopies(found);
     }
     this.draw();
     if (this.selected) this.panel.focusNote();
     return found;
   }
 
-  private sendCopies(asset: Asset) {
+  private sendCopies({ asset, copy, place }: Picked) {
     const scene = this.stage.view?.scene;
-    this.link.send({ t: "copies", key: asset.key, name: asset.name, copies: asset.copies.filter(c => !scene || inScene(c, scene)).map(c => c.id) });
+    this.link.send({ t: "copies", key: asset.key, name: asset.name, copies: asset.copies.filter(c => !scene || inScene(c, scene))
+      .map(c => ({ id: c.id, up: c === copy ? place.up! : place.ups?.[c.id] ?? place.up! })) });
   }
 
   // ------------------------------------------------------------------------------------------ notes
