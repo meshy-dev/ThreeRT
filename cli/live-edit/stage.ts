@@ -3,8 +3,14 @@ import * as THREE from "three/webgpu";
 import type { Clock } from "./clock.ts";
 
 type Renderer = THREE.WebGPURenderer & Record<string, any>;
-interface Draw { redo(): void; view?: View; /** A post-processing pipeline, whose passes draw the scene. */ pipeline?: boolean; /** Only clears. */ clears?: boolean }
-export interface View { renderer: Renderer; scene: THREE.Scene; camera: THREE.Camera; /** Where on the canvas, as shares of its size. Missing: into a texture. */ area?: THREE.Vector4 }
+/** `views`: the scenes it draws. A post-processing picture can have several, each drawn by one of its passes. */
+interface Draw { redo(): void; views: View[]; /** Only clears. */ clears?: boolean }
+export interface View {
+  renderer: Renderer; scene: THREE.Scene; camera: THREE.Camera;
+  /** Where on the canvas, as shares of its size. Missing: into a texture. */
+  area?: THREE.Vector4;
+  target?: THREE.RenderTarget;
+}
 
 const FLAGS = ["autoClear", "autoClearColor", "autoClearDepth", "autoClearStencil"] as const;
 
@@ -17,12 +23,17 @@ function hiddenIn(scene: THREE.Object3D): Set<THREE.Object3D> {
 
 export class Stage {
   readonly renderers = new Set<Renderer>();
-  /** Runs before the game draws a scene for the first time in a frame, and before every other draw of its own. */
+  /** Runs before every scene that the game draws. Shadows and mirrors in it don't count. */
   onDraw: (scene: THREE.Scene) => void = () => {};
+  /** Run around every repeated picture, and after every one of the game's own. */
+  onRedraw: () => void = () => {};
+  onDrawn: () => void = () => {};
   private readonly clock: Clock;
   private now: Draw[] = [];
   private last: Draw[] = [];
   private depth = 0;
+  /** A scene is being drawn. */
+  private inside = false;
   private open?: Draw;
   private replaying = false;
   /** How many times something was drawn. */
@@ -31,15 +42,16 @@ export class Stage {
 
   constructor(clock: Clock) { this.clock = clock; }
 
-  /** The scenes on screen, in the order they were drawn. A game may also draw into a texture and show only that. */
-  views(): Required<View>[] {
-    const all = (this.now.length ? this.now : this.last).flatMap(d => d.view ?? []), shown = all.filter(v => v.area);
-    return shown.length ? shown as Required<View>[] : all.map(v => ({ ...v, area: new THREE.Vector4(0, 0, 1, 1) }));
+  /** The scenes of the last picture, in the order they were drawn. Those without an area went into a texture. A game
+   *  that shows none may show the textures in a way of its own. */
+  views(): View[] {
+    const all = (this.now.length ? this.now : this.last).flatMap(d => d.views);
+    return all.some(v => v.area) ? all : all.map(v => ({ ...v, area: new THREE.Vector4(0, 0, 1, 1) }));
   }
 
   /** The one that takes up most of the screen. */
   get view(): View | undefined {
-    const size = (v: View) => v.area!.z * v.area!.w;
+    const size = (v: View) => v.area ? v.area.z * v.area.w : 0;
     return this.views().reduce<View | undefined>((a, b) => a && size(a) >= size(b) ? a : b, undefined);
   }
 
@@ -49,9 +61,10 @@ export class Stage {
   redraw() {
     this.replaying = true;
     this.depth++;
+    this.onRedraw();
     try {
       for (const draw of this.now.length ? this.now : this.last) { if (!draw.clears) this.draws++; draw.redo(); }
-    } finally { this.replaying = false; this.depth--; }
+    } finally { this.replaying = false; this.depth--; this.onDrawn(); }
   }
 
   install() {
@@ -70,14 +83,16 @@ export class Stage {
     };
     proto.render = function (this: Renderer, scene: THREE.Scene, camera: THREE.Camera) {
       stage.meet(this);
-      const first = stage.depth === 1 && !stage.replaying && !!stage.open?.pipeline && !stage.open.view, view = scene?.isScene ? stage.viewOf(this, scene, camera, first) : undefined;
-      if (view && (stage.depth === 0 || first)) stage.onDraw(scene);
-      if (first && view) stage.open!.view = view;
-      return stage.record(() => render.call(this, scene, camera), stage.depth ? undefined : stage.again(this, scene, () => render.call(this, scene, camera)), { view });
+      const { inside } = stage, view = scene?.isScene && !inside && !stage.replaying ? stage.viewOf(this, scene, camera, stage.depth > 0) : undefined;
+      if (view && stage.depth) { stage.open?.views.push(view); stage.onDraw(scene); }
+      stage.inside ||= !!scene?.isScene;
+      try {
+        return stage.record(() => render.call(this, scene, camera), stage.depth ? undefined : stage.again(this, scene, () => render.call(this, scene, camera)), view);
+      } finally { stage.inside = inside; }
     };
     // Clearing between two draws is part of the picture, but shows nothing by itself.
     proto.clear = function (this: Renderer, ...what: boolean[]) {
-      if (stage.depth === 0) stage.keep({ redo: stage.again(this, undefined, () => clear.apply(this, what)), clears: true });
+      if (stage.depth === 0) stage.keep({ redo: stage.again(this, undefined, () => clear.apply(this, what)), views: [], clears: true });
       return clear.apply(this, what);
     };
     // Post-processing draws a full-screen picture whose passes draw the scene.
@@ -85,13 +100,15 @@ export class Stage {
     if (pipeline?.render) {
       const draw = pipeline.render;
       pipeline.render = function (this: { renderer?: Renderer }) {
-        return stage.record(() => draw.call(this), this.renderer && !stage.depth ? stage.again(this.renderer, undefined, () => draw.call(this)) : () => draw.call(this), { pipeline: true });
+        return stage.record(() => draw.call(this), this.renderer && !stage.depth ? stage.again(this.renderer, undefined, () => draw.call(this)) : () => draw.call(this));
       };
     }
   }
 
-  private viewOf(renderer: Renderer, scene: THREE.Scene, camera: THREE.Camera, inPipeline: boolean): View {
-    if (!inPipeline && renderer.getRenderTarget()) return { renderer, scene, camera };
+  /** `pass`: a step of post-processing, which fills the canvas in the end. */
+  private viewOf(renderer: Renderer, scene: THREE.Scene, camera: THREE.Camera, pass: boolean): View {
+    const target = renderer.getRenderTarget() ?? undefined;
+    if (!pass && target) return { renderer, scene, camera, target };
     const { x, y } = renderer.getSize(new THREE.Vector2()), p = renderer.getViewport(new THREE.Vector4());
     return { renderer, scene, camera, area: new THREE.Vector4(p.x / x, p.y / y, p.z / x, p.w / y) };
   }
@@ -136,11 +153,13 @@ export class Stage {
     if (this.now.length > 64) this.now.splice(0, 32);
   }
 
-  private record<T>(run: () => T, redo: (() => void) | undefined, more: Partial<Draw>): T {
-    if (this.depth === 0) this.draws++;
-    if (this.depth === 0 && redo) this.keep(this.open = { redo, ...more });
+  private record<T>(run: () => T, redo: (() => void) | undefined, view?: View): T {
+    if (this.depth) return run();
+    this.draws++;
+    if (redo) this.keep(this.open = { redo, views: view ? [view] : [] });
+    if (view) this.onDraw(view.scene);
     this.depth++;
-    try { return run(); } finally { this.depth--; }
+    try { return run(); } finally { this.depth--; this.onDrawn(); }
   }
 
   /** Shader time stands still with the game: three.js advances it by itself on every frame. */

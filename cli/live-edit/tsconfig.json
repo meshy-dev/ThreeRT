@@ -5,5 +5,5 @@
     "lib": ["ES2024", "DOM", "DOM.Iterable"],
     "types": ["node"]
   },
-  "include": ["*.ts", "preview/*.ts", "bench/*.ts", "sample/rock-yard/src/*.ts", "sample/rock-yard/*.ts"]
+  "include": ["*.ts", "preview/*.ts", "bench/*.ts", "sample/*/src/*.ts", "sample/rock-yard/*.ts"]
 }

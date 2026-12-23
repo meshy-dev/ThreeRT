@@ -6,18 +6,26 @@
 import * as THREE from "three/webgpu";
 import { loadModel, type Model } from "../src/edit-model.ts";
 
-export interface Copy { id: string; asset: Asset; root: WeakRef<THREE.Object3D>; meshes: Map<string, WeakRef<THREE.Mesh>> }
+export interface Copy {
+  /** The asset's name and the copy's number. */
+  id: string; n: number; asset: Asset; root: WeakRef<THREE.Object3D>; meshes: Map<string, WeakRef<THREE.Mesh>>;
+  /** Meshes that show the shape of one of the others once more, such as a toon outline. */
+  echoes: { id: string; ref: WeakRef<THREE.Mesh> }[];
+}
 export interface Asset {
   /** The file's path in the project, or `code:` and a fingerprint for a mesh the game builds itself. */
   key: string; name: string; bytes: Uint8Array;
-  copies: Copy[];
+  copies: Copy[]; /** The last number a copy got. */ last: number;
   model(): Model;
+  /** A mesh the game builds in code. */
   made?: boolean;
+  /** A file that the game has inside its own code. The project has no GLB file for it yet. */
+  inside?: boolean;
 }
 /** A mesh the game built in code: how often its geometry had been written when it was first drawn, and which one of the
  *  meshes built the same way it is. */
 interface Handmade { ref: WeakRef<THREE.Mesh>; key: string; n: number; version: number }
-export interface Tag { asset: Asset; mesh?: number; primitive: number; node?: number; copy?: Copy }
+export interface Tag { asset: Asset; mesh?: number; primitive: number; node?: number; copy?: Copy; echo?: boolean }
 
 export const partId = (t: Tag) => `${t.node}/${t.primitive}`;
 const isMesh = (o: THREE.Object3D): o is THREE.Mesh => !!(o as THREE.Mesh).isMesh;
@@ -31,6 +39,8 @@ export class Tracker {
   readonly mixers = new Set<WeakRef<THREE.AnimationMixer>>();
   private readonly tags = new WeakMap<THREE.Object3D, Tag>();
   private readonly geometries = new WeakMap<THREE.BufferGeometry, Tag>();
+  /** Which file a bone came with. */
+  private readonly bones = new WeakMap<THREE.Object3D, Asset>();
   /** The geometry as the game made it, for one that an edit made. */
   original: (g: THREE.BufferGeometry) => THREE.BufferGeometry = g => g;
   /** The meshes the game built in code, in the order they came on screen, and those not drawn yet. */
@@ -93,6 +103,8 @@ export class Tracker {
       const tag = tracker.tags.get(source);
       // While the file is still loading, the clone belongs to another node than its original.
       if (tag && !tracker.quiet) tracker.tags.set(this, tag.copy ? { ...tag } : { ...tag, node: undefined });
+      const owner = tracker.bones.get(source);
+      if (owner) tracker.bones.set(this, owner);
       if (!tracker.cloning && !tracker.quiet) tracker.unnumbered.add(this);
       return this;
     };
@@ -164,6 +176,7 @@ export class Tracker {
         // The plugin runs inside this call. The rest of the loading does not need `loading` any more.
         return parse.call(this, data, path, (gltf: any) => {
           const roots: THREE.Object3D[] = gltf.scenes?.length ? gltf.scenes : [gltf.scene];
+          for (const r of roots) r.traverse(o => { if ((o as THREE.Bone).isBone) tracker.bones.set(o, asset); });
           tracker.number(asset, roots);
           onLoad(gltf);
         }, onError);
@@ -172,9 +185,12 @@ export class Tracker {
   }
 
   private asset(url: string | undefined, bytes: Uint8Array): Asset {
-    const key = url ? decodeURIComponent(new URL(url, location.href).pathname).slice(1) : "data:" + fingerprint(bytes);
+    const key = url ? decodeURIComponent(new URL(url, location.href).pathname).slice(1) : "code:Model-" + fingerprint(bytes);
     let asset = this.assets.get(key);
-    if (!asset) this.assets.set(key, asset = this.newAsset(key, key.replace(/^.*\//, "").replace(/\.glb$/i, ""), bytes));
+    if (!asset) {
+      this.assets.set(key, asset = this.newAsset(key, url ? key.replace(/^.*\//, "").replace(/\.glb$/i, "") : "Model", bytes));
+      asset.inside = !url;
+    }
     return asset;
   }
 
@@ -182,7 +198,26 @@ export class Tracker {
     let model: Model | undefined;
     // The loader's buffer is the game's. Take a copy, in case the game reuses it.
     const own = bytes.slice();
-    return { key, name, bytes: own, copies: [], model: () => model ??= loadModel(own) };
+    return { key, name, bytes: own, copies: [], last: 0, model: () => model ??= loadModel(own) };
+  }
+
+  /** Whether a mesh moves with the bones of another file, as armour does on its wearer. */
+  foreign(mesh: THREE.Mesh): boolean {
+    const owner = this.bones.get((mesh as THREE.SkinnedMesh).skeleton?.bones[0]);
+    return !!owner && owner !== this.tags.get(mesh)?.asset;
+  }
+
+  private newCopy(asset: Asset, root: THREE.Object3D, n = asset.last + 1): Copy {
+    asset.last = Math.max(asset.last, n);
+    // A game that spawns all the time leaves many behind.
+    if (asset.copies.length >= 64 && Math.log2(asset.copies.length) % 1 === 0) asset.copies = asset.copies.filter(c => [...c.meshes.values()].some(r => r.deref()));
+    return { id: `${asset.name}#${n}`, n, asset, root: new WeakRef(root), meshes: new Map(), echoes: [] };
+  }
+
+  private join(o: THREE.Mesh, t: Tag, copy: Copy) {
+    this.meet(o);
+    this.tags.set(o, { ...t, copy });
+    if (t.echo) copy.echoes.push({ id: partId(t), ref: new WeakRef(o) }); else copy.meshes.set(partId(t), new WeakRef(o));
   }
 
   private tagMesh(o: THREE.Object3D, asset: Asset, mesh: number) {
@@ -199,14 +234,12 @@ export class Tracker {
   }
 
   /** Makes one copy of everything under the roots that came from this asset and has no number yet. */
-  private number(asset: Asset, roots: THREE.Object3D[], n = asset.copies.length + 1) {
-    const copy: Copy = { id: `${asset.name}#${n}`, asset, root: new WeakRef(roots[0]), meshes: new Map() };
+  private number(asset: Asset, roots: THREE.Object3D[], n?: number) {
+    const copy = this.newCopy(asset, roots[0], n);
     for (const root of roots) root.traverse(o => {
       const t = this.tags.get(o);
       if (t?.asset !== asset || !isMesh(o)) return;
-      this.meet(o);
-      this.tags.set(o, { ...t, copy });
-      copy.meshes.set(partId(t), new WeakRef(o));
+      this.join(o, t, copy);
       const known = this.geometries.get(o.geometry);
       if (known && known.node === undefined) this.geometries.set(o.geometry, { ...known, node: t.node });
     });
@@ -221,15 +254,20 @@ export class Tracker {
     root.traverse(o => {
       const t = this.tags.get(o);
       if (!t?.copy || !isMesh(o)) return;
+      if (t.asset.made) {
+        // Counted when it is drawn, like every other mesh the game builds.
+        this.tags.delete(o);
+        this.meet(o);
+        this.undrawn.push(new WeakRef(o));
+        return;
+      }
       let copy = fresh.get(t.copy);
       if (!copy) {
-        copy = { id: `${t.asset.name}#${t.asset.copies.length + 1}`, asset: t.asset, root: new WeakRef(root), meshes: new Map() };
+        copy = this.newCopy(t.asset, root);
         t.asset.copies.push(copy);
         fresh.set(t.copy, copy);
       }
-      this.meet(o);
-      this.tags.set(o, { ...t, copy });
-      copy.meshes.set(partId(t), new WeakRef(o));
+      this.join(o, t, copy);
     });
     for (const copy of fresh.values()) this.onCopy(copy);
   }
@@ -239,8 +277,9 @@ export class Tracker {
     if (this.unnumbered.delete(o)) this.numberClones(o);
     if (!isMesh(o) || this.met.has(o)) return;
     this.meet(o);
-    const known = this.geometries.get(o.geometry);
-    if (known && !this.tags.has(o)) {
+    const known = this.geometries.get(o.geometry), on = o.parent && this.tags.get(o.parent);
+    if (known && on?.copy && on.asset === known.asset && on.mesh === known.mesh && on.primitive === known.primitive) this.join(o, { ...on, echo: true }, on.copy);
+    else if (known && !this.tags.has(o)) {
       this.tags.set(o, { ...known });
       this.number(known.asset, [o]);
     } else if (!known) this.undrawn.push(new WeakRef(o));
@@ -265,7 +304,7 @@ export class Tracker {
 
   private count(mesh: THREE.Mesh): Handmade | undefined {
     if (this.tags.has(mesh) || !mesh.geometry.getAttribute("position")?.count) return;
-    const key = this.madeKey(mesh), n = (this.counts.get(key) ?? 0) + 1, version = versionOf(mesh), made = { ref: new WeakRef(mesh), key, n, version };
+    const key = this.madeKey(mesh), n = (this.counts.get(key) ?? 0) + 1, version = versionOf(this.original(mesh.geometry)), made = { ref: new WeakRef(mesh), key, n, version };
     this.counts.set(key, n);
     this.handmade.push(made);
     if (this.handmade.length > 2048 && Math.log2(this.handmade.length) % 1 === 0) this.handmade = this.handmade.filter(h => h.ref.deref());
@@ -277,13 +316,13 @@ export class Tracker {
   private entry(mesh: THREE.Mesh) { return this.handmade.find(h => h.ref.deref() === mesh); }
 
   /** Whether the game has changed the shape of a mesh it built since it first drew it. */
-  reshaped(mesh: THREE.Mesh): boolean { const h = this.entry(mesh); return !!h && versionOf(mesh) > h.version; }
+  reshaped(mesh: THREE.Mesh): boolean { const h = this.entry(mesh); return !!h && versionOf(this.original(mesh.geometry)) > h.version; }
 
   /** The code-built meshes with edits that have not turned up. */
   missing(): string[] { return [...this.wanted.keys()].filter(k => !this.assets.has(k)); }
 
   private madeKey(mesh: THREE.Mesh): string {
-    const g = mesh.geometry, version = versionOf(mesh), known = this.prints.get(g), position = g.getAttribute("position");
+    const g = this.original(mesh.geometry), version = versionOf(g), known = this.prints.get(g), position = g.getAttribute("position");
     let print = known && known.version === version ? known.print : "";
     if (!print) {
       const { array } = position as THREE.BufferAttribute & { array: Float32Array };
@@ -321,7 +360,7 @@ export class Tracker {
 }
 
 /** Every write to a vertex buffer raises its version. */
-const versionOf = (mesh: THREE.Mesh) => { const p = mesh.geometry.getAttribute("position") as any; return (p?.data ?? p)?.version ?? 0; };
+const versionOf = (g: THREE.BufferGeometry) => { const p = g.getAttribute("position") as any; return (p?.data ?? p)?.version ?? 0; };
 
 /** Whether an object is a scene's, however deep. */
 export function within(o: THREE.Object3D, scene: THREE.Object3D): boolean {

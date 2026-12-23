@@ -141,7 +141,7 @@ export class Driver {
     return [...this.live.tracker.assets.values()].map(asset => ({
       key: asset.key, name: asset.name, copies: asset.copies.map(c => ({
         id: c.id, meshes: [...c.meshes].map(([part, ref]) => {
-          const m = ref.deref(), material = m?.material as THREE.MeshStandardMaterial | undefined, g = m?.geometry;
+          const m = ref.deref(), material = m && this.live.swapper.materialOf(m) as unknown as THREE.MeshStandardMaterial, g = m?.geometry;
           return m && { part, vertices: g!.attributes.position.count, position: print(g!.attributes.position as THREE.BufferAttribute), normal: print(g!.attributes.normal as THREE.BufferAttribute), color: print(g!.attributes.color as THREE.BufferAttribute),
             index: print(g!.index), attributes: Object.keys(g!.attributes), uuid: g!.uuid, geometry: g!.id, material: material?.uuid, base: material?.color?.getHexString(), roughness: material?.roughness, metalness: material?.metalness,
             glow: [material?.emissive?.getHexString(), material?.emissiveIntensity], tangent: print(g!.attributes.tangent as THREE.BufferAttribute), bones: (m as unknown as THREE.SkinnedMesh).skeleton?.bones[0].matrix.elements.map(v => Math.round(v * 1e5)) };

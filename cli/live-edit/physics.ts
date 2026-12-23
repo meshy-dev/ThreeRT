@@ -12,7 +12,7 @@ export class Colliders {
   /** The game uses a physics library this can follow. */
   known = false;
   private rapier: any;
-  private readonly all: Known[] = [];
+  private all: Known[] = [];
   private readonly ties = new Map<object, Tie>();
 
   watch(module: any) {
@@ -20,10 +20,10 @@ export class Colliders {
     if (!rapier?.World) return;
     this.rapier = rapier;
     this.known = true;
-    const { all } = this, proto = rapier.World.prototype, create = proto.createCollider;
+    const own = this, proto = rapier.World.prototype, create = proto.createCollider;
     proto.createCollider = function (this: unknown, desc: any, parent: unknown) {
       const collider = create.call(this, desc, parent);
-      all.push({ collider, shape: desc.shape, world: this });
+      own.all.push({ collider, shape: desc.shape, world: this });
       return collider;
     };
   }
@@ -38,8 +38,13 @@ export class Colliders {
       return { copy, meshes, was: meshes.map(m => before.get(m) ?? m.geometry) };
     }).filter(g => g.meshes.length);
     let changed = 0;
+    // Asking a collider of a world that the game has freed throws.
+    this.all = this.all.filter(k => {
+      try { if (k.collider.isValid()) return true; } catch { /* gone with its world */ }
+      this.ties.delete(k.collider);
+      return false;
+    });
     for (const k of this.all) {
-      if (!k.collider.isValid?.()) { this.ties.delete(k.collider); continue; }
       let tie = this.ties.get(k.collider);
       if (!tie) { tie = this.tie(k, groups); if (tie) this.ties.set(k.collider, tie); }
       if (!tie || !copies.includes(tie.copy)) continue;

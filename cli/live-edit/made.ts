@@ -3,7 +3,7 @@ import * as THREE from "three/webgpu";
 import { GlbWriter, type Gltf } from "../src/edit-glb.ts";
 
 const NAMES: Record<string, [string, string]> = {
-  position: ["POSITION", "VEC3"], normal: ["NORMAL", "VEC3"], tangent: ["TANGENT", "VEC4"], uv: ["TEXCOORD_0", "VEC2"], uv1: ["TEXCOORD_1", "VEC2"],
+  position: ["POSITION", "VEC3"], normal: ["NORMAL", "VEC3"], tangent: ["TANGENT", "VEC4"], color: ["COLOR_0", "VEC4"], uv: ["TEXCOORD_0", "VEC2"], uv1: ["TEXCOORD_1", "VEC2"],
 };
 
 /** Why a mesh can't become an asset, in words for the player. `reshaped`: the game has moved its vertices since it was
@@ -11,6 +11,7 @@ const NAMES: Record<string, [string, string]> = {
 export function cannotSave(mesh: THREE.Mesh, reshaped = false): string | undefined {
   const g = mesh.geometry, position = g.getAttribute("position") as THREE.BufferAttribute | undefined;
   if (Array.isArray(mesh.material)) return "it has several materials on one mesh, which can't be edited yet";
+  if ((mesh as unknown as THREE.BatchedMesh).isBatchedMesh) return "the game draws many shapes as one, which can't be edited yet";
   if (!position?.count || (mesh as unknown as { isSprite?: boolean }).isSprite) return "it has no ordinary surface";
   if (position.usage === THREE.DynamicDrawUsage || reshaped) return "the game reshapes it while it runs";
   if (g.drawRange.count !== Infinity) return "the game draws only some of its surface";
@@ -31,9 +32,10 @@ export function saveMesh(mesh: THREE.Mesh): Uint8Array {
   const primitive = w.json.meshes![0].primitives[0];
   for (const [key, [semantic, type]] of Object.entries(NAMES)) {
     const a = g.getAttribute(key);
-    if (!a) continue;
-    const out = new Float32Array(a.count * a.itemSize);
-    for (let i = 0; i < a.count; i++) for (let k = 0; k < a.itemSize; k++) out[i * a.itemSize + k] = a.getComponent(i, k);
+    // Colours that the material does not show are not the object's.
+    if (!a || (key === "color" && !m.vertexColors)) continue;
+    const size = key === "color" ? 4 : a.itemSize, out = new Float32Array(a.count * size).fill(1);
+    for (let i = 0; i < a.count; i++) for (let k = 0; k < a.itemSize; k++) out[i * size + k] = a.getComponent(i, k);
     primitive.attributes[semantic] = w.add(out, type, { target: 34962, bounds: key === "position" });
   }
   if (g.index) primitive.indices = w.add(g.attributes.position.count < 65535 ? Uint16Array.from(g.index.array) : Uint32Array.from(g.index.array), "SCALAR", { target: 34963 });

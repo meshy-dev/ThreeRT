@@ -59,6 +59,8 @@ export class LiveEdit {
     for (const m of modules.physics ?? []) this.colliders.watch(m);
     this.stage.install();
     this.stage.onDraw = scene => this.beforeDraw(scene);
+    this.stage.onRedraw = () => this.swapper.wear();
+    this.stage.onDrawn = () => this.swapper.undress();
     link.onMessage = m => this.message(m);
     this.input = new InputGate(() => this.panel?.root, { toggle: () => this.toggle(), now: () => clock.now(), handle: (e, onPanel) => this.event(e, onPanel) });
     this.panel = new Panel({
@@ -253,7 +255,7 @@ export class LiveEdit {
     return this.tracker.silently(() => {
       const change = this.swapper.prepareChange(asset, steps), build = realNow() - from;
       change.show();
-      return { build, notes: change.notes };
+      return { build, notes: [...change.notes, ...this.troubles.splice(0)] };
     });
   }
 
@@ -261,24 +263,31 @@ export class LiveEdit {
    *  on: earlier, the game's own set-up code would work on an edited object. */
   private beforeDraw(scene: THREE.Scene) {
     const { tracker, swapper } = this;
+    swapper.undress();
     tracker.settle(scene);
-    const assets = swapper.disturbed(tracker.fresh());
-    for (const c of swapper.waiting) if (inScene(c, scene)) { swapper.waiting.delete(c); assets.add(c.asset); }
+    swapper.whiten(tracker.fresh());
+    const assets = swapper.disturbed(this.clock.now()), saved = new Set<Asset>();
+    for (const c of swapper.waiting) if (inScene(c, scene)) { swapper.waiting.delete(c); assets.add(c.asset); saved.add(c.asset); }
     for (const asset of assets) {
       const state = this.states.get(asset.key);
       if (state) try { this.show(asset, state.steps); } catch (e) {
-        // Nothing is lost: the edit stays in the project, and the panel says what is wrong.
-        this.link.send({ t: "refused", key: asset.key, version: state.version, message: (e as Error).message });
+        // Nothing is lost: the edit stays in the project, and the panel says what is wrong. A shape that the game puts
+        // there for a while is no fault.
+        if (saved.has(asset)) this.link.send({ t: "refused", key: asset.key, version: state.version, message: (e as Error).message });
       }
     }
-    swapper.follow();
+    swapper.wear();
   }
+
+  /** What went wrong beside the edit itself. */
+  private readonly troubles: string[] = [];
 
   private reshape(list: { mesh: THREE.Mesh; before: THREE.BufferGeometry }[]) {
     const before = new Map(list.map(l => [l.mesh, l.before])), copies = new Set<Copy>();
     for (const { mesh } of list) { const c = this.tracker.tag(mesh)?.copy; if (c) copies.add(c); }
     const [first] = copies;
-    if (first) this.followed += this.colliders.follow([...copies], before, first.asset.copies);
+    // The edit is on screen by now, and stays there whatever the physics library says.
+    if (first) try { this.followed += this.colliders.follow([...copies], before, first.asset.copies); } catch (e) { this.troubles.push(`Its collision shape stays as it was: ${(e as Error).message ?? e}`); }
   }
 
   // ------------------------------------------------------------------------------------------ sliders

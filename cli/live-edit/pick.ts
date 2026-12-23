@@ -32,6 +32,24 @@ function upOf(toWorld: number[], loose: boolean): Vec3 {
   return up.map(v => Math.round(v * 1e5) / 1e5) as Vec3;
 }
 
+/** A ray through a point of a camera's picture, from (0, 0) at the bottom left to (1, 1). */
+function rayAt(camera: THREE.Camera, u: number, v: number): THREE.Raycaster {
+  const ray = new THREE.Raycaster();
+  camera.updateMatrixWorld();
+  ray.setFromCamera(new THREE.Vector2(u * 2 - 1, v * 2 - 1), camera as THREE.PerspectiveCamera);
+  return ray;
+}
+
+/** The pictures that a material shows, also those in its shader nodes. */
+function texturesOf(material: THREE.Material): Set<unknown> {
+  const out = new Set<unknown>();
+  for (const value of Object.values(material ?? {}) as any[]) {
+    if (value?.isTexture) out.add(value);
+    else if (value?.isNode) value.traverse?.((n: any) => { if (n.value?.isTexture) out.add(n.value); });
+  }
+  return out;
+}
+
 const NOTHING = "There is nothing here. Click an object.";
 
 export class Picker {
@@ -43,22 +61,21 @@ export class Picker {
    *  there can be edited. */
   pick(views: View[], x: number, y: number): Picked | string {
     let why: string | undefined;
-    for (const [i, view] of [...views.entries()].reverse()) {
+    const shown = views.filter(v => v.area);
+    for (const [i, view] of [...shown.entries()].reverse()) {
       const { camera, renderer } = view, area = view.area!, box = renderer.domElement.getBoundingClientRect();
       const u = ((x - box.left) / (box.width || innerWidth) - area.x) / area.z, v = ((y - box.top) / (box.height || innerHeight) - area.y) / area.w;
       if (!(u >= 0 && u <= 1 && v >= 0 && v <= 1)) continue;
-      const ray = new THREE.Raycaster();
-      camera.updateMatrixWorld();
-      ray.setFromCamera(new THREE.Vector2(u * 2 - 1, 1 - v * 2), camera as THREE.PerspectiveCamera);
-      const found = this.along(ray, view, i > 0);
+      const found = this.along(rayAt(camera, u, 1 - v), view, i > 0, views);
       if (found !== NOTHING && typeof found !== "string") return found;
       if (found !== NOTHING) why ??= found;
     }
     return why ?? NOTHING;
   }
 
-  /** The first thing on a ray. What is see-through in an overlay, such as a vignette, lets the click pass. */
-  along(ray: THREE.Raycaster, view: View, overlay = false): Picked | string {
+  /** The first thing on a ray. What is see-through in an overlay, such as a vignette, lets the click pass, and a surface
+   *  that shows the picture of another scene leads there. */
+  along(ray: THREE.Raycaster, view: View, overlay = false, views: View[] = []): Picked | string {
     const { camera, scene } = view;
     ray.layers.mask = camera.layers.mask;
     const meshes: THREE.Object3D[] = [];
@@ -77,6 +94,8 @@ export class Picker {
       return m.visible !== false && !(m.transparent && (overlay || m.opacity < 0.05));
     });
     if (!hit) return NOTHING;
+    const pictures = texturesOf((hit.object as THREE.Mesh).material as THREE.Material), behind = views.find(v => v !== view && v.target?.textures.some(t => pictures.has(t)));
+    if (behind && hit.uv) return this.along(rayAt(behind.camera, hit.uv.x, hit.uv.y), behind, false, views.filter(v => v !== view && v !== behind));
     return this.describe(hit, view);
   }
 
@@ -94,6 +113,7 @@ export class Picker {
     try { model = asset.model(); } catch (e) { return `${asset.name} can't be edited: ${(e as Error).message}`; }
     const part = model.parts.find(p => p.id === id), why = this.swapper.refusal(mesh, part);
     if (why || !part) return `${label} can't be edited: ${why}.`;
+    if (asset.inside) { asset.inside = false; made = toBase64(asset.bytes); }
     const matrix = (m: THREE.Mesh, at?: THREE.Matrix4) => assetToWorld(m, part.toAsset, this.swapper.fit(m, part) ?? new THREE.Matrix4(), at);
     // One of many instances stands somewhere else than its mesh.
     const many = (mesh as unknown as THREE.InstancedMesh).isInstancedMesh ? mesh as unknown as THREE.InstancedMesh : undefined, stands = mesh.matrixWorld.clone();
@@ -136,7 +156,7 @@ export class Picker {
     return {
       scene, asset, copy: copy!, mesh, made,
       place: { up, ups, at: at.map(round) as Vec3, facing: normalize([flat.x, flat.y, flat.z]).map(round) as Vec3, right: direction(right).map(round) as Vec3, away: direction(away).map(round) as Vec3,
-        seed: 1 + asset.copies.indexOf(copy!) * 37, ...(within ? { within } : {}) },
+        seed: 1 + (copy!.n - 1) * 37, ...(within ? { within } : {}) },
       clicked: { part: part.name, height: Math.round(Math.min(1, Math.max(0, height)) * 100) / 100, facing: world.y > 0.6 ? "top" : world.y < -0.6 ? "bottom" : "side",
         size: size.toArray().map(s => Math.round(s * 100) / 100) as Vec3, textured: !!material.map, animated: skinned, copy: copy!.id, copies: copies.length, ...(many && many.count > 1 ? { together: many.count } : {}) },
     };

@@ -1,10 +1,11 @@
 // Puts an edited asset into the running game. The game keeps its own Mesh objects, so its references, animations and
-// parents stay as they are; only the geometry and a few material values change under them.
+// parents stay as they are; only the geometry changes under them. No edit is written to its materials: an edited look
+// is worn while a picture is drawn and taken off again, so whatever the game does to a material goes on working.
 //
 // A new geometry has the same attributes in the same formats as the old one. The renderer then reuses its compiled
 // shaders and the new shape shows in the next frame, in shadows and reflections too.
 import * as THREE from "three/webgpu";
-import { aboveBones, unstretched, type Look, type Model, type Part } from "../src/edit-model.ts";
+import { aboveBones, unstretched, type Look, type Model, type Part, type Vec3 } from "../src/edit-model.ts";
 import { applies, evaluate, variant, type Result, type Step, type StepCache } from "../src/edit-plan.ts";
 import { partId, type Asset, type Copy, type Tracker } from "./track.ts";
 
@@ -12,13 +13,27 @@ type Numbers = Float32Array | Uint8Array | Uint16Array | Uint32Array | Int8Array
 type AnyMaterial = THREE.Material & Record<string, any>;
 /** What the game gave a mesh, before any edit. `fit` takes the file's vertices to the game's, if it moved them. */
 interface Home { geometry: THREE.BufferGeometry; material: AnyMaterial; fit?: THREE.Matrix4 }
+/** The material values an edit changes: what they were when it was worked out, and what they are to be. Meshes that
+ *  look the same share one. `clones`: the game's materials with these values. */
+interface Outfit { base: AnyMaterial; was: Record<string, unknown>; values: Record<string, unknown>; clones: Map<AnyMaterial, { clone: AnyMaterial; version: number }> }
+/** What an edit has put on a mesh: a shape in place of the game's `from`, and a look. */
+interface Put {
+  from?: THREE.BufferGeometry; geometry?: THREE.BufferGeometry; outfit?: Outfit;
+  /** A shape that the game has put there since and that can't be edited, how many there were in a row, and when. */
+  left?: THREE.BufferGeometry; again: number; when: number;
+  /** The look that the game has changed to since, and from when on. */
+  other?: string; since: number;
+}
 interface Built extends Result { key: string; geometries: Map<string, THREE.BufferGeometry>; used: number }
 /** What one mesh is to look like. */
-interface Dress { mesh: THREE.Mesh; home: Home; geometry: THREE.BufferGeometry; part: Part; was: Part }
+interface Dress { mesh: THREE.Mesh; home: Home; geometry: THREE.BufferGeometry; part: Part; was: Part; /** It shows the shape only, like an outline. */ plain?: boolean; /** Its bones are another asset's. */ foreign?: boolean }
 /** An edit that is ready to show. `notes`: what this game keeps from showing, in words for the player. */
 export interface Change { asset: Asset; steps: Step[]; warnings: Result["warnings"]; notes: string[]; show(): void; models: Map<Copy, Model> }
 
 const WHITE = "liveEditWhite";
+/** How long the game has to leave another look on, in its own milliseconds, before the edit goes onto that one. A hit
+ *  flash is over by then. */
+const STAYS = 500;
 
 /** Geometries whose object is shown larger or smaller through its bones: what takes their vertices to the size on
  *  screen, and the scale in the asset's space. */
@@ -34,10 +49,11 @@ export function vertexOf(g: THREE.BufferGeometry, i: number, out: THREE.Vector3)
  *  bone goes on working, because the matrix is added when three.js puts the bone's own together. */
 const grown = new WeakMap<THREE.Object3D, THREE.Matrix4>();
 function growBones(mesh: THREE.SkinnedMesh, matrix: THREE.Matrix4 | undefined) {
-  const tops = new Set<THREE.Object3D>();
-  for (const bone of mesh.skeleton?.bones ?? []) {
+  // Only bones of this skeleton: it can hang on a bone of something else, as a rider does on a horse.
+  const bones = new Set<THREE.Object3D>(mesh.skeleton?.bones ?? []), tops = new Set<THREE.Object3D>();
+  for (const bone of bones) {
     let top: THREE.Object3D = bone;
-    for (let at = bone.parent; at; at = at.parent) if ((at as THREE.Bone).isBone) top = at;
+    for (let at = bone.parent; at; at = at.parent) if (bones.has(at)) top = at;
     tops.add(top);
   }
   for (const top of tops) {
@@ -59,16 +75,18 @@ export class Swapper {
   onShape: (meshes: { mesh: THREE.Mesh; before: THREE.BufferGeometry }[]) => void = () => {};
   private readonly tracker: Tracker;
   private readonly homes = new WeakMap<THREE.Mesh, Home>();
-  private readonly madeFrom = new WeakMap<object, object>();
+  private readonly madeFrom = new WeakMap<THREE.BufferGeometry, THREE.BufferGeometry>();
   private readonly built = new Map<string, Built>();
   private readonly models = new WeakMap<THREE.BufferGeometry | Asset, { look: string; model: Model }>();
+  private readonly paints = new WeakMap<object, { version: number; color?: Float32Array }>();
   private readonly caches = new Map<string, StepCache>();
-  private readonly clones = new Map<string, AnyMaterial>();
-  /** The game's own values of the material fields an edit has overwritten. */
-  private readonly own = new WeakMap<AnyMaterial, Record<string, unknown>>();
   private readonly ids = new WeakMap<object, number>();
-  /** What the last show() put on each mesh, and how often the game has replaced it since. */
-  private readonly put = new WeakMap<THREE.Mesh, { geometry: THREE.BufferGeometry; material: unknown; again: number; when: number }>();
+  /** What the last show() left on each mesh. */
+  private readonly put = new WeakMap<THREE.Mesh, Put>();
+  /** The meshes that wear an edited look right now, with the game's own material. */
+  private worn: { mesh: THREE.Mesh; own: AnyMaterial; clone: AnyMaterial }[] = [];
+  /** Materials nobody wears any more. */
+  private old: AnyMaterial[] = [];
   private round = 0;
   /** Copies the game is still setting up. They keep their own look until they are drawn. */
   readonly waiting = new Set<Copy>();
@@ -77,22 +95,13 @@ export class Swapper {
 
   constructor(tracker: Tracker) {
     this.tracker = tracker;
-    tracker.original = g => (this.madeFrom.get(g) ?? g) as THREE.BufferGeometry;
-    // A material the game clones starts from the game's own values, not from an edit's.
-    const swapper = this, proto = THREE.Material.prototype, { clone } = proto;
-    proto.clone = function (this: AnyMaterial) {
-      const made = clone.call(this) as AnyMaterial, own = swapper.own.get(this);
-      for (const [name, value] of Object.entries(own ?? {})) if ((value as THREE.Color)?.isColor) made[name].copy(value); else made[name] = value;
-      return made as never;
-    };
+    tracker.original = g => this.madeFrom.get(g) ?? g;
   }
 
   private id(o: object) { let n = this.ids.get(o); if (!n) this.ids.set(o, n = this.nextId++); return n; }
 
-  /** Gives a freshly loaded mesh plain vertex buffers and white vertex colours, so a later edit that paints it needs no
-   *  new shader. Runs before the game sees the mesh. */
-  prepare(mesh: THREE.Mesh) {
-    const { geometry } = mesh, material = mesh.material as AnyMaterial;
+  /** Gives a freshly loaded mesh plain vertex buffers. Runs before the game sees the mesh. */
+  prepare({ geometry }: THREE.Mesh) {
     for (const [name, a] of Object.entries(geometry.attributes) as [string, any][]) {
       if (!a.isInterleavedBufferAttribute && (name !== "position" || a.array instanceof Float32Array)) continue;
       const out = new Float32Array(a.count * a.itemSize), Kind = a.isInterleavedBufferAttribute ? a.data.array.constructor : a.array.constructor;
@@ -100,26 +109,40 @@ export class Swapper {
       for (let i = 0; i < a.count; i++) for (let k = 0; k < a.itemSize; k++) out[i * a.itemSize + k] = a.getComponent(i, k);
       geometry.setAttribute(name, new THREE.BufferAttribute(integer ? Kind.from(out) : out, a.itemSize));
     }
-    if (geometry.hasAttribute("color") || Array.isArray(mesh.material) || !(material as AnyMaterial).isMeshStandardMaterial) return;
-    geometry.setAttribute("color", new THREE.BufferAttribute(new Float32Array(geometry.attributes.position.count * 4).fill(1), 4));
-    geometry.userData[WHITE] = true;
-    if (!material.vertexColors) { material.vertexColors = true; material.needsUpdate = true; }
+  }
+
+  /** Gives meshes of a file white vertex colours right before they are first drawn, so a later edit that paints them
+   *  needs no new shader. Earlier, they would be in the way of code that joins geometries. */
+  whiten(meshes: THREE.Mesh[]) {
+    for (const mesh of meshes) {
+      const { geometry } = mesh, material = mesh.material as AnyMaterial, tag = this.tracker.tag(mesh);
+      if (!tag?.copy || tag.asset.made || geometry.hasAttribute("color") || !material?.isMeshStandardMaterial) continue;
+      geometry.setAttribute("color", new THREE.BufferAttribute(new Float32Array(geometry.attributes.position.count * 4).fill(1), 4));
+      geometry.userData[WHITE] = true;
+      if (!material.vertexColors) { material.vertexColors = true; material.needsUpdate = true; }
+    }
   }
 
   /** The state of a mesh as the game made it. A clone of an edited mesh finds the way back to the original's. */
   home(mesh: THREE.Mesh): Home {
     let home = this.homes.get(mesh);
-    const geometry = (this.madeFrom.get(mesh.geometry) ?? mesh.geometry) as THREE.BufferGeometry;
-    const material = (this.madeFrom.get(mesh.material as object) ?? mesh.material) as AnyMaterial;
+    const geometry = this.madeFrom.get(mesh.geometry) ?? mesh.geometry, material = mesh.material as AnyMaterial;
     // The game has put something else on the mesh since: that is the new original.
     if (!home || home.geometry !== geometry || home.material !== material) this.homes.set(mesh, home = { geometry, material });
     return home;
+  }
+
+  /** The look that an edit starts from. In the middle of a hit flash, that is the one from before. */
+  private rest(mesh: THREE.Mesh): { base: AnyMaterial; look: AnyMaterial } {
+    const base = mesh.material as AnyMaterial, { outfit, other, since } = this.put.get(mesh) ?? {};
+    return outfit && other !== undefined && since !== Infinity ? { base: outfit.base, look: Object.assign(Object.create(outfit.base), outfit.was) } : { base, look: base };
   }
 
   /** Why this mesh can't be edited, in words for the player. */
   refusal(mesh: THREE.Mesh, part: Part | undefined): string | undefined {
     const { geometry, material } = this.home(mesh), position = geometry.getAttribute("position");
     if (Array.isArray(material)) return "it has several materials on one mesh, which can't be edited yet";
+    if ((mesh as unknown as THREE.BatchedMesh).isBatchedMesh) return "the game draws many shapes as one, which can't be edited yet";
     if (!position || position.itemSize !== 3) return "it has no ordinary surface";
     if (!part) return "this part of the file is stored in a way that can't be edited yet";
     if ((position as THREE.BufferAttribute).usage === THREE.DynamicDrawUsage) return "the game reshapes it while it runs";
@@ -139,39 +162,38 @@ export class Swapper {
   /** The asset as the engine should see it in this copy: the file's shape with the materials the game shows. */
   private model(copy: Copy): { model: Model; key: string } {
     const { asset } = copy, source = asset.model();
-    const looks = new Map<string, Look>(), extra = new Map<string, Part["rest"]>();
+    const looks = new Map<string, Look>(), extra = new Map<string, Part["rest"]>(), paints = new Map<string, Float32Array | undefined>();
     for (const [id, ref] of copy.meshes) {
       const mesh = ref.deref(), part = source.parts.find(p => p.id === id);
       if (!mesh || !part || Array.isArray(mesh.material)) continue;
-      const { geometry, material } = this.home(mesh), look = this.lookOf(material, part.look);
+      const { geometry } = this.home(mesh), material = this.rest(mesh).look, look = lookOf(material, part.look), whole = geometry.attributes.position?.count * 3 === part.position.length;
       if (look !== part.look) looks.set(id, look);
       const more = Object.entries(geometry.attributes).filter(([name]) => !BUILTIN.has(name) && !restOf(part, name));
-      if (more.length && geometry.attributes.position.count * 3 === part.position.length) {
-        extra.set(id, more.map(([name, a]) => ({ name: "game:" + name, array: floats(a as THREE.BufferAttribute), size: a.itemSize })));
-      }
+      if (more.length && whole) extra.set(id, more.map(([name, a]) => ({ name: "game:" + name, array: floats(a as THREE.BufferAttribute), size: a.itemSize })));
+      const paint = whole ? this.paint(geometry, material, part) : part.color;
+      if (paint !== part.color) paints.set(id, paint);
     }
-    if (!looks.size && !extra.size) return { model: source, key: asset.key };
-    const look = JSON.stringify([[...looks], [...extra.keys()]]), first = [...copy.meshes.values()][0]?.deref();
+    if (!looks.size && !extra.size && !paints.size) return { model: source, key: asset.key };
+    const look = JSON.stringify([[...looks], [...extra.keys()], [...paints].map(([id, c]) => [id, c && this.id(c)])]), first = [...copy.meshes.values()][0]?.deref();
     const at = first ? this.home(first).geometry : asset, known = this.models.get(at);
     if (known?.look === look) return { model: known.model, key: asset.key + this.id(known.model) };
-    const model: Model = { ...source, parts: source.parts.map(p => looks.has(p.id) || extra.has(p.id)
-      ? { ...p, look: looks.get(p.id) ?? p.look, rest: [...p.rest, ...extra.get(p.id) ?? []] } : p) };
+    const model: Model = { ...source, parts: source.parts.map(p => looks.has(p.id) || extra.has(p.id) || paints.has(p.id)
+      ? { ...p, look: looks.get(p.id) ?? p.look, rest: [...p.rest, ...extra.get(p.id) ?? []], color: paints.has(p.id) ? paints.get(p.id) : p.color } : p) };
     this.models.set(at, { look, model });
     return { model, key: asset.key + this.id(model) };
   }
 
-  /** What a material looks like without this tool's edits. */
-  private lookOf(material: AnyMaterial, file: Look): Look {
-    const own = this.own.get(material), get = (name: string) => own && name in own ? own[name] : material[name];
-    const color = get("color") as THREE.Color | undefined, emissive = get("emissive") as THREE.Color | undefined;
-    const near = (a: number, b: number) => Math.abs(a - b) < 1e-4;
-    const look: Look = { ...file };
-    if (color?.isColor && ![color.r, color.g, color.b].every((v, i) => near(v, file.color[i]))) look.color = [color.r, color.g, color.b];
-    if (typeof material.roughness === "number" && !near(get("roughness") as number, file.roughness)) look.roughness = get("roughness") as number;
-    if (typeof material.metalness === "number" && !near(get("metalness") as number, file.metalness)) look.metalness = get("metalness") as number;
-    if (emissive?.isColor && ![emissive.r, emissive.g, emissive.b].every((v, i) => near(v, file.emissive[i]))) look.emissive = [emissive.r, emissive.g, emissive.b];
-    if (typeof material.emissiveIntensity === "number" && !near(get("emissiveIntensity") as number, file.glow)) look.glow = get("emissiveIntensity") as number;
-    return Object.keys(look).every(k => look[k as keyof Look] === file[k as keyof Look]) ? file : look;
+  /** The vertex colours that show: the file's, the game's own, or none. */
+  private paint(geometry: THREE.BufferGeometry, material: AnyMaterial, part: Part): Float32Array | undefined {
+    const a = geometry.getAttribute("color") as THREE.BufferAttribute | undefined;
+    if (!a || geometry.userData[WHITE] || !material.vertexColors) return;
+    const known = this.paints.get(a), version = a.version ?? 0;
+    if (known?.version === version) return known.color;
+    const color = new Float32Array(a.count * 4).fill(1);
+    for (let i = 0; i < a.count; i++) for (let k = 0; k < a.itemSize; k++) color[i * 4 + k] = a.getComponent(i, k);
+    const same = part.color?.length === color.length && part.color.every((v, i) => Math.abs(v - color[i]) < 1 / 200) ? part.color : color;
+    this.paints.set(a, { version, color: same });
+    return same;
   }
 
   /** The asset as this copy shows it without edits. */
@@ -202,156 +224,145 @@ export class Swapper {
   /** Works out a list for every copy without touching the game. Throws when no copy can show it. */
   prepareChange(asset: Asset, steps: Step[]): Change {
     const source = asset.model(), warnings: Result["warnings"] = [], models = new Map<Copy, Model>(), notes = new Set<string>();
-    const plan: Dress[] = [], left = new Map<Copy, string>();
+    const plan: Dress[] = [], left = new Map<Copy, string>(), alone: THREE.Mesh[] = [];
     let edited = 0;
     for (const copy of asset.copies) {
       if (this.waiting.has(copy)) continue;
       const built = this.build(copy, steps), original = this.model(copy).model;
       models.set(copy, built?.model ?? original);
       for (const w of built?.warnings ?? []) if (!warnings.some(o => o.step === w.step && o.message === w.message)) warnings.push(w);
-      for (const [id, ref] of copy.meshes) {
+      for (const { id, ref, plain } of [...[...copy.meshes].map(([id, ref]) => ({ id, ref, plain: false })), ...copy.echoes.map(e => ({ ...e, plain: true }))]) {
         const mesh = ref.deref(), i = source.parts.findIndex(p => p.id === id);
         if (!mesh || i < 0) continue;
-        const home = this.home(mesh), was = original.parts[i], part = built?.model.parts[i] ?? was;
+        const home = this.home(mesh), was = original.parts[i], part = built?.model.parts[i] ?? was, foreign = this.tracker.foreign(mesh);
         let { geometry } = home;
         if (part !== was) {
           const why = this.refusal(mesh, source.parts[i]);
-          if (why) { left.set(copy, `${was.name} can't be edited: ${why}.`); this.settled(mesh); continue; }
-          const key = id + "/" + this.id(home.geometry);
-          geometry = built!.geometries.get(key) ?? this.geometry(home, part, was);
+          if (why) { if (!plain) left.set(copy, `${was.name} can't be edited: ${why}.`); alone.push(mesh); continue; }
+          const key = `${id}/${this.id(home.geometry)}${foreign ? "/foreign" : ""}`;
+          geometry = built!.geometries.get(key) ?? this.geometry(home, part, was, foreign);
           built!.geometries.set(key, geometry);
-          for (const n of unseen(home.material, part, was)) notes.add(n);
+          if (!plain) for (const n of unseen(home.material, part, was)) notes.add(n);
           edited++;
         }
-        plan.push({ mesh, home, geometry, part, was });
+        plan.push({ mesh, home, geometry, part, was, plain, foreign });
       }
     }
     // The game may break one crate of ten. The others can still change.
     if (left.size && !edited) throw new Error([...left.values()][0]);
     if (left.size) notes.add(`${left.size === 1 ? "One copy stays as it is" : `${left.size} copies stay as they are`}, because the game has reshaped ${left.size === 1 ? "it" : "them"}.`);
-    return { asset, steps, warnings, notes: [...notes], models, show: () => this.show(asset, steps, plan) };
+    return { asset, steps, warnings, notes: [...notes], models, show: () => this.show(asset, steps, plan, alone) };
   }
 
-  private show(asset: Asset, steps: Step[], plan: Dress[]) {
-    const reshaped: { mesh: THREE.Mesh; before: THREE.BufferGeometry }[] = [];
-    // One look for everything that shares a material: change the material itself, which keeps the game's references
-    // to it good. Several looks: the edited meshes get a material of their own.
-    const looks = new Map<AnyMaterial, Set<string>>(), key = (p: Dress) => dressKey(p.part, p.was);
-    for (const p of plan) (looks.get(p.home.material) ?? looks.set(p.home.material, new Set()).get(p.home.material)!).add(key(p));
-    const others = this.otherUsers(asset, new Set(looks.keys()));
-    for (const p of plan) {
-      const { mesh, home, geometry, part, was } = p, { material } = home;
-      if (mesh.geometry !== geometry) {
-        const before = mesh.geometry;
-        mesh.geometry = geometry;
-        const own = mesh as THREE.Mesh & { boundingBox?: unknown; boundingSphere?: unknown };
-        if ("boundingBox" in own) own.boundingBox = null;
-        if ("boundingSphere" in own) own.boundingSphere = null;
+  /** `alone`: meshes with a shape of the game's that can't be edited. They get the list once another one is there. */
+  private show(asset: Asset, steps: Step[], plan: Dress[], alone: THREE.Mesh[]) {
+    const news = JSON.stringify(this.shown.get(asset) ?? []) !== JSON.stringify(steps);
+    for (const mesh of alone) {
+      const put = this.put.get(mesh);
+      this.put.set(mesh, { again: 0, when: 0, since: 0, ...(news ? {} : put), left: mesh.geometry });
+    }
+    const reshaped: { mesh: THREE.Mesh; before: THREE.BufferGeometry }[] = [], outfits = new Map<string, Outfit>();
+    const had = new Set(plan.flatMap(p => this.put.get(p.mesh)?.outfit?.clones ?? [])), kept = new Set<Outfit["clones"]>();
+    for (const { mesh, home, geometry, part, was, plain, foreign } of plan) {
+      const { outfit: old, again = 0, when = 0 } = this.put.get(mesh) ?? {}, before = mesh.geometry;
+      if (before !== geometry) {
+        reshape(mesh, geometry);
         if (before.attributes.position !== geometry.attributes.position || stretches.get(before) !== stretches.get(geometry)) reshaped.push({ mesh, before });
       }
-      if ((mesh as THREE.SkinnedMesh).isSkinnedMesh) { const m = aboveBones(part); growBones(mesh as THREE.SkinnedMesh, m && new THREE.Matrix4().fromArray(m)); }
-      const wanted = key(p), shared = looks.get(material)!.size > 1 || others.has(material);
-      if (!shared || !wanted) {
-        if (!shared) this.dress(material, part, was);
-        else this.dress(material, was, was);
-        mesh.material = material;
-      } else {
-        const name = this.id(material) + wanted;
-        let clone = this.clones.get(name);
-        if (!clone) {
-          this.dress(material, was, was);
-          clone = this.tracker.silently(() => material.clone()) as AnyMaterial;
-          this.dress(clone, part, was);
-          this.madeFrom.set(clone, material);
-          this.clones.set(name, clone);
-          this.share(clone);
+      if ((mesh as THREE.SkinnedMesh).isSkinnedMesh && !foreign) { const m = aboveBones(part); growBones(mesh as THREE.SkinnedMesh, m && new THREE.Matrix4().fromArray(m)); }
+      const { base, look } = this.rest(mesh), values = plain ? {} : changes(look, part, was), names = Object.keys(values);
+      let outfit: Outfit | undefined;
+      if (names.length) {
+        const key = this.id(base) + lookKey(part, was);
+        outfit = outfits.get(key);
+        if (!outfit) {
+          // While a slider is dragged, the same materials get one value after another.
+          const clones = old && !kept.has(old.clones) ? old.clones : new Map();
+          kept.add(clones);
+          outfits.set(key, outfit = { base, was: Object.fromEntries(names.map(n => [n, look[n]?.isColor ? look[n].clone() : look[n]])), values, clones });
         }
-        mesh.material = clone;
       }
-      this.settled(mesh);
+      this.put.set(mesh, { from: home.geometry, geometry, outfit, again, when, since: 0 });
     }
+    for (const clones of had) if (!kept.has(clones)) for (const { clone } of clones.values()) this.old.push(clone);
     this.shown.set(asset, steps);
     if (reshaped.length) this.onShape(reshaped);
   }
 
-  private settled(mesh: THREE.Mesh) {
-    const { again = 0, when = 0 } = this.put.get(mesh) ?? {};
-    this.put.set(mesh, { geometry: mesh.geometry, material: mesh.material, again, when });
-  }
-
-  /** Which of these materials are also on meshes that are not this asset's. */
-  private otherUsers(asset: Asset, materials: Set<AnyMaterial>): Set<THREE.Material> {
-    const out = new Set<THREE.Material>();
-    for (const mesh of this.tracker.meshes()) {
-      if (this.tracker.tag(mesh)?.asset === asset) continue;
-      for (const m of [mesh.material ?? []].flat()) { const own = (this.madeFrom.get(m) ?? m) as AnyMaterial; if (materials.has(own)) out.add(own); }
+  /** The meshes that show an edit. */
+  private *edited(): Generator<[Asset, THREE.Mesh, Put]> {
+    for (const [asset, steps] of this.shown) if (steps.length) for (const copy of asset.copies) if (!this.waiting.has(copy)) {
+      for (const ref of [...copy.meshes.values(), ...copy.echoes.map(e => e.ref)]) { const mesh = ref.deref(), put = mesh && this.put.get(mesh); if (put) yield [asset, mesh, put]; }
     }
-    return out;
   }
 
-  /** Before every draw: the edited assets that need showing again, because the game has replaced something on one of
-   *  their meshes or put an edited material on something else. */
-  disturbed(fresh: THREE.Mesh[]): Set<Asset> {
+  /** Before every draw: the edited assets that need showing again, because the game has put something else on one of
+   *  their meshes. `now`: the game's time in milliseconds. */
+  disturbed(now: number): Set<Asset> {
     const out = new Set<Asset>(), round = ++this.round;
-    for (const [asset, steps] of this.shown) {
-      if (!steps.length) continue;
-      const mine = fresh.length ? new Set<unknown>() : undefined;
-      for (const copy of asset.copies) if (!this.waiting.has(copy)) for (const ref of copy.meshes.values()) {
-        const mesh = ref.deref(), put = mesh && this.put.get(mesh);
-        if (!put) continue;
-        mine?.add(put.material);
-        if (mesh.geometry === put.geometry && mesh.material === put.material) continue;
-        // A game that swaps shapes on every frame, as a flip book does, wins in the end.
+    for (const [asset, mesh, put] of this.edited()) {
+      const { geometry } = mesh, { outfit } = put;
+      if (geometry === put.from && geometry !== put.geometry) reshape(mesh, put.geometry!);
+      else if (geometry !== put.geometry && geometry !== put.left) {
+        // A game that makes a new shape on every frame wins in the end.
+        put.left = geometry;
         put.again = round - put.when > 100 ? 1 : put.again + 1;
         put.when = round;
         if (put.again <= 20) out.add(asset);
       }
-      if (mine && fresh.some(m => this.tracker.tag(m)?.asset !== asset && [m.material].flat().some(x => mine.has(x) && Object.keys(this.own.get(x as AnyMaterial) ?? {}).length))) out.add(asset);
+      const material = mesh.material as AnyMaterial;
+      if (!outfit || Array.isArray(material)) continue;
+      const names = Object.keys(outfit.was);
+      if (material === outfit.base && names.every(n => same(material[n], outfit.was[n]))) { put.other = undefined; continue; }
+      const other = this.id(material) + JSON.stringify(names.map(n => material[n]));
+      if (other !== put.other) { put.other = other; put.since = now; }
+      else if (now - put.since >= STAYS) { put.since = Infinity; out.add(asset); }
     }
     return out;
   }
 
-  /** Before every draw: an edited mesh with a material of its own still follows what the game does to the original. */
-  follow() { for (const clone of this.clones.values()) if (this.share(clone)) clone.needsUpdate = true; }
-
-  /** Gives a material everything of its original that the edit does not own, colours and textures as the same objects.
-   *  Returns whether more than numbers have changed. */
-  private share(clone: AnyMaterial): boolean {
-    const from = this.madeFrom.get(clone) as AnyMaterial, own = this.own.get(clone) ?? {};
-    let more = false;
-    for (const name of Object.keys(from)) {
-      if (name in own || from[name] === clone[name] || NOT_LOOK.has(name)) continue;
-      clone[name] = from[name];
-      more ||= typeof from[name] !== "number";
+  /** What a mesh is drawn with: the game's material, or one like it with the edit's values. A value that the game has
+   *  changed since the edit, for a hit flash or a flicker, is the game's. */
+  materialOf(mesh: THREE.Mesh): AnyMaterial {
+    const base = mesh.material as AnyMaterial, outfit = this.put.get(mesh)?.outfit;
+    if (!outfit || Array.isArray(base) || this.worn.some(w => w.mesh === mesh)) return base;
+    const { values, was, clones } = outfit, holds = new Set(Object.keys(values).filter(n => base[n] !== undefined && (n === "vertexColors" ? base === outfit.base : same(base[n], was[n]))));
+    if (!holds.size) return base;
+    let made = clones.get(base);
+    if (!made) clones.set(base, made = { clone: this.tracker.silently(() => base.clone()) as AnyMaterial, version: base.version });
+    const { clone } = made;
+    let anew = made.version !== base.version;
+    made.version = base.version;
+    // Everything else is the game's, colours and textures as the very same objects.
+    for (const name of Object.keys(base)) {
+      const value = holds.has(name) ? values[name] : base[name];
+      if (NOT_LOOK.has(name) || clone[name] === value) continue;
+      clone[name] = value;
+      anew ||= typeof value !== "number" && !(value as THREE.Color)?.isColor;
     }
-    return more;
+    if (anew) clone.needsUpdate = true;
+    return clone;
   }
 
-  /** Writes the look of an edited part on a material, and gives back every field the edit does not change. */
-  private dress(material: AnyMaterial, part: Part, was: Part) {
-    const own = this.own.get(material) ?? {}, want: Record<string, unknown> = {};
-    const { look } = part, old = was.look, differ = (a: number[], b: number[]) => a.some((v, i) => v !== b[i]);
-    if (differ(look.color, old.color)) want.color = new THREE.Color().setRGB(...look.color, THREE.LinearSRGBColorSpace);
-    if (look.roughness !== old.roughness) want.roughness = look.roughness;
-    if (look.metalness !== old.metalness) want.metalness = look.metalness;
-    if (differ(look.emissive, old.emissive)) want.emissive = new THREE.Color().setRGB(...look.emissive, THREE.LinearSRGBColorSpace);
-    if (look.glow !== old.glow) want.emissiveIntensity = look.glow;
-    if (part.color && !material.vertexColors) want.vertexColors = true;
-    if (own.vertexColors === false && part.color) want.vertexColors = true;
-    for (const name of new Set([...Object.keys(own), ...Object.keys(want)])) {
-      const value = name in want ? want[name] : own[name];
-      if (material[name] === undefined) continue;
-      if (name in want && !(name in own)) own[name] = material[name]?.isColor ? material[name].clone() : material[name];
-      if (material[name]?.isColor) material[name].copy(value); else material[name] = value;
-      if (name === "vertexColors") material.needsUpdate = true;
-      if (!(name in want)) delete own[name];
+  /** Puts the edited looks on for one picture. */
+  wear() {
+    this.undress();
+    const worn: typeof this.worn = [];
+    for (const [, mesh] of this.edited()) {
+      const own = mesh.material as AnyMaterial, clone = this.materialOf(mesh);
+      if (clone !== own) worn.push({ mesh, own, clone });
     }
-    this.own.set(material, own);
+    for (const { mesh, clone } of worn) mesh.material = clone;
+    this.worn = worn;
+  }
+
+  undress() {
+    for (const { mesh, own, clone } of this.worn.splice(0)) if (mesh.material === clone) mesh.material = own;
   }
 
   /** The edited part in the vertex formats the mesh already has. */
-  private geometry(home: Home, edited: Part, was: Part): THREE.BufferGeometry {
-    const old = home.geometry, fit = home.fit!, moved = !isIdentity(fit), part = unstretched(edited, was);
+  private geometry(home: Home, edited: Part, was: Part, foreign: boolean): THREE.BufferGeometry {
+    const old = home.geometry, fit = home.fit!, moved = !isIdentity(fit), part = foreign ? edited : unstretched(edited, was);
     return this.tracker.silently(() => {
       const out = new THREE.BufferGeometry(), attribute = (name: string, array: Numbers, size: number, normalized = false) => {
         const like = old.getAttribute(name) as THREE.BufferAttribute | undefined;
@@ -371,6 +382,7 @@ export class Swapper {
           if (part.tangent === was.tangent) { out.setAttribute(name, a); continue; }
           attribute(name, moved ? directions(part.tangent, new THREE.Matrix3().setFromMatrix4(fit), 4) : part.tangent, 4);
         } else if (name === "color") {
+          if (same && part.color === was.color) { out.setAttribute(name, a); continue; }
           const rgba = part.color ?? new Float32Array(part.position.length / 3 * 4).fill(1);
           attribute(name, a.itemSize === 4 ? as(a, rgba) : as(a, rgba.filter((_, i) => i % 4 !== 3)), a.itemSize, a.normalized);
         } else {
@@ -393,7 +405,10 @@ export class Swapper {
       if (old.groups.length) out.addGroup(0, Infinity, old.groups[0].materialIndex);
       if (old.boundingBox) out.computeBoundingBox();
       if (old.boundingSphere) out.computeBoundingSphere();
-      if (edited.stretch) {
+      // What a library or the game keeps on a geometry, such as a search tree for its rays.
+      for (const [name, value] of Object.entries(old)) if (!(name in out) && name !== "_listeners") (out as any)[name] = value;
+      if ((old as any).boundsTree) (out as any).computeBoundsTree?.();
+      if (edited.stretch && !foreign) {
         const toAsset = new THREE.Matrix4().fromArray(edited.toAsset).multiply(fit.clone().invert());
         stretches.set(out, { vertices: toAsset.clone().invert().multiply(new THREE.Matrix4().fromArray(edited.stretch)).multiply(toAsset), asset: edited.stretch });
       }
@@ -405,9 +420,10 @@ export class Swapper {
 
   /** Frees versions nobody shows any more. Call it once a good frame is out. */
   tidy(keep = 12) {
-    if (this.built.size <= keep && this.clones.size <= keep) return;
+    for (const m of this.old.splice(0)) m.dispose();
+    if (this.built.size <= keep) return;
     const live = new Set<unknown>();
-    for (const m of this.tracker.meshes()) { live.add(m.geometry); live.add(m.material); }
+    for (const m of this.tracker.meshes()) { live.add(m.geometry); live.add(this.put.get(m)?.geometry); }
     for (const [key, b] of [...this.built].sort((a, b) => a[1].used - b[1].used)) {
       if (this.built.size <= keep) break;
       if ([...b.geometries.values()].some(g => live.has(g))) continue;
@@ -422,13 +438,44 @@ export class Swapper {
       }
       this.built.delete(key);
     }
-    for (const [name, clone] of this.clones) {
-      if (this.clones.size <= keep) break;
-      if (live.has(clone)) continue;
-      clone.dispose();
-      this.clones.delete(name);
-    }
   }
+}
+
+/** Gives a mesh another shape. Its own bounds are those of the old one. */
+function reshape(mesh: THREE.Mesh, geometry: THREE.BufferGeometry) {
+  mesh.geometry = geometry;
+  const own = mesh as THREE.Mesh & { boundingBox?: unknown; boundingSphere?: unknown };
+  if ("boundingBox" in own) own.boundingBox = null;
+  if ("boundingSphere" in own) own.boundingSphere = null;
+}
+
+const near = (a: number, b: number) => Math.abs(a - b) < 1e-4;
+/** Whether two material values are the same: numbers, switches or colours. */
+const same = (a: any, b: any) => a?.isColor && b?.isColor ? near(a.r, b.r) && near(a.g, b.g) && near(a.b, b.b) : typeof a === "number" && typeof b === "number" ? near(a, b) : a === b;
+
+/** A part's look as a material shows it: the very same object when that is the file's. */
+function lookOf(m: AnyMaterial, file: Look): Look {
+  const look: Look = { ...file }, color = (c: THREE.Color | undefined, was: Vec3): Vec3 => c?.isColor && ![c.r, c.g, c.b].every((v, i) => near(v, was[i])) ? [c.r, c.g, c.b] : was;
+  const number = (v: unknown, was: number) => typeof v === "number" && !near(v, was) ? v : was;
+  look.color = color(m.color, file.color);
+  look.emissive = color(m.emissive, file.emissive);
+  look.roughness = number(m.roughness, file.roughness);
+  look.metalness = number(m.metalness, file.metalness);
+  look.glow = number(m.emissiveIntensity, file.glow);
+  return Object.keys(look).every(k => look[k as keyof Look] === file[k as keyof Look]) ? file : look;
+}
+
+/** The values that an edited part needs on a material, as far as it has them. */
+function changes(material: AnyMaterial, part: Part, was: Part): Record<string, unknown> {
+  const out: Record<string, unknown> = {}, { look } = part, old = was.look, differ = (a: number[], b: number[]) => a.some((v, i) => v !== b[i]);
+  if (differ(look.color, old.color)) out.color = new THREE.Color().setRGB(...look.color, THREE.LinearSRGBColorSpace);
+  if (look.roughness !== old.roughness) out.roughness = look.roughness;
+  if (look.metalness !== old.metalness) out.metalness = look.metalness;
+  if (differ(look.emissive, old.emissive)) out.emissive = new THREE.Color().setRGB(...look.emissive, THREE.LinearSRGBColorSpace);
+  if (look.glow !== old.glow) out.emissiveIntensity = look.glow;
+  if (part.color && part.color !== was.color && !material.vertexColors) out.vertexColors = true;
+  for (const name of Object.keys(out)) if (material[name] === undefined) delete out[name];
+  return out;
 }
 
 /** Fields of a material that say which one it is. */
@@ -456,12 +503,12 @@ const NAMES: Record<string, string> = { uv: "TEXCOORD_0", uv1: "TEXCOORD_1", uv2
 const restOf = (part: Part, name: string) => part.rest.find(r => r.name === NAMES[name] || r.name.toLowerCase() === name);
 const isIdentity = (m: THREE.Matrix4) => m.elements.every((v, i) => v === (i % 5 === 0 ? 1 : 0));
 
-/** Which material values an edit changes, as a name. Empty: none. */
-function dressKey(part: Part, was: Part): string {
+/** Which material values an edit changes, as a name. */
+function lookKey(part: Part, was: Part): string {
   const a = part.look, b = was.look, painted = !!part.color && part.color !== was.color;
   const changed = [a.color.some((v, i) => v !== b.color[i]) && a.color, a.roughness !== b.roughness && a.roughness, a.metalness !== b.metalness && a.metalness,
     a.emissive.some((v, i) => v !== b.emissive[i]) && a.emissive, a.glow !== b.glow && a.glow, painted];
-  return changed.some(v => v !== false) ? JSON.stringify(changed) : "";
+  return JSON.stringify(changed);
 }
 
 function floats(a: THREE.BufferAttribute): Float32Array {

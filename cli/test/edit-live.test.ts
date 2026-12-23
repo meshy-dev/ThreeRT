@@ -1,9 +1,10 @@
 // The live editor in a real running game, without a window. Needs the native desktop host: build it once as
 // cli/live-edit/README.md says, or name it in THREERT_HYBRID_HOST. Without one these tests are skipped.
 import assert from "node:assert/strict";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import { inflateSync } from "node:zlib";
 import { test, before, after, afterEach } from "node:test";
 import { buildLive, type LiveBuild } from "../src/edit-build.ts";
 import { LimitError, Recorded } from "../src/edit-claude.ts";
@@ -29,11 +30,12 @@ afterEach(async () => { for (const s of running) { s.stop(); await s.exit; } run
 after(() => { if (dir) rmSync(dir, { recursive: true, force: true }); });
 
 /** The sample in a folder of its own, so a test's edits stay out of the repository. */
-async function copyOf(name: string, from: string, entry?: string) {
+async function copyOf(name: string, from: string, entry?: string, assets?: string) {
   const project = join(dir, name);
   cpSync(join(repo, from), project, { recursive: true, filter: f => !/[\\/](\.threert|edits)([\\/]|$)/.test(f) });
   symlinkSync(join(repo, "node_modules"), join(project, "node_modules"));
-  return buildLive({ project, out: join(dir, name + "-out"), binary: host, entry });
+  if (assets) cpSync(join(repo, assets), join(project, "assets"), { recursive: true });
+  return buildLive({ project, out: join(dir, name + "-out"), binary: host, entry, ...(assets ? { assets: "assets" } : {}) });
 }
 
 /** Plans written by hand stand in for the LLM. */
@@ -58,7 +60,8 @@ const until = async (s: Session, ready: () => Promise<boolean>, what: string) =>
   for (const end = Date.now() + 45000; Date.now() < end; await new Promise(r => setTimeout(r, 25))) if (await ready()) return;
   throw new Error(`Never happened: ${what}\n${s.log.filter(l => !/rasterReason/.test(l)).slice(-8).join("\n")}`);
 };
-const drawn = (s: Session) => until(s, async () => { const st = await s.do("stats"); return !!st?.active && !st.rasterReason && !st.pendingPrograms; }, "a finished frame");
+/** `plain`: the game's scenes go into textures, which the renderer draws without its ray tracing and has nothing to say about. */
+const drawn = (s: Session, plain = false) => until(s, async () => { const st = await s.do("stats"); return plain ? !st && (await s.do("clock")).frames > 20 : !!st?.active && !st.rasterReason && !st.pendingPrograms; }, "a finished frame");
 /** Writes a note as a player would and waits until its edit is on screen. */
 async function note(s: Session, text: string, all = false) {
   const refused: { note: number; error?: string }[] = [], hear = (n: { note: number; error?: string }) => refused.push(n);
@@ -475,5 +478,100 @@ test("a game that was not written for this can be paused, picked and edited", { 
   assert.notDeepEqual(look(now, p.copy), look(was, p.copy));
   await s.do("resume");
   await until(s, async () => (await s.do("clock")).frames > 5, "the game going on");
+  await end(s);
+});
+
+// ---------------------------------------------------------------------------------------------- games built in other ways
+
+/** What is on screen, from a picture file. Colours are 0 to 255. */
+function picture(file: string) {
+  const png = readFileSync(file), data: Buffer[] = [], width = png.readUInt32BE(16), height = png.readUInt32BE(20), size = png[25] === 6 ? 4 : 3;
+  for (let at = 8; at < png.length; at += 12 + png.readUInt32BE(at)) if (png.toString("latin1", at + 4, at + 8) === "IDAT") data.push(png.subarray(at + 8, at + 8 + png.readUInt32BE(at)));
+  const raw = inflateSync(Buffer.concat(data)), row = width * size, px = new Uint8Array(row * height);
+  for (let y = 0; y < height; y++) for (let x = 0; x < row; x++) {
+    const a = x < size ? 0 : px[y * row + x - size], b = y ? px[(y - 1) * row + x] : 0, c = y && x >= size ? px[(y - 1) * row + x - size] : 0, p = a + b - c;
+    const near = Math.abs(p - a) <= Math.abs(p - b) && Math.abs(p - a) <= Math.abs(p - c) ? a : Math.abs(p - b) <= Math.abs(p - c) ? b : c;
+    px[y * row + x] = raw[y * (row + 1) + 1 + x] + [0, a, b, (a + b) >> 1, near][raw[y * (row + 1)]];
+  }
+  /** Where the points of a colour are, from (0, 0) at the top left to (1, 1), and how many. */
+  const find = (is: (r: number, g: number, b: number) => boolean) => {
+    let n = 0, x = 0, y = 0, top = 1;
+    for (let i = 0; i < width * height; i++) if (is(px[i * size], px[i * size + 1], px[i * size + 2])) { n++; x += (i % width + 0.5) / width; y += (Math.floor(i / width) + 0.5) / height; top = Math.min(top, Math.floor(i / width) / height); }
+    return { n: n / (width * height), x: x / n, y: y / n, top };
+  };
+  return { px, find };
+}
+async function shoot(s: Session) {
+  const path = join(dir, `shot-${shots++}.png`);
+  await s.do("shot", { path });
+  let last = -1;
+  await until(s, async () => { const n = existsSync(path) ? statSync(path).size : 0, whole = n > 0 && n === last; last = n; return whole; }, "a picture");
+  return picture(path);
+}
+let shots = 0;
+const BLUE: Plan = { add: [{ op: "recolor", color: "#1020ff" }, { op: "scale", height: 1.5 }] };
+const isBlue = (r: number, g: number, b: number) => b > 90 && b > 2 * r && b > 2 * g, isRed = (r: number, g: number, b: number) => r > 90 && r > 2 * g && r > 2 * b, isYellow = (r: number, g: number, b: number) => r > 90 && g > 70 && b < g / 2;
+
+for (const entry of ["plain", "pipeline", "texture"]) test(`a game that draws ${{ plain: "straight to the window", pipeline: "through post-processing", texture: "into a texture first" }[entry]}`, { skip, timeout: 110000 }, async () => {
+  const build = await copyOf("odd-" + entry, "cli/live-edit/sample/odd-game", `src/${entry}.ts`, "cli/live-edit/sample/rock-yard/assets");
+  let s = await play(build, { blue: BLUE, tall: { add: [{ op: "scale", height: 1.5 }] } });
+  await drawn(s, entry === "texture");
+  await s.do("pause");
+  const before = await shoot(s), was = await s.do("scene") as Scene, gem = before.find(isRed);
+  assert.equal(before.find(isBlue).n, 0);
+  assert.ok(gem.n > 0.002 && gem.x > 0.55 && gem.y > 0.5, "the painted gem is at the lower right " + JSON.stringify(gem));
+
+  // Clicked where the picture shows them.
+  const p = await s.do("pick", { x: gem.x, y: gem.y });
+  assert.match(p.key ?? p.error, /^code:gem-/);
+  await note(s, "tall");
+  const taller = await shoot(s);
+  assert.ok(taller.find(isRed).top < gem.top - 0.02, "the gem has grown");
+  assert.ok(taller.find(isRed).n > gem.n * 1.2 && taller.find(isYellow).n > before.find(isYellow).n * 1.2, "and kept its colours");
+  const c = await s.do("pick", { x: gem.x, y: 1 - gem.y - 0.05 });
+  assert.match(c.key ?? c.error, /^code:Model-/, "the crate above it, which has no file");
+  await note(s, "blue");
+  const box = (await shoot(s)).find(isBlue);
+  assert.ok(box.n > 0.005 && box.x > 0.55 && box.y < 0.5, "the crate is blue " + JSON.stringify(box));
+  const r = await s.do("pick", { object: "low rock" });
+  assert.equal(r.key, "assets/rock.glb", r.error);
+  await note(s, "blue");
+  const all = await shoot(s), now = await s.do("scene") as Scene;
+  assert.ok(all.find(isBlue).n > box.n * 1.3 && all.find(isBlue).x < box.x - 0.05, "the rock is blue too");
+
+  // Undone, the picture is the old one.
+  await s.do("undo");
+  await until(s, async () => JSON.stringify(look(await s.do("scene"), r.copy)) === JSON.stringify(look(was, r.copy)), "the undone rock");
+  assert.ok(Math.abs((await shoot(s)).find(isBlue).n - box.n) < box.n * 0.02, "only the crate is blue");
+  await s.do("redo");
+  await until(s, async () => JSON.stringify(look(await s.do("scene"), r.copy)) === JSON.stringify(look(now, r.copy)), "the edit again");
+
+  if (entry === "plain") {
+    // The game goes on, and lets everything flash white with a material they share. The shape stays, the colour returns.
+    await s.do("resume");
+    const blue = (await shoot(s)).find(isBlue).n;
+    await s.do("call", { name: "flash", args: [true] });
+    assert.ok((await shoot(s)).find(isBlue).n < blue * 0.8, "a white flash");
+    assert.equal((look(await s.do("scene"), r.copy)[0] as { position: string }).position, (look(now, r.copy)[0] as { position: string }).position);
+    await s.do("call", { name: "flash", args: [false] });
+    assert.ok(Math.abs((await shoot(s)).find(isBlue).n - blue) < blue * 0.05, "blue again");
+    // A new level with a new physics world: the next edit is not in the way, and reaches the new collider.
+    await s.do("call", { name: "level" });
+    const high = await s.do("call", { name: "reach" }) as number;
+    await s.do("pause");
+    await s.do("pick", { object: "low rock" });
+    await note(s, "tall");
+    assert.ok(Math.abs(await s.do("call", { name: "reach" }) as number / high - 1.5) < 0.05, "the collider has grown");
+    await s.do("undo");
+    await until(s, async () => JSON.stringify(look(await s.do("scene"), r.copy)) === JSON.stringify(look(now, r.copy)), "one edit less");
+  }
+  await end(s);
+
+  // Everything is there after a restart.
+  s = await play(build, {}, undefined, true);
+  await drawn(s, entry === "texture");
+  const again = await s.do("scene") as Scene, twice = (await shoot(s)).find(isBlue);
+  for (const id of [p.copy, c.copy, r.copy]) assert.deepEqual(look(again, id), look(now, id), id);
+  assert.ok(Math.abs(twice.n - all.find(isBlue).n) < twice.n * 0.05, "the same picture");
   await end(s);
 });
