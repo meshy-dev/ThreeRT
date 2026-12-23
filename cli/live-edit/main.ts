@@ -46,7 +46,6 @@ export class LiveEdit {
   private unconfirmed = 0;
   private followed = 0;
   private driver?: Driver;
-  private readonly gameRandom = { own: Math.random, tool: Math.random };
   /** How long slider changes took to reach the screen, in ms. */
   readonly slides: number[] = [];
 
@@ -109,9 +108,6 @@ export class LiveEdit {
     if (this.clock.paused) return;
     this.clock.pause();
     this.input.pause();
-    // three.js draws random numbers for the ids of new objects. The game's own sequence must not notice.
-    this.gameRandom.own = Math.random;
-    Math.random = this.gameRandom.tool;
     this.draw();
   }
 
@@ -119,7 +115,6 @@ export class LiveEdit {
     if (!this.clock.paused) return;
     this.tidySlide();
     await this.input.resume();
-    Math.random = this.gameRandom.own;
     this.selected = undefined; this.mark = undefined; this.error = undefined;
     this.clock.resume();
     this.draw();
@@ -188,7 +183,7 @@ export class LiveEdit {
       }
       if (m.test) {
         if (m.test.step) this.clock.step = m.test.step;
-        if (m.test.seed !== undefined) Math.random = this.gameRandom.own = seeded(m.test.seed);
+        if (m.test.seed !== undefined) this.clock.random = seeded(m.test.seed);
       }
       this.driver = new Driver(this, m.test);
     } else if (m.t === "state") this.receive(m);

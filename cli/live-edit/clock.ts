@@ -20,6 +20,8 @@ export class Clock {
   onPausedFrame: () => void = () => {};
   /** Runs before every game frame. Pausing here keeps that frame from happening. */
   onFrame: () => void = () => {};
+  /** The game's Math.random. */
+  random: () => number = Math.random;
   /** Game frames so far. */
   frames = 0;
 
@@ -154,6 +156,8 @@ export class Clock {
       cancelAnimationFrame: (id: number) => { clock.queue.delete(id); },
       requestIdleCallback: (fn: Callback) => clock.addTimer(() => fn({ didTimeout: false, timeRemaining: () => 8 }), 1, [], false),
       cancelIdleCallback: clear,
+      // three.js draws from the global Math.random for the ids of its objects, so an edit would shift the game's numbers.
+      random: () => clock.random(),
     };
   })();
 

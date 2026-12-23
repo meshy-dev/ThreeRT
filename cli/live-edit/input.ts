@@ -26,6 +26,7 @@ export class InputGate {
   private readonly buttonsDown = new Set<number>();
   private readonly captured = new Set<{ el: Element; id: number }>();
   private locked: Element | null = null;
+  private focused: HTMLElement | null = null;
   private replaying = false;
   private view = "";
 
@@ -83,6 +84,7 @@ export class InputGate {
     this.paused = true;
     for (const { el, id } of this.captured) if (el.hasPointerCapture?.(id)) el.releasePointerCapture(id);
     this.captured.clear();
+    this.focused = document.activeElement as HTMLElement | null;
     this.locked = document.pointerLockElement;
     if (this.locked) document.exitPointerLock();
   }
@@ -90,8 +92,14 @@ export class InputGate {
   /** Tells the game what the player let go of meanwhile. Call it from the click or key that resumes, so a locked
    *  pointer can be locked again. */
   async resume() {
-    const { locked } = this;
-    this.locked = null;
+    const { locked, focused } = this;
+    this.locked = this.focused = null;
+    // Keys go to the focused element. Left in the note, they would never reach the game.
+    const typing = document.activeElement as HTMLElement | null;
+    if (typing && typing !== focused && this.panel()?.contains(typing)) {
+      typing.blur();
+      if (focused && focused !== document.body && focused.isConnected) focused.focus();
+    }
     let lost = false;
     if (locked) try { await locked.requestPointerLock(); } catch { lost = true; }
     this.paused = false;

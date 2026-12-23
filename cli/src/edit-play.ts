@@ -1,7 +1,7 @@
 // Runs a game with the live editor and answers it: notes go to the LLM, edits go to the project's edits folder, and
 // changes made there by anyone else go to the game.
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { messageFile } from "../live-edit/link.ts";
@@ -22,6 +22,7 @@ export interface Answer { plan: Plan; said?: string; check(plan: Plan): void; re
 /** One note's way, all on the same clock: milliseconds after the note was sent (the click comes before). */
 export interface Timing { note: string; key: string; ok: boolean; click: number; described: number; reply: number; applied: number; frame: number; saved: number; build: number; repaired: boolean }
 
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const epoch = () => performance.timeOrigin + performance.now();
 
 export class Session extends EventEmitter {
@@ -49,11 +50,15 @@ export class Session extends EventEmitter {
 
   /** Starts the game. Resolves when the tool inside it runs. */
   start(flags: string[], opts: { test?: TestRun; echo?: boolean } = {}): Promise<void> {
-    const { out, binary, runtime, script } = this.build;
+    const { out, binary, runtime, script } = this.build, owner = join(out, "live", "session");
+    // Two games would read each other's messages.
+    const other = existsSync(owner) ? Number(readFileSync(owner, "utf8")) : 0;
+    if (other && alive(other)) return Promise.reject(new Error(`This game is already open for editing (process ${other}). Close it first, or use another --out.`));
     this.clear();
     this.send({ t: "hello", assets: this.store.keys().map(k => this.state(k)), test: opts.test });
     this.look();
     const child = this.child = spawn(binary, ["--runtime", runtime, "--script", script, ...flags], { cwd: out, stdio: ["ignore", "ignore", "pipe"] });
+    writeWhole(owner, String(child.pid));
     let rest = "";
     const ready = new Promise<void>((done, fail) => {
       this.once("ready", done);
@@ -61,6 +66,7 @@ export class Session extends EventEmitter {
         over(code);
         clearInterval(this.watching);
         this.clear();
+        rmSync(owner, { force: true });
         for (const a of this.answers.values()) a.fail(new Error("The game has ended"));
         this.answers.clear();
         fail(new Error(`The game ended with code ${code} before it was ready.\n${this.log.slice(-12).join("\n")}`));

@@ -11,7 +11,7 @@ import { loadManifest } from "./manifest.ts";
 /** What the game must read from its own clock (cli/live-edit/clock.ts, `game`). */
 const NAMES = ["performance", "Date", "setTimeout", "setInterval", "clearTimeout", "clearInterval", "requestAnimationFrame", "cancelAnimationFrame", "requestIdleCallback", "cancelIdleCallback"];
 const clockFor = (names: string[]) => Object.fromEntries(names.flatMap(n => ["", "window.", "globalThis.", "self."].map(p => [p + n, "__live." + n])));
-const ALL = clockFor(NAMES), TIME_ONLY = clockFor(["performance"]);
+const ALL = { ...clockFor(NAMES), "Math.random": "__live.random" }, TIME_ONLY = clockFor(["performance"]);
 
 /** three.js's renderer and ThreeRT itself keep real time, or shaders would stop compiling while the game is paused. */
 export function gameNames(file: string): Record<string, string> | undefined {
