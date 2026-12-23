@@ -1,16 +1,18 @@
 // The application runs in JavaScriptCore. Only inert UI updates cross into
 // the system view. The presentation canvas always uses the native swapchain.
 import { installDocument } from "../../runtime/dom/document.ts";
+import { installFullscreen, type FullscreenHost } from "../../runtime/dom/fullscreen.ts";
+import { installGamepads, type GamepadHost } from "../../runtime/dom/gamepad.ts";
 import { initializeRayScale } from "./lighting.ts";
 import { installPointerLock, type PointerLockHost } from "./pointer-lock.ts";
 
-declare const __native: { sys: PointerLockHost & {
+declare const __native: { sys: PointerLockHost & FullscreenHost & GamepadHost & {
   userEntry: number; mode: string; rayScale: number; raySampling: string; reflectionMode: string; interactive: number; live: number;
   backgroundCompile?: number;
   frames: number; frameIndex?: number; analyze?: number; analyzeAll?: number; bounces?: 1 | 2 | 3 | 4;
   profileRenderer?(renderer: object): void;
   surfaces: typeof import("../../runtime/js/shared/surfaces.ts").surfaces;
-  defineHandlers(target: object, types: string[]): void;
+  keepEscape?(on: boolean): void;
   html?: string; css?: string; documentURL?: string; platform?: string;
   documentReady(): void;
   hudFlush(now: number, reset: boolean): object | undefined;
@@ -32,8 +34,21 @@ const dom = installDocument(sys.html ?? "<html><head></head><body></body></html>
   surfaces: sys.surfaces, desktop: true, post(message) { update = message; },
 });
 const lock = installPointerLock(sys, dom.primary, dom.captures);
-sys.defineHandlers(document, ["pointerlockchange", "pointerlockerror", "pointermove", "mousemove", "wheel"]);
-sys.defineHandlers(Element.prototype, ["wheel"]);
+const fullscreen = installFullscreen(dom.doc, Element.prototype, sys);
+// Only the native input bridges say that the player did something.
+function activate() {
+  lock.activate();
+  fullscreen.activate();
+}
+installGamepads(sys, activate);
+// Escape leaves the full screen, unless the page has asked for the key. (The others are always the page's.)
+Object.assign(navigator, { keyboard: {
+  async lock(codes?: string[]) { sys.keepEscape?.(!codes?.length || codes.includes("Escape")); },
+  unlock() { sys.keepEscape?.(false); },
+} });
+sys.defineHandlers(document, ["pointerlockchange", "pointerlockerror", "fullscreenchange", "fullscreenerror", "visibilitychange",
+  "pointermove", "mousemove", "wheel"]);
+sys.defineHandlers(Element.prototype, ["fullscreenchange", "fullscreenerror", "wheel"]);
 dom.doc.hasFocus = () => hostDocument.hasFocus();
 dom.doc.activeElement = document.body;
 if (sys.css) {
@@ -99,6 +114,7 @@ sys.documentReady = () => {
 sys.hudFlush = (now, reset) => {
   update = undefined;
   lock.check();
+  fullscreen.check();
   if (document.activeElement && !document.activeElement.isConnected) focus(null, false);
   if (reset) {
     viewReady = true;
@@ -130,7 +146,7 @@ function rememberKeys(event: EventModifierInit) {
 }
 sys.key = (code, key, down, repeat, modifiers) => {
   const type = down ? "keydown" : "keyup";
-  if (down && !repeat) lock.activate();
+  if (down && !repeat) activate();
   const event = new KeyboardEvent(type, { ...flags(modifiers), code, key, repeat: !!repeat });
   rememberKeys(event);
   (document.activeElement ?? document).dispatchEvent(event);
@@ -184,7 +200,7 @@ addEventListener("blur", () => {
 // WebView supplies the actual CSS hit, native click and form events instead.
 sys.pointer = (type, x, y, button, buttons, dx, dy, modifiers) => {
   const canvas = dom.primary() ?? stage;
-  if (type === "pointerdown" || type === "pointerup") lock.activate();
+  if (type === "pointerdown" || type === "pointerup") activate();
   const init = { ...flags(modifiers), button, buttons, clientX: x, clientY: y, view: window,
     pointerId: 1, pointerType: "mouse", isPrimary: true };
   if (type === "wheel") mouse(canvas, type, { ...init, deltaX: dx, deltaY: dy });
@@ -200,10 +216,10 @@ sys.hudEvent = e => {
   const node = locked && e.type === "pointer" ? locked : dom.target(e.target, e.node);
   if ((e.target || e.node) && !node?.isConnected && node !== locked) return;
   if (e.type === "pointer") {
-    if (e.trusted && ["pointerdown", "pointerup", "click"].includes(e.event)) lock.activate();
+    if (e.trusted && ["pointerdown", "pointerup", "click"].includes(e.event)) activate();
     mouse(node ?? dom.primary() ?? stage, e.event, { ...e.init, view: window, bubbles: true, cancelable: true });
   } else if (e.type === "key") {
-    if (e.trusted && e.event === "keydown" && !e.init.repeat) lock.activate();
+    if (e.trusted && e.event === "keydown" && !e.init.repeat) activate();
     rememberKeys(e.init);
     (node ?? document).dispatchEvent(new KeyboardEvent(e.event, { ...e.init, bubbles: true, cancelable: true }));
   } else if (e.type === "composition" && node) {
