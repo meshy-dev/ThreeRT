@@ -18,7 +18,7 @@ import { counterWGSL, type RayProbe } from "./hybrid-counters.ts";
 import { planRayGrid, type RayGrid } from "./hybrid-options.ts";
 import { cutoutStartWGSL, findCutoutsWGSL, requestCutoutsWGSL } from "./hybrid-cutouts.ts";
 import { occlusionWGSL } from "./hybrid-occlusion.ts";
-import { groupedPhasesWGSL, interleavedPhaseWGSL, samplingWGSL, type RaySampling } from "./hybrid-sampling.ts";
+import { groupedPhasesWGSL, interleavedPhaseWGSL, reflectionLimitWGSL, samplingWGSL, type RaySampling } from "./hybrid-sampling.ts";
 import { decodeMotion, temporalWGSL } from "./hybrid-temporal.ts";
 import type { ReflectionMode } from "./hybrid-reflections.ts";
 
@@ -142,7 +142,9 @@ fn ${entry}(@builtin(global_invocation_id) ${tiled ? "local" : "thread"}: vec3u)
         }
       }
     }` : ""}
-    ${direct ? sampler.budgets : samplingWGSL(sampling, false, grid.mixed).budgets}${direct ? sampler.indirect : ""}
+    ${indirect ? `let lobe = ${guide ? "reflectionLobe(pixel, material)" : "vec4f(normal,material.w)"};` : ""}
+    ${samplingWGSL(sampling, direct && !!counters?.sampling, grid.mixed, indirect ? "lobe.w" : "").budgets}${
+      (bounce && split ? entry === "indirectLight" : direct) ? sampler.indirect : ""}
 ${direct ? `    if (traceShadow) {
       let shadowCell = id.xy / u32(shadowStride / stride);
       for (var i = 0u; i < u32(params.sampling.x); i++) {
@@ -157,7 +159,6 @@ ${direct ? `    if (traceShadow) {
       ${options.interleavedAO ? "" : "result.a = ambient(origin, normal, shadowCell, counts.x);"}
     }` : ""}
     ${indirect ? `
-    let lobe = ${guide ? "reflectionLobe(pixel, material)" : "vec4f(normal,material.w)"};
     ${call}pos, bias, normal, lobe.xyz, lobe.w, ${metalness}, ${deferred ? "" : "id.xy, "}counts.y, counts.z${support});` : ""}
   }
   ${thin ? thinTrace(recovery) : ""}
@@ -241,7 +242,7 @@ ${library}
 
 ${counters ? counterWGSL : ""}
 ${sampler.declarations}
-${bounce ? sampler.emitter : ""}
+${bounce ? sampler.emitter + reflectionLimitWGSL : ""}
 ${cache ? options.radianceLibrary + radianceWGSL(!!counters?.sampling) : ""}
 
 fn shadowLamp(i: u32) -> ShadowLamp {${extraShadows ? `
