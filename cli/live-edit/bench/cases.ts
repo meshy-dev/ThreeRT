@@ -1,6 +1,6 @@
 // The test notes as things to run: each with its object in the state the note finds it in, and where the click went
 // (recorded in the running game by places.ts).
-import { cpSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applyPlan, evaluate, type Place, type Plan, type Step } from "../../src/edit-plan.ts";
@@ -24,10 +24,12 @@ export const GIVEN: Record<string, Plan> = {
 export const readNotes = (set: string): Note[] => JSON.parse(readFileSync(join(HERE, "../notes", set + ".json"), "utf8"));
 const places: Record<string, Pick> = JSON.parse(readFileSync(join(HERE, "../notes/places.json"), "utf8"));
 
-const stores = new Map<string, Store>();
+const stores = new Map<string, Store>(), made: string[] = [];
+process.on("exit", () => { for (const dir of made) rmSync(dir, { recursive: true, force: true }); });
 /** A project with the sample's assets, and one earlier edit when the note speaks of one. */
-export function project(given = "", at = mkdtempSync(join(tmpdir(), "yard-"))): Store {
-  mkdirSync(at, { recursive: true });
+export function project(given = "", at = ""): Store {
+  if (at) mkdirSync(at, { recursive: true });
+  else made.push(at = mkdtempSync(join(tmpdir(), "yard-")));
   cpSync(join(SAMPLE, "assets"), join(at, "assets"), { recursive: true });
   const store = new Store(at);
   for (const [side, p] of Object.entries(places)) if (side.endsWith("/side")) {

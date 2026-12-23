@@ -3,11 +3,13 @@ import * as THREE from "three/webgpu";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { Link } from "../link.ts";
 
-interface Show { act: string; id: number; file?: string; up?: [number, number, number]; out?: string; frame?: [number, number, number, number]; turn?: number }
+type Vec = [number, number, number];
+interface Show { act: string; id: number; file?: string; up?: Vec; out?: string; frame?: [number, number, number, number]; turn?: number; lift?: number; around?: string[]; dot?: Vec }
 const sys = (globalThis as any).__native.sys;
 const link = new Link(), waiting: Show[] = [];
 link.onMessage = m => { if (m.t === "do") waiting.push(m as unknown as Show); };
-const renderer = new THREE.WebGPURenderer({ antialias: true });
+// Without the system's upscaler: it ended the host twice after 30 to 65 seconds of pictures.
+const renderer = new THREE.WebGPURenderer({ antialias: true, hybrid: { upscaler: "off" } } as ConstructorParameters<typeof THREE.WebGPURenderer>[0]);
 renderer.setSize(innerWidth, innerHeight);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.shadowMap.enabled = true;
@@ -27,22 +29,32 @@ scene.add(ground);
 
 let shown: THREE.Object3D | undefined, busy: { ask: Show; left: number; frame?: number[] } | undefined;
 
+async function load(file: string, up?: Vec) {
+  const path = `/preview/${file}.glb`, holder = new THREE.Group();
+  sys.files[path] = [file, "model/gltf-binary"];
+  const { scene: model } = await new GLTFLoader().loadAsync(path);
+  if (up) model.quaternion.setFromUnitVectors(new THREE.Vector3(...up).normalize(), new THREE.Vector3(0, 1, 0));
+  model.traverse(o => { o.castShadow = o.receiveShadow = true; });
+  holder.add(model);
+  return { holder, model, box: new THREE.Box3().setFromObject(holder, true) };
+}
+
 async function show(ask: Show) {
-  const path = `/preview/${ask.file}.glb`;
-  sys.files[path] = [ask.file, "model/gltf-binary"];
-  const gltf = await new GLTFLoader().loadAsync(path);
+  const { holder, model, box } = await load(ask.file!, ask.up);
   if (shown) scene.remove(shown);
-  const holder = shown = new THREE.Group();
-  holder.add(gltf.scene);
-  if (ask.up) gltf.scene.quaternion.setFromUnitVectors(new THREE.Vector3(...ask.up).normalize(), new THREE.Vector3(0, 1, 0));
-  gltf.scene.traverse(o => { o.castShadow = o.receiveShadow = true; });
-  const box = new THREE.Box3().setFromObject(holder, true), size = box.getSize(new THREE.Vector3()), middle = box.getCenter(new THREE.Vector3());
+  shown = holder;
+  // The first of them is the object as it stood, so its ground is the ground of all: one that floats or sinks shows it.
+  const others = [];
+  for (const file of ask.around ?? []) others.push((await load(file, ask.up)).box);
+  const all = box.clone(), floor = (others[0] ?? box).min.y;
+  for (const other of others) all.union(other);
+  const size = all.getSize(new THREE.Vector3()), middle = all.getCenter(new THREE.Vector3());
   // Two pictures of one object are only comparable from the same place, so a second one can ask for the first one's view.
   const [x, y, z, r] = ask.frame ?? [middle.x, middle.y, middle.z, size.length() / 2];
-  ground.position.set(x, box.min.y, z);
+  ground.position.set(x, floor, z);
   ground.scale.setScalar(r * 6);
   const turn = (ask.turn ?? 30) * Math.PI / 180, far = r / Math.sin(16 * Math.PI / 180) * 1.05;
-  camera.position.set(x + Math.sin(turn) * far * 0.9, y + far * 0.42, z + Math.cos(turn) * far * 0.9);
+  camera.position.set(x + Math.sin(turn) * far * 0.9, y + far * (ask.lift ?? 0.42), z + Math.cos(turn) * far * 0.9);
   camera.lookAt(x, y, z);
   sun.position.set(x - r * 3, y + r * 5, z + r * 3);
   sun.target.position.set(x, y, z);
@@ -50,6 +62,11 @@ async function show(ask: Show) {
   for (const side of ["right", "top"] as const) sun.shadow.camera[side] = r * 2;
   sun.shadow.camera.far = r * 14;
   sun.shadow.camera.updateProjectionMatrix();
+  if (ask.dot) {
+    const dot = new THREE.Mesh(new THREE.SphereGeometry(r * 0.035, 16, 12), new THREE.MeshBasicMaterial({ color: "#00e5ff" }));
+    dot.position.set(...ask.dot);
+    model.add(dot);
+  }
   scene.add(holder);
   return [x, y, z, r];
 }

@@ -24,13 +24,19 @@ export class Preview {
     await this.session.start(["--frames", "1000000", "--timeout", "3600", "--size", size]);
   }
 
-  /** Saves a picture. Pass the returned frame on to draw another file from the same place. */
-  async shoot(glb: Uint8Array, png: string, opts: { up?: number[]; frame?: number[]; turn?: number } = {}): Promise<number[]> {
+  /** Saves a picture. Two pictures of one object are only comparable from the same place: name all of them in `around`, the
+   *  unedited one first, or pass on the frame that the first picture returned. `turn` is in degrees, `lift` is how far up the camera stands. */
+  async shoot(glb: Uint8Array, png: string, opts: { up?: number[]; frame?: number[]; turn?: number; lift?: number; around?: Uint8Array[]; dot?: number[] } = {}): Promise<number[]> {
+    const file = this.asset(glb), around = opts.around?.map(x => this.asset(x));
+    mkdirSync(dirname(resolve(png)), { recursive: true });
+    const { frame } = await this.session!.do("show", { ...opts, file, around, out: resolve(png) });
+    return frame;
+  }
+
+  private asset(glb: Uint8Array): string {
     const id = createHash("sha256").update(glb).digest("hex"), file = join(this.out, "_assets", id);
     if (!existsSync(file)) writeWhole(file, glb);
-    mkdirSync(dirname(resolve(png)), { recursive: true });
-    const { frame } = await this.session!.do("show", { file: id, out: resolve(png), ...opts });
-    return frame;
+    return id;
   }
 
   async close() { this.session?.send({ t: "do", id: 0, act: "exit" }); await Promise.race([this.session?.exit, new Promise(r => setTimeout(r, 2000).unref())]); this.session?.stop(); }
