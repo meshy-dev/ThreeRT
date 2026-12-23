@@ -52,15 +52,29 @@ pub(crate) struct ViewScope {
 #[cfg(feature = "ray-query")]
 pub(crate) mod view {
     use super::{ERROR, IDLE, Ordering, Timer, ViewScope};
-    use crate::{Gpu, State, flush_writes_now, res::Res};
+    use crate::{Gpu, State, flush_writes_now, replay, res::Res};
+
+    /// Take back what the worker has finished timing.
+    fn collect(st: &mut State) {
+        for (id, timer) in replay::timed_views(st) {
+            if let Some(Res::RayScene(scene)) = st.slab.get_mut(id) {
+                scene.view_timer = Some(timer);
+                scene.view_away = false;
+            }
+        }
+    }
 
     pub fn begin(st: &mut State, g: &Gpu, id: u32) -> Option<bool> {
-        if st.view_scope.is_some() {
+        if st.view_scope.is_some() || st.replay.view.is_some() {
             return None; // A nested view is already included in the outer sample.
         }
+        collect(st);
         let Some(Res::RayScene(scene)) = st.slab.get_mut(id) else {
             return Some(false);
         };
+        if scene.view_away {
+            return None;
+        }
         let mut timer = match scene.view_timer.take() {
             Some(timer) => timer,
             None => {
@@ -73,17 +87,29 @@ pub(crate) mod view {
             scene.view_timer = Some(timer);
             return None;
         }
-        // Exclude previously recorded uploads, builds and draws. Actual
-        // submissions inside the scope each get their own timestamp pair.
-        flush_writes_now(st, g);
         timer.armed = true;
         timer.overflow = false;
         timer.token = id.into();
+        timer = match replay::begin_view(st, g, id, timer) {
+            Ok(()) => {
+                if let Some(Res::RayScene(scene)) = st.slab.get_mut(id) {
+                    scene.view_away = true;
+                }
+                return Some(true);
+            }
+            Err(timer) => timer,
+        };
+        // Exclude previously recorded uploads, builds and draws. Actual
+        // submissions inside the scope each get their own timestamp pair.
+        flush_writes_now(st, g);
         st.view_scope = Some(ViewScope { timer, ending: false });
         Some(true)
     }
 
     pub fn end(st: &mut State, g: &Gpu, id: u32) {
+        if st.replay.view == Some(id) {
+            return replay::end_view(st, g, id);
+        }
         let Some(scope) = st.view_scope.as_mut() else { return };
         if scope.timer.token != i64::from(id) {
             return;
@@ -99,6 +125,7 @@ pub(crate) mod view {
     /// None is pending. Zero drops empty or incomplete samples and a failed
     /// mapping disables feedback. Never turn an idle gap into a cost sample.
     pub fn read_ms(st: &mut State, id: u32) -> Option<f64> {
+        collect(st);
         let Some(Res::RayScene(scene)) = st.slab.get_mut(id) else { return Some(-1.0) };
         // During recording the timer belongs to the active queue scope.
         // A read from a nested draw must leave the outer sample pending.

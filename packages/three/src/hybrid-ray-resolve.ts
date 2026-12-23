@@ -1,3 +1,5 @@
+import { lightUse } from "./hybrid-receiver.ts";
+import { occlusionTaps } from "./hybrid-occlusion.ts";
 import type { RayGrid } from "./hybrid-options.ts";
 
 export const extraShadowCapacity = 8;
@@ -11,6 +13,8 @@ interface ResolveOptions {
   filterFull: boolean;
   guide: boolean;
   recovery: boolean;
+  interleavedAO: boolean;
+  interleavedGI: boolean;
 }
 
 export function resolveWGSL(grid: RayGrid, options: ResolveOptions) {
@@ -32,7 +36,7 @@ export function resolveWGSL(grid: RayGrid, options: ResolveOptions) {
     if (!mask && !gi && !spec) return "";
     return /* wgsl */ `
   var total${step} = 0.0;
-  const radius${step} = ${step === 1 && !options.filterFull ? 0 : 2}i;
+  const radius${step} = ${step === 1 && !options.filterFull ? 0 : options.interleavedAO ? 1 : 2}i;
   for (var y = -radius${step}; y <= radius${step}; y++) {
     for (var x = -radius${step}; x <= radius${step}; x++) {
       let logical = p / ${step}i + vec2i(x,y);
@@ -97,7 +101,7 @@ fn resolve(@builtin(global_invocation_id) id: vec3u) {
     ${colored ? "for (var i = 0u; i < u32(params.sampling.x); i++) { textureStore(chroma,p,i,vec4f(1)); }" : ""}
     ${bounce ? `
     textureStore(diffuseOut, p, vec4f(0));
-    textureStore(specularOut, p, vec4f(0));` : ""}
+    textureStore(specularOut, p, vec4f(0));` : options.interleavedGI ? "textureStore(diffuseOut, p, vec4f(0));" : ""}
     return;
   }
   let surface = unproject(p, size, z);
@@ -114,11 +118,12 @@ fn resolve(@builtin(global_invocation_id) id: vec3u) {
   ${colored ? `var colors: array<vec4f,${extraShadows ? 3 + extraShadowCapacity : 3}>;` : ""}
   ${extraShadows ? `// Avoid 25 texture reads per distant or inactive light.
   var live = 0u;
+  let everywhere = receiverUse(p) == ${lightUse.raw}u;
   for (var j = 0u; j < u32(params.sampling.x); j++) {
     let lamp = shadowLamp(j);
     let toLight = lamp.light.xyz - surface.xyz * lamp.light.w;
     let dist = max(length(toLight),1e-5);
-    if (shadowRegion(lamp, dist, toLight / dist)) { live |= 1u << j; }
+    if (everywhere || shadowRegion(lamp, j, dist, toLight / dist)) { live |= 1u << j; }
   }` : ""}
   ${bounce ? `
   var diffuse = vec4f(0);${filterIrradiance ? `
@@ -152,7 +157,9 @@ fn resolve(@builtin(global_invocation_id) id: vec3u) {
   ${colored ? `for (var j = 0u; j < u32(params.sampling.x); j++) {
     textureStore(chroma,p,j,select(vec4f(1),colors[j]/max(maskWeight,1e-6),maskWeight>1e-4${extraShadows ? " && (live & (1u << j)) != 0u" : ""}));
   }` : ""}
-  textureStore(visibility, p, select(vec4f(1), sum / max(maskWeight, 1e-6), maskWeight > 1e-4));
+  ${options.interleavedAO ? `var masks = select(vec4f(1), sum / max(maskWeight, 1e-6), maskWeight > 1e-4);
+  ${occlusionTaps(options.interleavedGI)}
+  textureStore(visibility, p, masks);` : "textureStore(visibility, p, select(vec4f(1), sum / max(maskWeight, 1e-6), maskWeight > 1e-4));"}
   ${bounce ? `
   // Carry the receiver's own roughness to the temporal filter. Resolved
   // diffuse alpha is free until adaptive history writes its residuals.

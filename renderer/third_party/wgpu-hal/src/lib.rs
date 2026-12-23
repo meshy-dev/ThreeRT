@@ -1277,6 +1277,14 @@ pub trait Device: WasmNotSendSync {
         &self,
         acceleration_structure: &<Self::A as Api>::AccelerationStructure,
     ) -> wgt::BufferAddress;
+    /// The size `read_acceleration_structure_compact_size` recorded, asked for on the host once the GPU
+    /// is done with it: some Vulkan drivers (Adreno) copy a zero into the buffer instead.
+    unsafe fn acceleration_structure_compact_size(
+        &self,
+        _acceleration_structure: &<Self::A as Api>::AccelerationStructure,
+    ) -> Option<wgt::BufferAddress> {
+        None
+    }
     unsafe fn destroy_acceleration_structure(
         &self,
         acceleration_structure: <Self::A as Api>::AccelerationStructure,

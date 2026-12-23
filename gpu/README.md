@@ -27,6 +27,8 @@ The [radiance cache helpers](shaders/radiance.wgsl) share voxel quantization, no
 5. Keep one reconstruction view per independent history. Use the provider's negotiated input dimensions. Pass linear HDR before display transforms, unjittered current-to-previous pixel motion and a reset on cuts or resizes. The [hybrid adapter](crates/reconstruction/src/hybrid.rs) packs the WebGPU depth and guide textures. Submit any returned native command buffer immediately after its producer encoder. Keep a valid HDR image for fallback. Offline OIDN can block for readback.
 6. Release dependent views and scene handles with the host. Hosts choose when to save the optional cache. `THREERT_PIPELINE_CACHE` selects its directory in the WebGPU host. It is safe to start with no cache.
 
+The optional [tsn example](examples/tsn) is a small standalone host. It takes its device from `threert-gpu` and draws a TypeScript simulation offscreen.
+
 ## Adapter selection
 
 Desktop hosts honor `WGPU_ADAPTER_NAME` before choosing a GPU automatically. Names match case-insensitively by substring. An exact match wins, followed by a backend with the requested ray queries. If no name matches, initialization reports the available adapters. This lets an application stay on the selected integrated device even when a discrete GPU supports hardware tracing. Use `WGPU_BACKEND` to restrict the desktop backend, for example `vulkan` or `dx12`. The native WebGPU host limits this choice to its supported primary backends.

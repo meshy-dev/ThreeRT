@@ -57,6 +57,7 @@ struct LibraryView: View {
         }
         .scrollIndicators(.hidden)
         .refreshable { await library.refresh() }
+        .refreshable { await library.refresh() }
     }
 }
 
@@ -115,8 +116,8 @@ struct Hero: View {
                     Button { app.show(project.id) } label: { Text("Details") }.buttonStyle(InkButtonStyle(kind: .secondary))
                 }
                 .padding(.top, 6)
-                if !library.installed(project), library.installs[project.id] == nil, let size = project.size {
-                    Text(size.line).font(.mono(11)).foregroundStyle(Ink.bone2)
+                if library.installs[project.id] == nil, let line = library.installed(project) ? project.updateLine : project.size?.line {
+                    Text(line).font(.mono(11)).foregroundStyle(Ink.bone2)
                 }
             }
             .padding(16)
@@ -148,7 +149,7 @@ struct PlayButton: View {
             }
             .frame(height: 36)
         } else if library.installed(project) {
-            Button { app.start(project) } label: { Label("Play", systemImage: "play.fill") }.buttonStyle(InkButtonStyle(kind: .primary, wide: wide))
+            Button { app.start(project) } label: { Label(project.updates ? "Update and play" : "Play", systemImage: project.updates ? "arrow.down.circle.fill" : "play.fill") }.buttonStyle(InkButtonStyle(kind: .primary, wide: wide))
         } else if project.filesURL == nil {
             Badge(text: "No package published yet", tone: .warn)
         } else {
@@ -254,9 +255,10 @@ struct DetailView: View {
                 }
                 if let p = project {
                     PlayButton(project: p, wide: true)
-                    if !library.installed(p), library.installs[p.id] == nil, let size = p.size {
-                        Text(size.line).font(.mono(11)).foregroundStyle(Ink.bone2)
+                    if library.installs[p.id] == nil, let line = library.installed(p) ? p.updateLine : p.size?.line {
+                        Text(line).font(.mono(11)).foregroundStyle(Ink.bone2)
                     }
+                    if let problem = p.problem { Notice(symbol: "arrow.down.circle", text: "The published version can't be opened here. \(problem)" + (library.installed(p) ? ". Play opens the installed copy." : ""), tone: .warn) }
                 }
                 // Why it can't be played here, or how it plays when not the phone's own way (android/INPUT.md).
                 if !admission.detail.isEmpty {
@@ -278,7 +280,7 @@ struct DetailView: View {
                         LinkLine(symbol: "chevron.left.forwardslash.chevron.right", text: p.repo, url: p.page)
                         if let web = p.web, let url = URL(string: web) { LinkLine(symbol: "safari", text: "Web preview (no ray tracing)", url: url) }
                         Facts(rows: [("Renderer", p.renderer == "hybrid" ? "Hybrid ray tracing" : "three.js WebGPU"), ("Controls", InputModel.ways(library.input(id))),
-                                     ("Version", p.version ?? "–"), ("Download", p.size?.download ?? "–"),
+                                     ("Version", (library.installed(p) ? p.installedVersion : p.version) ?? "–"), ("Download", p.size?.download ?? "–"),
                                      ("On disk", (library.installed(p) ? p.bytes : p.size?.disk).map(bytes) ?? "–")])
                         HStack {
                             if library.installed(p) {
@@ -297,7 +299,7 @@ struct DetailView: View {
             .frame(maxWidth: .infinity)
         }
         .scrollIndicators(.hidden)
-        .task { await library.measure(id) }
+        .task { await library.check(id, measure: true) }
     }
 
     private func subtitle(_ t: Title?, _ p: Project?) -> String {

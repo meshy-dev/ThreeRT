@@ -150,6 +150,13 @@ pub fn install_with_tuning(c: Ctx, native: Value, tuned: bool) -> bool {
     fast
 }
 
+/// Replay this page's submits on the render worker while its scripts go on, whatever the platform's default.
+/// Upload deduplication stays off: only the page's own thread could tell it what the GPU has overwritten.
+/// Timestamped frames still replay inline.
+pub fn set_threaded(threaded: bool) {
+    STATE.with(|s| s.borrow_mut().threaded = threaded);
+}
+
 pub fn set_anisotropy_cap(cap: u16) {
     let clamped = cap.clamp(1, 16);
     STATE.with(|s| s.borrow_mut().anisotropy_cap = clamped);
@@ -175,6 +182,20 @@ impl Writes {
             belt.finish();
         }
         self.belt_active = false;
+    }
+
+    /// Keep a small texture write in order with the buffer writes, as rows padded for a copy, instead of flushing
+    /// every earlier command to the queue for it. A game with twenty skinned figures writes forty of them a frame.
+    fn push_texture(&mut self, id: u32, region: TextureRegion, src: &[u8], pitch: usize, texel: usize) {
+        let row = region.width as usize * texel;
+        let padded = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
+        self.staging.resize(self.staging.len().next_multiple_of(TEXEL_ALIGNMENT as usize), 0);
+        let start = self.staging.len();
+        for y in 0..region.height as usize {
+            self.staging.extend_from_slice(&src[y * pitch..y * pitch + row]);
+            self.staging.resize(start + (y + 1) * padded, 0);
+        }
+        self.ops.push((id, region.pack(), start as u32, (self.staging.len() - start) as u32));
     }
 
     /// Forget the copied writes. A one-off asset upload (hundreds of MB of geometry in a frame)
@@ -211,6 +232,36 @@ impl Writes {
         }
         self.staging.extend_from_slice(bytes);
         self.ops.push((id, dst, start as u32, size));
+    }
+}
+
+/// The destination of a small texture write, carried in the 64 bits where a buffer write has its offset. No buffer
+/// is 2^63 bytes long.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TextureRegion {
+    pub mip: u32,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The largest texel, whose multiple a copy's offset must be.
+const TEXEL_ALIGNMENT: u64 = 16;
+
+impl TextureRegion {
+    /// Above this a write gets a staging buffer of its own from the queue.
+    pub const LIMIT: usize = 16 * 1024;
+    const FLAG: u64 = 1 << 63;
+
+    fn pack(self) -> u64 {
+        Self::FLAG | (self.mip as u64) << 56 | (self.x as u64) << 42 | (self.y as u64) << 28
+            | (self.width as u64) << 14 | self.height as u64
+    }
+
+    fn unpack(v: u64) -> Option<Self> {
+        let part = |shift: u32| (v >> shift) as u32 & 0x3fff;
+        (v & Self::FLAG != 0).then(|| Self { mip: (v >> 56) as u32 & 0xf, x: part(42), y: part(28), width: part(14), height: part(0) })
     }
 }
 
@@ -296,6 +347,8 @@ pub fn begin_bridge_profile() {
 #[derive(Default)]
 pub(crate) struct State {
     pub tuned: bool,
+    /// The host asked for the replay worker on this page, see [`set_threaded`].
+    pub threaded: bool,
     pub anisotropy_cap: u16,
     pub command_words: Vec<u32>,
     pub slab: Slab,
@@ -400,7 +453,7 @@ pub(crate) fn encode_writes_slice(
         let belt = writes.belt.get_or_insert_with(|| wgpu::util::StagingBelt::new(device.clone(), BELT_CHUNK));
         let size = wgpu::BufferSize::new(need).expect("writes are not empty");
         writes.belt_active = true;
-        let slice = belt.allocate(size, wgpu::BufferSize::new(wgpu::COPY_BUFFER_ALIGNMENT).unwrap());
+        let slice = belt.allocate(size, wgpu::BufferSize::new(TEXEL_ALIGNMENT).unwrap());
         let ok = slice.get_mapped_range_mut().map(|mut range| range.copy_from_slice(staging_bytes)).is_ok();
         ok.then(|| (slice.buffer().clone(), slice.offset()))
     } else {
@@ -417,7 +470,22 @@ pub(crate) fn encode_writes_slice(
         return;
     };
     for &(id, dst, src, size) in ops {
-        if let Ok(b) = slab.buffer(id) {
+        if let Some(to) = TextureRegion::unpack(dst) {
+            if let Ok(t) = slab.texture(id) {
+                enc.copy_buffer_to_texture(
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &staging,
+                        layout: wgpu::TexelCopyBufferLayout { offset: base + src as u64, bytes_per_row: Some(size / to.height), rows_per_image: None },
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &t.tex, mip_level: to.mip, origin: wgpu::Origin3d { x: to.x, y: to.y, z: 0 }, aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d { width: to.width, height: to.height, depth_or_array_layers: 1 },
+                );
+                stats.upload_ops += 1;
+                stats.upload_bytes += size as u64;
+            }
+        } else if let Ok(b) = slab.buffer(id) {
             enc.copy_buffer_to_buffer(&staging, base + src as u64, &b.buf, dst, size as u64);
             stats.upload_ops += 1;
             stats.upload_bytes += size as u64;
@@ -461,7 +529,9 @@ pub(crate) fn flush_writes_now(st: &mut State, g: &Gpu) {
 /// submitted command streams need to run first. This keeps a burst of mip
 /// uploads, plus independent buffer writes, in one GPU submission.
 pub(crate) fn before_texture_upload(st: &mut State, g: &Gpu) {
-    if st.replay.pending() || st.frame.is_some() || !st.finished.is_empty() {
+    if st.replay.pending() || st.frame.is_some() || !st.finished.is_empty()
+        || st.writes.ops.iter().any(|op| TextureRegion::unpack(op.1).is_some())
+    {
         flush_writes_now(st, g);
     }
 }
@@ -477,7 +547,9 @@ fn flush(st: &mut State, g: &Gpu, end_frame: bool) {
 
 fn flush_inline(st: &mut State, g: &Gpu, end_frame: bool) -> Option<wgpu::SubmissionIndex> {
     if gpu::is_lost() { return None; }
-    if st.frame.is_none() && st.finished.is_empty() && st.writes.ops.len() <= 2 {
+    if st.frame.is_none() && st.finished.is_empty() && st.writes.ops.len() <= 2
+        && st.writes.ops.iter().all(|op| TextureRegion::unpack(op.1).is_none())
+    {
         // nothing deferred: a couple of writes go straight to the queue
         for &(id, dst, src, size) in &st.writes.ops {
             if let Ok(b) = st.slab.buffer(id) {
@@ -499,6 +571,7 @@ fn flush_inline(st: &mut State, g: &Gpu, end_frame: bool) -> Option<wgpu::Submis
     // intact for non-frame flushes triggered during a guest API call.
     let trace = if end_frame { rt::call_trace() } else { None };
     if let Some(f) = trace { f("finish"); }
+    gpu::before_commands();
     if !st.writes.ops.is_empty() {
         let mut enc = st.frame.take().unwrap_or_else(|| g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") }));
         encode_writes(st, g, &mut enc);
@@ -716,64 +789,60 @@ pub fn end_window_frame() -> WindowFrame {
 /// Falls back to synchronous [`end_window_frame`] + `queue.present` when a blit
 /// is needed, replay is inactive, or the device is lost.
 pub fn end_window_frame_present(frame: wgpu::SurfaceTexture) -> WindowFrame {
-    if let Err(e) = materialize_window_canvas() {
-        gpu::report(gpu::ErrKind::Internal, format!("window surface acquire: {e}"));
-    }
-    let Some(g) = gpu::get() else {
-        drop(frame);
-        return WindowFrame::default();
-    };
     let mut frame = Some(frame);
-    let mut async_out = None;
-    STATE.with(|s| {
-        let mut st = s.borrow_mut();
-        replay::poll_present(&mut st);
-        let wid = st.window_canvas;
-        let (drew, opaque, needs_blit) = st
-            .canvases
-            .get(wid as usize)
-            .and_then(Option::as_ref)
-            .map(|c| {
-                let drew = c.current != 0;
-                let opaque = c.config.as_ref().is_some_and(|cfg| !cfg.premultiplied);
-                let needs_blit = drew && c.owned.as_ref().is_some_and(|o| o.0 == c.current);
-                (drew, opaque, needs_blit)
-            })
-            .unwrap_or((false, false, false));
-        if drew && !needs_blit && !gpu::is_lost() && st.replay.pending() {
-            let mut release = Vec::new();
-            for c in st.canvases.iter().flatten() {
-                if c.current != 0 && c.owned.as_ref().map(|o| o.0) != Some(c.current) {
-                    release.push(c.current);
-                    release.extend_from_slice(&c.direct_views);
-                }
-            }
-            replay::present(&mut st, g.as_ref(), release, frame.take().unwrap());
-            let State { canvases, slab, .. } = &mut *st;
-            for c in canvases.iter_mut().flatten() {
-                c.release_current(slab);
-            }
-            async_out = Some(WindowFrame { drew: true, opaque, blitted: false });
-        }
-    });
-    if let Some(out) = async_out {
-        WINDOW.with(|w| {
-            let mut w = w.borrow_mut();
-            w.drew = out.drew;
-            w.target = None;
-            if let Some(l) = &mut w.lazy {
-                l.attempted = false;
-            }
-        });
+    if let Some(out) = present_from_worker(&mut frame, || {}) {
         return out;
     }
     let out = end_window_frame();
-    if let Some(frame) = frame {
+    if let (Some(frame), Some(g)) = (frame, gpu::get()) {
         if out.drew && !gpu::is_lost() {
             g.queue.present(frame);
         }
     }
     out
+}
+
+/// Let the replay worker finish and present the frame while the page goes on with the next one. `before` runs once
+/// the previous image is on its way to the screen. None leaves the frame and the page's work with the caller.
+pub fn present_from_worker(frame: &mut Option<wgpu::SurfaceTexture>, before: impl FnOnce()) -> Option<WindowFrame> {
+    if let Err(e) = materialize_window_canvas() {
+        gpu::report(gpu::ErrKind::Internal, format!("window surface acquire: {e}"));
+    }
+    let g = gpu::get()?;
+    let out = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        replay::poll_present(&mut st);
+        let canvas = st.canvases.get(st.window_canvas as usize).and_then(Option::as_ref)?;
+        let drew = canvas.current != 0;
+        let opaque = canvas.config.as_ref().is_some_and(|cfg| !cfg.premultiplied);
+        let blits = canvas.owned.as_ref().is_some_and(|o| o.0 == canvas.current);
+        if !drew || blits || gpu::is_lost() || !st.replay.pending() {
+            return None;
+        }
+        let image = frame.take()?;
+        let mut release = Vec::new();
+        for c in st.canvases.iter().flatten() {
+            if c.current != 0 && c.owned.as_ref().map(|o| o.0) != Some(c.current) {
+                release.push(c.current);
+                release.extend_from_slice(&c.direct_views);
+            }
+        }
+        replay::present(&mut st, g.as_ref(), release, image, before);
+        let State { canvases, slab, .. } = &mut *st;
+        for c in canvases.iter_mut().flatten() {
+            c.release_current(slab);
+        }
+        Some(WindowFrame { drew: true, opaque, blitted: false })
+    })?;
+    WINDOW.with(|w| {
+        let mut w = w.borrow_mut();
+        w.drew = out.drew;
+        w.target = None;
+        if let Some(l) = &mut w.lazy {
+            l.attempted = false;
+        }
+    });
+    Some(out)
 }
 
 /// Wait for any in-flight asynchronous frame presentation on the replay worker.
@@ -895,8 +964,13 @@ pub fn window_canvas_size() -> Option<(u32, u32)> {
 /// Process completed GPU work (map callbacks, work-done); pages also poll on their own while
 /// they wait for something.
 pub fn poll() {
-    STATE.with(|s| replay::poll_present(&mut s.borrow_mut()));
-    if let Some(g) = gpu::get() {
+    // Every submission polls the device as well. The replay worker's next one is near, and holds the locks meanwhile.
+    let busy = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        replay::poll_present(&mut st);
+        st.replay.pending()
+    });
+    if let Some(g) = gpu::get().filter(|_| !busy) {
         let _ = g.device.poll(wgpu::PollType::Poll);
     }
     reclaim::poll();
@@ -938,6 +1012,21 @@ pub fn take_stats() -> Stats {
         replay::snapshot(&mut st);
         std::mem::take(&mut st.stats)
     })
+}
+
+/// The counters as far as they are known, without waiting: what the replay worker has still to do counts in a later frame.
+pub fn known_stats() -> Stats {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        replay::poll_present(&mut st);
+        st.stats
+    })
+}
+/// [`known_stats`] since the last time they were taken.
+pub fn take_known_stats() -> Stats {
+    let stats = known_stats();
+    STATE.with(|s| s.borrow_mut().stats = Stats::default());
+    stats
 }
 
 /// An owned render target for headless runs: pass `texture()` to [`set_window_target`] each

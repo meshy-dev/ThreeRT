@@ -63,7 +63,7 @@ test("SunLight uses its world position with infinite range, including in a mater
   const lights = new MaterialLights();
   lights.begin();
   lights.scene.push(sun);
-  lights.finishScene([], new Float32Array(64));
+  lights.finishScene([], new Float32Array(64), new T.PerspectiveCamera());
   assert.deepEqual(lights.sceneMissing, []);
   assert.ok(lights.rows.bytes > 0);
   const directional = new T.DirectionalLight();

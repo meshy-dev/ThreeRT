@@ -3790,7 +3790,9 @@ impl Blas {
             queue.lock_life().prepare_compact(self).unwrap_or(0) // '0' means no wait is necessary
         } else {
             // We can safely unwrap below since we just set the `compacted_state` to `BlasCompactState::Waiting`.
-            let (mut callback, status) = self.read_back_compact_size(state).unwrap();
+            let (mut callback, status) = self
+                .read_back_compact_size(state, &device.snatchable_lock.read())
+                .unwrap();
             if let Some(callback) = callback.take() {
                 callback(status);
             }
@@ -3805,6 +3807,7 @@ impl Blas {
     pub(crate) fn read_back_compact_size(
         &self,
         mut state: MutexGuard<'_, BlasCompactState>,
+        snatch_guard: &SnatchGuard,
     ) -> Option<BlasCompactReadyPendingClosure> {
         let pending_compact = match mem::replace(&mut *state, BlasCompactState::Idle) {
             BlasCompactState::Waiting(pending_mapping) => pending_mapping,
@@ -3831,14 +3834,23 @@ impl Blas {
                                 &[0..size_of::<wgpu_types::BufferAddress>() as wgt::BufferAddress],
                             );
                         }
-                        let size = core::ptr::read_unaligned(
+                        let mut size = core::ptr::read_unaligned(
                             mapping.ptr.as_ptr().cast::<wgt::BufferAddress>(),
                         );
                         self.device.raw().unmap_buffer(compaction_buffer);
-                        if self.size_info.acceleration_structure_size != 0 {
-                            debug_assert_ne!(size, 0);
+                        if size == 0 {
+                            size = self
+                                .try_raw(snatch_guard)
+                                .ok()
+                                .and_then(|raw| {
+                                    self.device.raw().acceleration_structure_compact_size(raw)
+                                })
+                                .unwrap_or(0);
                         }
-                        *state = BlasCompactState::Ready { size };
+                        // A structure of unknown size stays as it was built.
+                        if size != 0 || self.size_info.acceleration_structure_size == 0 {
+                            *state = BlasCompactState::Ready { size };
+                        }
                         Ok(())
                     }
                     Err(err) => Err(BlasPrepareCompactError::from(DeviceError::from_hal(err))),
@@ -3890,7 +3902,8 @@ pub struct Tlas {
     pub(crate) flags: wgt::AccelerationStructureFlags,
     pub(crate) built_index: RwLock<Option<NonZeroU64>>,
     pub(crate) last_build: Mutex<TlasHistory>,
-    pub(crate) dependencies: RwLock<Vec<Arc<Blas>>>,
+    /// ThreeRT patch: shared with the submissions that bind this TLAS, which keep its BLASes alive (PATCH.md).
+    pub(crate) dependencies: RwLock<Arc<Vec<Arc<Blas>>>>,
     pub(crate) max_intersection_index: RwLock<Option<u32>>,
     /// ThreeRT patch: what the instance buffer holds, slot by slot, between builds (PATCH.md).
     pub(crate) slots: Mutex<TlasSlots>,
@@ -3991,7 +4004,7 @@ impl Tlas {
             flags: desc.flags,
             built_index: RwLock::new(rank::TLAS_BUILT_INDEX, None),
             last_build: Mutex::new(rank::TLAS_LAST_BUILD, Default::default()),
-            dependencies: RwLock::new(rank::TLAS_DEPENDENCIES, Vec::new()),
+            dependencies: RwLock::new(rank::TLAS_DEPENDENCIES, Default::default()),
             slots: Mutex::new(rank::TLAS_SLOTS, Default::default()),
             device,
             max_intersection_index: RwLock::new(rank::TLAS_MAX_INTERSECTION_IDX, None),

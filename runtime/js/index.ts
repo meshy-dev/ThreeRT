@@ -11,6 +11,7 @@ import * as win from "./core/window.ts";
 import { installCanvas2D } from "./canvas2d.ts";
 import { surfaces, type ImageHost } from "./shared/surfaces.ts";
 import { installAssetFetch, installNet } from "./net.ts";
+import { installAudio } from "./audio.ts";
 import { installThreeRTCapabilities } from "./core/capabilities.ts";
 import { installOS } from "./os.ts";
 import { installWasm } from "./core/wasm.ts";
@@ -147,13 +148,12 @@ export function installRuntime() {
   installWasm();
 
   // optional native subsystems (only mounted when the host installs them on __native)
-  if (__native.c2d) {
-    installCanvas2D();
-    if (!g.Image) Object.assign(g, { Image: RuntimeImage, HTMLImageElement: RuntimeImage });
-  }
+  installCanvas2D();
+  if (__native.c2d && !g.Image) Object.assign(g, { Image: RuntimeImage, HTMLImageElement: RuntimeImage });
   if (__native.net) installNet();
   else if (__native.sys.readAsset) installAssetFetch();
-  installThreeRTCapabilities();
+  installThreeRTCapabilities().setStorageFeatures(win.localStoragePersists ? ["local", "persistent"] : ["local"]);
+  if (__native.audio) installAudio();
   installOS(); // ThreeRT.os: app icons, wallpaper, appearance... (empty without __native.os)
 
   // Minimal document surface for libraries (three.js, UI helpers) without a browser DOM.
@@ -168,7 +168,8 @@ export function installRuntime() {
     hasFocus: () => focused,
     get title() { return __boot.title ?? ""; },
     set title(_v: string) { /* the shell owns the window title */ },
-    documentElement: { lang: __boot.lang ?? "en-US", style: {} },
+    documentElement: { lang: __boot.lang ?? "", style: {} },
+    fonts: surfaces.fonts,
     createElement(tag: string) {
       if (String(tag).toLowerCase() === "img" && g.Image) return new g.Image();
       if (String(tag).toLowerCase() === "canvas") return new g.OffscreenCanvas(300, 150);

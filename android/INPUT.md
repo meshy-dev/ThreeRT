@@ -66,6 +66,8 @@ The build rejects a shipped title without a valid `input` (unknown ids or scheme
 
 Set `controls.gamepad` to `"standard"` for pages that read `navigator.getGamepads()`. The standard layout forwards both sticks and analog brake and gas values. A tap that finishes between polls stays visible for one sample, up to 250 ms. Cancel, focus loss and disconnect clear held inputs. Explicit bindings override individual buttons. The host keeps L3 for the game menu. Fall Line uses a left stick and buttons. Its R3 binding sends `KeyH` and the rest of its driving controls go through the page’s own controller support.
 
+The controller also has `vibrationActuator` where the device can rumble: `playEffect("dual-rumble", { duration, startDelay, strongMagnitude, weakMagnitude })` and `reset()`, as in a browser, and `navigator.vibrate()` for a pattern. A handheld has one motor, which gets the strong magnitude or six tenths of the weak one, whichever is more. An effect lasts at most five seconds, a new one replaces the one that plays, and leaving the game stops it.
+
 A page that always shows keyboard prompts can declare `guide.gamepadKeycaps` with an element `id` and one array of labels per row in `rows`. The controller scheme relabels the existing `kbd` elements in order and hides unused alternatives. The page keeps its localized action names. The other schemes keep the original prompts.
 
 The `companion.defaultTab` field selects the starting panel on a second display. A `companion.deck` entry routes its labeled action through the same bindings and release handling as the game controller. A deck never changes the capabilities required to start the game.

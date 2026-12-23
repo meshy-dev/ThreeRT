@@ -463,6 +463,8 @@ test("instance installation forwards compile arguments, rejections, termination 
   first.setIndirectDiffuseVisible(false);
   first.setIndirectSpecularVisible(false);
   first.setDirectSpecularVisible(false);
+  first.reserveGpuTime(5);
+  assert.throws(() => first.reserveGpuTime(NaN), /nonnegative/);
   assert.equal(first.enabled, true);
   assert.notEqual(r.compileAsync,original);
   await r.compileAsync(scene,camera,target,progress);

@@ -69,6 +69,22 @@ pub(crate) fn display_timing() -> bool {
         .is_some_and(|dev| dev.enabled_device_extensions().contains(&ash::google::display_timing::NAME))
 }
 
+/// Ask for the next image to be shown at this time. Zero leaves it to the queue.
+fn show_at(surface: &wgpu::Surface<'_>, presentation_ns: i64, frame_id: u32) {
+    if presentation_ns <= 0 {
+        return;
+    }
+    // SAFETY: The surface is live and configured. The owner thread configures and
+    // acquires, and nothing else presents at this moment. No borrowed handle
+    // leaves this callback.
+    if let Some(raw) = unsafe { surface.as_hal::<wgpu::hal::api::Vulkan>() } {
+        raw.set_next_present_time(ash::vk::PresentTimeGOOGLE {
+            present_id: frame_id,
+            desired_present_time: presentation_ns as u64,
+        });
+    }
+}
+
 fn configure(
     surface: &wgpu::Surface<'_>,
     config: &wgpu::SurfaceConfiguration,
@@ -100,6 +116,7 @@ impl Swapchain {
     }
 
     fn retire(&mut self) -> Result<(), String> {
+        webgpu::wait_present();
         let ahead = self.reclaim()?;
         let frame = self.current.take().or_else(|| ahead?.ok().map(|frame| frame.image));
         if let Some(image) = frame
@@ -119,6 +136,8 @@ impl Swapchain {
             return Ok(Some(frame.texture.clone()));
         }
         let begin = Instant::now();
+        // The last image has to be on its way before the next one is taken.
+        webgpu::wait_present();
         let mut ahead = self.reclaim()?;
         check_device()?;
         let mut config_error = None;
@@ -186,6 +205,9 @@ impl VulkanWindow {
                 | wgpu::Features::TIMESTAMP_QUERY
                 | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
                 | wgpu::Features::EXPERIMENTAL_RAY_QUERY,
+            // The desktop's blocks of 256 MiB left 600 MiB unused after loading a street, of the memory
+            // the processor shares.
+            memory_hints: wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: 32 << 20..64 << 20 },
             ..Default::default()
         })?;
         let window_id = window.ptr().as_ptr() as usize;
@@ -364,6 +386,18 @@ impl VulkanWindow {
     ) -> Result<(bool, bool), String> {
         let surface = &mut *self.0.borrow_mut();
         crate::trace::submit();
+        // A page whose commands are replayed on a thread doesn't wait for it: the thread presents, too.
+        if surface.error.is_none() && surface.current.is_some() && matches!(guest, Guest::Script(_)) {
+            let handle = surface.surface.clone();
+            let timed = surface.config.present_mode == wgpu::PresentMode::Fifo && display_timing();
+            let shown = webgpu::present_from_worker(&mut surface.current, || {
+                if timed { show_at(&handle, presentation_ns, frame_id) }
+            });
+            if let Some(out) = shown {
+                check_device()?;
+                return Ok((out.drew, false));
+            }
+        }
         let out = webgpu::end_window_frame();
         check_device()?;
         if let Some(error) = surface.error.take() {
@@ -394,19 +428,8 @@ impl VulkanWindow {
         // Vulkan has no portable way of cancelling an acquired frame on Android.
         // If JS reconfigured or resized just after acquiring, release through present.
         crate::trace::stage("surface.present");
-        if presentation_ns > 0
-            && surface.config.present_mode == wgpu::PresentMode::Fifo
-            && display_timing()
-        {
-            // SAFETY: The acquired image belongs to this live, configured
-            // Vulkan surface. Only its owner thread configures or presents
-            // it. No borrowed handle leaves this callback.
-            if let Some(raw) = unsafe { surface.surface.as_hal::<wgpu::hal::api::Vulkan>() } {
-                raw.set_next_present_time(ash::vk::PresentTimeGOOGLE {
-                    present_id: frame_id,
-                    desired_present_time: presentation_ns as u64,
-                });
-            }
+        if surface.config.present_mode == wgpu::PresentMode::Fifo && display_timing() {
+            show_at(&surface.surface, presentation_ns, frame_id);
         }
         if let Some(worker) = &mut surface.worker {
             // A prefetched image would still be live when the owner reconfigures.

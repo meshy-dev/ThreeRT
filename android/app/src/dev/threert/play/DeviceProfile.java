@@ -44,6 +44,18 @@ final class DeviceProfile {
         );
     }
 
+    /** The screen's mode at this rate and its current size, or zero. */
+    static int modeAt(Display display, float hz) {
+        try {
+            if (display == null) return 0;
+            Display.Mode current = display.getMode();
+            for (Display.Mode m : display.getSupportedModes())
+                if (m.getPhysicalWidth() == current.getPhysicalWidth() && m.getPhysicalHeight() == current.getPhysicalHeight()
+                    && Math.abs(m.getRefreshRate() - hz) < hz * .005f) return m.getModeId();
+        } catch (RuntimeException ignored) {}
+        return 0;
+    }
+
     static DeviceProfile detect(Activity activity) {
         long totalMem = 4L * DeviceTier.GIB;
         boolean lowRam = false;

@@ -3,7 +3,6 @@ use core::{
     cmp::max,
     mem,
     num::NonZeroU64,
-    ops::Deref,
 };
 
 use smallvec::SmallVec;
@@ -148,7 +147,7 @@ impl super::CommandEncoder {
                     tlas.check_is_valid()?;
                     build_command.tlas_s_built.push(TlasBuild {
                         tlas,
-                        dependencies: Vec::new(),
+                        dependencies: Default::default(),
                         max_intersection_idx: None,
                         required_intersection_types: Vec::new(),
                         snapshot: None,
@@ -571,7 +570,7 @@ pub(crate) fn build_acceleration_structures(
         slots.upload = Some(package.upload);
         build_command.tlas_s_built.push(TlasBuild {
             tlas: tlas.clone(),
-            dependencies,
+            dependencies: Arc::new(dependencies),
             max_intersection_idx,
             required_intersection_types,
             snapshot: Some(crate::resource::TlasSnapshot {
@@ -769,7 +768,7 @@ pub(crate) fn build_acceleration_structures(
 
 impl CommandBufferMutable {
     pub(crate) fn validate_acceleration_structure_actions(
-        &self,
+        &mut self,
         snatch_guard: &SnatchGuard,
         command_index_guard: &mut RwLockWriteGuard<CommandIndices>,
     ) -> Result<(), ValidateAsActionsError> {
@@ -833,7 +832,7 @@ impl CommandBufferMutable {
                             }
                             history.submitted = tlas_build.snapshot;
                         }
-                        for blas in &tlas_build.dependencies {
+                        for blas in tlas_build.dependencies.iter() {
                             if blas.built_index.read().is_none() {
                                 return Err(ValidateAsActionsError::UsedUnbuiltBlas(
                                     blas.error_ident(),
@@ -842,11 +841,7 @@ impl CommandBufferMutable {
                             }
                         }
                         *tlas_build.tlas.built_index.write() = Some(build_command_index);
-                        tlas_build
-                            .tlas
-                            .dependencies
-                            .write()
-                            .clone_from(&tlas_build.dependencies);
+                        *tlas_build.tlas.dependencies.write() = tlas_build.dependencies.clone();
                         *tlas_build.tlas.max_intersection_index.write() =
                             tlas_build.max_intersection_idx;
                         *tlas_build.tlas.required_intersection_types.write() =
@@ -860,7 +855,7 @@ impl CommandBufferMutable {
                     if (*tlas_build_index).is_none() {
                         return Err(ValidateAsActionsError::UsedUnbuiltTlas(tlas.error_ident()));
                     }
-                    for blas in dependencies.deref() {
+                    for blas in dependencies.iter() {
                         let blas_build_index = *blas.built_index.read();
                         if blas_build_index.is_none() {
                             return Err(ValidateAsActionsError::UsedUnbuiltBlas(
@@ -876,6 +871,8 @@ impl CommandBufferMutable {
                         }
                         blas.try_raw(snatch_guard)?;
                     }
+                    // A later build can take a BLAS out of the TLAS while this submission still traces it.
+                    self.trackers.bound_blas_s.insert_single(dependencies.clone());
                 }
                 AsAction::TraceTlas(tlas, intersection_types) => {
                     let current_max = tlas.max_intersection_index.read();
@@ -1595,6 +1592,19 @@ fn build_blas<'a>(
     if blas_present && tlas_present {
         unsafe {
             cmd_buf_raw.transition_buffers(&[scratch_buffer_barrier]);
+        }
+    }
+
+    // The size a BLAS compacts to is known once its build is done. Adreno drivers otherwise read a
+    // size that is too small, and the compact copy is then broken.
+    if !blas_s_for_compaction.is_empty() {
+        unsafe {
+            cmd_buf_raw.place_acceleration_structure_barrier(hal::AccelerationStructureBarrier {
+                usage: hal::StateTransition {
+                    from: hal::AccelerationStructureUses::BUILD_OUTPUT,
+                    to: hal::AccelerationStructureUses::QUERY_INPUT,
+                },
+            });
         }
     }
 

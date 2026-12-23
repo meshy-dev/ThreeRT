@@ -70,6 +70,36 @@ test("budget scales down only on sustained GPU load, restores lobes first and re
   assert.equal(b.scale,1);
 });
 
+test("the page's own passes take their share of the budget, and the view stops shrinking at its smallest size", () => {
+  const options = { targetFps: 36, renderScale: 0.625, minRenderPixels: 720 * 405, reservedGpuMs: 0 };
+  const settled = (cost: number, w = 1440, h = 810) => {
+    const b = new ViewBudget(options, options.renderScale);
+    b.resize(w, h);
+    // A view that costs so much at a full scale.
+    for (let i = 0; i < 60; i++) b.sample(cost * b.scale ** 2, b.generation, false);
+    return b.size();
+  };
+  assert.deepEqual(settled(50), [900, 507]);
+  options.reservedGpuMs = 9;
+  assert.deepEqual(settled(50), [810, 456]);
+  assert.deepEqual(settled(500), [720, 405]);
+  // A larger window has the same smallest view.
+  assert.deepEqual(settled(500, 1920, 1080), [720, 405]);
+  // However much is reserved, a quarter of the frame stays.
+  options.reservedGpuMs = 1000;
+  assert.deepEqual(settled(16), [900, 507]);
+  // It can change while the view is running.
+  options.reservedGpuMs = 0;
+  const b = new ViewBudget(options, options.renderScale);
+  b.resize(1440, 810);
+  const run = () => { for (let i = 0; i < 60; i++) b.sample(50 * b.scale ** 2, b.generation, false); return b.size(); };
+  assert.deepEqual(run(), [900, 507]);
+  b.reserved = 9;
+  assert.deepEqual(run(), [810, 456]);
+  for (const value of [-1, NaN, Infinity]) assert.throws(() => rayTracingOptions({ reservedGpuMs: value }), /reservedGpuMs/);
+  for (const value of [-1, 0, 1.5]) assert.throws(() => rayTracingOptions({ minRenderPixels: value }), /minRenderPixels/);
+});
+
 test("missing GPU timestamps preserve both successful reconstruction and real fallback reasons", () => {
   const camera = new THREE.PerspectiveCamera();
   const renderer = {

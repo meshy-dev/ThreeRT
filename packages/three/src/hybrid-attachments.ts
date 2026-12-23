@@ -1,5 +1,5 @@
 import * as T from "three/webgpu";
-import { ivec2, outputStruct, screenCoordinate, screenUV, texture, textureLoad, uniform, vec4 } from "three/tsl";
+import { Fn, float, ivec2, outputStruct, screenCoordinate, screenUV, select, texture, textureLoad, uniform, vec2, vec4 } from "three/tsl";
 
 // Only redirect attachments whose meaning survives a nearest-texel resolve.
 // Never alias an external depth texture or invent a location for the HDR output.
@@ -28,6 +28,7 @@ export class AttachmentResolve {
   readonly input: T.RenderTarget;
   readonly color: T.Texture;
   private readonly size = uniform(new T.Vector2());
+  private readonly jitter = uniform(new T.Vector2());
   private readonly material = new T.NodeMaterial();
   private readonly quad = new T.QuadMesh(this.material);
 
@@ -41,15 +42,33 @@ export class AttachmentResolve {
     this.resolved = texture(output);
     const input = this.input = target.clone();
     this.color = input.textures.find(t => t.name === "output") ?? input.texture;
-    const coord = ivec2(screenUV.mul(this.size));
-    const colors = input.textures.map(t => t === this.color
-      ? vec4(this.resolved.load(ivec2(screenUV.mul(this.displaySize))).rgb,textureLoad(t,coord).a)
-      : textureLoad(t,coord));
+    const sharp = this.resolved.load(ivec2(screenUV.mul(this.displaySize))).rgb;
+    const coord = this.nearest(sharp).toVar();
+    const colors = input.textures.map(t => t === this.color ? vec4(sharp,textureLoad(t,coord).a) : textureLoad(t,coord));
     const material = this.material;
     material.fragmentNode = colors.length === 1 ? colors[0] : outputStruct(...colors);
     material.depthTest = material.depthWrite = !!input.depthTexture;
     material.depthFunc = T.AlwaysDepth;
     if (input.depthTexture) material.depthNode = textureLoad(input.depthTexture,coord).x;
+  }
+
+  /** The sample that stands for a pixel of the display in the depth and the other attachments. Next to an outline the
+   * closest one is as often on the wrong side: fog, particles and whatever else reads the depth then draw blocks along
+   * it. The resolved color knows the side. Of the four samples around the pixel take the one with that color. */
+  private nearest(sharp: T.Node<"vec3">) {
+    return Fn(() => {
+      const curve = (c: T.Node<"vec3">) => c.max(0).add(0.001).log2();
+      const at = screenUV.mul(this.size).sub(this.jitter).sub(0.5), base = at.floor(), last = this.size.sub(1);
+      const want = curve(sharp).toVar(), best = vec2(0).toVar(), least = float(1e6).toVar();
+      for (const [x, y] of [[0, 0], [1, 0], [0, 1], [1, 1]] as const) {
+        const tap = base.add(vec2(x, y)).clamp(vec2(0), last).toVar();
+        const off = curve(textureLoad(this.color, ivec2(tap)).rgb).sub(want), away = at.sub(tap);
+        const cost = off.dot(off).add(away.dot(away).mul(0.05)).toVar();
+        best.assign(select(cost.lessThan(least), tap, best));
+        least.assign(cost.min(least));
+      }
+      return ivec2(best);
+    })();
   }
 
   matches(target: T.RenderTarget) {
@@ -60,7 +79,9 @@ export class AttachmentResolve {
       input.textures.every((t,i) => t.name === target.textures[i].name && t.type === target.textures[i].type);
   }
 
-  present(renderer: T.WebGPURenderer, display?: T.RenderTarget, resolved: T.Texture = this.output) {
+  /** The offset of the samples in their pixels is `dx`, `dy`. */
+  present(renderer: T.WebGPURenderer, dx: number, dy: number, display?: T.RenderTarget, resolved: T.Texture = this.output) {
+    this.jitter.value.set(dx,dy);
     this.resolved.value = resolved;
     this.displaySize.value.set(resolved.width,resolved.height);
     this.size.value.set(this.input.width,this.input.height);

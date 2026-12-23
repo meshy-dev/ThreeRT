@@ -77,7 +77,7 @@ export type ShellEvent =
   /** A second screen came or went. */
   | { type: "layout"; dual: boolean }
   /** The shown sources changed: the titles to list, keeping the selection by slug when it is still listed. */
-  | { type: "catalog"; catalog: Catalog; selected?: string }
+  | { type: "catalog"; catalog: Catalog; selected?: string; covers?: string[] }
   /** A controller came or went, or Settings changed the input mode. */
   | ({ type: "input" } & InputState);
 

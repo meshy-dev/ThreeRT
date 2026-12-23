@@ -1,9 +1,10 @@
 import * as THREE from 'three/webgpu';
 import * as TSL from 'three/tsl';
 import { installDrawingPipeline } from '../../webgpu/js/admission.ts';
-import { createExposureMeter, createMotionResolve, enableHybridRayTracing } from '../../packages/three/src/hybrid.ts';
+import { createExposureMeter, createMotionResolve, enableHybridRayTracing, type RayTracingOptions } from '../../packages/three/src/hybrid.ts';
 import {hybridLaunchOptions} from './policy.ts';
 import {readPackageHybrid} from '../catalog/hybrid-package.ts';
+import {simplifyCharacters} from './characters.ts';
 
 // The three.js a client gives a project that asks for hybrid ray
 // tracing (threert.json "renderer": "hybrid"). It is three.js r188's own
@@ -11,6 +12,7 @@ import {readPackageHybrid} from '../catalog/hybrid-package.ts';
 // (webgpu/HYBRID.md): three.js still draws the picture; the GPU's ray queries
 // supply shadows, ambient occlusion, indirect light and reflections. Without
 // ray queries the extension stands aside and the renderer draws raster.
+declare const __DEVELOPMENT__:boolean;
 const host=globalThis as any;
 const ignored:string[]=[];
 const options=hybridLaunchOptions(host.__boot, problem=>{
@@ -22,6 +24,15 @@ const options=hybridLaunchOptions(host.__boot, problem=>{
 host.__hybridSettings={asked:readPackageHybrid(host.__boot?.package?.hybrid?host.__boot.package:host.__boot?.game),applied:options,ignored};
 // Read now: player.js deletes __boot before the game makes its renderer.
 const diagnostic=!!host.__boot?.diagnostic;
+// What this device traces with, whatever the package asks for: the renderer's options only a client chooses
+// (HybridProfile.java). A desktop's page has none.
+const device=host.__boot?.tracing as RayTracingOptions&{characters?:boolean}|undefined;
+if(device){
+  const {characters,...settings}=device;
+  Object.assign(options,settings);
+}
+const characters=!!device?.characters;
+if(__DEVELOPMENT__)Object.assign(options,host.__boot?.tune);
 // The person's ray tracing preference (docs/RAY-TRACING-SWITCH.md): off starts the project raster.
 if(host.__boot?.rayTracing===false)host.__rayTracingWanted??=false;
 // Three bounds every mesh before culling its first frame: two passes over the positions through accessor calls,
@@ -52,6 +63,7 @@ class WebGPURenderer extends THREE.WebGPURenderer {
   readonly createMotionResolve=createMotionResolve;
   get rayTracingEnabled(){return this.rayTracing?.enabled??false;}
   getHybridStats(){return this.rayTracing?.stats??null;}
+  reserveGpuTime(milliseconds:number){this.rayTracing?.reserveGpuTime(milliseconds);}
   setIndirectDiffuseVisible(visible:boolean){this.rayTracing?.setIndirectDiffuseVisible(visible);}
   setDirectSpecularVisible(visible:boolean){this.rayTracing?.setDirectSpecularVisible(visible);}
   setIndirectSpecularVisible(visible:boolean){this.rayTracing?.setIndirectSpecularVisible(visible);}
@@ -67,6 +79,7 @@ class WebGPURenderer extends THREE.WebGPURenderer {
     host.__threeRTRenderer=this;
     if(this.rayTracing&&host.__rayTracingWanted===false)this.rayTracing.enabled=false;
     rasterFallback(this);
+    if(characters&&this.rayTracing)simplifyCharacters(this);
   }
   async init(){
     if(!this.initialized) installDrawingPipeline(this, THREE.StandardDrawingPipeline);
@@ -128,6 +141,7 @@ host.__rayTracingApply=(enabled:boolean)=>{
 // whether the device opened with ray queries, and whether the main view is ray traced and if not why
 // (stats.rasterReason), every two seconds. From the start, so a page that never makes our renderer says so too.
 if(diagnostic)setInterval(report,2000);
+if(__DEVELOPMENT__&&host.__boot?.frameLog)setInterval(()=>{const s=host.__threeRTHybrid?.stats;console.log('hybrid '+JSON.stringify(s&&{active:s.active,reason:s.rasterReason,visible:s.visibleTriangles,chunks:s.rayChunks,reused:s.prepassReusedDraws,builds:s.prepassBundleBuilds,instances:s.instances,triangles:s.triangles,blas:s.blasBuilds,refits:s.blasRefits,render:s.renderWidth+'x'+s.renderHeight,ms:s.viewGpuMs,dynamic:s.dynamicResolution,sampling:s.raySampling,ray:s.rayWidth+'x'+s.rayHeight,lights:s.lights,skipped:s.skippedMeshes}));},4000);
 function report(){
   const gpu=host.__native?.gpu;
   let device='';

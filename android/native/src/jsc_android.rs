@@ -36,6 +36,11 @@ unsafe extern "C" fn __wrap_JSGlobalContextRelease(ctx: JSGlobalContextRef) {
     }
 }
 
+/// What a new page or worker needs before its first script.
+pub fn prepare(c: jsc::Ctx) -> Result<(), String> {
+    c.eval(include_str!("hypot.js"), "hypot.js").map(drop)
+}
+
 pub mod watchdog {
     use super::*;
     use std::sync::{

@@ -77,6 +77,7 @@ final class AppState: ObservableObject {
         Page.shared.close()
         playerView = nil
         screen = returnTo == .library ? .library : returnTo
+        Library.shared.wake()
     }
 
     /// A link from outside: threert://github.com/owner/repo (or an https://github.com address).

@@ -215,6 +215,11 @@ pub trait DynDevice: DynResource {
         &self,
         acceleration_structure: &dyn DynAccelerationStructure,
     ) -> wgt::BufferAddress;
+    /// Dynamic version of [Device::acceleration_structure_compact_size]
+    unsafe fn acceleration_structure_compact_size(
+        &self,
+        acceleration_structure: &dyn DynAccelerationStructure,
+    ) -> Option<wgt::BufferAddress>;
     /// Dynamic version of [Device::destroy_acceleration_structure]
     unsafe fn destroy_acceleration_structure(
         &self,
@@ -646,6 +651,14 @@ impl<D: Device + DynResource> DynDevice for D {
     ) -> wgt::BufferAddress {
         let acceleration_structure = acceleration_structure.expect_downcast_ref();
         unsafe { D::get_acceleration_structure_device_address(self, acceleration_structure) }
+    }
+
+    unsafe fn acceleration_structure_compact_size(
+        &self,
+        acceleration_structure: &dyn DynAccelerationStructure,
+    ) -> Option<wgt::BufferAddress> {
+        let acceleration_structure = acceleration_structure.expect_downcast_ref();
+        unsafe { D::acceleration_structure_compact_size(self, acceleration_structure) }
     }
 
     unsafe fn destroy_acceleration_structure(

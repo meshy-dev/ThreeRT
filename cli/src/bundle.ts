@@ -99,8 +99,13 @@ function stageManifest(m: AppManifest, out: string) {
 }
 
 function stageStatic(root: string, m: AppManifest, out: string) {
-  stageManifest(m, out);
+  stageIdentity(root, m, out);
   if (m.assets) cpSync(resolve(root, m.assets), join(out, m.assets), { recursive: true, filter: src => !src.split(/[\\/]/).pop()!.startsWith(".") });
+}
+
+/** What a shell needs to know of the app itself: app.json, the icon and the splash image. */
+export function stageIdentity(root: string, m: AppManifest, out: string) {
+  stageManifest(m, out);
   if (m.icon) copyFileSync(resolve(root, m.icon), join(out, "icon.png"));
   if (typeof m.splash === "object" && m.splash.image) copyFileSync(resolve(root, m.splash.image), join(out, "splash.png"));
 }

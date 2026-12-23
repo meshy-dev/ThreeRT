@@ -36,3 +36,15 @@ test("uniform overrides compile the same sampling and filter programs as rayScal
     assert.equal(code(grid).match(/for \(var y = -radius/g)?.length, 1);
   }
 });
+
+test("the interleaved bounce brings its wide estimate, and nothing else pays for it", () => {
+  const settings = { shadowSamples: 1, aoSamples: 1, aoRadius: 1.5, interleavedAO: true, interleavedGI: true,
+    denoiser: "temporal" } as const;
+  assert.equal(planSampling({ ...settings, diffuseSamples: 0, reflectionSamples: 0 }).interleavedGI, true);
+  const code = (interleavedAO: boolean, interleavedGI: boolean) =>
+    visibilityWGSL("", { grid: planRayGrid({}), temporal: true, interleavedAO, interleavedGI });
+  for (const entry of ["fn widenRows", "fn widenColumns", "wideIn"]) {
+    assert.ok(code(true, true).includes(entry), entry);
+    assert.ok(!code(true, false).includes(entry) && !code(false, false).includes(entry), entry);
+  }
+});

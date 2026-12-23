@@ -12,10 +12,12 @@ path = "src/main.rs"
 [features]
 default = ["jsc"]
 jsc = ["threert-webgpu/jsc"]
+# Web Audio, for hosts that make sound (tools/build.ts); a plain WebGPU host links no audio crates.
+audio = ["dep:threert-audio"]
 fsr = ["hybrid", "threert-webgpu/fsr"]
 dlss = ["hybrid", "threert-webgpu/dlss"]
 oidn = ["hybrid", "threert-webgpu/oidn"]
-hybrid = ["threert-webgpu/ray-query", "threert-webgpu/native-raster", "dep:winit", "dep:serde_json", "dep:wry", "dep:percent-encoding", "dep:windows"]
+hybrid = ["dep:saves", "threert-webgpu/ray-query", "threert-webgpu/native-raster", "dep:winit", "dep:serde_json", "dep:wry", "dep:percent-encoding", "dep:windows"]
 v8 = ["threert-webgpu/v8"]
 
 [dependencies]
@@ -23,6 +25,8 @@ serde_json = { version = "1", optional = true }
 jsc.workspace = true
 rt.workspace = true
 canvas2d.workspace = true
+threert-audio = { path = "../../runtime/crates/audio", optional = true }
+saves = { package = "threert-saves", path = "../../runtime/crates/saves", optional = true }
 threert-webgpu = { path = "..", default-features = false }
 wgpu.workspace = true
 winit = { version = "0.30", optional = true, default-features = false, features = ["rwh_06", "x11"] }

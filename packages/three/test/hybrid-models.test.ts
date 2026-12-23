@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import * as T from "three/webgpu";
-import { float, screenUV, uniform, uv, vec3, vec4 } from "three/tsl";
+import { float, lights, screenUV, uniform, uv, vec3, vec4 } from "three/tsl";
 import { compileNodeMaterial } from "../src/tsl.ts";
 import { hitModel, modelProperties, modelLighting } from "../src/hybrid-models.ts";
 import { physicalProperties, propertyFloats } from "../src/hybrid-physical.ts";
@@ -202,26 +202,55 @@ test("the scene list covers non-shadow lights and extra hemispheres alongside ma
   const ambient=new T.AmbientLight(0xffffff,.5);
   lists.begin();
   lists.scene.push(ambient,sky,sun);
-  lists.finishScene([sun],params);
+  lists.finishScene([sun],params,new T.PerspectiveCamera());
   assert.equal(lists.rows.bytes,0);
   assert.deepEqual([...params.slice(52,60)],[2.5,2.5,2.5,0,.5,.5,.5,0]);
   lists.begin();params.fill(0);
   lists.scene.push(fill,sun,ambient,sky);
-  lists.finishScene([sun],params);
+  lists.finishScene([sun],params,new T.PerspectiveCamera());
   assert.equal(params[55],1);
   assert.equal(lists.rows.bytes,5*16*4);
   lists.begin();params.fill(0);
   lists.scene.push(sky,new T.HemisphereLight());
-  lists.finishScene([],params);
+  lists.finishScene([],params,new T.PerspectiveCamera());
   assert.equal(params[55],1);
   assert.equal(lists.rows.bytes,4*16*4);
   lists.begin();params.fill(0);
   lists.scene.push(new T.RectAreaLight());
-  lists.finishScene([],params);
+  lists.finishScene([],params,new T.PerspectiveCamera());
   assert.deepEqual(lists.sceneMissing,[]);
   assert.equal(lists.sceneArea,true);
   lists.begin();
   assert.deepEqual(lists.sceneMissing,[]);
+});
+
+test("only the scene list has a light grid, and its cells follow the usual range of a light",()=>{
+  const grid=(...ranges:number[])=>{
+    const lists=new MaterialLights();
+    const params=new Float32Array(64);
+    const rows:Float32Array[]=[];
+    const set=lists.rows.set.bind(lists.rows);
+    lists.rows.set=(slot,row)=>{rows[slot]=row.slice();set(slot,row);};
+    lists.begin();
+    const own=lists.add(lights([new T.PointLight(),new T.HemisphereLight()]));
+    assert.equal(lists.rows.tail,0);
+    lists.scene.push(...ranges.map(range=>new T.PointLight(0xffffff,1,range)),new T.HemisphereLight());
+    lists.finishScene([],params,new T.PerspectiveCamera());
+    // Rays that hit nothing only read the hemisphere lights, so those are first.
+    const header=rows[params[55]!]!, local=rows[own.offset]!;
+    assert.deepEqual([local[3],local[9],local[10]],[2,0,1]);
+    assert.equal(rows[own.offset+1]![3],-1);
+    assert.equal(rows[params[55]!+1]![3],-1);
+    assert.equal(rows[0]![0],params[55]);
+    assert.equal(header[8],lists.rows.capacity*4);
+    assert.ok(lists.rows.extent>=lists.rows.bytes+lists.rows.tail);
+    return {width:header[7]!,stride:header[9],endless:header[11]};
+  };
+  const near=grid(8,8,8,8);
+  assert.deepEqual(near,{width:2,stride:1,endless:0});
+  assert.ok(grid(8,8,8,1e6).width<=64*2*8*20);
+  assert.equal(grid(8,Infinity,0).endless,2);
+  assert.equal(grid(...Array<number>(128).fill(8)).stride,2);
 });
 
 test("missing model inputs and unsupported lighting cannot silently claim full secondary coverage",()=>{
@@ -238,7 +267,7 @@ test("missing model inputs and unsupported lighting cannot silently claim full s
     const mesh=new T.Mesh(geometry,m);
     const row=inspector.record(mesh,m,-1,0,6);
     const {info}=hits.reserve(m,geometry,mesh);
-    hits.finishLights([],params);
+    hits.finishLights([],params,new T.PerspectiveCamera());
     hits.describe(inspector,row,m,geometry,info);
     return row;
   };

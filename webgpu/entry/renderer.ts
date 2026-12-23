@@ -79,7 +79,9 @@ export class WebGPURenderer extends HybridRenderer {
       this.rayScale = sys.rayScale;
       this.raySampling = sys.raySampling;
       this.reflectionMode = sys.reflectionMode;
-      this.pass = this.explicit ? super.ensurePass() : createHybridPass(this, { ...lightingOptions(), backgroundCompile: !!sys.backgroundCompile });
+      this.pass = this.explicit ? super.ensurePass() : createHybridPass(this, {
+        ...lightingOptions(), backgroundCompile: !!sys.backgroundCompile, reservedGpuMs: this.settings.reservedGpuMs,
+      });
       this.pass.setIndirectDiffuseVisible(this.indirectDiffuseVisible);
       this.pass.setIndirectSpecularVisible(this.indirectSpecularVisible);
       this.pass.setDirectSpecularVisible(this.directSpecularVisible);

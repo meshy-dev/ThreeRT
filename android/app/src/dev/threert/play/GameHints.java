@@ -46,6 +46,7 @@ final class GameHints implements AutoCloseable {
     private Surface wantedSurface;
     private Display wantedDisplay;
     private int requested, tid, binding;
+    private long work;
     private boolean paused, started;
 
     GameHints(Context context,boolean displayVote){
@@ -67,10 +68,13 @@ final class GameHints implements AutoCloseable {
         binding++;
         configure();
     }
-    void target(int fps){
+    void target(int fps){target(fps,FrameBudget.workTargetNs(fps));}
+    /** workNs: how long the page's part of a frame may take. */
+    void target(int fps,long workNs){
         int next=fps==30||fps==60||fps==120?fps:0;
-        if(closed||requested==next)return;
+        if(closed||requested==next&&work==workNs)return;
         requested=next;
+        work=workNs;
         configure();
     }
     void pause(){
@@ -110,6 +114,7 @@ final class GameHints implements AutoCloseable {
         Surface surface=paused?null:wantedSurface;
         Display display=wantedDisplay;
         int owner=tid, fps=requested, id=binding;
+        long budget=work;
         if(surface==null&&!started)return;
         started=true;
         post(()->{
@@ -126,7 +131,6 @@ final class GameHints implements AutoCloseable {
             if(fps==0){stopSession();return;}
             if(Build.VERSION.SDK_INT<31||unavailable)return;
             try{
-                long budget=FrameBudget.workTargetNs(fps);
                 if(session==null)session=Api31.start(app,owner,budget);
                 else session.update(budget);
                 if(session==null)unavailable=true;

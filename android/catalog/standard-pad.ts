@@ -63,7 +63,7 @@ export class StandardPad {
       const sample = Object.freeze({
         id: "ThreeRT Controller", index: 0, connected: true, mapping: "standard",
         axes: Object.freeze(this.axes.slice()), buttons: Object.freeze(buttons),
-        timestamp: this.timestamp, vibrationActuator: null,
+        timestamp: this.timestamp, vibrationActuator: (globalThis as { __rumble?: unknown }).__rumble ?? null,
       }) as unknown as Gamepad;
       const released = presses & ~this.down;
       this.taps = 0;

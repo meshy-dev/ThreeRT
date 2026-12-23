@@ -1,3 +1,4 @@
+import { bounceHistoryWGSL } from "./hybrid-occlusion.ts";
 import { reflectionSpatial, reflectionStateBinding, reflectionTemporal } from "./hybrid-reflection-filter.ts";
 import { readReflectionDebug, type ReflectionDebugGrid, type ReflectionDebugView } from "./hybrid-reflection-debug.ts";
 import { resizeHistory } from "./hybrid-regrid.ts";
@@ -11,7 +12,7 @@ import { skyMotionControl } from "./hybrid-environment.ts";
 import { SkyHistory, skyMotionWGSL } from "./hybrid-sky-motion.ts";
 import { historyControl, LightRegions, MotionRegions, regionFloats, regionStart, regionWGSL } from "./hybrid-relight.ts";
 import { LightHistory } from "./hybrid-light-history.ts";
-import { packNormal, receiverRoughness, zeroReflection } from "./hybrid-receiver.ts";
+import { packNormal, packReceiver, unpackReceiver, zeroReflection } from "./hybrid-receiver.ts";
 import { Rows } from "./hybrid-surface.ts";
 import type { NativeWorld } from "./three-compat.ts";
 
@@ -40,7 +41,7 @@ type MotionBatch = {
   copies: number;
   span: number;
   offset: number;
-  roughness: number;
+  receiver: number;
   skipReflection: boolean;
   color: number;
   metalness: number;
@@ -221,13 +222,13 @@ export class MotionTable {
     if (material && !groups) this.groups.set(mesh, groups = new WeakMap());
     let batch = material ? groups!.get(material) : this.objects.get(mesh);
     if (!batch) {
-      batch = { offset: 0, instances: [], registered: this.frame, frame: 0, copies: 1, span: 1, roughness: 0,
+      batch = { offset: 0, instances: [], registered: this.frame, frame: 0, copies: 1, span: 1, receiver: 0,
         skipReflection: false, color: 0, metalness: 0, rewrite: false };
       if (material) groups!.set(material, batch);
       else this.objects.set(mesh, batch);
     }
     const m = (material ?? mesh.material) as THREE.MeshStandardMaterial;
-    const roughness = receiverRoughness(m);
+    const receiver = packReceiver(m, mesh);
     const skipReflection = this.classifyReflections && zeroReflection(m, mesh);
     const byte = (x: number) => Math.round(Math.max(0, Math.min(1, x)) * 255);
     const rgb = m.color ? byte(m.color.r) + byte(m.color.g)*256 + byte(m.color.b)*65536 : 0xffffff;
@@ -257,12 +258,12 @@ export class MotionTable {
     const span = this.packCopies && copies >= COPIES_PER_ROW && this.records * COPIES_PER_ROW + count <= MAX_ROWS
       ? COPIES_PER_ROW : 1;
     // Addresses can change on reordering even when TLAS slots stay put.
-    batch.rewrite = batch.offset !== this.records || batch.span !== span || batch.roughness !== roughness ||
+    batch.rewrite = batch.offset !== this.records || batch.span !== span || batch.receiver !== receiver ||
       batch.skipReflection !== skipReflection || batch.color !== color || batch.metalness !== metalness;
     batch.registered = this.frame;
     batch.offset = this.records;
     batch.span = span;
-    batch.roughness = roughness;
+    batch.receiver = receiver;
     batch.skipReflection = skipReflection;
     batch.color = color;
     batch.metalness = metalness;
@@ -480,7 +481,7 @@ export class MotionTable {
       a[8] = 0; a[9] = 0; a[10] = 1; a[11] = 0;
     }
     a[12] = batch.skipReflection ? -id : id;
-    a[13] = batch.roughness;
+    a[13] = batch.receiver;
     a[14] = batch.color;
     a[15] = batch.metalness;
     this.rows.set(batch.offset + instance, a);
@@ -494,7 +495,7 @@ export class MotionTable {
     // IDs are positive exact f32 integers. Use the spare sign bit on the
     // wire only. Keep material channels unchanged for native reconstruction.
     a[12] = batch.skipReflection ? -id : id;
-    a[13] = batch.roughness;
+    a[13] = batch.receiver;
     a[14] = batch.color;
     a[15] = batch.metalness;
     this.rows.set(batch.offset + instance, a);
@@ -528,7 +529,8 @@ export class MotionTable {
 export const decodeMotion = /* wgsl */ `
 struct PackedMovement { x: vec4f, y: vec4f, z: vec4f, info: vec4f }
 @group(0) @binding(28) var<storage,read> movement: array<PackedMovement>;
-struct Movement { x: vec4f, y: vec4f, z: vec4f, info: vec4f, skipReflection: bool }
+struct Movement { x: vec4f, y: vec4f, z: vec4f, info: vec4f, skipReflection: bool, lightUse: u32 }
+${unpackReceiver}
 
 // Neighbour checks need a distinct address even for copies sharing a row.
 fn rowId(val: vec4f) -> u32 {
@@ -540,13 +542,14 @@ fn movementAt(val: vec4f) -> Movement {
   let slot = select(id, (id % ${MAX_ROWS}u) / ${COPIES_PER_ROW}u, packed);
   let row = movement[slot];
   let copy = select(0u, id % ${COPIES_PER_ROW}u, packed);
-  let info = vec4f(abs(row.info.x) + f32(copy), row.info.yzw);
-  return Movement(row.x, row.y, row.z, info, row.info.x < 0.0);
+  let info = vec4f(abs(row.info.x) + f32(copy), lobeWidth(row.info.y), row.info.zw);
+  return Movement(row.x, row.y, row.z, info, row.info.x < 0.0, lightUse(row.info.y));
 }
 fn receiver(p: vec2i) -> vec4f {
   let val = textureLoad(normals,p,0);
   return vec4f(decodeOct(val.xy), movementAt(val).info.y);
 }
+fn receiverUse(p: vec2i) -> u32 { return movementAt(textureLoad(normals,p,0)).lightUse; }
 `;
 
 // Read history only from the surface visible at the reprojected point.
@@ -560,10 +563,12 @@ type TemporalOptions = {
   guide: boolean;
   filterIrradiance: boolean;
   independent: boolean;
+  interleavedAO?: boolean;
+  interleavedGI?: boolean;
 };
 
 export const temporalWGSL = ({
-  bounce, adaptive, deformed, guide, filterIrradiance, independent,
+  bounce, adaptive, deformed, guide, filterIrradiance, independent, interleavedAO, interleavedGI,
 }: TemporalOptions) => /* wgsl */ `
 ${historyCoordinates}
 ${skyMotionWGSL}
@@ -648,7 +653,7 @@ fn reproject(@builtin(global_invocation_id) gid: vec3u) {
 @group(0) @binding(33) var previousMask: texture_2d<f32>;
 ${bounce ? `
 @group(0) @binding(34) var previousDiffuse: texture_2d<f32>;
-@group(0) @binding(35) var previousSpecular: texture_2d<f32>;` : ""}
+@group(0) @binding(35) var previousSpecular: texture_2d<f32>;` : interleavedGI ? "@group(0) @binding(34) var previousDiffuse: texture_2d<f32>;" : ""}
 
 ${adaptive ? classifyHistory(bounce) : ""}
 ${bounce ? reflectionHistory(guide,independent) : ""}
@@ -746,7 +751,9 @@ fn bounded(image: texture_2d<f32>, previous: texture_2d<f32>, p: vec2i, q: vec2i
   // Bound the absolute tolerance by the observed signal in each channel.
   let magnitudeBound = max(abs(lo),abs(hi));
   let pad = (hi - lo) * mix(0.25,0.5,spread) + min(vec4f(bias),magnitudeBound) + magnitudeBound * (0.12 * spread);
-  let old = clamp(filtered,lo-pad,hi+pad);
+  ${interleavedAO ? `// A frame has occlusion samples in a quarter of the cells. Their spread is noise, not the bounds of the signal.
+  let slack = select(vec4f(0),vec4f(0,0,0,0.35),masks);
+  let old = clamp(filtered,lo-pad-slack,hi+pad+slack);` : "let old = clamp(filtered,lo-pad,hi+pad);"}
   // These four channels are three unrelated lights and AO. Culling an
   // unlit source must not change a neighbouring source's history weight.
   // The one-dimensional counterpart of the RGB projection below is a
@@ -804,6 +811,7 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3u) {
   let weight = select(0.0, min(1.0 - 1.0/max(1.0,v.z), 0.94), params.history.z > 0.0);
   textureStore(visibility,p,bounded(raw,previousMask,p,q,textureLoad(previousMask,q,0),
     weight,0.025,0.0,0.0,false,MASK_SIGNAL,shadowStride));
+  ${interleavedGI ? bounceHistoryWGSL : ""}
   ${bounce ? `
   // Keep the original tight bounds on fast motion and smooth mirrors.
   let stable = 1.0 - smoothstep(0.2,5.0,speed);
@@ -990,7 +998,7 @@ export class TemporalFilter {
     this.spatial = spatial;
   }
 
-  bind(device: GPUDevice, shared: GPUBindGroupEntry[], outputs: GPUTexture[], adaptive = false) {
+  bind(device: GPUDevice, shared: GPUBindGroupEntry[], outputs: GPUTexture[], adaptive = false, light?: GPUBindGroupEntry) {
     const { width, height } = outputs[0]!;
     const create = (format: GPUTextureFormat, usage: GPUTextureUsageFlags) => device.createTexture({
       size: [width, height], format, usage: GPUTextureUsage.TEXTURE_BINDING | usage,
@@ -1001,7 +1009,7 @@ export class TemporalFilter {
     this.guides[1] ??= create("rgba32uint", storage);
     const feedback: GPUBindGroupEntry[] = [];
     if (adaptive) {
-      for (const i of outputs.length > 1 ? [0,1] : [0]) {
+      for (const i of outputs.length > 2 ? [0,1] : [0]) {
         this.history[i] ??= create(outputs[i].format, GPUTextureUsage.COPY_DST);
         feedback.push({ binding: 33 + i, resource: this.history[i].createView() });
       }
@@ -1015,9 +1023,10 @@ export class TemporalFilter {
       ] });
     }
     if (!this.usesLightingHistory) return outputs;
-    const mirror = outputs.length > 1;
+    const mirror = outputs.length > 2;
     const entries: GPUBindGroupEntry[] = mirror ? [...shared] : [shared.find(e => e.binding === 4)!];
     entries.push({ binding: 32, resource: this.velocity.createView() });
+    if (light) entries.push(light);
     for (const [i, out] of outputs.entries()) {
       this.filtered[i] ??= create(out.format, storage);
       this.history[i] ??= create(out.format, GPUTextureUsage.COPY_DST);

@@ -5,6 +5,7 @@
 
 use crate::canvas::Canvas;
 use crate::res::Change;
+use crate::timing::{Timer, ViewScope};
 use crate::{
     Gpu, State, Stats, SubmitMode, cmd, encode_writes_device, encode_writes_slice, flush_inline,
     frame_encoder, gpu,
@@ -35,6 +36,10 @@ pub(crate) struct Dispatcher {
     free_staging: Vec<Vec<u8>>,
     free_ops: Vec<Vec<(u32, u64, u32, u32)>>,
     free_words: Vec<Vec<u32>>,
+    /// The scene whose view the worker is timing.
+    pub(crate) view: Option<u32>,
+    /// To be destroyed once everything submitted so far is on the queue.
+    doomed: Vec<Doomed>,
 }
 
 impl Dispatcher {
@@ -75,6 +80,7 @@ impl Dispatcher {
         self.free_staging.clear();
         self.free_ops.clear();
         self.free_words.clear();
+        self.view = None;
         self.worker = None;
         gpu::report(
             gpu::ErrKind::Internal,
@@ -97,6 +103,26 @@ impl Dispatcher {
     }
 }
 
+/// A resource the page has destroyed while the worker may still have commands for it.
+pub(crate) enum Doomed {
+    Buffer(wgpu::Buffer, bool),
+    Texture(wgpu::Texture),
+}
+
+impl Doomed {
+    pub(crate) fn destroy(self) {
+        match self {
+            Self::Buffer(b, mapped) => {
+                if mapped {
+                    gpu::quietly(|| b.unmap());
+                }
+                b.destroy();
+            }
+            Self::Texture(t) => t.destroy(),
+        }
+    }
+}
+
 struct Recycled {
     staging: Vec<u8>,
     ops: Vec<(u32, u64, u32, u32)>,
@@ -108,25 +134,34 @@ struct Worker {
     done: Receiver<Reply>,
     present_done: Receiver<PresentReply>,
     recycled: Receiver<Recycled>,
+    views: Receiver<(u32, Box<Timer>)>,
     thread: Option<JoinHandle<()>>,
 }
 
+type Upload = Box<dyn FnOnce(&wgpu::Queue) + Send>;
 type Callback = Box<dyn FnOnce(&wgpu::Queue, Option<wgpu::SubmissionIndex>) + Send>;
 
 enum Job {
     Submit(Packet, Vec<Vec<u32>>),
     SubmitOne(Packet, Vec<u32>),
     AfterSubmit(Packet, Callback),
+    /// Something that goes straight to the queue, after all commands before it.
+    Upload(Packet, Upload),
+    /// Time what follows, up to the end of the view, as a sample of its own.
+    BeginView(Packet, Box<Timer>),
+    EndView(Packet, u32),
     Flush(Packet, Vec<u32>),
     Present(Packet, Vec<u32>, Option<wgpu::SurfaceTexture>),
     Snapshot,
-    Resources(Vec<Change>),
+    Resources(Vec<Change>, Vec<Doomed>),
     Stop,
 }
 
 /// Writes and already encoded native work (e.g. acceleration structure builds)
 /// belong immediately before these command streams, not at the end of the frame.
 struct Packet {
+    /// Destroyed before anything else in this packet, and after everything before it.
+    doomed: Vec<Doomed>,
     changes: Vec<Change>,
     staging: Vec<u8>,
     ops: Vec<(u32, u64, u32, u32)>,
@@ -164,6 +199,7 @@ impl Packet {
             )
         };
         Self {
+            doomed: mem::take(&mut st.replay.doomed),
             changes: st.slab.changes(),
             staging,
             ops,
@@ -174,7 +210,16 @@ impl Packet {
         }
     }
 
-    fn apply(mut self, st: &mut State, clears: &mut Vec<u32>) {
+    fn bury(&mut self, st: &mut State, g: &Gpu) {
+        if !self.doomed.is_empty() {
+            st.pending_uploads |= self.uploads;
+            flush_inline(st, g, false);
+            self.doomed.drain(..).for_each(Doomed::destroy);
+        }
+    }
+
+    fn apply(mut self, st: &mut State, g: &Gpu, clears: &mut Vec<u32>) {
+        self.bury(st, g);
         st.slab.apply(mem::take(&mut self.changes));
         clears.append(&mut self.clears);
         self.restore(st);
@@ -182,6 +227,7 @@ impl Packet {
 
     // The page already owns the authoritative slab and canvas state.
     fn restore(self, st: &mut State) {
+        self.doomed.into_iter().for_each(Doomed::destroy);
         if !self.ops.is_empty() || !self.staging.is_empty() {
             st.writes.staging = self.staging;
             st.writes.ops = self.ops;
@@ -293,6 +339,7 @@ struct BatchEncoder {
 
 impl BatchEncoder {
     fn open(st: &mut State, device: &wgpu::Device) -> Self {
+        gpu::before_commands();
         let encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let bundles = mem::take(&mut st.slab.bundles);
@@ -482,9 +529,11 @@ impl Worker {
         let (tx, done) = mpsc::channel();
         let (present_tx, present_done) = mpsc::channel();
         let (recycle_tx, recycled) = mpsc::sync_channel(128);
+        let (view_tx, views) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("webgpu-render".into())
             .spawn(move || {
+                gpu::unscoped();
                 let mut st = State::default();
                 let mut clears = Vec::new();
                 let mut batch: Option<BatchEncoder> = None;
@@ -492,12 +541,20 @@ impl Worker {
                     let start = Instant::now();
                     let remaining = match job {
                         Job::Stop => break,
-                        Job::Resources(changes) => {
+                        Job::Resources(changes, doomed) => {
                             flush_batch(&mut batch, &mut st, &g.device, &mut clears, &recycle_tx);
+                            if !doomed.is_empty() {
+                                flush_inline(&mut st, g.as_ref(), false);
+                                doomed.into_iter().for_each(Doomed::destroy);
+                            }
                             st.slab.apply(changes);
                             continue;
                         }
-                        Job::Submit(packet, streams) => {
+                        Job::Submit(mut packet, streams) => {
+                            if !packet.doomed.is_empty() {
+                                flush_batch(&mut batch, &mut st, &g.device, &mut clears, &recycle_tx);
+                                packet.bury(&mut st, g.as_ref());
+                            }
                             handle_submit(
                                 &mut batch,
                                 &mut st,
@@ -510,7 +567,11 @@ impl Worker {
                             st.stats.replay_ns += start.elapsed().as_nanos() as u64;
                             continue;
                         }
-                        Job::SubmitOne(packet, words) => {
+                        Job::SubmitOne(mut packet, words) => {
+                            if !packet.doomed.is_empty() {
+                                flush_batch(&mut batch, &mut st, &g.device, &mut clears, &recycle_tx);
+                                packet.bury(&mut st, g.as_ref());
+                            }
                             handle_submit(
                                 &mut batch,
                                 &mut st,
@@ -525,7 +586,7 @@ impl Worker {
                         }
                         Job::AfterSubmit(packet, register) => {
                             flush_batch(&mut batch, &mut st, &g.device, &mut clears, &recycle_tx);
-                            packet.apply(&mut st, &mut clears);
+                            packet.apply(&mut st, g.as_ref(), &mut clears);
                             let submission = flush_inline(&mut st, g.as_ref(), false);
                             register(&g.queue, submission);
                             send_recycled(&recycle_tx, &mut st, None);
@@ -534,9 +595,44 @@ impl Worker {
                             // Only a synchronous flush acknowledges the pending clears.
                             continue;
                         }
+                        Job::Upload(packet, upload) => {
+                            flush_batch(&mut batch, &mut st, &g.device, &mut clears, &recycle_tx);
+                            packet.apply(&mut st, g.as_ref(), &mut clears);
+                            // The queue puts such a write before everything it has not been given yet.
+                            flush_inline(&mut st, g.as_ref(), false);
+                            upload(&g.queue);
+                            st.pending_uploads = true;
+                            send_recycled(&recycle_tx, &mut st, None);
+                            st.stats.replay_ns += start.elapsed().as_nanos() as u64;
+                            continue;
+                        }
+                        Job::BeginView(packet, timer) => {
+                            // Whatever came before the view is not part of its cost.
+                            flush_batch(&mut batch, &mut st, &g.device, &mut clears, &recycle_tx);
+                            packet.apply(&mut st, g.as_ref(), &mut clears);
+                            flush_inline(&mut st, g.as_ref(), false);
+                            send_recycled(&recycle_tx, &mut st, None);
+                            st.view_scope = Some(ViewScope { timer, ending: false });
+                            st.stats.replay_ns += start.elapsed().as_nanos() as u64;
+                            continue;
+                        }
+                        Job::EndView(packet, id) => {
+                            flush_batch(&mut batch, &mut st, &g.device, &mut clears, &recycle_tx);
+                            packet.apply(&mut st, g.as_ref(), &mut clears);
+                            if let Some(scope) = st.view_scope.as_mut() {
+                                scope.ending = true;
+                            }
+                            flush_inline(&mut st, g.as_ref(), false);
+                            send_recycled(&recycle_tx, &mut st, None);
+                            if let Some(scope) = st.view_scope.take() {
+                                let _ = view_tx.send((id, scope.timer));
+                            }
+                            st.stats.replay_ns += start.elapsed().as_nanos() as u64;
+                            continue;
+                        }
                         Job::Flush(packet, release) => {
                             flush_batch(&mut batch, &mut st, &g.device, &mut clears, &recycle_tx);
-                            packet.apply(&mut st, &mut clears);
+                            packet.apply(&mut st, g.as_ref(), &mut clears);
                             flush_inline(&mut st, g.as_ref(), false);
                             send_recycled(&recycle_tx, &mut st, None);
                             // Release direct swapchain references before the host can
@@ -549,7 +645,7 @@ impl Worker {
                         }
                         Job::Present(packet, release, frame) => {
                             flush_batch(&mut batch, &mut st, &g.device, &mut clears, &recycle_tx);
-                            packet.apply(&mut st, &mut clears);
+                            packet.apply(&mut st, g.as_ref(), &mut clears);
                             flush_inline(&mut st, g.as_ref(), false);
                             send_recycled(&recycle_tx, &mut st, None);
                             for id in release {
@@ -603,6 +699,7 @@ impl Worker {
             done,
             present_done,
             recycled,
+            views,
             thread: Some(thread),
         })
     }
@@ -657,15 +754,110 @@ fn enqueue_one(st: &mut State, words: Vec<u32>) -> Result<(), Vec<u32>> {
     Ok(())
 }
 
-pub(crate) fn submit(st: &mut State, g: &Gpu, streams: &mut Vec<Vec<u32>>) {
-    // Upload deduplication needs immediate buffer-write feedback, and GPU
-    // timestamp queries and page error scopes are local to their owner.
-    if crate::submit_mode() == SubmitMode::Threaded
-        && !st.tuned
+/// Whether submissions go to the worker. Upload deduplication needs immediate buffer-write feedback, and GPU
+/// timestamp queries and page error scopes are local to their owner.
+fn concurrent(st: &mut State) -> bool {
+    (st.threaded || crate::submit_mode() == SubmitMode::Threaded && !st.tuned)
         && st.timer.is_none()
         && st.view_scope.is_none()
         && !gpu::has_scope()
         && st.replay.ready()
+}
+
+/// Destroy a resource in order with the commands before it. False where the page has to do that itself.
+pub(crate) fn doom(st: &mut State, g: &Gpu, id: u32, resource: Doomed) -> Result<(), Doomed> {
+    if !st.replay.pending() || st.replay.worker.is_none() || cfg!(target_os = "macos") && matches!(resource, Doomed::Texture(_)) {
+        return Err(resource);
+    }
+    // What the page has recorded for this resource goes first.
+    if st.frame.is_some() || !st.finished.is_empty() || st.writes.ops.iter().any(|op| op.0 == id) {
+        finish_belt_later(st, g);
+        if !enqueue(st, &mut Vec::new()) {
+            return Err(resource);
+        }
+    }
+    st.replay.doomed.push(resource);
+    Ok(())
+}
+
+/// Give the worker something for the queue that must follow the commands before it. Gives it back where the page has
+/// to wait for those.
+pub(crate) fn upload<F: FnOnce(&wgpu::Queue) + Send + 'static>(st: &mut State, g: &Gpu, make: impl FnOnce() -> F) -> bool {
+    if !st.replay.pending() || !concurrent(st) {
+        return false;
+    }
+    finish_belt_later(st, g);
+    let job = Job::Upload(Packet::take(st), Box::new(make()));
+    if let Err(job) = st.replay.send(job) {
+        let Job::Upload(packet, upload) = *job else {
+            unreachable!()
+        };
+        packet.restore(st);
+        flush_inline(st, g, false);
+        upload(&g.queue);
+        st.pending_uploads = true;
+        return true;
+    }
+    st.replay.progress = Progress::Encoding;
+    true
+}
+
+/// Time a view on the worker. The page goes on recording it meanwhile. Gives the timer back where that isn't possible.
+#[cfg(feature = "ray-query")]
+pub(crate) fn begin_view(st: &mut State, g: &Gpu, id: u32, timer: Box<Timer>) -> Result<(), Box<Timer>> {
+    if !concurrent(st) {
+        return Err(timer);
+    }
+    finish_belt_later(st, g);
+    let job = Job::BeginView(Packet::take(st), timer);
+    if let Err(job) = st.replay.send(job) {
+        let Job::BeginView(packet, timer) = *job else {
+            unreachable!()
+        };
+        packet.restore(st);
+        return Err(timer);
+    }
+    st.replay.view = Some(id);
+    st.replay.progress = Progress::Encoding;
+    Ok(())
+}
+
+#[cfg(feature = "ray-query")]
+pub(crate) fn end_view(st: &mut State, g: &Gpu, id: u32) {
+    st.replay.view = None;
+    finish_belt_later(st, g);
+    let job = Job::EndView(Packet::take(st), id);
+    if let Err(job) = st.replay.send(job) {
+        let Job::EndView(packet, _) = *job else {
+            unreachable!()
+        };
+        return packet.restore(st);
+    }
+    st.replay.progress = Progress::Encoding;
+}
+
+/// Timers the worker is done with, and their scenes.
+#[cfg(feature = "ray-query")]
+pub(crate) fn timed_views(st: &State) -> Vec<(u32, Box<Timer>)> {
+    st.replay.worker.as_ref().map_or_else(Vec::new, |w| w.views.try_iter().collect())
+}
+
+/// Native work can already reference chunks allocated on the page. Attach their remapping to the last encoder in this
+/// submission, so future writes can proceed without either reusing them early or awaiting a page join.
+fn finish_belt_later(st: &mut State, g: &Gpu) {
+    if st.writes.belt_active {
+        let encoder = frame_encoder(&mut st.frame, g);
+        st.writes
+            .belt
+            .as_mut()
+            .unwrap()
+            .finish_and_recall_on_submit(encoder);
+        st.writes.belt_active = false;
+    }
+}
+
+pub(crate) fn submit(st: &mut State, g: &Gpu, streams: &mut Vec<Vec<u32>>) {
+    if concurrent(st)
         && enqueue(st, streams)
     {
         return;
@@ -677,12 +869,7 @@ pub(crate) fn submit(st: &mut State, g: &Gpu, streams: &mut Vec<Vec<u32>>) {
 }
 
 pub(crate) fn submit_one(st: &mut State, g: &Gpu, mut words: Vec<u32>) {
-    if crate::submit_mode() == SubmitMode::Threaded
-        && !st.tuned
-        && st.timer.is_none()
-        && st.view_scope.is_none()
-        && !gpu::has_scope()
-        && st.replay.ready()
+    if concurrent(st)
     {
         match enqueue_one(st, words) {
             Ok(()) => return,
@@ -712,18 +899,7 @@ pub(crate) fn after_submit(
         register(&g.queue, submission);
         return;
     }
-    // Native work can already reference chunks allocated on the page. Attach
-    // their remapping to the last encoder in this submission, so future writes
-    // can proceed without either reusing them early or awaiting a page join.
-    if st.writes.belt_active {
-        let encoder = frame_encoder(&mut st.frame, g);
-        st.writes
-            .belt
-            .as_mut()
-            .unwrap()
-            .finish_and_recall_on_submit(encoder);
-        st.writes.belt_active = false;
-    }
+    finish_belt_later(st, g);
     if let Err(register) = enqueue_callback(st, Box::new(register)) {
         let submission = flush_inline(st, g, false);
         register(&g.queue, submission);
@@ -836,10 +1012,12 @@ pub(crate) fn present(
     g: &Gpu,
     release: Vec<u32>,
     frame: wgpu::SurfaceTexture,
+    before: impl FnOnce(),
 ) {
     if st.replay.present_in_flight {
         wait_present(st);
     }
+    before();
     if st.replay.worker.is_none() {
         flush_inline(st, g, true);
         if !gpu::is_lost() {
@@ -847,15 +1025,7 @@ pub(crate) fn present(
         }
         return;
     }
-    if st.writes.belt_active {
-        let encoder = frame_encoder(&mut st.frame, g);
-        st.writes
-            .belt
-            .as_mut()
-            .unwrap()
-            .finish_and_recall_on_submit(encoder);
-        st.writes.belt_active = false;
-    }
+    finish_belt_later(st, g);
     if let Err(frame) = enqueue_present(st, release, Some(frame)) {
         flush_inline(st, g, true);
         if let Some(frame) = frame {
@@ -909,6 +1079,7 @@ pub(crate) fn frame_submitted(st: &State) -> bool {
     st.replay.progress == Progress::FlushQueued
         && !st.replay.present_in_flight
         && st.replay.sent_clears.is_empty()
+        && st.replay.doomed.is_empty()
         && st.writes.ops.is_empty()
         && st.frame.is_none()
         && st.finished.is_empty()
@@ -931,9 +1102,9 @@ pub(crate) fn snapshot(st: &mut State) {
 /// mirror release the corresponding handles after the host removes its views.
 pub(crate) fn idle(st: &mut State) {
     if st.replay.worker.is_some() {
-        let changes = st.slab.changes();
-        if !changes.is_empty() {
-            let _ = st.replay.send(Job::Resources(changes));
+        let (changes, doomed) = (st.slab.changes(), mem::take(&mut st.replay.doomed));
+        if !changes.is_empty() || !doomed.is_empty() {
+            let _ = st.replay.send(Job::Resources(changes, doomed));
         }
     }
 }
@@ -1024,6 +1195,7 @@ impl cmd::Hooks for CanvasHooks<'_> {
 
 /// Single-submit path: one encoder and validation scope per WebGPU submit.
 fn encode(st: &mut State, device: &wgpu::Device, streams: &[Vec<u32>], pending: &mut Vec<u32>) {
+    gpu::before_commands();
     let mut writes = st.frame.take();
     if !st.writes.ops.is_empty() {
         let enc = writes.get_or_insert_with(|| {
@@ -1111,11 +1283,13 @@ mod tests {
         let (tx, done) = mpsc::channel();
         let (present_tx, present_done) = mpsc::channel();
         let (_rtx, recycled) = mpsc::sync_channel(64);
+        let (_views, views) = mpsc::channel();
         st.replay.worker = Some(Worker {
             jobs,
             done,
             present_done,
             recycled,
+            views,
             thread: None,
         });
         let mut canvas = Canvas::new(false, 1, 1);
@@ -1553,6 +1727,7 @@ mod tests {
             cmd::op::BEGIN_RENDER_PASS,
             1, // 1 color attachment
             view_id,
+            cmd::NONE, // no slice of a 3D texture
             0, // no resolve target
             0, // loadOp = load
             0, // storeOp = store
@@ -1571,6 +1746,7 @@ mod tests {
 
     fn empty_packet() -> Packet {
         Packet {
+            doomed: Vec::new(),
             changes: Vec::new(),
             staging: Vec::new(),
             ops: Vec::new(),
@@ -1942,3 +2118,4 @@ mod tests {
         assert_eq!(recycled_words, 2);
     }
 }
+

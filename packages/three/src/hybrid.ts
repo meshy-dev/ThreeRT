@@ -245,6 +245,12 @@ export function enableHybridRayTracing(renderer: THREE.WebGPURenderer, options: 
       enabled = value;
       if (pass) pass.enabled = value;
     },
+    /** How many milliseconds the page's own passes take from the GPU in each frame, such as the effects of a game. With
+     * targetFps the traced view adapts its resolution to the rest. */
+    reserveGpuTime(milliseconds: number) {
+      settings.reservedGpuMs = gpuTime(milliseconds);
+      pass?.reserveGpuTime(milliseconds);
+    },
     // Preserve the requested composite through lazy initialization.
     setDirectSpecularVisible(visible: boolean) {
       if (disposed) throw new Error("Ray tracing has been disposed");
@@ -309,6 +315,11 @@ export type HybridRendererParameters = NonNullable<ConstructorParameters<typeof 
   hybrid?: RayTracingOptions;
 };
 
+function gpuTime(milliseconds: number) {
+  if (!(milliseconds >= 0 && milliseconds < Infinity)) throw new RangeError("Expected a nonnegative number of milliseconds");
+  return milliseconds;
+}
+
 /** WebGPURenderer with a lazily allocated main-view pass. Three owns the device. */
 export class HybridRenderer extends THREE.WebGPURenderer {
   private fallback?: HybridStats;
@@ -332,6 +343,13 @@ export class HybridRenderer extends THREE.WebGPURenderer {
 
   protected ensurePass() {
     return this.pass ??= createHybridPass(this,this.settings);
+  }
+
+  /** How many milliseconds the page's own passes take from the GPU in each frame. With targetFps the traced view adapts
+   * its resolution to the rest. */
+  reserveGpuTime(milliseconds: number) {
+    this.settings.reservedGpuMs = gpuTime(milliseconds);
+    this.pass?.reserveGpuTime(milliseconds);
   }
 
   protected preparePass(): Prepare | undefined { return this.ensurePass(); }
@@ -437,6 +455,12 @@ export function createHybridPass(renderer: THREE.WebGPURenderer, options: Hybrid
       if (pass) pass.specularVisibility.value = visible ? 1 : 0;
     },
     bounceAvailable: pass !== null,
+    /** The time of a frame that is not for this pass, see reservedGpuMs. */
+    reserveGpuTime(milliseconds: number) {
+      if (disposed) throw new Error("Hybrid pass has been disposed");
+      gpuTime(milliseconds);
+      pass?.reserveGpuTime(milliseconds);
+    },
     get diagnostics() {
       return inspector?.report ?? null;
     },

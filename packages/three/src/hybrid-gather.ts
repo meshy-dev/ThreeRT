@@ -3,7 +3,10 @@
 // Previews stop after selection. Only a live draw can advance instance and
 // motion history or submit acceleration-structure inputs.
 import * as THREE from "three/webgpu";
+import type { VisibleTriangles } from "./hybrid-visible.ts";
+import type { RayChunks } from "./hybrid-chunks.ts";
 import type { MeshletView, MeshletVelocity } from "./hybrid-meshlet.ts";
+import { cutoutMask } from "./hybrid-cutouts.ts";
 import { attributeBuffer, geometryManagers, rendererTime, type RayScene } from "./three-compat.ts";
 import type { TemporalFilter } from "./hybrid-temporal.ts";
 import type { HybridStats } from "./hybrid-options.ts";
@@ -41,8 +44,8 @@ import {
   WORLD_SYNC_STRIDE,
 } from "./hybrid-instances.ts";
 import { ShadowSet, temporalShadows } from "./hybrid-shadow-set.ts";
-import { isDirectLight, type DirectLight as Light } from "./hybrid-lights.ts";
-import { reflectionInput, supportsAlbedo, untracedEnvironment, usesShadowMask } from "./hybrid-receiver.ts";
+import { knownReach, isDirectLight, type DirectLight as Light } from "./hybrid-lights.ts";
+import { reflectionInput, supportsAlbedo, untracedEnvironment } from "./hybrid-receiver.ts";
 import { type BounceMaterials, missingCoverage } from "./hybrid-bounce.ts";
 
 type EffectObject = THREE.Sprite | THREE.Points | THREE.Mesh | THREE.Line;
@@ -87,7 +90,6 @@ interface CachedOpaquePlan {
   castShadow: boolean;
   receiveShadow: boolean;
   untracedEnvironment: boolean;
-  usesShadowMask: boolean;
   reflectionSurface: boolean;
   mask: number;
   triangles: number;
@@ -104,11 +106,17 @@ interface SceneInput {
   maxShadowLights: number;
   worldEffects: boolean;
   bounce: boolean;
+  /** False: transparent surfaces leave the light alone. */
+  tintedShadows?: boolean;
+  /** Metres from which a figure's acceleration structure can lag behind its pose. */
+  distantRefits?: number;
   occlusion: boolean;
   reflections?: ReflectionPass;
   emitters?: ReflectionEmitters;
   traceReflections?: boolean;
   materialGuides?: boolean;
+  visible?: VisibleTriangles;
+  chunks?: RayChunks;
 }
 
 interface ScenePrograms {
@@ -190,11 +198,15 @@ export class SceneDraws {
     triangles: number;
     shadowOnly?: boolean;
     owner: { id: number };
+    /** Every draw of this mesh covers exactly its triangles. */
+    solid?: boolean;
     deformed?: ReturnType<DeformationPass["add"]>;
     batch?: ParticleBatch;
   }[] = [];
   private readonly geometry: RayGeometry;
   private readonly instances = new InstanceTracker();
+  /** Meshes that the chunks trace: only their motion is tracked, never a slot. */
+  private readonly regrouped = new InstanceTracker();
   private readonly sections = new WeakMap<object, Uint32Array>();
   private opaqueCache = new WeakMap<THREE.Mesh, CachedOpaquePlan>();
   private currentFrame = 0;
@@ -238,8 +250,12 @@ export class SceneDraws {
       this.panes.clear();
       this.visible.length = 0;
       motion?.begin(cut);
-      if (cut || motion?.renewed) this.instances.invalidate();
+      if (cut || motion?.renewed) {
+        this.instances.invalidate();
+        this.regrouped.invalidate();
+      }
       this.geometry.begin();
+      this.input.visible?.begin();
       rays.begin();
       rays.world?.beginFrame();
       this.currentFrame++;
@@ -392,14 +408,13 @@ export class SceneDraws {
     }
     this.selection.select(lights, camera, maxShadowLights, !!preview, ranked);
     for (const [i,light] of lights.entries()) {
-      if (light.constructor !== THREE.DirectionalLight && light.constructor !== THREE.PointLight &&
-          light.constructor !== THREE.SpotLight) params[59] = 1;
+      if (!knownReach(light)) params[59] += 2 ** i;
       // Defer registration until the selected set is stable. Geometry masks
       // are assigned later at submission, including off-camera proxies.
       const mask = hits.shadowLayers.light(light);
       if (i < 3) params[95] |= mask << (i * 8);
     }
-    if (this.input.bounce) hits.finishLights(lights.length > 3 ? lights.slice(0, 3) : lights, params);
+    if (this.input.bounce) hits.finishLights(lights.length > 3 ? lights.slice(0, 3) : lights, params, camera);
     if (proxies) for (const proxy of proxies) if (hits.shadowLayers.caster(proxy)) addMesh(proxy, true);
     // A light can follow its caster in traversal order. Only count
     // projected shadows that survive the same layer test as submission.
@@ -460,10 +475,6 @@ export class SceneDraws {
         hits.alphaIssue(material, o.geometry, layer, copies, batch, discards, colorMorph, surface));
     const diagnostic = inspector?.record(effect ?? o, material, group, start, count, reason);
     if (!shadowOnly && !reason && o.receiveShadow && this.input.shadows && !layer && !decal && !transmits(m)) {
-      // A shadow catcher or a custom node can read a shadow mask even
-      // where the standard BRDF multiplies it by zero. The unused
-      // ground.w lane disables light culling for those views.
-      if (usesShadowMask(material, o)) params[59] = 1;
       if (typeof m.receivedShadowNode === "function") diagnostic?.compiled.push("receivedShadowNode");
       if (m.receivedShadowPositionNode) {
         if (view.origins || !this.input.reflections?.reuse || hits.textures.reserveOrigin()) {
@@ -509,7 +520,7 @@ export class SceneDraws {
       stats.decalGroups++;
     } else if (layer) {
       s.layers = true;
-      s.tinted ||= layer !== "additive" && o.castShadow;
+      s.tinted ||= layer !== "additive" && o.castShadow && this.input.tintedShadows !== false;
       stats.transparentGroups++;
       if (diagnostic) {
         diagnostic.role = effect ? "effect" : "blend";
@@ -519,7 +530,7 @@ export class SceneDraws {
       }
     } else if (transmits(m)) s.glass = true;
     else s.opaque = true;
-    if (m.castShadowNode && o.castShadow && renderer.shadowMap.transmitted) s.tinted = true;
+    if (m.castShadowNode && o.castShadow && renderer.shadowMap.transmitted && this.input.tintedShadows !== false) s.tinted = true;
     if (diagnostic) {
       for (const slot of ["alphaHash", "alphaToCoverage", "wireframe"] as const) {
         if (!m[slot] || (effect && slot === "alphaToCoverage")) continue;
@@ -674,7 +685,6 @@ export class SceneDraws {
       return false;
     const copies = drawInstances(o);
     if (!copies) return true;
-    if (o.receiveShadow && this.input.shadows && c.usesShadowMask) view.params[59] = 1;
     this.receivers.set(o, m);
     if (!c.mask && !this.input.motion) return true;
     const part = c.parts[0];
@@ -685,7 +695,7 @@ export class SceneDraws {
       view.stats.reflectionGuide = true;
       this.reflectionSurfaces.add(m);
     }
-    this.visible.push({ o, owner: o, geometry: g, mask: c.mask, parts: c.parts, triangles: c.triangles });
+    this.visible.push({ o, owner: o, geometry: g, mask: c.mask, parts: c.parts, triangles: c.triangles, solid: true });
     return true;
   }
 
@@ -757,6 +767,7 @@ export class SceneDraws {
     // still need to reject individual candidate sections.
     if (this.input.bounce && (opaque || layers)) mask |= 16;
     if (this.input.bounce && (opaque || glass)) mask |= 32;
+    if (masked && mask & 1 && !this.input.bounce) mask |= cutoutMask;
     if (shadowOnly) {
       mask &= 1;
       if (!mask) return;
@@ -936,7 +947,8 @@ export class SceneDraws {
     }
     if (effect) stats.effectInstances += batch?.count ?? (o as THREE.InstancedMesh).count;
     if (batch) stats.particleBatches++;
-    visible.push({ o, owner, geometry, mask, parts, sections, triangles, deformed, batch, shadowOnly });
+    const solid = opaque && !(layers || glass || decals || masked || tinted || effect || batch || shadowOnly);
+    visible.push({ o, owner, geometry, mask, parts, sections, triangles, deformed, batch, shadowOnly, solid });
     if (
       !inspector &&
       !effect &&
@@ -1015,7 +1027,6 @@ export class SceneDraws {
           castShadow: o.castShadow,
           receiveShadow: o.receiveShadow,
           untracedEnvironment: !!view.untracedEnvironment,
-          usesShadowMask: o.receiveShadow && this.input.shadows ? usesShadowMask(m, o) : false,
           reflectionSurface,
           mask,
           triangles,
@@ -1037,6 +1048,21 @@ export class SceneDraws {
     return { groups, slots };
   }
 
+  private readonly poses = new WeakMap<THREE.Mesh, { geometry: THREE.BufferGeometry; revision: number }>();
+  /** The revision of a figure's positions to trace: the latest near the camera, else that of a recent frame. */
+  private pose(o: THREE.Mesh, geometry: THREE.BufferGeometry, revision: number, camera: THREE.Camera, near: number) {
+    const traced = this.poses.get(o);
+    const a = o.matrixWorld.elements, b = camera.matrixWorld.elements;
+    const distance = Math.hypot(a[12] - b[12], a[13] - b[13], a[14] - b[14]);
+    const period = distance < near ? 1 : distance < 3 * near ? 2 : 4;
+    if (traced?.geometry === geometry && (this.frame + o.id) % period) return traced.revision;
+    if (traced) {
+      traced.geometry = geometry;
+      traced.revision = revision;
+    } else this.poses.set(o, { geometry, revision });
+    return revision;
+  }
+
   submit(camera: THREE.Camera, view: View) {
     const { renderer, rays, motion } = this.input;
     const { matrix, local, visible } = this;
@@ -1044,6 +1070,9 @@ export class SceneDraws {
     const emitters = this.input.emitters;
     emitters?.begin();
     const waiting = pending && new Set<THREE.Mesh>();
+    const chunks = view.projection || inspector ? undefined : this.input.chunks;
+    if (!chunks) this.input.chunks?.suspend();
+    chunks?.arrange(visible, ({ o, mask }) => mask & 1 ? (mask & ~1) | hits.shadowLayers.caster(o) : mask);
     for (const {
       o,
       owner,
@@ -1054,6 +1083,7 @@ export class SceneDraws {
       triangles,
       deformed,
       shadowOnly,
+      solid,
       batch: particle,
     } of visible) {
       // Filter just the shadow bit. A camera-visible mesh can still be hit
@@ -1094,6 +1124,7 @@ export class SceneDraws {
         ? view.projection.instances(o, count) : undefined;
       const array = Array.isArray(o.material);
       const first = parts[0];
+      const seen = this.input.visible;
       let emitter: ReturnType<ReflectionEmitters["prepare"]>;
       if (emitters && (mask & 4) && parts.length === 1 && !deformed && !particle && first.hit) {
         const { values, info } = first.hit;
@@ -1119,14 +1150,33 @@ export class SceneDraws {
             part.history.prevWorlds);
       }
       // DynamicDrawUsage re-uploads even if the attribute version did not change.
-      const pv =
+      const latest =
         particle?.revision ?? deformed?.revision ?? (p.usage === THREE.DynamicDrawUsage ? this.frame : p.version);
+      const pv = deforming && !placed && this.input.distantRefits
+        ? this.pose(o, geometry, latest, camera, this.input.distantRefits) : latest;
+      // A camera ray goes through a figure whose traced pose is an old one. It hides other surfaces than the drawn one.
+      const kind = seen?.kind(o, first.material, geometry, camera, !!solid && pv === latest, !array && !placed && owner === o) ?? 0;
       const iv = idx?.usage === THREE.DynamicDrawUsage ? this.frame : (idx?.version ?? 0);
       // A rigid object already moving in the previous frame has its last
       // world matrix in the motion table. While it keeps moving the full
       // update is mandatory, so avoid maintaining a second snapshot.
       const prior = !instances && !deformed && history?.instances[0];
       const moving = prior && prior.moved && prior.matrix && !prior.matrix.equals(o.matrixWorld);
+      const chunked = chunks?.member(o);
+      if (chunked !== undefined && positions) {
+        const batch = this.regrouped.begin(o, this.frame, geometry, positions, indices, mask, history);
+        if (batch && batch.slots[0] !== CHANGED) {
+          if (history) motion!.retain(history, 0);
+          stats.reusedInstances++;
+        } else {
+          if (history) motion!.add(o, history, 0, o.matrixWorld, geometry);
+          if (batch) batch.slots[0] = 0;
+        }
+        seen?.member(chunked, kind);
+        stats.instances++;
+        stats.triangles += triangles;
+        continue;
+      }
       const reuse = this.input.reflections?.mode === "hit-reuse";
       const start = stats.instances;
       // Object3D.id is independent of traversal order. Reserve 20 bits for the instance.
@@ -1292,6 +1342,7 @@ export class SceneDraws {
         }
         if (cursor < count) retainRun(cursor, count);
         if (rayIds) for (let i = 0; i < count; i++) rayIds[i] = slots[i] + 1;
+        if (seen) for (let i = 0; i < count; i++) seen.occupy(slots[i], kind);
         stats.triangles += triangles * (stats.instances - start);
         continue;
       }
@@ -1343,6 +1394,7 @@ export class SceneDraws {
           }
         }
         if (slot >= 0) {
+          seen?.occupy(slot, kind);
           stats.instances++;
           stats.triangles += triangles * count;
         }
@@ -1369,6 +1421,7 @@ export class SceneDraws {
             while (end < count && runs[end] >= 0) end++;
             const highest = rays.retainRange!(runs, i, end);
             if (rayIds) for (let j = i; j < end; j++) rayIds[j] = runs[j] + 1;
+            if (seen) for (let j = i; j < end; j++) seen.occupy(runs[j], kind);
             if (emitter) emitters!.retainRange(emitter, o, runs, i, end);
             if (history) motion!.retainRange(history, i, end);
             if (first.hit) hits.retain(highest);
@@ -1417,6 +1470,7 @@ export class SceneDraws {
           if (emitter) emitters!.place(emitter, o, i, slot, world);
         }
         if (rayIds) rayIds[i] = slot + 1;
+        seen?.occupy(slot, kind);
         if (first.hit) {
           if (!surface) {
             hits.startGroup(slot);
@@ -1431,6 +1485,7 @@ export class SceneDraws {
       }
       stats.triangles += triangles * (stats.instances - start);
     }
+    stats.rayChunks = chunks?.submit((slot, chunk) => this.input.visible?.chunk(slot, chunk)) ?? 0;
     if (view.velocity && view.rasterPoses) for (const mesh of view.rasterPoses) view.velocity.rigid(mesh);
     emitters?.feedback?.end();
     stats.pendingMeshes = waiting?.size ?? 0;
@@ -1446,6 +1501,8 @@ export class SceneDraws {
   build() {
     const result = this.input.rays.build();
     this.pending = false;
+    this.input.chunks?.built();
+    this.regrouped.commit(this.frame);
     if (!this.instances.commit(this.frame, this.input.rays.world)) this.invalidateHistory();
     return result;
   }
@@ -1459,6 +1516,7 @@ export class SceneDraws {
     this.pending = false;
     this.invalidateHistory();
     this.instances.abort();
+    this.regrouped.abort();
     this.input.rays.abort?.();
   }
 
@@ -1466,6 +1524,7 @@ export class SceneDraws {
     this.abort();
     this.lastTarget = undefined;
     this.instances.clear();
+    this.regrouped.clear();
     this.opaqueCache = new WeakMap();
     this.geometry.dispose();
     this.receivers.clear();

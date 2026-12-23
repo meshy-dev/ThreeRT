@@ -2,6 +2,7 @@
 // types, tangent normals and BSDF math come from the native GPU library.
 import * as THREE from "three/webgpu";
 import { gradientWGSL } from "./hybrid-environment.ts";
+import { SkyMap } from "./hybrid-occlusion.ts";
 import { compileNodeMaterial, type TSLMaterial } from "./tsl.ts";
 import { directLighting, hitModel, modelFunctions, modelLighting, modelMap, modelMapNames, modelProperties, type HitModel } from "./hybrid-models.ts";
 import type { NodeMaterialFrame } from "./types.ts";
@@ -17,6 +18,7 @@ import { HitAttributes, attributesWGSL, channelsWGSL, drawInstances, resolver, i
 import { SurfaceDispatch, SurfacePrograms } from "./hybrid-programs.ts";
 import { sameInputs, surfaceRevision } from "./hybrid-material-cache.ts";
 import { HitMedia, mediaWGSL, volumeCapacity } from "./hybrid-media.ts";
+import { lightWalkWGSL } from "./hybrid-light-grid.ts";
 import { compileVolume, localFalloff, volumeShape } from "./hybrid-volumes.ts";
 import { inputsWGSL, storageBinding, storageWGSL, surfaceMapMask } from "./hybrid-inputs.ts";
 import type { ParticleBatch } from "./hybrid-particles.ts";
@@ -142,6 +144,8 @@ export class BounceMaterials {
   solidCandidates = false;
   layers = false;
   tintedShadows = false;
+  /** The rays read the environment even though they shade nothing (hybrid-occlusion.ts). */
+  sky = false;
   decals = false;
   coverage = "";
   private readonly next = new Float32Array(instanceFloats);
@@ -234,7 +238,9 @@ export class BounceMaterials {
     this.frame.camera = camera;
     this.frame.time = time;
     const env = scene.environmentNode?.isNode ? null : scene.environment;
-    params[96] = !this.visibilityOnly && env && ((env as THREE.CubeTexture).isCubeTexture ||
+    if (this.visibilityOnly && this.sky) {
+      params[96] = SkyMap.accepts(env, [THREE.EquirectangularReflectionMapping, THREE.EquirectangularRefractionMapping]) ? 1 : 0;
+    } else params[96] = !this.visibilityOnly && env && ((env as THREE.CubeTexture).isCubeTexture ||
       env.mapping === THREE.EquirectangularReflectionMapping ||
       env.mapping === THREE.EquirectangularRefractionMapping) ? this.textures.add(env) : 0;
     params[97] = scene.environmentIntensity;
@@ -363,8 +369,8 @@ export class BounceMaterials {
     if (light.constructor !== THREE.LightProbe) this.lists().scene.push(light);
   }
 
-  finishLights(lights: readonly THREE.Light[], params: Float32Array) {
-    this.lightLists?.finishScene(lights,params);
+  finishLights(lights: readonly THREE.Light[], params: Float32Array, camera: THREE.Camera) {
+    this.lightLists?.finishScene(lights,params,camera);
     if (this.lightLists?.sceneMissing.length || this.lightLists?.sceneArea) this.partial += this.sceneLit;
   }
 
@@ -838,7 +844,7 @@ export class BounceMaterials {
   }
 
   get maxBytes() {
-    let size = Math.max(this.rows.bytes, this.lightLists?.rows.bytes ?? 0, this.groups.bytes, this.materials.bytes, this.normals.bytes, this.corners.bytes, this.attributes.bytes);
+    let size = Math.max(this.rows.bytes, this.lightLists?.rows.extent ?? 0, this.groups.bytes, this.materials.bytes, this.normals.bytes, this.corners.bytes, this.attributes.bytes);
     for (const a of this.storage) size=Math.max(size,a.count*(a.itemSize===3?4:a.itemSize)*4);
     return size;
   }
@@ -875,13 +881,17 @@ export class BounceMaterials {
     const listed = !!lists?.bytes;
     const before = lists?.buffer;
     const a = rows.buffer, b = materials.buffer, c = normals.buffer, d = corners.buffer, e = groups.buffer, f = attributes.buffer;
-    const lightBytes = listed ? lists!.upload(device) : 0;
+    const lightBytes = listed ? this.lightLists!.upload(device) : 0;
     this.uploadBytes = lightBytes + rows.upload(device) + materials.upload(device) + textures.upload() +
       corners.upload(device) + attributes.upload(device) + (this.parts ? groups.upload(device) : 0);
     const bytes = this.visibilityOnly && !this.coverageSlots.size && !normals.bytes ? 0 : this.gpuNormals ?? normals.upload(device);
     if (before !== lists?.buffer || a !== rows.buffer || b !== materials.buffer || c !== normals.buffer ||
         d !== corners.buffer || e !== groups.buffer || f !== attributes.buffer) this.version++;
     return bytes;
+  }
+
+  updateLights(device: GPUDevice, encoder: GPUCommandEncoder) {
+    this.lightLists?.updateGrid(device, encoder);
   }
 
   // Only split a mixed program automatically. A shared material alone,
@@ -1283,6 +1293,7 @@ ${decals ? shadeWGSL("decalSurface", decalCases) : ""}
 
 ${physicalLighting}
 ${localFalloff}
+${lightWalkWGSL(listed)}
 ${physicalFlags & modelLighting ? modelFunctions : ""}
 ${listed ? lightListsWGSL : ""}
 ${lightCases ? `
@@ -1327,18 +1338,21 @@ fn lighting(p: vec3f, m: MatOut, ng: vec3f, view: vec3f, f0: vec3f, coat: vec2f,
   let sheenV = clothAlbedo(fx.sheenRoughness,nov);
   var ambient = mix(params.ground.rgb, params.sky.rgb, 0.5 + 0.5 * dot(n, params.up.xyz));
   var count = u32(params.settings.w);
+  var cell = 0u;
   ${listed ? `let localIndex = flags >> 10u;
   let list = select(u32(params.sky.w),localIndex,localIndex != 0u);
   if (list != 0u) {
-    let header = materialLights[list].source;
+    let header = listedVector(list,0u);
     ambient = header.rgb;
     count = u32(header.w);
+    cell = lightCell(list,p);
   }` : ""}
   let indirectDiffuse = diffuse*(1.0-saturate(sheen*sheenV)) + fx.sheen*sheenV/PI;
   let diffuseWeight = 1.0-fx.backdrop.a;
   let irradianceWeight = baseWeight * indirectDiffuse * (saturate(fx.ao)*diffuseWeight);
   var light = irradianceWeight * (fx.irradiance + open * ambient) + baseWeight * fx.backdrop.rgb * fx.backdrop.a;
-  for (var i = 0u; i < count; i++) {
+  var walk = walkLights(count,cell);
+  for (var i = nextLight(&walk); i != NO_LIGHT; i = nextLight(&walk)) {
     var source: vec4f;
     var energy: vec4f;
     var falloff: vec4f;
@@ -1346,7 +1360,7 @@ fn lighting(p: vec3f, m: MatOut, ng: vec3f, view: vec3f, f0: vec3f, coat: vec2f,
     var radius: f32;
     var casterMask: u32;
     ${listed ? `if (list != 0u) {
-      let local = materialLights[list+1u+i];
+      let local = listedLight(list+1u+i);
       source = listedSource(local);
       energy = local.energy;
       falloff = local.falloff;
@@ -1398,7 +1412,7 @@ fn lighting(p: vec3f, m: MatOut, ng: vec3f, view: vec3f, f0: vec3f, coat: vec2f,
     let col = saturate(dot(fx.coatNormal,l));
     let frontLit = max(nol,coat.x*col) > 0.0 && dot(ng,l) > 0.0;
     if (attenuation > 0.0 && (frontLit${physicalFlags & modelLighting ? " || model == TOON || model == SSS || model == SHADOW_MASK" : ""}${directCases ? " || model == DIRECT_MODEL" : ""})) {
-      let limit = select(params.settings.z, dist, source.w > 0.5);
+      let limit = select(params.settings.z, lampDistance(dist, radius, vec2f(0)), source.w > 0.5);
       var visibility = vec3f(1);
       if (energy.w > 0.0) {
         let side = select(-ng,ng,dot(ng,l)>=0.0);
@@ -1477,13 +1491,11 @@ fn environment(d: vec3f) -> vec3f {
 // lobe they give Three's irradiance, and since r188 they also light gloss.
 fn ambientRadiance(d: vec3f, list: u32) -> vec3f {
   ${listed ? `if (list != 0u) {
-    let header = materialLights[list].source;
-    var light = header.rgb;
-    for (var i = 0u; i < u32(header.w); i++) {
-      let l = materialLights[list+1u+i];
-      if (l.source.w == -1.0) {
-        light += select(l.falloff.rgb,l.energy.rgb,dot(d,l.source.xyz) > 0.0);
-      }
+    var light = listedVector(list,0u).rgb;
+    let skies = u32(listedVector(list,2u).z);
+    for (var i = 0u; i < skies; i++) {
+      let l = listedLight(list+1u+i);
+      light += select(l.falloff.rgb,l.energy.rgb,dot(d,l.source.xyz) > 0.0);
     }
     return light / PI;
   }` : ""}
@@ -1540,7 +1552,8 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, band
   let crossingBudget = u32(params.spotDirections[1].w);
   var crossings = 0u;
   ${sceneFog || localMedia ? "var travelled = 0.0;" : ""}
-  for (var ix = 0u; ix < segments + crossingBudget${layers ? " + layerBudget" : ""}; ix++) {
+  // Filling the radiance cache takes up to three segments.
+  for (var ix = 0u; ix < ${sharesRadiance ? "max(segments,3u)" : "segments"} + crossingBudget${layers ? " + layerBudget" : ""}; ix++) {
     ${layers ? "let passed = max(0.0, lastSheet);" : ""}
     ${queued ? "var hit = firstIntersection; if (ix > 0u) {" : ""}
     var q: ray_query;

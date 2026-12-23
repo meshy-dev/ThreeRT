@@ -13,6 +13,7 @@ pub struct Source<'a> {
     pub premultiplied: bool,
 }
 
+#[derive(Clone)]
 pub struct CopyParams {
     pub origin: (u32, u32),
     pub flip_y: bool,

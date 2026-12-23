@@ -42,7 +42,7 @@ pub fn submit() {
         s.stage = "queue.submit";
         s.binding = "";
         s.since = Instant::now();
-        s.queue = Some(webgpu::stats());
+        s.queue = Some(webgpu::known_stats());
     });
 }
 

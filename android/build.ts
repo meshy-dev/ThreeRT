@@ -11,7 +11,7 @@ import { entriesLock, readPlan } from './tools/plan-cache.ts';
 import { manifestToCatalogGame, type ThreeRTManifest } from './catalog/manifest.ts';
 import { validateInput } from './catalog/capabilities.ts';
 import { checkTouchEvidence } from './catalog/touch-evidence.ts';
-import { mkdirSync, cpSync, readFileSync, writeFileSync, copyFileSync, existsSync, rmSync, readdirSync } from 'node:fs';
+import { mkdirSync, cpSync, readFileSync, writeFileSync, copyFileSync, existsSync, rmSync, readdirSync, createReadStream, statSync } from 'node:fs';
 import { referenceNoise } from './tools/materialx.ts';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -49,8 +49,11 @@ const apkName = distribution ? `ThreeRT-${version}-android-arm64.apk` : preview 
 const profile = flags.has('--release')||distribution?'release':'device';
 // --app <dir>: one packaged game instead of the library (cli/README.md). The
 // folder is what `threert bundle` stages: game.js, app.json and the game's files.
+// A ray traced game (renderer "hybrid") comes as `threert package` makes it, with
+// app.json beside files.json, and runs as a project's package does in the library.
 const appDir = option('--app');
 const app = appDir ? JSON.parse(readFileSync(join(appDir,'app.json'),'utf8')) : null;
+const packaged = !!app && existsSync(join(appDir!,'files.json'));
 if (app && !/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/.test(app.id)) throw Error('app.json: id must be a reverse-DNS name');
 if (app && preview) throw Error('--app and --preview are separate builds');
 if (distribution && (app || preview)) throw Error('--distribution builds the library app');
@@ -80,25 +83,28 @@ const js=async (file:string,entry:string|null,extra={})=>{
 await Promise.all([
   js('runtime','runtime/boot.ts'),
   js('three','runtime/three.ts',{plugins:[nativeThree()]}),
-  ...(app&&!app.controls&&!app.trial?[]:[js('pad','catalog/pad.ts')]),
-  ...(app?[]:[
+  ...(app&&!packaged&&!app.controls&&!app.trial?[]:[js('pad','catalog/pad.ts')]),
+  // What plays a project's package, with ThreeRT's ray traced lighting for "renderer": "hybrid" (docs/PROJECTS.md).
+  ...(app&&!packaged?[]:[
     js('hud','runtime/hud.ts'),
+    js('three-hybrid','runtime/three-hybrid.ts',{plugins:[nativeThree()],target:'es2020'}),
+  ]),
+  ...(app?packaged?[js('player','catalog/player.ts')]:[]:[
     js('ui','ui/index.ts',{target:'es2019'}),
     requirements.length ? js('player',null,{plugins:[threeGlobals({allowHostSources:true})],stdin:{
       resolveDir:root,contents:catalogEntry(join(root,'catalog/player.ts'),requirements),
     }}) : js('player','catalog/player.ts'),
-    // A GitHub project with "renderer": "hybrid" (docs/PROJECTS.md): three.js with ThreeRT's ray-traced lighting.
-    js('three-hybrid','runtime/three-hybrid.ts',{plugins:[nativeThree()],target:'es2020'}),
-    ...(profile==='device'?[js('reference','bench/reference.ts'),js('three-reference','runtime/three.ts'),
+    ...(profile==='device'?[js('phases','bench/phases.ts'),js('reference','bench/reference.ts'),js('three-reference','runtime/three.ts'),
       js('portable','bench/portable.ts',{define:{__THREERT_NOISE_LIBRARY__:noiseLibrary,__ANDROID_HOST__:'false',__DEVELOPMENT__:'true'}})]:[]),
     js('showcase','runtime/showcase.ts'),
   ]),
 ]);
 const rustNotices=join(root,'native/licenses');
 if(existsSync(rustNotices))cpSync(rustNotices,join(assets,'licenses/native'),{recursive:true});
+for(const file of ['SKIA.txt','CHROMIUM.txt'])copyFileSync(join(root,'../runtime/crates/canvas2d-core/licenses',file),join(assets,'licenses/native',file));
 const notices=join(root,'tools/jsc/notices');
 if(existsSync(notices))cpSync(notices,join(assets,'licenses/jsc'),{recursive:true});
-copyFileSync(join(root,'tools/jsc/locked_arrays.c'),join(assets,'licenses/jsc/locked_arrays.c'));
+for(const source of ['locked_arrays.c','run_loop.c'])copyFileSync(join(root,'tools/jsc',source),join(assets,'licenses/jsc',source));
 if(app){
   // The game's folder is served at https://app.threert.local/ (Bundled.java).
   cpSync(appDir!,join(assets,'app'),{recursive:true});
@@ -111,6 +117,7 @@ if(app){
   if(validInput.length)throw Error(validInput.join('\n'));
   const appGame:Record<string,any>=manifestToCatalogGame(app as ThreeRTManifest,'app','app');
   delete appGame.entry;
+  if(packaged)appGame.packaged=true;
   // The splash image is staged beside app.json (threert bundle).
   if(appGame.splash?.image){
     if(!existsSync(join(appDir!,appGame.splash.image)))throw Error(`${appDir} has no ${appGame.splash.image}. Run threert bundle first.`);
@@ -149,9 +156,11 @@ for(const game of hosted) {
 writeFileSync(join(assets,'catalog.json'),JSON.stringify(catalog));
 }
 if (flags.has('--js-only')) process.exit(0);
-if (!app) exec(process.execPath,join(root,'../tools/check-package-compat.ts'),join(assets,'three-hybrid.js'));
+if (!app || packaged) exec(process.execPath,join(root,'../tools/check-package-compat.ts'),join(assets,'three-hybrid.js'));
 if (!flags.has('--reuse-native')) {
-  exec('cargo','build','--locked','--profile',profile,'--manifest-path',join(root,'native/Cargo.toml'),'--target','aarch64-linux-android');
+  // From inside the repository: a game's build folder is outside it, where rustup would not find rust-toolchain.toml.
+  execFileSync('cargo',['build','--locked','--profile',profile,'--manifest-path',join(root,'native/Cargo.toml'),'--target','aarch64-linux-android'],
+    {cwd:join(root,'native'),env,stdio:'inherit'});
 }
 const libs=fresh('lib/arm64-v8a');
 copyFileSync(join(jsc,'libjsc.so'),join(libs,'libjsc.so'));
@@ -210,11 +219,18 @@ if(app){
   identity.push('--rename-manifest-package',app.id,'--version-code',String(app.build),'--version-name',app.version,'--replace-version');
 }
 exec(join(tool,'aapt2'),'compile','--dir',res,'-o','res.zip');
-exec(join(tool,'aapt2'),'link',...(profile==='device'?['--debug-mode']:[]),'-o','base.apk','-I',jar,'--manifest',manifest,'-A',assets,'--min-sdk-version','29','--target-sdk-version','35',...identity,'res.zip');
+exec(join(tool,'aapt2'),'link',...(profile==='device'?['--debug-mode']:[]),
+  // The page maps large files where they lie in the APK (native/src/memory.rs).
+  ...(packaged?['--no-compress']:[]),'-o','base.apk','-I',jar,'--manifest',manifest,'-A',assets,'--min-sdk-version','29','--target-sdk-version','35',...identity,'res.zip');
 exec('zip','-q','-9','base.apk','classes.dex',...readdirSync(libs).filter(x=>x.endsWith('.so')).map(x=>'lib/arm64-v8a/'+x));
 exec(join(tool,'zipalign'),'-f','-P','16','4','base.apk','aligned.apk');
 const output=resolve(option('--out')??join(out,apkName));
 mkdirSync(dirname(output),{recursive:true});
+// With a v4 signature beside it, adb installs an APK while it is still being
+// copied: a large game waits for its files on the first launch, and dies when
+// the cable is pulled. An app's APK is always installed whole.
+const scheme=app?['--v4-signing-enabled','false']:[];
+if (app) rmSync(output+'.idsig',{force:true});
 if (distribution) {
   const keystore=process.env.THREERT_ANDROID_KEYSTORE ?? join(homedir(),'.config/threert-platform/android-release.jks');
   const properties=process.env.THREERT_ANDROID_KEYSTORE_PROPERTIES ?? join(homedir(),'.config/threert-platform/android-release.properties');
@@ -222,15 +238,16 @@ if (distribution) {
   const props=Object.fromEntries(readFileSync(properties,'utf8').split('\n').map(l=>l.trim()).filter(l=>l&&!l.startsWith('#')&&l.includes('='))
     .map(l=>[l.slice(0,l.indexOf('=')).trim(),l.slice(l.indexOf('=')+1).trim()]));
   // Passwords reach apksigner through its environment, never its command line.
-  execFileSync(join(tool,'apksigner'),['sign','--ks',keystore,'--ks-key-alias',props.keyAlias??'threert','--ks-pass','env:THREERT_KS_PASS',
+  execFileSync(join(tool,'apksigner'),['sign',...scheme,'--ks',keystore,'--ks-key-alias',props.keyAlias??'threert','--ks-pass','env:THREERT_KS_PASS',
     '--key-pass','env:THREERT_KEY_PASS','--out',output,'aligned.apk'],
     {cwd:out,stdio:'inherit',env:{...env,THREERT_KS_PASS:props.storePassword,THREERT_KEY_PASS:props.keyPassword??props.storePassword}});
 } else {
   const key=process.env.THREERT_ANDROID_KEY ?? join(cache,'dev-key.pk8');
   const cert=process.env.THREERT_ANDROID_CERT ?? join(cache,'dev-cert.pem');
   if (!existsSync(key) || !existsSync(cert)) throw Error('Configure signing files. See android/README.md.');
-  exec(join(tool,'apksigner'),'sign','--key',key,'--cert',cert,'--out',output,'aligned.apk');
+  exec(join(tool,'apksigner'),'sign',...scheme,'--key',key,'--cert',cert,'--out',output,'aligned.apk');
 }
 exec(join(tool,'apksigner'),'verify',...(app?[]:['--verbose']),output);
-const apk=readFileSync(output);
-console.log(`${output} · ${(apk.length/1048576).toFixed(1)} MiB · ${createHash('sha256').update(apk).digest('hex')}`);
+const digest=createHash('sha256');
+for await(const part of createReadStream(output))digest.update(part);
+console.log(`${output} · ${(statSync(output).size/1048576).toFixed(1)} MiB · ${digest.digest('hex')}`);

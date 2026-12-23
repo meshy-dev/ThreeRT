@@ -417,7 +417,10 @@ impl LifetimeTracker {
     ///
     /// See the documentation for [`LifetimeTracker`] for details.
     #[must_use]
-    pub(crate) fn handle_compact_read_back(&mut self) -> Vec<BlasCompactReadyPendingClosure> {
+    pub(crate) fn handle_compact_read_back(
+        &mut self,
+        snatch_guard: &SnatchGuard,
+    ) -> Vec<BlasCompactReadyPendingClosure> {
         if self.ready_to_compact.is_empty() {
             return Vec::new();
         }
@@ -425,7 +428,7 @@ impl LifetimeTracker {
             Vec::with_capacity(self.ready_to_compact.len());
 
         for blas in self.ready_to_compact.drain(..) {
-            match blas.read_back_compact_size(blas.compacted_state.lock()) {
+            match blas.read_back_compact_size(blas.compacted_state.lock(), snatch_guard) {
                 Some(cb) => pending_callbacks.push(cb),
                 None => continue,
             }

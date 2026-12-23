@@ -85,7 +85,7 @@ Setup checks explicitly configured SDK and JDK locations. If a path is incomplet
 | `jdk.tar.gz` | [Eclipse Temurin JDK 17.0.21.1+2](https://github.com/adoptium/temurin17-binaries/releases/tag/jdk-17.0.21.1%2B2), HotSpot tarball for the host |
 | `modern/oven-groups/bun-webkit-linux-arm64-android.tar.gz` | [JavaScriptCore build inputs and notices](JSC.md). A custom JSC directory also moves the archive there. |
 
-On a checksum mismatch, confirm the host, revision and file size first. Move a damaged archive aside and retry online. The JSC build verifies the archive, linked library digest, 60 exported functions and ARM64 segment alignment. See [JSC.md](JSC.md) for modified builds and source distribution requirements.
+On a checksum mismatch, confirm the host, revision and file size first. Move a damaged archive aside and retry online. The JSC build verifies the archive, linked library digest, 63 exported functions and ARM64 segment alignment. See [JSC.md](JSC.md) for modified builds and source distribution requirements.
 
 ## Development signing
 

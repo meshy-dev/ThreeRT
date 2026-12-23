@@ -8,7 +8,7 @@
 //! SwapChainPanel on DirectX 12 instead (win.rs).
 //!
 //! Every call returns NULL or an error message to free with threert_free. The
-//! messages a call's JS posted (fetch, storage, status…) reach the sink, as
+//! messages a call's JS posted (fetch, status…) reach the sink, as
 //! JSON strings, before the call returns.
 use super::{Guest, Viewport, advance, call, dispatch, take_messages};
 use std::{
@@ -51,21 +51,6 @@ fn init() {
         webgpu::gpu::set_error_log(|kind, message| log::error!("WebGPU {kind:?}: {message}"));
         #[cfg(windows)]
         crate::win::init();
-        // fontdb does not search iOS. The simulator's system lives under its runtime root.
-        #[cfg(target_os = "ios")]
-        {
-        let root = std::env::var("SIMULATOR_ROOT").unwrap_or_default();
-        let core = std::path::PathBuf::from(format!("{root}/System/Library/Fonts/Core"));
-        canvas2d::fonts::with_font_system(|fs| {
-            let db = fs.db_mut();
-            for name in ["Helvetica.ttc", "HelveticaNeue.ttc", "Courier.ttc", "Times.ttc", "Fallback.ttf"] {
-                let _ = db.load_font_file(core.join(name));
-            }
-            if db.faces().next().is_none() {
-                db.load_fonts_dir(&core);
-            }
-        });
-        }
     });
 }
 
@@ -235,6 +220,8 @@ impl Drop for Page {
 
 thread_local! {
     static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
+    /// audio contexts paused while the app is in the background
+    static PAUSED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
     static SINK: RefCell<Option<(Sink, usize)>> = const { RefCell::new(None) };
 }
 
@@ -276,7 +263,7 @@ pub extern "C" fn threert_set_sink(sink: Sink, context: *mut c_void) {
 }
 
 /// Opens a page on the layer: `width`×`height` drawable pixels, `scale` pixels
-/// per logical pixel. `boot` is the page's JSON (game, url, input, storage…),
+/// per logical pixel. `boot` is the page's JSON (game, url, input, saves…),
 /// `runtime` the runtime bundle (runtime.js).
 #[unsafe(no_mangle)]
 pub extern "C" fn threert_start(
@@ -370,10 +357,21 @@ pub extern "C" fn threert_resize(width: i32, height: i32, scale: f32) -> *mut c_
 /// The app went to the background (true) or came back (false).
 #[unsafe(no_mangle)]
 pub extern "C" fn threert_visible(visible: bool) -> *mut c_char {
+    // Sounds the game was playing stand still with it.
+    if visible {
+        audio::resume_from_background(&PAUSED.take());
+    } else {
+        PAUSED.with_borrow_mut(|p| p.extend(audio::suspend_for_background()));
+    }
     invoke(|| {
         operate(|page| {
             let c = page.guest.ctx()?;
-            call(c, "windowEvent", &[c.str("visibility"), c.num(if visible { 1.0 } else { 0.0 })])
+            let told = call(c, "windowEvent", &[c.str("visibility"), c.num(if visible { 1.0 } else { 0.0 })]);
+            if !visible {
+                // (The system may end a process in the background without another word.)
+                saves::flush();
+            }
+            told
         })
     })
 }
@@ -382,6 +380,7 @@ pub extern "C" fn threert_visible(visible: bool) -> *mut c_char {
 #[unsafe(no_mangle)]
 pub extern "C" fn threert_stop() {
     drop(PAGE.take());
+    saves::flush();
     take_messages();
 }
 

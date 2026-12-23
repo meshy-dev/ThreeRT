@@ -1,5 +1,6 @@
 import * as T from "three/webgpu";
 import type { SunLight } from "three/addons/lights/SunLight.js";
+import { gridBytes, gridStride, LightGrid, placeGrid } from "./hybrid-light-grid.ts";
 import { Rows } from "./hybrid-surface.ts";
 
 export type DirectLight = T.DirectionalLight | T.PointLight | T.SpotLight | SunLight;
@@ -13,6 +14,13 @@ function isSun(light: T.Object3D): light is SunLight {
 export function isDirectLight(light: T.Object3D): light is DirectLight {
   return light instanceof T.DirectionalLight || light instanceof T.PointLight ||
     light instanceof T.SpotLight || isSun(light);
+}
+
+/** Whether range, cone and color say all about where a light reaches. A light with nodes of its own can go further. */
+export function knownReach(light: DirectLight) {
+  const kind = light.constructor;
+  return !(light as { colorNode?: unknown }).colorNode &&
+    (kind === T.DirectionalLight || kind === T.PointLight || kind === T.SpotLight || isSun(light));
 }
 
 // Ray masks are eight bits. AO, reflection, decals and the two path-budget
@@ -72,7 +80,8 @@ export class LightWriter {
     this.color.copy(light.color).multiplyScalar(light.intensity).toArray(data,energy);
     data[energy+3] = light.castShadow && !light.shadow.shadowNode ? light.shadow.intensity : 0;
     if (!distant) {
-      data[falloff] = light.distance;
+      // An endless range is the same as none.
+      data[falloff] = light.distance > 0 && light.distance < Infinity ? light.distance : 0;
       data[falloff+1] = light.decay;
       data[falloff+2] = -1;
       if (light instanceof T.SpotLight) {
@@ -102,6 +111,8 @@ export type LightResult = LightTerm[] | { missing: string } | undefined;
 
 // One header per distinct lights([...]) node. Index zero denotes scene
 // lights. Empty lists are meaningful and must not fall back to the scene.
+// The scene's own list also has a grid, so that a hit point only visits the
+// lights that can reach it.
 export class MaterialLights {
   private readonly custom?: (light: T.Light) => LightResult;
   private readonly layers?: ShadowLayers;
@@ -117,6 +128,9 @@ export class MaterialLights {
   private readonly color = new T.Color();
   private readonly row = new Float32Array(16);
   private readonly axes = new T.Matrix4();
+  private readonly grid = new LightGrid();
+  private readonly eye = new T.Vector3();
+  private stale = true;
   private next = 1;
   private materialBytes = 0;
   private bindings?: WeakMap<T.Material, number>;
@@ -137,7 +151,7 @@ export class MaterialLights {
   // Reuse the three shadow-light uniforms and sky vectors when possible.
   // Otherwise the same list format handles all analytic scene lights, even
   // ones which contribute illumination without casting a primary shadow.
-  finishScene(selected: readonly T.Light[], params: Float32Array) {
+  finishScene(selected: readonly T.Light[], params: Float32Array, camera: T.Camera) {
     // Material lists precede the scene list. Check this prefix before adding
     // scene rows, whose finite lights already have local invalidation.
     // Removing the last list can change the binding without writing a row.
@@ -155,8 +169,12 @@ export class MaterialLights {
       } else if (light instanceof T.HemisphereLight && !sky) {
         sky = light;
       } else if (!selected.includes(light) || (light instanceof T.SpotLight && light.map)) {
-        const list = this.pack(this.scene);
+        this.eye.setFromMatrixPosition(camera.matrixWorld);
+        const list = this.pack(this.scene, this.eye);
         params[55] = list.offset;
+        this.row.fill(0);
+        this.row[0] = list.offset;
+        this.rows.set(0, this.row);
         this.sceneMissing = list.missing;
         this.sceneArea = !!list.area;
         return;
@@ -193,7 +211,24 @@ export class MaterialLights {
     return result;
   }
 
-  private pack(lights: readonly T.Light[]): List {
+  upload(device: GPUDevice) {
+    const { buffer } = this.rows;
+    const bytes = this.rows.upload(device);
+    this.stale ||= bytes > 0 || buffer !== this.rows.buffer;
+    return bytes;
+  }
+
+  updateGrid(device: GPUDevice, encoder: GPUCommandEncoder) {
+    if (!this.rows.tail || !this.stale) return;
+    this.grid.encode(device, encoder, this.rows.buffer!);
+    this.stale = false;
+  }
+
+  // The header holds the ambient light and the number of rows, then the place
+  // of the grid, then its first vector, its vectors per cell and the numbers
+  // of hemisphere lights and of lights without a range. The hemisphere lights
+  // come first, for rays that only need those.
+  private pack(lights: readonly T.Light[], eye?: T.Vector3): List {
     const result: List = {offset:0,missing:[]};
     const { missing } = result;
     // inputs.w holds ten flags and a positive 14-bit index, exact in f32.
@@ -203,7 +238,9 @@ export class MaterialLights {
     }
     const header = result.offset = this.next++;
     const {row,color} = this;
-    let r = 0, g = 0, b = 0;
+    let r = 0, g = 0, b = 0, reach = 0, ranges = 0, ranged = 0, endless = 0;
+    const skies = lights.filter(light => light instanceof T.HemisphereLight);
+    if (skies.length) lights = [...skies, ...lights.filter(light => !(light instanceof T.HemisphereLight))];
     for (const light of lights) {
       if (light instanceof T.AmbientLight) {
         r += light.color.r*light.intensity;
@@ -231,6 +268,12 @@ export class MaterialLights {
         if (light.shadow.shadowNode) missing.push("light.shadow.shadowNode");
         if (light instanceof T.SpotLight && light.map) missing.push("SpotLight.map");
         row[15] = this.writer.write(light,row,0,4,8,12);
+        if (eye && row[3] === 1) {
+          const away = Math.max(Math.abs(row[0]!-eye.x), Math.abs(row[1]!-eye.y), Math.abs(row[2]!-eye.z));
+          reach = Math.max(reach, away + row[8]!);
+          if (row[8]! > 0) { ranges += Math.log(row[8]!); ranged++; }
+          else endless++;
+        }
         // Keep a four-vector row. The nonnegative kind occupies two
         // bits, leaving room for the 8-bit caster mask in the same word.
         if (row[7]! > 0) row[3] += 4 * (this.layers?.light(light) ?? 1);
@@ -249,7 +292,16 @@ export class MaterialLights {
       this.rows.set(this.next++,row);
     }
     row.fill(0);
-    row.set([r,g,b,this.next-header-1]);
+    const count = this.next-header-1;
+    row.set([r,g,b,count]);
+    row[10] = skies.length;
+    row[11] = endless;
+    if (eye && count) {
+      placeGrid(eye, reach, ranged ? Math.exp(ranges / ranged) : Infinity, row, 4);
+      row[8] = 4 * this.rows.capacity;
+      row[9] = gridStride(count);
+      this.rows.tail = gridBytes(count);
+    }
     this.rows.set(header,row);
     return result;
   }
@@ -257,7 +309,12 @@ export class MaterialLights {
 
 export const lightListsWGSL = /* wgsl */ `
 struct ListedLight { source: vec4f, energy: vec4f, falloff: vec4f, spot: vec4f }
-@group(0) @binding(52) var<storage,read> materialLights: array<ListedLight>;
+@group(0) @binding(52) var<storage,read> materialLights: array<vec4u>;
+
+fn listedVector(row: u32, k: u32) -> vec4f { return bitcast<vec4f>(materialLights[4u*row + k]); }
+fn listedLight(row: u32) -> ListedLight {
+  return ListedLight(listedVector(row,0u), listedVector(row,1u), listedVector(row,2u), listedVector(row,3u));
+}
 
 fn listedMask(light: ListedLight) -> u32 {
   return u32(max(0.0, light.source.w)) >> 2u;

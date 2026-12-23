@@ -348,7 +348,7 @@ impl Device {
             flags: desc.flags,
             built_index: RwLock::new(rank::TLAS_BUILT_INDEX, None),
             last_build: Mutex::new(rank::TLAS_LAST_BUILD, Default::default()),
-            dependencies: RwLock::new(rank::TLAS_DEPENDENCIES, Vec::new()),
+            dependencies: RwLock::new(rank::TLAS_DEPENDENCIES, Default::default()),
             slots: Mutex::new(rank::TLAS_SLOTS, Default::default()),
             label: desc.label.to_string(),
             max_instance_count: desc.max_instances,

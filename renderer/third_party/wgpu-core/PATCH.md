@@ -1,7 +1,7 @@
 # wgpu 31.0.1 and wgpu-core 31.0.1, patched for ThreeRT
 
 These are wgpu 31.0.1 (`third_party/wgpu`), wgpu-core 31.0.1 (this directory) and wgpu-hal 31.0.1 (`third_party/wgpu-hal`)
-from crates.io (MIT OR Apache-2.0, the licenses beside each). ThreeRT makes six changes.
+from crates.io (MIT OR Apache-2.0, the licenses beside each). ThreeRT makes nine changes.
 1. **a TLAS build writes only the instances that changed since the last one** (below);
 2. **display-compositor timed presentation** (`src/present.rs` `Surface::present_after`, `Queue::present_after` and
    `Surface::supports_timed_present`, see `../wgpu-hal/PATCH.md`).
@@ -16,6 +16,16 @@ from crates.io (MIT OR Apache-2.0, the licenses beside each). ThreeRT makes six 
    build submission lost shadows after a single pose change on Apple M5. In `src/command/ray_tracing.rs`
    the residency list now includes each allocation once across builds and binds in a command buffer.
    Other wgpu 31 backends implement the residency hook as a no-op.
+7. **A submission keeps the BLASes of the TLASes it binds** (`src/command/ray_tracing.rs`
+   `validate_acceleration_structure_actions`, `src/track/mod.rs` `bound_blas_s`). Upstream keeps them only for the
+   submission that builds the TLAS. A later build can take a mesh out of the TLAS while a submission that only traces
+   it is still running, and its memory went back to the allocator then. A TLAS shares its list of BLASes (`Arc`), so
+   this costs one reference per bind.
+8. **The compacted size of a BLAS is also asked for on the host** (`src/resource.rs` `read_back_compact_size`,
+   `../wgpu-hal/PATCH.md`). A structure whose size stays unknown keeps the memory it was built in.
+9. **Free command encoders are used last in, first out, and those a burst of work left behind are dropped**
+   (`src/command/allocator.rs` `FreeEncoders`). Each keeps the memory of the largest work it recorded: a game that
+   uploads its scene through many submissions was left with 1918 chunks of 128 KiB (240 MB) on an Adreno 740, now 151.
 
 The renderer and native host workspaces select the same patches through `[patch.crates-io]`.
 

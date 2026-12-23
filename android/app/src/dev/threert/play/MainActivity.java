@@ -85,11 +85,7 @@ public final class MainActivity extends Activity implements Menu.Host {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         deviceProfile=DeviceProfile.detect(this);
         height=deviceProfile.resolutionCeiling();
-        if(deviceProfile.isHigh()&&deviceProfile.preferredModeId!=0){
-            WindowManager.LayoutParams lp=getWindow().getAttributes();
-            lp.preferredDisplayModeId=deviceProfile.preferredModeId;
-            getWindow().setAttributes(lp);
-        }
+        displayRate(0);
         immersive();
         // The web HUD, native surface and reference renderer share one measured
         // viewport. Letterbox the game once, without stretching any of its layers.
@@ -143,9 +139,13 @@ public final class MainActivity extends Activity implements Menu.Host {
             launch(game,"web".equals(target)||"true".equals(getIntent().getStringExtra("benchmark")),null);
         } else library();
         if(!appMode){
-            projects.refresh(baseCatalog,()->runOnUiThread(this::catalogChanged));
+            wake();
             link(getIntent());
         }
+    }
+    /** Asks the projects' publishers what changed, when the library shows and it did not just ask (Projects.wake). */
+    private void wake(){
+        if(library&&!appMode&&!stopped)projects.wake(baseCatalog,()->runOnUiThread(this::catalogChanged));
     }
     @Override protected void onNewIntent(Intent intent){
         super.onNewIntent(intent);
@@ -188,6 +188,7 @@ public final class MainActivity extends Activity implements Menu.Host {
         JSONObject origin=boot;
         String title=game.optString("title");
         input(json("type","status","busy",true,"message","Opening "+title+"…"));
+        projects.offline=development()&&Development.offline(getIntent());
         projects.open(game,cancelled,new Projects.Listener(){
             @Override public void progress(String message){
                 runOnUiThread(()->{if(!cancelled.get()&&!stopped&&boot==origin)input(json("type","status","busy",true,"message",message));});
@@ -258,6 +259,14 @@ public final class MainActivity extends Activity implements Menu.Host {
         String dev=development()?getIntent().getStringExtra("dev"):null;
         devServer=dev;
         clean();
+        // A hybrid game brings its package, and starts like a project's (PackageFiles).
+        if(game.optBoolean("packaged")){
+            try{
+                byte[] raw=bytes(getAssets().open("app/files.json"),16<<20);
+                launch(Projects.opened(game,parse(new String(raw,java.nio.charset.StandardCharsets.UTF_8)),raw,java.net.URI.create(PackageFiles.BUNDLED)),false,null);
+            }catch(Exception e){problem("This app has no game: "+e.getMessage());}
+            return;
+        }
         new Thread(()->{
             try{
                 byte[] code=BundledFiles.script(getAssets(),dev);
@@ -276,6 +285,7 @@ public final class MainActivity extends Activity implements Menu.Host {
         pad.standard=false;
         library=true;
         target="native";
+        displayRate(0);
         direct=false;
         height=deviceProfile!=null?deviceProfile.resolutionCeiling():DEFAULT_HEIGHT;
         // The library lists the titles of the sources the user shows. With a second
@@ -289,6 +299,16 @@ public final class MainActivity extends Activity implements Menu.Host {
         JSONArray games=shown.optJSONArray("games");
         for(int i=0;games!=null&&i<games.length();i++)if(games.optJSONObject(i).optString("slug").equals(selected))index=i;
         menu.library(json("index",index,"slug",selected,"quality",quality,"busy",false,"message",""));
+        wake();
+    }
+    /** Asks for a screen at this rate. Zero is the fastest one, on a device that keeps up with it. */
+    private void displayRate(int hz) {
+        int fast=deviceProfile.isHigh()?deviceProfile.preferredModeId:0, mode=hz>0?DeviceProfile.modeAt(getDisplay(),hz):fast;
+        if(mode==0)mode=fast;
+        WindowManager.LayoutParams lp=getWindow().getAttributes();
+        if(lp.preferredDisplayModeId==mode)return;
+        lp.preferredDisplayModeId=mode;
+        getWindow().setAttributes(lp);
     }
     private void nativeSurface(byte[] local) {
         runtime=new RuntimeSurface(this,owner,boot,local);
@@ -373,7 +393,8 @@ public final class MainActivity extends Activity implements Menu.Host {
         int ceiling=forceSize?height:Math.min(height,resolution(game.optInt("resolution",height)));
         if(hybrid&&!forceSize){
             int rt=HybridProfile.forcedHeight(development()?getIntent():null);
-            ceiling=rt>=270&&rt<=1080?rt:Math.min(ceiling,HybridProfile.height(deviceProfile));
+            // The project's own limit is for tracing at the size of its window. The device's profile decides here.
+            ceiling=rt>=270&&rt<=1080?rt:Math.min(height,HybridProfile.height(deviceProfile,rayOn));
         }
         int initial=ceiling;
         int minNormal=324;
@@ -403,15 +424,24 @@ public final class MainActivity extends Activity implements Menu.Host {
             "optimize",optimize,"fixed",fixed,"preset",preset,"profile",development()&&bench&&"passes".equals(debug),
             "diagnostic",development()&&"true".equals(getIntent().getStringExtra("log"))||menu.diagnosticsOn(),
             "warmup",option("warmup",3000,0,30000),"duration",option("duration",12000,1000,120000),
-            "frameLatency",direct&&development()?option("frameLatency",defaultLatency,1,3):defaultLatency,
+            "frameLatency",direct&&development()?option("frameLatency",defaultLatency,1,4):defaultLatency,
             "presentWorker",useWorker,
             "prefetch",usePrefetch,
             "presentation",debug,
-            "tune",tune,"seed",option("seed",71523,1,2147483647),"storage",bench?"{}":store.getString(url,"{}"),
-            "companion",true,"input",json("capabilities",Capabilities.json(caps),"mode",inputMode,"scheme",admission.scheme));
-        if(hybrid){put(boot,"rayTracing",rayOn);put(boot,"rayLocked",rayLocked);}
+            "tune",tune,"seed",option("seed",71523,1,2147483647),
+            "companion",true,"rumble",Rumble.available(this),"input",json("capabilities",Capabilities.json(caps),"mode",inputMode,"scheme",admission.scheme));
+        // A game keeps its saves by the name the library knows it by, whatever its version and address. A script opened
+        // from the device has none, so its own text tells it apart. A benchmark starts the same every time.
+        if(!bench)put(boot,"saves",json("folder",new File(getFilesDir(),"saves").getAbsolutePath(),
+            "game",code!=null&&!appMode?"local/"+sha256(code):selected));
+        if(hybrid){
+            put(boot,"rayTracing",rayOn);put(boot,"rayLocked",rayLocked);
+            HybridProfile.launch(boot,deviceProfile,rayOn);
+        }
         if(appMode&&devServer!=null)put(boot,"devServer",devServer);
         if(about!=null){put(boot,"client",reports.client());put(boot,"package",about);}
+        if(development())Development.configure(this,boot);
+        displayRate(boot.optInt("displayRate"));
         menu.session(boot);
         if(code!=null)menu.source("project.js",code);
         trace("Launch "+selected+" "+backend+" "+ceiling+"p"+(bench?" test":""));
@@ -623,6 +653,11 @@ public final class MainActivity extends Activity implements Menu.Host {
         if(runtime==null || !runtime.ready()){finish();return;}
         input(json("type","button","code","back","down",true));
     }
+    @Override public void onTrimMemory(int level){
+        super.onTrimMemory(level);
+        // Running low or critical. Above those the app is no longer in front.
+        if(level>=TRIM_MEMORY_RUNNING_LOW&&level<TRIM_MEMORY_UI_HIDDEN&&runtime!=null&&runtime.ready())NativeHost.shortage();
+    }
     @Override protected void onPause(){
         menu.pause();
         pad.clear();
@@ -636,6 +671,8 @@ public final class MainActivity extends Activity implements Menu.Host {
         menu.resume();
         if(terminal())return;
         reports.shown(true);
+        // The app stays in memory for days: the library asks again when someone comes back to it.
+        wake();
         if(runtime!=null&&!userPaused)runtime.pause(false);
         if(web!=null)web.onResume();
     }
@@ -664,7 +701,7 @@ public final class MainActivity extends Activity implements Menu.Host {
         // The library restarts from boot when its surface comes back: keep boot current.
         if(library&&boot!=null){
             String type=event.optString("type");
-            if(type.equals("catalog")){put(boot,"catalog",event.opt("catalog"));put(boot,"selected",event.optString("selected"));}
+            if(type.equals("catalog")){put(boot,"catalog",event.opt("catalog"));put(boot,"selected",event.optString("selected"));put(boot,"covers",event.opt("covers"));}
             else if(type.equals("layout")){put(boot,"dual",event.optBoolean("dual"));refreshInput();}
         }
         if(runtime!=null)runtime.deliver(event,null);

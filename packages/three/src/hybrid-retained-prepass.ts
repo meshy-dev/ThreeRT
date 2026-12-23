@@ -4,8 +4,9 @@
 import * as T from "three/webgpu";
 import type { HybridStats } from "./hybrid-options.ts";
 import type { Draw } from "./hybrid-pass.ts";
-import { receiverRoughness } from "./hybrid-receiver.ts";
+import { packReceiver } from "./hybrid-receiver.ts";
 import type { MotionTable } from "./hybrid-temporal.ts";
+import type { VisibleTriangles } from "./hybrid-visible.ts";
 import { cutout } from "./hybrid-sections.ts";
 
 type Params = { vertexCount: number; instanceCount: number; firstVertex: number };
@@ -78,6 +79,8 @@ interface RecordDraw {
   first: number;
   copies: number;
   fixed?: ObjectUniforms;
+  /** Its number among the meshes that draw only visible triangles. */
+  visible?: number;
 }
 type Run = { records: RecordDraw[]; bundle?: GPURenderBundle };
 
@@ -93,19 +96,19 @@ class ObjectUniforms {
   update(obj: Prepared, geometry: T.BufferGeometry, motion?: MotionTable) {
     const { object } = obj;
     const p = geometry.attributes.position, n = geometry.attributes.normal, idx = geometry.index;
-    if (!(p instanceof T.BufferAttribute) || !(n instanceof T.BufferAttribute) || !idx ||
-        p.usage !== T.StaticDrawUsage || n.usage !== T.StaticDrawUsage || idx.usage !== T.StaticDrawUsage) {
+    if (!(p instanceof T.BufferAttribute) || !(n instanceof T.BufferAttribute) ||
+        p.usage !== T.StaticDrawUsage || n.usage !== T.StaticDrawUsage || (idx && idx.usage !== T.StaticDrawUsage)) {
       // A temporary dynamic attribute may coincide with a different pose.
       this.value = NaN;
       return true;
     }
-    const value = motion ? motion.prepassOffset(object) : receiverRoughness(object.material as T.Material);
-    if (p.version === this.position && n.version === this.normal && idx.version === this.index &&
+    const value = motion ? motion.prepassOffset(object) : packReceiver(object.material as T.Material, object);
+    if (p.version === this.position && n.version === this.normal && (idx?.version ?? -1) === this.index &&
         this.value === value && this.world.equals(object.matrixWorld)) return false;
     this.world.copy(object.matrixWorld);
     this.position = p.version;
     this.normal = n.version;
-    this.index = idx.version;
+    this.index = idx?.version ?? -1;
     this.value = value;
     return true;
   }
@@ -113,13 +116,13 @@ class ObjectUniforms {
 
 function staticInputs(obj: Prepared, normal: T.Material, geometry: T.BufferGeometry) {
   if (!(normal as T.MeshBasicNodeMaterial).isMeshBasicNodeMaterial || (obj.object as T.InstancedMesh).isInstancedMesh ||
-      !geometry.index || !geometry.attributes.normal || (normal as T.NodeMaterial).mrtNode) return;
+      !geometry.attributes.normal || (normal as T.NodeMaterial).mrtNode) return;
   const p = geometry.attributes.position, n = geometry.attributes.normal;
   const groups = obj.getBindings();
   if (groups.length !== 2 || groups[0].name !== "render" || groups[1].name !== "object" ||
       groups.some(g => g.bindings.length !== 1 || !g.bindings[0].isNodeUniformsGroup)) return;
   if (!(p instanceof T.BufferAttribute) || !(n instanceof T.BufferAttribute) ||
-      p.usage !== T.StaticDrawUsage || n.usage !== T.StaticDrawUsage || geometry.index.usage !== T.StaticDrawUsage ||
+      p.usage !== T.StaticDrawUsage || n.usage !== T.StaticDrawUsage || (geometry.index && geometry.index.usage !== T.StaticDrawUsage) ||
       obj.getVertexBuffers().some(a => a !== p && a !== n)) return;
   return new ObjectUniforms();
 }
@@ -141,6 +144,8 @@ export class RetainedPrepass {
   private state?: State;
   private stats?: HybridStats;
   private readonly cameraGroups = new Set<GPUBindGroup>();
+  private source?: VisibleTriangles;
+  private revision = 0;
 
   constructor(renderer: T.WebGPURenderer) {
     this.renderer = renderer as unknown as Adapter;
@@ -148,7 +153,12 @@ export class RetainedPrepass {
 
   // A list boundary must flush the last run before Three ends the pass.
   // This hook surrounds only this renderer's private G-buffer render.
-  render(callback: Draw, stats: HybridStats, render: () => void) {
+  render(callback: Draw, stats: HybridStats, render: () => void, visible?: VisibleTriangles) {
+    if (this.source !== visible || this.revision !== (visible?.revision ?? 0)) {
+      this.source = visible;
+      this.revision = visible?.revision ?? 0;
+      this.clear();
+    }
     const r = this.renderer, original = r._renderObjects;
     const own = Object.getOwnPropertyDescriptor(r, "_renderObjects");
     if (T.REVISION !== "188" || (own ? !own.configurable : !Object.isExtensible(r)) ||
@@ -229,7 +239,8 @@ export class RetainedPrepass {
     const old = this.draws.get(mesh);
     const inst = mesh as T.InstancedMesh;
     const front = mesh.matrixWorld.determinantAffine() < 0;
-    if (old && old.geometry === geometry && old.version === normal.version && old.front === front &&
+    const visible = this.source?.drawn(mesh, geometry, camera);
+    if (old && old.visible === visible && old.geometry === geometry && old.version === normal.version && old.front === front &&
         old.matrix === inst.instanceMatrix && old.color === inst.instanceColor &&
         old.draw === r._objects.get(mesh, normal, scene, camera, lights, r._currentRenderContext, clip, passId ?? null) &&
         this.refresh(old, geometry, motion)) {
@@ -263,6 +274,7 @@ export class RetainedPrepass {
     fixed?.update(obj, geometry, motion);
     this.visible.set(mesh, {
       fixed,
+      visible,
       draw: obj, geometry, geometryVersion: obj.geometryVersion, front, version: normal.version,
       matrix: inst.instanceMatrix, color: inst.instanceColor,
       pipeline: gpu.pipeline, groups, vertices, index: buffer,
@@ -330,8 +342,12 @@ export class RetainedPrepass {
         for (let i = 0; i < item.vertices.length; i++) {
           if (prior?.vertices[i] !== item.vertices[i]) encoder.setVertexBuffer(i, item.vertices[i]);
         }
-        if (item.index) {
-          if (prior?.index !== item.index || prior.format !== item.format) encoder.setIndexBuffer(item.index, item.format);
+        if (item.visible !== undefined) {
+          const { source } = this;
+          if (prior?.visible === undefined) encoder.setIndexBuffer(source!.indexBuffer, "uint32");
+          encoder.drawIndexedIndirect(source!.drawBuffer, source!.drawOffset(item.visible));
+        } else if (item.index) {
+          if (prior?.visible !== undefined || prior?.index !== item.index || prior.format !== item.format) encoder.setIndexBuffer(item.index, item.format);
           encoder.drawIndexed(item.count, item.copies, item.first);
         } else encoder.draw(item.count, item.copies, item.first);
         prior = item;

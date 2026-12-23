@@ -130,8 +130,11 @@ mod driver {
         std::thread::Builder::new()
             .name("ThreeRT-cache".into())
             .spawn(move || {
+                // A pipeline that came from the cache leaves it as it was.
+                let mut saved = initial_bytes;
                 while work.recv().is_ok() {
-                    if let Some(data) = handle.get_data() {
+                    if let Some(data) = handle.get_data().filter(|data| data.len() != saved) {
+                        saved = data.len();
                         match save(&path, &key, &data) {
                             Ok(()) => log::info!("saved Vulkan cache ({} bytes)", data.len()),
                             Err(e) => log::warn!("could not save Vulkan cache: {e}"),

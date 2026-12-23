@@ -248,6 +248,16 @@ class GPURayScene extends GPUObjectBase {
       index?._id ?? 0, indices, indexSize, indexVersion, mask, world3x4, offset, sections, deforming && !!N.rayRefit);
   }
 
+  /** Regroups the triangles of static meshes in space, natively (webgpu/src/ray/chunks.rs). */
+  readonly chunks = N.rayChunkSort ? {
+    add: (positions: Float32Array, index: Uint16Array | Uint32Array | null) =>
+      !!N.rayChunkAdd(positions, index, index?.BYTES_PER_ELEMENT ?? 0),
+    sort: (limit: number): number => N.rayChunkSort(limit),
+    size: (chunk: number): number => N.rayChunkSize(chunk),
+    take: (chunk: number, positions: Float32Array, origins: Uint32Array) => !!N.rayChunkTake(chunk, positions, origins),
+    end: () => { N.rayChunkSort(0); },
+  } : undefined;
+
   readonly prepassBundles = N.raster === 1 && !!N.finishBundle;
   readonly world = sceneWorld(this._id, this.updates);
 
@@ -723,13 +733,13 @@ export class GPUCommandEncoder {
     pass.label = desc?.label ?? "";
     const ca = desc.colorAttachments ?? [];
     const k = ca.length;
-    const s = this._s; if (s.n + 2 + k * 8 + 15 > s.u.length) s.grow(2 + k * 8 + 15);
+    const s = this._s; if (s.n + 2 + k * 9 + 15 > s.u.length) s.grow(2 + k * 9 + 15);
     const u = s.u, f = s.f; let n = s.n;
     u[n++] = OP.BEGIN_RENDER_PASS; u[n++] = k;
     for (let i = 0; i < k; i++) {
       const a = ca[i];
-      if (!a) { for (let j = 0; j < 8; j++) u[n++] = 0; continue; }
-      u[n++] = viewId(a.view); u[n++] = viewId(a.resolveTarget);
+      if (!a) { for (let j = 0; j < 9; j++) u[n++] = 0; continue; }
+      u[n++] = viewId(a.view); u[n++] = vu32(a.depthSlice); u[n++] = viewId(a.resolveTarget);
       u[n++] = a.loadOp === "clear" ? 1 : 0; u[n++] = a.storeOp === "discard" ? 1 : 0;
       const c = a.clearValue;
       if (!c) {
@@ -798,7 +808,7 @@ export class GPUCommandEncoder {
     u[n + 5] = size >>> 0;
     s.n = n + 6;
   }
-  /** @internal */ _texInfo(t: any) { const o = originOf(t.origin); return [t.texture._id, (t.mipLevel ?? 0) >>> 0, o[0], o[1], o[2], aspectCode(t.aspect)]; }
+  /** @internal */ _texInfo(t: any) { t.texture._used = true; const o = originOf(t.origin); return [t.texture._id, (t.mipLevel ?? 0) >>> 0, o[0], o[1], o[2], aspectCode(t.aspect)]; }
   /** @internal */ _bufInfo(b: any) { return [b.buffer._id, (b.offset ?? 0) >>> 0, vu32(b.bytesPerRow), vu32(b.rowsPerImage)]; }
   copyBufferToTexture(src: any, dst: any, size: any) {
     if (!this._begin("copyBufferToTexture")) return;
@@ -946,6 +956,7 @@ export class GPUTexture extends GPUObjectBase {
   readonly mipLevelCount: number; readonly sampleCount: number; readonly dimension: string;
   readonly format: string; readonly usage: number;
   /** @internal */ _view: GPUTextureView | null = null;
+  /** A command may use it. Its first contents before that need not wait for earlier commands. @internal */ _used = false;
   /** @internal */ constructor(id: number, desc: any, track = true) {
     super(id, desc.label, track);
     const [w, h, d] = extentOf(desc.size);
@@ -954,6 +965,7 @@ export class GPUTexture extends GPUObjectBase {
     this.dimension = desc.dimension ?? "2d"; this.format = desc.format; this.usage = desc.usage;
   }
   createView(desc?: any) {
+    this._used = true;
     if (desc == null) {
       if (this._view) return this._view;
       const v = new GPUTextureView(hasCreateDefaultView ? N.createDefaultView(this._id) : N.createView(this._id, null), undefined);
@@ -1215,7 +1227,7 @@ export class GPUQueue {
     if (wbOps) flushWriteBatch();
     const o = originOf(dst.origin), e = extentOf(size);
     try {
-      N.writeTexture(dst.texture._id, (dst.mipLevel ?? 0) >>> 0, o[0], o[1], o[2], aspectCode(dst.aspect), data, (layout.offset ?? 0), layout.bytesPerRow ?? -1, layout.rowsPerImage ?? -1, e[0], e[1], e[2]);
+      N.writeTexture(dst.texture._id, (dst.mipLevel ?? 0) >>> 0, o[0], o[1], o[2], aspectCode(dst.aspect), data, (layout.offset ?? 0), layout.bytesPerRow ?? -1, layout.rowsPerImage ?? -1, e[0], e[1], e[2], !dst.texture._used);
     } catch (x) { rethrow(x); }
   }
   copyExternalImageToTexture(source: any, dst: any, size: any) {
@@ -1225,7 +1237,7 @@ export class GPUQueue {
     const o = originOf(dst.origin), e = extentOf(size);
     if (!s) return; // blank source: nothing to copy
     try {
-      N.copyExternal(s[0], s[1], s[2] >>> 0, s[3] >>> 0, so[0] >>> 0, so[1] >>> 0, !!source.flipY, dst.texture._id, (dst.mipLevel ?? 0) >>> 0, o[0], o[1], o[2], !!dst.premultipliedAlpha, e[0], e[1]);
+      N.copyExternal(s[0], s[1], s[2] >>> 0, s[3] >>> 0, so[0] >>> 0, so[1] >>> 0, !!source.flipY, dst.texture._id, (dst.mipLevel ?? 0) >>> 0, o[0], o[1], o[2], !!dst.premultipliedAlpha, e[0], e[1], !dst.texture._used);
     } catch (x) { rethrow(x); }
   }
   onSubmittedWorkDone(): Promise<undefined> {
@@ -1287,9 +1299,6 @@ export class GPUDevice extends EventTarget {
     return new GPUBuffer(id, d);
   }
   createTexture(desc: any) {
-    if (desc?.dimension === "3d" && (desc.usage & GPUTextureUsage.RENDER_ATTACHMENT)) {
-      desc = { ...desc, usage: desc.usage & ~GPUTextureUsage.RENDER_ATTACHMENT };
-    }
     let id: number;
     try { id = N.createTexture(toJSON(desc)); } catch (e) { throw new TypeError(String((e as any)?.message ?? e)); }
     return new GPUTexture(id, desc);
@@ -1427,6 +1436,7 @@ export class GPUCanvasContext {
     if (this._tex && this._tex._id === id) return this._tex;
     const c = this._config;
     this._tex = new GPUTexture(id, { size: [this.canvas.width >>> 0, this.canvas.height >>> 0, 1], format: c.format, usage: c.usage, label: "canvas" }, false);
+    this._tex._used = true; // it is cleared before its first use
     return this._tex;
   }
   /** @internal canvas.toDataURL / drawImage / texImage2D of this canvas */

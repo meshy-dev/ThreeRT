@@ -70,20 +70,28 @@ fn top_only(gpu: &GpuContext, tlas: &RayScene, mode: BuildMode) -> wgpu::Command
 }
 
 fn hits(gpu: &GpuContext, tlas: &RayScene) -> [u32; 4] {
+    read(gpu, &trace(gpu, tlas, 1))
+}
+
+/// Submit four rays, `rounds` times over. An instance they do not hit in every round counts as none.
+fn trace(gpu: &GpuContext, tlas: &RayScene, rounds: u32) -> wgpu::Buffer {
     let d = &gpu.device;
     let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
-        source: wgpu::ShaderSource::Wgsl(r#"
-        enable wgpu_ray_query;
+        source: wgpu::ShaderSource::Wgsl((format!("enable wgpu_ray_query;\nconst ROUNDS = {rounds}u;\n") + r#"
         @group(0) @binding(0) var scene: acceleration_structure;
         @group(0) @binding(1) var<storage, read_write> hits: array<u32,4>;
         @compute @workgroup_size(4) fn probe(@builtin(local_invocation_index) i:u32) {
-            var q: ray_query;
-            rayQueryInitialize(&q, scene, RayDesc(1u, 1u, 0., 10., vec3f(f32(i),0.,0.), vec3f(0.,0.,1.)));
-            rayQueryProceed(&q);
-            let hit = rayQueryGetCommittedIntersection(&q);
-            hits[i] = select(0u, hit.instance_custom_data, hit.kind != 0u);
-        }"#.into()),
+            var seen = ~0u;
+            for (var n = 0u; n < ROUNDS; n++) {
+                var q: ray_query;
+                rayQueryInitialize(&q, scene, RayDesc(1u, 1u, 0., 10., vec3f(f32(i) + f32(n) * 1e-9,0.,0.), vec3f(0.,0.,1.)));
+                rayQueryProceed(&q);
+                let hit = rayQueryGetCommittedIntersection(&q);
+                seen &= select(0u, hit.instance_custom_data, hit.kind != 0u);
+            }
+            hits[i] = seen;
+        }"#).into()),
     });
     let p = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: None,
@@ -126,6 +134,11 @@ fn hits(gpu: &GpuContext, tlas: &RayScene) -> [u32; 4] {
     }
     e.copy_buffer_to_buffer(&out, 0, &read, 0, 16);
     gpu.queue.submit([e.finish()]);
+    read
+}
+
+fn read(gpu: &GpuContext, read: &wgpu::Buffer) -> [u32; 4] {
+    let d = &gpu.device;
     let slice = read.slice(..);
     slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
     d.poll(wgpu::PollType::wait_indefinitely()).unwrap();
@@ -333,4 +346,29 @@ fn updates_validate_at_submission_and_failed_writes_are_not_reused() {
     });
     g.queue.submit([full(&t)]);
     assert_eq!(hits(&g, &t), [0, 0, 5, 0]);
+}
+
+#[test]
+fn rays_still_under_way_keep_a_mesh_that_a_later_build_removed() {
+    let Some(g) = common::gpu() else { return };
+    let (wall, gone) = (mesh(&g.device, MeshUsage::Static), mesh(&g.device, MeshUsage::Static));
+    let (a, b) = (vertices(&g, 0.), vertices(&g, 1.));
+    let mut scene = RayScene::new(&g.device, 32, Flags::PREFER_FAST_TRACE);
+    scene.place(0, wall.handle(), WORLD, 41, 1);
+    scene.place(1, gone.handle(), WORLD, 42, 1);
+    g.queue.submit([encode(&g, &wall, &a, 12, Build, None)]);
+    g.queue
+        .submit([encode(&g, &gone, &b, 12, Build, Some((&scene, Build)))]);
+    g.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+
+    // Only this submission binds the scene when the next one takes the mesh out of it.
+    let slow = trace(&g, &scene, 200_000);
+    scene.remove(1);
+    drop(gone);
+    g.queue.submit([top_only(&g, &scene, Build)]);
+    // Whatever was freed is soon used for something else.
+    let _filler: Vec<_> = (0..64).map(|i| vertices(&g, i as f32)).collect();
+    g.queue.submit([]);
+    assert_eq!(read(&g, &slow), [41, 42, 0, 0]);
+    assert_eq!(hits(&g, &scene), [41, 0, 0, 0]);
 }

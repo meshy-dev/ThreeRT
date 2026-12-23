@@ -17,6 +17,8 @@ export class Rows {
   private readonly gaps: number[] = [];
   private count = 0;
   buffer?: GPUBuffer;
+  /** Bytes after all rows that only the GPU writes. */
+  tail = 0;
   private readonly sparse: boolean;
   constructor(stride: number, sparse = false) {
     this.sparse = sparse;
@@ -25,7 +27,7 @@ export class Rows {
   }
   // Keep the allocation and pending edits. The binding limit applies to
   // the slots referenced by this draw, even after a larger view was skipped.
-  begin() { this.count = 0; }
+  begin() { this.count = this.tail = 0; }
   // The row is already in the table. Include it in this draw's binding size.
   retain(slot: number) { this.count = Math.max(this.count, (slot + 1) * this.stride); }
   set(slot: number, row: Float32Array) {
@@ -55,12 +57,15 @@ export class Rows {
     }
   }
   get bytes() { return this.count * 4; }
+  /** The rows that fit before the tail, whether in use or not. */
+  get capacity() { return this.data.length / this.stride; }
+  get extent() { return this.tail ? this.data.byteLength + this.tail : this.bytes; }
   get changed() { return this.dirty < this.count; }
   upload(device: GPUDevice) {
-    if (!this.buffer || this.buffer.size < this.bytes) {
+    if (!this.buffer || this.buffer.size < this.extent) {
       this.buffer?.destroy();
       this.buffer = device.createBuffer({
-        size: Math.min(this.data.byteLength, device.limits.maxStorageBufferBindingSize),
+        size: Math.min(this.data.byteLength + this.tail, device.limits.maxStorageBufferBindingSize),
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       });
       this.dirty = 0;
@@ -69,7 +74,7 @@ export class Rows {
     }
     // A previously rejected view may have dirty rows above this device's
     // binding limit. If the buffer ever grows we upload its full contents.
-    const end = Math.min(this.end, this.buffer.size / 4);
+    const end = Math.min(this.end, this.data.length, this.buffer.size / 4);
     let start = this.dirty, words = 0;
     for (let i = 0; start < end; i += 2) {
       const stop = Math.min(this.gaps[i] ?? end, end);

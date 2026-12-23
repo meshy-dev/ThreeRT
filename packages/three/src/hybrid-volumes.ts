@@ -6,10 +6,8 @@ import { float, positionWorld, vec3 } from "three/tsl";
 import { compileNodeMaterial } from "./tsl.ts";
 
 type Field = (args:{positionRay:T.Node<"vec3">})=>T.Node<"float"> | T.Node<"vec3">;
-type Source = T.VolumeNodeMaterial & {scatteringEmissiveNode?: Field;scatteringAnisotropyNode?: unknown};
 
-export function compileVolume(m: T.VolumeNodeMaterial) {
-  const material = m as Source;
+export function compileVolume(material: T.VolumeNodeMaterial) {
   const graph = new T.MeshStandardNodeMaterial();
   const args = {positionRay:positionWorld};
   const density = material.scatteringNode as unknown as Field | null;
@@ -41,7 +39,7 @@ export function compileVolume(m: T.VolumeNodeMaterial) {
   if (uv || normal || tangentFrame || instanceIndex || program.vertexColors || program.attributes?.length) {
     throw new Error("Volume samples have a position, no surface attributes");
   }
-  return {version:m.version,program,used,jitter};
+  return {version:material.version,program,used,jitter};
 }
 
 type Shape = { center:T.Vector3;half:T.Vector3;sphere:boolean;position:T.BufferAttribute;version:number };
@@ -91,28 +89,36 @@ fn localAttenuation(f: vec4f, dist: f32, cosine: f32) -> f32 {
 export const volumeWGSL = (cases:string,listed:boolean) => /* wgsl */ `
 fn incidentMedium(p: vec3f, local: u32) -> vec3f {
   var count = u32(params.settings.w);
+  var cell = 0u;
   ${listed ? `let list = select(u32(params.sky.w),local,local != 0u);
-  if (list != 0u) { count = u32(materialLights[list].source.w); }` : ""}
+  if (list != 0u) {
+    count = u32(listedVector(list,0u).w);
+    cell = lightCell(list,p);
+  }` : ""}
   var radiance = vec3f(0);
-  for (var i=0u; i<count; i++) {
+  var walk = walkLights(count,cell);
+  for (var i = nextLight(&walk); i != NO_LIGHT; i = nextLight(&walk)) {
     var source: vec4f;
     var energy: vec4f;
     var falloff: vec4f;
     var spot: vec3f;
     var casterMask: u32;
+    var radius: f32;
     ${listed ? `if (list != 0u) {
-      let light = materialLights[list+1u+i];
+      let light = listedLight(list+1u+i);
       source = listedSource(light);
       energy = light.energy;
       falloff = light.falloff;
       spot = light.spot.xyz;
       casterMask = listedMask(light);
+      radius = light.spot.w;
     } else` : ""} {
       source = params.lights[i];
       energy = params.intensities[i];
       falloff = params.falloff[i];
       spot = params.spotDirections[i].xyz;
       casterMask = shadowMask(i);
+      radius = params.radii[i];
     }
     if (source.w < 0.5) { continue; }
     let delta = source.xyz-p;
@@ -127,7 +133,7 @@ fn incidentMedium(p: vec3f, local: u32) -> vec3f {
     if (amount <= 0.0) { continue; }
     var light = energy.rgb*amount;
     if (energy.w > 0.0) {
-      light *= mix(vec3f(1),lightVisibility(p,l,dist,casterMask),saturate(energy.w));
+      light *= mix(vec3f(1),lightVisibility(p,l,lampDistance(dist,radius,vec2f(0)),casterMask),saturate(energy.w));
     }
     radiance += light;
   }

@@ -6,6 +6,9 @@
 // it, even for calls that may allocate or materialize a backing buffer.
 // The exported functions keep the upstream prototypes and call the renamed
 // originals under the same recursive API lock used by JSObjectRef.cpp.
+// JSSynchronousGarbageCollectForDebugging and JSReportExtraMemoryCost expect
+// their caller to hold the lock as well. ThreeRT tidies up after a page has
+// loaded and while it runs, see android/JSC.md.
 #include <JavaScriptCore/JSTypedArray.h>
 
 // API/APICast.h casts JSContextRef directly to JSC::JSGlobalObject*. Use the
@@ -46,3 +49,22 @@ GETTER(size_t, JSObjectGetTypedArrayByteLength)
 GETTER(size_t, JSObjectGetTypedArrayByteOffset)
 GETTER(void*, JSObjectGetTypedArrayBytesPtr)
 GETTER(size_t, JSObjectGetTypedArrayLength)
+
+// Declared in JSBasePrivate.h, which the upstream package omits.
+extern void JSSynchronousGarbageCollectForDebugging(JSContextRef);
+extern void unlocked_JSSynchronousGarbageCollectForDebugging(JSContextRef);
+void JSSynchronousGarbageCollectForDebugging(JSContextRef ctx)
+{
+    lock_context(ctx);
+    unlocked_JSSynchronousGarbageCollectForDebugging(ctx);
+    unlock_context(ctx);
+}
+
+extern void JSReportExtraMemoryCost(JSContextRef, size_t);
+extern void unlocked_JSReportExtraMemoryCost(JSContextRef, size_t);
+void JSReportExtraMemoryCost(JSContextRef ctx, size_t bytes)
+{
+    lock_context(ctx);
+    unlocked_JSReportExtraMemoryCost(ctx, bytes);
+    unlock_context(ctx);
+}

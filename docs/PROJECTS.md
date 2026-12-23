@@ -19,7 +19,7 @@ The same file configures [`threert` app builds](../cli/README.md). The fields th
 
 | Field | |
 | --- | --- |
-| `name`, `id`, `version`, `build` | As for any `threert` project. `version` is shown in the library. |
+| `name`, `id`, `version`, `build` | As for any `threert` project. `version` is shown in the library. A player's saves (`localStorage`) are kept by the repository, whatever the version. |
 | `description` | One or two sentences for the library card, up to 400 characters. |
 | `entry` | The game's TypeScript or JavaScript entry. |
 | `root` | The folder the page is served from, relative to the repository. Default: the repository root. `fetch("/scene/a.bin")` in the game reads `<root>/scene/a.bin`. |
@@ -28,7 +28,7 @@ The same file configures [`threert` app builds](../cli/README.md). The fields th
 | `renderer` | `"webgpu"` (default): three.js `WebGPURenderer` on the native renderer. `"hybrid"`: the same renderer with ThreeRT's hardware ray-traced shadows, reflections and indirect light where the GPU has ray queries, and raster elsewhere. |
 | `hybrid` | For `renderer: "hybrid"`, select `quality` (`low`, `medium`, `high` or `ultra`) and override individual [lighting and resolution settings](../webgpu/HYBRID.md#quality-and-reconstruction). Each explicit field takes priority over the preset. |
 | `resolution` | The tallest drawable the project wants. Choose 540, 720 (default), 900 or 1080. Players can cap it lower. |
-| `poster` | A 16:9 or wider picture for the library, relative to the repository or an `https` address. |
+| `poster` | A 16:9 or wider picture for the library, relative to the repository or an `https` address. Players see a new one without an app update ([when](CONTENT-UPDATES.md)). |
 | `web` | The browser version, if any (`https`). The app links to it. |
 | `package` | Where the package is published (`https`): a folder URL ending in `/`, or the address of its `files.json`. |
 | `input` | Declare the schemes the project implements and the hardware each needs. See [android/INPUT.md](../android/INPUT.md). |
@@ -118,7 +118,8 @@ set `package` to its address and push `threert.json`. The app reads `threert.jso
   offline. Older plans inherit the repository declaration. The CLI includes a compatibility poller for
   self-managed standard controllers on older mobile players that forward raw events without a profile.
 - To update, publish the new folder and its `files.json`. When a player presses Play, the app compares `files.json`
-  with its installed copy and downloads only the files that changed.
+  with its installed copy and downloads only the files that changed. The library also says beforehand that an update is
+  there, or why this app cannot open it: see [content updates](CONTENT-UPDATES.md).
 - The page fetches only from the package's origin. It cannot load other sites, so keep every file in the package.
 
 ## What the page runs in
@@ -134,6 +135,7 @@ over the game ([android/README.md](../android/README.md)).
   dead zone. Use the button's `pressed` flag for holds and detect rising edges for toggles. On blur or
   disconnection, drop held inputs. `ThreeRT.device.inputScheme` reports the admitted scheme, so a
   game can show the right controls before the first button press. The pad also works in Touch mode.
+  `pad.vibrationActuator` shakes a handheld that has a motor ([android/INPUT.md](../android/INPUT.md)).
 - **Touch (iPhone, iPad, Android).** Pointer events with `pointerType: "touch"` and one `pointerId` per finger, and
   `matchMedia("(pointer: coarse)")` matches. The page draws its own touch controls, as EdinburghRT does (left thumb
   walks, right thumb looks).
@@ -142,10 +144,12 @@ over the game ([android/README.md](../android/README.md)).
   an iPhone 15 Pro or later (hardware ray queries); older iPhones draw raster. On Android it is **Settings ›
   Ray tracing** plus, in play, a pill over the picture on a phone, the game menu's header and first row on a
   handheld, and the lower screen's header on a two-screen handheld ([the design](RAY-TRACING-SWITCH.md)); it takes
-  Vulkan ray queries (`VK_KHR_ray_query`: Snapdragon 8 Gen 2 / Adreno 740 or later). A handheld traces shadows only
-  (one sample, at most two lights) at 540p, whatever the project's `hybrid` block asks for: on the AYN Thor
-  EdinburghRT runs at about 15 fps that way, at about 22 fps with tracing off, and at under 1 fps with reflections,
-  indirect light and ambient occlusion. With tracing off three.js unrolls every point light into each material's
+  Vulkan ray queries (`VK_KHR_ray_query`: Snapdragon 8 Gen 2 / Adreno 740 or later). A handheld replaces
+  the ray budget of the project's `hybrid` block with its own: shadows of the sun and up to three lamps, ambient
+  occlusion and one bounce of diffuse light, without reflections, at a steady 30 fps. The traced view is up to
+  1200 × 675, follows the GPU's load, and is reconstructed to 1920 × 1080. EdinburghRT holds 30 fps on the AYN Thor
+  that way. A game with expensive effects of its own calls `renderer.reserveGpuTime?.(milliseconds)`, so that the
+  view leaves room for them. With tracing off three.js unrolls every point light into each material's
   shader; the Adreno 740's driver cannot link a physical material with clearcoat and about 20 lights or more, so the
   Android client draws such a material without its clearcoat while tracing is off.
 - **Size.** The page is a 960 × 540 CSS-pixel stage scaled to the window, 16:9 with bars if needed. The drawable is

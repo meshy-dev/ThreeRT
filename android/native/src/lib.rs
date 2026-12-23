@@ -4,6 +4,7 @@
 use jsc::{Ctx, Value};
 use pocket_host::{HostConfig, UiHost};
 use std::cell::{Cell, RefCell};
+use std::path::Path;
 
 #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos", windows, test))]
 mod acquire;
@@ -19,14 +20,27 @@ mod ios;
 mod win;
 #[cfg(any(target_os = "android", test))]
 mod cache;
+#[cfg(any(target_os = "android", test))]
+mod boundary;
+#[cfg(target_os = "android")]
+mod clock;
+#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
+mod cores;
 mod decode_pool;
 mod page_data;
 #[cfg(target_os = "android")]
 mod jsc_android;
 mod mesh;
 mod lod;
+#[cfg(any(target_os = "android", test))]
+mod keeper;
+#[cfg(target_os = "android")]
+mod memory;
 #[cfg(all(target_os = "android", target_arch = "aarch64", feature = "stall-stack"))]
 mod stall_stack;
+#[cfg(target_os = "android")]
+mod streams;
 #[cfg(target_os = "android")]
 mod surface;
 #[cfg(target_os = "android")]
@@ -102,12 +116,15 @@ impl Guest {
             && match config["game"]["slug"].as_str() {
                 // A local project or a packaged game (threert build): one realm
                 // for its WebGPU canvas and its retained UI.
-                Some("open" | "app") => true,
+                Some("open") => true,
+                // A ray traced one is a package and plays as in the library. The
+                // UI is drawn on the page's thread, which then waits for the
+                // render worker in every frame: 6 ms of 33.
+                Some("app") => config["game"]["package"].is_null(),
                 Some("showcase") => config["benchmark"] != true,
                 _ => false,
             };
         if ui.is_empty() && !overlay {
-            pocket_host::ensure_android_fonts();
             let cx = jsc::Context::new("ThreeRT");
             if let Err(e) = install(cx.ctx(), &config, &runtime) {
                 rt::reset_page();
@@ -215,12 +232,13 @@ fn install(c: Ctx, boot: &serde_json::Value, runtime: &str) -> Result<(), String
     let native = c.object();
     let sys = c.object();
     global.set(c, "__native", native);
-    // Cache and storage directories belong to the host. Exclude them
-    // from the JSON visible to the guest.
+    // Cache, database and save directories belong to the host. Exclude
+    // them from the JSON visible to the guest.
     let mut public_boot = boot.clone();
     if let Some(values) = public_boot.as_object_mut() {
         values.remove("cacheDir");
         values.remove("databaseDir");
+        values.remove("saves");
     }
     global.set(c, "__boot", c.json(&public_boot.to_string()));
     native.set(c, "sys", sys);
@@ -234,7 +252,6 @@ fn install(c: Ctx, boot: &serde_json::Value, runtime: &str) -> Result<(), String
     );
 
     let lang = boot["lang"].as_str().unwrap_or("en-US").to_owned();
-    let storage = boot["storage"].as_str().map(str::to_owned);
     let def = |name, f| sys.set(c, name, f);
     def("now", c.function(|c, _, _| Ok(c.num(rt::page_now()))));
     def(
@@ -281,28 +298,27 @@ fn install(c: Ctx, boot: &serde_json::Value, runtime: &str) -> Result<(), String
         }),
     );
     def("locale", c.function(move |c, _, _| Ok(c.str(&lang))));
-    // Java scopes a single storage snapshot to the validated launch origin.
-    // Never let a game supply a filesystem path or access another origin's data.
+    // The game's localStorage. The shell says where its saves are and the name it knows this game by; a page never
+    // supplies a path or a name. A launch without them (the library, a benchmark) keeps nothing.
+    if let (Some(folder), Some(game)) = (boot["saves"]["folder"].as_str(), boot["saves"]["game"].as_str()) {
+        saves::install(c, sys, saves::file(Path::new(folder), game));
+    }
+    def("resource", c.function(|c, _, _| Ok(c.null())));
+    #[cfg(target_os = "android")]
     def(
-        "storageGet",
-        c.function(move |c, _, _| Ok(storage.as_deref().map(|s| c.str(s)).unwrap_or_else(|| c.null()))),
-    );
-    def(
-        "storageSet",
-        c.function(|c, _, a| {
-            if let Some(value) = a.get(1) {
-                post(serde_json::json!({"type":"storage","value":value.to_string(c)}).to_string())?;
-            }
+        "collectGarbage",
+        c.function(|c, _, _| {
+            memory::collect(c);
             Ok(c.undefined())
         }),
     );
-    def("resource", c.function(|c, _, _| Ok(c.null())));
     for name in ["navigate", "shell", "exit", "shot", "closeWindow"] {
         def(name, c.function(|c, _, _| Ok(c.undefined())));
     }
     page_data::install(c, sys, boot);
     canvas2d::install(c, native);
     net::install(c, native);
+    audio::install(c, native);
     mesh::install(c, native);
     lod::install(c, native, boot);
     let tuned = boot["tune"] != "stock";
@@ -322,8 +338,12 @@ fn install(c: Ctx, boot: &serde_json::Value, runtime: &str) -> Result<(), String
             }) as u16;
         webgpu::set_anisotropy_cap(aniso);
     }
+    // A frame with thousands of commands overlaps their encoding with its scripts.
+    webgpu::set_threaded(boot["renderWorker"].as_bool().unwrap_or(false));
     raster::install(c, native);
     log::info!("WebGPU tuning {tuned}, calibrated JSC numbers {fast}");
+    #[cfg(target_os = "android")]
+    jsc_android::prepare(c)?;
     c.eval(runtime, "threert-runtime.js")
         .map_err(|e| format!("Runtime: {e}"))?;
     worker::install(c, native)?;
@@ -353,6 +373,14 @@ fn binary(c: Ctx, data: Vec<u8>) -> Value {
 }
 
 fn dispatch(c: Ctx, json: &str, data: Option<Vec<u8>>) -> Result<(), String> {
+    let body = match data {
+        None => c.null(),
+        Some(b) => binary(c, b),
+    };
+    dispatch_value(c, json, body)
+}
+
+fn dispatch_value(c: Ctx, json: &str, body: Value) -> Result<(), String> {
     let f = c.global().get(c, "__androidEvent");
     if !f.is_function(c) {
         return Err("Guest did not install __androidEvent".into());
@@ -361,10 +389,6 @@ fn dispatch(c: Ctx, json: &str, data: Option<Vec<u8>>) -> Result<(), String> {
     if event.is_undefined(c) {
         return Err("Malformed JSON in Android input".into());
     }
-    let body = match data {
-        None => c.null(),
-        Some(b) => binary(c, b),
-    };
     c.call(f, None, &[event, body]).map(|_| ())
 }
 
@@ -502,6 +526,25 @@ mod tests {
             }
         }
         rt::reset_page();
+    }
+
+    #[test]
+    fn a_game_reads_what_it_kept_and_no_other_game_does() {
+        let _guard = JS_THREAD.lock().unwrap();
+        let folder = std::env::temp_dir().join(format!("threert-page-saves-{}", std::process::id()));
+        let visit = |saves: serde_json::Value, code: &str| {
+            let cx = jsc::Context::new("saves");
+            let boot = serde_json::json!({ "saves": saves });
+            install(cx.ctx(), &boot, "globalThis.__rt = {boot() {}}; if ('saves' in __boot) throw Error('Path exposed');").unwrap();
+            cx.ctx().eval(code, "game.js").unwrap();
+            rt::reset_page();
+        };
+        let of = |game| serde_json::json!({ "folder": folder, "game": game });
+        visit(of("one"), "if (__native.sys.storageGet() !== null) throw Error(); __native.sys.storageSet('{\"a\":\"1\"}');");
+        visit(of("one"), "if (__native.sys.storageGet() !== '{\"a\":\"1\"}') throw Error();");
+        visit(of("two"), "if (__native.sys.storageGet() !== null) throw Error();");
+        visit(serde_json::Value::Null, "if (__native.sys.storageSet) throw Error();");
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

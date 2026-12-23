@@ -111,6 +111,8 @@ public sealed class MainWindow : Window
             if (active == IsActive) return;
             IsActive = active;
             Page.Shared.Active(active);
+            // An app stays open for days: what the library shows is asked for again when someone comes back to it.
+            if (active) Library.Shared.Wake();
         };
         // Minimized or hidden: the page stops drawing (Page.SetVisible).
         AppWindow.Changed += (_, _) => Page.Shared.SetVisible(AppWindow.IsVisible && AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Minimized });
@@ -297,7 +299,7 @@ public sealed class MainWindow : Window
     {
         Go(ScreenKind.Detail, id);
         // The download and disk sizes of the project's published package (once per files.json).
-        if (Library.Shared.Project(id) != null) _ = Library.Shared.Measure(id);
+        if (Library.Shared.Project(id) != null) _ = Library.Shared.Check(id, measure: true);
     }
     public void Home() => Go(ScreenKind.Library, "");
 
@@ -371,6 +373,7 @@ public sealed class MainWindow : Window
         if (FullScreen) ToggleFullScreen();
         var (kind, id) = returnTo;
         Go(kind == ScreenKind.Player ? ScreenKind.Library : kind, id);
+        Library.Shared.Wake();
     }
 
     /// The loading card until the first frame, or a card when the game stops. Before anything shows, the card covers

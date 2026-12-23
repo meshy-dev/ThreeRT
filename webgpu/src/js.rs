@@ -133,6 +133,17 @@ fn install_reconstruction(c: Ctx, o: Value) {
     }));
 }
 
+/// The elements of a typed array of exactly this kind, valid until the next call into the engine.
+#[cfg(feature = "ray-query")]
+fn elements<'a, T: Copy>(c: Ctx, v: Value, kind: TypedArrayType) -> Option<&'a mut [T]> {
+    if v.typed_kind(c) != kind {
+        return None;
+    }
+    let bytes = args::view(c, v)?;
+    // SAFETY: a typed array is aligned to its element, `kind` names T's layout, and no other slice of it is live.
+    Some(unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast(), bytes.len() / size_of::<T>()) })
+}
+
 // The hybrid's hit records packed natively (ray/pack.rs). Each returns 1, or 0
 // for input the page's own encoder must handle.
 #[cfg(feature = "ray-query")]
@@ -211,6 +222,41 @@ pub fn install(c: Ctx, native: Value) {
         o.set(c, "rayLibrary", c.str(crate::ray::SHADER_LIBRARY));
         o.set(c, "rayRadianceLibrary", c.str(crate::ray::RADIANCE_LIBRARY));
         o.set(c, "raySections", c.num(1.0));
+        // Triangles of static meshes regrouped in space (ray/chunks.rs): add each mesh, sort, take every chunk, sort 0.
+        o.set(c, "rayChunkAdd", c.function(|c, _, a| {
+            use crate::ray::chunks::{Indices, with};
+            let positions = elements::<f32>(c, arg(a, 0), TypedArrayType::Float32).ok_or("rayChunkAdd: expected a Float32Array")?;
+            let index = arg(a, 1);
+            let added = if args::is_nullish(c, index) {
+                with(|s| s.add(positions, Indices::None))
+            } else if u(c, a, 2) == 4 {
+                let words = elements::<u32>(c, index, TypedArrayType::Uint32).ok_or("rayChunkAdd: expected a Uint32Array")?;
+                with(|s| s.add(positions, Indices::U32(words)))
+            } else {
+                let halves = elements::<u16>(c, index, TypedArrayType::Uint16).ok_or("rayChunkAdd: expected a Uint16Array")?;
+                with(|s| s.add(positions, Indices::U16(halves)))
+            };
+            Ok(args::int_val(c, added as i32))
+        }));
+        o.set(c, "rayChunkSort", c.function(|c, _, a| {
+            let limit = u(c, a, 0) as usize;
+            Ok(args::int_val(c, crate::ray::chunks::with(|s| {
+                if limit == 0 {
+                    *s = Default::default();
+                    return 0;
+                }
+                s.sort(limit) as i32
+            })))
+        }));
+        o.set(c, "rayChunkSize", c.function(|c, _, a| {
+            Ok(args::int_val(c, crate::ray::chunks::with(|s| s.len(u(c, a, 0) as usize)) as i32))
+        }));
+        o.set(c, "rayChunkTake", c.function(|c, _, a| {
+            let positions = elements::<f32>(c, arg(a, 1), TypedArrayType::Float32).ok_or("rayChunkTake: expected a Float32Array")?;
+            let origins = elements::<u32>(c, arg(a, 2), TypedArrayType::Uint32).ok_or("rayChunkTake: expected a Uint32Array")?;
+            let taken = crate::ray::chunks::with(|s| s.take(u(c, a, 0) as usize, positions.as_chunks_mut::<9>().0, origins));
+            Ok(args::int_val(c, taken as i32))
+        }));
         o.set(c, "rayRefit", c.num(1.0));
         o.set(c, "rayWorldBatches", c.num(1.0));
         if threert_rt_scene::UpdatePolicy::for_device(&g.device)
@@ -349,6 +395,7 @@ pub fn install(c: Ctx, native: Value) {
         ("pushErrorScope", push_error_scope),
         ("popErrorScope", pop_error_scope),
         ("takeErrors", take_errors),
+        ("memoryReport", memory_report),
         ("reportError", report_error),
         ("release", release),
         ("canvasCreate", canvas_create),
@@ -667,6 +714,13 @@ fn buffer_destroy(c: Ctx, a: &[Value]) -> NativeResult {
     let g = gpu()?;
     let id = u(c, a, 0);
     with(|st| {
+        st.history.forget(id);
+        let Ok(b) = st.slab.buffer_mut(id) else { return };
+        let mapped = b.map != MapState::Unmapped && !b.destroyed;
+        b.map = MapState::Unmapped;
+        b.destroyed = true;
+        let buf = b.buf.clone();
+        let Err(doomed) = replay::doom(st, g.as_ref(), id, replay::Doomed::Buffer(buf, mapped)) else { return };
         // A material change can retire hundreds of old uniform buffers
         // interleaved with writes to their replacements. An unrelated
         // staged write cannot observe this destroy. Preserve every real
@@ -677,15 +731,7 @@ fn buffer_destroy(c: Ctx, a: &[Value]) -> NativeResult {
         {
             flush_writes_now(st, g.as_ref());
         }
-        st.history.forget(id);
-        if let Ok(b) = st.slab.buffer_mut(id) {
-            if b.map != MapState::Unmapped && !b.destroyed {
-                gpu::quietly(|| b.buf.unmap());
-            }
-            b.map = MapState::Unmapped;
-            b.destroyed = true;
-            b.buf.destroy();
-        }
+        doomed.destroy();
     });
     Ok(args::undef(c))
 }
@@ -905,7 +951,7 @@ fn write_buffer_core(
         if size == 0 {
             return;
         }
-        let cacheable = st.tuned;
+        let cacheable = st.tuned && !st.threaded;
         // A native renderer holding a buffer clone can write outside this binding.
         #[cfg(feature = "native-raster")]
         let cacheable = cacheable && st.slab.raster_access(id).is_none();
@@ -988,7 +1034,7 @@ fn write_buffers_core(
         let t0 = st.stats.bridge.is_some().then(Instant::now);
         st.writes.staging.reserve(data_len);
         st.writes.ops.reserve(op_count);
-        let tuned = st.tuned;
+        let tuned = st.tuned && !st.threaded;
         let mut cursor = 0usize;
         let mut ok_ops = 0u64;
         let mut total_bytes = 0u64;
@@ -1163,10 +1209,17 @@ fn texture_destroy(c: Ctx, a: &[Value]) -> NativeResult {
     }
     with(|st| {
         if let Some(g) = gpu::get() {
+            // canvas textures belong to the canvas (the host's target must stay usable)
+            if let Some(tex) = st.slab.texture(id).ok().filter(|t| !t.canvas).map(|t| t.tex.clone())
+                && replay::doom(st, g.as_ref(), id, replay::Doomed::Texture(tex)).is_ok()
+            {
+                #[cfg(feature = "native-raster")]
+                st.slab.mark_raster(id, crate::res::RasterAccess::Destroyed);
+                return;
+            }
             flush_writes_now(st, g.as_ref());
         }
         if let Ok(t) = st.slab.texture(id) {
-            // canvas textures belong to the canvas (the host's target must stay usable)
             if !t.canvas {
                 crate::reclaim::texture(&t.tex);
                 t.tex.destroy();
@@ -1823,7 +1876,48 @@ fn submit(c: Ctx, a: &[Value]) -> NativeResult {
     Ok(args::int_val(c, gpu::has_uncaptured() as i32))
 }
 
-/// writeTexture(tex, mip, x, y, z, aspect, data, byteOffset, bytesPerRow|-1, rowsPerImage|-1, w, h, d)
+/// writeTexture(tex, mip, x, y, z, aspect, data, byteOffset, bytesPerRow|-1, rowsPerImage|-1, w, h, d, fresh)
+/// Queue a small write that is certainly valid between the page's commands. Everything else, and every mistake to
+/// report, takes the queue's own path.
+#[allow(clippy::too_many_arguments)]
+fn small_texture_write(
+    st: &mut State, tex: u32, mip: u32, origin: wgpu::Origin3d, aspect: wgpu::TextureAspect, src: &[u8],
+    bpr: Option<u32>, size: wgpu::Extent3d,
+) -> bool {
+    if src.len() > crate::TextureRegion::LIMIT || origin.z != 0 || size.depth_or_array_layers != 1
+        || size.width == 0 || size.height == 0 || aspect != wgpu::TextureAspect::All || mip > 15
+    {
+        return false;
+    }
+    let Ok(t) = st.slab.texture(tex) else { return false };
+    let t = &t.tex;
+    let format = t.format();
+    let Some(texel) = format.block_copy_size(None).filter(|_| format.block_dimensions() == (1, 1) && !format.is_depth_stencil_format()) else {
+        return false;
+    };
+    let (w, h) = ((t.width() >> mip).max(1), (t.height() >> mip).max(1));
+    let row = size.width as usize * texel as usize;
+    let pitch = bpr.map_or(row, |v| v as usize);
+    if t.dimension() != wgpu::TextureDimension::D2 || t.sample_count() != 1 || mip >= t.mip_level_count()
+        || !t.usage().contains(wgpu::TextureUsages::COPY_DST)
+        || origin.x.checked_add(size.width).is_none_or(|v| v > w.min(0x3fff))
+        || origin.y.checked_add(size.height).is_none_or(|v| v > h.min(0x3fff))
+        || pitch < row || (bpr.is_none() && size.height > 1)
+        || src.len() < pitch * (size.height as usize - 1) + row
+    {
+        return false;
+    }
+    let region = crate::TextureRegion { mip, x: origin.x, y: origin.y, width: size.width, height: size.height };
+    st.writes.push_texture(tex, region, src, pitch, texel as usize);
+    true
+}
+
+/// Whether nothing the page has recorded or submitted can use a texture yet. Then its first contents need not wait for
+/// any of that. The page knows whether it has made a view or a copy of it.
+fn fresh(st: &State, tex: u32, a: &[Value], c: Ctx, at: usize) -> bool {
+    args::truthy(c, arg(a, at)) && !st.writes.ops.iter().any(|op| op.0 == tex)
+}
+
 fn write_texture(c: Ctx, a: &[Value]) -> NativeResult {
     let g = gpu()?;
     let tex = u(c, a, 0);
@@ -1852,13 +1946,29 @@ fn write_texture(c: Ctx, a: &[Value]) -> NativeResult {
             return;
         }
         let src = &bytes[off..];
-        with(|st| crate::before_texture_upload(st, g.as_ref()));
+        if with(|st| small_texture_write(st, tex, mip, origin, aspect, src, bpr, size)) {
+            return;
+        }
+        let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: bpr, rows_per_image: rpi };
+        let done = with(|st| {
+            if fresh(st, tex, a, c, 13) {
+                return false;
+            }
+            let Some(texture) = st.slab.texture(tex).ok().filter(|t| !t.canvas).map(|t| t.tex.clone()) else { return false };
+            replay::upload(st, g.as_ref(), || {
+                let src = src.to_vec();
+                move |queue| queue.write_texture(wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: mip, origin, aspect }, &src, layout, size)
+            }) || { crate::before_texture_upload(st, g.as_ref()); false }
+        });
+        if done {
+            return;
+        }
         with(|st| match st.slab.texture(tex) {
             Ok(t) => {
                 g.queue.write_texture(
                     wgpu::TexelCopyTextureInfo { texture: &t.tex, mip_level: mip, origin, aspect },
                     src,
-                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: bpr, rows_per_image: rpi },
+                    layout,
                     size,
                 );
                 st.pending_uploads = true;
@@ -1870,13 +1980,11 @@ fn write_texture(c: Ctx, a: &[Value]) -> NativeResult {
     Ok(args::undef(c))
 }
 
-/// copyExternal(kind, source, srcWidth, srcHeight, srcX, srcY, flipY, tex, mip, x, y, z, premultiplied, w, h)
+/// copyExternal(kind, source, srcWidth, srcHeight, srcX, srcY, flipY, tex, mip, x, y, z, premultiplied, w, h, fresh)
 /// kind 1: canvas2d bitmap id (2D canvas, image, ImageBitmap); 2: unpremultiplied RGBA bytes
 /// (ImageData); 3: a WebGPU canvas context id.
 fn copy_external(c: Ctx, a: &[Value]) -> NativeResult {
     let g = gpu()?;
-    // the upload goes straight to the queue: put deferred work ahead of it
-    with(|st| crate::before_texture_upload(st, g.as_ref()));
     let kind = u(c, a, 0);
     let (sw, sh) = (u(c, a, 2), u(c, a, 3));
     let (sx, sy) = (u(c, a, 4), u(c, a, 5));
@@ -1905,7 +2013,30 @@ fn copy_external(c: Ctx, a: &[Value]) -> NativeResult {
         gpu::validation(format!("copyExternalImageToTexture: invalid destination texture {tex}"));
         return Ok(args::undef(c));
     };
-    let upload = |source: image::Source<'_>| image::upload_source(&g.queue, &dst, mip, origin, &source, &params, format, tuned);
+    // The upload goes straight to the queue, after the commands before it.
+    let upload = |source: image::Source<'_>| {
+        let done = with(|st| {
+            if fresh(st, tex, a, c, 15) {
+                return false;
+            }
+            let canvas = st.slab.texture(tex).is_ok_and(|t| t.canvas);
+            let own = kind != 3 && !canvas && replay::upload(st, g.as_ref(), || {
+                let (data, dst, params) = (source.data.to_vec(), dst.clone(), params.clone());
+                let image::Source { width, height, stride, premultiplied, .. } = source;
+                move |queue| {
+                    let source = image::Source { width, height, stride, data: &data, premultiplied };
+                    if let Err(e) = image::upload_source(queue, &dst, mip, origin, &source, &params, format, tuned) {
+                        gpu::validation(e);
+                    }
+                }
+            });
+            if !own {
+                crate::before_texture_upload(st, g.as_ref());
+            }
+            own
+        });
+        if done { Ok(()) } else { image::upload_source(&g.queue, &dst, mip, origin, &source, &params, format, tuned) }
+    };
     let result = match kind {
         1 => canvas2d::with_bitmap_upload(u(c, a, 1), |bm| {
             upload(image::Source { width: bm.width, height: bm.height, stride: bm.stride, data: bm.data, premultiplied: true })
@@ -1923,6 +2054,7 @@ fn copy_external(c: Ctx, a: &[Value]) -> NativeResult {
         }
         3 => {
             let ctx = u(c, a, 1);
+            with(|st| crate::before_texture_upload(st, g.as_ref()));
             let src = with(|st| st.canvases.get(ctx as usize).and_then(|x| x.as_ref()).and_then(|cv| cv.content(&st.slab).map(|t| (t, cv.config.as_ref().is_some_and(|k| k.premultiplied)))));
             match src {
                 Some((t, premul)) => match image::read_rgba(&g.device, &g.queue, &t, !premul, false) {
@@ -1947,13 +2079,7 @@ fn copy_external(c: Ctx, a: &[Value]) -> NativeResult {
 fn push_error_scope(c: Ctx, a: &[Value]) -> NativeResult {
     let f = string(c, a, 0);
     let kind = ErrKind::from_filter(&f).ok_or_else(|| format!("TypeError: '{f}' is not a valid GPUErrorFilter"))?;
-    // A late validation error from an earlier submit belongs outside this scope.
-    STATE.with(|s| {
-        let mut st = s.borrow_mut();
-        if st.replay.pending() {
-            replay::flush(&mut st);
-        }
-    });
+    // A late validation error from an earlier submit belongs outside this scope, see [`gpu::unscoped`].
     gpu::push_scope(kind);
     Ok(args::undef(c))
 }
@@ -1976,6 +2102,27 @@ fn report_error(c: Ctx, a: &[Value]) -> NativeResult {
     };
     gpu::report(kind, string(c, a, 1));
     Ok(args::undef(c))
+}
+
+/// memoryReport(): what the allocator holds, the largest names first. Structures and staging memory, which no
+/// page object stands for, appear here too. null where the backend keeps no account.
+fn memory_report(c: Ctx, _a: &[Value]) -> NativeResult {
+    let g = gpu()?;
+    let Some(report) = g.device.generate_allocator_report() else { return Ok(args::null(c)) };
+    let mut names: std::collections::BTreeMap<String, (u64, u32)> = Default::default();
+    for a in &report.allocations {
+        // Names repeat with a number of their own.
+        let entry = names.entry(a.name.trim_end_matches(|c: char| c.is_ascii_digit()).to_string()).or_default();
+        entry.0 += a.size;
+        entry.1 += 1;
+    }
+    let mut rows: Vec<_> = names.into_iter().collect();
+    rows.sort_by_key(|(_, (bytes, _))| std::cmp::Reverse(*bytes));
+    let value = serde_json::json!({
+        "allocated": report.total_allocated_bytes, "reserved": report.total_reserved_bytes, "blocks": report.blocks.len(),
+        "names": rows.iter().take(48).map(|(name, (bytes, count))| serde_json::json!([name, bytes, count])).collect::<Vec<_>>(),
+    });
+    Ok(c.json(&value.to_string()))
 }
 
 fn take_errors(c: Ctx, _a: &[Value]) -> NativeResult {

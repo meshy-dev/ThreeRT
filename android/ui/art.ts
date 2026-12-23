@@ -240,20 +240,23 @@ function resolveMotif(slugOrMotif: string): string {
   return slugOrMotif;
 }
 
-/** Decoded cover images by slug. */
+/** Decoded cover images by slug, and the data: URL each slug's image is (or will be) from. */
 const images = new Map<string, ImageBitmap>();
-const decoding = new Set<string>();
+const sources = new Map<string, string>();
 
 /**
- * Decodes the cover images (data: URLs by slug) not decoded yet. Resolves true when
- * any new one is ready to paint; a title whose image fails keeps its print.
+ * Decodes the cover images (data: URLs by slug) not decoded yet, or whose picture the publisher
+ * replaced. Resolves true when any new one is ready to paint; a title whose image fails keeps its print.
  */
 export async function decodeCovers(covers: Record<string, string> = {}): Promise<boolean> {
-  const fresh = Object.entries(covers).filter(([slug]) => !images.has(slug) && !decoding.has(slug));
-  for (const [slug] of fresh) decoding.add(slug);
+  const fresh = Object.entries(covers).filter(([slug, url]) => sources.get(slug) !== url);
+  for (const [slug, url] of fresh) sources.set(slug, url);
   const done = await Promise.all(fresh.map(async ([slug, url]) => {
     try {
-      images.set(slug, await createImageBitmap(await (await fetch(url)).blob()));
+      const image = await createImageBitmap(await (await fetch(url)).blob());
+      // A newer picture came while this one decoded.
+      if (sources.get(slug) !== url) return false;
+      images.set(slug, image);
       return true;
     } catch (error) {
       console.warn(`Cover ${slug}: ${error}`);

@@ -184,6 +184,11 @@ enum Hooks {
                 p.size.map { (p.id, ["transfer": $0.transfer, "disk": $0.disk, "exact": $0.exact] as [String: Any]) }
             }),
         ]
+        // docs/CONTENT-UPDATES.md: the picture each project shows and how its package stands.
+        now["listing"] = Dictionary(uniqueKeysWithValues: Library.shared.projects.map { p in
+            (p.id, ["picture": Library.shared.pictures[p.id] ?? "", "version": p.version ?? "", "installed": p.installed ?? "", "installedVersion": p.installedVersion ?? "",
+                    "published": p.published?.digest ?? "", "updates": p.updates, "problem": p.problem ?? ""] as [String: Any])
+        })
         now["ray"] = s.raySwitch(preference: Preferences.shared.rayTracing)?.name ?? NSNull()
         now["rayNotice"] = s.rayNotice?.text ?? NSNull()
         now["rayReason"] = s.rayReason ?? NSNull()

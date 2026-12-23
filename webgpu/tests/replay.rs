@@ -139,6 +139,57 @@ fn ordered_page_submissions() {
     assert_eq!(host.async_callbacks, u64::from(threaded));
     assert_eq!(host.submits, 1);
 
+    js(&format!("const T2B={};", op::COPY_T2B));
+    js(r#"
+        // Too large to be queued between the page's commands.
+        const W=256, H=64, size=W*H*4;
+        const texture = () => n.createTexture(JSON.stringify({ size: [W,H,1], format: "rgba8unorm", usage: 3 }));
+        const store = n.createBuffer(3*size, 9, false, "texels");
+        const fill = (tex, value, fresh) => n.writeTexture(tex,0,0,0,0,0,new Uint8Array(size).fill(value),0,W*4,H,W,H,1,fresh);
+        const read = (tex, at) => commands([T2B, tex,0,0,0,0,0, store,at*size,W*4,H, W,H,1]);
+        const image = texture();
+        fill(image, 1, true);
+        submit(read(image, 0));
+        // The copy before must not see this, and the one after must.
+        fill(image, 2, false);
+        submit(read(image, 1));
+        n.copyExternal(2, new Uint8ClampedArray(size).fill(255), W, H, 0, 0, false, image, 0, 0, 0, 0, false, W, H, false);
+        submit(read(image, 2));
+        // Destroyed after its last use, which the worker may not have reached.
+        n.textureDestroy(image);
+        const spent = make();
+        n.writeBuffer(spent, 0, new Uint32Array([5]), 0, 4);
+        submit(commands([COPY, spent, 0, dst, 4, 4]));
+        n.writeBuffer(spent, 0, new Uint32Array([6]), 0, 4);
+        submit(commands([COPY, spent, 0, dst, 8, 4]));
+        n.bufferDestroy(spent);
+    "#);
+    js(r#"
+        const texels = n.mapAsync(store, 1, 0, 3*size), words = n.mapAsync(dst, 1, 0, 12);
+    "#);
+    webgpu::wait_idle();
+    js(r#"
+        n.poll();
+        {
+            const v = n.getMappedRange(store,0,3*size), b = new Uint8Array(v.buffer,v.byteOffset,3*size);
+            for (const [i,value] of [1,2,255].entries())
+                check(b[i*size]===value && b[(i+1)*size-1]===value, "upload "+i+": "+b[i*size]);
+            const w = n.getMappedRange(dst,0,12), u = new Uint32Array(w.buffer,w.byteOffset,3);
+            check(u[1]===5 && u[2]===6, "copies before a destroy: "+u);
+        }
+        n.unmap(store,[]); n.unmap(dst,[]);
+        check(!n.takeErrors(), "in-flight resource destroyed before submission");
+        // Whatever uses it afterwards fails.
+        submit(commands([COPY, spent, 0, dst, 4, 4]));
+        n.workDone();
+    "#);
+    webgpu::wait_idle();
+    js(r#"
+        n.poll();
+        check(n.takeErrors()?.length===2, "use after destroy");
+    "#);
+    webgpu::take_stats();
+
     let target = webgpu::Offscreen::new(4, 4, wgpu::TextureFormat::Rgba8Unorm);
     webgpu::set_window_target(target.texture(), 4., 4.);
     js(r#"
@@ -146,7 +197,7 @@ fn ordered_page_submissions() {
         n.canvasConfigure(canvas,"rgba8unorm",16,true,"[]");
         function draw(clear,ctx=canvas) {
             const tex=n.canvasTexture(ctx), view=n.createView(tex,"{}");
-            return commands([BEGIN,1, view,0,clear,0,0x3f800000,0,0,0x3f800000, 0,0,0,NONE,NONE,END]);
+            return commands([BEGIN,1, view,NONE,0,clear,0,0x3f800000,0,0,0x3f800000, 0,0,0,NONE,NONE,END]);
         }
         function paint(clear) { submit(draw(clear)); }
         // An error outside a page scope must never leak into it. One
@@ -155,6 +206,7 @@ fn ordered_page_submissions() {
         submit(commands([0xffffffff]));
         n.pushErrorScope("validation");
         check(n.popErrorScope()===null, "earlier submit captured by later scope");
+        n.stats(); // joins the worker, which may still have to find the error
         check(n.takeErrors()?.length===2, "missing uncaptured validation error");
         n.pushErrorScope("validation");
         submit(commands([0xffffffff]));

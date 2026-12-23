@@ -131,8 +131,18 @@ public static class Hooks
         var sizes = new JsonObject();
         foreach (var p in Library.Shared.Projects)
             if (p.Size is { } z) sizes[p.Id] = new JsonObject { ["transfer"] = z.Transfer, ["disk"] = z.Disk, ["exact"] = z.Exact };
+        // docs/CONTENT-UPDATES.md: the picture each project shows and how its package stands.
+        var listing = new JsonObject();
+        foreach (var p in Library.Shared.Projects)
+            listing[p.Id] = new JsonObject
+            {
+                ["picture"] = Library.Shared.Covers.TryGetValue(p.Id, out var cover) ? cover.StartsWith(Program.Resources) ? "bundled" : Hash.File(cover) : "",
+                ["version"] = p.Version, ["installed"] = p.Installed, ["installedVersion"] = p.InstalledVersion,
+                ["published"] = p.Published?.Digest, ["updates"] = p.Updates, ["problem"] = p.Problem,
+            };
         var now = new JsonObject
         {
+            ["listing"] = listing,
             ["screen"] = screen, ["stage"] = s.Stage, ["presented"] = s.Presented, ["failure"] = s.Failure,
             ["rayTracing"] = s.RayTracing, ["rayTracingAvailable"] = s.RayTracingAvailable,
             ["ray"] = s.Switch(Preferences.Shared.RayTracing)?.Name(), ["rayNotice"] = s.Notice?.Text(), ["rayReason"] = s.RayReason,

@@ -190,6 +190,8 @@ fn run(
             Ok(c.undefined())
         }),
     );
+    #[cfg(target_os = "android")]
+    crate::jsc_android::prepare(c)?;
     c.eval(SCRIPT, "worker-bootstrap.js")?;
     c.eval(&src, "worker.js")?;
     drop(src);
@@ -206,6 +208,8 @@ fn run(
             break;
         } // self.close()
         let wait = Duration::from_millis(delay.clamp(1., 60_000.) as u64);
+        #[cfg(target_os = "android")]
+        crate::memory::chores();
         match rx.recv_timeout(wait) {
             Ok(message) => {
                 if stopped.load(Ordering::Acquire) {

@@ -373,6 +373,7 @@ if (!log.includes("hardware ray queries: true")) {
   }
   await runFixture("pipeline-api",/pipeline API checks passed true/);
   await runFixture("compile-api",/compile API checks passed/);
+  await runFixture("slice-targets", /slice target checks passed/);
   // Exercise the native entry policy without needing an OS window. Both
   // variants still call Three's compileAsync and finish with active RT.
   for (const prewarm of [false, true]) {
@@ -618,6 +619,7 @@ if (!log.includes("hardware ray queries: true")) {
   await runFixture("shadow-api",/shadow API checks passed/);
   await runFixture("shadow-mask", /shadow mask checks passed/);
   for (const frame of [10, 19]) equivalent("mask-culled-" + frame, "mask-full-" + frame);
+  await runFixture("light-visibility", /light visibility checks passed/);
   await runFixture("furnace", /furnace checks passed/);
   await runFixture("shadow-channels", /shadow channel checks passed/);
   equivalent("shadow-channels-0", "shadow-channels-8");
@@ -772,6 +774,7 @@ if (!log.includes("hardware ray queries: true")) {
     assert.deepEqual(rgb("one",160),[0,0,0]);
     assert.deepEqual(rgb("empty",480),[0,0,0]);
   }
+  await runFixture("light-grid", /light grid checks passed/);
   await runFixture("hit-lighting",/hit lighting checks passed/);
   {
     const pick=(name:string)=>{

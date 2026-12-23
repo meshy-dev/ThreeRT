@@ -52,6 +52,33 @@ The `auto` trial sends `--es baseline auto` to exercise the gameplay controller 
 - `--passes` appends separate native profiling attempts. Exclude these from normal cadence comparisons. `--battery` records battery temperature in °C before and after each attempt when available.
 - `--no-run-id` supports older builds with matching revision and timing fields. It requires a changed metrics file, a newer device timestamp and an active gameplay flag or process-specific active trial message.
 
+## Look into one page
+
+A development build opens a project directly and takes switches for measuring. [push-package.ts](../tools/push-package.ts) puts a package from `threert package` on the device without publishing it.
+
+```sh
+node android/tools/push-package.ts out/package --repo threert/EdinburghRT -s SERIAL
+adb -s SERIAL shell "am start -S -n dev.threert.play/.MainActivity --es game github.com/threert/EdinburghRT --ez offline true \
+  --es boot '{\"frameLog\":true,\"gpuPasses\":true}'"
+adb -s SERIAL exec-out run-as dev.threert.play cat files/trace.jsonl > trace.jsonl
+```
+
+`--ez offline true` opens the package on the device and never asks for the published one. `--es hybrid '{…}'` is merged into the project's `hybrid` block after the handheld's own, and `--es rtHeight 720` sets the drawable's height. `--es boot '{…}'` replaces any field of the launch, whole: `tracing` needs all the options that should stay on ([HybridProfile.java](../app/src/dev/threert/play/HybridProfile.java)).
+
+| Boot field | Effect |
+| --- | --- |
+| `frameLog` | One line per frame in `files/trace.jsonl`: `t` on the monotonic clock (as `logcat -v monotonic`) and the native counters. Prints the ray tracing statistics to the log every four seconds. |
+| `gpuPasses` | GPU time of every labelled pass, in the same file. Times every frame, which costs a little itself. |
+| `phases` | Script time of a frame by part, to the log. |
+| `script` | JavaScript that runs before the page. |
+| `tracing` | The renderer's options for this device. |
+| `frameRate`, `frameLatency` | The steady rate, and the swapchain's pictures in flight (1 to 4). |
+| `renderWorker` | `false` encodes and submits on the page's own thread. |
+| `cores` | `false` leaves the page's core to the scheduler. |
+| `gpuClock`, `visibilityRoom` | `false` turns off what `docs/RUNTIME.md` describes under these names. |
+
+A lost device says why in the kernel's log, where the build allows reading it: `adb shell dmesg | grep -iE "kgsl|gmu"`.
+
 ## Read results
 
 Each run uses a new directory under `out/android-bench/` unless `--out` selects an empty destination. `manifest.json` contains the plan and catalog and collector hashes. `samples.jsonl` has one row per attempt. Paths are relative to the run directory.

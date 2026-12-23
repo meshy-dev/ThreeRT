@@ -9,6 +9,18 @@ import type { RaySampling } from "./hybrid-sampling.ts";
 export interface HybridOptions {
   /** Reuse native render bundles for rigid opaque G-buffer draws when supported. */
   retainedPrepass?: boolean;
+  /** Find each view's visible triangles with one camera ray per pixel and draw only
+   * those. The image is the same. Worth it where triangles cost more than rays: a
+   * scene of millions of triangles on a mobile GPU. Off by default. */
+  visibleTriangles?: boolean;
+  /** Trace static opaque meshes that share a place in the scene as chunks of space, instead of one acceleration
+   * structure for each. Much faster where many large meshes overlap, such as a city exported by material. Costs four
+   * bytes of memory for each triangle, and a rebuild when one of the meshes changes. Not yet used together with
+   * reflections or indirect light. Default false. */
+  rayChunks?: boolean;
+  /** Skip point and spot lights that cannot reach a pixel in the camera pass: beyond their distance, or behind the
+   * surface. The image is the same. Worth it with many lights of a limited range. Default false. */
+  nearLights?: boolean;
   /** Opt in to preparing hidden and offscreen node materials on first use of a view. */
   prewarm?: boolean;
   /** Amortized milliseconds per view for staging off-camera deformation
@@ -34,6 +46,17 @@ export interface HybridOptions {
   debugView?: "coverage";
   /** Trace shadows for directional, point and spot lights with castShadow enabled. */
   shadows?: boolean;
+  /** Transparent surfaces dim and tint the traced shadows. False lets the light through them unchanged. Costs less
+   * memory and filtering, and lets cutoutPass work. Default true. */
+  tintedShadows?: boolean;
+  /** Test cut-out materials (alphaTest, maskNode, discard) in a pass of their own, only where a shadow ray meets one.
+   * The shadows are the same, and four to five times as fast on an Adreno 740. Occlusion rays skip cut-outs. Not used
+   * together with indirect light, reflections or tinted shadows. Default false. */
+  cutoutPass?: boolean;
+  /** From this many metres on, refit the acceleration structure of a deforming mesh every second frame, and from three
+   * times as far every fourth. The camera still draws its current pose; the shadows it casts are up to three frames
+   * late. Saves GPU time with a crowd of skinned meshes. Default: always refit. */
+  distantRefits?: number;
   /** Primary shadow budget from 1 to 11, prioritized by view and influence. The default
    * three use the temporal visibility mask. Extra lights use spatially
    * filtered RGB layers, allocated only when those lights are present. */
@@ -55,6 +78,14 @@ export interface HybridOptions {
    * rays already find nearby occluders. */
   aoSamples?: number;
   aoStrength?: number;
+  /** Trace the occlusion of a quarter of the ray grid in each frame, and leave the rest to the filters. A quarter of
+   * the cost of the same aoSamples. Needs the built-in temporal filter. Default false. */
+  interleavedAO?: boolean;
+  /** One bounce of diffuse light at the cost of the ambient occlusion: a ray for one pixel of every 4×4 block, light
+   * from the environment map, from what the last frame showed where the ray lands, and an estimate for surfaces out of
+   * the picture. It takes the place of the occlusion in the diffuse light. Needs the built-in temporal filter and an
+   * equirectangular scene.environment. Ignored with globalIllumination, which is exact. Default false. */
+  interleavedGI?: boolean;
   /** Temporal adds per-instance motion, disocclusion rejection and history clamping. */
   denoiser?: "off" | "spatial" | "temporal" | "auto" | "oidn" | "dlss-rr" | "metalfx-denoised";
   /** Reconstruct the HDR frame before post processing. Explicit OIDN is offline only. */
@@ -65,6 +96,11 @@ export interface HybridOptions {
   maxRenderPixels?: number;
   /** Enable feedback from GPU timestamps. renderScale is the upper limit. */
   targetFps?: number;
+  /** Milliseconds of targetFps' frame that the page's own passes need on the GPU, on top of the usual final composite.
+   * The view gets what is left. See reserveGpuTime. */
+  reservedGpuMs?: number;
+  /** The feedback goes down to a view of this many pixels. Default: half the width and height of the display. */
+  minRenderPixels?: number;
   /** Cap for temporal accumulation, 2 to 32 frames. */
   historyLength?: number;
   /** Trace at full or half the primary view dimensions.
@@ -199,6 +235,10 @@ export interface HybridStats {
   prepassBundleBuilds: number;
   /** Draws replayed from a previous frame's G-buffer bundles. */
   prepassReusedDraws: number;
+  /** The view drew only triangles a camera ray had met. */
+  visibleTriangles: boolean;
+  /** Chunks standing in for static meshes in the ray scene. */
+  rayChunks: number;
   tlasBuilt: boolean;
   /** True for an in-place TLAS update, false for a full build or no work. */
   tlasRefit: boolean;
@@ -362,6 +402,8 @@ export const emptyStats = (): HybridStats => ({
   reusedInstances: 0,
   prepassBundleBuilds: 0,
   prepassReusedDraws: 0,
+  visibleTriangles: false,
+  rayChunks: 0,
   tlasBuilt: false,
   tlasRefit: false,
   triangles: 0,
@@ -410,7 +452,13 @@ export function checkHybridOptions(options: RayTracingOptions) {
     if (budget !== undefined && (!Number.isFinite(budget) || budget < 0))
       throw new RangeError(name + " must be a finite nonnegative number");
   }
-  for (const name of ["finiteLightSpecular", "reflectionGuide", "specularAA", "reflectionDenoising", "materialBinning", "retainedPrepass"] as const) {
+  if (options.minRenderPixels !== undefined && !(Number.isInteger(options.minRenderPixels) && options.minRenderPixels > 0))
+    throw new RangeError("minRenderPixels must be a positive integer");
+  if (options.reservedGpuMs !== undefined && !(options.reservedGpuMs >= 0 && options.reservedGpuMs < Infinity))
+    throw new RangeError("reservedGpuMs must be a finite nonnegative number");
+  if (options.distantRefits !== undefined && !(options.distantRefits >= 0))
+    throw new RangeError("distantRefits must be a nonnegative number");
+  for (const name of ["finiteLightSpecular", "reflectionGuide", "specularAA", "reflectionDenoising", "materialBinning", "retainedPrepass", "visibleTriangles", "rayChunks", "nearLights", "interleavedAO", "interleavedGI", "tintedShadows", "cutoutPass"] as const) {
     if (options[name] !== undefined && typeof options[name] !== "boolean")
       throw new TypeError(name + " must be a boolean");
   }
@@ -474,6 +522,9 @@ export function planSampling(options: HybridOptions) {
     motion: reuse || accumulate || upscale !== "off",
     validateColor: reuse || adaptive,
     bounces,
+    // Every frame needs the other three quarters from history.
+    interleavedAO: !!options.interleavedAO && accumulate && !joint,
+    interleavedGI: !!options.interleavedGI && !diffuse && !reflections && accumulate && !joint,
     classifyReflections: adaptive && reflections,
     // Velocity and previous HDR use two sampled slots together. Adaptive
     // feedback needs just the velocity slot.

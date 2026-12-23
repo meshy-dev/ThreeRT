@@ -60,7 +60,8 @@ are quoted, so read a report before you post it in public.
 
 ## How it works
 
-The page writes the report, so all four clients say the same things. A shell shows it and keeps it.
+The page writes the report, so all four clients say the same things. A shell shows it and keeps it. The "Published
+package" row comes from the library's last check with the publisher ([content updates](CONTENT-UPDATES.md)).
 
 | Part | File |
 | --- | --- |

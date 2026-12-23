@@ -3,7 +3,8 @@
 // application id, label, version and icon are the game's.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { join } from "node:path";
-import { bundle, REPO } from "./bundle.ts";
+import { bundle, REPO, stageIdentity } from "./bundle.ts";
+import { packageProject } from "./package.ts";
 import type { AppManifest } from "./manifest.ts";
 
 export const ACTIVITY = "dev.threert.play.MainActivity";
@@ -16,7 +17,10 @@ export function fileName(m: AppManifest, release: boolean) {
 /** Bundles the game and builds its APK. Returns the APK's path. */
 export async function build(project: string, m: AppManifest, opts: { release?: boolean }) {
   const release = !!opts.release;
-  const staged = await bundle(project, m, { release });
+  // A ray traced game is its package (docs/PROJECTS.md): the APK plays it as the library plays a project.
+  const staged = m.renderer === "hybrid" ? await packageProject(project, m, { release, out: join(project, ".threert", "bundle") })
+    : await bundle(project, m, { release });
+  if (m.renderer === "hybrid") stageIdentity(project, m, staged.out);
   const apk = join(project, "build", "android", fileName(m, release));
   execFileSync("node", [join(REPO, "android/build.ts"), "--app", staged.out, "--out", apk, "--build-dir", join(project, ".threert", "android"),
     ...(release ? ["--release"] : [])], { stdio: "inherit" });

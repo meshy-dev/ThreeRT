@@ -75,6 +75,10 @@ struct Project: Codable, Hashable, Identifiable {
     /// A later GitHub manifest may point to another folder before that update can run.
     var installedURL: URL?
     var bytes: Int64?
+    /// The installed package's own version: `version` is the repository's, which can be ahead.
+    var installedVersion: String?
+    /// The package the publisher has now (Library.check).
+    var published: Publication?
     /// The published package's download and disk sizes (Library.measure).
     var size: PackageSize?
     var featured = false
@@ -90,6 +94,20 @@ struct Project: Codable, Hashable, Identifiable {
         guard let package, var url = URL(string: package), url.scheme == "https" else { return nil }
         if url.pathExtension.lowercased() != "json" { url = url.appendingPathComponent("files.json") }
         return url
+    }
+
+    /// A package other than the installed one is published. Play brings it in.
+    var behind: Bool {
+        guard let installed, let published else { return false }
+        return published.url == filesURL && published.digest != installed
+    }
+    /// Why the published package cannot be opened here, if so. An installed copy still plays.
+    var problem: String? { published.flatMap { $0.url == filesURL && $0.digest != installed ? $0.problem : nil } }
+    var updates: Bool { behind && problem == nil }
+    /// "12 MB update", under Play.
+    var updateLine: String? {
+        guard updates, let n = published?.download, n > 0 else { return nil }
+        return ByteCountFormatter.string(fromByteCount: n, countStyle: .file) + " update"
     }
 
     static let edinburgh = Project(
@@ -142,16 +160,18 @@ final class Library: ObservableObject {
     @Published private(set) var covers: [String: PlatformImage] = [:]
     @Published private(set) var installs: [String: Install] = [:]
     @Published private(set) var problem: String?
+    /// The digest of each project's poster on screen ("bundled" for the app's own), for the test state (Hooks).
+    private(set) var pictures: [String: String] = [:]
     private var entries: [String: [String: Any]] = [:]
+    /// Manifests, posters and files.json, each kept with its validators (Published.swift).
+    private let listing = Revalidated(folder: Paths.support.appendingPathComponent("listing", isDirectory: true))
+    private var clock = RefreshClock()
+    private var refreshing: Task<Void, Never>?
 
     private init() {
         loadCatalog()
         loadProjects()
-        if Hooks.installedOnly { return }
-        Task {
-            await refresh()
-            for p in projects where !installed(p) { await measure(p.id) }
-        }
+        wake()
     }
 
     // ---- Meshy Land ------------------------------------------------------------------------
@@ -221,14 +241,21 @@ final class Library: ObservableObject {
             if list[i].input == nil { list[i].input = Project.edinburgh.input }
         }
         else { list.insert(Project.edinburgh, at: 0) }
-        for i in list.indices where list[i].installed != nil && list[i].installedURL == nil {
-            list[i].installedURL = list[i].filesURL
+        for i in list.indices where list[i].installed != nil {
+            if list[i].installedURL == nil { list[i].installedURL = list[i].filesURL }
+            // Installed before the two versions were kept apart: the package says its own.
+            if list[i].installedVersion == nil {
+                list[i].installedVersion = (try? Data(contentsOf: Library.filesCopy(list[i]))).flatMap { try? PackageFiles.parse($0) }?.version
+            }
         }
         projects = list
-        if let url = Bundle.main.url(forResource: "edinburghrt", withExtension: "webp", subdirectory: "featured"), let image = PlatformImage(contentsOfFile: url.path) {
+        for p in list { keptPoster(p) }
+        // The app's own picture is for a first launch without a network, never in place of the publisher's.
+        if covers[Project.edinburgh.id] == nil, let url = Bundle.main.url(forResource: "edinburghrt", withExtension: "webp", subdirectory: "featured"),
+           let image = PlatformImage(contentsOfFile: url.path) {
             covers[Project.edinburgh.id] = image
+            pictures[Project.edinburgh.id] = "bundled"
         }
-        for p in list where covers[p.id] == nil { loadPoster(p) }
     }
 
     private func saveProjects() {
@@ -266,60 +293,148 @@ final class Library: ObservableObject {
         apply(manifest, to: &p)
         if let i = projects.firstIndex(where: { $0.id.lowercased() == p.id.lowercased() }) { projects[i] = p } else { projects.append(p) }
         saveProjects()
-        if covers[p.id] == nil { loadPoster(p) }
+        Task { await refreshPoster(p.id) }
         return p
     }
 
+    /// The whole listing is the manifest's: a field its author removed goes here too.
     private func apply(_ m: Manifest, to p: inout Project) {
-        if let v = m.name, !v.isEmpty { p.name = v }
-        if let v = m.description { p.summary = v }
-        if let v = m.renderer { p.renderer = v.mode }
-        if let v = m.package { p.package = v }
-        if let v = m.web { p.web = v }
-        if let v = m.version { p.version = v }
-        if let v = m.resolution { p.resolution = v }
-        if let v = m.input { p.input = v }
-        if let v = m.poster {
-            p.poster = v.hasPrefix("https://") ? v : "https://raw.githubusercontent.com/\(p.repo)/HEAD/" + v.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        p.name = m.name.flatMap { $0.isEmpty ? nil : $0 } ?? p.repo.components(separatedBy: "/").last ?? p.repo
+        p.summary = m.description ?? ""
+        p.renderer = m.renderer?.mode ?? "webgpu"
+        p.package = m.package
+        p.web = m.web
+        p.version = m.version
+        p.resolution = m.resolution
+        p.input = m.input
+        p.poster = m.poster.map {
+            $0.hasPrefix("https://") ? $0 : "https://raw.githubusercontent.com/\(p.repo)/HEAD/" + $0.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         }
     }
+
+    private static func manifestURL(_ repo: String) -> URL { URL(string: "https://raw.githubusercontent.com/\(repo)/HEAD/threert.json")! }
 
     private func fetchManifest(_ repo: String) async throws -> Manifest {
-        let url = URL(string: "https://raw.githubusercontent.com/\(repo)/HEAD/threert.json")!
-        var request = URLRequest(url: url)
-        request.cachePolicy = .reloadRevalidatingCacheData
-        let (data, response) = try await URLSession.shared.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if status == 404 { throw Failure("github.com/\(repo) has no threert.json at its root") }
-        guard status == 200 else { throw Failure("GitHub answered HTTP \(status) for \(repo)") }
-        do { return try JSONDecoder().decode(Manifest.self, from: data) } catch { throw Failure("\(repo)'s threert.json is not valid: \(error.localizedDescription)") }
+        do {
+            // Any JSON object is the repository's word. What this app cannot read in it is said below.
+            let data = try await listing.check(Library.manifestURL(repo), limit: 1 << 20) { (try? JSONSerialization.jsonObject(with: $0)) is [String: Any] }.data
+            do { return try JSONDecoder().decode(Manifest.self, from: data) } catch { throw Failure("\(repo)'s threert.json is not valid: \(error.localizedDescription)") }
+        } catch let status as Revalidated.Status {
+            throw Failure(status.code == 404 ? "github.com/\(repo) has no threert.json at its root" : "GitHub answered HTTP \(status.code) for \(repo)")
+        }
     }
 
-    /// Fresh manifests for every project (quietly: the library works offline).
+    /// The library is on screen (launch, back to the app, back from a game): asks the publishers what changed, unless it
+    /// just did. Never during a game, which has the network and the GPU to itself.
+    func wake() {
+        guard !Hooks.installedOnly, refreshing == nil, clock.due() else { return }
+        startRefresh()
+    }
+
+    /// Asks now (the iPhone's pull to refresh), and returns when every publisher answered or did not.
     func refresh() async {
-        for p in projects {
-            guard let m = try? await fetchManifest(p.repo), let i = projects.firstIndex(where: { $0.id == p.id }) else { continue }
+        if Hooks.installedOnly { return }
+        if refreshing == nil { startRefresh() }
+        await refreshing?.value
+    }
+
+    private func startRefresh() {
+        refreshing = Task {
+            var reached = false
+            await withTaskGroup(of: Bool.self) { group in
+                for p in projects { group.addTask { await self.refresh(p.id) } }
+                for await answered in group where answered { reached = true }
+            }
+            saveProjects()
+            clock.finished(reached: reached)
+            refreshing = nil
+            await sweep()
+        }
+    }
+
+    /// One project: its manifest, then what the manifest names. Quietly: what is kept stays when nobody answers.
+    private func refresh(_ id: String) async -> Bool {
+        guard let p = project(id) else { return false }
+        let m = try? await fetchManifest(p.repo)
+        if let m, let i = projects.firstIndex(where: { $0.id == p.id }) {
             var q = projects[i]
             apply(m, to: &q)
-            projects[i] = q
-            if covers[q.id] == nil { loadPoster(q) }
+            if q != projects[i] { projects[i] = q }
         }
-        saveProjects()
+        await refreshPoster(p.id)
+        await check(p.id)
+        return m != nil
     }
 
     func remove(_ p: Project) {
         guard !p.featured else { return }
+        release(p)
         projects.removeAll { $0.id == p.id }
         try? FileManager.default.removeItem(at: Library.filesCopy(p))
+        for url in [Library.manifestURL(p.repo), p.poster.flatMap(URL.init(string:)), p.filesURL] { if let url { listing.forget(url) } }
+        covers[p.id] = nil
         saveProjects()
+        Task { await sweep() }
     }
 
-    private func loadPoster(_ p: Project) {
-        guard let poster = p.poster, let url = URL(string: poster) else { return }
-        Task {
-            guard let (data, _) = try? await URLSession.shared.data(from: url), let image = PlatformImage(data: data) else { return }
-            covers[p.id] = image
+    private func keptPoster(_ p: Project) {
+        guard let url = p.poster.flatMap(URL.init(string:)), let data = listing.kept(url), let image = PlatformImage(data: data) else { return }
+        covers[p.id] = image
+        pictures[p.id] = sha256Hex(data)
+    }
+
+    private func refreshPoster(_ id: String) async {
+        guard let p = project(id), let url = p.poster.flatMap(URL.init(string:)), url.scheme == "https",
+              let answer = try? await listing.check(url, limit: 16 << 20, timeout: 30, works: { PlatformImage(data: $0) != nil }) else { return }
+        let sha = sha256Hex(answer.data)
+        // The manifest may have named another picture meanwhile.
+        guard pictures[p.id] != sha, project(id)?.poster == p.poster, let image = PlatformImage(data: answer.data) else { return }
+        covers[p.id] = image
+        pictures[p.id] = sha
+    }
+
+    // ---- Downloaded files nothing uses any more ----------------------------------------------
+
+    /// Files of packages that were replaced or removed since the app started (Retention).
+    private var released: Set<String> = []
+    private var commits = 0
+    /// What the bundled Meshy Land titles pin: their files stay for playing offline.
+    private nonisolated static let bundled: Set<String>? = {
+        guard let plans = Bundle.main.urls(forResourcesWithExtension: "json", subdirectory: "page/plans") else { return nil }
+        var all: Set<String> = []
+        for url in plans {
+            guard let data = try? Data(contentsOf: url), let found = Retention.digests(data) else { return nil }
+            all.formUnion(found)
         }
+        return all
+    }()
+
+    /// The installed package of `p` is about to be replaced or removed.
+    private func release(_ p: Project) {
+        commits += 1
+        if let old = try? Data(contentsOf: Library.filesCopy(p)), let files = Retention.digests(old) { released.formUnion(files) }
+    }
+
+    private var busy: Bool { AppState.shared.playing || installs.values.contains { $0.failure == nil } }
+
+    /// Deletes downloaded files no package names (Retention). An update used to leave the files it replaced forever.
+    func sweep() async {
+        guard !busy else { return }
+        let released = released, at = commits
+        let folder = Paths.support.appendingPathComponent("packages", isDirectory: true)
+        let gone: [String]? = await Task.detached(priority: .utility) {
+            guard var named = Library.bundled else { return nil }
+            let copies = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+            for copy in copies where copy.lastPathComponent.hasSuffix(".files.json") {
+                guard let data = try? Data(contentsOf: copy), let files = Retention.digests(data) else { return nil }
+                named.formUnion(files)
+            }
+            return Retention.removable(Blobs.list(), named: named, released: released)
+        }.value
+        // Deleting happens on the main actor, where installs start: none began, and no package changed, since the look.
+        guard let gone, !busy, at == commits else { return }
+        for sha in gone { try? FileManager.default.removeItem(at: Blobs.url(sha)) }
+        self.released = []
     }
 
     func installed(_ p: Project) -> Bool { p.installed != nil && FileManager.default.fileExists(atPath: Library.filesCopy(p).path) }
@@ -385,15 +500,18 @@ final class Library: ObservableObject {
             guard let current = project(id), current.filesURL == filesURL, current.installed == p.installed else {
                 throw Failure("The project changed during this download. Please try again.")
             }
+            release(p)
             try files.commit(to: Library.filesCopy(p), hasBlob: Blobs.has)
             if let i = projects.firstIndex(where: { $0.id == id }) {
                 projects[i].installed = digest
                 projects[i].installedURL = filesURL
                 projects[i].bytes = files.total
-                if let v = files.version { projects[i].version = v }
+                projects[i].installedVersion = files.version
+                projects[i].published = Publication(url: filesURL, digest: digest, version: files.version, checked: Date())
             }
             saveProjects()
             installs[id] = nil
+            await sweep()
         } catch {
             installs[id]?.failure = installed(p)
                 ? "Playing the installed copy. " + error.localizedDescription
@@ -402,20 +520,30 @@ final class Library: ObservableObject {
         }
     }
 
-    /// Measures the published package of a project that is not installed (PackageSize), once per files.json: one request
-    /// when it has not changed, a HEAD per file when it has. Quietly: without a network the library shows no size.
-    func measure(_ id: String) async {
-        guard let p = project(id), let filesURL = p.filesURL, !measuring.contains(id) else { return }
+    /// Asks for the project's published files.json: whether it is the installed package, whether this client can open it,
+    /// and what a download of it moves. One request when it has not changed. `measure`: the sizes of an installed, current
+    /// package too, for its page.
+    func check(_ id: String, measure: Bool = false) async {
+        guard !Hooks.installedOnly, let p = project(id), let filesURL = p.filesURL, !measuring.contains(id) else { return }
         measuring.insert(id)
         defer { measuring.remove(id) }
-        let request = URLRequest(url: filesURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
-        guard let (data, response) = try? await URLSession.shared.data(for: request), (response as? HTTPURLResponse)?.statusCode == 200,
-              let files = try? PackageFiles.parse(data) else { return }
+        guard let data = try? await listing.check(filesURL, limit: 8 << 20, works: { (try? JSONSerialization.jsonObject(with: $0)) is [String: Any] }).data else { return }
         let digest = sha256Hex(data)
-        guard project(id)?.size?.digest != digest else { return }
-        let size = await Library.probe(files, at: filesURL, digest: digest)
-        guard let i = projects.firstIndex(where: { $0.id == id }) else { return }
+        var published = Publication(url: filesURL, digest: digest, checked: Date())
+        var size = p.size
+        do {
+            let files = try PackageFiles.parse(data)
+            published.version = files.version
+            if size?.digest != digest, measure || digest != p.installed { size = await Library.probe(files, at: filesURL, digest: digest) }
+            var seen: Set<String> = []
+            published.download = files.files.reduce(0) {
+                seen.insert($1.value.sha256).inserted && !Blobs.has($1.value.sha256) ? $0 + ((size?.digest == digest ? size?.files[$1.key] : nil) ?? $1.value.bytes) : $0
+            }
+        } catch { published.problem = error.localizedDescription }
+        // An install that finished meanwhile knows better.
+        guard let i = projects.firstIndex(where: { $0.id == id }), projects[i].filesURL == filesURL, projects[i].installed == p.installed else { return }
         projects[i].size = size
+        projects[i].published = published
         saveProjects()
     }
     private var measuring: Set<String> = []
@@ -471,6 +599,9 @@ final class Library: ObservableObject {
               (response as? HTTPURLResponse)?.statusCode == 200,
               let current = project(id), current.filesURL == filesURL, current.installed == p.installed else { return }
         if sha256Hex(data) == p.installed {
+            if let i = projects.firstIndex(where: { $0.id == id }) {
+                projects[i].published = Publication(url: filesURL, digest: p.installed ?? "", version: p.installedVersion, checked: Date())
+            }
             if installs[id]?.failure != nil { installs[id] = nil }
             return
         }
@@ -478,15 +609,18 @@ final class Library: ObservableObject {
         try? await install(id, candidate: data)
     }
 
-    /// Removes a project's downloaded files (blobs no other package lists stay until the cache is cleared).
+    /// Removes a project's downloaded files, except those another package lists too.
     func uninstall(_ id: String) {
         guard let i = projects.firstIndex(where: { $0.id == id }) else { return }
+        release(projects[i])
         try? FileManager.default.removeItem(at: Library.filesCopy(projects[i]))
         projects[i].installed = nil
         projects[i].installedURL = nil
         projects[i].bytes = nil
+        projects[i].installedVersion = nil
         installs[id] = nil
         saveProjects()
+        Task { await sweep() }
     }
 
     /// What the page needs to open an installed project.
@@ -509,13 +643,21 @@ final class Library: ObservableObject {
         if let input = files.input ?? p.input?.json { game["input"] = input }
         if let hybrid = files.hybrid { game["hybrid"] = hybrid }
         if let hybridV2 = files.hybridV2 { game["hybridV2"] = hybridV2 }
+        var package = files.about.merging(["source": "GitHub", "files": filesURL.absoluteString]) { $1 }
+        // Whether this copy is the published one, for the compatibility report.
+        if let now = p.published, now.url == p.filesURL {
+            var said: [String: Any] = ["digest": now.digest, "checked": ISO8601DateFormatter().string(from: now.checked)]
+            said["version"] = now.version
+            said["problem"] = now.problem
+            package["published"] = said
+        }
         var origin = URLComponents()
         origin.scheme = "https"
         origin.host = filesURL.host
         origin.path = "/"
         return Launch(kind: .package, id: p.id, title: p.name, game: game, url: index, renderer: files.renderer ?? p.renderer,
                       scope: .package(origin: origin.url!, root: filesURL.deletingLastPathComponent()), pins: pins, resolution: files.resolution ?? p.resolution ?? 0,
-                      bytes: files.total, package: files.about.merging(["source": "GitHub", "files": filesURL.absoluteString]) { $1 })
+                      bytes: files.total, package: package)
     }
 
     /// Bytes the downloaded packages and pinned files take.
@@ -524,7 +666,7 @@ final class Library: ObservableObject {
     func clearCache() {
         Blobs.clear()
         URLCache.shared.removeAllCachedResponses()
-        for i in projects.indices { projects[i].installed = nil; projects[i].installedURL = nil; projects[i].bytes = nil }
+        for i in projects.indices { projects[i].installed = nil; projects[i].installedURL = nil; projects[i].installedVersion = nil; projects[i].bytes = nil }
         try? FileManager.default.removeItem(at: Paths.support.appendingPathComponent("packages"))
         saveProjects()
     }

@@ -107,8 +107,8 @@ struct Hero: View {
                     }
                 }
                 .padding(.top, 4)
-                if !library.installed(project), library.installs[project.id] == nil, let size = project.size {
-                    Text(size.line).font(.mono(11)).foregroundStyle(Ink.bone2)
+                if library.installs[project.id] == nil, let line = library.installed(project) ? project.updateLine : project.size?.line {
+                    Text(line).font(.mono(11)).foregroundStyle(Ink.bone2)
                 }
             }
             .padding(28)
@@ -141,7 +141,7 @@ struct PlayButton: View {
             }
             .frame(height: 36)
         } else if library.installed(project) {
-            Button { app.start(project) } label: { Label("Play", systemImage: "play.fill") }.buttonStyle(InkButtonStyle(kind: .primary, wide: wide))
+            Button { app.start(project) } label: { Label(project.updates ? "Update and play" : "Play", systemImage: project.updates ? "arrow.down.circle.fill" : "play.fill") }.buttonStyle(InkButtonStyle(kind: .primary, wide: wide))
         } else if project.filesURL == nil {
             Badge(text: "No package published yet", tone: .warn)
         } else {
@@ -253,6 +253,10 @@ struct DetailView: View {
                                 Notice(symbol: "light.max", text: "Hybrid ray tracing: three.js draws the picture, the GPU's ray queries trace shadows, reflections and indirect light. Toggle it with ⌘T while playing.", tone: .plain)
                                     .frame(maxWidth: 620)
                             }
+                            if let p = project, let problem = p.problem {
+                                Notice(symbol: "arrow.down.circle", text: "The published version can't be opened here. \(problem)" + (library.installed(p) ? ". Play opens the installed copy." : ""), tone: .warn)
+                                    .frame(maxWidth: 620)
+                            }
                             if let failure = library.installs[id]?.failure {
                                 Notice(symbol: "exclamationmark.triangle", text: failure, tone: .fault)
                             }
@@ -272,10 +276,11 @@ struct DetailView: View {
                             }
                             if let p = project {
                                 PlayButton(project: p, wide: true)
+                                if library.installs[p.id] == nil, let line = p.updateLine { Text(line).font(.mono(11)).foregroundStyle(Ink.bone2) }
                                 LinkLine(symbol: "chevron.left.forwardslash.chevron.right", text: p.repo, url: p.page)
                                 if let web = p.web, let url = URL(string: web) { LinkLine(symbol: "safari", text: "Web preview (no ray tracing)", url: url) }
                                 Facts(rows: [("Renderer", p.renderer == "hybrid" ? "Hybrid ray tracing" : "three.js WebGPU"), ("Controls", InputModel.ways(library.input(id))),
-                                             ("Version", p.version ?? "–"), ("Download", p.size?.download ?? "–"),
+                                             ("Version", (library.installed(p) ? p.installedVersion : p.version) ?? "–"), ("Download", p.size?.download ?? "–"),
                                              ("On disk", (library.installed(p) ? p.bytes : p.size?.disk).map(bytes) ?? "–")])
                                 if library.installed(p) {
                                     Button("Remove download") { library.uninstall(p.id) }.buttonStyle(InkButtonStyle(kind: .ghost, inset: true))
@@ -293,7 +298,7 @@ struct DetailView: View {
                 .frame(maxWidth: .infinity)
             }
         }
-        .task { await library.measure(id) }
+        .task { await library.check(id, measure: true) }
     }
 
     private func subtitle(_ t: Title?, _ p: Project?) -> String {

@@ -10,6 +10,7 @@ use crate::{Gpu, State, encode_writes, frame_encoder};
 
 pub use threert_gpu::RAY_QUERY as FEATURES;
 
+pub(crate) mod chunks;
 pub(crate) mod pack;
 mod quality;
 pub(crate) mod vertex;
@@ -73,6 +74,8 @@ pub struct Scene {
     tlas: Option<RayScene>,
     pub(crate) view: Option<threert_reconstruction::hybrid::View>,
     pub(crate) view_timer: Option<Box<crate::timing::Timer>>,
+    /// The replay worker has the timer.
+    pub(crate) view_away: bool,
 }
 
 impl Scene {
@@ -435,7 +438,10 @@ pub(crate) fn build(
                         .get(key)
                         .is_some_and(|g_entry| g_entry.revisions == Some(revisions));
                     let data = if unchanged {
-                        validate_mesh_buffers(&st.slab, key)?;
+                        // A static structure keeps nothing of its input, which the page may have destroyed since.
+                        if key.deforming {
+                            validate_mesh_buffers(&st.slab, key)?;
+                        }
                         None
                     } else {
                         Some(mesh(&st.slab, key, max_parts, g.capabilities.max_primitives)?)
@@ -476,6 +482,7 @@ pub(crate) fn build(
         unreachable!()
     };
     let mut pending = Vec::new();
+    let mut edited = HashSet::new();
     for (key, (input, revisions)) in inputs {
         let Some(input) = input else {
             continue;
@@ -485,6 +492,8 @@ pub(crate) fn build(
                 scene.policy.deforming()
             } else if input.positions.usage().contains(wgpu::BufferUsages::STORAGE) {
                 MeshUsage::Dynamic
+            } else if batched {
+                MeshUsage::Compactable // `prebuild` waits for it anyway
             } else {
                 MeshUsage::Static
             };
@@ -495,9 +504,20 @@ pub(crate) fn build(
                 history: quality::History::default(),
             }
         });
-        if let Some(mode) = entry.blas.plan(entry.revisions.replace(revisions), revisions) {
+        if let Some(mut mode) = entry.blas.plan(entry.revisions.replace(revisions), revisions) {
+            if entry.blas.compacted() {
+                // Its compact copy has no room for another build.
+                entry.blas.prepare_edit(&g.device);
+                edited.insert(key.clone());
+                mode = BuildMode::Build;
+            }
             pending.push((key, input, mode));
         }
+    }
+    // Before anything is placed: packing replaces the structures it has built.
+    let (mut prebuilt, mut refits) = (0, 0);
+    if let (true, Some(budget)) = (batched, SCRATCH_BUDGET) {
+        (prebuilt, refits) = prebuild(g, &mut scene.geometries, &mut pending, budget);
     }
     let capacity = required.max(1).next_power_of_two().min(limit) as u32;
     let rebound = match scene.tlas.as_mut() {
@@ -514,6 +534,14 @@ pub(crate) fn build(
     let top = scene.tlas.as_mut().unwrap();
     scene.slots.resize(top.capacity(), None);
     let mut stable = !rebound;
+    if !edited.is_empty() {
+        for (slot, key) in scene.slots.iter().enumerate() {
+            if let Some(key) = key.as_ref().filter(|key| edited.contains(*key)) {
+                top.rebind(slot, scene.geometries[key].blas.handle());
+                stable = false;
+            }
+        }
+    }
     let mut retired = Vec::new();
     for Update {
         slot,
@@ -556,11 +584,6 @@ pub(crate) fn build(
         scene.tlas = None;
         scene.slots.clear();
         return Ok(BuildStats { commands: REBOUND, ..BuildStats::default() });
-    }
-    // Before the monitor plans: its samples index the builds left in `pending`.
-    let (mut prebuilt, mut refits) = (0, 0);
-    if let (true, Some(budget)) = (batched, SCRATCH_BUDGET) {
-        (prebuilt, refits) = prebuild(g, &scene.geometries, &mut pending, budget);
     }
     let encoder = frame_encoder(&mut st.frame, g);
     let (mut refreshed, mut sampled) = (false, 0);
@@ -656,56 +679,73 @@ const BATCH_TRIANGLES: u64 = 256 * 1024;
 type Build = (Geometry, Mesh, BuildMode);
 
 /// Build static meshes of `pending` in scratch-bounded batches, each in a submission of its own
-/// and waited for so its scratch is freed before the next is allocated. The last batch, deforming
-/// meshes (sampled by the quality monitor) and the TLAS stay in the frame's encoder. Returns the
-/// number of BLASes built here and how many of them were refits.
-fn prebuild(g: &Gpu, geometries: &HashMap<Geometry, GeometryEntry>, pending: &mut Vec<Build>, budget: u64) -> (usize, usize) {
-    let scratch = |(key, _, mode): &Build| {
-        geometries[key].blas.handle().build_sizes().map_or(0, |s| {
-            if *mode == BuildMode::Update { s.update_scratch_size } else { s.build_scratch_size }
+/// and waited for so its scratch is freed before the next is allocated. Those which allow it are then
+/// copied into structures of the size they turned out to need, about half of what a build must reserve.
+/// Deforming meshes (sampled by the quality monitor) and the TLAS stay in the frame's encoder. Returns
+/// the number of BLASes built here and how many of them were refits.
+fn prebuild(g: &Gpu, geometries: &mut HashMap<Geometry, GeometryEntry>, pending: &mut Vec<Build>, budget: u64) -> (usize, usize) {
+    let (mut built, mut refits, mut packed) = (0, 0, false);
+    let sizes: Vec<u64> = pending
+        .iter()
+        .map(|(key, _, mode)| {
+            geometries[key].blas.handle().build_sizes().map_or(0, |s| {
+                if *mode == BuildMode::Update { s.update_scratch_size } else { s.build_scratch_size }
+            })
         })
+        .collect();
+    let mut submit = |batch: &mut Vec<Build>| {
+        if batch.is_empty() {
+            return;
+        }
+        let entries: Vec<_> = batch
+            .iter()
+            .map(|(key, m, mode)| {
+                let entry = geometries[key].blas.entry(TriangleBuffers {
+                    vertices: &m.positions,
+                    first_vertex: 0,
+                    vertex_stride: 12,
+                    indices: m.indices.as_ref(),
+                    first_index: 0,
+                });
+                (entry, *mode)
+            })
+            .collect();
+        let mut enc = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("blas batch") });
+        enc.build_acceleration_structures_with_modes(entries.iter().map(|(entry, mode)| (entry, *mode)), []);
+        drop(entries);
+        g.queue.submit([enc.finish()]);
+        built += batch.len();
+        refits += batch.iter().filter(|(_, _, mode)| *mode == BuildMode::Update).count();
+        let compactable: Vec<_> = batch.drain(..).map(|(key, ..)| key).filter(|key| geometries[key].blas.compactable()).collect();
+        for key in &compactable {
+            geometries[key].blas.handle().prepare_compaction_async(|_| {});
+        }
+        let _ = g.device.poll(wgpu::PollType::wait_indefinitely());
+        for key in &compactable {
+            let m = &mut geometries.get_mut(key).unwrap().blas;
+            packed |= m.compact_if_ready(&g.queue);
+        }
     };
-    if pending.iter().map(scratch).sum::<u64>() <= budget {
-        return (0, 0);
-    }
-    let (mut built, mut refits) = (0, 0);
-    let mut kept = Vec::new();
-    let mut batch: Vec<Build> = Vec::new();
-    let mut size = 0;
-    for item in std::mem::take(pending) {
+    let (mut kept, mut batch, mut size) = (Vec::new(), Vec::new(), 0);
+    for (item, scratch) in std::mem::take(pending).into_iter().zip(sizes) {
         if item.0.deforming {
             kept.push(item);
             continue;
         }
-        let s = scratch(&item);
-        if !batch.is_empty() && size + s > budget {
-            let entries: Vec<_> = batch
-                .iter()
-                .map(|(key, m, mode)| {
-                    let entry = geometries[key].blas.entry(TriangleBuffers {
-                        vertices: &m.positions,
-                        first_vertex: 0,
-                        vertex_stride: 12,
-                        indices: m.indices.as_ref(),
-                        first_index: 0,
-                    });
-                    (entry, *mode)
-                })
-                .collect();
-            let mut enc = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("blas batch") });
-            enc.build_acceleration_structures_with_modes(entries.iter().map(|(entry, mode)| (entry, *mode)), []);
-            g.queue.submit([enc.finish()]);
-            let _ = g.device.poll(wgpu::PollType::wait_indefinitely());
-            built += batch.len();
-            refits += batch.iter().filter(|(_, _, mode)| *mode == BuildMode::Update).count();
-            batch.clear();
+        if size + scratch > budget {
+            submit(&mut batch);
             size = 0;
         }
-        size += s;
+        size += scratch;
         batch.push(item);
     }
-    batch.append(&mut kept);
-    *pending = batch;
+    submit(&mut batch);
+    if packed {
+        // The copies go with the queue's next submission and must be done before a TLAS refers to them.
+        g.queue.submit([]);
+        let _ = g.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+    *pending = kept;
     (built, refits)
 }
 

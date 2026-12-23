@@ -3,7 +3,8 @@
 The project publisher, installed player and GPU change independently. A player
 downloads the project's code and assets, but provides its own copy of Three.js
 and the hybrid renderer. A new game build can therefore reach a player released
-months earlier. See [project packaging](PROJECTS.md) and the
+months earlier. See [project packaging](PROJECTS.md), how a player
+[finds and fetches a new build](CONTENT-UPDATES.md) and the
 [ray tracing switch](RAY-TRACING-SWITCH.md).
 
 ## Which version makes a decision?

@@ -2,12 +2,17 @@
   <uses-permission android:name="android.permission.INTERNET" />
   <!-- Platform HttpEngine (API 34+) reads the active network on its CronetInit thread. -->
   <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+  <!-- navigator.vibrate and a gamepad's vibrationActuator (Rumble.java). -->
+  <uses-permission android:name="android.permission.VIBRATE" />
   <uses-feature android:name="android.hardware.gamepad" android:required="false" />
   <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
   <uses-feature android:name="android.hardware.vulkan.version" android:version="0x00401000" android:required="true" />
   <application android:label="ThreeRT" android:theme="@style/Theme" android:icon="@drawable/icon" android:roundIcon="@drawable/icon"
       android:allowBackup="false" android:usesCleartextTraffic="false" android:extractNativeLibs="true"
       android:hardwareAccelerated="true">
+    <!-- Holds the GPU's clock under ray traced projects (GpuClock.java). -->
+    <uses-native-library android:name="libOpenCL.so" android:required="false"/>
+    <service android:name=".GpuClock" android:exported="false" android:process=":clock"/>
     <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="sensorLandscape"
        android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize|uiMode|density">
       <intent-filter>

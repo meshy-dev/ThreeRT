@@ -9,8 +9,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAX_VERTS: usize = 300_000;
-const MAX_INDICES: usize = 600_000;
+const MAX_VERTS: usize = 600_000;
+const MAX_INDICES: usize = 1_200_000;
 const MAX_ATTRS: usize = 16;
 const BUDGET: u64 = 32 << 20;
 // A level made up of many small meshes can exceed 512 index streams

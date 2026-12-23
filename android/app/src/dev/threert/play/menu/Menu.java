@@ -256,7 +256,7 @@ public final class Menu implements DisplayManager.DisplayListener {
         try {
             focus = new JSONObject(focus.toString()).put("index", index).put("slug", slug);
         } catch (JSONException ignored) {}
-        if (mode == Mode.LIBRARY) host.send(json("catalog", "catalog", catalog.shown(), "selected", slug));
+        if (mode == Mode.LIBRARY) host.send(json("catalog", "catalog", catalog.shown(), "selected", slug, "covers", catalog.missingCovers()));
         for (MenuView v : views()) v.catalogChanged();
     }
 
@@ -356,7 +356,7 @@ public final class Menu implements DisplayManager.DisplayListener {
         try {
             focus = new JSONObject(focus.toString()).put("index", index).put("slug", slug);
         } catch (JSONException ignored) {}
-        if (mode == Mode.LIBRARY) host.send(json("catalog", "catalog", catalog.shown(), "selected", slug));
+        if (mode == Mode.LIBRARY) host.send(json("catalog", "catalog", catalog.shown(), "selected", slug, "covers", catalog.missingCovers()));
         for (MenuView v : views()) v.catalogChanged();
     }
 

@@ -147,8 +147,8 @@ public sealed class LibraryView
         if (project.Web is { } web) actions.Children.Add(UI.Button("Web preview", Glyph.Link, Kind.Ghost, () => Open(web)));
         actions.Margin = new Thickness(0, 4, 0, 0);
         var text = UI.V(10, badges, name, summary, actions);
-        if (!Library.IsInstalled(project) && !Library.Installs.ContainsKey(project.Id) && project.Size is { } size)
-            text.Children.Add(UI.Text(size.Line, 11, false, Ink.Bone2, mono: true));
+        if (!Library.Installs.ContainsKey(project.Id) && (Library.IsInstalled(project) ? project.UpdateLine : project.Size?.Line) is { } size)
+            text.Children.Add(UI.Text(size, 11, false, Ink.Bone2, mono: true));
         text.VerticalAlignment = VerticalAlignment.Bottom;
         text.Margin = new Thickness(28);
         g.Children.Add(text);
@@ -171,7 +171,7 @@ public sealed class LibraryView
         }
         if (Library.Admit(project.Id) is { Ok: false } refused) return UI.Badge(refused.Badge, Tone.Warn);
         Button b;
-        if (Library.IsInstalled(project)) b = UI.Button("Play", Glyph.Play, Kind.Primary, () => window.Start(project));
+        if (Library.IsInstalled(project)) b = UI.Button(project.Updates ? "Update and play" : "Play", project.Updates ? Glyph.Down : Glyph.Play, Kind.Primary, () => window.Start(project));
         else if (project.FilesUrl == null) return UI.Badge("No package published yet", Tone.Warn);
         else b = UI.Button("Download and play", Glyph.Down, Kind.Primary, () => window.Start(project));
         if (wide) b.HorizontalAlignment = HorizontalAlignment.Stretch;
@@ -265,6 +265,8 @@ public sealed class LibraryView
         var left = UI.V(12, name, UI.Text(subtitle, 14, false, Ink.Mute), summary);
         if (project?.Renderer == "hybrid")
             left.Children.Add(Notice("Hybrid ray tracing: three.js draws the picture, the GPU's ray queries trace shadows, reflections and indirect light. Toggle it with Ctrl+Shift+T while playing.", Tone.Plain));
+        if (project?.Problem is { } problem)
+            left.Children.Add(Notice($"The published version can't be opened here. {problem}" + (Library.IsInstalled(project) ? ". Play opens the installed copy." : ""), Tone.Warn));
         if (Library.Installs.TryGetValue(id, out var install) && install.Failure != null) left.Children.Add(Notice(install.Failure, Tone.Fault));
         // Why it can't be played here, or how it plays when not the PC's own way (android/INPUT.md).
         var admission = Library.Admit(id);
@@ -286,10 +288,10 @@ public sealed class LibraryView
             right.Children.Add(PlayButton(project, true));
             right.Children.Add(LinkLine(Glyph.Branch, project.Repo, project.Page));
             if (project.Web != null) right.Children.Add(LinkLine(Glyph.Link, "Web preview (no ray tracing)", project.Web));
-            if (!Library.IsInstalled(project) && !Library.Installs.ContainsKey(project.Id) && project.Size is { } size)
-                right.Children.Add(UI.Text(size.Line, 11, false, Ink.Bone2, mono: true));
+            if (!Library.Installs.ContainsKey(project.Id) && (Library.IsInstalled(project) ? project.UpdateLine : project.Size?.Line) is { } size)
+                right.Children.Add(UI.Text(size, 11, false, Ink.Bone2, mono: true));
             var disk = Library.IsInstalled(project) ? project.Bytes : project.Size?.Disk;
-            right.Children.Add(Facts([("Renderer", project.Renderer == "hybrid" ? "Hybrid ray tracing" : "three.js WebGPU"), ("Version", project.Version ?? "–"),
+            right.Children.Add(Facts([("Renderer", project.Renderer == "hybrid" ? "Hybrid ray tracing" : "three.js WebGPU"), ("Version", (Library.IsInstalled(project) ? project.InstalledVersion : project.Version) ?? "–"),
                 ("Download", project.Size?.Download ?? "–"), ("On disk", disk is { } b ? Format.Bytes(b) : "–")]));
             if (Library.IsInstalled(project)) right.Children.Add(UI.Button("Remove download", null, Kind.Ghost, () => Library.Uninstall(project.Id), inset: true));
             if (!project.Featured) right.Children.Add(UI.Button("Remove from library", null, Kind.Ghost, () => { Library.Remove(project); window.Home(); }, inset: true));

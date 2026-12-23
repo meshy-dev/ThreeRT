@@ -48,7 +48,11 @@ public sealed class Project
     public string? Installed { get; set; }
     public Uri? InstalledUrl { get; set; }
     public long? Bytes { get; set; }
-    /// The published package's download and disk sizes (Library.Measure).
+    /// The installed package's own version: Version is the repository's, which can be ahead.
+    public string? InstalledVersion { get; set; }
+    /// The package the publisher has now (Library.Check).
+    public Published? Published { get; set; }
+    /// The published package's download and disk sizes (Library.Check).
     public PackageSize? Size { get; set; }
     public bool Featured { get; set; }
     /// What each way of playing it needs (threert.json `input`; android/INPUT.md). null: it declares none, and plays
@@ -69,6 +73,14 @@ public sealed class Project
             return url;
         }
     }
+
+    /// A package other than the installed one is published. Play brings it in.
+    bool Behind => Published is { } now && now.Url == FilesUrl && now.Digest != Installed;
+    /// Why the published package cannot be opened here, if so. An installed copy still plays.
+    [System.Text.Json.Serialization.JsonIgnore] public string? Problem => Behind ? Published!.Problem : null;
+    [System.Text.Json.Serialization.JsonIgnore] public bool Updates => Installed != null && Behind && Problem == null;
+    /// "12 MB update", under Play.
+    [System.Text.Json.Serialization.JsonIgnore] public string? UpdateLine => Updates && Published!.Download > 0 ? Format.Bytes(Published.Download) + " update" : null;
 
     public Project Copy() => (Project)MemberwiseClone();
 
@@ -127,13 +139,17 @@ public sealed class Library
 
     public List<Title> Titles { get; } = [];
     public List<Project> Projects { get; private set; } = [];
-    /// Pictures: a catalog cover's bytes, a bundled file, or a poster's address.
+    /// Pictures, as files: a bundled one, or the kept copy of a project's poster.
     public Dictionary<string, string> Covers { get; } = new();
     public Dictionary<string, Install> Installs { get; } = new();
     public string? Problem { get; private set; }
     /// Something in the library changed (on the UI thread).
     public event Action? Changed;
     readonly Dictionary<string, JsonObject> entries = new();
+    /// Manifests, posters and files.json, each kept with its validators (Published.cs).
+    readonly Revalidated listing = new(Path.Combine(Paths.Support, "listing"), Http.Client);
+    readonly RefreshClock clock = new();
+    bool refreshing;
     Microsoft.UI.Dispatching.DispatcherQueue? ui;
 
     static string Page => Path.Combine(Program.Resources, "page");
@@ -145,14 +161,29 @@ public sealed class Library
         ui = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
         LoadCatalog();
         LoadProjects();
-        _ = RefreshAndMeasure();
+        Wake();
     }
 
-    async Task RefreshAndMeasure()
+    /// The library is on screen (launch, back to the app, back from a game): asks the publishers what changed, unless it
+    /// just did. Never during a game, which has the network and the GPU to itself. On the UI thread.
+    public async void Wake()
     {
-        await Refresh();
-        foreach (var p in Projects.ToList()) if (!IsInstalled(p)) await Measure(p.Id);
+        if (refreshing || Playing || !clock.Due(DateTime.UtcNow)) return;
+        refreshing = true;
+        var reached = false;
+        try
+        {
+            reached = (await Task.WhenAll(Projects.Select(p => Refresh(p.Id)).ToList())).Any(ok => ok);
+            SaveProjects();
+            Notify();
+        }
+        catch (Exception e) { Log.Write("Refresh: " + e.Message); }
+        clock.Finished(reached, DateTime.UtcNow);
+        refreshing = false;
+        await Sweep();
     }
+
+    static bool Playing => MainWindow.Current?.Playing == true;
 
     void Notify()
     {
@@ -221,11 +252,20 @@ public sealed class Library
         var edinburgh = ThreeRT.Project.Edinburgh();
         var i = list.FindIndex(p => p.Id.Equals(edinburgh.Id, StringComparison.OrdinalIgnoreCase));
         if (i >= 0) { list[i].Featured = true; list[i].Input ??= edinburgh.Input; } else list.Insert(0, edinburgh);
-        foreach (var p in list) if (p.Installed != null) p.InstalledUrl ??= p.FilesUrl;
+        foreach (var p in list)
+        {
+            if (p.Installed == null) continue;
+            p.InstalledUrl ??= p.FilesUrl;
+            // Installed before the two versions were kept apart: the package says its own.
+            if (p.InstalledVersion == null) try { p.InstalledVersion = PackageFiles.Parse(File.ReadAllBytes(FilesCopy(p))).Version; } catch { }
+        }
         Projects = list;
+        foreach (var p in list) if (p.Poster != null && listing.Kept(p.Poster) != null) Covers[p.Id] = listing.File(p.Poster);
+        // The app's own picture is for a first launch without a network, never in place of the publisher's.
         var featured = Path.Combine(Program.Resources, "featured", "edinburghrt.jpg");
-        if (File.Exists(featured)) Covers[edinburgh.Id] = featured;
-        foreach (var p in list) if (!Covers.ContainsKey(p.Id) && p.Poster != null) Covers[p.Id] = p.Poster;
+        if (File.Exists(featured)) Covers.TryAdd(list.First(p => p.Featured).Id, featured);
+        // Posters were kept here before `listing`.
+        try { Directory.Delete(Path.Combine(Paths.Support, "pictures"), true); } catch { }
     }
 
     void SaveProjects()
@@ -269,67 +309,138 @@ public sealed class Library
         Apply(manifest, p);
         var i = Projects.FindIndex(q => q.Id.Equals(p.Id, StringComparison.OrdinalIgnoreCase));
         if (i >= 0) Projects[i] = p; else Projects.Add(p);
-        if (!Covers.ContainsKey(p.Id) && p.Poster != null) Covers[p.Id] = p.Poster;
         SaveProjects();
         Notify();
+        _ = RefreshPoster(p.Id);
         return p;
     }
 
+    /// The whole listing is the manifest's: a field its author removed goes here too.
     static void Apply(JsonObject m, Project p)
     {
-        if (J.S(m["name"]) is { Length: > 0 } name) p.Name = name;
-        if (J.S(m["description"]) is { } d) p.Summary = d;
-        if (J.S(m["renderer"]) is { } r) p.Renderer = r;
-        else if (m["renderer"] is JsonObject) p.Renderer = "webgpu";
-        if (J.S(m["package"]) is { } pkg) p.Package = pkg;
-        if (J.S(m["web"]) is { } web) p.Web = web;
-        if (J.S(m["version"]) is { } v) p.Version = v;
-        if (m["input"] is JsonObject input) p.Input = (JsonObject)input.DeepClone();
-        if (J.I(m["resolution"]) is { } res) p.Resolution = res;
-        if (J.S(m["poster"]) is { } poster)
-            p.Poster = poster.StartsWith("https://") ? poster : $"https://raw.githubusercontent.com/{p.Repo}/HEAD/" + poster.Trim('/');
+        p.Name = J.S(m["name"]) is { Length: > 0 } name ? name : p.Repo.Split('/').Last();
+        p.Summary = J.S(m["description"]) ?? "";
+        p.Renderer = J.S(m["renderer"]) ?? "webgpu";
+        p.Package = J.S(m["package"]);
+        p.Web = J.S(m["web"]);
+        p.Version = J.S(m["version"]);
+        p.Input = (m["input"] as JsonObject)?.DeepClone() as JsonObject;
+        p.Resolution = J.I(m["resolution"]);
+        p.Poster = J.S(m["poster"]) is { } poster
+            ? poster.StartsWith("https://") ? poster : $"https://raw.githubusercontent.com/{p.Repo}/HEAD/" + poster.Trim('/')
+            : null;
     }
 
-    static async Task<JsonObject> FetchManifest(string repo)
+    static string ManifestUrl(string repo) => $"https://raw.githubusercontent.com/{repo}/HEAD/threert.json";
+
+    async Task<JsonObject> FetchManifest(string repo)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, $"https://raw.githubusercontent.com/{repo}/HEAD/threert.json");
-        request.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoCache = true };
-        using var response = await Http.Client.SendAsync(request);
-        var status = (int)response.StatusCode;
-        if (status == 404) throw new Failure($"github.com/{repo} has no threert.json at its root");
-        if (status != 200) throw new Failure($"GitHub answered HTTP {status} for {repo}");
-        try { return JsonNode.Parse(await response.Content.ReadAsStringAsync()) as JsonObject ?? throw new Failure("not an object"); }
-        catch (Exception e) { throw new Failure($"{repo}'s threert.json is not valid: {e.Message}"); }
+        try { return (JsonObject)JsonNode.Parse((await listing.Check(ManifestUrl(repo), 1 << 20, Revalidated.IsJson)).Data)!; }
+        catch (Revalidated.Status s) { throw new Failure(s.Code == 404 ? $"github.com/{repo} has no threert.json at its root" : $"GitHub answered HTTP {s.Code} for {repo}"); }
     }
 
-    /// Fresh manifests for every project (quietly: the library works offline).
-    public async Task Refresh()
+    /// One project: its manifest, then what the manifest names. Quietly: what is kept stays when nobody answers.
+    async Task<bool> Refresh(string id)
     {
-        foreach (var p in Projects.ToList())
+        if (Project(id) is not { } p) return false;
+        var reached = false;
+        try
         {
-            try
-            {
-                var m = await FetchManifest(p.Repo);
-                var i = Projects.FindIndex(q => q.Id == p.Id);
-                if (i < 0) continue;
-                var q = Projects[i].Copy();
-                Apply(m, q);
-                Projects[i] = q;
-                if (!Covers.ContainsKey(q.Id) && q.Poster != null) Covers[q.Id] = q.Poster;
-            }
-            catch { }
+            var m = await FetchManifest(p.Repo);
+            reached = true;
+            var i = Projects.FindIndex(q => q.Id == p.Id);
+            if (i < 0) return true;
+            var q = Projects[i].Copy();
+            Apply(m, q);
+            Projects[i] = q;
         }
-        SaveProjects();
-        Notify();
+        catch { }
+        await RefreshPoster(p.Id);
+        await Check(p.Id);
+        return reached;
+    }
+
+    async Task RefreshPoster(string id)
+    {
+        if (Project(id)?.Poster is not { } url || !url.StartsWith("https://")) return;
+        try
+        {
+            await listing.Check(url, 16 << 20, Thumbs.Opens, 30);
+            // The manifest may have named another picture meanwhile. Thumbs reads the file again when it changed.
+            if (Project(id)?.Poster != url) return;
+            Covers[id] = listing.File(url);
+            Notify();
+        }
+        catch { }
     }
 
     public void Remove(Project p)
     {
         if (p.Featured) return;
+        Release(p);
         Projects.RemoveAll(q => q.Id == p.Id);
         try { File.Delete(FilesCopy(p)); } catch { }
+        foreach (var url in new[] { ManifestUrl(p.Repo), p.Poster, p.FilesUrl?.AbsoluteUri }) if (url != null) listing.Forget(url);
+        Covers.Remove(p.Id);
         SaveProjects();
         Notify();
+        _ = Sweep();
+    }
+
+    // ---- Downloaded files nothing uses any more ----------------------------------------------
+
+    /// Files of packages that were replaced or removed since the app started (Retention).
+    HashSet<string> released = [];
+    int commits;
+    /// What the bundled Meshy Land titles pin: their files stay for playing offline.
+    static readonly Lazy<HashSet<string>?> bundled = new(() =>
+    {
+        try
+        {
+            var all = new HashSet<string>();
+            foreach (var plan in Directory.GetFiles(Path.Combine(Page, "plans"), "*.json"))
+            {
+                if (Retention.Digests(File.ReadAllBytes(plan)) is not { } found) return null;
+                all.UnionWith(found);
+            }
+            return all;
+        }
+        catch { return null; }
+    });
+
+    /// The installed package of `p` is about to be replaced or removed.
+    void Release(Project p)
+    {
+        commits++;
+        try { if (Retention.Digests(File.ReadAllBytes(FilesCopy(p))) is { } files) released.UnionWith(files); } catch { }
+    }
+
+    bool Busy => Playing || Installs.Values.Any(i => i.Failure == null);
+
+    /// Deletes downloaded files no package names (Retention). An update used to leave the files it replaced forever.
+    async Task Sweep()
+    {
+        if (Busy) return;
+        var (gone, at) = (released.ToHashSet(), commits);
+        var remove = await Task.Run(() =>
+        {
+            try
+            {
+                if (bundled.Value is not { } titles) return null;
+                var named = titles.ToHashSet();
+                foreach (var copy in Directory.GetFiles(Paths.Packages, "*.files.json"))
+                {
+                    if (Retention.Digests(File.ReadAllBytes(copy)) is not { } files) return null;
+                    named.UnionWith(files);
+                }
+                return Retention.Removable(new DirectoryInfo(Paths.Blobs).EnumerateFiles().Select(f => (f.Name, f.LastWriteTimeUtc)), named, gone, DateTime.UtcNow);
+            }
+            catch { return null; }
+        });
+        // Deleting happens on the UI thread, where installs start: none began, and no package changed, since the look.
+        if (remove == null || Busy || at != commits) return;
+        foreach (var sha in remove) try { File.Delete(Blobs.Path(sha)); } catch { }
+        released = [];
     }
 
     public bool IsInstalled(Project p) => p.Installed != null && File.Exists(FilesCopy(p));
@@ -350,6 +461,7 @@ public sealed class Library
             if (Project(id) is not { } current || current.FilesUrl != filesUrl || current.Installed != p.Installed) return;
             if (Hash.Hex(data) == p.Installed)
             {
+                current.Published = new Published { Url = filesUrl, Digest = p.Installed, Version = p.InstalledVersion, Checked = DateTime.UtcNow };
                 if (Installs.TryGetValue(id, out var old) && old.Failure != null) { Installs.Remove(id); Notify(); }
                 return;
             }
@@ -424,6 +536,7 @@ public sealed class Library
             catch { cancel.Cancel(); throw; }
             if (Project(id) is not { } current || current.FilesUrl != filesUrl || current.Installed != p.Installed)
                 throw new Failure("The project changed during this download. Please try again.");
+            Release(p);
             files.Commit(FilesCopy(p), Blobs.Has);
             var i = Projects.FindIndex(q => q.Id == id);
             if (i >= 0)
@@ -432,12 +545,14 @@ public sealed class Library
                 q.Installed = digest;
                 q.InstalledUrl = filesUrl;
                 q.Bytes = files.Total;
-                if (files.Version != null) q.Version = files.Version;
+                q.InstalledVersion = files.Version;
+                q.Published = new Published { Url = filesUrl, Digest = digest, Version = files.Version, Checked = DateTime.UtcNow };
                 Projects[i] = q;
             }
             SaveProjects();
             Installs.Remove(id);
             Notify();
+            await Sweep();
         }
         catch (Exception e)
         {
@@ -447,30 +562,38 @@ public sealed class Library
         }
     }
 
-    /// Measures the published package of a project (PackageSize), once per files.json: one request when it has not
-    /// changed, a HEAD per file when it has. Quietly: without a network the library shows no size.
-    public async Task Measure(string id)
+    /// Asks for the project's published files.json: whether it is the installed package, whether this client can open it,
+    /// and what a download of it moves. One request when it has not changed. `measure`: the sizes of an installed, current
+    /// package too, for its page.
+    public async Task Check(string id, bool measure = false)
     {
-        if (Project(id)?.FilesUrl is not { } filesUrl || !measuring.Add(id)) return;
+        if (Project(id) is not { FilesUrl: { } filesUrl } p || !measuring.Add(id)) return;
         try
         {
-            using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            using var request = new HttpRequestMessage(HttpMethod.Get, filesUrl);
-            request.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoCache = true };
-            using var response = await Http.Client.SendAsync(request, cancel.Token);
-            if ((int)response.StatusCode != 200) return;
-            var data = await response.Content.ReadAsByteArrayAsync(cancel.Token);
-            var files = PackageFiles.Parse(data);
+            var data = (await listing.Check(filesUrl.AbsoluteUri, 8 << 20, Revalidated.IsJson)).Data;
             var digest = Hash.Hex(data);
-            if (Project(id)?.Size?.Digest == digest) return;
-            var size = await Probe(files, filesUrl, digest);
+            var now = new Published { Url = filesUrl, Digest = digest, Checked = DateTime.UtcNow };
+            var size = p.Size;
+            try
+            {
+                var files = PackageFiles.Parse(data);
+                now.Version = files.Version;
+                if (size?.Digest != digest && (measure || digest != p.Installed)) size = await Probe(files, filesUrl, digest);
+                now.Download = files.Files.DistinctBy(f => f.Value.Sha256).Where(f => !Blobs.Has(f.Value.Sha256))
+                    .Sum(f => size?.Digest == digest && size.Files.TryGetValue(f.Key, out var n) ? n : f.Value.Bytes);
+            }
+            catch (Failure e) { now.Problem = e.Message; }
+            // An install that finished meanwhile knows better.
             var i = Projects.FindIndex(q => q.Id == id);
-            if (i < 0) return;
-            var p = Projects[i].Copy();
-            p.Size = size;
-            Projects[i] = p;
+            if (i < 0 || Projects[i].FilesUrl != filesUrl || Projects[i].Installed != p.Installed) return;
+            var before = Projects[i];
+            var q = before.Copy();
+            q.Size = size;
+            q.Published = now;
+            Projects[i] = q;
             SaveProjects();
-            Notify();
+            // The page asks when it is shown, and is shown again when this says so: only for something new.
+            if (before.Published?.Digest != digest || before.Published?.Url != filesUrl || before.Size != size || before.Problem != q.Problem) Notify();
         }
         catch { }
         finally { measuring.Remove(id); }
@@ -497,20 +620,23 @@ public sealed class Library
         return new PackageSize { Digest = digest, Transfer = sizes.Values.Sum(), Disk = files.Total, Exact = exact, Files = new(sizes) };
     }
 
-    /// Removes a project's downloaded files (blobs no other package lists stay until the cache is cleared).
+    /// Removes a project's downloaded files, except those another package lists too.
     public void Uninstall(string id)
     {
         var i = Projects.FindIndex(q => q.Id == id);
         if (i < 0) return;
+        Release(Projects[i]);
         try { File.Delete(FilesCopy(Projects[i])); } catch { }
         var q = Projects[i].Copy();
         q.Installed = null;
         q.InstalledUrl = null;
         q.Bytes = null;
+        q.InstalledVersion = null;
         Installs.Remove(id);
         Projects[i] = q;
         SaveProjects();
         Notify();
+        _ = Sweep();
     }
 
     /// What the page needs to open an installed project.
@@ -536,10 +662,14 @@ public sealed class Library
         if ((files.Input ?? p.Input) is { } input) game["input"] = input.DeepClone();
         if (files.Hybrid != null) game["hybrid"] = files.Hybrid.DeepClone();
         if (files.HybridV2 != null) game["hybridV2"] = files.HybridV2.DeepClone();
+        var package = About(files.About, "GitHub", filesUrl.AbsoluteUri);
+        // Whether this copy is the published one, for the compatibility report.
+        if (p.Published is { } now && now.Url == p.FilesUrl)
+            package["published"] = new JsonObject { ["digest"] = now.Digest, ["version"] = now.Version, ["problem"] = now.Problem, ["checked"] = now.Checked.ToString("s") + "Z" };
         var origin = new Uri($"https://{filesUrl.Host}/");
         return new Launch(p.Id, p.Name, game, index, renderer, new Resources.Scope.Package(origin, new Uri(filesUrl, ".")), pins, files.Resolution ?? p.Resolution ?? 0)
         {
-            Bytes = files.Total, Package = About(files.About, "GitHub", filesUrl.AbsoluteUri),
+            Bytes = files.Total, Package = package,
         };
     }
 
@@ -562,7 +692,7 @@ public sealed class Library
     {
         Blobs.Clear();
         Http.ClearCache();
-        Projects = Projects.Select(p => { var q = p.Copy(); q.Installed = null; q.InstalledUrl = null; q.Bytes = null; return q; }).ToList();
+        Projects = Projects.Select(p => { var q = p.Copy(); q.Installed = null; q.InstalledUrl = null; q.InstalledVersion = null; q.Bytes = null; return q; }).ToList();
         try { Directory.Delete(Paths.Packages, true); } catch { }
         SaveProjects();
         Notify();

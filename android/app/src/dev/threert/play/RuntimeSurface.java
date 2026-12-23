@@ -25,7 +25,10 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
     private final Metrics metrics;
     private final boolean pipeline;
     private final FrameBudget budget;
+    private final SteadyPace steady;
     private final GameHints hints;
+    private GpuClock.Client clock;
+    private final Rumble rumble;
     private final int presentation;
     private boolean timestamps;
     // Surface callbacks on the UI thread carry the actual negotiated size.
@@ -42,9 +45,10 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
         this.library=!boot.has("game");
         pipeline=!library&&!"stock".equals(boot.optString("tune"));
         JSONObject game=boot.optJSONObject("game");
-        resources=library ? null : "app".equals(game.optString("slug"))
-            ? new Resources(new BundledFiles(a.getAssets(),boot.optString("devServer",null)))
-            : game.has("package") ? new Resources(new PackageFiles(a.projects.blobs,game))
+        boolean app=!library&&"app".equals(game.optString("slug"));
+        resources=library ? null
+            : game.has("package") ? new Resources(app?new PackageFiles(a.getAssets(),a.getApplicationInfo().sourceDir,game):new PackageFiles(a.projects.blobs,game))
+            : app ? new Resources(new BundledFiles(a.getAssets(),boot.optString("devServer",null)))
             : new Resources(a,a.getCacheDir(),game);
         if(resources!=null) {
             resources.setProgress(stage->a.runOnUiThread(()->{
@@ -55,19 +59,21 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
             }));
         }
         metrics=new Metrics(a,boot);
+        rumble=boot.optBoolean("rumble")?new Rumble(a):null;
         lastHeight=boot.optInt("initialHeight",720);
         JSONObject dev=boot.optJSONObject("deviceProfile");
         boolean highTier=dev!=null&&DeviceProfile.HIGH.equals(dev.optString("tier"));
         budget=boot.optBoolean("adaptive")?new FrameBudget(
             boot.optInt("resolution"),lastHeight,boot.optInt("targetFps"),
             boot.optInt("minNormalHeight",324),highTier):null;
+        steady=boot.optInt("frameRate")>0?new SteadyPace(boot.optInt("frameRate")):null;
         presentation=switch(boot.optString("presentation")){
             case "timed"->4;
             case "late"->5;
             case "manual","vote"->0;
             default->-1;
         };
-        hints=(budget==null&&!pipeline)?null:new GameHints(a,budget!=null&&!"manual".equals(boot.optString("presentation")));
+        hints=(budget==null&&steady==null&&!pipeline)?null:new GameHints(a,budget!=null&&!"manual".equals(boot.optString("presentation")));
         if(library)getHolder().setSizeFromLayout();
         else {
             int height=budget==null?boot.optInt("resolution",720):lastHeight;
@@ -141,7 +147,10 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
                     if(!live)budget.reset();
                     hints.target(budget.target());
                 }else{
-                    hints.target(60);
+                    // Told that the page may take most of its period, Android lowers the clocks until it does, and
+                    // the next busy frame is late. A traced page asks for the highest ones.
+                    if(steady==null)hints.target(60);
+                    else hints.target(boot.optInt("frameRate"),SteadyPace.work(boot.optInt("frameRate")));
                 }
             }
             if (!started){
@@ -151,20 +160,24 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
                 put(config,"cacheDir",activity.getCodeCacheDir().getAbsolutePath());
                 if(!library && !boot.optBoolean("benchmark"))
                     put(config,"databaseDir",activity.getNoBackupFilesDir().getAbsolutePath());
-                put(config,"gpuTiming",boot.optBoolean("benchmark")||budget!=null);
-                put(config,"gpuPasses",boot.optBoolean("profile"));
+                put(config,"gpuTiming",boot.optBoolean("benchmark")||budget!=null||boot.optBoolean("gpuTiming"));
+                put(config,"renderWorker",boot.optBoolean("renderWorker"));
+                put(config,"gpuPasses",boot.optBoolean("profile")||boot.optBoolean("gpuPasses"));
                 check(NativeHost.start(surface,w,h,scale,config.toString(),asset(activity,"runtime.js"),
                     library?asset(activity,"ui.js"):null,null,null));
                 started=true;
+                if(boot.optBoolean("gpuClock"))clock=new GpuClock.Client(activity).start();
                 if(!library) {
                     if(boot.optBoolean("optimize"))check(NativeHost.eval(asset(activity,"portable.js"),"portable.js"));
                     JSONObject game=boot.optJSONObject("game");
                     String id=game.optString("slug");
-                    boolean project=id.equals("open")||id.equals("app");
                     String renderer=game.optString("renderer");
                     // A GitHub project's package gets three.js from the app (docs/PROJECTS.md): with ThreeRT's
                     // ray-traced lighting for "hybrid" (three-hybrid.ts), as on the Mac and iPhone.
                     boolean pkg=game.has("package");
+                    boolean project=!pkg&&(id.equals("open")||id.equals("app"));
+                    if (Development.ENABLED && boot.optBoolean("phases")) check(NativeHost.eval(asset(activity,"phases.js"),"phases.js"));
+                    if (Development.ENABLED && boot.has("script")) check(NativeHost.eval(boot.optString("script").getBytes(java.nio.charset.StandardCharsets.UTF_8),"script.js"));
                     if (pkg && renderer.equals("hybrid")) check(NativeHost.eval(asset(activity,"three-hybrid.js"),"three-hybrid.js"));
                     else if (id.equals("showcase") || project || pkg || renderer.equals("webgl") || game.has("rendererRequirements")) {
                         check(NativeHost.eval(asset(activity,"three.js"),"three.js"));
@@ -212,6 +225,7 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
         // Exclude an in-flight frame immediately. Only the owner may resume
         // after processing the queued interruption, even on a fast app switch.
         if(value)paused=true;
+        if(value&&rumble!=null)rumble.stop();
             owner.post(()->guard(()->{
             if(hints!=null){
                 if(budget!=null)budget.reset();
@@ -241,12 +255,14 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
     }
     void dispose() {
         disposed=true;
+        if(rumble!=null)rumble.stop();
         NativeHost.waker.compareAndSet(wakeSignal,null);
         getHolder().removeCallback(this);
         if(resources!=null) resources.close();
         owner.post(()->{
             if(queued) Choreographer.getInstance().removeFrameCallback(this);
             if(hints!=null)hints.close();
+            if(clock!=null)clock.stop();
             if(started) { NativeHost.stop(); started=false; }
             NativeHost.sink.remove();
         });
@@ -261,12 +277,12 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
         if(disposed) return;
         owner.post(()->guard(()->{
             if(!started) return;
-            // A large package file: the native side reads it (PackageFiles).
+            // A large package file, or its part of the APK: the native side reads it (PackageFiles).
             String file=info.optString("file",null);
             if(file!=null){
                 JSONObject event=parse(info.toString());
                 event.remove("file");
-                check(NativeHost.eventFile(event.toString(),file));
+                check(NativeHost.eventFile(event.toString(),file,info.optLong("offset"),info.optLong("length",-1)));
             }else check(NativeHost.event(info.toString(),data));
             pending=2;
             request();
@@ -285,11 +301,8 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
                 });
                 break;
             case "abort": if(resources!=null) resources.abort(msg.optInt("id"));break;
-            case "storage":
-                if(!library && !boot.optBoolean("benchmark") && msg.optString("value").length()<1_048_576)
-                    activity.store.edit().putString(boot.optString("url"),msg.optString("value")).apply();
-                break;
-            case "passes": metrics.passes(msg);break;
+            case "passes": metrics.passes(msg);if(boot.optBoolean("gpuPasses"))Development.log(activity,raw);break;
+            case "rumble": if(rumble!=null&&!paused)rumble.play(msg);break;
             case "optimizer": metrics.optimizerAttached=boot.optBoolean("optimize");break;
             case "activity": metrics.activity(msg);break;
             case "presentation":
@@ -384,11 +397,12 @@ final class RuntimeSurface extends SurfaceView implements SurfaceHolder.Callback
             if(pipeline)request();
             // A delayed Choreographer callback may refer to the same physical
             // refresh as the previous one. Never simulate or count it twice.
-            if(timeNanos<=lastTick || budget!=null&&!budget.due(timeNanos)){request();return;}
+            if(timeNanos<=lastTick || budget!=null&&!budget.due(timeNanos) || steady!=null&&!steady.due(timeNanos,hints.modeHz())){request();return;}
             lastTick=timeNanos;
-            long deadline=budget==null||budget.target()!=30||!timestamps?0:
+            long deadline=!timestamps?0:steady!=null?steady.shown(hints.modeHz()):budget==null||budget.target()!=30?0:
                 FrameBudget.presentationTime(budget.displaySlot(timeNanos),hints.modeHz(),presentation<0?budget.lead():presentation);
-            check(NativeHost.frame(timeNanos,deadline,stats));
+            check(NativeHost.frame(steady!=null?steady.slot():timeNanos,deadline,stats));
+            if(boot.optBoolean("frameLog"))Development.log(activity,"{\"type\":\"frame\",\"t\":"+timeNanos+",\"stats\":"+java.util.Arrays.toString(stats)+"}");
             if(budget!=null&&stats[0]==0)budget.idle(timeNanos);
             if(!library && boot.optBoolean("companion"))
                 activity.frameSample(timeNanos,stats,lastHeight,hints==null?-1:hints.thermalStatus());

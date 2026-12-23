@@ -45,6 +45,13 @@ lights (EdinburghRT's avatar with ray tracing off). With the change, the page ge
 pipeline (`webgpu/src/js.rs` reports it as a validation error, the scope three.js watches) and everything else keeps
 drawing. Other results of pipeline creation still map as upstream.
 
+## The compacted size of a BLAS on Adreno
+
+`vkCmdCopyQueryPoolResults` writes a zero for `VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR` on the Adreno 740
+(driver 0676.53), while `vkGetQueryPoolResults` has the right size. `Device::acceleration_structure_compact_size`
+(`src/lib.rs`, `src/dynamic/device.rs`, `src/vulkan/device.rs`) asks for it on the host. wgpu-core calls it when the
+buffer holds a zero. Backends without such a query answer `None`.
+
 ## Bounded image acquisition on Windows
 
 The Vulkan window host opts into `Surface::set_acquire_budget` after each configuration.

@@ -635,6 +635,8 @@ pub(crate) struct Tracker {
     pub textures: TextureTracker,
 
     pub blas_s: BlasTracker,
+    /// The BLASes of each bound TLAS, as of the submission.
+    pub bound_blas_s: StatelessTracker<Vec<Arc<resource::Blas>>>,
     pub tlas_s: StatelessTracker<resource::Tlas>,
     pub views: StatelessTracker<resource::TextureView>,
 
@@ -664,6 +666,7 @@ impl Tracker {
             buffers: BufferTracker::new(ordered_buffer_usages),
             textures: TextureTracker::new(ordered_texture_usages),
             blas_s: BlasTracker::new(),
+            bound_blas_s: StatelessTracker::new(),
             tlas_s: StatelessTracker::new(),
             views: StatelessTracker::new(),
             bind_groups: StatelessTracker::new(),

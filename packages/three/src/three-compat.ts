@@ -106,6 +106,15 @@ export interface RayScene extends ReconstructionAPI {
   profileHybrid?(pass: object): void;
   prepareShader?(descriptor: { code: string; label: string }): Promise<GPUShaderModule>;
   vertexInputLimit?(shader: string): number;
+  /** The triangles of several meshes, split into chunks that lie apart in space. */
+  readonly chunks?: {
+    add(positions: Float32Array, index: Uint16Array | Uint32Array | null): boolean;
+    sort(limit: number): number;
+    size(chunk: number): number;
+    /** Nine coordinates and an origin, mesh << 20 | triangle, for every triangle of a chunk. */
+    take(chunk: number, positions: Float32Array, origins: Uint32Array): boolean;
+    end(): void;
+  };
   retain?(slot: number): void;
   /** Mark a run of unchanged copies and return the highest slot visited. */
   retainRange?(slots: Int32Array, start: number, end: number): number;
@@ -216,6 +225,25 @@ export function mapShadowGraphs(
     if (renderer._getShadowNodes !== graphs) return;
     if (own) renderer._getShadowNodes = original;
     else Reflect.deleteProperty(renderer, "_getShadowNodes");
+  };
+}
+
+/** Whether a draw does without the shadow map that its material could read. */
+export type SkipsMap = (light: T.Light, frame: T.NodeFrame) => boolean;
+/** Of every pass in use. */
+export const mapSkips = new Set<SkipsMap>();
+const skippable = new WeakSet<T.Node>();
+
+/** Leave a light's shadow map alone for the draws that skip it. A node that returns false from updateBefore is asked
+ * again by the next draw, so that the first one which needs the map renders it. */
+export function skippableMap(node: T.Node) {
+  if (skippable.has(node)) return;
+  skippable.add(node);
+  const shadow = node as T.Node & { light: T.Light };
+  const update = shadow.updateBefore;
+  shadow.updateBefore = function (frame) {
+    for (const skips of mapSkips) if (skips(shadow.light, frame)) return false;
+    return update.call(this, frame);
   };
 }
 

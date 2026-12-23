@@ -51,7 +51,7 @@ export class Reconstruction {
   private attachments?: AttachmentResolve;
   private upscale?: TemporalUpscale;
   private readonly device: GPUDevice;
-  private readonly budget: ViewBudget;
+  readonly budget: ViewBudget;
   private readonly timer?: ViewTimer;
   private readonly dynamic: boolean;
   private readonly output = new THREE.StorageTexture();
@@ -272,8 +272,8 @@ export class Reconstruction {
     this.frame++;
     if (attachments) {
       if (request && this.prepared?.method === "temporal") {
-        attachments.present(renderer,undefined,request.display.texture);
-      } else attachments.present(renderer,request?.display);
+        attachments.present(renderer,dx,dy,undefined,request.display.texture);
+      } else attachments.present(renderer,dx,dy,request?.display);
       if (request) request.complete = this.prepared?.method === "temporal" ? "motion" : "provider";
     } else this.quad.render(renderer);
   }

@@ -5,6 +5,7 @@ import { sourceGraph } from "./hybrid-source.ts";
 import {
   packNormal,
   createReceiver,
+  packReceiver,
   receiverRoughness,
   reflectionSurface,
   materialAlbedo,
@@ -20,7 +21,13 @@ type Entry = {
   version: number;
   material: THREE.MeshBasicNodeMaterial | THREE.MeshStandardNodeMaterial;
   origin?: THREE.Node | null;
+  /** A variant for one material goes with it. */
+  source?: THREE.Material;
+  release?: () => void;
 };
+
+/** Variants for single materials that are kept while nothing in the picture uses them. */
+const IDLE_MATERIALS = 64;
 
 // Three invokes these callbacks for every renderer.render/renderObject.
 // The geometry pass is internal: a second call can advance simulation,
@@ -158,7 +165,7 @@ export class NormalMaterials {
       const group = grouped ? mat : undefined;
       const width = uniform(1).onObjectUpdate(({ object }) => {
         const m = group ?? ((object as THREE.Mesh).material as THREE.MeshStandardMaterial);
-        return receiverRoughness(m);
+        return this.pane ? receiverRoughness(m) : packReceiver(m, object ?? undefined);
       });
       const n = flat ? normalWorldGeometry : negateOnBackSide(normalWorldGeometry);
       const metal = this.pane && uniform(0).onObjectUpdate(({ object }) => {
@@ -169,6 +176,11 @@ export class NormalMaterials {
       if (cutout || this.attachments) normal.outputNode = data;
       else normal.fragmentNode = data;
       this.entries.set(key, (entry = { frame: -1, view: -1, version: source.version, material: normal }));
+      if (variant !== base) {
+        entry.source = source;
+        entry.release = () => this.drop(key);
+        source.addEventListener("dispose", entry.release);
+      }
     }
     const normal = entry.material;
     if (this.cachePerFrame && entry.view === this.view) return normal;
@@ -233,16 +245,28 @@ export class NormalMaterials {
 
   end(retained?: ReadonlySet<THREE.Material>) {
     this.cachePerFrame = false;
-    for (const [key, entry] of this.entries) {
+    const idle: [number | string, Entry][] = [];
+    for (const item of this.entries) {
+      const [key, entry] = item;
       if ((typeof key === "string" || key >= 48) && this.frame - entry.frame > 1 && !retained?.has(entry.material)) {
-        entry.material.dispose();
-        this.entries.delete(key);
+        idle.push(item);
       }
     }
+    // Whoever left the picture often comes back, and building the material again takes longer than a frame has left.
+    if (idle.length <= IDLE_MATERIALS) return;
+    idle.sort((a, b) => a[1].frame - b[1].frame);
+    for (const [key] of idle.slice(0, idle.length - IDLE_MATERIALS)) this.drop(key);
+  }
+
+  private drop(key: number | string) {
+    const entry = this.entries.get(key);
+    if (!entry) return;
+    entry.source?.removeEventListener("dispose", entry.release!);
+    entry.material.dispose();
+    this.entries.delete(key);
   }
 
   dispose() {
-    for (const entry of this.entries.values()) entry.material.dispose();
-    this.entries.clear();
+    for (const key of [...this.entries.keys()]) this.drop(key);
   }
 }

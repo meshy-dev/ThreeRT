@@ -73,6 +73,7 @@ pub struct TriangleMesh {
     // Draw offsets in elements, relative to first_index for indexed
     // geometry or first_vertex for non-indexed geometry.
     parts: Vec<(u32, Size)>,
+    compactable: bool,
     compacted: bool,
     position_mode: BuildMode,
 }
@@ -98,6 +99,7 @@ impl TriangleMesh {
         Self {
             handle,
             parts,
+            compactable: usage == MeshUsage::Compactable,
             compacted: false,
             position_mode: if usage == MeshUsage::Deforming {
                 BuildMode::Update
@@ -132,6 +134,11 @@ impl TriangleMesh {
             .iter()
             .map(|(_, s)| u64::from(s.index_count.unwrap_or(s.vertex_count) / 3))
             .sum()
+    }
+
+    /// Built so that a compact copy can replace it, and not replaced yet.
+    pub fn compactable(&self) -> bool {
+        self.compactable && !self.compacted
     }
 
     pub fn compacted(&self) -> bool {
@@ -238,6 +245,14 @@ impl RayScene {
             0,
             wgpu::AccelerationStructureInstanceFlags::empty(),
         ));
+    }
+
+    /// The instance in `slot`, if any, now refers to `blas`: its mesh was compacted or replaced.
+    pub fn rebind(&mut self, slot: usize, blas: &Blas) {
+        if let Some(i) = self.top[slot].as_ref() {
+            let (transform, record, mask) = (i.transform, i.custom_data, i.mask);
+            self.place(slot, blas, transform, record, mask);
+        }
     }
 
     pub fn remove(&mut self, slot: usize) {

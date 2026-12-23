@@ -64,11 +64,12 @@ test("only material light edits cut history when scene and material rows share a
     t.after(() => { Reflect.deleteProperty(globalThis, "GPUBufferUsage"); });
   }
   const device = {
-    limits: { maxStorageBufferBindingSize: 4096 },
+    limits: { maxStorageBufferBindingSize: 2 ** 27 },
     createBuffer: ({size}: {size: number}) => ({size}),
     queue: { writeBuffer() {} },
   } as unknown as GPUDevice;
   const lists = new MaterialLights();
+  const view = new T.PerspectiveCamera();
   const p = new Float32Array(regionStart + regionFloats);
   const lamp = new T.PointLight(0xffffff, 10, 5);
   const privateLight = new T.AmbientLight();
@@ -79,7 +80,7 @@ test("only material light edits cut history when scene and material rows share a
     if (node) { lists.add(a); lists.add(b); }
     lists.bind(panel, node);
     if (sceneLight) lists.scene.push(lamp);
-    lists.finishScene([], p);
+    lists.finishScene([], p, view);
     const bytes = lists.rows.bytes ? lists.rows.upload(device) : 0;
     return [lists.materialChanged, bytes > 0];
   }

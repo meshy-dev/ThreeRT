@@ -292,8 +292,6 @@ fn install_sys(c: Ctx, sys: Value) {
         Ok(v)
     }));
     def("locale", c.function(|c, _, _| Ok(c.str("en-US"))));
-    def("storageGet", c.function(|c, _, _| Ok(c.null())));
-    def("storageSet", c.function(|c, _, _| Ok(c.undefined())));
     def("resource", c.function(|c, _, _| Ok(c.null())));
     for name in ["navigate", "shell"] {
         def(name, c.function(|c, _, _| Ok(c.undefined())));
@@ -373,6 +371,7 @@ fn setup_realm(o: &Opts) -> Result<jsc::Context, i32> {
     canvas2d::install(c, native);
     #[cfg(not(windows))]
     net::install(c, native);
+    audio::install(c, native);
     path_host::install(c, native);
     c.global().set(
         c,

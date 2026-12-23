@@ -35,7 +35,7 @@ let reported = "";
 // The native menu draws the same prints as the tiles. The boot lists the covers
 // it lacks; it asks for them one at a time, from just after the first draw, so
 // start-up never waits and the library still only renders when something changes.
-const covers = [...(host.__boot.covers ?? [])];
+let covers = [...(host.__boot.covers ?? [])];
 function nextCover() {
   const slug = covers.shift();
   if (!slug) return;
@@ -52,7 +52,11 @@ host.__shellEvent = event => {
   if (event.type === "layout" && event.dual !== !!boot.dual) rebuild({ dual: event.dual });
   else if (event.type === "catalog") {
     rebuild({ catalog: event.catalog });
-    decodeCovers(event.catalog.coverImages).then(fresh => { if (fresh) rebuild({}); });
+    decodeCovers(event.catalog.coverImages).then(fresh => {
+      if (fresh) rebuild({});
+      // Posters that came or changed: the menu dropped its old prints of them.
+      if (event.covers?.length) { covers = [...event.covers]; nextCover(); }
+    });
   }
   // Touch mode drops the controller glyphs from the buttons: lay them out again.
   else if (event.type === "input") rebuild({ input: { capabilities: event.capabilities, mode: event.mode } });

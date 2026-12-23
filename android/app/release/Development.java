@@ -8,4 +8,7 @@ final class Development {
     static WebLayer reference(MainActivity a,JSONObject boot){
         throw new UnsupportedOperationException("Development benchmark unavailable");
     }
+    static void configure(MainActivity a,JSONObject boot){}
+    static boolean offline(android.content.Intent intent){return false;}
+    static void log(android.content.Context c,String line){}
 }

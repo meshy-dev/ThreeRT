@@ -3,15 +3,12 @@ import {
   clearcoatNormalView, clearcoatRoughness, normalView, positionViewDirection,
   renderGroup, roughness, uniform, vec3, wgslFn,
 } from "three/tsl";
+import { LoopedLights, localSource, loops, type LightLoop, type Solid, type TracedShadow } from "./hybrid-light-loop.ts";
 import { sourceRadius } from "./hybrid-lights.ts";
 import type { Builder } from "./three-compat.ts";
 
 type Direct = Parameters<T.LightsNode["setupDirectLight"]>[2];
 type Reflected = Parameters<T.LightingModel["direct"]>[0]["reflectedLight"];
-
-function localSource(light: T.Light | null): light is T.PointLight | T.SpotLight {
-  return light?.constructor === T.PointLight || light?.constructor === T.SpotLight;
-}
 
 // Average the isotropic GGX distribution over a disk in projected half-vector
 // space. Return the ratio to the point-light distribution so the original
@@ -68,10 +65,7 @@ class DiskLights extends T.LightsNode {
   }
 
   override setupDirectLight(builder: T.NodeBuilder, node: T.Node, data: Direct) {
-    const { lightingModel, reflectedLight } = builder.context as {
-      lightingModel: T.PhysicalLightingModel;
-      reflectedLight: Reflected;
-    };
+    const { lightingModel } = builder.context as { lightingModel: T.PhysicalLightingModel };
     if (!(node instanceof T.AnalyticLightNode) || !localSource(node.light) ||
         lightingModel.constructor !== T.PhysicalLightingModel || lightingModel.anisotropy || lightingModel.retroreflection) {
       return super.setupDirectLight(builder, node, data);
@@ -79,23 +73,31 @@ class DiskLights extends T.LightsNode {
 
     const light = node.light;
     const radius = uniform(0).setGroup(renderGroup).onRenderUpdate(() => sourceRadius(light, this.fallback));
-    const vector = node.getLightVector(builder) as T.Node<"vec3">;
-    const half = (data.lightDirection as T.Node<"vec3">).add(positionViewDirection).normalize();
-    const weight = (width: Scalar, n: T.Node<"vec3">) => diskWeight(
-      width.pow2(), n.dot(half).saturate(), positionViewDirection.dot(half).saturate(),
-      n.dot(positionViewDirection), vector.dot(vector), radius);
-
-    // Capture only this source's two specular contributions. Keep shared
-    // accumulators on the original model and avoid mutating its light list.
-    const coat = lightingModel.clearcoatSpecularDirect as T.Node<"vec3"> | null;
-    const model: T.PhysicalLightingModel = coat ? Object.create(lightingModel) : lightingModel;
-    const coatTerm = coat ? vec3(0).toVar() : null;
-    if (coatTerm) model.clearcoatSpecularDirect = coatTerm;
-    const directSpecular = vec3(0).toVar();
-    model.direct({ ...data, lightNode: node, reflectedLight: { ...reflectedLight, directSpecular } }, builder);
-    (reflectedLight.directSpecular as T.Node<"vec3">).addAssign(directSpecular.mul(weight(roughness, normalView)));
-    if (coat && coatTerm) coat.addAssign(coatTerm.mul(weight(clearcoatRoughness, clearcoatNormalView)));
+    addDisk(builder, data, node.getLightVector(builder) as T.Node<"vec3">, radius, node);
   }
+}
+
+// One light of a finite radius, for a standard lighting model.
+function addDisk(builder: T.NodeBuilder, data: Direct, vector: T.Node<"vec3">, radius: Scalar, lightNode: T.Node) {
+  const { lightingModel, reflectedLight } = builder.context as {
+    lightingModel: T.PhysicalLightingModel;
+    reflectedLight: Reflected;
+  };
+  const half = (data.lightDirection as T.Node<"vec3">).add(positionViewDirection).normalize();
+  const weight = (width: Scalar, n: T.Node<"vec3">) => diskWeight(
+    width.pow2(), n.dot(half).saturate(), positionViewDirection.dot(half).saturate(),
+    n.dot(positionViewDirection), vector.dot(vector), radius);
+
+  // Capture only this source's two specular contributions. Keep shared
+  // accumulators on the original model and avoid mutating its light list.
+  const coat = lightingModel.clearcoatSpecularDirect as T.Node<"vec3"> | null;
+  const model: T.PhysicalLightingModel = coat ? Object.create(lightingModel) : lightingModel;
+  const coatTerm = coat ? vec3(0).toVar() : null;
+  if (coatTerm) model.clearcoatSpecularDirect = coatTerm;
+  const directSpecular = vec3(0).toVar();
+  model.direct({ ...data, lightNode, reflectedLight: { ...reflectedLight, directSpecular } }, builder);
+  (reflectedLight.directSpecular as T.Node<"vec3">).addAssign(directSpecular.mul(weight(roughness, normalView)));
+  if (coat && coatTerm) coat.addAssign(coatTerm.mul(weight(clearcoatRoughness, clearcoatNormalView)));
 }
 
 // A diagnostic view for the camera pass. Zero the standard direct
@@ -120,16 +122,25 @@ class HideDirectSpecular extends T.LightsNode {
   }
 }
 
+// In a loop there is no light to name.
+const NO_LIGHT = { light: {}, shadowNode: null } as unknown as T.Node;
+function addPoint(builder: T.NodeBuilder, data: Direct) {
+  const { lightingModel, reflectedLight } = builder.context as { lightingModel: T.LightingModel; reflectedLight: Reflected };
+  lightingModel.direct({ ...data, lightNode: NO_LIGHT, reflectedLight }, builder);
+}
+
 // The camera's highlight settings. The radius is absent without finite lights.
 export type DirectHighlights = {
   radius?: number;
   visible: boolean;
+  /** Point and spot lights in one loop instead of a copy of the BRDF for each. */
+  loop?: { of(list: T.LightsNode): LightLoop; shadow: TracedShadow; solid?: Solid };
   filter?: { filterMaterial(material: T.Material): void };
 };
 
 // Resolve the light graph of one material as its lighting starts. The light
 // list stays shared with the other materials and cameras.
-export function directLights(builder: Builder, lights: T.LightsNode, { radius, visible, filter }: DirectHighlights) {
+export function directLights(builder: Builder, lights: T.LightsNode, { radius, visible, loop, filter }: DirectHighlights) {
   const m = builder.material as T.MeshPhysicalNodeMaterial & T.MeshPhysicalMaterial;
   const model = (builder.context as { lightingModel?: T.LightingModel }).lightingModel;
   if (filter && model) {
@@ -147,6 +158,16 @@ export function directLights(builder: Builder, lights: T.LightsNode, { radius, v
     return lights;
   const list = lights.getLights();
   if (!visible) return new HideDirectSpecular().setLights(list);
+  if (loop && model?.constructor === T.PhysicalLightingModel && list.some(loops)) {
+    const { anisotropy, retroreflection } = model as T.PhysicalLightingModel;
+    const looped = new LoopedLights(), disk = radius !== undefined && !anisotropy && !retroreflection;
+    looped.loop = loop.of(lights);
+    looped.shadow = loop.shadow;
+    looped.solid = loop.solid;
+    looped.kind = disk ? "disk" : "";
+    looped.add = (b, data, vector, size) => disk ? addDisk(b, data, vector, size, NO_LIGHT) : addPoint(b, data);
+    return looped.setLights(list.filter(light => !loops(light)));
+  }
   if (radius === undefined || !list.some(localSource)) return lights;
   const local = new DiskLights();
   local.fallback = radius;

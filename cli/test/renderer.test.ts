@@ -8,7 +8,7 @@ import { runInNewContext } from "node:vm";
 import { createHash } from "node:crypto";
 import { zipSync, strToU8 } from "fflate";
 import { build } from "esbuild";
-import { threeGlobals } from "../src/bundle.ts";
+import { stageIdentity, threeGlobals } from "../src/bundle.ts";
 import { packageProject } from "../src/package.ts";
 import { catalogEntry } from "../../tools/renderer-entry.ts";
 import { entryDigest, loadManifest, nativeHostDigest, stagedApp, type AppManifest } from "../src/manifest.ts";
@@ -152,6 +152,27 @@ test("a downloadable package keeps its renderer mode and guards the entire game 
   assert.ok("sideEffect" in context && "entered" in context);
   writeFileSync(join(root, "main.ts"), "export default 1;");
   await assert.rejects(packageProject(root, app), /entry must be the game itself/);
+});
+
+test("a ray traced Android app is staged as its package, with what the shell shows of it", async t => {
+  const root = mkdtempSync(join(tmpdir(), "threert-app-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "art"));
+  writeFileSync(join(root, "main.ts"), "globalThis.entered = true;");
+  writeFileSync(join(root, "art/icon.png"), "icon");
+  writeFileSync(join(root, "art/front.png"), "splash");
+  const app: AppManifest = { ...project, resolution: 1080, renderer: "hybrid", icon: "art/icon.png",
+    splash: { image: "art/front.png", background: "#070a12", fit: "cover" } };
+  const { out } = await packageProject(root, app, { release: true, out: join(root, "staged") });
+  stageIdentity(root, app, out);
+  const read = (name: string) => readFileSync(join(out, name), "utf8");
+  assert.equal(read("icon.png"), "icon");
+  assert.equal(read("splash.png"), "splash");
+  assert.equal(JSON.parse(read("files.json")).renderer, "hybrid");
+  const staged = JSON.parse(read("app.json"));
+  assert.equal(staged.id, app.id);
+  assert.deepEqual(staged.splash, { image: "splash.png", background: "#070a12", fit: "cover" });
+  assert.ok(existsSync(join(out, "game.js")));
 });
 
 test("stage requirements from the actual desktop, Android and iOS package, reject mismatched scripts", () => {

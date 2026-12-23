@@ -2,6 +2,8 @@ package dev.threert.play;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.graphics.*;
+import android.util.Base64;
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
@@ -29,12 +31,25 @@ final class Projects {
     static final String SOURCE = "github";
     private static final long MAX_FILE = 1L << 30;
     private static final String INSTALLED_URL = "installedUrl:";
+    /** What the publisher had when last asked: {url, digest, version, problem, behind, checked}. */
+    private static final String PUBLISHED = "published:";
     private static final String AGENT = "ThreeRT (Android; arm64)";
     private final SharedPreferences store;
     final File root, blobs;
+    /** A development launch that opens only what is on the device (Development.offline). */
+    volatile boolean offline;
     private final ExecutorService work = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "ThreeRT projects"); t.setDaemon(true); return t;
     });
+    /** Asking publishers what changed has its own thread: opening a project never waits for a slow server. */
+    private final ExecutorService watch = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "ThreeRT listing"); t.setDaemon(true); return t;
+    });
+    /** Manifests, posters and files.json, each kept with its validators. */
+    private final Listing listing;
+    private final Listing.Clock clock = new Listing.Clock();
+    /** Files of packages replaced since the app started (Listing.removable). Only on `work`. */
+    private final Set<String> released = new HashSet<>();
 
     interface Listener {
         void progress(String message);
@@ -47,6 +62,11 @@ final class Projects {
         root = new File(c.getFilesDir(), "packages");
         blobs = new File(root, "blobs");
         blobs.mkdirs();
+        listing = new Listing(new File(c.getFilesDir(), "listing"), uri -> {
+            HttpURLConnection http = ResourceClient.openHttps(uri);
+            http.setRequestProperty("User-Agent", AGENT);
+            return http;
+        });
     }
 
     static boolean is(JSONObject game) { return game != null && SOURCE.equals(game.optString("source")) && game.has("repo"); }
@@ -101,7 +121,100 @@ final class Projects {
             for (int i = at; i < games.length(); i++) next.put(games.opt(i));
             put(out, "games", next);
         }
+        JSONObject images = out.optJSONObject("coverImages");
+        if (images == null) put(out, "coverImages", images = new JSONObject());
+        games = out.optJSONArray("games");
+        for (int i = 0; i < games.length(); i++) {
+            JSONObject g = games.optJSONObject(i);
+            if (!is(g)) continue;
+            // The publisher's poster. The app's own picture is for a first launch without a network.
+            URI poster = poster(g.optString("repo"), g.optString("poster"));
+            if (poster != null) {
+                try { put(images, g.optString("slug"), "data:image/jpeg;base64," + Base64.encodeToString(java.nio.file.Files.readAllBytes(print(poster).toPath()), Base64.NO_WRAP)); }
+                catch (IOException none) { /* Not here yet. */ }
+            }
+            JSONObject now = published(g.optString("repo"));
+            if (now != null && now.optBoolean("behind") && now.optString("problem").isEmpty() && filesCopy(g.optString("repo")).isFile()) put(g, "badge", "Update");
+        }
         return out;
+    }
+
+    private JSONObject published(String repo) {
+        String text = store.getString(PUBLISHED + repo, null);
+        return text == null ? null : parse(text);
+    }
+
+    /** A threert.json `poster`: relative to the repository or an https address. */
+    private static URI poster(String repo, String poster) {
+        if (poster.isEmpty()) return null;
+        try {
+            URI uri = URI.create(poster.startsWith("https://") ? poster
+                : "https://raw.githubusercontent.com/" + repo + "/HEAD/" + poster.replaceFirst("^/+", ""));
+            return "https".equals(uri.getScheme()) && uri.getHost() != null ? uri : null;
+        } catch (IllegalArgumentException e) { return null; }
+    }
+
+    /** The poster as the library draws it: catalog.json carries covers inside it, so they stay small. */
+    private File print(URI poster) { return new File(listing.file(poster).getPath() + ".cover"); }
+
+    private static Bitmap decode(byte[] data) {
+        BitmapFactory.Options o = new BitmapFactory.Options();
+        o.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(data, 0, data.length, o);
+        if (o.outWidth <= 0 || o.outHeight <= 0) return null;
+        o.inJustDecodeBounds = false;
+        o.inSampleSize = 1;
+        while (o.outWidth / (o.inSampleSize * 2) >= 640 && o.outHeight / (o.inSampleSize * 2) >= 320) o.inSampleSize *= 2;
+        return BitmapFactory.decodeByteArray(data, 0, data.length, o);
+    }
+
+    private boolean refreshPoster(URI uri) throws IOException {
+        Listing.Answer answer = listing.check(uri, 16 << 20, 20000, data -> decode(data) != null);
+        File print = print(uri);
+        if (!answer.changed() && print.isFile()) return false;
+        Bitmap art = decode(answer.data());
+        if (art == null) return false;
+        // Wide enough for the 512 × 256 tile and as tall.
+        double scale = Math.min(1, Math.max(640.0 / art.getWidth(), 320.0 / art.getHeight()));
+        Bitmap small = Bitmap.createScaledBitmap(art, (int) Math.round(art.getWidth() * scale), (int) Math.round(art.getHeight() * scale), true);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        small.compress(Bitmap.CompressFormat.JPEG, 88, out);
+        Listing.write(print, out.toByteArray());
+        return true;
+    }
+
+    /** Whether the installed package is the published one, and whether this client can open what is published. */
+    private boolean checkPackage(String repo, String source) throws Exception {
+        File copy = filesCopy(repo);
+        if (!copy.isFile() || source.isEmpty()) return false;
+        URI files = new PackageUpdate.Sources(source, null).files(false);
+        byte[] raw = listing.check(files, 8 << 20, 8000, data -> new JSONObject(new String(data, StandardCharsets.UTF_8)).length() > 0).data();
+        JSONObject plan = new JSONObject(new String(raw, StandardCharsets.UTF_8));
+        String digest = sha256(raw), problem = "";
+        try { PackageUpdate.requireFormat(plan.opt("format")); renderer(plan, "webgpu"); } catch (IOException e) { problem = e.getMessage(); }
+        boolean behind = !digest.equals(sha256(java.nio.file.Files.readAllBytes(copy.toPath())));
+        JSONObject before = published(repo);
+        store.edit().putString(PUBLISHED + repo, json("url", files.toString(), "digest", digest, "version", plan.optString("version"),
+            "problem", problem, "behind", behind, "checked", java.time.Instant.now().toString()).toString()).apply();
+        return before == null ? behind : before.optBoolean("behind") != behind || !before.optString("problem").equals(problem);
+    }
+
+    /** Deletes downloaded files no installed package names. An update used to leave the files it replaced forever.
+     * Runs on `work`, where packages are downloaded and committed. */
+    private void sweep() {
+        File[] copies = root.listFiles((d, name) -> name.endsWith(".files.json")), files = blobs.listFiles();
+        if (copies == null || files == null) return;
+        Set<String> named = new HashSet<>();
+        for (File copy : copies) {
+            try {
+                byte[] plan = java.nio.file.Files.readAllBytes(copy.toPath());
+                new JSONObject(new String(plan, StandardCharsets.UTF_8));
+                named.addAll(Listing.digests(plan));
+            } catch (Exception unreadable) { return; }
+        }
+        long now = System.currentTimeMillis();
+        for (File f : files) if (Listing.removable(f.getName(), f.lastModified(), named, released, now)) f.delete();
+        released.clear();
     }
 
     /** A threert.json's fields onto a library entry. */
@@ -109,7 +222,7 @@ final class Projects {
         if (!m.optString("name").isEmpty()) put(g, "title", m.optString("name"));
         String about = m.optString("description");
         if (!about.isEmpty()) { put(g, "hint", about); put(g, "description", about); }
-        for (String k : new String[]{"package", "web", "version"}) if (!m.optString(k).isEmpty()) put(g, k, m.optString(k));
+        for (String k : new String[]{"package", "web", "version", "poster"}) if (!m.optString(k).isEmpty()) put(g, k, m.optString(k));
         String mode = m.optJSONObject("renderer") == null ? m.optString("renderer") : "webgpu";
         if (!mode.isEmpty()) put(g, "renderer", mode);
         if (m.optInt("resolution") > 0) put(g, "resolution", m.optInt("resolution"));
@@ -155,32 +268,50 @@ final class Projects {
         return labels;
     }
 
-    /** Fresh manifests for every project, quietly: the library works offline. Runs `changed` on success. */
-    void refresh(JSONObject catalog, Runnable changed) {
+    /**
+     * The library is on screen (launch, back to the app, back from a game): asks every project's publisher what changed,
+     * unless it just did, quietly: the library works offline. Runs `changed` when something did.
+     */
+    void wake(JSONObject catalog, Runnable changed) {
+        if (!clock.start(System.currentTimeMillis())) return;
         List<String> repos = new ArrayList<>();
         JSONArray games = catalog.optJSONArray("games");
         for (int i = 0; games != null && i < games.length(); i++) if (is(games.optJSONObject(i))) repos.add(games.optJSONObject(i).optString("repo"));
         for (Iterator<String> it = stored().keys(); it.hasNext(); ) { String r = it.next(); if (!repos.contains(r)) repos.add(r); }
-        work.execute(() -> {
-            boolean any = false;
+        watch.execute(() -> {
+            boolean any = false, reached = false;
             for (String repo : repos) {
-                try { any |= save(repo, manifest(repo)); } catch (Exception e) { trace("Project " + repo + " " + e); }
+                try { any |= save(repo, manifest(repo)); reached = true; } catch (Exception e) { trace("Project " + repo + " " + e); }
+                any |= follow(repo);
             }
+            clock.finished(reached, System.currentTimeMillis());
             if (any && changed != null) changed.run();
+            work.execute(this::sweep);
         });
+    }
+
+    /** What the project's manifest names: its poster and its package. True when the library shows something else now. */
+    private boolean follow(String repo) {
+        JSONObject m = stored().optJSONObject(repo);
+        if (m == null) return false;
+        boolean any = false;
+        URI poster = poster(repo, m.optString("poster"));
+        try { any = poster != null && refreshPoster(poster); } catch (Exception e) { trace("Poster " + repo + " " + e); }
+        try { any |= checkPackage(repo, m.optString("package")); } catch (Exception e) { trace("Package " + repo + " " + e); }
+        return any;
     }
 
     /** Reads a repository's threert.json and adds (or updates) the project. `done` gets null or the reason it failed. */
     void add(String repo, java.util.function.Consumer<String> done) {
-        work.execute(() -> {
-            try { save(repo, manifest(repo)); done.accept(null); }
+        watch.execute(() -> {
+            try { save(repo, manifest(repo)); follow(repo); done.accept(null); }
             catch (Exception e) { done.accept(e.getMessage() == null ? e.toString() : e.getMessage()); }
         });
     }
 
     private synchronized boolean save(String repo, JSONObject m) {
         JSONObject keep = new JSONObject();
-        for (String k : new String[]{"name", "description", "renderer", "package", "web", "version", "build",
+        for (String k : new String[]{"name", "description", "renderer", "package", "web", "version", "build", "poster",
                 "resolution", "input", "controls", "guide", "companion"})
             if (m.has(k)) put(keep, k, m.opt(k));
         JSONObject all = stored();
@@ -197,8 +328,13 @@ final class Projects {
     }
 
     private JSONObject manifest(String repo) throws IOException {
-        byte[] body = get(URI.create("https://raw.githubusercontent.com/" + repo + "/HEAD/threert.json"), 1 << 20, 8000);
-        if (body == null) throw new IOException("github.com/" + repo + " has no threert.json at its root");
+        byte[] body;
+        try {
+            body = listing.check(URI.create("https://raw.githubusercontent.com/" + repo + "/HEAD/threert.json"), 1 << 20, 8000,
+                data -> new JSONObject(new String(data, StandardCharsets.UTF_8)).length() > 0).data();
+        } catch (Listing.Status s) {
+            throw new IOException(s.code == 404 ? "github.com/" + repo + " has no threert.json at its root" : "GitHub answered HTTP " + s.code + " for " + repo);
+        }
         try { return new JSONObject(new String(body, StandardCharsets.UTF_8)); }
         catch (JSONException e) { throw new IOException(repo + "'s threert.json is not valid: " + e.getMessage()); }
     }
@@ -226,7 +362,10 @@ final class Projects {
         String repo = game.optString("repo"), title = game.optString("title", repo);
         String key = INSTALLED_URL + repo;
         var sources = new PackageUpdate.Sources(game.optString("package"), store.getString(key, null));
+        Set<String> before = new HashSet<>();
+        try { before = Listing.digests(java.nio.file.Files.readAllBytes(filesCopy(repo).toPath())); } catch (IOException first) { /* Not installed. */ }
         JSONObject ready = PackageUpdate.open(filesCopy(repo), cancelled, () -> {
+            if (offline) throw new IOException("Offline");
             URI files = sources.files(false);
             byte[] data = get(files, 8 << 20, 8000);
             if (data == null) throw new IOException("No package at " + files);
@@ -234,7 +373,23 @@ final class Projects {
         }, (raw, cached) -> preparePlan(game, sources.files(cached), title, raw, cached, cancelled, l),
            warning -> { trace(warning); l.progress(warning); });
         // The returned launch is the committed candidate or the working cached copy.
-        store.edit().putString(key, ready.getJSONObject("package").getString("files")).apply();
+        SharedPreferences.Editor edit = store.edit().putString(key, ready.getJSONObject("package").getString("files"));
+        JSONObject about = ready.getJSONObject("package").getJSONObject("about"), now = published(repo);
+        String digest = about.getString("digest");
+        if (ready.getJSONObject("package").optBoolean("fresh")) {
+            now = json("url", ready.getJSONObject("package").getString("files"), "digest", digest, "version", about.optString("version"),
+                "problem", "", "behind", false, "checked", java.time.Instant.now().toString());
+            edit.putString(PUBLISHED + repo, now.toString());
+        }
+        edit.apply();
+        // Whether this copy is the published one, for the compatibility report.
+        if (now != null) {
+            JSONObject said = json("digest", now.optString("digest"), "checked", now.optString("checked"));
+            for (String k : new String[]{"version", "problem"}) if (!now.optString(k).isEmpty()) put(said, k, now.optString(k));
+            put(about, "published", said);
+        }
+        released.addAll(before);
+        sweep();
         return ready;
     }
 
@@ -244,9 +399,7 @@ final class Projects {
         PackageUpdate.requireFormat(plan.opt("format"));
         String entry = plan.optString("entry");
         JSONObject modules = plan.optJSONObject("modules"), list = plan.optJSONObject("files");
-        String renderer = plan.optString("renderer", game.optString("renderer", "webgpu"));
-        if (!"webgpu".equals(renderer) && !"hybrid".equals(renderer) && !"webgl".equals(renderer))
-            throw new IOException("This package needs a newer ThreeRT (renderer " + renderer + ")");
+        String renderer = renderer(plan, game.optString("renderer", "webgpu"));
         if (list == null || modules == null || modules.optJSONObject(entry) == null || list.optJSONObject(entry) == null ||
             !modules.optJSONObject(entry).optString("sha256").equals(list.optJSONObject(entry).optString("sha256")))
             throw new IOException("The package's files.json has no matching plan for " + entry);
@@ -270,7 +423,16 @@ final class Projects {
         if (cached && !missing.isEmpty()) throw new IOException("The installed package is incomplete");
         if (!missing.isEmpty()) download(files, missing, total, title, cancelled, l);
         if (cancelled.get()) throw new InterruptedException();
-        // The entry the page opens: index.html beside files.json, the module plan, every file pinned.
+        JSONObject out = opened(game, plan, raw, files);
+        // The publisher answered just now: this package is the published one.
+        put(out.getJSONObject("package"), "fresh", !cached);
+        return out;
+    }
+
+    /** The entry the page opens: index.html beside files.json, the module plan, every file pinned. */
+    static JSONObject opened(JSONObject game, JSONObject plan, byte[] raw, URI files) {
+        String entry = plan.optString("entry");
+        JSONObject modules = plan.optJSONObject("modules"), list = plan.optJSONObject("files");
         JSONObject pins = new JSONObject();
         for (Iterator<String> it = list.keys(); it.hasNext(); ) {
             String path = it.next();
@@ -280,7 +442,7 @@ final class Projects {
         JSONObject out = parse(game.toString());
         applyInput(out, plan);
         put(out, "entry", entry);
-        put(out, "renderer", renderer);
+        put(out, "renderer", plan.optString("renderer", game.optString("renderer", "webgpu")));
         put(out, "revision", json("modules", modules));
         put(out, "playUrl", index.toString());
         // `about`: the package in its own words, for the compatibility report (Reports).
@@ -293,6 +455,13 @@ final class Projects {
         if (plan.optJSONObject("hybridV2") != null) put(out, "hybridV2", plan.optJSONObject("hybridV2"));
         if (!plan.optString("version").isEmpty()) put(out, "version", plan.optString("version"));
         return out;
+    }
+
+    private static String renderer(JSONObject plan, String fallback) throws IOException {
+        String renderer = plan.optString("renderer", fallback);
+        if (!"webgpu".equals(renderer) && !"hybrid".equals(renderer) && !"webgl".equals(renderer))
+            throw new IOException("This package needs a newer ThreeRT (renderer " + renderer + ")");
+        return renderer;
     }
 
     private void download(URI files, Map<String, JSONObject> missing, long total, String title, AtomicBoolean cancelled, Listener l) throws Exception {
@@ -449,7 +618,7 @@ final class Projects {
         File[] copies = root.listFiles((d, name) -> name.endsWith(".files.json"));
         for (int i = 0; copies != null && i < copies.length; i++) copies[i].delete();
         SharedPreferences.Editor edit = store.edit();
-        for (String key : store.getAll().keySet()) if (key.startsWith(INSTALLED_URL)) edit.remove(key);
+        for (String key : store.getAll().keySet()) if (key.startsWith(INSTALLED_URL) || key.startsWith(PUBLISHED)) edit.remove(key);
         edit.apply();
     }
 }

@@ -3152,6 +3152,23 @@ impl crate::Device for super::Device {
         }
     }
 
+    unsafe fn acceleration_structure_compact_size(
+        &self,
+        acceleration_structure: &super::AccelerationStructure,
+    ) -> Option<wgt::BufferAddress> {
+        let mut size = [0u64];
+        unsafe {
+            self.shared.raw.get_query_pool_results(
+                acceleration_structure.compacted_size_query?,
+                0,
+                &mut size,
+                vk::QueryResultFlags::TYPE_64,
+            )
+        }
+        .ok()?;
+        Some(size[0])
+    }
+
     unsafe fn destroy_acceleration_structure(
         &self,
         acceleration_structure: super::AccelerationStructure,

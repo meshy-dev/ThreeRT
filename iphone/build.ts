@@ -95,6 +95,8 @@ run("swiftc", ["-parse-as-library", "macos/ThreeRT/Input.swift", "macos/tests/ad
 run(join(out, "admission-test"), ["android/catalog/test/admission.tsv"]);
 run("swiftc", ["-parse-as-library", "macos/ThreeRT/PackageFiles.swift", "macos/tests/packages.swift", "-o", join(out, "package-test")]);
 run(join(out, "package-test"), []);
+run("swiftc", ["-parse-as-library", "macos/ThreeRT/PackageFiles.swift", "macos/ThreeRT/Published.swift", "macos/tests/content.swift", "-o", join(out, "content-test")]);
+run(join(out, "content-test"), []);
 run("swiftc", ["-parse-as-library", "macos/ThreeRT/Report.swift", "macos/tests/reports.swift", "-o", join(out, "report-test")]);
 run(join(out, "report-test"), []);
 run("xcodegen", ["generate", "--spec", join(here, "project.yml"), "--project", here, "--quiet"], { cwd: here, env });

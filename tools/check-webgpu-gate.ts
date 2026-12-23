@@ -6,7 +6,7 @@
 //   2. One-way Rust crate graph: `webgpu/` (`threert-webgpu` and `threert-webgpu-sample`) links
 //      zero path-tracer, denoiser, voxel, physics, QuickJS, or audio crates.
 //   3. Release stripped binary size budget for `threert-webgpu-sample` (macOS).
-//   4. Optional headless GPU smoke render (`--render`): renders the three.js r187 WebGPURenderer
+//   4. Optional headless GPU smoke render (`--render`): renders the three.js r188 WebGPURenderer
 //      sample scene and verifies a non-blank PNG is produced.
 //   5. With --render and a GPU adapter, check native pipeline promises and the
 //      Three.js post-processing path on a host built without ray queries.
@@ -35,6 +35,8 @@ const FORBIDDEN_CRATES = [
   "rquickjs",
   "rquickjs-core",
   "rquickjs-sys",
+  "threert-audio",
+  "web-audio-api",
   "symphonia",
   "cpal",
   "ureq",
@@ -45,11 +47,9 @@ const FORBIDDEN_CRATES = [
 ];
 
 // Budget for the release, fat-LTO, stripped `threert-webgpu-sample` native binary.
-// - macOS uses system CoreGraphics/CoreText/ImageIO (baseline 2.98 MiB → budget 4.50 MiB).
-// - Linux bundles pure-Rust tiny-skia + cosmic-text + image (budget 8.50 MiB; still zero path-tracer).
-const MAX_SAMPLE_BYTES = process.platform === "darwin"
-  ? Math.round(4.5 * 1024 * 1024)
-  : Math.round(8.5 * 1024 * 1024);
+// Skia and HarfBuzz's port are in it on every platform. macOS (6.35 MiB) decodes images with the system's ImageIO; Linux
+// (9.53 MiB) links decoders of its own.
+const MAX_SAMPLE_BYTES = Math.round((process.platform === "darwin" ? 7 : 10) * 1024 * 1024);
 
 function walkTs(dir: string): string[] {
   const out: string[] = [];

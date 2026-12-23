@@ -280,51 +280,32 @@ public static class UI
     }
 }
 
-/// Pictures from disk (the bundled covers), read once; and from the web (posters), kept on disk
-/// (%LOCALAPPDATA%\ThreeRT\pictures: the library has its pictures without a network) and fetched with the app's
-/// HTTP client.
+/// Pictures from disk: the bundled covers and the kept posters (Library), read again when the file changed.
 public static class Thumbs
 {
-    static readonly Dictionary<string, BitmapImage> loaded = new();
+    static readonly Dictionary<string, (DateTime At, BitmapImage Picture)> loaded = new();
 
-    public static BitmapImage? Source(string? source)
+    public static BitmapImage? Source(string? file)
     {
-        if (string.IsNullOrEmpty(source)) return null;
-        if (loaded.TryGetValue(source, out var b)) return b;
+        if (string.IsNullOrEmpty(file)) return null;
+        var at = System.IO.File.GetLastWriteTimeUtc(file);
+        if (loaded.TryGetValue(file, out var b) && b.At == at) return b.Picture;
         var bmp = new BitmapImage();
-        loaded[source] = bmp;
-        if (source.StartsWith("https://"))
-        {
-            var file = Kept(source);
-            if (System.IO.File.Exists(file)) Load(bmp, System.IO.File.ReadAllBytes(file));
-            _ = Refresh(source, file, bmp);
-        }
-        else
-        {
-            try { Load(bmp, System.IO.File.ReadAllBytes(source)); } catch { return null; }
-        }
+        try { Load(bmp, System.IO.File.ReadAllBytes(file)); } catch { return null; }
+        loaded[file] = (at, bmp);
         return bmp;
     }
 
-    static string Kept(string url)
-    {
-        var dir = System.IO.Path.Combine(Paths.Support, "pictures");
-        Directory.CreateDirectory(dir);
-        var hash = Hash.Hex(System.Text.Encoding.UTF8.GetBytes(url))[..32];
-        return System.IO.Path.Combine(dir, hash + System.IO.Path.GetExtension(new Uri(url).AbsolutePath));
-    }
-
-    /// The web's copy, when it differs from the one kept.
-    static async Task Refresh(string url, string file, BitmapImage bmp)
+    /// Whether this PC can show the picture: it is whole, and Windows has its codec (WebP is an optional one).
+    public static async Task<bool> Opens(byte[] bytes)
     {
         try
         {
-            var bytes = await Http.Client.GetByteArrayAsync(url);
-            if (System.IO.File.Exists(file) && System.IO.File.ReadAllBytes(file).AsSpan().SequenceEqual(bytes)) return;
-            await System.IO.File.WriteAllBytesAsync(file, bytes);
-            Load(bmp, bytes);
+            using var stream = new MemoryStream(bytes).AsRandomAccessStream();
+            var decoder = await Windows.Graphics.Imaging.BitmapDecoder.CreateAsync(stream);
+            return decoder.PixelWidth > 0 && decoder.PixelHeight > 0;
         }
-        catch { }
+        catch { return false; }
     }
 
     static void Load(BitmapImage bmp, byte[] bytes)

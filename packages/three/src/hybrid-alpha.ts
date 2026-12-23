@@ -223,13 +223,25 @@ fn nextOpaqueDistance(origin: vec3f, d: vec3f) -> f32 {
 // Thin sheets have no volumetric path length. Multiply the colored
 // transmittance of every accepted candidate. The product is independent of
 // BVH traversal order. Any opaque blocker still terminates the ray early.
-export function shadowQuery(candidates: boolean, tinted: boolean) {
-  return /* wgsl */ `
+export const shadowMaskWGSL = /* wgsl */ `
 // Three 8-bit instance masks fit exactly in a float. Candidate shading
 // still uses the logical shadow flag 1, independent of the TLAS bit.
 fn shadowMask(i: u32) -> u32 {
   return (u32(params.spotDirections[2].w) >> (i*8u)) & 255u;
 }
+// A lamp is a ball that shines from its surface. A ray towards a point of the disk through its centre ends there,
+// so that nothing within the ball, like the glass of a bulb, stands in the way. At the lamp it keeps the same
+// distance to other surfaces as at its origin.
+fn lampDistance(distance: f32, radius: f32, offset: vec2f) -> f32 {
+  let far = dot(offset, offset);
+  let along = distance * distance / (distance * distance + far);
+  return max(0.0, distance * sqrt(along) - sqrt(max(0.0, radius * radius - far * along)) - params.settings.x);
+}
+`;
+
+export function shadowQuery(candidates: boolean, tinted: boolean) {
+  return /* wgsl */ `
+${shadowMaskWGSL}
 fn lightVisibility(origin: vec3f, direction: vec3f, distance: f32, casterMask: u32) -> vec3f {
   var query: ray_query;
   ${tinted ? `

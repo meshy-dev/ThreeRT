@@ -250,7 +250,7 @@ impl Queue {
         let submission_closures = life_tracker.triage_submissions(submission_index);
 
         let mapping_closures = life_tracker.handle_mapping(snatch_guard);
-        let blas_closures = life_tracker.handle_compact_read_back();
+        let blas_closures = life_tracker.handle_compact_read_back(snatch_guard);
 
         let queue_empty = life_tracker.queue_empty();
 
@@ -1705,7 +1705,7 @@ impl Queue {
                         .and_then(|data| mem::take(&mut data.trace_commands));
 
                     let baked = match cmd_buf_data {
-                        Ok(cmd_buf_data) => {
+                        Ok(mut cmd_buf_data) => {
                             submission
                                 .command_index_guard
                                 .submission_as_builds
@@ -1713,7 +1713,7 @@ impl Queue {
                             let res = validate_command_buffer(
                                 command_buffer,
                                 self,
-                                &cmd_buf_data,
+                                &mut cmd_buf_data,
                                 &submission.snatch_guard,
                                 &mut submission.surface_textures,
                                 &mut used_surface_textures,
@@ -2279,7 +2279,7 @@ impl Queue {
 fn validate_command_buffer(
     command_buffer: &CommandBuffer,
     queue: &Queue,
-    cmd_buf_data: &crate::command::CommandBufferMutable,
+    cmd_buf_data: &mut crate::command::CommandBufferMutable,
     snatch_guard: &SnatchGuard,
     surface_textures: &mut FastHashMap<*const Texture, Arc<Texture>>,
     used_surface_textures: &mut track::TextureUsageScope,

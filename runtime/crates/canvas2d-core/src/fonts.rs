@@ -1,86 +1,527 @@
-//! Fonts shared by canvas text and the UI engine: bundled font registration, the CSS `font`
-//! shorthand, and CSS font matching on CoreText that behaves like Chrome on macOS.
-//!
-//! * Family lists are walked in order; the first family that exists supplies the *primary* font
-//!   (metrics, baselines). Characters it lacks fall back through the remaining families, then the
-//!   system (CoreText's per-character fallback, which is what Chrome calls too).
-//! * Faces within a family are chosen with the CSS Fonts 4 weight/style algorithm. Requests of
-//!   weight ≥ 600 that land on a lighter face get Chrome's synthetic bold (a Skia-style outline
-//!   stroke, see [`fake_bold_stroke`]); italic requests on upright-only families get a −¼ skew.
-//! * Generic families resolve like Chrome's macOS defaults (verified against Chrome 158):
-//!   `serif` → Times, `sans-serif` → Helvetica, `monospace` → Courier, `cursive` → Apple Chancery,
-//!   `fantasy` → Papyrus, `system-ui` / `BlinkMacSystemFont` → the system UI font. Chrome does not
-//!   support `-apple-system` or `ui-monospace`; like Chrome they match nothing (and fall through).
-//! * Bundled fonts (`<bundle>/fonts`, Nunito 600/800 and ZCOOL KuaiLe, the game's Google Fonts)
-//!   take precedence over installed fonts of the same family name, as @font-face rules do.
+//! Fonts: the CSS `font` shorthand, and the faces that answer it: a page's own font files first, then the system's,
+//! found by a browser's rules (CSS Fonts Level 4, section 5).
 use std::cell::RefCell;
-pub use crate::css::fmt_num;
-use crate::css::{is_generic, is_identifier_sequence};
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::ptr::NonNull;
+use std::collections::{BTreeSet, HashMap};
+use std::ops::RangeInclusive;
+use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Mutex, Once};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRange, CFRetained, CFSet, CFString, CFType, CFURL, CGAffineTransform, CGFloat};
-use objc2_core_text::{
-    kCTFontCascadeListAttribute, kCTFontFamilyNameAttribute, kCTFontTraitsAttribute, kCTFontWeightTrait, kCTFontWidthTrait, CTFont,
-    CTFontDescriptor, CTFontManagerCopyAvailableFontFamilyNames, CTFontManagerCreateFontDescriptorsFromURL, CTFontManagerRegisterFontsForURL,
-    CTFontManagerScope, CTFontSymbolicTraits, CTFontTableOptions, CTFontUIFontType,
-};
+use skia_safe::font_arguments::{variation_position::Coordinate, VariationPosition};
+use skia_safe::font_style::{Slant, Weight, Width};
+use skia_safe::font_parameters::variation::Axis;
+pub use skia_safe::Typeface;
+use skia_safe::{font::Edging, Data, FontArguments, FontHinting, FontMgr, FontStyle, FourByteTag};
+use unicode_properties::{EmojiStatus, UnicodeEmoji};
 
-/// What to look up: a CSS family list plus weight/style/size.
-pub struct FontQuery<'a> {
-    pub families: &'a [String],
-    pub weight: u16,
-    pub italic: bool,
-    pub size: f64,
+use crate::css::{is_generic, is_identifier_sequence};
+use crate::families::{self, Languages};
+
+/// How often the fonts have changed: what was found for a font holds until then.
+pub(crate) fn version() -> usize {
+    given().version
 }
 
-/// A resolved font at a size.
-pub struct Font {
-    /// The primary face at `size`, with a cascade list for the remaining CSS families and the
-    /// system fallbacks (emoji, CJK) — for consumers that let CoreText do fallback. For
-    /// Chrome-exact fallback (which face, synthetic bold per face) itemize with [`Font::runs`].
-    pub ct: CFRetained<CTFont>,
-    /// requested weight ≥ 600 but the face is lighter: embolden like Skia (see [`fake_bold_stroke`])
-    pub synthetic_bold: bool,
-    /// italic requested but the family has no italic/oblique face: skew x by −¼ (y-down)
-    pub synthetic_italic: bool,
-    /// CoreText metrics of the primary face (unrounded, px)
-    pub ascent: f64,
-    pub descent: f64,
-    pub line_gap: f64,
-    pub x_height: f64,
-    pub cap_height: f64,
-    // ---- extensions
-    pub size: f64,
-    /// the weight that was asked for
-    pub weight: u16,
-    pub italic: bool,
-    /// family name of the primary face
+/// The fonts a page is given beside the system's, in the order they came.
+struct Given {
+    /// Counts the changes.
+    version: usize,
+    dirs: Vec<PathBuf>,
+    faces: Vec<GivenFace>,
+}
+
+struct GivenFace {
+    /// The family's names, lower case.
+    names: Vec<String>,
+    file: File,
+    /// What a page said of a font it loaded itself (`add_face`); None for a file of a directory, which says it itself.
+    said: Option<(u32, Descriptors)>,
+}
+
+/// A page's font is asked for when text needs it, and until it is there the families after it stand in.
+enum File {
+    Here(Typeface),
+    Awaited,
+    Failed,
+}
+
+/// What a page says of a font it loads: the descriptors of `@font-face`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Descriptors {
     pub family: String,
-    /// `ct` without a cascade list (what glyph runs are drawn with)
-    pub plain: CFRetained<CTFont>,
-    /// a color (emoji) font: glyphs are bitmaps, never emboldened
-    pub color: bool,
-    /// the rest of the CSS family list, already matched (fallback order)
-    chain: Vec<Rc<Font>>,
-    /// OS/2 typo ascender/descender in px, when the face has them
-    typo: Option<(f64, f64)>,
-    /// cache for system fallback fonts by PostScript name
-    fallbacks: RefCell<HashMap<String, Rc<Font>>>,
+    /// The weights it is for, from the lightest.
+    pub weight: (u16, u16),
+    /// The widths, percent of the normal one.
+    pub width: (f32, f32),
+    pub italic: bool,
+    /// The characters it is for (`unicode-range`); none given: all.
+    pub ranges: Vec<RangeInclusive<u32>>,
 }
 
-/// One run of text that uses one face (see [`Font::runs`]).
-pub struct FontRun {
-    /// UTF-16 range in the text
-    pub start: usize,
-    pub end: usize,
-    pub font: Rc<Font>,
+static GIVEN: Mutex<Given> = Mutex::new(Given { version: 0, dirs: Vec::new(), faces: Vec::new() });
+
+thread_local! {
+    static SYSTEM: FontMgr = FontMgr::new();
+    static CACHE: RefCell<Cache> = RefCell::default();
+    /// The page's fonts that text was set in without having them (`wanted`).
+    static WANTED: RefCell<BTreeSet<u32>> = const { RefCell::new(BTreeSet::new()) };
 }
 
-/// Blink's line metrics for a font (what `line-height: normal` and canvas text metrics use).
+/// What was found before, for the fonts given then.
+#[derive(Default)]
+struct Cache {
+    version: usize,
+    fonts: HashMap<(String, String), Rc<Font>>,
+    /// By what a font asks for but its size.
+    others: HashMap<(String, String), Others>,
+}
+
+/// The faces for what a font's own families have not got, by cluster.
+type Others = Rc<RefCell<HashMap<String, Option<Typeface>>>>;
+
+fn given() -> std::sync::MutexGuard<'static, Given> {
+    GIVEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the machine's own fonts are used. (THREERT_C2D_NO_SYSTEM_FONTS: they are not, as on a render node that has
+/// none; the directories given are then all there is.)
+fn system() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("THREERT_C2D_NO_SYSTEM_FONTS").is_none())
+}
+
+/// The font files of `dir` (`.ttf`, `.otf`, `.ttc`) and of the directories in it, beside the ones there are: text can
+/// then ask for their families by name. Once a directory.
+pub fn add_dir(dir: &Path) {
+    let mut given = given();
+    if given.dirs.iter().any(|d| d == dir) {
+        return;
+    }
+    given.dirs.push(dir.to_path_buf());
+    given.version += 1;
+    let mut found = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for entry in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let path = entry.path();
+            // (A link to a directory is not followed: it may lead back here.)
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| ["ttf", "otf", "ttc"].iter().any(|k| e.eq_ignore_ascii_case(k))) {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    SYSTEM.with(|mgr| {
+        for file in found {
+            let Some(data) = Data::from_filename(&file) else { continue };
+            // (A collection has several faces: its header counts them.)
+            let head = data.as_bytes();
+            let count = if head.starts_with(b"ttcf") { head.get(8..12).map_or(0, |n| u32::from_be_bytes(n.try_into().unwrap())) } else { 1 };
+            for face in (0..count.min(256)).filter_map(|i| mgr.new_from_data(data.clone(), i)) {
+                let mut names: Vec<String> = face.new_family_name_iterator().map(|n| n.string).chain([face.family_name()]).map(|n| n.to_lowercase()).collect();
+                names.sort();
+                names.dedup();
+                given.faces.push(GivenFace { names, file: File::Here(face), said: None });
+            }
+        }
+    });
+}
+
+/// A font of the page's, under the family it names. Its number: for `set_face`, once the file is there, and
+/// `remove_face`. The later of two that say the same goes before the other.
+pub fn add_face(said: Descriptors) -> u32 {
+    let mut given = given();
+    given.version += 1;
+    let id = given.version as u32;
+    given.faces.push(GivenFace { names: vec![said.family.to_lowercase()], file: File::Awaited, said: Some((id, said)) });
+    id
+}
+
+/// The file of a page's font; None: it cannot be had.
+pub fn set_face(id: u32, file: Option<Typeface>) {
+    let mut given = given();
+    given.version += 1;
+    if let Some(f) = given.faces.iter_mut().find(|f| f.is(id)) {
+        f.file = file.map_or(File::Failed, File::Here);
+    }
+}
+
+pub fn remove_face(id: u32) {
+    let mut given = given();
+    given.version += 1;
+    given.faces.retain(|f| !f.is(id));
+}
+
+/// Without the page's fonts: the page is gone.
+pub fn remove_faces() {
+    let mut given = given();
+    given.version += 1;
+    given.faces.retain(|f| f.said.is_none());
+    WANTED.take();
+}
+
+/// The page's fonts that text has needed since this was last asked, and that are not there yet.
+pub fn wanted() -> Vec<u32> {
+    WANTED.take().into_iter().collect()
+}
+
+/// The page's fonts that are for `text` in the families of `css`, whether they are there or not.
+pub fn faces_for(css: &ParsedFont, text: &str) -> Vec<u32> {
+    let given = given();
+    let of = |family: &String| nearest(&given.faces, family, css.weight, css.italic);
+    let own = css.families.iter().filter(|f| !is_generic(f)).flat_map(of).filter_map(|f| f.said.as_ref());
+    own.filter(|(_, d)| text.chars().any(|c| covers(&d.ranges, c))).map(|(id, _)| *id).collect()
+}
+
+/// The font of the system's a page asks for by its own name (`local()`), the family's or the face's.
+pub fn local(name: &str) -> Option<Typeface> {
+    system().then(|| SYSTEM.with(|mgr| system_face(mgr, name, 400, false))).flatten()
+}
+
+impl GivenFace {
+    fn is(&self, id: u32) -> bool {
+        self.said.as_ref().is_some_and(|(of, _)| *of == id)
+    }
+    fn typeface(&self) -> Option<&Typeface> {
+        match &self.file {
+            File::Here(t) => Some(t),
+            _ => None,
+        }
+    }
+}
+
+fn covers(ranges: &[RangeInclusive<u32>], c: char) -> bool {
+    ranges.is_empty() || ranges.iter().any(|r| r.contains(&(c as u32)))
+}
+
+/// A font from its file: TrueType, OpenType, WOFF or WOFF2. (On any thread.)
+pub fn typeface(data: &[u8]) -> Option<Typeface> {
+    let plain = match data.get(..4)? {
+        b"wOFF" => Some(wuff::decompress_woff1(data).ok()?),
+        b"wOF2" => Some(wuff::decompress_woff2(data).ok()?),
+        _ => None,
+    };
+    SYSTEM.with(|mgr| mgr.new_from_data(Data::new_copy(plain.as_deref().unwrap_or(data)), 0))
+}
+
+/// Whether there is any face to draw text with. Without one, text is drawn in the built-in dots (bitfont.rs).
+pub fn has_faces() -> bool {
+    !given().faces.is_empty() || (system() && SYSTEM.with(|m| m.count_families() > 0))
+}
+
+/// The system's languages, in the user's order.
+fn system_languages() -> &'static [String] {
+    static LANGUAGES: OnceLock<Vec<String>> = OnceLock::new();
+    LANGUAGES.get_or_init(|| sys_locale::get_locales().collect())
+}
+
+/// The name a family goes by on another system: text asked for in one is answered by the other.
+fn other_name(family: &str) -> Option<&'static str> {
+    Some(match family.to_ascii_lowercase().as_str() {
+        // (Fonts of dots, which are not drawn with.)
+        "ms sans serif" if cfg!(windows) => "Microsoft Sans Serif",
+        "ms serif" if cfg!(windows) => "Times New Roman",
+        "arial" => "Helvetica",
+        "helvetica" => "Arial",
+        "times" => "Times New Roman",
+        "times new roman" => "Times",
+        "courier" => "Courier New",
+        "courier new" => "Courier",
+        _ => return None,
+    })
+}
+
+fn style(weight: u16, italic: bool) -> FontStyle {
+    FontStyle::new(Weight::from(weight as i32), Width::NORMAL, if italic { Slant::Italic } else { Slant::Upright })
+}
+
+fn system_face(mgr: &FontMgr, family: &str, weight: u16, italic: bool) -> Option<Typeface> {
+    let asked = style(weight, italic);
+    match face_of(mgr, family, asked) {
+        None if cfg!(windows) => of_face_name(family, asked).and_then(|(family, style)| face_of(mgr, &family, style)),
+        face => face,
+    }
+}
+
+fn face_of(mgr: &FontMgr, family: &str, style: FontStyle) -> Option<Typeface> {
+    if cfg!(target_vendor = "apple") && !family.starts_with('.') {
+        // (Asked by name alone, this system answers with another family when it has not got the one.)
+        let mut set = mgr.match_family(family);
+        return if set.count() > 0 { set.match_style(style) } else { None };
+    }
+    let face = mgr.match_family_style(family, style)?;
+    Some(unsimulated(mgr, family, &face).unwrap_or(face))
+}
+
+/// The family and the style a name stands for that is of one face of a family (`Arial Black`): Windows has it under the
+/// family's.
+fn of_face_name(name: &str, asked: FontStyle) -> Option<(String, FontStyle)> {
+    let (family, last) = name.rsplit_once(' ')?;
+    let weight = match last.to_ascii_lowercase().as_str() {
+        "thin" => Weight::THIN,
+        "extralight" | "ultralight" => Weight::EXTRA_LIGHT,
+        "light" => Weight::LIGHT,
+        "regular" => Weight::NORMAL,
+        "medium" => Weight::MEDIUM,
+        "demibold" | "semibold" => Weight::SEMI_BOLD,
+        "extrabold" | "ultrabold" => Weight::EXTRA_BOLD,
+        "black" | "heavy" => Weight::BLACK,
+        width => {
+            let width = match width {
+                "ultracondensed" => Width::ULTRA_CONDENSED,
+                "extracondensed" => Width::EXTRA_CONDENSED,
+                "condensed" | "narrow" => Width::CONDENSED,
+                "semicondensed" => Width::SEMI_CONDENSED,
+                "semiexpanded" => Width::SEMI_EXPANDED,
+                "expanded" => Width::EXPANDED,
+                "extraexpanded" => Width::EXTRA_EXPANDED,
+                "ultraexpanded" => Width::ULTRA_EXPANDED,
+                _ => return None,
+            };
+            return Some((family.to_owned(), FontStyle::new(asked.weight(), width, asked.slant())));
+        }
+    };
+    Some((family.to_owned(), FontStyle::new(weight, asked.width(), asked.slant())))
+}
+
+/// The family Windows writes its menus in, which is what `system-ui` is there.
+#[cfg(windows)]
+fn of_menus() -> Option<String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS};
+    let size = std::mem::size_of::<NONCLIENTMETRICSW>() as u32;
+    // SAFETY: a structure of numbers, whose size the call is told and which outlives it.
+    let mut metrics: NONCLIENTMETRICSW = unsafe { std::mem::zeroed() };
+    metrics.cbSize = size;
+    if unsafe { SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, size, (&raw mut metrics).cast(), 0) } == 0 {
+        return None;
+    }
+    let name = metrics.lfMenuFont.lfFaceName;
+    let end = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+    Some(String::from_utf16_lossy(&name[..end]))
+}
+#[cfg(not(windows))]
+fn of_menus() -> Option<String> {
+    None
+}
+
+/// The face itself, where the system answered with one it thickens or slants on its own, which also sets its letters
+/// further apart. (Thickening and slanting are ours to do: see `Face::new`.)
+fn unsimulated(mgr: &FontMgr, family: &str, face: &Typeface) -> Option<Typeface> {
+    let table = |f: &Typeface, tag: &[u8; 4]| f.copy_table_data(u32::from_be_bytes(*tag).into());
+    if !(face.is_bold() || face.is_italic()) || face.variation_design_position().is_some_and(|p| !p.is_empty()) {
+        return None;
+    }
+    let os2 = table(face, b"OS/2")?;
+    let at = |i: usize| Some(u16::from_be_bytes(os2.as_bytes().get(i..i + 2)?.try_into().ok()?));
+    // usWeightClass; fsSelection: italic, oblique.
+    let (weight, slanted) = (at(4)?, at(62)? & 0x201 != 0);
+    if (!face.is_bold() || weight >= 600) && (!face.is_italic() || slanted) {
+        return None;
+    }
+    let own = mgr.match_family_style(family, FontStyle::new(Weight::from(weight as i32), face.font_style().width(), if slanted { Slant::Italic } else { Slant::Upright }))?;
+    // (The same file: its header has a checksum of all of it.)
+    (own.is_bold() == (weight >= 600) && own.is_italic() == slanted && table(&own, b"head")?.as_bytes() == table(face, b"head")?.as_bytes()).then_some(own)
+}
+
+const WGHT: FourByteTag = Coordinate::wght;
+
+/// The weight a face draws for one asked, whether it is slanted, and its width.
+fn traits(f: &GivenFace, weight: i32) -> (i32, bool, (f32, f32)) {
+    if let Some((_, d)) = &f.said {
+        return (weight.clamp(d.weight.0 as i32, d.weight.1.max(d.weight.0) as i32), d.italic, d.width);
+    }
+    let Some(t) = f.typeface() else { return (weight, false, (100.0, 100.0)) };
+    let own = axis(t).map_or(*t.font_style().weight(), |a| weight.min(a.max as i32).max(a.min as i32));
+    // (Percent of the normal width, by OS/2's classes.)
+    let width = [50.0, 62.5, 75.0, 87.5, 100.0, 112.5, 125.0, 150.0, 200.0][(*t.font_style().width() - 1).clamp(0, 8) as usize];
+    (own, t.is_italic(), (width, width))
+}
+
+fn axis(face: &Typeface) -> Option<Axis> {
+    face.variation_design_parameters().into_iter().flatten().find(|a| a.tag == WGHT)
+}
+
+/// The given faces of `family` nearest to a weight and a slant, in the specification's order: the normal width's, or
+/// the nearest to it; of the slant asked when there are any; and the weights as it tries them. Several only where a
+/// page has a family in parts, each for its own characters; the last given first.
+fn nearest<'a>(faces: &'a [GivenFace], family: &str, weight: u16, italic: bool) -> Vec<&'a GivenFace> {
+    let family = family.to_lowercase();
+    let of_family = || faces.iter().filter(|f| f.names.contains(&family));
+    // (A page's own hide a directory's of the same name.)
+    let own = of_family().any(|f| f.said.is_some());
+    let want = weight as i32;
+    let far = |f: &GivenFace| {
+        let (has, slanted, width) = traits(f, want);
+        let wide = if width.0 > 100.0 { (1, width.0) } else { (0, 100.0 - width.1.min(100.0)) };
+        // Lighter first below 400, heavier first above 500, and between them the ones up to 500 first.
+        let order = if want < 400 {
+            (has > want) as u8
+        } else if want > 500 {
+            (has < want) as u8
+        } else if (want..=500).contains(&has) {
+            0
+        } else {
+            1 + (has > want) as u8
+        };
+        (wide, slanted != italic, order, (has - want).abs())
+    };
+    let mut found: Vec<&GivenFace> = Vec::new();
+    for f in of_family().filter(|f| f.said.is_some() == own) {
+        match found.first().map(|best| far(f).partial_cmp(&far(best)).unwrap_or(Ordering::Equal)) {
+            Some(Ordering::Greater) => {}
+            // (Parts of one family say the same of themselves.)
+            Some(Ordering::Equal) => {
+                if own && found[0].said.as_ref().zip(f.said.as_ref()).is_some_and(|((_, a), (_, b))| (a.weight, a.width) == (b.weight, b.width)) {
+                    found.push(f);
+                }
+            }
+            _ => found = vec![f],
+        }
+    }
+    found.reverse();
+    found
+}
+
+/// What the given faces draw of `family`; None when there is none for it, and the system may have it.
+fn given_faces(faces: &[GivenFace], family: &str, weight: u16, italic: bool) -> Option<Vec<Listed>> {
+    let mut found = nearest(faces, family, weight, italic);
+    found.retain(|f| !matches!(f.file, File::Failed));
+    if found.is_empty() {
+        return None;
+    }
+    let listed = |f: &GivenFace| {
+        let (has, slanted, _) = traits(f, weight as i32);
+        let ranges = f.said.as_ref().map(|(_, d)| &d.ranges).filter(|r| !r.is_empty()).map(|r| r.clone().into());
+        let Some(face) = f.typeface() else {
+            return Listed { file: Err(f.said.as_ref().map_or(0, |(id, _)| *id)), bold: false, slant: false, ranges, generic: false };
+        };
+        let set = axis(face).and_then(|a| {
+            let at = [Coordinate { axis: WGHT, value: (has as f32).min(a.max).max(a.min) }];
+            face.clone_with_arguments(&FontArguments::new().set_variation_design_position(VariationPosition { coordinates: &at }))
+        });
+        let typeface = set.unwrap_or_else(|| face.clone());
+        // (Of its own files a page has said how heavy and how slanted they are.)
+        let (bold, slant) = match &f.said {
+            Some(_) => (weight >= 600 && has < 600, italic && !slanted),
+            None => lacks(&typeface, weight, italic),
+        };
+        Listed { file: Ok(typeface), bold, slant, ranges, generic: false }
+    };
+    Some(found.into_iter().map(listed).collect())
+}
+
+/// Whether a face has to be thickened, and slanted, for a weight and a slant. (Browsers have another rule for a face too
+/// light on each system.)
+fn lacks(face: &Typeface, weight: u16, italic: bool) -> (bool, bool) {
+    let light = if cfg!(windows) {
+        weight >= 600 && !face.is_bold()
+    } else if cfg!(target_vendor = "apple") {
+        weight > 500 && !face.is_bold()
+    } else {
+        weight as i32 > 200 + *face.font_style().weight()
+    };
+    (light, italic && !face.is_italic())
+}
+
+/// A face that answers one of a font's families, before it has a size.
+struct Listed {
+    /// Or the number of the page's font that is not there yet.
+    file: Result<Typeface, u32>,
+    bold: bool,
+    slant: bool,
+    ranges: Option<Rc<[RangeInclusive<u32>]>>,
+    generic: bool,
+}
+
+/// One of a font's faces, and what it draws of the text.
+pub(crate) struct FontFace {
+    /// Or the number of the page's font that is not there yet.
+    face: Result<Face, u32>,
+    /// The characters it is for; None: all.
+    ranges: Option<Rc<[RangeInclusive<u32>]>>,
+    /// It stands for a generic family: what characters of private use look like is not its to say.
+    generic: bool,
+}
+
+impl FontFace {
+    fn is_for(&self, c: char) -> bool {
+        self.ranges.as_ref().is_none_or(|r| covers(r, c)) && !(self.generic && is_private(c))
+    }
+}
+
+fn is_private(c: char) -> bool {
+    matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{10ffff}')
+}
+
+/// A face at a size, with what text is shaped by.
+#[derive(Clone)]
+pub(crate) struct Face {
+    pub font: skia_safe::Font,
+    pub shaper: Rc<harfrust::Font>,
+}
+
+struct Table(Data);
+impl AsRef<[u8]> for Table {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+fn shaper(face: &Typeface) -> Option<Rc<harfrust::Font>> {
+    type Shapers = HashMap<skia_safe::typeface::TypefaceId, Option<Rc<harfrust::Font>>>;
+    thread_local! {
+        static SHAPERS: RefCell<Shapers> = RefCell::default();
+    }
+    let make = || {
+        let tables = face.clone();
+        let table: Arc<dyn Fn(harfrust::Tag) -> Option<harfrust::font::Blob> + Send + Sync> = Arc::new(move |tag| {
+            let data = tables.copy_table_data(u32::from_be_bytes(tag.to_be_bytes()).into())?;
+            Some(harfrust::font::Blob::Shared(Arc::new(Table(data))))
+        });
+        let font = harfrust::Font::new(table, 0)?;
+        let at = face.variation_design_position().unwrap_or_default();
+        let at = at.iter().map(|c| (harfrust::Tag::from_be_bytes((*c.axis).to_be_bytes()), c.value));
+        Some(Rc::new(font.instance_builder().variations(at).build()))
+    };
+    SHAPERS.with_borrow_mut(|m| m.entry(face.unique_id()).or_insert_with(make).clone())
+}
+
+impl Face {
+    /// `typeface` for text asked for in a size, a weight and a slant: slanted or thickened when the face itself is
+    /// not. None for a file that has no tables to shape by.
+    fn new(typeface: Typeface, size: f64, weight: u16, italic: bool) -> Option<Face> {
+        let (bold, slant) = lacks(&typeface, weight, italic);
+        Face::made(typeface, size, bold, slant)
+    }
+
+    fn made(typeface: Typeface, size: f64, bold: bool, slant: bool) -> Option<Face> {
+        let shaper = shaper(&typeface)?;
+        let mut font = skia_safe::Font::new(typeface, size as f32);
+        // (Browsers on these systems ask for the edges of the screen's sub-pixels. A canvas has none, and gets their mean,
+        // which is softer than edges by the whole pixel.)
+        let edging = if cfg!(any(windows, target_vendor = "apple")) { Edging::SubpixelAntiAlias } else { Edging::AntiAlias };
+        font.set_subpixel(true).set_edging(edging).set_hinting(FontHinting::Slight).set_embolden(bold);
+        if slant {
+            font.set_skew_x(-0.25);
+        }
+        Some(Face { font, shaper })
+    }
+
+    fn is_emoji(&self) -> bool {
+        self.font.typeface().family_name().contains("Emoji")
+    }
+
+    /// Whether every character of `cluster` has a glyph. (What only selects or joins needs none.)
+    fn has(&self, cluster: &str) -> bool {
+        let unseen = |c| matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ad}' | '\u{e0000}'..='\u{e0fff}');
+        cluster.chars().all(|c| unseen(c) || self.font.unichar_to_glyph(c as i32) != 0)
+    }
+}
+
+/// Ascent, descent and line gap in px, whole as a browser rounds them.
 #[derive(Clone, Copy, Debug)]
 pub struct LineMetrics {
     pub ascent: f64,
@@ -88,138 +529,249 @@ pub struct LineMetrics {
     pub line_gap: f64,
 }
 
-impl LineMetrics {
-    /// `line-height: normal`
-    pub fn line_spacing(&self) -> f64 {
-        self.ascent + self.descent + self.line_gap
-    }
+/// A CSS font with the faces that answer it: those of its families there are, and the browser's standard font.
+pub struct Font {
+    pub css: ParsedFont,
+    pub(crate) faces: Vec<FontFace>,
+    pub line: LineMetrics,
+    /// The em square's part above the baseline and below it, px.
+    pub em: (f64, f64),
+    languages: Languages,
+    others: Others,
+}
+
+/// The font for a CSS request, for text in `lang` (of the page or the canvas; empty: it says none). (One with no face
+/// at all when the machine has none: see `has_faces`.)
+pub fn resolve(css: &ParsedFont, lang: &str) -> Rc<Font> {
+    let key = (css.to_css(), lang.to_owned());
+    let version = given().version;
+    let hit = CACHE.with_borrow_mut(|c| {
+        if c.version != version || c.fonts.len() > 512 {
+            *c = Cache { version, ..Cache::default() };
+        }
+        c.fonts.get(&key).cloned()
+    });
+    hit.unwrap_or_else(|| {
+        let others = CACHE.with_borrow_mut(|c| c.others.entry((ParsedFont { size: 0.0, ..css.clone() }.to_css(), lang.to_owned())).or_default().clone());
+        let font = Rc::new(Font::new(css, Languages::new(lang, system_languages()), others));
+        CACHE.with_borrow_mut(|c| c.fonts.insert(key, font.clone()));
+        font
+    })
+}
+
+/// The families `text` is drawn with for a system in `system` languages, a cluster at a time. (To hold them to a
+/// browser's.)
+#[doc(hidden)]
+pub fn chosen(css: &ParsedFont, lang: &str, system: &[&str], text: &str) -> Vec<(String, String)> {
+    let font = Font::new(css, Languages::new(lang, system), Others::default());
+    let names = |f: Face| (f.font.typeface().family_name(), f.font.typeface().post_script_name().unwrap_or_default());
+    unicode_segmentation::UnicodeSegmentation::graphemes(text, true).filter_map(|c| font.face_for(c)).map(names).collect()
 }
 
 impl Font {
-    /// Ascent/descent rounded the way Blink's `FontMetrics` does on macOS (including the
-    /// Times/Helvetica/Courier ascent hack that keeps line heights compatible with Safari).
-    pub fn line_metrics(&self) -> LineMetrics {
-        let mut ascent = self.ascent.round();
-        let descent = self.descent.round();
-        let line_gap = self.line_gap.round();
-        if matches!(self.family.as_str(), "Times" | "Helvetica" | "Courier") {
-            ascent += ((ascent + descent) * 0.15 + 0.5).floor();
-        }
-        LineMetrics { ascent, descent, line_gap }
+    fn new(css: &ParsedFont, languages: Languages, others: Others) -> Font {
+        let given = given();
+        let (weight, italic) = (css.weight, css.italic);
+        let mut listed: Vec<Listed> = Vec::new();
+        SYSTEM.with(|mgr| {
+            let of_system = |typeface: Typeface, generic| {
+                let (bold, slant) = lacks(&typeface, weight, italic);
+                vec![Listed { file: Ok(typeface), bold, slant, ranges: None, generic }]
+            };
+            let find = |name: &str, generic| {
+                let system = || system().then(|| system_face(mgr, name, weight, italic)).flatten();
+                given_faces(&given.faces, name, weight, italic).unwrap_or_else(|| system().map(|t| of_system(t, generic)).unwrap_or_default())
+            };
+            let named = |name: &str, generic| {
+                let faces = find(name, generic);
+                if faces.is_empty() { other_name(name).map(|n| find(n, generic)).unwrap_or_default() } else { faces }
+            };
+            // (One of the system's settings, which no list has.)
+            let default = || if system() { mgr.legacy_make_typeface(None, style(weight, italic)) } else { None };
+            let any = |family: &str| {
+                let lower = family.to_ascii_lowercase();
+                if lower == "system-ui" && cfg!(any(windows, target_os = "android")) {
+                    let menus = of_menus().filter(|_| system()).and_then(|n| system_face(mgr, &n, weight, italic));
+                    return menus.or_else(default).map(|t| of_system(t, true)).unwrap_or_default();
+                }
+                if let Some(t) = of_language(mgr, &lower, &languages).and_then(|n| system_face(mgr, &n, weight, italic)) {
+                    return of_system(t, true);
+                }
+                match families::generic(&lower, &languages) {
+                    [] => named(family, false),
+                    names => names.iter().map(|n| named(n, true)).find(|f| !f.is_empty()).unwrap_or_default(),
+                }
+            };
+            for family in css.families.iter().map(String::as_str).chain(["standard"]) {
+                listed.extend(any(family));
+            }
+            let none = |listed: &[Listed]| listed.iter().all(|l| l.file.is_err());
+            if none(&listed) {
+                listed.extend(any("sans-serif"));
+            }
+            if none(&listed) {
+                let there = || given.faces.iter().find(|f| f.typeface().is_some());
+                let first = || given_faces(&given.faces, there()?.names.first()?, weight, italic);
+                listed.extend(first().or_else(|| default().map(|t| of_system(t, true))).unwrap_or_default());
+            }
+        });
+        let made = |l: Listed| {
+            let face = match l.file {
+                Ok(t) => Ok(Face::made(t, css.size, l.bold, l.slant)?),
+                Err(id) => Err(id),
+            };
+            Some(FontFace { face, ranges: l.ranges, generic: l.generic })
+        };
+        let faces: Vec<FontFace> = listed.into_iter().filter_map(made).collect();
+        // (The font's measures are those of the face for a space.)
+        let there = || faces.iter().filter(|f| f.face.is_ok());
+        let first = there().find(|f| f.is_for(' ')).or(there().next()).and_then(|f| f.face.as_ref().ok());
+        let (line, em) = metrics(first, css.size);
+        Font { css: css.clone(), faces, line, em, languages, others }
     }
 
-    /// Normalized OS/2 typo ascent/descent summing to the em size (Blink's
-    /// `NormalizedTypoAscentAndDescent`, used for canvas `top`/`middle`/`bottom` baselines and the
-    /// em-height text metrics). Values are LayoutUnit-rounded (1/64 px) like Blink.
-    pub fn em_ascent_descent(&self) -> (f64, f64) {
-        let lu = |v: f64| (v * 64.0).round() / 64.0;
-        let (asc, height) = match self.typo {
-            Some((a, d)) => (a, a + d),
-            None => {
-                let m = self.line_metrics();
-                (m.ascent, m.ascent + m.descent)
+    /// The face for one cluster of text (what is seen as a character): the first of the font's that has it, else the
+    /// one the system gives for it, else a given one. None only when there is no face at all.
+    pub(crate) fn face_for(&self, cluster: &str) -> Option<Face> {
+        let emoji = is_emoji(cluster);
+        let first = cluster.chars().next()?;
+        for f in self.faces.iter().filter(|f| f.is_for(first)) {
+            match &f.face {
+                Ok(face) if (!emoji || face.is_emoji()) && face.has(cluster) => return Some(face.clone()),
+                Ok(_) => {}
+                Err(id) => _ = WANTED.with_borrow_mut(|w| w.insert(*id)),
+            }
+        }
+        let known = self.others.borrow().get(cluster).cloned();
+        let face = known.unwrap_or_else(|| {
+            let found = if is_private(first) { None } else { self.fallback(cluster, emoji) };
+            let mut others = self.others.borrow_mut();
+            if others.len() > 8192 {
+                others.clear();
+            }
+            others.insert(cluster.to_owned(), found.clone());
+            found
+        });
+        // (Nothing has it: the box of the first face.)
+        face.and_then(|t| Face::new(t, self.css.size, self.css.weight, self.css.italic)).or_else(|| self.first().cloned())
+    }
+
+    /// The first of the font's own faces that is there. None: the machine has no font at all.
+    pub(crate) fn first(&self) -> Option<&Face> {
+        self.faces.iter().find_map(|f| f.face.as_ref().ok())
+    }
+
+    fn fallback(&self, cluster: &str, emoji: bool) -> Option<Typeface> {
+        let whole = |t: &Typeface| Face::new(t.clone(), self.css.size, 400, false).is_some_and(|f| f.has(cluster));
+        // (A mark tells less of the fonts that have it than the letter it is on.)
+        let sign = cluster.chars().find(|c| families::has_script(*c)).or(cluster.chars().next())?;
+        let last_generic = self.css.families.iter().rev().find(|f| is_generic(f)).map(String::as_str);
+        let of_system = |mgr: &FontMgr| {
+            if !system() {
+                return None;
+            }
+            let face = |name: &str| system_face(mgr, name, self.css.weight, self.css.italic);
+            if emoji {
+                let color = ["Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji"].iter().find_map(|n| system_face(mgr, n, 400, false)).filter(&whole);
+                if color.is_some() {
+                    return color;
+                }
+            }
+            let asked = self.css.families.first().map_or("", String::as_str);
+            if cfg!(windows) && !emoji {
+                // (The family's upright, regular face can have more characters than its others.)
+                let plain = if self.css.italic || self.css.weight >= 600 { system_face(mgr, asked, 400, false).filter(&whole) } else { None };
+                let tried = families::tried_on_windows(sign, last_generic == Some("monospace"), &self.languages);
+                let known = plain.or_else(|| tried.first.iter().find_map(|n| face(n)).filter(&whole)).or_else(|| tried.wide.iter().filter_map(|n| face(n)).find(&whole));
+                if known.is_some() {
+                    return known;
+                }
+            }
+            // (What the system's answer is to stand beside: on Apple's the font that is there, on Android serifs or none.)
+            let beside = if cfg!(target_vendor = "apple") {
+                self.first().map_or(String::new(), |f| f.font.typeface().family_name())
+            } else if cfg!(target_os = "android") {
+                last_generic.filter(|g| *g == "serif").unwrap_or_default().to_owned()
+            } else if cfg!(windows) {
+                asked.to_owned()
+            } else {
+                String::new()
+            };
+            let ask = |language: &str| mgr.match_family_style_character(&beside, style(self.css.weight, self.css.italic), &[language], sign as i32);
+            if emoji {
+                return ask("und-Zsye");
+            }
+            let found = ask(&self.languages.for_system(sign));
+            // (The system may answer with its emoji for a sign that is also one, as a heart; it is drawn as a letter.)
+            match found.as_ref().is_some_and(|t| t.family_name().contains("Emoji")) {
+                true => ["Apple Symbols", "Zapf Dingbats", "Noto Sans Symbols", "Noto Sans Symbols 2"].iter().find_map(|n| face(n).filter(&whole)).or_else(|| ask("und-Zsym")).or(found),
+                false => found,
             }
         };
-        if height <= 0.0 || asc < 0.0 || asc > height {
-            let half = lu(self.size / 2.0);
-            return (half, half);
-        }
-        let a = lu(asc * self.size / height);
-        (a, lu(self.size) - a)
-    }
-
-    /// Split `text` (UTF-16) into runs by the face that renders them, the way Chrome's font
-    /// fallback does: each grapheme goes to the first font in the CSS list that has all its
-    /// characters (emoji-presentation graphemes prefer color fonts), else to the system fallback
-    /// font for it. Fallback faces get synthetic bold/italic by the same rules as the primary.
-    pub fn runs(self: &Rc<Self>, text: &[u16]) -> Vec<FontRun> {
-        let mut runs: Vec<FontRun> = Vec::new();
-        let mut i = 0;
-        while i < text.len() {
-            let end = grapheme_end(text, i);
-            let cluster = &text[i..end];
-            let font = self.font_for(cluster, text, i);
-            match runs.last_mut() {
-                Some(r) if Rc::ptr_eq(&r.font, &font) => r.end = end,
-                _ => runs.push(FontRun { start: i, end, font }),
-            }
-            i = end;
-        }
-        runs
-    }
-
-    fn font_for(self: &Rc<Self>, cluster: &[u16], text: &[u16], at: usize) -> Rc<Font> {
-        // Whitespace and controls stay with the current font (Chrome keeps spaces in the primary
-        // font's run unless it lacks a space glyph).
-        let first = decode_utf16_at(cluster, 0).0;
-        let emoji = is_emoji_cluster(cluster);
-        let candidates = std::iter::once(self).chain(self.chain.iter());
-        let mut first_with_glyphs: Option<&Rc<Font>> = None;
-        for f in candidates {
-            if has_glyphs(&f.plain, cluster) {
-                if !emoji || f.color {
-                    return f.clone();
-                }
-                first_with_glyphs.get_or_insert(f);
-            }
-        }
-        if emoji {
-            if let Some(e) = self.emoji_font() {
-                if has_glyphs(&e.plain, cluster) {
-                    return e;
-                }
-            }
-        }
-        if let Some(f) = first_with_glyphs {
-            return f.clone();
-        }
-        if first < 0x20 || (0x7f..0xa0).contains(&first) || is_default_ignorable(first) {
-            return self.clone();
-        }
-        self.system_fallback(text, at, cluster.len())
-    }
-
-    fn emoji_font(self: &Rc<Self>) -> Option<Rc<Font>> {
-        let key = "AppleColorEmoji".to_string();
-        if let Some(f) = self.fallbacks.borrow().get(&key) {
-            return Some(f.clone());
-        }
-        let fam = family("Apple Color Emoji")?;
-        let face = fam.faces.first()?.clone();
-        let f = Rc::new(make_font(&face, self.size, self.weight, self.italic, false, Vec::new()));
-        self.fallbacks.borrow_mut().insert(key, f.clone());
-        Some(f)
-    }
-
-    fn system_fallback(self: &Rc<Self>, text: &[u16], at: usize, len: usize) -> Rc<Font> {
-        let s = cfstring_utf16(text);
-        let ct = unsafe { self.plain.for_string_with_language(&s, CFRange { location: at as isize, length: len as isize }, None) };
-        let ps = unsafe { ct.post_script_name() }.to_string();
-        if ps == unsafe { self.plain.post_script_name() }.to_string() {
-            return self.clone();
-        }
-        if let Some(f) = self.fallbacks.borrow().get(&ps) {
-            return f.clone();
-        }
-        let desc = unsafe { ct.font_descriptor() };
-        let face = face_from_descriptor(desc).unwrap_or_else(|| Face { desc: unsafe { ct.font_descriptor() }, weight: 400, italic: false, normal_width: true, system_ui: None });
-        let synth_bold = self.weight >= 600 && face.weight < 600;
-        let synth_italic = self.italic && !face.italic;
-        let f = Rc::new(make_font(&face, self.size, self.weight, self.italic, synth_bold || self.synthetic_bold && synth_bold, Vec::new()).with_synthetic_italic(synth_italic));
-        self.fallbacks.borrow_mut().insert(ps, f.clone());
-        f
-    }
-
-    fn with_synthetic_italic(mut self, on: bool) -> Self {
-        self.synthetic_italic = on;
-        self
+        SYSTEM.with(of_system).or_else(|| given().faces.iter().filter(|f| f.said.is_none()).filter_map(GivenFace::typeface).find(|t| whole(t)).cloned())
     }
 }
 
-impl std::fmt::Debug for Font {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Font({} {}px w{} sb={} si={})", self.family, self.size, self.weight, self.synthetic_bold, self.synthetic_italic)
+/// On Android, which has one family for each generic name, a page in Chinese, Japanese or Korean gets its language's
+/// font for all of them but `monospace`.
+fn of_language(mgr: &FontMgr, generic: &str, languages: &Languages) -> Option<String> {
+    use families::Writing::*;
+    if !cfg!(target_os = "android") || !system() || !matches!(generic, "standard" | "serif" | "sans-serif" | "cursive" | "fantasy") {
+        return None;
     }
+    let page = languages.page.as_ref()?;
+    let common = match page.writing {
+        Hans | Hant | Japanese => '\u{4e00}',
+        Korean => '\u{ac00}',
+        Nastaliq => '\u{6cc}',
+        _ => return None,
+    };
+    mgr.match_family_style_character("", FontStyle::normal(), &[&page.for_system()], common as i32).map(|t| t.family_name())
+}
+
+fn metrics(face: Option<&Face>, size: f64) -> (LineMetrics, (f64, f64)) {
+    let half = (size / 2.0, size / 2.0);
+    let Some(face) = face else { return (LineMetrics { ascent: (size * 0.8).round(), descent: (size * 0.2).round(), line_gap: 0.0 }, half) };
+    let (_, m) = face.font.metrics();
+    let (mut ascent, descent) = ((-m.ascent as f64).round(), (m.descent as f64).round());
+    // (Browsers on this system give its old families the line height they had there from the start.)
+    if cfg!(target_os = "macos") && matches!(face.font.typeface().family_name().as_str(), "Times" | "Helvetica" | "Courier") {
+        ascent += ((ascent + descent) * 0.15 + 0.5).floor();
+    }
+    let line = LineMetrics { ascent, descent, line_gap: (m.leading as f64).round() };
+    // The typographic ascent and descent, together as large as the em.
+    let os2 = face.font.typeface().copy_table_data(u32::from_be_bytes(*b"OS/2").into());
+    let at = |i: usize| Some(i16::from_be_bytes(os2.as_ref()?.as_bytes().get(i..i + 2)?.try_into().ok()?) as f64);
+    let (above, height) = match (at(68), at(70)) {
+        (Some(a), Some(d)) => (a, a - d),
+        _ => (ascent, ascent + descent),
+    };
+    if height <= 0.0 || above < 0.0 || above > height {
+        return (line, half);
+    }
+    let above = (above * size / height * 64.0).round() / 64.0;
+    (line, (above, size - above))
+}
+
+/// Whether a browser shows a cluster as an emoji: one that is by itself, or is made one by what follows it.
+fn is_emoji(cluster: &str) -> bool {
+    let mut chars = cluster.chars();
+    let Some(first) = chars.next() else { return false };
+    let rest = chars.as_str();
+    if rest.contains('\u{fe0e}') {
+        return false;
+    }
+    if rest.contains(['\u{fe0f}', '\u{200d}', '\u{20e3}']) {
+        return first.is_emoji_char_or_emoji_component();
+    }
+    !first.is_ascii()
+        && matches!(
+            first.emoji_status(),
+            EmojiStatus::EmojiPresentation
+                | EmojiStatus::EmojiPresentationAndModifierBase
+                | EmojiStatus::EmojiPresentationAndEmojiComponent
+                | EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
+        )
 }
 
 /// A parsed CSS `font` shorthand.
@@ -231,7 +783,6 @@ pub struct ParsedFont {
     /// px
     pub size: f64,
     pub line_height: Option<String>,
-    // ---- extensions
     pub small_caps: bool,
     /// font-stretch keyword other than `normal`, as written
     pub stretch: Option<String>,
@@ -239,15 +790,19 @@ pub struct ParsedFont {
     pub oblique: bool,
 }
 
-impl ParsedFont {
-    /// Chrome's serialization of `ctx.font` (style, weight, variant, size, families).
-    pub fn to_css(&self) -> String {
-        crate::css::font_shorthand(self.italic, self.oblique, self.weight as u16, self.small_caps, self.size, &self.families)
+impl Default for ParsedFont {
+    /// A new canvas's: `10px sans-serif`.
+    fn default() -> Self {
+        ParsedFont { families: vec!["sans-serif".into()], weight: 400, italic: false, size: 10.0, line_height: None, small_caps: false, stretch: None, oblique: false }
     }
 }
 
-
-
+impl ParsedFont {
+    /// Chrome's serialization of `ctx.font` (style, weight, variant, size, families).
+    pub fn to_css(&self) -> String {
+        crate::css::font_shorthand(self.italic, self.oblique, self.weight, self.small_caps, self.size, &self.families)
+    }
+}
 
 /// Parse a CSS `font` shorthand (as accepted by `ctx.font` and the `font` property). Relative
 /// sizes resolve against the canvas default (10px); keywords use Chrome's defaults (medium 16px).
@@ -262,9 +817,9 @@ pub fn parse_shorthand(css_font: &str) -> Option<ParsedFont> {
     }
     // System font keywords (Chrome on macOS: the system font at 13px).
     if matches!(lower.as_str(), "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar") {
-        return Some(ParsedFont { families: vec!["system-ui".into()], weight: 400, italic: false, size: 13.0, line_height: None, small_caps: false, stretch: None, oblique: false });
+        return Some(ParsedFont { families: vec!["system-ui".into()], size: 13.0, ..ParsedFont::default() });
     }
-    let mut p = ParsedFont { families: Vec::new(), weight: 400, italic: false, size: 0.0, line_height: None, small_caps: false, stretch: None, oblique: false };
+    let mut p = ParsedFont::default();
     let mut rest = s;
     let mut seen_style = false;
     let mut seen_weight = false;
@@ -471,589 +1026,4 @@ fn parse_families(s: &str) -> Option<Vec<String>> {
         }
     }
     if out.is_empty() { None } else { Some(out) }
-}
-
-/// Stroke width (px) that reproduces Skia's fake bold at `size`: Skia strokes glyph outlines with
-/// `size × k`, k interpolated from 1/24 at 9px to 1/32 at 36px (clamped outside).
-pub fn fake_bold_stroke(size: f64) -> f64 {
-    let k = if size <= 9.0 {
-        1.0 / 24.0
-    } else if size >= 36.0 {
-        1.0 / 32.0
-    } else {
-        let t = (size - 9.0) / (36.0 - 9.0);
-        1.0 / 24.0 + t * (1.0 / 32.0 - 1.0 / 24.0)
-    };
-    size * k
-}
-
-// ------------------------------------------------------------------------------------ registry
-
-static FONT_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
-static REGISTER: Once = Once::new();
-static FONT_FILES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-
-pub fn set_dir(dir: PathBuf) {
-    *FONT_DIR.lock().unwrap() = Some(dir);
-}
-
-/// Register the bundled fonts with CoreText for this process (idempotent, any thread).
-/// The fonts of `dir` (`.ttf`, `.otf`, `.ttc`) beside the ones there are: text can then ask for their families by
-/// name. Once a directory. (Registered for the process, as the bundle's are.)
-pub fn add_dir(dir: &std::path::Path) {
-    static ADDED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-    let mut added = ADDED.lock().unwrap();
-    if added.iter().any(|d| d == dir) {
-        return;
-    }
-    added.push(dir.to_path_buf());
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut files: Vec<PathBuf> = rd
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| matches!(p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(), Some("ttf" | "otf" | "ttc")))
-        .collect();
-    files.sort();
-    for f in &files {
-        if let Some(url) = CFURL::from_file_path(f) {
-            // (False for a font that is registered already: fine.)
-            let _ = unsafe { CTFontManagerRegisterFontsForURL(&url, CTFontManagerScope::Process, std::ptr::null_mut()) };
-        }
-    }
-}
-
-pub fn register() {
-    REGISTER.call_once(|| {
-        let Some(dir) = FONT_DIR.lock().unwrap().clone() else { return };
-        let Ok(rd) = std::fs::read_dir(&dir) else { return };
-        let mut files: Vec<PathBuf> = rd
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| matches!(p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(), Some("ttf" | "otf" | "ttc")))
-            .collect();
-        files.sort();
-        for f in &files {
-            if let Some(url) = CFURL::from_file_path(f) {
-                let ok = unsafe { CTFontManagerRegisterFontsForURL(&url, CTFontManagerScope::Process, std::ptr::null_mut()) };
-                if !ok {
-                    // Already registered (e.g. a second page) is fine; anything else is worth a note.
-                    let _ = ok;
-                }
-            }
-        }
-        *FONT_FILES.lock().unwrap() = files;
-    });
-}
-
-#[derive(Clone)]
-struct Face {
-    desc: CFRetained<CTFontDescriptor>,
-    weight: u16,
-    /// italic or oblique
-    italic: bool,
-    normal_width: bool,
-    /// system UI font: weight is applied through the weight trait at creation
-    system_ui: Option<f64>,
-}
-
-struct Family {
-    #[allow(dead_code)]
-    name: String,
-    faces: Vec<Face>,
-}
-
-thread_local! {
-    static BUNDLED: RefCell<Option<HashMap<String, Rc<Family>>>> = const { RefCell::new(None) };
-    static SYSTEM_NAMES: RefCell<Option<HashMap<String, String>>> = const { RefCell::new(None) };
-    static FAMILIES: RefCell<HashMap<String, Option<Rc<Family>>>> = RefCell::new(HashMap::new());
-    static FONTS: RefCell<HashMap<(String, u16, bool, u64), Rc<Font>>> = RefCell::new(HashMap::new());
-}
-
-fn bundled() -> HashMap<String, Rc<Family>> {
-    BUNDLED.with(|b| {
-        if let Some(m) = b.borrow().as_ref() {
-            return m.clone();
-        }
-        register();
-        let mut fams: HashMap<String, Family> = HashMap::new();
-        for f in FONT_FILES.lock().unwrap().iter() {
-            let Some(url) = CFURL::from_file_path(f) else { continue };
-            let Some(descs) = (unsafe { CTFontManagerCreateFontDescriptorsFromURL(&url) }) else { continue };
-            let descs: CFRetained<CFArray<CTFontDescriptor>> = unsafe { CFRetained::cast_unchecked(descs) };
-            for d in descs.iter() {
-                let Some(name) = (unsafe { d.attribute(kCTFontFamilyNameAttribute) }).and_then(|v| v.downcast::<CFString>().ok()) else { continue };
-                let name = name.to_string();
-                let Some(face) = face_from_descriptor(d) else { continue };
-                fams.entry(name.to_lowercase()).or_insert_with(|| Family { name: name.clone(), faces: Vec::new() }).faces.push(face);
-            }
-        }
-        let m: HashMap<String, Rc<Family>> = fams.into_iter().map(|(k, v)| (k, Rc::new(v))).collect();
-        *b.borrow_mut() = Some(m.clone());
-        m
-    })
-}
-
-fn system_family_name(lower: &str) -> Option<String> {
-    SYSTEM_NAMES.with(|s| {
-        if s.borrow().is_none() {
-            let names = unsafe { CTFontManagerCopyAvailableFontFamilyNames() };
-            let names: CFRetained<CFArray<CFString>> = unsafe { CFRetained::cast_unchecked(names) };
-            let mut m = HashMap::new();
-            for n in names.iter() {
-                let n = n.to_string();
-                m.entry(n.to_lowercase()).or_insert(n);
-            }
-            *s.borrow_mut() = Some(m);
-        }
-        s.borrow().as_ref().unwrap().get(lower).cloned()
-    })
-}
-
-const OS2: u32 = u32::from_be_bytes(*b"OS/2");
-
-fn os2(ct: &CTFont) -> Option<Vec<u8>> {
-    let d = unsafe { ct.table(OS2, CTFontTableOptions::NoOptions) }?;
-    Some(d.to_vec())
-}
-
-fn be_u16(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_be_bytes([*b.get(at)?, *b.get(at + 1)?]))
-}
-
-/// Weight/style/width of a face, from its OS/2 table (what Chrome's matcher sees) with CoreText
-/// traits as the fallback.
-fn face_from_descriptor(desc: CFRetained<CTFontDescriptor>) -> Option<Face> {
-    let ct = unsafe { CTFont::with_font_descriptor(&desc, 16.0, std::ptr::null()) };
-    let traits = unsafe { ct.symbolic_traits() };
-    let mut italic = traits.contains(CTFontSymbolicTraits::TraitItalic);
-    let mut weight = None;
-    let mut width_class = 5u16;
-    if let Some(t) = os2(&ct) {
-        weight = be_u16(&t, 4).filter(|w| (1..=1000).contains(w));
-        width_class = be_u16(&t, 6).unwrap_or(5);
-        if let Some(sel) = be_u16(&t, 62) {
-            italic |= sel & 1 != 0 || sel & (1 << 9) != 0;
-        }
-    }
-    let weight = weight.unwrap_or_else(|| ct_weight_to_css(ct_weight_trait(&desc)));
-    // Some fonts use 1..9 in usWeightClass (old convention).
-    let weight = if weight < 10 { weight * 100 } else { weight };
-    let normal_width = width_class == 5 || {
-        let w = ct_trait(&desc, unsafe { kCTFontWidthTrait }).unwrap_or(0.0);
-        w.abs() < 0.05
-    };
-    Some(Face { desc, weight, italic, normal_width, system_ui: None })
-}
-
-fn ct_trait(desc: &CTFontDescriptor, key: &CFString) -> Option<f64> {
-    let traits = unsafe { desc.attribute(kCTFontTraitsAttribute) }?.downcast::<CFDictionary>().ok()?;
-    let traits: CFRetained<CFDictionary<CFString, CFNumber>> = unsafe { CFRetained::cast_unchecked(traits) };
-    traits.get(key)?.as_f64()
-}
-
-fn ct_weight_trait(desc: &CTFontDescriptor) -> f64 {
-    ct_trait(desc, unsafe { kCTFontWeightTrait }).unwrap_or(0.0)
-}
-
-// CoreText weight trait ↔ CSS weight (AppKit's NSFontWeight constants).
-const CT_WEIGHTS: [(f64, f64); 9] = [(-0.8, 100.0), (-0.6, 200.0), (-0.4, 300.0), (0.0, 400.0), (0.23, 500.0), (0.3, 600.0), (0.4, 700.0), (0.56, 800.0), (0.62, 900.0)];
-
-fn ct_weight_to_css(w: f64) -> u16 {
-    if w <= CT_WEIGHTS[0].0 {
-        return 100;
-    }
-    for pair in CT_WEIGHTS.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        if w <= b.0 {
-            let t = (w - a.0) / (b.0 - a.0);
-            return (a.1 + t * (b.1 - a.1)).round() as u16;
-        }
-    }
-    900
-}
-
-fn css_weight_to_ct(w: u16) -> f64 {
-    let w = w as f64;
-    if w <= 100.0 {
-        return -0.8;
-    }
-    for pair in CT_WEIGHTS.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        if w <= b.1 {
-            let t = (w - a.1) / (b.1 - a.1);
-            return a.0 + t * (b.0 - a.0);
-        }
-    }
-    0.62
-}
-
-fn generic_family(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "serif" | "-webkit-standard" | "-webkit-body" => "Times",
-        "sans-serif" => "Helvetica",
-        "monospace" => "Courier",
-        "cursive" => "Apple Chancery",
-        "fantasy" => "Papyrus",
-        _ => return None,
-    })
-}
-
-fn family(name: &str) -> Option<Rc<Family>> {
-    let lower = name.to_lowercase();
-    if let Some(f) = FAMILIES.with(|m| m.borrow().get(&lower).cloned()) {
-        return f;
-    }
-    let found = lookup_family(name, &lower);
-    FAMILIES.with(|m| m.borrow_mut().insert(lower, found.clone()));
-    found
-}
-
-fn lookup_family(original: &str, lower: &str) -> Option<Rc<Family>> {
-    if lower == "system-ui" || lower == "blinkmacsystemfont" {
-        let ui = unsafe { CTFont::new_ui_font_for_language(CTFontUIFontType::System, 16.0, None) }?;
-        let desc = unsafe { ui.font_descriptor() };
-        let faces = [100u16, 200, 300, 400, 500, 600, 700, 800, 900]
-            .iter()
-            .map(|&w| Face { desc: desc.clone(), weight: w, italic: false, normal_width: true, system_ui: Some(css_weight_to_ct(w)) })
-            .collect();
-        return Some(Rc::new(Family { name: "system-ui".into(), faces }));
-    }
-    if let Some(g) = generic_family(lower) {
-        return family(g);
-    }
-    if let Some(f) = bundled().get(lower) {
-        return Some(f.clone());
-    }
-    // Some installed families (Times, Courier on macOS 26) are hidden from the family list but
-    // match by name, as they do in Chrome: try the listed spelling, then the name as written.
-    let mut names: Vec<String> = Vec::new();
-    if let Some(c) = system_family_name(lower) {
-        names.push(c);
-    }
-    names.push(original.to_string());
-    for candidate in names {
-        let cfname = CFString::from_str(&candidate);
-        let attrs = CFDictionary::<CFString, CFType>::from_slices(&[unsafe { kCTFontFamilyNameAttribute }], &[&*cfname as &CFType]);
-        let desc = unsafe { CTFontDescriptor::with_attributes(attrs.as_opaque()) };
-        let mut key = unsafe { kCTFontFamilyNameAttribute } as *const CFString as *const std::ffi::c_void;
-        let Some(mandatory) = (unsafe { CFSet::new(None, &mut key, 1, &objc2_core_foundation::kCFTypeSetCallBacks) }) else { continue };
-        let Some(list) = (unsafe { desc.matching_font_descriptors(Some(&mandatory)) }) else { continue };
-        let list: CFRetained<CFArray<CTFontDescriptor>> = unsafe { CFRetained::cast_unchecked(list) };
-        let faces: Vec<Face> = list
-            .iter()
-            .filter(|d| unsafe { d.attribute(kCTFontFamilyNameAttribute) }.and_then(|v| v.downcast::<CFString>().ok()).is_some_and(|f| f.to_string().to_lowercase() == lower))
-            .filter_map(face_from_descriptor)
-            .collect();
-        if !faces.is_empty() {
-            return Some(Rc::new(Family { name: candidate, faces }));
-        }
-    }
-    None
-}
-
-/// CSS Fonts 4 §5.2 font matching for weight and style (stretch: prefer normal widths).
-fn match_face(fam: &Family, weight: u16, italic: bool) -> Face {
-    let mut pool: Vec<&Face> = fam.faces.iter().filter(|f| f.normal_width).collect();
-    if pool.is_empty() {
-        pool = fam.faces.iter().collect();
-    }
-    let styled: Vec<&Face> = pool.iter().copied().filter(|f| f.italic == italic).collect();
-    let pool = if styled.is_empty() { pool } else { styled };
-    let weights: Vec<u16> = pool.iter().map(|f| f.weight).collect();
-    let w = pick_weight(weight, &weights);
-    // Several faces with the same weight (e.g. duplicates across files): first wins.
-    pool.into_iter().find(|f| f.weight == w).cloned().unwrap_or_else(|| fam.faces[0].clone())
-}
-
-fn pick_weight(desired: u16, available: &[u16]) -> u16 {
-    if available.contains(&desired) {
-        return desired;
-    }
-    let mut asc: Vec<u16> = available.to_vec();
-    asc.sort_unstable();
-    asc.dedup();
-    let below_desc = || asc.iter().rev().copied().find(|&w| w < desired);
-    let above_asc = |min: u16| asc.iter().copied().find(|&w| w > min);
-    if (400..=500).contains(&desired) {
-        if let Some(w) = asc.iter().copied().find(|&w| w > desired && w <= 500) {
-            return w;
-        }
-        if let Some(w) = below_desc() {
-            return w;
-        }
-        if let Some(w) = above_asc(500) {
-            return w;
-        }
-    } else if desired < 400 {
-        if let Some(w) = below_desc() {
-            return w;
-        }
-        if let Some(w) = above_asc(desired) {
-            return w;
-        }
-    } else {
-        if let Some(w) = above_asc(desired) {
-            return w;
-        }
-        if let Some(w) = below_desc() {
-            return w;
-        }
-    }
-    asc.first().copied().unwrap_or(400)
-}
-
-fn make_font(face: &Face, size: f64, weight: u16, italic: bool, synthetic_bold: bool, chain: Vec<Rc<Font>>) -> Font {
-    let desc = match face.system_ui {
-        Some(ctw) => {
-            let num = CFNumber::new_f64(ctw);
-            let traits = CFDictionary::<CFString, CFType>::from_slices(&[unsafe { kCTFontWeightTrait }], &[&*num as &CFType]);
-            let attrs = CFDictionary::<CFString, CFType>::from_slices(&[unsafe { kCTFontTraitsAttribute }], &[&*traits as &CFType]);
-            unsafe { face.desc.copy_with_attributes(attrs.as_opaque()) }
-        }
-        None => face.desc.clone(),
-    };
-    let plain = unsafe { CTFont::with_font_descriptor(&desc, size as CGFloat, std::ptr::null()) };
-    // Cascade list: remaining CSS families in order, then the system defaults.
-    let mut cascade: Vec<CFRetained<CTFontDescriptor>> = chain.iter().map(|f| unsafe { f.plain.font_descriptor() }).collect();
-    if let Some(sys) = unsafe { plain.default_cascade_list_for_languages(None) } {
-        let sys: CFRetained<CFArray<CTFontDescriptor>> = unsafe { CFRetained::cast_unchecked(sys) };
-        cascade.extend(sys.iter());
-    }
-    let ct = if cascade.is_empty() {
-        plain.clone()
-    } else {
-        let arr = CFArray::from_retained_objects(&cascade);
-        let attrs = CFDictionary::<CFString, CFType>::from_slices(&[unsafe { kCTFontCascadeListAttribute }], &[arr.as_opaque() as &CFType]);
-        let d = unsafe { desc.copy_with_attributes(attrs.as_opaque()) };
-        unsafe { CTFont::with_font_descriptor(&d, size as CGFloat, std::ptr::null()) }
-    };
-    let typo = os2(&plain).and_then(|t| {
-        let asc = be_u16(&t, 68)? as i16 as f64;
-        let desc = be_u16(&t, 70)? as i16 as f64;
-        let upem = unsafe { plain.units_per_em() } as f64;
-        (upem > 0.0).then(|| (asc * size / upem, -desc * size / upem))
-    });
-    let color = unsafe { plain.symbolic_traits() }.contains(CTFontSymbolicTraits::TraitColorGlyphs);
-    Font {
-        family: unsafe { plain.family_name() }.to_string(),
-        ascent: unsafe { plain.ascent() },
-        descent: unsafe { plain.descent() },
-        line_gap: unsafe { plain.leading() },
-        x_height: unsafe { plain.x_height() },
-        cap_height: unsafe { plain.cap_height() },
-        ct,
-        plain,
-        synthetic_bold: synthetic_bold && !color,
-        synthetic_italic: italic && !face.italic,
-        size,
-        weight,
-        italic,
-        color,
-        chain,
-        typo,
-        fallbacks: RefCell::new(HashMap::new()),
-    }
-}
-
-/// Resolve a CSS font (cached). Never fails: with no usable family the default (Times) is used,
-/// as in Chrome.
-pub fn resolve(q: &FontQuery) -> Rc<Font> {
-    let key = (q.families.join("\u{1}"), q.weight, q.italic, q.size.to_bits());
-    if let Some(f) = FONTS.with(|m| m.borrow().get(&key).cloned()) {
-        return f;
-    }
-    let mut matched: Vec<Face> = Vec::new();
-    for name in q.families {
-        if let Some(fam) = family(name) {
-            matched.push(match_face(&fam, q.weight, q.italic));
-        }
-    }
-    if matched.is_empty() {
-        // Chrome's standard font; if even that is missing, any font CoreText will give us.
-        match family("Times").or_else(|| family("Helvetica")) {
-            Some(fam) => matched.push(match_face(&fam, q.weight, q.italic)),
-            None => {
-                let ct = unsafe { CTFont::with_name(&CFString::from_str("Times-Roman"), q.size, std::ptr::null()) };
-                matched.push(Face { desc: unsafe { ct.font_descriptor() }, weight: 400, italic: false, normal_width: true, system_ui: None });
-            }
-        }
-    }
-    let synth = |f: &Face| q.weight >= 600 && f.weight < 600 && f.system_ui.is_none();
-    let chain: Vec<Rc<Font>> = matched[1..].iter().map(|f| Rc::new(make_font(f, q.size, q.weight, q.italic, synth(f), Vec::new()))).collect();
-    let font = Rc::new(make_font(&matched[0], q.size, q.weight, q.italic, synth(&matched[0]), chain));
-    FONTS.with(|m| {
-        let mut m = m.borrow_mut();
-        if m.len() > 512 {
-            m.clear();
-        }
-        m.insert(key, font.clone());
-    });
-    font
-}
-
-/// Resolve a parsed shorthand.
-/// What a CSS font resolves to for `text` (UTF-16), as JSON: the font, its metrics, the runs with their fallback
-/// fonts (the binding's `_fontInfo` test hook). None when the shorthand does not parse.
-pub fn debug_info(css_font: &str, text: &[u16]) -> Option<String> {
-    let p = parse_shorthand(css_font)?;
-    let font = resolve_parsed(&p);
-    let runs: Vec<String> = font
-        .runs(text)
-        .iter()
-        .map(|r| format!("{{\"start\":{},\"end\":{},\"family\":{:?},\"ps\":{:?},\"bold\":{},\"italic\":{}}}", r.start, r.end, r.font.family, unsafe { r.font.plain.post_script_name() }.to_string(), r.font.synthetic_bold, r.font.synthetic_italic))
-        .collect();
-    let lm = font.line_metrics();
-    let (ea, ed) = font.em_ascent_descent();
-    Some(format!(
-        "{{\"family\":{:?},\"ps\":{:?},\"syntheticBold\":{},\"ascent\":{},\"descent\":{},\"lineGap\":{},\"blink\":[{},{},{}],\"em\":[{},{}],\"runs\":[{}]}}",
-        font.family,
-        unsafe { font.plain.post_script_name() }.to_string(),
-        font.synthetic_bold,
-        font.ascent,
-        font.descent,
-        font.line_gap,
-        lm.ascent,
-        lm.descent,
-        lm.line_gap,
-        ea,
-        ed,
-        runs.join(",")
-    ))
-}
-
-pub fn resolve_parsed(p: &ParsedFont) -> Rc<Font> {
-    resolve(&FontQuery { families: &p.families, weight: p.weight, italic: p.italic, size: p.size })
-}
-
-// ------------------------------------------------------------------------------- text helpers
-
-pub fn cfstring_utf16(text: &[u16]) -> CFRetained<CFString> {
-    unsafe { CFString::with_characters(None, text.as_ptr(), text.len() as isize) }.unwrap_or_else(|| CFString::from_str(""))
-}
-
-fn has_glyphs(ct: &CTFont, cluster: &[u16]) -> bool {
-    // Variation selectors, ZWJ and tag characters are consumed by shaping; only real characters
-    // need glyphs.
-    let mut i = 0;
-    while i < cluster.len() {
-        let (cp, n) = decode_utf16_at(cluster, i);
-        if !is_default_ignorable(cp) && !(0x1F3FB..=0x1F3FF).contains(&cp) || i == 0 {
-            let units = &cluster[i..i + n];
-            let mut glyphs = [0u16; 2];
-            let ok = unsafe { ct.glyphs_for_characters(NonNull::new_unchecked(units.as_ptr() as *mut u16), NonNull::new_unchecked(glyphs.as_mut_ptr()), n as isize) };
-            if !ok || glyphs[0] == 0 {
-                return false;
-            }
-        }
-        i += n;
-    }
-    true
-}
-
-pub fn decode_utf16_at(s: &[u16], i: usize) -> (u32, usize) {
-    let c = s[i] as u32;
-    if (0xD800..0xDC00).contains(&c) && i + 1 < s.len() {
-        let d = s[i + 1] as u32;
-        if (0xDC00..0xE000).contains(&d) {
-            return (0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00), 2);
-        }
-    }
-    (c, 1)
-}
-
-fn is_default_ignorable(cp: u32) -> bool {
-    matches!(cp, 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0xFE00..=0xFE0F | 0xFEFF | 0xE0000..=0xE0FFF | 0x00AD | 0x034F)
-}
-
-fn is_combining(cp: u32) -> bool {
-    matches!(cp, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F | 0x3099..=0x309A)
-}
-
-/// End of the grapheme starting at `i` (a simplified UAX #29: combining marks, variation
-/// selectors, emoji modifiers, ZWJ sequences, keycaps, flags and tag sequences).
-pub fn grapheme_end(s: &[u16], i: usize) -> usize {
-    let (first, n) = decode_utf16_at(s, i);
-    let mut j = i + n;
-    if (0x1F1E6..=0x1F1FF).contains(&first) && j < s.len() {
-        let (next, m) = decode_utf16_at(s, j);
-        if (0x1F1E6..=0x1F1FF).contains(&next) {
-            return j + m;
-        }
-    }
-    if first == 0x0D && j < s.len() && s[j] == 0x0A {
-        return j + 1;
-    }
-    while j < s.len() {
-        let (cp, m) = decode_utf16_at(s, j);
-        if is_combining(cp) || (0xFE00..=0xFE0F).contains(&cp) || (0x1F3FB..=0x1F3FF).contains(&cp) || (0xE0020..=0xE007F).contains(&cp) || cp == 0x20E3 {
-            j += m;
-        } else if cp == 0x200D {
-            j += m;
-            if j < s.len() {
-                let (_, k) = decode_utf16_at(s, j);
-                j += k;
-            }
-        } else {
-            break;
-        }
-    }
-    j
-}
-
-/// Graphemes Chrome renders with emoji presentation (default emoji presentation characters,
-/// VS16 / keycap / ZWJ / modifier / flag sequences).
-fn is_emoji_cluster(cluster: &[u16]) -> bool {
-    let (first, n) = decode_utf16_at(cluster, 0);
-    let rest = &cluster[n..];
-    if rest.contains(&0xFE0E) {
-        return false;
-    }
-    if rest.contains(&0xFE0F) || rest.contains(&0x200D) || rest.contains(&0x20E3) {
-        return true;
-    }
-    if rest.len() >= 2 && (0x1F1E6..=0x1F1FF).contains(&first) {
-        return true;
-    }
-    emoji_presentation(first)
-}
-
-fn emoji_presentation(cp: u32) -> bool {
-    const BMP: &[(u32, u32)] = &[
-        (0x231A, 0x231B), (0x23E9, 0x23EC), (0x23F0, 0x23F0), (0x23F3, 0x23F3), (0x25FD, 0x25FE), (0x2614, 0x2615), (0x2648, 0x2653), (0x267F, 0x267F),
-        (0x2693, 0x2693), (0x26A1, 0x26A1), (0x26AA, 0x26AB), (0x26BD, 0x26BE), (0x26C4, 0x26C5), (0x26CE, 0x26CE), (0x26D4, 0x26D4), (0x26EA, 0x26EA),
-        (0x26F2, 0x26F3), (0x26F5, 0x26F5), (0x26FA, 0x26FA), (0x26FD, 0x26FD), (0x2705, 0x2705), (0x270A, 0x270B), (0x2728, 0x2728), (0x274C, 0x274C),
-        (0x274E, 0x274E), (0x2753, 0x2755), (0x2757, 0x2757), (0x2795, 0x2797), (0x27B0, 0x27B0), (0x27BF, 0x27BF), (0x2B1B, 0x2B1C), (0x2B50, 0x2B50),
-        (0x2B55, 0x2B55),
-    ];
-    if cp < 0x10000 {
-        return BMP.iter().any(|&(a, b)| (a..=b).contains(&cp));
-    }
-    // Supplementary emoji blocks: nearly everything there defaults to emoji presentation; the
-    // text-default exceptions are rare symbols that text fonts lack anyway.
-    matches!(cp, 0x1F004 | 0x1F0CF | 0x1F18E | 0x1F191..=0x1F19A | 0x1F1E6..=0x1F1FF | 0x1F201 | 0x1F21A | 0x1F22F | 0x1F232..=0x1F236 | 0x1F238..=0x1F23A | 0x1F250..=0x1F251)
-        || (0x1F300..=0x1F64F).contains(&cp) && !matches!(cp, 0x1F321..=0x1F32C | 0x1F336 | 0x1F37D | 0x1F394..=0x1F39F | 0x1F3CB..=0x1F3CE | 0x1F3D4..=0x1F3DF | 0x1F3F1..=0x1F3F3 | 0x1F3F5..=0x1F3F7 | 0x1F43F | 0x1F441 | 0x1F4FD..=0x1F4FE | 0x1F53E..=0x1F54A | 0x1F54F | 0x1F568..=0x1F579 | 0x1F57B..=0x1F594 | 0x1F597..=0x1F5A3 | 0x1F5A5..=0x1F5FA)
-        || (0x1F680..=0x1F6FF).contains(&cp) && !matches!(cp, 0x1F6C6..=0x1F6CB | 0x1F6CD..=0x1F6CF | 0x1F6D3..=0x1F6D4 | 0x1F6E0..=0x1F6EA | 0x1F6F0..=0x1F6F3)
-        || (0x1F7E0..=0x1F7F0).contains(&cp)
-        || (0x1F90C..=0x1FAFF).contains(&cp) && cp != 0x1F93B && cp != 0x1F946
-}
-
-#[allow(dead_code)]
-fn _assert_types(_: CGAffineTransform) {}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn families() {
-        for name in ["Times", "Courier", "courier", "times new roman", "Helvetica", "PingFang SC", "Apple Color Emoji", "sans-serif", "system-ui"] {
-            let lower = name.to_lowercase();
-            let canon = system_family_name(&lower);
-            let fam = family(name);
-            eprintln!("{name}: canon={canon:?} faces={:?}", fam.map(|f| f.faces.iter().map(|f| (f.weight, f.italic, f.normal_width)).collect::<Vec<_>>()));
-        }
-        let names = unsafe { CTFontManagerCopyAvailableFontFamilyNames() };
-        let names: CFRetained<CFArray<CFString>> = unsafe { CFRetained::cast_unchecked(names) };
-        let v: Vec<String> = names.iter().map(|n| n.to_string()).filter(|n| n.starts_with("Tim") || n.starts_with("Cour") || n.starts_with("Apple Ch") || n.starts_with("Papy")).collect();
-        eprintln!("{v:?} total {}", names.len());
-        let t = unsafe { CTFont::with_name(&CFString::from_str("Times"), 12.0, std::ptr::null()) };
-        eprintln!("Times by name: family={} ps={}", unsafe { t.family_name() }, unsafe { t.post_script_name() });
-    }
 }

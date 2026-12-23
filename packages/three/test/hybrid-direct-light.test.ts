@@ -189,7 +189,7 @@ test("the dispatch is present only in views with a custom model and reports proj
     const mesh = new T.Mesh(geometry, m);
     const row = inspector.record(mesh, m, -1, 0, 6);
     const { info } = hits.reserve(m, geometry, mesh);
-    hits.finishLights([], params);
+    hits.finishLights([], params, new T.PerspectiveCamera());
     hits.describe(inspector, row, m, geometry, info);
     hits.assemble();
     return row;

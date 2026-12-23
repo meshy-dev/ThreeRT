@@ -31,6 +31,8 @@ targets:
         group: Shared
       - path: ../macos/ThreeRT/PackageFiles.swift
         group: Shared
+      - path: ../macos/ThreeRT/Published.swift
+        group: Shared
       - path: ../macos/ThreeRT/Loading.swift
         group: Shared
       - path: ../macos/ThreeRT/Preferences.swift
