@@ -66,8 +66,9 @@ own set-up code may measure its models. In the sample that takes about 40 ms onc
 
 `--no-edits` leaves them out. A project without edits gets the same build as ever. An edit list that can't be read or
 applied stops the build. `threert bundle`, `package` and the Android and iOS builds don't have the edits yet and say so.
-In a project that Vite builds, edits reach the files of its `public` folder and meshes made in code, but not files that
-the game imports, and its colliders keep the shapes they had.
+In a project that Vite builds, edits reach the files that the game loads by their path, from its `public` folder or from
+beside the page, and meshes made in code, but not files that the game imports, and its colliders keep the shapes they
+had.
 
 ## How it works
 
@@ -97,8 +98,8 @@ the game imports, and its colliders keep the shapes they had.
   game's materials: the edited look is put on while a picture is drawn and taken off again. A hit flash or a flicker
   that the game puts on a material therefore still shows, and a material shared with other objects stays as it is.
   An animated object that is scaled keeps its skeleton: the scale sits above the top bones, in the game and in the saved
-  GLB, and the clip plays on. Copies with looks of their own are worked out one by one, the clicked one first. While
-  a slider is dragged the others follow when there is time.
+  GLB, and the clip plays on. The new shape is worked out once for all copies, and the colours for each look among
+  them, the clicked one's first. While a slider is dragged the others follow when there is time.
 - **Colour** ([fade.ts](fade.ts)). Where an object's colours come from a picture, or from a colour of each instance, new
   paint takes over the hue, and light and dark stay: the grain of the wood shows on. The game's own shader stays, with a
   few lines added around the place where it reads the colours.
@@ -139,8 +140,8 @@ The notes and how they are judged are in [notes/](notes/README.md), the measurem
 - Tried on macOS only, in Chrome and on the desktop host.
 - Rays draw an edited look like any other. They leave out one whose nodes they can't read, as they do in the game itself.
 - A Vite project opens in a browser page, not on the desktop host yet, so its edits are not seen ray traced while you work.
-- A page that brings three.js in a finished bundle, together with the game, can't be opened. With three.js from another
-  server, `THREE.Clock` and `THREE.Timer` go on during a pause.
+- A page that brings three.js in a finished bundle, together with the game, can't be opened, unless `--entry` names the
+  game's source. With three.js from another server, `THREE.Clock` and `THREE.Timer` go on during a pause.
 - What a game works out from its camera stays as it was for the game's view while you look around: parts of the world it
   has left out, levels of detail, and pictures turned towards the camera by code.
 - `import()` and `Promise` are not part of the game's clock. Work that was under way at the pause, such as a file being
@@ -154,6 +155,9 @@ The notes and how they are judged are in [notes/](notes/README.md), the measurem
   material is not found under it, and a value the game steps on there does not add up.
 - A mesh whose vertices the game rewrites while it runs can't be edited: the game would undo the edit. The panel says so.
 - A mesh with several materials, and a `BatchedMesh`, can't be edited. The panel says so.
+- A shape that the game makes with random numbers, such as a jittered rock, is another one at every start. Its edit goes
+  onto the one made in its place in the order, and is worked out for the new shape. When a level is built again without
+  a new start, such an edit is gone until the next one.
 - When the game gives an edited object another look and leaves it on for half a second, the edit is worked out again from
   the new look. Until then the object shows the game's look where the two disagree. A colour or glow that never rests,
   such as a slow pulse, therefore stays the game's, and only the rest of the edit shows.
