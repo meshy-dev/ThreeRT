@@ -16,6 +16,8 @@ export class Stage {
   private depth = 0;
   private open?: Draw;
   private replaying = false;
+  /** How many times something was drawn. */
+  draws = 0;
   private readonly gates = new WeakMap<object, unknown>();
 
   constructor(clock: Clock) { this.clock = clock; }
@@ -64,6 +66,7 @@ export class Stage {
   }
 
   private record<T>(run: () => T, redo: () => void, view?: View): T {
+    if (this.depth === 0) this.draws++;
     if (this.depth === 0 && !this.replaying) {
       this.now.push(this.open = { redo, view });
       if (view) this.view = view;

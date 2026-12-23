@@ -20,7 +20,7 @@ const startedAt = Reflect.get(globalThis, "Date").now() - realNow();
 /** Milliseconds since 1970 with fractions, so the game's and the tool's times can be compared. */
 export const epoch = () => startedAt + realNow();
 
-interface Waiting { key: string; note?: number; received: number; applied: number; build: number; drawn: boolean; tries: number }
+interface Waiting { key: string; note?: number; received: number; applied: number; build: number; draws: number; tries: number; started?: number }
 
 export class LiveEdit {
   readonly clock = new Clock();
@@ -46,8 +46,9 @@ export class LiveEdit {
   private unconfirmed = 0;
   private followed = 0;
   private driver?: Driver;
-  /** How long slider changes took to reach the screen, in ms. */
+  /** How long slider changes took to reach the screen, in ms, and where the time went. */
   readonly slides: number[] = [];
+  readonly slideStages: { wait: number; build: number; show: number; draw: number; frames: number }[] = [];
 
   start(modules: { physics?: unknown[] } = {}) {
     const { clock, tracker, link } = this;
@@ -64,7 +65,8 @@ export class LiveEdit {
       slide: (step, param, value, done) => { if (this.selected) this.slide = { key: this.selected.asset.key, step, param, value, done, at: epoch() }; },
       undo: () => this.back("undo"), redo: () => this.back("redo"),
     });
-    clock.onPausedFrame = () => { this.stage.redraw(); this.tick(); };
+    // Changes go in before the frame is drawn, so that this very frame shows them.
+    clock.onPausedFrame = () => { this.tick(); this.stage.redraw(); };
     clock.onFrame = () => { this.stage.newFrame(); this.tick(); };
     // The tool has left its first message before it started the game.
     link.poll();
@@ -74,7 +76,12 @@ export class LiveEdit {
 
   // ------------------------------------------------------------------------------------------ every frame
 
+  private readonly soon: (() => void)[] = [];
+  /** Calls back at the start of the next frame, paused or not. */
+  nextFrame(f: () => void) { this.soon.push(f); }
+
   private tick() {
+    for (const f of this.soon.splice(0)) f();
     // A game that rewrites the page takes the panel along.
     if (!this.panel.root.isConnected) document.body.appendChild(this.panel.root);
     this.settle();
@@ -83,15 +90,19 @@ export class LiveEdit {
     this.driver?.frame();
   }
 
-  /** Reports edits once a frame with them is out. */
+  /** Reports edits once a frame with them is out. This runs at the start of a frame, when the one before is on its way. */
   private settle() {
     if (!this.waiting.length) return;
     const stats = (this.stage.view?.renderer as { getHybridStats?(): Record<string, unknown> } | undefined)?.getHybridStats?.();
     this.waiting = this.waiting.filter(w => {
-      if (!w.drawn) { w.drawn = true; return true; }
+      if (this.stage.draws === w.draws) return true;
       // New shaders still compile: the edit is only partly on screen.
       if (stats && (stats.rasterReason || stats.pendingMeshes || stats.pendingPrograms) && w.tries++ < 600) return true;
-      if (w.note === undefined && w.key === "") { this.slides.push(epoch() - w.received); return false; }
+      if (w.note === undefined && w.key === "") {
+        this.slides.push(epoch() - w.received);
+        this.slideStages.push({ wait: w.started! - w.received, build: w.build, show: w.applied - w.started! - w.build, draw: epoch() - w.applied, frames: w.tries + 1 });
+        return false;
+      }
       this.link.send({ t: "shown", key: w.key, note: w.note, received: w.received, applied: w.applied, frame: epoch(), build: w.build, stats: stats && pickStats(stats) });
       const row = this.rows.find(r => r.id === w.note);
       if (row) { row.busy = false; this.draw(); }
@@ -216,7 +227,7 @@ export class LiveEdit {
         this.draw();
         return;
       }
-      this.waiting.push({ key: state.key, note, received, applied: epoch(), build, drawn: false, tries: 0 });
+      this.waiting.push({ key: state.key, note, received, applied: epoch(), build, draws: this.stage.draws, tries: 0 });
     }
     this.states.set(state.key, state);
     if (row) {
@@ -263,8 +274,8 @@ export class LiveEdit {
     const steps = state.steps.map(step => step.id === s.step ? { ...step, values: { ...step.values, [s.param]: s.value } } : step);
     try {
       if (steps.find(x => x.id === s.step)?.values[s.param] !== state.steps.find(x => x.id === s.step)?.values[s.param]) {
-        const build = this.show(asset, steps);
-        this.waiting.push({ key: "", received: s.at, applied: epoch(), build, drawn: false, tries: 0 });
+        const started = epoch(), build = this.show(asset, steps);
+        this.waiting.push({ key: "", received: s.at, started, applied: epoch(), build, draws: this.stage.draws, tries: 0 });
         this.states.set(s.key, { ...state, steps });
       }
       if (s.done) { this.unconfirmed++; this.link.send({ t: "set", key: s.key, step: s.step, param: s.param, value: s.value, at: s.at }); this.unsent = undefined; }

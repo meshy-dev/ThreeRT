@@ -71,9 +71,11 @@ export class Driver {
       case "game": return (globalThis as any).game?.state?.();
       case "call": return (globalThis as any).game[a.name](...a.args ?? []);
       case "clock": return { ...live.clock.snapshot(), paused: live.clock.paused, real: performance.now() };
+      case "frames": return new Promise(done => { const from = performance.now(); let n = 0; const count = () => { if (++n < 30) live.nextFrame(count); else done((n - 1) / (performance.now() - from) * 1000); }; live.nextFrame(count); });
       case "rows": return live.rows;
       case "panel": return { html: live.panel.root.outerHTML.length, text: live.panel.root.textContent };
       case "slides": return live.slides;
+      case "slideStages": return live.slideStages;
       case "below": {
         // The height of an object's surface straight under a point, as drawn.
         const { scene } = live.stage.view!, o = scene.getObjectByName(a.object)!;
