@@ -54,8 +54,9 @@ channel settings and exceptions. Notes on single parts:
   array from `getChannelData` after a `start()` are not heard unless the page calls `getChannelData` again. Decoded
   buffers stay native, and their JS arrays are made on first use.
 - **`state`** is `running` from the start: a native app needs no click before it may play.
-- **HRTF** costs far more than equal power per sound. three.js selects it for every `PositionalAudio`, so a game with
-  dozens of sounds at once should set `sound.panner.panningModel = "equalpower"` on the less important ones.
+- **HRTF** costs about four times as much as equal power per sound, and eight times while the sound or the listener
+  moves. three.js selects it for every `PositionalAudio`. A game with a hundred sounds at once can set
+  `sound.panner.panningModel = "equalpower"` on the less important ones.
 
 ## Threads and the device
 

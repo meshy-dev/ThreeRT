@@ -34,6 +34,8 @@ mod dynamics_compressor;
 pub use dynamics_compressor::*;
 mod gain;
 pub use gain::*;
+mod hrtf;
+pub(crate) use self::hrtf::HrtfTable;
 mod iir_filter;
 pub use iir_filter::*;
 #[cfg(feature = "media")]

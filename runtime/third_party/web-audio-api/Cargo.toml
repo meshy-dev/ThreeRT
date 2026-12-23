@@ -132,7 +132,7 @@ version = "3.5"
 optional = true
 
 [dependencies.hrtf]
-version = "0.9"
+version = "0.10"
 
 [dependencies.llq]
 version = "0.1.1"
