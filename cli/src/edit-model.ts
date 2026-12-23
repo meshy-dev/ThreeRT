@@ -438,10 +438,10 @@ export class Body {
    * and no gap opens. (Conforming refinement by edge marking: Bank, Sherman and Weiser, "Refinement algorithms and
    * data structures for regular local mesh refinement", 1983.)
    */
-  refine(longest: number, mask?: ArrayLike<number>, most = 60000): boolean {
+  refine(longest: number, mask?: ArrayLike<number>, most = 60000, rounds = 8): boolean {
     const limit = longest * longest;
     let changed = false;
-    for (let round = 0; round < 8 && this.triangles < most; round++) {
+    for (let round = 0; round < rounds && this.triangles < most; round++) {
       const { p } = this, count = this.count;
       const split = new Map<number, number>();
       const key = (a: number, b: number) => a < b ? a * count + b : b * count + a;

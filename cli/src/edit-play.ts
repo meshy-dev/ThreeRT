@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { messageFile } from "../live-edit/link.ts";
 import type { AssetState, Clicked, TestRun, ToGame, ToTool } from "../live-edit/messages.ts";
+import type { Reply } from "./edit-claude.ts";
 import type { LiveBuild } from "./edit-build.ts";
 import type { Place, Plan } from "./edit-plan.ts";
 import { Store, writeWhole } from "./edit-store.ts";
@@ -14,10 +15,10 @@ import { Store, writeWhole } from "./edit-store.ts";
 export interface NoteWriter {
   /** An object was clicked: whatever can be prepared for its first note can start now. */
   prepare?(): void;
-  plan(ask: { store: Store; key: string; note: string; place: Place; clicked?: Clicked }, on?: (stage: string) => void): Promise<Answer>;
+  plan(ask: { store: Store; key: string; note: string; place: Place; clicked?: Clicked; /** A JPEG of the object. */ picture?: Uint8Array }, on?: (stage: string) => void): Promise<Answer>;
   close(): void;
 }
-export interface Answer { plan: Plan; said?: string; check(plan: Plan): void; repaired: boolean; ms: Record<string, number> }
+export interface Answer { plan: Plan; said?: string; check(plan: Plan): void; repaired: boolean; /** Why the first plan was refused. */ refused?: string; reply?: Reply; ms: Record<string, number> }
 
 /** One note's way, all on the same clock: milliseconds after the note was sent (the click comes before). */
 export interface Timing { note: string; key: string; ok: boolean; click: number; described: number; reply: number; applied: number; frame: number; saved: number; build: number; repaired: boolean }

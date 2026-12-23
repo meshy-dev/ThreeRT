@@ -18,8 +18,10 @@ export interface Style {
   format: "flat" | "strict" | "pairs";
   /** Show worked examples. */
   examples: boolean;
+  /** Who picks the sliders: the model, or code that goes by the operations. */
+  sliders: "model" | "code";
 }
-export const DEFAULT: Style = { model: "claude-opus-5-6", effort: "low", wording: "full", object: "full", format: "flat", examples: true };
+export const DEFAULT: Style = { model: "claude-opus-5-6", effort: "low", wording: "full", object: "full", format: "flat", examples: true, sliders: "model" };
 
 const range = (p: Param) => p.kind === "number" ? `${p.min}..${p.max}, normally ${p.default}` : p.kind === "choice" ? p.choices.join(" | ") : "#rrggbb";
 
@@ -40,7 +42,8 @@ const EXAMPLES: [string, Plan][] = [
 
 export function systemPrompt(style: Style): string {
   const ops = Object.entries(OPERATIONS).filter(([k]) => !style.ops || style.ops.includes(k));
-  const write = (p: Plan) => style.format === "pairs" ? { ...p, add: p.add?.map(toPairs), change: p.change?.map(({ step, ...v }) => ({ step, values: pairs(v) })) } : p;
+  const bare = ({ sliders, ...p }: Plan): Plan => style.sliders === "model" ? { ...p, sliders } : p;
+  const write = (full: Plan, p = bare(full)) => style.format === "pairs" ? { ...p, add: p.add?.map(toPairs), change: p.change?.map(({ step, ...v }) => ({ step, values: pairs(v) })) } : p;
   return `A player has paused a game, clicked an object and written a note about it. Turn the note into operations on that object's 3D model. The player sees the result at once and can fine-tune it, so give the most likely reading; never ask back.
 
 Operations:
@@ -55,8 +58,8 @@ How to answer:
 - remove: steps to take away, when the player wants something back as it was.
 - Choose values that make a clearly visible difference. "a bit" is small, "way more" or "much" is large.
 - Words about a part ("the roof", "its hat", "the light") mean the listed part that fits best.
-- sliders: 2 to 5 numbers of the operations you added or changed that the player will most likely want to adjust. step is the step's name, or "1" for the first operation in add. label is two or three plain words.
-- cannot: only when the note asks for something these operations can't do: how the game behaves, movement, sound, animation, text, new objects or new parts, or replacing it by something else. Say so in one short sentence to the player. Do the rest of the note, and if nothing is left, send no operations at all. Never put a look-alike in its place.
+${style.sliders === "model" ? `- sliders: 2 to 5 numbers of the operations you added or changed that the player will most likely want to adjust. step is the step's name, or "1" for the first operation in add. label is two or three plain words.
+` : ""}- cannot: only when the note asks for something these operations can't do: how the game behaves, movement, sound, animation, text, new objects or new parts, or replacing it by something else. Say so in one short sentence to the player. Do the rest of the note, and if nothing is left, send no operations at all. Never put a look-alike in its place.
 ${style.examples ? "\nExamples:\n" + EXAMPLES.map(([note, plan]) => `${note}\n${JSON.stringify(write(plan))}`).join("\n") + "\n" : ""}`;
 }
 
@@ -76,7 +79,7 @@ export function answerSchema(style: Style): object {
   const change = object({ step: { type: "string" }, ...target, where: { type: "string", enum: wheres }, ...(style.format === "pairs" ? { values } : all) }, ["step"]);
   return object({
     add: { type: "array", items: add }, change: { type: "array", items: change }, remove: { type: "array", items: { type: "string" } },
-    sliders: { type: "array", items: object({ step: { type: "string" }, param: { type: "string" }, label: { type: "string" } }, ["step", "param", "label"]) },
+    ...(style.sliders === "model" ? { sliders: { type: "array", items: object({ step: { type: "string" }, param: { type: "string" }, label: { type: "string" } }, ["step", "param", "label"]) } } : {}),
     cannot: { type: "string" },
   }, []);
 }
@@ -109,7 +112,7 @@ export function noteWriter(opts: { model?: string; effort?: string; style?: Part
   model.warm?.();
   return {
     prepare: () => model.warm?.(),
-    async plan({ store, key, note, place, clicked }, on): Promise<Answer> {
+    async plan({ store, key, note, place, clicked, picture }, on): Promise<Answer> {
       const from = performance.now(), { steps } = store.get(key), { model: source } = store.source(key);
       const text = describe({ name: clicked?.copy.split("#")[0] ?? key.replace(/^.*\//, "").replace(/\.glb$/i, ""), source, steps, place, clicked, brief: style.object !== "full" });
       on?.("described");
@@ -117,10 +120,12 @@ export function noteWriter(opts: { model?: string; effort?: string; style?: Part
       const check = (plan: Plan) => { evaluate(source, applyPlan(steps, plan, names, place), place.on?.[0]); };
       const talk = model.open();
       try {
-        let reply: Reply = await talk.ask(`${text}\nNote: ${note}`), plan = readAnswer(reply.value), repaired = false;
+        const question = `${text}\nNote: ${note}`;
+        let reply: Reply = await talk.ask(picture ? [{ type: "image", source: { type: "base64", media_type: "image/jpeg", data: Buffer.from(picture).toString("base64") } }, { type: "text", text: question }] : question);
+        let plan = readAnswer(reply.value), refused: string | undefined;
         const first = performance.now();
         try { check(plan); } catch (e) {
-          repaired = true;
+          refused = (e as Error).message;
           reply = await talk.ask(repairText(e as Error));
           plan = readAnswer(reply.value);
           try { check(plan); } catch (again) {
@@ -128,7 +133,7 @@ export function noteWriter(opts: { model?: string; effort?: string; style?: Part
           }
         }
         if (!plan.add && !plan.change && !plan.remove && !plan.cannot) throw new Error("The model found nothing to change. Try other words.");
-        return { plan, said: summary(steps, applyPlan(steps, plan, names, place)) || undefined, check, repaired, ms: { describe: described - from, first: first - described, total: performance.now() - from } };
+        return { plan, said: summary(steps, applyPlan(steps, plan, names, place)) || undefined, check, repaired: refused !== undefined, refused, reply, ms: { describe: described - from, first: first - described, total: performance.now() - from } };
       } finally { talk.close(); }
     },
     close: () => model.close(),

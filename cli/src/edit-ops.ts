@@ -194,7 +194,7 @@ export const OPERATIONS: Record<string, Operation> = {
     where: ["top", "bottom", "click"],
     params: {
       amount: strength("how level it gets", 0.9),
-      depth: share("how far below the highest point the flat plane lies. More depth gives a wider flat area", 0.02, 0.8, 0.25, 0.01, "of the height"),
+      depth: share("how far below the highest point the flat plane lies. More depth gives a wider flat area", 0.02, 0.8, 0.35, 0.01, "of the height"),
     },
     run(job) {
       const f = frameOf(job), { body } = job, amount = job.n("amount"), depth = job.n("depth");
@@ -208,7 +208,12 @@ export const OPERATIONS: Record<string, Operation> = {
         // Peaks come down to the plane. Dips just below it that face up are filled, so the plane has no holes.
         w[i] = over > 0 ? 1 : n[i * 3 + 1] * sign > 0.3 ? smoothstep(-band, 0, over) * 0.8 : 0;
       }
-      for (let i = 0; i < w.length; i++) p[i * 3 + 1] += (plane - p[i * 3 + 1]) * amount * w[i];
+      // What hung over the edge ends up under the new surface, not in it, where the two would flicker.
+      const under = n.slice();
+      for (let i = 0; i < w.length; i++) {
+        const y = plane - sign * 0.012 * f.height * smoothstep(0.05, -0.3, under[i * 3 + 1] * sign);
+        p[i * 3 + 1] += (y - p[i * 3 + 1]) * amount * w[i];
+      }
       body.touch(w);
     },
   },
@@ -473,7 +478,14 @@ function paint(job: Job, colour: (now: Vec3, w: number) => Vec3) {
   if (partial) { job.body.refine(f.size / 30, f.mask); f.mask = job.body.mask(job.target.part); }
   const w = region(job, f, true, 0.2);
   needPoints(job, w);
+  onlyTints(job);
   for (const limb of limbsOf(job)) repaint(limb, w, colour);
+}
+
+/** A picture texture stays, and vertex colours multiply it. */
+function onlyTints(job: Job) {
+  const names = new Set(limbsOf(job).filter(l => l.part.look.textured).map(l => l.part.name));
+  if (names.size) job.warn(`${[...names].slice(0, 3).join(", ")} ${names.size > 1 ? "have" : "has"} a picture texture, so the new colour only tints it`);
 }
 
 function cover(job: Job) {
@@ -482,6 +494,7 @@ function cover(job: Job) {
   body.refine(f.size / 24, f.mask);
   const g = { ...f, mask: body.mask(job.target.part) }, w = region(job, g, true, 0.35), { p } = body, n = body.normals().slice();
   needPoints(job, w);
+  onlyTints(job);
   const patchy = job.n("patchy"), scale = 1 / (f.size * 0.16);
   const noise = new Float64Array(body.count), value = new Float64Array(body.count);
   for (let i = 0; i < w.length; i++) if (w[i] > 0) {
@@ -536,7 +549,7 @@ function flattenSpot(job: Job, amount: number, depth: number) {
 /** A dent or a bump with a soft rim, along the direction the spot faces. */
 function spot(job: Job, f: Frame, at: Vec3, d: Vec3, radius: number) {
   const { body } = job, reach = radius * f.size, distance = job.n("distance") * f.size;
-  body.refine(reach / 6, near(body, f.mask, at, reach * 1.2));
+  refineAround(job, at, reach * 1.2, reach / 6);
   const mask = body.mask(job.target.part), n = body.normals(), { p } = body, w = new Float64Array(body.count);
   for (let i = 0; i < w.length; i++) if (mask[i]) {
     const [x, y, z] = [p[i * 3] - at[0], p[i * 3 + 1] - at[1], p[i * 3 + 2] - at[2]];
@@ -549,11 +562,19 @@ function spot(job: Job, f: Frame, at: Vec3, d: Vec3, radius: number) {
   body.touch(w);
 }
 
-function near(body: Body, mask: Float64Array, at: Vec3, reach: number) {
-  return mask.map((m, i) => {
-    const [x, y, z] = [body.p[i * 3] - at[0], body.p[i * 3 + 1] - at[1], body.p[i * 3 + 2] - at[2]];
-    return m && x * x + y * y + z * z < reach * reach ? 1 : 0;
-  });
+/** Splits the faces that reach into a ball, also a large one whose corners all lie outside. */
+function refineAround({ body, target }: Job, at: Vec3, reach: number, longest: number) {
+  for (let round = 0; round < 14; round++) {
+    const mask = body.mask(target.part), close = new Float64Array(body.count), { p } = body;
+    for (const { part: { index }, point } of body.limbsOf(target.part)) for (let t = 0; t < index.length; t += 3) {
+      const corners = [point[index[t]], point[index[t + 1]], point[index[t + 2]]];
+      const c = [0, 1, 2].map(k => (p[corners[0] * 3 + k] + p[corners[1] * 3 + k] + p[corners[2] * 3 + k]) / 3);
+      const from = (x: number, y: number, z: number) => Math.sqrt((x - c[0]) * (x - c[0]) + (y - c[1]) * (y - c[1]) + (z - c[2]) * (z - c[2]));
+      const size = Math.max(...corners.map(i => from(p[i * 3], p[i * 3 + 1], p[i * 3 + 2])));
+      if (from(at[0], at[1], at[2]) < reach + size) for (const i of corners) close[i] = mask[i];
+    }
+    if (!body.refine(longest, close, undefined, 1)) return;
+  }
 }
 
 /** Moves every point towards the middle of its neighbours, again and again. */

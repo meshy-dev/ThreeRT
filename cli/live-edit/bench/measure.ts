@@ -272,8 +272,8 @@ export class Comparison {
       const l = this.one("lightness", this.b, c) - this.one("lightness", this.a, c), k = this.one("chroma", this.b, c) - this.one("chroma", this.a, c);
       return { ok: l > 0.01 || k < -0.01, text: `${where} lightness ${n(l)}, chroma ${n(k)}` };
     }
-    const before = this.one(c.m!, this.a, c), after = this.one(c.m!, this.b, c), v = c.ratio ? after / before : after - before;
-    return { ok: within(v, c.ratio ?? c.delta!), text: `${where} ${c.m} ${c.ratio ? "×" : "Δ"} ${n(v)}, wanted ${c.ratio ?? c.delta}` };
+    const before = this.one(c.m!, this.a, c), after = this.one(c.m!, this.b, c), v = c.ratio ? after / before : c.delta ? after - before : after;
+    return { ok: within(v, c.ratio ?? c.delta ?? c.after!), text: `${where} ${c.m} ${c.ratio ? "×" : c.delta ? "Δ" : ""} ${n(v)}, wanted ${c.ratio ?? c.delta ?? c.after}` };
   }
 }
 

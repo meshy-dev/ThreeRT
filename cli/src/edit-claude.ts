@@ -4,7 +4,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { tmpdir } from "node:os";
 
 export interface Setup { model: string; effort: string; system: string; schema: object }
-export interface Reply { value: unknown; ms: number; inputTokens?: number; outputTokens?: number; thinkingTokens?: number }
+export interface Reply { value: unknown; ms: number; inputTokens?: number; outputTokens?: number; thinkingTokens?: number; /** Share of the account's window that is used up. */ window?: number }
 /** One note and its repair. */
 export interface Talk { ask(content: string | object[]): Promise<Reply>; close(): void }
 export interface Model { open(): Talk; warm?(): void; close(): void }
@@ -21,6 +21,7 @@ class ClaudeProcess implements Talk {
   private waiting?: { done(r: Reply): void; fail(e: Error): void; from: number };
   private dead?: Error;
   private resetsAt?: number;
+  private window?: number;
   readonly born = performance.now();
 
   constructor(s: Setup) {
@@ -46,7 +47,10 @@ class ClaudeProcess implements Talk {
   private read(line: string) {
     let m: any;
     try { m = JSON.parse(line); } catch { return; }
-    if (m.type === "rate_limit_event" && m.rate_limit_info?.status === "rejected") this.resetsAt = m.rate_limit_info.resetsAt;
+    if (m.type === "rate_limit_event") {
+      this.window = m.rate_limit_info?.unifiedWindows?.five_hour?.utilization;
+      if (m.rate_limit_info?.status === "rejected") this.resetsAt = m.rate_limit_info.resetsAt;
+    }
     if (m.type !== "result" || !this.waiting) return;
     const { done, fail, from } = this.waiting;
     this.waiting = undefined;
@@ -56,7 +60,7 @@ class ClaudeProcess implements Talk {
       return;
     }
     done({ value: m.structured_output, ms: performance.now() - from, inputTokens: (m.usage?.input_tokens ?? 0) + (m.usage?.cache_creation_input_tokens ?? 0) + (m.usage?.cache_read_input_tokens ?? 0),
-      outputTokens: m.usage?.output_tokens, thinkingTokens: m.usage?.output_tokens_details?.thinking_tokens });
+      outputTokens: m.usage?.output_tokens, thinkingTokens: m.usage?.output_tokens_details?.thinking_tokens, window: this.window });
   }
 
   ask(content: string | object[], limit = 60000): Promise<Reply> {
@@ -85,6 +89,12 @@ export class Claude implements Model {
     for (const p of this.ready) if (!p.alive || performance.now() - p.born > 20 * 60000) p.close();
     this.ready = this.ready.filter(p => p.alive && performance.now() - p.born <= 20 * 60000);
     while (!this.closed && this.ready.length < this.spare) this.ready.push(new ClaudeProcess(this.setup));
+  }
+
+  /** Resolves when the next process has been up for a while, as it has when a player finishes typing. */
+  async rested(ms: number) {
+    this.warm();
+    while (!this.ready[0] || performance.now() - this.ready[0].born < ms) { await new Promise(r => setTimeout(r, 50)); this.warm(); }
   }
 
   open(): Talk {

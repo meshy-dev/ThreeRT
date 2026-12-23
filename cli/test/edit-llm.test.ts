@@ -1,0 +1,69 @@
+// From a note to a plan, with recorded answers in place of the model.
+import assert from "node:assert/strict";
+import { cpSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { LimitError, Recorded } from "../src/edit-claude.ts";
+import { describe } from "../src/edit-describe.ts";
+import { answerSchema, DEFAULT, noteWriter, readAnswer, summary, systemPrompt, type Style } from "../src/edit-llm.ts";
+import { OPERATIONS } from "../src/edit-ops.ts";
+import { applyPlan } from "../src/edit-plan.ts";
+import { Store } from "../src/edit-store.ts";
+
+const dir = mkdtempSync(join(tmpdir(), "edit-llm-"));
+cpSync(join(import.meta.dirname, "../live-edit/sample/rock-yard/assets"), join(dir, "assets"), { recursive: true });
+after(() => rmSync(dir, { recursive: true, force: true }));
+const store = new Store(dir), key = "assets/lantern.glb", place = { up: [0, 1, 0] as [number, number, number], at: [0, 1, 0.05] as [number, number, number], facing: [0, 0, 1] as [number, number, number] };
+const ask = (replies: unknown[], style?: Partial<Style>) => noteWriter({ use: new Recorded({ "make it red": replies }), style }).plan({ store, key, note: "make it red", place });
+
+test("a good answer needs one call", async () => {
+  const a = await ask([{ add: [{ op: "recolor", color: "#cc2211" }], sliders: [{ step: "1", param: "amount", label: "Red" }] }]);
+  assert.equal(a.repaired, false);
+  assert.equal(a.said, "Added new colour.");
+  assert.equal(store.apply(key, a.plan, place, "note", "make it red", true).sliders[0].label, "Red");
+});
+
+test("a refused plan is sent back once, with the reason", async () => {
+  const a = await ask([{ add: [{ op: "recolor", color: "red" }] }, { add: [{ op: "recolor", color: "#cc2211" }] }]);
+  assert.equal(a.repaired, true);
+  assert.match(a.refused!, /color is "red".*Allowed: a colour such as/s);
+  await assert.rejects(ask([{ add: [{ op: "recolor", color: "red" }] }, { add: [{ op: "recolor", part: "Roof", color: "#cc2211" }] }]), /does not work, even after a second try.*Roof/s);
+});
+
+test("no answer, an empty answer and a used-up account are clear errors", async () => {
+  await assert.rejects(ask([]), /did not answer within 60 seconds/);
+  await assert.rejects(ask([{}]), /found nothing to change/);
+  await assert.rejects(ask([new LimitError("The model's usage limit is reached: resets at 5")]), /usage limit/);
+});
+
+test("a note that can't be done comes back with the reason and no steps", async () => {
+  const a = await ask([{ add: [], cannot: "I can't change how the game behaves." }]);
+  assert.deepEqual(a.plan, { cannot: "I can't change how the game behaves." });
+  assert.equal(store.apply(key, a.plan, place, "note", "x", true).changed, false);
+});
+
+test("the instructions hold every operation and value, and their examples pass the validator, in every form", () => {
+  for (const format of ["flat", "strict", "pairs"] as const) for (const sliders of ["model", "code"] as const) {
+    const style: Style = { ...DEFAULT, format, sliders }, text = systemPrompt(style);
+    for (const [op, o] of Object.entries(OPERATIONS)) { assert.ok(text.includes(`- ${op}`)); for (const p of Object.keys(o.params)) assert.ok(text.includes(p + ":")); }
+    assert.equal(text.includes("sliders"), sliders === "model");
+    const plans = text.split("\nExamples:\n")[1].split("\n").filter(l => l.startsWith("{")).map(l => readAnswer(JSON.parse(l)));
+    assert.equal(plans.length, 3);
+    const steps = applyPlan([], { add: [{ op: "cover", with: "rust", amount: 0.75 }] }, ["Post"]);
+    for (const p of plans) assert.doesNotThrow(() => applyPlan(steps, p, ["Post"], place), JSON.stringify(p));
+    assert.ok(JSON.stringify(answerSchema(style)).includes("flatten"));
+  }
+});
+
+test("the description says what a person would see", () => {
+  const { model } = store.source(key), text = describe({ name: "lantern", source: model, steps: applyPlan([], { add: [{ op: "scale", part: "Lamp", size: 2 }] }, ["Lamp"]), place });
+  for (const part of ["Base", "Post", "Lamp", "Cap"]) assert.match(text, new RegExp(`^- ${part}: \\d+% to \\d+% of the height`, "m"));
+  assert.match(text, /Lamp.*glows/);
+  assert.match(text, /\{"step":"scale1","op":"scale","part":"Lamp","size":2/);
+});
+
+test("the summary names what was added, changed and removed", () => {
+  const one = applyPlan([], { add: [{ op: "flatten" }, { op: "cover", with: "moss" }] }, ["Rock"]), two = applyPlan(one, { change: [{ step: "cover1", amount: 0.2 }], remove: ["flatten1"], add: [{ op: "smooth" }] }, ["Rock"]);
+  assert.equal(summary(one, two), "Added smooth. Changed moss. Removed flatten.");
+});

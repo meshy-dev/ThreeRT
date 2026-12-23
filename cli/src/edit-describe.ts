@@ -64,7 +64,7 @@ export function describe(opts: { name: string; source: Model; steps: Step[]; pla
   const at = Math.max(0, shown.findIndex(p => p.name === clicked?.part) - 12), some = shown.slice(at, at + 24);
   for (const p of some) {
     lines.push(`- ${p.name}: ${opts.brief ? "" : `${p.from * 100 | 0}% to ${p.to * 100 | 0}% of the height, `}${colorName(p.color)} ${p.color}, ${p.roughness > 0.7 ? "matte" : p.roughness > 0.4 ? "satin" : "shiny"} (shine ${cm(1 - p.roughness)}), ` +
-      `${p.metal > 0.5 ? "metal" : "not metal"}${p.glows ? ", glows" : ""}${p.textured ? ", has a picture texture" : ""}`);
+      `${p.metal > 0.5 ? "metal" : "not metal"}${p.glows ? ", glows" : ""}${p.textured ? ", has a picture texture that new colours only tint" : ""}`);
   }
   if (some.length < shown.length) lines.push(`- and ${shown.length - some.length} more parts`);
   if (clicked) lines.push(`Clicked: ${clicked.part ?? "it"}, on ${clicked.facing === "top" ? "a surface facing up" : clicked.facing === "bottom" ? "the underside" : "the side"}, ${clicked.height * 100 | 0}% of the way up`);
