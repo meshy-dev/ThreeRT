@@ -7,6 +7,7 @@
 //   threert build android|ios        an installable app: .apk, or .app for the simulator
 //   threert bundle                   only the game's script and files (.threert/bundle)
 //   threert package                  the desktop clients' download of a GitHub project (.threert/package)
+//   threert edit                     change a game's 3D assets, live in the paused game or from here
 //   threert doctor                   what this machine has for each platform
 //
 // Options: --project <dir> (default: the current folder), --release, --device <serial|udid>, --port <n>,
@@ -15,6 +16,7 @@ import { relative, resolve } from "node:path";
 import { loadManifest } from "./src/manifest.ts";
 import { buildDesktop, desktopValueFlags } from "./src/desktop.ts";
 import { bundle } from "./src/bundle.ts";
+import { editValueFlags } from "./src/edit-flags.ts";
 
 const HELP = `threert: package a three.js game for mobile or desktop
 
@@ -27,6 +29,8 @@ const HELP = `threert: package a three.js game for mobile or desktop
   threert package                stage what ThreeRT for macOS and Windows download to play the project
                                  (index.html, game.js, the assets, files.json); publish it and name its URL
                                  in threert.json "package"
+  threert edit play              play a desktop game with the live editor: pause, click an object, write a note
+  threert edit                   change 3D assets from the command line; lists its own commands
   threert doctor                 check this machine's tools for each platform
 
 Options
@@ -80,7 +84,7 @@ export function parseArgs(argv: string[]): Args {
     if (!arg.startsWith("--")) { _.push(arg); continue; }
     const [key, inline] = arg.slice(2).split(/=(.*)/s, 2);
     if (inline !== undefined) flags.set(key, inline);
-    else if (["project", "device", "port", "name", "id", "out", "identity", "profile", "renderer", "entry", "html", "assets", ...desktopValueFlags].includes(key) && argv[i + 1] && !argv[i + 1].startsWith("--")) flags.set(key, argv[++i]);
+    else if (["project", "device", "port", "name", "id", "out", "identity", "profile", "renderer", "entry", "html", "assets", ...desktopValueFlags, ...editValueFlags].includes(key) && argv[i + 1] && !argv[i + 1].startsWith("--")) flags.set(key, argv[++i]);
     else flags.set(key, true);
   }
   return { _, flags };
@@ -135,6 +139,7 @@ async function main(argv: string[]) {
       const { dev } = await import("./src/dev.ts");
       return dev(project, m, target, { device, port, rebuild: args.flags.has("rebuild") });
     }
+    case "edit": return (await import("./src/edit.ts")).edit(args);
     case "doctor": {
       const { doctor } = await import("./src/doctor.ts");
       return doctor();

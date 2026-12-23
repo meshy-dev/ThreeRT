@@ -56,6 +56,13 @@ export class Driver {
         const p = live.pickAt(at.x, at.y);
         return typeof p === "string" ? { error: p, at } : { key: p.asset.key, copy: p.copy.id, place: p.place, clicked: p.clicked, at };
       }
+      case "probe": {
+        // A click on a given side of an object, whether or not the camera can see it now.
+        const view = live.stage.view!, o = view.scene.getObjectByName(a.object)!, box = new THREE.Box3().setFromObject(o, true), middle = box.getCenter(new THREE.Vector3()).add(new THREE.Vector3(...a.shift as [number, number, number]).multiply(box.getSize(new THREE.Vector3())));
+        const from = new THREE.Vector3(...a.from as [number, number, number]).normalize(), reach = box.getSize(new THREE.Vector3()).length() * 0.75;
+        const p = live.picker.along(new THREE.Raycaster(middle.clone().addScaledVector(from, reach), from.clone().negate()), view);
+        return typeof p === "string" ? { error: p } : { key: p.asset.key, copy: p.copy.id, place: p.place, clicked: p.clicked };
+      }
       case "note": return live.submit(a.text, a.all);
       case "slide": live.setSlider(a.step, a.param, a.value, !!a.done); return;
       case "undo": case "redo": live.back(a.act); return;

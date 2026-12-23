@@ -109,15 +109,14 @@ export class Store {
   }
 
   /** Checks a plan and makes it the new version, or throws and changes nothing. */
-  apply(key: string, plan: Plan, place: Place, by: Version["by"], note?: string) {
-    const before = this.get(key), { model, bytes } = this.source(key), names = [...new Set(model.parts.map(p => p.name))];
+  apply(key: string, plan: Plan, place: Place, by: Version["by"], note?: string, dry = false) {
+    const before = this.get(key), { model } = this.source(key), names = [...new Set(model.parts.map(p => p.name))];
     if (!model.parts.length) throw new Error(`${key} has nothing that can be edited: ${model.skipped.join(", ") || "no meshes"}`);
     const steps = applyPlan(before.steps, plan, names, place), sliders = slidersFor(steps, before.steps, plan);
     const copy = place.on?.[0], old = evaluate(model, before.steps, copy).model, now = evaluate(model, steps, copy);
     for (const p of now.model.parts) if (p.position.some(v => !Number.isFinite(v))) throw new Error(`The edit would break the surface of ${p.name}`);
-    void bytes;
     const changed = JSON.stringify(steps) !== JSON.stringify(before.steps);
-    const version = changed ? this.commit(key, { by, note, steps, sliders }) : before.version;
+    const version = changed && !dry ? this.commit(key, { by, note, steps, sliders }) : before.version;
     return { key, version, changed, steps, sliders, warnings: now.warnings, change: measureChange(old, now.model) };
   }
 

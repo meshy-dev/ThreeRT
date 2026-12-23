@@ -56,8 +56,11 @@ export function invert(m: Mat): number[] {
   return [...r, -(r[0] * x + r[4] * y + r[8] * z), -(r[1] * x + r[5] * y + r[9] * z), -(r[2] * x + r[6] * y + r[10] * z), 1];
 }
 
+/** A direction through a matrix. The matrix's own place does not count. */
 export const turn = (m: Mat, [x, y, z]: Vec3): Vec3 =>
   [m[0] * x + m[4] * y + m[8] * z, m[1] * x + m[5] * y + m[9] * z, m[2] * x + m[6] * y + m[10] * z];
+/** A point through a matrix. */
+export const move = (m: Mat, v: Vec3): Vec3 => turn(m, v).map((x, k) => x + m[12 + k]) as Vec3;
 
 function compose(n: { matrix?: number[]; translation?: number[]; rotation?: number[]; scale?: number[] }): number[] {
   if (n.matrix) return n.matrix;

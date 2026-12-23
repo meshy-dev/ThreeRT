@@ -1,7 +1,7 @@
 // From a click to an asset: which mesh was hit, which file and copy it belongs to, and how that copy stands in the
 // world, so that "top" and "left" mean what the player sees.
 import * as THREE from "three/webgpu";
-import { invert, multiply, normalize, turn, type Vec3 } from "../src/edit-model.ts";
+import { invert, move, multiply, normalize, type Vec3 } from "../src/edit-model.ts";
 import type { Place } from "../src/edit-plan.ts";
 import { cannotSave, saveMesh, toBase64 } from "./made.ts";
 import type { Clicked } from "./messages.ts";
@@ -37,11 +37,17 @@ export class Picker {
 
   /** What is under a point of the window. A string says why nothing there can be edited. */
   pick(view: View, x: number, y: number): Picked | string {
-    const { camera, scene, renderer } = view, box = renderer.domElement.getBoundingClientRect();
+    const { camera, renderer } = view, box = renderer.domElement.getBoundingClientRect();
     const ndc = new THREE.Vector2((x - box.left) / (box.width || innerWidth) * 2 - 1, 1 - (y - box.top) / (box.height || innerHeight) * 2);
     const ray = new THREE.Raycaster();
     camera.updateMatrixWorld();
     ray.setFromCamera(ndc, camera as THREE.PerspectiveCamera);
+    return this.along(ray, view);
+  }
+
+  /** The first thing on a ray. */
+  along(ray: THREE.Raycaster, view: View): Picked | string {
+    const { camera, scene } = view;
     ray.layers.mask = camera.layers.mask;
     const meshes: THREE.Object3D[] = [];
     (function walk(o: THREE.Object3D) {
@@ -92,7 +98,7 @@ export class Picker {
     const share = THREE.Triangle.getBarycoord(local, posed[0], posed[1], posed[2], new THREE.Vector3()) ?? new THREE.Vector3(1, 0, 0);
     const rest = corner(a).multiplyScalar(share.x).addScaledVector(corner(b), share.y).addScaledVector(corner(c), share.z);
     const fit = this.swapper.fit(mesh, part)!, toAsset = multiply(part.toAsset, fit.clone().invert().elements);
-    const at = turn(toAsset, [rest.x, rest.y, rest.z]);
+    const at = move(toAsset, [rest.x, rest.y, rest.z]);
     const flat = new THREE.Triangle(corner(a), corner(b), corner(c)).getNormal(new THREE.Vector3()).transformDirection(new THREE.Matrix4().fromArray(toAsset));
 
     const up = upOf(toWorld, skinned), ups: Record<string, Vec3> = {}, copies = asset.copies.filter(o => inScene(o, scene));

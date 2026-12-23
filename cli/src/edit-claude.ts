@@ -1,0 +1,117 @@
+// Asks a model through the `claude` command that is signed in on this machine. For development only: a released tool
+// needs its users' own API keys, behind the same Model interface.
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { tmpdir } from "node:os";
+
+export interface Setup { model: string; effort: string; system: string; schema: object }
+export interface Reply { value: unknown; ms: number; inputTokens?: number; outputTokens?: number; thinkingTokens?: number }
+/** One note and its repair. */
+export interface Talk { ask(content: string | object[]): Promise<Reply>; close(): void }
+export interface Model { open(): Talk; warm?(): void; close(): void }
+
+export class LimitError extends Error {
+  readonly resetsAt?: number;
+  constructor(message: string, resetsAt?: number) { super(message); this.resetsAt = resetsAt; }
+}
+
+class ClaudeProcess implements Talk {
+  private readonly child: ChildProcessWithoutNullStreams;
+  private rest = "";
+  private errors = "";
+  private waiting?: { done(r: Reply): void; fail(e: Error): void; from: number };
+  private dead?: Error;
+  private resetsAt?: number;
+  readonly born = performance.now();
+
+  constructor(s: Setup) {
+    // It runs in an empty place, so that no project's files or settings end up in the request.
+    this.child = spawn("claude", ["-p", "--model", s.model, "--effort", s.effort, "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+      "--json-schema", JSON.stringify(s.schema), "--system-prompt", s.system, "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"],
+      { cwd: tmpdir(), stdio: ["pipe", "pipe", "pipe"] });
+    this.child.stdout.setEncoding("utf8").on("data", (d: string) => {
+      const lines = (this.rest + d).split("\n");
+      this.rest = lines.pop()!;
+      for (const line of lines) if (line.trim()) this.read(line);
+    });
+    this.child.stderr.setEncoding("utf8").on("data", (d: string) => { this.errors = (this.errors + d).slice(-2000); });
+    this.child.stdin.on("error", () => {});
+    this.child.on("error", e => this.end(new Error(`The claude command can't be started: ${e.message}`)));
+    this.child.on("exit", code => this.end(new Error(`The model stopped without an answer (code ${code}). ${this.errors.trim().split("\n").at(-1) ?? ""}`.trim())));
+  }
+
+  get alive() { return !this.dead; }
+
+  private end(e: Error) { this.dead ??= e; this.waiting?.fail(this.dead); this.waiting = undefined; }
+
+  private read(line: string) {
+    let m: any;
+    try { m = JSON.parse(line); } catch { return; }
+    if (m.type === "rate_limit_event" && m.rate_limit_info?.status === "rejected") this.resetsAt = m.rate_limit_info.resetsAt;
+    if (m.type !== "result" || !this.waiting) return;
+    const { done, fail, from } = this.waiting;
+    this.waiting = undefined;
+    if (m.is_error || m.structured_output === undefined) {
+      const text = String(m.result ?? m.errors?.[0] ?? m.subtype ?? "no answer");
+      fail(this.resetsAt || /limit/i.test(text) ? new LimitError(`The model's usage limit is reached: ${text}`, this.resetsAt) : new Error(`The model gave no usable answer: ${text.slice(0, 200)}`));
+      return;
+    }
+    done({ value: m.structured_output, ms: performance.now() - from, inputTokens: (m.usage?.input_tokens ?? 0) + (m.usage?.cache_creation_input_tokens ?? 0) + (m.usage?.cache_read_input_tokens ?? 0),
+      outputTokens: m.usage?.output_tokens, thinkingTokens: m.usage?.output_tokens_details?.thinking_tokens });
+  }
+
+  ask(content: string | object[], limit = 60000): Promise<Reply> {
+    if (this.dead) return Promise.reject(this.dead);
+    return new Promise((done, fail) => {
+      const timer = setTimeout(() => { this.end(new Error(`The model did not answer within ${limit / 1000} seconds. Try again.`)); this.close(); }, limit);
+      const stop = <T>(f: (v: T) => void) => (v: T) => { clearTimeout(timer); f(v); };
+      this.waiting = { done: stop(done), fail: stop(fail), from: performance.now() };
+      this.child.stdin.write(JSON.stringify({ type: "user", message: { role: "user", content } }) + "\n");
+    });
+  }
+
+  close() { this.child.stdin.end(); this.child.kill(); }
+}
+
+/** Keeps processes started ahead of time: starting one takes longer than most answers. Each serves one note. */
+export class Claude implements Model {
+  private readonly setup: Setup;
+  private readonly spare: number;
+  private ready: ClaudeProcess[] = [];
+  private closed = false;
+  constructor(setup: Setup, spare = 2) { this.setup = setup; this.spare = spare; }
+
+  warm() {
+    // One that has waited for long may have lost its connection.
+    for (const p of this.ready) if (!p.alive || performance.now() - p.born > 20 * 60000) p.close();
+    this.ready = this.ready.filter(p => p.alive && performance.now() - p.born <= 20 * 60000);
+    while (!this.closed && this.ready.length < this.spare) this.ready.push(new ClaudeProcess(this.setup));
+  }
+
+  open(): Talk {
+    this.warm();
+    const mine = this.ready.shift() ?? new ClaudeProcess(this.setup);
+    this.warm();
+    return mine;
+  }
+
+  close() { this.closed = true; for (const p of this.ready) p.close(); this.ready = []; }
+}
+
+/** Answers from a list, for tests: the last line of the question picks one. */
+export class Recorded implements Model {
+  private readonly replies: Record<string, unknown[]>;
+  constructor(replies: Record<string, unknown[]>) { this.replies = replies; }
+  open(): Talk {
+    let left: unknown[] | undefined;
+    return {
+      ask: content => {
+        left ??= [...this.replies[String(content).split("\n").at(-1)!.replace(/^Note: /, "")] ?? []];
+        const value = left.shift();
+        if (value instanceof Error || value === undefined) return Promise.reject(value ?? new Error("The model did not answer within 60 seconds. Try again."));
+        return Promise.resolve({ value, ms: 1 });
+      },
+      close() {},
+    };
+  }
+  close() {}
+}
