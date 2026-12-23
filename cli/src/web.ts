@@ -171,7 +171,8 @@ async function fromVite(job: Job): Promise<Made> {
 
   // Our module goes into the build and has to know the game before it, which only the build can tell for sure. So take
   // what the project's source files say, and build again in the rare case that it was wrong.
-  let facts: GameFacts = { ...await guess(project), three };
+  const { named: _, ...guessed } = await guess(project);
+  let facts: GameFacts = { ...guessed, three };
   for (let last = false; ; last = true) {
     const before = await bundleBefore(job, facts, name => name);
     const result = await runVite(project, { out: stage, config: flag("--config|-c"), mode: flag("--mode|-m"), before, define: !!define }, define);
@@ -183,7 +184,13 @@ async function fromVite(job: Job): Promise<Made> {
   }
 }
 
-async function guess(project: string): Promise<Omit<GameFacts, "three">> {
+/** The renderer that a project's scripts name, if any does. */
+export async function rendererIn(project: string): Promise<GameFacts["renderer"] | undefined> {
+  const { renderer, named } = await guess(project);
+  return named ? renderer : undefined;
+}
+
+async function guess(project: string): Promise<Omit<GameFacts, "three"> & { named: boolean }> {
   const all: Evidence[] = [], physics = new Set<string>(), skip = leftOut(project);
   for (const file of walk(project, (path, name) => skip(path, name) || /^(dist|build|out|public|tests?)$/.test(name))) {
     if (!isScript(file) && !/\.(vue|svelte|html)$/.test(file) || statSync(join(project, file)).size > 4 << 20) continue;
@@ -191,7 +198,7 @@ async function guess(project: string): Promise<Omit<GameFacts, "three">> {
     all.push(await evidence(code, loaderOf(file)));
     for (const [, name] of code.matchAll(/(?:\bfrom|\bimport)\s*\(?\s*["']([^"']+)["']/g)) if (RAPIER.test(name)) physics.add(name);
   }
-  return { renderer: rendererOf(all), physics: [...physics].sort(), root: existsSync(join(project, "public")) ? "public" : "" };
+  return { renderer: rendererOf(all), named: all.some(e => e.length), physics: [...physics].sort(), root: existsSync(join(project, "public")) ? "public" : "" };
 }
 
 function runVite(project: string, job: ViteJob, define?: Names): Promise<ViteResult> {

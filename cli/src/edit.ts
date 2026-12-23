@@ -12,7 +12,7 @@ import { Store } from "./edit-store.ts";
 export const EDIT_HELP = `threert edit: change a game's 3D assets with a list of operations
 
   threert edit play              play the game with the editor: press \` to pause, click an object, write a note
-                                 (in a browser page when the project has no threert.json, or with --web)
+                                 (in a browser page with --web, for WebGLRenderer or Vite, or without a threert.json)
   threert edit list              the project's GLB assets and their edits
   threert edit show <asset>      its parts, sizes, materials, copies and edits
   threert edit ops [operation]   what the operations do, with their values and ranges

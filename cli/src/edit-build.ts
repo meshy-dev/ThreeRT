@@ -59,7 +59,7 @@ export async function buildLive(opts: { project: string; out?: string; entry?: s
   const root = manifest?.root ? relative(project, resolve(project, manifest.root)).split(sep).join("/") : "";
   if (!existsSync(entry)) throw new Error(`There is no ${entry}. Name the game's entry with --entry.`);
   const { viteProject } = await tool<{ viteProject(entry: string, project: string): unknown }>("hybrid-vite.ts");
-  if (viteProject(entry, project)) throw new Error("Live edit can't pause a project that Vite builds yet. Remove vite.config from the build, or use a plain entry.");
+  if (viteProject(entry, project)) throw new Error("Vite builds this project, so it plays in a browser page: threert edit play --web.");
   const out = resolve(opts.out ?? join(project, ".threert", "desktop")), live = join(out, "live");
   mkdirSync(live, { recursive: true });
   // Messages of an earlier run are no assets.
@@ -78,6 +78,12 @@ export async function buildLive(opts: { project: string; out?: string; entry?: s
   writeWhole(join(live, "runtime.js"), runtime);
   writeWhole(join(live, "hud.js"), keepEscape(hud));
   return { out, binary: opts.binary ?? join(out, process.platform === "win32" ? "threert-hybrid.exe" : "threert-hybrid"), runtime: join(live, "runtime.js"), script: join(out, "live.js"), project, assets, name: opts.name ?? manifest?.name ?? "Game" };
+}
+
+/** Whether a game with a threert.json plays in a page all the same: Vite builds it, or it draws with WebGL. */
+export async function needsPage(project: string): Promise<boolean> {
+  const { viteProject } = await tool<{ viteProject(entry: string, project: string): unknown }>("hybrid-vite.ts"), { rendererIn } = await import("./web.ts");
+  return !!viteProject(resolve(project, loadManifest(project).entry ?? "src/main.ts"), project) || await rendererIn(project) === "webgl";
 }
 
 /** The same for a game that runs in a browser's page, with whichever renderer of three.js it makes. */

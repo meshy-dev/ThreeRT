@@ -21,7 +21,7 @@ by the `claude` command, which has to be installed and signed in. Sliders, undo 
 5. Move the sliders, undo (also Cmd+Z), write another note. Press `` ` `` to go on.
 
 A game of your own: `node cli/threert.ts edit play --project ../my-game`. A project without a `threert.json` opens in a
-browser page, and so does any other with `--web`. `--entry src/main.ts` names the first file where there is no page,
+browser page, and so does one that Vite builds or that draws with `WebGLRenderer`, and any other with `--web`. `--entry src/main.ts` names the first file where there is no page,
 `--html` the page where there are several, `--port` a fixed port, and `--no-open` leaves the browser alone.
 
 ## What a note can do

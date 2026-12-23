@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { Args } from "../threert.ts";
 import { REPO } from "./bundle.ts";
-import { buildLive, buildLivePage, ensureHost } from "./edit-build.ts";
+import { buildLive, buildLivePage, ensureHost, needsPage } from "./edit-build.ts";
 import { noteWriter } from "./edit-llm.ts";
 import { Session, type Timing } from "./edit-play.ts";
 import { Preview } from "./edit-preview.ts";
@@ -14,7 +14,7 @@ const hostOf = (project: string) => [process.env.THREERT_HYBRID_HOST, join(proje
 
 export async function playGame(args: Args, project: string) {
   const str = (key: string) => { const v = args.flags.get(key); return typeof v === "string" ? v : undefined; };
-  const out = str("out") && resolve(str("out")!), web = args.flags.has("web") || !str("entry") && !existsSync(join(project, "threert.json"));
+  const out = str("out") && resolve(str("out")!), web = args.flags.has("web") || !str("entry") && (!existsSync(join(project, "threert.json")) || await needsPage(project));
   if (web) return playPage(args, project);
   const build = await buildLive({ project, out, entry: str("entry"), html: str("html"), assets: str("assets"), binary: out ? undefined : hostOf(project) });
   await ensureHost(build, project);
@@ -32,7 +32,7 @@ function report(session: Session) {
   session.on("noted", (n: { error?: string }) => { if (n.error) console.log("Note failed: " + n.error); });
 }
 
-/** Plays the game in a browser's page: one with WebGLRenderer, or any game that has no threert.json. */
+/** Plays the game in a browser's page: one with WebGLRenderer or Vite, or any game that has no threert.json. */
 async function playPage(args: Args, project: string) {
   const str = (key: string) => { const v = args.flags.get(key); return typeof v === "string" ? v : undefined; };
   const build = await buildLivePage({ project, out: str("out") && resolve(str("out")!), entry: str("entry"), html: str("html") });

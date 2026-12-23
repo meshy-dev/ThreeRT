@@ -9,7 +9,7 @@ import { bytesOf, run } from "./edit-samples.ts";
 Object.assign(globalThis, { self: globalThis, location: { href: "http://game/index.html" }, requestAnimationFrame: () => 0 });
 const load = (name: string): Promise<any> => import(name);
 const [{ Tracker, within }, { Swapper, fitAffine }, { Stage }, { Clock }, { Picker }, { Colliders }] = await Promise.all(["track", "swap", "stage", "clock", "pick", "physics"].map(n => load(`../live-edit/${n}.ts`)));
-const { saveMesh } = await load("../live-edit/made.ts"), THREE = await load("three/webgpu"), { GLTFLoader } = await load("three/addons/loaders/GLTFLoader.js"), rapier = await load("@dimforge/rapier3d-compat");
+const { saveMesh } = await load("../live-edit/made.ts"), { compileNodeMaterial } = await load("../../packages/three/src/tsl.ts"), { resolver } = await load("../../packages/three/src/hybrid-attributes.ts"), THREE = await load("three/webgpu"), { GLTFLoader } = await load("three/addons/loaders/GLTFLoader.js"), rapier = await load("@dimforge/rapier3d-compat");
 
 const tracker = new Tracker(), swapper = new Swapper(tracker);
 tracker.install(Tracker.listen());
@@ -176,6 +176,13 @@ test("paint shows its colour on a picture and on coloured instances, whose hues 
   near(leather.fade.getY(0), 1 / light, "the leather's light becomes the paint's", 0.02);
   near(wood.fade.getZ(0), 1 / (0.7152 * 0.4), "so does that of both trees together", 0.02);
   assert.ok(wood.material.colorNode?.isNode && !shown(plain).fade && !shown(plain).material.colorNode, "a plain material has nothing to give way");
+  // Rays compile a look by themselves. What they can't read is missing from every reflection and casts no shadow.
+  for (const o of [mesh, trees]) draw(scene, BLUE, () => {
+    const { hybridSurface, used, dropped } = compileNodeMaterial(o.material, { hybrid: { attribute: resolver(o.geometry, o.isInstancedMesh ? 2 : 1, []) } });
+    assert.deepEqual({ nodes: o.material.isNodeMaterial, hybridSurface, used, dropped }, { nodes: true, hybridSurface: true, used: ["colorNode"], dropped: [] });
+  });
+  trees.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(6).fill(0.5), 3);
+  assert.notEqual(shown(trees).material, wood.material, "new colours need a look that reads them");
   for (const { asset } of copies) show(asset, []);
   assert.deepEqual([mesh.geometry, mesh.material, trees.geometry.attributes.editFade], [g, own, undefined]);
   // A picture that comes later than the edit.
