@@ -11,7 +11,7 @@ import { shadowQuery, traceQuery } from "./hybrid-alpha.ts";
 import { radianceWGSL } from "./hybrid-radiance.ts";
 import { scatterWGSL } from "./hybrid-fog-scattering.ts";
 import { thinDeclarations, thinTrace } from "./hybrid-thin-reflections.ts";
-import { gradientFields, gradientWGSL } from "./hybrid-environment.ts";
+import { gradientFields } from "./hybrid-environment.ts";
 import { regionFields } from "./hybrid-relight.ts";
 import { coverageWGSL, coverageStart } from "./hybrid-coverage.ts";
 import { counterWGSL, type RayProbe } from "./hybrid-counters.ts";
@@ -360,7 +360,6 @@ fn sourcePixel(cell: vec2i, size: vec2u) -> vec2i {
 
 ${trace(cutouts === "test" ? "testCutouts" : "main")}${options.materialBinning ? "\n\n" + trace("traceHits") : ""}${split && bounce ? "\n\n" + trace("indirectLight") : ""}
 
-${options.interleavedGI ? gradientWGSL : ""}
 ${options.interleavedAO ? occlusionWGSL(!!options.interleavedGI) : ""}
 ${resolveWGSL(grid, { bounce: !!bounce, colored, extraShadows, filterIrradiance, filterReflections,
   filterFull: options.filterFull ?? true, guide, recovery, interleavedAO: !!options.interleavedAO, interleavedGI: !!options.interleavedGI })}

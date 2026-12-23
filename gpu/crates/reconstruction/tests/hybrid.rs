@@ -84,6 +84,7 @@ fn camera() -> Camera {
         projection: [0.; 16],
         jitter: [0.; 2],
         reset: false,
+        exposure: 1.,
     }
 }
 

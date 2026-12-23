@@ -26,7 +26,7 @@ import { directLights } from "./hybrid-highlights.ts";
 import { LightLoop, loops } from "./hybrid-light-loop.ts";
 import { leanVaryings } from "./hybrid-varyings.ts";
 import { SkyTint } from "./hybrid-sky-tint.ts";
-import { occlusionBinding, previousColorBinding, SkyMap, skyMapBinding, wideBinding } from "./hybrid-occlusion.ts";
+import { occlusionBinding, previousColorBinding, skyMapBinding, skySamplerBinding, wideBinding } from "./hybrid-occlusion.ts";
 import { KeepLookup } from "./hybrid-overrides.ts";
 import { SpecularAA } from "./hybrid-specular-aa.ts";
 import { VisibilityPipelines } from "./hybrid-pipelines.ts";
@@ -200,7 +200,6 @@ export class VisibilityPass {
   private chromaRaw?: GPUTexture;
   private occlusion?: GPUTexture;
   private occlusionGroup?: GPUBindGroup;
-  private readonly skyMap?: SkyMap;
   private readonly skyTint = new SkyTint();
   private bounceLight?: GPUTexture;
   /** Its average along the rows of the ray grid, and along the columns of that. */
@@ -316,7 +315,6 @@ export class VisibilityPass {
       this.bounce ?? new BounceMaterials(renderer, device, t => backend.get(t).texture, "hardware", false, true);
     if (plan.interleavedGI && !this.bounce) {
       this.hits.sky = true;
-      this.skyMap = new SkyMap(device);
       this.outputs.push(new THREE.StorageTexture());
       this.outputs[1].type = THREE.HalfFloatType;
     }
@@ -393,7 +391,7 @@ export class VisibilityPass {
     stats.normalUploadBytes = bounce?.upload(device) ?? 0;
     if (bounce) {
       stats.materialUploadBytes = bounce.uploadBytes;
-      stats.cubeTextures = bounce.textures.cubes;
+      stats.cubeTextures = bounce.textures.cubes - bounce.textures.derived;
       stats.volumeTextures = bounce.textures.volumes;
       stats.sampledTextures = bounce.textures.count + stats.cubeTextures + stats.volumeTextures;
       stats.packedTextures = bounce.textures.packed;
@@ -478,7 +476,7 @@ export class VisibilityPass {
       supportsEmitterFeedback(this.device.limits,
         this.traceBuffers(bounce, groups) + Number(radianceCache) + Number(coverageRepair));
     // Its own dispatch pays off where the shadows are all that is traced besides.
-    const interleavedGI = !!this.skyMap && !bounceCode && history && this.params[96] !== 0;
+    const interleavedGI = this.hits.sky && !bounceCode && history && this.params[96] !== 0;
     const interleavedAO = interleavedGI || (this.samplingPlan.interleavedAO && !bounceCode && history && this.sampling[2] > 0);
     // Occlusion rays skip cut-outs in the interleaved dispatch. Without it they would have to agree between the passes.
     const cutoutPass = !!this.cutouts && !!coverage && !bounceCode && !colored && !bounce.tintedShadows &&
@@ -1029,7 +1027,7 @@ export class VisibilityPass {
     stats.historyFrames = this.temporal?.prepare(
       params, scene, camera, renderer.getRenderTarget(),
       lights.length > 3 ? lights.slice(0, 3) : lights,
-      this.bounce ? this.hits.sceneLights : candidates.length ? candidates : lights,
+      this.bounce || this.hits.sky ? this.hits.sceneLights : candidates.length ? candidates : lights,
       emission, this.standardCoordinates ? this.sky : undefined
     ) ?? 0;
     // Tells the radiance cache to forget all of its samples.
@@ -1047,11 +1045,9 @@ export class VisibilityPass {
       stats.reflectionHistory = stats.reflectionHistoryReason === null;
       this.bounceSamples[3] = stats.reflectionHistory ? 1 : 0;
     }
-    const projected = reflections?.reuse || this.hits.projectedLighting;
-    if (projected)
-      this.matrix
-        .multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
-        .toArray(this.projectedParams, this.withEmitters.length);
+    this.matrix
+      .multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+      .toArray(this.projectedParams, this.withEmitters.length);
     // history.y is zero after a reset. Positive values carry the current
     // quality level to the validated-history classifier only.
     if (adaptive && params[145] > 0) params[145] = 1 + stats.rayBudgetLevel;
@@ -1062,21 +1058,18 @@ export class VisibilityPass {
       if (previous !== feedback.buffer) this.group = undefined;
     }
     stats.reflectionEmitterBytes = this.emitters?.feedback?.buffer?.size ?? 0;
-    device.queue.writeBuffer(uniform, 0, lights.length > 3 ? this.projectedParams : projected ? this.withProjection : this.withEmitters);
+    device.queue.writeBuffer(uniform, 0, lights.length > 3 ? this.projectedParams : this.withProjection);
     // A joint provider receives noisy lighting and handles its own history.
     // Half-rate tracing still needs the edge-aware expansion to render size.
     const joint = !!this.temporal?.joint;
     const resolve = joint && !grid.hasHalf ? undefined : this.resolve;
-    let seen: GPUTexture | undefined, sky: GPUTexture | undefined;
+    let seen: GPUTexture | undefined;
     if (this.sparseLight) {
       // Still the last frame's: the camera pass comes after the rays.
       const target = renderer.getRenderTarget();
       seen = target && !target.samples ? backend.get(target.texture)?.texture : undefined;
       if (!seen || !(seen.usage & GPUTextureUsage.TEXTURE_BINDING) || seen.width !== size.x || seen.height !== size.y)
         seen = this.unseen ??= device.createTexture({ size: [1, 1], format: "rgba16float", usage: GPUTextureUsage.TEXTURE_BINDING });
-      const env = scene.environment!;
-      renderer.initTexture(env);
-      sky = this.skyMap!.update(env, backend.get(env).texture);
       if (seen !== this.seen) this.group = undefined;
       this.seen = seen;
     }
@@ -1134,7 +1127,7 @@ export class VisibilityPass {
       const materials = testCutouts ? trace.slice(own).map(entry => entry.binding) : [];
       this.outputTextures.length = 0;
       for (const [i, t] of this.outputs.entries()) {
-        if (i === 1 && this.skyMap && !this.sparseLight) break;
+        if (i === 1 && this.hits.sky && !this.sparseLight) break;
         renderer.initTexture(t);
         this.outputTextures[i] = backend.get(t).texture;
       }
@@ -1195,16 +1188,17 @@ export class VisibilityPass {
         filter.push(target);
         if (this.sparseLight) {
           this.bounceLight ??= coarse("rgba16float");
-          const view = this.bounceLight.createView(), map = { binding: skyMapBinding, resource: sky!.createView() };
+          const view = this.bounceLight.createView(), { texture, sampler } = this.hits.lobes!;
+          const sky = [{ binding: skyMapBinding, resource: texture.createView({ dimension: "cube" }) }, { binding: skySamplerBinding, resource: sampler }];
+          const velocity = { binding: 32, resource: this.temporal!.velocity!.createView() };
           const widen = (pipeline: GPUComputePipeline, from: GPUTextureView, to: GPUTextureView) => device.createBindGroup({
             layout: pipeline.getBindGroupLayout(0),
             entries: [...shared.filter(entry => [1, 2, 4, 28].includes(entry.binding)), target,
               { binding: 9, resource: from }, { binding: 7, resource: to }],
           });
           this.wideGroups = [widen(widenRows!, view, rows!), widen(widenColumns!, rows!, wide!)];
-          filter.push({ binding: 9, resource: view }, map, { binding: wideBinding, resource: wide! },
-            { binding: 32, resource: this.temporal!.velocity!.createView() });
-          light.push({ binding: 7, resource: view }, map, { binding: previousColorBinding, resource: seen!.createView() });
+          filter.push({ binding: 9, resource: view }, ...sky, { binding: wideBinding, resource: wide! }, velocity);
+          light.push({ binding: 7, resource: view }, ...sky, velocity, { binding: previousColorBinding, resource: seen!.createView() });
         }
         this.occlusionGroup = device.createBindGroup({
           layout: occlude.getBindGroupLayout(0),
@@ -1239,7 +1233,7 @@ export class VisibilityPass {
     if (testCutouts) this.cutouts!.clear(encoder);
     feedback?.encode(encoder, stats.historyFrames <= 1);
     if (this.probe) encoder.clearBuffer(this.probe.buffer);
-    this.bounce?.updateLights(device, encoder);
+    this.hits.updateLights(device, encoder, params);
     if (resolveRadiance) this.radiance!.begin(encoder);
     if (motionFirst) this.temporal!.reprojectFirst(encoder, size.x, size.y);
     dispatch(pipeline, this.group, stats.rayWidth, stats.rayHeight);
@@ -1560,7 +1554,7 @@ export class VisibilityPass {
     }
     stats.bounce = !!this.bounce;
     stats.diffuseBounces = this.samplingPlan.bounces;
-    stats.tracedSky = (!!this.bounce || !!this.skyMap) && this.params[96] !== 0;
+    stats.tracedSky = (!!this.bounce || this.hits.sky) && this.params[96] !== 0;
     if (this.particles.active) {
       const version = this.hits.version;
       this.particles.dispatch(this.hits.prepareParticles(this.device));
@@ -1791,7 +1785,6 @@ export class VisibilityPass {
     this.bounceLight?.destroy();
     for (const t of this.wideLight ?? []) t.destroy();
     this.unseen?.destroy();
-    this.skyMap?.dispose();
     this.hits.dispose();
     this.lights.length = 0;
     this.shadowSlots = undefined;

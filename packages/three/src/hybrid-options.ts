@@ -82,9 +82,9 @@ export interface HybridOptions {
    * the cost of the same aoSamples. Needs the built-in temporal filter. Default false. */
   interleavedAO?: boolean;
   /** One bounce of diffuse light at the cost of the ambient occlusion: a ray for one pixel of every 4×4 block, light
-   * from the environment map, from what the last frame showed where the ray lands, and an estimate for surfaces out of
-   * the picture. It takes the place of the occlusion in the diffuse light. Needs the built-in temporal filter and an
-   * equirectangular scene.environment. Ignored with globalIllumination, which is exact. Default false. */
+   * from the environment and the ambient lights, from what the last frame showed where the ray lands, and an estimate
+   * for surfaces out of the picture. It takes the place of the occlusion in the diffuse light. Needs the built-in
+   * temporal filter and a cube or equirectangular scene.environment. Ignored with globalIllumination, which is exact. Default false. */
   interleavedGI?: boolean;
   /** Temporal adds per-instance motion, disocclusion rejection and history clamping. */
   denoiser?: "off" | "spatial" | "temporal" | "auto" | "oidn" | "dlss-rr" | "metalfx-denoised";

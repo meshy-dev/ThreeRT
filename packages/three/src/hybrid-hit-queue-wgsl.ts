@@ -109,13 +109,13 @@ fn shadeHits(@builtin(global_invocation_id) id: vec3u) {
   firstIntersection = SurfaceIntersection(1u,r.t,r.slot,r.geometry,r.primitive,r.bary,(flags & 1u) != 0u,
     transpose(hitFrames[r.slot].model),transpose(hitFrames[r.slot].inverse));
   let mirror = (flags & 2u) != 0u;
-  ${sharesRadiance || diffuseBounces > 1 ? `// Sorting must not change the sample sequence. Recover its global
+  // Sorting must not change the sample sequence. Recover its global
   // cell and sample index from the tile-local storage address.
   let index = r.address / cellStride();
   let cell = rayTile.xy + vec2u(index % rayTile.z, index / rayTile.z);
   let sampleIndex = r.address % cellStride() - 1u;
-  diffuseSeed = pathSeed(cell, sampleIndex, mirror);
-  ${sharesRadiance ? "beginPath(cell, sampleIndex, 2.0 * fract(ray.w));" : ""}` : ""}
+  pathSample = pathSeed(cell, sampleIndex, mirror);
+  ${sharesRadiance ? "beginPath(cell, sampleIndex, 2.0 * fract(ray.w));" : ""}
   rayValues[r.address] = incoming(origin,ray.xyz,select(${diffuseBounces}u,u32(params.bounce.z),mirror),mirror);
 }
 `;

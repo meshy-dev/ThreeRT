@@ -7,6 +7,9 @@ use threert_reconstruction::{
     hybrid::{Camera, Inputs, View},
 };
 
+/// The camera from JavaScript: view, projection, jitter, reset and exposure.
+pub(crate) const PARAMETERS: usize = 36;
+
 fn status(view: &View) -> String {
     let (method, reason) = view.status();
     serde_json::json!({ "method": method, "version": view.version(), "reason": reason, "input": view.input_size() })
@@ -58,10 +61,10 @@ pub(crate) fn encode(
         movement,
         specular,
     ] = ids;
-    if data.len() != 35 {
+    if data.len() != PARAMETERS {
         return Err("invalid reconstruction parameters".into());
     }
-    let floats = std::array::from_fn::<_, 35, _>(|i| f32::from_bits(data[i]));
+    let floats = std::array::from_fn::<_, PARAMETERS, _>(|i| f32::from_bits(data[i]));
     if floats.iter().any(|f| !f.is_finite()) {
         return Err("non-finite camera".into());
     }
@@ -70,6 +73,7 @@ pub(crate) fn encode(
         projection: floats[16..32].try_into().unwrap(),
         jitter: [floats[32], floats[33]],
         reset: floats[34] != 0.,
+        exposure: floats[35],
     };
     let texture = |id| st.slab.texture(id).map(|r| r.tex.clone());
     let optional = |id| (id != 0).then(|| texture(id)).transpose();
@@ -110,6 +114,7 @@ pub(crate) fn encode(
         st.finished.push(st.frame.take().unwrap().finish());
         st.finished.push(commands);
     }
+    view.finish(crate::frame_encoder(&mut st.frame, g));
     Ok(status(view))
 }
 

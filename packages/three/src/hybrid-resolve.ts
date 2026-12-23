@@ -64,6 +64,9 @@ export class MotionResolve extends T.Node<"vec4"> {
   private readonly offset=uniform(new T.Vector2());
   private readonly priorOffset=uniform(new T.Vector2());
   private readonly valid=uniform(0);
+  /** The camera of the previous frame. With its picture and its depth, both resolves go on from any frame. */
+  private readonly past={view:new T.Matrix4(),projection:new T.Matrix4()};
+  private resolver?:"filter"|"upscale";
   private readonly screen=new T.Vector2();
   private readonly projection=new T.Matrix4();
   private readonly inverse=new T.Matrix4();
@@ -108,11 +111,14 @@ export class MotionResolve extends T.Node<"vec4"> {
     this.initialized=false;
   }
 
-  /** The size of what the pipeline draws into: a target of the application, or the window. */
-  private measure(renderer:T.NodeBuilder["renderer"]){
+  /** Match what the pipeline draws into: a target of the application, or the window. A new size has no past. */
+  private fit(renderer:T.NodeBuilder["renderer"]){
     const target=renderer.getRenderTarget();
     if(target)this.screen.set(target.width,target.height);
     else renderer.getDrawingBufferSize(this.screen);
+    if(this.screen.x===this.current.width&&this.screen.y===this.current.height)return;
+    this.current.setSize(this.screen.x,this.screen.y);
+    this.initialized=false;
   }
 
   private begin(renderer:T.NodeBuilder["renderer"]){
@@ -121,8 +127,7 @@ export class MotionResolve extends T.Node<"vec4"> {
       camera.coordinateSystem=renderer.coordinateSystem;
       camera.updateProjectionMatrix();
     }
-    this.measure(renderer);
-    this.current.setSize(this.screen.x,this.screen.y);
+    this.fit(renderer);
     const w=Math.max(1,this.image.value.width),h=Math.max(1,this.image.value.height);
     const [dx,dy]=offsets[this.index];
     const span=this.settings.jitter/3;
@@ -270,24 +275,33 @@ export class MotionResolve extends T.Node<"vec4"> {
     const backend=renderer.backend as unknown as {device?:GPUDevice;get(t:T.Texture):{texture:GPUTexture}};
     if(!backend.device)return false;
     renderer.initRenderTarget(this.current);
-    const [color,z,velocity,output]=[image,depth,vectors,this.current.texture].map(t=>backend.get(t).texture);
+    renderer.initTexture(this.lastDepth.depthTexture!);
+    const [color,z,velocity,output,priorZ]=[image,depth,vectors,this.current.texture,this.lastDepth.depthTexture!].map(t=>backend.get(t).texture);
     this.superResolution??=new SuperResolution(backend.device);
     this.superResolution.render({color:color!,depth:z!,velocity:velocity!,output:output!,camera:this.camera,projection:this.projection,
-      dx:this.offset.value.x,dy:this.offset.value.y,reset:!this.initialized});
-    this.initialized=true;
+      dx:this.offset.value.x,dy:this.offset.value.y,reset:!this.initialized,
+      before:{...this.past,depth:priorZ!,dx:this.priorOffset.value.x,dy:this.priorOffset.value.y},adopt:this.resolver==="filter"});
+    this.finish(renderer,depth,"upscale");
     return true;
+  }
+
+  /** Leave the frame for the next one, whichever resolve draws that. */
+  private finish(renderer:T.NodeBuilder["renderer"],depth:T.Texture,resolver:"filter"|"upscale"){
+    this.resolver=resolver;
+    this.lastDepth.setSize(depth.width,depth.height);
+    renderer.copyTextureToTexture(depth,this.lastDepth.depthTexture!);
+    this.priorOffset.value.copy(this.offset.value);
+    this.past.view.copy(this.camera.matrixWorldInverse);
+    this.past.projection.copy(this.projection);
+    this.initialized=true;
   }
 
   private filter(renderer:T.NodeBuilder["renderer"],image:T.Texture,depth:T.Texture,vectors:T.Texture){
     this.inputs[0].value=image;
     this.inputs[1].value=depth;
     this.inputs[2].value=vectors;
-    if(!this.registered)this.measure(renderer);
-    if(this.screen.x!==this.last.width||this.screen.y!==this.last.height) {
-      this.current.setSize(this.screen.x,this.screen.y);
-      this.last.setSize(this.screen.x,this.screen.y);
-      this.initialized=false;
-    }
+    if(!this.registered)this.fit(renderer);
+    this.last.setSize(this.screen.x,this.screen.y);
     const w=depth.width,h=depth.height;
     if(!w||!h)throw new Error("Motion resolve needs a depth texture");
     // Reprojection reads the previous depth grid at its original extent.
@@ -299,15 +313,11 @@ export class MotionResolve extends T.Node<"vec4"> {
       if(!this.initialized) {
         renderer.setRenderTarget(this.last);
         renderer.clear();
-      }
+      } else renderer.copyTextureToTexture(this.current.texture,this.last.texture);
       renderer.setRenderTarget(this.current);
       this.quad.render(renderer);
       renderer.setRenderTarget(null);
-      renderer.copyTextureToTexture(this.current.texture,this.last.texture);
-      this.lastDepth.setSize(w,h);
-      renderer.copyTextureToTexture(depth,this.lastDepth.depthTexture!);
-      this.priorOffset.value.copy(this.offset.value);
-      this.initialized=true;
+      this.finish(renderer,depth,"filter");
     }finally{
       T.RendererUtils.restoreRendererState(renderer,this.saved);
     }

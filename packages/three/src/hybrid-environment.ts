@@ -54,3 +54,16 @@ fn skyMultiplier(d:vec3f) -> vec3f {
   return sky+params.forwardTint.rgb*pow(angle,params.forwardTint.w);
 }
 `;
+
+export const ambientWGSL = /* wgsl */ `
+// The share of a GGX lobe above the horizon of a hemisphere light, as Three
+// filters it. Zero roughness is a ray and full roughness the cosine lobe.
+fn upperShare(cosine: f32, roughness: f32) -> f32 {
+  let a = roughness*roughness;
+  let t = 2.0*a/(a+1.0);
+  return saturate(0.5 + 0.5*cosine/max(1e-4,sqrt(cosine*cosine + t*t*(1.0-cosine*cosine))));
+}
+fn sceneAmbient(d: vec3f, roughness: f32) -> vec3f {
+  return mix(params.ground.rgb,params.sky.rgb,upperShare(dot(d,params.up.xyz),roughness)) / PI;
+}
+`;

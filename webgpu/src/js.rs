@@ -114,7 +114,7 @@ fn install_reconstruction(c: Ctx, o: Value) {
     o.set(c, "reconstruct", c.function(|c, _, a| {
         let g = gpu()?;
         let textures = std::array::from_fn(|i| u(c,a,i));
-        let data = ids(c, arg(a,8), 35);
+        let data = ids(c, arg(a,8), reconstruction::PARAMETERS);
         // Keep the camera at slot 8. Older callers omit the optional guides.
         let reflection_surface = u(c,a,9);
         let material_albedo = u(c,a,10);
