@@ -403,7 +403,8 @@ if (!log.includes("hardware ray queries: true")) {
   assert.ok(off.flat().every(x=>x<5));
   assert.ok(panels("probe").flat().every(x=>x<5), "r188 ignores scene light probes");
   const [instances,shift,shrink,empty] = ["instances","shift","shrink","empty"].map(panels);
-  assert.ok(instances.every((row,i)=>row.every((c,j)=>i===j ? c>150 : c<5)));
+  // The gloss of a rough dielectric adds 1.4% of the white ambient light, in the mirror as in a direct view.
+  assert.ok(instances.every((row,i)=>row.every((c,j)=>i===j ? c>150 : Math.abs(c-31)<6)));
   assert.ok(shift[0][2]>150 && shift[1].every(x=>x<5) && shift[2][2]>150);
   assert.ok(shrink[0][0]>15 && shrink[0][0]<120 && shrink[2].every(x=>x<5));
   assert.ok(empty.flat().every(x=>x<5));
@@ -619,6 +620,9 @@ if (!log.includes("hardware ray queries: true")) {
   await runFixture("shadow-mask", /shadow mask checks passed/);
   for (const frame of [10, 19]) equivalent("mask-culled-" + frame, "mask-full-" + frame);
   await runFixture("furnace", /furnace checks passed/);
+  await runFixture("mirrored-light", /mirrored light checks passed/);
+  await runFixture("sparse-light", /sparse light checks passed/);
+  await runFixture("resolve-handover", /resolve handover checks passed/);
   await runFixture("shadow-channels", /shadow channel checks passed/);
   equivalent("shadow-channels-0", "shadow-channels-8");
   await runFixture("shadow-slots", /shadow slot checks passed/);
@@ -655,7 +659,10 @@ if (!log.includes("hardware ray queries: true")) {
     "backdrop-half":[1,1,0],"backdrop-red":[1,0,0],
   })) {
     const rgb=sampleRGB("shadow-lights-"+suffix);
-    assert.ok(channels.every((on,k)=>on?rgb[k]>150:rgb[k]<8),suffix+" "+rgb);
+    // A backdrop replaces the diffuse part. The green ambient light keeps its
+    // gloss on top, as in a direct view.
+    const gloss=suffix==="backdrop-red"?[0,31,0]:[0,0,0];
+    assert.ok(channels.every((on,k)=>on?rgb[k]>150:Math.abs(rgb[k]-gloss[k])<8),suffix+" "+rgb);
   }
   equivalent("shadow-lights-red","shadow-lights-static");
   equivalent("shadow-lights-blue","shadow-lights-hooks");
@@ -835,16 +842,20 @@ if (!log.includes("hardware ray queries: true")) {
       for (let i = channel; i < image.data.length; i += 4) sum += image.data[i]!;
       return sum / (image.width * image.height);
     }
-    // A mirror, a red card, and the sky. Neither single-segment budget
-    // can deliver the full path. Blocking the sky must still take effect.
+    // A mirror, a red card, and the sky. A path that ends at the card takes
+    // the sky light there, so every budget shows it. Blocking the sky must
+    // still take effect.
     const red = mean("budget-22");
     assert.ok(red > 80 && red > 2 * mean("budget-22", 1));
-    assert.ok(mean("budget-12") < 5 && mean("budget-21") < 5);
+    for (const short of ["budget-12", "budget-21"]) for (const c of [0, 1, 2])
+      assert.ok(Math.abs(mean(short, c) - mean("budget-22", c)) < 12, short + " channel " + c + " " + mean(short, c));
     assert.ok(mean("metal") > 2 * Math.max(mean("sheltered"), mean("dim")));
     equivalent("reflected-metal", "reflected-restored");
-    // In the reverse scene a white wall receives colour from the metal.
-    assert.ok(mean("white-2") > mean("white-1") + 40);
-    assert.ok(mean("white-2") > mean("white-rough") + 10);
+    // In the reverse scene a white wall receives colour from the metal. The
+    // panel fills 88.5% of the wall's view and sends back the sky in its own
+    // colour. This gives red 155, with one path segment or two.
+    for (const name of ["white-1", "white-2"]) assert.ok(Math.abs(mean(name) - 155) < 4, name + " " + mean(name));
+    assert.ok(Math.abs(mean("white-rough") - 155) < 10, "white-rough " + mean("white-rough"));
     assert.ok(mean("white-rough") > mean("white-rough", 1) + 20);
     assert.ok(Math.abs(mean("white-open") - mean("white-open", 1)) < 1);
   }

@@ -58,7 +58,7 @@ export class Reconstruction {
   private readonly size = new THREE.Vector2();
   private readonly projection = new THREE.Matrix4();
   private readonly inverse = new THREE.Matrix4();
-  private readonly params = new Float32Array(35);
+  private readonly params = new Float32Array(36);
   private readonly renderer: THREE.WebGPURenderer;
   private readonly native: ReconstructionAPI;
   private readonly get: (t: THREE.Texture) => GPUTexture;
@@ -243,6 +243,7 @@ export class Reconstruction {
         // Reset the display history only at a view discontinuity. Light
         // edits invalidate radiance separately in the reprojection pass.
         params[34] = (this.frame === 0 && !resize) || !temporal?.hasPreviousView ? 1 : 0;
+        params[35] = Math.max(renderer.toneMappingExposure, 1e-5);
         if (!local) renderer.initTexture(output);
         const dispatched = this.prepared.method !== "temporal";
         if (dispatched) {

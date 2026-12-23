@@ -11,11 +11,16 @@ import type { RayScene } from "./three-compat.ts";
 const CHUNK_TRIANGLES = 1 << 17;
 const TRIANGLE_BITS = 20;
 const MAX_TRIANGLES = 1 << TRIANGLE_BITS;
+/** Of one group. An origin holds a mesh's number in its group, and the table where the group's numbers start. */
 const MAX_MESHES = 1 << (32 - TRIANGLE_BITS);
 /** Regrouping a few small meshes is not worth a table. */
 const MIN_TRIANGLES = 1 << 12;
 /** Away from the keys of scene objects, which are id * 2^20 + instance. */
 const FIRST_KEY = 0x10_0000_0000_0000;
+/** Frames between two looks at the meshes outside of any group, and how long one has to stay as it is to join. */
+const SETTLE = 64;
+/** A mesh that keeps leaving its group waits twice as long each time, up to this. */
+const MAX_WAIT = SETTLE << 10;
 
 export interface Traced {
   o: THREE.Mesh;
@@ -29,10 +34,9 @@ export interface Traced {
   owner: object;
 }
 
-interface Member {
-  group: Group;
-  /** Its number among all members of the scene. */
-  id: number;
+/** What a chunk was made of. Any change takes the mesh out of it. */
+interface Shape {
+  mask: number;
   geometry: THREE.BufferGeometry;
   position: THREE.BufferAttribute;
   version: number;
@@ -40,35 +44,54 @@ interface Member {
   indexVersion: number;
 }
 
+interface Member extends Shape {
+  group: Group;
+  /** Its number in the group. Others that leave do not change it. */
+  local: number;
+  frame: number;
+}
+
+/** A mesh that no chunk stands for. */
+interface Loose {
+  shape?: Shape;
+  world: THREE.Matrix4;
+  /** Its mask and place, once it has settled. Meshes with the same key can share chunks. */
+  key?: string;
+  /** The frame of its last change. */
+  since: number;
+  wait: number;
+}
+
 interface Chunk {
   key: number;
-  buffer: GPUBuffer;
+  buffer?: GPUBuffer;
   vertices: number;
   origins: Uint32Array<ArrayBuffer>;
   slot: number;
+  dirty: boolean;
 }
 
 interface Group {
   world: THREE.Matrix4;
   mask: number;
-  meshes: THREE.Mesh[];
+  /** By their numbers. A mesh that left keeps its place empty. */
+  meshes: (THREE.Mesh | undefined)[];
   chunks: Chunk[];
   first: number;
-  /** Members seen this frame, and whether the first of them moved the group. */
-  seen: number;
-  placed: boolean;
-  dirty: boolean;
+  /** Members this frame where the group is, and those somewhere else. */
+  still: number;
+  moved: THREE.Mesh[];
+  live: number;
 }
 
 export class RayChunks {
   private readonly device: GPUDevice;
   private readonly rays: RayScene;
   private readonly members = new Map<THREE.Object3D, Member>();
+  private readonly loose = new WeakMap<THREE.Object3D, Loose>();
   private groups: Group[] = [];
-  /** A mesh is considered once: with the others that arrive in the same frame. */
-  private readonly known = new WeakSet<object>();
   private key = FIRST_KEY;
-  private nextId = 0;
+  private frame = 0;
   private buffer?: GPUBuffer;
   private stale = false;
   /** The table's buffer changed. */
@@ -83,46 +106,64 @@ export class RayChunks {
 
   /** Decide which of the frame's meshes the chunks stand for. `maskOf` is the instance mask a mesh would have. */
   arrange(visible: readonly Traced[], maskOf: (entry: Traced) => number) {
-    for (const g of this.groups) {
-      g.seen = 0;
-      g.placed = false;
-    }
-    let fresh: Map<string, Traced[]> | undefined;
+    const frame = ++this.frame, gather = frame % SETTLE === 0;
+    let ready: Map<string, Traced[]> | undefined, arrived: Set<string> | undefined;
     for (const entry of visible) {
       const { o } = entry;
       const m = this.members.get(o);
       if (m) {
-        if (this.same(m, entry) && maskOf(entry) === m.group.mask) this.follow(m.group, o.matrixWorld);
+        if (!this.same(m, entry, maskOf(entry))) continue;
+        m.frame = frame;
+        if (m.group.world.equals(o.matrixWorld)) m.group.still++;
+        else m.group.moved.push(o);
         continue;
       }
-      if (this.known.has(o)) continue;
-      this.known.add(o);
-      const mask = this.eligible(entry) ? maskOf(entry) : 0;
-      if (!mask) continue;
-      const key = mask + " " + o.matrixWorld.elements.join(" ");
-      fresh ??= new Map();
-      const list = fresh.get(key);
+      let l = this.loose.get(o);
+      // Meshes that arrive in the same frame join at once, before any of them has a structure of its own.
+      const fresh = !l;
+      if (!l) this.loose.set(o, l = { world: new THREE.Matrix4(), since: frame, wait: SETTLE });
+      else if (!gather) continue;
+      let mask = maskOf(entry);
+      if (!l.shape || !this.same(l.shape, entry, mask) || !l.world.equals(o.matrixWorld)) {
+        if (!this.eligible(entry)) mask = 0;
+        l.shape = mask ? this.shape(entry, mask) : undefined;
+        l.world.copy(o.matrixWorld);
+        l.since = frame;
+        l.key = undefined;
+      }
+      if (!l.shape || (!fresh && frame - l.since < l.wait)) continue;
+      // Those that found no company before only try again with somebody new.
+      if (!l.key) {
+        l.key = mask + " " + o.matrixWorld.elements.join(" ");
+        (arrived ??= new Set()).add(l.key);
+      }
+      ready ??= new Map();
+      const list = ready.get(l.key);
       if (list) list.push(entry);
-      else fresh.set(key, [entry]);
+      else ready.set(l.key, [entry]);
     }
-    // One member that moved away, changed or left takes the group with it. They go back to structures of their own.
-    const kept = this.groups.filter(g => g.seen === g.meshes.length || void this.dissolve(g));
-    if (kept.length !== this.groups.length) this.groups = kept;
-    if (fresh) for (const list of fresh.values()) this.form(list, maskOf(list[0]));
+    for (const g of this.groups) this.follow(g);
+    if (this.groups.some(g => !g.live)) this.groups = this.groups.filter(g => g.live);
+    if (arrived) for (const key of arrived) {
+      const list = ready!.get(key)!;
+      for (let i = 0; i < list.length; i += MAX_MESHES) this.form(list.slice(i, i + MAX_MESHES), maskOf(list[0]));
+    }
     if (this.stale) this.upload();
   }
 
-  /** The number of a mesh that the chunks trace. */
-  member(o: THREE.Object3D) { return this.members.get(o)?.id; }
-  get count() { return this.nextId; }
+  /** The number of a mesh that the chunks trace, among all members of the scene. */
+  member(o: THREE.Object3D) {
+    const m = this.members.get(o);
+    return m && m.group.first + m.local;
+  }
 
   /** Put the chunks among the frame's instances. */
   submit(place: (slot: number, chunk: number) => void) {
     let number = 0;
     for (const g of this.groups) {
       for (const c of g.chunks) {
-        if (g.dirty) {
-          c.slot = this.rays.add(c.key, c.buffer, c.vertices, 0, null, 0, 0, 0, g.mask, g.world.elements);
+        if (c.dirty) {
+          c.slot = this.rays.add(c.key, c.buffer!, c.vertices, 0, null, 0, 0, 0, g.mask, g.world.elements);
         } else this.rays.retain!(c.slot);
         place(c.slot, number++);
       }
@@ -132,11 +173,11 @@ export class RayChunks {
 
   /** After the scene's build has been encoded. A structure keeps nothing of the positions it was made from. */
   built() {
-    for (const g of this.groups) g.dirty = false;
-    for (const c of this.fresh) c.buffer.destroy();
-    this.fresh.length = 0;
+    for (const g of this.groups) for (const c of g.chunks) c.dirty = false;
+    for (const buffer of this.buffers) buffer.destroy();
+    this.buffers.length = 0;
   }
-  private readonly fresh: Chunk[] = [];
+  private readonly buffers: GPUBuffer[] = [];
 
   /** Two words for each chunk, the first origin and the first member. Then the origins. */
   get table() { return this.buffer; }
@@ -153,72 +194,125 @@ export class RayChunks {
       count % 3 === 0 && count > 0 && count / 3 <= MAX_TRIANGLES && !start && limit >= count && Number.isFinite(det) && det !== 0;
   }
 
-  private same(m: Member, { geometry, solid, deformed }: Traced) {
-    const { index } = geometry;
-    return !!solid && !deformed && m.geometry === geometry && m.position === geometry.getAttribute("position") &&
-      m.version === m.position.version && m.index === index && m.indexVersion === (index?.version ?? 0);
+  private shape({ geometry }: Traced, mask: number): Shape {
+    const position = geometry.getAttribute("position") as THREE.BufferAttribute, { index } = geometry;
+    return { mask, geometry, position, version: position.version, index, indexVersion: index?.version ?? 0 };
   }
 
-  // A car's parts move together: its chunks take the new place.
-  private follow(g: Group, world: THREE.Matrix4) {
-    if (!g.placed) {
-      g.placed = true;
-      if (!g.world.equals(world)) {
-        const det = world.determinant();
-        if (!Number.isFinite(det) || det === 0) return;
+  private same(s: Shape, { geometry, solid, deformed }: Traced, mask: number) {
+    const { index } = geometry;
+    return !!solid && !deformed && s.mask === mask && s.geometry === geometry && s.position === geometry.getAttribute("position") &&
+      s.version === s.position.version && s.index === index && s.indexVersion === (index?.version ?? 0);
+  }
+
+  // A car's parts move together, and its chunks take the new place. Whatever changed, left or went somewhere else on
+  // its own goes back to a structure of its own. The others stay in theirs.
+  private follow(g: Group) {
+    const { still, moved } = g;
+    g.still = 0;
+    if (!moved.length && still === g.live) return;
+    if (!still && moved.length) {
+      const world = moved[0]!.matrixWorld, det = world.determinant();
+      if (Number.isFinite(det) && det !== 0) {
         g.world.copy(world);
-        g.dirty = true;
+        for (const c of g.chunks) c.dirty = true;
       }
-    } else if (!g.world.equals(world)) return;
-    g.seen++;
+    }
+    moved.length = 0;
+    const gone = new Set<number>();
+    g.meshes.forEach((o, local) => {
+      if (!o) return;
+      const m = this.members.get(o)!;
+      if (m.frame === this.frame && g.world.equals(o.matrixWorld)) return;
+      gone.add(local);
+      g.meshes[local] = undefined;
+      this.release(o);
+    });
+    if (!gone.size) return;
+    g.live -= gone.size;
+    this.stale = true;
+    if (g.live > 1) {
+      g.chunks = g.chunks.filter(c => this.remove(g, c, gone));
+      return;
+    }
+    // One alone needs no chunk, and could share others.
+    for (const o of g.meshes) if (o) this.release(o, false);
+    g.live = 0;
+  }
+
+  private release(o: THREE.Mesh, left = true) {
+    this.members.delete(o);
+    const l = this.loose.get(o)!;
+    l.shape = undefined;
+    if (left) l.wait = Math.min(l.wait * 2, MAX_WAIT);
+  }
+
+  /** Make a chunk again without some of the group's meshes. False if nothing is left of it. */
+  private remove(g: Group, c: Chunk, gone: Set<number>) {
+    const kept = c.origins.filter(origin => !gone.has(origin >>> TRIANGLE_BITS));
+    if (kept.length === c.origins.length) return true;
+    if (!kept.length) return false;
+    this.fill(c, kept, target => {
+      const sources = g.meshes.map(o => {
+        const m = o && this.members.get(o);
+        return m && { position: m.position.array, index: m.index?.array };
+      });
+      kept.forEach((origin, at) => {
+        const { position, index } = sources[origin >>> TRIANGLE_BITS]!;
+        const corner = 3 * (origin & (MAX_TRIANGLES - 1));
+        for (let k = 0; k < 3; k++) {
+          const v = 3 * (index ? index[corner + k]! : corner + k);
+          for (let a = 0; a < 3; a++) target[9 * at + 3 * k + a] = position[v + a]!;
+        }
+      });
+    });
+    return true;
+  }
+
+  /** Give a chunk its triangles. A new key makes a new structure. */
+  private fill(c: Chunk, origins: Uint32Array<ArrayBuffer>, write: (positions: Float32Array) => void) {
+    const buffer = this.device.createBuffer({
+      label: "ThreeRT ray chunk", size: origins.length * 36, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST, mappedAtCreation: true,
+    });
+    write(new Float32Array(buffer.getMappedRange()));
+    buffer.unmap();
+    this.buffers.push(buffer);
+    Object.assign(c, { key: this.key++, buffer, vertices: origins.length * 3, origins, slot: -1, dirty: true });
   }
 
   private form(list: Traced[], mask: number) {
     let triangles = 0;
     for (const { geometry: g } of list) triangles += (g.index?.count ?? g.getAttribute("position").count) / 3;
     const { chunks: split } = this.rays;
-    if (!split || list.length < 2 || triangles < MIN_TRIANGLES || this.nextId + list.length > MAX_MESHES) return;
-    const group: Group = {
-      world: list[0].o.matrixWorld.clone(), mask, meshes: [], chunks: [], first: this.nextId, seen: 0, placed: true, dirty: true,
-    };
+    if (!split || list.length < 2 || triangles < MIN_TRIANGLES) return;
+    const group: Group = { world: list[0]!.o.matrixWorld.clone(), mask, meshes: [], chunks: [], first: 0, still: 0, moved: [], live: 0 };
     try {
-      for (const { o, geometry } of list) {
-        const position = geometry.getAttribute("position") as THREE.BufferAttribute, { index } = geometry;
+      for (const entry of list) {
+        const shape = this.shape(entry, mask), { position, index } = shape;
         const used = index && index.array.length !== index.count ? index.array.subarray(0, index.count) : index?.array;
         if (!split.add((position.array as Float32Array).subarray(0, position.count * 3), (used as Uint32Array) ?? null)) continue;
-        this.members.set(o, {
-          group, id: this.nextId++, geometry, position, version: position.version, index, indexVersion: index?.version ?? 0,
-        });
-        group.meshes.push(o);
+        this.members.set(entry.o, { ...shape, group, local: group.live++, frame: this.frame });
+        group.meshes.push(entry.o);
       }
       const n = split.sort(CHUNK_TRIANGLES);
       for (let i = 0; i < n; i++) {
-        const size = split.size(i);
-        const buffer = this.device.createBuffer({
-          label: "ThreeRT ray chunk", size: size * 36, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST, mappedAtCreation: true,
-        });
-        const origins = new Uint32Array(size);
-        split.take(i, new Float32Array(buffer.getMappedRange()), origins);
-        buffer.unmap();
-        const chunk = { key: this.key++, buffer, vertices: size * 3, origins, slot: -1 };
+        const origins = new Uint32Array(split.size(i)), chunk = {} as Chunk;
+        this.fill(chunk, origins, positions => split.take(i, positions, origins));
         group.chunks.push(chunk);
-        this.fresh.push(chunk);
       }
     } finally {
       split.end();
     }
+    if (!group.live) return;
     this.groups.push(group);
     this.stale = true;
   }
 
   /** A view that cannot use chunks gives every mesh its own structure again. */
   suspend() {
-    for (const g of this.groups) this.dissolve(g);
+    if (!this.groups.length) return;
+    for (const o of this.members.keys()) this.release(o as THREE.Mesh);
     this.groups.length = 0;
-  }
-
-  private dissolve(g: Group) {
-    for (const o of g.meshes) this.members.delete(o);
     this.stale = true;
   }
 
@@ -227,6 +321,11 @@ export class RayChunks {
     this.version++;
     this.buffer?.destroy();
     this.buffer = undefined;
+    let members = 0;
+    for (const g of this.groups) {
+      g.first = members;
+      members += g.meshes.length;
+    }
     const chunks = this.groups.flatMap(g => g.chunks.map(c => ({ first: g.first, origins: c.origins })));
     if (!chunks.length) return;
     let at = chunks.length * 2;

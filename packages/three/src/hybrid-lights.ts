@@ -102,6 +102,27 @@ type List = { offset: number; missing: string[]; area?: boolean };
 export type LightTerm = {program:number; properties:number; direct:boolean};
 export type LightResult = LightTerm[] | { missing: string } | undefined;
 
+/** The light without a place: from above, from below, and the axis between them (params.sky, ground and up). */
+export function writeAmbient(lights: readonly T.Light[], params: Float32Array) {
+  const above = [0, 0, 0], below = [0, 0, 0], color = new T.Color();
+  const add = (to: number[], light: T.Color, share: number) => color.copy(light).multiplyScalar(share).toArray().forEach((v, i) => { to[i]! += v; });
+  let axis = false;
+  for (const light of lights) {
+    const { intensity } = light;
+    if (light instanceof T.HemisphereLight && !axis) {
+      axis = true;
+      light.getWorldPosition(new T.Vector3()).normalize().toArray(params, 60);
+      add(above, light.color, intensity);
+      add(below, light.groundColor, intensity);
+    } else if (light instanceof T.HemisphereLight) {
+      // There is one axis. Another hemisphere keeps its mean.
+      for (const to of [above, below]) for (const c of [light.color, light.groundColor]) add(to, c, intensity / 2);
+    } else if (light instanceof T.AmbientLight) for (const to of [above, below]) add(to, light.color, intensity);
+  }
+  params.set(above, 52);
+  params.set(below, 56);
+}
+
 // One header per distinct lights([...]) node. Index zero denotes scene
 // lights. Empty lists are meaningful and must not fall back to the scene.
 // The scene's own list also has a grid, so that a hit point only visits the
@@ -141,6 +162,13 @@ export class MaterialLights {
     this.next = 1;
   }
 
+  /** All that rays need which shade no materials. */
+  finishAmbient(params: Float32Array) {
+    // Keep the secondary reduction and its history invariant to traversal.
+    if (this.scene.length > 1) this.scene.sort((a,b) => a.id-b.id);
+    writeAmbient(this.scene, params);
+  }
+
   // Reuse the three shadow-light uniforms and sky vectors when possible.
   // Otherwise the same list format handles all analytic scene lights, even
   // ones which contribute illumination without casting a primary shadow.
@@ -150,18 +178,12 @@ export class MaterialLights {
     // Removing the last list can change the binding without writing a row.
     this.materialChanged ||= this.rows.bytes !== this.materialBytes || this.rows.changed;
     this.materialBytes = this.rows.bytes;
-    // Keep the secondary reduction and its history invariant to traversal.
-    if (this.scene.length > 1) this.scene.sort((a,b) => a.id-b.id);
-    let sky: T.HemisphereLight | undefined;
-    let r = 0, g = 0, b = 0;
+    this.finishAmbient(params);
+    let sky = false;
     for (const light of this.scene) {
-      if (light instanceof T.AmbientLight) {
-        r += light.color.r * light.intensity;
-        g += light.color.g * light.intensity;
-        b += light.color.b * light.intensity;
-      } else if (light instanceof T.HemisphereLight && !sky) {
-        sky = light;
-      } else if (!selected.includes(light) || (light instanceof T.SpotLight && light.map)) {
+      if (light instanceof T.AmbientLight) continue;
+      if (light instanceof T.HemisphereLight && !sky) sky = true;
+      else if (!selected.includes(light) || (light instanceof T.SpotLight && light.map)) {
         this.eye.setFromMatrixPosition(camera.matrixWorld);
         const list = this.pack(this.scene, this.eye);
         params[55] = list.offset;
@@ -173,13 +195,6 @@ export class MaterialLights {
         return;
       }
     }
-    if (sky) {
-      this.color.copy(sky.color).multiplyScalar(sky.intensity).toArray(params,52);
-      this.color.copy(sky.groundColor).multiplyScalar(sky.intensity).toArray(params,56);
-      sky.getWorldPosition(this.position).normalize().toArray(params,60);
-    }
-    params[52] += r; params[53] += g; params[54] += b;
-    params[56] += r; params[57] += g; params[58] += b;
   }
 
   // A material can switch between two already packed lists without a row edit.

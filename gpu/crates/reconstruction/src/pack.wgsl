@@ -2,6 +2,7 @@
 // and current-to-previous, unjittered pixel motion as the live renderer.
 struct Params {
   depth: vec4f, // standard projection z coefficients, has shading guide, has reflection hits
+  unit: vec4f, // scene radiance in a unit of the provider's color
 }
 struct Movement { x: vec4f, y: vec4f, z: vec4f, info: vec4f }
 @group(0) @binding(0) var<uniform> params: Params;
@@ -26,7 +27,7 @@ struct Signals {
 }
 
 fn signals(q: vec2u) -> Signals {
-  let c = clamp(textureLoad(hdr,q,0).rgb,vec3f(0),vec3f(65504));
+  let c = clamp(textureLoad(hdr,q,0).rgb / params.unit.x,vec3f(0),vec3f(65504));
   let z = textureLoad(depth,q,0);
   let reversed = select(0.0, saturate(0.01 * (z + params.depth.x) / params.depth.y), z < 1.0);
   let v = textureLoad(velocity,q,0);
@@ -106,4 +107,13 @@ fn packGuides(q: vec2u, albedo: vec2u) -> Guides {
 @fragment fn guidesWithMaterial(@builtin(position) p: vec4f) -> Guides {
   let q = vec2u(p.xy);
   return packGuides(q, textureLoad(materialAlbedo,q,0).xy);
+}
+
+// The provider's picture as scene radiance again.
+@group(0) @binding(9) var resolved: texture_2d<f32>;
+@group(0) @binding(10) var scene: texture_storage_2d<rgba16float,write>;
+@compute @workgroup_size(8,8) fn restore(@builtin(global_invocation_id) id: vec3u) {
+  if (any(id.xy >= textureDimensions(scene))) { return; }
+  let c = textureLoad(resolved,id.xy,0);
+  textureStore(scene,id.xy,vec4f(clamp(c.rgb * params.unit.x,vec3f(0),vec3f(65504)),c.a));
 }

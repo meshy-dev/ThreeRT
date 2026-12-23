@@ -147,6 +147,18 @@ export const physicalSurface = (flags: number) => /* wgsl */ `
   if (m.glass.y > 0.0) { fx.thickness *= mapAt(m.glass.y,coords,true).g; }` : ""}
 `;
 
+// The light a GGX lobe returns under a uniform sky, for the visibility term the
+// hits use (vis_smith_joint_approx). "lost" is the part a white lobe loses
+// between its facets, over r, r^2, r^3, r^5 and 1, x, x^3, x^6 with
+// x = 1 - n.v. "edge" is the factor of F90, over 1, r, r^2, r^3 and x^2, x^3,
+// x^5, x^8. Least squares over the numeric integral, which the tests repeat.
+export const lobeFit = {
+  lost: [0.0311, -0.2969, -0.8946, 5.0461, -0.5909, 3.5313, 11.9256, -28.3309,
+    2.2054, -4.8005, -19.1376, 34.8223, -0.9523, 1.2941, 8.1252, -11.9460],
+  edge: [0.3244, -1.1456, 2.8867, -1.0402, -2.0163, 7.3533, -11.2645, 2.2249,
+    3.4078, -11.8830, 13.0167, 0.5758, -1.7145, 5.6774, -4.5100, -1.8849],
+};
+
 // Approximate a thin dielectric film with three representative wavelengths.
 // Interfere the signed interface amplitudes before converting back to
 // reflectance. Very thick films lose coherence over a finite RGB band.
@@ -210,9 +222,62 @@ fn roughDiffuse(r: f32, nov: f32, nol: f32, vol: f32) -> f32 {
   return A + B*max(0.0,vol-nov*nol)/max(nov,nol);
 }
 
-fn specularBase(m: MatOut, fx: PhysicalHit) -> vec3f {
+// The light a GGX lobe returns under a uniform sky, as factors of F0 and F90.
+fn splitSum(rough: f32, nv: f32) -> vec2f {
+  let r = saturate(rough);
+  let r2 = r*r;
+  let x = 1.0-saturate(nv);
+  let x2 = x*x;
+  let x3 = x2*x;
+  let lost = dot(mat4x4f(${lobeFit.lost.join(",")}) * vec4f(r,r2,r2*r,r2*r2*r),vec4f(1,x,x3,x3*x3));
+  let edge = dot(mat4x4f(${lobeFit.edge.join(",")}) * vec4f(1,r,r2,r2*r),vec4f(x2,x3,x3*x2,x3*x3*x2));
+  let sum = saturate(1.0-lost);
+  let b = clamp(edge,0.0,sum);
+  return vec2f(sum-b,b);
+}
+
+// Light scattered more than once between the facets, tinted by F0. Three
+// scales its lobes by the same factor (Turquin, "Practical multiple scattering
+// compensation for microfacet models").
+fn scatterGain(f0: vec3f, e: vec2f) -> vec3f { return 1.0 + f0*(1.0/max(e.x+e.y,0.05)-1.0); }
+
+// What a surface sends back of uniform light, layer by layer. The layers add
+// up to no more than they receive. A traced ray and the sky at the end of a
+// path both scale by these.
+struct Response { diffuse: vec3f, base: vec3f, gain: vec3f, coat: f32 }
+
+fn surfaceResponse(m: MatOut, fx: PhysicalHit, f0: vec3f, coat: vec2f, view: vec3f, transmission: f32) -> Response {
+  let nov = max(1e-4,dot(view,m.normal));
+  let e = splitSum(m.roughness,nov);
+  let f90 = mix(m.specular,1.0,m.metallic);
+  var normalF0 = f0;
+  if (fx.film.x > 0.0) {
+    // Three's Schlick_to_F0: the film's colour at this angle as a reflectance at normal incidence.
+    let edge = min(pow(1.0-saturate(nov),5.0),0.9999);
+    normalF0 = saturate((reflectedColor(f0,f90,nov,fx.film)-f90*edge)/(1.0-edge));
+  }
+  var out: Response;
+  out.gain = scatterGain(f0,e);
+  if (coat.x > 0.0) {
+    let c = splitSum(coat.y,saturate(dot(view,fx.coatNormal)));
+    out.coat = coat.x*(0.04*c.x+c.y);
+  }
+  let sheenV = clothAlbedo(fx.sheenRoughness,nov);
+  let below = (1.0-out.coat)*(1.0-saturate(max(fx.sheen.r,max(fx.sheen.g,fx.sheen.b))*sheenV));
+  let base = saturate((normalF0*e.x+f90*e.y)*out.gain);
+  let ao = saturate(fx.ao);
+  out.base = below*ao*base;
+  out.diffuse = ao*(1.0-fx.backdrop.a)*(below*m.base*(1.0-m.metallic)*(1.0-transmission)*(1.0-base) +
+    (1.0-out.coat)*fx.sheen*sheenV);
+  return out;
+}
+
+fn dielectricBase(m: MatOut, fx: PhysicalHit) -> vec3f {
   let r = (fx.ior-1.0)/(fx.ior+1.0);
-  return mix(saturate(r*r*fx.specular)*m.specular,m.base,saturate(m.metallic));
+  return saturate(r*r*fx.specular)*m.specular;
+}
+fn specularBase(m: MatOut, fx: PhysicalHit) -> vec3f {
+  return mix(dielectricBase(m,fx),m.base,saturate(m.metallic));
 }
 `;
 
@@ -228,14 +293,10 @@ fn indirectSample(m: MatOut, f0: vec3f, view: vec3f, pair: vec2f) -> IndirectSam
   let alpha = rough*rough;
   let a2 = alpha*alpha;
 
-  // Use the analytic split-sum fit from bsdf_lighting.wgsl for the
-  // diffuse share and sampling probability. Both native path presets
-  // use single-scattering GGX (energyCompensation = 0).
-  let r = rough*vec4f(-1,-0.0275,-0.572,0.022) + vec4f(1,0.0425,1.04,-0.04);
-  let a004 = min(r.x*r.x,exp2(-9.28*nv))*r.x + r.y;
-  let e = saturate(vec2f(-1.04,1.04)*a004+r.zw);
+  let e = splitSum(rough,nv);
   let f90 = vec3f(saturate(dot(f0,vec3f(50.0/3.0))));
-  let albedo = saturate(f0*e.x+f90*e.y);
+  let gain = scatterGain(f0,e);
+  let albedo = saturate((f0*e.x+f90*e.y)*gain);
   let diffuse = saturate(m.base)*(1.0-m.metallic)*(1.0-albedo);
   let ws = dot(albedo,vec3f(0.3,0.6,0.1));
   let wd = dot(diffuse,vec3f(0.3,0.6,0.1));
@@ -259,7 +320,7 @@ fn indirectSample(m: MatOut, f0: vec3f, view: vec3f, pair: vec2f) -> IndirectSam
   // VNDF reflection PDF is D*G1/(4*N.V).
   let pdf = mix(nl/PI,distribution/(2.0*(nv+sqrt(mix(nv*nv,1.0,a2)))),p);
   let fresnel = f_schlick(f0,f90,saturate(dot(view,h)));
-  let specular = distribution*vis_smith_joint_approx(a2,nv,nl)*fresnel;
+  let specular = distribution*vis_smith_joint_approx(a2,nv,nl)*fresnel*gain;
   return IndirectSample(d,(diffuse/PI+specular)*(nl/max(pdf,1e-7)));
 }
 `;

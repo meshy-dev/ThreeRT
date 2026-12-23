@@ -126,6 +126,7 @@ fn rebinding_inputs_preserves_display_history() {
                 projection: [0.; 16],
                 view: [0.; 16],
                 jitter: [0.; 2],
+                exposure: 1.,
                 reset,
             };
             camera.projection[10] = -1.;
@@ -221,5 +222,214 @@ fn rebinding_inputs_preserves_display_history() {
             draw(&mut view, &t, -0.2, false);
             assert_ne!(view.signals.as_ref().unwrap().base.signals[0], packed);
         }
+    }
+}
+
+// A provider that hands its input on. The picture must keep its radiance,
+// whatever the unit, and a small change of exposure must keep the history.
+struct Passthrough(std::sync::mpsc::Sender<(f32, bool)>);
+
+impl JointProvider for Passthrough {
+    fn prepare(&mut self, _: &Context, size: ReconstructionSize) -> Result<crate::Prepared> {
+        Ok(crate::Prepared::ready(size))
+    }
+
+    fn encode(
+        &mut self,
+        frame: ReconstructionFrame<'_>,
+        _: JointGuides<'_>,
+        encoder: &mut CommandEncoder,
+    ) -> Result<Option<CommandBuffer>> {
+        self.0.send((frame.radiance_unit, frame.reset)).unwrap();
+        let module = frame
+            .gpu
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: None,
+                source: wgpu::ShaderSource::Wgsl(
+                    "@group(0) @binding(0) var source: texture_2d<f32>;
+                     @group(0) @binding(1) var to: texture_storage_2d<rgba16float,write>;
+                     @compute @workgroup_size(16,16) fn main(@builtin(global_invocation_id) id: vec3u) {
+                       textureStore(to,id.xy,textureLoad(source,id.xy,0));
+                     }"
+                    .into(),
+                ),
+            });
+        let pipeline = frame
+            .gpu
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: None,
+                layout: None,
+                module: &module,
+                entry_point: None,
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let group = frame
+            .gpu
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[tex(0, frame.color), tex(1, frame.output)],
+            });
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+        drop(pass);
+        Ok(None)
+    }
+
+    fn white_units(&self) -> f32 {
+        8.0
+    }
+}
+
+#[test]
+fn radiance_survives_the_unit_of_a_provider() {
+    let (instance, adapter) = match pollster::block_on(threert_gpu::select_adapter(
+        wgpu::InstanceDescriptor::new_without_display_handle(),
+        Default::default(),
+        false,
+    )) {
+        Ok(found) => found,
+        Err(_) => return, // No device on this machine.
+    };
+    let g = pollster::block_on(Context::request(
+        instance,
+        adapter,
+        Default::default(),
+        wgpu::Features::empty(),
+        None,
+    ))
+    .unwrap();
+    let texture = |format: wgpu::TextureFormat, usage| {
+        g.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: usage | Usage::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    };
+    let target = Usage::RENDER_ATTACHMENT;
+    let t = Inputs {
+        color: texture(Rgba16Float, target),
+        depth: texture(Depth32Float, target),
+        velocity: Some(texture(Rgba16Float, target)),
+        normal_id: texture(Rgba16Float, target),
+        movement: Some(g.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        })),
+        specular: None,
+        reflection_surface: None,
+        material_albedo: None,
+        output: texture(
+            Rgba16Float,
+            Usage::STORAGE_BINDING | Usage::COPY_DST | Usage::COPY_SRC,
+        ),
+    };
+    let size = ReconstructionSize {
+        input: [16; 2],
+        output: [16; 2],
+        dynamic: false,
+    };
+    let (send, seen) = std::sync::mpsc::channel();
+    let mut view = View::new(&g, size, "probe").unwrap();
+    view.provider = Provider::Joint(Box::new(Passthrough(send)));
+    for (exposure, unit, reset) in [(2.0, 4.0, true), (1.5, 4.0, false), (0.5, 16.0, true)] {
+        let mut encoder = g.device.create_command_encoder(&Default::default());
+        let paint = |view: &TextureView, depth: &TextureView, encoder: &mut CommandEncoder| {
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 3.0,
+                            g: 40.0,
+                            b: 0.25,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                // In front of the sky, which is not for the denoiser.
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.5),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        };
+        paint(&super::view(&t.color), &super::view(&t.depth), &mut encoder);
+        let mut camera = Camera {
+            projection: [0.; 16],
+            view: [0.; 16],
+            jitter: [0.; 2],
+            exposure,
+            reset: false,
+        };
+        camera.projection[10] = -1.;
+        camera.projection[11] = -1.;
+        camera.projection[14] = -0.1;
+        assert!(
+            view.encode(&g, t.clone(), camera, &mut encoder)
+                .unwrap()
+                .is_none()
+        );
+        assert!(view.signals.is_some(), "{:?}", view.status());
+        assert_eq!(seen.recv().unwrap(), (unit, reset));
+        view.finish(&mut encoder);
+        let read = g.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 256 * 16,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            t.output.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &read,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: None,
+                },
+            },
+            t.output.size(),
+        );
+        g.queue.submit([encoder.finish()]);
+        read.slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        g.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let bytes = read.slice(..).get_mapped_range().unwrap();
+        // 3, 40 and 0.25 as half floats.
+        let pixel: Vec<_> = bytes[..6]
+            .chunks(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        assert_eq!(pixel, [0x4200, 0x5100, 0x3400]);
     }
 }

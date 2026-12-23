@@ -213,6 +213,29 @@ async function main() {
   check(bright > 0.1 && dark < 0.015 * bright && foot < 0.015 * bright, "light passed through a wall");
   leak.pass.dispose();
 
+  // Fog belongs to a ray, not to the surface behind it. Most rays reach the
+  // black wall from far away through fog, and the card reads it from nearby.
+  const misty = new T.Scene();
+  misty.fog = new T.FogExp2(0x808080, 0.3);
+  const sheet = (width: number, z: number, color: number, back = false) => {
+    const mesh = new T.Mesh(new T.PlaneGeometry(width, width), new T.MeshStandardMaterial({ color, roughness: 1 }));
+    mesh.position.z = z;
+    if (back) mesh.rotation.y = Math.PI;
+    misty.add(mesh);
+    return mesh;
+  };
+  sheet(60, -6, 0xffffff);
+  sheet(60, 5, 0x000000, true);
+  sheet(1, 3.5, 0xffffff).position.x = 0.62;
+  const observer = new T.PerspectiveCamera(75, 1, 0.05, 30);
+  observer.position.z = 4.2;
+  const card: Box = [0.65, 0.3, 0.95, 0.7];
+  const haze = await reference(misty, observer, card);
+  const foggy = setup(misty);
+  check((await foggy.draw(observer, 40)).hits > 0.5, "fog kept the cache empty");
+  near("fog", await read(card), haze, 0.03);
+  foggy.pass.dispose();
+
   // Without a history there is nothing to accumulate.
   const spatial = setup(scene, { denoiser: "spatial" });
   const none = await spatial.draw(camera);

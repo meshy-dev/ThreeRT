@@ -204,13 +204,11 @@ test("the dispatch is present only in views with a custom model and reports proj
   assert.equal(row.coverage, "partial");
   assert.equal(hits.partial, 1);
   assert.equal(hits.dropped, 0);
-  assert.equal(hits.projectedLighting, true);
   assert.match(hits.code, /fn directModel\(/);
   assert.match(hits.code, /directModel\(point,props,program,m,l,color,custom\)/);
   assert.match(hits.code, /color = energy\.rgb \* attenuation \* mix/);
   assert.equal(inspect(new T.MeshLambertNodeMaterial()).coverage, "full");
   assert.doesNotMatch(hits.code, /fn directModel\(/);
-  assert.equal(hits.projectedLighting, false);
   for (const reuse of [true, false]) {
     const code = visibilityWGSL("", { bounce: hits.code, temporal: true, reflection: reuse ? "hit-reuse" : "hardware" });
     const layout = code.replace(/\s+/g, " ");

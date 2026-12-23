@@ -1,5 +1,5 @@
 // The camera only sees a silver floor. A red card outside the view can
-// receive sky light through a second ray, unless the black roof blocks it.
+// receive sky light, unless the black roof blocks it.
 import * as T from "three/webgpu";
 import { createHybridPass } from "@threert/three/hybrid";
 
@@ -74,9 +74,8 @@ async function main() {
     pass.dispose();
   }
   // Reverse the path. A matte white receiver fills the frame. Its only
-  // source of red light is the metal panel behind the camera. Reaching
-  // the sky via that panel takes two diffuse-path segments, even when
-  // the mirror budget is only one.
+  // source of red light is the metal panel behind the camera. A path that
+  // ends at the panel must take the sky light the panel reflects.
   const room = new T.Scene();
   room.environment = sky;
   camera.position.set(0,0,0.8);

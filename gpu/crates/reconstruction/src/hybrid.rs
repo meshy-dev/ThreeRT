@@ -33,6 +33,8 @@ pub struct Camera {
     pub view: [f32; 16],
     pub projection: [f32; 16],
     pub jitter: [f32; 2],
+    /// The factor from scene radiance to display white.
+    pub exposure: f32,
     pub reset: bool,
 }
 
@@ -258,13 +260,18 @@ impl GuidePipelines {
 struct Signals {
     base: Pack,
     guides: Option<GuidePipelines>,
+    restore: wgpu::ComputePipeline,
+    /// What the provider writes, in its own unit.
+    resolved: Texture,
 }
 
 struct Bindings {
     inputs: Inputs,
     z: [f32; 2],
+    unit: f32,
     base: wgpu::BindGroup,
     guides: Option<wgpu::BindGroup>,
+    restore: wgpu::BindGroup,
     output: TextureView,
 }
 
@@ -301,16 +308,49 @@ impl Signals {
             size.input,
             None,
         );
+        let restore = g
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("reconstruction radiance"),
+                layout: None,
+                module: &module,
+                entry_point: Some("restore"),
+                compilation_options: Default::default(),
+                cache: g.cache(),
+            });
+        let resolved = g.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("reconstruction output"),
+            format: Rgba16Float,
+            usage: Usage::TEXTURE_BINDING
+                | Usage::STORAGE_BINDING
+                | Usage::RENDER_ATTACHMENT
+                | Usage::COPY_DST,
+            size: wgpu::Extent3d {
+                width: size.output[0],
+                height: size.output[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
         let guides = joint.then_some(GuidePipelines {
             module,
             size: size.input,
             plain: None,
             material: None,
         });
-        Self { base, guides }
+        Self {
+            base,
+            guides,
+            restore,
+            resolved,
+        }
     }
 
-    fn bind(&mut self, g: &Context, t: Inputs, z: [f32; 2]) -> Bindings {
+    fn bind(&mut self, g: &Context, t: Inputs, z: [f32; 2], unit: f32) -> Bindings {
         let present = |texture: &Option<Texture>| {
             if texture.is_some() {
                 1.0f32.to_bits()
@@ -325,6 +365,10 @@ impl Signals {
                 z[1].to_bits(),
                 present(&t.reflection_surface),
                 present(&t.specular),
+                unit.to_bits(),
+                0,
+                0,
+                0,
             ],
         );
         let params = wgpu::BindGroupEntry {
@@ -365,12 +409,27 @@ impl Signals {
         } else {
             None
         };
+        let output = view(&self.resolved);
+        let restore = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("reconstruction radiance"),
+            layout: &self.restore.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                tex(9, &output),
+                tex(10, &view(&t.output)),
+            ],
+        });
         Bindings {
             base: self.base.bind(g, &entries),
             guides,
-            output: view(&t.output),
+            restore,
+            output,
             inputs: t,
             z,
+            unit,
         }
     }
 }
@@ -383,6 +442,14 @@ enum Provider {
 }
 
 impl Provider {
+    /// Display whites a unit of the provider's color is. A scaler takes HDR radiance well below white.
+    fn white_units(&self) -> f32 {
+        match self {
+            Self::Joint(p) => p.white_units(),
+            _ => 32.0,
+        }
+    }
+
     fn name(&self) -> &'static str {
         match self {
             Self::Upscale(name, _) => name,
@@ -455,6 +522,8 @@ pub struct View {
     reason: Option<String>,
     bindings: Option<Bindings>,
     signals: Option<Signals>,
+    /// The exposure the provider's unit follows. A history holds one unit, so a camera that adapts a little keeps it.
+    exposure: f32,
 }
 
 impl View {
@@ -484,6 +553,7 @@ impl View {
             reason,
             bindings: None,
             signals: None,
+            exposure: 0.0,
         })
     }
 
@@ -528,6 +598,7 @@ impl View {
 
     /// Keep a failed provider out of the loop until a resize or method change.
     /// The current HDR input is still valid and can be resolved immediately.
+    /// After a provider ran, submit the returned commands and record [`Self::finish`] behind them.
     pub fn encode(
         &mut self,
         g: &Context,
@@ -537,34 +608,6 @@ impl View {
     ) -> Result<Option<CommandBuffer>> {
         let temporal = !matches!(self.provider, Provider::Fallback);
         t.check(self.size, temporal)?;
-        // wgpu cannot see an external storage write. Register a partial copy
-        // before first use to trigger its lazy clear here, not at first sampling.
-        // This also keeps initialization safe if the caller drops the commands.
-        if temporal
-            && self
-                .bindings
-                .as_ref()
-                .is_none_or(|prev| prev.inputs.output != t.output)
-        {
-            let zero = g.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("reconstruction output initialization"),
-                size: 8,
-                usage: wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            encoder.copy_buffer_to_texture(
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &zero,
-                    layout: Default::default(),
-                },
-                t.output.as_image_copy(),
-                wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
         if temporal {
             match self.native(g, t, camera, encoder) {
                 Ok(buffer) => return Ok(buffer),
@@ -595,21 +638,48 @@ impl View {
         // Display history belongs to the view. Rotating source attachments or
         // growing the movement table only changes what the packing passes read.
         let joint = matches!(self.provider, Provider::Joint(_));
+        let exposure = camera.exposure.clamp(1e-5, 64.0);
+        if !(0.5..=2.0).contains(&(exposure / self.exposure)) {
+            self.exposure = exposure;
+        }
+        let unit = self.provider.white_units() / self.exposure;
         let fresh = self
             .bindings
             .as_ref()
-            .is_none_or(|b| b.z != z || b.inputs.output != t.output);
+            .is_none_or(|b| b.z != z || b.unit != unit || b.inputs.output != t.output);
         let rebind = fresh
             || self.signals.is_none()
             || self
                 .bindings
                 .as_ref()
                 .is_some_and(|b| b.sources_changed(&t));
-        let s = self
-            .signals
-            .get_or_insert_with(|| Signals::new(g, self.size, joint));
+        let s = self.signals.get_or_insert_with(|| {
+            let s = Signals::new(g, self.size, joint);
+            // wgpu cannot see an external storage write. Register a partial copy
+            // before first use to trigger its lazy clear here, not at first sampling.
+            // This also keeps initialization safe if the caller drops the commands.
+            let zero = g.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("reconstruction output initialization"),
+                size: 8,
+                usage: wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &zero,
+                    layout: Default::default(),
+                },
+                s.resolved.as_image_copy(),
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            s
+        });
         if rebind {
-            self.bindings = Some(s.bind(g, t, z));
+            self.bindings = Some(s.bind(g, t, z, unit));
         } else if !joint {
             // Avoid retaining discarded guide resources from a previous frame.
             self.bindings.as_mut().unwrap().inputs = t;
@@ -628,7 +698,7 @@ impl View {
             motion: &b[2],
             reactive: &b[3],
             output: &bindings.output,
-            radiance_unit: 1.,
+            radiance_unit: unit,
             jitter: camera.jitter,
             reset: fresh || camera.reset,
             world_to_view: camera.view,
@@ -660,6 +730,24 @@ impl View {
                 )
             }
         }
+    }
+
+    /// Write the provider's picture to the caller's output as scene radiance.
+    pub fn finish(&self, encoder: &mut CommandEncoder) {
+        let (Some(s), Some(b)) = (&self.signals, &self.bindings) else {
+            return;
+        };
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("reconstruction radiance"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&s.restore);
+        pass.set_bind_group(0, &b.restore, &[]);
+        pass.dispatch_workgroups(
+            self.size.output[0].div_ceil(8),
+            self.size.output[1].div_ceil(8),
+            1,
+        );
     }
 }
 

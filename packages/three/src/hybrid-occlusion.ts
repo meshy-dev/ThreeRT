@@ -11,13 +11,14 @@
 // had there, with its texture, lamps and shadows. For the rest it takes a grey
 // wall under the sun and the sky. No material code is needed, which is what
 // makes indirect light slow on a mobile GPU.
-import type * as THREE from "three/webgpu";
+import { ambientWGSL } from "./hybrid-environment.ts";
+import { skyLobesWGSL } from "./hybrid-sky-lobes.ts";
 
 export const occlusionBinding = 92;
 export const previousColorBinding = 36;
 export const skyMapBinding = 37;
 export const wideBinding = 94;
-const SKY_WIDTH = 64, SKY_HEIGHT = 32;
+export const skySamplerBinding = 95;
 
 // Pixel of a 4×4 block: the 2×2 block turns every frame, the pixel inside it
 // once more every four frames, so sixteen frames visit all of them.
@@ -29,14 +30,17 @@ ${light ? `
 @group(0) @binding(7) var diffuseOut: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(9) var diffuseIn: texture_2d<f32>;
 @group(0) @binding(${previousColorBinding}) var previousColor: texture_2d<f32>;
-@group(0) @binding(${skyMapBinding}) var skyMap: texture_2d<f32>;
-
-fn skyAt(d: vec3f) -> vec3f {
-  let l = (params.envBasis * d).xyz;
-  let uv = vec2f(atan2(l.z, l.x) / (2.0 * PI) + 0.5, asin(clamp(l.y, -1.0, 1.0)) / PI + 0.5);
-  let texel = min(vec2i(uv * vec2f(${SKY_WIDTH}.0, ${SKY_HEIGHT}.0)), vec2i(${SKY_WIDTH - 1}, ${SKY_HEIGHT - 1}));
-  return textureLoad(skyMap, texel, 0).rgb * skyMultiplier(d) * params.env.y;
-}
+@group(0) @binding(${skyMapBinding}) var skyMap: texture_cube<f32>;
+@group(0) @binding(${skySamplerBinding}) var skySampler: sampler;
+fn cubeAt(slot: f32, direction: vec3f, level: f32) -> vec4f { return textureSampleLevel(skyMap, skySampler, direction, level); }
+${skyLobesWGSL}
+${ambientWGSL}
+// One ray speaks for its surroundings, so it takes a narrow lobe of the environment.
+const RAY_WIDTH = 0.25;
+// Light from outside the scene: along a ray that got away, and on a surface that sees a share of the environment.
+// The ambient lights have no place, and nothing hides them.
+fn distantRay(d: vec3f) -> vec3f { return skyLobe(d, glossyLobe(RAY_WIDTH)) + sceneAmbient(d, 0.0); }
+fn distantMatte(n: vec3f, share: f32) -> vec3f { return share * skyLobe(n, MATTE_LOBE) + sceneAmbient(n, 1.0); }
 
 // The ray's direction and whether it got away, in the 24 bits a float32 holds exactly. Below zero is no sample.
 fn packRay(d: vec3f, open: bool) -> f32 {
@@ -53,7 +57,8 @@ fn unpackRay(w: f32) -> vec4f {
   return vec4f(normalize(d), f32(bits >> 22u));
 }
 
-// What the last frame showed of a point, or a negative alpha.
+// What the last frame showed of a point, or a negative alpha. The point must be in this picture, and the temporal
+// filter must have found the same surface in the last one, wherever it was then.
 fn seenBefore(point: vec3f) -> vec4f {
   let none = vec4f(0, 0, 0, -1);
   let size = textureDimensions(depth);
@@ -68,10 +73,10 @@ fn seenBefore(point: vec3f) -> vec4f {
   // Three pixels' width at this distance: a surface at a grazing angle is far from its pixel's centre.
   let reach = 6.0 * clip.w * length(params.worldFromClip[1].xyz) / f32(size.y);
   if (dot(delta, delta) > reach * reach) { return none; }
-  let before = params.prevClipFromWorld * vec4f(point, 1);
-  let q = vec2i(floor((before.xy / before.w * vec2f(0.5, -0.5) + 0.5) * vec2f(size)));
-  if (before.w <= 0.0 || any(q < vec2i(0)) || any(q >= vec2i(size))) { return none; }
-  let color = textureLoad(previousColor, q, 0).rgb;
+  let past = textureLoad(velocity, p, 0);
+  // Something else was there, or another light was on it.
+  if (past.z <= 1.0) { return none; }
+  let color = textureLoad(previousColor, historyPixel(p, size, past.xy), 0).rgb;
   // Also false for a NaN, which must not enter the loop from frame to frame.
   if (!all(color >= vec3f(0)) || !all(color < vec3f(65504))) { return none; }
   return vec4f(color, 1);
@@ -80,7 +85,7 @@ fn seenBefore(point: vec3f) -> vec4f {
 fn bounced(point: vec3f, d: vec3f) -> vec3f {
   let seen = seenBefore(point);
   if (seen.w > 0.0) { return seen.rgb; }
-  var light = PI * 0.5 * skyAt(normalize(vec3f(-d.x, abs(d.y) + 0.5, -d.z)));
+  var light = PI * distantMatte(normalize(vec3f(-d.x, abs(d.y) + 0.5, -d.z)), 0.5);
   if (params.sampling.x > 0.0 && params.lights[0].w == 0.0 && any(params.intensities[0].rgb > vec3f(0))) {
     let sun = normalize(params.lights[0].xyz);
     var query: ray_query;
@@ -123,7 +128,7 @@ fn occlude(@builtin(global_invocation_id) id: vec3u) {
     rayQueryInitialize(&query, scene, RayDesc(0x80u, 2u, 0.0, params.up.w, origin, d));
     rayQueryProceed(&query);
     let hit = rayQueryGetCommittedIntersection(&query);
-    if (hit.kind == 0u) { incoming = skyAt(d); }
+    if (hit.kind == 0u) { incoming = distantRay(d); }
     else { incoming = bounced(origin + d * hit.t, d); }
     // One bright pixel must not light its whole neighbourhood.
     let level = max(incoming.r, max(incoming.g, incoming.b));
@@ -212,7 +217,7 @@ export const occlusionTaps = (light: boolean) => /* wgsl */ `{
     }
     masks.a = select(1.0, occluded.x / occluded.y, occluded.y > 1e-9);
     ${light ? `// A spire or a branch in front of the sky can have no sample at all.
-    var incident = select(0.6 * skyAt(n), glow / total, total > 1e-9);
+    var incident = select(distantMatte(n, 0.6), glow / total, total > 1e-9);
     if (wideTotal > 1e-9) {
       incident = mix(incident, wide.rgb / wideTotal, young);
       masks.a = mix(masks.a, wide.a / wideTotal, young);
@@ -239,67 +244,3 @@ export const bounceHistoryWGSL = /* wgsl */ `{
     let steady = select(0.0, min(1.0 - 1.0 / max(1.0, v.z), 0.97), params.history.z > 0.0);
     textureStore(diffuseOut, p, vec4f(mix(now, old, steady), 1));
   }`;
-
-// Averages of the environment map, large enough for a cosine lobe and small
-// enough that one ray's texel stands for its surroundings.
-const reduceWGSL = /* wgsl */ `
-@group(0) @binding(0) var source: texture_2d<f32>;
-@group(0) @binding(1) var target_: texture_storage_2d<rgba16float, write>;
-@compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3u) {
-  let size = vec2f(textureDimensions(source));
-  var sum = vec3f(0);
-  for (var y = 0u; y < 8u; y++) {
-    for (var x = 0u; x < 8u; x++) {
-      let uv = (vec2f(id.xy) + (vec2f(f32(x), f32(y)) + 0.5) / 8.0) / vec2f(${SKY_WIDTH}.0, ${SKY_HEIGHT}.0);
-      sum += min(textureLoad(source, vec2i(uv * size), 0).rgb, vec3f(100.0));
-    }
-  }
-  textureStore(target_, id.xy, vec4f(sum / 64.0, 1));
-}
-`;
-
-export class SkyMap {
-  private readonly device: GPUDevice;
-  private pipeline?: GPUComputePipeline;
-  private source?: GPUTexture;
-  private version = -1;
-  private map?: GPUTexture;
-
-  constructor(device: GPUDevice) { this.device = device; }
-
-  /** An environment this can read: an equirectangular map. */
-  static accepts(env: THREE.Texture | null | undefined, equirect: readonly number[]) {
-    return !!env && !(env as THREE.CubeTexture).isCubeTexture && equirect.includes(env.mapping);
-  }
-
-  update(env: THREE.Texture, texture: GPUTexture) {
-    const { device } = this;
-    this.map ??= device.createTexture({
-      label: "ThreeRT sky", size: [SKY_WIDTH, SKY_HEIGHT], format: "rgba16float",
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
-    });
-    if (this.source === texture && this.version === env.version) return this.map;
-    this.source = texture;
-    this.version = env.version;
-    this.pipeline ??= device.createComputePipeline({
-      label: "ThreeRT sky", layout: "auto",
-      compute: { module: device.createShaderModule({ label: "ThreeRT sky", code: reduceWGSL }), entryPoint: "main" },
-    });
-    const encoder = device.createCommandEncoder(), pass = encoder.beginComputePass();
-    pass.setPipeline(this.pipeline);
-    pass.setBindGroup(0, device.createBindGroup({ layout: this.pipeline.getBindGroupLayout(0), entries: [
-      { binding: 0, resource: texture.createView({ baseMipLevel: 0, mipLevelCount: 1 }) },
-      { binding: 1, resource: this.map.createView() },
-    ] }));
-    pass.dispatchWorkgroups(SKY_WIDTH / 8, SKY_HEIGHT / 8);
-    pass.end();
-    device.queue.submit([encoder.finish()]);
-    return this.map;
-  }
-
-  dispose() {
-    this.map?.destroy();
-    this.map = this.source = undefined;
-  }
-}

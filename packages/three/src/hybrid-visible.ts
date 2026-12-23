@@ -18,7 +18,7 @@ const GROUP = 1;
 const RATE = 2;
 /** Frames a group is kept after a ray last hit it. A ray and the raster
  * can disagree about a sample on the edge between two triangles; the other
- * one was very likely hit under one of the previous jitters. */
+ * one was very likely hit under one of the previous jitters. Below 32, see AGE_SHIFT. */
 const KEEP = 20;
 const MESH_WORDS = 4;
 /** Words before the first mesh's draw arguments: a dispatch, padded. */
@@ -31,6 +31,9 @@ const MIN_TRIANGLES = 64;
 // instead, and the triangle's origin names the mesh.
 const SOLID = 1, FRONT = 2, BACK = 4, MIRRORED = 8, MOVING = 16, ID_SHIFT = 5;
 const CHUNK = 0x8000_0000;
+/** A list entry holds a mesh's number, as wide as a slot's, below its age. */
+const AGE_SHIFT = 32 - ID_SHIFT;
+const MESH_MASK = 2 ** AGE_SHIFT - 1;
 
 const shader = /* wgsl */ `
 enable wgpu_ray_query;
@@ -52,7 +55,7 @@ struct Mesh { marks: u32, pool: u32, triangles: u32, pad: u32 }
 @group(0) @binding(4) var<storage, read_write> marks: array<atomic<u32>>;
 // The number of triangles, then the number for every mesh.
 @group(0) @binding(5) var<storage, read_write> counts: array<atomic<u32>>;
-// Entry 0 holds the length. The others: mesh | age << 16, triangle.
+// Entry 0 holds the length. The others: mesh | age << ${AGE_SHIFT}, triangle.
 @group(0) @binding(6) var<storage, read_write> list: array<vec2u>;
 @group(0) @binding(7) var<storage, read> last: array<vec2u>;
 @group(0) @binding(8) var<storage, read_write> draws: array<u32>;
@@ -72,7 +75,7 @@ fn mark(mesh: u32, group: u32, age: u32) {
   if ((atomicOr(&marks[bit >> 5u], mask) & mask) != 0u) { return; }
   let i = atomicAdd(&counts[0], 1u);
   if (i + 1u >= view.capacity) { return; }
-  list[i + 1u] = vec2u(mesh | (age << 16u), group);
+  list[i + 1u] = vec2u(mesh | (age << ${AGE_SHIFT}u), group);
   atomicAdd(&counts[mesh + 1u], 1u);
 }
 
@@ -141,8 +144,8 @@ fn seen(pixel: vec2u) -> vec3u {
 fn keep(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= last[0].x) { return; }
   let entry = last[id.x + 1u];
-  let age = (entry.x >> 16u) + 1u;
-  if (age <= view.keep) { mark(entry.x & 0xffffu, entry.y, age); }
+  let age = (entry.x >> ${AGE_SHIFT}u) + 1u;
+  if (age <= view.keep) { mark(entry.x & ${MESH_MASK}u, entry.y, age); }
 }
 
 @compute @workgroup_size(1)
@@ -170,7 +173,7 @@ fn place() {
 fn gather(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= list[0].x) { return; }
   let entry = list[id.x + 1u];
-  let mesh = entry.x & 0xffffu;
+  let mesh = entry.x & ${MESH_MASK}u;
   let at = ${3 * GROUP}u * atomicAdd(&counts[mesh + 1u], 1u);
   let m = meshes[mesh];
   for (var i = 0u; i < ${3 * GROUP}u; i++) {
@@ -210,9 +213,40 @@ type Pass = {
 };
 type Sets = { index: unknown };
 type RenderObject = { object: T.Object3D; group: unknown; geometry: T.BufferGeometry; camera: T.Camera };
-type Backend = { _draw?(ro: RenderObject, ...rest: unknown[]): void };
+type Draw = (ro: RenderObject, ...rest: unknown[]) => void;
+type Backend = { _draw?: Draw };
+
+// The one place where r188 turns a render object into a draw call. All views
+// of a renderer share one hook there, which goes with the last of them.
+interface Hook { views: Set<VisibleTriangles>; draw: Draw; hooked: Draw }
+const hooks = new WeakMap<Backend, Hook>();
+
+function attach(backend: Backend, view: VisibleTriangles) {
+  let hook = hooks.get(backend);
+  if (!hook) {
+    const draw = backend._draw, views = new Set<VisibleTriangles>();
+    if (typeof draw !== "function") return false;
+    const hooked: Draw = (ro, ...rest) => {
+      if (!ro.group) for (const v of views) if (v.redirect(ro, rest)) break;
+      draw.call(backend, ro, ...rest);
+    };
+    hooks.set(backend, hook = { views, draw, hooked });
+    backend._draw = hooked;
+  }
+  hook.views.add(view);
+  return true;
+}
+
+function detach(backend: Backend, view: VisibleTriangles) {
+  const hook = hooks.get(backend);
+  // Behind somebody else's hook ours has to stay. Without views it does nothing.
+  if (!hook?.views.delete(view) || hook.views.size || backend._draw !== hook.hooked) return;
+  backend._draw = hook.draw;
+  hooks.delete(backend);
+}
 
 export class VisibleTriangles {
+  private readonly backend: Backend;
   private readonly device: GPUDevice;
   private readonly rays: RayScene;
   private readonly chunks?: RayChunks;
@@ -244,22 +278,22 @@ export class VisibleTriangles {
     this.device = device;
     this.rays = rays;
     this.chunks = chunks;
-    // The one place where r188 turns a render object into a draw call.
-    const backend = renderer.backend as unknown as Backend, draw = backend._draw;
-    if (typeof draw !== "function") return;
-    backend._draw = (ro, ...rest) => {
-      const id = ro.group ? undefined : this.drawn(ro.object, ro.geometry, ro.camera);
-      if (id === undefined) return draw.call(backend, ro, ...rest);
-      // info, context data, pipeline, bindings, vertex buffers, parameters, pass, state
-      this.offset = this.drawOffset(id);
-      this.sets = rest[7] as Sets;
-      rest[6] = this.indirect(rest[6] as Pass);
-      draw.call(backend, ro, ...rest);
-    };
-    this.supported = true;
+    this.backend = renderer.backend as unknown as Backend;
+    this.supported = attach(this.backend, this);
   }
 
-  readonly supported: boolean = false;
+  readonly supported: boolean;
+
+  /** Draw a mesh of this view from its list. False leaves the draw as it is. */
+  redirect({ object, geometry, camera }: RenderObject, rest: unknown[]) {
+    const id = this.drawn(object, geometry, camera);
+    if (id === undefined) return false;
+    // info, context data, pipeline, bindings, vertex buffers, parameters, pass, state
+    this.offset = this.drawOffset(id);
+    this.sets = rest[7] as Sets;
+    rest[6] = this.indirect(rest[6] as Pass);
+    return true;
+  }
 
   // --- The scene, while the renderer collects its ray instances.
 
@@ -548,6 +582,7 @@ export class VisibleTriangles {
   }
 
   dispose() {
+    detach(this.backend, this);
     this.end();
     this.none?.destroy();
     // The chunks' own.

@@ -315,7 +315,7 @@ export class SceneDraws {
       // Match the LOD the subsequent raster projection will select.
       if (!preview && o instanceof THREE.LOD && o.autoUpdate) o.update(camera);
       if (this.input.bounce && o.userData.threeRTVolume) hits.media.add(o, o.userData.threeRTVolume, params);
-      if (this.input.bounce && o instanceof THREE.Light) hits.sceneLight(o);
+      if ((this.input.bounce || hits.sky) && o instanceof THREE.Light) hits.sceneLight(o);
       if (
         (this.input.shadows || this.input.bounce) &&
         o.castShadow &&
@@ -416,7 +416,7 @@ export class SceneDraws {
       const mask = hits.shadowLayers.light(light);
       if (i < 3) params[95] |= mask << (i * 8);
     }
-    if (this.input.bounce) hits.finishLights(lights.length > 3 ? lights.slice(0, 3) : lights, params, camera);
+    if (this.input.bounce || hits.sky) hits.finishLights(lights.length > 3 ? lights.slice(0, 3) : lights, params, camera);
     if (proxies) for (const proxy of proxies) if (hits.shadowLayers.caster(proxy)) addMesh(proxy, true);
     // A light can follow its caster in traversal order. Only count
     // projected shadows that survive the same layer test as submission.
