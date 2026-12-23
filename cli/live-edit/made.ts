@@ -1,0 +1,48 @@
+// A source file for a mesh that the game builds in code, so that it can be edited like any other asset.
+import * as THREE from "three/webgpu";
+import { GlbWriter, type Gltf } from "../src/edit-glb.ts";
+
+const NAMES: Record<string, [string, string]> = {
+  position: ["POSITION", "VEC3"], normal: ["NORMAL", "VEC3"], tangent: ["TANGENT", "VEC4"], uv: ["TEXCOORD_0", "VEC2"], uv1: ["TEXCOORD_1", "VEC2"],
+};
+
+/** Why a mesh can't become an asset, in words for the player. */
+export function cannotSave(mesh: THREE.Mesh): string | undefined {
+  const g = mesh.geometry, position = g.getAttribute("position") as THREE.BufferAttribute | undefined;
+  if (Array.isArray(mesh.material)) return "it has several materials on one mesh, which can't be edited yet";
+  if (!position?.count || (mesh as unknown as { isSprite?: boolean }).isSprite) return "it has no ordinary surface";
+  if (position.usage === THREE.DynamicDrawUsage || position.version > 1) return "the game reshapes it all the time";
+  if (g.drawRange.count !== Infinity) return "the game draws only some of its surface";
+  if ((mesh as THREE.SkinnedMesh).isSkinnedMesh || Object.keys(g.morphAttributes).length) return "the game builds this moving shape in code, which can't be edited yet";
+  if (position.count > 400000) return "it is too detailed to edit live";
+}
+
+export function saveMesh(mesh: THREE.Mesh): Uint8Array {
+  const g = mesh.geometry, m = mesh.material as THREE.MeshStandardMaterial, name = mesh.name || g.type.replace(/(Buffer)?Geometry$/, "") || "Object";
+  const c = m.color ?? { r: 1, g: 1, b: 1 }, e = m.emissive ?? { r: 0, g: 0, b: 0 };
+  const json = {
+    asset: { version: "2.0", generator: "ThreeRT live edit" }, scene: 0, scenes: [{ nodes: [0] }], nodes: [{ name, mesh: 0 }],
+    meshes: [{ name, primitives: [{ attributes: {} as Record<string, number>, material: 0 } as { attributes: Record<string, number>; material: number; indices?: number }] }],
+    materials: [{ name: m.name || name, pbrMetallicRoughness: { baseColorFactor: [c.r, c.g, c.b, 1], roughnessFactor: m.roughness ?? 1, metallicFactor: m.metalness ?? 0 },
+      emissiveFactor: [e.r, e.g, e.b] }],
+  };
+  const w = new GlbWriter({ json: json as unknown as Gltf, bin: new Uint8Array(0), extra: [] });
+  const primitive = w.json.meshes![0].primitives[0];
+  for (const [key, [semantic, type]] of Object.entries(NAMES)) {
+    const a = g.getAttribute(key);
+    if (!a) continue;
+    const out = new Float32Array(a.count * a.itemSize);
+    for (let i = 0; i < a.count; i++) for (let k = 0; k < a.itemSize; k++) out[i * a.itemSize + k] = a.getComponent(i, k);
+    primitive.attributes[semantic] = w.add(out, type, { target: 34962, bounds: key === "position" });
+  }
+  if (g.index) primitive.indices = w.add(g.attributes.position.count < 65535 ? Uint16Array.from(g.index.array) : Uint32Array.from(g.index.array), "SCALAR", { target: 34963 });
+  return w.finish();
+}
+
+/** btoa() without its limit on call arguments. */
+export function toBase64(bytes: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x6000) s += btoa(String.fromCharCode(...bytes.subarray(i, i + 0x6000)));
+  return s;
+}
+export const fromBase64 = (s: string) => Uint8Array.from(atob(s), c => c.charCodeAt(0));

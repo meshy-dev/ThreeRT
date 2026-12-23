@@ -56,7 +56,7 @@ export function invert(m: Mat): number[] {
   return [...r, -(r[0] * x + r[4] * y + r[8] * z), -(r[1] * x + r[5] * y + r[9] * z), -(r[2] * x + r[6] * y + r[10] * z), 1];
 }
 
-const turn = (m: Mat, [x, y, z]: Vec3): Vec3 =>
+export const turn = (m: Mat, [x, y, z]: Vec3): Vec3 =>
   [m[0] * x + m[4] * y + m[8] * z, m[1] * x + m[5] * y + m[9] * z, m[2] * x + m[6] * y + m[10] * z];
 
 function compose(n: { matrix?: number[]; translation?: number[]; rotation?: number[]; scale?: number[] }): number[] {
@@ -380,10 +380,14 @@ export class Body {
     return this.n = n;
   }
 
+  /** The parts (by id) that steps may see. Absent: all. For a game that shows only some of a file's objects. */
+  within?: string[];
+  limbsOf(name?: string) { return this.limbs.filter(l => (!name || l.part.name === name) && (!this.within || this.within.includes(l.part.id))); }
+
   /** 1 for the points of the named part (all parts without a name), 0 for the rest. */
   mask(name?: string): Float64Array {
     const out = new Float64Array(this.count);
-    for (const l of this.limbs) if (!name || l.part.name === name) for (const i of l.point) out[i] = 1;
+    for (const l of this.limbsOf(name)) for (const i of l.point) out[i] = 1;
     return out;
   }
 

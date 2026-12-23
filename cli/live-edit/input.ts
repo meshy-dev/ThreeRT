@@ -1,0 +1,112 @@
+// Keeps the player's hands off the game while it is paused, and gives everything back on resume.
+//
+// The listeners below are the first on the window, in the capture phase, so they see every event before the game
+// does and can keep it from the game. Events that belong to the tool's own panel never reach the game at all.
+
+const TYPES = ["keydown", "keyup", "keypress", "pointerdown", "pointermove", "pointerup", "pointercancel", "lostpointercapture", "gotpointercapture",
+  "mousedown", "mousemove", "mouseup", "click", "dblclick", "auxclick", "contextmenu", "wheel", "input", "change", "focus", "blur", "focusin", "focusout",
+  "compositionstart", "compositionupdate", "compositionend", "pointerlockchange", "pointerlockerror", "resize"];
+
+export interface InputHost {
+  /** The pause key was pressed. */
+  toggle(): void;
+  /** An event for the tool: any on its panel, and all of them while paused. */
+  handle(e: Event, onPanel: boolean): void;
+}
+
+export class InputGate {
+  paused = false;
+  private readonly panel: () => Element | undefined;
+  private readonly host: InputHost;
+  private readonly hotkey: string;
+  /** Keys and buttons the game believes are down, and those that really are. */
+  private readonly told = new Map<string, KeyboardEventInit>();
+  private readonly down = new Set<string>();
+  private readonly buttonsTold = new Map<number, { target: EventTarget; init: PointerEventInit }>();
+  private readonly buttonsDown = new Set<number>();
+  private readonly captured = new Set<{ el: Element; id: number }>();
+  private locked: Element | null = null;
+  private replaying = false;
+  private view = "";
+
+  constructor(panel: () => Element | undefined, host: InputHost, hotkey = "Backquote") {
+    this.panel = panel; this.host = host; this.hotkey = hotkey;
+    this.view = this.viewport();
+    for (const type of TYPES) window.addEventListener(type, e => this.see(e), true);
+    const { captured } = this, capture = Element.prototype.setPointerCapture;
+    Element.prototype.setPointerCapture = function (id) { captured.add({ el: this, id }); capture.call(this, id); };
+  }
+
+  private viewport() { return `${innerWidth} ${innerHeight} ${devicePixelRatio}`; }
+
+  private see(e: Event) {
+    if (this.replaying) return;
+    const { type } = e, key = e as KeyboardEvent, pointer = e as PointerEvent;
+    // The overlay's layout reports can look like a window change. The game gets only real ones.
+    if (type === "resize") {
+      const now = this.viewport();
+      if (now === this.view) e.stopImmediatePropagation();
+      this.view = now;
+      return;
+    }
+    const again = type === "keydown" && this.down.has(key.code) && !key.repeat;
+    if (type === "keydown") this.down.add(key.code);
+    if (type === "keyup") this.down.delete(key.code);
+    if (type === "pointerdown") this.buttonsDown.add(pointer.button);
+    if (type === "pointerup") this.buttonsDown.delete(pointer.button);
+    if (type === "pointercancel") this.buttonsDown.clear();
+    if (type === "blur" && e.target === window) { this.down.clear(); this.buttonsDown.clear(); }
+
+    const target = e.target as Node | null, onPanel = !!target && target !== (window as unknown as Node) && !!this.panel()?.contains?.(target);
+    const typing = onPanel && /^(INPUT|TEXTAREA)$/.test((target as Element).tagName);
+    if ((type === "keydown" || type === "keyup") && key.code === this.hotkey && !typing) {
+      e.stopImmediatePropagation();
+      if (type === "keydown" && !key.repeat && !again) this.host.toggle();
+      return;
+    }
+    if (this.paused || onPanel) {
+      e.stopImmediatePropagation();
+      this.host.handle(e, onPanel);
+      return;
+    }
+    if (type === "keydown") this.told.set(key.code, { code: key.code, key: key.key, bubbles: true, cancelable: true });
+    if (type === "keyup") this.told.delete(key.code);
+    if (type === "pointerdown") {
+      this.buttonsTold.set(pointer.button, { target: e.target!, init: { bubbles: true, cancelable: true, button: pointer.button, pointerId: pointer.pointerId,
+        pointerType: pointer.pointerType, isPrimary: true, clientX: pointer.clientX, clientY: pointer.clientY } });
+    }
+    if (type === "pointerup") this.buttonsTold.delete(pointer.button);
+    if (type === "blur" && e.target === window) { this.told.clear(); this.buttonsTold.clear(); }
+  }
+
+  pause() {
+    this.paused = true;
+    for (const { el, id } of this.captured) if (el.hasPointerCapture?.(id)) el.releasePointerCapture(id);
+    this.captured.clear();
+    this.locked = document.pointerLockElement;
+    if (this.locked) document.exitPointerLock();
+  }
+
+  /** Tells the game what the player let go of meanwhile. Call it from the click or key that resumes, so a locked
+   *  pointer can be locked again. */
+  async resume() {
+    const { locked } = this;
+    this.locked = null;
+    let lost = false;
+    if (locked) try { await locked.requestPointerLock(); } catch { lost = true; }
+    this.paused = false;
+    this.replaying = true;
+    try {
+      for (const [code, init] of [...this.told]) if (!this.down.has(code)) {
+        this.told.delete(code);
+        (document.activeElement ?? document).dispatchEvent(new KeyboardEvent("keyup", init));
+      }
+      for (const [button, { target, init }] of [...this.buttonsTold]) if (!this.buttonsDown.has(button)) {
+        this.buttonsTold.delete(button);
+        target.dispatchEvent(new PointerEvent("pointerup", init));
+        target.dispatchEvent(new MouseEvent("mouseup", init));
+      }
+      if (lost) document.dispatchEvent(new Event("pointerlockchange"));
+    } finally { this.replaying = false; }
+  }
+}

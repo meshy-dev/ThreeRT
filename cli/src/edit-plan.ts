@@ -10,13 +10,20 @@ export interface Step extends Target {
   id: string; op: string; values: Values;
   /** The copies it applies to. Absent: all of them. */
   on?: string[];
+  /** Copies that went their own way after an edit of all of them. */
+  except?: string[];
+  /** The parts (by id) that make up the object, where a game shows only some of a file's parts together. */
+  within?: string[];
   seed: number;
   /** Which way is up for the clicked copy, in the asset's own space. `ups` holds copies that stand differently. */
   up: Vec3; ups?: Record<string, Vec3>;
   at?: Vec3; facing?: Vec3; right?: Vec3; away?: Vec3;
 }
+/** Whether a step shapes this copy. */
+export const applies = (s: Step, copy?: string) => (!s.on || (copy !== undefined && s.on.includes(copy))) && !(copy !== undefined && s.except?.includes(copy));
+
 /** Where and on what the player clicked. */
-export interface Place { on?: string[]; up?: Vec3; ups?: Record<string, Vec3>; at?: Vec3; facing?: Vec3; right?: Vec3; away?: Vec3; seed?: number }
+export interface Place { on?: string[]; within?: string[]; up?: Vec3; ups?: Record<string, Vec3>; at?: Vec3; facing?: Vec3; right?: Vec3; away?: Vec3; seed?: number }
 export interface Slider { step: string; param: string; label: string }
 /** A step as a person or an LLM writes it: the operation, its target and its values side by side. */
 export type WrittenStep = { op: string } & Record<string, unknown>;
@@ -116,17 +123,31 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
     if (plan[name] !== undefined && !Array.isArray(plan[name])) problems.push({ step: "plan", field: name, message: `${name} has to be a list.` });
   }
   if (problems.length) throw new PlanError(problems);
+  const fresh = (op: string) => { let n = 1; while (ids.has(op + n)) n++; ids.add(op + n); return { id: op + n, n }; };
+  // "Only this one" can touch a step that all copies share. This copy then gets a step of its own.
+  const { on } = place;
+  const mine = (id: string) => on ? next.findIndex(s => s.id === id && on.some(c => applies(s, c))) : next.findIndex(s => s.id === id);
+  const shared = (s: Step) => !!on && (!s.on || s.on.some(c => !on.includes(c)));
+  const leave = (s: Step) => { if (s.on) s.on = s.on.filter(c => !on!.includes(c)); else s.except = [...s.except ?? [], ...on!]; };
   for (const id of plan.remove ?? []) {
-    const i = next.findIndex(s => s.id === id);
+    const i = mine(id);
     if (i < 0) problems.push({ step: String(id), field: "remove", value: id, message: `There is no step ${JSON.stringify(id)} to remove.`, allowed: known() });
+    else if (shared(next[i])) leave(next[i]);
     else next.splice(i, 1);
   }
   for (const change of plan.change ?? []) {
-    const s = next.find(x => x.id === change.step), { step: id, ...fields } = change;
+    let s: Step | undefined = next[mine(change.step)];
+    const { step: id, ...fields } = change;
     if (!s) { problems.push({ step: String(id), field: "step", value: id, message: `There is no step ${JSON.stringify(id)} to change.`, allowed: known() }); continue; }
     const written = { op: s.op, part: s.part, where: s.where, above: s.above, below: s.below, ...s.values, ...fields };
     const checked = checkStep(id, written, parts, !!(place.at ?? s.at), problems);
     if (!checked) continue;
+    if (shared(s)) {
+      const { except, ...rest } = s, own: Step = { ...rest, id: fresh(s.op).id, on: on!, values: { ...s.values } };
+      leave(s);
+      next.splice(next.indexOf(s) + 1, 0, own);
+      s = own;
+    }
     for (const key of TARGET) delete s[key as keyof Target];
     Object.assign(s, checked.target);
     s.values = checked.values;
@@ -137,12 +158,8 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
     if (!written || typeof written !== "object") { problems.push({ step: label, message: "A step has to be an object." }); continue; }
     const checked = checkStep(label, written, parts, !!place.at, problems);
     if (!checked) continue;
-    let n = 1;
-    while (ids.has(written.op + n)) n++;
-    const id = written.op + n;
-    ids.add(id);
-    const { target, values } = checked;
-    next.push({ id, op: written.op, ...target, values, ...(place.on ? { on: place.on } : {}), up: place.up ?? [0, 1, 0],
+    const { id, n } = fresh(written.op), { target, values } = checked;
+    next.push({ id, op: written.op, ...target, values, ...(place.on ? { on: place.on } : {}), ...(place.within ? { within: place.within } : {}), up: place.up ?? [0, 1, 0],
       seed: ((place.seed ?? 1) + n * 101) & 0xffff, ...(place.ups && Object.keys(place.ups).length ? { ups: place.ups } : {}),
       ...(target.where === "click" ? { at: place.at, facing: place.facing } : {}),
       ...(written.op === "lean" ? { right: place.right ?? [1, 0, 0], away: place.away ?? [0, 0, -1] } : {}) });
@@ -178,11 +195,11 @@ export interface Result { model: Model; warnings: { step: string; message: strin
 /** Runs the steps that concern one copy. The same steps and source give the same mesh in the game and in the CLI. */
 export function evaluate(source: Model, steps: Step[], copy?: string, cache?: StepCache): Result {
   const warnings: Result["warnings"] = [];
-  const mine = steps.filter(s => !s.on || (copy !== undefined && s.on.includes(copy)));
+  const mine = steps.filter(s => applies(s, copy));
   if (!mine.length) return { model: source, warnings };
   let start = 0, body: Body | undefined;
   const keys: string[] = [];
-  for (const s of mine) keys.push((keys.at(-1) ?? "") + JSON.stringify([s.op, s.part, s.where, s.above, s.below, s.values, s.seed, upFor(s, copy), s.at, s.facing, s.right, s.away]));
+  for (const s of mine) keys.push((keys.at(-1) ?? "") + JSON.stringify([s.op, s.part, s.within, s.where, s.above, s.below, s.values, s.seed, upFor(s, copy), s.at, s.facing, s.right, s.away]));
   if (cache) for (let i = keys.length; i > 0 && !body; i--) if (cache.key === keys[i - 1]) { body = cache.body!.clone(); start = i; }
   body ??= new Body(source);
   for (let i = start; i < mine.length; i++) {
@@ -190,6 +207,7 @@ export function evaluate(source: Model, steps: Step[], copy?: string, cache?: St
     // The state before the last step is what a slider on it starts from every time.
     if (cache && i === mine.length - 1 && i > start) { cache.key = keys[i - 1]; cache.body = body.clone(); }
     body.orient(upFor(s, copy));
+    body.within = s.within;
     OPERATIONS[s.op].run({
       body, target: s, seed: s.seed, at: s.at, facing: s.facing, right: s.right ?? [1, 0, 0], away: s.away ?? [0, 0, -1],
       n: name => s.values[name] as number, s: name => String(s.values[name]),
@@ -204,7 +222,7 @@ const upFor = (s: Step, copy?: string) => (copy !== undefined && s.ups?.[copy]) 
 
 /** Names the version of a copy: copies with the same name have the same mesh. */
 export function variant(steps: Step[], copy?: string): string {
-  return JSON.stringify(steps.filter(s => !s.on || (copy !== undefined && s.on.includes(copy))).map(s => [s.id, s.values, s.part, s.where, s.above, s.below, s.at, upFor(s, copy)]));
+  return JSON.stringify(steps.filter(s => applies(s, copy)).map(s => [s.id, s.op, s.values, s.part, s.within, s.where, s.above, s.below, s.at, upFor(s, copy), s.facing, s.right, s.away, s.seed]));
 }
 
 /** What changed, in numbers. */

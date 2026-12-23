@@ -1,0 +1,109 @@
+// Plays the tool without a person, for the automated checks: input at exact game frames, commands from outside, and a
+// record of the game's state after every step.
+import * as THREE from "three/webgpu";
+import type { LiveEdit } from "./main.ts";
+import type { TestRun } from "./messages.ts";
+import { fingerprint } from "./track.ts";
+
+interface Act { act: string; [more: string]: any }
+const sys = () => (globalThis as any).__native.sys;
+
+export class Driver {
+  private readonly live: LiveEdit;
+  private readonly test: TestRun;
+  private readonly trace: unknown[] = [];
+  private last = -1;
+  private held?: { left: number; acts: Act[] };
+
+  constructor(live: LiveEdit, test: TestRun = {}) { this.live = live; this.test = test; }
+
+  /** Runs at the start of every frame, paused or not. */
+  frame() {
+    const { live, test } = this, { clock } = live;
+    if (clock.paused) {
+      if (!this.held) return;
+      const next = this.held.acts.shift();
+      if (next) this.act(next);
+      if (--this.held.left <= 0) { this.held = undefined; void live.resume(); }
+      return;
+    }
+    if (this.last === clock.frames) return;
+    this.last = clock.frames;
+    if (test.trace && clock.frames && clock.frames <= test.trace) {
+      this.trace.push({ frame: clock.frames, clock: clock.snapshot(), game: (globalThis as any).game?.state?.() });
+      if (clock.frames === test.trace) for (let i = 0; i < this.trace.length; i += 50) live.link.send({ t: "trace", frames: this.trace.slice(i, i + 50) });
+    }
+    for (const a of test.script ?? []) if (a.frame === clock.frames) this.act(a);
+  }
+
+  do(m: Act & { id: number }) {
+    try {
+      const result = this.act(m);
+      if (result instanceof Promise) result.then(r => this.live.link.send({ t: "did", id: m.id, result: r }), e => this.live.link.send({ t: "did", id: m.id, error: String(e) }));
+      else this.live.link.send({ t: "did", id: m.id, result });
+    } catch (e) { this.live.link.send({ t: "did", id: m.id, error: String((e as Error).stack ?? e) }); }
+  }
+
+  private act(a: Act): unknown {
+    const { live } = this;
+    switch (a.act) {
+      case "pause": live.pause(); if (a.hold) this.held = { left: a.hold, acts: [...a.during ?? []] }; return;
+      case "resume": return live.resume();
+      case "key": sys().key(a.code, a.key ?? a.code, a.down ? 1 : 0, 0, 0); return;
+      case "pointer": sys().pointer(a.type, a.x, a.y, a.button ?? 0, a.buttons ?? 0, a.dx ?? 0, a.dy ?? 0, 0); return;
+      case "pick": {
+        const at = a.object ? this.screen(a.object, a.lift) : { x: a.x * innerWidth, y: a.y * innerHeight };
+        const p = live.pickAt(at.x, at.y);
+        return typeof p === "string" ? { error: p, at } : { key: p.asset.key, copy: p.copy.id, place: p.place, clicked: p.clicked, at };
+      }
+      case "note": return live.submit(a.text, a.all);
+      case "slide": live.setSlider(a.step, a.param, a.value, !!a.done); return;
+      case "undo": case "redo": live.back(a.act); return;
+      case "scene": return this.scene();
+      case "game": return (globalThis as any).game?.state?.();
+      case "call": return (globalThis as any).game[a.name](...a.args ?? []);
+      case "clock": return { ...live.clock.snapshot(), paused: live.clock.paused, real: performance.now() };
+      case "rows": return live.rows;
+      case "panel": return { html: live.panel.root.outerHTML.length, text: live.panel.root.textContent };
+      case "slides": return live.slides;
+      case "below": {
+        // The height of an object's surface straight under a point, as drawn.
+        const { scene } = live.stage.view!, o = scene.getObjectByName(a.object)!;
+        o.updateWorldMatrix(true, true);
+        return new THREE.Raycaster(new THREE.Vector3(a.x, 50, a.z), new THREE.Vector3(0, -1, 0)).intersectObject(o, true)[0]?.point.y;
+      }
+      case "stats": return (live.stage.view?.renderer as any)?.getHybridStats?.();
+      case "shot": sys().shot(a.path); return;
+      case "exit": setTimeout(() => sys().exit(a.code ?? 0), 0); return;
+    }
+    throw new Error("Unknown act " + a.act);
+  }
+
+  /** Where the middle of an object is on screen. `lift` moves up by a share of its height. */
+  private screen(name: string, lift = 0) {
+    const { camera, scene } = this.live.stage.view!, o = scene.getObjectByName(name) ?? this.copyRoot(name);
+    if (!o) throw new Error("No object " + name);
+    const box = new THREE.Box3().setFromObject(o, true), p = box.getCenter(new THREE.Vector3());
+    p.y += (box.max.y - box.min.y) * lift;
+    p.project(camera);
+    return { x: (p.x + 1) / 2 * innerWidth, y: (1 - p.y) / 2 * innerHeight };
+  }
+
+  private copyRoot(id: string) {
+    for (const a of this.live.tracker.assets.values()) for (const c of a.copies) if (c.id === id) return c.root.deref();
+  }
+
+  /** Every copy of every asset, with a fingerprint of the surface it shows. */
+  private scene() {
+    const print = (a?: THREE.BufferAttribute | THREE.InterleavedBufferAttribute | null) => a ? fingerprint(new Uint8Array((a as THREE.BufferAttribute).array.buffer as ArrayBuffer, (a as THREE.BufferAttribute).array.byteOffset, (a as THREE.BufferAttribute).array.byteLength)) : "";
+    return [...this.live.tracker.assets.values()].map(asset => ({
+      key: asset.key, name: asset.name, copies: asset.copies.map(c => ({
+        id: c.id, meshes: [...c.meshes].map(([part, ref]) => {
+          const m = ref.deref(), material = m?.material as THREE.MeshStandardMaterial | undefined, g = m?.geometry;
+          return m && { part, vertices: g!.attributes.position.count, position: print(g!.attributes.position as THREE.BufferAttribute), normal: print(g!.attributes.normal as THREE.BufferAttribute), color: print(g!.attributes.color as THREE.BufferAttribute),
+            index: print(g!.index), attributes: Object.keys(g!.attributes), uuid: g!.uuid, geometry: g!.id, material: material?.uuid, base: material?.color?.getHexString(), roughness: material?.roughness, metalness: material?.metalness };
+        }),
+      })),
+    }));
+  }
+}

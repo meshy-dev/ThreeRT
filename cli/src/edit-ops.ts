@@ -232,7 +232,7 @@ export const OPERATIONS: Record<string, Operation> = {
           p[i * 3 + 2] = cz + (p[i * 3 + 2] - cz) * wide;
         } else if (lift?.mask[i]) p[i * 3 + 1] += f.height * (tall - 1) * (lift.hangs ? -1 : 1);
       }
-      body.touch();
+      body.touch(lift ? f.mask.map((m, i) => m || lift.mask[i]) : f.mask);
     },
   },
 
@@ -465,7 +465,7 @@ export const OPERATIONS: Record<string, Operation> = {
 
 // ------------------------------------------------------------------------------------------------ how they work
 
-const limbsOf = (job: Job) => job.body.limbs.filter(l => !job.target.part || l.part.name === job.target.part);
+const limbsOf = (job: Job) => job.body.limbsOf(job.target.part);
 
 function paint(job: Job, colour: (now: Vec3, w: number) => Vec3) {
   const f = frameOf(job), where = job.target.where ?? "all";
@@ -578,9 +578,9 @@ function relax(body: Body, w: Float64Array, rounds: number) {
 
 /** The parts that a scaled part carries: everything that rests on it, on something that rests on it, and so on. */
 function carried(job: Job, f: Frame): { mask: Float64Array; hangs: boolean } {
-  const { body } = job, names = [...new Set(body.limbs.map(l => l.part.name))];
+  const { body } = job, names = [...new Set(body.limbsOf().map(l => l.part.name))];
   const boxes = new Map(names.map(name => [name, body.bounds(body.mask(name))]));
-  const whole = body.bounds(), gap = 0.04 * Math.max(...whole.max.map((v, k) => v - whole.min[k]));
+  const whole = body.bounds(body.mask()), gap = 0.04 * Math.max(...whole.max.map((v, k) => v - whole.min[k]));
   const touches = (a: string, b: string) => {
     const [x, y] = [boxes.get(a)!, boxes.get(b)!];
     return [0, 1, 2].every(k => x.min[k] <= y.max[k] + gap && y.min[k] <= x.max[k] + gap);

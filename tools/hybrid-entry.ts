@@ -34,6 +34,10 @@ interface EntryOptions {
   assets?: string;
   out?: string;
   defaults?: HybridBuildDefaults;
+  /** Runs in full before the entry: a development tool that wraps the game. */
+  before?: string;
+  /** Names to replace in one source file, as esbuild's `define`. For tools that hand the game another clock. */
+  define?: (file: string) => Record<string, string> | undefined;
 }
 
 const types: Record<string, string> = {
@@ -162,8 +166,10 @@ async function linkEntry(path: string, base: string, opts: EntryOptions, vite?: 
     html = /<(head|body)[\s>]/i.test(html) ? `<html>${html}</html>` : `<html><head></head><body>${html}</body></html>`;
   }
   const shim = join(root, "webgpu/entry/renderer.ts");
+  const before = opts.before ? "await import(" + JSON.stringify(resolve(opts.before)) + ");" : "";
   const run = opts.renderer
-    ? "async()=>{" + rendererEntry(path, opts.renderer, "webgpu") + "}"
+    ? "async()=>{" + before + rendererEntry(path, opts.renderer, "webgpu") + "}"
+    : before ? "async()=>{" + before + "await import(" + JSON.stringify(path) + ")}"
     : "()=>import(" + JSON.stringify(path) + ")";
   const reservedGlobals =
     "window,self,top,parent,frames,origin,closed,name,open,close,stop,focus,blur," +
@@ -211,14 +217,14 @@ async function linkEntry(path: string, base: string, opts: EntryOptions, vite?: 
           if (opts.out) checkScriptOutput(file, opts.out, opts.stageApp);
           if (file.endsWith(".json")) return;
           const rel = relative(base, file);
-          if (file === path || isAbsolute(rel) || rel.startsWith(".." + sep) || rel.split(sep).includes("node_modules")) return;
+          const define = { ...opts.define?.(file) };
+          const own = !(file === path || isAbsolute(rel) || rel.startsWith(".." + sep) || rel.split(sep).includes("node_modules"));
+          if (!own && !Object.keys(define).length) return;
           const source = readFileSync(file, "utf8");
-          if (!/import\s*\.\s*meta\s*\.\s*url/.test(source)) return;
+          if (own && /import\s*\.\s*meta\s*\.\s*url/.test(source)) define["import.meta.url"] = JSON.stringify(moduleURL(base, file));
+          if (!Object.keys(define).length) return;
           const loader = extname(file).replace(/^\.[cm]?/, "") as Loader;
-          const js = await transform(source, {
-            loader, sourcefile: file, target: "es2022",
-            define: { "import.meta.url": JSON.stringify(moduleURL(base, file)) },
-          });
+          const js = await transform(source, { loader, sourcefile: file, target: "es2022", define });
           return { contents: js.code, loader: "js" };
         });
         // Explicit and legacy entry points share the same native window and pass.

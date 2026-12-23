@@ -1,0 +1,311 @@
+// The tool inside the running game: pause, pick, note, edit, resume. The builder puts it in front of the game's own
+// entry (cli/src/edit-build.ts), so the game needs no change and a normal build has none of this.
+import type * as THREE from "three/webgpu";
+import { applies, type Step } from "../src/edit-plan.ts";
+import { OPERATIONS, type NumberParam } from "../src/edit-ops.ts";
+import { Clock, realNow, seeded } from "./clock.ts";
+import { Driver } from "./drive.ts";
+import { InputGate } from "./input.ts";
+import { Link } from "./link.ts";
+import { fromBase64 } from "./made.ts";
+import type { AssetState, ToGame } from "./messages.ts";
+import { Panel, type Row, type ShownSlider } from "./panel.ts";
+import { Colliders } from "./physics.ts";
+import { Picker, inScene, type Picked } from "./pick.ts";
+import { Stage } from "./stage.ts";
+import { Swapper } from "./swap.ts";
+import { Tracker, type Asset, type Copy } from "./track.ts";
+
+const startedAt = Reflect.get(globalThis, "Date").now() - realNow();
+/** Milliseconds since 1970 with fractions, so the game's and the tool's times can be compared. */
+export const epoch = () => startedAt + realNow();
+
+interface Waiting { key: string; note?: number; received: number; applied: number; build: number; drawn: boolean; tries: number }
+
+export class LiveEdit {
+  readonly clock = new Clock();
+  readonly tracker = new Tracker();
+  readonly swapper = new Swapper(this.tracker);
+  readonly colliders = new Colliders();
+  readonly stage = new Stage(this.clock);
+  readonly link = new Link();
+  readonly picker = new Picker(this.tracker, this.swapper);
+  readonly states = new Map<string, AssetState>();
+  readonly rows: Row[] = [];
+  input!: InputGate;
+  panel!: Panel;
+  selected?: Picked;
+  private all = false;
+  private error?: string;
+  private mark?: { x: number; y: number };
+  private pickedAt = 0;
+  private notes = 0;
+  private waiting: Waiting[] = [];
+  private slide?: { key: string; step: string; param: string; value: number; done: boolean; at: number };
+  /** `set` messages the tool has not confirmed yet. Its older answers must not undo a newer drag. */
+  private unconfirmed = 0;
+  private followed = 0;
+  private driver?: Driver;
+  private readonly gameRandom = { own: Math.random, tool: Math.random };
+  /** How long slider changes took to reach the screen, in ms. */
+  readonly slides: number[] = [];
+
+  start(modules: { physics?: unknown[] } = {}) {
+    const { clock, tracker, link } = this;
+    tracker.install(Tracker.listen());
+    tracker.onLoaded = m => this.swapper.prepare(m);
+    tracker.onCopy = c => this.dressCopy(c);
+    this.swapper.onShape = list => this.reshape(list);
+    for (const m of modules.physics ?? []) this.colliders.watch(m);
+    this.stage.install();
+    link.onMessage = m => this.message(m);
+    this.input = new InputGate(() => this.panel?.root, { toggle: () => this.toggle(), handle: (e, onPanel) => this.event(e, onPanel) });
+    this.panel = new Panel({
+      toggle: () => this.toggle(), submit: text => this.submit(text), scope: all => { this.all = all; this.draw(); },
+      slide: (step, param, value, done) => { if (this.selected) this.slide = { key: this.selected.asset.key, step, param, value, done, at: epoch() }; },
+      undo: () => this.back("undo"), redo: () => this.back("redo"),
+    });
+    clock.onPausedFrame = () => { this.stage.redraw(); this.tick(); };
+    clock.onFrame = () => { this.stage.newFrame(); this.tick(); };
+    // The tool has left its first message before it started the game.
+    link.poll();
+    link.send({ t: "ready", at: epoch() });
+    this.draw();
+  }
+
+  // ------------------------------------------------------------------------------------------ every frame
+
+  private tick() {
+    // A game that rewrites the page takes the panel along.
+    if (!this.panel.root.isConnected) document.body.appendChild(this.panel.root);
+    this.settle();
+    if (this.slide) this.applySlide();
+    this.link.poll();
+    this.driver?.frame();
+  }
+
+  /** Reports edits once a frame with them is out. */
+  private settle() {
+    if (!this.waiting.length) return;
+    const stats = (this.stage.view?.renderer as { getHybridStats?(): Record<string, unknown> } | undefined)?.getHybridStats?.();
+    this.waiting = this.waiting.filter(w => {
+      if (!w.drawn) { w.drawn = true; return true; }
+      // New shaders still compile: the edit is only partly on screen.
+      if (stats && (stats.rasterReason || stats.pendingMeshes || stats.pendingPrograms) && w.tries++ < 600) return true;
+      if (w.note === undefined && w.key === "") { this.slides.push(epoch() - w.received); return false; }
+      this.link.send({ t: "shown", key: w.key, note: w.note, received: w.received, applied: w.applied, frame: epoch(), build: w.build, stats: stats && pickStats(stats) });
+      const row = this.rows.find(r => r.id === w.note);
+      if (row) { row.busy = false; this.draw(); }
+      return false;
+    });
+    if (!this.waiting.length) this.swapper.tidy();
+  }
+
+  // ------------------------------------------------------------------------------------------ pause
+
+  toggle() { if (this.clock.paused) void this.resume(); else this.pause(); }
+
+  pause() {
+    if (this.clock.paused) return;
+    this.clock.pause();
+    this.input.pause();
+    // three.js draws random numbers for the ids of new objects. The game's own sequence must not notice.
+    this.gameRandom.own = Math.random;
+    Math.random = this.gameRandom.tool;
+    this.draw();
+  }
+
+  async resume() {
+    if (!this.clock.paused) return;
+    this.tidySlide();
+    await this.input.resume();
+    Math.random = this.gameRandom.own;
+    this.selected = undefined; this.mark = undefined; this.error = undefined;
+    this.clock.resume();
+    this.draw();
+  }
+
+  private event(e: Event, onPanel: boolean) {
+    if (onPanel) {
+      // Clicking a button must not end typing in the note, but the panel's own controls need their events.
+      this.panel.handle(e);
+      return;
+    }
+    const key = e as KeyboardEvent, pointer = e as PointerEvent;
+    if (e.type === "pointerdown" && pointer.button === 0) this.pickAt(pointer.clientX, pointer.clientY);
+    else if (e.type === "keydown" && key.code === "KeyZ" && (key.metaKey || key.ctrlKey)) this.back(key.shiftKey ? "redo" : "undo");
+  }
+
+  // ------------------------------------------------------------------------------------------ picking
+
+  pickAt(x: number, y: number): Picked | string {
+    this.tidySlide();
+    const { view } = this.stage;
+    const found = view ? this.tracker.silently(() => this.picker.pick(view, x, y)) : "The game has not drawn anything yet.";
+    this.pickedAt = epoch();
+    if (typeof found === "string") { this.error = found; this.selected = undefined; this.mark = undefined; }
+    else {
+      this.error = undefined; this.selected = found; this.mark = { x, y }; this.all = false;
+      if (found.made) this.link.send({ t: "made", key: found.asset.key, name: found.asset.name, glb: found.made });
+      this.link.send({ t: "picked", key: found.asset.key, copy: found.copy.id, clicked: found.clicked, at: this.pickedAt });
+      this.sendCopies(found.asset);
+    }
+    this.draw();
+    if (this.selected) this.panel.focusNote();
+    return found;
+  }
+
+  private sendCopies(asset: Asset) {
+    const scene = this.stage.view?.scene;
+    this.link.send({ t: "copies", key: asset.key, name: asset.name, copies: asset.copies.filter(c => !scene || inScene(c, scene)).map(c => c.id) });
+  }
+
+  // ------------------------------------------------------------------------------------------ notes
+
+  submit(text: string, all = this.all): number | undefined {
+    const s = this.selected;
+    if (!s) return;
+    this.tidySlide();
+    const note = ++this.notes, one = !all && s.clicked.copies > 1;
+    this.rows.push({ id: note, text, status: "Thinking…", busy: true });
+    this.link.send({ t: "note", note, key: s.asset.key, text, place: { ...s.place, ...(one ? { on: [s.copy.id], ups: undefined } : {}) }, clicked: s.clicked, clickAt: this.pickedAt, at: epoch() });
+    this.draw();
+    return note;
+  }
+
+  back(t: "undo" | "redo") {
+    this.tidySlide();
+    if (this.selected && this.states.get(this.selected.asset.key)?.[t]) this.link.send({ t, key: this.selected.asset.key, at: epoch() });
+  }
+
+  // ------------------------------------------------------------------------------------------ messages
+
+  private message(m: ToGame) {
+    if (m.t === "hello") {
+      for (const a of m.assets) {
+        this.states.set(a.key, a);
+        if (a.made) this.tracker.wanted.set(a.key, fromBase64(a.made));
+      }
+      if (m.test) {
+        if (m.test.step) this.clock.step = m.test.step;
+        if (m.test.seed !== undefined) Math.random = this.gameRandom.own = seeded(m.test.seed);
+      }
+      this.driver = new Driver(this, m.test);
+    } else if (m.t === "state") this.receive(m);
+    else if (m.t === "failed" || m.t === "status") {
+      const row = this.rows.find(r => r.id === m.note);
+      if (row) { row.status = m.t === "failed" ? m.message : m.text; row.bad = m.t === "failed"; row.busy = m.t === "status"; }
+      else if (m.t === "failed") this.error = m.message;
+      this.draw();
+    } else if (m.t === "do") this.driver?.do(m);
+  }
+
+  private receive(m: ToGame & { t: "state" }) {
+    const received = epoch(), { state, note } = m, before = this.states.get(state.key);
+    if (m.from === "set" && --this.unconfirmed > 0) return;
+    if (state.made) this.tracker.wanted.set(state.key, fromBase64(state.made));
+    const row = this.rows.find(r => r.id === note);
+    this.followed = 0;
+    const asset = this.tracker.assets.get(state.key), changed = JSON.stringify(before?.steps ?? []) !== JSON.stringify(state.steps);
+    let build = 0;
+    if (asset && changed) {
+      try { build = this.show(asset, state.steps); } catch (e) {
+        const message = (e as Error).message;
+        this.link.send({ t: "refused", key: state.key, note, message });
+        if (row) { row.status = message; row.bad = true; row.busy = false; } else this.error = message;
+        this.draw();
+        return;
+      }
+      this.waiting.push({ key: state.key, note, received, applied: epoch(), build, drawn: false, tries: 0 });
+    }
+    this.states.set(state.key, state);
+    if (row) {
+      const lines = [m.said, m.cannot && `Not done: ${m.cannot}`, ...m.warnings ?? []];
+      row.status = lines.filter(Boolean).join(" ") || "Done";
+      row.bad = !changed && !!m.cannot;
+      row.busy = false;
+    }
+    this.draw();
+  }
+
+  /** Shows a list on every copy, or throws and leaves the game as it was. Returns the milliseconds it took to build. */
+  private show(asset: Asset, steps: Step[]): number {
+    const from = realNow();
+    return this.tracker.silently(() => {
+      const change = this.swapper.prepareChange(asset, steps), took = realNow() - from;
+      change.show();
+      return took;
+    });
+  }
+
+  /** A copy that has just come to be gets the edits it had last time. */
+  private dressCopy(copy: Copy) {
+    const state = this.states.get(copy.asset.key);
+    if (!state?.steps.length) return;
+    try { this.show(copy.asset, state.steps); } catch (e) {
+      this.link.send({ t: "refused", key: copy.asset.key, message: (e as Error).message });
+    }
+  }
+
+  private reshape(list: { mesh: THREE.Mesh; before: THREE.BufferGeometry }[]) {
+    const before = new Map(list.map(l => [l.mesh, l.before])), copies = new Set<Copy>();
+    for (const { mesh } of list) { const c = this.tracker.tag(mesh)?.copy; if (c) copies.add(c); }
+    const [first] = copies;
+    if (first) this.followed += this.colliders.follow([...copies], before, first.asset.copies);
+  }
+
+  // ------------------------------------------------------------------------------------------ sliders
+
+  private applySlide() {
+    const s = this.slide!, state = this.states.get(s.key), asset = this.tracker.assets.get(s.key);
+    this.slide = undefined;
+    if (!state || !asset) return;
+    const steps = state.steps.map(step => step.id === s.step ? { ...step, values: { ...step.values, [s.param]: s.value } } : step);
+    try {
+      if (steps.find(x => x.id === s.step)?.values[s.param] !== state.steps.find(x => x.id === s.step)?.values[s.param]) {
+        const build = this.show(asset, steps);
+        this.waiting.push({ key: "", received: s.at, applied: epoch(), build, drawn: false, tries: 0 });
+        this.states.set(s.key, { ...state, steps });
+      }
+      if (s.done) { this.unconfirmed++; this.link.send({ t: "set", key: s.key, step: s.step, param: s.param, value: s.value, at: s.at }); this.unsent = undefined; }
+      else this.unsent = { ...s, done: true };
+    } catch (e) { this.error = (e as Error).message; }
+    this.draw();
+  }
+  private unsent?: NonNullable<LiveEdit["slide"]>;
+  /** A drag that ended without the browser saying so still has to be saved. */
+  private tidySlide() {
+    if (this.slide) this.applySlide();
+    if (this.unsent) { this.slide = this.unsent; this.applySlide(); }
+  }
+  /** For tests. */
+  setSlider(step: string, param: string, value: number, done: boolean) {
+    if (this.selected) this.slide = { key: this.selected.asset.key, step, param, value, done, at: epoch() };
+  }
+
+  // ------------------------------------------------------------------------------------------ the panel
+
+  draw() {
+    const s = this.selected, state = s && this.states.get(s.asset.key);
+    const sliders: ShownSlider[] = [];
+    for (const r of state?.sliders ?? []) {
+      const step = state!.steps.find(x => x.id === r.step), p = step && OPERATIONS[step.op].params[r.param] as NumberParam | undefined;
+      if (!step || p?.kind !== "number" || !applies(step, s!.copy.id)) continue;
+      sliders.push({ ...r, min: p.min, max: p.max, by: p.step, value: step.values[r.param] as number, unit: p.unit });
+    }
+    const c = s?.clicked;
+    this.panel.draw({
+      paused: this.clock.paused, title: s && (c!.part && c!.part.toLowerCase() !== s.asset.name.toLowerCase() ? `${s.asset.name}, ${c!.part}` : s.asset.name),
+      detail: s && `${c!.size.join(" × ")} m${c!.copies > 1 ? `, copy ${s.copy.id.split("#")[1]}` : ""}`,
+      error: this.error, copies: c?.copies ?? 0, all: this.all, editable: !!s, rows: this.rows, sliders, undo: !!state?.undo, redo: !!state?.redo, mark: this.mark,
+    });
+  }
+
+  get collidersFollowed() { return this.followed; }
+}
+
+const pickStats = (s: Record<string, unknown>) => Object.fromEntries(["active", "rasterReason", "pendingMeshes", "pendingPrograms", "instances", "triangles", "skippedMeshes"].map(k => [k, s[k]]));
+
+/** Called by the generated entry. The game's source has been rewritten to read its clock from `__live`. */
+export const live = new LiveEdit();
+(globalThis as unknown as { __live: unknown }).__live = live.clock.game;

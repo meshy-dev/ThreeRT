@@ -1,0 +1,231 @@
+// Runs a game with the live editor and answers it: notes go to the LLM, edits go to the project's edits folder, and
+// changes made there by anyone else go to the game.
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { EventEmitter } from "node:events";
+import { messageFile } from "../live-edit/link.ts";
+import type { AssetState, Clicked, TestRun, ToGame, ToTool } from "../live-edit/messages.ts";
+import type { LiveBuild } from "./edit-build.ts";
+import type { Place, Plan } from "./edit-plan.ts";
+import { Store, writeWhole } from "./edit-store.ts";
+
+/** Turns a note into a plan. `repair` gets the refusal of its last plan and may try once more. */
+export interface NoteWriter {
+  /** An object was clicked: whatever can be prepared for its first note can start now. */
+  prepare?(): void;
+  plan(ask: { store: Store; key: string; note: string; place: Place; clicked?: Clicked }, on?: (stage: string) => void): Promise<Answer>;
+  close(): void;
+}
+export interface Answer { plan: Plan; said?: string; check(plan: Plan): void; repaired: boolean; ms: Record<string, number> }
+
+/** One note's way, all on the same clock: milliseconds after the note was sent (the click comes before). */
+export interface Timing { note: string; key: string; ok: boolean; click: number; described: number; reply: number; applied: number; frame: number; saved: number; build: number; repaired: boolean }
+
+const epoch = () => performance.timeOrigin + performance.now();
+
+export class Session extends EventEmitter {
+  readonly store: Store;
+  readonly build: LiveBuild;
+  private readonly writer?: NoteWriter;
+  private child?: ChildProcess;
+  private sent = 0;
+  private asks = 0;
+  private readonly answers = new Map<number, { done(v: unknown): void; fail(e: Error): void }>();
+  private readonly queues = new Map<string, Promise<void>>();
+  private readonly times = new Map<number, Partial<Timing> & { at: number }>();
+  private readonly timings: Timing[] = [];
+  private stamps = new Map<string, number>();
+  private watching?: ReturnType<typeof setInterval>;
+  readonly log: string[] = [];
+  readonly trace: unknown[] = [];
+  exit?: Promise<number | null>;
+
+  constructor(build: LiveBuild, writer?: NoteWriter) {
+    super();
+    this.build = build; this.writer = writer;
+    this.store = new Store(build.project);
+  }
+
+  /** Starts the game. Resolves when the tool inside it runs. */
+  start(flags: string[], opts: { test?: TestRun; echo?: boolean } = {}): Promise<void> {
+    const { out, binary, runtime, script } = this.build;
+    this.clear();
+    this.send({ t: "hello", assets: this.store.keys().map(k => this.state(k)), test: opts.test });
+    this.look();
+    const child = this.child = spawn(binary, ["--runtime", runtime, "--script", script, ...flags], { cwd: out, stdio: ["ignore", "ignore", "pipe"] });
+    let rest = "";
+    const ready = new Promise<void>((done, fail) => {
+      this.once("ready", done);
+      this.exit = new Promise(over => child.on("exit", code => {
+        over(code);
+        clearInterval(this.watching);
+        this.clear();
+        for (const a of this.answers.values()) a.fail(new Error("The game has ended"));
+        this.answers.clear();
+        fail(new Error(`The game ended with code ${code} before it was ready.\n${this.log.slice(-12).join("\n")}`));
+        this.emit("exit", code);
+      }));
+      child.on("error", fail);
+    });
+    ready.catch(() => {});
+    child.stderr!.setEncoding("utf8").on("data", (text: string) => {
+      const lines = (rest + text).split("\n");
+      rest = lines.pop()!;
+      for (const line of lines) {
+        const at = line.indexOf("@live ");
+        if (at >= 0 && at < 12) { this.receive(JSON.parse(line.slice(at + 6)) as ToTool); continue; }
+        this.log.push(line);
+        if (this.log.length > 2000) this.log.splice(0, 1000);
+        if (opts.echo && !/"rasterReason"/.test(line)) console.error(line);
+      }
+    });
+    this.watching = setInterval(() => this.watch(), 100);
+    return ready;
+  }
+
+  stop() { clearInterval(this.watching); this.child?.kill(); }
+
+  private clear() {
+    const dir = join(this.build.out, "_assets");
+    if (existsSync(dir)) for (const f of readdirSync(dir)) if (f.startsWith("11fe".repeat(12))) rmSync(join(dir, f), { force: true });
+    this.sent = 0;
+  }
+
+  send(m: ToGame) {
+    const dir = join(this.build.out, "_assets");
+    writeWhole(join(dir, messageFile(this.sent)), JSON.stringify(m));
+    // The game has read everything older long ago.
+    if (this.sent > 200) rmSync(join(dir, messageFile(this.sent - 200)), { force: true });
+    this.sent++;
+  }
+
+  /** Has the driver inside the game do something and waits for its answer. */
+  do<T = any>(act: string, more: Record<string, unknown> = {}): Promise<T> {
+    const id = ++this.asks;
+    return new Promise<T>((done, fail) => {
+      this.answers.set(id, { done: v => done(v as T), fail });
+      this.send({ t: "do", id, act, ...more });
+    });
+  }
+
+  /** The next message of a kind. */
+  next<T extends ToTool["t"]>(t: T, fits: (m: ToTool & { t: T }) => boolean = () => true, ms = 30000): Promise<ToTool & { t: T }> {
+    return new Promise((done, fail) => {
+      const timer = setTimeout(() => { this.off(t, see); fail(new Error(`No "${t}" from the game in ${ms} ms.\n${this.log.slice(-8).join("\n")}`)); }, ms);
+      const see = (m: ToTool & { t: T }) => { if (fits(m)) { clearTimeout(timer); this.off(t, see); done(m); } };
+      this.on(t, see);
+    });
+  }
+
+  state(key: string): AssetState {
+    const { steps, sliders, undo, redo } = this.store.get(key);
+    const made = key.startsWith("code:") ? Buffer.from(this.store.source(key).bytes).toString("base64") : undefined;
+    return { key, steps, sliders, undo, redo, made };
+  }
+
+  private receive(m: ToTool) {
+    try { this.handle(m); } catch (e) { this.send({ t: "failed", note: "note" in m ? m.note : undefined, message: (e as Error).message }); }
+    this.emit(m.t, m);
+  }
+
+  private handle(m: ToTool) {
+    const { store } = this;
+    switch (m.t) {
+      case "did": {
+        const a = this.answers.get(m.id);
+        this.answers.delete(m.id);
+        if (m.error !== undefined) a?.fail(new Error(m.error)); else a?.done(m.result);
+        return;
+      }
+      case "trace": this.trace.push(...m.frames); return;
+      case "picked": this.writer?.prepare?.(); return;
+      case "copies": store.noteCopies(m.key, m.copies); this.look(); return;
+      case "made": store.saveMade(m.key, new Uint8Array(Buffer.from(m.glb, "base64"))); return;
+      case "set": store.set(m.key, m.step, m.param, m.value); this.answer(m.key, { from: "set" }); this.export(m.key); return;
+      case "undo": case "redo": store.move(m.key, m.t === "undo" ? -1 : 1); this.answer(m.key, { from: m.t }); this.export(m.key); return;
+      case "note": this.enqueue(m); return;
+      case "refused": {
+        const now = store.get(m.key);
+        if (now.version) store.drop(m.key, now.version);
+        this.look();
+        return;
+      }
+      case "shown": {
+        const t = m.note === undefined ? undefined : this.times.get(m.note);
+        if (!t) return;
+        Object.assign(t, { applied: m.applied - t.at, frame: m.frame - t.at, build: m.build, ok: true });
+        this.finish(m.note!);
+        return;
+      }
+    }
+  }
+
+  private answer(key: string, more: Partial<ToGame & { t: "state" }>) { this.send({ t: "state", state: this.state(key), ...more }); this.look(); }
+
+  // ------------------------------------------------------------------------------------------ notes
+
+  /** Notes on one asset run in the order they were written. Notes on different assets don't wait for each other. */
+  private enqueue(m: ToTool & { t: "note" }) {
+    const before = this.queues.get(m.key) ?? Promise.resolve();
+    if (this.queues.has(m.key)) this.send({ t: "status", note: m.note, text: "Waiting for the note before it…" });
+    const job = before.then(() => this.note(m)).catch(e => { this.send({ t: "failed", note: m.note, message: (e as Error).message }); this.emit("noted", { note: m.note, error: (e as Error).message }); });
+    this.queues.set(m.key, job);
+    void job.then(() => { if (this.queues.get(m.key) === job) this.queues.delete(m.key); });
+  }
+
+  private async note(m: ToTool & { t: "note" }) {
+    if (!this.writer) throw new Error("No LLM is connected, so notes can't be read. Sliders, undo and the command line still work.");
+    const t: Partial<Timing> & { at: number } = { at: m.at, note: m.text, key: m.key, click: m.clickAt - m.at };
+    this.times.set(m.note, t);
+    this.send({ t: "status", note: m.note, text: "Thinking…" });
+    const answer = await this.writer.plan({ store: this.store, key: m.key, note: m.text, place: m.place, clicked: m.clicked }, stage => {
+      if (stage === "described") t.described = epoch() - m.at;
+    });
+    t.reply = epoch() - m.at;
+    t.repaired = answer.repaired;
+    const done = this.store.apply(m.key, answer.plan, m.place, "note", m.text);
+    this.answer(m.key, { note: m.note, said: answer.said, cannot: answer.plan.cannot, warnings: done.warnings.map(w => w.message) });
+    if (!done.changed) { this.times.delete(m.note); this.emit("noted", { note: m.note, answer, done }); return; }
+    this.export(m.key);
+    t.saved = epoch() - m.at;
+    this.finish(m.note);
+    this.emit("noted", { note: m.note, answer, done });
+  }
+
+  private finish(note: number) {
+    const t = this.times.get(note);
+    if (!t || t.saved === undefined || t.frame === undefined) return;
+    this.times.delete(note);
+    const { at, ...timing } = t;
+    void at;
+    this.timings.push(timing as Timing);
+    this.emit("timing", timing);
+  }
+
+  private export(key: string) {
+    if (this.store.get(key).version) this.store.export(key);
+  }
+
+  // ------------------------------------------------------------------------------------------ other people's edits
+
+  /** Remembers the files as they are, so only somebody else's change counts as one. */
+  private look() { this.stamps = this.files(); }
+
+  private files() {
+    const out = new Map<string, number>();
+    if (existsSync(this.store.folder)) for (const f of readdirSync(this.store.folder)) {
+      if (f.endsWith(".json")) try { out.set(f, statSync(join(this.store.folder, f)).mtimeMs); } catch { /* just replaced */ }
+    }
+    return out;
+  }
+
+  private watch() {
+    const now = this.files(), old = this.stamps;
+    if (now.size === old.size && [...now].every(([f, t]) => old.get(f) === t)) return;
+    this.stamps = now;
+    try {
+      for (const key of this.store.keys()) if (old.get(this.store.file(key).split(/[\\/]/).pop()!) !== now.get(this.store.file(key).split(/[\\/]/).pop()!)) this.answer(key, { from: "cli" });
+    } catch (e) { this.send({ t: "failed", message: "The edits folder can't be read: " + (e as Error).message }); }
+  }
+}

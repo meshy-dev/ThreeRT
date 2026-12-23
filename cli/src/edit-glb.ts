@@ -133,7 +133,7 @@ export class GlbWriter {
   private size: number;
 
   constructor(glb: Glb) {
-    this.json = structuredClone(glb.json);
+    this.json = JSON.parse(JSON.stringify(glb.json));
     this.glb = glb;
     this.size = align4(glb.bin.length);
   }
