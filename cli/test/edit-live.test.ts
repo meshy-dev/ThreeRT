@@ -582,3 +582,72 @@ for (const entry of ["plain", "pipeline", "texture"]) test(`a game that draws ${
   assert.ok(Math.abs(twice.n - all.find(isBlue).n) < twice.n * 0.05, "the same picture");
   await end(s);
 });
+
+// One camera for the world and for the weapon in one's hand, a television, a roof that is only there for its picture, and
+// a level that is built again.
+const MANSION = `import * as THREE from "three/webgpu";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+const renderer = new THREE.WebGPURenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight); document.body.appendChild(renderer.domElement); await renderer.init();
+const world = new THREE.Scene(), hand = new THREE.Scene(), film = new THREE.Scene(), camera = new THREE.PerspectiveCamera(40, innerWidth / innerHeight, 0.1, 50), lens = new THREE.PerspectiveCamera(40, 1.5, 0.1, 50);
+for (const s of [world, hand, film]) s.add(new THREE.HemisphereLight("#ffffff", "#888888", 2.5));
+world.background = new THREE.Color("#202428"); film.background = new THREE.Color("#404060");
+const make = (to: THREE.Object3D, name: string, shape: THREE.BufferGeometry, color: string, x: number, y: number, z = 0) => { const m = new THREE.Mesh(shape, new THREE.MeshStandardMaterial({ color })); m.name = name; m.position.set(x, y, z); to.add(m); return m; };
+make(world, "chest", new THREE.BoxGeometry(1, 1, 1), "#e01010", -1.6, 2.2);
+const roof = make(world, "roof", new THREE.BoxGeometry(8, 0.1, 3), "#808080", 0, 2, 1.2); roof.rotation.x = 1.2;
+make(hand, "gun", new THREE.BoxGeometry(0.2, 0.2, 1), "#10d010", 0.5, -0.4, -2);
+make(film, "cone", new THREE.ConeGeometry(0.5, 1), "#e0c010", -0.9, 0.7); lens.position.z = 5;
+// As a model has it: the places on its screen count from the top.
+const picture = new THREE.RenderTarget(300, 200), face = new THREE.PlaneGeometry(2.1, 1.4), uv = face.attributes.uv; for (let i = 0; i < 4; i++) uv.setY(i, 1 - uv.getY(i));
+const tv = make(world, "screen", face, "#ffffff", 1.4, 2.4); tv.material = new THREE.MeshBasicMaterial({ map: picture.texture }) as never;
+const stone = (await new GLTFLoader().loadAsync("assets/rock.glb")).scene; let level = new THREE.Group();
+function start() { level.removeFromParent(); level = new THREE.Group(); for (const x of [-2, 0, 2]) { const r = stone.clone(); r.position.set(x, 0.3, 0); level.add(r); } world.add(level); }
+start(); (globalThis as any).game = { state: () => ({}), start };
+let n = 0;
+renderer.setAnimationLoop(() => {
+  if (n++ % 4 === 0) { renderer.setRenderTarget(picture); renderer.render(film, lens); renderer.setRenderTarget(null); }
+  camera.position.set(0, 1.6, 7); camera.lookAt(0, 1.4, 0); camera.fov = 40; camera.updateProjectionMatrix();
+  roof.visible = false; renderer.autoClear = true; renderer.render(world, camera); roof.visible = true;
+  camera.position.set(0, 0, 0); camera.rotation.set(0, 0, 0); camera.fov = 60; camera.updateProjectionMatrix();
+  renderer.autoClear = false; renderer.clearDepth(); renderer.render(hand, camera);
+});`;
+
+test("a game with one camera for all its pictures, a television and a level that starts again", { skip, timeout: 110000 }, async () => {
+  const project = join(dir, "mansion");
+  mkdirSync(join(project, "src"), { recursive: true }); mkdirSync(join(project, "assets"));
+  writeFileSync(join(project, "src/main.ts"), MANSION);
+  cpSync(join(repo, "cli/live-edit/sample/rock-yard/assets/rock.glb"), join(project, "assets/rock.glb"));
+  symlinkSync(join(repo, "node_modules"), join(project, "node_modules"));
+  const build = await buildLive({ project, out: join(dir, "mansion-out"), binary: host, assets: "assets" }), isGreen = (r: number, g: number, b: number) => g > 90 && g > 2 * r && g > 2 * b;
+  let s = await play(build, { blue: BLUE });
+  const ready = () => until(s, async () => (await s.do("clock")).frames > 30 && (await shoot(s)).find(isYellow).n > 0.001, "a picture with the film in it");
+  await ready();
+  const running = await shoot(s);
+  await s.do("pause");
+  const still = await shoot(s);
+  for (const is of [isRed, isGreen, isYellow]) {
+    const [a, b] = [running.find(is), still.find(is)];
+    assert.ok(a.n > 0.001 && Math.abs(a.n - b.n) < a.n * 0.05 && Math.abs(a.x - b.x) + Math.abs(a.y - b.y) < 0.01, "the paused picture is the game's " + JSON.stringify([a, b]));
+  }
+  const at = async (is: typeof isRed) => { const { x, y } = still.find(is), p = await s.do("pick", { x, y }); return p.key ?? p.error; };
+  assert.match(await at(isRed), /^code:chest-/, "behind the roof");
+  assert.match(await at(isGreen), /^code:gun-/);
+  assert.match(await at(isYellow), /^code:cone-/, "on the television");
+  // The rock in the middle, and no other.
+  const p = await s.do("pick", { x: 0.5, y: 0.71 });
+  assert.deepEqual([p.key, p.copy], ["assets/rock.glb", "rock#3"], p.error);
+  await note(s, "blue");
+  await s.do("resume");
+  const blue = (await shoot(s)).find(isBlue);
+  assert.ok(blue.n > 0.005 && Math.abs(blue.x - 0.5) < 0.03, "one rock is blue " + JSON.stringify(blue));
+  const same = async (what: string) => { const b = (await shoot(s)).find(isBlue); assert.ok(Math.abs(b.n - blue.n) < blue.n * 0.05 && Math.abs(b.x - blue.x) < 0.01, what + " " + JSON.stringify([b, blue])); };
+  await s.do("call", { name: "start" });
+  const { frames } = await s.do("clock");
+  await until(s, async () => (await s.do("clock")).frames > frames + 5, "the new level");
+  await same("the same rock in the new level");
+  await end(s);
+  s = await play(build, {}, undefined, true);
+  await ready();
+  await same("the same rock after a restart");
+  await end(s);
+});

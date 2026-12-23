@@ -54,7 +54,8 @@ plan with a field it does not know.
 - **Pause** ([clock.ts](clock.ts), [stage.ts](stage.ts)). The builder rewrites `performance.now`, `Date`, timers,
   `requestAnimationFrame` and `Math.random` in the game's own source, and in the parts of three.js that measure time, to
   names that belong to the game's clock. While the clock stands still, the last frame's draw calls are repeated, so edits
-  show with shadows and reflections. Keys and clicks stay with the panel, and a locked pointer is let go. On resume the clock goes on from the same millisecond.
+  show with shadows and reflections. Keys and clicks stay with the panel, and a locked pointer is let go. On resume the
+  clock goes on from the same millisecond.
 - **Which object** ([track.ts](track.ts), [pick.ts](pick.ts)). `GLTFLoader` is caught as three.js announces it. Its meshes
   carry a tag that survives `clone()`. Copies are named by the order they come to be, such as `rock#2`. A mesh made in
   code, or a GLB that the game parses from bytes of its own, gets a file in the project on its first edit. A click goes
@@ -86,6 +87,7 @@ sample without a window, with fixed steps and scripted keys, and compare the gam
 
 ```sh
 node --test cli/test/edit-game.test.ts                    # the in-game code with three.js alone, without the host
+node --test cli/test/edit-draw.test.ts                    # what a paused game draws again, and what a click hits
 node --test cli/test/edit-live.test.ts                    # pause, swap, colliders, undo, restart, failures
 node cli/live-edit/bench/window.ts                        # the same loop in a real window, about a minute
 node cli/live-edit/bench/run.ts base,haiku --runs 5       # test notes through one or more setups
@@ -102,6 +104,8 @@ The notes and how they are judged are in [notes/](notes/README.md), the measurem
 - A project that has a Vite configuration can't be opened yet.
 - `import()` and `Promise` are not part of the game's clock. Work that was under way at the pause, such as a file being
   loaded or a shader compiling, ends during the pause, and the game's code after its `await` runs then.
+- A game that takes its timers or clock out of `window`, or uses another name for `window` (`const { setTimeout } =
+  window`, `const w = window`), keeps those running during a pause.
 - CSS animations go on during a pause. The desktop host plays no sound, so nothing has been done about sound.
 - `onBeforeRender`, `onAfterRender` and `onRenderUpdate` run whenever a picture is drawn, also during a pause. Game code
   that counts or moves something there goes on counting. On an object whose look has been edited, `mesh.material` is a
@@ -115,7 +119,10 @@ The notes and how they are judged are in [notes/](notes/README.md), the measurem
 - “Wider” works on both horizontal directions: an object that is made twice as wide is twice as deep as well.
 - All instances of an `InstancedMesh` change together. The panel says how many there are.
 - Copies are told apart by the order in which the game makes them. In a game that makes them in another order every time,
-  an edit of “only this one” can return on another copy after a restart. An edit of all copies is not affected.
+  an edit of “only this one” can return on another copy after a restart. An edit of all copies is not affected. When a
+  level is thrown away and built again, its copies get the numbers of the old ones.
+- A screen in the game's world that the game has not redrawn for a second counts as a plain surface: a click picks the
+  screen, and an edit shows on it when the game draws it again.
 - Scaling a machine with moving parts scales every part where it is. Its hinges stay, so moving parts can shift. The
   answer warns of it.
 - Files that use `import.meta.url` are built without the game's `tsconfig.json`, in ordinary builds too.
