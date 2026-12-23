@@ -47,11 +47,8 @@ const FORBIDDEN_CRATES = [
 ];
 
 // Budget for the release, fat-LTO, stripped `threert-webgpu-sample` native binary.
-// - macOS uses system CoreGraphics/CoreText/ImageIO (baseline 2.98 MiB → budget 4.50 MiB).
-// - Linux bundles pure-Rust tiny-skia + cosmic-text + image (budget 8.50 MiB; still zero path-tracer).
-const MAX_SAMPLE_BYTES = process.platform === "darwin"
-  ? Math.round(4.5 * 1024 * 1024)
-  : Math.round(8.5 * 1024 * 1024);
+// (Skia and HarfBuzz's port are in it on every platform; still zero path-tracer.)
+const MAX_SAMPLE_BYTES = Math.round(8.5 * 1024 * 1024);
 
 function walkTs(dir: string): string[] {
   const out: string[] = [];
