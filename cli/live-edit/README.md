@@ -21,8 +21,9 @@ by the `claude` command, which has to be installed and signed in. Sliders, undo 
 5. Move the sliders, undo (also Cmd+Z), write another note. Press `` ` `` to go on.
 
 A game of your own: `node cli/threert.ts edit play --project ../my-game`. A project without a `threert.json` opens in a
-browser page, and so does one that Vite builds or that draws with `WebGLRenderer`, and any other with `--web`. `--entry src/main.ts` names the first file where there is no page,
-`--html` the page where there are several, `--port` a fixed port, and `--no-open` leaves the browser alone.
+browser page, and so does one that Vite builds or that draws with `WebGLRenderer`, and any other with `--web`. `--entry
+src/main.ts` names the first file where there is no page, `--html` the page where there are several, `--port` a fixed
+port, and `--no-open` leaves the browser alone.
 
 ## What a note can do
 
@@ -134,7 +135,8 @@ The notes and how they are judged are in [notes/](notes/README.md), the measurem
 ## Limits
 
 - Tried on macOS only, in Chrome and on the desktop host.
-- A Vite project opens in a browser page, not on the desktop host yet.
+- Rays draw an edited look like any other. They leave out one whose nodes they can't read, as they do in the game itself.
+- A Vite project opens in a browser page, not on the desktop host yet, so its edits are not seen ray traced while you work.
 - A page that brings three.js in a finished bundle, together with the game, can't be opened. With three.js from another
   server, `THREE.Clock` and `THREE.Timer` go on during a pause.
 - What a game works out from its camera stays as it was for the game's view while you look around: parts of the world it
@@ -159,6 +161,9 @@ The notes and how they are judged are in [notes/](notes/README.md), the measurem
   an edit of “only this one” can return on another copy after a restart. An edit of all copies is not affected. A level
   that is built again with its objects in other places has new copies, without the edits of single ones. And an enemy that
   appears where an edited one first stood, after that has gone, counts as the same one.
+- So an edit of “only this one” can also land on a second object in games that build all their levels at the start and
+  again after a restart, that build a room in another order the next time, or that hand out objects from a pool in turn.
+  Where the second one stands is the difference that the tool goes by.
 - A screen in the game's world that the game has not redrawn for a second counts as a plain surface: a click picks the
   screen, and an edit shows on it when the game draws it again.
 - Textures that a game draws on from frame to frame, such as tracks in snow or water, stand still during a pause. If an
@@ -185,4 +190,7 @@ The notes and how they are judged are in [notes/](notes/README.md), the measurem
   can come out metres deep. The slider for the thickness helps.
 - With several views on screen, one after another without a scissor rectangle, only the last one can be clicked. An object
   without a depth test always takes the click, and so does an opaque full-screen mask with a hole.
+- The same goes for a world that a second scene is drawn over in one go: something hidden behind it can be selected, or a
+  part of the window may take all clicks. Selecting from another side usually helps.
+- A sensor of Rapier follows an edit only when it is about as large as the object.
 - A box, ball or capsule that the game made from numbers of its own follows an edit when it is about as large as the object.
