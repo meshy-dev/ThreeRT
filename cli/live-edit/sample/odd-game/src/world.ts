@@ -50,10 +50,11 @@ const flash = new THREE.MeshStandardMaterial({ color: "#ffffff", emissive: "#fff
 (globalThis as unknown as { game: unknown }).game = {
   level, state: () => ({}),
   flash(on: boolean) { stone.material = on ? flash : skin; },
-  /** How high the collider reaches above the rock's own foot. */
+  /** How high the collider reaches above the rock's own foot, a little beside its top corner: Rapier 0.21 can miss a ray
+   *  that lands on a corner exactly. */
   reach() {
     world!.step();
-    const hit = world!.castRay(new RAPIER.Ray({ x: -1.6, y: 20, z: 0 }, { x: 0, y: -1, z: 0 }), 40, true);
-    return hit && hit.collider.handle === collider.handle ? 20 - hit.toi - 0.2 : null;
+    const hit = world!.castRay(new RAPIER.Ray({ x: -1.59, y: 20, z: 0.007 }, { x: 0, y: -1, z: 0 }), 40, true);
+    return hit && hit.collider.handle === collider.handle ? 20 - hit.timeOfImpact - 0.2 : null;
   },
 };
