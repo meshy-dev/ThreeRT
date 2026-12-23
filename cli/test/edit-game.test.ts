@@ -910,6 +910,23 @@ test("a click goes to the scene drawn last that has something there", () => {
   assert.equal(at([view(world, camera, 0, 0, 1, 1), view(hud, flat, 0.75, 0, 0.25, 0.25)], 400, 300), "Crate");
 });
 
+test("a click goes through a light beam to what is behind it, and to the beam when that is only the sky", () => {
+  const picker = new Picker(tracker, swapper), camera = new THREE.PerspectiveCamera(50, 4 / 3), scene = new THREE.Scene();
+  camera.position.z = 5; camera.updateMatrixWorld();
+  const add = (name: string, shape: any, material: any, x = 0, z = 0) => { const m = new THREE.Mesh(shape, material); m.name = name; m.position.set(x, 0, z); scene.add(m); m.updateMatrixWorld(); return m; };
+  const light = (more: object) => ({ transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, ...more });
+  add("Island", new THREE.BoxGeometry(1, 1, 1.01), new THREE.MeshStandardMaterial());
+  add("Sky", new THREE.SphereGeometry(50), new THREE.MeshBasicMaterial({ side: THREE.BackSide }));
+  const beam = add("Beam", new THREE.BoxGeometry(4, 1, 0.1), new THREE.ShaderMaterial(light({})), 0, 1);
+  const at = (x: number) => { draw(scene); const p = picker.pick([{ renderer: { domElement: canvas }, scene, camera, area: new THREE.Vector4(0, 0, 1, 1) }] as any, x, 300); return typeof p === "string" ? p : p.asset.name; };
+  assert.deepEqual([at(400), at(560)], ["Island", "Beam"]);
+  beam.material = new THREE.MeshBasicMaterial(light({ opacity: 0.2 }));
+  assert.deepEqual([at(400), at(560)], ["Island", "Beam"]);
+  // Bright enough to be the thing itself.
+  beam.material = new THREE.MeshBasicMaterial(light({ opacity: 0.9 }));
+  assert.equal(at(400), "Beam");
+});
+
 test("one of many instances is described as it stands", async () => {
   const { mesh, scene } = await game("rock"), many = new THREE.InstancedMesh(mesh.geometry, mesh.material, 2), picker = new Picker(tracker, swapper);
   many.setMatrixAt(0, new THREE.Matrix4());

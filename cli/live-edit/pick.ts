@@ -113,6 +113,13 @@ function letsThrough(material: THREE.MeshStandardMaterial, hit: THREE.Intersecti
   return !!(material.transparent || material.alphaTest > 0) && solidAt(material, hit) < Math.max(0.05, material.alphaTest);
 }
 
+/** A dome or a box around everything, seen from inside or painted first. */
+const isSky = (m: THREE.Material) => m.side === THREE.BackSide || !m.depthWrite && !m.transparent;
+
+/** A light beam or a halo. It only adds light, so that what is behind it shows, and that is what one means to click.
+ *  How strong a shader's light is can't be told from here. */
+const isGlow = (m: THREE.MeshStandardMaterial & Record<string, any>, hit: THREE.Intersection) => m?.blending === THREE.AdditiveBlending && !m.depthWrite && (m.isShaderMaterial || !!m.opacityNode || solidAt(m, hit) < 0.5);
+
 /** Whether a surface is missing where it was hit, because the game cuts the object open. */
 function cutAway({ object, point }: THREE.Intersection, material: THREE.Material | undefined, renderer: View["renderer"]): boolean {
   const beyond = (p: THREE.Plane) => p.distanceToPoint(point) < 0, own = renderer?.localClippingEnabled && material?.clippingPlanes;
@@ -137,7 +144,7 @@ export class Picker {
 
   /** The place there, whatever it belongs to. */
   under(views: View[], x: number, y: number): Under | undefined {
-    const found = this.seek<Under>(views, x, y, ({ point }, view, m) => ({ point, view, sky: m.side === THREE.BackSide || !m.depthWrite && !m.transparent }), false);
+    const found = this.seek<Under>(views, x, y, ({ point }, view, m) => ({ point, view, sky: isSky(m) }), false);
     return typeof found === "string" ? undefined : found;
   }
 
@@ -206,14 +213,15 @@ export class Picker {
       }
       for (const c of o.children) walk(c);
     })(scene);
-    let front: { hit: THREE.Intersection; material: THREE.MeshStandardMaterial } | undefined;
+    let front: { hit: THREE.Intersection; material: THREE.MeshStandardMaterial } | undefined, glow: typeof front;
     for (const hit of hits.sort((a, b) => a.distance - b.distance)) {
       const own = (hit.object as THREE.Mesh).material, material = (Array.isArray(own) ? own[hit.face?.materialIndex ?? 0] : own) as THREE.MeshStandardMaterial;
       // Behind something that is solid, only what is drawn over everything can be seen.
       if (front && (material?.depthTest !== false || hit.object.renderOrder < front.hit.object.renderOrder || front.material.transparent && !material.transparent)) continue;
-      if (!cutAway(hit, material, renderer) && !letsThrough(material, hit, overlay)) front = { hit, material };
+      if (cutAway(hit, material, renderer) || letsThrough(material, hit, overlay)) continue;
+      if (isGlow(material, hit)) glow ??= { hit, material }; else front = { hit, material };
     }
-    return front;
+    return front && !isSky(front.material) ? front : glow ?? front;
   }
 
   private describe(hit: THREE.Intersection, { camera, scene }: View): Picked | string {

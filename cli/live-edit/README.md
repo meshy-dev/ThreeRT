@@ -87,7 +87,8 @@ the game imports, and its colliders keep the shapes they had.
   appears where an earlier one first stood, after that one has left the screen, has its name: a level that starts again
   keeps the edits of single copies. A mesh made in code, or a GLB that the game parses from bytes of its own, gets a
   file in the project on its first edit. A click goes through post-processing, and through a surface that shows the
-  picture of another scene.
+  picture of another scene. It also goes through faint light that is only added to the picture, such as a light beam or a
+  halo, to what is behind it. Such light itself can be selected where only the sky is behind it.
 - **Swap** ([swap.ts](swap.ts)). The game keeps its own meshes. They get a new geometry with the same attributes and
   formats, so nothing has to compile, and undo gives them back the very buffers they had. Buffers that an edit leaves
   alone are shared, and an edit of the look alone leaves the geometry as it is. Only the first paint on objects without
