@@ -94,14 +94,18 @@ export class Store {
 
   /** The key of an asset named on a command line: its path, or its file's name when only one asset has it. */
   resolveKey(name: string, assets = "assets"): string {
-    const path = resolve(this.project, name);
+    const path = resolve(this.project, name), glbs = this.glbs(assets), local = slashes(relative(this.project, path));
     if (/\.glb$/i.test(name) && existsSync(path)) {
-      // One file has one key, however it was typed: the native call also gives the upper and lower case it has on disk.
-      const key = slashes(relative(realpathSync.native(this.project), realpathSync.native(path)));
+      // One file has one key, however it was typed: its place among the project's assets, also when a link leads there.
+      // The native call also gives the upper and lower case it has on disk.
+      if (glbs.includes(local)) return local;
+      const file = realpathSync.native(path), key = slashes(relative(realpathSync.native(this.project), file));
+      const linked = glbs.includes(key) ? key : glbs.find(k => existsSync(join(this.project, k)) && realpathSync.native(join(this.project, k)) === file);
+      if (linked) return linked;
       if (/^\.\.(\/|$)/.test(key) || isAbsolute(key)) throw new Error(`${name} is not in the project ${this.project}. Copy it into the project, or name its own project with --project.`);
       return key;
     }
-    const { keys, problems } = this.edited(), all = [...new Set([...keys, ...this.glbs(assets)])], local = slashes(relative(this.project, path));
+    const { keys, problems } = this.edited(), all = [...new Set([...keys, ...glbs])];
     const found = all.filter(k => k === local || k === name || k.replace(/^.*\//, "").replace(/\.glb$/i, "") === name.replace(/\.glb$/i, "") || fileName(k) === name);
     if (found.length === 1) return found[0];
     throw new Error(found.length ? `${name} could be ${found.join(" or ")}. Give the whole path.` : [`There is no asset ${name}. Known: ${all.join(", ") || "none"}.`, ...problems.map(p => p.message)].join("\n"));
@@ -208,12 +212,12 @@ export class Store {
     return this.update(key, file => {
       const { model } = this.source(key), names = [...new Set(model.parts.map(p => p.name))], before = file.versions.find(v => v.id === file.current)?.steps ?? [];
       if (!model.parts.length) throw new Error(`${key} has nothing that can be edited: ${model.skipped.join(", ") || "no meshes"}`);
-      const steps = applyPlan(before, plan, names, place), sliders = plan.sliders?.length === 0 ? [] : slidersFor(steps, before, plan);
+      const steps = applyPlan(before, plan, names, place), unknown: string[] = [], sliders = plan.sliders?.length === 0 ? [] : slidersFor(steps, before, plan, unknown);
       const copy = place.on?.[0], old = evaluate(model, before, copy).model, now = evaluate(model, steps, copy);
       for (const p of now.model.parts) if (p.position.some(v => !Number.isFinite(v))) throw new Error(`The edit would break the surface of ${p.name}`);
       const changed = JSON.stringify(steps) !== JSON.stringify(before);
       const version = changed && !dry ? this.commit(file, { by, note, steps, sliders }) : file.current;
-      return { key, version, changed, steps, sliders, warnings: now.warnings, change: measureChange(old, now.model) };
+      return { key, version, changed, steps, sliders, warnings: [...now.warnings, ...by === "cli" ? unknown.map(message => ({ step: "sliders", message })) : []], change: measureChange(old, now.model) };
     }, expect);
   }
 

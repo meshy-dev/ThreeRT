@@ -251,8 +251,11 @@ export class Comparison {
     return move + color + gloss;
   }
 
-  /** How much more light the object gives off than before. */
-  private lit() { const sum = (s: Surface) => s.tris.reduce((n, t) => n + (t.glow[0] + t.glow[1] + t.glow[2]) * t.area, 0) / s.area; return sum(this.b) - sum(this.a); }
+  /** Light from parts that gave none before. A lamp that is on may get another colour or size. */
+  private lit() {
+    const bright = (t: Tri) => t.glow[0] + t.glow[1] + t.glow[2], had = new Set(this.a.tris.filter(t => bright(t) > 0.01).map(t => t.part));
+    return this.b.tris.reduce((n, t) => n + (had.has(t.part) ? 0 : bright(t) * t.area), 0) / this.b.area;
+  }
 
   /** `cannot`: what the reply says it could not do. `glows`: the note asks for light. */
   check(c: Check, cannot?: string, glows = false): Verdict {

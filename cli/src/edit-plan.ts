@@ -119,6 +119,7 @@ export function checkStep(label: string, written: Record<string, unknown>, parts
 }
 
 const FIELDS = ["add", "change", "remove", "sliders", "cannot"], EXAMPLE: Plan = { add: [{ op: "flatten", where: "top" }] };
+const SLIDERS: Plan = { ...EXAMPLE, sliders: [{ step: "1", param: "amount", label: "How flat" }] };
 
 /** Throws when this is no plan at all, or has a field that would be skipped without a word. */
 function checkPlan(plan: Plan) {
@@ -134,35 +135,42 @@ function checkPlan(plan: Plan) {
 export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Place = {}): Step[] {
   checkPlan(plan);
   const problems: Problem[] = [], next = steps.map(s => ({ ...s, values: { ...s.values } }));
-  const theirs = steps.filter(s => !place.on || place.on.some(c => applies(s, c))), known = theirs.map(s => s.id).join(", ") || "none: the object has no edits yet";
+  const { on } = place, stepsOf = (c?: string) => steps.filter(s => applies(s, c)).map(s => s.id).join(", ") || "none";
+  const theirs = steps.filter(s => !on || on.every(c => applies(s, c)));
+  const known = theirs.map(s => s.id).join(", ") || (steps.length && on ? on.map(c => `${c} has ${stepsOf(c)}`).join("; ") : "none: the object has no edits yet");
   // What a change of a step looks like, and a plan that has such a field.
   const changeOf = (s: Step) => { const [name, p] = Object.entries(OPERATIONS[s.op].params)[0] ?? []; return { step: s.id, ...(name ? { [name]: s.values[name] ?? p!.default } : { where: s.where }) }; };
   const planWith = (field: string): Plan => theirs[0] && field === "remove" ? { remove: [theirs[0].id] } : theirs[0] && field === "change" ? { change: [changeOf(theirs[0])] } : EXAMPLE;
   const ids = new Set(steps.map(s => s.id));
   for (const name of ["add", "change", "remove", "sliders"] as const) {
     if (plan[name] !== undefined && !Array.isArray(plan[name])) problems.push({ step: "plan", field: name, value: plan[name], message: `${name} has to be a list.`,
-      example: name === "sliders" ? { ...EXAMPLE, sliders: [{ step: "1", param: "amount", label: "How flat" }] } : planWith(name) });
+      example: name === "sliders" ? SLIDERS : planWith(name) });
   }
   if (problems.length) throw new PlanError(problems);
   const fresh = (op: string) => { let n = 1; while (ids.has(op + n)) n++; ids.add(op + n); return { id: op + n, n }; };
   // "Only this one" can touch a step that all copies share. This copy then gets a step of its own.
-  const { on } = place;
-  const mine = (id: string) => on ? next.findIndex(s => s.id === id && on.some(c => applies(s, c))) : next.findIndex(s => s.id === id);
+  const mine = (id: string, field: string, verb: string, example: unknown) => {
+    const i = next.findIndex(s => s.id === id), without = i < 0 ? [] : on?.filter(c => !applies(next[i], c)) ?? [];
+    if (i >= 0 && !without.length) return i;
+    problems.push({ step: String(id), field, value: id, message: `There is no step ${JSON.stringify(id)} ${without.length ? `on ${without.join(" and ")} ` : ""}to ${verb}.`,
+      allowed: without.length && on!.length > 1 ? on!.map(c => `${c} has ${stepsOf(c)}`).join("; ") + ". Name one copy at a time" : known, example });
+    return -1;
+  };
   const shared = (s: Step) => !!on && (!s.on || s.on.some(c => !on.includes(c)));
   const leave = (s: Step) => { if (s.on) s.on = s.on.filter(c => !on!.includes(c)); else s.except = [...s.except ?? [], ...on!]; };
   for (const id of plan.remove ?? []) {
-    const i = mine(id);
-    if (i < 0) problems.push({ step: String(id), field: "remove", value: id, message: `There is no step ${JSON.stringify(id)} to remove.`, allowed: known, example: planWith("remove") });
-    else if (shared(next[i])) leave(next[i]);
+    const i = mine(id, "remove", "remove", planWith("remove"));
+    if (i < 0) continue;
+    if (shared(next[i])) leave(next[i]);
     else next.splice(i, 1);
   }
   for (const [i, change] of (plan.change ?? []).entries()) {
     if (!change || typeof change !== "object") { problems.push({ step: `change ${i + 1}`, field: "change", value: change, message: "A change has to be an object.", example: theirs[0] ? changeOf(theirs[0]) : EXAMPLE }); continue; }
-    let s: Step | undefined = next[mine(change.step)];
     const { step: id, ...fields } = change;
-    if (!s) { problems.push({ step: String(id), field: "step", value: id, message: `There is no step ${JSON.stringify(id)} to change.`, allowed: known, example: theirs[0] ? changeOf(theirs.find(t => t.op === String(id).replace(/\d+$/, "")) ?? theirs[0]) : EXAMPLE }); continue; }
+    let s: Step | undefined = next[mine(id, "step", "change", theirs[0] ? changeOf(theirs.find(t => t.op === String(id).replace(/\d+$/, "")) ?? theirs[0]) : EXAMPLE)];
+    if (!s) continue;
     const written = { op: s.op, part: s.part, where: s.where, above: s.above, below: s.below, ...s.values, ...fields };
-    const found: Problem[] = [], checked = checkStep(id, written, parts, !!(place.at ?? s.at), found);
+    const found: Problem[] = [], checked = checkStep(id, written, s.part && fields.part === undefined ? [...parts, s.part] : parts, !!(place.at ?? s.at), found);
     if (!checked) {
       // The step put right, but only what the change is about.
       const keep = new Set([...Object.keys(fields), ...found.map(f => f.field!)]);
@@ -170,6 +178,7 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
       problems.push(...found.map(f => ({ ...f, example: Object.keys(right).length ? { step: id, ...right } : changeOf(s!) })));
       continue;
     }
+    if (TARGET.every(k => checked.target[k as keyof Target] === s![k as keyof Target]) && Object.entries(checked.values).every(([k, v]) => s!.values[k] === v)) continue;
     if (shared(s)) {
       const { except, ...rest } = s, own: Step = { ...rest, id: fresh(s.op).id, on: on!, values: { ...s.values } };
       leave(s);
@@ -192,19 +201,28 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
       ...(target.where === "click" ? { at: place.at, facing: place.facing } : {}),
       ...(written.op === "lean" ? { right: place.right ?? [1, 0, 0], away: place.away ?? [0, 0, -1] } : {}) });
   }
+  for (const [i, s] of (plan.sliders ?? []).entries()) {
+    const wrong = !s || typeof s !== "object" ? "A slider has to be an object." : s.label !== undefined && typeof s.label !== "string" ? `label is ${JSON.stringify(s.label)}, which is no text.` : undefined;
+    if (wrong) problems.push({ step: `slider ${i + 1}`, field: "sliders", value: s, message: wrong, example: SLIDERS });
+  }
   if (problems.length) throw new PlanError(problems);
   return next;
 }
 
-/** The sliders a plan asked for, limited to numbers that exist, filled up with the values people adjust most. */
-export function slidersFor(steps: Step[], before: Step[], plan: Plan): Slider[] {
+/** The sliders a plan asked for, limited to numbers that exist, filled up with the values people adjust most.
+ *  `unknown` gets a line for every one that is not there. */
+export function slidersFor(steps: Step[], before: Step[], plan: Plan, unknown: string[] = []): Slider[] {
   const old = new Map(before.map(s => [s.id, JSON.stringify(s)])), fresh = steps.filter(s => old.get(s.id) !== JSON.stringify(s));
   const out: Slider[] = [];
   const add = (s: Step | undefined, param: string | undefined, label?: string) => {
     if (!s || !param || OPERATIONS[s.op].params[param]?.kind !== "number" || out.length >= 5) return;
     if (!out.some(o => o.step === s.id && o.param === param)) out.push({ step: s.id, param, label: label?.slice(0, 40) || sliderName(s, param) });
   };
-  for (const s of plan.sliders ?? []) if (s) add(fresh.find(f => f.id === s.step) ?? fresh.find(f => f.op === s.step) ?? fresh[Number(s.step) - 1], s.param, s.label);
+  for (const s of plan.sliders ?? []) {
+    const step = fresh.find(f => f.id === s.step) ?? fresh.find(f => f.op === s.step) ?? fresh[Number(s.step) - 1];
+    if (OPERATIONS[step?.op]?.params[s.param!]?.kind !== "number") unknown.push(`There is no number ${JSON.stringify(s.param)} in a new or changed step ${JSON.stringify(s.step)}, so it gets no slider.`);
+    add(step, s.param, s.label);
+  }
   // First the main amount of every new step, then the others while there are few.
   if (out.length < 2) for (const round of [0, 1]) for (const s of fresh) {
     const names = Object.keys(OPERATIONS[s.op].params).filter(n => OPERATIONS[s.op].params[n].kind === "number");

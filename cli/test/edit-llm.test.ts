@@ -1,10 +1,10 @@
 // From a note to a plan, with recorded answers in place of the model.
 import assert from "node:assert/strict";
-import { cpSync, mkdtempSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { after, test } from "node:test";
-import { beforeSliders, LimitError, Recorded } from "../src/edit-claude.ts";
+import { beforeSliders, Claude, LimitError, Recorded } from "../src/edit-claude.ts";
 import { describe } from "../src/edit-describe.ts";
 import { answerSchema, DEFAULT, noteWriter, readAnswer, summary, systemPrompt, type Style } from "../src/edit-llm.ts";
 import { OPERATIONS } from "../src/edit-ops.ts";
@@ -58,6 +58,40 @@ test("no answer, an empty answer and a used-up account are clear errors", async 
   await assert.rejects(ask([]), /did not answer within 60 seconds/);
   await assert.rejects(ask([{}]), /found nothing to change/);
   await assert.rejects(ask([new LimitError("The model's usage limit is reached: resets at 5")]), /usage limit/);
+});
+
+test("the claude command: its answer is read as it streams, and a warm-up question's answer goes to nobody", async () => {
+  // Stands in for the command. It answers a question with the question, in two pieces and after a while.
+  const bin = join(dir, "bin"), path = process.env.PATH;
+  mkdirSync(bin);
+  writeFileSync(join(bin, "claude"), `#!${process.execPath}
+let rest = "", last = Promise.resolve();
+const say = o => console.log(JSON.stringify(o)), wait = ms => new Promise(r => setTimeout(r, ms)), part = partial_json => say({ type: "stream_event", event: { delta: { partial_json } } });
+process.stdin.on("data", d => { const lines = (rest + d).split("\\n"); rest = lines.pop(); for (const l of lines) last = last.then(async () => {
+  const q = JSON.parse(l).message.content;
+  if (q === "limit") { say({ type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt: 99 } }); say({ type: "result", is_error: true, result: "You have hit your limit" }); return; }
+  part('{"add":["' + q + '"],"sli'); await wait(40); part('ders":[]}'); await wait(40);
+  say({ type: "result", structured_output: { add: [q], sliders: [] }, usage: { input_tokens: 5, output_tokens: 7 } });
+}); });
+process.stdin.on("end", () => process.exit(0));
+`, { mode: 0o755 });
+  process.env.PATH = bin + delimiter + path;
+  try {
+    for (const primer of [undefined, "warm up"]) {
+      const model = new Claude({ model: "m", effort: "low", system: "s", schema: {}, primer }, 1), early: unknown[] = [];
+      // The first note comes while the warm-up is still being answered.
+      const talk = model.open(), reply = await talk.ask("one", v => early.push(v));
+      assert.deepEqual([reply.value, early, reply.outputTokens], [{ add: ["one"], sliders: [] }, [{ add: ["one"] }], 7]);
+      assert.deepEqual((await talk.ask("again")).value, { add: ["again"], sliders: [] });
+      await model.rested(50);
+      const next = model.open(), late: unknown[] = [];
+      assert.deepEqual((await next.ask("two", v => late.push(v))).value, { add: ["two"], sliders: [] });
+      assert.deepEqual(late, [{ add: ["two"] }]);
+      await assert.rejects(next.ask("limit"), (e: Error) => e instanceof LimitError && e.resetsAt === 99);
+      for (const t of [talk, next]) t.close();
+      model.close();
+    }
+  } finally { process.env.PATH = path; }
 });
 
 test("a note that can't be done comes back with the reason and no steps", async () => {

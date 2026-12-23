@@ -42,13 +42,15 @@ threert edit preview rock --out rock.png
 
 A plan is `{"add":[…],"change":[…],"remove":[…]}`. It applies completely or not at all. `--dry-run` checks a change
 without saving it, `--json` gives answers as data, and `--expect <version>` refuses to work on a version you have not
-seen. A command refuses options it does not take, and a plan with a field it does not know.
+seen (a slider that is dragged again right away keeps its version). A command refuses options it does not take, and a
+plan with a field it does not know.
 
 ## How it works
 
 - **Assets are never changed.** `edits/<asset>.json` in the game's project holds every version of a list of operations.
-  An edited asset is the source with that list applied, in the game and on the command line, by the same code. Commit the
-  folder with the game. The game, the command line and agents may write at the same time; no change is lost. Edited GLB files are generated into `.threert/edit/`.
+  An edited asset is the source with that list applied, in the game and on the command line, by the same code. Commit
+  the folder with the game. The game, the command line and agents may write at the same time; no change is lost. Edited
+  GLB files are generated into `.threert/edit/`.
 - **Pause** ([clock.ts](clock.ts), [stage.ts](stage.ts)). The builder rewrites `performance.now`, `Date`, timers,
   `requestAnimationFrame` and `Math.random` in the game's own source, and in the parts of three.js that measure time, to
   names that belong to the game's clock. While the clock stands still, the last frame's draw calls are repeated, so edits

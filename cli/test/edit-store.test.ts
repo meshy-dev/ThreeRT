@@ -103,6 +103,15 @@ test("a file has one key, however it is typed", t => {
   const inner = new Store(join(dir, "game"));
   for (const name of ["../" + rock, join(dir, rock)]) assert.throws(() => inner.resolveKey(name), /is not in the project/);
   assert.equal(inner.resolveKey("crate"), crate);
+  // Behind a link, the key is the name that the list of assets shows.
+  const linked = folder(), outside = join(folder(), "stone.glb");
+  mkdirSync(join(linked, "real"));
+  cpSync(join(dir, rock), join(linked, "real/rock.glb"));
+  symlinkSync(join(linked, "real"), join(linked, "assets"), "junction");
+  const behind = new Store(linked);
+  for (const name of ["rock", rock, "real/rock.glb", join(linked, "real/rock.glb")]) assert.equal(behind.resolveKey(name), rock, name);
+  try { cpSync(join(dir, rock), outside); symlinkSync(outside, join(dir, "assets/stone.glb")); } catch { t.diagnostic("no links to files here"); }
+  if (existsSync(join(dir, "assets/stone.glb"))) for (const name of ["stone", "assets/stone.glb"]) assert.equal(s.resolveKey(name), "assets/stone.glb");
   // Edits whose file is gone can still be named by its path.
   s.apply(rock, FLAT, {}, "cli");
   rmSync(join(dir, rock));
@@ -192,6 +201,28 @@ test("a plan with an unknown field, or that is no plan, is refused with an examp
     assert.doesNotThrow(() => applyPlan(steps, x.step ? { change: [x as { step: string }] } : x, ["Rock"]), JSON.stringify(x));
   }
   assert.doesNotThrow(() => applyPlan(steps, { add: undefined, sliders: [], cannot: "sing" }, ["Rock"]));
+});
+
+test("a change for several copies says when one of them went its own way, and a change that changes nothing makes no version", () => {
+  const dir = project(), s = new Store(dir), size = (on: string[] | undefined, step: string, size: number, dry = false) => s.apply(rock, { change: [{ step, size }] }, { on }, "cli", undefined, dry);
+  s.apply(rock, { add: [{ op: "scale", size: 2 }] }, {}, "cli");
+  size(["rock#2"], "scale1", 1.5);
+  assert.throws(() => size(["rock#1", "rock#2"], "scale1", 1.2), /no step "scale1" on rock#2 to change.*rock#1 has scale1; rock#2 has scale2/s);
+  assert.throws(() => s.apply(rock, { remove: ["scale1"] }, { on: ["rock#2", "rock#3"] }, "cli"), /no step "scale1" on rock#2 to remove/);
+  size(["rock#1", "rock#3"], "scale1", 1.2);
+  assert.deepEqual(s.get(rock).steps.map(x => [x.values.size, x.on, x.except]), [[2, undefined, ["rock#2", "rock#1", "rock#3"]], [1.2, ["rock#1", "rock#3"], undefined], [1.5, ["rock#2"], undefined]]);
+  s.move(rock, -1);
+  const at = s.get(rock).version;
+  for (const on of [undefined, ["rock#1"]]) for (const dry of [true, false]) assert.equal(size(on, "scale1", 2, dry).changed, false);
+  assert.deepEqual([s.get(rock).version, s.get(rock).redo], [at, true]);
+});
+
+test("a slider that is no slider is refused, and one for a number that is not there is named", () => {
+  const s = new Store(project()), add = [{ op: "flatten" }], go = (sliders: unknown) => s.apply(rock, { add, sliders } as Plan, {}, "cli", undefined, true);
+  assert.throws(() => go([5]), /slider 1: A slider has to be an object.*For example/s);
+  assert.throws(() => go([{ step: "1", param: "depth", label: 5 }]), /label is 5, which is no text/);
+  assert.match(go([{ step: "zz", param: "nope" }]).warnings[0].message, /no number "nope" in a new or changed step "zz"/);
+  assert.deepEqual(go([{ step: "1", param: "depth" }]).warnings, []);
 });
 
 // ---------------------------------------------------------------------------------------------- answering the game
@@ -375,7 +406,10 @@ test("the live build follows the game's tsconfig.json as the ordinary one does",
   write("node_modules/mini/jsx.js", 'export const jsx = tag => "made by mini: " + tag;');
   write("src/enemy.ts", "class Thing { constructor() { this.setup(); } setup() {} }\nexport class Enemy extends Thing { hitPoints!: number; setup() { this.hitPoints = Math.random(); } }");
   write("src/view.tsx", "export const view = <b />;");
-  write("src/main.ts", 'import { WebGPURenderer } from "three/webgpu"; import { Enemy } from "./enemy.ts"; import { view } from "./view.tsx";\nconsole.log(new Enemy(), view, WebGPURenderer);');
+  write("src/debug.ts", 'export const debug = process.env.NODE_ENV !== "production" ? "debug panel" : "no panel";');
+  write("node_modules/picks/package.json", '{ "name": "picks", "main": "index.js" }');
+  write("node_modules/picks/index.js", 'module.exports = process.env.NODE_ENV === "production" ? "fast copy" : "slow copy";');
+  write("src/main.ts", 'import { WebGPURenderer } from "three/webgpu"; import { Enemy } from "./enemy.ts"; import { view } from "./view.tsx"; import { debug } from "./debug.ts"; import copy from "picks";\nconsole.log(new Enemy(), view, debug, copy, WebGPURenderer);');
   const { bundleHybridEntry } = await import(resolve(import.meta.dirname, "../../tools/hybrid-entry.ts")) as { bundleHybridEntry(entry: string, opts: object): Promise<string> };
   for (const define of [undefined, gameNames]) {
     const code = await bundleHybridEntry(join(dir, "src/main.ts"), { base: dir, bundler: "esbuild", define });
@@ -383,5 +417,7 @@ test("the live build follows the game's tsconfig.json as the ordinary one does",
     assert.doesNotMatch(code, /[{;}]hitPoints[;}]/, "a field of its own would reset what setup() wrote");
     assert.match(code, /made by mini: /);
     assert.doesNotMatch(code, /React\.createElement/);
+    assert.match(code, /no panel/);
+    assert.doesNotMatch(code, /debug panel|slow copy/, "a released game's code, also in the editor");
   }
 });

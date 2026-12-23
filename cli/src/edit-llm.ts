@@ -22,8 +22,10 @@ export interface Style {
   sliders: "model" | "code";
   /** Ask this many at once. The first plan that passes the validator is taken. */
   race: number;
+  /** Have every process answer an example before it gets a note. */
+  primed: boolean;
 }
-export const DEFAULT: Style = { model: "claude-opus-5-6", effort: "low", wording: "full", object: "full", format: "flat", examples: true, sliders: "model", race: 1 };
+export const DEFAULT: Style = { model: "claude-opus-5-6", effort: "low", wording: "full", object: "full", format: "flat", examples: true, sliders: "model", race: 1, primed: false };
 
 const range = (p: Param) => p.kind === "number" ? `${p.min}..${p.max}, normally ${p.default}` : p.kind === "choice" ? p.choices.join(" | ") : "#rrggbb";
 
@@ -96,7 +98,14 @@ export function readAnswer(value: unknown): Plan {
   };
 }
 
-export const setupOf = (style: Style): Setup => ({ model: style.model, effort: style.effort, system: systemPrompt(style), schema: answerSchema(style) });
+const PRIMER = `Object: bench, 1.6 m × 0.8 m × 0.5 m (width × height × depth)
+Parts, from bottom to top:
+- Legs: 0% to 52% of the height, dark grey #3b3d40, satin (shine 0.5), metal
+- Seat: 52% to 100% of the height, brown #7a5230, matte (shine 0.2), not metal
+Clicked: Seat, on a surface facing up, 55% of the way up
+Edits so far: none
+Note: paint the seat red`;
+export const setupOf = (style: Style): Setup => ({ model: style.model, effort: style.effort, system: systemPrompt(style), schema: answerSchema(style), ...(style.primed ? { primer: PRIMER } : {}) });
 
 const repairText = (e: Error) => `That plan was refused and nothing was changed:\n${e.message}\nSend the whole plan again with this put right.`;
 

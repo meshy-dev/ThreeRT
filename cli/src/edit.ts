@@ -37,7 +37,8 @@ Options, with the commands that take them. A command refuses all others.
   --at <x,y,z>      a spot on the surface, in the asset's own space, for "where": "click". --facing gives its direction
                     (show, apply, note)
   --dry-run         check a change and say what it would do, without saving it (apply, set, note)
-  --expect <n>      fail when the asset is not at this version (all commands on an asset)
+  --expect <n>      fail when the asset is not at this version (all commands on an asset). A slider that the player drags
+                    again right away keeps its version number.
   --note <text>     what to call the change in the history (apply)
   --model <id>, --effort <level>   which model reads notes (note, play)
   --entry <file>, --html <file>, --assets <dir>, --out <dir>   what to play, when threert.json doesn't say (play)
