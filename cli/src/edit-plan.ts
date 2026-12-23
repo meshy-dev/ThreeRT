@@ -80,7 +80,7 @@ export function checkStep(label: string, written: Record<string, unknown>, parts
     if (key === "op" || value === undefined || value === null) continue;
     if (key === "part") {
       if (value === "") continue;
-      const name = parts.find(p => p.toLowerCase() === String(value).toLowerCase());
+      const name = parts.find(p => p === value) ?? parts.find(p => p.toLowerCase() === String(value).toLowerCase());
       if (name === undefined) bad(key, `The object has no part ${JSON.stringify(value)}.`, parts.join(", ") + ", or no part for the whole object");
       else target.part = name;
     } else if (key === "where") {
@@ -107,9 +107,11 @@ export function checkStep(label: string, written: Record<string, unknown>, parts
     if (spec.where[0] !== "click" || hasClick) target.where = spec.where[0];
     else bad("where", `${op} needs to know where.`, spec.where.filter(w => w !== "click").join(", "));
   }
-  if ((target.above ?? 0) >= (target.below ?? 1)) bad(target.above === undefined ? "below" : "above", "Nothing lies between those heights: above has to be less than below.", "above from 0 to less than below, below up to 1, such as above 0.3 and below 0.7");
+  const crossed = (target.above ?? 0) >= (target.below ?? 1);
+  if (crossed) bad(target.above === undefined ? "below" : "above", "Nothing lies between those heights: above has to be less than below.", "above from 0 to less than below, below up to 1, such as above 0.3 and below 0.7");
   if (found.length) {
-    const example = corrected(op, written, new Set(found.map(f => f.field!)));
+    // Either height can be the wrong one, so the example has neither.
+    const example = corrected(op, written, new Set([...found.map(f => f.field!), ...(crossed ? ["above", "below"] : [])]));
     if (example.where === "click" && !hasClick) example.where = spec.where.find(w => w !== "click");
     problems.push(...found.map(f => ({ ...f, example })));
     return;
@@ -260,11 +262,13 @@ export function evaluate(source: Model, steps: Step[], copy?: string, cache?: St
       warnings.push({ step: s.id, message: why + ", so this step changed nothing" });
       continue;
     }
+    const join = OPERATIONS[s.op].form && body.release(body.limbsOf(s.part));
     OPERATIONS[s.op].run({
       body, target: s, seed: s.seed, at: s.at, facing: s.facing, right: s.right ?? [1, 0, 0], away: s.away ?? [0, 0, -1],
       n: name => s.values[name] as number, s: name => String(s.values[name]),
       warn: message => warnings.push({ step: s.id, message }),
     });
+    if (join) join();
   }
   return { model: body.finish(source), warnings };
 }

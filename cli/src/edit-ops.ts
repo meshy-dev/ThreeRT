@@ -3,7 +3,7 @@
 //
 // Amounts are shares (0 to 1) of the object's own size, so the same number means the same thing for a pebble and a
 // cliff. "Top" is the top as the player sees it: Body.orient has turned the points before an operation runs.
-import { hexToLinear, type Body, type Limb, type Vec3 } from "./edit-model.ts";
+import { hexToLinear, NO_POINT, type Body, type Limb, type Vec3 } from "./edit-model.ts";
 
 export type Where = "all" | "top" | "sides" | "bottom" | "click";
 export interface NumberParam { kind: "number"; unit: string; min: number; max: number; default: number; step: number; doc: string }
@@ -32,6 +32,8 @@ export interface Operation {
   doc: string; says: string; where: Where[]; params: Record<string, Param>; run(job: Job): void;
   /** It sets a material's values, so it can't stop halfway up a part: no above and below. */
   whole?: boolean;
+  /** It gives its target another form as a whole. A part that only touches the target must not bend along. */
+  form?: boolean;
 }
 
 const share = (doc: string, min: number, max: number, def: number, step = 0.01, unit = "of the object's size"): NumberParam =>
@@ -121,7 +123,8 @@ function region(job: Job, f: Frame, facing: boolean, radius = 0.25): Float64Arra
   const tall = smoothstep(0.05, 0.3, f.height / f.size);
   for (let i = 0; i < out.length; i++) {
     if (!f.mask[i]) continue;
-    const h = (p[i * 3 + 1] - f.min[1]) / f.height, up = n[i * 3 + 1];
+    // One side of a sheet faces up when the other faces down.
+    const h = (p[i * 3 + 1] - f.min[1]) / f.height, up = body.sheet?.[i] ? Math.abs(n[i * 3 + 1]) * (where === "bottom" ? -1 : 1) : n[i * 3 + 1];
     let w = 1;
     if (where === "top") w = facing ? smoothstep(0.2, 0.6, up) * mix(1, smoothstep(0.1, 0.4, h), tall) : smoothstep(0.55, 0.8, h);
     else if (where === "bottom") w = facing ? smoothstep(0.2, 0.6, -up) : smoothstep(0.45, 0.2, h);
@@ -134,6 +137,12 @@ function region(job: Job, f: Frame, facing: boolean, radius = 0.25): Float64Arra
     out[i] = w * within(target, h);
   }
   return out;
+}
+
+/** How much a point faces a direction, -1 to 1. On a sheet, the side that faces it counts. */
+function towards(body: Body, i: number, d: Vec3) {
+  const n = body.normals(), v = n[i * 3] * d[0] + n[i * 3 + 1] * d[1] + n[i * 3 + 2] * d[2];
+  return body.sheet?.[i] ? Math.abs(v) : v;
 }
 
 const EDGE = 0.05;
@@ -154,15 +163,18 @@ function needPoints(job: Job, w: Float64Array) {
 
 /** Gives a part new colours. The material takes the brightest value per channel and the vertices the rest of it, so
  *  vertex colours stay within 0..1 as glTF wants them. */
-function repaint(limb: Limb, weight: Float64Array, colour: (now: Vec3, w: number, point: number) => Vec3) {
-  const { part, point } = limb;
+function repaint(job: Job, limb: Limb, weight: Float64Array, colour: (now: Vec3, w: number, point: number) => Vec3) {
+  const { part, point } = limb, { body } = job, where = job.target.where, sign = where === "top" ? 1 : where === "bottom" ? -1 : 0;
+  // Snow on a leaf lies on its upper side only, though both sides share their points.
+  const side = sign && body.sheet && limb.point.some(i => body.sheet![i]) ? body.facing(limb) : undefined;
   if (!point.some(i => weight[i] > 0)) return;
   const base = part.look.color, count = point.length, want = new Float64Array(count * 3), most: Vec3 = [0, 0, 0];
   let same = true;
   for (let v = 0; v < count; v++) {
     const c = part.color;
     const now: Vec3 = c ? [base[0] * c[v * 4], base[1] * c[v * 4 + 1], base[2] * c[v * 4 + 2]] : base;
-    const next = weight[point[v]] > 0 ? colour(now, weight[point[v]], point[v]) : now;
+    const w = weight[point[v]] * (side && body.sheet![point[v]] && side[v * 3 + 1] * sign < 0 ? 0 : 1), next = w > 0 ? colour(now, w, point[v]) : now;
+    if (point[v] === NO_POINT) continue;
     for (let k = 0; k < 3; k++) {
       want[v * 3 + k] = clamp(next[k]);
       most[k] = Math.max(most[k], want[v * 3 + k]);
@@ -214,18 +226,17 @@ export const OPERATIONS: Record<string, Operation> = {
       const amount = Math.min(job.n("amount"), limbsOf(job).length > 1 ? 0.985 : 1);
       body.refine(f.size / 18, f.mask);
       if (job.target.where === "click") return flattenSpot(job, amount, depth);
-      const sign = job.target.where === "bottom" ? -1 : 1, mask = body.mask(job.target.part), { p } = body, n = body.normals();
+      const sign = job.target.where === "bottom" ? -1 : 1, mask = body.mask(job.target.part), { p } = body;
       const plane = sign > 0 ? f.max[1] - depth * f.height : f.min[1] + depth * f.height;
       const w = new Float64Array(body.count), band = depth * f.height * 0.5;
       for (let i = 0; i < w.length; i++) if (mask[i]) {
         const over = (p[i * 3 + 1] - plane) * sign;
         // Peaks come down to the plane. Dips just below it that face up are filled, so the plane has no holes.
-        w[i] = over > 0 ? 1 : n[i * 3 + 1] * sign > 0.3 ? smoothstep(-band, 0, over) * 0.8 : 0;
+        w[i] = over > 0 ? 1 : towards(body, i, [0, sign, 0]) > 0.3 ? smoothstep(-band, 0, over) * 0.8 : 0;
       }
       // What hung over the edge ends up under the new surface, not in it, where the two would flicker.
-      const under = n.slice();
       for (let i = 0; i < w.length; i++) {
-        const y = plane - sign * 0.012 * f.height * smoothstep(0.05, -0.3, under[i * 3 + 1] * sign);
+        const y = plane - sign * 0.012 * f.height * smoothstep(0.05, -0.3, towards(body, i, [0, sign, 0]));
         w[i] *= within(job.target, (p[i * 3 + 1] - f.min[1]) / f.height);
         p[i * 3 + 1] += (y - p[i * 3 + 1]) * amount * w[i];
       }
@@ -236,6 +247,7 @@ export const OPERATIONS: Record<string, Operation> = {
   scale: {
     doc: "Makes the whole object or one part bigger or smaller. It keeps standing where it stands, and parts on top of a scaled part move with it. width is both horizontal directions.",
     says: "bigger, twice as tall, wider, fatter, thinner, squash it, longer legs",
+    form: true,
     where: ["all"],
     params: { size: times("in every direction"), height: times("up and down only"), width: times("sideways only") },
     run(job) {
@@ -267,13 +279,14 @@ export const OPERATIONS: Record<string, Operation> = {
       body.touch(lift ? f.mask.map((m, i) => m || lift.mask[i]) : f.mask);
       const limbs = limbsOf(job), whole = !target.part && !band && body.limbs.every(l => !l.part.bones || limbs.includes(l));
       if (!band && (wide !== 1 || tall !== 1)) body.scaled(limbs, [wide, tall, wide], [cx, f.min[1] - (tall === 1 ? 0 : sink / (1 - tall)), cz], whole);
-      stiff(job, whole || (wide === 1 && tall === 1));
+      if (wide !== 1 || tall !== 1) stiff(job, whole);
     },
   },
 
   taper: {
     doc: "Narrows or widens towards the top, or towards the bottom.",
     says: "pointier, cone, narrower at the top, top-heavy, wide base",
+    form: true,
     where: ["all"],
     params: {
       top: share("width at the very top", 0.05, 3, 0.4, 0.01, "times its present width"),
@@ -347,6 +360,7 @@ export const OPERATIONS: Record<string, Operation> = {
   round: {
     doc: "Pulls the shape towards a ball or egg that fills the same box.",
     says: "rounder, like a ball, less boxy, egg-shaped",
+    form: true,
     where: ["all"],
     params: { amount: strength("how round. 1 is a perfect egg", 0.6) },
     run(job) {
@@ -354,9 +368,11 @@ export const OPERATIONS: Record<string, Operation> = {
       body.refine(f.size / 18, f.mask);
       const mask = body.mask(job.target.part), { p } = body;
       const c = f.min.map((v, k) => (v + f.max[k]) / 2), r = f.min.map((v, k) => (f.max[k] - v) / 2 || 1e-9);
+      // On one and the same egg, a box and the lid around it would flicker.
+      const amount = Math.min(job.n("amount"), limbsOf(job).length > 1 ? 0.96 : 1);
       for (let i = 0; i < body.count; i++) if (mask[i]) {
         const band = within(job.target, (p[i * 3 + 1] - f.min[1]) / f.height), d = [0, 1, 2].map(k => (p[i * 3 + k] - c[k]) / r[k]), l = Math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-        if (l > 1e-6) for (let k = 0; k < 3; k++) p[i * 3 + k] = c[k] + d[k] * r[k] * mix(1, 1 / l, job.n("amount") * band);
+        if (l > 1e-6) for (let k = 0; k < 3; k++) p[i * 3 + k] = c[k] + d[k] * r[k] * mix(1, 1 / l, amount * band);
       }
       body.touch(mask);
     },
@@ -391,6 +407,7 @@ export const OPERATIONS: Record<string, Operation> = {
   lean: {
     doc: "Tilts the object like a leaning tower. The bottom stays put.",
     says: "lean to the left, tilted, crooked, about to fall over",
+    form: true,
     where: ["all"],
     params: {
       angle: { kind: "number", unit: "degrees", min: 0, max: 50, default: 15, step: 1, doc: "how far it leans" },
@@ -399,15 +416,18 @@ export const OPERATIONS: Record<string, Operation> = {
     run(job) {
       const f = frameOf(job), { body } = job;
       body.refine(f.size / 14, f.mask);
-      const mask = body.mask(job.target.part), { p } = body, [s, c] = sincos(job.n("angle")), way = job.s("towards");
+      f.mask = body.mask(job.target.part);
+      const { p } = body, [s, c] = sincos(job.n("angle")), way = job.s("towards");
       const d = body.local(way === "left" || way === "right" ? job.right : job.away), sign = way === "left" || way === "me" ? -1 : 1;
       const flat = Math.sqrt(d[0] * d[0] + d[2] * d[2]) || 1;
-      for (let i = 0; i < body.count; i++) if (mask[i]) {
-        // Only the band tilts. What is above it stays upright and moves along.
-        const { above = 0, below = 1 } = job.target, h = through(job.target, (p[i * 3 + 1] - f.min[1]) / f.height) * (below - above) * f.height * s / c * sign / flat;
+      // Only the band tilts. What is above it stays upright and moves along, and so do the parts on top.
+      const { above = 0, below = 1 } = job.target, shift = (h: number) => through(job.target, h) * (below - above) * f.height * s / c * sign / flat;
+      const lift = job.target.part ? carried(job, f) : undefined, hold = lift?.hangs ? shift(1) : 0;
+      for (let i = 0; i < body.count; i++) if (f.mask[i] || lift?.mask[i]) {
+        const h = shift((p[i * 3 + 1] - f.min[1]) / f.height) - hold;
         p[i * 3] += d[0] * h; p[i * 3 + 2] += d[2] * h;
       }
-      body.touch(mask);
+      body.touch(lift ? f.mask.map((m, i) => m || lift.mask[i]) : f.mask);
       stiff(job);
     },
   },
@@ -415,6 +435,7 @@ export const OPERATIONS: Record<string, Operation> = {
   twist: {
     doc: "Turns the top against the bottom, like wringing a cloth.",
     says: "twisted, spiral, corkscrew",
+    form: true,
     where: ["all"],
     params: { angle: { kind: "number", unit: "degrees", min: -360, max: 360, default: 90, step: 5, doc: "turn from bottom to top" } },
     run(job) {
@@ -517,10 +538,11 @@ export const OPERATIONS: Record<string, Operation> = {
 
 const limbsOf = (job: Job) => job.body.limbsOf(job.target.part);
 
-/** Says when an animation will not fit the new shape: joints and hinges stay where the file has them. */
+/** Says when an animation will not fit the new shape: joints and hinges stay where the file has them. `bonesFollow`:
+ *  the skeleton has grown along, where it has one place to do so. */
 function stiff(job: Job, bonesFollow = false) {
   const names = (limbs: Limb[]) => [...new Set(limbs.map(l => l.part.name))].slice(0, 3).join(", "), limbs = limbsOf(job);
-  const boned = bonesFollow ? [] : limbs.filter(l => l.part.bones || l.part.skinned), hinged = job.body.limbs.length > 1 ? limbs.filter(l => l.part.hinged) : [];
+  const boned = limbs.filter(l => l.part.bones ? !bonesFollow : l.part.skinned), hinged = job.body.limbs.length > 1 ? limbs.filter(l => l.part.hinged) : [];
   if (boned.length) job.warn(`bones move ${names(boned)}, and they stay where they were, so the animation may bend the new shape in odd places`);
   if (hinged.length) job.warn(`the file's animation moves ${names(hinged)} around a point that stays where it was`);
 }
@@ -532,7 +554,7 @@ function paint(job: Job, colour: (now: Vec3, w: number) => Vec3, limits?: string
   const w = region(job, f, true, 0.2);
   needPoints(job, w);
   onlyTints(job, limits);
-  for (const limb of limbsOf(job)) repaint(limb, w, colour);
+  for (const limb of limbsOf(job)) repaint(job, limb, w, colour);
 }
 
 /** A picture texture stays, and vertex colours multiply it. */
@@ -564,19 +586,21 @@ function cover(job: Job) {
   const soft = 0.06 + 0.14 * patchy, mask = new Float64Array(body.count);
   for (let i = 0; i < w.length; i++) if (w[i] > 0.05) mask[i] = (amount < 1 ? smoothstep(level - soft, level + soft, value[i]) : 1) * smoothstep(0.05, 0.25, w[i]);
   const thickness = job.n("thickness") * f.size;
-  const first = hexToLinear(kind.color), second = hexToLinear(kind.second);
+  const first = hexToLinear(kind.color), second = hexToLinear(kind.second), { sheet } = body, { where } = job.target;
   for (let i = 0; i < w.length; i++) if (mask[i]) {
-    const d = thickness * mask[i] * (1 + noise[i] * 0.8);
+    // Snow on a sheet rises from the side it lies on.
+    const other = sheet?.[i] && (where === "top" && n[i * 3 + 1] < 0 || where === "bottom" && n[i * 3 + 1] > 0);
+    const d = thickness * mask[i] * (1 + noise[i] * 0.8) * (other ? -1 : 1);
     for (let k = 0; k < 3; k++) p[i * 3 + k] += n[i * 3 + k] * d;
   }
   if (thickness) body.touch(mask);
   for (const limb of limbsOf(job)) {
     // How much of this very part is covered: a clean one keeps its finish.
     let covered = 0, all = 0;
-    for (const i of new Set(limb.point)) { covered += mask[i] * areas[i]; all += areas[i]; }
+    for (const i of new Set(limb.point)) if (i !== NO_POINT) { covered += mask[i] * areas[i]; all += areas[i]; }
     if (!covered) continue;
     // The noise belongs to the point, so the pattern runs on across seams and from part to part.
-    repaint(limb, mask, (now, w, i) => {
+    repaint(job, limb, mask, (now, w, i) => {
       const t = clamp(0.5 + noise[i] * 0.9);
       return now.map((v, c) => mix(v, mix(first[c], second[c], t), w)) as Vec3;
     });
@@ -593,7 +617,8 @@ function flattenSpot(job: Job, amount: number, depth: number) {
   const over = (i: number) => (p[i * 3] - at[0]) * d[0] + (p[i * 3 + 1] - at[1]) * d[1] + (p[i * 3 + 2] - at[2]) * d[2];
   for (let i = 0; i < w.length; i++) if (f.mask[i]) {
     const [x, y, z] = [p[i * 3] - at[0], p[i * 3 + 1] - at[1], p[i * 3 + 2] - at[2]];
-    w[i] = smoothstep(reach, reach * 0.6, Math.sqrt(x * x + y * y + z * z));
+    // What stands out goes down to the plane. What lies behind it comes up to it, but not the far side of a thin thing.
+    w[i] = smoothstep(reach, reach * 0.6, Math.sqrt(x * x + y * y + z * z)) * (over(i) > 0 ? 1 : smoothstep(-0.5, 0, towards(body, i, d)));
   }
   for (let i = 0; i < w.length; i++) if (w[i]) {
     const h = over(i) * amount * w[i];
@@ -606,12 +631,12 @@ function flattenSpot(job: Job, amount: number, depth: number) {
 function spot(job: Job, f: Frame, at: Vec3, d: Vec3, radius: number) {
   const { body } = job, reach = radius * f.size, distance = job.n("distance") * f.size;
   refineAround(job, at, reach * 1.2, reach / 6);
-  const mask = body.mask(job.target.part), n = body.normals(), { p } = body, w = new Float64Array(body.count);
+  const mask = body.mask(job.target.part), { p } = body, w = new Float64Array(body.count);
   for (let i = 0; i < w.length; i++) if (mask[i]) {
     const [x, y, z] = [p[i * 3] - at[0], p[i * 3 + 1] - at[1], p[i * 3 + 2] - at[2]];
     const t = Math.min(1, (x * x + y * y + z * z) / (reach * reach));
     // Not the far side of a thin wall.
-    w[i] = (1 - t) * (1 - t) * smoothstep(-0.5, 0, n[i * 3] * d[0] + n[i * 3 + 1] * d[1] + n[i * 3 + 2] * d[2]) * within(job.target, (p[i * 3 + 1] - f.min[1]) / f.height);
+    w[i] = (1 - t) * (1 - t) * smoothstep(-0.5, 0, towards(body, i, d)) * within(job.target, (p[i * 3 + 1] - f.min[1]) / f.height);
   }
   needPoints(job, w);
   for (let i = 0; i < w.length; i++) if (w[i]) for (let k = 0; k < 3; k++) p[i * 3 + k] += d[k] * distance * w[i];
@@ -659,7 +684,7 @@ function relax(body: Body, w: Float64Array, rounds: number) {
   body.p = p;
 }
 
-/** The parts that a scaled part carries: everything that rests on it, on something that rests on it, and so on. */
+/** The parts that a scaled or leaning part carries: everything that rests on it, on something that rests on it, and so on. */
 function carried(job: Job, f: Frame): { mask: Float64Array; hangs: boolean } {
   const { body } = job, names = [...new Set(body.limbsOf().map(l => l.part.name))];
   const boxes = new Map(names.map(name => [name, body.bounds(body.mask(name))]));

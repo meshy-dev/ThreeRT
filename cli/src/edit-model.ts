@@ -151,14 +151,15 @@ export function loadModel(source: Uint8Array | Glb): Model {
     if (tops.every(t => parent.get(t) === over)) return { tops, frame: over === undefined ? IDENTITY : world.get(over) ?? IDENTITY };
   };
   const moving = new Set((json.animations as { channels?: { target?: { node?: number } }[] }[] | undefined ?? []).flatMap(a => a.channels ?? []).map(c => c.target?.node));
-  const names = new Map<string, number>();
+  // A second "Wheel" becomes "Wheel 2", unless another node has that name already.
+  const nameOf = (node: (typeof nodes)[number]) => node.name || json.meshes![node.mesh!].name || "Part";
+  const shown = nodes.filter((n, i) => n.mesh !== undefined && world.has(i)), taken = new Set(shown.map(nameOf)), used = new Set<string>();
   for (const [index, node] of nodes.entries()) {
     if (node.mesh === undefined || !world.has(index)) continue;
-    const mesh = json.meshes![node.mesh];
-    const base = node.name || mesh.name || "Part";
-    const seen = names.get(base) ?? 0;
-    names.set(base, seen + 1);
-    const name = seen ? `${base} ${seen + 1}` : base;
+    const mesh = json.meshes![node.mesh], base = nameOf(node);
+    let name = base;
+    for (let n = 2; used.has(name) || (name !== base && taken.has(name)); n++) name = `${base} ${n}`;
+    used.add(name);
     let toAsset = world.get(index)!;
     const skin = node.skin === undefined ? undefined : json.skins![node.skin];
     if (skin) {
@@ -273,6 +274,9 @@ export function saveModel(source: Uint8Array, before: Model, after: Model, versi
   // A mesh or material that something unedited also uses must keep its old form.
   const meshUsers = new Map<number, number>(), newMesh = new Map<number, number>(), newMaterial = new Map<string, number>();
   for (const n of json.nodes ?? []) if (n.mesh !== undefined) meshUsers.set(n.mesh, (meshUsers.get(n.mesh) ?? 0) + 1);
+  // Lines, strips and whatever else is no part have a look to keep too.
+  const ids = new Set(after.parts.map(p => p.id));
+  const elsewhere = new Set((glb.json.nodes ?? []).flatMap((n, i) => n.mesh === undefined ? [] : glb.json.meshes![n.mesh].primitives.filter((_, k) => !ids.has(`${i}/${k}`)).map(p => p.material)));
   const scaled = new Set<number>();
   for (const edited of changed) {
     const was = before.parts.find(p => p.id === edited.id)!, part = unstretched(edited, was), matrix = aboveBones(edited);
@@ -301,7 +305,7 @@ export function saveModel(source: Uint8Array, before: Model, after: Model, versi
       let material = newMaterial.get(key);
       if (material === undefined) {
         const own = part.material < 0 ? {} : structuredClone(glb.json.materials![part.material]);
-        const others = after.parts.some(p => p.material === part.material && !sameLook(p.look, part.look));
+        const others = elsewhere.has(part.material) || after.parts.some(p => p.material === part.material && !sameLook(p.look, part.look));
         writeLook(json, own, part.look, was.look);
         if (others || part.material < 0) material = (json.materials ??= []).push(own) - 1;
         else json.materials![material = part.material] = own;
@@ -359,6 +363,8 @@ function writeLook(json: Glb["json"], m: GltfMaterial, now: Look, was: Look) {
 
 // ------------------------------------------------------------------------------------------------ the body
 
+/** The point of a vertex that no face uses. Files can keep the vertices of several parts in one list. */
+export const NO_POINT = 0xffffffff;
 /** One part inside a Body. `point[v]` is the joined point that vertex v stands on. */
 export interface Limb { part: Part; point: Uint32Array; moved: boolean; painted: boolean; /** Its node mirrors it, so its faces are wound the other way round. */ mirrored: boolean }
 export interface Bounds { min: Vec3; max: Vec3 }
@@ -368,6 +374,9 @@ export class Body {
   /** The points' positions, 3 numbers each, in the upright frame. */
   p = new Float64Array(0);
   private n?: Float64Array;
+  /** 1 for the points of a sheet with a front and a back in the same place, as leaves and cloth have. Such a point has
+   *  the normal of one side. Known once the normals are, and absent when there is no such point. */
+  sheet?: Uint8Array;
   /** From the asset's space to the one `p` is in. */
   private frame = IDENTITY;
 
@@ -392,30 +401,44 @@ export class Body {
   /** Joins the vertices of all parts that share a position. */
   private join() {
     const total = this.limbs.reduce((n, l) => n + l.part.position.length, 0);
-    const all = new Float64Array(total);
+    const all = new Float64Array(total), wide: number[] = [];
     let at = 0, size = 0;
-    for (const { part } of this.limbs) {
-      const m = part.toAsset, v = part.position;
+    for (const limb of this.limbs) {
+      const m = limb.part.toAsset, v = limb.part.position, { index } = limb.part, first = at;
+      limb.point = new Uint32Array(v.length / 3).fill(NO_POINT);
+      for (let i = 0; i < index.length; i++) limb.point[index[i]] = 0;
+      const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
       for (let i = 0; i < v.length; i += 3, at += 3) {
+        const unused = limb.point[i / 3] === NO_POINT;
         for (let k = 0; k < 3; k++) {
           const x = all[at + k] = m[k] * v[i] + m[4 + k] * v[i + 1] + m[8 + k] * v[i + 2] + m[12 + k];
-          size = Math.max(size, Math.abs(x));
+          if (unused) continue;
+          if (x < min[k]) min[k] = x;
+          if (x > max[k]) max[k] = x;
         }
       }
+      if (at > first) for (let k = 0; k < 3; k++) size = Math.max(size, Math.abs(min[k]), Math.abs(max[k]));
+      wide.push(Math.max(max[0] - min[0], max[1] - min[1], max[2] - min[2]));
     }
-    const step = Math.max(size, 1e-9) * 2e-6;
-    const table = new PointTable(total / 3);
-    const points: number[] = [];
+    const tables = new Map<number, PointTable>(), points: number[] = [];
     at = 0;
-    for (const limb of this.limbs) {
-      const count = limb.part.position.length / 3;
-      limb.point = new Uint32Array(count);
-      for (let i = 0; i < count; i++, at += 3) {
-        const [x, y, z] = [all[at], all[at + 1], all[at + 2]];
-        const found = table.find(Math.round(x / step), Math.round(y / step), Math.round(z / step), points.length / 3);
-        if (found * 3 === points.length) points.push(x, y, z);
-        limb.point[i] = found;
+    for (const [n, { point }] of this.limbs.entries()) {
+      // A door knob in a landscape needs a finer sieve than the landscape. Steps of a thousand keep the parts next to
+      // it, which are about as large, in the same one.
+      let step = Math.max(size, 1e-9) * 2e-6;
+      while (wide[n] > 0 && step > wide[n] * 1e-3) step /= 1000;
+      let table = tables.get(step);
+      if (!table) tables.set(step, table = new PointTable(total / 3));
+      const first = at, spare: number[] = [], place = (i: number, next: number) => table.find(Math.round(all[i] / step), Math.round(all[i + 1] / step), Math.round(all[i + 2] / step), next);
+      for (let i = 0; i < point.length; i++, at += 3) {
+        if (point[i]) { spare.push(i); continue; }
+        const found = point[i] = place(at, points.length / 3);
+        if (found * 3 === points.length) points.push(all[at], all[at + 1], all[at + 2]);
       }
+      if (!spare.length) continue;
+      // An unused vertex goes along with a used one of its own part in the same place, so that boxes around it stay right.
+      const own = new Set(point);
+      for (const i of spare) { const found = place(first + i * 3, -1); if (found >= 0 && own.has(found)) point[i] = found; }
     }
     this.p = Float64Array.from(points);
     this.n = undefined;
@@ -423,6 +446,32 @@ export class Body {
 
   get count() { return this.p.length / 3; }
   get triangles() { return this.limbs.reduce((n, l) => n + l.part.index.length / 3, 0); }
+
+  /** Gives limbs points of their own in place of those they share with other limbs, which then don't bend along. The
+   *  pieces of an animated body stay sewn together. The result joins them again, once they have their new form, where
+   *  both are still in the same place: bumps and the like must not open a gap there. */
+  release(limbs: Limb[]): () => void {
+    const others = this.limbs.filter(l => !limbs.includes(l)), own = new Map<number, number>(), { p, count } = this;
+    if (!others.length || limbs.some(l => l.part.skinned)) return () => {};
+    const shared = new Uint8Array(count);
+    for (const l of others) for (const i of l.point) shared[i] = 1;
+    for (const l of limbs) if (l.point.some(i => shared[i] === 1)) l.point = l.point.map(i => {
+      if (!shared[i]) return i;
+      if (!own.has(i)) own.set(i, count + own.size);
+      return own.get(i)!;
+    });
+    if (!own.size) return () => {};
+    this.p = new Float64Array(p.length + own.size * 3);
+    this.p.set(p);
+    for (const [from, to] of own) this.p.set(p.subarray(from * 3, from * 3 + 3), to * 3);
+    this.n = undefined;
+    return () => {
+      const back = new Map<number, number>(), still = (a: number, b: number) => Math.abs(a - b) <= 1e-9 * (Math.abs(a) + 1e-3);
+      for (const [from, to] of own) if ([0, 1, 2].every(k => still(this.p[from * 3 + k], this.p[to * 3 + k]))) back.set(to, from);
+      if (back.size) for (const l of limbs) l.point = l.point.map(i => back.get(i) ?? i);
+      this.n = undefined;
+    };
+  }
 
   /** Notes that whole parts were scaled by k = [x, y, z] around a point. The points have been moved already: this is
    *  for what else hangs on their size. `whole`: the whole object, so its skeleton can grow along. */
@@ -439,7 +488,7 @@ export class Body {
   /** Marks the limbs that own a point with some weight as reshaped. */
   touch(weight?: ArrayLike<number>) {
     this.n = undefined;
-    for (const l of this.limbs) l.moved ||= !weight || l.point.some(i => weight[i] !== 0);
+    for (const l of this.limbs) l.moved ||= !weight || l.point.some(i => weight[i] > 0);
   }
 
   /** Unit normals of the points: the faces around each, weighted by their angle there (Thürmer and Wüthrich,
@@ -447,17 +496,70 @@ export class Body {
   normals(): Float64Array {
     if (this.n) return this.n;
     const { p } = this, n = new Float64Array(p.length);
-    for (const { part, point, mirrored } of this.limbs) {
-      const [second, third] = mirrored ? [2, 1] : [1, 2];
-      for (let t = 0; t < part.index.length; t += 3) {
-        addFaceNormal(p, n, point[part.index[t]] * 3, point[part.index[t + second]] * 3, point[part.index[t + third]] * 3);
-      }
-    }
+    this.corners((a, b, c) => addFaceNormal(p, n, a, b, c));
+    this.sheet = undefined;
+    const faint: number[] = [];
     for (let i = 0; i < n.length; i += 3) {
-      const l = Math.sqrt(n[i] * n[i] + n[i + 1] * n[i + 1] + n[i + 2] * n[i + 2]) || 1;
+      const sum = Math.sqrt(n[i] * n[i] + n[i + 1] * n[i + 1] + n[i + 2] * n[i + 2]), l = sum || 1;
+      if (sum < FAINT) faint.push(i / 3);
       n[i] /= l; n[i + 1] /= l; n[i + 2] /= l;
     }
+    if (faint.length) this.sides(n, faint);
     return this.n = n;
+  }
+
+  /** Visits every face with the offsets of its corners in `p`, the way round that makes it face outwards. */
+  private corners(visit: (a: number, b: number, c: number, part: Part) => void) {
+    for (const { part, point, mirrored } of this.limbs) {
+      const { index } = part;
+      const [second, third] = mirrored ? [2, 1] : [1, 2];
+      for (let t = 0; t < index.length; t += 3) visit(point[index[t]] * 3, point[index[t + second]] * 3, point[index[t + third]] * 3, part);
+    }
+  }
+
+  /** Looks at the points whose faces cancel out. Where that is because every face has one of the same part that faces the
+   *  other way, the rest of the sum is rounding, and the point gets the normal of the side whose face comes first. */
+  private sides(n: Float64Array, faint: number[]) {
+    const { p } = this, all = new Uint8Array(this.count), first = new Map<number, { to: Vec3; name: string }>(), side = new Float64Array(p.length), one = new Float64Array(9);
+    for (const i of faint) all[i] = 1;
+    // The faces around a point add up to its two sides; `back` counts how much of the angle is on the other one.
+    const front = new Float64Array(this.count), back = new Float64Array(this.count);
+    this.corners((a, b, c, { name }) => {
+      if (!(all[a / 3] || all[b / 3] || all[c / 3])) return;
+      one.fill(0);
+      addFaceNormal(p, one, a, b, c, 0, 3, 6);
+      for (const [k, at] of [a, b, c].entries()) if (all[at / 3]) {
+        const v: Vec3 = [one[k * 3], one[k * 3 + 1], one[k * 3 + 2]], w = Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (!w) continue;
+        if (!first.has(at)) first.set(at, { to: v, name });
+        const { to, name: owner } = first.get(at)!;
+        // A post on its base is no sheet: neither shows its side of the joint.
+        if (owner !== name) front[at / 3] = NaN;
+        if (v[0] * to[0] + v[1] * to[1] + v[2] * to[2] > 0) { front[at / 3] += w; for (let j = 0; j < 3; j++) side[at + j] += v[j]; } else back[at / 3] += w;
+      }
+    });
+    for (const i of faint) {
+      const v: Vec3 = [side[i * 3], side[i * 3 + 1], side[i * 3 + 2]], l = Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+      // On a needle's point the faces cancel out as well, but each half of them does for the most part too.
+      if (!(Math.abs(front[i] - back[i]) <= FAINT * front[i] && l >= 0.7 * front[i] && l > 0)) continue;
+      (this.sheet ??= new Uint8Array(this.count))[i] = 1;
+      n.set(normalize(v), i * 3);
+    }
+  }
+
+  /** The unit normal of each of a limb's vertices from its own faces only, so the two sides of a sheet have one each.
+   *  Zero where a vertex belongs to both. */
+  facing({ part: { position, index }, point, mirrored }: Limb): Float64Array {
+    const out = new Float64Array(position.length), [second, third] = mirrored ? [2, 1] : [1, 2];
+    for (let t = 0; t < index.length; t += 3) {
+      const [a, b, c] = [index[t], index[t + second], index[t + third]];
+      addFaceNormal(this.p, out, point[a] * 3, point[b] * 3, point[c] * 3, a * 3, b * 3, c * 3);
+    }
+    for (let i = 0; i < out.length; i += 3) {
+      const l = Math.sqrt(out[i] * out[i] + out[i + 1] * out[i + 1] + out[i + 2] * out[i + 2]), k = l < FAINT ? 0 : 1 / l;
+      for (let j = 0; j < 3; j++) out[i + j] *= k;
+    }
+    return out;
   }
 
   /** The parts (by id) that steps may see. Absent: all. For a game that shows only some of a file's objects. */
@@ -577,6 +679,9 @@ export class Body {
     return { parts, skipped: source.skipped };
   }
 }
+
+/** A sum of angles, in radians, that is little more than what angle() leaves over when all of them cancel out. */
+const FAINT = 1e-3;
 
 function triangleArea(p: Float64Array, a: number, b: number, c: number) {
   const [ux, uy, uz] = [p[b] - p[a], p[b + 1] - p[a + 1], p[b + 2] - p[a + 2]];
@@ -704,6 +809,7 @@ function settle(body: Body, limb: Limb, toBody: number[]) {
   const back = invert(toBody);
   const position = new Float32Array(part.position.length);
   for (let v = 0, i = 0; v < point.length; v++, i += 3) {
+    if (point[v] === NO_POINT) { position.set(part.position.subarray(i, i + 3), i); continue; }
     const [x, y, z] = [p[point[v] * 3], p[point[v] * 3 + 1], p[point[v] * 3 + 2]];
     for (let k = 0; k < 3; k++) {
       const now = back[k] * x + back[4 + k] * y + back[8 + k] * z + back[12 + k];
@@ -772,7 +878,8 @@ class PointTable {
     this.slots = new Int32Array(size).fill(-1);
     this.keys = new Float64Array(size * 3);
   }
-  /** (Teschner, Heidelberger, Müller, Pomeranets and Gross, "Optimized Spatial Hashing for Collision Detection of
+  /** The number of the point in a place. A new place gets the number `next`; -1 only looks.
+   *  (Teschner, Heidelberger, Müller, Pomeranets and Gross, "Optimized Spatial Hashing for Collision Detection of
    *  Deformable Objects", 2003: the three primes.) */
   find(x: number, y: number, z: number, next: number): number {
     const last = this.slots.length - 1;

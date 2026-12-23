@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { GlbWriter, readGLB, writeGLB, type Glb } from "../src/edit-glb.ts";
 import { Body, loadModel, saveModel, type Model } from "../src/edit-model.ts";
 import { OPERATIONS } from "../src/edit-ops.ts";
-import { applyPlan, evaluate, PlanError, slidersFor, type Plan, type Step } from "../src/edit-plan.ts";
+import { applyPlan, evaluate, PlanError, slidersFor, type Place, type Plan, type Step } from "../src/edit-plan.ts";
 import { bytesOf, click, NAMES, partsOf, raw, run } from "./edit-samples.ts";
 
 test("an edited file keeps everything the edit does not mention", () => {
@@ -69,6 +69,7 @@ test("a refusal names the step, the value and what is allowed, and its example p
     [{ op: "scale", part: "Roof" }, "part", /Cap/], [{ op: "cover", with: "lava" }, "with", /moss/], [{ op: "recolor", color: "green" }, "color", /#/],
     [{ op: "smooth", strength: 1 }, "strength", /amount/], [{ op: "shade", lightness: "dark" }, "lightness", /-1 to 1/], [{ op: "scale", above: 0.7, below: 0.2 }, "above", /less than below/],
     [{ op: "taper", above: 1 }, "above", /less than below/], [{ op: "twist", below: 0 }, "below", /less than below/],
+    [{ op: "flatten", below: 0, above: 0.9 }, "above", /less than below/], [{ op: "scale", above: 0.5, below: 0.5, height: 2 }, "above", /less than below/],
   ];
   for (const [written, field, allowed] of bad) {
     try { applyPlan([], { add: [{ op: "finish" }, written as { op: string }] }, parts, place); assert.fail("accepted " + JSON.stringify(written)); } catch (e) {
@@ -83,7 +84,7 @@ test("a refusal names the step, the value and what is allowed, and its example p
   // A change, a removal and a field that is no list: on an object with steps, on one without, and on one whose steps are for another copy.
   const wrong: [object, string, RegExp][] = [
     [{ change: [{ step: "flatten9", amount: 1 }] }, "step", /flatten9/], [{ change: [{ step: "flatten1", amount: 4 }] }, "amount", /amount is 4.*0 to 1.*"amount":1/s],
-    [{ change: [{ step: "flatten1", height: 0.5 }] }, "height", /no value called "height"/], [{ change: [{ step: "flatten1", above: 0.9, below: 0.1 }] }, "above", /less than below/],
+    [{ change: [{ step: "flatten1", height: 0.5 }] }, "height", /no value called "height"/], [{ change: [{ step: "flatten1", above: 0.9, below: 0.1 }] }, "above", /less than below/], [{ change: [{ step: "flatten1", above: 0.9, below: 0 }] }, "above", /less than below/],
     [{ change: ["flatten1"] }, "change", /object/], [{ remove: ["moss1"] }, "remove", /no step "moss1"/], [{ add: [null] }, "", /object/],
     [{ add: { op: "flatten" } }, "add", /list/], [{ change: { step: "flatten1" } }, "change", /list/], [{ remove: "flatten1" }, "remove", /list/], [{ sliders: "amount" }, "sliders", /list/],
   ];
@@ -161,11 +162,13 @@ test("above and below limit every operation that takes them to a band", () => {
   assert.doesNotThrow(() => applyPlan([], { add: [{ op: "finish", above: 0, below: 1 }] }, ["Box"]));
 });
 
+/** How many points belong to more than one part. */
+const joined = (m: Model) => { const b = new Body(m), owners = new Map<number, Set<string>>(); for (const l of b.limbs) for (const i of l.point) (owners.get(i) ?? owners.set(i, new Set()).get(i)!).add(l.part.name); return [...owners.values()].filter(o => o.size > 1).length; };
+
 test("smoothing a band leaves the rest alone, and the parts joined", () => {
   for (const name of ["lantern", "rock", "crate", "mushroom"]) {
     const { before, after } = run(name, { add: [{ op: "smooth", amount: 1, above: 0.7 }] }), { min, max } = new Body(before).bounds(), limit = min[1] + (max[1] - min[1]) * 0.6;
     // The points two parts share are still shared.
-    const joined = (m: Model) => { const b = new Body(m), owners = new Map<number, Set<string>>(); for (const l of b.limbs) for (const i of l.point) (owners.get(i) ?? owners.set(i, new Set()).get(i)!).add(l.part.name); return [...owners.values()].filter(o => o.size > 1).length; };
     assert.ok(joined(after) >= joined(before), `${name}: a gap opened`);
     for (const [i, p] of before.parts.entries()) for (let v = 0; v < p.position.length; v += 3) {
       if (p.position[v + 1] + p.toAsset[13] < limit) for (let k = 0; k < 3; k++) near(after.parts[i].position[v + k], p.position[v + k], 1e-4, `${name}: a point below the band`);
@@ -204,7 +207,7 @@ function box(n = 1, size = 1, at = [0, 0, 0]) {
   }
   return { position, index };
 }
-const edit = (bytes: Uint8Array, plan: Plan) => { const before = loadModel(bytes), r = evaluate(before, applyPlan([], plan, partsOf(before), { up: [0, 1, 0] })); return { before, after: r.model, warnings: r.warnings.map(w => w.message).join() }; };
+const edit = (bytes: Uint8Array, plan: Plan, place: Place = {}) => { const before = loadModel(bytes), r = evaluate(before, applyPlan([], plan, partsOf(before), { up: [0, 1, 0], ...place })); return { before, after: r.model, warnings: r.warnings.map(w => w.message).join() }; };
 const highest = (m: Model, part: string) => { const b = new Body(m); return b.bounds(b.mask(part)); };
 
 test("a mirrored part has its top at the top", () => {
@@ -291,4 +294,148 @@ test("a dent on a flat top goes in the middle", () => {
   for (const l of body.limbsOf("Lid")) for (const i of l.point) if (Math.hypot(body.p[i * 3], body.p[i * 3 + 2]) < 0.3 && body.p[i * 3 + 1] < low) { low = body.p[i * 3 + 1]; at = [body.p[i * 3], body.p[i * 3 + 2]]; }
   assert.ok(low < top - 0.12, `the middle went down to ${low}`);
   near(Math.hypot(...at), 0, 0.12, "the deepest point");
+});
+
+test("a part gets a new form without bending what only touches it", () => {
+  const chest = file([{ name: "Box", ...box(4, 1, [0, 0.5, 0]) }, { name: "Lid", ...box(4), node: { scale: [1, 0.2, 1], translation: [0, 1.1, 0] } }]);
+  assert.equal(joined(loadModel(chest)), 25);
+  for (const step of [{ op: "scale", width: 1.4 }, { op: "scale", size: 0.6 }, { op: "taper", top: 0.4 }, { op: "lean", angle: 20 }, { op: "twist", angle: 45 }, { op: "round", amount: 1 }]) {
+    const { before, after } = edit(chest, { add: [{ ...step, part: "Lid" }] });
+    assert.equal(after.parts[0], before.parts[0], `${step.op}: the box`);
+    assert.notEqual(after.parts[1], before.parts[1], `${step.op}: the lid`);
+  }
+  // Where the two still touch, later bumps open no gap.
+  const { after } = edit(chest, { add: [{ op: "scale", part: "Lid", height: 2 }, { op: "roughen", amount: 0.05 }] });
+  assert.ok(joined(after) >= 25, `${joined(after)} points are still shared`);
+});
+
+/** Two boxes on two bones, which stand in the scene or in nodes of their own. */
+const animated = (nodes: number) => file([{ name: "Body", ...box(2, 1, [0, 0.5, 0]), node: { skin: 0 } }, { name: "Head", ...box(2, 1, [0, 1.5, 0]), node: { skin: 0 } }], w => {
+  const list = w.json.nodes!, bones = [0, 1].map(i => list.push({ name: "bone" + i }) - 1), roots = Array.from({ length: nodes }, (_, i) => list.push({ name: "rig" + i, children: nodes === 1 ? bones : [bones[i]] }) - 1);
+  w.json.skins = [{ joints: bones }];
+  w.json.scenes![0].nodes!.push(...roots.length ? roots : bones);
+});
+
+test("the pieces of an animated body stay sewn together", () => {
+  const { before, after } = edit(animated(1), { add: [{ op: "scale", part: "Head", width: 1.5 }] });
+  assert.equal(joined(after), joined(before));
+});
+
+test("a skeleton that can't grow along is named", () => {
+  for (const nodes of [0, 1]) assert.equal(edit(animated(nodes), { add: [{ op: "scale", size: 2 }] }).warnings, "");
+  assert.match(edit(animated(2), { add: [{ op: "scale", size: 2 }] }).warnings, /bones move Body, Head/);
+  assert.equal(edit(animated(2), { add: [{ op: "scale", size: 1 }] }).warnings, "");
+});
+
+test("what stands on a leaning part goes along, upright", () => {
+  const { before, after } = run("lantern", { add: [{ op: "lean", part: "Post", angle: 20 }] }), far = Math.tan(20 * Math.PI / 180) * (highest(before, "Post").max[1] - highest(before, "Post").min[1]);
+  for (const name of ["Lamp", "Cap"]) {
+    const [a, b] = [before, after].map(m => m.parts.find(p => p.name === name)!.position);
+    for (let i = 0; i < a.length; i += 3) { near(b[i] - a[i], far, 1e-4, `${name} sideways`); near(b[i + 1], a[i + 1], 1e-6, `${name} up`); }
+  }
+  assert.equal(after.parts.find(p => p.name === "Base"), before.parts.find(p => p.name === "Base"));
+  // What hangs keeps its upper end where it hangs.
+  const slab = (name: string, x: number, y: number, w: number, h: number) => ({ name, ...box(2), node: { scale: [w, h, 0.2], translation: [x, y, 0] } });
+  const lamp = edit(file([slab("Pole", 0, 1.5, 0.2, 3), slab("Arm", 1, 3.1, 2.2, 0.2), slab("Sign", 1.8, 2.6, 0.2, 0.8)]), { add: [{ op: "lean", part: "Sign", angle: 30 }] });
+  const ends = (m: Model) => { const b = new Body(m), { max } = b.bounds(b.mask("Sign")); const at = (y: number) => b.bounds(b.mask("Sign").map((v, i) => v && Math.abs(b.p[i * 3 + 1] - y) < 1e-3 ? 1 : 0)).min[0]; return [at(max[1]), at(max[1] - 0.8)]; };
+  near(ends(lamp.after)[0], ends(lamp.before)[0], 1e-5, "the upper end of the sign");
+  assert.ok(ends(lamp.after)[1] < ends(lamp.before)[1] - 0.3, "the lower end swings");
+});
+
+test("parts pulled into a ball keep their order", () => {
+  const { after } = run("crate", { add: [{ op: "round", amount: 1 }] });
+  assert.ok(highest(after, "Lid").max[1] - highest(after, "Box").max[1] > 1e-3);
+  assert.ok(run("rock", { add: [{ op: "round", amount: 1 }] }).after.parts[0].position.every(Number.isFinite));
+});
+
+/** A sheet with a front and a back in the same place. */
+function leaf(bend: number, turned = false) {
+  const n = 8, position: number[] = [], index: number[] = [];
+  for (let i = 0; i <= n; i++) for (let j = 0; j <= n; j++) { const x = i / n - 0.5, z = j / n - 0.5; position.push(x, bend * Math.sin(3 * x) * Math.cos(2 * z), z); }
+  for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) { const a = i * (n + 1) + j, b = a + n + 1; index.push(a, a + 1, b + 1, a, b + 1, b); }
+  const count = position.length / 3, back = index.map((_, i) => index[i - i % 3 + [0, 2, 1][i % 3]]), [first, second] = turned ? [back, index] : [index, back];
+  return { bytes: file([{ name: "Leaf", position: [...position, ...position], index: [...first, ...second.map(v => v + count)] }]), faces: index.length };
+}
+test("a leaf with a front and a back in one place has snow on one side, and both sides move together", () => {
+  for (const bend of [0, 0.15]) for (const turned of [false, true]) {
+    const { bytes, faces } = leaf(bend, turned), what = `bend ${bend}, ${turned ? "back" : "front"} first`;
+    /** Mean whiteness of the side that faces up or down. */
+    const white = (m: Model, up: boolean) => {
+      const p = m.parts[0], half = p.index.length / 2, list = p.index.subarray(up !== turned ? 0 : half, up !== turned ? half : p.index.length);
+      return list.reduce((s, v) => s + p.look.color[2] * (p.color?.[v * 4 + 2] ?? 1), 0) / list.length;
+    };
+    const paint = (where: string) => edit(bytes, { add: [{ op: "shade", lightness: -1 }, { op: "cover", with: "snow", where, amount: 1, thickness: 0.05 }] });
+    for (const up of [true, false]) {
+      const { before, after } = paint(up ? "top" : "bottom"), lift = new Body(after).bounds(), was = new Body(before).bounds();
+      assert.ok(white(after, up) > (bend ? 0.6 : 0.85) && white(after, !up) < 0.01, `${what}: ${white(after, up)} on the side with snow, ${white(after, !up)} on the other`);
+      assert.ok(up ? lift.max[1] > was.max[1] + 0.02 : lift.min[1] < was.min[1] - 0.02, `${what}: snow rises from its side`);
+    }
+    if (!bend) assert.match(edit(bytes, { add: [{ op: "recolor", color: "#ff0000", where: "sides" }] }).warnings, /nothing lies/);
+    for (const op of ["roughen", "push"]) {
+      const { after } = edit(bytes, { add: [{ op, ...(op === "push" ? { where: "click", distance: -0.2 } : { amount: 0.1 }) }] }, { at: [0, 0, 0], facing: [0, turned ? -1 : 1, 0] }), body = new Body(after);
+      assert.ok(after.parts[0].index.length >= faces * 2 && body.count * 2 === body.limbs[0].point.length, `${what}: ${op} keeps the sides together`);
+      assert.ok(body.bounds().max[1] - body.bounds().min[1] > 0.05, `${what}: ${op} does something`);
+    }
+  }
+});
+
+test("a flattened spot leaves the far side of something thin alone", () => {
+  /** How far a part reaches backwards at the clicked spot. */
+  const behind = (m: Model, part: string, at: number[], axis: number, reach: number) => {
+    const b = new Body(m), mask = b.mask(part), [u, v] = [0, 1, 2].filter(k => k !== axis);
+    let low = Infinity;
+    for (let i = 0; i < b.count; i++) if (mask[i] && Math.abs(b.p[i * 3 + u] - at[u]) < reach && Math.abs(b.p[i * 3 + v] - at[v]) < reach) low = Math.min(low, b.p[i * 3 + axis]);
+    return low;
+  };
+  const top = file([{ name: "Top", ...box(10), node: { scale: [2, 0.05, 1] } }]), at = [0.2, 0.025, 0.1];
+  const table = edit(top, { add: [{ op: "flatten", where: "click" }] }, { at: at as [number, number, number], facing: [0, 1, 0] });
+  near(behind(table.after, "Top", at, 1, 0.12), -0.025, 1e-6, "the underside of the table");
+  const spot = [0, 0.84, 0.0634], post = run("lantern", { add: [{ op: "flatten", where: "click", part: "Post" }] }, { at: spot as [number, number, number], facing: [0, 0, 1] });
+  assert.ok(behind(post.after, "Post", spot, 2, 0.06) < -0.05, `the back of the post is at ${behind(post.after, "Post", spot, 2, 0.06)}`);
+  assert.notDeepEqual(post.after.parts, post.before.parts);
+});
+
+test("only the vertices a part uses count", () => {
+  const [left, right] = [box(2), box(2, 1, [5, 0, 0])], count = left.position.length / 3;
+  const shared = file([{ name: "Left", position: [...left.position, ...right.position], index: left.index }, { name: "Right", ...right }], w => {
+    const [a, b] = w.json.meshes!.map(m => m.primitives[0]);
+    b.attributes = a.attributes;
+    b.indices = w.add(Uint32Array.from(right.index.map(i => i + count)), "SCALAR", { target: 34963 });
+  });
+  const { before, after } = edit(shared, { add: [{ op: "scale", part: "Left", size: 2 }, { op: "recolor", part: "Left", color: "#ff0000", where: "top" }] }), b = highest(after, "Left");
+  near(b.min[0], -1, 1e-6, "left"); near(b.max[0], 1, 1e-6, "right"); near(b.max[1], 1.5, 1e-6, "top");
+  assert.equal(after.parts[1], before.parts[1]);
+  // Vertices that no face uses, a hundred metres away.
+  const stray = edit(file([{ name: "Box", position: [...box(4).position, 0, 100, 0, 100, 100, 0], index: box(4).index }]), { add: [{ op: "cover", with: "snow", where: "top", amount: 1 }] });
+  assert.equal(stray.warnings, "");
+  assert.ok(new Body(stray.after).bounds().max[1] < 0.6);
+  assert.equal(stray.after.parts[0].position[box(4).position.length + 1], 100, "they stay where they were");
+});
+
+test("a door knob in a landscape keeps its detail", () => {
+  const knob = box(12, 0.06);
+  for (const width of [50, 4000]) {
+    const { before, after } = edit(file([{ name: "Ground", ...box(1, width, [0, -width / 2, 0]) }, { name: "Knob", ...knob, node: { translation: [width * 0.4, 1, 0] } }, { name: "Plate", ...box(12, 0.06, [0.06, 0, 0]), node: { translation: [width * 0.4, 1, 0] } }]), { add: [{ op: "scale", part: "Knob", height: 1.5 }] });
+    assert.equal(joined(before), 13 * 13, `${width} m: the knob is joined to its plate`);
+    for (let i = 0; i < knob.position.length; i += 3) near(after.parts[1].position[i + 1], -0.03 + (knob.position[i + 1] + 0.03) * 1.5, 1e-6, `${width} m: a point of the knob`);
+  }
+});
+
+test("every part has a name of its own, and the exact name wins", () => {
+  const names = ["Wheel", "Wheel", "Wheel 2", "Cap", "cap", "Wheel"], bytes = file(names.map((name, i) => ({ name, ...box(1, 1, [i * 2, 0, 0]) })));
+  assert.deepEqual(loadModel(bytes).parts.map(p => p.name), ["Wheel", "Wheel 3", "Wheel 2", "Cap", "cap", "Wheel 4"]);
+  for (const [part, at] of [["Wheel 2", 2], ["cap", 4], ["Cap", 3], ["WHEEL", 0]] as const) {
+    const { before, after } = edit(bytes, { add: [{ op: "recolor", part, color: "#ff0000" }] });
+    assert.deepEqual(after.parts.flatMap((p, i) => p === before.parts[i] ? [] : [i]), [at], part);
+  }
+});
+
+test("lines that share a part's material keep their colour", () => {
+  const bytes = file([{ name: "Box", ...box(1) }, { name: "Lines", ...box(1) }], w => {
+    w.json.materials = [{ name: "Wood", pbrMetallicRoughness: { baseColorFactor: [0.5, 0.3, 0.2, 1] } }];
+    for (const m of w.json.meshes!) m.primitives[0].material = 0;
+    w.json.meshes![1].primitives[0].mode = 1;
+  });
+  const { before, after } = edit(bytes, { add: [{ op: "recolor", color: "#0000ff" }] }), { json } = readGLB(saveModel(bytes, before, after, {})), colour = (i: number) => json.materials![json.meshes![i].primitives[0].material!].pbrMetallicRoughness!.baseColorFactor;
+  assert.deepEqual([colour(0), colour(1)], [[0, 0, 1, 1], [0.5, 0.3, 0.2, 1]]);
 });
