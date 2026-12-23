@@ -45,16 +45,23 @@ export interface WebOptions {
   out: string;
   entry?: string;
   html?: string;
+  /** The folder that an entry's game loads from while it runs. Default: the one in threert.json, or what looks like such
+   *  files beside the page. */
+  assets?: string;
   /** Our module: its path, or what makes it for this game. It can't use await at its top level. The text
    *  __THREERT_FILES__ in a string of it becomes `files` as JSON, and __THREERT_PAGE__ becomes `page`. */
   before?: string | ((game: GameFacts) => string | undefined | Promise<string | undefined>);
   /** Names to replace in a file of the game. A copy of three.js beside the page is asked for as node_modules/three/build/…. */
   define?: Names;
+  /** Put at the start of a file with replaced names that a worker may load too, where our module has not run. */
+  apart?: string;
   /** Smaller scripts. A Vite project's own config decides that for itself. */
   release?: boolean;
 }
 
 const MARK = ".threert-web", ASSETS = [".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif", ".svg", ".ktx2", ".basis", ".glb", ".gltf", ".bin", ".hdr", ".exr", ".mp3", ".ogg", ".wav", ".m4a", ".mp4", ".webm", ".json5", ".txt", ".woff", ".woff2", ".ttf", ".otf", ".wasm"];
+/** Files that only a game would load, and those that may just as well be somebody's notes or settings. */
+const LOADED = new Set([...ASSETS.filter(ext => ext !== ".txt"), ".aac", ".flac", ".opus", ".oga", ".fbx", ".obj", ".mtl", ".stl", ".ply", ".drc", ".dds", ".tga", ".cube", ".vox"]), TEXTS = new Set([".json", ".txt", ".css", ".csv", ".xml", ".glsl", ".vert", ".frag", ".wgsl"]);
 const FILES = Object.fromEntries(ASSETS.map(ext => [ext, "file" as const]));
 const slashes = (path: string) => path.split(sep).join("/");
 const inside = (dir: string, path: string) => { const rel = relative(dir, path); return !rel || !(rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)); };
@@ -364,7 +371,11 @@ async function fromPage(job: Job): Promise<Made> {
     try { return names ? await rename(path, names, code) : code; }
     catch (e) { console.warn(`${slashes(relative(dir, path))} keeps its names: ${(e as Error).message.split("\n").slice(0, 2).join(" ")}`); return code; }
   };
-  for (const [path, code] of own) { const js = await renamed(path, code); if (js !== code) writeFileSync(join(stage, relative(dir, path)), js); }
+  for (const [path, code] of own) {
+    const js = await renamed(path, code);
+    // "use strict" counts only at the very start.
+    if (js !== code) writeFileSync(join(stage, relative(dir, path)), job.apart ? js.replace(/^\s*(["'])use strict\1;?|^/, s => s + job.apart) : js);
+  }
 
   const edits: { start: number; end: number; text: string }[] = [], put = (at: number, text: string) => edits.push({ start: at, end: at, text });
   const bodies = new Map<Tag, string>();
@@ -451,13 +462,19 @@ async function fromEntry(job: Job): Promise<Made> {
   const common = { bundle: true, format: "esm", platform: "browser", target: "es2022", metafile: true, logLevel: "silent", absWorkingDir: project, outfile: join(stage, "game.js"), assetNames: "_imports/[name]-[hash]", loader: FILES,
     define: { "process.env.NODE_ENV": release ? '"production"' : '"development"', __THREERT__: "false" } } as const;
 
+  // The site starts at the manifest's root. Without one that is the project, or the page's folder if nothing names files.
+  const html = resolve(project, job.html ?? manifest?.html ?? "index.html"), named = job.assets ?? manifest?.assets, assets = named === undefined ? undefined : resolve(project, named);
+  const base = manifest?.root ? resolve(project, manifest.root) : assets || !isFile(html) || !inside(project, html) ? project : dirname(html);
+  if (assets && !inside(base, assets)) throw new Error(`The assets must be inside ${base}.`);
+  if (assets && !statSync(assets, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`There is no folder ${assets}.`);
+
   // What the game is made of, first: our module depends on it.
-  const scan = await build({ ...common, entryPoints: [entry], write: false, plugins: [three] }), all: Evidence[] = [];
+  const scan = await build({ ...common, entryPoints: [entry], write: false, plugins: [three] }), all: Evidence[] = [], texts: string[] = [];
   const imports = Object.entries(scan.metafile.inputs).flatMap(([from, { imports }]) => imports.map(i => ({ ...i, from })));
-  for (const name of Object.keys(scan.metafile.inputs)) { const path = resolve(project, name); if (own(path) && isScript(path)) all.push(await evidence(readFileSync(path, "utf8"), loaderOf(path))); }
+  for (const name of Object.keys(scan.metafile.inputs)) { const path = resolve(project, name); if (own(path) && isScript(path)) { texts.push(readFileSync(path, "utf8")); all.push(await evidence(texts.at(-1)!, loaderOf(path))); } }
   const library = Object.keys(scan.metafile.inputs).map(name => resolve(project, name)).find(path => /[\\/]three[\\/](build|src)[\\/]/.test(path));
   const facts: GameFacts = {
-    renderer: rendererOf(all), three: library && packageVersion(library) || "unknown", root: "",
+    renderer: rendererOf(all), three: library && packageVersion(library) || "unknown", root: slashes(relative(project, base)),
     physics: [...new Set(imports.filter(i => i.original && RAPIER.test(i.original) && !/node_modules\/@dimforge\//.test(i.from)).map(i => i.original!))].sort(),
   };
 
@@ -478,12 +495,18 @@ async function fromEntry(job: Job): Promise<Made> {
       return { contents: js + assets.map((name, i) => `\nimport __asset${i + 1} from ${JSON.stringify(name)};`).join(""), loader: names ? "js" : loaderOf(path) };
     });
   } };
+  // First, so that nothing takes the place of what the build makes.
+  if (assets) for (const f of walk(assets, leftOut(project))) clone(join(assets, f), join(stage, relative(base, assets), f));
+  else {
+    // The build may be published, so a text goes along only if the game's source has its name or its folder's.
+    const mentioned = (f: string) => texts.some(t => t.includes(basename(f)) || f.includes("/") && t.includes(basename(dirname(f)) + "/"));
+    for (const f of walk(base, leftOut(project))) { const ext = extname(f).toLowerCase(); if (LOADED.has(ext) || TEXTS.has(ext) && mentioned(f)) clone(join(base, f), join(stage, f)); }
+  }
   const { metafile } = await build({ ...common, minify: !!release, keepNames: !release, legalComments: release ? "none" : "inline", charset: "utf8", plugins: [parts, three],
     // One script and no pieces that load later: a browser would run a shared piece before our module.
     entryPoints: undefined, stdin: { contents: `${before ? 'import "threert:before";\n' : ""}import ${JSON.stringify(entry)};`, resolveDir: project, loader: "js" } });
 
-  if (manifest?.assets) for (const f of walk(join(project, manifest.assets), leftOut(project))) clone(join(project, manifest.assets, f), join(stage, manifest.assets, f));
-  const page = pageFor(job, manifest, entry, existsSync(join(stage, "game.css")));
+  const page = pageFor(job, manifest, entry, Object.keys(metafile.outputs).some(name => resolve(project, name) === join(stage, "game.css")));
   return { ...facts, page, files: made(metafile, project, stage) };
 }
 

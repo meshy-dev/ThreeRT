@@ -57,7 +57,8 @@ export class Panel {
     this.write("head", `<div style="${TEXT}display:flex;justify-content:space-between;align-items:center;margin:0 0 8px;"><b style="font-size:15px">Paused</b>` +
       `<button data-act="toggle" style="${BUTTON}background:#2f7d5b;margin:0;">Resume &nbsp;<b style="opacity:.6">\`</b></button></div>`);
     this.freshInput();
-    document.body.appendChild(this.root);
+    // A script in the page's head runs before there is a body. The next frame puts the panel there.
+    document.body?.appendChild(this.root);
   }
 
   /** The overlay does not pass a cleared value on to the real text field, so a sent note gets a new field. */

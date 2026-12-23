@@ -35,7 +35,7 @@ function report(session: Session) {
 /** Plays the game in a browser's page: one with WebGLRenderer or Vite, or any game that has no threert.json. */
 async function playPage(args: Args, project: string) {
   const str = (key: string) => { const v = args.flags.get(key); return typeof v === "string" ? v : undefined; };
-  const build = await buildLivePage({ project, out: str("out") && resolve(str("out")!), entry: str("entry"), html: str("html") });
+  const build = await buildLivePage({ project, out: str("out") && resolve(str("out")!), entry: str("entry"), html: str("html"), assets: str("assets") });
   const writer = noteWriter({ model: str("model"), effort: str("effort") }), session = new Session(build, writer), port = str("port");
   report(session);
   const url = await session.serve({ port: port ? Number(port) : undefined });

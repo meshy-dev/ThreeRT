@@ -3,7 +3,7 @@
 import * as THREE from "three/webgpu";
 import { applies, type Step } from "../src/edit-plan.ts";
 import { OPERATIONS, type NumberParam } from "../src/edit-ops.ts";
-import { Clock, realNow, seeded } from "./clock.ts";
+import { Clock, reachWorkers, realNow, seeded } from "./clock.ts";
 import { Driver } from "./drive.ts";
 import { InputGate } from "./input.ts";
 import { Link } from "./link.ts";
@@ -111,7 +111,7 @@ export class LiveEdit {
     this.panel.hide(!this.clock.paused && realNow() - this.stirred > STILL);
     for (const f of this.soon.splice(0)) f();
     // A game that rewrites the page takes the panel along.
-    if (!this.panel.root.isConnected) document.body.appendChild(this.panel.root);
+    if (!this.panel.root.isConnected) document.body?.appendChild(this.panel.root);
     this.settle();
     if (this.slide) this.applySlide();
     else if (this.clock.paused) for (const asset of [...this.late]) this.again(asset, true);
@@ -440,3 +440,4 @@ const pickStats = (s: Record<string, unknown>) => Object.fromEntries(["active", 
 /** Called by the generated entry. The game's source has been rewritten to read its clock from `__live`. */
 export const live = new LiveEdit();
 (globalThis as unknown as { __live: unknown }).__live = live.clock.game;
+reachWorkers();

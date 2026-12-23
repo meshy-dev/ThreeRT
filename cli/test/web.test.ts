@@ -12,6 +12,7 @@ import { buildSync } from "esbuild";
 import type { Browser } from "playwright-core";
 import { buildWeb, serveFolder, type GameFacts, type WebOptions } from "../src/web.ts";
 import { evidence, isThree, rendererOf, versionIn } from "../src/web-scan.ts";
+import { APART } from "../live-edit/names.ts";
 import { gameNames, needsPage } from "../src/edit-build.ts";
 
 const REPO = resolve(import.meta.dirname, "../.."), PACKAGES = join(REPO, "node_modules"), VITE = (process.env.THREERT_TEST_VITE ?? "").split(delimiter).filter(Boolean), CHROME = !!process.env.THREERT_TEST_CHROME;
@@ -199,6 +200,52 @@ test("an entry without a page or a three.js of its own gets both", async t => {
   await assert.rejects(buildWeb({ project: root, out: join(root, ".threert/web"), entry: "none.js" }), /There is no .*none\.js/);
   // A failed build leaves the last one, and nothing beside it.
   assert.deepEqual(readdirSync(join(root, ".threert")), ["web"]);
+});
+
+test("an entry's page finds the files that the game loads while it runs", async t => {
+  const game = `import * as THREE from "three"; ${part("game")}void Promise.all(["models/a.json", "/models/b.txt"].map(async f => (await fetch(f)).text())).then(all => { globalThis.more = all; ${DRAW} });`;
+  const files = { "models/a.json": "[1]", "models/b.txt": "b", "game.js": game, "src/notes.md": "mine", "account.json": "{}", "sounds/hit.ogg": "ogg", "package.json": "{}", "tsconfig.json": "{}", "edits/map.json": "{}", ".env": "HIDDEN=1" };
+  // Nothing says which files those are: what only a game loads is there, texts that the game names, and nothing private.
+  const plain = project(t, files, PACKAGES), first = await played(plain, ["game"], { entry: "game.js" });
+  assert.deepEqual(list(first.made.out), [".threert-web", "game.js", "index.html", "models/a.json", "models/b.txt", "sounds/hit.ogg"]);
+  const chosen = [".threert-web", "game.js", "index.html", "models/a.json", "models/b.txt"];
+  if (CHROME) assert.deepEqual(first.more, ["[1]", "b"]);
+  const { made } = await played(plain, ["game"], { entry: "game.js", assets: "models" });
+  assert.deepEqual(list(made.out), chosen);
+  await assert.rejects(buildWeb({ project: plain, out: join(plain, "site"), entry: "game.js", assets: "none" }), /There is no folder .*none/);
+  await assert.rejects(buildWeb({ project: plain, out: join(plain, "site"), entry: "game.js", assets: ".." }), /must be inside/);
+
+  // The manifest's root is where the site starts, as in the native build.
+  const manifest = { name: "Tiny", id: "com.example.tiny", version: "1.0.0", build: 1, root: "public", entry: "public/game.js", assets: "public/models", input: { touch: { needs: ["input.touch"], controls: "page" } } };
+  const rooted = project(t, { ...Object.fromEntries(Object.entries(files).map(([name, text]) => ["public/" + name, text])), "threert.json": JSON.stringify(manifest) }, PACKAGES);
+  const second = await played(rooted, ["game"]);
+  assert.equal(second.made.root, "public");
+  assert.deepEqual(list(second.made.out), chosen);
+  if (CHROME) assert.deepEqual(second.more, ["[1]", "b"]);
+});
+
+test("a script that the page shares with a worker runs in both", async t => {
+  const root = project(t, {
+    "index.html": page(`<script type="importmap">{"imports": {"three": "./lib/three.module.js"}}</script><script type="module" src="game.js"></script>`),
+    "game.js": `import * as THREE from "three"; import { roll } from "./roll.js"; ${part("game")}
+const worker = new Worker("worker.js", { type: "module" });
+globalThis.more = [roll(), await new Promise(done => { worker.onmessage = e => done(e.data); worker.onerror = e => done(e.message); })];\n${DRAW}`,
+    "roll.js": `export const roll = () => { const at = performance.now(); return at >= 0 && Math.random() === 0.5 ? "ours" : "its own"; };`,
+    "worker.js": `import { roll } from "./roll.js"; postMessage(roll());`,
+  });
+  for (const f of ["three.module.js", "three.core.js"]) { mkdirSync(join(root, "lib"), { recursive: true }); cpSync(join(PACKAGES, "three/build", f), join(root, "lib", f)); }
+  const { made, more } = await played(root, ["game"], { apart: APART });
+  assert.match(read(made.out, "roll.js"), /^globalThis\.__live\?\?=/);
+  assert.equal(read(made.out, "worker.js"), read(root, "worker.js"));
+  if (CHROME) assert.deepEqual(more, ["ours", "its own"]);
+});
+
+test("three.js as one file has the game's clock too", t => {
+  const root = project(t, { "node_modules/three/build/three.module.js": "", "other/node_modules/three/build/three.module.js": "", "other/node_modules/three/build/three.core.js": "" });
+  const at = (path: string) => gameNames(join(root, path));
+  assert.deepEqual(Object.keys(at("node_modules/three/build/three.module.js") ?? {}), ["performance", "window.performance", "globalThis.performance", "self.performance"]);
+  assert.equal(at("other/node_modules/three/build/three.module.js"), undefined);
+  assert.ok(at("other/node_modules/three/build/three.core.js"));
 });
 
 test("a folder that no web build made is never replaced", async t => {

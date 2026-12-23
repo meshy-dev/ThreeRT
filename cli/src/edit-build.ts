@@ -3,20 +3,22 @@
 import { spawn, spawnSync } from "node:child_process";
 import { build, type Plugin } from "esbuild";
 import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
-import { basename, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { APART, NAMES } from "../live-edit/names.ts";
 import { REPO } from "./bundle.ts";
 import { writeWhole } from "./edit-store.ts";
 import { loadManifest } from "./manifest.ts";
 
-/** What the game must read from its own clock (cli/live-edit/clock.ts, `game`). */
-const NAMES = ["performance", "Date", "setTimeout", "setInterval", "clearTimeout", "clearInterval", "requestAnimationFrame", "cancelAnimationFrame", "requestIdleCallback", "cancelIdleCallback"];
+// What the game must read from its own clock (cli/live-edit/clock.ts, `game`).
 const clockFor = (names: string[]) => Object.fromEntries(names.flatMap(n => ["", "window.", "globalThis.", "self."].map(p => [p + n, "__live." + n])));
 const ALL = { ...clockFor(NAMES), "Math.random": "__live.random" }, TIME_ONLY = clockFor(["performance"]);
 
 /** three.js's renderer and ThreeRT itself keep real time, or shaders would stop compiling while the game is paused. */
 export function gameNames(file: string): Record<string, string> | undefined {
   const path = file.split(sep).join("/");
-  if (path.endsWith("/three/build/three.core.js")) return TIME_ONLY;
+  if (/\/three\/(build\/three\.core(\.min)?|src\/core\/(Clock|Timer))\.js$/.test(path)) return TIME_ONLY;
+  // Up to r171 each build of three.js was one file, with THREE.Clock inside.
+  if (/\/three\/build\/three\.(module|webgpu)(\.min)?\.js$/.test(path) && existsSync(file) && !existsSync(join(dirname(file), "three.core.js"))) return TIME_ONLY;
   if (/\/node_modules\/(three\/(build|src)|linkedom)\//.test(path)) return;
   const own = relative(REPO, file).split(sep).join("/");
   if (/^(webgpu\/(entry|js)|runtime|packages|path|console|renderer|cli\/live-edit\/[^/]+$|cli\/src)(\/|$)/.test(own) || /^cli\/live-edit\/[^/]+\.ts$/.test(own)) return;
@@ -87,9 +89,9 @@ export async function needsPage(project: string): Promise<boolean> {
 }
 
 /** The same for a game that runs in a browser's page, with whichever renderer of three.js it makes. */
-export async function buildLivePage(opts: { project: string; out?: string; entry?: string; html?: string; name?: string }): Promise<LivePage> {
+export async function buildLivePage(opts: { project: string; out?: string; entry?: string; html?: string; assets?: string; name?: string }): Promise<LivePage> {
   const { buildWeb } = await import("./web.ts"), project = resolve(opts.project), out = resolve(opts.out ?? join(project, ".threert", "page")), before = join(project, ".threert", "edit", "page.ts");
-  const { page, renderer } = await buildWeb({ project, out, entry: opts.entry, html: opts.html, define: gameNames, before({ physics, root }) {
+  const { page, renderer } = await buildWeb({ project, out, entry: opts.entry, html: opts.html, assets: opts.assets, define: gameNames, apart: APART, before({ physics, root }) {
     writeWhole(before, `// Made by threert edit. Runs before the game.\n${physics.map((p, i) => `import * as physics${i} from ${JSON.stringify(p)};\n`).join("")}` +
       `import { live } from ${JSON.stringify(join(REPO, "cli/live-edit/main.ts"))};\n` +
       `live.start({ physics: [${physics.map((_, i) => "physics" + i).join(", ")}], site: { root: ${JSON.stringify(root)}, files: JSON.parse("__THREERT_FILES__"), page: "__THREERT_PAGE__" } });\n`);

@@ -49,7 +49,7 @@ for (const n of notes) {
   const m = await noted, ms = performance.now() - sent, t = m.error || !m.done.changed ? undefined : await timing;
   const { model: source } = s.store.source(c.key), after = s.store.get(c.key);
   const v = m.error ? { ok: false, text: m.error } : compare(c, evaluate(source, before, copy).model, evaluate(source, after.steps, copy).model, m.answer.plan.cannot);
-  const row = { note: n.id, at: new Date().toISOString(), right: v.ok, text: v.ok ? undefined : v.text, answered: Math.round(ms), ...t, tokens: m.answer?.reply?.outputTokens, load: Math.round(loadavg()[0]) };
+  const row = { answered: Math.round(ms), ...t, note: n.id, at: new Date().toISOString(), right: v.ok, text: v.ok ? undefined : v.text, tokens: m.answer?.reply?.outputTokens, load: Math.round(loadavg()[0]) };
   loads.push(row.load);
   done.push({ ...t, ok: v.ok, failed: m.error ? ms : undefined });
   // Drag the first slider through its range the way a hand does it: a new value every frame or two.

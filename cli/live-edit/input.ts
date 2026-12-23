@@ -79,7 +79,7 @@ export class InputGate {
       return;
     }
     this.stamp(e);
-    if (type === "keydown") this.told.set(key.code, { code: key.code, key: key.key, bubbles: true, cancelable: true });
+    if (type === "keydown") this.told.set(key.code, { code: key.code, key: key.key, keyCode: key.keyCode, which: key.keyCode, bubbles: true, cancelable: true });
     if (type === "keyup") this.told.delete(key.code);
     if (type === "pointerdown") {
       this.buttonsTold.set(pointer.button, { target: e.target!, init: { bubbles: true, cancelable: true, button: pointer.button, pointerId: pointer.pointerId,

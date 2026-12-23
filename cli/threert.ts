@@ -104,10 +104,10 @@ async function sayLeftOut(project: string) {
 
 async function webBuild(args: Args, project: string) {
   const { buildWeb } = await import("./src/web.ts"), edits = join(project, "edits");
-  for (const key of ["out", "entry", "html"]) if (args.flags.get(key) === true) throw new Error(`--${key} needs a value`);
+  for (const key of ["out", "entry", "html", "assets"]) if (args.flags.get(key) === true) throw new Error(`--${key} needs a value`);
   let edited: string[] = [];
   const made = await buildWeb({
-    project, out: resolve(str(args, "out") ?? join(project, ".threert", "web")), entry: str(args, "entry"), html: str(args, "html"), release: !args.flags.has("debug"),
+    project, out: resolve(str(args, "out") ?? join(project, ".threert", "web")), entry: str(args, "entry"), html: str(args, "html"), assets: str(args, "assets"), release: !args.flags.has("debug"),
     before: args.flags.has("no-edits") || !existsSync(edits) ? undefined : async ({ physics, root }) => {
       const { editsModule } = await import("./src/edit-release.ts"), { Store } = await import("./src/edit-store.ts"), source = editsModule(project, { physics, root, web: true });
       if (!source) return;

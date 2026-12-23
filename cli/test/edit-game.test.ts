@@ -8,7 +8,7 @@ import { bytesOf, run } from "./edit-samples.ts";
 // The game's side is written for a browser, and its types are checked there (cli/live-edit/tsconfig.json).
 Object.assign(globalThis, { self: globalThis, location: { href: "http://game/index.html" }, requestAnimationFrame: () => 0 });
 const load = (name: string): Promise<any> => import(name);
-const [{ Tracker, within }, { Swapper, fitAffine }, { Stage }, { Clock }, { Picker }, { Colliders }] = await Promise.all(["track", "swap", "stage", "clock", "pick", "physics"].map(n => load(`../live-edit/${n}.ts`)));
+const [{ Tracker, within }, { Swapper, fitAffine }, { Stage }, { Clock, reachWorkers }, { Picker }, { Colliders }] = await Promise.all(["track", "swap", "stage", "clock", "pick", "physics"].map(n => load(`../live-edit/${n}.ts`)));
 const { saveMesh } = await load("../live-edit/made.ts"), { compileNodeMaterial } = await load("../../packages/three/src/tsl.ts"), { resolver } = await load("../../packages/three/src/hybrid-attributes.ts"), THREE = await load("three/webgpu"), { GLTFLoader } = await load("three/addons/loaders/GLTFLoader.js"), rapier = await load("@dimforge/rapier3d-compat");
 
 const tracker = new Tracker(), swapper = new Swapper(tracker);
@@ -938,6 +938,31 @@ test("one of many instances is described as it stands", async () => {
   assert.deepEqual(found.place.up.map((v: number) => v + 0), [0, -1, 0]);
   assert.deepEqual([found.clicked.facing, found.clicked.together, found.clicked.copies], ["top", 2, 1]);
   assert.ok(found.clicked.height > 0.7);
+});
+
+test("the game's performance is the browser's own but for the time", () => {
+  const { performance: mine } = new Clock().game, mark = mine.mark("here");
+  assert.equal(mark.name, "here");
+  assert.equal(mine.getEntriesByName("here").length, 1);
+  assert.ok(mine.toJSON() && "timeOrigin" in mine);
+  // Some games fill in what they think is missing. That must not reach the clock that everything else counts by.
+  const before = performance.now;
+  mine.now = () => 5;
+  assert.equal(performance.now, before);
+  assert.ok(Math.abs(mine.now() - performance.now()) < 1000);
+  performance.clearMarks("here");
+});
+
+test("a worker made from the game's own text has the names that its source was given", async () => {
+  const Real = Blob;
+  try {
+    reachWorkers();
+    const text = await new Blob(["result = [typeof __live.performance.now(), __live.random() < 1, __live.Date === Date, typeof __live.setTimeout];"]).text();
+    const { runInNewContext } = await import("node:vm"), there: Record<string, unknown> = { performance, setTimeout };
+    assert.deepEqual([...runInNewContext(text, there)], ["number", true, true, "function"]);
+    const plain = new Blob(["a", new Uint8Array([98])], { type: "text/plain" });
+    assert.deepEqual([await plain.text(), plain.type, plain instanceof Blob, plain instanceof Real], ["ab", "text/plain", true, true]);
+  } finally { globalThis.Blob = Real; }
 });
 
 test("a game that draws from a timer still has frames", () => {

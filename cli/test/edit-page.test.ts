@@ -1,6 +1,7 @@
 // The live editor in a game that runs in a browser's page, and the web build of what was edited there. The game needs a
 // real browser: set THREERT_TEST_CHROME to any value to use this computer's Chrome. The line to the page is tested without.
 import assert from "node:assert/strict";
+import { buildSync } from "esbuild";
 import { execFileSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
@@ -201,4 +202,51 @@ test("a page's game is paused, looked at from another side, edited and played on
     assert.equal(await web.page.evaluate(() => { const { document } = globalThis as any; return document.body.innerText.trim() + document.querySelectorAll("body > :not(canvas, script)").length; }), "0");
     assert.deepEqual(web.errors, []);
   } finally { await web.page.close(); await site.close(); }
+});
+
+/** As many games are written: one page with a global THREE in its head, a meter that reads the browser's memory figures,
+ *  keys told apart by their old numbers, and a worker made from a function. */
+const OLD = `const held = {}, seen = { memory: performance.memory.usedJSHeapSize > 0, frames: 0, x: 0 };
+performance.mark("start");
+document.addEventListener("keydown", e => { held[e.keyCode] = true; }); document.addEventListener("keyup", e => { held[e.which] = false; });
+function work() { const at = performance.now(); postMessage([typeof at, Math.random() < 1, Date.now() > 0]); }
+const worker = new Worker(URL.createObjectURL(new Blob(["(" + work + ")()"])));
+worker.onmessage = e => { seen.worker = e.data; }; worker.onerror = e => { seen.worker = e.message; };
+globalThis.look = () => ({ ...seen, held: Object.values(held).filter(Boolean).length });
+addEventListener("DOMContentLoaded", () => {
+  const renderer = new THREE.WebGLRenderer(), scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(50, 1.6, 0.1, 100), clock = new THREE.Clock();
+  renderer.setSize(innerWidth, innerHeight); document.body.append(renderer.domElement); camera.position.z = 5;
+  scene.add(new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial({ color: "#808080" })));
+  (function frame() { requestAnimationFrame(frame); seen.frames++; if (held[68]) seen.x += clock.getDelta(); renderer.render(scene, camera); })();
+});
+`;
+test("a page with its scripts in the head, a memory meter, a worker of its own text and keys by number", { skip, timeout: 60000 }, async () => {
+  const project = realpathSync(mkdtempSync(join(tmpdir(), "threert-page-")));
+  folders.push(project);
+  buildSync({ stdin: { contents: `import * as THREE from "three"; globalThis.THREE = { ...THREE };`, resolveDir: REPO }, bundle: true, minify: true, outfile: join(project, "three.min.js") });
+  writeFileSync(join(project, "index.html"), `<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"><script src="three.min.js"></script><script src="game.js"></script></head><body style="margin:0"></body></html>`);
+  writeFileSync(join(project, "game.js"), OLD);
+  const s = new Session(await buildLivePage({ project }), hand);
+  running.add(s);
+  const url = await s.serve(), ready = s.next("ready"), { page, errors } = await tab(url), look = () => page.evaluate(() => (globalThis as any).look()) as Promise<{ memory: boolean; frames: number; x: number; worker?: unknown; held: number }>;
+  await ready;
+  const until = async (what: () => Promise<boolean>, name: string) => { for (const end = Date.now() + 15000; Date.now() < end; await new Promise(r => setTimeout(r, 25))) if (await what()) return; throw new Error("Never happened: " + name); };
+  await until(async () => (await look()).frames > 10 && !!(await look()).worker, "ten frames and the worker's answer");
+  assert.deepEqual({ ...await look(), frames: 0, x: 0 }, { memory: true, frames: 0, x: 0, worker: ["number", true, true], held: 0 });
+  assert.equal(await page.locator("[data-act=toggle]").first().isVisible(), true, "the button is on the page");
+
+  // The key is let go while the game stands still.
+  await page.keyboard.down("KeyD");
+  await until(async () => (await look()).x > 0, "it moves");
+  await page.keyboard.press("Backquote");
+  await until(async () => page.locator("text=Paused").isVisible(), "the panel");
+  const then = await look();
+  await page.keyboard.up("KeyD");
+  await new Promise(r => setTimeout(r, 300));
+  assert.deepEqual(await look(), then);
+  await page.keyboard.press("Backquote");
+  await until(async () => (await look()).frames > then.frames + 10, "it plays on");
+  assert.equal((await look()).held, 0, "no key is down any more");
+  assert.deepEqual(errors, []);
+  await page.close();
 });

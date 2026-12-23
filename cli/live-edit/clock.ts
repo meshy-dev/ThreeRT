@@ -2,6 +2,8 @@
 // use the names in `game` below instead of the browser's (cli/src/edit-build.ts). three.js's compiler and ThreeRT keep
 // the real ones: they have to run on while the game stands still.
 
+import { APART } from "./names.ts";
+
 type Callback = (...args: any[]) => void;
 interface Timer { id: number; at: number; fn: Callback; args: unknown[]; every: number }
 
@@ -153,7 +155,19 @@ export class Clock {
     Object.setPrototypeOf(GameDate, RealDate);
     Object.defineProperty(GameDate, "prototype", { value: RealDate.prototype });
     GameDate.now = () => Math.floor(clock.started + clock.now());
-    const performance = Object.create(realPerformance, { now: { value: () => clock.now() }, timeOrigin: { value: clock.started } }) as Performance;
+    // The browser's own functions and values, such as mark() and memory, answer only to the browser's own object.
+    const now = () => clock.now(), performance = new Proxy({} as Performance, {
+      get(_, key) {
+        if (key === "now") return now;
+        if (key === "timeOrigin") return clock.started;
+        const value = Reflect.get(realPerformance, key, realPerformance) as unknown;
+        return typeof value === "function" ? value.bind(realPerformance) : value;
+      },
+      // Some games fill in a now() that they think is missing.
+      set: (_, key, value) => key === "now" || Reflect.set(realPerformance, key, value, realPerformance),
+      has: (_, key) => key in realPerformance,
+      getPrototypeOf: () => Object.getPrototypeOf(realPerformance) as object,
+    });
     const clear = (id: unknown) => { clock.timers.delete(Number(id)); };
     return {
       performance, Date: GameDate,
@@ -178,6 +192,16 @@ export class Clock {
   snapshot() {
     return { now: this.now(), frames: this.frames, timers: [...this.timers.values()].map(t => [t.id, t.at, t.every]), waiting: this.queue.size };
   }
+}
+
+/** A game can make a worker from the text of one of its functions, which says `__live` like the rest of its source. */
+export function reachWorkers() {
+  const Real = globalThis.Blob;
+  if (!Real) return;
+  globalThis.Blob = new Proxy(Real, { construct(target, [parts, ...rest], made) {
+    const ours = Array.isArray(parts) && parts.some(p => typeof p === "string" && p.includes("__live."));
+    return Reflect.construct(target, [ours ? [APART, ...parts] : parts, ...rest], made === globalThis.Blob ? target : made);
+  } });
 }
 
 /** The names the builder replaces. */

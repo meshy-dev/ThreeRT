@@ -18,12 +18,13 @@ by the `claude` command, which has to be installed and signed in. Sliders, undo 
    and QE to fly. The game's own view is back on resume, or with the button.
 3. Click a rock, a crate, the lantern, a mushroom or the plant. Choose “only this one” or “all copies”.
 4. Write a note, such as “make the top flatter and mossy”, and press Enter.
-5. Move the sliders, undo (also Cmd+Z), write another note. Press `` ` `` to go on.
+5. Move the sliders, undo (also Cmd+Z), write another note. All of them work on the object that is selected. Press
+   `` ` `` to go on.
 
 A game of your own: `node cli/threert.ts edit play --project ../my-game`. A project without a `threert.json` opens in a
 browser page, and so does one that Vite builds or that draws with `WebGLRenderer`, and any other with `--web`. `--entry
-src/main.ts` names the first file where there is no page, `--html` the page where there are several, `--port` a fixed
-port, and `--no-open` leaves the browser alone.
+src/main.ts` names the first file where there is no page, `--assets` the folder that such a game loads its files from,
+`--html` the page where there are several, `--port` a fixed port, and `--no-open` leaves the browser alone.
 
 ## What a note can do
 
