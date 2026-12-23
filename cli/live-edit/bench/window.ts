@@ -125,7 +125,7 @@ await page("click", { button: "all" });
 await wait(150);
 const before = await looks(), crate = await write(notes.crate);
 assert.ok(crate.done?.changed);
-assert.deepEqual(changed(before, await looks()).filter(id => !id.startsWith("crate")), []);
+assert.deepEqual(changed(before, await looks()), Object.keys(before).filter(id => id.startsWith("crate")), "every crate and nothing else");
 ok("a skinned object in the middle of its clip, and all copies of a crate");
 
 const still = await looks();

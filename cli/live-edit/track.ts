@@ -14,6 +14,9 @@ export interface Asset {
   model(): Model;
   made?: boolean;
 }
+/** A mesh the game built in code: how often its geometry had been written when it was first drawn, and which one of the
+ *  meshes built the same way it is. */
+interface Handmade { ref: WeakRef<THREE.Mesh>; key: string; n: number; version: number }
 export interface Tag { asset: Asset; mesh?: number; primitive: number; node?: number; copy?: Copy }
 
 export const partId = (t: Tag) => `${t.node}/${t.primitive}`;
@@ -28,11 +31,22 @@ export class Tracker {
   readonly mixers = new Set<WeakRef<THREE.AnimationMixer>>();
   private readonly tags = new WeakMap<THREE.Object3D, Tag>();
   private readonly geometries = new WeakMap<THREE.BufferGeometry, Tag>();
-  /** Meshes the game built in code, in the order it added them. */
-  private readonly handmade: WeakRef<THREE.Mesh>[] = [];
+  /** The geometry as the game made it, for one that an edit made. */
+  original: (g: THREE.BufferGeometry) => THREE.BufferGeometry = g => g;
+  /** The meshes the game built in code, in the order they came on screen, and those not drawn yet. */
+  private handmade: Handmade[] = [];
+  private undrawn: WeakRef<THREE.Mesh>[] = [];
+  private readonly counts = new Map<string, number>();
+  private readonly prints = new WeakMap<THREE.BufferGeometry, { version: number; print: string }>();
   private readonly met = new WeakSet<THREE.Object3D>();
+  /** Everything in `met`, to look through. */
+  private everything: WeakRef<THREE.Mesh>[] = [];
+  /** Meshes met since somebody last asked. */
+  private newcomers: THREE.Mesh[] = [];
   private loading?: { asset: Asset };
   private cloning = 0;
+  /** Results of a bare copy(), which get their number once the game puts them somewhere. */
+  private readonly unnumbered = new WeakSet<THREE.Object3D>();
   private quiet = 0;
 
   tag(o: THREE.Object3D) { return this.tags.get(o); }
@@ -64,28 +78,57 @@ export class Tracker {
       this.hookLoader(proto);
     });
 
-    const objects = THREE.Object3D.prototype as any, { copy, add } = objects;
+    const objects = THREE.Object3D.prototype as any, { clone, copy, add } = objects;
+    // A mesh gets its geometry after Object3D.copy(), so a clone is only complete, and numbered, when clone() is over.
+    objects.clone = function (this: THREE.Object3D, recursive?: boolean) {
+      tracker.cloning++;
+      let made: THREE.Object3D;
+      try { made = clone.call(this, recursive); } finally { tracker.cloning--; }
+      if (!tracker.cloning && !tracker.quiet) tracker.numberClones(made);
+      return made;
+    };
     objects.copy = function (this: THREE.Object3D, source: THREE.Object3D, recursive?: boolean) {
       tracker.cloning++;
       try { copy.call(this, source, recursive); } finally { tracker.cloning--; }
       const tag = tracker.tags.get(source);
       // While the file is still loading, the clone belongs to another node than its original.
       if (tag && !tracker.quiet) tracker.tags.set(this, tag.copy ? { ...tag } : { ...tag, node: undefined });
-      if (!tracker.cloning && !tracker.quiet) tracker.numberClones(this);
+      if (!tracker.cloning && !tracker.quiet) tracker.unnumbered.add(this);
       return this;
     };
     objects.add = function (this: THREE.Object3D, ...children: THREE.Object3D[]) {
       const result = add.apply(this, children);
-      if (!tracker.quiet && !tracker.loading) for (const c of children) c?.traverse?.(o => tracker.adopt(o));
+      if (!tracker.quiet && !tracker.loading && !tracker.cloning) for (const c of children) c?.traverse?.(o => tracker.adopt(o));
       return result;
     };
     const geometry = THREE.BufferGeometry.prototype as any, copyGeometry = geometry.copy;
     geometry.copy = function (this: THREE.BufferGeometry, source: THREE.BufferGeometry) {
       const tag = tracker.geometries.get(source);
       if (tag && !tracker.quiet) tracker.geometries.set(this, tag);
-      return copyGeometry.call(this, source);
+      // The copy of an edited shape starts from the unedited one, and gets the edit when it is drawn.
+      return copyGeometry.call(this, tracker.quiet ? source : tracker.original(source));
     };
   }
+
+  /** An edited geometry stands for the one it was made from: a mesh the game puts it on is a copy too. */
+  follow(edited: THREE.BufferGeometry, from: THREE.BufferGeometry) {
+    const tag = this.geometries.get(from);
+    if (tag) this.geometries.set(edited, tag);
+  }
+
+  private meet(mesh: THREE.Mesh) {
+    if (this.met.has(mesh)) return;
+    this.met.add(mesh);
+    this.everything.push(new WeakRef(mesh));
+    this.newcomers.push(mesh);
+    if (this.everything.length > 2048 && Math.log2(this.everything.length) % 1 === 0) this.everything = this.everything.filter(r => r.deref());
+  }
+
+  /** Every mesh the game has put anywhere and still holds. */
+  *meshes(): Generator<THREE.Mesh> { for (const r of this.everything) { const m = r.deref(); if (m) yield m; } }
+
+  /** The meshes that are new since the last call. */
+  fresh(): THREE.Mesh[] { return this.newcomers.splice(0); }
 
   private hookLoader(proto: any) {
     const tracker = this, { load, parse } = proto;
@@ -96,7 +139,9 @@ export class Tracker {
       return load.call(own, url, ...rest);
     };
     const plugin = (parser: any) => {
-      const { asset } = tracker.loading!, get = parser.getDependency, done = new Map<string, Promise<any>>();
+      // The plugin stays on a loader that goes on to load something else.
+      if (!tracker.loading) return { name: "THREERT_live_edit" };
+      const { asset } = tracker.loading, get = parser.getDependency, done = new Map<string, Promise<any>>();
       parser.getDependency = function (type: string, index: number) {
         const result = get.call(this, type, index);
         if (type !== "mesh" && type !== "node") return result;
@@ -154,12 +199,12 @@ export class Tracker {
   }
 
   /** Makes one copy of everything under the roots that came from this asset and has no number yet. */
-  private number(asset: Asset, roots: THREE.Object3D[]) {
-    const copy: Copy = { id: `${asset.name}#${asset.copies.length + 1}`, asset, root: new WeakRef(roots[0]), meshes: new Map() };
+  private number(asset: Asset, roots: THREE.Object3D[], n = asset.copies.length + 1) {
+    const copy: Copy = { id: `${asset.name}#${n}`, asset, root: new WeakRef(roots[0]), meshes: new Map() };
     for (const root of roots) root.traverse(o => {
       const t = this.tags.get(o);
       if (t?.asset !== asset || !isMesh(o)) return;
-      this.met.add(o);
+      this.meet(o);
       this.tags.set(o, { ...t, copy });
       copy.meshes.set(partId(t), new WeakRef(o));
       const known = this.geometries.get(o.geometry);
@@ -182,7 +227,7 @@ export class Tracker {
         t.asset.copies.push(copy);
         fresh.set(t.copy, copy);
       }
-      this.met.add(o);
+      this.meet(o);
       this.tags.set(o, { ...t, copy });
       copy.meshes.set(partId(t), new WeakRef(o));
     });
@@ -191,17 +236,14 @@ export class Tracker {
 
   /** A mesh the game made itself: around a loaded geometry, or from scratch. */
   private adopt(o: THREE.Object3D) {
+    if (this.unnumbered.delete(o)) this.numberClones(o);
     if (!isMesh(o) || this.met.has(o)) return;
-    this.met.add(o);
+    this.meet(o);
     const known = this.geometries.get(o.geometry);
     if (known && !this.tags.has(o)) {
       this.tags.set(o, { ...known });
       this.number(known.asset, [o]);
-    } else if (!known) {
-      this.handmade.push(new WeakRef(o));
-      // Edits of such meshes exist already: see whether this is one of them.
-      if (this.wanted.size) this.claim(o);
-    }
+    } else if (!known) this.undrawn.push(new WeakRef(o));
   }
 
   // ------------------------------------------------------------------------------------------ meshes made in code
@@ -209,17 +251,49 @@ export class Tracker {
   /** Fingerprints of code-built meshes that have edits, with their saved source files. */
   readonly wanted = new Map<string, Uint8Array>();
 
-  private claim(mesh: THREE.Mesh) {
-    const key = madeKey(mesh), bytes = this.wanted.get(key);
-    if (bytes) this.register(mesh, key, bytes);
+  /** Has to run before a scene is drawn. By then the game has shaped and named what it built, so the same mesh gets the
+   *  same key and number on every launch, and the edits it has. */
+  settle(scene: THREE.Object3D) {
+    if (!this.undrawn.length) return;
+    this.undrawn = this.undrawn.filter(ref => {
+      const mesh = ref.deref();
+      if (mesh && !within(mesh, scene)) return true;
+      if (mesh) this.count(mesh);
+      return false;
+    });
   }
 
-  /** Makes assets of the code-built meshes with edits. Call it when `wanted` has changed. */
-  claimAll() {
-    for (const ref of this.handmade) { const m = ref.deref(); if (m && !this.tags.has(m)) this.claim(m); }
+  private count(mesh: THREE.Mesh): Handmade | undefined {
+    if (this.tags.has(mesh) || !mesh.geometry.getAttribute("position")?.count) return;
+    const key = this.madeKey(mesh), n = (this.counts.get(key) ?? 0) + 1, version = versionOf(mesh), made = { ref: new WeakRef(mesh), key, n, version };
+    this.counts.set(key, n);
+    this.handmade.push(made);
+    if (this.handmade.length > 2048 && Math.log2(this.handmade.length) % 1 === 0) this.handmade = this.handmade.filter(h => h.ref.deref());
+    const bytes = this.wanted.get(key);
+    if (bytes) this.register(mesh, key, bytes, n);
+    return made;
   }
 
-  private register(mesh: THREE.Mesh, key: string, bytes: Uint8Array) {
+  private entry(mesh: THREE.Mesh) { return this.handmade.find(h => h.ref.deref() === mesh); }
+
+  /** Whether the game has changed the shape of a mesh it built since it first drew it. */
+  reshaped(mesh: THREE.Mesh): boolean { const h = this.entry(mesh); return !!h && versionOf(mesh) > h.version; }
+
+  /** The code-built meshes with edits that have not turned up. */
+  missing(): string[] { return [...this.wanted.keys()].filter(k => !this.assets.has(k)); }
+
+  private madeKey(mesh: THREE.Mesh): string {
+    const g = mesh.geometry, version = versionOf(mesh), known = this.prints.get(g), position = g.getAttribute("position");
+    let print = known && known.version === version ? known.print : "";
+    if (!print) {
+      const { array } = position as THREE.BufferAttribute & { array: Float32Array };
+      print = array ? fingerprint(new Uint8Array(array.buffer, array.byteOffset, array.byteLength)) : g.type;
+      this.prints.set(g, { version, print });
+    }
+    return `code:${(mesh.name || g.type).replace(/[^\w-]+/g, "_")}-${print}`;
+  }
+
+  private register(mesh: THREE.Mesh, key: string, bytes: Uint8Array, n: number) {
     let asset = this.assets.get(key);
     if (!asset) {
       const name = (mesh.name || mesh.geometry.type.replace(/Geometry$/, "") || "Object").replace(/[^\w -]/g, "");
@@ -228,27 +302,31 @@ export class Tracker {
       this.assets.set(key, asset);
     }
     this.tags.set(mesh, { asset, mesh: 0, primitive: 0, node: 0 });
-    this.number(asset, [mesh]);
+    this.number(asset, [mesh], n);
   }
 
   /** Turns a code-built mesh into an asset, with every other mesh that was built the same way as its copies. */
   adoptMade(mesh: THREE.Mesh, save: (mesh: THREE.Mesh) => Uint8Array): Tag | undefined {
-    const key = madeKey(mesh), bytes = save(mesh);
-    for (const ref of this.handmade) {
-      const m = ref.deref();
-      if (m && !this.tags.has(m) && (m === mesh || madeKey(m) === key)) this.register(m, key, bytes);
+    const own = this.entry(mesh) ?? this.count(mesh);
+    if (own && !this.tags.has(mesh)) {
+      const bytes = this.wanted.get(own.key) ?? save(mesh);
+      this.wanted.set(own.key, bytes);
+      for (const h of this.handmade) {
+        const m = h.key === own.key && h.ref.deref();
+        if (m && !this.tags.has(m)) this.register(m, h.key, bytes, h.n);
+      }
     }
-    if (!this.tags.has(mesh)) this.register(mesh, key, bytes);
-    this.wanted.set(key, bytes);
     return this.tags.get(mesh);
   }
 }
 
-function madeKey(mesh: THREE.Mesh): string {
-  const g = mesh.geometry as THREE.BufferGeometry & { parameters?: object };
-  const position = g.getAttribute("position");
-  const shape = fingerprint(new Uint8Array(position.array.buffer, position.array.byteOffset, position.array.byteLength));
-  return `code:${(mesh.name || g.type).replace(/[^\w-]+/g, "_")}-${shape}`;
+/** Every write to a vertex buffer raises its version. */
+const versionOf = (mesh: THREE.Mesh) => { const p = mesh.geometry.getAttribute("position") as any; return (p?.data ?? p)?.version ?? 0; };
+
+/** Whether an object is a scene's, however deep. */
+export function within(o: THREE.Object3D, scene: THREE.Object3D): boolean {
+  for (let at: THREE.Object3D | null = o; at; at = at.parent) if (at === scene) return true;
+  return false;
 }
 
 /** 64 bits of FNV-1a, enough to tell the objects of one game apart. */

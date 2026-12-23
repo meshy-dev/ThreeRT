@@ -14,13 +14,20 @@ type Mat = ArrayLike<number>; // column-major 4 x 4, as in glTF and three.js
 export interface Attribute { name: string; array: Float32Array; size: number; normalized?: boolean; integer?: "u8" | "u16" }
 export interface Look {
   color: Vec3; alpha: number; roughness: number; metalness: number; emissive: Vec3; glow: number;
-  textured: boolean; name: string;
+  textured: boolean; /** Shine and metal come from a texture. */ shineTextured?: boolean; name: string;
 }
 export interface Part {
   id: string; name: string; node: number; mesh: number; primitive: number; material: number;
   /** From the vertex data's own space to the asset's. */
   toAsset: number[];
   skinned: boolean;
+  /** Bones move it: the nodes at the top of their skeleton, and the space those stand in, from there to the asset's. */
+  bones?: { tops: number[]; frame: number[] };
+  /** The file's animation turns or moves its node. */
+  hinged?: boolean;
+  /** How far the whole animated object has been scaled, in the asset's space. The vertices here include it. A game or a
+   *  file has to put it above the skeleton instead (`unstretched`), or the joints would stay behind. */
+  stretch?: number[];
   position: Float32Array; normal: Float32Array; tangent?: Float32Array;
   /** RGBA, linear. Absent: white. */
   color?: Float32Array;
@@ -43,6 +50,9 @@ export function multiply(a: Mat, b: Mat): number[] {
   }
   return out;
 }
+
+/** How much a matrix enlarges a volume. Negative: it also mirrors. */
+const volume = (m: Mat) => m[0] * (m[5] * m[10] - m[9] * m[6]) - m[4] * (m[1] * m[10] - m[9] * m[2]) + m[8] * (m[1] * m[6] - m[5] * m[2]);
 
 /** The inverse of an affine matrix. */
 export function invert(m: Mat): number[] {
@@ -116,7 +126,7 @@ function look(material: GltfMaterial | undefined, name: string): Look {
     color: [r, g, b], alpha: a, roughness: p.roughnessFactor ?? 1, metalness: p.metallicFactor ?? 1,
     emissive: (material?.emissiveFactor ?? [0, 0, 0]) as Vec3,
     glow: material?.extensions?.KHR_materials_emissive_strength?.emissiveStrength ?? 1,
-    textured: !!p.baseColorTexture, name: material?.name ?? name,
+    textured: !!p.baseColorTexture, ...(p.metallicRoughnessTexture ? { shineTextured: true } : {}), name: material?.name ?? name,
   };
 }
 
@@ -133,6 +143,14 @@ export function loadModel(source: Uint8Array | Glb): Model {
     for (const child of nodes[index].children ?? []) place(child, m);
   };
   for (const s of json.scenes ?? []) for (const n of s.nodes ?? []) place(n, IDENTITY);
+  const parent = new Map(nodes.flatMap((n, i) => (n.children ?? []).map(c => [c, i] as const))), joints = new Map<number, number>();
+  for (const [i, s] of (json.skins ?? []).entries()) for (const j of s.joints) joints.set(j, i);
+  const above = (node: number) => { const out = [node]; for (let at = parent.get(node); at !== undefined && !out.includes(at); at = parent.get(at)) out.push(at); return out; };
+  const bonesOf = (skin: number): Part["bones"] => {
+    const tops = [...new Set(json.skins![skin].joints.map(j => above(j).findLast(n => joints.has(n))!))], [over] = tops.map(t => parent.get(t));
+    if (tops.every(t => parent.get(t) === over)) return { tops, frame: over === undefined ? IDENTITY : world.get(over) ?? IDENTITY };
+  };
+  const moving = new Set((json.animations as { channels?: { target?: { node?: number } }[] }[] | undefined ?? []).flatMap(a => a.channels ?? []).map(c => c.target?.node));
   const names = new Map<string, number>();
   for (const [index, node] of nodes.entries()) {
     if (node.mesh === undefined || !world.has(index)) continue;
@@ -149,19 +167,23 @@ export function loadModel(source: Uint8Array | Glb): Model {
       toAsset = skin.inverseBindMatrices === undefined ? joint
         : multiply(joint, readFloats(glb, skin.inverseBindMatrices).array.subarray(0, 16));
     }
+    const carrier = node.skin ?? joints.get(above(index).find(n => joints.has(n)) ?? -1), bones = carrier === undefined ? undefined : bonesOf(carrier);
+    const more = { ...(bones ? { bones } : {}), ...(!bones && !skin && above(index).some(n => moving.has(n)) ? { hinged: true } : {}) };
     for (const [primitive, p] of mesh.primitives.entries()) {
       const why = (p.mode ?? 4) !== 4 ? "is not made of triangles"
         : p.extensions?.[DRACO] ? "is Draco-compressed"
         : json.extensionsRequired?.some(e => /meshopt/.test(e)) ? "is meshopt-compressed"
-        : p.attributes.POSITION === undefined ? "has no positions" : undefined;
+        : p.attributes.POSITION === undefined ? "has no positions"
+        : !volume(toAsset) ? "is scaled to nothing" : undefined;
       if (why) { model.skipped.push(`${name} ${why}`); continue; }
-      model.parts.push(readPart(glb, { name, node: index, mesh: node.mesh, primitive, toAsset, skinned: !!skin }));
+      // One mesh that can't be read must not keep the others from being edited.
+      try { model.parts.push(readPart(glb, { name, node: index, mesh: node.mesh, primitive, toAsset, skinned: !!skin, ...more })); } catch (e) { model.skipped.push(`${name} can't be read (${(e as Error).message})`); }
     }
   }
   return model;
 }
 
-function readPart(glb: Glb, at: Pick<Part, "name" | "node" | "mesh" | "primitive" | "toAsset" | "skinned">): Part {
+function readPart(glb: Glb, at: Pick<Part, "name" | "node" | "mesh" | "primitive" | "toAsset" | "skinned" | "bones" | "hinged">): Part {
   const p = glb.json.meshes![at.mesh].primitives[at.primitive];
   const position = readFloats(glb, p.attributes.POSITION).array, count = position.length / 3;
   const index = p.indices === undefined ? Uint32Array.from({ length: count }, (_, i) => i)
@@ -212,6 +234,38 @@ function faceNormals(p: Float32Array, index: Uint32Array): Float32Array {
 
 const sameLook = (a: Look, b: Look) => a === b || JSON.stringify(a) === JSON.stringify(b);
 
+/** The scale of a whole animated object as a matrix for right above its skeleton's top bones. */
+export const aboveBones = (part: Part): number[] | undefined => part.stretch && part.bones && multiply(multiply(invert(part.bones.frame), part.stretch), part.bones.frame);
+
+/** A part as it has to be under a skeleton that carries its `stretch`. `was` is the part before any edit: what only the
+ *  scale has changed is then the same data as there. */
+export function unstretched(part: Part, was: Part): Part {
+  if (!part.stretch) return part;
+  const m = multiply(multiply(invert(part.toAsset), invert(part.stretch)), part.toAsset), { position } = part, out = new Float32Array(position.length);
+  let same = out.length === was.position.length;
+  for (let i = 0; i < out.length; i += 3) for (let k = 0; k < 3; k++) {
+    const v = m[k] * position[i] + m[4 + k] * position[i + 1] + m[8 + k] * position[i + 2] + m[12 + k], old = was.position[i + k];
+    out[i + k] = Math.abs(v - old) <= 2e-6 * (Math.abs(old) + 1e-2) ? old : v;
+    same &&= out[i + k] === old;
+  }
+  // Skinning takes directions through the bones as they are. A rigid part on a bone gets proper normals.
+  const direct = (list: Float32Array, size: number, unit = true, matrix = (k: number, j: number) => m[j * 4 + k]) => {
+    const to = list.slice();
+    for (let i = 0; i < to.length; i += size) {
+      const v = [0, 1, 2].map(k => matrix(k, 0) * list[i] + matrix(k, 1) * list[i + 1] + matrix(k, 2) * list[i + 2]) as Vec3;
+      to.set(unit ? normalize(v) : v, i);
+    }
+    return to;
+  };
+  const back = part.skinned ? undefined : invert(m), normals = back ? (k: number, j: number) => back[k * 4 + j] : undefined;
+  return {
+    ...part, position: same ? was.position : out,
+    normal: same && part.index === was.index ? was.normal : direct(part.normal, 3, true, normals),
+    ...(part.tangent ? { tangent: same && part.index === was.index ? was.tangent : direct(part.tangent, 4) } : {}),
+    targets: part.targets.map((t, i) => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, same ? was.targets[i][k] : direct(v, 3, false)]))),
+  };
+}
+
 /** The source file with the edited parts in place of the originals. Everything else stays as it was. */
 export function saveModel(source: Uint8Array, before: Model, after: Model, version?: Record<string, unknown>): Uint8Array {
   const glb = readGLB(source), w = new GlbWriter(glb), { json } = w;
@@ -219,7 +273,17 @@ export function saveModel(source: Uint8Array, before: Model, after: Model, versi
   // A mesh or material that something unedited also uses must keep its old form.
   const meshUsers = new Map<number, number>(), newMesh = new Map<number, number>(), newMaterial = new Map<string, number>();
   for (const n of json.nodes ?? []) if (n.mesh !== undefined) meshUsers.set(n.mesh, (meshUsers.get(n.mesh) ?? 0) + 1);
-  for (const part of changed) {
+  const scaled = new Set<number>();
+  for (const edited of changed) {
+    const was = before.parts.find(p => p.id === edited.id)!, part = unstretched(edited, was), matrix = aboveBones(edited);
+    if (matrix && !scaled.has(part.bones!.tops[0])) {
+      const { tops } = part.bones!, wrapper = json.nodes!.push({ name: "Scale", matrix, children: tops }) - 1;
+      for (const list of [...json.nodes!.slice(0, wrapper).map(n => n.children), ...(json.scenes ?? []).map(n => n.nodes)]) {
+        const at = list?.indexOf(tops[0]) ?? -1;
+        if (at >= 0) list!.splice(0, list!.length, ...list!.flatMap((n, i) => i === at ? [wrapper] : tops.includes(n) ? [] : [n]));
+      }
+      for (const t of tops) scaled.add(t);
+    }
     let mesh = newMesh.get(part.node);
     if (mesh === undefined) {
       mesh = part.mesh;
@@ -230,7 +294,7 @@ export function saveModel(source: Uint8Array, before: Model, after: Model, versi
       }
       newMesh.set(part.node, mesh);
     }
-    const target = json.meshes![mesh].primitives[part.primitive], was = before.parts.find(p => p.id === part.id)!;
+    const target = json.meshes![mesh].primitives[part.primitive];
     writeSurface(w, target, part, was);
     if (!sameLook(part.look, was.look) || (part.color && !was.color && part.material < 0)) {
       const key = part.material + JSON.stringify(part.look);
@@ -296,7 +360,7 @@ function writeLook(json: Glb["json"], m: GltfMaterial, now: Look, was: Look) {
 // ------------------------------------------------------------------------------------------------ the body
 
 /** One part inside a Body. `point[v]` is the joined point that vertex v stands on. */
-export interface Limb { part: Part; point: Uint32Array; moved: boolean; painted: boolean }
+export interface Limb { part: Part; point: Uint32Array; moved: boolean; painted: boolean; /** Its node mirrors it, so its faces are wound the other way round. */ mirrored: boolean }
 export interface Bounds { min: Vec3; max: Vec3 }
 
 export class Body {
@@ -308,7 +372,7 @@ export class Body {
   private frame = IDENTITY;
 
   constructor(model: Model) {
-    this.limbs = model.parts.map(part => ({ part: { ...part, look: { ...part.look } }, point: new Uint32Array(0), moved: false, painted: false }));
+    this.limbs = model.parts.map(part => ({ part: { ...part, look: { ...part.look } }, point: new Uint32Array(0), moved: false, painted: false, mirrored: volume(part.toAsset) < 0 }));
     this.join();
   }
 
@@ -360,6 +424,18 @@ export class Body {
   get count() { return this.p.length / 3; }
   get triangles() { return this.limbs.reduce((n, l) => n + l.part.index.length / 3, 0); }
 
+  /** Notes that whole parts were scaled by k = [x, y, z] around a point. The points have been moved already: this is
+   *  for what else hangs on their size. `whole`: the whole object, so its skeleton can grow along. */
+  scaled(limbs: Limb[], k: Vec3, around: Vec3, whole: boolean) {
+    const [x, y, z] = k, [a, b, c] = around, back = invert(this.frame);
+    const m = multiply(multiply(back, [x, 0, 0, 0, 0, y, 0, 0, 0, 0, z, 0, a * (1 - x), b * (1 - y), c * (1 - z), 1]), this.frame);
+    for (const { part } of limbs) {
+      if (whole && part.bones) part.stretch = multiply(m, part.stretch ?? IDENTITY);
+      const own = multiply(multiply(invert(part.toAsset), m), part.toAsset);
+      part.targets = part.targets.map(t => !t.POSITION ? t : { ...t, POSITION: t.POSITION.map((_, i, all) => { const at = i - i % 3, r = i % 3; return own[r] * all[at] + own[4 + r] * all[at + 1] + own[8 + r] * all[at + 2]; }) });
+    }
+  }
+
   /** Marks the limbs that own a point with some weight as reshaped. */
   touch(weight?: ArrayLike<number>) {
     this.n = undefined;
@@ -371,9 +447,10 @@ export class Body {
   normals(): Float64Array {
     if (this.n) return this.n;
     const { p } = this, n = new Float64Array(p.length);
-    for (const { part, point } of this.limbs) {
+    for (const { part, point, mirrored } of this.limbs) {
+      const [second, third] = mirrored ? [2, 1] : [1, 2];
       for (let t = 0; t < part.index.length; t += 3) {
-        addFaceNormal(p, n, point[part.index[t]] * 3, point[part.index[t + 1]] * 3, point[part.index[t + 2]] * 3);
+        addFaceNormal(p, n, point[part.index[t]] * 3, point[part.index[t + second]] * 3, point[part.index[t + third]] * 3);
       }
     }
     for (let i = 0; i < n.length; i += 3) {
@@ -433,15 +510,15 @@ export class Body {
   }
 
   /**
-   * Splits edges longer than `longest` where the mask is set, until none is left or the body has `most` triangles.
+   * Splits edges longer than `longest` where the mask is set, until none is left or `most` triangles have come on top.
    * Every split is decided by an edge's two points alone, so the faces on both sides of a seam split alike
    * and no gap opens. (Conforming refinement by edge marking: Bank, Sherman and Weiser, "Refinement algorithms and
    * data structures for regular local mesh refinement", 1983.)
    */
   refine(longest: number, mask?: ArrayLike<number>, most = 60000, rounds = 8): boolean {
-    const limit = longest * longest;
+    const limit = longest * longest, end = this.triangles + most;
     let changed = false;
-    for (let round = 0; round < rounds && this.triangles < most; round++) {
+    for (let round = 0; round < rounds && this.triangles < end; round++) {
       const { p } = this, count = this.count;
       const split = new Map<number, number>();
       const key = (a: number, b: number) => a < b ? a * count + b : b * count + a;
@@ -695,6 +772,8 @@ class PointTable {
     this.slots = new Int32Array(size).fill(-1);
     this.keys = new Float64Array(size * 3);
   }
+  /** (Teschner, Heidelberger, Müller, Pomeranets and Gross, "Optimized Spatial Hashing for Collision Detection of
+   *  Deformable Objects", 2003: the three primes.) */
   find(x: number, y: number, z: number, next: number): number {
     const last = this.slots.length - 1;
     let i = (Math.imul(x, 73856093) ^ Math.imul(y, 19349663) ^ Math.imul(z, 83492791)) & last;

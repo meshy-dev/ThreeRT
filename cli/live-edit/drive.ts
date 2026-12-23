@@ -17,6 +17,7 @@ export class Driver {
   private readonly times: [number, number][] = [];
   /** What the renderer said about itself at the frames a test asked for. */
   private readonly kept: unknown[] = [];
+  private heard: Record<string, number> = {};
   private held?: { left: number; acts: Act[] };
 
   constructor(live: LiveEdit, test: TestRun = {}) { this.live = live; this.test = test; }
@@ -78,6 +79,16 @@ export class Driver {
       case "call": return (globalThis as any).game[a.name](...a.args ?? []);
       case "clock": return { ...live.clock.snapshot(), paused: live.clock.paused, real: performance.now() };
       case "frames": return new Promise(done => { const from = performance.now(); let n = 0; const count = () => { if (++n < 30) live.nextFrame(count); else done((n - 1) / (performance.now() - from) * 1000); }; live.nextFrame(count); });
+      case "listen": {
+        // Counts what reaches the game: these listeners come after the tool's.
+        this.heard = {};
+        // Without a window nothing can hold the pointer, so this says yes in its place.
+        sys().setCursorGrab ??= (on: boolean) => { if (on) queueMicrotask(() => sys().pointerLockChanged(true)); };
+        for (const type of ["keydown", "keyup", "pointerdown", "pointermove", "pointerup", "mousedown", "mouseup", "click", "wheel"]) window.addEventListener(type, () => { this.heard[type] = (this.heard[type] ?? 0) + 1; }, true);
+        return;
+      }
+      case "heard": return { ...this.heard, locked: !!document.pointerLockElement };
+      case "lock": return (live.stage.view!.renderer.domElement as HTMLElement).requestPointerLock();
       case "rows": return live.rows;
       case "panel": return { html: live.panel.root.outerHTML.length, text: live.panel.root.textContent };
       case "times": return this.times;
@@ -132,7 +143,8 @@ export class Driver {
         id: c.id, meshes: [...c.meshes].map(([part, ref]) => {
           const m = ref.deref(), material = m?.material as THREE.MeshStandardMaterial | undefined, g = m?.geometry;
           return m && { part, vertices: g!.attributes.position.count, position: print(g!.attributes.position as THREE.BufferAttribute), normal: print(g!.attributes.normal as THREE.BufferAttribute), color: print(g!.attributes.color as THREE.BufferAttribute),
-            index: print(g!.index), attributes: Object.keys(g!.attributes), uuid: g!.uuid, geometry: g!.id, material: material?.uuid, base: material?.color?.getHexString(), roughness: material?.roughness, metalness: material?.metalness };
+            index: print(g!.index), attributes: Object.keys(g!.attributes), uuid: g!.uuid, geometry: g!.id, material: material?.uuid, base: material?.color?.getHexString(), roughness: material?.roughness, metalness: material?.metalness,
+            glow: [material?.emissive?.getHexString(), material?.emissiveIntensity], tangent: print(g!.attributes.tangent as THREE.BufferAttribute), bones: (m as unknown as THREE.SkinnedMesh).skeleton?.bones[0].matrix.elements.map(v => Math.round(v * 1e5)) };
         }),
       })),
     }));

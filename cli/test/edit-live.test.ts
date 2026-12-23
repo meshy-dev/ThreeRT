@@ -1,13 +1,15 @@
 // The live editor in a real running game, without a window. Needs the native desktop host: build it once as
 // cli/live-edit/README.md says, or name it in THREERT_HYBRID_HOST. Without one these tests are skipped.
 import assert from "node:assert/strict";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { test, before, after, afterEach } from "node:test";
 import { buildLive, type LiveBuild } from "../src/edit-build.ts";
 import { LimitError, Recorded } from "../src/edit-claude.ts";
 import { noteWriter } from "../src/edit-llm.ts";
+import { loadModel } from "../src/edit-model.ts";
+import { OPERATIONS } from "../src/edit-ops.ts";
 import { Session, type NoteWriter, type Timing } from "../src/edit-play.ts";
 import type { Plan } from "../src/edit-plan.ts";
 import type { TestRun } from "../live-edit/messages.ts";
@@ -140,6 +142,76 @@ test("a key let go during the pause counts as let go", { skip, timeout: 110000 }
   same(plain, paused, "let go during the pause");
 });
 
+test("while paused the game hears nothing, and a locked pointer is free", { skip, timeout: 110000 }, async () => {
+  const s = await play(yard);
+  await drawn(s);
+  await s.do("listen");
+  await s.do("key", { code: "KeyQ", down: true });
+  await s.do("lock");
+  await s.do("key", { code: "KeyQ", down: false });
+  await until(s, async () => (await s.do("heard")).keyup === 1, "a key that reaches the running game");
+  assert.ok((await s.do("heard")).locked, "the pointer is locked");
+  await s.do("pause");
+  const before = await s.do("heard"), game = await s.do("game");
+  assert.equal(before.locked, false);
+  // A movement key that stays down until after the resume, a jump, and a click into the game.
+  await s.do("key", { code: "KeyA", down: true });
+  for (const down of [true, false]) await s.do("key", { code: "Space", key: " ", down });
+  for (const [type, buttons] of [["pointermove", 0], ["pointerdown", 1], ["pointerup", 0]]) await s.do("pointer", { type, x: 200, y: 150, buttons });
+  await new Promise(r => setTimeout(r, 200));
+  assert.deepEqual(await s.do("heard"), before);
+  assert.deepEqual(await s.do("game"), game);
+  await s.do("resume");
+  assert.deepEqual(await s.do("heard"), { ...before, locked: true }, "nothing is caught up on, and the pointer is locked again");
+  await end(s);
+});
+
+test("the game and the command line build the same mesh", { skip, timeout: 110000 }, async () => {
+  const { fingerprint } = await import("../live-edit/" + "track.ts") as { fingerprint(b: Uint8Array): string }, print = (a: Float32Array) => fingerprint(new Uint8Array(a.buffer, a.byteOffset, a.byteLength));
+  const some: Record<string, object> = { scale: { size: 1.3, height: 1.2 }, recolor: { color: "#aa3311" }, shade: { lightness: -0.3 }, push: { where: "top" }, glow: { strength: 3 } };
+  const ops = Object.keys(OPERATIONS), step = (op: string) => ({ op, ...some[op] }), plans = Object.fromEntries([...ops, "all"].map(op => [op, { add: op === "all" ? ops.map(step) : [step(op)] }]));
+  const s = await play(yard, plans);
+  await drawn(s);
+  await s.do("pause");
+  for (const [object, copy] of [["sprout", "sprout#1"], ["lantern", "lantern#1"]]) {
+    const { key } = await pick(s, object, 0.2, copy);
+    for (const op of [...ops, "all"]) {
+      await note(s, op);
+      const shown = (await s.do("scene") as Scene).find(a => a.key === key)!.copies[0].meshes as { part: string; position: string; normal: string; color: string }[];
+      const file = loadModel(new Uint8Array(readFileSync(s.store.export(key, join(dir, "same"))[0].path)));
+      for (const m of shown) {
+        const p = file.parts.find(p => p.id === m.part)!;
+        assert.deepEqual([m.position, m.normal, p.color ? m.color : ""], [print(p.position), print(p.normal), p.color ? print(p.color) : ""], `${op} on ${p.name}`);
+      }
+      const back = s.next("shown");
+      await s.do("undo");
+      await back;
+    }
+  }
+  await end(s);
+});
+
+test("notes written without waiting apply in order, and another object's note does not wait", { skip, timeout: 110000 }, async () => {
+  const { plan } = hand({ moss: MOSS, less: { change: [{ step: "cover1", amount: 0.3 }] }, red: { add: [{ op: "recolor", color: "#c02020" }] } }), over: string[] = [];
+  const s = await play(yard, { close() {}, async plan(ask, on) {
+    if (ask.note === "less") assert.equal(ask.store.get(ask.key).steps.length, 1, "the model hears of the moss");
+    if (ask.note === "moss") await new Promise(r => setTimeout(r, 600));
+    return plan(ask, on);
+  } });
+  await drawn(s);
+  await s.do("pause");
+  s.on("noted", (n: { note: number; error?: string }) => over.push(n.error ?? String(n.note)));
+  const { key } = await pick(s, "rock-a", 0.2, "rock#1");
+  for (const text of ["moss", "less"]) await s.do("note", { text });
+  await pick(s, "lantern", 0.2, "lantern#1");
+  await s.do("note", { text: "red" });
+  await until(s, async () => over.length === 3, "all three answers");
+  assert.deepEqual(over, ["3", "1", "2"]);
+  assert.deepEqual([s.store.get(key).version, s.store.get(key).steps.map(x => x.values.amount)], [2, [0.3]]);
+  await until(s, async () => (await s.do("rows")).every((r: { busy?: boolean }) => !r.busy), "all three on screen");
+  await end(s);
+});
+
 test("a pause in the middle of a compile, and a compile in the middle of a pause", { skip, timeout: 110000 }, async () => {
   const glow: Plan = { add: [{ op: "glow", color: "#40ff80", strength: 6 }, { op: "finish", shine: 0.9, metal: 1 }] };
   // The game compiles the trophy's shader ahead of time, over several frames, and then shows it. The system keeps
@@ -173,7 +245,7 @@ test("a pause in the middle of a compile, and a compile in the middle of a pause
 });
 
 test("only this one, or all copies; undo and restart bring back exactly what was there", { skip, timeout: 110000 }, async () => {
-  let s = await play(yard, { flat: FLAT, moss: MOSS, less: { change: [{ step: "cover1", amount: 0.3 }] } });
+  let s = await play(yard, { flat: FLAT, moss: { add: [...MOSS.add!, { op: "glow", color: "#40ff80", strength: 3 }] }, less: { change: [{ step: "cover1", amount: 0.3 }] } });
   await drawn(s);
   await s.do("pause");
   const first = await s.do("scene") as Scene;
@@ -258,10 +330,11 @@ test("a skinned object edited mid-clip keeps its pose and the clip's time", { sk
   await until(s, async () => (await s.do("clock")).paused, "the pause");
   const was = await s.do("game");
   assert.ok(was.clip > 0.5 && was.bones.some((b: number[]) => Math.abs(b[2]) > 0.02), "the clip is under way");
-  await pick(s, "sprout", 0.3, "sprout#1");
+  const { clicked } = await pick(s, "sprout", 0.3, "sprout#1");
   await note(s, "blue");
-  const now = await s.do("game");
+  const now = await s.do("game"), taller = (await pick(s, "sprout", 0.3, "sprout#1")).clicked.size[1] / clicked.size[1];
   assert.deepEqual([now.clip, now.bones], [was.clip, was.bones]);
+  assert.ok(Math.abs(taller - 1.5) < 0.02, `in this pose it is ${taller} times as tall`);
   await s.do("resume");
   await new Promise(r => setTimeout(r, 300));
   assert.ok((await s.do("game")).clip > was.clip);

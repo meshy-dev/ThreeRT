@@ -4,6 +4,8 @@ import type { Place, Slider, Step } from "../src/edit-plan.ts";
 /** An asset's list as the game should show it. */
 export interface AssetState {
   key: string; steps: Step[]; sliders: Slider[]; undo: boolean; redo: boolean;
+  /** The version in force, 0 for the source as it is. */
+  version: number;
   /** The source file of a mesh that the game builds in code, in base64. */
   made?: string;
 }
@@ -11,10 +13,13 @@ export interface AssetState {
 export interface Clicked {
   part?: string; height: number; facing: "top" | "side" | "bottom"; size: [number, number, number];
   textured: boolean; animated: boolean; copy: string; copies: number;
+  /** The game draws this many as one object, so they can only change together. */
+  together?: number;
 }
 
 export type ToGame =
-  | { t: "hello"; assets: AssetState[]; test?: TestRun }
+  /** `problems`: edits that can't be read. */
+  | { t: "hello"; assets: AssetState[]; problems?: string[]; test?: TestRun }
   /** The list has changed. `note` or `ask` names the request this answers. */
   | { t: "state"; state: AssetState; note?: number; said?: string; warnings?: string[]; cannot?: string; from?: string }
   | { t: "failed"; note?: number; message: string }
@@ -28,9 +33,9 @@ export type ToTool =
   | { t: "set"; key: string; step: string; param: string; value: number; at: number }
   | { t: "undo" | "redo"; key: string; at: number }
   | { t: "made"; key: string; name: string; glb: string }
-  /** The edit is on screen, or it could not be shown and must be taken back. */
+  /** The edit is on screen, or this version could not be shown. */
   | { t: "shown"; key: string; note?: number; received: number; applied: number; frame: number; build: number; stats?: object }
-  | { t: "refused"; key: string; note?: number; message: string }
+  | { t: "refused"; key: string; version: number; note?: number; message: string }
   | { t: "copies"; key: string; name: string; copies: { id: string; up: [number, number, number] }[] }
   | { t: "did"; id: number; result?: unknown; error?: string }
   | { t: "trace"; frames: unknown[] };

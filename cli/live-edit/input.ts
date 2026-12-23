@@ -10,6 +10,8 @@ const TYPES = ["keydown", "keyup", "keypress", "pointerdown", "pointermove", "po
 export interface InputHost {
   /** The pause key was pressed. */
   toggle(): void;
+  /** The game's time, for the events it gets. */
+  now(): number;
   /** An event for the tool: any on its panel, and all of them while paused. */
   handle(e: Event, onPanel: boolean): void;
 }
@@ -27,6 +29,7 @@ export class InputGate {
   private readonly captured = new Set<{ el: Element; id: number }>();
   private locked: Element | null = null;
   private focused: HTMLElement | null = null;
+  private before: HTMLElement | null = null;
   private replaying = false;
   private view = "";
 
@@ -43,10 +46,10 @@ export class InputGate {
   private see(e: Event) {
     if (this.replaying) return;
     const { type } = e, key = e as KeyboardEvent, pointer = e as PointerEvent;
-    // The overlay's layout reports can look like a window change. The game gets only real ones.
+    // The panel's layout can look like a window change. A paused game gets only real ones.
     if (type === "resize") {
       const now = this.viewport();
-      if (now === this.view) e.stopImmediatePropagation();
+      if (now === this.view && this.paused) e.stopImmediatePropagation();
       this.view = now;
       return;
     }
@@ -59,7 +62,9 @@ export class InputGate {
     if (type === "blur" && e.target === window) { this.down.clear(); this.buttonsDown.clear(); }
 
     const target = e.target as Node | null, onPanel = !!target && target !== (window as unknown as Node) && !!this.panel()?.contains?.(target);
-    const typing = onPanel && /^(INPUT|TEXTAREA)$/.test((target as Element).tagName);
+    const typing = onPanel && (target as Element).getAttribute("data-act") === "note" && !!(target as HTMLInputElement).value;
+    // Pressing the pause button takes the focus from the game before the click arrives.
+    if (type === "pointerdown" && onPanel && !this.paused) this.before = document.activeElement as HTMLElement | null;
     if ((type === "keydown" || type === "keyup") && key.code === this.hotkey && !typing) {
       e.stopImmediatePropagation();
       if (type === "keydown" && !key.repeat && !again) this.host.toggle();
@@ -70,6 +75,7 @@ export class InputGate {
       this.host.handle(e, onPanel);
       return;
     }
+    this.stamp(e);
     if (type === "keydown") this.told.set(key.code, { code: key.code, key: key.key, bubbles: true, cancelable: true });
     if (type === "keyup") this.told.delete(key.code);
     if (type === "pointerdown") {
@@ -80,26 +86,28 @@ export class InputGate {
     if (type === "blur" && e.target === window) { this.told.clear(); this.buttonsTold.clear(); }
   }
 
+  /** The game compares an event's time with its clock. */
+  private stamp<T extends Event>(e: T): T { return Object.defineProperty(e, "timeStamp", { value: this.host.now(), configurable: true }); }
+
   pause() {
     this.paused = true;
     for (const { el, id } of this.captured) if (el.hasPointerCapture?.(id)) el.releasePointerCapture(id);
     this.captured.clear();
-    this.focused = document.activeElement as HTMLElement | null;
+    const active = document.activeElement as HTMLElement | null;
+    this.focused = active && active !== document.body && !this.panel()?.contains(active) ? active : this.before;
+    this.before = null;
     this.locked = document.pointerLockElement;
     if (this.locked) document.exitPointerLock();
   }
 
-  /** Tells the game what the player let go of meanwhile. Call it from the click or key that resumes, so a locked
-   *  pointer can be locked again. */
+  /** Tells the game what the player let go of meanwhile. Call it from the click or key that resumes, so a
+   *  locked pointer can be locked again. */
   async resume() {
-    const { locked, focused } = this;
+    const { locked, focused } = this, active = document.activeElement as HTMLElement | null;
     this.locked = this.focused = null;
     // Keys go to the focused element. Left in the note, they would never reach the game.
-    const typing = document.activeElement as HTMLElement | null;
-    if (typing && typing !== focused && this.panel()?.contains(typing)) {
-      typing.blur();
-      if (focused && focused !== document.body && focused.isConnected) focused.focus();
-    }
+    if (active && this.panel()?.contains(active)) active.blur();
+    if (focused && focused !== document.body && focused.isConnected && document.activeElement !== focused) focused.focus();
     let lost = false;
     if (locked) try { await locked.requestPointerLock(); } catch { lost = true; }
     this.paused = false;
@@ -107,12 +115,12 @@ export class InputGate {
     try {
       for (const [code, init] of [...this.told]) if (!this.down.has(code)) {
         this.told.delete(code);
-        (document.activeElement ?? document).dispatchEvent(new KeyboardEvent("keyup", init));
+        (document.activeElement ?? document).dispatchEvent(this.stamp(new KeyboardEvent("keyup", init)));
       }
       for (const [button, { target, init }] of [...this.buttonsTold]) if (!this.buttonsDown.has(button)) {
         this.buttonsTold.delete(button);
-        target.dispatchEvent(new PointerEvent("pointerup", init));
-        target.dispatchEvent(new MouseEvent("mouseup", init));
+        target.dispatchEvent(this.stamp(new PointerEvent("pointerup", init)));
+        target.dispatchEvent(this.stamp(new MouseEvent("mouseup", init)));
       }
       if (lost) document.dispatchEvent(new Event("pointerlockchange"));
     } finally { this.replaying = false; }

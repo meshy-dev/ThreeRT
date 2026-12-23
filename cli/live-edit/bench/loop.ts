@@ -36,7 +36,7 @@ await wait(1000);
 await s.do("pause");
 const file = join(OUT, `loop-${o.notes === "tuning" ? "" : o.notes + "-"}${o.setup}${o.tag}.jsonl`);
 mkdirSync(OUT, { recursive: true });
-const loads: number[] = [], drags: number[] = [], done: (Partial<Timing> & { ok: boolean })[] = [];
+const loads: number[] = [], drags: number[] = [], done: (Partial<Timing> & { ok: boolean; /** No answer, or none that could be used: how long that took. */ failed?: number })[] = [];
 for (const n of notes) {
   const c = caseOf(n), { ray } = pickOf(n);
   await s.do("probe", { ...ray, select: true });
@@ -51,7 +51,7 @@ for (const n of notes) {
   const v = m.error ? { ok: false, text: m.error } : compare(c, evaluate(source, before, copy).model, evaluate(source, after.steps, copy).model, m.answer.plan.cannot);
   const row = { note: n.id, at: new Date().toISOString(), right: v.ok, text: v.ok ? undefined : v.text, answered: Math.round(ms), ...t, tokens: m.answer?.reply?.outputTokens, load: Math.round(loadavg()[0]) };
   loads.push(row.load);
-  done.push({ ...t, ok: v.ok });
+  done.push({ ...t, ok: v.ok, failed: m.error ? ms : undefined });
   // Drag the first slider through its range the way a hand does it: a new value every frame or two.
   let mine: number[] = [];
   if (after.sliders[0] && t) {
@@ -74,7 +74,9 @@ line("  the sliders after that", timed.map(t => t.answered - t.reply));
 line("answer to edit applied in the game", timed.map(t => t.applied - t.reply));
 line("  of which building the mesh", timed.map(t => t.build));
 line("applied to on screen", timed.map(t => t.frame - t.applied));
-line("NOTE TO VISIBLE EDIT", timed.map(t => t.frame));
+const failed = done.flatMap(d => d.failed ?? []), idle = done.length - timed.length - failed.length;
+line("NOTE TO VISIBLE EDIT", [...timed.map(t => t.frame), ...failed]);
+console.log(`  (with ${failed.length} failed notes, each counted with the time until its error; ${idle} notes rightly or wrongly changed nothing and are not in it)`);
 line("note to GLB saved", timed.map(t => t.saved));
 line("SLIDER TO VISIBLE CHANGE", drags);
 model.close();

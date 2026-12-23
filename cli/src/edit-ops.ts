@@ -41,7 +41,8 @@ const times = (doc: string, max = 5): NumberParam => share(doc, 0.1, max, 1, 0.0
 
 // ------------------------------------------------------------------------------------------------ noise
 
-/** A whole number from whole numbers, the same in every engine. */
+/** A whole number from whole numbers, the same in every engine. (The two mixing rounds: Chris Wellons, hash-prospector,
+ *  public domain. The multipliers before them are arbitrary large odd numbers.) */
 function hash(x: number, y: number, z: number, seed: number) {
   let h = Math.imul(x, 0x27d4eb2d) ^ Math.imul(y, 0x165667b1) ^ Math.imul(z, 0x5f356495) ^ Math.imul(seed, 0x2c1b3c6d);
   h = Math.imul(h ^ h >>> 15, 0x2c1b3c6d);
@@ -116,11 +117,13 @@ function region(job: Job, f: Frame, facing: boolean, radius = 0.25): Float64Arra
   const where = target.where ?? "all", at = job.at && body.local(job.at);
   if (where === "click" && !at) throw new Error("There is no clicked point");
   const reach = radius * f.size;
+  // On something as flat as a floor, the low places are the top too.
+  const tall = smoothstep(0.05, 0.3, f.height / f.size);
   for (let i = 0; i < out.length; i++) {
     if (!f.mask[i]) continue;
     const h = (p[i * 3 + 1] - f.min[1]) / f.height, up = n[i * 3 + 1];
     let w = 1;
-    if (where === "top") w = facing ? smoothstep(0.2, 0.6, up) * smoothstep(0.1, 0.4, h) : smoothstep(0.55, 0.8, h);
+    if (where === "top") w = facing ? smoothstep(0.2, 0.6, up) * mix(1, smoothstep(0.1, 0.4, h), tall) : smoothstep(0.55, 0.8, h);
     else if (where === "bottom") w = facing ? smoothstep(0.2, 0.6, -up) : smoothstep(0.45, 0.2, h);
     else if (where === "sides") w = smoothstep(0.75, 0.5, Math.abs(up));
     else if (where === "click") {
@@ -206,7 +209,9 @@ export const OPERATIONS: Record<string, Operation> = {
       depth: share("how far below the highest point the flat plane lies. More depth gives a wider flat area", 0.02, 0.8, 0.35, 0.01, "of the height"),
     },
     run(job) {
-      const f = frameOf(job), { body } = job, amount = job.n("amount"), depth = job.n("depth");
+      const f = frameOf(job), { body } = job, depth = job.n("depth");
+      // What lies under another part, such as a box under its lid, must not end up in the same plane and flicker.
+      const amount = Math.min(job.n("amount"), limbsOf(job).length > 1 ? 0.985 : 1);
       body.refine(f.size / 18, f.mask);
       if (job.target.where === "click") return flattenSpot(job, amount, depth);
       const sign = job.target.where === "bottom" ? -1 : 1, mask = body.mask(job.target.part), { p } = body, n = body.normals();
@@ -260,6 +265,9 @@ export const OPERATIONS: Record<string, Operation> = {
         } else if (lift?.mask[i]) p[i * 3 + 1] += lift.hangs ? -gain : gain;
       }
       body.touch(lift ? f.mask.map((m, i) => m || lift.mask[i]) : f.mask);
+      const limbs = limbsOf(job), whole = !target.part && !band && body.limbs.every(l => !l.part.bones || limbs.includes(l));
+      if (!band && (wide !== 1 || tall !== 1)) body.scaled(limbs, [wide, tall, wide], [cx, f.min[1] - (tall === 1 ? 0 : sink / (1 - tall)), cz], whole);
+      stiff(job, whole || (wide === 1 && tall === 1));
     },
   },
 
@@ -281,6 +289,7 @@ export const OPERATIONS: Record<string, Operation> = {
         p[i * 3 + 2] = cz + (p[i * 3 + 2] - cz) * k;
       }
       body.touch(mask);
+      stiff(job);
     },
   },
 
@@ -317,14 +326,17 @@ export const OPERATIONS: Record<string, Operation> = {
       const f = frameOf(job), { body } = job;
       const edge = f.size / 24;
       body.refine(edge * 1.3, f.mask);
-      const g = { ...f, mask: body.mask(job.target.part) }, w = region(job, g, true);
+      const g = { ...f, mask: body.mask(job.target.part) }, w = region(job, g, true), before = body.p.slice();
       relax(body, w, Math.round(2 + job.n("amount") * job.n("amount") * 70));
       // Averaging shrinks, most of all where the object is thin. Stretching it back into its old box keeps its size.
       if ((job.target.where ?? "all") === "all") {
-        const { min, max } = body.bounds(g.mask), { p } = body;
-        for (let k = 0; k < 3; k++) {
-          const now = max[k] - min[k], grow = now > 1e-9 ? (f.max[k] - f.min[k]) / now : 1;
-          for (let i = 0; i < body.count; i++) if (g.mask[i]) p[i * 3 + k] = f.min[k] + (p[i * 3 + k] - min[k]) * grow;
+        const inside = w.map(v => v > 0.5 ? 1 : 0), { p } = body;
+        if (only(inside)) {
+          const { min, max } = body.bounds(inside), was = bounds(before, inside);
+          for (let k = 0; k < 3; k++) {
+            const now = max[k] - min[k], grow = now > 1e-9 ? (was.max[k] - was.min[k]) / now : 1;
+            for (let i = 0; i < body.count; i++) if (w[i]) p[i * 3 + k] = mix(p[i * 3 + k], was.min[k] + (p[i * 3 + k] - min[k]) * grow, w[i]);
+          }
         }
       }
       needPoints(job, w);
@@ -396,6 +408,7 @@ export const OPERATIONS: Record<string, Operation> = {
         p[i * 3] += d[0] * h; p[i * 3 + 2] += d[2] * h;
       }
       body.touch(mask);
+      stiff(job);
     },
   },
 
@@ -413,6 +426,7 @@ export const OPERATIONS: Record<string, Operation> = {
         p[i * 3] = cx + x * c + z * s; p[i * 3 + 2] = cz - x * s + z * c;
       }
       body.touch(mask);
+      stiff(job);
     },
   },
 
@@ -445,7 +459,7 @@ export const OPERATIONS: Record<string, Operation> = {
           const root = Math.sqrt(vivid), next = l < 0 ? root * (1 + l) : root + (1 - Math.min(1, root)) * l;
           return mix(v, next * next, w);
         }) as Vec3;
-      });
+      }, l > 0 || s > 1 ? "which can't get lighter or more colourful than it is" : undefined);
     },
   },
 
@@ -459,6 +473,8 @@ export const OPERATIONS: Record<string, Operation> = {
       metal: share("0 is stone, wood or plastic, 1 is bare metal", 0, 1, 0, 0.05, "0 no, 1 yes"),
     },
     run(job) {
+      const names = [...new Set(limbsOf(job).filter(l => l.part.look.shineTextured).map(l => l.part.name))];
+      if (names.length) job.warn(`${names.slice(0, 3).join(", ")} ${names.length > 1 ? "have" : "has"} a texture for shine and metal, which can only be weakened, not replaced`);
       for (const limb of limbsOf(job)) {
         // A roughness of exactly 0 would change the material's shader.
         limb.part.look = { ...limb.part.look, roughness: Math.max(0.02, 1 - job.n("shine")), metalness: job.n("metal") };
@@ -501,20 +517,28 @@ export const OPERATIONS: Record<string, Operation> = {
 
 const limbsOf = (job: Job) => job.body.limbsOf(job.target.part);
 
-function paint(job: Job, colour: (now: Vec3, w: number) => Vec3) {
+/** Says when an animation will not fit the new shape: joints and hinges stay where the file has them. */
+function stiff(job: Job, bonesFollow = false) {
+  const names = (limbs: Limb[]) => [...new Set(limbs.map(l => l.part.name))].slice(0, 3).join(", "), limbs = limbsOf(job);
+  const boned = bonesFollow ? [] : limbs.filter(l => l.part.bones || l.part.skinned), hinged = job.body.limbs.length > 1 ? limbs.filter(l => l.part.hinged) : [];
+  if (boned.length) job.warn(`bones move ${names(boned)}, and they stay where they were, so the animation may bend the new shape in odd places`);
+  if (hinged.length) job.warn(`the file's animation moves ${names(hinged)} around a point that stays where it was`);
+}
+
+function paint(job: Job, colour: (now: Vec3, w: number) => Vec3, limits?: string) {
   const f = frameOf(job), where = job.target.where ?? "all";
   const partial = where !== "all" || job.target.above !== undefined || job.target.below !== undefined;
   if (partial) { job.body.refine(f.size / 30, f.mask); f.mask = job.body.mask(job.target.part); }
   const w = region(job, f, true, 0.2);
   needPoints(job, w);
-  onlyTints(job);
+  onlyTints(job, limits);
   for (const limb of limbsOf(job)) repaint(limb, w, colour);
 }
 
 /** A picture texture stays, and vertex colours multiply it. */
-function onlyTints(job: Job) {
+function onlyTints(job: Job, limits = "so the new colour only tints it") {
   const names = new Set(limbsOf(job).filter(l => l.part.look.textured).map(l => l.part.name));
-  if (names.size) job.warn(`${[...names].slice(0, 3).join(", ")} ${names.size > 1 ? "have" : "has"} a picture texture, so the new colour only tints it`);
+  if (names.size) job.warn(`${[...names].slice(0, 3).join(", ")} ${names.size > 1 ? "have" : "has"} a picture texture, ${limits}`);
 }
 
 function cover(job: Job) {
@@ -524,7 +548,8 @@ function cover(job: Job) {
   const g = { ...f, mask: body.mask(job.target.part) }, w = region(job, g, true, 0.35), { p } = body, n = body.normals().slice();
   needPoints(job, w);
   onlyTints(job);
-  const patchy = job.n("patchy"), scale = 1 / (f.size * 0.16);
+  // Without any noise, every place on a side is as good as the next, and half a cover would be a half-clear one.
+  const patchy = Math.max(0.15, job.n("patchy")), scale = 1 / (f.size * 0.16);
   const noise = new Float64Array(body.count), value = new Float64Array(body.count);
   for (let i = 0; i < w.length; i++) if (w[i] > 0) {
     const [x, y, z] = [p[i * 3] * scale, p[i * 3 + 1] * scale, p[i * 3 + 2] * scale];
@@ -534,10 +559,10 @@ function cover(job: Job) {
   // The level that leaves exactly the wanted share of the target's surface above it.
   const areas = body.areas(), order = Array.from(w.keys()).filter(i => w[i] > 0.05).sort((a, b) => value[b] - value[a]);
   const total = order.reduce((s, i) => s + areas[i], 0);
-  let sum = 0, level = -Infinity;
-  if (amount < 1) for (const i of order) if ((sum += areas[i]) >= amount * total) { level = value[i]; break; }
+  let sum = 0, level = 0;
+  for (const i of order) if ((sum += areas[i]) >= amount * total) { level = value[i]; break; }
   const soft = 0.06 + 0.14 * patchy, mask = new Float64Array(body.count);
-  for (let i = 0; i < w.length; i++) if (w[i] > 0.05) mask[i] = smoothstep(level - soft, level + soft, value[i]) * smoothstep(0.05, 0.25, w[i]);
+  for (let i = 0; i < w.length; i++) if (w[i] > 0.05) mask[i] = (amount < 1 ? smoothstep(level - soft, level + soft, value[i]) : 1) * smoothstep(0.05, 0.25, w[i]);
   const thickness = job.n("thickness") * f.size;
   const first = hexToLinear(kind.color), second = hexToLinear(kind.second);
   for (let i = 0; i < w.length; i++) if (mask[i]) {
@@ -606,6 +631,12 @@ function refineAround({ body, target }: Job, at: Vec3, reach: number, longest: n
     }
     if (!body.refine(longest, close, undefined, 1)) return;
   }
+}
+
+function bounds(p: Float64Array, mask: ArrayLike<number>) {
+  const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < mask.length; i++) if (mask[i]) for (let k = 0; k < 3; k++) { min[k] = Math.min(min[k], p[i * 3 + k]); max[k] = Math.max(max[k], p[i * 3 + k]); }
+  return { min, max };
 }
 
 /** Moves every point towards the middle of its neighbours, again and again. */

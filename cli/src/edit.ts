@@ -4,10 +4,10 @@ import { existsSync, readFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import type { Args } from "../threert.ts";
 import { describe, partFacts, colorName, writeStep } from "./edit-describe.ts";
+import { editOptions } from "./edit-flags.ts";
 import { OPERATIONS } from "./edit-ops.ts";
 import { PlanError, allowed, type Place, type Plan, type WrittenStep } from "./edit-plan.ts";
 import { Store } from "./edit-store.ts";
-
 
 export const EDIT_HELP = `threert edit: change a game's 3D assets with a list of operations
 
@@ -22,21 +22,27 @@ export const EDIT_HELP = `threert edit: change a game's 3D assets with a list of
   threert edit redo <asset>
   threert edit history <asset>   all versions
   threert edit export <asset> [--out <dir>]   write the edited GLB files
-  threert edit preview <asset> --out <file.png> [--turn <degrees>]   draw it (starts the desktop host without a window)
+  threert edit preview <asset> --out <file.png> [--copy <id>] [--turn <degrees>]   draw it (starts the desktop host without a window)
   threert edit note <asset> "make the top flatter"   have an LLM write the plan
 
 An asset is a path in the project, or just its file name: assets/rock.glb or rock.
 
-Options
+Options, with the commands that take them. A command refuses all others.
   --project <dir>   the game project (default: current folder)
-  --copy <ids>      only these copies, such as rock#2 (default: all). A copy is known once it was clicked in the game
-  --up <x,y,z>      which way is up, in the asset's own space (default: as the copy stands in the game, or 0,1,0)
-  --at <x,y,z>      a spot on the surface, in the asset's own space, for "where": "click". --facing gives its direction
-  --expect <n>      fail when the asset is not at this version
-  --dry-run         check a plan and say what it would change, without saving it
   --json            answers as JSON
-  --model <id>, --effort <level>   which model reads notes
+  --copy <ids>      only these copies, such as rock#2 (default: all). A copy is known once it was clicked in the game
+                    (show, apply, set, note; preview takes one)
+  --up <x,y,z>      which way is up, in the asset's own space (default: as the copy stands in the game, or 0,1,0)
+                    (show, apply, note, preview)
+  --at <x,y,z>      a spot on the surface, in the asset's own space, for "where": "click". --facing gives its direction
+                    (show, apply, note)
+  --dry-run         check a change and say what it would do, without saving it (apply, set, note)
+  --expect <n>      fail when the asset is not at this version (all commands on an asset)
+  --note <text>     what to call the change in the history (apply)
+  --model <id>, --effort <level>   which model reads notes (note, play)
+  --entry <file>, --html <file>, --assets <dir>, --out <dir>   what to play, when threert.json doesn't say (play)
 
+Several programs may edit at once: a change is made to the newest version, or refused when --expect names another.
 A plan applies completely or not at all. Edits are kept in the project's edits folder; asset files are never changed.
 `;
 
@@ -44,7 +50,10 @@ export async function edit(args: Args) {
   const [, command, name, ...rest] = args._, { flags } = args;
   const str = (key: string) => { const v = flags.get(key); if (v === true) throw new Error(`--${key} needs a value`); return v; };
   const project = resolve(str("project") ?? "."), json = flags.has("json");
-  if (!command || command === "help") { console.log(EDIT_HELP); return; }
+  if (!command || command === "help" || flags.has("help")) { console.log(EDIT_HELP); return; }
+  if (!Object.hasOwn(editOptions, command)) throw new Error(`There is no threert edit ${command}. Try ${Object.keys(editOptions).join(", ")}.`);
+  const takes = [...editOptions[command], "project", "json"], extra = [...flags.keys()].filter(f => !takes.includes(f));
+  if (extra.length) throw new Error(`threert edit ${command} does not take ${extra.map(f => "--" + f).join(" or ")}. Nothing was done. It takes ${takes.map(f => "--" + f).join(", ")}.`);
   if (command === "ops") { console.log(json ? JSON.stringify(catalogue(), null, 1) : helpFor(name)); return; }
   if (!existsSync(project)) throw new Error(`There is no folder ${project}`);
   if (command === "play") return (await import("./edit-run.ts")).playGame(args, project);
@@ -53,21 +62,27 @@ export async function edit(args: Args) {
   const say = (data: unknown, text: string) => console.log(json ? JSON.stringify(data, null, 1) : text);
 
   if (command === "list") {
-    const keys = [...new Set([...store.glbs(assets), ...store.keys()])];
-    const rows = keys.map(key => {
-      const { version, steps, copies } = store.get(key);
-      try { const { parts, skipped } = store.source(key).model; return { key, parts: [...new Set(parts.map(p => p.name))], version, steps: steps.map(s => s.id), copies: copies.map(c => c.id), skipped }; }
-      catch (e) { return { key, parts: [], version, steps: [], copies: [], skipped: [(e as Error).message] }; }
+    const { keys, problems } = store.edited(), files = [...new Set([...store.glbs(assets), ...keys])];
+    interface Row { key: string; parts: string[]; version: number; steps: string[]; copies: string[]; skipped: string[]; /** Why it can't be read. */ error?: string }
+    const rows = files.map(key => {
+      const row: Row = { key, parts: [], version: 0, steps: [], copies: [], skipped: [] };
+      try {
+        const { version, steps, copies } = store.get(key);
+        Object.assign(row, { version, steps: steps.map(s => s.id), copies: copies.map(c => c.id) });
+        const { parts, skipped } = store.source(key).model;
+        return Object.assign(row, { parts: [...new Set(parts.map(p => p.name))], skipped });
+      } catch (e) { return { ...row, error: (e as Error).message }; }
     });
-    say(rows, rows.map(r => `${r.key}  ·  ${r.parts.join(", ") || "nothing that can be edited: " + r.skipped.join(", ")}${r.version ? `  ·  version ${r.version}: ${r.steps.join(", ") || "as the source"}` : ""}`).join("\n") || "No GLB files found.");
+    // A file that can't be read and belongs to none of the assets above.
+    for (const p of problems) if (!files.some(key => store.file(key) === join(store.folder, p.file))) rows.push({ key: "edits/" + p.file, parts: [], version: 0, steps: [], copies: [], skipped: [], error: p.message });
+    say(rows, rows.map(r => `${r.key}  ·  ${r.error ?? (r.parts.join(", ") || "nothing that can be edited: " + r.skipped.join(", "))}${r.version ? `  ·  version ${r.version}: ${r.steps.join(", ") || "as the source"}` : ""}`).join("\n") || "No GLB files found.");
     return;
   }
-  const known = ["show", "apply", "set", "undo", "redo", "history", "export", "preview", "note"];
-  if (!known.includes(command)) throw new Error(`There is no threert edit ${command}. Try ${known.concat("play", "list", "ops").join(", ")}.`);
   if (!name) throw new Error(`threert edit ${command} <asset>. See threert edit list.`);
   const key = store.resolveKey(name, assets);
-  const expect = str("expect");
-  if (expect !== undefined && store.get(key).version !== Number(expect)) throw new Error(`${key} is at version ${store.get(key).version}, not ${expect}. Nothing was changed. Look at threert edit show ${name} and try again.`);
+  const expect = str("expect") === undefined ? undefined : Number(str("expect"));
+  // Now, so that no model is asked in vain, and again when the change is saved.
+  store.expect(key, expect);
   const vector = (flag: string) => {
     const v = str(flag)?.split(",").map(Number);
     if (v && (v.length !== 3 || v.some(n => !Number.isFinite(n)))) throw new Error(`--${flag} needs three numbers such as 0,1,0`);
@@ -83,25 +98,30 @@ export async function edit(args: Args) {
       const now = store.get(key), { model } = store.source(key), at = place(), facts = partFacts(model, at.up);
       say({ key, version: now.version, size: facts.size, parts: facts.parts, copies: now.copies, steps: now.steps, sliders: now.sliders, skipped: model.skipped },
         [describe({ name: key, source: model, steps: now.steps, place: at }), `Version ${now.version}${now.copies.length ? `, copies ${now.copies.map(c => c.id).join(", ")}` : ""}`,
-          ...model.skipped.map(s => "Can't be edited: " + s), ...(now.changedSource ? ["The source file has changed since the first edit. The edits run on the new file."] : [])].join("\n"));
+          ...model.skipped.map(s => "Can't be edited: " + s), ...(store.changedSource(key) ? ["The source file has changed since the first edit. The edits run on the new file."] : [])].join("\n"));
       return;
     }
     case "apply": {
       const file = str("plan"), step = str("step");
       if (!file === !step) throw new Error("Give the change as --step '{...}' or --plan <file>");
-      const plan: Plan = step ? { add: [parse(step, "--step") as WrittenStep] } : parse(file === "-" ? readFileSync(0, "utf8") : readFileSync(resolve(file!), "utf8"), file!) as Plan;
-      report(store.apply(key, plan, place(), "cli", str("note"), flags.has("dry-run")));
+      const plan: Plan = step ? { add: [parse(step, "--step", STEP) as WrittenStep] } : parse(file === "-" ? readFileSync(0, "utf8") : readFileSync(resolve(file!), "utf8"), file!, `{"add":[${STEP}]}`) as Plan;
+      report(store.apply(key, plan, place(), "cli", str("note"), flags.has("dry-run"), expect));
       return;
     }
     case "set": {
       const [id, param] = (rest[0] ?? "").split("."), value = Number(rest[1]);
       if (!id || !param || rest[1] === undefined || !Number.isFinite(value)) throw new Error(`threert edit set ${name} <step>.<value> <number>, for example ${example(store, key)}`);
-      const version = store.set(key, id, param, value, "cli");
+      if (flags.has("copy") || flags.has("dry-run")) {
+        store.checkNumber(key, id, param, value);
+        report(store.apply(key, { change: [{ step: id, [param]: value }] }, place(), "cli", `set ${id} ${param} ${value}`, flags.has("dry-run"), expect));
+        return;
+      }
+      const version = store.set(key, id, param, value, "cli", expect);
       say({ key, version }, `${key} is at version ${version}: ${id} ${param} ${value}`);
       return;
     }
     case "undo": case "redo": {
-      const version = store.move(key, command === "undo" ? -1 : 1), { steps } = store.get(key);
+      const version = store.move(key, command === "undo" ? -1 : 1, expect), { steps } = store.get(key);
       say({ key, version, steps: steps.map(writeStep) }, `${key} is at version ${version}: ${steps.map(s => s.id).join(", ") || "as the source"}`);
       return;
     }
@@ -118,9 +138,10 @@ export async function edit(args: Args) {
     case "preview": {
       const out = str("out");
       if (!out?.endsWith(".png")) throw new Error("threert edit preview <asset> --out <file.png>");
-      const { preview } = await import("./edit-run.ts");
-      const copy = str("copy"), files = store.export(key), file = files.find(f => f.copies === "all" || (copy ? f.copies.includes(copy) : true))!;
-      await preview(project, readFileSync(file.path), resolve(out), place().up, Number(str("turn") ?? 30));
+      const copy = str("copy"), { up } = place();
+      if (copy?.includes(",")) throw new Error(`A preview shows one copy. Name one of ${copy.split(",").join(", ")}.`);
+      const { preview } = await import("./edit-run.ts"), file = store.export(key).find(f => f.copies === "all" || !copy || f.copies.includes(copy))!;
+      await preview(project, readFileSync(file.path), resolve(out), up, Number(str("turn") ?? 30));
       say({ out }, out);
       return;
     }
@@ -130,7 +151,7 @@ export async function edit(args: Args) {
       const { noteWriter } = await import("./edit-llm.ts"), writer = noteWriter({ model: str("model"), effort: str("effort") }), at = place();
       try {
         const answer = await writer.plan({ store, key, note: text, place: at });
-        report(store.apply(key, answer.plan, at, "note", text, flags.has("dry-run")), [answer.said, answer.plan.cannot && "Not done: " + answer.plan.cannot].filter(Boolean).join("\n"));
+        report(store.apply(key, answer.plan, at, "note", text, flags.has("dry-run"), expect), [answer.said, answer.plan.cannot && "Not done: " + answer.plan.cannot].filter(Boolean).join("\n"));
       } finally { writer.close(); }
       return;
     }
@@ -153,8 +174,9 @@ function example(store: Store, key: string) {
   return `${s.id}.${param} ${p.default}`;
 }
 
-function parse(text: string, from: string): unknown {
-  try { return JSON.parse(text); } catch (e) { throw new Error(`${from} is not valid JSON: ${(e as Error).message}. For example '{"op":"flatten","where":"top","amount":0.8}'`); }
+const STEP = '{"op":"flatten","where":"top","amount":0.8}';
+function parse(text: string, from: string, example: string): unknown {
+  try { return JSON.parse(text); } catch (e) { throw new Error(`${from} is not valid JSON: ${(e as Error).message}. For example '${example}'`); }
 }
 
 /** The catalogue as data: what an agent needs to write a plan. */

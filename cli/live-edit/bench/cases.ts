@@ -3,7 +3,7 @@
 import { cpSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applyPlan, evaluate, type Place, type Plan } from "../../src/edit-plan.ts";
+import { applyPlan, evaluate, type Place, type Plan, type Step } from "../../src/edit-plan.ts";
 import { Store } from "../../src/edit-store.ts";
 import type { Clicked } from "../messages.ts";
 import { Comparison, type Check, type Verdict } from "./measure.ts";
@@ -51,18 +51,18 @@ export function caseOf(note: Note): Case {
   return { note, store, key, clicked, place: { ...place, on: [copy] } };
 }
 
-/** Runs a plan and holds the result against the note's checks. */
-export function judge(c: Case, plan: Plan | undefined): Verdict {
+/** Runs a plan and holds the result against the note's checks. `list` is the finished list of steps, when that is known. */
+export function judge(c: Case, plan: Plan | undefined, list?: Step[]): Verdict {
   if (!plan) return { ok: false, text: "no plan" };
   const { model } = c.store.source(c.key), steps = c.store.get(c.key).steps, copy = c.clicked.copy;
   const before = evaluate(model, steps, copy).model;
   let after = before;
-  try { after = evaluate(model, applyPlan(steps, plan, [...new Set(model.parts.map(p => p.name))], c.place), copy).model; } catch (e) { return { ok: false, text: "the plan is refused: " + (e as Error).message.split("\n")[0] }; }
+  try { after = evaluate(model, list ?? applyPlan(steps, plan, [...new Set(model.parts.map(p => p.name))], c.place), copy).model; } catch (e) { return { ok: false, text: "the plan is refused: " + (e as Error).message.split("\n")[0] }; }
   return compare(c, before, after, plan.cannot);
 }
 
 export function compare(c: Case, before: Parameters<typeof evaluate>[0], after: Parameters<typeof evaluate>[0], cannot?: string): Verdict {
-  const seen = new Comparison(before, after, c.place.up ?? [0, 1, 0], c.place.at), all = c.note.check.map(k => seen.check(k, cannot));
+  const seen = new Comparison(before, after, c.place.up ?? [0, 1, 0], c.place.at), glows = /glow|gives? off light|lit up/i.test(c.note.right ?? ""), all = c.note.check.map(k => seen.check(k, cannot, glows));
   const refuses = c.note.check.some(k => k.refuse || k.partial);
   // Refusing part of a note that can be done in full is a mistake too.
   if (cannot && !refuses) all.push({ ok: false, text: `wrongly says it can't: ${cannot}` });

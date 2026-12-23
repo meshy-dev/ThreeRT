@@ -46,7 +46,7 @@ export const everywhere = (ops: string[]) => { for (const op of ops) test(`${op}
     for (const values of [some, extreme]) {
       const { before, after, warnings, steps } = run(name, { add: [{ op, where, ...values }] });
       const what = `${op} ${where} on ${name} ${JSON.stringify(values)}`;
-      assert.deepEqual(warnings.filter(w => !/nothing lies/.test(w.message)), [], what);
+      assert.deepEqual(warnings.filter(w => !/nothing lies|the animation may bend/.test(w.message)), [], what);
       assert.ok(!same(after, before), what + " changed nothing");
       for (const [i, p] of after.parts.entries()) {
         for (const list of [p.position, p.normal, p.color ?? []]) for (const v of list) if (!Number.isFinite(v)) assert.fail(what + " made a number that is none");

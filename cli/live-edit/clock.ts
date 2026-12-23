@@ -18,7 +18,8 @@ export class Clock {
   step?: number;
   /** Runs instead of the game's callbacks while it is paused, once per real frame. */
   onPausedFrame: () => void = () => {};
-  /** Runs before every game frame. Pausing here keeps that frame from happening. */
+  /** Runs before every game frame, and once per real frame when the game waits for something else. Pausing here keeps
+   *  the game frame from happening. */
   onFrame: () => void = () => {};
   /** The game's Math.random. */
   random: () => number = Math.random;
@@ -31,6 +32,7 @@ export class Clock {
   private interval = 1000 / 60;
   private resuming = false;
   private seen = -1;
+  private begun = -1;
   private driving = false;
   private timers = new Map<number, Timer>();
   private queue = new Map<number, FrameRequestCallback>();
@@ -63,7 +65,7 @@ export class Clock {
   frame(at: number): number {
     if (at === this.seen) return this.last;
     this.seen = at;
-    if (!this.paused) this.onFrame();
+    if (!this.paused) this.begin(at);
     if (this.paused) { this.onPausedFrame(); return this.last; }
     if (this.step) {
       this.frozen += this.step;
@@ -114,19 +116,27 @@ export class Clock {
     }, Math.max(0, at - this.now()));
   }
 
-  /** Asks for a real frame while the game waits for one, or while it is paused. */
-  private drive() {
+  /** The start of a real frame, whoever hears of it first. */
+  private begin(at: number) {
+    if (at === this.begun) return;
+    this.begun = at;
+    this.onFrame();
+  }
+
+  /** Asks for every real frame. The game's own time only moves on when the game waits for a frame, or in frame(). */
+  drive() {
     if (this.driving) return;
     this.driving = true;
     realFrame(at => {
       this.driving = false;
+      this.drive();
+      if (!this.paused && !this.resuming && !this.queue.size) return this.begin(at);
       const now = this.frame(at);
       if (!this.paused) {
         const callbacks = this.queue;
         this.queue = new Map();
         for (const fn of callbacks.values()) try { fn(now); } catch (e) { console.error(e); }
       }
-      if (this.paused || this.resuming || this.queue.size) this.drive();
     });
   }
 

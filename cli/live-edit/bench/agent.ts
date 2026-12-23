@@ -6,7 +6,7 @@ import { LimitError } from "../../src/edit-claude.ts";
 import { describe } from "../../src/edit-describe.ts";
 import type { Style } from "../../src/edit-llm.ts";
 import { writeStep } from "../../src/edit-describe.ts";
-import type { Plan } from "../../src/edit-plan.ts";
+import type { Plan, Step } from "../../src/edit-plan.ts";
 import { project, type Case } from "./cases.ts";
 
 const REPO = resolve(import.meta.dirname, "../../.."), SCHEMA = { type: "object", properties: { said: { type: "string" }, cannot: { type: "string" } }, required: ["said"], additionalProperties: false };
@@ -23,7 +23,7 @@ ${eyes ? `  ./threert edit preview ${name} --out look.png    a picture; look at 
 Always pass those flags to apply: they name the clicked copy and spot. "where":"click" is the clicked spot.
 The player waits, so be quick. Change nothing the note does not ask for, and never ask back. When the note asks for something these operations can't do (how the game behaves, movement, sound, animation, text, new objects), do the rest of it, change nothing for that, and say in "cannot" what you could not do, in one short sentence. Otherwise leave "cannot" out.`;
 
-export async function askAgent(c: Case, kind: "cli" | "cli-eyes", style: Style): Promise<{ plan?: Plan; error?: string; ms: number; first?: number; output?: number; input?: number; refused?: string }> {
+export async function askAgent(c: Case, kind: "cli" | "cli-eyes", style: Style): Promise<{ plan?: Plan; steps?: Step[]; error?: string; ms: number; first?: number; output?: number; input?: number; refused?: string }> {
   const store = project(c.note.given ?? ""), dir = store.project, name = c.key.replace(/^.*\/|\.glb$/g, ""), v = (a?: number[]) => a!.join(","), before = store.get(c.key);
   writeFileSync(join(dir, "threert"), `#!/bin/sh\nexec "${process.execPath}" "${join(REPO, "cli/threert.ts")}" "$@"\n`, { mode: 0o755 });
   const flags = `--copy '${c.clicked.copy}' --at=${v(c.place.at)} --facing=${v(c.place.facing)}`, eyes = kind === "cli-eyes";
@@ -64,6 +64,6 @@ export async function askAgent(c: Case, kind: "cli" | "cli-eyes", style: Style):
       change: now.filter(s => was.has(s.id) && JSON.stringify(s) !== JSON.stringify(was.get(s.id))).map(s => { const { op, ...w } = writeStep(s); void op; return w as { step: string }; }),
       remove: before.steps.filter(s => !is.has(s.id)).map(s => s.id), ...(result.structured_output?.cannot ? { cannot: result.structured_output.cannot } : {}),
     };
-    return { plan, ms, first, output: result.usage?.output_tokens, input: tries };
+    return { plan, steps: now, ms, first, output: result.usage?.output_tokens, input: tries };
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }

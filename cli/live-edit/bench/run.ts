@@ -6,13 +6,14 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { Claude, LimitError } from "../../src/edit-claude.ts";
 import { DEFAULT, noteWriter, setupOf, type Style } from "../../src/edit-llm.ts";
+import type { Step } from "../../src/edit-plan.ts";
 import type { Answer } from "../../src/edit-play.ts";
 import { askAgent } from "./agent.ts";
 import { caseOf, OUT, readNotes, type Note } from "./cases.ts";
 import { pictureOf } from "./pictures.ts";
 import { SETUPS } from "./setups.ts";
 
-export interface Trial { note: string; run: number; at: string; /** Milliseconds until the operations were known; ms is until the whole answer was. */ early?: number; plan?: Answer["plan"]; error?: string; refused?: string; ms: number; first?: number; describe?: number; input?: number; output?: number; thinking?: number; load?: string }
+export interface Trial { note: string; run: number; at: string; /** Milliseconds until the operations were known; ms is until the whole answer was. */ early?: number; plan?: Answer["plan"]; /** What an agent left behind: its changes to one copy can't be written as a plan. */ steps?: Step[]; error?: string; refused?: string; ms: number; first?: number; describe?: number; input?: number; output?: number; thinking?: number; load?: string }
 
 const { values: o, positionals } = parseArgs({ allowPositionals: true, options: { runs: { type: "string", default: "5" }, jobs: { type: "string", default: "8" }, notes: { type: "string", default: "tuning" }, only: { type: "string" }, tag: { type: "string", default: "" } } });
 const names = (positionals[0] ?? "base").split(","), notes = readNotes(o.notes).filter(n => !o.only || o.only.split(",").includes(n.id));

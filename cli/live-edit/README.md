@@ -40,23 +40,26 @@ threert edit export rock --out edited   # the edited GLB
 threert edit preview rock --out rock.png
 ```
 
-A plan is `{"add":[…],"change":[…],"remove":[…]}`. It applies completely or not at all. `--dry-run` checks one, `--json`
-gives answers as data, and `--expect <version>` refuses to work on a version you have not seen.
+A plan is `{"add":[…],"change":[…],"remove":[…]}`. It applies completely or not at all. `--dry-run` checks a change
+without saving it, `--json` gives answers as data, and `--expect <version>` refuses to work on a version you have not
+seen. A command refuses options it does not take, and a plan with a field it does not know.
 
 ## How it works
 
 - **Assets are never changed.** `edits/<asset>.json` in the game's project holds every version of a list of operations.
   An edited asset is the source with that list applied, in the game and on the command line, by the same code. Commit the
-  folder with the game. Edited GLB files are generated into `.threert/edit/`.
+  folder with the game. The game, the command line and agents may write at the same time; no change is lost. Edited GLB files are generated into `.threert/edit/`.
 - **Pause** ([clock.ts](clock.ts), [stage.ts](stage.ts)). The builder rewrites `performance.now`, `Date`, timers,
   `requestAnimationFrame` and `Math.random` in the game's own source, and in the parts of three.js that measure time, to
   names that belong to the game's clock. While the clock stands still, the last frame's draw calls are repeated, so edits
-  show with shadows and reflections. On resume the clock goes on from the same millisecond.
+  show with shadows and reflections. Keys and clicks stay with the panel, and a locked pointer is let go. On resume the clock goes on from the same millisecond.
 - **Which object** ([track.ts](track.ts), [pick.ts](pick.ts)). `GLTFLoader` is caught as three.js announces it. Its meshes
   carry a tag that survives `clone()`. Copies are named by the order they come to be, such as `rock#2`. A mesh made in
   code gets a GLB of its own on its first edit.
 - **Swap** ([swap.ts](swap.ts)). The game keeps its own meshes. They get a new geometry with the same attributes and
   formats, so nothing has to compile, and undo gives them back the very buffers they had.
+  An animated object that is scaled keeps its skeleton: the scale sits above the top bones, in the game and in the saved
+  GLB, and the clip plays on.
 - **Colliders** ([physics.ts](physics.ts)). Rapier colliders that were made from an object's surface or box follow its new
   shape. The body keeps its place and speed.
 - **Notes** ([edit-llm.ts](../src/edit-llm.ts)). One call per note. The model gets the catalogue, a short description of
@@ -73,6 +76,7 @@ else of the project.
 sample without a window, with fixed steps and scripted keys, and compare the game's state after every step.
 
 ```sh
+node --test cli/test/edit-game.test.ts                    # the in-game code with three.js alone, without the host
 node --test cli/test/edit-live.test.ts                    # pause, swap, colliders, undo, restart, failures
 node cli/live-edit/bench/window.ts                        # the same loop in a real window, about a minute
 node cli/live-edit/bench/run.ts base,haiku --runs 5       # test notes through one or more setups
@@ -89,7 +93,18 @@ The notes and how they are judged are in [notes/](notes/README.md), the measurem
 - A project that has a Vite configuration can't be opened yet.
 - `import()` and `Promise` are not part of the game's clock. Work that was under way at the pause, such as a file being
   loaded or a shader compiling, ends during the pause, and the game's code after its `await` runs then.
-- Sound and video go on during a pause. CSS animations do too.
+- CSS animations go on during a pause. The desktop host plays no sound, so nothing has been done about sound.
+- `onBeforeRender`, `onAfterRender` and `onRenderUpdate` run whenever a picture is drawn, also during a pause. Game code
+  that counts or moves something there goes on counting.
+- A mesh whose vertices the game rewrites while it runs can't be edited: the game would undo the edit. The panel says so.
+- All instances of an `InstancedMesh` change together. The panel says how many there are.
+- Copies are told apart by the order in which the game makes them. In a game that makes them in another order every time,
+  an edit of “only this one” can return on another copy after a restart. An edit of all copies is not affected.
+- Scaling a machine with moving parts scales every part where it is. Its hinges stay, so moving parts can shift. The
+  answer warns of it.
+- Files that use `import.meta.url` are built without the game's `tsconfig.json`, in ordinary builds too.
+- The desktop host closes its window on Escape without asking the game, so Escape can't close the panel. The host sets up
+  no Edit menu, so Cmd+V into a note may do nothing. Nobody has tried it yet.
 - An asset compressed with Draco, meshopt or Basis textures can be clicked, but its compressed parts can't be edited.
 - Colliders follow for Rapier only. A collider the game made from numbers of its own, not from the mesh, stays as it is.
 - Colours are written into the material and the vertices. On a part with a picture texture a new colour tints the picture.

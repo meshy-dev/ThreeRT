@@ -6,12 +6,13 @@ const NAMES: Record<string, [string, string]> = {
   position: ["POSITION", "VEC3"], normal: ["NORMAL", "VEC3"], tangent: ["TANGENT", "VEC4"], uv: ["TEXCOORD_0", "VEC2"], uv1: ["TEXCOORD_1", "VEC2"],
 };
 
-/** Why a mesh can't become an asset, in words for the player. */
-export function cannotSave(mesh: THREE.Mesh): string | undefined {
+/** Why a mesh can't become an asset, in words for the player. `reshaped`: the game has moved its vertices since it was
+ *  first drawn. */
+export function cannotSave(mesh: THREE.Mesh, reshaped = false): string | undefined {
   const g = mesh.geometry, position = g.getAttribute("position") as THREE.BufferAttribute | undefined;
   if (Array.isArray(mesh.material)) return "it has several materials on one mesh, which can't be edited yet";
   if (!position?.count || (mesh as unknown as { isSprite?: boolean }).isSprite) return "it has no ordinary surface";
-  if (position.usage === THREE.DynamicDrawUsage || position.version > 1) return "the game reshapes it all the time";
+  if (position.usage === THREE.DynamicDrawUsage || reshaped) return "the game reshapes it while it runs";
   if (g.drawRange.count !== Infinity) return "the game draws only some of its surface";
   if ((mesh as THREE.SkinnedMesh).isSkinnedMesh || Object.keys(g.morphAttributes).length) return "the game builds this moving shape in code, which can't be edited yet";
   if (position.count > 400000) return "it is too detailed to edit live";

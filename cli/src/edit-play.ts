@@ -1,15 +1,15 @@
 // Runs a game with the live editor and answers it: notes go to the LLM, edits go to the project's edits folder, and
 // changes made there by anyone else go to the game.
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { basename, join } from "node:path";
 import { EventEmitter } from "node:events";
 import { messageFile } from "../live-edit/link.ts";
 import type { AssetState, Clicked, TestRun, ToGame, ToTool } from "../live-edit/messages.ts";
 import type { Reply } from "./edit-claude.ts";
 import type { LiveBuild } from "./edit-build.ts";
 import type { Place, Plan } from "./edit-plan.ts";
-import { Store, writeWhole } from "./edit-store.ts";
+import { stamp, Store, writeWhole } from "./edit-store.ts";
 
 /** Turns a note into a plan. `repair` gets the refusal of its last plan and may try once more. */
 export interface NoteWriter {
@@ -39,7 +39,11 @@ export class Session extends EventEmitter {
   private readonly queues = new Map<string, Promise<void>>();
   private readonly times = new Map<number, Partial<Timing> & { at: number }>();
   private readonly timings: Timing[] = [];
-  private stamps = new Map<string, number>();
+  /** The version each note has just made, until the game shows or refuses it. */
+  private readonly fresh = new Map<number, { key: string; version: number }>();
+  /** Why the game could not show what a note made. */
+  private readonly refusals = new Map<number, string>();
+  private stamps = new Map<string, string>();
   private watching?: ReturnType<typeof setInterval>;
   readonly log: string[] = [];
   readonly trace: unknown[] = [];
@@ -58,8 +62,8 @@ export class Session extends EventEmitter {
     const other = existsSync(owner) ? Number(readFileSync(owner, "utf8")) : 0;
     if (other && alive(other)) return Promise.reject(new Error(`This game is already open for editing (process ${other}). Close it first, or use another --out.`));
     this.clear();
-    this.send({ t: "hello", assets: this.store.keys().map(k => this.state(k)), test: opts.test });
-    this.look();
+    this.stamps = this.files();
+    this.hello(opts.test);
     const child = this.child = spawn(binary, ["--runtime", runtime, "--script", script, ...flags], { cwd: out, stdio: ["ignore", "ignore", "pipe"] });
     writeWhole(owner, String(child.pid));
     let rest = "";
@@ -91,6 +95,13 @@ export class Session extends EventEmitter {
     });
     this.watching = setInterval(() => this.watch(), 100);
     return ready;
+  }
+
+  /** The first message: every list that can be read, and what is wrong with the others. */
+  private hello(test?: TestRun) {
+    const { keys, problems } = this.store.edited(), lines = problems.map(p => p.message);
+    const assets = keys.flatMap(k => { try { return [this.state(k)]; } catch (e) { lines.push((e as Error).message); return []; } });
+    this.send({ t: "hello", assets, test, ...(lines.length ? { problems: lines } : {}) });
   }
 
   get pid() { return this.child?.pid; }
@@ -131,9 +142,9 @@ export class Session extends EventEmitter {
   }
 
   state(key: string): AssetState {
-    const { steps, sliders, undo, redo } = this.store.get(key);
+    const { version, steps, sliders, undo, redo } = this.store.get(key);
     const made = key.startsWith("code:") ? Buffer.from(this.store.source(key).bytes).toString("base64") : undefined;
-    return { key, steps, sliders, undo, redo, made };
+    return { key, version, steps, sliders, undo, redo, made };
   }
 
   private receive(m: ToTool) {
@@ -158,12 +169,18 @@ export class Session extends EventEmitter {
       case "undo": case "redo": store.move(m.key, m.t === "undo" ? -1 : 1); this.answer(m.key, { from: m.t }); this.export(m.key); return;
       case "note": this.enqueue(m); return;
       case "refused": {
-        const now = store.get(m.key);
-        if (now.version) store.drop(m.key, now.version);
-        this.look();
+        const made = m.note === undefined ? undefined : this.fresh.get(m.note);
+        // Only what a note has just made is taken back. Saved edits stay, whatever the game says about them.
+        if (made?.key !== m.key || made.version !== m.version) { this.send({ t: "failed", note: m.note, message: m.message }); return; }
+        this.fresh.delete(m.note!);
+        this.refusals.set(m.note!, m.message);
+        this.times.delete(m.note!);
+        store.drop(m.key, m.version);
+        this.answer(m.key, {});
         return;
       }
       case "shown": {
+        if (m.note !== undefined) this.fresh.delete(m.note);
         const t = m.note === undefined ? undefined : this.times.get(m.note);
         if (!t) return;
         Object.assign(t, { applied: m.applied - t.at, frame: m.frame - t.at, build: m.build, ok: true });
@@ -173,7 +190,13 @@ export class Session extends EventEmitter {
     }
   }
 
-  private answer(key: string, more: Partial<ToGame & { t: "state" }>) { this.send({ t: "state", state: this.state(key), ...more }); this.look(); }
+  /** Sends the list in force, after this session has changed it or has looked again. */
+  private answer(key: string, more: Partial<ToGame & { t: "state" }>) {
+    const file = basename(this.store.file(key)), { wrote } = this.store, mine = wrote.get(file);
+    // Only this one writing is no news: another asset's file, or this one written again since, still is.
+    if (mine) { this.stamps.set(file, mine); wrote.delete(file); }
+    this.send({ t: "state", state: this.state(key), ...more });
+  }
 
   // ------------------------------------------------------------------------------------------ notes
 
@@ -193,6 +216,7 @@ export class Session extends EventEmitter {
     this.send({ t: "status", note: m.note, text: "Thinking…" });
     const show = (plan: Plan, said?: string) => {
       const done = this.store.apply(m.key, plan, m.place, "note", m.text);
+      if (done.changed) this.fresh.set(m.note, { key: m.key, version: done.version });
       this.answer(m.key, { note: m.note, said, cannot: plan.cannot, warnings: done.warnings.map(w => w.message) });
       if (done.changed) { this.export(m.key); t.saved = epoch() - m.at; }
       return done;
@@ -214,13 +238,17 @@ export class Session extends EventEmitter {
     t.answered = epoch() - m.at;
     t.reply ??= t.answered;
     t.repaired = answer.repaired;
-    const { sliders, ...rest } = answer.plan;
+    // The operations are in the list already. If they were undone or built on since, that stands.
+    const early = first?.done.changed ? first.done : undefined, refused = this.refusals.get(m.note);
+    this.refusals.delete(m.note);
+    if (early && refused !== undefined) throw new Error(refused);
+    const { sliders, ...rest } = answer.plan, same = JSON.stringify(rest) === JSON.stringify(first?.plan);
     let done: ReturnType<typeof show>;
-    if (first?.done.changed && JSON.stringify(rest) === JSON.stringify(first.plan)) {
-      done = { ...first.done, sliders: this.store.setSliders(m.key, first.done.version, { ...rest, sliders }) };
-      this.answer(m.key, {});
+    if (early && (same || this.store.get(m.key).version !== early.version)) {
+      done = { ...early, sliders: this.store.setSliders(m.key, early.version, { ...rest, sliders }) };
+      this.answer(m.key, same ? {} : { note: m.note, said: answer.said, cannot: answer.plan.cannot, warnings: early.warnings.map(w => w.message) });
     } else {
-      if (first?.done.changed) { this.store.drop(m.key, first.done.version); t.frame = undefined; }
+      if (early) { this.store.drop(m.key, early.version); t.frame = undefined; }
       done = show(answer.plan, answer.said);
     }
     if (!done.changed) this.times.delete(m.note); else this.finish(m.note);
@@ -237,29 +265,25 @@ export class Session extends EventEmitter {
     this.emit("timing", timing);
   }
 
+  /** Writes the edited files for other programs. An edit stands even when that fails. */
   private export(key: string) {
-    if (this.store.get(key).version) this.store.export(key);
+    try { if (this.store.get(key).version && this.store.hasSource(key)) this.store.export(key); } catch (e) { this.send({ t: "failed", message: (e as Error).message }); }
   }
 
   // ------------------------------------------------------------------------------------------ other people's edits
 
-  /** Remembers the files as they are, so only somebody else's change counts as one. */
-  private look() { this.stamps = this.files(); }
-
   private files() {
-    const out = new Map<string, number>();
+    const out = new Map<string, string>();
     if (existsSync(this.store.folder)) for (const f of readdirSync(this.store.folder)) {
-      if (f.endsWith(".json") && f !== "map.json") try { out.set(f, statSync(join(this.store.folder, f)).mtimeMs); } catch { /* just replaced */ }
+      if (f.endsWith(".json") && f !== "map.json") try { out.set(f, stamp(join(this.store.folder, f))); } catch { /* just replaced */ }
     }
     return out;
   }
 
+  /** Tells the game about the files that somebody else has written. */
   private watch() {
-    const now = this.files(), old = this.stamps;
-    if (now.size === old.size && [...now].every(([f, t]) => old.get(f) === t)) return;
+    const now = this.files(), changed = [...now].filter(([f, t]) => this.stamps.get(f) !== t);
     this.stamps = now;
-    try {
-      for (const key of this.store.keys()) if (old.get(this.store.file(key).split(/[\\/]/).pop()!) !== now.get(this.store.file(key).split(/[\\/]/).pop()!)) this.answer(key, { from: "cli" });
-    } catch (e) { this.send({ t: "failed", message: "The edits folder can't be read: " + (e as Error).message }); }
+    for (const [f] of changed) try { this.send({ t: "state", state: this.state(this.store.keyOf(f)), from: "cli" }); } catch (e) { this.send({ t: "failed", message: (e as Error).message }); }
   }
 }

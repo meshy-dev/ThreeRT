@@ -5,12 +5,14 @@
 import type { Slider } from "../src/edit-plan.ts";
 
 export interface ShownSlider extends Slider { min: number; max: number; by: number; value: number; unit: string }
-export interface Row { id: number; text: string; status: string; bad?: boolean; busy?: boolean }
+export interface Row { id: number; /** What a message that answers no note is about. */ kind?: string; text: string; status: string; bad?: boolean; busy?: boolean }
 export interface PanelState {
   paused: boolean;
   /** What is selected, or why nothing is. */
   title?: string; detail?: string; error?: string;
   copies: number; all: boolean; editable: boolean;
+  /** So many are drawn as one. */
+  together?: number;
   rows: Row[]; sliders: ShownSlider[]; undo: boolean; redo: boolean;
   mark?: { x: number; y: number };
 }
@@ -56,7 +58,7 @@ export class Panel {
   }
 
   /** The overlay does not pass a cleared value on to the real text field, so a sent note gets a new field. */
-  private freshInput() {
+  freshInput() {
     const area = this.areas.get("note")!;
     area.innerHTML = "";
     const line = document.createElement("div");
@@ -77,6 +79,9 @@ export class Panel {
 
   focusNote() { this.input.focus(); }
 
+  /** A note has been begun. */
+  get typing() { return !!this.input.value; }
+
   private write(name: string, html: string) {
     if (this.drawn.get(name) === html) return;
     this.drawn.set(name, html);
@@ -92,10 +97,11 @@ export class Panel {
       : s.title ? `<div style="${TEXT}"><b>${escape(s.title)}</b><br><span style="opacity:.7">${escape(s.detail ?? "")}</span></div>`
       : `<div style="${TEXT}opacity:.8;">Click an object in the game.</div>`);
     const choice = (all: boolean, text: string) => `<button data-act="${all ? "all" : "one"}" style="${BUTTON}${s.all === all ? "background:#7a5b16;" : ""}">${text}</button>`;
-    this.write("scope", s.editable && s.copies > 1 ? `<div style="${TEXT}margin:8px 0 0;">Change ${choice(false, "only this one")}${choice(true, `all ${s.copies} copies`)}</div>` : "");
+    this.write("scope", (s.editable && s.copies > 1 ? `<div style="${TEXT}margin:8px 0 0;">Change ${choice(false, "only this one")}${choice(true, `all ${s.copies} copies`)}</div>` : "")
+      + (s.editable && s.together ? `<div style="${TEXT}margin:8px 0 0;opacity:.8;">The game draws ${s.together} of these as one, so all of them change.</div>` : ""));
     this.areas.get("note")!.style.display = s.editable ? "block" : "none";
     this.write("rows", s.rows.slice(-4).map(r => `<div style="${TEXT}margin:6px 0;padding:6px 8px;border-radius:7px;background:#0f1013;">` +
-      `“${escape(r.text)}”<br><span style="color:${r.bad ? "#ffb4a2" : r.busy ? "#ffd166" : "#9fd8b8"}">${escape(r.status)}</span></div>`).join(""));
+      `${r.text ? `“${escape(r.text)}”<br>` : ""}<span style="color:${r.bad ? "#ffb4a2" : r.busy ? "#ffd166" : "#9fd8b8"}">${escape(r.status)}</span></div>`).join(""));
     // A slider that is being dragged must stay the same element, so its value is left out of the comparison.
     const same = JSON.stringify(s.sliders.map(({ value, ...rest }) => rest)), area = this.areas.get("sliders")!;
     if (this.drawn.get("sliders") !== same) {

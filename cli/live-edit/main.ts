@@ -54,12 +54,13 @@ export class LiveEdit {
     const { clock, tracker, link } = this;
     tracker.install(Tracker.listen());
     tracker.onLoaded = m => this.swapper.prepare(m);
-    tracker.onCopy = c => this.dressCopy(c);
+    tracker.onCopy = c => { if (this.states.get(c.asset.key)?.steps.length) this.swapper.waiting.add(c); };
     this.swapper.onShape = list => this.reshape(list);
     for (const m of modules.physics ?? []) this.colliders.watch(m);
     this.stage.install();
+    this.stage.onDraw = scene => this.beforeDraw(scene);
     link.onMessage = m => this.message(m);
-    this.input = new InputGate(() => this.panel?.root, { toggle: () => this.toggle(), handle: (e, onPanel) => this.event(e, onPanel) });
+    this.input = new InputGate(() => this.panel?.root, { toggle: () => this.toggle(), now: () => clock.now(), handle: (e, onPanel) => this.event(e, onPanel) });
     this.panel = new Panel({
       toggle: () => this.toggle(), submit: text => this.submit(text), scope: all => { this.all = all; this.draw(); },
       slide: (step, param, value, done) => { if (this.selected) this.slide = { key: this.selected.asset.key, step, param, value, done, at: epoch() }; },
@@ -71,6 +72,7 @@ export class LiveEdit {
     // The tool has left its first message before it started the game.
     link.poll();
     link.send({ t: "ready", at: epoch() });
+    clock.drive();
     this.draw();
   }
 
@@ -119,35 +121,41 @@ export class LiveEdit {
     if (this.clock.paused) return;
     this.clock.pause();
     this.input.pause();
+    this.report("lost", this.tracker.missing().map(key => `The saved edit of ${key.replace(/^code:|-\w+$/g, "")} is not in this picture: no object here looks like the one it was made for.`));
     this.draw();
+  }
+
+  /** Puts messages about saved edits above the notes, in place of the last ones of their kind. */
+  private report(kind: string, lines: string[]) {
+    const others = this.rows.filter(r => r.kind !== kind), mine = lines.map(status => ({ id: 0, kind, text: "", status, bad: true }));
+    this.rows.splice(0, Infinity, ...mine, ...others);
   }
 
   async resume() {
     if (!this.clock.paused) return;
     this.tidySlide();
     await this.input.resume();
+    this.panel.freshInput();
     this.selected = undefined; this.mark = undefined; this.error = undefined;
     this.clock.resume();
     this.draw();
   }
 
   private event(e: Event, onPanel: boolean) {
-    if (onPanel) {
-      // Clicking a button must not end typing in the note, but the panel's own controls need their events.
-      this.panel.handle(e);
-      return;
-    }
     const key = e as KeyboardEvent, pointer = e as PointerEvent;
-    if (e.type === "pointerdown" && pointer.button === 0) this.pickAt(pointer.clientX, pointer.clientY);
-    else if (e.type === "keydown" && key.code === "KeyZ" && (key.metaKey || key.ctrlKey)) this.back(key.shiftKey ? "redo" : "undo");
+    // While a note is being written, undo is the text's.
+    if (e.type === "keydown" && key.code === "KeyZ" && (key.metaKey || key.ctrlKey) && !(onPanel && this.panel.typing)) this.back(key.shiftKey ? "redo" : "undo");
+    // Clicking a button must not end typing in the note, but the panel's own controls need their events.
+    else if (onPanel) this.panel.handle(e);
+    else if (e.type === "pointerdown" && pointer.button === 0) this.pickAt(pointer.clientX, pointer.clientY);
   }
 
   // ------------------------------------------------------------------------------------------ picking
 
   pickAt(x: number, y: number): Picked | string {
     this.tidySlide();
-    const { view } = this.stage;
-    return this.choose(view ? this.tracker.silently(() => this.picker.pick(view, x, y)) : "The game has not drawn anything yet.", x, y);
+    const views = this.stage.views();
+    return this.choose(views.length ? this.tracker.silently(() => this.picker.pick(views, x, y)) : "The game has not drawn anything yet.", x, y);
   }
 
   /** Makes what was found the thing that notes and sliders are about. */
@@ -165,9 +173,8 @@ export class LiveEdit {
     return found;
   }
 
-  private sendCopies({ asset, copy, place }: Picked) {
-    const scene = this.stage.view?.scene;
-    this.link.send({ t: "copies", key: asset.key, name: asset.name, copies: asset.copies.filter(c => !scene || inScene(c, scene))
+  private sendCopies({ asset, copy, place, scene }: Picked) {
+    this.link.send({ t: "copies", key: asset.key, name: asset.name, copies: asset.copies.filter(c => inScene(c, scene))
       .map(c => ({ id: c.id, up: c === copy ? place.up! : place.ups?.[c.id] ?? place.up! })) });
   }
 
@@ -197,6 +204,7 @@ export class LiveEdit {
         this.states.set(a.key, a);
         if (a.made) this.tracker.wanted.set(a.key, fromBase64(a.made));
       }
+      this.report("unreadable", m.problems ?? []);
       if (m.test) {
         if (m.test.step) this.clock.step = m.test.step;
         if (m.test.seed !== undefined) this.clock.random = seeded(m.test.seed);
@@ -218,11 +226,11 @@ export class LiveEdit {
     const row = this.rows.find(r => r.id === note);
     this.followed = 0;
     const asset = this.tracker.assets.get(state.key), changed = JSON.stringify(before?.steps ?? []) !== JSON.stringify(state.steps);
-    let build = 0;
+    let build = 0, notes: string[] = [];
     if (asset && changed) {
-      try { build = this.show(asset, state.steps); } catch (e) {
+      try { ({ build, notes } = this.show(asset, state.steps)); } catch (e) {
         const message = (e as Error).message;
-        this.link.send({ t: "refused", key: state.key, note, message });
+        this.link.send({ t: "refused", key: state.key, version: state.version, note, message });
         if (row) { row.status = message; row.bad = true; row.busy = false; } else this.error = message;
         this.draw();
         return;
@@ -231,7 +239,7 @@ export class LiveEdit {
     }
     this.states.set(state.key, state);
     if (row) {
-      const lines = [m.said, m.cannot && `Not done: ${m.cannot}`, ...m.warnings ?? []];
+      const lines = [m.said, m.cannot && `Not done: ${m.cannot}`, ...m.warnings ?? [], ...notes];
       row.status = lines.filter(Boolean).join(" ") || "Done";
       row.bad = !changed && !!m.cannot;
       row.busy = false;
@@ -239,23 +247,31 @@ export class LiveEdit {
     this.draw();
   }
 
-  /** Shows a list on every copy, or throws and leaves the game as it was. Returns the milliseconds it took to build. */
-  private show(asset: Asset, steps: Step[]): number {
+  /** Shows a list on every copy, or throws and leaves the game as it was. `build`: the milliseconds it took to work out. */
+  private show(asset: Asset, steps: Step[]): { build: number; notes: string[] } {
     const from = realNow();
     return this.tracker.silently(() => {
-      const change = this.swapper.prepareChange(asset, steps), took = realNow() - from;
+      const change = this.swapper.prepareChange(asset, steps), build = realNow() - from;
       change.show();
-      return took;
+      return { build, notes: change.notes };
     });
   }
 
-  /** A copy that has just come to be gets the edits it had last time. */
-  private dressCopy(copy: Copy) {
-    const state = this.states.get(copy.asset.key);
-    if (!state?.steps.length) return;
-    try { this.show(copy.asset, state.steps); } catch (e) {
-      this.link.send({ t: "refused", key: copy.asset.key, message: (e as Error).message });
+  /** The game is about to draw a scene, so whatever it has just put there is as it wants it. That is when saved edits go
+   *  on: earlier, the game's own set-up code would work on an edited object. */
+  private beforeDraw(scene: THREE.Scene) {
+    const { tracker, swapper } = this;
+    tracker.settle(scene);
+    const assets = swapper.disturbed(tracker.fresh());
+    for (const c of swapper.waiting) if (inScene(c, scene)) { swapper.waiting.delete(c); assets.add(c.asset); }
+    for (const asset of assets) {
+      const state = this.states.get(asset.key);
+      if (state) try { this.show(asset, state.steps); } catch (e) {
+        // Nothing is lost: the edit stays in the project, and the panel says what is wrong.
+        this.link.send({ t: "refused", key: asset.key, version: state.version, message: (e as Error).message });
+      }
     }
+    swapper.follow();
   }
 
   private reshape(list: { mesh: THREE.Mesh; before: THREE.BufferGeometry }[]) {
@@ -274,7 +290,7 @@ export class LiveEdit {
     const steps = state.steps.map(step => step.id === s.step ? { ...step, values: { ...step.values, [s.param]: s.value } } : step);
     try {
       if (steps.find(x => x.id === s.step)?.values[s.param] !== state.steps.find(x => x.id === s.step)?.values[s.param]) {
-        const started = epoch(), build = this.show(asset, steps);
+        const started = epoch(), { build } = this.show(asset, steps);
         this.waiting.push({ key: "", received: s.at, started, applied: epoch(), build, draws: this.stage.draws, tries: 0 });
         this.states.set(s.key, { ...state, steps });
       }
@@ -308,7 +324,7 @@ export class LiveEdit {
     this.panel.draw({
       paused: this.clock.paused, title: s && (c!.part && c!.part.toLowerCase() !== s.asset.name.toLowerCase() ? `${s.asset.name}, ${c!.part}` : s.asset.name),
       detail: s && `${c!.size.join(" × ")} m${c!.copies > 1 ? `, copy ${s.copy.id.split("#")[1]}` : ""}`,
-      error: this.error, copies: c?.copies ?? 0, all: this.all, editable: !!s, rows: this.rows, sliders, undo: !!state?.undo, redo: !!state?.redo, mark: this.mark,
+      error: this.error, copies: c?.copies ?? 0, together: c?.together, all: this.all, editable: !!s, rows: this.rows, sliders, undo: !!state?.undo, redo: !!state?.redo, mark: this.mark,
     });
   }
 

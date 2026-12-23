@@ -40,7 +40,7 @@ export function names([L, a, b]: Vec3): string[] {
 
 // ------------------------------------------------------------------------------------------------ the surface
 
-interface Tri { p: Float64Array; n: Vec3; area: number; part: string; lab: Vec3; rough: number; metal: number }
+interface Tri { p: Float64Array; n: Vec3; area: number; part: string; lab: Vec3; rough: number; metal: number; /** The light it gives off, up to a full white. */ glow: Vec3 }
 /** An asset's surface, turned the way the player sees it. */
 export class Surface {
   tris: Tri[] = [];
@@ -52,7 +52,7 @@ export class Surface {
   constructor(model: Model, up: Vec3) {
     this.model = model;
     for (const part of model.parts) {
-      const m = multiply(uprightFrame(up), part.toAsset), { index, position, color, look } = part;
+      const m = multiply(uprightFrame(up), part.toAsset), { index, position, color, look } = part, glow = look.emissive.map(v => Math.min(1, v * look.glow)) as Vec3;
       for (let t = 0; t < index.length; t += 3) {
         const p = new Float64Array(9), c = [0, 0, 0];
         for (let k = 0; k < 3; k++) {
@@ -63,7 +63,7 @@ export class Surface {
         const u = [p[3] - p[0], p[4] - p[1], p[5] - p[2]], w = [p[6] - p[0], p[7] - p[1], p[8] - p[2]];
         const n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]], l = Math.hypot(...n);
         if (!(l > 0)) continue;
-        this.tris.push({ p, n: n.map(v => v / l) as Vec3, area: l / 2, part: part.name, lab: oklab(c), rough: look.roughness, metal: look.metalness });
+        this.tris.push({ p, n: n.map(v => v / l) as Vec3, area: l / 2, part: part.name, lab: oklab(c), rough: look.roughness, metal: look.metalness, glow });
         this.area += l / 2;
       }
     }
@@ -245,15 +245,22 @@ export class Comparison {
       const n = this.a.nearest(at, o => o.part === t.part);
       move += n.d / this.a.size / points.length;
       color += Math.hypot(...t.lab.map((v, k) => v - n.t!.lab[k])) / points.length;
+      color += Math.hypot(...t.glow.map((v, k) => v - n.t!.glow[k])) / points.length;
       gloss += (Math.abs(t.rough - n.t!.rough) + Math.abs(t.metal - n.t!.metal)) * 0.2 / points.length;
     }
     return move + color + gloss;
   }
 
-  check(c: Check, cannot?: string): Verdict {
+  /** How much more light the object gives off than before. */
+  private lit() { const sum = (s: Surface) => s.tris.reduce((n, t) => n + (t.glow[0] + t.glow[1] + t.glow[2]) * t.area, 0) / s.area; return sum(this.b) - sum(this.a); }
+
+  /** `cannot`: what the reply says it could not do. `glows`: the note asks for light. */
+  check(c: Check, cannot?: string, glows = false): Verdict {
     const within = (v: number, [lo, hi]: Range) => (lo === null || v >= lo) && (hi === null || v <= hi), n = (v: number) => Math.round(v * 1000) / 1000;
     const where = [c.part, c.region].filter(Boolean).join(" ");
     if (c.refuse) { const v = this.changed({}); return { ok: v < 1e-6 && !!cannot, text: cannot ? v < 1e-6 ? "refused" : "refused, but changed something" : "did not refuse" }; }
+    // A steady glow in place of "glow when I come close" is a look-alike, which the reply was told not to give.
+    if (c.partial && !glows && this.lit() > 0.01) return { ok: false, text: "glows all the time in place of what it can't do" };
     if (c.partial) return { ok: !!cannot, text: cannot ? "says what it could not do" : "does not say what it could not do" };
     if (c.m === "color") {
       const mine = this.b.tris.filter(this.keep(this.b, c)), total = mine.reduce((s, t) => s + t.area, 0);

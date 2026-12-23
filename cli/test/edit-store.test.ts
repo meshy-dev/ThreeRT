@@ -1,0 +1,387 @@
+// The project's side of live edit: the edits folder with several writers in it, what the tool answers the game, and
+// what the builder makes of a game's own settings.
+import assert from "node:assert/strict";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { after, test } from "node:test";
+import type { Clicked, ToGame, ToTool } from "../live-edit/messages.ts";
+import { gameNames, packagesOf } from "../src/edit-build.ts";
+import { loadModel } from "../src/edit-model.ts";
+import { applyPlan, evaluate, PlanError, type Plan } from "../src/edit-plan.ts";
+import { Session, type Answer, type NoteWriter } from "../src/edit-play.ts";
+import { Store } from "../src/edit-store.ts";
+import { bytesOf } from "./edit-samples.ts";
+
+const dirs: string[] = [];
+after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
+function folder() {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "edit-store-")));
+  dirs.push(dir);
+  return dir;
+}
+function project() {
+  const dir = folder();
+  cpSync(resolve(import.meta.dirname, "../live-edit/sample/rock-yard/assets"), join(dir, "assets"), { recursive: true });
+  return dir;
+}
+const rock = "assets/rock.glb", crate = "assets/crate.glb", lantern = "assets/lantern.glb";
+const FLAT: Plan = { add: [{ op: "flatten" }] }, MOSS: Plan = { add: [{ op: "cover", with: "moss" }] }, BIG: Plan = { add: [{ op: "scale", size: 1.5 }] };
+const ids = (s: Store, key = rock) => s.get(key).steps.map(x => x.id);
+/** Runs `f` once, inside the next call of a method. */
+function during(object: object, method: string, f: () => void) {
+  const o = object as Record<string, (...a: unknown[]) => unknown>, real = o[method];
+  o[method] = function (...a) { o[method] = real; f(); return real.apply(this, a); };
+}
+
+// ---------------------------------------------------------------------------------------------- several writers
+
+test("somebody else's edit between reading and writing is built on, not lost", () => {
+  const dir = project(), one = new Store(dir), two = new Store(dir);
+  // `source` is read after the list and before the new one is written.
+  during(one, "source", () => two.apply(rock, FLAT, {}, "cli"));
+  assert.equal(one.apply(rock, MOSS, {}, "cli").version, 2);
+  assert.deepEqual(ids(one), ["flatten1", "cover1"]);
+  during(one, "commit", () => two.apply(rock, BIG, {}, "cli"));
+  one.set(rock, "flatten1", "depth", 0.5);
+  assert.deepEqual(ids(two), ["flatten1", "cover1", "scale1"]);
+  assert.equal(two.get(rock).steps[0].values.depth, 0.5);
+  // Two drags of one slider share a version number, so the number alone would not tell.
+  one.set(rock, "flatten1", "depth", 0.6);
+  const { version } = one.get(rock);
+  during(one, "source", () => two.set(rock, "flatten1", "depth", 0.7));
+  one.apply(rock, { add: [{ op: "smooth" }] }, {}, "cli");
+  assert.equal(one.get(rock).version, version + 1);
+  assert.equal(one.get(rock).steps[0].values.depth, 0.7);
+});
+
+test("an expected version is checked when the change is written, not only before the work", () => {
+  const dir = project(), one = new Store(dir), two = new Store(dir);
+  during(one, "source", () => two.apply(rock, FLAT, {}, "cli"));
+  assert.throws(() => one.apply(rock, MOSS, {}, "cli", undefined, false, 0), /version 1, not 0/);
+  assert.deepEqual(ids(one), ["flatten1"]);
+  during(one, "commit", () => two.apply(rock, MOSS, {}, "cli"));
+  assert.throws(() => one.set(rock, "flatten1", "depth", 0.5, "cli", 1), /version 2, not 1/);
+  assert.throws(() => one.move(rock, -1, 1), /version 2, not 1/);
+  assert.equal(one.get(rock).version, 2);
+  assert.deepEqual(readdirSync(join(dir, "edits")), ["assets-rock.json"], "nothing is left lying around");
+});
+
+test("the last look at the file and its replacement are one step for other processes, and a crash blocks nobody", () => {
+  const dir = project(), one = new Store(dir), lock = one.file(rock) + ".lock", locked: boolean[] = [], o = one as unknown as { text(key: string): string }, real = o.text;
+  o.text = function (key) { locked.push(existsSync(lock)); return real.call(this, key); };
+  one.apply(rock, FLAT, {}, "cli");
+  assert.deepEqual(locked, [false, true]);
+  writeFileSync(lock, "");
+  const old = Date.now() / 1000 - 60;
+  utimesSync(lock, old, old);
+  one.apply(rock, MOSS, {}, "cli");
+  assert.deepEqual(ids(one), ["flatten1", "cover1"]);
+  assert.deepEqual(readdirSync(join(dir, "edits")), ["assets-rock.json"]);
+});
+
+test("somebody who never stops writing makes an edit fail, not wait for ever", () => {
+  const dir = project(), one = new Store(dir), two = new Store(dir), real = one.source.bind(one);
+  let n = 0;
+  one.source = key => { two.apply(rock, { add: [{ op: "scale", size: 1 + ++n / 100 }] }, {}, "cli"); return real(key); };
+  assert.throws(() => one.apply(rock, MOSS, {}, "cli"), /changed by somebody else/);
+  assert.ok(!ids(two).includes("cover1"));
+});
+
+// ---------------------------------------------------------------------------------------------- names
+
+test("a file has one key, however it is typed", t => {
+  const dir = project(), s = new Store(dir), link = join(folder(), "link");
+  for (const name of ["rock", "rock.glb", rock, "./" + rock, "assets/../assets/rock.glb", join(dir, rock), "assets-rock"]) assert.equal(s.resolveKey(name), rock, name);
+  if (existsSync(join(dir, "assets/ROCK.GLB"))) assert.equal(s.resolveKey("assets/Rock.glb"), rock);
+  else t.diagnostic("this disk tells upper from lower case");
+  symlinkSync(dir, link, "junction");
+  assert.equal(s.resolveKey(join(link, rock)), rock);
+  assert.equal(new Store(link).resolveKey(join(dir, rock)), rock);
+  mkdirSync(join(dir, "game/assets"), { recursive: true });
+  cpSync(join(dir, crate), join(dir, "game", crate));
+  const inner = new Store(join(dir, "game"));
+  for (const name of ["../" + rock, join(dir, rock)]) assert.throws(() => inner.resolveKey(name), /is not in the project/);
+  assert.equal(inner.resolveKey("crate"), crate);
+  // Edits whose file is gone can still be named by its path.
+  s.apply(rock, FLAT, {}, "cli");
+  rmSync(join(dir, rock));
+  assert.equal(s.resolveKey("./" + rock), rock);
+});
+
+test("every asset has an edits file and edited files of its own", () => {
+  const dir = project(), s = new Store(dir), names = ["岩", "木", "my rock", "my-rock", "a/b", "a-b", "a_b", "été"];
+  mkdirSync(join(dir, "assets/a"));
+  const keys = names.map(n => `assets/${n}.glb`);
+  for (const k of keys) cpSync(join(dir, rock), join(dir, k));
+  cpSync(join(dir, rock), join(dir, "map.glb"));
+  keys.push("map.glb", "code:Post-1a", "code:Post 1a");
+  for (const k of keys.slice(-2)) s.saveMade(k, bytesOf("rock"));
+  for (const k of keys) s.apply(k, FLAT, {}, "cli");
+  assert.equal(new Set(keys.map(k => s.file(k).toLowerCase())).size, keys.length);
+  assert.equal(new Set(keys.flatMap(k => s.export(k).map(f => f.path.toLowerCase()))).size, keys.length);
+  assert.deepEqual(s.edited().problems, []);
+  assert.deepEqual(s.keys().sort(), [...keys].sort());
+  assert.equal(s.file(rock), join(dir, "edits/assets-rock.json"), "a plain name stays readable");
+});
+
+// ---------------------------------------------------------------------------------------------- what is broken
+
+const CONFLICT = '<<<<<<< HEAD\n{"asset":"assets/rock.glb"}\n=======\n';
+
+test("a renamed asset or a broken edits file is named and leaves the others alone", () => {
+  const dir = project(), s = new Store(dir);
+  for (const k of [rock, crate]) { s.apply(k, FLAT, {}, "cli"); s.apply(k, MOSS, {}, "cli"); }
+  renameSync(join(dir, crate), join(dir, "assets/box.glb"));
+  assert.deepEqual(ids(s, crate), ["flatten1", "cover1"]);
+  assert.equal(s.move(crate, -1), 1, "undo needs no source file");
+  assert.throws(() => s.apply(crate, MOSS, {}, "cli"), /source file of assets\/crate.glb is gone/);
+  writeFileSync(s.file(rock), CONFLICT);
+  assert.deepEqual(s.keys(), [crate]);
+  assert.match(s.edited().problems[0].message, /^edits\/assets-rock\.json can't be read/);
+  assert.throws(() => s.get(rock), /edits\/assets-rock\.json can't be read/);
+  assert.throws(() => s.apply(rock, FLAT, {}, "cli"), /can't be read/);
+  assert.equal(readFileSync(s.file(rock), "utf8"), CONFLICT);
+  assert.equal(s.resolveKey("box"), "assets/box.glb");
+  writeFileSync(s.file(rock), "[]");
+  assert.match(s.edited().problems[0].message, /assets-rock\.json can't be read: it holds no list/);
+  // The list of copies can be in conflict too.
+  writeFileSync(join(dir, "edits/map.json"), CONFLICT);
+  assert.equal(s.move(crate, -1), 0);
+  assert.ok(s.edited().problems.some(p => /^edits\/map\.json can't be read/.test(p.message)));
+  assert.throws(() => s.place(crate, ["crate#1"]), /map\.json can't be read/);
+  assert.throws(() => s.noteCopies(crate, "crate", []), /map\.json can't be read/);
+});
+
+test("the source file counts as changed only when it has changed", () => {
+  const dir = project(), s = new Store(dir);
+  assert.equal(s.changedSource(rock), false);
+  s.apply(rock, FLAT, {}, "cli");
+  assert.equal(s.changedSource(rock), false);
+  cpSync(join(dir, crate), join(dir, rock));
+  assert.equal(s.changedSource(rock), true);
+});
+
+test("a step whose part is gone from the file warns and changes nothing", () => {
+  const model = loadModel(bytesOf("lantern")), names = model.parts.map(p => p.name);
+  for (const add of [{ op: "scale", size: 1.5 }, { op: "flatten", below: 0.5 }, { op: "taper" }, { op: "recolor", color: "#ff0000" }]) {
+    const steps = applyPlan([], { add: [{ ...add, part: "Lamp" }, { op: "scale", size: 2 }] }, names);
+    const without = { ...model, parts: model.parts.filter(p => p.name !== "Lamp") };
+    const { model: now, warnings } = evaluate(without, steps);
+    assert.deepEqual(warnings.map(w => w.step), [steps[0].id]);
+    assert.match(warnings[0].message, /no part Lamp any more/);
+    assert.deepEqual(now.parts[0].position, evaluate(without, steps.slice(1)).model.parts[0].position);
+  }
+  const [step] = applyPlan([], FLAT, names, { within: ["none of these"] });
+  const { model: same, warnings } = evaluate(model, [step]);
+  assert.equal(warnings.length, 1);
+  assert.deepEqual(same.parts, model.parts);
+});
+
+test("a plan with an unknown field, or that is no plan, is refused with an example that works", () => {
+  const steps = applyPlan([], FLAT, ["Rock"]);
+  const bad: [unknown, RegExp][] = [
+    [{ add: [{ op: "flatten" }], chnage: [{ step: "nope" }], removes: ["zzz"] }, /"chnage" or "removes".*Allowed: add, change, remove/s],
+    [{ op: "flatten" }, /single step.*add/s], [[{ op: "flatten" }], /not a list.*add/s], [null, /not null/], ["flatten", /not "flatten"/], [undefined, /not undefined/],
+    [{ change: [null] }, /change 1: A change has to be an object/], [{ sliders: "size" }, /sliders has to be a list/],
+  ];
+  for (const [plan, says] of bad) try { applyPlan(steps, plan as Plan, ["Rock"]); assert.fail("accepted " + JSON.stringify(plan)); } catch (e) {
+    assert.ok(e instanceof PlanError, String(e));
+    assert.match(e.message, says);
+    const x = e.problems[0].example as Plan & { step?: string };
+    assert.doesNotThrow(() => applyPlan(steps, x.step ? { change: [x as { step: string }] } : x, ["Rock"]), JSON.stringify(x));
+  }
+  assert.doesNotThrow(() => applyPlan(steps, { add: undefined, sliders: [], cannot: "sing" }, ["Rock"]));
+});
+
+// ---------------------------------------------------------------------------------------------- answering the game
+
+/** The tool without a game: `hear` is what the game says, `sent` what it is told. */
+function live(dir: string, writer?: NoteWriter) {
+  mkdirSync(join(dir, "out"), { recursive: true });
+  // Node refuses the host's options and ends at once, after the first message is out.
+  const s = new Session({ project: dir, out: join(dir, "out"), binary: process.execPath, runtime: "-", script: "-", name: "Test" }, writer), sent: ToGame[] = [];
+  s.send = m => { sent.push(JSON.parse(JSON.stringify(m)) as ToGame); };
+  const inner = s as unknown as { receive(m: ToTool): void; watch(): void };
+  const of = <T extends ToGame["t"]>(t: T) => sent.filter((m): m is ToGame & { t: T } => m.t === t);
+  return { s, sent, of, hear: (m: ToTool) => inner.receive(m), watch: () => inner.watch(), hello: async () => { await assert.rejects(s.start([]), /ended with code/); return of("hello")[0]; } };
+}
+const refused = (version: number, note?: number, key = lantern): ToTool => ({ t: "refused", key, version, note, message: "The surface would break" });
+
+test("the game opens with every list that can be read, and is told about the others", async () => {
+  const dir = project(), store = new Store(dir);
+  for (const k of [rock, crate, lantern]) store.apply(k, FLAT, {}, "cli");
+  store.saveMade("code:Post-1a", bytesOf("rock"));
+  store.apply("code:Post-1a", FLAT, {}, "cli");
+  renameSync(join(dir, crate), join(dir, "assets/box.glb"));
+  writeFileSync(store.file(rock), CONFLICT);
+  rmSync(join(dir, "edits/made"), { recursive: true });
+  const { assets, problems } = await live(dir).hello();
+  assert.deepEqual(assets.map(a => [a.key, a.version]).sort(), [[crate, 1], [lantern, 1]]);
+  assert.equal(problems?.length, 2);
+  assert.match(problems!.join("\n"), /edits\/assets-rock\.json can't be read/);
+  assert.match(problems!.join("\n"), /source file of code:Post-1a is gone/);
+  rmSync(store.file(rock)); rmSync(store.file("code:Post-1a"));
+  assert.equal((await live(dir).hello()).problems, undefined);
+});
+
+test("saved edits that the game can't show stay in the project", () => {
+  const dir = project(), { s, hear, of } = live(dir), { store } = s;
+  store.apply(lantern, { add: [{ op: "scale", part: "Lamp", size: 1.5 }] }, {}, "cli");
+  store.apply(lantern, MOSS, {}, "cli"); store.apply(lantern, FLAT, {}, "cli");
+  const file = readFileSync(store.file(lantern), "utf8");
+  for (let copy = 0; copy < 3; copy++) hear(refused(3));
+  assert.equal(readFileSync(store.file(lantern), "utf8"), file);
+  assert.deepEqual(of("failed").map(m => [m.note, m.message]), Array(3).fill([undefined, "The surface would break"]));
+  hear({ t: "undo", key: lantern, at: 0 });
+  assert.equal(of("state").at(-1)!.state.version, 2);
+  hear(refused(2));
+  assert.deepEqual([store.get(lantern).version, store.get(lantern).history.length], [2, 3]);
+});
+
+/** Answers every note in two parts, with something happening between them. */
+const twice = (early: Plan, full: Plan, between: () => void = () => {}): NoteWriter => ({
+  async plan(_ask, _on, tell) { tell?.(early, "Done early."); await null; between(); return { plan: full, said: "Done.", check() {}, repaired: false, ms: {} } satisfies Answer; },
+  close() {},
+});
+const written = (note: number, key = rock): ToTool => ({ t: "note", note, key, text: "bigger, with a sound", place: {}, clicked: {} as Clicked, clickAt: 0, at: 0 });
+const noted = (s: Session) => new Promise<{ error?: string }>(done => s.once("noted", done));
+const SIZE = [{ step: "1", param: "size", label: "How big" }], SOUND = "I can't add a sound.";
+
+test("what a note has just made is taken back once when the game can't show it, and only then", async () => {
+  const dir = project(), { s, hear, of } = live(dir, twice(BIG, { ...BIG, sliders: SIZE })), { store } = s;
+  store.apply(rock, FLAT, {}, "cli");
+  let over = noted(s);
+  hear(written(1));
+  await over;
+  assert.equal(store.get(rock).version, 2);
+  // A new copy that can't show it is no reason to take it from the others.
+  hear(refused(2, undefined, rock));
+  assert.equal(store.get(rock).version, 2);
+  hear(refused(2, 1, rock));
+  assert.deepEqual([store.get(rock).version, store.get(rock).history.length], [1, 1]);
+  assert.equal(of("state").at(-1)!.state.version, 1, "the game hears what is in force now");
+  store.apply(rock, MOSS, {}, "cli");
+  hear(refused(2, 1, rock));
+  assert.equal(store.get(rock).version, 2, "the same number, but somebody else's");
+  // On screen once is good enough.
+  over = noted(s);
+  hear(written(2));
+  await over;
+  hear({ t: "shown", key: rock, note: 2, received: 0, applied: 0, frame: 0, build: 0 });
+  hear(refused(3, 2, rock));
+  assert.equal(store.get(rock).version, 3);
+});
+
+test("a note refused before its sliders have come ends with the reason, and is not tried again", async () => {
+  const dir = project(), { s, hear, of } = live(dir, twice(BIG, { ...BIG, cannot: SOUND, sliders: SIZE }, () => hear(refused(1, 1, rock)))), over = noted(s);
+  hear(written(1));
+  assert.match((await over).error!, /surface would break/);
+  assert.equal(s.store.get(rock).version, 0);
+  assert.ok(!existsSync(s.store.file(rock)));
+  assert.equal(of("failed").at(-1)!.note, 1);
+});
+
+test("an undo or another edit before the sliders have come stands, and the note is there at most once", async () => {
+  // The whole answer is what the first part said, or has a refusal in it that came late.
+  for (const full of [{ ...BIG, sliders: SIZE }, { ...BIG, cannot: SOUND, sliders: SIZE }]) {
+    const run = async (between: (s: Session, hear: (m: ToTool) => void) => void) => {
+      const g = live(project(), twice(BIG, full, () => between(g.s, g.hear))), over = noted(g.s);
+      g.hear(written(1));
+      assert.equal((await over).error, undefined);
+      if (full.cannot) assert.ok(g.of("state").some(m => m.note === 1 && m.cannot === SOUND));
+      return g.s.store;
+    };
+    let store = await run(() => {});
+    assert.deepEqual([ids(store), store.get(rock).sliders[0].label], [["scale1"], "How big"]);
+
+    store = await run((_s, hear) => hear({ t: "undo", key: rock, at: 0 }));
+    assert.deepEqual([store.get(rock).version, ids(store), store.get(rock).sliders], [0, [], []]);
+    store.move(rock, 1);
+    assert.equal(store.get(rock).sliders[0].label, "How big", "done again, it has its sliders");
+
+    store = await run(s => new Store(s.store.project).set(rock, "scale1", "size", 1.4, "cli"));
+    assert.deepEqual([ids(store), store.get(rock).steps[0].values.size, store.get(rock).sliders[0].label], [["scale1"], 1.4, "How big"]);
+
+    store = await run(s => new Store(s.store.project).apply(rock, FLAT, {}, "cli"));
+    assert.deepEqual([ids(store), store.get(rock).sliders[0].label], [["scale1", "flatten1"], "How big"]);
+    assert.ok(store.get(rock).sliders.some(x => x.step === "flatten1"), "the other edit keeps its own");
+
+    store = await run(s => new Store(s.store.project).apply(rock, { remove: ["scale1"], add: [{ op: "flatten" }] }, {}, "cli"));
+    assert.deepEqual(ids(store), ["flatten1"]);
+    assert.ok(store.get(rock).sliders.every(x => x.step === "flatten1"));
+  }
+});
+
+test("an edit whose files can't be written for other programs is still made once", async () => {
+  const dir = project();
+  writeFileSync(join(dir, ".threert"), "a file where the folder should be");
+  const { s, hear } = live(dir, twice(BIG, { ...BIG, sliders: SIZE })), over = noted(s);
+  hear(written(1));
+  await over;
+  assert.deepEqual(ids(s.store), ["scale1"]);
+});
+
+test("the game gets somebody else's edit even when it comes right before an answer about another asset", () => {
+  const dir = project(), { s, sent, of, hear, watch } = live(dir), other = new Store(dir);
+  for (const k of [rock, crate]) s.store.apply(k, FLAT, {}, "cli");
+  watch();
+  assert.deepEqual(of("state").map(m => m.state.key).sort(), [crate, rock], "written by a script, not in answer to the game");
+  sent.length = 0;
+  other.apply(crate, MOSS, {}, "cli");
+  hear({ t: "set", key: rock, step: "flatten1", param: "depth", value: 0.5, at: 0 });
+  watch();
+  assert.deepEqual(of("state").map(m => [m.state.key, m.from, m.state.version]), [[rock, "set", 2], [crate, "cli", 2]], "its own answer is no news");
+  // The same asset, written by both before the tool looks.
+  sent.length = 0;
+  hear({ t: "set", key: crate, step: "flatten1", param: "depth", value: 0.5, at: 0 });
+  other.apply(crate, BIG, {}, "cli");
+  watch(); watch();
+  assert.deepEqual(of("state").map(m => [m.from, m.state.version]), [["set", 3], ["cli", 4]]);
+  // One that can't be read holds nothing else up.
+  sent.length = 0;
+  writeFileSync(s.store.file(crate), CONFLICT);
+  other.apply(rock, MOSS, {}, "cli");
+  watch(); watch();
+  assert.deepEqual(of("state").map(m => m.state.key), [rock]);
+  assert.match(of("failed").map(m => m.message).join("\n"), /^edits\/assets-crate\.json can't be read[^\n]*$/);
+});
+
+test("undo works in the game when the asset's file is gone", () => {
+  const dir = project(), { s, of, hear } = live(dir);
+  s.store.apply(rock, FLAT, {}, "cli"); s.store.apply(rock, MOSS, {}, "cli");
+  rmSync(join(dir, rock));
+  hear({ t: "undo", key: rock, at: 0 });
+  assert.deepEqual([of("state").at(-1)!.state.version, of("failed").length], [1, 0]);
+});
+
+// ---------------------------------------------------------------------------------------------- building the game
+
+test("a game may import any kind of file", async () => {
+  const dir = folder(), kinds = ["webp", "jpeg", "jpg", "png", "gif", "avif", "svg", "woff", "woff2", "ttf", "otf", "glb", "css", "whatever"];
+  for (const k of kinds) writeFileSync(join(dir, "a." + k), "not read");
+  writeFileSync(join(dir, "main.ts"), kinds.map(k => `import ${k} from "./a.${k}"; console.log(${k});\n`).join("") + 'import data from "./a.json"; import "./more.mts"; console.log(data);');
+  writeFileSync(join(dir, "a.json"), "{}");
+  writeFileSync(join(dir, "more.mts"), 'import R from "@dimforge/rapier3d-compat"; console.log(R);');
+  assert.deepEqual(await packagesOf(join(dir, "main.ts")), ["@dimforge/rapier3d-compat"]);
+  writeFileSync(join(dir, "more.mts"), "const = 1;");
+  await assert.rejects(packagesOf(join(dir, "main.ts")), /more\.mts/);
+});
+
+test("the live build follows the game's tsconfig.json as the ordinary one does", async () => {
+  const dir = folder(), write = (name: string, text: string) => { mkdirSync(join(dir, name, ".."), { recursive: true }); writeFileSync(join(dir, name), text); };
+  write("tsconfig.json", '{ "compilerOptions": { "target": "ES2020", "jsx": "react-jsx", "jsxImportSource": "mini" } }');
+  write("node_modules/mini/package.json", '{ "name": "mini", "type": "module", "exports": { "./jsx-runtime": "./jsx.js" } }');
+  write("node_modules/mini/jsx.js", 'export const jsx = tag => "made by mini: " + tag;');
+  write("src/enemy.ts", "class Thing { constructor() { this.setup(); } setup() {} }\nexport class Enemy extends Thing { hitPoints!: number; setup() { this.hitPoints = Math.random(); } }");
+  write("src/view.tsx", "export const view = <b />;");
+  write("src/main.ts", 'import { WebGPURenderer } from "three/webgpu"; import { Enemy } from "./enemy.ts"; import { view } from "./view.tsx";\nconsole.log(new Enemy(), view, WebGPURenderer);');
+  const { bundleHybridEntry } = await import(resolve(import.meta.dirname, "../../tools/hybrid-entry.ts")) as { bundleHybridEntry(entry: string, opts: object): Promise<string> };
+  for (const define of [undefined, gameNames]) {
+    const code = await bundleHybridEntry(join(dir, "src/main.ts"), { base: dir, bundler: "esbuild", define });
+    assert.match(code, define ? /this\.hitPoints=__live\.random\(\)/ : /this\.hitPoints=Math\.random\(\)/);
+    assert.doesNotMatch(code, /[{;}]hitPoints[;}]/, "a field of its own would reset what setup() wrote");
+    assert.match(code, /made by mini: /);
+    assert.doesNotMatch(code, /React\.createElement/);
+  }
+});

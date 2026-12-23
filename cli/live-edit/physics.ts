@@ -1,7 +1,7 @@
 // Keeps the game's collision shapes in step with what an edit makes of an object. Works with Rapier, the physics
 // library most three.js games use. A shape is changed on its own collider, so the body keeps its place and speed.
 import * as THREE from "three/webgpu";
-import { fitAffine } from "./swap.ts";
+import { fitAffine, vertexOf } from "./swap.ts";
 import type { Copy } from "./track.ts";
 
 interface Known { collider: any; shape: any; world: any }
@@ -113,7 +113,7 @@ export class Colliders {
     const back = world.clone().invert(), box = new THREE.Box3(), v = new THREE.Vector3();
     for (const [i, mesh] of meshes.entries()) {
       const m = back.clone().multiply(mesh.matrixWorld), p = geometries[i].attributes.position;
-      for (let j = 0; j < p.count; j++) box.expandByPoint(v.fromBufferAttribute(p, j).applyMatrix4(m));
+      for (let j = 0; j < p.count; j++) box.expandByPoint(vertexOf(geometries[i], j, v).applyMatrix4(m));
     }
     return box;
   }
@@ -135,7 +135,7 @@ export class Colliders {
       const points: number[] = [], faces: number[] = [], v = new THREE.Vector3();
       for (const { mesh, map } of tie.pieces) {
         const base = points.length / 3, p = mesh.geometry.attributes.position, { index } = mesh.geometry;
-        for (let i = 0; i < p.count; i++) { v.fromBufferAttribute(p, i).applyMatrix4(map); points.push(v.x, v.y, v.z); }
+        for (let i = 0; i < p.count; i++) { vertexOf(mesh.geometry, i, v).applyMatrix4(map); points.push(v.x, v.y, v.z); }
         if (index) for (let i = 0; i < index.count; i++) faces.push(base + index.getX(i));
         else for (let i = 0; i < p.count; i++) faces.push(base + i);
       }

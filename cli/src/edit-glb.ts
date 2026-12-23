@@ -42,7 +42,7 @@ export interface GltfMaterial {
 }
 export interface GltfAccessor {
   bufferView?: number; byteOffset?: number; componentType: number; count: number; type: string;
-  normalized?: boolean; min?: number[]; max?: number[]; sparse?: unknown;
+  normalized?: boolean; min?: number[]; max?: number[]; sparse?: { count: number; indices: { bufferView: number; byteOffset?: number; componentType: number }; values: { bufferView: number; byteOffset?: number } };
 }
 
 export interface Glb { json: Gltf; bin: Uint8Array; extra: { type: number; data: Uint8Array }[] }
@@ -100,18 +100,27 @@ export type Numbers = Int8Array | Uint8Array | Int16Array | Uint16Array | Uint32
 export function readAccessor(glb: Glb, index: number): { array: Numbers; size: number; count: number; normalized: boolean } {
   const a = glb.json.accessors?.[index];
   if (!a) throw new Error(`The file names an accessor ${index} that does not exist`);
-  if (a.sparse) throw new Error("Sparse accessors can't be edited yet");
   const [Type] = TYPES[a.componentType as keyof typeof TYPES];
   const size = COMPONENTS[a.type], width = size * Type.BYTES_PER_ELEMENT;
   const out = new Type(a.count * size);
-  if (a.bufferView === undefined) return { array: out, size, count: a.count, normalized: !!a.normalized };
-  const v = glb.json.bufferViews![a.bufferView];
-  if (glb.json.buffers?.[v.buffer]?.uri !== undefined) throw new Error("Only GLB files with their data inside can be edited");
-  const start = (v.byteOffset ?? 0) + (a.byteOffset ?? 0), stride = v.byteStride ?? width;
-  if (start + (a.count - 1) * stride + width > glb.bin.length) throw new Error("The GLB file is cut short");
-  const bytes = new Uint8Array(out.buffer);
-  if (stride === width) bytes.set(glb.bin.subarray(start, start + a.count * width));
-  else for (let i = 0; i < a.count; i++) bytes.set(glb.bin.subarray(start + i * stride, start + i * stride + width), i * width);
+  const fill = (into: Numbers, bufferView: number, offset = 0, width: number, count: number) => {
+    const v = glb.json.bufferViews![bufferView];
+    if (glb.json.buffers?.[v.buffer]?.uri !== undefined) throw new Error("Only GLB files with their data inside can be edited");
+    const start = (v.byteOffset ?? 0) + offset, stride = v.byteStride ?? width;
+    if (start + (count - 1) * stride + width > glb.bin.length) throw new Error("The GLB file is cut short");
+    const bytes = new Uint8Array(into.buffer);
+    if (stride === width) bytes.set(glb.bin.subarray(start, start + count * width));
+    else for (let i = 0; i < count; i++) bytes.set(glb.bin.subarray(start + i * stride, start + i * stride + width), i * width);
+  };
+  if (a.bufferView !== undefined) fill(out, a.bufferView, a.byteOffset, width, a.count);
+  if (a.sparse) {
+    // Only some elements are stored, over the values above or over zeros.
+    const { count, indices, values } = a.sparse, [Index] = TYPES[indices.componentType as keyof typeof TYPES];
+    const which = new Index(count), what = new Type(count * size);
+    fill(which, indices.bufferView, indices.byteOffset, Index.BYTES_PER_ELEMENT, count);
+    fill(what, values.bufferView, values.byteOffset, width, count);
+    for (let i = 0; i < count; i++) out.set(what.subarray(i * size, (i + 1) * size), which[i] * size);
+  }
   return { array: out, size, count: a.count, normalized: !!a.normalized };
 }
 

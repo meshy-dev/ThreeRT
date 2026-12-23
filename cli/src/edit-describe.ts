@@ -34,7 +34,7 @@ export function partFacts(model: Model, up: Vec3 = [0, 1, 0]) {
     parts: names.map(name => {
       const { min, max } = body.bounds(body.mask(name)), parts = model.parts.filter(p => p.name === name), { look } = parts[0];
       return { name, size: max.map((v, i) => cm(v - min[i])) as Vec3, from: cm((min[1] - whole.min[1]) / height), to: cm((max[1] - whole.min[1]) / height),
-        color: linearToHex(meanColor(parts[0])), roughness: cm(look.roughness), metal: cm(look.metalness), glows: look.emissive.some(v => v > 0) && look.glow > 0, textured: look.textured,
+        color: linearToHex(meanColor(parts[0])), roughness: cm(look.roughness), metal: cm(look.metalness), glows: look.emissive.some(v => v > 0) && look.glow > 0, textured: look.textured, shineTextured: parts.some(p => !!p.look.shineTextured),
         painted: parts.some(p => !!p.color), triangles: parts.reduce((n, p) => n + p.index.length / 3, 0) };
     }),
   };
@@ -64,7 +64,7 @@ export function describe(opts: { name: string; source: Model; steps: Step[]; pla
   const at = Math.max(0, shown.findIndex(p => p.name === clicked?.part) - 12), some = shown.slice(at, at + 24);
   for (const p of some) {
     lines.push(`- ${p.name}: ${opts.brief ? "" : `${p.from * 100 | 0}% to ${p.to * 100 | 0}% of the height, `}${colorName(p.color)} ${p.color}, ${p.roughness > 0.7 ? "matte" : p.roughness > 0.4 ? "satin" : "shiny"} (shine ${cm(1 - p.roughness)}), ` +
-      `${p.metal > 0.5 ? "metal" : "not metal"}${p.glows ? ", glows" : ""}${p.textured ? ", has a picture texture that new colours only tint" : ""}`);
+      `${p.metal > 0.5 ? "metal" : "not metal"}${p.glows ? ", glows" : ""}${p.textured ? ", has a picture texture that new colours only tint" : ""}${p.shineTextured ? ", has a texture for shine that a new shine only weakens" : ""}`);
   }
   if (some.length < shown.length) lines.push(`- and ${shown.length - some.length} more parts`);
   if (clicked) lines.push(`Clicked: ${clicked.part ?? "it"}, on ${clicked.facing === "top" ? "a surface facing up" : clicked.facing === "bottom" ? "the underside" : "the side"}, ${clicked.height * 100 | 0}% of the way up`);

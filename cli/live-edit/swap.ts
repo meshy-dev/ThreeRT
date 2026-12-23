@@ -4,7 +4,7 @@
 // A new geometry has the same attributes in the same formats as the old one. The renderer then reuses its compiled
 // shaders and the new shape shows in the next frame, in shadows and reflections too.
 import * as THREE from "three/webgpu";
-import type { Look, Model, Part } from "../src/edit-model.ts";
+import { aboveBones, unstretched, type Look, type Model, type Part } from "../src/edit-model.ts";
 import { applies, evaluate, variant, type Result, type Step, type StepCache } from "../src/edit-plan.ts";
 import { partId, type Asset, type Copy, type Tracker } from "./track.ts";
 
@@ -13,10 +13,44 @@ type AnyMaterial = THREE.Material & Record<string, any>;
 /** What the game gave a mesh, before any edit. `fit` takes the file's vertices to the game's, if it moved them. */
 interface Home { geometry: THREE.BufferGeometry; material: AnyMaterial; fit?: THREE.Matrix4 }
 interface Built extends Result { key: string; geometries: Map<string, THREE.BufferGeometry>; used: number }
-/** An edit that is ready to show. */
-export interface Change { asset: Asset; steps: Step[]; warnings: Result["warnings"]; show(): void; models: Map<Copy, Model> }
+/** What one mesh is to look like. */
+interface Dress { mesh: THREE.Mesh; home: Home; geometry: THREE.BufferGeometry; part: Part; was: Part }
+/** An edit that is ready to show. `notes`: what this game keeps from showing, in words for the player. */
+export interface Change { asset: Asset; steps: Step[]; warnings: Result["warnings"]; notes: string[]; show(): void; models: Map<Copy, Model> }
 
 const WHITE = "liveEditWhite";
+
+/** Geometries whose object is shown larger or smaller through its bones: what takes their vertices to the size on
+ *  screen, and the scale in the asset's space. */
+export const stretches = new WeakMap<THREE.BufferGeometry, { vertices: THREE.Matrix4; asset: number[] }>();
+/** A vertex at rest, at the size on screen. */
+export function vertexOf(g: THREE.BufferGeometry, i: number, out: THREE.Vector3): THREE.Vector3 {
+  const s = stretches.get(g);
+  out.fromBufferAttribute(g.attributes.position, i);
+  return s ? out.applyMatrix4(s.vertices) : out;
+}
+
+/** Scales bones, and all that hangs on them, by a matrix right above them. Whatever the game's animation writes on a
+ *  bone goes on working, because the matrix is added when three.js puts the bone's own together. */
+const grown = new WeakMap<THREE.Object3D, THREE.Matrix4>();
+function growBones(mesh: THREE.SkinnedMesh, matrix: THREE.Matrix4 | undefined) {
+  const tops = new Set<THREE.Object3D>();
+  for (const bone of mesh.skeleton?.bones ?? []) {
+    let top: THREE.Object3D = bone;
+    for (let at = bone.parent; at; at = at.parent) if ((at as THREE.Bone).isBone) top = at;
+    tops.add(top);
+  }
+  for (const top of tops) {
+    const was = grown.get(top);
+    if (matrix ? was?.equals(matrix) : !was) continue;
+    if (matrix) {
+      grown.set(top, matrix);
+      top.updateMatrix = function () { Object.getPrototypeOf(this).updateMatrix.call(this); this.matrix.premultiply(grown.get(this)!); };
+    } else { grown.delete(top); delete (top as Partial<THREE.Object3D>).updateMatrix; }
+    top.updateMatrix();
+    top.matrixWorldNeedsUpdate = true;
+  }
+}
 
 export class Swapper {
   /** The list each asset shows now. */
@@ -33,10 +67,25 @@ export class Swapper {
   /** The game's own values of the material fields an edit has overwritten. */
   private readonly own = new WeakMap<AnyMaterial, Record<string, unknown>>();
   private readonly ids = new WeakMap<object, number>();
+  /** What the last show() put on each mesh, and how often the game has replaced it since. */
+  private readonly put = new WeakMap<THREE.Mesh, { geometry: THREE.BufferGeometry; material: unknown; again: number; when: number }>();
+  private round = 0;
+  /** Copies the game is still setting up. They keep their own look until they are drawn. */
+  readonly waiting = new Set<Copy>();
   private nextId = 1;
   private uses = 0;
 
-  constructor(tracker: Tracker) { this.tracker = tracker; }
+  constructor(tracker: Tracker) {
+    this.tracker = tracker;
+    tracker.original = g => (this.madeFrom.get(g) ?? g) as THREE.BufferGeometry;
+    // A material the game clones starts from the game's own values, not from an edit's.
+    const swapper = this, proto = THREE.Material.prototype, { clone } = proto;
+    proto.clone = function (this: AnyMaterial) {
+      const made = clone.call(this) as AnyMaterial, own = swapper.own.get(this);
+      for (const [name, value] of Object.entries(own ?? {})) if ((value as THREE.Color)?.isColor) made[name].copy(value); else made[name] = value;
+      return made as never;
+    };
+  }
 
   private id(o: object) { let n = this.ids.get(o); if (!n) this.ids.set(o, n = this.nextId++); return n; }
 
@@ -73,7 +122,7 @@ export class Swapper {
     if (Array.isArray(material)) return "it has several materials on one mesh, which can't be edited yet";
     if (!position || position.itemSize !== 3) return "it has no ordinary surface";
     if (!part) return "this part of the file is stored in a way that can't be edited yet";
-    if ((position as THREE.BufferAttribute).usage === THREE.DynamicDrawUsage) return "the game reshapes it all the time";
+    if ((position as THREE.BufferAttribute).usage === THREE.DynamicDrawUsage) return "the game reshapes it while it runs";
     if (part.position.length !== position.count * 3 || !this.fit(mesh, part)) return "the game has reshaped it since loading it";
   }
 
@@ -150,11 +199,13 @@ export class Swapper {
     return built;
   }
 
-  /** Works out a list for every copy without touching the game. Throws when any of it fails. */
-  prepareChange(asset: Asset, steps: Step[], copies = asset.copies): Change {
-    const source = asset.model(), warnings: Result["warnings"] = [], models = new Map<Copy, Model>();
-    const plan: { mesh: THREE.Mesh; home: Home; geometry: THREE.BufferGeometry; part: Part; was: Part }[] = [];
-    for (const copy of copies) {
+  /** Works out a list for every copy without touching the game. Throws when no copy can show it. */
+  prepareChange(asset: Asset, steps: Step[]): Change {
+    const source = asset.model(), warnings: Result["warnings"] = [], models = new Map<Copy, Model>(), notes = new Set<string>();
+    const plan: Dress[] = [], left = new Map<Copy, string>();
+    let edited = 0;
+    for (const copy of asset.copies) {
+      if (this.waiting.has(copy)) continue;
       const built = this.build(copy, steps), original = this.model(copy).model;
       models.set(copy, built?.model ?? original);
       for (const w of built?.warnings ?? []) if (!warnings.some(o => o.step === w.step && o.message === w.message)) warnings.push(w);
@@ -165,24 +216,29 @@ export class Swapper {
         let { geometry } = home;
         if (part !== was) {
           const why = this.refusal(mesh, source.parts[i]);
-          if (why) throw new Error(`${was.name} can't be edited: ${why}.`);
+          if (why) { left.set(copy, `${was.name} can't be edited: ${why}.`); this.settled(mesh); continue; }
           const key = id + "/" + this.id(home.geometry);
           geometry = built!.geometries.get(key) ?? this.geometry(home, part, was);
           built!.geometries.set(key, geometry);
+          for (const n of unseen(home.material, part, was)) notes.add(n);
+          edited++;
         }
         plan.push({ mesh, home, geometry, part, was });
       }
     }
-    return { asset, steps, warnings, models, show: () => this.show(asset, steps, plan) };
+    // The game may break one crate of ten. The others can still change.
+    if (left.size && !edited) throw new Error([...left.values()][0]);
+    if (left.size) notes.add(`${left.size === 1 ? "One copy stays as it is" : `${left.size} copies stay as they are`}, because the game has reshaped ${left.size === 1 ? "it" : "them"}.`);
+    return { asset, steps, warnings, notes: [...notes], models, show: () => this.show(asset, steps, plan) };
   }
 
-  private show(asset: Asset, steps: Step[], plan: { mesh: THREE.Mesh; home: Home; geometry: THREE.BufferGeometry; part: Part; was: Part }[]) {
+  private show(asset: Asset, steps: Step[], plan: Dress[]) {
     const reshaped: { mesh: THREE.Mesh; before: THREE.BufferGeometry }[] = [];
     // One look for everything that shares a material: change the material itself, which keeps the game's references
     // to it good. Several looks: the edited meshes get a material of their own.
-    const looks = new Map<AnyMaterial, Set<string>>(), key = (p: { part: Part; was: Part }) => dressKey(p.part, p.was);
+    const looks = new Map<AnyMaterial, Set<string>>(), key = (p: Dress) => dressKey(p.part, p.was);
     for (const p of plan) (looks.get(p.home.material) ?? looks.set(p.home.material, new Set()).get(p.home.material)!).add(key(p));
-    const others = this.otherUsers(plan.map(p => p.mesh));
+    const others = this.otherUsers(asset, new Set(looks.keys()));
     for (const p of plan) {
       const { mesh, home, geometry, part, was } = p, { material } = home;
       if (mesh.geometry !== geometry) {
@@ -191,8 +247,9 @@ export class Swapper {
         const own = mesh as THREE.Mesh & { boundingBox?: unknown; boundingSphere?: unknown };
         if ("boundingBox" in own) own.boundingBox = null;
         if ("boundingSphere" in own) own.boundingSphere = null;
-        if (before.attributes.position !== geometry.attributes.position) reshaped.push({ mesh, before });
+        if (before.attributes.position !== geometry.attributes.position || stretches.get(before) !== stretches.get(geometry)) reshaped.push({ mesh, before });
       }
+      if ((mesh as THREE.SkinnedMesh).isSkinnedMesh) { const m = aboveBones(part); growBones(mesh as THREE.SkinnedMesh, m && new THREE.Matrix4().fromArray(m)); }
       const wanted = key(p), shared = looks.get(material)!.size > 1 || others.has(material);
       if (!shared || !wanted) {
         if (!shared) this.dress(material, part, was);
@@ -207,24 +264,67 @@ export class Swapper {
           this.dress(clone, part, was);
           this.madeFrom.set(clone, material);
           this.clones.set(name, clone);
+          this.share(clone);
         }
         mesh.material = clone;
       }
+      this.settled(mesh);
     }
     this.shown.set(asset, steps);
     if (reshaped.length) this.onShape(reshaped);
   }
 
-  /** Materials that meshes outside this set use too. */
-  private otherUsers(mine: THREE.Mesh[]): Set<THREE.Material> {
-    const out = new Set<THREE.Material>(), own = new Set<THREE.Object3D>(mine);
-    const roots = new Set<THREE.Object3D>();
-    for (const m of mine) { let top: THREE.Object3D = m; while (top.parent) top = top.parent; roots.add(top); }
-    for (const root of roots) root.traverse(o => {
-      if (own.has(o)) return;
-      for (const m of [(o as THREE.Mesh).material ?? []].flat()) out.add((this.madeFrom.get(m) ?? m) as THREE.Material);
-    });
+  private settled(mesh: THREE.Mesh) {
+    const { again = 0, when = 0 } = this.put.get(mesh) ?? {};
+    this.put.set(mesh, { geometry: mesh.geometry, material: mesh.material, again, when });
+  }
+
+  /** Which of these materials are also on meshes that are not this asset's. */
+  private otherUsers(asset: Asset, materials: Set<AnyMaterial>): Set<THREE.Material> {
+    const out = new Set<THREE.Material>();
+    for (const mesh of this.tracker.meshes()) {
+      if (this.tracker.tag(mesh)?.asset === asset) continue;
+      for (const m of [mesh.material ?? []].flat()) { const own = (this.madeFrom.get(m) ?? m) as AnyMaterial; if (materials.has(own)) out.add(own); }
+    }
     return out;
+  }
+
+  /** Before every draw: the edited assets that need showing again, because the game has replaced something on one of
+   *  their meshes or put an edited material on something else. */
+  disturbed(fresh: THREE.Mesh[]): Set<Asset> {
+    const out = new Set<Asset>(), round = ++this.round;
+    for (const [asset, steps] of this.shown) {
+      if (!steps.length) continue;
+      const mine = fresh.length ? new Set<unknown>() : undefined;
+      for (const copy of asset.copies) if (!this.waiting.has(copy)) for (const ref of copy.meshes.values()) {
+        const mesh = ref.deref(), put = mesh && this.put.get(mesh);
+        if (!put) continue;
+        mine?.add(put.material);
+        if (mesh.geometry === put.geometry && mesh.material === put.material) continue;
+        // A game that swaps shapes on every frame, as a flip book does, wins in the end.
+        put.again = round - put.when > 100 ? 1 : put.again + 1;
+        put.when = round;
+        if (put.again <= 20) out.add(asset);
+      }
+      if (mine && fresh.some(m => this.tracker.tag(m)?.asset !== asset && [m.material].flat().some(x => mine.has(x) && Object.keys(this.own.get(x as AnyMaterial) ?? {}).length))) out.add(asset);
+    }
+    return out;
+  }
+
+  /** Before every draw: an edited mesh with a material of its own still follows what the game does to the original. */
+  follow() { for (const clone of this.clones.values()) if (this.share(clone)) clone.needsUpdate = true; }
+
+  /** Gives a material everything of its original that the edit does not own, colours and textures as the same objects.
+   *  Returns whether more than numbers have changed. */
+  private share(clone: AnyMaterial): boolean {
+    const from = this.madeFrom.get(clone) as AnyMaterial, own = this.own.get(clone) ?? {};
+    let more = false;
+    for (const name of Object.keys(from)) {
+      if (name in own || from[name] === clone[name] || NOT_LOOK.has(name)) continue;
+      clone[name] = from[name];
+      more ||= typeof from[name] !== "number";
+    }
+    return more;
   }
 
   /** Writes the look of an edited part on a material, and gives back every field the edit does not change. */
@@ -250,8 +350,8 @@ export class Swapper {
   }
 
   /** The edited part in the vertex formats the mesh already has. */
-  private geometry(home: Home, part: Part, was: Part): THREE.BufferGeometry {
-    const old = home.geometry, fit = home.fit!, moved = !isIdentity(fit);
+  private geometry(home: Home, edited: Part, was: Part): THREE.BufferGeometry {
+    const old = home.geometry, fit = home.fit!, moved = !isIdentity(fit), part = unstretched(edited, was);
     return this.tracker.silently(() => {
       const out = new THREE.BufferGeometry(), attribute = (name: string, array: Numbers, size: number, normalized = false) => {
         const like = old.getAttribute(name) as THREE.BufferAttribute | undefined;
@@ -293,29 +393,61 @@ export class Swapper {
       if (old.groups.length) out.addGroup(0, Infinity, old.groups[0].materialIndex);
       if (old.boundingBox) out.computeBoundingBox();
       if (old.boundingSphere) out.computeBoundingSphere();
+      if (edited.stretch) {
+        const toAsset = new THREE.Matrix4().fromArray(edited.toAsset).multiply(fit.clone().invert());
+        stretches.set(out, { vertices: toAsset.clone().invert().multiply(new THREE.Matrix4().fromArray(edited.stretch)).multiply(toAsset), asset: edited.stretch });
+      }
       this.madeFrom.set(out, old);
+      this.tracker.follow(out, old);
       return out;
     });
   }
 
   /** Frees versions nobody shows any more. Call it once a good frame is out. */
   tidy(keep = 12) {
-    if (this.built.size <= keep) return;
-    const live = new Set<THREE.BufferGeometry>();
-    for (const asset of this.shown.keys()) for (const c of asset.copies) for (const m of c.meshes.values()) { const g = m.deref()?.geometry; if (g) live.add(g); }
+    if (this.built.size <= keep && this.clones.size <= keep) return;
+    const live = new Set<unknown>();
+    for (const m of this.tracker.meshes()) { live.add(m.geometry); live.add(m.material); }
     for (const [key, b] of [...this.built].sort((a, b) => a[1].used - b[1].used)) {
-      if (this.built.size <= keep) return;
+      if (this.built.size <= keep) break;
       if ([...b.geometries.values()].some(g => live.has(g))) continue;
-      // Attributes shared with the original stay: dispose() would take their buffers along.
       for (const g of b.geometries.values()) {
-        const home = this.madeFrom.get(g) as THREE.BufferGeometry;
-        for (const [name, a] of Object.entries(g.attributes)) if (home.attributes[name] === a) g.deleteAttribute(name);
-        if (g.index === home.index) g.setIndex(null);
+        // dispose() takes the buffers along, so what the original uses too has to be off the geometry meanwhile.
+        const home = this.madeFrom.get(g) as THREE.BufferGeometry, attributes = { ...g.attributes }, { index } = g;
+        for (const [name, a] of Object.entries(attributes)) if (home.attributes[name] === a) g.deleteAttribute(name);
+        if (index === home.index) g.setIndex(null);
         g.dispose();
+        Object.assign(g.attributes, attributes);
+        g.setIndex(index);
       }
       this.built.delete(key);
     }
+    for (const [name, clone] of this.clones) {
+      if (this.clones.size <= keep) break;
+      if (live.has(clone)) continue;
+      clone.dispose();
+      this.clones.delete(name);
+    }
   }
+}
+
+/** Fields of a material that say which one it is. */
+const NOT_LOOK = new Set(["uuid", "id", "name", "type", "version", "userData", "_listeners"]);
+
+/** What an edit changes on a part that its material in this game can't show. */
+function unseen(material: AnyMaterial, part: Part, was: Part): string[] {
+  const a = part.look, b = was.look, out: string[] = [], lacks: string[] = [];
+  const check = (changed: boolean, what: string, field: string, node: string) => {
+    if (!changed) return;
+    if (material[field] === undefined) lacks.push(what);
+    else if (material[node] || material.fragmentNode || material.outputNode) out.push(`The game's own shader sets the ${what} of ${part.name}, so that change may not show.`);
+  };
+  check(a.color.some((v, i) => v !== b.color[i]), "colour", "color", "colorNode");
+  check(a.roughness !== b.roughness, "shine", "roughness", "roughnessNode");
+  check(a.metalness !== b.metalness && a.roughness === b.roughness, "metal", "metalness", "metalnessNode");
+  check(a.emissive.some((v, i) => v !== b.emissive[i]) || a.glow !== b.glow, "glow", "emissive", "emissiveNode");
+  if (lacks.length) out.push(`The material of ${part.name} has no ${lacks.join(" and no ")} in this game, so that change can't be seen.`);
+  return out;
 }
 
 const BUILTIN = new Set(["position", "normal", "tangent", "color"]);
@@ -377,16 +509,33 @@ export function fitAffine(from: ArrayLike<number>, to: ArrayLike<number>, tolera
     b[c * 3 + r] += (to[i + r] - goal[r]) * x;
   }
   for (let i = 0; i < to.length; i++) size = Math.max(size, Math.abs(to[i] - goal[i % 3]));
-  const trace = a[0] + a[4] + a[8];
+  const trace = a[0] + a[4] + a[8], flat = Math.abs(A.determinant()) < 1e-8 * trace ** 3;
   if (!(trace > 0)) return null;
-  // A flat shape leaves one direction open. Any answer there is as good as another.
+  // A flat shape leaves one direction open, which flatNormal() settles.
   for (const i of [0, 4, 8]) a[i] += trace * 1e-12;
   const inverse = A.invert().elements, m = Array<number>(9).fill(0);
   for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) for (let k = 0; k < 3; k++) m[c * 3 + r] += b[k * 3 + r] * inverse[c * 3 + k];
   if (!m.every(Number.isFinite)) return null;
+  if (flat) flatNormal(from, mid, m);
   const t = [0, 1, 2].map(r => goal[r] - m[r] * mid[0] - m[3 + r] * mid[1] - m[6 + r] * mid[2]);
   for (let i = 0; i < from.length; i += 3) for (let r = 0; r < 3; r++) {
     if (Math.abs(m[r] * from[i] + m[3 + r] * from[i + 1] + m[6 + r] * from[i + 2] + t[r] - to[i + r]) > tolerance * size) return null;
   }
   return new THREE.Matrix4().set(m[0], m[3], m[6], t[0], m[1], m[4], m[7], t[1], m[2], m[5], m[8], t[2], 0, 0, 0, 1);
+}
+
+/** A flat shape says nothing about the direction out of its plane. That one goes to the plane's new normal, as long as
+ *  the plane has grown on average, so that a bump on flat ground comes out as a bump. */
+function flatNormal(points: ArrayLike<number>, mid: number[], m: number[]) {
+  const at = (i: number) => new THREE.Vector3(points[i] - mid[0], points[i + 1] - mid[1], points[i + 2] - mid[2]);
+  const u = new THREE.Vector3(), v = new THREE.Vector3(), n = new THREE.Vector3();
+  for (let i = 0; i < points.length; i += 3) { const p = at(i); if (p.lengthSq() > u.lengthSq()) u.copy(p); }
+  const size = u.length();
+  u.normalize();
+  for (let i = 0; i < points.length; i += 3) { const p = at(i); p.addScaledVector(u, -p.dot(u)); if (p.lengthSq() > v.lengthSq()) v.copy(p); }
+  n.crossVectors(u, v.normalize());
+  for (let i = 0; i < points.length; i += 3) if (Math.abs(at(i).dot(n)) > 1e-5 * size) return;
+  const matrix = new THREE.Matrix3().fromArray(m), out = u.clone().applyMatrix3(matrix).cross(v.clone().applyMatrix3(matrix));
+  out.divideScalar(Math.sqrt(out.length()) || 1).sub(n.clone().applyMatrix3(matrix));
+  for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) m[c * 3 + r] += out.getComponent(r) * n.getComponent(c);
 }

@@ -217,15 +217,20 @@ async function linkEntry(path: string, base: string, opts: EntryOptions, vite?: 
           if (opts.out) checkScriptOutput(file, opts.out, opts.stageApp);
           if (file.endsWith(".json")) return;
           const rel = relative(base, file);
-          const define = { ...opts.define?.(file) };
           const own = !(file === path || isAbsolute(rel) || rel.startsWith(".." + sep) || rel.split(sep).includes("node_modules"));
-          if (!own && !Object.keys(define).length) return;
-          const source = readFileSync(file, "utf8");
-          if (own && /import\s*\.\s*meta\s*\.\s*url/.test(source)) define["import.meta.url"] = JSON.stringify(moduleURL(base, file));
-          if (!Object.keys(define).length) return;
-          const loader = extname(file).replace(/^\.[cm]?/, "") as Loader;
-          const js = await transform(source, { loader, sourcefile: file, target: "es2022", define });
-          return { contents: js.code, loader: "js" };
+          const names = opts.define?.(file);
+          const source = own ? readFileSync(file, "utf8") : "";
+          if (/import\s*\.\s*meta\s*\.\s*url/.test(source)) {
+            const loader = extname(file).replace(/^\.[cm]?/, "") as Loader;
+            const define = { ...names, "import.meta.url": JSON.stringify(moduleURL(base, file)) };
+            const js = await transform(source, { loader, sourcefile: file, target: "es2022", define });
+            return { contents: js.code, loader: "js" };
+          }
+          if (!names) return;
+          // Without a tool's names this file goes straight into the bundle, where tsconfig.json decides how class
+          // fields, decorators and JSX come out. transform() does not read that file, a build of one file does.
+          const js = await build.esbuild.build({ entryPoints: [file], bundle: false, write: false, target: "es2022", define: names, logLevel: "silent" });
+          return { contents: js.outputFiles[0].text, loader: "js" };
         });
         // Explicit and legacy entry points share the same native window and pass.
         build.onResolve({ filter: /^@threert\/three\/hybrid$/ }, ({ importer }) => {

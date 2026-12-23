@@ -1,7 +1,7 @@
 // The development build of a game with the live editor in front of it. It lands next to the ordinary desktop build and
 // shares that build's native program and asset files; the game's own source files stay as they are.
 import { spawn, spawnSync } from "node:child_process";
-import { build } from "esbuild";
+import { build, type Plugin } from "esbuild";
 import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { REPO } from "./bundle.ts";
@@ -29,10 +29,12 @@ interface Bundler {
 }
 const tool = <T>(name: string) => import(join(REPO, "tools", name)) as Promise<T>;
 
-/** Packages the game imports by name, found by following its own files. */
-async function packagesOf(entry: string): Promise<string[]> {
-  const found = await build({ entryPoints: [entry], bundle: true, write: false, metafile: true, packages: "external", format: "esm", logLevel: "silent",
-    loader: { ".glb": "empty", ".png": "empty", ".jpg": "empty", ".svg": "empty", ".css": "empty", ".html": "empty", ".wgsl": "text" }, outdir: "x" });
+/** Packages the game imports by name, found by following its own scripts. What else they import, such as textures, is left out. */
+export async function packagesOf(entry: string): Promise<string[]> {
+  const scriptsOnly: Plugin = { name: "scripts-only", setup(b) {
+    b.onLoad({ filter: /.*/ }, ({ path }) => /\.([cm]?[jt]sx?|json)$/.test(path) ? undefined : { contents: "", loader: "empty" });
+  } };
+  const found = await build({ entryPoints: [entry], bundle: true, write: false, metafile: true, packages: "external", format: "esm", logLevel: "silent", plugins: [scriptsOnly] });
   return [...new Set(Object.values(found.metafile.inputs).flatMap(i => i.imports).filter(i => i.external).map(i => i.path))];
 }
 
