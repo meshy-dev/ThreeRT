@@ -166,6 +166,7 @@ test("text is in the language of its canvas, and of the page only where the canv
     const ctx = canvas.getContext("2d");
     ctx.font = "20px serif";
     if (own) ctx.lang = own;
+    ctx.measureText("x");
     return set.at(-1)![2];
   };
   assert.equal(lang(doc.getElementById("in")), "ko");
@@ -176,4 +177,30 @@ test("text is in the language of its canvas, and of the page only where the canv
   assert.equal(lang(loose), "ja");
   assert.equal(lang(new g.OffscreenCanvas(1, 1)), "zh-CN");
   assert.equal(lang(new g.OffscreenCanvas(1, 1), "th"), "th");
+});
+
+test("text is in the language its canvas has when it is drawn, whenever its font was set", () => {
+  const { g, set } = realm();
+  const { doc } = g.api.page('<html lang="en"><body><div lang="ko" id="ko"></div><canvas id="c"></canvas></body></html>', () => {});
+  const canvas = doc.getElementById("c"), ctx = canvas.getContext("2d");
+  const drawn = () => { ctx.fillText("x", 0, 0); return set.at(-1); };
+  assert.deepEqual(drawn()!.slice(1), ["10px sans-serif", "en"], "no font was ever set");
+  ctx.font = "20px serif";
+  doc.documentElement.setAttribute("lang", "ja");
+  assert.deepEqual(drawn()!.slice(1), ["20px serif", "ja"], "the page's changed");
+  doc.getElementById("ko").append(canvas);
+  assert.equal(drawn()![2], "ko", "the canvas was moved");
+  ctx.save();
+  ctx.lang = "th";
+  assert.equal(drawn()![2], "th");
+  ctx.restore();
+  canvas.setAttribute("lang", "zh-CN");
+  assert.equal(drawn()![2], "zh-CN", "its own, after the context's was restored");
+  for (const clear of [() => ctx.reset(), () => { canvas.width = 50; }]) {
+    clear();
+    assert.deepEqual(drawn()!.slice(1), ["10px sans-serif", "zh-CN"], "a cleared context");
+  }
+  const calls = set.length;
+  drawn(); ctx.strokeText("x", 0, 0); ctx.measureText("x");
+  assert.equal(set.length, calls, "the same language chooses no font again");
 });

@@ -196,7 +196,7 @@ pub struct State {
     /// 0 low, 1 medium, 2 high.
     pub smoothing_quality: u8,
     font: ParsedFont,
-    /// The language of the canvas when the font was set.
+    /// The language the font was chosen for.
     lang: Rc<str>,
     /// What answered it, and at which `fonts::version`.
     resolved: RefCell<Option<(usize, Rc<Font>)>>,

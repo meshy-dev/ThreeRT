@@ -412,6 +412,8 @@ interface State {
   font: string; lang: string; align: number; baseline: number; direction: string;
   letterSpacing: string; wordSpacing: string; letterPx: number; wordPx: number; kerning: string;
   fontStretch: string; fontVariantCaps: string; textRendering: string; filter: string;
+  /** The language the native font was chosen for. */
+  chosenFor: string;
 }
 
 const initialState = (): State => ({
@@ -422,6 +424,7 @@ const initialState = (): State => ({
   font: "10px sans-serif", lang: "inherit", align: 0, baseline: 0, direction: "ltr",
   letterSpacing: "0px", wordSpacing: "0px", letterPx: 0, wordPx: 0, kerning: "auto",
   fontStretch: "normal", fontVariantCaps: "normal", textRendering: "auto", filter: "none",
+  chosenFor: "",
 });
 
 function parseLength(v: string, fontPx: number): number | null {
@@ -710,11 +713,11 @@ export class CanvasRenderingContext2D extends PathMethods {
   // ---- text
   get font() { return this._s.font; }
   set font(v: string) {
-    const css = c2d.setFont(this._id, String(v), this._language());
-    if (css !== null) { this._s.font = css; this._fontPx = 0; }
+    const lang = this._language(), css = c2d.setFont(this._id, String(v), lang);
+    if (css !== null) { this._s.font = css; this._s.chosenFor = lang; this._fontPx = 0; }
   }
   get lang() { return this._s.lang; }
-  set lang(v: string) { this._s.lang = String(v); c2d.setFont(this._id, this._s.font, this._language()); }
+  set lang(v: string) { this._s.lang = String(v); }
   /** @internal The language of the text, which fonts are chosen by: an element's own or its parents', else the page's. */
   _language(): string {
     if (this._s.lang !== "inherit") return this._s.lang;
@@ -726,6 +729,13 @@ export class CanvasRenderingContext2D extends PathMethods {
       if (typeof lang === "string") return lang;
     }
     return "";
+  }
+  /** @internal Text is in the language its canvas has when it is drawn or measured, not when its font was set. */
+  _prepareText() {
+    const lang = this._language();
+    if (lang === this._s.chosenFor) return;
+    c2d.setFont(this._id, this._s.font, lang);
+    this._s.chosenFor = lang;
   }
   /** @internal */ _fontSize() {
     if (!this._fontPx) { const m = /(\d*\.?\d+(?:e[+-]?\d+)?)px/.exec(this._s.font); this._fontPx = m ? parseFloat(m[1]) : 10; }
@@ -754,16 +764,17 @@ export class CanvasRenderingContext2D extends PathMethods {
     c2d.setText(this._id, s.align, s.baseline, s.direction === "rtl", s.letterPx, s.wordPx, s.kerning !== "none");
   }
   fillText(text: string, x: number, y: number, maxWidth?: number) {
-    this._flushRects(); this._blank = false;
+    this._flushRects(); this._blank = false; this._prepareText();
     c2d.fillText(this._id, String(text), +x, +y, arguments.length > 3 ? +maxWidth! : undefined);
     pageFonts._drawn();
   }
   strokeText(text: string, x: number, y: number, maxWidth?: number) {
-    this._flushRects(); this._blank = false;
+    this._flushRects(); this._blank = false; this._prepareText();
     c2d.strokeText(this._id, String(text), +x, +y, arguments.length > 3 ? +maxWidth! : undefined);
     pageFonts._drawn();
   }
   measureText(text: string) {
+    this._prepareText();
     const m = new TextMetrics(c2d.measureText(this._id, String(text)) ?? new Array(12).fill(0));
     pageFonts._drawn();
     return m;
