@@ -36,6 +36,7 @@ impl Drop for Own {
 
 const GAIN: u32 = 1;
 const BUFFER_SOURCE: u32 = 3;
+const DELAY: u32 = 7;
 const PANNER: u32 = 8;
 const CONVOLVER: u32 = 9;
 const CONSTANT: u32 = 12;
@@ -177,6 +178,15 @@ fn misuse_is_an_error_not_a_panic() {
     assert_eq!(name(e.automate(gain, 0, Automation::Curve(&[0.0, 1.0], 95.0, 10.0))), "NotSupportedError");
     e.automate(gain, 0, Automation::SetAt(1.0, 110.0)).unwrap();
     assert_eq!(name(e.automate(gain, 0, Automation::Curve(&[0.0, 1.0], 109.0, 9.0))), "NotSupportedError");
+    // Cancelling takes a whole curve, its end included, and leaves one that is over by then.
+    e.automate(gain, 0, Automation::Cancel(111.0)).unwrap();
+    assert_eq!(name(e.automate(gain, 0, Automation::SetAt(1.0, 105.0))), "NotSupportedError");
+    for t in [105.0, 110.0] {
+        e.automate(gain, 0, Automation::Cancel(t)).unwrap();
+        e.automate(gain, 0, Automation::SetAt(1.0, 107.0)).unwrap();
+        e.automate(gain, 0, Automation::Cancel(0.0)).unwrap();
+        e.automate(gain, 0, Automation::Curve(&[0.0, 1.0], 100.0, 10.0)).unwrap();
+    }
     e.automate(gain, 0, Automation::Cancel(0.0)).unwrap();
     e.automate(gain, 0, Automation::SetAt(1.0, 105.0)).unwrap();
 
@@ -222,6 +232,28 @@ fn a_node_the_page_let_go_of_can_be_disconnected() {
         let pcm = take_captured();
         !pcm.is_empty() && pcm.iter().all(|s| *s == 0.0)
     });
+}
+
+/// A feedback loop the page let go of leaves nothing behind, unless a node it still holds leads there.
+#[test]
+fn a_feedback_loop_the_page_let_go_of_is_dropped() {
+    let mut e = own();
+    let [ctx, destination, _] = e.create_context(Box::new(|| ()));
+    let nodes = e.node_count();
+    let source = e.create_node(ctx, GAIN, 0.0, None).unwrap();
+    let gain = e.create_node(ctx, GAIN, 0.0, None).unwrap();
+    let delay = e.create_node(ctx, DELAY, 1.0, None).unwrap();
+    for (from, to) in [(source, gain), (gain, delay), (delay, gain), (delay, destination)] {
+        e.connect(from, 0, to, 0, None).unwrap();
+    }
+    e.release(delay);
+    e.release(gain);
+    assert_eq!(e.node_count(), nodes + 3);
+    e.disconnect(source, None, None, None).unwrap();
+    assert_eq!(e.node_count(), nodes + 1);
+    e.connect(source, 0, destination, 0, None).unwrap();
+    e.release(source);
+    assert_eq!(e.node_count(), nodes);
 }
 
 #[test]

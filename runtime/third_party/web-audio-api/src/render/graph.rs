@@ -62,6 +62,8 @@ pub struct Node {
     has_inputs_connected: bool,
     /// Indicates if the node can act as a cycle breaker (only DelayNode for now)
     cycle_breaker: bool,
+    /// What the processor last said about its tail time: whether it still has something to play by itself
+    tail_time: bool,
 }
 
 impl std::fmt::Debug for Node {
@@ -143,7 +145,14 @@ pub(crate) struct Graph {
     in_cycle: AudioNodeIdSet,
     /// Topological sorting helper
     cycle_breakers: Vec<AudioNodeId>,
+    /// The connections taken out to break cycles: from a delay's writer to its reader
+    broken_edges: Vec<(AudioNodeId, AudioNodeId)>,
+    /// Render quanta until the next look for cycles that are done
+    next_collection: u32,
 }
+
+/// Render quanta between two looks for cycles that are done, about 0.1 s
+const COLLECTION_INTERVAL: u32 = 32;
 
 impl std::fmt::Debug for Graph {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -167,6 +176,8 @@ impl Graph {
             marked_temp: vec![],
             in_cycle: AudioNodeIdSet::default(),
             cycle_breakers: vec![],
+            broken_edges: vec![],
+            next_collection: COLLECTION_INTERVAL,
         }
     }
 
@@ -265,6 +276,7 @@ impl Graph {
                 control_handle_dropped: false,
                 has_inputs_connected: false,
                 cycle_breaker: false,
+                tail_time: true,
             }),
         );
 
@@ -470,12 +482,17 @@ impl Graph {
 
             if cycle_breaker_applied {
                 // clear the outgoing edges of the nodes that have been recognized as cycle breaker
-                cycle_breakers.iter().for_each(|node_id| {
-                    self.nodes
-                        .get_unchecked_mut(*node_id)
-                        .outgoing_edges
-                        .clear();
-                });
+                for &node_id in &cycle_breakers {
+                    let edges =
+                        std::mem::take(&mut self.nodes.get_unchecked_mut(node_id).outgoing_edges);
+                    for edge in edges {
+                        // The reader is still fed, through the ring buffer.
+                        self.nodes
+                            .get_unchecked_mut(edge.other_id)
+                            .has_inputs_connected = true;
+                        self.broken_edges.push((node_id, edge.other_id));
+                    }
+                }
 
                 continue;
             }
@@ -548,6 +565,7 @@ impl Graph {
                     output_node.inputs[edge.other_index].add(signal, channel_config);
                 });
 
+            node.tail_time = tail_time;
             let can_free = !success || node.can_free(tail_time);
 
             // Node is not dropped.
@@ -565,30 +583,15 @@ impl Graph {
 
             // Check if we can decommission this node (end of life)
             if can_free {
-                // Node is dropped, remove it from the node list
-                let mut node = self.nodes.remove(*index).into_inner();
-                node.processor.before_drop(scope);
-                // After the node's last event, so whoever recycles the id can deliver those first
-                self.reclaim_id_channel
-                    .push(node.reclaim_id.take().unwrap());
+                Self::remove_node(&mut self.nodes, &mut self.reclaim_id_channel, *index, scope);
                 self.removed += 1;
-                drop(node);
 
                 // And remove it from the ordering after we have processed all nodes
                 nodes_dropped = true;
-
-                // Nodes are only dropped when they do not have incoming connections.
-                // But they may have AudioParams feeding into them, these can de dropped too.
-                self.nodes.values_mut().for_each(|node| {
-                    // Check if this node was connected to the dropped node. In that case, it is
-                    // either an AudioParam or the AudioListener that feeds into a PannerNode.
-                    // These should be disconnected
-                    node.get_mut()
-                        .outgoing_edges
-                        .retain(|e| e.other_id != *index);
-                });
             }
         });
+
+        nodes_dropped |= self.collect_cycles(scope);
 
         // If there were any nodes decommissioned, remove from graph order
         if nodes_dropped {
@@ -604,6 +607,102 @@ impl Graph {
 
         // Return the output buffer of destination node
         &self.nodes.get_unchecked_mut(AudioNodeId(0)).outputs[0]
+    }
+
+    /// Take a node that reached its end of life out of the graph
+    fn remove_node(
+        nodes: &mut NodeCollection,
+        reclaim_id_channel: &mut llq::Producer<AudioNodeId>,
+        index: AudioNodeId,
+        scope: &AudioWorkletGlobalScope,
+    ) {
+        let mut node = nodes.remove(index).into_inner();
+        scope.node_id.set(index);
+        node.processor.before_drop(scope);
+        // After the node's last event, so whoever recycles the id can deliver those first
+        reclaim_id_channel.push(node.reclaim_id.take().unwrap());
+        drop(node);
+
+        // Nodes may still be connected to it: AudioParams, the AudioListener that feeds into a
+        // PannerNode, or the other nodes of a cycle. These should be disconnected.
+        nodes.values_mut().for_each(|node| {
+            node.get_mut()
+                .outgoing_edges
+                .retain(|e| e.other_id != index);
+        });
+    }
+
+    /// Remove the cycles that nobody can hear or reach any more.
+    ///
+    /// The nodes of a cycle feed each other, so none of them ever is without inputs. What counts
+    /// is whether something feeds the cycle from outside, or still plays in it. Returns whether
+    /// nodes were removed.
+    fn collect_cycles(&mut self, scope: &AudioWorkletGlobalScope) -> bool {
+        // Keep telling a delay in a cycle that it has an input, for as long as it has one.
+        let nodes = &mut self.nodes;
+        self.broken_edges.retain(|&(writer, reader)| {
+            let connected = nodes.contains(writer) && nodes.contains(reader);
+            if connected {
+                nodes.get_unchecked_mut(reader).has_inputs_connected = true;
+            }
+            connected
+        });
+
+        if self.broken_edges.is_empty() && self.in_cycle.is_empty() {
+            return false;
+        }
+        self.next_collection -= 1;
+        if self.next_collection > 0 {
+            return false;
+        }
+        self.next_collection = COLLECTION_INTERVAL;
+
+        // Mark from the nodes that the control thread holds, or that play by themselves.
+        let alive = &mut self.marked;
+        let pending = &mut self.marked_temp;
+        alive.clear();
+        pending.clear();
+        for (id, node) in self.nodes.iter_mut() {
+            let node = node.get_mut();
+            // Cycles without a delay are mute, their nodes are not processed.
+            let plays = node.tail_time && !self.in_cycle.contains(&id);
+            if !node.control_handle_dropped || plays {
+                pending.push(id);
+            }
+        }
+        while let Some(id) = pending.pop() {
+            if !alive.insert(id) {
+                continue;
+            }
+            let node = self.nodes.get_unchecked(id).borrow();
+            let edges = node.outgoing_edges.iter();
+            // An AudioParam does not keep its node alive.
+            pending.extend(
+                edges
+                    .filter(|edge| edge.other_index != usize::MAX)
+                    .map(|edge| edge.other_id),
+            );
+            let broken = self.broken_edges.iter();
+            pending.extend(broken.filter(|edge| edge.0 == id).map(|edge| edge.1));
+        }
+
+        // An AudioParam goes after its node, by the usual rules.
+        pending.extend(self.nodes.keys().filter(|id| {
+            let node = self.nodes.get_unchecked(*id).borrow();
+            let is_param = node
+                .outgoing_edges
+                .iter()
+                .any(|e| e.other_index == usize::MAX);
+            !alive.contains(id) && !is_param
+        }));
+        let removed = !pending.is_empty();
+        for id in pending.drain(..) {
+            Self::remove_node(&mut self.nodes, &mut self.reclaim_id_channel, id, scope);
+            self.removed += 1;
+        }
+        // What is left of a mute cycle has to be processed again.
+        self.ordered_dirty |= removed;
+        removed
     }
 
     pub fn before_drop(&mut self, scope: &AudioWorkletGlobalScope) {

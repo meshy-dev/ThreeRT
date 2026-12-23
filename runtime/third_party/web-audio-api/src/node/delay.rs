@@ -1,7 +1,8 @@
 use crate::context::{AudioContextRegistration, AudioParamId, BaseAudioContext};
 use crate::param::{AudioParam, AudioParamDescriptor};
 use crate::render::{
-    AudioParamValues, AudioProcessor, AudioRenderQuantum, AudioWorkletGlobalScope,
+    AudioParamValues, AudioProcessor, AudioRenderQuantum, AudioRenderQuantumChannel,
+    AudioWorkletGlobalScope,
 };
 use crate::RENDER_QUANTUM_SIZE;
 
@@ -313,6 +314,10 @@ impl DelayNode {
         let latest_frame_written = Rc::new(Cell::new(u64::MAX));
         let latest_frame_written_clone = Rc::clone(&latest_frame_written);
 
+        // shared value for the reader to determine if there is something left to play
+        let last_sound = Rc::new(Cell::new(None));
+        let last_sound_clone = Rc::clone(&last_sound);
+
         let node = context.base().register(move |writer_registration| {
             let node = context.base().register(move |reader_registration| {
                 let param_opts = AudioParamDescriptor {
@@ -334,6 +339,7 @@ impl DelayNode {
                     in_cycle: false,
                     last_written_index_checked: None,
                     latest_frame_written: latest_frame_written_clone,
+                    last_sound: last_sound_clone,
                 };
 
                 let node = DelayNode {
@@ -351,6 +357,7 @@ impl DelayNode {
                 index: 0,
                 last_written_index,
                 latest_frame_written,
+                last_sound,
             };
 
             (node, Box::new(writer_render))
@@ -378,6 +385,8 @@ struct DelayWriter {
     index: usize,
     latest_frame_written: Rc<Cell<u64>>,
     last_written_index: Rc<Cell<Option<usize>>>,
+    /// Frame of the last quantum with sound
+    last_sound: Rc<Cell<Option<u64>>>,
 }
 
 // SAFETY:
@@ -444,6 +453,13 @@ impl AudioProcessor for DelayWriter {
         // side as Reader do not access the "real" input
         self.check_ring_buffer_up_down_mix(&input);
 
+        let has_sound = |channel: &AudioRenderQuantumChannel| {
+            !channel.is_silent() && channel.iter().any(|v| v.is_normal())
+        };
+        if input.channels().iter().any(has_sound) {
+            self.last_sound.set(Some(scope.current_frame));
+        }
+
         // populate ring buffer
         let mut buffer = self.ring_buffer.borrow_mut();
         buffer[self.index] = input;
@@ -497,6 +513,8 @@ struct DelayReader {
     last_written_index: Rc<Cell<Option<usize>>>,
     // local copy of shared `last_written_index` so as to avoid render ordering issues
     last_written_index_checked: Option<usize>,
+    /// Frame of the last quantum with sound
+    last_sound: Rc<Cell<Option<u64>>>,
 }
 
 // SAFETY:
@@ -679,7 +697,12 @@ impl AudioProcessor for DelayReader {
         // increment ring buffer cursor
         self.index = (self.index + 1) % ring_buffer.capacity();
 
-        true
+        // Tail time lasts while there is sound in the ring buffer. In a cycle the writer renders
+        // after the reader, hence one quantum more.
+        let ring_frames = ((ring_buffer.capacity() + 1) * RENDER_QUANTUM_SIZE) as u64;
+        self.last_sound
+            .get()
+            .is_some_and(|frame| scope.current_frame <= frame + ring_frames)
     }
 }
 

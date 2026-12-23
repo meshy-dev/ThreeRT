@@ -75,8 +75,8 @@ struct Entry {
     ctx: u32,
     node: Node,
     links: Vec<Link>,
-    /// links that end here
-    incoming: usize,
+    /// where the links that end here come from, one entry for each
+    incoming: Vec<u32>,
     /// the page let go of it
     released: bool,
     started: bool,
@@ -209,7 +209,7 @@ impl Engine {
 
     fn insert(&mut self, ctx: u32, node: Node) -> u32 {
         let id = self.id();
-        let entry = Entry { ctx, node, links: Vec::new(), incoming: 0, released: false, started: false, buffer_set: false, curves: Vec::new(), times: Vec::new() };
+        let entry = Entry { ctx, node, links: Vec::new(), incoming: Vec::new(), released: false, started: false, buffer_set: false, curves: Vec::new(), times: Vec::new() };
         self.nodes.insert(id, entry);
         id
     }
@@ -323,7 +323,7 @@ impl Engine {
     }
 
     /// The page let go of a node. The graph plays it for as long as it sounds or something that does feeds it; the
-    /// entry stays while a node the page still holds is connected to it, which may yet disconnect it.
+    /// entry stays while a node the page still holds leads to it, which may yet be disconnected from it.
     pub fn release(&mut self, id: u32) {
         let Some(entry) = self.nodes.get_mut(&id) else { return };
         entry.released = true;
@@ -332,19 +332,42 @@ impl Engine {
 
     fn drop_unused(&mut self, mut ids: Vec<u32>) {
         while let Some(id) = ids.pop() {
-            if self.nodes.get(&id).is_some_and(|n| n.released && n.incoming == 0) {
+            for id in self.unreachable(id) {
                 for link in self.nodes.remove(&id).unwrap().links {
-                    ids.extend(self.unlinked(link));
+                    self.unlinked(id, link);
+                    ids.push(link.to);
                 }
             }
         }
     }
 
-    /// A link is gone; its target when nothing else ends there.
-    fn unlinked(&mut self, link: Link) -> Option<u32> {
-        let to = self.nodes.get_mut(&link.to)?;
-        to.incoming -= 1;
-        (to.incoming == 0).then_some(link.to)
+    /// `id` and everything that leads to it, if the page holds none of it. A feedback loop leads to itself.
+    fn unreachable(&self, id: u32) -> Vec<u32> {
+        let mut found = vec![id];
+        let mut next = 0;
+        while let Some(&id) = found.get(next) {
+            let Some(entry) = self.nodes.get(&id).filter(|n| n.released) else { return Vec::new() };
+            for from in &entry.incoming {
+                if !found.contains(from) {
+                    found.push(*from);
+                }
+            }
+            next += 1;
+        }
+        found
+    }
+
+    /// A link of `from` is gone.
+    fn unlinked(&mut self, from: u32, link: Link) {
+        if let Some(to) = self.nodes.get_mut(&link.to) {
+            let i = to.incoming.iter().position(|&id| id == from).expect("both ends know a link");
+            to.incoming.swap_remove(i);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
     }
 
     // ---- connections
@@ -375,7 +398,7 @@ impl Engine {
         if !entry.links.contains(&link) {
             source.connect_from_output_to_input(target, output, input);
             self.nodes.get_mut(&from).unwrap().links.push(link);
-            self.nodes.get_mut(&to).unwrap().incoming += 1;
+            self.nodes.get_mut(&to).unwrap().incoming.push(from);
         }
         Ok(())
     }
@@ -396,8 +419,10 @@ impl Engine {
             source.disconnect_dest_from_output_to_input(self.target(link)?, link.output, link.input);
         }
         self.nodes.get_mut(&from).unwrap().links = kept;
-        let unused = gone.into_iter().filter_map(|link| self.unlinked(link)).collect();
-        self.drop_unused(unused);
+        for &link in &gone {
+            self.unlinked(from, link);
+        }
+        self.drop_unused(gone.iter().map(|link| link.to).collect());
         Ok(())
     }
 
@@ -492,7 +517,7 @@ impl Engine {
             Automation::Cancel(t) => {
                 p.cancel_scheduled_values(time(t)?);
                 entry.times.retain(|&(i, e)| i != param || e < t);
-                entry.curves.retain(|&(i, from, to)| i != param || (from < t && to <= t));
+                entry.curves.retain(|&(i, _, to)| i != param || to < t);
                 return Ok(());
             }
             Automation::Hold(t) => {

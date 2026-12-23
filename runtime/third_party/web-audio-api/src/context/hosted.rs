@@ -175,7 +175,7 @@ impl Drop for HostedAudioContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::node::{AudioNode, AudioScheduledSourceNode};
+    use crate::node::{AudioNode, AudioScheduledSourceNode, DelayNode, GainNode};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn tone(context: &HostedAudioContext) -> crate::node::ConstantSourceNode {
@@ -300,5 +300,69 @@ mod tests {
         context.handle_events();
         assert!(!renderer.has_events());
         assert_eq!(Arc::strong_count(&held), 1);
+    }
+
+    /// Renders for a second and returns the loudest sample.
+    fn second(renderer: &mut HostRenderer) -> f32 {
+        let mut out = [0.; 48_000 / RENDER_QUANTUM_SIZE * RENDER_QUANTUM_SIZE];
+        renderer.render(&mut out);
+        out.iter().fold(0., |max, v| v.abs().max(max))
+    }
+
+    /// A gain and a delay that feed each other, and the delay the destination.
+    fn echo(context: &HostedAudioContext, feedback: f32) -> (GainNode, DelayNode) {
+        let gain = context.create_gain();
+        gain.gain().set_value(feedback);
+        let delay = context.create_delay(1.);
+        delay.delay_time().set_value(0.25);
+        gain.connect(&delay);
+        delay.connect(&gain);
+        delay.connect(&context.destination());
+        (gain, delay)
+    }
+
+    #[test]
+    fn a_feedback_loop_goes_when_it_has_died_away() {
+        let (context, mut renderer) = HostedAudioContext::new(48_000., 1);
+        let (gain, delay) = echo(&context, 0.01);
+        let mut source = tone(&context);
+        source.disconnect();
+        source.connect(&gain);
+        source.stop_at(0.1);
+        drop((source, gain, delay));
+        assert!(second(&mut renderer) > 0.005, "the echo is cut off");
+        let before = renderer.render.removed_nodes();
+        for _ in 0..6 {
+            second(&mut renderer);
+        }
+        // Both halves of the delay, the gain, and a param of each
+        assert_eq!(renderer.render.removed_nodes() - before, 5);
+    }
+
+    #[test]
+    fn a_feedback_loop_stays_while_something_can_feed_it() {
+        let (context, mut renderer) = HostedAudioContext::new(48_000., 1);
+        let (gain, delay) = echo(&context, 0.01);
+        let input = context.create_gain();
+        input.connect(&gain);
+        drop((gain, delay));
+        for _ in 0..3 {
+            assert_eq!(second(&mut renderer), 0.);
+        }
+        let source = tone(&context);
+        source.disconnect();
+        source.connect(&input);
+        assert!(second(&mut renderer) > 0.005, "the loop is gone");
+    }
+
+    #[test]
+    fn a_loop_without_a_delay_goes_too() {
+        let (context, mut renderer) = HostedAudioContext::new(48_000., 1);
+        let (a, b) = (context.create_gain(), context.create_gain());
+        a.connect(&b);
+        b.connect(&a);
+        drop((a, b));
+        second(&mut renderer);
+        assert_eq!(renderer.render.removed_nodes(), 4);
     }
 }
