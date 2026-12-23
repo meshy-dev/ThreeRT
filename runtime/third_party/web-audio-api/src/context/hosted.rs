@@ -356,6 +356,35 @@ mod tests {
     }
 
     #[test]
+    fn nothing_of_a_loop_sticks_to_the_nodes_that_get_its_ids() {
+        for dropped in 0..2 {
+            let (context, mut renderer) = HostedAudioContext::new(48_000., 1);
+            drop(echo(&context, 0.));
+            let mut out = [0.; RENDER_QUANTUM_SIZE];
+            while renderer.render.removed_nodes() == 0 {
+                renderer.render(&mut out);
+            }
+            context.handle_events();
+            let mut gains: Vec<_> = (0..8)
+                .map(|_| {
+                    let gain = context.create_gain();
+                    gain.connect(&context.destination());
+                    Some(gain)
+                })
+                .collect();
+            renderer.render(&mut out);
+            renderer.render(&mut out);
+            let before = renderer.render.removed_nodes();
+            for gain in gains.iter_mut().skip(dropped).step_by(2) {
+                *gain = None;
+            }
+            second(&mut renderer);
+            // Four gains, and the param of each
+            assert_eq!(renderer.render.removed_nodes() - before, 8);
+        }
+    }
+
+    #[test]
     fn a_loop_without_a_delay_goes_too() {
         let (context, mut renderer) = HostedAudioContext::new(48_000., 1);
         let (a, b) = (context.create_gain(), context.create_gain());

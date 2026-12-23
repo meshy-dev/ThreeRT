@@ -583,7 +583,13 @@ impl Graph {
 
             // Check if we can decommission this node (end of life)
             if can_free {
-                Self::remove_node(&mut self.nodes, &mut self.reclaim_id_channel, *index, scope);
+                Self::remove_node(
+                    &mut self.nodes,
+                    &mut self.broken_edges,
+                    &mut self.reclaim_id_channel,
+                    *index,
+                    scope,
+                );
                 self.removed += 1;
 
                 // And remove it from the ordering after we have processed all nodes
@@ -612,6 +618,7 @@ impl Graph {
     /// Take a node that reached its end of life out of the graph
     fn remove_node(
         nodes: &mut NodeCollection,
+        broken_edges: &mut Vec<(AudioNodeId, AudioNodeId)>,
         reclaim_id_channel: &mut llq::Producer<AudioNodeId>,
         index: AudioNodeId,
         scope: &AudioWorkletGlobalScope,
@@ -630,6 +637,8 @@ impl Graph {
                 .outgoing_edges
                 .retain(|e| e.other_id != index);
         });
+        // Its id can go to another node before the next quantum.
+        broken_edges.retain(|&(writer, reader)| writer != index && reader != index);
     }
 
     /// Remove the cycles that nobody can hear or reach any more.
@@ -639,14 +648,9 @@ impl Graph {
     /// nodes were removed.
     fn collect_cycles(&mut self, scope: &AudioWorkletGlobalScope) -> bool {
         // Keep telling a delay in a cycle that it has an input, for as long as it has one.
-        let nodes = &mut self.nodes;
-        self.broken_edges.retain(|&(writer, reader)| {
-            let connected = nodes.contains(writer) && nodes.contains(reader);
-            if connected {
-                nodes.get_unchecked_mut(reader).has_inputs_connected = true;
-            }
-            connected
-        });
+        for &(_, reader) in &self.broken_edges {
+            self.nodes.get_unchecked_mut(reader).has_inputs_connected = true;
+        }
 
         if self.broken_edges.is_empty() && self.in_cycle.is_empty() {
             return false;
@@ -697,7 +701,13 @@ impl Graph {
         }));
         let removed = !pending.is_empty();
         for id in pending.drain(..) {
-            Self::remove_node(&mut self.nodes, &mut self.reclaim_id_channel, id, scope);
+            Self::remove_node(
+                &mut self.nodes,
+                &mut self.broken_edges,
+                &mut self.reclaim_id_channel,
+                id,
+                scope,
+            );
             self.removed += 1;
         }
         // What is left of a mute cycle has to be processed again.
