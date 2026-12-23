@@ -2,7 +2,7 @@
 // and plugins expect the project to be the current folder, and Vite's environment and plugin state stay out of ours.
 // web.ts starts this file, answers which names to replace in a file, and gets back what the game is made of.
 import { transform } from "esbuild";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -10,8 +10,9 @@ import { RAPIER, evidence, isCode, type Evidence } from "./web-scan.ts";
 
 export interface ViteJob { out: string; config?: string; mode?: string; before?: string; define: boolean }
 export type FromVite = { ask: string } | { done: ViteResult } | { failed: string };
-/** `root`: the folder that goes to the start of the site as it is. `files`: made file -> source file. */
-export interface ViteResult { evidence: Evidence[]; physics: string[]; files: Record<string, string>; root?: string }
+/** `root`: the folder that goes to the start of the site as it is. `base`: the one with the page. `files`: made file ->
+ *  source file. */
+export interface ViteResult { base: string; evidence: Evidence[]; physics: string[]; files: Record<string, string>; root?: string }
 
 // What this file uses of Vite, Rollup and Rolldown, from Vite 5 to 8.
 interface Context { resolve(id: string, importer?: string, options?: { skipSelf: boolean }): Promise<{ id: string } | null> }
@@ -34,7 +35,7 @@ function plugin(job: ViteJob, result: ViteResult, ask: (file: string) => Promise
   return {
     name: "threert:web",
     configResolved(config: Config) {
-      root = config.root; result.root = config.publicDir || undefined; maps = !!config.build.sourcemap;
+      root = result.base = config.root; result.root = config.publicDir || undefined; maps = !!config.build.sourcemap;
       const options = config.build.rolldownOptions ?? config.build.rollupOptions;
       for (const output of [options?.output ?? []].flat()) {
         // A folder named here would win over ours.
@@ -57,10 +58,18 @@ function plugin(job: ViteJob, result: ViteResult, ask: (file: string) => Promise
       if (id === NAME) return { id: BEFORE, moduleSideEffects: true };
       if (RAPIER.test(id) && importer && importer !== BEFORE && !/\/node_modules\/@dimforge\//.test(importer) && !result.physics.includes(id)) result.physics.push(id);
       // Our module was bundled up to the packages it shares with the game. Those are the game's own, wherever ours lives.
-      if (importer === BEFORE) return this.resolve(id, join(root, "index.html"), { skipSelf: true });
+      if (importer !== BEFORE) return;
+      const found = await this.resolve(id, join(root, "index.html"), { skipSelf: true });
+      if (found || !RAPIER.test(id)) return found;
+      // Some package managers keep a package's own packages out of the project's reach. So ask as each of the project's.
+      const { dependencies, devDependencies } = JSON.parse(readFileSync("package.json", "utf8").replace(/^\uFEFF/, "")) as Record<string, object | undefined>;
+      for (const name of Object.keys({ ...dependencies, ...devDependencies })) {
+        const file = join("node_modules", name, "package.json"), theirs = existsSync(file) && await this.resolve(id, realpathSync(file), { skipSelf: true });
+        if (theirs) return theirs;
+      }
     } },
     // Our module asks three.js for things that only some versions have, and copes without them.
-    onLog(_: string, log: { id?: string; message: string }) { if (log.id === BEFORE || log.message.includes(NAME)) return false; },
+    onLog(_: string, log: { id?: string; code?: string; message: string }) { if (log.code !== "UNRESOLVED_IMPORT" && (log.id === BEFORE || log.message.includes(NAME))) return false; },
     load(id: string) { if (id === BEFORE) return { code: job.before!, moduleSideEffects: true, map: null }; },
     // After every other plugin: by now each module is plain JavaScript, whatever language it was written in.
     transform: { order: "post", async handler(code: string, id: string) {
@@ -127,7 +136,7 @@ async function run(job: ViteJob) {
   };
   const home = dirname(createRequire(join(process.cwd(), "package.json")).resolve("vite/package.json"));
   const vite = await import(pathToFileURL(join(home, "dist/node/index.js")).href) as { build(options: object): Promise<unknown> };
-  const result: ViteResult = { evidence: [], physics: [], files: {} };
+  const result: ViteResult = { base: process.cwd(), evidence: [], physics: [], files: {} };
   await vite.build({
     ...(job.config && { configFile: resolve(job.config) }), mode: job.mode ?? "production", base: "./", logLevel: "warn", clearScreen: false,
     plugins: [plugin(job, result, ask)], build: { outDir: job.out, emptyOutDir: true, write: true, watch: null, chunkSizeWarningLimit: 1e9 },

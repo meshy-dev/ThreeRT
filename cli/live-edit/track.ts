@@ -7,7 +7,7 @@
 import * as THREE from "three/webgpu";
 import { loadModel, type Model } from "../src/edit-model.ts";
 import { frames } from "./frames.ts";
-import { kindOf, titleOf } from "./made.ts";
+import { kindOf, nthOf, saveMesh, titleOf } from "./made.ts";
 import { extentOf, versionOf } from "./measure.ts";
 
 /** Something with a number. `born`: when it was made, in steps of a count of its own. */
@@ -40,7 +40,7 @@ export interface Asset extends Family {
 }
 /** A mesh the game built in code, one of those built the same way. `version`: how often its geometry had been written
  *  when it was first drawn. */
-interface Handmade extends Numbered { ref: WeakRef<THREE.Mesh>; key: string; version: number }
+interface Handmade extends Numbered { ref: WeakRef<THREE.Mesh>; key: string; version: number; /** For a shape by chance: which one of its kind. */ nth?: number }
 export interface Tag { asset: Asset; mesh?: number; primitive: number; node?: number; copy?: Copy; echo?: boolean }
 
 export const partId = (t: Tag) => `${t.node}/${t.primitive}`;
@@ -67,7 +67,14 @@ export class Tracker {
   /** The meshes the game built in code, in the order they came on screen, and those not drawn yet. */
   private readonly handmade = new Map<string, Family & { copies: Handmade[] }>();
   private readonly entries = new WeakMap<THREE.Mesh, Handmade>();
-  private undrawn: { ref: WeakRef<THREE.Mesh>; born: number }[] = [];
+  private undrawn: { ref: WeakRef<THREE.Mesh>; born: number; chance?: boolean }[] = [];
+  /** How many random numbers the game has asked for, if somebody counts them, and how many there were at the last mesh. */
+  chances = () => 0;
+  private had = 0;
+  /** The shapes of each kind in the order they came on screen: which one a key is. */
+  private readonly kinds = new Map<string, Map<string, number>>();
+  /** A shape by chance -> the key that it was saved under on an earlier launch, when it came out differently. */
+  private readonly known = new Map<string, string>();
   /** Copies that no drawn scene has had yet, in the order they were made. */
   private readonly arrivals = new Map<Numbered, Family>();
   /** Copies that have the number of an earlier one, for as long as that one can still come back. */
@@ -107,8 +114,7 @@ export class Tracker {
   }
 
   install(observe: ReturnType<typeof Tracker.listen>) {
-    const seen = new WeakSet<object>(), tracker = this;
-    observe(thing => {
+    const seen = new WeakSet<object>(), tracker = this, meet = (thing: object) => {
       const t = thing as any;
       if (t.clipAction && t.setTime) this.mixers.add(new WeakRef(t));
       if (typeof t.setMeshoptDecoder !== "function" || typeof t.parse !== "function") return;
@@ -118,7 +124,13 @@ export class Tracker {
       if (seen.has(proto)) return;
       seen.add(proto);
       this.hookLoader(proto);
-    });
+    };
+    observe(meet);
+    // An older three.js doesn't announce its loaders. This is the last thing that the constructor of each of them sets.
+    if (THREE.Loader) Object.defineProperty(THREE.Loader.prototype, "requestHeader", { configurable: true, get: () => undefined, set(this: object, value: unknown) {
+      Object.defineProperty(this, "requestHeader", { value, writable: true, enumerable: true, configurable: true });
+      meet(this);
+    } });
 
     const objects = THREE.Object3D.prototype as any, { clone, copy, add } = objects;
     // A mesh gets its geometry after Object3D.copy(), so a clone is only complete, and numbered, when clone() is over.
@@ -324,7 +336,11 @@ export class Tracker {
     else if (known && !this.tags.has(o)) {
       this.tags.set(o, { ...known });
       this.number(known.asset, [o]);
-    } else if (!known && (!this.only || this.wanted.size)) this.undrawn.push({ ref: new WeakRef(o), born: ++this.time });
+    } else if (!known && (!this.only || this.wanted.size)) {
+      const had = this.chances();
+      this.undrawn.push({ ref: new WeakRef(o), born: ++this.time, chance: had > this.had });
+      this.had = had;
+    }
   }
 
   // ------------------------------------------------------------------------------------------ meshes made in code
@@ -342,13 +358,17 @@ export class Tracker {
     if (this.heirs.length) this.back(scene);
     const came = new Map<Family, Numbered[]>(), come = (one: Numbered, family: Family) => { const list = came.get(family); if (list) list.push(one); else came.set(family, [one]); };
     this.hollow = false;
-    if (this.undrawn.length) this.undrawn = this.undrawn.filter(({ ref, born }) => {
+    // The very shape that was saved goes before one that only takes its place.
+    const lost = this.undrawn.length ? [...this.wanted].filter(([key, bytes]) => !this.handmade.has(key) && nthOf(bytes)) : [], exact = new Set<string>();
+    if (lost.length) for (const { ref } of this.undrawn) { const m = ref.deref(); if (m?.geometry.getAttribute("position")?.count && within(m, scene)) exact.add(this.madeKey(m)); }
+    this.lost = new Map(lost.filter(([key]) => !exact.has(key)));
+    if (this.undrawn.length) this.undrawn = this.undrawn.filter(({ ref, born, chance }) => {
       const mesh = ref.deref();
       if (mesh && !within(mesh, scene)) return true;
       if (!mesh || this.tags.has(mesh)) return false;
       // Ground that is still being worked out.
       if (!mesh.geometry.getAttribute("position")?.count) return this.hollow = true;
-      const made = this.count(mesh, born);
+      const made = this.count(mesh, born, chance);
       come(made, this.handmade.get(made.key)!);
       return false;
     });
@@ -484,9 +504,31 @@ export class Tracker {
     this.onCopy(copy);
   }
 
-  private count(mesh: THREE.Mesh, born = ++this.time): Handmade {
-    const key = this.madeKey(mesh), family: Family & { copies: Handmade[] } = this.handmade.get(key) ?? { copies: [], last: 0, spots: [], grid: new Map(), cell: 0 }, ref = new WeakRef(mesh);
-    const made: Handmade = { ref, key, n: 0, born, version: versionOf(this.original(mesh.geometry)), meshes: new Map([["", ref]]) };
+  /** Saved shapes by chance that have not turned up. */
+  private lost = new Map<string, Uint8Array>();
+
+  /** Which one of its kind a shape is, and the key that it goes by. A game that jitters a rock with random numbers builds
+   *  another one on every launch, so there the same one in the order of its kind takes the place of the saved one. */
+  private place(mesh: THREE.Mesh): { key: string; nth: number } {
+    const own = this.madeKey(mesh), g = this.original(mesh.geometry), corners = g.getAttribute("position").count, kind = `${kindIn(own)} ${corners} ${g.index?.count ?? 0}`, all = this.kinds.get(kind) ?? new Map<string, number>();
+    this.kinds.set(kind, all);
+    if (!all.has(own)) all.set(own, all.size + 1);
+    const nth = all.get(own)!;
+    if (!this.wanted.has(own) && !this.known.has(own)) for (const [key, bytes] of this.lost) {
+      const was = nthOf(bytes)!, size = extentOf(g).getSize(new THREE.Vector3()), most = Math.max(size.x, size.y, size.z) / Math.max(...was.size);
+      if (kindIn(key) !== kindIn(own) || was.nth !== nth || was.corners !== corners || was.index !== (g.index?.count ?? 0) || !(most > 0.25 && most < 4)) continue;
+      this.lost.delete(key);
+      this.known.set(own, key);
+      // The edits work on the shape that is here.
+      this.wanted.set(key, saveMesh(mesh, nth));
+      break;
+    }
+    return { key: this.known.get(own) ?? own, nth };
+  }
+
+  private count(mesh: THREE.Mesh, born = ++this.time, chance = false): Handmade {
+    const { key, nth } = this.place(mesh), family: Family & { copies: Handmade[] } = this.handmade.get(key) ?? { copies: [], last: 0, spots: [], grid: new Map(), cell: 0 }, ref = new WeakRef(mesh);
+    const made: Handmade = { ref, key, n: 0, born, version: versionOf(this.original(mesh.geometry)), meshes: new Map([["", ref]]), nth: chance ? nth : undefined };
     forget(family);
     family.copies.push(made);
     this.handmade.set(key, family);
@@ -524,11 +566,11 @@ export class Tracker {
   }
 
   /** Turns a code-built mesh into an asset, with every other mesh that was built the same way as its copies. */
-  adoptMade(mesh: THREE.Mesh, save: (mesh: THREE.Mesh) => Uint8Array): Tag | undefined {
+  adoptMade(mesh: THREE.Mesh, save: (mesh: THREE.Mesh, nth?: number) => Uint8Array): Tag | undefined {
     let own = this.entries.get(mesh);
     if (!own && !this.tags.has(mesh) && mesh.geometry.getAttribute("position")?.count) { own = this.count(mesh); this.enter([own], this.handmade.get(own.key)!); }
     if (own && !this.tags.has(mesh)) {
-      const bytes = this.wanted.get(own.key) ?? save(mesh);
+      const bytes = this.wanted.get(own.key) ?? save(mesh, (this.handmade.get(own.key)!.copies as Handmade[]).find(h => h.nth)?.nth);
       this.wanted.set(own.key, bytes);
       for (const h of this.handmade.get(own.key)!.copies) {
         const m = h.ref.deref();
@@ -538,6 +580,9 @@ export class Tracker {
     return this.tags.get(mesh);
   }
 }
+
+/** The part of a key that a name gave. */
+const kindIn = (key: string) => key.replace(/-[0-9a-f]+$/, "");
 
 /** Whether something is in a scene, somewhere else or garbage. This runs for thousands of spare copies in every frame. */
 function whereabouts(one: Numbered, scene?: THREE.Object3D): "here" | "elsewhere" | "nowhere" {

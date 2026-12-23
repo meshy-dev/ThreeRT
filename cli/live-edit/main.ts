@@ -65,6 +65,7 @@ export class LiveEdit {
   start({ physics = [], site }: { physics?: unknown[]; site?: Site } = {}) {
     const { clock, tracker, link } = this;
     if (site) tracker.pathOf = fileIn(site);
+    tracker.chances = () => clock.chances;
     tracker.install(Tracker.listen());
     tracker.onLoaded = m => this.swapper.prepare(m);
     // Also one that the game makes around the edited shape of another.

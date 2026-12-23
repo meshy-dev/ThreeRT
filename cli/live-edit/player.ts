@@ -6,7 +6,7 @@
 // them up has to find the ones it was written for.
 import * as THREE from "three/webgpu";
 import type { Step } from "../src/edit-plan.ts";
-import { frames } from "./frames.ts";
+import { frames, throughRender } from "./frames.ts";
 import { fromBase64 } from "./made.ts";
 import { Colliders } from "./physics.ts";
 import { Swapper } from "./swap.ts";
@@ -85,6 +85,7 @@ let depth = 0, inside = false;
  *  the prototype of one, or a chain of post-processing, whose steps draw the scene. */
 export function onRender(target: object, before: (scene: THREE.Scene) => void, after: () => void) {
   const on = target as { render(...what: unknown[]): unknown }, { render } = on;
+  throughRender(target);
   on.render = function (this: unknown, ...what) {
     const root = what[0] as THREE.Scene | undefined, scene = root?.isScene ? root : undefined;
     // What a scene has drawn while it is drawn itself, such as a mirror, belongs to the same picture.

@@ -537,6 +537,54 @@ test("a mesh built in code gets its key and number when it is first drawn", () =
   assert.deepEqual(tracker.missing(), ["code:Gate-0011"]);
 });
 
+test("a shape that the game makes with random numbers has its edit on the next launch too", () => {
+  let chances = 0;
+  tracker.chances = () => chances;
+  /** The game starts anew. `kept`: what was saved before. */
+  const launch = (kept: [string, Uint8Array][], build: (rock: (x: number, random?: boolean) => any) => any[]) => {
+    saved = undefined; tracker.assets.clear();
+    for (const m of [tracker.wanted, tracker.handmade, tracker.kinds, tracker.known]) m.clear();
+    for (const [key, bytes] of kept) tracker.wanted.set(key, bytes);
+    const scene = new THREE.Scene(), made = build((x, random = true) => {
+      const g = new THREE.DodecahedronGeometry(1, 1), p = g.attributes.position;
+      for (let i = 0; i < p.count; i++) p.setX(i, p.getX(i) * (random ? 0.85 + Math.random() * 0.3 : 1 + x / 100));
+      if (random) chances += p.count;
+      const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial()); m.name = "rock " + x; m.position.x = 3 * x; scene.add(m);
+      return m;
+    });
+    draw(scene);
+    return made;
+  }, save = (m: any): [string, Uint8Array] => { let bytes!: Uint8Array; const tag = tracker.adoptMade(m, (mesh: any, nth?: number) => bytes = saveMesh(mesh, nth)); return [tag.asset.key, bytes]; };
+  const keyOf = (m: any) => tracker.tag(m)?.asset.key;
+
+  const first = launch([], rock => [0, 1, 2].map(x => rock(x))), kept = save(first[1]);
+  const next = launch([kept], rock => [0, 1, 2].map(x => rock(x)));
+  assert.deepEqual(next.map(keyOf), [undefined, kept[0], undefined], "the second one again");
+  assert.deepEqual(tracker.missing(), []);
+  const { array } = next[1].geometry.attributes.position, box = new THREE.Box3().setFromArray([...array]), model = tracker.assets.get(kept[0]).model();
+  near(Math.max(...model.parts[0].position.filter((_: number, i: number) => i % 3 === 0)), box.max.x, "the edits work on the shape that is here", 1e-6);
+  // The very shape that was saved goes first, wherever it comes.
+  const same = launch([kept], rock => { const a = rock(0), b = rock(1), c = rock(2); c.geometry = first[1].geometry; return [a, b, c]; });
+  assert.deepEqual(same.map(keyOf), [undefined, undefined, kept[0]]);
+  // A shape without chance is the same on every launch. If it isn't there, nothing else is it.
+  const [plain] = launch([], rock => [rock(1, false)]), fixed = save(plain);
+  assert.deepEqual(launch([fixed], rock => [rock(2, false), rock(3)]).map(keyOf), [undefined, undefined]);
+  assert.deepEqual(tracker.missing(), [fixed[0]]);
+  tracker.chances = () => 0;
+});
+
+test("a loader of an older three.js, which doesn't announce itself, is found all the same", () => {
+  class Old extends THREE.Loader { load() {} parse() { return "parsed"; } setMeshoptDecoder() {} register() {} }
+  const { parse } = Old.prototype, bus = (globalThis as any).__THREE_DEVTOOLS__;
+  (globalThis as any).__THREE_DEVTOOLS__ = undefined;
+  let made: any;
+  try { made = new (Old as any)(); } finally { (globalThis as any).__THREE_DEVTOOLS__ = bus; }
+  assert.notEqual(Old.prototype.parse, parse, "its parse() is watched");
+  assert.equal(made.parse(new ArrayBuffer(8), ""), "parsed");
+  made.requestHeader.key = "1";
+  assert.deepEqual([made.requestHeader, new (Old as any)().requestHeader], [{ key: "1" }, {}]);
+});
+
 test("a scaled animated object plays its clip at the new size, in the game and from the saved file", async () => {
   const add: Plan["add"] = [{ op: "scale", size: 2 }, { op: "scale", height: 1.5 }, { op: "cover", with: "moss", thickness: 0 }];
   const { gltf, scene, root } = await game("sprout"), skin = (r: any) => r.getObjectByProperty("isSkinnedMesh", true);
@@ -890,6 +938,86 @@ test("a paused picture repeats every draw as the game made it", () => {
   of(r).size.set(1600, 600);
   stage.redraw();
   assert.deepEqual(log.filter((l: any) => l[0] === "map").map((l: any) => l[1]), ["1200,0,400,200"]);
+});
+
+test("a render target of an older three.js, with one texture and no list, is drawn and looked through again", () => {
+  const r = fake(), scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(), into = { name: "old", texture: new THREE.Texture() };
+  scene.name = "old world";
+  const frame = () => { r.setRenderTarget(into); r.render(scene, camera); r.setRenderTarget(null); r.render(scene, camera); };
+  frame(); stage.newFrame(); frame(); stage.newFrame(); log.length = 0;
+  assert.equal(stage.views().filter((v: any) => v.scene === scene).length, 2);
+  stage.redraw();
+  assert.deepEqual(log.splice(0).filter((l: any) => l[0] === "old world").map((l: any) => [l[0], l[3]]), [["old world", "old"], ["old world", ""]]);
+});
+
+test("a camera that the game places by its world matrix alone stays there", () => {
+  const r = fake(), scene = new THREE.Scene(), seen: number[][] = [], rig = new THREE.Group(), eye = new THREE.PerspectiveCamera(), rides = new THREE.PerspectiveCamera(), ball = new THREE.Mesh();
+  scene.add(ball, rig); rig.position.x = 7; rig.add(rides); rides.position.y = 2;
+  ball.onBeforeRender = () => { seen.push(new THREE.Vector3().setFromMatrixPosition(now.matrixWorld).toArray()); };
+  eye.matrixAutoUpdate = false;
+  // As three.js had it until some time after r180.
+  eye.updateWorldMatrix = function () { this.matrixWorld.copy(this.matrix); };
+  eye.matrixWorld.setPosition(50, 2, 8);
+  let now = eye;
+  r.render(scene, eye);
+  now = rides;
+  r.render(scene, rides);
+  assert.deepEqual(seen, [[50, 2, 8], [7, 2, 0]]);
+  near(eye.matrixWorldInverse.elements[12], -50, "its inverse");
+  stage.newFrame();
+});
+
+test("looking around leaves alone what the game keeps from picture to picture", () => {
+  const r = fake(), world = new THREE.Scene(), step = new THREE.Scene(), camera = new THREE.PerspectiveCamera(), below = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 10), flat = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  world.name = "snow"; step.name = "step"; camera.position.set(0, 2, 8); below.position.y = -5;
+  world.add(new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial()));
+  const target = (name: string) => ({ name, textures: [new THREE.Texture()] }), feet = target("feet"); let [a, b] = [target("a"), target("b")];
+  const uniforms = { old: { value: null as any }, feet: { value: feet.textures[0] } }, quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({ uniforms }));
+  step.add(quad);
+  const frame = () => { r.setRenderTarget(feet); r.render(world, below); uniforms.old.value = a.textures[0]; r.setRenderTarget(b); r.render(step, flat); [a, b] = [b, a]; r.setRenderTarget(null); r.render(world, camera); };
+  for (let i = 0; i < 4; i++) { frame(); stage.newFrame(); }
+  // The game goes on from the one that it has drawn last.
+  const steps = () => { log.length = 0; stage.redraw(); return log.filter((l: any) => l[0] === "step" && l[3] === a.name).length; };
+  assert.equal(steps(), 0, "in a plain pause");
+  stage.look(); stage.looked();
+  assert.equal(steps(), 0, "while the player looks around");
+  stage.touch(world);
+  assert.ok(steps() > 0, "an edit comes through");
+  stage.free = undefined;
+});
+
+test("renderAsync() of a version where it draws by itself goes through render()", async () => {
+  const { throughRender } = await load("../live-edit/frames.ts"), did: string[] = [];
+  class Old { _initialized = false; async init() { did.push("init"); this._initialized = true; } render(what: string) { did.push(what); } async renderAsync(what: string) { did.push("by itself " + what); } }
+  class New { render(what: string) { did.push(what); } async renderAsync(what: string) { this.render("new " + what); } }
+  const { renderAsync } = New.prototype;
+  for (const c of [Old, New]) throughRender(c.prototype);
+  const old = new Old();
+  await old.renderAsync("a"); await old.renderAsync("b"); await new New().renderAsync("c");
+  assert.deepEqual(did, ["init", "a", "b", "new c"]);
+  assert.equal(New.prototype.renderAsync, renderAsync);
+});
+
+test("a fault of the tool keeps no frame from the game", () => {
+  const said: unknown[][] = [], { error } = console, { onDraw } = stage;
+  console.error = (...what) => { said.push(what); };
+  try {
+    let frames: ((at: number) => void)[] = [];
+    (globalThis as any).requestAnimationFrame = (f: (at: number) => void) => frames.push(f);
+    const c = new Clock();
+    let ran = 0;
+    c.onFrame = () => { throw new Error("mine"); };
+    const again = () => { ran++; c.game.requestAnimationFrame(again); };
+    c.game.requestAnimationFrame(again);
+    for (const at of [10, 20, 30]) { const now = frames; frames = []; for (const f of now) f(at); }
+    assert.equal(ran, 3);
+    stage.onDraw = () => { throw new Error("mine as well"); };
+    const scene = new THREE.Scene(); scene.name = "still drawn";
+    log.length = 0;
+    fake().render(scene, new THREE.PerspectiveCamera());
+    assert.equal((log[0] as any)[0], "still drawn");
+    assert.equal(said.length, 2, "each is said once");
+  } finally { console.error = error; stage.onDraw = onDraw; stage.newFrame(); }
 });
 
 test("a click goes to the scene drawn last that has something there", () => {

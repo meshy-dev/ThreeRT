@@ -63,6 +63,8 @@ const MARK = ".threert-web", ASSETS = [".png", ".jpg", ".jpeg", ".webp", ".avif"
 /** Files that only a game would load, and those that may just as well be somebody's notes or settings. */
 const LOADED = new Set([...ASSETS.filter(ext => ext !== ".txt"), ".aac", ".flac", ".opus", ".oga", ".fbx", ".obj", ".mtl", ".stl", ".ply", ".drc", ".dds", ".tga", ".cube", ".vox"]), TEXTS = new Set([".json", ".txt", ".css", ".csv", ".xml", ".glsl", ".vert", ".frag", ".wgsl"]);
 const FILES = Object.fromEntries(ASSETS.map(ext => [ext, "file" as const]));
+/** Folders with what a project's own tools have made. */
+const BUILT = /^(dist|build|out)$/;
 const slashes = (path: string) => path.split(sep).join("/");
 const inside = (dir: string, path: string) => { const rel = relative(dir, path); return !rel || !(rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)); };
 const isFile = (path: string) => !!statSync(path, { throwIfNoEntry: false })?.isFile();
@@ -158,6 +160,18 @@ function* walk(dir: string, skip: (path: string, name: string) => boolean = () =
   }
 }
 
+/** Copies the files that a game may load while it runs from beside its page, where a development server would find them. The
+ *  build may be published, so only what the game's source has the name of, or a folder of. For a text, which may just as
+ *  well be somebody's settings, that is the folder it is in. */
+function bring(base: string, stage: string, texts: string[], skip: (path: string, name: string) => boolean) {
+  // What a script imports, or the page has as a script, is in the bundle already.
+  const said = texts.map(t => t.replace(/<script\b[^>]*>|\bimport\b(?!\s*\.)[^;\n]*?["'][^"'\n]*["']|\bnew\s+URL\(\s*["'`][^"'`]*["'`]\s*,\s*import\.meta\.url\s*,?\s*\)/g, "")), has = (what: string) => said.some(t => t.includes(what));
+  for (const f of walk(base, skip)) {
+    const ext = extname(f).toLowerCase(), text = TEXTS.has(ext), folders = f.split("/").slice(text ? -2 : 0, -1), to = join(stage, f);
+    if ((text || LOADED.has(ext)) && !existsSync(to) && (has(basename(f)) || folders.some(d => has(d + "/")))) clone(join(base, f), to);
+  }
+}
+
 /** What never belongs in a site: packages, hidden files such as .env, the saved edits, and earlier builds of ours. */
 const leftOut = (project: string) => (path: string, name: string) =>
   name === "node_modules" || name.startsWith(".") || path === join(project, "edits") || existsSync(join(path, MARK));
@@ -187,6 +201,9 @@ async function fromVite(job: Job): Promise<Made> {
     if (!last && before && JSON.stringify(found) !== JSON.stringify({ ...found, ...facts })) { facts = found; continue; }
     const pages = [...walk(stage)].filter(f => f.endsWith(".html")), page = pages.includes("index.html") ? "index.html" : pages[0];
     if (!page) throw new Error(`The Vite build of ${project} made no page.`);
+    // Vite's development server has everything beside the page, and games written with it count on that.
+    const skip = leftOut(project), texts = [...walk(project, (path, name) => skip(path, name) || BUILT.test(name))].filter(f => (isScript(f) || /\.(vue|svelte|html)$/.test(f)) && !/\.config\.\w+$/.test(f)).map(f => readFileSync(join(project, f), "utf8"));
+    bring(result.base, stage, texts, (path, name) => skip(path, name) || BUILT.test(name) || path === result.root);
     return { ...found, page, files: sources(project, stage, result) };
   }
 }
@@ -199,7 +216,7 @@ export async function rendererIn(project: string): Promise<GameFacts["renderer"]
 
 async function guess(project: string): Promise<Omit<GameFacts, "three"> & { named: boolean }> {
   const all: Evidence[] = [], physics = new Set<string>(), skip = leftOut(project);
-  for (const file of walk(project, (path, name) => skip(path, name) || /^(dist|build|out|public|tests?)$/.test(name))) {
+  for (const file of walk(project, (path, name) => skip(path, name) || BUILT.test(name) || /^(public|tests?)$/.test(name))) {
     if (!isScript(file) && !/\.(vue|svelte|html)$/.test(file) || statSync(join(project, file)).size > 4 << 20) continue;
     const code = readFileSync(join(project, file), "utf8");
     all.push(await evidence(code, loaderOf(file)));
@@ -236,7 +253,8 @@ function sources(project: string, stage: string, { files, root }: ViteResult): R
     // Of two files with the same bytes, the one whose name is still in the new name.
     if ((!out[made] || !basename(made).startsWith(basename(out[made], extname(out[made])))) && !inside(stage, join(project, file)) && sum(join(project, file)) === sum(join(stage, made))) out[made] = file;
   }
-  for (const [made, from] of Object.entries(out)) if (made === from || from.startsWith("../")) delete out[made];
+  // With a public folder, a file without an entry here counts as one from there.
+  for (const [made, from] of Object.entries(out)) if (made === from && !root || from.startsWith("../")) delete out[made];
   return out;
 }
 
@@ -256,6 +274,7 @@ function scriptsOf(html: string): Tag[] {
   return out;
 }
 const without = (attributes: string, name: string) => attributes.replace(new RegExp(`\\s${name}(\\s*=\\s*("[^"]*"|'[^']*'|[^\\s"'>]+))?(?=\\s|/|$)`, "gi"), "");
+const deferred = (tag: Tag) => without(without(tag.attributes, "async"), "defer") + " defer";
 /** The text of a script tag can't have the end of one in it. */
 const inTag = (code: string) => code.replace(/<\/(script)/gi, "<\\/$1").replace(/<!--/g, "<\\!--");
 
@@ -400,21 +419,22 @@ async function fromPage(job: Job): Promise<Made> {
       for (const tag of games) replace(tag, write(tag));
     } else {
       // Our module can only run when the page is read, like every module. Classic scripts of the game would run earlier,
-      // so they wait too: a script with "defer" keeps its place in the same queue. The modules come after all of them,
-      // as they did before.
-      const classic = games.filter(t => t.kind === "classic"), modules = games.filter(t => t.kind === "module"), end = Math.max(0, ...classic.map(t => t.end));
+      // so they wait too: a script with "defer" keeps its place in the same queue. What waited before, modules and
+      // deferred scripts, comes after all of them and in its own order, as it did. An async one has no place in it, and
+      // nothing can count on it: it comes last.
+      const loose = (t: Tag) => without(t.attributes, "async") !== t.attributes, classic = games.filter(t => !t.waits), waiting = games.filter(t => t.waits), end = Math.max(0, ...classic.map(t => t.end)), last = Math.max(end, ...waiting.map(t => t.end));
       const maps = scripts.filter(t => t.kind === "importmap");
       put(first, maps.map(t => write(t)).join("") + `<script type="module">${inTag(before)}</script>\n`);
       for (const tag of maps) replace(tag, "");
       let n = 0;
       for (const tag of classic) {
-        let attributes = without(without(tag.attributes, "async"), "defer") + " defer";
+        let attributes = deferred(tag);
         if (tag.src === undefined) { const file = `threert-inline-${++n}.js`; writeFileSync(join(stage, file), bodies.get(tag)!); bodies.set(tag, ""); attributes += ` src="${file}"`; }
         replace(tag, write(tag, attributes));
       }
-      for (const tag of modules) {
-        const text = write(tag, without(tag.attributes, "async"));
-        if (tag.start > end) replace(tag, text); else { replace(tag, ""); put(end, text); }
+      for (const tag of waiting) {
+        const text = write(tag, tag.kind === "module" ? without(tag.attributes, "async") : deferred(tag));
+        if (tag.start > end && !loose(tag)) replace(tag, text); else { replace(tag, ""); put(loose(tag) ? last : end, text); }
       }
     }
   }
@@ -478,9 +498,13 @@ async function fromEntry(job: Job): Promise<Made> {
     physics: [...new Set(imports.filter(i => i.original && RAPIER.test(i.original) && !/node_modules\/@dimforge\//.test(i.from)).map(i => i.original!))].sort(),
   };
 
+  const physicsAt = new Map(imports.filter(i => i.original && RAPIER.test(i.original) && !i.external).map(i => [i.original!, resolve(project, i.path)]));
+
   const before = await bundleBefore(job, facts, name => name);
   const parts: Plugin = { name: "parts", setup(b) {
     b.onResolve({ filter: /^threert:before$/ }, () => ({ path: "before.js", namespace: "threert" }));
+    // The physics that the game has, wherever a package keeps it: ours is the project's module and may not reach that.
+    b.onResolve({ filter: RAPIER }, ({ path, namespace }) => namespace === "threert" && physicsAt.has(path) ? { path: physicsAt.get(path)! } : undefined);
     b.onLoad({ filter: /.*/, namespace: "threert" }, () => ({ contents: before, resolveDir: project, loader: "js" }));
     b.onLoad({ filter: /\.[cm]?[jt]sx?$/, namespace: "file" }, async ({ path }) => {
       const names = define?.(path), source = readFileSync(path, "utf8"), assets: string[] = [];
@@ -497,11 +521,7 @@ async function fromEntry(job: Job): Promise<Made> {
   } };
   // First, so that nothing takes the place of what the build makes.
   if (assets) for (const f of walk(assets, leftOut(project))) clone(join(assets, f), join(stage, relative(base, assets), f));
-  else {
-    // The build may be published, so a text goes along only if the game's source has its name or its folder's.
-    const mentioned = (f: string) => texts.some(t => t.includes(basename(f)) || f.includes("/") && t.includes(basename(dirname(f)) + "/"));
-    for (const f of walk(base, leftOut(project))) { const ext = extname(f).toLowerCase(); if (LOADED.has(ext) || TEXTS.has(ext) && mentioned(f)) clone(join(base, f), join(stage, f)); }
-  }
+  else bring(base, stage, texts, leftOut(project));
   const { metafile } = await build({ ...common, minify: !!release, keepNames: !release, legalComments: release ? "none" : "inline", charset: "utf8", plugins: [parts, three],
     // One script and no pieces that load later: a browser would run a shared piece before our module.
     entryPoints: undefined, stdin: { contents: `${before ? 'import "threert:before";\n' : ""}import ${JSON.stringify(entry)};`, resolveDir: project, loader: "js" } });
@@ -528,8 +548,10 @@ function pageFor(job: Job, manifest: { html?: string; name: string } | undefined
   const link = styled ? '<link rel="stylesheet" href="game.css">\n' : "", game = '<script type="module" src="game.js"></script>', edits: { start: number; end: number; text: string }[] = [];
   const at = (src?: string) => src === undefined || /^(\w+:)?\/\//.test(src) ? undefined : join(src.startsWith("/") ? project : dir, src.split(/[?#]/, 1)[0]), stem = (path: string) => basename(path).replace(/\..*$/, "");
   const scripts = scriptsOf(html).filter(t => t.kind === "module" || t.kind === "classic"), files = scripts.filter(t => at(t.src));
+  // A bundle with three.js and a game in it, under whatever name.
+  const finished = (path: string) => { const code = isFile(path) ? readFileSync(path, "utf8") : ""; return /__THREE(_DEVTOOLS)?__/.test(code) && !isThree(path, code); };
   // The script that the page loads is the entry itself, or what the project's own build makes of it.
-  const old = files.find(t => at(t.src) === entry) ?? files.find(t => stem(t.src!) === stem(entry)) ?? files.find(t => !isFile(at(t.src)!)) ?? (scripts.length === 1 ? scripts[0] : undefined);
+  const old = files.find(t => at(t.src) === entry) ?? files.find(t => stem(t.src!) === stem(entry)) ?? files.find(t => finished(at(t.src)!)) ?? files.find(t => !isFile(at(t.src)!)) ?? (scripts.length === 1 ? scripts[0] : undefined);
   if (old) edits.push({ start: old.start, end: old.end, text: game });
   const places = { head: html.search(/<\/head\s*>/i), body: html.search(/<\/body\s*>/i) };
   if (link) { const to = places.head < 0 ? 0 : places.head; edits.push({ start: to, end: to, text: link }); }

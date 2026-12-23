@@ -2,7 +2,7 @@
 // renderers of three/webgpu and WebGLRenderer. For a game with the latter, "three/webgpu" is the game's own "three".
 import * as THREE from "three/webgpu";
 import type { Clock } from "./clock.ts";
-import { frames } from "./frames.ts";
+import { frames, throughRender } from "./frames.ts";
 import { FreeCamera, type Input, type Stood } from "./free.ts";
 import { sphereOf } from "./measure.ts";
 
@@ -305,6 +305,24 @@ function setPose(o: THREE.Object3D, from: number[], k: number) {
 function shineOf({ intensity, color }: THREE.Light, out: number[], k: number) { out[k] = intensity; out[k + 1] = color.r; out[k + 2] = color.g; out[k + 3] = color.b; }
 function setShine(light: THREE.Light, from: number[], k: number) { light.intensity = from[k]; light.color.r = from[k + 1]; light.color.g = from[k + 2]; light.color.b = from[k + 3]; }
 
+/** The textures of a render target. Older versions of three.js have one there, or a list under the same name. */
+export const texturesOf = (target: THREE.RenderTarget): THREE.Texture[] => target.textures ?? [target.texture].flat();
+
+/** Brings a camera's place in the world up to date as three.js does before it draws. One that the game has put somewhere
+ *  by its world matrix alone, such as an eye of a stereo pair or the far side of a portal, stays there. */
+function settle(camera: THREE.Camera) {
+  const line: THREE.Object3D[] = [];
+  for (let o: THREE.Object3D | null = camera; o; o = o.parent) line.unshift(o);
+  let moved = false;
+  for (const o of line) {
+    if (o.matrixAutoUpdate) o.updateMatrix();
+    // It stays marked: three.js still has to do the same for everything else in there.
+    if (!(moved ||= o.matrixWorldNeedsUpdate) || o.matrixWorldAutoUpdate === false) continue;
+    if (o.parent) o.matrixWorld.multiplyMatrices(o.parent.matrixWorld, o.matrix); else o.matrixWorld.copy(o.matrix);
+  }
+  camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
+}
+
 /** Whether a surface covers all of a camera's picture: a page to show something on, and not a thing in the world. */
 export function fills(mesh: THREE.Mesh, camera: THREE.Camera): boolean {
   const { min, max } = new THREE.Box3().setFromBufferAttribute(mesh.geometry.attributes.position as THREE.BufferAttribute), seen = new THREE.Box2();
@@ -427,7 +445,7 @@ export class Stage {
       return [...shots.filter(s => !flat(s)), ...shots.filter(flat)];
     };
     // A page that the game draws by itself shows the scenes in its textures, or in those that made them.
-    const behind = (page: Page, seen = new Set<Draw>()): Shot[] => all.filter(({ state: { target } }) => target && [...target.textures, target.depthTexture].some(t => t && page.reads.includes(t)))
+    const behind = (page: Page, seen = new Set<Draw>()): Shot[] => all.filter(({ state: { target } }) => target && [...texturesOf(target), target.depthTexture].some(t => t && page.reads.includes(t)))
       .filter(d => !seen.has(d) && seen.add(d)).flatMap(d => d.page ? behind(d.page, seen) : order(d));
     for (const d of last) if (!d.state.target) {
       if (d.wipes) for (const v of canvas) if (v.renderer === d.renderer) v.hidden!.push(d.wipes);
@@ -459,7 +477,9 @@ export class Stage {
     return this.free;
   }
   /** Textures that go on from what they had show the world from the new place too. */
-  looked() { for (const d of [...this.older().flatMap(o => o.draws), ...this.picture()]) for (const s of d.shots) if (this.free?.is(s.eye)) this.touch(s.scene); }
+  looked() { const by = this.free ?? this.turned?.by; this.turned = by && { by, left: COMES }; }
+  /** The camera that the player has moved, and for how many pictures that still counts. */
+  private turned?: { by: FreeCamera; left: number };
 
   private recycle(draws: Draw[] = []) { for (const d of draws) for (const c of d.casts) { c.drop(); this.spare.push(c); } }
 
@@ -467,6 +487,7 @@ export class Stage {
   newFrame() {
     frames.count++;
     this.touched.clear();
+    this.turned = undefined;
     if (!this.now.length) return;
     const { into } = this, at = this.clock.now(), fresh = new Set<THREE.RenderTarget>();
     this.recycle(this.last.filter(d => !d.state.target));
@@ -499,6 +520,7 @@ export class Stage {
       try { this.repeat(draw); } catch (error) { failed ??= { error }; }
     }
     for (const [scene, left] of this.touched) if (left > 1) this.touched.set(scene, left - 1); else this.touched.delete(scene);
+    if (this.turned && !--this.turned.left) this.turned = undefined;
     if (failed) throw failed.error;
   }
 
@@ -515,27 +537,28 @@ export class Stage {
     // Two textures that take turns: what one had goes into the other, and comes back from there.
     const returns = (target: THREE.RenderTarget) => {
       const met = new Set(draws.filter(d => d.state.target === target).flatMap(from));
-      for (const t of met) for (const d of draws) if (d.state.target?.textures.includes(t)) for (const r of from(d)) met.add(r);
-      return target.textures.some(t => met.has(t));
+      for (const t of met) for (const d of draws) if (d.state.target && texturesOf(d.state.target).includes(t)) for (const r of from(d)) met.add(r);
+      return texturesOf(target).some(t => met.has(t));
     };
     for (const [i, d] of draws.entries()) {
       const { state: { target }, covers } = d;
       if (target && !begun.has(target)) {
         begun.add(target);
-        if (!covers || target.textures.some(t => read.has(t)) || target.textures.some(t => before.has(t)) && returns(target)) held.add(target);
+        if (!covers || texturesOf(target).some(t => read.has(t)) || texturesOf(target).some(t => before.has(t)) && returns(target)) held.add(target);
       }
       for (const t of from(d)) (i < older ? before : read).add(t);
     }
-    if (!held.size || !touched.size) return held;
+    if (!held.size || !touched.size && !this.turned) return held;
+    const comes = (s: Shot) => touched.has(s.scene) || !!this.turned?.by.is(s.eye);
     const reached = new Set<THREE.Texture>();
     for (let count = -1; count < reached.size;) {
       count = reached.size;
       for (const d of draws) {
         const { state: { target }, shots } = d;
-        if (target && (shots.some(s => touched.has(s.scene)) || from(d).some(t => reached.has(t)))) for (const t of target.textures) reached.add(t);
+        if (target && (shots.some(comes) || from(d).some(t => reached.has(t)))) for (const t of texturesOf(target)) reached.add(t);
       }
     }
-    return new Set([...held].filter(target => !target.textures.some(t => reached.has(t))));
+    return new Set([...held].filter(target => !texturesOf(target).some(t => reached.has(t))));
   }
 
   /** Repeats a draw with the renderer, the cameras and the objects as they were then, and leaves them as they are now. */
@@ -553,9 +576,6 @@ export class Stage {
       if (page) back.push(page.put());
       state.put();
       if (free) back.push(free.tell(casts.flatMap(c => [...c.inputs()])));
-      // A game that keeps its shadows has to see those of an edited shape.
-      const shadows = renderer.shadowMap as { autoUpdate?: boolean; needsUpdate?: boolean };
-      if (this.touched.size && isGL(renderer) && !shadows.autoUpdate) shadows.needsUpdate = true;
       this.onRedraw();
       call();
     } finally {
@@ -597,6 +617,7 @@ export class Stage {
   /** Watches a renderer, or all of a class. */
   private watch(proto: any) {
     const stage = this, { render, clear, setAnimationLoop } = proto;
+    throughRender(proto);
     proto.setAnimationLoop = function (this: Renderer, user: ((time: number, frame?: unknown) => void) | null) {
       if (user && !stage.gates.has(user)) {
         const own = user;
@@ -615,7 +636,7 @@ export class Stage {
       stage.inside = !!scene;
       try {
         if (!stage.depth) return stage.record(this, call, scene, () => stage.shoot(this, root, camera));
-        stage.shoot(this, root, camera);
+        stage.beside(() => stage.shoot(this, root, camera));
         return call();
       } finally { stage.inside = inside; }
     };
@@ -643,9 +664,18 @@ export class Stage {
   private record<T>(renderer: Renderer, call: () => T, scene?: THREE.Scene, ready?: () => void): T {
     this.draws++;
     this.open = this.keep(renderer, call, scene);
-    ready?.();
+    if (ready) this.beside(ready);
     this.depth++;
     try { return call(); } finally { this.depth--; this.onDrawn(); }
+  }
+
+  private readonly told = new Set<string>();
+  /** Does the tool's part of a draw. A fault in it must not keep the game from being drawn. */
+  private beside(run: () => void) {
+    try { run(); } catch (e) {
+      const text = String((e as Error)?.stack ?? e);
+      if (!this.told.has(text)) { this.told.add(text); console.error("Live edit:", e); }
+    }
   }
 
   /** Notes how the objects and the camera of the open draw stand right before they are drawn. */
@@ -657,7 +687,7 @@ export class Stage {
       if (pass) this.onDrawn();
       draw.casts.push(cast = (this.spare.pop() ?? new Cast()).take(root));
     }
-    camera.updateWorldMatrix(true, false);
+    settle(camera);
     const eye = new Eye(camera, size, pass);
     if (!draw.eyes.some(e => e.camera === camera)) draw.eyes.push(eye);
     const { state } = draw, only = pass ? undefined : (root as THREE.Mesh).isMesh ? root as THREE.Mesh : (camera as THREE.PerspectiveCamera).isPerspectiveCamera ? undefined : cast.only;

@@ -1,6 +1,6 @@
 // A source file for a mesh that the game builds in code, so that it can be edited like any other asset.
 import * as THREE from "three/webgpu";
-import { GlbWriter, type Gltf } from "../src/edit-glb.ts";
+import { GlbWriter, readGLB, type Gltf } from "../src/edit-glb.ts";
 
 const NAMES: Record<string, [string, string]> = {
   position: ["POSITION", "VEC3"], normal: ["NORMAL", "VEC3"], tangent: ["TANGENT", "VEC4"], color: ["COLOR_0", "VEC4"], uv: ["TEXCOORD_0", "VEC2"], uv1: ["TEXCOORD_1", "VEC2"],
@@ -29,11 +29,12 @@ export function cannotSave(mesh: THREE.Mesh, reshaped = false): string | undefin
   if (position.count > 400000) return "it is too detailed to edit live";
 }
 
-export function saveMesh(mesh: THREE.Mesh): Uint8Array {
+/** `nth`: for a shape that comes out differently on every launch, which one of its kind it is. */
+export function saveMesh(mesh: THREE.Mesh, nth?: number): Uint8Array {
   const g = mesh.geometry, m = mesh.material as THREE.MeshStandardMaterial, name = titleOf(mesh);
   const c = m.color ?? { r: 1, g: 1, b: 1 }, e = m.emissive ?? { r: 0, g: 0, b: 0 };
   const json = {
-    asset: { version: "2.0", generator: "ThreeRT live edit" }, scene: 0, scenes: [{ nodes: [0] }], nodes: [{ name, mesh: 0 }],
+    asset: { version: "2.0", generator: "ThreeRT live edit" }, scene: 0, scenes: [{ nodes: [0] }], nodes: [{ name, mesh: 0, ...(nth ? { extras: { nth } } : {}) }],
     meshes: [{ name, primitives: [{ attributes: {} as Record<string, number>, material: 0 } as { attributes: Record<string, number>; material: number; indices?: number }] }],
     materials: [{ name: m.name || name, pbrMetallicRoughness: { baseColorFactor: [c.r, c.g, c.b, 1], roughnessFactor: m.roughness ?? 1, metallicFactor: m.metalness ?? 0 },
       emissiveFactor: [e.r, e.g, e.b] }],
@@ -50,6 +51,16 @@ export function saveMesh(mesh: THREE.Mesh): Uint8Array {
   }
   if (g.index) primitive.indices = w.add(g.attributes.position.count < 65535 ? Uint16Array.from(g.index.array) : Uint32Array.from(g.index.array), "SCALAR", { target: 34963 });
   return w.finish();
+}
+
+const read = new WeakMap<Uint8Array, { nth: number; corners: number; index: number; size: number[] } | undefined>();
+/** What a saved shape by chance is known by, or undefined for one that is the same on every launch. */
+export function nthOf(bytes: Uint8Array) {
+  if (!read.has(bytes)) {
+    const { json } = readGLB(bytes), nth = (json.nodes?.[0] as { extras?: { nth?: number } } | undefined)?.extras?.nth, p = json.meshes?.[0].primitives[0], at = p && json.accessors?.[p.attributes.POSITION];
+    read.set(bytes, nth && at ? { nth, corners: at.count, index: p.indices === undefined ? 0 : json.accessors![p.indices].count, size: at.max!.map((v, i) => v - at.min![i]) } : undefined);
+  }
+  return read.get(bytes);
 }
 
 /** btoa() without its limit on call arguments. */

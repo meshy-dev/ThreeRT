@@ -25,6 +25,8 @@ export class Clock {
   onFrame: () => void = () => {};
   /** The game's Math.random. */
   random: () => number = Math.random;
+  /** How often the game has asked for it. */
+  chances = 0;
   /** Game frames so far. */
   frames = 0;
 
@@ -42,6 +44,7 @@ export class Clock {
   private due = new Map<number, FrameRequestCallback>();
   private next = 1;
   private wake = Infinity;
+  private readonly told = new Set<string>();
   private readonly started = RealDate.now() - realNow();
 
   now(): number {
@@ -124,7 +127,8 @@ export class Clock {
   private begin(at: number) {
     if (at === this.begun) return;
     this.begun = at;
-    this.onFrame();
+    // The game's frame comes after this one, whatever goes wrong here.
+    try { this.onFrame(); } catch (e) { const text = String((e as Error)?.stack ?? e); if (!this.told.has(text)) { this.told.add(text); console.error("Live edit:", e); } }
   }
 
   /** Asks for every real frame. The game's own time only moves on when the game waits for a frame, or in frame(). */
@@ -184,7 +188,7 @@ export class Clock {
       requestIdleCallback: (fn: Callback) => clock.addTimer(() => fn({ didTimeout: false, timeRemaining: () => 8 }), 1, [], false),
       cancelIdleCallback: clear,
       // three.js draws from the global Math.random for the ids of its objects, so an edit would shift the game's numbers.
-      random: () => clock.random(),
+      random: () => { clock.chances++; return clock.random(); },
     };
   })();
 

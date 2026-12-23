@@ -7,7 +7,7 @@ import { invert, move, multiply, normalize, type Vec3 } from "../src/edit-model.
 import type { Place } from "../src/edit-plan.ts";
 import { cannotSave, saveMesh, titleOf, toBase64 } from "./made.ts";
 import type { Clicked } from "./messages.ts";
-import { fills, type View } from "./stage.ts";
+import { fills, texturesOf, type View } from "./stage.ts";
 import { stretches, type Swapper } from "./swap.ts";
 import { inScene, partId, type Asset, type Copy, type Tracker } from "./track.ts";
 
@@ -65,7 +65,7 @@ function placeOn(texture: THREE.Texture, hit: THREE.Intersection): THREE.Vector2
  *  point of the picture that the surface is in, for shaders that look things up by the place on the screen. */
 function pictureOn(material: THREE.Material & Record<string, any>, hit: THREE.Intersection, views: View[], place?: THREE.Vector2): { view: View; at: THREE.Vector2 } | undefined {
   // The one drawn last is the one that is seen.
-  const drawn = (t: any) => t?.isTexture && !t.isCubeTexture ? views.findLast(v => v.target?.textures.includes(t)) : undefined;
+  const drawn = (t: any) => t?.isTexture && !t.isCubeTexture ? views.findLast(v => v.target && texturesOf(v.target).includes(t)) : undefined;
   for (const [name, node] of [["map", "colorNode"], ["emissiveMap", "emissiveNode"]]) {
     const texture = material[node] ? undefined : material[name], view = drawn(texture), at = view && placeOn(texture, hit);
     // The first row of a picture is its lowest in WebGL.
@@ -232,7 +232,7 @@ export class Picker {
     if (!tag?.copy) {
       const why = cannotSave(mesh, this.tracker.reshaped(mesh));
       if (why) return `${label} can't be edited: ${why}.`;
-      tag = this.tracker.adoptMade(mesh, m => { const glb = saveMesh(m); made = toBase64(glb); return glb; });
+      tag = this.tracker.adoptMade(mesh, (m, nth) => { const glb = saveMesh(m, nth); made = toBase64(glb); return glb; });
     }
     const { asset, copy } = tag!, id = partId(tag!);
     let model;

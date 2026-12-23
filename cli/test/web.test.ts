@@ -127,6 +127,16 @@ test("a page with an import map: our module goes ahead of its classic scripts an
   assert.equal(read(root, "state.js"), part("state"));
 });
 
+test("scripts that wait for the page keep their order with the modules", async t => {
+  const root = project(t, {
+    "index.html": page(`<script type="module" src="game.js"></script><script defer src="hud.js"></script><script src="now.js"></script><script defer src="end.js"></script>`, `<script type="importmap">{"imports": {"three": "./lib/three.module.js"}}</script>`),
+    "game.js": `import * as THREE from "three"; ${part("game")}globalThis.score = 1;\n${DRAW}`, "hud.js": part("hud") + "score.toFixed();", "now.js": part("now"), "end.js": part("end"),
+  });
+  for (const f of ["three.module.js", "three.core.js"]) { mkdirSync(join(root, "lib"), { recursive: true }); cpSync(join(PACKAGES, "three/build", f), join(root, "lib", f)); }
+  const { made } = await played(root, ["now", "game", "hud", "end"]), html = read(made.out, "index.html");
+  assert.deepEqual(["now.js", "game.js", "hud.js", "end.js"].map(f => html.indexOf(f)).map((at, i, all) => at > (all[i - 1] ?? 0)), [true, true, true, true]);
+});
+
 test("a page that imports three.js by its address, without an import map", async t => {
   const build = (name: string) => readFileSync(join(PACKAGES, "three/build", name));
   const root = project(t, {
@@ -203,9 +213,9 @@ test("an entry without a page or a three.js of its own gets both", async t => {
 });
 
 test("an entry's page finds the files that the game loads while it runs", async t => {
-  const game = `import * as THREE from "three"; ${part("game")}void Promise.all(["models/a.json", "/models/b.txt"].map(async f => (await fetch(f)).text())).then(all => { globalThis.more = all; ${DRAW} });`;
-  const files = { "models/a.json": "[1]", "models/b.txt": "b", "game.js": game, "src/notes.md": "mine", "account.json": "{}", "sounds/hit.ogg": "ogg", "package.json": "{}", "tsconfig.json": "{}", "edits/map.json": "{}", ".env": "HIDDEN=1" };
-  // Nothing says which files those are: what only a game loads is there, texts that the game names, and nothing private.
+  const game = `import * as THREE from "three"; ${part("game")}const sound = "sounds/" + 1; void Promise.all(["models/a.json", "/models/b.txt"].map(async f => (await fetch(f)).text())).then(all => { globalThis.more = all; ${DRAW} });`;
+  const files = { "models/a.json": "[1]", "models/b.txt": "b", "game.js": game, "src/notes.md": "mine", "account.json": "{}", "shot.png": "mine", "sounds/hit.ogg": "ogg", "package.json": "{}", "tsconfig.json": "{}", "edits/map.json": "{}", ".env": "HIDDEN=1" };
+  // Nothing says which files those are: what the game names is there, and nothing private.
   const plain = project(t, files, PACKAGES), first = await played(plain, ["game"], { entry: "game.js" });
   assert.deepEqual(list(first.made.out), [".threert-web", "game.js", "index.html", "models/a.json", "models/b.txt", "sounds/hit.ogg"]);
   const chosen = [".threert-web", "game.js", "index.html", "models/a.json", "models/b.txt"];
@@ -222,6 +232,23 @@ test("an entry's page finds the files that the game loads while it runs", async 
   assert.equal(second.made.root, "public");
   assert.deepEqual(list(second.made.out), chosen);
   if (CHROME) assert.deepEqual(second.more, ["[1]", "b"]);
+});
+
+test("an entry takes the place of a finished bundle in its page, and finds the physics of a package", async t => {
+  const root = project(t, {
+    "index.html": page(`<div id="hud"></div><script>window.onerror = () => {};</script><script src="dist/main.js"></script>`),
+    // A package manager that keeps what a package needs to that package.
+    "node_modules/kit/package.json": `{"name": "kit", "main": "index.js"}`, "node_modules/kit/index.js": `export { default } from "@dimforge/rapier3d-compat";`,
+    "src/index.js": `import * as THREE from "three"; import RAPIER from "kit"; ${part("game")}globalThis.more = globalThis.physics === RAPIER.World;\n${DRAW}`,
+  });
+  symlinkSync(join(PACKAGES, "three"), join(root, "node_modules/three"), "junction");
+  mkdirSync(join(root, "node_modules/kit/node_modules/@dimforge"), { recursive: true });
+  symlinkSync(join(PACKAGES, "@dimforge/rapier3d-compat"), join(root, "node_modules/kit/node_modules/@dimforge/rapier3d-compat"), "junction");
+  buildSync({ stdin: { contents: `import * as THREE from "three"; globalThis.twice = true; new THREE.WebGLRenderer();`, resolveDir: REPO }, bundle: true, minify: true, outfile: join(root, "dist/main.js") });
+  const { made, more } = await played(root, ["game"], { entry: "src/index.js", before: ({ physics }) => { writeFileSync(join(root, "ours.ts"), `${BEFORE}import RAPIER from ${JSON.stringify(physics[0])}; g.physics = RAPIER.World;`); return join(root, "ours.ts"); } });
+  assert.deepEqual(made.physics, ["@dimforge/rapier3d-compat"]);
+  assert.ok(!read(made.out, "index.html").includes("dist/main.js"));
+  if (CHROME) assert.equal(more, true);
 });
 
 test("a script that the page shares with a worker runs in both", async t => {
@@ -313,6 +340,23 @@ for (const home of VITE.length ? VITE : [""]) {
     assert.equal(calls.length, 1, "one build is enough");
     if (CHROME) { const m = more as Record<string, unknown>; assert.deepEqual([m.speed, m.word, m.same], [0.5, "special", true]); }
     assert.deepEqual(list(join(root, "dist")), ["keep.txt"]);
+  });
+
+  test(`Vite ${version}: files beside the page that the game loads by their path, and the physics of a package`, { skip: NEEDED }, async t => {
+    const root = project(t, {
+      "package.json": JSON.stringify({ name: "game", type: "module", scripts: { build: "vite build" }, dependencies: { three: "*", kit: "*" }, devDependencies: { vite: "*" } }), "index.html": files["index.html"], "vite.config.js": "export default {};",
+      "assets/models/car.bin": "car", "assets/list.json": `["car"]`, "account.json": "mine", "notes/plan.txt": "mine", "public/logo.txt": "logo", "src/pic.bin": "p".repeat(5000),
+      "node_modules/kit/package.json": `{"name": "kit", "type": "module", "main": "index.js"}`, "node_modules/kit/index.js": `export { default } from "@dimforge/rapier3d-compat";`,
+      "src/main.ts": `import * as THREE from "three"; import RAPIER from "kit"; import pic from "./pic.bin?url"; ${part("main").replace("globalThis", "(globalThis as any)")}
+void Promise.all(["./assets/list.json", "./assets/models/" + "car.bin"].map(async f => (await fetch(f)).text())).then(all => { (globalThis as any).more = { all, pic: typeof pic, same: (globalThis as any).physics === RAPIER.World }; ${DRAW.replaceAll("globalThis", "(globalThis as any)")} });`,
+    });
+    for (const name of readdirSync(packages)) if (!name.startsWith(".") && name !== "@dimforge") symlinkSync(join(packages, name), join(root, "node_modules", name), "junction");
+    mkdirSync(join(root, "node_modules/kit/node_modules/@dimforge"), { recursive: true });
+    symlinkSync(join(packages, "@dimforge/rapier3d-compat"), join(root, "node_modules/kit/node_modules/@dimforge/rapier3d-compat"), "junction");
+    const { made, more } = await played(root, ["main"], { before: ({ physics }) => { writeFileSync(join(root, "ours.ts"), `${BEFORE}${physics.map(p => `import RAPIER from ${JSON.stringify(p)}; g.physics = RAPIER.World;`)}`); return join(root, "ours.ts"); } });
+    assert.deepEqual(list(made.out).filter(f => !/^assets\/[^/]*-[^/]*$/.test(f)), [".threert-web", "assets/list.json", "assets/models/car.bin", "index.html", "logo.txt"]);
+    assert.equal(made.files["assets/models/car.bin"], "assets/models/car.bin", "not the public folder's");
+    if (CHROME) assert.deepEqual(more, { all: [`["car"]`, "car"], pic: "string", same: true });
   });
 
   test(`Vite ${version}: a single file, and pages that share chunks of the project's choice`, { skip: NEEDED }, async t => {
