@@ -1,6 +1,6 @@
 //! Transforms and paths. A path's points are placed by the transform of the moment they are added, as the
 //! specification has it: the current path of a canvas is in canvas pixels, a `Path2D` in its own units.
-use std::f64::consts::{FRAC_PI_2, TAU};
+use std::f64::consts::FRAC_PI_2;
 
 use skia_safe::{path::AddPathMode, Matrix, PathBuilder, PathFillType, PathVerb, Point, RRect, Rect};
 
@@ -63,20 +63,29 @@ pub struct Path {
     b: PathBuilder,
 }
 
-/// The start and end of an arc as the specification counts them: a full turn when the angles span one, else the end
-/// after the start in the arc's direction.
+/// Where an arc starts and how far it turns: a full turn when the angles span one in the arc's direction, else to the
+/// end after the start. In single precision, as browsers count: there a whole number of turns against the direction
+/// (`arc(x, y, r, 0, 6 * Math.PI, true)`) comes out as a full turn or as none by how it rounds.
 fn arc_angles(start: f64, end: f64, ccw: bool) -> (f64, f64) {
-    let s = start.rem_euclid(TAU);
+    const TURN: f32 = std::f32::consts::TAU;
+    let (start, end) = (start as f32, end as f32);
+    let mut s = start % TURN;
+    if s < 0.0 {
+        s += TURN;
+        if s >= TURN {
+            s -= TURN;
+        }
+    }
     let e = end + (s - start);
     let sweep = if ccw { s - e } else { e - s };
-    let sweep = if sweep >= TAU {
-        TAU
+    let sweep = if sweep >= TURN {
+        std::f64::consts::TAU
     } else if sweep < 0.0 {
-        TAU - (-sweep) % TAU
+        (TURN - -sweep % TURN) as f64
     } else {
-        sweep
+        sweep as f64
     };
-    (s, if ccw { -sweep } else { sweep })
+    (s as f64, if ccw { -sweep } else { sweep })
 }
 
 impl Path {
@@ -243,12 +252,41 @@ impl Path {
         let mut b = PathBuilder::new();
         b.add_rrect(RRect::new_rect_radii(rect(x, y, w, h), &c), None, None);
         self.b.add_path_with_transform(&b.detach(), &m.skia(), AddPathMode::Append);
-        self.b.move_to(m.point(x, y));
+        // (The pen is left at the rectangle's least corner, also when its sizes are negative: as in browsers.)
+        self.b.move_to(m.point(x.min(x + w), y.min(y + h)));
     }
 
     pub fn close(&mut self) {
         if !self.b.is_empty() {
             self.b.close();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::TAU;
+
+    /// (What a browser draws, by the length of the arc.)
+    #[test]
+    fn whole_turns_against_the_direction_round_as_in_a_browser() {
+        let turns = |start: f64, k: f64, ccw| (arc_angles(start, start + k * TAU, ccw).1 / TAU * 1000.0).round() / 1000.0;
+        for k in [1.0, 2.0, 4.0, 8.0] {
+            assert_eq!((turns(0.0, k, false), turns(0.0, k, true)), (1.0, -1.0), "{k}");
+            assert_eq!((turns(0.0, -k, false), turns(0.0, -k, true)), (1.0, -1.0), "{k}");
+        }
+        assert_eq!((turns(0.0, 3.0, true), turns(0.0, -3.0, false)), (0.0, 0.0));
+        assert_eq!((turns(0.0, 0.0, false), turns(1.0, 0.0, true)), (0.0, 0.0));
+        assert_eq!((turns(0.0, 0.25, false), turns(0.0, 0.25, true)), (0.25, -0.75));
+    }
+
+    #[test]
+    fn a_rounded_rectangle_leaves_the_pen_at_its_least_corner() {
+        for (x, y, w, h) in [(10.0, 10.0, 30.0, 30.0), (40.0, 40.0, -30.0, -30.0), (10.0, 40.0, 30.0, -30.0)] {
+            let mut p = Path::default();
+            p.round_rect(&IDENTITY, x, y, w, h, [8.0; 8]);
+            assert_eq!(p.skia(false).last_pt(), Some(Point::new(10.0, 10.0)));
         }
     }
 }
