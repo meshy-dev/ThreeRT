@@ -26,4 +26,7 @@ export const SETUPS: Record<string, Setup> = {
   "effort-medium": { effort: "medium" }, "effort-high": { effort: "high" },
   sonnet: { model: "claude-sonnet-5-6" }, "sonnet-medium": { model: "claude-sonnet-5-6", effort: "medium" },
   haiku: { model: "claude-haiku-5-5" }, "haiku-medium": { model: "claude-haiku-5-5", effort: "medium" },
+  // The best of the above together: what cost nothing alone, a short prompt, and the faster model with more help.
+  "opus-brief-race": { object: "brief", race: 2 }, "opus-short": { object: "brief", wording: "plain", examples: false },
+  "sonnet-race": { model: "claude-sonnet-5-6", race: 2 }, "sonnet-medium-picture": { model: "claude-sonnet-5-6", effort: "medium", picture: true },
 };

@@ -1,10 +1,15 @@
 # Test notes
 
-Notes a player might type at a paused game, each with the check that says whether the result is right. They were
-written before any edit operation existed, so the checks speak of the object, never of an operation.
+Notes a player might type at a paused game, each with the check that says whether the result is right. The first 60
+were written before any edit operation existed, so the checks speak of the object, never of an operation.
 
 - `tuning.json`: 40 notes used while the prompt and the operations are tuned.
-- `unseen.json`: 20 notes written by someone else against this page. They run once, on the final setup.
+- `hard.json`: 42 more for tuning, added when every setup got nearly all of the 40 right. Written by three independent
+  model runs that knew the objects and this page, but not the operations: long, indirect, misspelt, in other
+  languages, about several parts, or partly impossible.
+- `unseen.json`: 20 notes that a separate model run wrote against this page. They are for the final setup only.
+
+`places.json` holds where each note's click lands, recorded from the running game by `bench/places.ts`.
 
 ## The objects
 

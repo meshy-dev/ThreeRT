@@ -2,7 +2,7 @@
 // one clock. This is where the speed targets are measured.
 //   node cli/live-edit/bench/loop.ts [--setup haiku] [--notes tuning] [--only t01,t02] [--runs 1] [--part 1/3] [--window]
 import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { cpus, loadavg, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { buildLive } from "../../src/edit-build.ts";
@@ -11,10 +11,15 @@ import { DEFAULT, noteWriter, setupOf, type Style } from "../../src/edit-llm.ts"
 import { evaluate, type Slider } from "../../src/edit-plan.ts";
 import { OPERATIONS, type NumberParam } from "../../src/edit-ops.ts";
 import { Session, type Timing } from "../../src/edit-play.ts";
+import { waitGpuLock } from "../../../tools/lib/bench.ts";
+import { quietGpu } from "../../../tools/lib/live.ts";
 import { caseOf, compare, GIVEN, OUT, pickOf, readNotes, SAMPLE } from "./cases.ts";
 import { SETUPS } from "./setups.ts";
 
 const { values: o } = parseArgs({ options: { setup: { type: "string", default: "base" }, notes: { type: "string", default: "tuning" }, only: { type: "string" }, runs: { type: "string", default: "1" }, part: { type: "string", default: "1/1" }, window: { type: "boolean" }, tag: { type: "string", default: "" } } });
+// No other measurement of this repository runs at the same time. What else the machine does is written down.
+if (o.part === "1/1") await waitGpuLock("live edit loop");
+const busy = await quietGpu();
 const repo = resolve(import.meta.dirname, "../../.."), dir = mkdtempSync(join(tmpdir(), "loop-")), project = join(dir, "yard");
 cpSync(SAMPLE, project, { recursive: true, filter: f => !/[\\/](\.threert|edits)([\\/]|$)/.test(f) });
 symlinkSync(join(repo, "node_modules"), join(project, "node_modules"));
@@ -31,7 +36,7 @@ await wait(1000);
 await s.do("pause");
 const file = join(OUT, `loop-${o.notes === "tuning" ? "" : o.notes + "-"}${o.setup}${o.tag}.jsonl`);
 mkdirSync(OUT, { recursive: true });
-const drags: number[] = [], done: (Partial<Timing> & { ok: boolean })[] = [];
+const loads: number[] = [], drags: number[] = [], done: (Partial<Timing> & { ok: boolean })[] = [];
 for (const n of notes) {
   const c = caseOf(n), { ray } = pickOf(n);
   await s.do("probe", { ...ray, select: true });
@@ -44,7 +49,8 @@ for (const n of notes) {
   const m = await noted, ms = performance.now() - sent, t = m.error || !m.done.changed ? undefined : await timing;
   const { model: source } = s.store.source(c.key), after = s.store.get(c.key);
   const v = m.error ? { ok: false, text: m.error } : compare(c, evaluate(source, before, copy).model, evaluate(source, after.steps, copy).model, m.answer.plan.cannot);
-  const row = { note: n.id, at: new Date().toISOString(), right: v.ok, text: v.ok ? undefined : v.text, answered: Math.round(ms), ...t, tokens: m.answer?.reply?.outputTokens };
+  const row = { note: n.id, at: new Date().toISOString(), right: v.ok, text: v.ok ? undefined : v.text, answered: Math.round(ms), ...t, tokens: m.answer?.reply?.outputTokens, load: Math.round(loadavg()[0]) };
+  loads.push(row.load);
   done.push({ ...t, ok: v.ok });
   // Drag the first slider through its range the way a hand does it: a new value every frame or two.
   let mine: number[] = [];
@@ -61,7 +67,7 @@ for (const n of notes) {
 }
 const at = (v: number[], q: number) => [...v].sort((a, b) => a - b)[Math.min(v.length - 1, Math.floor(q * v.length))] ?? NaN, line = (name: string, v: number[]) => console.log(`${name.padEnd(34)} median ${at(v, 0.5).toFixed(0).padStart(6)}   90 % ${at(v, 0.9).toFixed(0).padStart(6)}   worst ${at(v, 1).toFixed(0).padStart(6)}   n ${v.length}`);
 const timed = done.filter(t => t.frame !== undefined) as Timing[];
-console.log(`\n${done.filter(d => d.ok).length} of ${done.length} right. Milliseconds:`);
+console.log(`\n${done.filter(d => d.ok).length} of ${done.length} right, ${o.window ? "in a window" : "without a window"}. ${loads.length ? `${Math.min(...loads)} to ${Math.max(...loads)}` : "no"} other processes were waiting for ${cpus().length} cores${busy.length ? "; " + busy.join(", ") : ""}. Milliseconds:`);
 line("note sent to description ready", timed.map(t => t.described));
 line("description to the operations", timed.map(t => t.reply - t.described));
 line("  the sliders after that", timed.map(t => t.answered - t.reply));

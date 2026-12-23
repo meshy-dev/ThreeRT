@@ -22,7 +22,7 @@ export const EDIT_HELP = `threert edit: change a game's 3D assets with a list of
   threert edit redo <asset>
   threert edit history <asset>   all versions
   threert edit export <asset> [--out <dir>]   write the edited GLB files
-  threert edit preview <asset> --out <file.png>   draw it (starts the desktop host without a window)
+  threert edit preview <asset> --out <file.png> [--turn <degrees>]   draw it (starts the desktop host without a window)
   threert edit note <asset> "make the top flatter"   have an LLM write the plan
 
 An asset is a path in the project, or just its file name: assets/rock.glb or rock.

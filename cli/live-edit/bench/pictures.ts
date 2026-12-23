@@ -17,7 +17,7 @@ export function pictureOf(n: Note): Uint8Array {
 if (process.argv[1] === import.meta.filename) {
   const p = new Preview(resolve(import.meta.dirname, "../../../out/host/threert-hybrid"), resolve(OUT, "../preview"));
   await p.start("640x480");
-  for (const n of [...readNotes("tuning"), ...readNotes("unseen").map(({ id, object, copy, given, click }) => ({ id, object, copy, given, click }) as Note)]) {
+  for (const n of [...readNotes("tuning"), ...readNotes("hard"), ...readNotes("unseen").map(({ id, object, copy, given, click }) => ({ id, object, copy, given, click }) as Note)]) {
     const file = fileOf(n), png = file.replace(/jpg$/, "png"), c = caseOf(n), { bytes, model } = c.store.source(c.key), { steps } = c.store.get(c.key);
     if (existsSync(file)) continue;
     mkdirSync(join(OUT, "pictures"), { recursive: true });

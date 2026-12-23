@@ -18,6 +18,8 @@ For another project, use `--project ../my-game --entry src/main.ts --assets asse
 
 For HTML controls on macOS and Windows, build [Knot studio](../webgpu/sample/dom-controls.ts) with `node cli/threert.ts build webgpu/sample/dom-controls.ts --renderer hybrid --html webgpu/sample/dom-controls.html --out out/knot`. The entry may also create the UI dynamically or import CSS. `--html` supplies initial markup. Put event listeners in your entry. Keep `hud.js` beside `runtime.js`. Windows requires the WebView2 Runtime for the [DOM overlay](../webgpu/HYBRID.md#desktop-dom-overlay).
 
+To change a game's 3D objects while it runs, open it with `node cli/threert.ts edit play --project ../my-game`. Pause, click an object, write a note such as “make the top flatter and mossy”, and go on playing. `threert edit` also lists, edits and exports GLB assets without the game. See [live edit](live-edit/README.md).
+
 ## Android and iOS
 
 The ThreeRT app on a handheld is a player: it subscribes to catalogs and opens the games they list. `threert` packages
