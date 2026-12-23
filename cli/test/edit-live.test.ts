@@ -138,6 +138,28 @@ test("a key let go during the pause counts as let go", { skip, timeout: 110000 }
   same(plain, paused, "let go during the pause");
 });
 
+test("a pause in the middle of a compile, and a compile in the middle of a pause", { skip, timeout: 110000 }, async () => {
+  const glow: Plan = { add: [{ op: "glow", color: "#40ff80", strength: 6 }, { op: "finish", shine: 0.9, metal: 1 }, { op: "cover", with: "moss", where: "top" }] };
+  const compiling = async (s: Session) => { const st = await s.do("stats"); return !st || !st.active || !!st.rasterReason || !!st.pendingPrograms || !!st.pendingMeshes; };
+  const plain = play(yard, {}, fixed()).then(traced), s = await other(fixed([{ frame: 2, act: "pause" }]), { glow });
+  plain.catch(() => {});
+  await until(s, async () => (await s.do("clock")).paused, "the pause");
+  const at = await s.do("clock");
+  assert.equal(at.frames, 2);
+  assert.ok(await compiling(s), "the first shaders were still compiling");
+  await drawn(s);
+  assert.equal((await s.do("clock")).now, at.now, "the compile ran on, the game did not");
+  // One crate of three gets a material of its own, which has to be compiled now.
+  await pick(s, "crate-c", 0.2, "crate#3");
+  const seen = await note(s, "glow");
+  const { rasterReason, pendingPrograms } = seen.stats as { rasterReason?: string; pendingPrograms?: number };
+  assert.ok(!rasterReason && !pendingPrograms, "the edit counts as shown only once its shaders are ready");
+  const clock = await s.do("clock");
+  assert.deepEqual([clock.frames, clock.now], [2, at.now]);
+  await s.do("resume");
+  same(await plain, await traced(s), "a run paused during its first compile");
+});
+
 // ---------------------------------------------------------------------------------------------- the right object
 
 test("only this one, or all copies; undo and restart bring back exactly what was there", { skip, timeout: 110000 }, async () => {

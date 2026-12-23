@@ -10,7 +10,7 @@ import type { Trial } from "./run.ts";
 
 const { values: o, positionals } = parseArgs({ allowPositionals: true, options: { notes: { type: "string", default: "tuning" }, fails: { type: "boolean" }, each: { type: "boolean" }, fresh: { type: "boolean" }, since: { type: "string" } } });
 const notes = new Map(readNotes(o.notes).map(n => [n.id, n])), prefix = o.notes === "tuning" ? "" : o.notes + "-";
-const all = readdirSync(OUT).filter(f => f.endsWith(".jsonl") && (prefix ? f.startsWith(prefix) : !/^unseen-/.test(f))).map(f => f.slice(prefix.length, -6));
+const all = readdirSync(OUT).filter(f => f.endsWith(".jsonl") && (prefix ? f.startsWith(prefix) : !/^(unseen|hard|loop)-/.test(f))).map(f => f.slice(prefix.length, -6));
 const names = !positionals[0] || positionals[0] === "all" ? all : positionals[0].split(",");
 const cacheFile = join(OUT, "judged.json"), source = ["measure.ts", "cases.ts", "../../src/edit-ops.ts", "../../src/edit-plan.ts", "../../src/edit-model.ts", "../notes/places.json"].map(f => readFileSync(join(import.meta.dirname, f), "utf8")).join("");
 const stamp = createHash("sha256").update(source).digest("hex").slice(0, 12), kept = existsSync(cacheFile) && !o.fresh ? JSON.parse(readFileSync(cacheFile, "utf8")) : {};

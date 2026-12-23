@@ -13,6 +13,8 @@ export class Driver {
   private readonly test: TestRun;
   private readonly trace: unknown[] = [];
   private last = -1;
+  /** When the last game frames began: the game's time and the real one. */
+  private readonly times: [number, number][] = [];
   private held?: { left: number; acts: Act[] };
 
   constructor(live: LiveEdit, test: TestRun = {}) { this.live = live; this.test = test; }
@@ -29,6 +31,8 @@ export class Driver {
     }
     if (this.last === clock.frames) return;
     this.last = clock.frames;
+    this.times.push([clock.snapshot().now, performance.now()]);
+    if (this.times.length > 240) this.times.shift();
     if (test.trace && clock.frames && clock.frames <= test.trace) {
       this.trace.push({ frame: clock.frames, clock: clock.snapshot(), game: (globalThis as any).game?.state?.() });
       if (clock.frames === test.trace) for (let i = 0; i < this.trace.length; i += 50) live.link.send({ t: "trace", frames: this.trace.slice(i, i + 50) });
@@ -74,6 +78,8 @@ export class Driver {
       case "frames": return new Promise(done => { const from = performance.now(); let n = 0; const count = () => { if (++n < 30) live.nextFrame(count); else done((n - 1) / (performance.now() - from) * 1000); }; live.nextFrame(count); });
       case "rows": return live.rows;
       case "panel": return { html: live.panel.root.outerHTML.length, text: live.panel.root.textContent };
+      case "times": return this.times;
+      case "boxes": return Object.fromEntries([...live.panel.root.querySelectorAll("[data-act]")].map(e => { const b = e.getBoundingClientRect(); return [[e.getAttribute("data-act"), e.getAttribute("data-param")].filter(Boolean).join(":"), [b.x, b.y, b.width, b.height].map(Math.round)]; }));
       case "slides": return live.slides;
       case "slideStages": return live.slideStages;
       case "below": {

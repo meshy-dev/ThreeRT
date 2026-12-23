@@ -53,7 +53,7 @@ function corrected(op: string, given: Record<string, unknown>, bad: Set<string>)
   const out: WrittenStep = { op };
   const spec = OPERATIONS[op];
   for (const [key, value] of Object.entries(given)) {
-    if (key === "op" || (!TARGET.includes(key) && !spec.params[key])) continue;
+    if (key === "op" || (!TARGET.includes(key) && !spec.params[key]) || (spec.whole && (key === "above" || key === "below"))) continue;
     if (!bad.has(key)) out[key] = value;
     else if (key === "where") out.where = spec.where[0];
     else if (spec.params[key]?.kind === "number" && typeof value === "number") {
@@ -86,6 +86,9 @@ export function checkStep(label: string, written: Record<string, unknown>, parts
       if (!spec.where.includes(value as Where)) bad(key, `${op} can't work on ${JSON.stringify(value)}.`, spec.where.join(", "));
       else if (value === "click" && !hasClick) bad(key, "Nothing was clicked, so there is no clicked spot.", spec.where.filter(w => w !== "click").join(", ") || "--at x,y,z on the command line");
       else target.where = value as Where;
+    } else if ((key === "above" || key === "below") && spec.whole) {
+      // 0 and 1 are the ends: no limit at all.
+      if (value !== (key === "above" ? 0 : 1)) bad(key, `${op} works on whole parts and can't stop at a height.`, "a part, or no limit");
     } else if (key === "above" || key === "below") {
       if (typeof value !== "number" || !(value >= 0 && value <= 1)) bad(key, `${key} is ${JSON.stringify(value)}.`, "0 (bottom) to 1 (top)");
       else target[key] = value;

@@ -329,6 +329,72 @@
    ]
   }
  },
+ "rock-b/bottom": {
+  "key": "assets/rock.glb",
+  "copy": "rock#2",
+  "place": {
+   "up": [
+    0.96891,
+    -0.11861,
+    -0.21712
+   ],
+   "ups": {
+    "rock#1": [
+     0,
+     1,
+     0
+    ]
+   },
+   "at": [
+    -0.320336,
+    0.758038,
+    0.695444
+   ],
+   "facing": [
+    -0.282176,
+    0.265504,
+    0.921892
+   ],
+   "right": [
+    0,
+    -0.877583,
+    0.479426
+   ],
+   "away": [
+    -0.247404,
+    -0.464521,
+    -0.850301
+   ],
+   "seed": 38
+  },
+  "clicked": {
+   "part": "Rock",
+   "height": 0.17,
+   "facing": "side",
+   "size": [
+    1.6,
+    2.1,
+    1.8
+   ],
+   "textured": false,
+   "animated": false,
+   "copy": "rock#2",
+   "copies": 2
+  },
+  "ray": {
+   "object": "rock-b",
+   "from": [
+    0.1,
+    -0.35,
+    1
+   ],
+   "shift": [
+    0,
+    -0.2,
+    0
+   ]
+  }
+ },
  "lantern/top": {
   "key": "assets/lantern.glb",
   "copy": "lantern#1",
@@ -1465,6 +1531,66 @@
    "shift": [
     0.1,
     0.25,
+    0
+   ]
+  }
+ },
+ "sprout/bottom": {
+  "key": "assets/sprout.glb",
+  "copy": "sprout#1",
+  "place": {
+   "up": [
+    0,
+    1,
+    0
+   ],
+   "ups": {},
+   "at": [
+    -0.049113,
+    0.265806,
+    0.033671
+   ],
+   "facing": [
+    -0.887642,
+    0.08682,
+    0.452276
+   ],
+   "right": [
+    1,
+    0,
+    0
+   ],
+   "away": [
+    0,
+    0,
+    -1
+   ],
+   "seed": 1
+  },
+  "clicked": {
+   "part": "Sprout",
+   "height": 0.19,
+   "facing": "side",
+   "size": [
+    0.46,
+    1.38,
+    0.44
+   ],
+   "textured": false,
+   "animated": true,
+   "copy": "sprout#1",
+   "copies": 1
+  },
+  "ray": {
+   "object": "sprout",
+   "from": [
+    0.1,
+    -0.35,
+    1
+   ],
+   "shift": [
+    0.2,
+    -0.3,
     0
    ]
   }

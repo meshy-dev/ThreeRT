@@ -49,7 +49,7 @@ export function systemPrompt(style: Style): string {
 Operations:
 ${ops.map(o => operationText(o, style.wording)).join("\n")}
 
-Every operation can also take "part" (one part's exact name; leave it out for the whole object) and "above" / "below" (0 is the object's bottom, 1 its top) to limit it.
+Every operation can also take "part" (one part's exact name; leave it out for the whole object). All but ${ops.filter(([, o]) => o.whole).map(([k]) => k).join(" and ") || "none"} can take "above" and "below" (heights from 0 at the bottom to 1 at the top, of that part or object) to limit it to a band, also in the middle of a part.
 "top", "sides" and "bottom" are as the player sees the object now. "click" is the spot the player clicked: use it for "here", "this spot", "this bit".
 
 How to answer:

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readGLB, writeGLB, type Glb } from "../src/edit-glb.ts";
-import { loadModel, saveModel, type Model } from "../src/edit-model.ts";
+import { Body, loadModel, saveModel, type Model } from "../src/edit-model.ts";
 import { OPERATIONS } from "../src/edit-ops.ts";
 import { applyPlan, evaluate, PlanError, slidersFor, type Plan, type Step } from "../src/edit-plan.ts";
 import { bytesOf, click, NAMES, partsOf, raw, run } from "./edit-samples.ts";
@@ -114,4 +114,62 @@ test("copies that stand differently get the same step on their own top", () => {
   const [one, two] = ["rock#1", "rock#2"].map(c => evaluate(model, steps, c).model);
   assert.ok(high(one, 1) < high(model, 1) * 0.8 && Math.abs(high(one, 0) - high(model, 0)) < 0.05);
   assert.ok(high(two, 0) < high(model, 0) * 0.8 && Math.abs(high(two, 1) - high(model, 1)) < 0.05);
+});
+
+/** The size of the slice of an object between two heights (0 to 1 of the height it has now): [x, y, z, middle x]. */
+function slice(m: Model, from: number, to: number) {
+  const body = new Body(m), { min, max } = body.bounds(), h = max[1] - min[1];
+  const mask = Float64Array.from({ length: body.count }, (_, i) => { const y = (body.p[i * 3 + 1] - min[1]) / h; return y >= from && y <= to ? 1 : 0; }), b = body.bounds(mask);
+  return { width: b.max[0] - b.min[0], deep: b.max[2] - b.min[2], height: h, middle: (b.max[0] + b.min[0]) / 2 };
+}
+const near = (a: number, b: number, by: number, what: string) => assert.ok(Math.abs(a - b) <= by, `${what}: ${a}, not ${b}`);
+
+test("above and below limit every operation that takes them to a band", () => {
+  const at = (plan: Plan, name = "sprout") => { const r = run(name, plan); return [r.before, r.after] as const; };
+  let [a, b] = at({ add: [{ op: "scale", width: 2, above: 0.75 }] });
+  near(slice(b, 0, 0.6).width, slice(a, 0, 0.6).width, 0.02, "the stalk's width");
+  near(slice(b, 0.85, 1).width, slice(a, 0.85, 1).width * 2, 0.06, "the bud's width");
+  near(slice(b, 0, 1).height, slice(a, 0, 1).height, 1e-6, "the height");
+  [a, b] = at({ add: [{ op: "scale", height: 2, below: 0.5 }] });
+  near(slice(b, 0, 1).height, slice(a, 0, 1).height * 1.5, 0.02, "twice the lower half");
+  near(slice(b, 0.8, 1).width, slice(a, 0.7, 1).width, 0.02, "the bud only moves up");
+  [a, b] = at({ add: [{ op: "taper", top: 0.3, above: 0.5 }] }, "crate");
+  near(slice(b, 0, 0.4).width, slice(a, 0, 0.4).width, 1e-6, "below the taper");
+  assert.ok(slice(b, 0.98, 1).width < slice(a, 0.98, 1).width * 0.45);
+  [a, b] = at({ add: [{ op: "lean", angle: 30, above: 0.2, below: 0.6 }] }, "lantern");
+  near(slice(b, 0, 0.15).middle, slice(a, 0, 0.15).middle, 1e-6, "below the lean");
+  near(slice(b, 0.95, 1).middle - slice(b, 0.62, 0.68).middle, slice(a, 0.95, 1).middle - slice(a, 0.62, 0.68).middle, 1e-3, "above the lean everything keeps its place to one another");
+  [a, b] = at({ add: [{ op: "twist", angle: 90, above: 0.5 }] }, "crate");
+  near(slice(b, 0, 0.45).deep, slice(a, 0, 0.45).deep, 1e-6, "below the twist");
+  for (const op of ["finish", "glow"]) assert.throws(() => applyPlan([], { add: [{ op, below: 0.5 }] }, ["Box"]), /works on whole parts/);
+  assert.doesNotThrow(() => applyPlan([], { add: [{ op: "finish", above: 0, below: 1 }] }, ["Box"]));
+});
+
+test("a colour up to height 1 covers the very top", () => {
+  const { after } = run("crate", { add: [{ op: "recolor", color: "#0000ff", above: 0.5, below: 1 }] }), lid = after.parts.find(p => p.name === "Lid")!;
+  let top = -Infinity;
+  for (let i = 1; i < lid.position.length; i += 3) top = Math.max(top, lid.position[i]);
+  for (let v = 0; v < lid.position.length / 3; v++) if (lid.position[v * 3 + 1] === top) assert.ok(lid.look.color[2] * (lid.color?.[v * 4 + 2] ?? 1) > 0.99 && lid.look.color[0] * (lid.color?.[v * 4] ?? 1) < 0.01);
+});
+
+test("a cover changes the finish of the parts it lies on, and of no other", () => {
+  const { before, after } = run("lantern", { add: [{ op: "cover", with: "rust", where: "all", below: 0.5 }] }), look = (m: Model, name: string) => m.parts.find(p => p.name === name)!.look;
+  for (const name of ["Lamp", "Cap"]) assert.deepEqual(look(after, name), look(before, name));
+  assert.ok(look(after, "Base").roughness > look(before, "Base").roughness);
+});
+
+test("lighter and darker by the same amount look like the same step, for light and dark colours", () => {
+  for (const name of ["rock", "lantern"]) for (const l of [0.1, 0.3]) {
+    const mean = (lightness: number) => { const { after } = run(name, { add: [{ op: "shade", lightness }] }), c = after.parts[0].look.color; return Math.sqrt(0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]); };
+    assert.ok(mean(l) - mean(0) > l * 0.3, `${name} +${l}`);
+    assert.ok(mean(-l) < mean(0) * (1 - l * 0.9), `${name} -${l}`);
+  }
+});
+
+test("a dent on a flat top goes in the middle", () => {
+  const { before, after } = run("crate", { add: [{ op: "push", where: "top", distance: -0.2, radius: 0.4 }] }), body = new Body(after), top = new Body(before).bounds().max[1];
+  let low = Infinity, at = [0, 0];
+  for (const l of body.limbsOf("Lid")) for (const i of l.point) if (Math.hypot(body.p[i * 3], body.p[i * 3 + 2]) < 0.3 && body.p[i * 3 + 1] < low) { low = body.p[i * 3 + 1]; at = [body.p[i * 3], body.p[i * 3 + 2]]; }
+  assert.ok(low < top - 0.12, `the middle went down to ${low}`);
+  near(Math.hypot(...at), 0, 0.12, "the deepest point");
 });

@@ -167,7 +167,7 @@ function helpFor(name?: string) {
   const one = ([op, o]: [string, (typeof OPERATIONS)[string]]) => [`${op}: ${o.doc}`, `  where: ${o.where.join(", ")}`,
     ...Object.entries(o.params).map(([k, p]) => `  ${k}: ${allowed(p)}, default ${p.default}. ${p.doc}`)].join("\n");
   return Object.entries(OPERATIONS).filter(([k]) => !name || k === name).map(one).join("\n\n") +
-    (name ? "" : "\n\nEvery operation also takes part (a part's name), above and below (0 bottom to 1 top).");
+    (name ? "" : "\n\nEvery operation also takes part (a part's name). All but finish and glow take above and below (0 bottom to 1 top).");
 }
 
 export { colorName, PlanError };
