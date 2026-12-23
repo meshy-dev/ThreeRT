@@ -91,7 +91,8 @@ export class Swapper {
   private readonly homes = new WeakMap<THREE.Mesh, Home>();
   private readonly madeFrom = new WeakMap<THREE.BufferGeometry, THREE.BufferGeometry>();
   private readonly built = new Map<string, Built>();
-  private readonly models = new WeakMap<THREE.BufferGeometry | Asset, Map<string, Model>>();
+  /** `round`: the last prepareChange() that needed it. */
+  private readonly models = new WeakMap<THREE.BufferGeometry | Asset, Map<string, { model: Model; round: number }>>();
   private readonly reads = new WeakMap<object, { version: number; array: Float32Array }>();
   private readonly caches = new Map<string, StepCache>();
   private readonly ids = new WeakMap<object, number>();
@@ -106,7 +107,10 @@ export class Swapper {
   /** There may be something to free. */
   untidy = false;
   private round = 0;
+  private changes = 0;
   private pictures = 0;
+  /** Assets whose edit no copy can show, with the shapes that the game had on them then. */
+  readonly unfit = new Map<Asset, { shapes: { ref: WeakRef<THREE.Mesh>; geometry: THREE.BufferGeometry }[]; tries: number }>();
   /** Copies the game is still setting up. They keep their own look until they are drawn. */
   readonly waiting = new Set<Copy>();
   private nextId = 1;
@@ -201,11 +205,12 @@ export class Swapper {
     }
     if (!parts.size) return { model: source, key: asset.key };
     // Copies that look the same share one, however many looks there are.
-    const at = first ? this.home(first).geometry : asset, look = JSON.stringify(what), known = this.models.get(at) ?? new Map<string, Model>();
-    const model = known.get(look) ?? { ...source, parts: source.parts.map(p => parts.get(p) ?? p) };
+    const at = first ? this.home(first).geometry : asset, look = JSON.stringify(what), known = this.models.get(at) ?? new Map<string, { model: Model; round: number }>();
+    const model = known.get(look)?.model ?? { ...source, parts: source.parts.map(p => parts.get(p) ?? p) };
     known.delete(look);
-    known.set(look, model);
-    if (known.size > MODELS) known.delete(known.keys().next().value!);
+    known.set(look, { model, round: this.changes });
+    // What the change at hand needs stays, or it would never come to an end.
+    if (known.size > MODELS) { const [oldest, { round }] = known.entries().next().value!; if (round < this.changes) known.delete(oldest); }
     this.models.set(at, known);
     return { model, key: asset.key + this.id(model) };
   }
@@ -229,13 +234,16 @@ export class Swapper {
   prepareChange(asset: Asset, steps: Step[], first?: Copy, enough = () => false): Change {
     const source = asset.model(), warnings: Result["warnings"] = [], models = new Map<Copy, Model>(), notes = new Set<string>();
     const plan: Dress[] = [], left = new Map<Copy, string>(), alone: THREE.Mesh[] = [];
-    let edited = 0, late = 0;
+    let edited = 0, late = 0, fresh = 0;
+    this.changes++;
     for (const copy of first?.asset === asset ? [first, ...asset.copies.filter(c => c !== first)] : asset.copies) {
       if (this.waiting.has(copy)) continue;
       const { model: original, key } = this.model(copy), mine = steps.filter(s => applies(s, copy.id)), version = key + variant(mine, copy.id);
       let built = mine.length ? this.built.get(version) : undefined;
       if (mine.length && !built) {
-        if (models.size && enough()) { late++; continue; }
+        // At least one every time, however long it takes to look at the others.
+        if (fresh && enough()) { late++; continue; }
+        fresh++;
         built = this.build(original, mine, copy.id, version, key + variant(mine.map((s, i) => i === mine.length - 1 ? { ...s, values: {} } : s), copy.id));
       }
       if (built) built.used = ++this.uses;
@@ -251,7 +259,12 @@ export class Swapper {
           if (why) { if (!plain) left.set(copy, `${was.name} can't be edited: ${why}.`); alone.push(mesh); continue; }
           const key = `${id}/${this.id(home.geometry)}${foreign ? "/foreign" : ""}`;
           geometry = built!.geometries.get(key) ?? this.geometry(home, part, was, foreign);
-          if (geometry !== home.geometry) built!.geometries.set(key, geometry);
+          if (geometry !== home.geometry) {
+            const { geometries } = built!;
+            geometries.set(key, geometry);
+            // A game can make every bullet a geometry of its own.
+            if (geometries.size >= 256 && Math.log2(geometries.size) % 1 === 0) this.prune(geometries, plan);
+          }
           if (!plain) for (const n of unseen(home.material, part, was)) notes.add(n);
           edited++;
         }
@@ -259,7 +272,11 @@ export class Swapper {
       }
     }
     // The game may break one crate of ten. The others can still change.
-    if (left.size && !edited) throw new Error([...left.values()][0]);
+    if (left.size && !edited) {
+      // It is tried again when the game has put another shape there, as on a plant that grows.
+      this.unfit.set(asset, { shapes: alone.map(mesh => ({ ref: new WeakRef(mesh), geometry: mesh.geometry })), tries: (this.unfit.get(asset)?.tries ?? 0) + 1 });
+      throw new Error([...left.values()][0]);
+    }
     if (left.size) notes.add(`${left.size === 1 ? "One copy stays as it is" : `${left.size} copies stay as they are`}, because the game has reshaped ${left.size === 1 ? "it" : "them"}.`);
     return { asset, steps, warnings, notes: [...notes], late, models, show: drawing => this.show(asset, steps, plan, alone, !!drawing) };
   }
@@ -285,8 +302,11 @@ export class Swapper {
       const put = this.put.get(mesh);
       this.put.set(mesh, { again: 0, when: 0, moves: new Map(), ...(news ? {} : put), left: mesh.geometry });
     }
+    this.unfit.delete(asset);
     const reshaped: { mesh: THREE.Mesh; before: THREE.BufferGeometry }[] = [], outfits = new Map<string, Outfit>();
-    const had = new Set(plan.flatMap(p => this.put.get(p.mesh)?.outfit?.clones ?? [])), kept = new Set<Outfit["clones"]>();
+    // Copies that wait for their turn go on wearing theirs.
+    const had = new Set(plan.flatMap(p => this.put.get(p.mesh)?.outfit?.clones ?? [])), planned = new Set(plan.map(p => p.mesh)), kept = new Set<Outfit["clones"]>();
+    if (this.shown.get(asset)?.length) this.each((of, mesh, { outfit }) => { if (of === asset && outfit && !planned.has(mesh)) kept.add(outfit.clones); });
     for (const { mesh, home, built, geometry, part, was, plain, foreign } of plan) {
       const { outfit: old, moves, early, again = 0, when = 0 } = this.put.get(mesh) ?? {}, before = mesh.geometry;
       if (before !== geometry) {
@@ -294,9 +314,11 @@ export class Swapper {
         if (!sameShape(before, geometry)) reshaped.push({ mesh, before });
       }
       if ((mesh as THREE.SkinnedMesh).isSkinnedMesh && !foreign) { const m = aboveBones(part); growBones(mesh as THREE.SkinnedMesh, m && new THREE.Matrix4().fromArray(m)); }
-      const { base, look } = this.rest(mesh), values = plain ? {} : changes(look, part, was), names = Object.keys(values);
+      const { base, look } = this.rest(mesh), values = plain ? {} : changes(look, part, was);
       let outfit: Outfit | undefined;
-      if (names.length) {
+      if (!plain && (part.look !== was.look || part.color !== was.color)) {
+        // Also what the edit has left as it is: paint is mixed with the colour under it, and what is white already may not stay so.
+        const names = [...new Set([...Object.keys(values), ...LOOK.filter(n => look[n] !== undefined)])];
         const key = this.id(base) + lookKey(part, was);
         outfit = outfits.get(key);
         if (!outfit) {
@@ -325,6 +347,13 @@ export class Swapper {
     }
   }
 
+  /** The copies that show another shape than the game's. */
+  edited(): Copy[] {
+    const out = new Set<Copy>();
+    this.each((_, mesh, { from, geometry }) => { const copy = this.tracker.tag(mesh)?.copy; if (copy && geometry !== from) out.add(copy); });
+    return [...out];
+  }
+
   /** Before every draw: the edited assets that need showing again, because the game has put another shape on one of
    *  their meshes. */
   disturbed(): Set<Asset> {
@@ -341,6 +370,7 @@ export class Swapper {
         if (put.again <= 20) out.add(asset);
       }
     });
+    for (const [asset, { shapes, tries }] of this.unfit) if (tries <= 20 && shapes.some(({ ref, geometry }) => { const mesh = ref.deref(); return mesh && mesh.geometry !== geometry; })) out.add(asset);
     return out;
   }
 
@@ -500,31 +530,66 @@ export class Swapper {
     this.untidy = false;
     for (const m of this.old.splice(0)) m.dispose();
     if (this.built.size <= keep) return;
-    const live = new Set<unknown>();
-    for (const m of this.tracker.meshes()) { const put = this.put.get(m); live.add(m.geometry); live.add(put?.geometry); live.add(put?.built); }
+    const live = this.live();
     for (const [key, b] of [...this.built].sort((a, b) => a[1].used - b[1].used)) {
       if (this.built.size <= keep) break;
       if (live.has(b) || [...b.geometries.values()].some(g => live.has(g))) continue;
-      for (const g of b.geometries.values()) {
-        // dispose() takes the buffers along, so what the original uses too has to be off the geometry meanwhile.
-        const home = this.madeFrom.get(g) as THREE.BufferGeometry, attributes = { ...g.attributes }, { index } = g;
-        for (const [name, a] of Object.entries(attributes)) if (home.attributes[name] === a) g.deleteAttribute(name);
-        if (index === home.index) g.setIndex(null);
-        g.dispose();
-        Object.assign(g.attributes, attributes);
-        g.setIndex(index);
-      }
+      for (const g of b.geometries.values()) this.free(g);
       this.built.delete(key);
     }
   }
+
+  /** What the game's meshes show, and what edits have put on them. */
+  private live(): Set<unknown> {
+    const live = new Set<unknown>();
+    for (const m of this.tracker.meshes()) { const put = this.put.get(m); live.add(m.geometry); live.add(put?.geometry); live.add(put?.built); }
+    return live;
+  }
+
+  /** Drops the edited shapes whose originals the game doesn't use any more. */
+  private prune(geometries: Built["geometries"], plan: Dress[]) {
+    const live = this.live();
+    for (const { geometry } of plan) live.add(geometry);
+    for (const [key, g] of geometries) if (!live.has(g) && !live.has(this.madeFrom.get(g))) { this.free(g); geometries.delete(key); }
+  }
+
+  private free(g: THREE.BufferGeometry) {
+    // dispose() takes the buffers along, so what the original uses too has to be off the geometry meanwhile.
+    const home = this.madeFrom.get(g) as THREE.BufferGeometry, attributes = { ...g.attributes }, { index } = g;
+    for (const [name, a] of Object.entries(attributes)) if (home.attributes[name] === a) g.deleteAttribute(name);
+    if (index === home.index) g.setIndex(null);
+    g.dispose();
+    Object.assign(g.attributes, attributes);
+    g.setIndex(index);
+  }
 }
 
-/** Gives a mesh another shape. Its own bounds are those of the old one. */
+type Bounds = THREE.Sphere & THREE.Box3;
+/** The bounds of a mesh itself, which three.js measures once and a game can set, before an edit made them larger. */
+const grownBounds = new WeakMap<Bounds, { from: THREE.BufferGeometry; was: Bounds; now: Bounds }>();
+
+/** Gives a mesh another shape. The mesh's own bounds stay the game's, only larger if the shape is. */
 function reshape(mesh: THREE.Mesh, geometry: THREE.BufferGeometry) {
+  const old = mesh.geometry, own = mesh as unknown as { boundingBox?: Bounds | null; boundingSphere?: Bounds | null };
   mesh.geometry = geometry;
-  const own = mesh as THREE.Mesh & { boundingBox?: unknown; boundingSphere?: unknown };
-  if ("boundingBox" in own) own.boundingBox = null;
-  if ("boundingSphere" in own) own.boundingSphere = null;
+  for (const b of [own.boundingBox, own.boundingSphere]) {
+    if (!b || b.isEmpty()) continue;
+    const known = grownBounds.get(b), { from, was } = known && b.equals(known.now) ? known : { from: old, was: b.clone() as Bounds }, by = growth(mesh, from, geometry);
+    b.copy(was);
+    if (geometry === from) { grownBounds.delete(b); continue; }
+    if (b.radius === undefined) b.expandByScalar(by); else b.radius += by;
+    grownBounds.set(b, { from, was, now: b.clone() as Bounds });
+  }
+}
+
+/** How much farther the points of a mesh can reach with another shape. */
+function growth(mesh: THREE.Mesh, from: THREE.BufferGeometry, to: THREE.BufferGeometry): number {
+  const reach = (g: THREE.BufferGeometry) => { if (!g.boundingSphere) g.computeBoundingSphere(); return (g.boundingSphere!.center.length() + g.boundingSphere!.radius) * (stretches.get(g)?.vertices.getMaxScaleOnAxis() ?? 1); };
+  const more = reach(to) - reach(from), many = mesh as THREE.InstancedMesh, one = new THREE.Matrix4();
+  if (!(more > 0 && more < Infinity)) return 0;
+  let scale = 1;
+  if (many.isInstancedMesh) for (let i = 0; i < many.count; i++) { many.getMatrixAt(i, one); scale = Math.max(scale, one.getMaxScaleOnAxis()); }
+  return more * scale;
 }
 
 /** Whether two geometries have their points in the same places, so that nothing but the look has changed. */
@@ -600,6 +665,8 @@ function changes(material: AnyMaterial, part: Part, was: Part): Record<string, u
   return out;
 }
 
+/** The fields of a material that edits work with. */
+const LOOK = ["color", "roughness", "metalness", "emissive", "emissiveIntensity"];
 /** Fields of a material that say which one it is. */
 const NOT_LOOK = new Set(["uuid", "id", "name", "type", "version", "_listeners"]);
 

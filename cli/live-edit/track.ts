@@ -2,27 +2,24 @@
 //
 // GLTFLoader is caught as three.js announces it, so a game's own copy of the loader works too. A tag follows an
 // object through clone(), and through a geometry that the game puts on a mesh of its own. Copies are numbered per
-// asset in the order they come to be, which is the same on every launch of a game that builds its world the same way.
+// asset in the order they come to be, which is the same on every launch of a game that builds its world the same way. One
+// that takes the place of an earlier one gets its number.
 import * as THREE from "three/webgpu";
 import { loadModel, type Model } from "../src/edit-model.ts";
 import { frames } from "./stage.ts";
 
-/** Something with a number. */
-interface Numbered {
-  /** 0: it was in a level that is over, and gets a new one if it comes back. */
-  n: number; meshes: Map<string, WeakRef<THREE.Mesh>>;
-  /** It was in a scene that the game drew. */
-  drawn?: boolean;
-}
+/** Something with a number. `born`: when it was made, in steps of a count of its own. */
+interface Numbered { n: number; born: number; meshes: Map<string, WeakRef<THREE.Mesh>>; spot?: Spot }
+/** Where a copy stood when it was first drawn, and how large it is. `who`: the one that has the number now. `since`: when
+ *  that one came. */
+interface Spot { n: number; at: THREE.Vector3; size: number; who: Numbered; since: number }
 /** What is numbered together. */
-interface Family {
-  copies: Numbered[]; /** The last number a copy got. */ last: number;
-  /** The numbers of copies that were drawn and are garbage by now. */
-  gone: number[];
-}
+interface Family { copies: Numbered[]; /** The last number a copy got. */ last: number; spots: Spot[] }
 export interface Copy extends Numbered {
   /** The asset's name and the copy's number. */
   id: string; asset: Asset; root: WeakRef<THREE.Object3D>;
+  /** The player has clicked it, so it keeps its number whatever comes. */
+  claimed?: boolean;
   /** Meshes that show the shape of one of the others once more, such as a toon outline. */
   echoes: { id: string; ref: WeakRef<THREE.Mesh> }[];
 }
@@ -60,18 +57,18 @@ export class Tracker {
   /** The meshes the game built in code, in the order they came on screen, and those not drawn yet. */
   private readonly handmade = new Map<string, Family & { copies: Handmade[] }>();
   private readonly entries = new WeakMap<THREE.Mesh, Handmade>();
-  private undrawn: WeakRef<THREE.Mesh>[] = [];
-  /** Copies that no drawn scene has had yet, in the order they were made. `since`: the frame in which one did, while it
-   *  is open whether it takes the place of an older one. */
-  private readonly arrivals = new Map<Numbered, { family: Family; since?: number }>();
-  /** The frame in which a scene was drawn last, and how many frames that was after the time before. */
-  private readonly scenes = new WeakMap<THREE.Object3D, { at: number; gap: number }>();
+  private undrawn: { ref: WeakRef<THREE.Mesh>; born: number }[] = [];
+  /** Copies that no drawn scene has had yet, in the order they were made. */
+  private readonly arrivals = new Map<Numbered, Family>();
+  /** Copies that have the number of an earlier one, for as long as that one can still come back. */
+  private heirs: { old: Numbered; heir: Numbered; spot: Spot; family: Family }[] = [];
+  /** The frame in which a scene was drawn last. */
+  private readonly scenes = new WeakMap<THREE.Object3D, number>();
+  private time = 0;
   private readonly prints = new WeakMap<THREE.BufferGeometry, { version: number; print: string }>();
   private readonly met = new WeakSet<THREE.Object3D>();
   /** Everything in `met`, to look through. */
   private everything: WeakRef<THREE.Mesh>[] = [];
-  /** Meshes met since somebody last asked. */
-  private newcomers: THREE.Mesh[] = [];
   private loading?: { asset: Asset };
   private cloning = 0;
   /** Results of a bare copy(), which get their number once the game puts them somewhere. */
@@ -153,15 +150,11 @@ export class Tracker {
     if (this.met.has(mesh)) return;
     this.met.add(mesh);
     this.everything.push(new WeakRef(mesh));
-    this.newcomers.push(mesh);
     if (this.everything.length > 2048 && Math.log2(this.everything.length) % 1 === 0) this.everything = this.everything.filter(r => r.deref());
   }
 
   /** Every mesh the game has put anywhere and still holds. */
   *meshes(): Generator<THREE.Mesh> { for (const r of this.everything) { const m = r.deref(); if (m) yield m; } }
-
-  /** The meshes that are new since the last call. */
-  fresh(): THREE.Mesh[] { return this.newcomers.splice(0); }
 
   private hookLoader(proto: any) {
     const tracker = this, { load, parse } = proto;
@@ -224,7 +217,7 @@ export class Tracker {
     let model: Model | undefined;
     // The loader's buffer is the game's. Take a copy, in case the game reuses it.
     const own = bytes.slice();
-    return { key, name, bytes: own, copies: [], last: 0, gone: [], model: () => model ??= loadModel(own) };
+    return { key, name, bytes: own, copies: [], last: 0, spots: [], model: () => model ??= loadModel(own) };
   }
 
   /** Whether a mesh moves with the bones of another file, as armour does on its wearer. */
@@ -236,7 +229,7 @@ export class Tracker {
   private newCopy(asset: Asset, root: THREE.Object3D, n = asset.last + 1): Copy {
     asset.last = Math.max(asset.last, n);
     forget(asset);
-    return { id: `${asset.name}#${n}`, n, asset, root: new WeakRef(root), meshes: new Map(), echoes: [] };
+    return { id: `${asset.name}#${n}`, n, born: ++this.time, asset, root: new WeakRef(root), meshes: new Map(), echoes: [] };
   }
 
   private join(o: THREE.Mesh, t: Tag, copy: Copy) {
@@ -274,7 +267,7 @@ export class Tracker {
   private welcome(copy: Copy) {
     copy.asset.copies.push(copy);
     // A mesh the game builds has its number from the others that are built the same way.
-    if (!copy.asset.made) this.arrivals.set(copy, { family: copy.asset });
+    if (!copy.asset.made) this.arrivals.set(copy, copy.asset);
     this.onCopy(copy);
   }
 
@@ -288,7 +281,7 @@ export class Tracker {
         // Counted when it is drawn, like every other mesh the game builds.
         this.tags.delete(o);
         this.meet(o);
-        this.undrawn.push(new WeakRef(o));
+        this.undrawn.push({ ref: new WeakRef(o), born: ++this.time });
         return;
       }
       let copy = fresh.get(t.copy);
@@ -311,7 +304,7 @@ export class Tracker {
     else if (known && !this.tags.has(o)) {
       this.tags.set(o, { ...known });
       this.number(known.asset, [o]);
-    } else if (!known) this.undrawn.push(new WeakRef(o));
+    } else if (!known) this.undrawn.push({ ref: new WeakRef(o), born: ++this.time });
   }
 
   // ------------------------------------------------------------------------------------------ meshes made in code
@@ -322,76 +315,127 @@ export class Tracker {
   /** Has to run before a scene is drawn. By then the game has shaped and named what it built, so the same mesh gets the
    *  same key and number on every launch, and the edits it has. */
   settle(scene: THREE.Object3D) {
-    const { count } = frames, known = this.scenes.get(scene), gap = known ? count - known.at : 1;
-    // A scene that comes back after a long time has not been drawn all along.
-    if (gap || !known) this.scenes.set(scene, { at: count, gap: gap > 30 ? 1 : gap });
-    if (this.undrawn.length) this.undrawn = this.undrawn.filter(ref => {
+    this.scenes.set(scene, frames.count);
+    if (this.heirs.length) this.back(scene);
+    const came = new Map<Family, { first: number; others: Numbered[] }>();
+    if (this.undrawn.length) this.undrawn = this.undrawn.filter(({ ref, born }) => {
       const mesh = ref.deref();
       if (mesh && !within(mesh, scene)) return true;
-      if (mesh) this.count(mesh);
+      if (mesh) this.count(mesh, born);
       return false;
     });
-    if (this.arrivals.size) this.arrive(scene);
-  }
-
-  /** Numbers what is drawn for the first time. A game that starts its level again builds everything in it anew: when
-   *  nothing of the old level is on screen any more, the new copies get the numbers of the old ones, as they would on the
-   *  next launch, so that an edit of one copy stays on it. */
-  private arrive(scene: THREE.Object3D) {
-    const came = new Map<Family, { list: Numbered[]; since: number }>();
-    for (const [one, a] of this.arrivals) {
-      if (!alive(one)) { this.arrivals.delete(one); continue; }
-      if (!inScene(one, scene)) continue;
-      const known = came.get(a.family), since = a.since ??= frames.count;
-      if (known) { known.list.push(one); known.since = Math.min(known.since, since); } else came.set(a.family, { list: [one], since });
+    for (const [one, family] of this.arrivals) {
+      const there = whereabouts(one, scene);
+      if (there === "elsewhere") continue;
+      this.arrivals.delete(one);
+      if (there === "nowhere") continue;
+      const { n } = one, again = came.get(family) ?? { first: Infinity, others: [] };
+      came.set(family, again);
+      if (this.enter(one, family)) again.first = Math.min(again.first, n); else again.others.push(one);
     }
-    for (const [family, { list, since }] of came) {
-      const old = family.copies.filter(c => c.drawn), here = old.reduce((most, c) => Math.max(most, this.here(c, since)), 0);
-      // Another scene had some a frame ago. Whether that one is over shows when its turn comes.
-      if (here === 1) continue;
-      for (const one of list) { this.arrivals.delete(one); one.drawn = true; }
-      const free = here || !old.length && !family.gone.length ? [] : [...family.gone.splice(0), ...old.map(c => c.n)].sort((a, b) => a - b);
-      if (free.length) {
-        for (const one of old) { one.drawn = false; this.rename(one, 0); this.arrivals.set(one, { family }); }
-        // Those that were made after them and wait for their turn come next.
-        const first = Math.min(...list.map(c => c.n || Infinity)), waiting = family.copies.filter(c => !c.drawn && c.n > first), all = [...list, ...waiting];
-        family.last = family.copies.reduce((most, c) => all.includes(c) ? most : Math.max(most, c.n), 0);
-        for (const one of all) { const n = free.shift() ?? family.last + 1; family.last = Math.max(family.last, n); this.rename(one, n); }
-      } else for (const one of list) if (!one.n) this.rename(one, ++family.last);
+    for (const [family, { first, others }] of came) if (first < Infinity) {
+      // The numbers that those were made with are free again. After a restart nobody would have had them, so whoever was
+      // made after them moves up.
+      const after = new Set([...others, ...[...this.arrivals].filter(([, f]) => f === family).map(([one]) => one)].filter(o => o.n > first)), taken = (l: { n: number }[]) => l.reduce((most, { n }) => Math.max(most, n), 0);
+      family.last = Math.max(taken(family.spots.filter(s => !after.has(s.who))), taken(family.copies.filter(c => !after.has(c))));
+      for (const one of [...after].sort((a, b) => a.n - b.n)) { this.rename(one, ++family.last); if (one.spot) one.spot.n = one.n; }
     }
   }
 
-  /** 2: in a scene that the game has drawn since a frame. 1: in one that it may be about to draw again. 0: in none that it
-   *  still draws. */
-  private here(one: Numbered, since: number): number {
-    let out = 0;
-    for (const ref of one.meshes.values()) for (let o: THREE.Object3D | null | undefined = ref.deref(); o; o = o.parent) {
-      const scene = this.scenes.get(o);
-      if (scene && scene.at >= since) return 2;
-      if (scene && frames.count - scene.at <= scene.gap) out = 1;
+  /** Numbers a copy that is about to be drawn for the first time. A game that starts its level again builds everything in
+   *  it anew. So one that stands where an earlier one stood at first is that one again, when that has left the screen. It
+   *  gets its number, as it would on the next launch, and an edit of one copy stays on it. One that was there before the
+   *  earlier one came on screen can't be it: that is another room, loaded together with the first. */
+  private enter(one: Numbered, family: Family): boolean {
+    const { at, size } = this.stands(one);
+    let found: Spot | undefined, nearest = 0.5;
+    for (const spot of family.spots) {
+      if (spot.since > one.born) continue;
+      const off = spot.at.distanceTo(at) / Math.min(spot.size, size);
+      if (off < nearest && !this.here(spot.who)) { nearest = off; found = spot; }
     }
-    return out;
+    const since = ++this.time;
+    if (!found) {
+      if (!one.n) this.rename(one, ++family.last);
+      this.settled(family, one.spot = { n: one.n, at, size, who: one, since });
+      return false;
+    }
+    if (whereabouts(found.who) !== "nowhere") this.heirs.push({ old: found.who, heir: one, spot: found, family });
+    Object.assign(found, { who: one, since });
+    one.spot = found;
+    this.rename(one, found.n);
+    return true;
+  }
+
+  private settled(family: Family, spot: Spot) {
+    family.spots.push(spot);
+    // A game that spawns all the time leaves many behind.
+    if (family.spots.length >= 4096 && Math.log2(family.spots.length) % 1 === 0) {
+      let many = family.spots.length - 2048;
+      family.spots = family.spots.filter(s => whereabouts(s.who) !== "nowhere" || many-- <= 0);
+    }
+  }
+
+  /** A copy whose number another one has got is in the picture again, as in a room that the player comes back to. The
+   *  other one was somebody else after all. */
+  private back(scene: THREE.Object3D) {
+    const is = this.heirs.filter(h => whereabouts(h.old) !== "nowhere" && whereabouts(h.heir) !== "nowhere"), returned = is.filter(h => whereabouts(h.old, scene) === "here"), over = new Set<unknown>();
+    for (const { old, spot, family } of returned) {
+      if (over.has(spot)) continue;
+      over.add(spot);
+      for (const h of is) if (h.spot === spot && h.heir !== old && !this.copyOf(h.heir)?.claimed) {
+        const { at, size } = this.stands(h.heir);
+        this.rename(h.heir, ++family.last);
+        this.settled(family, h.heir.spot = { n: h.heir.n, at, size, who: h.heir, since: ++this.time });
+      }
+      spot.who = old;
+    }
+    this.heirs = is.filter(h => !over.has(h.spot));
+  }
+
+  /** Whether something is in a scene that has been drawn in this frame. */
+  private here(one: Numbered): boolean {
+    for (const ref of one.meshes.values()) for (let o: THREE.Object3D | null | undefined = ref.deref(); o; o = o.parent) if (this.scenes.get(o) === frames.count) return true;
+    return false;
+  }
+
+  private stands(one: Numbered): { at: THREE.Vector3; size: number } {
+    for (const ref of one.meshes.values()) {
+      const mesh = ref.deref();
+      if (!mesh) continue;
+      const g = this.original(mesh.geometry);
+      if (!g.boundingSphere) g.computeBoundingSphere();
+      mesh.updateWorldMatrix(true, false);
+      const { center, radius } = g.boundingSphere!.clone().applyMatrix4(mesh.matrixWorld);
+      return { at: center, size: radius || 1 };
+    }
+    return { at: new THREE.Vector3(), size: 1 };
+  }
+
+  private copyOf(one: Numbered): Copy | undefined {
+    const { ref } = one as Handmade, mesh = ref?.deref();
+    return ref ? mesh && this.tags.get(mesh)?.copy : one as Copy;
   }
 
   private rename(one: Numbered, n: number) {
-    const { ref } = one as Handmade, mesh = ref?.deref(), copy = ref ? mesh && this.tags.get(mesh)?.copy : one as Copy;
     if (one.n === n) return;
+    const copy = this.copyOf(one);
     one.n = n;
     if (!copy) return;
     copy.n = n;
     copy.id = `${copy.asset.name}#${n}`;
-    if (n) this.onCopy(copy);
+    this.onCopy(copy);
   }
 
-  private count(mesh: THREE.Mesh): Handmade | undefined {
+  private count(mesh: THREE.Mesh, born = ++this.time): Handmade | undefined {
     if (this.tags.has(mesh) || !mesh.geometry.getAttribute("position")?.count) return;
-    const key = this.madeKey(mesh), family = this.handmade.get(key) ?? { copies: [], last: 0, gone: [] }, ref = new WeakRef(mesh);
-    const made: Handmade = { ref, key, n: ++family.last, version: versionOf(this.original(mesh.geometry)), meshes: new Map([["", ref]]) };
+    const key = this.madeKey(mesh), family = this.handmade.get(key) ?? { copies: [], last: 0, spots: [] }, ref = new WeakRef(mesh);
+    const made: Handmade = { ref, key, n: 0, born, version: versionOf(this.original(mesh.geometry)), meshes: new Map([["", ref]]) };
     forget(family);
     family.copies.push(made);
     this.handmade.set(key, family);
     this.entries.set(mesh, made);
-    this.arrivals.set(made, { family });
+    this.enter(made, family);
     const bytes = this.wanted.get(key);
     if (bytes) this.register(mesh, key, bytes, made.n);
     return made;
@@ -441,12 +485,22 @@ export class Tracker {
   }
 }
 
-const alive = (one: Numbered) => { for (const r of one.meshes.values()) if (r.deref()) return true; return false; };
+/** Whether something is in a scene, somewhere else or garbage. This runs for thousands of spare copies in every frame. */
+function whereabouts(one: Numbered, scene?: THREE.Object3D): "here" | "elsewhere" | "nowhere" {
+  let out: "elsewhere" | "nowhere" = "nowhere";
+  for (const ref of one.meshes.values()) {
+    const mesh = ref.deref();
+    if (!mesh) continue;
+    if (!scene) return "elsewhere";
+    if (within(mesh, scene)) return "here";
+    out = "elsewhere";
+  }
+  return out;
+}
 
 /** Drops the copies that are garbage, now and then: a game that spawns all the time leaves many behind. */
 function forget(family: Family) {
-  if (family.copies.length < 64 || Math.log2(family.copies.length) % 1) return;
-  family.copies = family.copies.filter(c => { const keep = alive(c); if (!keep && c.drawn) family.gone.push(c.n); return keep; });
+  if (family.copies.length >= 64 && Math.log2(family.copies.length) % 1 === 0) family.copies = family.copies.filter(c => whereabouts(c) !== "nowhere");
 }
 
 /** Every write to a vertex buffer raises its version. */

@@ -8,22 +8,31 @@ interface Draw {
   renderer: Renderer; call(): void; state: RendererState; casts: Cast[]; eyes: Eye[];
   /** The scenes it draws. A post-processing picture can have several, each drawn by one of its passes. */
   shots: Shot[];
+  /** What it takes from other pictures, if all it draws is one surface that fills the picture. */
+  page?: Page;
   /** Only clears. */
   clears?: boolean;
+  /** Nothing is left of what was there before. */
+  covers: boolean;
+  /** The part of the canvas of which that is true. */
+  wipes?: THREE.Vector4;
 }
 /** One scene in one picture. */
-interface Shot { renderer: Renderer; scene: THREE.Scene; eye: Eye; cast: Cast; area?: THREE.Vector4; target?: THREE.RenderTarget }
+interface Shot { renderer: Renderer; scene: THREE.Scene; eye: Eye; cast: Cast; target?: THREE.RenderTarget }
 export interface View {
   renderer: Renderer; scene: THREE.Scene; /** As it stood then, on its own. */ camera: THREE.Camera;
   /** Where on the canvas, as shares of its size. Missing: into a texture. */
   area?: THREE.Vector4;
   target?: THREE.RenderTarget;
-  /** What was switched on in that picture, and the materials in it. Missing: as they are now. */
-  cast?: Pick<Cast, "put">;
+  /** What was switched on in that picture, the materials in it, and where all stood. Missing: as they are now. */
+  cast?: Pick<Cast, "put" | "stand">;
+  /** The parts of the canvas where something else has been drawn over it. */
+  hidden?: THREE.Vector4[];
 }
 
 const FLAGS = ["autoClear", "autoClearColor", "autoClearDepth", "autoClearStencil", "toneMapping", "toneMappingExposure", "outputColorSpace", "opaque", "transparent"] as const;
-const SETTING = ["overrideMaterial", "background", "environment", "fog", "backgroundNode", "environmentNode", "fogNode"] as const;
+const SETTING = ["overrideMaterial", "background", "environment", "fog", "backgroundNode", "environmentNode", "fogNode", "backgroundIntensity", "environmentIntensity", "backgroundBlurriness"] as const;
+const FOG = ["near", "far", "density"] as const;
 
 /** The settings of a renderer, and of the scene it draws, at one moment. */
 class RendererState {
@@ -41,6 +50,8 @@ class RendererState {
   private readonly clear?: THREE.Color;
   private readonly alpha: number = 1;
   private readonly setting: unknown[];
+  /** The fog, and the colours of the fog and the background. */
+  private readonly air: number[] = [];
 
   constructor(renderer: Renderer, scene?: THREE.Scene) {
     this.renderer = renderer;
@@ -53,7 +64,11 @@ class RendererState {
     this.mrt = renderer.getMRT();
     if (renderer._clearColor) { this.clear = renderer.getClearColor(new THREE.Color() as never) as unknown as THREE.Color; this.alpha = renderer.getClearAlpha(); }
     this.setting = scene ? SETTING.map(n => this.scene![n]) : [];
+    for (const c of this.tints()) this.air.push(c.r, c.g, c.b);
+    if (scene?.fog) this.air.push(...FOG.map(n => (scene.fog as unknown as Record<string, number>)[n]));
   }
+
+  private tints(): THREE.Color[] { return [this.scene?.background, this.scene?.fog?.color].filter(c => (c as THREE.Color)?.isColor) as THREE.Color[]; }
 
   put() {
     const { renderer, scene, port, cut } = this;
@@ -67,7 +82,21 @@ class RendererState {
     renderer.setMRT(this.mrt as never);
     if (this.clear) renderer.setClearColor(this.clear, this.alpha);
     if (scene) SETTING.forEach((n, i) => { if (scene[n] !== this.setting[i]) (scene as Record<string, unknown>)[n] = this.setting[i]; });
+    let i = 0;
+    for (const c of this.tints()) { c.r = this.air[i++]; c.g = this.air[i++]; c.b = this.air[i++]; }
+    if (scene?.fog) for (const n of FOG) { const v = this.air[i++]; if (v !== undefined) (scene.fog as unknown as Record<string, number>)[n] = v; }
   }
+
+  /** Whether the renderer clears the colours before it draws. */
+  get clears(): boolean {
+    const [auto, color] = this.flags, { scene } = this;
+    return !!auto && color !== false || !!(scene?.background || scene?.backgroundNode);
+  }
+
+  /** Where on the canvas it draws, as shares of its size, and where it clears. */
+  get area(): THREE.Vector4 { return this.share(this.port); }
+  get wiped(): THREE.Vector4 { return this.cuts ? this.share(this.cut) : new THREE.Vector4(0, 0, 1, 1); }
+  private share(v: THREE.Vector4) { const { x, y } = this.size; return new THREE.Vector4(v.x / x, v.y / y, v.z / x, v.w / y); }
 }
 
 /** Where an object stands. The angles are written past their setters, which would work one kind out from the other and
@@ -136,8 +165,8 @@ class Eye {
   }
 }
 
-/** The objects of a scene at one moment. Games switch them on and off between their draws, and put stand-in materials
- *  on them, such as black for everything that does not glow. */
+/** The objects of a scene at one moment. Games switch them on and off between their draws, move the sky to the eye that
+ *  looks, and put stand-in materials on them, such as black for everything that does not glow. */
 class Cast {
   root!: THREE.Object3D;
   /** What is to be seen, or has parts that are, and the material of each. */
@@ -145,22 +174,68 @@ class Cast {
   private readonly materials: unknown[] = [];
   /** What is switched off. What lies below it is not looked at. */
   private readonly hidden: THREE.Object3D[] = [];
+  /** Place, turn and size of each, ten numbers. */
+  private readonly poses: number[] = [];
+  private readonly lights: THREE.Light[] = [];
+  private readonly shine: number[] = [];
 
   /** This runs on every frame of the running game. */
   take(root: THREE.Object3D): this {
     this.root = root;
-    const { shown, materials, hidden } = this;
-    let n = 0, m = 0;
+    const { shown, materials, hidden, poses, lights, shine } = this;
+    let n = 0, m = 0, k = 0, l = 0;
     (function walk(o: THREE.Object3D) {
       if (!o.visible) { hidden[m++] = o; return; }
       shown[n] = o;
       materials[n++] = (o as THREE.Mesh).material;
+      k = poseOf(o, poses, k);
+      if ((o as THREE.Light).isLight) { lights[l] = o as THREE.Light; shineOf(lights[l], shine, 4 * l++); }
       const { children } = o;
       for (let i = 0; i < children.length; i++) walk(children[i]);
     })(root);
     shown.length = materials.length = n;
+    poses.length = k;
     hidden.length = m;
+    lights.length = l;
     return this;
+  }
+
+  /** Lets go of the objects, which the game may have thrown away. */
+  drop() { for (const list of [this.shown, this.materials, this.hidden, this.lights]) list.length = 0; }
+
+  /** The one surface in it, if there is no more than that, and it is simple enough to be a page. */
+  get only(): THREE.Mesh | undefined {
+    if (this.shown.length > 4) return;
+    const all = this.shown.filter(o => (o as THREE.Mesh).isMesh) as THREE.Mesh[];
+    return all.length === 1 && all[0].geometry.attributes.position?.count <= 64 ? all[0] : undefined;
+  }
+
+  /** Puts the objects back where they were, and the lights to what they gave. Returns what takes it back. `world`: for
+   *  somebody who doesn't draw them. The renderer works out by itself where that is in the world. */
+  stand(world = false): () => void {
+    const { shown, poses, lights, shine } = this, moved: { o: THREE.Object3D; now: number[] }[] = [], lit: { light: THREE.Light; now: number[] }[] = [];
+    for (const [i, o] of shown.entries()) {
+      const { position: p, quaternion: q, scale: s } = o as unknown as Record<string, Record<string, number>>, k = i * 10;
+      if (p.x === poses[k] && p.y === poses[k + 1] && p.z === poses[k + 2] && q._x === poses[k + 3] && q._y === poses[k + 4] && q._z === poses[k + 5] && q._w === poses[k + 6]
+        && s.x === poses[k + 7] && s.y === poses[k + 8] && s.z === poses[k + 9]) continue;
+      const now: number[] = [];
+      poseOf(o, now, 0);
+      moved.push({ o, now });
+      setPose(o, poses, k);
+    }
+    for (const [i, light] of lights.entries()) {
+      const now: number[] = [];
+      shineOf(light, now, 0);
+      if (now.every((v, j) => v === shine[4 * i + j])) continue;
+      lit.push({ light, now });
+      setShine(light, shine, 4 * i);
+    }
+    if (world && moved.length) this.root.updateMatrixWorld();
+    return () => {
+      for (const { o, now } of moved) setPose(o, now, 0);
+      for (const { light, now } of lit) setShine(light, now, 0);
+      if (world && moved.length) this.root.updateMatrixWorld();
+    };
   }
 
   /** Makes the objects look like that again. Returns what takes it back. */
@@ -179,6 +254,91 @@ class Cast {
   }
 }
 
+// Past the setters, as in POSE. three.js reads the turn from the quaternion alone.
+function poseOf(o: THREE.Object3D, out: number[], k: number): number {
+  const { position: p, quaternion, scale: s } = o, q = quaternion as unknown as Record<string, number>;
+  out[k] = p.x; out[k + 1] = p.y; out[k + 2] = p.z;
+  out[k + 3] = q._x; out[k + 4] = q._y; out[k + 5] = q._z; out[k + 6] = q._w;
+  out[k + 7] = s.x; out[k + 8] = s.y; out[k + 9] = s.z;
+  return k + 10;
+}
+function setPose(o: THREE.Object3D, from: number[], k: number) {
+  const { position: p, quaternion, scale: s } = o, q = quaternion as unknown as Record<string, number>;
+  p.x = from[k]; p.y = from[k + 1]; p.z = from[k + 2];
+  q._x = from[k + 3]; q._y = from[k + 4]; q._z = from[k + 5]; q._w = from[k + 6];
+  s.x = from[k + 7]; s.y = from[k + 8]; s.z = from[k + 9];
+}
+function shineOf({ intensity, color }: THREE.Light, out: number[], k: number) { out[k] = intensity; out[k + 1] = color.r; out[k + 2] = color.g; out[k + 3] = color.b; }
+function setShine(light: THREE.Light, from: number[], k: number) { light.intensity = from[k]; light.color.r = from[k + 1]; light.color.g = from[k + 2]; light.color.b = from[k + 3]; }
+
+/** Whether a surface covers all of a camera's picture: a page to show something on, and not a thing in the world. */
+export function fills(mesh: THREE.Mesh, camera: THREE.Camera): boolean {
+  const { min, max } = new THREE.Box3().setFromBufferAttribute(mesh.geometry.attributes.position as THREE.BufferAttribute), seen = new THREE.Box2();
+  for (let i = 0; i < 8; i++) {
+    const p = new THREE.Vector3(i & 1 ? max.x : min.x, i & 2 ? max.y : min.y, i & 4 ? max.z : min.z).applyMatrix4(mesh.matrixWorld).project(camera);
+    seen.expandByPoint(new THREE.Vector2(p.x, p.y));
+  }
+  return seen.min.x < -0.99 && seen.min.y < -0.99 && seen.max.x > 0.99 && seen.max.y > 0.99;
+}
+
+type Input = THREE.Node & { value: any };
+/** The numbers and textures that a material's shader reads. */
+const inputs = new WeakMap<object, { version: number; nodes: Set<Input> }>();
+function inputsOf(material: THREE.Material): Set<Input> {
+  let known = inputs.get(material);
+  if (known?.version !== material.version) {
+    // Those inside of TSL functions only turn up when the shader is written. See install().
+    inputs.set(material, known = { version: material.version, nodes: known?.nodes ?? new Set() });
+    const { nodes } = known, seen = new Set<unknown>(), look = (node: any) => {
+      if (!node?.isNode || seen.has(node)) return;
+      seen.add(node);
+      if (node.isUniformNode || node.isTextureNode) nodes.add(node);
+      for (const c of node.getChildren()) look(c);
+    };
+    for (const v of Object.values(material)) look(v);
+  }
+  return known.nodes;
+}
+
+/** A step of post-processing that the game does by itself: one surface over the whole picture. Games use one material for
+ *  several steps, and give it another texture and other numbers for each. */
+class Page {
+  /** The textures it shows. */
+  readonly reads: THREE.Texture[] = [];
+  /** It leaves nothing of what was there. */
+  readonly solid: boolean;
+  private readonly held: { on: any; name: string; value: any; copy?: any }[] = [];
+
+  constructor(mesh: THREE.Mesh) {
+    const material = (Array.isArray(mesh.material) ? mesh.material[0] : mesh.material) as THREE.Material & Record<string, any>;
+    this.solid = !material.transparent && !material.alphaTest && !material.alphaHash && material.colorWrite && (material.blending === THREE.NormalBlending || material.blending === THREE.NoBlending);
+    for (const node of inputsOf(material)) this.hold(node, "value");
+    for (const name of Object.keys(material)) if (name === "opacity" || material[name]?.isTexture || material[name]?.isColor) this.hold(material, name);
+  }
+
+  private hold(on: any, name: string) {
+    const value = on[name];
+    if (value?.isTexture) this.reads.push(value);
+    else if (value && typeof value === "object" && !(value.clone && value.copy)) return;
+    this.held.push({ on, name, value, copy: value?.isTexture ? undefined : value?.clone?.() });
+  }
+
+  /** Gives the material all that back. Returns what takes it away again. */
+  put(): () => void {
+    const back = this.held.map(({ on, name, value, copy }) => {
+      const now = on[name], was = copy && value.clone();
+      if (now !== value) on[name] = value;
+      if (copy) value.copy(copy);
+      return () => { if (was) value.copy(was); if (now !== value) on[name] = now; };
+    });
+    return () => { for (const undo of back.reverse()) undo(); };
+  }
+}
+
+/** For how many pictures after an edit one that goes on from the last is drawn on, so that the edit comes through. */
+const COMES = 60;
+/** How many draws a frame can have. A game that draws without a loop never starts a new one. */
+const DRAWS = 2048;
 /** How long a picture in a texture counts after its last draw, in the game's milliseconds. */
 const LASTS = 1000;
 /** How many frames the game has had. */
@@ -220,17 +380,26 @@ export class Stage {
     return [...this.into].filter(([target]) => !fresh.has(target)).map(([, o]) => o);
   }
 
-  /** The scenes of the last picture, in the order they were drawn. Those without an area went into a texture. A game
-   *  that shows none may show the textures in a way of its own. */
+  /** The scenes of the last picture, in the order they were drawn. Those without an area went into a texture. */
   views(): View[] {
-    const last = this.picture().flatMap(({ shots }) => {
-      // A flat scene in a picture with a deep one is a display on top, whichever of the two its passes draw first.
+    const view = ({ renderer, scene, eye, cast, target }: Shot, area?: THREE.Vector4): View => ({ renderer, scene, camera: eye.still(sizeOf(renderer)), area, target, cast, hidden: [] });
+    const last = this.picture(), all = [...this.older().flatMap(o => o.draws), ...last], canvas: View[] = [];
+    // A flat scene in a picture with a deep one is a display on top, whichever of the two its passes draw first.
+    const order = ({ shots }: Draw) => {
       const flat = (s: Shot) => !!s.eye.camera.isOrthographicCamera && shots.some(o => o.scene !== s.scene && !o.eye.camera.isOrthographicCamera);
       return [...shots.filter(s => !flat(s)), ...shots.filter(flat)];
-    });
-    const whole = last.some(s => s.area) ? undefined : new THREE.Vector4(0, 0, 1, 1);
-    return [...this.older().flatMap(o => o.draws.flatMap(d => d.shots)), ...last].map(({ renderer, scene, eye, cast, area, target }) =>
-      ({ renderer, scene, camera: eye.still(sizeOf(renderer)), area: area ?? whole, target, cast }));
+    };
+    // A page that the game draws by itself shows the scenes in its textures, or in those that made them.
+    const behind = (page: Page, seen = new Set<Draw>()): Shot[] => all.filter(d => d.state.target?.textures.some(t => page.reads.includes(t)) && !seen.has(d) && seen.add(d))
+      .flatMap(d => d.shots.length ? order(d) : d.page ? behind(d.page, seen) : []);
+    for (const d of last) if (!d.state.target) {
+      if (d.wipes) for (const v of canvas) if (v.renderer === d.renderer) v.hidden!.push(d.wipes);
+      const { area } = d.state;
+      canvas.push(...(d.shots.length || !d.page ? order(d) : behind(d.page)).map(s => view(s, area)));
+    }
+    // A game that shows none may show the textures in a way of its own.
+    const whole = canvas.length ? undefined : new THREE.Vector4(0, 0, 1, 1);
+    return [...all.filter(d => d.state.target).flatMap(order).map(s => view(s, whole)), ...canvas];
   }
 
   /** The one that takes up most of the screen. */
@@ -239,12 +408,15 @@ export class Stage {
     return this.views().reduce<View | undefined>((a, b) => a && size(a) >= size(b) ? a : b, undefined);
   }
 
+  private recycle(draws: Draw[] = []) { for (const d of draws) if (this.spare.length < 64) for (const c of d.casts) { c.drop(); this.spare.push(c); } }
+
   /** The draws of the frame that is over become the ones to repeat. */
   newFrame() {
     frames.count++;
+    this.touched.clear();
     if (!this.now.length) return;
-    const { into, spare } = this, at = this.clock.now(), fresh = new Set<THREE.RenderTarget>();
-    for (const d of this.last) if (!d.state.target && spare.length < 8) spare.push(...d.casts);
+    const { into } = this, at = this.clock.now(), fresh = new Set<THREE.RenderTarget>();
+    this.recycle(this.last.filter(d => !d.state.target));
     this.last = this.now;
     this.now = [];
     for (const d of this.last) {
@@ -252,28 +424,57 @@ export class Stage {
       if (!target) continue;
       if (!fresh.has(target)) {
         fresh.add(target);
-        const times = (into.get(target)?.times ?? 0) + 1;
+        const before = into.get(target), times = (before?.times ?? 0) + 1;
+        this.recycle(before?.draws);
         into.delete(target);
         into.set(target, { draws: [], at, times });
       }
       into.get(target)!.draws.push(d);
     }
-    for (const [target, o] of into) if (at - o.at > LASTS || into.size > 16) into.delete(target);
+    for (const [target, o] of into) if (at - o.at > LASTS || into.size > 16 && !fresh.has(target)) { into.delete(target); this.recycle(o.draws); }
   }
 
   redraw() {
     // What was drawn only once, such as a picture for the inventory, is not drawn again: its scene may be empty by now.
-    const older = this.older().filter(o => o.times > 1).flatMap(o => o.draws);
+    const draws = [...this.older().filter(o => o.times > 1).flatMap(o => o.draws), ...this.picture()], held = this.held(draws);
     let failed: { error: unknown } | undefined;
-    for (const draw of [...older, ...this.picture()]) {
+    for (const draw of draws) {
+      if (held.has(draw.state.target!)) continue;
       if (!draw.clears) this.draws++;
       try { this.repeat(draw); } catch (error) { failed ??= { error }; }
     }
+    for (const [scene, left] of this.touched) if (left > 1) this.touched.set(scene, left - 1); else this.touched.delete(scene);
     if (failed) throw failed.error;
   }
 
+  /** Scenes with something in them that an edit has changed, and for how many pictures that counts. */
+  private readonly touched = new Map<THREE.Object3D, number>();
+  touch(scene: THREE.Object3D) { this.touched.set(scene, COMES); }
+
+  /** Textures that go on from what they had: tracks in the snow, water, the trail behind a sword. One more draw would take
+   *  them one step on, and the game has not taken it. They stay as they are, unless an edit has to come through. */
+  private held(draws: Draw[]): Set<THREE.RenderTarget> {
+    const held = new Set<THREE.RenderTarget>(), begun = new Set<THREE.RenderTarget>(), read = new Set<THREE.Texture>(), { touched } = this;
+    for (const { state: { target }, covers, page } of draws) {
+      if (target && !begun.has(target)) {
+        begun.add(target);
+        if (!covers || target.textures.some(t => read.has(t))) held.add(target);
+      }
+      for (const t of page?.reads ?? []) read.add(t);
+    }
+    if (!held.size || !touched.size) return held;
+    const reached = new Set<THREE.Texture>();
+    for (let before = -1; before < reached.size;) {
+      before = reached.size;
+      for (const { state: { target }, shots, page } of draws) {
+        if (target && (shots.some(s => touched.has(s.scene)) || page?.reads.some(t => reached.has(t)))) for (const t of target.textures) reached.add(t);
+      }
+    }
+    return new Set([...held].filter(target => !target.textures.some(t => reached.has(t))));
+  }
+
   /** Repeats a draw with the renderer, the cameras and the objects as they were then, and leaves them as they are now. */
-  private repeat({ renderer, call, state, casts, eyes }: Draw) {
+  private repeat({ renderer, call, state, casts, eyes, page }: Draw) {
     const back: (() => void)[] = [];
     this.replaying = true;
     this.depth++;
@@ -281,7 +482,8 @@ export class Stage {
       const size = sizeOf(renderer), now = new RendererState(renderer, state.scene);
       back.push(() => now.put());
       for (const eye of eyes) { const is = new Eye(eye.camera, size); back.push(() => is.put(size)); eye.put(size); }
-      for (const cast of casts) back.push(cast.put());
+      for (const cast of casts) back.push(cast.stand(), cast.put());
+      if (page) back.push(page.put());
       state.put();
       this.onRedraw();
       call();
@@ -320,9 +522,22 @@ export class Stage {
     // Clearing between two draws is part of the picture, but shows nothing by itself.
     proto.clear = function (this: Renderer, ...what: boolean[]) {
       const call = () => clear.apply(this, what);
-      if (!stage.depth) stage.keep(this, call).clears = true;
+      if (!stage.depth) {
+        const draw = stage.keep(this, call);
+        draw.clears = true;
+        // Only the depth, before something is drawn on top, takes nothing away.
+        if (what[0] === false) { draw.covers = false; draw.wipes = undefined; }
+      }
       return call();
     };
+    for (const { prototype } of [THREE.UniformNode, THREE.TextureNode] as unknown as { prototype: any }[]) {
+      const { generate } = prototype;
+      // three.js counts the parameters: a node with one is written once, whatever it is asked for.
+      prototype.generate = function (builder: { material?: THREE.Material }, output: unknown) {
+        if (builder.material) inputsOf(builder.material).add(this);
+        return generate.call(this, builder, output);
+      };
+    }
     // Post-processing draws a full-screen picture whose passes draw the scene.
     const pipeline = (THREE as any).RenderPipeline?.prototype;
     if (pipeline?.render) {
@@ -335,10 +550,10 @@ export class Stage {
   }
 
   private keep(renderer: Renderer, call: () => void, scene?: THREE.Scene): Draw {
-    const draw: Draw = { renderer, call, state: new RendererState(renderer, scene), casts: [], eyes: [], shots: [] };
+    const state = new RendererState(renderer, scene), draw: Draw = { renderer, call, state, casts: [], eyes: [], shots: [], covers: !scene || state.clears };
+    if (draw.covers && !state.target) draw.wipes = state.wiped;
     this.now.push(draw);
-    // A game that draws without a loop never starts a new frame.
-    if (this.now.length > 64) this.now.splice(0, 32);
+    if (this.now.length > DRAWS) this.now.splice(0, DRAWS / 2);
     return draw;
   }
 
@@ -352,8 +567,7 @@ export class Stage {
 
   /** Notes how the objects and the camera of the open draw stand right before they are drawn. */
   private shoot(renderer: Renderer, root: THREE.Object3D, camera: THREE.Camera) {
-    // A step of post-processing fills the canvas in the end, wherever it draws to.
-    const draw = this.open!, pass = this.depth > 0, target = renderer.getRenderTarget() ?? undefined, size = sizeOf(renderer);
+    const draw = this.open!, pass = this.depth > 0, size = sizeOf(renderer);
     let cast = draw.casts.find(c => c.root === root);
     if (!cast) {
       // The step before has left the edits' own materials on.
@@ -363,9 +577,16 @@ export class Stage {
     camera.updateWorldMatrix(true, false);
     const eye = new Eye(camera, size, pass);
     if (!draw.eyes.some(e => e.camera === camera)) draw.eyes.push(eye);
+    const { state } = draw, only = pass ? undefined : (root as THREE.Mesh).isMesh ? root as THREE.Mesh : (camera as THREE.OrthographicCamera).isOrthographicCamera ? cast.only : undefined;
+    if (only) only.updateWorldMatrix(true, false);
+    if (only && (only === root || fills(only, camera))) {
+      const { solid } = draw.page = new Page(only), clears = !!renderer.autoClear && renderer.autoClearColor !== false;
+      draw.covers = solid || state.clears && (clears || root !== only);
+      draw.wipes = state.target || !draw.covers ? undefined : clears ? state.wiped : state.area;
+    }
     if (!(root as THREE.Scene).isScene) return;
-    const p = renderer.getViewport(new THREE.Vector4()), area = pass || !target ? new THREE.Vector4(p.x / size.x, p.y / size.y, p.z / size.x, p.w / size.y) : undefined;
-    draw.shots.push({ renderer, scene: root as THREE.Scene, eye, cast, area, target });
+    // The steps of post-processing draw into textures of their own. The one that counts is where the last one draws to.
+    draw.shots.push({ renderer, scene: root as THREE.Scene, eye, cast, target: (pass && state.target || renderer.getRenderTarget()) ?? undefined });
     this.onDraw(root as THREE.Scene);
   }
 

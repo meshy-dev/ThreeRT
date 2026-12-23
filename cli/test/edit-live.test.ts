@@ -198,7 +198,8 @@ test("notes written without waiting apply in order, and another object's note do
   const { plan } = hand({ moss: MOSS, less: { change: [{ step: "cover1", amount: 0.3 }] }, red: { add: [{ op: "recolor", color: "#c02020" }] } }), over: string[] = [];
   const s = await play(yard, { close() {}, async plan(ask, on) {
     if (ask.note === "less") assert.equal(ask.store.get(ask.key).steps.length, 1, "the model hears of the moss");
-    if (ask.note === "moss") await new Promise(r => setTimeout(r, 600));
+    // The answer for the rock takes until the one for the lantern is there.
+    for (let i = 0; ask.note === "moss" && !over.length && i < 200; i++) await new Promise(r => setTimeout(r, 50));
     return plan(ask, on);
   } });
   await drawn(s);

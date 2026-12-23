@@ -30,7 +30,7 @@ export class LiveEdit {
   readonly clock = new Clock();
   readonly tracker = new Tracker();
   readonly swapper = new Swapper(this.tracker);
-  readonly colliders = new Colliders();
+  readonly colliders = new Colliders(g => this.tracker.original(g));
   readonly stage = new Stage(this.clock);
   readonly link = new Link();
   readonly picker = new Picker(this.tracker, this.swapper);
@@ -47,7 +47,7 @@ export class LiveEdit {
   private waiting: Waiting[] = [];
   private slide?: { key: string; step: string; param: string; value: number; done: boolean; at: number };
   /** `set` messages the tool has not confirmed yet. Its older answers must not undo a newer drag. */
-  private unconfirmed = 0;
+  private readonly unconfirmed = new Map<string, number>();
   private followed = 0;
   private driver?: Driver;
   /** How long slider changes took to reach the screen, in ms, and where the time went. */
@@ -58,7 +58,8 @@ export class LiveEdit {
     const { clock, tracker, link } = this;
     tracker.install(Tracker.listen());
     tracker.onLoaded = m => this.swapper.prepare(m);
-    tracker.onCopy = c => { if (this.states.get(c.asset.key)?.steps.length) this.swapper.waiting.add(c); };
+    // Also one that the game makes around the edited shape of another.
+    tracker.onCopy = c => { if (this.states.get(c.asset.key)?.steps.length || [...c.meshes.values()].some(r => { const g = r.deref()?.geometry; return g && tracker.original(g) !== g; })) this.swapper.waiting.add(c); };
     this.swapper.onShape = list => this.reshape(list);
     for (const m of modules.physics ?? []) this.colliders.watch(m);
     this.stage.install();
@@ -77,6 +78,7 @@ export class LiveEdit {
     clock.onFrame = () => {
       this.stage.newFrame();
       for (const asset of this.swapper.restless(clock.now())) this.again(asset);
+      this.colliders.meet(() => this.swapper.edited());
       this.tick();
     };
     // The tool has left its first message before it started the game.
@@ -98,7 +100,7 @@ export class LiveEdit {
     if (!this.panel.root.isConnected) document.body.appendChild(this.panel.root);
     this.settle();
     if (this.slide) this.applySlide();
-    else if (this.clock.paused) for (const asset of this.late) this.again(asset, true);
+    else if (this.clock.paused) for (const asset of [...this.late]) this.again(asset, true);
     this.link.poll();
     this.driver?.frame();
   }
@@ -133,6 +135,8 @@ export class LiveEdit {
     if (this.clock.paused) return;
     this.clock.pause();
     this.input.pause();
+    this.colliders.meet(() => this.swapper.edited());
+    this.report("unfit", [...this.swapper.unfit.keys()].filter(a => this.states.get(a.key)?.steps.length).map(a => `The saved edit of ${a.name} does not show: the game has given it another shape.`));
     this.report("lost", this.tracker.missing().map(key => `The saved edit of ${key.replace(/^code:|-\w+$/g, "")} is not in this picture: no object here looks like the one it was made for.`));
     this.draw();
   }
@@ -146,7 +150,7 @@ export class LiveEdit {
   async resume() {
     if (!this.clock.paused) return;
     this.tidySlide();
-    for (const asset of this.late) this.again(asset);
+    for (const asset of [...this.late]) this.again(asset);
     await this.input.resume();
     this.panel.freshInput();
     this.selected = undefined; this.mark = undefined; this.error = undefined;
@@ -176,7 +180,7 @@ export class LiveEdit {
     this.pickedAt = epoch();
     if (typeof found === "string") { this.error = found; this.selected = undefined; this.mark = undefined; }
     else {
-      this.error = undefined; this.selected = found; this.mark = { x, y }; this.all = false;
+      this.error = undefined; this.selected = found; this.mark = { x, y }; this.all = false; found.copy.claimed = true;
       if (found.made) this.link.send({ t: "made", key: found.asset.key, name: found.asset.name, glb: found.made });
       this.link.send({ t: "picked", key: found.asset.key, copy: found.copy.id, clicked: found.clicked, at: this.pickedAt });
       this.sendCopies(found);
@@ -234,7 +238,11 @@ export class LiveEdit {
 
   private receive(m: ToGame & { t: "state" }) {
     const received = epoch(), { state, note } = m, before = this.states.get(state.key);
-    if (m.from === "set" && --this.unconfirmed > 0) return;
+    if (m.from === "set") {
+      const left = (this.unconfirmed.get(state.key) ?? 1) - 1;
+      this.unconfirmed.set(state.key, left);
+      if (left > 0) return;
+    }
     if (state.made) this.tracker.wanted.set(state.key, fromBase64(state.made));
     const row = this.rows.find(r => r.id === note);
     this.followed = 0;
@@ -251,6 +259,8 @@ export class LiveEdit {
       this.waiting.push({ key: state.key, note, received, applied: epoch(), build, draws: this.stage.draws, tries: 0 });
     }
     this.states.set(state.key, state);
+    // An answer to `set` also follows one that has failed.
+    if (changed && m.from !== "set") this.error = undefined;
     if (row) {
       const lines = [m.said, m.cannot && `Not done: ${m.cannot}`, ...m.warnings ?? [], ...notes];
       row.status = lines.filter(Boolean).join(" ") || "Done";
@@ -270,6 +280,7 @@ export class LiveEdit {
     return this.tracker.silently(() => {
       const change = this.swapper.prepareChange(asset, steps, this.selected?.copy, () => !!how.quick && realNow() - from > SOON), build = realNow() - from;
       change.show(how.drawing);
+      if (this.clock.paused) for (const c of change.models.keys()) { let o: THREE.Object3D | null | undefined = c.meshes.values().next().value?.deref(); while (o?.parent) o = o.parent; if ((o as THREE.Scene)?.isScene) this.stage.touch(o!); }
       if (change.late) this.late.add(asset); else this.late.delete(asset);
       return { build, notes: [...change.notes, ...this.troubles.splice(0)] };
     });
@@ -332,8 +343,9 @@ export class LiveEdit {
         const started = epoch(), { build } = this.show(asset, steps, { quick: this.clock.paused });
         this.waiting.push({ key: "", received: s.at, started, applied: epoch(), build, draws: this.stage.draws, tries: 0 });
         this.states.set(s.key, { ...state, steps });
+        this.error = undefined;
       }
-      if (s.done) { this.unconfirmed++; this.link.send({ t: "set", key: s.key, step: s.step, param: s.param, value: s.value, at: s.at }); this.unsent = undefined; }
+      if (s.done) { this.unconfirmed.set(s.key, (this.unconfirmed.get(s.key) ?? 0) + 1); this.link.send({ t: "set", key: s.key, step: s.step, param: s.param, value: s.value, at: s.at }); this.unsent = undefined; }
     } catch (e) { this.error = (e as Error).message; this.unsent = unsent; }
     if (!this.unsent) this.follow();
     this.draw();

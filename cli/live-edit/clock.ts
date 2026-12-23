@@ -36,6 +36,8 @@ export class Clock {
   private driving = false;
   private timers = new Map<number, Timer>();
   private queue = new Map<number, FrameRequestCallback>();
+  /** Those whose turn it is in this frame. */
+  private due = new Map<number, FrameRequestCallback>();
   private next = 1;
   private wake = Infinity;
   private readonly started = RealDate.now() - realNow();
@@ -133,9 +135,10 @@ export class Clock {
       if (!this.paused && !this.resuming && !this.queue.size) return this.begin(at);
       const now = this.frame(at);
       if (!this.paused) {
-        const callbacks = this.queue;
+        this.due = this.queue;
         this.queue = new Map();
-        for (const fn of callbacks.values()) try { fn(now); } catch (e) { console.error(e); }
+        // One of them can call off another.
+        for (const fn of this.due.values()) try { fn(now); } catch (e) { console.error(e); }
       }
     });
   }
@@ -163,7 +166,7 @@ export class Clock {
         clock.drive();
         return id;
       },
-      cancelAnimationFrame: (id: number) => { clock.queue.delete(id); },
+      cancelAnimationFrame: (id: number) => { clock.queue.delete(id); clock.due.delete(id); },
       requestIdleCallback: (fn: Callback) => clock.addTimer(() => fn({ didTimeout: false, timeRemaining: () => 8 }), 1, [], false),
       cancelIdleCallback: clear,
       // three.js draws from the global Math.random for the ids of its objects, so an edit would shift the game's numbers.

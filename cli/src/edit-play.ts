@@ -148,7 +148,11 @@ export class Session extends EventEmitter {
   }
 
   private receive(m: ToTool) {
-    try { this.handle(m); } catch (e) { this.send({ t: "failed", note: "note" in m ? m.note : undefined, message: (e as Error).message }); }
+    try { this.handle(m); } catch (e) {
+      this.send({ t: "failed", note: "note" in m ? m.note : undefined, message: (e as Error).message });
+      // The game shows a slider's value before it is saved. It has to show what is saved.
+      if (m.t === "set") try { this.answer(m.key, { from: "set" }); } catch { /* It has just been told that this file can't be read. */ }
+    }
     this.emit(m.t, m);
   }
 

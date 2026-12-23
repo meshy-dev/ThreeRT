@@ -53,13 +53,15 @@ plan with a field it does not know.
   GLB files are generated into `.threert/edit/`.
 - **Pause** ([clock.ts](clock.ts), [stage.ts](stage.ts)). The builder rewrites `performance.now`, `Date`, timers,
   `requestAnimationFrame` and `Math.random` in the game's own source, and in the parts of three.js that measure time, to
-  names that belong to the game's clock. While the clock stands still, the last frame's draw calls are repeated, so edits
-  show with shadows and reflections. Keys and clicks stay with the panel, and a locked pointer is let go. On resume the
-  clock goes on from the same millisecond.
-- **Which object** ([track.ts](track.ts), [pick.ts](pick.ts)). `GLTFLoader` is caught as three.js announces it. Its meshes
-  carry a tag that survives `clone()`. Copies are named by the order they come to be, such as `rock#2`. A mesh made in
-  code, or a GLB that the game parses from bytes of its own, gets a file in the project on its first edit. A click goes
-  through post-processing, and through a surface that shows the picture of another scene.
+  names that belong to the game's clock. While the clock stands still, the last frame's draw calls are repeated, each
+  with the camera, places, lights and materials it had, so edits show with shadows and reflections. Keys and clicks stay
+  with the panel, and a locked pointer is let go. On resume the clock goes on from the same millisecond.
+- **Which object** ([track.ts](track.ts), [pick.ts](pick.ts)). `GLTFLoader` is caught as three.js announces it. Its
+  meshes carry a tag that survives `clone()`. Copies are named by the order they come to be, such as `rock#2`. One that
+  appears where an earlier one first stood, after that one has left the screen, has its name: a level that starts again
+  keeps the edits of single copies. A mesh made in code, or a GLB that the game parses from bytes of its own, gets a
+  file in the project on its first edit. A click goes through post-processing, and through a surface that shows the
+  picture of another scene.
 - **Swap** ([swap.ts](swap.ts)). The game keeps its own meshes. They get a new geometry with the same attributes and
   formats, so nothing has to compile, and undo gives them back the very buffers they had. Buffers that an edit leaves
   alone are shared, and an edit of the look alone leaves the geometry as it is. Only the first paint on objects without
@@ -69,8 +71,9 @@ plan with a field it does not know.
   An animated object that is scaled keeps its skeleton: the scale sits above the top bones, in the game and in the saved
   GLB, and the clip plays on. Copies with looks of their own are worked out one by one, the clicked one first. While
   a slider is dragged the others follow when there is time.
-- **Colliders** ([physics.ts](physics.ts)). Rapier colliders that were made from an object's surface or box follow its new
-  shape once a slider is let go. The body keeps its place and speed.
+- **Colliders** ([physics.ts](physics.ts)). Rapier colliders that were made from an object's surface or box follow its
+  new shape once a slider is let go. The body keeps its place and speed. New colliders, and sizes that the game sets
+  later, are fitted to the edit within three frames.
 - **Notes** ([edit-llm.ts](../src/edit-llm.ts)). One call per note. The model gets the catalogue, a short description of
   the object made by code, and the note. Its answer goes through the same validator as a plan from the command line. A
   plan that is refused goes back once with the reason. The operations are applied as soon as they have arrived; the
@@ -119,10 +122,21 @@ The notes and how they are judged are in [notes/](notes/README.md), the measurem
 - “Wider” works on both horizontal directions: an object that is made twice as wide is twice as deep as well.
 - All instances of an `InstancedMesh` change together. The panel says how many there are.
 - Copies are told apart by the order in which the game makes them. In a game that makes them in another order every time,
-  an edit of “only this one” can return on another copy after a restart. An edit of all copies is not affected. When a
-  level is thrown away and built again, its copies get the numbers of the old ones.
+  an edit of “only this one” can return on another copy after a restart. An edit of all copies is not affected. A level
+  that is built again with its objects in other places has new copies, without the edits of single ones. And an enemy that
+  appears where an edited one first stood, after that has gone, counts as the same one.
 - A screen in the game's world that the game has not redrawn for a second counts as a plain surface: a click picks the
   screen, and an edit shows on it when the game draws it again.
+- Textures that a game draws on from frame to frame, such as tracks in snow or water, stand still during a pause. If an
+  edited object is drawn into one, it goes on for 60 pictures after the edit so that the edit shows, and a trail in it
+  fades. The after-image effect of three.js always fades during a pause.
+- What a game changes between two draws of one frame is repeated for places, visibility, materials, lights, fog and
+  background, and for the textures and numbers of a full-screen step. Other values, such as a uniform in the world, have
+  their last value in both.
+- Shadows with `autoUpdate = false` keep the object's old shape until the game draws them again.
+- With an `ArrayCamera` a click finds nothing.
+- When macOS resets the graphics processor, as it does when it is overloaded, the desktop host can lose a picture, stop
+  answering or end. That also happens without live edit. Edits are saved by then.
 - Scaling a machine with moving parts scales every part where it is. Its hinges stay, so moving parts can shift. The
   answer warns of it.
 - Files that use `import.meta.url` are built without the game's `tsconfig.json`, in ordinary builds too.

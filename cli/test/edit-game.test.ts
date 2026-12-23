@@ -20,7 +20,7 @@ tracker.onCopy = (c: any) => { copies.push(c); if (saved) swapper.waiting.add(c)
 const parse = (bytes: Uint8Array | string, loader = new GLTFLoader()): Promise<any> => new Promise((done, fail) => loader.parse(typeof bytes === "string" ? bytes : bytes.slice().buffer, "", done, fail));
 /** A game's scene with a freshly loaded file. `edits`: what an earlier session has left. */
 async function game(name: string, edits?: Step[]) {
-  copies = []; saved = edits; tracker.assets.clear(); swapper.shown.clear();
+  copies = []; saved = edits; tracker.assets.clear(); swapper.shown.clear(); swapper.unfit.clear();
   const gltf = await parse(bytesOf(name), Object.assign(new GLTFLoader(), { liveEditURL: `http://game/assets/${name}.glb` })), scene = new THREE.Scene();
   return { gltf, scene, root: gltf.scene, mesh: gltf.scene.getObjectByProperty("isMesh", true) };
 }
@@ -525,13 +525,13 @@ test("colliders far from every copy are passed over, and those that are gone are
   const rocks = Array.from({ length: 40 }, (_, i) => { const m = new THREE.Mesh(geometry); m.position.set(i * 4, 0, 0); return { id: `rock#${i + 1}`, meshes: new Map([["0/0", new WeakRef(m)]]), mesh: m }; });
   for (const { mesh } of rocks) world.createCollider(R.ColliderDesc.ball(1).setTranslation(mesh.position.x, 0, 0));
   for (let i = 0; i < 400; i++) world.createCollider(R.ColliderDesc.cuboid(1, 1, 1).setTranslation(i, 50, 0));
-  let looks = 0;
-  const { boxTie } = colliders;
-  colliders.boxTie = function (...a: unknown[]) { looks++; return boxTie.apply(this, a); };
+  let reads = 0;
+  const { getX, count } = geometry.attributes.position;
+  geometry.attributes.position.getX = function (i: number) { reads++; return getX.call(this, i); };
   const big = geometry.clone().scale(1, 2, 1), before = new Map(rocks.map(r => [r.mesh, geometry]));
   for (const { mesh } of rocks) mesh.geometry = big;
   assert.equal(colliders.follow(rocks, before, rocks), 40);
-  assert.ok(looks <= 80, `${looks} close looks at 440 colliders and 40 copies`);
+  assert.ok(reads > 0 && reads <= 80 * count, `${reads / count} close looks at 440 colliders and 40 copies`);
 });
 
 test("the trimesh of flat ground follows an edit that raises it", async () => {
@@ -551,6 +551,93 @@ test("the trimesh of flat ground follows an edit that raises it", async () => {
   world.step();
   const shape = [...(world as any).colliders.getAll()][0].shape.vertices;
   near(shape[4], Math.sin(1), "a point of the collider");
+});
+
+/** The game's collision shapes, followed as the tool does it: after an edit, and at the start of every frame. */
+async function physics() {
+  const R: any = rapier.default ?? rapier, colliders = new Colliders((g: any) => tracker.original(g));
+  await R.init();
+  colliders.watch(R);
+  swapper.onShape = (list: { mesh: any; before: any }[]) => {
+    const { asset } = tracker.tag(list[0].mesh).copy;
+    colliders.follow([...new Set(list.map(l => tracker.tag(l.mesh).copy))], new Map(list.map(l => [l.mesh, l.before])), asset.copies);
+  };
+  const height = (c: any) => c.shape.vertices ? new THREE.Box3().setFromArray(c.shape.vertices).getSize(new THREE.Vector3()).y : 2 * (c.halfExtents()?.y ?? c.radius());
+  return { R, world: new R.World({ x: 0, y: 0, z: 0 }), height, frame: (scene: any) => { colliders.meet(() => swapper.edited()); draw(scene); } };
+}
+const tall = (mesh: any) => { const b = new THREE.Box3().setFromObject(mesh, true); return b.max.y - b.min.y; };
+
+test("the colliders of objects that come after an edit, and those that the game resizes, have the size of what is on screen", async () => {
+  const { R, world, height, frame } = await physics(), { root, scene, mesh } = await game("crate", []), size = new THREE.Box3().setFromObject(root).getSize(new THREE.Vector3()), { asset } = tracker.tag(mesh);
+  const crates: { o: any; c: any }[] = [], same = (what: string, by = 1) => { world.step(); for (const [i, { o, c }] of crates.entries()) near(height(c), tall(o) * by, `${what}, crate ${i}`); };
+  // The file itself stands where the first crate does, and is in no scene.
+  const spawn = (x: number, [a, b, d] = size.toArray()) => { const o = root.clone(); o.position.x = x; scene.add(o); const body = world.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(x, b / 2, 0)); crates.push({ o, c: world.createCollider(R.ColliderDesc.cuboid(a / 2, b / 2, d / 2), body) }); };
+  spawn(0); spawn(3); frame(scene);
+  saved = TALL; show(asset, TALL); same("edited");
+  spawn(6); for (let i = 0; i < 3; i++) frame(scene);
+  same("one made later");
+  near(height(crates[2].c), 2 * size.y, "twice as tall");
+  // Crushed to half its height.
+  for (const { o, c } of crates) { const h = c.halfExtents(); o.scale.y = 0.5; c.setHalfExtents({ x: h.x, y: h.y / 2, z: h.z }); }
+  frame(scene); same("crushed");
+  saved = []; show(asset, []); same("undone");
+  near(height(crates[0].c), size.y / 2, "still crushed");
+  // An edit of the first one alone. One that is made later doesn't have it.
+  const { copy } = tracker.tag(crates[0].o.getObjectByProperty("isMesh", true));
+  saved = plan([{ op: "scale", height: 2 }], [copy.id]); show(asset, saved);
+  spawn(9, [size.x, size.y, size.z]); for (let i = 0; i < 3; i++) frame(scene);
+  same("only the first");
+  assert.ok(Math.abs(tall(crates[3].o) - size.y) < 1e-3);
+  swapper.onShape = () => {};
+});
+
+test("every instance and every object in one file has its own collider", async () => {
+  const { R, world, height, frame } = await physics(), { root, scene, mesh } = await game("rock", []), { asset } = tracker.tag(mesh), { geometry } = mesh;
+  const many = new THREE.InstancedMesh(geometry, mesh.material, 5), points = geometry.attributes.position.array.slice(), hulls = Array.from({ length: 5 }, (_, i) => { many.setMatrixAt(i, new THREE.Matrix4().makeTranslation(i * 4, 0, 0)); return world.createCollider(R.ColliderDesc.convexHull(points).setTranslation(i * 4, 0, 0)); });
+  void root; scene.add(many); frame(scene);
+  const was = height(hulls[0]);
+  saved = TALL; show(asset, TALL); world.step();
+  for (const [i, c] of hulls.entries()) near(height(c), was * 2, `instance ${i}`, 0.01);
+  const kit = await game("lantern", []), parts = ["Base", "Post", "Lamp", "Cap"].map(n => kit.root.getObjectByName(n)); kit.scene.add(kit.root);
+  parts.forEach((m, i) => { m.position.x = i * 4; }); kit.scene.updateMatrixWorld(true);
+  const boxes = parts.map(m => { const b = new THREE.Box3().setFromObject(m), s = b.getSize(new THREE.Vector3()), c = b.getCenter(new THREE.Vector3()); return world.createCollider(R.ColliderDesc.cuboid(s.x / 2, s.y / 2, s.z / 2).setTranslation(c.x, c.y, c.z)); });
+  frame(kit.scene);
+  const post = tall(parts[1]);
+  saved = applyPlan([], { add: [{ op: "scale", height: 1.5, part: "Post" }] }, ["Base", "Post", "Lamp", "Cap"]); show(tracker.tag(parts[1]).asset, saved); world.step();
+  near(tall(parts[1]), post * 1.5, "the post on screen");
+  parts.forEach((m, i) => near(height(boxes[i]), tall(m), m.name));
+  swapper.onShape = () => {};
+});
+
+test("a saved edit waits for the shape that it was made for", async () => {
+  const { scene, mesh } = await game("rock", TALL), { asset } = tracker.tag(mesh), grown = mesh.geometry, high = top(mesh), young = new THREE.ConeGeometry(0.1, 0.2);
+  mesh.geometry = young; scene.add(mesh);
+  draw(scene); draw(scene);
+  assert.deepEqual([mesh.geometry, [...swapper.unfit.keys()]], [young, [asset]], "the panel can say so");
+  mesh.geometry = grown; draw(scene);
+  near(top(mesh), high * 2, "grown");
+  assert.equal(swapper.unfit.size, 0);
+  // One that never fits is not tried for ever.
+  mesh.geometry = young; swapper.shown.clear();
+  let tries = 0;
+  for (let i = 0; i < 60; i++) { mesh.geometry = new THREE.ConeGeometry(0.1, 0.2); tries += swapper.disturbed().size; try { show(asset, TALL); } catch { /* It does not fit. */ } }
+  assert.ok(tries <= 21, `${tries} tries`);
+  swapper.unfit.clear();
+});
+
+test("bullets with a geometry each leave no edited shapes behind", async () => {
+  const { root, scene, mesh } = await game("crate", TALL), { asset } = tracker.tag(mesh); scene.add(root); draw(scene);
+  const meshes = tracker.meshes, alive = new Set<any>([mesh]);
+  // What the game has let go of is gone at once here.
+  tracker.meshes = function* () { yield* alive; };
+  let most = 0;
+  for (let i = 0; i < 700; i++) {
+    const bullet = new THREE.Mesh(mesh.geometry.clone(), mesh.material); scene.add(bullet); alive.add(bullet); draw(scene);
+    scene.remove(bullet); alive.delete(bullet); asset.copies = asset.copies.filter((c: any) => [...c.meshes.values()].some((r: any) => alive.has(r.deref())));
+    most = Math.max(most, ...[...swapper.built.values()].map((b: any) => b.geometries.size));
+  }
+  tracker.meshes = meshes;
+  assert.ok(most <= 256, `${most} shapes kept`);
 });
 
 // ---------------------------------------------------------------------------------------------- what is drawn
@@ -578,7 +665,7 @@ test("a paused picture repeats every draw as the game made it", () => {
   world.name = "world"; map.name = "map";
   world.add(ball, box);
   const frame = () => {
-    ball.visible = false; r.setRenderTarget({ name: "cube" }, 3); r.render(world, camera); r.setRenderTarget(null); ball.visible = true;
+    r.autoClear = true; ball.visible = false; r.setRenderTarget({ name: "cube", textures: [] }, 3); r.render(world, camera); r.setRenderTarget(null); ball.visible = true;
     r.autoClear = false; r.clear(true, true, true); r.render(world, camera); r.clear(false, true, false);
     r.setScissorTest(true); r.setViewport(600, 0, 200, 200); r.render(map, camera); r.setScissorTest(false); r.setViewport(0, 0, 800, 600);
   };

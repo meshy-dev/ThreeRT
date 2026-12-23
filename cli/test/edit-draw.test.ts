@@ -8,7 +8,7 @@ import { bytesOf } from "./edit-samples.ts";
 Object.assign(globalThis, { self: globalThis, location: { href: "http://game/index.html" }, requestAnimationFrame: () => 0 });
 const load = (name: string): Promise<any> => import(name);
 const [{ Tracker }, { Swapper }, { Stage }, { Clock }, { Picker }] = await Promise.all(["track", "swap", "stage", "clock", "pick"].map(n => load(`../live-edit/${n}.ts`)));
-const THREE = await load("three/webgpu"), { texture, screenUV, uv, mix, color } = await load("three/tsl"), { GLTFLoader } = await load("three/addons/loaders/GLTFLoader.js");
+const THREE = await load("three/webgpu"), { texture, screenUV, uv, mix, color, uniform, vec4, Fn } = await load("three/tsl"), { GLTFLoader } = await load("three/addons/loaders/GLTFLoader.js");
 
 const tracker = new Tracker(), swapper = new Swapper(tracker), clock = new Clock(), stage = new Stage(clock), picker = new Picker(tracker, swapper);
 tracker.install(Tracker.listen());
@@ -141,12 +141,115 @@ test("post-processing is repeated as a whole, with what each pass saw", () => {
   back();
 });
 
+test("things that the game moves or lights anew between two draws stand in each as they did", () => {
+  const r = fresh(), scene = world(), camera = eye(), sky = thing(scene, "sky"), lamp = new THREE.PointLight("#ffffff", 1), seen: unknown[] = [];
+  scene.add(lamp); scene.background = new THREE.Color("#102030"); scene.fog = new THREE.Fog("#ffffff", 1, 9);
+  sky.onBeforeRender = () => { sky.updateWorldMatrix(true, false); seen.push([sky.matrixWorld.elements.join(), lamp.intensity, lamp.color.getHex(), scene.background.getHex(), scene.fog.far]); };
+  const draws = () => { for (const x of [-3, 3]) { camera.position.x = sky.position.x = x; sky.rotation.y = x; sky.scale.setScalar(9 + x); lamp.intensity = x + 4; lamp.color.set(x + 9); scene.background.set(x + 20); scene.fog.far = x + 30; r.render(scene, camera); } };
+  frame(draws); seen.length = 0; frame(draws);
+  const first = seen.splice(0);
+  // The body goes back to where the physics have it.
+  sky.position.set(7, 7, 7); sky.rotation.y = 1; lamp.intensity = 100;
+  const left = JSON.stringify([sky.position, sky.quaternion, sky.rotation, sky.scale, lamp, scene.background, scene.fog]);
+  stage.newFrame(); stage.redraw();
+  assert.deepEqual(seen.splice(0), first);
+  assert.equal(JSON.stringify([sky.position, sky.quaternion, sky.rotation, sky.scale, lamp, scene.background, scene.fog]), left);
+  // A click finds it where it was drawn, and not where it is.
+  sky.onBeforeRender = () => {}; sky.scale.setScalar(1); sky.rotation.y = 0;
+  frame(() => { camera.position.x = 0; sky.position.set(0, 0, 0); r.render(scene, camera); sky.position.set(50, 0, 0); }); stage.newFrame();
+  const found = picker.pick(stage.views(), 400, 300);
+  assert.deepEqual([found.mesh?.name, found.clicked?.size, sky.position.x], ["sky", [1, 1, 1], 50]);
+});
+
+test("one material for several steps has the numbers and textures of each", () => {
+  const r = fresh(), scene = world(), camera = eye(), [a, b] = ["a", "b"].map(name => Object.assign(new THREE.RenderTarget(8, 8), { name })), from = texture(a.texture), by = uniform(new THREE.Vector2()), hidden = uniform(0);
+  const quad = new THREE.QuadMesh(new THREE.MeshBasicNodeMaterial()), seen: unknown[] = [];
+  thing(scene, "ball"); quad.name = "blur"; quad.material.colorNode = Fn(() => vec4(hidden))().add(from.sample(uv().add(by)));
+  // The shader's writer meets what is inside a function.
+  const write = () => { try { hidden.generate({ material: quad.material }); } catch { /* It has no real shader to write. */ } };
+  quad.onBeforeRender = () => { write(); seen.push([from.value.uuid, by.value.x, hidden.value]); };
+  const draws = () => {
+    r.setRenderTarget(a); r.render(scene, camera);
+    from.value = a.texture; by.value.set(1, 0); hidden.value = 1; r.setRenderTarget(b); quad.render(r);
+    from.value = b.texture; by.value.set(2, 0); hidden.value = 2; r.setRenderTarget(null); quad.render(r);
+  };
+  frame(draws); seen.length = 0; frame(draws);
+  const first = seen.splice(0);
+  by.value.set(9, 9); hidden.value = 9;
+  stage.newFrame(); stage.redraw();
+  assert.deepEqual([seen, from.value === b.texture, by.value.x, hidden.value], [first, true, 9, 9]);
+  // The world is only in textures. A click finds it, also when the game draws a display over it.
+  assert.equal(picker.pick(stage.views(), 400, 300).mesh.name, "ball");
+  const hud = world("hud"), flat = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 10);
+  thing(hud, "badge", 0.8, -1, 0.2);
+  frame(() => { draws(); r.autoClear = false; r.render(hud, flat); r.autoClear = true; }); stage.newFrame();
+  assert.deepEqual([[400, 300], [720, 300]].map(([x, y]) => picker.pick(stage.views(), x, y).mesh?.name), ["ball", "badge"]);
+});
+
+test("a texture that goes on from what it had is left alone, until an edit has to come through", () => {
+  const r = fresh(), scene = world(), camera = eye(), tracks = new THREE.RenderTarget(8, 8), marks = world("marks"), [a, b] = [0, 1].map(() => new THREE.RenderTarget(8, 8));
+  const step = (from: any, name: string) => Object.assign(new THREE.QuadMesh(Object.assign(new THREE.MeshBasicNodeMaterial(), { colorNode: texture(from.texture) })), { name }), there = step(a, "there"), back = step(b, "back"), trail = new THREE.RenderTarget(8, 8);
+  const veil = Object.assign(new THREE.QuadMesh(new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.1 })), { name: "veil" }), show = step(trail, "show"), hero = world("hero");
+  thing(marks, "wheel"); thing(hero, "sword"); thing(scene, "ground");
+  frame(() => { for (let i = 0; i < 2; i++) r.clear(); });
+  const draws = () => {
+    r.autoClear = false; r.setRenderTarget(tracks); r.render(marks, camera); r.setRenderTarget(trail); veil.render(r); r.render(hero, camera); r.autoClear = true;
+    // Water: two steps, from one texture into the other and back.
+    r.setRenderTarget(b); there.render(r); r.setRenderTarget(a); back.render(r); r.setRenderTarget(null); r.render(scene, camera); r.autoClear = false; show.render(r); r.autoClear = true;
+  };
+  for (let i = 0; i < 3; i++) frame(draws);
+  stage.newFrame();
+  const drawn = () => { log = []; stage.redraw(); return log.map((l: any) => l[0]); };
+  assert.deepEqual(drawn(), ["there", "world", "show"], "the first step is the same however often it is made");
+  stage.touch(hero);
+  assert.deepEqual(drawn(), ["veil", "hero", "there", "world", "show"]);
+  for (let i = 0; i < 80; i++) drawn();
+  assert.deepEqual(drawn(), ["there", "world", "show"]);
+  stage.touch(marks);
+  assert.deepEqual(drawn(), ["marks", "there", "world", "show"]);
+});
+
+test("a frame can have very many draws", () => {
+  const r = fresh(), slots = Array.from({ length: 150 }, (_, i) => world(`slot${i}`)), camera = eye();
+  for (const s of slots) thing(s, s.name);
+  frame(() => slots.forEach((s, i) => { r.setViewport(i, 0, 1, 1); r.render(s, camera); })); r.setViewport(0, 0, 800, 600);
+  stage.newFrame(); log = []; stage.redraw();
+  assert.equal(log.length, 150);
+});
+
 // ------------------------------------------------------------------------------------------------ clicks
+
+test("what a map in the corner lies over can't be clicked through it", () => {
+  const r = fresh(), scene = world(), map = world("map"), camera = eye(), above = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 10), at = (x: number, y: number) => { const p = picker.pick(stage.views(), x, y); return p.mesh?.name ?? p; };
+  thing(scene, "tower", 2, 0, 1.5);
+  above.position.z = 5; thing(map, "marker", 0.8, 0, 0.2);
+  const draws = (clears: boolean) => frame(() => {
+    r.render(scene, camera); r.setScissorTest(true); r.setScissor(500, 200, 200, 200); r.setViewport(500, 200, 200, 200); r.autoClear = false; if (clears) r.clear();
+    r.render(map, above); r.autoClear = true; r.setScissorTest(false); r.setViewport(0, 0, 800, 600);
+  });
+  draws(true); stage.newFrame();
+  assert.deepEqual([at(600, 300), at(680, 300), at(720, 300)], ["There is nothing here. Click an object.", "marker", "tower"]);
+  draws(false); stage.newFrame();
+  assert.equal(at(600, 300), "tower", "a map without a ground of its own");
+  frame(() => { r.render(scene, camera); r.autoClear = false; r.clear(false, true, false); r.render(map, above); r.autoClear = true; }); stage.newFrame();
+  assert.equal(at(600, 300), "tower", "only the depth is cleared for what is drawn on top");
+});
+
+test("a marker that is drawn over everything is what one clicks, and a wall that is cut away is not", () => {
+  const scene = world(), camera = eye(), cut = new THREE.ClippingGroup();
+  scene.add(cut); cut.clippingPlanes = [new THREE.Plane(new THREE.Vector3(1, 0, 0), 0)];
+  thing(cut, "wall", 0, 2, 2); thing(scene, "hero", -0.3, 0, 0.8); const marker = thing(scene, "marker", 0.4, 0, 0.4, paint("over", { depthTest: false }));
+  assert.deepEqual([[0.45, 0.5], [0.55, 0.5], [0.62, 0.7]].map(([x, y]) => click([[scene, camera]], x, y)), ["hero", "marker", "wall"]);
+  marker.renderOrder = -1;
+  assert.equal(click([[scene, camera]], 0.55, 0.5), "wall", "one that is drawn first is covered");
+  cut.enabled = false;
+  assert.equal(click([[scene, camera]], 0.45, 0.5), "wall");
+});
 
 /** Draws scenes one after another over the whole window, or into a texture, and clicks. */
 function click(draws: [scene: any, camera: any, target?: any][], x: number, y: number): string {
   const r = fresh();
-  frame(() => { for (const [scene, camera, target = null] of draws) { r.setRenderTarget(target); r.render(scene, camera); } });
+  frame(() => { for (const [scene, camera, target = null] of draws) { r.setRenderTarget(target); r.render(scene, camera); r.autoClear = !!target; } });
   const p = picker.pick(stage.views(), x * 800, y * 600);
   return typeof p === "string" ? p : p.mesh.name;
 }
@@ -235,45 +338,62 @@ const rock = async (file = "rock") => (await parse(file, Object.assign(new GLTFL
 const show = (...scenes: any[]) => { stage.newFrame(); for (const s of scenes) tracker.settle(s); };
 const numbers = (objects: any[]) => objects.map(o => tracker.tag(o.getObjectByProperty("isMesh", true))?.copy.n);
 
+/** Clones of a file in a row, each at its own place. */
+const row = (file: any, into: any, places: number[]) => places.map(x => { const o = file.clone(); o.position.x = x; into.add(o); return o; });
+
 test("a level that is built again has the numbers of the first time", async () => {
   tracker.assets.clear();
   const file = await rock(), scene = world(), told: string[] = [];
   let level = new THREE.Group();
-  const start = (count: number, into = scene) => { level.removeFromParent(); level = new THREE.Group(); const all = Array.from({ length: count }, () => file.clone()); level.add(...all); into.add(level); return all; };
-  assert.deepEqual([start(3)].map(l => (show(scene), numbers(l))), [[2, 3, 4]]);
-  // Others are there still: counting goes on.
-  const enemy = file.clone(); scene.add(enemy); show(scene);
+  const start = (places: number[], into = scene) => { level.removeFromParent(); level = new THREE.Group(); into.add(level); return row(file, level, places); };
+  const first = start([0, 5, 10]); show(scene);
+  assert.deepEqual(numbers(first), [2, 3, 4]);
+  // Scenery that stays, and an enemy that comes later.
+  const [enemy] = row(file, scene, [30]); show(scene);
   assert.deepEqual(numbers([enemy]), [5]);
-  enemy.removeFromParent();
   tracker.onCopy = (c: any) => told.push(c.id);
-  const again = start(5);
+  const again = start([0, 5, 10, 15, 20]);
   told.length = 0; show(scene);
-  assert.deepEqual([numbers(again), told], [[2, 3, 4, 5, 6], ["rock#2", "rock#3", "rock#4", "rock#5", "rock#6"]], "the copies are told apart anew");
-  const late = file.clone(); scene.add(late); show(scene);
-  assert.deepEqual(numbers([late]), [7]);
-  late.removeFromParent();
-  // Fewer than before, and a whole new scene. The old one might only be a frame late.
-  const next = world(), over = level, few = start(2, next);
-  scene.add(over);
-  show(next);
-  assert.deepEqual(numbers(few), [8, 9]);
-  show(next);
+  assert.deepEqual([numbers(again), told], [[2, 3, 4, 6, 7], ["rock#2", "rock#3", "rock#4", "rock#6", "rock#7"]], "the copies are told apart anew");
+  // Another level with other places has nothing to do with the first one, which has its numbers when it comes back.
+  assert.deepEqual([numbers(start([50, 60])), show(scene), numbers(level.children)], [[8, 9], undefined, [8, 9]]);
+  assert.deepEqual([start([0, 5]), show(scene), numbers(level.children)].at(-1), [2, 3]);
+  // A whole new scene, in a game that draws only now and then: the numbers are right in its first picture.
+  const next = world(), few = start([0.2, 5], next); show(next);
   assert.deepEqual(numbers(few), [2, 3]);
-  // One that had left comes back while others are there.
-  next.add(late); show(next);
-  assert.deepEqual(numbers([late, ...few]), [4, 2, 3]);
   tracker.onCopy = () => {};
+});
+
+test("who comes back has the number it had, whatever has happened meanwhile", async () => {
+  tracker.assets.clear();
+  const file = await rock(), hall = world("hall"), cellar = world("cellar");
+  // Two rooms that are loaded together, with rocks at the same places.
+  const a = row(file, hall, [0, 5, 10]), b = row(file, cellar, [0, 5]);
+  show(hall); show(cellar);
+  assert.deepEqual([numbers(a), numbers(b)], [[2, 3, 4], [5, 6]]);
+  hall.remove(a[0]); show(hall); show(cellar); show(hall);
+  assert.deepEqual([numbers(a.slice(1)), numbers(b)], [[3, 4], [5, 6]], "one was taken away");
+  // A page that is made while the hall is not drawn, with a model where the hall has one too.
+  const bag = world("bag"), [mine] = row(file, bag, [5]); show(bag);
+  assert.deepEqual(numbers([mine]), [3], "it may be the same rock");
+  show(hall); show(bag);
+  assert.deepEqual([numbers(a.slice(1)), numbers([mine])], [[3, 4], [7]], "it is not");
+  // One that the player has clicked keeps its number.
+  const box = world("box"), [other] = row(file, box, [10]); show(box);
+  tracker.tag(other.getObjectByProperty("isMesh", true)).copy.claimed = true;
+  show(hall); show(box);
+  assert.deepEqual([numbers(a.slice(1)), numbers([other])], [[3, 4], [4]]);
 });
 
 test("scenes that are drawn together count together, whichever is first and however seldom", async () => {
   tracker.assets.clear();
-  const file = await rock(), scene = world(), shelf = world("shelf"), [a, b, c] = [file.clone(), file.clone(), file.clone()];
-  scene.add(a); show(scene); show(scene);
-  shelf.add(b); show(shelf, scene); show(shelf, scene);
+  const file = await rock(), scene = world(), shelf = world("shelf"), [a] = row(file, scene, [0]);
+  show(scene); show(scene);
+  const [b] = row(file, shelf, [0]);
+  for (let i = 0; i < 3; i++) show(shelf, scene);
   assert.deepEqual(numbers([a, b]), [2, 3]);
-  // The menu goes away and comes back, and the game's own copies do too.
   for (let i = 0; i < 3; i++) show(shelf);
-  shelf.add(c); show(shelf); show(shelf);
+  const [c] = row(file, shelf, [1]); show(shelf);
   assert.deepEqual(numbers([a, b, c]), [2, 3, 4]);
   show(scene);
   assert.deepEqual(numbers([a]), [2]);
@@ -281,16 +401,16 @@ test("scenes that are drawn together count together, whichever is first and howe
 
 test("meshes built in code start over with their level too", () => {
   tracker.assets.clear(); tracker.wanted.clear();
-  const scene = world(), brick = () => { const m = new THREE.Mesh(new THREE.BoxGeometry(1, 1.375, 1)); m.name = "Brick"; scene.add(m); return m; };
-  const first = [brick(), brick(), brick()];
+  const scene = world(), brick = (x: number) => { const m = new THREE.Mesh(new THREE.BoxGeometry(1, 1.375, 1)); m.name = "Brick"; m.position.x = x; scene.add(m); return m; };
+  const first = [0, 2, 4].map(brick);
   show(scene);
   assert.equal(tracker.adoptMade(first[1], () => bytesOf("rock")).copy.id, "Brick#2");
   scene.remove(...first);
-  const second = [brick(), brick(), brick(), brick()];
+  const second = [0, 2, 4, 6].map(brick);
   show(scene);
   assert.deepEqual(numbers(second), [1, 2, 3, 4]);
-  scene.remove(second[0]); const more = brick(); show(scene);
-  assert.deepEqual(numbers([more]), [5]);
+  scene.remove(second[0]); const more = [8, 0].map(brick); show(scene);
+  assert.deepEqual(numbers(more), [5, 1]);
 });
 
 test("files from memory have no place in the project, and a game's own loader counts each copy once", async () => {
