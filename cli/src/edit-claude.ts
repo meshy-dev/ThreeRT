@@ -123,9 +123,9 @@ export class Claude implements Model {
 /** Answers from a list, for tests: the last line of the question picks one. */
 export class Recorded implements Model {
   private readonly replies: Record<string, unknown[]>;
-  private readonly slow: number;
-  /** `slow`: milliseconds from the operations to the end of an answer. */
-  constructor(replies: Record<string, unknown[]>, slow = 1) { this.replies = replies; this.slow = slow; }
+  private readonly slow: number | (() => Promise<unknown>);
+  /** `slow`: milliseconds from the operations to the end of an answer, or what to wait for. */
+  constructor(replies: Record<string, unknown[]>, slow: number | (() => Promise<unknown>) = 1) { this.replies = replies; this.slow = slow; }
   open(): Talk {
     let left: unknown[] | undefined;
     return {
@@ -135,7 +135,8 @@ export class Recorded implements Model {
         if (value instanceof Error || value === undefined) return Promise.reject(value ?? new Error("The model did not answer within 60 seconds. Try again."));
         const early = draft && beforeSliders(JSON.stringify(value));
         if (early) draft(early);
-        return new Promise(done => setTimeout(() => done({ value, ms: 1 }), this.slow));
+        const { slow } = this;
+        return (typeof slow === "number" ? new Promise(done => setTimeout(done, slow)) : slow()).then(() => ({ value, ms: 1 }));
       },
       close() {},
     };

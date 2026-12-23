@@ -401,6 +401,9 @@ test("a bad plan, a silent model or a broken edit leaves the paused game as it w
 
 test("a model's answer: the edit shows before its sliders, and a refused, late or missing answer does no harm", { skip, timeout: 110000 }, async () => {
   const flat = { op: "flatten", where: "top", amount: 1, depth: 0.4 }, moss = { op: "cover", with: "moss", where: "top" }, slider = { step: "1", param: "depth", label: "How flat" };
+  // The rest of an answer comes when the test sends it.
+  let send = () => {}, rest = Promise.resolve();
+  const hold = () => { rest = new Promise(r => { send = r; }); };
   const s = await play(yard, noteWriter({ use: new Recorded({
     "a flat top": [{ add: [flat], sliders: [slider] }],
     "moss": [{ add: [moss], cannot: "I can't make it grow.", sliders: [{ step: "1", param: "amount", label: "Moss" }] }],
@@ -408,7 +411,7 @@ test("a model's answer: the edit shows before its sliders, and a refused, late o
     "wrong twice": [{ add: [{ ...flat, depth: 7 }], sliders: [slider] }, { add: [{ ...flat, part: "Roof" }] }],
     "used up": [new LimitError("The model's usage limit is reached: resets at 5")],
     "sing": [{ add: [], cannot: "I can't add sound." }],
-  }, 1200) }));
+  }, () => rest) }));
   await drawn(s);
   await s.do("pause");
   const { key } = await pick(s, "rock-a", 0.3, "rock#1"), was = look(await s.do("scene"), "rock#1"), at = await s.do("clock");
@@ -417,10 +420,12 @@ test("a model's answer: the edit shows before its sliders, and a refused, late o
 
   let over = answered(), time: Timing | undefined;
   s.once("timing", t => { time = t; });
+  hold();
   await note(s, "a flat top");
   const flatter = await rock();
   assert.notDeepEqual(flatter, was);
   assert.deepEqual(s.store.get(key).sliders, [], "on screen while the sliders are still on their way");
+  send();
   await over;
   assert.equal(s.store.get(key).sliders[0].label, "How flat");
   assert.ok(s.store.get(key).sliders.length >= 2);
@@ -431,10 +436,12 @@ test("a model's answer: the edit shows before its sliders, and a refused, late o
 
   // Undone before the sliders came: it stays undone.
   over = answered();
+  hold();
   await note(s, "moss");
   assert.match((await row()).status, /Added moss.*Not done: I can't make it grow/);
   await s.do("undo");
   await until(s, async () => JSON.stringify(await rock()) === JSON.stringify(flatter), "the undo");
+  send();
   await over;
   await new Promise(r => setTimeout(r, 200));
   assert.deepEqual(await rock(), flatter);

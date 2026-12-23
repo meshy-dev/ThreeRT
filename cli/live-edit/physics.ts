@@ -5,6 +5,8 @@ import { fitAffine, vertexOf } from "./swap.ts";
 import type { Copy } from "./track.ts";
 
 interface Known { collider: any; shape: any; world: any }
+/** A copy with the shapes it had until now, and a ball around them in the world. */
+interface Group { copy: Copy; meshes: THREE.Mesh[]; was: THREE.BufferGeometry[]; ball: THREE.Sphere }
 /** How a collider's points come from the vertices of some meshes, one map each, in this order. */
 interface Tie { copy: Copy; pieces: { mesh: THREE.Mesh; map: THREE.Matrix4 }[] | undefined; box?: THREE.Box3; original: any; from: THREE.BufferGeometry[]; local: THREE.Matrix4 }
 
@@ -24,6 +26,8 @@ export class Colliders {
     proto.createCollider = function (this: unknown, desc: any, parent: unknown) {
       const collider = create.call(this, desc, parent);
       own.all.push({ collider, shape: desc.shape, world: this });
+      // One for every bullet: those that are gone go from here too.
+      if (own.all.length >= 1024 && Math.log2(own.all.length) % 1 === 0) own.clean();
       return collider;
     };
   }
@@ -32,18 +36,18 @@ export class Colliders {
    *  colliders changed. */
   follow(copies: Copy[], before: Map<THREE.Mesh, THREE.BufferGeometry>, all: Copy[]): number {
     if (!this.known) return 0;
-    const groups = all.map(copy => {
-      const meshes = [...copy.meshes.values()].map(r => r.deref()).filter(m => !!m) as THREE.Mesh[];
-      for (const m of meshes) m.updateWorldMatrix(true, false);
-      return { copy, meshes, was: meshes.map(m => before.get(m) ?? m.geometry) };
+    const groups = all.map((copy): Group => {
+      const meshes = [...copy.meshes.values()].map(r => r.deref()).filter(m => !!m) as THREE.Mesh[], was = meshes.map(m => before.get(m) ?? m.geometry), ball = new THREE.Sphere();
+      for (const [i, m] of meshes.entries()) {
+        m.updateWorldMatrix(true, false);
+        if (!was[i].boundingSphere) was[i].computeBoundingSphere();
+        const own = was[i].boundingSphere!.clone().applyMatrix4(m.matrixWorld);
+        if (i) ball.union(own); else ball.copy(own);
+      }
+      return { copy, meshes, was, ball };
     }).filter(g => g.meshes.length);
     let changed = 0;
-    // Asking a collider of a world that the game has freed throws.
-    this.all = this.all.filter(k => {
-      try { if (k.collider.isValid()) return true; } catch { /* gone with its world */ }
-      this.ties.delete(k.collider);
-      return false;
-    });
+    this.clean();
     for (const k of this.all) {
       let tie = this.ties.get(k.collider);
       if (!tie) { tie = this.tie(k, groups); if (tie) this.ties.set(k.collider, tie); }
@@ -58,6 +62,15 @@ export class Colliders {
       changed++;
     }
     return changed;
+  }
+
+  private clean() {
+    this.all = this.all.filter(k => {
+      // Asking a collider of a world that the game has freed throws.
+      try { if (k.collider.isValid()) return true; } catch { /* gone with its world */ }
+      this.ties.delete(k.collider);
+      return false;
+    });
   }
 
   /** The collider's place on its body, or in the world when it has none. */
@@ -84,10 +97,14 @@ export class Colliders {
   }
 
   /** Finds the copy a collider was made for: its points are the mesh's own, at the mesh's place. */
-  private tie(k: Known, groups: { copy: Copy; meshes: THREE.Mesh[]; was: THREE.BufferGeometry[] }[]): Tie | undefined {
-    const world = this.place(k.collider), { vertices } = k.shape ?? {};
+  private tie(k: Known, groups: Group[]): Tie | undefined {
+    const world = this.place(k.collider), { vertices } = k.shape ?? {}, center = new THREE.Vector3(), fits = new Map<string, THREE.Matrix4 | null>();
+    if (vertices) new THREE.Box3().setFromArray(vertices).getCenter(center);
+    center.applyMatrix4(world);
     let best: Tie | undefined, nearest = Infinity;
-    for (const { copy, meshes, was } of groups) {
+    for (const { copy, meshes, was, ball } of groups) {
+      // Most colliders are walls and floors far away from any copy.
+      if (center.distanceTo(ball.center) > ball.radius * 2.5) continue;
       if (!vertices) {
         const fit = this.boxTie(k, world, meshes, was);
         if (fit && fit.off < nearest) { nearest = fit.off; best = { copy, pieces: undefined, box: fit.box, original: k.shape, from: was, local: this.local(k.collider) }; }
@@ -100,7 +117,11 @@ export class Colliders {
         const pieces: { mesh: THREE.Mesh; map: THREE.Matrix4 }[] = [];
         let at = 0, off = 0;
         for (const i of order) {
-          const map = fitAffine(was[i].attributes.position.array, vertices.subarray(at, at += sizes[i]), 1e-3);
+          // Copies share their geometry, so one look at the points is enough for all of them.
+          const key = `${was[i].uuid}/${at}`;
+          if (!fits.has(key)) fits.set(key, fitAffine(was[i].attributes.position.array, vertices.subarray(at, at + sizes[i]), 1e-3));
+          const map = fits.get(key);
+          at += sizes[i];
           if (!map) break;
           pieces.push({ mesh: meshes[i], map });
           // How far the collider stands from the mesh, over the mesh's size.

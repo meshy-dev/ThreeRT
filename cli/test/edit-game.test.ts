@@ -26,19 +26,20 @@ async function game(name: string, edits?: Step[]) {
 }
 /** The game's time, which goes on with every frame. */
 let time = 0;
-/** What happens around the drawing of a scene. `seen`: what is on screen meanwhile. */
-function draw(scene: any, steps = saved ?? [], seen = () => {}) {
+/** What happens around a frame with one picture in it. `seen`: what is on screen meanwhile. */
+function draw(scene: any, steps = saved ?? [], seen = () => {}) { begin(steps); picture(scene, steps, seen); }
+function begin(steps = saved ?? []) { for (const a of swapper.restless(time += 16)) show(a, steps); }
+function picture(scene: any, steps = saved ?? [], seen = () => {}) {
   tracker.settle(scene);
-  swapper.whiten(tracker.fresh());
-  const assets = swapper.disturbed(time += 16);
+  const assets = swapper.disturbed();
   for (const c of swapper.waiting) if ([...c.meshes.values()].some((r: any) => within(r.deref(), scene))) { swapper.waiting.delete(c); assets.add(c.asset); }
-  for (const a of assets) try { show(a, steps); } catch (e) { assert.match(String(e), /reshaped/); }
+  for (const a of assets) try { show(a, steps, true); } catch (e) { assert.match(String(e), /reshaped/); }
   swapper.wear();
   try { seen(); } finally { swapper.undress(); }
 }
 /** The colour a mesh is drawn with. */
 const color = (mesh: any): string => swapper.materialOf(mesh).color.getHexString();
-const show = (asset: any, steps: Step[]) => tracker.silently(() => { const c = swapper.prepareChange(asset, steps); c.show(); return c; });
+const show = (asset: any, steps: Step[], drawing = false) => tracker.silently(() => { const c = swapper.prepareChange(asset, steps); c.show(drawing); return c; });
 const plan = (add: Plan["add"], on?: string[]) => applyPlan([], { add }, ["Rock", "Box", "Lid"], on ? { on } : {});
 const top = (mesh: any) => { mesh.updateWorldMatrix(true, false); return new THREE.Box3().setFromObject(mesh, true).max.y; };
 const near = (a: number, b: number, what: string, by = 1e-3) => assert.ok(Math.abs(a - b) < by, `${what}: ${a}, not ${b}`);
@@ -165,8 +166,188 @@ test("a light that flickers goes on flickering in its new colour", async () => {
     lamp.material.emissiveIntensity = light + i / 10;
     draw(scene, saved, () => assert.deepEqual([lamp.material.color.getHexString(), lamp.material.emissive.getHexString(), lamp.material.emissiveIntensity], ["0000ff", "ff0000", light + i / 10]));
   }
+  // Passing its old value is not coming to rest there.
   lamp.material.emissiveIntensity = light;
+  draw(scene, saved, () => assert.equal(lamp.material.emissiveIntensity, light));
+  draw(scene); draw(scene);
   draw(scene, saved, () => assert.equal(lamp.material.emissiveIntensity, 4));
+});
+
+test("a colour that drifts or pulses does not make the edit blink, and one that settles gets the edit whatever else flickers", async () => {
+  const { scene, mesh } = await game("rock"), { material } = mesh;
+  mesh.material = material;
+  scene.add(mesh);
+  draw(scene);
+  saved = plan([{ op: "recolor", color: "#ff0000" }, { op: "glow", color: "#ffffff", strength: 2 }]);
+  show(copies[0].asset, saved);
+  const shows = () => { let red = false; draw(scene, saved, () => { red = mesh.material.color.getHexString() === "ff0000"; }); return red; };
+  assert.equal(shows(), true);
+  const from = material.color.clone(), to = new THREE.Color("#ffa020"), white = new THREE.Color("#ffffff");
+  // It ripens over 90 seconds: not one picture with the edit in it, and then it is back for good.
+  let red = 0;
+  for (let i = 1; i <= 5400; i++) { material.color.lerpColors(from, to, i / 5400); if (shows()) red++; }
+  assert.equal(red, 0);
+  for (let i = 0; i < 40; i++) shows();
+  assert.equal(shows(), true);
+  const rest = material.color.clone();
+  for (let i = 1; i <= 1200; i++) { material.color.copy(rest).multiplyScalar(0.6 + 0.4 * Math.cos(i / 95)); if (shows() && i > 100) red++; }
+  assert.equal(red, 0, "a slow pulse passes the old colour without a blink");
+  // A hit that fades out in a moment, and is over.
+  material.color.copy(rest); for (let i = 0; i < 40; i++) shows();
+  for (let i = 0; i <= 12; i++) { material.color.lerpColors(white, rest, i / 12); assert.equal(shows(), false); }
+  shows(); assert.equal(shows(), true);
+  // A new colour for good, while the glow flickers on every frame.
+  material.color.set("#00ff00");
+  for (let i = 0; i < 40; i++) { material.emissiveIntensity = 1 + Math.sin(i); shows(); }
+  material.emissiveIntensity = 5;
+  draw(scene, saved, () => assert.deepEqual([mesh.material.color.getHexString(), mesh.material.emissiveIntensity], ["ff0000", 5]));
+});
+
+test("materials with constructors, data and code of their own", async () => {
+  const { scene, mesh, root } = await game("rock"), { asset } = copies[0], red = plan([{ op: "recolor", color: "#ff0000" }]);
+  class RockMaterial extends (THREE.MeshStandardNodeMaterial as { new(): any }) { constructor(options: any) { super(); this.color.set(options.color); this.wave = options.wave; } }
+  const own = new RockMaterial({ color: "#336699", wave: { value: 1 } }) as any;
+  // The game's object leads back to itself, which can't be written as JSON.
+  own.userData = { owner: { material: own }, charge: { value: 0 } };
+  mesh.material = own;
+  scene.add(root);
+  saved = red;
+  draw(scene, red); show(asset, red);
+  let calls = 0;
+  mesh.onBeforeRender = () => { calls++; mesh.material.userData.charge.value += 1; mesh.material.color.offsetHSL(0, 0, -0.1); };
+  for (let i = 0; i < 3; i++) draw(scene, red, () => {
+    assert.deepEqual([mesh.material.color.getHexString(), mesh.material.constructor, mesh.material.wave === own.wave, mesh.material === own], ["ff0000", RockMaterial, true, false]);
+    assert.notEqual(mesh.material.id, own.id);
+    mesh.onBeforeRender();
+  });
+  assert.deepEqual([calls, own.userData.charge.value, own.color.getHexString()], [3, 3, "336699"], "the game's data is one and the same, and its writes don't reach the edit");
+  // It keeps the material it finds while a picture is drawn, and puts that one back on later.
+  let kept: any;
+  draw(scene, red, () => { kept = mesh.material; });
+  mesh.material = kept;
+  draw(scene, red, () => assert.equal(mesh.material.color.getHexString(), "ff0000"));
+  assert.equal(mesh.material, own);
+  show(asset, []);
+  assert.equal(color(mesh), "336699");
+  // A material that can't be copied costs the edit's look, not the game's picture.
+  show(asset, red);
+  mesh.material = new Proxy(new THREE.MeshStandardMaterial({ color: "#336699" }), { ownKeys() { throw new Error("no"); } });
+  for (let i = 0; i < 40; i++) draw(scene, red);
+});
+
+test("a flash of a material of its own shows, white or not, and leaves nothing behind", async () => {
+  const { scene, mesh, root } = await game("rock"), map = new THREE.Texture(), own = new THREE.MeshStandardMaterial({ color: "#ffffff", map });
+  mesh.material = own;
+  scene.add(root);
+  draw(scene);
+  saved = plan([{ op: "recolor", color: "#ff0000" }]);
+  show(copies[0].asset, saved);
+  const seen = () => { let out: any; draw(scene, saved, () => { out = mesh.material; }); return out; };
+  assert.equal(seen().color.getHexString(), "ff0000");
+  for (const flash of [new THREE.MeshBasicMaterial({ color: "#ffffff" }), new THREE.MeshStandardMaterial({ color: "#ffffff" })]) { mesh.material = flash; assert.equal(seen(), flash); mesh.material = own; seen(); }
+  // A hit puts on a copy with a red glow, and the game throws it away.
+  let freed = 0;
+  for (let hit = 0; hit < 1500; hit++) {
+    const flash = own.clone();
+    flash.emissive.set("#ff0000");
+    mesh.material = flash;
+    const worn = seen();
+    if (hit < 100) { assert.deepEqual([worn.color.getHexString(), worn.emissive.getHexString()], ["ff0000", "ff0000"]); worn.addEventListener("dispose", () => { freed++; }); }
+    mesh.material = own; flash.dispose(); seen();
+    if (swapper.untidy) swapper.tidy();
+  }
+  assert.equal(freed, 100);
+});
+
+test("copies with different looks are worked out once each", async () => {
+  const { scene, mesh } = await game("rock"), high = top(mesh), looks = ["#aa3333", "#33aa33", "#3333aa"].map(color => Object.assign(mesh.material.clone(), { color: new THREE.Color(color) }));
+  const add = (i: number) => { const m = mesh.clone(); m.material = looks[i % 3]; scene.add(m); return m; };
+  for (let i = 0; i < 9; i++) add(i);
+  draw(scene);
+  saved = plan([{ op: "flatten" }, { op: "cover", with: "moss" }]);
+  show(copies[0].asset, saved);
+  const { asset } = copies[0], built = (swapper as any).built as Map<string, unknown>, size = built.size, shapes = new Set();
+  assert.equal(new Set(scene.children.map((m: any) => m.geometry)).size, 3, "one for each look");
+  for (let i = 0; i < 30; i++) shapes.add((add(i), draw(scene), (scene.children.at(-1) as any).geometry));
+  assert.deepEqual([built.size, shapes.size], [size, 3]);
+  // An object that changes between two colours for good, again and again.
+  saved = plan([{ op: "flatten" }, { op: "recolor", color: "#ff0000" }]);
+  show(asset, saved); swapper.tidy(0);
+  let reshaped = 0;
+  swapper.onShape = () => { reshaped++; };
+  const calm = built.size;
+  for (let turn = 0; turn < 20; turn++) { looks[0].color.set(turn % 2 ? "#aa3333" : "#ffff00"); for (let i = 0; i < 40; i++) draw(scene); }
+  assert.deepEqual([built.size, reshaped], [calm + 1, 0], "one more look, and no new shape for the physics");
+  swapper.onShape = () => {};
+  // With little time the clicked copy goes first, and the others follow.
+  saved = plan([{ op: "scale", height: 2 }]);
+  const last = asset.copies.at(-1), change = swapper.prepareChange(asset, saved, last, () => true);
+  assert.equal(change.late > 0, true);
+  change.show();
+  const tops = () => [last.meshes.values().next().value.deref(), scene.children[1]].map(m => Math.round(top(m) / high * 10) / 10);
+  assert.deepEqual(tops().map(t => t === 2), [true, false], "the clicked one");
+  show(asset, saved);
+  assert.deepEqual(tops(), [2, 2], "and the rest");
+});
+
+test("what the game has set on a geometry stays: instances, live buffers, texture places, bounds and the drawn range", async () => {
+  const { scene, mesh } = await game("rock"), g = mesh.geometry, count = g.attributes.position.count, red = plan([{ op: "recolor", color: "#ff0000" }]), { asset } = copies[0];
+  const many = new THREE.InstancedMesh(g, mesh.material, 5), tint = new THREE.InstancedBufferAttribute(new Float32Array(15), 3), wave = new THREE.BufferAttribute(new Float32Array(count), 1);
+  g.setAttribute("aTint", tint); g.setAttribute("aWave", wave);
+  for (let i = 0; i < count; i++) g.attributes.uv.setXY(i, 0.25, 0.75);
+  g.attributes.uv.needsUpdate = true;
+  g.computeBoundingSphere(); g.boundingSphere.radius = 1e6;
+  g.setDrawRange(0, 300);
+  scene.add(mesh, many);
+  draw(scene);
+  show(asset, red);
+  assert.equal(mesh.geometry, g, "an edit of the look alone leaves the geometry as it is");
+  show(asset, plan([{ op: "scale", height: 2 }]));
+  const tall = mesh.geometry;
+  assert.notEqual(tall.attributes.position, g.attributes.position);
+  for (const name of ["uv", "aTint", "aWave"]) assert.equal(tall.attributes[name], g.attributes[name], name);
+  assert.deepEqual([tall.boundingSphere.radius, tall.drawRange === g.drawRange, many.geometry === tall], [1e6, true, true]);
+  // With other vertices each point still gets the game's own values, and what belongs to an instance stays that.
+  show(asset, plan([{ op: "flatten", amount: 1 }, { op: "cover", with: "moss" }]));
+  const flat = mesh.geometry, n = flat.attributes.position.count;
+  assert.notEqual(n, count);
+  assert.equal(flat.attributes.aTint, tint);
+  assert.deepEqual([flat.attributes.aWave.count, flat.attributes.uv.count], [n, n]);
+  for (let i = 0; i < n; i++) { near(flat.attributes.uv.getX(i), 0.25, "u"); near(flat.attributes.uv.getY(i), 0.75, "v"); }
+  assert.ok(flat.boundingSphere.radius >= 1e6);
+  const share = flat.index.count / g.index.count;
+  near(flat.drawRange.count / 300, share, "the same share of the faces", 0.02);
+  g.setDrawRange(0, 600); near(flat.drawRange.count / 600, share, "which goes on", 0.02);
+  flat.setDrawRange(0, 900); assert.equal(g.drawRange.count, 900);
+});
+
+test("objects in a bundle are recorded again for an edit, and only then", async () => {
+  const { scene, mesh } = await game("rock"), bundle = new THREE.BundleGroup();
+  bundle.add(mesh); scene.add(bundle);
+  draw(scene);
+  const heard = () => { const { version } = bundle; draw(scene, saved); draw(scene, saved); return bundle.version - version; };
+  assert.equal(heard(), 0);
+  saved = plan([{ op: "recolor", color: "#ff0000" }]);
+  const { version } = bundle;
+  show(copies[0].asset, saved);
+  assert.ok(bundle.version > version);
+  assert.equal(heard(), 1); assert.equal(heard(), 0);
+  mesh.material.color.set("#ffffff"); assert.equal(heard(), 1); assert.equal(heard(), 0);
+});
+
+test("a look that is only there for the first picture of a frame is not what the edit starts from", async () => {
+  const red = plan([{ op: "recolor", color: "#ff0000" }]), { scene, mesh, root } = await game("rock", red), own = mesh.material, black = new THREE.MeshBasicMaterial({ color: "#000000" });
+  scene.add(root);
+  // As in selective bloom: everything black for one picture, then the picture itself, on every frame.
+  const frame = () => {
+    let out = "";
+    begin();
+    mesh.material = black; picture(scene); mesh.material = own;
+    picture(scene, red, () => { out = mesh.material.color.getHexString(); });
+    return out;
+  };
+  const seen = Array.from({ length: 5 }, frame);
+  assert.deepEqual(seen.slice(1), ["ff0000", "ff0000", "ff0000", "ff0000"]);
 });
 
 test("vertex colours that the game or the file gave a mesh stay, and are not switched on where the game shows none", async () => {
@@ -333,6 +514,24 @@ test("a flat shape's missing direction is its normal", () => {
     near(bump.clone().applyMatrix4(found).distanceTo(bump.clone().applyMatrix4(m)), 0, "a bump on the plane");
   }
   assert.equal(fitAffine(from, from.map((v: number, i: number) => i === 5 ? v + 1 : v)), null);
+});
+
+test("colliders far from every copy are passed over, and those that are gone are forgotten", async () => {
+  await (rapier.default ?? rapier).init();
+  const R = rapier.default ?? rapier, colliders = new Colliders() as any, world = new R.World({ x: 0, y: 0, z: 0 }), geometry = new THREE.IcosahedronGeometry(1, 6);
+  colliders.watch(R);
+  for (let i = 0; i < 5000; i++) world.removeCollider(world.createCollider(R.ColliderDesc.ball(0.05)), false);
+  assert.ok(colliders.all.length <= 1024);
+  const rocks = Array.from({ length: 40 }, (_, i) => { const m = new THREE.Mesh(geometry); m.position.set(i * 4, 0, 0); return { id: `rock#${i + 1}`, meshes: new Map([["0/0", new WeakRef(m)]]), mesh: m }; });
+  for (const { mesh } of rocks) world.createCollider(R.ColliderDesc.ball(1).setTranslation(mesh.position.x, 0, 0));
+  for (let i = 0; i < 400; i++) world.createCollider(R.ColliderDesc.cuboid(1, 1, 1).setTranslation(i, 50, 0));
+  let looks = 0;
+  const { boxTie } = colliders;
+  colliders.boxTie = function (...a: unknown[]) { looks++; return boxTie.apply(this, a); };
+  const big = geometry.clone().scale(1, 2, 1), before = new Map(rocks.map(r => [r.mesh, geometry]));
+  for (const { mesh } of rocks) mesh.geometry = big;
+  assert.equal(colliders.follow(rocks, before, rocks), 40);
+  assert.ok(looks <= 80, `${looks} close looks at 440 colliders and 40 copies`);
 });
 
 test("the trimesh of flat ground follows an edit that raises it", async () => {

@@ -60,14 +60,16 @@ plan with a field it does not know.
   code, or a GLB that the game parses from bytes of its own, gets a file in the project on its first edit. A click goes
   through post-processing, and through a surface that shows the picture of another scene.
 - **Swap** ([swap.ts](swap.ts)). The game keeps its own meshes. They get a new geometry with the same attributes and
-  formats, so nothing has to compile, and undo gives them back the very buffers they had. No edit is written to the
+  formats, so nothing has to compile, and undo gives them back the very buffers they had. Buffers that an edit leaves
+  alone are shared, and an edit of the look alone leaves the geometry as it is. Only the first paint on objects without
+  vertex colours needs a new shader, which takes about half a second once in a session. No edit is written to the
   game's materials: the edited look is put on while a picture is drawn and taken off again. A hit flash or a flicker
-  that the game puts on a material therefore still shows, and a material shared with other objects stays as it is. (One switch is set: a loaded mesh without
-  vertex colours gets white ones before its first picture, so that moss needs no new shader later.)
+  that the game puts on a material therefore still shows, and a material shared with other objects stays as it is.
   An animated object that is scaled keeps its skeleton: the scale sits above the top bones, in the game and in the saved
-  GLB, and the clip plays on.
+  GLB, and the clip plays on. Copies with looks of their own are worked out one by one, the clicked one first. While
+  a slider is dragged the others follow when there is time.
 - **Colliders** ([physics.ts](physics.ts)). Rapier colliders that were made from an object's surface or box follow its new
-  shape. The body keeps its place and speed.
+  shape once a slider is let go. The body keeps its place and speed.
 - **Notes** ([edit-llm.ts](../src/edit-llm.ts)). One call per note. The model gets the catalogue, a short description of
   the object made by code, and the note. Its answer goes through the same validator as a plan from the command line. A
   plan that is refused goes back once with the reason. The operations are applied as soon as they have arrived; the
@@ -102,11 +104,14 @@ The notes and how they are judged are in [notes/](notes/README.md), the measurem
   loaded or a shader compiling, ends during the pause, and the game's code after its `await` runs then.
 - CSS animations go on during a pause. The desktop host plays no sound, so nothing has been done about sound.
 - `onBeforeRender`, `onAfterRender` and `onRenderUpdate` run whenever a picture is drawn, also during a pause. Game code
-  that counts or moves something there goes on counting.
+  that counts or moves something there goes on counting. On an object whose look has been edited, `mesh.material` is a
+  copy during these calls. It has the game's values, textures and `userData`, but data that the game keeps in a map by
+  material is not found under it, and a value the game steps on there does not add up.
 - A mesh whose vertices the game rewrites while it runs can't be edited: the game would undo the edit. The panel says so.
 - A mesh with several materials, and a `BatchedMesh`, can't be edited. The panel says so.
 - When the game gives an edited object another look and leaves it on for half a second, the edit is worked out again from
-  the new look. Until then the object shows the game's look where the two disagree.
+  the new look. Until then the object shows the game's look where the two disagree. A colour or glow that never rests,
+  such as a slow pulse, therefore stays the game's, and only the rest of the edit shows.
 - “Wider” works on both horizontal directions: an object that is made twice as wide is twice as deep as well.
 - All instances of an `InstancedMesh` change together. The panel says how many there are.
 - Copies are told apart by the order in which the game makes them. In a game that makes them in another order every time,

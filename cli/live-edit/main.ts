@@ -20,6 +20,10 @@ const startedAt = Reflect.get(globalThis, "Date").now() - realNow();
 /** Milliseconds since 1970 with fractions, so the game's and the tool's times can be compared. */
 export const epoch = () => startedAt + realNow();
 
+/** How long, in ms, copies with looks of their own may keep a picture of the paused game back. The rest get their turn in
+ *  the pictures after it, the clicked one always first. */
+const SOON = 40;
+
 interface Waiting { key: string; note?: number; received: number; applied: number; build: number; draws: number; tries: number; started?: number }
 
 export class LiveEdit {
@@ -70,7 +74,11 @@ export class LiveEdit {
     });
     // Changes go in before the frame is drawn, so that this very frame shows them.
     clock.onPausedFrame = () => { this.tick(); this.stage.redraw(); };
-    clock.onFrame = () => { this.stage.newFrame(); this.tick(); };
+    clock.onFrame = () => {
+      this.stage.newFrame();
+      for (const asset of this.swapper.restless(clock.now())) this.again(asset);
+      this.tick();
+    };
     // The tool has left its first message before it started the game.
     link.poll();
     link.send({ t: "ready", at: epoch() });
@@ -90,18 +98,20 @@ export class LiveEdit {
     if (!this.panel.root.isConnected) document.body.appendChild(this.panel.root);
     this.settle();
     if (this.slide) this.applySlide();
+    else if (this.clock.paused) for (const asset of this.late) this.again(asset, true);
     this.link.poll();
     this.driver?.frame();
   }
 
   /** Reports edits once a frame with them is out. This runs at the start of a frame, when the one before is on its way. */
   private settle() {
-    if (!this.waiting.length) return;
+    if (!this.waiting.length) { if (this.swapper.untidy) this.swapper.tidy(); return; }
     const stats = (this.stage.view?.renderer as { getHybridStats?(): Record<string, unknown> } | undefined)?.getHybridStats?.();
     this.waiting = this.waiting.filter(w => {
       if (this.stage.draws === w.draws) return true;
-      // New shaders still compile: the edit is only partly on screen.
-      if (stats && (stats.rasterReason || stats.pendingMeshes || stats.pendingPrograms) && w.tries++ < 600) return true;
+      if (w.key && this.late.size) return true;
+      // New shaders still compile: the edit is only partly on screen. Other reasons for drawing without rays stay.
+      if (stats && (stats.rasterReason === "pipeline-compiling" || stats.pendingMeshes || stats.pendingPrograms) && w.tries++ < 600) return true;
       if (w.note === undefined && w.key === "") {
         this.slides.push(epoch() - w.received);
         this.slideStages.push({ wait: w.started! - w.received, build: w.build, show: w.applied - w.started! - w.build, draw: epoch() - w.applied, frames: w.tries + 1 });
@@ -112,7 +122,7 @@ export class LiveEdit {
       if (row) { row.busy = false; this.draw(); }
       return false;
     });
-    if (!this.waiting.length) this.swapper.tidy();
+    if (!this.waiting.length || this.waiting.length > 30) this.swapper.tidy();
   }
 
   // ------------------------------------------------------------------------------------------ pause
@@ -136,6 +146,7 @@ export class LiveEdit {
   async resume() {
     if (!this.clock.paused) return;
     this.tidySlide();
+    for (const asset of this.late) this.again(asset);
     await this.input.resume();
     this.panel.freshInput();
     this.selected = undefined; this.mark = undefined; this.error = undefined;
@@ -230,7 +241,7 @@ export class LiveEdit {
     const asset = this.tracker.assets.get(state.key), changed = JSON.stringify(before?.steps ?? []) !== JSON.stringify(state.steps);
     let build = 0, notes: string[] = [];
     if (asset && changed) {
-      try { ({ build, notes } = this.show(asset, state.steps)); } catch (e) {
+      try { ({ build, notes } = this.show(asset, state.steps, { quick: this.clock.paused })); } catch (e) {
         const message = (e as Error).message;
         this.link.send({ t: "refused", key: state.key, version: state.version, note, message });
         if (row) { row.status = message; row.bad = true; row.busy = false; } else this.error = message;
@@ -249,14 +260,26 @@ export class LiveEdit {
     this.draw();
   }
 
-  /** Shows a list on every copy, or throws and leaves the game as it was. `build`: the milliseconds it took to work out. */
-  private show(asset: Asset, steps: Step[]): { build: number; notes: string[] } {
+  /** Assets with copies that still wait for their version of the last edit. */
+  private readonly late = new Set<Asset>();
+
+  /** Shows a list on every copy, or throws and leaves the game as it was. `quick`: the clicked copy now, and others when
+   *  there is time. `drawing`: in the middle of a picture. `build`: the milliseconds it took to work out. */
+  private show(asset: Asset, steps: Step[], how: { quick?: boolean; drawing?: boolean } = {}): { build: number; notes: string[] } {
     const from = realNow();
     return this.tracker.silently(() => {
-      const change = this.swapper.prepareChange(asset, steps), build = realNow() - from;
-      change.show();
+      const change = this.swapper.prepareChange(asset, steps, this.selected?.copy, () => !!how.quick && realNow() - from > SOON), build = realNow() - from;
+      change.show(how.drawing);
+      if (change.late) this.late.add(asset); else this.late.delete(asset);
       return { build, notes: [...change.notes, ...this.troubles.splice(0)] };
     });
+  }
+
+  /** Shows what an asset has once more. Nothing is lost when that fails: the edit stays in the project. */
+  private again(asset: Asset, quick = false, drawing = false): string | undefined {
+    const state = this.states.get(asset.key);
+    this.late.delete(asset);
+    if (state) try { this.show(asset, state.steps, { quick, drawing }); } catch (e) { return (e as Error).message; }
   }
 
   /** The game is about to draw a scene, so whatever it has just put there is as it wants it. That is when saved edits go
@@ -265,16 +288,12 @@ export class LiveEdit {
     const { tracker, swapper } = this;
     swapper.undress();
     tracker.settle(scene);
-    swapper.whiten(tracker.fresh());
-    const assets = swapper.disturbed(this.clock.now()), saved = new Set<Asset>();
+    const assets = swapper.disturbed(), saved = new Set<Asset>();
     for (const c of swapper.waiting) if (inScene(c, scene)) { swapper.waiting.delete(c); assets.add(c.asset); saved.add(c.asset); }
     for (const asset of assets) {
-      const state = this.states.get(asset.key);
-      if (state) try { this.show(asset, state.steps); } catch (e) {
-        // Nothing is lost: the edit stays in the project, and the panel says what is wrong. A shape that the game puts
-        // there for a while is no fault.
-        if (saved.has(asset)) this.link.send({ t: "refused", key: asset.key, version: state.version, message: (e as Error).message });
-      }
+      const message = this.again(asset, false, true);
+      // The panel says what is wrong with a saved edit. A shape that the game puts there for a while is no fault.
+      if (message && saved.has(asset)) this.link.send({ t: "refused", key: asset.key, version: this.states.get(asset.key)!.version, message });
     }
     swapper.wear();
   }
@@ -282,12 +301,21 @@ export class LiveEdit {
   /** What went wrong beside the edit itself. */
   private readonly troubles: string[] = [];
 
+  /** Meshes with a new shape that the physics library has not heard of, with the shape it knows. */
+  private readonly reshaped = new Map<THREE.Mesh, THREE.BufferGeometry>();
+
   private reshape(list: { mesh: THREE.Mesh; before: THREE.BufferGeometry }[]) {
-    const before = new Map(list.map(l => [l.mesh, l.before])), copies = new Set<Copy>();
-    for (const { mesh } of list) { const c = this.tracker.tag(mesh)?.copy; if (c) copies.add(c); }
-    const [first] = copies;
+    for (const { mesh, before } of list) if (!this.reshaped.has(mesh)) this.reshaped.set(mesh, before);
+    // Nothing falls or collides while a slider is dragged.
+    if (!this.unsent) this.follow();
+  }
+
+  private follow() {
+    const byAsset = new Map<Asset, Set<Copy>>(), before = new Map(this.reshaped);
+    this.reshaped.clear();
+    for (const mesh of before.keys()) { const c = this.tracker.tag(mesh)?.copy; if (c) byAsset.set(c.asset, (byAsset.get(c.asset) ?? new Set()).add(c)); }
     // The edit is on screen by now, and stays there whatever the physics library says.
-    if (first) try { this.followed += this.colliders.follow([...copies], before, first.asset.copies); } catch (e) { this.troubles.push(`Its collision shape stays as it was: ${(e as Error).message ?? e}`); }
+    for (const [asset, copies] of byAsset) try { this.followed += this.colliders.follow([...copies], before, asset.copies); } catch (e) { this.troubles.push(`Its collision shape stays as it was: ${(e as Error).message ?? e}`); }
   }
 
   // ------------------------------------------------------------------------------------------ sliders
@@ -297,15 +325,17 @@ export class LiveEdit {
     this.slide = undefined;
     if (!state || !asset) return;
     const steps = state.steps.map(step => step.id === s.step ? { ...step, values: { ...step.values, [s.param]: s.value } } : step);
+    const { unsent } = this;
+    if (!s.done) this.unsent = { ...s, done: true };
     try {
       if (steps.find(x => x.id === s.step)?.values[s.param] !== state.steps.find(x => x.id === s.step)?.values[s.param]) {
-        const started = epoch(), { build } = this.show(asset, steps);
+        const started = epoch(), { build } = this.show(asset, steps, { quick: this.clock.paused });
         this.waiting.push({ key: "", received: s.at, started, applied: epoch(), build, draws: this.stage.draws, tries: 0 });
         this.states.set(s.key, { ...state, steps });
       }
       if (s.done) { this.unconfirmed++; this.link.send({ t: "set", key: s.key, step: s.step, param: s.param, value: s.value, at: s.at }); this.unsent = undefined; }
-      else this.unsent = { ...s, done: true };
-    } catch (e) { this.error = (e as Error).message; }
+    } catch (e) { this.error = (e as Error).message; this.unsent = unsent; }
+    if (!this.unsent) this.follow();
     this.draw();
   }
   private unsent?: NonNullable<LiveEdit["slide"]>;
