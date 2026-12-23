@@ -1,0 +1,700 @@
+// An asset as the editor sees it: named parts with their surface and their look, read from a GLB and written back.
+//
+// A part is one glTF primitive as one node places it. The operations (edit-ops.ts) work on a Body: all parts in one
+// frame whose y axis is up as the player sees the object, with vertices that share a position joined into one point,
+// so a surface cannot tear along its texture or material seams.
+//
+// Every number that ends up in a mesh is made with + - * / and Math.sqrt only. Those give the same bits in every
+// JavaScript engine, so the game and the CLI build the same mesh from the same steps.
+import { GlbWriter, readAccessor, readFloats, readGLB, type Glb, type GltfMaterial, type Numbers } from "./edit-glb.ts";
+
+export type Vec3 = [number, number, number];
+type Mat = ArrayLike<number>; // column-major 4 x 4, as in glTF and three.js
+
+export interface Attribute { name: string; array: Float32Array; size: number; normalized?: boolean; integer?: "u8" | "u16" }
+export interface Look {
+  color: Vec3; alpha: number; roughness: number; metalness: number; emissive: Vec3; glow: number;
+  textured: boolean; name: string;
+}
+export interface Part {
+  id: string; name: string; node: number; mesh: number; primitive: number; material: number;
+  /** From the vertex data's own space to the asset's. */
+  toAsset: number[];
+  skinned: boolean;
+  position: Float32Array; normal: Float32Array; tangent?: Float32Array;
+  /** RGBA, linear. Absent: white. */
+  color?: Float32Array;
+  rest: Attribute[];
+  /** Morph target deltas. */
+  targets: Record<string, Float32Array>[];
+  index: Uint32Array;
+  look: Look;
+}
+export interface Model { parts: Part[]; skipped: string[] }
+
+// ------------------------------------------------------------------------------------------------ matrices
+
+export const IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+
+export function multiply(a: Mat, b: Mat): number[] {
+  const out = Array<number>(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
+    out[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+  }
+  return out;
+}
+
+/** The inverse of an affine matrix. */
+export function invert(m: Mat): number[] {
+  const [a, b, c, d, e, f, g, h, i] = [m[0], m[4], m[8], m[1], m[5], m[9], m[2], m[6], m[10]];
+  const A = e * i - f * h, B = f * g - d * i, C = d * h - e * g, det = a * A + b * B + c * C;
+  if (!det) throw new Error("A part is scaled to nothing, so it can't be edited");
+  const k = 1 / det;
+  const r = [A * k, B * k, C * k, 0, (c * h - b * i) * k, (a * i - c * g) * k, (b * g - a * h) * k, 0,
+    (b * f - c * e) * k, (c * d - a * f) * k, (a * e - b * d) * k, 0];
+  const [x, y, z] = [m[12], m[13], m[14]];
+  return [...r, -(r[0] * x + r[4] * y + r[8] * z), -(r[1] * x + r[5] * y + r[9] * z), -(r[2] * x + r[6] * y + r[10] * z), 1];
+}
+
+const turn = (m: Mat, [x, y, z]: Vec3): Vec3 =>
+  [m[0] * x + m[4] * y + m[8] * z, m[1] * x + m[5] * y + m[9] * z, m[2] * x + m[6] * y + m[10] * z];
+
+function compose(n: { matrix?: number[]; translation?: number[]; rotation?: number[]; scale?: number[] }): number[] {
+  if (n.matrix) return n.matrix;
+  const [x, y, z, w] = n.rotation ?? [0, 0, 0, 1], [sx, sy, sz] = n.scale ?? [1, 1, 1], [tx, ty, tz] = n.translation ?? [0, 0, 0];
+  return [
+    (1 - 2 * (y * y + z * z)) * sx, 2 * (x * y + w * z) * sx, 2 * (x * z - w * y) * sx, 0,
+    2 * (x * y - w * z) * sy, (1 - 2 * (x * x + z * z)) * sy, 2 * (y * z + w * x) * sy, 0,
+    2 * (x * z + w * y) * sz, 2 * (y * z - w * x) * sz, (1 - 2 * (x * x + y * y)) * sz, 0,
+    tx, ty, tz, 1,
+  ];
+}
+
+export function normalize(v: ArrayLike<number>): Vec3 {
+  const l = Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) || 1;
+  return [v[0] / l, v[1] / l, v[2] / l];
+}
+const cross = (a: Vec3, b: Vec3): Vec3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+
+/** The rotation from asset space to a frame whose y axis is `up`. The identity when up is already +y. */
+export function uprightFrame(up: Vec3): number[] {
+  const y = normalize(up);
+  if (y[1] > 0.99999) return IDENTITY;
+  // Keep x as close as possible to the asset's own x (or z when the object lies along it).
+  const seed: Vec3 = Math.abs(y[0]) < 0.8 ? [1, 0, 0] : [0, 0, 1];
+  const z = normalize(cross(seed, y)), x = cross(y, z);
+  return [x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, 0, 0, 0, 1];
+}
+
+// ------------------------------------------------------------------------------------------------ colours
+
+// Rounded, so that an engine's last bit in Math.pow can't make two hosts disagree.
+const toLinear = Array.from({ length: 256 }, (_, i) => {
+  const s = i / 255;
+  return Math.round((s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4)) * 1e7) / 1e7;
+});
+export function hexToLinear(hex: string): Vec3 {
+  const n = parseInt(hex.slice(1), 16);
+  return [toLinear[n >> 16 & 255], toLinear[n >> 8 & 255], toLinear[n & 255]];
+}
+export function linearToHex(c: ArrayLike<number>): string {
+  const byte = (v: number) => Math.round(255 * Math.min(1, Math.max(0, v <= 0.0031308 ? v * 12.92 : 1.055 * Math.pow(v, 1 / 2.4) - 0.055)));
+  return "#" + [c[0], c[1], c[2]].map(v => byte(v).toString(16).padStart(2, "0")).join("");
+}
+
+// ------------------------------------------------------------------------------------------------ GLB to model
+
+const DRACO = "KHR_draco_mesh_compression";
+
+function look(material: GltfMaterial | undefined, name: string): Look {
+  const p = material?.pbrMetallicRoughness ?? {};
+  const [r, g, b, a] = p.baseColorFactor ?? [1, 1, 1, 1];
+  return {
+    color: [r, g, b], alpha: a, roughness: p.roughnessFactor ?? 1, metalness: p.metallicFactor ?? 1,
+    emissive: (material?.emissiveFactor ?? [0, 0, 0]) as Vec3,
+    glow: material?.extensions?.KHR_materials_emissive_strength?.emissiveStrength ?? 1,
+    textured: !!p.baseColorTexture, name: material?.name ?? name,
+  };
+}
+
+/** Reads a GLB's triangle meshes. What can't be edited is left out and named in `skipped`. */
+export function loadModel(source: Uint8Array | Glb): Model {
+  const glb = source instanceof Uint8Array ? readGLB(source) : source;
+  const { json } = glb, nodes = json.nodes ?? [];
+  const model: Model = { parts: [], skipped: [] };
+  const world = new Map<number, number[]>();
+  const place = (index: number, parent: number[]) => {
+    if (world.has(index)) return;
+    const m = multiply(parent, compose(nodes[index]));
+    world.set(index, m);
+    for (const child of nodes[index].children ?? []) place(child, m);
+  };
+  for (const s of json.scenes ?? []) for (const n of s.nodes ?? []) place(n, IDENTITY);
+  const names = new Map<string, number>();
+  for (const [index, node] of nodes.entries()) {
+    if (node.mesh === undefined || !world.has(index)) continue;
+    const mesh = json.meshes![node.mesh];
+    const base = node.name || mesh.name || "Part";
+    const seen = names.get(base) ?? 0;
+    names.set(base, seen + 1);
+    const name = seen ? `${base} ${seen + 1}` : base;
+    let toAsset = world.get(index)!;
+    const skin = node.skin === undefined ? undefined : json.skins![node.skin];
+    if (skin) {
+      // A skinned mesh ignores its node. In the rest pose a joint's matrix takes its vertices to the asset's space.
+      const joint = world.get(skin.joints[0]) ?? IDENTITY;
+      toAsset = skin.inverseBindMatrices === undefined ? joint
+        : multiply(joint, readFloats(glb, skin.inverseBindMatrices).array.subarray(0, 16));
+    }
+    for (const [primitive, p] of mesh.primitives.entries()) {
+      const why = (p.mode ?? 4) !== 4 ? "is not made of triangles"
+        : p.extensions?.[DRACO] ? "is Draco-compressed"
+        : json.extensionsRequired?.some(e => /meshopt/.test(e)) ? "is meshopt-compressed"
+        : p.attributes.POSITION === undefined ? "has no positions" : undefined;
+      if (why) { model.skipped.push(`${name} ${why}`); continue; }
+      model.parts.push(readPart(glb, { name, node: index, mesh: node.mesh, primitive, toAsset, skinned: !!skin }));
+    }
+  }
+  return model;
+}
+
+function readPart(glb: Glb, at: Pick<Part, "name" | "node" | "mesh" | "primitive" | "toAsset" | "skinned">): Part {
+  const p = glb.json.meshes![at.mesh].primitives[at.primitive];
+  const position = readFloats(glb, p.attributes.POSITION).array, count = position.length / 3;
+  const index = p.indices === undefined ? Uint32Array.from({ length: count }, (_, i) => i)
+    : Uint32Array.from(readAccessor(glb, p.indices).array);
+  const part: Part = {
+    ...at, id: `${at.node}/${at.primitive}`, material: p.material ?? -1, position, normal: new Float32Array(0),
+    rest: [], targets: [], index, look: look(p.material === undefined ? undefined : glb.json.materials![p.material], at.name),
+  };
+  for (const [name, accessor] of Object.entries(p.attributes)) {
+    if (name === "POSITION") continue;
+    const { array, size } = readFloats(glb, accessor);
+    if (name === "NORMAL") part.normal = array;
+    else if (name === "TANGENT") part.tangent = array;
+    else if (name === "COLOR_0") part.color = size === 4 ? array : widen(array);
+    else {
+      const raw = readAccessor(glb, accessor);
+      part.rest.push({ name, array, size, normalized: raw.normalized,
+        integer: raw.array instanceof Uint8Array ? "u8" : raw.array instanceof Uint16Array ? "u16" : undefined });
+    }
+  }
+  for (const t of p.targets ?? []) {
+    part.targets.push(Object.fromEntries(Object.entries(t).map(([k, v]) => [k, readFloats(glb, v).array])));
+  }
+  if (!part.normal.length) part.normal = faceNormals(position, index);
+  return part;
+}
+
+function widen(rgb: Float32Array): Float32Array {
+  const out = new Float32Array(rgb.length / 3 * 4).fill(1);
+  for (let i = 0, k = 0; i < rgb.length; i += 3, k += 4) { out[k] = rgb[i]; out[k + 1] = rgb[i + 1]; out[k + 2] = rgb[i + 2]; }
+  return out;
+}
+
+function faceNormals(p: Float32Array, index: Uint32Array): Float32Array {
+  const n = new Float32Array(p.length);
+  for (let t = 0; t < index.length; t += 3) {
+    const [a, b, c] = [index[t] * 3, index[t + 1] * 3, index[t + 2] * 3];
+    const [ux, uy, uz] = [p[b] - p[a], p[b + 1] - p[a + 1], p[b + 2] - p[a + 2]];
+    const [vx, vy, vz] = [p[c] - p[a], p[c + 1] - p[a + 1], p[c + 2] - p[a + 2]];
+    const f = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx];
+    for (const v of [a, b, c]) for (let k = 0; k < 3; k++) n[v + k] += f[k];
+  }
+  for (let i = 0; i < n.length; i += 3) n.set(normalize(n.subarray(i, i + 3)), i);
+  return n;
+}
+
+// ------------------------------------------------------------------------------------------------ model to GLB
+
+const sameLook = (a: Look, b: Look) => a === b || JSON.stringify(a) === JSON.stringify(b);
+
+/** The source file with the edited parts in place of the originals. Everything else stays as it was. */
+export function saveModel(source: Uint8Array, before: Model, after: Model, version?: Record<string, unknown>): Uint8Array {
+  const glb = readGLB(source), w = new GlbWriter(glb), { json } = w;
+  const changed = after.parts.filter((p, i) => p !== before.parts[i]);
+  // A mesh or material that something unedited also uses must keep its old form.
+  const meshUsers = new Map<number, number>(), newMesh = new Map<number, number>(), newMaterial = new Map<string, number>();
+  for (const n of json.nodes ?? []) if (n.mesh !== undefined) meshUsers.set(n.mesh, (meshUsers.get(n.mesh) ?? 0) + 1);
+  for (const part of changed) {
+    let mesh = newMesh.get(part.node);
+    if (mesh === undefined) {
+      mesh = part.mesh;
+      if (meshUsers.get(mesh)! > 1) {
+        json.meshes!.push(structuredClone(glb.json.meshes![mesh]));
+        mesh = json.meshes!.length - 1;
+        json.nodes![part.node].mesh = mesh;
+      }
+      newMesh.set(part.node, mesh);
+    }
+    const target = json.meshes![mesh].primitives[part.primitive], was = before.parts.find(p => p.id === part.id)!;
+    writeSurface(w, target, part, was);
+    if (!sameLook(part.look, was.look) || (part.color && !was.color && part.material < 0)) {
+      const key = part.material + JSON.stringify(part.look);
+      let material = newMaterial.get(key);
+      if (material === undefined) {
+        const own = part.material < 0 ? {} : structuredClone(glb.json.materials![part.material]);
+        const others = after.parts.some(p => p.material === part.material && !sameLook(p.look, part.look));
+        writeLook(json, own, part.look, was.look);
+        if (others || part.material < 0) material = (json.materials ??= []).push(own) - 1;
+        else json.materials![material = part.material] = own;
+        newMaterial.set(key, material);
+      }
+      target.material = material;
+    }
+  }
+  if (version) json.asset = { ...json.asset, extras: { ...(json.asset as { extras?: object }).extras, threertEdit: version } } as typeof json.asset;
+  return w.finish();
+}
+
+function writeSurface(w: GlbWriter, target: { attributes: Record<string, number>; indices?: number; targets?: Record<string, number>[] }, part: Part, was: Part) {
+  const VERTEX = 34962, INDEX = 34963;
+  if (part.position !== was.position) target.attributes.POSITION = w.add(part.position, "VEC3", { target: VERTEX, bounds: true });
+  if (part.normal !== was.normal) target.attributes.NORMAL = w.add(part.normal, "VEC3", { target: VERTEX });
+  if (part.tangent && part.tangent !== was.tangent) target.attributes.TANGENT = w.add(part.tangent, "VEC4", { target: VERTEX });
+  if (part.color && part.color !== was.color) target.attributes.COLOR_0 = w.add(part.color, "VEC4", { target: VERTEX });
+  if (part.index !== was.index) {
+    const small = part.position.length / 3 < 65535;
+    target.indices = w.add(small ? Uint16Array.from(part.index) : part.index, "SCALAR", { target: INDEX });
+  }
+  const names = ["", "SCALAR", "VEC2", "VEC3", "VEC4"];
+  for (const [i, a] of part.rest.entries()) {
+    if (a.array === was.rest[i].array) continue;
+    let data: Numbers = a.array;
+    const max = a.integer === "u8" ? 255 : 65535;
+    if (a.integer) {
+      data = a.integer === "u8" ? new Uint8Array(a.array.length) : new Uint16Array(a.array.length);
+      for (const [k, v] of a.array.entries()) data[k] = Math.round(a.normalized ? v * max : v);
+    }
+    // Vertex data is aligned to 4 bytes. Only joint indices, colours and weights come in these types, four at a time.
+    if (a.integer === "u8" && a.size !== 4) data = a.array;
+    target.attributes[a.name] = w.add(data, names[a.size], { target: VERTEX, normalized: a.normalized && data !== a.array });
+  }
+  for (const [i, t] of part.targets.entries()) {
+    for (const [name, array] of Object.entries(t)) {
+      if (array !== was.targets[i][name]) target.targets![i][name] = w.add(array, "VEC3", { target: VERTEX, bounds: name === "POSITION" });
+    }
+  }
+}
+
+function writeLook(json: Glb["json"], m: GltfMaterial, now: Look, was: Look) {
+  const pbr = m.pbrMetallicRoughness ??= {};
+  if (now.color.some((v, i) => v !== was.color[i])) pbr.baseColorFactor = [...now.color, now.alpha];
+  if (now.roughness !== was.roughness) pbr.roughnessFactor = now.roughness;
+  if (now.metalness !== was.metalness) pbr.metallicFactor = now.metalness;
+  if (now.emissive.some((v, i) => v !== was.emissive[i])) m.emissiveFactor = now.emissive;
+  if (now.glow !== was.glow) {
+    const name = "KHR_materials_emissive_strength";
+    m.extensions = { ...m.extensions, [name]: { emissiveStrength: now.glow } };
+    if (!json.extensionsUsed?.includes(name)) (json.extensionsUsed ??= []).push(name);
+  }
+}
+
+// ------------------------------------------------------------------------------------------------ the body
+
+/** One part inside a Body. `point[v]` is the joined point that vertex v stands on. */
+export interface Limb { part: Part; point: Uint32Array; moved: boolean; painted: boolean }
+export interface Bounds { min: Vec3; max: Vec3 }
+
+export class Body {
+  limbs: Limb[] = [];
+  /** The points' positions, 3 numbers each, in the upright frame. */
+  p = new Float64Array(0);
+  private n?: Float64Array;
+  /** From the asset's space to the one `p` is in. */
+  private frame = IDENTITY;
+
+  constructor(model: Model) {
+    this.limbs = model.parts.map(part => ({ part: { ...part, look: { ...part.look } }, point: new Uint32Array(0), moved: false, painted: false }));
+    this.join();
+  }
+
+  /** Turns the points so that y is up. The points stay as they are when it already is. */
+  orient(up: Vec3) {
+    const frame = uprightFrame(up);
+    if (frame.every((v, i) => v === this.frame[i])) return;
+    const m = multiply(frame, invert(this.frame)), { p } = this;
+    for (let i = 0; i < p.length; i += 3) p.set(turn(m, [p[i], p[i + 1], p[i + 2]]), i);
+    this.frame = frame;
+    this.n = undefined;
+  }
+
+  /** A direction or a point given in the asset's space, in the current one. */
+  local(v: Vec3): Vec3 { return turn(this.frame, v); }
+
+  /** Joins the vertices of all parts that share a position. */
+  private join() {
+    const total = this.limbs.reduce((n, l) => n + l.part.position.length, 0);
+    const all = new Float64Array(total);
+    let at = 0, size = 0;
+    for (const { part } of this.limbs) {
+      const m = part.toAsset, v = part.position;
+      for (let i = 0; i < v.length; i += 3, at += 3) {
+        for (let k = 0; k < 3; k++) {
+          const x = all[at + k] = m[k] * v[i] + m[4 + k] * v[i + 1] + m[8 + k] * v[i + 2] + m[12 + k];
+          size = Math.max(size, Math.abs(x));
+        }
+      }
+    }
+    const step = Math.max(size, 1e-9) * 2e-6;
+    const table = new PointTable(total / 3);
+    const points: number[] = [];
+    at = 0;
+    for (const limb of this.limbs) {
+      const count = limb.part.position.length / 3;
+      limb.point = new Uint32Array(count);
+      for (let i = 0; i < count; i++, at += 3) {
+        const [x, y, z] = [all[at], all[at + 1], all[at + 2]];
+        const found = table.find(Math.round(x / step), Math.round(y / step), Math.round(z / step), points.length / 3);
+        if (found * 3 === points.length) points.push(x, y, z);
+        limb.point[i] = found;
+      }
+    }
+    this.p = Float64Array.from(points);
+    this.n = undefined;
+  }
+
+  get count() { return this.p.length / 3; }
+  get triangles() { return this.limbs.reduce((n, l) => n + l.part.index.length / 3, 0); }
+
+  /** Marks the limbs that own a point with some weight as reshaped. */
+  touch(weight?: ArrayLike<number>) {
+    this.n = undefined;
+    for (const l of this.limbs) l.moved ||= !weight || l.point.some(i => weight[i] !== 0);
+  }
+
+  /** Unit normals of the points: the faces around each, weighted by their angle there (Thürmer and Wüthrich,
+   *  "Computing vertex normals from polygonal facets", 1998). */
+  normals(): Float64Array {
+    if (this.n) return this.n;
+    const { p } = this, n = new Float64Array(p.length);
+    for (const { part, point } of this.limbs) {
+      for (let t = 0; t < part.index.length; t += 3) {
+        addFaceNormal(p, n, point[part.index[t]] * 3, point[part.index[t + 1]] * 3, point[part.index[t + 2]] * 3);
+      }
+    }
+    for (let i = 0; i < n.length; i += 3) {
+      const l = Math.sqrt(n[i] * n[i] + n[i + 1] * n[i + 1] + n[i + 2] * n[i + 2]) || 1;
+      n[i] /= l; n[i + 1] /= l; n[i + 2] /= l;
+    }
+    return this.n = n;
+  }
+
+  /** 1 for the points of the named part (all parts without a name), 0 for the rest. */
+  mask(name?: string): Float64Array {
+    const out = new Float64Array(this.count);
+    for (const l of this.limbs) if (!name || l.part.name === name) for (const i of l.point) out[i] = 1;
+    return out;
+  }
+
+  bounds(mask?: ArrayLike<number>): Bounds {
+    const min: Vec3 = [Infinity, Infinity, Infinity], max: Vec3 = [-Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < this.count; i++) if (!mask || mask[i]) for (let k = 0; k < 3; k++) {
+      min[k] = Math.min(min[k], this.p[i * 3 + k]); max[k] = Math.max(max[k], this.p[i * 3 + k]);
+    }
+    return { min, max };
+  }
+
+  /** Surface area around each point, a third of every face it belongs to. */
+  areas(mask?: ArrayLike<number>): Float64Array {
+    const out = new Float64Array(this.count), { p } = this;
+    for (const { part, point } of this.limbs) for (let t = 0; t < part.index.length; t += 3) {
+      const [a, b, c] = [point[part.index[t]], point[part.index[t + 1]], point[part.index[t + 2]]];
+      if (mask && !(mask[a] && mask[b] && mask[c])) continue;
+      const area = triangleArea(p, a * 3, b * 3, c * 3) / 3;
+      out[a] += area; out[b] += area; out[c] += area;
+    }
+    return out;
+  }
+
+  /** The points each point is joined to by an edge, as offsets into one list. */
+  neighbours(): { start: Uint32Array; list: Uint32Array } {
+    const start = new Uint32Array(this.count + 1);
+    const each = (visit: (a: number, b: number) => void) => {
+      for (const { part: { index }, point } of this.limbs) for (let t = 0; t < index.length; t += 3) {
+        const [a, b, c] = [point[index[t]], point[index[t + 1]], point[index[t + 2]]];
+        if (a !== b) visit(a, b);
+        if (b !== c) visit(b, c);
+        if (c !== a) visit(c, a);
+      }
+    };
+    each((a, b) => { start[a + 1]++; start[b + 1]++; });
+    for (let i = 1; i < start.length; i++) start[i] += start[i - 1];
+    const at = start.slice(), list = new Uint32Array(start[this.count]);
+    each((a, b) => { list[at[a]++] = b; list[at[b]++] = a; });
+    return { start, list };
+  }
+
+  /**
+   * Splits edges longer than `longest` where the mask is set, until none is left or the body has `most` triangles.
+   * Every split is decided by an edge's two points alone, so the faces on both sides of a seam split alike
+   * and no gap opens. (Conforming refinement by edge marking: Bank, Sherman and Weiser, "Refinement algorithms and
+   * data structures for regular local mesh refinement", 1983.)
+   */
+  refine(longest: number, mask?: ArrayLike<number>, most = 60000): boolean {
+    const limit = longest * longest;
+    let changed = false;
+    for (let round = 0; round < 8 && this.triangles < most; round++) {
+      const { p } = this, count = this.count;
+      const split = new Map<number, number>();
+      const key = (a: number, b: number) => a < b ? a * count + b : b * count + a;
+      const long = (a: number, b: number) => {
+        if (mask && !(mask[a] || mask[b])) return false;
+        const [x, y, z] = [p[a * 3] - p[b * 3], p[a * 3 + 1] - p[b * 3 + 1], p[a * 3 + 2] - p[b * 3 + 2]];
+        return x * x + y * y + z * z > limit;
+      };
+      const grown: number[] = [];
+      const mark = (a: number, b: number) => {
+        const k = key(a, b);
+        if (split.has(k) || !long(a, b)) return;
+        split.set(k, count + grown.length / 3);
+        grown.push((p[a * 3] + p[b * 3]) / 2, (p[a * 3 + 1] + p[b * 3 + 1]) / 2, (p[a * 3 + 2] + p[b * 3 + 2]) / 2);
+      };
+      for (const { part: { index }, point } of this.limbs) for (let t = 0; t < index.length; t += 3) {
+        const [a, b, c] = [point[index[t]], point[index[t + 1]], point[index[t + 2]]];
+        mark(a, b); mark(b, c); mark(c, a);
+      }
+      if (!grown.length) break;
+      changed = true;
+      const wider = new Float64Array(p.length + grown.length);
+      wider.set(p); wider.set(grown, p.length);
+      if (mask) {
+        const more = new Float64Array(wider.length / 3);
+        more.set(mask);
+        for (const [k, v] of split) more[v] = Math.max(mask[Math.floor(k / count)], mask[k % count]);
+        mask = more;
+      }
+      this.p = wider;
+      for (const limb of this.limbs) splitLimb(limb, (a, b) => split.get(key(a, b)));
+    }
+    if (changed) this.n = undefined;
+    return changed;
+  }
+
+  /** A copy that can be changed without changing this one. Vertex arrays are shared until something replaces them. */
+  clone(): Body {
+    const copy: Body = Object.create(Body.prototype);
+    Object.assign(copy, this, {
+      p: this.p.slice(),
+      limbs: this.limbs.map(l => ({ ...l, part: { ...l.part, look: { ...l.part.look } } })),
+    });
+    return copy;
+  }
+
+  /** The edited parts. A part that no step touched comes back as the same object. */
+  finish(source: Model): Model {
+    const parts = this.limbs.map((limb, i) => {
+      const was = source.parts[i], { part } = limb;
+      const relooked = JSON.stringify(part.look) !== JSON.stringify(was.look);
+      if (!limb.moved && !limb.painted && part.index === was.index && !relooked) return was;
+      if (limb.moved) settle(this, limb, multiply(this.frame, was.toAsset));
+      return part;
+    });
+    return { parts, skipped: source.skipped };
+  }
+}
+
+function triangleArea(p: Float64Array, a: number, b: number, c: number) {
+  const [ux, uy, uz] = [p[b] - p[a], p[b + 1] - p[a + 1], p[b + 2] - p[a + 2]];
+  const [vx, vy, vz] = [p[c] - p[a], p[c + 1] - p[a + 1], p[c + 2] - p[a + 2]];
+  const [x, y, z] = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx];
+  return Math.sqrt(x * x + y * y + z * z) / 2;
+}
+
+/** Adds the face a b c to the normals at its corners `na`, `nb`, `nc` (offsets; the points' own by default). */
+function addFaceNormal(p: ArrayLike<number>, n: Float64Array | Float32Array, a: number, b: number, c: number, na = a, nb = b, nc = c) {
+  const ux = p[b] - p[a], uy = p[b + 1] - p[a + 1], uz = p[b + 2] - p[a + 2];
+  const vx = p[c] - p[a], vy = p[c + 1] - p[a + 1], vz = p[c + 2] - p[a + 2];
+  const wx = p[c] - p[b], wy = p[c + 1] - p[b + 1], wz = p[c + 2] - p[b + 2];
+  let x = uy * vz - uz * vy, y = uz * vx - ux * vz, z = ux * vy - uy * vx;
+  const area = Math.sqrt(x * x + y * y + z * z);
+  if (!(area > 0)) return;
+  x /= area; y /= area; z /= area;
+  const lu = Math.sqrt(ux * ux + uy * uy + uz * uz), lv = Math.sqrt(vx * vx + vy * vy + vz * vz), lw = Math.sqrt(wx * wx + wy * wy + wz * wz);
+  const wa = angle((ux * vx + uy * vy + uz * vz) / (lu * lv));
+  const wb = angle(-(ux * wx + uy * wy + uz * wz) / (lu * lw));
+  const wc = angle((vx * wx + vy * wy + vz * wz) / (lv * lw));
+  n[na] += x * wa; n[na + 1] += y * wa; n[na + 2] += z * wa;
+  n[nb] += x * wb; n[nb + 1] += y * wb; n[nb + 2] += z * wb;
+  n[nc] += x * wc; n[nc + 1] += y * wc; n[nc + 2] += z * wc;
+}
+
+// acos to 7e-5 rad with arithmetic only (Abramowitz and Stegun, "Handbook of Mathematical Functions", 4.4.45).
+function angle(cos: number) {
+  const x = Math.min(1, Math.abs(cos));
+  const a = Math.sqrt(1 - x) * (1.5707288 + x * (-0.2121144 + x * (0.0742610 - 0.0187293 * x)));
+  return cos < 0 ? 3.141592653589793 - a : a;
+}
+
+/** Splits a limb's faces at the marked edges and blends every vertex attribute at the new vertices. */
+function splitLimb(limb: Limb, middle: (a: number, b: number) => number | undefined) {
+  const { part, point } = limb, { index } = part;
+  const from: number[] = [], points: number[] = [], faces: number[] = [];
+  const count = part.position.length / 3;
+  const made = new Map<number, number>();
+  const cut = (a: number, b: number) => {
+    const m = middle(point[a], point[b]);
+    if (m === undefined) return -1;
+    const k = a < b ? a * count + b : b * count + a;
+    let v = made.get(k);
+    if (v === undefined) {
+      made.set(k, v = count + points.length);
+      from.push(Math.min(a, b), Math.max(a, b));
+      points.push(m);
+    }
+    return v;
+  };
+  for (let t = 0; t < index.length; t += 3) {
+    let [a, b, c] = [index[t], index[t + 1], index[t + 2]];
+    let [ab, bc, ca] = [cut(a, b), cut(b, c), cut(c, a)];
+    const cuts = Number(ab >= 0) + Number(bc >= 0) + Number(ca >= 0);
+    if (cuts === 0) { faces.push(a, b, c); continue; }
+    if (cuts === 3) { faces.push(a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca); continue; }
+    // Turn the face until the first edge is cut and, with two cuts, the last one is not.
+    while (ab < 0 || (cuts === 2 && ca >= 0)) [a, b, c, ab, bc, ca] = [b, c, a, bc, ca, ab];
+    if (cuts === 1) faces.push(a, ab, c, ab, b, c);
+    else faces.push(ab, b, bc, a, ab, bc, a, bc, c);
+  }
+  if (!points.length) return;
+  part.index = Uint32Array.from(faces);
+  const blend = (array: Float32Array, size: number) => {
+    const out = new Float32Array(array.length + from.length / 2 * size);
+    out.set(array);
+    for (let i = 0, at = array.length; i < from.length; i += 2) for (let k = 0; k < size; k++) {
+      out[at++] = (array[from[i] * size + k] + array[from[i + 1] * size + k]) / 2;
+    }
+    return out;
+  };
+  const unit = (array: Float32Array, size: number) => {
+    const out = blend(array, size);
+    for (let i = array.length; i < out.length; i += size) out.set(normalize([out[i], out[i + 1], out[i + 2]]), i);
+    return out;
+  };
+  part.position = blend(part.position, 3);
+  part.normal = unit(part.normal, 3);
+  if (part.tangent) {
+    const { tangent } = part;
+    part.tangent = unit(tangent, 4);
+    for (let i = tangent.length + 3, k = 0; i < part.tangent.length; i += 4, k += 2) part.tangent[i] = tangent[from[k] * 4 + 3];
+  }
+  if (part.color) part.color = blend(part.color, 4);
+  part.rest = blendRest(part.rest, from, blend);
+  part.targets = part.targets.map(t => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, blend(v, 3)])));
+  const joined = new Uint32Array(point.length + points.length);
+  joined.set(point); joined.set(points, point.length);
+  limb.point = joined;
+}
+
+/** Texture coordinates and the like are averaged. Joints can't be: the new vertex gets the strongest four of both. */
+function blendRest(rest: Attribute[], from: number[], blend: (array: Float32Array, size: number) => Float32Array): Attribute[] {
+  const sets = rest.filter(a => a.name.startsWith("JOINTS_")).map(j => ({ j, w: rest.find(a => a.name === "WEIGHTS_" + j.name.slice(7)) }));
+  const out = rest.map(a => ({ ...a, array: a.name.startsWith("JOINTS_") ? a.array : blend(a.array, a.size) }));
+  if (!sets.length) return out;
+  const added = from.length / 2;
+  const grow = (a: Attribute) => { const g = new Float32Array(a.array.length + added * a.size); g.set(a.array); return g; };
+  const joints = sets.map(s => grow(s.j)), weights = sets.map(s => s.w ? grow(s.w) : undefined);
+  for (let i = 0; i < added; i++) {
+    const sum = new Map<number, number>();
+    for (const v of [from[i * 2], from[i * 2 + 1]]) for (const { j, w } of sets) for (let k = 0; k < 4; k++) {
+      const weight = w ? w.array[v * 4 + k] : 0, joint = j.array[v * 4 + k];
+      if (weight > 0) sum.set(joint, (sum.get(joint) ?? 0) + weight);
+    }
+    const best = [...sum].sort((a, b) => b[1] - a[1] || a[0] - b[0]).slice(0, sets.length * 4);
+    const total = best.reduce((n, [, w]) => n + w, 0) || 1;
+    for (const [n, [joint, weight]] of best.entries()) {
+      const set = n >> 2, at = (sets[set].j.array.length / 4 + i) * 4 + (n & 3);
+      joints[set][at] = joint;
+      if (weights[set]) weights[set]![at] = weight / total;
+    }
+  }
+  for (const [s, { j, w }] of sets.entries()) {
+    out[rest.indexOf(j)].array = joints[s];
+    if (w) out[rest.indexOf(w)].array = weights[s]!;
+  }
+  return out;
+}
+
+/** Takes a reshaped limb back to the part's own space, with normals and tangents that fit the new surface. */
+function settle(body: Body, limb: Limb, toBody: number[]) {
+  const { part, point } = limb, { p } = body;
+  const back = invert(toBody);
+  const position = new Float32Array(part.position.length);
+  for (let v = 0, i = 0; v < point.length; v++, i += 3) {
+    const [x, y, z] = [p[point[v] * 3], p[point[v] * 3 + 1], p[point[v] * 3 + 2]];
+    for (let k = 0; k < 3; k++) {
+      const now = back[k] * x + back[4 + k] * y + back[8 + k] * z + back[12 + k];
+      // Going through the upright frame costs a rounding. A vertex that stayed put keeps its exact old value.
+      const old = part.position[i + k];
+      position[i + k] = Math.abs(now - old) <= 1e-6 * (Math.abs(old) + 1e-3) ? old : now;
+    }
+  }
+  // Vertices on one point that faced the same way before belong to one smooth surface. Others are a hard edge.
+  const group = new Uint32Array(point.length), first = new Map<number, number[]>();
+  for (let v = 0; v < point.length; v++) {
+    const same = first.get(point[v]);
+    const n = part.normal, i = v * 3;
+    const match = same?.find(o => n[o * 3] * n[i] + n[o * 3 + 1] * n[i + 1] + n[o * 3 + 2] * n[i + 2] > 0.985);
+    group[v] = match ?? v;
+    if (match === undefined) { if (same) same.push(v); else first.set(point[v], [v]); }
+  }
+  const sum = new Float64Array(position.length);
+  for (let t = 0; t < part.index.length; t += 3) {
+    const [a, b, c] = [part.index[t], part.index[t + 1], part.index[t + 2]];
+    addFaceNormal(position, sum, a * 3, b * 3, c * 3, group[a] * 3, group[b] * 3, group[c] * 3);
+  }
+  const normal = new Float32Array(position.length);
+  for (let v = 0; v < point.length; v++) {
+    const g = group[v] * 3, empty = !(sum[g] || sum[g + 1] || sum[g + 2]);
+    normal.set(empty ? part.normal.subarray(v * 3, v * 3 + 3) : normalize([sum[g], sum[g + 1], sum[g + 2]]), v * 3);
+  }
+  part.position = position;
+  part.normal = normal;
+  if (part.tangent) part.tangent = tangents(part);
+}
+
+/** Tangents from the texture coordinates (Lengyel, "Computing Tangent Space Basis Vectors for an Arbitrary Mesh", 2001). */
+function tangents(part: Part): Float32Array {
+  const { position: p, normal: n, index } = part;
+  const old = part.tangent!, uv = part.rest.find(a => a.name === "TEXCOORD_0")?.array;
+  const sum = new Float64Array(p.length);
+  if (uv) for (let t = 0; t < index.length; t += 3) {
+    const [a, b, c] = [index[t], index[t + 1], index[t + 2]];
+    const s1 = uv[b * 2] - uv[a * 2], s2 = uv[c * 2] - uv[a * 2], t1 = uv[b * 2 + 1] - uv[a * 2 + 1], t2 = uv[c * 2 + 1] - uv[a * 2 + 1];
+    const det = s1 * t2 - s2 * t1;
+    if (!det) continue;
+    for (let k = 0; k < 3; k++) {
+      const x = ((p[b * 3 + k] - p[a * 3 + k]) * t2 - (p[c * 3 + k] - p[a * 3 + k]) * t1) / det;
+      sum[a * 3 + k] += x; sum[b * 3 + k] += x; sum[c * 3 + k] += x;
+    }
+  }
+  const out = new Float32Array(old.length);
+  for (let v = 0; v < p.length / 3; v++) {
+    const i = v * 3, has = sum[i] || sum[i + 1] || sum[i + 2];
+    const [x, y, z] = has ? [sum[i], sum[i + 1], sum[i + 2]] : [old[v * 4], old[v * 4 + 1], old[v * 4 + 2]];
+    const d = x * n[i] + y * n[i + 1] + z * n[i + 2];
+    out.set(normalize([x - n[i] * d, y - n[i + 1] * d, z - n[i + 2] * d]), v * 4);
+    out[v * 4 + 3] = old[v * 4 + 3];
+  }
+  return out;
+}
+
+/** An open-addressing table from whole-number positions to point numbers. */
+class PointTable {
+  private readonly slots: Int32Array;
+  private readonly keys: Float64Array;
+  constructor(expected: number) {
+    let size = 16;
+    while (size < expected * 2) size *= 2;
+    this.slots = new Int32Array(size).fill(-1);
+    this.keys = new Float64Array(size * 3);
+  }
+  find(x: number, y: number, z: number, next: number): number {
+    const last = this.slots.length - 1;
+    let i = (Math.imul(x, 73856093) ^ Math.imul(y, 19349663) ^ Math.imul(z, 83492791)) & last;
+    for (; this.slots[i] >= 0; i = i + 1 & last) {
+      if (this.keys[i * 3] === x && this.keys[i * 3 + 1] === y && this.keys[i * 3 + 2] === z) return this.slots[i];
+    }
+    this.keys[i * 3] = x; this.keys[i * 3 + 1] = y; this.keys[i * 3 + 2] = z;
+    return this.slots[i] = next;
+  }
+}

@@ -1,0 +1,603 @@
+// The one catalogue of operations. The CLI's help, the validator, the LLM's instructions and the sliders are all
+// made from this list, so an operation or a range is written down once.
+//
+// Amounts are shares (0 to 1) of the object's own size, so the same number means the same thing for a pebble and a
+// cliff. "Top" is the top as the player sees it: Body.orient has turned the points before an operation runs.
+import { hexToLinear, type Body, type Limb, type Vec3 } from "./edit-model.ts";
+
+export type Where = "all" | "top" | "sides" | "bottom" | "click";
+export interface NumberParam { kind: "number"; unit: string; min: number; max: number; default: number; step: number; doc: string }
+export interface ChoiceParam { kind: "choice"; choices: string[]; default: string; doc: string }
+export interface ColorParam { kind: "color"; default: string; doc: string }
+export type Param = NumberParam | ChoiceParam | ColorParam;
+export type Values = Record<string, number | string>;
+
+export interface Target {
+  /** A part's name. Absent: the whole object. */
+  part?: string;
+  where?: Where;
+  /** Only this high up and higher, as a share of the height. `below` is the other end. */
+  above?: number; below?: number;
+}
+/** What an operation gets to work with. `n` and `s` read a value that has been checked and filled in. */
+export interface Job {
+  body: Body; target: Target; seed: number;
+  /** The clicked point and the surface direction there. */
+  at?: Vec3; facing?: Vec3;
+  /** The player's right and away-from-the-player directions. */
+  right: Vec3; away: Vec3;
+  n(name: string): number; s(name: string): string; warn(message: string): void;
+}
+export interface Operation {
+  doc: string; says: string; where: Where[]; params: Record<string, Param>; run(job: Job): void;
+}
+
+const share = (doc: string, min: number, max: number, def: number, step = 0.01, unit = "of the object's size"): NumberParam =>
+  ({ kind: "number", unit, min, max, default: def, step, doc });
+const strength = (doc: string, def: number): NumberParam => share(doc, 0, 1, def, 0.01, "0 none, 1 full");
+const times = (doc: string, max = 5): NumberParam => share(doc, 0.1, max, 1, 0.01, "times its present size");
+
+// ------------------------------------------------------------------------------------------------ noise
+
+/** A whole number from whole numbers, the same in every engine. */
+function hash(x: number, y: number, z: number, seed: number) {
+  let h = Math.imul(x, 0x27d4eb2d) ^ Math.imul(y, 0x165667b1) ^ Math.imul(z, 0x5f356495) ^ Math.imul(seed, 0x2c1b3c6d);
+  h = Math.imul(h ^ h >>> 15, 0x2c1b3c6d);
+  h = Math.imul(h ^ h >>> 12, 0x297a2d39);
+  return (h ^ h >>> 15) >>> 0;
+}
+const fade = (t: number) => t * t * t * (t * (t * 6 - 15) + 10);
+const mix = (a: number, b: number, t: number) => a + (b - a) * t;
+const clamp = (v: number, a = 0, b = 1) => v < a ? a : v > b ? b : v;
+const smoothstep = (a: number, b: number, v: number) => { const t = clamp((v - a) / (b - a)); return t * t * (3 - 2 * t); };
+
+/** Gradient noise, about -1..1 (Perlin, "Improving Noise", 2002, with a seeded hash in place of its table). */
+function gradientNoise(x: number, y: number, z: number, seed: number) {
+  const [i, j, k] = [Math.floor(x), Math.floor(y), Math.floor(z)], [u, v, w] = [x - i, y - j, z - k];
+  const corner = (a: number, b: number, c: number) => {
+    const h = hash(i + a, j + b, k + c, seed) % 12, [p, q, r] = [u - a, v - b, w - c];
+    const g = h < 8 ? p : q, f = h < 4 ? q : h === 8 || h === 9 || h < 8 ? r : p;
+    return (h & 1 ? -g : g) + (h & 2 ? -f : f);
+  };
+  const [s, t, o] = [fade(u), fade(v), fade(w)];
+  return mix(
+    mix(mix(corner(0, 0, 0), corner(1, 0, 0), s), mix(corner(0, 1, 0), corner(1, 1, 0), s), t),
+    mix(mix(corner(0, 0, 1), corner(1, 0, 1), s), mix(corner(0, 1, 1), corner(1, 1, 1), s), t), o);
+}
+const layered = (x: number, y: number, z: number, seed: number) =>
+  (gradientNoise(x, y, z, seed) + gradientNoise(x * 2.03, y * 2.03, z * 2.03, seed + 1) / 2 + gradientNoise(x * 4.1, y * 4.1, z * 4.1, seed + 2) / 4) / 1.3;
+
+/** Flat, tilted chips: every point takes the plane of its nearest cell (cells: Worley, "A Cellular Texture Basis
+ *  Function", 1996). About -1..1, with steps between the chips. */
+function chips(x: number, y: number, z: number, seed: number) {
+  const [i, j, k] = [Math.floor(x), Math.floor(y), Math.floor(z)];
+  let best = Infinity, value = 0;
+  for (let a = i - 1; a <= i + 1; a++) for (let b = j - 1; b <= j + 1; b++) for (let c = k - 1; c <= k + 1; c++) {
+    const h = hash(a, b, c, seed);
+    const [p, q, r] = [x - a - (h & 1023) / 1023, y - b - (h >>> 10 & 1023) / 1023, z - c - (h >>> 20 & 1023) / 1023];
+    const d = p * p + q * q + r * r;
+    if (d >= best) continue;
+    best = d;
+    const g = hash(a, b, c, seed + 77);
+    value = (g & 255) / 255 - 0.5 + p * ((g >>> 8 & 255) / 128 - 1) + q * ((g >>> 16 & 255) / 128 - 1) + r * ((g >>> 24) / 128 - 1);
+  }
+  return clamp(value, -1, 1);
+}
+
+/** Sine and cosine of an angle in degrees, from arithmetic alone (Taylor series after reducing to an eighth turn). */
+function sincos(degrees: number): [number, number] {
+  let quarter = Math.round(degrees / 90);
+  const x = (degrees - quarter * 90) * 0.017453292519943295, x2 = x * x;
+  const s = x * (1 - x2 / 6 * (1 - x2 / 20 * (1 - x2 / 42 * (1 - x2 / 72 * (1 - x2 / 110)))));
+  const c = 1 - x2 / 2 * (1 - x2 / 12 * (1 - x2 / 30 * (1 - x2 / 56 * (1 - x2 / 90 * (1 - x2 / 132)))));
+  quarter = (quarter % 4 + 4) % 4;
+  return quarter === 0 ? [s, c] : quarter === 1 ? [c, -s] : quarter === 2 ? [-s, -c] : [-c, s];
+}
+
+// ------------------------------------------------------------------------------------------------ targets
+
+interface Frame { min: Vec3; max: Vec3; height: number; size: number; mask: Float64Array }
+
+/** The box and size of what a step is about: the named part, or the whole object. */
+function frameOf(job: Job): Frame {
+  const mask = job.body.mask(job.target.part), { min, max } = job.body.bounds(mask);
+  const size = Math.max(max[0] - min[0], max[1] - min[1], max[2] - min[2]) || 1;
+  return { min, max, height: max[1] - min[1] || 1e-9, size, mask };
+}
+
+/**
+ * How strongly each point belongs to the target, 0 to 1, with soft edges. `facing` is for things that lie on a surface:
+ * the top is then whatever faces up, not the highest region.
+ */
+function region(job: Job, f: Frame, facing: boolean, radius = 0.25): Float64Array {
+  const { body, target } = job, { p } = body, n = body.normals(), out = new Float64Array(body.count);
+  const where = target.where ?? "all", at = job.at && body.local(job.at);
+  if (where === "click" && !at) throw new Error("There is no clicked point");
+  const reach = radius * f.size;
+  for (let i = 0; i < out.length; i++) {
+    if (!f.mask[i]) continue;
+    const h = (p[i * 3 + 1] - f.min[1]) / f.height, up = n[i * 3 + 1];
+    let w = 1;
+    if (where === "top") w = facing ? smoothstep(0.2, 0.6, up) * smoothstep(0.1, 0.4, h) : smoothstep(0.55, 0.8, h);
+    else if (where === "bottom") w = facing ? smoothstep(0.2, 0.6, -up) : smoothstep(0.45, 0.2, h);
+    else if (where === "sides") w = smoothstep(0.75, 0.5, Math.abs(up));
+    else if (where === "click") {
+      const [x, y, z] = [p[i * 3] - at![0], p[i * 3 + 1] - at![1], p[i * 3 + 2] - at![2]];
+      const t = Math.min(1, (x * x + y * y + z * z) / (reach * reach));
+      w = (1 - t) * (1 - t);
+    }
+    if (target.above !== undefined) w *= smoothstep(target.above - 0.05, target.above + 0.05, h);
+    if (target.below !== undefined) w *= smoothstep(target.below + 0.05, target.below - 0.05, h);
+    out[i] = w;
+  }
+  return out;
+}
+
+const only = (w: Float64Array) => w.some(v => v > 0);
+function needPoints(job: Job, w: Float64Array) {
+  if (!only(w)) job.warn("nothing lies in that place, so this step changed nothing");
+}
+
+// ------------------------------------------------------------------------------------------------ colour
+
+/** Gives a part new colours. The material takes the brightest value per channel and the vertices the rest of it, so
+ *  vertex colours stay within 0..1 as glTF wants them. */
+function repaint(limb: Limb, weight: Float64Array, colour: (now: Vec3, w: number, point: number) => Vec3) {
+  const { part, point } = limb;
+  if (!point.some(i => weight[i] > 0)) return;
+  const base = part.look.color, count = point.length, want = new Float64Array(count * 3), most: Vec3 = [0, 0, 0];
+  let same = true;
+  for (let v = 0; v < count; v++) {
+    const c = part.color;
+    const now: Vec3 = c ? [base[0] * c[v * 4], base[1] * c[v * 4 + 1], base[2] * c[v * 4 + 2]] : base;
+    const next = weight[point[v]] > 0 ? colour(now, weight[point[v]], point[v]) : now;
+    for (let k = 0; k < 3; k++) {
+      want[v * 3 + k] = clamp(next[k]);
+      most[k] = Math.max(most[k], want[v * 3 + k]);
+      if (want[v * 3 + k] !== want[k]) same = false;
+    }
+  }
+  const alpha = part.color;
+  part.look = { ...part.look, color: most.map(v => Math.round(v * 1e6) / 1e6) as Vec3 };
+  limb.painted = true;
+  if (same && !alpha) return;
+  const color = new Float32Array(count * 4);
+  for (let v = 0; v < count; v++) {
+    for (let k = 0; k < 3; k++) color[v * 4 + k] = same || !part.look.color[k] ? 1 : Math.min(1, want[v * 3 + k] / part.look.color[k]);
+    color[v * 4 + 3] = alpha ? alpha[v * 4 + 3] : 1;
+  }
+  part.color = color;
+}
+
+const lightness = ([r, g, b]: Vec3) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+
+/** What a surface can be covered with: colour, a second colour to break it up, and how rough it is. */
+const COVERS: Record<string, { color: string; second: string; roughness: number }> = {
+  moss: { color: "#4f7a28", second: "#2f5a1c", roughness: 0.95 },
+  grass: { color: "#5f9a2e", second: "#3d7420", roughness: 0.9 },
+  snow: { color: "#f4f7fb", second: "#dfe8f2", roughness: 0.7 },
+  ice: { color: "#bfe3f2", second: "#8cc6e0", roughness: 0.12 },
+  dirt: { color: "#5a4128", second: "#3d2c1a", roughness: 1 },
+  mud: { color: "#4a3320", second: "#38261a", roughness: 0.35 },
+  sand: { color: "#d2b37a", second: "#b8965c", roughness: 1 },
+  dust: { color: "#b5aa98", second: "#a0957f", roughness: 1 },
+  rust: { color: "#8f4a20", second: "#5f2c14", roughness: 0.95 },
+  soot: { color: "#1c1a19", second: "#2b2826", roughness: 1 },
+};
+
+// ------------------------------------------------------------------------------------------------ the operations
+
+export const OPERATIONS: Record<string, Operation> = {
+  flatten: {
+    doc: "Levels the highest part (or the lowest, or the clicked spot) into a flat plane. The rest keeps its shape.",
+    says: "flatter on top, something to stand on, level it off, like a table",
+    where: ["top", "bottom", "click"],
+    params: {
+      amount: strength("how level it gets", 0.9),
+      depth: share("how far below the highest point the flat plane lies. More depth gives a wider flat area", 0.02, 0.8, 0.25, 0.01, "of the height"),
+    },
+    run(job) {
+      const f = frameOf(job), { body } = job, amount = job.n("amount"), depth = job.n("depth");
+      body.refine(f.size / 18, f.mask);
+      if (job.target.where === "click") return flattenSpot(job, amount, depth);
+      const sign = job.target.where === "bottom" ? -1 : 1, mask = body.mask(job.target.part), { p } = body, n = body.normals();
+      const plane = sign > 0 ? f.max[1] - depth * f.height : f.min[1] + depth * f.height;
+      const w = new Float64Array(body.count), band = depth * f.height * 0.5;
+      for (let i = 0; i < w.length; i++) if (mask[i]) {
+        const over = (p[i * 3 + 1] - plane) * sign;
+        // Peaks come down to the plane. Dips just below it that face up are filled, so the plane has no holes.
+        w[i] = over > 0 ? 1 : n[i * 3 + 1] * sign > 0.3 ? smoothstep(-band, 0, over) * 0.8 : 0;
+      }
+      for (let i = 0; i < w.length; i++) p[i * 3 + 1] += (plane - p[i * 3 + 1]) * amount * w[i];
+      body.touch(w);
+    },
+  },
+
+  scale: {
+    doc: "Makes the whole object or one part bigger or smaller. It keeps standing where it stands, and parts on top of a scaled part move with it. width is both horizontal directions.",
+    says: "bigger, twice as tall, wider, fatter, thinner, squash it, longer legs",
+    where: ["all"],
+    params: { size: times("in every direction"), height: times("up and down only"), width: times("sideways only") },
+    run(job) {
+      const f = frameOf(job), { body } = job, { p } = body;
+      const tall = job.n("size") * job.n("height"), wide = job.n("size") * job.n("width");
+      const [cx, cz] = [(f.min[0] + f.max[0]) / 2, (f.min[2] + f.max[2]) / 2];
+      const lift = job.target.part ? carried(job, f) : undefined;
+      // A part that only hangs from something above keeps its upper end in place.
+      const foot = lift?.hangs ? f.max[1] : f.min[1];
+      for (let i = 0; i < body.count; i++) {
+        if (f.mask[i]) {
+          p[i * 3] = cx + (p[i * 3] - cx) * wide;
+          p[i * 3 + 1] = foot + (p[i * 3 + 1] - foot) * tall;
+          p[i * 3 + 2] = cz + (p[i * 3 + 2] - cz) * wide;
+        } else if (lift?.mask[i]) p[i * 3 + 1] += f.height * (tall - 1) * (lift.hangs ? -1 : 1);
+      }
+      body.touch();
+    },
+  },
+
+  taper: {
+    doc: "Narrows or widens towards the top, or towards the bottom.",
+    says: "pointier, cone, narrower at the top, top-heavy, wide base",
+    where: ["all"],
+    params: {
+      top: share("width at the very top", 0.05, 3, 0.4, 0.01, "times its present width"),
+      bottom: share("width at the very bottom", 0.05, 3, 1, 0.01, "times its present width"),
+    },
+    run(job) {
+      const f = frameOf(job), { body } = job;
+      body.refine(f.size / 14, f.mask);
+      const mask = body.mask(job.target.part), { p } = body, [cx, cz] = [(f.min[0] + f.max[0]) / 2, (f.min[2] + f.max[2]) / 2];
+      for (let i = 0; i < body.count; i++) if (mask[i]) {
+        const k = mix(job.n("bottom"), job.n("top"), (p[i * 3 + 1] - f.min[1]) / f.height);
+        p[i * 3] = cx + (p[i * 3] - cx) * k;
+        p[i * 3 + 2] = cz + (p[i * 3 + 2] - cz) * k;
+      }
+      body.touch(mask);
+    },
+  },
+
+  roughen: {
+    doc: "Adds bumps to the surface. jagged turns soft bumps into sharp chips and edges.",
+    says: "bumpier, jagged, spiky, craggy, battered, dented all over, weathered",
+    where: ["all", "top", "sides", "bottom", "click"],
+    params: {
+      amount: share("height of the bumps", 0, 0.2, 0.04, 0.005),
+      grain: share("width of one bump. Small is fine detail, large is lumps", 0.04, 0.5, 0.16),
+      jagged: strength("soft bumps or sharp chips", 0.4),
+    },
+    run(job) {
+      const f = frameOf(job), { body } = job, grain = job.n("grain") * f.size, jagged = job.n("jagged");
+      body.refine(Math.max(grain / 3.5, f.size / 45), f.mask);
+      const g = { ...f, mask: body.mask(job.target.part) }, w = region(job, g, true), n = body.normals().slice(), { p } = body;
+      const reach = job.n("amount") * f.size * 1.6;
+      for (let i = 0; i < w.length; i++) if (w[i]) {
+        const [x, y, z] = [p[i * 3] / grain, p[i * 3 + 1] / grain, p[i * 3 + 2] / grain];
+        const d = mix(layered(x, y, z, job.seed), jagged ? chips(x, y, z, job.seed) : 0, jagged) * reach * w[i];
+        for (let k = 0; k < 3; k++) p[i * 3 + k] += n[i * 3 + k] * d;
+      }
+      needPoints(job, w);
+      body.touch(w);
+    },
+  },
+
+  smooth: {
+    doc: "Irons out bumps and softens edges. The size stays the same.",
+    says: "smoother, softer, worn down, like a pebble, less bumpy",
+    where: ["all", "top", "sides", "bottom", "click"],
+    params: { amount: strength("how much detail disappears. 1 leaves only the overall form", 0.5) },
+    run(job) {
+      const f = frameOf(job), { body } = job;
+      const edge = f.size / 24;
+      body.refine(edge * 1.3, f.mask);
+      const g = { ...f, mask: body.mask(job.target.part) }, w = region(job, g, true);
+      relax(body, w, Math.round(2 + job.n("amount") * job.n("amount") * 70));
+      // Averaging shrinks, most of all where the object is thin. Stretching it back into its old box keeps its size.
+      if ((job.target.where ?? "all") === "all") {
+        const { min, max } = body.bounds(g.mask), { p } = body;
+        for (let k = 0; k < 3; k++) {
+          const now = max[k] - min[k], grow = now > 1e-9 ? (f.max[k] - f.min[k]) / now : 1;
+          for (let i = 0; i < body.count; i++) if (g.mask[i]) p[i * 3 + k] = f.min[k] + (p[i * 3 + k] - min[k]) * grow;
+        }
+      }
+      needPoints(job, w);
+      body.touch(w);
+    },
+  },
+
+  round: {
+    doc: "Pulls the shape towards a ball or egg that fills the same box.",
+    says: "rounder, like a ball, less boxy, egg-shaped",
+    where: ["all"],
+    params: { amount: strength("how round. 1 is a perfect egg", 0.6) },
+    run(job) {
+      const f = frameOf(job), { body } = job;
+      body.refine(f.size / 18, f.mask);
+      const mask = body.mask(job.target.part), { p } = body;
+      const c = f.min.map((v, k) => (v + f.max[k]) / 2), r = f.min.map((v, k) => (f.max[k] - v) / 2 || 1e-9);
+      for (let i = 0; i < body.count; i++) if (mask[i]) {
+        const d = [0, 1, 2].map(k => (p[i * 3 + k] - c[k]) / r[k]), l = Math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if (l > 1e-6) for (let k = 0; k < 3; k++) p[i * 3 + k] = c[k] + d[k] * r[k] * mix(1, 1 / l, job.n("amount"));
+      }
+      body.touch(mask);
+    },
+  },
+
+  push: {
+    doc: "Pushes a spot in (a dent) or pulls it out (a bump). Normally where the player clicked.",
+    says: "a dent here, a bump here, push this in, pull this bit out, a step to climb on",
+    where: ["click", "top", "bottom"],
+    params: {
+      distance: share("outwards. Negative pushes in", -0.5, 0.5, 0.12),
+      radius: share("how far around the spot it reaches", 0.05, 1, 0.25),
+    },
+    run(job) {
+      const f = frameOf(job), { body } = job, radius = job.n("radius");
+      let { at, facing } = job;
+      if (job.target.where !== "click") {
+        const up = job.target.where !== "bottom", { p } = body;
+        let best = -1;
+        for (let i = 0; i < body.count; i++) if (f.mask[i] && (best < 0 || (p[i * 3 + 1] > p[best * 3 + 1]) === up)) best = i;
+        // The job's points are in the asset's space; this one already is upright.
+        spot(job, f, [p[best * 3], p[best * 3 + 1], p[best * 3 + 2]], [0, up ? 1 : -1, 0], radius);
+        return;
+      }
+      if (!at || !facing) throw new Error("There is no clicked point");
+      spot(job, f, body.local(at), body.local(facing), radius);
+    },
+  },
+
+  lean: {
+    doc: "Tilts the object like a leaning tower. The bottom stays put.",
+    says: "lean to the left, tilted, crooked, about to fall over",
+    where: ["all"],
+    params: {
+      angle: { kind: "number", unit: "degrees", min: 0, max: 50, default: 15, step: 1, doc: "how far it leans" },
+      towards: { kind: "choice", choices: ["left", "right", "me", "away"], default: "right", doc: "which way, as the player sees it" },
+    },
+    run(job) {
+      const f = frameOf(job), { body } = job;
+      body.refine(f.size / 14, f.mask);
+      const mask = body.mask(job.target.part), { p } = body, [s, c] = sincos(job.n("angle")), way = job.s("towards");
+      const d = body.local(way === "left" || way === "right" ? job.right : job.away), sign = way === "left" || way === "me" ? -1 : 1;
+      const flat = Math.sqrt(d[0] * d[0] + d[2] * d[2]) || 1;
+      for (let i = 0; i < body.count; i++) if (mask[i]) {
+        const h = (p[i * 3 + 1] - f.min[1]) * s / c * sign / flat;
+        p[i * 3] += d[0] * h; p[i * 3 + 2] += d[2] * h;
+      }
+      body.touch(mask);
+    },
+  },
+
+  twist: {
+    doc: "Turns the top against the bottom, like wringing a cloth.",
+    says: "twisted, spiral, corkscrew",
+    where: ["all"],
+    params: { angle: { kind: "number", unit: "degrees", min: -360, max: 360, default: 90, step: 5, doc: "turn from bottom to top" } },
+    run(job) {
+      const f = frameOf(job), { body } = job;
+      body.refine(f.size / 24, f.mask);
+      const mask = body.mask(job.target.part), { p } = body, [cx, cz] = [(f.min[0] + f.max[0]) / 2, (f.min[2] + f.max[2]) / 2];
+      for (let i = 0; i < body.count; i++) if (mask[i]) {
+        const [s, c] = sincos(job.n("angle") * (p[i * 3 + 1] - f.min[1]) / f.height), [x, z] = [p[i * 3] - cx, p[i * 3 + 2] - cz];
+        p[i * 3] = cx + x * c + z * s; p[i * 3 + 2] = cz - x * s + z * c;
+      }
+      body.touch(mask);
+    },
+  },
+
+  recolor: {
+    doc: "Gives the target a new colour.",
+    says: "red, paint it blue, gold colour, change the colour",
+    where: ["all", "top", "sides", "bottom", "click"],
+    params: { color: { kind: "color", default: "#808080", doc: "the new colour" }, amount: strength("how much of the old colour it replaces", 1) },
+    run(job) {
+      const to = hexToLinear(job.s("color")), k = job.n("amount");
+      paint(job, (now, w) => now.map((v, i) => mix(v, to[i], w * k)) as Vec3);
+    },
+  },
+
+  shade: {
+    doc: "Makes the present colours lighter or darker, stronger or paler. The hue stays.",
+    says: "darker, brighter, paler, more colourful, washed out",
+    where: ["all", "top", "sides", "bottom", "click"],
+    params: {
+      lightness: { kind: "number", unit: "-1 black, 0 as it is, 1 white", min: -1, max: 1, default: 0, step: 0.01, doc: "lighter or darker" },
+      colorfulness: { kind: "number", unit: "-1 grey, 0 as it is, 1 vivid", min: -1, max: 1, default: 0, step: 0.01, doc: "stronger or paler colour" },
+    },
+    run(job) {
+      const l = job.n("lightness"), s = 1 + job.n("colorfulness");
+      paint(job, (now, w) => {
+        const grey = lightness(now);
+        return now.map(v => {
+          const vivid = Math.max(0, grey + (v - grey) * s);
+          return mix(v, l < 0 ? vivid * (1 + l) * (1 + l) : vivid + (1 - vivid) * l * l * (l < 0.5 ? 1.5 - l : 1), w);
+        }) as Vec3;
+      });
+    },
+  },
+
+  finish: {
+    doc: "Sets how shiny and how metallic a part or the whole object is.",
+    says: "shiny, wet, polished, matte, dull, metallic, like plastic",
+    where: ["all"],
+    params: {
+      shine: share("0 is chalk, 0.5 is satin, 0.9 is wet or polished", 0, 1, 0.5, 0.01, "0 matte, 1 mirror"),
+      metal: share("0 is stone, wood or plastic, 1 is bare metal", 0, 1, 0, 0.05, "0 no, 1 yes"),
+    },
+    run(job) {
+      for (const limb of limbsOf(job)) {
+        // A roughness of exactly 0 would change the material's shader.
+        limb.part.look = { ...limb.part.look, roughness: Math.max(0.02, 1 - job.n("shine")), metalness: job.n("metal") };
+      }
+    },
+  },
+
+  cover: {
+    doc: "Lays something over the surface in natural patches: moss, snow, rust and so on.",
+    says: "mossy, snow on top, rusty, dusty, muddy, overgrown, frozen, burnt",
+    where: ["top", "all", "sides", "bottom", "click"],
+    params: {
+      with: { kind: "choice", choices: Object.keys(COVERS), default: "moss", doc: "what it is" },
+      amount: share("how much of the target it covers", 0, 1, 0.7, 0.01, "of the target's surface"),
+      patchy: strength("one even layer, or broken into patches", 0.5),
+      thickness: share("how far it stands out", 0, 0.1, 0.01, 0.002),
+    },
+    run: cover,
+  },
+
+  glow: {
+    doc: "Makes a part or the whole object give off light of its own. It is always on.",
+    says: "glowing, lit up, brighter lamp, neon, turn the light off",
+    where: ["all"],
+    params: {
+      color: { kind: "color", default: "#ffd890", doc: "the light's colour" },
+      strength: { kind: "number", unit: "0 off, 1 soft, 5 bright, 20 blinding", min: 0, max: 20, default: 2, step: 0.1, doc: "how bright" },
+    },
+    run(job) {
+      const on = job.n("strength") > 0;
+      for (const limb of limbsOf(job)) {
+        limb.part.look = { ...limb.part.look, emissive: on ? hexToLinear(job.s("color")) : [0, 0, 0], glow: on ? job.n("strength") : 1 };
+      }
+    },
+  },
+};
+
+// ------------------------------------------------------------------------------------------------ how they work
+
+const limbsOf = (job: Job) => job.body.limbs.filter(l => !job.target.part || l.part.name === job.target.part);
+
+function paint(job: Job, colour: (now: Vec3, w: number) => Vec3) {
+  const f = frameOf(job), where = job.target.where ?? "all";
+  const partial = where !== "all" || job.target.above !== undefined || job.target.below !== undefined;
+  if (partial) { job.body.refine(f.size / 30, f.mask); f.mask = job.body.mask(job.target.part); }
+  const w = region(job, f, true, 0.2);
+  needPoints(job, w);
+  for (const limb of limbsOf(job)) repaint(limb, w, colour);
+}
+
+function cover(job: Job) {
+  const f = frameOf(job), { body } = job, kind = COVERS[job.s("with")], amount = job.n("amount");
+  if (amount === 0) return;
+  body.refine(f.size / 24, f.mask);
+  const g = { ...f, mask: body.mask(job.target.part) }, w = region(job, g, true, 0.35), { p } = body, n = body.normals().slice();
+  needPoints(job, w);
+  const patchy = job.n("patchy"), scale = 1 / (f.size * 0.16);
+  const noise = new Float64Array(body.count), value = new Float64Array(body.count);
+  for (let i = 0; i < w.length; i++) if (w[i] > 0) {
+    const [x, y, z] = [p[i * 3] * scale, p[i * 3 + 1] * scale, p[i * 3 + 2] * scale];
+    noise[i] = layered(x, y, z, job.seed);
+    value[i] = w[i] + noise[i] * patchy * 1.5;
+  }
+  // The level that leaves exactly the wanted share of the target's surface above it.
+  const areas = body.areas(), order = Array.from(w.keys()).filter(i => w[i] > 0.05).sort((a, b) => value[b] - value[a]);
+  const total = order.reduce((s, i) => s + areas[i], 0);
+  let sum = 0, level = -Infinity;
+  if (amount < 1) for (const i of order) if ((sum += areas[i]) >= amount * total) { level = value[i]; break; }
+  const soft = 0.06 + 0.14 * patchy, mask = new Float64Array(body.count);
+  for (let i = 0; i < w.length; i++) if (w[i] > 0.05) mask[i] = smoothstep(level - soft, level + soft, value[i]) * smoothstep(0.05, 0.25, w[i]);
+  const thickness = job.n("thickness") * f.size;
+  const first = hexToLinear(kind.color), second = hexToLinear(kind.second);
+  for (let i = 0; i < w.length; i++) if (mask[i]) {
+    const d = thickness * mask[i] * (1 + noise[i] * 0.8);
+    for (let k = 0; k < 3; k++) p[i * 3 + k] += n[i * 3 + k] * d;
+  }
+  if (thickness) body.touch(mask);
+  let covered = 0, all = 0;
+  for (let i = 0; i < w.length; i++) if (g.mask[i]) { covered += mask[i] * areas[i]; all += areas[i]; }
+  for (const limb of limbsOf(job)) {
+    // The noise belongs to the point, so the pattern runs on across seams and from part to part.
+    repaint(limb, mask, (now, w, i) => {
+      const t = clamp(0.5 + noise[i] * 0.9);
+      return now.map((v, c) => mix(v, mix(first[c], second[c], t), w)) as Vec3;
+    });
+    const k = all ? covered / all : 0, { roughness, metalness } = limb.part.look;
+    limb.part.look = { ...limb.part.look, roughness: mix(roughness, kind.roughness, k), metalness: mix(metalness, 0, k) };
+  }
+}
+
+/** Levels the clicked spot along the direction it faces. */
+function flattenSpot(job: Job, amount: number, depth: number) {
+  if (!job.at || !job.facing) throw new Error("There is no clicked point");
+  const { body } = job, f = frameOf(job), { p } = body, at = body.local(job.at), d = body.local(job.facing);
+  const reach = f.size * Math.max(0.15, depth), w = new Float64Array(body.count);
+  const over = (i: number) => (p[i * 3] - at[0]) * d[0] + (p[i * 3 + 1] - at[1]) * d[1] + (p[i * 3 + 2] - at[2]) * d[2];
+  for (let i = 0; i < w.length; i++) if (f.mask[i]) {
+    const [x, y, z] = [p[i * 3] - at[0], p[i * 3 + 1] - at[1], p[i * 3 + 2] - at[2]];
+    w[i] = smoothstep(reach, reach * 0.6, Math.sqrt(x * x + y * y + z * z));
+  }
+  for (let i = 0; i < w.length; i++) if (w[i]) {
+    const h = over(i) * amount * w[i];
+    for (let k = 0; k < 3; k++) p[i * 3 + k] -= d[k] * h;
+  }
+  body.touch(w);
+}
+
+/** A dent or a bump with a soft rim, along the direction the spot faces. */
+function spot(job: Job, f: Frame, at: Vec3, d: Vec3, radius: number) {
+  const { body } = job, reach = radius * f.size, distance = job.n("distance") * f.size;
+  body.refine(reach / 6, near(body, f.mask, at, reach * 1.2));
+  const mask = body.mask(job.target.part), n = body.normals(), { p } = body, w = new Float64Array(body.count);
+  for (let i = 0; i < w.length; i++) if (mask[i]) {
+    const [x, y, z] = [p[i * 3] - at[0], p[i * 3 + 1] - at[1], p[i * 3 + 2] - at[2]];
+    const t = Math.min(1, (x * x + y * y + z * z) / (reach * reach));
+    // Not the far side of a thin wall.
+    w[i] = (1 - t) * (1 - t) * smoothstep(-0.5, 0, n[i * 3] * d[0] + n[i * 3 + 1] * d[1] + n[i * 3 + 2] * d[2]);
+  }
+  needPoints(job, w);
+  for (let i = 0; i < w.length; i++) if (w[i]) for (let k = 0; k < 3; k++) p[i * 3 + k] += d[k] * distance * w[i];
+  body.touch(w);
+}
+
+function near(body: Body, mask: Float64Array, at: Vec3, reach: number) {
+  return mask.map((m, i) => {
+    const [x, y, z] = [body.p[i * 3] - at[0], body.p[i * 3 + 1] - at[1], body.p[i * 3 + 2] - at[2]];
+    return m && x * x + y * y + z * z < reach * reach ? 1 : 0;
+  });
+}
+
+/** Moves every point towards the middle of its neighbours, again and again. */
+function relax(body: Body, w: Float64Array, rounds: number) {
+  const { start, list } = body.neighbours();
+  let p = body.p, next = new Float64Array(p.length);
+  for (let r = 0; r < rounds; r++) {
+    for (let i = 0; i < w.length; i++) {
+      const a = start[i], b = start[i + 1], k = w[i] * 0.6;
+      if (!k || a === b) { next[i * 3] = p[i * 3]; next[i * 3 + 1] = p[i * 3 + 1]; next[i * 3 + 2] = p[i * 3 + 2]; continue; }
+      let x = 0, y = 0, z = 0;
+      for (let e = a; e < b; e++) { const j = list[e] * 3; x += p[j]; y += p[j + 1]; z += p[j + 2]; }
+      const d = b - a;
+      next[i * 3] = p[i * 3] + (x / d - p[i * 3]) * k;
+      next[i * 3 + 1] = p[i * 3 + 1] + (y / d - p[i * 3 + 1]) * k;
+      next[i * 3 + 2] = p[i * 3 + 2] + (z / d - p[i * 3 + 2]) * k;
+    }
+    [p, next] = [next, p];
+  }
+  body.p = p;
+}
+
+/** The parts that a scaled part carries: everything that rests on it, on something that rests on it, and so on. */
+function carried(job: Job, f: Frame): { mask: Float64Array; hangs: boolean } {
+  const { body } = job, names = [...new Set(body.limbs.map(l => l.part.name))];
+  const boxes = new Map(names.map(name => [name, body.bounds(body.mask(name))]));
+  const whole = body.bounds(), gap = 0.04 * Math.max(...whole.max.map((v, k) => v - whole.min[k]));
+  const touches = (a: string, b: string) => {
+    const [x, y] = [boxes.get(a)!, boxes.get(b)!];
+    return [0, 1, 2].every(k => x.min[k] <= y.max[k] + gap && y.min[k] <= x.max[k] + gap);
+  };
+  const middle = (n: string) => (boxes.get(n)!.min[1] + boxes.get(n)!.max[1]) / 2;
+  const collect = (above: boolean) => {
+    const found = new Set([job.target.part!]);
+    for (const a of found) for (const b of names) {
+      if (!found.has(b) && touches(a, b) && (above ? middle(b) > middle(a) : middle(b) < middle(a))) found.add(b);
+    }
+    found.delete(job.target.part!);
+    return found;
+  };
+  const up = collect(true), down = collect(false);
+  // Hanging: something holds it from above, nothing from below, and it does not stand on the ground.
+  const hangs = up.size > 0 && down.size === 0 && f.min[1] > whole.min[1] + gap;
+  const mask = new Float64Array(body.count);
+  if (!hangs) for (const name of up) for (const [i, m] of body.mask(name).entries()) if (m && !f.mask[i]) mask[i] = 1;
+  return { mask, hangs };
+}
