@@ -17,13 +17,13 @@ const bundle = (entry: string) => buildSync({
 const runtime = bundle("webgpu/js/index.ts");
 const platform = bundle("webgpu/entry/platform.ts");
 
-function guest() {
-  const sys: any = { now: () => 0, readAsset() {}, log() {}, wakeAt() {}, requestFrame() {} };
+function guest(visit?: string, more = {}) {
+  const sys: any = { now: () => 0, readAsset() {}, log() {}, wakeAt() {}, requestFrame() {}, ...more };
   let creates = 0;
   const gpu = { windowInfo: () => [1600, 1200], windowCanvas: () => 1, canvasResize() {},
     canvasCreate: () => ++creates + 1 };
   const context: any = {
-    __boot: { url: "http://localhost/", width: 800, height: 600, dpr: 2 },
+    __boot: { url: "http://localhost/", width: 800, height: 600, dpr: 2, visit },
     __native: { sys, gpu },
   };
   runInNewContext(runtime, context);
@@ -475,4 +475,87 @@ test("the entry packages HTML as data, CSS imports, and project-local image asse
   assert.equal(mime, "image/svg+xml");
   assert.equal(readFileSync(join(out, "_assets", id), "utf8"), "<svg></svg>");
   await assert.rejects(bundleHybridEntry(path, { base, html: join(root, "README.md") }), /inside the project/);
+});
+
+test("a page that loads again goes on where the one before it stopped", async () => {
+  const log: string[] = [];
+  let asked = 0;
+  const visit = (before?: string) => {
+    const now = guest(before, { documentURL: "http://localhost/ui/index.html", navigate: () => asked++, log: (_: string, m: string) => log.push(m) });
+    const { g } = now;
+    const here = () => `${g.location.pathname}${g.location.search}${g.location.hash} ${JSON.stringify(g.history.state)} ${g.history.length}`;
+    for (const type of ["beforeunload", "pagehide", "hashchange", "popstate"]) g.addEventListener(type, () => log.push(`${type} ${here()}`));
+    now.doc.addEventListener("visibilitychange", () => log.push(`visibility ${now.doc.visibilityState}`));
+    return { ...now, here, type: () => g.performance.getEntriesByType("navigation")[0].type };
+  };
+  let time = 0;
+  const later = (g: any) => g.__rt.timers(time += 1);
+  // (Each of these is what a current browser does with the same page.)
+  let { g, doc, here, type } = visit();
+  later(g);
+  assert.deepEqual([here(), type(), doc.referrer], ["/ui/index.html null 1", "navigate", ""]);
+  g.history.replaceState({ a: 1 }, "", "?q=1#h");
+  assert.equal(doc.URL, "http://localhost/ui/index.html?q=1#h");
+  g.sessionStorage.seat = "3";
+  g.addEventListener("pagehide", () => g.sessionStorage.setItem("late", "yes"));
+  g.location.reload();
+  assert.equal(asked, 1);
+  let next = g.__rt.unload();
+  assert.deepEqual(log.splice(0), ['beforeunload /ui/index.html?q=1#h {"a":1} 1', 'pagehide /ui/index.html?q=1#h {"a":1} 1', "visibility hidden"]);
+
+  ({ g, doc, here, type } = visit(next));
+  assert.deepEqual([here(), type(), doc.referrer], ['/ui/index.html?q=1#h {"a":1} 1', "reload", "http://localhost/ui/index.html?q=1"]);
+  assert.deepEqual({ ...g.sessionStorage }, { seat: "3", late: "yes" });
+  // Within the page nothing is loaded.
+  g.location.hash = "b";
+  assert.deepEqual(log.splice(0), ["popstate /ui/index.html?q=1#b null 2"], "at once");
+  later(g);
+  assert.deepEqual(log.splice(0), ["hashchange /ui/index.html?q=1#b null 2"]);
+  g.location.hash = "b";
+  g.location.replace("#c");
+  later(g);
+  g.history.pushState({ p: 2 }, "", "?q=2");
+  g.history.back();
+  assert.equal(here(), '/ui/index.html?q=2 {"p":2} 3', "not at once");
+  later(g);
+  g.history.forward();
+  later(g);
+  g.history.go(-99);
+  later(g);
+  assert.deepEqual(log.splice(0), ["popstate /ui/index.html?q=1#c null 2", "hashchange /ui/index.html?q=1#c null 2",
+    "popstate /ui/index.html?q=1#c null 3", 'popstate /ui/index.html?q=2 {"p":2} 3']);
+  doc.body.innerHTML = '<a id=x href="#"><b>x</b></a><a id=no href="?no"></a><a id=js href="javascript:void 0"></a>';
+  doc.querySelector("#x b").click();
+  doc.querySelector("#js").click();
+  const no = doc.querySelector("#no");
+  no.addEventListener("click", (e: any) => e.preventDefault());
+  no.click();
+  assert.equal(asked, 1);
+  log.length = 0;
+
+  // The last to ask has it, and a query is another load of the page.
+  g.location.search = "?first";
+  g.location.replace("?last=1");
+  next = g.__rt.unload();
+  log.length = 0;
+  ({ g, doc, here, type } = visit(next));
+  assert.deepEqual([here(), type()], ["/ui/index.html?last=1 null 3", "navigate"]);
+  doc.body.innerHTML = '<a href="?m=1">x</a>';
+  doc.querySelector("a").click();
+  next = g.__rt.unload();
+  ({ g, doc, here, type } = visit(next));
+  assert.deepEqual([here(), type()], ["/ui/index.html?m=1 null 4", "navigate"]);
+  g.history.back();
+  later(g);
+  next = g.__rt.unload();
+  ({ g, doc, here, type } = visit(next));
+  assert.deepEqual([here(), type(), doc.referrer], ["/ui/index.html?last=1 null 4", "back_forward", "http://localhost/ui/index.html?q=2"]);
+
+  asked = log.length = 0;
+  g.location.assign("https://example.com/");
+  g.location.assign("credits.html");
+  assert.equal(asked, 0);
+  assert.match(log.join(), /blocked.*another page/);
+  assert.throws(() => { g.location.href = "http://["; }, (e: any) => e.name === "SyntaxError");
+  assert.throws(() => g.history.pushState(null, "", "https://example.com/"), (e: any) => e.name === "SecurityError");
 });

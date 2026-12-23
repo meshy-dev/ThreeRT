@@ -111,6 +111,7 @@ export class URL {
     const pm = /^(\[[^\]]*\]|[^:]*)(?::(\d*))?$/.exec(auth);
     if (!pm) throw new TypeError("Invalid URL host");
     this._hostname = pm[1].toLowerCase();
+    if (this._protocol in SPECIAL && !(pm[1].startsWith("[") ? /^\[[\da-f:.]+\]$/i : /^[^\s#<>?@[\\\]^|]*$/).test(pm[1])) throw new TypeError(`Invalid URL host: ${pm[1]}`);
     const port = pm[2] ?? "";
     this._port = port && SPECIAL[this._protocol] === port ? "" : port;
     if (!this._hostname && this._protocol in SPECIAL && this._protocol !== "file:") throw new TypeError("Invalid URL: empty host");
@@ -128,7 +129,7 @@ export class URL {
     if (special) s = s.replace(/\\/g, "/");
     if (s.startsWith("//")) { this._parseAbsolute(b._protocol, s); return; }
     if (s.startsWith("#")) { this._pathname = b._pathname; this._search = b._search; this._hash = s === "#" ? "" : s; return; }
-    if (s.startsWith("?")) { this._pathname = b._pathname; this._splitPath(s, special); return; }
+    if (s.startsWith("?")) { this._splitPath(b._pathname + s, special); return; }
     if (s === "") { this._pathname = b._pathname; this._search = b._search; return; }
     if (s.startsWith("/")) { this._splitPath(s, special); return; }
     const dir = b._pathname.slice(0, b._pathname.lastIndexOf("/") + 1);

@@ -1,6 +1,6 @@
 //! Interactive preview for the hybrid studio. The sample and PNG harness
 //! execute the same script. Swapchain images stay on the native WebGPU queue.
-use super::{EXIT, Opts, WAKE_AT, WANT_FRAME, call_rt, webgpu};
+use super::{Code, Page, EXIT, Opts, WAKE_AT, WANT_FRAME, call_rt, webgpu};
 use jsc::{Ctx, Value};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -479,6 +479,9 @@ impl FrameTiming {
 
 struct Preview<'a> {
     opts: &'a Opts,
+    code: &'a Code,
+    /// The page there is now, which these three are of.
+    live: Option<Page>,
     ctx: Ctx,
     sys: Value,
     user_entry: bool,
@@ -551,6 +554,35 @@ impl Preview<'_> {
             _ => return false,
         }
         true
+    }
+
+    /// Another page takes this one's place, in the same window and on the same device. As in browsers it starts without
+    /// the full screen, the pointer and the controllers, which are for the player to give again.
+    fn next_page(&mut self) -> Result<(), String> {
+        self.release_pointer_lock();
+        self.leave_fullscreen();
+        let visit = leave(self.ctx);
+        webgpu::wait_present();
+        self.live = None;
+        let size = self.surface_size();
+        let page = Page::open(self.opts, (size.width as f64 / self.opts.dpr, size.height as f64 / self.opts.dpr), Some(&visit));
+        (self.ctx, self.sys, self.page) = (page.c, page.sys, page.asks.clone());
+        let ran = page.run(self.opts, self.code);
+        self.live = Some(page);
+        if !ran {
+            return Err("the page's script failed".into());
+        }
+        if let Some(pads) = &mut self.gamepads {
+            pads.forget();
+        }
+        self.cursor = None;
+        self.buttons = 0;
+        self.last = None;
+        // (It hears at once if it cannot be seen.)
+        self.hidden = false;
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        self.hud.restart().map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     /// A window can pass through several sizes at once, as on its way to the full screen. The page hears of the last.
@@ -1119,6 +1151,12 @@ impl ApplicationHandler for Preview<'_> {
             el.exit();
             return;
         }
+        if self.page.navigate.take()
+            && let Err(e) = self.next_page()
+        {
+            self.fail(el, &e);
+            return;
+        }
         if let Err(e) = self.sync_size() {
             self.fail(el, &e);
             return;
@@ -1231,20 +1269,32 @@ impl ApplicationHandler for Preview<'_> {
     }
 }
 
+/// The page hears that it goes. Returns what the next one in its place starts from.
+fn leave(c: Ctx) -> String {
+    let rt = c.global().get(c, "__rt");
+    c.call(rt.get(c, "unload"), Some(rt), &[]).map(|visit| visit.to_string(c)).unwrap_or_else(|e| {
+        eprintln!("[js] __rt.unload: {e}");
+        String::new()
+    })
+}
+
 impl Drop for Preview<'_> {
     fn drop(&mut self) {
         webgpu::wait_present();
     }
 }
 
-pub fn run(opts: &Opts, ctx: Ctx, sys: Value, page: Requests) -> i32 {
+pub fn run(opts: &Opts, code: &Code, page: Page) -> i32 {
+    let (ctx, sys) = (page.c, page.sys);
     let user_entry = sys.get(ctx, "userEntry").to_i32(ctx) == 1;
     let mut preview = Preview {
         opts,
+        code,
         ctx,
         sys,
         user_entry,
-        page,
+        page: page.asks.clone(),
+        live: Some(page),
         screen: fullscreen::Screen::default(),
         gamepads: None,
         hidden: false,
@@ -1292,6 +1342,13 @@ pub fn run(opts: &Opts, ctx: Ctx, sys: Value, page: Requests) -> i32 {
         eprintln!("[hybrid] window: {e}");
         return 1;
     }
+    let page = preview.live.take();
+    drop(preview);
+    // (Many games save their progress when their page is told that it goes.)
+    if let Some(page) = &page {
+        leave(page.c);
+    }
+    drop(page);
     EXIT.with(|e| e.get()).unwrap_or(0)
 }
 

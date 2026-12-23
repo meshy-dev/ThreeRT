@@ -29,7 +29,7 @@ impl Preview<'_> {
         }
     }
 
-    fn surface_size(&self) -> PhysicalSize<u32> {
+    pub(super) fn surface_size(&self) -> PhysicalSize<u32> {
         self.config.as_ref().map_or_else(Default::default, |c| PhysicalSize::new(c.width, c.height))
     }
 
@@ -94,6 +94,15 @@ impl Preview<'_> {
         }
         self.screen.escape_taken = locked || shown;
         self.screen.escape_taken
+    }
+
+    /// The page goes, and what it asked of the window with it.
+    pub(super) fn leave_fullscreen(&mut self) {
+        self.page.fullscreen.take();
+        self.forget_escape();
+        if self.screen.active {
+            self.set_fullscreen(false);
+        }
     }
 
     pub(super) fn forget_escape(&mut self) {
