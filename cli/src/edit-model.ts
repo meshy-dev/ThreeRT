@@ -31,6 +31,9 @@ export interface Part {
   position: Float32Array; normal: Float32Array; tangent?: Float32Array;
   /** RGBA, linear. Absent: white. */
   color?: Float32Array;
+  /** How much of a picture's own hue has given way to that colour, from 0 to 1 for each vertex. Light and dark stay, so
+   *  that the grain of the wood still shows. Absent: none of it, and the colour only tints the picture. */
+  fade?: Float32Array;
   rest: Attribute[];
   /** Morph target deltas. */
   targets: Record<string, Float32Array>[];
@@ -199,6 +202,7 @@ function readPart(glb: Glb, at: Pick<Part, "name" | "node" | "mesh" | "primitive
     if (name === "NORMAL") part.normal = array;
     else if (name === "TANGENT") part.tangent = array;
     else if (name === "COLOR_0") part.color = size === 4 ? array : widen(array);
+    else if (name === FADE) part.fade = array;
     else {
       const raw = readAccessor(glb, accessor);
       part.rest.push({ name, array, size, normalized: raw.normalized,
@@ -318,12 +322,17 @@ export function saveModel(source: Uint8Array, before: Model, after: Model, versi
   return w.finish();
 }
 
+/** The attribute with a part's `fade` in a file. glTF leaves names with an underscore to applications, so other programs
+ *  show the tinted picture. */
+const FADE = "_FADE";
+
 function writeSurface(w: GlbWriter, target: { attributes: Record<string, number>; indices?: number; targets?: Record<string, number>[] }, part: Part, was: Part) {
   const VERTEX = 34962, INDEX = 34963;
   if (part.position !== was.position) target.attributes.POSITION = w.add(part.position, "VEC3", { target: VERTEX, bounds: true });
   if (part.normal !== was.normal) target.attributes.NORMAL = w.add(part.normal, "VEC3", { target: VERTEX });
   if (part.tangent && part.tangent !== was.tangent) target.attributes.TANGENT = w.add(part.tangent, "VEC4", { target: VERTEX });
   if (part.color && part.color !== was.color) target.attributes.COLOR_0 = w.add(part.color, "VEC4", { target: VERTEX });
+  if (part.fade && part.fade !== was.fade && part.look.textured) target.attributes[FADE] = w.add(part.fade, "SCALAR", { target: VERTEX });
   if (part.index !== was.index) {
     const small = part.position.length / 3 < 65535;
     target.indices = w.add(small ? Uint16Array.from(part.index) : part.index, "SCALAR", { target: INDEX });
@@ -767,6 +776,7 @@ function splitLimb(limb: Limb, middle: (a: number, b: number) => number | undefi
     for (let i = tangent.length + 3, k = 0; i < part.tangent.length; i += 4, k += 2) part.tangent[i] = tangent[from[k] * 4 + 3];
   }
   if (part.color) part.color = blend(part.color, 4);
+  if (part.fade) part.fade = blend(part.fade, 1);
   part.rest = blendRest(part.rest, from, blend);
   part.targets = part.targets.map(t => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, blend(v, 3)])));
   const joined = new Uint32Array(point.length + points.length);

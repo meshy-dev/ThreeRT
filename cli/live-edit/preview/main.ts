@@ -1,6 +1,7 @@
 // Draws one GLB file on a plain ground and saves a picture: `threert edit preview`, and the before-and-after pictures.
 import * as THREE from "three/webgpu";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { FADE, PICTURE, fadeIn, pictureGain } from "../fade.ts";
 import { Link } from "../link.ts";
 
 type Vec = [number, number, number];
@@ -29,12 +30,23 @@ scene.add(ground);
 
 let shown: THREE.Object3D | undefined, busy: { ask: Show; left: number; frame?: number[] } | undefined;
 
+/** Has new paint take the place of a picture's hues, as it does in the game. */
+function repaint(mesh: THREE.Mesh) {
+  const { geometry: g } = mesh, base = mesh.material as THREE.MeshStandardMaterial, saved = g.getAttribute("_fade"), uv = g.getAttribute(base.map?.channel ? `uv${base.map.channel}` : "uv");
+  if (!saved || !uv || !base.map) return;
+  const fade = Float32Array.from({ length: saved.count }, (_, i) => saved.getX(i)), { gain } = pictureGain(base.map, Float32Array.from({ length: uv.count * 2 }, (_, i) => uv.getComponent(i >> 1, i & 1)), fade), look = new THREE.MeshStandardNodeMaterial();
+  for (const name in base) if (!/^(id|uuid|type|version)$/.test(name)) (look as any)[name] = (base as any)[name];
+  g.setAttribute(FADE, new THREE.BufferAttribute(Float32Array.from({ length: fade.length * 3 }, (_, i) => i % 3 ? i % 3 === 1 ? gain : 1 : fade[i / 3]), 3));
+  fadeIn(look, base, PICTURE);
+  mesh.material = look;
+}
+
 async function load(file: string, up?: Vec) {
   const path = `/preview/${file}.glb`, holder = new THREE.Group();
   sys.files[path] = [file, "model/gltf-binary"];
   const { scene: model } = await new GLTFLoader().loadAsync(path);
   if (up) model.quaternion.setFromUnitVectors(new THREE.Vector3(...up).normalize(), new THREE.Vector3(0, 1, 0));
-  model.traverse(o => { o.castShadow = o.receiveShadow = true; });
+  model.traverse(o => { o.castShadow = o.receiveShadow = true; if ((o as THREE.Mesh).isMesh) repaint(o as THREE.Mesh); });
   holder.add(model);
   return { holder, model, box: new THREE.Box3().setFromObject(holder, true) };
 }

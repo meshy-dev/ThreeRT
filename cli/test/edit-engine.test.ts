@@ -430,6 +430,24 @@ test("every part has a name of its own, and the exact name wins", () => {
   }
 });
 
+test("a new colour says where a picture's own hue gives way to it", () => {
+  const glb = readGLB(bytesOf("crate"));
+  for (const m of glb.json.materials!) (m.pbrMetallicRoughness ??= {}).baseColorTexture = { index: 0 };
+  const source = writeGLB(glb), edited = (add: Plan["add"]) => { const before = loadModel(source); return { before, after: evaluate(before, applyPlan([], { add }, partsOf(before), {})).model }; };
+  const shares = (m: Model) => m.parts.map(p => p.fade ? [Math.min(...p.fade), Math.max(...p.fade)] : undefined);
+  assert.ok(shares(edited([{ op: "shade", lightness: -0.4 }]).after).every(f => !f), "a darker picture keeps its hue");
+  assert.ok(shares(edited([{ op: "recolor", color: "#0000ff", amount: 0.5 }]).after).every(f => f![0] === 0.5 && f![1] === 0.5));
+  // Also where snow makes new points, there is a value for each of them, and what lies clear of it keeps the picture.
+  const { before, after } = edited([{ op: "cover", with: "snow", amount: 0.5 }, { op: "recolor", part: "Lid", color: "#0000ff" }]);
+  assert.ok(after.parts.every(p => p.fade!.length === p.position.length / 3));
+  assert.deepEqual(shares(after)[after.parts.findIndex(p => p.name === "Lid")], [1, 1]);
+  assert.ok(shares(after).some(f => f![0] === 0 && f![1] > 0.9));
+  // The file has it too, and only for a picture.
+  assert.deepEqual(loadModel(saveModel(source, before, after, {})).parts.map(p => p.fade), after.parts.map(p => p.fade));
+  const plain = loadModel(bytesOf("crate")), blue = evaluate(plain, applyPlan([], { add: [{ op: "recolor", color: "#0000ff" }] }, partsOf(plain), {})).model;
+  assert.ok(loadModel(saveModel(bytesOf("crate"), plain, blue, {})).parts.every(p => !p.fade));
+});
+
 test("lines that share a part's material keep their colour", () => {
   const bytes = file([{ name: "Box", ...box(1) }, { name: "Lines", ...box(1) }], w => {
     w.json.materials = [{ name: "Wood", pbrMetallicRoughness: { baseColorFactor: [0.5, 0.3, 0.2, 1] } }];

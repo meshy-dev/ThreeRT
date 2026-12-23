@@ -1,17 +1,22 @@
 // From a click to an asset: which mesh was hit, which file and copy it belongs to, and how that copy stands in the
 // world, so that "top" and "left" mean what the player sees.
 import * as THREE from "three/webgpu";
-import { screenCoordinate } from "three/tsl";
+import * as TSL from "three/tsl";
+import { readPixels } from "./pixels.ts";
 import { invert, move, multiply, normalize, type Vec3 } from "../src/edit-model.ts";
 import type { Place } from "../src/edit-plan.ts";
-import { cannotSave, saveMesh, toBase64 } from "./made.ts";
+import { cannotSave, saveMesh, titleOf, toBase64 } from "./made.ts";
 import type { Clicked } from "./messages.ts";
 import { fills, type View } from "./stage.ts";
 import { stretches, type Swapper } from "./swap.ts";
 import { inScene, partId, type Asset, type Copy, type Tracker } from "./track.ts";
 
 export { inScene };
-export interface Picked { scene: THREE.Scene; asset: Asset; copy: Copy; mesh: THREE.Mesh; place: Place; clicked: Clicked; made?: string }
+export interface Picked { scene: THREE.Scene; asset: Asset; copy: Copy; mesh: THREE.Mesh; /** In the world. */ point: THREE.Vector3; place: Place; clicked: Clicked; made?: string }
+/** What a look finds at the end of a ray. A string says why it can't be used, and what lies behind may be. */
+type End<T> = (hit: THREE.Intersection, view: View, material: THREE.MeshStandardMaterial) => T | string;
+/** The place in the world under a point of the window. */
+export interface Under { point: THREE.Vector3; view: View; /** Far away and all around. */ sky: boolean }
 
 /** The asset's own space to the world, for one of its meshes. `at` is where the mesh, or one instance of it, stands. */
 function assetToWorld(mesh: THREE.Mesh, toAsset: ArrayLike<number>, fit: THREE.Matrix4, at = mesh.matrixWorld): number[] {
@@ -63,8 +68,10 @@ function pictureOn(material: THREE.Material & Record<string, any>, hit: THREE.In
   const drawn = (t: any) => t?.isTexture && !t.isCubeTexture ? views.findLast(v => v.target?.textures.includes(t)) : undefined;
   for (const [name, node] of [["map", "colorNode"], ["emissiveMap", "emissiveNode"]]) {
     const texture = material[node] ? undefined : material[name], view = drawn(texture), at = view && placeOn(texture, hit);
-    if (at) return { view: view!, at: new THREE.Vector2(at.x, 1 - at.y) };
+    // The first row of a picture is its lowest in WebGL.
+    if (at) return { view: view!, at: new THREE.Vector2(at.x, view!.renderer.isWebGLRenderer ? at.y : 1 - at.y) };
   }
+  for (const u of Object.values(material.uniforms ?? {}) as ({ value?: unknown } | undefined)[]) { const view = drawn(u?.value); if (view && hit.uv) return { view, at: hit.uv.clone() }; }
   const seen = new Set<unknown>();
   const look = (node: any): ReturnType<typeof pictureOn> => {
     // One channel by itself is a mask, a height or a depth, and no picture.
@@ -74,7 +81,7 @@ function pictureOn(material: THREE.Material & Record<string, any>, hit: THREE.In
     const view = drawn(node.value), by = node.uvNode;
     if (!view || !hit.uv) return;
     let flat = false;
-    by?.traverse?.((n: any) => { flat ||= n === screenCoordinate; });
+    by?.traverse?.((n: any) => { flat ||= n === TSL.screenCoordinate; });
     if (flat) return place && { view, at: place };
     const at = by ? hit.uv.clone() : placeOn(node.value, hit)!;
     // Sums on the place are most often there to turn the picture over, so that its first row is at the top.
@@ -82,29 +89,6 @@ function pictureOn(material: THREE.Material & Record<string, any>, hit: THREE.In
     return { view, at };
   };
   for (const node of ["colorNode", "emissiveNode", "fragmentNode", "outputNode"]) { const found = look(material[node]); if (found) return found; }
-}
-
-/** The last channel of a picture's pixels, small, to tell where a leaf has holes. */
-const pixels = new WeakMap<THREE.Texture, { version: number; width: number; height: number; data?: ArrayLike<number>; most: number }>();
-const SMALL = 256;
-
-function readPixels(texture: THREE.Texture) {
-  const known = pixels.get(texture), image = texture.image as any, { version } = texture;
-  if (known?.version === version) return known;
-  let { width = 0, height = 0, data } = image ?? {}, most = data instanceof Float32Array ? 1 : 255;
-  try {
-    if (!data && width && height && !(texture as THREE.CompressedTexture).isCompressedTexture) {
-      width = Math.min(SMALL, width); height = Math.min(SMALL, height);
-      const pen = new OffscreenCanvas(width, height).getContext("2d")!;
-      pen.drawImage(image, 0, 0, width, height);
-      data = pen.getImageData(0, 0, width, height).data;
-    }
-  } catch { data = undefined; }
-  // Other kinds of numbers, and pictures that can't be read, count as whole.
-  if (data?.length !== width * height * 4 || !(data instanceof Float32Array || data instanceof Uint8Array || data instanceof Uint8ClampedArray)) data = undefined;
-  const out = { version, width, height, data, most };
-  pixels.set(texture, out);
-  return out;
 }
 
 /** How solid a surface is where it was hit, from 0 to 1. */
@@ -130,10 +114,12 @@ function letsThrough(material: THREE.MeshStandardMaterial, hit: THREE.Intersecti
 }
 
 /** Whether a surface is missing where it was hit, because the game cuts the object open. */
-function cutAway({ object, point }: THREE.Intersection): boolean {
+function cutAway({ object, point }: THREE.Intersection, material: THREE.Material | undefined, renderer: View["renderer"]): boolean {
+  const beyond = (p: THREE.Plane) => p.distanceToPoint(point) < 0, own = renderer?.localClippingEnabled && material?.clippingPlanes;
+  if (renderer?.isWebGLRenderer && (renderer.clippingPlanes?.some(beyond) || own && own.length && (material.clipIntersection ? own.every(beyond) : own.some(beyond)))) return true;
   for (let at: THREE.Object3D | null = object; at; at = at.parent) {
-    const { isClippingGroup, enabled, clippingPlanes: planes, clipIntersection } = at as THREE.ClippingGroup, off = (p: THREE.Plane) => p.distanceToPoint(point) < 0;
-    if (isClippingGroup && enabled && planes.length && (clipIntersection ? planes.every(off) : planes.some(off))) return true;
+    const { isClippingGroup, enabled, clippingPlanes: planes, clipIntersection } = at as THREE.ClippingGroup;
+    if (isClippingGroup && enabled && planes.length && (clipIntersection ? planes.every(beyond) : planes.some(beyond))) return true;
   }
   return false;
 }
@@ -147,7 +133,16 @@ export class Picker {
 
   /** What is under a point of the window, in the scene drawn last that has something there. A string says why nothing
    *  there can be edited. */
-  pick(views: View[], x: number, y: number): Picked | string {
+  pick(views: View[], x: number, y: number): Picked | string { return this.seek(views, x, y, (hit, view) => this.describe(hit, view)); }
+
+  /** The place there, whatever it belongs to. */
+  under(views: View[], x: number, y: number): Under | undefined {
+    const found = this.seek<Under>(views, x, y, ({ point }, view, m) => ({ point, view, sky: m.side === THREE.BackSide || !m.depthWrite && !m.transparent }), false);
+    return typeof found === "string" ? undefined : found;
+  }
+
+  /** `into`: also into the scene that a screen in the world shows. */
+  private seek<T>(views: View[], x: number, y: number, end: End<T>, into = true): T | string {
     let why: string | undefined;
     const under: { view: View; at: THREE.Vector2 }[] = [];
     for (const view of views) {
@@ -158,40 +153,42 @@ export class Picker {
       if (is(area) && !view.hidden?.some(is)) under.push({ view, at: new THREE.Vector2((left - area.x) / area.z, 1 - (top - area.y) / area.w) });
     }
     for (const [i, { view, at }] of [...under.entries()].reverse()) {
-      const found = this.along(rayAt(view.camera, at), view, under.slice(0, i).some(u => u.view.scene !== view.scene), views, at);
+      const found = this.follow(rayAt(view.camera, at), view, under.slice(0, i).some(u => u.view.scene !== view.scene), views, at, end, into);
       if (typeof found !== "string") return found;
       if (found !== NOTHING) why ??= found;
     }
     return why ?? NOTHING;
   }
 
+  /** What is on a ray through a scene. */
+  along(ray: THREE.Raycaster, view: View): Picked | string { return this.follow(ray, view, false, [], undefined, (hit, view) => this.describe(hit, view), true); }
+
   /** The first thing on a ray. What is see-through in an overlay, such as a vignette, lets the click pass, and a surface
    *  that shows the picture of another scene leads there. `at`: the point of the view's picture. */
-  along(ray: THREE.Raycaster, view: View, overlay = false, views: View[] = [], at?: THREE.Vector2): Picked | string {
+  private follow<T>(ray: THREE.Raycaster, view: View, overlay: boolean, views: View[], at: THREE.Vector2 | undefined, end: End<T>, into: boolean): T | string {
     // The game may have moved things since.
     const back = view.cast?.stand(true);
-    try { return this.look(ray, view, overlay, views, at); } finally { back?.(); }
+    try { return this.look(ray, view, overlay, views, at, end, into); } finally { back?.(); }
   }
 
-  private look(ray: THREE.Raycaster, view: View, overlay: boolean, views: View[], at?: THREE.Vector2): Picked | string {
+  private look<T>(ray: THREE.Raycaster, view: View, overlay: boolean, views: View[], at: THREE.Vector2 | undefined, end: End<T>, into: boolean): T | string {
     const { camera } = view, others = views.filter(v => v !== view), back = view.cast?.put();
-    let hit: THREE.Intersection | undefined, behind: ReturnType<typeof pictureOn>;
+    let hit: THREE.Intersection | undefined, material!: THREE.MeshStandardMaterial, behind: ReturnType<typeof pictureOn>;
     try {
       const found = this.first(ray, view, overlay);
-      hit = found?.hit;
+      if (found) ({ hit, material } = found);
       if (found) behind = pictureOn(found.material, found.hit, others, at);
     } finally { back?.(); }
     if (!hit) return NOTHING;
     const mesh = hit.object as THREE.Mesh;
-    if (behind) {
-      const found = this.along(rayAt(behind.view.camera, behind.at), behind.view, false, others, behind.at);
+    if (behind && (into || fills(mesh, camera))) {
+      const found = this.follow(rayAt(behind.view.camera, behind.at), behind.view, false, others, behind.at, end, into);
       if (found !== NOTHING || fills(mesh, camera)) return found;
     }
-    if ((hit.object as THREE.Sprite).isSprite) return `${mesh.name || mesh.parent?.name || "sprite"} can't be edited: it is a flat picture that always faces the camera.`;
-    return this.describe(hit, view);
+    return end(hit, view, material);
   }
 
-  private first(ray: THREE.Raycaster, { camera, scene }: View, overlay: boolean): { hit: THREE.Intersection; material: THREE.MeshStandardMaterial } | undefined {
+  private first(ray: THREE.Raycaster, { camera, scene, renderer }: View, overlay: boolean): { hit: THREE.Intersection; material: THREE.MeshStandardMaterial } | undefined {
     const hits: THREE.Intersection[] = [];
     ray.camera ??= camera;
     ray.layers.mask = camera.layers.mask;
@@ -204,7 +201,7 @@ export class Picker {
         if (own) Object.assign(mesh, { boundingBox: null, boundingSphere: null });
         // Games switch off an object's own test so that their aim passes it. It can be seen all the same.
         try { (Object.hasOwn(o, "raycast") ? Object.getPrototypeOf(o) as THREE.Object3D : o).raycast.call(o, ray, hits); } finally {
-          if (own) Object.assign(mesh, { boundingSphere }, mesh.isSkinnedMesh ? { boundingBox } : {});
+          if (own) Object.assign(mesh, { boundingBox, boundingSphere });
         }
       }
       for (const c of o.children) walk(c);
@@ -214,15 +211,16 @@ export class Picker {
       const own = (hit.object as THREE.Mesh).material, material = (Array.isArray(own) ? own[hit.face?.materialIndex ?? 0] : own) as THREE.MeshStandardMaterial;
       // Behind something that is solid, only what is drawn over everything can be seen.
       if (front && (material?.depthTest !== false || hit.object.renderOrder < front.hit.object.renderOrder || front.material.transparent && !material.transparent)) continue;
-      if (!cutAway(hit) && !letsThrough(material, hit, overlay)) front = { hit, material };
+      if (!cutAway(hit, material, renderer) && !letsThrough(material, hit, overlay)) front = { hit, material };
     }
     return front;
   }
 
   private describe(hit: THREE.Intersection, { camera, scene }: View): Picked | string {
     const mesh = hit.object as THREE.Mesh;
+    if ((hit.object as THREE.Sprite).isSprite) return `${mesh.name || mesh.parent?.name || "sprite"} can't be edited: it is a flat picture that always faces the camera.`;
     let tag = this.tracker.tag(mesh), made: string | undefined;
-    const label = mesh.name || mesh.parent?.name || mesh.geometry.type.replace(/Geometry$/, "").toLowerCase();
+    const label = titleOf(mesh);
     if (!tag?.copy) {
       const why = cannotSave(mesh, this.tracker.reshaped(mesh));
       if (why) return `${label} can't be edited: ${why}.`;
@@ -274,7 +272,7 @@ export class Picker {
     const world = hit.face!.normal.clone().transformDirection(stands);
     const material = mesh.material as THREE.MeshStandardMaterial;
     return {
-      scene, asset, copy: copy!, mesh, made,
+      scene, asset, copy: copy!, mesh, made, point: hit.point.clone(),
       place: { up, ups, at: at.map(round) as Vec3, facing: normalize([flat.x, flat.y, flat.z]).map(round) as Vec3, right: direction(right).map(round) as Vec3, away: direction(away).map(round) as Vec3,
         seed: 1 + (copy!.n - 1) * 37, ...(within ? { within } : {}) },
       clicked: { part: part.name, height: Math.round(Math.min(1, Math.max(0, height)) * 100) / 100, facing: world.y > 0.6 ? "top" : world.y < -0.6 ? "bottom" : "side",

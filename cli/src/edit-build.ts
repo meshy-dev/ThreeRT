@@ -3,7 +3,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { build, type Plugin } from "esbuild";
 import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
-import { join, relative, resolve, sep } from "node:path";
+import { basename, join, relative, resolve, sep } from "node:path";
 import { REPO } from "./bundle.ts";
 import { writeWhole } from "./edit-store.ts";
 import { loadManifest } from "./manifest.ts";
@@ -38,7 +38,10 @@ export async function packagesOf(entry: string): Promise<string[]> {
   return [...new Set(Object.values(found.metafile.inputs).flatMap(i => i.imports).filter(i => i.external).map(i => i.path))];
 }
 
-export interface LiveBuild { out: string; binary: string; runtime: string; script: string; project: string; assets?: string; name: string }
+interface LiveGame { out: string; project: string; assets?: string; name: string }
+export interface LiveBuild extends LiveGame { binary: string; runtime: string; script: string }
+/** A game that runs in a browser's page. `site`: the folder with the page in it. */
+export interface LivePage extends LiveGame { site: string; page: string; renderer: "webgl" | "webgpu" }
 
 /** The escape key closes the desktop window at once. While a note is being typed it should only leave the note. */
 function keepEscape(hud: string): string {
@@ -51,7 +54,9 @@ function keepEscape(hud: string): string {
 
 export async function buildLive(opts: { project: string; out?: string; entry?: string; html?: string; assets?: string; name?: string; binary?: string }): Promise<LiveBuild> {
   const project = resolve(opts.project), manifest = existsSync(join(project, "threert.json")) ? loadManifest(project) : undefined;
-  const entry = resolve(project, opts.entry ?? manifest?.entry ?? "src/main.ts"), assets = opts.assets ?? manifest?.assets;
+  const entry = resolve(project, opts.entry ?? manifest?.entry ?? "src/main.ts"), assets = opts.assets ?? manifest?.assets, html = opts.html ?? manifest?.html;
+  // Files are named from the project, and what the game asks for from the folder that its site starts from.
+  const root = manifest?.root ? relative(project, resolve(project, manifest.root)).split(sep).join("/") : "";
   if (!existsSync(entry)) throw new Error(`There is no ${entry}. Name the game's entry with --entry.`);
   const { viteProject } = await tool<{ viteProject(entry: string, project: string): unknown }>("hybrid-vite.ts");
   if (viteProject(entry, project)) throw new Error("Live edit can't pause a project that Vite builds yet. Remove vite.config from the build, or use a plain entry.");
@@ -63,16 +68,28 @@ export async function buildLive(opts: { project: string; out?: string; entry?: s
   const physics = (await packagesOf(entry)).filter(p => /^@dimforge\/rapier3d/.test(p));
   const before = join(project, ".threert", "edit", "before.ts");
   writeWhole(before, `// Made by threert edit. Runs before the game.\n${physics.map((p, i) => `import * as physics${i} from ${JSON.stringify(p)};\n`).join("")}` +
-    `import { live } from ${JSON.stringify(join(REPO, "cli/live-edit/main.ts"))};\nlive.start({ physics: [${physics.map((_, i) => "physics" + i).join(", ")}] });\n`);
+    `import { live } from ${JSON.stringify(join(REPO, "cli/live-edit/main.ts"))};\nlive.start({ physics: [${physics.map((_, i) => "physics" + i).join(", ")}]${root && `, site: { root: ${JSON.stringify(root)} }`} });\n`);
   const { bundleHybridEntry } = await tool<Bundler>("hybrid-entry.ts");
   const [source, runtime, hud] = await Promise.all([
-    bundleHybridEntry(entry, { base: project, html: opts.html && resolve(project, opts.html), assets: assets && resolve(project, assets), out, bundler: "esbuild", before, define: gameNames, defaults: manifest?.hybrid }),
+    bundleHybridEntry(entry, { base: join(project, root), html: html && resolve(project, html), assets: assets && resolve(project, assets), out, bundler: "esbuild", before, define: gameNames, defaults: manifest?.hybrid }),
     bundleOf("webgpu/js/index.ts", "neutral", "es2022"), bundleOf("webgpu/entry/hud.ts", "browser", "es2020"),
   ]);
   writeWhole(join(out, "live.js"), source);
   writeWhole(join(live, "runtime.js"), runtime);
   writeWhole(join(live, "hud.js"), keepEscape(hud));
   return { out, binary: opts.binary ?? join(out, process.platform === "win32" ? "threert-hybrid.exe" : "threert-hybrid"), runtime: join(live, "runtime.js"), script: join(out, "live.js"), project, assets, name: opts.name ?? manifest?.name ?? "Game" };
+}
+
+/** The same for a game that runs in a browser's page, with whichever renderer of three.js it makes. */
+export async function buildLivePage(opts: { project: string; out?: string; entry?: string; html?: string; name?: string }): Promise<LivePage> {
+  const { buildWeb } = await import("./web.ts"), project = resolve(opts.project), out = resolve(opts.out ?? join(project, ".threert", "page")), before = join(project, ".threert", "edit", "page.ts");
+  const { page, renderer } = await buildWeb({ project, out, entry: opts.entry, html: opts.html, define: gameNames, before({ physics, root }) {
+    writeWhole(before, `// Made by threert edit. Runs before the game.\n${physics.map((p, i) => `import * as physics${i} from ${JSON.stringify(p)};\n`).join("")}` +
+      `import { live } from ${JSON.stringify(join(REPO, "cli/live-edit/main.ts"))};\n` +
+      `live.start({ physics: [${physics.map((_, i) => "physics" + i).join(", ")}], site: { root: ${JSON.stringify(root)}, files: JSON.parse("__THREERT_FILES__"), page: "__THREERT_PAGE__" } });\n`);
+    return before;
+  } });
+  return { out, site: out, page, renderer, project, name: opts.name ?? basename(project) };
 }
 
 export async function bundleOf(file: string, platform: "neutral" | "browser", target: string) {
@@ -99,7 +116,7 @@ export async function ensureHost(b: LiveBuild, project: string) {
   const run = (cmd: string, args: string[]) => new Promise<void>((done, fail) => {
     spawn(cmd, args, { cwd: REPO, stdio: "inherit" }).on("exit", code => code === 0 ? done() : fail(new Error(`${cmd} failed`)));
   });
-  await run(process.execPath, [join(REPO, "cli/threert.ts"), "build", "--renderer", "hybrid", "--project", project, "--out", b.out]);
+  await run(process.execPath, [join(REPO, "cli/threert.ts"), "build", "--renderer", "hybrid", "--project", project, "--out", b.out, "--no-edits"]);
   sign(b.binary);
 }
 

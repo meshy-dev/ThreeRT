@@ -7,8 +7,8 @@ import { bytesOf } from "./edit-samples.ts";
 // The game's side is written for a browser, and its types are checked there (cli/live-edit/tsconfig.json).
 Object.assign(globalThis, { self: globalThis, location: { href: "http://game/index.html" }, requestAnimationFrame: () => 0 });
 const load = (name: string): Promise<any> => import(name);
-const [{ Tracker }, { Swapper }, { Stage }, { Clock }, { Picker }] = await Promise.all(["track", "swap", "stage", "clock", "pick"].map(n => load(`../live-edit/${n}.ts`)));
-const THREE = await load("three/webgpu"), { texture, screenUV, uv, mix, color, uniform, vec4, Fn } = await load("three/tsl"), { GLTFLoader } = await load("three/addons/loaders/GLTFLoader.js");
+const [{ Tracker }, { Swapper }, { Stage }, { Clock }, { Picker }, { Look }] = await Promise.all(["track", "swap", "stage", "clock", "pick", "look"].map(n => load(`../live-edit/${n}.ts`)));
+const THREE = await load("three/webgpu"), { texture, screenUV, uv, mix, color, uniform, vec4, Fn, storage } = await load("three/tsl"), { GLTFLoader } = await load("three/addons/loaders/GLTFLoader.js");
 
 const tracker = new Tracker(), swapper = new Swapper(tracker), clock = new Clock(), stage = new Stage(clock), picker = new Picker(tracker, swapper);
 tracker.install(Tracker.listen());
@@ -209,12 +209,155 @@ test("a texture that goes on from what it had is left alone, until an edit has t
   assert.deepEqual(drawn(), ["marks", "there", "world", "show"]);
 });
 
+test("a trail that two pipelines keep in turns is left alone, and the world in it is not", () => {
+  const r = fresh(), scene = world(), camera = eye(), [now, a, b] = ["now", "a", "b"].map(name => Object.assign(new THREE.RenderTarget(8, 8), { name }));
+  thing(scene, "sword");
+  const pipeline = (node: any, name: string) => Object.assign(Object.create(THREE.RenderPipeline.prototype), { renderer: r, _quadMesh: { material: Object.assign(new THREE.MeshBasicNodeMaterial(), { fragmentNode: node }) }, passes() { r.clear(); log.push([name]); } });
+  const mixed = (from: any) => texture(now.texture).max(texture(from.texture).mul(0.9)), turns = [pipeline(mixed(b), "into a"), pipeline(mixed(a), "into b")], shown = [a, b].map(t => pipeline(texture(t.texture), `show ${t.name}`));
+  let n = 0;
+  const draws = () => { const i = n++ % 2; r.setRenderTarget(now); r.render(scene, camera); r.setRenderTarget([a, b][i]); turns[i].render(); r.setRenderTarget(null); shown[i].render(); };
+  for (let i = 0; i < 6; i++) frame(draws);
+  stage.newFrame();
+  const drawn = () => { log = []; stage.redraw(); return log.map((l: any) => l[0]).filter((l: string) => l !== "clear"); };
+  // The one on screen is "b". The game draws "a" anew before it looks at it.
+  for (let i = 0; i < 3; i++) assert.deepEqual(drawn(), ["into a", "world", "show b"]);
+  stage.touch(scene);
+  assert.deepEqual(drawn(), ["into a", "world", "into b", "show b"]);
+});
+
+test("a pause leaves the game's buffers and bounds with the game", () => {
+  const r = fresh(), data = new Float32Array(16), lights = new THREE.StorageBufferAttribute(data, 4), page = new THREE.QuadMesh(new THREE.MeshBasicNodeMaterial());
+  page.material.colorNode = storage(lights, "vec4", 4).element(0);
+  const draws = () => { data[0]++; page.render(r); };
+  frame(draws); frame(draws); data[0] = 7;
+  stage.newFrame(); stage.redraw();
+  assert.deepEqual([lights.array === data, data[0]], [true, 7]);
+  const scene = world(), camera = eye(), herd = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), paint("herd"), 2);
+  herd.name = "herd"; herd.setMatrixAt(0, new THREE.Matrix4()); herd.setMatrixAt(1, new THREE.Matrix4().makeTranslation(3, 0, 0)); scene.add(herd);
+  assert.deepEqual([click([[scene, camera]], 0.5, 0.5), herd.boundingBox, herd.boundingSphere], ["herd", null, null]);
+  herd.computeBoundingBox(); herd.computeBoundingSphere();
+  const { boundingBox, boundingSphere } = herd;
+  assert.equal(click([[scene, camera]], 0.5, 0.5), "herd");
+  assert.ok(herd.boundingBox === boundingBox && herd.boundingSphere === boundingSphere && boundingBox.containsPoint(new THREE.Vector3(3, 0, 0)));
+});
+
 test("a frame can have very many draws", () => {
   const r = fresh(), slots = Array.from({ length: 150 }, (_, i) => world(`slot${i}`)), camera = eye();
   for (const s of slots) thing(s, s.name);
   frame(() => slots.forEach((s, i) => { r.setViewport(i, 0, 1, 1); r.render(s, camera); })); r.setViewport(0, 0, 800, 600);
   stage.newFrame(); log = []; stage.redraw();
   assert.equal(log.length, 150);
+  for (let i = 0; i < 2; i++) frame(() => { r.render(slots[0], camera); });
+  assert.ok(stage.spare.length <= 1, "what it took is let go of");
+});
+
+// ------------------------------------------------------------------------------------------------ looking around
+
+test("the player's own camera shows the paused world from elsewhere, and the game finds its camera where it was", () => {
+  const r = fresh(), scene = world(), map = world("map"), camera = eye(), rig = new THREE.Group().add(camera), above = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 10), glow = Object.assign(new THREE.RenderTarget(8, 8), { name: "glow" });
+  scene.add(rig); rig.position.set(1, 0, 0); rig.rotation.y = 0.3; thing(scene, "ball");
+  const tool = thing(camera, "tool", 0.3, -1, 0.1), sky = thing(scene, "sky", 0, 0, 60, paint("blue", { side: THREE.BackSide })), seen: Record<string, number[]> = {};
+  for (const o of [tool, sky]) o.onBeforeRender = () => { seen[o.name] = o.matrixWorld.elements.slice(12, 15); };
+  const draws = () => {
+    camera.getWorldPosition(sky.position); r.setRenderTarget(glow); r.render(scene, camera); r.setRenderTarget(null); r.render(scene, camera);
+    // The same camera looks back for a mirror.
+    camera.rotation.y = Math.PI; r.render(scene, camera); camera.rotation.y = 0;
+    r.autoClear = false; r.render(map, above); r.autoClear = true;
+  };
+  frame(draws); log = []; frame(draws); stage.newFrame();
+  const first = log.map((l: any) => l[3]), was = seen.tool, left = () => JSON.stringify([camera, tool, sky, rig].map(o => [o.position, o.quaternion, o.rotation, o.matrix, o.matrixAutoUpdate]).concat([[camera.projectionMatrix, camera.projectionMatrixInverse]])), before = left();
+  assert.equal(stage.view.scene.name, "world");
+  const free = stage.look();
+  assert.ok(free.at.distanceTo(new THREE.Vector3().setFromMatrixPosition(camera.matrixWorld)) < 1e-12);
+  log = []; stage.redraw();
+  const near = (a: string, b: string) => { const [x, y] = [a, b].map(s => s.split(",").map(Number)); return x.every((v, i) => Math.abs(v - y[i]) < 1e-12); };
+  assert.ok(log.every((l: any, i) => near(l[3], first[i])), "it starts where the game's camera is");
+  free.turn(new THREE.Vector3(), 2, 0.5);
+  const there = free.world.elements.join();
+  log = []; stage.redraw();
+  assert.deepEqual(log.map((l: any, i) => near(l[3], there) ? "free" : near(l[3], first[i]) ? "own" : "?"), ["free", "free", "own", "own"]);
+  assert.ok(new THREE.Vector3(...seen.tool).distanceTo(new THREE.Vector3(...was)) < 1e-9, "what the camera carries stays in the world");
+  log = []; r.setRenderTarget(null);
+  assert.equal(left(), before);
+  // The mirror's picture is the last to draw it, from the game's place.
+  let skies: number[][] = [];
+  sky.onBeforeRender = () => { skies.push(sky.matrixWorld.elements.slice(12, 15)); };
+  stage.redraw();
+  assert.ok(new THREE.Vector3(...skies[0]).distanceTo(free.at) < 1e-9, "the sky goes along");
+  assert.ok(new THREE.Vector3(...skies[2]).distanceTo(sky.position) < 1e-9);
+  stage.free = undefined; stage.newFrame(); log = []; stage.redraw();
+  assert.deepEqual(log.map((l: any) => l[3]), first);
+  assert.equal(left(), before);
+});
+
+test("one can click what the game's camera does not see", () => {
+  const r = fresh(), scene = world(), camera = eye(), at = (x: number, y: number) => { const p = picker.pick(stage.views(), x, y); return p.mesh?.name ?? p; };
+  thing(scene, "wall", 0, 0, 2); thing(scene, "chest", 0, -4, 1); thing(scene, "behind", 0, 9, 1);
+  frame(() => r.render(scene, camera)); stage.newFrame();
+  assert.equal(at(400, 300), "wall");
+  const free = stage.look(), middle = new THREE.Vector3(0, 0, -4);
+  free.turn(middle, Math.PI, 0);
+  assert.equal(at(400, 300), "chest");
+  const { place } = picker.pick(stage.views(), 400, 300);
+  assert.deepEqual([place.away.map(Math.round), place.right.map(Math.round)], [[0, 0, 1], [-1, 0, 0]], "left, right and behind are the player's");
+  // Head over heels is as far as it goes.
+  free.turn(middle, 0, 9);
+  assert.ok(Math.abs(free.at.distanceTo(middle) - 9) < 1e-9 && free.at.y > 4.99 && new THREE.Vector3(0, 1, 0).applyQuaternion(free.turned).y > 0, `${free.at.toArray()}`);
+  assert.equal(at(400, 300), "chest");
+  // The place one comes closer to stays under the pointer.
+  const spot = picker.under(stage.views(), 430, 280), on = () => { const { camera } = stage.view; return spot.point.clone().project(camera).toArray().slice(0, 2).map((v: number) => Math.round(v * 1e6)); }, was = on();
+  free.near(spot.point, 0.5);
+  assert.deepEqual(on(), was);
+  stage.free = undefined;
+  assert.equal(at(400, 300), "wall");
+});
+
+test("a camera without perspective comes closer too", () => {
+  const r = fresh(), scene = world(), camera = new THREE.OrthographicCamera(-4, 4, 3, -3, 0.1, 50);
+  camera.position.set(5, 5, 5); camera.lookAt(0, 0, 0);
+  thing(scene, "house", 1);
+  frame(() => r.render(scene, camera)); stage.newFrame();
+  const lens = camera.projectionMatrix.toArray(), free = stage.look(), spot = new THREE.Vector3(1, 0, 0), on = () => spot.clone().project(stage.view.camera), was = on();
+  free.near(spot, 0.5);
+  assert.ok(on().distanceTo(was) < 1e-9);
+  assert.equal(stage.view.camera.projectionMatrix.elements[0], lens[0] * 2);
+  log = []; stage.redraw();
+  assert.equal((log[0] as any)[5].split(",")[0], String(lens[0] * 2));
+  assert.deepEqual(camera.projectionMatrix.toArray(), lens);
+  stage.free = undefined;
+});
+
+test("a drag looks around, a press that stays where it is is a click", () => {
+  const r = fresh(), scene = world(), camera = eye(), did: string[] = [];
+  thing(scene, "ball"); thing(scene, "sky", 0, 0, 80, paint("sky", { side: THREE.BackSide }));
+  frame(() => r.render(scene, camera)); stage.newFrame();
+  const look = new Look(stage, { under: (x: number, y: number) => picker.under(stage.views(), x, y), click: (x: number, y: number) => did.push(`click ${x} ${y}`), begun: () => did.push("begun"), moved: () => did.push("moved") });
+  const send = (type: string, x = 0, y = 0, more = {}) => look.handle({ type, clientX: x, clientY: y, button: 0, buttons: type === "pointerup" ? 0 : 1, preventDefault() { did.push(`no ${type}`); }, ...more }, false), done = () => did.splice(0);
+  send("pointerdown", 400, 300); send("pointermove", 402, 301); send("pointerup", 402, 301);
+  assert.deepEqual([done(), stage.free], [["click 400 300"], undefined]);
+  send("pointerdown", 400, 300); send("pointermove", 550, 300); send("pointermove", 700, 300); send("pointerup", 700, 300);
+  assert.deepEqual(done(), ["begun", "moved", "moved"]);
+  // Half the picture's height is half a turn. The ball's front, on which it was held, stays in the middle.
+  const { free } = stage, front = new THREE.Vector3(0, 0, 0.5);
+  assert.ok(free.at.distanceTo(new THREE.Vector3(0, 0, -4)) < 1e-9, `${free.at.toArray()}`);
+  // To the side: the place under the pointer goes along with it.
+  send("pointerdown", 400, 300, { shiftKey: true }); send("pointermove", 460, 330); send("pointerup", 460, 330);
+  const at = new THREE.Vector3(0, 0, -0.5).project(stage.view.camera);
+  assert.ok(Math.abs((at.x + 1) * 400 - 460) < 1 && Math.abs((1 - at.y) * 300 - 330) < 1, `${(at.x + 1) * 400} ${(1 - at.y) * 300}`);
+  // On the sky, it turns where it stands.
+  done(); const stands = free.at.clone(), turned = free.turned.clone();
+  send("pointerdown", 40, 40); send("pointermove", 90, 40); send("pointermove", 95, 40, { buttons: 0 }); send("pointermove", 200, 40);
+  assert.ok(free.at.equals(stands) && !free.turned.equals(turned));
+  assert.deepEqual(done(), ["begun", "moved"], "let go of outside of the window");
+  send("wheel", 460, 330, { deltaY: -100, deltaMode: 0 });
+  assert.ok(free.at.distanceTo(front) < stands.distanceTo(front));
+  assert.deepEqual(done(), ["moved", "no wheel"]);
+  // A key that was down before the pause does not fly.
+  const { x } = free.at; send("keydown", 0, 0, { code: "KeyD", repeat: true }); look.frame();
+  assert.equal(free.at.x, x);
+  send("keydown", 0, 0, { code: "KeyD" }); look.flown -= 50; look.frame();
+  assert.notEqual(free.at.x, x);
+  look.end(); stage.free = undefined;
 });
 
 // ------------------------------------------------------------------------------------------------ clicks
@@ -411,6 +554,48 @@ test("meshes built in code start over with their level too", () => {
   assert.deepEqual(numbers(second), [1, 2, 3, 4]);
   scene.remove(second[0]); const more = [8, 0].map(brick); show(scene);
   assert.deepEqual(numbers(more), [5, 1]);
+});
+
+test("an object passes its number on only to the one that takes its place", async () => {
+  tracker.assets.clear(); tracker.wanted.clear();
+  const file = await rock(), scene = world(), { geometry, material } = file.getObjectByProperty("isMesh", true);
+  // Pieces of a forest that come and go around the player. Only the trees tell where each one is.
+  const piece = (k: number) => { const m = new THREE.InstancedMesh(geometry, material, 8); for (let i = 0; i < 8; i++) m.setMatrixAt(i, new THREE.Matrix4().makeTranslation(k * 40 + i * 4, 0, 0)); scene.add(m); show(scene); return m; };
+  const [a, b] = [0, 1].map(piece); scene.remove(a);
+  const c = piece(2); scene.remove(c);
+  assert.deepEqual(numbers([a, b, c, piece(0)]), [2, 3, 4, 2]);
+  // Enemies start at a gate, and their places are set one picture later.
+  scene.clear();
+  const spawn = (x: number) => { const [o] = row(file, scene, [90]); show(scene); o.position.x = x; show(scene); return o; }, first = [100, 110, 120].map(spawn);
+  scene.remove(first[1]); show(scene);
+  const n = numbers(first);
+  assert.ok(!n.includes(numbers([spawn(130)])[0]));
+  // Built in code: walls in rows close to each other, and coins that hover.
+  scene.clear();
+  const make = (shape: any, x: number, y: number, z: number) => { const m = new THREE.Mesh(shape, material); m.position.set(x, y, z); scene.add(m); return m; }, wall = new THREE.BoxGeometry(8, 3, 0.25), coin = new THREE.CylinderGeometry(0.25, 0.25, 0.0625, 20);
+  const entry = (m: any) => (tracker as any).entries.get(m).n, walls = [0, -10].map(z => make(wall, 0, 0, z)); show(scene);
+  scene.remove(walls[0]); const next = make(wall, 0, 0, 1.5); show(scene);
+  assert.deepEqual([...walls, next].map(entry), [1, 2, 3]);
+  let coins: any[] = [];
+  for (const up of [0, 0.2, -0.2]) { scene.remove(...coins); coins = [0, 1.5, 3].map((x, i) => make(coin, x, i % 2 ? up : -up, 0)); show(scene); assert.deepEqual(coins.map(entry), [1, 2, 3]); }
+});
+
+test("rooms that are built when one enters them end up with numbers of their own", async () => {
+  tracker.assets.clear();
+  const file = await rock(), rooms = ["hall", "cellar", "attic"].map(n => { const s = world(n); let l: any[] | undefined; return () => { l ??= row(file, s, [0, 5]); show(s); return l; }; }), [hall, cellar, attic] = rooms;
+  hall(); cellar(); attic(); cellar(); hall(); attic();
+  const all = rooms.map(r => numbers(r()));
+  assert.deepEqual([all[0], new Set(all.flat()).size], [[2, 3], 6]);
+});
+
+test("the tool leaves a shape alone that the game has not filled in yet, and counts it when it has", () => {
+  tracker.assets.clear(); tracker.wanted.clear();
+  const scene = world(), beam = new THREE.Mesh(new THREE.BufferGeometry(), paint("beam")), ground = new THREE.Mesh(new THREE.BufferGeometry(), paint("ground"));
+  beam.geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(90), 3)); beam.visible = false; scene.add(beam, ground);
+  show(scene); show(scene);
+  assert.deepEqual([beam.geometry.boundingSphere, beam.geometry.boundingBox], [null, null]);
+  ground.geometry = new THREE.PlaneGeometry(4, 4); show(scene);
+  assert.equal((tracker as any).entries.get(ground).n, 1);
 });
 
 test("files from memory have no place in the project, and a game's own loader counts each copy once", async () => {

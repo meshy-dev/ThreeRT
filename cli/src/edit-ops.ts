@@ -162,19 +162,22 @@ function needPoints(job: Job, w: Float64Array) {
 // ------------------------------------------------------------------------------------------------ colour
 
 /** Gives a part new colours. The material takes the brightest value per channel and the vertices the rest of it, so
- *  vertex colours stay within 0..1 as glTF wants them. */
-function repaint(job: Job, limb: Limb, weight: Float64Array, colour: (now: Vec3, w: number, point: number) => Vec3) {
+ *  vertex colours stay within 0..1 as glTF wants them. `fresh`: how much of the old colour the new one replaces, also
+ *  where a picture has it. */
+function repaint(job: Job, limb: Limb, weight: Float64Array, colour: (now: Vec3, w: number, point: number) => Vec3, fresh = 0) {
   const { part, point } = limb, { body } = job, where = job.target.where, sign = where === "top" ? 1 : where === "bottom" ? -1 : 0;
   // Snow on a leaf lies on its upper side only, though both sides share their points.
   const side = sign && body.sheet && limb.point.some(i => body.sheet![i]) ? body.facing(limb) : undefined;
   if (!point.some(i => weight[i] > 0)) return;
   const base = part.look.color, count = point.length, want = new Float64Array(count * 3), most: Vec3 = [0, 0, 0];
+  const fade = fresh ? part.fade?.slice() ?? new Float32Array(count) : undefined;
   let same = true;
   for (let v = 0; v < count; v++) {
     const c = part.color;
     const now: Vec3 = c ? [base[0] * c[v * 4], base[1] * c[v * 4 + 1], base[2] * c[v * 4 + 2]] : base;
     const w = weight[point[v]] * (side && body.sheet![point[v]] && side[v * 3 + 1] * sign < 0 ? 0 : 1), next = w > 0 ? colour(now, w, point[v]) : now;
     if (point[v] === NO_POINT) continue;
+    if (fade) fade[v] = mix(fade[v], 1, w * fresh);
     for (let k = 0; k < 3; k++) {
       want[v * 3 + k] = clamp(next[k]);
       most[k] = Math.max(most[k], want[v * 3 + k]);
@@ -184,6 +187,7 @@ function repaint(job: Job, limb: Limb, weight: Float64Array, colour: (now: Vec3,
   const alpha = part.color;
   part.look = { ...part.look, color: most.map(v => Math.round(v * 1e6) / 1e6) as Vec3 };
   limb.painted = true;
+  if (fade) part.fade = fade;
   if (same && !alpha) return;
   const color = new Float32Array(count * 4);
   for (let v = 0; v < count; v++) {
@@ -458,7 +462,7 @@ export const OPERATIONS: Record<string, Operation> = {
     params: { color: { kind: "color", default: "#808080", doc: "the new colour" }, amount: strength("how much of the old colour it replaces", 1) },
     run(job) {
       const to = hexToLinear(job.s("color")), k = job.n("amount");
-      paint(job, (now, w) => now.map((v, i) => mix(v, to[i], w * k)) as Vec3);
+      paint(job, (now, w) => now.map((v, i) => mix(v, to[i], w * k)) as Vec3, k);
     },
   },
 
@@ -480,7 +484,7 @@ export const OPERATIONS: Record<string, Operation> = {
           const root = Math.sqrt(vivid), next = l < 0 ? root * (1 + l) : root + (1 - Math.min(1, root)) * l;
           return mix(v, next * next, w);
         }) as Vec3;
-      }, l > 0 || s > 1 ? "which can't get lighter or more colourful than it is" : undefined);
+      }, 0, l > 0 || s > 1);
     },
   },
 
@@ -547,20 +551,19 @@ function stiff(job: Job, bonesFollow = false) {
   if (hinged.length) job.warn(`the file's animation moves ${names(hinged)} around a point that stays where it was`);
 }
 
-function paint(job: Job, colour: (now: Vec3, w: number) => Vec3, limits?: string) {
+/** `fresh`: how much of the old colour the new one replaces. `more`: it is to be lighter or more colourful. */
+function paint(job: Job, colour: (now: Vec3, w: number) => Vec3, fresh: number, more = false) {
   const f = frameOf(job), where = job.target.where ?? "all";
   const partial = where !== "all" || job.target.above !== undefined || job.target.below !== undefined;
   if (partial) { job.body.refine(f.size / 30, f.mask); f.mask = job.body.mask(job.target.part); }
   const w = region(job, f, true, 0.2);
   needPoints(job, w);
-  onlyTints(job, limits);
-  for (const limb of limbsOf(job)) repaint(job, limb, w, colour);
-}
-
-/** A picture texture stays, and vertex colours multiply it. */
-function onlyTints(job: Job, limits = "so the new colour only tints it") {
-  const names = new Set(limbsOf(job).filter(l => l.part.look.textured).map(l => l.part.name));
-  if (names.size) job.warn(`${[...names].slice(0, 3).join(", ")} ${names.size > 1 ? "have" : "has"} a picture texture, ${limits}`);
+  if (more) {
+    // The colour is multiplied onto the picture, and it is at most 1.
+    const names = new Set(limbsOf(job).filter(l => l.part.look.textured && !l.part.fade).map(l => l.part.name));
+    if (names.size) job.warn(`${[...names].slice(0, 3).join(", ")} ${names.size > 1 ? "have" : "has"} a picture texture, which can't get lighter or more colourful than it is`);
+  }
+  for (const limb of limbsOf(job)) repaint(job, limb, w, colour, fresh);
 }
 
 function cover(job: Job) {
@@ -569,7 +572,6 @@ function cover(job: Job) {
   body.refine(f.size / 24, f.mask);
   const g = { ...f, mask: body.mask(job.target.part) }, w = region(job, g, true, 0.35), { p } = body, n = body.normals().slice();
   needPoints(job, w);
-  onlyTints(job);
   // Without any noise, every place on a side is as good as the next, and half a cover would be a half-clear one.
   const patchy = Math.max(0.15, job.n("patchy")), scale = 1 / (f.size * 0.16);
   const noise = new Float64Array(body.count), value = new Float64Array(body.count);
@@ -603,7 +605,7 @@ function cover(job: Job) {
     repaint(job, limb, mask, (now, w, i) => {
       const t = clamp(0.5 + noise[i] * 0.9);
       return now.map((v, c) => mix(v, mix(first[c], second[c], t), w)) as Vec3;
-    });
+    }, 1);
     const k = covered / all, { roughness, metalness } = limb.part.look;
     limb.part.look = { ...limb.part.look, roughness: mix(roughness, kind.roughness, k), metalness: mix(metalness, 0, k) };
   }

@@ -5,7 +5,7 @@
 // Format: Khronos glTF 2.0 specification, sections 3.6 (accessors) and 4.4 (GLB).
 
 export interface Gltf {
-  asset: { version: string };
+  asset: { version: string; generator?: string };
   scene?: number;
   scenes?: { nodes?: number[]; name?: string }[];
   nodes?: GltfNode[];

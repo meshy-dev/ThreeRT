@@ -71,10 +71,29 @@ export class Driver {
         const found = live.tracker.silently(() => live.picker.along(ray, view)), p = a.select ? live.choose(found, innerWidth / 2, innerHeight / 2) : found;
         return typeof p === "string" ? { error: p } : { key: p.asset.key, copy: p.copy.id, place: p.place, clicked: p.clicked };
       }
+      case "look": {
+        // Around an object or a place, by angles to the side and up in degrees, then closer to it.
+        const { stage } = live, p = a.object ? new THREE.Box3().setFromObject(this.find(a.object), true).getCenter(new THREE.Vector3()) : new THREE.Vector3(...a.at as [number, number, number]), camera = stage.look()!;
+        camera.turn(p, (a.side ?? 0) * Math.PI / 180, (a.rise ?? 0) * Math.PI / 180);
+        if (a.near) camera.near(p, a.near);
+        live.look.moved();
+        return { at: camera.at.toArray(), turned: camera.turned.toArray() };
+      }
+      case "home": live.home(); return;
+      case "camera": { const { camera } = live.stage.view!; return { at: new THREE.Vector3().setFromMatrixPosition(camera.matrixWorld).toArray(), ahead: camera.getWorldDirection(new THREE.Vector3()).toArray(), free: !!live.stage.free }; }
       case "note": return live.submit(a.text, a.all);
       case "slide": live.setSlider(a.step, a.param, a.value, !!a.done); return;
       case "undo": case "redo": live.back(a.act); return;
       case "scene": return this.scene();
+      case "materials": {
+        // What the drawn objects are made of, for a look at a game nobody has seen before.
+        const out: unknown[] = [];
+        for (const { scene } of live.stage.views()) scene.traverseVisible(o => {
+          const m = o as THREE.InstancedMesh, list = m.isMesh ? [m.material].flat() as (THREE.MeshStandardMaterial & Record<string, any>)[] : [];
+          for (const x of list) out.push({ name: m.name, asset: live.tracker.tag(m)?.asset.key, type: x.type, color: x.color?.getHexString(), map: !!x.map, vertexColors: x.vertexColors, colored: !!m.geometry.attributes.color, instances: m.isInstancedMesh ? m.count : undefined, tinted: !!m.instanceColor, own: Object.hasOwn(x, "onBeforeCompile"), vertices: m.geometry.attributes.position?.count });
+        });
+        return out;
+      }
       case "game": return (globalThis as any).game?.state?.();
       case "call": return (globalThis as any).game[a.name](...a.args ?? []);
       case "clock": return { ...live.clock.snapshot(), paused: live.clock.paused, real: performance.now() };
@@ -119,11 +138,16 @@ export class Driver {
 
   /** Where the middle of an object is on screen. `lift` moves up by a share of its height. */
   private screen(name: string, lift = 0) {
-    const { scene } = this.live.stage.view!, o = scene.getObjectByName(name) ?? this.copyRoot(name);
-    if (!o) throw new Error("No object " + name);
+    const o = this.find(name);
     const box = new THREE.Box3().setFromObject(o, true), p = box.getCenter(new THREE.Vector3());
     p.y += (box.max.y - box.min.y) * lift;
     return this.project(p);
+  }
+
+  private find(name: string): THREE.Object3D {
+    const o = this.live.stage.view!.scene.getObjectByName(name) ?? this.copyRoot(name);
+    if (!o) throw new Error("No object " + name);
+    return o;
   }
 
   private project(p: THREE.Vector3) {

@@ -9,7 +9,7 @@ import { bytesOf, run } from "./edit-samples.ts";
 Object.assign(globalThis, { self: globalThis, location: { href: "http://game/index.html" }, requestAnimationFrame: () => 0 });
 const load = (name: string): Promise<any> => import(name);
 const [{ Tracker, within }, { Swapper, fitAffine }, { Stage }, { Clock }, { Picker }, { Colliders }] = await Promise.all(["track", "swap", "stage", "clock", "pick", "physics"].map(n => load(`../live-edit/${n}.ts`)));
-const THREE = await load("three/webgpu"), { GLTFLoader } = await load("three/addons/loaders/GLTFLoader.js"), rapier = await load("@dimforge/rapier3d-compat");
+const { saveMesh } = await load("../live-edit/made.ts"), THREE = await load("three/webgpu"), { GLTFLoader } = await load("three/addons/loaders/GLTFLoader.js"), rapier = await load("@dimforge/rapier3d-compat");
 
 const tracker = new Tracker(), swapper = new Swapper(tracker);
 tracker.install(Tracker.listen());
@@ -154,6 +154,64 @@ test("the game's materials stay its own: shared, faded, flashed, replaced and co
   mesh.material.color.set("#0000ff");
   show(asset, []);
   assert.deepEqual([color(mesh), color(other)], ["0000ff", was]);
+});
+
+test("paint shows its colour on a picture and on coloured instances, whose hues give way to it", async () => {
+  const { scene, root, mesh } = await game("rock"), g = mesh.geometry, count = g.attributes.position.count, BLUE = plan([{ op: "recolor", color: "#0000ff" }]);
+  // Dark red leather, and a small light corner that no point of the rock is on.
+  const map = new THREE.DataTexture(new Uint8Array([...Array(15).fill([128, 0, 0, 255]).flat(), 255, 255, 255, 255]), 4, 4);
+  map.colorSpace = THREE.SRGBColorSpace;
+  g.setAttribute("uv", new THREE.BufferAttribute(new Float32Array(count * 2).fill(0.1), 2));
+  mesh.material.map = map;
+  const own = mesh.material, trees = new THREE.InstancedMesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial(), 2), plain = new THREE.Mesh(new THREE.SphereGeometry(), new THREE.MeshStandardMaterial());
+  for (const i of [0, 1]) { trees.setMatrixAt(i, new THREE.Matrix4()); trees.setColorAt(i, new THREE.Color().setRGB(0, i ? 0.6 : 0.2, 0, THREE.LinearSRGBColorSpace)); }
+  scene.add(root, trees, plain);
+  draw(scene);
+  for (const m of [trees, plain]) tracker.adoptMade(m, () => saveMesh(m));
+  const shown = (o: any) => { let out: any; draw(scene, BLUE, () => { out = { material: o.material, fade: o.geometry.attributes.editFade }; }); return out; };
+  for (const { asset } of copies) show(asset, BLUE);
+  const leather = shown(mesh), wood = shown(trees), light = 0.2126 * ((128 / 255 + 0.055) / 1.055) ** 2.4;
+  assert.deepEqual([leather.material.colorNode?.isNode, own.colorNode, mesh.material], [true, undefined, own]);
+  near(leather.fade.getX(0), 1, "all of the hue gives way");
+  near(leather.fade.getY(0), 1 / light, "the leather's light becomes the paint's", 0.02);
+  near(wood.fade.getZ(0), 1 / (0.7152 * 0.4), "so does that of both trees together", 0.02);
+  assert.ok(wood.material.colorNode?.isNode && !shown(plain).fade && !shown(plain).material.colorNode, "a plain material has nothing to give way");
+  for (const { asset } of copies) show(asset, []);
+  assert.deepEqual([mesh.geometry, mesh.material, trees.geometry.attributes.editFade], [g, own, undefined]);
+  // A picture that comes later than the edit.
+  const later = new THREE.Texture();
+  mesh.material.map = later;
+  show(copies[0].asset, BLUE);
+  near(shown(mesh).fade.getY(0), 4, "a guess until then");
+  later.image = map.image; later.colorSpace = map.colorSpace; later.needsUpdate = true;
+  begin(BLUE);
+  near(shown(mesh).fade.getY(0), 1 / light, "the picture's own light", 0.02);
+});
+
+test("a shader that the game has changed goes on hearing from it, in both of its materials", async () => {
+  const { scene, root, mesh } = await game("rock"), own = mesh.material, compiled = new Map<any, any>(), renderer = { properties: { has: (m: any) => compiled.has(m), get: (m: any) => compiled.get(m) } };
+  let kept: any;
+  own.onBeforeCompile = (shader: any) => { shader.uniforms.wind = { value: 0 }; kept = shader; };
+  /** What WebGLRenderer does with a material that it has not drawn yet. */
+  const compile = (m: any) => { const shader = { uniforms: { color: { value: m.color } } as any, vertexShader: "#include <color_vertex>", fragmentShader: "#include <map_fragment>\n#include <color_fragment>" }; compiled.set(m, shader); m.onBeforeCompile(shader, renderer); return shader; };
+  scene.add(root);
+  draw(scene);
+  const first = compile(own);
+  kept.uniforms.wind.value = 1;
+  show(copies[0].asset, plan([{ op: "recolor", color: "#ff0000" }]));
+  const twin = swapper.materialOf(mesh), second = compile(twin);
+  assert.notEqual(twin, own);
+  assert.equal(second.uniforms.wind.value, 1, "the copy starts from what the game has set");
+  kept.uniforms.wind.value = 2;
+  assert.deepEqual([first, second].map(s => s.uniforms.wind.value), [2, 2]);
+  assert.notEqual(first.uniforms.color.value, second.uniforms.color.value, "the colours stay their own");
+  assert.equal(second.vertexShader, first.vertexShader, "without a picture the shader is the game's");
+  assert.notEqual(twin.customProgramCacheKey(), own.customProgramCacheKey());
+  // The game's own material is compiled again, for a new light, and is the one that the game hears of now.
+  const third = compile(own);
+  swapper.materialOf(mesh);
+  kept.uniforms.wind.value = 3;
+  assert.deepEqual([second, third].map(s => s.uniforms.wind.value), [3, 3]);
 });
 
 test("a light that flickers goes on flickering in its new colour", async () => {
@@ -518,11 +576,12 @@ test("a flat shape's missing direction is its normal", () => {
 
 test("colliders far from every copy are passed over, and those that are gone are forgotten", async () => {
   await (rapier.default ?? rapier).init();
-  const R = rapier.default ?? rapier, colliders = new Colliders() as any, world = new R.World({ x: 0, y: 0, z: 0 }), geometry = new THREE.IcosahedronGeometry(1, 6);
+  const R = rapier.default ?? rapier, geometry = new THREE.IcosahedronGeometry(1, 6), colliders = new Colliders(() => geometry) as any, world = new R.World({ x: 0, y: 0, z: 0 });
   colliders.watch(R);
   for (let i = 0; i < 5000; i++) world.removeCollider(world.createCollider(R.ColliderDesc.ball(0.05)), false);
   assert.ok(colliders.all.length <= 1024);
-  const rocks = Array.from({ length: 40 }, (_, i) => { const m = new THREE.Mesh(geometry); m.position.set(i * 4, 0, 0); return { id: `rock#${i + 1}`, meshes: new Map([["0/0", new WeakRef(m)]]), mesh: m }; });
+  const scene = new THREE.Scene();
+  const rocks = Array.from({ length: 40 }, (_, i) => { const m = new THREE.Mesh(geometry); m.position.set(i * 4, 0, 0); scene.add(m); return { id: `rock#${i + 1}`, meshes: new Map([["0/0", new WeakRef(m)]]), mesh: m }; });
   for (const { mesh } of rocks) world.createCollider(R.ColliderDesc.ball(1).setTranslation(mesh.position.x, 0, 0));
   for (let i = 0; i < 400; i++) world.createCollider(R.ColliderDesc.cuboid(1, 1, 1).setTranslation(i, 50, 0));
   let reads = 0;
@@ -536,9 +595,10 @@ test("colliders far from every copy are passed over, and those that are gone are
 
 test("the trimesh of flat ground follows an edit that raises it", async () => {
   await (rapier.default ?? rapier).init();
-  const R = rapier.default ?? rapier, colliders = new Colliders();
+  const R = rapier.default ?? rapier, geometry = new THREE.PlaneGeometry(20, 20, 40, 40).rotateX(-Math.PI / 2), colliders = new Colliders(() => geometry);
   colliders.watch(R);
-  const world = new R.World({ x: 0, y: -9.81, z: 0 }), geometry = new THREE.PlaneGeometry(20, 20, 40, 40).rotateX(-Math.PI / 2), mesh = new THREE.Mesh(geometry);
+  const world = new R.World({ x: 0, y: -9.81, z: 0 }), mesh = new THREE.Mesh(geometry);
+  new THREE.Scene().add(mesh);
   world.createCollider(R.ColliderDesc.trimesh(geometry.attributes.position.array.slice(), Uint32Array.from(geometry.index.array)));
   const copy = { id: "ground#1", meshes: new Map([["0/0", new WeakRef(mesh)]]) }, raised = geometry.clone();
   for (let i = 0; i < raised.attributes.position.count; i++) raised.attributes.position.setY(i, Math.sin(i));
@@ -607,6 +667,147 @@ test("every instance and every object in one file has its own collider", async (
   near(tall(parts[1]), post * 1.5, "the post on screen");
   parts.forEach((m, i) => near(height(boxes[i]), tall(m), m.name));
   swapper.onShape = () => {};
+});
+
+/** A game with physics and one file. Every object of it stands on a body that doesn't move. */
+async function level(name = "crate") {
+  const { R, world, frame } = await physics(), { root, scene, mesh } = await game(name), size = new THREE.Box3().setFromObject(root).getSize(new THREE.Vector3()), { asset } = tracker.tag(mesh);
+  const collider = (desc: any, x = 0) => world.createCollider(desc, world.createRigidBody(R.RigidBodyDesc.fixed().setTranslation(x, 0, 0)));
+  /** A box as large as the object, or `by` times that. */
+  const box = (by = 1) => R.ColliderDesc.cuboid(size.x / 2 * by, size.y / 2 * by, size.z / 2 * by).setTranslation(0, size.y / 2, 0);
+  const put = (x: number) => { const o = root.clone(); o.position.x = x; scene.add(o); return o; };
+  return {
+    R, world, scene, root, mesh, size, asset, collider, box, put, spawn: (x: number) => ({ o: put(x), c: collider(box(), x) }),
+    edit: (add: Plan["add"], on?: string[]) => { saved = plan(add, on); show(asset, saved); world.step(); },
+    undo: () => { saved = []; show(asset, []); world.step(); },
+    run: (frames = 4) => { for (let i = 0; i < frames; i++) { frame(scene); world.step(); } },
+  };
+}
+const idOf = (o: any): string => tracker.tag(o.getObjectByProperty("isMesh", true)).copy.id;
+/** A box has the size and place of what is on screen. */
+function fits({ o, c }: { o: any; c: any }, what: string) {
+  const b = new THREE.Box3().setFromObject(o, true), h = c.halfExtents(), t = c.translation();
+  for (const n of ["x", "y", "z"] as const) { near(t[n] - h[n], b.min[n], `${what}, from ${n}`); near(t[n] + h[n], b.max[n], `${what}, to ${n}`); }
+}
+const HIGH: Plan["add"] = [{ op: "scale", height: 1.5 }];
+
+test("a collider that the game removes at once does its world no harm", async () => {
+  const { R, world, spawn, edit, run } = await level(), crate = spawn(0);
+  run(); edit(HIGH);
+  for (let i = 0; i < 5; i++) {
+    const bullet = world.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(0, 1, 3));
+    world.createCollider(R.ColliderDesc.ball(0.05), bullet); run(1); world.removeRigidBody(bullet); run(2);
+  }
+  fits(crate, "the crate");
+});
+
+test("somebody who stands among instances, or at one part of a level, keeps the shape the game gave them", async () => {
+  const { scene, mesh, collider, box, edit, run } = await level(), field = new THREE.InstancedMesh(mesh.geometry, mesh.material, 5);
+  for (let i = 0; i < 5; i++) field.setMatrixAt(i, new THREE.Matrix4().makeTranslation(i * 2, 0, 0).multiply(mesh.matrixWorld));
+  scene.add(field);
+  const player = collider(box(0.8), 4), { y } = player.halfExtents();
+  run(); edit(HIGH); run();
+  near(player.halfExtents().y, y, "among instances");
+  const kit = await level("lantern"), post = kit.root.getObjectByName("Post"), b = new THREE.Box3().setFromObject(post), h = b.getSize(new THREE.Vector3()).multiplyScalar(0.4), m = b.getCenter(new THREE.Vector3());
+  kit.scene.add(kit.root);
+  const enemy = kit.collider(kit.R.ColliderDesc.cuboid(h.x, h.y, h.z).setTranslation(m.x, m.y, m.z));
+  kit.run(); saved = applyPlan([], { add: [{ op: "scale", height: 1.5, part: "Post" }] }, ["Base", "Post", "Lamp", "Cap"]); show(kit.asset, saved); kit.run();
+  near(enemy.halfExtents().y, h.y, "at a part");
+  swapper.onShape = () => {};
+});
+
+test("an edited collider stays where the game puts it", async () => {
+  const { spawn, size, edit, undo, run } = await level(), hero = spawn(0), door = spawn(5);
+  const stand = (by: number) => { hero.o.scale.y = by; hero.c.setHalfExtents({ x: size.x / 2, y: size.y / 2 * by, z: size.z / 2 }); hero.c.setTranslationWrtParent({ x: 0, y: size.y / 2 * by, z: 0 }); };
+  run(); edit(HIGH); run();
+  for (const [by, what] of [[0.5, "ducks"], [1, "stands"], [0.5, "ducks again"]] as const) { stand(by); run(); fits(hero, what); }
+  door.o.position.x = 8; door.c.setTranslationWrtParent({ x: 3, y: size.y / 2, z: 0 }); run(); fits(door, "open");
+  undo(); run(); fits(hero, "undone"); fits(door, "still open");
+});
+
+test("the collider of an object that is moved right after it was made stays on its body", async () => {
+  const { R, world, spawn, put, box, edit, run } = await level();
+  spawn(0); run(); edit(HIGH);
+  const body = world.createRigidBody(R.RigidBodyDesc.dynamic()), c = world.createCollider(box(), body), o = put(8);
+  body.setTranslation({ x: 8, y: 0, z: 0 }, true); run(); fits({ o, c }, "a new crate");
+});
+
+test("other things that come to an edited object keep the sizes the game gave them", async () => {
+  const { R, world, scene, spawn, collider, box, size, edit, run } = await level(), crate = spawn(0);
+  spawn(6); run(); edit(HIGH);
+  const shield = collider(R.ColliderDesc.ball(0.6).setTranslation(0, size.y / 2, 0).setSensor(true), 6); run();
+  near(shield.radius(), 0.6, "an area around it");
+  scene.remove(crate.o); world.removeRigidBody(crate.c.parent());
+  const chest = collider(box(0.8)); run();
+  near(chest.halfExtents().y, size.y * 0.4, "a chest where a crate was"); near(chest.translation().y, size.y / 2, "its place");
+});
+
+test("an edited capsule crouches and stands up again as often as the game likes", async () => {
+  const { R, put, collider, size, edit, undo, run } = await level(), radius = 0.3, half = size.y / 2 - radius;
+  put(0);
+  const c = collider(R.ColliderDesc.capsule(half, radius).setTranslation(0, size.y / 2, 0));
+  run(); edit([{ op: "scale", width: 1.2 }]); run();
+  const wide = c.radius(), high = c.halfHeight();
+  near(wide, radius * 1.2, "wider");
+  for (let i = 0; i < 4; i++) { c.setHalfHeight(half / 2); run(); near(c.radius(), wide, "as wide when low"); c.setHalfHeight(half); run(); near(c.halfHeight(), high, "stands"); }
+  undo(); near(c.radius(), radius, "the game's radius", 1e-5); near(c.halfHeight(), half, "the game's height", 1e-5);
+});
+
+test("a collider that is resized a frame before its object ends up as large as that", async () => {
+  const { spawn, size, edit, run } = await level(), hero = spawn(0);
+  run(); edit(HIGH); run();
+  for (const by of [0.5, 1]) {
+    hero.c.setHalfExtents({ x: size.x / 2, y: size.y / 2 * by, z: size.z / 2 }); hero.c.setTranslationWrtParent({ x: 0, y: size.y / 2 * by, z: 0 });
+    run(1); hero.o.scale.y = by; run(); fits(hero, `${by} times as tall`);
+  }
+});
+
+test("a file that is in no scene has no part in what stands at its place", async () => {
+  const { R, spawn, collider, size, edit, run } = await level(), player = collider(R.ColliderDesc.ball(0.5).setTranslation(0, size.y / 2, 0));
+  spawn(6); run(); edit(HIGH); run();
+  near(player.radius(), 0.5, "its size"); near(player.translation().y, size.y / 2, "its place");
+});
+
+test("objects that waited in one place have a collider each", async () => {
+  const { spawn, edit, run } = await level(), pool = Array.from({ length: 4 }, () => spawn(0));
+  run(); edit(HIGH); run();
+  for (const [i, { o, c }] of pool.entries()) { o.position.x = i * 4; c.parent().setTranslation({ x: i * 4, y: 0, z: 0 }, true); }
+  run(); edit([{ op: "scale", height: 2 }], [idOf(pool[1].o)]); run();
+  for (const [i, one] of pool.entries()) fits(one, `crate ${i}`);
+});
+
+test("objects of a new round get their own edit, not that of what was removed", async () => {
+  const { world, scene, spawn, edit, run } = await level(), first = [0, 4, 8].map(spawn);
+  run(); edit([{ op: "scale", width: 1.4 }]); run();
+  saved = applyPlan(saved!, { add: HIGH }, ["Box", "Lid"], { on: [idOf(first[0].o)] }); show(tracker.tag(first[0].o.getObjectByProperty("isMesh", true)).asset, saved); run();
+  for (const { o, c } of first) { scene.remove(o); world.removeRigidBody(c.parent()); }
+  const second = [8, 0, 4].map(spawn); run();
+  for (const [i, one] of second.entries()) fits(one, `crate ${i}`);
+});
+
+test("a bullet does not make the tool look at a whole forest again", async () => {
+  const { R, scene, mesh, collider, edit, run } = await level(), forest = new THREE.InstancedMesh(mesh.geometry, mesh.material, 500);
+  for (let i = 0; i < 500; i++) forest.setMatrixAt(i, new THREE.Matrix4().makeTranslation(i * 2, 0, 0));
+  scene.add(forest); run(); edit(HIGH); run();
+  let looks = 0;
+  forest.getMatrixAt = function (i: number, m: any) { looks++; return THREE.InstancedMesh.prototype.getMatrixAt.call(this, i, m); };
+  for (let i = 0; i < 20; i++) { collider(R.ColliderDesc.ball(0.05), i); run(1); }
+  assert.ok(looks <= 500, `${looks} looks at 500 trees`);
+});
+
+test("the next copy of an object that was made much larger is as large", async () => {
+  const { spawn, edit, run } = await level(); spawn(0); run(); edit([{ op: "scale", size: 4 }]);
+  const next = spawn(12); run(); fits(next, "the next one");
+  swapper.onShape = () => {};
+});
+
+test("a value that the edit leaves alone can change without the edit being made again", async () => {
+  const { gltf, scene, mesh } = await game("rock", []), { asset } = tracker.tag(mesh), { geometry } = mesh; geometry.boundingSphere = null; scene.add(gltf.scene); draw(scene);
+  saved = plan([...HIGH, { op: "recolor", color: "#208040" }]); show(asset, saved); draw(scene);
+  const edited = mesh.geometry;
+  assert.notEqual(edited, geometry);
+  assert.equal(geometry.boundingSphere, null, "the game's own shape is only read");
+  for (let i = 1; i < 6; i++) { mesh.material.emissiveIntensity = 1 + i / 10; for (let j = 0; j < 60; j++) draw(scene); assert.equal(mesh.geometry, edited, `after ${i} changes`); }
 });
 
 test("a saved edit waits for the shape that it was made for", async () => {

@@ -6,15 +6,18 @@
 // that takes the place of an earlier one gets its number.
 import * as THREE from "three/webgpu";
 import { loadModel, type Model } from "../src/edit-model.ts";
-import { frames } from "./stage.ts";
+import { frames } from "./frames.ts";
+import { kindOf, titleOf } from "./made.ts";
+import { extentOf, versionOf } from "./measure.ts";
 
 /** Something with a number. `born`: when it was made, in steps of a count of its own. */
 interface Numbered { n: number; born: number; meshes: Map<string, WeakRef<THREE.Mesh>>; spot?: Spot }
-/** Where a copy stood when it was first drawn, and how large it is. `who`: the one that has the number now. `since`: when
- *  that one came. */
-interface Spot { n: number; at: THREE.Vector3; size: number; who: Numbered; since: number }
-/** What is numbered together. */
-interface Family { copies: Numbered[]; /** The last number a copy got. */ last: number; spots: Spot[] }
+/** Where a copy stood when it was first drawn, and half its size along each axis. `who`: the one that has the number
+ *  now. `since`: when that one came. `shared`: others started from there while it was on screen, as from a gate, so that
+ *  the place doesn't tell who is who. */
+interface Spot { n: number; at: THREE.Vector3; half: THREE.Vector3; who: Numbered; since: number; shared?: boolean }
+/** What is numbered together. `grid`: the spots by their place, in squares as wide as `cell`. */
+interface Family { copies: Numbered[]; /** The last number a copy got. */ last: number; spots: Spot[]; grid: Map<string, Spot[]>; cell: number }
 export interface Copy extends Numbered {
   /** The asset's name and the copy's number. */
   id: string; asset: Asset; root: WeakRef<THREE.Object3D>;
@@ -32,6 +35,8 @@ export interface Asset extends Family {
   made?: boolean;
   /** A file that the game has inside its own code. The project has no GLB file for it yet. */
   inside?: boolean;
+  /** Not one of `only`. It is known just so that its meshes don't pass for some that the game builds. */
+  idle?: boolean;
 }
 /** A mesh the game built in code, one of those built the same way. `version`: how often its geometry had been written
  *  when it was first drawn. */
@@ -43,6 +48,11 @@ const isMesh = (o: THREE.Object3D): o is THREE.Mesh => !!(o as THREE.Mesh).isMes
 
 export class Tracker {
   readonly assets = new Map<string, Asset>();
+  /** The keys of the assets that matter. A build knows which ones have edits; the editor doesn't know what comes, so for
+   *  it all of them do. Copies get the same numbers either way. */
+  only?: { has(key: string): boolean };
+  /** The place in the project of the file with this address, for a page whose addresses don't say it. */
+  pathOf?: (url: string) => string | undefined;
   /** Every new copy, right after the game got it. */
   onCopy: (copy: Copy) => void = () => {};
   /** A mesh of a GLB, as loaded and before anyone draws it. */
@@ -62,8 +72,12 @@ export class Tracker {
   private readonly arrivals = new Map<Numbered, Family>();
   /** Copies that have the number of an earlier one, for as long as that one can still come back. */
   private heirs: { old: Numbered; heir: Numbered; spot: Spot; family: Family }[] = [];
-  /** The frame in which a scene was drawn last. */
-  private readonly scenes = new WeakMap<THREE.Object3D, number>();
+  /** The frame in which a scene was drawn last, and what `added` was then. */
+  private readonly scenes = new WeakMap<THREE.Object3D, { at: number; added: number }>();
+  /** How many times something was put into something else. Without that, nobody comes into a scene. */
+  private added = 0;
+  /** Meshes in a drawn scene that have no shape yet. */
+  private hollow = false;
   private time = 0;
   private readonly prints = new WeakMap<THREE.BufferGeometry, { version: number; print: string }>();
   private readonly met = new WeakSet<THREE.Object3D>();
@@ -128,6 +142,7 @@ export class Tracker {
     };
     objects.add = function (this: THREE.Object3D, ...children: THREE.Object3D[]) {
       const result = add.apply(this, children);
+      tracker.added++;
       if (!tracker.quiet && !tracker.loading && !tracker.cloning) for (const c of children) c?.traverse?.(o => tracker.adopt(o));
       return result;
     };
@@ -185,6 +200,7 @@ export class Tracker {
       const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : undefined;
       if (!bytes || new DataView(bytes.buffer, bytes.byteOffset).getUint32(0, true) !== 0x46546c67) return parse.call(this, data, path, onLoad, onError);
       const asset = tracker.asset(this.liveEditURL, bytes, this.liveEditName);
+      if (!asset) return parse.call(this, data, path, onLoad, onError);
       this.register(plugin);
       tracker.loading = { asset };
       try {
@@ -199,16 +215,20 @@ export class Tracker {
     };
   }
 
-  /** `asked`: the address before the game's loading manager put another one in its place. */
-  private asset(url: string | undefined, bytes: Uint8Array, asked = ""): Asset {
+  /** `asked`: the address before the game's loading manager put another one in its place. Nothing for a file that
+   *  doesn't matter. */
+  private asset(url: string | undefined, bytes: Uint8Array, asked = ""): Asset | undefined {
     // A file that the game holds in memory has an address, but no place in the project.
-    const path = url && !/^(blob|data):/i.test(url) ? decodeURIComponent(new URL(url, location.href).pathname).slice(1) : "", held = !path || path.startsWith("__threert_blob/");
-    const nameOf = (file: string) => file.replace(/^.*\//, "").replace(/\.glb$/i, "");
-    const name = held ? /^[\w./ -]+\.glb$/i.test(asked) ? nameOf(asked).replace(/[^\w-]+/g, "_") : "Model" : nameOf(path), key = held ? `code:${name}-${fingerprint(bytes)}` : path;
+    const path = url && (this.pathOf?.(url) ?? (/^(blob|data):/i.test(url) ? "" : pathIn(url))) || "", held = !path || path.startsWith("__threert_blob/");
+    const plain = asked.replace(/^https?:\/\/[^/]*/i, "").replace(/[?#].*$/, ""), nameOf = (file: string) => file.replace(/^.*\//, "").replace(/\.glb$/i, "");
+    const name = held ? /^[\w./ -]+\.glb$/i.test(plain) ? nameOf(plain).replace(/[^\w-]+/g, "_") : "Model" : nameOf(path), key = held ? `code:${name}-${fingerprint(bytes)}` : path;
+    const idle = !!this.only && !this.only.has(key);
+    if (idle && !this.wanted.size) return;
     let asset = this.assets.get(key);
     if (!asset) {
-      this.assets.set(key, asset = this.newAsset(key, name, bytes));
+      this.assets.set(key, asset = this.newAsset(key, name, idle ? new Uint8Array(0) : bytes));
       asset.inside = held;
+      asset.idle = idle;
     }
     return asset;
   }
@@ -217,7 +237,7 @@ export class Tracker {
     let model: Model | undefined;
     // The loader's buffer is the game's. Take a copy, in case the game reuses it.
     const own = bytes.slice();
-    return { key, name, bytes: own, copies: [], last: 0, spots: [], model: () => model ??= loadModel(own) };
+    return { key, name, bytes: own, copies: [], last: 0, spots: [], grid: new Map(), cell: 0, model: () => model ??= loadModel(own) };
   }
 
   /** Whether a mesh moves with the bones of another file, as armour does on its wearer. */
@@ -243,7 +263,7 @@ export class Tracker {
     for (const [primitive, m] of meshes.entries()) if (isMesh(m) && !this.tags.has(m)) {
       this.tags.set(m, { asset, mesh, primitive });
       if (!this.geometries.has(m.geometry)) this.geometries.set(m.geometry, { asset, mesh, primitive });
-      this.onLoaded(m);
+      if (!asset.idle) this.onLoaded(m);
     }
   }
 
@@ -304,7 +324,7 @@ export class Tracker {
     else if (known && !this.tags.has(o)) {
       this.tags.set(o, { ...known });
       this.number(known.asset, [o]);
-    } else if (!known) this.undrawn.push({ ref: new WeakRef(o), born: ++this.time });
+    } else if (!known && (!this.only || this.wanted.size)) this.undrawn.push({ ref: new WeakRef(o), born: ++this.time });
   }
 
   // ------------------------------------------------------------------------------------------ meshes made in code
@@ -315,101 +335,138 @@ export class Tracker {
   /** Has to run before a scene is drawn. By then the game has shaped and named what it built, so the same mesh gets the
    *  same key and number on every launch, and the edits it has. */
   settle(scene: THREE.Object3D) {
-    this.scenes.set(scene, frames.count);
+    const known = this.scenes.get(scene), { count } = frames, { added } = this;
+    this.scenes.set(scene, { at: count, added });
+    // Nobody has come or gone since the last picture. Games keep thousands of spare objects.
+    if (known && known.added === added && count - known.at <= 1 && !this.hollow) return;
     if (this.heirs.length) this.back(scene);
-    const came = new Map<Family, { first: number; others: Numbered[] }>();
+    const came = new Map<Family, Numbered[]>(), come = (one: Numbered, family: Family) => { const list = came.get(family); if (list) list.push(one); else came.set(family, [one]); };
+    this.hollow = false;
     if (this.undrawn.length) this.undrawn = this.undrawn.filter(({ ref, born }) => {
       const mesh = ref.deref();
       if (mesh && !within(mesh, scene)) return true;
-      if (mesh) this.count(mesh, born);
+      if (!mesh || this.tags.has(mesh)) return false;
+      // Ground that is still being worked out.
+      if (!mesh.geometry.getAttribute("position")?.count) return this.hollow = true;
+      const made = this.count(mesh, born);
+      come(made, this.handmade.get(made.key)!);
       return false;
     });
     for (const [one, family] of this.arrivals) {
       const there = whereabouts(one, scene);
       if (there === "elsewhere") continue;
       this.arrivals.delete(one);
-      if (there === "nowhere") continue;
-      const { n } = one, again = came.get(family) ?? { first: Infinity, others: [] };
-      came.set(family, again);
-      if (this.enter(one, family)) again.first = Math.min(again.first, n); else again.others.push(one);
+      if (there === "here") come(one, family);
     }
-    for (const [family, { first, others }] of came) if (first < Infinity) {
+    for (const [family, list] of came) this.enter(list, family, scene);
+  }
+
+  /** Numbers copies that are about to be drawn for the first time. A game that starts its level again builds everything in
+   *  it anew. So one that stands where an earlier one stood at first is that one again, when that has left the screen. It
+   *  gets its number, as it would on the next launch, and an edit of one copy stays on it. One that was there before the
+   *  earlier one came on screen can't be it: that is another room, loaded together with the first. */
+  private enter(list: Numbered[], family: Family, scene?: THREE.Object3D) {
+    const over = !family.spots.some(s => this.here(s.who)), others: Numbered[] = [];
+    let first = Infinity;
+    for (const one of list) {
+      const stands = this.stands(one), { at, half } = stands, most = Math.max(half.x, half.y, half.z);
+      let found: Spot | undefined, nearest = Infinity, shared = false;
+      for (const spot of this.near(family, at, half)) {
+        const within = (axis: "x" | "y" | "z", room = 0) => Math.abs(at[axis] - spot.at[axis]) <= Math.max(0.5 * Math.min(half[axis], spot.half[axis]), 0.05 * most, room);
+        // A coin that hovers up and down starts from another height every time.
+        if (!within("x") || !within("z") || !within("y", over ? 1.7 * most : 0)) continue;
+        if (scene && whereabouts(spot.who, scene) === "here") { if (within("y")) spot.shared = shared = true; continue; }
+        const off = spot.at.distanceTo(at);
+        if (spot.since > one.born || spot.shared && !over || off >= nearest || this.here(spot.who)) continue;
+        nearest = off; found = spot;
+      }
+      const since = ++this.time;
+      if (!found) {
+        others.push(one);
+        if (!one.n) this.rename(one, ++family.last);
+        this.settled(family, one.spot = { n: one.n, at, half, who: one, since, shared });
+        continue;
+      }
+      if (whereabouts(found.who) !== "nowhere") this.heirs.push({ old: found.who, heir: one, spot: found, family });
+      if (one.n) first = Math.min(first, one.n);
+      Object.assign(found, { who: one, since });
+      one.spot = found;
+      this.rename(one, found.n);
+    }
+    if (first < Infinity) {
       // The numbers that those were made with are free again. After a restart nobody would have had them, so whoever was
       // made after them moves up.
       const after = new Set([...others, ...[...this.arrivals].filter(([, f]) => f === family).map(([one]) => one)].filter(o => o.n > first)), taken = (l: { n: number }[]) => l.reduce((most, { n }) => Math.max(most, n), 0);
       family.last = Math.max(taken(family.spots.filter(s => !after.has(s.who))), taken(family.copies.filter(c => !after.has(c))));
       for (const one of [...after].sort((a, b) => a.n - b.n)) { this.rename(one, ++family.last); if (one.spot) one.spot.n = one.n; }
     }
+    for (const one of list) {
+      const { key, ref } = one as Handmade, bytes = key ? this.wanted.get(key) : undefined, mesh = bytes && ref.deref();
+      if (mesh && !this.tags.has(mesh)) this.register(mesh, key, bytes, one.n);
+    }
   }
 
-  /** Numbers a copy that is about to be drawn for the first time. A game that starts its level again builds everything in
-   *  it anew. So one that stands where an earlier one stood at first is that one again, when that has left the screen. It
-   *  gets its number, as it would on the next launch, and an edit of one copy stays on it. One that was there before the
-   *  earlier one came on screen can't be it: that is another room, loaded together with the first. */
-  private enter(one: Numbered, family: Family): boolean {
-    const { at, size } = this.stands(one);
-    let found: Spot | undefined, nearest = 0.5;
-    for (const spot of family.spots) {
-      if (spot.since > one.born) continue;
-      const off = spot.at.distanceTo(at) / Math.min(spot.size, size);
-      if (off < nearest && !this.here(spot.who)) { nearest = off; found = spot; }
-    }
-    const since = ++this.time;
-    if (!found) {
-      if (!one.n) this.rename(one, ++family.last);
-      this.settled(family, one.spot = { n: one.n, at, size, who: one, since });
-      return false;
-    }
-    if (whereabouts(found.who) !== "nowhere") this.heirs.push({ old: found.who, heir: one, spot: found, family });
-    Object.assign(found, { who: one, since });
-    one.spot = found;
-    this.rename(one, found.n);
-    return true;
+  /** The spots around a place. A level can have thousands. */
+  private near(family: Family, at: THREE.Vector3, half: THREE.Vector3): Iterable<Spot> {
+    const { grid, spots, cell } = family, room = 0.5 * Math.max(half.x, half.y, half.z), [x0, x1, z0, z1] = [at.x - room, at.x + room, at.z - room, at.z + room].map(v => Math.floor(v / cell));
+    if (!((x1 - x0 + 1) * (z1 - z0 + 1) < spots.length)) return spots;
+    const out: Spot[] = [];
+    for (let x = x0; x <= x1; x++) for (let z = z0; z <= z1; z++) { const some = grid.get(`${x},${z}`); if (some) out.push(...some); }
+    return out;
   }
 
   private settled(family: Family, spot: Spot) {
+    const place = (s: Spot) => {
+      const key = `${Math.floor(s.at.x / family.cell)},${Math.floor(s.at.z / family.cell)}`, some = family.grid.get(key);
+      if (some) some.push(s); else family.grid.set(key, [s]);
+    };
+    family.cell ||= Math.max(spot.half.x, spot.half.y, spot.half.z);
     family.spots.push(spot);
+    place(spot);
     // A game that spawns all the time leaves many behind.
     if (family.spots.length >= 4096 && Math.log2(family.spots.length) % 1 === 0) {
       let many = family.spots.length - 2048;
       family.spots = family.spots.filter(s => whereabouts(s.who) !== "nowhere" || many-- <= 0);
+      family.grid.clear();
+      family.spots.forEach(place);
     }
   }
 
   /** A copy whose number another one has got is in the picture again, as in a room that the player comes back to. The
    *  other one was somebody else after all. */
   private back(scene: THREE.Object3D) {
-    const is = this.heirs.filter(h => whereabouts(h.old) !== "nowhere" && whereabouts(h.heir) !== "nowhere"), returned = is.filter(h => whereabouts(h.old, scene) === "here"), over = new Set<unknown>();
-    for (const { old, spot, family } of returned) {
-      if (over.has(spot)) continue;
-      over.add(spot);
-      for (const h of is) if (h.spot === spot && h.heir !== old && !this.copyOf(h.heir)?.claimed) {
-        const { at, size } = this.stands(h.heir);
-        this.rename(h.heir, ++family.last);
-        this.settled(family, h.heir.spot = { n: h.heir.n, at, size, who: h.heir, since: ++this.time });
-      }
-      spot.who = old;
+    const is = this.heirs.filter(h => whereabouts(h.old) !== "nowhere" && whereabouts(h.heir) !== "nowhere"), returned = new Map<Spot, Numbered>(), own: (typeof is) = [];
+    for (const h of is) if (!returned.has(h.spot) && whereabouts(h.old, scene) === "here") returned.set(h.spot, h.old);
+    if (returned.size) for (const h of is) {
+      const { spot, heir, family } = h, old = returned.get(spot);
+      // Whose number the one that is back had itself is still open.
+      if (!old || heir === old) { own.push(h); continue; }
+      if (this.copyOf(heir)?.claimed) continue;
+      this.rename(heir, ++family.last);
+      this.settled(family, heir.spot = { n: heir.n, ...this.stands(heir), who: heir, since: ++this.time });
     }
-    this.heirs = is.filter(h => !over.has(h.spot));
+    for (const [spot, old] of returned) spot.who = old;
+    this.heirs = returned.size ? own : is;
   }
 
   /** Whether something is in a scene that has been drawn in this frame. */
   private here(one: Numbered): boolean {
-    for (const ref of one.meshes.values()) for (let o: THREE.Object3D | null | undefined = ref.deref(); o; o = o.parent) if (this.scenes.get(o) === frames.count) return true;
+    for (const ref of one.meshes.values()) for (let o: THREE.Object3D | null | undefined = ref.deref(); o; o = o.parent) if (this.scenes.get(o)?.at === frames.count) return true;
     return false;
   }
 
-  private stands(one: Numbered): { at: THREE.Vector3; size: number } {
+  /** The middle of a copy in the world, and half its size along each axis. */
+  private stands(one: Numbered): { at: THREE.Vector3; half: THREE.Vector3 } {
     for (const ref of one.meshes.values()) {
-      const mesh = ref.deref();
+      const mesh = ref.deref() as THREE.InstancedMesh | undefined;
       if (!mesh) continue;
-      const g = this.original(mesh.geometry);
-      if (!g.boundingSphere) g.computeBoundingSphere();
+      const shape = extentOf(this.original(mesh.geometry)), box = new THREE.Box3(), part = new THREE.Box3(), at = new THREE.Matrix4();
+      // A piece of a forest: its trees tell where it is, and not the mesh.
+      if (mesh.isInstancedMesh) for (let i = 0; i < mesh.count; i += Math.ceil(mesh.count / 1000)) { mesh.getMatrixAt(i, at); box.union(part.copy(shape).applyMatrix4(at)); } else box.copy(shape);
       mesh.updateWorldMatrix(true, false);
-      const { center, radius } = g.boundingSphere!.clone().applyMatrix4(mesh.matrixWorld);
-      return { at: center, size: radius || 1 };
+      if (!box.isEmpty()) return { at: box.applyMatrix4(mesh.matrixWorld).getCenter(new THREE.Vector3()), half: box.getSize(new THREE.Vector3()).divideScalar(2) };
     }
-    return { at: new THREE.Vector3(), size: 1 };
+    return { at: new THREE.Vector3(), half: new THREE.Vector3(1, 1, 1) };
   }
 
   private copyOf(one: Numbered): Copy | undefined {
@@ -427,17 +484,13 @@ export class Tracker {
     this.onCopy(copy);
   }
 
-  private count(mesh: THREE.Mesh, born = ++this.time): Handmade | undefined {
-    if (this.tags.has(mesh) || !mesh.geometry.getAttribute("position")?.count) return;
-    const key = this.madeKey(mesh), family = this.handmade.get(key) ?? { copies: [], last: 0, spots: [] }, ref = new WeakRef(mesh);
+  private count(mesh: THREE.Mesh, born = ++this.time): Handmade {
+    const key = this.madeKey(mesh), family: Family & { copies: Handmade[] } = this.handmade.get(key) ?? { copies: [], last: 0, spots: [], grid: new Map(), cell: 0 }, ref = new WeakRef(mesh);
     const made: Handmade = { ref, key, n: 0, born, version: versionOf(this.original(mesh.geometry)), meshes: new Map([["", ref]]) };
     forget(family);
     family.copies.push(made);
     this.handmade.set(key, family);
     this.entries.set(mesh, made);
-    this.enter(made, family);
-    const bytes = this.wanted.get(key);
-    if (bytes) this.register(mesh, key, bytes, made.n);
     return made;
   }
 
@@ -455,13 +508,13 @@ export class Tracker {
       print = array ? fingerprint(new Uint8Array(array.buffer, array.byteOffset, array.byteLength)) : g.type;
       this.prints.set(g, { version, print });
     }
-    return `code:${(mesh.name || g.type).replace(/[^\w-]+/g, "_")}-${print}`;
+    return `code:${(kindOf(mesh.name) || g.type).replace(/[^\w-]+/g, "_")}-${print}`;
   }
 
   private register(mesh: THREE.Mesh, key: string, bytes: Uint8Array, n: number) {
     let asset = this.assets.get(key);
     if (!asset) {
-      const name = (mesh.name || mesh.geometry.type.replace(/Geometry$/, "") || "Object").replace(/[^\w -]/g, "");
+      const name = titleOf(mesh).replace(/[^\p{L}\p{N} _-]/gu, "") || "Object";
       asset = this.newAsset(key, name, bytes);
       asset.made = true;
       this.assets.set(key, asset);
@@ -472,7 +525,8 @@ export class Tracker {
 
   /** Turns a code-built mesh into an asset, with every other mesh that was built the same way as its copies. */
   adoptMade(mesh: THREE.Mesh, save: (mesh: THREE.Mesh) => Uint8Array): Tag | undefined {
-    const own = this.entries.get(mesh) ?? this.count(mesh);
+    let own = this.entries.get(mesh);
+    if (!own && !this.tags.has(mesh) && mesh.geometry.getAttribute("position")?.count) { own = this.count(mesh); this.enter([own], this.handmade.get(own.key)!); }
     if (own && !this.tags.has(mesh)) {
       const bytes = this.wanted.get(own.key) ?? save(mesh);
       this.wanted.set(own.key, bytes);
@@ -503,8 +557,24 @@ function forget(family: Family) {
   if (family.copies.length >= 64 && Math.log2(family.copies.length) % 1 === 0) family.copies = family.copies.filter(c => whereabouts(c) !== "nowhere");
 }
 
-/** Every write to a vertex buffer raises its version. */
-const versionOf = (g: THREE.BufferGeometry) => { const p = g.getAttribute("position") as any; return (p?.data ?? p)?.version ?? 0; };
+/** The place in the project that an address of the game's site says. */
+/** Where a built site has the files of its project. `files`: those with another path than in the project. `root`: the
+ *  folder of the project that the site starts from. `page`: the page's place in the site, which can be put anywhere on a
+ *  server. */
+export interface Site { files?: Record<string, string>; root?: string; page?: string }
+/** From the address that a game asks for to the file of its project. Empty for a file of somebody else's. */
+export const fileIn = ({ files = {}, root, page = "" }: Site) => (url: string): string => {
+  const { origin, protocol } = new URL(url, location.href), base = pathIn(location.href).split("/").slice(0, -page.split("/").length).map(d => d + "/").join(""), whole = pathIn(url);
+  if (/^(blob|data):$/.test(protocol) || origin !== new URL(location.href).origin || !whole.startsWith(base)) return "";
+  const path = whole.slice(base.length);
+  return Object.hasOwn(files, path) ? files[path] : root ? `${root}/${path}` : path;
+};
+
+export function pathIn(url: string): string {
+  const { pathname } = new URL(url, location.href);
+  // A file can have a bare % in its name.
+  try { return decodeURIComponent(pathname).slice(1); } catch { return pathname.slice(1); }
+}
 
 /** Whether an object is a scene's, however deep. */
 export function within(o: THREE.Object3D, scene: THREE.Object3D): boolean {

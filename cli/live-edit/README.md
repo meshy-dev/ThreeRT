@@ -1,7 +1,8 @@
 # Live edit
 
 Pause a running three.js game, click an object, write what should change, and go on playing with the changed object.
-Works on the native desktop host, with games drawn by `WebGPURenderer`.
+The game needs no preparation. Games drawn by `WebGPURenderer` play on the native desktop host or in a browser page, those
+drawn by `WebGLRenderer` in a browser page, with a Vite project, a plain page or a single entry file.
 
 ```sh
 node cli/threert.ts edit play --project cli/live-edit/sample/rock-yard
@@ -11,12 +12,17 @@ The first start builds the desktop host if there is none yet, which takes severa
 [desktop guide](../../webgpu/HYBRID.md)). `THREERT_HYBRID_HOST=<path>` names a host that is already built. Notes are read
 by the `claude` command, which has to be installed and signed in. Sliders, undo and the command line work without it.
 
-1. Run around with WASD or the arrow keys, jump with Space. Press `` ` `` or click “Pause and edit”.
-2. Click a rock, a crate, the lantern, a mushroom or the plant. Choose “only this one” or “all copies”.
-3. Write a note, such as “make the top flatter and mossy”, and press Enter.
-4. Move the sliders, undo (also Cmd+Z), write another note. Press `` ` `` to go on.
+1. Run around with WASD or the arrow keys, jump with Space. Press `` ` `` or click “Pause and edit”. The button fades
+   while the mouse is still.
+2. Look around: drag to turn around what is under the pointer, Shift-drag to move sideways, scroll to come closer, WASD
+   and QE to fly. The game's own view is back on resume, or with the button.
+3. Click a rock, a crate, the lantern, a mushroom or the plant. Choose “only this one” or “all copies”.
+4. Write a note, such as “make the top flatter and mossy”, and press Enter.
+5. Move the sliders, undo (also Cmd+Z), write another note. Press `` ` `` to go on.
 
-A game of your own: `node cli/threert.ts edit play --project ../my-game --entry src/main.ts`.
+A game of your own: `node cli/threert.ts edit play --project ../my-game`. A project without a `threert.json` opens in a
+browser page, and so does any other with `--web`. `--entry src/main.ts` names the first file where there is no page,
+`--html` the page where there are several, `--port` a fixed port, and `--no-open` leaves the browser alone.
 
 ## What a note can do
 
@@ -45,6 +51,22 @@ without saving it, `--json` gives answers as data, and `--expect <version>` refu
 seen (a slider that is dragged again right away keeps its version). A command refuses options it does not take, and a
 plan with a field it does not know.
 
+## Builds
+
+`threert build web` makes a folder that any browser can open and any server can hand out, with the saved edits in it. It
+takes the same projects as the browser page above. A Vite project is built by its own Vite and config.
+
+`threert build --renderer hybrid` puts the saved edits into the game, also those of single copies and of meshes made in
+code, with the colliders that follow them. It adds the lists of operations and the code that applies them
+([player.ts](player.ts), about 100 kB before compression), and nothing of the editor: no panel, no pause, no rewritten
+clock. The GLB files stay the originals. The edits go on at the first picture, as in the live tool, because the game's
+own set-up code may measure its models. In the sample that takes about 40 ms once, and 0.1 ms per frame.
+
+`--no-edits` leaves them out. A project without edits gets the same build as ever. An edit list that can't be read or
+applied stops the build. `threert bundle`, `package` and the Android and iOS builds don't have the edits yet and say so.
+In a project that Vite builds, edits reach the files of its `public` folder and meshes made in code, but not files that
+the game imports, and its colliders keep the shapes they had.
+
 ## How it works
 
 - **Assets are never changed.** `edits/<asset>.json` in the game's project holds every version of a list of operations.
@@ -56,6 +78,9 @@ plan with a field it does not know.
   names that belong to the game's clock. While the clock stands still, the last frame's draw calls are repeated, each
   with the camera, places, lights and materials it had, so edits show with shadows and reflections. Keys and clicks stay
   with the panel, and a locked pointer is let go. On resume the clock goes on from the same millisecond.
+- **Looking around** ([free.ts](free.ts), [look.ts](look.ts)). The free camera takes the place of the game's own only
+  while a paused picture is drawn. Skies and what hangs on the camera stay where the game had them, and numbers that a
+  game has copied from its camera into a shader follow. The game never sees the other view.
 - **Which object** ([track.ts](track.ts), [pick.ts](pick.ts)). `GLTFLoader` is caught as three.js announces it. Its
   meshes carry a tag that survives `clone()`. Copies are named by the order they come to be, such as `rock#2`. One that
   appears where an earlier one first stood, after that one has left the screen, has its name: a level that starts again
@@ -71,9 +96,14 @@ plan with a field it does not know.
   An animated object that is scaled keeps its skeleton: the scale sits above the top bones, in the game and in the saved
   GLB, and the clip plays on. Copies with looks of their own are worked out one by one, the clicked one first. While
   a slider is dragged the others follow when there is time.
+- **Colour** ([fade.ts](fade.ts)). Where an object's colours come from a picture, or from a colour of each instance, new
+  paint takes over the hue, and light and dark stay: the grain of the wood shows on. The game's own shader stays, with a
+  few lines added around the place where it reads the colours.
 - **Colliders** ([physics.ts](physics.ts)). Rapier colliders that were made from an object's surface or box follow its
   new shape once a slider is let go. The body keeps its place and speed. New colliders, and sizes that the game sets
   later, are fitted to the edit within three frames.
+- **In a page** ([edit-page.ts](../src/edit-page.ts), [web.ts](../src/web.ts)). The page is the game's own, with its own
+  three.js and renderer. A module that runs before the game brings the editor, which talks to a server on this machine.
 - **Notes** ([edit-llm.ts](../src/edit-llm.ts)). One call per note. The model gets the catalogue, a short description of
   the object made by code, and the note. Its answer goes through the same validator as a plan from the command line. A
   plan that is refused goes back once with the reason. The operations are applied as soon as they have arrived; the
@@ -103,8 +133,12 @@ The notes and how they are judged are in [notes/](notes/README.md), the measurem
 
 ## Limits
 
-- Desktop only, on macOS so far. The code has nothing for Windows that has been tried.
-- A project that has a Vite configuration can't be opened yet.
+- Tried on macOS only, in Chrome and on the desktop host.
+- A Vite project opens in a browser page, not on the desktop host yet.
+- A page that brings three.js in a finished bundle, together with the game, can't be opened. With three.js from another
+  server, `THREE.Clock` and `THREE.Timer` go on during a pause.
+- What a game works out from its camera stays as it was for the game's view while you look around: parts of the world it
+  has left out, levels of detail, and pictures turned towards the camera by code.
 - `import()` and `Promise` are not part of the game's clock. Work that was under way at the pause, such as a file being
   loaded or a shader compiling, ends during the pause, and the game's code after its `await` runs then.
 - A game that takes its timers or clock out of `window`, or uses another name for `window` (`const { setTimeout } =
@@ -143,5 +177,12 @@ The notes and how they are judged are in [notes/](notes/README.md), the measurem
 - The desktop host closes its window on Escape without asking the game, so Escape can't close the panel. The host sets up
   no Edit menu, so Cmd+V into a note may do nothing. Nobody has tried it yet.
 - An asset compressed with Draco, meshopt or Basis textures can be clicked, but its compressed parts can't be edited.
-- Colliders follow for Rapier only. A collider the game made from numbers of its own, not from the mesh, stays as it is.
-- A new colour is a tint. On a part with a picture texture a new colour tints the picture.
+- Colliders follow for Rapier only.
+- A picture that can't be read, such as a compressed one, keeps an average light of a quarter under a new colour. Where the
+  game sets the colour with a shader of its own, new paint only tints it. An exported GLB shows such paint as a tint in other
+  programs.
+- Sizes are shares of the whole object. In a game that has joined its whole landscape into one mesh, a thin layer of snow
+  can come out metres deep. The slider for the thickness helps.
+- With several views on screen, one after another without a scissor rectangle, only the last one can be clicked. An object
+  without a depth test always takes the click, and so does an opaque full-screen mask with a hole.
+- A box, ball or capsule that the game made from numbers of its own follows an edit when it is about as large as the object.

@@ -131,6 +131,32 @@ test("a pause with an edit leaves the game's course exactly as it was", { skip, 
   same(one, await traced(s), "a run with a pause and two edits");
 });
 
+test("looking around leaves no trace, and an edit made from behind stays", { skip, timeout: 110000 }, async () => {
+  const [plain, s] = await Promise.all([play(yard, {}, fixed()).then(traced), other(fixed([{ frame: 90, act: "pause" }]), { moss: MOSS })]);
+  await until(s, async () => (await s.do("clock")).paused, "the pause");
+  const from = await s.do("camera");
+  const front = await pick(s, "rock-b", 0.35, "rock#2"), before = (await shoot(s)).px;
+  // With the mouse, half around what is in the middle of the window.
+  const drag = async (dx: number, dy: number) => { for (const [type, x, y, buttons] of [["pointerdown", 150, 150, 1], ["pointermove", 150 + dx / 2, 150 + dy / 2, 1], ["pointermove", 150 + dx, 150 + dy, 1], ["pointerup", 150 + dx, 150 + dy, 0]]) await s.do("pointer", { type, x, y, buttons }); };
+  await drag(120, 10);
+  const there = await s.do("camera");
+  assert.ok(there.free && Math.hypot(...there.at.map((v: number, i: number) => v - from.at[i])) > 1, "the camera has moved");
+  await s.do("look", { object: "rock-b", side: 0, rise: 0 });
+  const { place } = front, now = await s.do("camera"), turn = (Math.atan2(from.ahead[0], from.ahead[2]) - Math.atan2(now.ahead[0], now.ahead[2])) * 180 / Math.PI;
+  await s.do("look", { object: "rock-b", side: 180 - turn, near: 0.6 });
+  const back = await pick(s, "rock-b", 0.2, "rock#2");
+  assert.ok(back.place.away.reduce((n: number, v: number, i: number) => n + v * place.away[i], 0) < -0.9, `it is seen from behind now: ${JSON.stringify([from, there, now, await s.do("camera"), place.away, back.place.away])}`);
+  await note(s, "moss");
+  const { px } = await shoot(s);
+  assert.ok(px.filter((v, i) => Math.abs(v - before[i]) > 12).length > 0.2 * px.length, "the picture is another");
+  await s.do("home");
+  assert.deepEqual(await s.do("camera"), from);
+  await s.do("look", { object: "rock-b", side: 40, rise: 30 });
+  await s.do("resume");
+  same(plain, await traced(s), "a run with a look around");
+  assert.equal(s.store.get(back.key).steps.length, 1);
+});
+
 /** A second game at the same time needs its own message files. */
 let twin: Promise<LiveBuild> | undefined;
 async function other(run?: TestRun, plans: Record<string, Plan> | NoteWriter = {}) { return play(await (twin ??= copyOf("twin", "cli/live-edit/sample/rock-yard")), plans, run); }
@@ -284,6 +310,29 @@ test("only this one, or all copies; undo and restart bring back exactly what was
   s = await play(yard, {}, undefined, true);
   await drawn(s);
   assert.deepEqual(all(await s.do("scene") as Scene), all(both), "the edits are back on the right copies");
+  await end(s);
+});
+
+test("a game whose site starts in a folder of its project finds its files, and its edits come back", { skip, timeout: 110000 }, async () => {
+  const project = join(dir, "inner"), site = join(project, "site"), sample = join(repo, "cli/live-edit/sample/rock-yard");
+  for (const d of ["src", "assets"]) cpSync(join(sample, d), join(site, d), { recursive: true });
+  symlinkSync(join(repo, "node_modules"), join(project, "node_modules"));
+  writeFileSync(join(project, "threert.json"), JSON.stringify({ ...JSON.parse(readFileSync(join(sample, "threert.json"), "utf8")), root: "site", entry: "site/src/main.ts", assets: "site/assets" }));
+  const build = await buildLive({ project, out: join(dir, "inner-out"), binary: host });
+  let s = await play(build, { flat: FLAT });
+  await drawn(s);
+  await s.do("pause");
+  const first = await s.do("scene") as Scene, p = await pick(s, "rock-b", 0.35, "rock#2");
+  assert.equal(p.key, "site/assets/rock.glb", "an asset is named from the project");
+  await note(s, "flat");
+  const edited = await s.do("scene") as Scene;
+  assert.notDeepEqual(look(edited, "rock#2"), look(first, "rock#2"));
+  await end(s);
+
+  s = await play(build, {}, undefined, true);
+  await drawn(s);
+  const again = await s.do("scene") as Scene;
+  for (const id of ["rock#1", "rock#2"]) assert.deepEqual(look(again, id), look(edited, id), id);
   await end(s);
 });
 

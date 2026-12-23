@@ -6,6 +6,16 @@ const NAMES: Record<string, [string, string]> = {
   position: ["POSITION", "VEC3"], normal: ["NORMAL", "VEC3"], tangent: ["TANGENT", "VEC4"], color: ["COLOR_0", "VEC4"], uv: ["TEXCOORD_0", "VEC2"], uv1: ["TEXCOORD_1", "VEC2"],
 };
 
+/** A name without the number that games give to each of many: "post 3" and "post_12" are both a post. */
+export const kindOf = (name: string) => name.replace(/[\s_.#:-]*\d+$/, "");
+
+/** What to call an object: by its own name, or that of what it is in, or its shape. */
+export function titleOf(mesh: THREE.Object3D): string {
+  for (let o: THREE.Object3D | null = mesh; o && !(o as THREE.Scene).isScene; o = o.parent) if (kindOf(o.name)) return kindOf(o.name);
+  const { material, geometry } = mesh as THREE.Mesh, own = Array.isArray(material) ? undefined : material?.name;
+  return own || geometry?.type.replace(/(Buffer)?Geometry$/, "") || "Object";
+}
+
 /** Why a mesh can't become an asset, in words for the player. `reshaped`: the game has moved its vertices since it was
  *  first drawn. */
 export function cannotSave(mesh: THREE.Mesh, reshaped = false): string | undefined {
@@ -20,7 +30,7 @@ export function cannotSave(mesh: THREE.Mesh, reshaped = false): string | undefin
 }
 
 export function saveMesh(mesh: THREE.Mesh): Uint8Array {
-  const g = mesh.geometry, m = mesh.material as THREE.MeshStandardMaterial, name = mesh.name || g.type.replace(/(Buffer)?Geometry$/, "") || "Object";
+  const g = mesh.geometry, m = mesh.material as THREE.MeshStandardMaterial, name = titleOf(mesh);
   const c = m.color ?? { r: 1, g: 1, b: 1 }, e = m.emissive ?? { r: 0, g: 0, b: 0 };
   const json = {
     asset: { version: "2.0", generator: "ThreeRT live edit" }, scene: 0, scenes: [{ nodes: [0] }], nodes: [{ name, mesh: 0 }],

@@ -1,21 +1,24 @@
-// The line between the game and the tool that started it. This host has no network: the game talks through its log,
-// and the tool answers with small numbered files that the game looks for on every frame.
-import type { ToGame, ToTool } from "./messages.ts";
+// The line between the game and the tool that started it. The desktop host has no network: the game talks through its
+// log, and the tool answers with small numbered files that the game looks for on every frame. A page talks to the server
+// that it came from.
+import { realTimeout } from "./clock.ts";
+import { LINE, messageFile, type ToGame, type ToTool } from "./messages.ts";
 
 interface Host { readAsset?(id: string): ArrayBuffer | Uint8Array | string }
 const host = () => (globalThis as unknown as { __native?: { sys?: Host } }).__native?.sys;
 
-/** File names are 64 hexadecimal digits, like every asset's: a prefix no hash will have, and the number. */
-export const messageFile = (n: number) => "11fe".repeat(12) + n.toString(16).padStart(16, "0");
-
 export class Link {
   onMessage: (m: ToGame) => void = () => {};
+  /** Nothing gets through any more. */
+  onLost: (why: string) => void = () => {};
   private next = 0;
+  private readonly page = host()?.readAsset || typeof EventSource === "undefined" ? undefined : new PageLine(why => this.onLost(why));
 
-  send(m: ToTool) { console.log("@live " + JSON.stringify(m)); }
+  send(m: ToTool) { if (this.page) this.page.send(JSON.stringify(m)); else console.log("@live " + JSON.stringify(m)); }
 
   /** Takes every message that has arrived. */
   poll() {
+    if (this.page) { for (const text of this.page.inbox.splice(0)) this.onMessage(JSON.parse(text) as ToGame); return; }
     for (;;) {
       let data: ArrayBuffer | Uint8Array | string | undefined;
       try { data = host()?.readAsset?.(messageFile(this.next)); } catch { return; }
@@ -24,5 +27,49 @@ export class Link {
       const text = typeof data === "string" ? data : new TextDecoder().decode(data);
       this.onMessage(JSON.parse(text) as ToGame);
     }
+  }
+}
+
+class PageLine {
+  readonly inbox: string[];
+  private readonly id: string;
+  private readonly lost: (why: string) => void;
+  private readonly outbox: string[] = [];
+  private busy = false;
+  private over = false;
+
+  constructor(lost: (why: string) => void) {
+    this.lost = lost;
+    // The game's first picture has the saved edits in it, so it waits for them.
+    const ask = new XMLHttpRequest();
+    ask.open("GET", LINE + "hello", false);
+    ask.send();
+    const { page, messages } = JSON.parse(ask.responseText) as { page: string; messages: string[] };
+    this.id = "?page=" + page;
+    this.inbox = messages;
+    const stream = new EventSource(LINE + "events" + this.id);
+    stream.onmessage = e => { this.inbox.push(e.data as string); };
+    stream.onerror = () => { if (stream.readyState === EventSource.CLOSED) this.end("This page is no longer connected, because the game has been opened again. Edits made here are not saved."); };
+  }
+
+  private end(why: string) { if (!this.over) { this.over = true; this.lost(why); } }
+
+  /** In the order they were sent. */
+  send(text: string) {
+    this.outbox.push(text);
+    if (!this.busy && !this.over) void this.flush();
+  }
+
+  private async flush() {
+    this.busy = true;
+    for (let tries = 0; this.outbox.length && !this.over;) {
+      const lines = this.outbox.splice(0);
+      const status = await fetch(LINE + "send" + this.id, { method: "POST", body: lines.join("\n") }).then(r => r.status, () => 0);
+      if (status === 204) { tries = 0; continue; }
+      this.outbox.unshift(...lines);
+      if (status || ++tries === 6) this.end("threert edit does not answer any more. Edits made here are not saved.");
+      else await new Promise<void>(done => realTimeout(done, 500));
+    }
+    this.busy = false;
   }
 }

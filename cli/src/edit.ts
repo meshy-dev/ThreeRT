@@ -12,6 +12,7 @@ import { Store } from "./edit-store.ts";
 export const EDIT_HELP = `threert edit: change a game's 3D assets with a list of operations
 
   threert edit play              play the game with the editor: press \` to pause, click an object, write a note
+                                 (in a browser page when the project has no threert.json, or with --web)
   threert edit list              the project's GLB assets and their edits
   threert edit show <asset>      its parts, sizes, materials, copies and edits
   threert edit ops [operation]   what the operations do, with their values and ranges
@@ -42,6 +43,7 @@ Options, with the commands that take them. A command refuses all others.
   --note <text>     what to call the change in the history (apply)
   --model <id>, --effort <level>   which model reads notes (note, play)
   --entry <file>, --html <file>, --assets <dir>, --out <dir>   what to play, when threert.json doesn't say (play)
+  --web, --port <n>, --no-open     play in a browser page, on this port, without opening the browser (play)
 
 Several programs may edit at once: a change is made to the newest version, or refused when --expect names another.
 A plan applies completely or not at all. Edits are kept in the project's edits folder; asset files are never changed.

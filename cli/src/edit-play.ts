@@ -4,10 +4,10 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import { EventEmitter } from "node:events";
-import { messageFile } from "../live-edit/link.ts";
-import type { AssetState, Clicked, TestRun, ToGame, ToTool } from "../live-edit/messages.ts";
+import { messageFile, type AssetState, type Clicked, type TestRun, type ToGame, type ToTool } from "../live-edit/messages.ts";
 import type { Reply } from "./edit-claude.ts";
-import type { LiveBuild } from "./edit-build.ts";
+import type { LiveBuild, LivePage } from "./edit-build.ts";
+import { PageLine } from "./edit-page.ts";
 import type { Place, Plan } from "./edit-plan.ts";
 import { stamp, Store, writeWhole } from "./edit-store.ts";
 
@@ -30,9 +30,12 @@ const epoch = () => performance.timeOrigin + performance.now();
 
 export class Session extends EventEmitter {
   readonly store: Store;
-  readonly build: LiveBuild;
+  readonly build: LiveBuild | LivePage;
   private readonly writer?: NoteWriter;
   private child?: ChildProcess;
+  /** For a game in a browser's page: the line to it, and its address. */
+  private page?: PageLine;
+  private server?: { url: string; close(): Promise<void> };
   private sent = 0;
   private asks = 0;
   private readonly answers = new Map<number, { done(v: unknown): void; fail(e: Error): void }>();
@@ -49,21 +52,41 @@ export class Session extends EventEmitter {
   readonly trace: unknown[] = [];
   exit?: Promise<number | null>;
 
-  constructor(build: LiveBuild, writer?: NoteWriter) {
+  constructor(build: LiveBuild | LivePage, writer?: NoteWriter) {
     super();
     this.build = build; this.writer = writer;
     this.store = new Store(build.project);
   }
 
+  /** Serves a game that runs in a page. Resolves with its address. "ready" tells of every page that has opened it. */
+  async serve(opts: { test?: TestRun; port?: number } = {}): Promise<string> {
+    const { site, page: name } = this.build as LivePage, { serveFolder } = await import("./web.ts");
+    const page = this.page = new PageLine({
+      hello: () => {
+        // Whatever the page before it still waited for is gone.
+        for (const a of this.answers.values()) a.fail(new Error("The game has been opened again"));
+        for (const known of [this.answers, this.fresh, this.refusals, this.times]) known.clear();
+        const first: string[] = [];
+        this.greet(m => first.push(JSON.stringify(m)), opts.test);
+        return first;
+      },
+      receive: line => this.receive(JSON.parse(line) as ToTool),
+    });
+    this.server = await serveFolder(site, { port: opts.port, on: page.on });
+    this.stamps = this.files();
+    this.watching = setInterval(() => this.watch(), 100);
+    return this.server.url + (name === "index.html" ? "" : name.split("/").map(encodeURIComponent).join("/"));
+  }
+
   /** Starts the game. Resolves when the tool inside it runs. */
   start(flags: string[], opts: { test?: TestRun; echo?: boolean } = {}): Promise<void> {
-    const { out, binary, runtime, script } = this.build, owner = join(out, "live", "session");
+    const { out, binary, runtime, script } = this.build as LiveBuild, owner = join(out, "live", "session");
     // Two games would read each other's messages.
     const other = existsSync(owner) ? Number(readFileSync(owner, "utf8")) : 0;
     if (other && alive(other)) return Promise.reject(new Error(`This game is already open for editing (process ${other}). Close it first, or use another --out.`));
     this.clear();
     this.stamps = this.files();
-    this.hello(opts.test);
+    this.greet(m => this.send(m), opts.test);
     const child = this.child = spawn(binary, ["--runtime", runtime, "--script", script, ...flags], { cwd: out, stdio: ["ignore", "ignore", "pipe"] });
     writeWhole(owner, String(child.pid));
     let rest = "";
@@ -98,15 +121,15 @@ export class Session extends EventEmitter {
   }
 
   /** The first message: every list that can be read, and what is wrong with the others. */
-  private hello(test?: TestRun) {
+  private greet(send: (m: ToGame) => void, test?: TestRun) {
     const { keys, problems } = this.store.edited(), lines = problems.map(p => p.message);
     const assets = keys.flatMap(k => { try { return [this.state(k)]; } catch (e) { lines.push((e as Error).message); return []; } });
-    this.send({ t: "hello", assets, test, ...(lines.length ? { problems: lines } : {}) });
+    send({ t: "hello", assets, test, ...(lines.length ? { problems: lines } : {}) });
   }
 
   get pid() { return this.child?.pid; }
 
-  stop() { clearInterval(this.watching); this.child?.kill(); }
+  stop() { clearInterval(this.watching); this.child?.kill(); this.page?.close(); void this.server?.close(); }
 
   private clear() {
     const dir = join(this.build.out, "_assets");
@@ -115,6 +138,7 @@ export class Session extends EventEmitter {
   }
 
   send(m: ToGame) {
+    if (this.page) { this.page.send(JSON.stringify(m)); return; }
     const dir = join(this.build.out, "_assets");
     writeWhole(join(dir, messageFile(this.sent)), JSON.stringify(m));
     // The game has read everything older long ago.

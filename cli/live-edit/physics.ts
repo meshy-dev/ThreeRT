@@ -1,20 +1,36 @@
 // Keeps the game's collision shapes in step with what an edit makes of an object. Works with Rapier, the physics
 // library most three.js games use. A shape is changed on its own collider, so the body keeps its place and speed.
 import * as THREE from "three/webgpu";
+import { sphereOf } from "./measure.ts";
 import { fitAffine, vertexOf } from "./swap.ts";
 import type { Copy } from "./track.ts";
 
-/** `shape`: what it has, as far as this knows. `held`: the object that Rapier keeps for it. */
-interface Known { collider: any; shape: any; held: any }
-/** A copy, or one instance of it, and where its meshes stand. `was`: the shapes that a collider of it may be made from. `ball`: around it in the world. */
-interface Group { copy: Copy; meshes: THREE.Mesh[]; at: THREE.Matrix4[]; was: THREE.BufferGeometry[][]; ball: THREE.Sphere; /** In no scene: a template or a spare. */ away: boolean }
-/** How a collider comes from some meshes with the shapes `from`: `at` is where they stand from its place, `pieces` how its
- *  points come from their vertices, in this order. `box`: around them. `local`: its place on its body. `original`: the shape without an edit, and
- *  `half` its size when the two were matched. */
-interface Tie { copy: Copy; meshes: THREE.Mesh[]; at: THREE.Matrix4[]; from: THREE.BufferGeometry[]; pieces?: { i: number; map: THREE.Matrix4 }[]; box?: THREE.Box3; original: any; half?: number[]; local: THREE.Matrix4 }
+/** A collider of the game's. `at` and `turn`: its place on its body, or in the world when it has none. `shape`: what it
+ *  has, as far as this knows. `held`: the object that Rapier keeps for it. */
+interface Known {
+  collider: any; at: THREE.Vector3; turn: THREE.Quaternion; shape: any; held: any;
+  tie?: Tie;
+  /** While it has the shape of an edit. */
+  edit?: Edit;
+  /** The game has moved it since the last look. */
+  moved?: boolean;
+  /** What the game has written to an edited one, and what counted before that. */
+  typed?: { shape: any; at?: THREE.Vector3; from: Edit };
+}
+/** `own` and `at`: the shape and place that the game gave it. `shape`: what the edit has made of it. `shift`: how far the
+ *  edit has moved its middle, and `mid`: the middle of the unedited object's box, both along its own axes. */
+interface Edit { own: any; at: THREE.Vector3; shape: any; shift: THREE.Vector3; mid: THREE.Vector3 }
+/** A copy, or one instance of it, and where its meshes stand. `was`: the shapes that a collider of it may be made from, the
+ *  game's first, each with a ball around it in the world. */
+interface Group { copy: Copy; meshes: THREE.Mesh[]; n?: number; at: THREE.Matrix4[]; was: { list: THREE.BufferGeometry[]; ball: THREE.Sphere }[]; /** In no scene: a template or a spare. */ away: boolean }
+/** What a collider was made for. `pieces`: how its points come from the vertices of the meshes, in this order. `how`: how
+ *  its size and place compare with the object's box. */
+interface Tie { copy: Copy; meshes: THREE.Mesh[]; n?: number; pieces?: { i: number; map: THREE.Matrix4 }[]; how?: number[] }
 
-/** How many frames a new collider is looked at. */
+/** How many frames a new collider, or one that the game has changed, is looked at. */
 const LOOKS = 3;
+/** A collider smaller than this share of the ball around an object is not the object's: a bullet next to a rock. */
+const SMALL = 0.15;
 
 export class Colliders {
   /** The game uses a physics library this can follow. */
@@ -25,7 +41,10 @@ export class Colliders {
   private readonly fresh = new Map<Known, number>();
   private readonly of = new WeakMap<object, Known>();
   private busy = false;
-  private readonly ties = new Map<object, Tie>();
+  /** How the colliders of an asset compare with its box, where they are not as large as that. */
+  private readonly ways = new WeakMap<object, number[][]>();
+  /** The instances of a copy, until the game moves them. */
+  private readonly crowds = new WeakMap<Copy, { key: string; groups: Group[] }>();
   private readonly original: (g: THREE.BufferGeometry) => THREE.BufferGeometry;
 
   /** `original`: the shape the game gave an object, for one that an edit made. */
@@ -38,7 +57,8 @@ export class Colliders {
     this.known = true;
     const own = this, proto = rapier.World.prototype, create = proto.createCollider;
     proto.createCollider = function (this: unknown, desc: any, parent: unknown) {
-      const collider = create.call(this, desc, parent), known = { collider, shape: desc.shape, held: collider.shape };
+      const collider = create.call(this, desc, parent), { translation: t, rotation: r } = desc;
+      const known: Known = { collider, at: new THREE.Vector3(t?.x, t?.y, t?.z), turn: new THREE.Quaternion(r?.x, r?.y, r?.z, r?.w), shape: desc.shape, held: collider.shape };
       own.all.push(known);
       own.fresh.set(known, LOOKS);
       own.of.set(collider, known);
@@ -47,26 +67,44 @@ export class Colliders {
       return collider;
     };
     const shapes = rapier.Collider?.prototype ?? {};
-    for (const name of ["setShape", "setHalfExtents", "setRadius", "setHalfHeight"]) {
+    const hook = (name: string, note: (k: Known, value: any) => void) => {
       const set = shapes[name];
       if (set) shapes[name] = function (this: object, ...values: unknown[]) {
         const known = own.of.get(this);
-        if (known && !own.busy) own.fresh.set(known, LOOKS);
+        if (known && !own.busy) {
+          note(known, values[0]);
+          // One that belonged to nothing until now stays the game's, whatever size it gets.
+          if (known.edit || own.fresh.has(known)) own.fresh.set(known, LOOKS);
+        }
         return set.apply(this, values);
       };
-    }
+    };
+    for (const name of ["setShape", "setHalfExtents", "setRadius", "setHalfHeight"]) hook(name, () => {});
+    // Rapier itself tells a collider's new place on its body only after the next step.
+    hook("setTranslationWrtParent", (k, t) => { k.at.set(t.x, t.y, t.z); k.moved = true; });
+    hook("setRotationWrtParent", (k, r) => { k.turn.set(r.x, r.y, r.z, r.w); });
+    hook("setTranslation", k => { k.moved = true; });
   }
 
   /** Follows the new shape of whole copies. `before` is what each reshaped mesh had until now. Returns how many
    *  colliders changed. */
   follow(copies: Copy[], before: Map<THREE.Mesh, THREE.BufferGeometry>, all: Copy[]): number {
     if (!this.known) return 0;
-    const groups = this.groups(all, m => before.get(m) ?? m.geometry), of = new Set(copies);
-    let changed = 0;
     this.clean();
+    const was = (m: THREE.Mesh) => before.get(m) ?? m.geometry, groups = this.groups(all, was, Infinity), of = new Set(copies), its = new Set(all);
+    let changed = 0;
     for (const k of this.all) {
-      const tie = this.tied(k) ?? this.tie(k, groups);
-      if (tie && of.has(tie.copy) && this.adapt(k, tie)) changed++;
+      if (k.edit && this.fresh.has(k)) this.heed(k, was);
+      // Things that waited in one place, as in a pool, may each have got the collider of another.
+      if (k.tie && its.has(k.tie.copy) && this.apart(k)) this.release(k);
+    }
+    const mates = this.mates(), here = groups.filter(g => !g.away);
+    for (const k of this.all) {
+      // The object of a new one may not have been drawn yet, and what the game has just removed lies where it is.
+      const had = k.tie;
+      if (!had) this.tie(k, this.fresh.has(k) ? here : groups, mates, of);
+      // An object that was cloned from an edited one has the edit already.
+      if (k.tie && (!had || of.has(k.tie.copy)) && this.adapt(k)) changed++;
     }
     return changed;
   }
@@ -75,138 +113,206 @@ export class Colliders {
    *  game that knows the size of its crates gives every new one that size. */
   meet(edited: () => Copy[]) {
     if (!this.fresh.size) return;
-    const groups = this.groups(edited(), m => m.geometry);
+    const young: Known[] = [];
     for (const [k, left] of this.fresh) {
-      let tie: Tie | undefined, gone = !groups.length;
-      if (!gone) try {
-        tie = this.tied(k) ?? this.tie(k, groups);
-        if (tie && tie.meshes.some((m, i) => m.geometry !== tie!.from[i])) this.adapt(k, tie);
-      } catch { gone = true; /* The game has thrown it away again. */ }
+      if (left === 1 || !valid(k)) this.fresh.delete(k); else this.fresh.set(k, left - 1);
+      if (!valid(k)) continue;
+      if (k.edit) { this.heed(k, m => m.geometry); if (k.edit) this.adapt(k); }
       // Its object may not have been drawn yet, and gets its edit then.
-      if (tie || gone && groups.length || left === 1) this.fresh.delete(k); else this.fresh.set(k, left - 1);
+      if (!k.tie) young.push(k);
+      if (left === 1) k.typed = undefined;
     }
+    if (!young.length) return;
+    const groups = this.groups(edited(), m => m.geometry, Math.max(...young.map(k => this.sizeOf(k)))).filter(g => !g.away);
+    if (!groups.length) return;
+    this.clean();
+    const mates = this.mates();
+    for (const k of young) { this.tie(k, groups, mates); if (k.tie) this.adapt(k); }
   }
 
-  private groups(copies: Copy[], before: (m: THREE.Mesh) => THREE.BufferGeometry): Group[] {
+  /** `size`: of the largest collider in question. What is too large for all of them is left out. */
+  private groups(copies: Copy[], before: (m: THREE.Mesh) => THREE.BufferGeometry, size: number): Group[] {
     const out: Group[] = [];
     for (const copy of copies) {
-      const meshes = [...copy.meshes.values()].map(r => r.deref()).filter(m => !!m) as THREE.Mesh[];
-      if (!meshes.length || meshes.some(m => (m as THREE.InstancedMesh).isInstancedMesh && !(m as THREE.InstancedMesh).count)) continue;
-      const now = meshes.map(before), home = now.map(g => this.original(g)), was = now.every((g, i) => g === home[i]) ? [home] : [now, home];
-      let top: THREE.Object3D = meshes[0], many = 1;
+      const meshes = [...copy.meshes.values()].map(r => r.deref()).filter(m => !!m) as THREE.Mesh[], crowd = meshes.filter(isMany);
+      if (!meshes.length || crowd.some(m => !m.count)) continue;
+      const now = meshes.map(before), home = now.map(g => this.original(g)), lists = now.every((g, i) => g === home[i]) ? [home] : [home, now];
+      let top: THREE.Object3D = meshes[0];
       while (top.parent) top = top.parent;
-      for (const m of meshes) { m.updateWorldMatrix(true, false); many = Math.max(many, (m as THREE.InstancedMesh).isInstancedMesh ? (m as THREE.InstancedMesh).count : 1); }
-      for (const g of was.flat()) if (!g.boundingSphere) g.computeBoundingSphere();
-      for (let n = 0; n < many; n++) {
-        const ball = new THREE.Sphere(), at = meshes.map(m => {
-          const one = m.matrixWorld.clone();
-          if ((m as THREE.InstancedMesh).isInstancedMesh) { (m as THREE.InstancedMesh).getMatrixAt(Math.min(n, (m as THREE.InstancedMesh).count - 1), own); one.multiply(own); }
-          return one;
-        });
-        for (const list of was) for (const [i, g] of list.entries()) { part.copy(g.boundingSphere!).applyMatrix4(at[i]); if (ball.isEmpty()) ball.copy(part); else ball.union(part); }
-        out.push({ copy, meshes, at, was, ball, away: !(top as THREE.Scene).isScene });
-      }
+      for (const m of meshes) m.updateWorldMatrix(true, false);
+      if (Math.min(...home.map((g, i) => sphereOf(g).radius * meshes[i].matrixWorld.getMaxScaleOnAxis() * (isMany(meshes[i]) ? smallest(meshes[i] as THREE.InstancedMesh) : 1))) * SMALL > size) continue;
+      const group = (n?: number): Group => {
+        const at = placesOf({ meshes, n });
+        return { copy, meshes, n, at, was: lists.map(list => ({ list, ball: around(list, at) })), away: !(top as THREE.Scene).isScene };
+      };
+      if (!crowd.length) { out.push(group()); continue; }
+      const key = [...crowd.flatMap(m => [m.instanceMatrix.version, m.count]), ...meshes.flatMap(m => m.matrixWorld.elements), ...lists.flat().map(g => g.uuid)].join();
+      let known = this.crowds.get(copy);
+      if (known?.key !== key) this.crowds.set(copy, known = { key, groups: Array.from({ length: Math.max(...crowd.map(m => m.count)) }, (_, n) => group(n)) });
+      for (const g of known.groups) out.push(g);
     }
     return out;
   }
 
-  private clean() {
-    this.all = this.all.filter(k => {
-      // Asking a collider of a world that the game has freed throws.
-      try { if (k.collider.isValid()) return true; } catch { /* gone with its world */ }
-      this.ties.delete(k.collider);
-      return false;
-    });
+  private clean() { this.all = this.all.filter(valid); }
+
+  /** How many colliders each copy has, or each instance of it. */
+  private mates(): (g: Pick<Tie, "copy" | "n">, more?: number) => number {
+    const count = new Map<Copy, Map<number | undefined, number>>(), of = ({ copy, n }: Pick<Tie, "copy" | "n">, more = 0) => {
+      const own = count.get(copy) ?? new Map<number | undefined, number>(), now = (own.get(n) ?? 0) + more;
+      if (more) count.set(copy, own.set(n, now));
+      return now;
+    };
+    for (const { tie } of this.all) if (tie) of(tie, 1);
+    return of;
   }
 
-  /** What a collider belongs to, as far as that is known. */
-  private tied(k: Known): Tie | undefined {
-    const tie = this.ties.get(k.collider), { shape: ours } = k;
-    if (!tie || !this.look(k)) return tie;
-    // The game has given it another size since: one of its own, or one that it worked out from the edit's.
-    const [was, now, own] = [ours, k.shape, tie.original].map(s => this.half(s)), far = (a: number[], b: number[]) => a.reduce((n, v, i) => n + Math.abs(Math.log(v / b[i])), 0);
-    if (!tie.box || !was || !now || !own) { this.ties.delete(k.collider); return; }
-    let edited = far(now, was) - far(now, own);
-    if (!tie.meshes.some(m => (m as THREE.InstancedMesh).isInstancedMesh)) {
-      // Half the size of something twice as large can be either. The one that is on screen now decides.
-      const back = this.place(k.collider).invert(), at = tie.meshes.map(m => { m.updateWorldMatrix(true, false); return back.clone().multiply(m.matrixWorld); });
-      const [shown, plain] = [tie.meshes.map(m => m.geometry), tie.meshes.map(m => this.original(m.geometry))].map(list => far(now, boxOf(at, list).getSize(new THREE.Vector3()).divideScalar(2).toArray()));
-      if (Math.abs(shown - plain) > 0.05) edited = shown - plain;
+  /** Whether a collider has left its object. A picture can be some steps behind. */
+  private apart(k: Known): boolean {
+    const { meshes, n } = k.tie!;
+    // A character may walk on its bones, and leave its mesh where it was. A spare has no place.
+    if (meshes.some(m => (m as THREE.SkinnedMesh).isSkinnedMesh || !inScene(m))) return false;
+    for (const m of meshes) m.updateWorldMatrix(true, false);
+    const ball = around(meshes.map(m => this.original(m.geometry)), placesOf({ meshes, n })), v = k.collider.parent()?.linvel();
+    return middleOf(k.edit?.own ?? k.shape).applyMatrix4(this.place(k, k.edit?.at)).distanceTo(ball.center) > 0.75 * ball.radius + (v ? Math.hypot(v.x, v.y, v.z) * 0.05 : 0);
+  }
+
+  /** Gives a collider back to the game. */
+  private release(k: Known) {
+    if (k.edit) this.write(k, k.edit.own, k.edit.at);
+    k.edit = k.typed = k.tie = undefined;
+  }
+
+  /** The shape that a collider has now. Sizes that a game sets one by one are not in the object that Rapier keeps. */
+  private read(k: Known): any {
+    const { collider } = k, held = collider.shape, s = held === k.held ? k.shape : held, now = sizesOf(s);
+    const live: Record<string, unknown> = { ...(s.halfExtents && collider.halfExtents?.()), radius: collider.radius?.(), halfHeight: collider.halfHeight?.() };
+    const changed = Object.keys(now).filter(n => typeof live[n] === "number" && differ(now[n], live[n] as number));
+    for (const n of changed) now[n] = live[n] as number;
+    k.held = held;
+    return k.shape = changed.length ? withSizes(s, now) : s;
+  }
+
+  /** The boxes around some shapes of its object, from where a collider stands. */
+  private boxes(k: Known, at: THREE.Vector3, lists: THREE.BufferGeometry[][]): THREE.Box3[] {
+    const back = this.place(k, at).invert(), places = placesOf(k.tie!).map(m => back.clone().multiply(m));
+    return lists.map(list => boxOf(places, list));
+  }
+
+  /** The game has written to an edited collider: numbers of its own, or some that it has worked out from the edit's. What is
+   *  on screen tells which, but may be a frame behind. So this comes to its answer anew at every look. `looks`: the shape on
+   *  screen then. */
+  private heed(k: Known, looks: (m: THREE.Mesh) => THREE.BufferGeometry) {
+    const { edit, tie } = k as Known & { edit: Edit; tie: Tie }, now = this.read(k), old = sizesOf(edit.shape), sized = Object.entries(sizesOf(now)).some(([n, v]) => differ(v, old[n]));
+    this.place(k);
+    if (now.constructor !== edit.shape.constructor || now.vertices !== edit.shape.vertices) { k.edit = k.typed = k.tie = undefined; return; }
+    if (sized || k.moved) k.typed = { shape: now, at: k.moved ? k.at.clone() : undefined, from: edit };
+    k.moved = false;
+    if (!k.typed) return;
+    const { shape, at, from } = k.typed, own = sizesOf(from.own), was = sizesOf(from.shape), set = sizesOf(shape);
+    let place = from.at;
+    if (!tie.pieces) {
+      const meshes = tie.meshes.map(m => { m.updateWorldMatrix(true, false); return looks(m); }), [plain, shown] = this.boxes(k, at ?? k.at, [meshes.map(g => this.original(g)), meshes]);
+      const half = this.half(shape)!, fits = (box: THREE.Box3) => box.getSize(new THREE.Vector3()).toArray().every((v, i) => Math.abs(half[i] * 2 / v - 1) < 0.02), derived = fits(shown) && !fits(plain);
+      for (const n in set) own[n] = !differ(set[n], was[n]) ? own[n] : derived ? set[n] * own[n] / was[n] : set[n];
+      // A game that moves it from where it is takes the edit's part of that along.
+      const mid = plain.getCenter(new THREE.Vector3()), carried = mid.clone().add(from.shift).distanceTo(from.mid) < mid.distanceTo(from.mid);
+      if (at) place = carried ? at.clone().sub(from.shift.clone().applyQuaternion(k.turn)) : at;
+    } else if (at) place = at;
+    k.edit = { ...from, own: withSizes(from.own, own), at: place };
+  }
+
+  /** Gives a collider the shape that its object has now. */
+  private adapt(k: Known): boolean {
+    const tie = k.tie!, now = tie.meshes.map(m => m.geometry), home = now.map(g => this.original(g)), { edit } = k;
+    if (now.every((g, i) => g === home[i])) {
+      if (!edit) return false;
+      k.edit = k.typed = undefined;
+      return this.write(k, edit.own, edit.at);
     }
-    tie.original = edited < 0 ? resize(tie.original, now.map((v, i) => v / was[i])) : k.shape;
-    return tie;
+    this.place(k);
+    const own = edit?.own ?? this.read(k), at = edit?.at ?? k.at.clone(), shift = new THREE.Vector3(), mid = new THREE.Vector3();
+    let shape: any;
+    if (tie.pieces) shape = this.hull(tie.pieces, now, own);
+    else {
+      // Sizes grow with the object's box, and the collider's own place moves along: a box that got flatter has its middle
+      // lower down.
+      const [was, is] = this.boxes(k, at, [home, now]), by = ratio(is, was);
+      was.getCenter(mid);
+      is.getCenter(shift).sub(mid.clone().multiply(by));
+      shape = resize(own, by);
+    }
+    k.edit = { own, at, shape, shift, mid };
+    return this.write(k, shape, at.clone().add(shift.clone().applyQuaternion(k.turn)));
   }
 
-  /** Whether the game has changed the shape of a collider. Takes note of what it is now. */
-  private look(k: Known): boolean {
-    const { collider } = k, held = collider.shape, s = held === k.held ? k.shape : held;
-    // Sizes that a game sets one by one are not in the object that Rapier keeps.
-    const now: Record<string, any> = {}, off = (a: number, b: number) => Math.abs(a - b) > 1e-4 * Math.max(Math.abs(a), 1e-3);
-    if (s.halfExtents) { const h = collider.halfExtents?.(); if (h && (off(s.halfExtents.x, h.x) || off(s.halfExtents.y, h.y) || off(s.halfExtents.z, h.z))) now.halfExtents = h; }
-    for (const name of ["radius", "halfHeight"]) if (s[name] !== undefined) { const v = collider[name]?.(); if (typeof v === "number" && off(s[name], v)) now[name] = v; }
-    const changed = s !== k.shape || Object.keys(now).length > 0;
-    if (changed) { k.shape = Object.assign(Object.create(Object.getPrototypeOf(s)), s, now); k.held = held; }
-    return changed;
-  }
-
-  private adapt(k: Known, tie: Tie): boolean {
-    const shape = tie.meshes.every((m, i) => m.geometry === tie.from[i]) ? tie.original : this.shape(tie);
-    if (!shape) return false;
+  private write(k: Known, shape: any, at: THREE.Vector3): boolean {
+    const { collider } = k, was = this.read(k), old = sizesOf(was), body = collider.parent();
+    this.place(k);
+    const other = was.vertices !== shape.vertices || Object.entries(sizesOf(shape)).some(([n, v]) => differ(v, old[n])), moved = at.distanceTo(k.at) > 1e-6, t = { x: at.x, y: at.y, z: at.z };
     this.busy = true;
-    try { k.collider.setShape(shape); } finally { this.busy = false; }
+    try {
+      if (other) collider.setShape(shape);
+      if (moved) if (body) collider.setTranslationWrtParent(t); else collider.setTranslation(t);
+    } finally { this.busy = false; }
     k.shape = shape;
-    k.held = k.collider.shape;
-    if (tie.box) this.recentre(k.collider, tie);
-    k.collider.parent()?.wakeUp();
-    return true;
+    k.held = collider.shape;
+    k.at = at.clone();
+    if (other || moved) body?.wakeUp();
+    return other || moved;
   }
 
-  /** A box that got flatter has its middle lower down. */
-  private recentre(collider: any, tie: Tie) {
-    const now = boxOf(tie.at, tie.meshes.map(m => m.geometry)).getCenter(new THREE.Vector3());
-    const half = this.half(tie.original)!.map((v, i) => v / tie.half![i]);
-    const at = now.sub(tie.box!.getCenter(new THREE.Vector3())).multiply(new THREE.Vector3().fromArray(half)).applyMatrix4(tie.local), t = { x: at.x, y: at.y, z: at.z };
-    if (collider.parent()) collider.setTranslationWrtParent(t); else collider.setTranslation(t);
-  }
-
-  private place(collider: any): THREE.Matrix4 {
+  /** Where a collider is in the world, or would be with another place on its body. */
+  private place(k: Known, at = k.at): THREE.Matrix4 {
+    const { collider } = k, body = collider.parent(), matrix = (t: any, r: any) => new THREE.Matrix4().compose(new THREE.Vector3(t.x, t.y, t.z), new THREE.Quaternion(r.x, r.y, r.z, r.w), new THREE.Vector3(1, 1, 1));
+    if (body) return matrix(body.translation(), body.rotation()).multiply(matrix(at, k.turn));
     const t = collider.translation(), r = collider.rotation();
-    return new THREE.Matrix4().compose(new THREE.Vector3(t.x, t.y, t.z), new THREE.Quaternion(r.x, r.y, r.z, r.w), new THREE.Vector3(1, 1, 1));
+    if (at === k.at) at.set(t.x, t.y, t.z);
+    k.turn.set(r.x, r.y, r.z, r.w);
+    return matrix(at, r);
   }
 
-  /** Finds the copy a collider was made for: its points are the mesh's own, at the mesh's place. */
-  private tie(k: Known, groups: Group[]): Tie | undefined {
-    const world = this.place(k.collider), center = new THREE.Vector3(), fits = new Map<string, THREE.Matrix4 | null>();
-    if (k.shape?.vertices) new THREE.Box3().setFromArray(k.shape.vertices).getCenter(center);
-    center.applyMatrix4(world);
+  /** Half the size of a collider, or no limit for one that is made of points. */
+  private sizeOf(k: Known): number { const s = this.read(k); return s.vertices ? Infinity : Math.max(0, ...this.half(s) ?? []); }
+
+  /** Finds the copy a collider was made for: its points are the mesh's own, or it is as large as the object, at the
+   *  object's place. One that is only about as large is taken for the object's when an edit finds the two together, or
+   *  when it is like one of those. `of`: the copies that an edit changes now. */
+  private tie(k: Known, groups: Group[], mates: ReturnType<Colliders["mates"]>, of?: Set<Copy>) {
+    const size = this.sizeOf(k), world = this.place(k), { vertices } = k.shape, half = vertices ? undefined : this.half(k.shape), center = middleOf(k.shape).applyMatrix4(world);
     // Most colliders are walls and floors far away from any copy.
-    const close = groups.filter(g => center.distanceTo(g.ball.center) <= g.ball.radius * 2.5);
+    const close = size ? groups.filter(({ was }) => was.some(({ ball }) => center.distanceTo(ball.center) <= ball.radius * 1.5)) : [];
     if (!close.length) return;
-    this.look(k);
-    const { vertices } = k.shape ?? {}, back = world.clone().invert(), half = vertices ? undefined : this.half(k.shape ?? {});
-    let best: Tie | undefined, nearest = 0.5;
-    for (const { copy, meshes, was, at: places, ball, away } of close) {
-      // Two at the same place: the one that is on screen.
-      const at = places.map(m => back.clone().multiply(m)), extra = away ? 0.25 : 0;
-      const better = (off: number, from: THREE.BufferGeometry[], more: Pick<Tie, "pieces" | "box">, only?: number) => {
-        if (off + extra >= nearest) return;
-        nearest = off + extra;
-        best = { copy, ...(only === undefined ? { meshes, at } : { meshes: [meshes[only]], at: [at[only]] }), from, original: k.shape, half, local: world, ...more };
+    const back = world.clone().invert(), fits = new Map<string, THREE.Matrix4 | null>();
+    let best: { tie: Tie; from: THREE.BufferGeometry[]; edited: boolean; loose: boolean; mates: number } | undefined, nearest = 0.5;
+    for (const { copy, meshes, n, was, at: places, away } of close) {
+      // Two at the same place: the one that is on screen, and that has no collider yet.
+      const at = places.map(m => back.clone().multiply(m)), extra = away ? 0.25 : 0, others = mates({ copy, n });
+      const better = (off: number, from: THREE.BufferGeometry[], edited: boolean, more: Pick<Tie, "pieces" | "how"> & { loose?: boolean }, only?: number) => {
+        if (off + extra >= nearest + (best && others < best.mates ? 0.01 : 0)) return;
+        nearest = Math.min(nearest, off + extra);
+        const { loose = false, ...rest } = more;
+        best = { tie: { copy, n, meshes: only === undefined ? meshes : [meshes[only]], ...rest }, from, edited, loose, mates: others };
       };
-      if (!vertices) {
-        // A bullet next to a rock is not worth measuring the rock.
-        if (half && Math.max(...half) > ball.radius * 0.15) for (const from of was) { const fit = boxFit(half, boxOf(at, from)); if (fit) better(fit.off, from, { box: fit.box }); }
-        // A level or a kit is one file with many objects, and a box for each.
-        if (half && meshes.length > 1) for (const from of was) for (const [i, g] of from.entries()) {
-          part.copy(g.boundingSphere!).applyMatrix4(places[i]);
-          if (center.distanceTo(part.center) > part.radius || Math.max(...half) > part.radius * 2 || Math.hypot(...half) < part.radius * 0.4) continue;
-          const fit = boxFit(half, boxOf([at[i]], [g]));
-          if (fit) better(fit.off + 0.02, [g], { box: fit.box }, i);
-        }
-        continue;
+      let whole = false;
+      for (const [l, { list: from, ball }] of was.entries()) if (half) {
+        if (size < ball.radius * SMALL) continue;
+        const fit = boxFit(half, boxOf(at, from));
+        // Somebody always stands in a field of grass, areas for hits are larger than who they are for, and a template
+        // that was never on screen lies where the game begins.
+        if (!fit || fit.loose && (l || away || n !== undefined || k.collider.isSensor() || !of?.has(copy) && !this.ways.get(copy.asset ?? copy)?.some(w => alike(w, fit.how)))) continue;
+        whole = true;
+        better(fit.off, from, l > 0, fit);
       }
+      // A level or a kit is one file with many objects, and a box for each.
+      if (half && !whole && meshes.length > 1) for (const [l, { list: from }] of was.entries()) for (const [i, g] of from.entries()) {
+        if (center.distanceTo(part.copy(sphereOf(g)).applyMatrix4(places[i]).center) > size) continue;
+        const fit = boxFit(half, boxOf([at[i]], [g]));
+        if (fit && !fit.loose) better(fit.off + 0.02, [g], l > 0, fit, i);
+      }
+      if (!vertices) continue;
       // The points of one mesh, or of all of them in a row.
-      for (const from of was) {
+      for (const [l, { list: from }] of was.entries()) {
         const sizes = from.map(g => g.attributes.position.count * 3), sum = sizes.reduce((a, b) => a + b, 0);
         const orders = sum === vertices.length ? [meshes.map((_, i) => i)] : meshes.map((_, i) => [i]).filter(([i]) => sizes[i] === vertices.length);
         for (const order of orders) {
@@ -221,70 +327,142 @@ export class Colliders {
             if (!map) break;
             pieces.push({ i, map });
             // How far the collider stands from the mesh, over the mesh's size, and how much larger or smaller it is.
-            const { center: c, radius } = from[i].boundingSphere!, a = c.clone().applyMatrix4(map), b = c.clone().applyMatrix4(at[i]);
+            const { center: c, radius } = sphereOf(from[i]), a = c.clone().applyMatrix4(map), b = c.clone().applyMatrix4(at[i]);
             const p = new THREE.Vector3().setFromMatrixScale(map), q = new THREE.Vector3().setFromMatrixScale(at[i]);
             off = Math.max(off, a.distanceTo(b) / (radius * at[i].getMaxScaleOnAxis() || 1) + 0.1 * p.divide(q).toArray().reduce((n, v) => n + Math.min(1, Math.abs(1 - Math.abs(v))), 0));
           }
-          if (pieces.length === order.length) better(off, from, { pieces });
+          if (pieces.length === order.length) better(off, from, l > 0, { pieces });
         }
       }
     }
     if (!best) return;
-    const body = k.collider.parent();
-    if (body) best.local = this.place(body).invert().multiply(world);
-    this.ties.set(k.collider, best);
-    return best;
+    const { tie, from, edited, loose } = best, key = tie.copy.asset ?? tie.copy;
+    k.tie = tie;
+    mates(tie, 1);
+    if (loose) this.ways.set(key, [...this.ways.get(key) ?? [], tie.how!].slice(-16));
+    if (!edited) return;
+    // The game has worked it out from the edited picture. This is what it would have made of the unedited one.
+    const at = k.at.clone(), shape = k.shape, home = from.map(g => this.original(g)), shift = new THREE.Vector3(), mid = new THREE.Vector3();
+    if (tie.pieces) { k.edit = { own: this.hull(tie.pieces, home, shape), at, shape, shift, mid }; return; }
+    const [was, is] = this.boxes(k, at, [home, from]), by = ratio(was, is);
+    is.getCenter(shift).multiply(by).sub(was.getCenter(mid));
+    k.edit = { own: resize(shape, by), at: at.sub(shift.clone().applyQuaternion(k.turn)), shape, shift, mid: mid.add(shift) };
   }
 
   /** Half the size of a box around a shape whose sizes somebody typed in. */
   private half(s: any): number[] | undefined {
     const { radius: r, halfHeight: h, halfExtents: e } = s;
-    return e ? [e.x, e.y, e.z] : h !== undefined && r !== undefined ? [r, h + (s instanceof this.rapier.Capsule ? r : 0), r] : r !== undefined ? [r, r, r] : undefined;
+    return e ? [e.x, e.y, e.z] : h !== undefined && r !== undefined ? [r, h + (s.type === CAPSULE ? r : 0), r] : r !== undefined ? [r, r, r] : undefined;
   }
 
-  private shape(tie: Tie): any {
-    const { rapier } = this;
-    if (tie.pieces) {
-      const points: number[] = [], faces: number[] = [], v = new THREE.Vector3();
-      for (const { i: which, map } of tie.pieces) {
-        const { geometry } = tie.meshes[which], base = points.length / 3, p = geometry.attributes.position, { index } = geometry;
-        for (let i = 0; i < p.count; i++) { vertexOf(geometry, i, v).applyMatrix4(map); points.push(v.x, v.y, v.z); }
-        if (index) for (let i = 0; i < index.count; i++) faces.push(base + index.getX(i));
-        else for (let i = 0; i < p.count; i++) faces.push(base + i);
-      }
-      const o = tie.original, vertices = Float32Array.from(points);
-      if (o instanceof rapier.TriMesh) return new rapier.TriMesh(vertices, Uint32Array.from(faces));
-      if (o.borderRadius !== undefined) return new rapier.RoundConvexPolyhedron(vertices, null, o.borderRadius);
-      return new rapier.ConvexPolyhedron(vertices, null);
+  /** A shape from the points of some meshes, of the same kind as `like`. */
+  private hull(pieces: NonNullable<Tie["pieces"]>, geometries: THREE.BufferGeometry[], like: any): any {
+    const { rapier } = this, points: number[] = [], faces: number[] = [], v = new THREE.Vector3();
+    for (const { i: which, map } of pieces) {
+      const geometry = geometries[which], base = points.length / 3, p = geometry.attributes.position, { index } = geometry;
+      for (let i = 0; i < p.count; i++) { vertexOf(geometry, i, v).applyMatrix4(map); points.push(v.x, v.y, v.z); }
+      if (index) for (let i = 0; i < index.count; i++) faces.push(base + index.getX(i));
+      else for (let i = 0; i < p.count; i++) faces.push(base + i);
     }
-    // Sizes grow with the object's box. The collider's own place moves along with the middle of the box.
-    const now = boxOf(tie.at, tie.meshes.map(m => m.geometry));
-    return resize(tie.original, now.getSize(new THREE.Vector3()).divide(tie.box!.getSize(new THREE.Vector3())).toArray());
+    const vertices = Float32Array.from(points);
+    if (like instanceof rapier.TriMesh) return new rapier.TriMesh(vertices, Uint32Array.from(faces));
+    if (like.borderRadius !== undefined) return new rapier.RoundConvexPolyhedron(vertices, null, like.borderRadius);
+    return new rapier.ConvexPolyhedron(vertices, null);
   }
 }
 
-/** A box, ball, capsule, cylinder or cone, larger along each direction. */
-function resize(o: any, [x, y, z]: number[]): any {
-  const out = Object.assign(Object.create(Object.getPrototypeOf(o)), o);
-  if (o.halfExtents) out.halfExtents = { x: o.halfExtents.x * x, y: o.halfExtents.y * y, z: o.halfExtents.z * z };
-  if (o.radius !== undefined) out.radius = o.radius * (o.halfHeight === undefined ? (x + y + z) / 3 : (x + z) / 2);
-  if (o.halfHeight !== undefined) out.halfHeight = o.halfHeight * y;
-  return out;
+/** Rapier breaks down for good when a collider that is gone is asked for anything else, and throws when its world is. */
+function valid({ collider }: Known): boolean { try { return collider.isValid(); } catch { return false; } }
+
+const isMany = (m: THREE.Mesh): m is THREE.InstancedMesh => !!(m as THREE.InstancedMesh).isInstancedMesh;
+function inScene(m: THREE.Object3D): boolean { while (m.parent) m = m.parent; return !!(m as THREE.Scene).isScene; }
+
+/** How much the smallest of many instances is scaled. */
+const least = new WeakMap<THREE.InstancedMesh, { version: number; count: number; by: number }>();
+function smallest(mesh: THREE.InstancedMesh): number {
+  const { instanceMatrix: { array: a, version }, count } = mesh;
+  let known = least.get(mesh);
+  if (known?.version !== version || known.count !== count) {
+    least.set(mesh, known = { version, count, by: Infinity });
+    for (let i = 0; i < count * 16; i += 16) known.by = Math.min(known.by, Math.max(a[i] ** 2 + a[i + 1] ** 2 + a[i + 2] ** 2, a[i + 4] ** 2 + a[i + 5] ** 2 + a[i + 6] ** 2, a[i + 8] ** 2 + a[i + 9] ** 2 + a[i + 10] ** 2));
+    known.by = Math.sqrt(known.by);
+  }
+  return known.by;
+}
+
+/** Where some meshes stand, or one instance of each. */
+function placesOf({ meshes, n }: Pick<Tie, "meshes" | "n">): THREE.Matrix4[] {
+  return meshes.map(m => {
+    const at = m.matrixWorld.clone();
+    if (n !== undefined && isMany(m)) { m.getMatrixAt(Math.min(n, m.count - 1), own); at.multiply(own); }
+    return at;
+  });
+}
+/** A ball around some shapes, each at its place. */
+function around(geometries: THREE.BufferGeometry[], at: THREE.Matrix4[]): THREE.Sphere {
+  const ball = new THREE.Sphere();
+  for (const [i, g] of geometries.entries()) { part.copy(sphereOf(g)).applyMatrix4(at[i]); if (ball.isEmpty()) ball.copy(part); else ball.union(part); }
+  return ball;
+}
+/** The middle of a shape, from where it stands. */
+const middleOf = (s: any) => s.vertices ? new THREE.Box3().setFromArray(s.vertices).getCenter(new THREE.Vector3()) : new THREE.Vector3();
+
+/** The sizes of a box, ball, capsule, cylinder or cone, by name. */
+function sizesOf({ halfExtents: e, radius, halfHeight }: any): Record<string, number> {
+  return { ...(e && { x: e.x, y: e.y, z: e.z }), ...(radius !== undefined && { radius }), ...(halfHeight !== undefined && { halfHeight }) };
+}
+function withSizes(s: any, { x, y, z, ...rest }: Record<string, number>): any {
+  return Object.assign(Object.create(Object.getPrototypeOf(s)), s, rest, s.halfExtents && { halfExtents: { x, y, z } });
+}
+const differ = (a: number, b: number) => !(Math.abs(a - b) <= 1e-4 * Math.max(Math.abs(a), 1e-3));
+/** Rapier's number for a capsule, which has round ends on top of its height. */
+const CAPSULE = 2;
+
+/** Such a shape, larger along each direction. */
+function resize(s: any, { x, y, z }: THREE.Vector3): any {
+  const out = sizesOf(s);
+  if (s.halfExtents) { out.x *= x; out.y *= y; out.z *= z; }
+  if (s.radius !== undefined) out.radius *= s.halfHeight === undefined ? Math.cbrt(x * y * z) : Math.sqrt(x * z);
+  if (s.type === CAPSULE) {
+    // With its ends it is as high as the object, or it would stand in the ground.
+    const high = (s.halfHeight + s.radius) * y;
+    out.radius = Math.min(out.radius, high);
+    out.halfHeight = high - out.radius;
+  } else if (s.halfHeight !== undefined) out.halfHeight *= y;
+  return withSizes(s, out);
+}
+
+/** How much larger one box is than another. A flat one has nothing to grow by. */
+function ratio(a: THREE.Box3, b: THREE.Box3): THREE.Vector3 {
+  const p = a.getSize(new THREE.Vector3()), q = b.getSize(new THREE.Vector3()), by = (u: number, v: number) => u > 1e-9 && v > 1e-9 ? u / v : 1;
+  return new THREE.Vector3(by(p.x, q.x), by(p.y, q.y), by(p.z, q.z));
 }
 
 const own = new THREE.Matrix4(), part = new THREE.Sphere();
 
-/** Around some shapes, each at its place. */
+/** Around some shapes, each at its place. What only moves about is measured once. */
+const measured = new WeakMap<THREE.BufferGeometry, { turn: number[]; points: unknown; version: number; box: THREE.Box3 }>();
 function boxOf(at: THREE.Matrix4[], geometries: THREE.BufferGeometry[]): THREE.Box3 {
-  const box = new THREE.Box3(), v = new THREE.Vector3();
-  for (const [i, g] of geometries.entries()) for (let j = 0; j < g.attributes.position.count; j++) box.expandByPoint(vertexOf(g, j, v).applyMatrix4(at[i]));
-  return box;
+  const out = new THREE.Box3(), v = new THREE.Vector3();
+  for (const [i, g] of geometries.entries()) {
+    const turn = at[i].elements.slice(0, 11), points = g.attributes.position as THREE.BufferAttribute, { version } = points;
+    let known = measured.get(g);
+    if (known?.points !== points || known.version !== version || known.turn.some((e, j) => Math.abs(e - turn[j]) > 1e-6)) {
+      const box = new THREE.Box3(), still = at[i].clone().setPosition(0, 0, 0);
+      for (let j = 0; j < points.count; j++) box.expandByPoint(vertexOf(g, j, v).applyMatrix4(still));
+      measured.set(g, known = { turn, points, version, box });
+    }
+    out.union(known.box.clone().translate(v.setFromMatrixPosition(at[i])));
+  }
+  return out;
 }
 
-/** Boxes, balls and the like have sizes that somebody typed in. One that is close to the object's box is its own. */
+/** Boxes, balls and the like have sizes that somebody typed in. One that is close to the object's box may be its own.
+ *  `loose`: about, and no more than that. */
 function boxFit(half: number[], box: THREE.Box3) {
   const size = box.getSize(new THREE.Vector3()).toArray(), mid = box.getCenter(new THREE.Vector3());
-  const ratio = size.map((v, i) => half[i] * 2 / (v || 1e-9)), large = Math.max(...size);
-  if (ratio.some(v => v < 0.5 || v > 1.6) || mid.length() > 0.3 * large) return;
-  return { box, off: mid.length() / large + ratio.reduce((n, v) => n + Math.abs(1 - v), 0) * 0.1 };
+  const by = size.map((v, i) => half[i] * 2 / (v || 1e-9)), large = Math.max(...size), away = mid.length() / large;
+  if (by.some(v => v < 0.5 || v > 1.6) || away > 0.3) return;
+  return { how: [...by, ...mid.divideScalar(large).toArray()], off: away + by.reduce((n, v) => n + Math.abs(1 - v), 0) * 0.1, loose: away > 0.05 || by.some(v => Math.abs(1 - v) > 0.05) };
 }
+const alike = (a: number[], b: number[]) => a.every((v, i) => Math.abs(v - b[i]) < 0.05);

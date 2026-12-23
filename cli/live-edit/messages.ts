@@ -1,6 +1,11 @@
 // What the game and the tool tell each other. Times are milliseconds since 1970, from one machine's clock.
 import type { Place, Slider, Step } from "../src/edit-plan.ts";
 
+/** File names are 64 hexadecimal digits, like every asset's: a prefix no hash will have, and the number. */
+export const messageFile = (n: number) => "11fe".repeat(12) + n.toString(16).padStart(16, "0");
+/** Where the server of a page has its messages (cli/src/edit-page.ts). */
+export const LINE = "/__live/";
+
 /** An asset's list as the game should show it. */
 export interface AssetState {
   key: string; steps: Step[]; sliders: Slider[]; undo: boolean; redo: boolean;

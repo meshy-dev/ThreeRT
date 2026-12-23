@@ -8,6 +8,8 @@
 import * as THREE from "three/webgpu";
 import { aboveBones, unstretched, type Look, type Model, type Part, type Vec3 } from "../src/edit-model.ts";
 import { applies, evaluate, variant, type Result, type Step, type StepCache } from "../src/edit-plan.ts";
+import { FADE, INSTANCES, NODES, PICTURE, fadeIn, follow, hues, instanceGain, meet, patched, pictureGain } from "./fade.ts";
+import { sphereOf } from "./measure.ts";
 import { partId, type Asset, type Copy, type Tracker } from "./track.ts";
 
 type Numbers = Float32Array | Uint8Array | Uint16Array | Uint32Array | Int8Array | Int16Array | Int32Array;
@@ -15,10 +17,11 @@ type AnyMaterial = THREE.Material & Record<string, any>;
 /** What the game gave a mesh, before any edit. `fit` takes the file's vertices to the game's, if it moved them. */
 interface Home { geometry: THREE.BufferGeometry; material: AnyMaterial; fit?: THREE.Matrix4 }
 /** The material values an edit changes: what they were when it was worked out, and what they are to be. Meshes that
- *  look the same share one. `clones`: the game's materials with these values. */
-interface Outfit { base: AnyMaterial; was: Record<string, unknown>; values: Record<string, unknown>; clones: Map<AnyMaterial, Twin> }
-/** A second material like one of the game's. `colors`: the edit's, in objects of its own. `seen`: the last picture it was in. */
-interface Twin { clone: AnyMaterial; version: number; colors: Record<string, THREE.Color>; seen: number }
+ *  look the same share one. `fade`: whose hue gives way to paint. `clones`: the game's materials with these values. */
+interface Outfit { base: AnyMaterial; was: Record<string, unknown>; values: Record<string, unknown>; fade: number; clones: Map<AnyMaterial, Twin> }
+/** A second material like one of the game's. `colors`: the edit's, in objects of its own. `ours`: fields that are not the
+ *  game's. `seen`: the last picture it was in. `tints`: the instances' colours that it reads. */
+interface Twin { clone: AnyMaterial; version: number; colors: Record<string, THREE.Color>; ours: Set<string>; seen: number; tints?: THREE.InstancedBufferAttribute }
 /** A value that the game has changed since the edit was worked out: to what, from when on (never, once the edit has been
  *  worked out for it), and how many times. `last`: what it was in the last frame, to the last digit. */
 interface Move { value: unknown; since: number; times: number; last: unknown }
@@ -95,6 +98,8 @@ export class Swapper {
   private readonly models = new WeakMap<THREE.BufferGeometry | Asset, Map<string, { model: Model; round: number }>>();
   private readonly reads = new WeakMap<object, { version: number; array: Float32Array }>();
   private readonly caches = new Map<string, StepCache>();
+  /** Pictures that were not there yet when their light was asked for. */
+  private readonly late = new Map<THREE.Texture, Set<Asset>>();
   private readonly ids = new WeakMap<object, number>();
   /** What the last show() left on each mesh. */
   private readonly put = new WeakMap<THREE.Mesh, Put>();
@@ -257,8 +262,9 @@ export class Swapper {
         if (part !== was) {
           const why = this.refusal(mesh, source.parts[i]);
           if (why) { if (!plain) left.set(copy, `${was.name} can't be edited: ${why}.`); alone.push(mesh); continue; }
-          const key = `${id}/${this.id(home.geometry)}${foreign ? "/foreign" : ""}`;
-          geometry = built!.geometries.get(key) ?? this.geometry(home, part, was, foreign);
+          const fade = plain ? undefined : this.fade(asset, mesh, part, was);
+          const key = `${id}/${this.id(home.geometry)}${foreign ? "/foreign" : ""}${fade ?? ""}`;
+          geometry = built!.geometries.get(key) ?? this.geometry(home, part, was, foreign, fade);
           if (geometry !== home.geometry) {
             const { geometries } = built!;
             geometries.set(key, geometry);
@@ -316,16 +322,18 @@ export class Swapper {
       if ((mesh as THREE.SkinnedMesh).isSkinnedMesh && !foreign) { const m = aboveBones(part); growBones(mesh as THREE.SkinnedMesh, m && new THREE.Matrix4().fromArray(m)); }
       const { base, look } = this.rest(mesh), values = plain ? {} : changes(look, part, was);
       let outfit: Outfit | undefined;
-      if (!plain && (part.look !== was.look || part.color !== was.color)) {
-        // Also what the edit has left as it is: paint is mixed with the colour under it, and what is white already may not stay so.
-        const names = [...new Set([...Object.keys(values), ...LOOK.filter(n => look[n] !== undefined)])];
-        const key = this.id(base) + lookKey(part, was);
+      const fade = !plain && part.fade && part.fade !== was.fade ? hues(mesh, look) : 0;
+      if (!plain && (fade || part.look !== was.look || part.color !== was.color)) {
+        // Also a colour that the edit has left as it is: paint is mixed with the one under it, and what is white already may
+        // not stay so. No edit is made from the others, and working it out again for each of them would stop the game.
+        const names = [...new Set([...Object.keys(values), ...look.color === undefined ? [] : ["color"]])];
+        const key = this.id(base) + lookKey(part, was) + fade + (fade & INSTANCES && NODES ? "/" + mesh.id : "");
         outfit = outfits.get(key);
         if (!outfit) {
           // While a slider is dragged, the same materials get one value after another.
-          const clones = old && !kept.has(old.clones) ? old.clones : new Map();
+          const clones = old?.fade === fade && !kept.has(old.clones) ? old.clones : new Map();
           kept.add(clones);
-          outfits.set(key, outfit = { base, was: Object.fromEntries(names.map(n => [n, look[n]?.isColor ? look[n].clone() : look[n]])), values, clones });
+          outfits.set(key, outfit = { base, was: Object.fromEntries(names.map(n => [n, look[n]?.isColor ? look[n].clone() : look[n]])), values, fade, clones });
         }
       }
       const bundle = bundleOf(mesh);
@@ -370,6 +378,7 @@ export class Swapper {
         if (put.again <= 20) out.add(asset);
       }
     });
+    for (const [picture, assets] of this.late) if ((picture.image as { width?: number } | undefined)?.width) { this.late.delete(picture); for (const a of assets) out.add(a); }
     for (const [asset, { shapes, tries }] of this.unfit) if (tries <= 20 && shapes.some(({ ref, geometry }) => { const mesh = ref.deref(); return mesh && mesh.geometry !== geometry; })) out.add(asset);
     return out;
   }
@@ -406,23 +415,27 @@ export class Swapper {
   materialOf(mesh: THREE.Mesh): AnyMaterial {
     const base = mesh.material as AnyMaterial, { outfit, moves } = this.put.get(mesh) ?? {};
     if (!outfit || Array.isArray(base) || this.owners.has(base)) return base;
-    const { values, was, clones } = outfit;
+    const { values, was, fade, clones } = outfit;
     // White is white on any material. Only on one like the edit's own is it the value that the edit has changed.
     if (base !== outfit.base && (base.type !== outfit.base.type || base.map !== outfit.base.map)) return base;
     const holds = new Set(Object.keys(values).filter(n => base[n] !== undefined && same(base[n], was[n]) && !((moves!.get(n)?.times ?? 0) >= MOVING)));
-    if (!holds.size) return base;
+    if (!holds.size && !(fade && same(base.color, was.color))) return base;
+    const tints = fade & INSTANCES && NODES ? (mesh as THREE.InstancedMesh).instanceColor ?? undefined : undefined;
     let made = clones.get(base);
-    if (!made) {
-      clones.set(base, made = { clone: twin(base), version: base.version, colors: {}, seen: 0 });
-      this.owners.set(made.clone, base);
+    if (!made || made.tints !== tints) {
+      if (made) { this.old.push(made.clone); this.untidy = true; }
+      const clone = fade && nodeTwin(base) || twin(base), ours = new Set(fade ? fadeIn(clone, base, fade, tints) : patched(base) ? follow(clone, base) : []);
+      clones.set(base, made = { clone, version: base.version, colors: {}, ours, seen: 0, tints });
+      this.owners.set(clone, base);
     }
+    meet(made.clone);
     const { clone, colors } = made;
     let anew = made.version !== base.version;
     made.version = base.version;
     made.seen = this.pictures;
     // Everything else is the game's, colours and textures as the very same objects.
     for (const name of Object.keys(base)) {
-      if (NOT_LOOK.has(name)) continue;
+      if (NOT_LOOK.has(name) || made.ours.has(name)) continue;
       let value = holds.has(name) ? values[name] : base[name];
       // The game's code may write to it while the picture is drawn.
       if (holds.has(name) && (value as THREE.Color)?.isColor) value = (colors[name] ??= new THREE.Color()).copy(value as THREE.Color);
@@ -464,10 +477,10 @@ export class Swapper {
 
   /** The edited part in the vertex formats the mesh already has. What an edit leaves alone is the game's own, down to
    *  the buffers, and a mesh whose shape and paint it leaves alone keeps its geometry. */
-  private geometry(home: Home, edited: Part, was: Part, foreign: boolean): THREE.BufferGeometry {
+  private geometry(home: Home, edited: Part, was: Part, foreign: boolean, fade?: [number, number]): THREE.BufferGeometry {
     const old = home.geometry, fit = home.fit!, moved = !isIdentity(fit), part = foreign ? edited : unstretched(edited, was), stretched = !!edited.stretch && !foreign;
     const still = part.position === was.position, faces = part.index === was.index, count = was.position.length / 3;
-    if (still && faces && !stretched && part.normal === was.normal && part.tangent === was.tangent && part.color === was.color && part.targets === was.targets) return old;
+    if (still && faces && !stretched && part.normal === was.normal && part.tangent === was.tangent && part.color === was.color && !fade && part.targets === was.targets) return old;
     return this.tracker.silently(() => {
       const many = (old as THREE.InstancedBufferGeometry).isInstancedBufferGeometry, out = many ? new THREE.InstancedBufferGeometry() : new THREE.BufferGeometry();
       const attribute = (name: string, array: Numbers, size: number, normalized = false) => {
@@ -496,6 +509,7 @@ export class Swapper {
         }
       }
       if (part.color && !out.hasAttribute("color")) attribute("color", part.color, 4);
+      if (fade) attribute(FADE, Float32Array.from({ length: part.fade!.length * 3 }, (_, i) => i % 3 ? fade[i % 3 - 1] : part.fade![i / 3]), 3);
       const Index = old.index?.array instanceof Uint16Array && part.position.length / 3 < 65535 ? Uint16Array : Uint32Array;
       if (!faces) out.setIndex(new THREE.BufferAttribute(Index.from(part.index), 1)); else if (old.index) out.setIndex(old.index);
       for (const [name, key] of [["position", "POSITION"], ["normal", "NORMAL"], ["tangent", "TANGENT"]] as const) {
@@ -523,6 +537,16 @@ export class Swapper {
       this.tracker.follow(out, old);
       return out;
     });
+  }
+
+  /** What takes the light of the colours that give way on this mesh to 1: the picture's and the instances'. */
+  private fade(asset: Asset, mesh: THREE.Mesh, part: Part, was: Part): [number, number] | undefined {
+    const { look } = this.rest(mesh), what = part.fade && part.fade !== was.fade ? hues(mesh, look) : 0, map = look.map as THREE.Texture;
+    if (!what) return undefined;
+    const uv = what & PICTURE ? part.rest.find(r => named(r, map.channel ? `uv${map.channel}` : "uv"))?.array : undefined;
+    const picture = what & PICTURE ? pictureGain(map, uv, part.fade!) : { gain: 1, ready: true };
+    if (!picture.ready) this.late.set(map, (this.late.get(map) ?? new Set()).add(asset));
+    return [picture.gain, what & INSTANCES ? instanceGain(mesh as THREE.InstancedMesh) : 1];
   }
 
   /** Frees versions nobody shows any more. Call it once a good frame is out. */
@@ -584,7 +608,7 @@ function reshape(mesh: THREE.Mesh, geometry: THREE.BufferGeometry) {
 
 /** How much farther the points of a mesh can reach with another shape. */
 function growth(mesh: THREE.Mesh, from: THREE.BufferGeometry, to: THREE.BufferGeometry): number {
-  const reach = (g: THREE.BufferGeometry) => { if (!g.boundingSphere) g.computeBoundingSphere(); return (g.boundingSphere!.center.length() + g.boundingSphere!.radius) * (stretches.get(g)?.vertices.getMaxScaleOnAxis() ?? 1); };
+  const reach = (g: THREE.BufferGeometry) => { const { center, radius } = sphereOf(g); return (center.length() + radius) * (stretches.get(g)?.vertices.getMaxScaleOnAxis() ?? 1); };
   const more = reach(to) - reach(from), many = mesh as THREE.InstancedMesh, one = new THREE.Matrix4();
   if (!(more > 0 && more < Infinity)) return 0;
   let scale = 1;
@@ -634,6 +658,16 @@ function twin(material: AnyMaterial): AnyMaterial {
   return Object.defineProperties(Object.create(Object.getPrototypeOf(material)), { ...fields, id: { value: id }, uuid: { value: uuid, writable: true, enumerable: true }, version: { value: 0, writable: true, enumerable: true } });
 }
 
+/** The same as a node material, as three.js makes one for itself: rays look for nodes on no other. Absent: it is one
+ *  already, or there are none here. */
+function nodeTwin(material: AnyMaterial): AnyMaterial | undefined {
+  const Nodes = material.isNodeMaterial ? undefined : (THREE as unknown as Record<string, new () => AnyMaterial>)[material.type.replace(/Material$/, "NodeMaterial")];
+  if (!Nodes) return undefined;
+  const out = new Nodes();
+  for (const name in material) if (!NOT_LOOK.has(name)) out[name] = material[name];
+  return Object.assign(out, { name: material.name });
+}
+
 /** A value that has changed this often is no flash, but one that keeps moving, as a pulse does. */
 const MOVING = 3;
 const near = (a: number, b: number) => Math.abs(a - b) < 1e-4;
@@ -665,8 +699,6 @@ function changes(material: AnyMaterial, part: Part, was: Part): Record<string, u
   return out;
 }
 
-/** The fields of a material that edits work with. */
-const LOOK = ["color", "roughness", "metalness", "emissive", "emissiveIntensity"];
 /** Fields of a material that say which one it is. */
 const NOT_LOOK = new Set(["uuid", "id", "name", "type", "version", "_listeners"]);
 

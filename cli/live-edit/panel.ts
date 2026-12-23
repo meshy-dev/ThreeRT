@@ -15,10 +15,12 @@ export interface PanelState {
   together?: number;
   rows: Row[]; sliders: ShownSlider[]; undo: boolean; redo: boolean;
   mark?: { x: number; y: number };
+  /** The player has left the place of the game's camera. */
+  away?: boolean;
 }
 export interface PanelHost {
   toggle(): void; submit(text: string): void; scope(all: boolean): void;
-  slide(step: string, param: string, value: number, done: boolean): void; undo(): void; redo(): void;
+  slide(step: string, param: string, value: number, done: boolean): void; undo(): void; redo(): void; home(): void;
 }
 
 const ID = "threert-live-edit";
@@ -35,6 +37,7 @@ export class Panel {
   private readonly areas = new Map<string, HTMLElement>();
   private input!: HTMLInputElement;
   private drawn = new Map<string, string>();
+  private shy = false;
 
   constructor(host: PanelHost) {
     this.host = host;
@@ -46,11 +49,11 @@ export class Panel {
     };
     this.root = make("position:fixed;left:0;top:0;width:0;height:0;z-index:2147483000;");
     this.root.id = ID;
-    this.badge = make("position:fixed;right:14px;top:14px;", this.root);
+    this.badge = make("position:fixed;right:14px;top:14px;transition:opacity .3s;", this.root);
     this.badge.innerHTML = `<button data-act="toggle" style="${BUTTON}background:rgba(24,26,30,.72);margin:0;">Pause and edit &nbsp;<b style="opacity:.6">\`</b></button>`;
     this.box = make("position:fixed;right:14px;top:14px;width:316px;box-sizing:border-box;padding:14px;border-radius:12px;background:rgba(24,26,30,.94);display:none;", this.root);
     this.dot = make("position:fixed;width:14px;height:14px;margin:-9px 0 0 -9px;border-radius:50%;border:2px solid #ffd166;box-shadow:0 0 0 1px #0008;pointer-events:none;display:none;", this.root);
-    for (const name of ["head", "target", "scope", "note", "rows", "sliders", "foot"]) this.areas.set(name, make("display:block;", this.box));
+    for (const name of ["head", "look", "target", "scope", "note", "rows", "sliders", "foot"]) this.areas.set(name, make("display:block;", this.box));
     this.write("head", `<div style="${TEXT}display:flex;justify-content:space-between;align-items:center;margin:0 0 8px;"><b style="font-size:15px">Paused</b>` +
       `<button data-act="toggle" style="${BUTTON}background:#2f7d5b;margin:0;">Resume &nbsp;<b style="opacity:.6">\`</b></button></div>`);
     this.freshInput();
@@ -78,6 +81,14 @@ export class Panel {
   }
 
   focusNote() { this.input.focus(); }
+  blurNote() { this.input.blur(); }
+
+  /** The pause button gets out of the way of what the game shows in that corner, until the mouse moves again. */
+  hide(shy: boolean) {
+    if (shy === this.shy) return;
+    this.shy = shy;
+    Object.assign(this.badge.style, { opacity: shy ? "0" : "1", pointerEvents: shy ? "none" : "auto" });
+  }
 
   /** A note has been begun. */
   get typing() { return !!this.input.value; }
@@ -93,6 +104,8 @@ export class Panel {
     this.box.style.display = s.paused ? "block" : "none";
     this.dot.style.display = s.paused && s.mark ? "block" : "none";
     if (s.mark) { this.dot.style.left = Math.round(s.mark.x) + "px"; this.dot.style.top = Math.round(s.mark.y) + "px"; }
+    this.write("look", s.away ? `<div style="${TEXT}margin:0 0 8px;"><button data-act="home" style="${BUTTON}">Back to the game's view</button></div>`
+      : `<div style="${TEXT}margin:0 0 8px;font-size:12px;opacity:.6;">Drag to look around, scroll to come closer, Shift-drag to move sideways.</div>`);
     this.write("target", s.error ? `<div style="${TEXT}color:#ffb4a2;">${escape(s.error)}</div>`
       : s.title ? `<div style="${TEXT}"><b>${escape(s.title)}</b><br><span style="opacity:.7">${escape(s.detail ?? "")}</span></div>`
       : `<div style="${TEXT}opacity:.8;">Click an object in the game.</div>`);
@@ -138,6 +151,7 @@ export class Panel {
     else if (act === "toggle") this.host.toggle();
     else if (act === "undo") this.host.undo();
     else if (act === "redo") this.host.redo();
+    else if (act === "home") this.host.home();
   }
 
   /** For tests: writes a note as a person would. */

@@ -1,12 +1,13 @@
 // The tool inside the running game: pause, pick, note, edit, resume. The builder puts it in front of the game's own
 // entry (cli/src/edit-build.ts), so the game needs no change and a normal build has none of this.
-import type * as THREE from "three/webgpu";
+import * as THREE from "three/webgpu";
 import { applies, type Step } from "../src/edit-plan.ts";
 import { OPERATIONS, type NumberParam } from "../src/edit-ops.ts";
 import { Clock, realNow, seeded } from "./clock.ts";
 import { Driver } from "./drive.ts";
 import { InputGate } from "./input.ts";
 import { Link } from "./link.ts";
+import { Look } from "./look.ts";
 import { fromBase64 } from "./made.ts";
 import type { AssetState, ToGame } from "./messages.ts";
 import { Panel, type Row, type ShownSlider } from "./panel.ts";
@@ -14,7 +15,7 @@ import { Colliders } from "./physics.ts";
 import { Picker, inScene, type Picked } from "./pick.ts";
 import { Stage } from "./stage.ts";
 import { Swapper } from "./swap.ts";
-import { Tracker, type Asset, type Copy } from "./track.ts";
+import { Tracker, fileIn, type Asset, type Copy, type Site } from "./track.ts";
 
 const startedAt = Reflect.get(globalThis, "Date").now() - realNow();
 /** Milliseconds since 1970 with fractions, so the game's and the tool's times can be compared. */
@@ -23,6 +24,8 @@ export const epoch = () => startedAt + realNow();
 /** How long, in ms, copies with looks of their own may keep a picture of the paused game back. The rest get their turn in
  *  the pictures after it, the clicked one always first. */
 const SOON = 40;
+/** How long the mouse is still before the pause button goes, in milliseconds. */
+const STILL = 3000;
 
 interface Waiting { key: string; note?: number; received: number; applied: number; build: number; draws: number; tries: number; started?: number }
 
@@ -34,6 +37,7 @@ export class LiveEdit {
   readonly stage = new Stage(this.clock);
   readonly link = new Link();
   readonly picker = new Picker(this.tracker, this.swapper);
+  readonly look = new Look(this.stage, { under: (x, y) => this.tracker.silently(() => this.picker.under(this.stage.views(), x, y)), click: (x, y) => this.pickAt(x, y), begun: () => { if (!this.panel.typing) this.panel.blurNote(); }, moved: () => this.moved() });
   readonly states = new Map<string, AssetState>();
   readonly rows: Row[] = [];
   input!: InputGate;
@@ -42,6 +46,9 @@ export class LiveEdit {
   private all = false;
   private error?: string;
   private mark?: { x: number; y: number };
+  /** The clicked place in the world, if it is where the main view shows it. The mark stays on it. */
+  private spot?: THREE.Vector3;
+  private leaving = false;
   private pickedAt = 0;
   private notes = 0;
   private waiting: Waiting[] = [];
@@ -54,24 +61,27 @@ export class LiveEdit {
   readonly slides: number[] = [];
   readonly slideStages: { wait: number; build: number; show: number; draw: number; frames: number }[] = [];
 
-  start(modules: { physics?: unknown[] } = {}) {
+  /** `physics`: the physics libraries the game uses. `site`: a page's own, where the game's files are. */
+  start({ physics = [], site }: { physics?: unknown[]; site?: Site } = {}) {
     const { clock, tracker, link } = this;
+    if (site) tracker.pathOf = fileIn(site);
     tracker.install(Tracker.listen());
     tracker.onLoaded = m => this.swapper.prepare(m);
     // Also one that the game makes around the edited shape of another.
     tracker.onCopy = c => { if (this.states.get(c.asset.key)?.steps.length || [...c.meshes.values()].some(r => { const g = r.deref()?.geometry; return g && tracker.original(g) !== g; })) this.swapper.waiting.add(c); };
     this.swapper.onShape = list => this.reshape(list);
-    for (const m of modules.physics ?? []) this.colliders.watch(m);
+    for (const m of physics) this.colliders.watch(m);
     this.stage.install();
     this.stage.onDraw = scene => this.beforeDraw(scene);
     this.stage.onRedraw = () => this.swapper.wear();
     this.stage.onDrawn = () => this.swapper.undress();
     link.onMessage = m => this.message(m);
-    this.input = new InputGate(() => this.panel?.root, { toggle: () => this.toggle(), now: () => clock.now(), handle: (e, onPanel) => this.event(e, onPanel) });
+    link.onLost = why => { this.report("lost line", [why]); this.draw(); };
+    this.input = new InputGate(() => this.panel?.root, { toggle: () => this.toggle(), now: () => clock.now(), moved: () => { this.stirred = realNow(); }, handle: (e, onPanel) => this.event(e, onPanel) });
     this.panel = new Panel({
       toggle: () => this.toggle(), submit: text => this.submit(text), scope: all => { this.all = all; this.draw(); },
       slide: (step, param, value, done) => { if (this.selected) this.slide = { key: this.selected.asset.key, step, param, value, done, at: epoch() }; },
-      undo: () => this.back("undo"), redo: () => this.back("redo"),
+      undo: () => this.back("undo"), redo: () => this.back("redo"), home: () => this.home(),
     });
     // Changes go in before the frame is drawn, so that this very frame shows them.
     clock.onPausedFrame = () => { this.tick(); this.stage.redraw(); };
@@ -94,7 +104,11 @@ export class LiveEdit {
   /** Calls back at the start of the next frame, paused or not. */
   nextFrame(f: () => void) { this.soon.push(f); }
 
+  /** When the mouse last moved in the running game. */
+  private stirred = realNow();
+
   private tick() {
+    this.panel.hide(!this.clock.paused && realNow() - this.stirred > STILL);
     for (const f of this.soon.splice(0)) f();
     // A game that rewrites the page takes the panel along.
     if (!this.panel.root.isConnected) document.body.appendChild(this.panel.root);
@@ -103,6 +117,7 @@ export class LiveEdit {
     else if (this.clock.paused) for (const asset of [...this.late]) this.again(asset, true);
     this.link.poll();
     this.driver?.frame();
+    if (this.clock.paused) this.look.frame();
   }
 
   /** Reports edits once a frame with them is out. This runs at the start of a frame, when the one before is on its way. */
@@ -148,23 +163,58 @@ export class LiveEdit {
   }
 
   async resume() {
-    if (!this.clock.paused) return;
+    if (!this.clock.paused || this.leaving) return;
     this.tidySlide();
     for (const asset of [...this.late]) this.again(asset);
+    this.look.end();
+    if (this.stage.free) {
+      this.home();
+      // The game finds the objects and the pictures as its own camera saw them last.
+      this.leaving = true;
+      await new Promise<void>(done => this.nextFrame(done));
+      this.leaving = false;
+    }
     await this.input.resume();
     this.panel.freshInput();
-    this.selected = undefined; this.mark = undefined; this.error = undefined;
+    this.selected = undefined; this.mark = undefined; this.spot = undefined; this.error = undefined;
     this.clock.resume();
     this.draw();
   }
 
   private event(e: Event, onPanel: boolean) {
-    const key = e as KeyboardEvent, pointer = e as PointerEvent;
+    const key = e as KeyboardEvent;
     // While a note is being written, undo is the text's.
     if (e.type === "keydown" && key.code === "KeyZ" && (key.metaKey || key.ctrlKey) && !(onPanel && this.panel.typing)) this.back(key.shiftKey ? "redo" : "undo");
     // Clicking a button must not end typing in the note, but the panel's own controls need their events.
-    else if (onPanel) this.panel.handle(e);
-    else if (e.type === "pointerdown" && pointer.button === 0) this.pickAt(pointer.clientX, pointer.clientY);
+    else {
+      if (onPanel) this.panel.handle(e);
+      if (this.clock.paused && !this.leaving) this.look.handle(e, onPanel);
+    }
+  }
+
+  // ------------------------------------------------------------------------------------------ looking around
+
+  private moved() {
+    this.stage.looked();
+    this.mark = this.spot && this.project(this.spot);
+    this.draw();
+  }
+
+  /** Back to where the game's own camera stands. */
+  home() {
+    if (!this.stage.free) return;
+    this.stage.looked();
+    this.stage.free = undefined;
+    this.moved();
+  }
+
+  /** Where the main view shows a place in the world. */
+  private project(p: THREE.Vector3): { x: number; y: number } | undefined {
+    const { view } = this.stage, box = view?.renderer.domElement.getBoundingClientRect(), at = view && p.clone().applyMatrix4(view.camera.matrixWorldInverse);
+    if (!view?.area || !box || at!.z > 0) return;
+    const { x, y } = at!.applyMatrix4(view.camera.projectionMatrix), { area } = view, width = box.width || innerWidth, height = box.height || innerHeight;
+    if (Math.abs(x) > 1 || Math.abs(y) > 1) return;
+    return { x: box.left + (area.x + (x + 1) / 2 * area.z) * width, y: box.top + (area.y + (1 - y) / 2 * area.w) * height };
   }
 
   // ------------------------------------------------------------------------------------------ picking
@@ -178,15 +228,18 @@ export class LiveEdit {
   /** Makes what was found the thing that notes and sliders are about. */
   choose(found: Picked | string, x: number, y: number): Picked | string {
     this.pickedAt = epoch();
-    if (typeof found === "string") { this.error = found; this.selected = undefined; this.mark = undefined; }
+    this.spot = undefined;
+    if (typeof found === "string") { this.error = found; this.selected = undefined; this.mark = undefined; this.panel.blurNote(); }
     else {
+      const there = this.project(found.point);
+      if (there && Math.hypot(there.x - x, there.y - y) < 3) this.spot = found.point;
       this.error = undefined; this.selected = found; this.mark = { x, y }; this.all = false; found.copy.claimed = true;
       if (found.made) this.link.send({ t: "made", key: found.asset.key, name: found.asset.name, glb: found.made });
       this.link.send({ t: "picked", key: found.asset.key, copy: found.copy.id, clicked: found.clicked, at: this.pickedAt });
       this.sendCopies(found);
     }
     this.draw();
-    if (this.selected) this.panel.focusNote();
+    if (this.selected) { this.look.still(); this.panel.focusNote(); }
     return found;
   }
 
@@ -375,7 +428,7 @@ export class LiveEdit {
     this.panel.draw({
       paused: this.clock.paused, title: s && (c!.part && c!.part.toLowerCase() !== s.asset.name.toLowerCase() ? `${s.asset.name}, ${c!.part}` : s.asset.name),
       detail: s && `${c!.size.join(" × ")} m${c!.copies > 1 ? `, copy ${s.copy.id.split("#")[1]}` : ""}`,
-      error: this.error, copies: c?.copies ?? 0, together: c?.together, all: this.all, editable: !!s, rows: this.rows, sliders, undo: !!state?.undo, redo: !!state?.redo, mark: this.mark,
+      error: this.error, copies: c?.copies ?? 0, together: c?.together, all: this.all, editable: !!s, rows: this.rows, sliders, undo: !!state?.undo, redo: !!state?.redo, mark: this.mark, away: !!this.stage.free,
     });
   }
 

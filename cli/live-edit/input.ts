@@ -12,6 +12,8 @@ export interface InputHost {
   toggle(): void;
   /** The game's time, for the events it gets. */
   now(): number;
+  /** The mouse was moved while the game runs, and the game has not caught it. */
+  moved(): void;
   /** An event for the tool: any on its panel, and all of them while paused. */
   handle(e: Event, onPanel: boolean): void;
 }
@@ -36,7 +38,7 @@ export class InputGate {
   constructor(panel: () => Element | undefined, host: InputHost, hotkey = "Backquote") {
     this.panel = panel; this.host = host; this.hotkey = hotkey;
     this.view = this.viewport();
-    for (const type of TYPES) window.addEventListener(type, e => this.see(e), true);
+    for (const type of TYPES) window.addEventListener(type, e => this.see(e), { capture: true, passive: false });
     const { captured } = this, capture = Element.prototype.setPointerCapture;
     Element.prototype.setPointerCapture = function (id) { captured.add({ el: this, id }); capture.call(this, id); };
   }
@@ -70,6 +72,7 @@ export class InputGate {
       if (type === "keydown" && !key.repeat && !again) this.host.toggle();
       return;
     }
+    if (type === "pointermove" && !this.paused && !document.pointerLockElement) this.host.moved();
     if (this.paused || onPanel) {
       e.stopImmediatePropagation();
       this.host.handle(e, onPanel);
