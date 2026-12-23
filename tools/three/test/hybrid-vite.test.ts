@@ -114,7 +114,7 @@ test("a desktop build shows the page that threert.json names, unless told anothe
   save("web/page.html", "<title>Mine</title><main>hud</main>");
   const other = save("other.html", "<main>other</main>");
   save("threert.json", JSON.stringify({ name: "Game", id: "com.example.game", version: "1", build: 1,
-    entry: "src/main.ts", html: "web/page.html" }));
+    entry: "src/main.ts", html: "web/page.html", input: { gamepad: { needs: ["input.buttons"] } } }));
   const page = (...args: string[]) => {
     const r = spawnSync(process.execPath, [cli, "--renderer", "hybrid", "--js-only", "--project", root, "--out", out, ...args], { encoding: "utf8" });
     assert.equal(r.status, 0, r.stdout + r.stderr);
