@@ -4,18 +4,19 @@
 import { depthWGSL } from "../../packages/three/src/hybrid-depth.ts";
 import { decodeNormal, reflectionGuide } from "../../packages/three/src/hybrid-guide.ts";
 import { historyCoordinates, reflectionFootprint } from "../../packages/three/src/hybrid-history.ts";
+import { Shader, type Bindable } from "../../packages/three/src/hybrid-shader.ts";
 import { skyMotionWGSL } from "../../packages/three/src/hybrid-sky-motion.ts";
 
 declare const __native: { sys: { exit(code: number): void } };
 
-const code = `
+const kernel = new Shader("reflection history check", `
 struct Params {
   prevWorldFromClip: mat4x4f, jitter: vec4f, worldFromClip: mat4x4f, prevClipFromWorld: mat4x4f, eye: vec4f,
 }
 var<private> params: Params;
-@group(0) @binding(0) var oldGuide: texture_2d<u32>;
-@group(0) @binding(1) var previousSpecular: texture_2d<f32>;
-@group(0) @binding(2) var<storage,read_write> result: array<f32>;
+@group(0) var oldGuide: texture_2d<u32>;
+@group(0) var previousSpecular: texture_2d<f32>;
+@group(0) var<storage,read_write> result: array<f32>;
 ${depthWGSL}
 ${decodeNormal}
 ${reflectionGuide}
@@ -73,7 +74,7 @@ fn check() {
   result[11] = rotated.x;
   result[12] = rotated.y;
 }
-`;
+`).kernel("check");
 
 async function main() {
   const adapter = await navigator.gpu.requestAdapter();
@@ -101,19 +102,11 @@ async function main() {
   const bytes = expected.length * 4;
   const output = device.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
   const read = device.createBuffer({ size: bytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-  const module = device.createShaderModule({ code });
-  const pipeline = device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: "check" } });
+  const resources: Record<string, Bindable> = { oldGuide: guide, previousSpecular: light, result: output };
   const encoder = device.createCommandEncoder();
   const pass = encoder.beginComputePass();
-  pass.setPipeline(pipeline);
-  pass.setBindGroup(0, device.createBindGroup({
-    layout: pipeline.getBindGroupLayout(0),
-    entries: [
-      { binding: 0, resource: guide.createView() },
-      { binding: 1, resource: light.createView() },
-      { binding: 2, resource: { buffer: output } },
-    ],
-  }));
+  pass.setPipeline(kernel.pipeline(device));
+  pass.setBindGroup(0, kernel.group(device, kernel.bindings.map(({ name }) => resources[name])));
   pass.dispatchWorkgroups(1);
   pass.end();
   encoder.copyBufferToBuffer(output, 0, read, 0, bytes);

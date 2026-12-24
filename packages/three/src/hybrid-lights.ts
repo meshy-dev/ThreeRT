@@ -309,7 +309,7 @@ export class MaterialLights {
 
 export const lightListsWGSL = /* wgsl */ `
 struct ListedLight { source: vec4f, energy: vec4f, falloff: vec4f, spot: vec4f }
-@group(0) @binding(52) var<storage,read> materialLights: array<vec4u>;
+@group(0) var<storage,read> materialLights: array<vec4u>;
 
 fn listedVector(row: u32, k: u32) -> vec4f { return bitcast<vec4f>(materialLights[4u*row + k]); }
 fn listedLight(row: u32) -> ListedLight {

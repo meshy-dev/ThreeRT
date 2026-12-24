@@ -33,11 +33,11 @@ struct SurfaceIntersection {
   barycentrics: vec2f, front_face: bool,
   object_to_world: mat4x3f, world_to_object: mat4x3f,
 }
-@group(1) @binding(0) var<storage,read_write> hitQueue: HitQueue;
-@group(1) @binding(1) var<storage,read_write> hitFrames: array<ObjectFrame>;
-@group(1) @binding(2) var<storage,read_write> rayValues: array<vec4f>;
-@group(1) @binding(3) var<storage,read_write> hitOrder: array<u32>;
-@group(1) @binding(4) var<uniform> rayTile: vec4u;
+@group(0) var<storage,read_write> hitQueue: HitQueue;
+@group(0) var<storage,read_write> hitFrames: array<ObjectFrame>;
+@group(0) var<storage,read_write> rayValues: array<vec4f>;
+@group(0) var<storage,read_write> hitOrder: array<u32>;
+@group(0) var<uniform> rayTile: vec4u;
 var<private> firstIntersection: SurfaceIntersection;
 
 // Each cell owns one origin followed by its sample slots in sequence order.

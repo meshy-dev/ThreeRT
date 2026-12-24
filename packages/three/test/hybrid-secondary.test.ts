@@ -10,7 +10,7 @@ import { MaterialWarmup, renderRasterView } from "../src/hybrid.ts";
 import { HitAttributes, inputShape, resolver, type Dependency } from "../src/hybrid-attributes.ts";
 import { HitMedia, mediaFloats, volumeCapacity } from "../src/hybrid-media.ts";
 import { SurfaceDispatch, SurfacePrograms } from "../src/hybrid-programs.ts";
-import { HitTextures, mapSamplerBinding, Rows } from "../src/hybrid-surface.ts";
+import { HitTextures, Rows } from "../src/hybrid-surface.ts";
 import { MotionTable } from "../src/hybrid-temporal.ts";
 import type { NodeMaterialFrame } from "../src/types.ts";
 
@@ -351,10 +351,9 @@ test("secondary maps share samplers and refresh their bindings on filter-only ed
     maps.add(a);
     maps.add(b);
     maps.upload();
-    const entries: GPUBindGroupEntry[] = [];
-    maps.bind(entries);
-    assert.ok(!entries.some(e=>e.binding===15));
-    return entries.filter(e=>e.binding>=mapSamplerBinding).map(e=>e.resource);
+    const found = maps.resources();
+    assert.ok(!found.linearSampler);
+    return Object.keys(found).filter(name=>name.startsWith("filter")).map(name=>found[name]);
   }
   const [first,second] = gather();
   assert.deepEqual(first,{magFilter:"nearest",minFilter:"nearest",mipmapFilter:"linear"});

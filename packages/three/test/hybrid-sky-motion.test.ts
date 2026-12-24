@@ -61,7 +61,7 @@ test("non-opaque coverage, particles and draw hooks make the view ambiguous", ()
 test("a sky vector needs a rotating view and the same covered background in both frames", () => {
   const { scene, camera } = view();
   const image = scene.background = new T.CubeTexture();
-  const filter = new TemporalFilter(12);
+  const filter = new TemporalFilter({} as GPUDevice, 12);
   const params = new Float32Array(256);
   let plan = directPlan;
   function draw(turn = 0.02, covered = true, bundle = false) {

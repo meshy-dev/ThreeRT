@@ -1,5 +1,5 @@
 /// <reference types="@webgpu/types" />
-import type { Kernel } from "./hybrid-kernel.ts";
+import type { Bindable, Kernel } from "./hybrid-shader.ts";
 
 // The passes of a frame. They are recorded again for every frame, each with the resources it reads and writes, and run
 // in that order. A pass whose results nobody needs is left out, and a texture that only this graph uses exists from its
@@ -17,6 +17,8 @@ export interface TextureDescriptor {
   format: GPUTextureFormat;
 }
 type Resource = GPUTexture | GPUBuffer;
+/** What a kernel can bind, by the names in its shader. The graph follows only the handles. */
+export type Resources = Record<string, Handle | Bindable | undefined>;
 
 /** A resource in one recording. Import or create it again in the next. */
 export class Handle<R extends Resource = Resource> {
@@ -112,7 +114,7 @@ export class PassBuilder<C extends Commands> {
 const staleFrames = 10;
 
 interface Pooled { texture: GPUTexture; order: number; used: number }
-interface Bound { resources: Resource[]; group: GPUBindGroup; used: number }
+interface Bound { resources: Bindable[]; versions: (number | undefined)[]; group: GPUBindGroup; used: number }
 
 export class RenderGraph {
   private readonly device: GPUDevice;
@@ -155,19 +157,29 @@ export class RenderGraph {
     return this.add<{ encoder: GPUCommandEncoder }>(name, false);
   }
 
-  /** One dispatch of a kernel, whose bindings say what it reads and writes. */
-  addDispatch<Name extends string>(kernel: Kernel<Name>, resources: Record<Name, Handle>, x: number, y = 1, z = 1) {
-    const builder = this.addComputePass(kernel.label);
-    for (const name of kernel.names) {
-      const { access, layout } = kernel.bindings[name];
-      if (layout.buffer) builder.useBuffer(resources[name] as Handle<GPUBuffer>, access);
-      else builder.useTexture(resources[name] as Handle<GPUTexture>, access);
-    }
-    return builder.setRenderFunc(({ compute }) => {
-      compute.setPipeline(kernel.pipeline(this.device));
-      compute.setBindGroup(0, this.group(kernel, resources));
-      compute.dispatchWorkgroups(x, y, z);
-    });
+  /** One dispatch of a kernel, which takes the resources that it names. */
+  addDispatch(kernel: Kernel, resources: Resources, x: number, y = 1, z = 1) {
+    return this.addKernel(kernel, resources, compute => compute.dispatchWorkgroups(x, y, z));
+  }
+
+  addDispatchIndirect(kernel: Kernel, resources: Resources, size: Handle<GPUBuffer>, offset = 0) {
+    return this.addKernel(kernel, resources, compute => compute.dispatchWorkgroupsIndirect(size.resource!, offset)).useBuffer(size);
+  }
+
+  addClear(buffer: Handle<GPUBuffer>, offset?: number, size?: number) {
+    this.addUnsafePass(`Clear ${buffer.name}`).useBuffer(buffer, Access.write)
+      .setRenderFunc(({ encoder }) => encoder.clearBuffer(buffer.resource!, offset, size));
+  }
+
+  /** Of the whole texture. */
+  addTextureCopy(from: Handle<GPUTexture>, to: Handle<GPUTexture>) {
+    this.addUnsafePass(`Copy ${from.name}`).useTexture(from).useTexture(to, Access.writeAll)
+      .setRenderFunc(({ encoder }) => encoder.copyTextureToTexture({ texture: from.resource! }, { texture: to.resource! }, [to.resource!.width, to.resource!.height]));
+  }
+
+  addBufferCopy(from: Handle<GPUBuffer>, offset: number, to: Handle<GPUBuffer>, size: number) {
+    this.addUnsafePass(`Copy ${from.name}`).useBuffer(from).useBuffer(to, Access.write)
+      .setRenderFunc(({ encoder }) => encoder.copyBufferToBuffer(from.resource!, offset, to.resource!, 0, size));
   }
 
   endRecordingAndExecute(encoder: GPUCommandEncoder) {
@@ -248,18 +260,32 @@ export class RenderGraph {
     handle.resource = undefined;
   }
 
-  private group<Name extends string>(kernel: Kernel<Name>, handles: Record<Name, Handle>) {
-    let bound = this.groups.get(kernel as unknown as Kernel);
-    if (!bound) this.groups.set(kernel as unknown as Kernel, bound = []);
-    const { names } = kernel;
-    search: for (const entry of bound) {
-      for (let i = 0; i < names.length; i++) if (entry.resources[i] !== handles[names[i]].resource) continue search;
-      entry.used = this.frame;
-      return entry.group;
-    }
-    const resources = names.map(name => handles[name].resource!), group = kernel.group(this.device, resources);
-    bound.push({ resources, group, used: this.frame });
-    return group;
+  private addKernel(kernel: Kernel, resources: Resources, dispatch: (compute: GPUComputePassEncoder) => void) {
+    const builder = this.addComputePass(kernel.label);
+    const bound = kernel.bindings.map(({ name, access, layout }) => {
+      const resource = resources[name];
+      if (!resource) throw new Error(`Pass "${kernel.label}" has no resource for "${name}"`);
+      if (!(resource instanceof Handle)) return resource;
+      if (layout.buffer) builder.useBuffer(resource as Handle<GPUBuffer>, access);
+      else builder.useTexture(resource as Handle<GPUTexture>, access);
+      return resource;
+    });
+    return builder.setRenderFunc(({ compute }) => {
+      compute.setPipeline(kernel.pipeline(this.device));
+      compute.setBindGroup(0, this.group(kernel, bound.map(resource => resource instanceof Handle ? resource.resource! : resource)));
+      dispatch(compute);
+    });
+  }
+
+  private group(kernel: Kernel, resources: Bindable[]) {
+    let bound = this.groups.get(kernel);
+    if (!bound) this.groups.set(kernel, bound = []);
+    // An acceleration structure stays the same object when it moves to other memory.
+    const versions = resources.map(resource => (resource as { version?: number }).version);
+    let entry = bound.find(entry => entry.resources.every((resource, i) => resource === resources[i] && entry.versions[i] === versions[i]));
+    if (!entry) bound.push(entry = { resources, versions, group: kernel.group(this.device, resources), used: 0 });
+    entry.used = this.frame;
+    return entry.group;
   }
 
   private purge() {

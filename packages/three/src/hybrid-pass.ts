@@ -17,24 +17,21 @@ import {
 import { MeshletTables, MeshletVelocity, MeshletView, meshletPipeline } from "./hybrid-meshlet.ts";
 import { Fn, float, mix, mrt, normalWorld, normalWorldGeometry, reflectVector, uniform, context, ivec2, output, screenCoordinate, textureLoad, int, vec3, vec4 } from "three/tsl";
 import type { ReflectionDebugView } from "./hybrid-reflection-debug.ts";
-import { reflectionBinding } from "./hybrid-guide.ts";
 import { mapRadiance, ownsEnvironment, reflectionResponse, replaceRadiance, untracedEnvironment } from "./hybrid-receiver.ts";
 import { visibilityWGSL, extraShadowCapacity, extraShadowStride } from "./hybrid-visibility.ts";
 import { HitQueue } from "./hybrid-hit-queue.ts";
-import { traceLayout } from "./hybrid-trace-layout.ts";
-import { CoverageRepair, repairBinding } from "./hybrid-coverage.ts";
-import { fieldBinding } from "./hybrid-fields.ts";
+import { CoverageRepair } from "./hybrid-coverage.ts";
 import { directPlan, type FramePlan } from "./hybrid-frame-plan.ts";
 import { Reconstruction } from "./hybrid-reconstruction.ts";
 import { directLights } from "./hybrid-highlights.ts";
 import { LightLoop, loops } from "./hybrid-light-loop.ts";
 import { leanVaryings } from "./hybrid-varyings.ts";
 import { SkyTint } from "./hybrid-sky-tint.ts";
-import { occlusionBinding, previousColorBinding, SkyMap, skyMapBinding, wideBinding } from "./hybrid-occlusion.ts";
+import { SkyMap } from "./hybrid-occlusion.ts";
 import { KeepLookup } from "./hybrid-overrides.ts";
 import { SpecularAA } from "./hybrid-specular-aa.ts";
 import { VisibilityPipelines } from "./hybrid-pipelines.ts";
-import { TemporalFilter, motionBinding } from "./hybrid-temporal.ts";
+import { TemporalFilter } from "./hybrid-temporal.ts";
 import { directionalSky, skyOccluder } from "./hybrid-sky-motion.ts";
 import { gainStart, regionStart } from "./hybrid-relight.ts";
 import { meteredGain } from "./hybrid-exposure.ts";
@@ -43,11 +40,11 @@ import { EmissionHistory, writeEnvironmentTint } from "./hybrid-light-history.ts
 import { ParticlePass } from "./hybrid-particles.ts";
 import { RayEffects } from "./hybrid-effects.ts";
 import { DeformationPass } from "./hybrid-deform.ts";
-import { scatterBinding, fogResolve, compositeFog } from "./hybrid-fog-scattering.ts";
-import { thinBinding, resolveThinRadiance } from "./hybrid-thin-reflections.ts";
+import { fogResolve, compositeFog } from "./hybrid-fog-scattering.ts";
+import { resolveThinRadiance } from "./hybrid-thin-reflections.ts";
 import { mediaFloats } from "./hybrid-media.ts";
 import { emitterFloats, ReflectionEmitters } from "./hybrid-emitter-sampling.ts";
-import { EmitterFeedback, emitterBinding, supportsEmitterFeedback } from "./hybrid-emitter-feedback.ts";
+import { EmitterFeedback, supportsEmitterFeedback } from "./hybrid-emitter-feedback.ts";
 import { MaterialWarmup } from "./hybrid-warmup.ts";
 import { DeformationWarmup } from "./hybrid-deformation-warmup.ts";
 import type { Surface } from "./hybrid-sections.ts";
@@ -61,9 +58,10 @@ import { VisibleTriangles } from "./hybrid-visible.ts";
 import { depthTransform } from "./hybrid-depth.ts";
 import { RadianceCache } from "./hybrid-radiance.ts";
 import { probeBuffers, ScreenProbes } from "./hybrid-probes.ts";
-import { RenderGraph } from "./hybrid-graph.ts";
+import { RenderGraph, type Resources } from "./hybrid-graph.ts";
+import type { Kernel } from "./hybrid-shader.ts";
 import { ReflectionPass } from "./hybrid-reflections.ts";
-import { counterBinding, RayProbe } from "./hybrid-counters.ts";
+import { RayProbe } from "./hybrid-counters.ts";
 import type { DirectLight as Light } from "./hybrid-lights.ts";
 import { BounceMaterials } from "./hybrid-bounce.ts";
 import type { SurfaceDispatch } from "./hybrid-programs.ts";
@@ -137,9 +135,6 @@ export class VisibilityPass {
   private readonly paneNormals = new NormalMaterials(true);
   private paneGuide?: ReturnType<typeof normalTarget>;
   private readonly paneRadiance = new THREE.StorageTexture();
-  private paneScratch?: GPUTexture;
-  private paneHorizontal?: GPUBindGroup;
-  private paneVertical?: GPUBindGroup;
   private thinReflections = false;
   private readonly deformations: DeformationPass;
   private readonly effects = new RayEffects();
@@ -181,10 +176,8 @@ export class VisibilityPass {
   private shadowSlots?: ReturnType<typeof shadowSlot>[];
   private readonly pipelines: VisibilityPipelines;
   private current?: { features: string; dispatch: SurfaceDispatch };
-  private resolve?: GPUComputePipeline;
   private readonly repair?: CoverageRepair;
   private readonly cutouts?: CoverageRepair;
-  private repairBytes = 0;
   private readonly temporal?: TemporalFilter;
   private sky?: THREE.Texture;
   private readonly reflectionDenoising: boolean;
@@ -201,30 +194,16 @@ export class VisibilityPass {
   private readonly shadows: boolean;
   private readonly visible?: VisibleTriangles;
   private readonly chunks?: RayChunks;
-  private group?: GPUBindGroup;
-  private filterGroup?: GPUBindGroup;
-  private joint = false;
-  private readonly raw: GPUTexture[] = [];
   // RGB visibility for thin colored sheets and additional direct lights.
   private readonly chroma = new THREE.StorageArrayTexture(1, 1, 3);
-  private chromaRaw?: GPUTexture;
-  private occlusion?: GPUTexture;
-  private occlusionGroup?: GPUBindGroup;
   private readonly skyMap?: SkyMap;
   private readonly skyTint = new SkyTint();
-  private bounceLight?: GPUTexture;
-  /** Its average along the rows of the ray grid, and along the columns of that. */
-  private wideLight?: GPUTexture[];
-  private wideGroups: GPUBindGroup[] = [];
   private sparseLight = false;
-  /** The camera's picture of the last frame, or one pixel in its place. */
-  private seen?: GPUTexture;
+  /** One pixel in place of the last picture. */
   private unseen?: GPUTexture;
   private readonly scattered = new THREE.StorageTexture();
   private scattering = false;
   private colored = false;
-  private sceneVersion = -1;
-  private textureVersion = -1;
   private lighting?: { traced: ShadowContext; raster: ShadowContext };
   private dataContext?: Context;
   private dataSource?: Context;
@@ -277,8 +256,8 @@ export class VisibilityPass {
     this.reflectionDenoising = plan.accumulate && options.reflectionDenoising !== false &&
       (options.reflectionSamples ?? 0) >= 1 && device.limits.maxStorageTexturesPerShaderStage >= 4 &&
       device.limits.maxSampledTexturesPerShaderStage >= 13;
-    if (plan.grid.hasHalf && options.coverageRepair) this.repair = new CoverageRepair();
-    if (options.cutoutPass && !this.bounce) this.cutouts = new CoverageRepair();
+    if (plan.grid.hasHalf && options.coverageRepair) this.repair = new CoverageRepair(device);
+    if (options.cutoutPass && !this.bounce) this.cutouts = new CoverageRepair(device);
     const countRays = (options.reflectionSamples ?? 0) >= 1 && !!options.reflectionCounters;
     if (options.samplingCounters || countRays) this.probe = new RayProbe(device, !!options.samplingCounters, countRays);
     if (plan.reuseMode) this.reflections = new ReflectionPass(device, plan.reuseMode);
@@ -291,6 +270,7 @@ export class VisibilityPass {
     }
     if (plan.motion) {
       this.temporal = new TemporalFilter(
+        device,
         Math.floor(clamp(options.historyLength ?? 12, 2, 32)),
         plan.accumulate,
         plan.validateColor,
@@ -310,9 +290,9 @@ export class VisibilityPass {
         countRays
       );
       this.diffuseRays = Math.floor(clamp(options.diffuseSamples ?? 0, 0, 64));
-      if (options.screenProbes !== false && this.diffuseRays) this.probes = new ScreenProbes();
+      if (options.screenProbes !== false && this.diffuseRays) this.probes = new ScreenProbes(device);
       if (this.temporal) this.bounce.emissions = new EmissionHistory();
-      if (options.radianceCache !== false) this.radiance = new RadianceCache();
+      if (options.radianceCache !== false) this.radiance = new RadianceCache(device);
       this.bounceSamples[1] = Math.floor(clamp(options.reflectionSamples ?? 0, 0, 64));
       this.bounceSamples[2] = options.reflectionBounces ?? 1;
       if (options.materialBinning !== false && options.splitVisibility !== false)
@@ -395,13 +375,10 @@ export class VisibilityPass {
     const { device, hits: bounce } = this;
     const motion = this.temporal?.motion;
     if (motion) {
-      const buffer = motion.rows.buffer;
       stats.motionUploadBytes = motion.rows.upload(device);
-      if (buffer !== motion.rows.buffer) this.group = undefined;
       stats.movingInstances = motion.moving;
     }
     stats.denoiser = this.samplingPlan.filter;
-    const prev = bounce?.version;
     stats.normalUploadBytes = bounce?.upload(device) ?? 0;
     if (bounce) {
       stats.materialUploadBytes = bounce.uploadBytes;
@@ -417,10 +394,6 @@ export class VisibilityPass {
       stats.programmedMaterials = bounce.programmed;
       stats.volumes = bounce.media.count;
       stats.skippedVolumes = bounce.media.skipped;
-      if (prev !== bounce.version || this.textureVersion !== bounce.textures.version) {
-        this.group = undefined;
-        this.textureVersion = bounce.textures.version;
-      }
     }
     const variant = this.variant(bounce, this.surface.origins, stats, plan);
     const { batch, source, switched } = reusePipeline
@@ -432,26 +405,15 @@ export class VisibilityPass {
     this.sparseLight = variant.interleavedGI;
     this.scattering = stats.fogScattering;
     this.colored = stats.coloredShadows || stats.lights > 3;
-    const layers = Math.max(3, stats.lights);
-    if (this.shadowLayers !== layers) {
-      this.shadowLayers = layers;
-      this.chromaRaw?.destroy();
-      this.chromaRaw = undefined;
-      this.group = this.filterGroup = undefined;
-    }
+    this.shadowLayers = Math.max(3, stats.lights);
     stats.pipelineSource = source;
     stats.visibilityPasses = batch.indirectLight ? 2 : 1;
-    if (switched) {
-      this.group = this.filterGroup = undefined;
-      this.resolve = batch.resolve;
-      this.temporal?.usePipelines(batch.reproject!, batch.accumulate, batch.filterReflections);
-    }
     return { ...batch, coverageRepair: variant.coverageRepair, emitterFeedback: variant.emitterFeedback };
   }
 
   readReflectionDebug(view: ReflectionDebugView, sampling: HybridStats["raySampling"]) {
     if (!sampling) return null;
-    return this.temporal?.readDebug(this.device, view, {
+    return this.temporal?.readDebug(view, {
       phase: this.params[147],
       spacing: this.samplingPlan.grid.reflection,
       samples: this.bounceSamples[1],
@@ -487,8 +449,7 @@ export class VisibilityPass {
     const reflectionDenoising = this.reflectionDenoising && !!bounceCode && history;
     const filterIrradiance = !!this.diffuseRays && !probes && history;
     const coverageRepair = !!this.repair && !!bounceCode &&
-      buffers < this.device.limits.maxStorageBuffersPerShaderStage &&
-      fieldBinding + 2 * bounce.textures.volumes <= repairBinding;
+      buffers < this.device.limits.maxStorageBuffersPerShaderStage;
     // Observing a source needs the first hit and its sampler in the same invocation.
     const emitterFeedback = !!this.emitters?.feedback && !!bounceCode && history && !materialBinning &&
       supportsEmitterFeedback(this.device.limits, buffers + Number(coverageRepair));
@@ -553,12 +514,11 @@ export class VisibilityPass {
         interleavedGI,
         cutouts: cutoutPass ? "find" as const : undefined,
       };
-      const wgsl = visibilityWGSL(this.rays.library, options);
       return {
-        code: wgsl,
+        code: visibilityWGSL(this.rays.library, options),
         reflectionDenoising,
         split: split && !!bounceCode,
-        ...((split || radianceCache) && traceLayout(this.device, bounce, options, groups)),
+        materialBinning,
         radianceCache,
         probes,
         thin: stats.thinReflections && this.samplingPlan.resolve,
@@ -718,10 +678,7 @@ export class VisibilityPass {
       !scene.environmentNode &&
       this.device.limits.maxStorageTexturesPerShaderStage >= 4 + extra + Number(view.hits.media.scattering) &&
       view.hits.textures.reserveGuides(Number(origins) + Number(guide) + this.samplingPlan.historyTextures);
-    if (!preview && this.thinReflections !== stats.thinReflections) {
-      this.thinReflections = stats.thinReflections;
-      this.group = undefined;
-    }
+    if (!preview) this.thinReflections = stats.thinReflections;
     if (!preview) {
       // Adding a display-only guide, a motion attachment or meshlet IDs
       // leaves the visibility and lighting of existing receivers unchanged.
@@ -889,7 +846,6 @@ export class VisibilityPass {
     this.gbuffer = normalTarget(layout);
     this.gbuffer.setSize(old.width, old.height);
     old.dispose();
-    this.group = undefined;
   }
 
   private prepass(scene: THREE.Scene, camera: THREE.Camera, stats: HybridStats, plan: FramePlan) {
@@ -902,18 +858,7 @@ export class VisibilityPass {
     if (size.x !== gbuffer.width || size.y !== gbuffer.height) {
       gbuffer.setSize(size.x, size.y);
       for (const output of this.outputs) output.setSize(size.x, size.y, 1);
-      this.group = undefined;
-      for (const t of this.raw) t.destroy();
-      this.raw.length = 0;
-      this.chromaRaw?.destroy();
-      this.chromaRaw = undefined;
-      this.occlusion?.destroy();
-      this.bounceLight?.destroy();
-      for (const t of this.wideLight ?? []) t.destroy();
-      this.occlusion = this.bounceLight = this.wideLight = undefined;
-      this.temporal?.resize(this.device,size.x,size.y,plan.resize);
-      this.paneScratch?.destroy();
-      this.paneScratch = undefined;
+      this.temporal?.resize(size.x,size.y,plan.resize);
     }
     stats.visibleTriangles = !this.projected && !this.inspector?.visual && !!this.visible?.run(camera, size.x, size.y);
     const { background, backgroundNode, matrixWorldAutoUpdate } = scene;
@@ -1000,15 +945,11 @@ export class VisibilityPass {
   private trace(scene: THREE.Scene, camera: THREE.Camera, stats: HybridStats, plan: FramePlan, reusePipeline: boolean, color?: GPUTexture) {
     const { rays, device, renderer, backend, uniform, lights, params, position, gbuffer, size } = this;
     const batch = this.prepare(stats, plan, reusePipeline);
-    const { main: pipeline, indirectLight, resolveRadiance, thinHorizontal, thinVertical, occlude, widenRows, widenColumns, testCutouts, coverageRepair } = batch;
-    const repair = coverageRepair ? this.repair : undefined;
+    const { resolveRadiance } = batch;
     const adaptive = stats.raySampling === "adaptive";
     if (!adaptive) stats.rayBudgetLevel = 0;
     // Mirrors take the indirect light of the last frame where they can.
     const reusesLight = !!resolveRadiance && !this.reflections?.reuse;
-    const traceMotion = adaptive || reusesLight || !!this.reflections?.reuse;
-    // The resolve of the sparse light asks how long a pixel has been in the picture.
-    const motionFirst = traceMotion || this.sparseLight;
     if (!stats.outputWidth) {
       stats.outputWidth = size.x;
       stats.outputHeight = size.y;
@@ -1071,7 +1012,6 @@ export class VisibilityPass {
     const reflections = this.reflections;
     if (this.bounceSamples[1]) stats.reflectionMode = reflections?.mode ?? "hardware";
     if (reflections?.reuse) {
-      if (color !== reflections.color) this.group = undefined;
       reflections.color = color;
       const medium = this.hits.media.fog || this.hits.media.count > 0;
       stats.reflectionHistoryReason = reflections.historyBlocker(color, stats.historyFrames, medium);
@@ -1087,226 +1027,145 @@ export class VisibilityPass {
     // quality level to the validated-history classifier only.
     if (adaptive && params[145] > 0) params[145] = 1 + stats.rayBudgetLevel;
     const feedback = batch.emitterFeedback ? this.emitters?.feedback : undefined;
-    if (feedback) {
-      const previous = feedback.buffer;
-      stats.materialUploadBytes += feedback.prepare(device, this.withEmitters.subarray(params.length));
-      if (previous !== feedback.buffer) this.group = undefined;
-    }
+    if (feedback) stats.materialUploadBytes += feedback.prepare(device, this.withEmitters.subarray(params.length));
     stats.reflectionEmitterBytes = this.emitters?.feedback?.buffer?.size ?? 0;
     device.queue.writeBuffer(uniform, 0, lights.length > 3 ? this.projectedParams : projected ? this.withProjection : this.withEmitters);
-    // A joint provider receives noisy lighting and handles its own history.
-    // Half-rate tracing still needs the edge-aware expansion to render size.
-    const { joint } = plan;
-    const resolve = joint && !grid.hasHalf ? undefined : this.resolve;
-    let seen: GPUTexture | undefined, sky: GPUTexture | undefined;
-    if (this.sparseLight) {
-      // Still the last frame's: the camera pass comes after the rays.
-      const target = renderer.getRenderTarget();
-      seen = target && !target.samples ? backend.get(target.texture)?.texture : undefined;
-      if (!seen || !(seen.usage & GPUTextureUsage.TEXTURE_BINDING) || seen.width !== size.x || seen.height !== size.y)
-        seen = this.unseen ??= device.createTexture({ size: [1, 1], format: "rgba16float", usage: GPUTextureUsage.TEXTURE_BINDING });
-      const env = scene.environment!;
-      renderer.initTexture(env);
-      sky = this.skyMap!.update(env, backend.get(env).texture);
-      if (seen !== this.seen) this.group = undefined;
-      this.seen = seen;
-    }
-    if (!this.group || rays.version !== this.sceneVersion || joint !== this.joint) {
-      this.joint = joint;
-      const depth = backend.get(gbuffer.depthTexture!).texture;
-      const shared: GPUBindGroupEntry[] = [
-        { binding: 1, resource: depth.createView() },
-        { binding: 2, resource: backend.get(gbuffer.texture).texture.createView() },
-        { binding: 4, resource: { buffer: uniform } },
-      ];
-      if (this.temporal) shared.push({ binding: 28, resource: { buffer: this.temporal.motion.rows.buffer! } });
-      if (gbuffer.reflectionSurface)
-        shared.push({ binding: reflectionBinding, resource: backend.get(gbuffer.reflectionSurface).texture.createView() });
-      const trace: GPUBindGroupEntry[] = [...shared, { binding: 0, resource: rays as unknown as GPUBindingResource }];
-      if (feedback) trace.push({ binding: emitterBinding, resource: { buffer: feedback.buffer! } });
-      const filter: GPUBindGroupEntry[] = [...shared];
-      if (gbuffer.shadowDelta) trace.push({ binding: 51, resource: backend.get(gbuffer.shadowDelta).texture.createView() });
-      if (this.scattering) {
-        this.scattered.setSize(stats.shadowRayWidth, stats.shadowRayHeight, 1);
-        renderer.initTexture(this.scattered);
-        trace.push({ binding: scatterBinding, resource: backend.get(this.scattered).texture.createView() });
-      }
-      if (this.thinReflections) {
-        this.paneRadiance.setSize(stats.reflectionRayWidth, stats.reflectionRayHeight, 1);
-        renderer.initTexture(this.paneRadiance);
-        const guide = this.paneGuide!;
-        const normal = backend.get(guide.texture).texture.createView();
-        const output = backend.get(this.paneRadiance).texture.createView();
-        trace.push(
-          { binding: thinBinding.depth, resource: backend.get(guide.depthTexture!).texture.createView() },
-          { binding: thinBinding.normal, resource: normal },
-          { binding: thinBinding.output, resource: output }
-        );
-        if (thinHorizontal && thinVertical) {
-          this.paneScratch ??= device.createTexture({
-            size: [stats.reflectionRayWidth, stats.reflectionRayHeight], format: "rgba16float",
-            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
-          });
-          const tmp = this.paneScratch.createView();
-          const bind = (pass: GPUComputePipeline, from: GPUTextureView, to: GPUTextureView) =>
-            device.createBindGroup({layout:pass.getBindGroupLayout(0),entries:[
-              {binding:4,resource:{buffer:uniform}},
-              {binding:thinBinding.normal,resource:normal},
-              {binding:thinBinding.input,resource:from},
-              {binding:thinBinding.output,resource:to},
-            ]});
-          this.paneHorizontal = bind(thinHorizontal,output,tmp);
-          this.paneVertical = bind(thinVertical,tmp,output);
-        }
-      }
-      const own = trace.length;
-      this.hits.bind(trace);
-      // The first of the two shadow passes and the occlusion next to it read no materials.
-      const materials = testCutouts ? trace.slice(own).map(entry => entry.binding) : [];
-      this.outputTextures.length = 0;
-      for (const [i, t] of this.outputs.entries()) {
-        if (i === 1 && this.skyMap && !this.sparseLight) break;
-        renderer.initTexture(t);
-        this.outputTextures[i] = backend.get(t).texture;
-      }
-      if (gbuffer.vertexDelta)
-        shared.push({ binding: motionBinding, resource: backend.get(gbuffer.vertexDelta).texture.createView() });
-      const coarse = (format: GPUTextureFormat) => device.createTexture({
-        size: [Math.ceil(size.x / 4), Math.ceil(size.y / 4)], format,
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
-      });
-      if (this.sparseLight) this.wideLight ??= [coarse("rgba16float"), coarse("rgba16float")];
-      const [rows, wide] = this.sparseLight ? this.wideLight!.map(texture => texture.createView()) : [];
-      const targets = this.temporal?.bind(device, shared, this.outputTextures, adaptive,
-        wide && { binding: wideBinding, resource: wide }) ?? this.outputTextures;
-      reflections?.bind(trace, depth, this.temporal?.velocity);
-      if (traceMotion && !reflections?.reuse)
-        trace.push({ binding: 32, resource: this.temporal!.velocity!.createView() });
-      // The shader does not read this without a lighting history.
-      if (reusesLight) trace.push({ binding: 34, resource: (this.temporal!.previousDiffuse ?? this.temporal!.velocity!).createView() });
-      if (resolveRadiance) this.radiance!.bind(device, trace, batch, uniform);
-      if (batch.traceProbes) this.probes!.bind(device, trace, filter, batch, size.x, size.y);
-      if (this.probe) trace.push({ binding: counterBinding, resource: { buffer: this.probe.buffer } });
-      for (const [i, texture] of targets.entries()) {
-        const output = texture.createView();
-        const binding = [3, 7, 8][i];
-        if (i === 1 && this.sparseLight) {
-          filter.push({ binding, resource: output });
-          continue;
-        }
-        if (resolve) {
-          this.raw[i] ??= device.createTexture({
-            size: [stats.rayWidth, stats.rayHeight],
-            format: i === 0 ? "rgba8unorm" : "rgba16float",
-            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
-          });
-          filter.push({ binding, resource: output }, { binding: binding + 2, resource: this.raw[i].createView() });
-        }
-        trace.push({ binding, resource: resolve ? this.raw[i].createView() : output });
-      }
-      if (this.colored) {
-        this.chroma.setSize(size.x, size.y, this.shadowLayers);
-        renderer.initTexture(this.chroma);
-        let target = backend.get(this.chroma).texture;
-        if (resolve) {
-          this.chromaRaw ??= device.createTexture({
-            size: [stats.rayWidth, stats.rayHeight, this.shadowLayers],
-            format: "rgba8unorm",
-            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
-          });
-          filter.push(
-            { binding: 48, resource: target.createView({ dimension: "2d-array" }) },
-            { binding: 49, resource: this.chromaRaw.createView({ dimension: "2d-array" }) }
-          );
-          target = this.chromaRaw;
-        }
-        trace.push({ binding: 48, resource: target.createView({ dimension: "2d-array" }) });
-      }
-      if (occlude) {
-        this.occlusion ??= coarse("rgba32float");
-        const target = { binding: occlusionBinding, resource: this.occlusion.createView() };
-        const light: GPUBindGroupEntry[] = [];
-        filter.push(target);
-        if (this.sparseLight) {
-          this.bounceLight ??= coarse("rgba16float");
-          const view = this.bounceLight.createView(), map = { binding: skyMapBinding, resource: sky!.createView() };
-          const widen = (pipeline: GPUComputePipeline, from: GPUTextureView, to: GPUTextureView) => device.createBindGroup({
-            layout: pipeline.getBindGroupLayout(0),
-            entries: [...shared.filter(entry => [1, 2, 4, 28].includes(entry.binding)), target,
-              { binding: 9, resource: from }, { binding: 7, resource: to }],
-          });
-          this.wideGroups = [widen(widenRows!, view, rows!), widen(widenColumns!, rows!, wide!)];
-          filter.push({ binding: 9, resource: view }, map, { binding: wideBinding, resource: wide! },
-            { binding: 32, resource: this.temporal!.velocity!.createView() });
-          light.push({ binding: 7, resource: view }, map, { binding: previousColorBinding, resource: seen!.createView() });
-        }
-        this.occlusionGroup = device.createBindGroup({
-          layout: occlude.getBindGroupLayout(0),
-          // The visibility's own bindings, except for its targets, its motion feedback and the origins of its shadow rays.
-          entries: [...trace.filter(entry => ![3, 32, 34, 48, 51, ...materials].includes(entry.binding)), target, ...light],
-        });
-      }
-      if (testCutouts) this.cutouts!.bind(device, testCutouts, stats.rayWidth, stats.rayHeight, trace, []);
-      this.repairBytes = repair?.bind(device, pipeline, size.x, size.y, trace, filter) ?? 0;
-      this.filterGroup = resolve
-        ? device.createBindGroup({ layout: resolve.getBindGroupLayout(0), entries: filter })
-        : undefined;
-      this.group = device.createBindGroup({
-        layout: pipeline.getBindGroupLayout(0),
-        entries: materials.length ? trace.filter(entry => !materials.includes(entry.binding)) : trace,
-      });
-      this.sceneVersion = rays.version;
-    }
     const encoder = device.createCommandEncoder();
     // The meter of the last frame. Without one this stays zero.
     const gain = meteredGain(renderer);
     const metered = gain && backend.get(gain)?.texture;
     if (metered) encoder.copyTextureToBuffer({ texture: metered }, { buffer: uniform, offset: gainStart * 4 }, [1, 1]);
     stats.deformationUploadBytes += this.deformations.updateFaces(encoder, this.hits);
-    const { graph, group } = this;
-    graph.beginRecording(renderer.info.frame);
-    if (stats.reflectionHistory) reflections?.record(graph);
-    this.bounce?.updateLights(graph);
-    graph.addUnsafePass("ThreeRT lighting").allowPassCulling(false).setRenderFunc(({ encoder }) => {
-      const dispatch = (p: GPUComputePipeline, group: GPUBindGroup, width: number, height: number) => {
-        const compute = encoder.beginComputePass();
-        compute.setPipeline(p);
-        compute.setBindGroup(0, group);
-        compute.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
-        compute.end();
-      };
-      stats.reflectionDenoisingBytes = this.temporal?.reflectionBytes ?? 0;
-      stats.coverageRepairBytes = this.repairBytes;
-      repair?.clear(encoder);
-      if (testCutouts) this.cutouts!.clear(encoder);
-      feedback?.encode(encoder, stats.historyFrames <= 1);
-      if (this.probe) encoder.clearBuffer(this.probe.buffer);
-      if (resolveRadiance) this.radiance!.begin(encoder, scene);
-      if (motionFirst) this.temporal!.reprojectFirst(encoder, size.x, size.y);
-      dispatch(pipeline, group, stats.rayWidth, stats.rayHeight);
-      if (testCutouts) this.cutouts!.trace(encoder, testCutouts);
-      if (occlude) dispatch(occlude, this.occlusionGroup!, this.occlusion!.width, this.occlusion!.height);
-      if (widenRows && widenColumns) for (const [i, pipeline] of [widenRows, widenColumns].entries())
-        dispatch(pipeline, this.wideGroups[i], this.occlusion!.width, this.occlusion!.height);
-      if (batch.traceHits) this.queue!.encode(encoder, batch, group, this.hits.slots, stats);
-      else {
-        this.queue?.dispose();
-        if (indirectLight) dispatch(indirectLight, group, stats.rayWidth, stats.rayHeight);
-      }
-      if (batch.traceProbes) this.probes!.encode(encoder, scene, group, size.x, size.y);
-      if (resolveRadiance) this.radiance!.resolve(encoder, group);
-      stats.radianceCacheBytes = this.radiance?.bytes ?? 0;
-      stats.screenProbeBytes = this.probes?.bytes ?? 0;
-      if (thinHorizontal && thinVertical) {
-        dispatch(thinHorizontal,this.paneHorizontal!,stats.reflectionRayWidth,stats.reflectionRayHeight);
-        dispatch(thinVertical,this.paneVertical!,stats.reflectionRayWidth,stats.reflectionRayHeight);
-      }
-      if (resolve && this.filterGroup) dispatch(resolve, this.filterGroup, size.x, size.y);
-      repair?.trace(encoder, pipeline, indirectLight);
-      this.temporal?.encode(encoder, this.outputTextures, motionFirst);
-    });
-    graph.endRecordingAndExecute(encoder);
+    this.record(scene, stats, plan, batch, feedback);
+    this.graph.endRecordingAndExecute(encoder);
     device.queue.submit([encoder.finish()]);
+  }
+
+  // The passes from the surfaces of the picture to the light on them.
+  private record(scene: THREE.Scene, stats: HybridStats, plan: FramePlan, batch: ReturnType<VisibilityPass["prepare"]>, feedback?: EmitterFeedback) {
+    const { graph, renderer, backend, gbuffer, size: { x: width, y: height }, temporal, reflections } = this;
+    const { grid } = this.samplingPlan;
+    // A joint provider receives noisy lighting and handles its own history.
+    // Half-rate tracing still needs the edge-aware expansion to render size.
+    const resolve = plan.joint && !grid.hasHalf ? undefined : batch.resolve;
+    const rayWidth = stats.rayWidth, rayHeight = stats.rayHeight;
+    graph.beginRecording(renderer.info.frame);
+    const attachment = (name: string, texture: THREE.Texture) => graph.import(name, backend.get(texture).texture);
+    const storage = (name: string, texture: THREE.Texture) => {
+      renderer.initTexture(texture);
+      return attachment(name, texture);
+    };
+    const dispatch = (kernel: Kernel, resources: Resources, width: number, height: number) =>
+      graph.addDispatch(kernel, resources, Math.ceil(width / 8), Math.ceil(height / 8));
+
+    const depth = attachment("depth", gbuffer.depthTexture!);
+    const shared: Resources = {
+      depth, normals: attachment("normals", gbuffer.texture),
+      params: graph.import("view", this.uniform),
+      movement: temporal && graph.import("movement", temporal.motion.rows.buffer!),
+      reflectionSurface: gbuffer.reflectionSurface && attachment("reflection guide", gbuffer.reflectionSurface),
+      vertexDelta: gbuffer.vertexDelta && attachment("vertex motion", gbuffer.vertexDelta),
+    };
+    const outputs = this.outputs.filter((_, i) => i !== 1 || !this.skyMap || this.sparseLight)
+      .map((texture, i) => storage(["visibility", "diffuse light", "specular light"][i], texture));
+    this.outputTextures.length = 0;
+    this.outputTextures.push(...outputs.map(output => output.resource!));
+    const motion = temporal?.reproject(graph, batch.reproject!, shared, outputs);
+    const targets = motion && temporal!.keepsLight(plan) ? temporal!.targets(graph, outputs, !!batch.filterReflections) : outputs;
+    const written = { visibility: targets[0], diffuseOut: targets[1], specularOut: targets[2] };
+    // The rays write their own grid, and the resolve expands it.
+    const traced = targets.map((target, i) => resolve ? graph.createTexture({
+      name: "traced " + outputs[i].name, width: rayWidth, height: rayHeight, format: i ? "rgba16float" : "rgba8unorm",
+    }) : target);
+
+    const { velocity } = motion ?? {};
+    if (reflections?.reuse) Object.assign(shared, reflections.record(graph, depth, velocity!, stats.reflectionHistory));
+    this.bounce?.updateLights(graph);
+    const resources: Resources = {
+      ...shared, ...this.hits.inputs(), scene: this.rays as unknown as GPUBindingResource, velocity,
+      previousDiffuse: motion && temporal!.previousDiffuse(graph, motion),
+      sources: feedback?.record(graph, stats.historyFrames <= 1),
+      shadowDelta: gbuffer.shadowDelta && attachment("shadow origins", gbuffer.shadowDelta),
+      visibility: traced[0], diffuseOut: traced[1], specularOut: traced[2],
+    };
+    if (this.scattering) {
+      this.scattered.setSize(stats.shadowRayWidth, stats.shadowRayHeight, 1);
+      resources.scattered = storage("fog light", this.scattered);
+    }
+    if (this.thinReflections) {
+      this.paneRadiance.setSize(stats.reflectionRayWidth, stats.reflectionRayHeight, 1);
+      resources.thinDepth = attachment("pane depth", this.paneGuide!.depthTexture!);
+      resources.thinGuide = attachment("pane normals", this.paneGuide!.texture);
+      resources.thinOutput = storage("pane reflections", this.paneRadiance);
+    }
+    const expansion: Resources = { ...written };
+    if (this.colored) {
+      this.chroma.setSize(width, height, this.shadowLayers);
+      expansion.chroma = resources.chroma = storage("shadow colour", this.chroma);
+      if (resolve) expansion.chromaIn = resources.chroma = graph.createTexture({
+        name: "traced shadow colour", width: rayWidth, height: rayHeight, layers: this.shadowLayers, format: "rgba8unorm",
+      });
+    }
+    // Only one of these two runs, for receivers without a sample of their own or with a cut-out before the light.
+    const repair = batch.coverageRepair ? this.repair : undefined, cutouts = batch.testCutouts && this.cutouts;
+    const receivers = resources.coverageList = repair?.begin(graph, width, height) ?? cutouts?.begin(graph, rayWidth, rayHeight);
+    if (this.probe) graph.addClear(resources.rayCounts = graph.import("ray counts", this.probe.buffer));
+    const cache = batch.resolveRadiance && this.radiance!.begin(graph, scene);
+    resources.radiance = cache;
+    const probes = batch.traceProbes && this.probes!.tables(graph, width, height);
+    Object.assign(resources, probes);
+
+    dispatch(batch.main, resources, rayWidth, rayHeight);
+    if (cutouts) cutouts.trace(graph, receivers!, resources, batch.testCutouts);
+    if (batch.occlude) Object.assign(expansion, this.recordOcclusion(scene, batch, resources, dispatch));
+    if (batch.traceHits) this.queue!.record(graph, batch, resources, this.hits.slots, stats);
+    else {
+      this.queue?.dispose();
+      if (batch.indirectLight) dispatch(batch.indirectLight, resources, rayWidth, rayHeight);
+    }
+    if (probes) this.probes!.record(graph, scene, batch, { ...resources, ...probes }, width, height);
+    if (cache) this.radiance!.resolve(graph, cache, batch, resources);
+    if (batch.thinHorizontal && batch.thinVertical) {
+      const columns = stats.reflectionRayWidth, rows = stats.reflectionRayHeight, { thinOutput } = resources;
+      const half = graph.createTexture({ name: "pane reflections by row", width: columns, height: rows, format: "rgba16float" });
+      dispatch(batch.thinHorizontal, { ...resources, thinInput: thinOutput, thinOutput: half }, columns, rows);
+      dispatch(batch.thinVertical, { ...resources, thinInput: half }, columns, rows);
+    }
+    if (resolve) dispatch(resolve, { raw: traced[0], diffuseIn: traced[1], specularIn: traced[2], ...resources, ...expansion }, width, height);
+    // The sparse pass does not write the half-rate fog and thin-reflection targets.
+    repair?.trace(graph, receivers!, { ...resources, ...expansion }, batch.main, batch.indirectLight);
+    if (targets !== outputs)
+      temporal!.accumulate(graph, batch.accumulate!, batch.filterReflections, { ...shared, wideIn: expansion.wideIn }, motion!, targets, outputs);
+    stats.reflectionDenoisingBytes = temporal?.reflectionBytes ?? 0;
+    stats.coverageRepairBytes = repair?.bytes ?? 0;
+    stats.radianceCacheBytes = this.radiance?.bytes ?? 0;
+    stats.screenProbeBytes = this.probes?.bytes ?? 0;
+  }
+
+  // Ambient occlusion on a grid of its own, and with the interleaved light also that and its wide averages.
+  private recordOcclusion(scene: THREE.Scene, batch: ReturnType<VisibilityPass["prepare"]>, resources: Resources,
+    dispatch: (kernel: Kernel, resources: Resources, width: number, height: number) => void): Resources {
+    const { graph, device, renderer, backend, size } = this;
+    const width = Math.ceil(size.x / 4), height = Math.ceil(size.y / 4);
+    const coarse = (name: string, format: GPUTextureFormat = "rgba16float") => graph.createTexture({ name, width, height, format });
+    const occlusion = coarse("occlusion", "rgba32float");
+    if (!this.sparseLight) {
+      dispatch(batch.occlude!, { ...resources, occlusionOut: occlusion }, width, height);
+      return { occlusionIn: occlusion };
+    }
+    // Still the last frame's: the camera pass comes after the rays.
+    const target = renderer.getRenderTarget();
+    let seen = target && !target.samples ? backend.get(target.texture)?.texture : undefined;
+    if (!seen || !(seen.usage & GPUTextureUsage.TEXTURE_BINDING) || seen.width !== size.x || seen.height !== size.y)
+      seen = this.unseen ??= device.createTexture({ size: [1, 1], format: "rgba16float", usage: GPUTextureUsage.TEXTURE_BINDING });
+    const environment = scene.environment!;
+    renderer.initTexture(environment);
+    const skyMap = this.skyMap!.record(graph, environment, backend.get(environment).texture);
+    const light = coarse("sparse light"), rows = coarse("sparse light by row"), wide = coarse("wide light");
+    dispatch(batch.occlude!, { ...resources, occlusionOut: occlusion, bounceOut: light, skyMap, previousColor: graph.import("last picture", seen) }, width, height);
+    dispatch(batch.widenRows!, { ...resources, occlusionIn: occlusion, diffuseIn: light, bounceOut: rows }, width, height);
+    dispatch(batch.widenColumns!, { ...resources, occlusionIn: occlusion, diffuseIn: rows, bounceOut: wide }, width, height);
+    return { occlusionIn: occlusion, diffuseIn: light, skyMap, wideIn: wide };
   }
 
   // Raster shadow maps and application overrides bind each lamp in the graph.
@@ -1626,9 +1485,7 @@ export class VisibilityPass {
     stats.diffuseBounces = this.samplingPlan.bounces;
     stats.tracedSky = (!!this.bounce || !!this.skyMap) && this.params[96] !== 0;
     if (this.particles.active) {
-      const version = this.hits.version;
       this.particles.dispatch(this.hits.prepareParticles(this.device));
-      if (version !== this.hits.version) this.group = undefined;
       stats.computedParticles = this.particles.dispatched;
       stats.particleUploadBytes = this.particles.bytes;
     }
@@ -1838,11 +1695,9 @@ export class VisibilityPass {
     this.outputTextures.length = 0;
     this.scattered.dispose();
     this.paneRadiance.dispose();
-    this.paneScratch?.destroy();
     this.paneGuide?.dispose();
     this.paneNormals.dispose();
     this.chroma.dispose();
-    this.chromaRaw?.destroy();
     this.deformations.dispose();
     this.effects.dispose();
     this.particles.dispose();
@@ -1857,10 +1712,6 @@ export class VisibilityPass {
     for (const loop of this.lightLoops.values()) loop.dispose();
     this.lightLoops.clear();
     this.uniform.destroy();
-    for (const t of this.raw) t.destroy();
-    this.occlusion?.destroy();
-    this.bounceLight?.destroy();
-    for (const t of this.wideLight ?? []) t.destroy();
     this.unseen?.destroy();
     this.skyMap?.dispose();
     this.hits.dispose();
@@ -1868,8 +1719,5 @@ export class VisibilityPass {
     this.shadowSlots = undefined;
     this.lighting = undefined;
     this.previousContext = undefined;
-    this.group = undefined;
-    this.filterGroup = undefined;
-    this.occlusionGroup = undefined;
   }
 }

@@ -1,7 +1,6 @@
 // The auxiliary history follows the radiance sample, not necessarily the
 // receiver. Keep the two log-energy estimates in one word alongside
 // deviation, age and last acceptance. Signed HDR radiance stays in FP16.
-export const reflectionStateBinding = 91;
 
 export const reflectionMoments = /* wgsl */ `
 struct ReflectionMoments {
@@ -95,8 +94,8 @@ fn reflectionBaseWeight(count: f32, reconstructed: bool, stable: f32, supported:
 export const reflectionTemporal = /* wgsl */ `
 ${reflectionMoments}
 ${reflectionWeights}
-@group(0) @binding(${reflectionStateBinding}) var oldMoments: texture_2d<u32>;
-@group(0) @binding(${reflectionStateBinding+1}) var newMoments: texture_storage_2d<r32uint,write>;
+@group(0) var oldMoments: texture_2d<u32>;
+@group(0) var newMoments: texture_storage_2d<r32uint,write>;
 
 struct ReflectionHistory {
   color: vec4f,

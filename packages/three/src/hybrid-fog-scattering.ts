@@ -10,7 +10,6 @@ export interface FogScattering {
   anisotropy?: number;
 }
 
-export const scatterBinding = 86;
 export function writeScattering(scene: THREE.Scene, params: Float32Array, offset: number): boolean {
   const field = scene.userData.threeRTFogScattering as FogScattering | undefined;
   if (!(scene.fog instanceof THREE.FogExp2) || !field) return false;
@@ -24,7 +23,7 @@ export function writeScattering(scene: THREE.Scene, params: Float32Array, offset
 }
 
 export const scatterWGSL = /* wgsl */ `
-@group(0) @binding(${scatterBinding}) var scattered: texture_storage_2d<rgba16float,write>;
+@group(0) var scattered: texture_storage_2d<rgba16float,write>;
 
 // Sample in angle about the light. For inverse square sources, dt/r²
 // becomes d(theta)/h. This concentrates the finite samples close to the

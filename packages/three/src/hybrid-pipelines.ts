@@ -1,7 +1,8 @@
 /// <reference types="@webgpu/types" />
 
 import { radianceEntries, type RadianceEntry } from "./hybrid-radiance.ts";
-import { probeEntries, tracesProbes, type ProbeEntry } from "./hybrid-probes.ts";
+import { probeEntries, type ProbeEntry } from "./hybrid-probes.ts";
+import { Shader, type Kernel } from "./hybrid-shader.ts";
 import type { RayScene } from "./three-compat.ts";
 
 export type PipelineSource = "render" | "compileAsync" | "cache";
@@ -11,8 +12,8 @@ type ViewEntry = "filterReflections" | "main" | "resolve" | "reproject" | "accum
 type Entry = HitEntry | ViewEntry;
 type ViewSource = {
   code: string;
-  traceLayout?: GPUPipelineLayout;
-  hitLayout?: GPUPipelineLayout;
+  /** The hits wait in a queue and are shaded by material. */
+  materialBinning?: boolean;
   /** The indirect light has a dispatch of its own. */
   split?: boolean;
   radianceCache?: boolean;
@@ -32,12 +33,8 @@ function snapshot(source: Source): ViewSource {
   return typeof view === "string" ? { code: view } : view;
 }
 
-function shader(view: ViewSource) {
-  return { label: "ThreeRT visibility", code: view.code };
-}
-
-export type HitBatch = Record<HitEntry | "indirectLight", GPUComputePipeline>;
-type Batch = Partial<Record<ViewEntry, GPUComputePipeline>> & { main: GPUComputePipeline } &
+export type HitBatch = Record<HitEntry | "indirectLight", Kernel>;
+type Batch = Partial<Record<ViewEntry, Kernel>> & { main: Kernel } &
   (HitBatch | { traceHits?: undefined });
 type Job = { key: string; promise: Promise<void>; result?: Batch };
 const labels: Record<Entry, string> = {
@@ -85,7 +82,6 @@ const labels: Record<Entry, string> = {
 
 // A transient effect or alternate view can disappear and reappear. Keep a
 // small set of recent variants in addition to a pending explicit compile.
-// Switching between cached variants must still replace the bind groups.
 export class VisibilityPipelines {
   private readonly device: GPUDevice;
   private readonly prepareShader: RayScene["prepareShader"];
@@ -105,31 +101,23 @@ export class VisibilityPipelines {
     if (temporal?.accumulateLighting) this.entries.push("accumulate");
   }
 
-  private descriptors(view: ViewSource, module = this.device.createShaderModule(shader(view)),
-    cutouts = view.cutouts ? this.device.createShaderModule(shader({ code: view.cutouts })) : undefined) {
-    const { traceLayout, hitLayout, radianceCache } = view;
-    // Queue the expensive indirect entry last. Resolve and the temporal
-    // passes keep their own inferred layouts in either variant.
-    const entry = (entryPoint: Entry, layout: GPUPipelineLayout | "auto" = "auto"): GPUComputePipelineDescriptor => ({
-      label: "ThreeRT " + labels[entryPoint],
-      layout,
-      compute: { module, entryPoint },
-    });
-    const descriptors = this.entries.map(name => entry(name, name === "main" ? traceLayout : undefined));
-    if (radianceCache) for (const name of radianceEntries) descriptors.push(entry(name, name === "gatherLight" ? traceLayout : undefined));
-    if (view.probes) for (const name of probeEntries) descriptors.push(entry(name, tracesProbes(name) ? traceLayout : undefined));
-    if (cutouts) descriptors.push({ label: "ThreeRT cutouts", layout: "auto", compute: { module: cutouts, entryPoint: "testCutouts" } });
-    if (view.occlusion) descriptors.push(entry("occlude"));
-    if (view.sparseLight) descriptors.push(entry("widenRows"), entry("widenColumns"));
-    if (view.reflectionDenoising) descriptors.push(entry("filterReflections"));
-    if (view.thin) descriptors.push(entry("thinHorizontal"), entry("thinVertical"));
-    if (hitLayout) for (const name of hitEntries) descriptors.push(entry(name, hitLayout));
-    if (view.split) descriptors.push(entry("indirectLight", hitLayout ?? traceLayout));
-    return descriptors;
-  }
-
-  private batch(descriptors: GPUComputePipelineDescriptor[], pipelines: GPUComputePipeline[]) {
-    return Object.fromEntries(descriptors.map((d, i) => [d.compute.entryPoint!, pipelines[i]])) as Batch;
+  private batch(view: ViewSource) {
+    const shader = new Shader("ThreeRT visibility", view.code);
+    const names: Entry[] = [...this.entries];
+    if (view.radianceCache) names.push(...radianceEntries);
+    if (view.probes) names.push(...probeEntries);
+    if (view.occlusion) names.push("occlude");
+    if (view.sparseLight) names.push("widenRows", "widenColumns");
+    if (view.reflectionDenoising) names.push("filterReflections");
+    if (view.thin) names.push("thinHorizontal", "thinVertical");
+    // Queue the expensive indirect entry last.
+    if (view.materialBinning) names.push(...hitEntries);
+    if (view.split) names.push("indirectLight");
+    const batch = Object.fromEntries(names.map(name => [name, shader.kernel(name, "ThreeRT " + labels[name])])) as Batch;
+    if (!view.cutouts) return { batch, shaders: [shader] };
+    const cutouts = new Shader("ThreeRT visibility", view.cutouts);
+    batch.testCutouts = cutouts.kernel("testCutouts", "ThreeRT " + labels.testCutouts);
+    return { batch, shaders: [shader, cutouts] };
   }
 
   async compileAsync(key: string, code: Source) {
@@ -137,21 +125,19 @@ export class VisibilityPipelines {
     if (this.active?.key === key || this.recent.has(key)) return;
     if (this.next?.key === key) return this.next.promise;
     if (this.deferred?.failed && this.deferred.key === key) this.deferred = undefined;
-    // Snapshot code and layouts before yielding. The next gather can reuse
+    // Snapshot the code before yielding. The next gather can reuse
     // every input table while the worker validates this module.
     const view = snapshot(code);
     const build = async () => {
-      let module: GPUShaderModule | undefined, cutouts: GPUShaderModule | undefined;
+      const { batch, shaders } = this.batch(view);
       if (this.prepareShader) {
-        [module, cutouts] = await Promise.all([this.prepareShader(shader(view)),
-          view.cutouts ? this.prepareShader(shader({ code: view.cutouts })) : undefined]);
+        const modules = await Promise.all(shaders.map(({ label, code }) => this.prepareShader!({ label, code })));
         if (this.next !== job) return;
+        for (const [i, shader] of shaders.entries()) shader.useModule(this.device, modules[i]);
       }
-      const descriptors = this.descriptors(view, module, cutouts);
-      const pipelines = await Promise.all(descriptors.map(async descriptor => this.device.createComputePipelineAsync
-        ? this.device.createComputePipelineAsync(descriptor) : this.device.createComputePipeline(descriptor)));
+      await Promise.all(Object.values(batch).map(kernel => kernel.compileAsync(this.device)));
       // An intervening draw, disposal or newer compile request wins.
-      if (this.next === job) job.result = this.batch(descriptors, pipelines);
+      if (this.next === job) job.result = batch;
     };
     const job: Job = {
       key,
@@ -209,8 +195,8 @@ export class VisibilityPipelines {
     const ready = this.next?.key === key ? this.next.result : undefined;
     let batch = cached ?? ready;
     if (!batch) {
-      const descriptors = this.descriptors(snapshot(code));
-      batch = this.batch(descriptors, descriptors.map(d => this.device.createComputePipeline(d)));
+      ({ batch } = this.batch(snapshot(code)));
+      for (const kernel of Object.values(batch)) kernel.pipeline(this.device);
     }
     if (this.next?.key === key) this.next = undefined;
     if (cached) this.recent.delete(key);

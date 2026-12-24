@@ -4,20 +4,21 @@ import * as T from "three/webgpu";
 import { RenderGraph } from "../../packages/three/src/hybrid-graph.ts";
 import { lightWalkWGSL } from "../../packages/three/src/hybrid-light-grid.ts";
 import { lightListsWGSL, MaterialLights } from "../../packages/three/src/hybrid-lights.ts";
+import { Shader } from "../../packages/three/src/hybrid-shader.ts";
 import { localFalloff } from "../../packages/three/src/hybrid-volumes.ts";
 
 declare const __threertGpuCanvas: HTMLCanvasElement;
 declare const __native: { sys: { exit(code: number): void } };
 
 const points = 1 << 16;
-const checkWGSL = /* wgsl */ `
+const checkGrid = new Shader("light grid check", /* wgsl */ `
 ${lightListsWGSL}
 ${localFalloff}
 ${lightWalkWGSL(true)}
-@group(0) @binding(0) var<storage, read> points: array<vec4f>;
+@group(0) var<storage, read> points: array<vec4f>;
 // The share of the light that the cell leaves out, the lights it lists, the
 // lights that arrive, and whether the order is wrong or a sky light is missing.
-@group(0) @binding(1) var<storage, read_write> results: array<vec4f>;
+@group(0) var<storage, read_write> results: array<vec4f>;
 
 @compute @workgroup_size(64) fn check(@builtin(global_invocation_id) id: vec3u) {
   let p = points[id.x].xyz;
@@ -50,7 +51,7 @@ ${lightWalkWGSL(true)}
   }
   if (next != NO_LIGHT) { wrong = 1.0; }
   results[id.x] = vec4f(missed / max(total, 1e-30), listed, arriving, wrong);
-}`;
+}`).kernel("check");
 
 let seed = 7;
 const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
@@ -73,7 +74,7 @@ function sceneLights({ count, size, range, center = new T.Vector3() }: Scene) {
   });
 }
 
-async function check(device: GPUDevice, pipeline: GPUComputePipeline, scene: Scene) {
+async function check(device: GPUDevice, scene: Scene) {
   const lists = new MaterialLights();
   const camera = new T.PerspectiveCamera();
   camera.position.copy(scene.eye);
@@ -101,15 +102,9 @@ async function check(device: GPUDevice, pipeline: GPUComputePipeline, scene: Sce
   const encoder = device.createCommandEncoder(), graph = new RenderGraph(device);
   graph.beginRecording(0);
   lists.updateGrid(graph);
+  graph.addDispatch(checkGrid, { points: input, results: graph.import("results", output),
+    materialLights: graph.import("lights", lists.rows.buffer!) }, points / 64);
   graph.endRecordingAndExecute(encoder);
-  const pass = encoder.beginComputePass();
-  pass.setPipeline(pipeline);
-  pass.setBindGroup(0, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
-    { binding: 0, resource: { buffer: input } }, { binding: 1, resource: { buffer: output } },
-    { binding: 52, resource: { buffer: lists.rows.buffer! } },
-  ] }));
-  pass.dispatchWorkgroups(points / 64);
-  pass.end();
   encoder.copyBufferToBuffer(output, 0, read, 0, data.byteLength);
   device.queue.submit([encoder.finish()]);
   await read.mapAsync(GPUMapMode.READ);
@@ -132,8 +127,6 @@ async function main() {
   const renderer = new T.WebGPURenderer({ canvas: __threertGpuCanvas, antialias: false });
   await renderer.init();
   const { device } = renderer.backend as unknown as { device: GPUDevice };
-  const module = device.createShaderModule({ code: checkWGSL });
-  const pipeline = device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: "check" } });
   const street = (i: number) => 4 + i % 11;
   const scenes: Scene[] = [
     { name: "one light", count: 1, size: 10, range: () => 5, eye: new T.Vector3(1, 2, 3) },
@@ -146,7 +139,7 @@ async function main() {
     { name: "one far away", count: 100, size: 120, range: i => i === 50 ? Infinity : street(i), eye: new T.Vector3(-9e4, 5, 0) },
     { name: "mixed", count: 300, size: 200, range: i => i % 5 ? street(i) : 0, eye: new T.Vector3(20, 2, 0) },
   ];
-  for (const scene of scenes) await check(device, pipeline, scene);
+  for (const scene of scenes) await check(device, scene);
   console.log("light grid checks passed");
   __native.sys.exit(0);
 }

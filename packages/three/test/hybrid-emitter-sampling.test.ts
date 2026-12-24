@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import * as T from "three/webgpu";
+import { RenderGraph } from "../src/hybrid-graph.ts";
 import { EmitterFeedback } from "../src/hybrid-emitter-feedback.ts";
 import { emitterCapacity, emitterFloats, ReflectionEmitters } from "../src/hybrid-emitter-sampling.ts";
 
@@ -137,9 +138,9 @@ test("welds unindexed seams but preserves every disconnected piece in the hit lo
 });
 
 test("slot order, moving emitters, removals, resets and slot reuse preserve only valid scores", t => {
-  if (!("GPUBufferUsage" in globalThis)) {
-    Reflect.set(globalThis, "GPUBufferUsage", { STORAGE: 128, COPY_DST: 8 });
-    t.after(() => { Reflect.deleteProperty(globalThis, "GPUBufferUsage"); });
+  for (const [key, value] of Object.entries({ GPUBufferUsage: { STORAGE: 128, COPY_DST: 8 }, GPUShaderStage: { COMPUTE: 4 } })) if (!(key in globalThis)) {
+    Reflect.set(globalThis, key, value);
+    t.after(() => { Reflect.deleteProperty(globalThis, key); });
   }
   let table = new Uint32Array(), bytes = 0, releases = 0, ranked = 0;
   const clears: number[] = [];
@@ -155,7 +156,9 @@ test("slot order, moving emitters, removals, resets and slot reuse preserve only
       },
     },
     createShaderModule() { return {}; },
-    createComputePipeline() { return { getBindGroupLayout: () => ({}) }; },
+    createComputePipeline() { return {}; },
+    createBindGroupLayout() { return {}; },
+    createPipelineLayout() { return {}; },
     createBindGroup() { return {}; },
   } as unknown as GPUDevice;
   const encoder = {
@@ -168,6 +171,7 @@ test("slot order, moving emitters, removals, resets and slot reuse preserve only
       dispatchWorkgroups() { ranked++; },
     }),
   } as unknown as GPUCommandEncoder;
+  const graph = new RenderGraph(device);
   const { emitters, data, feedback } = proposals();
   const geometry = new T.PlaneGeometry();
   const list = Array.from({ length: 18 }, (_, i) => {
@@ -182,7 +186,9 @@ test("slot order, moving emitters, removals, resets and slot reuse preserve only
       emitters.place(emitters.prepare(geometry, 2, 1, 0, 6)!, object, 0, slot);
     feedback.end();
     assert.equal(feedback.prepare(device, data), bytes);
-    feedback.encode(encoder, reset);
+    graph.beginRecording(1);
+    feedback.record(graph, reset);
+    graph.endRecordingAndExecute(encoder);
     return bytes;
   }
   assert.ok(render(list) > 0);

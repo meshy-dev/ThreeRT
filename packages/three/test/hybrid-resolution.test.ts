@@ -153,7 +153,7 @@ test("a budget step transfers valid history but cuts and output resizes restart 
   const gbuffer = normalTarget();
   const pass = new Reconstruction(renderer, {} as GPUDevice, native, () => ({} as GPUTexture),
     {targetFps:60,upscaler:"fsr",renderScale:0.75});
-  const temporal = new TemporalFilter(12);
+  const temporal = new TemporalFilter({} as GPUDevice, 12);
   const stats = emptyStats();
   const scene = new THREE.Scene();
   const params = new Float32Array(256);
@@ -279,7 +279,7 @@ test("a joint provider that gives up leaves the view moving but no light to blen
   const pass = new Reconstruction(renderer, {} as GPUDevice, native, () => ({} as GPUTexture), { denoiser: "dlss-rr" });
   // Our own upscale needs a real device.
   Object.assign(pass, { upscale: { resolve() {}, dispose() {} } });
-  const temporal = new TemporalFilter(12);
+  const temporal = new TemporalFilter({} as GPUDevice, 12);
   const scene = new THREE.Scene();
   const params = new Float32Array(256);
   const frame = () => {
@@ -312,7 +312,7 @@ test("joint denoisers receive the shading lobe independently of geometry and mot
   for (const method of ["dlss-rr", "metalfx-denoised", "dlss"] as const) {
     const joint = method !== "dlss";
     const status = { method, reason: null, input: [320,200] as [number,number] };
-    const temporal = new TemporalFilter(12);
+    const temporal = new TemporalFilter({} as GPUDevice, 12);
     const expected: (THREE.Texture | undefined)[] = [];
     const native: ReconstructionAPI = {
       hasOidn: false, denoiseHdr: () => false, prepareReconstruction: () => status,

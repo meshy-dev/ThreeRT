@@ -12,24 +12,22 @@
 // wall under the sun and the sky. No material code is needed, which is what
 // makes indirect light slow on a mobile GPU.
 import type * as THREE from "three/webgpu";
+import type { RenderGraph } from "./hybrid-graph.ts";
+import { Shader } from "./hybrid-shader.ts";
 
-export const occlusionBinding = 92;
-export const previousColorBinding = 36;
-export const skyMapBinding = 37;
-export const wideBinding = 94;
 const SKY_WIDTH = 64, SKY_HEIGHT = 32;
 
 // Pixel of a 4×4 block: the 2×2 block turns every frame, the pixel inside it
 // once more every four frames, so sixteen frames visit all of them.
 export const occlusionWGSL = (light: boolean) => /* wgsl */ `
-@group(0) @binding(${occlusionBinding}) var occlusionOut: texture_storage_2d<rgba32float, write>;
-@group(0) @binding(${occlusionBinding}) var occlusionIn: texture_2d<f32>;
+@group(0) var occlusionOut: texture_storage_2d<rgba32float, write>;
+@group(0) var occlusionIn: texture_2d<f32>;
 ${light ? `
-@group(0) @binding(7) var bounceOut: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(7) var diffuseOut: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(9) var diffuseIn: texture_2d<f32>;
-@group(0) @binding(${previousColorBinding}) var previousColor: texture_2d<f32>;
-@group(0) @binding(${skyMapBinding}) var skyMap: texture_2d<f32>;
+@group(0) var bounceOut: texture_storage_2d<rgba16float, write>;
+@group(0) var diffuseOut: texture_storage_2d<rgba16float, write>;
+@group(0) var diffuseIn: texture_2d<f32>;
+@group(0) var previousColor: texture_2d<f32>;
+@group(0) var skyMap: texture_2d<f32>;
 
 fn skyAt(d: vec3f) -> vec3f {
   let l = (params.envBasis * d).xyz;
@@ -138,7 +136,7 @@ ${light ? `
 // The light around a sample, from about a hundred rays that landed on the same surface: along the rows of the grid,
 // then along its columns. Nine rays are enough for a pixel that has seen sixteen frames. One that has just come into
 // the picture takes this, or a single bright ray would be a square on a dark wall. rgb = light, a = share of sky.
-@group(0) @binding(${wideBinding}) var wideIn: texture_2d<f32>;
+@group(0) var wideIn: texture_2d<f32>;
 fn widen(cell: vec2i, axis: vec2i, first: bool) -> vec4f {
   let here = textureLoad(occlusionIn, cell, 0);
   if (here.w < 0.0) { return vec4f(0); }
@@ -242,9 +240,9 @@ export const bounceHistoryWGSL = /* wgsl */ `{
 
 // Averages of the environment map, large enough for a cosine lobe and small
 // enough that one ray's texel stands for its surroundings.
-const reduceWGSL = /* wgsl */ `
-@group(0) @binding(0) var source: texture_2d<f32>;
-@group(0) @binding(1) var target_: texture_storage_2d<rgba16float, write>;
+const reduction = new Shader("ThreeRT sky", /* wgsl */ `
+@group(0) var source: texture_2d<f32>;
+@group(0) var target_: texture_storage_2d<rgba16float, write>;
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
   let size = vec2f(textureDimensions(source));
@@ -257,11 +255,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   }
   textureStore(target_, id.xy, vec4f(sum / 64.0, 1));
 }
-`;
+`);
 
 export class SkyMap {
   private readonly device: GPUDevice;
-  private pipeline?: GPUComputePipeline;
   private source?: GPUTexture;
   private version = -1;
   private map?: GPUTexture;
@@ -273,29 +270,18 @@ export class SkyMap {
     return !!env && !(env as THREE.CubeTexture).isCubeTexture && equirect.includes(env.mapping);
   }
 
-  update(env: THREE.Texture, texture: GPUTexture) {
+  record(graph: RenderGraph, env: THREE.Texture, texture: GPUTexture) {
     const { device } = this;
     this.map ??= device.createTexture({
       label: "ThreeRT sky", size: [SKY_WIDTH, SKY_HEIGHT], format: "rgba16float",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
     });
-    if (this.source === texture && this.version === env.version) return this.map;
+    const map = graph.import("sky", this.map);
+    if (this.source === texture && this.version === env.version) return map;
     this.source = texture;
     this.version = env.version;
-    this.pipeline ??= device.createComputePipeline({
-      label: "ThreeRT sky", layout: "auto",
-      compute: { module: device.createShaderModule({ label: "ThreeRT sky", code: reduceWGSL }), entryPoint: "main" },
-    });
-    const encoder = device.createCommandEncoder(), pass = encoder.beginComputePass();
-    pass.setPipeline(this.pipeline);
-    pass.setBindGroup(0, device.createBindGroup({ layout: this.pipeline.getBindGroupLayout(0), entries: [
-      { binding: 0, resource: texture.createView({ baseMipLevel: 0, mipLevelCount: 1 }) },
-      { binding: 1, resource: this.map.createView() },
-    ] }));
-    pass.dispatchWorkgroups(SKY_WIDTH / 8, SKY_HEIGHT / 8);
-    pass.end();
-    device.queue.submit([encoder.finish()]);
-    return this.map;
+    graph.addDispatch(reduction.kernel("main"), { source: graph.import("environment", texture), target_: map }, SKY_WIDTH / 8, SKY_HEIGHT / 8);
+    return map;
   }
 
   dispose() {

@@ -6,7 +6,7 @@ import { EmissionHistory, writeEnvironmentTint } from "../src/hybrid-light-histo
 import { TemporalFilter } from "../src/hybrid-temporal.ts";
 
 function view(tracedSky = false) {
-  const filter = new TemporalFilter(12);
+  const filter = new TemporalFilter({} as GPUDevice, 12);
   const scene = new T.Scene();
   const camera = new T.PerspectiveCamera();
   const params = new Float32Array(152);

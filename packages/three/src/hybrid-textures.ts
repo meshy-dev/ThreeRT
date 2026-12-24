@@ -107,6 +107,6 @@ export class HitTextureArray {
     this.encoder = undefined;
   }
 
-  view() { return this.array!.createView({ dimension: "2d-array" }); }
+  get texture() { return this.array; }
   dispose() { this.array?.destroy(); this.pages.clear(); this.active.clear(); }
 }

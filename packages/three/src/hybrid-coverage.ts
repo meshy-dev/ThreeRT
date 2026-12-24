@@ -1,15 +1,17 @@
 /// <reference types="@webgpu/types" />
+import type { Handle, RenderGraph, Resources } from "./hybrid-graph.ts";
+import type { Kernel } from "./hybrid-shader.ts";
+
 // Missing half-rate receivers are identified by their spatial filter, before
 // any colour history can hide them. Reuse the original ray pipelines with
 // full-size outputs. The GPU packs work independently of scene or material.
-export const repairBinding = 69;
 
 export const coverageWGSL = /* wgsl */ `
 struct CoverageList {
   groupsX: atomic<u32>, groupsY: atomic<u32>, count: atomic<u32>,
   pixels: array<u32>,
 }
-@group(0) @binding(${repairBinding}) var<storage,read_write> coverageList: CoverageList;
+@group(0) var<storage,read_write> coverageList: CoverageList;
 
 fn requestCoverage(p: vec2i, size: vec2u) {
   let index = atomicAdd(&coverageList.count,1u);
@@ -47,55 +49,46 @@ export function coverageStart(output: string, mixed = false) {
 }
 
 export class CoverageRepair {
+  private readonly device: GPUDevice;
   private list?: GPUBuffer;
   private args?: GPUBuffer;
-  private group?: GPUBindGroup;
 
-  bind(device: GPUDevice, pipeline: GPUComputePipeline, width: number, height: number,
-    trace: GPUBindGroupEntry[], filter: GPUBindGroupEntry[]) {
-    const limits = device.limits;
-    const bytes = Math.min((width * height + 3) * 4, limits.maxStorageBufferBindingSize, limits.maxBufferSize);
-    if (!this.list || this.list.size !== bytes) {
+  constructor(device: GPUDevice) {
+    this.device = device;
+  }
+
+  /** The empty list, for the pass that finds the receivers. */
+  begin(graph: RenderGraph, width: number, height: number) {
+    const { device } = this, { limits } = device;
+    const size = Math.min((width * height + 3) * 4, limits.maxStorageBufferBindingSize, limits.maxBufferSize);
+    if (this.list?.size !== size) {
       this.list?.destroy();
-      this.list = device.createBuffer({label:"Uncovered receivers", size:bytes,
-        usage:GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC});
+      this.list = device.createBuffer({ label: "Uncovered receivers", size,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
     }
     if (!this.args) {
-      this.args = device.createBuffer({label:"Coverage dispatch",size:12,usage:GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST});
-      device.queue.writeBuffer(this.args,0,new Uint32Array([0,0,1]));
+      this.args = device.createBuffer({ label: "Coverage dispatch", size: 12, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST });
+      device.queue.writeBuffer(this.args, 0, new Uint32Array([0, 0, 1]));
     }
-    const queue = {binding:repairBinding,resource:{buffer:this.list}};
-    trace.push(queue);
-    filter.push(queue);
-    // Only the resolved opaque attachments differ. The sparse pass does
-    // not write the half-rate fog and thin-reflection targets.
-    const full = trace.map(entry => filter.find(f=>f.binding===entry.binding) ?? entry);
-    this.group = device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:full});
-    return bytes + 12;
+    const list = graph.import("uncovered receivers", this.list);
+    graph.addClear(list, 0, 12);
+    return list;
   }
 
-  clear(encoder: GPUCommandEncoder) {
-    encoder.clearBuffer(this.list!,0,12);
+  get bytes() {
+    return this.list ? this.list.size + 12 : 0;
   }
 
-  trace(encoder: GPUCommandEncoder, main: GPUComputePipeline, indirectLight?: GPUComputePipeline) {
+  trace(graph: RenderGraph, list: Handle<GPUBuffer>, resources: Resources, ...kernels: (Kernel | undefined)[]) {
     // Argument buffers may not alias read/write storage in the same pass.
-    encoder.copyBufferToBuffer(this.list!,0,this.args!,0,8);
-    const compute = encoder.beginComputePass();
-    compute.setPipeline(main);
-    compute.setBindGroup(0,this.group!);
-    compute.dispatchWorkgroupsIndirect(this.args!,0);
-    if (indirectLight) {
-      compute.setPipeline(indirectLight);
-      compute.dispatchWorkgroupsIndirect(this.args!,0);
-    }
-    compute.end();
+    const args = graph.import("coverage dispatch", this.args!);
+    graph.addBufferCopy(list, 0, args, 8);
+    for (const kernel of kernels) if (kernel) graph.addDispatchIndirect(kernel, resources, args);
   }
 
   dispose() {
     this.list?.destroy();
     this.args?.destroy();
     this.list = this.args = undefined;
-    this.group = undefined;
   }
 }

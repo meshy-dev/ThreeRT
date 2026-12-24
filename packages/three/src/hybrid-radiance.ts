@@ -1,9 +1,11 @@
 /// <reference types="@webgpu/types" />
 import { record } from "./hybrid-counters.ts";
+import type { Handle, RenderGraph, Resources } from "./hybrid-graph.ts";
 import type { HybridStats } from "./hybrid-options.ts";
+import type { Kernel } from "./hybrid-shader.ts";
 
 // Volume textures end at 68. The vertex motion texture occupies 72.
-export const radianceBinding = 71;
+
 const cells = 1 << 18;
 const threads = 64;
 // A part of the cells is renewed each frame. For the light that arrives a cell
@@ -24,11 +26,15 @@ export type RadianceEntry = typeof radianceEntries[number];
 // The shader library supplies the same keying and quantization functions as
 // the path tracer.
 export class RadianceCache {
+  private readonly device: GPUDevice;
   private buffer?: GPUBuffer;
   private indirect?: GPUBuffer;
-  private passes: [GPUComputePipeline, GPUBindGroup | undefined][] = [];
   // The scene whose light the cells hold. They follow every change in it.
   private world?: object;
+
+  constructor(device: GPUDevice) {
+    this.device = device;
+  }
 
   blocker(temporal: boolean, buffers: number, limits: GPUSupportedLimits): HybridStats["radianceCacheReason"] {
     if (!temporal) return "temporal-required";
@@ -41,50 +47,36 @@ export class RadianceCache {
     return null;
   }
 
-  bind(device: GPUDevice, trace: GPUBindGroupEntry[], batch: Partial<Record<RadianceEntry, GPUComputePipeline>>, uniform: GPUBuffer) {
-    this.buffer ??= device.createBuffer({
-      label: "ThreeRT radiance cache",
-      size: radianceBytes,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-    });
-    this.indirect ??= device.createBuffer({ size: 12, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST });
-    const entry = { binding: radianceBinding, resource: { buffer: this.buffer } };
-    trace.push(entry);
-    const params = { binding: 4, resource: { buffer: uniform } };
-    this.passes = radianceEntries.map((name): [GPUComputePipeline, GPUBindGroup | undefined] => {
-      const pipeline = batch[name]!;
-      if (name === "gatherLight") return [pipeline, undefined];
-      const entries = name === "resolveRadiance" ? [entry, params, trace.find(e => e.binding === 1)!] : [entry];
-      return [pipeline, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries })];
-    });
-  }
-
   invalidate() {
     this.world = undefined;
   }
 
-  begin(encoder: GPUCommandEncoder, scene: object) {
-    if (this.world !== scene) encoder.clearBuffer(this.buffer!);
+  /** The table, with the light that the last frames left in it. */
+  begin(graph: RenderGraph, scene: object) {
+    this.buffer ??= this.device.createBuffer({
+      label: "ThreeRT radiance cache",
+      size: radianceBytes,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    });
+    this.indirect ??= this.device.createBuffer({ size: 12, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST });
+    const table = graph.import("radiance cache", this.buffer);
+    if (this.world !== scene) graph.addClear(table);
     this.world = scene;
+    return table;
   }
 
   /** Rays from the cells see the same scene as the rays of the picture. */
-  resolve(encoder: GPUCommandEncoder, scene: GPUBindGroup) {
-    encoder.clearBuffer(this.buffer!, radianceBytes - planBytes, headBytes);
-    let compute = encoder.beginComputePass();
-    for (const [pipeline, group] of this.passes) {
-      if (!group) {
+  resolve(graph: RenderGraph, table: Handle<GPUBuffer>, kernels: Partial<Record<RadianceEntry, Kernel>>, resources: Resources) {
+    const plan = radianceBytes - planBytes, rays = graph.import("radiance rays", this.indirect!);
+    graph.addClear(table, plan, headBytes);
+    for (const name of radianceEntries) {
+      if (name !== "gatherLight") graph.addDispatch(kernels[name]!, resources, cells / threads);
+      else {
         // Indirect arguments must not alias a writable storage binding.
-        compute.end();
-        encoder.copyBufferToBuffer(this.buffer!, radianceBytes - planBytes, this.indirect!, 0, 12);
-        compute = encoder.beginComputePass();
+        graph.addBufferCopy(table, plan, rays, 12);
+        graph.addDispatchIndirect(kernels[name]!, resources, rays);
       }
-      compute.setPipeline(pipeline);
-      compute.setBindGroup(0, group ?? scene);
-      if (group) compute.dispatchWorkgroups(cells / threads);
-      else compute.dispatchWorkgroupsIndirect(this.indirect!, 0);
     }
-    compute.end();
   }
 
   get bytes() {
@@ -136,7 +128,7 @@ struct RadianceTable {
   buckets: array<atomic<u32>, ${2 * buckets}>,
   queue: array<u32, ${gatherCells + lampCells}>,
 }
-@group(0) @binding(${radianceBinding}) var<storage,read_write> radiance: RadianceTable;
+@group(0) var<storage,read_write> radiance: RadianceTable;
 const NO_CELL = 0xffffffffu;
 const RADIANCE_CEILING = 64.0;
 // What rays leave at a cell: that the picture asks for it, that a mirror does,

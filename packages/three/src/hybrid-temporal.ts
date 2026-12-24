@@ -1,5 +1,5 @@
 import { bounceHistoryWGSL } from "./hybrid-occlusion.ts";
-import { reflectionSpatial, reflectionStateBinding, reflectionTemporal } from "./hybrid-reflection-filter.ts";
+import { reflectionSpatial, reflectionTemporal } from "./hybrid-reflection-filter.ts";
 import { readReflectionDebug, type ReflectionDebugGrid, type ReflectionDebugView } from "./hybrid-reflection-debug.ts";
 import { resizeHistory } from "./hybrid-regrid.ts";
 // Reprojection data for a view. The prepass writes octahedral world normals
@@ -11,6 +11,8 @@ import { classifyHistory, historyCoordinates, reflectionHistory } from "./hybrid
 import { skyMotionControl } from "./hybrid-environment.ts";
 import { SkyHistory, skyMotionWGSL } from "./hybrid-sky-motion.ts";
 import { directPlan, type FramePlan } from "./hybrid-frame-plan.ts";
+import type { Handle, RenderGraph, Resources } from "./hybrid-graph.ts";
+import type { Kernel } from "./hybrid-shader.ts";
 import { historyControl, LightRegions, MotionRegions, regionFloats, regionStart, regionWGSL } from "./hybrid-relight.ts";
 import { LightHistory } from "./hybrid-light-history.ts";
 import { packNormal, packReceiver, unpackReceiver, zeroReflection } from "./hybrid-receiver.ts";
@@ -529,7 +531,7 @@ export class MotionTable {
 
 export const decodeMotion = /* wgsl */ `
 struct PackedMovement { x: vec4f, y: vec4f, z: vec4f, info: vec4f }
-@group(0) @binding(28) var<storage,read> movement: array<PackedMovement>;
+@group(0) var<storage,read> movement: array<PackedMovement>;
 struct Movement { x: vec4f, y: vec4f, z: vec4f, info: vec4f, skipReflection: bool, lightUse: u32 }
 ${unpackReceiver}
 
@@ -556,7 +558,6 @@ fn receiverUse(p: vec2i) -> u32 { return movementAt(textureLoad(normals,p,0)).li
 // Read history only from the surface visible at the reprojected point.
 // The integer guide preserves the previous device depth and identity exactly.
 // motion.xy is current-to-previous displacement in render pixels (no jitter).
-export const motionBinding = 72;
 type TemporalOptions = {
   bounce: boolean;
   adaptive: boolean;
@@ -574,14 +575,14 @@ export const temporalWGSL = ({
 }: TemporalOptions) => /* wgsl */ `
 ${historyCoordinates}
 ${skyMotionWGSL}
-${deformed ? `@group(0) @binding(${motionBinding}) var vertexDelta: texture_2d<f32>;` : ""}
+${deformed ? `@group(0) var vertexDelta: texture_2d<f32>;` : ""}
 fn previousPose(p:vec2i, world:vec3f) -> vec4f {
   return vec4f(world${deformed ? " + textureLoad(vertexDelta,p,0).xyz" : ""},1);
 }
 ${regionWGSL}
-@group(0) @binding(29) var oldGuide: texture_2d<u32>;
-@group(0) @binding(30) var newGuide: texture_storage_2d<rgba32uint, write>;
-@group(0) @binding(31) var velocityOut: texture_storage_2d<rgba16float, write>;
+@group(0) var oldGuide: texture_2d<u32>;
+@group(0) var newGuide: texture_storage_2d<rgba32uint, write>;
+@group(0) var velocityOut: texture_storage_2d<rgba16float, write>;
 
 @compute @workgroup_size(8,8)
 fn reproject(@builtin(global_invocation_id) gid: vec3u) {
@@ -651,11 +652,11 @@ fn reproject(@builtin(global_invocation_id) gid: vec3u) {
   textureStore(velocityOut, px, vec4f(velocity, lightingAge, ${adaptive ? "f32(flags)" : "z"}));
 }
 
-@group(0) @binding(32) var velocity: texture_2d<f32>;
-@group(0) @binding(33) var previousMask: texture_2d<f32>;
+@group(0) var velocity: texture_2d<f32>;
+@group(0) var previousMask: texture_2d<f32>;
 ${bounce ? `
-@group(0) @binding(34) var previousDiffuse: texture_2d<f32>;
-@group(0) @binding(35) var previousSpecular: texture_2d<f32>;` : interleavedGI ? "@group(0) @binding(34) var previousDiffuse: texture_2d<f32>;" : ""}
+@group(0) var previousDiffuse: texture_2d<f32>;
+@group(0) var previousSpecular: texture_2d<f32>;` : interleavedGI ? "@group(0) var previousDiffuse: texture_2d<f32>;" : ""}
 
 ${adaptive ? classifyHistory(bounce) : ""}
 ${bounce ? reflectionHistory(guide,independent) : ""}
@@ -854,6 +855,16 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3u) {
 ${independent ? reflectionSpatial(guide, probes) : ""}
 `;
 
+// The lighting of the last frame, by the names in the shader.
+const histories = ["previousMask", "previousDiffuse", "previousSpecular"];
+
+interface Reprojection {
+  velocity: Handle<GPUTexture>;
+  /** The surfaces that the last frame showed, and those of this one. */
+  last: Handle<GPUTexture>;
+  surfaces: Handle<GPUTexture>;
+}
+
 // The stable output textures belong to Three's lighting context. A second
 // pair of guides and one copy of each resolved signal retain the last frame.
 export class TemporalFilter {
@@ -870,15 +881,10 @@ export class TemporalFilter {
   private readonly current = new THREE.Quaternion();
   private readonly guides: GPUTexture[] = [];
   private readonly history: GPUTexture[] = [];
-  private readonly filtered: GPUTexture[] = [];
   private readonly moments: GPUTexture[] = [];
-  private readonly groups: GPUBindGroup[] = [];
+  private signal?: GPUTexture;
+  private readonly device: GPUDevice;
   private readonly limit: number;
-  private reproject?: GPUComputePipeline;
-  private accumulate?: GPUComputePipeline;
-  private spatial?: GPUComputePipeline;
-  private readonly spatialGroups: GPUBindGroup[] = [];
-  private readonly blends: GPUBindGroup[] = [];
   private camera?: THREE.Camera;
   private scene?: THREE.Scene;
   private target?: THREE.RenderTarget | null;
@@ -893,25 +899,22 @@ export class TemporalFilter {
   private readonly sky = new SkyHistory();
   velocity?: GPUTexture;
 
-  constructor(limit: number, accumulateLighting = true, validateColor = false, packCopies = !validateColor) {
+  constructor(device: GPUDevice, limit: number, accumulateLighting = true, validateColor = false, packCopies = !validateColor) {
+    this.device = device;
     this.motion = new MotionTable(validateColor, packCopies);
     this.limit = limit;
     this.accumulateLighting = accumulateLighting;
   }
 
-  readDebug(device: GPUDevice, view: ReflectionDebugView, grid: ReflectionDebugGrid) {
+  readDebug(view: ReflectionDebugView, grid: ReflectionDebugGrid) {
     const state = this.moments[this.parity];
-    if (!this.spatial || !this.blending || !this.historyFrames || !this.velocity || !state) return null;
-    return readReflectionDebug(device, view, [this.velocity, this.filtered[1], this.history[2], state], this.limit, grid);
+    if (!this.signal || !this.blending || !this.historyFrames || !this.velocity || !state) return null;
+    return readReflectionDebug(this.device, view, [this.velocity, this.signal, this.history[2], state], this.limit, grid);
   }
 
   get reflectionBytes() {
     const image = this.moments[0];
     return image ? image.width * image.height * this.moments.length * 4 : 0;
-  }
-
-  get previousDiffuse(): GPUTexture | undefined {
-    return this.history[1];
   }
 
   // Motion guides may exist without a lighting history. A joint provider
@@ -999,132 +1002,97 @@ export class TemporalFilter {
     return this.historyFrames;
   }
 
-  usePipelines(reproject: GPUComputePipeline, accumulate?: GPUComputePipeline, spatial?: GPUComputePipeline) {
-    this.reproject = reproject;
-    this.accumulate = accumulate;
-    this.spatial = spatial;
-  }
-
-  bind(device: GPUDevice, shared: GPUBindGroupEntry[], outputs: GPUTexture[], adaptive = false, light?: GPUBindGroupEntry) {
-    const { width, height } = outputs[0]!;
-    const create = (format: GPUTextureFormat, usage: GPUTextureUsageFlags) => device.createTexture({
-      size: [width, height], format, usage: GPUTextureUsage.TEXTURE_BINDING | usage,
-    });
-    const storage = GPUTextureUsage.STORAGE_BINDING;
-    this.velocity ??= create("rgba16float", storage);
-    this.guides[0] ??= create("rgba32uint", storage);
-    this.guides[1] ??= create("rgba32uint", storage);
-    const feedback: GPUBindGroupEntry[] = [];
-    if (adaptive) {
-      for (const i of outputs.length > 2 ? [0,1] : [0]) {
-        this.history[i] ??= create(outputs[i].format, GPUTextureUsage.COPY_DST);
-        feedback.push({ binding: 33 + i, resource: this.history[i].createView() });
-      }
+  /** Where the surfaces were in the last frame. */
+  reproject(graph: RenderGraph, kernel: Kernel, shared: Resources, outputs: readonly Handle<GPUTexture>[]): Reprojection {
+    const image = outputs[0].resource!, storage = GPUTextureUsage.STORAGE_BINDING;
+    this.velocity ??= this.texture(image, "rgba16float", storage);
+    this.guides[0] ??= this.texture(image, "rgba32uint", storage);
+    this.guides[1] ??= this.texture(image, "rgba32uint", storage);
+    const velocity = graph.import("velocity", this.velocity);
+    const last = graph.import("last surfaces", this.guides[this.parity]), surfaces = graph.import("surfaces", this.guides[1 - this.parity]);
+    const table: Resources = { ...shared, oldGuide: last, newGuide: surfaces, velocityOut: velocity };
+    // Adaptive sampling also looks at what the last frame had there.
+    for (const { name } of kernel.bindings) {
+      const i = histories.indexOf(name);
+      if (i >= 0) table[name] = graph.import(name, this.last(outputs, i));
     }
-    for (let i = 0; i < 2; i++) {
-      this.groups[i] = device.createBindGroup({ layout: this.reproject!.getBindGroupLayout(0), entries: [
-        ...shared, ...feedback,
-        { binding: 29, resource: this.guides[i]!.createView() },
-        { binding: 30, resource: this.guides[1 - i]!.createView() },
-        { binding: 31, resource: this.velocity.createView() },
-      ] });
-    }
-    if (!this.blending) return outputs;
-    const mirror = outputs.length > 2;
-    const entries: GPUBindGroupEntry[] = mirror ? [...shared] : [shared.find(e => e.binding === 4)!];
-    entries.push({ binding: 32, resource: this.velocity.createView() });
-    if (light) entries.push(light);
-    for (const [i, out] of outputs.entries()) {
-      this.filtered[i] ??= create(out.format, storage);
-      this.history[i] ??= create(out.format, GPUTextureUsage.COPY_DST);
-      const binding = [3, 7, 8][i]!;
-      entries.push({ binding, resource: out.createView() },
-        { binding: binding + 2, resource: this.filtered[i]!.createView() },
-        { binding: 33 + i, resource: this.history[i]!.createView() });
-    }
-    const layout = this.accumulate!.getBindGroupLayout(0);
-    if (mirror) {
-      if (this.spatial) {
-        this.moments[0] ??= create("r32uint", storage);
-        this.moments[1] ??= create("r32uint", storage);
-      }
-      for (let i = 0; i < 2; i++) {
-        const inputs = [...entries, { binding: 29, resource: this.guides[i].createView() }];
-        if (this.spatial) {
-          inputs.push(
-            { binding: reflectionStateBinding, resource: this.moments[i].createView() },
-            { binding: reflectionStateBinding + 1, resource: this.moments[1-i].createView() }
-          );
-          this.spatialGroups[i] = device.createBindGroup({
-            layout: this.spatial.getBindGroupLayout(0),
-            entries: inputs.filter(e => [4, 8, 9, 29, 35, reflectionStateBinding].includes(e.binding)),
-          });
-        }
-        this.blends[i] = device.createBindGroup({ layout, entries: inputs });
-      }
-    } else this.blends[0] = this.blends[1] = device.createBindGroup({ layout, entries });
-    return this.filtered;
-  }
-
-  // Adaptive sampling and reflections can consume motion before shading. All
-  // other paths keep the original single compute pass after ray tracing.
-  reprojectFirst(encoder: GPUCommandEncoder, width: number, height: number) {
-    const compute = encoder.beginComputePass();
-    compute.setPipeline(this.reproject!);
-    compute.setBindGroup(0, this.groups[this.parity]!);
-    compute.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
-    compute.end();
-  }
-
-  encode(encoder: GPUCommandEncoder, outputs: GPUTexture[], reprojected = false) {
-    if (reprojected && !this.blending) {
-      this.parity = 1 - this.parity;
-      return;
-    }
-    const { width, height } = outputs[0]!;
-    const compute = encoder.beginComputePass();
-    const dispatch = (pipeline: GPUComputePipeline, group: GPUBindGroup) => {
-      compute.setPipeline(pipeline);
-      compute.setBindGroup(0, group);
-      compute.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
-    };
-    if (!reprojected) dispatch(this.reproject!, this.groups[this.parity]!);
-    if (this.blending) dispatch(this.accumulate!, this.blends[this.parity]!);
-    compute.end();
+    graph.addDispatch(kernel, table, Math.ceil(image.width / 8), Math.ceil(image.height / 8));
     this.parity = 1 - this.parity;
-    if (!this.blending) return;
-    for (const [i, texture] of outputs.entries()) {
-      encoder.copyTextureToTexture({ texture }, { texture: this.history[i]! }, [width, height]);
+    return { velocity, last, surfaces };
+  }
+
+  /** The diffuse light of the last frame. Without any the shader does not read this. */
+  previousDiffuse(graph: RenderGraph, { velocity }: Reprojection) {
+    return this.history[1] ? graph.import("last diffuse light", this.history[1]) : velocity;
+  }
+
+  /** For the light of this frame alone, before `accumulate` puts it into the outputs. */
+  targets(graph: RenderGraph, outputs: readonly Handle<GPUTexture>[], denoised: boolean) {
+    if (!denoised) {
+      this.signal?.destroy();
+      this.signal = undefined;
     }
-    if (this.spatial) {
-      const filter = encoder.beginComputePass();
-      filter.setPipeline(this.spatial);
-      filter.setBindGroup(0, this.spatialGroups[this.parity]);
-      filter.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
-      filter.end();
+    return outputs.map(({ name, resource }, i) => {
+      const { width, height, format } = resource!;
+      // A diagnostic reads the roughness in here after the frame.
+      return denoised && i === 1
+        ? graph.import("new " + name, this.signal ??= this.texture(resource!, format, GPUTextureUsage.STORAGE_BINDING))
+        : graph.createTexture({ name: "new " + name, width, height, format });
+    });
+  }
+
+  accumulate(graph: RenderGraph, kernel: Kernel, spatial: Kernel | undefined, resources: Resources,
+    { last, surfaces, velocity }: Reprojection, targets: readonly Handle<GPUTexture>[], outputs: readonly Handle<GPUTexture>[]) {
+    const image = outputs[0].resource!, x = Math.ceil(image.width / 8), y = Math.ceil(image.height / 8);
+    const before = outputs.map(({ name }, i) => graph.import("last " + name, this.last(outputs, i)));
+    const table: Resources = {
+      ...resources, velocity, oldGuide: last,
+      raw: targets[0], diffuseIn: targets[1], specularIn: targets[2],
+      visibility: outputs[0], diffuseOut: outputs[1], specularOut: outputs[2],
+      previousMask: before[0], previousDiffuse: before[1], previousSpecular: before[2],
+    };
+    if (spatial) {
+      const storage = GPUTextureUsage.STORAGE_BINDING;
+      this.moments[0] ??= this.texture(image, "r32uint", storage);
+      this.moments[1] ??= this.texture(image, "r32uint", storage);
+      table.oldMoments = graph.import("last reflection moments", this.moments[1 - this.parity]);
+      table.newMoments = graph.import("reflection moments", this.moments[this.parity]);
     }
+    graph.addDispatch(kernel, table, x, y);
+    for (const [i, output] of outputs.entries()) graph.addTextureCopy(output, before[i]);
+    if (spatial) graph.addDispatch(spatial, { ...table, oldGuide: surfaces, oldMoments: table.newMoments }, x, y);
+  }
+
+  private last(outputs: readonly Handle<GPUTexture>[], i: number) {
+    const image = outputs[i].resource!;
+    return this.history[i] ??= this.texture(image, image.format, GPUTextureUsage.COPY_DST);
+  }
+
+  private texture({ width, height }: GPUTexture, format: GPUTextureFormat, usage: GPUTextureUsageFlags) {
+    return this.device.createTexture({ size: [width, height], format, usage: GPUTextureUsage.TEXTURE_BINDING | usage });
   }
 
   /** With `keep`, what the last frame left is resampled to the new size. */
-  resize(device?: GPUDevice, width = 0, height = 0, keep = false) {
+  resize(width = 0, height = 0, keep = false) {
     const old = this.guides[this.parity];
     let transferred: GPUTexture[] | undefined;
     let state: GPUTexture | undefined;
-    if (device && width && height && keep && old &&
+    if (width && height && keep && old &&
         this.historyFrames && (!this.blending || this.history.length)) {
       // A compatible size step still needs the previous surface IDs,
       // depth and phase when the provider owns all radiance history.
       const sources = this.blending ? [old, ...this.history] : [old];
-      transferred = resizeHistory(device, sources, width, height);
+      transferred = resizeHistory(this.device, sources, width, height);
       // A second dispatch keeps the transfer within four storage textures.
       if (this.blending && this.moments[this.parity])
-        [state] = resizeHistory(device, [this.moments[this.parity]], width, height);
+        [state] = resizeHistory(this.device, [this.moments[this.parity]], width, height);
       this.previousJitter.x *= width / old.width;
       this.previousJitter.y *= height / old.height;
     } else this.reset();
     this.velocity?.destroy();
-    this.velocity = undefined;
-    for (const list of [this.filtered, this.history, this.guides, this.moments]) {
+    this.signal?.destroy();
+    this.velocity = this.signal = undefined;
+    for (const list of [this.history, this.guides, this.moments]) {
       for (const t of list) t.destroy();
       list.length = 0;
     }
@@ -1134,9 +1102,6 @@ export class TemporalFilter {
       if (state) this.moments.push(state);
       this.history.push(...transferred.slice(1));
     }
-    this.groups.length = 0;
-    this.blends.length = 0;
-    this.spatialGroups.length = 0;
   }
 
   dispose() {

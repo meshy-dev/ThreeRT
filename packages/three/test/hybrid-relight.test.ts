@@ -36,7 +36,7 @@ test("bounded lighting records both old and new volumes and handles stable trave
 });
 
 test("a finite lamp does not discard distant history, unbounded changes and overflow still cut", () => {
-  const filter = new TemporalFilter(24);
+  const filter = new TemporalFilter({} as GPUDevice, 24);
   const p = new Float32Array(regionStart+regionFloats);
   const scene = new T.Scene();
   const camera = new T.PerspectiveCamera();
@@ -98,7 +98,7 @@ test("only material light edits cut history when scene and material rows share a
 });
 
 test("shadow routing only rejects replaced channels, lighting cuts keep geometric motion", () => {
-  const filter = new TemporalFilter(12);
+  const filter = new TemporalFilter({} as GPUDevice, 12);
   const scene = new T.Scene();
   const camera = new T.PerspectiveCamera();
   const sun = new T.DirectionalLight();
@@ -133,7 +133,7 @@ test("shadow routing only rejects replaced channels, lighting cuts keep geometri
 
 test("a provider receiving motion guides keeps local light changes scoped", () => {
   for (const joint of [false, true]) {
-    const filter = new TemporalFilter(12, joint);
+    const filter = new TemporalFilter({} as GPUDevice, 12, joint);
     const plan = { ...directPlan, joint };
     assert.equal(filter.keepsLight(plan), false);
     const scene = new T.Scene();

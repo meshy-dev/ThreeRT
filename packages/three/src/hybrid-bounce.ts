@@ -19,10 +19,10 @@ import { HitAttributes, attributesWGSL, channelsWGSL, drawInstances, resolver, i
 import { SurfaceDispatch, SurfacePrograms } from "./hybrid-programs.ts";
 import { sameInputs, surfaceRevision } from "./hybrid-material-cache.ts";
 import { HitMedia, mediaWGSL, volumeCapacity } from "./hybrid-media.ts";
-import type { RenderGraph } from "./hybrid-graph.ts";
+import type { RenderGraph, Resources } from "./hybrid-graph.ts";
 import { lightWalkWGSL } from "./hybrid-light-grid.ts";
 import { compileVolume, localFalloff, volumeShape } from "./hybrid-volumes.ts";
-import { inputsWGSL, storageBinding, storageWGSL, surfaceMapMask } from "./hybrid-inputs.ts";
+import { inputsWGSL, storageWGSL, surfaceMapMask } from "./hybrid-inputs.ts";
 import type { ParticleBatch } from "./hybrid-particles.ts";
 import { hitQueueWGSL } from "./hybrid-hit-queue-wgsl.ts";
 import { hitRowsWGSL } from "./hybrid-hit-rows.ts";
@@ -33,7 +33,7 @@ import { diskWGSL } from "./hybrid-highlights.ts";
 import { LightWriter, MaterialLights, ShadowLayers, lightListsWGSL, type LightResult } from "./hybrid-lights.ts";
 import { attributeBuffer } from "./three-compat.ts";
 import { LightingSelection, RegisteredLights } from "./hybrid-node-lights.ts";
-import { HitTextures, HitCorners, mapSamplerBinding, Rows } from "./hybrid-surface.ts";
+import { HitTextures, HitCorners, Rows } from "./hybrid-surface.ts";
 
 type Surface = THREE.MeshPhysicalNodeMaterial;
 type Program = {
@@ -994,38 +994,31 @@ export class BounceMaterials {
     }
   }
 
-  // Use the same decisions for preflight and bind group creation. Preview
-  // knows whether sections are needed before there are any TLAS rows.
-  private bindTables(groups: boolean, entries?: GPUBindGroupEntry[], visit?: (binding: number) => void) {
-    if (this.visibilityOnly && !this.candidates) return 0;
-    let count = 0;
-    const bind = (binding: number, buffer: GPUBuffer) => {
-      count++;
-      visit?.(binding);
-      entries?.push({ binding, resource: { buffer } });
-    };
-    bind(6, this.rows.buffer!);
-    if (!this.visibilityOnly || this.coverageSlots.size) bind(11, this.normals.buffer!);
-    if (groups) bind(39, this.groups.buffer!);
-    if (this.corners.bytes) bind(12, this.corners.buffer!);
-    bind(13, this.materials.buffer!);
-    if (this.attributes.bytes) bind(50,this.attributes.buffer!);
-    if (this.lightLists?.rows.bytes) bind(52,this.lightLists.rows.buffer!);
-    for (let k=0;k<this.storage.length;k++) bind(storageBinding+k,this.bindings[k]!);
-    // HitTextures binds a single UV transform table (14) for all 2D maps.
-    if (this.textures.count) {
-      visit?.(14);
-      count++;
-    }
-    return count;
+  /** The number of storage buffers a trace reads. A preview knows whether there are sections before any TLAS row. */
+  storageBuffers(groups = this.parts > 0) {
+    return Object.keys(this.tables(groups)).length + Number(this.hits && !!this.textures.count);
   }
 
-  storageBuffers(groups = this.parts > 0, visit?: (binding: number) => void) {
-    return this.bindTables(groups, undefined, visit);
+  private get hits() {
+    return !this.visibilityOnly || !!this.candidates;
   }
 
-  bind(entries: GPUBindGroupEntry[]) {
-    if (this.bindTables(this.parts > 0,entries)) this.textures.bind(entries);
+  private tables(groups: boolean): Record<string, GPUBuffer | undefined> {
+    return this.hits ? {
+      materials: this.rows.buffer,
+      properties: this.materials.buffer,
+      ...(!this.visibilityOnly || this.coverageSlots.size) && { triangles: this.normals.buffer },
+      ...groups && { groupMaterials: this.groups.buffer },
+      ...!!this.corners.bytes && { corners: this.corners.buffer },
+      ...!!this.attributes.bytes && { interpolants: this.attributes.buffer },
+      ...!!this.lightLists?.rows.bytes && { materialLights: this.lightLists.rows.buffer },
+      ...Object.fromEntries(this.storage.map((_, k) => [`rtWords${k}`, this.bindings[k]])),
+    } : {};
+  }
+
+  /** What a ray reads at its hits, by the names in the shader. */
+  inputs(): Resources {
+    return this.hits ? { ...this.tables(this.parts > 0), ...this.textures.resources() } : {};
   }
 
   dispose() {
@@ -1054,7 +1047,7 @@ export class BounceMaterials {
 function cubeWGSL(count: number) {
   const names = Array.from({ length: count }, (_, i) => i);
   return /* wgsl */ `
-${names.map(i => `@group(0) @binding(${40+i}) var probe${i}: texture_cube<f32>;`).join("\n")}
+${names.map(i => `@group(0) var probe${i}: texture_cube<f32>;`).join("\n")}
 fn cubeAt(slot: f32, direction: vec3f, level: f32) -> vec4f {
   switch u32(-slot) {
     ${names.map(i => `case ${i+1}u: { return textureSampleLevel(probe${i}, linearSampler, direction, level); }`).join("\n")}
@@ -1074,11 +1067,11 @@ fn loadAt(slot: f32, pos: vec2i, level: u32) -> vec4f { return vec4f(0); }
   const names = Array.from({ length: count }, (_, i) => i);
   return /* wgsl */ `
 struct UvTransform { x: vec4f, y: vec4f }
-@group(0) @binding(14) var<storage,read> transforms: array<UvTransform>;
-${names.map(i => `@group(0) @binding(${16 + i}) var image${i}: texture_2d<f32>;
-@group(0) @binding(${mapSamplerBinding+i}) var filter${i}: sampler;`).join("\n")}
+@group(0) var<storage,read> transforms: array<UvTransform>;
+${names.map(i => `@group(0) var image${i}: texture_2d<f32>;
+@group(0) var filter${i}: sampler;`).join("\n")}
 
-${packed ? `@group(0) @binding(${16+count}) var compactMaps: texture_2d_array<f32>;` : ""}
+${packed ? `@group(0) var compactMaps: texture_2d_array<f32>;` : ""}
 
 fn mapSize(slot: f32, level: u32) -> vec2u {
   switch u32(slot) {
@@ -1139,9 +1132,9 @@ fn mapOffset(slot: f32, uv: vec2f, transform: bool, level: f32, offset: vec2f) -
 const tablesWGSL = (textures: number, packed: boolean, cubes: number, fields: number, uv: boolean, groups: boolean, extra: boolean, channels: boolean) => /* wgsl */ `
 ${hitRowsWGSL(groups)}
 struct Material { mp: array<vec4f,8>, mt: array<vec4f,2>, detail: vec4f, attenuation: vec4f, coverage: vec4f, coat: vec4f, ${physicalFields}, spill: vec4f }
-${uv ? "@group(0) @binding(12) var<storage, read> corners: array<vec4u>;" : ""}
-@group(0) @binding(13) var<storage, read> properties: array<Material>;
-${packed || cubes ? "@group(0) @binding(15) var linearSampler: sampler;" : ""}
+${uv ? "@group(0) var<storage, read> corners: array<vec4u>;" : ""}
+@group(0) var<storage, read> properties: array<Material>;
+${packed || cubes ? "@group(0) var linearSampler: sampler;" : ""}
 ${extra ? attributesWGSL : ""}
 ${channels ? channelsWGSL : "fn setChannels(row: MaterialRow, tri: u32, b: vec2f) {}"}
 ${mapsWGSL(textures, packed, channels)}
@@ -1280,10 +1273,10 @@ const bounceWGSL = (cases: string, decalCases: string,
     finiteLightSpecular: boolean, sharesRadiance: boolean, continued = sharesRadiance || diffuseBounces > 1) => /* wgsl */ `
 ${finiteLightSpecular ? diskWGSL : ""}
 ${emitterSampling}
-@group(0) @binding(7) var diffuseOut: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(8) var specularOut: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(9) var diffuseIn: texture_2d<f32>;
-@group(0) @binding(10) var specularIn: texture_2d<f32>;
+@group(0) var diffuseOut: texture_storage_2d<rgba16float, write>;
+@group(0) var specularOut: texture_storage_2d<rgba16float, write>;
+@group(0) var diffuseIn: texture_2d<f32>;
+@group(0) var specularIn: texture_2d<f32>;
 ${soft ? softParticleGap(solidCandidates) : ""}
 ${shadeWGSL("surface", cases)}
 ${outputCases ? `fn finalColor(i: MatIn, row: MaterialRow, m: Material, litOutput: vec4f) -> vec4f {

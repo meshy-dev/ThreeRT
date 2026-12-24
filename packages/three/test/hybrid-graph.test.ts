@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Access, RenderGraph } from "../src/hybrid-graph.ts";
-import { depthTexture, Kernel, storageBuffer, storageTexture } from "../src/hybrid-kernel.ts";
+import { Shader } from "../src/hybrid-shader.ts";
 
 Object.assign(globalThis, {
   GPUTextureUsage: { COPY_SRC: 1, COPY_DST: 2, TEXTURE_BINDING: 4, STORAGE_BINDING: 8, RENDER_ATTACHMENT: 16 },
@@ -99,11 +99,16 @@ test("textures share memory once their last reader has run, and stay the same fr
   assert.ok(device);
 });
 
-test("a kernel numbers its bindings in order, and binds again only for other resources", () => {
+test("a kernel takes only the resources that its functions reach, and binds again only for other ones", () => {
   const { graph, encoder, shaders, layouts, groups, log } = fixture();
-  const kernel = new Kernel("reduce", {
-    depth: depthTexture, picture: storageTexture("rgba16float"), ranges: storageBuffer("array<vec2f>"),
-  }, "@compute @workgroup_size(8, 8) fn main() {}");
+  const kernel = new Shader("reduce", `
+@group(0) var depth: texture_depth_2d;
+@group(0) var picture: texture_storage_2d<rgba16float, write>;
+@group(0) var<storage, read> unused: array<u32>;
+@group(0) var<storage, read_write> ranges: array<vec2f>;
+fn other() { let x = unused[0]; }
+fn nearest() -> f32 { return textureLoad(depth, vec2u(), 0); }
+@compute @workgroup_size(8, 8) fn main() { ranges[0].x = nearest(); textureStore(picture, vec2u(), vec4f()); }`).kernel("main");
   const depth = external(), sides = [external(), external()], ranges = {} as GPUBuffer;
   const run = (frame: number) => {
     graph.beginRecording(frame);
@@ -116,15 +121,53 @@ test("a kernel numbers its bindings in order, and binds again only for other res
   assert.equal(log.length, 6);
   assert.equal(groups(), 2);
   assert.equal(shaders.length, 1);
-  assert.equal(shaders[0].split("@compute")[0], `@group(0) @binding(0) var depth: texture_depth_2d;
-@group(0) @binding(1) var picture: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(2) var<storage, read_write> ranges: array<vec2f>;
-`);
+  assert.deepEqual([...shaders[0].matchAll(/@group.*/g)].map(String), [
+    "@group(0) @binding(0) var depth: texture_depth_2d;",
+    "@group(0) @binding(1) var picture: texture_storage_2d<rgba16float, write>;",
+    "@group(0) @binding(2) var<storage, read> unused: array<u32>;",
+    "@group(0) @binding(3) var<storage, read_write> ranges: array<vec2f>;",
+  ]);
   assert.deepEqual(layouts, [[
     { binding: 0, visibility: 4, texture: { sampleType: "depth" } },
     { binding: 1, visibility: 4, storageTexture: { format: "rgba16float" } },
-    { binding: 2, visibility: 4, buffer: { type: "storage" } },
+    { binding: 3, visibility: 4, buffer: { type: "storage" } },
   ]]);
+});
+
+test("a name counts as a resource only where nothing hides it", () => {
+  const shader = new Shader("names", `
+@group(0) var<storage, read> cells: array<u32>;
+@group(0) var<storage, read> lights: array<u32>;
+@group(0) var<uniform> params: vec4u;
+@group(0) var<storage, read> notes: array<u32>;
+struct Table { notes: u32 }
+fn hidden(cells: u32) -> u32 { return cells; }
+fn local() -> u32 { let lights = lights[0]; return lights; }
+fn block() -> u32 { { let params = 1u; } return params.x; }
+/* notes[0] */ fn member(table: Table) -> u32 { return table.notes; } // notes[1]
+@compute @workgroup_size(1) fn a() { _ = hidden(1u) + member(Table()); }
+@compute @workgroup_size(1) fn b() { _ = local(); }
+@compute @workgroup_size(1) fn c() { _ = block(); }
+@compute @workgroup_size(1) fn d() { let local = 1u; _ = local; }`);
+  const names = (entry: string) => shader.kernel(entry).bindings.map(({ name }) => name);
+  assert.deepEqual(["a", "b", "c", "d"].map(names), [[], ["lights"], ["params"], []]);
+});
+
+test("a texture needs a format that filters only for a kernel that samples it", () => {
+  const shader = new Shader("types", `
+@group(0) var image: texture_2d<f32>;
+@group(0) var layers: texture_2d_array<f32>;
+@group(0) var ids: texture_2d<u32>;
+@group(0) var linear: sampler;
+@compute @workgroup_size(1) fn load() { _ = textureLoad(image, vec2u() % textureDimensions(image), 0) + textureLoad(layers, vec2u(), 0, 0); _ = textureLoad(ids, vec2u(), 0); }
+@compute @workgroup_size(1) fn sample() { _ = textureSampleLevel(image, linear, vec2f(), 0.0); }`);
+  const layouts = (entry: string) => shader.kernel(entry).bindings.map(({ layout }) => layout);
+  assert.deepEqual(layouts("load"), [
+    { texture: { sampleType: "unfilterable-float" } },
+    { texture: { sampleType: "unfilterable-float", viewDimension: "2d-array" } },
+    { texture: { sampleType: "uint" } },
+  ]);
+  assert.deepEqual(layouts("sample"), [{ texture: { sampleType: "float" } }, { sampler: {} }]);
 });
 
 test("mistakes name the pass and the resource, and the next recording works", () => {
@@ -134,6 +177,10 @@ test("mistakes name the pass and the resource, and the next recording works", ()
   assert.throws(() => graph.addComputePass("filter").useTexture(old), /"filter" reads what no pass has written, "rays"/);
   assert.throws(() => graph.addComputePass("twice").useTexture(old, Access.write).useTexture(old, Access.write), /"twice" writes twice to "rays"/);
   assert.throws(() => graph.endRecordingAndExecute(encoder), /has no function/);
+  const shader = new Shader("blur", "@group(0) var image: texture_2d<f32>;\n@compute @workgroup_size(1) fn main() { _ = textureLoad(image, vec2u(), 0); }");
+  assert.throws(() => graph.addDispatch(shader.kernel("main"), { picture: old }, 1), /"blur" has no resource for "image"/);
+  assert.throws(() => shader.kernel("mian"), /"blur" has no entry point "mian"/);
+  assert.throws(() => new Shader("copy", "@group(0) var a: sampler;\n@group(0) var a: sampler;"), /"copy" declares "a" twice/);
   graph.beginRecording(1);
   assert.throws(() => graph.addComputePass("late").useTexture(old, Access.write), /"late" uses a resource of an earlier recording, "rays"/);
   graph.beginRecording(1);

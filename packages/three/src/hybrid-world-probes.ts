@@ -1,9 +1,10 @@
 /// <reference types="@webgpu/types" />
+import type { Handle, RenderGraph } from "./hybrid-graph.ts";
+
 // Distant light from probes on a grid in the world. Four grids, each twice as
 // wide as the one inside it, surround the camera. Only the probes beside a
 // visible surface exist. A part of them sends rays every frame, and the rays
 // of the screen probes end where the light of the nearest eight takes over.
-export const worldBinding = 95;
 export const worldLevels = 4;
 const levels = worldLevels;
 const grid = 48;
@@ -35,21 +36,25 @@ export const worldSteps = [
 ] as const;
 
 export class WorldProbes {
+  private readonly device: GPUDevice;
   private buffer?: GPUBuffer;
   private indirect?: GPUBuffer;
   // The scene whose light the probes hold.
   private world?: object;
 
-  bind(device: GPUDevice): GPUBindGroupEntry {
-    this.buffer ??= device.createBuffer({ label: "ThreeRT world probes", size: worldBytes,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
-    this.indirect ??= device.createBuffer({ size: 32, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST });
-    return { binding: worldBinding, resource: { buffer: this.buffer } };
+  constructor(device: GPUDevice) {
+    this.device = device;
   }
 
-  begin(encoder: GPUCommandEncoder, scene: object) {
-    if (this.world === scene) encoder.clearBuffer(this.buffer!, 0, headBytes);
-    else encoder.clearBuffer(this.buffer!);
+  table(graph: RenderGraph) {
+    this.buffer ??= this.device.createBuffer({ label: "ThreeRT world probes", size: worldBytes,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
+    return graph.import("world probes", this.buffer);
+  }
+
+  begin(graph: RenderGraph, table: Handle<GPUBuffer>, scene: object) {
+    if (this.world === scene) graph.addClear(table, 0, headBytes);
+    else graph.addClear(table);
     this.world = scene;
   }
 
@@ -57,13 +62,10 @@ export class WorldProbes {
     this.world = undefined;
   }
 
-  /** Copy the number of rays and texels, which must not alias a storage binding. */
-  count(encoder: GPUCommandEncoder) {
-    encoder.copyBufferToBuffer(this.buffer!, 0, this.indirect!, 0, 32);
-  }
-
-  dispatch(compute: GPUComputePassEncoder, size: "rays" | "texels") {
-    compute.dispatchWorkgroupsIndirect(this.indirect!, size === "rays" ? 0 : 16);
+  /** For the number of rays, and that of texels after it. */
+  rays(graph: RenderGraph) {
+    this.indirect ??= this.device.createBuffer({ size: 32, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST });
+    return graph.import("world probe rays", this.indirect);
   }
 
   get bytes() {
@@ -101,7 +103,7 @@ struct WorldTable {
   // Two hit distances each, with a sign on those that saw a front.
   hits: array<array<u32, ${texels / 2}>, ${capacity}>,
 }
-@group(0) @binding(${worldBinding}) var<storage, read_write> worldTable: WorldTable;
+@group(0) var<storage, read_write> worldTable: WorldTable;
 const WORLD_FORCED = 0x80000000u;
 const WORLD_FIRST = 0x40000000u;
 const WORLD_BUDGET = ${probesPerFrame * 4}u;

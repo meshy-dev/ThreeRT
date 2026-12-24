@@ -2,12 +2,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import * as T from "three/webgpu";
 import { float, vec4 } from "three/tsl";
+import type { RenderGraph } from "../src/hybrid-graph.ts";
 import { RadianceCache, radianceBytes } from "../src/hybrid-radiance.ts";
 import { MotionTable, TemporalFilter } from "../src/hybrid-temporal.ts";
 import { visibilityWGSL } from "../src/hybrid-visibility.ts";
 
+Object.assign(globalThis, { GPUBufferUsage: { STORAGE: 128, INDIRECT: 256, COPY_DST: 8, COPY_SRC: 4 } });
+
 test("the cache needs a history, a free binding and space for the whole table", () => {
-  const cache = new RadianceCache();
+  const cache = new RadianceCache({ createBuffer: () => ({}) } as unknown as GPUDevice);
   const limits = {
     maxStorageBuffersPerShaderStage: 8,
     maxBufferSize: radianceBytes,
@@ -22,21 +25,21 @@ test("the cache needs a history, a free binding and space for the whole table", 
 });
 
 test("cells are cleared for a new scene and once after each reset", () => {
-  const cache = new RadianceCache();
+  const cache = new RadianceCache({ createBuffer: () => ({}) } as unknown as GPUDevice);
   let clears = 0;
-  const encoder = { clearBuffer: () => { clears++; } } as unknown as GPUCommandEncoder;
+  const graph = { import: () => ({}), addClear: () => { clears++; } } as unknown as RenderGraph;
   const scene = new T.Scene(), other = new T.Scene();
-  for (let i = 0; i < 3; i++) cache.begin(encoder, scene);
+  for (let i = 0; i < 3; i++) cache.begin(graph, scene);
   assert.equal(clears, 1);
   cache.invalidate();
-  for (let i = 0; i < 3; i++) cache.begin(encoder, scene);
+  for (let i = 0; i < 3; i++) cache.begin(graph, scene);
   assert.equal(clears, 2);
-  for (let i = 0; i < 3; i++) cache.begin(encoder, other);
+  for (let i = 0; i < 3; i++) cache.begin(graph, other);
   assert.equal(clears, 3);
 });
 
 test("animated lighting rejects stale history while all four subpixels keep rotating", () => {
-  const filter = new TemporalFilter(12);
+  const filter = new TemporalFilter({} as GPUDevice, 12);
   const scene = new T.Scene(),
     camera = new T.PerspectiveCamera();
   const params = new Float32Array(152);

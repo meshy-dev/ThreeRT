@@ -4,16 +4,14 @@ import test, { type TestContext } from "node:test";
 import * as T from "three/webgpu";
 import { attribute, context, instanceIndex, lights, positionLocal, storage, texture, uv, vec3 } from "three/tsl";
 import { createHybridPass, type HybridOptions } from "../src/hybrid.ts";
-import { emitterBinding } from "../src/hybrid-emitter-feedback.ts";
-import { probeBinding } from "../src/hybrid-probes.ts";
-import { worldBinding, worldBytes } from "../src/hybrid-world-probes.ts";
+import { worldBytes } from "../src/hybrid-world-probes.ts";
 
 // Exercise the real preview and draw gathers, stopping at the first
 // background request. No GPU or native host is needed.
 function fixture(limit: number, options: HybridOptions = {}, cutout = false,
     storageTextures = 3, sampledTextures = 16) {
   const modules: string[] = [];
-  const layouts: GPUBindGroupLayoutEntry[][] = [];
+  const layouts = new Map<string, Map<string, GPUBindGroupLayoutEntry>>();
   const pipelines: GPUComputePipelineDescriptor[] = [];
   let raster = 0;
   let nextSlot = 0;
@@ -46,16 +44,15 @@ function fixture(limit: number, options: HybridOptions = {}, cutout = false,
       if (descriptor.label === "ThreeRT visibility") modules.push(descriptor.code);
       return descriptor;
     },
-    createBindGroupLayout({ label, entries }: GPUBindGroupLayoutDescriptor) {
-      // A kernel names its own.
-      if (!label) layouts.push(Array.from(entries));
-      return {};
-    },
-    createPipelineLayout({ bindGroupLayouts }: GPUPipelineLayoutDescriptor) {
-      return { bindGroupLayouts };
-    },
+    createBindGroupLayout: ({ entries }: GPUBindGroupLayoutDescriptor) => [...entries],
+    createPipelineLayout: ({ bindGroupLayouts: [entries] }: GPUPipelineLayoutDescriptor) => entries,
     async createComputePipelineAsync(descriptor: GPUComputePipelineDescriptor) {
       pipelines.push(descriptor);
+      if (descriptor.layout === "auto") return {};
+      // By the names in the shader.
+      const { code } = descriptor.compute.module as unknown as GPUShaderModuleDescriptor;
+      const names = new Map(Array.from(code.matchAll(/@binding\((\d+)\) var(?:<[^>]*>)? (\w+)/g), ([, number, name]) => [Number(number), name]));
+      layouts.set(descriptor.compute.entryPoint!, new Map((descriptor.layout as unknown as GPUBindGroupLayoutEntry[]).map(entry => [names.get(entry.binding)!, entry])));
       return {};
     },
     createComputePipeline(descriptor: GPUComputePipelineDescriptor) {
@@ -221,7 +218,7 @@ test("emitter proposals require a spare storage binding without changing the ray
       assert.equal(wgsl.includes("var<storage, read_write> sources: EmitterTable"), active);
       // Sparse repairs dispatch full-resolution pixel IDs on a coarse grid.
       assert.equal(wgsl.includes("emitterPosition = (vec2f(pixel)"), active);
-      assert.equal(view.layouts.some(entries => entries.some(e => e.binding === emitterBinding)), active);
+      assert.equal([...view.layouts.values()].some(entries => entries.has("sources")), active);
       assert.match(wgsl, /fn reflectionPdfRatio/);
     } finally {
       view.dispose();
@@ -241,9 +238,9 @@ test("reflection feedback leaves the material storage binding range open", async
     assert.equal(view.draw(), "pipeline-compiling");
     await view.compile();
     assert.match(view.modules[0], /var<storage,read> rtWords1/);
-    const layout = view.layouts.find(entries => entries.some(e => e.binding === emitterBinding))!;
-    assert.ok(layout);
-    assert.equal(new Set(layout.map(e => e.binding)).size, layout.length);
+    const layout = view.layouts.get("indirectLight")!;
+    assert.ok(layout.has("sources") && layout.has("rtWords1"));
+    assert.equal(new Set([...layout.values()].map(e => e.binding)).size, layout.size);
   } finally {
     view.dispose();
   }
@@ -347,7 +344,7 @@ test("the first compile and the first frame know that the display provider denoi
   }
 });
 
-test("split visibility shares a trace layout, retains preview-only groups and never splits a shadow-only view", async t => {
+test("split visibility binds each entry point on its own and never splits a shadow-only view", async t => {
   installUsageFlags(t);
   const mixed = fixture(
     11,
@@ -363,25 +360,19 @@ test("split visibility shares a trace layout, retains preview-only groups and ne
   try {
     await mixed.compile();
     const { layouts, pipelines } = mixed;
-    assert.equal(layouts.length, 1);
-    const bindings = new Map(layouts[0]!.map(entry => [entry.binding, entry]));
-    assert.equal(bindings.size, layouts[0]!.length);
-    for (const id of [6, 11, 12, 13, 14, 28, 37, 39, 50, 52]) {
-      assert.equal(bindings.get(id)?.buffer?.type, "read-only-storage", "buffer " + id);
-    }
-    assert.equal(bindings.get(38)?.buffer?.type, "storage");
-    assert.ok(bindings.get(32)?.texture && bindings.get(36)?.texture && bindings.get(70)?.texture);
-    assert.ok(bindings.get(16)?.texture && bindings.get(73)?.sampler);
     assert.deepEqual(
       pipelines.map(p => p.compute.entryPoint),
       ["main", "resolve", "reproject", "accumulate", "indirectLight"]
     );
-    assert.notEqual(pipelines[0]!.layout, "auto");
-    assert.equal(pipelines[0]!.layout, pipelines.at(-1)!.layout);
-    assert.ok(pipelines.slice(1, -1).every(p => p.layout === "auto"));
+    const [main, resolve, indirect] = ["main", "resolve", "indirectLight"].map(name => layouts.get(name)!);
+    assert.equal(indirect.get("materialLights")?.buffer?.type, "read-only-storage");
+    assert.equal(indirect.get("rayCounts")?.buffer?.type, "storage");
+    assert.ok(indirect.get("specularOut")?.storageTexture && main.get("visibility")?.storageTexture);
+    // An entry point has nothing that only another one needs.
+    assert.ok(!main.has("specularOut") && !indirect.has("visibility") && !resolve.has("scene") && !resolve.has("materialLights"));
     assert.equal(mixed.calls.begin, 0);
     await shadows.compile();
-    assert.equal(shadows.layouts.length, 0);
+    assert.ok(!shadows.layouts.has("indirectLight"));
     assert.doesNotMatch(shadows.modules[0]!, /fn indirectLight\(/);
   } finally {
     mixed.dispose();
@@ -406,8 +397,7 @@ test("world-space cache uses a spare trace binding or keeps the entire uncached 
       assert.equal(view.stats.radianceCacheReason, reason);
       await view.compile();
       assert.equal(view.modules.length, 1);
-      const bindings = new Map(view.layouts[0]!.map(entry => [entry.binding, entry]));
-      assert.equal(bindings.get(71)?.buffer?.type, reason ? undefined : "storage");
+      assert.equal(view.layouts.get("indirectLight")!.get("radiance")?.buffer?.type, reason ? undefined : "storage");
       assert.equal(view.pipelines.some(p => p.compute.entryPoint === "resolveRadiance"), !reason);
       assert.equal(view.modules[0]!.includes("struct RadianceCell"), !reason);
       assert.equal(view.modules[0]!.includes("// shared cell helpers"), !reason);
@@ -438,7 +428,7 @@ test("camera guides use the same layout at compile and draw, with a scalar fallb
       assert.equal(view.stats.reflectionGuide, limit === null);
       const reason = limit === "texture" ? "texture-limit" : limit?.startsWith("attachment") ? "attachment-limit" : null;
       assert.equal(view.stats.reflectionGuideReason, reason);
-      assert.equal(view.layouts[0]!.some(b => b.binding === 70), limit === null);
+      if (limit !== "off") assert.equal(view.layouts.get("indirectLight")!.has("reflectionSurface"), limit === null);
       assert.equal(view.modules[0]!.includes("var reflectionSurface:"), limit === null);
     } finally {
       view.dispose();
@@ -464,8 +454,8 @@ test("probes trace the diffuse light where two more tables fit, and otherwise ea
       assert.equal(view.stats.screenProbesReason, reason);
       await view.compile();
       assert.equal(view.stats.screenProbes, !reason);
-      const bindings = new Set(view.layouts[0]!.map(entry => entry.binding));
-      for (const binding of [probeBinding, worldBinding]) assert.equal(bindings.has(binding), !reason);
+      const bindings = new Set([...view.layouts.values()].flatMap(entries => [...entries.keys()]));
+      for (const name of ["probeTable", "worldTable"]) assert.equal(bindings.has(name), !reason);
       assert.equal(view.pipelines.some(p => p.compute.entryPoint === "traceProbes"), !reason);
       assert.ok(view.pipelines.some(p => p.compute.entryPoint === "indirectLight"));
     } finally {
@@ -490,7 +480,7 @@ test("a view with shadows alone has no radiance cache", async t => {
   }
 });
 
-test("hit sorting is optional at the exact trace binding limit and shares one scene layout", async t => {
+test("hit sorting is optional at the exact trace binding limit", async t => {
   installUsageFlags(t);
   for (const [options, limit, blocker] of [
     [{}, 14, null],
@@ -516,19 +506,10 @@ test("hit sorting is optional at the exact trace binding limit and shares one sc
         assert.ok(!view.pipelines.some(p => p.compute.entryPoint === "shadeHits"));
         continue;
       }
-      const [scene, hits] = view.layouts;
-      assert.equal(scene.filter(e => e.buffer?.type?.endsWith("storage")).length, 10);
-      assert.equal(hits.filter(e => e.buffer?.type === "storage").length, 4);
-      assert.equal(hits.at(-1)?.buffer?.hasDynamicOffset, true);
-      const queued = view.pipelines.slice(-5);
-      assert.deepEqual(queued.map(p => p.compute.entryPoint),
+      assert.deepEqual(view.pipelines.slice(-5).map(p => p.compute.entryPoint),
         ["traceHits", "hitOffsets", "groupHits", "shadeHits", "indirectLight"]);
-      assert.ok(queued.every(p => p.layout === queued[0].layout));
-      assert.notEqual(queued[0].layout, view.pipelines[0].layout);
-      const layouts = (p: GPUComputePipelineDescriptor) =>
-        (p.layout as unknown as { bindGroupLayouts: GPUBindGroupLayout[] }).bindGroupLayouts;
-      assert.equal(layouts(queued[0])[0], layouts(view.pipelines[0])[0]);
-      assert.equal(layouts(queued[0]).length, 2);
+      for (const entries of view.layouts.values())
+        assert.ok([...entries.values()].filter(e => e.buffer?.type?.endsWith("storage")).length <= limit);
     } finally {
       view.dispose();
     }

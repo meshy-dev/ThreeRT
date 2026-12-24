@@ -235,21 +235,21 @@ struct Params {
   clipFromWorld: mat4x4f,${extraShadows ? `
   extra: array<ShadowLamp, ${extraShadowCapacity}>,` : ""}
 };
-@group(0) @binding(0) var scene: acceleration_structure;
-@group(0) @binding(1) var depth: texture_depth_2d;
-@group(0) @binding(2) var normals: texture_2d<f32>;
-@group(0) @binding(3) var visibility: texture_storage_2d<rgba8unorm, write>;
-@group(0) @binding(4) var<uniform> params: Params;
-@group(0) @binding(5) var raw: texture_2d<f32>;
-${origins ? "@group(0) @binding(51) var shadowDelta: texture_2d<f32>;" : ""}
+@group(0) var scene: acceleration_structure;
+@group(0) var depth: texture_depth_2d;
+@group(0) var normals: texture_2d<f32>;
+@group(0) var visibility: texture_storage_2d<rgba8unorm, write>;
+@group(0) var<uniform> params: Params;
+@group(0) var raw: texture_2d<f32>;
+${origins ? "@group(0) var shadowDelta: texture_2d<f32>;" : ""}
 
 ${coverage}
 // Mask bits 1/64/128 select shadow cameras, 2 AO and 4 secondary shading.
 ${cutouts === "find" ? findCutoutsWGSL : shadowQuery(!!coverage,tinted)}
 ${cutouts === "test" ? coverageWGSL : ""}
 ${colored ? `
-@group(0) @binding(48) var chroma: texture_storage_2d_array<rgba8unorm,write>;
-@group(0) @binding(49) var chromaIn: texture_2d_array<f32>;` : ""}
+@group(0) var chroma: texture_storage_2d_array<rgba8unorm,write>;
+@group(0) var chromaIn: texture_2d_array<f32>;` : ""}
 
 const PI: f32 = 3.14159265358979;
 const filterIrradiance = ${filterIrradiance};

@@ -1,5 +1,7 @@
 /// <reference types="@webgpu/types" />
+import type { RenderGraph, Resources } from "./hybrid-graph.ts";
 import type { HybridStats } from "./hybrid-options.ts";
+import type { Kernel } from "./hybrid-shader.ts";
 import { WorldProbes, worldBytes, worldLevels, worldSteps, worldTraceWGSL, worldWGSL } from "./hybrid-world-probes.ts";
 
 // Diffuse light from probes on the visible surfaces. A probe stands on one
@@ -7,7 +9,6 @@ import { WorldProbes, worldBytes, worldLevels, worldSteps, worldTraceWGSL, world
 // light came from in the last frame. Probes share their light with those
 // beside them direction by direction, and a pixel takes the light that falls on
 // its own normal from the four around it.
-export const probeBinding = 47;
 // This table and the one of the world probes.
 export const probeBuffers = 2;
 const spacing = 16;
@@ -23,16 +24,6 @@ const steps = [
 ] as const;
 export type ProbeEntry = typeof steps[number][0];
 export const probeEntries: ProbeEntry[] = steps.map(step => step[0]);
-const depthReaders = [1, 2, 4, 28];
-// The rest reads only the probes and the parameters.
-const inputs: Partial<Record<ProbeEntry, number[]>> = {
-  placeProbes: depthReaders, markProbes: depthReaders, spawnProbes: depthReaders, settleProbes: [1, 4], surveyProbes: [...depthReaders, 32],
-};
-const worldOnly: ProbeEntry[] = ["keepWorld", "seatWorld", "rankWorld", "pickWorld", "splitWorld", "filterWorld"];
-const both: ProbeEntry[] = ["markWorld", "spreadWorld"];
-const withoutParameters: ProbeEntry[] = ["rankWorld", "splitWorld"];
-/** These see the scene. */
-export const tracesProbes = (name: ProbeEntry) => name === "traceProbes" || name === "traceWorld";
 const headBytes = 48;
 const slotBytes = 2 * 32 + 7 * 16 + 4 * texels * 8 + 4 * (2 + extraSamples + 9 + 1);
 // A pixel lies between the probes of four tiles, so there are two each way at least.
@@ -41,10 +32,15 @@ const tilesOf = (width: number, height: number) => Math.max(Math.ceil(width / sp
 const bytesOf = (width: number, height: number) => headBytes + Math.ceil(tilesOf(width, height) * 1.5) * slotBytes;
 
 export class ScreenProbes {
-  private readonly world = new WorldProbes();
+  private readonly device: GPUDevice;
+  private readonly world: WorldProbes;
   private buffer?: GPUBuffer;
   private indirect?: GPUBuffer;
-  private passes: [typeof steps[number], GPUComputePipeline, GPUBindGroup | undefined][] = [];
+
+  constructor(device: GPUDevice) {
+    this.device = device;
+    this.world = new WorldProbes(device);
+  }
 
   blocker(buffers: number, limits: GPUSupportedLimits, width: number, height: number): HybridStats["screenProbesReason"] {
     const bytes = Math.max(worldBytes, bytesOf(width, height));
@@ -52,51 +48,35 @@ export class ScreenProbes {
       bytes > limits.maxStorageBufferBindingSize || bytes > limits.maxBufferSize ? "storage-limit" : null;
   }
 
-  bind(device: GPUDevice, trace: GPUBindGroupEntry[], filter: GPUBindGroupEntry[], batch: Partial<Record<ProbeEntry, GPUComputePipeline>>,
-    width: number, height: number) {
+  /** The tables, with what the last frame left in them. */
+  tables(graph: RenderGraph, width: number, height: number) {
     // Half as many again can be added where the even ones miss a surface.
     const size = bytesOf(width, height);
     if (this.buffer?.size !== size) {
       this.buffer?.destroy();
-      this.buffer = device.createBuffer({ label: "ThreeRT screen probes", size,
+      this.buffer = this.device.createBuffer({ label: "ThreeRT screen probes", size,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
     }
-    this.indirect ??= device.createBuffer({ size: 12, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST });
-    const own = { binding: probeBinding, resource: { buffer: this.buffer } };
-    const world = this.world.bind(device);
-    trace.push(own, world);
-    filter.push(own);
-    this.passes = steps.map(step => {
-      const [name] = step;
-      const pipeline = batch[name]!;
-      if (tracesProbes(name)) return [step, pipeline, undefined];
-      const tables = worldOnly.includes(name) ? [world] : both.includes(name) ? [own, world] : [own];
-      const uses = inputs[name] ?? (withoutParameters.includes(name) ? [] : [4]);
-      return [step, pipeline, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0),
-        entries: [...tables, ...trace.filter(e => uses.includes(e.binding))] })];
-    });
+    this.indirect ??= this.device.createBuffer({ size: 12, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST });
+    return { probeTable: graph.import("screen probes", this.buffer), worldTable: this.world.table(graph) };
   }
 
-  encode(encoder: GPUCommandEncoder, scene: object, rays: GPUBindGroup, width: number, height: number) {
-    const tiles = tilesOf(width, height);
-    encoder.clearBuffer(this.buffer!, 0, 16);
-    this.world.begin(encoder, scene);
-    let compute = encoder.beginComputePass();
-    for (const [[name, size], pipeline, group] of this.passes) {
+  record(graph: RenderGraph, scene: object, kernels: Partial<Record<ProbeEntry, Kernel>>, resources: Resources & ReturnType<ScreenProbes["tables"]>,
+    width: number, height: number) {
+    const tiles = tilesOf(width, height), { probeTable, worldTable } = resources;
+    const count = graph.import("probe count", this.indirect!), rays = this.world.rays(graph);
+    graph.addClear(probeTable, 0, 16);
+    this.world.begin(graph, worldTable, scene);
+    for (const [name, size] of steps) {
+      const kernel = kernels[name]!;
       // Indirect arguments must not alias a writable storage binding.
-      if (name === "surveyProbes" || name === "traceWorld") {
-        compute.end();
-        if (name === "traceWorld") this.world.count(encoder);
-        else encoder.copyBufferToBuffer(this.buffer!, 0, this.indirect!, 0, 12);
-        compute = encoder.beginComputePass();
-      }
-      compute.setPipeline(pipeline);
-      compute.setBindGroup(0, group ?? rays);
-      if (size === "probes") compute.dispatchWorkgroupsIndirect(this.indirect!, 0);
-      else if (size === "rays" || size === "texels") this.world.dispatch(compute, size);
-      else compute.dispatchWorkgroups(size === "tiles" ? Math.ceil(tiles / 64) : size === "samples" ? Math.ceil(tiles * extraSamples / 64) : size);
+      if (name === "surveyProbes") graph.addBufferCopy(probeTable, 0, count, 12);
+      if (name === "traceWorld") graph.addBufferCopy(worldTable, 0, rays, 32);
+      if (size === "probes") graph.addDispatchIndirect(kernel, resources, count);
+      else if (size === "rays") graph.addDispatchIndirect(kernel, resources, rays);
+      else if (size === "texels") graph.addDispatchIndirect(kernel, resources, rays, 16);
+      else graph.addDispatch(kernel, resources, size === "tiles" ? Math.ceil(tiles / 64) : size === "samples" ? Math.ceil(tiles * extraSamples / 64) : size);
     }
-    compute.end();
   }
 
   invalidate() {
@@ -141,7 +121,7 @@ struct ProbeTable {
   views: array<ProbeView, 2>,
   slots: array<ProbeSlot>,
 }
-@group(0) @binding(${probeBinding}) var<storage, read_write> probeTable: ProbeTable;
+@group(0) var<storage, read_write> probeTable: ProbeTable;
 const PROBE_FAR = 65504.0;
 const PROBE_LEAST = 0.01;
 const PROBE_DEPTH_WEIGHT = -10000.0;

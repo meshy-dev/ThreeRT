@@ -5,7 +5,7 @@
 import * as T from "three/webgpu";
 import { ivec2, screenCoordinate, textureLoad } from "three/tsl";
 import type { RenderGraph } from "./hybrid-graph.ts";
-import { depthTexture, Kernel, storageTexture, uniformBuffer } from "./hybrid-kernel.ts";
+import { Shader } from "./hybrid-shader.ts";
 import { nativeBackend } from "./three-compat.ts";
 
 /** Pixels along the side of a square. */
@@ -13,9 +13,10 @@ const TILE = 16;
 /** A bit for each light. */
 export const TILE_LIGHTS = 32;
 
-const kernel = new Kernel("ThreeRT light tiles", {
-  depth: depthTexture, view: uniformBuffer("View"), lists: storageTexture("rg32uint"),
-}, /* wgsl */ `
+const shader = new Shader("ThreeRT light tiles", /* wgsl */ `
+@group(0) var depth: texture_depth_2d;
+@group(0) var<uniform> view: View;
+@group(0) var lists: texture_storage_2d<rg32uint, write>;
 struct View {
   // x and y of the projection's scale and shift.
   lens: vec4f,
@@ -114,7 +115,7 @@ export class LightTiles {
     device.queue.writeBuffer(this.uniform, 0, data, 0, 12 + 4 * count);
     renderer.initTexture(lists);
     graph.beginRecording(renderer.info.frame);
-    graph.addDispatch(kernel, {
+    graph.addDispatch(shader.kernel("main"), {
       depth: graph.import("depth", depth),
       view: graph.import("lights in view", this.uniform),
       lists: graph.import("light tiles", nativeBackend(renderer).get(lists).texture),

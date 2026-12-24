@@ -3,13 +3,12 @@ import { Fn, cameraNear, float, ivec2, positionView, screenCoordinate, textureLo
 
 // A second depth buffer keeps alpha-blended geometry out of the opaque
 // motion history and the screen-space shadow mask.
-export const thinBinding = { depth: 87, normal: 88, output: 89, input: 90 };
 
 export const thinDeclarations = /* wgsl */ `
-@group(0) @binding(${thinBinding.depth}) var thinDepth: texture_depth_2d;
-@group(0) @binding(${thinBinding.normal}) var thinGuide: texture_2d<f32>;
-@group(0) @binding(${thinBinding.output}) var thinOutput: texture_storage_2d<rgba16float,write>;
-@group(0) @binding(${thinBinding.input}) var thinInput: texture_2d<f32>;
+@group(0) var thinDepth: texture_depth_2d;
+@group(0) var thinGuide: texture_2d<f32>;
+@group(0) var thinOutput: texture_storage_2d<rgba16float,write>;
+@group(0) var thinInput: texture_2d<f32>;
 struct EyeRay {
   position: vec3f, bias: f32, normal: vec3f, gloss: vec3f,
   rough: f32, metal: f32, diffuse: u32, specular: u32

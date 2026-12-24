@@ -1,6 +1,6 @@
 /// <reference types="@webgpu/types" />
 import type { RenderGraph } from "./hybrid-graph.ts";
-import { Kernel, storageBuffer } from "./hybrid-kernel.ts";
+import { Shader } from "./hybrid-shader.ts";
 import { localFalloff } from "./hybrid-volumes.ts";
 
 // Cubes of cells around the camera, each twice as wide as the one inside it.
@@ -89,7 +89,8 @@ fn nextLight(walk: ptr<function, LightWalk>) -> u32 {
 `;
 
 // The list and its grid share a buffer, so a trace needs no other binding.
-const kernel = new Kernel("ThreeRT light grid", { rows: storageBuffer("array<vec4u>") }, /* wgsl */ `
+const shader = new Shader("ThreeRT light grid", /* wgsl */ `
+@group(0) var<storage, read_write> rows: array<vec4u>;
 ${localFalloff}
 ${cellsWGSL}
 fn vector(i: u32) -> vec4f { return bitcast<vec4f>(rows[i]); }
@@ -166,5 +167,5 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 `);
 
 export function buildLightGrid(graph: RenderGraph, rows: GPUBuffer) {
-  graph.addDispatch(kernel, { rows: graph.import("light lists", rows) }, Math.ceil(cells / threads));
+  graph.addDispatch(shader.kernel("main"), { rows: graph.import("light lists", rows) }, Math.ceil(cells / threads));
 }

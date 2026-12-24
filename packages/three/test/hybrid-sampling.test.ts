@@ -24,7 +24,7 @@ test("adaptive sampling only reads feedback with a built-in temporal filter", ()
 test("a joint provider can release ownership without rebuilding the pass", () => {
   const plan = planSampling({ denoiser: "dlss-rr", raySampling: "adaptive", reflectionSamples: 2 });
   assert.ok(plan.reconstruct && plan.motion && plan.validateColor && plan.classifyReflections);
-  const filter = new TemporalFilter(12, plan.accumulate, plan.validateColor);
+  const filter = new TemporalFilter({} as GPUDevice, 12, plan.accumulate, plan.validateColor);
   for (const joint of [true, false, true]) {
     const history = filter.keepsLight({ ...directPlan, joint });
     assert.equal(effectiveSampling(plan.requested, history), joint ? "sobol" : "adaptive");
