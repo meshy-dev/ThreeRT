@@ -2,8 +2,10 @@
 // which mesh belongs to which asset, what an edit puts on it, and what a paused picture repeats.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { GlbWriter, readGLB } from "../asset/glb.ts";
 import { loadModel } from "../asset/model.ts";
-import { addParts, takeParts } from "../asset/parts.ts";
+import { addParts } from "../asset/parts.ts";
+import { takeParts } from "../asset/take.ts";
 import { applyPlan, withParts, type Plan, type Step } from "../asset/plan.ts";
 import { bytesOf, elsewhere, roofed, run } from "./samples.ts";
 
@@ -21,9 +23,9 @@ tracker.onCopy = (c: any) => { copies.push(c); if (saved) swapper.waiting.add(c)
 
 const parse = (bytes: Uint8Array | string, loader = new GLTFLoader()): Promise<any> => new Promise((done, fail) => loader.parse(typeof bytes === "string" ? bytes : bytes.slice().buffer, "", done, fail));
 /** A game's scene with a freshly loaded file. `edits`: what an earlier session has left. */
-async function game(name: string, edits?: Step[]) {
+async function game(name: string, edits?: Step[], bytes: Uint8Array = bytesOf(name)) {
   copies = []; saved = edits; tracker.assets.clear(); swapper.shown.clear(); swapper.unfit.clear();
-  const gltf = await parse(bytesOf(name), Object.assign(new GLTFLoader(), { liveEditURL: `http://game/assets/${name}.glb` })), scene = new THREE.Scene();
+  const gltf = await parse(bytes, Object.assign(new GLTFLoader(), { liveEditURL: `http://game/assets/${name}.glb` })), scene = new THREE.Scene();
   return { gltf, scene, root: gltf.scene, mesh: gltf.scene.getObjectByProperty("isMesh", true) };
 }
 /** The game's time, which goes on with every frame. */
@@ -46,6 +48,13 @@ const plan = (add: Plan["add"], on?: string[]) => applyPlan([], { add }, ["Rock"
 const top = (mesh: any) => { mesh.updateWorldMatrix(true, false); return new THREE.Box3().setFromObject(mesh, true).max.y; };
 const near = (a: number, b: number, what: string, by = 1e-3) => assert.ok(Math.abs(a - b) < by, `${what}: ${a}, not ${b}`);
 const TALL = plan([{ op: "scale", height: 2 }]);
+let files = 0;
+/** The step for a file that another program has made of an asset. */
+function replaced(bytes: Uint8Array, back: Uint8Array, on?: string[]) {
+  const name = "file" + files++, model = loadModel(bytes);
+  addParts(name, takeParts({ bytes, model }, model, back).file);
+  return withParts([], name, { on });
+}
 
 test("meshes cloned one by one, and by copy(), become copies that show the edit", async () => {
   const { scene, mesh } = await game("rock", TALL), high = top(mesh);
@@ -710,7 +719,7 @@ test("the colliders of objects that come after an edit, and those that the game 
 
 test("parts from another program go on the game's own objects, with what it has given them, and its colliders follow", async () => {
   const { R, world, height, frame } = await physics(), { root, scene, mesh } = await game("rock", []), { asset } = tracker.tag(mesh), { geometry } = mesh, bytes = bytesOf("rock"), { count } = geometry.attributes.position;
-  const from = (high: number, on?: string[]) => { const name = "roof" + high; addParts(name, takeParts(bytes, loadModel(bytes), elsewhere(bytes, p => roofed(p, high))).file); return withParts([], name, { on }); };
+  const from = (high: number, on?: string[]) => replaced(bytes, elsewhere(bytes, p => roofed(p, high)), on);
   // A number for every vertex, for the wind in a shader of the game's own.
   geometry.setAttribute("wind", new THREE.BufferAttribute(Float32Array.from({ length: count }, (_, i) => geometry.attributes.position.getY(i)), 1));
   const second = root.clone(), rocks = [mesh, second.getObjectByProperty("isMesh", true)], was = tall(mesh), points = geometry.attributes.position.array.slice();
@@ -724,7 +733,7 @@ test("parts from another program go on the game's own objects, with what it has 
     assert.ok(a > was + high * 0.8, `${high}: ${a} from ${was}`);
     near(b, on ? was : a, "the other one");
     assert.deepEqual([Object.keys(attributes).sort(), index.count], [Object.keys(geometry.attributes).sort(), geometry.index.count + 6]);
-    for (const [name, l] of Object.entries(attributes) as [string, any][]) assert.equal(l.count, count + 3, name);
+    for (const [name, l] of Object.entries(attributes) as [string, any][]) assert.equal(l.count, count + 6, name);
     for (let i = 0; i < count; i++) assert.equal(attributes.wind.getX(i), geometry.attributes.wind.getX(i));
     for (const [c, m] of [[hulls[0], a], [hulls[1], b], [solid, a], [box, b]]) near(height(c), m, "a collider", 0.01);
   }
@@ -732,6 +741,73 @@ test("parts from another program go on the game's own objects, with what it has 
   saved = []; show(asset, []); world.step();
   for (const r of rocks) assert.equal(r.geometry, geometry);
   for (const c of [...hulls, solid, box]) near(height(c), was, "a collider afterwards", 0.01);
+  swapper.onShape = () => {};
+});
+
+test("parts from another program keep what the game has made of the old ones", async () => {
+  // Each copy has its own cell of a picture.
+  const rock = bytesOf("rock"), roof = elsewhere(rock, p => roofed(p));
+  for (const back of [roof, elsewhere(rock, p => ({ ...roofed(p), rest: [] }))]) {
+    const { scene, mesh } = await game("rock"), { uv } = mesh.geometry.attributes;
+    for (let i = 0; i < uv.count; i++) uv.setXY(i, 0.5 + uv.getX(i) % 1 / 4, 0.75 + uv.getY(i) % 1 / 4);
+    scene.add(mesh); draw(scene);
+    saved = replaced(rock, back); show(copies[0].asset, saved); draw(scene);
+    const now = mesh.geometry.attributes.uv;
+    assert.notEqual(now, uv);
+    for (let i = 0; i < uv.count; i++) { near(now.getX(i), uv.getX(i), "u of vertex " + i, 1e-4); near(now.getY(i), uv.getY(i), "v of vertex " + i, 1e-4); }
+  }
+  // Its own material does not show the colours that the vertices have in the file.
+  const dark = elsewhere(rock, p => ({ color: Float32Array.from({ length: p.position.length / 3 * 4 }, (_, i) => i % 4 === 3 ? 1 : 0.1) })), { scene, mesh } = await game("rock", undefined, dark);
+  mesh.material = new THREE.MeshStandardMaterial({ color: "#c08040" });
+  scene.add(mesh); draw(scene);
+  saved = replaced(dark, elsewhere(dark, p => roofed(p))); show(copies[0].asset, saved);
+  draw(scene, saved, () => assert.deepEqual([mesh.material.vertexColors, color(mesh)], [false, "c08040"]));
+  // Numbers that a small format can't hold get a larger one.
+  const w = new GlbWriter(readGLB(rock)), wide = loadModel(rock).parts[0].rest[0].array;
+  w.json.meshes![0].primitives[0].attributes.TEXCOORD_0 = w.add(Uint16Array.from(wide, v => Math.round((v - Math.floor(v)) * 65535)), "VEC2", { target: 34962, normalized: true });
+  const small = w.finish(), other = await game("rock", undefined, small), before = other.mesh.geometry.attributes.uv;
+  assert.equal(before.array.constructor, Uint16Array);
+  other.scene.add(other.mesh); draw(other.scene);
+  saved = replaced(small, elsewhere(small, p => ({ rest: p.rest.map(r => ({ name: r.name, size: r.size, array: r.array.map(v => v * 1.8) })) }))); show(copies[0].asset, saved); draw(other.scene);
+  for (let i = 0; i < before.count; i++) near(other.mesh.geometry.attributes.uv.getX(i), before.getX(i) * 1.8, "u of vertex " + i, 1e-3);
+});
+
+test("a field of instances stays in the picture when their shape grows to one side", async () => {
+  const rock = bytesOf("rock"), { scene, mesh } = await game("rock"), field = new THREE.InstancedMesh(mesh.geometry, mesh.material, 3), at = new THREE.Matrix4(), v = new THREE.Vector3();
+  for (let i = 0; i < 3; i++) field.setMatrixAt(i, at.makeTranslation(i * 2, 0, 0));
+  scene.add(field); draw(scene);
+  // three.js measures it once, at the first picture.
+  field.computeBoundingSphere();
+  saved = replaced(rock, elsewhere(rock, p => ({ position: p.position.map((n, i) => i % 3 === 1 && n < 0.3 ? n - 1.6 : n) }))); show(copies[0].asset, saved); draw(scene);
+  const { position } = field.geometry.attributes;
+  for (let i = 0; i < 3; i++) { field.getMatrixAt(i, at); for (let k = 0; k < position.count; k++) assert.ok(field.boundingSphere.distanceToPoint(v.fromBufferAttribute(position, k).applyMatrix4(at)) < 1e-4, `vertex ${k} of instance ${i}`); }
+});
+
+test("colliders follow a change of the faces alone, and a shape that becomes flat", async () => {
+  // Four corners, not in one plane. Which two are connected decides where the ground is.
+  const quad = (index: number[]) => elsewhere(bytesOf("rock"), () => ({ position: Float32Array.of(-2, 0, -2, -2, 1, 2, 2, 0, 2, 2, 1, -2), normal: Float32Array.of(0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0), index: Uint32Array.from(index), rest: [], color: undefined }));
+  const valley = quad([0, 1, 2, 0, 2, 3]), hill = quad([0, 1, 3, 1, 2, 3]);
+  for (const late of [false, true]) {
+    const { R, world, frame } = await physics(), { root, scene, mesh } = await game("rock", undefined, valley), { asset } = tracker.tag(mesh), make = () => world.createCollider(R.ColliderDesc.trimesh(mesh.geometry.attributes.position.array.slice(), Uint32Array.from(mesh.geometry.index.array)));
+    let ground = late ? undefined : make();
+    scene.add(root); for (let i = 0; i < 4; i++) frame(scene);
+    saved = replaced(valley, hill); show(asset, saved);
+    ground ??= make();
+    for (let i = 0; i < 4; i++) frame(scene);
+    world.step();
+    assert.deepEqual([...ground!.shape.indices], [...mesh.geometry.index.array], late ? "made after the edit" : "made before the edit");
+    swapper.onShape = () => {};
+  }
+  const rock = bytesOf("rock"), { R, world, frame } = await physics(), { root, scene, mesh } = await game("rock"), { asset } = tracker.tag(mesh);
+  scene.add(root);
+  const box = new THREE.Box3().setFromObject(mesh, true), size = box.getSize(new THREE.Vector3()), m = box.getCenter(new THREE.Vector3()), c = world.createCollider(R.ColliderDesc.cuboid(size.x / 2, size.y / 2, size.z / 2).setTranslation(m.x, m.y, m.z));
+  for (let i = 0; i < 4; i++) frame(scene);
+  saved = replaced(rock, elsewhere(rock, p => ({ position: p.position.map((v, i) => i % 3 === 1 ? 0.02 + v * 1e-4 : v), normal: p.normal.map((_, i) => i % 3 === 1 ? 1 : 0) }))); show(asset, saved); world.step();
+  const top = c.translation().y + c.halfExtents().y;
+  assert.ok(Math.abs(top - new THREE.Box3().setFromObject(mesh, true).max.y) < 0.01 && c.halfExtents().y > 0, `the box ends at ${top}`);
+  // Back from flat, it is as high as it was.
+  saved = []; show(asset, []); world.step();
+  near(c.halfExtents().y, size.y / 2, "undone"); near(c.translation().y, m.y, "undone, its place");
   swapper.onShape = () => {};
 });
 

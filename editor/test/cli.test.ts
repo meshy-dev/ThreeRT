@@ -123,9 +123,11 @@ test("an asset goes to another program and comes back", async () => {
   assert.match(await p.ok("history", "crate"), /→ 2 {2}taper1, replace1.*“from back\.glb”/);
   assert.match(await p.ok("replace", "crate", "--with", "back.glb"), /stays at version 2: nothing to change/);
   writeFileSync(join(p.dir, "lid.glb"), elsewhere(bytesOf("crate"), q => q.name === "Lid" ? roofed(q, 0.7) : null));
-  assert.match(await p.ok("replace", "crate", "--with", "lid.glb"), /does not have Box, so that stays as it is/);
+  assert.match(await p.ok("replace", "crate", "--with", "lid.glb", "--dry-run"), /does not have Box, so that stays as it is/);
+  assert.deepEqual((await p.json("replace", "crate", "--with", "lid.glb")).kept, ["Box"]);
   rmSync(join(p.dir, "edits/parts"), { recursive: true });
-  assert.match(await p.ok("show", "crate"), /is not there any more, and replace1 takes its parts from it/);
+  assert.match(await p.ok("show", "crate"), /is not there, and replace1 takes its parts from it/);
+  assert.match((await p.json("show", "crate")).lost.join(), /is not there, and replace1/);
   assert.match(await p.ok("undo", "crate"), /version 2/);
 });
 

@@ -4,7 +4,7 @@
 // Amounts are shares (0 to 1) of the object's own size, so the same number means the same thing for a pebble and a
 // cliff. "Top" is the top as the player sees it: Body.orient has turned the points before an operation runs.
 import { hexToLinear, NO_POINT, type Body, type Limb, type Part, type Vec3 } from "./model.ts";
-import { partsIn } from "./parts.ts";
+import { partsIn, rehung } from "./parts.ts";
 
 export type Where = "all" | "top" | "sides" | "bottom" | "click";
 export interface NumberParam { kind: "number"; unit: string; min: number; max: number; default: number; step: number; doc: string }
@@ -547,10 +547,11 @@ export const OPERATIONS: Record<string, Operation> = {
     says: "", where: ["all"], params: {}, file: true,
     run({ body, file, warn }) {
       const shapes = new Map<Limb, Part>();
-      for (const { part, primitive, shape, look } of partsIn(file!)) {
-        const limb = body.limbsOf(part).find(l => l.part.primitive === primitive);
+      for (const taken of partsIn(file!)) {
+        const { part, primitive, look } = taken, limb = body.limbsOf(part).find(l => l.part.primitive === primitive);
         if (!limb) { warn(`the asset has no part ${part} any more, so that one was left out`); continue; }
-        if (shape) shapes.set(limb, shape);
+        const shape = rehung(taken, limb.part);
+        if (shape) shapes.set(limb, shape); else if (taken.shape) warn(`${part} hangs on bones that the asset does not have any more, so its shape was left out`);
         if (look) body.paint(limb, coat => { coat.look = { ...coat.look, ...look }; });
       }
       if (shapes.size) body.replace(shapes);

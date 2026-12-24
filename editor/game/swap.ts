@@ -210,7 +210,7 @@ export class Swapper {
         const at = rest.findIndex(r => named(r, name)), array = this.read(a, rest[at]?.array);
         // A game can move an object's place on a texture, or give each point a value of its own.
         if (at < 0) rest.push({ name: "game:" + name, array, size: a.itemSize });
-        else if (array !== rest[at].array && !/^(JOINTS|WEIGHTS)/.test(rest[at].name)) rest[at] = { ...rest[at], array };
+        else if (array !== rest[at].array && !/^(JOINTS|WEIGHTS)/.test(rest[at].name)) rest[at] = { ...rest[at], array, game: shiftOf(rest[at].array, array, a.itemSize) };
       }
       const changed = rest.filter((r, i) => r.array !== part.rest[i]?.array);
       if (look === part.look && color === part.color && !changed.length) continue;
@@ -533,7 +533,7 @@ export class Swapper {
           attribute(name, rgba, a.itemSize, a.normalized, v => as(a, a.itemSize === 4 ? v : v.filter((_: number, i: number) => i % 4 !== 3)));
         } else {
           const i = part.rest.findIndex(r => named(r, name));
-          if (i >= 0 && part.rest[i].array !== was.rest[i].array) attribute(name, part.rest[i].array, a.itemSize, a.normalized, v => as(a, v));
+          if (i >= 0 && part.rest[i].array !== was.rest[i].array) attribute(name, part.rest[i].array, a.itemSize, a.normalized && fits(a, part.rest[i].array), v => as(a, v));
           else if (same) own();
         }
       }
@@ -646,18 +646,18 @@ function reshape(mesh: THREE.Mesh, geometry: THREE.BufferGeometry) {
 
 /** How much farther the points of a mesh can reach with another shape. */
 function growth(mesh: THREE.Mesh, from: THREE.BufferGeometry, to: THREE.BufferGeometry): number {
-  const reach = (g: THREE.BufferGeometry) => { const { center, radius } = sphereOf(g); return (center.length() + radius) * (stretches.get(g)?.vertices.getMaxScaleOnAxis() ?? 1); };
-  const more = reach(to) - reach(from), many = mesh as THREE.InstancedMesh, one = new THREE.Matrix4();
+  const ball = (g: THREE.BufferGeometry) => { const s = stretches.get(g), { center, radius } = sphereOf(g); return s ? { center: center.clone().applyMatrix4(s.vertices), radius: radius * s.vertices.getMaxScaleOnAxis() } : { center, radius }; };
+  const a = ball(from), b = ball(to), more = a.center.distanceTo(b.center) + b.radius - a.radius, many = mesh as THREE.InstancedMesh, one = new THREE.Matrix4();
   if (!(more > 0 && more < Infinity)) return 0;
   let scale = 1;
   if (many.isInstancedMesh) for (let i = 0; i < many.count; i++) { many.getMatrixAt(i, one); scale = Math.max(scale, one.getMaxScaleOnAxis()); }
   return more * scale;
 }
 
-/** Whether two geometries have their points in the same places, so that nothing but the look has changed. */
+/** Whether two geometries have the same triangles in the same places, so that nothing but the look has changed. */
 function sameShape(a: THREE.BufferGeometry, b: THREE.BufferGeometry): boolean {
-  const p = a.attributes.position?.array, q = b.attributes.position?.array;
-  return stretches.get(a) === stretches.get(b) && (p === q || (p?.length === q?.length && a.index?.count === b.index?.count && Array.prototype.every.call(p, (v: number, i: number) => v === q[i])));
+  const alike = (p?: ArrayLike<number>, q?: ArrayLike<number>) => p === q || (p?.length === q?.length && Array.prototype.every.call(p, (v: number, i: number) => v === q![i]));
+  return stretches.get(a) === stretches.get(b) && alike(a.attributes.position?.array, b.attributes.position?.array) && alike(a.index?.array, b.index?.array);
 }
 
 /** Whether a buffer has one entry for every vertex, and not one for every instance. */
@@ -761,6 +761,17 @@ const BUILTIN = new Set(["position", "normal", "tangent", "color"]);
 /** glTF's names for the attributes three.js has other names for. */
 const NAMES: Record<string, string> = { uv: "TEXCOORD_0", uv1: "TEXCOORD_1", uv2: "TEXCOORD_2", uv3: "TEXCOORD_3", skinIndex: "JOINTS_0", skinWeight: "WEIGHTS_0" };
 const named = (r: Part["rest"][number], name: string) => r.name === NAMES[name] || r.name.toLowerCase() === name || r.name === "game:" + name;
+/** The factor and the shift that take one list of numbers per vertex to another, or null when it takes more than that. */
+function shiftOf(from: Float32Array, to: Float32Array, size: number): { by: number[]; plus: number[] } | null {
+  const by: number[] = [], plus: number[] = [];
+  for (let k = 0; k < size; k++) {
+    let low = k, high = k;
+    for (let i = k; i < from.length; i += size) { if (from[i] < from[low]) low = i; if (from[i] > from[high]) high = i; }
+    by.push(from[high] === from[low] ? 1 : (to[high] - to[low]) / (from[high] - from[low]));
+    plus.push(to[low] - from[low] * by[k]);
+  }
+  return from.length === to.length && from.every((v, i) => Math.abs(v * by[i % size] + plus[i % size] - to[i]) < 1e-4) ? { by, plus } : null;
+}
 const isIdentity = (m: THREE.Matrix4) => m.elements.every((v, i) => v === (i % 5 === 0 ? 1 : 0));
 
 /** Which material values an edit changes, as a name. */
@@ -771,10 +782,12 @@ function lookKey(part: Part, was: Part): string {
   return JSON.stringify(changed);
 }
 
-/** Values in the number format of an existing attribute. */
+/** Whether an attribute's number format has room for these values. A picture that repeats has places beyond 0 to 1. */
+const fits = ({ array, normalized }: THREE.BufferAttribute, values: Float32Array) => !normalized || array instanceof Float32Array || values.every(v => v <= 1.001 && v >= (array instanceof Int8Array || array instanceof Int16Array ? -1.001 : -1e-3));
+/** Values in the number format of an existing attribute, if they fit. */
 function as(like: THREE.BufferAttribute, values: Float32Array): Numbers {
   const Kind = like.array.constructor as { new(n: number): Numbers };
-  if (Kind as unknown === Float32Array) return values;
+  if (Kind as unknown === Float32Array || !fits(like, values)) return values;
   const out = new Kind(values.length), top = out instanceof Uint8Array ? 255 : out instanceof Uint16Array ? 65535 : out instanceof Int8Array ? 127 : out instanceof Int16Array ? 32767 : 1;
   for (let i = 0; i < values.length; i++) out[i] = Math.round(like.normalized ? values[i] * top : values[i]);
   return out;

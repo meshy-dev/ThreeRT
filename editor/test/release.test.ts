@@ -151,6 +151,20 @@ test("the module has what applies the edits and nothing of the editor", async ()
   assert.deepEqual(Object.keys(metafile.inputs).map(f => basename(f)).sort(), ["fade.ts", "frames.ts", "glb.ts", "made.ts", "measure.ts", "model.ts", "ops.ts", "parts.ts", "physics.ts", "pixels.ts", "plan.ts", "player.ts", "release.ts", "swap.ts", "track.ts"]);
 });
 
+test("a build says what a step can't do any more since the asset was exported again", () => {
+  const root = mkdtempSync(join(tmpdir(), "edit-again-")), own = new Store(root), file = join(root, "assets/crate.glb"), warned: string[] = [], { warn } = console;
+  mkdirSync(join(root, "assets")); writeFileSync(file, bytesOf("crate"));
+  own.replace("assets/crate.glb", elsewhere(bytesOf("crate"), p => p.name === "Lid" ? roofed(p) : undefined), {});
+  console.warn = text => { warned.push(text); };
+  try {
+    assert.ok(editsModule(root)); assert.deepEqual(warned, []);
+    writeFileSync(file, elsewhere(bytesOf("crate"), p => p.name === "Lid" ? { name: "Cover" } : undefined));
+    assert.ok(editsModule(root));
+  } finally { console.warn = warn; rmSync(root, { recursive: true, force: true }); }
+  assert.equal(warned.length, 1, warned.join("\n"));
+  assert.match(warned[0], /assets-crate\.json, replace1: .*Lid/);
+});
+
 test("a broken list stops the build and says which one it is", async () => {
   const list = store.file("assets/crate.glb"), broken = (text: string, says: RegExp) => { writeFileSync(list, text); assert.throws(() => editsModule(project), says); };
   broken("{", /edits\/assets-crate\.json can't be read.*--no-edits/s);

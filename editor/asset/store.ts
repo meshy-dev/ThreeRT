@@ -14,7 +14,8 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { loadModel, saveModel, type Model, type Vec3 } from "./model.ts";
 import { applies, applyPlan, evaluate, measureChange, slidersFor, variant, withParts, type Place, type Plan, type Result, type Slider, type Step } from "./plan.ts";
 import { OPERATIONS } from "./ops.ts";
-import { addParts, hasParts, takeParts } from "./parts.ts";
+import { addParts, hasParts } from "./parts.ts";
+import { takeParts } from "./take.ts";
 
 export interface Version { id: number; by: "note" | "slider" | "cli"; note?: string; steps: Step[]; sliders: Slider[] }
 interface File { asset: string; source: string; current: number; versions: Version[] }
@@ -127,20 +128,23 @@ export class Store {
 
   private partsFile(name: string) { return join(this.folder, "parts", name + ".glb"); }
 
-  /** The files that these steps take parts from, by their names. Throws when one is not there or was changed. */
-  parts(steps: Step[]): Map<string, Uint8Array> {
+  /** The files that these steps take parts from, by their names. One that is not there or was changed gets a line in
+   *  `lost`. Without such a list this throws. */
+  parts(steps: Step[], lost?: string[]): Map<string, Uint8Array> {
     const out = new Map<string, Uint8Array>();
     for (const { id, file } of steps) if (file && !out.has(file)) {
       const path = this.partsFile(file), bytes = existsSync(path) ? new Uint8Array(readFileSync(path)) : undefined;
-      if (!bytes || sha(bytes).slice(0, 16) !== file) throw new Error(`edits/parts/${file}.glb ${bytes ? "is not what it was" : "is not there any more"}, and ${id} takes its parts from it. Bring it back, or take that step out.`);
-      out.set(file, bytes);
+      if (bytes && sha(bytes).slice(0, 16) === file) { out.set(file, bytes); continue; }
+      const message = `edits/parts/${file}.glb ${bytes ? "is not what it was" : "is not there"}, and ${id} takes its parts from it. Bring it back, or take that step out.`;
+      if (!lost) throw new Error(message);
+      if (!lost.includes(message)) lost.push(message);
     }
     return out;
   }
 
   /** The same list, ready to be worked out. A file that is gone is only a warning then, or nobody could take its step out. */
   private ready(steps: Step[]): Step[] {
-    for (const s of steps) if (s.file && !hasParts(s.file)) try { for (const [name, bytes] of this.parts([s])) addParts(name, bytes); } catch { /* see above */ }
+    for (const [name, bytes] of this.parts(steps.filter(s => s.file && !hasParts(s.file)), [])) addParts(name, bytes);
     return steps;
   }
 
@@ -213,6 +217,8 @@ export class Store {
   /** Whether the source file is another one than at the first edit. */
   changedSource(key: string) { const { source } = this.read(key); return !!source && source !== this.source(key).hash; }
 
+  private now(file: File) { return file.versions.find(v => v.id === file.current); }
+
   /** Adds a version after the current one. The caller has checked the steps. */
   private commit(file: File, version: Omit<Version, "id">) {
     const at = file.versions.findIndex(v => v.id === file.current), last = file.versions[at], next = file.versions.slice(0, at + 1);
@@ -239,30 +245,42 @@ export class Store {
   /** Puts the parts that a GLB from another program has changed in the place of the asset's. `part`: only this one. */
   replace(key: string, other: Uint8Array, place: Place, { part, ...how }: { part?: string; note?: string; dry?: boolean; expect?: number } = {}) {
     let kept: string[] = [];
-    const done = this.change(key, place, { by: "cli", ...how }, (before, { bytes, model }) => {
-      const copy = place.on?.[0], last = before.at(-1), again = last?.file && String(last.on) === String(place.on) && !last.except;
-      const from = (steps: Step[]) => takeParts(bytes, evaluate(model, steps, copy).model, other, part);
+    const done = this.change(key, place, { by: "cli", ...how }, (before, source, file) => {
+      const { model } = source, meant = place.on ?? this.copies(key).map(c => c.id), copy = meant[0], shapes = Map.groupBy(meant, c => variant(before, c));
+      // The file has one of their shapes, and nobody can say which.
+      if (shapes.size > 1) throw new Error(`${meant.join(" and ")} do not have the same shape now, so one file can't be for all of them. Say which it is for: ${[...shapes.values()].map(c => "--copy " + c.join(",")).join(", or ")}.`);
+      const last = before.at(-1), again = last?.file && String(last.on) === String(place.on) && !last.except;
+      const from = (steps: Step[]) => takeParts(source, evaluate(model, this.ready(steps), copy).model, other, part);
       let base = before, found = from(before);
+      const anew = found.changed;
       // The file has all that the one before it had. That one would only make the list and the game's files longer.
       if (again && found.whole && found.changed.length) found = from(base = before.slice(0, -1));
       kept = found.kept;
-      const warnings = found.warnings.map(message => ({ step: "replace", message }));
-      if (!found.changed.length) return { steps: base, sliders: [], warnings };
+      const { changed } = found, warnings = found.warnings.map(message => ({ step: "replace", message })), sliders = this.now(file)?.sliders.filter(s => base.some(b => b.id === s.step)) ?? [];
+      if (!changed.length) return { steps: base, sliders, warnings, copy };
+      // The program may have been given an older version. What it has not changed there is a change now.
+      const older = new Map<string, number>(), at = file.versions.findIndex(v => v.id === file.current);
+      for (const { id, steps } of [...file.versions.slice(Math.max(0, at - 5), Math.max(0, at)).reverse(), { id: 0, steps: [] }]) {
+        if (JSON.stringify(steps) === JSON.stringify(base) || older.size === anew.length) continue;
+        const now = from(steps).changed;
+        for (const name of anew) if (!now.includes(name) && !older.has(name)) older.set(name, id);
+      }
+      for (const [name, id] of older) warnings.push({ step: "replace", message: `${name} is as it was in version ${id}. If the file was made from that one, the edits of ${name} since then are gone: undo this, and take over only the part that you have changed, with --part.` });
       const name = sha(found.file).slice(0, 16);
       addParts(name, found.file);
       // Nothing names it until the list is saved, and then it has to be there.
       if (!how.dry) writeWhole(this.partsFile(name), found.file);
-      return { steps: withParts(base, name, place), sliders: [], warnings };
+      return { steps: withParts(base, name, place), sliders, warnings, copy };
     });
     return { ...done, kept };
   }
 
   private change(key: string, place: Place, { by, note, dry, expect }: { by: Version["by"]; note?: string; dry?: boolean; expect?: number },
-    how: (before: Step[], source: { bytes: Uint8Array; model: Model }) => { steps: Step[]; sliders: Slider[]; warnings: Result["warnings"] }) {
+    how: (before: Step[], source: { bytes: Uint8Array; model: Model }, file: File) => { steps: Step[]; sliders: Slider[]; warnings: Result["warnings"]; copy?: string }) {
     return this.update(key, file => {
-      const source = this.source(key), { model } = source, before = this.ready(file.versions.find(v => v.id === file.current)?.steps ?? []);
+      const source = this.source(key), { model } = source, before = this.ready(this.now(file)?.steps ?? []);
       if (!model.parts.length) throw new Error(`${key} has nothing that can be edited: ${model.skipped.join(", ") || "no meshes"}`);
-      const { steps, sliders, warnings } = how(before, source), copy = place.on?.[0], old = evaluate(model, before, copy).model, now = evaluate(model, steps, copy);
+      const { steps, sliders, warnings, copy = place.on?.[0] } = how(before, source, file), old = evaluate(model, before, copy).model, now = evaluate(model, steps, copy);
       for (const p of now.model.parts) if (p.position.some(v => !Number.isFinite(v))) throw new Error(`The edit would break the surface of ${p.name}`);
       const changed = JSON.stringify(steps) !== JSON.stringify(before);
       const version = changed && !dry ? this.commit(file, { by, note, steps, sliders }) : file.current;
@@ -290,7 +308,7 @@ export class Store {
 
   set(key: string, stepId: string, param: string, value: number, by: Version["by"] = "slider", expect?: number): number {
     return this.update(key, file => {
-      const now = file.versions.find(v => v.id === file.current), steps = now?.steps ?? [], s = numberOf(steps, stepId, param, value);
+      const now = this.now(file), steps = now?.steps ?? [], s = numberOf(steps, stepId, param, value);
       if (s.values[param] === value) return file.current;
       return this.commit(file, { by, note: by === "cli" ? `set ${stepId} ${param} ${value}` : undefined, steps: steps.map(x => x === s ? { ...s, values: { ...s.values, [param]: value } } : x), sliders: now!.sliders });
     }, expect);
@@ -343,6 +361,8 @@ export class Store {
     const { steps, version } = this.get(key), { bytes, model } = this.source(key);
     const named = [...new Set([...this.copies(key).map(c => c.id), ...steps.flatMap(s => [...s.on ?? [], ...s.except ?? [], ...Object.keys(s.ups ?? {})])])].sort(), groups = new Map<string, string[]>();
     const split = steps.some(s => s.on || s.except || s.ups);
+    // Nobody would see that a part in the file is the old one.
+    this.parts(steps);
     for (const c of split ? named : []) { const v = variant(steps, c); groups.set(v, [...groups.get(v) ?? [], c]); }
     const jobs: { copies: string[] | "all"; copy?: string }[] = split ? [...groups.values()].map(g => ({ copies: g, copy: g[0] })) : [{ copies: "all" }];
     return jobs.map(j => {

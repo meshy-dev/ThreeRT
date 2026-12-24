@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { GlbWriter, readGLB } from "../asset/glb.ts";
 import { Body, loadModel, saveModel, type Model, type Part } from "../asset/model.ts";
-import { addParts, partsIn, takeParts } from "../asset/parts.ts";
+import { addParts, partsIn } from "../asset/parts.ts";
+import { takeParts } from "../asset/take.ts";
 import { applyPlan, evaluate, variant, withParts, type Plan, type Step, type StepCache } from "../asset/plan.ts";
 import { editsModule } from "../release/edits.ts";
 import { Store } from "../asset/store.ts";
@@ -30,7 +31,7 @@ const only = (name: string, change: (p: Part) => Partial<Part> | null) => (p: Pa
 let names = 0;
 /** What a file makes of an asset without edits. */
 function taken(bytes: Uint8Array, other: Uint8Array, name?: string) {
-  const source = loadModel(bytes), found = takeParts(bytes, source, other, name), id = "test" + names++;
+  const source = loadModel(bytes), found = takeParts({ bytes, model: source }, source, other, name), id = "test" + names++;
   addParts(id, found.file);
   return { source, found, steps: withParts([], id, {}), ...evaluate(source, withParts([], id, {})) };
 }
@@ -159,7 +160,7 @@ test("what the other program does not write comes from the nearest place on the 
   const { found, steps } = taken(bytes, elsewhere(bytes, q => ({ ...roofed(q), color: undefined, rest: [] })));
   assert.deepEqual(found.warnings, []);
   const shown: Model = { ...source, parts: [{ ...p, color: paint, rest: [...p.rest, { name: "game:wind", array: wind, size: 1 }] }] }, { model } = evaluate(shown, steps), [q] = model.parts, now = q.position.length / 3;
-  assert.equal(now, count + 3);
+  assert.equal(now, count + 6);
   assert.deepEqual(q.rest.map(r => [r.name, r.array.length / r.size]), shown.parts[0].rest.map(r => [r.name, now]));
   const own = q.rest.at(-1)!.array;
   for (let i = 0; i < count; i++) assert.deepEqual([own[i], q.color![i * 4]], [wind[i], paint[i * 4]], `vertex ${i}`);
@@ -187,14 +188,15 @@ test("what hangs on bones keeps hanging on them", () => {
   const s = project(), was = s.source(sprout).model, p = was.parts[0];
   assert.ok(p.skinned);
   s.replace(sprout, bent(s.source(sprout).bytes, q => roofed(q)), {});
+  /** How much each bone moves the corners of the triangles that the asset has. */
+  const pulls = (x: Part) => { const j = bones(x), w = weights(x); return Array.from(x.index.slice(0, p.index.length), v => [0, 1, 2, 3].filter(k => w[v * 4 + k] > 0).map(k => `${j[v * 4 + k]}: ${w[v * 4 + k].toFixed(4)}`).sort().join()); };
   const q = now(s, sprout).parts[0], weights = (x: Part) => x.rest.find(r => r.name === "WEIGHTS_0")!.array, bones = (x: Part) => x.rest.find(r => r.name === "JOINTS_0")!.array;
-  assert.deepEqual([...bones(q).slice(0, bones(p).length)], [...bones(p)]);
+  assert.deepEqual(pulls(q), pulls(p));
   assert.equal(weights(q).length / 4, q.position.length / 3);
   // The other program has written its bones the other way round.
-  const n = readGLB(s.source(sprout).bytes).json.skins![0].joints.length, turned = takeParts(s.source(sprout).bytes, was, bent(s.source(sprout).bytes, x => roofed(x), i => n - 1 - i));
+  const n = readGLB(s.source(sprout).bytes).json.skins![0].joints.length, turned = takeParts(s.source(sprout), was, bent(s.source(sprout).bytes, x => roofed(x), i => n - 1 - i));
   addParts("turned", turned.file);
-  const [r] = partsIn("turned"), mine = bones(r.shape!), w = weights(r.shape!);
-  for (let i = 0; i < bones(p).length; i++) if (w[i] > 0) assert.equal(mine[i], bones(p)[i], `bone ${i}`);
+  assert.deepEqual(pulls(partsIn("turned")[0].shape!), pulls(p));
   assert.throws(() => s.replace(sprout, elsewhere(s.source(sprout).bytes, x => roofed(x, 0.6)), {}), /hangs on bones in the asset and not in the file/);
 });
 
@@ -228,15 +230,16 @@ test("one copy alone, and a plan that takes the step out again", () => {
   assert.match(bad({ add: [{ op: "replace" }] }).message, /takes its parts from a file.*threert edit replace/);
   const refused = bad({ change: [{ step: "replace1", size: 2 }] });
   assert.match(refused.message, /nothing to change/);
-  s.apply(rock, refused.problems[0].example, {}, "note");
-  assert.deepEqual(s.get(rock).steps, []);
+  // A model that is shown how to put it right must not throw the work away.
+  assert.deepEqual(s.apply(rock, refused.problems[0].example, {}, "note").steps.map(x => x.id), ["replace1", "scale1"]);
+  assert.deepEqual(s.apply(rock, { remove: ["replace1", "scale1"] }, {}, "note").steps, []);
 });
 
 test("a file with parts that is lost is a warning on the desk and stops a build", () => {
   const s = project(), done = s.replace(crate, elsewhere(bytesOf("crate"), only("Lid", p => roofed(p))), {}), file = join(s.folder, "parts", done.steps[0].file + ".glb");
   assert.match(editsModule(s.project)!, new RegExp(`parts: \\{"${done.steps[0].file}":"Z2xURg`));
   rmSync(file);
-  assert.throws(() => editsModule(s.project), /The saved edits can't go into the build.*is not there any more, and replace1/s);
+  assert.throws(() => editsModule(s.project), /The saved edits can't go into the build.*is not there, and replace1/s);
   writeFileSync(file, bytesOf("rock"));
   assert.throws(() => s.parts(done.steps), /is not what it was/);
   // As in a session that has never seen it.

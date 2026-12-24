@@ -8,7 +8,7 @@ import { messageFile, type AssetState, type Clicked, type TestRun, type ToGame, 
 import type { Reply } from "./claude.ts";
 import type { LiveBuild, LivePage } from "./build.ts";
 import { PageLine } from "./page.ts";
-import type { Place, Plan } from "../asset/plan.ts";
+import type { Place, Plan, Step } from "../asset/plan.ts";
 import { stamp, Store, writeWhole } from "../asset/store.ts";
 
 /** Turns a note into a plan. `repair` gets the refusal of its last plan and may try once more. */
@@ -42,6 +42,10 @@ export class Session extends EventEmitter {
   private gone = 0;
   /** The files with parts that the page has. */
   private readonly given = new Set<string>();
+  /** What the game has been told about the files with parts that an asset's list names and that are not there. */
+  private readonly lost = new Map<string, string>();
+  /** The same for the message that goes out next. The game shows what came last. */
+  private readonly untold: string[] = [];
   private test?: TestRun;
   private asks = 0;
   private readonly answers = new Map<number, { done(v: unknown): void; fail(e: Error): void }>();
@@ -125,9 +129,9 @@ export class Session extends EventEmitter {
   private hello(): ToGame {
     // Whatever the page before it still waited for is gone.
     for (const a of this.answers.values()) a.fail(new Error("The game has been opened again"));
-    for (const known of [this.answers, this.fresh, this.refusals, this.times, this.given]) known.clear();
+    for (const known of [this.answers, this.fresh, this.refusals, this.times, this.given, this.lost]) known.clear();
     const { keys, problems } = this.store.edited(), lines = problems.map(p => p.message);
-    const assets = keys.flatMap(k => { try { return [this.state(k)]; } catch (e) { lines.push((e as Error).message); return []; } });
+    const assets = keys.flatMap(k => { try { return [this.state(k, m => lines.push(m))]; } catch (e) { lines.push((e as Error).message); return []; } });
     return { t: "hello", assets, test: this.test, ...(lines.length ? { problems: lines } : {}) };
   }
 
@@ -142,8 +146,9 @@ export class Session extends EventEmitter {
   }
 
   send(m: ToGame) {
-    if (this.page) { this.page.send(JSON.stringify(m)); return; }
-    writeWhole(join(this.build.out, "_assets", messageFile(this.sent++, this.reader)), JSON.stringify(m));
+    if (this.page) this.page.send(JSON.stringify(m));
+    else writeWhole(join(this.build.out, "_assets", messageFile(this.sent++, this.reader)), JSON.stringify(m));
+    for (const message of this.untold.splice(0)) this.send({ t: "failed", message });
   }
 
   /** Has the driver inside the game do something and waits for its answer. */
@@ -165,11 +170,19 @@ export class Session extends EventEmitter {
     });
   }
 
-  state(key: string): AssetState {
+  /** The files with parts that these steps need and the game has not had yet. `lost` gets a line for each that is not there. */
+  private unsent(steps: Step[], lost: string[]) { return this.store.parts(steps.filter(s => s.file && !this.given.has(s.file)), lost); }
+
+  /** The list in force, with the files that the game has not had yet. The rest of a list works without its files, so
+   *  `tell` hears once what is not there, and watch() looks out for it. */
+  state(key: string, tell = (message: string) => { this.untold.push(message); }): AssetState {
     const { version, steps, sliders, undo, redo } = this.store.get(key);
     const made = key.startsWith("code:") ? Buffer.from(this.store.source(key).bytes).toString("base64") : undefined;
-    const parts = [...this.store.parts(steps.filter(s => s.file && !this.given.has(s.file)))].map(([name, bytes]) => [name, Buffer.from(bytes).toString("base64")]);
+    const missing: string[] = [], parts = [...this.unsent(steps, missing)].map(([name, bytes]) => [name, Buffer.from(bytes).toString("base64")]);
     for (const [name] of parts) this.given.add(name);
+    const message = missing.join("\n"), told = this.lost.get(key);
+    if (message) this.lost.set(key, message); else this.lost.delete(key);
+    if (message && message !== told) tell(message);
     return { key, version, steps, sliders, undo, redo, made, ...(parts.length ? { parts: Object.fromEntries(parts) } : {}) };
   }
 
@@ -300,7 +313,7 @@ export class Session extends EventEmitter {
 
   /** Writes the edited files for other programs. An edit stands even when that fails. */
   private export(key: string) {
-    try { if (this.store.get(key).version && this.store.hasSource(key)) this.store.export(key); } catch (e) { this.send({ t: "failed", message: (e as Error).message }); }
+    try { if (this.store.get(key).version && this.store.hasSource(key) && !this.lost.has(key)) this.store.export(key); } catch (e) { this.send({ t: "failed", message: (e as Error).message }); }
   }
 
   // ------------------------------------------------------------------------------------------ other people's edits
@@ -317,6 +330,13 @@ export class Session extends EventEmitter {
   private watch() {
     const now = this.files(), changed = [...now].filter(([f, t]) => this.stamps.get(f) !== t);
     this.stamps = now;
-    for (const [f] of changed) try { this.send({ t: "state", state: this.state(this.store.keyOf(f)), from: "cli" }); } catch (e) { this.send({ t: "failed", message: (e as Error).message }); }
+    const tell = (key: () => string) => { try { this.send({ t: "state", state: this.state(key()), from: "cli" }); } catch (e) { this.send({ t: "failed", message: (e as Error).message }); } };
+    for (const [f] of changed) tell(() => this.store.keyOf(f));
+    // A file with parts can come after the list that names it, or be brought back.
+    for (const [key, told] of this.lost) {
+      const still: string[] = [];
+      try { this.unsent(this.store.get(key).steps, still); } catch { continue; }
+      if (still.join("\n") !== told) tell(() => key);
+    }
   }
 }

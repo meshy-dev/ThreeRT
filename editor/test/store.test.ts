@@ -232,8 +232,8 @@ test("a slider that is no slider is refused, and one for a number that is not th
 function live(dir: string, writer?: NoteWriter) {
   mkdirSync(join(dir, "out"), { recursive: true });
   const s = new Session({ project: dir, out: join(dir, "out"), binary: process.execPath, runtime: "-", script: "-", name: "Test" }, writer), sent: ToGame[] = [];
-  s.send = m => { sent.push(JSON.parse(JSON.stringify(m)) as ToGame); };
-  const inner = s as unknown as { receive(m: ToTool): void; watch(): void };
+  const inner = s as unknown as { receive(m: ToTool): void; watch(): void; page: { send(text: string): void; close(): void } };
+  inner.page = { send: text => { sent.push(JSON.parse(text) as ToGame); }, close() {} };
   const of = <T extends ToGame["t"]>(t: T) => sent.filter((m): m is ToGame & { t: T } => m.t === t);
   return { s, sent, of, hear: (m: ToTool) => inner.receive(m), watch: () => inner.watch(), hello: () => { inner.receive({ t: "hello", page: 1 }); return of("hello")[0]; } };
 }
@@ -313,13 +313,71 @@ test("the game gets a file with parts once, before or with the first list that n
   // A page that was loaded again has none of them.
   hear({ t: "hello", page: 2 });
   assert.deepEqual(Object.keys(of("hello")[1].assets[0].parts!).sort(), [first, second].sort());
-  // One that is lost is said, and the lists of other assets go on.
+  assert.equal(of("failed").length, 0);
+});
+
+const LOST = /edits\/parts\/\w+\.glb is not there, and replace1 takes its parts from it\. Bring it back/;
+
+test("a list works without a file with parts that is lost, says so once, and gets the file when it is back", () => {
+  const dir = project(), other = new Store(dir), parts = join(dir, "edits/parts"), { hear, sent, of, watch, hello } = live(dir), roof = (high: number) => elsewhere(bytesOf("rock"), p => roofed(p, high));
+  const [first] = other.replace(rock, roof(0.3), {}).steps; other.apply(rock, BIG, {}, "cli"); other.apply(crate, FLAT, {}, "cli");
+  renameSync(parts, join(dir, "away"));
+  const { assets, problems } = hello();
+  assert.deepEqual(assets.map(a => [a.key, a.steps.map(x => x.id), a.parts]), [[crate, ["flatten1"], undefined], [rock, ["replace1", "scale1"], undefined]]);
+  assert.equal(problems!.length, 1); assert.match(problems![0], LOST);
+  watch(); hear({ t: "set", key: rock, step: "scale1", param: "size", value: 1.2, at: 0 }); watch();
+  assert.deepEqual(of("failed"), [], "it has been said");
+  const before = of("state").length;
+  renameSync(join(dir, "away"), parts); watch(); watch();
+  assert.deepEqual(of("state").slice(before).map(m => Object.keys(m.state.parts ?? {})), [[first.file]]);
+  // Lost while the game runs. The game shows the last message, so the list comes first.
+  other.replace(rock, roof(0.6), {}); renameSync(parts, join(dir, "away")); sent.length = 0;
+  watch(); watch();
+  assert.deepEqual(sent.map(m => m.t), ["state", "failed"]);
+  assert.match(of("failed")[0].message, /^edits\/parts\/\w+\.glb is not there, and replace\d takes/);
+  // The list came first, as with a slow sync.
+  renameSync(join(dir, "away"), parts); watch();
+  assert.equal(Object.keys(of("state").at(-1)!.state.parts!).length, 1);
+});
+
+test("a note on an asset whose file with parts is lost is saved, once", async () => {
+  const dir = project(), other = new Store(dir), { s, hear, sent, of, hello } = live(dir, twice(BIG, BIG));
+  other.replace(rock, elsewhere(bytesOf("rock"), p => roofed(p)), {});
+  rmSync(join(dir, "edits/parts"), { recursive: true }); hello();
+  const over = new Promise(done => s.on("noted", done));
+  hear(written(1)); await over;
+  assert.deepEqual([ids(new Store(dir)), new Store(dir).get(rock).version], [["replace1", "scale1"], 2], JSON.stringify(sent));
+  assert.deepEqual(of("failed"), []);
+});
+
+test("one file for copies that differ is refused, with the copies that it can be for", () => {
+  const s = new Store(project()), file = elsewhere(bytesOf("rock"), p => roofed(p));
+  s.noteCopies(rock, "rock", ["rock#1", "rock#2", "rock#3"].map(id => ({ id }) as never));
+  s.apply(rock, BIG, { on: ["rock#2"] }, "cli");
+  assert.throws(() => s.replace(rock, file, {}), /rock#1 and rock#2 and rock#3 do not have the same shape now.*--copy rock#1,rock#3, or --copy rock#2/);
+  assert.equal(s.get(rock).version, 1);
+  assert.deepEqual(s.replace(rock, file, { on: ["rock#1", "rock#3"] }).steps.map(x => x.on), [["rock#2"], ["rock#1", "rock#3"]]);
+});
+
+test("a file that was made from an older version is told apart from a new edit", () => {
+  const s = new Store(project()), old = elsewhere(bytesOf("crate"), p => p.name === "Box" ? roofed(p) : undefined);
+  const { sliders } = s.apply(crate, { add: [{ op: "scale", part: "Lid", size: 1.5 }], sliders: [{ step: "1", param: "size", label: "Lid" }] }, {}, "cli");
+  const { change, warnings, sliders: kept } = s.replace(crate, old, {});
+  assert.deepEqual(change.partsChanged.sort(), ["Box", "Lid"]);
+  assert.match(warnings.map(w => w.message).join(), /^Lid is as it was in version 0\. .*--part/);
+  assert.ok(sliders.length); assert.deepEqual(kept, sliders);
+  // Only the part that was changed there.
+  s.move(crate, -1);
+  const one = s.replace(crate, old, {}, { part: "Box" });
+  assert.deepEqual([one.change.partsChanged, one.warnings], [["Box"], []]);
+});
+
+test("a file for other programs is not written without the parts that belong in it", () => {
+  const dir = project(), s = new Store(dir);
+  s.replace(rock, elsewhere(bytesOf("rock"), p => roofed(p)), {});
+  assert.ok(existsSync(s.export(rock)[0].path));
   rmSync(join(dir, "edits/parts"), { recursive: true });
-  other.apply(crate, FLAT, {}, "cli");
-  hear({ t: "hello", page: 3 });
-  const last = of("hello")[2];
-  assert.deepEqual(last.assets.map(a => a.key), [crate]);
-  assert.match(last.problems!.join(), /edits\/parts\/\w+\.glb is not there any more, and replace1 takes its parts from it/);
+  assert.throws(() => new Store(dir).export(rock), LOST);
 });
 
 test("saved edits that the game can't show stay in the project", () => {

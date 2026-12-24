@@ -105,8 +105,8 @@ export async function edit(args: Args) {
   switch (command) {
     case "show": {
       const now = store.get(key), { model } = store.source(key), at = place(), facts = partFacts(model, at.up), lost: string[] = [];
-      try { store.parts(now.steps); } catch (e) { lost.push((e as Error).message); }
-      say({ key, version: now.version, size: facts.size, parts: facts.parts, copies: now.copies, steps: now.steps, sliders: now.sliders, skipped: model.skipped },
+      store.parts(now.steps, lost);
+      say({ key, version: now.version, size: facts.size, parts: facts.parts, copies: now.copies, steps: now.steps, sliders: now.sliders, skipped: model.skipped, ...(lost.length ? { lost } : {}) },
         [describe({ name: key, source: model, steps: now.steps, place: at }), `Version ${now.version}${now.copies.length ? `, copies ${now.copies.map(c => c.id).join(", ")}` : ""}`,
           ...lost, ...model.skipped.map(s => "Can't be edited: " + s), ...(store.changedSource(key) ? ["The source file has changed since the first edit. The edits run on the new file."] : [])].join("\n"));
       return;
@@ -175,9 +175,9 @@ export async function edit(args: Args) {
     }
   }
 
-  function report(r: ReturnType<Store["apply"]>, said = "") {
+  function report(r: ReturnType<Store["apply"]> & { kept?: string[] }, said = "") {
     const { change: c } = r, size = (v: number[]) => v.map(n => Math.round(n * 1000) / 1000).join(" × ");
-    say({ key: r.key, version: r.version, changed: r.changed, steps: r.steps.map(writeStep), sliders: r.sliders, change: c, warnings: r.warnings }, [
+    say({ key: r.key, version: r.version, changed: r.changed, steps: r.steps.map(writeStep), sliders: r.sliders, change: c, ...(r.kept ? { kept: r.kept } : {}), warnings: r.warnings }, [
       ...(said ? [said] : []),
       !r.changed ? `${r.key} stays at version ${r.version}: nothing to change` : flags.has("dry-run") ? `${r.key} would change` : `${r.key} is at version ${r.version}`,
       ...(r.changed ? [`Steps: ${r.steps.map(s => s.id).join(", ") || "none"}`, `Size: ${size(c.size.before)} → ${size(c.size.after)} m (x × y × z)`, `Triangles: ${c.triangles}, vertices ${c.verticesBefore} → ${c.vertices}`,
@@ -187,7 +187,7 @@ export async function edit(args: Args) {
 
 function example(store: Store, key: string) {
   const s = store.get(key).steps.find(x => Object.values(OPERATIONS[x.op].params).some(p => p.kind === "number"));
-  if (!s) return "flatten1.amount 0.5 (it has no steps yet)";
+  if (!s) return "flatten1.amount 0.5 (it has no steps with numbers yet)";
   const [param, p] = Object.entries(OPERATIONS[s.op].params).find(([, q]) => q.kind === "number")!;
   return `${s.id}.${param} ${p.default}`;
 }

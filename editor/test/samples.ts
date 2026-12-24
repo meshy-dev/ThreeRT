@@ -45,13 +45,13 @@ export function elsewhere(bytes: Uint8Array, change: (p: Part) => Partial<Part> 
   }
   return w.finish();
 }
-/** A part with a small roof on top of it: three more vertices and two more triangles than it had. */
+/** A part with a small roof on top of it, a sheet with two sides: six more vertices and two more triangles than it had. */
 export function roofed(p: Part, high = 0.3): Partial<Part> {
   let top = 0;
   for (let i = 0; i < p.position.length; i += 3) if (p.position[i + 1] > p.position[top + 1]) top = i;
-  const n = p.position.length / 3, at = [...p.position.subarray(top, top + 3)], more = [at[0], at[1] + high, at[2], at[0] + 0.1, at[1], at[2], at[0], at[1], at[2] + 0.1];
-  const grow = (a: Float32Array, size: number) => Float32Array.from([...a, ...[0, 1, 2].flatMap(() => [...a.subarray(top / 3 * size, top / 3 * size + size)])]);
-  return { position: Float32Array.from([...p.position, ...more]), normal: grow(p.normal, 3), index: Uint32Array.from([...p.index, n, n + 1, n + 2, n, n + 2, n + 1]),
+  const n = p.position.length / 3, at = [...p.position.subarray(top, top + 3)], more = [at[0], at[1] + high, at[2], at[0] + 0.1, at[1], at[2], at[0], at[1], at[2] + 0.1], side = normalize([-high, -0.1, -high]);
+  const grow = (a: Float32Array, size: number) => Float32Array.from([...a, ...Array.from({ length: 6 }, () => [...a.subarray(top / 3 * size, top / 3 * size + size)]).flat()]);
+  return { position: Float32Array.from([...p.position, ...more, ...more]), normal: Float32Array.from([...p.normal, ...Array.from({ length: 6 }, (_, i) => side.map(v => i < 3 ? v : -v)).flat()]), index: Uint32Array.from([...p.index, n, n + 1, n + 2, n + 3, n + 5, n + 4]),
     ...(p.tangent ? { tangent: grow(p.tangent, 4) } : {}), ...(p.color ? { color: grow(p.color, 4) } : {}), ...(p.fade ? { fade: grow(p.fade, 1) } : {}), rest: p.rest.map(r => ({ ...r, array: grow(r.array, r.size) })) };
 }
 

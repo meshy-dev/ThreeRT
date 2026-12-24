@@ -149,7 +149,7 @@ const placed = ({ on, within, up, ups }: Place) => ({ ...(on ? { on } : {}), ...
 export function withParts(steps: Step[], file: string, place: Place): Step[] {
   let n = 1;
   while (steps.some(s => s.id === "replace" + n)) n++;
-  return [...steps, { id: "replace" + n, op: "replace", file, values: {}, ...placed(place), seed: 1 }];
+  return [...steps, { id: "replace" + n, op: "replace", file, values: {}, ...placed({ ...place, ups: undefined }), seed: 1 }];
 }
 
 /** The list after a plan. Throws a PlanError, and leaves the list alone, when any part of the plan is wrong. */
@@ -190,7 +190,7 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
     const { step: id, ...fields } = change;
     let s: Step | undefined = next[mine(id, "step", "change", tunable[0] ? changeOf(tunable.find(t => t.op === String(id).replace(/\d+$/, "")) ?? tunable[0]) : EXAMPLE)];
     if (!s) continue;
-    if (OPERATIONS[s.op].file) { problems.push({ step: id, field: "step", value: id, message: `${id} has its parts from a file and nothing to change. Take it out, or bring another file with threert edit ${s.op}.`, example: { remove: [id] } }); continue; }
+    if (OPERATIONS[s.op].file) { problems.push({ step: id, field: "step", value: id, message: `${id} has its parts from a file and nothing to change. It stays as it is. Add a step instead, which works on those parts.`, example: { add: [{ op: "scale", height: 0.8 }] } }); continue; }
     const written = { op: s.op, part: s.part, where: s.where, above: s.above, below: s.below, ...s.values, ...fields };
     const found: Problem[] = [], checked = checkStep(id, written, s.part && fields.part === undefined ? [...parts, s.part] : parts, !!(place.at ?? s.at), found);
     if (!checked) {
@@ -267,7 +267,7 @@ export function evaluate(source: Model, steps: Step[], copy?: string, cache?: St
   if (!mine.length) return { model: source, warnings, recoat: other => other };
   let start = 0, body: Body | undefined;
   const keys: string[] = [];
-  for (const s of mine) keys.push((keys.at(-1) ?? "") + JSON.stringify([s.op, s.file, s.part, s.within, s.where, s.above, s.below, s.values, s.seed, upFor(s, copy), s.at, s.facing, s.right, s.away]));
+  for (const s of mine) keys.push((keys.at(-1) ?? "") + JSON.stringify([s.op, fileOf(s), s.part, s.within, s.where, s.above, s.below, s.values, s.seed, upFor(s, copy), s.at, s.facing, s.right, s.away]));
   if (cache) for (let i = keys.length; i > 0 && !body; i--) if (cache.key === keys[i - 1]) { body = cache.body!.clone(); start = i; }
   body ??= new Body(source);
   for (let i = start; i < mine.length; i++) {
@@ -296,11 +296,13 @@ export function evaluate(source: Model, steps: Step[], copy?: string, cache?: St
 }
 export interface StepCache { key?: string; body?: Body }
 
+/** A file that comes later than the list changes what the step does. */
+const fileOf = ({ file }: Step) => file && !hasParts(file) ? file + " is not here" : file;
 const upFor = (s: Step, copy?: string) => (copy !== undefined && s.ups?.[copy]) || s.up;
 
 /** Names the version of a copy: copies with the same name have the same mesh. */
 export function variant(steps: Step[], copy?: string): string {
-  return JSON.stringify(steps.filter(s => applies(s, copy)).map(s => [s.id, s.op, s.file, s.values, s.part, s.within, s.where, s.above, s.below, s.at, upFor(s, copy), s.facing, s.right, s.away, s.seed]));
+  return JSON.stringify(steps.filter(s => applies(s, copy)).map(s => [s.id, s.op, fileOf(s), s.values, s.part, s.within, s.where, s.above, s.below, s.at, upFor(s, copy), s.facing, s.right, s.away, s.seed]));
 }
 
 /** What changed, in numbers. */
@@ -311,7 +313,8 @@ export function measureChange(before: Model, after: Model) {
   };
   // The two were worked out one by one, so what is equal need not be the same object.
   const same = (a?: ArrayLike<number>, b?: ArrayLike<number>) => a === b || a?.length === b?.length && Array.prototype.every.call(a, (v, i) => v === b![i]);
-  const alike = (a: Part, b: Part) => a === b || JSON.stringify([a.look, a.stretch]) === JSON.stringify([b.look, b.stretch]) && (["position", "index", "normal", "color", "fade"] as const).every(k => same(a[k], b[k]));
+  const alike = (a: Part, b: Part) => a === b || JSON.stringify([a.look, a.stretch]) === JSON.stringify([b.look, b.stretch]) && (["position", "index", "normal", "color", "fade"] as const).every(k => same(a[k], b[k]))
+    && a.rest.every((r, i) => same(r.array, b.rest[i].array)) && a.targets.every((t, i) => Object.keys(t).every(k => same(t[k], b.targets[i][k])));
   const count = (m: Model) => ({ vertices: m.parts.reduce((n, p) => n + p.position.length / 3, 0), triangles: m.parts.reduce((n, p) => n + p.index.length / 3, 0) });
   return {
     size: { before: size(before), after: size(after) }, ...count(after), verticesBefore: count(before).vertices,

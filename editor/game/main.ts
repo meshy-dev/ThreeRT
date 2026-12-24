@@ -291,23 +291,25 @@ export class LiveEdit {
     } else if (m.t === "do") this.driver?.do(m);
   }
 
-  /** Takes in the files that come along with a list. */
-  private files({ key, made, parts = {} }: AssetState) {
+  /** Takes in the files that come along with a list. Returns whether there were any with parts. */
+  private files({ key, made, parts = {} }: AssetState): boolean {
     if (made) this.tracker.wanted.set(key, fromBase64(made));
-    for (const [name, data] of Object.entries(parts)) addParts(name, fromBase64(data));
+    const news = Object.entries(parts);
+    for (const [name, data] of news) addParts(name, fromBase64(data));
+    return !!news.length;
   }
 
   private receive(m: ToGame & { t: "state" }) {
-    const received = epoch(), { state, note } = m, before = this.states.get(state.key);
+    // The tool sends a file once only, also with an answer that a later one overtakes.
+    const received = epoch(), { state, note } = m, before = this.states.get(state.key), came = this.files(state);
     if (m.from === "set") {
       const left = (this.unconfirmed.get(state.key) ?? 1) - 1;
       this.unconfirmed.set(state.key, left);
       if (left > 0) return;
     }
-    this.files(state);
     const row = this.rows.find(r => r.id === note);
     this.followed = 0;
-    const asset = this.tracker.assets.get(state.key), changed = JSON.stringify(before?.steps ?? []) !== JSON.stringify(state.steps);
+    const asset = this.tracker.assets.get(state.key), changed = came || JSON.stringify(before?.steps ?? []) !== JSON.stringify(state.steps);
     let build = 0, notes: string[] = [];
     if (asset && changed) {
       try { ({ build, notes } = this.show(asset, state.steps, { quick: this.clock.paused })); } catch (e) {

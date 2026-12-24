@@ -32,7 +32,13 @@ function savedEdits(project: string): Edits {
     try {
       for (const [name, bytes] of store.parts(steps)) parts[name] = Buffer.from(bytes).toString("base64");
       for (const { id, op } of steps) if (!Object.hasOwn(OPERATIONS, op)) throw new Error(`${id} is a ${op}, and there is no such operation`);
-      for (const copy of copies) if (evaluate(model, steps, copy).model.parts.some(p => p.position.some(v => !Number.isFinite(v)))) throw new Error("it breaks the surface");
+      const said = new Set<string>();
+      for (const copy of copies) {
+        const { model: { parts }, warnings } = evaluate(model, steps, copy);
+        if (parts.some(p => p.position.some(v => !Number.isFinite(v)))) throw new Error("it breaks the surface");
+        for (const w of warnings) said.add(`${file}, ${w.step}: ${w.message}`);
+      }
+      for (const line of said) console.warn(line);
     } catch (e) { stop(`${file} has a step that can't be done: ${(e as Error).message}.`); }
     // A whole file that the game has inside its own code comes with the game.
     const built = made && readGLB(bytes).json.asset.generator === "ThreeRT live edit";

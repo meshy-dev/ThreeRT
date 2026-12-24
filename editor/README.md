@@ -81,18 +81,27 @@ A paused game shows the result at once. It is one more step in the list, so undo
 and the builds work with it as with any other, and later notes and sliders go on top of it.
 
 - **What is taken over**: the surface of every part that is another one now, the colours of its vertices, and the numbers
-  of its material (colour, shine, metal, glow). Pictures are not taken over yet; the answer says so.
+  of its material (colour, shine, metal, glow). Vertices in another order are no change. Other pictures and another
+  transparency are not taken over yet, and the answer says so when it can tell. A picture that was painted over in the
+  other program can't be told from the old one, so nothing is said about it.
 - **What stays**: a part that the other program has not changed keeps following the sliders of the steps before. On a
-  changed one those are baked in. Names, nodes, animations and whatever else is in the asset's own file stay there, so a
-  program that drops them does no harm.
-- **Which part is which** goes by the names, also with an ending such as `.001`, then by the material and the place. The
-  parts may have moved to other nodes, as long as the object is where it was. A part that the file does not have stays as
-  it is. One that the asset does not have is refused, because new parts can't be added yet.
+  changed one those are baked in, except for colours that nobody has touched there. Nodes, animations and whatever else
+  is in the asset's own file stay as they are, so a program that drops them does no harm.
+- **Which part is which** goes by the names and the places. A part can have another ending such as `.001`, or another
+  place when its name is clear. Without names, those in the same place are the same. A part that the file does not have
+  stays as it is. One that the asset does not have is refused, because new parts can't be added yet: `--part Lid` says that
+  it is the lid. Objects with several materials have to come back as one object with the same materials.
 - **What the other program leaves out**, such as texture coordinates or numbers that the game has given to every vertex,
-  comes from the nearest place on the old surface.
-- **Animated objects** have to come back with their skeleton and their shape keys.
+  comes from the nearest place on the old surface. Missing normals, and those that point away from their triangles, are
+  worked out. The shift and scale of a picture in the file's material are applied to the coordinates, a rotation is not.
+- **Animated objects** have to come back with their skeleton and their shape keys. The pose does not matter.
+- **Copies with different shapes** can't share one file. The command refuses it and lists the `--copy` options.
+- **Export again after each edit.** A file that was made from an older version brings the old shape of the other parts
+  along. The command warns about each such part.
 
-The changed parts go into `edits/parts/`, in files named after their content. Commit them with the lists.
+The changed parts go into `edits/parts/`, in files named after their content. Commit them with the lists. When one is
+missing, the rest of the list still works in the game, `show` names the file, and a build or an export stops. A file that
+no list names any more, as after an undo that was followed by another edit, can be deleted.
 
 ## Builds
 
@@ -132,8 +141,8 @@ had.
   file in the project on its first edit. A click goes through post-processing, and through a surface that shows the
   picture of another scene. It also goes through faint light that is only added to the picture, such as a light beam or a
   halo, to what is behind it. Such light itself can be selected where only the sky is behind it.
-- **Swap** ([swap.ts](game/swap.ts)). The game keeps its own meshes. They get a new geometry with the same attributes and
-  formats, so nothing has to compile, and undo gives them back the very buffers they had. Buffers that an edit leaves
+- **Swap** ([swap.ts](game/swap.ts)). The game keeps its own meshes. They get a new geometry with the same attributes, in
+  the same formats as long as the numbers fit, so nothing has to compile, and undo gives them back the very buffers they had. Buffers that an edit leaves
   alone are shared, and an edit of the look alone leaves the geometry as it is. Only the first paint on objects without
   vertex colours needs a new shader, which takes about half a second once in a session. No edit is written to the
   game's materials: the edited look is put on while a picture is drawn and taken off again. A hit flash or a flicker

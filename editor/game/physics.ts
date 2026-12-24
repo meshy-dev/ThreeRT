@@ -432,9 +432,9 @@ function resize(s: any, { x, y, z }: THREE.Vector3): any {
   return withSizes(s, out);
 }
 
-/** How much larger one box is than another. A flat one has nothing to grow by. */
+/** How much larger one box is than another. A flat one has nothing to grow by, and nothing gets quite as flat as that. */
 function ratio(a: THREE.Box3, b: THREE.Box3): THREE.Vector3 {
-  const p = a.getSize(new THREE.Vector3()), q = b.getSize(new THREE.Vector3()), by = (u: number, v: number) => u > 1e-9 && v > 1e-9 ? u / v : 1;
+  const p = a.getSize(new THREE.Vector3()), q = b.getSize(new THREE.Vector3()), by = (u: number, v: number) => v > 1e-9 ? Math.max(u / v, 1e-3) : 1;
   return new THREE.Vector3(by(p.x, q.x), by(p.y, q.y), by(p.z, q.z));
 }
 
