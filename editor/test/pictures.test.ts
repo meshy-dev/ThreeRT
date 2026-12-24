@@ -2,41 +2,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import sharp from "sharp";
-import { GlbWriter, readGLB, type TextureInfo } from "../asset/glb.ts";
+import { GlbWriter, readGLB } from "../asset/glb.ts";
 import { loadModel, saveModel, type Model, type Part } from "../asset/model.ts";
 import { addParts, partsIn } from "../asset/parts.ts";
 import { allPictures, pictureAt, pictureIn, sameBytes, slots, type Picture, type Slot } from "../asset/pictures.ts";
 import { applyPlan, evaluate, withParts, type Plan } from "../asset/plan.ts";
 import { takeParts } from "../asset/take.ts";
 import { likeness } from "../tool/likeness.ts";
-import { bytesOf, elsewhere, partsOf, roofed } from "./samples.ts";
-
-const { PNG }: any = await import("pngjs" as string);
+import { bytesOf, checks, dressed, elsewhere, partsOf, roofed } from "./samples.ts";
 
 const crate = bytesOf("crate"), part = (m: Model, name: string) => m.parts.find(p => p.name === name)!;
-/** Checks of two colours, 64 pixels wide. */
-function checks(a: number[], b: number[], size = 64, edit = (_: { data: Uint8Array }) => {}): Uint8Array {
-  const png = new PNG({ width: size, height: size });
-  for (let i = 0; i < size * size; i++) png.data.set([...((i >> 3) + (i / size >> 3) & 1 ? a : b), 255], i * 4);
-  edit(png);
-  return new Uint8Array(PNG.sync.write(png));
-}
 const red = checks([220, 30, 30], [120, 10, 10]), blue = checks([30, 60, 220], [10, 20, 120]), bumps = checks([128, 128, 255], [148, 128, 240]);
-type Paint = Partial<Record<Slot, Uint8Array | ({ bytes: Uint8Array; type?: string; sampler?: Record<string, number> } & Partial<TextureInfo>)>>;
-/** The same file with pictures on the materials of some parts, each of which gets a material of its own. */
-function dressed(bytes: Uint8Array, paint: Record<string, Paint>): Uint8Array {
-  const model = loadModel(bytes), w = new GlbWriter(readGLB(bytes)), { json } = w;
-  for (const [name, pictures] of Object.entries(paint)) {
-    const p = part(model, name), m = structuredClone(json.materials?.[p.material] ?? {}), pbr = m.pbrMetallicRoughness ??= {};
-    for (const [slot, given] of Object.entries(pictures) as [Slot, Paint[Slot]][]) {
-      const { bytes, type = "image/png", sampler, ...info } = given instanceof Uint8Array ? { bytes: given } : given!, source = w.addPicture(bytes, type);
-      const index = (json.textures ??= []).push({ source, ...(sampler ? { sampler: (json.samplers ??= []).push(sampler) - 1 } : {}) }) - 1, use = { index, ...info };
-      if (slot === "color") pbr.baseColorTexture = use; else if (slot === "shine") pbr.metallicRoughnessTexture = use; else m[({ bumps: "normalTexture", shade: "occlusionTexture", glow: "emissiveTexture" } as const)[slot]] = use;
-    }
-    json.meshes![p.mesh].primitives[p.primitive].material = json.materials!.push(m) - 1;
-  }
-  return w.finish();
-}
+
 /** The crate without places on a picture, as a game has it that needs none. */
 const plain = elsewhere(crate, () => ({ rest: [] })), wooden = dressed(crate, { Box: { color: red }, Lid: { color: red } });
 let names = 0;

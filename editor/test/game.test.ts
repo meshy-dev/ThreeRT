@@ -7,7 +7,7 @@ import { loadModel } from "../asset/model.ts";
 import { addParts } from "../asset/parts.ts";
 import { takeParts } from "../asset/take.ts";
 import { applyPlan, withParts, type Plan, type Step } from "../asset/plan.ts";
-import { bytesOf, elsewhere, roofed, run } from "./samples.ts";
+import { bytesOf, checks, dressed, elsewhere, roofed, run } from "./samples.ts";
 
 // The game's side is written for a browser, and its types are checked there (editor/tsconfig.json).
 Object.assign(globalThis, { self: globalThis, location: { href: "http://game/index.html" }, requestAnimationFrame: () => 0 });
@@ -770,6 +770,70 @@ test("parts from another program keep what the game has made of the old ones", a
   other.scene.add(other.mesh); draw(other.scene);
   saved = replaced(small, elsewhere(small, p => ({ rest: p.rest.map(r => ({ name: r.name, size: r.size, array: r.array.map(v => v * 1.8) })) }))); show(copies[0].asset, saved); draw(other.scene);
   for (let i = 0; i < before.count; i++) near(other.mesh.geometry.attributes.uv.getX(i), before.getX(i) * 1.8, "u of vertex " + i, 1e-3);
+});
+
+/** Node reads no pictures. This stands in for what does, and `open` lets the ones that wait go on. */
+function reader() {
+  const waiting: (() => void)[] = [], g = globalThis as any, was = g.createImageBitmap;
+  g.createImageBitmap = (blob: Blob) => new Promise((done, fail) => waiting.push(() => blob.size > 100 ? done({ width: 64, height: 64, size: blob.size, close() {} }) : fail(new Error("broken"))));
+  return { waiting, open: async () => { for (const go of waiting.splice(0)) go(); await new Promise(r => setTimeout(r)); }, end: () => { g.createImageBitmap = was; } };
+}
+
+test("a new picture goes on once it has been read, together with its shape, and undo gives the game's own back", async () => {
+  const bare = elsewhere(bytesOf("rock"), () => ({ rest: [] })), blue = checks([30, 60, 220], [10, 20, 120]), red = checks([220, 30, 30], [120, 10, 10]), pictures = reader();
+  try {
+    const { scene, mesh, root } = await game("rock", undefined, bare), second = root.clone(), { geometry, material } = mesh, { asset } = copies[0];
+    scene.add(root, second); draw(scene);
+    assert.ok(!geometry.attributes.uv && !material.map);
+    const back = dressed(elsewhere(bytesOf("rock"), p => roofed(p)), { Rock: { color: { bytes: blue, sampler: { wrapS: 33071, magFilter: 9728 } }, shine: red, bumps: { bytes: red, scale: 0.5 }, glow: blue } });
+    saved = replaced(bare, back);
+    const change = show(asset, saved);
+    draw(scene, saved, () => assert.deepEqual([change.late > 0, mesh.geometry === geometry, mesh.material === material], [true, true, true], "as before until the picture is there"));
+    assert.equal(pictures.waiting.length, 2, "each picture is read once");
+    await pictures.open();
+    draw(scene, saved, () => {
+      const m = mesh.material, b = second.getObjectByProperty("isMesh", true);
+      assert.equal(b.material, m);
+      assert.deepEqual([mesh.geometry.attributes.uv.count, m.map.colorSpace, m.map.flipY, m.map.wrapS, m.map.magFilter, m.normalMap.colorSpace, m.normalScale.toArray(), m.emissiveMap.colorSpace], [mesh.geometry.attributes.position.count, "srgb", false, THREE.ClampToEdgeWrapping, THREE.NearestFilter, "", [0.5, -0.5], "srgb"]);
+      assert.deepEqual([m.roughnessMap === m.metalnessMap, m.map.source === m.emissiveMap.source, m.roughnessMap.source === m.normalMap.source, m.map === m.emissiveMap], [true, true, true, false]);
+    });
+    assert.deepEqual([mesh.material, material.map, material.normalMap], [material, null, null], "nothing is written to the game's material");
+    saved = []; show(asset, []); draw(scene, [], () => assert.deepEqual([mesh.geometry === geometry, mesh.material === material], [true, true]));
+    // Known by now, so it is there at once.
+    saved = replaced(bare, back); assert.equal(show(asset, saved).late > 0, true, "another file");
+    await pictures.open(); draw(scene);
+    show(asset, []); assert.equal(show(asset, saved).late, 0);
+    draw(scene, saved, () => assert.ok(mesh.material.map.image.size));
+    // A picture that the game puts on later is the game's business.
+    const own = new THREE.Texture(); material.map = own; material.needsUpdate = true;
+    draw(scene, saved, () => assert.equal(mesh.material.map, own));
+  } finally { pictures.end(); }
+});
+
+test("a picture that can't be read does not keep the shape from showing", async () => {
+  const rock = bytesOf("rock"), pictures = reader();
+  try {
+    const { scene, mesh } = await game("rock"), { geometry } = mesh, { asset } = copies[0];
+    scene.add(mesh); draw(scene);
+    saved = replaced(rock, dressed(elsewhere(rock, p => roofed(p)), { Rock: { color: Uint8Array.of(1, 2, 3) } })); show(asset, saved);
+    draw(scene); assert.equal(mesh.geometry, geometry);
+    await pictures.open(); draw(scene);
+    assert.notEqual(mesh.geometry, geometry);
+    draw(scene, saved, () => assert.equal(mesh.material.map, null));
+    assert.match(show(asset, saved).notes.join(), /The picture for Rock's colour can't be read here/);
+  } finally { pictures.end(); }
+});
+
+test("paint on a new picture takes the place of its hue, not of the old one's", async () => {
+  const wood = dressed(bytesOf("rock"), { Rock: { color: checks([200, 120, 40], [160, 90, 30]) } }), pictures = reader();
+  try {
+    const load = game("rock", undefined, elsewhere(bytesOf("rock"))), { scene, mesh } = await load, { asset } = copies[0], source = loadModel(elsewhere(bytesOf("rock")));
+    scene.add(mesh); draw(scene);
+    const steps = replaced(elsewhere(bytesOf("rock")), wood);
+    saved = applyPlan(steps, { add: [{ op: "recolor", color: "#2040e0", where: "top" }] }, source.parts.map(p => p.name)); show(asset, saved);
+    await pictures.open(); draw(scene);
+    draw(scene, saved, () => assert.ok(mesh.geometry.attributes.editFade && mesh.material.map && mesh.material.colorNode, "the shader reads how much of the hue gives way"));
+  } finally { pictures.end(); }
 });
 
 test("a field of instances stays in the picture when their shape grows to one side", async () => {

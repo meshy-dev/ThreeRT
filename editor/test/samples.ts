@@ -3,10 +3,13 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { GlbWriter, type Gltf } from "../asset/glb.ts";
+import { GlbWriter, readGLB, type Gltf, type TextureInfo } from "../asset/glb.ts";
 import { Body, invert, loadModel, move, multiply, normalize, saveModel, through, turn, writeSurface, type Model, type Part, type Vec3 } from "../asset/model.ts";
 import { OPERATIONS } from "../asset/ops.ts";
+import type { Slot } from "../asset/pictures.ts";
 import { applyPlan, evaluate, type Place, type Plan } from "../asset/plan.ts";
+
+const { PNG }: any = await import("pngjs" as string);
 
 export const NAMES = ["rock", "lantern", "crate", "mushroom", "sprout"];
 export const bytesOf = (name: string) => new Uint8Array(readFileSync(join(import.meta.dirname, "../sample/rock-yard/assets", name + ".glb")));
@@ -42,6 +45,28 @@ export function elsewhere(bytes: Uint8Array, change: (p: Part) => Partial<Part> 
       emissiveFactor: emissive, ...(glow === 1 ? {} : { extensions: { KHR_materials_emissive_strength: { emissiveStrength: glow } } }) });
     writeSurface(w, primitive, part, {});
     w.json.scenes![0].nodes!.push(w.json.nodes!.push({ name: part.name, mesh: w.json.meshes!.push({ primitives: [primitive] }) - 1, matrix: part.toAsset }) - 1);
+  }
+  return w.finish();
+}
+/** A picture with checks of two colours. `edit`: what somebody paints on it. */
+export function checks(a: number[], b: number[], size = 64, edit = (_: { data: Uint8Array }) => {}): Uint8Array {
+  const png = new PNG({ width: size, height: size });
+  for (let i = 0; i < size * size; i++) png.data.set([...((i >> 3) + (i / size >> 3) & 1 ? a : b), 255], i * 4);
+  edit(png);
+  return new Uint8Array(PNG.sync.write(png));
+}
+export type Paint = Partial<Record<Slot, Uint8Array | ({ bytes: Uint8Array; type?: string; sampler?: Record<string, number> } & Partial<TextureInfo>)>>;
+/** The same file with pictures on some parts, each of which gets a material of its own. */
+export function dressed(bytes: Uint8Array, paint: Record<string, Paint>): Uint8Array {
+  const model = loadModel(bytes), w = new GlbWriter(readGLB(bytes)), { json } = w;
+  for (const [name, pictures] of Object.entries(paint)) {
+    const p = model.parts.find(p => p.name === name)!, m = structuredClone(json.materials?.[p.material] ?? {}), pbr = m.pbrMetallicRoughness ??= {};
+    for (const [slot, given] of Object.entries(pictures) as [Slot, Paint[Slot]][]) {
+      const { bytes, type = "image/png", sampler, ...info } = given instanceof Uint8Array ? { bytes: given } : given!, source = w.addPicture(bytes, type);
+      const index = (json.textures ??= []).push({ source, ...(sampler ? { sampler: (json.samplers ??= []).push(sampler) - 1 } : {}) }) - 1, use = { index, ...info };
+      if (slot === "color") pbr.baseColorTexture = use; else if (slot === "shine") pbr.metallicRoughnessTexture = use; else m[({ bumps: "normalTexture", shade: "occlusionTexture", glow: "emissiveTexture" } as const)[slot]] = use;
+    }
+    json.meshes![p.mesh].primitives[p.primitive].material = json.materials!.push(m) - 1;
   }
   return w.finish();
 }

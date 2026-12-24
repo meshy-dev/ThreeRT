@@ -23,20 +23,24 @@ function setInfo(m: GltfMaterial, slot: Slot, info?: TextureInfo) {
 /** Kinds of pictures that a browser may not know have their number in an extension. */
 const KINDS: Record<string, string> = { "image/webp": "EXT_texture_webp", "image/avif": "EXT_texture_avif" };
 
+/** The bytes of each image that has been read: the same list each time, so that whoever decodes it can tell. */
+const images = new WeakMap<object, Uint8Array>();
+
 /** What a material in a file has in this place. Undefined: nothing. A string: why it can't be read. */
 export function pictureIn(glb: Glb, material: number, slot: Slot): Picture | string | undefined {
   const { json } = glb, info = infoOf(json.materials?.[material], slot), texture = info && json.textures?.[info.index];
   if (!info) return;
   const image = json.images?.[Object.values(KINDS).map(k => texture?.extensions?.[k]?.source).find(n => n !== undefined) ?? texture?.source ?? -1];
   if (!image) return texture?.extensions?.KHR_texture_basisu ? "is compressed for graphics cards (KTX2)" : "is missing";
-  let bytes: Uint8Array | undefined, type = image.mimeType;
-  if (image.bufferView !== undefined) { const { byteOffset = 0, byteLength } = json.bufferViews![image.bufferView]; bytes = glb.bin.subarray(byteOffset, byteOffset + byteLength); }
+  let bytes = images.get(image), type = image.mimeType ?? image.uri?.match(/^data:([^;,]+)/)?.[1];
+  if (bytes) { /* read before */ }
+  else if (image.bufferView !== undefined) { const { byteOffset = 0, byteLength } = json.bufferViews![image.bufferView]; bytes = glb.bin.subarray(byteOffset, byteOffset + byteLength); }
   else if (image.uri?.startsWith("data:")) {
     const [head, data] = image.uri.split(",");
-    type ??= head.slice(5).split(";")[0];
     if (head.endsWith(";base64")) bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
   }
   if (!bytes) return "is in a file of its own";
+  images.set(image, bytes);
   return { bytes, type: type ?? (bytes[0] === 0xff ? "image/jpeg" : "image/png"), info, sampler: json.samplers?.[texture!.sampler ?? -1] ?? {} };
 }
 
