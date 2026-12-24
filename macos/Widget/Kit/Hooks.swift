@@ -3,7 +3,7 @@
 //
 //   THREERT_DATA=<folder>    keeps everything there
 //   THREERT_DRIVE=<file>     what to do, a line of JSON each, as they are added: an event to the page (key, wheel …), or
-//                            {"type":"cursor","x":…,"y":…}  where the widget believes the pointer to be, in the page's pixels
+//                            {"type":"cursor","x":…,"y":…}  puts the pointer, as far as the widget knows, at a place of the page; it stays there on the screen
 //                            {"type":"click","x":…,"y":…,"drag":[dx,dy],"button":"right"}  through AppKit's event queue
 //                            {"type":"text","text":…}  keys pressed one after the other
 //                            {"type":"drop","files":[…]}, {"type":"scale","value":…}, {"type":"hide"}, {"type":"unhide"}, {"type":"quit"}
@@ -21,6 +21,8 @@ enum Hooks {
     /// A program's own orders (true when it knew one) and facts.
     static var act: (([String: Any]) -> Bool)?
     static var facts: (() -> [String: Any])?
+    /// A script holds the button.
+    static private(set) var pressing = false
     private static let begun = Date()
     private static var first: Date?
 
@@ -42,9 +44,10 @@ enum Hooks {
 
     private static func run(_ e: [String: Any], _ widget: Widget) {
         if act?(e) == true { return }
-        let x = (e["x"] as? NSNumber)?.doubleValue ?? 0, y = (e["y"] as? NSNumber)?.doubleValue ?? 0, window = widget.window, now = ProcessInfo.processInfo.systemUptime
+        let x = (e["x"] as? NSNumber)?.doubleValue ?? 0, y = (e["y"] as? NSNumber)?.doubleValue ?? 0, window = widget.window, now = ProcessInfo.processInfo.systemUptime, k = widget.scale
+        let place = NSPoint(x: window.frame.minX + x * k, y: window.frame.maxY - y * k)
         switch e["type"] as? String {
-        case "cursor": widget.pretended = NSPoint(x: x, y: y); widget.track()
+        case "cursor": widget.pretended = place; widget.track()
         case "scale": widget.rescale((e["value"] as? NSNumber)?.doubleValue ?? 1)
         case "drop": widget.drop((e["files"] as? [String] ?? []).map { URL(fileURLWithPath: $0) })
         case "text":
@@ -56,14 +59,20 @@ enum Hooks {
         case "hide": window.orderOut(nil); widget.looked()
         case "unhide": window.orderFrontRegardless(); widget.looked()
         case "click":
-            widget.pretended = NSPoint(x: x, y: y)
+            widget.pretended = place
             widget.track()
-            let k = widget.scale, at = NSPoint(x: x * k, y: window.frame.height - y * k), right = e["button"] as? String == "right", drag = (e["drag"] as? [NSNumber])?.map(\.doubleValue) ?? []
-            let along = drag.count == 2 ? (1...10).map { NSPoint(x: at.x + drag[0] * k * Double($0) / 10, y: at.y - drag[1] * k * Double($0) / 10) } : []
-            let steps: [(NSEvent.EventType, NSPoint)] = [(right ? .rightMouseDown : .leftMouseDown, at)] + along.map { (.leftMouseDragged, $0) } + [(right ? .rightMouseUp : .leftMouseUp, along.last ?? at)]
-            for (type, p) in steps {
-                guard let event = NSEvent.mouseEvent(with: type, location: p, modifierFlags: [], timestamp: now, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1) else { continue }
-                NSApp.postEvent(event, atStart: false)
+            let right = e["button"] as? String == "right", drag = (e["drag"] as? [NSNumber])?.map(\.doubleValue) ?? []
+            let along = drag.count == 2 ? (1...10).map { NSPoint(x: place.x + drag[0] * k * Double($0) / 10, y: place.y - drag[1] * k * Double($0) / 10) } : []
+            let steps: [(NSEvent.EventType, NSPoint)] = [(right ? .rightMouseDown : .leftMouseDown, place)] + along.map { (.leftMouseDragged, $0) } + [(right ? .rightMouseUp : .leftMouseUp, along.last ?? place)]
+            // (A drag takes its time, as a hand does: the page can answer the press, and the widget moves meanwhile.)
+            for (i, (type, p)) in steps.enumerated() {
+                DispatchQueue.main.asyncAfter(deadline: .now() + (along.isEmpty ? 0 : Double(i) * 0.016)) {
+                    let at = NSPoint(x: p.x - window.frame.minX, y: p.y - window.frame.minY)
+                    guard let event = NSEvent.mouseEvent(with: type, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1) else { return }
+                    widget.pretended = p
+                    pressing = type == .leftMouseDown || type == .leftMouseDragged
+                    NSApp.postEvent(event, atStart: false)
+                }
             }
         default: widget.page.send(e)
         }

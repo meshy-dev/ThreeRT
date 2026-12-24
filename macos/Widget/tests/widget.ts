@@ -51,8 +51,7 @@ await part("the page", new Run(app(projects.page, "Widget Test"), join(out, "pag
   // Held and moved.
   const [x, y] = r.state!.widget.frame;
   await r.click(150, 40, { drag: [60, 30] });
-  const moved = await r.until("a move", s => s.widget.frame[0] !== x);
-  assert.deepEqual([Math.round(moved.widget.frame[0] - x), Math.round(moved.widget.frame[1] - y)], [60, -30]);
+  await r.until("a move by [60, -30]", s => Math.round(s.widget.frame[0] - x) === 60 && Math.round(s.widget.frame[1] - y) === -30);
   await r.until("put down", () => seen().drag === false);
   // Text needs the keyboard, and only that takes it.
   assert.equal(r.state!.widget.key, false);

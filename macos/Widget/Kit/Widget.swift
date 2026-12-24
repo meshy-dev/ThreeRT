@@ -197,7 +197,7 @@ final class Widget: NSObject, NSWindowDelegate {
         case "move":
             window.setFrameOrigin(NSPoint(x: window.frame.minX + number("x") * scale, y: window.frame.minY - number("y") * scale))
             changed()
-        case "pickup": if NSEvent.pressedMouseButtons & 1 != 0 || pretended != nil { carry() }
+        case "pickup": if NSEvent.pressedMouseButtons & 1 != 0 || Hooks.pressing { carry() }
         case "menu": pageItems = m["items"] as? [Any] ?? []
         case "rate": page.rate = Float(min(max(number("value"), 0), 240))
         case "near": near = m["value"] as? Bool ?? false; stale = true; track()
@@ -216,9 +216,9 @@ final class Widget: NSObject, NSWindowDelegate {
 
     // ---- The pointer
 
-    /// Tests (Hooks.swift): the pointer at a place of the page.
+    /// Tests (Hooks.swift): where the pointer is on the screen.
     var pretended: NSPoint?
-    private var mouse: NSPoint { pretended.map { NSPoint(x: window.frame.minX + $0.x * scale, y: window.frame.maxY - $0.y * scale) } ?? NSEvent.mouseLocation }
+    private var mouse: NSPoint { pretended ?? NSEvent.mouseLocation }
     private func onPage(_ at: NSPoint) -> CGPoint { CGPoint(x: (at.x - window.frame.minX) / scale, y: (window.frame.maxY - at.y) / scale) }
     /// A place in the window's own coordinates.
     func onPage(_ event: NSEvent) -> CGPoint { CGPoint(x: event.locationInWindow.x / scale, y: (window.frame.height - event.locationInWindow.y) / scale) }
@@ -306,23 +306,17 @@ final class Widget: NSObject, NSWindowDelegate {
 
     /// Held and moved: it follows the pointer from where it was taken. Its events may go to the web view, so they are read
     /// before anybody gets them.
-    private var carrying: Any?, taken = NSPoint.zero, home = NSPoint.zero
-    /// (A script's events were made for the place where the widget was.)
-    private func hand(_ event: NSEvent?) -> NSPoint {
-        guard pretended != nil else { return NSEvent.mouseLocation }
-        return event.map { NSPoint(x: home.x + $0.locationInWindow.x, y: home.y + $0.locationInWindow.y) } ?? mouse
-    }
-    fileprivate func carry(from event: NSEvent? = nil) {
+    private var carrying: Any?, taken = NSPoint.zero
+    /// `press`: where it was taken, a few points before it began to move.
+    fileprivate func carry(from press: NSEvent? = nil) {
         guard carrying == nil, contract.has("widget.move") else { return }
-        home = window.frame.origin
-        let p = hand(event)
-        taken = NSPoint(x: p.x - window.frame.minX, y: p.y - window.frame.minY)
+        taken = press?.locationInWindow ?? NSPoint(x: mouse.x - window.frame.minX, y: mouse.y - window.frame.minY)
         tell("drag", ["value": true])
         carrying = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { [weak self] event in
             MainActor.assumeIsolated {
                 guard let self else { return event }
                 if event.type == .leftMouseDragged {
-                    let p = self.hand(event)
+                    let p = self.mouse
                     self.window.setFrameOrigin(NSPoint(x: (p.x - self.taken.x).rounded(), y: (p.y - self.taken.y).rounded()))
                     return nil
                 }
