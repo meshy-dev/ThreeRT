@@ -141,7 +141,7 @@ disclosure. **Keep it that terse**: a card that grows a paragraph stops matching
 | ThreeRT for macOS | `macos`: the disk image | SHA-256 |
 | ThreeRT for iPhone | `ios.url`: TestFlight or the App Store | the link as a QR code in the card's corner |
 | ThreeRT for Steam Deck | `linux`: the tarball (x86_64; Linux is in the requirement line) | the two commands that install it, in a block with a Copy button (`tar xzf ~/Downloads/<file>`, `ThreeRT/install.sh`: what the tarball's README says, with the place a browser saves to), one line on what they do, SHA-256 |
-| ThreeRT for Android | `android`: the APK of the Android client (`android/`, dev.threert.android, arm64, Android 10 or later): GitHub projects, ray-traced shadows with Vulkan ray queries | Installation instructions, SHA-256 and a QR code for the APK |
+| ThreeRT for Android | `android`: the APK of the Android client (`android/`, dev.threert.android, arm64, Android 10 or later): GitHub projects, ray-traced shadows, ambient occlusion and bounce light with Vulkan ray queries | Installation instructions, SHA-256 and a QR code for the APK |
 
 Since 0.6.6 the Android card is the [Android client](../android/), signed with the same release key as the retired path-tracing APK (0.5.3).
 
