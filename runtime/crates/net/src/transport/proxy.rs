@@ -1,13 +1,14 @@
 //! Proxy resolution like Chromium on macOS: the system settings (System Settings › Network ›
 //! Proxies, including PAC files and the bypass list) through CFNetwork, falling back to the
-//! `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` environment variables when the system has none.
+//! `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` environment variables when the system has none. On Windows the user's
+//! settings through WinHTTP, on Linux GNOME's.
 //! Loopback never goes through a proxy (checked by the caller).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::conn::Endpoint;
+use super::conn::Endpoint;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Proxy {
@@ -452,7 +453,123 @@ mod system {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// The user's proxy (Settings › Network › Proxy), as every browser on Windows reads it: automatic detection and the
+/// setup script first, then the one entered by hand.
+#[cfg(windows)]
+mod system {
+    use std::ptr::{null, null_mut};
+
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::Networking::WinHttp::*;
+
+    use super::*;
+
+    /// A string WinHTTP gave away.
+    struct Text(windows_sys::core::PWSTR);
+
+    impl Text {
+        fn read(&self) -> Option<String> {
+            if self.0.is_null() {
+                return None;
+            }
+            // SAFETY: WinHTTP's strings end with a zero.
+            let s = unsafe {
+                let len = (0..).take_while(|&i| *self.0.add(i) != 0).count();
+                String::from_utf16_lossy(std::slice::from_raw_parts(self.0, len))
+            };
+            (!s.trim().is_empty()).then_some(s)
+        }
+    }
+
+    impl Drop for Text {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { GlobalFree(self.0.cast()) };
+            }
+        }
+    }
+
+    /// What detection or the setup script answers for this address.
+    fn automatic(url: &str, detect: bool, script: &Text) -> Option<Vec<Proxy>> {
+        static SESSION: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let session = *SESSION.get_or_init(|| unsafe { WinHttpOpen(null(), WINHTTP_ACCESS_TYPE_NO_PROXY, null(), null(), 0) } as usize);
+        let has_script = script.read().is_some();
+        let mut options = WINHTTP_AUTOPROXY_OPTIONS {
+            dwFlags: if detect { WINHTTP_AUTOPROXY_AUTO_DETECT } else { 0 } | if has_script { WINHTTP_AUTOPROXY_CONFIG_URL } else { 0 },
+            dwAutoDetectFlags: if detect { WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A } else { 0 },
+            lpszAutoConfigUrl: if has_script { script.0 } else { null() },
+            ..Default::default()
+        };
+        let url: Vec<u16> = url.encode_utf16().chain([0]).collect();
+        let mut info = WINHTTP_PROXY_INFO::default();
+        if unsafe { WinHttpGetProxyForUrl(session as *mut _, url.as_ptr(), &mut options, &mut info) } == 0 {
+            return None;
+        }
+        let (proxy, _bypass) = (Text(info.lpszProxy), Text(info.lpszProxyBypass));
+        Some(match proxy.read() {
+            Some(list) if info.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY => super::listed(&list, false),
+            _ => vec![Proxy::Direct],
+        })
+    }
+
+    pub fn proxies_for(url: &str) -> Option<Vec<Proxy>> {
+        let mut user = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG { fAutoDetect: 0, lpszAutoConfigUrl: null_mut(), lpszProxy: null_mut(), lpszProxyBypass: null_mut() };
+        if unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut user) } == 0 {
+            return None;
+        }
+        let (script, proxy, bypass) = (Text(user.lpszAutoConfigUrl), Text(user.lpszProxy), Text(user.lpszProxyBypass));
+        if user.fAutoDetect != 0 || script.read().is_some() {
+            if let Some(found) = automatic(url, user.fAutoDetect != 0, &script) {
+                return Some(found);
+            }
+        }
+        let list = proxy.read()?;
+        let (scheme, host) = url.split_once("://")?;
+        let host = host.trim_end_matches('/');
+        // (The host of an address has no port here, unless it is not the scheme's own.)
+        let host = if host.starts_with('[') { host.split(']').next()?.trim_start_matches('[') } else { host.split(':').next()? };
+        if super::passed_by(&bypass.read().unwrap_or_default(), host) {
+            return Some(vec![Proxy::Direct]);
+        }
+        Some(super::listed(&list, scheme == "https"))
+    }
+}
+
+/// Windows' list of proxies: `host:port`, or one for each scheme, `http=host:port;https=host:port;socks=host:port`.
+#[cfg(any(windows, test))]
+fn listed(list: &str, tls: bool) -> Vec<Proxy> {
+    let entries = || list.split([';', ' ', '\t', '\r', '\n']).filter(|e| !e.is_empty());
+    let own = if tls { "https" } else { "http" };
+    let of = |scheme: &str| entries().filter_map(|e| e.split_once('=')).find(|(s, _)| s.eq_ignore_ascii_case(scheme)).map(|(_, v)| v);
+    if entries().any(|e| e.contains('=')) {
+        let http = of(own).and_then(parse_proxy_url);
+        let socks = || of("socks").and_then(|v| parse_proxy_url(&format!("socks5://{}", v.rsplit("//").next().unwrap_or(v))));
+        return http.or_else(socks).into_iter().collect();
+    }
+    entries().filter_map(parse_proxy_url).collect()
+}
+
+/// Whether Windows' list of exceptions names this host: `*` stands for anything, `<local>` for a name without a dot.
+#[cfg(any(windows, test))]
+fn passed_by(list: &str, host: &str) -> bool {
+    fn like(pattern: &[u8], s: &[u8]) -> bool {
+        match pattern.split_first() {
+            None => s.is_empty(),
+            Some((b'*', rest)) => (0..=s.len()).any(|i| like(rest, &s[i..])),
+            Some((c, rest)) => s.split_first().is_some_and(|(d, s)| c.eq_ignore_ascii_case(d) && like(rest, s)),
+        }
+    }
+    list.split([';', ',', ' ', '\t', '\r', '\n']).filter(|e| !e.is_empty()).any(|e| {
+        if e.eq_ignore_ascii_case("<local>") {
+            return !host.contains(['.', ':']);
+        }
+        let e = e.rsplit("//").next().unwrap_or(e);
+        let name = if let Some(v6) = e.strip_prefix('[') { v6.split(']').next().unwrap_or(v6) } else { e.split(':').next().unwrap_or(e) };
+        like(name.as_bytes(), host.as_bytes())
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod system {
     use super::*;
     pub fn proxies_for(_url: &str) -> Option<Vec<Proxy>> {
@@ -470,6 +587,25 @@ mod tests {
         assert_eq!(parse_proxy_url("user:pw@10.0.0.1:8080"), Some(Proxy::Http("10.0.0.1".into(), 8080)));
         assert_eq!(parse_proxy_url("http://[::1]:8080"), Some(Proxy::Http("::1".into(), 8080)));
     }
+    #[test]
+    fn windows_lists() {
+        let http = |h: &str, p| Proxy::Http(h.into(), p);
+        assert_eq!(listed("127.0.0.1:7890", true), [http("127.0.0.1", 7890)]);
+        assert_eq!(listed("one:8080;two:8081", false), [http("one", 8080), http("two", 8081)]);
+        let each = "http=a:1;https=http://b:2;socks=c:3";
+        assert_eq!(listed(each, false), [http("a", 1)]);
+        assert_eq!(listed(each, true), [http("b", 2)]);
+        assert_eq!(listed("ftp=a:1;socks=c:3", true), [Proxy::Socks("c".into(), 3)]);
+        assert_eq!(listed("http=a:1", true), []);
+        let list = "localhost;127.*;*.lan;https://exact.org:8443;<local>";
+        for host in ["localhost", "127.0.0.1", "a.b.LAN", "exact.org", "printer"] {
+            assert!(passed_by(list, host), "{host}");
+        }
+        for host in ["lan.org", "128.0.0.1", "not.exact.org", "::1"] {
+            assert!(!passed_by(list, host), "{host}");
+        }
+    }
+
     #[test]
     fn system_lookup_does_not_crash() {
         let _ = system::proxies_for("https://example.com/");

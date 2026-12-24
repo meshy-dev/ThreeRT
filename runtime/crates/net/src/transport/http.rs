@@ -2,10 +2,10 @@
 //! standard's rules, chunked bodies and content decoding. Runs on worker threads.
 
 use std::io::{Read, Write};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::conn::{self, Cancel, Conn, Endpoint, NetError, Purpose, Stream};
+use super::conn::{self, Cancel, Conn, Endpoint, NetError, Purpose, Stream};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RedirectMode {
@@ -263,7 +263,7 @@ fn send_request(conn: &mut Conn, url: &Url, method: &str, headers: &[(String, St
     s.flush()
 }
 
-fn read_head(stream: &mut Stream, cancel: &Cancel) -> Result<(u16, String, Vec<(String, String)>, u8, Vec<u8>), NetError> {
+fn read_head(stream: &mut Stream) -> Result<(u16, String, Vec<(String, String)>, u8, Vec<u8>), NetError> {
     let mut buf: Vec<u8> = Vec::with_capacity(8192);
     let mut chunk = [0u8; 16 * 1024];
     loop {
@@ -281,7 +281,7 @@ fn read_head(stream: &mut Stream, cancel: &Cancel) -> Result<(u16, String, Vec<(
         if buf.len() > 256 * 1024 {
             return Err(NetError::new("ERR_RESPONSE_HEADERS_TOO_BIG", ""));
         }
-        let n = stream.read(&mut chunk).map_err(|e| if cancel.is_cancelled() { NetError::aborted() } else { NetError::io(&e) })?;
+        let n = stream.read(&mut chunk).map_err(|e| NetError::io(&e))?;
         if n == 0 {
             let code = if buf.is_empty() { "ERR_EMPTY_RESPONSE" } else { "ERR_CONNECTION_CLOSED" };
             return Err(NetError::new(code, ""));
@@ -292,7 +292,7 @@ fn read_head(stream: &mut Stream, cancel: &Cancel) -> Result<(u16, String, Vec<(
 
 /// Send one request and read the response head (1xx responses skipped). A reused connection
 /// that fails before any response byte is retried once on a fresh one, as Chromium does.
-fn exchange(url: &Url, method: &str, headers: &[(String, String)], body: Option<&[u8]>, cancel: &Cancel) -> Result<Response, NetError> {
+fn exchange(url: &Url, method: &str, headers: &[(String, String)], body: Option<&[u8]>, cancel: &Arc<Cancel>) -> Result<Response, NetError> {
     let mut attempt = 0;
     loop {
         attempt += 1;
@@ -302,8 +302,8 @@ fn exchange(url: &Url, method: &str, headers: &[(String, String)], body: Option<
         let pooled = if attempt == 1 { pool_take(&prefix) } else { None };
         let reused = pooled.is_some();
         let mut conn = match pooled {
-            Some((key, stream)) => {
-                cancel.watch(stream.tcp())?;
+            Some((key, mut stream)) => {
+                stream.sock().waits = Some(cancel.clone());
                 let absolute_form = key.contains("|http-proxy:");
                 Conn { stream, absolute_form, key }
             }
@@ -311,12 +311,12 @@ fn exchange(url: &Url, method: &str, headers: &[(String, String)], body: Option<
         };
         let sent = send_request(&mut conn, url, method, headers, body);
         let head = match sent {
-            Ok(()) => read_head(&mut conn.stream, cancel),
-            Err(e) => Err(if cancel.is_cancelled() { NetError::aborted() } else { NetError::io(&e) }),
+            Ok(()) => read_head(&mut conn.stream),
+            Err(e) => Err(NetError::io(&e)),
         };
         let (mut status, mut reason, mut hdrs, mut version, mut rest) = match head {
             Ok(h) => h,
-            Err(e) if reused && attempt == 1 && e.code != "ERR_ABORTED" => continue,
+            Err(_) if reused && attempt == 1 => continue,
             Err(e) => return Err(e),
         };
         // 1xx (100 Continue, 103 Early Hints): another head follows.
@@ -331,7 +331,7 @@ fn exchange(url: &Url, method: &str, headers: &[(String, String)], body: Option<
                 version = r.version.unwrap_or(1);
                 rest = more.split_off(n);
             } else {
-                let (s, rs, h, v, r2) = read_head_more(&mut conn.stream, more, cancel)?;
+                let (s, rs, h, v, r2) = read_head_more(&mut conn.stream, more)?;
                 (status, reason, hdrs, version, rest) = (s, rs, h, v, r2);
             }
         }
@@ -356,10 +356,10 @@ fn exchange(url: &Url, method: &str, headers: &[(String, String)], body: Option<
 
 type HeadParts = (u16, String, Vec<(String, String)>, u8, Vec<u8>);
 
-fn read_head_more(stream: &mut Stream, mut buf: Vec<u8>, cancel: &Cancel) -> Result<HeadParts, NetError> {
+fn read_head_more(stream: &mut Stream, mut buf: Vec<u8>) -> Result<HeadParts, NetError> {
     let mut chunk = [0u8; 8192];
     loop {
-        let n = stream.read(&mut chunk).map_err(|e| if cancel.is_cancelled() { NetError::aborted() } else { NetError::io(&e) })?;
+        let n = stream.read(&mut chunk).map_err(|e| NetError::io(&e))?;
         if n == 0 {
             return Err(NetError::new("ERR_CONNECTION_CLOSED", ""));
         }
@@ -374,16 +374,16 @@ fn read_head_more(stream: &mut Stream, mut buf: Vec<u8>, cancel: &Cancel) -> Res
 }
 
 impl Response {
-    fn fill(&mut self, cancel: &Cancel) -> Result<usize, NetError> {
+    fn fill(&mut self) -> Result<usize, NetError> {
         let mut chunk = [0u8; 64 * 1024];
-        let n = self.stream.read(&mut chunk).map_err(|e| if cancel.is_cancelled() { NetError::aborted() } else { NetError::io(&e) })?;
+        let n = self.stream.read(&mut chunk).map_err(|e| NetError::io(&e))?;
         self.buf.extend_from_slice(&chunk[..n]);
         Ok(n)
     }
 
     /// Read the whole body (still content-encoded) and, when the connection can be reused,
     /// return it to the pool. `limit` caps memory for bodies we only drain.
-    fn read_body(mut self, cancel: &Cancel, limit: usize) -> Result<Vec<u8>, NetError> {
+    fn read_body(mut self, limit: usize) -> Result<Vec<u8>, NetError> {
         let too_big = || NetError::new("ERR_FILE_TOO_BIG", "");
         let body = match self.framing {
             Framing::None => Vec::new(),
@@ -394,7 +394,7 @@ impl Response {
                 }
                 self.buf.reserve(n.saturating_sub(self.buf.len()));
                 while self.buf.len() < n {
-                    if self.fill(cancel)? == 0 {
+                    if self.fill()? == 0 {
                         return Err(NetError::new("ERR_CONTENT_LENGTH_MISMATCH", ""));
                     }
                 }
@@ -405,7 +405,7 @@ impl Response {
                 std::mem::take(&mut self.buf)
             }
             Framing::UntilClose => {
-                while self.fill(cancel)? > 0 {
+                while self.fill()? > 0 {
                     if self.buf.len() > limit {
                         return Err(too_big());
                     }
@@ -421,7 +421,7 @@ impl Response {
                         if let Some(i) = self.buf[pos..].windows(2).position(|w| w == b"\r\n") {
                             break pos + i;
                         }
-                        if self.fill(cancel)? == 0 {
+                        if self.fill()? == 0 {
                             return Err(NetError::new("ERR_INCOMPLETE_CHUNKED_ENCODING", ""));
                         }
                     };
@@ -438,7 +438,7 @@ impl Response {
                                 if blank {
                                     break;
                                 }
-                            } else if self.fill(cancel)? == 0 {
+                            } else if self.fill()? == 0 {
                                 break;
                             }
                         }
@@ -451,7 +451,7 @@ impl Response {
                         return Err(too_big());
                     }
                     while self.buf.len() < pos + size + 2 {
-                        if self.fill(cancel)? == 0 {
+                        if self.fill()? == 0 {
                             return Err(NetError::new("ERR_INCOMPLETE_CHUNKED_ENCODING", ""));
                         }
                     }
@@ -466,7 +466,6 @@ impl Response {
                 out
             }
         };
-        cancel.release();
         if self.keep_alive {
             pool_put(self.key, self.stream);
         }
@@ -482,7 +481,11 @@ const MAX_BODY: usize = 1 << 30;
 /// Run a request to completion: `on_head` gets the final response head (before the body is
 /// read, so the page's `fetch()` resolves as soon as headers arrive), then the decoded body is
 /// returned.
-pub fn fetch(req: Request, cancel: &Cancel, on_head: impl FnOnce(Head)) -> Result<Vec<u8>, NetError> {
+pub fn fetch(req: Request, cancel: &Arc<Cancel>, on_head: impl FnOnce(Head)) -> Result<Vec<u8>, NetError> {
+    follow(req, cancel, on_head).map_err(|e| if cancel.is_cancelled() { NetError::aborted() } else { e })
+}
+
+fn follow(req: Request, cancel: &Arc<Cancel>, on_head: impl FnOnce(Head)) -> Result<Vec<u8>, NetError> {
     let mut url = Url::parse(&req.url)?;
     let mut method = req.method.clone();
     let mut headers = req.headers.clone();
@@ -496,7 +499,7 @@ pub fn fetch(req: Request, cancel: &Cancel, on_head: impl FnOnce(Head)) -> Resul
             let next = url.join(location.as_deref().unwrap_or("")).ok_or_else(|| NetError::new("ERR_INVALID_REDIRECT", ""))?;
             if req.redirect == RedirectMode::Manual {
                 let head = Head { status: 0, status_text: String::new(), headers: Vec::new(), url: url.href(), redirected, opaque_redirect: true };
-                let _ = resp.read_body(cancel, 64 * 1024);
+                let _ = resp.read_body(64 * 1024);
                 on_head(head);
                 return Ok(Vec::new());
             }
@@ -508,7 +511,7 @@ pub fn fetch(req: Request, cancel: &Cancel, on_head: impl FnOnce(Head)) -> Resul
             }
             let next_url = Url::parse(&next).map_err(|_| NetError::new("ERR_UNSAFE_REDIRECT", next.clone()))?;
             // Drain small bodies so the connection can be reused; drop it otherwise.
-            let _ = resp.read_body(cancel, 64 * 1024);
+            let _ = resp.read_body(64 * 1024);
             if (matches!(status, 301 | 302) && method == "POST") || (status == 303 && method != "GET" && method != "HEAD") {
                 method = "GET".into();
                 body = None;
@@ -533,23 +536,13 @@ pub fn fetch(req: Request, cancel: &Cancel, on_head: impl FnOnce(Head)) -> Resul
             opaque_redirect: false,
         };
         on_head(head);
-        let raw = resp.read_body(cancel, MAX_BODY)?;
+        let raw = resp.read_body(MAX_BODY)?;
         return match encoding {
-            Some(enc) if !raw.is_empty() => crate::decode::decode(&enc, raw).map_err(|e| NetError::new("ERR_CONTENT_DECODING_FAILED", e)),
+            Some(enc) if !raw.is_empty() => super::decode::decode(&enc, raw).map_err(|e| NetError::new("ERR_CONTENT_DECODING_FAILED", e)),
             _ => Ok(raw),
         };
     }
     Err(NetError::new("ERR_TOO_MANY_REDIRECTS", ""))
-}
-
-/// Blocking GET for other crates' worker threads (images, resources): the decoded body of a
-/// 2xx response, following redirects.
-pub fn get(url: &str) -> Result<Vec<u8>, String> {
-    let cancel = Cancel::default();
-    let mut status = 0;
-    let req = Request { method: "GET".into(), url: url.to_string(), headers: Vec::new(), body: None, redirect: RedirectMode::Follow };
-    let body = fetch(req, &cancel, |h| status = h.status).map_err(|e| e.to_string())?;
-    if (200..300).contains(&status) { Ok(body) } else { Err(format!("HTTP {status}")) }
 }
 
 #[cfg(test)]
