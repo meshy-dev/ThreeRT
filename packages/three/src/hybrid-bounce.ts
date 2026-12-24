@@ -19,6 +19,7 @@ import { HitAttributes, attributesWGSL, channelsWGSL, drawInstances, resolver, i
 import { SurfaceDispatch, SurfacePrograms } from "./hybrid-programs.ts";
 import { sameInputs, surfaceRevision } from "./hybrid-material-cache.ts";
 import { HitMedia, mediaWGSL, volumeCapacity } from "./hybrid-media.ts";
+import type { RenderGraph } from "./hybrid-graph.ts";
 import { lightWalkWGSL } from "./hybrid-light-grid.ts";
 import { compileVolume, localFalloff, volumeShape } from "./hybrid-volumes.ts";
 import { inputsWGSL, storageBinding, storageWGSL, surfaceMapMask } from "./hybrid-inputs.ts";
@@ -893,8 +894,8 @@ export class BounceMaterials {
     return bytes;
   }
 
-  updateLights(device: GPUDevice, encoder: GPUCommandEncoder) {
-    this.lightLists?.updateGrid(device, encoder);
+  updateLights(graph: RenderGraph) {
+    this.lightLists?.updateGrid(graph);
   }
 
   // Only split a mixed program automatically. A shared material alone,

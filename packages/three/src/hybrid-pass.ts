@@ -60,6 +60,7 @@ import { VisibleTriangles } from "./hybrid-visible.ts";
 import { depthTransform } from "./hybrid-depth.ts";
 import { RadianceCache } from "./hybrid-radiance.ts";
 import { probeBuffers, ScreenProbes } from "./hybrid-probes.ts";
+import { RenderGraph } from "./hybrid-graph.ts";
 import { ReflectionPass } from "./hybrid-reflections.ts";
 import { counterBinding, RayProbe } from "./hybrid-counters.ts";
 import type { DirectLight as Light } from "./hybrid-lights.ts";
@@ -156,6 +157,7 @@ export class VisibilityPass {
   private readonly bounceSamples: Float32Array;
   private readonly secondaryDistance?: number;
   readonly reflections?: ReflectionPass;
+  private readonly graph: RenderGraph;
   readonly probe?: RayProbe;
   private readonly samplingPlan: ReturnType<typeof planSampling>;
   private readonly radiance?: RadianceCache;
@@ -268,6 +270,7 @@ export class VisibilityPass {
       throw new RangeError("maxShadowLights must be an integer from 1 to 11");
     const plan = planSampling(options);
     this.samplingPlan = plan;
+    this.graph = new RenderGraph(device);
     // Reserve for the largest accumulation variant, including both the
     // material guide and vertex motion. Never drop history as meshes change.
     this.reflectionDenoising = plan.accumulate && options.reflectionDenoising !== false &&
@@ -1253,44 +1256,49 @@ export class VisibilityPass {
     const metered = gain && backend.get(gain)?.texture;
     if (metered) encoder.copyTextureToBuffer({ texture: metered }, { buffer: uniform, offset: gainStart * 4 }, [1, 1]);
     stats.deformationUploadBytes += this.deformations.updateFaces(encoder, this.hits);
-    const dispatch = (p: GPUComputePipeline, group: GPUBindGroup, width: number, height: number) => {
-      const compute = encoder.beginComputePass();
-      compute.setPipeline(p);
-      compute.setBindGroup(0, group);
-      compute.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
-      compute.end();
-    };
-    reflections?.encode(encoder, stats.reflectionHistory);
-    stats.reflectionDenoisingBytes = this.temporal?.reflectionBytes ?? 0;
-    stats.coverageRepairBytes = this.repairBytes;
-    repair?.clear(encoder);
-    if (testCutouts) this.cutouts!.clear(encoder);
-    feedback?.encode(encoder, stats.historyFrames <= 1);
-    if (this.probe) encoder.clearBuffer(this.probe.buffer);
-    this.bounce?.updateLights(device, encoder);
-    if (resolveRadiance) this.radiance!.begin(encoder, scene);
-    if (motionFirst) this.temporal!.reprojectFirst(encoder, size.x, size.y);
-    dispatch(pipeline, this.group, stats.rayWidth, stats.rayHeight);
-    if (testCutouts) this.cutouts!.trace(encoder, testCutouts);
-    if (occlude) dispatch(occlude, this.occlusionGroup!, this.occlusion!.width, this.occlusion!.height);
-    if (widenRows && widenColumns) for (const [i, pipeline] of [widenRows, widenColumns].entries())
-      dispatch(pipeline, this.wideGroups[i], this.occlusion!.width, this.occlusion!.height);
-    if (batch.traceHits) this.queue!.encode(encoder, batch, this.group, this.hits.slots, stats);
-    else {
-      this.queue?.dispose();
-      if (indirectLight) dispatch(indirectLight, this.group, stats.rayWidth, stats.rayHeight);
-    }
-    if (batch.traceProbes) this.probes!.encode(encoder, scene, this.group, size.x, size.y);
-    if (resolveRadiance) this.radiance!.resolve(encoder, this.group);
-    stats.radianceCacheBytes = this.radiance?.bytes ?? 0;
-    stats.screenProbeBytes = this.probes?.bytes ?? 0;
-    if (thinHorizontal && thinVertical) {
-      dispatch(thinHorizontal,this.paneHorizontal!,stats.reflectionRayWidth,stats.reflectionRayHeight);
-      dispatch(thinVertical,this.paneVertical!,stats.reflectionRayWidth,stats.reflectionRayHeight);
-    }
-    if (resolve && this.filterGroup) dispatch(resolve, this.filterGroup, size.x, size.y);
-    repair?.trace(encoder, pipeline, indirectLight);
-    this.temporal?.encode(encoder, this.outputTextures, motionFirst);
+    const { graph, group } = this;
+    graph.beginRecording(renderer.info.frame);
+    if (stats.reflectionHistory) reflections?.record(graph);
+    this.bounce?.updateLights(graph);
+    graph.addUnsafePass("ThreeRT lighting").allowPassCulling(false).setRenderFunc(({ encoder }) => {
+      const dispatch = (p: GPUComputePipeline, group: GPUBindGroup, width: number, height: number) => {
+        const compute = encoder.beginComputePass();
+        compute.setPipeline(p);
+        compute.setBindGroup(0, group);
+        compute.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
+        compute.end();
+      };
+      stats.reflectionDenoisingBytes = this.temporal?.reflectionBytes ?? 0;
+      stats.coverageRepairBytes = this.repairBytes;
+      repair?.clear(encoder);
+      if (testCutouts) this.cutouts!.clear(encoder);
+      feedback?.encode(encoder, stats.historyFrames <= 1);
+      if (this.probe) encoder.clearBuffer(this.probe.buffer);
+      if (resolveRadiance) this.radiance!.begin(encoder, scene);
+      if (motionFirst) this.temporal!.reprojectFirst(encoder, size.x, size.y);
+      dispatch(pipeline, group, stats.rayWidth, stats.rayHeight);
+      if (testCutouts) this.cutouts!.trace(encoder, testCutouts);
+      if (occlude) dispatch(occlude, this.occlusionGroup!, this.occlusion!.width, this.occlusion!.height);
+      if (widenRows && widenColumns) for (const [i, pipeline] of [widenRows, widenColumns].entries())
+        dispatch(pipeline, this.wideGroups[i], this.occlusion!.width, this.occlusion!.height);
+      if (batch.traceHits) this.queue!.encode(encoder, batch, group, this.hits.slots, stats);
+      else {
+        this.queue?.dispose();
+        if (indirectLight) dispatch(indirectLight, group, stats.rayWidth, stats.rayHeight);
+      }
+      if (batch.traceProbes) this.probes!.encode(encoder, scene, group, size.x, size.y);
+      if (resolveRadiance) this.radiance!.resolve(encoder, group);
+      stats.radianceCacheBytes = this.radiance?.bytes ?? 0;
+      stats.screenProbeBytes = this.probes?.bytes ?? 0;
+      if (thinHorizontal && thinVertical) {
+        dispatch(thinHorizontal,this.paneHorizontal!,stats.reflectionRayWidth,stats.reflectionRayHeight);
+        dispatch(thinVertical,this.paneVertical!,stats.reflectionRayWidth,stats.reflectionRayHeight);
+      }
+      if (resolve && this.filterGroup) dispatch(resolve, this.filterGroup, size.x, size.y);
+      repair?.trace(encoder, pipeline, indirectLight);
+      this.temporal?.encode(encoder, this.outputTextures, motionFirst);
+    });
+    graph.endRecordingAndExecute(encoder);
     device.queue.submit([encoder.finish()]);
   }
 
@@ -1529,7 +1537,7 @@ export class VisibilityPass {
     loop.update(this.lightCamera, this.lights, finiteLightSpecular ? defaultRadius : undefined);
     const { renderer, gbuffer } = this;
     renderer.initTexture(gbuffer.depthTexture!);
-    loop.tile(renderer, this.device, this.lightCamera, (renderer.backend as unknown as NativeBackend).get(gbuffer.depthTexture!).texture,
+    loop.tile(renderer, this.device, this.graph, this.lightCamera, (renderer.backend as unknown as NativeBackend).get(gbuffer.depthTexture!).texture,
       gbuffer.width, gbuffer.height);
   }
 
@@ -1814,6 +1822,7 @@ export class VisibilityPass {
     this.cutouts?.dispose();
     this.emitters?.feedback?.dispose();
     this.reflections?.dispose();
+    this.graph.dispose();
     this.reconstruction?.dispose();
     this.temporal?.dispose();
     this.outputTextures.length = 0;

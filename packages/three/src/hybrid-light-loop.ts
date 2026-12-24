@@ -10,6 +10,7 @@ import {
 } from "three/tsl";
 import { sourceRadius } from "./hybrid-lights.ts";
 import type { Builder } from "./three-compat.ts";
+import type { RenderGraph } from "./hybrid-graph.ts";
 import { LightTiles, TILE_LIGHTS } from "./hybrid-light-tiles.ts";
 
 type Local = T.PointLight | T.SpotLight;
@@ -85,8 +86,8 @@ export class LightLoop {
   }
 
   /** Before the picture is drawn, with its depth. */
-  tile(renderer: T.WebGPURenderer, device: GPUDevice, camera: T.Camera, depth: GPUTexture, width: number, height: number) {
-    this.tiles?.run(renderer, device, camera, depth, width, height, this.rows, ROWS, this.count.value);
+  tile(renderer: T.WebGPURenderer, device: GPUDevice, graph: RenderGraph, camera: T.Camera, depth: GPUTexture, width: number, height: number) {
+    this.tiles?.run(renderer, device, graph, camera, depth, width, height, this.rows, ROWS, this.count.value);
   }
 
   dispose() { this.tiles?.dispose(); }

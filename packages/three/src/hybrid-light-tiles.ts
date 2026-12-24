@@ -4,6 +4,8 @@
 // a thousand squares are tested in no time.
 import * as T from "three/webgpu";
 import { ivec2, screenCoordinate, textureLoad } from "three/tsl";
+import type { RenderGraph } from "./hybrid-graph.ts";
+import { depthTexture, Kernel, storageTexture, uniformBuffer } from "./hybrid-kernel.ts";
 import { nativeBackend } from "./three-compat.ts";
 
 /** Pixels along the side of a square. */
@@ -11,7 +13,9 @@ const TILE = 16;
 /** A bit for each light. */
 export const TILE_LIGHTS = 32;
 
-const shader = /* wgsl */ `
+const kernel = new Kernel("ThreeRT light tiles", {
+  depth: depthTexture, view: uniformBuffer("View"), lists: storageTexture("rg32uint"),
+}, /* wgsl */ `
 struct View {
   // x and y of the projection's scale and shift.
   lens: vec4f,
@@ -21,9 +25,6 @@ struct View {
   size: vec2u, everywhere: u32, pad: u32,
   lights: array<vec4f, ${TILE_LIGHTS}>, // position in view space, range
 }
-@group(0) @binding(0) var depth: texture_depth_2d;
-@group(0) @binding(1) var<uniform> view: View;
-@group(0) @binding(2) var lists: texture_storage_2d<rg32uint, write>;
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -71,7 +72,7 @@ fn reaches(p: vec3f, range: f32, s: vec4f, near: f32, far: f32) -> bool {
   let d = p - clamp(p, low, high);
   return dot(d, d) < range * range;
 }
-`;
+`);
 
 export class LightTiles {
   /** Red holds the lights that reach the solid surfaces, green those that reach anything in front of them. */
@@ -80,10 +81,7 @@ export class LightTiles {
   private readonly words = new Uint32Array(this.data.buffer);
   private columns = 0;
   private lines = 0;
-  private pipeline?: GPUComputePipeline;
   private uniform?: GPUBuffer;
-  private group?: GPUBindGroup;
-  private bound?: { depth: GPUTexture; lists: GPUTexture };
 
   constructor() {
     this.lists.format = T.RGIntegerFormat;
@@ -99,7 +97,7 @@ export class LightTiles {
   }
 
   /** `rows` has the lights of the loop, four vectors for each, with position and range in the first. */
-  run(renderer: T.WebGPURenderer, device: GPUDevice, camera: T.Camera, depth: GPUTexture, width: number, height: number, rows: readonly T.Vector4[], stride: number, count: number) {
+  run(renderer: T.WebGPURenderer, device: GPUDevice, graph: RenderGraph, camera: T.Camera, depth: GPUTexture, width: number, height: number, rows: readonly T.Vector4[], stride: number, count: number) {
     const { data, words, lists } = this, p = camera.projectionMatrix.elements;
     const columns = Math.ceil(width / TILE), lines = Math.ceil(height / TILE);
     if (this.columns < columns || this.lines < lines) {
@@ -115,23 +113,14 @@ export class LightTiles {
     this.uniform ??= device.createBuffer({ label: "ThreeRT light tiles", size: data.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     device.queue.writeBuffer(this.uniform, 0, data, 0, 12 + 4 * count);
     renderer.initTexture(lists);
-    const { texture } = nativeBackend(renderer).get(lists);
-    const pipeline = this.pipeline ??= device.createComputePipeline({
-      label: "ThreeRT light tiles", layout: "auto", compute: { module: device.createShaderModule({ label: "ThreeRT light tiles", code: shader }) },
-    });
-    if (!this.group || this.bound?.depth !== depth || this.bound.lists !== texture) {
-      this.bound = { depth, lists: texture };
-      this.group = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
-        { binding: 0, resource: depth.createView({ aspect: "depth-only" }) },
-        { binding: 1, resource: { buffer: this.uniform } },
-        { binding: 2, resource: texture.createView() },
-      ] });
-    }
-    const encoder = device.createCommandEncoder(), pass = encoder.beginComputePass();
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(0, this.group);
-    pass.dispatchWorkgroups(Math.ceil(columns / 8), Math.ceil(lines / 8));
-    pass.end();
+    graph.beginRecording(renderer.info.frame);
+    graph.addDispatch(kernel, {
+      depth: graph.import("depth", depth),
+      view: graph.import("lights in view", this.uniform),
+      lists: graph.import("light tiles", nativeBackend(renderer).get(lists).texture),
+    }, Math.ceil(columns / 8), Math.ceil(lines / 8));
+    const encoder = device.createCommandEncoder();
+    graph.endRecordingAndExecute(encoder);
     device.queue.submit([encoder.finish()]);
   }
 

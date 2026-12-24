@@ -1,6 +1,7 @@
 import * as T from "three/webgpu";
 import type { SunLight } from "three/addons/lights/SunLight.js";
-import { gridBytes, gridStride, LightGrid, placeGrid } from "./hybrid-light-grid.ts";
+import type { RenderGraph } from "./hybrid-graph.ts";
+import { buildLightGrid, gridBytes, gridStride, placeGrid } from "./hybrid-light-grid.ts";
 import { Rows } from "./hybrid-surface.ts";
 
 export type DirectLight = T.DirectionalLight | T.PointLight | T.SpotLight | SunLight;
@@ -128,7 +129,6 @@ export class MaterialLights {
   private readonly color = new T.Color();
   private readonly row = new Float32Array(16);
   private readonly axes = new T.Matrix4();
-  private readonly grid = new LightGrid();
   private readonly eye = new T.Vector3();
   private stale = true;
   private next = 1;
@@ -218,9 +218,9 @@ export class MaterialLights {
     return bytes;
   }
 
-  updateGrid(device: GPUDevice, encoder: GPUCommandEncoder) {
+  updateGrid(graph: RenderGraph) {
     if (!this.rows.tail || !this.stale) return;
-    this.grid.encode(device, encoder, this.rows.buffer!);
+    buildLightGrid(graph, this.rows.buffer!);
     this.stale = false;
   }
 

@@ -1,6 +1,7 @@
 // Every light that reaches a point must be in the grid cell of that point.
 // Compare the lights a cell lists with a loop over the whole list.
 import * as T from "three/webgpu";
+import { RenderGraph } from "../../packages/three/src/hybrid-graph.ts";
 import { lightWalkWGSL } from "../../packages/three/src/hybrid-light-grid.ts";
 import { lightListsWGSL, MaterialLights } from "../../packages/three/src/hybrid-lights.ts";
 import { localFalloff } from "../../packages/three/src/hybrid-volumes.ts";
@@ -97,8 +98,10 @@ async function check(device: GPUDevice, pipeline: GPUComputePipeline, scene: Sce
   const output = device.createBuffer({ size: data.byteLength, usage: STORAGE | COPY_SRC });
   const read = device.createBuffer({ size: data.byteLength, usage: MAP_READ | COPY_DST });
   device.queue.writeBuffer(input, 0, data);
-  const encoder = device.createCommandEncoder();
-  lists.updateGrid(device, encoder);
+  const encoder = device.createCommandEncoder(), graph = new RenderGraph(device);
+  graph.beginRecording(0);
+  lists.updateGrid(graph);
+  graph.endRecordingAndExecute(encoder);
   const pass = encoder.beginComputePass();
   pass.setPipeline(pipeline);
   pass.setBindGroup(0, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [

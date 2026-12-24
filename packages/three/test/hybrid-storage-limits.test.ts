@@ -46,8 +46,9 @@ function fixture(limit: number, options: HybridOptions = {}, cutout = false,
       if (descriptor.label === "ThreeRT visibility") modules.push(descriptor.code);
       return descriptor;
     },
-    createBindGroupLayout({ entries }: GPUBindGroupLayoutDescriptor) {
-      layouts.push(Array.from(entries));
+    createBindGroupLayout({ label, entries }: GPUBindGroupLayoutDescriptor) {
+      // A kernel names its own.
+      if (!label) layouts.push(Array.from(entries));
       return {};
     },
     createPipelineLayout({ bindGroupLayouts }: GPUPipelineLayoutDescriptor) {

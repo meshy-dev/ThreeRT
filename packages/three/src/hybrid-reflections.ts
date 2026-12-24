@@ -1,4 +1,6 @@
 import { record } from "./hybrid-counters.ts";
+import type { RenderGraph } from "./hybrid-graph.ts";
+import { depthTexture, Kernel, storageBuffer } from "./hybrid-kernel.ts";
 
 // Optional first-specular-segment shortcuts. All visibility, diffuse and
 // deeper paths continue to use the same native acceleration structure.
@@ -8,9 +10,8 @@ export class ReflectionPass {
   readonly mode: ReflectionMode;
   readonly reuse: boolean;
   private readonly device: GPUDevice;
-  private readonly reduce?: GPUComputePipeline;
   private ranges?: GPUBuffer;
-  private group?: GPUBindGroup;
+  private depth?: GPUTexture;
   private tilesX = 0;
   private tilesY = 0;
   color?: GPUTexture;
@@ -31,10 +32,7 @@ export class ReflectionPass {
     this.device = device;
     this.mode = mode;
     this.reuse = mode !== "hardware";
-    if (mode === "screen-first") this.reduce = device.createComputePipeline({
-      label: "ThreeRT reflection depth", layout: "auto",
-      compute: { module: device.createShaderModule({ code: depthWGSL }), entryPoint: "reduceDepth" },
-    });
+    if (mode === "screen-first") depthRanges.pipeline(device);
   }
 
   bind(entries: GPUBindGroupEntry[], depth: GPUTexture, velocity?: GPUTexture) {
@@ -43,7 +41,7 @@ export class ReflectionPass {
     // a sampled texture in the layout, so alias the read-only motion input.
     entries.push({ binding: 32, resource: velocity!.createView() },
       { binding: 36, resource: (this.color ?? velocity!).createView() });
-    if (this.reduce) {
+    if (this.mode === "screen-first") {
       this.tilesX = Math.ceil(depth.width / 16);
       this.tilesY = Math.ceil(depth.height / 16);
       const size = this.tilesX * this.tilesY * 17 * 8;
@@ -51,35 +49,29 @@ export class ReflectionPass {
         this.ranges?.destroy();
         this.ranges = this.device.createBuffer({ size, usage: GPUBufferUsage.STORAGE });
       }
-      const ranges = { binding: 37, resource: { buffer: this.ranges } };
-      entries.push(ranges);
-      this.group = this.device.createBindGroup({ layout: this.reduce.getBindGroupLayout(0),
-        entries: [{ binding: 1, resource: depth.createView() }, ranges] });
+      this.depth = depth;
+      entries.push({ binding: 37, resource: { buffer: this.ranges } });
     }
   }
 
-  encode(encoder: GPUCommandEncoder, ready: boolean) {
-    if (ready && this.reduce) {
-      const pass = encoder.beginComputePass();
-      pass.setPipeline(this.reduce);
-      pass.setBindGroup(0, this.group!);
-      pass.dispatchWorkgroups(this.tilesX, this.tilesY);
-      pass.end();
-    }
+  record(graph: RenderGraph) {
+    if (this.mode === "screen-first") graph.addDispatch(depthRanges, {
+      depth: graph.import("depth", this.depth!), ranges: graph.import("reflection depth", this.ranges!),
+    }, this.tilesX, this.tilesY);
   }
 
   dispose() {
     this.ranges?.destroy();
-    this.color = this.group = undefined;
+    this.color = this.depth = undefined;
   }
 }
 
 // A single dispatch builds min/max intervals for 16x16 and 4x4 tiles.
 // Workgroup-local reduction, no cross-workgroup barriers or mip copies.
 // Empty tiles have min > max. One 1080p view needs about 1.06 MiB.
-const depthWGSL = /* wgsl */ `
-@group(0) @binding(1) var depth: texture_depth_2d;
-@group(0) @binding(37) var<storage, read_write> ranges: array<vec2f>;
+const depthRanges = new Kernel("ThreeRT reflection depth", {
+  depth: depthTexture, ranges: storageBuffer("array<vec2f>"),
+}, /* wgsl */ `
 var<workgroup> pairs: array<vec2f, 64>;
 var<workgroup> quads: array<vec2f, 16>;
 
@@ -114,7 +106,7 @@ fn reduceDepth(@builtin(workgroup_id) cell: vec3u, @builtin(local_invocation_id)
     ranges[base] = bounds;
   }
 }
-`;
+`);
 
 // The pixel that shows the point a ray has hit, or -1.
 const hitPixelWGSL = /* wgsl */ `

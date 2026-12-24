@@ -1,4 +1,6 @@
 /// <reference types="@webgpu/types" />
+import type { RenderGraph } from "./hybrid-graph.ts";
+import { Kernel, storageBuffer } from "./hybrid-kernel.ts";
 import { localFalloff } from "./hybrid-volumes.ts";
 
 // Cubes of cells around the camera, each twice as wide as the one inside it.
@@ -87,8 +89,7 @@ fn nextLight(walk: ptr<function, LightWalk>) -> u32 {
 `;
 
 // The list and its grid share a buffer, so a trace needs no other binding.
-const buildWGSL = /* wgsl */ `
-@group(0) @binding(0) var<storage, read_write> rows: array<vec4u>;
+const kernel = new Kernel("ThreeRT light grid", { rows: storageBuffer("array<vec4u>") }, /* wgsl */ `
 ${localFalloff}
 ${cellsWGSL}
 fn vector(i: u32) -> vec4f { return bitcast<vec4f>(rows[i]); }
@@ -162,24 +163,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     rows[grid.x + cell * grid.y + part] = bits;
   }
 }
-`;
+`);
 
-export class LightGrid {
-  private pipeline?: GPUComputePipeline;
-
-  encode(device: GPUDevice, encoder: GPUCommandEncoder, buffer: GPUBuffer) {
-    this.pipeline ??= device.createComputePipeline({
-      label: "ThreeRT light grid",
-      layout: "auto",
-      compute: { module: device.createShaderModule({ label: "ThreeRT light grid", code: buildWGSL }), entryPoint: "main" },
-    });
-    const pass = encoder.beginComputePass();
-    pass.setPipeline(this.pipeline);
-    pass.setBindGroup(0, device.createBindGroup({
-      layout: this.pipeline.getBindGroupLayout(0),
-      entries: [{ binding: 0, resource: { buffer } }],
-    }));
-    pass.dispatchWorkgroups(Math.ceil(cells / threads));
-    pass.end();
-  }
+export function buildLightGrid(graph: RenderGraph, rows: GPUBuffer) {
+  graph.addDispatch(kernel, { rows: graph.import("light lists", rows) }, Math.ceil(cells / threads));
 }
