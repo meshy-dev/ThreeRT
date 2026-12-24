@@ -42,7 +42,7 @@ export async function bundlePage(id: string, src: string, page = join(root, "too
 const TYPES: Record<string, string> = {
   ".html": "text/html", ".js": "text/javascript", ".json": "application/json", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
   ".glb": "model/gltf-binary", ".gltf": "model/gltf+json", ".bin": "application/octet-stream", ".exr": "application/octet-stream", ".hdr": "application/octet-stream",
-  ".ktx2": "image/ktx2", ".webp": "image/webp", ".wasm": "application/wasm",
+  ".ktx2": "image/ktx2", ".webp": "image/webp", ".avif": "image/avif", ".wasm": "application/wasm",
 };
 
 /** Static file server for the repo root (read-only, no directory listings); `assets/...` may also come from another

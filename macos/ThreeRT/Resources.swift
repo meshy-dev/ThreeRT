@@ -247,6 +247,7 @@ final class Resources {
         case "png": return "image/png"
         case "jpg", "jpeg": return "image/jpeg"
         case "webp": return "image/webp"
+        case "avif": return "image/avif"
         case "ktx2": return "image/ktx2"
         case "glb": return "model/gltf-binary"
         case "gltf": return "model/gltf+json"

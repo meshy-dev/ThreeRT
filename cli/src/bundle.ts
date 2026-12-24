@@ -27,7 +27,7 @@ export const REPO = resolve(import.meta.dirname, "../..");
 /** The single script the shells evaluate. Android reads assets of up to 24 MiB. */
 export const MAX_SCRIPT = 16 << 20;
 const GLOBALS: Record<string, string> = { "three": "THREE", "three/webgpu": "THREE", "three/tsl": "TSL" };
-const FILES = [".png", ".jpg", ".jpeg", ".webp", ".ktx2", ".glb", ".gltf", ".bin", ".hdr", ".mp3", ".ogg", ".wav", ".m4a", ".json5", ".txt", ".woff2", ".ttf"];
+const FILES = [".png", ".jpg", ".jpeg", ".webp", ".avif", ".ktx2", ".glb", ".gltf", ".bin", ".hdr", ".mp3", ".ogg", ".wav", ".m4a", ".json5", ".txt", ".woff2", ".ttf"];
 
 /** Maps three.js imports onto the runtime's globals and its own addons. */
 export function threeGlobals({ allowHostSources = false }: { allowHostSources?: boolean } = {}): Plugin {

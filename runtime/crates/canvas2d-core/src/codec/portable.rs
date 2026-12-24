@@ -1,4 +1,4 @@
-//! Pure-Rust image decoding/encoding (`image` crate) and base64 for data URLs.
+//! Pure-Rust image decoding/encoding (`image` crate, and `avif.rs` for AVIF) and base64 for data URLs.
 use std::io::Cursor;
 
 use image::codecs::jpeg::JpegEncoder;
@@ -6,6 +6,8 @@ use image::codecs::png::PngEncoder;
 #[cfg(target_os = "android")]
 use image::codecs::png::{CompressionType, FilterType};
 use image::{ColorType, ImageEncoder};
+
+use super::avif;
 
 /// Premultiplied RGBA8, rows top-down, stride = width × 4.
 pub struct Decoded {
@@ -53,15 +55,24 @@ pub fn unpremul(c: u8, a: u8) -> u8 {
     }
 }
 
-/// Decode PNG / JPEG / GIF / WebP into premultiplied RGBA8, top-down.
+/// The longest side of a picture, and the most pixels in one.
+pub(super) const MAX_SIDE: u32 = 32767;
+pub(super) const MAX_PIXELS: u32 = 268_435_456;
+
+/// Decode PNG / JPEG / GIF / WebP / AVIF into premultiplied RGBA8, top-down.
 pub fn decode(bytes: &[u8]) -> Result<Decoded, String> {
     if bytes.is_empty() {
         return Err("empty image data".into());
     }
+    if avif::is_avif(bytes) {
+        let picture = avif::decode(bytes)?;
+        let (width, height) = picture.dimensions();
+        return Ok(Decoded { width, height, data: picture.into_raw() });
+    }
     let img = image::load_from_memory(bytes).map_err(|e| format!("decode image: {e}"))?;
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
-    if w == 0 || h == 0 || w > 32767 || h > 32767 || (w as u64) * (h as u64) > 268_435_456 {
+    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE || (w as u64) * (h as u64) > MAX_PIXELS as u64 {
         return Err("image dimensions out of range".into());
     }
     let mut data = rgba.into_raw();

@@ -29,6 +29,8 @@ objc2-core-graphics = { version = "0.3", default-features = false, features = ["
 objc2-image-io = { version = "0.3", default-features = false, features = ["std", "CGImageSource", "CGImageDestination", "CGImageProperties", "objc2-core-graphics"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
+# Not on crates.io. Without its default features no C library is in it: `native_av1` is its own AV1 decoder.
+crabby-avif = { git = "https://github.com/webmproject/CrabbyAvif", rev = "9fb344a1ef42f0b1c7954c174e2f4cae5241fc4e", default-features = false, features = ["native_av1"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
 [target.'cfg(windows)'.dependencies]

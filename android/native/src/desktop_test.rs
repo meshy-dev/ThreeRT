@@ -46,6 +46,7 @@ fn mime(url: &str) -> &'static str {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
+        "avif" => "image/avif",
         "json" => "application/json",
         "glb" => "model/gltf-binary",
         "mp3" => "audio/mpeg",

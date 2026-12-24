@@ -331,6 +331,7 @@ public sealed class Resources
         ".png" => "image/png",
         ".jpg" or ".jpeg" => "image/jpeg",
         ".webp" => "image/webp",
+        ".avif" => "image/avif",
         ".ktx2" => "image/ktx2",
         ".glb" => "model/gltf-binary",
         ".gltf" => "model/gltf+json",

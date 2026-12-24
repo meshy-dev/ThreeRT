@@ -29,6 +29,9 @@ libjpeg-turbo, libpng, zlib, Wuffs, Expat and FreeType. This software is based
 in part on the work of the Independent JPEG Group. The families its text is
 drawn with, and their order, are Chromium's: see CHROMIUM.txt.
 
+AVIF pictures are read by CrabbyAvif, Copyright Google LLC, under the Apache
+License 2.0. Its unmodified source is at https://github.com/webmproject/CrabbyAvif
+
 Symphonia 0.6.1 and its codecs are available under MPL-2.0. The matching
 unmodified source, including the MPL-covered files, is available at
 https://github.com/pdeljanov/Symphonia/tree/ee35874b571a35a9a6e15d3bc9a3aaf8f11fbeee

@@ -15,6 +15,8 @@ const ids = new Map();
 const index = [];
 const key = p => p.name+' '+p.version;
 for (const pkg of packages.sort((a,b) => key(a)<key(b) ? -1 : key(a)>key(b) ? 1 : 0)) {
+  // Its manifest names neither. The license is that of the LICENSE file beside it, read below.
+  if (pkg.name === 'crabby-avif') Object.assign(pkg, {license:'Apache-2.0', repository:'https://github.com/webmproject/CrabbyAvif'});
   const dir = dirOf(pkg);
   const documents = new Set();
   function add(text) {

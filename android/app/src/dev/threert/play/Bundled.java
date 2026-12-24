@@ -54,6 +54,7 @@ final class Bundled {
             case "png" -> "image/png";
             case "jpg","jpeg" -> "image/jpeg";
             case "webp" -> "image/webp";
+            case "avif" -> "image/avif";
             case "ktx2" -> "image/ktx2";
             case "svg" -> "image/svg+xml";
             case "glb" -> "model/gltf-binary";

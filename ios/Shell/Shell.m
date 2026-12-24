@@ -37,7 +37,7 @@ static NSString *Mime(NSString *path) {
     dispatch_once(&once, ^{
         types = @{@"js": @"text/javascript", @"mjs": @"text/javascript", @"json": @"application/json", @"html": @"text/html",
                   @"txt": @"text/plain", @"css": @"text/css", @"png": @"image/png", @"jpg": @"image/jpeg", @"jpeg": @"image/jpeg",
-                  @"webp": @"image/webp", @"ktx2": @"image/ktx2", @"svg": @"image/svg+xml", @"glb": @"model/gltf-binary",
+                  @"webp": @"image/webp", @"avif": @"image/avif", @"ktx2": @"image/ktx2", @"svg": @"image/svg+xml", @"glb": @"model/gltf-binary",
                   @"gltf": @"model/gltf+json", @"mp3": @"audio/mpeg", @"ogg": @"audio/ogg", @"wav": @"audio/wav",
                   @"m4a": @"audio/mp4", @"wasm": @"application/wasm", @"woff2": @"font/woff2", @"ttf": @"font/ttf"};
     });
