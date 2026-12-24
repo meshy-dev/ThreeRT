@@ -195,7 +195,7 @@ final class Page: NSObject {
         guard clocked || rest.isFinite else { return }
         // Out of sight, ten turns a second are enough for anything but sound, which has a clock of its own. And a display
         // that is asleep has no clock. (Both counted from the last turn: events in between do not put the next one off.)
-        let since = (CACurrentMediaTime() - stepped) * 1000, wait = clocked ? 250 - since : covered ? max(rest, 100 - since) : rest
+        let since = (CACurrentMediaTime() - stepped) * 1000, wait = clocked ? (Hooks.locked ? 1000 / Double(rate > 0 ? rate : 60) : 250) - since : covered ? max(rest, 100 - since) : rest
         let next = Timer(timeInterval: max(wait, 1) / 1000, repeats: false) { [weak self] _ in MainActor.assumeIsolated { self?.step() } }
         RunLoop.main.add(next, forMode: .common)
         timer = next

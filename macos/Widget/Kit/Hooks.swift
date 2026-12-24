@@ -8,7 +8,8 @@
 //                            {"type":"text","text":…}  keys pressed one after the other
 //                            {"type":"drop","files":[…]}, {"type":"scale","value":…}, {"type":"hide"}, {"type":"unhide"}, {"type":"quit"}
 //   THREERT_STATE=<file>     writes how things are as JSON, four times a second
-//   THREERT_LOCKED=1         behind the lock screen, where macOS calls every window covered: draws unless it is hidden
+//   THREERT_LOCKED=1         behind the lock screen, where macOS calls every window covered: draws unless it is hidden,
+//                            and by a timer at its full rate when the display is asleep
 import AppKit
 
 @MainActor
