@@ -326,7 +326,8 @@ export function saveModel(source: Uint8Array, before: Model, after: Model, versi
  *  show the tinted picture. */
 const FADE = "_FADE";
 
-function writeSurface(w: GlbWriter, target: { attributes: Record<string, number>; indices?: number; targets?: Record<string, number>[] }, part: Part, was: Part) {
+/** Writes what a part has other than `was`. */
+export function writeSurface(w: GlbWriter, target: { attributes: Record<string, number>; indices?: number; targets?: Record<string, number>[] }, part: Part, was: Partial<Part>) {
   const VERTEX = 34962, INDEX = 34963;
   if (part.position !== was.position) target.attributes.POSITION = w.add(part.position, "VEC3", { target: VERTEX, bounds: true });
   if (part.normal !== was.normal) target.attributes.NORMAL = w.add(part.normal, "VEC3", { target: VERTEX });
@@ -339,7 +340,7 @@ function writeSurface(w: GlbWriter, target: { attributes: Record<string, number>
   }
   const names = ["", "SCALAR", "VEC2", "VEC3", "VEC4"];
   for (const [i, a] of part.rest.entries()) {
-    if (a.array === was.rest[i].array) continue;
+    if (a.array === was.rest?.[i].array) continue;
     let data: Numbers = a.array;
     const max = a.integer === "u8" ? 255 : 65535;
     if (a.integer) {
@@ -352,7 +353,7 @@ function writeSurface(w: GlbWriter, target: { attributes: Record<string, number>
   }
   for (const [i, t] of part.targets.entries()) {
     for (const [name, array] of Object.entries(t)) {
-      if (array !== was.targets[i][name]) target.targets![i][name] = w.add(array, "VEC3", { target: VERTEX, bounds: name === "POSITION" });
+      if (array !== was.targets?.[i][name]) target.targets![i][name] = w.add(array, "VEC3", { target: VERTEX, bounds: name === "POSITION" });
     }
   }
 }
@@ -413,20 +414,30 @@ export class Body {
   /** A direction or a point given in the asset's space, in the current one. */
   local(v: Vec3): Vec3 { return turn(this.frame, v); }
 
+  /** Where a limb's vertices are now, in the frame of `p`. */
+  private places({ part: { toAsset, position: v }, point }: Limb): Float64Array {
+    const m = this.frame === IDENTITY ? toAsset : multiply(this.frame, toAsset), out = new Float64Array(v.length), { p } = this;
+    for (let i = 0; i < v.length; i += 3) for (let k = 0; k < 3; k++) {
+      const at = point.length ? point[i / 3] : NO_POINT;
+      out[i + k] = at === NO_POINT ? m[k] * v[i] + m[4 + k] * v[i + 1] + m[8 + k] * v[i + 2] + m[12 + k] : p[at * 3 + k];
+    }
+    return out;
+  }
+
   /** Joins the vertices of all parts that share a position. */
   private join() {
-    const total = this.limbs.reduce((n, l) => n + l.part.position.length, 0);
+    const places = this.limbs.map(l => this.places(l)), total = places.reduce((n, l) => n + l.length, 0);
     const all = new Float64Array(total), wide: number[] = [];
     let at = 0, size = 0;
-    for (const limb of this.limbs) {
-      const m = limb.part.toAsset, v = limb.part.position, { index } = limb.part, first = at;
+    for (const [n, limb] of this.limbs.entries()) {
+      const v = places[n], { index } = limb.part, first = at;
       limb.point = new Uint32Array(v.length / 3).fill(NO_POINT);
       for (let i = 0; i < index.length; i++) limb.point[index[i]] = 0;
       const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
       for (let i = 0; i < v.length; i += 3, at += 3) {
         const unused = limb.point[i / 3] === NO_POINT;
         for (let k = 0; k < 3; k++) {
-          const x = all[at + k] = m[k] * v[i] + m[4 + k] * v[i + 1] + m[8 + k] * v[i + 2] + m[12 + k];
+          const x = all[at + k] = v[i + k];
           if (unused) continue;
           if (x < min[k]) min[k] = x;
           if (x > max[k]) max[k] = x;
@@ -497,6 +508,33 @@ export class Body {
       if (whole && part.bones) part.stretch = multiply(m, part.stretch ?? IDENTITY);
       const own = multiply(multiply(invert(part.toAsset), m), part.toAsset);
       part.targets = part.targets.map(t => !t.POSITION ? t : { ...t, POSITION: t.POSITION.map((_, i, all) => { const at = i - i % 3, r = i % 3; return own[r] * all[at] + own[4 + r] * all[at + 1] + own[8 + r] * all[at + 2]; }) });
+    }
+  }
+
+  /** Puts other surfaces in the place of these limbs' own. What the new one does not have comes from the nearest place on
+   *  the old one, such as a number that the game has given to every vertex. */
+  replace(news: Map<Limb, Part>) {
+    const carried = new Map<Limb, () => Uint32Array>();
+    for (const [limb, shape] of news) {
+      const { part } = limb, before = this.places(limb), old = { ...part }, m = part.stretch ? multiply(part.stretch, shape.toAsset) : shape.toAsset;
+      const { position, normal, tangent, targets, index } = through(shape, multiply(invert(part.toAsset), m), m.every((v, i) => v === part.toAsset[i]));
+      limb.point = new Uint32Array(0);
+      limb.moved = false;
+      Object.assign(part, { position, normal, targets, index });
+      const now = this.places(limb);
+      let near: Uint32Array | undefined;
+      const from = () => near ??= nearest(before, old, now, normal);
+      carried.set(limb, from);
+      part.rest = part.rest.map(r => { const own = shape.rest.find(o => o.name === r.name); return { ...r, array: own?.array ?? pick(r.array, r.size, from()) }; });
+      if (part.tangent) part.tangent = tangent ?? tangents({ ...part, tangent: pick(part.tangent, 4, from()) });
+    }
+    this.join();
+    for (const [limb, { color, fade }] of news) {
+      const from = carried.get(limb)!;
+      this.paint(limb, coat => {
+        coat.color = color ?? (coat.color && pick(coat.color, 4, from()));
+        coat.fade = fade ?? (coat.fade && pick(coat.fade, 1, from()));
+      });
     }
   }
 
@@ -752,6 +790,60 @@ function angle(cos: number) {
   const x = Math.min(1, Math.abs(cos));
   const a = Math.sqrt(1 - x) * (1.5707288 + x * (-0.2121144 + x * (0.0742610 - 0.0187293 * x)));
   return cos < 0 ? 3.141592653589793 - a : a;
+}
+
+/** A part's surface through a matrix, or as it is. A skinned part's directions go through the bones as they are. */
+export function through(part: Part, m: Mat, same = false): Pick<Part, "position" | "normal" | "tangent" | "targets" | "index"> {
+  const { position, normal, tangent, targets, index } = part;
+  if (same) return { position, normal, tangent, targets, index };
+  const flip = volume(m) < 0, back = part.skinned ? undefined : invert(m), n = back ? [back[0], back[4], back[8], 0, back[1], back[5], back[9], 0, back[2], back[6], back[10]] : m;
+  const each = (list: Float32Array, size: number, how: (v: Vec3) => Vec3) => {
+    const out = list.slice();
+    for (let i = 0; i < out.length; i += size) out.set(how([list[i], list[i + 1], list[i + 2]]), i);
+    return out;
+  };
+  const turned = tangent && each(tangent, 4, v => normalize(turn(m, v)));
+  if (flip && turned) for (let i = 3; i < turned.length; i += 4) turned[i] = -turned[i];
+  return {
+    position: each(position, 3, v => move(m, v)), normal: each(normal, 3, v => normalize(turn(n, v))), tangent: turned,
+    targets: targets.map(t => Object.fromEntries(Object.entries(t).map(([k, d]) => [k, each(d, 3, v => turn(m, v))]))),
+    index: flip ? index.map((_, i) => index[i % 3 ? i - i % 3 + 3 - i % 3 : i]) : index,
+  };
+}
+
+/** The entries of a list with these numbers. */
+function pick(list: Float32Array, size: number, from: Uint32Array): Float32Array {
+  const out = new Float32Array(from.length * size);
+  for (let i = 0; i < from.length; i++) for (let k = 0; k < size; k++) out[i * size + k] = list[from[i] * size + k];
+  return out;
+}
+
+/** For each of some places, the vertex of a part that is nearest. Where several are in one place, as along a hard edge, the
+ *  one that faces the same way. `at`: where the part's vertices are. */
+function nearest(at: Float64Array, { index, normal }: Part, places: Float64Array, normals: Float32Array): Uint32Array {
+  const list = [...new Set(index)], out = new Uint32Array(places.length / 3), wide = [0, 0, 0];
+  for (const v of list) for (let k = 0; k < 3; k++) wide[k] = Math.max(wide[k], Math.abs(at[v * 3 + k] - at[list[0] * 3 + k]));
+  // In their order along the longest side, the search can stop as soon as that alone is farther away than the best so far.
+  const size = Math.max(...wide), k0 = wide.indexOf(size), [k1, k2] = [(k0 + 1) % 3, (k0 + 2) % 3];
+  list.sort((a, b) => at[a * 3 + k0] - at[b * 3 + k0] || a - b);
+  for (let i = 0; i < places.length; i += 3) {
+    let low = 0, high = list.length, best = Infinity;
+    while (low < high) { const mid = low + high >> 1; if (at[list[mid] * 3 + k0] < places[i + k0]) low = mid + 1; else high = mid; }
+    const look = (v: number) => {
+      const x = at[v * 3 + k0] - places[i + k0];
+      if (x * x >= best) return false;
+      const y = at[v * 3 + k1] - places[i + k1], z = at[v * 3 + k2] - places[i + k2], facing = normal[v * 3] * normals[i] + normal[v * 3 + 1] * normals[i + 1] + normal[v * 3 + 2] * normals[i + 2];
+      const far = x * x + y * y + z * z + (1 - facing) * 1e-6 * size * size;
+      if (far < best) { best = far; out[i / 3] = v; }
+      return true;
+    };
+    for (let up = low, down = low - 1, more = true; more;) {
+      more = false;
+      if (up < list.length) if (look(list[up++])) more = true; else up = list.length;
+      if (down >= 0) if (look(list[down--])) more = true; else down = -1;
+    }
+  }
+  return out;
 }
 
 /** Splits a limb's faces at the marked edges and blends every vertex attribute at the new vertices. Its colours are left

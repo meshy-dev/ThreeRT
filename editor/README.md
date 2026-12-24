@@ -67,6 +67,33 @@ without saving it, `--json` gives answers as data, and `--expect <version>` refu
 seen (a slider that is dragged again right away keeps its version). A command refuses options it does not take, and a
 plan with a field it does not know.
 
+## Changes made in another program
+
+What the operations can't do, a modeling program can. The asset goes out as a GLB and comes back as one:
+
+```sh
+threert edit export crate --out work           # the crate with its edits so far
+# … change work/assets-crate-v2.glb in the other program and save it as back.glb …
+threert edit replace crate --with back.glb     # --copy crate#2 for one copy, --part Lid for one part
+```
+
+A paused game shows the result at once. It is one more step in the list, so undo, redo, the history, `--copy`, the export
+and the builds work with it as with any other, and later notes and sliders go on top of it.
+
+- **What is taken over**: the surface of every part that is another one now, the colours of its vertices, and the numbers
+  of its material (colour, shine, metal, glow). Pictures are not taken over yet; the answer says so.
+- **What stays**: a part that the other program has not changed keeps following the sliders of the steps before. On a
+  changed one those are baked in. Names, nodes, animations and whatever else is in the asset's own file stay there, so a
+  program that drops them does no harm.
+- **Which part is which** goes by the names, also with an ending such as `.001`, then by the material and the place. The
+  parts may have moved to other nodes, as long as the object is where it was. A part that the file does not have stays as
+  it is. One that the asset does not have is refused, because new parts can't be added yet.
+- **What the other program leaves out**, such as texture coordinates or numbers that the game has given to every vertex,
+  comes from the nearest place on the old surface.
+- **Animated objects** have to come back with their skeleton and their shape keys.
+
+The changed parts go into `edits/parts/`, in files named after their content. Commit them with the lists.
+
 ## Builds
 
 `threert build web` makes a folder that any browser can open and any server can hand out, with the saved edits in it. It

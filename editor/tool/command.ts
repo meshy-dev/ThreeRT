@@ -1,12 +1,12 @@
 // threert edit: look at a game's 3D assets, change them with a list of operations, take changes back. Works without the
 // game; a game that is open for editing shows every change at once.
 import { existsSync, readFileSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { basename, join, relative, resolve } from "node:path";
 import type { Args } from "../../cli/threert.ts";
 import { describe, partFacts, colorName, writeStep } from "../asset/describe.ts";
 import { editOptions } from "./flags.ts";
 import { OPERATIONS } from "../asset/ops.ts";
-import { PlanError, allowed, type Place, type Plan, type WrittenStep } from "../asset/plan.ts";
+import { PLANNED, PlanError, allowed, type Place, type Plan, type WrittenStep } from "../asset/plan.ts";
 import { Store } from "../asset/store.ts";
 
 export const EDIT_HELP = `threert edit: change a game's 3D assets with a list of operations
@@ -19,6 +19,7 @@ export const EDIT_HELP = `threert edit: change a game's 3D assets with a list of
   threert edit apply <asset> --step '{"op":"flatten","where":"top"}'   add one operation
   threert edit apply <asset> --plan <file.json | ->   a whole plan: {"add":[...],"change":[...],"remove":[...]}
   threert edit set <asset> <step>.<value> <number>    change one number, like moving a slider
+  threert edit replace <asset> --with <file.glb> [--part <name>]   take over what another program has made of it
   threert edit undo <asset>      back to the version before
   threert edit redo <asset>
   threert edit history <asset>   all versions
@@ -28,19 +29,24 @@ export const EDIT_HELP = `threert edit: change a game's 3D assets with a list of
 
 An asset is a path in the project, or just its file name: assets/rock.glb or rock.
 
+To change an asset in another program: export it, change the GLB there, bring it back with replace. The shape, the colours
+of its vertices and the numbers of its materials are taken over, not its pictures. What the other program has not changed
+still follows the steps before it. A paused game shows the result at once.
+
 Options, with the commands that take them. A command refuses all others.
   --project <dir>   the game project (default: current folder)
   --json            answers as JSON
   --copy <ids>      only these copies, such as rock#2 (default: all). A copy is known once it was clicked in the game
-                    (show, apply, set, note; preview takes one)
+                    (show, apply, replace, set, note; preview takes one)
   --up <x,y,z>      which way is up, in the asset's own space (default: as the copy stands in the game, or 0,1,0)
                     (show, apply, note, preview)
   --at <x,y,z>      a spot on the surface, in the asset's own space, for "where": "click". --facing gives its direction
                     (show, apply, note)
-  --dry-run         check a change and say what it would do, without saving it (apply, set, note)
+  --with <file>     the GLB that has come back, --part <name> to take only this part from it (replace)
+  --dry-run         check a change and say what it would do, without saving it (apply, replace, set, note)
   --expect <n>      fail when the asset is not at this version (all commands on an asset). A slider that the player drags
                     again right away keeps its version number.
-  --note <text>     what to call the change in the history (apply)
+  --note <text>     what to call the change in the history (apply, replace)
   --model <id>, --effort <level>   which model reads notes (note, play)
   --entry <file>, --html <file>, --assets <dir>, --out <dir>   what to play, when threert.json doesn't say (play)
   --web, --port <n>, --no-open     play in a browser page, on this port, without opening the browser (play)
@@ -98,10 +104,11 @@ export async function edit(args: Args) {
 
   switch (command) {
     case "show": {
-      const now = store.get(key), { model } = store.source(key), at = place(), facts = partFacts(model, at.up);
+      const now = store.get(key), { model } = store.source(key), at = place(), facts = partFacts(model, at.up), lost: string[] = [];
+      try { store.parts(now.steps); } catch (e) { lost.push((e as Error).message); }
       say({ key, version: now.version, size: facts.size, parts: facts.parts, copies: now.copies, steps: now.steps, sliders: now.sliders, skipped: model.skipped },
         [describe({ name: key, source: model, steps: now.steps, place: at }), `Version ${now.version}${now.copies.length ? `, copies ${now.copies.map(c => c.id).join(", ")}` : ""}`,
-          ...model.skipped.map(s => "Can't be edited: " + s), ...(store.changedSource(key) ? ["The source file has changed since the first edit. The edits run on the new file."] : [])].join("\n"));
+          ...lost, ...model.skipped.map(s => "Can't be edited: " + s), ...(store.changedSource(key) ? ["The source file has changed since the first edit. The edits run on the new file."] : [])].join("\n"));
       return;
     }
     case "apply": {
@@ -109,6 +116,14 @@ export async function edit(args: Args) {
       if (!file === !step) throw new Error("Give the change as --step '{...}' or --plan <file>");
       const plan: Plan = step ? { add: [parse(step, "--step", STEP) as WrittenStep] } : parse(file === "-" ? readFileSync(0, "utf8") : readFileSync(resolve(file!), "utf8"), file!, `{"add":[${STEP}]}`) as Plan;
       report(store.apply(key, plan, place(), "cli", str("note"), flags.has("dry-run"), expect));
+      return;
+    }
+    case "replace": {
+      const file = str("with");
+      if (!file) throw new Error(`threert edit replace ${name} --with <file.glb>. Write the file to start from with threert edit export ${name} --out <dir>.`);
+      if (!existsSync(resolve(file))) throw new Error(`There is no file ${resolve(file)}`);
+      const done = store.replace(key, new Uint8Array(readFileSync(resolve(file))), store.place(key, str("copy")?.split(",")), { part: str("part"), note: str("note") ?? `from ${basename(file)}`, dry: flags.has("dry-run"), expect });
+      report(done, done.kept.length ? `The file does not have ${done.kept.join(", ")}, so ${done.kept.length === 1 ? "that stays as it is" : "those stay as they are"}.` : "");
       return;
     }
     case "set": {
@@ -184,14 +199,14 @@ function parse(text: string, from: string, example: string): unknown {
 
 /** The catalogue as data: what an agent needs to write a plan. */
 export function catalogue() {
-  return Object.entries(OPERATIONS).map(([op, o]) => ({ op, doc: o.doc, says: o.says, where: o.where, values: Object.fromEntries(Object.entries(o.params).map(([k, p]) => [k, { ...p }])) }));
+  return Object.entries(OPERATIONS).filter(([, o]) => !o.file).map(([op, o]) => ({ op, doc: o.doc, says: o.says, where: o.where, values: Object.fromEntries(Object.entries(o.params).map(([k, p]) => [k, { ...p }])) }));
 }
 
 function helpFor(name?: string) {
-  if (name && !OPERATIONS[name]) throw new Error(`There is no operation ${name}. Operations: ${Object.keys(OPERATIONS).join(", ")}.`);
+  if (name && !OPERATIONS[name]) throw new Error(`There is no operation ${name}. Operations: ${PLANNED.join(", ")}.`);
   const one = ([op, o]: [string, (typeof OPERATIONS)[string]]) => [`${op}: ${o.doc}`, `  where: ${o.where.join(", ")}`,
     ...Object.entries(o.params).map(([k, p]) => `  ${k}: ${allowed(p)}, default ${p.default}. ${p.doc}`)].join("\n");
-  return Object.entries(OPERATIONS).filter(([k]) => !name || k === name).map(one).join("\n\n") +
+  return Object.entries(OPERATIONS).filter(([k, o]) => name ? k === name : !o.file).map(one).join("\n\n") +
     (name ? "" : "\n\nEvery operation also takes part (a part's name). All but finish and glow take above and below (0 bottom to 1 top).");
 }
 

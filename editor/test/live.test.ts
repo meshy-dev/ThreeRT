@@ -10,9 +10,9 @@ import { buildLive, type LiveBuild } from "../tool/build.ts";
 import { LimitError, Recorded } from "../tool/claude.ts";
 import { noteWriter } from "../tool/llm.ts";
 import { loadModel } from "../asset/model.ts";
-import { OPERATIONS } from "../asset/ops.ts";
 import { Session, type NoteWriter, type Timing } from "../tool/play.ts";
-import type { Plan } from "../asset/plan.ts";
+import { PLANNED, type Plan } from "../asset/plan.ts";
+import { elsewhere, roofed } from "./samples.ts";
 import type { TestRun } from "../game/messages.ts";
 
 const repo = resolve(import.meta.dirname, "../..");
@@ -198,7 +198,7 @@ test("while paused the game hears nothing, and a locked pointer is free", { skip
 test("the game and the command line build the same mesh", { skip, timeout: 110000 }, async () => {
   const { fingerprint } = await import("../game/" + "track.ts") as { fingerprint(b: Uint8Array): string }, print = (a: Float32Array) => fingerprint(new Uint8Array(a.buffer, a.byteOffset, a.byteLength));
   const some: Record<string, object> = { scale: { size: 1.3, height: 1.2 }, recolor: { color: "#aa3311" }, shade: { lightness: -0.3 }, push: { where: "top" }, glow: { strength: 3 } };
-  const ops = Object.keys(OPERATIONS), step = (op: string) => ({ op, ...some[op] }), plans = Object.fromEntries([...ops, "all"].map(op => [op, { add: op === "all" ? ops.map(step) : [step(op)] }]));
+  const ops = PLANNED, step = (op: string) => ({ op, ...some[op] }), plans = Object.fromEntries([...ops, "all"].map(op => [op, { add: op === "all" ? ops.map(step) : [step(op)] }]));
   const s = await play(yard, plans);
   await drawn(s);
   await s.do("pause");
@@ -418,6 +418,38 @@ test("an edit made outside shows in the paused game; a mesh built in code can be
   const again = (await s.do("scene") as Scene).find(a => a.key === p.key)!;
   const strip = (c: Scene[0]["copies"][0]) => ({ id: c.id, ...c.meshes[0], uuid: 0, geometry: 0, material: 0 });
   assert.deepEqual(again.copies.map(strip), posts.copies.map(strip), "the same post is red after a restart");
+  await end(s);
+});
+
+test("a GLB from another program shows in the paused game, goes back and forth, and is there after a restart", { skip, timeout: 110000 }, async () => {
+  let s = await play(yard, { tall: TALL });
+  await drawn(s);
+  await s.do("pause");
+  // The rock as it is now goes out as a file, gets a roof there and comes back, as with threert edit export and replace.
+  const { key } = await pick(s, "rock-b", 0.35, "rock#2");
+  await note(s, "tall");
+  const store = new Session(yard).store, find = async (id: string) => (await s.do("scene") as Scene).flatMap(a => a.copies).find(c => c.id === id)!.meshes[0] as { vertices: number; position: string; index: string };
+  const [was, others] = [await find("rock#2"), await find("rock#1")], [{ path }] = store.export(key, join(dir, "work")).filter(f => f.copies === "all" || f.copies.includes("rock#2"));
+  const change = async (run: () => void) => { const shown = s.next("shown"); run(); await shown; return find("rock#2"); };
+  const roof = (high: number) => elsewhere(new Uint8Array(readFileSync(path)), p => roofed(p, high)), before = (await shoot(s)).px;
+  const one = await change(() => store.replace(key, roof(1.2), store.place(key, ["rock#2"])));
+  assert.equal(one.vertices, was.vertices + 3);
+  assert.deepEqual(await find("rock#1"), others, "only this one");
+  assert.ok((await shoot(s)).px.some((v, i) => Math.abs(v - before[i]) > 12), "the picture is another");
+  // With a hull or box of the physics library around the new shape, the game goes on and stops again.
+  await s.do("resume");
+  await new Promise(r => setTimeout(r, 300));
+  await s.do("pause");
+  const two = await change(() => store.replace(key, roof(0.5), store.place(key, ["rock#2"])));
+  assert.notEqual(two.position, one.position);
+  await pick(s, "rock-b", 0.35, "rock#2");
+  assert.equal((await change(() => void s.do("undo"))).position, one.position);
+  assert.equal((await change(() => void s.do("undo"))).position, was.position);
+  assert.equal((await change(() => void s.do("redo"))).position, one.position);
+  await end(s);
+  s = await play(yard, {}, undefined, true);
+  await drawn(s);
+  assert.deepEqual([(await find("rock#2")).position, (await find("rock#2")).index], [one.position, one.index]);
   await end(s);
 });
 

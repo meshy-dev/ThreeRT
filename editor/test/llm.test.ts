@@ -8,7 +8,7 @@ import { beforeSliders, Claude, LimitError, Recorded } from "../tool/claude.ts";
 import { describe } from "../asset/describe.ts";
 import { answerSchema, DEFAULT, noteWriter, readAnswer, summary, systemPrompt, type Style } from "../tool/llm.ts";
 import { OPERATIONS } from "../asset/ops.ts";
-import { applyPlan } from "../asset/plan.ts";
+import { applyPlan, PLANNED } from "../asset/plan.ts";
 import { Store } from "../asset/store.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "edit-llm-"));
@@ -95,7 +95,7 @@ test("a note that can't be done comes back with the reason and no steps", async 
 test("the instructions hold every operation and value, and their examples pass the validator, in every form", () => {
   for (const format of ["flat", "strict", "pairs"] as const) for (const sliders of ["model", "code"] as const) {
     const style: Style = { ...DEFAULT, format, sliders }, text = systemPrompt(style);
-    for (const [op, o] of Object.entries(OPERATIONS)) { assert.ok(text.includes(`- ${op}`)); for (const p of Object.keys(o.params)) assert.ok(text.includes(p + ":")); }
+    for (const op of PLANNED) { assert.ok(text.includes(`- ${op}`)); for (const p of Object.keys(OPERATIONS[op].params)) assert.ok(text.includes(p + ":")); }
     assert.equal(text.includes("sliders"), sliders === "model");
     const plans = text.split("\nExamples:\n")[1].split("\n").filter(l => l.startsWith("{")).map(l => readAnswer(JSON.parse(l)));
     assert.equal(plans.length, 3);

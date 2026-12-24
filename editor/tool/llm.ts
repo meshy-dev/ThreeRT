@@ -35,6 +35,9 @@ function operationText([op, o]: [string, (typeof OPERATIONS)[string]], wording: 
     ...values.map(([k, p]) => `    ${k}: ${p.doc}. ${range(p)}${p.kind === "number" ? ` (${p.unit})` : ""}`)].join("\n");
 }
 
+/** The operations that a note can lead to. */
+const offered = (style: Style) => Object.entries(OPERATIONS).filter(([k, o]) => !o.file && (!style.ops || style.ops.includes(k)));
+
 const EXAMPLES: [string, Plan][] = [
   ["I want an icy helipad up there", { add: [{ op: "flatten", where: "top", amount: 1, depth: 0.4 }, { op: "cover", with: "ice", where: "top", amount: 0.9, patchy: 0.2 }],
     sliders: [{ step: "1", param: "depth", label: "How flat" }, { step: "2", param: "amount", label: "Ice" }] }],
@@ -43,7 +46,7 @@ const EXAMPLES: [string, Plan][] = [
 ];
 
 export function systemPrompt(style: Style): string {
-  const ops = Object.entries(OPERATIONS).filter(([k]) => !style.ops || style.ops.includes(k));
+  const ops = offered(style);
   const bare = ({ sliders, ...p }: Plan): Plan => style.sliders === "model" ? { ...p, sliders } : p;
   const write = (full: Plan, p = bare(full)) => style.format === "pairs" ? { ...p, add: p.add?.map(toPairs), change: p.change?.map(({ step, ...v }) => ({ step, values: pairs(v) })) } : p;
   return `A player has paused a game, clicked an object and written a note about it. Turn the note into operations on that object's 3D model. The player sees the result at once and can fine-tune it, so give the most likely reading; never ask back.
@@ -69,7 +72,7 @@ const pairs = (v: Record<string, unknown>) => Object.entries(v).map(([name, valu
 const toPairs = ({ op, part, where, above, below, ...values }: Record<string, unknown>) => ({ op, ...(part ? { part } : {}), ...(where ? { where } : {}), ...(above !== undefined ? { above } : {}), ...(below !== undefined ? { below } : {}), values: pairs(values) });
 
 export function answerSchema(style: Style): object {
-  const ops = Object.entries(OPERATIONS).filter(([k]) => !style.ops || style.ops.includes(k));
+  const ops = offered(style);
   const type = (p: Param) => p.kind === "number" ? { type: "number" } : p.kind === "choice" ? { type: "string", enum: p.choices } : { type: "string" };
   const target = { part: { type: "string" }, above: { type: "number" }, below: { type: "number" } }, wheres = [...new Set(ops.flatMap(([, o]) => o.where))];
   const all = Object.assign({}, ...ops.map(([, o]) => Object.fromEntries(Object.entries(o.params).map(([k, p]) => [k, type(p)])))) as Record<string, object>;

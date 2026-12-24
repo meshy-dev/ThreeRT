@@ -5,6 +5,7 @@
 // what the live game shows after a restart. The GLB files stay as they are: a game that measures its models while it sets
 // them up has to find the ones it was written for.
 import * as THREE from "three/webgpu";
+import { addParts } from "../asset/parts.ts";
 import type { Step } from "../asset/plan.ts";
 import { frames, throughRender } from "../game/frames.ts";
 import { fromBase64 } from "../game/made.ts";
@@ -15,8 +16,9 @@ import { Tracker, fileIn, inScene, type Asset, type Copy, type Site } from "../g
 /** `made`: the source file of a mesh that the game builds in code, as base64. */
 export interface SavedEdit { key: string; steps: Step[]; made?: string }
 
-/** `physics`: the physics libraries the game uses. `site`: where the game's files are, if not as in its project. */
-export function start({ assets, physics = [], site }: { assets: SavedEdit[]; physics?: unknown[]; site?: Site }) {
+/** `parts`: the files that steps take parts from, as base64. `physics`: the physics libraries the game uses. `site`: where the game's files are, if not as in its project. */
+export function start({ assets, parts = {}, physics = [], site }: { assets: SavedEdit[]; parts?: Record<string, string>; physics?: unknown[]; site?: Site }) {
+  for (const [name, data] of Object.entries(parts)) addParts(name, fromBase64(data));
   const tracker = new Tracker(), swapper = new Swapper(tracker), colliders = new Colliders(g => tracker.original(g)), saved = new Map(assets.map(a => [a.key, a.steps]));
   tracker.only = saved;
   if (site) tracker.pathOf = fileIn(site);

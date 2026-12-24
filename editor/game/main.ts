@@ -3,6 +3,7 @@
 import * as THREE from "three/webgpu";
 import { applies, type Step } from "../asset/plan.ts";
 import { OPERATIONS, type NumberParam } from "../asset/ops.ts";
+import { addParts } from "../asset/parts.ts";
 import { Clock, reachWorkers, realNow, seeded } from "./clock.ts";
 import { Driver } from "./drive.ts";
 import { InputGate } from "./input.ts";
@@ -273,7 +274,7 @@ export class LiveEdit {
     if (m.t === "hello") {
       for (const a of m.assets) {
         this.states.set(a.key, a);
-        if (a.made) this.tracker.wanted.set(a.key, fromBase64(a.made));
+        this.files(a);
       }
       this.report("unreadable", m.problems ?? []);
       if (m.test) {
@@ -290,6 +291,12 @@ export class LiveEdit {
     } else if (m.t === "do") this.driver?.do(m);
   }
 
+  /** Takes in the files that come along with a list. */
+  private files({ key, made, parts = {} }: AssetState) {
+    if (made) this.tracker.wanted.set(key, fromBase64(made));
+    for (const [name, data] of Object.entries(parts)) addParts(name, fromBase64(data));
+  }
+
   private receive(m: ToGame & { t: "state" }) {
     const received = epoch(), { state, note } = m, before = this.states.get(state.key);
     if (m.from === "set") {
@@ -297,7 +304,7 @@ export class LiveEdit {
       this.unconfirmed.set(state.key, left);
       if (left > 0) return;
     }
-    if (state.made) this.tracker.wanted.set(state.key, fromBase64(state.made));
+    this.files(state);
     const row = this.rows.find(r => r.id === note);
     this.followed = 0;
     const asset = this.tracker.assets.get(state.key), changed = JSON.stringify(before?.steps ?? []) !== JSON.stringify(state.steps);

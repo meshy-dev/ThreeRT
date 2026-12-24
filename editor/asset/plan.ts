@@ -2,12 +2,15 @@
 //
 // A plan adds steps, changes the values of steps that are already there, or removes them. It applies completely or
 // not at all. Every refusal names the step, the bad value, what is allowed, and a corrected step that passes.
-import { Body, type Model, type Vec3 } from "./model.ts";
+import { Body, type Model, type Part, type Vec3 } from "./model.ts";
+import { hasParts } from "./parts.ts";
 import { OPERATIONS, type Param, type Target, type Values, type Where } from "./ops.ts";
 
 /** One operation of an asset's list. */
 export interface Step extends Target {
   id: string; op: string; values: Values;
+  /** The file in edits/parts that a "replace" takes its parts from, by its name. */
+  file?: string;
   /** The copies it applies to. Absent: all of them. */
   on?: string[];
   /** Copies that went their own way after an edit of all of them. */
@@ -46,6 +49,8 @@ export class PlanError extends Error {
 }
 
 const TARGET = ["part", "where", "above", "below"];
+/** The operations that a plan can ask for. */
+export const PLANNED = Object.keys(OPERATIONS).filter(op => !OPERATIONS[op].file);
 export const allowed = (p: Param) => p.kind === "number" ? `${p.min} to ${p.max} (${p.unit})`
   : p.kind === "choice" ? p.choices.join(", ") : "a colour such as #8a4b2f";
 
@@ -70,8 +75,12 @@ export function checkStep(label: string, written: Record<string, unknown>, parts
     { target: Target; values: Values } | undefined {
   const op = written.op as string, spec = Object.hasOwn(OPERATIONS, op) ? OPERATIONS[op] : undefined;
   if (!spec) {
-    problems.push({ step: label, field: "op", value: op, message: `There is no operation ${JSON.stringify(op)}.`, allowed: Object.keys(OPERATIONS).join(", "),
+    problems.push({ step: label, field: "op", value: op, message: `There is no operation ${JSON.stringify(op)}.`, allowed: PLANNED.join(", "),
       example: { op: "flatten", where: "top", amount: 0.8 } });
+    return;
+  }
+  if (spec.file) {
+    problems.push({ step: label, field: "op", value: op, message: `${op} takes its parts from a file, which a plan can't bring. Use threert edit ${op} <asset> --with <file.glb>.`, allowed: PLANNED.join(", "), example: EXAMPLE.add![0] });
     return;
   }
   const found: Problem[] = [], target: Target = {}, values: Values = {};
@@ -133,16 +142,26 @@ function checkPlan(plan: Plan) {
   if (unknown.length) wrong(`A plan has no field ${unknown.map(k => JSON.stringify(k)).join(" or ")}.`, { field: unknown[0], value: plan[unknown[0] as keyof Plan], allowed: FIELDS.join(", ") });
 }
 
+/** What a new step says about which copies it is for and how they stand. */
+const placed = ({ on, within, up, ups }: Place) => ({ ...(on ? { on } : {}), ...(within ? { within } : {}), up: up ?? [0, 1, 0] as Vec3, ...(ups && Object.keys(ups).length ? { ups } : {}) });
+
+/** The list with a step that takes parts from a file. */
+export function withParts(steps: Step[], file: string, place: Place): Step[] {
+  let n = 1;
+  while (steps.some(s => s.id === "replace" + n)) n++;
+  return [...steps, { id: "replace" + n, op: "replace", file, values: {}, ...placed(place), seed: 1 }];
+}
+
 /** The list after a plan. Throws a PlanError, and leaves the list alone, when any part of the plan is wrong. */
 export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Place = {}): Step[] {
   checkPlan(plan);
   const problems: Problem[] = [], next = steps.map(s => ({ ...s, values: { ...s.values } }));
   const { on } = place, stepsOf = (c?: string) => steps.filter(s => applies(s, c)).map(s => s.id).join(", ") || "none";
-  const theirs = steps.filter(s => !on || on.every(c => applies(s, c)));
+  const theirs = steps.filter(s => !on || on.every(c => applies(s, c))), tunable = theirs.filter(s => !OPERATIONS[s.op].file);
   const known = theirs.map(s => s.id).join(", ") || (steps.length && on ? on.map(c => `${c} has ${stepsOf(c)}`).join("; ") : "none: the object has no edits yet");
   // What a change of a step looks like, and a plan that has such a field.
   const changeOf = (s: Step) => { const [name, p] = Object.entries(OPERATIONS[s.op].params)[0] ?? []; return { step: s.id, ...(name ? { [name]: s.values[name] ?? p!.default } : { where: s.where }) }; };
-  const planWith = (field: string): Plan => theirs[0] && field === "remove" ? { remove: [theirs[0].id] } : theirs[0] && field === "change" ? { change: [changeOf(theirs[0])] } : EXAMPLE;
+  const planWith = (field: string): Plan => theirs[0] && field === "remove" ? { remove: [theirs[0].id] } : field === "change" && tunable[0] ? { change: [changeOf(tunable[0])] } : EXAMPLE;
   const ids = new Set(steps.map(s => s.id));
   for (const name of ["add", "change", "remove", "sliders"] as const) {
     if (plan[name] !== undefined && !Array.isArray(plan[name])) problems.push({ step: "plan", field: name, value: plan[name], message: `${name} has to be a list.`,
@@ -167,10 +186,11 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
     else next.splice(i, 1);
   }
   for (const [i, change] of (plan.change ?? []).entries()) {
-    if (!change || typeof change !== "object") { problems.push({ step: `change ${i + 1}`, field: "change", value: change, message: "A change has to be an object.", example: theirs[0] ? changeOf(theirs[0]) : EXAMPLE }); continue; }
+    if (!change || typeof change !== "object") { problems.push({ step: `change ${i + 1}`, field: "change", value: change, message: "A change has to be an object.", example: tunable[0] ? changeOf(tunable[0]) : EXAMPLE }); continue; }
     const { step: id, ...fields } = change;
-    let s: Step | undefined = next[mine(id, "step", "change", theirs[0] ? changeOf(theirs.find(t => t.op === String(id).replace(/\d+$/, "")) ?? theirs[0]) : EXAMPLE)];
+    let s: Step | undefined = next[mine(id, "step", "change", tunable[0] ? changeOf(tunable.find(t => t.op === String(id).replace(/\d+$/, "")) ?? tunable[0]) : EXAMPLE)];
     if (!s) continue;
+    if (OPERATIONS[s.op].file) { problems.push({ step: id, field: "step", value: id, message: `${id} has its parts from a file and nothing to change. Take it out, or bring another file with threert edit ${s.op}.`, example: { remove: [id] } }); continue; }
     const written = { op: s.op, part: s.part, where: s.where, above: s.above, below: s.below, ...s.values, ...fields };
     const found: Problem[] = [], checked = checkStep(id, written, s.part && fields.part === undefined ? [...parts, s.part] : parts, !!(place.at ?? s.at), found);
     if (!checked) {
@@ -198,8 +218,7 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
     const checked = checkStep(label, written, parts, !!place.at, problems);
     if (!checked) continue;
     const { id, n } = fresh(written.op), { target, values } = checked;
-    next.push({ id, op: written.op, ...target, values, ...(place.on ? { on: place.on } : {}), ...(place.within ? { within: place.within } : {}), up: place.up ?? [0, 1, 0],
-      seed: ((place.seed ?? 1) + n * 101) & 0xffff, ...(place.ups && Object.keys(place.ups).length ? { ups: place.ups } : {}),
+    next.push({ id, op: written.op, ...target, values, ...placed(place), seed: ((place.seed ?? 1) + n * 101) & 0xffff,
       ...(target.where === "click" ? { at: place.at, facing: place.facing } : {}),
       ...(written.op === "lean" ? { right: place.right ?? [1, 0, 0], away: place.away ?? [0, 0, -1] } : {}) });
   }
@@ -248,7 +267,7 @@ export function evaluate(source: Model, steps: Step[], copy?: string, cache?: St
   if (!mine.length) return { model: source, warnings, recoat: other => other };
   let start = 0, body: Body | undefined;
   const keys: string[] = [];
-  for (const s of mine) keys.push((keys.at(-1) ?? "") + JSON.stringify([s.op, s.part, s.within, s.where, s.above, s.below, s.values, s.seed, upFor(s, copy), s.at, s.facing, s.right, s.away]));
+  for (const s of mine) keys.push((keys.at(-1) ?? "") + JSON.stringify([s.op, s.file, s.part, s.within, s.where, s.above, s.below, s.values, s.seed, upFor(s, copy), s.at, s.facing, s.right, s.away]));
   if (cache) for (let i = keys.length; i > 0 && !body; i--) if (cache.key === keys[i - 1]) { body = cache.body!.clone(); start = i; }
   body ??= new Body(source);
   for (let i = start; i < mine.length; i++) {
@@ -263,9 +282,10 @@ export function evaluate(source: Model, steps: Step[], copy?: string, cache?: St
       warnings.push({ step: s.id, message: why + ", so this step changed nothing" });
       continue;
     }
+    if (s.file && !hasParts(s.file)) { warnings.push({ step: s.id, message: `the file edits/parts/${s.file}.glb with its parts is not there any more, or was changed, so this step changed nothing` }); continue; }
     const join = OPERATIONS[s.op].form && body.release(body.limbsOf(s.part));
     OPERATIONS[s.op].run({
-      body, target: s, seed: s.seed, at: s.at, facing: s.facing, right: s.right ?? [1, 0, 0], away: s.away ?? [0, 0, -1],
+      body, target: s, seed: s.seed, file: s.file, at: s.at, facing: s.facing, right: s.right ?? [1, 0, 0], away: s.away ?? [0, 0, -1],
       n: name => s.values[name] as number, s: name => String(s.values[name]),
       warn: message => warnings.push({ step: s.id, message }),
     });
@@ -280,7 +300,7 @@ const upFor = (s: Step, copy?: string) => (copy !== undefined && s.ups?.[copy]) 
 
 /** Names the version of a copy: copies with the same name have the same mesh. */
 export function variant(steps: Step[], copy?: string): string {
-  return JSON.stringify(steps.filter(s => applies(s, copy)).map(s => [s.id, s.op, s.values, s.part, s.within, s.where, s.above, s.below, s.at, upFor(s, copy), s.facing, s.right, s.away, s.seed]));
+  return JSON.stringify(steps.filter(s => applies(s, copy)).map(s => [s.id, s.op, s.file, s.values, s.part, s.within, s.where, s.above, s.below, s.at, upFor(s, copy), s.facing, s.right, s.away, s.seed]));
 }
 
 /** What changed, in numbers. */
@@ -289,9 +309,12 @@ export function measureChange(before: Model, after: Model) {
     const { min, max } = new Body(m).bounds();
     return max.map((v, i) => +(v - min[i]).toFixed(4)) as Vec3;
   };
+  // The two were worked out one by one, so what is equal need not be the same object.
+  const same = (a?: ArrayLike<number>, b?: ArrayLike<number>) => a === b || a?.length === b?.length && Array.prototype.every.call(a, (v, i) => v === b![i]);
+  const alike = (a: Part, b: Part) => a === b || JSON.stringify([a.look, a.stretch]) === JSON.stringify([b.look, b.stretch]) && (["position", "index", "normal", "color", "fade"] as const).every(k => same(a[k], b[k]));
   const count = (m: Model) => ({ vertices: m.parts.reduce((n, p) => n + p.position.length / 3, 0), triangles: m.parts.reduce((n, p) => n + p.index.length / 3, 0) });
   return {
     size: { before: size(before), after: size(after) }, ...count(after), verticesBefore: count(before).vertices,
-    partsChanged: [...new Set(after.parts.filter((p, i) => p !== before.parts[i]).map(p => p.name))],
+    partsChanged: [...new Set(after.parts.filter((p, i) => !alike(p, before.parts[i])).map(p => p.name))],
   };
 }

@@ -3,7 +3,8 @@
 //
 // Amounts are shares (0 to 1) of the object's own size, so the same number means the same thing for a pebble and a
 // cliff. "Top" is the top as the player sees it: Body.orient has turned the points before an operation runs.
-import { hexToLinear, NO_POINT, type Body, type Limb, type Vec3 } from "./model.ts";
+import { hexToLinear, NO_POINT, type Body, type Limb, type Part, type Vec3 } from "./model.ts";
+import { partsIn } from "./parts.ts";
 
 export type Where = "all" | "top" | "sides" | "bottom" | "click";
 export interface NumberParam { kind: "number"; unit: string; min: number; max: number; default: number; step: number; doc: string }
@@ -22,6 +23,8 @@ export interface Target {
 /** What an operation gets to work with. `n` and `s` read a value that has been checked and filled in. */
 export interface Job {
   body: Body; target: Target; seed: number;
+  /** The name of the step's file with parts. */
+  file?: string;
   /** The clicked point and the surface direction there. */
   at?: Vec3; facing?: Vec3;
   /** The player's right and away-from-the-player directions. */
@@ -34,6 +37,8 @@ export interface Operation {
   whole?: boolean;
   /** It gives its target another form as a whole. A part that only touches the target must not bend along. */
   form?: boolean;
+  /** It needs a file, so no plan can ask for it, and notes don't know of it: only threert edit replace makes such a step. */
+  file?: boolean;
 }
 
 const share = (doc: string, min: number, max: number, def: number, step = 0.01, unit = "of the object's size"): NumberParam =>
@@ -535,6 +540,20 @@ export const OPERATIONS: Record<string, Operation> = {
       for (const limb of limbsOf(job)) {
         job.body.paint(limb, coat => { coat.look = { ...coat.look, emissive: on ? hexToLinear(job.s("color")) : [0, 0, 0], glow: on ? job.n("strength") : 1 }; });
       }
+    },
+  },
+  replace: {
+    doc: "Puts parts that were changed in another program in the place of the asset's own. The steps before it no longer show on them, those after it do.",
+    says: "", where: ["all"], params: {}, file: true,
+    run({ body, file, warn }) {
+      const shapes = new Map<Limb, Part>();
+      for (const { part, primitive, shape, look } of partsIn(file!)) {
+        const limb = body.limbsOf(part).find(l => l.part.primitive === primitive);
+        if (!limb) { warn(`the asset has no part ${part} any more, so that one was left out`); continue; }
+        if (shape) shapes.set(limb, shape);
+        if (look) body.paint(limb, coat => { coat.look = { ...coat.look, ...look }; });
+      }
+      if (shapes.size) body.replace(shapes);
     },
   },
 };

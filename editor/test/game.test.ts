@@ -2,8 +2,10 @@
 // which mesh belongs to which asset, what an edit puts on it, and what a paused picture repeats.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { applyPlan, type Plan, type Step } from "../asset/plan.ts";
-import { bytesOf, run } from "./samples.ts";
+import { loadModel } from "../asset/model.ts";
+import { addParts, takeParts } from "../asset/parts.ts";
+import { applyPlan, withParts, type Plan, type Step } from "../asset/plan.ts";
+import { bytesOf, elsewhere, roofed, run } from "./samples.ts";
 
 // The game's side is written for a browser, and its types are checked there (editor/tsconfig.json).
 Object.assign(globalThis, { self: globalThis, location: { href: "http://game/index.html" }, requestAnimationFrame: () => 0 });
@@ -703,6 +705,33 @@ test("the colliders of objects that come after an edit, and those that the game 
   spawn(9, [size.x, size.y, size.z]); for (let i = 0; i < 3; i++) frame(scene);
   same("only the first");
   assert.ok(Math.abs(tall(crates[3].o) - size.y) < 1e-3);
+  swapper.onShape = () => {};
+});
+
+test("parts from another program go on the game's own objects, with what it has given them, and its colliders follow", async () => {
+  const { R, world, height, frame } = await physics(), { root, scene, mesh } = await game("rock", []), { asset } = tracker.tag(mesh), { geometry } = mesh, bytes = bytesOf("rock"), { count } = geometry.attributes.position;
+  const from = (high: number, on?: string[]) => { const name = "roof" + high; addParts(name, takeParts(bytes, loadModel(bytes), elsewhere(bytes, p => roofed(p, high))).file); return withParts([], name, { on }); };
+  // A number for every vertex, for the wind in a shader of the game's own.
+  geometry.setAttribute("wind", new THREE.BufferAttribute(Float32Array.from({ length: count }, (_, i) => geometry.attributes.position.getY(i)), 1));
+  const second = root.clone(), rocks = [mesh, second.getObjectByProperty("isMesh", true)], was = tall(mesh), points = geometry.attributes.position.array.slice();
+  second.position.x = 5; scene.add(root, second);
+  const size = new THREE.Box3().setFromObject(root).getSize(new THREE.Vector3()), middle = new THREE.Box3().setFromObject(root).getCenter(new THREE.Vector3());
+  const hulls = [0, 5].map(x => world.createCollider(R.ColliderDesc.convexHull(points).setTranslation(x, 0, 0))), solid = world.createCollider(R.ColliderDesc.trimesh(points, Uint32Array.from(geometry.index.array))), box = world.createCollider(R.ColliderDesc.cuboid(size.x / 2, size.y / 2, size.z / 2).setTranslation(5 + middle.x, middle.y, middle.z));
+  frame(scene);
+  for (const [high, on] of [[0.6, ["rock#1"]], [0.9, undefined], [0.4, undefined]] as [number, string[] | undefined][]) {
+    saved = from(high, on); show(asset, saved); world.step();
+    const [a, b] = rocks.map(tall), { attributes, index } = rocks[0].geometry;
+    assert.ok(a > was + high * 0.8, `${high}: ${a} from ${was}`);
+    near(b, on ? was : a, "the other one");
+    assert.deepEqual([Object.keys(attributes).sort(), index.count], [Object.keys(geometry.attributes).sort(), geometry.index.count + 6]);
+    for (const [name, l] of Object.entries(attributes) as [string, any][]) assert.equal(l.count, count + 3, name);
+    for (let i = 0; i < count; i++) assert.equal(attributes.wind.getX(i), geometry.attributes.wind.getX(i));
+    for (const [c, m] of [[hulls[0], a], [hulls[1], b], [solid, a], [box, b]]) near(height(c), m, "a collider", 0.01);
+  }
+  // Undone, everything is the game's own again.
+  saved = []; show(asset, []); world.step();
+  for (const r of rocks) assert.equal(r.geometry, geometry);
+  for (const c of [...hulls, solid, box]) near(height(c), was, "a collider afterwards", 0.01);
   swapper.onShape = () => {};
 });
 

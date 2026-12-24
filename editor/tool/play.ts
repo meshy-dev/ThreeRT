@@ -40,6 +40,8 @@ export class Session extends EventEmitter {
   private reader = 0;
   private sent = 0;
   private gone = 0;
+  /** The files with parts that the page has. */
+  private readonly given = new Set<string>();
   private test?: TestRun;
   private asks = 0;
   private readonly answers = new Map<number, { done(v: unknown): void; fail(e: Error): void }>();
@@ -123,7 +125,7 @@ export class Session extends EventEmitter {
   private hello(): ToGame {
     // Whatever the page before it still waited for is gone.
     for (const a of this.answers.values()) a.fail(new Error("The game has been opened again"));
-    for (const known of [this.answers, this.fresh, this.refusals, this.times]) known.clear();
+    for (const known of [this.answers, this.fresh, this.refusals, this.times, this.given]) known.clear();
     const { keys, problems } = this.store.edited(), lines = problems.map(p => p.message);
     const assets = keys.flatMap(k => { try { return [this.state(k)]; } catch (e) { lines.push((e as Error).message); return []; } });
     return { t: "hello", assets, test: this.test, ...(lines.length ? { problems: lines } : {}) };
@@ -166,7 +168,9 @@ export class Session extends EventEmitter {
   state(key: string): AssetState {
     const { version, steps, sliders, undo, redo } = this.store.get(key);
     const made = key.startsWith("code:") ? Buffer.from(this.store.source(key).bytes).toString("base64") : undefined;
-    return { key, version, steps, sliders, undo, redo, made };
+    const parts = [...this.store.parts(steps.filter(s => s.file && !this.given.has(s.file)))].map(([name, bytes]) => [name, Buffer.from(bytes).toString("base64")]);
+    for (const [name] of parts) this.given.add(name);
+    return { key, version, steps, sliders, undo, redo, made, ...(parts.length ? { parts: Object.fromEntries(parts) } : {}) };
   }
 
   private receive(m: ToTool) {

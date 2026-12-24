@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Body, loadModel, move, normalize, saveModel, turn, type Model, type Vec3 } from "../asset/model.ts";
+import { GlbWriter, type Gltf } from "../asset/glb.ts";
+import { Body, invert, loadModel, move, multiply, normalize, saveModel, through, turn, writeSurface, type Model, type Part, type Vec3 } from "../asset/model.ts";
 import { OPERATIONS } from "../asset/ops.ts";
 import { applyPlan, evaluate, type Place, type Plan } from "../asset/plan.ts";
 
@@ -25,6 +26,34 @@ export const run = (name: string, plan: Plan, place?: Place) => {
   const { model: after, warnings } = evaluate(before, steps);
   return { bytes, before, steps, after, warnings, saved: saveModel(bytes, before, after, { version: 1 }) };
 };
+
+/** What another program makes of a file without bones: the same parts in another order, in its own way of writing, and
+ *  nothing that is no shape and no material. `change`: what it does to a part, `null` for one that it leaves out. `by`:
+ *  how every node stands now. The vertices make up for it, so that nothing has moved. */
+export function elsewhere(bytes: Uint8Array, change: (p: Part) => Partial<Part> | null | void = () => {}, by?: number[]): Uint8Array {
+  const w = new GlbWriter({ json: { asset: { version: "2.0", generator: "Another program" }, scene: 0, scenes: [{ nodes: [] }], nodes: [], meshes: [], materials: [] } as Gltf, bin: new Uint8Array(0), extra: [] });
+  for (const p of loadModel(bytes).parts.toReversed()) {
+    const news = change(p);
+    if (news === null) continue;
+    let part: Part = { ...p, ...news };
+    if (by) part = { ...part, ...through(part, multiply(invert(by), part.toAsset)), toAsset: by };
+    const { color, alpha, roughness, metalness, emissive, glow, textured, name } = part.look, primitive = { attributes: {}, ...(part.material < 0 ? {} : { material: w.json.materials!.length }), ...(part.targets.length ? { targets: part.targets.map(() => ({})) } : {}) };
+    if (part.material >= 0) w.json.materials!.push({ name, pbrMetallicRoughness: { baseColorFactor: [...color, alpha], roughnessFactor: roughness, metallicFactor: metalness, ...(textured ? { baseColorTexture: { index: 0 } } : {}) },
+      emissiveFactor: emissive, ...(glow === 1 ? {} : { extensions: { KHR_materials_emissive_strength: { emissiveStrength: glow } } }) });
+    writeSurface(w, primitive, part, {});
+    w.json.scenes![0].nodes!.push(w.json.nodes!.push({ name: part.name, mesh: w.json.meshes!.push({ primitives: [primitive] }) - 1, matrix: part.toAsset }) - 1);
+  }
+  return w.finish();
+}
+/** A part with a small roof on top of it: three more vertices and two more triangles than it had. */
+export function roofed(p: Part, high = 0.3): Partial<Part> {
+  let top = 0;
+  for (let i = 0; i < p.position.length; i += 3) if (p.position[i + 1] > p.position[top + 1]) top = i;
+  const n = p.position.length / 3, at = [...p.position.subarray(top, top + 3)], more = [at[0], at[1] + high, at[2], at[0] + 0.1, at[1], at[2], at[0], at[1], at[2] + 0.1];
+  const grow = (a: Float32Array, size: number) => Float32Array.from([...a, ...[0, 1, 2].flatMap(() => [...a.subarray(top / 3 * size, top / 3 * size + size)])]);
+  return { position: Float32Array.from([...p.position, ...more]), normal: grow(p.normal, 3), index: Uint32Array.from([...p.index, n, n + 1, n + 2, n, n + 2, n + 1]),
+    ...(p.tangent ? { tangent: grow(p.tangent, 4) } : {}), ...(p.color ? { color: grow(p.color, 4) } : {}), ...(p.fade ? { fade: grow(p.fade, 1) } : {}), rest: p.rest.map(r => ({ ...r, array: grow(r.array, r.size) })) };
+}
 
 /** How often an edge has only one triangle, with vertices on one spot taken as one. Zero for a closed surface. */
 function openEdges(m: Model, part: string) {

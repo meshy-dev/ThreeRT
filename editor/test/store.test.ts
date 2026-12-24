@@ -12,7 +12,7 @@ import { loadModel } from "../asset/model.ts";
 import { applyPlan, evaluate, PlanError, type Plan } from "../asset/plan.ts";
 import { Session, type Answer, type NoteWriter } from "../tool/play.ts";
 import { Store } from "../asset/store.ts";
-import { bytesOf } from "./samples.ts";
+import { bytesOf, elsewhere, roofed } from "./samples.ts";
 
 const dirs: string[] = [];
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
@@ -299,6 +299,27 @@ test("the game opens with every list that can be read, and is told about the oth
   assert.match(problems!.join("\n"), /source file of code:Post-1a is gone/);
   rmSync(store.file(rock)); rmSync(store.file("code:Post-1a"));
   assert.equal((await live(dir).hello()).problems, undefined);
+});
+
+test("the game gets a file with parts once, before or with the first list that needs it", () => {
+  const dir = project(), other = new Store(dir), roof = (high: number) => elsewhere(bytesOf("rock"), p => roofed(p, high)), { hear, of, watch, hello } = live(dir);
+  const first = other.replace(rock, roof(0.3), {}).steps[0].file!, given = () => of("state").map(m => Object.keys(m.state.parts ?? {}));
+  assert.deepEqual(Object.keys(hello().assets[0].parts!), [first]);
+  other.apply(rock, MOSS, {}, "cli"); watch();
+  const second = other.replace(rock, roof(0.6), { on: ["rock#1"] }).steps.at(-1)!.file!; watch();
+  hear({ t: "undo", key: rock, at: 0 });
+  hear({ t: "redo", key: rock, at: 0 });
+  assert.deepEqual(given(), [[], [second], [], []]);
+  // A page that was loaded again has none of them.
+  hear({ t: "hello", page: 2 });
+  assert.deepEqual(Object.keys(of("hello")[1].assets[0].parts!).sort(), [first, second].sort());
+  // One that is lost is said, and the lists of other assets go on.
+  rmSync(join(dir, "edits/parts"), { recursive: true });
+  other.apply(crate, FLAT, {}, "cli");
+  hear({ t: "hello", page: 3 });
+  const last = of("hello")[2];
+  assert.deepEqual(last.assets.map(a => a.key), [crate]);
+  assert.match(last.problems!.join(), /edits\/parts\/\w+\.glb is not there any more, and replace1 takes its parts from it/);
 });
 
 test("saved edits that the game can't show stay in the project", () => {

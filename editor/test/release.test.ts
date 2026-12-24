@@ -7,7 +7,7 @@ import { basename, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { Worker } from "node:worker_threads";
 import { build as bundle } from "esbuild";
-import { bytesOf } from "./samples.ts";
+import { bytesOf, elsewhere, roofed } from "./samples.ts";
 import { editsFile, editsLeftOut, editsModule } from "../release/edits.ts";
 import { Store } from "../asset/store.ts";
 import type { Plan } from "../asset/plan.ts";
@@ -42,12 +42,16 @@ function saveEdits() {
   for (const [i, c] of COLORS.entries()) { edit("assets/rock.glb", [{ op: "recolor", color: "#" + c, amount: i === 3 ? 0.5 : 1 }], `rock#${i + 1}`); edit(postKey, [{ op: "recolor", color: "#" + c, amount: 1 }], `Post#${i + 1}`); }
   edit("assets/rock.glb", [{ op: "flatten", where: "top", depth: 0.3 }], "rock#2");
   edit(heldKey, [{ op: "recolor", color: "#123456" }]);
+  // Parts from another program, on one copy and on something that is inside the game's code.
+  store.replace("assets/rock.glb", elsewhere(bytesOf("rock"), p => ({ ...roofed(p, 0.8), material: -1 })), { on: ["rock#3"] });
+  store.replace(heldKey, elsewhere(new Uint8Array(readFileSync(store.export(heldKey, join(dir, "out"))[0].path)), p => p.name === "Cap" ? roofed(p) : undefined), {});
 }
 
 /** The game as the live editor shows it, as a build does, and without edits. */
 async function play(mode: "live" | "build" | "plain", options = {}, site = "assets/"): Promise<any> {
   const made = (key: string) => key.startsWith("code:") ? { made: Buffer.from(store.source(key).bytes).toString("base64") } : {};
-  const hello = { t: "hello", assets: store.keys().map(key => ({ ...store.get(key), ...made(key) })) }, module = join(project, `release-${plays++}.ts`);
+  const parts = (key: string) => ({ parts: Object.fromEntries([...store.parts(store.get(key).steps)].map(([name, bytes]) => [name, Buffer.from(bytes).toString("base64")])) });
+  const hello = { t: "hello", assets: store.keys().map(key => ({ ...store.get(key), ...made(key), ...parts(key) })) }, module = join(project, `release-${plays++}.ts`);
   writeFileSync(module, editsModule(project, { physics: ["@dimforge/rapier3d-compat"], ...options })!);
   return new Promise((done, fail) => new Worker(join(import.meta.dirname, "release-game.ts"), { workerData: { mode, module, hello, site } }).on("message", done).on("error", fail));
 }
@@ -68,6 +72,8 @@ test("a build shows on every copy what the live game shows, and leaves the game 
   assert.deepEqual([color(17, "rock a"), color(20, "rock a")], ["ffffff", "00ff00"], "a hit flash");
   assert.deepEqual([color(24, "rock c") === color(84, "rock c"), of(plain, 84, "rock c").split(" ")[1].split(",")[0]], [false, "227733"], "a look that the game leaves on");
   assert.notDeepEqual(built.boxes, plain.boxes, "the colliders follow");
+  const shape = (run: any, name: string) => of(run, 6, name).split(" ")[0];
+  assert.deepEqual(["rock b", "mushroom"].map(n => shape(built, n) === shape(plain, n)), [false, false], "parts from another program");
   assert.deepEqual(built.draws[70].filter((l: string) => /^(crate|lantern|mirror|draw)/.test(l)), plain.draws[70].filter((l: string) => /^(crate|lantern|mirror|draw)/.test(l)), "nothing else changes");
   assert.deepEqual(built.webgl, built.draws.at(-1).slice(0, 4), "a WebGLRenderer draws the same");
   assert.ok(built.untouched, "the game's clock, timers and frames are its own");
@@ -142,7 +148,7 @@ test("the module has what applies the edits and nothing of the editor", async ()
   const file = join(project, "release.ts");
   writeFileSync(file, editsModule(project)!);
   const { metafile } = await bundle({ entryPoints: [file], bundle: true, write: false, metafile: true, packages: "external", format: "esm" });
-  assert.deepEqual(Object.keys(metafile.inputs).map(f => basename(f)).sort(), ["fade.ts", "frames.ts", "glb.ts", "made.ts", "measure.ts", "model.ts", "ops.ts", "physics.ts", "pixels.ts", "plan.ts", "player.ts", "release.ts", "swap.ts", "track.ts"]);
+  assert.deepEqual(Object.keys(metafile.inputs).map(f => basename(f)).sort(), ["fade.ts", "frames.ts", "glb.ts", "made.ts", "measure.ts", "model.ts", "ops.ts", "parts.ts", "physics.ts", "pixels.ts", "plan.ts", "player.ts", "release.ts", "swap.ts", "track.ts"]);
 });
 
 test("a broken list stops the build and says which one it is", async () => {

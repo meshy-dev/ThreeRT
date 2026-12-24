@@ -6,6 +6,7 @@ import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, renameSync,
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, test } from "node:test";
+import { bytesOf, elsewhere, roofed } from "./samples.ts";
 
 const threert = resolve(import.meta.dirname, "../../cli/threert.ts"), dirs: string[] = [];
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
@@ -101,6 +102,31 @@ test("an option that a command can't follow is refused, never ignored", async ()
   const now = JSON.parse(readFileSync(file, "utf8")).versions.at(-1).steps as { values: { depth: number }; on?: string[]; except?: string[] }[];
   assert.deepEqual(now.map(s => [s.values.depth, s.on, s.except]), [[0.5, undefined, ["rock#2"]], [0.7, ["rock#2"], undefined]]);
   assert.match(await p.no("preview", "rock", "--out", "x.png", "--copy", "rock#1,rock#2"), /shows one copy/);
+});
+
+test("an asset goes to another program and comes back", async () => {
+  const p = project(), roof = (from: string, to: string) => writeFileSync(join(p.dir, to), elsewhere(new Uint8Array(readFileSync(from)), q => q.name === "Lid" ? roofed(q) : undefined));
+  await p.ok("apply", "crate", "--step", '{"op":"taper","top":0.7}');
+  const [{ path }] = await p.json("export", "crate", "--out", "work");
+  roof(path, "back.glb");
+  const [dry, list, help, none, part, bare, copy, old, doc] = await Promise.all([
+    p.ok("replace", "crate", "--with", "back.glb", "--dry-run"), p.json("ops"), p.ok("help"), p.no("replace", "crate", "--with", "gone.glb"), p.no("replace", "crate", "--with", "back.glb", "--part", "Roof"),
+    p.no("replace", "crate"), p.no("replace", "crate", "--with", "back.glb", "--copy", "crate#4"), p.no("replace", "crate", "--with", "back.glb", "--expect", "0"), p.ok("ops", "replace")]);
+  assert.match(dry, /would change\nSteps: taper1, replace1.*Changed parts: Lid/s);
+  assert.ok(!existsSync(join(p.dir, "edits/parts")));
+  assert.ok(!list.some((o: { op: string }) => o.op === "replace"), "a plan can't ask for it");
+  assert.match(help, /replace <asset> --with <file\.glb>/);
+  assert.match(none, /There is no file .*gone\.glb/); assert.match(part, /no part Roof\. Parts: Box, Lid/); assert.match(bare, /--with <file\.glb>.*threert edit export crate/s);
+  assert.match(copy, /no copy crate#4/); assert.match(old, /version 1, not 0/); assert.match(doc, /changed in another program/);
+  const done = await p.json("replace", "crate", "--with", "back.glb");
+  assert.deepEqual([done.version, done.change.partsChanged, done.steps[1].file], [2, ["Lid"], `edits/parts/${readdirSync(join(p.dir, "edits/parts"))[0]}`]);
+  assert.match(await p.ok("history", "crate"), /→ 2 {2}taper1, replace1.*“from back\.glb”/);
+  assert.match(await p.ok("replace", "crate", "--with", "back.glb"), /stays at version 2: nothing to change/);
+  writeFileSync(join(p.dir, "lid.glb"), elsewhere(bytesOf("crate"), q => q.name === "Lid" ? roofed(q, 0.7) : null));
+  assert.match(await p.ok("replace", "crate", "--with", "lid.glb"), /does not have Box, so that stays as it is/);
+  rmSync(join(p.dir, "edits/parts"), { recursive: true });
+  assert.match(await p.ok("show", "crate"), /is not there any more, and replace1 takes its parts from it/);
+  assert.match(await p.ok("undo", "crate"), /version 2/);
 });
 
 test("a plan with a field that does not exist is refused as a whole", async () => {

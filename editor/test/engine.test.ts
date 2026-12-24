@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { GlbWriter, readGLB, writeGLB, type Glb } from "../asset/glb.ts";
 import { Body, loadModel, saveModel, type Model } from "../asset/model.ts";
 import { OPERATIONS } from "../asset/ops.ts";
-import { applyPlan, evaluate, PlanError, slidersFor, type Place, type Plan, type Step } from "../asset/plan.ts";
+import { applyPlan, evaluate, PLANNED, PlanError, slidersFor, type Place, type Plan, type Step } from "../asset/plan.ts";
 import { bytesOf, click, NAMES, partsOf, raw, run } from "./samples.ts";
 
 test("an edited file keeps everything the edit does not mention", () => {
@@ -453,7 +453,7 @@ test("an edit goes onto a shape in other colours without being worked out again,
     const plain = loadModel(bytesOf(name)), spots = plain.parts.map(p => Float32Array.from({ length: p.position.length / 3 * 4 }, (_, i) => i % 4 === 3 ? 1 : (i * 7 % 11) / 11));
     // Another look on every part, and paint of its own on every other one.
     const other: Model = { ...plain, parts: plain.parts.map((p, i) => ({ ...p, look: { ...p.look, color: [0.2, 0.5, 0.1 * (i % 9)], roughness: 0.33, metalness: 0.4 }, color: i % 2 ? spots[i] : undefined })) };
-    const lists: Plan["add"][] = [...Object.entries(OPERATIONS).map(([op, { where }]) => [{ op, where: where[0] }]),
+    const lists: Plan["add"][] = [...PLANNED.map(op => [{ op, where: OPERATIONS[op].where[0] }]),
       [{ op: "cover", with: "snow", where: "top" }, { op: "recolor", color: "#3050ff", amount: 0.6, below: 0.4 }, { op: "twist", angle: 60 }, { op: "glow" }, { op: "shade", lightness: -0.3 }], [{ op: "finish", shine: 1 - plain.parts[0].look.roughness, metal: plain.parts[0].look.metalness }]];
     for (const add of lists) {
       const steps = applyPlan([], { add }, partsOf(plain), click(plain)), done = evaluate(plain, steps), again = done.recoat(other), straight = evaluate(other, steps).model, what = `${name}: ${add!.map(s => s.op)}`;

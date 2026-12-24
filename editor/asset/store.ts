@@ -4,6 +4,7 @@
 //                              plain letters, digits, _ and . has a hash at the end, so that no two share a file
 //   edits/map.json             which copies of an asset the game shows, and which way up they stand
 //   edits/made/<asset>.glb     the source of a mesh that the game builds in code, saved on its first edit
+//   edits/parts/<hash>.glb     parts that were changed in another program, named by the steps that put them there
 //   .threert/edit/<asset>-*.glb  generated files, ignored by git
 //
 // A source file is never changed. Undo moves back through the versions; a new edit drops the ones undone before it.
@@ -11,8 +12,9 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { loadModel, saveModel, type Model, type Vec3 } from "./model.ts";
-import { applies, applyPlan, evaluate, measureChange, slidersFor, variant, type Place, type Plan, type Slider, type Step } from "./plan.ts";
+import { applies, applyPlan, evaluate, measureChange, slidersFor, variant, withParts, type Place, type Plan, type Result, type Slider, type Step } from "./plan.ts";
 import { OPERATIONS } from "./ops.ts";
+import { addParts, hasParts, takeParts } from "./parts.ts";
 
 export interface Version { id: number; by: "note" | "slider" | "cli"; note?: string; steps: Step[]; sliders: Slider[] }
 interface File { asset: string; source: string; current: number; versions: Version[] }
@@ -123,6 +125,25 @@ export class Store {
 
   hasSource(key: string) { return existsSync(this.sourcePath(key)); }
 
+  private partsFile(name: string) { return join(this.folder, "parts", name + ".glb"); }
+
+  /** The files that these steps take parts from, by their names. Throws when one is not there or was changed. */
+  parts(steps: Step[]): Map<string, Uint8Array> {
+    const out = new Map<string, Uint8Array>();
+    for (const { id, file } of steps) if (file && !out.has(file)) {
+      const path = this.partsFile(file), bytes = existsSync(path) ? new Uint8Array(readFileSync(path)) : undefined;
+      if (!bytes || sha(bytes).slice(0, 16) !== file) throw new Error(`edits/parts/${file}.glb ${bytes ? "is not what it was" : "is not there any more"}, and ${id} takes its parts from it. Bring it back, or take that step out.`);
+      out.set(file, bytes);
+    }
+    return out;
+  }
+
+  /** The same list, ready to be worked out. A file that is gone is only a warning then, or nobody could take its step out. */
+  private ready(steps: Step[]): Step[] {
+    for (const s of steps) if (s.file && !hasParts(s.file)) try { for (const [name, bytes] of this.parts([s])) addParts(name, bytes); } catch { /* see above */ }
+    return steps;
+  }
+
   source(key: string): { hash: string; bytes: Uint8Array; model: Model } {
     const path = this.sourcePath(key);
     if (!existsSync(path)) throw new Error(`The source file of ${key} is gone: ${path}`);
@@ -182,7 +203,7 @@ export class Store {
     const file = this.read(key), at = file.versions.findIndex(v => v.id === file.current), now = file.versions[at];
     let copies: CopyInfo[] = [];
     try { copies = this.copies(key); } catch { /* A broken map takes no edits away. `edited` reports it, and `place` refuses to guess. */ }
-    return { key, version: file.current, steps: now?.steps ?? [], sliders: now?.sliders ?? [], undo: at >= 0, redo: at + 1 < file.versions.length, copies,
+    return { key, version: file.current, steps: this.ready(now?.steps ?? []), sliders: now?.sliders ?? [], undo: at >= 0, redo: at + 1 < file.versions.length, copies,
       history: file.versions.map(v => ({ id: v.id, by: v.by, note: v.note, steps: v.steps.map(s => s.id), current: v.id === file.current })) };
   }
 
@@ -209,15 +230,43 @@ export class Store {
 
   /** Checks a plan and makes it the new version, or throws and changes nothing. */
   apply(key: string, plan: Plan, place: Place, by: Version["by"], note?: string, dry = false, expect?: number) {
+    return this.change(key, place, { by, note, dry, expect }, (before, { model }) => {
+      const steps = applyPlan(before, plan, [...new Set(model.parts.map(p => p.name))], place), unknown: string[] = [], sliders = plan.sliders?.length === 0 ? [] : slidersFor(steps, before, plan, unknown);
+      return { steps, sliders, warnings: by === "cli" ? unknown.map(message => ({ step: "sliders", message })) : [] };
+    });
+  }
+
+  /** Puts the parts that a GLB from another program has changed in the place of the asset's. `part`: only this one. */
+  replace(key: string, other: Uint8Array, place: Place, { part, ...how }: { part?: string; note?: string; dry?: boolean; expect?: number } = {}) {
+    let kept: string[] = [];
+    const done = this.change(key, place, { by: "cli", ...how }, (before, { bytes, model }) => {
+      const copy = place.on?.[0], last = before.at(-1), again = last?.file && String(last.on) === String(place.on) && !last.except;
+      const from = (steps: Step[]) => takeParts(bytes, evaluate(model, steps, copy).model, other, part);
+      let base = before, found = from(before);
+      // The file has all that the one before it had. That one would only make the list and the game's files longer.
+      if (again && found.whole && found.changed.length) found = from(base = before.slice(0, -1));
+      kept = found.kept;
+      const warnings = found.warnings.map(message => ({ step: "replace", message }));
+      if (!found.changed.length) return { steps: base, sliders: [], warnings };
+      const name = sha(found.file).slice(0, 16);
+      addParts(name, found.file);
+      // Nothing names it until the list is saved, and then it has to be there.
+      if (!how.dry) writeWhole(this.partsFile(name), found.file);
+      return { steps: withParts(base, name, place), sliders: [], warnings };
+    });
+    return { ...done, kept };
+  }
+
+  private change(key: string, place: Place, { by, note, dry, expect }: { by: Version["by"]; note?: string; dry?: boolean; expect?: number },
+    how: (before: Step[], source: { bytes: Uint8Array; model: Model }) => { steps: Step[]; sliders: Slider[]; warnings: Result["warnings"] }) {
     return this.update(key, file => {
-      const { model } = this.source(key), names = [...new Set(model.parts.map(p => p.name))], before = file.versions.find(v => v.id === file.current)?.steps ?? [];
+      const source = this.source(key), { model } = source, before = this.ready(file.versions.find(v => v.id === file.current)?.steps ?? []);
       if (!model.parts.length) throw new Error(`${key} has nothing that can be edited: ${model.skipped.join(", ") || "no meshes"}`);
-      const steps = applyPlan(before, plan, names, place), unknown: string[] = [], sliders = plan.sliders?.length === 0 ? [] : slidersFor(steps, before, plan, unknown);
-      const copy = place.on?.[0], old = evaluate(model, before, copy).model, now = evaluate(model, steps, copy);
+      const { steps, sliders, warnings } = how(before, source), copy = place.on?.[0], old = evaluate(model, before, copy).model, now = evaluate(model, steps, copy);
       for (const p of now.model.parts) if (p.position.some(v => !Number.isFinite(v))) throw new Error(`The edit would break the surface of ${p.name}`);
       const changed = JSON.stringify(steps) !== JSON.stringify(before);
       const version = changed && !dry ? this.commit(file, { by, note, steps, sliders }) : file.current;
-      return { key, version, changed, steps, sliders, warnings: [...now.warnings, ...by === "cli" ? unknown.map(message => ({ step: "sliders", message })) : []], change: measureChange(old, now.model) };
+      return { key, version, changed, steps, sliders, warnings: [...now.warnings, ...warnings], change: measureChange(old, now.model) };
     }, expect);
   }
 

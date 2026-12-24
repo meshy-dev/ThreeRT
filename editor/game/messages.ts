@@ -14,6 +14,8 @@ export interface AssetState {
   version: number;
   /** The source file of a mesh that the game builds in code, in base64. */
   made?: string;
+  /** The files that its steps take parts from, by name and in base64, as far as this page has not had them yet. */
+  parts?: Record<string, string>;
 }
 /** What was clicked, for the description. */
 export interface Clicked {

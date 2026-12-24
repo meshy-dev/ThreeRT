@@ -49,8 +49,8 @@ function meanColor(p: Part): Vec3 {
 
 /** One step the way a plan writes it, with only the values that matter. */
 export function writeStep(s: Step): Record<string, unknown> {
-  const { id, op, part, where, above, below, values } = s, spec = OPERATIONS[op];
-  return { step: id, op, ...(part ? { part } : {}), ...(where && spec.where.length > 1 ? { where } : {}), ...(above !== undefined ? { above } : {}), ...(below !== undefined ? { below } : {}), ...values };
+  const { id, op, file, part, where, above, below, values } = s, spec = OPERATIONS[op];
+  return { step: id, op, ...(file ? { file: `edits/parts/${file}.glb` } : {}), ...(part ? { part } : {}), ...(where && spec.where.length > 1 ? { where } : {}), ...(above !== undefined ? { above } : {}), ...(below !== undefined ? { below } : {}), ...values };
 }
 
 export function describe(opts: { name: string; source: Model; steps: Step[]; place: Place; clicked?: Clicked; brief?: boolean }): string {
