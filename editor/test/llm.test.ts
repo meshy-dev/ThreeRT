@@ -4,7 +4,7 @@ import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { after, test } from "node:test";
-import { beforeSliders, Claude, LimitError, Recorded } from "../tool/claude.ts";
+import { beforeSliders, Claude, LimitError, LostError, Recorded } from "../tool/claude.ts";
 import { describe } from "../asset/describe.ts";
 import { answerSchema, DEFAULT, noteWriter, readAnswer, summary, systemPrompt, type Style } from "../tool/llm.ts";
 import { OPERATIONS } from "../asset/ops.ts";
@@ -69,6 +69,27 @@ test("no answer, an empty answer and a used-up account are clear errors", async 
   await assert.rejects(ask([]), /did not answer within 60 seconds/);
   await assert.rejects(ask([{}]), /found nothing to change/);
   await assert.rejects(ask([new LimitError("The model's usage limit is reached: resets at 5")]), /usage limit/);
+});
+
+test("an answer that is lost is asked for once more, with all that the player has answered, and one that is on screen is not", async () => {
+  const lost = new LostError("The model did not answer within 60 seconds."), put = { add: [{ op: "move", to: "spot1" }] }, heard: string[] = [];
+  /** Each call is another process. One that loses its answer may have sent the operations before. */
+  const run = (...replies: unknown[]) => {
+    const said: string[] = [], shown: unknown[] = [], use = { close() {}, open: () => ({ close() {}, async ask(content: string | object[], draft?: (v: unknown) => void) { heard.push(String(content)); const v = replies.shift(); if (v instanceof Error) throw v; if (Array.isArray(v)) { draft?.(v[0]); throw v[1]; } return { value: v, ms: 1 }; } }) };
+    return { said, shown, answer: noteWriter({ use }).plan({ store, key, note: "put it over there", place: { ...place, spots: spotsOf([OVER_THERE]) }, rounds: [OVER_THERE] }, s => said.push(s), plan => shown.push(plan)) };
+  };
+  const again = run(lost, put);
+  assert.deepEqual((await again.answer).plan, put);
+  assert.deepEqual(again.said, ["described", "lost"]);
+  assert.match(heard[1], /Player clicked spot1/);
+  assert.equal(heard[0], heard[1]);
+  await assert.rejects(run(lost, lost, put).answer, /did not answer/);
+  const limit = run(new LimitError("The model's usage limit is reached"), put);
+  await assert.rejects(limit.answer, /usage limit/);
+  assert.deepEqual(limit.said, ["described"]);
+  const half = run([put, lost], put);
+  await assert.rejects(half.answer, /did not answer/);
+  assert.deepEqual([half.said, half.shown], [["described"], [put]]);
 });
 
 test("the claude command: its answer is read as it streams, a repair goes to the same process, and a limit says when it ends", async () => {

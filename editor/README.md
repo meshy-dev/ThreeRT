@@ -232,9 +232,9 @@ had.
   edit's, and before every picture the two are compared: a game that goes on from the edited place keeps it, and one that
   sets its own again gets the edit added on top.
 - **Notes** ([llm.ts](tool/llm.ts)). One call per note, and one more after each answer of the player, with all that was
-  asked and answered so far. The model gets the catalogue, a short description of
-  the object made by code, and the note. Its answer goes through the same validator as a plan from the command line. A
-  plan that is refused goes back once with the reason. The operations are applied as soon as they have arrived; the
+  asked and answered so far. The model gets the catalogue, a short description of the object made by code, and the note.
+  Its answer goes through the same validator as a plan from the command line. A plan that is refused goes back once with
+  the reason, and an answer that never comes is asked for once more. The operations are applied as soon as they have arrived; the
   sliders follow a moment later. Sliders and undo never call the model.
 
 `claude` runs in an empty folder with no tools. It gets the note, the description of the clicked object with the names of
@@ -325,6 +325,7 @@ node editor/test/notes.eval.ts          # what the real model makes of some note
   down for itself, a moved object still blocks the way at its old place.
 - Things that a game has put side by side in the scene without a group around them move one by one: a table and what
   stands on it, or a figure whose parts are all children of the scene.
+- A note changes the object that was clicked and no other. “Swap these two” takes two notes.
 - A room that is one box seen from inside, in a material without light, counts as sky: a click on its floor is no place.
 - A move of a single instance stays with its number. A game that gives the numbers to other things later moves those.
 - A picture that can't be read, such as a compressed one, keeps an average light of a quarter under a new colour. Where the

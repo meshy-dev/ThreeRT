@@ -1,6 +1,6 @@
 // Notes to plans with one model call. The operations come from the catalogue, the object from describe.ts, and
 // the answer goes through the same validator as a plan from the command line. A refused plan gets one repair.
-import { Claude, type Model, type Setup, type Talk } from "./claude.ts";
+import { Claude, LostError, type Model, type Setup, type Talk } from "./claude.ts";
 import { ASKS, ROUNDS, checkAsk, tell, type Ask } from "../asset/asks.ts";
 import { describe } from "../asset/describe.ts";
 import { OPERATIONS, type Param } from "../asset/ops.ts";
@@ -146,43 +146,48 @@ export function noteWriter(opts: { model?: string; effort?: string; style?: Part
         return ask;
       };
       const question = [text, `Note: ${note}`, ...(rounds ? tell(rounds) : ["The player is not at the game now: ask nothing."])].join("\n"), content = picture ? [{ type: "image", source: { type: "base64", media_type: "image/jpeg", data: Buffer.from(picture).toString("base64") } }, { type: "text", text: question }] : question;
-      const talks = Array.from({ length: style.race }, () => model.open());
-      let winner: Talk | undefined;
-      const wins = (t: Talk) => { if (!winner) { winner = t; for (const o of talks) if (o !== t) o.close(); } return winner === t; };
-      const refusals: { talk: Talk; error: Error }[] = [];
-      try {
-        let first = 0;
-        const tries = talks.map(async talk => {
-          const reply = await talk.ask(content, early && (value => {
-            // The operations are there well before the sliders are. A first answer that is wrong waits for its repair.
-            const plan = readAnswer(value);
-            if (askOf(value) || !plan.add && !plan.change && !plan.remove) return;
-            try { check(plan); } catch { return; }
-            if (wins(talk)) early(plan, summary(steps, applyPlan(steps, plan, names, place)));
-          })), plan = readAnswer(reply.value);
-          first ||= performance.now();
-          let ask: Ask | undefined;
-          try { ask = askable(reply.value); if (!ask) check(plan); } catch (error) { refusals.push({ talk, error: error as Error }); throw error; }
-          if (!wins(talk)) throw new Error("Another answer was first.");
-          return { reply, plan, ask };
-        });
-        let refused: string | undefined;
-        const { reply, plan, ask } = await Promise.any(tries).catch(async (all: AggregateError) => {
-          const [r] = refusals;
-          if (!r) throw all.errors[0];
-          refused = r.error.message;
-          const reply = await r.talk.ask(repairText(r.error)), plan = readAnswer(reply.value);
-          let ask: Ask | undefined;
-          try { ask = askable(reply.value); if (!ask) check(plan); } catch (again) {
-            throw new Error(`The model's plan does not work, even after a second try. ${again instanceof PlanError ? again.problems[0].message : (again as Error).message} Try other words.`);
-          }
-          return { reply, plan, ask };
-        });
-        const more = { repaired: refused !== undefined, refused, reply, ms: { describe: described - from, first: first - described, total: performance.now() - from } };
-        if (ask) return { plan: {}, ask, check, ...more };
-        if (!plan.add && !plan.change && !plan.remove && !plan.cannot) throw new Error("The model found nothing to change. Try other words.");
-        return { plan, said: summary(steps, applyPlan(steps, plan, names, place)) || undefined, check, ...more };
-      } finally { for (const t of talks) t.close(); }
+      let shown = false;
+      const once = async (): Promise<Answer> => {
+        const talks = Array.from({ length: style.race }, () => model.open());
+        let winner: Talk | undefined;
+        const wins = (t: Talk) => { if (!winner) { winner = t; for (const o of talks) if (o !== t) o.close(); } return winner === t; };
+        const refusals: { talk: Talk; error: Error }[] = [];
+        try {
+          let first = 0;
+          const tries = talks.map(async talk => {
+            const reply = await talk.ask(content, early && (value => {
+              // The operations are there well before the sliders are. A first answer that is wrong waits for its repair.
+              const plan = readAnswer(value);
+              if (askOf(value) || !plan.add && !plan.change && !plan.remove) return;
+              try { check(plan); } catch { return; }
+              if (wins(talk)) shown = true, early(plan, summary(steps, applyPlan(steps, plan, names, place)));
+            })), plan = readAnswer(reply.value);
+            first ||= performance.now();
+            let ask: Ask | undefined;
+            try { ask = askable(reply.value); if (!ask) check(plan); } catch (error) { refusals.push({ talk, error: error as Error }); throw error; }
+            if (!wins(talk)) throw new Error("Another answer was first.");
+            return { reply, plan, ask };
+          });
+          let refused: string | undefined;
+          const { reply, plan, ask } = await Promise.any(tries).catch(async (all: AggregateError) => {
+            const [r] = refusals;
+            if (!r) throw all.errors[0];
+            refused = r.error.message;
+            const reply = await r.talk.ask(repairText(r.error)), plan = readAnswer(reply.value);
+            let ask: Ask | undefined;
+            try { ask = askable(reply.value); if (!ask) check(plan); } catch (again) {
+              throw new Error(`The model's plan does not work, even after a second try. ${again instanceof PlanError ? again.problems[0].message : (again as Error).message} Try other words.`);
+            }
+            return { reply, plan, ask };
+          });
+          const more = { repaired: refused !== undefined, refused, reply, ms: { describe: described - from, first: first - described, total: performance.now() - from } };
+          if (ask) return { plan: {}, ask, check, ...more };
+          if (!plan.add && !plan.change && !plan.remove && !plan.cannot) throw new Error("The model found nothing to change. Try other words.");
+          return { plan, said: summary(steps, applyPlan(steps, plan, names, place)) || undefined, check, ...more };
+        } finally { for (const t of talks) t.close(); }
+      };
+      // A lost answer is asked for once more, by another process: the player may have walked a long way to answer a question.
+      return once().catch(e => { if (!(e instanceof LostError) || shown) throw e; on?.("lost"); return once(); });
     },
     close: () => model.close(),
   };

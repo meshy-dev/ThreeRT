@@ -302,6 +302,7 @@ export class Session extends EventEmitter {
       try {
         answer = await this.writer.plan({ store: this.store, key: m.key, note: m.text, place, clicked, rounds }, stage => {
           if (stage === "described") t.described = epoch() - t.at;
+          if (stage === "lost") this.send({ t: "status", note: m.note, text: "No answer yet. Asking once more…" });
         }, (plan, said) => {
           t.reply = epoch() - t.at;
           // What goes wrong here goes wrong again with the whole answer, and is reported then.

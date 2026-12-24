@@ -13,6 +13,8 @@ export class LimitError extends Error {
   readonly resetsAt?: number;
   constructor(message: string, resetsAt?: number) { super(message); this.resetsAt = resetsAt; }
 }
+/** No answer has come: the command has died, was too slow or could not read its sign-in. Another call may well work. */
+export class LostError extends Error {}
 
 /** The fields before the sliders, which come last. Undefined until they are complete. */
 export function beforeSliders(text: string): unknown {
@@ -44,8 +46,8 @@ class ClaudeProcess implements Talk {
     });
     this.child.stderr.setEncoding("utf8").on("data", (d: string) => { this.errors = (this.errors + d).slice(-2000); });
     this.child.stdin.on("error", () => {});
-    this.child.on("error", e => this.end(new Error(`The claude command can't be started: ${e.message}`)));
-    this.child.on("exit", code => this.end(new Error(`The model stopped without an answer (code ${code}). ${this.errors.trim().split("\n").at(-1) ?? ""}`.trim())));
+    this.child.on("error", e => this.end(new LostError(`The claude command can't be started: ${e.message}`)));
+    this.child.on("exit", code => this.end(new LostError(`The model stopped without an answer (code ${code}). ${this.errors.trim().split("\n").at(-1) ?? ""}`.trim())));
   }
 
   get alive() { return !this.dead; }
@@ -69,7 +71,7 @@ class ClaudeProcess implements Talk {
     this.waiting = undefined;
     if (m.is_error || m.structured_output === undefined) {
       const text = String(m.result ?? m.errors?.[0] ?? m.subtype ?? "no answer");
-      fail(this.resetsAt || /limit/i.test(text) ? new LimitError(`The model's usage limit is reached: ${text}`, this.resetsAt) : new Error(`The model gave no usable answer: ${text.slice(0, 200)}`));
+      fail(this.resetsAt || /limit/i.test(text) ? new LimitError(`The model's usage limit is reached: ${text}`, this.resetsAt) : new LostError(/not logged in/i.test(text) ? "The claude command is not signed in. Start claude in a terminal and sign in." : `The model gave no usable answer: ${text.slice(0, 200)}`));
       return;
     }
     done({ value: m.structured_output, ms: performance.now() - from, inputTokens: (m.usage?.input_tokens ?? 0) + (m.usage?.cache_creation_input_tokens ?? 0) + (m.usage?.cache_read_input_tokens ?? 0),
@@ -79,7 +81,7 @@ class ClaudeProcess implements Talk {
   ask(content: string | object[], draft?: (value: unknown) => void, limit = 60000): Promise<Reply> {
     if (this.dead) return Promise.reject(this.dead);
     return new Promise((done, fail) => {
-      const timer = setTimeout(() => { this.end(new Error(`The model did not answer within ${limit / 1000} seconds. Try again.`)); this.close(); }, limit);
+      const timer = setTimeout(() => { this.end(new LostError(`The model did not answer within ${limit / 1000} seconds. Try again.`)); this.close(); }, limit);
       const stop = <T>(f: (v: T) => void) => (v: T) => { clearTimeout(timer); f(v); };
       this.waiting = { done: stop(done), fail: stop(fail), from: performance.now(), text: "", draft };
       this.child.stdin.write(JSON.stringify({ type: "user", message: { role: "user", content } }) + "\n");
@@ -133,7 +135,7 @@ export class Recorded implements Model {
         const lines = String(content).split("\n"), at = lines.findLastIndex(l => l.startsWith("Note: ")), rounds = lines.slice(at).filter(l => l.startsWith("Player")).length;
         left ??= [...this.replies[lines[at]?.slice(6) + (rounds ? ` +${rounds}` : "")] ?? []];
         const value = left.shift();
-        if (value instanceof Error || value === undefined) return Promise.reject(value ?? new Error("The model did not answer within 60 seconds. Try again."));
+        if (value instanceof Error || value === undefined) return Promise.reject(value ?? new LostError("The model did not answer within 60 seconds. Try again."));
         const early = draft && beforeSliders(JSON.stringify(value));
         if (early) draft(early);
         const { slow } = this;
