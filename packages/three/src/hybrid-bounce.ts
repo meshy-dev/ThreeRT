@@ -1546,6 +1546,7 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, band
   var localFallback = vec4f(0);
   ${sharesRadiance ? `// Until the path bends it can start or end at a distance.
   var begin = pathFrom;
+  var stops = pathStops;
   var reach = pathEnd();` : "let begin = 0.0; let reach = params.up.w;"}
   var lights = ${sharesRadiance ? "select(u32(params.sky.w),pathLights,pathLights != 0u)" : "u32(params.sky.w)"};
   // Layer crossings and refractions do not consume the specular bounce budget.
@@ -1598,7 +1599,7 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, band
     ${soft ? "if (row.inputs.x < 0.0 && (u32(row.inputs.y) & 4u) != 0u) { h.input.power = nextOpaqueDistance(p,d); }" : ""}
     let ng = h.input.ng;
     let props = properties[u32(select(row.optics.y, -1.0-row.optics.y, row.optics.y < 0.0))];
-    ${sharesRadiance ? `if (begin > 0.0 && (u32(props.bump.w) >> 1u) == select(1u,2u,hit.front_face)) {
+    ${sharesRadiance ? `if (stops && row.optics.z <= 0.0 && (u32(props.bump.w) >> 1u) == select(1u,2u,hit.front_face)) {
       pathBehind = true;
       break;
     }` : ""}
@@ -1769,7 +1770,7 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, band
         d = unitOr(mix(d,next,coverage*transmission),d);
         origin = p - ng * params.settings.x;
       }
-      ${sharesRadiance ? "begin = 0.0; reach = params.up.w;" : ""}
+      ${sharesRadiance ? "begin = 0.0; reach = params.up.w; stops = false;" : ""}
       continue;
     }
     step++;

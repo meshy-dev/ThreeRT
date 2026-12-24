@@ -78,6 +78,7 @@ function fixture(limit: number, options: HybridOptions = {}, cutout = false,
       destroy() {
         calls.destroy++;
       },
+      prepareReconstruction: (method: string, ...[width, height]: number[]) => ({ method, reason: null, input: [width, height] }),
     }),
   };
   const texture = {
@@ -94,6 +95,9 @@ function fixture(limit: number, options: HybridOptions = {}, cutout = false,
     initTexture() {},
     contextNode: context(),
     shadowMap: { transmitted: false },
+    autoClear: true,
+    autoClearColor: true,
+    autoClearDepth: true,
     getScissorTest: () => false,
     getRenderObjectFunction: () => null,
     getRenderTarget: () => null,
@@ -312,6 +316,33 @@ test("the draw and compile preview enforce the same per-stage storage binding bu
     assert.equal(view.modules.length, 1);
   } finally {
     view.dispose();
+  }
+});
+
+test("the first compile and the first frame know that the display provider denoises", async t => {
+  installUsageFlags(t);
+  // Rays at full rate reach the provider as they are. At half rate the probes stay.
+  for (const diffuseRayScale of [1, 0.5] as const) {
+    const options = { denoiser: "dlss-rr", raySampling: "adaptive", diffuseSamples: 1, diffuseRayScale } as const;
+    const view = fixture(16, options, false, 8, 32);
+    const preview = fixture(16, options, false, 8, 32);
+    for (const { limits } of [view, preview]) limits.maxStorageBufferBindingSize = limits.maxBufferSize = worldBytes;
+    const half = diffuseRayScale < 1;
+    try {
+      assert.equal(view.draw(), "pipeline-compiling");
+      assert.partialDeepStrictEqual(view.stats, { raySampling: "sobol", radianceCache: true,
+        screenProbes: half, screenProbesReason: half ? null : "joint-denoiser" });
+      await view.compile();
+      await preview.compile();
+      assert.equal(view.modules.length, 1);
+      assert.deepEqual(preview.modules, view.modules);
+      assert.deepEqual(preview.layouts, view.layouts);
+      assert.equal(/let around = probesAround\(/.test(view.modules[0]!), half);
+      if (half) assert.match(view.modules[0]!, /const radius1 = 0i;/);
+    } finally {
+      view.dispose();
+      preview.dispose();
+    }
   }
 });
 

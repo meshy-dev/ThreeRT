@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import * as T from "three/webgpu";
 import { lights } from "three/tsl";
+import { directPlan } from "../src/hybrid-frame-plan.ts";
 import { LightWriter, MaterialLights } from "../src/hybrid-lights.ts";
 import { historyControl, LightRegions, regionStart, regionFloats, regionCapacity } from "../src/hybrid-relight.ts";
 import { TemporalFilter } from "../src/hybrid-temporal.ts";
@@ -133,13 +134,13 @@ test("shadow routing only rejects replaced channels, lighting cuts keep geometri
 test("a provider receiving motion guides keeps local light changes scoped", () => {
   for (const joint of [false, true]) {
     const filter = new TemporalFilter(12, joint);
-    filter.joint = joint;
-    assert.equal(filter.usesLightingHistory, false);
+    const plan = { ...directPlan, joint };
+    assert.equal(filter.keepsLight(plan), false);
     const scene = new T.Scene();
     const camera = new T.PerspectiveCamera();
     const lamp = new T.SpotLight(0xffffff, 0, 5);
     const p = new Float32Array(regionStart + regionFloats);
-    const tick = (emission = false) => filter.prepare(p, scene, camera, null, [], [lamp], emission);
+    const tick = (emission = false) => filter.prepare(p, scene, camera, null, [], [lamp], emission, undefined, plan);
     assert.equal(tick(), 1);
     assert.equal(p[historyControl+3], 0);
     lamp.intensity = 2;
