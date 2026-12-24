@@ -4,16 +4,18 @@
 import { lexer, parse, walk, type CssNode } from "css-tree";
 import { CSSStyleSheet, type CSSStyleRule } from "./css-rules.ts";
 
-// What a selector may ask for: MDN's list, and what WebKit and Chromium have besides.
-const PSEUDO_CLASSES = new Set(`active active-view-transition active-view-transition-type any-link autofill buffering checked current default defined
-  dir disabled empty enabled first first-child first-of-type focus focus-visible focus-within fullscreen future has host host-context hover
-  in-range indeterminate invalid is lang last-child last-of-type left link modal muted not nth-child nth-last-child nth-last-of-type nth-of-type
-  only-child only-of-type open optional out-of-range past paused picture-in-picture placeholder-shown playing popover-open read-only read-write
-  required right root scope seeking stalled state target target-current target-within user-invalid user-valid valid visited volume-locked where
-  -webkit-any -webkit-any-link -webkit-autofill -webkit-full-screen after before first-letter first-line`.split(/\s+/));
-const PSEUDO_ELEMENTS = new Set(`after backdrop before checkmark cue cue-region details-content file-selector-button first-letter first-line
-  grammar-error highlight marker part picker picker-icon placeholder scroll-marker scroll-marker-group selection slotted spelling-error target-text
-  view-transition view-transition-group view-transition-image-pair view-transition-new view-transition-old`.split(/\s+/));
+// What a selector may ask for: MDN's list, and what WebKit and Chromium have besides. With "()", it takes arguments.
+const PSEUDO_CLASSES = new Set(`active active-view-transition active-view-transition-type() any-link autofill buffering checked current default
+  defined dir() disabled empty enabled first-child first-of-type focus focus-visible focus-within fullscreen future has() host host() host-context()
+  hover in-range indeterminate invalid is() lang() last-child last-of-type link modal muted not() nth-child() nth-last-child() nth-last-of-type()
+  nth-of-type() only-child only-of-type open optional out-of-range past paused picture-in-picture placeholder-shown playing popover-open read-only
+  read-write required root scope seeking stalled state() target target-current user-invalid user-valid valid visited volume-locked where()
+  -webkit-any() -webkit-any-link -webkit-autofill -webkit-full-screen after before first-letter first-line`.split(/\s+/));
+const PSEUDO_ELEMENTS = new Set(`after backdrop before checkmark cue cue() details-content file-selector-button first-letter first-line
+  grammar-error highlight() marker part() picker() picker-icon placeholder scroll-marker scroll-marker-group selection slotted() spelling-error
+  target-text view-transition view-transition-group() view-transition-image-pair() view-transition-new() view-transition-old()`.split(/\s+/));
+/** What stands in the brackets of those css-tree does not know: names. */
+const NAMES = /^\s*(?:\*|[a-z_-][\w-]*(?:[\s,]+[a-z_-][\w-]*)*)\s*$/i;
 const AT_RULES = /^@(?:charset|container|counter-style|font-face|font-feature-values|font-palette-values|import|keyframes|layer|media|namespace|page|property|scope|starting-style|supports|view-transition|-webkit-keyframes)$/;
 const FONT_FORMATS = /^(?:collection|opentype|truetype|woff2?)$/;
 const FONT_TECHS = /^(?:features-(?:opentype|aat)|variations|palettes|incremental|color-(?:colrv[01]|svg|sbix|cbdt))$/;
@@ -39,14 +41,21 @@ function selector(source: string): boolean {
   const tree = read(source, "selectorList");
   if (!tree) return false;
   let known = true;
-  const joins = (node: CssNode) => [...node.children ?? []].map((part) => part.type === "Combinator");
-  // (Only within `:has()` may one begin with what joins it to something.)
-  for (const one of tree.children ?? []) if (joins(one)[0]) known = false;
+  // What `:has()` looks for may begin with how it stands to the element, and nothing else may.
+  const relative = new Set<CssNode>();
   walk(tree, (node) => {
-    if (node.type === "Selector") known &&= joins(node).every((join, i, all) => !join || all[i + 1] === false);
-    else if (node.type === "Percentage" || node.type === "Raw") known = false;
-    else if (node.type === "PseudoClassSelector") known &&= PSEUDO_CLASSES.has(node.name.toLowerCase());
-    else if (node.type === "PseudoElementSelector") known &&= /^-webkit-/i.test(node.name) || PSEUDO_ELEMENTS.has(node.name.toLowerCase());
+    if (node.type === "PseudoClassSelector" && node.name.toLowerCase() === "has")
+      for (const list of node.children ?? []) for (const one of list.children ?? []) relative.add(one);
+    if (node.type === "Selector") {
+      const joins = [...node.children ?? []].map((part) => part.type === "Combinator");
+      known &&= joins.length > 0 && (!joins[0] || relative.has(node)) && joins.every((join, i) => !join || joins[i + 1] === false);
+    }
+    else if (node.type === "Percentage") known = false;
+    else if (node.type === "PseudoClassSelector" || node.type === "PseudoElementSelector") {
+      const given = node.children && [...node.children], name = node.name.toLowerCase() + (given ? "()" : "");
+      known &&= node.type === "PseudoClassSelector" ? PSEUDO_CLASSES.has(name) : name.startsWith("-webkit-") || PSEUDO_ELEMENTS.has(name);
+      known &&= !given || given.length > 0 && given.every((one) => one.type !== "Raw" || NAMES.test(one.value));
+    }
   });
   return known;
 }

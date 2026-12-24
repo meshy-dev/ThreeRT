@@ -1,6 +1,6 @@
 // A transparent CSS view with no game script or Java interface. Only styles,
 // text, inert presentation elements and input geometry cross this boundary.
-import {rootSelector,allowedAttribute,patchKey,rangeValue,type Patch} from './changes.ts';
+import {SHEETS,rootSelector,allowedAttribute,patchKey,rangeValue,type Patch} from './changes.ts';
 interface HUD {pointer?:'coarse'|'fine';shadows?:Array<[number,string]>;bodyAttrs?:Record<string,string>;htmlAttrs?:Record<string,string>;patches?:Patch[];images?:Array<[number,string]>;head?:string;body?:string;cls?:string;style?:string;htmlClass?:string;htmlStyle?:string;focus?:number;}
 // Only the handheld uses a fixed stage. Desktop CSS coordinates follow
 // the window, including changes to the monitor backing scale.
@@ -12,7 +12,7 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
     stage?'*{-webkit-tap-highlight-color:transparent;user-select:none;-webkit-user-select:none}':''
   ].join('\n');
   document.head.appendChild(sheet);
-  const denied='script,iframe,frame,object,embed,base,meta,portal,source,track,audio,video,foreignObject,template,link:not([rel="stylesheet"])';
+  const denied='script,iframe,frame,object,embed,base,meta,portal,source,track,audio,video,foreignObject,template,link:not([rel~="stylesheet" i])';
   function inert(markup:string){
     const t=document.createElement('template');
     t.innerHTML=markup;
@@ -93,7 +93,7 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
         if('cssRules' in rule)visit((rule as CSSGroupingRule).cssRules);
       }
     }
-    for(const tag of all<HTMLStyleElement|HTMLLinkElement>('style,link[rel=stylesheet]')){
+    for(const tag of all<HTMLStyleElement|HTMLLinkElement>(SHEETS)){
       const css=tag.sheet;
       if(!css){
         if(tag.localName==='link'&&!waiting.has(tag)){

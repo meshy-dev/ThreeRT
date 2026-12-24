@@ -82,6 +82,9 @@ test("rules are read as CSS Syntax says, whatever is in them", () => {
   const [keys] = (read("@keyframes k{0%{top:0}}"), doc.styleSheets[0].cssRules);
   keys.appendRule("to{top:5px}");
   assert.deepEqual([keys.name, keys.length, keys.findRule("100%").style.top], ["k", 2, "5px"]);
+  keys.appendRule("from, 50%{top:6px}");
+  assert.deepEqual([" 0%,50% ", "from, 50%", "50%"].map((key) => keys.findRule(key)?.style.top), ["6px", "6px", undefined]);
+  keys.deleteRule("from, 50%");
   keys.deleteRule("from");
   assert.equal(keys.cssText.replace(/\s+/g, " "), "@keyframes k { 100% { top: 5px; } }");
   assert.ok(keys instanceof g.CSSKeyframesRule);
@@ -114,6 +117,11 @@ test("what a script does to a sheet reaches the view, and the rest of it stays w
     [() => sheet.insertRule("a{}", 9), "IndexSizeError"], [() => sheet.deleteRule(9), "IndexSizeError"]] as const) {
     assert.throws(call, (e: any) => e instanceof g.DOMException && e.name === name);
   }
+  // A custom property is no property of the object, and keeps its capitals.
+  const { style } = sheet.cssRules[0];
+  style.setProperty("--MyVar", "1");
+  style["--MyVar"] = style["--Mine"] = 5;
+  assert.deepEqual([style["--MyVar"], style["--Mine"], style["--none"], style.getPropertyValue("--MyVar"), /--.*/.exec(style.cssText)![0]], [5, 5, undefined, "1", "--MyVar: 1;"]);
   // A value that would be more than one is none.
   sheet.cssRules[0].style.setProperty("top", "0;left:0");
   sheet.cssRules[0].style.setProperty("top", "0}b{left:0");
@@ -151,16 +159,57 @@ test("a linked sheet that has to be fetched is there once it has come", async ()
     doc.head.append(link);
     return { link, outcome };
   };
-  const near = add("near.css"), missing = add("missing.css"), other = add("https://other.example/x.css");
+  const near = add("near.css"), missing = add("missing.css"), other = add("https://other.example/x.css"), gone = add("https://other.example/missing.css");
   assert.deepEqual([near.link.sheet, doc.styleSheets.length], [null, 0]);
-  assert.deepEqual(await Promise.all([near.outcome, missing.outcome, other.outcome]), ["load", "error", "load"]);
+  assert.deepEqual(await Promise.all([near, missing, other, gone].map((l) => l.outcome)), ["load", "error", "load", "error"]);
   assert.equal(near.link.sheet.cssRules[0].selectorText, ".far");
   assert.throws(() => other.link.sheet.cssRules, { name: "SecurityError" });
-  assert.deepEqual(asked, ["http://localhost/near.css", "http://localhost/missing.css", "https://other.example/x.css"]);
+  // One that is missing is asked for once, however often a script looks, and again by the next link to it.
+  const all = ["http://localhost/near.css", "http://localhost/missing.css", "https://other.example/x.css", "https://other.example/missing.css"];
+  for (let i = 0; i < 3; i++) assert.deepEqual([missing.link.sheet.cssRules.length, doc.styleSheets.length], [0, 4]);
+  assert.deepEqual(asked, all);
+  assert.equal(await add("missing.css").outcome, "error");
+  assert.deepEqual(asked, [...all, "http://localhost/missing.css"]);
+  // Where nothing can be learnt of a file, the view may still have it.
+  g.fetch = async () => { throw new TypeError("no"); };
+  assert.equal(await add("https://other.example/y.css").outcome, "load");
+  assert.equal(await add("near2.css").outcome, "error");
+  g.fetch = fetch;
   // (A sheet within its own address is the page's.)
   const within = add("data:text/css,.far{top:0}");
   assert.equal(await within.outcome, "load");
   assert.equal(within.link.sheet.cssRules.length, 1);
+});
+
+test("a link tells of what it names now, each time that is something else", async () => {
+  const { g, doc } = page(shell(""));
+  const answers = new Map<string, () => void>();
+  g.fetch = (url: string) => new Promise((done) => answers.set(new URL(url).pathname, () => done({ ok: true, text: async () => "a{}" })));
+  const told: string[] = [], turn = () => new Promise((done) => setTimeout(done));
+  const link = doc.createElement("link");
+  link.addEventListener("load", () => told.push(`${link.rel} ${link.getAttribute("href")}`));
+  const answer = async (path: string) => { answers.get(path)!(); await turn(); return told.splice(0); };
+  Object.assign(link, { rel: "stylesheet", href: "a.css" });
+  doc.head.appendChild(link);
+  link.href = "b.css";
+  assert.deepEqual([await answer("/a.css"), link.sheet], [[], null]);
+  assert.deepEqual([await answer("/b.css"), link.sheet.href], [["stylesheet b.css"], "http://localhost/b.css"]);
+  link.setAttribute("media", "print");
+  link.setAttribute("href", "b.css");
+  await turn();
+  assert.deepEqual(told, []);
+  link.setAttribute("href", "c.css");
+  link.remove();
+  assert.deepEqual(await answer("/c.css"), [], "it has left");
+  // (A page that does not want to wait for a sheet turns a preload into one.)
+  Object.assign(link, { rel: "preload", href: "d.css" });
+  doc.head.append(link);
+  await turn();
+  assert.deepEqual([told.splice(0), link.sheet], [["preload d.css"], null]);
+  link.rel = "Preload StyleSheet";
+  assert.deepEqual(await answer("/d.css"), ["Preload StyleSheet d.css"]);
+  assert.deepEqual([link.sheet.cssRules.length, doc.styleSheets.length], [1, 1]);
+  assert.match(doc.head.innerHTML, /Preload StyleSheet/);
 });
 
 test("CSS.supports knows the properties, values and selectors browsers have", () => {
@@ -169,8 +218,10 @@ test("CSS.supports knows the properties, values and selectors browsers have", ()
   const no = [["width", "10"], ["display", "foo"], ["not-a-prop", "1"], ["color", "red !important"], ["width", ""], ["-moz-appearance", "none"], ["width", "1px; top: 0"], ["--x", "1; top: 0"], ["--x", "1 !important"], ["--x", "1}"]];
   for (const said of yes) assert.equal(CSS.supports(...said), true, said.join(": "));
   for (const said of no) assert.equal(CSS.supports(...said), false, said.join(": "));
-  const holds = ["(display:grid)", "display: grid", "selector(:has(a))", "selector(:has(> a))", "(display:grid) and (not (display:foo))", "(width:1px) or (foo:bar)", "((top:0) and (left:0))", "not (foo:bar)", "font-format(woff2)", "font-tech(color-COLRv1)", "selector(::view-transition)", "(--x: 1)"];
-  const fails = ["", "not (display:grid)", "selector(::foo)", "selector(a >> b)", "selector(> a)", "selector(:-moz-any(a))", "(display:grid) and (foo:bar)", "(top:0) and (left:0) or (foo:bar)", "future(thing)", "(display:grid"];
+  const holds = ["(display:grid)", "display: grid", "selector(:has(a))", "selector(:has(> a))", "(display:grid) and (not (display:foo))", "(width:1px) or (foo:bar)", "((top:0) and (left:0))", "not (foo:bar)", "font-format(woff2)", "font-tech(color-COLRv1)", "selector(::view-transition)", "(--x: 1)", "selector(& > a)", "selector(:is(a, b > c):not(d))", "font-tech(variations)", "selector(a::part(b c))", "selector(:state(x))", "selector(:host)", "selector(:host(a))"];
+  const fails = ["", "not (display:grid)", "selector(::foo)", "selector(a >> b)", "selector(> a)", "selector(:-moz-any(a))",
+    "selector(:not(> a))", "selector(:is(a, > b))", "selector(:has(:is(> a)))", "selector(:nth-child(1 of > a))", "selector(::slotted(> a))", "selector(:is())", "selector(:is)", "selector(:hover(a))", "selector(::part)", "selector(:has())", "selector(:is(::foo))",
+    `font-format("woff2")`, `font-tech("variations")`, "font-format(svg)", "(display:grid) and (foo:bar)", "(top:0) and (left:0) or (foo:bar)", "future(thing)", "(display:grid"];
   for (const said of holds) assert.equal(CSS.supports(said), true, said);
   for (const said of fails) assert.equal(CSS.supports(said), false, said);
   assert.deepEqual([CSS.escape("1a b"), CSS.escape("字.x")], ["\\31 a\\ b", "字\\.x"]);

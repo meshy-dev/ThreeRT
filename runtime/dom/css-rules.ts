@@ -153,10 +153,12 @@ export class CSSStyleDeclaration {
     this.parentRule = rule;
     this._list = declared;
     return new Proxy(this, {
-      get: (own, key) => typeof key !== "string" || key in own ? Reflect.get(own, key) : /^\d+$/.test(key) ? own.item(+key) || undefined : own.getPropertyValue(property(key)),
+      // (A custom property is had by `getPropertyValue` alone. By such a key, a script finds what it put there itself.)
+      get: (own, key) => typeof key !== "string" || key in own || key.startsWith("--") ? Reflect.get(own, key) : /^\d+$/.test(key) ? own.item(+key) || undefined : own.getPropertyValue(property(key)),
       set(own, key, value) {
         if (key === "cssText") own.cssText = value;
-        else if (typeof key === "string" && !(key in own)) own.setProperty(property(key), value);
+        else if (typeof key !== "string" || key.startsWith("--")) Object.defineProperty(own, key, { value, writable: true, enumerable: true, configurable: true });
+        else if (!(key in own)) own.setProperty(property(key), value);
         return true;
       },
     });
@@ -318,10 +320,11 @@ export class CSSPropertyRule extends CSSRule {
   get inherits() { return this._inside.style.getPropertyValue("inherits") === "true"; }
   get initialValue() { return this._inside.style.getPropertyValue("initial-value") || null; }
 }
+const stops = (key: string) => tidy(key).replace(/\bfrom\b/gi, "0%").replace(/\bto\b/gi, "100%");
 export class CSSKeyframeRule extends CSSRule {
   declare style: CSSStyleDeclaration;
   override get type() { return CSSRule.KEYFRAME_RULE; }
-  /** @internal */ override _heading() { return super._heading().replace(/\bfrom\b/gi, "0%").replace(/\bto\b/gi, "100%"); }
+  /** @internal */ override _heading() { return stops(this._prelude); }
   get keyText() { return this._heading(); }
   set keyText(text: string) { this._rename(text); }
 }
@@ -332,7 +335,7 @@ export class CSSKeyframesRule extends CSSRule {
   get cssRules() { return this._inside.rules; }
   get length() { return this.cssRules.length; }
   private at(key: string) {
-    const wanted = tidy(String(key)).replace(/^from$/i, "0%").replace(/^to$/i, "100%");
+    const wanted = stops(String(key));
     return this.cssRules.map((rule) => (rule as CSSKeyframeRule).keyText).lastIndexOf(wanted);
   }
   findRule(key: string) { return this.cssRules[this.at(key)] ?? null; }

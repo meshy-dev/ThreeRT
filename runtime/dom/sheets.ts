@@ -3,6 +3,7 @@
 import * as rules from "./css-rules.ts";
 import { CSSStyleSheet, moved } from "./css-rules.ts";
 import { live } from "./reflect.ts";
+import { SHEETS } from "./changes.ts";
 import type { FontSheet } from "../js/shared/surfaces.ts";
 
 const g = globalThis as any;
@@ -14,10 +15,12 @@ export interface SheetHost {
   changed(): void;
 }
 
-/** A linked file. No text: it could not be had, or is still on its way. */
-interface File { css?: string | null; done: Promise<string | null> }
-
-const SHEETS = "style,link[rel=stylesheet]";
+/** A linked file. */
+interface File {
+  /** Its text. None: it is still on its way. Null: it could not be had. */ css?: string | null;
+  /** Whether it is there at all, if that much could be learnt. */ there?: boolean;
+  done: Promise<string | null>;
+}
 
 export function installSheets(doc: any, { read, changed }: SheetHost) {
   const { CSSStyleSheet: _, ...kinds } = rules;
@@ -33,30 +36,26 @@ export function installSheets(doc: any, { read, changed }: SheetHost) {
     const known = files.get(url);
     if (known) return known;
     const text = read?.(new URL(url));
-    const file: File = text !== undefined ? { css: text, done: Promise.resolve(text) } : {
-      done: (async () => {
-        const response = await g.fetch(url);
-        return response.ok ? await response.text() as string : null;
-      })().catch(() => null).then((css) => {
-        // (The next link to it tries again.)
-        if (css === null) files.delete(url);
-        return file.css = css;
-      }),
-    };
+    const file = { css: text, there: text === undefined ? undefined : true } as File;
+    file.done = text !== undefined ? Promise.resolve(text) : (async () => {
+      const response = await g.fetch(url);
+      file.there = response.ok;
+      return response.ok ? await response.text() as string : null;
+    })().catch(() => null).then((css) => file.css = css);
     files.set(url, file);
     return file;
   }
   /** The address of a link to a sheet that is in use. */
   function address(el: Element) {
     const href = el.getAttribute("href")?.trim();
-    if (!href || el.hasAttribute("disabled") || !el.matches("[rel=stylesheet]") || !URL.canParse(href, doc.baseURI)) return;
+    if (!href || el.hasAttribute("disabled") || !el.matches(SHEETS) || !URL.canParse(href, doc.baseURI)) return;
     return new URL(href, doc.baseURI);
   }
 
-  const made = new WeakMap<Element, { key: string; sheet: CSSStyleSheet }>();
+  const made = new WeakMap<Element, { key: string | File; sheet: CSSStyleSheet }>();
   function sheetOf(el: Element): CSSStyleSheet | null {
     if (!el.isConnected) return null;
-    let key: string, text: () => string | null, href: string | null = null;
+    let key: string | File, text: () => string | null, href: string | null = null;
     if (el.localName === "style") {
       if (!/^(?:text\/css)?$/i.test(el.getAttribute("type") ?? "")) return null;
       const css = key = el.textContent ?? "";
@@ -66,8 +65,10 @@ export function installSheets(doc: any, { read, changed }: SheetHost) {
       // (A sheet is there once it has been loaded.)
       if (!file || file.css === undefined) return null;
       const open = url.origin === g.location.origin || url.protocol === "data:" || el.hasAttribute("crossorigin");
-      key = href = url.href;
-      text = () => open ? file.css! : null;
+      key = file;
+      href = url.href;
+      // (As Chromium has it, a sheet that is missing is an empty one.)
+      text = () => open ? file.css ?? "" : null;
     }
     const known = made.get(el);
     if (known?.key === key) return known.sheet;
@@ -83,6 +84,8 @@ export function installSheets(doc: any, { read, changed }: SheetHost) {
     return sheet && (sheet._version || sheet.disabled || sheet._media !== undefined) ? sheet : undefined;
   }
 
+  /** What each link last named. */
+  const asked = new WeakMap<Element, { names: string }>();
   const kindsOf = ["style", "link"].map((tag) => Object.getPrototypeOf(doc.createElement(tag)));
   let mirroring = false;
   for (const proto of kindsOf) {
@@ -117,12 +120,20 @@ export function installSheets(doc: any, { read, changed }: SheetHost) {
   Object.defineProperty(doc, "styleSheets", { configurable: true, enumerable: true, get: () => styleSheets });
 
   return {
-    /** Tells of a link that has just come into the page. `then` learns whether its sheet is there. */
-    linked(el: Element, then: (ok: boolean) => void) {
-      const url = address(el);
-      if (!url || !read && !g.fetch) { queueMicrotask(() => then(true)); return; }
-      // (Of another origin, the view may be able to load what the realm may not read.)
-      load(url.href).done.then((css) => then(css !== null || url.origin !== g.location.origin));
+    /** A link has come into the page (`entered`), or its attributes have changed. `then` learns whether what it names
+     * is there, unless the link has left or names something else by then. */
+    linked(el: Element, entered: boolean, then: (ok: boolean) => void) {
+      const url = address(el), names = `${!!url} ${el.getAttribute("href")}`;
+      if (!entered && asked.get(el)?.names === names) return;
+      const now = { names };
+      asked.set(el, now);
+      const tell = (ok: boolean) => { if (asked.get(el) === now && el.isConnected) then(ok); };
+      if (!url || !read && !g.fetch) { queueMicrotask(() => tell(true)); return; }
+      // (Another link to a file that was missing looks for it again.)
+      if (files.get(url.href)?.css === null) files.delete(url.href);
+      const file = load(url.href);
+      // (The view may be able to load from another origin what the realm may not even ask for.)
+      file.done.then(() => tell(file.there ?? (url.origin !== g.location.origin && !el.hasAttribute("crossorigin"))));
     },
     /** When all the linked sheets are there, or are known not to be. */
     settled: () => Promise.all(elements().map((el) => el.localName === "link" ? address(el) : undefined).map((url) => url && load(url.href).done)),

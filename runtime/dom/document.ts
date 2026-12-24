@@ -1,7 +1,7 @@
 // DOM surface for the JS realm. Three.js still owns its scene and materials.
 // HTML writes are mirrored as presentation data. GPU commands never cross a WebView.
 /// <reference path="./css-tree.d.ts" />
-import { OverlayChanges, inlineText, rootAttributes, patchKey } from './changes.ts';
+import { OverlayChanges, SHEETS, inlineText, rootAttributes, patchKey } from './changes.ts';
 import { CanvasPreviews, widgetPixels, widgetSourcePixels, installHudBlobs } from './previews.ts';
 import { installTouch } from './touch.ts';
 import { pick, PRESS_EVENTS } from './hit.ts';
@@ -246,15 +246,20 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
   if(optimize)cacheInlineText(doc,element);
   const he=g.HTMLElement.prototype;
   const lp=Object.getPrototypeOf(doc.createElement('link'));
-  const notifyLink=(el:any)=>{
-    if(el?.localName==='link'&&!el.__trtLoaded&&el.isConnected&&el.getAttribute('href')){
-      el.__trtLoaded=true;
-      styles.linked(el,ok=>el.dispatchEvent(new Event(ok?'load':'error')));
-    }
+  // A link says how it went when it comes into the page, and when it is given something else to load.
+  const notifyLink=(el:any,entered=true)=>{
+    if(el?.localName==='link'&&el.isConnected&&el.getAttribute('href'))
+      styles.linked(el,entered,ok=>el.dispatchEvent(new Event(ok?'load':'error')));
   };
   installReflection(doc);
-  const linkHref=lp&&Object.getOwnPropertyDescriptor(lp,'href');
-  if(linkHref?.set)set(lp,'href',{get:linkHref.get,set(v:string){this.__trtLoaded=false;linkHref.set!.call(this,v);notifyLink(this);}});
+  for(const name of ['setAttribute','removeAttribute','toggleAttribute']){
+    const own=lp[name];
+    set(lp,name,{value(this:any,...said:any[]){
+      const result=own.apply(this,said);
+      if(/^(?:href|rel|disabled)$/i.test(said[0]))notifyLink(this,false);
+      return result;
+    }});
+  }
   for(const fn of ['appendChild','insertBefore'] as const){
     const orig=both[fn];
     if(typeof orig==='function')both[fn]=function(this:any,...args:any[]){
@@ -635,7 +640,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
         let gen=-1;
         let map=new WeakMap<object,Map<string,any[]>>();
         target.querySelectorAll=function(sel:string){
-          if(typeof sel!=='string'||sel.length>96||sel===tracked||sel==='style,link[rel=stylesheet]')return qsa.call(this,sel);
+          if(typeof sel!=='string'||sel.length>96||sel===tracked||sel===SHEETS)return qsa.call(this,sel);
           if(gen!==mutations.generation){gen=mutations.generation;map=new WeakMap();}
           let m=map.get(this);
           if(!m)map.set(this,m=new Map());
@@ -727,7 +732,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     }
     const rules=fonts?._rules();
     const {head,body,shadows}=styles.mirror(()=>({
-      head:rewriteHudBlobs(Array.from(doc.head.querySelectorAll('style,link[rel=stylesheet]'),(e:any)=>e.outerHTML).join(''))+(rules?`<style>${rules}</style>`:''),
+      head:rewriteHudBlobs(Array.from(doc.head.querySelectorAll(SHEETS),(e:any)=>e.outerHTML).join(''))+(rules?`<style>${rules}</style>`:''),
       body:rewriteHudBlobs(Array.from(doc.body.childNodes,(e:any)=>e.localName==='script'?'':e.outerHTML??(e.nodeType===3?e.toString():'')).join('')),
       shadows:mutations.shadows.length?mutations.shadows.map(root=>[
         Number(root.host.getAttribute(patchKey)),rewriteHudBlobs(root.innerHTML)
@@ -750,7 +755,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
   // use them to place objects just once. A missing HUD must never block boot.
   let layoutReady:(()=>void)|undefined;
   async function prepareLayout(){
-    if(!doc.head.querySelector('style,link[rel=stylesheet]'))return;
+    if(!doc.head.querySelector(SHEETS))return;
     let late:any;
     const limit=new Promise<void>(resolve=>{late=setTimeout(resolve,600);});
     const sheets=styles.settled();
