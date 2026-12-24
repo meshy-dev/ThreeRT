@@ -246,7 +246,8 @@ export class Store {
   replace(key: string, other: Uint8Array, place: Place, { part, ...how }: { part?: string; note?: string; dry?: boolean; expect?: number } = {}) {
     let kept: string[] = [];
     const done = this.change(key, place, { by: "cli", ...how }, (before, source, file) => {
-      const { model } = source, meant = place.on ?? this.copies(key).map(c => c.id), copy = meant[0], shapes = Map.groupBy(meant, c => variant(before, c));
+      const { model } = source, meant = place.on ?? this.copies(key).map(c => c.id), copy = meant[0], shapes = new Map<string, string[]>();
+      for (const c of meant) { const now = variant(before, c), same = shapes.get(now); if (same) same.push(c); else shapes.set(now, [c]); }
       // The file has one of their shapes, and nobody can say which.
       if (shapes.size > 1) throw new Error(`${meant.join(" and ")} do not have the same shape now, so one file can't be for all of them. Say which it is for: ${[...shapes.values()].map(c => "--copy " + c.join(",")).join(", or ")}.`);
       const last = before.at(-1), again = last?.file && String(last.on) === String(place.on) && !last.except;

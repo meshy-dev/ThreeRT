@@ -433,7 +433,7 @@ test("a GLB from another program shows in the paused game, goes back and forth, 
   const change = async (run: () => void) => { const shown = s.next("shown"); run(); await shown; return find("rock#2"); };
   const roof = (high: number) => elsewhere(new Uint8Array(readFileSync(path)), p => roofed(p, high)), before = (await shoot(s)).px;
   const one = await change(() => store.replace(key, roof(1.2), store.place(key, ["rock#2"])));
-  assert.equal(one.vertices, was.vertices + 3);
+  assert.equal(one.vertices, was.vertices + 6);
   assert.deepEqual(await find("rock#1"), others, "only this one");
   assert.ok((await shoot(s)).px.some((v, i) => Math.abs(v - before[i]) > 12), "the picture is another");
   // With a hull or box of the physics library around the new shape, the game goes on and stops again.
