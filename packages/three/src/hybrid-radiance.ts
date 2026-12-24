@@ -276,6 +276,7 @@ fn resolveRadiance(@builtin(global_invocation_id) gid: vec3u) {
   if (ages.x > 120u) {
     radiance.light[i] = vec2u(0);
     radiance.arriving[i] = vec2u(0);
+    radiance.around[i] = vec2u(0);
     radiance.cells[i].direct = vec2u(0);
     radiance.cells[i].ages = 0u;
     radiance.cells[i].shaded = 0u;
