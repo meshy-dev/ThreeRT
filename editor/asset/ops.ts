@@ -551,9 +551,12 @@ export const OPERATIONS: Record<string, Operation> = {
         const { part, primitive, look } = taken, limb = body.limbsOf(part).find(l => l.part.primitive === primitive);
         if (!limb) { warn(`the asset has no part ${part} any more, so that one was left out`); continue; }
         const shape = rehung(taken, limb.part), keys = limb.part.targets.length;
+        // Paint stays on a picture that is another one now. Where there was no picture to paint on, or the whole part had
+        // one colour and has another, the new picture looks as it does in the other program.
+        const anew = !!look?.pictures?.color && (!limb.part.look.textured || !!look.color && !limb.part.color);
         if (shape && shape.targets.length !== keys) warn(`${part} has ${keys || "no"} shape key${keys === 1 ? "" : "s"} in the asset now and had ${shape.targets.length || "none"} when it was taken over, so its shape was left out`);
-        else if (shape) shapes.set(limb, shape); else if (taken.shape) warn(`${part} hangs on bones that the asset does not have any more, so its shape was left out`);
-        if (look) body.paint(limb, coat => { coat.look = { ...coat.look, ...look, ...(look.pictures ? { pictures: { ...coat.look.pictures, ...look.pictures } } : {}) }; });
+        else if (shape) shapes.set(limb, anew ? { ...shape, fade: undefined } : shape); else if (taken.shape) warn(`${part} hangs on bones that the asset does not have any more, so its shape was left out`);
+        if (look) body.paint(limb, coat => { coat.look = { ...coat.look, ...look, ...(look.pictures ? { pictures: { ...coat.look.pictures, ...look.pictures } } : {}) }; if (anew) coat.fade = undefined; });
         if (look?.pictures?.color) repainted.add(limb);
       }
       if (shapes.size) body.replace(shapes, repainted);

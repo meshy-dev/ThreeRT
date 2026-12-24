@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { buildSync } from "esbuild";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -15,6 +15,8 @@ import { Session, type NoteWriter } from "../tool/play.ts";
 import type { Plan } from "../asset/plan.ts";
 import { serveFolder } from "../../cli/src/web.ts";
 import { LINE } from "../game/messages.ts";
+import { checks, dressed, elsewhere, partsOf } from "./samples.ts";
+import { loadModel } from "../asset/model.ts";
 
 const REPO = resolve(import.meta.dirname, "../.."), skip = process.env.THREERT_TEST_CHROME ? false : "THREERT_TEST_CHROME is not set";
 
@@ -123,12 +125,12 @@ async function tab(url: string) {
   await page.goto(url);
   return { page, errors, look: () => page.evaluate(() => (globalThis as any).look()) as Promise<{ frames: number; longest: number; x: number; clicks: number; late: number; now: number }> };
 }
-/** The colours of the canvas at some places in the scene, seen with the game's camera: "red", "grey" or "black". */
+/** The colours of the canvas at some places in the scene, seen with the game's camera: "red", "green", "grey" or "black". */
 const colours = (page: Page, at: [number, number][]) => page.evaluate(at => {
   const { document, innerWidth, innerHeight } = globalThis as any;
   const from = document.querySelector("canvas"), to = Object.assign(document.createElement("canvas"), { width: from.width, height: from.height }).getContext("2d");
   to.drawImage(from, 0, 0);
-  return at.map(([x, y]) => { const [r, g, b] = to.getImageData(Math.round(x * from.width / innerWidth), Math.round(y * from.height / innerHeight), 1, 1).data; return r > 60 && r > 3 * g ? "red" : r > 40 && Math.abs(r - g) < 12 && Math.abs(r - b) < 12 ? "grey" : r + g + b < 30 ? "black" : [r, g, b].join(); });
+  return at.map(([x, y]) => { const [r, g, b] = to.getImageData(Math.round(x * from.width / innerWidth), Math.round(y * from.height / innerHeight), 1, 1).data; return r > 60 && r > 3 * g ? "red" : g > 60 && g > 3 * r ? "green" : r > 40 && Math.abs(r - g) < 12 && Math.abs(r - b) < 12 ? "grey" : r + g + b < 30 ? "black" : [r, g, b].join(); });
 }, at);
 
 test("a page's game is paused, looked at from another side, edited and played on", { skip, timeout: 90000 }, async () => {
@@ -170,6 +172,11 @@ test("a page's game is paused, looked at from another side, edited and played on
   await s.do("undo"); await settled(async () => (await colours(page, body)).join() === "grey,grey,grey", "undone");
   await s.do("redo"); await settled(async () => (await colours(page, body)).join() === "red,red,red", "done again");
 
+  // The first one comes back from another program with a picture on it.
+  const { key } = first, [{ path }] = s.store.export(key!, join(project, "work")).filter(f => f.copies === "all" || f.copies.includes(first.copy!)), out1 = elsewhere(new Uint8Array(readFileSync(path)), p => ({ look: { ...p.look, color: [1, 1, 1] } })), green = checks([20, 220, 20], [20, 200, 20]);
+  s.store.replace(key!, dressed(out1, { [partsOf(loadModel(out1))[0]]: { color: green } }), s.store.place(key!, [first.copy!]));
+  await settled(async () => (await colours(page, body)).join() === "green,red,red", "the picture is on the first post");
+
   await new Promise(r => setTimeout(r, 600));
   const still = await look();
   assert.deepEqual([still.frames, still.x, still.clicks, still.late], [then.frames, then.x, then.clicks, then.late], "the game has seen nothing of the pause");
@@ -178,14 +185,15 @@ test("a page's game is paused, looked at from another side, edited and played on
   const on = await look();
   assert.ok(on.longest < 0.5, `no jump in the game's time: ${on.longest} s`);
   assert.ok(on.x - then.x < 0.2, "the key that was let go in the pause is not held any more");
-  assert.deepEqual(await colours(page, [...body, ...above]), ["red", "red", "red", "black", "black", "red"]);
+  assert.deepEqual(await colours(page, [...body, ...above]), ["green", "red", "red", "black", "black", "red"]);
 
   // Opened again, the game has its edits from the first picture on.
   const again = s.next("ready");
   await page.reload();
   await again;
   await settled(async () => (await look()).frames > 1, "a picture");
-  assert.deepEqual(await colours(page, [...body, ...above]), ["red", "red", "red", "black", "black", "red"]);
+  assert.deepEqual((await colours(page, [...body, ...above])).slice(1), ["red", "red", "black", "black", "red"]);
+  await settled(async () => (await colours(page, body))[0] === "green", "the first post's picture has been read");
   assert.deepEqual(errors, []);
   await page.close();
   s.stop();
@@ -198,7 +206,8 @@ test("a page's game is paused, looked at from another side, edited and played on
   const site = await serveFolder(out), web = await tab(site.url);
   try {
     await settled(async () => (await web.look()).frames > 1, "the published game");
-    assert.deepEqual(await colours(web.page, [...body, ...above]), ["red", "red", "red", "black", "black", "red"]);
+    assert.deepEqual((await colours(web.page, [...body, ...above])).slice(1), ["red", "red", "black", "black", "red"]);
+    await settled(async () => (await colours(web.page, body))[0] === "green", "the picture there");
     assert.equal(await web.page.evaluate(() => { const { document } = globalThis as any; return document.body.innerText.trim() + document.querySelectorAll("body > :not(canvas, script)").length; }), "0");
     assert.deepEqual(web.errors, []);
   } finally { await web.page.close(); await site.close(); }

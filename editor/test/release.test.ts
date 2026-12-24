@@ -7,7 +7,7 @@ import { basename, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { Worker } from "node:worker_threads";
 import { build as bundle } from "esbuild";
-import { bytesOf, elsewhere, roofed } from "./samples.ts";
+import { bytesOf, checks, dressed, elsewhere, roofed } from "./samples.ts";
 import { editsFile, editsLeftOut, editsModule } from "../release/edits.ts";
 import { Store } from "../asset/store.ts";
 import type { Plan } from "../asset/plan.ts";
@@ -33,7 +33,7 @@ before(async () => {
 });
 after(() => rmSync(dir, { recursive: true, force: true }));
 
-const COLORS = ["ff0000", "00ff00", "0000ff", "ffff00", "ff00ff", "00ffff"];
+const PICTURE = checks([220, 30, 30], [30, 30, 220]), COLORS = ["ff0000", "00ff00", "0000ff", "ffff00", "ff00ff", "00ffff"];
 /** Every copy gets a colour of its own, so that a picture tells its number. */
 function saveEdits() {
   edit("assets/rock.glb", [{ op: "scale", height: 1.5 }]);
@@ -42,9 +42,9 @@ function saveEdits() {
   for (const [i, c] of COLORS.entries()) { edit("assets/rock.glb", [{ op: "recolor", color: "#" + c, amount: i === 3 ? 0.5 : 1 }], `rock#${i + 1}`); edit(postKey, [{ op: "recolor", color: "#" + c, amount: 1 }], `Post#${i + 1}`); }
   edit("assets/rock.glb", [{ op: "flatten", where: "top", depth: 0.3 }], "rock#2");
   edit(heldKey, [{ op: "recolor", color: "#123456" }]);
-  // Parts from another program, on one copy and on something that is inside the game's code.
+  // Parts from another program, on one copy and on something that is inside the game's code. That one has a new picture.
   store.replace("assets/rock.glb", elsewhere(bytesOf("rock"), p => ({ ...roofed(p, 0.8), material: -1 })), { on: ["rock#3"] });
-  store.replace(heldKey, elsewhere(new Uint8Array(readFileSync(store.export(heldKey, join(dir, "out"))[0].path)), p => p.name === "Cap" ? roofed(p) : undefined), {});
+  store.replace(heldKey, dressed(elsewhere(new Uint8Array(readFileSync(store.export(heldKey, join(dir, "out"))[0].path)), p => p.name === "Cap" ? roofed(p) : undefined), { Cap: { color: PICTURE } }), {});
 }
 
 /** The game as the live editor shows it, as a build does, and without edits. */
@@ -74,6 +74,9 @@ test("a build shows on every copy what the live game shows, and leaves the game 
   assert.notDeepEqual(built.boxes, plain.boxes, "the colliders follow");
   const shape = (run: any, name: string) => of(run, 6, name).split(" ")[0];
   assert.deepEqual(["rock b", "mushroom"].map(n => shape(built, n) === shape(plain, n)), [false, false], "parts from another program");
+  const pictured = (run: any) => run.draws.map((d: string[], i: number) => d.some(l => l.startsWith("mushroom ") && l.endsWith(`picture of ${PICTURE.length}`)) ? i : -1).filter((i: number) => i >= 0);
+  assert.deepEqual([pictured(built), pictured(plain)], [pictured(live), []]);
+  assert.equal(pictured(built)[0], 1, "a picture from there, once it is read");
   assert.deepEqual(built.draws[70].filter((l: string) => /^(crate|lantern|mirror|draw)/.test(l)), plain.draws[70].filter((l: string) => /^(crate|lantern|mirror|draw)/.test(l)), "nothing else changes");
   assert.deepEqual(built.webgl, built.draws.at(-1).slice(0, 4), "a WebGLRenderer draws the same");
   assert.ok(built.untouched, "the game's clock, timers and frames are its own");

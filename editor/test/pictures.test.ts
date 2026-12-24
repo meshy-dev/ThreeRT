@@ -112,6 +112,19 @@ test("a file holds each picture once, with how it repeats, shifts and is made sm
   assert.ok(glb.json.extensionsUsed!.includes("KHR_texture_transform")); assert.equal(glb.json.images!.length, 3, "the asset has its red one twice");
 });
 
+test("a picture on a part that was only coloured before looks as it does in the other program", () => {
+  const add: Plan["add"] = [{ op: "recolor", color: "#ff0000", part: "Lid" }], white = (bytes: Uint8Array, change = (_: Part): Partial<Part> => ({})) => elsewhere(bytes, p => ({ ...change(p), look: { ...p.look, color: [1, 1, 1] } }));
+  // With the same shape and with another one, on a part without a picture and on one that had another.
+  for (const [asset, change] of [[plain, undefined], [crate, undefined], [crate, roofed], [wooden, undefined], [wooden, roofed]] as const) {
+    const { model, found } = taken(asset, dressed(white(crate, change), { Lid: { color: blue } }), { add, only: "Lid" }), { look, fade, color } = part(model, "Lid");
+    assert.deepEqual([found.changed, look.color, fade, color], [["Lid"], [1, 1, 1], undefined, undefined]);
+    assert.ok(sameBytes((has(part(model, "Lid"), "color") as Picture).bytes, blue));
+  }
+  // With its red left on it, the picture is tinted red there and here.
+  const source = loadModel(crate), red = saveModel(crate, source, evaluate(source, applyPlan([], { add }, partsOf(source))).model), lid = part(taken(crate, dressed(red, { Lid: { color: blue } }), { add }).model, "Lid");
+  assert.deepEqual([lid.look.color, lid.fade], [[1, 0, 0], undefined]);
+});
+
 test("paint over a picture stays a slider when the picture under it is another one", () => {
   const { model, steps, source } = taken(wooden, dressed(wooden, { Lid: { color: blue } }), { add: [{ op: "recolor", color: "#20c040", part: "Lid", where: "top" }] }), lid = part(model, "Lid");
   assert.ok(lid.color && lid.fade && sameBytes((has(lid, "color") as Picture).bytes, blue));

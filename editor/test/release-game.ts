@@ -14,6 +14,8 @@ Object.assign(globals, { self: globals, window: globals, document: window.docume
 performance.now = () => now;
 const said: string[] = [];
 console.log = () => {};
+// Node reads no pictures. These come a moment later, as they do in a browser.
+globals.createImageBitmap = (blob: Blob) => new Promise(done => setImmediate(done, { width: 64, height: 64, size: blob.size, close() {} }));
 console.warn = (...what) => { said.push(what.join(" ")); };
 
 const load = (name: string): Promise<any> => import(name), THREE = await load("three/webgpu"), { GLTFLoader } = await load("three/addons/loaders/GLTFLoader.js"), rapier = await load("@dimforge/rapier3d-compat");
@@ -24,7 +26,7 @@ const log: string[] = [], draws: string[][] = [];
 let seen: string[] = [];
 const sum = (a: any) => a ? createHash("sha256").update(new Uint8Array(a.array.buffer, a.array.byteOffset, a.array.byteLength)).digest("hex").slice(0, 8) : "-";
 const shape = (g: any) => [g.attributes.position, g.attributes.normal, g.attributes.color, g.index].map(sum).join();
-const look = (m: any) => [m.color?.getHexString(), m.roughness, m.metalness, m.emissive?.getHexString(), !!m.vertexColors].join();
+const look = (m: any) => [m.color?.getHexString(), m.roughness, m.metalness, m.emissive?.getHexString(), !!m.vertexColors, ...(m.map ? [`picture of ${m.map.image?.size}`] : [])].join();
 const proto = Object.getPrototypeOf(THREE.WebGPURenderer.prototype), v4 = () => new THREE.Vector4(0, 0, 800, 600);
 Object.assign(proto, {
   render(this: any, root: any, camera: any) {
@@ -126,6 +128,7 @@ for (let i = 0; i < 95; i++) {
   seen = [];
   for (const fn of queue.splice(0)) fn(now);
   draws.push(seen);
+  await new Promise(r => setImmediate(r));
 }
 seen = [];
 if (mode === "build") {

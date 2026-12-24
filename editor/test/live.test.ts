@@ -12,7 +12,7 @@ import { noteWriter } from "../tool/llm.ts";
 import { loadModel } from "../asset/model.ts";
 import { Session, type NoteWriter, type Timing } from "../tool/play.ts";
 import { PLANNED, type Plan } from "../asset/plan.ts";
-import { elsewhere, roofed } from "./samples.ts";
+import { checks, dressed, elsewhere, roofed } from "./samples.ts";
 import type { TestRun } from "../game/messages.ts";
 
 const repo = resolve(import.meta.dirname, "../..");
@@ -446,10 +446,16 @@ test("a GLB from another program shows in the paused game, goes back and forth, 
   assert.equal((await change(() => void s.do("undo"))).position, one.position);
   assert.equal((await change(() => void s.do("undo"))).position, was.position);
   assert.equal((await change(() => void s.do("redo"))).position, one.position);
+  // A picture from there: the rock is red on one side and blue on the other.
+  const picture = checks([230, 20, 20], [20, 20, 230], 16), tones = (px: Uint8Array | number[]) => { let red = 0, blue = 0; for (let i = 0; i < px.length; i += 3) { if (px[i] > 60 && px[i] > 2.5 * px[i + 2]) red++; if (px[i + 2] > 60 && px[i + 2] > 2.5 * px[i]) blue++; } return [red, blue]; };
+  const [bare] = tones((await shoot(s)).px), dyed = async () => { const [red, blue] = tones((await shoot(s)).px); return red > bare + 300 && blue > 200; };
+  await change(() => store.replace(key, dressed(elsewhere(new Uint8Array(readFileSync(path)), p => ({ ...roofed(p, 1.2), look: { ...p.look, color: [1, 1, 1] } })), { Rock: { color: picture } }), store.place(key, ["rock#2"])));
+  await until(s, dyed, "a rock in red and blue");
   await end(s);
   s = await play(yard, {}, undefined, true);
   await drawn(s);
   assert.deepEqual([(await find("rock#2")).position, (await find("rock#2")).index], [one.position, one.index]);
+  await until(s, dyed, "the same after a restart");
   await end(s);
 });
 

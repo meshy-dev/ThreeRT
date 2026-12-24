@@ -83,9 +83,9 @@ and the builds work with it as with any other, and later notes and sliders go on
 - **What is taken over**: the surface of every part that is another one now, the colours of its vertices, the numbers of
   its material (colour, shine, metal, glow) and its pictures (colour, shine and metal, bumps, shade, glow). Vertices in
   another order are no change, and neither is a picture that was only saved again: the two are compared by what they
-  show ([likeness.ts](tool/likeness.ts)). Another transparency is not taken over yet, and the answer says so. Pictures have to be
-  inside the GLB, as PNG, JPEG, WebP or AVIF. Others are left out with a warning, such as KTX2 and those in files of
-  their own.
+  show ([likeness.ts](tool/likeness.ts)). Another transparency is not taken over yet, and the answer says so. Pictures
+  have to be inside the GLB, as PNG, JPEG, WebP or AVIF. Others are left out with a warning, such as KTX2 and those in
+  files of their own.
 - **What stays**: a part that the other program has not changed keeps following the sliders of the steps before. On a
   changed one those are baked in, and their sliders go, except for colours that nobody has touched there. Nodes,
   animations and whatever else is in the asset's own file stay as they are, so a program that drops them does no harm.
@@ -117,7 +117,8 @@ takes the same projects as the browser page above. A Vite project is built by it
 code, with the colliders that follow them. It adds the lists of operations and the code that applies them
 ([player.ts](release/player.ts), about 100 kB before compression), and nothing of the editor: no panel, no pause, no rewritten
 clock. The GLB files stay the originals. The edits go on at the first picture, as in the live tool, because the game's
-own set-up code may measure its models. In the sample that takes about 40 ms once, and 0.1 ms per frame.
+own set-up code may measure its models. In the sample that takes about 40 ms once, and 0.1 ms per frame. An object with a
+new picture from another program shows as it was for a few frames, until that picture has been decoded.
 
 `--no-edits` leaves them out. A project without edits gets the same build as ever. An edit list that can't be read or
 applied stops the build. `threert bundle`, `package` and the Android and iOS builds don't have the edits yet and say so.
@@ -151,15 +152,16 @@ had.
   had. Buffers that an edit leaves alone are shared, and an edit of the look alone leaves the geometry as it is. Lines
   and points made from an object's shape get the new one too. Only the first paint on objects without vertex colours, and
   the first picture on those without one, need a new shader, which takes about half a second once in a session. The
-  pictures of a step are read first ([textures.ts](game/textures.ts)), and then go on together with its shape. No edit is written to the
-  game's materials: the edited look is put on while a picture is drawn and taken off again. A hit flash or a flicker
-  that the game puts on a material therefore still shows, and a material shared with other objects stays as it is.
-  An animated object that is scaled keeps its skeleton: the scale sits above the top bones, in the game and in the saved
+  pictures of a step are read first ([textures.ts](game/textures.ts)), and then go on together with its shape. No edit
+  is written to the game's materials: the edited look is put on while a picture is drawn and taken off again. A hit
+  flash or a flicker that the game puts on a material therefore still shows, and a material shared with other objects
+  stays as it is. An animated object that is scaled keeps its skeleton: the scale sits above the top bones, in the game and in the saved
   GLB, and the clip plays on. The new shape is worked out once for all copies, and the colours for each look among
   them, the clicked one's first. While a slider is dragged the others follow when there is time.
 - **Colour** ([fade.ts](game/fade.ts)). Where an object's colours come from a picture, or from a colour of each instance, new
-  paint takes over the hue, and light and dark stay: the grain of the wood shows on. The game's own shader stays, with a
-  few lines added around the place where it reads the colours.
+  paint takes over the hue, and light and dark stay: the grain of the wood shows on. Paint on some areas stays there
+  when another program puts a new picture under it. The game's own shader stays, with a few lines added around the place
+  where it reads the colours.
 - **Colliders** ([physics.ts](game/physics.ts)). Rapier colliders that were made from an object's surface or box follow its
   new shape once a slider is let go. The body keeps its place and speed. New colliders, and sizes that the game sets
   later, are fitted to the edit within three frames.
