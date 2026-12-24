@@ -579,8 +579,9 @@ impl Preview<'_> {
         self.cursor = None;
         self.buttons = 0;
         self.last = None;
-        // (It hears at once if it cannot be seen.)
+        // (It hears at once if it cannot be seen, or has not the focus.)
         self.hidden = false;
+        self.focused = true;
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.hud.restart().map_err(|e| e.to_string())?;
         Ok(())
