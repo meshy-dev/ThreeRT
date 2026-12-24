@@ -4,7 +4,7 @@
 // There is one page in an application: every address on its own origin is that page, as on a server of a
 // single-page application. It tells them apart by the query and the fragment.
 import { DOMExceptionImpl as DOMException, Event, type EventTarget } from "./events.ts";
-import { URL } from "./web.ts";
+import { pack, unpack, URL } from "./web.ts";
 
 interface Entry {
   url: string;
@@ -23,11 +23,16 @@ interface Visit {
 }
 
 const sys = __native.sys;
-const visit: Visit = __boot.visit ? JSON.parse(__boot.visit)
+// (A state is any value `structuredClone` takes, and goes from page to page packed.)
+const visit: Visit = __boot.visit ? JSON.parse(__boot.visit, (key, value) => key === "state" ? unpack(value) : value)
   : { entries: [{ url: __boot.url, state: null, document: 0, referrer: "" }], at: 0, type: "navigate", items: [] };
 let { entries, at } = visit;
 let current = new URL(entries[at].url);
 let next: (() => Pick<Visit, "entries" | "at" | "type">) | undefined;
+/** Where in the history `next` goes, if it only moves there. */
+let bound: Entry | undefined;
+/** The page is being told that it goes. What it asks for then is not done. */
+let leaving = false;
 let page: EventTarget;
 
 export const navigationType = visit.type;
@@ -66,14 +71,18 @@ function resolve(to: unknown, what: string) {
 }
 
 /** Asks the host for the next page. It comes after this turn, and the last to ask has it. */
-function load(then: NonNullable<typeof next>) {
+function load(then: NonNullable<typeof next>, to?: Entry) {
+  if (leaving) return;
   if (!sys.navigate) {
     console.warn("This host cannot load the page again");
     return;
   }
   // (There is nobody here to ask whether to stay.)
+  leaving = true;
   page.dispatchEvent(new Event("beforeunload", { cancelable: true }));
+  leaving = false;
   next = then;
+  bound = to;
   sys.navigate();
 }
 const reload = () => load(() => ({ entries: swapped({ referrer: bare(current.href) }), at, type: "reload" }));
@@ -140,14 +149,17 @@ export const location = {
 function traverse(by: number) {
   if (!by) return reload();
   setTimeout(() => {
-    const to = entries[at + by];
-    if (!to) return;
+    // A move goes on from where the one before it leads. Any other navigation has precedence.
+    if (next && !bound) return;
+    const place = (bound ? entries.indexOf(bound) : at) + by, to = entries[place];
+    if (!to || to === entries[at]) return;
     if (to.document !== entries[at].document) {
-      load(() => ({ entries, at: at + by, type: "back_forward" }));
+      // (The page can still write to its history. An entry that is gone by then leads nowhere.)
+      load(() => ({ entries, at: entries.includes(to) ? entries.indexOf(to) : at, type: "back_forward" }), to);
       return;
     }
     const from = current.href;
-    at += by;
+    at = place;
     current = new URL(to.url);
     arrive(from);
   }, 0);
@@ -178,9 +190,11 @@ export const history = {
 
 /** The page goes, and says so: many games save their progress then. Returns what the next one starts from. */
 export function unload(hide: () => void) {
+  leaving = true;
   if (!next) page.dispatchEvent(new Event("beforeunload", { cancelable: true }));
   page.dispatchEvent(new PageTransitionEvent("pagehide"));
   hide();
   page.dispatchEvent(new Event("unload"));
-  return JSON.stringify({ ...(next?.() ?? { entries, at, type: "reload" }), items: [...sessionItems] } satisfies Visit);
+  const visit: Visit = { ...(next?.() ?? { entries, at, type: "reload" }), items: [...sessionItems] };
+  return JSON.stringify({ ...visit, entries: visit.entries.map(e => ({ ...e, state: pack(e.state) })) });
 }

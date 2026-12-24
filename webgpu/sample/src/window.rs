@@ -565,7 +565,6 @@ impl Preview<'_> {
     /// the full screen, the pointer and the controllers, which are for the player to give again.
     fn next_page(&mut self) -> Result<(), String> {
         self.release_pointer_lock();
-        self.leave_fullscreen();
         let visit = leave(self.ctx);
         webgpu::wait_present();
         self.live = None;
@@ -647,6 +646,17 @@ impl Preview<'_> {
         self.release_pointer_lock();
         self.cursor = None;
         self.window_event_js("blur", &[]);
+    }
+
+    /// The page looks after what it was given: an element it took out holds neither the screen nor the pointer.
+    fn check_page(&self) {
+        let c = self.ctx;
+        let check = self.sys.get(c, "check");
+        if check.is_function(c)
+            && let Err(e) = c.call(check, Some(self.sys), &[])
+        {
+            eprintln!("[hybrid] page check: {e}");
+        }
     }
 
     /// Tells the page when its window can no longer be seen, and when it can again.
@@ -1003,9 +1013,6 @@ impl Preview<'_> {
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Occluded(covered) => self.covered = covered,
-            WindowEvent::Focused(true) => {
-                self.minimized = self.window.as_ref().is_some_and(|w| w.is_minimized() == Some(true));
-            }
             // The keys that were down as the focus came or went. In browsers a page hears of keys as they move.
             WindowEvent::KeyboardInput { is_synthetic: true, .. } => {}
             WindowEvent::ModifiersChanged(mods) if self.user_entry => {
@@ -1117,9 +1124,8 @@ impl Preview<'_> {
                 let size = self.resized.unwrap_or(self.viewport).size;
                 self.resized = Some(Viewport { size, scale: page_scale(self.opts, scale_factor) });
             }
-            WindowEvent::Resized(size) if size.width == 0 || size.height == 0 => self.minimized = true,
-            WindowEvent::Resized(size) => {
-                self.minimized = false;
+            // (A minimised window can have no size.)
+            WindowEvent::Resized(size) if size.width != 0 && size.height != 0 => {
                 let scale = self.resized.unwrap_or(self.viewport).scale;
                 self.resized = Some(Viewport { size, scale });
             }
@@ -1155,21 +1161,26 @@ impl Preview<'_> {
             el.exit();
             return;
         }
-        if self.page.navigate.take()
-            && let Err(e) = self.next_page()
-        {
-            self.fail(el, &e);
-            return;
-        }
         if let Err(e) = self.sync_size() {
             self.fail(el, &e);
             return;
         }
         if self.user_entry {
+            self.check_page();
             self.sync_fullscreen();
+        }
+        // (The next page starts with the size it will have.)
+        if self.page.navigate.get() && self.windowed() {
+            self.page.navigate.set(false);
+            if let Err(e) = self.next_page() {
+                self.fail(el, &e);
+                return;
+            }
         }
         self.sync_pointer_lock();
         self.sync_gamepads();
+        // (Asked for, since no event says so on every system.)
+        self.minimized = self.window.as_ref().is_some_and(|w| w.is_minimized() == Some(true));
         // As in browsers, a page loses the focus before it is hidden, and has it again after it is seen.
         if self.focused {
             self.sync_focus();

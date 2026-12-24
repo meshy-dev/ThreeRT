@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { runInNewContext } from "node:vm";
+import { runInContext, runInNewContext } from "node:vm";
 import { buildSync } from "esbuild";
 import { PerspectiveCamera } from "three";
 import { PointerLockControls } from "three/addons/controls/PointerLockControls.js";
@@ -129,7 +129,7 @@ test("a HUD button can lock the canvas, which receives clicks and wheel until Es
     }
     if (reason === "removed") {
       canvas.remove();
-      sys.hudFlush(80, false);
+      sys.check();
     }
     assert.equal(doc.pointerLockElement, null);
   }
@@ -273,7 +273,7 @@ test("an element fills the screen once the window does, and Escape or the page e
   await window(true, 1920);
   await done("request game", "resize game 1920", "fullscreenchange game game 1920");
   game.remove();
-  sys.hudFlush(80, false);
+  sys.check();
   assert.deepEqual(asked, [true, false]);
   await window(false, 800);
   await done("resize null 800", "fullscreenchange document null 800");
@@ -585,6 +585,41 @@ test("a page that loads again goes on where the one before it stopped", async ()
   next = g.__rt.unload();
   ({ g, doc, here, type } = visit(next));
   assert.deepEqual([here(), type(), doc.referrer], ["/ui/index.html?last=1 null 4", "back_forward", "http://localhost/ui/index.html?q=2"]);
+
+  // Moves add up, and lead to an entry, not to a place. A page that goes cannot go elsewhere.
+  const go = (act: () => void) => {
+    act();
+    later(g);
+    next = g.__rt.unload();
+    ({ g, doc, here, type } = visit(next));
+    return [g.location.search, g.history.length, type()].join(" ");
+  };
+  for (const to of ["?b", "?c", "?d"]) go(() => { g.location.href = to; });
+  assert.equal(go(() => { g.history.back(); g.history.back(); }), "?b 6 back_forward");
+  assert.equal(go(() => { g.history.go(2); g.history.back(); }), "?c 6 back_forward");
+  assert.equal(go(() => { g.history.forward(); }), "?d 6 back_forward");
+  assert.equal(go(() => { g.history.back(); g.history.forward(); }), "?c 6 back_forward");
+  assert.equal(go(() => { g.history.back(); setTimeout(() => {}); later(g); g.history.pushState(1, "", "?p"); }), "?b 6 back_forward");
+  assert.equal(go(() => { g.history.forward(); g.history.forward(); }), "?p 6 back_forward");
+  assert.equal(go(() => { g.location.href = "?z"; g.history.back(); }), "?z 7 navigate");
+  log.length = 0;
+  assert.equal(go(() => {
+    for (const goes of ["beforeunload", "pagehide"]) g.addEventListener(goes, () => { g.location.href = "?other"; });
+    g.location.href = "?y";
+  }), "?y 8 navigate");
+  assert.equal(log.filter(line => line.startsWith("beforeunload")).length, 1);
+
+  // A state is any value that can be cloned.
+  const state = runInContext(`(() => {
+    const it = new Map([[1, new Date(5)], ["list", [undefined, null, 10n, NaN, /x/gi, new Set(["ö"])]]]);
+    return it.set("me", it).set("view", new Float32Array([1.5, 2]));
+  })()`, g);
+  go(() => { g.history.replaceState(state, ""); g.location.reload(); });
+  const kept = g.history.state, list = kept.get("list");
+  assert.ok(kept instanceof runInContext("Map", g) && kept.get("me") === kept);
+  assert.equal(kept.get(1).getTime(), 5);
+  assert.deepEqual([list.length, list[0], list[1], list[2], list[3], String(list[4]), [...list[5]]], [6, undefined, null, 10n, NaN, "/x/gi", ["ö"]]);
+  assert.deepEqual([...kept.get("view")], [1.5, 2]);
 
   asked = log.length = 0;
   g.location.assign("https://example.com/");
