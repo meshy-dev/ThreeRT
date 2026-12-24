@@ -9,7 +9,7 @@ import { physicalProperties, propertyFloats } from "../src/hybrid-physical.ts";
 import { MaterialLights } from "../src/hybrid-lights.ts";
 import { HybridInspector } from "../src/hybrid-diagnostics.ts";
 import { BounceMaterials } from "../src/hybrid-bounce.ts";
-import { MotionTable } from "../src/hybrid-temporal.ts";
+import { MotionTable } from "../src/hybrid-motion.ts";
 import { compileParticles } from "../src/hybrid-particles.ts";
 import { compileVolume } from "../src/hybrid-volumes.ts";
 import { Line2 } from "three/addons/lines/webgpu/Line2.js";

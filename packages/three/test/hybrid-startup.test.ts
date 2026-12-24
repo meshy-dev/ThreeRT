@@ -3,21 +3,22 @@ import test from "node:test";
 import { planRayGrid } from "../src/hybrid-options.ts";
 import * as THREE from "three/webgpu";
 import { VisibilityPipelines, type Entry } from "../src/hybrid-pipelines.ts";
+import type { EffectShader } from "../src/hybrid-view-shaders.ts";
 import { HitTextures } from "../src/hybrid-surface.ts";
 import { BounceMaterials } from "../src/hybrid-bounce.ts";
-import { visibilityWGSL } from "../src/hybrid-visibility.ts";
 import { ViewParams } from "../src/hybrid-view.ts";
+import { shadersOf } from "./view-program.ts";
 
 Object.assign(globalThis, { GPUShaderStage: { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 } });
 /** A shader that has nothing but its name and its entry points. */
 const program = (name: string, ...others: Entry[]) => {
-  const entries: Entry[] = ["main", ...others];
-  return { entries, code: `// ${name}\n` + entries.map(entry => `@compute @workgroup_size(1) fn ${entry}() {}`).join("\n") };
+  const entries: Entry[] = ["traceShadows", ...others];
+  return [{ label: "ThreeRT test", entries, code: `// ${name}\n` + entries.map(entry => `@compute @workgroup_size(1) fn ${entry}() {}`).join("\n") }];
 };
 const nameOf = ({ code }: { code: string }) => /\/\/ (.*)/.exec(code)![1];
 const layouts = { createBindGroupLayout: () => ({}), createPipelineLayout: () => ({}) };
 
-test("split visibility waits for both entries and restores them together when switching views", async () => {
+test("a view waits for all of its entries and restores them together when switching views", async () => {
   const jobs = new Map<string, () => void>();
   const device = {
     ...layouts,
@@ -31,14 +32,14 @@ test("split visibility waits for both entries and restores them together when sw
   const unexpected = () => assert.fail("regenerated a pending or cached pipeline");
   assert.equal(cache.defer("split", split), "pipeline-compiling");
   const ready = cache.compileAsync("split", unexpected);
-  jobs.get("main")!();
+  jobs.get("traceShadows")!();
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(cache.defer("split", unexpected), "pipeline-compiling");
   jobs.get("indirectLight")!();
   await ready;
   const first = cache.use("split", unexpected);
   assert.equal(first.source, "compileAsync");
-  assert.deepEqual(first.batch.main.pipeline(device), { entryPoint: "main" });
+  assert.deepEqual(first.batch.traceShadows.pipeline(device), { entryPoint: "traceShadows" });
   assert.deepEqual(first.batch.indirectLight?.pipeline(device), { entryPoint: "indirectLight" });
   assert.equal(cache.use("other", () => program("other")).batch.indirectLight, undefined);
   const restored = cache.use("split", unexpected);
@@ -48,32 +49,69 @@ test("split visibility waits for both entries and restores them together when sw
   cache.dispose();
 });
 
-test("split rays use the same sampling budgets and record diagnostic atomics once", () => {
-  const options = {
-    bounce: "// secondary lighting",
-    sampling: "adaptive" as const,
+test("a view that changes one effect keeps the shaders and pipelines of the others", async () => {
+  const modules: string[] = [], pipelines: string[] = [];
+  const device = {
+    ...layouts,
+    createShaderModule: (shader: { code: string }) => { modules.push(nameOf(shader)); return {}; },
+    createComputePipeline: ({ compute }: GPUComputePipelineDescriptor) => { pipelines.push(compute.entryPoint!); return {}; },
+    createComputePipelineAsync: async ({ compute }: GPUComputePipelineDescriptor) => { pipelines.push(compute.entryPoint!); return {}; },
+  } as unknown as GPUDevice;
+  const effect = (name: string, entry: Entry): EffectShader =>
+    ({ label: "ThreeRT " + name, code: `// ${name}\nfn ${entry}() {}`, entries: [entry] });
+  const view = (...rays: string[]) => () => [effect("shadows", "traceShadows"), ...rays.map(name => effect(name, "indirectLight"))];
+  const cache = new VisibilityPipelines(device);
+  const first = cache.use("first", view("soft")).batch;
+  const second = cache.use("second", view("sharp")).batch;
+  assert.equal(second.traceShadows, first.traceShadows);
+  assert.notEqual(second.indirectLight, first.indirectLight);
+  await cache.compileAsync("third", view());
+  assert.equal(cache.use("third", view()).batch.traceShadows, first.traceShadows);
+  assert.deepEqual(modules, ["shadows", "soft", "sharp"]);
+  assert.deepEqual(pipelines, ["traceShadows", "indirectLight", "indirectLight"]);
+  cache.dispose();
+});
+
+test("every effect has its own rays and targets, and counts its rays once", () => {
+  const shaders = shadersOf({
+    paths: () => "// secondary lighting",
+    sampling: "adaptive",
     counters: { sampling: true },
-    temporal: true,
+    motion: true,
+    occlusion: true,
     colored: true,
     origins: true,
     grid: planRayGrid({ rayScale: 0.5 }),
-  };
-  const single = visibilityWGSL("", options);
-  const split = visibilityWGSL("", { ...options, split: true });
-  const direct = split.slice(split.indexOf("fn main("), split.indexOf("fn indirectLight("));
-  const indirect = split.slice(split.indexOf("fn indirectLight("), split.indexOf("fn resolve("));
-  assert.doesNotMatch(single, /fn indirectLight\(/);
-  assert.match(direct, /textureStore\(chroma/);
-  assert.match(direct, /textureLoad\(shadowDelta/);
-  assert.doesNotMatch(direct, /radiance|diffuseOut|specularOut/);
-  assert.match(indirect, /textureDimensions\(diffuseOut\)/);
-  assert.match(indirect, /textureStore\(specularOut/);
-  assert.doesNotMatch(indirect, /chroma|shadowDelta|ambient\(|textureStore\(visibility/);
-  for (const code of [direct, indirect]) assert.match(code, /sampleCountsFor\(limits, flags\)/);
-  // Only the pass that traces the reflections knows how wide they are, so it counts its own rays.
-  assert.doesNotMatch(direct, /atomicAdd\(.*(counts|limits)\.[yz]/);
-  assert.doesNotMatch(indirect, /atomicAdd\(.*(counts|limits)\.x/);
-  assert.deepEqual(split.match(/atomicAdd\(.*\);/g), single.match(/atomicAdd\(.*\);/g));
+  });
+  const { shadows, occlusion, "receiver rays": rays, ...others } = shaders;
+  assert.match(shadows, /textureStore\(chroma/);
+  assert.match(shadows, /textureLoad\(shadowDelta/);
+  assert.doesNotMatch(shadows, /diffuseOut|specularOut|fn ambient\(/);
+  assert.match(rays, /textureDimensions\(diffuseOut\)/);
+  assert.match(rays, /textureStore\(specularOut/);
+  assert.doesNotMatch(rays, /chroma|shadowDelta|fn ambient\(|textureStore\(visibility/);
+  assert.match(occlusion, /fn ambient\(/);
+  assert.doesNotMatch(occlusion, /chroma|diffuseOut|lightVisibility/);
+  for (const [code, budget] of [[shadows, "shadowCount"], [occlusion, "occlusionCount"], [rays, "diffuseCount"], [rays, "reflectionCount"]])
+    assert.match(code, new RegExp(`let \\w+ = ${budget}\\(\\w+(\\.\\w+)?, flags`));
+  const counted = (code: string) => [...code.matchAll(/atomicAdd\(&rayCounts\[(\d+)/g)].map(match => match[1]);
+  const all = [shadows, occlusion, rays].flatMap(counted);
+  assert.equal(new Set(all).size, all.length);
+  assert.ok(all.length > 8);
+  for (const code of Object.values(others)) assert.deepEqual(counted(code), []);
+});
+
+test("the pass that visits every cell counts the receivers, whichever effect has the finest grid", () => {
+  for (let mask = 0; mask < 8; mask++) {
+    const scale = (bit: number) => mask & bit ? 0.5 : 1;
+    const grid = planRayGrid({ shadowRayScale: scale(1), diffuseRayScale: scale(2), reflectionRayScale: scale(4) });
+    const { shadows, "receiver rays": rays } = shadersOf({
+      paths: () => "// secondary lighting", sampling: "adaptive", counters: { sampling: true }, motion: true, grid,
+    });
+    const counts = (code: string) => Number(/&rayCounts\[10\]/.test(code)) + Number(/&rayCounts\[11\]/.test(code));
+    const everywhere = grid.shadow === grid.dispatch;
+    assert.deepEqual([counts(shadows), counts(rays)], everywhere ? [2, 0] : [0, 2], `grids ${mask}`);
+  }
 });
 
 test("continuous rendering coalesces changed and pending variants and keeps the prepared scene", async () => {
@@ -215,7 +253,7 @@ test("secondary filters change bindings without duplicating the material graph o
     texture.magFilter = THREE.NearestFilter;
     texture.minFilter = THREE.NearestMipmapLinearFilter;
     const first = step(),
-      code = hits.code,
+      code = hits.paths!("receivers"),
       version = textures.version;
     assert.deepEqual(first, { magFilter: "nearest", minFilter: "nearest", mipmapFilter: "linear" });
     assert.equal(step(), first);
@@ -223,8 +261,8 @@ test("secondary filters change bindings without duplicating the material graph o
     texture.minFilter = THREE.LinearMipmapNearestFilter;
     assert.deepEqual(step(), { magFilter: "nearest", minFilter: "linear", mipmapFilter: "nearest" });
     assert.ok(textures.version > version);
-    assert.equal(hits.code, code);
-    assert.equal(code.match(/incoming\(origin,/g)?.length, 1);
+    assert.equal(hits.paths!("receivers"), code);
+    assert.equal(code.match(/ surface\(h\.input,/g)?.length, 1);
     assert.match(code, /textureSampleLevel\(image0, filter0/);
     const maps = Array.from({ length: 12 }, () => texture.clone());
     const variant = (n: number) => {
@@ -238,7 +276,7 @@ test("secondary filters change bindings without duplicating the material graph o
       assert.equal(textures.copies, 0);
       assert.equal(list.length, 1 + 2 * textures.bindings);
       assert.ok(list.every(Boolean));
-      return hits.code;
+      return hits.paths!("receivers");
     };
     assert.equal(variant(12), variant(11));
     assert.equal(variant(9), variant(12));

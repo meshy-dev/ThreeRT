@@ -6,7 +6,7 @@ import { attributeBuffer, flow, prepareNodeState, type Context, type Draw, type 
 import { MeshletTables, MeshletVelocity, MeshletView, meshletPipeline } from "./hybrid-meshlet.ts";
 import { context, mrt, uniform } from "three/tsl";
 import type { ReflectionDebugView } from "./hybrid-reflection-debug.ts";
-import { visibilityWGSL } from "./hybrid-visibility.ts";
+import { viewShaders } from "./hybrid-view-shaders.ts";
 import { Light as SceneLight, shadowLightCapacity, ViewParams, writeCamera, writeSettings } from "./hybrid-view.ts";
 import { HitQueue } from "./hybrid-hit-queue.ts";
 import { CoverageRepair } from "./hybrid-coverage.ts";
@@ -23,7 +23,7 @@ import { ViewRecording } from "./hybrid-recording.ts";
 import { reportBuilds, reportMaterials, reportSizes } from "./hybrid-report.ts";
 import { SpecularAA } from "./hybrid-specular-aa.ts";
 import { VisibilityPipelines, type Batch } from "./hybrid-pipelines.ts";
-import { lightSource, reportVariant, variantKey, visibilityEntries, visibilityVariant, type VariantSetup, type VisibilityVariant } from "./hybrid-variant.ts";
+import { lightSource, reportVariant, variantKey, visibilityVariant, type VariantSetup, type VisibilityVariant } from "./hybrid-variant.ts";
 import { TemporalFilter } from "./hybrid-temporal.ts";
 import { directionalSky, skyOccluder } from "./hybrid-sky-motion.ts";
 import { meteredGain } from "./hybrid-exposure.ts";
@@ -201,7 +201,7 @@ export class VisibilityPass {
       if (options.screenProbes !== false && this.diffuseRays) this.probes = new ScreenProbes(device);
       if (this.temporal) this.bounce.emissions = new EmissionHistory();
       if (options.radianceCache !== false) this.radiance = new RadianceCache(device);
-      if (options.materialBinning !== false && options.splitVisibility !== false)
+      if (options.materialBinning !== false)
         this.queue = new HitQueue(device, this.diffuseRays + params.reflectionRays, options.materialBinBudgetMiB);
       this.outputs.push(new THREE.StorageTexture(), new THREE.StorageTexture());
       this.outputs[1].type = this.outputs[2].type = THREE.HalfFloatType;
@@ -244,7 +244,6 @@ export class VisibilityPass {
       emitterFeedback: !!this.emitters?.feedback,
       coverageRepair: !!this.repair,
       cutouts: !!this.cutouts,
-      splitVisibility: options.splitVisibility,
     };
     const { lightWriter } = this.hits;
     if (options.nearLights) this.loops = new LightLoops(renderer, this.graph, lightWriter);
@@ -314,7 +313,6 @@ export class VisibilityPass {
     // A view that waits for a program differs from the current one by its materials alone.
     if (!reusePipeline) this.current = { switches, variant, dispatch: hits.dispatch };
     stats.pipelineSource = source;
-    stats.visibilityPasses = batch.indirectLight ? 2 : 1;
     return batch;
   }
 
@@ -348,24 +346,17 @@ export class VisibilityPass {
     });
     reportVariant(stats, variant);
     const switches = variantKey(variant);
-    const code = () => {
-      const program = (cutouts?: "find" | "test") => visibilityWGSL(this.rays.library, {
-        ...variant,
-        bounce: hits.code,
-        coverage: hits.coverage,
-        temporal: !!this.temporal,
-        grid: this.samplingPlan.grid,
-        reflection: this.reflections?.mode,
-        counters: this.probe,
-        radianceLibrary: variant.radianceCache ? this.rays.radianceLibrary : undefined,
-        cutouts,
-      });
-      return {
-        code: program(variant.cutoutPass ? "find" : undefined),
-        cutouts: variant.cutoutPass ? program("test") : undefined,
-        entries: visibilityEntries(variant, this.samplingPlan),
-      };
-    };
+    const code = () => viewShaders({
+      ...variant,
+      library: this.rays.library,
+      radianceLibrary: this.rays.radianceLibrary,
+      grid: this.samplingPlan.grid,
+      bounces: Math.max(1, this.samplingPlan.bounces),
+      motion: !!this.temporal,
+      coverage: hits.coverage,
+      paths: hits.paths,
+      counters: this.probe,
+    }, this.samplingPlan);
     return { key: switches + "|" + hits.shaderKey, switches, variant, code };
   }
 
@@ -768,7 +759,7 @@ export class VisibilityPass {
       params, scene, camera, renderer.getRenderTarget(),
       lights.length > 3 ? lights.slice(0, 3) : lights,
       this.bounce ? hits.sceneLights : candidates.length ? candidates : lights,
-      hits.emissions?.finish() ?? false, this.surfaceContext.standard ? this.sky : undefined, plan, lightSource(this.current!.variant, !!hits.code)
+      hits.emissions?.finish() ?? false, this.surfaceContext.standard ? this.sky : undefined, plan, lightSource(this.current!.variant, !!hits.paths)
     ) ?? 0;
     stats.localMotionRegions = this.temporal?.movingRegions ?? 0;
     stats.localLightRegions = params.regionCount - stats.localMotionRegions;
@@ -861,8 +852,15 @@ export class VisibilityPass {
       coverageList: receivers, rayCounts, radiance: cache, ...probes,
     };
 
-    view.dispatch(batch.main, rays, rayWidth, rayHeight);
-    if (cutouts) cutouts.trace(graph, receivers!, rays, batch.testCutouts);
+    // The shadows take the occlusion of the same cells along, which has rays of its own.
+    const occlusion = (name: string, width: number, height: number): Resources => {
+      const open = batch.traceOcclusion && graph.createTexture({ name, width, height, format: "r32float" });
+      return { occlusionOut: open, occlusionIn: open };
+    };
+    const direct = { ...rays, ...occlusion("traced occlusion", rayWidth, rayHeight) };
+    if (batch.traceOcclusion) view.dispatch(batch.traceOcclusion, direct, rayWidth, rayHeight);
+    view.dispatch(batch.traceShadows, direct, rayWidth, rayHeight);
+    if (cutouts) cutouts.trace(graph, receivers!, direct, batch.testCutouts);
     if (batch.occlude) Object.assign(expansion, this.interleaved.record(view, rays));
     if (batch.traceHits) this.queue!.record(graph, batch, rays, this.hits.slots, stats);
     else {
@@ -874,7 +872,8 @@ export class VisibilityPass {
     this.panes.filter(view, rays);
     if (resolve) view.dispatch(resolve, { raw: traced[0], diffuseIn: traced[1], specularIn: traced[2], ...rays, ...expansion }, width, height);
     // The sparse pass does not write the half-rate fog and thin-reflection targets.
-    repair?.trace(graph, receivers!, { ...rays, ...expansion }, batch.main, batch.indirectLight);
+    repair?.trace(graph, receivers!, { ...rays, ...expansion, ...occlusion("repaired occlusion", width, height) },
+      batch.traceOcclusion, batch.traceShadows, batch.indirectLight);
     if (targets !== outputs)
       temporal!.accumulate(graph, batch.accumulate!, batch.filterReflections, { ...surfaces, wideIn: expansion.wideIn }, motion!, targets, outputs);
     stats.reflectionDenoisingBytes = temporal?.reflectionBytes ?? 0;

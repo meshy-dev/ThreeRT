@@ -14,7 +14,7 @@ import {
 } from "./hybrid-receiver.ts";
 import { surfaceLayout } from "./hybrid-gbuffer.ts";
 import type { SpecularAA } from "./hybrid-specular-aa.ts";
-import type { MotionTable } from "./hybrid-temporal.ts";
+import type { MotionTable } from "./hybrid-motion.ts";
 import { flow, type Builder, type Context } from "./three-compat.ts";
 
 type Entry = {

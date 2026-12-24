@@ -38,6 +38,18 @@ fn packMoments(m: ReflectionMoments) -> u32 {
 }
 `;
 
+export const lightRangeWGSL = /* wgsl */ `
+// Average light in a compressed range, where one bright ray cannot outweigh
+// all the others. A strength of one maps the brightest displayed white to a
+// half. Keep the hue, and the sign of a correction to the environment.
+fn compressLight(value: vec3f, strength: f32) -> vec3f {
+  return value/(1.0+strength*dot(abs(value),vec3f(0.2126,0.7152,0.0722)));
+}
+fn expandLight(value: vec3f, strength: f32) -> vec3f {
+  return value/max(1e-3,1.0-strength*dot(abs(value),vec3f(0.2126,0.7152,0.0722)));
+}
+`;
+
 export const reflectionWeights = /* wgsl */ `
 // Keep a faster log-energy estimate even when local motion has shortened
 // the normal window to four frames. Subtracting the two weighted means
@@ -64,16 +76,6 @@ fn reflectionStability(speed: f32) -> f32 {
   return 1.0-smoothstep(0.2,5.0,speed);
 }
 
-// Average light in a compressed range, where one bright ray cannot outweigh
-// all the others. A strength of one maps the brightest displayed white to a
-// half. Keep the hue, and the sign of a correction to the environment.
-fn compressLight(value: vec3f, strength: f32) -> vec3f {
-  return value/(1.0+strength*dot(abs(value),vec3f(0.2126,0.7152,0.0722)));
-}
-fn expandLight(value: vec3f, strength: f32) -> vec3f {
-  return value/max(1e-3,1.0-strength*dot(abs(value),vec3f(0.2126,0.7152,0.0722)));
-}
-
 // Four changes projected onto the centre's colour shift. Subtract one
 // estimated standard error of the mean. A single extreme change then has
 // no evidence of coherent motion. Neighbours cannot justify a larger
@@ -93,6 +95,7 @@ fn reflectionBaseWeight(count: f32, reconstructed: bool, stable: f32, supported:
 
 export const reflectionTemporal = /* wgsl */ `
 ${reflectionMoments}
+${lightRangeWGSL}
 ${reflectionWeights}
 @group(0) var oldMoments: texture_2d<u32>;
 @group(0) var newMoments: texture_storage_2d<r32uint,write>;

@@ -2,8 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import * as T from "three/webgpu";
 import { HitMedia } from "../src/hybrid-media.ts";
-import { visibilityWGSL } from "../src/hybrid-visibility.ts";
 import { ViewParams } from "../src/hybrid-view.ts";
+import { shadersOf } from "./view-program.ts";
 
 test("optional fog scattering only applies to exponential fog, within its range", () => {
   const media=new HitMedia(),scene=new T.Scene();
@@ -41,11 +41,11 @@ test("optional fog scattering only applies to exponential fog, within its range"
   assert.equal(params.fogDensity,0);
 });
 
-test("a split trace evaluates scattering only on its primary visibility pass",()=>{
-  const plain=visibilityWGSL("");
-  assert.ok(!plain.includes("cameraScattering"));
-  const wgsl=visibilityWGSL("",{bounce:"// indirect",split:true,extraShadows:true,scattering:true});
-  assert.match(wgsl,/lightVisibility\(eye\+t\*ray,incoming,lampDistance\(d,lamp.radius,vec2f\(0\)\),casterMask\)/);
-  assert.equal(wgsl.split("textureStore(scattered,").length,2);
-  assert.ok(!wgsl.slice(wgsl.indexOf("fn indirectLight(")).includes("textureStore(scattered,"));
+test("only the shadow pass evaluates scattering",()=>{
+  assert.ok(!shadersOf().shadows.includes("cameraScattering"));
+  const {shadows,...others}=shadersOf({paths:()=>"// indirect",extraShadows:true,scattering:true});
+  assert.match(shadows,/lightVisibility\(eye\+t\*ray,incoming,lampDistance\(d,lamp.radius,vec2f\(0\)\),casterMask\)/);
+  assert.equal(shadows.split("textureStore(scattered,").length,2);
+  assert.ok(others["receiver rays"]);
+  for(const code of Object.values(others)) assert.ok(!code.includes("scattered"));
 });

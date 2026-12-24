@@ -1,7 +1,7 @@
 /// <reference types="@webgpu/types" />
 import { reflectionAngular } from "../../packages/three/src/hybrid-history.ts";
 import { reflectionPdfWGSL } from "../../packages/three/src/hybrid-emitter-sampling.ts";
-import { reflectionMoments, reflectionWeights } from "../../packages/three/src/hybrid-reflection-filter.ts";
+import { lightRangeWGSL, reflectionMoments, reflectionWeights } from "../../packages/three/src/hybrid-reflection-filter.ts";
 import { RenderGraph } from "../../packages/three/src/hybrid-graph.ts";
 import { TemporalUpscale } from "../../packages/three/src/hybrid-upscale.ts";
 import type { ViewTiming } from "../../packages/three/src/hybrid-resolution.ts";
@@ -12,6 +12,7 @@ declare const __native: { sys: { exit(code: number): void } };
 async function checkReflectionWeights(device: GPUDevice, read: GPUBuffer) {
   const module = device.createShaderModule({ code: `
 ${reflectionMoments}
+${lightRangeWGSL}
 ${reflectionWeights}
 ${reflectionPdfWGSL}
 ${reflectionAngular}

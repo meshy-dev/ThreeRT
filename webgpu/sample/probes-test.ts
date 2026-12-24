@@ -112,7 +112,6 @@ async function main() {
   view.pass.dispose();
 
   for (const [name, options] of Object.entries<HybridOptions>({
-    split: { splitVisibility: true },
     sorted: { materialBinning: true },
     half: { rayScale: 0.5, coverageRepair: true },
     adaptive: { raySampling: "adaptive" },

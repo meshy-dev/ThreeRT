@@ -1,7 +1,12 @@
 /// <reference types="@webgpu/types" />
+import { raysWGSL, shadowQuery } from "./hybrid-alpha.ts";
+import { counterWGSL } from "./hybrid-counters.ts";
 import type { RenderGraph, Resources } from "./hybrid-graph.ts";
 import type { HybridStats } from "./hybrid-options.ts";
+import { pixelsWGSL } from "./hybrid-pixels.ts";
+import { radianceWGSL } from "./hybrid-radiance.ts";
 import type { Kernel } from "./hybrid-shader.ts";
+import type { ViewProgram } from "./hybrid-variant.ts";
 import { WorldProbes, worldBytes, worldLevels, worldSteps, worldTraceWGSL, worldWGSL } from "./hybrid-world-probes.ts";
 
 // Diffuse light from probes on the visible surfaces. A probe stands on one
@@ -94,7 +99,8 @@ export class ScreenProbes {
   }
 }
 
-export const probeWGSL = worldWGSL + /* wgsl */ `
+/** The light of the probes at a pixel, for whoever takes it. */
+export const probeLookupWGSL = /* wgsl */ `
 struct Probe {
   // A negative depth means that nothing here takes light.
   position: vec3f, depth: f32,
@@ -222,6 +228,97 @@ fn probeAddedWeight(p: vec2f, at: Probe, other: Probe) -> vec2f {
   return exp2(vec2f(1.0, 0.1) * PROBE_DEPTH_WEIGHT * gap * gap) * corner;
 }
 
+struct ProbeSet { index: vec4u, weights: vec4f }
+fn probesAround(p: vec2i, at: Probe, size: vec2u) -> ProbeSet {
+  // Move the lookup by up to a probe, on the same plane. The history averages the grid away.
+  let width = mix(1.0, 0.5, saturate((at.depth - 5.0) / 5.0));
+  let shift = (progressivePoint(0u, 1u, vec2u(p), 45u) * 2.0 - 1.0) * ${spacing}.0 * width;
+  let moved = vec2i(clamp(vec2f(p) + shift, vec2f(0), vec2f(size) - 1.0));
+  var offset = vec2f(0);
+  let z = textureLoad(depth, moved, 0);
+  if (z < 1.0) {
+    let gap = dot(unproject(moved, size, z).xyz - at.position, at.normal) / at.depth;
+    if (exp2(-1e6 * gap * gap) > 0.01) { offset = shift; }
+  }
+  let corners = probeCorners(vec2f(p), offset, at, size);
+  let grid = probeGrid();
+  var weights = corners.weights;
+  var fallback = corners.fallback;
+  var index: vec4u;
+  for (var i = 0u; i < 4u; i++) {
+    let corner = corners.tile + vec2u(i & 1u, i >> 1u);
+    let tile = corner.y * grid.x + corner.x;
+    index[i] = tile;
+    if (weights[i] >= PROBE_LEAST) { continue; }
+    for (var k = 0u; k < atomicLoad(&probeTable.slots[tile].added); k++) {
+      let other = probeTable.slots[tile].list[k];
+      let w = probeAddedWeight(vec2f(p), at, probeTable.slots[other].probes[probeNow()]);
+      if (w.x > weights[i]) { weights[i] = w.x; fallback[i] = w.y; index[i] = other; }
+    }
+  }
+  if (dot(weights, vec4f(1)) < PROBE_LEAST) { weights = fallback; }
+  let total = dot(weights, vec4f(1));
+  return ProbeSet(index, select(vec4f(0), weights / max(total, PROBE_LEAST), total >= PROBE_LEAST));
+}
+fn probeIrradiance(probes: ProbeSet, n: vec3f) -> vec3f {
+  let lobe = probeLobe(n);
+  let a = vec4f(lobe[0], lobe[1], lobe[2], lobe[3]);
+  let b = vec4f(lobe[4], lobe[5], lobe[6], lobe[7]);
+  var light = vec3f(0);
+  for (var i = 0u; i < 4u; i++) {
+    if (probes.weights[i] <= 0.0) { continue; }
+    let at = probes.index[i];
+    var sum = probeTable.slots[at].sums[6].rgb * lobe[8];
+    for (var c = 0u; c < 3u; c++) { sum[c] += dot(probeTable.slots[at].sums[2u * c], a) + dot(probeTable.slots[at].sums[2u * c + 1u], b); }
+    light += sum * probes.weights[i];
+  }
+  return max(vec3f(0), 4.0 * PI * light);
+}
+fn probeLight(probes: ProbeSet, d: vec3f) -> vec3f {
+  let at = probeCoordinate(d) * ${resolution}.0 - 0.5;
+  let base = vec2i(floor(at));
+  let t = at - floor(at);
+  var light = vec3f(0);
+  for (var k = 0u; k < 4u; k++) {
+    let corner = vec2u(k & 1u, k >> 1u);
+    let area = select(1.0 - t.x, t.x, corner.x == 1u) * select(1.0 - t.y, t.y, corner.y == 1u);
+    let texel = probeWrap(base + vec2i(corner), ${resolution});
+    for (var i = 0u; i < 4u; i++) {
+      if (probes.weights[i] <= 0.0) { continue; }
+      light += halves(probeTable.slots[probes.index[i]].kept[probeNow()][texel]).rgb * area * probes.weights[i];
+    }
+  }
+  return light;
+}
+// A rough reflection has the light of the probes. Rays take over from here to a smoother surface.
+fn probeShare(rough: f32) -> f32 { return 1.0 - saturate((0.4 - rough) * 10.0); }
+fn probeGloss(p: vec2i, probes: ProbeSet, at: Probe, lobe: vec4f, irradiance: vec3f) -> vec3f {
+  let even = saturate((lobe.w - 0.7) * 10.0);
+  if (even >= 1.0) { return irradiance / PI; }
+  let rough = max(lobe.w, 0.2);
+  let a = rough * rough;
+  let view = normalize(params.eye - at.position * params.perspective);
+  let n = select(at.normal, lobe.xyz, dot(view, lobe.xyz) > 0.0);
+  let frame = basis(n);
+  let nv = clamp(dot(n, view), 1e-4, 1.0);
+  let seed = probeNoise(vec3u(vec2u(p), params.frame % 8u));
+  var sum = vec4f(0);
+  for (var i = 0u; i < 4u; i++) {
+    let u = probeSequence(i, 4u, seed);
+    let h = sample_vndf(view, frame, a, u.x, (u.y - 0.5) * 0.9 + 0.5);
+    let d = reflect(-view, h);
+    let nl = dot(n, d);
+    if (nl <= 0.0) { continue; }
+    let w = 2.0 * (nv + sqrt(mix(nv * nv, 1.0, a * a))) * nl * vis_smith_joint_approx(a * a, nv, nl);
+    let light = probeLight(probes, d);
+    sum += vec4f(light / (1.0 + probeLuminance(light)), 1.0) * w;
+  }
+  let light = sum.rgb / max(sum.w, 1e-6);
+  return mix(light / max(1e-3, 1.0 - probeLuminance(light)), irradiance / PI, even);
+}
+`;
+
+const passesWGSL = /* wgsl */ `
 @compute @workgroup_size(64)
 fn placeProbes(@builtin(global_invocation_id) id: vec3u) {
   let size = textureDimensions(depth);
@@ -397,97 +494,9 @@ fn sumProbes(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_inde
   probeTable.slots[group.x].sums[6] = vec4f(probeSums[8], 0.0);
 }
 
-struct ProbeSet { index: vec4u, weights: vec4f }
-fn probesAround(p: vec2i, at: Probe, size: vec2u) -> ProbeSet {
-  // Move the lookup by up to a probe, on the same plane. The history averages the grid away.
-  let width = mix(1.0, 0.5, saturate((at.depth - 5.0) / 5.0));
-  let shift = (progressivePoint(0u, 1u, vec2u(p), 45u) * 2.0 - 1.0) * ${spacing}.0 * width;
-  let moved = vec2i(clamp(vec2f(p) + shift, vec2f(0), vec2f(size) - 1.0));
-  var offset = vec2f(0);
-  let z = textureLoad(depth, moved, 0);
-  if (z < 1.0) {
-    let gap = dot(unproject(moved, size, z).xyz - at.position, at.normal) / at.depth;
-    if (exp2(-1e6 * gap * gap) > 0.01) { offset = shift; }
-  }
-  let corners = probeCorners(vec2f(p), offset, at, size);
-  let grid = probeGrid();
-  var weights = corners.weights;
-  var fallback = corners.fallback;
-  var index: vec4u;
-  for (var i = 0u; i < 4u; i++) {
-    let corner = corners.tile + vec2u(i & 1u, i >> 1u);
-    let tile = corner.y * grid.x + corner.x;
-    index[i] = tile;
-    if (weights[i] >= PROBE_LEAST) { continue; }
-    for (var k = 0u; k < atomicLoad(&probeTable.slots[tile].added); k++) {
-      let other = probeTable.slots[tile].list[k];
-      let w = probeAddedWeight(vec2f(p), at, probeTable.slots[other].probes[probeNow()]);
-      if (w.x > weights[i]) { weights[i] = w.x; fallback[i] = w.y; index[i] = other; }
-    }
-  }
-  if (dot(weights, vec4f(1)) < PROBE_LEAST) { weights = fallback; }
-  let total = dot(weights, vec4f(1));
-  return ProbeSet(index, select(vec4f(0), weights / max(total, PROBE_LEAST), total >= PROBE_LEAST));
-}
-fn probeIrradiance(probes: ProbeSet, n: vec3f) -> vec3f {
-  let lobe = probeLobe(n);
-  let a = vec4f(lobe[0], lobe[1], lobe[2], lobe[3]);
-  let b = vec4f(lobe[4], lobe[5], lobe[6], lobe[7]);
-  var light = vec3f(0);
-  for (var i = 0u; i < 4u; i++) {
-    if (probes.weights[i] <= 0.0) { continue; }
-    let at = probes.index[i];
-    var sum = probeTable.slots[at].sums[6].rgb * lobe[8];
-    for (var c = 0u; c < 3u; c++) { sum[c] += dot(probeTable.slots[at].sums[2u * c], a) + dot(probeTable.slots[at].sums[2u * c + 1u], b); }
-    light += sum * probes.weights[i];
-  }
-  return max(vec3f(0), 4.0 * PI * light);
-}
-fn probeLight(probes: ProbeSet, d: vec3f) -> vec3f {
-  let at = probeCoordinate(d) * ${resolution}.0 - 0.5;
-  let base = vec2i(floor(at));
-  let t = at - floor(at);
-  var light = vec3f(0);
-  for (var k = 0u; k < 4u; k++) {
-    let corner = vec2u(k & 1u, k >> 1u);
-    let area = select(1.0 - t.x, t.x, corner.x == 1u) * select(1.0 - t.y, t.y, corner.y == 1u);
-    let texel = probeWrap(base + vec2i(corner), ${resolution});
-    for (var i = 0u; i < 4u; i++) {
-      if (probes.weights[i] <= 0.0) { continue; }
-      light += halves(probeTable.slots[probes.index[i]].kept[probeNow()][texel]).rgb * area * probes.weights[i];
-    }
-  }
-  return light;
-}
-// A rough reflection has the light of the probes. Rays take over from here to a smoother surface.
-fn probeShare(rough: f32) -> f32 { return 1.0 - saturate((0.4 - rough) * 10.0); }
-fn probeGloss(p: vec2i, probes: ProbeSet, at: Probe, lobe: vec4f, irradiance: vec3f) -> vec3f {
-  let even = saturate((lobe.w - 0.7) * 10.0);
-  if (even >= 1.0) { return irradiance / PI; }
-  let rough = max(lobe.w, 0.2);
-  let a = rough * rough;
-  let view = normalize(params.eye - at.position * params.perspective);
-  let n = select(at.normal, lobe.xyz, dot(view, lobe.xyz) > 0.0);
-  let frame = basis(n);
-  let nv = clamp(dot(n, view), 1e-4, 1.0);
-  let seed = probeNoise(vec3u(vec2u(p), params.frame % 8u));
-  var sum = vec4f(0);
-  for (var i = 0u; i < 4u; i++) {
-    let u = probeSequence(i, 4u, seed);
-    let h = sample_vndf(view, frame, a, u.x, (u.y - 0.5) * 0.9 + 0.5);
-    let d = reflect(-view, h);
-    let nl = dot(n, d);
-    if (nl <= 0.0) { continue; }
-    let w = 2.0 * (nv + sqrt(mix(nv * nv, 1.0, a * a))) * nl * vis_smith_joint_approx(a * a, nv, nl);
-    let light = probeLight(probes, d);
-    sum += vec4f(light / (1.0 + probeLuminance(light)), 1.0) * w;
-  }
-  let light = sum.rgb / max(sum.w, 1e-6);
-  return mix(light / max(1e-3, 1.0 - probeLuminance(light)), irradiance / PI, even);
-}
 `;
 
-export const probeTraceWGSL = worldTraceWGSL + /* wgsl */ `
+const traceWGSL = /* wgsl */ `
 // The brightest light of one ray, as bright as ten on the screen.
 fn probeCeiling() -> f32 {
   let gain = unpack2x16float(params.meteredExposure.x).x;
@@ -577,7 +586,7 @@ fn traceProbes(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
     pathStart = probe.position;
     pathLevel = worldLevel(probe.position);
     pathReach = select(0.0, worldReach(pathLevel), pathLevel < ${worldLevels}u);
-    let hit = cellRay(probe.position + probe.normal * receiverBias(world, probe.normal, size), d);
+    let hit = incoming(probe.position + probe.normal * receiverBias(world, probe.normal, size), d, 1u, false);
     let far = select(hit.w, select(pathBeyond, PROBE_FAR, pathBeyond <= 0.0), hit.w <= 0.0);
     var light = select(vec3f(0), hit.rgb, all(hit.rgb >= vec3f(0))) * select(0.25, 1.0, whole);
     let ceiling = probeCeiling();
@@ -604,4 +613,17 @@ fn traceProbes(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
   }
   probeTable.slots[group.x].traced[lane] = pack(result);
 }
+`;
+
+/** The probes on the screen and in the world: where they stand, their rays, and what they share of their light. */
+export const probeRaysWGSL = (view: ViewProgram) => /* wgsl */ `
+${raysWGSL(view.paths!("probes"), shadowQuery(!!view.coverage, view.tinted))}
+${pixelsWGSL(view)}
+${view.counters ? counterWGSL : ""}
+${radianceWGSL(view)}
+${probeLookupWGSL}
+${worldWGSL}
+${worldTraceWGSL}
+${passesWGSL}
+${traceWGSL}
 `;

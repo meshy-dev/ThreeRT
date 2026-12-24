@@ -1,9 +1,8 @@
 import type { BounceMaterials } from "./hybrid-bounce.ts";
-import { effectiveSampling, type HybridStats, type planSampling } from "./hybrid-options.ts";
+import type { RayProbe } from "./hybrid-counters.ts";
+import { effectiveSampling, type HybridStats, type planSampling, type RayGrid } from "./hybrid-options.ts";
 import { supportsEmitterFeedback } from "./hybrid-emitter-feedback.ts";
-import { hitEntries, type Entry } from "./hybrid-pipelines.ts";
-import { probeBuffers, probeEntries } from "./hybrid-probes.ts";
-import { radianceEntries } from "./hybrid-radiance.ts";
+import { probeBuffers } from "./hybrid-probes.ts";
 import type { RaySampling } from "./hybrid-sampling.ts";
 
 /** The switches of the visibility shaders. Together they are the key of a view's program, the options that its text
@@ -22,8 +21,6 @@ export interface VisibilityVariant {
   coverageRepair: boolean;
   /** Signals with a ray for each pixel also go through the spatial filter. */
   filterFull: boolean;
-  /** The indirect light has a dispatch of its own. */
-  split: boolean;
   /** The hits wait in a queue and are shaded by material. */
   materialBinning: boolean;
   /** Reflections follow the normal map and the roughness of each pixel. */
@@ -40,11 +37,33 @@ export interface VisibilityVariant {
   origins: boolean;
   /** Vertices bring their own motion. */
   deformed: boolean;
+  /** Ambient occlusion with rays in every shadow cell. */
+  occlusion: boolean;
+  /** Ambient occlusion with rays in a few cells, which the resolve spreads. */
   interleavedAO: boolean;
   /** The interleaved ray also brings light back. */
   interleavedGI: boolean;
   /** Cut-outs are tested in a second dispatch. */
   cutoutPass: boolean;
+}
+
+/** Whose light a path brings, which decides what it asks of the radiance cache. The receivers can also queue their hits. */
+export type PathUse = "receivers" | "queue" | "cells" | "probes";
+
+/** What the shaders of a view are written from. Each of them is a program of its own, for one effect. */
+export interface ViewProgram extends VisibilityVariant {
+  /** The functions that the path tracer has too, and those of its radiance cache. */
+  library: string;
+  radianceLibrary: string;
+  grid: RayGrid;
+  bounces: number;
+  /** The motion of every pixel is known. */
+  motion: boolean;
+  /** The test of cut-outs and layers in the way of a ray, or nothing where all is solid. */
+  coverage: string;
+  /** The same test and the shading of what a ray hits, where there is indirect light. */
+  paths?: (use: PathUse) => string;
+  counters?: Pick<RayProbe, "sampling">;
 }
 
 /** What a renderer has been set up with. */
@@ -58,13 +77,11 @@ export interface VariantSetup {
   emitterFeedback: boolean;
   coverageRepair: boolean;
   cutouts: boolean;
-  splitVisibility?: boolean;
 }
 
 /** What a view brings with it. */
 export interface VariantView {
-  hits: Pick<BounceMaterials, "code" | "coverage" | "separateCoverage" | "materialBinning" | "tintedShadows" |
-    "sharesRadiance" | "usesProbes" | "media">;
+  hits: Pick<BounceMaterials, "paths" | "coverage" | "materialBinning" | "tintedShadows" | "sharesRadiance" | "usesProbes" | "media">;
   /** Storage buffers of the rays, before any of the optional ones. */
   buffers: number;
   /** A display provider denoises. */
@@ -83,7 +100,7 @@ export interface VariantView {
 /** Each switch with all that it needs. One that would make no difference stays off, so that equal programs share a key. */
 export function visibilityVariant(setup: VariantSetup, view: VariantView): VisibilityVariant {
   const { limits, plan } = setup, { hits, history, lights } = view;
-  const indirect = !!hits.code;
+  const indirect = !!hits.paths;
   const { materialBinning, sharesRadiance: radianceCache, usesProbes: probes, tintedShadows: tinted } = hits;
   const extraShadows = lights > 3, colored = extraShadows || (tinted && lights > 0);
   const buffers = view.buffers + Number(radianceCache) + probeBuffers * Number(probes);
@@ -91,6 +108,7 @@ export function visibilityVariant(setup: VariantSetup, view: VariantView): Visib
   // The interleaved rays are worth a dispatch where only the shadows are traced besides.
   const interleavedGI = plan.interleavedGI && !indirect && history && view.sky;
   const interleavedAO = interleavedGI || (plan.interleavedAO && !indirect && history && setup.occlusion);
+  const occlusion = setup.occlusion && !interleavedAO;
   return {
     sampling: effectiveSampling(plan.requested, history),
     radianceCache,
@@ -103,7 +121,6 @@ export function visibilityVariant(setup: VariantSetup, view: VariantView): Visib
     coverageRepair,
     // Whatever has full detail goes to a joint provider as it was traced.
     filterFull: plan.filter !== "off" && !(view.joint && plan.grid.mixed),
-    split: indirect && (materialBinning || (setup.splitVisibility ?? hits.separateCoverage)),
     materialBinning,
     guide: view.guide && indirect,
     thinReflections: view.thinReflections && indirect,
@@ -113,33 +130,15 @@ export function visibilityVariant(setup: VariantSetup, view: VariantView): Visib
     extraShadows,
     origins: view.origins,
     deformed: view.deformed,
+    occlusion,
     interleavedAO,
     interleavedGI,
-    // The interleaved occlusion rays skip cut-outs. Rays of the direct pass would have to agree between its two halves.
-    cutoutPass: setup.cutouts && !!hits.coverage && !indirect && !tinted && (interleavedAO || !setup.occlusion),
+    cutoutPass: setup.cutouts && !!hits.coverage && !indirect && !tinted,
   };
 }
 
 export function variantKey(variant: VisibilityVariant) {
   return Object.values(variant).map(value => typeof value === "boolean" ? Number(value) : value).join("");
-}
-
-/** The entry points that a variant runs. */
-export function visibilityEntries(variant: VisibilityVariant, { resolve, motion, accumulate }: VariantSetup["plan"]): Entry[] {
-  const entries: Entry[] = ["main"];
-  if (resolve) entries.push("resolve");
-  if (motion) entries.push("reproject");
-  if (accumulate) entries.push("accumulate");
-  if (variant.radianceCache) entries.push(...radianceEntries);
-  if (variant.probes) entries.push(...probeEntries);
-  if (variant.interleavedAO) entries.push("occlude");
-  if (variant.interleavedGI) entries.push("widenRows", "widenColumns");
-  if (variant.reflectionDenoising) entries.push("filterReflections");
-  if (variant.thinReflections && resolve) entries.push("thinHorizontal", "thinVertical");
-  // Queue the expensive indirect entry last.
-  if (variant.materialBinning) entries.push(...hitEntries);
-  if (variant.split) entries.push("indirectLight");
-  return entries;
 }
 
 /** The parts of a variant that say how its light is made. Light that was made in another way is no history for it. */

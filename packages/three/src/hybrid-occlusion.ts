@@ -1,4 +1,76 @@
 /// <reference types="@webgpu/types" />
+import type * as THREE from "three/webgpu";
+import { raysWGSL, shadowMaskWGSL, traceQuery } from "./hybrid-alpha.ts";
+import { counterWGSL } from "./hybrid-counters.ts";
+import { cellTraces, cellWGSL, coverageWGSL } from "./hybrid-coverage.ts";
+import { gradientWGSL } from "./hybrid-environment.ts";
+import type { Handle, RenderGraph } from "./hybrid-graph.ts";
+import { pixelsWGSL } from "./hybrid-pixels.ts";
+import { rayBudget, tally } from "./hybrid-sampling.ts";
+import { Shader } from "./hybrid-shader.ts";
+import { rayOriginWGSL } from "./hybrid-shadows.ts";
+import type { ViewProgram } from "./hybrid-variant.ts";
+
+const SKY_WIDTH = 64, SKY_HEIGHT = 32;
+
+// The part of the hemisphere above a point that is open, up to the radius of the occlusion.
+const ambientWGSL = (query: string) => /* wgsl */ `
+fn ambient(origin: vec3f, normal: vec3f, cell: vec2u, count: u32) -> f32 {
+  if (count == 0u) { return 1.0; }
+  let frame = basis(normal);
+  var hits = 0.0;
+  for (var i = 0u; i < count; i++) {
+    let xy = disk(i, count, cell, 3u);
+    let d = frame * vec3f(xy, sqrt(max(0.0, 1.0 - dot(xy, xy))));
+    var query: ray_query;
+    ${query}
+    let hit = rayQueryGetCommittedIntersection(&query);
+    if (hit.kind != 0u) {
+      hits += 1.0 - smoothstep(0.0, params.occlusionRadius, hit.t);
+    }
+  }
+  return 1.0 - params.occlusionStrength * hits / f32(count);
+}
+`;
+const ambientQuery = (candidates: boolean) => traceQuery("query", "2u", "params.occlusionRadius", "d", candidates);
+
+/** Ambient occlusion with rays in every shadow cell. The shadow pass takes the result along, so that both are filtered
+ * together. */
+export function occlusionWGSL(view: ViewProgram) {
+  const { coverage, counters, coverageRepair, origins, sampling, grid } = view;
+  const counted = !!counters?.sampling;
+  return /* wgsl */ `
+${raysWGSL(coverage, "")}
+${pixelsWGSL(view)}
+${counters ? counterWGSL : ""}
+${coverageRepair ? coverageWGSL : ""}
+${rayOriginWGSL(origins)}
+${ambientWGSL(ambientQuery(!!coverage))}
+@group(0) var occlusionOut: texture_storage_2d<r32float, write>;
+
+@compute @workgroup_size(8, 8)
+fn traceOcclusion(@builtin(global_invocation_id) thread: vec3u) {
+  let size = textureDimensions(depth);
+  ${cellWGSL("occlusionOut", view)}
+  if (!${cellTraces(view, grid.shadow)}) { return; }
+  let z = textureLoad(depth, pixel, 0);
+  let material = receiver(pixel);
+  var open = 1.0;
+  if (z < 1.0 && material.w >= 0.0) {
+    let world = unproject(pixel, size, z);
+    let normal = normalize(material.xyz);
+    let origin = rayOrigin(pixel, size, z, world.xyz, normal, receiverBias(world, normal, size));
+    ${sampling === "adaptive" ? "let flags = u32(textureLoad(velocity,pixel,0).w);" : ""}
+    let count = ${rayBudget(sampling, "occlusion", "params.occlusionSamples")};
+    ${tally(counted, "aoRays", "count")}
+    ${tally(counted, "aoLimit", "params.occlusionSamples")}
+    open = ambient(origin, normal, id.xy / u32(shadowStride / stride), count);
+  }
+  textureStore(occlusionOut, id.xy, vec4f(open));
+}
+`;
+}
+
 // Ambient occlusion and one bounce of light at a fraction of the rays. Each
 // frame samples one pixel of every 4×4 block, in a dispatch of its own: rays
 // spread one to a 2×2 block inside the shadow dispatch would cost as much as a
@@ -11,24 +83,23 @@
 // had there, with its texture, lamps and shadows. For the rest it takes a grey
 // wall under the sun and the sky. No material code is needed, which is what
 // makes indirect light slow on a mobile GPU.
-import type * as THREE from "three/webgpu";
-import type { Handle, RenderGraph } from "./hybrid-graph.ts";
-import { Shader } from "./hybrid-shader.ts";
-
-const SKY_WIDTH = 64, SKY_HEIGHT = 32;
 
 // Pixel of a 4×4 block: the 2×2 block turns every frame, the pixel inside it
 // once more every four frames, so sixteen frames visit all of them.
-export const occlusionWGSL = (light: boolean) => /* wgsl */ `
-@group(0) var occlusionOut: texture_storage_2d<rgba32float, write>;
+const sparseGridWGSL = /* wgsl */ `
 @group(0) var occlusionIn: texture_2d<f32>;
-${light ? `
-@group(0) var bounceOut: texture_storage_2d<rgba16float, write>;
-@group(0) var diffuseOut: texture_storage_2d<rgba16float, write>;
-@group(0) var diffuseIn: texture_2d<f32>;
-@group(0) var previousColor: texture_2d<f32>;
+fn occlusionPixel(cell: vec2i, size: vec2u) -> vec2i {
+  let turn = params.frame;
+  let block = 0x9cu >> (2u * (turn & 3u));
+  let inner = 0x9cu >> (2u * (((turn >> 2u) + turn) & 3u));
+  let offset = vec2i(vec2u(block, block >> 1u) & vec2u(1u)) * 2 + vec2i(vec2u(inner, inner >> 1u) & vec2u(1u));
+  return min(cell * 4 + offset, vec2i(size) - 1);
+}
+`;
+// The sky and the rays that the interleaved light leaves to its filters.
+const sparseLightWGSL = /* wgsl */ `
 @group(0) var skyMap: texture_2d<f32>;
-
+${gradientWGSL}
 fn skyAt(d: vec3f) -> vec3f {
   let l = params.environmentRotation * d;
   let uv = vec2f(atan2(l.z, l.x) / (2.0 * PI) + 0.5, asin(clamp(l.y, -1.0, 1.0)) / PI + 0.5);
@@ -50,6 +121,23 @@ fn unpackRay(w: f32) -> vec4f {
   if (d.z < 0.0) { d = vec3f((1.0 - abs(d.yx)) * select(vec2f(-1), vec2f(1), d.xy >= vec2f(0)), d.z); }
   return vec4f(normalize(d), f32(bits >> 22u));
 }
+`;
+
+export function sparseOcclusionWGSL(view: ViewProgram) {
+  const light = view.interleavedGI;
+  // With a pass for cut-outs their test stays out of this one. Their share of the occlusion is not worth it.
+  const ambient = view.cutoutPass ? `rayQueryInitialize(&query, scene, RayDesc(0x80u, 2u, 0.0, params.occlusionRadius, origin, d));
+    rayQueryProceed(&query);` : ambientQuery(!!view.coverage);
+  return /* wgsl */ `
+${raysWGSL(light || view.cutoutPass ? "" : view.coverage, "")}
+${pixelsWGSL(view)}
+${sparseGridWGSL}
+@group(0) var occlusionOut: texture_storage_2d<rgba32float, write>;
+${light ? `${sparseLightWGSL}
+@group(0) var bounceOut: texture_storage_2d<rgba16float, write>;
+@group(0) var diffuseIn: texture_2d<f32>;
+@group(0) var previousColor: texture_2d<f32>;
+${shadowMaskWGSL}
 
 // What the last frame showed of a point, or a negative alpha.
 fn seenBefore(point: vec3f) -> vec4f {
@@ -90,15 +178,7 @@ fn bounced(point: vec3f, d: vec3f) -> vec3f {
   }
   return 0.3 / PI * light;
 }
-` : ""}
-fn occlusionPixel(cell: vec2i, size: vec2u) -> vec2i {
-  let turn = params.frame;
-  let block = 0x9cu >> (2u * (turn & 3u));
-  let inner = 0x9cu >> (2u * (((turn >> 2u) + turn) & 3u));
-  let offset = vec2i(vec2u(block, block >> 1u) & vec2u(1u)) * 2 + vec2i(vec2u(inner, inner >> 1u) & vec2u(1u));
-  return min(cell * 4 + offset, vec2i(size) - 1);
-}
-
+` : ambientWGSL(ambient)}
 // xyz = the point in the world, w = its visibility or its ray, or -1 for the sky.
 @compute @workgroup_size(8, 8)
 fn occlude(@builtin(global_invocation_id) id: vec3u) {
@@ -136,7 +216,6 @@ ${light ? `
 // The light around a sample, from about a hundred rays that landed on the same surface: along the rows of the grid,
 // then along its columns. Nine rays are enough for a pixel that has seen sixteen frames. One that has just come into
 // the picture takes this, or a single bright ray would be a square on a dark wall. rgb = light, a = share of sky.
-@group(0) var wideIn: texture_2d<f32>;
 fn widen(cell: vec2i, axis: vec2i, first: bool) -> vec4f {
   let here = textureLoad(occlusionIn, cell, 0);
   if (here.w < 0.0) { return vec4f(0); }
@@ -172,6 +251,12 @@ fn widenColumns(@builtin(global_invocation_id) id: vec3u) {
   textureStore(bounceOut, id.xy, widen(vec2i(id.xy), vec2i(0, 1), false));
 }` : ""}
 `;
+}
+
+/** What the resolve needs to read these rays. */
+export const sparseTapsWGSL = (light: boolean) => sparseGridWGSL + (light ? sparseLightWGSL + /* wgsl */ `
+@group(0) var wideIn: texture_2d<f32>;
+` : "");
 
 // In the resolve, at pixel p with its position and normal: the nearest nine
 // samples, weighted by their distance on the screen and to the local plane.

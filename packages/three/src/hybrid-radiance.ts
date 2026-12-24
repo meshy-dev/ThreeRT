@@ -1,8 +1,12 @@
 /// <reference types="@webgpu/types" />
-import { record } from "./hybrid-counters.ts";
+import { raysWGSL, shadowQuery } from "./hybrid-alpha.ts";
+import { counterWGSL, record } from "./hybrid-counters.ts";
 import type { Handle, RenderGraph, Resources } from "./hybrid-graph.ts";
 import type { HybridStats } from "./hybrid-options.ts";
+import { pixelsWGSL } from "./hybrid-pixels.ts";
+import { tally } from "./hybrid-sampling.ts";
 import type { Kernel } from "./hybrid-shader.ts";
+import type { ViewProgram } from "./hybrid-variant.ts";
 
 // Volume textures end at 68. The vertex motion texture occupies 72.
 
@@ -95,7 +99,10 @@ export class RadianceCache {
 // the indirect light that arrives there, from a second and wider cell.
 // Only the passes after tracing write light. Claiming an empty cell
 // during tracing is safe because every empty cell has zero confidence.
-export const radianceWGSL = (counted = false) => /* wgsl */ `
+export const radianceWGSL = ({ radianceLibrary, counters }: ViewProgram) => {
+  const counted = !!counters?.sampling;
+  return /* wgsl */ `
+${radianceLibrary}
 struct RadianceCell {
   // A point on the surface, and the level of the cell with the marks below and
   // the lights of the surface.
@@ -189,9 +196,6 @@ fn gatherWidth(p: vec3f) -> f32 {
   return max(cellWidth(p), max(0.1 * view, min(0.14, 0.17 * view)));
 }
 
-fn halves(v: vec2u) -> vec4f { return vec4f(unpack2x16float(v.x), unpack2x16float(v.y)); }
-fn pack(v: vec4f) -> vec2u { return vec2u(pack2x16float(v.xy), pack2x16float(v.zw)); }
-
 fn radianceSlot(p: vec3f, n: vec3f, level: i32, claim: bool) -> u32 {
   let voxel = radiance_voxel(p, n, level);
   let key = radiance_key(voxel, level, radiance_direction(n, true), true);
@@ -250,11 +254,12 @@ fn hitLight(p: vec3f, n: vec3f, d: vec3f, arriving: bool) -> vec4f {
 fn countLookup(found: bool) {${counted ? `
   if (found) { ${record("cacheHits")} } else { ${record("cacheMisses")} }` : ""}
 }
-fn countUpdate() { ${counted ? record("cacheUpdates") : ""} }
-fn packShare(v: vec3f) -> u32 { return pack4x8unorm(vec4f(sqrt(saturate(v)), 0.0)); }
-fn shareOf(v: u32) -> vec3f { let root = unpack4x8unorm(v).rgb; return root * root; }
 // Ambient light as it falls on an open surface, where nothing better is known.
 fn openLight(n: vec3f) -> vec3f { return mix(params.groundLight, params.skyLight, 0.5 + 0.5 * dot(n, params.skyDirection)) / PI; }
+`;
+};
+
+const passesWGSL = /* wgsl */ `
 // The longer a cell waits the more urgent it is. A new one comes first.
 fn bucketOf(waited: f32) -> u32 { return ${buckets - 1}u - min(u32(log2(4.0 * waited)), ${buckets - 1}u); }
 
@@ -380,10 +385,20 @@ fn shareColumns(@builtin(global_invocation_id) gid: vec3u) {
 }
 `;
 
+/** The rays of the cells, and the passes that choose among them and share their light. */
+export const cellRaysWGSL = (view: ViewProgram) => /* wgsl */ `
+${raysWGSL(view.paths!("cells"), shadowQuery(!!view.coverage, view.tinted))}
+${pixelsWGSL(view)}
+${view.counters ? counterWGSL : ""}
+${radianceWGSL(view)}
+${passesWGSL}
+fn countUpdate() { ${tally(!!view.counters?.sampling, "cacheUpdates")} }
+fn packShare(v: vec3f) -> u32 { return pack4x8unorm(vec4f(sqrt(saturate(v)), 0.0)); }
+fn shareOf(v: u32) -> vec3f { let root = unpack4x8unorm(v).rgb; return root * root; }
+
 // The rays of the cells themselves. Sixteen spread evenly over the cosine lobe
 // and find light that is already in the cache wherever they can. A single short
 // one goes back to the surface of the cell and shades it.
-export const gatherWGSL = (firstHit: string) => /* wgsl */ `
 const CELL_TURNS = 5.0;
 var<workgroup> gathered: array<vec4f, ${threads}>;
 // Whether something stands between a cell and the next one on the same plane.
@@ -396,10 +411,6 @@ fn wallBeside(slot: u32, side: u32) -> f32 {
   rayQueryInitialize(&q, scene, RayDesc(0x84u, 4u, 0.0, width, radiance.cells[slot].position + n * 0.1 * width, d));
   rayQueryProceed(&q);
   return select(1.0, 0.0, rayQueryGetCommittedIntersection(&q).kind == 0u);
-}
-fn cellRay(origin: vec3f, d: vec3f) -> vec4f {
-  ${firstHit}
-  return incoming(origin, d, 1u, false);
 }
 // The new light replaces the old. A cell whose surface has gone holds nothing.
 fn shadeCell(slot: u32, found: bool) {
@@ -449,7 +460,7 @@ fn gatherLight(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
       pathTrains = true;
       pathMarks = select(marks & PASSED_ON, WANTED, seen);
     }
-    let found = cellRay(origin, d);
+    let found = incoming(origin, d, 1u, false);
     light = found.rgb;
     if (!gathers) { shadeCell(slot, pathShaded.found && found.w < 2.0 * lift); }
     else if (ray < 4u) { wall = wallBeside(slot, ray); }

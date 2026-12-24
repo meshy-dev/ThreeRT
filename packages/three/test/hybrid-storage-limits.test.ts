@@ -10,7 +10,8 @@ import { worldBytes } from "../src/hybrid-world-probes.ts";
 // background request. No GPU or native host is needed.
 function fixture(limit: number, options: HybridOptions = {}, cutout = false,
     storageTextures = 3, sampledTextures = 16) {
-  const modules: string[] = [];
+  // The shaders of the view by effect, in the order they were made.
+  const modules: { effect: string; code: string }[] = [];
   const layouts = new Map<string, Map<string, GPUBindGroupLayoutEntry>>();
   const pipelines: GPUComputePipelineDescriptor[] = [];
   let raster = 0;
@@ -41,7 +42,11 @@ function fixture(limit: number, options: HybridOptions = {}, cutout = false,
     createBindGroup: () => ({}),
     createBuffer: ({ size }: GPUBufferDescriptor) => ({ size, destroy() {} }),
     createShaderModule(descriptor: GPUShaderModuleDescriptor) {
-      if (descriptor.label === "ThreeRT visibility") modules.push(descriptor.code);
+      if (descriptor.code.includes(" params: ViewParams;")) {
+        const effect = descriptor.label!.replace("ThreeRT ", "");
+        assert.ok(!modules.some(made => made.code === descriptor.code), effect);
+        modules.push({ effect, code: descriptor.code });
+      }
       return descriptor;
     },
     createBindGroupLayout: ({ entries }: GPUBindGroupLayoutDescriptor) => [...entries],
@@ -133,6 +138,8 @@ function fixture(limit: number, options: HybridOptions = {}, cutout = false,
   });
   return {
     modules,
+    /** Nothing for an effect that the view does not have. */
+    shader: (effect: string) => modules.find(made => made.effect === effect)?.code ?? "",
     scene,
     stats: pass.stats,
     limits: device.limits,
@@ -186,8 +193,8 @@ test("compileAsync includes reflection filtering only for eligible temporal view
     const view = fixture(16, options, false, storage, sampled);
     try {
       await view.compile();
-      assert.equal(view.modules.length, 1);
-      assert.equal(view.modules[0].includes("var newMoments:"), active);
+      assert.ok(view.modules.length);
+      assert.equal(view.shader("history").includes("var newMoments:"), active);
       assert.equal(view.pipelines.some(p => p.compute.entryPoint === "filterReflections"), active);
     } finally {
       view.dispose();
@@ -209,12 +216,12 @@ test("emitter proposals require a spare storage binding without changing the ray
     [12, { coverageRepair: true, rayScale: 0.5 }, true],
   ];
   for (const [limit, options, active] of cases) {
-    const view = fixture(limit, { splitVisibility: true, reflectionSamples: 4, ...options });
+    const view = fixture(limit, { reflectionSamples: 4, ...options });
     try {
       assert.equal(view.draw(), "pipeline-compiling");
       await view.compile();
-      assert.equal(view.modules.length, 1);
-      const wgsl = view.modules[0];
+      assert.ok(view.modules.length);
+      const wgsl = view.shader("receiver rays");
       assert.equal(wgsl.includes("var<storage, read_write> sources: EmitterTable"), active);
       // Sparse repairs dispatch full-resolution pixel IDs on a coarse grid.
       assert.equal(wgsl.includes("emitterPosition = (vec2f(pixel)"), active);
@@ -228,7 +235,7 @@ test("emitter proposals require a spare storage binding without changing the ray
 
 test("reflection feedback leaves the material storage binding range open", async t => {
   installUsageFlags(t);
-  const view = fixture(16, { splitVisibility: true, reflectionSamples: 4 });
+  const view = fixture(16, { reflectionSamples: 4 });
   try {
     const colors = new T.StorageBufferAttribute(new Float32Array(12), 3);
     const indices = new T.StorageBufferAttribute(new Uint32Array([2, 1, 0]), 1);
@@ -237,7 +244,7 @@ test("reflection feedback leaves the material storage binding range open", async
     view.material.colorNode = color.element(index.element(instanceIndex));
     assert.equal(view.draw(), "pipeline-compiling");
     await view.compile();
-    assert.match(view.modules[0], /var<storage,read> rtWords1/);
+    assert.match(view.shader("receiver rays"), /var<storage,read> rtWords1/);
     const layout = view.layouts.get("indirectLight")!;
     assert.ok(layout.has("sources") && layout.has("rtWords1"));
     assert.equal(new Set([...layout.values()].map(e => e.binding)).size, layout.size);
@@ -256,7 +263,7 @@ test("previews skip partial views and never advance the live ray scene", async t
     assert.equal(view.draw(), "viewport");
     view.viewport.z = 640;
     await Promise.all([view.compile(), view.compile()]);
-    assert.equal(view.modules.length, 1);
+    assert.ok(view.modules.length);
     assert.deepEqual(view.calls, { begin: 0, add: 0, destroy: 0 });
     view.viewport.z = 320;
     assert.equal(view.draw(), "viewport");
@@ -273,7 +280,7 @@ test("the draw and compile preview enforce the same per-stage storage binding bu
     [{}, 9],
     [{ denoiser: "off" }, 8],
     [{ reflectionMode: "screen-first", reflectionCounters: true, samplingCounters: true }, 11],
-    [{ splitVisibility: true, reflectionMode: "screen-first", samplingCounters: true }, 11, true],
+    [{ reflectionMode: "screen-first", samplingCounters: true }, 11, true],
     [{ reflectionSamples: 0 }, 8, true],
     [{ reflectionSamples: 0 }, 1],
   ];
@@ -288,8 +295,9 @@ test("the draw and compile preview enforce the same per-stage storage binding bu
         } else {
           assert.equal(view.draw(), "pipeline-compiling");
           await view.compile();
-          assert.equal(view.modules.length, 1);
-          assert.equal(view.modules[0]!.match(/@binding\(\d+\) var<storage,/g)?.length, required);
+          assert.ok(view.modules.length);
+          const storage = [...view.layouts.values()].map(entries => [...entries.values()].filter(entry => entry.buffer?.type?.endsWith("storage")).length);
+          assert.equal(Math.max(...storage), required);
           const preview = fixture(limit, options, cutout);
           try {
             await preview.compile();
@@ -311,7 +319,7 @@ test("the draw and compile preview enforce the same per-stage storage binding bu
     view.material.lightsNode = null;
     assert.equal(view.draw(), "pipeline-compiling");
     await view.compile();
-    assert.equal(view.modules.length, 1);
+    assert.ok(view.modules.length);
   } finally {
     view.dispose();
   }
@@ -332,11 +340,11 @@ test("the first compile and the first frame know that the display provider denoi
         screenProbes: half, screenProbesReason: half ? null : "joint-denoiser" });
       await view.compile();
       await preview.compile();
-      assert.equal(view.modules.length, 1);
+      assert.ok(view.modules.length);
       assert.deepEqual(preview.modules, view.modules);
       assert.deepEqual(preview.layouts, view.layouts);
-      assert.equal(/let around = probesAround\(/.test(view.modules[0]!), half);
-      if (half) assert.match(view.modules[0]!, /const radius1 = 0i;/);
+      assert.equal(/let around = probesAround\(/.test(view.shader("resolve")), half);
+      if (half) assert.match(view.shader("resolve"), /const radius1 = 0i;/);
     } finally {
       view.dispose();
       preview.dispose();
@@ -344,36 +352,37 @@ test("the first compile and the first frame know that the display provider denoi
   }
 });
 
-test("split visibility binds each entry point on its own and never splits a shadow-only view", async t => {
+test("every pass binds what its own entry point uses, and shadows alone have no rays for light", async t => {
   installUsageFlags(t);
   const mixed = fixture(
     11,
     {
-      splitVisibility: true,
       reflectionMode: "screen-first",
       samplingCounters: true,
       raySampling: "adaptive",
     },
     true
   );
-  const shadows = fixture(8, { reflectionSamples: 0, splitVisibility: true }, true);
+  const shadows = fixture(8, { reflectionSamples: 0 }, true);
   try {
     await mixed.compile();
     const { layouts, pipelines } = mixed;
     assert.deepEqual(
       pipelines.map(p => p.compute.entryPoint),
-      ["main", "resolve", "reproject", "accumulate", "indirectLight"]
+      ["traceOcclusion", "traceShadows", "resolve", "reproject", "accumulate", "indirectLight"]
     );
-    const [main, resolve, indirect] = ["main", "resolve", "indirectLight"].map(name => layouts.get(name)!);
+    const [shadow, occlusion, resolve, indirect] = ["traceShadows", "traceOcclusion", "resolve", "indirectLight"].map(name => layouts.get(name)!);
     assert.equal(indirect.get("materialLights")?.buffer?.type, "read-only-storage");
     assert.equal(indirect.get("rayCounts")?.buffer?.type, "storage");
-    assert.ok(indirect.get("specularOut")?.storageTexture && main.get("visibility")?.storageTexture);
+    assert.ok(indirect.get("specularOut")?.storageTexture && shadow.get("visibility")?.storageTexture);
+    assert.ok(occlusion.get("occlusionOut")?.storageTexture && shadow.get("occlusionIn")?.texture);
     // An entry point has nothing that only another one needs.
-    assert.ok(!main.has("specularOut") && !indirect.has("visibility") && !resolve.has("scene") && !resolve.has("materialLights"));
+    assert.ok(!shadow.has("specularOut") && !shadow.has("materialLights") && !occlusion.has("visibility") && !indirect.has("visibility"));
+    assert.ok(!resolve.has("scene") && !resolve.has("materialLights"));
     assert.equal(mixed.calls.begin, 0);
     await shadows.compile();
     assert.ok(!shadows.layouts.has("indirectLight"));
-    assert.doesNotMatch(shadows.modules[0]!, /fn indirectLight\(/);
+    assert.equal(shadows.shader("receiver rays"), "");
   } finally {
     mixed.dispose();
     shadows.dispose();
@@ -390,17 +399,17 @@ test("world-space cache uses a spare trace binding or keeps the entire uncached 
     [16, { diffuseSamples: 0, reflectionSamples: 1 }, null],
     [16, { denoiser: "spatial" }, "temporal-required"],
   ] as const) {
-    const options = { denoiser: "temporal", diffuseSamples: 2, splitVisibility: true, samplingCounters: true, ...extra } as const;
+    const options = { denoiser: "temporal", diffuseSamples: 2, samplingCounters: true, ...extra } as const;
     const view = fixture(limit, options, true);
     try {
       assert.equal(view.draw(), "pipeline-compiling");
       assert.equal(view.stats.radianceCacheReason, reason);
       await view.compile();
-      assert.equal(view.modules.length, 1);
+      assert.ok(view.modules.length);
       assert.equal(view.layouts.get("indirectLight")!.get("radiance")?.buffer?.type, reason ? undefined : "storage");
       assert.equal(view.pipelines.some(p => p.compute.entryPoint === "resolveRadiance"), !reason);
-      assert.equal(view.modules[0]!.includes("struct RadianceCell"), !reason);
-      assert.equal(view.modules[0]!.includes("// shared cell helpers"), !reason);
+      assert.equal(view.shader("receiver rays").includes("struct RadianceCell"), !reason);
+      assert.equal(view.shader("radiance cache").includes("// shared cell helpers"), !reason);
       assert.ok(view.pipelines.some(p => p.compute.entryPoint === "indirectLight"));
     } finally {
       view.dispose();
@@ -412,7 +421,6 @@ test("camera guides use the same layout at compile and draw, with a scalar fallb
   installUsageFlags(t);
   for (const limit of [null, "attachment-count", "attachment-size", "texture", "off", "scalar"] as const) {
     const view = fixture(16, {
-      splitVisibility: true,
       reflectionSamples: limit === "off" ? 0 : 2,
       reflectionGuide: limit !== "scalar",
       reflectionMode: limit === "texture" ? "hit-reuse" : "hardware",
@@ -424,12 +432,12 @@ test("camera guides use the same layout at compile and draw, with a scalar fallb
       if (limit === "texture") view.limits.maxSampledTexturesPerShaderStage = 5;
       assert.equal(view.draw(), "pipeline-compiling");
       await view.compile();
-      assert.equal(view.modules.length, 1);
+      assert.ok(view.modules.length);
       assert.equal(view.stats.reflectionGuide, limit === null);
       const reason = limit === "texture" ? "texture-limit" : limit?.startsWith("attachment") ? "attachment-limit" : null;
       assert.equal(view.stats.reflectionGuideReason, reason);
       if (limit !== "off") assert.equal(view.layouts.get("indirectLight")!.has("reflectionSurface"), limit === null);
-      assert.equal(view.modules[0]!.includes("var reflectionSurface:"), limit === null);
+      assert.equal(view.shader("receiver rays").includes("var reflectionSurface:"), limit === null);
     } finally {
       view.dispose();
     }
@@ -446,7 +454,7 @@ test("probes trace the diffuse light where two more tables fit, and otherwise ea
     [16, { denoiser: "spatial" }, "radiance-cache"],
   ] as const) {
     const { bufferBytes, ...options } = { bufferBytes: worldBytes, ...extra };
-    const view = fixture(limit, { denoiser: "temporal", diffuseSamples: 2, splitVisibility: true, samplingCounters: true,
+    const view = fixture(limit, { denoiser: "temporal", diffuseSamples: 2, samplingCounters: true,
       screenProbes: true, ...options }, true);
     view.limits.maxStorageBufferBindingSize = bufferBytes;
     try {
@@ -467,13 +475,13 @@ test("probes trace the diffuse light where two more tables fit, and otherwise ea
 test("a view with shadows alone has no radiance cache", async t => {
   installUsageFlags(t);
   for (const cutout of [false, true]) {
-    const view = fixture(16, { denoiser: "temporal", splitVisibility: true, reflectionSamples: 0 }, cutout);
+    const view = fixture(16, { denoiser: "temporal", reflectionSamples: 0 }, cutout);
     try {
       assert.equal(view.draw(), "pipeline-compiling");
       await view.compile();
       assert.equal(view.stats.radianceCache, false);
       assert.equal(view.stats.radianceCacheReason, null);
-      assert.doesNotMatch(view.modules[0]!, /RadianceCell|resolveRadiance|shared cell helpers/);
+      for (const { code } of view.modules) assert.doesNotMatch(code, /RadianceCell|resolveRadiance|shared cell helpers/);
     } finally {
       view.dispose();
     }
@@ -486,7 +494,6 @@ test("hit sorting is optional at the exact trace binding limit", async t => {
     [{}, 14, null],
     [{}, 13, "limits"],
     [{ materialBinBudgetMiB: 0 }, 16, "budget"],
-    [{ splitVisibility: false }, 16, "inline"],
     [{ reflectionMode: "screen-first" }, 16, "reflection-mode"],
     [{ reflectionMode: "hit-reuse" }, 16, "reflection-mode"],
     [{ reflectionCounters: true }, 16, "counters"],
@@ -500,8 +507,8 @@ test("hit sorting is optional at the exact trace binding limit", async t => {
       assert.equal(view.stats.materialBinningReason, blocker);
       assert.equal(view.stats.materialBinning, !blocker);
       await view.compile();
-      assert.equal(view.modules.length, 1);
-      assert.equal(view.modules[0].includes("fn traceHits("), !blocker);
+      assert.ok(view.modules.length);
+      assert.equal(view.shader("receiver rays").includes("fn traceHits("), !blocker);
       if (blocker) {
         assert.ok(!view.pipelines.some(p => p.compute.entryPoint === "shadeHits"));
         continue;
@@ -546,8 +553,8 @@ test("preview budgets one transform per ray instance before native slots exist",
       assert.equal(view.calls.add, slots, mode);
       assert.equal(view.stats.materialBinningReason, slots <= 2048 ? null : "budget", mode);
       await view.compile();
-      assert.equal(view.modules.length, 1, mode);
-      assert.equal(view.modules[0].includes("fn traceHits("), slots <= 2048, mode);
+      assert.ok(view.modules.length, mode);
+      assert.equal(view.shader("receiver rays").includes("fn traceHits("), slots <= 2048, mode);
     } finally {
       mesh.dispose();
       mesh.geometry.dispose();
@@ -584,8 +591,8 @@ test("a mixed, texture-heavy view selects the same strategy in preview and rende
       assert.equal(view.stats.materialBinning, sorted);
       assert.equal(view.stats.materialBinningReason, blocker);
       await view.compile();
-      assert.equal(view.modules.length, 1);
-      assert.equal(view.modules[0].includes("fn shadeHits("), sorted);
+      assert.ok(view.modules.length);
+      assert.equal(view.shader("receiver rays").includes("fn shadeHits("), sorted);
     } finally {
       geometry.dispose();
       for (const m of materials) m.dispose();
@@ -610,8 +617,8 @@ test("local media and spectral paths retain inline shading even when sorting was
       assert.equal(view.stats.materialBinning, false);
       assert.equal(view.stats.materialBinningReason, reason);
       await view.compile();
-      assert.equal(view.modules.length, 1);
-      assert.doesNotMatch(view.modules[0], /fn traceHits\(/);
+      assert.ok(view.modules.length);
+      assert.doesNotMatch(view.shader("receiver rays"), /fn traceHits\(/);
     } finally {
       geometry.dispose();
       glass.dispose();

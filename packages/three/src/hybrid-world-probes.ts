@@ -407,7 +407,7 @@ fn traceWorld(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_ind
   beginPath(vec2u(i, texel.y * ${resolution}u + texel.x), 0u, false, 1.0, true);
   pathFrom = worldStart(level);
   pathStops = true;
-  let hit = cellRay(worldPosition(place, level), probeDirection(uv));
+  let hit = incoming(worldPosition(place, level), probeDirection(uv), 1u, false);
   let light = select(vec3f(0), hit.rgb, all(hit.rgb >= vec3f(0)));
   worldFound[lane] = vec2u(worldPack(light), worldHitPack(hit.w, !pathBehind));
   workgroupBarrier();

@@ -272,3 +272,12 @@ fn lightVisibility(origin: vec3f, direction: vec3f, distance: f32, casterMask: u
 }
 `;
 }
+
+/** The scene of the rays, with the text that tests what they meet and the visibility of a light. */
+export const raysWGSL = (hits: string, visibility: string) => /* wgsl */ `
+enable wgpu_ray_query;
+@group(0) var scene: acceleration_structure;
+${hits}
+// Mask bits 1/64/128 select shadow cameras, 2 AO and 4 secondary shading.
+${visibility}
+`;

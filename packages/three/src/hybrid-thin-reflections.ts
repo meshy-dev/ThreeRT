@@ -1,18 +1,26 @@
 import type * as THREE from "three/webgpu";
 import { Fn, cameraNear, float, ivec2, positionView, screenCoordinate, textureLoad, vec2, vec3, vec4 } from "three/tsl";
+import { pixelsWGSL } from "./hybrid-pixels.ts";
+import type { ViewProgram } from "./hybrid-variant.ts";
 
 // A second depth buffer keeps alpha-blended geometry out of the opaque
 // motion history and the screen-space shadow mask.
-
-export const thinDeclarations = /* wgsl */ `
-@group(0) var thinDepth: texture_depth_2d;
+const thinTargets = /* wgsl */ `
 @group(0) var thinGuide: texture_2d<f32>;
 @group(0) var thinOutput: texture_storage_2d<rgba16float,write>;
-@group(0) var thinInput: texture_2d<f32>;
+`;
+export const thinDeclarations = thinTargets + /* wgsl */ `
+@group(0) var thinDepth: texture_depth_2d;
 struct EyeRay {
   position: vec3f, bias: f32, normal: vec3f, gloss: vec3f,
   rough: f32, metal: f32, diffuse: u32, specular: u32
 }
+`;
+
+export const thinFilterWGSL = (view: ViewProgram) => /* wgsl */ `
+${pixelsWGSL(view)}
+${thinTargets}
+@group(0) var thinInput: texture_2d<f32>;
 
 // The opaque denoiser cannot reproject this layer. Use the actual guide
 // tap for each interleaved ray, widen the support with GGX alpha, and

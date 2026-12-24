@@ -23,7 +23,6 @@ import { BounceMaterials } from "../src/hybrid-bounce.ts";
 import { HybridInspector } from "../src/hybrid-diagnostics.ts";
 import { hitModel } from "../src/hybrid-models.ts";
 import { SurfacePrograms } from "../src/hybrid-programs.ts";
-import { visibilityWGSL } from "../src/hybrid-visibility.ts";
 import { ViewParams } from "../src/hybrid-view.ts";
 
 type LightData = Parameters<T.LightingModel["direct"]>[0];
@@ -204,11 +203,11 @@ test("the dispatch is present only in views with a custom model and reports proj
   assert.equal(hits.partial, 1);
   assert.equal(hits.dropped, 0);
   assert.equal(hits.projectedLighting, true);
-  assert.match(hits.code, /fn directModel\(/);
-  assert.match(hits.code, /directModel\(point,props,program,m,l,color,custom\)/);
-  assert.match(hits.code, /color = energy\.rgb \* attenuation \* mix/);
+  assert.match(hits.paths!("receivers"), /fn directModel\(/);
+  assert.match(hits.paths!("receivers"), /directModel\(point,props,program,m,l,color,custom\)/);
+  assert.match(hits.paths!("receivers"), /color = energy\.rgb \* attenuation \* mix/);
   assert.equal(inspect(new T.MeshLambertNodeMaterial()).coverage, "full");
-  assert.doesNotMatch(hits.code, /fn directModel\(/);
+  assert.doesNotMatch(hits.paths!("receivers"), /fn directModel\(/);
   assert.equal(hits.projectedLighting, false);
   hits.dispose();
   geometry.dispose();

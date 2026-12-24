@@ -38,7 +38,7 @@ fn budget(p: vec2i) -> f32 {
   if (textureLoad(moments,q,0).x == 0u) { return 0.0; }
   if (settings.adaptive == 0u) { return 1.0; }
   let flags = u32(textureLoad(velocity,q,0).w);
-  return f32(sampleCountsFor(vec3u(0,0,settings.samples),flags).z)/f32(settings.samples);
+  return f32(reflectionCount(settings.samples,flags))/f32(settings.samples);
 }
 
 fn visualize(p: vec2i) -> vec3f {

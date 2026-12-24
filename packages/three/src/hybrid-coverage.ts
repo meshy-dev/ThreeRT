@@ -1,6 +1,7 @@
 /// <reference types="@webgpu/types" />
 import type { Handle, RenderGraph, Resources } from "./hybrid-graph.ts";
 import type { Kernel } from "./hybrid-shader.ts";
+import type { ViewProgram } from "./hybrid-variant.ts";
 
 // Missing half-rate receivers are identified by their spatial filter, before
 // any colour history can hide them. Reuse the original ray pipelines with
@@ -32,21 +33,33 @@ fn coverageIndex(id: vec3u) -> u32 {
 }
 `;
 
-export function coverageStart(output: string, mixed = false) {
-  return /* wgsl */ `
-  // The queue is cleared before tracing and filled only by the resolve.
+/** The start of a pass with rays: `id`, the cell of the invocation `thread` in the texture `output`, and its `pixel`.
+ * With a repair, the list of uncovered receivers can take the place of the grid. */
+export function cellWGSL(output: string, { grid, coverageRepair }: Pick<ViewProgram, "grid" | "coverageRepair">, tiled = false) {
+  const grouped = grid.mixed && !tiled;
+  const cell = coverageRepair ? /* wgsl */ `// The queue is cleared before tracing and filled only by the resolve.
   // Mixed grids have full-sized scratch and cannot infer repair from extent.
-  let repair = ${mixed ? "atomicLoad(&coverageList.count) != 0u" : `all(textureDimensions(${output})==size) && any(size>vec2u(1u))`};
+  let repair = ${grid.mixed ? "atomicLoad(&coverageList.count) != 0u" : `all(textureDimensions(${output})==size) && any(size>vec2u(1u))`};
   var id = thread;
   if (repair) {
     let index = coverageIndex(thread);
     if (index >= min(atomicLoad(&coverageList.count),arrayLength(&coverageList.pixels))) { return; }
     let flat = coverageList.pixels[index];
     id = vec3u(flat%size.x,flat/size.x,0u);
-  }${mixed ? " else { id = groupRayPhases(thread, size); }" : ""}
+  }${grouped ? " else { id = groupRayPhases(thread, size); }" : ""}
   if (any(id.xy >= textureDimensions(${output}))) { return; }
-  let pixel = select(sourcePixel(vec2i(id.xy),size),vec2i(id.xy),repair);`;
+  let pixel = select(sourcePixel(vec2i(id.xy),size),vec2i(id.xy),repair);` :
+    /* wgsl */ `if (any(thread.xy >= textureDimensions(${output}))) { return; }
+  let id = ${grouped ? "groupRayPhases(thread, size)" : "thread"};
+  let pixel = sourcePixel(vec2i(id.xy), size);`;
+  return cell + (grid.mixed ? `
+  let selected = ${coverageRepair ? "repair || " : ""}all(pixel == gridPixel(pixel / 2, size, 2));` : "");
 }
+
+/** Whether a cell has rays of an effect with this spacing. The sparse repair only replaces unsupported half-rate signals:
+ * the full-rate samples and their filtered values stay intact. */
+export const cellTraces = ({ grid, coverageRepair }: Pick<ViewProgram, "grid" | "coverageRepair">, spacing: 1 | 2) =>
+  !grid.mixed ? "true" : spacing === 2 ? "selected" : coverageRepair ? "!repair" : "true";
 
 export class CoverageRepair {
   private readonly device: GPUDevice;

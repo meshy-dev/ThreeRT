@@ -5,7 +5,7 @@ import * as T from "three/webgpu";
 import type { HybridStats } from "./hybrid-options.ts";
 import type { Draw } from "./three-compat.ts";
 import { packReceiver } from "./hybrid-receiver.ts";
-import type { MotionTable } from "./hybrid-temporal.ts";
+import type { MotionTable } from "./hybrid-motion.ts";
 import type { VisibleTriangles } from "./hybrid-visible.ts";
 import { cutout } from "./hybrid-sections.ts";
 

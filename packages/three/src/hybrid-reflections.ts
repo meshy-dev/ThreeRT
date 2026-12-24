@@ -126,6 +126,7 @@ fn hitPixel(point: vec3f, dir: vec3f) -> vec2i {
 // does. Take what arrived there in the last frame. The surface is shaded with
 // its own material and today's lamps, so this holds for glossy ones and in fog.
 export const screenLightWGSL = /* wgsl */ `
+@group(0) var previousDiffuse: texture_2d<f32>;
 ${hitPixelWGSL}
 fn screenLight(point: vec3f, dir: vec3f) -> vec4f {
   // An external denoiser keeps the light of the last frame to itself.

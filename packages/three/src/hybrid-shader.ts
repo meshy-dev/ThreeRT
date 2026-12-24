@@ -102,6 +102,8 @@ export class Shader {
     return module;
   }
 
+  hasModule(device: GPUDevice) { return this.modules.has(device); }
+
   /** A module that was made elsewhere from this label and code. */
   useModule(device: GPUDevice, module: GPUShaderModule) {
     this.modules.set(device, module);

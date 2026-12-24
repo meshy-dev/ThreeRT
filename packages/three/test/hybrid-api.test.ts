@@ -5,7 +5,7 @@ import { context, Discard, float, Fn, lights, mrt, normalView, output, pass, pos
   screenUV, texture, uniform, uv, vec2, vec3, vec4, wgsl, wgslFn } from "three/tsl";
 import { compileHybridView, enableHybridRayTracing, HybridRenderer, HybridViews } from "@threert/three/hybrid";
 import { hasBeautyOutput, isRayTracingView } from "../src/hybrid-views.ts";
-import { VisibilityPipelines } from "../src/hybrid-pipelines.ts";
+import { VisibilityPipelines, type Entry } from "../src/hybrid-pipelines.ts";
 import { MaterialLights } from "../src/hybrid-lights.ts";
 import { materialIssue, rayCutout, cutout } from "../src/hybrid-sections.ts";
 import { HitTextures } from "../src/hybrid-surface.ts";
@@ -502,8 +502,8 @@ test("prepared programs coalesce, recover after failure and cannot replace an un
     createComputePipeline:()=>({label:"sync"}),
     createBindGroupLayout:()=>({}),createPipelineLayout:()=>({}),
   } as unknown as GPUDevice;
-  const entries=["main","resolve","reproject","accumulate"] as const;
-  const code=(key:string)=>({entries,code:key+entries.map(name=>` fn ${name}() {}`).join("")});
+  const entries:Entry[]=["traceShadows","resolve","reproject","accumulate"];
+  const code=(key:string)=>[{label:"test",entries,code:key+entries.map(name=>` fn ${name}() {}`).join("")}];
   const cache=new VisibilityPipelines(device);
   const make=(key:string)=>cache.compileAsync(key,()=>code(key));
   const use=(key:string)=>cache.use(key,()=>code(key));
@@ -533,5 +533,5 @@ test("prepared programs coalesce, recover after failure and cannot replace an un
   const late=make("F");
   assert.equal(use("F").source,"render");
   finish(4);await late;
-  assert.equal(use("F").batch.main.pipeline(device).label,"sync");
+  assert.equal(use("F").batch.traceShadows.pipeline(device).label,"sync");
 });

@@ -4,9 +4,10 @@ import * as T from "three/webgpu";
 import { float, vec4 } from "three/tsl";
 import type { RenderGraph } from "../src/hybrid-graph.ts";
 import { RadianceCache, radianceBytes } from "../src/hybrid-radiance.ts";
-import { MotionTable, TemporalFilter } from "../src/hybrid-temporal.ts";
-import { visibilityWGSL } from "../src/hybrid-visibility.ts";
+import { TemporalFilter } from "../src/hybrid-temporal.ts";
+import { MotionTable } from "../src/hybrid-motion.ts";
 import { ViewParams } from "../src/hybrid-view.ts";
+import { shadersOf } from "./view-program.ts";
 
 Object.assign(globalThis, { GPUBufferUsage: { STORAGE: 128, INDIRECT: 256, COPY_DST: 8, COPY_SRC: 4 } });
 
@@ -119,22 +120,15 @@ test("only a known zero camera response bypasses reflection samples", () => {
   coat.dispose();
 });
 
-test("each lookup and update is counted once in either trace layout", () => {
-  const options = {
-    bounce: "// full lighting",
-    temporal: true,
-    sampling: "adaptive" as const,
-    counters: { sampling: true },
-  };
-  const ordinary = visibilityWGSL("", options);
-  assert.doesNotMatch(ordinary, /RadianceCell|resolveRadiance/);
-  const cached = { ...options, radianceLibrary: "// shared cell helpers" };
-  const combined = visibilityWGSL("", cached);
-  const split = visibilityWGSL("", { ...cached, split: true });
-  for (const code of [combined, split]) {
-    assert.equal(code.match(/fn resolveRadiance\(/g)?.length, 1);
-  }
-  const diagnostics = (s: string) => s.match(/atomicAdd\(&rayCounts\[.*\);/g)?.sort();
-  assert.deepEqual(diagnostics(combined), diagnostics(split));
-  assert.equal(diagnostics(visibilityWGSL("", { ...cached, counters: undefined })), undefined);
+test("the cache traces for itself, and only the rays that read it have its table", () => {
+  const options = { paths: () => "// secondary lighting", motion: true, counters: { sampling: true }, library: "// shared functions" };
+  for (const code of Object.values(shadersOf(options))) assert.doesNotMatch(code, /RadianceCell|resolveRadiance/);
+  const cached = { ...options, radianceCache: true, radianceLibrary: "// shared cell helpers" };
+  const { "radiance cache": cells, "receiver rays": rays, ...others } = shadersOf(cached);
+  for (const code of [cells, rays]) assert.equal(code.match(/struct RadianceCell|shared cell helpers/g)?.length, 2);
+  assert.ok(cells.includes("fn resolveRadiance(") && !rays.includes("fn resolveRadiance("));
+  for (const code of Object.values(others)) assert.doesNotMatch(code, /RadianceCell/);
+  // Diagnostics cost nothing unless somebody asks for them.
+  assert.match(cells, /atomicAdd\(&rayCounts/);
+  for (const code of Object.values(shadersOf({ ...cached, counters: undefined }))) assert.doesNotMatch(code, /rayCounts/);
 });

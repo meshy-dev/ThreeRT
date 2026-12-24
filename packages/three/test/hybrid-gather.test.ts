@@ -13,7 +13,7 @@ import { SceneDraws } from "../src/hybrid-gather.ts";
 import { emptyStats } from "../src/hybrid-options.ts";
 import { ParticlePass } from "../src/hybrid-particles.ts";
 import { NormalMaterials } from "../src/hybrid-prepass.ts";
-import { MotionTable } from "../src/hybrid-temporal.ts";
+import { MotionTable } from "../src/hybrid-motion.ts";
 import type { NativeWorld, RayScene } from "../src/three-compat.ts";
 import {
   DIRTY_COLOR,

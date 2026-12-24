@@ -3,28 +3,26 @@
 import type { RadianceEntry } from "./hybrid-radiance.ts";
 import type { ProbeEntry } from "./hybrid-probes.ts";
 import { Shader, type Kernel } from "./hybrid-shader.ts";
+import type { EffectShader } from "./hybrid-view-shaders.ts";
 import type { RayScene } from "./three-compat.ts";
 
 export type PipelineSource = "render" | "compileAsync" | "cache";
 export const hitEntries = ["traceHits", "hitOffsets", "groupHits", "shadeHits"] as const;
 type HitEntry = typeof hitEntries[number];
-type ViewEntry = "filterReflections" | "main" | "resolve" | "reproject" | "accumulate" | "indirectLight" | RadianceEntry | ProbeEntry | "occlude" | "widenRows" | "widenColumns" | "testCutouts" | "thinHorizontal" | "thinVertical";
+type ViewEntry = "traceShadows" | "traceOcclusion" | "filterReflections" | "resolve" | "reproject" | "accumulate" | "indirectLight" | RadianceEntry | ProbeEntry | "occlude" | "widenRows" | "widenColumns" | "testCutouts" | "thinHorizontal" | "thinVertical";
 export type Entry = HitEntry | ViewEntry;
-type ViewSource = {
-  code: string;
-  entries?: readonly Entry[];
-  /** A second module, with the entry testCutouts. */
-  cutouts?: string;
-};
-type Source = () => ViewSource;
+type Source = () => EffectShader[];
 
 export type HitBatch = Record<HitEntry | "indirectLight", Kernel>;
-export type Batch = Partial<Record<ViewEntry, Kernel>> & { main: Kernel } &
+export type Batch = Partial<Record<ViewEntry, Kernel>> & { traceShadows: Kernel } &
   (HitBatch | { traceHits?: undefined });
-type Job = { key: string; promise: Promise<void>; result?: Batch };
+/** The passes of a view, and the shaders they come from by their text. */
+interface Program { batch: Batch; shaders: Map<string, Shader> }
+type Job = { key: string; promise: Promise<void>; result?: Program };
 const labels: Record<Entry, string> = {
-  main: "visibility",
-  resolve: "visibility resolve",
+  traceShadows: "shadows",
+  traceOcclusion: "occlusion",
+  resolve: "resolve",
   reproject: "reproject",
   accumulate: "accumulate",
   filterReflections: "reflection denoise",
@@ -70,25 +68,27 @@ const labels: Record<Entry, string> = {
 export class VisibilityPipelines {
   private readonly device: GPUDevice;
   private readonly prepareShader: RayScene["prepareShader"];
-  private active?: { key: string; batch: Batch };
+  private active?: { key: string; program: Program };
   private next?: Job;
   private deferred?: {key:string; failed:boolean};
   private pendingView?: {key:string; first:number; since:number};
-  private readonly recent = new Map<string,Batch>();
+  private readonly recent = new Map<string,Program>();
 
   constructor(device: GPUDevice, prepareShader?: RayScene["prepareShader"]) {
     this.device = device;
     this.prepareShader = prepareShader;
   }
 
-  private batch(view: ViewSource) {
-    const shader = new Shader("ThreeRT visibility", view.code);
-    const names = view.entries ?? ["main"];
-    const batch = Object.fromEntries(names.map(name => [name, shader.kernel(name, "ThreeRT " + labels[name])])) as Batch;
-    if (!view.cutouts) return { batch, shaders: [shader] };
-    const cutouts = new Shader("ThreeRT visibility", view.cutouts);
-    batch.testCutouts = cutouts.kernel("testCutouts", "ThreeRT " + labels.testCutouts);
-    return { batch, shaders: [shader, cutouts] };
+  // Views mostly differ in a few of their effects. Every other one keeps its shader, with the pipelines it has.
+  private program(effects: EffectShader[]): Program {
+    const ready = [this.active?.program, this.next?.result, ...this.recent.values()];
+    const shaders = new Map<string, Shader>(), batch: Partial<Record<Entry, Kernel>> = {};
+    for (const { label, code, entries } of effects) {
+      const shader = ready.map(program => program?.shaders.get(code)).find(Boolean) ?? new Shader(label, code);
+      shaders.set(code, shader);
+      for (const name of entries) batch[name] = shader.kernel(name, "ThreeRT " + labels[name]);
+    }
+    return { batch: batch as Batch, shaders };
   }
 
   async compileAsync(key: string, code: Source) {
@@ -97,18 +97,18 @@ export class VisibilityPipelines {
     if (this.next?.key === key) return this.next.promise;
     if (this.deferred?.failed && this.deferred.key === key) this.deferred = undefined;
     // Snapshot the code before yielding. The next gather can reuse
-    // every input table while the worker validates this module.
-    const view = code();
+    // every input table while the worker validates these modules.
+    const program = this.program(code());
     const build = async () => {
-      const { batch, shaders } = this.batch(view);
       if (this.prepareShader) {
-        const modules = await Promise.all(shaders.map(({ label, code }) => this.prepareShader!({ label, code })));
+        const fresh = [...program.shaders.values()].filter(shader => !shader.hasModule(this.device));
+        const modules = await Promise.all(fresh.map(({ label, code }) => this.prepareShader!({ label, code })));
         if (this.next !== job) return;
-        for (const [i, shader] of shaders.entries()) shader.useModule(this.device, modules[i]);
+        for (const [i, shader] of fresh.entries()) shader.useModule(this.device, modules[i]);
       }
-      await Promise.all(Object.values(batch).map(kernel => kernel.compileAsync(this.device)));
+      await Promise.all(Object.values(program.batch).map(kernel => kernel.compileAsync(this.device)));
       // An intervening draw, disposal or newer compile request wins.
-      if (this.next === job) job.result = batch;
+      if (this.next === job) job.result = program;
     };
     const job: Job = {
       key,
@@ -121,8 +121,8 @@ export class VisibilityPipelines {
     return job.promise;
   }
 
-  private remember(key:string, batch:Batch) {
-    this.recent.set(key,batch);
+  private remember(key:string, program:Program) {
+    this.recent.set(key,program);
     if (this.recent.size>3) this.recent.delete(this.recent.keys().next().value!);
   }
 
@@ -157,23 +157,23 @@ export class VisibilityPipelines {
 
   reuse() {
     if (!this.active) throw new Error("No active visibility pipeline");
-    return {source:"cache" as const,batch:this.active.batch,switched:false};
+    return {source:"cache" as const,batch:this.active.program.batch,switched:false};
   }
 
   use(key: string, code: Source): {source: PipelineSource; batch: Batch; switched: boolean} {
     if (this.active?.key === key) return this.reuse();
     const cached = this.recent.get(key);
     const ready = this.next?.key === key ? this.next.result : undefined;
-    let batch = cached ?? ready;
-    if (!batch) {
-      ({ batch } = this.batch(code()));
-      for (const kernel of Object.values(batch)) kernel.pipeline(this.device);
+    let program = cached ?? ready;
+    if (!program) {
+      program = this.program(code());
+      for (const kernel of Object.values(program.batch)) kernel.pipeline(this.device);
     }
     if (this.next?.key === key) this.next = undefined;
     if (cached) this.recent.delete(key);
-    if (this.active) this.remember(this.active.key,this.active.batch);
-    this.active = {key,batch};
-    return {source:cached ? "cache" : ready ? "compileAsync" : "render",batch,switched:true};
+    if (this.active) this.remember(this.active.key,this.active.program);
+    this.active = {key,program};
+    return {source:cached ? "cache" : ready ? "compileAsync" : "render",batch:program.batch,switched:true};
   }
 
   dispose() {
