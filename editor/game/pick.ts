@@ -115,8 +115,8 @@ function letsThrough(material: THREE.MeshStandardMaterial, hit: THREE.Intersecti
   return !!(material.transparent || material.alphaTest > 0) && solidAt(material, hit) < Math.max(0.05, material.alphaTest);
 }
 
-/** A dome or a box around everything, seen from inside or painted first. */
-const isSky = (m: THREE.Material) => m.side === THREE.BackSide || !m.depthWrite && !m.transparent;
+/** A dome or a box around everything, seen from inside or painted first. One that takes light is a room. */
+const isSky = (m: THREE.Material) => m.side === THREE.BackSide && !/^Mesh(Standard|Physical|Lambert|Phong|Toon)/.test(m.type) || !m.depthWrite && !m.transparent;
 
 /** A light beam or a halo. It only adds light, so that what is behind it shows, and that is what one means to click.
  *  How strong a shader's light is can't be told from here. */

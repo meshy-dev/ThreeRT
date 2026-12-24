@@ -1355,6 +1355,29 @@ test("renderAsync() of a version where it draws by itself goes through render()"
   assert.equal(New.prototype.renderAsync, renderAsync);
 });
 
+test("a game that runs by the real clock goes on from a long pause with an ordinary step", () => {
+  const g = globalThis as any, { now: real } = performance, { requestAnimationFrame, setTimeout } = g;
+  let at = 5000, frames: ((at: number) => void)[] = [], timers: { at: number; run: () => void }[] = [];
+  Object.defineProperty(performance, "now", { value: () => at, configurable: true });
+  Object.assign(g, { requestAnimationFrame: (f: (at: number) => void) => frames.push(f), setTimeout: (run: () => void, ms: number) => timers.push({ at: at + ms, run }) });
+  try {
+    const c = new Clock(), { game } = c, steps: number[] = [], dates: number[] = [], rang: number[] = [];
+    let last = game.performance.now();
+    const loop = (now: number) => { steps.push(now - last); last = now; dates.push(game.Date.now()); game.requestAnimationFrame(loop); };
+    const run = (n: number) => { for (let i = 0; i < n; i++) { at += 16; for (const t of timers.splice(0)) if (t.at <= at) t.run(); else timers.push(t); for (const f of frames.splice(0)) f(at); } };
+    game.requestAnimationFrame(loop);
+    game.setTimeout(() => rang.push(game.performance.now()), 500);
+    run(10);
+    const played = steps.length, before = last;
+    c.pause(); run(2000);
+    assert.deepEqual([steps.length, game.performance.now() - before < 16, rang], [played, true, []], "32 seconds go by, and the game's clock stands");
+    c.resume(); run(40);
+    assert.ok(steps.length > played + 30 && Math.max(...steps) <= 17, `its longest step was ${Math.max(...steps)} ms`);
+    assert.ok(dates.every((d, i) => !i || d - dates[i - 1] <= 18), "the date as well");
+    assert.ok(rang.length === 1 && Math.abs(rang[0] - 5500) <= 20, `a timer of half a second rang after ${rang[0] - 5000} ms of the game`);
+  } finally { Object.assign(g, { requestAnimationFrame, setTimeout }); Object.defineProperty(performance, "now", { value: real, configurable: true, writable: true }); }
+});
+
 test("a fault of the tool keeps no frame from the game", () => {
   const said: unknown[][] = [], { error } = console, { onDraw } = stage;
   console.error = (...what) => { said.push(what); };

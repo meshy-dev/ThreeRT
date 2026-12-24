@@ -24,8 +24,9 @@ export interface Clicked {
   textured: boolean; animated: boolean; copy: string; copies: number;
   /** The game draws this many as one object, so they can only change together. */
   together?: number;
-  /** What can move as one, where that is more than one thing: from the clicked mesh up, by the names of `Place.things`. */
-  things?: { name: string; label: string; meshes: number; size: [number, number, number] }[];
+  /** What can move as one, where that is more than one thing: from the clicked mesh up, by the names of `Place.things`.
+   *  `also`: how far the edits of other assets have taken it, such as of its other parts in a game that is built in code. */
+  things?: { name: string; label: string; meshes: number; size: [number, number, number]; also?: { by: string; way: [number, number, number]; turn: number }[] }[];
 }
 
 export type ToGame =

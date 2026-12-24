@@ -25,7 +25,10 @@ What the renderer's code may be written from is in [PROVENANCE.md](PROVENANCE.md
 
 [editor/INTENTION.md](../editor/INTENTION.md) says what the editor is for and holds its contracts, such as that a game
 never notices it and that one note is one edit. Read it before changing anything in `editor/`; a change that breaks a
-contract needs the word of the people who own the editor first. `node --test editor/test/contracts.test.ts` checks it.
+contract needs the word of the people who own the editor first. `node --test editor/test/contracts.test.ts` checks that
+each contract names tests that exist. The tests themselves run with `npm test`. Those that play a game need a desktop host
+and are skipped on CI, so run them where one is built before merging a change in `editor/`
+([how](../editor/README.md#tests)).
 
 ## The merge gate
 

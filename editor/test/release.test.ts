@@ -41,7 +41,7 @@ function saveEdits() {
   // One of them keeps half of the game's colour.
   for (const [i, c] of COLORS.entries()) { edit("assets/rock.glb", [{ op: "recolor", color: "#" + c, amount: i === 3 ? 0.5 : 1 }], `rock#${i + 1}`); edit(postKey, [{ op: "recolor", color: "#" + c, amount: 1 }], `Post#${i + 1}`); }
   edit("assets/rock.glb", [{ op: "flatten", where: "top", depth: 0.3 }], "rock#2");
-  edit(heldKey, [{ op: "recolor", color: "#123456" }]);
+  edit(heldKey, [{ op: "recolor", color: "#123456" }, { op: "move", right: 3 }]);
   // One stands somewhere else, one post is turned, and one of the many in a pile lies beside it.
   edit("assets/rock.glb", [{ op: "move", right: 1.5, away: -2 }], "rock#3");
   edit(postKey, [{ op: "move", up: 1, turn: 90 }], "Post#2");
@@ -80,6 +80,7 @@ test("a build shows on every copy what the live game shows, and leaves the game 
   const moved = (frame: number, name: string) => { const from = place(plain, frame, name); return place(built, frame, name).map((v, i) => +(v - from[i]).toFixed(3)); };
   assert.deepEqual([6, 14, 94].map(f => moved(f, "rock b")), Array(3).fill([0, 0, 1.5, 0, 2]), "it stands somewhere else, also when the level starts again");
   assert.deepEqual([moved(6, "rock a"), moved(6, "rock c"), moved(6, "pile")], [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [0, 0, 0, 0, -7]]);
+  assert.deepEqual([0, 6, 70].map(f => moved(f, "mushroom")), Array(3).fill([0, 0, 3, 0, 0]), "also what the game puts back in every frame");
   assert.deepEqual(built.stand, live.stand);
   assert.deepEqual(["x", "z"].map((_, i) => +(built.stand["rock b"][i * 2] - plain.stand["rock b"][i * 2]).toFixed(3)), [1.5, 2], "and so does its collider");
   assert.deepEqual(["rock b", "mushroom"].map(n => shape(built, n) === shape(plain, n)), [false, false], "parts from another program");

@@ -4,7 +4,8 @@
 // does and can keep it from the game. Events that belong to the tool's own panel never reach the game at all.
 
 const TYPES = ["keydown", "keyup", "keypress", "pointerdown", "pointermove", "pointerup", "pointercancel", "lostpointercapture", "gotpointercapture",
-  "mousedown", "mousemove", "mouseup", "click", "dblclick", "auxclick", "contextmenu", "wheel", "input", "change", "focus", "blur", "focusin", "focusout",
+  "pointerover", "pointerout", "pointerenter", "pointerleave", "mousedown", "mousemove", "mouseup", "mouseover", "mouseout", "mouseenter", "mouseleave", "click", "dblclick", "auxclick", "contextmenu", "wheel",
+  "touchstart", "touchmove", "touchend", "touchcancel", "input", "change", "focus", "blur", "focusin", "focusout",
   "compositionstart", "compositionupdate", "compositionend", "pointerlockchange", "pointerlockerror", "resize", "visibilitychange"];
 
 /** Whether an event is the window's own. On the desktop host its target is another object than `window`. */
@@ -31,6 +32,9 @@ export class InputGate {
   private readonly down = new Set<string>();
   private readonly buttonsTold = new Map<number, { target: EventTarget; init: PointerEventInit }>();
   private readonly buttonsDown = new Set<number>();
+  /** The same for fingers on a screen. */
+  private readonly touchesTold = new Map<number, Touch>();
+  private touches = new Set<number>();
   private readonly captured = new Set<{ el: Element; id: number }>();
   private locked: Element | null = null;
   private focused: HTMLElement | null = null;
@@ -72,6 +76,7 @@ export class InputGate {
     if (type === "pointerdown") this.buttonsDown.add(pointer.button);
     if (type === "pointerup") this.buttonsDown.delete(pointer.button);
     if (type === "pointercancel") this.buttonsDown.clear();
+    if (type.startsWith("touch")) this.touches = new Set(Array.from((e as TouchEvent).touches, t => t.identifier));
     const target = e.target as Node | null, onWindow = isWindow(target), onPanel = !!target && !onWindow && !!this.panel()?.contains?.(target);
     if (type === "blur" && onWindow) { this.down.clear(); this.buttonsDown.clear(); }
     const typing = onPanel && (target as Element).getAttribute("data-act") === "note" && !!(target as HTMLInputElement).value;
@@ -98,6 +103,7 @@ export class InputGate {
         pointerType: pointer.pointerType, isPrimary: true, clientX: pointer.clientX, clientY: pointer.clientY } });
     }
     if (type === "pointerup") this.buttonsTold.delete(pointer.button);
+    if (type.startsWith("touch")) for (const t of Array.from((e as TouchEvent).changedTouches)) if (type === "touchstart") this.touchesTold.set(t.identifier, t); else if (type !== "touchmove") this.touchesTold.delete(t.identifier);
     if (type === "blur" && onWindow) { this.told.clear(); this.buttonsTold.clear(); }
   }
 
@@ -137,6 +143,10 @@ export class InputGate {
         this.buttonsTold.delete(button);
         target.dispatchEvent(this.stamp(new PointerEvent("pointerup", init)));
         target.dispatchEvent(this.stamp(new MouseEvent("mouseup", init)));
+      }
+      for (const [id, touch] of [...this.touchesTold]) if (!this.touches.has(id)) {
+        this.touchesTold.delete(id);
+        touch.target.dispatchEvent(this.stamp(new TouchEvent("touchend", { bubbles: true, cancelable: true, touches: [...this.touchesTold.values()], changedTouches: [touch] })));
       }
       if (lost) document.dispatchEvent(new Event("pointerlockchange"));
     } finally { this.replaying = false; }

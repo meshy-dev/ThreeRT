@@ -25,7 +25,7 @@ description: Change ThreeRT's live editor, the layer that pauses any running thr
    ```sh
    npx tsc -p editor
    node --test editor/test/contracts.test.ts                   # INTENTION.md and the tests it names
-   node --test editor/test/{llm,rounds,store,place}.test.ts    # notes, rounds, versions, places: a few seconds
+   node --test editor/test/{llm,rounds,talk,store,place}.test.ts   # notes, questions, versions, places: a few seconds
    node --test editor/test/game.test.ts                        # the in-game code with three.js alone
    node --test editor/test/live.test.ts                        # the real game; needs a desktop host, see the README
    node editor/test/notes.eval.ts                              # what the real model makes of notes; needs `claude`

@@ -254,6 +254,23 @@ test("a change for several copies says when one of them went its own way, and a 
   assert.deepEqual([s.get(rock).version, s.get(rock).redo], [at, true]);
 });
 
+test("an edit that was undone can be done again after a new one that is taken back", () => {
+  const s = new Store(project()), all = () => { const { version, redo, history } = s.get(rock); return [version, redo, history.length]; };
+  for (const plan of [FLAT, MOSS]) s.apply(rock, plan, {}, "cli");
+  s.move(rock, -1);
+  assert.deepEqual(all(), [1, true, 2]);
+  const { version } = s.apply(rock, BIG, {}, "note");
+  assert.deepEqual(all(), [version, false, 2]);
+  s.drop(rock, version);
+  assert.deepEqual(all(), [1, true, 2]);
+  s.move(rock, 1);
+  assert.deepEqual(ids(s), ["flatten1", "cover1"]);
+  // All of it was undone.
+  s.move(rock, -1); s.move(rock, -1);
+  s.drop(rock, s.apply(rock, BIG, {}, "note").version);
+  assert.deepEqual([all(), ids(s)], [[0, true, 2], []]);
+});
+
 test("a slider that is no slider is refused, and one for a number that is not there is named", () => {
   const s = new Store(project()), add = [{ op: "flatten" }], go = (sliders: unknown) => s.apply(rock, { add, sliders } as Plan, {}, "cli", undefined, true);
   assert.throws(() => go([5]), /slider 1: A slider has to be an object.*For example/s);
@@ -503,6 +520,9 @@ test("what is baked into a new shape has no slider any more, and nobody is told 
   assert.deepEqual(s.replace(crate, lid(now()), {}).sliders.map(x => x.label), ["Blue"]);
   const idle = s.apply(crate, { change: [{ step: "scale1", size: 1.2 }] }, {}, "note");
   assert.deepEqual([idle.change.partsChanged, idle.warnings.map(w => w.message.split(":")[0])], [[], ["Nothing looks different"]]);
+  // A move never changes how it looks.
+  s.apply(crate, { add: [{ op: "move", right: 1 }] }, {}, "note");
+  assert.deepEqual(s.apply(crate, { change: [{ step: "move1", right: 0.5 }] }, {}, "note").warnings, []);
   assert.match(describe({ name: "crate", source: s.source(crate).model, steps: s.get(crate).steps, place: {} }), /"replace1".*\(a new shape of Lid from another program\..*add a new step/);
 });
 

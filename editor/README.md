@@ -66,8 +66,13 @@ The model can answer a note with a question instead of operations. The kinds of 
 | a choice | a note that can mean two things that differ a lot | the option |
 
 An answer in other words works for all of them. Nothing changes before the model has all it needs. Then the note is one
-version, and one undo takes it back, however many questions there were. It has six at most. Other objects can be edited
-while a question is open. The command line has no player to ask, so a note there never comes back with a question.
+version, and one undo takes it back, however many questions there were. It has six rounds at most. The command line has no
+player to ask, so a note there never comes back with a question.
+
+While a question is open, a click answers it. A drag, a click that comes right with the question and a text that was
+begun before it do not. “Later” sets the question aside, so that other objects can be clicked and edited, and “Answer”
+takes it up again. Notes that are already on their way, and edits from the command line, go on in the meantime. Another
+note on the same object waits for its turn.
 
 A new kind is an entry in `asks.ts` with what the model reads about it, the facts that `tell()` writes for the answer, and
 the click in [answer.ts](game/answer.ts).
@@ -76,13 +81,17 @@ the click in [answer.ts](game/answer.ts).
 
 A move is about one object of the scene, in the game's own place for it: what the player clicked, together with the
 meshes that hang together with it, or one of many instances. A plan can also name the `piece` that was clicked or the
-`group` around it. Right and away are the player's at the note. On the command line right is the world's +x and away -z.
-A click on the ground puts the object on it, as deep in it or as high above it as it is now. One on a wall puts it
+`group` around it. A room with its floor, the group of all enemies, a camera and a bone never stand for the thing in
+them. A click on the ground puts the object on it, as deep in it or as high above it as it is now. One on a wall puts it
 against that, one under a roof hangs it there. Its colliders, its body and the lights inside it go along.
+
+Right and away are the player's at the note. They are kept in the terms of what the object hangs in, so a cup that was
+moved on a tray stays there when the tray turns. The command line, which has no player, uses that thing's own +x and -z.
 
 An object that the game leaves alone, or steers by its own place, gets the new place as if the game had put it there, so
 its rules go by that. Where the game sets the place all the time, the edit is added when the object is drawn, and the
-panel says that the game's rules may still go by the old place. A turn is always added that way.
+panel says that the game's rules may still go by the old place. A turn is always added that way. A thing that the game
+takes into somebody's hand is where the hand is, and stays where the game puts it down.
 
 ## The command line
 
@@ -228,8 +237,8 @@ had.
   plan that is refused goes back once with the reason. The operations are applied as soon as they have arrived; the
   sliders follow a moment later. Sliders and undo never call the model.
 
-`claude` runs in an empty folder with no tools. It gets the note and the description of the clicked object, and nothing
-else of the project.
+`claude` runs in an empty folder with no tools. It gets the note, the description of the clicked object with the names of
+the groups it is in, and what the player points at or says when it asks. It gets nothing else of the project.
 
 ## Tests
 
@@ -240,7 +249,10 @@ sample without a window, with fixed steps and scripted keys, and compare the gam
 ```sh
 node --test editor/test/game.test.ts    # the in-game code with three.js alone, without the host
 node --test editor/test/draw.test.ts    # what a paused game draws again, and what a click hits
-node --test editor/test/live.test.ts    # pause, swap, colliders, undo, restart, failures
+node --test editor/test/place.test.ts   # moving things: what goes along, places, undo, games that move them too
+node --test editor/test/talk.test.ts    # questions, with the real panel and input, without a renderer or model
+node --test editor/test/rounds.test.ts  # questions, as the tool on your machine sees them
+node --test editor/test/live.test.ts    # pause, swap, colliders, undo, restart, failures, a question on the real host
 node --test editor/test/contracts.test.ts   # INTENTION.md
 node editor/test/notes.eval.ts          # what the real model makes of some notes; not part of npm test
 ```
@@ -275,7 +287,8 @@ node editor/test/notes.eval.ts          # what the real model makes of some note
   the new look. Until then the object shows the game's look where the two disagree. A colour or glow that never rests,
   such as a slow pulse, therefore stays the game's, and only the rest of the edit shows.
 - “Wider” works on both horizontal directions: an object that is made twice as wide is twice as deep as well.
-- All instances of an `InstancedMesh` change together. The panel says how many there are.
+- All instances of an `InstancedMesh` change their shape and look together. The panel says how many there are. Each can be
+  moved by itself.
 - Copies are told apart by the order in which the game makes them. In a game that makes them in another order every time,
   an edit of “only this one” can return on another copy after a restart. An edit of all copies is not affected. A level
   that is built again with its objects in other places has new copies, without the edits of single ones. And an enemy that
@@ -311,6 +324,7 @@ node editor/test/notes.eval.ts          # what the real model makes of some note
   down for itself, a moved object still blocks the way at its old place.
 - Things that a game has put side by side in the scene without a group around them move one by one: a table and what
   stands on it, or a figure whose parts are all children of the scene.
+- A room that is one box seen from inside, in a material without light, counts as sky: a click on its floor is no place.
 - A move of a single instance stays with its number. A game that gives the numbers to other things later moves those.
 - A picture that can't be read, such as a compressed one, keeps an average light of a quarter under a new colour. Where the
   game sets the colour with a shader of its own, new paint only tints it. An exported GLB shows such paint as a tint in other

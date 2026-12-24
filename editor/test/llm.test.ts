@@ -8,9 +8,11 @@ import { beforeSliders, Claude, LimitError, Recorded } from "../tool/claude.ts";
 import { describe } from "../asset/describe.ts";
 import { answerSchema, DEFAULT, noteWriter, readAnswer, summary, systemPrompt, type Style } from "../tool/llm.ts";
 import { OPERATIONS } from "../asset/ops.ts";
-import { ASKS, ROUNDS, spotsOf, type Reply, type Round } from "../asset/asks.ts";
+import { ASKS, ROUNDS, placeAfter, type Reply, type Round } from "../asset/asks.ts";
 import { applyPlan, PLANNED, type Place } from "../asset/plan.ts";
 import { Store } from "../asset/store.ts";
+
+const spotsOf = (rounds: Round[]) => placeAfter({}, rounds).spots!;
 
 const dir = mkdtempSync(join(tmpdir(), "edit-llm-"));
 cpSync(join(import.meta.dirname, "../sample/rock-yard/assets"), join(dir, "assets"), { recursive: true });
@@ -148,6 +150,7 @@ test("a question that no player can answer is refused, with the reason", async (
   assert.match((await refused(OVER_THERE.ask))!, /Nobody can answer a question now.*threert edit play/);
   assert.match((await refused(OVER_THERE.ask, Array(ROUNDS).fill(OVER_THERE)))!, /answered enough questions/);
   assert.equal((await asked([{ ask: OVER_THERE.ask }], Array(ROUNDS - 1).fill(OVER_THERE)).answer).ask!.for, "place");
+  assert.equal(ROUNDS, 6, "the README says so");
   assert.ok(asked([good], undefined).heard[0].endsWith("Note: put it over there\nThe player is not at the game now: ask nothing."));
 });
 

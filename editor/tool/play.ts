@@ -8,7 +8,7 @@ import { messageFile, type AssetState, type Clicked, type TestRun, type ToGame, 
 import type { Reply } from "./claude.ts";
 import type { LiveBuild, LivePage } from "./build.ts";
 import { PageLine } from "./page.ts";
-import { newClick, spotsOf, type Ask, type Reply as Said, type Round } from "../asset/asks.ts";
+import { newClick, placeAfter, type Ask, type Reply as Said, type Round } from "../asset/asks.ts";
 import type { Place, Plan, Step } from "../asset/plan.ts";
 import { stamp, Store, writeWhole } from "../asset/store.ts";
 
@@ -135,7 +135,8 @@ export class Session extends EventEmitter {
   /** A page of the game starts, the first one or one that was loaded again. Its first message has every list that can be
    *  read, and what is wrong with the others. */
   private hello(): ToGame {
-    // Whatever the page before it still waited for is gone.
+    // Whatever the page before it still waited for is gone. The next one counts its notes from 1 again.
+    this.pages++;
     for (const a of this.answers.values()) a.fail(new Error("The game has been opened again"));
     this.drop("the game has been opened again");
     for (const known of [this.answers, this.fresh, this.refusals, this.times, this.given, this.lost]) known.clear();
@@ -143,6 +144,9 @@ export class Session extends EventEmitter {
     const assets = keys.flatMap(k => { try { return [this.state(k, m => lines.push(m))]; } catch (e) { lines.push((e as Error).message); return []; } });
     return { t: "hello", assets, test: this.test, ...(lines.length ? { problems: lines } : {}) };
   }
+
+  /** How often the game has been opened. */
+  private pages = 0;
 
   /** Nobody will answer these any more. */
   private drop(why: string) { for (const a of this.asked.values()) a.fail(new Gone(why)); this.asked.clear(); }
@@ -263,20 +267,24 @@ export class Session extends EventEmitter {
   private enqueue(m: ToTool & { t: "note" }) {
     const before = this.queues.get(m.key) ?? Promise.resolve();
     if (this.queues.has(m.key)) this.send({ t: "status", note: m.note, text: "Waiting for the note before it…" });
-    const job = before.then(() => this.note(m)).catch(e => { this.send(e instanceof Gone ? { t: "failed", message: `“${m.text}” was given up: ${e.message}.` } : { t: "failed", note: m.note, message: (e as Error).message }); this.emit("noted", { note: m.note, error: (e as Error).message }); });
+    const page = this.pages, job = before.then(() => this.note(m, page)).catch(e => { this.send(e instanceof Gone || page !== this.pages ? { t: "failed", message: `“${m.text}” was given up: ${(e as Error).message}.` } : { t: "failed", note: m.note, message: (e as Error).message }); this.emit("noted", { note: m.note, error: (e as Error).message }); });
     this.queues.set(m.key, job);
     void job.then(() => { if (this.queues.get(m.key) === job) this.queues.delete(m.key); });
   }
 
   /** Hands the game back to the player with a question. Undefined: they have given the note up. */
-  private ask(note: number, ask: Ask): Promise<Said | undefined> {
+  private ask(note: number, ask: Ask, page: number): Promise<Said | undefined> {
+    if (page !== this.pages) throw new Gone("the game has been opened again");
     return new Promise((done, fail) => { this.asked.set(note, { done, fail }); this.send({ t: "ask", note, ask }); });
   }
 
   /** One note, however often the model and the player take turns: nothing changes before the model has all it needs, and
    *  then it is one version, which one undo takes back. */
-  private async note(m: ToTool & { t: "note" }) {
+  private async note(m: ToTool & { t: "note" }, page: number) {
     if (!this.writer) throw new Error("No LLM is connected, so notes can't be read. Sliders, undo and the command line still work.");
+    if (page !== this.pages) throw new Gone("the game has been opened again");
+    // A page that is opened in the meantime has notes of its own with these numbers.
+    const mine = () => page === this.pages ? m.note : undefined;
     const t: Partial<Timing> & { at: number } = { at: m.at, note: m.text, key: m.key, click: m.clickAt - m.at };
     this.times.set(m.note, t);
     this.send({ t: "status", note: m.note, text: "Thinking…" });
@@ -284,8 +292,8 @@ export class Session extends EventEmitter {
     let { place, clicked } = m;
     const show = (plan: Plan, said?: string) => {
       const done = this.store.apply(m.key, plan, place, "note", m.text);
-      if (done.changed) this.fresh.set(m.note, { key: m.key, version: done.version });
-      this.answer(m.key, { note: m.note, said, cannot: plan.cannot, warnings: done.warnings.map(w => w.message) });
+      if (done.changed && mine() !== undefined) this.fresh.set(m.note, { key: m.key, version: done.version });
+      this.answer(m.key, { note: mine(), said, cannot: plan.cannot, warnings: done.warnings.map(w => w.message) });
       if (done.changed) { this.export(m.key); t.saved = epoch() - t.at; }
       return done;
     };
@@ -308,17 +316,17 @@ export class Session extends EventEmitter {
       // The question came after some operations. They come again with the rest.
       if (first?.done.changed) { this.store.drop(m.key, first.done.version); this.answer(m.key, {}); }
       first = undefined;
-      const reply = await this.ask(m.note, answer.ask);
+      const reply = await this.ask(m.note, answer.ask, page);
       if (!reply) {
         this.times.delete(m.note);
         this.answer(m.key, { note: m.note, said: "Given up. Nothing was changed." });
         this.emit("noted", { note: m.note, answer, rounds, given: true });
         return;
       }
-      rounds.push({ ask: answer.ask, reply });
+      rounds.push({ ask: answer.ask, reply, steps: this.store.get(m.key).steps });
       const bit = newClick(rounds);
-      place = { ...m.place, spots: spotsOf(rounds), ...(bit ? { at: bit.at, facing: bit.facing } : {}) };
-      if (bit) clicked = { ...m.clicked, part: bit.name, facing: bit.side, height: bit.height };
+      place = placeAfter(m.place, rounds);
+      if (bit) clicked = { ...m.clicked, part: bit.name, facing: bit.side, height: bit.height, things: bit.told ?? m.clicked.things };
       t.at = epoch();
       this.send({ t: "status", note: m.note, text: "Thinking…" });
     }
@@ -334,12 +342,12 @@ export class Session extends EventEmitter {
     let done: ReturnType<typeof show>;
     if (early && (same || this.store.get(m.key).version !== early.version)) {
       done = { ...early, sliders: this.store.setSliders(m.key, early.version, { ...rest, sliders }) };
-      this.answer(m.key, same ? {} : { note: m.note, said: answer.said, cannot: answer.plan.cannot, warnings: early.warnings.map(w => w.message) });
+      this.answer(m.key, same ? {} : { note: mine(), said: answer.said, cannot: answer.plan.cannot, warnings: early.warnings.map(w => w.message) });
     } else {
       if (early) { this.store.drop(m.key, early.version); t.frame = undefined; }
       done = show(answer.plan, answer.said);
     }
-    if (!done.changed) this.times.delete(m.note); else this.finish(m.note);
+    if (mine() !== undefined) if (done.changed) this.finish(m.note); else this.times.delete(m.note);
     this.emit("noted", { note: m.note, answer, done, rounds });
   }
 

@@ -210,6 +210,9 @@ export class Colliders {
   private belongs(k: Known, stands: Stand[]): boolean {
     const { tie, collider } = k;
     if (tie) return tie.meshes.some(m => stands.some(s => s.mesh === m && (s.n === undefined || s.n === tie.n)));
+    // A height field is the ground, whatever stands in its middle.
+    const shape = this.read(k);
+    if (!shape.vertices && !this.half(shape)) return false;
     const body = collider.parent(), box = this.around(k), size = box.getSize(new THREE.Vector3()), mid = box.getCenter(new THREE.Vector3());
     const each = stands.map(s => boxOf([s.at], [s.mesh.geometry])), whole = each.reduce((a, b) => a.union(b), new THREE.Box3()), large = whole.getSize(new THREE.Vector3()), center = whole.getCenter(new THREE.Vector3());
     if (!whole.clone().expandByScalar(0.05 * large.length()).containsPoint(mid)) return false;
@@ -221,7 +224,20 @@ export class Colliders {
     }
     if (collider.isSensor()) return size.toArray().every((v, i) => v <= 4 * Math.max(large.getComponent(i), 0.25 * large.length()));
     const fits = (b: THREE.Box3) => { const s = b.getSize(new THREE.Vector3()), most = Math.max(s.x, s.y, s.z); return [0, 1, 2].every(i => { const by = size.getComponent(i) / Math.max(s.getComponent(i), 0.02 * most); return by >= 0.5 && by <= 1.6; }) && mid.distanceTo(b.getCenter(new THREE.Vector3())) <= 0.3 * most; };
-    return fits(whole) || each.some(fits) || size.toArray().every((v, i) => v <= 1.05 * large.getComponent(i)) && Math.hypot(mid.x - center.x, mid.z - center.z) <= 0.25 * Math.max(large.x, large.z);
+    if (fits(whole) || each.some(fits)) return true;
+    if (!size.toArray().every((v, i) => v <= 1.05 * large.getComponent(i)) || Math.hypot(mid.x - center.x, mid.z - center.z) > 0.25 * Math.max(large.x, large.z)) return false;
+    // A rough one right inside, or that of a rock at the foot of the tree.
+    const at = new THREE.Matrix4(), its = (m: THREE.Mesh, n?: number) => stands.some(s => s.mesh === m && (s.n === undefined || s.n === n));
+    let top: THREE.Object3D = stands[0].mesh, others = false;
+    while (top.parent) top = top.parent;
+    top.traverseVisible(o => {
+      const m = o as THREE.Mesh, many = (m as THREE.InstancedMesh).isInstancedMesh ? m as THREE.InstancedMesh : undefined;
+      if (m.isMesh && m.geometry?.attributes.position?.count) for (let n = 0; !others && n < (many?.count ?? 1); n++) {
+        if (many) { many.getMatrixAt(n, at); at.premultiply(m.matrixWorld); } else at.copy(m.matrixWorld);
+        others = !its(m, many && n) && fits(boxOf([at], [m.geometry]));
+      }
+    });
+    return !others;
   }
 
   /** The box in the world around a collider. */

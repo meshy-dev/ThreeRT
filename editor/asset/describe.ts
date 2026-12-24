@@ -1,8 +1,9 @@
 // An asset in a few lines, for an LLM or a person: parts with sizes and materials, what has been edited, what was
 // clicked. Everything is measured from the mesh in code, so it costs no model call.
 import { Body, linearToHex, type Model, type Part, type Vec3 } from "./model.ts";
-import { OBJECT, applies, evaluate, seen, shapes, type Place, type Step } from "./plan.ts";
+import { OBJECT, applies, evaluate, nameOf, seen, shapes, type Place, type Step } from "./plan.ts";
 import { OPERATIONS } from "./ops.ts";
+import { inWords } from "./asks.ts";
 import { partsIn } from "./parts.ts";
 import type { Clicked } from "../game/messages.ts";
 
@@ -70,12 +71,14 @@ export function describe(opts: { name: string; source: Model; steps: Step[]; pla
   if (some.length < shown.length) lines.push(`- and ${shown.length - some.length} more parts`);
   if (clicked) lines.push(`Clicked: ${clicked.part ?? "it"}, on ${clicked.facing === "top" ? "a surface facing up" : clicked.facing === "bottom" ? "the underside" : "the side"}, ${clicked.height * 100 | 0}% of the way up`);
   if (clicked?.things) lines.push("Can move as one: " + clicked.things.map(t => `${t.name} = ${t.label || (t.name === OBJECT ? name : "")}${t.meshes > 1 ? ` (${t.meshes} meshes together)` : ""}, ${t.size.map(v => v + " m").join(" × ")}`.replace("= ,", "=")).join("; "));
+  const { right, away } = place.sight ?? { right: [1, 0, 0], away: [0, 0, -1] }, along = (d: number[], way: Vec3) => d.reduce((sum, v, i) => sum + v * way[i], 0);
+  for (const t of clicked?.things ?? []) for (const { by, way, turn } of t.also ?? []) lines.push(`An edit of ${by} has moved ${t.name} already: ${inWords({ right: along(right, way), away: along(away, way), up: way[1] })}${turn ? `, turned by ${turn} degrees` : ""}. It is not in the list of edits. To take it back, move it the other way.`);
   lines.push(mine.length ? "Edits so far, in order:" : "Edits so far: none");
   for (const s of mine) {
     if (!shapes(s)) {
       // As the player sees it from where they are now.
-      const { thing } = s, what = thing && Object.entries(place.things ?? {}).find(([, t]) => t.part === thing.part && t.up === thing.up && t.nth === thing.nth)?.[0];
-      lines.push("- " + JSON.stringify({ ...writeStep(place.sight ? seen(s, place.sight) : s), ...(what && what !== OBJECT ? { what } : {}) }) + (thing && place.things && !what ? " (of another thing than the ones that can move now)" : ""));
+      const what = nameOf(s.thing, place);
+      lines.push("- " + JSON.stringify({ ...writeStep(place.sight ? seen(s, place) : s), ...(what && what !== OBJECT ? { what } : {}) }) + (place.things && !what ? " (of another thing than the ones that can move now)" : ""));
       continue;
     }
     const shaped = [...new Set((s.file ? partsIn(s.file) : []).filter(t => t.shape).map(t => t.part))].join(", ");

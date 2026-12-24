@@ -25,21 +25,26 @@ export interface Step extends Target {
   /** What a step about the scene is about. Absent: the object that the copy most likely is. */
   thing?: Thing;
 }
-/** Something that a game can move as one: the clicked mesh, or a group that it is in. `part`: the clicked mesh by its
- *  part's id. `up`: how many parents above it. `nth`: the one of many instances. `about`: the point it turns around, in its
- *  own space. */
-export interface Thing { part: string; up: number; nth?: number; about: Vec3 }
+/** Something that a game can move as one: a mesh, or a group that it is in. `part`: the mesh by its part's id. `up`: how
+ *  many parents above it. `nth`: the one of many instances. `about`: the point it turns around, in its own space. `frame`:
+ *  how what it hangs in was turned in the world at the note, if it was. It takes the way along when it goes on turning. */
+export interface Thing { part: string; up: number; nth?: number; about: Vec3; frame?: Turn }
+/** A quaternion: x, y, z, w. */
+export type Turn = [number, number, number, number];
 /** Whether a step shapes this copy. */
 export const applies = (s: Step, copy?: string) => (!s.on || (copy !== undefined && s.on.includes(copy))) && !(copy !== undefined && s.except?.includes(copy));
 
 /** Where and on what the player clicked. */
 export interface Place {
   on?: string[]; within?: string[]; up?: Vec3; ups?: Record<string, Vec3>; at?: Vec3; facing?: Vec3; right?: Vec3; away?: Vec3; seed?: number;
+  /** The clicked copy. A move is about that one alone, also when the game makes others later, but for `all`. */
+  copy?: string; all?: boolean;
   /** The player's right and away in the world, both level. */
   sight?: { right: Vec3; away: Vec3 };
   /** What can move, by the names that a plan has for it. OBJECT is the one that is meant when it gives none. */
   things?: Record<string, Thing>;
-  /** The places that the player has pointed out, by name: how far each of the things has to go, in the world. */
+  /** The places that the player has pointed out, by name: how far each of the things has to go, in the world, from where
+   *  it stands without the moves of this list. */
   spots?: Record<string, Record<string, Vec3>>;
 }
 export const OBJECT = "object";
@@ -158,13 +163,30 @@ export function checkStep(label: string, written: Record<string, unknown>, parts
 
 const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2], mm = (v: number) => Math.round(v * 1000) / 1000 || 0;
 const RIGHT: Vec3 = [1, 0, 0], AWAY: Vec3 = [0, 0, -1];
-/** How far a move goes, in the world. */
+/** How far a move goes, in the world as it was at its note. */
 export const wayOf = ({ values: v, right = RIGHT, away = AWAY }: Step): Vec3 => [0, 1, 2].map(i => right[i] * (v.right as number) + away[i] * (v.away as number) + (i === 1 ? v.up as number : 0)) as Vec3;
-/** The same way as somebody with this view would say it. A player walks around between two notes, and left is another way
- *  then. `more`: this much further, in the world. */
-export function seen(s: Step, sight = { right: s.right ?? RIGHT, away: s.away ?? AWAY }, more: Vec3 = [0, 0, 0]): Step {
-  const way = wayOf(s).map((v, i) => v + more[i]) as Vec3;
-  return { ...s, ...sight, values: { ...s.values, right: mm(dot(way, sight.right)), away: mm(dot(way, sight.away)), up: mm(way[1]) } };
+const UNTURNED: Turn = [0, 0, 0, 1];
+/** A way with what the object hangs in turned as in `to`, when it was measured with that turned as in `from`. */
+export function turnedTo(way: Vec3, from: Turn = UNTURNED, to: Turn = UNTURNED): Vec3 {
+  if (from.every((v, i) => v === to[i])) return way;
+  const by = ([x, y, z]: Vec3, [a, b, c, w]: Turn): Vec3 => { const p = 2 * (b * z - c * y), q = 2 * (c * x - a * z), r = 2 * (a * y - b * x); return [x + w * p + b * r - c * q, y + w * q + c * p - a * r, z + w * r + a * q - b * p]; };
+  return by(by(way, [-from[0], -from[1], -from[2], from[3]]), to);
+}
+const same = (a?: Thing, b?: Thing) => a === b || !!a && !!b && a.part === b.part && a.up === b.up && a.nth === b.nth;
+/** What a move is about, by the name that a plan has for it. Undefined: something else than what was clicked. */
+export const nameOf = (thing: Thing | undefined, { things = {} }: Place): string | undefined => thing ? Object.keys(things).find(n => same(things[n], thing)) : OBJECT;
+/** How far the moves of a list have taken something for one copy, in the world as it is now. `but`: without this one. */
+export function gone(steps: Step[], name: string, place: Place, but?: Step): Vec3 {
+  const { things, on, copy = on?.[0] } = place, sum: Vec3 = [0, 0, 0];
+  for (const s of steps) if (s !== but && !shapes(s) && applies(s, copy) && nameOf(s.thing, place) === name) for (const [i, v] of turnedTo(wayOf(s), s.thing?.frame, things?.[name]?.frame).entries()) sum[i] += v;
+  return sum;
+}
+/** The same move as somebody would say it who looks from here, now. A player walks around between two notes, and left is
+ *  another way then. `more`: this much further, in the world. */
+export function seen(s: Step, { sight, things, ...place }: Place = {}, more: Vec3 = [0, 0, 0]): Step {
+  const { right, away } = sight ?? { right: s.right ?? RIGHT, away: s.away ?? AWAY }, now = things?.[nameOf(s.thing, { ...place, things }) ?? ""];
+  const way = (now ? turnedTo(wayOf(s), s.thing?.frame, now.frame) : wayOf(s)).map((v, i) => v + more[i]) as Vec3, { frame, ...thing } = s.thing ?? {} as Thing;
+  return { ...s, right, away, values: { ...s.values, right: mm(dot(way, right)), away: mm(dot(way, away)), up: mm(way[1]) }, ...(now && (s.thing || now.frame) ? { thing: s.thing ? { ...thing, ...(now.frame ? { frame: now.frame } : {}) } : now } : {}) };
 }
 
 const FIELDS = ["add", "change", "remove", "sliders", "cannot"], EXAMPLE: Plan = { add: [{ op: "flatten", where: "top" }] };
@@ -215,6 +237,13 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
       allowed: without.length && on!.length > 1 ? on!.map(c => `${c} has ${stepsOf(c)}`).join("; ") + ". Name one copy at a time" : known, example });
     return -1;
   };
+  // Where a place is, is only known when all other moves of the plan are.
+  const aims: { s: Step; way: Vec3; name: string }[] = [];
+  const aim = (label: string, s: Step, to: string, name: string | undefined) => {
+    const way = place.spots![to][name!];
+    if (way) aims.push({ s, way, name: name! });
+    else problems.push({ step: label, field: "to", value: to, message: name ? `Nobody has measured the way to ${to} for ${name}. Ask for the place again.` : `${label} is about something else than what was clicked, and ${to} says nothing about that. Add a move instead.`, example: { add: [{ op: "move", to }] } });
+  };
   const shared = (s: Step) => !!on && (!s.on || s.on.some(c => !on.includes(c)));
   const leave = (s: Step) => { if (s.on) s.on = s.on.filter(c => !on!.includes(c)); else s.except = [...s.except ?? [], ...on!]; };
   for (const id of plan.remove ?? []) {
@@ -229,8 +258,8 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
     let s: Step | undefined = next[mine(id, "step", "change", tunable[0] ? changeOf(tunable.find(t => t.op === String(id).replace(/\d+$/, "")) ?? tunable[0]) : EXAMPLE)];
     if (!s) continue;
     if (OPERATIONS[s.op].file) { problems.push({ step: id, field: "step", value: id, message: `${id} has its parts from a file and nothing to change. It stays as it is. Add a step instead, which works on those parts.`, example: { add: [{ op: "scale", height: 0.8 }] } }); continue; }
-    // The way to a place starts from where the object stands now, and numbers beside it go on from there.
-    const { scene } = OPERATIONS[s.op], from = scene ? seen(s, place.sight) : s;
+    // Numbers beside a place go on from there.
+    const { scene } = OPERATIONS[s.op], from = scene ? seen(s, place) : s;
     const written = { op: s.op, part: s.part, where: s.where, above: s.above, below: s.below, ...from.values, ...(fields.to ? { right: 0, away: 0, up: 0 } : {}), ...fields };
     const found: Problem[] = [], checked = checkStep(id, written, s.part && fields.part === undefined ? [...parts, s.part] : parts, !!(place.at ?? s.at), found, place);
     if (!checked) {
@@ -240,9 +269,8 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
       problems.push(...found.map(f => ({ ...f, example: Object.keys(right).length ? { step: id, ...right } : changeOf(s!) })));
       continue;
     }
-    if (checked.to) checked.values = seen({ ...from, values: checked.values }, place.sight, wayOf(s).map((v, i) => v + spotFor(checked, place)[i]) as Vec3).values;
-    const thing = scene && checked.what ? place.things?.[checked.what] : s.thing;
-    if (JSON.stringify(thing) === JSON.stringify(s.thing) && TARGET.every(k => checked.target[k as keyof Target] === s![k as keyof Target]) && Object.entries(checked.values).every(([k, v]) => from.values[k] === v)) continue;
+    const thing = scene && checked.what ? place.things?.[checked.what] : from.thing;
+    if (!checked.to && same(thing, s.thing) && TARGET.every(k => checked.target[k as keyof Target] === s![k as keyof Target]) && Object.entries(checked.values).every(([k, v]) => from.values[k] === v)) continue;
     if (shared(s)) {
       const { except, ...rest } = s, own: Step = { ...rest, id: fresh(s.op).id, on: on!, values: { ...s.values } };
       leave(s);
@@ -253,6 +281,7 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
     Object.assign(s, checked.target);
     s.values = checked.values;
     if (scene) Object.assign(s, { right: from.right, away: from.away }, thing && { thing });
+    if (checked.to) aim(id, s, checked.to, checked.what ?? nameOf(s.thing, place));
     if (checked.target.where === "click" && !s.at) Object.assign(s, { at: place.at, facing: place.facing });
   }
   for (const [i, written] of (plan.add ?? []).entries()) {
@@ -262,7 +291,9 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
     if (!checked) continue;
     const { id, n } = fresh(written.op), { target, values } = checked, thing = place.things?.[checked.what ?? OBJECT];
     if (OPERATIONS[written.op].scene) {
-      next.push(seen({ id, op: written.op, ...target, values, ...placed({ on: place.on }), ...(thing ? { thing } : {}), ...place.sight, seed: 1 }, place.sight, checked.to ? spotFor(checked, place) : undefined));
+      const s: Step = { id, op: written.op, ...target, values, ...placed({ on: place.on ?? (place.copy && !place.all ? [place.copy] : undefined) }), ...(thing ? { thing } : {}), ...place.sight, seed: 1 };
+      next.push(s);
+      if (checked.to) aim(label, s, checked.to, checked.what ?? OBJECT);
       continue;
     }
     next.push({ id, op: written.op, ...target, values, ...placed(place), seed: ((place.seed ?? 1) + n * 101) & 0xffff,
@@ -274,11 +305,9 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
     if (wrong) problems.push({ step: `slider ${i + 1}`, field: "sliders", value: s, message: wrong, example: SLIDERS });
   }
   if (problems.length) throw new PlanError(problems);
+  for (const { s, way, name } of aims) { const others = gone(next, name, place, s); Object.assign(s, seen(s, place, way.map((v, i) => v - others[i]) as Vec3)); }
   return next;
 }
-
-/** The way to a place that the player has pointed out, for what is to move. */
-const spotFor = ({ to, what = OBJECT }: { to?: string; what?: string }, { spots }: Place): Vec3 => spots![to!][what] ?? Object.values(spots![to!])[0];
 
 /** The sliders a plan asked for, limited to numbers that exist, filled up with the values people adjust most.
  *  `unknown` gets a line for every one that is not there. */

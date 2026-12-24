@@ -324,7 +324,17 @@ test("put it over there: the player gets the game back, goes there and clicks, a
   const stands = (object: string) => s.do<Stands>("stands", { object }), foot = ({ low, high }: Stands) => [(low[0] + high[0]) / 2, low[1], (low[2] + high[2]) / 2];
   const near = (a: number[], b: number[], by: number, what: string) => assert.ok(a.every((v, i) => Math.abs(v - b[i]) <= by), `${what}: ${a.map(v => v.toFixed(3))} is not ${b}`);
   const asking = () => until(s, async () => !!(await s.do("asking")).ask, "the question"), frames = async (n: number) => { const from = (await s.do("clock")).frames; await until(s, async () => (await s.do("clock")).frames >= from + n, `${n} more pictures`); };
-  const say = async (text: string) => { await s.do("note", { text, all: false }); await asking(); }, answer = async (at: number[]) => { const shown = s.next("shown"), said = await s.do("point", { at }); assert.equal(said.error, undefined); await shown; };
+  const say = async (text: string) => { await s.do("note", { text, all: false }); await asking(); };
+  const key = async (code: string, key: string) => { for (const down of [true, false]) await s.do("key", { code, key, down }); };
+  /** Pressed at the first place, dragged over the others and let go at the last one. */
+  const mouse = async (...way: number[][]) => {
+    const send = (type: string, [x, y]: number[], buttons: number) => s.do("pointer", { type, x, y, buttons });
+    await send("pointermove", way[0], 0); await send("pointerdown", way[0], 1);
+    for (const at of way.slice(1)) await send("pointermove", at, 1);
+    await send("pointerup", way.at(-1)!, 0);
+  };
+  // A click that comes right after a question was meant for something else.
+  const soon = () => new Promise(r => setTimeout(r, 600));
   await drawn(s);
   await frames(60);
   await s.do("pause");
@@ -335,13 +345,22 @@ test("put it over there: the player gets the game back, goes there and clicks, a
   await say("put it over there");
   assert.match((await s.do("panel")).text, /Click the spot where it should stand\..*Never mind/);
   assert.deepEqual(await stands("crate-c"), crate, "nothing has moved yet");
-  await s.do("resume");
+  // All of it with the mouse and the keys. A drag looks around and is no answer.
+  await mouse([240, 170], [262, 170], [290, 176]);
+  assert.equal((await s.do("camera")).free, true);
+  assert.ok((await s.do("asking")).ask, "a drag is no answer");
+  await key("Backquote", "`");
   await frames(30);
+  assert.equal((await s.do("camera")).free, false);
   assert.match((await s.do("panel")).text, /Answer: Click the spot/);
-  await s.do("pause");
+  await key("Backquote", "`");
+  await until(s, async () => (await s.do("clock")).paused, "the pause");
   assert.match((await s.do("point", { x: 0.5, y: 0.02 })).error ?? "", /nothing here/i);
   assert.ok((await s.do("asking")).ask, "a click on the sky is no answer");
-  await answer([-4.3, 0, 3.7]);
+  await soon();
+  const { x: left, y: top } = await s.do("where", { at: [-4.3, 0, 3.7] }), moved = s.next("shown");
+  await mouse([left, top]);
+  await moved;
   let now = await stands("crate-c");
   near(foot(now), [-4.3, 0, 3.7], 0.03, "the crate");
   assert.deepEqual([await stands("crate-a"), await stands("rock-a")], others, "the others are where they were");
@@ -390,7 +409,7 @@ test("put it over there: the player gets the game back, goes there and clicks, a
   await s.do("redo");
   await again;
   await say("put it over there");
-  await s.do("answer", {});
+  await key("Escape", "Escape");
   await until(s, async () => { const rows = await s.do("rows"); return !rows.at(-1).busy && /Given up/.test(rows.at(-1).status); }, "the end of the note");
   assert.equal(s.store.get("assets/lantern.glb").version, 1);
   await end(s);

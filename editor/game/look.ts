@@ -9,7 +9,8 @@ import type { Stage, View } from "./stage.ts";
 
 export interface LookHost {
   under(x: number, y: number): Under | undefined;
-  click(x: number, y: number): void;
+  /** `began`: when the button went down. */
+  click(x: number, y: number, began: number): void;
   /** A drag has begun. */
   begun(): void;
   /** The camera stands somewhere else now. */
@@ -25,7 +26,7 @@ const FLY: Record<string, [right: number, up: number, ahead: number]> = { KeyW: 
 export class Look {
   private readonly stage: Stage;
   private readonly host: LookHost;
-  private drag?: { x: number; y: number; from: { x: number; y: number }; side: boolean; button: number; going?: { camera: FreeCamera; around?: THREE.Vector3 } };
+  private drag?: { x: number; y: number; from: { x: number; y: number }; side: boolean; button: number; began: number; going?: { camera: FreeCamera; around?: THREE.Vector3 } };
   private readonly keys = new Set<string>();
   private fast = false;
   private flown = 0;
@@ -49,14 +50,14 @@ export class Look {
     else if (type === "pointerup" && this.drag?.button === p.button || type === "pointercancel") {
       const { drag } = this;
       this.drag = undefined;
-      if (type === "pointerup" && drag && !drag.going && drag.button === 0 && !drag.side) this.host.click(drag.from.x, drag.from.y);
+      if (type === "pointerup" && drag && !drag.going && drag.button === 0 && !drag.side) this.host.click(drag.from.x, drag.from.y, drag.began);
     } else if (onPanel) return;
-    else if (type === "pointerdown" && !this.drag) this.drag = { x: p.clientX, y: p.clientY, from: { x: p.clientX, y: p.clientY }, side: p.button !== 0 || p.shiftKey, button: p.button };
+    else if (type === "pointerdown" && !this.drag) this.drag = { x: p.clientX, y: p.clientY, from: { x: p.clientX, y: p.clientY }, side: p.button !== 0 || p.shiftKey, button: p.button, began: realNow() };
     else if (type === "wheel") this.wheel(e as WheelEvent);
     else if (type === "keydown" || type === "keyup") this.key(e as KeyboardEvent);
     else if (type === "blur" && isWindow(e.target)) this.keys.clear();
     // The page must not scroll, open its menu, select text or take the focus from a note that has been begun.
-    if (type === "wheel" || type === "contextmenu" || type === "mousedown") e.preventDefault();
+    if (type === "wheel" || type === "contextmenu" || type === "mousedown" || type === "touchmove") e.preventDefault();
   }
 
   private pull(p: PointerEvent) {

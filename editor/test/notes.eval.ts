@@ -9,7 +9,7 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { newClick, spotsOf, type Ask, type Reply, type Round } from "../asset/asks.ts";
+import { newClick, placeAfter, type Ask, type Reply, type Round } from "../asset/asks.ts";
 import type { Vec3 } from "../asset/model.ts";
 import type { Place, Plan, WrittenStep } from "../asset/plan.ts";
 import { Store } from "../asset/store.ts";
@@ -118,7 +118,7 @@ await Promise.all(Array.from({ length: 5 }, async () => {
         rounds.push({ ask: answer.ask, reply: reply(c, answer.ask, asks.length) });
         asks.push(answer.ask);
         const bit = newClick(rounds);
-        place = { ...PLACE, spots: spotsOf(rounds), ...(bit ? { at: bit.at, facing: bit.facing } : {}) };
+        place = { ...PLACE, spots: placeAfter({}, rounds).spots, ...(bit ? { at: bit.at, facing: bit.facing } : {}) };
         if (bit) clicked = { ...clicked, part: bit.name, facing: bit.side, height: bit.height };
       }
     } catch (e) { error = (e as Error).message; }

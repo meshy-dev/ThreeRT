@@ -88,6 +88,10 @@ export class Driver {
         return typeof said === "string" ? { error: said, at } : { ...said, at };
       }
       case "answer": live.answer(a.reply); return;
+      // What a person does with the panel: text and Enter, or one of its buttons.
+      case "type": live.panel.type(a.text); return;
+      case "press": live.panel.press(a.button); return;
+      case "where": return a.object ? this.screen(a.object, a.lift) : this.project(new THREE.Vector3(...a.at as [number, number, number]));
       case "slide": live.setSlider(a.step, a.param, a.value, !!a.done); return;
       case "undo": case "redo": live.back(a.act); return;
       case "scene": return this.scene();

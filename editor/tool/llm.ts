@@ -34,7 +34,7 @@ function operationText([op, o]: [string, (typeof OPERATIONS)[string]], wording: 
   if (wording === "short") return `- ${head}: ${values.map(([k, p]) => `${k} ${range(p)}`).join("; ")}`;
   return [`- ${head}: ${o.doc}${wording === "full" ? ` Players say: ${o.says}.` : ""}`,
     ...values.map(([k, p]) => `    ${k}: ${p.doc}. ${range(p)}${p.kind === "number" ? ` (${p.unit})` : ""}`),
-    ...(o.scene ? ["    to: a place that the player has pointed out, by its name, such as spot1. It takes the place of right, away and up", "    what: what moves, by its name under \"Can move\", when it is not the object"] : [])].join("\n");
+    ...(o.scene ? ["    to: a place that the player has pointed out, by its name, such as spot1. right, away and up go on from there, so leave them out to put it right on it", "    what: what moves, by its name under \"Can move\", when it is not the object"] : [])].join("\n");
 }
 
 /** The operations that a note can lead to. */

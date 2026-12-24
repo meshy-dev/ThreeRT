@@ -107,7 +107,36 @@ test("a note that is given up, fails after an answer, or whose game is gone chan
   assert.deepEqual([g.store.get(rock).version, existsSync(g.store.file(rock))], [0, false]);
 });
 
-test("while a question is open, the next note on the object waits, and one on another object does not", async () => {
+test("a note that is given up after its first operations were there brings back what had been undone before", async () => {
+  const g = game({ early: { add: [RED] }, ask: PLACE }), { store } = g, asked = g.next("ask"), over = g.noted();
+  store.apply(rock, { add: [{ op: "flatten" }] }, {}, "cli");
+  store.move(rock, -1);
+  g.note(1);
+  await asked;
+  g.answer(1);
+  await over;
+  assert.deepEqual([store.get(rock).version, store.get(rock).redo, g.of("state").at(-1)!.state.redo], [0, true, true]);
+});
+
+test("a question for a page that is gone is asked nobody, and the notes of the next page are not mixed up with it", async () => {
+  let ask!: () => void;
+  const g = game({ plan: { add: [RED] } }), late = new Promise<Answer>(done => { ask = () => done({ plan: {}, ask: PLACE, check() {}, repaired: false, ms: {} } as Answer); }), { writer } = g.session as unknown as { writer: NoteWriter }, { plan } = writer;
+  // The model still thinks while the page is loaded again. The new page counts from 1, too.
+  writer.plan = () => { writer.plan = plan; return late; };
+  g.note(1);
+  await Promise.resolve();
+  g.hear({ t: "hello", page: 1 });
+  let over = g.noted();
+  g.note(1, crate);
+  await over;
+  assert.deepEqual([g.store.get(crate).steps.map(s => s.op), g.of("state").at(-1)!.note], [["recolor"], 1]);
+  over = g.noted();
+  ask();
+  assert.match((await over).error!, /opened again/);
+  assert.deepEqual([g.of("ask"), g.of("failed").map(m => [m.note, m.message])], [[], [[undefined, "“put it over there and paint it red” was given up: the game has been opened again."]]]);
+});
+
+test("while a question is open, the next note on the object waits, and one on another object does not", { timeout: 20000 }, async () => {
   const g = game({ ask: PLACE }, { plan: { add: [RED] } }, { plan: { add: [{ op: "move", to: "spot1" }] } }, { plan: { add: [{ op: "smooth" }] } }), { store } = g, asked = g.next("ask");
   g.note(1);
   await asked;

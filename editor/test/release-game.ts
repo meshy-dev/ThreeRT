@@ -119,6 +119,8 @@ let frame = 0;
 const loop = () => {
   next(loop);
   at[++frame]?.();
+  // This one it puts where it wants it in every frame.
+  held.scene.position.set(-20, 0.5 * Math.sin(frame / 5), 0);
   // Later on its pictures come out of post-processing.
   if (frame < 40) renderer.render(scene, camera); else pipeline.render();
   // Between two pictures the game finds what it has put there.

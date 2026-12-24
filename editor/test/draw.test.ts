@@ -343,6 +343,19 @@ test("a camera without perspective comes closer too", () => {
   stage.free = undefined;
 });
 
+test("a room that is a box seen from inside has a floor and walls to point at, and a painted sky has none", () => {
+  const r = fresh(), scene = world(), camera = eye(3), lit = new THREE.MeshStandardMaterial({ side: THREE.BackSide }), room = thing(scene, "room", 0, 0, 10, lit), under = (x: number, y: number) => picker.under(stage.views(), x, y);
+  const facing = (u: any) => u.facing.toArray().map((v: number) => v || 0), look = () => { frame(() => r.render(scene, camera)); stage.newFrame(); };
+  look();
+  const wall = under(400, 300);
+  camera.lookAt(0, -5, 0); look();
+  const floor = under(400, 300);
+  assert.deepEqual([wall.mesh.name, wall.sky, facing(wall), +wall.point.z.toFixed(3)], ["room", false, [0, 0, 1], -5]);
+  assert.deepEqual([floor.sky, facing(floor), +floor.point.y.toFixed(3)], [false, [0, 1, 0], -5]);
+  room.material = paint("sky", { side: THREE.BackSide }); look();
+  assert.equal(under(400, 300).sky, true);
+});
+
 test("a drag looks around, a press that stays where it is is a click", () => {
   const r = fresh(), scene = world(), camera = eye(), did: string[] = [];
   thing(scene, "ball"); thing(scene, "sky", 0, 0, 80, paint("sky", { side: THREE.BackSide }));

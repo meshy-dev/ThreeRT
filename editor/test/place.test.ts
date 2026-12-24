@@ -2,7 +2,10 @@
 // game's own writing goes on, what goes along, and that undo gives back exactly what the game had.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { applyPlan, seen, wayOf, type Place, type Plan, type Step } from "../asset/plan.ts";
+import { placeAfter, type Round } from "../asset/asks.ts";
+import { describe } from "../asset/describe.ts";
+import { loadModel } from "../asset/model.ts";
+import { applyPlan, seen, wayOf, type Place, type Plan, type Step, type Thing } from "../asset/plan.ts";
 import { bytesOf } from "./samples.ts";
 
 Object.assign(globalThis, { self: globalThis, location: { href: "http://game/index.html" }, requestAnimationFrame: () => 0 });
@@ -259,11 +262,11 @@ test("a plan's moves: names of places, numbers as the player sees them, and what
   assert.deepEqual(steps({ add: [{ op: "move", to: "spot1", what: "piece", up: 1 }] })[0], { ...there, values: { right: 0, away: 3, up: 1, turn: 0 }, thing: piece });
   // The player has walked to the other side: left is another way now, and what they see moves by what they say.
   const other = { ...place, sight: { right: [0, 0, -1], away: [-1, 0, 0] } } as Place, [left] = steps({ change: [{ step: "move1", right: 1 }] }, [there], other);
-  assert.deepEqual(seen(there, other.sight).values, { right: 2, away: -4, up: 0.5, turn: 0 });
+  assert.deepEqual(seen(there, { sight: other.sight }).values, { right: 2, away: -4, up: 0.5, turn: 0 });
   assert.deepEqual(wayOf(left), [4, 0.5, -1]);
   assert.deepEqual(steps({ change: [{ step: "move1", right: 2 }] }, [there], other), [there], "the same again changes nothing");
-  // From where it is now to the next place.
-  assert.deepEqual(wayOf(steps({ change: [{ step: "move1", to: "spot1", up: 1 }] }, [there])[0]), [8, 2, -4]);
+  // Numbers beside a place go on from there.
+  assert.deepEqual(wayOf(steps({ change: [{ step: "move1", to: "spot1", up: 1 }] }, [there])[0]), [4, 1.5, -2]);
   const refused = (plan: Plan, why: RegExp, p = place) => assert.throws(() => steps(plan, [there], p), why);
   refused({ add: [{ op: "move", to: "spot2" }] }, /no place "spot2".*Allowed: spot1.*"op":"move"/);
   refused({ add: [{ op: "move", to: "spot1" }] }, /only numbers/, {});
@@ -271,4 +274,193 @@ test("a plan's moves: names of places, numbers as the player sees them, and what
   refused({ add: [{ op: "move", part: "A", up: 1 }] }, /whole object/);
   refused({ add: [{ op: "move", right: 1e6 }] }, /-10000 to 10000/);
   refused({ add: [{ op: "flatten", where: "top", to: "spot1" }] }, /no value called "to"/);
+});
+
+test("a place is where the player has pointed, whatever else a plan or somebody else does to the moves", () => {
+  const thing: Thing = { part: "0/0", up: 1, about: [0, 0, 0] }, piece = { ...thing, up: 0 }, things = { object: thing, piece }, at: Place = { on: ["crate#1"], things, sight: { right: [1, 0, 0], away: [0, 0, -1] } };
+  const move = (id: string, right: number, away = 0, t = thing): Step => ({ id, op: "move", values: { right, away, up: 0, turn: 0 }, on: ["crate#1"], thing: t, right: [1, 0, 0], away: [0, 0, -1], up: [0, 1, 0], seed: 1 });
+  const had = [move("move1", 5), move("move2", 0, 2), { ...move("move3", 9), on: ["crate#2"] }], point = (steps: Step[]): Round => ({ ask: { for: "place", say: "" }, reply: { spot: { on: "the floor", facing: "up", from: { right: 0, away: 0, up: 0 }, moves: { object: [-3, 0, 5], piece: [1, 0, 0] } } }, steps });
+  const place = placeAfter(at, [point(had)]), sum = (steps: Step[], up = 1) => steps.filter(s => s.on![0] === "crate#1" && s.thing!.up === up).map(wayOf).reduce((a, b) => a.map((v, i) => v + b[i]) as typeof a, [0, 0, 0]);
+  // It stood at 5, 0, -2 when the player clicked 2, 0, 3.
+  const plans: Plan[] = [
+    { add: [{ op: "move", to: "spot1" }] }, { change: [{ step: "move1", to: "spot1" }] }, { remove: ["move1"], add: [{ op: "move", to: "spot1" }] }, { remove: ["move1", "move2"], add: [{ op: "move", to: "spot1" }] },
+    { change: [{ step: "move1", to: "spot1" }, { step: "move2", away: 0 }] }, { remove: ["move2"], change: [{ step: "move1", to: "spot1" }] }, { change: [{ step: "move1", right: 0 }], add: [{ op: "move", to: "spot1" }] },
+  ];
+  for (const plan of plans) close(sum(applyPlan(had, plan, ["A"], place)), [2, 0, 3], JSON.stringify(plan));
+  // Undone while the model still thinks.
+  close(sum(applyPlan(had.slice(1), { add: [{ op: "move", to: "spot1" }] }, ["A"], place)), [2, 0, 3], "after an undo");
+  // A step about a piece takes the piece's way, also when the plan does not say so.
+  const lid = [...had, move("move4", 0.4, 0, piece)];
+  close(sum(applyPlan(lid, { change: [{ step: "move4", to: "spot1" }] }, ["A"], placeAfter(at, [point(lid)])), 0), [1.4, 0, 0], "the lid");
+  assert.throws(() => applyPlan([...had, move("move4", 1, 0, { ...thing, part: "2/0", up: 0 })], { change: [{ step: "move4", to: "spot1" }] }, ["A"], place), /something else than what was clicked/);
+  // Another part was clicked since: what was measured for the first one is not for that.
+  const cap = { ...piece, part: "2/0" }, later = placeAfter(at, [point(had), { ask: { for: "part", say: "" }, reply: { part: { name: "Cap", at: [0, 1, 0], facing: [0, 1, 0], side: "top", height: 1, things: { object: thing, piece: cap } } } }]);
+  assert.deepEqual([later.at, later.things!.piece, Object.keys(later.spots!.spot1)], [[0, 1, 0], cap, ["object"]]);
+  assert.throws(() => applyPlan(had, { add: [{ op: "move", what: "piece", to: "spot1" }] }, ["A"], later), /way to spot1 for piece.*again/);
+});
+
+test("a move is about the object that was clicked, also when the game makes more of them later", () => {
+  const { scene, frame, show, tag, thing } = game(), geometry = new THREE.BoxGeometry(), material = new THREE.MeshStandardMaterial(), one = new THREE.Mesh(geometry, material);
+  scene.add(one); frame();
+  const { asset, copy } = tag(one), place: Place = { copy: copy.id, things: { object: thing(one) } }, plan: Plan = { add: [{ op: "move", right: 5 }] };
+  const steps = applyPlan([], plan, ["A"], place);
+  show(asset, steps);
+  const two = put(new THREE.Mesh(geometry, material), 0, 0, 8);
+  scene.add(two); frame(); tag(two); show(asset, steps); frame();
+  close(at(one), [5, 0, 0], "the clicked one"); close(at(two), [0, 0, 8], "a later one");
+  assert.deepEqual([steps[0].on, applyPlan([], plan, ["A"], { ...place, all: true })[0].on, applyPlan([], { add: [{ op: "smooth" }] }, ["A"], place)[0].on], [[copy.id], undefined, undefined]);
+});
+
+test("a room, a level, a camera and a skeleton are not what moves with the thing in them; a player at the start is", () => {
+  const { scene, frame, move } = game(), names = (o: any) => ladder(o, "0/0").map((r: any) => [r.name, r.object.name]), named = <T>(o: T, name: string): T => Object.assign(o as any, { name });
+  const room = named(new THREE.Group(), "room"), sofa = named(put(box(2.2, 0.8, 0.9), 0, 0.4, -3.4), "sofa"), bed = named(put(box(1.6, 0.6, 2), -3, 0.3, -2.9), "bed");
+  room.add(named(put(box(8, 0.1, 8), 0, -0.05, 0), "floor"), put(box(8, 3, 0.1), 0, 1.5, -4), put(box(0.1, 3, 8), -4, 1.5, 0), sofa, bed); scene.add(room);
+  const camera = named(put(new THREE.PerspectiveCamera(), 2, 1.7, 5), "camera"), gun = named(put(box(0.1, 0.1, 0.5), 0.3, -0.25, -0.6), "gun"), hips = named(put(new THREE.Bone(), 0, 1.1, 0), "hips"), hand = put(new THREE.Bone(), 0.4, 0.2, 0), sword = named(put(box(0.1, 1, 0.1), 0, 0.4, 0), "sword");
+  scene.add(camera.add(gun), hips.add(hand.add(sword)));
+  const player = named(new THREE.Group(), "player"), body = put(box(0.5, 1.8, 0.5), 0, 0.9, 0), pivot = new THREE.Group(), planet = named(put(box(), 9, 0, 0), "planet");
+  scene.add(player.add(body), pivot.add(planet)); frame();
+  assert.deepEqual([names(sofa)[0], names(bed)[0], names(gun)[0], names(sword)[0]], [["object", "sofa"], ["object", "bed"], ["object", "gun"], ["object", "sword"]]);
+  assert.deepEqual([names(body), names(planet)], [[["object", "player"]], [["object", "planet"]]]);
+  move(gun, { right: -0.3 }); move(sword, { up: 0.2 }); move(body, { right: 5 }); frame();
+  close(camera.position.toArray(), [2, 1.7, 5], "the camera"); close(at(gun), [2, 1.45, 4.4], "the gun"); close(hips.position.toArray(), [0, 1.1, 0], "the hips"); close(at(sword), [0.4, 1.9, 0], "the sword");
+  // It turns on the spot and not around the start.
+  frame(() => { player.rotation.y = Math.PI; }); close(at(body), [5, 0.9, 0], "the player");
+});
+
+test("the camera, a bone and the group of all enemies never stand for the thing in them, and what has a wide foot is no room", () => {
+  const { scene, frame } = game(), names = (o: any) => ladder(o, "0/0").map((r: any) => [r.name, r.object.name]), named = <T>(o: T, name: string): T => Object.assign(o as any, { name }), group = (name: string, ...of: any[]) => named(new THREE.Group().add(...of), name);
+  const camera = put(new THREE.PerspectiveCamera(), 2, 1.7, 5), barrel = named(put(box(0.05, 0.05, 0.5), 0.3, -0.2, -0.8), "barrel");
+  scene.add(camera.add(barrel, put(box(0.05, 0.2, 0.1), 0.3, -0.3, -0.6)));
+  // A robot whose stiff parts hang on bones.
+  const hips = put(new THREE.Bone(), 0, 1, 0), neck = put(new THREE.Bone(), 0, 0.6, 0), head = named(put(box(0.4, 0.4, 0.4), 0, 0.2, 0), "head"), robot = group("robot", hips.add(put(box(0.6, 0.6, 0.4), 0, 0.2, 0), put(box(0.5, 0.9, 0.3), 0, -0.55, 0), neck.add(head)));
+  // One enemy is left, and its own groups are at 0.
+  const zombie = named(put(new THREE.Group().add(new THREE.Group().add(put(box(0.6, 1.8, 0.4), 0, 0.9, 0))), 10, 0, 5), "zombie"), enemies = group("enemies", zombie);
+  const boat = group("boat", put(box(2, 0.8, 5), 0, 0.4, 0), put(box(0.1, 3, 0.1), 0, 2.3, 1), put(box(1, 1, 1), 0, 1.3, -1)), raft = group("raft", ...[-1, 0, 1].map(x => put(box(0.95, 0.5, 4), x, 0.25, 0)));
+  const castle = group("castle", put(box(12, 1.5, 12), 0, 0.75, 0), ...[[-4, -4], [4, -4], [4, 4], [-4, 4]].map(([x, z]) => put(box(2, 6, 2), x, 4.5, z)));
+  boat.position.x = 40; raft.position.x = 60; castle.position.x = 90; scene.add(robot, enemies, boat, raft, castle); frame();
+  assert.deepEqual([names(barrel), names(head).find(([n]: string[]) => n === "object")], [[["object", "barrel"]], ["object", "robot"]]);
+  assert.deepEqual(names(zombie.children[0].children[0]), [["object", "zombie"]]);
+  for (const o of [boat, raft, castle]) for (const part of o.children) assert.equal(ladder(part, "0/0").find((r: any) => r.name === "object").object, o, o.name);
+});
+
+test("a game that puts an object somewhere once more, or takes it along, has its picture and its rules in one place", () => {
+  const { scene, frame, move } = game(), player = put(box(), 0, 1, 0), coin = put(box(), 4, 0.5, 0), cart = put(box(), 10, 0, 0), foe = put(box(), 3, 0.5, 0);
+  scene.add(player, coin, cart, foe); frame();
+  move(player, { right: 5 }); move(coin, { right: 2 }); move(cart, { right: 15 }); move(foe, { right: 3 });
+  const agree = (o: any, what: string) => close(at(o), o.position.toArray(), what);
+  for (let i = 0; i < 30; i++) frame(() => { player.position.z -= 0.1; cart.position.x = Math.min(20, cart.position.x + 0.05); });
+  agree(cart, "held at the edge"); close([cart.position.x], [20], "at the edge");
+  frame(() => player.position.set(0, 1, 0)); agree(player, "back at the start");
+  frame(() => coin.position.set(-4, 0.5, -5)); agree(coin, "a coin that comes back elsewhere");
+  // Its new place is by chance the one where it was before the edit.
+  const gem = put(box(), 4, 0.2, 5); scene.add(gem); frame(); move(gem, { right: 3 }); frame(() => scene.remove(gem));
+  frame(() => { scene.add(gem); gem.position.set(1, 0.2, 5); }); frame(); frame();
+  agree(gem, "a gem that comes back"); close(at(gem), [4, 0.2, 5], "a gem that comes back");
+  // It goes for the player by its own place.
+  for (let i = 0; i < 200; i++) frame(() => foe.position.lerp(player.position, 0.1));
+  agree(foe, "who follows the player");
+  // Something slow that comes by its old place does not leap.
+  const cloud = put(box(), 0, 9, 0); scene.add(cloud); frame(); move(cloud, { right: 30 });
+  for (let i = 0, x = 30; i < 4000; i++) { frame(() => { cloud.position.x -= 0.01; }); assert.ok(Math.abs(at(cloud)[0] - x) < 0.02, `picture ${i}`); x = at(cloud)[0]; }
+});
+
+test("a thing that the game takes into its hand is where the hand is, and stays where the game puts it down", () => {
+  const { scene, frame, move, show, tag } = game(), player = put(new THREE.Group(), 12, 0, 5), swords = [0, 1].map(i => put(box(0.1, 1, 0.1, i ? 0xff0000 : 0x00ff00), i * 4, 0.5, 0));
+  player.add(box()); scene.add(player, ...swords); frame();
+  const steps = swords.map(s => move(s, { right: 3 }).steps); frame();
+  frame(() => { player.add(swords[0]); swords[0].position.set(0.5, 1, 0); player.attach(swords[1]); });
+  close(at(swords[0]), [12.5, 1, 5], "in the hand"); close(at(swords[1]), [7, 0.5, 0], "taken as it was");
+  for (const [i, s] of swords.entries()) show(tag(s).asset, steps[i]);
+  close(at(swords[0]), [12.5, 1, 5], "after the next note");
+  frame(() => { scene.add(swords[0]); swords[0].position.set(-6, 0.5, 0); });
+  show(tag(swords[0]).asset, steps[0]); frame();
+  close(at(swords[0]), [-6, 0.5, 0], "put down again");
+  const more = applyPlan(steps[0], { add: [{ op: "move", right: 1 }] }, ["A"], {});
+  show(tag(swords[0]).asset, more); frame(); close(at(swords[0]), [-5, 0.5, 0], "a new move goes on from there");
+  show(tag(swords[0]).asset, []); frame(); assert.deepEqual(swords[0].position.toArray(), [-6, 0.5, 0]);
+});
+
+test("what an object hangs in may turn: the way that it was moved turns with it, now, at the next note and after a new start", () => {
+  const ride = (turned: number) => {
+    const g = game(), wheel = put(new THREE.Group(), 0, 0, 0), horse = put(box(), 8, 1, 0);
+    wheel.rotation.y = turned; g.scene.add(wheel.add(horse, put(box(1, 1, 1, 0xff0000), -8, 1, 0))); g.frame();
+    return { ...g, wheel, horse, far: () => Math.hypot(at(horse)[0], at(horse)[2]) };
+  };
+  const a = ride(0.6), out = at(a.horse).map(v => v / 8), { asset, steps } = a.move(a.horse, { right: out[0] * 2, away: -out[2] * 2 });
+  close([a.far()], [10], "two metres further out");
+  a.frame(() => { a.wheel.rotation.y = 2; }); a.show(asset, steps); a.frame();
+  close([a.far()], [10], "at the next note");
+  const b = ride(0);
+  b.show(b.tag(b.horse).asset, steps.map(s => ({ ...s, on: undefined }))); b.frame();
+  close([b.far()], [10], "after a new start");
+  // A lid that was pushed aside, on a chest that is turned later. The order of the two in the lists does not matter.
+  const g = game(), chest = put(new THREE.Group(), 3, 0, 0), lid = put(box(1, 0.2, 1, 0x00ff00), 0, 0.6, 0), base = box();
+  g.scene.add(chest.add(base, lid)); g.frame();
+  const beside = () => at(lid).map((v, i) => v - at(base)[i]), pushed = g.move(lid, { right: 0.4 }, { what: "piece" }), turned = g.move(base, { turn: 90 });
+  g.frame(); close(beside(), [0, 0.6, -0.4], "it turns along", 1e-3);
+  g.show(pushed.asset, pushed.steps); g.frame(); close(beside(), [0, 0.6, -0.4], "at the next note", 1e-3);
+  turned.undo(); g.frame(); close(at(lid), [3.4, 0.6, 0], "turned back", 1e-3);
+  // The next note is as the player sees it now.
+  const frame = [0, Math.SQRT1_2, 0, Math.SQRT1_2] as Thing["frame"], now = { things: { object: { ...pushed.steps[0].thing!, frame } }, sight: { right: [1, 0, 0], away: [0, 0, -1] } } as Place;
+  assert.deepEqual(seen(pushed.steps[0], now).values, { right: 0, away: 0.4, up: 0, turn: 0 });
+});
+
+test("the ground stays under what moves, the rock at the foot of a tree stays, and a body that is set back goes along again", () => {
+  const { scene, frame, move } = game({ physics: true }), world = new R.World({ x: 0, y: 0, z: 0 }), fixed = (desc: any, x = 0, y = 0, z = 0) => world.createCollider(desc, world.createRigidBody(R.RigidBodyDesc.fixed().setTranslation(x, y, z))), of = (o: any) => { const { x, y, z } = o.translation(); return [x, y, z]; };
+  const land = fixed(R.ColliderDesc.heightfield(8, 8, new Float32Array(81), { x: 60, y: 1, z: 60 })), fountain = put(box(2, 1, 2), 0, 0.5, 0), tree = new THREE.Group(), rock = put(box(0.6, 0.6, 0.6), 21, 0.3, 0.3);
+  tree.position.set(20, 0, 0); tree.add(put(box(0.4, 4, 0.4), 0, 2, 0), put(box(3, 3, 3), 0, 5, 0));
+  const trunk = fixed(R.ColliderDesc.cuboid(0.2, 2, 0.2), 20, 2, 0), stone = fixed(R.ColliderDesc.cuboid(0.3, 0.3, 0.3), 21, 0.3, 0.3);
+  const crate = put(box(), 40, 0.5, 0), loose = world.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(40, 0.5, 0));
+  const pebbles = new THREE.InstancedMesh(new THREE.BoxGeometry(0.5, 0.5, 0.5), new THREE.MeshStandardMaterial(), 2), pebble = fixed(R.ColliderDesc.cuboid(0.25, 0.25, 0.25), 20, 0.25, -0.5);
+  pebbles.setMatrixAt(0, new THREE.Matrix4().setPosition(0, 0.25, 9)); pebbles.setMatrixAt(1, new THREE.Matrix4().setPosition(20, 0.25, -0.5));
+  world.createCollider(R.ColliderDesc.cuboid(0.5, 0.5, 0.5), loose); scene.add(fountain, tree, rock, crate, pebbles); world.step();
+  const step = () => { world.step(); crate.position.copy(loose.translation()); crate.quaternion.copy(loose.rotation()); };
+  for (let i = 0; i < 4; i++) frame(step);
+  move(fountain, { right: 4 }); move(tree.children[0], { right: 6 }); world.step();
+  close(of(land), [0, 0, 0], "the land"); close(of(trunk), [26, 2, 0], "the trunk"); close(of(stone), [21, 0.3, 0.3], "the rock"); close(of(pebble), [20, 0.25, -0.5], "one of many pebbles");
+  const { undo } = move(crate, { right: 3 });
+  for (let i = 0; i < 5; i++) frame(step);
+  // The next round begins.
+  loose.setTranslation({ x: 40, y: 0.5, z: 0 }, true);
+  for (let i = 0; i < 5; i++) frame(step);
+  close(of(loose), [43, 0.5, 0], "the body"); close(at(crate), [43, 0.5, 0], "the crate");
+  undo(); for (let i = 0; i < 3; i++) frame(step);
+  close([...of(loose), ...at(crate)], [40, 0.5, 0, 40, 0.5, 0], "undone");
+});
+
+test("instances: a trunk takes its crown along, one that the game steps from its own matrix does not run off, and undo reaches one that is not drawn", () => {
+  const { scene, frame, move } = game(), count = 6, M = new THREE.Matrix4(), many = (g: any) => new THREE.InstancedMesh(g, new THREE.MeshStandardMaterial(), count), trunks = many(new THREE.CylinderGeometry(0.2, 0.2, 1.5)), crowns = many(new THREE.ConeGeometry(1.2, 3)), tops = many(new THREE.ConeGeometry(0.8, 2)), rocks = many(new THREE.BoxGeometry());
+  for (let i = 0; i < count; i++) { tops.setMatrixAt(i, M.makeTranslation(i * 5, 5, 0)); trunks.setMatrixAt(i, M.makeTranslation(i * 5, 0.75, 0)); crowns.setMatrixAt(i, M.makeTranslation(i * 5, 3, 0)); rocks.setMatrixAt(i, M.makeTranslation(0, 0, 50 + i * 5)); }
+  scene.add(trunks, crowns, tops, rocks); frame();
+  const x = (m: any, i: number) => { m.getMatrixAt(i, M); return M.elements[12]; }, was = rocks.instanceMatrix.array.slice(), tree = move(trunks, { right: 2 }, { nth: 3 });
+  close([x(trunks, 3), x(crowns, 3), x(tops, 3), x(crowns, 2)], [17, 17, 17, 10], "the tree"); tree.undo();
+  const { undo } = move(rocks, { right: 0.4 }, { nth: 2 });
+  for (let i = 0; i < 50; i++) frame(() => { rocks.getMatrixAt(2, M); M.elements[12] += 0.15; rocks.setMatrixAt(2, M); });
+  close([x(rocks, 2)], [0.4 + 50 * 0.15], "stepped");
+  frame(() => { rocks.setMatrixAt(2, M.makeTranslation(0, 0, 60)); }); close([x(rocks, 2)], [0.4], "set anew");
+  rocks.count = 1; undo(); rocks.count = count;
+  assert.deepEqual(rocks.instanceMatrix.array.slice(), was);
+});
+
+test("objects that the game has thrown away are let go, and nothing of a later level goes by them", async () => {
+  const { scene, frame, show, tag, placer } = game({ physics: true }), geometry = new THREE.BoxGeometry(), material = new THREE.MeshStandardMaterial(), first = new THREE.Mesh(geometry, material), world = new R.World({ x: 0, y: 0, z: 0 });
+  scene.add(first); frame();
+  const { asset } = tag(first), steps = applyPlan([], { add: [{ op: "move", right: 4 }] }, ["A"], {}), gone: WeakRef<object>[] = [];
+  show(asset, steps);
+  for (let i = 0; i < 40; i++) { const coin = put(new THREE.Mesh(geometry, material), 0, 0, i); scene.add(coin); frame(); tag(coin); show(asset, steps); scene.remove(coin); gone.push(new WeakRef(coin)); }
+  scene.remove(first);
+  const barrel = put(new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.5, 1), new THREE.MeshStandardMaterial()), 0, 0, 0), body = world.createRigidBody(R.RigidBodyDesc.fixed());
+  scene.add(barrel); world.createCollider(R.ColliderDesc.cylinder(0.5, 0.5), body); world.step(); frame(); world.step();
+  close([body.translation().x], [0], "the barrel's body");
+  (await import("node:v8")).setFlagsFromString("--expose-gc");
+  const collect = (await import("node:vm")).runInNewContext("gc") as () => void;
+  for (let i = 0; i < 5; i++) { await new Promise(done => setTimeout(done, 5)); collect(); }
+  frame();
+  assert.ok(gone.filter(r => r.deref()).length <= 2 && [...placer.all()].length <= 3, `${gone.filter(r => r.deref()).length} of 40 are still held`);
+});
+
+test("the light in somebody's hand stays with them", () => {
+  const { scene, frame, move } = game(), house = put(box(6, 4, 6), 0, 2, 0), player = put(new THREE.Group(), 1, 0, 1), torch = put(new THREE.PointLight(), 0, 1, 0);
+  scene.add(house, player.add(put(box(0.4, 1.8, 0.4), 0, 0.9, 0), torch)); frame(); move(house, { right: 8 }); frame();
+  close(at(torch), [1, 1, 1], "the torch");
 });

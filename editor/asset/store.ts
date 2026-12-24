@@ -244,6 +244,9 @@ export class Store {
 
   private now(file: File) { return file.versions.find(v => v.id === file.current); }
 
+  /** What the last new version of each asset has taken the place of: edits that had been undone. */
+  private readonly cut = new Map<string, { by: number; versions: Version[] }>();
+
   /** Adds a version after the current one. The caller has checked the steps. */
   private commit(file: File, version: Omit<Version, "id">) {
     const at = file.versions.findIndex(v => v.id === file.current), last = file.versions[at], next = file.versions.slice(0, at + 1);
@@ -254,6 +257,7 @@ export class Store {
     const id = again ? last.id : file.versions.reduce((n, v) => Math.max(n, v.id), 0) + 1;
     if (again) next.pop();
     next.push({ id, ...version });
+    this.cut.set(file.asset, { by: id, versions: file.versions.slice(at + 1) });
     file.source ||= this.source(file.asset).hash;
     file.versions = next;
     return file.current = id;
@@ -333,7 +337,7 @@ export class Store {
       for (const p of now.model.parts) if (p.position.some(v => !Number.isFinite(v))) throw new Error(`The edit would break the surface of ${p.name}`);
       const changed = JSON.stringify(steps) !== JSON.stringify(before);
       const version = changed && !dry ? this.commit(file, { by, note, steps, sliders }) : file.current;
-      const change = measureChange(old, now.model), idle = changed && steps.length === before.length && steps.some(s => s.file) && !change.partsChanged.length;
+      const change = measureChange(old, now.model), idle = changed && steps.length === before.length && steps.some(s => s.file) && variant(steps, copy) !== variant(before, copy) && !change.partsChanged.length;
       return { key, version, changed, steps, sliders, warnings: [...now.warnings, ...warnings, ...(idle ? [{ step: "plan", message: "Nothing looks different: what has come back from another program since then has taken the place of what this step works on. Add a new step instead." }] : [])], change };
     }, expect);
   }
@@ -373,13 +377,15 @@ export class Store {
     }, expect);
   }
 
-  /** Takes back the newest version for good, because the game could not show it. Does nothing once another one is in force. */
+  /** Takes back the newest version for good, because the game could not show it or the player has given its note up. What
+   *  could be done again before it can be again. Does nothing once another one is in force. */
   drop(key: string, id: number) {
     this.update(key, file => {
       const at = file.versions.findIndex(v => v.id === id);
       if (at < 0 || file.current !== id) return;
-      file.versions.splice(at);
-      file.current = file.versions.at(-1)?.id ?? 0;
+      const cut = this.cut.get(file.asset);
+      file.versions.splice(at, Infinity, ...cut?.by === id ? cut.versions : []);
+      file.current = file.versions[at - 1]?.id ?? 0;
     });
   }
 
