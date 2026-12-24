@@ -317,11 +317,24 @@ fn queueCell(slot: u32, kind: u32, bucket: u32, places: u32, perGroup: u32) {
 }
 @compute @workgroup_size(${threads})
 fn chooseCells(@builtin(global_invocation_id) gid: vec3u) {
-  if (atomicLoad(&radiance.tags[gid.x]) == 0u) { return; }
-  let ages = unpack4xU8(radiance.cells[gid.x].ages);
-  if (ages.y <= ${idleFrames}u) { queueCell(gid.x, 0u, ages.w & 15u, ${gatherCells}u, ${threads / gatherRays}u); }
-  let shaded = unpack4xU8(radiance.cells[gid.x].shaded);
-  if (shaded.x <= ${idleFrames}u) { queueCell(gid.x, 1u, shaded.z, ${lampCells}u, ${threads}u); }
+  let i = gid.x;
+  if (atomicLoad(&radiance.tags[i]) == 0u) { return; }
+  let ages = unpack4xU8(radiance.cells[i].ages);
+  // Empty a cell that nothing asks for. In the other passes cells read each other.
+  if (ages.x > 120u) {
+    radiance.light[i] = vec2u(0);
+    radiance.arriving[i] = vec2u(0);
+    radiance.around[i] = vec2u(0);
+    radiance.cells[i].direct = vec2u(0);
+    radiance.cells[i].ages = 0u;
+    radiance.cells[i].shaded = 0u;
+    atomicStore(&radiance.cells[i].kind, 0u);
+    atomicStore(&radiance.tags[i], 0u);
+    return;
+  }
+  if (ages.y <= ${idleFrames}u) { queueCell(i, 0u, ages.w & 15u, ${gatherCells}u, ${threads / gatherRays}u); }
+  let shaded = unpack4xU8(radiance.cells[i].shaded);
+  if (shaded.x <= ${idleFrames}u) { queueCell(i, 1u, shaded.z, ${lampCells}u, ${threads}u); }
 }
 
 // Sixteen rays leave noise, and a long memory would only hide a change. So
@@ -364,19 +377,8 @@ fn shareColumns(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
   if (gathers(i)) { radiance.around[i] = share(i, 1u); }
   else if (radiance.around[i].y != 0u) { radiance.around[i] = vec2u(0); }
-  if (atomicLoad(&radiance.tags[i]) == 0u) { return; }
   // The rays of the next frame set new points.
-  let marks = atomicAnd(&radiance.cells[i].kind, ~PLACED);
-  // Empty a cell that nothing asks for. Only here does nobody read its light.
-  if ((radiance.cells[i].ages & 255u) <= 120u || (marks & (ASKS_LEAVING | ASKS_ARRIVING)) != 0u) { return; }
-  radiance.light[i] = vec2u(0);
-  radiance.arriving[i] = vec2u(0);
-  radiance.around[i] = vec2u(0);
-  radiance.cells[i].direct = vec2u(0);
-  radiance.cells[i].ages = 0u;
-  radiance.cells[i].shaded = 0u;
-  atomicStore(&radiance.cells[i].kind, 0u);
-  atomicStore(&radiance.tags[i], 0u);
+  if (atomicLoad(&radiance.tags[i]) != 0u) { atomicAnd(&radiance.cells[i].kind, ~PLACED); }
 }
 `;
 
