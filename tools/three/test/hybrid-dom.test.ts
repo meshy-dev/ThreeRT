@@ -512,6 +512,13 @@ test("a page that loads again goes on where the one before it stopped", async ()
   later(g);
   assert.deepEqual(log.splice(0), ["hashchange /ui/index.html?q=1#b null 2"]);
   g.location.hash = "b";
+  later(g);
+  assert.deepEqual(log.splice(0), []);
+  g.location.href = String(g.location);
+  g.location.search = "?q=1";
+  later(g);
+  assert.deepEqual(log.splice(0), Array(2).fill("popstate /ui/index.html?q=1#b null 2"));
+  assert.equal(asked, 1);
   g.location.replace("#c");
   later(g);
   g.history.pushState({ p: 2 }, "", "?q=2");
