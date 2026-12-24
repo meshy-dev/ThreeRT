@@ -236,6 +236,8 @@ test("in a page the game is the player's again until they click the place, and t
   await page.keyboard.press("Enter");
   await settled(async () => !!(await s.do("asking")).ask, "the question");
   assert.match(await page.evaluate(() => (globalThis as any).document.body.innerText), /Click the spot where it should stand/);
+  // A click that comes right with the question was meant for something else.
+  await new Promise(r => setTimeout(r, 600));
   // They play on first. The question waits.
   const { frames } = await look();
   await page.keyboard.press("Backquote");

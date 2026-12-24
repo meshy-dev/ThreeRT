@@ -75,12 +75,12 @@ test("an answer that is lost is asked for once more, with all that the player ha
   const lost = new LostError("The model did not answer within 60 seconds."), put = { add: [{ op: "move", to: "spot1" }] }, heard: string[] = [];
   /** Each call is another process. One that loses its answer may have sent the operations before. */
   const run = (...replies: unknown[]) => {
-    const said: string[] = [], shown: unknown[] = [], use = { close() {}, open: () => ({ close() {}, async ask(content: string | object[], draft?: (v: unknown) => void) { heard.push(String(content)); const v = replies.shift(); if (v instanceof Error) throw v; if (Array.isArray(v)) { draft?.(v[0]); throw v[1]; } return { value: v, ms: 1 }; } }) };
+    const said: string[] = [], shown: unknown[] = [], use = { close() {}, open: (fresh = false) => ({ close() {}, async ask(content: string | object[], draft?: (v: unknown) => void) { heard.push(String(content)); if (fresh) said.push("a new process"); const v = replies.shift(); if (v instanceof Error) throw v; if (Array.isArray(v)) { draft?.(v[0]); throw v[1]; } return { value: v, ms: 1 }; } }) };
     return { said, shown, answer: noteWriter({ use }).plan({ store, key, note: "put it over there", place: { ...place, spots: spotsOf([OVER_THERE]) }, rounds: [OVER_THERE] }, s => said.push(s), plan => shown.push(plan)) };
   };
   const again = run(lost, put);
   assert.deepEqual((await again.answer).plan, put);
-  assert.deepEqual(again.said, ["described", "lost"]);
+  assert.deepEqual(again.said, ["described", "lost", "a new process"]);
   assert.match(heard[1], /Player clicked spot1/);
   assert.equal(heard[0], heard[1]);
   await assert.rejects(run(lost, lost, put).answer, /did not answer/);
@@ -102,8 +102,9 @@ const say = o => console.log(JSON.stringify(o)), wait = ms => new Promise(r => s
 process.stdin.on("data", d => { const lines = (rest + d).split("\\n"); rest = lines.pop(); for (const l of lines) last = last.then(async () => {
   const q = JSON.parse(l).message.content;
   if (q === "limit") { say({ type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt: 99 } }); say({ type: "result", is_error: true, result: "You have hit your limit" }); return; }
+  if (q === "sign-in") { say({ type: "result", is_error: true, result: "Not logged in · Please run /login" }); return; }
   part('{"add":["' + q + '"],"sli'); await wait(40); part('ders":[]}'); await wait(40);
-  say({ type: "result", structured_output: { add: [q], sliders: [] }, usage: { input_tokens: 5, output_tokens: 7 } });
+  say({ type: "result", structured_output: { add: [q === "who" ? process.pid : q], sliders: [] }, usage: { input_tokens: 5, output_tokens: 7 } });
 }); });
 process.stdin.on("end", () => process.exit(0));
 `, { mode: 0o755 });
@@ -114,6 +115,12 @@ process.stdin.on("end", () => process.exit(0));
     assert.deepEqual((await talk.ask("again")).value, { add: ["again"], sliders: [] });
     await assert.rejects(talk.ask("limit"), (e: Error) => e instanceof LimitError && e.resetsAt === 99);
     talk.close();
+    // A note takes a process that is up already. The second try of one whose answer was lost starts its own.
+    const ready = (model as any).ready[0].child.pid, other = model.open(true), who = (await other.ask("who")).value as { add: number[] }, waiting = model.open();
+    assert.notEqual(who.add[0], ready);
+    assert.deepEqual((await waiting.ask("who")).value, { add: [ready], sliders: [] });
+    await assert.rejects(other.ask("sign-in"), (e: Error) => e instanceof LostError && /could not read its sign-in/.test(e.message));
+    other.close(); waiting.close();
     model.close();
   } finally { process.env.PATH = path; }
 });

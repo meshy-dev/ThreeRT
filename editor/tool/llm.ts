@@ -147,8 +147,8 @@ export function noteWriter(opts: { model?: string; effort?: string; style?: Part
       };
       const question = [text, `Note: ${note}`, ...(rounds ? tell(rounds) : ["The player is not at the game now: ask nothing."])].join("\n"), content = picture ? [{ type: "image", source: { type: "base64", media_type: "image/jpeg", data: Buffer.from(picture).toString("base64") } }, { type: "text", text: question }] : question;
       let shown = false;
-      const once = async (): Promise<Answer> => {
-        const talks = Array.from({ length: style.race }, () => model.open());
+      const once = async (fresh = false): Promise<Answer> => {
+        const talks = Array.from({ length: style.race }, () => model.open(fresh));
         let winner: Talk | undefined;
         const wins = (t: Talk) => { if (!winner) { winner = t; for (const o of talks) if (o !== t) o.close(); } return winner === t; };
         const refusals: { talk: Talk; error: Error }[] = [];
@@ -186,8 +186,8 @@ export function noteWriter(opts: { model?: string; effort?: string; style?: Part
           return { plan, said: summary(steps, applyPlan(steps, plan, names, place)) || undefined, check, ...more };
         } finally { for (const t of talks) t.close(); }
       };
-      // A lost answer is asked for once more, by another process: the player may have walked a long way to answer a question.
-      return once().catch(e => { if (!(e instanceof LostError) || shown) throw e; on?.("lost"); return once(); });
+      // A lost answer is asked for once more, by a new process: the player may have walked a long way to answer a question.
+      return once().catch(e => { if (!(e instanceof LostError) || shown) throw e; on?.("lost"); return once(true); });
     },
     close: () => model.close(),
   };

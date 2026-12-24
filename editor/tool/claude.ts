@@ -7,7 +7,8 @@ export interface Setup { model: string; effort: string; system: string; schema: 
 export interface Reply { value: unknown; ms: number; inputTokens?: number; outputTokens?: number; thinkingTokens?: number; /** Share of the account's window that is used up. */ window?: number }
 /** One note and its repair. `draft` gets the answer without its sliders as soon as that much of it has arrived. */
 export interface Talk { ask(content: string | object[], draft?: (value: unknown) => void): Promise<Reply>; close(): void }
-export interface Model { open(): Talk; warm?(): void; close(): void }
+/** `fresh`: not with a process that has been waiting, as whatever went wrong with the last one may have happened to it too. */
+export interface Model { open(fresh?: boolean): Talk; warm?(): void; close(): void }
 
 export class LimitError extends Error {
   readonly resetsAt?: number;
@@ -71,7 +72,7 @@ class ClaudeProcess implements Talk {
     this.waiting = undefined;
     if (m.is_error || m.structured_output === undefined) {
       const text = String(m.result ?? m.errors?.[0] ?? m.subtype ?? "no answer");
-      fail(this.resetsAt || /limit/i.test(text) ? new LimitError(`The model's usage limit is reached: ${text}`, this.resetsAt) : new LostError(/not logged in/i.test(text) ? "The claude command is not signed in. Start claude in a terminal and sign in." : `The model gave no usable answer: ${text.slice(0, 200)}`));
+      fail(this.resetsAt || /limit/i.test(text) ? new LimitError(`The model's usage limit is reached: ${text}`, this.resetsAt) : new LostError(/not logged in/i.test(text) ? "The claude command could not read its sign-in. Try again. If that does not help, start claude in a terminal and sign in." : `The model gave no usable answer: ${text.slice(0, 200)}`));
       return;
     }
     done({ value: m.structured_output, ms: performance.now() - from, inputTokens: (m.usage?.input_tokens ?? 0) + (m.usage?.cache_creation_input_tokens ?? 0) + (m.usage?.cache_read_input_tokens ?? 0),
@@ -112,9 +113,9 @@ export class Claude implements Model {
     while (!this.ready[count - 1] || performance.now() - this.ready[count - 1].born < ms) { await new Promise(r => setTimeout(r, 50)); this.warm(); }
   }
 
-  open(): Talk {
+  open(fresh = false): Talk {
     this.warm();
-    const mine = this.ready.shift() ?? new ClaudeProcess(this.setup);
+    const mine = (fresh ? undefined : this.ready.shift()) ?? new ClaudeProcess(this.setup);
     this.warm();
     return mine;
   }
