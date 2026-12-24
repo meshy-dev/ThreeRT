@@ -1,7 +1,7 @@
 // Takes over what another program has made of an asset: finds out which part of its file is which, what has changed, and
 // brings that into the space of the asset's own parts, as a small file that a "replace" step names (parts.ts).
 import { GlbWriter, readGLB, type Glb, type Gltf, type GltfMaterial, type TextureShift } from "./glb.ts";
-import { cameFrom, IDENTITY, invert, loadModel, multiply, normalize, pick, through, unstretched, volume, writeSurface, type Attribute, type Look, type Model, type Part, type Vec3 } from "./model.ts";
+import { between, cameFrom, IDENTITY, invert, loadModel, multiply, normalize, pick, through, unstretched, volume, writeSurface, type Attribute, type Look, type Model, type Part, type Vec3 } from "./model.ts";
 import type { Listed } from "./parts.ts";
 import { Given, infoOf, pictureAt, pictureIn, pictureNow, putPicture, sameBytes, SLOTS, slots, type Picture, type Slot } from "./pictures.ts";
 
@@ -328,13 +328,13 @@ function corners({ position, index }: Part): (v: number) => number[][] {
 }
 
 /** Whether somebody has changed the colours of the vertices, too. If not, they go on following the steps that made them,
- *  and what the game shows of them: each vertex has the colour of the one that it comes from. On what is new, a program
- *  mixes the ones that were there, and that one has to be the nearest of them. `made`: there are such steps. */
+ *  and what the game shows of them. On what is new, a program copies or mixes the ones that were there. That has to come out
+ *  here as in the file, or nearly so: no corner around may be more like it. `made`: there are such steps. */
 function painted(was: Part, now: Part, made: boolean): boolean {
-  const a = was.color!, b = now.color!, { from, stays } = cameFrom(was.position, was, now.position, now), other = Array.from(from.keys()).filter(v => !same(rgba(a, from[v]), rgba(b, v), 1 / 200));
+  const a = was.color!, b = now.color!, came = cameFrom(was.position, was, now.position, now), { from, stays } = came, would = between(was.position, was, came)(a, 4), other = Array.from(from.keys()).filter(v => !same(rgba(would, v), rgba(b, v), 1 / 200));
   if (!made || other.some(v => stays[v])) return !!other.length;
-  const around = corners(was), far = (o: number, v: number) => Math.hypot(...rgba(a, o).map((c, k) => c - b[v * 4 + k]));
-  return other.some(v => { const near = around(from[v]); return near.flat().some(o => far(o, v) < far(from[v], v) - 1 / 200) || !near.some(t => mixed(rgba(b, v), t.map(o => rgba(a, o)))); });
+  const around = corners(was), far = (c: Float32Array, v: number) => Math.hypot(...c.map((n, k) => n - b[v * 4 + k]));
+  return other.some(v => { const near = around(from[v]); return near.flat().some(o => far(rgba(a, o), v) < far(rgba(would, v), v) - 1 / 200) || !near.some(t => mixed(rgba(b, v), t.map(o => rgba(a, o)))); });
 }
 
 /** How far the paint covers the picture on a surface with colours of its own: as far as it did under the same colour, or

@@ -124,10 +124,12 @@ and the builds work with it as with any other, and later notes and sliders go on
   Pictures have to be inside the GLB, as PNG, JPEG, WebP or AVIF. Others are left out with a warning, such as KTX2 and
   those in files of their own.
 - **What stays**: a part that the other program has not changed keeps following the sliders of the steps before. On a
-  changed one those are baked in, and their sliders go. Colours keep theirs as long as nobody has changed them there and
-  everything new has the colour of the place that it stands on. Paint covers the picture under it only where it is still
-  the paint of a step: another colour tints the picture, as it does in the other program. Nodes, animations and whatever
-  else is in the asset's own file stay as they are, so a program that drops them does no harm.
+  changed one those are baked in, and their sliders go. Colours keep theirs as long as nobody has changed them there:
+  where faces were cut they are what was between the corners, and what was added has the colour of the nearest place.
+  Where that would come out otherwise than in the file, the colours are those of the file, for every copy. Paint covers
+  the picture under it only where it is still the paint of a step: another colour tints the picture, as it does in the
+  other program. Nodes, animations and whatever else is in the asset's own file stay as they are, so a program that drops
+  them does no harm.
 - **What the game has set on a picture**, such as how often it repeats, holds for a new one too, also when it changes
   later. A part that comes back with a new surface and a new colour picture together has the picture lie as it does in
   the other program.

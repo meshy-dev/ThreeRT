@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { GlbWriter, readFloats, readGLB, type GltfMaterial } from "../asset/glb.ts";
-import { Body, cameFrom, invert, linearToHex, loadModel, multiply, nearest, pick, saveModel, through, unstretched, type Model, type Part } from "../asset/model.ts";
+import { between, Body, cameFrom, invert, linearToHex, loadModel, multiply, nearest, saveModel, through, unstretched, type Model, type Part } from "../asset/model.ts";
 import { addParts } from "../asset/parts.ts";
 import { applyPlan, evaluate, withParts, type Plan, type Step } from "../asset/plan.ts";
 import { takeParts } from "../asset/take.ts";
@@ -249,7 +249,7 @@ test("the weights of the bones add up, and hang on the bones by their names", ()
 test("colours that nobody has touched follow the steps that made them, and new ones stay as they are", () => {
   const add = [{ op: "recolor", color: "#1030e0", where: "top" }], bright = (p: Part) => { const out = new Map<string, number>(); for (let v = 0; v < p.position.length / 3; v++) { const hex = linearToHex([0, 1, 2].map(k => p.look.color[k] * (p.color?.[v * 4 + k] ?? 1))); out.set(hex, (out.get(hex) ?? 0) + 1); } return [...out].sort((a, b) => b[1] - a[1]).slice(0, 2).map(([hex]) => hex).sort(); };
   // The roof has the colours of the places that it stands on.
-  const copied = (p: Part) => { const r = roofed(p), { from } = cameFrom(p.position, p, r.position!, { ...p, ...r }); return { ...r, color: pick(p.color!, 4, from) }; };
+  const copied = (p: Part) => { const r = roofed(p); return { ...r, color: between(p.position, p, cameFrom(p.position, p, r.position!, { ...p, ...r }))(p.color!, 4) }; };
   const lid = (m: Model) => bright(part(m, "Lid")), wood = lid(loadModel(crate)), shaped = taken(crate, out => elsewhere(out, p => p.name === "Lid" ? copied(p) : undefined), { add: [{ ...add[0], part: "Lid" }] });
   assert.deepEqual(lid(shaped.model), ["#1030e0", ...wood].sort());
   assert.deepEqual(lid(shaped.set({ color: "#e01010" })), ["#e01010", ...wood].sort());
@@ -279,6 +279,24 @@ test("paint on what is new counts, and paint that has moved along is no new one"
     assert.deepEqual(paints(part(model, "Lid")), paints(part(now, "Lid")));
     assert.equal(Object.keys(paints(part(set({ amount: 0 }), "Lid"))).length, 1);
   }
+});
+
+/** A part with every edge cut in the middle, where everything is between what the two ends have. */
+function halved(p: Part): Partial<Part> {
+  const n = p.position.length / 3, ends: number[][] = [], made = new Map<string, number>(), middle = (...e: number[]) => { const key = e.sort((x, y) => x - y).join(); if (!made.has(key)) made.set(key, n + ends.push(e) - 1); return made.get(key)!; };
+  const index = Array.from({ length: p.index.length / 3 }, (_, t) => { const [a, b, c] = p.index.subarray(t * 3, t * 3 + 3), x = middle(a, b), y = middle(b, c), z = middle(c, a); return [a, x, z, x, b, y, z, y, c, x, y, z]; }).flat();
+  const grow = (l: Float32Array, size: number) => Float32Array.from([...l, ...ends.flatMap(([a, b]) => Array.from({ length: size }, (_, k) => (l[a * size + k] + l[b * size + k]) / 2))]);
+  return { index: Uint32Array.from(index), position: grow(p.position, 3), normal: grow(p.normal, 3), ...(p.color ? { color: grow(p.color, 4) } : {}), rest: p.rest.map(r => ({ ...r, array: grow(r.array, r.size) })) };
+}
+
+test("where faces were only cut, paint keeps its soft edge and its slider, and a copy the colour that the game gave it", () => {
+  let file: Uint8Array;
+  const { source, now, model, set } = taken(rock, out => file = elsewhere(out, halved), { add: [{ op: "recolor", color: "#e01010", where: "top" }] }), [p] = model.parts, theirs = part(loadModel(file!), "Rock");
+  const off = p.position.map((_, i) => p.look.color[i % 3] * p.color![(i / 3 | 0) * 4 + i % 3] - theirs.look.color[i % 3] * theirs.color![(i / 3 | 0) * 4 + i % 3]);
+  assert.ok(p.position.length > now.parts[0].position.length * 3 && off.every(v => Math.abs(v) < 0.02), `${Math.max(...off)}`);
+  assert.deepEqual(Object.keys(paints(set({ amount: 0 }).parts[0])), [linearToHex(source.parts[0].look.color)]);
+  const blue = { ...source, parts: [{ ...source.parts[0], look: { ...source.parts[0].look, color: [0.05, 0.1, 0.6] as [number, number, number] } }] };
+  assert.ok(paints(set({}, blue).parts[0])[linearToHex([0.05, 0.1, 0.6])] > 1000);
 });
 
 /** A board of squares side by side. Each has its own four vertices, so that two stand on every line between them. */

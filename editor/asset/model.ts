@@ -530,7 +530,7 @@ export class Body {
    *  the old one, such as a number that the game has given to every vertex. `repainted`: those with a new picture, which
    *  has nothing to do with the places that the game has chosen on the old one. */
   replace(news: Map<Limb, Part>, repainted = new Set<Limb>()) {
-    const carried = new Map<Limb, () => Uint32Array>(), close = this.closest();
+    const carried = new Map<Limb, () => ReturnType<typeof between>>(), close = this.closest();
     for (const [limb, shape] of news) {
       const { part } = limb, before = this.places(limb), old = { ...part }, m = part.stretch ? multiply(part.stretch, shape.toAsset) : shape.toAsset;
       const { position, normal, tangent, targets, index } = through({ ...shape, skinned: part.skinned }, multiply(invert(part.toAsset), m), m.every((v, i) => v === part.toAsset[i]));
@@ -543,9 +543,9 @@ export class Body {
       const rounded = this.places(limb);
       for (let v = 0; v < limb.point.length; v++) limb.point[v] = close(rounded, v * 3);
       const now = this.places(limb);
-      let near: Uint32Array | undefined;
-      const from = () => near ??= cameFrom(before, old, now, { normal, index }).from;
-      carried.set(limb, from);
+      let near: ReturnType<typeof cameFrom> | undefined, spread: ReturnType<typeof between> | undefined;
+      const came = () => near ??= cameFrom(before, old, now, { normal, index }), from = () => came().from;
+      carried.set(limb, () => spread ??= between(before, old, came()));
       const more = shape.rest.filter(o => !part.rest.some(r => r.name === o.name));
       part.rest = part.rest.map(r => {
         const own = shape.rest.find(o => o.name === r.name && o.size === r.size), game = repainted.has(limb) && r.name.startsWith("TEXCOORD_") ? undefined : r.game;
@@ -557,10 +557,10 @@ export class Body {
     }
     this.join();
     for (const [limb, { color, fade }] of news) {
-      const from = carried.get(limb)!;
+      const spread = carried.get(limb)!;
       this.paint(limb, coat => {
-        coat.color = coat.color ? orOld(coat.color, color ?? pick(coat.color, 4, from())) : color;
-        coat.fade = fade ?? (coat.fade && pick(coat.fade, 1, from()));
+        coat.color = coat.color ? orOld(coat.color, color ?? spread()(coat.color, 4)) : color;
+        coat.fade = fade ?? (coat.fade && spread()(coat.fade, 1));
       });
     }
   }
@@ -885,15 +885,40 @@ function sides(p: ArrayLike<number>, index: Uint32Array): Float32Array {
 
 /** Which vertex of an old surface each vertex of the new one comes from: the nearest. When most of them have left their
  *  places, they are looked up with the surface brought back to its old box, in case it was moved or stretched as a whole.
- *  `stays`: 1 for one that is where that vertex was. */
-export function cameFrom(before: ArrayLike<number>, old: Pick<Part, "normal" | "index">, now: ArrayLike<number>, { normal, index }: Pick<Part, "normal" | "index">): { from: Uint32Array; stays: Uint8Array } {
+ *  `stays`: 1 for one that is where that vertex was. `places`: where they were looked up. */
+export function cameFrom(before: ArrayLike<number>, old: Pick<Part, "normal" | "index">, now: ArrayLike<number>, { normal, index }: Pick<Part, "normal" | "index">): { from: Uint32Array; stays: Uint8Array; places: ArrayLike<number> } {
   const box = (p: ArrayLike<number>, index: Uint32Array) => { const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity]; for (const v of index) for (let k = 0; k < 3; k++) { min[k] = Math.min(min[k], p[v * 3 + k]); max[k] = Math.max(max[k], p[v * 3 + k]); } return { min, wide: max.map((v, k) => v - min[k]) }; };
   const a = box(before, old.index), b = box(now, index), by = Math.max(...a.wide) * 1e-4, faces = sides(before, old.index), theirs = sides(now, index);
-  const look = (places: ArrayLike<number>) => { const from = nearest(before, old, places, normal, faces, theirs), stays = Uint8Array.from(from, (o, v) => [0, 1, 2].every(k => Math.abs(before[o * 3 + k] - places[v * 3 + k]) <= by) ? 1 : 0); return { from, stays, many: stays.reduce((n, s) => n + s, 0) }; };
+  const look = (places: ArrayLike<number>) => { const from = nearest(before, old, places, normal, faces, theirs), stays = Uint8Array.from(from, (o, v) => [0, 1, 2].every(k => Math.abs(before[o * 3 + k] - places[v * 3 + k]) <= by) ? 1 : 0); return { from, stays, places, many: stays.reduce((n, s) => n + s, 0) }; };
   const near = look(now);
   if (near.many * 2 >= near.from.length) return near;
   const back = Float64Array.from(now, (v, i) => a.min[i % 3] + (b.wide[i % 3] ? (v - b.min[i % 3]) / b.wide[i % 3] * a.wide[i % 3] : 0)), fitted = look(back);
   return fitted.many > near.many ? fitted : near;
+}
+
+/** What the colours of an old surface are on the new one, by what cameFrom() has found: those of the vertices that the new
+ *  ones come from. Of several that come from one, those beside it on the old surface, as where faces were cut, have what is
+ *  between the corners there. */
+export function between(before: ArrayLike<number>, { index }: Pick<Part, "index">, { from, places }: ReturnType<typeof cameFrom>): (list: Float32Array, size: number) => Float32Array {
+  const to = (a: ArrayLike<number>, i: number, b: ArrayLike<number>, j: number) => [a[i * 3] - b[j * 3], a[i * 3 + 1] - b[j * 3 + 1], a[i * 3 + 2] - b[j * 3 + 2]], dot = (a: number[], b: number[]) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const off = Float64Array.from(from, (o, v) => Math.hypot(...to(places, v, before, o))), least = new Float64Array(before.length / 3).fill(Infinity), around = new Map<number, number[]>();
+  for (const [v, o] of from.entries()) least[o] = Math.min(least[o], off[v]);
+  const more = Array.from(from.keys()).filter(v => off[v] > least[from[v]] * 1.0001), of = Uint32Array.from({ length: from.length * 3 }, (_, i) => from[i / 3 | 0]), share = Float32Array.from(of, (_, i) => i % 3 ? 0 : 1);
+  for (const v of more) around.set(from[v], []);
+  for (const [i, o] of index.entries()) around.get(o)?.push(i - i % 3);
+  for (const v of more) {
+    let best = off[v] / 2;
+    for (const t of around.get(from[v])!) {
+      const [a, b, c] = index.subarray(t, t + 3), x = to(before, b, before, a), y = to(before, c, before, a), z = to(places, v, before, a), xx = dot(x, x), xy = dot(x, y), yy = dot(y, y), zx = dot(z, x), zy = dot(z, y), wide = xx * yy - xy * xy;
+      const p = (yy * zx - xy * zy) / wide, q = (xx * zy - xy * zx) / wide, side = to(before, c, before, b), [e, f, g] = [zx / xx, zy / yy, dot(to(places, v, before, b), side) / dot(side, side)].map(n => Math.min(1, Math.max(0, n)));
+      // The nearest point is inside, or on one of the three sides.
+      for (const [m, n] of p >= 0 && q >= 0 && p + q <= 1 ? [[p, q]] : [[e, 0], [0, f], [1 - g, g]]) {
+        const far = Math.hypot(z[0] - m * x[0] - n * y[0], z[1] - m * x[1] - n * y[1], z[2] - m * x[2] - n * y[2]);
+        if (far < best) { best = far; of.set([a, b, c], v * 3); share.set([1 - m - n, m, n], v * 3); }
+      }
+    }
+  }
+  return (list, size) => Float32Array.from({ length: from.length * size }, (_, i) => { const v = (i / size | 0) * 3, k = i % size; return list[of[v] * size + k] * share[v] + list[of[v + 1] * size + k] * share[v + 1] + list[of[v + 2] * size + k] * share[v + 2]; });
 }
 
 /** For each of some places, the vertex of a part that is nearest. Where several are in one place, as along a hard edge, the

@@ -123,6 +123,9 @@ test("a picture on a part that was only coloured before looks as it does in the 
     assert.deepEqual([found.changed, look.color, fade, color], [["Lid"], [1, 1, 1], undefined, undefined]);
     assert.ok(sameBytes((has(part(model, "Lid"), "color") as Picture).bytes, blue));
   }
+  // Without a picture there or here, paint goes on covering the colours that a game gives to its instances.
+  const { fade } = part(taken(crate, elsewhere(crate, p => ({ look: { ...p.look, color: [0.1, 0.6, 0.1] } })), { add }).model, "Lid");
+  assert.ok(fade?.every(v => v === 1));
   // With its red left on it, the picture is tinted red there and here.
   const source = loadModel(crate), red = saveModel(crate, source, evaluate(source, applyPlan([], { add }, partsOf(source))).model), lid = part(taken(crate, dressed(red, { Lid: { color: blue } }), { add }).model, "Lid");
   assert.deepEqual([lid.look.color, lid.fade], [[1, 0, 0], undefined]);
@@ -178,4 +181,9 @@ test("clear areas and a second side that only the file has are said", () => {
   assert.deepEqual(said(m => { m.alphaMode = "MASK"; m.doubleSided = true; }), ["Lid lets another amount of light through", "Lid can be seen from both sides"]);
   assert.deepEqual(said(m => { m.alphaMode = "BLEND"; }), ["Lid lets another amount of light through"]);
   assert.deepEqual(said(m => { m.alphaMode = "OPAQUE"; m.alphaCutoff = 0.2; m.doubleSided = false; }), []);
+  // Another program rounds the number, or calls a material without clear areas by the other name.
+  for (const [asset, was, now] of [[wooden, { alphaMode: "MASK", alphaCutoff: 0.3 }, { alphaCutoff: Math.fround(0.3) }], [crate, { alphaMode: "BLEND" }, { alphaMode: "OPAQUE" }]] as const) {
+    const mine = edited(asset, "Lid", m => { Object.assign(m, was); });
+    assert.deepEqual(taken(mine, edited(mine, "Lid", m => { Object.assign(m, now); })).found.warnings, []);
+  }
 });
