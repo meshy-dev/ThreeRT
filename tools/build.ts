@@ -153,7 +153,7 @@ function formatMiB(bytes: number): string {
 async function savedEdits({ project, base, bundler, edits, assets }: BuildOptions, entry: string, vite?: { publicDir?: string }) {
   const file = resolve(entry), home = project ?? base ?? entryRoot(file, bundler);
   if (!edits || !home || !existsSync(join(home, "edits"))) return;
-  const { editsFile } = await import("../cli/src/edit-release.ts");
+  const { editsFile } = await import("../editor/release/edits.ts");
   const before = await editsFile(home, file, { base, vite, assets });
   if (before) console.log("[build] With the saved edits of " + join(home, "edits") + ". --no-edits leaves them out.");
   return before;

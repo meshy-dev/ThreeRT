@@ -1,0 +1,252 @@
+// The live editor in a game that runs in a browser's page, and the web build of what was edited there. The game needs a
+// real browser: set THREERT_TEST_CHROME to any value to use this computer's Chrome. The line to the page is tested without.
+import assert from "node:assert/strict";
+import { buildSync } from "esbuild";
+import { execFileSync } from "node:child_process";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { request } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { after, afterEach, test, type TestContext } from "node:test";
+import type { Browser, Page } from "playwright-core";
+import { buildLivePage } from "../tool/build.ts";
+import { PageLine } from "../tool/page.ts";
+import { Session, type NoteWriter } from "../tool/play.ts";
+import type { Plan } from "../asset/plan.ts";
+import { serveFolder } from "../../cli/src/web.ts";
+import { LINE } from "../game/messages.ts";
+
+const REPO = resolve(import.meta.dirname, "../.."), skip = process.env.THREERT_TEST_CHROME ? false : "THREERT_TEST_CHROME is not set";
+
+// ---------------------------------------------------------------------------------------------- the line
+
+/** Asks the server as a page of some site would. */
+const ask = (url: string, { method = "GET", body, headers = {} }: { method?: string; body?: string; headers?: Record<string, string> } = {}) => new Promise<{ status: number; text: string }>((done, fail) => {
+  const q = request(url, { method, headers }, r => { let text = ""; r.setEncoding("utf8").on("data", (d: string) => { text += d; }).on("end", () => done({ status: r.statusCode!, text })); });
+  q.on("error", fail).end(body);
+});
+/** Listens to the stream until it has said `n` things or the server ends it. */
+const listen = (url: string, n: number, headers: Record<string, string> = {}) => new Promise<{ status: number; said: string[]; last?: string }>((done, fail) => {
+  const q = request(url, { headers }, r => {
+    let text = "";
+    const all = () => [...text.matchAll(/^id: (\d+)\ndata: (.*)$/gm)], end = () => { const found = all(); done({ status: r.statusCode!, said: found.map(m => m[2]), last: found.at(-1)?.[1] }); q.destroy(); };
+    r.setEncoding("utf8").on("data", (d: string) => { text += d; if (all().length >= n) end(); }).on("end", end).on("error", () => {});
+  });
+  q.on("error", e => { if (!q.destroyed) fail(e); }).end();
+});
+async function lined(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), "threert-line-")), heard: string[] = [];
+  let hellos = 0;
+  const line = new PageLine({ hello: () => [`{"hello":${++hellos}}`], receive: l => heard.push(l) }), site = await serveFolder(dir, { on: line.on });
+  t.after(async () => { line.close(); await site.close(); rmSync(dir, { recursive: true, force: true }); });
+  return { line, heard, at: site.url.slice(0, -1) + LINE };
+}
+
+test("a page hears everything in order, also what was said while it was not listening", async t => {
+  const { line, heard, at } = await lined(t), hello = JSON.parse((await ask(at + "hello")).text) as { page: string; messages: string[] };
+  assert.deepEqual(hello.messages, [`{"hello":1}`]);
+  const me = "?page=" + hello.page;
+  line.send("one"); line.send("two");
+  const first = await listen(at + "events" + me, 2);
+  assert.deepEqual(first, { status: 200, said: ["one", "two"], last: "2" });
+  line.send("three");
+  assert.deepEqual((await listen(at + "events" + me, 1, { "last-event-id": first.last! })).said, ["three"]);
+  assert.equal((await ask(at + "send" + me, { method: "POST", body: "a\nb" })).status, 204);
+  assert.deepEqual(heard, ["a", "b"]);
+});
+
+test("only the page that was opened last is heard, and no other site", async t => {
+  const { heard, at } = await lined(t), open = async () => "?page=" + (JSON.parse((await ask(at + "hello")).text) as { page: string }).page;
+  const old = await open(), now = await open(), post = (to: string, headers = {}) => ask(at + "send" + to, { method: "POST", body: "x", headers });
+  assert.equal((await post(old)).status, 410);
+  assert.equal((await ask(at + "events" + old)).status, 204, "an old page stops asking");
+  assert.equal((await post("")).status, 410);
+  for (const site of ["cross-site", "same-site"]) {
+    assert.equal((await ask(at + "hello", { headers: { "sec-fetch-site": site } })).status, 403);
+    assert.equal((await post(now, { "sec-fetch-site": site })).status, 403);
+  }
+  assert.equal((await ask(at + "hello", { headers: { host: "elsewhere.example" } })).status, 403);
+  assert.deepEqual(heard, []);
+  assert.equal((await post(now, { "sec-fetch-site": "same-origin" })).status, 204);
+  assert.deepEqual(heard, ["x"]);
+});
+
+// ---------------------------------------------------------------------------------------------- a game in a page
+
+let chrome: Promise<Browser> | undefined;
+const running = new Set<Session>(), folders: string[] = [];
+afterEach(() => { for (const s of running) s.stop(); running.clear(); });
+after(async () => { await (await chrome)?.close(); for (const f of folders) rmSync(f, { recursive: true, force: true }); });
+
+/** Three posts that share one shape and one look, a ball that rolls by the game's clock, and text of its own on the page.
+ *  Nothing in it knows of the editor. */
+const GAME = `import * as THREE from "three";
+const renderer = new THREE.WebGLRenderer({ preserveDrawingBuffer: true });
+renderer.setSize(innerWidth, innerHeight); document.body.append(renderer.domElement);
+const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.1, 100);
+scene.background = new THREE.Color(0, 0, 0); camera.position.set(0, 3, 12); camera.lookAt(0, 1, 0);
+scene.add(new THREE.AmbientLight(0xffffff, 3));
+const post = new THREE.CylinderGeometry(0.6, 0.6, 2, 24), grey = new THREE.MeshStandardMaterial({ color: "#808080" });
+for (const [i, x] of [-4, 0, 4].entries()) { const m = new THREE.Mesh(post, grey); m.name = "post " + (i + 1); m.position.set(x, 1, 0); scene.add(m); }
+const ball = new THREE.Mesh(new THREE.SphereGeometry(0.3), new THREE.MeshStandardMaterial({ color: "#2040ff" })); ball.position.set(-5, 0.3, 3); scene.add(ball);
+const clock = new THREE.Clock(), held = new Set(), log = [];
+addEventListener("keydown", e => held.add(e.code)); addEventListener("keyup", e => held.delete(e.code));
+let clicks = 0, late = 0; renderer.domElement.addEventListener("click", () => clicks++); setInterval(() => late++, 50);
+function frame() {
+  requestAnimationFrame(frame);
+  const dt = clock.getDelta();
+  if (held.has("KeyD")) ball.position.x += dt;
+  log.push([dt, ball.position.x, performance.now()]);
+  renderer.render(scene, camera);
+}
+globalThis.look = () => ({ frames: log.length, longest: Math.max(...log.slice(3).map(l => l[0])), x: ball.position.x, clicks, late, now: log.at(-1)?.[2] ?? 0 });
+frame();
+`;
+function game() {
+  const project = realpathSync(mkdtempSync(join(tmpdir(), "threert-page-")));
+  folders.push(project);
+  mkdirSync(join(project, "lib"));
+  for (const f of ["three.module.js", "three.core.js"]) cpSync(join(REPO, "node_modules/three/build", f), join(project, "lib", f));
+  writeFileSync(join(project, "index.html"), `<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,"><style>body{margin:0;overflow:hidden}</style>
+<script type="importmap">{"imports": {"three": "./lib/three.module.js"}}</script><script type="module" src="game.js"></script>`);
+  writeFileSync(join(project, "game.js"), GAME);
+  return project;
+}
+const RED: Plan = { add: [{ op: "recolor", color: "#ff0000" }], sliders: [{ step: "1", param: "amount", label: "Red" }] }, TALL: Plan = { add: [{ op: "scale", height: 2 }] };
+const hand: NoteWriter = { async plan({ note }) { return { plan: ({ red: RED, tall: TALL } as Record<string, Plan>)[note], check() {}, repaired: false, ms: {} }; }, close() {} };
+
+async function tab(url: string) {
+  const { chromium } = await import("playwright-core"), browser = await (chrome ??= chromium.launch({ channel: "chrome", headless: true, args: ["--use-angle=metal"] }));
+  const page = await browser.newPage({ viewport: { width: 800, height: 500 } }), errors: string[] = [];
+  page.on("pageerror", e => errors.push(e.message));
+  page.on("console", m => { if (m.type() === "error") errors.push(m.text()); });
+  await page.goto(url);
+  return { page, errors, look: () => page.evaluate(() => (globalThis as any).look()) as Promise<{ frames: number; longest: number; x: number; clicks: number; late: number; now: number }> };
+}
+/** The colours of the canvas at some places in the scene, seen with the game's camera: "red", "grey" or "black". */
+const colours = (page: Page, at: [number, number][]) => page.evaluate(at => {
+  const { document, innerWidth, innerHeight } = globalThis as any;
+  const from = document.querySelector("canvas"), to = Object.assign(document.createElement("canvas"), { width: from.width, height: from.height }).getContext("2d");
+  to.drawImage(from, 0, 0);
+  return at.map(([x, y]) => { const [r, g, b] = to.getImageData(Math.round(x * from.width / innerWidth), Math.round(y * from.height / innerHeight), 1, 1).data; return r > 60 && r > 3 * g ? "red" : r > 40 && Math.abs(r - g) < 12 && Math.abs(r - b) < 12 ? "grey" : r + g + b < 30 ? "black" : [r, g, b].join(); });
+}, at);
+
+test("a page's game is paused, looked at from another side, edited and played on", { skip, timeout: 90000 }, async () => {
+  const project = game(), build = await buildLivePage({ project }), s = new Session(build, hand);
+  running.add(s);
+  assert.equal(build.renderer, "webgl");
+  const url = await s.serve(), ready = s.next("ready"), { page, errors, look } = await tab(url);
+  await ready;
+  const settled = async (what: () => Promise<boolean>, name: string) => { for (const end = Date.now() + 15000; Date.now() < end; await new Promise(r => setTimeout(r, 25))) if (await what()) return; throw new Error("Never happened: " + name); };
+  await settled(async () => (await look()).frames > 20, "twenty frames");
+
+  await page.keyboard.down("KeyD");
+  await settled(async () => (await look()).x > -4.7, "the ball rolls");
+  await s.do("pause");
+  const then = await look();
+  await page.keyboard.up("KeyD");
+  // Where the three posts are, and a place above each that only a taller one reaches.
+  const posts = [] as { x: number; y: number }[];
+  for (const n of [1, 2, 3]) { const p = await s.do("pick", { object: "post " + n }); assert.ok(p.key, p.error); assert.equal(p.clicked.copies, 3); posts.push(p.at); }
+  const body = posts.map(p => [p.x, p.y] as [number, number]), above = body.map(([x, y]) => [x, y - 75] as [number, number]);
+  assert.deepEqual(await colours(page, [...body, ...above]), ["grey", "grey", "grey", "black", "black", "black"]);
+
+  // From behind, the third post is on the left. A real click on it selects it.
+  await s.do("look", { at: [0, 1, 0], side: 180 });
+  await settled(async () => (await s.do("camera")).at[2] < -11, "the camera is behind them");
+  const third = await s.do("pick", { object: "post 3" }), first = await s.do("pick", { object: "post 1" });
+  assert.ok(third.at.x < first.at.x);
+  await page.mouse.click(third.at.x, third.at.y);
+  const shown = async (text: string, all: boolean) => { const seen = s.next("shown", m => m.note !== undefined, 15000); await s.do("note", { text, all }); await seen; };
+  await shown("tall", false);
+  await s.do("home");
+  await settled(async () => !(await s.do("camera")).free, "the game's own view again");
+  await settled(async () => (await colours(page, above)).join() === "black,black,grey", "only the third post is taller");
+  await page.mouse.click(body[0][0], body[0][1]);
+  await shown("red", true);
+  await settled(async () => (await colours(page, [...body, ...above])).join() === "red,red,red,black,black,red", "all three are red");
+
+  // A slider's knob, then back and forth.
+  await s.do("undo"); await settled(async () => (await colours(page, body)).join() === "grey,grey,grey", "undone");
+  await s.do("redo"); await settled(async () => (await colours(page, body)).join() === "red,red,red", "done again");
+
+  await new Promise(r => setTimeout(r, 600));
+  const still = await look();
+  assert.deepEqual([still.frames, still.x, still.clicks, still.late], [then.frames, then.x, then.clicks, then.late], "the game has seen nothing of the pause");
+  await s.do("resume");
+  await settled(async () => (await look()).frames > then.frames + 20, "it plays on");
+  const on = await look();
+  assert.ok(on.longest < 0.5, `no jump in the game's time: ${on.longest} s`);
+  assert.ok(on.x - then.x < 0.2, "the key that was let go in the pause is not held any more");
+  assert.deepEqual(await colours(page, [...body, ...above]), ["red", "red", "red", "black", "black", "red"]);
+
+  // Opened again, the game has its edits from the first picture on.
+  const again = s.next("ready");
+  await page.reload();
+  await again;
+  await settled(async () => (await look()).frames > 1, "a picture");
+  assert.deepEqual(await colours(page, [...body, ...above]), ["red", "red", "red", "black", "black", "red"]);
+  assert.deepEqual(errors, []);
+  await page.close();
+  s.stop();
+
+  // The web build has them too, and nothing of the editor.
+  const out = join(project, "published");
+  execFileSync(process.execPath, [join(REPO, "cli/threert.ts"), "build", "web", "--project", project, "--out", out], { stdio: "pipe" });
+  const files = readdirSync(out, { recursive: true }).map(String);
+  assert.ok(!files.some(f => /^edits/.test(f)), files.join());
+  const site = await serveFolder(out), web = await tab(site.url);
+  try {
+    await settled(async () => (await web.look()).frames > 1, "the published game");
+    assert.deepEqual(await colours(web.page, [...body, ...above]), ["red", "red", "red", "black", "black", "red"]);
+    assert.equal(await web.page.evaluate(() => { const { document } = globalThis as any; return document.body.innerText.trim() + document.querySelectorAll("body > :not(canvas, script)").length; }), "0");
+    assert.deepEqual(web.errors, []);
+  } finally { await web.page.close(); await site.close(); }
+});
+
+/** As many games are written: one page with a global THREE in its head, a meter that reads the browser's memory figures,
+ *  keys told apart by their old numbers, and a worker made from a function. */
+const OLD = `const held = {}, seen = { memory: performance.memory.usedJSHeapSize > 0, frames: 0, x: 0 };
+performance.mark("start");
+document.addEventListener("keydown", e => { held[e.keyCode] = true; }); document.addEventListener("keyup", e => { held[e.which] = false; });
+function work() { const at = performance.now(); postMessage([typeof at, Math.random() < 1, Date.now() > 0]); }
+const worker = new Worker(URL.createObjectURL(new Blob(["(" + work + ")()"])));
+worker.onmessage = e => { seen.worker = e.data; }; worker.onerror = e => { seen.worker = e.message; };
+globalThis.look = () => ({ ...seen, held: Object.values(held).filter(Boolean).length });
+addEventListener("DOMContentLoaded", () => {
+  const renderer = new THREE.WebGLRenderer(), scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(50, 1.6, 0.1, 100), clock = new THREE.Clock();
+  renderer.setSize(innerWidth, innerHeight); document.body.append(renderer.domElement); camera.position.z = 5;
+  scene.add(new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial({ color: "#808080" })));
+  (function frame() { requestAnimationFrame(frame); seen.frames++; if (held[68]) seen.x += clock.getDelta(); renderer.render(scene, camera); })();
+});
+`;
+test("a page with its scripts in the head, a memory meter, a worker of its own text and keys by number", { skip, timeout: 60000 }, async () => {
+  const project = realpathSync(mkdtempSync(join(tmpdir(), "threert-page-")));
+  folders.push(project);
+  buildSync({ stdin: { contents: `import * as THREE from "three"; globalThis.THREE = { ...THREE };`, resolveDir: REPO }, bundle: true, minify: true, outfile: join(project, "three.min.js") });
+  writeFileSync(join(project, "index.html"), `<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"><script src="three.min.js"></script><script src="game.js"></script></head><body style="margin:0"></body></html>`);
+  writeFileSync(join(project, "game.js"), OLD);
+  const s = new Session(await buildLivePage({ project }), hand);
+  running.add(s);
+  const url = await s.serve(), ready = s.next("ready"), { page, errors } = await tab(url), look = () => page.evaluate(() => (globalThis as any).look()) as Promise<{ memory: boolean; frames: number; x: number; worker?: unknown; held: number }>;
+  await ready;
+  const until = async (what: () => Promise<boolean>, name: string) => { for (const end = Date.now() + 15000; Date.now() < end; await new Promise(r => setTimeout(r, 25))) if (await what()) return; throw new Error("Never happened: " + name); };
+  await until(async () => (await look()).frames > 10 && !!(await look()).worker, "ten frames and the worker's answer");
+  assert.deepEqual({ ...await look(), frames: 0, x: 0 }, { memory: true, frames: 0, x: 0, worker: ["number", true, true], held: 0 });
+  assert.equal(await page.locator("[data-act=toggle]").first().isVisible(), true, "the button is on the page");
+
+  // The key is let go while the game stands still.
+  await page.keyboard.down("KeyD");
+  await until(async () => (await look()).x > 0, "it moves");
+  await page.keyboard.press("Backquote");
+  await until(async () => page.locator("text=Paused").isVisible(), "the panel");
+  const then = await look();
+  await page.keyboard.up("KeyD");
+  await new Promise(r => setTimeout(r, 300));
+  assert.deepEqual(await look(), then);
+  await page.keyboard.press("Backquote");
+  await until(async () => (await look()).frames > then.frames + 10, "it plays on");
+  assert.equal((await look()).held, 0, "no key is down any more");
+  assert.deepEqual(errors, []);
+  await page.close();
+});

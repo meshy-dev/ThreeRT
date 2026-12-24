@@ -12,8 +12,8 @@ import { buildSync } from "esbuild";
 import type { Browser } from "playwright-core";
 import { buildWeb, serveFolder, type GameFacts, type WebOptions } from "../src/web.ts";
 import { evidence, isThree, rendererOf, versionIn } from "../src/web-scan.ts";
-import { APART } from "../live-edit/names.ts";
-import { gameNames, needsPage } from "../src/edit-build.ts";
+import { APART } from "../../editor/game/names.ts";
+import { gameNames, needsPage } from "../../editor/tool/build.ts";
 
 const REPO = resolve(import.meta.dirname, "../.."), PACKAGES = join(REPO, "node_modules"), VITE = (process.env.THREERT_TEST_VITE ?? "").split(delimiter).filter(Boolean), CHROME = !!process.env.THREERT_TEST_CHROME;
 const three = JSON.parse(readFileSync(join(PACKAGES, "three/package.json"), "utf8")).version as string;
@@ -91,7 +91,7 @@ test("a game with a threert.json plays in a page if Vite builds it or it draws w
   assert.equal(await needsPage(game(gpu)), false);
   assert.equal(await needsPage(game(`import "elsewhere";`)), false, "nobody knows");
   assert.equal(await needsPage(game(gpu, { "package.json": `{"devDependencies":{"vite":"^6.0.0"},"scripts":{"build":"vite build"}}` })), true);
-  assert.equal(await needsPage(join(REPO, "cli/live-edit/sample/rock-yard")), false);
+  assert.equal(await needsPage(join(REPO, "editor/sample/rock-yard")), false);
 });
 
 test("three.js and its version are recognised in a package, a copy and a CDN's address", () => {

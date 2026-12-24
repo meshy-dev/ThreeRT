@@ -18,7 +18,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { loadManifest } from "./src/manifest.ts";
 import { buildDesktop, desktopValueFlags } from "./src/desktop.ts";
 import { bundle } from "./src/bundle.ts";
-import { editValueFlags } from "./src/edit-flags.ts";
+import { editValueFlags } from "../editor/tool/flags.ts";
 
 const HELP = `threert: package a three.js game for mobile or desktop
 
@@ -99,7 +99,7 @@ const str = (args: Args, key: string) => { const v = args.flags.get(key); return
 
 /** The kinds of build that can't have the project's saved edits yet say so. */
 async function sayLeftOut(project: string) {
-  const line = existsSync(join(project, "edits")) && (await import("./src/edit-release.ts")).editsLeftOut(project);
+  const line = existsSync(join(project, "edits")) && (await import("../editor/release/edits.ts")).editsLeftOut(project);
   if (line) console.log(line);
 }
 
@@ -110,7 +110,7 @@ async function webBuild(args: Args, project: string) {
   const made = await buildWeb({
     project, out: resolve(str(args, "out") ?? join(project, ".threert", "web")), entry: str(args, "entry"), html: str(args, "html"), assets: str(args, "assets"), release: !args.flags.has("debug"),
     before: args.flags.has("no-edits") || !existsSync(edits) ? undefined : async ({ physics, root }) => {
-      const { editsModule } = await import("./src/edit-release.ts"), { Store } = await import("./src/edit-store.ts"), source = editsModule(project, { physics, root, web: true });
+      const { editsModule } = await import("../editor/release/edits.ts"), { Store } = await import("../editor/asset/store.ts"), source = editsModule(project, { physics, root, web: true });
       if (!source) return;
       const file = join(project, ".threert", "edit", "web.ts");
       mkdirSync(dirname(file), { recursive: true });
@@ -176,7 +176,7 @@ async function main(argv: string[]) {
       const { dev } = await import("./src/dev.ts");
       return dev(project, m, target, { device, port, rebuild: args.flags.has("rebuild") });
     }
-    case "edit": return (await import("./src/edit.ts")).edit(args);
+    case "edit": return (await import("../editor/tool/command.ts")).edit(args);
     case "doctor": {
       const { doctor } = await import("./src/doctor.ts");
       return doctor();
