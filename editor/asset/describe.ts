@@ -3,6 +3,7 @@
 import { Body, linearToHex, type Model, type Part, type Vec3 } from "./model.ts";
 import { applies, evaluate, type Place, type Step } from "./plan.ts";
 import { OPERATIONS } from "./ops.ts";
+import { partsIn } from "./parts.ts";
 import type { Clicked } from "../game/messages.ts";
 
 const NAMES: [string, number, number, number][] = [
@@ -69,6 +70,9 @@ export function describe(opts: { name: string; source: Model; steps: Step[]; pla
   if (some.length < shown.length) lines.push(`- and ${shown.length - some.length} more parts`);
   if (clicked) lines.push(`Clicked: ${clicked.part ?? "it"}, on ${clicked.facing === "top" ? "a surface facing up" : clicked.facing === "bottom" ? "the underside" : "the side"}, ${clicked.height * 100 | 0}% of the way up`);
   lines.push(mine.length ? "Edits so far, in order:" : "Edits so far: none");
-  for (const s of mine) lines.push("- " + JSON.stringify(writeStep(s)));
+  for (const s of mine) {
+    const shaped = [...new Set((s.file ? partsIn(s.file) : []).filter(t => t.shape).map(t => t.part))].join(", ");
+    lines.push("- " + JSON.stringify(writeStep(s)) + (shaped ? ` (a new shape of ${shaped} from another program. The steps before it don't show on that any more: add a new step instead of changing one of them)` : ""));
+  }
   return lines.join("\n");
 }

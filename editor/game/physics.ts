@@ -1,6 +1,7 @@
 // Keeps the game's collision shapes in step with what an edit makes of an object. Works with Rapier, the physics
 // library most three.js games use. A shape is changed on its own collider, so the body keeps its place and speed.
 import * as THREE from "three/webgpu";
+import { nearest } from "../asset/model.ts";
 import { sphereOf } from "./measure.ts";
 import { fitAffine, vertexOf } from "./swap.ts";
 import type { Copy } from "./track.ts";
@@ -333,6 +334,8 @@ export class Colliders {
           }
           if (pieces.length === order.length) better(off, from, l > 0, { pieces });
         }
+        // The same with its vertices joined, or taken apart, where the mesh is.
+        if (!best) for (const [i, g] of from.entries()) if (samePlaces(g, at[i], vertices)) better(0.2, from, l > 0, { pieces: [{ i, map: at[i] }] });
       }
     }
     if (!best) return;
@@ -369,6 +372,15 @@ export class Colliders {
     if (like.borderRadius !== undefined) return new rapier.RoundConvexPolyhedron(vertices, null, like.borderRadius);
     return new rapier.ConvexPolyhedron(vertices, null);
   }
+}
+
+/** Whether some points are those of a shape in another order, however often each of them comes. */
+function samePlaces(g: THREE.BufferGeometry, map: THREE.Matrix4, points: Float32Array): boolean {
+  const box = new THREE.Box3().setFromArray(points), own = boxOf([map], [g]), step = box.min.distanceTo(box.max) * 1e-3;
+  if (!(box.min.distanceTo(own.min) <= step && box.max.distanceTo(own.max) <= step)) return false;
+  const p = g.attributes.position, at = new Float32Array(p.count * 3), v = new THREE.Vector3(), none = new Float32Array(Math.max(at.length, points.length));
+  for (let i = 0; i < p.count; i++) vertexOf(g, i, v).applyMatrix4(map).toArray(at, i * 3);
+  return nearest(at, { index: Uint32Array.from({ length: p.count }, (_, i) => i), normal: none }, points, none).every((to, i) => Math.hypot(at[to * 3] - points[i * 3], at[to * 3 + 1] - points[i * 3 + 1], at[to * 3 + 2] - points[i * 3 + 2]) <= step);
 }
 
 /** Rapier breaks down for good when a collider that is gone is asked for anything else, and throws when its world is. */

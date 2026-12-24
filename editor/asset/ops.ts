@@ -550,8 +550,9 @@ export const OPERATIONS: Record<string, Operation> = {
       for (const taken of partsIn(file!)) {
         const { part, primitive, look } = taken, limb = body.limbsOf(part).find(l => l.part.primitive === primitive);
         if (!limb) { warn(`the asset has no part ${part} any more, so that one was left out`); continue; }
-        const shape = rehung(taken, limb.part);
-        if (shape) shapes.set(limb, shape); else if (taken.shape) warn(`${part} hangs on bones that the asset does not have any more, so its shape was left out`);
+        const shape = rehung(taken, limb.part), keys = limb.part.targets.length;
+        if (shape && shape.targets.length !== keys) warn(`${part} has ${keys || "no"} shape key${keys === 1 ? "" : "s"} in the asset now and had ${shape.targets.length || "none"} when it was taken over, so its shape was left out`);
+        else if (shape) shapes.set(limb, shape); else if (taken.shape) warn(`${part} hangs on bones that the asset does not have any more, so its shape was left out`);
         if (look) body.paint(limb, coat => { coat.look = { ...coat.look, ...look, ...(look.pictures ? { pictures: { ...coat.look.pictures, ...look.pictures } } : {}) }; });
         if (look?.pictures?.color) repainted.add(limb);
       }

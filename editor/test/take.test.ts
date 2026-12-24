@@ -6,7 +6,7 @@ import { Body, invert, linearToHex, loadModel, multiply, nearest, saveModel, thr
 import { addParts } from "../asset/parts.ts";
 import { applyPlan, evaluate, withParts, type Plan, type Step } from "../asset/plan.ts";
 import { takeParts } from "../asset/take.ts";
-import { bytesOf, elsewhere, partsOf, roofed } from "./samples.ts";
+import { bytesOf, checks, dressed, elsewhere, partsOf, roofed } from "./samples.ts";
 
 const crate = bytesOf("crate"), rock = bytesOf("rock"), sprout = bytesOf("sprout"), part = (m: Model, name: string) => m.parts.find(p => p.name === name)!;
 let names = 0;
@@ -90,6 +90,50 @@ test("parts that programs have numbered anew are told apart by their places", ()
   assert.deepEqual(highs(taken(cubes, boxes({ at: 5, material: "Iron", high: 2 }, {}))), [1, 2]);
 });
 
+test("a name and a place say more than a material, and numbers keep their order", () => {
+  const two = boxes({ name: "Cube", material: "Gold" }, { name: "Cube.001", material: "Iron", at: 5, high: 2 });
+  // Brought into a scene that has such materials already, and with the names alone the same as before.
+  assert.deepEqual(taken(two, boxes({ name: "Cube", material: "Iron" }, { name: "Cube.001", material: "Zinc", at: 5, high: 2 })).found.changed, []);
+  assert.deepEqual(taken(two, boxes({ name: "Cube.001", material: "Iron" }, { name: "Cube.002", material: "Zinc", at: 5, high: 2 })).found.changed, []);
+  // All of them have other numbers and stand higher, so neither a name nor a place is the same.
+  const row = (names: string[], up: number) => { const w = new GlbWriter(readGLB(boxes(...names.map((name, i) => ({ name, at: i * 5, high: i + 1 }))))); for (const n of w.json.nodes!) n.translation = [0, up, 0]; return w.finish(); };
+  for (const [mine, theirs] of [[["Cube", "Cube.001", "Cube.002"], ["Cube.001", "Cube.002", "Cube.003"]], [["Wheel", "Wheel", "Wheel"], ["Wheel", "Wheel_1", "Wheel_2"]]]) {
+    const { model, source, found } = taken(row(mine, 0), row(theirs, 0.1));
+    assert.equal(found.changed.length, 3);
+    for (const [i, p] of model.parts.entries()) assert.ok(p.position.every((v, k) => Math.abs(v - source.parts[i].position[k] - (k % 3 === 1 ? 0.1 : 0)) < 1e-5), `${mine[i]} is itself`);
+  }
+  // Two crossed planks are in one box.
+  const cross = (...names: string[]) => { const w = new GlbWriter(readGLB(boxes(...names.map(name => ({ name }))))); for (const [i, n] of w.json.nodes!.entries()) n.matrix = [1, i ? -2 : 2, 0, 0, i ? 0.1 : -0.1, 0.05, 0, 0, 0, 0, 0.1, 0, 0, 0, 0, 1]; return w.finish(); };
+  assert.deepEqual(taken(cross("Plank", "Plank.001"), cross("Plank.001", "Plank.002")).found.changed, []);
+  // An asset without names gets some from every program.
+  assert.deepEqual(highs(taken(boxes({}, { material: "Iron", at: 5 }), boxes({ name: "mesh_0" }, { name: "mesh_1", material: "Iron", at: 5, high: 2 }))), [1, 2]);
+});
+
+test("a copy kept beside the changed part, and pieces that were joined, are pointed out", () => {
+  const two = boxes({ name: "Box" }, { name: "Lid", material: "Iron", at: 5 }), kept = boxes({ name: "Box", high: 2 }, { name: "Box.001" }, { name: "Lid", material: "Iron", at: 5 });
+  assert.throws(() => taken(two, kept), /The file has Box twice: Box.001 stands where it was/);
+  assert.throws(() => taken(two, kept, { only: "Box" }), /Box.001 stands in the file where Box was, and nothing has changed on it.*delete Box.001/);
+  // By its exact name, also when it stands where another one was.
+  const row = boxes({ name: "Cube" }, { name: "Cube.001", at: 5 }), { found, model } = taken(row, boxes({ name: "Cube", at: 5 }), { only: "Cube" });
+  assert.deepEqual([found.changed, Math.round(model.parts[0].position[0] - loadModel(row).parts[0].position[0])], [["Cube"], 5]);
+  const body = (second: string) => boxes({ name: "Body" }, { material: second, at: 5, node: 0 }, { name: "Foot", at: 9 }), one = boxes({ name: "Body" }, { name: "Foot", at: 9, high: 2 });
+  assert.throws(() => taken(body("Iron"), one), /Body has one material in the file and 2 in the asset. Give it the same 2/);
+  assert.throws(() => taken(body("Wood"), one), /Body is made of 2 pieces in the asset, some of one material, and of 1 in the file/);
+  assert.deepEqual(taken(body("Wood"), one, { only: "Foot" }).found.changed, ["Foot"]);
+});
+
+test("where the file's animation has a part is no change of it", () => {
+  // A door on a hinge that starts open. Programs write the nodes as they stand when the animation starts.
+  const door = (turned: boolean) => {
+    const w = new GlbWriter(readGLB(boxes({ name: "Frame" }, { name: "Door", material: "Iron", at: 1 }))), { json } = w, s = Math.SQRT1_2;
+    const hinge = json.nodes!.push({ name: "Hinge", translation: [3, 0, 0], children: [1], ...(turned ? { rotation: [0, s, 0, s] } : {}) }) - 1;
+    json.scenes![0].nodes = [0, hinge];
+    (json as { animations?: unknown }).animations = [{ samplers: [{ input: w.add(Float32Array.of(0, 1), "SCALAR", { bounds: true }), output: w.add(Float32Array.of(0, s, 0, s, 0, 0, 0, 1), "VEC4") }], channels: [{ sampler: 0, target: { node: hinge, path: "rotation" } }] }];
+    return w.finish();
+  };
+  assert.deepEqual(taken(door(false), door(true)).found.changed, []);
+});
+
 test("a part that nobody can place is refused, and the refusal says what to do", () => {
   const two = boxes({ name: "Box" }, { name: "Lid", material: "Iron", at: 5 }), refused = (file: Uint8Array, why: RegExp, only?: string) => assert.throws(() => taken(two, file, { only }), why);
   const split = boxes({ name: "Box" }, { name: "Lid", material: "Iron", at: 5 }, { material: "Gold", at: 5.2, node: 1 });
@@ -144,6 +188,10 @@ test("normals that are missing or point elsewhere are worked out", () => {
   const sides = taken(crate, elsewhere(crate, p => p.name === "Lid" ? { ...roofed(p, 3), normal: Float32Array.from({ length: p.position.length + 18 }, (_, i) => i < p.position.length ? p.normal[i] : i % 3 === 1 ? 1 : 0) } : undefined));
   assert.ok(agree(part(sides.model, "Lid")) > 0.99);
   assert.match(sides.found.warnings.join(), /^2 triangles of Lid had normals in the file that point somewhere else/);
+  // One odd sliver in the asset itself is no reason to leave the others.
+  const odd = elsewhere(rock, p => { const r = roofed(p, 0.01), n = p.normal.length; return { ...r, normal: r.normal!.map((v, i) => i < n ? v : -v) }; }), pushed = taken(odd, elsewhere(odd, p => { const r = roofed(p, 3), n = p.normal.length; return { ...r, normal: r.normal!.map((v, i) => i < n ? v : i % 3 === 1 ? 1 : 0) }; }));
+  assert.match(pushed.found.warnings.join(), /triangles of Rock had normals/);
+  assert.ok(agree(pushed.model.parts[0]) > 0);
 });
 
 test("shape keys and a scale on the other program's nodes leave the shading right", () => {
@@ -212,6 +260,98 @@ test("colours that nobody has touched follow the steps that made them, and new o
   const red = taken(crate, out => elsewhere(out, p => p.name === "Lid" ? { ...roofed(p), color: Float32Array.from({ length: roofed(p).color!.length }, (_, i) => i % 4 && i % 4 < 3 ? 0 : 1) } : undefined), { add: [{ ...add[0], part: "Lid" }] }), was = lid(red.model);
   assert.equal(was.length, 1);
   for (const values of [{ color: "#e01010" }, { amount: 0 }]) assert.deepEqual(lid(red.set(values)), was, JSON.stringify(values));
+});
+
+/** The colours of a part's vertices, as many times as each comes. */
+const paints = (p: Part) => { const out: Record<string, number> = {}; for (let v = 0; v < p.position.length / 3; v++) { const hex = linearToHex([0, 1, 2].map(k => p.look.color[k] * (p.color?.[v * 4 + k] ?? 1))); out[hex] = (out[hex] ?? 0) + 1; } return out; };
+
+test("paint on what is new counts, and paint that has moved along is no new one", () => {
+  // Snow over brown wood has nearly every colour between the two. Yellow is none of them.
+  const add = [{ op: "cover", with: "snow", part: "Lid", where: "top" }], yellow = [0.8, 0.7, 0.1];
+  const lid = part(taken(crate, out => elsewhere(out, p => { if (p.name !== "Lid") return; const r = roofed(p), n = p.position.length / 3 * 4; return { ...r, color: r.color!.map((v, i) => i < n ? v : i % 4 < 3 ? yellow[i % 4] / p.look.color[i % 4] : 1) }; }), { add }).model, "Lid");
+  assert.equal(paints(lid)[linearToHex(yellow)], 6, JSON.stringify(paints(lid)));
+  // Moved or stretched as a whole, with its colours: the slider goes on working, and the paint has the edge it had.
+  const top = [{ op: "recolor", color: "#1030e0", where: "top", part: "Lid" }];
+  for (const move of [(v: number) => v + 0.2, (v: number) => v * 1.1]) {
+    const { now, model, set } = taken(crate, out => elsewhere(out, p => p.name === "Lid" ? { position: p.position.map((v, i) => i % 3 === 1 ? move(v) : v) } : undefined), { add: top });
+    assert.deepEqual(paints(part(model, "Lid")), paints(part(now, "Lid")));
+    assert.equal(Object.keys(paints(part(set({ amount: 0 }), "Lid"))).length, 1);
+  }
+});
+
+/** A board of squares side by side. Each has its own four vertices, so that two stand on every line between them. */
+function board(squares: number, more: (p: { places: number[]; uv: number[] }) => Partial<Part>): Uint8Array {
+  const places: number[] = [], uv: number[] = [], index: number[] = [];
+  for (let s = 0; s < squares; s++) {
+    for (const [x, z] of [[0, 0], [1, 0], [1, 1], [0, 1]]) { places.push(s + x, 0, z); uv.push(s % 2 ? 1 - x : x, z); }
+    index.push(...[0, 2, 1, 0, 3, 2].map(v => s * 4 + v));
+  }
+  return elsewhere(rock, p => ({ position: Float32Array.from(places), normal: Float32Array.from(places, (_, i) => i % 3 === 1 ? 1 : 0), index: Uint32Array.from(index), rest: [{ ...p.rest[0], array: Float32Array.from(uv) }], ...more({ places, uv }) }));
+}
+const without = (keep: (p: Part) => Partial<Part>) => (p: Part): Partial<Part> => ({ ...roofed(p), ...keep(p) });
+
+test("each side of a colour border and of a mirrored picture keeps its own", () => {
+  const stripes = Float32Array.from({ length: 4 * 4 * 4 }, (_, i) => i % 4 === 3 || i % 4 === 0 || (i >> 4) % 2 ? 1 : 0), tangent = Float32Array.from({ length: 4 * 4 * 4 }, (_, i) => i % 4 === 0 ? (i >> 4) % 2 ? -1 : 1 : i % 4 === 3 ? (i >> 4) % 2 ? 1 : -1 : 0);
+  const flag = board(4, () => ({ color: stripes, tangent })), [was] = loadModel(flag).parts, [p] = taken(flag, elsewhere(flag, without(() => ({ color: undefined, tangent: undefined })))).model.parts;
+  assert.equal(p.position.length, was.position.length + 18);
+  for (let t = 0; t < was.index.length; t++) {
+    const v = p.index[t] * 4, o = was.index[t] * 4;
+    assert.deepEqual([...p.color!.slice(v, v + 4), p.tangent![v + 3]], [...was.color!.slice(o, o + 4), was.tangent![o + 3]], `corner ${t}`);
+  }
+  // Untouched there, and still the slider's.
+  const { model, set } = taken(flag, out => elsewhere(out, p => roofed(p)), { add: [{ op: "shade", lightness: -0.4 }] });
+  assert.notDeepEqual(paints(model.parts[0]), paints(was));
+  assert.deepEqual(Object.keys(paints(set({ lightness: 0 }).parts[0])).sort(), Object.keys(paints(was)).sort());
+});
+
+test("no side is without a direction for its bumps", () => {
+  // A square pushed out: its sides have no area on the picture. Programs leave their tangents out, or let them go along the normal.
+  const floor = board(1, () => ({ tangent: Float32Array.from({ length: 16 }, (_, i) => i % 4 === 0 || i % 4 === 3 ? 1 : 0) })), box = (own: boolean) => elsewhere(floor, p => {
+    const position = [...p.position], normal = [...p.normal], index = [...p.index], tangent = [...p.tangent!], uv = [...p.rest[0].array];
+    for (const [a, b, n] of [[0, 1, [0, 0, -1]], [1, 2, [1, 0, 0]], [2, 3, [0, 0, 1]], [3, 0, [-1, 0, 0]]] as const) {
+      const at = position.length / 3;
+      for (const [v, y] of [[a, 0], [b, 0], [b, 0.5], [a, 0.5]]) { position.push(p.position[v * 3], y, p.position[v * 3 + 2]); normal.push(...n); uv.push(p.rest[0].array[v * 2], p.rest[0].array[v * 2 + 1]); tangent.push(...n, 1); }
+      index.push(at, at + 2, at + 1, at, at + 3, at + 2);
+    }
+    return { position: Float32Array.from(position), normal: Float32Array.from(normal), index: Uint32Array.from(index), tangent: own ? Float32Array.from(tangent) : undefined, rest: [{ ...p.rest[0], array: Float32Array.from(uv) }] };
+  });
+  for (const own of [false, true]) {
+    const { normal: n, tangent: t } = taken(floor, box(own)).model.parts[0];
+    for (let v = 0; v < n.length / 3; v++) { const [x, y, z] = t!.slice(v * 4); assert.ok(Math.abs(Math.hypot(x, y, z) - 1) < 1e-4 && Math.abs(x * n[v * 3] + y * n[v * 3 + 1] + z * n[v * 3 + 2]) < 1e-4, `vertex ${v}: ${[x, y, z]}`); }
+  }
+});
+
+test("bones without names go by their place in the list", () => {
+  const bare = (first: boolean) => {
+    const w = new GlbWriter(readGLB(sprout)), { json } = w, joints = json.skins![0].joints;
+    for (const j of joints) delete json.nodes![j].name;
+    if (first) return w.finish();
+    // The same in a file that has one more node in front.
+    const move = (n: number) => n + 1;
+    json.nodes = [{ name: "sprout", children: json.scenes![0].nodes!.map(move) }, ...json.nodes!.map(n => ({ ...n, ...(n.children ? { children: n.children.map(move) } : {}) }))];
+    json.scenes![0].nodes = [0];
+    for (const s of json.skins! as { joints: number[]; skeleton?: number }[]) { s.joints = s.joints.map(move); if (s.skeleton !== undefined) s.skeleton++; }
+    for (const a of (json as { animations?: { channels: { target: { node: number } }[] }[] }).animations ?? []) for (const c of a.channels) c.target.node++;
+    return w.finish();
+  };
+  assert.deepEqual(taken(bare(true), bare(false)).found.changed, []);
+});
+
+test("a thin wall far away is the same, and a small thing far away that has grown is not", () => {
+  const at = (x: number, thick: number) => { const w = new GlbWriter(readGLB(boxes({ name: "Wall" }))); w.json.nodes![0].matrix = [10, 0, 0, 0, 0, 3, 0, 0, 0, 0, thick, 0, x, 0.3, x / 3, 1]; return w.finish(); };
+  for (let i = 0; i < 12; i++) for (const thick of [0.1, 0.02]) { const wall = at(20.123 + i * 6.7, thick); assert.deepEqual(taken(wall, elsewhere(wall, undefined, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])).found.changed, [], `${thick} thick, ${i}`); }
+  const knob = elsewhere(rock, p => ({ position: p.position.map((v, i) => v * 0.05 + (i % 3 ? 0 : 1000)) }));
+  assert.deepEqual(taken(knob, elsewhere(knob, p => ({ position: p.position.map((v, i) => i % 3 === 1 ? v * 1.1 : v) }))).found.changed, ["Rock"]);
+});
+
+test("paint and how far it covers a picture are taken over together", () => {
+  const w = dressed(crate, { Lid: { color: checks([200, 160, 90], [120, 80, 30]) } }), higher = (keep: boolean) => (out: Uint8Array) => rewritten(out, p => p.name === "Lid" ? { position: p.position.map((v, i) => i % 3 === 1 ? v * 1.5 : v), ...(keep ? {} : { fade: undefined }) } : {});
+  for (const add of [[{ op: "recolor", color: "#1030e0", part: "Lid" }], [{ op: "recolor", color: "#1030e0", part: "Lid", where: "top" }]]) for (const keep of [true, false]) {
+    const { now, model, set } = taken(w, higher(keep), { add }), [was, is, off] = [now, model, set({ amount: 0 })].map(m => part(m, "Lid"));
+    assert.ok(was.fade);
+    assert.deepEqual([paints(is), is.fade && Math.max(...is.fade)], [paints(was), Math.max(...was.fade!)]);
+    assert.deepEqual([off.fade, off.look.color], [undefined, part(loadModel(w), "Lid").look.color], "the picture alone again");
+  }
 });
 
 test("a part that was replaced stays sewn to its neighbour", () => {

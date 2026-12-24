@@ -8,6 +8,8 @@ import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import type { AssetState, Clicked, ToGame, ToTool } from "../game/messages.ts";
 import { gameNames, packagesOf } from "../tool/build.ts";
+import { describe } from "../asset/describe.ts";
+import { GlbWriter, readGLB } from "../asset/glb.ts";
 import { loadModel } from "../asset/model.ts";
 import { applyPlan, evaluate, PlanError, type Plan } from "../asset/plan.ts";
 import { Session, type Answer, type NoteWriter } from "../tool/play.ts";
@@ -354,9 +356,76 @@ test("one file for copies that differ is refused, with the copies that it can be
   const s = new Store(project()), file = elsewhere(bytesOf("rock"), p => roofed(p));
   s.noteCopies(rock, "rock", ["rock#1", "rock#2", "rock#3"].map(id => ({ id }) as never));
   s.apply(rock, BIG, { on: ["rock#2"] }, "cli");
-  assert.throws(() => s.replace(rock, file, {}), /rock#1 and rock#2 and rock#3 do not have the same shape now.*--copy rock#1,rock#3, or --copy rock#2/);
+  assert.throws(() => s.replace(rock, file, {}), /rock#1 and rock#2 and rock#3 do not look the same now.*--copy rock#1,rock#3, or --copy rock#2/);
   assert.equal(s.get(rock).version, 1);
   assert.deepEqual(s.replace(rock, file, { on: ["rock#1", "rock#3"] }).steps.map(x => x.on), [["rock#2"], ["rock#1", "rock#3"]]);
+});
+
+test("copies that only stand in different ways share a file, and one that is out of sight keeps its own edits", () => {
+  const s = new Store(project()), file = elsewhere(bytesOf("rock"), p => roofed(p)), see = (...n: number[]) => s.noteCopies(rock, "rock", n.map(i => ({ id: `rock#${i}`, up: i === 2 ? [1, 0, 0] : [0, 1, 0] })));
+  see(1, 2);
+  s.apply(rock, { add: [{ op: "recolor", color: "#cc2211" }] }, s.place(rock), "cli");
+  assert.deepEqual(s.replace(rock, file, s.place(rock)).change.partsChanged, ["Rock"]);
+  s.move(rock, -1); s.move(rock, -1);
+  // The third is in another level, and has been clicked there.
+  see(1, 2, 3);
+  s.apply(rock, BIG, s.place(rock, ["rock#3"]), "cli");
+  see(1, 2);
+  assert.throws(() => s.replace(rock, file, s.place(rock)), /--copy rock#1,rock#2, or --copy rock#3/);
+  assert.deepEqual(s.replace(rock, file, s.place(rock, ["rock#1", "rock#2"])).steps.map(x => x.on), [["rock#3"], ["rock#1", "rock#2"]]);
+  assert.throws(() => s.place(rock, ["rock#4"]), /no copy rock#4. Known: rock#1, rock#2, rock#3/);
+});
+
+test("nothing that somebody has made is gone without a word", () => {
+  const dir = project(), s = new Store(dir), work = join(dir, "work"), hand = () => { const [{ path }] = s.handOut(crate, work); return { path, bytes: new Uint8Array(readFileSync(path)) }; }, tall = (name: string) => (p: { name: string; position: Float32Array }) => p.name === name ? { position: p.position.map((v, i) => i % 3 === 1 ? v * 1.5 : v) } : undefined;
+  const told = (r: { warnings: { message: string }[] }) => r.warnings.map(w => w.message).join("\n"), first = hand().bytes;
+  // Two people start from the same file.
+  assert.equal(told(s.replace(crate, elsewhere(first, tall("Lid")), {})), "");
+  assert.match(told(s.replace(crate, elsewhere(first, tall("Box")), {})), /^Lid is as it was in version 0\./);
+  s.move(crate, -1);
+  assert.match(told(s.replace(crate, first, {})), /^Lid is as it was in version 0\./, "the file from before by mistake");
+  s.move(crate, -1);
+  // Many edits while somebody works on a part, or one slider that keeps its version.
+  s.apply(crate, { add: [{ op: "scale", part: "Lid", size: 1.2 }] }, {}, "cli");
+  const { path, bytes } = hand(), { version } = s.get(crate);
+  for (let i = 0; i < 8; i++) s.apply(crate, { change: [{ step: "scale1", size: 1.3 + i / 10 }] }, {}, "cli");
+  assert.match(told(s.replace(crate, elsewhere(bytes, tall("Box")), {})), new RegExp(`^Lid is as it was in version ${version}\\.`));
+  s.move(crate, -1); s.set(crate, "scale1", "size", 2.5);
+  const dragged = hand().bytes; s.set(crate, "scale1", "size", 2.6);
+  assert.match(told(s.replace(crate, elsewhere(dragged, tall("Box")), {})), /^Lid is as it was when it was exported before\./);
+  // What was changed where it was written stays there.
+  writeFileSync(path, elsewhere(bytes, tall("Box")));
+  s.move(crate, -1); while (s.get(crate).version !== version) s.move(crate, -1);
+  assert.throws(() => hand(), /work.*has been changed since. Nothing was written/);
+  assert.match(told(s.replace(crate, new Uint8Array(readFileSync(path)), {})), /^$/);
+});
+
+test("a file without names that has the parts of now is taken, whatever they were before", () => {
+  const s = new Store(project()), bare = (out: Uint8Array) => { const w = new GlbWriter(readGLB(out)); for (const o of [w.json.nodes!, w.json.meshes!, w.json.materials!].flat()) delete o.name; return w.finish(); };
+  s.apply(crate, { add: [{ op: "scale", size: 1.4 }] }, {}, "cli");
+  const [{ path }] = s.handOut(crate, join(s.project, "work"));
+  assert.deepEqual(s.replace(crate, bare(elsewhere(new Uint8Array(readFileSync(path)), p => p.name === "Lid" ? { look: { ...p.look, roughness: 0.123 } } : undefined)), {}).change.partsChanged, ["Lid"]);
+});
+
+test("what is baked into a new shape has no slider any more, and nobody is told that it has changed", () => {
+  const s = new Store(project()), lid = (out: Uint8Array) => elsewhere(out, p => p.name === "Lid" ? roofed(p) : undefined), now = () => new Uint8Array(readFileSync(s.handOut(crate, join(s.project, "work"))[0].path));
+  s.apply(crate, { add: [{ op: "scale", part: "Lid", size: 1.5 }, { op: "recolor", part: "Lid", color: "#3355aa" }], sliders: [{ step: "1", param: "size", label: "Size" }, { step: "2", param: "amount", label: "Blue" }] }, {}, "cli");
+  assert.deepEqual(s.replace(crate, lid(now()), {}).sliders.map(x => x.label), ["Blue"]);
+  const idle = s.apply(crate, { change: [{ step: "scale1", size: 1.2 }] }, {}, "note");
+  assert.deepEqual([idle.change.partsChanged, idle.warnings.map(w => w.message.split(":")[0])], [[], ["Nothing looks different"]]);
+  assert.match(describe({ name: "crate", source: s.source(crate).model, steps: s.get(crate).steps, place: {} }), /"replace1".*\(a new shape of Lid from another program\..*add a new step/);
+});
+
+test("an asset that was exported again with other shape keys keeps its own shape, and says so", () => {
+  const s = new Store(project()), keyed = (n: number, normals = false) => elsewhere(bytesOf("crate"), p => p.name === "Lid" ? { targets: Array.from({ length: n }, () => ({ POSITION: p.position.map(v => v * 0.1), ...(normals ? { NORMAL: new Float32Array(p.position.length) } : {}) })) } : undefined), at = join(s.project, crate);
+  writeFileSync(at, keyed(2));
+  s.replace(crate, elsewhere(keyed(2), p => p.name === "Lid" ? { ...roofed(p), targets: p.targets.map(() => ({ POSITION: new Float32Array(p.position.length + 18).fill(0.1) })) } : undefined), {});
+  const lid = () => { const { model, warnings } = evaluate(s.source(crate).model, s.get(crate).steps), p = model.parts.find(p => p.name === "Lid")!; s.export(crate); return { corners: [p.position.length, ...p.targets.flatMap(t => Object.values(t).map(d => d.length))].map(n => n / 3), told: warnings.map(w => w.message).join() }; };
+  assert.deepEqual(lid(), { corners: [30, 30, 30], told: "" });
+  for (const n of [1, 3]) { writeFileSync(at, keyed(n)); const { corners, told } = lid(); assert.deepEqual(corners, Array(n + 1).fill(24)); assert.match(told, new RegExp(`Lid has ${n} shape keys? in the asset now and had 2`)); }
+  // The same number of them, with normals now.
+  writeFileSync(at, keyed(2, true));
+  assert.deepEqual(lid(), { corners: Array(5).fill(30), told: "" });
 });
 
 test("a file that was made from an older version is told apart from a new edit", () => {
@@ -365,7 +434,7 @@ test("a file that was made from an older version is told apart from a new edit",
   const { change, warnings, sliders: kept } = s.replace(crate, old, {});
   assert.deepEqual(change.partsChanged.sort(), ["Box", "Lid"]);
   assert.match(warnings.map(w => w.message).join(), /^Lid is as it was in version 0\. .*--part/);
-  assert.ok(sliders.length); assert.deepEqual(kept, sliders);
+  assert.ok(sliders.length); assert.deepEqual(kept, [], "the old lid does not go by its slider");
   // Only the part that was changed there.
   s.move(crate, -1);
   const one = s.replace(crate, old, {}, { part: "Box" });

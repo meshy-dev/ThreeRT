@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, test } from "node:test";
@@ -107,7 +107,8 @@ test("an option that a command can't follow is refused, never ignored", async ()
 test("an asset goes to another program and comes back", async () => {
   const p = project(), roof = (from: string, to: string) => writeFileSync(join(p.dir, to), elsewhere(new Uint8Array(readFileSync(from)), q => q.name === "Lid" ? roofed(q) : undefined));
   await p.ok("apply", "crate", "--step", '{"op":"taper","top":0.7}');
-  const [{ path }] = await p.json("export", "crate", "--out", "work");
+  const [[{ path }], [here]] = await Promise.all([p.json("export", "crate", "--out", "work"), p.json("export", "crate")]);
+  assert.equal(here.path, join(realpathSync(p.dir), "assets-crate-v1.glb"));
   roof(path, "back.glb");
   const [dry, list, help, none, part, bare, copy, old, doc] = await Promise.all([
     p.ok("replace", "crate", "--with", "back.glb", "--dry-run"), p.json("ops"), p.ok("help"), p.no("replace", "crate", "--with", "gone.glb"), p.no("replace", "crate", "--with", "back.glb", "--part", "Roof"),

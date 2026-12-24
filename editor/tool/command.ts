@@ -25,15 +25,15 @@ export const EDIT_HELP = `threert edit: change a game's 3D assets with a list of
   threert edit undo <asset>      back to the version before
   threert edit redo <asset>
   threert edit history <asset>   all versions
-  threert edit export <asset> [--out <dir>]   write the edited GLB files
+  threert edit export <asset> [--out <dir>]   write the edited GLB files (into the current folder)
   threert edit preview <asset> --out <file.png> [--copy <id>] [--turn <degrees>]   draw it (starts the desktop host without a window)
   threert edit note <asset> "make the top flatter"   have an LLM write the plan
 
 An asset is a path in the project, or just its file name: assets/rock.glb or rock.
 
 To change an asset in another program: export it, change the GLB there, bring it back with replace. The shape, the colours
-of its vertices and the numbers of its materials are taken over, not its pictures. What the other program has not changed
-still follows the steps before it. A paused game shows the result at once.
+of its vertices, its pictures and the numbers of its materials are taken over. What the other program has not changed still
+follows the steps before it. A paused game shows the result at once.
 
 Options, with the commands that take them. A command refuses all others.
   --project <dir>   the game project (default: current folder)
@@ -152,7 +152,7 @@ export async function edit(args: Args) {
       return;
     }
     case "export": {
-      const files = store.export(key, str("out") && resolve(str("out")!));
+      const files = store.handOut(key, resolve(str("out") ?? "."));
       say(files, files.map(f => `${relative(process.cwd(), f.path)}  ·  ${f.copies === "all" ? "all copies" : f.copies.join(", ")}`).join("\n"));
       return;
     }

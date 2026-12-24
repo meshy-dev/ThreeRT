@@ -184,7 +184,8 @@ export function loadModel(source: Uint8Array | Glb): Model {
     // A skinned mesh ignores its node. In the rest pose a joint's matrix takes its vertices to the asset's space.
     const skin = node.skin === undefined ? undefined : skeleton(node.skin), toAsset = skin?.[0]?.carries ?? world.get(index)!;
     const bone = above(index).find(n => joints.has(n)), carrier = node.skin ?? joints.get(bone ?? -1), bones = carrier === undefined ? undefined : bonesOf(carrier);
-    const hangs = skin ?? (bone === undefined ? undefined : [{ name: called(bone), world: world.get(bone)!, carries: toAsset }]);
+    // What the file's animation moves without a skeleton hangs on the moved node in the same way.
+    const hinge = bone ?? above(index).find(n => moving.has(n)), hangs = skin ?? (hinge === undefined ? undefined : [{ name: called(hinge), world: world.get(hinge)!, carries: toAsset }]);
     const more = { ...(bones ? { bones } : {}), ...(hangs ? { hangs } : {}), ...(!bones && !skin && above(index).some(n => moving.has(n)) ? { hinged: true } : {}) };
     for (const [primitive, p] of mesh.primitives.entries()) {
       const why = (p.mode ?? 4) !== 4 ? "is not made of triangles"
@@ -533,7 +534,8 @@ export class Body {
     for (const [limb, shape] of news) {
       const { part } = limb, before = this.places(limb), old = { ...part }, m = part.stretch ? multiply(part.stretch, shape.toAsset) : shape.toAsset;
       const { position, normal, tangent, targets, index } = through({ ...shape, skinned: part.skinned }, multiply(invert(part.toAsset), m), m.every((v, i) => v === part.toAsset[i]));
-      Object.assign(part, { position, normal, targets, index });
+      // The asset may have been exported again since, with or without normals in its shape keys.
+      Object.assign(part, { position, normal, targets: part.targets.map((t, i) => Object.fromEntries(Object.keys(t).map(k => [k, targets[i]?.[k] ?? new Float32Array(position.length)]))), index });
       limb.point = new Uint32Array(position.length / 3).fill(NO_POINT);
       limb.moved = false;
       // The new surface comes from a file, with rounded numbers. Where it has a point of the old one, or of the part next
@@ -542,14 +544,14 @@ export class Body {
       for (let v = 0; v < limb.point.length; v++) limb.point[v] = close(rounded, v * 3);
       const now = this.places(limb);
       let near: Uint32Array | undefined;
-      const from = () => near ??= nearest(before, old, now, normal);
+      const from = () => near ??= cameFrom(before, old, now, { normal, index }).from;
       carried.set(limb, from);
       const more = shape.rest.filter(o => !part.rest.some(r => r.name === o.name));
       part.rest = part.rest.map(r => {
         const own = shape.rest.find(o => o.name === r.name && o.size === r.size), game = repainted.has(limb) && r.name.startsWith("TEXCOORD_") ? undefined : r.game;
-        if (!own || game === null) return { ...r, array: pick(r.array, r.size, from()) };
+        if (!own || game === null) return { ...r, array: orOld(r.array, pick(r.array, r.size, from())) };
         // The new surface has the file's place on the picture, and this copy may show another one.
-        return { ...own, ...(game ? { game, array: own.array.map((v, i) => v * game.by[i % r.size] + game.plus[i % r.size]) } : {}) };
+        return { ...own, ...(game ? { game } : {}), array: orOld(r.array, game ? own.array.map((v, i) => v * game.by[i % r.size] + game.plus[i % r.size]) : own.array) };
       }).concat(more);
       if (part.tangent) part.tangent = tangent ?? tangents({ ...part, tangent: pick(part.tangent, 4, from()) });
     }
@@ -557,7 +559,7 @@ export class Body {
     for (const [limb, { color, fade }] of news) {
       const from = carried.get(limb)!;
       this.paint(limb, coat => {
-        coat.color = color ?? (coat.color && pick(coat.color, 4, from()));
+        coat.color = coat.color ? orOld(coat.color, color ?? pick(coat.color, 4, from())) : color;
         coat.fade = fade ?? (coat.fade && pick(coat.fade, 1, from()));
       });
     }
@@ -870,9 +872,34 @@ export function pick(list: Float32Array, size: number, from: Uint32Array): Float
   return out;
 }
 
+/** The old list itself when the new one has the same numbers but for rounding. The game may go on writing into it. */
+const orOld = (old: Float32Array, now: Float32Array) => old.length === now.length && old.every((v, i) => Math.abs(v - now[i]) <= 1e-5 * Math.max(1, Math.abs(v))) ? old : now;
+
+/** For each vertex, the direction to the middle of its triangles. It tells the two sides of a seam or colour border apart. */
+function sides(p: ArrayLike<number>, index: Uint32Array): Float32Array {
+  const out = new Float32Array(p.length);
+  for (let i = 0; i < index.length; i++) for (let k = 0, t = i - i % 3; k < 3; k++) out[index[i] * 3 + k] += p[index[t] * 3 + k] + p[index[t + 1] * 3 + k] + p[index[t + 2] * 3 + k] - 3 * p[index[i] * 3 + k];
+  for (let i = 0; i < out.length; i += 3) out.set(normalize([out[i], out[i + 1], out[i + 2]]), i);
+  return out;
+}
+
+/** Which vertex of an old surface each vertex of the new one comes from: the nearest. When most of them have left their
+ *  places, they are looked up with the surface brought back to its old box, in case it was moved or stretched as a whole.
+ *  `stays`: 1 for one that is where that vertex was. */
+export function cameFrom(before: ArrayLike<number>, old: Pick<Part, "normal" | "index">, now: ArrayLike<number>, { normal, index }: Pick<Part, "normal" | "index">): { from: Uint32Array; stays: Uint8Array } {
+  const box = (p: ArrayLike<number>, index: Uint32Array) => { const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity]; for (const v of index) for (let k = 0; k < 3; k++) { min[k] = Math.min(min[k], p[v * 3 + k]); max[k] = Math.max(max[k], p[v * 3 + k]); } return { min, wide: max.map((v, k) => v - min[k]) }; };
+  const a = box(before, old.index), b = box(now, index), by = Math.max(...a.wide) * 1e-4, faces = sides(before, old.index), theirs = sides(now, index);
+  const look = (places: ArrayLike<number>) => { const from = nearest(before, old, places, normal, faces, theirs), stays = Uint8Array.from(from, (o, v) => [0, 1, 2].every(k => Math.abs(before[o * 3 + k] - places[v * 3 + k]) <= by) ? 1 : 0); return { from, stays, many: stays.reduce((n, s) => n + s, 0) }; };
+  const near = look(now);
+  if (near.many * 2 >= near.from.length) return near;
+  const back = Float64Array.from(now, (v, i) => a.min[i % 3] + (b.wide[i % 3] ? (v - b.min[i % 3]) / b.wide[i % 3] * a.wide[i % 3] : 0)), fitted = look(back);
+  return fitted.many > near.many ? fitted : near;
+}
+
 /** For each of some places, the vertex of a part that is nearest. Where several are in one place, as along a hard edge, the
- *  one that faces the same way. `at`: where the part's vertices are. */
-export function nearest(at: ArrayLike<number>, { index, normal }: Part, places: ArrayLike<number>, normals: ArrayLike<number>): Uint32Array {
+ *  one that faces the same way, and then the one whose triangles lie on the same side (`own` and `theirs`, from sides()).
+ *  `at`: where the part's vertices are. */
+export function nearest(at: ArrayLike<number>, { index, normal }: Pick<Part, "normal" | "index">, places: ArrayLike<number>, normals: ArrayLike<number>, own?: Float32Array, theirs?: Float32Array): Uint32Array {
   // A k-d tree (Bentley, "Multidimensional Binary Search Trees Used for Associative Searching", 1975): `list` is cut in
   // half along its longest side, and so is each half. `boxes` has the box around the vertices of each, by its middle.
   const list = Uint32Array.from(new Set(index)), boxes = new Float64Array(list.length * 6), out = new Uint32Array(places.length / 3);
@@ -909,7 +936,8 @@ export function nearest(at: ArrayLike<number>, { index, normal }: Part, places: 
   const look = (from: number, to: number) => {
     if (from >= to) return;
     const mid = from + to >> 1, v = list[mid], [x, y, z] = [at[v * 3] - places[i], at[v * 3 + 1] - places[i + 1], at[v * 3 + 2] - places[i + 2]];
-    const far = x * x + y * y + z * z + (1 - normal[v * 3] * normals[i] - normal[v * 3 + 1] * normals[i + 1] - normal[v * 3 + 2] * normals[i + 2]) * turned;
+    const unlike = (a: Float32Array, b: ArrayLike<number>) => 1 - a[v * 3] * b[i] - a[v * 3 + 1] * b[i + 1] - a[v * 3 + 2] * b[i + 2];
+    const far = x * x + y * y + z * z + (unlike(normal, normals) + (own ? 0.1 * unlike(own, theirs!) : 0)) * turned;
     if (far < best || (far === best && v < out[i / 3])) { best = far; out[i / 3] = v; }
     const a = gap(from, mid), b = gap(mid + 1, to);
     if (a <= b && a <= best) look(from, mid);
@@ -1066,9 +1094,11 @@ function tangents(part: Part): Float32Array {
   const out = new Float32Array(old.length);
   for (let v = 0; v < p.length / 3; v++) {
     const i = v * 3, has = sum[i] || sum[i + 1] || sum[i + 2];
-    const [x, y, z] = has ? [sum[i], sum[i + 1], sum[i + 2]] : [old[v * 4], old[v * 4 + 1], old[v * 4 + 2]];
-    const d = x * n[i] + y * n[i + 1] + z * n[i + 2];
-    out.set(normalize([x - n[i] * d, y - n[i + 1] * d, z - n[i + 2] * d]), v * 4);
+    const flat = ([x, y, z]: Vec3): Vec3 => { const d = x * n[i] + y * n[i + 1] + z * n[i + 2]; return [x - n[i] * d, y - n[i + 1] * d, z - n[i + 2] * d]; };
+    let to = flat(normalize(has ? [sum[i], sum[i + 1], sum[i + 2]] : [old[v * 4], old[v * 4 + 1], old[v * 4 + 2]]));
+    // What is left of one along the normal is rounding. Any direction at a right angle does better than none.
+    if (Math.hypot(...to) < 1e-3) to = flat(Math.abs(n[i]) < 0.8 ? [1, 0, 0] : [0, 0, 1]);
+    out.set(normalize(to), v * 4);
     out[v * 4 + 3] = old[v * 4 + 3];
   }
   return out;

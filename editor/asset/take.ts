@@ -1,7 +1,7 @@
 // Takes over what another program has made of an asset: finds out which part of its file is which, what has changed, and
 // brings that into the space of the asset's own parts, as a small file that a "replace" step names (parts.ts).
 import { GlbWriter, readGLB, type Glb, type Gltf, type GltfMaterial, type TextureShift } from "./glb.ts";
-import { IDENTITY, invert, loadModel, multiply, nearest, normalize, pick, through, unstretched, volume, writeSurface, type Attribute, type Look, type Model, type Part, type Vec3 } from "./model.ts";
+import { cameFrom, IDENTITY, invert, loadModel, multiply, normalize, pick, through, unstretched, volume, writeSurface, type Attribute, type Look, type Model, type Part, type Vec3 } from "./model.ts";
 import type { Listed } from "./parts.ts";
 import { Given, infoOf, pictureIn, pictureNow, putPicture, sameBytes, SLOTS, slots, type Picture, type Slot } from "./pictures.ts";
 
@@ -49,6 +49,9 @@ export function takeParts(source: { bytes: Uint8Array; model: Model }, now: Mode
     }
     list.push({ part: part.name, primitive: part.primitive, ...(node === undefined ? {} : { node }), ...(shape && part.skinned ? { bones: part.hangs!.map(b => b.name) } : {}), ...(pictures || Object.keys(own).length ? { look: { ...own, ...(pictures ? { pictures } : {}) } } : {}) });
   }
+  // Nothing has changed on the one that stands in its place, and another one has its name: so that is a copy kept for later.
+  const [first] = wanted, stood = pairs.get(first)?.name;
+  if (only !== undefined && !changed.size && model.parts.some(p => p.name === first.name && ![...pairs.values()].includes(p))) throw new Error(`${stood} stands in the file where ${first.name} was, and nothing has changed on it. The file has another ${first.name}: if that is the one, delete ${stood} there.`);
   if (without.length) warnings.push(`The file lacks pictures that ${[...new Set(without)].join(", ")} has in the asset. Those stay.`);
   Object.assign(w.json.asset, { extras: { parts: list } });
   return { file: w.finish(), changed: [...changed], kept: [...new Set(gone.map(p => p.name))], whole, warnings };
@@ -71,9 +74,12 @@ function boxOf({ position: p, index, toAsset: m }: Part): number[] {
   return out;
 }
 
+/** The same along the diagonals: two crossed planks have one box, and each its own slant. */
+const SLANT = [1, 0, 1, 0, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1];
+
 /** Which part of the asset each part of the other file is. `wanted`: the only one that is asked for, by all its materials. */
 function match(from: Glb, mine: Part[], to: Glb, theirs: Part[], wanted: Part[] | undefined, warnings: string[]): Map<Part, Part> {
-  const out = new Map<Part, Part>(), left = new Set(theirs), all = [...mine, ...theirs], boxes = new Map(all.map(p => [p, boxOf(p)]));
+  const out = new Map<Part, Part>(), left = new Set(theirs), all = [...mine, ...theirs], boxes = new Map(all.map(p => [p, [...boxOf(p), ...boxOf({ ...p, toAsset: multiply(SLANT, p.toAsset) })]]));
   // A name without what programs add to the second of two: "Wheel.001" and "Wheel 2" are both a wheel.
   const lows = new Map(all.map(p => [p, bare(p.name)])), plains = new Map(all.map(p => [p, bare(p.name.replace(/[._ ]+\d+$/, ""))])), low = (p: Part) => lows.get(p)!, plain = (p: Part) => plains.get(p)!;
   const apart = (a: Part, b: Part) => { const v = boxes.get(b)!; return boxes.get(a)!.reduce((n, x, i) => n + (x - v[i]) ** 2, 0); };
@@ -84,9 +90,19 @@ function match(from: Glb, mine: Part[], to: Glb, theirs: Part[], wanted: Part[] 
   const shaky = new Set([...mine.filter(p => given(from, p) !== p.name), ...theirs.filter(p => given(to, p) !== p.name || !known.has(p.name))].map(plain));
   const alike = (a: Part, b: Part) => plain(a) === plain(b) || low(a) === plain(b) || low(a) === low(b), sure = (a: Part, b: Part) => a.name === b.name && !shaky.has(plain(b));
   const rounds: ((a: Part, b: Part) => boolean)[] = [(a, b) => alike(a, b) && there(a, b), (a, b) => sure(a, b) && a.primitive === b.primitive, sure, (a, b) => low(a) === low(b) || low(a) === plain(b), alike];
-  // Without names, only parts of the same material or in the same place are taken for each other.
-  rounds.push((a, b) => !given(to, b) && (a.look.name === b.look.name || there(a, b)));
-  for (const dyed of [true, false]) for (const fits of rounds) {
+  // Without names, there or here, only parts of the same material or in the same place are taken for each other.
+  rounds.push((a, b) => (!given(to, b) || !given(from, a)) && (a.look.name === b.look.name || there(a, b)));
+  // Numbers that can't be relied on still have their order, if none has come or gone.
+  const inOrder = () => {
+    const number = (p: Part) => +(/[._ ]+(\d+)$/.exec(p.name)?.[1] ?? 0);
+    for (const name of shaky) {
+      const [a, b] = [mine.filter(p => !out.has(p)), [...left]].map(l => l.filter(p => plain(p) === name).sort((x, y) => number(x) - number(y) || x.primitive - y.primitive));
+      if (a.length === b.length) for (const [i, p] of a.entries()) { out.set(p, b[i]); left.delete(b[i]); }
+    }
+  };
+  // What fits equally well goes by the material. A name or a place says more than that.
+  for (const [n, fits] of rounds.entries()) for (const dyed of [true, false]) {
+    if (n === 3 && dyed) inOrder();
     const near = mine.filter(a => !out.has(a)).flatMap(a => [...left].filter(b => (!dyed || a.look.name === b.look.name) && fits(a, b)).map(b => ({ a, b, far: there(a, b) ? 0 : apart(a, b), odd: (a.name === b.name ? 0 : 2) + (a.primitive === b.primitive ? 0 : 1) })));
     for (const { a, b } of near.sort((x, y) => x.far - y.far || x.odd - y.odd)) if (!out.has(a) && left.delete(b)) out.set(a, b);
   }
@@ -97,6 +113,16 @@ function match(from: Glb, mine: Part[], to: Glb, theirs: Part[], wanted: Part[] 
     out.set(open[0], one);
     left.clear();
   }
+  // The one that was asked for by its exact name is that one, also where another one was.
+  for (const a of wanted ?? []) {
+    const b = out.has(a) ? undefined : theirs.find(b => b.name === a.name && b.primitive === a.primitive);
+    if (b) { for (const [k, v] of out) if (v === b) out.delete(k); out.set(a, b); left.delete(b); }
+  }
+  for (const a of wanted ?? mine) {
+    const [m, b] = out.has(a) ? [] : [...out].find(([m]) => m.node === a.node) ?? [], had = mine.filter(p => p.node === a.node), has = theirs.filter(p => p.node === b?.node).length;
+    if (m) throw new Error(new Set(had.map(p => p.material)).size < had.length ? `${a.name} is made of ${had.length} pieces in the asset, some of one material, and of ${has} in the file. The other program has joined them, and such a part can't be taken over yet. Take over the other parts with --part.`
+      : `${a.name} has ${has === 1 ? "one material" : `${has} materials`} in the file and ${had.length} in the asset. Give it the same ${had.length} in the other program.`);
+  }
   for (const b of left) {
     const [a] = [...out].find(([, o]) => o.node === b.node) ?? [];
     if (!a || (wanted && !wanted.includes(a))) continue;
@@ -104,6 +130,8 @@ function match(from: Glb, mine: Part[], to: Glb, theirs: Part[], wanted: Part[] 
     throw new Error(`${a.name} has ${theirs.filter(p => p.node === b.node).length} materials in the file and ${had} in the asset. Give it ${had === 1 ? "one material" : `the same ${had}`} in the other program.`);
   }
   if (left.size && !wanted) {
+    const twin = [...out].find(([a, b]) => b.name !== a.name && [...left].some(l => l.name === a.name));
+    if (twin) throw new Error(`The file has ${twin[0].name} twice: ${twin[1].name} stands where it was, and there is another ${twin[0].name}. Delete the one that is not meant in the other program.`);
     throw new Error(`The file has ${left.size === 1 ? "a part" : "parts"} that the asset does not have: ${names([...left])}. New parts can't be added yet. ` +
       (open.length ? `Give it the name of the part that it is to replace (${names(open)})${left.size === 1 ? ", or name that one with --part" : ""}.` : `Join it to one of ${names(mine)} in the other program.`));
   }
@@ -124,20 +152,27 @@ function surface(part: Part, was: Part, theirs: Part, from: Glb, to: Glb, news: 
   const uv = (p: Part) => p.rest.find(r => r.name === "TEXCOORD_0"), plainWhite = !part.color && s.color?.every(v => v > 0.999), smooth = to.json.meshes![theirs.mesh].primitives[theirs.primitive].attributes.NORMAL !== undefined;
   if (plainWhite) s.color = undefined;
   if (!news.get("color")) s.rest = placed(s.rest, from, part, to, theirs);
-  if (part.skinned) s.rest = weighed(name, s, mine, theirs.hangs!.map(b => b.name), part.hangs!.map(b => b.name));
+  // A bone without a name is called after its number in its own file. In another file that is another one, but its place in the list of bones is not.
+  const nameless = (b?: { name: string }) => !!b && UNNAMED.test(b.name), bones = part.hangs?.map(b => b.name) ?? [];
+  if (part.skinned) s.rest = weighed(name, s, mine, theirs.hangs!.map((b, i, all) => all.length === bones.length && nameless(b) && nameless(part.hangs![i]) ? bones[i] : b.name), bones);
   // Places in the asset's space are rounded to 32 bits, there or here. That can be a lot for a door knob in a landscape.
   const scale = (m: number[]) => Math.cbrt(Math.abs(volume(m))), most = (list: ArrayLike<number>) => { let n = 0; for (let i = 0; i < list.length; i++) n = Math.max(n, Math.abs(list[i])); return n; };
-  const size = most(mine.position), reach = Math.max(most(boxOf(part)), most(theirs.position) * scale(theirs.toAsset)) / scale(part.toAsset);
-  const by = size * 1e-5 + reach * 3e-7;
+  // It counts along each of the part's own axes, as a thin wall can be a cube that is squeezed.
+  const box = boxOf({ ...mine, toAsset: IDENTITY }), size = Math.max(...[0, 1, 2].map(k => box[3 + k] - box[k])), reach = Math.max(most(boxOf(part)), most(theirs.position) * scale(theirs.toAsset), most(mine.position) * scale(part.toAsset)), back = invert(part.toAsset);
+  const by = [0, 1, 2].map(k => size * 1e-5 + reach * 3e-7 * Math.hypot(back[k], back[4 + k], back[8 + k]));
   // The first picture on a part needs places on it for every vertex.
   const more = [...new Set([...news.values()].flatMap(p => p ? [placesOf(p)] : []))].filter(name => !part.rest.some(r => r.name === name));
   if (!more.length && alike(mine, s, by, smooth)) return;
   let out = compact(s);
-  const wrong = smooth ? misled(mine).size ? undefined : misled(out) : new Map(faces(out));
+  // Leaves can have normals that point up on purpose. A few odd slivers are no purpose.
+  const wrong = !smooth ? new Map(faces(out)) : misled(mine).size * 50 > mine.index.length / 3 ? undefined : misled(out);
   if (wrong?.size) out = mend(out, wrong);
   if (wrong?.size && smooth) warnings.push(`${wrong.size === 1 ? "A triangle" : `${wrong.size} triangles`} of ${name} had normals in the file that point somewhere else. They have new ones.`);
   if (!uv(out) && uv(part) && part.look.textured && !news.get("color")) warnings.push(`The file has no texture coordinates for ${name}. They come from the nearest places of the old surface, so its picture can be distorted.`);
-  if (out.color && part.color && !painted(mine, out, by)) out.color = undefined;
+  if (out.color && part.color && !painted(mine, out)) out.color = undefined;
+  // How far paint covers the picture belongs to the paint.
+  if (!out.color) out.fade = undefined;
+  else if (part.fade) out.fade ??= pick(part.fade, 1, cameFrom(mine.position, mine, out.position, out).from);
   // What the engine and the game know the part by stays: the same attributes, in the same formats as long as they fit.
   const fits = ({ integer, normalized }: Attribute, a: Float32Array) => !integer || a.every(v => v >= -1e-3 && v <= (normalized ? 1.001 : integer === "u8" ? 255 : 65535));
   const rest = part.rest.flatMap(r => {
@@ -147,12 +182,17 @@ function surface(part: Part, was: Part, theirs: Part, from: Glb, to: Glb, news: 
   for (const name of more) { const { array, size } = out.rest.find(o => o.name === name)!; rest.push({ name, size, array }); }
   // A key without its own normals does not bend the light.
   const targets = part.targets.map((t, i) => Object.fromEntries(Object.keys(t).map(k => [k, out.targets[i][k] ?? new Float32Array(out.position.length)])));
-  return { ...out, name, look: part.look, rest, tangent: part.tangent && out.tangent, targets };
+  return { ...out, name, look: part.look, rest, tangent: part.tangent && upright(out) ? out.tangent : undefined, targets };
 }
 
+/** Whether no tangent goes along its normal. Old ones can on mended normals, and some programs write such for sides that
+ *  have no area on the picture. */
+const upright = ({ normal: n, tangent: t }: Part) => { for (let i = 0, k = 0; t && i < n.length; i += 3, k += 4) if (Math.abs(n[i] * t[k] + n[i + 1] * t[k + 1] + n[i + 2] * t[k + 2]) > 0.9) return false; return true; };
+
+const UNNAMED = /^node \d+$/;
 /** From the vertices in the other file to those of the asset, without the scale above its skeleton. */
 function way(part: Part, theirs: Part): number[] {
-  const over = part.stretch ?? IDENTITY, bone = part.hangs?.find(b => !/^node \d+$/.test(b.name) && theirs.hangs?.some(o => bare(o.name) === bare(b.name))), other = bone && theirs.hangs!.find(o => bare(o.name) === bare(bone.name));
+  const over = part.stretch ?? IDENTITY, bone = part.hangs?.find(b => !UNNAMED.test(b.name) && theirs.hangs?.some(o => bare(o.name) === bare(b.name))), other = bone && theirs.hangs!.find(o => bare(o.name) === bare(bone.name));
   if (!bone || !other) return multiply(invert(multiply(over, part.toAsset)), theirs.toAsset);
   // A file can be saved in the middle of a movement, and another program puts the bones back to where they were tied to
   // the surface. What turns or moves the bones is no change of what hangs on them. Another scale is: that of the whole.
@@ -231,23 +271,23 @@ const mix = (x: number, y: number, z: number) => Math.imul(x, 73856093) ^ Math.i
 
 /** Whether two surfaces are the same but for rounding, in whatever order the triangles and their corners come. What the
  *  second does not have, such as colours, does not count. `by`: how far apart one place may be in both. */
-function alike(a: Part, b: Part, by: number, smooth: boolean): boolean {
-  const lists: [ArrayLike<number>, ArrayLike<number>, number, number][] = [[a.position, b.position, 3, by]];
-  if (smooth) lists.push([a.normal, b.normal, 3, 0.02]);
-  if (b.color) { if (!a.color) return false; lists.push([a.color, b.color, 4, 1 / 200]); }
-  for (const r of a.rest) if (/^TEXCOORD_/.test(r.name)) { const o = b.rest.find(o => o.name === r.name); if (o) lists.push([r.array, o.array, 2, 1e-4]); }
+function alike(a: Part, b: Part, by: number[], smooth: boolean): boolean {
+  const lists: [ArrayLike<number>, ArrayLike<number>, number, number[]][] = [[a.position, b.position, 3, by]], all = (by: number) => [by, by, by, by];
+  if (smooth) lists.push([a.normal, b.normal, 3, all(0.02)]);
+  if (b.color) { if (!a.color) return false; lists.push([a.color, b.color, 4, all(1 / 200)]); }
+  for (const r of a.rest) if (/^TEXCOORD_/.test(r.name)) { const o = b.rest.find(o => o.name === r.name); if (o) lists.push([r.array, o.array, 2, all(1e-4)]); }
   for (const [i, t] of a.targets.entries()) if (t.POSITION && b.targets[i].POSITION) lists.push([t.POSITION, b.targets[i].POSITION, 3, by]);
   const hold = a.skinned ? sets(a.rest) : [], held = sets(b.rest, hold.length);
   const weight = (sets: typeof held, v: number, bone: number) => { let sum = 0; for (const { j, w } of sets) for (let k = v * 4; k < v * 4 + 4; k++) if (j.array[k] === bone) sum += w?.array[k] ?? 0; return sum; };
-  const corner = (v: number, w: number) => lists.every(([p, q, size, by]) => { for (let k = 0; k < size; k++) if (!(Math.abs(p[v * size + k] - q[w * size + k]) <= by)) return false; return true; }) &&
+  const corner = (v: number, w: number) => lists.every(([p, q, size, by]) => { for (let k = 0; k < size; k++) if (!(Math.abs(p[v * size + k] - q[w * size + k]) <= by[k])) return false; return true; }) &&
     hold.every(({ j, w: weights }) => { for (let k = v * 4; k < v * 4 + 4; k++) if (weights!.array[k] > 0 && Math.abs(weight(hold, v, j.array[k]) - weight(held, w, j.array[k])) > 0.01) return false; return true; });
-  const real = ({ position: p, index }: Part) => Array.from({ length: index.length / 3 }, (_, t) => t * 3).filter(t => [0, 1, 2].every(c => { const v = index[t + c] * 3, w = index[t + (c + 1) % 3] * 3; return Math.abs(p[v] - p[w]) > by || Math.abs(p[v + 1] - p[w + 1]) > by || Math.abs(p[v + 2] - p[w + 2]) > by; }));
+  const real = ({ position: p, index }: Part) => Array.from({ length: index.length / 3 }, (_, t) => t * 3).filter(t => [0, 1, 2].every(c => { const v = index[t + c] * 3, w = index[t + (c + 1) % 3] * 3; return Math.abs(p[v] - p[w]) > by[0] || Math.abs(p[v + 1] - p[w + 1]) > by[1] || Math.abs(p[v + 2] - p[w + 2]) > by[2]; }));
   const mine = real(a), theirs = real(b);
   if (mine.length !== theirs.length) return false;
   const turned = (t: number, u: number) => [0, 1, 2].some(r => [0, 1, 2].every(c => corner(a.index[t + c], b.index[u + (c + r) % 3])));
   if (mine.every((t, i) => turned(t, theirs[i]))) return true;
   // By the sum of its corners, each triangle has a cell. Rounding can put it into the one beside it.
-  const cell = by * 16, middle = ({ position: p, index }: Part, t: number) => [0, 1, 2].map(k => (p[index[t] * 3 + k] + p[index[t + 1] * 3 + k] + p[index[t + 2] * 3 + k]) / cell);
+  const middle = ({ position: p, index }: Part, t: number) => [0, 1, 2].map(k => (p[index[t] * 3 + k] + p[index[t + 1] * 3 + k] + p[index[t + 2] * 3 + k]) / (by[k] * 16));
   const heads = new Map<number, number>(), next = new Int32Array(theirs.length).fill(-1), taken = new Uint8Array(theirs.length);
   for (const [i, u] of theirs.entries()) { const [x, y, z] = middle(b, u).map(Math.floor), key = mix(x, y, z); next[i] = heads.get(key) ?? -1; heads.set(key, i); }
   return mine.every(t => {
@@ -262,17 +302,26 @@ function alike(a: Part, b: Part, by: number, smooth: boolean): boolean {
 
 /** Whether somebody has changed the colours of the vertices, too. If not, they go on following the steps that made them,
  *  and what the game shows of them. On what is new, a program copies or mixes the ones that were there. */
-function painted(was: Part, now: Part, by: number): boolean {
-  const near = nearest(was.position, was, now.position, now.normal), a = was.color!, b = now.color!, count = near.length, min = [1, 1, 1, 1], max = [0, 0, 0, 0];
-  for (let i = 0; i < a.length; i++) { min[i % 4] = Math.min(min[i % 4], a[i]); max[i % 4] = Math.max(max[i % 4], a[i]); }
-  let kept = 0;
-  for (let v = 0; v < count; v++) {
-    const stays = [0, 1, 2].every(k => Math.abs(was.position[near[v] * 3 + k] - now.position[v * 3 + k]) <= by);
-    for (let k = 0; k < 4; k++) { const c = b[v * 4 + k], o = a[near[v] * 4 + k]; if (stays ? Math.abs(c - o) > 1 / 200 : c < min[k] - 1 / 200 || c > max[k] + 1 / 200) return true; }
-    if (stays) kept++;
+function painted(was: Part, now: Part): boolean {
+  const a = was.color!, b = now.color!, { from, stays } = cameFrom(was.position, was, now.position, now), at = (list: Float32Array, v: number) => list.subarray(v * 4, v * 4 + 4);
+  // By place, as each side of a colour border has a vertex of its own there.
+  const spot = (v: number) => was.position.subarray(v * 3, v * 3 + 3).join(), around = new Map<string, Set<number>>();
+  for (const [i, v] of was.index.entries()) { const key = spot(v), list = around.get(key); if (list) list.add(i - i % 3); else around.set(key, new Set([i - i % 3])); }
+  return from.some((o, v) => !same(at(a, o), at(b, v), 1 / 200) && (!!stays[v] || ![...around.get(spot(o))!].some(t => mixed(at(b, v), [0, 1, 2].map(c => at(a, was.index[t + c]))))));
+}
+
+/** Whether a colour is one of these, or between them. It walks from one of them to the nearest point between all (Frank
+ *  and Wolfe, "An algorithm for quadratic programming", 1956). */
+function mixed(color: Float32Array, of: Float32Array[]): boolean {
+  let at = [...of[0]];
+  for (let n = 0; n < 40; n++) {
+    const off = at.map((v, k) => color[k] - v), along = (o: ArrayLike<number>) => off.reduce((sum, v, k) => sum + v * o[k], 0);
+    if (off.every(v => Math.abs(v) <= 0.01)) return true;
+    const to = of.reduce((x, y) => along(y) > along(x) ? y : x), step = at.map((v, k) => to[k] - v), long = step.reduce((sum, v) => sum + v * v, 0), far = long && Math.min(1, along(step) / long);
+    if (far < 1e-4) return false;
+    at = at.map((v, k) => v + step[k] * far);
   }
-  // When most of it is new, there is not enough of the old one to tell.
-  return kept * 2 < count;
+  return false;
 }
 
 /** A part with other vertices: these ones of its own, with some normals changed. */

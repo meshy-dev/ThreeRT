@@ -115,6 +115,8 @@ export class Swapper {
   private readonly ids = new WeakMap<object, number>();
   /** What the last show() left on each mesh. */
   private readonly put = new WeakMap<THREE.Mesh, Put>();
+  /** Lines and points: what the game gave them, and what they have now. */
+  private readonly drawn = new WeakMap<THREE.Object3D, { own: THREE.BufferGeometry; now: THREE.BufferGeometry }>();
   /** The meshes that wear an edited look right now, with the game's own material. */
   private worn: { mesh: THREE.Mesh; own: AnyMaterial; clone: AnyMaterial }[] = [];
   /** Which of the game's materials one of ours stands for. */
@@ -209,12 +211,15 @@ export class Swapper {
       let { color } = part;
       if (geometry.attributes.position?.count === count) color = paint && perVertex(paint, count) && material.vertexColors ? this.read(paint, color, 4) : undefined;
       for (const [name, a] of Object.entries(geometry.attributes) as [string, THREE.BufferAttribute][]) {
-        if (BUILTIN.has(name) || !perVertex(a, count)) continue;
+        // Colours and tangents that only the game's own shader reads are numbers like any others.
+        if (BUILTIN.has(name) && !(name === "color" ? !material.vertexColors : name === "tangent" && !part.tangent) || !perVertex(a, count)) continue;
         const at = rest.findIndex(r => named(r, name)), array = this.read(a, rest[at]?.array);
         // A game can move an object's place on a texture, or give each point a value of its own.
         if (at < 0) rest.push({ name: "game:" + name, array, size: a.itemSize });
         else if (array !== rest[at].array && !/^(JOINTS|WEIGHTS)/.test(rest[at].name)) rest[at] = { ...rest[at], array, game: shiftOf(rest[at].array, array, a.itemSize) };
       }
+      // So are the shape keys that it has made itself.
+      for (const [name, list] of Object.entries(geometry.morphAttributes) as [string, THREE.BufferAttribute[]][]) for (const [i, a] of list.entries()) if (a.count === count && !part.targets[i]?.[name.toUpperCase()]) rest.push({ name: `game:key ${name} ${i}`, array: this.read(a), size: a.itemSize });
       const changed = rest.filter((r, i) => r.array !== part.rest[i]?.array);
       if (look === part.look && color === part.color && !changed.length) continue;
       parts.set(part, { ...part, look, color, rest });
@@ -287,8 +292,8 @@ export class Swapper {
           if (geometry !== home.geometry) {
             const { geometries } = built!;
             geometries.set(key, geometry);
-            // A game can make every bullet a geometry of its own.
-            if (geometries.size >= 256 && Math.log2(geometries.size) % 1 === 0) this.prune(geometries, plan);
+            // A game can make every bullet a geometry of its own, or load its level again and again.
+            if (geometries.size >= 8 && Math.log2(geometries.size) % 1 === 0) this.prune(geometries, plan);
           }
           if (!plain) for (const n of unseen(home.material, part, was)) notes.add(n);
           const broken = this.textures.broken(part.look.pictures);
@@ -345,6 +350,7 @@ export class Swapper {
       const { outfit: old, moves, early, again = 0, when = 0 } = this.put.get(mesh) ?? {}, before = mesh.geometry;
       if (before !== geometry) {
         reshape(mesh, geometry);
+        this.redraw(mesh, home.geometry);
         if (!sameShape(before, geometry)) reshaped.push({ mesh, before });
       }
       if ((mesh as THREE.SkinnedMesh).isSkinnedMesh && !foreign) { const m = aboveBones(part); growBones(mesh as THREE.SkinnedMesh, m && new THREE.Matrix4().fromArray(m)); }
@@ -372,6 +378,20 @@ export class Swapper {
     this.shown.set(asset, steps);
     this.untidy = true;
     if (reshaped.length) this.onShape(reshaped);
+  }
+
+  /** Gives the new shape to the lines and points that the game has made from a mesh's own one, under it or beside it. */
+  private redraw(mesh: THREE.Mesh, home: THREE.BufferGeometry) {
+    for (const o of [...mesh.children, ...mesh.parent?.children ?? []] as THREE.LineSegments[]) {
+      if (!o.isLine && !(o as unknown as THREE.Points).isPoints) continue;
+      const known = this.drawn.get(o), own = known?.now === o.geometry ? known.own : o.geometry, { type, parameters: { geometry: from, thresholdAngle } = {} } = own as THREE.BufferGeometry & { parameters?: { geometry?: THREE.BufferGeometry; thresholdAngle?: number } };
+      const edges = from === home && (type === "EdgesGeometry" || type === "WireframeGeometry");
+      if (own !== home && !edges) continue;
+      const now = mesh.geometry === home ? own : own === home ? mesh.geometry : this.tracker.silently(() => type === "EdgesGeometry" ? new THREE.EdgesGeometry(mesh.geometry, thresholdAngle) : new THREE.WireframeGeometry(mesh.geometry));
+      if (known && known.now !== known.own && known.now !== now && edges) known.now.dispose();
+      this.drawn.set(o, { own, now });
+      o.geometry = now as typeof o.geometry;
+    }
   }
 
   /** The meshes that show an edit. This runs several times for every picture. */
@@ -536,7 +556,7 @@ export class Swapper {
           if (part.normal === was.normal) own(); else attribute(name, part.normal, 3, false, v => moved ? directions(v, new THREE.Matrix3().getNormalMatrix(fit), 3) : v);
         } else if (name === "tangent" && part.tangent) {
           if (part.tangent === was.tangent) own(); else attribute(name, part.tangent, 4, false, v => moved ? directions(v, new THREE.Matrix3().setFromMatrix4(fit), 4) : v);
-        } else if (name === "color") {
+        } else if (name === "color" && (part.color || !part.rest.some(r => r.name === "game:color"))) {
           if (same && part.color === was.color) { own(); continue; }
           const rgba = part.color ?? new Float32Array(part.position.length / 3 * 4).fill(1);
           attribute(name, rgba, a.itemSize, a.normalized, v => as(a, a.itemSize === 4 ? v : v.filter((_: number, i: number) => i % 4 !== 3)));
@@ -554,7 +574,10 @@ export class Swapper {
       if (!faces) out.setIndex(buffer(part.index, () => new THREE.BufferAttribute(Index.from(part.index), 1))); else if (old.index) out.setIndex(old.index);
       for (const [name, key] of [["position", "POSITION"], ["normal", "NORMAL"], ["tangent", "TANGENT"]] as const) {
         const from = old.morphAttributes as Record<string, THREE.BufferAttribute[] | undefined>, targets = from[name];
-        if (targets) (out.morphAttributes as typeof from)[name] = targets.map((t, i) => part.targets[i]?.[key] ? buffer(part.targets[i][key], () => new THREE.BufferAttribute(part.targets[i][key].slice(), 3)) : t);
+        if (targets) (out.morphAttributes as typeof from)[name] = targets.map((t, i) => {
+          const own = part.targets[i]?.[key], at = part.rest.findIndex(r => r.name === `game:key ${name} ${i}`), array = own ?? part.rest[at]?.array;
+          return own || array && array !== was.rest[at].array ? buffer(array as Float32Array, () => new THREE.BufferAttribute((array as Float32Array).slice(), 3)) : t;
+        });
       }
       out.morphTargetsRelative = old.morphTargetsRelative;
       out.name = old.name;
@@ -665,6 +688,9 @@ function growth(mesh: THREE.Mesh, from: THREE.BufferGeometry, to: THREE.BufferGe
   if (!(more > 0 && more < Infinity)) return 0;
   let scale = 1;
   if (many.isInstancedMesh) for (let i = 0; i < many.count; i++) { many.getMatrixAt(i, one); scale = Math.max(scale, one.getMaxScaleOnAxis()); }
+  // The bounds of a mesh on bones are in its own space, and its vertices in that of the bones.
+  const { isSkinnedMesh, skeleton, bindMatrix, bindMatrixInverse } = mesh as THREE.SkinnedMesh;
+  if (isSkinnedMesh) for (const [i, b] of skeleton.bones.entries()) scale = Math.max(scale, one.multiplyMatrices(bindMatrixInverse, b.matrixWorld).multiply(skeleton.boneInverses[i]).multiply(bindMatrix).getMaxScaleOnAxis());
   return more * scale;
 }
 
@@ -805,9 +831,11 @@ function lookKey(part: Part, was: Part): string {
 const fits = ({ array, normalized }: THREE.BufferAttribute, values: Float32Array) => !normalized || array instanceof Float32Array || values.every(v => v <= 1.001 && v >= (array instanceof Int8Array || array instanceof Int16Array ? -1.001 : -1e-3));
 /** Values in the number format of an existing attribute, if they fit. */
 function as(like: THREE.BufferAttribute, values: Float32Array): Numbers {
-  const Kind = like.array.constructor as { new(n: number): Numbers };
+  const Kind = like.array.constructor as { new(n: number): Numbers; name: string };
   if (Kind as unknown === Float32Array || !fits(like, values)) return values;
-  const out = new Kind(values.length), top = out instanceof Uint8Array ? 255 : out instanceof Uint16Array ? 65535 : out instanceof Int8Array ? 127 : out instanceof Int16Array ? 32767 : 1;
+  // Half floats round by themselves.
+  if (/^Float/.test(Kind.name)) { const out = new Kind(values.length); out.set(values); return out; }
+  const out = new Kind(values.length), top = out instanceof Uint8Array || (out as unknown) instanceof Uint8ClampedArray ? 255 : out instanceof Uint16Array ? 65535 : out instanceof Int8Array ? 127 : out instanceof Int16Array ? 32767 : 1;
   for (let i = 0; i < values.length; i++) out[i] = Math.round(like.normalized ? values[i] * top : values[i]);
   return out;
 }

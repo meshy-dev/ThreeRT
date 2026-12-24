@@ -2,8 +2,10 @@
 // which mesh belongs to which asset, what an edit puts on it, and what a paused picture repeats.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { GlbWriter, readGLB } from "../asset/glb.ts";
-import { loadModel } from "../asset/model.ts";
+import { loadModel, saveModel } from "../asset/model.ts";
 import { addParts } from "../asset/parts.ts";
 import { takeParts } from "../asset/take.ts";
 import { applyPlan, withParts, type Plan, type Step } from "../asset/plan.ts";
@@ -13,7 +15,7 @@ import { bytesOf, checks, dressed, elsewhere, roofed, run } from "./samples.ts";
 Object.assign(globalThis, { self: globalThis, location: { href: "http://game/index.html" }, requestAnimationFrame: () => 0 });
 const load = (name: string): Promise<any> => import(name);
 const [{ Tracker, within }, { Swapper, fitAffine }, { Stage }, { Clock, reachWorkers }, { Picker }, { Colliders }] = await Promise.all(["track", "swap", "stage", "clock", "pick", "physics"].map(n => load(`../game/${n}.ts`)));
-const { saveMesh } = await load("../game/made.ts"), { compileNodeMaterial } = await load("../../packages/three/src/tsl.ts"), { resolver } = await load("../../packages/three/src/hybrid-attributes.ts"), THREE = await load("three/webgpu"), { GLTFLoader } = await load("three/addons/loaders/GLTFLoader.js"), rapier = await load("@dimforge/rapier3d-compat");
+const { saveMesh } = await load("../game/made.ts"), { compileNodeMaterial } = await load("../../packages/three/src/tsl.ts"), { resolver } = await load("../../packages/three/src/hybrid-attributes.ts"), THREE = await load("three/webgpu"), { GLTFLoader } = await load("three/addons/loaders/GLTFLoader.js"), { mergeVertices } = await load("three/addons/utils/BufferGeometryUtils.js"), rapier = await load("@dimforge/rapier3d-compat");
 
 const tracker = new Tracker(), swapper = new Swapper(tracker);
 tracker.install(Tracker.listen());
@@ -726,6 +728,9 @@ test("parts from another program go on the game's own objects, with what it has 
   second.position.x = 5; scene.add(root, second);
   const size = new THREE.Box3().setFromObject(root).getSize(new THREE.Vector3()), middle = new THREE.Box3().setFromObject(root).getCenter(new THREE.Vector3());
   const hulls = [0, 5].map(x => world.createCollider(R.ColliderDesc.convexHull(points).setTranslation(x, 0, 0))), solid = world.createCollider(R.ColliderDesc.trimesh(points, Uint32Array.from(geometry.index.array))), box = world.createCollider(R.ColliderDesc.cuboid(size.x / 2, size.y / 2, size.z / 2).setTranslation(5 + middle.x, middle.y, middle.z));
+  // Two whose vertices were joined first, or taken apart.
+  const others = [mergeVertices(new THREE.BufferGeometry().setAttribute("position", new THREE.BufferAttribute(points, 3)).setIndex(geometry.index)), geometry.toNonIndexed()].map(g => world.createCollider(R.ColliderDesc.trimesh(g.attributes.position.array, g.index ? Uint32Array.from(g.index.array) : Uint32Array.from({ length: g.attributes.position.count }, (_, i) => i))));
+  assert.notEqual(others[0].shape.vertices.length, others[1].shape.vertices.length);
   frame(scene);
   for (const [high, on] of [[0.6, ["rock#1"]], [0.9, undefined], [0.4, undefined]] as [number, string[] | undefined][]) {
     saved = from(high, on); show(asset, saved); world.step();
@@ -735,12 +740,12 @@ test("parts from another program go on the game's own objects, with what it has 
     assert.deepEqual([Object.keys(attributes).sort(), index.count], [Object.keys(geometry.attributes).sort(), geometry.index.count + 6]);
     for (const [name, l] of Object.entries(attributes) as [string, any][]) assert.equal(l.count, count + 6, name);
     for (let i = 0; i < count; i++) assert.equal(attributes.wind.getX(i), geometry.attributes.wind.getX(i));
-    for (const [c, m] of [[hulls[0], a], [hulls[1], b], [solid, a], [box, b]]) near(height(c), m, "a collider", 0.01);
+    for (const [c, m] of [[hulls[0], a], [hulls[1], b], [solid, a], [box, b], ...others.map(c => [c, a])]) near(height(c), m, "a collider", 0.01);
   }
   // Undone, everything is the game's own again.
   saved = []; show(asset, []); world.step();
   for (const r of rocks) assert.equal(r.geometry, geometry);
-  for (const c of [...hulls, solid, box]) near(height(c), was, "a collider afterwards", 0.01);
+  for (const c of [...hulls, solid, box, ...others]) near(height(c), was, "a collider afterwards", 0.01);
   swapper.onShape = () => {};
 });
 
@@ -1343,4 +1348,83 @@ test("a game that draws from a timer still has frames", () => {
   assert.deepEqual([begun, c.frames, ran], [3, 1, 1]);
   c.frame(40); tick(40);
   assert.deepEqual([begun, c.frames], [4, 2], "one real frame counts once");
+});
+
+test("what the game goes on writing into its own buffers shows on a new shape too", async () => {
+  // One corner moved, and everything else as it was.
+  const bytes = bytesOf("rock"), { scene, mesh } = await game("rock", []), { asset } = tracker.tag(mesh), { uv, position } = mesh.geometry.attributes, dent = replaced(bytes, elsewhere(bytes, p => ({ position: p.position.map((v, i) => i === 1 ? v - 0.05 : v) })));
+  mesh.geometry.setAttribute("color", new THREE.BufferAttribute(new Float32Array(position.count * 3).fill(1), 3)); mesh.material.vertexColors = true;
+  scene.add(mesh); draw(scene);
+  saved = dent; show(asset, saved); draw(scene);
+  assert.notEqual(mesh.geometry.attributes.position, position);
+  assert.deepEqual([mesh.geometry.attributes.uv, mesh.geometry.attributes.color], [uv, mesh.geometry.attributes.color]);
+  // Burnt while the edit is on. An undo does not heal it.
+  const { color } = mesh.geometry.attributes;
+  color.setXYZ(7, 0.1, 0.1, 0.1); color.needsUpdate = true;
+  saved = []; show(asset, []); near(mesh.geometry.attributes.color.getX(7), 0.1, "burnt");
+});
+
+test("the game's own numbers, shape keys and formats come along to other vertices", async () => {
+  const bytes = bytesOf("rock"), { scene, mesh } = await game("rock", []), { asset } = tracker.tag(mesh), { geometry } = mesh, { position, normal } = geometry.attributes, { count } = position, height = (i: number) => position.getY(i) / 2;
+  // Colours that no material reads, and tangents, are only a place for numbers to the game's own shader.
+  geometry.setAttribute("color", new THREE.BufferAttribute(Float32Array.from({ length: count * 3 }, (_, i) => height(i / 3 | 0)), 3));
+  geometry.setAttribute("tangent", new THREE.BufferAttribute(Float32Array.from({ length: count * 4 }, (_, i) => height(i >> 2)), 4));
+  geometry.setAttribute("wind", new THREE.Float16BufferAttribute(count, 1)); geometry.setAttribute("heat", new THREE.Uint8ClampedBufferAttribute(count, 1, true));
+  for (let i = 0; i < count; i++) { geometry.attributes.wind.setX(i, height(i)); geometry.attributes.heat.setX(i, Math.max(0, height(i))); }
+  geometry.morphAttributes.position = [new THREE.BufferAttribute(position.array.map((v: number) => v * 0.5), 3)]; geometry.morphTargetsRelative = false; mesh.updateMorphTargets();
+  scene.add(mesh); draw(scene);
+  // The same surface with its vertices in another order, and a roof on it.
+  const turn = (a: Float32Array, size: number) => Float32Array.from(a, (_, i) => a[(count - 1 - (i / size | 0)) * size + i % size]);
+  saved = replaced(bytes, elsewhere(bytes, p => roofed({ ...p, position: turn(p.position, 3), normal: turn(p.normal, 3), index: p.index.map(v => count - 1 - v), rest: p.rest.map(r => ({ ...r, array: turn(r.array, r.size) })) })));
+  assert.deepEqual(show(asset, saved).notes, []);
+  const { attributes: a, morphAttributes } = mesh.geometry;
+  assert.equal(a.position.count, count + 6);
+  assert.deepEqual([a.wind.array.constructor.name, a.heat.array.constructor.name], [geometry.attributes.wind.array.constructor.name, "Uint8ClampedArray"]);
+  for (let i = 0; i < count; i++) {
+    const o = count - 1 - i;
+    near(a.color.getX(i), height(o), "colour", 0.01); near(a.tangent.getW(i), height(o), "tangent", 0.01); near(a.wind.getX(i), height(o), "wind", 0.01); near(a.heat.getX(i), Math.max(0, height(o)), "heat", 0.01);
+    near(morphAttributes.position[0].getY(i), position.getY(o) * 0.5, "shape key", 0.01);
+  }
+  assert.ok([...morphAttributes.position[0].array].every(Number.isFinite) && morphAttributes.position[0].count === count + 6 && normal.count === count);
+  saved = plan([{ op: "taper", top: 0.5 }]); show(asset, saved);
+  assert.equal(mesh.geometry.morphAttributes.position[0].count, mesh.geometry.attributes.position.count, "and to those that an operation adds");
+});
+
+test("lines and points that the game has made from a shape follow it, and come back", async () => {
+  const { scene, mesh } = await game("rock", []), { asset } = tracker.tag(mesh), was = mesh.geometry, tops = () => lines.map(l => { l.geometry.computeBoundingBox(); return l.geometry.boundingBox.max.y; });
+  const lines = [new THREE.LineSegments(new THREE.EdgesGeometry(was, 20)), new THREE.LineSegments(new THREE.WireframeGeometry(was)), new THREE.Points(was)], own = lines.map(l => l.geometry), before = tops();
+  mesh.add(lines[0]); scene.add(mesh, lines[1], lines[2]); draw(scene);
+  for (const by of [2, 3]) { saved = plan([{ op: "scale", height: by }]); show(asset, saved); draw(scene); for (const [i, y] of tops().entries()) near(y, before[i] * by, `line ${i}, ${by} times as high`); }
+  saved = []; show(asset, []);
+  assert.deepEqual(lines.map(l => l.geometry), own);
+});
+
+test("the bounds of an animated object grow in its own units", async () => {
+  for (const scale of [1, 0.01]) {
+    const { gltf, scene } = await game("sprout", []), mesh = gltf.scene.getObjectByProperty("isSkinnedMesh", true), { asset } = tracker.tag(mesh);
+    // The bones are not under it. Many files with people are made in this way.
+    const rig = new THREE.Group(); rig.scale.setScalar(scale); mesh.parent.add(rig); rig.add(mesh); scene.add(gltf.scene); scene.updateMatrixWorld(true); mesh.computeBoundingSphere();
+    draw(scene);
+    const bytes = bytesOf("sprout"), model = loadModel(bytes);
+    saved = replaced(bytes, saveModel(bytes, model, { ...model, parts: model.parts.map(p => ({ ...p, ...roofed(p, 1.5) })) })); show(asset, saved); draw(scene);
+    assert.equal(mesh.geometry.index.count, model.parts[0].index.length + 6);
+    const ball = mesh.boundingSphere.clone(), v = new THREE.Vector3();
+    for (let i = 0; i < mesh.geometry.attributes.position.count; i++) assert.ok(ball.center.distanceTo(mesh.getVertexPosition(i, v)) <= ball.radius * 1.001, `scale ${scale}, vertex ${i}`);
+  }
+});
+
+test("levels that are gone take their shapes along", async () => {
+  const bytes = bytesOf("rock"), steps = replaced(bytes, elsewhere(bytes, p => roofed(p)));
+  setFlagsFromString("--expose-gc");
+  const gc = runInNewContext("gc") as () => void, freed = new Set<number>();
+  await game("rock", steps);
+  for (let level = 0; level < 40; level++) {
+    const scene = new THREE.Scene(), { scene: root } = await parse(bytes, Object.assign(new GLTFLoader(), { liveEditURL: "http://game/assets/rock.glb" })), mesh = root.getObjectByProperty("isMesh", true);
+    scene.add(root); draw(scene); swapper.tidy();
+    assert.equal(mesh.geometry.attributes.position.count, loadModel(bytes).parts[0].position.length / 3 + 6);
+    mesh.geometry.addEventListener("dispose", () => { freed.add(level); });
+    scene.clear(); copies = [];
+    await new Promise(r => setTimeout(r)); gc();
+  }
+  assert.ok(freed.size >= 28, `${freed.size} of 40 are freed`);
 });
