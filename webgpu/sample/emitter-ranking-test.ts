@@ -3,6 +3,7 @@
 import * as T from "three/webgpu";
 import { EmitterFeedback, emitterCapacity, type EmitterShape } from "../../packages/three/src/hybrid-emitter-feedback.ts";
 import { RenderGraph } from "../../packages/three/src/hybrid-graph.ts";
+import { ViewParams } from "../../packages/three/src/hybrid-view.ts";
 
 declare const __threertGpuCanvas: HTMLCanvasElement;
 declare const __native: { sys: { exit(code: number): void } };
@@ -31,7 +32,7 @@ async function main() {
   // One lit region per fixture, or every region lit.
   async function check(fixtures: number, regions: number, dense = false) {
     const feedback = new EmitterFeedback();
-    const params = new Float32Array(4);
+    const params = ViewParams.create();
     const shape: EmitterShape = {
       regions: Array.from({ length: regions }, (_, i) => ({ sphere: new T.Sphere(new T.Vector3(i, 0, 0), 0.25), fill: 1 })),
       triangles: Uint16Array.from({ length: regions }, (_, i) => i),

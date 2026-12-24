@@ -161,7 +161,7 @@ var<private> pathStops: bool; // the hidden side of a solid surface is black and
 var<private> pathBehind: bool; // it met one
 
 fn beginPath(cell: vec2u, ray: u32, mirror: bool, spread: f32, leads: bool) {
-  let frame = u32(params.radii.w);
+  let frame = params.frame;
   pathNoise = pcg(cell.x ^ pcg(cell.y ^ pcg(ray ^ (frame << 8u))));
   // Tiles take turns to ask again for the cells they use, and the first ray of
   // each kind is enough for a pixel. Any ray asks for a cell that has no light.
@@ -171,15 +171,15 @@ fn beginPath(cell: vec2u, ray: u32, mirror: bool, spread: f32, leads: bool) {
   pathSpread = spread;
   pathReach = 0.0;
 }
-fn pathEnd() -> f32 { return select(params.up.w, min(pathReach, params.up.w), pathReach > 0.0); }
+fn pathEnd() -> f32 { return select(params.secondaryDistance, min(pathReach, params.secondaryDistance), pathReach > 0.0); }
 
 // A cell spans a fixed part of the view, and more where few rays share it.
 fn halfView(p: vec3f) -> f32 {
-  return select(1.0, distance(p, params.eye.xyz), params.eye.w != 0.0) * length(params.worldFromClip[1].xyz);
+  return select(1.0, distance(p, params.eye), params.perspective != 0.0) * length(params.worldFromClip[1].xyz);
 }
 fn cellWidth(p: vec3f) -> f32 {
   let span = max(0.04, 16.0 * f32(stride) / f32(textureDimensions(depth).y));
-  return max(span * halfView(p), max(params.settings.x * 4.0, 1e-6));
+  return max(span * halfView(p), max(params.normalBias * 4.0, 1e-6));
 }
 // Indirect light varies slowly along a surface, so its cells are wider and few
 // enough to trace rays of their own. Nearby they keep a size in metres. A
@@ -254,7 +254,7 @@ fn countUpdate() { ${counted ? record("cacheUpdates") : ""} }
 fn packShare(v: vec3f) -> u32 { return pack4x8unorm(vec4f(sqrt(saturate(v)), 0.0)); }
 fn shareOf(v: u32) -> vec3f { let root = unpack4x8unorm(v).rgb; return root * root; }
 // Ambient light as it falls on an open surface, where nothing better is known.
-fn openLight(n: vec3f) -> vec3f { return mix(params.ground.rgb, params.sky.rgb, 0.5 + 0.5 * dot(n, params.up.xyz)) / PI; }
+fn openLight(n: vec3f) -> vec3f { return mix(params.groundLight, params.skyLight, 0.5 + 0.5 * dot(n, params.skyDirection)) / PI; }
 // The longer a cell waits the more urgent it is. A new one comes first.
 fn bucketOf(waited: f32) -> u32 { return ${buckets - 1}u - min(u32(log2(4.0 * waited)), ${buckets - 1}u); }
 
@@ -262,7 +262,7 @@ fn bucketOf(waited: f32) -> u32 { return ${buckets - 1}u - min(u32(log2(4.0 * wa
 fn resolveRadiance(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
   if (atomicLoad(&radiance.tags[i]) == 0u) { return; }
-  let renews = u32(params.radii.w) % ${idleFrames}u == 0u;
+  let renews = params.frame % ${idleFrames}u == 0u;
   let marks = atomicAnd(&radiance.cells[i].kind,
     ~(ASKS_LEAVING | ASKS_ARRIVING | select(0u, WANTED | MIRRORED | PASSED_ON, renews)));
   if (renews) { atomicAnd(&radiance.cells[i].kind, ~(KEEPS_DIRECT | KEEPS_MIRROR)); }
@@ -277,7 +277,7 @@ fn resolveRadiance(@builtin(global_invocation_id) gid: vec3u) {
   if (light.w > 0.0) {
     let p = radiance.cells[i].position;
     let n = normalize(unpack4x8snorm(radiance.cells[i].normal).xyz);
-    pathNoise = pcg(i ^ pcg(u32(params.radii.w)));
+    pathNoise = pcg(i ^ pcg(params.frame));
     let known = hitLight(p, n, vec3f(0), true);
     light += vec4f(shareOf(radiance.cells[i].albedo) * select(openLight(n), known.rgb, known.w > 0.0), 0.0);
   }
@@ -423,8 +423,8 @@ fn gatherLight(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
   if (used) {
     let marks = atomicLoad(&radiance.cells[slot].kind);
     let n = normalize(unpack4x8snorm(radiance.cells[slot].normal).xyz);
-    let turn = pcg(slot ^ pcg(u32(params.radii.w)));
-    let lift = max(0.1 * exp2(f32(marks & 255u) - 128.0), params.settings.x);
+    let turn = pcg(slot ^ pcg(params.frame));
+    let lift = max(0.1 * exp2(f32(marks & 255u) - 128.0), params.normalBias);
     var origin = radiance.cells[slot].position;
     var d = -n;
     pathNoise = pcg(turn ^ pcg(ray));
@@ -438,7 +438,7 @@ fn gatherLight(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
       let u = (vec2f(vec2u(ray % 4u, ray / 4u)) + jitter) / 4.0;
       let phi = 2.0 * PI * u.y;
       d = basis(n) * vec3f(sqrt(u.x) * vec2f(cos(phi), sin(phi)), sqrt(max(0.0, 1.0 - u.x)));
-      origin += n * params.settings.x;
+      origin += n * params.normalBias;
       pathTrains = (turn + ray) % 8u == 0u;
       pathMarks = select(0u, PASSED_ON, seen);
       // A cell can lie within a wall or on its far side.

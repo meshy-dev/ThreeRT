@@ -129,7 +129,7 @@ export const screenLightWGSL = /* wgsl */ `
 ${hitPixelWGSL}
 fn screenLight(point: vec3f, dir: vec3f) -> vec4f {
   // An external denoiser keeps the light of the last frame to itself.
-  if (params.history.z < 0.0) { return vec4f(0); }
+  if (params.historyLimit != 0u && params.accumulates == 0u) { return vec4f(0); }
   let p = hitPixel(point, dir);
   if (p.x < 0) { return vec4f(0); }
   // Metals gather no diffuse light.
@@ -137,7 +137,7 @@ fn screenLight(point: vec3f, dir: vec3f) -> vec4f {
   let v = textureLoad(velocity,p,0);
   if (info.y < 0.0 || info.z < 0.0 || info.w > 0.45 || v.z < 2.0) { return vec4f(0); }
   let size = textureDimensions(depth);
-  let q = p + vec2i(floor(v.xy + params.jitter.xy - params.jitter.zw + 0.5));
+  let q = p + vec2i(floor(v.xy + params.jitter - params.previousJitter + 0.5));
   if (!interior(q, size)) { return vec4f(0); }
   // Hand over to the cells at random towards the edge, or it shows as a line.
   let place = max(abs(vec2f(p) / vec2f(size) - 0.5), abs(vec2f(q) / vec2f(size) - 0.5));
@@ -170,7 +170,7 @@ fn atHit(p: vec2i, size: vec2u, info: vec4f, t: f32) -> vec4f {
       !sameSurface(p + vec2i(0,1),id) || !sameSurface(p - vec2i(0,1),id)) { return vec4f(0); }
   let v = textureLoad(velocity,p,0);
   if (v.z < 2.0) { return vec4f(0); }
-  let q = p + vec2i(floor(v.xy + params.jitter.xy - params.jitter.zw + 0.5));
+  let q = p + vec2i(floor(v.xy + params.jitter - params.previousJitter + 0.5));
   if (!interior(q, size)) { return vec4f(0); }
   let c = textureLoad(previousColor,q,0);
   if (c.a < 0.99 || !all(abs(c.rgb) < vec3f(65504))) { return vec4f(0); }
@@ -217,7 +217,7 @@ fn screenHit(origin: vec3f, dir: vec3f) -> vec4f {
     let q = start + slope * s;
     let p = vec2i(floor(q.xy));
     if (!interior(p,size) || q.z <= 0.0 || q.z >= 1.0 ||
-        major - s * invW <= s / params.up.w) { break; }
+        major - s * invW <= s / params.secondaryDistance) { break; }
     let boundary = (floor(q.xy / f32(span)) + extra) * f32(span);
     let advance = (boundary - q.xy) * inverse;
     let ds = max(0.0, min(advance.x,advance.y)) + 0.002;
@@ -248,7 +248,7 @@ fn screenHit(origin: vec3f, dir: vec3f) -> vec4f {
           let t = dot(visible-origin,n) / facing;
           let w = 1.0 + t * invW;
           let u = t * major / max(w,1e-6);
-          if (w > 0.0 && t > params.settings.x && t < params.up.w &&
+          if (w > 0.0 && t > params.normalBias && t < params.secondaryDistance &&
               u >= s - 0.06 && u <= s + ds + 0.06) {
             return atHit(p, size, movementAt(attr).info, t);
           }
@@ -275,7 +275,7 @@ export function reflectionWGSL(mode: ReflectionMode, counters: boolean) {
     before: counters || screen ? `
   if (specularRay && band == 0.0) {
     ${count("rays")}
-    ${screen ? `if (params.bounce.w > 0.0) {
+    ${screen ? `if (params.reusesPicture != 0u) {
       let value = screenHit(start,dir);
       if (value.w > 0.0) { ${count("screenHits")} return value; }
     }` : ""}
@@ -283,7 +283,7 @@ export function reflectionWGSL(mode: ReflectionMode, counters: boolean) {
     hit: counters || reuse ? `
     if (specularRay && ix == 0u && band == 0.0) {
       ${count("hardwareHits")}
-      ${reuse ? `if (params.bounce.w > 0.0 && row.optics.z == 0.0 &&
+      ${reuse ? `if (params.reusesPicture != 0u && row.optics.z == 0.0 &&
           (row.geometry.w > 0.5 || (row.geometry.z >= 0.34 && row.albedo.w <= 0.45))) {
         let value = projectHit(start + dir * hit.t, dir, hit.t, abs(row.geometry.y));
         if (value.w > 0.0) { ${count("reusedHits")} return value; }

@@ -3,6 +3,7 @@
 // GPU attributes in place. The camera continues to draw the original object.
 import * as T from "three/webgpu";
 import { Kernels, Shader, type Kernel } from "./hybrid-shader.ts";
+import { array, f32, mat4x4f, struct, u32, vec2f, vec3f, vec4f } from "./hybrid-struct.ts";
 import { isFatLine } from "./lines.ts";
 import { compileLine, lineHit, segmentRange } from "./hybrid-lines.ts";
 import { billboardAxes, compileNodeMaterial, translatedOffset, type TSLMaterial } from "./tsl.ts";
@@ -19,6 +20,26 @@ const storage = (a: Attribute) => !!((a as T.StorageBufferAttribute).isStorageBu
   (a as T.StorageInstancedBufferAttribute).isStorageInstancedBufferAttribute);
 const raw = (a: Attribute) => a instanceof T.InterleavedBufferAttribute ? a.data : a;
 const size = (a: Attribute) => a.itemSize === 3 && storage(a) ? 4 : a.itemSize;
+
+const Emitter = struct("Emitter", {
+  /** What the material's own program reads. */
+  params: array(vec4f, 8),
+  model: mat4x4f,
+  inverse: mat4x4f,
+  camera: vec3f,
+  clock: f32,
+  forward: vec3f,
+  count: u32,
+  up: vec3f,
+  /** The first record of the batch. */
+  address: u32,
+  diameter: vec2f,
+  pixelDepth: u32,
+  perspective: u32,
+  /** The first vertex, and the vertices of one particle. */
+  first: u32,
+  corners: u32,
+});
 
 export function particleDraw(o: Source, m: T.Material) {
   if (o instanceof T.Line || isFatLine(o)) return true;
@@ -244,12 +265,7 @@ function shader(plan: Plan, l: Layout) {
     reads[id] = `vec4f(${fields.join(",")})`;
   });
   return /* wgsl */ `
-struct Emitter {
-  params: array<vec4f,8>, model: mat4x4f, inverse: mat4x4f,
-  camera: vec3f, clock: f32, forward: vec3f, count: u32, up: vec3f, address: u32,
-  diameter: vec2f, pixelDepth: u32, perspective: u32, first: u32, corners: u32
-}
-@group(0) var<uniform> emitter: Emitter;
+${Emitter.wgsl}@group(0) var<uniform> emitter: Emitter;
 @group(0) var<storage,read_write> positions: array<f32>;
 @group(0) var<storage,read_write> records: array<vec4u>;
 ${buffers.join("\n")}
@@ -358,7 +374,7 @@ export const readParticle = /* wgsl */ `
     input.uv = vec2f(st.x,1.0-st.y);
     input.t = normalize(unpack(axes.y));
     input.b = normalize(unpack(axes.z));
-    input.time = params.env.z;
+    input.time = params.time;
     input.depth = depth;
     input.power = 1e20;
     input.bary = b;
@@ -375,8 +391,9 @@ export class ParticleBatch {
   readonly mesh: T.Mesh;
   readonly plan: Plan;
   readonly stride: number;
-  private readonly params = new Float32Array(84);
-  private readonly words = new Uint32Array(this.params.buffer);
+  private readonly emitter = Emitter.create();
+  private readonly next = Emitter.create();
+  private readonly numbers = new Float32Array(Emitter.bytes(this.next).buffer);
   private readonly inverse = new T.Matrix4();
   private readonly stamp: unknown[] = [];
   private data = new Float32Array(0);
@@ -407,7 +424,7 @@ export class ParticleBatch {
 
   update(l: Layout, settings: HybridEffect, frame: NodeMaterialFrame, width: number, height: number,
       device?: GPUDevice, read?: ReadStorage, kernels?: Kernels): number | Failure {
-    const {plan,params,words} = this;
+    const {plan,next} = this;
     const {object,material,program} = plan;
     const fn = program.particle!;
     this.count = l.count;
@@ -430,25 +447,26 @@ export class ParticleBatch {
     const position = new T.Vector3().setFromMatrixPosition(camera.matrixWorld);
     const forward = camera.getWorldDirection(new T.Vector3());
     const up = new T.Vector3().setFromMatrixColumn(camera.matrixWorld,1).normalize();
-    const previous = params.slice();
     frame.object = object;
     frame.material = material;
-    try { params.set(fn.params(frame)); }
+    try { next.params.set(fn.params(frame)); }
     catch (e) { return fail("effect-input","uniform",String(e)); }
-    world.toArray(params,32);
-    this.inverse.copy(world).invert().toArray(params,48);
-    position.toArray(params,64);
-    params[67] = fn.inputs.time ? frame.time : 0;
-    forward.toArray(params,68);
-    words[71] = l.count;
-    up.toArray(params,72);
-    params[76] = settings.diameter ?? 2/(width*Math.abs(projection[0]));
-    params[77] = settings.diameter ?? 2/(height*Math.abs(projection[5]));
-    words[78] = Number(perspective && settings.diameter === undefined);
-    words[79] = Number(perspective);
-    words[80] = l.first;
-    words[81] = this.corners;
-    if (!params.every(Number.isFinite)) return fail("effect-input","uniform");
+    world.toArray(next.model);
+    this.inverse.copy(world).invert().toArray(next.inverse);
+    position.toArray(next.camera);
+    next.clock = fn.inputs.time ? frame.time : 0;
+    forward.toArray(next.forward);
+    next.count = l.count;
+    up.toArray(next.up);
+    next.address = this.emitter.address;
+    next.diameter[0] = settings.diameter ?? 2/(width*Math.abs(projection[0]));
+    next.diameter[1] = settings.diameter ?? 2/(height*Math.abs(projection[5]));
+    next.pixelDepth = Number(perspective && settings.diameter === undefined);
+    next.perspective = Number(perspective);
+    next.first = l.first;
+    next.corners = this.corners;
+    // The counts are far too small to look like a number without an end.
+    if (!this.numbers.every(Number.isFinite)) return fail("effect-input","uniform");
     const streams: Record<string, GPUBuffer> = {};
     for (const id of l.gpu) {
       const a = l.sources[id] as T.BufferAttribute;
@@ -458,13 +476,13 @@ export class ParticleBatch {
       }
       streams["attr"+id] = gpu;
     }
-    const next = particleKernel(kernels,plan,l);
+    const kernel = particleKernel(kernels,plan,l);
     if (!this.buffer || this.buffer.size !== bytes) {
       this.buffer?.destroy();
       this.buffer = device.createBuffer({size:bytes,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.VERTEX});
       this.pending = true;
     }
-    this.uniform ??= device.createBuffer({size:params.byteLength,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
+    this.uniform ??= device.createBuffer({size:Emitter.size,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
     let uploaded = 0;
     if (inputBytes) {
       const stamp: unknown[] = [l.first,l.count,l.index,l.index?.version];
@@ -517,10 +535,10 @@ export class ParticleBatch {
     }
     // A storage attribute can be changed by renderer.compute() without
     // bumping its JS version. Never infer a static GPU stream from that.
-    const changed = this.pending || !!uploaded || l.gpu.length > 0 || next !== this.kernel ||
-      params.some((v,k)=>v!==previous[k]);
-    if (next !== this.kernel) this.group = undefined;
-    this.kernel = next;
+    const edited = Emitter.set(this.emitter,next);
+    const changed = edited || this.pending || !!uploaded || l.gpu.length > 0 || kernel !== this.kernel;
+    if (kernel !== this.kernel) this.group = undefined;
+    this.kernel = kernel;
     this.streams = streams;
     if (changed) { this.revision++; this.pending = true; }
     return uploaded;
@@ -529,8 +547,8 @@ export class ParticleBatch {
   dispatch(device: GPUDevice, encoder: ()=>GPUCommandEncoder, table: GPUBuffer) {
     const block = this.block!;
     if (!this.pending && this.address === block.offset && this.table === table) return 0;
-    this.words[75] = block.offset;
-    device.queue.writeBuffer(this.uniform!,0,this.params);
+    this.emitter.address = block.offset;
+    device.queue.writeBuffer(this.uniform!,0,Emitter.bytes(this.emitter));
     const kernel = this.kernel!;
     const buffers = kernel.resources({ ...this.streams, emitter: this.uniform, positions: this.buffer, records: table });
     if (!this.group || buffers.some((b,i)=>this.bindings[i]!==b)) {
@@ -545,7 +563,7 @@ export class ParticleBatch {
     this.address = block.offset;
     this.table = table;
     this.pending = false;
-    return this.params.byteLength;
+    return Emitter.size;
   }
 
   dispose() {

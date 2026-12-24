@@ -6,6 +6,7 @@ import { checkHybridOptions } from "../src/hybrid-options.ts";
 import { Access, RenderGraph } from "../src/hybrid-graph.ts";
 import { Shader } from "../src/hybrid-shader.ts";
 import { TemporalFilter } from "../src/hybrid-temporal.ts";
+import { ViewParams } from "../src/hybrid-view.ts";
 
 test("independent reflection history requires a boolean override", () => {
   checkHybridOptions({ reflectionDenoising: true });
@@ -88,9 +89,9 @@ test("reflection history uses the current parity across display filtering, regri
   let frame = 0, age = 0;
   function draw(w: number, h: number, source?: string) {
     const outputs = [texture(w,h,"rgba8unorm"),texture(w,h,"rgba16float"),texture(w,h,"rgba16float")];
-    const params = new Float32Array(152);
+    const params = ViewParams.create();
     filter.prepare(params,scene,camera,null,[],undefined,false,undefined,directPlan,source);
-    age = params[145];
+    age = params.hasHistory;
     graph.beginRecording(++frame);
     const handles = outputs.map((output, i) => graph.import("output " + i, output));
     const motion = filter.reproject(graph, reproject, {}, handles);
@@ -145,7 +146,7 @@ test("reflection history uses the current parity across display filtering, regri
   // A temporal upscaler with no separate lighting accumulator still needs
   // the old visibility guide and jitter in the new pixel units.
   const motion = new TemporalFilter(device, 12, false);
-  const params = new Float32Array(256);
+  const params = ViewParams.create();
   const input = texture(64,32,"rgba16float");
   motion.prepare(params,scene,camera,null,[],undefined,false,undefined,{ ...directPlan, jitter: [0.25, -0.25] });
   graph.beginRecording(++frame);
@@ -158,7 +159,7 @@ test("reflection history uses the current parity across display filtering, regri
   assert.equal(transfer.entries[0],geometry.newGuide);
   assert.equal(motion.prepare(params,scene,camera,null,[]),2);
   assert.equal(motion.hasPreviousView,true);
-  assert.deepEqual([...params.slice(150,152)],[0.125,-0.125]);
+  assert.deepEqual([...params.previousJitter],[0.125,-0.125]);
   motion.dispose();
   input.destroy();
   assert.equal(textures.size,0);

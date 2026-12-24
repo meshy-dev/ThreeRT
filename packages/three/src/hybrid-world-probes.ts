@@ -116,7 +116,7 @@ fn worldStart(level: u32) -> f32 { return worldCell(level) * sqrt(3.0); }
 fn worldReach(level: u32) -> f32 { return worldStart(level) + worldCell(level) * sqrt(3.0); }
 fn worldEye() -> vec3f {
   let middle = params.worldFromClip * vec4f(0, 0, 0.5, 1);
-  return select(middle.xyz / middle.w, params.eye.xyz, params.eye.w != 0.0);
+  return select(middle.xyz / middle.w, params.eye, params.perspective != 0.0);
 }
 // The first place of a grid.
 fn worldBase(level: u32) -> vec3i { return vec3i(floor(worldEye() / worldCell(level))) - ${grid / 2}; }
@@ -140,7 +140,7 @@ fn worldProbeAt(place: vec3i, level: u32) -> i32 {
   return i32(atomicLoad(&worldTable.grid[slot])) - 2;
 }
 fn worldCorner(k: u32) -> vec3i { return vec3i(vec3u(k & 1u, (k >> 1u) & 1u, k >> 2u)); }
-fn worldFrame() -> u32 { return u32(params.radii.w) + 1u; }
+fn worldFrame() -> u32 { return params.frame + 1u; }
 
 fn worldPack(v: vec3f) -> u32 {
   let c = clamp(v, vec3f(0), vec3f(65408.0));

@@ -126,7 +126,7 @@ const PROBE_FAR = 65504.0;
 const PROBE_LEAST = 0.01;
 const PROBE_DEPTH_WEIGHT = -10000.0;
 
-fn probeNow() -> u32 { return u32(params.radii.w) & 1u; }
+fn probeNow() -> u32 { return params.frame & 1u; }
 fn probeGrid() -> vec2u { return max((textureDimensions(depth) + ${spacing - 1}u) / ${spacing}u, vec2u(2u)); }
 fn probeNoise(v: vec3u) -> vec2u {
   var p = v * 1664525u + 1013904223u;
@@ -189,7 +189,7 @@ fn probeOnPixel(p: vec2i, size: vec2u) -> Probe {
 fn probeTile(index: u32, probe: Probe) -> vec2u {
   let grid = probeGridNow();
   if (index < grid.x * grid.y) { return vec2u(index % grid.x, index / grid.x); }
-  return (probePixel(probe) - probeJitter(u32(params.radii.w))) / ${spacing}u;
+  return (probePixel(probe) - probeJitter(params.frame)) / ${spacing}u;
 }
 fn probeGridNow() -> vec2u { return probeTable.views[probeNow()].size; }
 fn probePixel(probe: Probe) -> vec2u { return vec2u(probe.pixel & 0xffffu, probe.pixel >> 16u); }
@@ -197,7 +197,7 @@ fn probePixel(probe: Probe) -> vec2u { return vec2u(probe.pixel & 0xffffu, probe
 struct ProbeCorners { tile: vec2u, weights: vec4f, fallback: vec4f }
 fn probeCorners(p: vec2f, offset: vec2f, at: Probe, size: vec2u) -> ProbeCorners {
   let grid = probeGrid();
-  let coordinate = vec2u(clamp(p - vec2f(probeJitter(u32(params.radii.w))) + offset, vec2f(0), vec2f(size) - 1.0));
+  let coordinate = vec2u(clamp(p - vec2f(probeJitter(params.frame)) + offset, vec2f(0), vec2f(size) - 1.0));
   let tile = min(coordinate / ${spacing}u, grid - 2u);
   let t = (vec2f(coordinate) - vec2f(tile * ${spacing}u) + 1.0) / ${spacing + 2}.0;
   let area = vec4f((1.0 - t.y) * (1.0 - t.x), (1.0 - t.y) * t.x, t.y * (1.0 - t.x), t.y * t.x);
@@ -228,7 +228,7 @@ fn placeProbes(@builtin(global_invocation_id) id: vec3u) {
   let grid = probeGrid();
   if (id.x >= grid.x * grid.y) { return; }
   let tile = vec2u(id.x % grid.x, id.x / grid.x);
-  let p = min(tile * ${spacing}u + probeJitter(u32(params.radii.w)), size - 1u);
+  let p = min(tile * ${spacing}u + probeJitter(params.frame), size - 1u);
   probeTable.slots[id.x].probes[probeNow()] = probeOnPixel(vec2i(p), size);
   atomicStore(&probeTable.slots[id.x].mask, 0u);
   atomicStore(&probeTable.slots[id.x].added, 0u);
@@ -236,7 +236,7 @@ fn placeProbes(@builtin(global_invocation_id) id: vec3u) {
 
 // Eight more pixels of every tile. Those that no probe covers may get their own.
 fn probeSample(tile: vec2u, i: u32) -> vec2u {
-  let frame = u32(params.radii.w) % 8u;
+  let frame = params.frame % 8u;
   let offset = vec2u(probeSequence(i, ${extraSamples}u, probeNoise(vec3u(tile, frame))) * ${spacing}.0);
   return tile * ${spacing}u + probeJitter(frame) + min(offset, vec2u(${spacing - 1}u));
 }
@@ -263,7 +263,7 @@ fn spawnProbes(@builtin(global_invocation_id) id: vec3u) {
   if (index >= grid.x * grid.y || (atomicLoad(&probeTable.slots[index].mask) & (1u << own)) == 0u) { return; }
   let p = probeSample(vec2u(index % grid.x, index / grid.x), own);
   let at = probeOnPixel(vec2i(p), size);
-  let coordinate = vec2u(clamp(vec2f(p) - vec2f(probeJitter(u32(params.radii.w))), vec2f(0), vec2f(size) - 1.0));
+  let coordinate = vec2u(clamp(vec2f(p) - vec2f(probeJitter(params.frame)), vec2f(0), vec2f(size) - 1.0));
   let first = min(coordinate / ${spacing}u, grid - 2u);
   // An earlier sample may cover this one already.
   var weights = vec4f(0);
@@ -289,7 +289,7 @@ fn settleProbes() {
   let grid = probeGrid();
   let tiles = grid.x * grid.y;
   let count = tiles + min(atomicLoad(&probeTable.extra), tiles / 2u);
-  probeTable.views[probeNow()] = ProbeView(grid, u32(params.radii.w) + 1u, count);
+  probeTable.views[probeNow()] = ProbeView(grid, params.frame + 1u, count);
   atomicStore(&probeTable.groups[0], count);
   atomicStore(&probeTable.groups[1], 1u);
   atomicStore(&probeTable.groups[2], 1u);
@@ -466,11 +466,11 @@ fn probeGloss(p: vec2i, probes: ProbeSet, at: Probe, lobe: vec4f, irradiance: ve
   if (even >= 1.0) { return irradiance / PI; }
   let rough = max(lobe.w, 0.2);
   let a = rough * rough;
-  let view = normalize(params.eye.xyz - at.position * params.eye.w);
+  let view = normalize(params.eye - at.position * params.perspective);
   let n = select(at.normal, lobe.xyz, dot(view, lobe.xyz) > 0.0);
   let frame = basis(n);
   let nv = clamp(dot(n, view), 1e-4, 1.0);
-  let seed = probeNoise(vec3u(vec2u(p), u32(params.radii.w) % 8u));
+  let seed = probeNoise(vec3u(vec2u(p), params.frame % 8u));
   var sum = vec4f(0);
   for (var i = 0u; i < 4u; i++) {
     let u = probeSequence(i, 4u, seed);
@@ -490,8 +490,8 @@ fn probeGloss(p: vec2i, probes: ProbeSet, at: Probe, lobe: vec4f, irradiance: ve
 export const probeTraceWGSL = worldTraceWGSL + /* wgsl */ `
 // The brightest light of one ray, as bright as ten on the screen.
 fn probeCeiling() -> f32 {
-  let gain = unpack2x16float(params.gain.x).x;
-  return 10.0 / (params.relight.z * select(1.0, gain, gain > 0.0));
+  let gain = unpack2x16float(params.meteredExposure.x).x;
+  return 10.0 / (params.exposure * select(1.0, gain, gain > 0.0));
 }
 var<workgroup> probeChance: array<f32, 64>;
 var<workgroup> probeOrder: array<u32, 64>;
@@ -505,9 +505,9 @@ fn probeBefore(probe: Probe, texel: u32) -> f32 {
   let size = vec2f(textureDimensions(depth));
   let old = probeTable.views[1u - now];
   let at = vec2f(probePixel(probe)) + 0.5 + textureLoad(velocity, vec2i(probePixel(probe)), 0).xy;
-  let frame = u32(params.radii.w);
+  let frame = params.frame;
   var sum = vec4f(0);
-  if (params.historyValid.w > 0.0 && old.stamp == frame && all(old.size == probeGrid()) && all(at >= vec2f(-0.5)) && all(at <= size + 0.5)) {
+  if (params.hasPreviousView != 0u && old.stamp == frame && all(old.size == probeGrid()) && all(at >= vec2f(-0.5)) && all(at <= size + 0.5)) {
     let first = (at - vec2f(probeJitter(frame + 7u)) - 0.5) / ${spacing}.0;
     for (var i = 0u; i < 4u; i++) {
       let tile = vec2u(clamp(first + vec2f(vec2u(i & 1u, i >> 1u)), vec2f(0), vec2f(old.size) - 1.0));

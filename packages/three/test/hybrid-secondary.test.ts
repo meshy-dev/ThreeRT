@@ -8,7 +8,8 @@ import {
 import { compileNodeMaterial } from "../src/tsl.ts";
 import { MaterialWarmup, renderRasterView } from "../src/hybrid.ts";
 import { HitAttributes, inputShape, resolver, type Dependency } from "../src/hybrid-attributes.ts";
-import { HitMedia, mediaFloats, volumeCapacity } from "../src/hybrid-media.ts";
+import { HitMedia } from "../src/hybrid-media.ts";
+import { ViewParams, volumeCapacity } from "../src/hybrid-view.ts";
 import { SurfaceDispatch, SurfacePrograms } from "../src/hybrid-programs.ts";
 import { HitTextures, Rows } from "../src/hybrid-surface.ts";
 import { MotionTable } from "../src/hybrid-temporal.ts";
@@ -409,7 +410,7 @@ test("sparse rows send only changed words even after a cancelled frame",()=>{
 
 test("bounded media use world distance, handle singular transforms and clear old fog flags",()=>{
   const media = new HitMedia();
-  const buffer = new Float32Array(152+mediaFloats);
+  const buffer = ViewParams.create();
   const scene = new T.Scene();
   scene.fog = new T.Fog(0xabcdef,1,8);
   media.begin(scene,buffer);
@@ -424,16 +425,16 @@ test("bounded media use world distance, handle singular transforms and clear old
   media.add(child,v,buffer);
   assert.equal(media.count,1);
   const world = new T.Vector3(1,0,-1).applyMatrix4(child.matrixWorld);
-  const local = world.applyMatrix4(new T.Matrix4().fromArray(buffer,160));
+  const local = world.applyMatrix4(new T.Matrix4().fromArray(buffer.media[0].worldToLocal));
   assert.ok(local.distanceTo(new T.Vector3(1,0,-1))<1e-5);
-  assert.deepEqual(Array.from(buffer.slice(176,180)),[0.25,0,0,-2]);
+  assert.deepEqual(Array.from(buffer.media[0].scattering),[0.25,0,0,-2]);
   for (let k=0;k<volumeCapacity;k++) media.add(child,v,buffer);
   assert.equal(media.count,volumeCapacity);
   assert.equal(media.skipped,1);
   scene.fog = null;
   media.begin(scene,buffer);
   assert.equal(media.fog,false);
-  assert.equal(buffer[155],0);
+  assert.equal(buffer.mediaCount,0);
   child.scale.y=0;
   parent.updateMatrixWorld();
   media.add(child,v,buffer);

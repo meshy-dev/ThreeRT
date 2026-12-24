@@ -6,6 +6,7 @@ import type { RenderGraph } from "../src/hybrid-graph.ts";
 import { RadianceCache, radianceBytes } from "../src/hybrid-radiance.ts";
 import { MotionTable, TemporalFilter } from "../src/hybrid-temporal.ts";
 import { visibilityWGSL } from "../src/hybrid-visibility.ts";
+import { ViewParams } from "../src/hybrid-view.ts";
 
 Object.assign(globalThis, { GPUBufferUsage: { STORAGE: 128, INDIRECT: 256, COPY_DST: 8, COPY_SRC: 4 } });
 
@@ -42,30 +43,30 @@ test("animated lighting rejects stale history while all four subpixels keep rota
   const filter = new TemporalFilter({} as GPUDevice, 12);
   const scene = new T.Scene(),
     camera = new T.PerspectiveCamera();
-  const params = new Float32Array(152);
+  const params = ViewParams.create();
   const prepare = (lights: T.Light[] = []) => filter.prepare(params, scene, camera, null, lights);
   const phases = new Set<number>();
   for (let i = 0; i < 4; i++) {
     filter.invalidateLighting();
     assert.equal(prepare(), 1);
-    assert.equal(params[145], 0);
-    assert.equal(params[31], i);
-    phases.add(params[147]!);
+    assert.equal(params.hasHistory, 0);
+    assert.equal(params.frame, i);
+    phases.add(params.phase);
   }
   assert.equal(phases.size, 4);
   assert.equal(prepare(), 2);
-  assert.equal(params[145], 1);
+  assert.equal(params.hasHistory, 1);
   const sun = new T.DirectionalLight();
   assert.equal(prepare([sun]), 1);
-  assert.equal(params[145], 0);
-  assert.equal(params[31], 5);
+  assert.equal(params.hasHistory, 0);
+  assert.equal(params.frame, 5);
   assert.equal(prepare(), 1);
-  assert.equal(params[31], 6);
+  assert.equal(params.frame, 6);
   sun.dispose();
   filter.reset();
   assert.equal(prepare(), 1);
-  assert.equal(params[31], 0);
-  assert.equal(params[147], 0);
+  assert.equal(params.frame, 0);
+  assert.equal(params.phase, 0);
   filter.dispose();
 });
 

@@ -2,6 +2,7 @@
 import * as T from "three/webgpu";
 import type { Handle, RenderGraph } from "./hybrid-graph.ts";
 import { Shader } from "./hybrid-shader.ts";
+import type { ViewParams } from "./hybrid-view.ts";
 
 // A proposal is a way of choosing a direction, never a cached visibility
 // result. IDs are one-based. Keep the optional lookup and score history
@@ -173,10 +174,10 @@ export class EmitterFeedback {
     this.rebuild = true;
   }
 
-  prepare(device: GPUDevice, params: Float32Array) {
+  prepare(device: GPUDevice, params: ViewParams) {
     // A small scene fits in the existing uniform. No ranking work needed.
     this.active = this.regions > emitterCapacity;
-    params[1] = Number(this.active);
+    params.ranksEmitters = Number(this.active);
     if (!this.active) this.rebuild = true;
     return this.pack(device);
   }
@@ -316,7 +317,7 @@ fn emitterOffset() -> u32 {
 }
 
 fn noteEmitter(slot: u32, triangle: u32, position: vec3f, emission: vec3f) {
-  if (params.emitterCount.y == 0.0) { return; }
+  if (params.ranksEmitters == 0u) { return; }
   let y = dot(emission, vec3f(0.2126, 0.7152, 0.0722));
   if (y <= primaryEmission || slot >= sources.slots || triangle >= emitterWord(2u * slot + 1u)) { return; }
   primaryEmitter = emitterWord(emitterWord(2u * slot) + triangle);
@@ -377,9 +378,9 @@ fn learnEmitter(origin: vec3f, light: vec3f, weight: f32, roughness: f32) {}
 `}
 
 fn loadEmitter(offset: u32, index: u32) -> ReflectionEmitter {
-  ${enabled ? /* wgsl */ `if (params.emitterCount.y != 0.0) {
+  ${enabled ? /* wgsl */ `if (params.ranksEmitters != 0u) {
     let pick = sources.picks[offset + index];
-    if (pick.power > 0.0 || index >= u32(params.emitterCount.x)) { return pick; }
+    if (pick.power > 0.0 || index >= params.emitterCount) { return pick; }
   }` : ""}
   return ReflectionEmitter(params.emitterBounds[index], params.emitterPower[index / 4u][index % 4u]);
 }

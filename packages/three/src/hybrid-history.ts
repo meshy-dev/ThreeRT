@@ -2,11 +2,11 @@
 // Store the same binary16 velocity, even for fixed-rate lighting.
 export const historyCoordinates = /* wgsl */ `
 fn historyVelocity(displacement: vec2f) -> vec2f {
-  return quantizeToF16(clamp(displacement,vec2f(-32000),vec2f(32000)) + params.jitter.zw - params.jitter.xy);
+  return quantizeToF16(clamp(displacement,vec2f(-32000),vec2f(32000)) + params.previousJitter - params.jitter);
 }
 
 fn historyPixel(p: vec2i, size: vec2u, motion: vec2f) -> vec2i {
-  let delta = floor(motion + params.jitter.xy - params.jitter.zw + 0.5);
+  let delta = floor(motion + params.jitter - params.previousJitter + 0.5);
   return clamp(p + vec2i(delta), vec2i(0), vec2i(size)-1);
 }
 `;
@@ -20,11 +20,11 @@ fn budgetFlags(q: vec2i, speed: f32, info: vec4f, facing: f32, response: f32, me
   // before testing the two flat ends of each visibility distribution.
   let mask = textureLoad(previousMask,q,0);
   var flags = 0u;
-  for (var i = 0u; i < min(3u, u32(params.sampling.x)); i++) {
-    let occlusion = (1.0 - mask[i]) / max(params.intensities[i].w, 1e-4);
+  for (var i = 0u; i < min(3u, params.lightCount); i++) {
+    let occlusion = (1.0 - mask[i]) / max(params.lights[i].shadow, 1e-4);
     if (occlusion > 0.025 && occlusion < 0.975) { flags |= 1u << i; }
   }
-  let ao = (1.0 - mask.w) / max(params.settings.y,1e-4);
+  let ao = (1.0 - mask.w) / max(params.occlusionStrength,1e-4);
   if (ao > 0.08 && ao < 0.92) { flags |= FULL_AO; }
   ${bounce ? `let residual = u32(textureLoad(previousDiffuse,q,0).a);
   let diffuse = f32(residual & 31u) / 31.0;
@@ -58,17 +58,17 @@ fn budgetFlags(q: vec2i, speed: f32, info: vec4f, facing: f32, response: f32, me
   // Never reduce freshly uncovered, relit or moving receivers. Reprojection
   // bypasses this classifier entirely for rejected history. Keep the full
   // glossy budget for unstable highlights and material changes.
-  if (params.history.y >= 2.0 && measured && speed < 0.5) {
+  if (params.rayBudgetLevel >= 1u && measured && speed < 0.5) {
     flags &= ~(FULL_AO | FULL_DIFFUSE | SECOND_DIFFUSE);
-    if (params.history.y >= 3.0) {
+    if (params.rayBudgetLevel >= 2u) {
       flags &= ~7u;
       if ((flags & FULL_REFLECTION) == 0u) { flags &= ~SECOND_REFLECTION; }
     }
   }
   // A different lamp must receive its first full budget even in a
   // stationary region. The old channel describes a different shadow.
-  for (var i = 0u; i < min(3u, u32(params.sampling.x)); i++) {
-    if (params.historyValid[i] == 0.0) { flags |= 1u << i; }
+  for (var i = 0u; i < min(3u, params.lightCount); i++) {
+    if (params.shadowHistory[i] == 0.0) { flags |= 1u << i; }
   }
   return flags;
 }
@@ -168,7 +168,7 @@ fn encodeResidual(p: vec2i, q: vec2i, specQ: vec2i, age: f32, risk: f32) -> f32 
 fn mirrorHistory(p: vec2i, q: vec2i, size: vec2u, weight: f32, motion: vec2f) -> vec4f {
   let speed = length(motion);
   var fallback = vec4f(vec2f(q), min(weight,mix(0.96,0.28,saturate(speed / 4.0))),1.0);
-  if (weight <= 0.0 || params.bounce.y == 0.0) { return fallback; }
+  if (weight <= 0.0 || params.reflectionRays == 0u) { return fallback; }
   let attr = textureLoad(normals,p,0);
   let row = movementAt(attr);
   ${guide ? `let surface = textureLoad(reflectionSurface,p,0);
@@ -182,9 +182,9 @@ fn mirrorHistory(p: vec2i, q: vec2i, size: vec2u, weight: f32, motion: vec2f) ->
   // speed limit after depth, material and normal validation.
   if (lobe.w > 0.08 && surface.z > 0.0 && fallback.z < weight) {
     let pixel = vec2f(p)+0.5;
-    let prior = pixel+motion+params.jitter.xy-params.jitter.zw;
+    let prior = pixel+motion+params.jitter-params.previousJitter;
     let now = historyRay(params.worldFromClip,pixel/vec2f(size));
-    let before = historyRay(params.prevWorldFromClip,prior/vec2f(size));
+    let before = historyRay(params.previousWorldFromClip,prior/vec2f(size));
     let encoded = oldReceiver.w >> 16u;
     let normal = select(decodeOct(unpack4x8snorm(encoded).xy),lobe.xyz,(tag >> 16u) == encoded);
     let overlap = lobeOverlap(now,reflect(before,normal),lobe.xyz,lobe.w);
@@ -199,7 +199,7 @@ fn mirrorHistory(p: vec2i, q: vec2i, size: vec2u, weight: f32, motion: vec2f) ->
   if (!(dist > 0.0 && dist < 65504.0)) { return fallback; }
   let n = ${guide ? "lobe.xyz" : "decodeOct(attr.xy)"};
   let visible = unproject(p,size,textureLoad(depth,p,0));
-  let dir = normalize(visible.xyz * params.eye.w - params.eye.xyz);
+  let dir = normalize(visible.xyz * params.perspective - params.eye);
   let pose = previousPose(p,visible.xyz);
   let prev = vec3f(dot(row.x,pose),dot(row.y,pose),dot(row.z,pose));
   let pixel = 2.0 * abs(visible.w) * length(params.worldFromClip[0].xyz) / f32(size.x);
@@ -213,7 +213,7 @@ fn mirrorHistory(p: vec2i, q: vec2i, size: vec2u, weight: f32, motion: vec2f) ->
   let curvature = max(length(nr-n),length(nd-n)) / max(pixel,1e-6);
   let virtualDist = virtual_distance(dist,curvature,dot(n,-dir));
   let image = virtual_image(visible.xyz,dir,virtualDist,n,prev-visible.xyz);
-  let clip = params.prevClipFromWorld * vec4f(image,1.0);
+  let clip = params.previousClipFromWorld * vec4f(image,1.0);
   if (clip.w <= 0.0) { return fallback; }
   let coord = (clip.xy / clip.w * vec2f(0.5,-0.5) + 0.5) * vec2f(size);
   let parallax = length(coord - (vec2f(q)+0.5));
@@ -224,7 +224,7 @@ fn mirrorHistory(p: vec2i, q: vec2i, size: vec2u, weight: f32, motion: vec2f) ->
   ${guide ? "if (!sameReflection(tag,guide.w)) { return fallback; }" : ""}
   if (guide.z != u32(row.info.x) || dot(decodeOct(attr.xy),decodeOct(unpack2x16snorm(guide.y))) < 0.96) { return fallback; }
   let uv = (vec2f(candidate)+0.5) / vec2f(size);
-  let old = worldFromDepth(params.prevWorldFromClip,uv,bitcast<f32>(guide.x));
+  let old = worldFromDepth(params.previousWorldFromClip,uv,bitcast<f32>(guide.x));
   if (abs(dot(old.xyz/old.w-prev,decodeOct(attr.xy))) > max(0.0005, pixel * 2.0)) { return fallback; }
   let prevDist = textureLoad(previousSpecular,candidate,0).a;
   if (abs(prevDist-dist) > max(0.2*dist,pixel*4.0)) { return fallback; }
@@ -240,7 +240,7 @@ export const reflectionFootprint = (guide:boolean, independent:boolean) => /* wg
 // the old receiver plane once so each tap only needs a dot product with
 // its pixel and device-depth offsets. Coplanar slopes cancel exactly.
 fn historyPlane(q: vec2i, size: vec2u, depthBits: u32, normal: vec3f) -> vec4f {
-  let m = params.prevWorldFromClip;
+  let m = params.previousWorldFromClip;
   let uv = (vec2f(q)+0.5)/vec2f(size);
   let h = worldFromDepth(m,uv,bitcast<f32>(depthBits));
   let plane = vec4f(normal,-dot(normal,h.xyz)/h.w) * m;

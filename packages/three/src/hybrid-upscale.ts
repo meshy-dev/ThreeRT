@@ -1,16 +1,23 @@
 import type { RenderGraph } from "./hybrid-graph.ts";
 import { Shader } from "./hybrid-shader.ts";
+import { struct, u32, vec2f } from "./hybrid-struct.ts";
+
+const Settings = struct("Settings", {
+  /** Of the samples, in input pixels. */
+  jitter: vec2f,
+  hasHistory: u32,
+});
 
 // Resolve the main HDR image in output space. The hybrid reprojection
 // pass already validated object identity, depth, normals and local lighting.
 // Its motion is in unjittered input pixels and its z channel is history age.
 const shader = new Shader("Temporal HDR reconstruction", /* wgsl */ `
-@group(0) var scene: texture_2d<f32>;
+${Settings.wgsl}@group(0) var scene: texture_2d<f32>;
 @group(0) var motion: texture_2d<f32>;
 @group(0) var history: texture_2d<f32>;
 @group(0) var linearSampler: sampler;
 @group(0) var outputImage: texture_storage_2d<rgba16float,write>;
-@group(0) var<uniform> params: vec4f;
+@group(0) var<uniform> settings: Settings;
 
 @compute @workgroup_size(8,8)
 fn upscale(@builtin(global_invocation_id) gid: vec3u) {
@@ -18,7 +25,7 @@ fn upscale(@builtin(global_invocation_id) gid: vec3u) {
   if (any(gid.xy >= outputSize)) { return; }
   let size = vec2f(textureDimensions(scene));
   let uv = (vec2f(gid.xy) + 0.5) / vec2f(outputSize);
-  let pos = uv * size - params.xy;
+  let pos = uv * size - settings.jitter;
   let center = vec2i(floor(pos));
   let last = vec2i(size) - 1;
   let v = textureLoad(motion, clamp(center, vec2i(0), last), 0);
@@ -48,7 +55,7 @@ fn upscale(@builtin(global_invocation_id) gid: vec3u) {
   var result = now.rgb;
   // Every phase needs fresh radiance. Even with no object motion, a video
   // or a material shader can change independently of the scene transforms.
-  if (params.z > 0.0 && v.z > 1.0 && all(oldUV >= vec2f(0)) && all(oldUV < vec2f(1))) {
+  if (settings.hasHistory != 0u && v.z > 1.0 && all(oldUV >= vec2f(0)) && all(oldUV < vec2f(1))) {
     let old = textureSampleLevel(history,linearSampler,oldUV,0.0);
     let sigma = sqrt(max(second / 9.0 - mean*mean, vec3f(0)));
     let speed = saturate(length(v.xy) * 0.12);
@@ -84,18 +91,18 @@ export class TemporalUpscale {
   private readonly graph: RenderGraph;
   private readonly constants: GPUBuffer;
   private readonly sampler: GPUSampler;
-  private readonly params = new Float32Array(4);
+  private readonly settings = Settings.create();
   private history?: GPUTexture;
   private output?: GPUTexture;
 
   constructor(graph: RenderGraph) {
     this.graph = graph;
-    this.constants = graph.device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.constants = graph.device.createBuffer({ size: Settings.size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.sampler = graph.device.createSampler({ minFilter: "linear", magFilter: "linear" });
   }
 
   resolve({ frame, color, motion, output, dx, dy, reset }: TemporalUpscaleInput) {
-    const { graph, params, graph: { device } } = this, { width, height } = output;
+    const { graph, settings, graph: { device } } = this, { width, height } = output;
     if (output !== this.output) {
       this.history?.destroy();
       this.history = device.createTexture({ size: [width, height], format: "rgba16float",
@@ -103,15 +110,14 @@ export class TemporalUpscale {
       this.output = output;
       reset = true;
     }
-    params[0] = dx;
-    params[1] = dy;
-    params[2] = reset ? 0 : 1;
-    device.queue.writeBuffer(this.constants, 0, params);
+    settings.jitter.set([dx, dy]);
+    settings.hasHistory = Number(!reset);
+    device.queue.writeBuffer(this.constants, 0, Settings.bytes(settings));
     graph.beginRecording(frame);
     const history = graph.import("last picture", this.history!), outputImage = graph.import("picture", output);
     graph.addDispatch(shader.kernel("upscale"), {
       scene: graph.import("rendered picture", color), motion: graph.import("surface motion", motion),
-      history, linearSampler: this.sampler, outputImage, params: graph.import("resolve settings", this.constants),
+      history, linearSampler: this.sampler, outputImage, settings: graph.import("resolve settings", this.constants),
     }, Math.ceil(width / 8), Math.ceil(height / 8));
     graph.addTextureCopy(outputImage, history);
     const encoder = device.createCommandEncoder();

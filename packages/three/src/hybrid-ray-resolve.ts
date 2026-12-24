@@ -1,8 +1,7 @@
 import { lightUse } from "./hybrid-receiver.ts";
 import { occlusionTaps } from "./hybrid-occlusion.ts";
 import type { RayGrid } from "./hybrid-options.ts";
-
-export const extraShadowCapacity = 8;
+import { shadowLightCapacity } from "./hybrid-view.ts";
 
 interface ResolveOptions {
   bounce: boolean;
@@ -25,7 +24,7 @@ export function resolveWGSL(grid: RayGrid, options: ResolveOptions) {
   const eachLayer = extraShadows
     ? `for (var slots = live; slots != 0u; slots &= slots - 1u) {
         let j = firstTrailingBit(slots);`
-    : "for (var j = 0u; j < u32(params.sampling.x); j++) {";
+    : "for (var j = 0u; j < params.lightCount; j++) {";
 
   // Share the plane and normal tests across signals on the same grid. In a
   // mixed dispatch the raw textures use full pixel coordinates. The diffuse
@@ -99,7 +98,7 @@ fn resolve(@builtin(global_invocation_id) id: vec3u) {
   let z = textureLoad(depth, p, 0);
   if (z >= 1.0 || receiver(p).w < 0.0) {
     textureStore(visibility, p, vec4f(1.0));
-    ${colored ? "for (var i = 0u; i < u32(params.sampling.x); i++) { textureStore(chroma,p,i,vec4f(1)); }" : ""}
+    ${colored ? "for (var i = 0u; i < params.lightCount; i++) { textureStore(chroma,p,i,vec4f(1)); }" : ""}
     ${bounce ? `
     textureStore(diffuseOut, p, vec4f(0));
     textureStore(specularOut, p, vec4f(0));` : options.interleavedGI ? "textureStore(diffuseOut, p, vec4f(0));" : ""}
@@ -116,13 +115,13 @@ fn resolve(@builtin(global_invocation_id) id: vec3u) {
   let reach = params.worldFromClip[1].xyz * (8.0 * surface.w / f32(size.y));
   var nearest = vec2i(-1);
   var nearest2 = dot(reach,reach);` : ""}
-  ${colored ? `var colors: array<vec4f,${extraShadows ? 3 + extraShadowCapacity : 3}>;` : ""}
+  ${colored ? `var colors: array<vec4f,${extraShadows ? shadowLightCapacity : 3}>;` : ""}
   ${extraShadows ? `// Avoid 25 texture reads per distant or inactive light.
   var live = 0u;
   let everywhere = receiverUse(p) == ${lightUse.raw}u;
-  for (var j = 0u; j < u32(params.sampling.x); j++) {
-    let lamp = shadowLamp(j);
-    let toLight = lamp.light.xyz - surface.xyz * lamp.light.w;
+  for (var j = 0u; j < params.lightCount; j++) {
+    let lamp = params.lights[j];
+    let toLight = lamp.position - surface.xyz * lamp.local;
     let dist = max(length(toLight),1e-5);
     if (everywhere || shadowRegion(lamp, j, dist, toLight / dist)) { live |= 1u << j; }
   }` : ""}
@@ -139,8 +138,8 @@ fn resolve(@builtin(global_invocation_id) id: vec3u) {
   let rough = centerLobe.w;${filterReflections ? `
   // This estimate enters the history, so keep nearly all of its light. A
   // mirror has no noise to hold back.
-  let compression = 0.1 * params.relight.z * smoothstep(MIRROR_WIDTH,0.16,rough);` : ""}
-  let sharp = (1.0 - smoothstep(MIRROR_WIDTH, 0.29, rough)) * select(1.45, select(0.70,1.22,params.history.z > 0.0), reflectionStride == 2);` : ""}
+  let compression = 0.1 * params.exposure * smoothstep(MIRROR_WIDTH,0.16,rough);` : ""}
+  let sharp = (1.0 - smoothstep(MIRROR_WIDTH, 0.29, rough)) * select(1.45, select(0.70,1.22,params.accumulates != 0u), reflectionStride == 2);` : ""}
   ${taps(1)}${taps(2)}
   ${recovery ? `// An invalid support weight is distinct from a legitimate black
   // return. Never brighten a tested ray based on its colour.
@@ -155,7 +154,7 @@ fn resolve(@builtin(global_invocation_id) id: vec3u) {
     }` : ""}
   }
   let maskWeight = select(total2,1.0,fill);` : "let maskWeight = total1;"}
-  ${colored ? `for (var j = 0u; j < u32(params.sampling.x); j++) {
+  ${colored ? `for (var j = 0u; j < params.lightCount; j++) {
     textureStore(chroma,p,j,select(vec4f(1),colors[j]/max(maskWeight,1e-6),maskWeight>1e-4${extraShadows ? " && (live & (1u << j)) != 0u" : ""}));
   }` : ""}
   ${options.interleavedAO ? `var masks = select(vec4f(1), sum / max(maskWeight, 1e-6), maskWeight > 1e-4);

@@ -17,6 +17,7 @@ import {
 import { BounceMaterials, missingCoverage } from "../src/hybrid-bounce.ts";
 import { HybridInspector } from "../src/hybrid-diagnostics.ts";
 import { compileNodeMaterial } from "../src/tsl.ts";
+import { ViewParams } from "../src/hybrid-view.ts";
 
 function materials(visibilityOnly = false) {
   const hits = new BounceMaterials(
@@ -29,7 +30,7 @@ function materials(visibilityOnly = false) {
     false,
     visibilityOnly
   );
-  hits.begin(new T.Scene(), new T.PerspectiveCamera(), new Float32Array(512), 0);
+  hits.begin(new T.Scene(), new T.PerspectiveCamera(), ViewParams.create(), 0);
   return hits;
 }
 
@@ -43,7 +44,7 @@ test("an inactive pending cutout can reuse the ready switch only with matching b
   };
   const first = cutout("x"), second = cutout("y");
   const gather = (meshes: typeof first[], groups = false) => {
-    hits.begin(new T.Scene(), new T.PerspectiveCamera(), new Float32Array(512), 0);
+    hits.begin(new T.Scene(), new T.PerspectiveCamera(), ViewParams.create(), 0);
     for (const mesh of meshes) hits.reserve(mesh.material, geometry, mesh);
     hits.candidates = true;
     hits.assemble(groups);
@@ -82,7 +83,7 @@ test("a scene light diagnostic preserves the stage and disappears after the ligh
   const mat = new T.MeshStandardMaterial(),
     mesh = new T.Mesh(new T.PlaneGeometry(), mat);
   const draw = () => {
-    const params = new Float32Array(512);
+    const params = ViewParams.create();
     hits.begin(new T.Scene(), new T.PerspectiveCamera(), params, 0);
     hits.sceneLight(light);
     hits.finishLights([], params, new T.PerspectiveCamera());

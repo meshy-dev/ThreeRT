@@ -144,7 +144,7 @@ fn readSurface(hit: ResolvedHit, b: vec2f, p: vec3f, d: vec3f, depth: u32) -> Sh
   i.n = n;
   i.ng = ng;
   i.view = -d;
-  i.time = params.env.z;
+  i.time = params.time;
   i.depth = depth;
   i.power = 1.0;
   i.bary = b;

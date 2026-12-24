@@ -64,9 +64,9 @@ export const thinTrace = (recover = false) => /* wgsl */ `
       let guide = textureLoad(thinGuide,pixel,0);
       let n = decodeOct(guide.xy);
       let p = unproject(pixel,size,paneZ);
-      let eye = select(unproject(pixel,size,0.0).xyz,params.eye.xyz,params.eye.w>0.5);
+      let eye = select(unproject(pixel,size,0.0).xyz,params.eye,params.perspective>0.5);
       reflected.a = min(length(eye-p.xyz),65504.0);
-      query = EyeRay(p.xyz,receiverBias(p,n,size),n,n,guide.w,guide.z,0u,u32(params.bounce.y));
+      query = EyeRay(p.xyz,receiverBias(p,n,size),n,n,guide.w,guide.z,0u,params.reflectionRays);
     }
     // A pane stores depth in alpha. Only opaque taps share the PDF weight.
     let light = indirect(layer==1u,query.position,query.bias,query.normal,query.gloss,query.rough,query.metal,

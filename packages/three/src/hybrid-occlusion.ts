@@ -30,10 +30,10 @@ ${light ? `
 @group(0) var skyMap: texture_2d<f32>;
 
 fn skyAt(d: vec3f) -> vec3f {
-  let l = (params.envBasis * d).xyz;
+  let l = params.environmentRotation * d;
   let uv = vec2f(atan2(l.z, l.x) / (2.0 * PI) + 0.5, asin(clamp(l.y, -1.0, 1.0)) / PI + 0.5);
   let texel = min(vec2i(uv * vec2f(${SKY_WIDTH}.0, ${SKY_HEIGHT}.0)), vec2i(${SKY_WIDTH - 1}, ${SKY_HEIGHT - 1}));
-  return textureLoad(skyMap, texel, 0).rgb * skyMultiplier(d) * params.env.y;
+  return textureLoad(skyMap, texel, 0).rgb * skyMultiplier(d) * params.environmentIntensity;
 }
 
 // The ray's direction and whether it got away, in the 24 bits a float32 holds exactly. Below zero is no sample.
@@ -55,7 +55,7 @@ fn unpackRay(w: f32) -> vec4f {
 fn seenBefore(point: vec3f) -> vec4f {
   let none = vec4f(0, 0, 0, -1);
   let size = textureDimensions(depth);
-  if (params.historyValid.w == 0.0 || any(textureDimensions(previousColor) != size)) { return none; }
+  if (params.hasPreviousView == 0u || any(textureDimensions(previousColor) != size)) { return none; }
   let clip = params.clipFromWorld * vec4f(point, 1);
   if (clip.w <= 0.0) { return none; }
   let p = vec2i(floor((clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5) * vec2f(size)));
@@ -66,7 +66,7 @@ fn seenBefore(point: vec3f) -> vec4f {
   // Three pixels' width at this distance: a surface at a grazing angle is far from its pixel's centre.
   let reach = 6.0 * clip.w * length(params.worldFromClip[1].xyz) / f32(size.y);
   if (dot(delta, delta) > reach * reach) { return none; }
-  let before = params.prevClipFromWorld * vec4f(point, 1);
+  let before = params.previousClipFromWorld * vec4f(point, 1);
   let q = vec2i(floor((before.xy / before.w * vec2f(0.5, -0.5) + 0.5) * vec2f(size)));
   if (before.w <= 0.0 || any(q < vec2i(0)) || any(q >= vec2i(size))) { return none; }
   let color = textureLoad(previousColor, q, 0).rgb;
@@ -79,20 +79,20 @@ fn bounced(point: vec3f, d: vec3f) -> vec3f {
   let seen = seenBefore(point);
   if (seen.w > 0.0) { return seen.rgb; }
   var light = PI * 0.5 * skyAt(normalize(vec3f(-d.x, abs(d.y) + 0.5, -d.z)));
-  if (params.sampling.x > 0.0 && params.lights[0].w == 0.0 && any(params.intensities[0].rgb > vec3f(0))) {
-    let sun = normalize(params.lights[0].xyz);
+  if (params.lightCount > 0u && params.lights[0].local == 0.0 && any(params.lights[0].color > vec3f(0))) {
+    let sun = normalize(params.lights[0].position);
     var query: ray_query;
-    rayQueryInitialize(&query, scene, RayDesc(0x84u, shadowMask(0u), 0.0, params.settings.z, point - d * 0.02, sun));
+    rayQueryInitialize(&query, scene, RayDesc(0x84u, shadowMask(0u), 0.0, params.shadowDistance, point - d * 0.02, sun));
     rayQueryProceed(&query);
     // The surface turns towards the ray. Half of such a hemisphere faces the sun on average.
     let facing = 0.5 - 0.5 * dot(sun, d);
-    if (rayQueryGetCommittedIntersection(&query).kind == 0u) { light += 0.6 * facing * params.intensities[0].rgb; }
+    if (rayQueryGetCommittedIntersection(&query).kind == 0u) { light += 0.6 * facing * params.lights[0].color; }
   }
   return 0.3 / PI * light;
 }
 ` : ""}
 fn occlusionPixel(cell: vec2i, size: vec2u) -> vec2i {
-  let turn = u32(params.radii.w);
+  let turn = params.frame;
   let block = 0x9cu >> (2u * (turn & 3u));
   let inner = 0x9cu >> (2u * (((turn >> 2u) + turn) & 3u));
   let offset = vec2i(vec2u(block, block >> 1u) & vec2u(1u)) * 2 + vec2i(vec2u(inner, inner >> 1u) & vec2u(1u));
@@ -118,7 +118,7 @@ fn occlude(@builtin(global_invocation_id) id: vec3u) {
     cosine = sqrt(max(0.01, 1.0 - dot(xy, xy)));
     let d = normalize(basis(normal) * vec3f(xy, cosine));
     var query: ray_query;
-    rayQueryInitialize(&query, scene, RayDesc(0x80u, 2u, 0.0, params.up.w, origin, d));
+    rayQueryInitialize(&query, scene, RayDesc(0x80u, 2u, 0.0, params.secondaryDistance, origin, d));
     rayQueryProceed(&query);
     let hit = rayQueryGetCommittedIntersection(&query);
     if (hit.kind == 0u) { incoming = skyAt(d); }
@@ -127,7 +127,7 @@ fn occlude(@builtin(global_invocation_id) id: vec3u) {
     let level = max(incoming.r, max(incoming.g, incoming.b));
     incoming *= min(1.0, 12.0 / max(level, 1e-6));
     result = vec4f(world.xyz, packRay(d, hit.kind == 0u));`
-    : "result = vec4f(world.xyz, ambient(origin, normal, id.xy, u32(params.sampling.z)));"}
+    : "result = vec4f(world.xyz, ambient(origin, normal, id.xy, params.occlusionSamples));"}
   }
   textureStore(occlusionOut, id.xy, result);
   ${light ? "textureStore(bounceOut, id.xy, vec4f(incoming, cosine));" : ""}
@@ -183,7 +183,7 @@ export const occlusionTaps = (light: boolean) => /* wgsl */ `{
     let young = 1.0 - smoothstep(2.0, 12.0, textureLoad(velocity, p, 0).z);
     var wide = vec4f(0);
     var wideTotal = 0.0;
-    let mirror = reflect(normalize(surface.xyz * params.eye.w - params.eye.xyz), n);` : ""}
+    let mirror = reflect(normalize(surface.xyz * params.perspective - params.eye), n);` : ""}
     let last = vec2i(textureDimensions(occlusionIn)) - 1;
     for (var y = -1; y <= 1; y++) {
       for (var x = -1; x <= 1; x++) {
@@ -234,7 +234,7 @@ export const bounceHistoryWGSL = /* wgsl */ `{
     }
     let old = clamp(textureLoad(previousDiffuse, q, 0).rgb, 0.5 * lo, 2.0 * hi + 0.01);
     // Longer than a shadow's history: sixteen frames are only one visit to every pixel of a block.
-    let steady = select(0.0, min(1.0 - 1.0 / max(1.0, v.z), 0.97), params.history.z > 0.0);
+    let steady = select(0.0, min(1.0 - 1.0 / max(1.0, v.z), 0.97), params.accumulates != 0u);
     textureStore(diffuseOut, p, vec4f(mix(now, old, steady), 1));
   }`;
 

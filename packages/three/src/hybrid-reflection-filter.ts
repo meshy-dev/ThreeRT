@@ -137,7 +137,7 @@ fn reflectionSample(p: vec2i, q: vec2i, mirror: vec4f, rough: f32, age: f32, mot
   let current = textureLoad(specularIn,p,0);
   let hit = current.w;
   let speed = length(motion);
-  let coord = vec2f(p)+motion+params.jitter.xy-params.jitter.zw;
+  let coord = vec2f(p)+motion+params.jitter-params.previousJitter;
   let surface = previousReflection(coord,q,textureLoad(previousSpecular,q,0));
   let receiver = unpackMoments(textureLoad(oldMoments,q,0).x);
   let valid = hitConfidence(hit,surface.w,rough)*step(1.0,receiver.age);
@@ -272,7 +272,7 @@ fn filterReflections(@builtin(global_invocation_id) gid: vec3u) {
   // Without a history, a difference between neighbours is mostly noise. Only
   // this image compresses it away. The history keeps the light.
   let unsure = max(cold,noise);
-  let compression = params.relight.z*mix(0.1,10.0,cold);
+  let compression = params.exposure*mix(0.1,10.0,cold);
   if (${probes ? "rough >= 0.4 || " : ""}strength < 0.02 || state.age == 0.0 || (center.w <= 0.0 && rough < 0.2)) {
     textureStore(specularOut,p,center);
     return;
@@ -294,7 +294,7 @@ fn filterReflections(@builtin(global_invocation_id) gid: vec3u) {
   // frame, so what remains is fine grain and not a patch.
   let reach = max(2.0,24.0*smoothstep(0.08,0.35,rough)*unsure);
   let taps = select(4,12,strength > 0.35);
-  let turn = 2.0*PI*fract(52.9829189*fract(dot(vec2f(p)+5.588238*(params.radii.w%64.0),vec2f(0.06711056,0.00583715))));
+  let turn = 2.0*PI*fract(52.9829189*fract(dot(vec2f(p)+5.588238*f32(params.frame%64u),vec2f(0.06711056,0.00583715))));
   for (var i = 0; i < taps; i++) {
     // The golden angle spaces the taps evenly at any count.
     let angle = turn+2.3999632*f32(i);

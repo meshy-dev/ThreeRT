@@ -1,20 +1,17 @@
 // WGSL for ThreeRT's native WebGPU ray-query extension. This is a visibility
 // pass, not a second lighting model. RGB holds one shadow factor per light;
 // alpha attenuates indirect light. Three.js still evaluates the material.
-import { emitterFields } from "./hybrid-emitter-sampling.ts";
 import { emitterFeedbackWGSL } from "./hybrid-emitter-feedback.ts";
-import { resolveWGSL, extraShadowCapacity } from "./hybrid-ray-resolve.ts";
+import { resolveWGSL } from "./hybrid-ray-resolve.ts";
 import { lightUse, unpackReceiver } from "./hybrid-receiver.ts";
 import { decodeNormal, reflectionGuide } from "./hybrid-guide.ts";
 import { depthWGSL } from "./hybrid-depth.ts";
-import { mediaFields } from "./hybrid-media.ts";
 import { shadowQuery, traceQuery } from "./hybrid-alpha.ts";
 import { probeWGSL, probeTraceWGSL } from "./hybrid-probes.ts";
 import { radianceWGSL } from "./hybrid-radiance.ts";
 import { scatterWGSL } from "./hybrid-fog-scattering.ts";
 import { thinDeclarations, thinTrace } from "./hybrid-thin-reflections.ts";
-import { gradientFields, gradientWGSL } from "./hybrid-environment.ts";
-import { regionFields } from "./hybrid-relight.ts";
+import { gradientWGSL } from "./hybrid-environment.ts";
 import { coverageWGSL, coverageStart } from "./hybrid-coverage.ts";
 import { counterWGSL, type RayProbe } from "./hybrid-counters.ts";
 import { planRayGrid, type RayGrid } from "./hybrid-options.ts";
@@ -24,10 +21,7 @@ import { groupedPhasesWGSL, interleavedPhaseWGSL, reflectionLimitWGSL, samplingW
 import { decodeMotion, temporalWGSL } from "./hybrid-temporal.ts";
 import type { ReflectionMode } from "./hybrid-reflections.ts";
 import type { VisibilityVariant } from "./hybrid-variant.ts";
-
-// Additional lights each take five uniform vectors and one RGB layer.
-export { extraShadowCapacity };
-export const extraShadowStride = 20;
+import { ViewParams } from "./hybrid-view.ts";
 
 export interface VisibilityOptions extends Partial<VisibilityVariant> {
   /** Shading of the secondary hits. */
@@ -136,11 +130,11 @@ fn ${entry}(@builtin(global_invocation_id) ${tiled ? "local" : "thread"}: vec3u)
 ${direct ? `    if (traceShadow) {
       let shadowCell = id.xy / u32(shadowStride / stride);
       let lightUse = receiverUse(pixel);
-      for (var i = 0u; i < u32(params.sampling.x); i++) {
-        let lamp = shadowLamp(i);
+      for (var i = 0u; i < params.lightCount; i++) {
+        let lamp = params.lights[i];
         let lit = shadow(${origins ? "pos + delta, origin + delta" : "pos, origin"}, normal, bias, lightUse, lamp, shadowCell,
           ${sampler.adaptive ? extraShadows ? "select(flags, 0xffffffffu, i >= 3u)" : "flags" : "0u"}, i);
-        let rgb = mix(vec3f(1), lit, lamp.energy.w);
+        let rgb = mix(vec3f(1), lit, lamp.shadow);
         let energy = max(max(rgb.r,rgb.g),rgb.b);
         ${extraShadows ? "if (i < 3u) { result[i] = energy; }" : "result[i] = energy;"}
         ${colored ? "textureStore(chroma, id.xy, i, vec4f(rgb,energy));" : ""}
@@ -152,7 +146,7 @@ ${direct ? `    if (traceShadow) {
   }
   ${thin ? thinTrace(recovery) : ""}
   ${direct && colored ? `if (traceShadow && (z >= 1.0 || material.w < 0.0)) {
-    for (var i = 0u; i < u32(params.sampling.x); i++) { textureStore(chroma,id.xy,i,vec4f(1)); }
+    for (var i = 0u; i < params.lightCount; i++) { textureStore(chroma,id.xy,i,vec4f(1)); }
   }` : ""}
   ${direct && scattering ? `if (traceShadow${recovery ? " && !repair" : ""}) { textureStore(scattered,pixel / shadowStride,cameraScattering(pixel,size,z)); }` : ""}
   ${direct ? "if (traceShadow) { textureStore(visibility, id.xy, result); }" : ""}
@@ -182,46 +176,11 @@ ${direct ? `    if (traceShadow) {
 enable wgpu_ray_query;
 // Three's minimum width is 0.045. Include its nearest binary16 value.
 const MIRROR_WIDTH = 0.0451;
-struct LocalMedium { worldToLocal: mat4x4f, scattering: vec4f }
-struct ShadowLamp {
-  light: vec4f, energy: vec4f, falloff: vec4f, direction: vec4f,
-  shape: vec4f, // radius, caster mask
-}
-struct Params {
-  worldFromClip: mat4x4f,
-  // xyz = direction towards a distant light, or the position of a local one.
-  // w = 0 for a distant light, 1 for a local one.
-  lights: array<vec4f, 3>,
-  radii: vec4f, // xyz = light radii, w = progressive sample frame
-  // light count, shadow samples, AO samples, AO radius
-  sampling: vec4f,
-  // normal bias, AO strength, shadow distance, secondary light count
-  settings: vec4f,
-  intensities: array<vec4f, 3>,
-  // ground.w has a bit for each light whose reach only its own nodes know.
-  // up.xyz is the hemisphere axis, up.w is the secondary segment limit.
-  sky: vec4f, ground: vec4f, up: vec4f, eye: vec4f,
-  bounce: vec4f,
-  // distance cutoff, decay exponent, outer and inner spot cone cosines
-  falloff: array<vec4f, 3>,
-  // w holds the layer budget, refraction budget and packed shadow masks.
-  spotDirections: array<vec4f, 3>,
-  // Rotation in xyz, linear sky tint in the three column padding words.
-  env: vec4f, envBasis: mat3x4f,
-  prevClipFromWorld: mat4x4f, prevWorldFromClip: mat4x4f,
-  history: vec4f, jitter: vec4f,
-  ${regionFields}
-  ${gradientFields}
-  ${mediaFields}
-  ${emitterFields}
-  clipFromWorld: mat4x4f,${extraShadows ? `
-  extra: array<ShadowLamp, ${extraShadowCapacity}>,` : ""}
-};
-@group(0) var scene: acceleration_structure;
+${ViewParams.wgsl}@group(0) var scene: acceleration_structure;
 @group(0) var depth: texture_depth_2d;
 @group(0) var normals: texture_2d<f32>;
 @group(0) var visibility: texture_storage_2d<rgba8unorm, write>;
-@group(0) var<uniform> params: Params;
+@group(0) var<uniform> params: ViewParams;
 @group(0) var raw: texture_2d<f32>;
 ${origins ? "@group(0) var shadowDelta: texture_2d<f32>;" : ""}
 
@@ -242,39 +201,33 @@ ${sampler.declarations}
 ${bounce ? sampler.emitter + reflectionLimitWGSL(options.probes) : ""}
 ${cache ? options.radianceLibrary + radianceWGSL(!!counters?.sampling) : ""}
 
-fn shadowLamp(i: u32) -> ShadowLamp {${extraShadows ? `
-  if (i >= 3u) { return params.extra[i-3u]; }` : ""}
-  return ShadowLamp(params.lights[i], params.intensities[i], params.falloff[i], params.spotDirections[i],
-    vec4f(params.radii[i],f32(shadowMask(i)),0.0,0.0));
-}
-
 // Whether a light can reach a point, with a guard band around the boundaries
 // of its range and cone.
-fn shadowRegion(lamp: ShadowLamp, lightIndex: u32, distance: f32, dir: vec3f) -> bool {
-  if (((u32(params.ground.w) >> lightIndex) & 1u) != 0u) { return true; }
-  if (lamp.energy.w == 0.0 || all(lamp.energy.rgb == vec3f(0))) { return false; }
-  if (lamp.light.w > 0.5) {
-    let f = lamp.falloff;
-    if (f.x > 0.0 && distance >= 1.5 * f.x) { return false; }
-    if (f.z > 0.0 && dot(dir,lamp.direction.xyz) < 2.0*f.z*f.z - 1.0) { return false; }
+fn shadowRegion(lamp: Light, lightIndex: u32, distance: f32, dir: vec3f) -> bool {
+  if (((params.unknownReach >> lightIndex) & 1u) != 0u) { return true; }
+  if (lamp.shadow == 0.0 || all(lamp.color == vec3f(0))) { return false; }
+  if (lamp.local > 0.5) {
+    let cone = lamp.outerCone;
+    if (lamp.range > 0.0 && distance >= 1.5 * lamp.range) { return false; }
+    if (cone > 0.0 && dot(dir,lamp.direction) < 2.0*cone*cone - 1.0) { return false; }
   }
   return true;
 }
 
-fn shadow(pos: vec3f, front: vec3f, normal: vec3f, bias: f32, lightUse: u32, lamp: ShadowLamp,
+fn shadow(pos: vec3f, front: vec3f, normal: vec3f, bias: f32, lightUse: u32, lamp: Light,
     cell: vec2u, flags: u32, lightIndex: u32) -> vec3f {
-  let behind = dot(normal, lamp.light.xyz - pos * lamp.light.w) <= 0.0;
+  let behind = dot(normal, lamp.position - pos * lamp.local) <= 0.0;
   if (behind && lightUse == ${lightUse.front}u) { return vec3f(0); }
   // The rays leave on the side of the surface that the light is on. Measure
   // from there, since the bias of a distant receiver can exceed the lamp.
   let origin = select(front, pos - normal * bias, behind);
-  let toLight = lamp.light.xyz - origin * lamp.light.w;
+  let toLight = lamp.position - origin * lamp.local;
   let lengthToLight = max(length(toLight), 1e-5);
   let dir = toLight / lengthToLight;
   if (lightUse != ${lightUse.raw}u && !shadowRegion(lamp, lightIndex, lengthToLight, dir)) { return vec3f(1); }
-  let radius = lamp.shape.x;
+  let radius = lamp.radius;
   ${sampler.shadow}
-  let casterMask = u32(lamp.shape.y);
+  let casterMask = shadowMask(lightIndex);
   // A point light already has count == 1. Keep one call site so drivers
   // inline the candidate material program only once.
   var frame: mat3x3f;
@@ -287,7 +240,7 @@ fn shadow(pos: vec3f, front: vec3f, normal: vec3f, bias: f32, lightUse: u32, lam
       offset = disk(i, count, cell, lightIndex) * radius;
       d = normalize(frame * vec3f(offset, lengthToLight));
     }
-    let limit = select(params.settings.z, lampDistance(lengthToLight, radius, offset), lamp.light.w > 0.5);
+    let limit = select(params.shadowDistance, lampDistance(lengthToLight, radius, offset), lamp.local > 0.5);
     lit += lightVisibility(origin,d,limit,casterMask);
   }
   return lit / f32(count);
@@ -302,14 +255,14 @@ fn ambient(origin: vec3f, normal: vec3f, cell: vec2u, count: u32) -> f32 {
     let d = frame * vec3f(xy, sqrt(max(0.0, 1.0 - dot(xy, xy))));
     var query: ray_query;
     ${cutouts ? `// Cut-outs are left out: their share of the occlusion is not worth their test.
-    rayQueryInitialize(&query, scene, RayDesc(0x80u, 2u, 0.0, params.sampling.w, origin, d));
-    rayQueryProceed(&query);` : traceQuery("query", "2u", "params.sampling.w", "d", !!coverage)}
+    rayQueryInitialize(&query, scene, RayDesc(0x80u, 2u, 0.0, params.occlusionRadius, origin, d));
+    rayQueryProceed(&query);` : traceQuery("query", "2u", "params.occlusionRadius", "d", !!coverage)}
     let hit = rayQueryGetCommittedIntersection(&query);
     if (hit.kind != 0u) {
-      hits += 1.0 - smoothstep(0.0, params.sampling.w, hit.t);
+      hits += 1.0 - smoothstep(0.0, params.occlusionRadius, hit.t);
     }
   }
-  return 1.0 - params.settings.y * hits / f32(count);
+  return 1.0 - params.occlusionStrength * hits / f32(count);
 }
 
 ${depthWGSL}
@@ -329,7 +282,7 @@ fn receiverBias(world: vec4f, n: vec3f, size: vec2u) -> f32 {
   let halfPixel = abs(world.w) * length(params.worldFromClip[1].xyz) / f32(size.y);
   // Two float32 depth steps immediately below 1.0.
   let clearance = min(slope * 1.1920929e-7, halfPixel);
-  return select(0.0, max(params.settings.x, clearance), params.settings.x > 0.0);
+  return select(0.0, max(params.normalBias, clearance), params.normalBias > 0.0);
 }
 
 ${scattering ? scatterWGSL : ""}
@@ -351,8 +304,8 @@ const diffuseStride = ${grid.diffuse}i;
 const reflectionStride = ${grid.reflection}i;
 ${interleave ? interleavedPhaseWGSL : ""}
 fn gridPixel(cell: vec2i, size: vec2u, spacing: i32) -> vec2i {
-  ${interleave ? `let base = i32(params.history.w);
-  let phase = select(base, interleavedPhase(cell, base), params.history.z > 0.0);` : "let phase = i32(params.history.w);"}
+  ${interleave ? `let base = i32(params.phase);
+  let phase = select(base, interleavedPhase(cell, base), params.accumulates != 0u);` : "let phase = i32(params.phase);"}
   let offset = vec2i(phase & 1, phase >> 1u) * (spacing - 1);
   return min(cell * spacing + offset, vec2i(size) - 1);
 }

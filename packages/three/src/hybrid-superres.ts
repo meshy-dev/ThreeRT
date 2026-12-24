@@ -7,21 +7,30 @@
 import * as THREE from "three/webgpu";
 import { RenderGraph } from "./hybrid-graph.ts";
 import { Shader } from "./hybrid-shader.ts";
+import { f32, struct, vec2f, vec4f } from "./hybrid-struct.ts";
 
 /** Samples an output pixel can hold at rest. A longer memory converges further, and follows light more slowly. */
 const MEMORY = 14;
 
-const shader = new Shader("ThreeRT super resolution", /* wgsl */ `
-struct View {
-  size: vec2f, outputSize: vec2f,
-  jitter: vec2f, oldJitter: vec2f,
-  // The lens: x scale, y scale, x shift, y shift. Then the two terms of the depth.
+const View = struct("View", {
+  size: vec2f,
+  outputSize: vec2f,
+  jitter: vec2f,
+  oldJitter: vec2f,
+  /** The lens: x scale, y scale, x shift, y shift. */
   lens: vec4f,
-  depth: vec2f, reset: f32, pad: f32,
-  // Where a point of this view was in the previous one: its distance, and its clip coordinates.
-  old: vec4f, oldX: vec4f, oldY: vec4f,
-}
-@group(0) var<uniform> view: View;
+  depthScale: f32,
+  depthOffset: f32,
+  /** 1 without a past, -1 without the distances of one. */
+  reset: f32,
+  /** Where a point of this view was in the previous one: its distance, and its clip coordinates. */
+  old: vec4f,
+  oldX: vec4f,
+  oldY: vec4f,
+});
+
+const shader = new Shader("ThreeRT super resolution", /* wgsl */ `
+${View.wgsl}@group(0) var<uniform> view: View;
 @vertex fn corner(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
   return vec4f(vec2f(f32(i & 1u), f32(i >> 1u)) * 4.0 - 1.0, 0.0, 1.0);
 }
@@ -32,7 +41,7 @@ struct View {
 struct Surface { @location(0) motion: vec4f, @location(1) distance: f32 }
 // Either direction of the depth range. The far end of an endless one divides by zero.
 fn away(z: f32) -> f32 {
-  let d = view.depth.y / (z + view.depth.x);
+  let d = view.depthOffset / (z + view.depthScale);
   return select(1e6, d, d > 0.0 && d < 1e6);
 }
 @fragment fn surface(@builtin(position) at: vec4f) -> Surface {
@@ -207,8 +216,8 @@ export interface SuperResolutionInput {
 
 export class SuperResolution {
   private readonly graph: RenderGraph;
-  private readonly view: GPUBuffer;
-  private readonly params = new Float32Array(28);
+  private readonly buffer: GPUBuffer;
+  private readonly view = View.create();
   private readonly sampler: GPUSampler;
   private distances: GPUTexture[] = [];
   private histories: GPUTexture[] = [];
@@ -218,40 +227,42 @@ export class SuperResolution {
 
   constructor(device: GPUDevice) {
     this.graph = new RenderGraph(device);
-    this.view = device.createBuffer({ size: 112, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.buffer = device.createBuffer({ size: View.size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.sampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
   }
 
   render(input: SuperResolutionInput) {
-    const { graph, params: v, graph: { device } } = this, { color, output, camera, projection: { elements: p } } = input;
+    const { graph, view, graph: { device } } = this, { color, output, camera, projection: { elements: p } } = input;
     const resized = this.resize(input);
     const reset = input.reset || resized === "display" ? 1 : resized ? -1 : 0;
     const before = this.flip, now = this.flip ^= 1;
-    v[0] = color.width; v[1] = color.height;
-    v[2] = output.width; v[3] = output.height;
-    v[6] = v[4]; v[7] = v[5];
-    v[4] = input.dx; v[5] = input.dy;
-    const lens = v.slice(8, 12);
-    v[8] = p[0]!; v[9] = p[5]!; v[10] = p[8]!; v[11] = p[9]!;
-    v[12] = p[10]!; v[13] = p[14]!; v[14] = reset;
+    view.size.set([color.width, color.height]);
+    view.outputSize.set([output.width, output.height]);
+    view.oldJitter.set(view.jitter);
+    view.jitter.set([input.dx, input.dy]);
+    const [scaleX, scaleY, shiftX, shiftY] = view.lens;
+    view.lens.set([p[0]!, p[5]!, p[8]!, p[9]!]);
+    view.depthScale = p[10]!;
+    view.depthOffset = p[14]!;
+    view.reset = reset;
     // The previous view's axes, read from this one.
     const old = this.inverse.multiplyMatrices(this.previous, camera.matrixWorld).elements;
     for (let i = 0; i < 4; i++) {
-      v[16 + i] = -old[4 * i + 2]!;
-      v[20 + i] = lens[0]! * old[4 * i]! + lens[2]! * old[4 * i + 2]!;
-      v[24 + i] = lens[1]! * old[4 * i + 1]! + lens[3]! * old[4 * i + 2]!;
+      view.old[i] = -old[4 * i + 2]!;
+      view.oldX[i] = scaleX! * old[4 * i]! + shiftX! * old[4 * i + 2]!;
+      view.oldY[i] = scaleY! * old[4 * i + 1]! + shiftY! * old[4 * i + 2]!;
     }
     this.previous.copy(camera.matrixWorldInverse);
-    device.queue.writeBuffer(this.view, 0, v);
+    device.queue.writeBuffer(this.buffer, 0, View.bytes(view));
     graph.beginRecording(input.frame);
-    const view = graph.import("resolve settings", this.view);
+    const settings = graph.import("resolve settings", this.buffer);
     const motions = graph.createTexture({ name: "surface motion", width: color.width, height: color.height, format: "rgba16float" });
     graph.addBlit(shader.blit("corner", "surface", ["rgba16float", "r32float"], "ThreeRT surface motion"), {
-      view, depth: graph.import("depth", input.depth), velocity: graph.import("velocity", input.velocity),
+      view: settings, depth: graph.import("depth", input.depth), velocity: graph.import("velocity", input.velocity),
       before: graph.import("last distances", this.distances[before]!),
     }, motions, graph.import("distances", this.distances[now]!));
     graph.addBlit(shader.blit("corner", "resolve", [output.format, "rgba16float"]), {
-      view, scene: graph.import("rendered picture", color), motions, linear: this.sampler,
+      view: settings, scene: graph.import("rendered picture", color), motions, linear: this.sampler,
       history: graph.import("last samples", this.histories[before]!),
     }, graph.import("picture", output), graph.import("samples", this.histories[now]!));
     const encoder = device.createCommandEncoder();
@@ -279,6 +290,6 @@ export class SuperResolution {
     this.distances = [];
     this.histories = [];
     this.graph.dispose();
-    this.view.destroy();
+    this.buffer.destroy();
   }
 }

@@ -13,6 +13,7 @@ import type { RayScene } from "./three-compat.ts";
 import type { RayChunks } from "./hybrid-chunks.ts";
 import type { RenderGraph } from "./hybrid-graph.ts";
 import { Shader } from "./hybrid-shader.ts";
+import { f32, struct, u32, vec2u, vec3f } from "./hybrid-struct.ts";
 
 /** Triangles are marked and drawn in groups that follow each other in the index. */
 const GROUP = 1;
@@ -34,17 +35,29 @@ const MIN_TRIANGLES = 64;
 const SOLID = 1, FRONT = 2, BACK = 4, MIRRORED = 8, MOVING = 16, ID_SHIFT = 5;
 const CHUNK = 0x8000_0000;
 
+const View = struct("View", {
+  eye: vec3f,
+  near: f32,
+  /** The camera's axes, scaled by the lens. The jitter is part of the projection. */
+  right: vec3f,
+  far: f32,
+  up: vec3f,
+  /** Entries of a list, with the one for its length. */
+  capacity: u32,
+  ahead: vec3f,
+  meshes: u32,
+  size: vec2u,
+  /** Frames a group is kept. */
+  keep: u32,
+  /** The first slot of the chunks' members. */
+  members: u32,
+  /** The pixel of a group whose turn it is. */
+  phase: vec2u,
+});
+
 const shader = new Shader("ThreeRT visible triangles", /* wgsl */ `
 enable wgpu_ray_query;
-struct View {
-  eye: vec3f, near: f32,
-  right: vec3f, far: f32,
-  up: vec3f, capacity: u32,
-  ahead: vec3f, meshes: u32,
-  size: vec2u, keep: u32, members: u32,
-  phase: vec2u, pad: vec2u,
-}
-// First bit in the marks, first index in the pool or none, triangles. Marks,
+${View.wgsl}// First bit in the marks, first index in the pool or none, triangles. Marks,
 // lists and counts are of groups of ${GROUP} triangles.
 struct Mesh { marks: u32, pool: u32, triangles: u32, pad: u32 }
 @group(0) var scene: acceleration_structure;
@@ -223,9 +236,7 @@ export class VisibleTriangles {
   private marks: GPUBuffer[] = [];
   private flip = 0;
   private size = [0, 0];
-  private readonly view = new ArrayBuffer(96);
-  private readonly viewF = new Float32Array(this.view);
-  private readonly viewU = new Uint32Array(this.view);
+  private readonly view = View.create();
   private camera?: T.Camera;
   private readonly passes = new WeakMap<object, Pass>();
   private offset = 0;
@@ -341,27 +352,25 @@ export class VisibleTriangles {
     }
     if (width !== this.size[0] || height !== this.size[1]) this.resize(width, height);
     this.sendSlots();
-    const { projectionMatrix: { elements: p }, matrixWorld: { elements: w } } = lens, f = this.viewF, u = this.viewU;
-    // Rows of the camera's axes, scaled by the lens. The jitter is part of the projection.
+    const { projectionMatrix: { elements: p }, matrixWorld: { elements: w } } = lens, { view } = this;
     for (let i = 0; i < 3; i++) {
-      f[i] = w[12 + i];
-      f[4 + i] = w[i] / p[0];
-      f[8 + i] = w[4 + i] / p[5];
-      f[12 + i] = w[i] * p[8] / p[0] + w[4 + i] * p[9] / p[5] - w[8 + i];
+      view.eye[i] = w[12 + i];
+      view.right[i] = w[i] / p[0];
+      view.up[i] = w[4 + i] / p[5];
+      view.ahead[i] = w[i] * p[8] / p[0] + w[4 + i] * p[9] / p[5] - w[8 + i];
     }
-    f[3] = lens.near;
-    f[7] = lens.far;
-    u[11] = this.capacity;
-    u[15] = this.entries.size;
-    u[16] = width;
-    u[17] = height;
-    u[18] = KEEP;
-    u[19] = slots;
+    view.near = lens.near;
+    view.far = lens.far;
+    view.capacity = this.capacity;
+    view.meshes = this.entries.size;
+    view.size.set([width, height]);
+    view.keep = KEEP;
+    view.members = slots;
     const phase = this.frame % RATE;
-    u[20] = RATE > 2 ? +(phase === 1 || phase === 2) : phase;
-    u[21] = RATE > 2 ? +(phase === 1 || phase === 3) : 0;
-    buffers.view ??= device.createBuffer({ size: 96, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    device.queue.writeBuffer(buffers.view, 0, this.view);
+    view.phase[0] = RATE > 2 ? +(phase === 1 || phase === 2) : phase;
+    view.phase[1] = RATE > 2 ? +(phase === 1 || phase === 3) : 0;
+    buffers.view ??= device.createBuffer({ size: View.size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(buffers.view, 0, View.bytes(view));
     const origins = this.chunks?.table ?? (this.none ??= device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE }));
     const last = this.flip, now = this.flip ^= 1;
     graph.beginRecording(this.renderer.info.frame);

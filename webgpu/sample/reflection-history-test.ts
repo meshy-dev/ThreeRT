@@ -6,14 +6,13 @@ import { decodeNormal, reflectionGuide } from "../../packages/three/src/hybrid-g
 import { historyCoordinates, reflectionFootprint } from "../../packages/three/src/hybrid-history.ts";
 import { Shader, type Bindable } from "../../packages/three/src/hybrid-shader.ts";
 import { skyMotionWGSL } from "../../packages/three/src/hybrid-sky-motion.ts";
+import { ViewParams } from "../../packages/three/src/hybrid-view.ts";
 
 declare const __native: { sys: { exit(code: number): void } };
 
 const kernel = new Shader("reflection history check", `
-struct Params {
-  prevWorldFromClip: mat4x4f, jitter: vec4f, worldFromClip: mat4x4f, prevClipFromWorld: mat4x4f, eye: vec4f,
-}
-var<private> params: Params;
+${ViewParams.wgsl}
+var<private> params: ViewParams;
 @group(0) var oldGuide: texture_2d<u32>;
 @group(0) var previousSpecular: texture_2d<f32>;
 @group(0) var<storage,read_write> result: array<f32>;
@@ -30,7 +29,8 @@ fn red(q: vec2i, delta: vec2f) -> f32 {
 
 @compute @workgroup_size(1)
 fn check() {
-  params.jitter = vec4f(0.125,0.25,-0.125,-0.25);
+  params.jitter = vec2f(0.125,0.25);
+  params.previousJitter = vec2f(-0.125,-0.25);
   let motion = historyVelocity(vec2f(8.499,-8.501));
   let q = historyPixel(vec2i(16),vec2u(32),motion);
   result[0] = f32(q.x);
@@ -39,7 +39,7 @@ fn check() {
   // Infinite far plane, near = 1. World depth is -1 / (1 - z).
   let x = vec4f(0.125,0,0,0);
   let y = vec4f(0,0.0625,0,0);
-  params.prevWorldFromClip = mat4x4f(x,y,vec4f(0,0,0,-1),vec4f(0,0,-1,0));
+  params.previousWorldFromClip = mat4x4f(x,y,vec4f(0,0,0,-1),vec4f(0,0,-1,0));
   result[2] = red(vec2i(0,0),vec2f(0.49,0));
   result[3] = red(vec2i(0,1),vec2f(0.49,0));
   result[4] = red(vec2i(2,0),vec2f(0.49,0));
@@ -48,7 +48,7 @@ fn check() {
 
   // Orthographic view. A shift of 0.025 in device depth is 4 pixels
   // along Z, but still in the same plane with normal (4, 0, 1).
-  params.prevWorldFromClip = mat4x4f(x,y,vec4f(0,0,-10,0),vec4f(0,0,0,1));
+  params.previousWorldFromClip = mat4x4f(x,y,vec4f(0,0,-10,0),vec4f(0,0,0,1));
   result[7] = red(vec2i(0,0),vec2f(0.49,0));
   result[8] = red(vec2i(2,1),vec2f(0.49,0));
 
@@ -57,19 +57,23 @@ fn check() {
   let right = vec4f(1,0,0,0);
   let up = vec4f(0,1,0,0);
   let shift = vec4f(7,-3,5,6);
-  params.eye = vec4f(2,-3,4,1);
-  params.jitter = vec4f(0.25,-0.25,-0.25,0.25);
+  let eye = vec4f(2,-3,4,1);
+  params.eye = eye.xyz;
+  params.perspective = eye.w;
+  params.jitter = vec2f(0.25,-0.25);
+  params.previousJitter = vec2f(-0.25,0.25);
   let j = 0.5/9.0;
-  let origin = params.eye*0.25;
-  params.worldFromClip = mat4x4f(right,up,-params.eye,origin+vec4f(j,j,-1,0));
-  params.prevClipFromWorld = mat4x4f(right,up,vec4f(-j,-j,-1,-1),shift);
+  let origin = eye*0.25;
+  params.worldFromClip = mat4x4f(right,up,-eye,origin+vec4f(j,j,-1,0));
+  params.previousClipFromWorld = mat4x4f(right,up,vec4f(-j,-j,-1,-1),shift);
   let stationary = skyVelocity(vec2i(4),vec2u(9));
   result[9] = stationary.x;
   result[10] = stationary.y;
   // Turn left and up. The old coordinate moves left and up in image space.
-  params.jitter = vec4f(0);
+  params.jitter = vec2f(0);
+  params.previousJitter = vec2f(0);
   params.worldFromClip[3] = origin+vec4f(normalize(vec3f(-0.25,0.5,-1)),0);
-  params.prevClipFromWorld[2] = vec4f(0,0,-1,-1);
+  params.previousClipFromWorld[2] = vec4f(0,0,-1,-1);
   let rotated = skyVelocity(vec2i(4),vec2u(9));
   result[11] = rotated.x;
   result[12] = rotated.y;

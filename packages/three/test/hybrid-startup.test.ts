@@ -6,6 +6,7 @@ import { VisibilityPipelines, type Entry } from "../src/hybrid-pipelines.ts";
 import { HitTextures } from "../src/hybrid-surface.ts";
 import { BounceMaterials } from "../src/hybrid-bounce.ts";
 import { visibilityWGSL } from "../src/hybrid-visibility.ts";
+import { ViewParams } from "../src/hybrid-view.ts";
 
 Object.assign(globalThis, { GPUShaderStage: { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 } });
 /** A shader that has nothing but its name and its entry points. */
@@ -202,7 +203,7 @@ test("secondary filters change bindings without duplicating the material graph o
     const textures = hits.textures;
     const texture = new THREE.DataTexture(new Uint8Array([5, 6, 7, 255]), 1, 1);
     const step = () => {
-      hits.begin(new THREE.Scene(), new THREE.PerspectiveCamera(), new Float32Array(1024), 0);
+      hits.begin(new THREE.Scene(), new THREE.PerspectiveCamera(), ViewParams.create(), 0);
       assert.equal(textures.add(texture), 1);
       hits.assemble();
       textures.upload();
@@ -227,7 +228,7 @@ test("secondary filters change bindings without duplicating the material graph o
     assert.match(code, /textureSampleLevel\(image0, filter0/);
     const maps = Array.from({ length: 12 }, () => texture.clone());
     const variant = (n: number) => {
-      hits.begin(new THREE.Scene(), new THREE.PerspectiveCamera(), new Float32Array(1024), 0);
+      hits.begin(new THREE.Scene(), new THREE.PerspectiveCamera(), ViewParams.create(), 0);
       for (const t of maps.slice(0, n)) textures.add(t);
       hits.assemble();
       textures.upload();

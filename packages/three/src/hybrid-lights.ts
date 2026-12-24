@@ -3,6 +3,7 @@ import type { SunLight } from "three/addons/lights/SunLight.js";
 import type { RenderGraph } from "./hybrid-graph.ts";
 import { buildLightGrid, gridBytes, gridStride, placeGrid } from "./hybrid-light-grid.ts";
 import { Rows } from "./hybrid-surface.ts";
+import { Light, type ViewParams } from "./hybrid-view.ts";
 
 export type DirectLight = T.DirectionalLight | T.PointLight | T.SpotLight | SunLight;
 
@@ -62,8 +63,8 @@ export class ShadowLayers {
   }
 }
 
-// Scene lighting uses three SoA slots in Params. Material-local lighting
-// uses the same four vectors per light in a compact, variable-length list.
+// The lights with a shadow at the camera are in the parameters of the view. Every other
+// one is a row with the same four vectors, in a list of variable length.
 export class LightWriter {
   defaultRadius = 0.06;
   finiteLightSpecular = false;
@@ -89,27 +90,29 @@ export class LightWriter {
     this.position.setFromMatrixColumn(this.axes, 1).multiplyScalar(light.height * 0.5).toArray(data, at + 12);
   }
 
-  write(light: DirectLight, data: Float32Array, source: number, energy: number, falloff: number, spot: number) {
+  write(light: DirectLight, data: Light) {
     const pos = light.getWorldPosition(this.position);
     const distant = light instanceof T.DirectionalLight || isSun(light);
     if (light instanceof T.DirectionalLight) pos.sub(light.target.getWorldPosition(this.target));
     if (distant) pos.normalize();
-    pos.toArray(data,source);
-    data[source+3] = distant ? 0 : 1;
-    this.color.copy(light.color).multiplyScalar(light.intensity).toArray(data,energy);
-    data[energy+3] = light.castShadow && !light.shadow.shadowNode ? light.shadow.intensity : 0;
+    pos.toArray(data.position);
+    data.local = distant ? 0 : 1;
+    this.color.copy(light.color).multiplyScalar(light.intensity).toArray(data.color);
+    data.shadow = light.castShadow && !light.shadow.shadowNode ? light.shadow.intensity : 0;
+    data.range = data.decay = data.outerCone = data.innerCone = 0;
+    data.direction.fill(0);
     if (!distant) {
       // An endless range is the same as none.
-      data[falloff] = light.distance > 0 && light.distance < Infinity ? light.distance : 0;
-      data[falloff+1] = light.decay;
-      data[falloff+2] = -1;
+      data.range = light.distance > 0 && light.distance < Infinity ? light.distance : 0;
+      data.decay = light.decay;
+      data.outerCone = -1;
       if (light instanceof T.SpotLight) {
-        data[falloff+2] = Math.cos(light.angle);
-        data[falloff+3] = Math.cos(light.angle * (1 - light.penumbra));
-        pos.sub(light.target.getWorldPosition(this.target)).normalize().toArray(data,spot);
+        data.outerCone = Math.cos(light.angle);
+        data.innerCone = Math.cos(light.angle * (1 - light.penumbra));
+        pos.sub(light.target.getWorldPosition(this.target)).normalize().toArray(data.direction);
       }
     }
-    return sourceRadius(light, this.defaultRadius);
+    data.radius = sourceRadius(light, this.defaultRadius);
   }
 }
 
@@ -146,6 +149,8 @@ export class MaterialLights {
   private readonly position = new T.Vector3();
   private readonly color = new T.Color();
   private readonly row = new Float32Array(16);
+  /** The same row, of a direct light. */
+  private readonly light = Light.view(this.row.buffer);
   private readonly eye = new T.Vector3();
   private stale = true;
   private next = 1;
@@ -168,7 +173,7 @@ export class MaterialLights {
   // Reuse the three shadow-light uniforms and sky vectors when possible.
   // Otherwise the same list format handles all analytic scene lights, even
   // ones which contribute illumination without casting a primary shadow.
-  finishScene(selected: readonly T.Light[], params: Float32Array, camera: T.Camera) {
+  finishScene(selected: readonly T.Light[], params: ViewParams, camera: T.Camera) {
     // Material lists precede the scene list. Check this prefix before adding
     // scene rows, whose finite lights already have local invalidation.
     // Removing the last list can change the binding without writing a row.
@@ -188,7 +193,7 @@ export class MaterialLights {
       } else if (!selected.includes(light) || (light instanceof T.SpotLight && light.map)) {
         this.eye.setFromMatrixPosition(camera.matrixWorld);
         const list = this.pack(this.scene, this.eye);
-        params[55] = list.offset;
+        params.lightList = list.offset;
         this.row.fill(0);
         this.row[0] = list.offset;
         this.rows.set(0, this.row);
@@ -198,12 +203,15 @@ export class MaterialLights {
       }
     }
     if (sky) {
-      this.color.copy(sky.color).multiplyScalar(sky.intensity).toArray(params,52);
-      this.color.copy(sky.groundColor).multiplyScalar(sky.intensity).toArray(params,56);
-      sky.getWorldPosition(this.position).normalize().toArray(params,60);
+      this.color.copy(sky.color).multiplyScalar(sky.intensity).toArray(params.skyLight);
+      this.color.copy(sky.groundColor).multiplyScalar(sky.intensity).toArray(params.groundLight);
+      sky.getWorldPosition(this.position).normalize().toArray(params.skyDirection);
     }
-    params[52] += r; params[53] += g; params[54] += b;
-    params[56] += r; params[57] += g; params[58] += b;
+    for (const color of [params.skyLight, params.groundLight]) {
+      color[0] += r;
+      color[1] += g;
+      color[2] += b;
+    }
   }
 
   // A material can switch between two already packed lists without a row edit.
@@ -276,7 +284,7 @@ export class MaterialLights {
       } else if (isDirectLight(light)) {
         if (light.shadow.shadowNode) missing.push("light.shadow.shadowNode");
         if (light instanceof T.SpotLight && light.map) missing.push("SpotLight.map");
-        row[15] = this.writer.write(light,row,0,4,8,12);
+        this.writer.write(light,this.light);
         if (eye && row[3] === 1) {
           const away = Math.max(Math.abs(row[0]!-eye.x), Math.abs(row[1]!-eye.y), Math.abs(row[2]!-eye.z));
           reach = Math.max(reach, away + row[8]!);

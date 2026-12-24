@@ -8,16 +8,16 @@ import { resizeHistory } from "./hybrid-regrid.ts";
 import * as THREE from "three/webgpu";
 import { instanceIndex, uniform, vec4 } from "three/tsl";
 import { classifyHistory, historyCoordinates, reflectionHistory } from "./hybrid-history.ts";
-import { skyMotionControl } from "./hybrid-environment.ts";
 import { SkyHistory, skyMotionWGSL } from "./hybrid-sky-motion.ts";
 import { directPlan, type FramePlan } from "./hybrid-frame-plan.ts";
 import type { Handle, RenderGraph, Resources } from "./hybrid-graph.ts";
 import type { Kernel } from "./hybrid-shader.ts";
-import { historyControl, LightRegions, MotionRegions, regionFloats, regionStart, regionWGSL } from "./hybrid-relight.ts";
+import { LightRegions, MotionRegions, regionWGSL } from "./hybrid-relight.ts";
 import { LightHistory } from "./hybrid-light-history.ts";
 import { packNormal, packReceiver, unpackReceiver, zeroReflection } from "./hybrid-receiver.ts";
 import { Rows } from "./hybrid-surface.ts";
 import type { NativeWorld } from "./three-compat.ts";
+import type { ViewParams } from "./hybrid-view.ts";
 
 type Previous = {
   matrix?: THREE.Matrix4;
@@ -599,7 +599,7 @@ fn reproject(@builtin(global_invocation_id) gid: vec3u) {
   var age = 1u;
   var relit = false;
   var velocity = vec2f(0);
-  let hasMotion = params.historyValid.w > 0.0 && id > 0u;
+  let hasMotion = params.hasPreviousView != 0u && id > 0u;
   if (hasMotion) {
     let w = vec4f(unproject(px, size, z).xyz, 1.0);
     // A light switch can affect both sides of a subpixel edge. Test its
@@ -608,28 +608,28 @@ fn reproject(@builtin(global_invocation_id) gid: vec3u) {
     relit = localLimit == 1u;
     let pose = previousPose(px,w.xyz);
     let prevWorld = vec4f(dot(row.x,pose), dot(row.y,pose), dot(row.z,pose), 1.0);
-    let prevClip = params.prevClipFromWorld * prevWorld;
+    let prevClip = params.previousClipFromWorld * prevWorld;
     let prevNdc = prevClip.xyz / max(0.000001,prevClip.w);
     let prevPixel = (prevNdc.xy * vec2f(0.5,-0.5) + 0.5) * vec2f(size);
     velocity = historyVelocity(prevPixel - (vec2f(px) + 0.5));
-    if (params.history.y > 0.0 && prevClip.w > 0.0 && prevNdc.z >= 0.0 && prevNdc.z < 1.0 &&
+    if (params.hasHistory != 0u && prevClip.w > 0.0 && prevNdc.z >= 0.0 && prevNdc.z < 1.0 &&
         all(prevPixel >= vec2f(0)) && all(prevPixel < vec2f(size))) {
       let q = historyPixel(px,size,velocity);
       let prev = textureLoad(oldGuide, q, 0);
       let normal = decodeOct(unpack2x16snorm(prev.y));
       let uv = (vec2f(q) + 0.5) / vec2f(size);
-      let prevVisible = worldFromDepth(params.prevWorldFromClip, uv, bitcast<f32>(prev.x));
+      let prevVisible = worldFromDepth(params.previousWorldFromClip, uv, bitcast<f32>(prev.x));
       let delta = prevVisible.xyz / prevVisible.w - prevWorld.xyz;
       // Reject disocclusions in world units, measured along the old plane.
       let tolerance = max(0.0005, 1.75 * prevClip.w / f32(size.y));
       if (prev.z == id && dot(normal, decodeOct(attr.xy)) > 0.87 &&
           abs(dot(delta,normal)) < tolerance && length(delta) < tolerance * 10.0) {
         let previousAge = prev.w & 255u;
-        age = min(localLimit, min(previousAge + 1u, u32(abs(params.history.z))));
+        age = min(localLimit, min(previousAge + 1u, params.historyLimit));
         ${adaptive ? `// Geometry may still match after a local lighting reset. Only trust the
         // old budget when the lighting accumulator can use the same history.
         if (age > 1u && all(px == sourcePixel(px/stride,size))) {
-          let dir = normalize(params.eye.xyz-w.xyz*params.eye.w);
+          let dir = normalize(params.eye-w.xyz*params.perspective);
           ${guide ? `let lobe = resolvedLobe(surface,vec4f(decodeOct(attr.xy),row.info.y));
           let info = vec4f(row.info.x,lobe.w,row.info.zw);
           flags = budgetFlags(q,length(velocity),info,dot(dir,lobe.xyz),select(-1.0,surface.w,surface.z >= 0.0),previousAge >= 2u);
@@ -638,13 +638,13 @@ fn reproject(@builtin(global_invocation_id) gid: vec3u) {
         }` : ""}
       }
     }
-  } else if (z == 1.0 && params.skyMotion > 0.0) {
+  } else if (z == 1.0 && params.skyMoves != 0u) {
     // Only supply motion to reconstruction. Keep ID zero and age one
     // so the background cannot inherit a receiver's lighting or color.
     velocity = skyVelocity(px,size);
   }
   ${adaptive && bounce ? `// Diffuse rays light the widest lobe too. Without them it needs its own.
-  if (params.bounce.x > 0.0 && (row.skipReflection${guide ? " || (surface.z >= 0.0 && surface.w < 0.0)" : ""})) { flags |= SKIP_REFLECTION; }` : ""}
+  if (params.diffuseRays > 0u && (row.skipReflection${guide ? " || (surface.z >= 0.0 && surface.w < 0.0)" : ""})) { flags |= SKIP_REFLECTION; }` : ""}
   textureStore(newGuide, px, vec4u(bitcast<u32>(z), pack2x16snorm(attr.xy), id, age${guide ? " | tag" : ""}));
   // Zero marks a hard shading change for native reconstruction. Like age
   // one it has no lighting history. Keep the new guide's actual age above.
@@ -693,7 +693,7 @@ fn bounded(image: texture_2d<f32>, previous: texture_2d<f32>, p: vec2i, q: vec2i
   }` : ""}
   let difference = value.rgb-filtered.rgb;
   let contrast = dot(difference,difference);
-  let reactiveWeight = max(sharp, select(0.0, 1.0, params.relight.y > 0.0 || params.relight.x > 0.0));
+  let reactiveWeight = max(sharp, select(0.0, 1.0, params.lightChanged != 0u || params.regionCount > 0u));
   let reactive = reactiveWeight > 0.0 && (contrast > 1e-5 || (masks && value.a != filtered.a));
   var change = vec4f(0.0);${independent ? `
   var projectedSquare = 0.0;
@@ -763,7 +763,7 @@ fn bounded(image: texture_2d<f32>, previous: texture_2d<f32>, p: vec2i, q: vec2i
   // signed shift, with an independent footprint and scale per channel.
   if (masks) {
     // A reassigned channel has no history. AO and unchanged lights survive.
-    let maskWeight = min(vec4f(weight),vec4f(params.historyValid.xyz,1.0));
+    let maskWeight = min(vec4f(weight),vec4f(params.shadowHistory,1.0));
     if (!reactive) { return mix(value,old,maskWeight); }
     let shift = max(vec4f(0),sign(value-filtered)*change*0.25);
     let magnitude = vec4f(0.05)+max(abs(value),abs(filtered))+select(0.20,0.48,signalStride==2)*(hi-lo);
@@ -811,7 +811,7 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3u) {
   let v = textureLoad(velocity,p,0);
   let q = historyPixel(p,size,v.xy);
   let speed = length(v.xy);
-  let weight = select(0.0, min(1.0 - 1.0/max(1.0,v.z), 0.94), params.history.z > 0.0);
+  let weight = select(0.0, min(1.0 - 1.0/max(1.0,v.z), 0.94), params.accumulates != 0u);
   textureStore(visibility,p,bounded(raw,previousMask,p,q,textureLoad(previousMask,q,0),
     weight,0.025,0.0,0.0,false,MASK_SIGNAL,shadowStride));
   ${interleavedGI ? bounceHistoryWGSL : ""}
@@ -820,7 +820,7 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3u) {
   let stable = 1.0 - smoothstep(0.2,5.0,speed);
   ${probes ? `// Light from the probes is a plain average of ten frames. Without any, the history counts for more.
   let taken = textureLoad(diffuseIn,p,0);
-  let frames = select(0.0, min(max(v.z,1.0)-1.0,10.0), params.history.z > 0.0);
+  let frames = select(0.0, min(max(v.z,1.0)-1.0,10.0), params.accumulates != 0u);
   let part = 1.0/(1.0+frames*select(1.0,4.0,taken.r < 0.0));
   let diffuse = vec4f(mix(textureLoad(previousDiffuse,q,0).rgb,max(taken.rgb,vec3f(0)),part),taken.a);` : `let diffuse = bounded(diffuseIn,previousDiffuse,p,q,textureLoad(previousDiffuse,q,0),
     weight,0.015,stable,0.0,${filterIrradiance},DIFFUSE_SIGNAL,diffuseStride);`}
@@ -890,6 +890,8 @@ export class TemporalFilter {
   private target?: THREE.RenderTarget | null;
   readonly lighting = new LightHistory();
   readonly regions = new LightRegions();
+  /** How many regions of the frame are of moving surfaces. */
+  movingRegions = 0;
   private projectionScale = 1;
   private parity = 0;
   private frame = 0;
@@ -943,14 +945,13 @@ export class TemporalFilter {
     return this.scene === scene && this.camera === camera;
   }
 
-  prepare(params: Float32Array, scene: THREE.Scene, camera: THREE.Camera, target: THREE.RenderTarget | null, lights: THREE.Light[], sceneLights?: readonly THREE.Light[], emission = false, sky?: THREE.Texture, plan = directPlan, source = "rays") {
+  prepare(params: ViewParams, scene: THREE.Scene, camera: THREE.Camera, target: THREE.RenderTarget | null, lights: THREE.Light[], sceneLights?: readonly THREE.Light[], emission = false, sky?: THREE.Texture, plan = directPlan, source = "rays") {
     // Local light regions feed the motion guides even when a provider
     // owns the denoised image.
-    const scoped = params.length >= regionStart + regionFloats;
-    const regions = scoped ? this.regions : undefined;
-    const overflow = regions?.update(params,sceneLights ?? lights,this.lighting.writer,emission);
-    const cut = this.lighting.update(params, scene, lights, sceneLights, regions) || overflow || (!scoped && emission);
-    if (scoped) this.motion.bounds.append(params,params[regionStart]);
+    const { regions } = this;
+    const overflow = regions.update(params,sceneLights ?? lights,this.lighting.writer,emission);
+    const cut = this.lighting.update(params, scene, lights, sceneLights, regions) || overflow;
+    this.movingRegions = this.motion.bounds.append(params);
     camera.getWorldPosition(this.position);
     camera.getWorldQuaternion(this.current);
     const scale = camera.projectionMatrix.elements[5]!;
@@ -973,33 +974,33 @@ export class TemporalFilter {
       // After a full reset the receiver's own age already does the same.
       const age = this.shadowAges[i] = kept ? Math.min(this.shadowAges[i]! + 1, this.limit)
         : this.historyFrames > 0 ? 0 : this.limit;
-      params[historyControl+i] = !kept ? 0 : age < this.limit ? age / (age + 1) : 1;
+      params.shadowHistory[i] = !kept ? 0 : age < this.limit ? age / (age + 1) : 1;
       this.shadowIds[i] = id;
     }
     // A radiance change doesn't invalidate geometric motion.
     const frame = this.frame++;
-    params[historyControl+3] = Number(this.hasPreviousView);
+    params.hasPreviousView = Number(this.hasPreviousView);
     const stableSky = this.sky.update(scene, this.motion.hasBundle ? undefined : sky);
-    params[skyMotionControl] = Number(this.hasPreviousView && stableSky && !this.rotation.equals(this.current));
+    params.skyMoves = Number(this.hasPreviousView && stableSky && !this.rotation.equals(this.current));
     this.camera = camera;
     this.target = target;
     this.scene = scene;
     this.eye.copy(this.position);
     this.rotation.copy(this.current);
     this.projectionScale = scale;
-    this.vp.toArray(params, 112);
-    this.worldFromClip.toArray(params, 128);
+    this.vp.toArray(params.previousClipFromWorld);
+    this.worldFromClip.toArray(params.previousWorldFromClip);
     this.vp.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
-    this.worldFromClip.fromArray(params, 0);
+    this.worldFromClip.fromArray(params.worldFromClip);
     // Rotate samples and visit all four half-resolution sub-pixels.
-    params[31] = this.accumulateLighting ? frame % 65536 : 0;
-    params[145] = this.historyFrames > 0 ? 1 : 0;
-    // Negative means guides are available without our lighting accumulation.
-    params[146] = made ? this.limit : -this.limit;
-    params.set(plan.jitter, 148);
-    this.previousJitter.toArray(params, 150);
+    params.frame = this.accumulateLighting ? frame % 65536 : 0;
+    params.hasHistory = Number(this.historyFrames > 0);
+    params.historyLimit = this.limit;
+    params.accumulates = Number(!!made);
+    params.jitter.set(plan.jitter);
+    this.previousJitter.toArray(params.previousJitter);
     this.previousJitter.set(...plan.jitter);
-    params[147] = this.accumulateLighting ? [0, 3, 1, 2][frame % 4]! : 0;
+    params.phase = this.accumulateLighting ? [0, 3, 1, 2][frame % 4]! : 0;
     this.historyFrames = Math.min(this.historyFrames + 1, this.limit);
     return this.historyFrames;
   }

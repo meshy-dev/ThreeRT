@@ -8,6 +8,7 @@ import { normalTarget, surfaceLayout } from "../src/hybrid-gbuffer.ts";
 import { TemporalFilter } from "../src/hybrid-temporal.ts";
 import type { RenderGraph } from "../src/hybrid-graph.ts";
 import { ViewBudget, ViewTimer, primarySize } from "../src/hybrid-resolution.ts";
+import { ViewParams } from "../src/hybrid-view.ts";
 
 test("screen percentage rounds odd dimensions up and observes an absolute pixel ceiling", () => {
   assert.deepEqual(primarySize(641,401,0.5), [321,201]);
@@ -157,7 +158,7 @@ test("a budget step transfers valid history but cuts and output resizes restart 
   const temporal = new TemporalFilter({} as GPUDevice, 12);
   const stats = emptyStats();
   const scene = new THREE.Scene();
-  const params = new Float32Array(256);
+  const params = ViewParams.create();
   const frame = () => {
     // A frame that is planned but not drawn changes nothing for the next.
     pass.plan(camera,stats);
@@ -282,7 +283,7 @@ test("a joint provider that gives up leaves the view moving but no light to blen
   Object.assign(pass, { upscale: { resolve() {}, dispose() {} } });
   const temporal = new TemporalFilter({} as GPUDevice, 12);
   const scene = new THREE.Scene();
-  const params = new Float32Array(256);
+  const params = ViewParams.create();
   const frame = () => {
     const stats = emptyStats();
     const plan = pass.plan(camera, stats);
@@ -290,7 +291,7 @@ test("a joint provider that gives up leaves the view moving but no light to blen
       stats.historyFrames = temporal.prepare(params, scene, camera, null, [], undefined, false, undefined, plan);
       return gbuffer;
     }, false);
-    return [plan.joint, stats.historyFrames, params[145], stats.upscaler, temporal.hasPreviousView];
+    return [plan.joint, stats.historyFrames, params.hasHistory, stats.upscaler, temporal.hasPreviousView];
   };
   frame();
   assert.deepEqual(frame(), [true, 2, 1, "dlss-rr", true]);

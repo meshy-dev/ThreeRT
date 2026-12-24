@@ -33,7 +33,7 @@ fn groupRayPhases(thread: vec3u, size: vec2u) -> vec3u {
 // a grid at half the size has. Smooth lobes keep all of theirs.
 export const reflectionLimitWGSL = (probes = false) => /* wgsl */ `
 fn reflectionLimit(count: u32, width: f32) -> u32 {
-${probes ? "  if (width >= 0.4) { return 0u; }" : "  if (params.bounce.x == 0.0 || params.history.z <= 0.0) { return count; }"}
+${probes ? "  if (width >= 0.4) { return 0u; }" : "  if (params.diffuseRays == 0u || params.accumulates == 0u) { return count; }"}
   return u32(ceil(f32(count) * mix(1.0, 0.25, saturate((width - 0.3) * 10.0))));
 }
 `;
@@ -54,7 +54,7 @@ fn emitterPoint(cell: vec2u) -> vec2f {
 }
 `,
     budgets: `
-    let ceilings = vec3u(u32(params.sampling.z), u32(params.bounce.x), u32(params.bounce.y));
+    let ceilings = vec3u(params.occlusionSamples, params.diffuseRays, params.reflectionRays);
     ${width ? "var" : "let"} limits = ${mixed ? "select(vec3u(0), ceilings, vec3<bool>(traceShadow, traceDiffuse, traceReflection))" : "ceilings"};
     let allowed = limits.z;
     ${width ? `limits.z = reflectionLimit(limits.z, ${width});` : ""}
@@ -73,7 +73,7 @@ fn emitterPoint(cell: vec2u) -> vec2f {
     ${record("reflectionLimit","limits.z")}
     ${record("singleReflection","select(0u,1u,counts.z == 1u)")}
     ${record("fullReflection","select(0u,1u,counts.z > 0u && counts.z == limits.z)")}`,
-    shadow: `let ceiling = select(u32(params.sampling.y), 1u, radius == 0.0);
+    shadow: `let ceiling = select(params.shadowSamples, 1u, radius == 0.0);
   let count = ${adaptive ? "shadowCount(ceiling, flags, lightIndex)" : "ceiling"};
   ${record("shadowRays","count")}
   ${record("shadowLimit","ceiling")}`,
@@ -85,7 +85,7 @@ fn emitterPoint(cell: vec2u) -> vec2f {
 // The sequence advances even when the per-cell sample count changes.
 const progressiveSequence = /* wgsl */ `
 fn progressivePoint(i: u32, count: u32, cell: vec2u, stream: u32) -> vec2f {
-  let shift = sobol_pair(u32(params.radii.w), hash_hp(stream * 0x9e3779b9u));
+  let shift = sobol_pair(params.frame, hash_hp(stream * 0x9e3779b9u));
   let p = vec2f(cell);
   let offsets = fract(52.982 * fract(vec2f(dot(p,vec2f(0.00583715,-0.06711056)), dot(p,vec2f(0.06711056,0.00583715)))));
   let sample = fract(shift + offsets);

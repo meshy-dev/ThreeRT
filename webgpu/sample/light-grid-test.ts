@@ -5,6 +5,7 @@ import { RenderGraph } from "../../packages/three/src/hybrid-graph.ts";
 import { lightWalkWGSL } from "../../packages/three/src/hybrid-light-grid.ts";
 import { lightListsWGSL, MaterialLights } from "../../packages/three/src/hybrid-lights.ts";
 import { Shader } from "../../packages/three/src/hybrid-shader.ts";
+import { ViewParams } from "../../packages/three/src/hybrid-view.ts";
 import { localFalloff } from "../../packages/three/src/hybrid-volumes.ts";
 
 declare const __threertGpuCanvas: HTMLCanvasElement;
@@ -79,7 +80,7 @@ async function check(device: GPUDevice, scene: Scene) {
   const camera = new T.PerspectiveCamera();
   camera.position.copy(scene.eye);
   camera.updateMatrixWorld();
-  const params = new Float32Array(64);
+  const params = ViewParams.create();
   lists.begin();
   lists.scene.push(...sceneLights(scene));
   lists.finishScene([], params, camera);
@@ -92,7 +93,7 @@ async function check(device: GPUDevice, scene: Scene) {
     const size = [0.02, 0.3, 1, 20][i % 4]! * scene.size;
     const p = [spread(size), spread(size) * 0.3, spread(size)].map((v, k) => v + ((i % 4 < 2 ? scene.eye : scene.center)?.getComponent(k) ?? 0));
     data.set(i % 16 < 4 ? p.map(v => Math.round(v * 2) / 2) : p, 4 * i);
-    data[4 * i + 3] = params[55]!;
+    data[4 * i + 3] = params.lightList;
   }
   const { STORAGE, COPY_DST, COPY_SRC, MAP_READ } = GPUBufferUsage;
   const input = device.createBuffer({ size: data.byteLength, usage: STORAGE | COPY_DST });
