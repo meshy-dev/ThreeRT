@@ -8,6 +8,7 @@ import { messageFile, type AssetState, type Clicked, type TestRun, type ToGame, 
 import type { Reply } from "./claude.ts";
 import type { LiveBuild, LivePage } from "./build.ts";
 import { PageLine } from "./page.ts";
+import { newClick, spotsOf, type Ask, type Reply as Said, type Round } from "../asset/asks.ts";
 import type { Place, Plan, Step } from "../asset/plan.ts";
 import { stamp, Store, writeWhole } from "../asset/store.ts";
 
@@ -15,15 +16,19 @@ import { stamp, Store, writeWhole } from "../asset/store.ts";
 export interface NoteWriter {
   /** An object was clicked: whatever can be prepared for its first note can start now. */
   prepare?(): void;
-  plan(ask: { store: Store; key: string; note: string; place: Place; clicked?: Clicked; /** A JPEG of the object. */ picture?: Uint8Array }, on?: (stage: string) => void,
+  plan(ask: { store: Store; key: string; note: string; place: Place; clicked?: Clicked; /** A JPEG of the object. */ picture?: Uint8Array;
+    /** What the model has asked the player about this note, and their answers. Absent: nobody is there who could answer. */ rounds?: Round[] }, on?: (stage: string) => void,
     /** Gets a plan that has passed the check, before its sliders are known. The full answer follows. */
     early?: (plan: Plan, said: string) => void): Promise<Answer>;
   close(): void;
 }
-export interface Answer { plan: Plan; said?: string; check(plan: Plan): void; repaired: boolean; /** Why the first plan was refused. */ refused?: string; reply?: Reply; ms: Record<string, number> }
+/** `ask`: the model needs this from the player first. The plan is empty then. */
+export interface Answer { plan: Plan; ask?: Ask; said?: string; check(plan: Plan): void; repaired: boolean; /** Why the first plan was refused. */ refused?: string; reply?: Reply; ms: Record<string, number> }
 
 /** One note's way, all on the same clock: milliseconds after the note was sent (the click comes before). */
-export interface Timing { note: string; key: string; ok: boolean; click: number; described: number; /** The operations are known. */ reply: number; /** The whole answer is there. */ answered: number; applied: number; frame: number; saved: number; build: number; repaired: boolean }
+export interface Timing { note: string; key: string; ok: boolean; click: number; described: number; /** The operations are known. */ reply: number; /** The whole answer is there. */ answered: number; applied: number; frame: number; saved: number; build: number; repaired: boolean; /** How many questions the player has answered first. The clock then starts at the last answer. */ rounds: number }
+/** The page that a note came from is gone. */
+class Gone extends Error {}
 
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const epoch = () => performance.timeOrigin + performance.now();
@@ -49,6 +54,8 @@ export class Session extends EventEmitter {
   private test?: TestRun;
   private asks = 0;
   private readonly answers = new Map<number, { done(v: unknown): void; fail(e: Error): void }>();
+  /** The questions that wait for the player, by their notes. */
+  private readonly asked = new Map<number, { done(v: Said | undefined): void; fail(e: Error): void }>();
   private readonly queues = new Map<string, Promise<void>>();
   private readonly times = new Map<number, Partial<Timing> & { at: number }>();
   private readonly timings: Timing[] = [];
@@ -103,6 +110,7 @@ export class Session extends EventEmitter {
         rmSync(owner, { force: true });
         for (const a of this.answers.values()) a.fail(new Error("The game has ended"));
         this.answers.clear();
+        this.drop("The game has ended");
         fail(new Error(`The game ended with code ${code} before it was ready.\n${this.log.slice(-12).join("\n")}`));
         this.emit("exit", code);
       }));
@@ -129,11 +137,15 @@ export class Session extends EventEmitter {
   private hello(): ToGame {
     // Whatever the page before it still waited for is gone.
     for (const a of this.answers.values()) a.fail(new Error("The game has been opened again"));
+    this.drop("the game has been opened again");
     for (const known of [this.answers, this.fresh, this.refusals, this.times, this.given, this.lost]) known.clear();
     const { keys, problems } = this.store.edited(), lines = problems.map(p => p.message);
     const assets = keys.flatMap(k => { try { return [this.state(k, m => lines.push(m))]; } catch (e) { lines.push((e as Error).message); return []; } });
     return { t: "hello", assets, test: this.test, ...(lines.length ? { problems: lines } : {}) };
   }
+
+  /** Nobody will answer these any more. */
+  private drop(why: string) { for (const a of this.asked.values()) a.fail(new Gone(why)); this.asked.clear(); }
 
   get pid() { return this.child?.pid; }
 
@@ -214,6 +226,7 @@ export class Session extends EventEmitter {
       case "set": store.set(m.key, m.step, m.param, m.value); this.answer(m.key, { from: "set" }); this.export(m.key); return;
       case "undo": case "redo": store.move(m.key, m.t === "undo" ? -1 : 1); this.answer(m.key, { from: m.t }); this.export(m.key); return;
       case "note": this.enqueue(m); return;
+      case "answer": { const a = this.asked.get(m.note); this.asked.delete(m.note); a?.done(m.reply); return; }
       case "refused": {
         const made = m.note === undefined ? undefined : this.fresh.get(m.note);
         // Only what a note has just made is taken back. Saved edits stay, whatever the game says about them.
@@ -250,38 +263,67 @@ export class Session extends EventEmitter {
   private enqueue(m: ToTool & { t: "note" }) {
     const before = this.queues.get(m.key) ?? Promise.resolve();
     if (this.queues.has(m.key)) this.send({ t: "status", note: m.note, text: "Waiting for the note before it…" });
-    const job = before.then(() => this.note(m)).catch(e => { this.send({ t: "failed", note: m.note, message: (e as Error).message }); this.emit("noted", { note: m.note, error: (e as Error).message }); });
+    const job = before.then(() => this.note(m)).catch(e => { this.send(e instanceof Gone ? { t: "failed", message: `“${m.text}” was given up: ${e.message}.` } : { t: "failed", note: m.note, message: (e as Error).message }); this.emit("noted", { note: m.note, error: (e as Error).message }); });
     this.queues.set(m.key, job);
     void job.then(() => { if (this.queues.get(m.key) === job) this.queues.delete(m.key); });
   }
 
+  /** Hands the game back to the player with a question. Undefined: they have given the note up. */
+  private ask(note: number, ask: Ask): Promise<Said | undefined> {
+    return new Promise((done, fail) => { this.asked.set(note, { done, fail }); this.send({ t: "ask", note, ask }); });
+  }
+
+  /** One note, however often the model and the player take turns: nothing changes before the model has all it needs, and
+   *  then it is one version, which one undo takes back. */
   private async note(m: ToTool & { t: "note" }) {
     if (!this.writer) throw new Error("No LLM is connected, so notes can't be read. Sliders, undo and the command line still work.");
     const t: Partial<Timing> & { at: number } = { at: m.at, note: m.text, key: m.key, click: m.clickAt - m.at };
     this.times.set(m.note, t);
     this.send({ t: "status", note: m.note, text: "Thinking…" });
+    const rounds: Round[] = [];
+    let { place, clicked } = m;
     const show = (plan: Plan, said?: string) => {
-      const done = this.store.apply(m.key, plan, m.place, "note", m.text);
+      const done = this.store.apply(m.key, plan, place, "note", m.text);
       if (done.changed) this.fresh.set(m.note, { key: m.key, version: done.version });
       this.answer(m.key, { note: m.note, said, cannot: plan.cannot, warnings: done.warnings.map(w => w.message) });
-      if (done.changed) { this.export(m.key); t.saved = epoch() - m.at; }
+      if (done.changed) { this.export(m.key); t.saved = epoch() - t.at; }
       return done;
     };
     let first: { plan: Plan; done: ReturnType<typeof show> } | undefined, answer: Answer;
-    try {
-      answer = await this.writer.plan({ store: this.store, key: m.key, note: m.text, place: m.place, clicked: m.clicked }, stage => {
-        if (stage === "described") t.described = epoch() - m.at;
-      }, (plan, said) => {
-        t.reply = epoch() - m.at;
-        // What goes wrong here goes wrong again with the whole answer, and is reported then.
-        try { first = { plan, done: show({ ...plan, sliders: [] }, said) }; } catch { /* see above */ }
-      });
-    } catch (e) {
-      // The edit is on screen. That its sliders never came is no reason to take it back.
-      if (!first?.done.changed) throw e;
-      answer = { plan: first.plan, check() {}, repaired: false, ms: {} };
+    for (;;) {
+      try {
+        answer = await this.writer.plan({ store: this.store, key: m.key, note: m.text, place, clicked, rounds }, stage => {
+          if (stage === "described") t.described = epoch() - t.at;
+        }, (plan, said) => {
+          t.reply = epoch() - t.at;
+          // What goes wrong here goes wrong again with the whole answer, and is reported then.
+          try { first = { plan, done: show({ ...plan, sliders: [] }, said) }; } catch { /* see above */ }
+        });
+      } catch (e) {
+        // The edit is on screen. That its sliders never came is no reason to take it back.
+        if (!first?.done.changed) throw e;
+        answer = { plan: first.plan, check() {}, repaired: false, ms: {} };
+      }
+      if (!answer.ask) break;
+      // The question came after some operations. They come again with the rest.
+      if (first?.done.changed) { this.store.drop(m.key, first.done.version); this.answer(m.key, {}); }
+      first = undefined;
+      const reply = await this.ask(m.note, answer.ask);
+      if (!reply) {
+        this.times.delete(m.note);
+        this.answer(m.key, { note: m.note, said: "Given up. Nothing was changed." });
+        this.emit("noted", { note: m.note, answer, rounds, given: true });
+        return;
+      }
+      rounds.push({ ask: answer.ask, reply });
+      const bit = newClick(rounds);
+      place = { ...m.place, spots: spotsOf(rounds), ...(bit ? { at: bit.at, facing: bit.facing } : {}) };
+      if (bit) clicked = { ...m.clicked, part: bit.name, facing: bit.side, height: bit.height };
+      t.at = epoch();
+      this.send({ t: "status", note: m.note, text: "Thinking…" });
     }
-    t.answered = epoch() - m.at;
+    t.rounds = rounds.length;
+    t.answered = epoch() - t.at;
     t.reply ??= t.answered;
     t.repaired = answer.repaired;
     // The operations are in the list already. If they were undone or built on since, that stands.
@@ -298,7 +340,7 @@ export class Session extends EventEmitter {
       done = show(answer.plan, answer.said);
     }
     if (!done.changed) this.times.delete(m.note); else this.finish(m.note);
-    this.emit("noted", { note: m.note, answer, done });
+    this.emit("noted", { note: m.note, answer, done, rounds });
   }
 
   private finish(note: number) {

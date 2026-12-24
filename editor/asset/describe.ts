@@ -1,7 +1,7 @@
 // An asset in a few lines, for an LLM or a person: parts with sizes and materials, what has been edited, what was
 // clicked. Everything is measured from the mesh in code, so it costs no model call.
 import { Body, linearToHex, type Model, type Part, type Vec3 } from "./model.ts";
-import { applies, evaluate, type Place, type Step } from "./plan.ts";
+import { OBJECT, applies, evaluate, seen, shapes, type Place, type Step } from "./plan.ts";
 import { OPERATIONS } from "./ops.ts";
 import { partsIn } from "./parts.ts";
 import type { Clicked } from "../game/messages.ts";
@@ -69,8 +69,15 @@ export function describe(opts: { name: string; source: Model; steps: Step[]; pla
   }
   if (some.length < shown.length) lines.push(`- and ${shown.length - some.length} more parts`);
   if (clicked) lines.push(`Clicked: ${clicked.part ?? "it"}, on ${clicked.facing === "top" ? "a surface facing up" : clicked.facing === "bottom" ? "the underside" : "the side"}, ${clicked.height * 100 | 0}% of the way up`);
+  if (clicked?.things) lines.push("Can move as one: " + clicked.things.map(t => `${t.name} = ${t.label || (t.name === OBJECT ? name : "")}${t.meshes > 1 ? ` (${t.meshes} meshes together)` : ""}, ${t.size.map(v => v + " m").join(" × ")}`.replace("= ,", "=")).join("; "));
   lines.push(mine.length ? "Edits so far, in order:" : "Edits so far: none");
   for (const s of mine) {
+    if (!shapes(s)) {
+      // As the player sees it from where they are now.
+      const { thing } = s, what = thing && Object.entries(place.things ?? {}).find(([, t]) => t.part === thing.part && t.up === thing.up && t.nth === thing.nth)?.[0];
+      lines.push("- " + JSON.stringify({ ...writeStep(place.sight ? seen(s, place.sight) : s), ...(what && what !== OBJECT ? { what } : {}) }) + (thing && place.things && !what ? " (of another thing than the ones that can move now)" : ""));
+      continue;
+    }
     const shaped = [...new Set((s.file ? partsIn(s.file) : []).filter(t => t.shape).map(t => t.part))].join(", ");
     lines.push("- " + JSON.stringify(writeStep(s)) + (shaped ? ` (a new shape of ${shaped} from another program. The steps before it don't show on that any more: add a new step instead of changing one of them)` : ""));
   }

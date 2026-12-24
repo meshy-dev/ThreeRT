@@ -8,7 +8,8 @@ import { beforeSliders, Claude, LimitError, Recorded } from "../tool/claude.ts";
 import { describe } from "../asset/describe.ts";
 import { answerSchema, DEFAULT, noteWriter, readAnswer, summary, systemPrompt, type Style } from "../tool/llm.ts";
 import { OPERATIONS } from "../asset/ops.ts";
-import { applyPlan, PLANNED } from "../asset/plan.ts";
+import { ASKS, ROUNDS, spotsOf, type Reply, type Round } from "../asset/asks.ts";
+import { applyPlan, PLANNED, type Place } from "../asset/plan.ts";
 import { Store } from "../asset/store.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "edit-llm-"));
@@ -16,6 +17,14 @@ cpSync(join(import.meta.dirname, "../sample/rock-yard/assets"), join(dir, "asset
 after(() => rmSync(dir, { recursive: true, force: true }));
 const store = new Store(dir), key = "assets/lantern.glb", place = { up: [0, 1, 0] as [number, number, number], at: [0, 1, 0.05] as [number, number, number], facing: [0, 0, 1] as [number, number, number] };
 const ask = (replies: unknown[], style?: Partial<Style>) => noteWriter({ use: new Recorded({ "make it red": replies }), style }).plan({ store, key, note: "make it red", place });
+
+const OVER_THERE: Round = { ask: { for: "place", say: "Click the spot." }, reply: { spot: { on: "the floor", facing: "up", from: { right: 2, away: 1, up: 0 }, moves: { object: [2, 0, -1] } } } };
+/** One note after these rounds with the player. */
+const asked = (replies: unknown[], rounds: Round[] | undefined, more: Partial<Place> = {}) => {
+  const use = new Recorded({ ["put it over there" + (rounds?.length ? ` +${rounds.length}` : "")]: replies }), heard: string[] = [], { open } = use;
+  use.open = () => { const talk = open.call(use), { ask } = talk; talk.ask = (content, part) => { heard.push(String(content)); return ask.call(talk, content, part); }; return talk; };
+  return { heard, answer: noteWriter({ use }).plan({ store, key, note: "put it over there", place: { ...place, spots: spotsOf(rounds ?? []), ...more }, rounds }) };
+};
 
 test("a good answer needs one call", async () => {
   const a = await ask([{ add: [{ op: "recolor", color: "#cc2211" }], sliders: [{ step: "1", param: "amount", label: "Red" }] }]);
@@ -97,11 +106,13 @@ test("the instructions hold every operation and value, and their examples pass t
     const style: Style = { ...DEFAULT, format, sliders }, text = systemPrompt(style);
     for (const op of PLANNED) { assert.ok(text.includes(`- ${op}`)); for (const p of Object.keys(OPERATIONS[op].params)) assert.ok(text.includes(p + ":")); }
     assert.equal(text.includes("sliders"), sliders === "model");
-    const plans = text.split("\nExamples:\n")[1].split("\n").filter(l => l.startsWith("{")).map(l => readAnswer(JSON.parse(l)));
-    assert.equal(plans.length, 3);
-    const steps = applyPlan([], { add: [{ op: "cover", with: "rust", amount: 0.75 }] }, ["Post"]);
-    for (const p of plans) assert.doesNotThrow(() => applyPlan(steps, p, ["Post"], place), JSON.stringify(p));
-    assert.ok(JSON.stringify(answerSchema(style)).includes("flatten"));
+    const answers = text.split("\nExamples:\n")[1].split("\n").filter(l => l.startsWith("{")).map(l => JSON.parse(l)), asks = answers.filter(a => a.ask);
+    assert.deepEqual([answers.length, asks.length], [6, 1]);
+    const steps = applyPlan([], { add: [{ op: "cover", with: "rust", amount: 0.75 }, { op: "move", right: -1.2 }] }, ["Post"]);
+    for (const p of answers.filter(a => !a.ask).map(readAnswer)) assert.doesNotThrow(() => assert.ok(applyPlan(steps, p, ["Post"], { ...place, spots: spotsOf([OVER_THERE]) })), JSON.stringify(p));
+    for (const kind of Object.keys(ASKS)) assert.ok(text.includes(`    ${kind}: `));
+    const schema = JSON.stringify(answerSchema(style));
+    assert.ok(schema.includes("flatten") && schema.includes(JSON.stringify(Object.keys(ASKS))));
   }
 });
 
@@ -115,4 +126,53 @@ test("the description says what a person would see", () => {
 test("the summary names what was added, changed and removed", () => {
   const one = applyPlan([], { add: [{ op: "flatten" }, { op: "cover", with: "moss" }] }, ["Rock"]), two = applyPlan(one, { change: [{ step: "cover1", amount: 0.2 }], remove: ["flatten1"], add: [{ op: "smooth" }] }, ["Rock"]);
   assert.equal(summary(one, two), "Added smooth. Changed moss. Removed flatten.");
+});
+
+test("the model can hand the game back with a question, and goes on with the same note when it is answered", async () => {
+  const question = { ask: { for: "place", say: "Click the spot." } }, one = await asked([{ ...question, add: [{ op: "recolor", color: "#cc2211" }] }], []).answer;
+  assert.deepEqual([one.ask, one.plan, one.repaired], [question.ask, {}, false], "the operations come again with the rest");
+  const { answer, heard } = asked([{ add: [{ op: "move", to: "spot1" }, { op: "recolor", color: "#cc2211" }] }], [OVER_THERE]), two = await answer;
+  assert.equal(two.ask, undefined);
+  assert.equal(two.said, "Moved it. Added new colour.");
+  assert.match(heard[0], /Note: put it over there\nYou asked for a place: “Click the spot\.”\nPlayer clicked spot1: on the floor, a surface facing up\. From where the object stands now that is 2 m right, 1 m further away\. To put it there, move with "to": "spot1" and no numbers\.$/);
+  const [step] = applyPlan([], two.plan, ["Post"], { spots: spotsOf([OVER_THERE]) });
+  assert.deepEqual([step.values.right, step.values.away, step.values.up], [2, 1, 0]);
+});
+
+test("a question that no player can answer is refused, with the reason", async () => {
+  const good = { cannot: "I can't." }, refused = async (ask: object, rounds?: Round[]) => (await asked([{ ask }, good], rounds).answer).refused;
+  assert.match((await refused({ for: "sound", say: "Hum it." }, []))!, /no question for "sound"\. for is one of place, object, part, choice/);
+  assert.match((await refused({ for: "place", say: " " }, []))!, /needs say/);
+  assert.match((await refused({ for: "choice", say: "Which?", options: ["this"] }, []))!, /two to four options, not 1/);
+  // From the command line nobody is there to point at anything.
+  assert.match((await refused(OVER_THERE.ask))!, /Nobody can answer a question now.*threert edit play/);
+  assert.match((await refused(OVER_THERE.ask, Array(ROUNDS).fill(OVER_THERE)))!, /answered enough questions/);
+  assert.equal((await asked([{ ask: OVER_THERE.ask }], Array(ROUNDS - 1).fill(OVER_THERE)).answer).ask!.for, "place");
+  assert.ok(asked([good], undefined).heard[0].endsWith("Note: put it over there\nThe player is not at the game now: ask nothing."));
+});
+
+test("every kind of answer reaches the model as facts, and names what a plan can use", async () => {
+  const beside = { left: { object: [-1, 0, 0] as [number, number, number] }, top: { object: [0, 1, 0] as [number, number, number] } };
+  const told = async (ask: Round["ask"], reply: Reply) => { const { heard, answer } = asked([{ cannot: "x" }], [{ ask, reply }]); await answer; return heard[0].split("Note: put it over there\n")[1]; };
+  assert.match(await told({ for: "object", say: "Click it." }, { object: { name: "crate", size: [1, 1, 1], from: { right: -3, away: 0, up: 0 }, color: "#aa7744", shine: 0.2, beside } }),
+    /asked for an object.*\nPlayer clicked object1: crate, 1 m × 1 m × 1 m, colour #aa7744, shine 0\.2\. From the object of the note that is 3 m left\..*"to": "object1 left" or "object1 top"\./s);
+  assert.match(await told({ for: "part", say: "Click it." }, { part: { name: "Box.003", at: [0, 1, 0], facing: [0, 0, 1], side: "side", height: 0.62 } }), /\nPlayer clicked the part "Box\.003" of the object, 62% of the way up\. "click" is that spot now\./);
+  assert.match(await told({ for: "choice", say: "Which?", options: ["the lid", "all of it"] }, { choice: "the lid" }), /asked for a choice: “Which\?” \(the lid \/ all of it\)\nPlayer: “the lid”$/);
+  assert.match(await told({ for: "place", say: "Click it." }, { words: "never mind, just make it red" }), /\nPlayer, in words: “never mind, just make it red”$/);
+  const names = Object.keys(spotsOf([OVER_THERE, { ask: { for: "object", say: "" }, reply: { object: { name: "crate", size: [1, 1, 1], from: { right: 0, away: 0, up: 0 }, beside } } }, OVER_THERE]));
+  assert.deepEqual(names, ["spot1", "object1 left", "object1 top", "spot2"]);
+});
+
+test("a move takes no part, a name nobody has given is refused with those there are, and numbers go on from where it stands as the player sees it now", () => {
+  const facing = { sight: { right: [1, 0, 0] as [number, number, number], away: [0, 0, -1] as [number, number, number] } }, behind = { sight: { right: [-1, 0, 0] as [number, number, number], away: [0, 0, 1] as [number, number, number] } }, parts = ["Post", "Lamp"];
+  assert.throws(() => applyPlan([], { add: [{ op: "move", right: 1, part: "Lamp" }] }, parts, facing), /can't take a part/);
+  assert.throws(() => applyPlan([], { add: [{ op: "move", to: "spot2" }] }, parts, { ...facing, spots: spotsOf([OVER_THERE]) }), /no place "spot2".*spot1/s);
+  assert.throws(() => applyPlan([], { add: [{ op: "move", to: "spot1" }] }, parts, facing), /has not pointed out a place/);
+  assert.throws(() => applyPlan([], { add: [{ op: "move", right: 1, what: "the shop" }] }, parts, facing), /Nothing here is called "the shop"/);
+  const one = applyPlan([], { add: [{ op: "move", right: 2, away: 1 }] }, parts, facing), two = applyPlan(one, { change: [{ step: "move1", right: -1.5 }] }, parts, behind);
+  assert.deepEqual([two[0].values.right, two[0].values.away, two[0].right], [-1.5, -1, [-1, 0, 0]], "from behind, 2 m right was 2 m left");
+  assert.match(describe({ name: "lantern", source: store.source(key).model, steps: one, place: { ...place, ...behind } }), /\{"step":"move1","op":"move","right":-2,"away":-1/);
+  assert.equal(summary(one, applyPlan(one, { change: [{ step: "move1", right: 0, away: 0 }] }, parts, facing)), "Put it back in its place.");
+  assert.equal(summary(one, []), "Put it back in its place.");
+  assert.equal(summary([], applyPlan([], { add: [{ op: "move", turn: 90 }] }, parts, facing)), "Turned it.");
 });

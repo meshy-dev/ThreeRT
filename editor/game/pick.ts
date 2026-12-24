@@ -12,11 +12,13 @@ import { stretches, type Swapper } from "./swap.ts";
 import { inScene, partId, type Asset, type Copy, type Tracker } from "./track.ts";
 
 export { inScene };
-export interface Picked { scene: THREE.Scene; asset: Asset; copy: Copy; mesh: THREE.Mesh; /** In the world. */ point: THREE.Vector3; place: Place; clicked: Clicked; made?: string }
+export interface Picked { scene: THREE.Scene; asset: Asset; copy: Copy; mesh: THREE.Mesh; /** The one of many instances. */ nth?: number; /** In the world. */ point: THREE.Vector3; place: Place; clicked: Clicked; made?: string }
 /** What a look finds at the end of a ray. A string says why it can't be used, and what lies behind may be. */
-type End<T> = (hit: THREE.Intersection, view: View, material: THREE.MeshStandardMaterial) => T | string;
+type End<T> = (hit: THREE.Intersection, view: View, material: THREE.MeshStandardMaterial, ray: THREE.Ray) => T | string;
 /** The place in the world under a point of the window. */
-export interface Under { point: THREE.Vector3; view: View; /** Far away and all around. */ sky: boolean }
+export interface Under { point: THREE.Vector3; /** Which way the surface looks there. */ facing: THREE.Vector3; mesh: THREE.Mesh; nth?: number; view: View; /** Far away and all around. */ sky: boolean }
+/** What a look goes through as if it was not there. */
+export type Through = (mesh: THREE.Object3D, instance?: number) => boolean;
 
 /** The asset's own space to the world, for one of its meshes. `at` is where the mesh, or one instance of it, stands. */
 function assetToWorld(mesh: THREE.Mesh, toAsset: ArrayLike<number>, fit: THREE.Matrix4, at = mesh.matrixWorld): number[] {
@@ -133,6 +135,15 @@ function cutAway({ object, point }: THREE.Intersection, material: THREE.Material
 
 const NOTHING = "There is nothing here. Click an object.";
 
+const spot: End<Under> = (hit, view, material, ray) => {
+  const mesh = hit.object as THREE.Mesh, stands = mesh.matrixWorld.clone(), nth = hit.instanceId;
+  if (nth !== undefined) { const own = new THREE.Matrix4(); (mesh as THREE.InstancedMesh).getMatrixAt(nth, own); stands.multiply(own); }
+  const facing = (hit.face?.normal ?? new THREE.Vector3(0, 1, 0)).clone().applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(stands));
+  // A sheet or a room that is seen from its other side.
+  if (facing.dot(ray.direction) > 0) facing.negate();
+  return { point: hit.point.clone(), facing, mesh, nth, view, sky: isSky(material) };
+};
+
 export class Picker {
   private readonly tracker: Tracker;
   private readonly swapper: Swapper;
@@ -143,10 +154,20 @@ export class Picker {
   pick(views: View[], x: number, y: number): Picked | string { return this.seek(views, x, y, (hit, view) => this.describe(hit, view)); }
 
   /** The place there, whatever it belongs to. */
-  under(views: View[], x: number, y: number): Under | undefined {
-    const found = this.seek<Under>(views, x, y, ({ point }, view, m) => ({ point, view, sky: isSky(m) }), false);
-    return typeof found === "string" ? undefined : found;
+  under(views: View[], x: number, y: number, through?: Through): Under | undefined {
+    this.through = through;
+    try { const found = this.seek<Under>(views, x, y, spot, false); return typeof found === "string" ? undefined : found; } finally { this.through = undefined; }
   }
+
+  /** The height of what is right under a place in the world. */
+  below(view: View, from: THREE.Vector3, through: Through): number | undefined {
+    this.through = through;
+    try {
+      const found = this.follow(new THREE.Raycaster(from, new THREE.Vector3(0, -1, 0)), view, false, [], undefined, spot, false);
+      return typeof found === "string" || found.sky || Math.abs(found.facing.y) < 0.3 ? undefined : found.point.y;
+    } finally { this.through = undefined; }
+  }
+  private through?: Through;
 
   /** `into`: also into the scene that a screen in the world shows. */
   private seek<T>(views: View[], x: number, y: number, end: End<T>, into = true): T | string {
@@ -192,7 +213,7 @@ export class Picker {
       const found = this.follow(rayAt(behind.view.camera, behind.at), behind.view, false, others, behind.at, end, into);
       if (found !== NOTHING || fills(mesh, camera)) return found;
     }
-    return end(hit, view, material);
+    return end(hit, view, material, ray.ray);
   }
 
   private first(ray: THREE.Raycaster, { camera, scene, renderer }: View, overlay: boolean): { hit: THREE.Intersection; material: THREE.MeshStandardMaterial } | undefined {
@@ -215,6 +236,7 @@ export class Picker {
     })(scene);
     let front: { hit: THREE.Intersection; material: THREE.MeshStandardMaterial } | undefined, glow: typeof front;
     for (const hit of hits.sort((a, b) => a.distance - b.distance)) {
+      if (this.through?.(hit.object, hit.instanceId)) continue;
       const own = (hit.object as THREE.Mesh).material, material = (Array.isArray(own) ? own[hit.face?.materialIndex ?? 0] : own) as THREE.MeshStandardMaterial;
       // Behind something that is solid, only what is drawn over everything can be seen.
       if (front && (material?.depthTest !== false || hit.object.renderOrder < front.hit.object.renderOrder || front.material.transparent && !material.transparent)) continue;
@@ -280,7 +302,7 @@ export class Picker {
     const world = hit.face!.normal.clone().transformDirection(stands);
     const material = mesh.material as THREE.MeshStandardMaterial;
     return {
-      scene, asset, copy: copy!, mesh, made, point: hit.point.clone(),
+      scene, asset, copy: copy!, mesh, made, point: hit.point.clone(), ...(many && many.count > 1 ? { nth: hit.instanceId } : {}),
       place: { up, ups, at: at.map(round) as Vec3, facing: normalize([flat.x, flat.y, flat.z]).map(round) as Vec3, right: direction(right).map(round) as Vec3, away: direction(away).map(round) as Vec3,
         seed: 1 + (copy!.n - 1) * 37, ...(within ? { within } : {}) },
       clicked: { part: part.name, height: Math.round(Math.min(1, Math.max(0, height)) * 100) / 100, facing: world.y > 0.6 ? "top" : world.y < -0.6 ? "bottom" : "side",

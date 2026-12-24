@@ -1,9 +1,12 @@
 // The tool inside the running game: pause, pick, note, edit, resume. The builder puts it in front of the game's own
 // entry (editor/tool/build.ts), so the game needs no change and a normal build has none of this.
 import * as THREE from "three/webgpu";
-import { applies, type Step } from "../asset/plan.ts";
+import { ASKS, type Reply } from "../asset/asks.ts";
+import { partFacts } from "../asset/describe.ts";
+import { applies, evaluate, type Step } from "../asset/plan.ts";
 import { OPERATIONS, type NumberParam } from "../asset/ops.ts";
 import { addParts } from "../asset/parts.ts";
+import { Answers, movable, plainLook, sightOf, type Open } from "./answer.ts";
 import { Clock, reachWorkers, realNow, seeded } from "./clock.ts";
 import { Driver } from "./drive.ts";
 import { InputGate } from "./input.ts";
@@ -14,9 +17,10 @@ import type { AssetState, ToGame } from "./messages.ts";
 import { Panel, type Row, type ShownSlider } from "./panel.ts";
 import { Colliders } from "./physics.ts";
 import { Picker, inScene, type Picked } from "./pick.ts";
+import { Placer } from "./place.ts";
 import { Stage } from "./stage.ts";
 import { Swapper } from "./swap.ts";
-import { Tracker, fileIn, type Asset, type Copy, type Site } from "./track.ts";
+import { Tracker, fileIn, partId, type Asset, type Copy, type Site } from "./track.ts";
 
 const startedAt = Reflect.get(globalThis, "Date").now() - realNow();
 /** Milliseconds since 1970 with fractions, so the game's and the tool's times can be compared. */
@@ -35,10 +39,12 @@ export class LiveEdit {
   readonly tracker = new Tracker();
   readonly swapper = new Swapper(this.tracker);
   readonly colliders = new Colliders(g => this.tracker.original(g));
+  readonly placer = new Placer(this.tracker, this.colliders);
   readonly stage = new Stage(this.clock);
   readonly link = new Link();
   readonly picker = new Picker(this.tracker, this.swapper);
-  readonly look = new Look(this.stage, { under: (x, y) => this.tracker.silently(() => this.picker.under(this.stage.views(), x, y)), click: (x, y) => this.pickAt(x, y), begun: () => { if (!this.panel.typing) this.panel.blurNote(); }, moved: () => this.moved() });
+  readonly look = new Look(this.stage, { under: (x, y) => this.tracker.silently(() => this.picker.under(this.stage.views(), x, y)), click: (x, y) => this.click(x, y), begun: () => { if (!this.panel.typing) this.panel.blurNote(); }, moved: () => this.moved() });
+  readonly answers = new Answers(this.tracker, this.picker, mesh => this.looks(mesh));
   readonly states = new Map<string, AssetState>();
   readonly rows: Row[] = [];
   input!: InputGate;
@@ -47,8 +53,14 @@ export class LiveEdit {
   private all = false;
   private error?: string;
   private mark?: { x: number; y: number };
-  /** The clicked place in the world, if it is where the main view shows it. The mark stays on it. */
-  private spot?: THREE.Vector3;
+  /** The clicked place, if it is where the main view shows it: on its mesh, or in the world. The mark stays on it. */
+  private spot?: { mesh?: THREE.Object3D; at: THREE.Vector3 };
+  /** The place that the player has pointed out for a note that is being worked on. */
+  private flag?: { note: number; at: THREE.Vector3 };
+  /** What the last notes are about. */
+  private readonly about = new Map<number, Omit<Open, "note" | "ask">>();
+  /** What was wrong with the last answer to a question. */
+  private why?: string;
   private leaving = false;
   private pickedAt = 0;
   private notes = 0;
@@ -81,7 +93,7 @@ export class LiveEdit {
     link.onLost = why => { this.report("lost line", [why]); this.draw(); };
     this.input = new InputGate(() => this.panel?.root, { toggle: () => this.toggle(), now: () => clock.now(), moved: () => { this.stirred = realNow(); }, handle: (e, onPanel) => this.event(e, onPanel) });
     this.panel = new Panel({
-      toggle: () => this.toggle(), submit: text => this.submit(text), scope: all => { this.all = all; this.draw(); },
+      toggle: () => this.toggle(), submit: text => this.asking ? this.answer({ words: text }) : this.submit(text), answer: choice => this.answer(choice === undefined ? undefined : { choice }), scope: all => { this.all = all; this.draw(); },
       slide: (step, param, value, done) => { if (this.selected) this.slide = { key: this.selected.asset.key, step, param, value, done, at: epoch() }; },
       undo: () => this.back("undo"), redo: () => this.back("redo"), home: () => this.home(),
     });
@@ -178,7 +190,7 @@ export class LiveEdit {
     }
     await this.input.resume();
     this.panel.freshInput();
-    this.selected = undefined; this.mark = undefined; this.spot = undefined; this.error = undefined;
+    this.selected = undefined; this.mark = undefined; this.spot = undefined; this.flag = undefined; this.error = undefined; this.why = undefined;
     this.clock.resume();
     this.draw();
   }
@@ -186,7 +198,8 @@ export class LiveEdit {
   private event(e: Event, onPanel: boolean) {
     const key = e as KeyboardEvent;
     // While a note is being written, undo is the text's.
-    if (e.type === "keydown" && key.code === "KeyZ" && (key.metaKey || key.ctrlKey) && !(onPanel && this.panel.typing)) this.back(key.shiftKey ? "redo" : "undo");
+    if (e.type === "keydown" && key.code === "Escape" && this.clock.paused && this.asking) this.answer();
+    else if (e.type === "keydown" && key.code === "KeyZ" && (key.metaKey || key.ctrlKey) && !(onPanel && this.panel.typing)) this.back(key.shiftKey ? "redo" : "undo");
     // Clicking a button must not end typing in the note, but the panel's own controls need their events.
     else {
       if (onPanel) this.panel.handle(e);
@@ -198,9 +211,12 @@ export class LiveEdit {
 
   private moved() {
     this.stage.looked();
-    this.mark = this.spot && this.project(this.spot);
+    this.remark();
     this.draw();
   }
+
+  /** The mark stays on the clicked place when the player looks from elsewhere, and when the object moves. */
+  private remark() { this.mark = this.spot && this.project(this.spot.mesh ? this.spot.mesh.localToWorld(this.spot.at.clone()) : this.spot.at); }
 
   /** Back to where the game's own camera stands. */
   home() {
@@ -221,6 +237,9 @@ export class LiveEdit {
 
   // ------------------------------------------------------------------------------------------ picking
 
+  /** A click on the paused game answers the question that is open, or chooses what the next note is about. */
+  private click(x: number, y: number) { if (this.asking && ASKS[this.asking.ask.for].click) this.point(x, y); else this.pickAt(x, y); }
+
   pickAt(x: number, y: number): Picked | string {
     this.tidySlide();
     const views = this.stage.views();
@@ -234,7 +253,7 @@ export class LiveEdit {
     if (typeof found === "string") { this.error = found; this.selected = undefined; this.mark = undefined; this.panel.blurNote(); }
     else {
       const there = this.project(found.point);
-      if (there && Math.hypot(there.x - x, there.y - y) < 3) this.spot = found.point;
+      if (there && Math.hypot(there.x - x, there.y - y) < 3) this.spot = found.nth === undefined && !(found.mesh as THREE.SkinnedMesh).isSkinnedMesh ? { mesh: found.mesh, at: found.mesh.worldToLocal(found.point.clone()) } : { at: found.point };
       this.error = undefined; this.selected = found; this.mark = { x, y }; this.all = false; found.copy.claimed = true;
       if (found.made) this.link.send({ t: "made", key: found.asset.key, name: found.asset.name, glb: found.made });
       this.link.send({ t: "picked", key: found.asset.key, copy: found.copy.id, clicked: found.clicked, at: this.pickedAt });
@@ -256,9 +275,10 @@ export class LiveEdit {
     const s = this.selected;
     if (!s) return;
     this.tidySlide();
-    const note = ++this.notes, one = !all && s.clicked.copies > 1;
+    const note = ++this.notes, one = !all && s.clicked.copies > 1, { things, told } = this.tracker.silently(() => movable(this.tracker, s)), sight = sightOf(this.stage.view!.camera);
     this.rows.push({ id: note, text, status: "Thinking…", busy: true });
-    this.link.send({ t: "note", note, key: s.asset.key, text, place: { ...s.place, ...(one ? { on: [s.copy.id], ups: undefined } : {}) }, clicked: s.clicked, clickAt: this.pickedAt, at: epoch() });
+    this.about.set(note, { about: s, sight });
+    this.link.send({ t: "note", note, key: s.asset.key, text, place: { ...s.place, sight, things, ...(one ? { on: [s.copy.id], ups: undefined } : {}) }, clicked: { ...s.clicked, ...(told ? { things: told } : {}) }, clickAt: this.pickedAt, at: epoch() });
     this.draw();
     return note;
   }
@@ -266,6 +286,37 @@ export class LiveEdit {
   back(t: "undo" | "redo") {
     this.tidySlide();
     if (this.selected && this.states.get(this.selected.asset.key)?.[t]) this.link.send({ t, key: this.selected.asset.key, at: epoch() });
+  }
+
+  /** The question that the player is to answer now. Others wait for their turn. */
+  get asking(): Open | undefined { return this.answers.open[0]; }
+
+  /** The player points at something for the question that is open. */
+  point(x: number, y: number): Reply | string {
+    const open = this.asking!, said = this.tracker.silently(() => this.answers.point(open, this.stage.views(), x, y));
+    if (typeof said === "string") { this.why = said; this.draw(); return said; }
+    this.flag = { note: open.note, at: said.at };
+    this.answer(said.reply);
+    return said.reply;
+  }
+
+  /** The answer to the question that is open, or none: the note is given up. */
+  answer(reply?: Reply) {
+    const open = this.answers.open.shift(), row = open && this.rows.find(r => r.id === open.note);
+    if (!open) return;
+    this.why = undefined;
+    if (row) { row.status = reply ? "Thinking…" : "Giving it up…"; row.busy = true; }
+    this.link.send({ t: "answer", note: open.note, reply, at: epoch() });
+    this.draw();
+  }
+
+  /** How an object looks that the player has pointed at, edits and paint included. */
+  private looks(mesh: THREE.Mesh): Partial<NonNullable<Reply["object"]>> {
+    const tag = this.tracker.tag(mesh), copy = tag?.copy, own = plainLook(this.swapper.materialOf(mesh) as unknown as THREE.MeshStandardMaterial);
+    try {
+      const { model } = evaluate(this.swapper.original(copy!), this.states.get(copy!.asset.key)?.steps ?? [], copy!.id), name = model.parts.find(p => p.id === partId(tag!))!.name;
+      return { ...own, color: partFacts(model).parts.find(p => p.name === name)!.color };
+    } catch { return own; }
   }
 
   // ------------------------------------------------------------------------------------------ messages
@@ -283,12 +334,33 @@ export class LiveEdit {
       }
       this.driver = new Driver(this, m.test);
     } else if (m.t === "state") this.receive(m);
-    else if (m.t === "failed" || m.t === "status") {
+    else if (m.t === "ask") {
+      const about = this.about.get(m.note), row = this.rows.find(r => r.id === m.note);
+      if (!about) { this.link.send({ t: "answer", note: m.note, at: epoch() }); return; }
+      this.answers.open.push({ note: m.note, ask: m.ask, ...about });
+      if (row) row.status = "Waiting for you";
+      // The player is about to fly there, and the keys must not go to the note.
+      if (ASKS[m.ask.for].click && !this.panel.typing) this.panel.blurNote();
+      this.flag = undefined;
+      this.draw();
+    } else if (m.t === "failed" || m.t === "status") {
+      if (m.t === "failed" && m.note !== undefined) this.over(m.note);
       const row = this.rows.find(r => r.id === m.note);
       if (row) { row.status = m.t === "failed" ? m.message : m.text; row.bad = m.t === "failed"; row.busy = m.t === "status"; }
       else if (m.t === "failed") this.error = m.message;
       this.draw();
     } else if (m.t === "do") this.driver?.do(m);
+  }
+
+  /** A note is done, one way or another. */
+  private over(note: number) {
+    if (this.flag?.note === note) this.flag = undefined;
+    const at = this.answers.open.findIndex(o => o.note === note), known = this.about.get(note);
+    if (at >= 0) this.answers.open.splice(at, 1);
+    // Operations can come before a question about the same note.
+    for (const old of this.about.keys()) if (old <= note - 20) this.about.delete(old);
+    // The player has played on in the middle of it. What the note was about is what they look at now.
+    if (known && !this.selected && this.clock.paused && !this.asking && inScene(known.about.copy, known.about.scene)) this.selected = known.about;
   }
 
   /** Takes in the files that come along with a list. Returns whether there were any with parts. */
@@ -308,6 +380,7 @@ export class LiveEdit {
       if (left > 0) return;
     }
     const row = this.rows.find(r => r.id === note);
+    if (note !== undefined) this.over(note);
     this.followed = 0;
     const asset = this.tracker.assets.get(state.key), changed = came || JSON.stringify(before?.steps ?? []) !== JSON.stringify(state.steps);
     let build = 0, notes: string[] = [];
@@ -343,9 +416,11 @@ export class LiveEdit {
     return this.tracker.silently(() => {
       const change = this.swapper.prepareChange(asset, steps, this.selected?.copy, () => !!how.quick && realNow() - from > SOON), build = realNow() - from;
       change.show(how.drawing);
+      const places = this.placer.show(asset, steps, this.swapper.waiting);
+      if (this.spot?.mesh) this.remark();
       if (this.clock.paused) for (const c of change.models.keys()) { let o: THREE.Object3D | null | undefined = c.meshes.values().next().value?.deref(); while (o?.parent) o = o.parent; if ((o as THREE.Scene)?.isScene) this.stage.touch(o!); }
       if (change.late) this.late.add(asset); else this.late.delete(asset);
-      return { build, notes: [...change.notes, ...this.troubles.splice(0)] };
+      return { build, notes: [...change.notes, ...places, ...this.troubles.splice(0)] };
     });
   }
 
@@ -369,6 +444,7 @@ export class LiveEdit {
       // The panel says what is wrong with a saved edit. A shape that the game puts there for a while is no fault.
       if (message && saved.has(asset)) this.link.send({ t: "refused", key: asset.key, version: this.states.get(asset.key)!.version, message });
     }
+    this.placer.keep();
     swapper.wear();
   }
 
@@ -432,13 +508,15 @@ export class LiveEdit {
     for (const r of state?.sliders ?? []) {
       const step = state!.steps.find(x => x.id === r.step), p = step && OPERATIONS[step.op].params[r.param] as NumberParam | undefined;
       if (!step || p?.kind !== "number" || !applies(step, s!.copy.id)) continue;
-      sliders.push({ ...r, min: p.min, max: p.max, by: p.step, value: step.values[r.param] as number, unit: p.unit });
+      const mid = r.mid ?? step.values[r.param] as number;
+      sliders.push({ ...r, min: p.near ? Math.max(p.min, mid - p.near) : p.min, max: p.near ? Math.min(p.max, mid + p.near) : p.max, by: p.step, value: step.values[r.param] as number, unit: p.unit });
     }
-    const c = s?.clicked;
+    const c = s?.clicked, open = this.asking;
     this.panel.draw({
       paused: this.clock.paused, title: s && (c!.part && c!.part.toLowerCase() !== s.asset.name.toLowerCase() ? `${s.asset.name}, ${c!.part}` : s.asset.name),
       detail: s && `${c!.size.join(" × ")} m${c!.copies > 1 ? `, copy ${s.copy.id.split("#")[1]}` : ""}`,
       error: this.error, copies: c?.copies ?? 0, together: c?.together, all: this.all, editable: !!s, rows: this.rows, sliders, undo: !!state?.undo, redo: !!state?.redo, mark: this.mark, away: !!this.stage.free,
+      flag: this.flag && this.project(this.flag.at), ask: open && { text: this.rows.find(r => r.id === open.note)?.text ?? "", say: open.ask.say, options: open.ask.options ?? [], why: this.why },
     });
   }
 

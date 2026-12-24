@@ -10,6 +10,7 @@ import type { Step } from "../asset/plan.ts";
 import { frames, throughRender } from "../game/frames.ts";
 import { fromBase64 } from "../game/made.ts";
 import { Colliders } from "../game/physics.ts";
+import { Placer } from "../game/place.ts";
 import { Swapper } from "../game/swap.ts";
 import { Tracker, fileIn, inScene, type Asset, type Copy, type Site } from "../game/track.ts";
 
@@ -19,7 +20,7 @@ export interface SavedEdit { key: string; steps: Step[]; made?: string }
 /** `parts`: the files that steps take parts from, as base64. `physics`: the physics libraries the game uses. `site`: where the game's files are, if not as in its project. */
 export function start({ assets, parts = {}, physics = [], site }: { assets: SavedEdit[]; parts?: Record<string, string>; physics?: unknown[]; site?: Site }) {
   for (const [name, data] of Object.entries(parts)) addParts(name, fromBase64(data));
-  const tracker = new Tracker(), swapper = new Swapper(tracker), colliders = new Colliders(g => tracker.original(g)), saved = new Map(assets.map(a => [a.key, a.steps]));
+  const tracker = new Tracker(), swapper = new Swapper(tracker), colliders = new Colliders(g => tracker.original(g)), placer = new Placer(tracker, colliders), saved = new Map(assets.map(a => [a.key, a.steps]));
   tracker.only = saved;
   if (site) tracker.pathOf = fileIn(site);
   for (const { key, made } of assets) if (made) tracker.wanted.set(key, fromBase64(made));
@@ -40,7 +41,7 @@ export function start({ assets, parts = {}, physics = [], site }: { assets: Save
   };
   const show = (asset: Asset, drawing = false) => {
     const steps = saved.get(asset.key);
-    if (steps) try { tracker.silently(() => swapper.prepareChange(asset, steps).show(drawing)); } catch (e) { tell(`The saved edit of ${asset.name} does not show: ${(e as Error).message ?? e}`); }
+    if (steps) try { tracker.silently(() => { swapper.prepareChange(asset, steps).show(drawing); placer.show(asset, steps, swapper.waiting); }); } catch (e) { tell(`The saved edit of ${asset.name} does not show: ${(e as Error).message ?? e}`); }
   };
 
   const dress = (scene: THREE.Scene) => aside(() => {
@@ -49,6 +50,7 @@ export function start({ assets, parts = {}, physics = [], site }: { assets: Save
     const assets = swapper.disturbed();
     for (const c of swapper.waiting) if (inScene(c, scene)) { swapper.waiting.delete(c); assets.add(c.asset); }
     for (const asset of assets) show(asset, true);
+    placer.keep();
     swapper.wear();
   }), undress = () => swapper.undress();
   // A page has the renderers of three/webgpu, or WebGLRenderer, whose render() is made anew for every one of them.

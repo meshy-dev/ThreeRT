@@ -20,14 +20,31 @@ export interface Step extends Target {
   seed: number;
   /** Which way is up for the clicked copy, in the asset's own space. `ups` holds copies that stand differently. */
   up: Vec3; ups?: Record<string, Vec3>;
+  /** The player's right and away. For a step about the scene, such as a move, in the world. */
   at?: Vec3; facing?: Vec3; right?: Vec3; away?: Vec3;
+  /** What a step about the scene is about. Absent: the object that the copy most likely is. */
+  thing?: Thing;
 }
+/** Something that a game can move as one: the clicked mesh, or a group that it is in. `part`: the clicked mesh by its
+ *  part's id. `up`: how many parents above it. `nth`: the one of many instances. `about`: the point it turns around, in its
+ *  own space. */
+export interface Thing { part: string; up: number; nth?: number; about: Vec3 }
 /** Whether a step shapes this copy. */
 export const applies = (s: Step, copy?: string) => (!s.on || (copy !== undefined && s.on.includes(copy))) && !(copy !== undefined && s.except?.includes(copy));
 
 /** Where and on what the player clicked. */
-export interface Place { on?: string[]; within?: string[]; up?: Vec3; ups?: Record<string, Vec3>; at?: Vec3; facing?: Vec3; right?: Vec3; away?: Vec3; seed?: number }
-export interface Slider { step: string; param: string; label: string }
+export interface Place {
+  on?: string[]; within?: string[]; up?: Vec3; ups?: Record<string, Vec3>; at?: Vec3; facing?: Vec3; right?: Vec3; away?: Vec3; seed?: number;
+  /** The player's right and away in the world, both level. */
+  sight?: { right: Vec3; away: Vec3 };
+  /** What can move, by the names that a plan has for it. OBJECT is the one that is meant when it gives none. */
+  things?: Record<string, Thing>;
+  /** The places that the player has pointed out, by name: how far each of the things has to go, in the world. */
+  spots?: Record<string, Record<string, Vec3>>;
+}
+export const OBJECT = "object";
+/** `mid`: the value it started from, where it goes only so far to both sides of that. */
+export interface Slider { step: string; param: string; label: string; mid?: number }
 /** A step as a person or an LLM writes it: the operation, its target and its values side by side. */
 export type WrittenStep = { op: string } & Record<string, unknown>;
 export interface Plan {
@@ -49,6 +66,10 @@ export class PlanError extends Error {
 }
 
 const TARGET = ["part", "where", "above", "below"];
+/** What a step about the scene can say besides its values. */
+const SCENE = ["to", "what"];
+/** Whether a step shapes or paints its asset. The others say where a copy stands. */
+export const shapes = (s: Step) => !OPERATIONS[s.op].scene;
 /** The operations that a plan can ask for. */
 export const PLANNED = Object.keys(OPERATIONS).filter(op => !OPERATIONS[op].file);
 export const allowed = (p: Param) => p.kind === "number" ? `${p.min} to ${p.max} (${p.unit})`
@@ -59,7 +80,7 @@ function corrected(op: string, given: Record<string, unknown>, bad: Set<string>)
   const out: WrittenStep = { op };
   const spec = OPERATIONS[op];
   for (const [key, value] of Object.entries(given)) {
-    if (key === "op" || (!TARGET.includes(key) && !spec.params[key]) || (spec.whole && (key === "above" || key === "below"))) continue;
+    if (key === "op" || (!TARGET.includes(key) && !(spec.scene && SCENE.includes(key)) && !spec.params[key]) || (spec.whole && (key === "above" || key === "below")) || (bad.has(key) && SCENE.includes(key))) continue;
     if (!bad.has(key)) out[key] = value;
     else if (key === "where") out.where = spec.where[0];
     else if (spec.params[key]?.kind === "number" && typeof value === "number") {
@@ -71,8 +92,8 @@ function corrected(op: string, given: Record<string, unknown>, bad: Set<string>)
 }
 
 /** Checks one written step. Returns its target and complete values, or adds to `problems`. */
-export function checkStep(label: string, written: Record<string, unknown>, parts: string[], hasClick: boolean, problems: Problem[]):
-    { target: Target; values: Values } | undefined {
+export function checkStep(label: string, written: Record<string, unknown>, parts: string[], hasClick: boolean, problems: Problem[], { things = {}, spots = {} }: Place = {}):
+    { target: Target; values: Values; to?: string; what?: string } | undefined {
   const op = written.op as string, spec = Object.hasOwn(OPERATIONS, op) ? OPERATIONS[op] : undefined;
   if (!spec) {
     problems.push({ step: label, field: "op", value: op, message: `There is no operation ${JSON.stringify(op)}.`, allowed: PLANNED.join(", "),
@@ -83,11 +104,17 @@ export function checkStep(label: string, written: Record<string, unknown>, parts
     problems.push({ step: label, field: "op", value: op, message: `${op} takes its parts from a file, which a plan can't bring. Use threert edit ${op} <asset> --with <file.glb>.`, allowed: PLANNED.join(", "), example: EXAMPLE.add![0] });
     return;
   }
-  const found: Problem[] = [], target: Target = {}, values: Values = {};
+  const found: Problem[] = [], target: Target = {}, values: Values = {}, names: { to?: string; what?: string } = {};
   const bad = (field: string, message: string, range?: string) => found.push({ step: label, field, value: written[field], message, allowed: range });
   for (const [key, value] of Object.entries(written)) {
     if (key === "op" || value === undefined || value === null) continue;
-    if (key === "part") {
+    if (spec.scene && SCENE.includes(key)) {
+      const known = Object.keys(key === "to" ? spots : things);
+      if (key === "what" && value === OBJECT || known.includes(value as string)) names[key as "to" | "what"] = value as string;
+      else if (value !== "") bad(key, key === "to" ? `There is no place ${JSON.stringify(value)}.` : `Nothing here is called ${JSON.stringify(value)}.`, known.join(", ") || (key === "to" ? "only numbers: the player has not pointed out a place" : OBJECT));
+    } else if (key === "part" && spec.scene) {
+      if (value !== "" && parts.length > 1) bad(key, `${op} is about a whole object and can't take a part of it.`, things && Object.keys(things).length > 1 ? `no part. what can be ${Object.keys(things).join(", ")}` : "no part");
+    } else if (key === "part") {
       if (value === "") continue;
       const name = parts.find(p => p === value) ?? parts.find(p => p.toLowerCase() === String(value).toLowerCase());
       if (name === undefined) bad(key, `The object has no part ${JSON.stringify(value)}.`, parts.join(", ") + ", or no part for the whole object");
@@ -103,7 +130,7 @@ export function checkStep(label: string, written: Record<string, unknown>, parts
       if (typeof value !== "number" || !(value >= 0 && value <= 1)) bad(key, `${key} is ${JSON.stringify(value)}.`, "0 (bottom) to 1 (top)");
       else target[key] = value;
     } else if (!Object.hasOwn(spec.params, key)) {
-      bad(key, `${op} has no value called ${JSON.stringify(key)}.`, Object.keys(spec.params).concat(TARGET).join(", "));
+      bad(key, `${op} has no value called ${JSON.stringify(key)}.`, Object.keys(spec.params).concat(spec.scene ? SCENE : TARGET).join(", "));
     } else {
       const p = spec.params[key];
       const fits = p.kind === "number" ? typeof value === "number" && value >= p.min && value <= p.max
@@ -126,7 +153,18 @@ export function checkStep(label: string, written: Record<string, unknown>, parts
     return;
   }
   for (const [name, p] of Object.entries(spec.params)) values[name] ??= p.default;
-  return { target, values };
+  return { target, values, ...names };
+}
+
+const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2], mm = (v: number) => Math.round(v * 1000) / 1000 || 0;
+const RIGHT: Vec3 = [1, 0, 0], AWAY: Vec3 = [0, 0, -1];
+/** How far a move goes, in the world. */
+export const wayOf = ({ values: v, right = RIGHT, away = AWAY }: Step): Vec3 => [0, 1, 2].map(i => right[i] * (v.right as number) + away[i] * (v.away as number) + (i === 1 ? v.up as number : 0)) as Vec3;
+/** The same way as somebody with this view would say it. A player walks around between two notes, and left is another way
+ *  then. `more`: this much further, in the world. */
+export function seen(s: Step, sight = { right: s.right ?? RIGHT, away: s.away ?? AWAY }, more: Vec3 = [0, 0, 0]): Step {
+  const way = wayOf(s).map((v, i) => v + more[i]) as Vec3;
+  return { ...s, ...sight, values: { ...s.values, right: mm(dot(way, sight.right)), away: mm(dot(way, sight.away)), up: mm(way[1]) } };
 }
 
 const FIELDS = ["add", "change", "remove", "sliders", "cannot"], EXAMPLE: Plan = { add: [{ op: "flatten", where: "top" }] };
@@ -191,8 +229,10 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
     let s: Step | undefined = next[mine(id, "step", "change", tunable[0] ? changeOf(tunable.find(t => t.op === String(id).replace(/\d+$/, "")) ?? tunable[0]) : EXAMPLE)];
     if (!s) continue;
     if (OPERATIONS[s.op].file) { problems.push({ step: id, field: "step", value: id, message: `${id} has its parts from a file and nothing to change. It stays as it is. Add a step instead, which works on those parts.`, example: { add: [{ op: "scale", height: 0.8 }] } }); continue; }
-    const written = { op: s.op, part: s.part, where: s.where, above: s.above, below: s.below, ...s.values, ...fields };
-    const found: Problem[] = [], checked = checkStep(id, written, s.part && fields.part === undefined ? [...parts, s.part] : parts, !!(place.at ?? s.at), found);
+    // The way to a place starts from where the object stands now, and numbers beside it go on from there.
+    const { scene } = OPERATIONS[s.op], from = scene ? seen(s, place.sight) : s;
+    const written = { op: s.op, part: s.part, where: s.where, above: s.above, below: s.below, ...from.values, ...(fields.to ? { right: 0, away: 0, up: 0 } : {}), ...fields };
+    const found: Problem[] = [], checked = checkStep(id, written, s.part && fields.part === undefined ? [...parts, s.part] : parts, !!(place.at ?? s.at), found, place);
     if (!checked) {
       // The step put right, but only what the change is about.
       const keep = new Set([...Object.keys(fields), ...found.map(f => f.field!)]);
@@ -200,7 +240,9 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
       problems.push(...found.map(f => ({ ...f, example: Object.keys(right).length ? { step: id, ...right } : changeOf(s!) })));
       continue;
     }
-    if (TARGET.every(k => checked.target[k as keyof Target] === s![k as keyof Target]) && Object.entries(checked.values).every(([k, v]) => s!.values[k] === v)) continue;
+    if (checked.to) checked.values = seen({ ...from, values: checked.values }, place.sight, wayOf(s).map((v, i) => v + spotFor(checked, place)[i]) as Vec3).values;
+    const thing = scene && checked.what ? place.things?.[checked.what] : s.thing;
+    if (JSON.stringify(thing) === JSON.stringify(s.thing) && TARGET.every(k => checked.target[k as keyof Target] === s![k as keyof Target]) && Object.entries(checked.values).every(([k, v]) => from.values[k] === v)) continue;
     if (shared(s)) {
       const { except, ...rest } = s, own: Step = { ...rest, id: fresh(s.op).id, on: on!, values: { ...s.values } };
       leave(s);
@@ -210,14 +252,19 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
     for (const key of TARGET) delete s[key as keyof Target];
     Object.assign(s, checked.target);
     s.values = checked.values;
+    if (scene) Object.assign(s, { right: from.right, away: from.away }, thing && { thing });
     if (checked.target.where === "click" && !s.at) Object.assign(s, { at: place.at, facing: place.facing });
   }
   for (const [i, written] of (plan.add ?? []).entries()) {
     const label = `step ${i + 1} (${written?.op ?? "no op"})`;
     if (!written || typeof written !== "object") { problems.push({ step: label, value: written, message: "A step has to be an object.", example: EXAMPLE.add![0] }); continue; }
-    const checked = checkStep(label, written, parts, !!place.at, problems);
+    const checked = checkStep(label, written, parts, !!place.at, problems, place);
     if (!checked) continue;
-    const { id, n } = fresh(written.op), { target, values } = checked;
+    const { id, n } = fresh(written.op), { target, values } = checked, thing = place.things?.[checked.what ?? OBJECT];
+    if (OPERATIONS[written.op].scene) {
+      next.push(seen({ id, op: written.op, ...target, values, ...placed({ on: place.on }), ...(thing ? { thing } : {}), ...place.sight, seed: 1 }, place.sight, checked.to ? spotFor(checked, place) : undefined));
+      continue;
+    }
     next.push({ id, op: written.op, ...target, values, ...placed(place), seed: ((place.seed ?? 1) + n * 101) & 0xffff,
       ...(target.where === "click" ? { at: place.at, facing: place.facing } : {}),
       ...(written.op === "lean" ? { right: place.right ?? [1, 0, 0], away: place.away ?? [0, 0, -1] } : {}) });
@@ -230,14 +277,18 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
   return next;
 }
 
+/** The way to a place that the player has pointed out, for what is to move. */
+const spotFor = ({ to, what = OBJECT }: { to?: string; what?: string }, { spots }: Place): Vec3 => spots![to!][what] ?? Object.values(spots![to!])[0];
+
 /** The sliders a plan asked for, limited to numbers that exist, filled up with the values people adjust most.
  *  `unknown` gets a line for every one that is not there. */
 export function slidersFor(steps: Step[], before: Step[], plan: Plan, unknown: string[] = []): Slider[] {
   const old = new Map(before.map(s => [s.id, JSON.stringify(s)])), fresh = steps.filter(s => old.get(s.id) !== JSON.stringify(s));
   const out: Slider[] = [];
   const add = (s: Step | undefined, param: string | undefined, label?: string) => {
-    if (!s || !param || OPERATIONS[s.op].params[param]?.kind !== "number" || out.length >= 5) return;
-    if (!out.some(o => o.step === s.id && o.param === param)) out.push({ step: s.id, param, label: label?.slice(0, 40) || sliderName(s, param) });
+    const p = s && param ? OPERATIONS[s.op].params[param] : undefined;
+    if (!s || !param || p?.kind !== "number" || out.length >= 5) return;
+    if (!out.some(o => o.step === s.id && o.param === param)) out.push({ step: s.id, param, label: label?.slice(0, 40) || sliderName(s, param), ...(p.near ? { mid: s.values[param] as number } : {}) });
   };
   for (const s of plan.sliders ?? []) {
     const step = fresh.find(f => f.id === s.step) ?? fresh.find(f => f.op === s.step) ?? fresh[Number(s.step) - 1];
@@ -263,7 +314,7 @@ export interface Result { model: Model; warnings: { step: string; message: strin
 /** Runs the steps that concern one copy. The same steps and source give the same mesh in the game and in the CLI. */
 export function evaluate(source: Model, steps: Step[], copy?: string, cache?: StepCache): Result {
   const warnings: Result["warnings"] = [];
-  const mine = steps.filter(s => applies(s, copy));
+  const mine = steps.filter(s => shapes(s) && applies(s, copy));
   if (!mine.length) return { model: source, warnings, recoat: other => other };
   let start = 0, body: Body | undefined;
   const keys: string[] = [];
@@ -302,7 +353,7 @@ const upFor = (s: Step, copy?: string) => (copy !== undefined && s.ups?.[copy]) 
 
 /** Names the version of a copy: copies with the same name have the same mesh. */
 export function variant(steps: Step[], copy?: string): string {
-  return JSON.stringify(steps.filter(s => applies(s, copy)).map(s => [s.id, s.op, fileOf(s), s.values, s.part, s.within, s.where, s.above, s.below, s.at, upFor(s, copy), s.facing, s.right, s.away, s.seed]));
+  return JSON.stringify(steps.filter(s => shapes(s) && applies(s, copy)).map(s => [s.id, s.op, fileOf(s), s.values, s.part, s.within, s.where, s.above, s.below, s.at, upFor(s, copy), s.facing, s.right, s.away, s.seed]));
 }
 
 /** What changed, in numbers. */

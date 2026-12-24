@@ -1,4 +1,5 @@
 // What the game and the tool tell each other. Times are milliseconds since 1970, from one machine's clock.
+import type { Ask, Reply } from "../asset/asks.ts";
 import type { Place, Slider, Step } from "../asset/plan.ts";
 
 /** File names are 64 hexadecimal digits, like every asset's: a prefix no hash will have, the page's number (a game can
@@ -23,6 +24,8 @@ export interface Clicked {
   textured: boolean; animated: boolean; copy: string; copies: number;
   /** The game draws this many as one object, so they can only change together. */
   together?: number;
+  /** What can move as one, where that is more than one thing: from the clicked mesh up, by the names of `Place.things`. */
+  things?: { name: string; label: string; meshes: number; size: [number, number, number] }[];
 }
 
 export type ToGame =
@@ -32,6 +35,8 @@ export type ToGame =
   | { t: "state"; state: AssetState; note?: number; said?: string; warnings?: string[]; cannot?: string; from?: string }
   | { t: "failed"; note?: number; message: string }
   | { t: "status"; note: number; text: string }
+  /** The model needs something from the player before it can go on with this note. */
+  | { t: "ask"; note: number; ask: Ask }
   | { t: "do"; id: number; act: string; [more: string]: unknown };
 
 export type ToTool =
@@ -42,6 +47,8 @@ export type ToTool =
   | { t: "ready"; at: number }
   | { t: "picked"; key: string; copy: string; clicked: Clicked; at: number }
   | { t: "note"; note: number; key: string; text: string; place: Place; clicked: Clicked; clickAt: number; at: number }
+  /** What the player has pointed at or chosen, or that they have given the note up. */
+  | { t: "answer"; note: number; reply?: Reply; at: number }
   | { t: "set"; key: string; step: string; param: string; value: number; at: number }
   | { t: "undo" | "redo"; key: string; at: number }
   | { t: "made"; key: string; name: string; glb: string }

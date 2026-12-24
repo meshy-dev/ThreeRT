@@ -13,7 +13,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { loadModel, saveModel, type Model, type Vec3 } from "./model.ts";
-import { applies, applyPlan, evaluate, measureChange, slidersFor, variant, withParts, type Place, type Plan, type Result, type Slider, type Step } from "./plan.ts";
+import { applies, applyPlan, evaluate, measureChange, shapes, slidersFor, variant, withParts, type Place, type Plan, type Result, type Slider, type Step } from "./plan.ts";
 import { OPERATIONS, type NumberParam } from "./ops.ts";
 import { addParts, hasParts } from "./parts.ts";
 import { allPictures } from "./pictures.ts";
@@ -293,7 +293,9 @@ export class Store {
       // A slider of a step whose work is in the new shape would do nothing any more.
       const steps = withParts(base, name, place), now = evaluate(model, steps, copy).model;
       const works = ({ step, param }: Slider) => {
-        const s = steps.find(s => s.id === step)!, { min, max } = OPERATIONS[s.op].params[param] as NumberParam;
+        const s = steps.find(s => s.id === step)!;
+        if (OPERATIONS[s.op].scene) return true;
+        const { min, max } = OPERATIONS[s.op].params[param] as NumberParam;
         return [min, max].some(v => v !== s.values[param] && measureChange(now, evaluate(model, steps.map(o => o === s ? { ...s, values: { ...s.values, [param]: v } } : o), copy).model).partsChanged.length);
       };
       return { steps, sliders: sliders.filter(works), warnings, copy };
@@ -410,7 +412,7 @@ export class Store {
   }
 
   private finished(key: string): { name: string; bytes: Uint8Array; copies: string[] | "all" }[] {
-    const { steps, version } = this.get(key), { bytes, model } = this.source(key);
+    const { steps: all, version } = this.get(key), { bytes, model } = this.source(key), steps = all.filter(shapes);
     const named = this.named(key, steps), groups = new Map<string, string[]>();
     const split = steps.some(s => s.on || s.except || s.ups);
     // Nobody would see that a part in the file is the old one.

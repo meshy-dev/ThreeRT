@@ -55,6 +55,8 @@ export class Tracker {
   pathOf?: (url: string) => string | undefined;
   /** Every new copy, right after the game got it. */
   onCopy: (copy: Copy) => void = () => {};
+  /** The game has copied one object's place and all to another. */
+  onCopied: (to: THREE.Object3D, from: THREE.Object3D) => void = () => {};
   /** A mesh of a GLB, as loaded and before anyone draws it. */
   onLoaded: (mesh: THREE.Mesh) => void = () => {};
   readonly mixers = new Set<WeakRef<THREE.AnimationMixer>>();
@@ -144,6 +146,7 @@ export class Tracker {
     objects.copy = function (this: THREE.Object3D, source: THREE.Object3D, recursive?: boolean) {
       tracker.cloning++;
       try { copy.call(this, source, recursive); } finally { tracker.cloning--; }
+      if (!tracker.quiet) tracker.onCopied(this, source);
       const tag = tracker.tags.get(source);
       // While the file is still loading, the clone belongs to another node than its original.
       if (tag && !tracker.quiet) tracker.tags.set(this, tag.copy ? { ...tag } : { ...tag, node: undefined });

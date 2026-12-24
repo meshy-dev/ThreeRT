@@ -17,10 +17,16 @@ export interface PanelState {
   mark?: { x: number; y: number };
   /** The player has left the place of the game's camera. */
   away?: boolean;
+  /** What the model needs to know before it can go on, about which note. `why`: what was wrong with the last answer. */
+  ask?: { text: string; say: string; options: string[]; why?: string };
+  /** The place the player has pointed out. */
+  flag?: { x: number; y: number };
 }
 export interface PanelHost {
   toggle(): void; submit(text: string): void; scope(all: boolean): void;
   slide(step: string, param: string, value: number, done: boolean): void; undo(): void; redo(): void; home(): void;
+  /** One of the options of a question, or none: the note is given up. */
+  answer(choice?: string): void;
 }
 
 const ID = "threert-live-edit";
@@ -34,10 +40,12 @@ export class Panel {
   private readonly badge: HTMLElement;
   private readonly box: HTMLElement;
   private readonly dot: HTMLElement;
+  private readonly flag: HTMLElement;
   private readonly areas = new Map<string, HTMLElement>();
   private input!: HTMLInputElement;
   private drawn = new Map<string, string>();
   private shy = false;
+  private asked = "Pause and edit";
 
   constructor(host: PanelHost) {
     this.host = host;
@@ -50,10 +58,11 @@ export class Panel {
     this.root = make("position:fixed;left:0;top:0;width:0;height:0;z-index:2147483000;");
     this.root.id = ID;
     this.badge = make("position:fixed;right:14px;top:14px;transition:opacity .3s;", this.root);
-    this.badge.innerHTML = `<button data-act="toggle" style="${BUTTON}background:rgba(24,26,30,.72);margin:0;">Pause and edit &nbsp;<b style="opacity:.6">\`</b></button>`;
+    this.badge.innerHTML = `<button data-act="toggle" style="${BUTTON}background:rgba(24,26,30,.72);margin:0;"><span data-words="">Pause and edit</span> &nbsp;<b style="opacity:.6">\`</b></button>`;
     this.box = make("position:fixed;right:14px;top:14px;width:316px;box-sizing:border-box;padding:14px;border-radius:12px;background:rgba(24,26,30,.94);display:none;", this.root);
     this.dot = make("position:fixed;width:14px;height:14px;margin:-9px 0 0 -9px;border-radius:50%;border:2px solid #ffd166;box-shadow:0 0 0 1px #0008;pointer-events:none;display:none;", this.root);
-    for (const name of ["head", "look", "target", "scope", "note", "rows", "sliders", "foot"]) this.areas.set(name, make("display:block;", this.box));
+    this.flag = make("position:fixed;width:18px;height:18px;margin:-11px 0 0 -11px;border-radius:50%;border:2px solid #7fd4ff;box-shadow:0 0 0 1px #0008,inset 0 0 0 5px #7fd4ff66;pointer-events:none;display:none;", this.root);
+    for (const name of ["head", "ask", "look", "target", "scope", "note", "rows", "sliders", "foot"]) this.areas.set(name, make("display:block;", this.box));
     this.write("head", `<div style="${TEXT}display:flex;justify-content:space-between;align-items:center;margin:0 0 8px;"><b style="font-size:15px">Paused</b>` +
       `<button data-act="toggle" style="${BUTTON}background:#2f7d5b;margin:0;">Resume &nbsp;<b style="opacity:.6">\`</b></button></div>`);
     this.freshInput();
@@ -69,7 +78,7 @@ export class Panel {
     line.setAttribute("style", "display:flex;margin:8px 0;");
     this.input = document.createElement("input");
     this.input.type = "text";
-    this.input.placeholder = "What should change?";
+    this.input.placeholder = this.asked === "Pause and edit" ? "What should change?" : "Or say it in your own words";
     this.input.setAttribute("data-act", "note");
     this.input.setAttribute("style", "all:initial;" + TEXT + "flex:1;min-width:0;box-sizing:border-box;padding:7px 9px;border-radius:7px;background:#0f1013;border:1px solid #4a4e57;");
     const send = document.createElement("button");
@@ -105,15 +114,23 @@ export class Panel {
     this.box.style.display = s.paused ? "block" : "none";
     this.dot.style.display = s.paused && s.mark ? "block" : "none";
     if (s.mark) { this.dot.style.left = Math.round(s.mark.x) + "px"; this.dot.style.top = Math.round(s.mark.y) + "px"; }
+    this.flag.style.display = s.paused && s.flag ? "block" : "none";
+    if (s.flag) { this.flag.style.left = Math.round(s.flag.x) + "px"; this.flag.style.top = Math.round(s.flag.y) + "px"; }
+    const { ask } = s;
+    this.write("ask", ask ? `<div style="${TEXT}margin:0 0 8px;padding:9px 10px;border-radius:7px;background:#17394d;">${ask.text ? `<span style="opacity:.7">“${escape(ask.text)}”</span><br>` : ""}<b>${escape(ask.say)}</b>` +
+      (ask.why ? `<div style="${TEXT}color:#ffb4a2;margin:4px 0 0;">${escape(ask.why)}</div>` : "") +
+      `<div style="${TEXT}margin:8px 0 0;">${ask.options.map(o => `<button data-act="choose" data-choice="${escape(o)}" style="${BUTTON}background:#3767b8;margin:0 6px 6px 0;">${escape(o)}</button>`).join("")}<button data-act="never" style="${BUTTON}">Never mind</button></div></div>` : "");
+    const line = ask ? `Answer: ${ask.say.length > 60 ? ask.say.slice(0, 58) + "…" : ask.say}` : "Pause and edit";
+    if (this.asked !== line) { this.asked = line; this.badge.querySelector("[data-words]")!.textContent = line; this.input.placeholder = ask ? "Or say it in your own words" : "What should change?"; }
     this.write("look", s.away ? `<div style="${TEXT}margin:0 0 8px;"><button data-act="home" style="${BUTTON}">Back to the game's view</button></div>`
       : `<div style="${TEXT}margin:0 0 8px;font-size:12px;opacity:.6;">Drag to look around, scroll to come closer, Shift-drag to move sideways.</div>`);
-    this.write("target", s.error ? `<div style="${TEXT}color:#ffb4a2;">${escape(s.error)}</div>`
+    this.write("target", ask && !s.error && !s.title ? "" : s.error ? `<div style="${TEXT}color:#ffb4a2;">${escape(s.error)}</div>`
       : s.title ? `<div style="${TEXT}"><b>${escape(s.title)}</b><br><span style="opacity:.7">${escape(s.detail ?? "")}</span></div>`
       : `<div style="${TEXT}opacity:.8;">Click an object in the game.</div>`);
     const choice = (all: boolean, text: string) => `<button data-act="${all ? "all" : "one"}" style="${BUTTON}${s.all === all ? "background:#7a5b16;" : ""}">${text}</button>`;
-    this.write("scope", (s.editable && s.copies > 1 ? `<div style="${TEXT}margin:8px 0 0;">Change ${choice(false, "only this one")}${choice(true, `all ${s.copies} copies`)}</div>` : "")
+    this.write("scope", ask ? "" : (s.editable && s.copies > 1 ? `<div style="${TEXT}margin:8px 0 0;">Change ${choice(false, "only this one")}${choice(true, `all ${s.copies} copies`)}</div>` : "")
       + (s.editable && s.together ? `<div style="${TEXT}margin:8px 0 0;opacity:.8;">The game draws ${s.together} of these as one, so all of them change.</div>` : ""));
-    this.areas.get("note")!.style.display = s.editable ? "block" : "none";
+    this.areas.get("note")!.style.display = s.editable || ask ? "block" : "none";
     this.write("rows", s.rows.slice(-4).map(r => `<div style="${TEXT}margin:6px 0;padding:6px 8px;border-radius:7px;background:#0f1013;">` +
       `${r.text ? `“${escape(r.text)}”<br>` : ""}<span style="color:${r.bad ? "#ffb4a2" : r.busy ? "#ffd166" : "#9fd8b8"}">${escape(r.status)}</span></div>`).join(""));
     // A slider that is being dragged must stay the same element, so its value is left out of the comparison.
@@ -153,6 +170,8 @@ export class Panel {
     else if (act === "undo") this.host.undo();
     else if (act === "redo") this.host.redo();
     else if (act === "home") this.host.home();
+    else if (act === "choose") this.host.answer(el.getAttribute("data-choice")!);
+    else if (act === "never") this.host.answer();
   }
 
   /** For tests: writes a note as a person would. */

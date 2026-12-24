@@ -7,7 +7,8 @@ import { hexToLinear, NO_POINT, type Body, type Limb, type Part, type Vec3 } fro
 import { partsIn, rehung } from "./parts.ts";
 
 export type Where = "all" | "top" | "sides" | "bottom" | "click";
-export interface NumberParam { kind: "number"; unit: string; min: number; max: number; default: number; step: number; doc: string }
+/** `near`: a slider goes this far to both sides of the value it starts from, where the whole range would be no use. */
+export interface NumberParam { kind: "number"; unit: string; min: number; max: number; default: number; step: number; doc: string; near?: number }
 export interface ChoiceParam { kind: "choice"; choices: string[]; default: string; doc: string }
 export interface ColorParam { kind: "color"; default: string; doc: string }
 export type Param = NumberParam | ChoiceParam | ColorParam;
@@ -39,11 +40,15 @@ export interface Operation {
   form?: boolean;
   /** It needs a file, so no plan can ask for it, and notes don't know of it: only threert edit replace makes such a step. */
   file?: boolean;
+  /** It says where the object stands and leaves its shape alone, so evaluate() passes over it and no file has it. The game
+   *  shows it (editor/game/place.ts). It is about a whole object of the scene, so it takes no part. */
+  scene?: boolean;
 }
 
 const share = (doc: string, min: number, max: number, def: number, step = 0.01, unit = "of the object's size"): NumberParam =>
   ({ kind: "number", unit, min, max, default: def, step, doc });
 const strength = (doc: string, def: number): NumberParam => share(doc, 0, 1, def, 0.01, "0 none, 1 full");
+const metres = (doc: string): NumberParam => ({ kind: "number", unit: "metres", min: -10000, max: 10000, default: 0, step: 0.01, near: 5, doc });
 const times = (doc: string, max = 5): NumberParam => share(doc, 0.1, max, 1, 0.01, "times its present size");
 
 // ------------------------------------------------------------------------------------------------ noise
@@ -541,6 +546,20 @@ export const OPERATIONS: Record<string, Operation> = {
         job.body.paint(limb, coat => { coat.look = { ...coat.look, emissive: on ? hexToLinear(job.s("color")) : [0, 0, 0], glow: on ? job.n("strength") : 1 }; });
       }
     },
+  },
+  move: {
+    doc: "Puts the object somewhere else in the scene, or turns it on the spot. The numbers start from where the game has put it and go by the player's view at the note.",
+    says: "put it over there, 2 m to the left, a bit closer to me, higher up, next to the door, turn it around",
+    whole: true,
+    scene: true,
+    where: ["all"],
+    params: {
+      right: metres("to the player's right. Below 0 is to the left"),
+      away: metres("away from the player. Below 0 is closer to them"),
+      up: metres("higher up. Below 0 is lower"),
+      turn: { kind: "number", unit: "degrees", min: -360, max: 360, default: 0, step: 1, near: 180, doc: "turned on the spot, counter-clockwise as seen from above" },
+    },
+    run() {},
   },
   replace: {
     doc: "Puts parts that were changed in another program in the place of the asset's own. The steps before it no longer show on them, those after it do.",

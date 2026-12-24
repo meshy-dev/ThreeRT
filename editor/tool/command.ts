@@ -7,7 +7,7 @@ import { describe, partFacts, colorName, writeStep } from "../asset/describe.ts"
 import { editOptions } from "./flags.ts";
 import { OPERATIONS } from "../asset/ops.ts";
 import { allPictures } from "../asset/pictures.ts";
-import { PLANNED, PlanError, allowed, type Place, type Plan, type WrittenStep } from "../asset/plan.ts";
+import { PLANNED, PlanError, allowed, shapes, type Place, type Plan, type WrittenStep } from "../asset/plan.ts";
 import { Store } from "../asset/store.ts";
 import { likeness } from "./likeness.ts";
 
@@ -184,7 +184,7 @@ export async function edit(args: Args) {
       ...(said ? [said] : []),
       !r.changed ? `${r.key} stays at version ${r.version}: nothing to change` : flags.has("dry-run") ? `${r.key} would change` : `${r.key} is at version ${r.version}`,
       ...(r.changed ? [`Steps: ${r.steps.map(s => s.id).join(", ") || "none"}`, `Size: ${size(c.size.before)} → ${size(c.size.after)} m (x × y × z)`, `Triangles: ${c.triangles}, vertices ${c.verticesBefore} → ${c.vertices}`,
-        `Changed parts: ${c.partsChanged.join(", ") || "none"}`] : []), ...r.warnings.map(w => `Warning, ${w.step}: ${w.message}`)].join("\n"));
+        `Changed parts: ${c.partsChanged.join(", ") || "none"}`, ...(r.steps.some(s => !shapes(s)) ? ["Its place in the scene is the game's to show: no file has it."] : [])] : []), ...r.warnings.map(w => `Warning, ${w.step}: ${w.message}`)].join("\n"));
   }
 }
 
@@ -208,9 +208,9 @@ export function catalogue() {
 function helpFor(name?: string) {
   if (name && !OPERATIONS[name]) throw new Error(`There is no operation ${name}. Operations: ${PLANNED.join(", ")}.`);
   const one = ([op, o]: [string, (typeof OPERATIONS)[string]]) => [`${op}: ${o.doc}`, `  where: ${o.where.join(", ")}`,
-    ...Object.entries(o.params).map(([k, p]) => `  ${k}: ${allowed(p)}, default ${p.default}. ${p.doc}`)].join("\n");
+    ...Object.entries(o.params).map(([k, p]) => `  ${k}: ${allowed(p)}, default ${p.default}. ${p.doc}`), ...(o.scene ? ["  On the command line nobody looks at it: right is the world's +x, up +y and away -z."] : [])].join("\n");
   return Object.entries(OPERATIONS).filter(([k, o]) => name ? k === name : !o.file).map(one).join("\n\n") +
-    (name ? "" : "\n\nEvery operation also takes part (a part's name). All but finish and glow take above and below (0 bottom to 1 top).");
+    (name ? "" : "\n\nEvery operation but move also takes part (a part's name). All but finish, glow and move take above and below (0 bottom to 1 top).");
 }
 
 export { colorName, PlanError };

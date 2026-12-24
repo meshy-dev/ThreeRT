@@ -82,6 +82,12 @@ export class Driver {
       case "home": live.home(); return;
       case "camera": { const { camera } = live.stage.view!; return { at: new THREE.Vector3().setFromMatrixPosition(camera.matrixWorld).toArray(), ahead: camera.getWorldDirection(new THREE.Vector3()).toArray(), free: !!live.stage.free }; }
       case "note": return live.submit(a.text, a.all);
+      case "asking": { const { note, ask } = live.asking ?? {}; return { note, ask }; }
+      case "point": {
+        const at = a.object ? this.screen(a.object, a.lift) : a.at ? this.project(new THREE.Vector3(...a.at as [number, number, number])) : { x: a.x * innerWidth, y: a.y * innerHeight }, said = live.point(at.x, at.y);
+        return typeof said === "string" ? { error: said, at } : { ...said, at };
+      }
+      case "answer": live.answer(a.reply); return;
       case "slide": live.setSlider(a.step, a.param, a.value, !!a.done); return;
       case "undo": case "redo": live.back(a.act); return;
       case "scene": return this.scene();

@@ -120,7 +120,7 @@ export class Claude implements Model {
   close() { this.closed = true; for (const p of this.ready) p.close(); this.ready = []; }
 }
 
-/** Answers from a list, for tests: the last line of the question picks one. */
+/** Answers from a list, for tests: the note picks one. After the player's first answer it is that of "<note> +1". */
 export class Recorded implements Model {
   private readonly replies: Record<string, unknown[]>;
   private readonly slow: number | (() => Promise<unknown>);
@@ -130,7 +130,8 @@ export class Recorded implements Model {
     let left: unknown[] | undefined;
     return {
       ask: (content, draft) => {
-        left ??= [...this.replies[String(content).split("\n").at(-1)!.replace(/^Note: /, "")] ?? []];
+        const lines = String(content).split("\n"), at = lines.findLastIndex(l => l.startsWith("Note: ")), rounds = lines.slice(at).filter(l => l.startsWith("Player")).length;
+        left ??= [...this.replies[lines[at]?.slice(6) + (rounds ? ` +${rounds}` : "")] ?? []];
         const value = left.shift();
         if (value instanceof Error || value === undefined) return Promise.reject(value ?? new Error("The model did not answer within 60 seconds. Try again."));
         const early = draft && beforeSliders(JSON.stringify(value));
