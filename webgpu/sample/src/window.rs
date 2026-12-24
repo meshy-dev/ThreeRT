@@ -610,7 +610,8 @@ impl Preview<'_> {
         let focused = self.window.as_ref().is_some_and(|w| w.has_focus());
         #[cfg(target_os = "windows")]
         let focused = focused || self.hud.foreground();
-        focused
+        // (Windows takes a moment to put another window in front of one that was minimised.)
+        focused && !self.minimized
     }
 
     /// Tells the page when its window gets the focus, and when it loses it. Between the two parts of the window it moves
