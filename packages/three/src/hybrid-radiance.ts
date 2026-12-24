@@ -165,7 +165,8 @@ var<private> pathLights: u32; // the list of the cell's surface
 var<private> pathSpread: f32;
 var<private> pathFrom: f32; // it passes everything nearer
 var<private> pathReach: f32; // and ends here, unless zero
-var<private> pathBehind: bool; // it met the hidden side of a surface
+var<private> pathStops: bool; // the hidden side of a solid surface is black and ends it
+var<private> pathBehind: bool; // it met one
 
 fn beginPath(cell: vec2u, ray: u32, mirror: bool, spread: f32, leads: bool) {
   let frame = u32(params.radii.w);
@@ -448,6 +449,8 @@ fn gatherLight(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
       origin += n * params.settings.x;
       pathTrains = (turn + ray) % 8u == 0u;
       pathMarks = select(0u, PASSED_ON, seen);
+      // A cell can lie within a wall or on its far side.
+      pathStops = true;
     } else {
       origin += n * lift;
       pathShades = true;

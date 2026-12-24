@@ -205,7 +205,7 @@ export interface HybridStats {
   /** Probes on the visible surfaces trace the diffuse light. */
   screenProbes: boolean;
   screenProbeBytes: number;
-  screenProbesReason: "radiance-cache" | "storage-limit" | null;
+  screenProbesReason: "joint-denoiser" | "radiance-cache" | "storage-limit" | null;
   reflectionMode: ReflectionMode | null;
   /** Per-pixel camera material inputs in the existing normal prepass. */
   reflectionGuide: boolean;

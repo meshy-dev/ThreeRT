@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import * as T from "three/webgpu";
+import { directPlan } from "../src/hybrid-frame-plan.ts";
 import { checkHybridOptions } from "../src/hybrid-options.ts";
 import { reflectionStateBinding } from "../src/hybrid-reflection-filter.ts";
 import { TemporalFilter } from "../src/hybrid-temporal.ts";
@@ -75,8 +76,7 @@ test("reflection history uses the current parity across display filtering, regri
   const first = draw(51,33);
   const next = draw(51,33);
   assert.equal(first.get(state+1), next.get(state));
-  filter.dynamicResize = true;
-  filter.resize(device,39,25);
+  filter.resize(device,39,25,true);
   const [signals,moments] = commands.splice(0);
   assert.equal(signals.entries.size,8);
   assert.equal(moments.entries.size,2);
@@ -84,7 +84,7 @@ test("reflection history uses the current parity across display filtering, regri
   assert.equal(moments.entries.get(1)?.format,"r32uint");
   assert.equal(draw(39,25).get(state),moments.entries.get(1));
   filter.reset();
-  filter.resize(device,27,17);
+  filter.resize(device,27,17,true);
   assert.equal(commands.length,0);
   assert.equal(filter.reflectionBytes,0);
   draw(27,17);
@@ -95,15 +95,13 @@ test("reflection history uses the current parity across display filtering, regri
   // the old visibility guide and jitter in the new pixel units.
   const motion = new TemporalFilter(12, false);
   motion.usePipelines(pipeline("motion"));
-  motion.jitter.set(0.25, -0.25);
   const params = new Float32Array(256);
   const input = texture(64,32,"rgba16float");
-  motion.prepare(params,scene,camera,null,[]);
+  motion.prepare(params,scene,camera,null,[],undefined,false,undefined,{ ...directPlan, jitter: [0.25, -0.25] });
   motion.bind(device, [], [input]);
   motion.encode(encoder,[input]);
   const [geometry] = commands.splice(0);
-  motion.dynamicResize = true;
-  motion.resize(device,32,16);
+  motion.resize(device,32,16,true);
   const [transfer] = commands.splice(0);
   assert.equal(transfer.entries.size,2);
   assert.equal(transfer.entries.get(0),geometry.entries.get(30));

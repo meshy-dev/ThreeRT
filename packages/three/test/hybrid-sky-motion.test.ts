@@ -3,6 +3,7 @@ import test from "node:test";
 import * as T from "three/webgpu";
 import { vec4 } from "three/tsl";
 import { skyMotionControl } from "../src/hybrid-environment.ts";
+import { directPlan } from "../src/hybrid-frame-plan.ts";
 import { historyControl } from "../src/hybrid-relight.ts";
 import { directionalSky, skyOccluder } from "../src/hybrid-sky-motion.ts";
 import { TemporalFilter } from "../src/hybrid-temporal.ts";
@@ -62,18 +63,19 @@ test("a sky vector needs a rotating view and the same covered background in both
   const image = scene.background = new T.CubeTexture();
   const filter = new TemporalFilter(12);
   const params = new Float32Array(256);
+  let plan = directPlan;
   function draw(turn = 0.02, covered = true, bundle = false) {
     filter.motion.begin();
     if (bundle) filter.motion.hasBundle = true;
     camera.rotation.y += turn;
     camera.updateMatrixWorld();
-    filter.prepare(params, scene, camera, null, [], [], false, covered ? directionalSky(scene, camera) : undefined);
+    filter.prepare(params, scene, camera, null, [], [], false, covered ? directionalSky(scene, camera) : undefined, plan);
     return params[skyMotionControl];
   }
   assert.equal(draw(), 0);
   assert.equal(draw(), 1);
   camera.position.set(1, 0.5, 0);
-  filter.jitter.set(0.25, -0.25);
+  plan = { ...directPlan, jitter: [0.25, -0.25] };
   assert.equal(draw(0), 0);
   assert.equal(params[historyControl + 3], 1);
   assert.equal(draw(), 1);

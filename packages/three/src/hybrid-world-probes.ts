@@ -334,7 +334,9 @@ fn filterWorld(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
     let there = start + ahead - position;
     let here = position + ahead - start;
     if (worldHit(i, worldTexel(there)).distance < length(there) || worldHit(u32(next), worldTexel(here)).distance < length(here)) { continue; }
-    if (other.hit) { other.distance = min(other.distance, own.distance); }
+    // Its hit is no further than ours, nor is a ray that met nothing. It started
+    // further on, perhaps behind a wall that stops ours.
+    other.distance = min(other.distance, own.distance);
     let toHit = start + d * other.distance - position;
     let angle = acos(clamp(dot(toHit, d) / length(toHit), -1.0, 1.0));
     sum += vec4f(worldUnpack(worldTable.traced[next][texel]), 1.0) * (1.0 - saturate(angle / 0.2));
@@ -402,6 +404,7 @@ fn traceWorld(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_ind
   let uv = select((vec2f(texel) + 0.25) / ${resolution / 2}.0, (vec2f(texel) + 0.5) / ${resolution}.0, whole);
   beginPath(vec2u(i, texel.y * ${resolution}u + texel.x), 0u, false, 1.0, true);
   pathFrom = worldStart(level);
+  pathStops = true;
   let hit = cellRay(worldPosition(place, level), probeDirection(uv));
   let light = select(vec3f(0), hit.rgb, all(hit.rgb >= vec3f(0)));
   worldFound[lane] = vec2u(worldPack(light), worldHitPack(hit.w, !pathBehind));
