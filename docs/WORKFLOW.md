@@ -21,6 +21,12 @@ What the renderer's code may be written from is in [PROVENANCE.md](PROVENANCE.md
 - **It is checked before merging.** A PR whose diff or description names a proprietary source file, or cites "its
   source" for a product that is not open source, is not merged; it goes back with this section.
 
+## The live editor
+
+[editor/INTENTION.md](../editor/INTENTION.md) says what the editor is for and holds its contracts, such as that a game
+never notices it and that one note is one edit. Read it before changing anything in `editor/`; a change that breaks a
+contract needs the word of the people who own the editor first. `node --test editor/test/contracts.test.ts` checks it.
+
 ## The merge gate
 
 A PR runs the checks of the highest tier any of its changes needs, and lists their results.

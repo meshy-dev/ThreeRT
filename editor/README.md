@@ -4,6 +4,8 @@ Pause a running three.js game, click an object, write what should change, and go
 The game needs no preparation. Games drawn by `WebGPURenderer` play on the native desktop host or in a browser page, those
 drawn by `WebGLRenderer` in a browser page, with a Vite project, a plain page or a single entry file.
 
+[INTENTION.md](INTENTION.md) says what the editor is for and what every change to it has to keep.
+
 ```sh
 node cli/threert.ts edit play --project editor/sample/rock-yard
 ```
@@ -18,7 +20,10 @@ by the `claude` command, which has to be installed and signed in. Sliders, undo 
    and QE to fly. The game's own view is back on resume, or with the button.
 3. Click a rock, a crate, the lantern, a mushroom or the plant. Choose “only this one” or “all copies”.
 4. Write a note, such as “make the top flatter and mossy”, and press Enter.
-5. Move the sliders, undo (also Cmd+Z), write another note. All of them work on the object that is selected. Press
+5. Some notes need something that only you can show, such as “put it over there”. The panel then says what it needs and
+   the game is yours again: fly there, or press `` ` `` and walk there, pause again and click the place. Or answer in your
+   own words, or press “Never mind” or Escape.
+6. Move the sliders, undo (also Cmd+Z), write another note. All of them work on the object that is selected. Press
    `` ` `` to go on.
 
 A game of your own: `node cli/threert.ts edit play --project ../my-game`. A project without a `threert.json` opens in a
@@ -43,10 +48,41 @@ The rest of ThreeRT uses this folder in two places: `cli/threert.ts` starts `thr
 ## What a note can do
 
 The operations are in one catalogue, [ops.ts](asset/ops.ts): flatten, scale, taper, roughen, smooth, round,
-push, lean, twist, recolor, shade, finish, cover and glow. The command line's help, the validator, the model's
+push, lean, twist, recolor, shade, finish, cover, glow and move. The command line's help, the validator, the model's
 instructions and the sliders all read it, so a new operation is one new entry there. `threert edit ops` prints it.
 
-Not possible, and said so in the panel: how the game behaves, movement, sound, text, new objects, new parts.
+Not possible, and said so in the panel: how the game behaves, movement by itself, sound, text, new objects, new parts.
+
+### Notes that take several rounds
+
+The model can answer a note with a question instead of operations. The kinds of question are a catalogue too,
+[asks.ts](asset/asks.ts):
+
+| It asks for | For example | It gets |
+|---|---|---|
+| a place | “put it over there”, “make it reach up to there” | how far that is, what is there, and a name for the place that an operation can use |
+| an object | “next to that one”, “the same colour as the crate” | its size, colour and look, and the places at its sides |
+| a part | “the little ring”, when the parts have names such as `Mesh_12` | the part, and the spot |
+| a choice | a note that can mean two things that differ a lot | the option |
+
+An answer in other words works for all of them. Nothing changes before the model has all it needs. Then the note is one
+version, and one undo takes it back, however many questions there were. It has six at most. Other objects can be edited
+while a question is open. The command line has no player to ask, so a note there never comes back with a question.
+
+A new kind is an entry in `asks.ts` with what the model reads about it, the facts that `tell()` writes for the answer, and
+the click in [answer.ts](game/answer.ts).
+
+### Moving things
+
+A move is about one object of the scene, in the game's own place for it: what the player clicked, together with the
+meshes that hang together with it, or one of many instances. A plan can also name the `piece` that was clicked or the
+`group` around it. Right and away are the player's at the note. On the command line right is the world's +x and away -z.
+A click on the ground puts the object on it, as deep in it or as high above it as it is now. One on a wall puts it
+against that, one under a roof hangs it there. Its colliders, its body and the lights inside it go along.
+
+An object that the game leaves alone, or steers by its own place, gets the new place as if the game had put it there, so
+its rules go by that. Where the game sets the place all the time, the edit is added when the object is drawn, and the
+panel says that the game's rules may still go by the old place. A turn is always added that way.
 
 ## The command line
 
@@ -167,7 +203,12 @@ had.
   later, are fitted to the edit within three frames.
 - **In a page** ([page.ts](tool/page.ts), [web.ts](../cli/src/web.ts)). The page is the game's own, with its own
   three.js and renderer. A module that runs before the game brings the editor, which talks to a server on this machine.
-- **Notes** ([llm.ts](tool/llm.ts)). One call per note. The model gets the catalogue, a short description of
+- **Places** ([place.ts](game/place.ts)). A move is a step in the list like any other, but no file has it: it says where a
+  copy stands in the game's scene. It is applied in the game and in a build. The game's numbers are kept beside the
+  edit's, and before every picture the two are compared: a game that goes on from the edited place keeps it, and one that
+  sets its own again gets the edit added on top.
+- **Notes** ([llm.ts](tool/llm.ts)). One call per note, and one more after each answer of the player, with all that was
+  asked and answered so far. The model gets the catalogue, a short description of
   the object made by code, and the note. Its answer goes through the same validator as a plan from the command line. A
   plan that is refused goes back once with the reason. The operations are applied as soon as they have arrived; the
   sliders follow a moment later. Sliders and undo never call the model.
@@ -185,6 +226,8 @@ sample without a window, with fixed steps and scripted keys, and compare the gam
 node --test editor/test/game.test.ts    # the in-game code with three.js alone, without the host
 node --test editor/test/draw.test.ts    # what a paused game draws again, and what a click hits
 node --test editor/test/live.test.ts    # pause, swap, colliders, undo, restart, failures
+node --test editor/test/contracts.test.ts   # INTENTION.md
+node editor/test/notes.eval.ts          # what the real model makes of some notes; not part of npm test
 ```
 
 ## Limits
@@ -249,7 +292,11 @@ node --test editor/test/live.test.ts    # pause, swap, colliders, undo, restart,
   open for editing, or opens without its public files.
 - Scripts in the page of a Vite project that are no modules keep the real clock and run on during a pause.
 - An asset compressed with Draco, meshopt or Basis textures can be clicked, but its compressed parts can't be edited.
-- Colliders follow for Rapier only.
+- Colliders follow for Rapier only. With another physics library, or with a list of obstacles that the game has written
+  down for itself, a moved object still blocks the way at its old place.
+- Things that a game has put side by side in the scene without a group around them move one by one: a table and what
+  stands on it, or a figure whose parts are all children of the scene.
+- A move of a single instance stays with its number. A game that gives the numbers to other things later moves those.
 - A picture that can't be read, such as a compressed one, keeps an average light of a quarter under a new colour. Where the
   game sets the colour with a shader of its own, new paint only tints it. An exported GLB shows such paint as a tint in other
   programs.
