@@ -35,6 +35,10 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+# The AVIF decoder: a third smaller and as fast.
+[profile.release.package.crabby-avif]
+opt-level = "s"
+
 [patch.crates-io]
 # Use the same wgpu build as the path tracer, including sparse TLAS writes.
 wgpu = { path = "../../renderer/third_party/wgpu" }

@@ -45,15 +45,18 @@ fn every_sampling_depth_range_and_matrix() {
     }
 }
 
-#[test]
-fn alpha_is_multiplied_in_once() {
-    for name in ["alpha", "alpha-premultiplied"] {
-        let d = read(name);
-        for (x, a) in [(4, 255), (12, 128), (20, 60), (28, 0)] {
-            let [r, g, b] = BLOCKS[(x / 16) as usize].map(|c| codec::premul(c, a));
-            assert_near(name, &d, (x, 4), [r, g, b, a]);
-        }
+/// Alpha falls from opaque to nothing in four steps across the picture.
+fn assert_premultiplied(name: &str) {
+    let d = read(name);
+    for (x, a) in [(4, 255), (12, 128), (20, 60), (28, 0)] {
+        let [r, g, b] = BLOCKS[(x / 16) as usize].map(|c| codec::premul(c, a));
+        assert_near(name, &d, (x, 4), [r, g, b, a]);
     }
+}
+
+#[test]
+fn alpha_is_multiplied_in() {
+    assert_premultiplied("alpha");
 }
 
 #[test]
@@ -79,10 +82,16 @@ fn film_grain() {
     assert!(grain.data[..16 * 4].chunks_exact(4).any(|p| p != &grain.data[..4]));
 }
 
-// What the system's own reader on macOS makes of these is its own affair.
+// What the system's own reader on macOS makes of these is its own affair. (Colours that are premultiplied in the file
+// come out white where they are opaque.)
 #[cfg(not(target_os = "macos"))]
 mod portable {
     use super::*;
+
+    #[test]
+    fn alpha_is_not_multiplied_in_twice() {
+        assert_premultiplied("alpha-premultiplied");
+    }
 
     #[test]
     fn cropped_from_the_corner_only() {

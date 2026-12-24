@@ -55,6 +55,10 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
+# The AVIF decoder: a third smaller and as fast.
+[profile.release.package.crabby-avif]
+opt-level = "s"
+
 # Keep full optimization in the game loop but reuse compiled dependencies on device iterations.
 [profile.device]
 inherits = "release"
