@@ -273,17 +273,6 @@ fn resolveRadiance(@builtin(global_invocation_id) gid: vec3u) {
   var ages = min(unpack4xU8(select(radiance.cells[i].ages, 0xff00u, radiance.cells[i].ages == 0u)) + vec4u(1u, 1u, 1u, 0u), vec4u(255u));
   var shaded = min(unpack4xU8(select(radiance.cells[i].shaded, 0xffu, radiance.cells[i].shaded == 0u)) + vec4u(1u, 1u, 0u, 0u), vec4u(255u));
   if ((marks & (ASKS_LEAVING | ASKS_ARRIVING)) != 0u) { ages.x = 0u; }
-  if (ages.x > 120u) {
-    radiance.light[i] = vec2u(0);
-    radiance.arriving[i] = vec2u(0);
-    radiance.around[i] = vec2u(0);
-    radiance.cells[i].direct = vec2u(0);
-    radiance.cells[i].ages = 0u;
-    radiance.cells[i].shaded = 0u;
-    atomicStore(&radiance.cells[i].kind, 0u);
-    atomicStore(&radiance.tags[i], 0u);
-    return;
-  }
   // Put the outgoing light together again every frame. An average of the whole
   // would add its own delay at every bounce.
   var light = halves(radiance.cells[i].direct);
@@ -375,8 +364,19 @@ fn shareColumns(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
   if (gathers(i)) { radiance.around[i] = share(i, 1u); }
   else if (radiance.around[i].y != 0u) { radiance.around[i] = vec2u(0); }
+  if (atomicLoad(&radiance.tags[i]) == 0u) { return; }
   // The rays of the next frame set new points.
-  if (atomicLoad(&radiance.tags[i]) != 0u) { atomicAnd(&radiance.cells[i].kind, ~PLACED); }
+  let marks = atomicAnd(&radiance.cells[i].kind, ~PLACED);
+  // Empty a cell that nothing asks for. Only here does nobody read its light.
+  if ((radiance.cells[i].ages & 255u) <= 120u || (marks & (ASKS_LEAVING | ASKS_ARRIVING)) != 0u) { return; }
+  radiance.light[i] = vec2u(0);
+  radiance.arriving[i] = vec2u(0);
+  radiance.around[i] = vec2u(0);
+  radiance.cells[i].direct = vec2u(0);
+  radiance.cells[i].ages = 0u;
+  radiance.cells[i].shaded = 0u;
+  atomicStore(&radiance.cells[i].kind, 0u);
+  atomicStore(&radiance.tags[i], 0u);
 }
 `;
 
