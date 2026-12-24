@@ -271,10 +271,12 @@ test("a pause in the middle of a compile, and a compile in the middle of a pause
   same(one, course(await traced(s)), "a run paused during a compile");
 
   // A pause that is over before the compile is.
-  const brief = await other(fixed([win(), { frame: 101, act: "pause", hold: 2, during: [keep] }, { frame: 102, ...keep }, { frame: 299, ...keep }]));
-  await until(brief, async () => (await brief.do("kept")).length === 3, "the end of the run");
-  const [inside, , last] = await brief.do("kept");
-  assert.ok(inside.paused && inside.prize === undefined && last.prize > 0, "the compile outlasted the pause and the trophy came");
+  const brief = await other(fixed([win(), { frame: 101, act: "pause", hold: 2, during: [keep] }]));
+  await until(brief, async () => (await brief.do("clock")).frames > 101, "the end of the pause");
+  const [inside] = await brief.do("kept");
+  assert.ok(inside.paused && inside.prize === undefined, "the trophy's shader was still compiling at the pause");
+  // How many frames that takes is up to the machine.
+  await until(brief, async () => (await brief.do("game")).prize > 0, "the trophy, whose compile outlasted the pause");
   same(one, course(await traced(brief)), "a run with a pause shorter than the compile");
 });
 
