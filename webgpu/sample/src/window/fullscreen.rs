@@ -100,12 +100,14 @@ impl Preview<'_> {
     }
 
     /// The page goes, and what it asked of the window with it.
-    pub(super) fn leave_fullscreen(&mut self) {
+    /// Leaves the full screen. Returns whether the window has its own size again.
+    pub(super) fn windowed(&mut self) -> bool {
         self.page.fullscreen.take();
         self.forget_escape();
         if self.screen.active {
             self.set_fullscreen(false);
         }
+        self.screen.settling.is_none()
     }
 
     pub(super) fn forget_escape(&mut self) {

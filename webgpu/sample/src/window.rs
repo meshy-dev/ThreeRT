@@ -561,7 +561,6 @@ impl Preview<'_> {
     /// the full screen, the pointer and the controllers, which are for the player to give again.
     fn next_page(&mut self) -> Result<(), String> {
         self.release_pointer_lock();
-        self.leave_fullscreen();
         let visit = leave(self.ctx);
         webgpu::wait_present();
         self.live = None;
@@ -1177,12 +1176,6 @@ impl ApplicationHandler for Preview<'_> {
             el.exit();
             return;
         }
-        if self.page.navigate.take()
-            && let Err(e) = self.next_page()
-        {
-            self.fail(el, &e);
-            return;
-        }
         if let Err(e) = self.sync_size() {
             self.fail(el, &e);
             return;
@@ -1190,6 +1183,14 @@ impl ApplicationHandler for Preview<'_> {
         if self.user_entry {
             self.check_page();
             self.sync_fullscreen();
+        }
+        // (The next page starts with the size it will have.)
+        if self.page.navigate.get() && self.windowed() {
+            self.page.navigate.set(false);
+            if let Err(e) = self.next_page() {
+                self.fail(el, &e);
+                return;
+            }
         }
         self.sync_pointer_lock();
         self.sync_gamepads();
