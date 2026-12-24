@@ -16,7 +16,7 @@ final class Program: NSObject, NSApplicationDelegate {
             try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
             var size = contract.size
             if let s = settings["size"] as? [Double], s.count == 2 { size = CGSize(width: s[0], height: s[1]) }
-            launch = Page.Launch(title: name, content: Content(resources.appendingPathComponent("app", isDirectory: true)), scripts: resources.appendingPathComponent("page", isDirectory: true), contract: contract,
+            launch = Page.Launch(title: name, content: PageContent(resources.appendingPathComponent("app", isDirectory: true)), scripts: resources.appendingPathComponent("page", isDirectory: true), contract: contract,
                                  saves: (support, "storage"), diagnostic: Hooks.testing)
             widget = Widget(name: name, contract: contract, keep: support.appendingPathComponent("place.json"), size: size, fixed: settings["fixed"] as? Bool ?? true)
         } catch { return stopped(error.localizedDescription) }

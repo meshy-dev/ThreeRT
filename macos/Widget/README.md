@@ -32,12 +32,13 @@ let contract = try Contract(at: resources.appendingPathComponent("threert.host.j
 let widget = Widget(name: "Player", contract: contract, keep: support.appendingPathComponent("place.json"), size: contract.size)
 widget.items = { [Widget.Item("Library…") { showLibrary() }] }                              // more in its menu
 widget.onDrop = { urls in library.add(urls) }                                               // files are yours, not the page's
+widget.onHover = { on in controls(on) }                                                      // the pointer is on a solid part
 widget.onMessage = { type, m in if type == "host" { … m["value"] … } }                      // ThreeRT.host.post(value)
-widget.open(Page.Launch(title: "Player", content: Content(pageFolder), scripts: scripts, contract: contract, host: ["messages": true]))
+widget.open(Page.Launch(title: "Player", content: PageContent(pageFolder), scripts: scripts, contract: contract, host: ["messages": true]))
 widget.page.post(["time": 12.5])                                                            // ThreeRT.host.onMessage
 ```
 
-`Content(folder, more:)` serves files to the page that are not in its package. The page reaches nothing else: no network, no
+`PageContent(folder, more:)` serves files to the page that are not in its package. The page reaches nothing else: no network, no
 files, no other API of the program.
 
 There is one page in a process.

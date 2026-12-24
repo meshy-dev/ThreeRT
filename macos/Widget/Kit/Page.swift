@@ -59,7 +59,7 @@ final class CanvasView: NSView {
 final class Page: NSObject {
     struct Launch {
         var title: String
-        var content: Content
+        var content: PageContent
         /// The folder with runtime.js, three.js, player.js and hud.js of ThreeRT (android/build.ts --js-only).
         var scripts: URL
         var contract: Contract
@@ -155,7 +155,7 @@ final class Page: NSObject {
             var host = launch.host
             host["id"] = contract.id; host["platform"] = contract.platform; host["form"] = contract.form; host["capabilities"] = contract.capabilities
             var boot: [String: Any] = [
-                "game": try launch.content.game(launch.title), "url": Content.origin + "index.html", "title": launch.title, "host": host,
+                "game": try launch.content.game(launch.title), "url": PageContent.origin + "index.html", "title": launch.title, "host": host,
                 "desktop": "macos", "platform": "macos", "clear": contract.has("display.clear"), "demand": contract.has("frame.demand"),
                 "adaptive": false, "fixed": false, "benchmark": false, "companion": false, "renderer": "native", "preset": "original", "tune": "handheld", "quality": "", "targetFps": 0,
                 "lang": Locale.preferredLanguages.first ?? "en-US", "input": ["capabilities": inputs, "mode": "keyboard", "scheme": "keyboard"],

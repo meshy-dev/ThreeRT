@@ -34,7 +34,7 @@ struct Contract {
 }
 
 /// A packaged page (cli/src/package.ts). To the page its files are at https://app.threert.local/.
-struct Content: Sendable {
+struct PageContent: Sendable {
     static let origin = "https://app.threert.local/"
     let folder: URL
     /// More that the page may read, by its path from the site root. Called on a queue of its own.
