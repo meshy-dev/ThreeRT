@@ -7,9 +7,11 @@
 // vertex colours needs a new one.
 import * as THREE from "three/webgpu";
 import { aboveBones, unstretched, type Look, type Model, type Part, type Vec3 } from "../asset/model.ts";
+import { SLOTS, type Slot } from "../asset/pictures.ts";
 import { applies, evaluate, variant, type Result, type Step, type StepCache } from "../asset/plan.ts";
 import { FADE, INSTANCES, NODES, PICTURE, fadeIn, follow, hues, instanceGain, meet, patched, pictureGain } from "./fade.ts";
 import { sphereOf } from "./measure.ts";
+import { FIELDS, Textures } from "./textures.ts";
 import { partId, type Asset, type Copy, type Tracker } from "./track.ts";
 
 type Numbers = Float32Array | Uint8Array | Uint16Array | Uint32Array | Int8Array | Int16Array | Int32Array;
@@ -107,8 +109,9 @@ export class Swapper {
   private readonly models = new WeakMap<THREE.BufferGeometry | Asset, Map<string, { model: Model; round: number }>>();
   private readonly reads = new WeakMap<object, { version: number; array: Float32Array }>();
   private readonly caches = new Map<string, StepCache>();
-  /** Pictures that were not there yet when their light was asked for. */
+  /** Pictures that were not there yet when they or their light were asked for. */
   private readonly late = new Map<THREE.Texture, Set<Asset>>();
+  private readonly textures = new Textures();
   private readonly ids = new WeakMap<object, number>();
   /** What the last show() left on each mesh. */
   private readonly put = new WeakMap<THREE.Mesh, Put>();
@@ -264,6 +267,10 @@ export class Swapper {
         built = this.build(original, mine, copy.id, version, shape + variant(mine, copy.id), key + variant(mine.map((s, i) => i === mine.length - 1 ? { ...s, values: {} } : s), copy.id));
       }
       if (built) built.used = ++this.uses;
+      // The new shape has other places on the picture, so the two go on together.
+      const coming = built?.model.parts.flatMap(p => this.textures.coming(p.look.pictures)) ?? [];
+      for (const t of coming) this.late.set(t, (this.late.get(t) ?? new Set()).add(asset));
+      if (coming.length) { late++; continue; }
       models.set(copy, built?.model ?? original);
       for (const w of built?.warnings ?? []) if (!warnings.some(o => o.step === w.step && o.message === w.message)) warnings.push(w);
       for (const { id, ref, plain } of [...[...copy.meshes].map(([id, ref]) => ({ id, ref, plain: false })), ...copy.echoes.map(e => ({ ...e, plain: true }))]) {
@@ -284,6 +291,8 @@ export class Swapper {
             if (geometries.size >= 256 && Math.log2(geometries.size) % 1 === 0) this.prune(geometries, plan);
           }
           if (!plain) for (const n of unseen(home.material, part, was)) notes.add(n);
+          const broken = this.textures.broken(part.look.pictures);
+          if (broken.length) notes.add(`The picture for ${part.name}'s ${broken.join(" and ")} can't be read here, so it does not show.`);
           edited++;
         }
         plan.push({ mesh, home, built, geometry, part, was, plain, foreign });
@@ -339,9 +348,9 @@ export class Swapper {
         if (!sameShape(before, geometry)) reshaped.push({ mesh, before });
       }
       if ((mesh as THREE.SkinnedMesh).isSkinnedMesh && !foreign) { const m = aboveBones(part); growBones(mesh as THREE.SkinnedMesh, m && new THREE.Matrix4().fromArray(m)); }
-      const { base, look } = this.rest(mesh), values = plain ? {} : changes(look, part, was);
+      const { base, look } = this.rest(mesh), values = plain ? {} : changes(look, part, was, this.textures);
       let outfit: Outfit | undefined;
-      const fresh = !plain && !!part.fade && part.fade !== was.fade, fade = fresh ? hues(mesh, look) : 0;
+      const fresh = !plain && !!part.fade && part.fade !== was.fade, fade = fresh ? hues(mesh, repainted(look, values)) : 0;
       if (!plain && (fade || part.look !== was.look || part.color !== was.color)) {
         // Also a colour that the edit has left as it is: paint is mixed with the one under it, and what is white already may
         // not stay so. No edit is made from the others, and working it out again for each of them would stop the game.
@@ -397,7 +406,7 @@ export class Swapper {
         if (put.again <= 20) out.add(asset);
       }
     });
-    for (const [picture, assets] of this.late) if ((picture.image as { width?: number } | undefined)?.width) { this.late.delete(picture); for (const a of assets) out.add(a); }
+    for (const [picture, assets] of this.late) if (this.textures.settled(picture) ?? (picture.image as { width?: number } | undefined)?.width) { this.late.delete(picture); for (const a of assets) out.add(a); }
     for (const [asset, { shapes, tries }] of this.unfit) if (tries <= 20 && shapes.some(({ ref, geometry }) => { const mesh = ref.deref(); return mesh && mesh.geometry !== geometry; })) out.add(asset);
     return out;
   }
@@ -538,6 +547,8 @@ export class Swapper {
         }
       }
       if (part.color && !out.hasAttribute("color")) attribute("color", part.color, 4);
+      // The first picture on a part comes with places for its vertices.
+      for (const r of part.rest) if (r.name.startsWith("TEXCOORD_") && !was.rest.some(o => o.name === r.name)) attribute(Object.keys(NAMES).find(n => NAMES[n] === r.name)!, r.array, r.size);
       if (fade) attribute(FADE, Float32Array.from({ length: part.fade!.length * 3 }, (_, i) => i % 3 ? fade[i % 3 - 1] : part.fade![i / 3]), 3);
       const Index = old.index?.array instanceof Uint16Array && part.position.length / 3 < 65535 ? Uint16Array : Uint32Array;
       if (!faces) out.setIndex(buffer(part.index, () => new THREE.BufferAttribute(Index.from(part.index), 1))); else if (old.index) out.setIndex(old.index);
@@ -570,9 +581,9 @@ export class Swapper {
 
   /** What takes the light of the colours that give way on this mesh to 1: the picture's and the instances'. */
   private fade(asset: Asset, mesh: THREE.Mesh, part: Part, was: Part): [number, number] | undefined {
-    const { look } = this.rest(mesh), what = part.fade && part.fade !== was.fade ? hues(mesh, look) : 0, map = look.map as THREE.Texture;
+    const rest = this.rest(mesh).look, look = repainted(rest, this.textures.on(rest, part, was)), what = part.fade && part.fade !== was.fade ? hues(mesh, look) : 0, map = look.map as THREE.Texture;
     if (!what) return undefined;
-    const uv = what & PICTURE ? part.rest.find(r => named(r, map.channel ? `uv${map.channel}` : "uv"))?.array : undefined;
+    const uv = what & PICTURE ? part.rest.findLast(r => named(r, map.channel ? `uv${map.channel}` : "uv"))?.array : undefined;
     const picture = what & PICTURE ? pictureGain(map, uv, part.fade!) : { gain: 1, ready: true };
     if (!picture.ready) this.late.set(map, (this.late.get(map) ?? new Set()).add(asset));
     return [picture.gain, what & INSTANCES ? instanceGain(mesh as THREE.InstancedMesh) : 1];
@@ -582,6 +593,9 @@ export class Swapper {
   tidy(keep = VERSIONS) {
     this.untidy = false;
     for (const m of this.old.splice(0)) m.dispose();
+    const worn = new Set<unknown>();
+    this.each((_, __, { outfit }) => { for (const v of Object.values(outfit?.values ?? {})) worn.add(v); });
+    this.textures.tidy(worn);
     if (this.built.size <= keep) return;
     const live = this.live();
     for (const [key, b] of [...this.built].sort((a, b) => a[1].used - b[1].used)) {
@@ -726,7 +740,7 @@ function lookOf(m: AnyMaterial, file: Look): Look {
 }
 
 /** The values that an edited part needs on a material, as far as it has them. */
-function changes(material: AnyMaterial, part: Part, was: Part): Record<string, unknown> {
+function changes(material: AnyMaterial, part: Part, was: Part, textures: Textures): Record<string, unknown> {
   const out: Record<string, unknown> = {}, { look } = part, old = was.look, differ = (a: number[], b: number[]) => a.some((v, i) => v !== b[i]);
   if (differ(look.color, old.color)) out.color = new THREE.Color().setRGB(...look.color, THREE.LinearSRGBColorSpace);
   if (look.roughness !== old.roughness) out.roughness = look.roughness;
@@ -734,9 +748,13 @@ function changes(material: AnyMaterial, part: Part, was: Part): Record<string, u
   if (differ(look.emissive, old.emissive)) out.emissive = new THREE.Color().setRGB(...look.emissive, THREE.LinearSRGBColorSpace);
   if (look.glow !== old.glow) out.emissiveIntensity = look.glow;
   if (part.color && part.color !== was.color && !material.vertexColors) out.vertexColors = true;
+  Object.assign(out, textures.on(material, part, was));
   for (const name of Object.keys(out)) if (material[name] === undefined) delete out[name];
   return out;
 }
+
+/** A material as it looks with an edit's picture. */
+const repainted = (look: AnyMaterial, { map }: Record<string, unknown>): AnyMaterial => map === undefined ? look : Object.assign(Object.create(look), { map });
 
 /** Fields of a material that say which one it is. */
 const NOT_LOOK = new Set(["uuid", "id", "name", "type", "version", "_listeners"]);
@@ -753,6 +771,7 @@ function unseen(material: AnyMaterial, part: Part, was: Part): string[] {
   check(a.roughness !== b.roughness, "shine", "roughness", "roughnessNode");
   check(a.metalness !== b.metalness && a.roughness === b.roughness, "metal", "metalness", "metalnessNode");
   check(a.emissive.some((v, i) => v !== b.emissive[i]) || a.glow !== b.glow, "glow", "emissive", "emissiveNode");
+  for (const [slot, from] of Object.entries(a.pictures ?? {}) as [Slot, string | null][]) if (from !== b.pictures?.[slot]) check(true, `picture for its ${SLOTS[slot][1]}`, FIELDS[slot][0], { color: "colorNode", shine: "roughnessNode", bumps: "normalNode", shade: "aoNode", glow: "emissiveNode" }[slot]);
   if (lacks.length) out.push(`The material of ${part.name} has no ${lacks.join(" and no ")} in this game, so that change can't be seen.`);
   return out;
 }
@@ -778,7 +797,7 @@ const isIdentity = (m: THREE.Matrix4) => m.elements.every((v, i) => v === (i % 5
 function lookKey(part: Part, was: Part): string {
   const a = part.look, b = was.look, painted = !!part.color && part.color !== was.color;
   const changed = [a.color.some((v, i) => v !== b.color[i]) && a.color, a.roughness !== b.roughness && a.roughness, a.metalness !== b.metalness && a.metalness,
-    a.emissive.some((v, i) => v !== b.emissive[i]) && a.emissive, a.glow !== b.glow && a.glow, painted];
+    a.emissive.some((v, i) => v !== b.emissive[i]) && a.emissive, a.glow !== b.glow && a.glow, painted, ...(a.pictures ? [a.pictures] : [])];
   return JSON.stringify(changed);
 }
 

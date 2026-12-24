@@ -16,7 +16,9 @@ export interface Gltf {
   buffers?: { byteLength: number; uri?: string }[];
   skins?: { joints: number[]; inverseBindMatrices?: number; skeleton?: number }[];
   animations?: { name?: string; samplers: { input: number }[] }[];
-  images?: { mimeType?: string; uri?: string }[];
+  images?: { mimeType?: string; uri?: string; bufferView?: number; name?: string }[];
+  textures?: { source?: number; sampler?: number; extensions?: Record<string, { source?: number }> }[];
+  samplers?: Record<string, number>[];
   extensionsUsed?: string[];
   extensionsRequired?: string[];
   [key: string]: unknown;
@@ -33,13 +35,15 @@ export interface GltfMaterial {
   name?: string;
   pbrMetallicRoughness?: {
     baseColorFactor?: number[]; metallicFactor?: number; roughnessFactor?: number;
-    baseColorTexture?: { index: number }; metallicRoughnessTexture?: { index: number };
+    baseColorTexture?: TextureInfo; metallicRoughnessTexture?: TextureInfo;
   };
   emissiveFactor?: number[];
-  emissiveTexture?: { index: number };
+  normalTexture?: TextureInfo; occlusionTexture?: TextureInfo; emissiveTexture?: TextureInfo;
   extensions?: Record<string, any>;
   [key: string]: unknown;
 }
+export interface TextureInfo { index: number; texCoord?: number; scale?: number; strength?: number; extensions?: { KHR_texture_transform?: TextureShift } & Record<string, unknown> }
+export interface TextureShift { offset?: number[]; rotation?: number; scale?: number[]; texCoord?: number }
 export interface GltfAccessor {
   bufferView?: number; byteOffset?: number; componentType: number; count: number; type: string;
   normalized?: boolean; min?: number[]; max?: number[]; sparse?: { count: number; indices: { bufferView: number; byteOffset?: number; componentType: number }; values: { bufferView: number; byteOffset?: number } };
@@ -147,15 +151,20 @@ export class GlbWriter {
     this.size = align4(glb.bin.length);
   }
 
-  add(array: Numbers, type: string, opts: { target?: number; normalized?: boolean; bounds?: boolean } = {}): number {
-    const { json } = this;
-    const bytes = new Uint8Array(array.buffer, array.byteOffset, array.byteLength);
-    const view = { buffer: 0, byteOffset: this.size, byteLength: bytes.length, ...(opts.target ? { target: opts.target } : {}) };
+  private view(bytes: Uint8Array, target?: number): number {
+    const view = { buffer: 0, byteOffset: this.size, byteLength: bytes.length, ...(target ? { target } : {}) };
     this.parts.push(bytes);
     this.size += align4(bytes.length);
+    return (this.json.bufferViews ??= []).push(view) - 1;
+  }
+
+  addPicture(bytes: Uint8Array, mimeType: string): number { return (this.json.images ??= []).push({ mimeType, bufferView: this.view(bytes) }) - 1; }
+
+  add(array: Numbers, type: string, opts: { target?: number; normalized?: boolean; bounds?: boolean } = {}): number {
+    const { json } = this;
     const size = COMPONENTS[type];
     const componentType = Number(Object.entries(TYPES).find(([, [T]]) => array instanceof T)![0]);
-    const accessor: GltfAccessor = { bufferView: (json.bufferViews ??= []).push(view) - 1, componentType, count: array.length / size, type };
+    const accessor: GltfAccessor = { bufferView: this.view(new Uint8Array(array.buffer, array.byteOffset, array.byteLength), opts.target), componentType, count: array.length / size, type };
     if (opts.normalized) accessor.normalized = true;
     if (opts.bounds) {
       accessor.min = Array(size).fill(Infinity); accessor.max = Array(size).fill(-Infinity);

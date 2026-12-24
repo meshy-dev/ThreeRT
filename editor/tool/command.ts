@@ -6,8 +6,10 @@ import type { Args } from "../../cli/threert.ts";
 import { describe, partFacts, colorName, writeStep } from "../asset/describe.ts";
 import { editOptions } from "./flags.ts";
 import { OPERATIONS } from "../asset/ops.ts";
+import { allPictures } from "../asset/pictures.ts";
 import { PLANNED, PlanError, allowed, type Place, type Plan, type WrittenStep } from "../asset/plan.ts";
 import { Store } from "../asset/store.ts";
+import { likeness } from "./likeness.ts";
 
 export const EDIT_HELP = `threert edit: change a game's 3D assets with a list of operations
 
@@ -122,7 +124,8 @@ export async function edit(args: Args) {
       const file = str("with");
       if (!file) throw new Error(`threert edit replace ${name} --with <file.glb>. Write the file to start from with threert edit export ${name} --out <dir>.`);
       if (!existsSync(resolve(file))) throw new Error(`There is no file ${resolve(file)}`);
-      const done = store.replace(key, new Uint8Array(readFileSync(resolve(file))), store.place(key, str("copy")?.split(",")), { part: str("part"), note: str("note") ?? `from ${basename(file)}`, dry: flags.has("dry-run"), expect });
+      const other = new Uint8Array(readFileSync(resolve(file))), same = await likeness(store.pictures(key), allPictures(other));
+      const done = store.replace(key, other, store.place(key, str("copy")?.split(",")), { part: str("part"), same, note: str("note") ?? `from ${basename(file)}`, dry: flags.has("dry-run"), expect });
       report(done, done.kept.length ? `The file does not have ${done.kept.join(", ")}, so ${done.kept.length === 1 ? "that stays as it is" : "those stay as they are"}.` : "");
       return;
     }

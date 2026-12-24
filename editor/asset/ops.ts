@@ -546,15 +546,16 @@ export const OPERATIONS: Record<string, Operation> = {
     doc: "Puts parts that were changed in another program in the place of the asset's own. The steps before it no longer show on them, those after it do.",
     says: "", where: ["all"], params: {}, file: true,
     run({ body, file, warn }) {
-      const shapes = new Map<Limb, Part>();
+      const shapes = new Map<Limb, Part>(), repainted = new Set<Limb>();
       for (const taken of partsIn(file!)) {
         const { part, primitive, look } = taken, limb = body.limbsOf(part).find(l => l.part.primitive === primitive);
         if (!limb) { warn(`the asset has no part ${part} any more, so that one was left out`); continue; }
         const shape = rehung(taken, limb.part);
         if (shape) shapes.set(limb, shape); else if (taken.shape) warn(`${part} hangs on bones that the asset does not have any more, so its shape was left out`);
-        if (look) body.paint(limb, coat => { coat.look = { ...coat.look, ...look }; });
+        if (look) body.paint(limb, coat => { coat.look = { ...coat.look, ...look, ...(look.pictures ? { pictures: { ...coat.look.pictures, ...look.pictures } } : {}) }; });
+        if (look?.pictures?.color) repainted.add(limb);
       }
-      if (shapes.size) body.replace(shapes);
+      if (shapes.size) body.replace(shapes, repainted);
     },
   },
 };

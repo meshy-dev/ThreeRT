@@ -3,12 +3,13 @@
 // only read it.
 import { readGLB } from "./glb.ts";
 import { loadModel, type Look, type Part } from "./model.ts";
+import { addPictures, type Slot } from "./pictures.ts";
 
 /** What has changed on one part. `shape`: its new surface, without the scale that an animated object has above its
  *  skeleton. `bones`: the names of the bones that its vertices go by. `look`: the material's numbers that are others now. */
 export interface Taken { part: string; primitive: number; shape?: Part; bones?: string[]; look?: Partial<Look> }
-/** The same as the file says it. `node`: the one that has the shape. */
-export type Listed = Omit<Taken, "shape"> & { node?: number };
+/** The same as the file says it. `node`: the one that has the shape. `pictures`: the material that has each of them. */
+export type Listed = Omit<Taken, "shape" | "look"> & { node?: number; look?: Omit<Partial<Look>, "pictures"> & { pictures?: Partial<Record<Slot, number | null>> } };
 
 // A file is named after what is in it, so one with a known name never has to be read again.
 const known = new Map<string, Uint8Array | Taken[]>();
@@ -20,10 +21,13 @@ export function partsIn(name: string): Taken[] {
   let parts = known.get(name) ?? [];
   if (parts instanceof Uint8Array) {
     const glb = readGLB(parts), { parts: shapes } = loadModel(glb), list = (glb.json.asset as { extras?: { parts?: Listed[] } }).extras?.parts ?? [];
-    known.set(name, parts = list.map(({ node, ...t }) => ({ ...t, shape: node === undefined ? undefined : shapes.find(s => s.node === node) })));
+    addPictures(name, glb);
+    known.set(name, parts = list.map(({ node, look, ...t }) => ({ ...t, shape: node === undefined ? undefined : shapes.find(s => s.node === node), ...(look ? { look: { ...look, pictures: from(name, look.pictures) } } : {}) })));
   }
   return parts;
 }
+
+const from = (name: string, pictures: NonNullable<Listed["look"]>["pictures"]) => pictures && Object.fromEntries(Object.entries(pictures).map(([slot, material]) => [slot, material === null ? null : `${name}/${material}`]));
 
 /** A taken surface as a part of the asset can have it. The asset may have been exported again since, with its bones in
  *  another order. Undefined when one of them is gone. */

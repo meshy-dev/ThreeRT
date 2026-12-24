@@ -122,7 +122,7 @@ test("a file with one part alone, one under another name, and one that is no par
   assert.throws(() => s.replace(crate, new GlbWriter(packed).finish(), {}), /Draco.*without compression/s);
 });
 
-test("the material's numbers come along, alone or with a shape, and pictures do not", () => {
+test("the material's numbers come along, alone or with a shape, but not those for a picture that is missing", () => {
   const s = project();
   s.apply(crate, { add: [{ op: "scale", height: 2 }] }, {}, "cli");
   const red = s.replace(crate, elsewhere(out(s, crate), only("Lid", p => ({ look: { ...p.look, color: [1, 0, 0], roughness: 0.1 } }))), {}), look = part(now(s, crate), "Lid").look;
@@ -131,7 +131,7 @@ test("the material's numbers come along, alone or with a shape, and pictures do 
   assert.equal(size(now(s, crate), "Lid")[1], size(s.source(crate).model, "Lid")[1], "its shape still follows the slider");
   const picture = s.replace(crate, elsewhere(out(s, crate), only("Box", p => ({ look: { ...p.look, textured: true, color: [1, 1, 1] } }))), {});
   assert.equal(picture.changed, false);
-  assert.match(picture.warnings[0].message, /Box has a picture in the file. Pictures are not taken over yet/);
+  assert.match(picture.warnings[0].message, /^The picture for Box's colour is missing in the file, so it was not taken over/);
 });
 
 test("a file that comes back again takes the place of the one before, as far as it has all of it", () => {

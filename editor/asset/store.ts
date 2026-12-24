@@ -15,6 +15,7 @@ import { loadModel, saveModel, type Model, type Vec3 } from "./model.ts";
 import { applies, applyPlan, evaluate, measureChange, slidersFor, variant, withParts, type Place, type Plan, type Result, type Slider, type Step } from "./plan.ts";
 import { OPERATIONS } from "./ops.ts";
 import { addParts, hasParts } from "./parts.ts";
+import { allPictures } from "./pictures.ts";
 import { takeParts } from "./take.ts";
 
 export interface Version { id: number; by: "note" | "slider" | "cli"; note?: string; steps: Step[]; sliders: Slider[] }
@@ -142,6 +143,11 @@ export class Store {
     return out;
   }
 
+  /** The pictures that an asset has or has had: its own, and those that came with a step. */
+  pictures(key: string): Uint8Array[] {
+    return [this.source(key).bytes, ...this.parts(this.read(key).versions.flatMap(v => v.steps), []).values()].flatMap(allPictures);
+  }
+
   /** The same list, ready to be worked out. A file that is gone is only a warning then, or nobody could take its step out. */
   private ready(steps: Step[]): Step[] {
     for (const [name, bytes] of this.parts(steps.filter(s => s.file && !hasParts(s.file)), [])) addParts(name, bytes);
@@ -243,7 +249,7 @@ export class Store {
   }
 
   /** Puts the parts that a GLB from another program has changed in the place of the asset's. `part`: only this one. */
-  replace(key: string, other: Uint8Array, place: Place, { part, ...how }: { part?: string; note?: string; dry?: boolean; expect?: number } = {}) {
+  replace(key: string, other: Uint8Array, place: Place, { part, same, ...how }: { part?: string; same?: (a: Uint8Array, b: Uint8Array) => boolean; note?: string; dry?: boolean; expect?: number } = {}) {
     let kept: string[] = [];
     const done = this.change(key, place, { by: "cli", ...how }, (before, source, file) => {
       const { model } = source, meant = place.on ?? this.copies(key).map(c => c.id), copy = meant[0], shapes = new Map<string, string[]>();
@@ -251,7 +257,7 @@ export class Store {
       // The file has one of their shapes, and nobody can say which.
       if (shapes.size > 1) throw new Error(`${meant.join(" and ")} do not have the same shape now, so one file can't be for all of them. Say which it is for: ${[...shapes.values()].map(c => "--copy " + c.join(",")).join(", or ")}.`);
       const last = before.at(-1), again = last?.file && String(last.on) === String(place.on) && !last.except;
-      const from = (steps: Step[]) => takeParts(source, evaluate(model, this.ready(steps), copy).model, other, part);
+      const from = (steps: Step[]) => takeParts(source, evaluate(model, this.ready(steps), copy).model, other, part, same);
       let base = before, found = from(before);
       const anew = found.changed;
       // The file has all that the one before it had. That one would only make the list and the game's files longer.

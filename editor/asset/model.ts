@@ -7,6 +7,7 @@
 // Every number that ends up in a mesh is made with + - * / and Math.sqrt only. Those give the same bits in every
 // JavaScript engine, so the game and the CLI build the same mesh from the same steps.
 import { GlbWriter, readAccessor, readFloats, readGLB, type Glb, type GltfMaterial, type Numbers } from "./glb.ts";
+import { Given, pictureAt, putPicture, slots, type Pictures } from "./pictures.ts";
 
 export type Vec3 = [number, number, number];
 type Mat = ArrayLike<number>; // column-major 4 x 4, as in glTF and three.js
@@ -22,6 +23,8 @@ export interface Bone { name: string; world: number[]; carries: number[] }
 export interface Look {
   color: Vec3; alpha: number; roughness: number; metalness: number; emissive: Vec3; glow: number;
   textured: boolean; /** Shine and metal come from a texture. */ shineTextured?: boolean; name: string;
+  /** Pictures that are not the file's own any more. */
+  pictures?: Pictures;
 }
 export interface Part {
   id: string; name: string; node: number; mesh: number; primitive: number; material: number;
@@ -286,7 +289,7 @@ export function saveModel(source: Uint8Array, before: Model, after: Model, versi
   const glb = readGLB(source), w = new GlbWriter(glb), { json } = w;
   const changed = after.parts.filter((p, i) => p !== before.parts[i]);
   // A mesh or material that something unedited also uses must keep its old form.
-  const meshUsers = new Map<number, number>(), newMesh = new Map<number, number>(), newMaterial = new Map<string, number>();
+  const meshUsers = new Map<number, number>(), newMesh = new Map<number, number>(), newMaterial = new Map<string, number>(), given = new Given();
   for (const n of json.nodes ?? []) if (n.mesh !== undefined) meshUsers.set(n.mesh, (meshUsers.get(n.mesh) ?? 0) + 1);
   // Lines, strips and whatever else is no part have a look to keep too.
   const ids = new Set(after.parts.map(p => p.id));
@@ -320,7 +323,7 @@ export function saveModel(source: Uint8Array, before: Model, after: Model, versi
       if (material === undefined) {
         const own = part.material < 0 ? {} : structuredClone(glb.json.materials![part.material]);
         const others = elsewhere.has(part.material) || after.parts.some(p => p.material === part.material && !sameLook(p.look, part.look));
-        writeLook(json, own, part.look, was.look);
+        writeLook(w, own, part.look, was.look, given);
         if (others || part.material < 0) material = (json.materials ??= []).push(own) - 1;
         else json.materials![material = part.material] = own;
         newMaterial.set(key, material);
@@ -350,7 +353,7 @@ export function writeSurface(w: GlbWriter, target: { attributes: Record<string, 
   }
   const names = ["", "SCALAR", "VEC2", "VEC3", "VEC4"];
   for (const [i, a] of part.rest.entries()) {
-    if (a.array === was.rest?.[i].array) continue;
+    if (a.array === was.rest?.[i]?.array) continue;
     let data: Numbers = a.array;
     const max = a.integer === "u8" ? 255 : 65535;
     if (a.integer) {
@@ -368,8 +371,9 @@ export function writeSurface(w: GlbWriter, target: { attributes: Record<string, 
   }
 }
 
-function writeLook(json: Glb["json"], m: GltfMaterial, now: Look, was: Look) {
-  const pbr = m.pbrMetallicRoughness ??= {};
+function writeLook(w: GlbWriter, m: GltfMaterial, now: Look, was: Look, given: Given) {
+  const { json } = w, pbr = m.pbrMetallicRoughness ??= {};
+  for (const slot of slots) { const from = now.pictures?.[slot]; if (from !== undefined && from !== was.pictures?.[slot]) putPicture(w, m, slot, from === null ? undefined : pictureAt(from, slot), given); }
   if (now.color.some((v, i) => v !== was.color[i])) pbr.baseColorFactor = [...now.color, now.alpha];
   if (now.roughness !== was.roughness) pbr.roughnessFactor = now.roughness;
   if (now.metalness !== was.metalness) pbr.metallicFactor = now.metalness;
@@ -522,8 +526,9 @@ export class Body {
   }
 
   /** Puts other surfaces in the place of these limbs' own. What the new one does not have comes from the nearest place on
-   *  the old one, such as a number that the game has given to every vertex. */
-  replace(news: Map<Limb, Part>) {
+   *  the old one, such as a number that the game has given to every vertex. `repainted`: those with a new picture, which
+   *  has nothing to do with the places that the game has chosen on the old one. */
+  replace(news: Map<Limb, Part>, repainted = new Set<Limb>()) {
     const carried = new Map<Limb, () => Uint32Array>(), close = this.closest();
     for (const [limb, shape] of news) {
       const { part } = limb, before = this.places(limb), old = { ...part }, m = part.stretch ? multiply(part.stretch, shape.toAsset) : shape.toAsset;
@@ -539,12 +544,13 @@ export class Body {
       let near: Uint32Array | undefined;
       const from = () => near ??= nearest(before, old, now, normal);
       carried.set(limb, from);
+      const more = shape.rest.filter(o => !part.rest.some(r => r.name === o.name));
       part.rest = part.rest.map(r => {
-        const own = shape.rest.find(o => o.name === r.name && o.size === r.size), { game } = r;
+        const own = shape.rest.find(o => o.name === r.name && o.size === r.size), game = repainted.has(limb) && r.name.startsWith("TEXCOORD_") ? undefined : r.game;
         if (!own || game === null) return { ...r, array: pick(r.array, r.size, from()) };
         // The new surface has the file's place on the picture, and this copy may show another one.
         return { ...own, ...(game ? { game, array: own.array.map((v, i) => v * game.by[i % r.size] + game.plus[i % r.size]) } : {}) };
-      });
+      }).concat(more);
       if (part.tangent) part.tangent = tangent ?? tangents({ ...part, tangent: pick(part.tangent, 4, from()) });
     }
     this.join();
