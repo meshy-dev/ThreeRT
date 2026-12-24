@@ -7,6 +7,7 @@
 //   threert build android|ios        an installable app: .apk, or .app for the simulator
 //   threert bundle                   only the game's script and files (.threert/bundle)
 //   threert package                  the desktop clients' download of a GitHub project (.threert/package)
+//   threert check [--host <id>]      threert.json, and the hosts the project fits (docs/HOSTS.md)
 //   threert doctor                   what this machine has for each platform
 //
 // Options: --project <dir> (default: the current folder), --release, --device <serial|udid>, --port <n>,
@@ -27,6 +28,8 @@ const HELP = `threert: package a three.js game for mobile or desktop
   threert package                stage what ThreeRT for macOS and Windows download to play the project
                                  (index.html, game.js, the assets, files.json); publish it and name its URL
                                  in threert.json "package"
+  threert check [--host <id>]    check threert.json, and which hosts the project fits: one of ThreeRT's, or
+                                 another program's by the path or https address of its threert.host.json
   threert doctor                 check this machine's tools for each platform
 
 Options
@@ -81,7 +84,7 @@ export function parseArgs(argv: string[]): Args {
     if (!arg.startsWith("--")) { _.push(arg); continue; }
     const [key, inline] = arg.slice(2).split(/=(.*)/s, 2);
     if (inline !== undefined) flags.set(key, inline);
-    else if (["project", "device", "port", "name", "id", "out", "identity", "profile", "renderer", "entry", "html", "assets", ...desktopValueFlags].includes(key) && argv[i + 1] && !argv[i + 1].startsWith("--")) flags.set(key, argv[++i]);
+    else if (["project", "device", "port", "name", "id", "out", "identity", "profile", "renderer", "entry", "html", "assets", "host", "template", ...desktopValueFlags].includes(key) && argv[i + 1] && !argv[i + 1].startsWith("--")) flags.set(key, argv[++i]);
     else flags.set(key, true);
   }
   return { _, flags };
@@ -135,6 +138,12 @@ async function main(argv: string[]) {
       if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error("--port must be from 1024 to 65535");
       const { dev } = await import("./src/dev.ts");
       return dev(project, m, target, { device, port, rebuild: args.flags.has("rebuild") });
+    }
+    case "check": {
+      const { check, print } = await import("./src/hosts.ts"), host = str(args, "host");
+      if (args.flags.has("host") && !host) throw new Error("--host needs an id, a path or an address");
+      if (!print(await check(project, host), !!host)) process.exitCode = 1;
+      return;
     }
     case "doctor": {
       const { doctor } = await import("./src/doctor.ts");
