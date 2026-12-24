@@ -29,6 +29,8 @@ export interface Answer { plan: Plan; ask?: Ask; said?: string; check(plan: Plan
 export interface Timing { note: string; key: string; ok: boolean; click: number; described: number; /** The operations are known. */ reply: number; /** The whole answer is there. */ answered: number; applied: number; frame: number; saved: number; build: number; repaired: boolean; /** How many questions the player has answered first. The clock then starts at the last answer. */ rounds: number }
 /** The page that a note came from is gone. */
 class Gone extends Error {}
+/** A note in the line for its asset. `on`: the copies it is about, if not all. `go`: what it does when its turn comes. */
+interface Turn { readonly on?: string[]; works: boolean; go?: () => void }
 
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const epoch = () => performance.timeOrigin + performance.now();
@@ -56,7 +58,8 @@ export class Session extends EventEmitter {
   private readonly answers = new Map<number, { done(v: unknown): void; fail(e: Error): void }>();
   /** The questions that wait for the player, by their notes. */
   private readonly asked = new Map<number, { done(v: Said | undefined): void; fail(e: Error): void }>();
-  private readonly queues = new Map<string, Promise<void>>();
+  /** The notes on each asset, in the order they were written. */
+  private readonly queues = new Map<string, Turn[]>();
   private readonly times = new Map<number, Partial<Timing> & { at: number }>();
   private readonly timings: Timing[] = [];
   /** The version each note has just made, until the game shows or refuses it. */
@@ -263,13 +266,29 @@ export class Session extends EventEmitter {
 
   // ------------------------------------------------------------------------------------------ notes
 
-  /** Notes on one asset run in the order they were written. Notes on different assets don't wait for each other. */
+  /** Notes on one asset run one at a time, in the order they were written. Notes on different assets don't wait for each
+   *  other, and one on other copies goes on while the player is asked about this one. */
   private enqueue(m: ToTool & { t: "note" }) {
-    const before = this.queues.get(m.key) ?? Promise.resolve();
-    if (this.queues.has(m.key)) this.send({ t: "status", note: m.note, text: "Waiting for the note before it…" });
-    const page = this.pages, job = before.then(() => this.note(m, page)).catch(e => { this.send(e instanceof Gone || page !== this.pages ? { t: "failed", message: `“${m.text}” was given up: ${(e as Error).message}.` } : { t: "failed", note: m.note, message: (e as Error).message }); this.emit("noted", { note: m.note, error: (e as Error).message }); });
-    this.queues.set(m.key, job);
-    void job.then(() => { if (this.queues.get(m.key) === job) this.queues.delete(m.key); });
+    const line = this.queues.get(m.key) ?? [], turn: Turn = { on: m.place.on, works: false }, page = this.pages;
+    this.queues.set(m.key, line);
+    line.push(turn);
+    const mine = this.turn(m.key, turn);
+    if (turn.go) this.send({ t: "status", note: m.note, text: "Waiting for the note before it…" });
+    void mine.then(() => this.note(m, page, turn)).catch(e => { this.send(e instanceof Gone || page !== this.pages ? { t: "failed", message: `“${m.text}” was given up: ${(e as Error).message}.` } : { t: "failed", note: m.note, message: (e as Error).message }); this.emit("noted", { note: m.note, error: (e as Error).message }); })
+      .then(() => { line.splice(line.indexOf(turn), 1); if (line.length) this.advance(m.key); else this.queues.delete(m.key); });
+  }
+
+  /** Resolves when it is this note's turn to work on the asset. */
+  private turn(key: string, turn: Turn): Promise<void> { return new Promise(go => { turn.go = go; this.advance(key); }); }
+
+  private advance(key: string) {
+    const line = this.queues.get(key)!, beside = (a: Turn, b: Turn) => !!a.on && !!b.on && !a.on.some(c => b.on!.includes(c));
+    if (line.some(t => t.works)) return;
+    const turn = line.find((t, i) => t.go && line.slice(0, i).every(o => !o.go && beside(o, t)));
+    if (!turn) return;
+    const go = turn.go!;
+    turn.works = true; turn.go = undefined;
+    go();
   }
 
   /** Hands the game back to the player with a question. Undefined: they have given the note up. */
@@ -280,14 +299,14 @@ export class Session extends EventEmitter {
 
   /** One note, however often the model and the player take turns: nothing changes before the model has all it needs, and
    *  then it is one version, which one undo takes back. */
-  private async note(m: ToTool & { t: "note" }, page: number) {
+  private async note(m: ToTool & { t: "note" }, page: number, turn: Turn) {
     if (!this.writer) throw new Error("No LLM is connected, so notes can't be read. Sliders, undo and the command line still work.");
     if (page !== this.pages) throw new Gone("the game has been opened again");
     // A page that is opened in the meantime has notes of its own with these numbers.
-    const mine = () => page === this.pages ? m.note : undefined;
+    const mine = () => page === this.pages ? m.note : undefined, tell = (text: string) => { if (mine() !== undefined) this.send({ t: "status", note: m.note, text }); };
     const t: Partial<Timing> & { at: number } = { at: m.at, note: m.text, key: m.key, click: m.clickAt - m.at };
     this.times.set(m.note, t);
-    this.send({ t: "status", note: m.note, text: "Thinking…" });
+    tell("Thinking…");
     const rounds: Round[] = [];
     let { place, clicked } = m;
     const show = (plan: Plan, said?: string) => {
@@ -302,7 +321,7 @@ export class Session extends EventEmitter {
       try {
         answer = await this.writer.plan({ store: this.store, key: m.key, note: m.text, place, clicked, rounds }, stage => {
           if (stage === "described") t.described = epoch() - t.at;
-          if (stage === "lost") this.send({ t: "status", note: m.note, text: "No answer yet. Asking once more…" });
+          if (stage === "lost") tell("No answer yet. Asking once more…");
         }, (plan, said) => {
           t.reply = epoch() - t.at;
           // What goes wrong here goes wrong again with the whole answer, and is reported then.
@@ -317,7 +336,10 @@ export class Session extends EventEmitter {
       // The question came after some operations. They come again with the rest.
       if (first?.done.changed) { this.store.drop(m.key, first.done.version); this.answer(m.key, {}); }
       first = undefined;
-      const reply = await this.ask(m.note, answer.ask, page);
+      const said = this.ask(m.note, answer.ask, page);
+      turn.works = false;
+      this.advance(m.key);
+      const reply = await said;
       if (!reply) {
         this.times.delete(m.note);
         this.answer(m.key, { note: m.note, said: "Given up. Nothing was changed." });
@@ -329,7 +351,10 @@ export class Session extends EventEmitter {
       place = placeAfter(m.place, rounds);
       if (bit) clicked = { ...m.clicked, part: bit.name, facing: bit.side, height: bit.height, things: bit.told ?? m.clicked.things };
       t.at = epoch();
-      this.send({ t: "status", note: m.note, text: "Thinking…" });
+      const on = this.turn(m.key, turn);
+      if (turn.go) tell("Waiting for the other note…");
+      await on;
+      tell("Thinking…");
     }
     t.rounds = rounds.length;
     t.answered = epoch() - t.at;

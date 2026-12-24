@@ -464,3 +464,132 @@ test("the light in somebody's hand stays with them", () => {
   scene.add(house, player.add(put(box(0.4, 1.8, 0.4), 0, 0.9, 0), torch)); frame(); move(house, { right: 8 }); frame();
   close(at(torch), [1, 1, 1], "the torch");
 });
+
+/** A body that moves by itself, on ground that is as thick as it says, and the mesh that the game draws at it. */
+function rolling(shape: any, collider: any, y: number, thick = 1) {
+  const g = game({ physics: true }), world = new R.World({ x: 0, y: -9.81, z: 0 }), it = put(shape, 0, y, 0), body = world.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(0, y, 0).setLinearDamping(0.8));
+  world.timestep = 1 / 60;
+  world.createCollider(R.ColliderDesc.cuboid(200, thick / 2, 200).setTranslation(0, -thick / 2, 0)); world.createCollider(collider, body); g.scene.add(it);
+  const step = () => { world.step(); it.position.copy(body.translation()); it.quaternion.copy(body.rotation()); }, play = (n: number, f = step) => { for (let i = 0; i < n; i++) g.frame(f); };
+  play(30);
+  return { ...g, it, body, step, play, kick: (x: number) => body.setLinvel({ x, y: 0, z: 0 }, true) };
+}
+const ball = () => rolling(new THREE.Mesh(new THREE.SphereGeometry(0.3), new THREE.MeshStandardMaterial()), R.ColliderDesc.ball(0.3), 0.3);
+
+test("a crate that was lifted and has fallen down again stays on the ground when that is undone", () => {
+  for (const [thick, up] of [[0.2, 1], [1, 1.5]]) {
+    const { it, move, play } = rolling(box(), R.ColliderDesc.cuboid(0.5, 0.5, 0.5), 0.5, thick), { undo } = move(it, { up });
+    close([at(it)[1]], [0.5 + up], "lifted", 0.02);
+    play(150); close([at(it)[1]], [0.5], "fallen", 0.02);
+    undo(); close([at(it)[1]], [0.5], "undone", 0.02);
+    play(180); close([at(it)[1]], [0.5], "3 s later", 0.02);
+  }
+});
+
+test("a new round begins where the game began, with the edit, however far a thing has gone by itself", () => {
+  for (const speed of [0, 8, -8]) {
+    const { it, body, move, play, kick, step, frame } = ball(), { undo } = move(it, { right: 2 });
+    kick(speed); play(300);
+    frame(() => { body.setTranslation({ x: 0, y: 0.3, z: 0 }, true); body.setLinvel({ x: 0, y: 0, z: 0 }, true); body.setAngvel({ x: 0, y: 0, z: 0 }, true); step(); });
+    play(10); close([body.translation().x, at(it)[0]], [2, 2], `a ball that rolled with ${speed}`, 0.01);
+    undo(); close([body.translation().x, at(it)[0]], [0, 0], "undone", 0.01);
+  }
+  for (const way of [1, -1]) {
+    const { scene, frame, move } = game(), man = put(box(0.6, 1.8, 0.6), 0, 0.9, 0);
+    scene.add(man); frame();
+    const { undo } = move(man, { right: 3 });
+    for (let i = 0; i < 180; i++) frame(() => { man.position.x += way / 12; });
+    frame(() => man.position.set(0, 0.9, 0)); frame();
+    close(at(man), [3, 0.9, 0], "a runner starts again");
+    undo(); frame(); close(at(man), [0, 0.9, 0], "undone");
+  }
+});
+
+test("a ball that was moved a little flies on when it is kicked, either way, and is drawn where its body is", () => {
+  for (const [right, speed] of [[0.2, -12], [0.1, -6], [0.3, -15], [0.2, 15]]) {
+    const { it, body, move, play, kick } = ball();
+    move(it, { right }); play(20); kick(speed);
+    const from = body.translation().x;
+    play(6); assert.ok(Math.abs(body.translation().x - from) > 0.06 * Math.abs(speed), `${right} m, ${speed} m/s: it stands still`);
+    play(200); close([at(it)[0]], [body.translation().x], `${right} m, ${speed} m/s`, 0.01);
+  }
+});
+
+test("one tree of many is one object, whichever of its parts is clicked", () => {
+  const { scene, frame, move } = game(), M = new THREE.Matrix4(), many = (g: any) => new THREE.InstancedMesh(g, new THREE.MeshStandardMaterial(), 6), trunk = many(new THREE.CylinderGeometry(0.2, 0.3, 2)), crown = many(new THREE.ConeGeometry(1.5, 2.5));
+  for (let i = 0; i < 6; i++) { trunk.setMatrixAt(i, M.makeTranslation(i * 8, 1, 0)); crown.setMatrixAt(i, M.makeTranslation(i * 8, 2.8, 0)); }
+  scene.add(trunk, crown); frame();
+  const x = () => [trunk, crown].map(m => { m.getMatrixAt(3, M); return M.elements[12] - 24; }), wait = () => { for (let i = 0; i < 60; i++) frame(); };
+  const first = move(trunk, { right: 5 }, { nth: 3 }); wait();
+  const second = move(crown, { right: -4 }, { nth: 3 }); wait();
+  close(x(), [1, 1], "both moves");
+  first.undo(); wait(); close(x(), [-4, -4], "the second alone");
+  second.undo(); wait(); close(x(), [0, 0], "none");
+});
+
+test("in a room only its walls and its floor stand for it; a base takes along what stands on it", () => {
+  const named = (name: string, o: any) => Object.assign(o, { name }), what = (group: any) => {
+    const { scene, frame, tag } = game();
+    scene.add(group); frame();
+    return Object.fromEntries(group.children.map((o: any) => [o.name, ladder(o, `${tag(o).node}/${tag(o).primitive}`).find((r: any) => r.name === "object").object.name]));
+  };
+  const room = () => named("room", new THREE.Group()).add(named("floor", put(box(4, 0.1, 4), 0, -0.05, 0)), ...[[4, 0.15, 0, -2], [0.15, 4, -2, 0], [0.15, 4, 2, 0]].map(([w, d, x, z], i) => named(`wall${i}`, put(box(w, 2.8, d), x, 1.4, z))),
+    named("bed", put(box(1.6, 0.5, 2.1), -1.1, 0.25, -0.85)), named("picture", put(box(1.4, 0.9, 0.05), 0.5, 1.7, -1.9)), named("shelf", put(box(1.5, 0.05, 0.25), -1, 1.9, -1.8)), named("door", put(box(0.95, 2.1, 0.1), 1.2, 1.05, -1.95)));
+  const inside = room(); inside.position.x = 9;
+  assert.deepEqual(what(inside), { floor: "room", wall0: "room", wall1: "room", wall2: "room", bed: "bed", picture: "picture", shelf: "shelf", door: "door" });
+  const house = named("house", room()); house.position.x = 9; house.add(named("roof", put(new THREE.Mesh(new THREE.ConeGeometry(3.4, 2, 4), new THREE.MeshStandardMaterial()), 0, 3.8, 0)));
+  assert.equal(what(house).door, "house", "seen from outside");
+  const set = named("chess set", new THREE.Group()).add(named("board", put(box(0.5, 0.03, 0.5), 0, 0.015, 0)), ...[0, 1, 2, 3].map(i => named(`piece${i}`, put(box(0.03, 0.08, 0.03), -0.2 + i * 0.1, 0.07, -0.2)))); set.position.x = 9;
+  assert.deepEqual([what(set).board, what(set).piece1], ["chess set", "piece1"]);
+});
+
+test("a move that the game has made its own can still be changed, taken back and done again", () => {
+  const start = () => { const g = game(), hero = put(new THREE.Group(), 12, 0, 5), lamp = put(box(0.4, 0.6, 0.4), 0, 0.3, 0); hero.add(box(0.5, 1.8, 0.5)); g.scene.add(hero, lamp); g.frame(); const m = g.move(lamp, { right: 3 }); g.frame(); g.frame(() => { hero.add(lamp); lamp.position.set(0.5, 1, 0); }); return { ...g, lamp, m }; };
+  const change = (g: ReturnType<typeof start>, right: number) => { g.show(g.m.asset, applyPlan(g.m.steps, { change: [{ step: "move1", right }] }, ["Part"], {})); g.frame(); };
+  const held = start(), hand = [0.5, 1, 0];
+  for (const f of [held.m.undo, () => held.show(held.m.asset, held.m.steps)]) { f(); held.frame(); close(held.lamp.position.toArray(), hand, "in the hand"); }
+  const down = start();
+  down.frame(() => { down.scene.add(down.lamp); down.lamp.position.set(-6, 0.3, 0); }); down.frame();
+  for (const [right, x] of [[5, -4], [3, -6], [4, -5]]) { change(down, right); close(at(down.lamp), [x, 0.3, 0], `right ${right}`); }
+});
+
+test("a small move of a fast thing shows, also in a game that draws two scenes, and after another try", () => {
+  for (const [scenes, again] of [[1, false], [2, false], [1, true]] as const) {
+    const g = game(), car = put(box(2, 1, 4), 0, 0.5, 0), other = new THREE.Scene();
+    let x = 0;
+    const play = () => g.frame(() => { x += 20 / 60; car.position.x = x; }), draw = () => { if (scenes === 2) { tracker.settle(other); g.placer.keep(); } };
+    g.scene.add(car);
+    for (let i = 0; i < 10; i++) { play(); draw(); }
+    const { undo } = g.move(car, { right: 0.5 });
+    if (again) { undo(); g.move(car, { right: 0.5 }); }
+    for (let i = 0; i < 30; i++) { play(); draw(); }
+    close([at(car)[0] - x], [0.5], `${scenes} scenes, ${again ? "another" : "one"} try`);
+  }
+});
+
+test("a weapon beside the camera moves in the view, and a light that follows somebody stays with them", () => {
+  const g = game(), player = new THREE.Group(), camera = new THREE.PerspectiveCamera(), gun = put(new THREE.Group(), 0.3, -0.25, -0.6), barrel = box(0.05, 0.05, 0.5);
+  let x = 0;
+  const play = () => g.frame(() => { x += 0.05; player.position.set(x, 1.7, 5); });
+  g.scene.add(player.add(camera, gun.add(barrel, put(box(0.05, 0.15, 0.06), 0, -0.08, 0.15)))); play();
+  g.move(barrel, { right: -0.2 }); for (let i = 0; i < 5; i++) play();
+  close([...at(camera), ...at(gun)], [x, 1.7, 5, x + 0.1, 1.45, 4.4], "the camera, and the gun");
+  const { scene, frame, move } = game(), tent = put(box(4, 3, 4), 0, 1.5, 0), light = new THREE.PointLight(), hero = [1, 1.5, 1], fire = put(box(1, 0.6, 1), 30, 0.3, 0), glow = put(new THREE.PointLight(), 30, 0.6, 0);
+  let t = 0;
+  const follow = () => { light.position.set(hero[0], hero[1], hero[2]); glow.position.set(30 + 0.05 * Math.sin(t += 0.15), 0.6, 0); };
+  scene.add(tent, light, fire, glow); for (let i = 0; i < 5; i++) frame(follow);
+  move(tent, { away: 8 }); move(fire, { away: 4 });
+  for (let i = 0; i < 200; i++) frame(() => { hero[0] += 0.05; follow(); });
+  close(at(light), hero, "the hero's light"); close(at(glow), [30, 0.6, -4], "the light of a fire", 0.06);
+});
+
+test("what keeps its matrix by itself is taken into the hand, and a collider stays with a crate that is hung on something", () => {
+  const { scene, frame, move } = game(), hero = put(new THREE.Group(), 12, 0, 5), crate = put(box(), 0, 0.5, 0);
+  crate.matrixAutoUpdate = false; crate.updateMatrix(); scene.add(hero, crate); frame(); move(crate, { right: 3 }); frame();
+  for (let i = 0; i < 3; i++) { frame(() => { if (i) return; hero.add(crate); crate.position.set(0.5, 1, 0); crate.updateMatrix(); }); close(at(crate), [12.5, 1, 5], "in the hand"); }
+  const g = game({ physics: true }), world = new R.World({ x: 0, y: 0, z: 0 }), load = put(box(), 0, 0.5, 0), cart = put(new THREE.Group(), 5, 0, 0), wall = world.createCollider(R.ColliderDesc.cuboid(0.5, 0.5, 0.5).setTranslation(0, 0.5, 0));
+  g.scene.add(load, cart); world.step(); for (let i = 0; i < 4; i++) g.frame(() => world.step());
+  const { asset, steps } = g.move(load, { right: 3 }); g.frame(); g.frame(() => cart.attach(load)); g.frame();
+  g.show(asset, applyPlan(steps, { add: [{ op: "recolor", color: "#ff0000" }] }, ["Part"], {})); g.frame(); world.step();
+  close([at(load)[0], wall.translation().x], [3, 3], "the crate and its collider");
+});

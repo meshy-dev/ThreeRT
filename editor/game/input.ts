@@ -2,6 +2,7 @@
 //
 // The listeners below are the first on the window, in the capture phase, so they see every event before the game
 // does and can keep it from the game. Events that belong to the tool's own panel never reach the game at all.
+import { realNow } from "./clock.ts";
 
 const TYPES = ["keydown", "keyup", "keypress", "pointerdown", "pointermove", "pointerup", "pointercancel", "lostpointercapture", "gotpointercapture",
   "pointerover", "pointerout", "pointerenter", "pointerleave", "mousedown", "mousemove", "mouseup", "mouseover", "mouseout", "mouseenter", "mouseleave", "click", "dblclick", "auxclick", "contextmenu", "wheel",
@@ -22,19 +23,38 @@ export interface InputHost {
   handle(e: Event, onPanel: boolean): void;
 }
 
+/** A press that the game has heard of, and where the pointer was when it last heard of that. */
+interface Press { target: EventTarget; init: PointerEventInit }
+/** The bit of each button in `buttons`. */
+const BITS = [1, 4, 2, 8, 16];
+/** So long after a wheel event, in milliseconds, another one belongs to the same swipe: it rolls on when the fingers have gone. */
+const ROLLS = 100;
+
 export class InputGate {
   paused = false;
   private readonly panel: () => Element | undefined;
   private readonly host: InputHost;
   private readonly hotkey: string;
-  /** Keys and buttons the game believes are down, and those that really are. */
+  /** Keys the game believes are down, and those that really are. */
   private readonly told = new Map<string, KeyboardEventInit>();
   private readonly down = new Set<string>();
-  private readonly buttonsTold = new Map<number, { target: EventTarget; init: PointerEventInit }>();
-  private readonly buttonsDown = new Set<number>();
+  /** The same for each pointer's buttons, and for the mouse's in its own events: browsers send a pointerdown for the first
+   *  one only, and a mousedown for each. */
+  private readonly presses = new Map<string, Press>();
+  private readonly held = new Map<number, number>();
+  private readonly clicks = new Map<number, Press>();
+  private buttons = 0;
   /** The same for fingers on a screen. */
   private readonly touchesTold = new Map<number, Touch>();
   private touches = new Set<number>();
+  /** What the game believes the mouse is over, and what that is. */
+  private overTold: Element | null = null;
+  private over: Element | null = null;
+  /** A press that began in the pause and is not over yet. */
+  private rest = false;
+  /** When the wheel last turned, and whether it began to in the pause. */
+  private rolled = -Infinity;
+  private rolling = false;
   private readonly captured = new Set<{ el: Element; id: number }>();
   private locked: Element | null = null;
   private focused: HTMLElement | null = null;
@@ -51,8 +71,10 @@ export class InputGate {
     this.view = this.viewport();
     for (const type of TYPES) window.addEventListener(type, e => this.see(e), { capture: true, passive: false });
     for (const type of ["pagehide", "pageshow"]) window.addEventListener(type, () => { this.leaving = type === "pagehide"; }, true);
-    const { captured } = this, capture = Element.prototype.setPointerCapture;
+    const gate = this, { captured } = this, { setPointerCapture: capture, releasePointerCapture: release } = Element.prototype;
     Element.prototype.setPointerCapture = function (id) { captured.add({ el: this, id }); capture.call(this, id); };
+    // To the browser, a finger that was lifted in the pause is gone, and letting go of it an error.
+    Element.prototype.releasePointerCapture = function (id) { if (!gate.replaying || this.hasPointerCapture(id)) release.call(this, id); };
   }
 
   private viewport() { return `${innerWidth} ${innerHeight} ${devicePixelRatio}`; }
@@ -73,22 +95,31 @@ export class InputGate {
     const again = type === "keydown" && this.down.has(key.code) && !key.repeat;
     if (type === "keydown") this.down.add(key.code);
     if (type === "keyup") this.down.delete(key.code);
-    if (type === "pointerdown") this.buttonsDown.add(pointer.button);
-    if (type === "pointerup") this.buttonsDown.delete(pointer.button);
-    if (type === "pointercancel") this.buttonsDown.clear();
+    const press = /^pointer(down|move|up|cancel)$/.test(type), mouse = /^mouse(down|move|up)$/.test(type), { pointerId: id, button, buttons } = pointer;
+    if (press) if (buttons && type !== "pointercancel") this.held.set(id, buttons); else this.held.delete(id);
+    if (mouse) this.buttons = buttons;
     if (type.startsWith("touch")) this.touches = new Set(Array.from((e as TouchEvent).touches, t => t.identifier));
     const target = e.target as Node | null, onWindow = isWindow(target), onPanel = !!target && !onWindow && !!this.panel()?.contains?.(target);
-    if (type === "blur" && onWindow) { this.down.clear(); this.buttonsDown.clear(); }
+    if (type === "blur" && onWindow) { this.down.clear(); this.held.clear(); this.buttons = 0; }
+    if (/^pointer(over|out)$/.test(type) && pointer.pointerType === "mouse") this.over = type === "pointerover" && !onPanel ? target as Element : null;
     const typing = onPanel && (target as Element).getAttribute("data-act") === "note" && !!(target as HTMLInputElement).value;
-    // Pressing the pause button takes the focus from the game before the click arrives.
+    // Pressing the pause button would take the focus from the game before the click arrives.
     if (type === "pointerdown" && onPanel && !this.paused) this.before = document.activeElement as HTMLElement | null;
+    if (type === "mousedown" && onPanel && !this.paused) e.preventDefault();
     if ((type === "keydown" || type === "keyup") && key.code === this.hotkey && !typing) {
       e.stopImmediatePropagation();
       if (type === "keydown" && !key.repeat && !again) this.host.toggle();
       return;
     }
     if (type === "pointermove" && !this.paused && !document.pointerLockElement) this.host.moved();
-    if (this.paused || onPanel) {
+    if (type === "wheel") {
+      this.rolling = this.paused || this.rolling && realNow() - this.rolled < ROLLS;
+      this.rolled = realNow();
+    }
+    // The end of a press that the game knows of is the game's, also over the panel. One that began in the pause is not.
+    const known = !this.paused && (press ? this.pressed(id).length > 0 : type === "mouseup" ? this.clicks.has(button) : type === "mousemove" && this.clicks.size > 0);
+    if (!this.paused && !onPanel && this.strange(e, known)) { e.preventDefault(); e.stopImmediatePropagation(); return; }
+    if (this.paused || onPanel && !known) {
       e.stopImmediatePropagation();
       // A link or a form of the paused game would load another page.
       if (!onPanel && (type === "click" || type === "auxclick")) e.preventDefault();
@@ -98,13 +129,31 @@ export class InputGate {
     this.stamp(e);
     if (type === "keydown") this.told.set(key.code, { code: key.code, key: key.key, keyCode: key.keyCode, which: key.keyCode, bubbles: true, cancelable: true });
     if (type === "keyup") this.told.delete(key.code);
-    if (type === "pointerdown") {
-      this.buttonsTold.set(pointer.button, { target: e.target!, init: { bubbles: true, cancelable: true, button: pointer.button, pointerId: pointer.pointerId,
-        pointerType: pointer.pointerType, isPrimary: true, clientX: pointer.clientX, clientY: pointer.clientY } });
-    }
-    if (type === "pointerup") this.buttonsTold.delete(pointer.button);
-    if (type.startsWith("touch")) for (const t of Array.from((e as TouchEvent).changedTouches)) if (type === "touchstart") this.touchesTold.set(t.identifier, t); else if (type !== "touchmove") this.touchesTold.delete(t.identifier);
-    if (type === "blur" && onWindow) { this.told.clear(); this.buttonsTold.clear(); }
+    const { pointerType, isPrimary = true, clientX, clientY } = pointer, now = () => ({ target: e.target!, init: { bubbles: true, cancelable: true, button, pointerId: id, pointerType, isPrimary, clientX, clientY } });
+    if (type === "pointerdown") this.presses.set(`${id} ${button}`, now());
+    if (type === "mousedown") this.clicks.set(button, now());
+    // It is let go of where the game last saw it: the end of a drag is no click.
+    if (press) for (const [key, { init }] of this.pressed(id)) if (this.held.has(id) && (type !== "pointerup" || init.button !== button)) Object.assign(init, { clientX, clientY }); else this.presses.delete(key);
+    if (mouse) for (const { init } of this.clicks.values()) Object.assign(init, { clientX, clientY });
+    if (type === "mouseup") this.clicks.delete(button);
+    if (type.startsWith("touch")) for (const t of Array.from((e as TouchEvent).changedTouches)) if (type === "touchstart" || type === "touchmove") this.touchesTold.set(t.identifier, t); else this.touchesTold.delete(t.identifier);
+    if (/^pointer(over|out)$/.test(type) && pointerType === "mouse") this.overTold = type === "pointerover" ? target as Element : null;
+    if (type === "blur" && onWindow) { this.told.clear(); this.presses.clear(); this.clicks.clear(); }
+  }
+
+  /** What the game knows of a pointer. */
+  private pressed(id: number) { return [...this.presses].filter(([, p]) => p.init.pointerId === id); }
+
+  /** Whether an event of the running game is only the rest of what the player did in the pause. */
+  private strange(e: Event, known: boolean): boolean {
+    const { type } = e;
+    if (type === "wheel") return this.rolling;
+    if (/^touch(move|end|cancel)$/.test(type)) { const fingers = Array.from((e as TouchEvent).changedTouches); return fingers.length > 0 && !fingers.some(t => this.touchesTold.has(t.identifier)); }
+    if (type === "pointerdown") this.rest = false;
+    if (!this.rest || known || !/^(pointer|mouse)(move|up)$|click$|^contextmenu$/.test(type)) return false;
+    // The click comes last. Without one, the first move with nothing down is the player's again.
+    if (/click$|^contextmenu$/.test(type)) this.rest = false; else if (type.endsWith("move") && !this.held.size && !this.buttons) return this.rest = false;
+    return true;
   }
 
   /** The game compares an event's time with its clock. */
@@ -139,16 +188,36 @@ export class InputGate {
         this.told.delete(code);
         (document.activeElement ?? document).dispatchEvent(this.stamp(new KeyboardEvent("keyup", init)));
       }
-      for (const [button, { target, init }] of [...this.buttonsTold]) if (!this.buttonsDown.has(button)) {
-        this.buttonsTold.delete(button);
+      this.rest = [...this.held.keys()].some(id => !this.pressed(id).length);
+      for (const [key, { target, init }] of [...this.presses]) if (!((this.held.get(init.pointerId!) ?? 0) & BITS[init.button!])) {
+        this.presses.delete(key);
         target.dispatchEvent(this.stamp(new PointerEvent("pointerup", init)));
+      }
+      for (const [button, { target, init }] of [...this.clicks]) if (!(this.buttons & BITS[button])) {
+        this.clicks.delete(button);
         target.dispatchEvent(this.stamp(new MouseEvent("mouseup", init)));
       }
       for (const [id, touch] of [...this.touchesTold]) if (!this.touches.has(id)) {
         this.touchesTold.delete(id);
         touch.target.dispatchEvent(this.stamp(new TouchEvent("touchend", { bubbles: true, cancelable: true, touches: [...this.touchesTold.values()], changedTouches: [touch] })));
       }
+      this.cross();
       if (lost) document.dispatchEvent(new Event("pointerlockchange"));
     } finally { this.replaying = false; }
+  }
+
+  /** Tells the game when the mouse is over something else than before the pause. */
+  private cross() {
+    const { over, overTold } = this, all = (el: Element | null) => { const out: Element[] = []; for (; el; el = el.parentElement) out.push(el); return out; };
+    if (over === overTold) return;
+    const left = all(overTold).filter(e => !all(over).includes(e)), entered = all(over).filter(e => !all(overTold).includes(e)).reverse();
+    for (const [name, Kind] of [["pointer", PointerEvent], ["mouse", MouseEvent]] as const) {
+      const send = (to: Element | null, type: string, relatedTarget: Element | null, bubbles = false) => to?.dispatchEvent(this.stamp(new Kind(name + type, { bubbles, relatedTarget, ...(name === "pointer" ? { pointerType: "mouse", pointerId: 1, isPrimary: true } : {}) })));
+      send(overTold, "out", over, true);
+      for (const e of left) send(e, "leave", over);
+      send(over, "over", overTold, true);
+      for (const e of entered) send(e, "enter", overTold);
+    }
+    this.overTold = over;
   }
 }

@@ -31,10 +31,14 @@ export const epoch = () => startedAt + realNow();
 const SOON = 40;
 /** Nobody answers a question sooner than this after it has come up, or clicks twice by intention, in milliseconds. */
 const SOONEST = 400;
+/** So long after a question has come up, in milliseconds, a first letter can still be the note that the player had in mind. */
+const MEANT = 1000;
 /** How long the mouse is still before the pause button goes, in milliseconds. */
 const STILL = 3000;
 
 interface Waiting { key: string; note?: number; received: number; applied: number; build: number; draws: number; tries: number; started?: number }
+
+const same = (a: Picked, b: Picked) => a.copy === b.copy && a.nth === b.nth;
 
 /** What takes a clicked place along: its mesh, the one of many instances, or the bones that carry the surface. */
 function carrierOf({ mesh, nth }: Picked): THREE.Matrix4 {
@@ -69,12 +73,15 @@ export class LiveEdit {
   private flag?: { note: number; at: THREE.Vector3 };
   /** What the last notes are about. */
   private readonly about = new Map<number, Subject>();
-  /** The question that the player sees, and since when. `typed`: there was a text already, about what is selected. */
-  private up?: { open: Open; since: number; typed: boolean };
+  /** The question that the player sees, and since when. `typed`: the text field is still the selected object's, and
+   *  `begun`: there has been a letter in it. */
+  private up?: { open: Open; since: number; typed: boolean; begun: boolean };
   /** What was wrong with the last answer to a question. */
   private why?: string;
   /** The click that has answered the last one. */
   private answered?: { x: number; y: number; at: number };
+  /** When a button of a question was last pressed. */
+  private pressed = -Infinity;
   private leaving = false;
   private pickedAt = 0;
   private notes = 0;
@@ -109,7 +116,7 @@ export class LiveEdit {
     link.onLost = why => { this.report("lost line", [why]); this.draw(); };
     this.input = new InputGate(() => this.panel?.root, { toggle: () => this.toggle(), now: () => clock.now(), moved: () => { this.stirred = realNow(); }, handle: (e, onPanel) => this.event(e, onPanel) });
     this.panel = new Panel({
-      toggle: () => this.toggle(), submit: text => this.writing ? this.submit(text) : this.answer({ words: text }), answer: choice => this.answer(choice === undefined ? undefined : { choice }), later: () => this.later(), take: note => this.take(note), scope: all => { this.all = all; this.draw(); },
+      toggle: () => this.toggle(), submit: text => this.writing ? this.submit(text) : this.answer({ words: text }), answer: choice => this.once(() => this.answer(choice === undefined ? undefined : { choice })), later: () => this.once(() => this.later()), take: note => this.once(() => this.take(note)), scope: all => { this.all = all; this.draw(); },
       slide: (step, param, value, done) => { if (this.selected) this.slide = { key: this.selected.asset.key, step, param, value, done, at: epoch() }; },
       undo: () => this.back("undo"), redo: () => this.back("redo"), home: () => this.home(),
     });
@@ -147,7 +154,7 @@ export class LiveEdit {
     else if (this.clock.paused) for (const asset of [...this.late]) this.again(asset, true);
     this.link.poll();
     this.driver?.frame();
-    if (this.clock.paused) this.look.frame();
+    if (this.clock.paused) { this.look.frame(); this.free(); }
   }
 
   /** Reports edits once a frame with them is out. This runs at the start of a frame, when the one before is on its way. */
@@ -197,16 +204,19 @@ export class LiveEdit {
     this.tidySlide();
     for (const asset of [...this.late]) this.again(asset);
     this.look.end();
-    if (this.stage.free) {
-      this.home();
-      // The game finds the objects and the pictures as its own camera saw them last.
-      this.leaving = true;
-      await new Promise<void>(done => this.nextFrame(done));
-      this.leaving = false;
-    }
-    await this.input.resume();
+    // What the player still does until the game has its pointer again is not for the free camera.
+    this.leaving = true;
+    try {
+      if (this.stage.free) {
+        this.home();
+        // The game finds the objects and the pictures as its own camera saw them last.
+        await new Promise<void>(done => this.nextFrame(done));
+      }
+      await this.input.resume();
+    } finally { this.leaving = false; }
     for (const o of this.answers.open) o.later = false;
     this.panel.freshInput();
+    if (this.up) this.up.typed = false;
     this.selected = undefined; this.mark = undefined; this.spot = undefined; this.flag = undefined; this.error = undefined; this.why = undefined;
     this.clock.resume();
     this.draw();
@@ -303,6 +313,7 @@ export class LiveEdit {
     this.rows.push({ id: note, text, status: "Thinking…", busy: true });
     this.about.set(note, { about: s, sight, things });
     if (this.up) this.up.typed = false;
+    this.hands();
     this.link.send({ t: "note", note, key: s.asset.key, text, place: { ...s.place, copy: s.copy.id, ...(all ? { all } : {}), sight, things, ...(one ? { on: [s.copy.id], ups: undefined } : {}) }, clicked: { ...s.clicked, ...(told ? { things: told } : {}) }, clickAt: this.pickedAt, at: epoch() });
     this.draw();
     return note;
@@ -319,8 +330,25 @@ export class LiveEdit {
   /** Whether what is typed is a note about the selected object, also while a question about another one is open. */
   private get writing(): boolean {
     const { up, selected } = this;
-    return !up || !!selected && (up.typed || selected.copy !== up.open.about.copy && this.pickedAt > up.since + startedAt);
+    return !up || !!selected && (up.typed || !same(selected, up.open.about) && this.pickedAt > up.since + startedAt);
   }
+
+  /** The player is about to fly to what they are asked for, and the keys must not go to the text field. */
+  private hands() { if (this.asking && ASKS[this.asking.ask.for].click && !this.panel.typing) this.panel.blurNote(); }
+
+  /** An empty text field is the question's, unless the player is just about to write about something else, or writes it anew. */
+  private free() {
+    const { up, panel, selected } = this;
+    if (!up?.typed) return;
+    if (panel.typing) { up.begun = true; return; }
+    if (selected && !same(selected, up.open.about) && panel.held && (up.begun || realNow() < up.since + MEANT)) return;
+    up.typed = false;
+    if (!up.begun) this.hands();
+    this.draw();
+  }
+
+  /** The second half of a double click is not for the next question, whose buttons are in the same place. */
+  private once(f: () => void) { if (realNow() >= this.pressed + SOONEST) { this.pressed = realNow(); f(); } }
 
   /** Sets the question aside, so that clicks select again. It comes back when the game goes on. */
   later() { const { asking } = this; if (asking) asking.later = true; this.why = undefined; this.draw(); }
@@ -331,6 +359,7 @@ export class LiveEdit {
     if (at < 0) return;
     const [o] = open.splice(at, 1);
     open.unshift({ ...o, later: false });
+    this.hands();
     this.draw();
   }
 
@@ -353,6 +382,7 @@ export class LiveEdit {
     this.why = undefined;
     if (row) { row.status = reply ? "Thinking…" : "Giving it up…"; row.busy = true; }
     this.link.send({ t: "answer", note: open.note, reply, at: epoch() });
+    this.hands();
     this.draw();
   }
 
@@ -383,11 +413,14 @@ export class LiveEdit {
     else if (m.t === "ask") {
       const about = this.about.get(m.note), row = this.rows.find(r => r.id === m.note);
       if (!about) { this.link.send({ t: "answer", note: m.note, at: epoch() }); return; }
-      this.answers.open.push({ note: m.note, ask: m.ask, ...about });
+      const open: Open = { note: m.note, ask: m.ask, ...about }, { selected, panel } = this;
+      this.answers.open.push(open);
       if (row) row.status = "Waiting for you";
-      // The player is about to fly there, and the keys must not go to the note.
-      if (ASKS[m.ask.for].click && !this.panel.typing) this.panel.blurNote();
       this.flag = undefined;
+      if (this.asking === open) {
+        this.up = { open, since: realNow(), begun: panel.typing, typed: !!selected && (panel.typing || panel.held && !same(selected, open.about)) };
+        if (!this.up.typed) this.hands();
+      }
       this.draw();
     } else if (m.t === "failed" || m.t === "status") {
       if (m.t === "failed" && m.note !== undefined) this.over(m.note);
@@ -404,9 +437,9 @@ export class LiveEdit {
     const at = this.answers.open.findIndex(o => o.note === note), known = this.about.get(note);
     if (at >= 0) this.answers.open.splice(at, 1);
     // Operations can come before a question about the same note.
-    for (const old of this.about.keys()) if (old <= note - 20) this.about.delete(old);
+    for (const old of this.about.keys()) if (old <= note - 20 && !this.answers.open.some(o => o.note === old) && !this.rows.find(r => r.id === old)?.busy) this.about.delete(old);
     // The player has played on in the middle of it. What the note was about is what they look at now.
-    if (known && !this.selected && this.clock.paused && !this.asking && inScene(known.about.copy, known.about.scene)) this.selected = known.about;
+    if (known && !this.selected && this.clock.paused && !this.asking && inScene(known.about.copy, known.about.scene)) { this.selected = known.about; this.all = false; }
   }
 
   /** Takes in the files that come along with a list. Returns whether there were any with parts. */
@@ -550,7 +583,7 @@ export class LiveEdit {
 
   draw() {
     const { asking } = this;
-    if (asking !== this.up?.open) this.up = asking && { open: asking, since: realNow(), typed: this.panel.typing && !!this.selected };
+    if (asking !== this.up?.open) this.up = asking && { open: asking, since: realNow(), begun: this.panel.typing, typed: this.panel.typing && !!this.selected };
     const s = this.selected, state = s && this.states.get(s.asset.key);
     const sliders: ShownSlider[] = [];
     for (const r of state?.sliders ?? []) {

@@ -40,6 +40,12 @@ function oneOf(mesh: THREE.InstancedMesh, n: number): Stand[] {
   return out;
 }
 
+/** The first of an instance and what moves with it, whichever of them was clicked. */
+function firstOf(mesh: THREE.InstancedMesh, n: number): THREE.InstancedMesh {
+  const all = new Set<THREE.Object3D>(oneOf(mesh, n).map(s => s.mesh));
+  return (mesh.parent?.children.find(o => all.has(o)) ?? mesh) as THREE.InstancedMesh;
+}
+
 /** Around some meshes, and where they touch the ground: the middle of what is lowest. */
 interface Extent { box: THREE.Box3; foot: THREE.Vector3 }
 function extentOf(stands: Stand[]): Extent {
@@ -78,6 +84,7 @@ export function ladder(mesh: THREE.Mesh, part: string, nth?: number): Rung[] {
     // Groups with the same in them: the outermost one that somebody has put anywhere is the object that the game knows. One
     // that is still at 0 is it too when what it has stands right there, as a player does at the start, and has no other place.
     if (up && length === last) {
+      held ||= seesFrom(object, stands);
       const put = object.position.lengthSq() > 0 || !object.matrixAutoUpdate && Math.hypot(e[12], e[13], e[14]) > 0;
       if (!held && (put || !placed && over(object, stands))) { Object.assign(steps.at(-1)!, { up, object }); placed ||= put; }
     } else { steps.push({ up, object, stands }); held = placed = false; }
@@ -94,6 +101,16 @@ export function ladder(mesh: THREE.Mesh, part: string, nth?: number): Rung[] {
     return { name: i === main ? OBJECT : number(i < main ? "piece" : "group"), object, stands, extent, label: object.name,
       thing: { part, up, ...(nth === undefined ? {} : { nth }), about: round(about.toArray(), 1e5) as Vec3, ...(Math.abs(frame.w) < 1 - 1e-9 ? { frame: round(frame.toArray(), 1e6) as Turn } : {}) } };
   });
+}
+
+/** Whether a camera in a group is right behind what the group has, as behind a weapon in the player's hands. The camera that
+ *  follows a figure is further away. */
+function seesFrom(group: THREE.Object3D, stands: Stand[]): boolean {
+  const cameras: THREE.Object3D[] = [], p = new THREE.Vector3();
+  group.traverse(o => { if ((o as THREE.Camera).isCamera) cameras.push(o); });
+  if (!cameras.length) return false;
+  const { box } = extentOf(stands), size = box.getSize(new THREE.Vector3()).length();
+  return cameras.some(c => !box.containsPoint(p.setFromMatrixPosition(c.matrixWorld)) && box.distanceToPoint(p) < 2 * size);
 }
 
 /** Where what an object hangs in is in the world. An instance hangs in its mesh, and the scene itself does not count. */
@@ -117,12 +134,21 @@ function touching({ object, extent }: { object: THREE.Object3D; extent: Extent }
   if ((object as THREE.Mesh).isMesh) left.push(boxOf([object.matrixWorld], [(object as THREE.Mesh).geometry]).expandByScalar(gap / 2));
   // What stands on a floor hangs together without it, or this is a room or a world. A floor is flat and right at the bottom:
   // a boat's hull and a truck's chassis are none.
-  const { min, max } = extent.box, wide = Math.min(max.x - min.x, max.z - min.z), high = max.y - min.y;
-  const at = left.length > 2 ? left.findIndex(b => b.max.x - b.min.x >= 0.8 * (max.x - min.x) && b.max.z - b.min.z >= 0.8 * (max.z - min.z) && b.max.y - b.min.y - gap <= 0.06 * wide && b.min.y + gap / 2 <= min.y + 0.1 * high) : -1;
-  if (at >= 0) {
-    const [floor] = left.splice(at, 1), { min: a, max: b } = one.extent.box;
-    // A sofa is none of the room's walls: it is small, and stands on the floor away from its edges. A lantern is no room.
-    if (wide >= 1.2 * high && Math.max((b.x - a.x) / (max.x - min.x), (b.z - a.z) / (max.z - min.z)) <= 0.5 && a.y <= floor.max.y + 0.02 * wide && a.x > min.x && a.z > min.z && b.x < max.x && b.z < max.z) return false;
+  const { min, max } = extent.box, wide = Math.min(max.x - min.x, max.z - min.z), high = max.y - min.y, { min: a, max: b } = one.extent.box;
+  /** How much of the group something takes up from side to side, and from front to back. */
+  const share = (o: THREE.Box3) => [(o.max.x - o.min.x) / (max.x - min.x), (o.max.z - o.min.z) / (max.z - min.z)] as const, most = Math.max(...share(one.extent.box));
+  const wall = (o: THREE.Box3) => Math.max(...share(o)) >= 0.8 && o.max.y - o.min.y >= 0.6 * high, roof = (o: THREE.Box3) => Math.min(...share(o)) >= 0.8 && o.min.y >= min.y + 0.5 * high;
+  const at = left.length > 2 ? left.findIndex(b => Math.min(...share(b)) >= 0.8 && b.max.y - b.min.y - gap <= 0.06 * wide && b.min.y + gap / 2 <= min.y + 0.1 * high) : -1;
+  const ground = most >= 0.8 && at >= 0 && b.y <= left[at].max.y, walls = left.some(wall);
+  // Who clicks the board itself means the chess set.
+  if (at >= 0 && (walls || !ground)) {
+    const [floor] = left.splice(at, 1);
+    // A lantern is no room. In one, only the walls and the floor stand for it: a sofa does not, nor does a picture on the wall.
+    // The door of a house that is seen from outside does.
+    if (wide >= 1.2 * high) {
+      if (walls && !left.some(roof) && !ground && !wall(one.extent.box)) return false;
+      if (most <= 0.5 && a.y <= floor.max.y + 0.02 * wide && a.x > min.x && a.z > min.z && b.x < max.x && b.z < max.z) return false;
+    }
   }
   const reached = left.splice(0, 1);
   for (let i = 0; i < reached.length; i++) for (let k = left.length - 1; k >= 0; k--) if (left[k].intersectsBox(reached[i])) reached.push(...left.splice(k, 1));
@@ -175,6 +201,8 @@ abstract class Seat {
   readonly by = new Map<Asset, Step[]>();
   /** The lights that shine from inside it, which the game may have put there on their own. */
   mates?: ObjectSeat[];
+  /** How large it is. */
+  size = 0;
   /** What went along in the physics library: a body that moves by itself and leads the object, or something that stands. */
   body: "" | "stands" | "leads" = "";
   /** Where the game has it, in the world, and where it is drawn. */
@@ -189,8 +217,8 @@ abstract class Seat {
   abstract within(): THREE.Matrix4;
   /** The game has put the body that leads it back where that was. */
   back = false;
-  /** The moves that the game has made its own, by taking the object somewhere else. */
-  past: readonly Step[] = [];
+  /** The moves that the game has made its own, by taking the object somewhere else, as they were then. */
+  readonly past = new Map<Asset, Map<string, Step>>();
   /** The game sets its place all the time. */
   get driven() { return false; }
 }
@@ -207,15 +235,20 @@ class ObjectSeat extends Seat {
   /** Of x, y, z and the turn: those that the game sets all the time, and when it has set them anew. */
   private readonly over = [false, false, false, false];
   private readonly anew: number[][] = [[], [], [], []];
-  /** How far each of x, y and z went on by itself in the picture before. */
+  /** How far each of x, y and z went on by itself the last time, and in which picture that was. */
   private readonly pace = [0, 0, 0];
+  private readonly went = [0, 0, 0];
+  /** Where the game had it before any edit. A new round begins there. */
+  private readonly origin: THREE.Vector3;
+  /** How high a body was in the world then. */
+  private high?: number;
   /** What it hangs in. */
   private parentWas: THREE.Object3D | null;
   /** For an object whose matrix the game keeps by itself. */
   private fixed?: { own: THREE.Matrix4; made: THREE.Matrix4 };
   private before?: { own: boolean; run: () => void };
 
-  constructor(object: THREE.Object3D) { super(); this.object = object; this.parentWas = object.parent; this.own.p.copy(object.position); this.own.q.copy(object.quaternion); this.made.p.copy(object.position); this.made.q.copy(object.quaternion); }
+  constructor(object: THREE.Object3D) { super(); this.object = object; this.parentWas = object.parent; this.origin = object.position.clone(); this.own.p.copy(object.position); this.own.q.copy(object.quaternion); this.made.p.copy(object.position); this.made.q.copy(object.quaternion); }
 
   // Its turn is kept out of the object's own numbers anyway, whatever the game does.
   get driven() { return this.over.slice(0, 3).some(Boolean); }
@@ -231,6 +264,18 @@ class ObjectSeat extends Seat {
     return this.parent().multiply(!object.matrixAutoUpdate ? fixed?.own ?? object.matrix : new THREE.Matrix4().compose(own.p, own.q, object.scale));
   }
   now() { this.object.updateWorldMatrix(true, false); return this.object.matrixWorld.clone(); }
+  /** How far the game itself has taken it since. */
+  get away() { return this.own.p.distanceTo(this.origin); }
+
+  /** A body that was lifted may have fallen back onto the ground since. The game would not have it in the ground then, where
+   *  it would fall out of the world. Returns whether that was so. */
+  fallen(): boolean {
+    const { own } = this, y = this.now().elements[13], parent = this.parent(), p = own.p.clone().applyMatrix4(parent), up = Math.min(this.high ??= y, y) - p.y;
+    if (this.body !== "leads" || up <= 1e-6) return false;
+    own.p.copy(p.setY(p.y + up).applyMatrix4(parent.invert()));
+    this.fixed?.own.setPosition(own.p);
+    return true;
+  }
 
   put(world: THREE.Matrix4 | undefined) {
     this.keep();
@@ -298,8 +343,8 @@ class ObjectSeat extends Seat {
   }
 
   keep() {
-    if (this.taken()) { this.past = [...this.past, ...[...this.by.values()].flat()]; this.shift.set(0, 0, 0); this.spin.identity(); this.over.fill(false); this.own.p.copy(this.object.position); this.own.q.copy(this.object.quaternion); this.write(); }
-    const { object, own, made, start, shift, spin, over, anew, pace, body } = this, led = body === "leads", { position, quaternion } = object, round = frames.count;
+    if (this.taken()) { for (const [asset, steps] of this.by) this.past.set(asset, new Map([...this.past.get(asset) ?? [], ...steps.map(s => [s.id, s] as const)])); this.fixed = undefined; this.shift.set(0, 0, 0); this.spin.identity(); this.over.fill(false); this.own.p.copy(this.object.position); this.own.q.copy(this.object.quaternion); this.write(); }
+    const { object, own, made, start, shift, spin, over, anew, pace, went, body } = this, led = body === "leads", { position, quaternion } = object, round = frames.count;
     const often = (i: number) => { anew[i] = [...anew[i].filter(n => round - n < WHILE && n !== round), round]; return anew[i].length >= OFTEN; };
     // A game that draws an object back to its place, a little in every picture, has it there again when that comes to rest.
     const home = (step: number, off: number, size: number) => !led && step < 1e-5 * size && off < 0.02 * size;
@@ -307,16 +352,21 @@ class ObjectSeat extends Seat {
     for (let i = 0; i < 3; i++) {
       const v = position.getComponent(i), by = shift.getComponent(i);
       if (over[i] || !by) { own.p.setComponent(i, v); made.p.setComponent(i, v); continue; }
-      if (v === made.p.getComponent(i)) { pace[i] = 0; continue; }
+      // The game may take a step in every second picture only, or draw several scenes in each.
+      if (v === made.p.getComponent(i)) { if (round - went[i] > 4) pace[i] = 0; continue; }
       if (home(Math.abs(v - made.p.getComponent(i)), Math.abs(v - start.p.getComponent(i)), Math.abs(by))) { own.p.setComponent(i, v); over[i] = changed = true; continue; }
-      const was = own.p.getComponent(i), near = Math.abs(v - was - by), far = Math.abs(v - was);
+      const was = own.p.getComponent(i), near = Math.abs(v - was - by), far = Math.abs(v - was), sudden = near > 4 * pace[i], first = this.origin.getComponent(i);
       let what = verdict(near, far, Math.abs(by), led);
       // It is fast only when it was so in the picture before. Otherwise the game has put it somewhere, once.
-      if ((what === "jump" || what === "drift") && near > 4 * pace[i]) what = near < far ? "on" : "anew";
-      pace[i] = near;
+      if ((what === "jump" || what === "drift") && sudden) what = near < far ? "on" : "anew";
+      // A body that is kicked passes by its old place. One that the game sets back is right there, all at once.
+      if (led && what === "anew" && !(sudden && far <= 0.02 * Math.abs(by))) what = "on";
+      // A new round: it is back at the very place where it began, up to the digits that a body keeps.
+      if (sudden && near > Math.abs(by) / 4 && Math.abs(v - first) <= 1e-6 * Math.max(1, Math.abs(v))) what = "anew";
+      pace[i] = near; went[i] = round;
       if (led && what === "anew") this.back = true;
       own.p.setComponent(i, what === "on" || what === "drift" ? v - by : v);
-      if (what === "drift" || what === "jump" || what === "anew" && often(i)) over[i] = true;
+      if (what === "drift" || what === "jump" || what === "anew" && !led && often(i)) over[i] = true;
       changed = true;
     }
     const turned = 2 * Math.acos(Math.min(1, Math.abs(spin.w))), given = spin.clone().multiply(own.q);
@@ -358,6 +408,11 @@ class InstanceSeat extends Seat {
     return this.all.filter(a => this.n < a.mesh.count).map(({ mesh }) => { mesh.updateWorldMatrix(true, false); mesh.getMatrixAt(this.n, own); return { mesh, n: this.n, at: own.clone().premultiply(mesh.matrixWorld) }; });
   }
   within() { return within(this.mesh, true); }
+  /** From the space of one of its meshes to that of the first. */
+  from(which: (mesh: THREE.InstancedMesh) => boolean): THREE.Matrix4 {
+    const at = (a: InstanceSeat["all"][number]) => { a.mesh.updateWorldMatrix(true, false); return a.own.clone().premultiply(a.mesh.matrixWorld); };
+    return at(this.all[0]).invert().multiply(at(this.all.find(a => which(a.mesh)) ?? this.all[0]));
+  }
   home() { this.keep(); this.mesh.updateWorldMatrix(true, false); return this.all[0].own.clone().premultiply(this.mesh.matrixWorld); }
   now() { this.mesh.updateWorldMatrix(true, false); return this.all[0].made.clone().premultiply(this.mesh.matrixWorld); }
 
@@ -396,6 +451,8 @@ class InstanceSeat extends Seat {
   }
 }
 
+/** The values of a move. */
+const WAYS = ["right", "away", "up", "turn"];
 const same = (a: THREE.Matrix4, b: THREE.Matrix4) => a.elements.every((v, i) => Math.abs(v - b.elements[i]) <= 1e-6 * Math.max(1, Math.abs(v)));
 
 export class Placer {
@@ -415,16 +472,18 @@ export class Placer {
   }
 
   private *all(): Generator<Seat> { for (const [, own] of this.places()) yield* own.values(); }
-  private *places(): Generator<[THREE.Object3D, Map<number, Seat>]> {
-    for (const ref of this.seated) { const object = ref.deref(), own = object && this.seats.get(object); if (own) yield [object, own]; else this.seated.delete(ref); }
+  private *places(): Generator<[THREE.Object3D, Map<number, Seat>, WeakRef<THREE.Object3D>]> {
+    for (const ref of this.seated) { const object = ref.deref(), own = object && this.seats.get(object); if (own) yield [object, own, ref]; else this.seated.delete(ref); }
   }
 
   /** The moves of something that the lists of other assets have. */
   others(object: THREE.Object3D, n = -1, asset: Asset): { by: string; steps: Step[] }[] {
+    if (n >= 0) object = firstOf(object as THREE.InstancedMesh, n);
     return [...this.seats.get(object)?.get(n)?.by ?? []].filter(([a]) => a !== asset).map(([a, steps]) => ({ by: a.name, steps }));
   }
 
   private seat(object: THREE.Object3D, n = -1): Seat {
+    if (n >= 0) object = firstOf(object as THREE.InstancedMesh, n);
     let own = this.seats.get(object);
     if (!own) { this.seats.set(object, own = new Map()); this.seated.add(new WeakRef(object)); }
     let seat = own.get(n);
@@ -457,35 +516,53 @@ export class Placer {
         wanted.set(seat, list);
       }
     }
-    for (const [object, own] of this.places()) for (const [n, seat] of own) {
+    for (const [object, own, ref] of this.places()) for (const [n, seat] of own) {
       const list = wanted.get(seat);
       if (!list && !seat.by.has(asset)) continue;
       if (list) seat.by.set(asset, list); else seat.by.delete(asset);
       this.place(seat);
       if (seat.by.size) { if (seat.driven) notes.add(OWN); continue; }
+      // What the game has made its own is still known when the move is done again.
+      if (seat.past.size) continue;
       own.delete(n);
-      if (!own.size) this.seats.delete(object);
+      if (!own.size) { this.seats.delete(object); this.seated.delete(ref); }
     }
     return [...notes];
   }
 
   private place(seat: Seat) {
-    const home = seat.home(), was = seat.now(), to = home.clone(), steps = [...seat.by.values()].flat().filter(s => !seat.past.some(p => p.id === s.id)), turn = turnOf(seat.within());
-    const about = steps.some(s => s.values.turn && !s.thing) ? middle(seat, was) : undefined;
-    for (const s of steps) {
-      // What it hangs in may stand another way now than at the note, such as a carousel, and takes the way along.
-      const c = (s.thing ? new THREE.Vector3(...s.thing.about) : about ?? new THREE.Vector3()).applyMatrix4(to), since = turn.clone().multiply(new THREE.Quaternion(...s.thing?.frame ?? [0, 0, 0, 1]).invert());
-      const [way, up] = [new THREE.Vector3(...wayOf(s)), UP.clone()].map(v => since.angleTo(new THREE.Quaternion()) > 1e-5 ? v.applyQuaternion(since) : v);
-      to.premultiply(new THREE.Matrix4().makeTranslation(c.clone().negate())).premultiply(new THREE.Matrix4().makeRotationAxis(up, (s.values.turn as number) * Math.PI / 180)).premultiply(new THREE.Matrix4().makeTranslation(c.add(way)));
-    }
-    if (same(to, was) && steps.length) return;
+    // Of a move that the game has made its own, only what has changed since is still to do.
+    const steps = [...seat.by].flatMap(([asset, list]) => list.map(s => { const then = seat.past.get(asset)?.get(s.id); return { ...s, asset, values: then ? { ...s.values, ...Object.fromEntries(WAYS.map(k => [k, (s.values[k] as number) - (then.values[k] as number)])) } : s.values }; })).filter(s => WAYS.some(k => s.values[k]));
+    const was = seat.now(), turn = turnOf(seat.within()), about = steps.some(s => s.values.turn && !s.thing) ? middle(seat, was) : undefined;
+    let home = seat.home();
+    const aim = () => {
+      const to = home.clone();
+      for (const s of steps) {
+        // What it hangs in may stand another way now than at the note, such as a carousel, and takes the way along.
+        const c = (s.thing ? this.pivot(seat, s.asset, s.thing) : about?.clone() ?? new THREE.Vector3()).applyMatrix4(to), since = turn.clone().multiply(new THREE.Quaternion(...s.thing?.frame ?? [0, 0, 0, 1]).invert());
+        const [way, up] = [new THREE.Vector3(...wayOf(s)), UP.clone()].map(v => since.angleTo(new THREE.Quaternion()) > 1e-5 ? v.applyQuaternion(since) : v);
+        to.premultiply(new THREE.Matrix4().makeTranslation(c.clone().negate())).premultiply(new THREE.Matrix4().makeRotationAxis(up, (s.values.turn as number) * Math.PI / 180)).premultiply(new THREE.Matrix4().makeTranslation(c.add(way)));
+      }
+      return to;
+    };
+    let to = aim();
+    const moved = steps.length > 0 || seat.past.size > 0;
+    if (same(to, was) && moved) return;
+    if (seat instanceof ObjectSeat && seat.fallen()) { home = seat.home(); to = aim(); }
     const stands = seat.stands(), by = to.clone().multiply(was.clone().invert());
-    seat.mates ??= lights(seat, stands).map(o => new ObjectSeat(o));
-    seat.body = this.colliders.carry(stands, by, !steps.length);
+    if (!seat.mates) { seat.mates = lights(seat, stands).map(o => new ObjectSeat(o)); seat.size = extentOf(stands).box.getSize(new THREE.Vector3()).length(); }
+    seat.body = this.colliders.carry(stands, by, !moved);
     const total = to.clone().multiply(home.clone().invert());
     const put = (s: Seat, to?: THREE.Matrix4) => { if (s instanceof ObjectSeat) this.onPut(s.object, () => s.put(to)); else s.put(to); };
     for (const m of seat.mates) put(m, steps.length ? m.home().premultiply(total) : undefined);
     put(seat, steps.length ? to : undefined);
+  }
+
+  /** The point that a step turns around, in the space of what moves. The clicked instance may be the crown, and the seat goes
+   *  by the trunk. */
+  private pivot(seat: Seat, asset: Asset, thing: Thing): THREE.Vector3 {
+    const about = new THREE.Vector3(...thing.about);
+    return seat instanceof InstanceSeat ? about.applyMatrix4(seat.from(mesh => { const tag = this.tracker.tag(mesh); return tag?.asset === asset && partId(tag) === thing.part; })) : about;
   }
 
   /** Before every picture: what the game has written since is as it wants it, and the edit's way comes on top of that. */
@@ -498,7 +575,11 @@ export class Placer {
         const by = seat.now().multiply(seat.home().invert()), before = by.clone().invert();
         this.colliders.carry(seat.stands().map(s => ({ ...s, at: before.clone().multiply(s.at) })), by, false);
       }
-      for (const m of seat.mates ?? []) m.keep();
+      for (const m of seat.mates ?? []) {
+        m.keep();
+        // The light of somebody who stood in the tent, and has walked away since. A campfire's only flickers.
+        if (m.driven && m.away > seat.size / 2) { m.put(undefined); seat.mates = seat.mates!.filter(o => o !== m); }
+      }
     }
   }
 

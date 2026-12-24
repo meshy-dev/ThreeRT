@@ -134,20 +134,22 @@ export function noteWriter(opts: { model?: string; effort?: string; style?: Part
   return {
     prepare: () => model.warm?.(),
     async plan({ store, key, note, place, clicked, picture, rounds }, on, early): Promise<Answer> {
-      const from = performance.now(), { steps } = store.get(key), { model: source } = store.source(key);
-      const text = describe({ name: clicked?.copy.split("#")[0] ?? key.replace(/^.*\//, "").replace(/\.glb$/i, ""), source, steps, place, clicked, brief: style.object !== "full" });
-      on?.("described");
-      const described = performance.now(), names = [...new Set(source.parts.map(p => p.name))];
-      const check = (plan: Plan) => { evaluate(source, applyPlan(steps, plan, names, place), place.on?.[0]); };
+      const from = performance.now();
+      let shown = false;
       const mayAsk = !!rounds && rounds.length < ROUNDS, askable = (value: unknown) => {
         const ask = askOf(value);
         if (ask && !mayAsk) throw new Error(rounds ? "The player has answered enough questions. Send the operations, or say in cannot what is missing." : "Nobody can answer a question now. Send the operations, or say in cannot that this needs the game: open it with threert edit play, click the object and write the note there.");
         if (ask) checkAsk(ask);
         return ask;
       };
-      const question = [text, `Note: ${note}`, ...(rounds ? tell(rounds) : ["The player is not at the game now: ask nothing."])].join("\n"), content = picture ? [{ type: "image", source: { type: "base64", media_type: "image/jpeg", data: Buffer.from(picture).toString("base64") } }, { type: "text", text: question }] : question;
-      let shown = false;
       const once = async (fresh = false): Promise<Answer> => {
+        // The second try goes by the list as it is by then: sliders and undo work meanwhile.
+        const { steps } = store.get(key), { model: source } = store.source(key);
+        const text = describe({ name: clicked?.copy.split("#")[0] ?? key.replace(/^.*\//, "").replace(/\.glb$/i, ""), source, steps, place, clicked, brief: style.object !== "full" });
+        if (!fresh) on?.("described");
+        const described = performance.now(), names = [...new Set(source.parts.map(p => p.name))];
+        const check = (plan: Plan) => { evaluate(source, applyPlan(steps, plan, names, place), place.on?.[0]); };
+        const question = [text, `Note: ${note}`, ...(rounds ? tell(rounds) : ["The player is not at the game now: ask nothing."])].join("\n"), content = picture ? [{ type: "image", source: { type: "base64", media_type: "image/jpeg", data: Buffer.from(picture).toString("base64") } }, { type: "text", text: question }] : question;
         const talks = Array.from({ length: style.race }, () => model.open(fresh));
         let winner: Talk | undefined;
         const wins = (t: Talk) => { if (!winner) { winner = t; for (const o of talks) if (o !== t) o.close(); } return winner === t; };

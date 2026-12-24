@@ -109,6 +109,9 @@ export class Panel {
     Object.assign(this.badge.style, { opacity: shy ? "0" : "1", pointerEvents: shy ? "none" : "auto" });
   }
 
+  /** The keys go to the text field. */
+  get held() { return document.activeElement === this.input; }
+
   /** A note has been begun. */
   get typing() { return !!this.input.value; }
 

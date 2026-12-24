@@ -76,8 +76,9 @@ const mouse = (type: string, [clientX, clientY]: At, buttons = 0, target: unknow
 const down = (p: At) => mouse("pointerdown", p, 1), up = (p: At) => { mouse("pointerup", p); mouse("click", p); };
 const click = async (o: any) => { const p = seen(o); down(p); up(p); await tick(2); };
 const key = async (code: string, more: object = {}) => { const at = focused ?? canvas; fire("keydown", at, { code, key: code, repeat: false, isComposing: false, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, ...more }); fire("keyup", at, { code, key: code }); await tick(2); };
-/** Presses a button of the panel. */
-const press = async (act: string, more = "") => { const target = live.panel.root.querySelector(`[data-act="${act}"]${more}`); assert.ok(target, `the panel has no ${act}`); for (const type of ["pointerdown", "pointerup", "click"]) mouse(type, [900, 40], 0, target); await tick(2); };
+/** Presses a button of the panel, once they have found it. */
+const tap = async (act: string, more = "") => { const target = live.panel.root.querySelector(`[data-act="${act}"]${more}`); assert.ok(target, `the panel has no ${act}`); for (const type of ["pointerdown", "pointerup", "click"]) mouse(type, [900, 40], 0, target); await tick(2); };
+const press = async (act: string, more = "") => { time += 400; await tap(act, more); };
 const field = () => live.panel.root.querySelector('[data-act="note"]');
 const write = (text: string) => { assert.equal(focused, field(), "the keys go to the text field"); field().value += text; };
 const say = async (text: string) => { write(text); await key("Enter"); };
@@ -171,6 +172,152 @@ test("a text goes to the object that it was written about, also when a question 
   await press("choose", '[data-choice="snowy"]');
   assert.deepEqual([last().note, last().rounds[0].reply], ["make it nicer", { choice: "snowy" }]);
   await last().say({});
+});
+
+test("a text that is begun just when a question about something else comes is still the note that was meant", async () => {
+  const [rock, crate] = await level(() => [box("Rock", -4), box("Crate", 4)]);
+  for (const question of [CHOICE, PLACE]) {
+    await click(rock); await say("make it nicer");
+    const first = last();
+    await click(crate); await wait(2000);
+    await first.say({ ask: question });
+    await wait(100);
+    assert.equal(field().placeholder, "What should change?");
+    write("make it bl");
+    await wait(5000);
+    // Rubbed out and written anew, it is still about the crate.
+    field().value = "";
+    await wait(5000);
+    await say("make it red");
+    assert.deepEqual([last().note, last().rounds.length, live.answers.open.length], ["make it red", 0, 1]);
+    await last().say({ plan: BLUE });
+    await press("never"); await tick(4);
+  }
+  // Somebody who has not begun to write reads the question.
+  await click(rock); await say("make it nicer");
+  await click(crate); await last().say({ ask: CHOICE });
+  await wait(1500); await tick(2);
+  assert.equal(field().placeholder, "Or say it in your own words");
+  await say("snowy, but only the top");
+  assert.deepEqual([last().note, last().rounds.map(r => r.reply)], ["make it nicer", [{ words: "snowy, but only the top" }]]);
+  await last().say({});
+});
+
+test("a text about the question's own object that is rubbed out or dropped leaves the field to the question", async () => {
+  const [rock, crate] = await level(() => [box("Rock", -4), box("Crate", 4)]);
+  await click(rock); await say("make it nicer"); write("and al");
+  await last().say({ ask: CHOICE });
+  assert.equal(field().placeholder, "What should change?");
+  field().value = "";
+  await tick(2);
+  await say("snowy");
+  assert.deepEqual([calls.length, last().rounds.map(r => r.reply)], [2, [{ words: "snowy" }]]);
+  await last().say({});
+  await click(rock); await say("make it nicer");
+  await click(crate); write("make it bl");
+  await last().say({ ask: CHOICE });
+  await key("KeyA"); field().value = ""; focused = null;
+  await key("Backquote"); await key("Backquote"); await wait(1000);
+  await click(rock);
+  await say("mossy");
+  assert.deepEqual([last().note, last().rounds.map(r => r.reply)], ["make it nicer", [{ words: "mossy" }]]);
+  await last().say({});
+});
+
+test("whenever a question wants a click, the keys are for going there, and the text field gives them back", async () => {
+  const [rock, crate] = await level(() => [box("Rock", -4), box("Crate", 4)]), flies = async (when: string) => {
+    assert.notEqual(focused, field(), when);
+    await key("KeyW");
+    assert.ok(live.stage.free, when);
+    live.home();
+  };
+  await click(rock); await say("put it over there"); const first = last();
+  await click(crate); write("this one");
+  await first.say({ ask: PLACE });
+  await say(" too");
+  await flies("a note is sent");
+  await last().say({ ask: PLACE });
+  live.panel.focusNote();
+  await wait(1000);
+  await say("two metres to the left");
+  await flies("the question before it is answered in words");
+  await press("later"); await click(rock);
+  await press("take");
+  await flies("it is taken up again");
+});
+
+test("one of many trees that are drawn as one is another object than the one that a question is about", async () => {
+  const trees = await level(() => { const m = new THREE.InstancedMesh(new THREE.ConeGeometry(0.6, 2.013), paint("#337733"), 3); m.name = "Trees"; for (let i = 0; i < 3; i++) m.setMatrixAt(i, new THREE.Matrix4().setPosition(i * 3 - 3, 1, 0)); scene.add(m); return m; });
+  await click([-3, 1, 0]);
+  assert.equal(live.selected.nth, 0);
+  await say("turn it"); await last().say({ ask: CHOICE });
+  await wait(1000);
+  await click([3, 1, 0]);
+  assert.deepEqual([live.selected.nth, field().placeholder], [2, "What should change?"]);
+  await say("move this one");
+  assert.deepEqual([live.answers.open.length, calls.length, rows().at(-1), trees.count], [1, 1, "move this one: Waiting for the note before it…", 3]);
+  await press("choose", '[data-choice="mossy"]'); await last().say({}); await last().say({});
+});
+
+test("a double click on a question's button is not for the question after it", async () => {
+  const [rock, crate] = await level(() => [box("Rock", -4), box("Crate", 4)]);
+  for (const [question, act, more] of [[PLACE, "never", ""], [PLACE, "later", ""], [CHOICE, "choose", '[data-choice="mossy"]']] as const) {
+    await click(rock); await say("make it nicer"); const first = last();
+    await click(crate); await say("this one too"); const second = last();
+    await first.say({ ask: question }); await second.say({ ask: question });
+    await wait(1000);
+    await press(act, more);
+    assert.equal(live.asking.about.asset.name, "Crate");
+    await tap(act, more);
+    assert.equal(live.asking?.about.asset.name, "Crate", act);
+    while (live.answers.open.length) { live.answers.open[0].later = false; await press("never"); }
+    await last().say({}); await tick(4);
+  }
+});
+
+test("a question that is set aside for long can still be answered, and the next one is asked", async () => {
+  const [rock, crate] = await level(() => [box("Rock", -4), box("Crate", 4)]);
+  await ask(rock, "put it over there", PLACE);
+  await press("later");
+  for (let i = 0; i < 21; i++) { await click(crate); await say("make it blue"); await last().say({}); }
+  await press("take"); await wait(1000);
+  await click([1, 0, 4]);
+  assert.deepEqual([last().note, spots(last())], ["put it over there", ["Ground"]]);
+  await last().say({ ask: CHOICE });
+  assert.match(shown("ask"), /Mossy or snowy/);
+  await press("never");
+});
+
+test("an object that is chosen again when its note is done is chosen alone", async () => {
+  const twins = (name: string, z: number) => { const a = box(name, -3, z), b = a.clone(); b.position.x = 3; scene.add(b); return a; };
+  const [tree, stone] = await level(() => [twins("Tree", 3), twins("Stone", -3)]);
+  await click(tree); await say("put it over there");
+  const first = last(), { on } = first.place;
+  assert.equal(on!.length, 1);
+  await click(stone); await press("all"); await say("make them blue"); await last().say({ plan: BLUE });
+  await key("Backquote"); await key("Backquote");
+  await first.say({ ask: PLACE }); await wait(1000);
+  await click([1, 0, 4]); await last().say({ plan: MOVE });
+  assert.deepEqual([live.selected.asset.name, live.all], ["Tree", false]);
+  live.panel.focusNote();
+  await say("and make it red");
+  assert.deepEqual(last().place.on, on);
+  await last().say({});
+});
+
+test("what the player still does while the game gets its locked pointer back is not for the free camera", async () => {
+  await level(() => [box("Rock")]);
+  let give!: () => void;
+  Object.assign(canvas, { requestPointerLock: () => new Promise<void>(done => { give = () => { doc.pointerLockElement = canvas; done(); }; }) });
+  doc.exitPointerLock = () => { doc.pointerLockElement = null; };
+  await key("Backquote"); doc.pointerLockElement = canvas;
+  await key("Backquote"); await tick(2);
+  await key("Backquote");
+  assert.ok(live.clock.paused, "the browser has not said yes yet");
+  fire("wheel", canvas, { deltaY: -40, deltaMode: 0, clientX: 500, clientY: 250 }); await key("KeyW");
+  give(); await tick(4);
+  assert.deepEqual([live.clock.paused, live.stage.free], [false, undefined]);
+  doc.exitPointerLock = () => {}; doc.pointerLockElement = null;
 });
 
 test("a question can be set aside, and comes back when the player wants it or plays on", async () => {

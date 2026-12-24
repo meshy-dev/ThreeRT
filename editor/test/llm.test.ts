@@ -76,8 +76,9 @@ test("an answer that is lost is asked for once more, with all that the player ha
   /** Each call is another process. One that loses its answer may have sent the operations before. */
   const run = (...replies: unknown[]) => {
     const said: string[] = [], shown: unknown[] = [], use = { close() {}, open: (fresh = false) => ({ close() {}, async ask(content: string | object[], draft?: (v: unknown) => void) { heard.push(String(content)); if (fresh) said.push("a new process"); const v = replies.shift(); if (v instanceof Error) throw v; if (Array.isArray(v)) { draft?.(v[0]); throw v[1]; } return { value: v, ms: 1 }; } }) };
-    return { said, shown, answer: noteWriter({ use }).plan({ store, key, note: "put it over there", place: { ...place, spots: spotsOf([OVER_THERE]) }, rounds: [OVER_THERE] }, s => said.push(s), plan => shown.push(plan)) };
+    return { said, shown, answer: noteWriter({ use }).plan({ store, key, note: "put it over there", place: { ...place, spots: spotsOf([OVER_THERE]) }, rounds: [OVER_THERE] }, s => { said.push(s); if (s === "lost") meanwhile(); }, plan => shown.push(plan)) };
   };
+  let meanwhile = () => {};
   const again = run(lost, put);
   assert.deepEqual((await again.answer).plan, put);
   assert.deepEqual(again.said, ["described", "lost", "a new process"]);
@@ -90,6 +91,14 @@ test("an answer that is lost is asked for once more, with all that the player ha
   const half = run([put, lost], put);
   await assert.rejects(half.answer, /did not answer/);
   assert.deepEqual([half.said, half.shown], [["described"], [put]]);
+  // The second try hears of what has been edited while the first one was waited for.
+  heard.length = 0;
+  const { version } = store.get(key);
+  meanwhile = () => { store.apply(key, { add: [{ op: "recolor", color: "#2244cc", amount: 0.3 }] }, {}, "cli"); };
+  const change = { change: [{ step: "recolor1", amount: 0.2 }] };
+  assert.deepEqual((await run(lost, change).answer).plan, change);
+  assert.deepEqual(heard.map(h => h.includes('"amount":0.3')), [false, true]);
+  while (store.get(key).version !== version) store.move(key, -1);
 });
 
 test("the claude command: its answer is read as it streams, a repair goes to the same process, and a limit says when it ends", async () => {

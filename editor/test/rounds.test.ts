@@ -122,7 +122,8 @@ test("a question for a page that is gone is asked nobody, and the notes of the n
   let ask!: () => void;
   const g = game({ plan: { add: [RED] } }), late = new Promise<Answer>(done => { ask = () => done({ plan: {}, ask: PLACE, check() {}, repaired: false, ms: {} } as Answer); }), { writer } = g.session as unknown as { writer: NoteWriter }, { plan } = writer;
   // The model still thinks while the page is loaded again. The new page counts from 1, too.
-  writer.plan = () => { writer.plan = plan; return late; };
+  let lost!: () => void;
+  writer.plan = (_note, on) => { writer.plan = plan; lost = () => on!("lost"); return late; };
   g.note(1);
   await Promise.resolve();
   g.hear({ t: "hello", page: 1 });
@@ -130,6 +131,10 @@ test("a question for a page that is gone is asked nobody, and the notes of the n
   g.note(1, crate);
   await over;
   assert.deepEqual([g.store.get(crate).steps.map(s => s.op), g.of("state").at(-1)!.note], [["recolor"], 1]);
+  // What is said about a note that is done stays on its line.
+  const said = g.of("status").length;
+  lost();
+  assert.equal(g.of("status").length, said);
   over = g.noted();
   ask();
   assert.match((await over).error!, /opened again/);
@@ -150,6 +155,28 @@ test("while a question is open, the next note on the object waits, and one on an
   await over;
   await g.noted();
   assert.deepEqual(store.get(rock).history.map(v => v.steps.at(-1)), ["move1", "smooth1"]);
+});
+
+test("while the player is asked about one copy, a note on another one goes on, and none is worked on beside another", { timeout: 20000 }, async () => {
+  const g = game({ ask: PLACE }, { early: { add: [RED] }, ask: PLACE }, { plan: { add: [{ op: "move", to: "spot1" }] } }, { plan: { add: [RED, { op: "move", to: "spot1" }] } }, { plan: { add: [{ op: "smooth" }] } }, { plan: { add: [{ op: "flatten" }] } }), { store } = g;
+  const waits = (note: number) => g.of("status").filter(m => m.note === note).map(m => m.text), of = (id: string): Place => ({ copy: id, on: [id], up: [0, 1, 0] }), settled = () => new Promise(done => setTimeout(done, 50));
+  let asked = g.next("ask");
+  g.note(1, rock, of("a"));
+  await asked;
+  asked = g.next("ask");
+  g.note(2, rock, of("b"));
+  await asked;
+  // These are about the first copy too.
+  g.note(3, rock, of("a"));
+  g.note(4, rock);
+  await settled();
+  assert.deepEqual([g.heard.length, waits(2), waits(3), waits(4)], [2, ["Thinking…"], ["Waiting for the note before it…"], ["Waiting for the note before it…"]]);
+  // Both are answered at once. One waits, so that the other can take back what it has put on early.
+  g.answer(1, spot(1, 0, 0)); g.answer(2, spot(2, 0, 0));
+  while (g.heard.length < 6) await settled();
+  await settled();
+  assert.deepEqual([waits(2).slice(1), waits(1)], [["Waiting for the other note…", "Thinking…"], ["Thinking…", "Thinking…"]]);
+  assert.deepEqual(store.get(rock).history.map(v => v.steps.join()), ["move1", "move1,recolor1,move2", "move1,recolor1,move2,smooth1", "move1,recolor1,move2,smooth1,flatten1"]);
 });
 
 test("an edit that somebody makes while a question is open stands, and the note goes on from it", async () => {

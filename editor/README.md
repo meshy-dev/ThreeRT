@@ -69,10 +69,11 @@ An answer in other words works for all of them. Nothing changes before the model
 version, and one undo takes it back, however many questions there were. It has six rounds at most. The command line has no
 player to ask, so a note there never comes back with a question.
 
-While a question is open, a click answers it. A drag, a click that comes right with the question and a text that was
-begun before it do not. “Later” sets the question aside, so that other objects can be clicked and edited, and “Answer”
-takes it up again. Notes that are already on their way, and edits from the command line, go on in the meantime. Another
-note on the same object waits for its turn.
+While a question is open, a click answers it. A drag, a click that comes right with the question and a text about
+something else that was begun before it do not. “Later” sets the question aside, so that other objects can be clicked and
+edited, and “Answer” takes it up again. Notes that are already on their way, and edits from the command line, go on in the
+meantime, and so does a note on another copy. A second note on the same object waits for its turn, and so does one on
+another instance of an `InstancedMesh`, because all of them have one list of edits.
 
 A new kind is an entry in `asks.ts` with what the model reads about it, the facts that `tell()` writes for the answer, and
 the click in [answer.ts](game/answer.ts).
@@ -327,6 +328,9 @@ node editor/test/notes.eval.ts          # what the real model makes of some note
   stands on it, or a figure whose parts are all children of the scene.
 - A note changes the object that was clicked and no other. “Swap these two” takes two notes.
 - A room that is one box seen from inside, in a material without light, counts as sky: a click on its floor is no place.
+- An object that goes round by itself, as on an endless road, gets further ahead by the move's way in every round when it was
+  moved ahead: the game sees it at the edge that much sooner. Moved back, it keeps its distance.
+- A ball that had rolled away before it was moved starts the next round where the game puts it, without the move.
 - A move of a single instance stays with its number. A game that gives the numbers to other things later moves those.
 - A picture that can't be read, such as a compressed one, keeps an average light of a quarter under a new colour. Where the
   game sets the colour with a shader of its own, new paint only tints it. An exported GLB shows such paint as a tint in other
