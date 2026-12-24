@@ -89,11 +89,11 @@ async function main() {
   near("settled", await read(box), lit, 0.1);
 
   // The table of probes follows the size of the view.
-  for (const [width, height] of [[2560, 1440], [40, 24], [256, 256]] as const) {
+  for (const [width, height] of [[2560, 1440], [40, 24], [256, 12], [12, 256], [12, 12], [256, 256]] as const) {
     target.setSize(width, height);
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
-    await view.draw(camera, width === 256 ? 60 : 4);
+    await view.draw(camera, width === height && width === 256 ? 60 : 4);
     check(view.pass.stats.screenProbes, "no probes at " + width + " x " + height);
   }
   near("resized", await read(box), lit, 0.1);

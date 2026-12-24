@@ -35,7 +35,8 @@ const withoutParameters: ProbeEntry[] = ["rankWorld", "splitWorld"];
 export const tracesProbes = (name: ProbeEntry) => name === "traceProbes" || name === "traceWorld";
 const headBytes = 48;
 const slotBytes = 2 * 32 + 7 * 16 + 4 * texels * 8 + 4 * (2 + extraSamples + 9 + 1);
-const tilesOf = (width: number, height: number) => Math.ceil(width / spacing) * Math.ceil(height / spacing);
+// A pixel lies between the probes of four tiles, so there are two each way at least.
+const tilesOf = (width: number, height: number) => Math.max(Math.ceil(width / spacing), 2) * Math.max(Math.ceil(height / spacing), 2);
 
 const bytesOf = (width: number, height: number) => headBytes + Math.ceil(tilesOf(width, height) * 1.5) * slotBytes;
 
@@ -146,7 +147,7 @@ const PROBE_LEAST = 0.01;
 const PROBE_DEPTH_WEIGHT = -10000.0;
 
 fn probeNow() -> u32 { return u32(params.radii.w) & 1u; }
-fn probeGrid() -> vec2u { return (textureDimensions(depth) + ${spacing - 1}u) / ${spacing}u; }
+fn probeGrid() -> vec2u { return max((textureDimensions(depth) + ${spacing - 1}u) / ${spacing}u, vec2u(2u)); }
 fn probeNoise(v: vec3u) -> vec2u {
   var p = v * 1664525u + 1013904223u;
   p.x += p.y * p.z; p.y += p.z * p.x; p.z += p.x * p.y;
