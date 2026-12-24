@@ -22,7 +22,7 @@
   /* Client cards, two a row. A card's three parts (what it is, three lines, the button) sit on rows the two cards of a
      row share, so the buttons are level whatever the lines above them wrap to. */
   .dl { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
-  .dl .card { display: grid; grid-template-rows: auto 1fr auto; row-gap: 22px; }
+  .dl .card { scroll-margin-top: 88px; display: grid; grid-template-rows: auto 1fr auto; row-gap: 22px; }
   @supports (grid-template-rows: subgrid) { .dl .card { grid-row: span 3; grid-template-rows: subgrid; } }
   .dl .top { display: flex; align-items: center; gap: 16px; min-height: 76px; }
   .dl .glyph { flex: none; width: 52px; height: 52px; border-radius: 14px; border: 1px solid var(--line-2); display: grid; place-items: center; color: var(--bone); background: var(--ink-2); }
@@ -225,6 +225,15 @@ Publish the folder at https://edinburgh.threert.app/threert/v2/
     for (const card of $(".dl").children) card.classList.toggle("lit", card.id === order[0]);
   }
 
+  // A link to one card (/download/#android): the browser goes there before the buttons are filled in, and the cards above
+  // then grow and push it down. Go there again once they are filled, unless the visitor has moved the page.
+  let moved = false;
+  for (const type of ["wheel", "touchstart", "pointerdown", "keydown"]) addEventListener(type, () => (moved = true), { once: true, passive: true });
+  const toLinkedCard = () => {
+    const card = [...$(".dl").children].find((c) => `#${c.id}` === location.hash);
+    if (card && !moved) card.scrollIntoView({ block: "start", behavior: "instant" });
+  };
+
   guard("qr", () => qrTiles());
 
   guard("release", async () => {
@@ -297,6 +306,7 @@ Publish the folder at https://edinburgh.threert.app/threert/v2/
         $("#androidQr").hidden = false;
       }
     } else $("#androidAct").innerHTML = none("Android");
+    toLinkedCard();
   });
 </script>
 </body>
