@@ -335,6 +335,8 @@ export class Placer {
   private readonly tracker: Tracker;
   private readonly colliders: Colliders;
   private readonly seats = new Map<THREE.Object3D, Map<number, Seat>>();
+  /** Runs `f`, which puts an object somewhere else. A paused picture has to know. */
+  onPut: (object: THREE.Object3D, f: () => void) => void = (_, f) => f();
 
   constructor(tracker: Tracker, colliders: Colliders) {
     this.tracker = tracker; this.colliders = colliders;
@@ -402,8 +404,9 @@ export class Placer {
     seat.mates ??= lights(seat, stands).map(o => new ObjectSeat(o));
     seat.body = this.colliders.carry(stands, by, !steps.length);
     const total = to.clone().multiply(home.clone().invert());
-    for (const m of seat.mates) m.put(steps.length ? m.home().premultiply(total) : undefined);
-    seat.put(steps.length ? to : undefined);
+    const put = (s: Seat, to?: THREE.Matrix4) => { if (s instanceof ObjectSeat) this.onPut(s.object, () => s.put(to)); else s.put(to); };
+    for (const m of seat.mates) put(m, steps.length ? m.home().premultiply(total) : undefined);
+    put(seat, steps.length ? to : undefined);
   }
 
   /** Before every picture: what the game has written since is as it wants it, and the edit's way comes on top of that. */

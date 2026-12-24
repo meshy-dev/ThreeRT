@@ -26,13 +26,15 @@ const log: string[] = [], draws: string[][] = [];
 let seen: string[] = [];
 const sum = (a: any) => a ? createHash("sha256").update(new Uint8Array(a.array.buffer, a.array.byteOffset, a.array.byteLength)).digest("hex").slice(0, 8) : "-";
 const shape = (g: any) => [g.attributes.position, g.attributes.normal, g.attributes.color, g.index].map(sum).join();
+/** Where it is drawn: which way its x points, and its place. */
+const place = (o: any) => { const m = o.isInstancedMesh ? new THREE.Matrix4() : o.matrixWorld; if (o.isInstancedMesh) o.getMatrixAt(1, m); return [0, 2, 12, 13, 14].map(i => m.elements[i].toFixed(3)).join(); };
 const look = (m: any) => [m.color?.getHexString(), m.roughness, m.metalness, m.emissive?.getHexString(), !!m.vertexColors, ...(m.map ? [`picture of ${m.map.image?.size}`] : [])].join();
 const proto = Object.getPrototypeOf(THREE.WebGPURenderer.prototype), v4 = () => new THREE.Vector4(0, 0, 800, 600);
 Object.assign(proto, {
   render(this: any, root: any, camera: any) {
     seen.push(`draw ${root.name} ${camera.name}`);
     root.updateMatrixWorld();
-    root.traverseVisible((o: any) => { if (o.isMesh) { seen.push(`${o.name} ${shape(o.geometry)} ${look(o.material)}`); o.onBeforeRender(this, root, camera); } });
+    root.traverseVisible((o: any) => { if (o.isMesh) { seen.push(`${o.name} ${shape(o.geometry)}@${place(o)} ${look(o.material)}`); o.onBeforeRender(this, root, camera); } });
   },
   getViewport: (v: any) => v.copy(v4()), setViewport() {}, getScissor: (v: any) => v.copy(v4()), setScissor() {}, getScissorTest: () => false, setScissorTest() {}, getSize: (v: any) => v.set(800, 600),
   getRenderTarget: () => null, setRenderTarget() {}, getActiveCubeFace: () => 0, getActiveMipmapLevel: () => 0,
@@ -137,4 +139,4 @@ if (mode === "build") {
   globals.__THREE_DEVTOOLS__.dispatchEvent(new CustomEvent("observe", { detail: other }));
   other.render(scene, camera);
 }
-parentPort!.postMessage({ draws, webgl: seen, log, said, untouched: untouched && own().slice(0, -1).every((f, i) => f === before[i]), boxes: colliders.map(([name, c]) => [name, ...["x", "y", "z"].map(k => +c.halfExtents()[k].toFixed(4))].join()) });
+parentPort!.postMessage({ draws, webgl: seen, log, said, untouched: untouched && own().slice(0, -1).every((f, i) => f === before[i]), boxes: colliders.map(([name, c]) => [name, ...["x", "y", "z"].map(k => +c.halfExtents()[k].toFixed(4))].join()), stand: Object.fromEntries(colliders.map(([name, c]) => [name, ["x", "y", "z"].map(k => c.translation()[k])])) });

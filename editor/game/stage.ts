@@ -272,6 +272,17 @@ class Cast {
     };
   }
 
+  /** An edit has put an object from one place to another: it has in this picture too. */
+  move(o: THREE.Object3D, from: number[], to: number[]) {
+    const i = this.shown.indexOf(o), { poses } = this, k = i * 10;
+    if (i < 0) return;
+    // The game may have had it elsewhere for this draw. It is as far from there then.
+    if (from.every((v, j) => poses[k + j] === v)) { for (const [j, v] of to.entries()) poses[k + j] = v; return; }
+    for (let j = 0; j < 3; j++) poses[k + j] += to[j] - from[j];
+    const turn = (v: number[], j: number) => new THREE.Quaternion(v[j], v[j + 1], v[j + 2], v[j + 3]);
+    turn(to, 3).multiply(turn(from, 3).invert()).multiply(turn(poses, k + 3)).toArray(poses, k + 3);
+  }
+
   /** Makes the objects look like that again. Returns what takes it back. */
   put(): () => void {
     const { shown, materials, hidden } = this, flipped: THREE.Object3D[] = [], changed: { mesh: THREE.Mesh; own: THREE.Material | THREE.Material[] }[] = [];
@@ -559,6 +570,14 @@ export class Stage {
       }
     }
     return new Set([...held].filter(target => !texturesOf(target).some(t => reached.has(t))));
+  }
+
+  /** An edit has put an object somewhere else, by `f`: the pictures that are repeated show it there, and a click finds it. */
+  moves(object: THREE.Object3D, f: () => void) {
+    const from: number[] = [], to: number[] = [];
+    poseOf(object, from, 0); f(); poseOf(object, to, 0);
+    if (from.every((v, i) => v === to[i])) return;
+    for (const d of new Set([...this.now, ...this.last, ...[...this.into.values()].flatMap(o => o.draws)])) for (const c of d.casts) c.move(object, from, to);
   }
 
   /** Repeats a draw with the renderer, the cameras and the objects as they were then, and leaves them as they are now. */

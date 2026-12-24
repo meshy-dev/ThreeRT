@@ -42,6 +42,10 @@ function saveEdits() {
   for (const [i, c] of COLORS.entries()) { edit("assets/rock.glb", [{ op: "recolor", color: "#" + c, amount: i === 3 ? 0.5 : 1 }], `rock#${i + 1}`); edit(postKey, [{ op: "recolor", color: "#" + c, amount: 1 }], `Post#${i + 1}`); }
   edit("assets/rock.glb", [{ op: "flatten", where: "top", depth: 0.3 }], "rock#2");
   edit(heldKey, [{ op: "recolor", color: "#123456" }]);
+  // One stands somewhere else, one post is turned, and one of the many in a pile lies beside it.
+  edit("assets/rock.glb", [{ op: "move", right: 1.5, away: -2 }], "rock#3");
+  edit(postKey, [{ op: "move", up: 1, turn: 90 }], "Post#2");
+  store.apply("assets/rock.glb", { add: [{ op: "move", away: 7 }] }, { on: ["rock#6"], things: { object: { part: "0/0", up: 0, nth: 1, about: [0, 0, 0] } } }, "cli");
   // Parts from another program, on one copy and on something that is inside the game's code. That one has a new picture.
   store.replace("assets/rock.glb", elsewhere(bytesOf("rock"), p => ({ ...roofed(p, 0.8), material: -1 })), { on: ["rock#3"] });
   store.replace(heldKey, dressed(elsewhere(new Uint8Array(readFileSync(store.export(heldKey, join(dir, "out"))[0].path)), p => p.name === "Cap" ? roofed(p) : undefined), { Cap: { color: PICTURE } }), {});
@@ -60,10 +64,10 @@ let plays = 0;
 test("a build shows on every copy what the live game shows, and leaves the game alone", async () => {
   saveEdits();
   assert.equal(editsModule(project)!.match(/made":/g)!.length, 1, "a file inside the game's code is not there twice");
-  const [live, built, plain, moved] = await Promise.all([play("live"), play("build"), play("plain"), play("build", { root: "assets" }, "")]);
+  const [live, built, plain, rooted] = await Promise.all([play("live"), play("build"), play("plain"), play("build", { root: "assets" }, "")]);
   for (const [i, d] of built.draws.entries()) assert.deepEqual(d, live.draws[i], `frame ${i}`);
   assert.deepEqual(built.boxes, live.boxes);
-  assert.deepEqual(moved.draws, built.draws, "with a site that starts at the assets folder");
+  assert.deepEqual(rooted.draws, built.draws, "with a site that starts at the assets folder");
   // And what they show is the edits.
   const of = (run: any, frame: number, name: string): string => run.draws[frame].findLast((l: string) => l.startsWith(name + " ")).slice(name.length + 1), color = (frame: number, name: string) => of(built, frame, name).split(" ")[1].split(",")[0];
   assert.deepEqual(["rock a", "rock b", "wall", "pile", "Post", "mushroom"].map(n => color(6, n)), ["00ff00", "0000ff", "ff00ff", "00ffff", "ffff00", "123456"], "copies in the order the game makes them");
@@ -72,7 +76,12 @@ test("a build shows on every copy what the live game shows, and leaves the game 
   assert.deepEqual([color(17, "rock a"), color(20, "rock a")], ["ffffff", "00ff00"], "a hit flash");
   assert.deepEqual([color(24, "rock c") === color(84, "rock c"), of(plain, 84, "rock c").split(" ")[1].split(",")[0]], [false, "227733"], "a look that the game leaves on");
   assert.notDeepEqual(built.boxes, plain.boxes, "the colliders follow");
-  const shape = (run: any, name: string) => of(run, 6, name).split(" ")[0];
+  const shape = (run: any, name: string) => of(run, 6, name).split("@")[0], place = (run: any, frame: number, name: string) => of(run, frame, name).split(/[@ ]/)[1].split(",").map(Number);
+  const moved = (frame: number, name: string) => { const from = place(plain, frame, name); return place(built, frame, name).map((v, i) => +(v - from[i]).toFixed(3)); };
+  assert.deepEqual([6, 14, 94].map(f => moved(f, "rock b")), Array(3).fill([0, 0, 1.5, 0, 2]), "it stands somewhere else, also when the level starts again");
+  assert.deepEqual([moved(6, "rock a"), moved(6, "rock c"), moved(6, "pile")], [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [0, 0, 0, 0, -7]]);
+  assert.deepEqual(built.stand, live.stand);
+  assert.deepEqual(["x", "z"].map((_, i) => +(built.stand["rock b"][i * 2] - plain.stand["rock b"][i * 2]).toFixed(3)), [1.5, 2], "and so does its collider");
   assert.deepEqual(["rock b", "mushroom"].map(n => shape(built, n) === shape(plain, n)), [false, false], "parts from another program");
   const pictured = (run: any) => run.draws.map((d: string[], i: number) => d.some(l => l.startsWith("mushroom ") && l.endsWith(`picture of ${PICTURE.length}`)) ? i : -1).filter((i: number) => i >= 0);
   assert.deepEqual([pictured(built), pictured(plain)], [pictured(live), []]);

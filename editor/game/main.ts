@@ -88,6 +88,7 @@ export class LiveEdit {
     this.stage.install();
     this.stage.onDraw = scene => this.beforeDraw(scene);
     this.stage.onRedraw = () => this.swapper.wear();
+    this.placer.onPut = (object, f) => this.stage.moves(object, f);
     this.stage.onDrawn = () => this.swapper.undress();
     link.onMessage = m => this.message(m);
     link.onLost = why => { this.report("lost line", [why]); this.draw(); };

@@ -104,14 +104,14 @@ function frame() {
 globalThis.look = () => ({ frames: log.length, longest: Math.max(...log.slice(3).map(l => l[0])), x: ball.position.x, clicks, late, now: log.at(-1)?.[2] ?? 0 });
 frame();
 `;
-function game() {
+function game(more = "") {
   const project = realpathSync(mkdtempSync(join(tmpdir(), "threert-page-")));
   folders.push(project);
   mkdirSync(join(project, "lib"));
   for (const f of ["three.module.js", "three.core.js"]) cpSync(join(REPO, "node_modules/three/build", f), join(project, "lib", f));
   writeFileSync(join(project, "index.html"), `<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,"><style>body{margin:0;overflow:hidden}</style>
 <script type="importmap">{"imports": {"three": "./lib/three.module.js"}}</script><script type="module" src="game.js"></script>`);
-  writeFileSync(join(project, "game.js"), GAME);
+  writeFileSync(join(project, "game.js"), GAME.replace("const clock", more + "const clock"));
   return project;
 }
 const RED: Plan = { add: [{ op: "recolor", color: "#ff0000" }], sliders: [{ step: "1", param: "amount", label: "Red" }] }, TALL: Plan = { add: [{ op: "scale", height: 2 }] };
@@ -211,6 +211,51 @@ test("a page's game is paused, looked at from another side, edited and played on
     assert.equal(await web.page.evaluate(() => { const { document } = globalThis as any; return document.body.innerText.trim() + document.querySelectorAll("body > :not(canvas, script)").length; }), "0");
     assert.deepEqual(web.errors, []);
   } finally { await web.page.close(); await site.close(); }
+});
+
+test("in a page the game is the player's again until they click the place, and the game never hears that click", { skip, timeout: 60000 }, async () => {
+  const project = game(`const floor = new THREE.Mesh(new THREE.BoxGeometry(14, 0.2, 12), new THREE.MeshStandardMaterial({ color: "#00c000" })); floor.position.y = -0.1; scene.add(floor);\n`);
+  const writer: NoteWriter = { ...hand, async plan({ rounds }) { return { ...(rounds!.length ? { plan: { add: [{ op: "move", to: "spot1" }] } } : { plan: {}, ask: { for: "place", say: "Click the spot where it should stand." } }), check() {}, repaired: false, ms: {} }; } };
+  const s = new Session(await buildLivePage({ project }), writer);
+  running.add(s);
+  const ready = s.next("ready"), { page, errors, look } = await tab(await s.serve());
+  await ready;
+  const settled = async (what: () => Promise<boolean>, name: string) => { for (const end = Date.now() + 15000; Date.now() < end; await new Promise(r => setTimeout(r, 25))) if (await what()) return; throw new Error("Never happened: " + name); };
+  await settled(async () => (await look()).frames > 20, "twenty frames");
+  /** Where the game's camera shows a place. */
+  const screen = ([x, y, z]: [number, number, number]): [number, number] => {
+    const long = Math.hypot(2, 12), [fy, fz] = [-2 / long, -12 / long], deep = ((y - 3) * fy + (z - 12) * fz) * Math.tan(25 * Math.PI / 180);
+    return [400 + x / deep * 250, 250 - ((y - 3) * -fz + (z - 12) * fy) / deep * 250];
+  };
+  const [old, there] = [screen([4, 1.5, 0]), screen([-2, 1, 3])];
+  await page.keyboard.press("Backquote");
+  await settled(async () => (await s.do("clock")).paused, "the pause");
+  const { clicks } = await look();
+  await page.mouse.click(...old);
+  await page.keyboard.type("over there");
+  await page.keyboard.press("Enter");
+  await settled(async () => !!(await s.do("asking")).ask, "the question");
+  assert.match(await page.evaluate(() => (globalThis as any).document.body.innerText), /Click the spot where it should stand/);
+  // They play on first. The question waits.
+  const { frames } = await look();
+  await page.keyboard.press("Backquote");
+  await settled(async () => (await look()).frames > frames + 10, "the game goes on");
+  await page.keyboard.press("Backquote");
+  await settled(async () => (await s.do("clock")).paused, "the second pause");
+  assert.deepEqual(await colours(page, [old, there]), ["grey", "green"]);
+  const shown = s.next("shown", m => m.note !== undefined, 15000);
+  await page.mouse.click(...screen([-2, 0, 3]));
+  await shown;
+  await settled(async () => (await colours(page, [old, there])).join() === "black,grey", "the post stands where the player has clicked");
+  const { key } = (await s.do("pick", { object: "post 1" }));
+  assert.equal(s.store.get(key).history.length, 1);
+  assert.equal((await look()).clicks, clicks, "the game has heard no click");
+  const again = s.next("ready");
+  await page.reload();
+  await again;
+  await settled(async () => (await look()).frames > 1 && (await colours(page, [old, there])).join() === "black,grey", "it stands there after a new start");
+  assert.deepEqual(errors, []);
+  await page.close();
 });
 
 /** As many games are written: one page with a global THREE in its head, a meter that reads the browser's memory figures,

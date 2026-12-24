@@ -161,6 +161,22 @@ test("things that the game moves or lights anew between two draws stand in each 
   assert.deepEqual([found.mesh?.name, found.clicked?.size, sky.position.x], ["sky", [1, 1, 1], 50]);
 });
 
+test("an object that an edit moves in the pause stands there in every draw, and is clicked there", () => {
+  const r = fresh(), scene = world(), camera = eye(), ball = thing(scene, "ball"), box = thing(scene, "box", 2), shown: number[][] = [];
+  // In one of the draws the game has it higher up and turned.
+  const draws = () => { ball.position.y = 1; ball.rotation.x = 0.5; r.render(scene, camera); ball.position.y = 0; ball.rotation.x = 0; r.render(scene, camera); };
+  frame(draws); stage.newFrame();
+  const redraw = () => { shown.length = 0; ball.onBeforeRender = () => { shown.push([...new THREE.Vector3().setFromMatrixPosition(ball.matrixWorld).toArray(), ball.quaternion.x].map((v: number) => +v.toFixed(3) || 0)); }; stage.redraw(); return structuredClone(shown); };
+  const was = redraw(), at = () => tracker.silently(() => picker.under(stage.views(), 400 - 150, 300))?.mesh.name, turned = +Math.sin(0.25).toFixed(3);
+  assert.deepEqual(was, [[0, 1, 0, turned], [0, 0, 0, 0]]);
+  stage.moves(ball, () => { ball.position.x -= 1.2; });
+  assert.deepEqual(redraw(), [[-1.2, 1, 0, turned], [-1.2, 0, 0, 0]]);
+  assert.deepEqual([ball.position.x, box.position.x], [-1.2, 2]);
+  assert.equal(at(), "ball");
+  stage.moves(ball, () => { ball.position.x = 0; });
+  assert.deepEqual(redraw(), was);
+});
+
 test("one material for several steps has the numbers and textures of each", () => {
   const r = fresh(), scene = world(), camera = eye(), [a, b] = ["a", "b"].map(name => Object.assign(new THREE.RenderTarget(8, 8), { name })), from = texture(a.texture), by = uniform(new THREE.Vector2()), hidden = uniform(0);
   const quad = new THREE.QuadMesh(new THREE.MeshBasicNodeMaterial()), seen: unknown[] = [];
