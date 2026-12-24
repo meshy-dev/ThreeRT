@@ -5,7 +5,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve as absolute } from "node:path";
-import { homedir } from "node:os";
+import { availableParallelism, homedir } from "node:os";
 import { resolve, explain, type Plan } from "../../contracts/resolve.ts";
 import { REPO } from "./bundle.ts";
 import { loadHost } from "./hosts.ts";
@@ -65,6 +65,8 @@ export interface MacApp {
   build: number;
   /** Swift files; the kit is added. */
   sources: string[];
+  /** Not optimised, which takes a few seconds: while you work on the program. */
+  draft?: boolean;
   library: string;
   /** Files and folders for Contents/Resources, by their name there. */
   resources: Record<string, string>;
@@ -83,7 +85,7 @@ export function macApp(a: MacApp): string {
   rmSync(app, { recursive: true, force: true });
   for (const dir of ["MacOS", "Resources"]) mkdirSync(join(contents, dir), { recursive: true });
   const kit = readdirSync(KIT).filter(f => f.endsWith(".swift")).map(f => join(KIT, f));
-  run("the program", "xcrun", ["swiftc", "-O", "-whole-module-optimization", "-swift-version", "5", "-parse-as-library", "-enable-bare-slash-regex", "-module-name", executable, "-target", `arm64-apple-macos${MINIMUM}`,
+  run("the program", "xcrun", ["swiftc", ...(a.draft ? ["-Onone", "-whole-module-optimization", "-num-threads", `${Math.min(8, availableParallelism())}`] : ["-O", "-whole-module-optimization"]), "-swift-version", "5", "-parse-as-library", "-enable-bare-slash-regex", "-module-name", executable, "-target", `arm64-apple-macos${MINIMUM}`,
     "-import-objc-header", join(REPO, "ios/Shell/threert.h"), ...kit, ...a.sources, a.library,
     ...[...new Set([...FRAMEWORKS, ...a.frameworks ?? []])].flatMap(f => ["-framework", f]), "-lc++", "-liconv", "-lresolv", "-lcompression", "-Xlinker", "-dead_strip", "-o", join(contents, "MacOS", executable)]);
   for (const [name, from] of Object.entries(a.resources)) cpSync(from, join(contents, "Resources", name), { recursive: true });
