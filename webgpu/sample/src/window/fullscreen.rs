@@ -12,10 +12,8 @@ const SETTLE: Duration = Duration::from_secs(1);
 #[derive(Default)]
 pub(super) struct Screen {
     pub(super) active: bool,
-    /// Since when the window is on its way, and from which size.
-    settling: Option<(PhysicalSize<u32>, Instant)>,
-    /// The size it settled at last.
-    settled: PhysicalSize<u32>,
+    /// Since when the window is on its way, and from which size. None: it is there already.
+    settling: Option<(Option<PhysicalSize<u32>>, Instant)>,
     escape_down: Option<Instant>,
     escape_taken: bool,
 }
@@ -40,7 +38,7 @@ impl Preview<'_> {
         if on != self.screen.active {
             window.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
             self.screen.active = on;
-            self.screen.settling = Some((self.surface_size(), Instant::now()));
+            self.screen.settling = Some((Some(self.surface_size()), Instant::now()));
         }
         self.tell_fullscreen("fullscreenChanged");
         if self.screen.settling.is_none() {
@@ -59,19 +57,18 @@ impl Preview<'_> {
         }
         let Some(window) = &self.window else { return };
         let Some((before, since)) = self.screen.settling else {
-            // The player can also leave by the system's own control. The window may have its new size already, or not.
+            // The player can also leave by the system's own control, which says so once the window has its size.
             if self.screen.active && window.fullscreen().is_none() {
                 self.screen.active = false;
-                self.screen.settling = Some((self.screen.settled, Instant::now()));
+                self.screen.settling = Some((None, Instant::now()));
                 self.tell_fullscreen("fullscreenChanged");
             }
             return;
         };
         // The page hears of the change once it knows the new size.
         let size = window.inner_size();
-        if (size != before && size == self.surface_size()) || since.elapsed() >= SETTLE {
+        if (Some(size) != before && size == self.surface_size()) || since.elapsed() >= SETTLE {
             self.screen.settling = None;
-            self.screen.settled = size;
             self.tell_fullscreen("fullscreenSettled");
         }
     }
