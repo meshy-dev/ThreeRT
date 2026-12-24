@@ -39,6 +39,8 @@
     "@types/node": "^24.0.0",
     "@types/three": "^0.188.0",
     "@webgpu/types": "^0.1.74",
+    "@webref/elements": "^2.9.2",
+    "@webref/idl": "^3.88.3",
     "css-select": "5.2.2",
     "css-tree": "3.2.1",
     "earcut": "^3.2.4",
@@ -53,6 +55,7 @@
     "svg-path-properties": "2.2.0",
     "three": "^0.188.0",
     "typescript": "^5.9.3",
+    "webidl2": "^24.5.0",
     "wrangler": "4.160.1"
   },
   "allowScripts": {
