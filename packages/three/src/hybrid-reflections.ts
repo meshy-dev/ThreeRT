@@ -146,6 +146,8 @@ fn hitPixel(point: vec3f, dir: vec3f) -> vec2i {
 export const screenLightWGSL = /* wgsl */ `
 ${hitPixelWGSL}
 fn screenLight(point: vec3f, dir: vec3f) -> vec4f {
+  // An external denoiser keeps the light of the last frame to itself.
+  if (params.history.z < 0.0) { return vec4f(0); }
   let p = hitPixel(point, dir);
   if (p.x < 0) { return vec4f(0); }
   // Metals gather no diffuse light.

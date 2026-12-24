@@ -1155,7 +1155,8 @@ export class VisibilityPass {
       reflections?.bind(trace, depth, this.temporal?.velocity);
       if (traceMotion && !reflections?.reuse)
         trace.push({ binding: 32, resource: this.temporal!.velocity!.createView() });
-      if (reusesLight) trace.push({ binding: 34, resource: this.temporal!.previousDiffuse!.createView() });
+      // The shader does not read this without a lighting history.
+      if (reusesLight) trace.push({ binding: 34, resource: (this.temporal!.previousDiffuse ?? this.temporal!.velocity!).createView() });
       if (resolveRadiance) this.radiance!.bind(device, trace, batch, uniform);
       if (this.probe) trace.push({ binding: counterBinding, resource: { buffer: this.probe.buffer } });
       for (const [i, texture] of targets.entries()) {
