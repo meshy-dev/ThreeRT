@@ -19,7 +19,7 @@ type ViewSource = {
 type Source = () => ViewSource;
 
 export type HitBatch = Record<HitEntry | "indirectLight", Kernel>;
-type Batch = Partial<Record<ViewEntry, Kernel>> & { main: Kernel } &
+export type Batch = Partial<Record<ViewEntry, Kernel>> & { main: Kernel } &
   (HitBatch | { traceHits?: undefined });
 type Job = { key: string; promise: Promise<void>; result?: Batch };
 const labels: Record<Entry, string> = {

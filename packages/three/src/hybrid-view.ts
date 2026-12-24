@@ -1,5 +1,8 @@
 // What the passes of a view know about its frame. Each part of the pipeline fills in its own fields before the upload.
+import * as THREE from "three/webgpu";
+import { depthTransform } from "./hybrid-depth.ts";
 import { emitterCapacity } from "./hybrid-emitter-feedback.ts";
+import { clamp, occlusionSamples, type HybridOptions } from "./hybrid-options.ts";
 import { array, f32, mat3x3f, mat4x4f, struct, u32, vec2f, vec3f, vec4f, vec4u, type View } from "./hybrid-struct.ts";
 
 export const regionCapacity = 16;
@@ -133,3 +136,34 @@ export const ViewParams = struct("ViewParams", {
   lights: array(Light, shadowLightCapacity),
 });
 export interface ViewParams extends View<typeof ViewParams> {}
+
+/** What the options of a renderer decide for all of its frames. */
+export function writeSettings(params: ViewParams, options: HybridOptions) {
+  const { diffuseSamples = 0, reflectionSamples = 0 } = options;
+  if (diffuseSamples >= 1 || reflectionSamples >= 1) {
+    params.reflectionRays = Math.floor(clamp(reflectionSamples, 0, 64));
+    params.reflectionBounces = options.reflectionBounces ?? 1;
+    params.transparentLayers = options.maxTransparentLayers ?? 4;
+    params.transmissionCrossings = options.maxTransmissionCrossings ?? 4;
+  }
+  params.shadowSamples = Math.floor(clamp(options.shadowSamples ?? 8, 1, 128));
+  params.occlusionRadius = clamp(options.aoRadius ?? 1, 0, 1e6);
+  params.occlusionSamples = params.occlusionRadius ? Math.floor(clamp(occlusionSamples(options), 0, 128)) : 0;
+  params.normalBias = clamp(options.normalBias ?? 0.002, 0, 1e3);
+  params.occlusionStrength = clamp(options.aoStrength ?? 1, 0, 1);
+  params.shadowDistance = clamp(options.shadowDistance ?? 1000, 0.001, 1e8);
+}
+
+const matrix = new THREE.Matrix4(), vector = new THREE.Vector3();
+
+export function writeCamera(params: ViewParams, camera: THREE.Camera) {
+  depthTransform(camera, matrix).toArray(params.worldFromClip);
+  matrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse).toArray(params.clipFromWorld);
+  if (camera instanceof THREE.OrthographicCamera) {
+    camera.getWorldDirection(vector).negate().toArray(params.eye);
+    params.perspective = 0;
+  } else {
+    camera.getWorldPosition(vector).toArray(params.eye);
+    params.perspective = 1;
+  }
+}

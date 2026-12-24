@@ -12,7 +12,7 @@
 // wall under the sun and the sky. No material code is needed, which is what
 // makes indirect light slow on a mobile GPU.
 import type * as THREE from "three/webgpu";
-import type { RenderGraph } from "./hybrid-graph.ts";
+import type { Handle, RenderGraph } from "./hybrid-graph.ts";
 import { Shader } from "./hybrid-shader.ts";
 
 const SKY_WIDTH = 64, SKY_HEIGHT = 32;
@@ -270,17 +270,17 @@ export class SkyMap {
     return !!env && !(env as THREE.CubeTexture).isCubeTexture && equirect.includes(env.mapping);
   }
 
-  record(graph: RenderGraph, env: THREE.Texture, texture: GPUTexture) {
+  record(graph: RenderGraph, env: THREE.Texture, source: Handle<GPUTexture>) {
     const { device } = this;
     this.map ??= device.createTexture({
       label: "ThreeRT sky", size: [SKY_WIDTH, SKY_HEIGHT], format: "rgba16float",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
     });
     const map = graph.import("sky", this.map);
-    if (this.source === texture && this.version === env.version) return map;
-    this.source = texture;
+    if (this.source === source.resource && this.version === env.version) return map;
+    this.source = source.resource;
     this.version = env.version;
-    graph.addDispatch(reduction.kernel("main"), { source: graph.import("environment", texture), target_: map }, SKY_WIDTH / 8, SKY_HEIGHT / 8);
+    graph.addDispatch(reduction.kernel("main"), { source, target_: map }, SKY_WIDTH / 8, SKY_HEIGHT / 8);
     return map;
   }
 

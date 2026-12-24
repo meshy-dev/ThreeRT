@@ -656,6 +656,8 @@ The compute passes of a frame are recorded in a [render graph](../packages/three
 
 The parameters of a shader are [declared once, in script](../packages/three/src/hybrid-struct.ts): `struct("Fog", { color: vec3f, density: f32 })`. The shader's own struct and the place of every field follow from that, so code writes `fog.density = 0.1` and the shader reads `fog.density`. A wrong name is a type error. [What every pass of a view reads](../packages/three/src/hybrid-view.ts), such as the camera, the lights and the ray budgets, is one block that each system fills its own part of. A pass with parameters that nobody else needs has a small block of its own.
 
+An effect has a class of its own, with its textures, its `record` for the passes of a frame, and what the camera pass takes from it: [occlusion and light on a coarse grid](../packages/three/src/hybrid-interleaved.ts), [reflections in thin glass](../packages/three/src/hybrid-panes.ts), [light in fog](../packages/three/src/hybrid-fog-light.ts), [colored shadows](../packages/three/src/hybrid-shadow-color.ts). The probes, the radiance cache and the temporal filter are made the same way. [The view](../packages/three/src/hybrid-pass.ts) puts them in order. [One context](../packages/three/src/hybrid-camera-lighting.ts) hands the results to the materials of the camera pass.
+
 What the shaders of a view are compiled with stands in [one table of switches](../packages/three/src/hybrid-variant.ts). It gives the key of the program, the options of its text and the passes that run. A feature that a view cannot use is off in that table, whatever its option says. `stats` reports the result.
 
 | Coverage | Current behavior |
