@@ -159,9 +159,9 @@ export async function edit(args: Args) {
     case "preview": {
       const out = str("out");
       if (!out?.endsWith(".png")) throw new Error("threert edit preview <asset> --out <file.png>");
-      const copy = str("copy"), { up } = place();
-      if (copy?.includes(",")) throw new Error(`A preview shows one copy. Name one of ${copy.split(",").join(", ")}.`);
-      const { preview } = await import("./run.ts"), file = store.export(key).find(f => f.copies === "all" || !copy || f.copies.includes(copy))!;
+      const { up, on = [] } = place();
+      if (on.length > 1) throw new Error(`A preview shows one copy. Name one of ${on.join(", ")}.`);
+      const { preview } = await import("./run.ts"), file = store.export(key).find(f => f.copies === "all" || !on.length || f.copies.includes(on[0]))!;
       await preview(project, readFileSync(file.path), resolve(out), up, Number(str("turn") ?? 30));
       say({ out }, out);
       return;

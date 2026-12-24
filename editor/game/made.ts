@@ -69,4 +69,9 @@ export function toBase64(bytes: Uint8Array): string {
   for (let i = 0; i < bytes.length; i += 0x6000) s += btoa(String.fromCharCode(...bytes.subarray(i, i + 0x6000)));
   return s;
 }
-export const fromBase64 = (s: string) => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+/** Without Uint8Array.from(), which takes seconds for some large pictures. */
+export function fromBase64(s: string): Uint8Array {
+  const text = atob(s), out = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i++) out[i] = text.charCodeAt(i);
+  return out;
+}

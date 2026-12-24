@@ -101,7 +101,7 @@ threert edit preview rock --out rock.png
 A plan is `{"add":[…],"change":[…],"remove":[…]}`. It applies completely or not at all. `--dry-run` checks a change
 without saving it, `--json` gives answers as data, and `--expect <version>` refuses to work on a version you have not
 seen (a slider that is dragged again right away keeps its version). A command refuses options it does not take, and a
-plan with a field it does not know.
+plan with a field it does not know. `--copy` means the copies that it names and no others.
 
 ## Changes made in another program
 
@@ -117,27 +117,37 @@ A paused game shows the result at once. It is one more step in the list, so undo
 and the builds work with it as with any other, and later notes and sliders go on top of it.
 
 - **What is taken over**: the surface of every part that is another one now, the colours of its vertices, the numbers of
-  its material (colour, shine, metal, glow) and its pictures (colour, shine and metal, bumps, shade, glow). Vertices in
-  another order are no change, and neither is a picture that was only saved again: the two are compared by what they
-  show ([likeness.ts](tool/likeness.ts)). Another transparency is not taken over yet, and the answer says so. Pictures
-  have to be inside the GLB, as PNG, JPEG, WebP or AVIF. Others are left out with a warning, such as KTX2 and those in
-  files of their own.
+  its material (colour, shine, metal, glow) and its pictures (colour, shine and metal, bumps, shade, glow) with how
+  strong each is and how it repeats. Vertices in another order are no change, and neither is a picture that was only
+  saved again: the two are compared by what they show ([likeness.ts](tool/likeness.ts)). Another transparency is not
+  taken over yet, nor are clear areas of a picture and surfaces that show from both sides, and the answer says so.
+  Pictures have to be inside the GLB, as PNG, JPEG, WebP or AVIF. Others are left out with a warning, such as KTX2 and
+  those in files of their own.
 - **What stays**: a part that the other program has not changed keeps following the sliders of the steps before. On a
-  changed one those are baked in, and their sliders go, except for colours that nobody has touched there. Nodes,
-  animations and whatever else is in the asset's own file stay as they are, so a program that drops them does no harm.
+  changed one those are baked in, and their sliders go. Colours keep theirs as long as nobody has changed them there and
+  everything new has the colour of the place that it stands on. Paint covers the picture under it only where it is still
+  the paint of a step: another colour tints the picture, as it does in the other program. Nodes, animations and whatever
+  else is in the asset's own file stay as they are, so a program that drops them does no harm.
+- **What the game has set on a picture**, such as how often it repeats, holds for a new one too, also when it changes
+  later. A part that comes back with a new surface and a new colour picture together has the picture lie as it does in
+  the other program.
 - **Which part is which** goes by the names and the places, and by the materials where those leave it open. A part can
   have another ending such as `.001`, or another place when its name is clear. Without names, those in the same place are
   the same. A part that the file does not have stays as it is. One that the asset does not have is refused, because new
   parts can't be added yet: `--part Lid` says that it is the lid. A copy kept in the file as a backup has to go before the
   file is saved. Objects with several materials have to come back as one object with the same materials, and one that is
-  made of several pieces of the same material can't come back from a program that joins them.
+  made of several pieces of the same material can't come back from a program that joins them. When the asset's own file
+  changes the order of its materials later, a taken shape goes by the material's name.
 - **What the other program leaves out**, such as texture coordinates or numbers that the game has given to every vertex,
   comes from the nearest place on the old surface. Missing normals, and those that point away from their triangles, are
-  worked out. The shift and scale of a picture in the file's material are applied to the coordinates, a rotation is not.
+  worked out. While the colour picture stays, its shift and scale in the file's material are applied to the coordinates,
+  and a rotation is not. A new picture brings its own.
 - **Animated objects** have to come back with their skeleton and their shape keys. The pose does not matter.
-- **Copies that look different** can't share one file. The command refuses it and lists the `--copy` options.
+- **Copies that look different** can't share one file. The command refuses it and lists the `--copy` options,
+  also for copies that the game does not show at the moment.
 - **Export again after each edit.** A file that was made from an older version brings the old shape of the other parts
-  along. The command warns about each such part, as far as that version is one of the last five or was exported.
+  along. The command warns about each such part, as far as that version is one of the last five or among the project's last 40
+  exports, and when the asset's own file has changed since. `--part` then takes over only the part that you have changed.
   `export` writes into the current folder. It does not write over a file that was changed there since.
 
 The changed parts go into `edits/parts/`, in files named after their content. Commit them with the lists. When one is
@@ -153,8 +163,10 @@ takes the same projects as the browser page above. A Vite project is built by it
 code, with the colliders that follow them. It adds the lists of operations and the code that applies them
 ([player.ts](release/player.ts), about 100 kB before compression), and nothing of the editor: no panel, no pause, no rewritten
 clock. The GLB files stay the originals. The edits go on at the first picture, as in the live tool, because the game's
-own set-up code may measure its models. In the sample that takes about 40 ms once, and 0.1 ms per frame. An object with a
-new picture from another program shows as it was for a few frames, until that picture has been decoded.
+own set-up code may measure its models. In the sample that takes about 40 ms once, and 0.1 ms per frame. The game
+gets a file whose edits have new pictures from another program once those are decoded, so files can arrive in another
+order. A mesh made in code, or a copy with an edit of its own that is made later, shows as it was until then. Every
+`replace --part` is a step of its own, and the files of all of them go into the build: undo a try before the next one.
 
 `--no-edits` leaves them out. A project without edits gets the same build as ever. An edit list that can't be read or
 applied stops the build. `threert bundle`, `package` and the Android and iOS builds don't have the edits yet and say so.
@@ -167,7 +179,8 @@ had.
 - **Assets are never changed.** `edits/<asset>.json` in the game's project holds every version of a list of operations.
   An edited asset is the source with that list applied, in the game and on the command line, by the same code. Commit
   the folder with the game. The game, the command line and agents may write at the same time; no change is lost. Edited
-  GLB files are generated into `.threert/edit/`.
+  GLB files are generated into `.threert/edit/`. A file has one key, however its name is stored: an umlaut can be one
+  character, or a letter and two dots.
 - **Pause** ([clock.ts](game/clock.ts), [stage.ts](game/stage.ts)). The builder rewrites `performance.now`, `Date`, timers,
   `requestAnimationFrame` and `Math.random` in the game's own source, and in the parts of three.js that measure time, to
   names that belong to the game's clock. While the clock stands still, the last frame's draw calls are repeated, each

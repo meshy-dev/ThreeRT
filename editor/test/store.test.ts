@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import type { AssetState, Clicked, ToGame, ToTool } from "../game/messages.ts";
@@ -14,6 +14,7 @@ import { loadModel } from "../asset/model.ts";
 import { applyPlan, evaluate, PlanError, type Plan } from "../asset/plan.ts";
 import { Session, type Answer, type NoteWriter } from "../tool/play.ts";
 import { Store } from "../asset/store.ts";
+import { editsFile } from "../release/edits.ts";
 import { bytesOf, elsewhere, roofed } from "./samples.ts";
 
 const dirs: string[] = [];
@@ -135,6 +136,39 @@ test("every asset has an edits file and edited files of its own", () => {
   assert.deepEqual(s.edited().problems, []);
   assert.deepEqual(s.keys().sort(), [...keys].sort());
   assert.equal(s.file(rock), join(dir, "edits/assets-rock.json"), "a plain name stays readable");
+});
+
+test("a name that can be spelled in two ways is one asset, and what was saved under the other spelling still counts", async () => {
+  const dir = project(), s = new Store(dir), typed = "assets/F\u00e4sser.glb", dots = typed.normalize("NFD"), mixed = "assets/Mo\u0308bel/T\u00fcr.glb", door = mixed.normalize("NFC");
+  mkdirSync(join(dir, "assets/Mo\u0308bel"));
+  for (const f of [dots, mixed]) cpSync(join(dir, crate), join(dir, f));
+  assert.deepEqual(s.glbs().filter(k => /sser|T.*r\.glb/.test(k)).sort(), [typed, door].sort());
+  for (const name of [typed, dots, "F\u00e4sser", "Fa\u0308sser.glb", join(dir, dots)]) assert.equal(s.resolveKey(name), typed);
+  // Lists and copies from before there was one spelling: they stay where they are, and get no second list beside them.
+  for (const [key, was] of [[typed, dots], [door, mixed]]) {
+    const [old, name] = [was, key].map(k => basename(k, ".glb") + "#1");
+    s.apply(key, FLAT, { on: [name], ups: { [name]: [1, 0, 0] } }, "cli");
+    const text = readFileSync(s.file(key), "utf8");
+    rmSync(s.file(key)); writeFileSync(join(dir, "edits", basename(s.file(was))), text.replace(key, was).replaceAll(name, old));
+  }
+  writeFileSync(join(dir, "edits/map.json"), JSON.stringify({ [dots]: { name: "Fa\u0308sser", copies: [1, 2].map(n => ({ id: `Fa\u0308sser#${n}`, up: [0, 1, 0] })) } }));
+  const files = readdirSync(join(dir, "edits")).sort();
+  assert.deepEqual([s.edited().problems, s.keys().sort()], [[], [typed, door].sort()]);
+  for (const key of [typed, door]) { s.apply(key, MOSS, {}, "cli"); assert.deepEqual(ids(s, key), ["flatten1", "cover1"]); }
+  assert.deepEqual(readdirSync(join(dir, "edits")).sort(), files);
+  // The copies are called as in the game, which goes by the same spelling.
+  const [{ on, ups }] = s.get(typed).steps, one = "F\u00e4sser#1";
+  assert.deepEqual([on, Object.keys(ups!), s.copies(typed)[0].id, s.place(typed, ["Fa\u0308sser#1"]).on], [[one], [one], one, [one]]);
+  writeFileSync(s.file(typed), CONFLICT);
+  assert.throws(() => s.apply(typed, BIG, {}, "cli"), new RegExp(`edits/${basename(s.file(dots))} can't be read`));
+  // The game asks with either one, and so does a build that has given files other names.
+  const g = globalThis as { location?: unknown }, { location } = g, { Tracker, fileIn } = await import("../game/track.ts" as string);
+  try {
+    g.location = { href: "http://game/index.html" };
+    for (const asked of [typed, dots]) for (const pathOf of [undefined, fileIn({}), fileIn({ root: "public", files: { [dots]: dots } })]) { const { key, name } = Object.assign(new Tracker(), { pathOf }).asset("http://game/" + encodeURI(asked), bytesOf("crate")); assert.deepEqual([key, name], [typed, "F\u00e4sser"]); }
+  } finally { g.location = location; }
+  s.apply(door, BIG, {}, "cli"); rmSync(s.file(typed));
+  assert.match(readFileSync((await editsFile(dir, "", { vite: {}, assets: join(dir, "assets/Mo\u0308bel") }))!, "utf8"), new RegExp(`files: \\{"${door}":"${door}"\\}`));
 });
 
 // ---------------------------------------------------------------------------------------------- what is broken
@@ -376,6 +410,22 @@ test("copies that only stand in different ways share a file, and one that is out
   assert.throws(() => s.place(rock, ["rock#4"]), /no copy rock#4. Known: rock#1, rock#2, rock#3/);
 });
 
+test("a copy that is named gets the change alone, also when the game shows no other one now", () => {
+  const s = new Store(project()), file = elsewhere(bytesOf("rock"), p => roofed(p)), see = (...n: number[]) => s.noteCopies(rock, "rock", n.map(i => ({ id: `rock#${i}`, up: [0, 1, 0] })));
+  see(1);
+  assert.deepEqual(s.apply(rock, MOSS, s.place(rock, ["rock#1"]), "cli").steps[0].on, ["rock#1"]);
+  // That step says that there are others.
+  assert.throws(() => s.replace(rock, file, s.place(rock)), /rock#1 and the others do not look the same now.*--copy rock#1, or the name of one of the others/);
+  assert.deepEqual(s.replace(rock, file, s.place(rock, ["rock#1"])).steps.map(x => x.on), [["rock#1"], ["rock#1"]]);
+  // One that went its own way after an edit of all of them says so too.
+  s.move(rock, -1); s.move(rock, -1);
+  s.apply(rock, BIG, s.place(rock), "cli"); s.apply(rock, { remove: ["scale1"] }, s.place(rock, ["rock#1"]), "cli");
+  assert.throws(() => s.replace(rock, file, s.place(rock)), /--copy rock#1, or/);
+  // With one that looks like the others there is a name for them.
+  see(1, 2);
+  assert.throws(() => s.replace(rock, file, s.place(rock)), /rock#1 and rock#2 do not look the same now.*--copy rock#1, or --copy rock#2\./);
+});
+
 test("nothing that somebody has made is gone without a word", () => {
   const dir = project(), s = new Store(dir), work = join(dir, "work"), hand = () => { const [{ path }] = s.handOut(crate, work); return { path, bytes: new Uint8Array(readFileSync(path)) }; }, tall = (name: string) => (p: { name: string; position: Float32Array }) => p.name === name ? { position: p.position.map((v, i) => i % 3 === 1 ? v * 1.5 : v) } : undefined;
   const told = (r: { warnings: { message: string }[] }) => r.warnings.map(w => w.message).join("\n"), first = hand().bytes;
@@ -398,6 +448,46 @@ test("nothing that somebody has made is gone without a word", () => {
   s.move(crate, -1); while (s.get(crate).version !== version) s.move(crate, -1);
   assert.throws(() => hand(), /work.*has been changed since. Nothing was written/);
   assert.match(told(s.replace(crate, new Uint8Array(readFileSync(path)), {})), /^$/);
+});
+
+/** A part of the crate made higher, as somebody does it in another program. */
+const high = (glb: Uint8Array, name: string, by = 1.5) => elsewhere(glb, p => p.name === name ? { position: p.position.map((v, i) => i % 3 === 1 ? v * by : v) } : undefined);
+const bytesIn = (path: string) => new Uint8Array(readFileSync(path)), told = (r: { warnings: { message: string }[] }) => r.warnings.map(w => w.message).join("\n");
+
+test("a file that was exported long ago is known, however many were exported since", () => {
+  const s = new Store(project()), work = join(s.project, "work"), hand = () => bytesIn(s.handOut(crate, work)[0].path);
+  s.apply(crate, { add: [{ op: "taper", part: "Box", top: 0.8 }] }, {}, "cli");
+  const theirs = hand();
+  for (let i = 0; i < 7; i++) s.replace(crate, high(hand(), "Box", 1.1), {});
+  assert.match(told(s.replace(crate, high(theirs, "Lid"), {})), /^Box is as it was in version 1\./);
+  s.move(crate, -1);
+  // The same one again and again takes no room from the others.
+  for (let i = 0; i < 45; i++) hand();
+  assert.equal((JSON.parse(readFileSync(join(s.project, ".threert/edit/given.json"), "utf8")) as unknown[]).length, 8);
+});
+
+test("a file from before the asset itself was changed is pointed out", () => {
+  const s = new Store(project()), work = join(s.project, "work"), hand = () => bytesIn(s.handOut(crate, work)[0].path), at = join(s.project, crate);
+  s.apply(crate, { add: [{ op: "recolor", part: "Box", color: "#3355aa" }] }, {}, "cli");
+  const theirs = high(hand(), "Box");
+  assert.equal(told(s.replace(crate, theirs, {}, { dry: true })), "");
+  // Its author saves a new one with another lid.
+  writeFileSync(at, high(bytesIn(at), "Lid", 2));
+  assert.match(told(s.replace(crate, theirs, {}, { dry: true })), /^assets\/crate\.glb has been changed since it was exported\. .*what is new in Lid and Box there is gone.*--part/);
+  assert.equal(told(s.replace(crate, theirs, {}, { part: "Box", dry: true })), "");
+  assert.equal(told(s.replace(crate, high(hand(), "Box"), {})), "", "exported again");
+});
+
+test("two exports at the same time are both remembered", () => {
+  const dir = project(), one = new Store(dir), two = new Store(dir), work = join(dir, "work");
+  one.apply(crate, { add: [{ op: "scale", part: "Lid", size: 1.2 }] }, {}, "cli"); one.set(crate, "scale1", "size", 1.3);
+  during(one, "finished", () => two.handOut(crate, work));
+  one.handOut(rock, work);
+  // A slider that is dragged again keeps the version, and the file its name.
+  const theirs = bytesIn(join(work, "assets-crate-v2.glb")); one.set(crate, "scale1", "size", 2);
+  one.handOut(crate, work);
+  assert.match(told(one.replace(crate, high(theirs, "Box"), {})), /^Lid is as it was when it was exported before\./);
+  assert.deepEqual(readdirSync(join(dir, ".threert/edit")), ["given.json"]);
 });
 
 test("a file without names that has the parts of now is taken, whatever they were before", () => {

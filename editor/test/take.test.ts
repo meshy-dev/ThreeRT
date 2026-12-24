@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { GlbWriter, readFloats, readGLB, type GltfMaterial } from "../asset/glb.ts";
-import { Body, invert, linearToHex, loadModel, multiply, nearest, saveModel, through, unstretched, type Model, type Part } from "../asset/model.ts";
+import { Body, cameFrom, invert, linearToHex, loadModel, multiply, nearest, pick, saveModel, through, unstretched, type Model, type Part } from "../asset/model.ts";
 import { addParts } from "../asset/parts.ts";
 import { applyPlan, evaluate, withParts, type Plan, type Step } from "../asset/plan.ts";
 import { takeParts } from "../asset/take.ts";
@@ -248,7 +248,9 @@ test("the weights of the bones add up, and hang on the bones by their names", ()
 
 test("colours that nobody has touched follow the steps that made them, and new ones stay as they are", () => {
   const add = [{ op: "recolor", color: "#1030e0", where: "top" }], bright = (p: Part) => { const out = new Map<string, number>(); for (let v = 0; v < p.position.length / 3; v++) { const hex = linearToHex([0, 1, 2].map(k => p.look.color[k] * (p.color?.[v * 4 + k] ?? 1))); out.set(hex, (out.get(hex) ?? 0) + 1); } return [...out].sort((a, b) => b[1] - a[1]).slice(0, 2).map(([hex]) => hex).sort(); };
-  const lid = (m: Model) => bright(part(m, "Lid")), wood = lid(loadModel(crate)), shaped = taken(crate, out => elsewhere(out, p => p.name === "Lid" ? roofed(p) : undefined), { add: [{ ...add[0], part: "Lid" }] });
+  // The roof has the colours of the places that it stands on.
+  const copied = (p: Part) => { const r = roofed(p), { from } = cameFrom(p.position, p, r.position!, { ...p, ...r }); return { ...r, color: pick(p.color!, 4, from) }; };
+  const lid = (m: Model) => bright(part(m, "Lid")), wood = lid(loadModel(crate)), shaped = taken(crate, out => elsewhere(out, p => p.name === "Lid" ? copied(p) : undefined), { add: [{ ...add[0], part: "Lid" }] });
   assert.deepEqual(lid(shaped.model), ["#1030e0", ...wood].sort());
   assert.deepEqual(lid(shaped.set({ color: "#e01010" })), ["#e01010", ...wood].sort());
   assert.deepEqual(lid(shaped.set({ amount: 0 })), wood);
@@ -289,6 +291,20 @@ function board(squares: number, more: (p: { places: number[]; uv: number[] }) =>
   return elsewhere(rock, p => ({ position: Float32Array.from(places), normal: Float32Array.from(places, (_, i) => i % 3 === 1 ? 1 : 0), index: Uint32Array.from(index), rest: [{ ...p.rest[0], array: Float32Array.from(uv) }], ...more({ places, uv }) }));
 }
 const without = (keep: (p: Part) => Partial<Part>) => (p: Part): Partial<Part> => ({ ...roofed(p), ...keep(p) });
+
+test("what is new has the colour that it has in the file, also where two colours meet", () => {
+  const add = [{ op: "recolor", color: "#1030e0", where: "top", part: "Lid" }], added = (p: Part, more: Partial<Part>, color: number[]) => ({ ...more, color: Float32Array.from({ length: more.position!.length / 3 * 4 }, (_, i) => p.color![i] ?? color[i % 4]) });
+  // Red above and green at the sides, with a red roof. The same with paint of a step.
+  const kit = elsewhere(crate, p => ({ color: Float32Array.from({ length: p.position.length / 3 * 4 }, (_, i) => i % 4 === 3 || i % 4 === (p.normal[(i >> 2) * 3 + 1] > 0.5 ? 0 : 1) ? 1 : 0) })), top = (p: Part) => { let at = 0; for (let v = 0; v < p.position.length / 3; v++) if (p.normal[v * 3 + 1] > 0.5) at = v; return [...p.color!.subarray(at * 4, at * 4 + 4)]; };
+  // A white board across the line between brown and white.
+  const half = board(2, () => ({ color: Float32Array.from({ length: 32 }, (_, i) => i < 16 ? [0.3, 0.1, 0, 1][i % 4] : 1) })), across = (p: Part) => ({ position: Float32Array.from([...p.position, 0.6, 0.1, 0.2, 1.4, 0.1, 0.2, 1.4, 0.1, 0.8, 0.6, 0.1, 0.8]), normal: Float32Array.from([...p.normal, ...p.normal.slice(0, 12)]), index: Uint32Array.from([...p.index, 8, 10, 9, 8, 11, 10]), rest: p.rest.map(r => ({ ...r, array: Float32Array.from([...r.array, ...r.array.slice(0, 8)]) })) });
+  for (const [asset, name, change, steps] of [[kit, "Lid", (p: Part) => added(p, roofed(p), [1, 0, 0, 1]), undefined], [crate, "Lid", (p: Part) => added(p, roofed(p), top(p)), add], [half, "Rock", (p: Part) => added(p, across(p), [1, 1, 1, 1]), undefined]] as const) {
+    let file: Uint8Array;
+    const { found, model } = taken(asset, out => file = elsewhere(out, p => p.name === name ? change(p) : undefined), { add: steps });
+    assert.deepEqual([found.changed, found.warnings], [[name], []]);
+    assert.deepEqual(paints(part(model, name)), paints(part(loadModel(file!), name)));
+  }
+});
 
 test("each side of a colour border and of a mirrored picture keeps its own", () => {
   const stripes = Float32Array.from({ length: 4 * 4 * 4 }, (_, i) => i % 4 === 3 || i % 4 === 0 || (i >> 4) % 2 ? 1 : 0), tangent = Float32Array.from({ length: 4 * 4 * 4 }, (_, i) => i % 4 === 0 ? (i >> 4) % 2 ? -1 : 1 : i % 4 === 3 ? (i >> 4) % 2 ? 1 : -1 : 0);
@@ -375,4 +391,30 @@ test("the nearest vertex is found at once, and is the same as when every one is 
   // The time that it has worked, as a busy computer can let it wait for long.
   const { user } = process.cpuUsage(from);
   assert.ok(user < 3e6, `${Math.round(user / 1000)} ms`);
+});
+
+test("a light of another colour goes on following how strong it is", () => {
+  const lit = (p: Part, more: Partial<Part["look"]>) => p.name === "Lamp" ? { look: { ...p.look, ...more } } : undefined, gives = (m: Model) => { const { emissive, glow } = part(m, "Lamp").look; return emissive.map(e => +(e * glow).toFixed(3)); };
+  const { model, set } = taken(bytesOf("lantern"), out => elsewhere(out, p => lit(p, { emissive: [0.1, 0.2, 1] })), { add: [{ op: "glow", part: "Lamp", color: "#ff8800", strength: 3 }] });
+  assert.deepEqual([gives(model), gives(set({ strength: 2 })), gives(set({ strength: 0 }))], [[0.3, 0.6, 3], [0.2, 0.4, 2], [0, 0, 0]]);
+  // One that was off, and is on in the file.
+  const dark = elsewhere(bytesOf("lantern"), p => lit(p, { emissive: [0, 0, 0], glow: 1 }));
+  assert.deepEqual(gives(taken(dark, elsewhere(dark, p => lit(p, { emissive: [0.1, 0.2, 1] }))).model), [0.1, 0.2, 1]);
+});
+
+test("in an asset with its materials in another order, a shape goes on the one with its name", () => {
+  const two = (...list: [string, number?][]) => boxes(...list.map(([material, high], i) => ({ name: "Crate", material, high, ...(i ? { node: 0 } : {}) }))), { steps } = taken(two(["Wood"], ["Iron"]), two(["Wood"], ["Iron", 2]));
+  const again = (...names: string[]) => { const { model, warnings } = evaluate(loadModel(two(...names.map((n): [string] => [n]))), steps), one = height(loadModel(two(["Wood"])).parts[0]); return [model.parts.map(p => `${p.look.name} ${(height(p) / one).toFixed(1)}`), warnings.map(w => w.message)]; };
+  assert.deepEqual(again("Wood", "Iron"), [["Wood 1.0", "Iron 2.0"], []]);
+  assert.deepEqual(again("Iron", "Wood"), [["Iron 2.0", "Wood 1.0"], []]);
+  assert.deepEqual(again("Gold", "Wood"), [["Gold 1.0", "Wood 1.0"], ["Crate has other materials in the asset now, so what was taken over for Iron was left out"]]);
+});
+
+test("places on a picture in whole numbers become fractions when the file has such", () => {
+  const whole = elsewhere(rock, p => ({ rest: [{ ...p.rest[0], integer: "u16", normalized: false, array: p.rest[0].array.map(v => Math.round((v - Math.floor(v)) * 4095)) }] })), back = elsewhere(rock, p => ({ rest: [{ ...p.rest[0], array: p.rest[0].array.map(v => v - Math.floor(v)) }] }));
+  const { source, model } = taken(whole, back), at = (m: Model) => [...new Set(Array.from(m.parts[0].index, v => [...m.parts[0].rest[0].array.subarray(v * 2, v * 2 + 2)].map(n => n.toFixed(4)).join()))].sort().join(" ");
+  assert.equal(source.parts[0].rest[0].integer, "u16");
+  assert.ok(at(loadModel(saveModel(whole, source, model))) === at(loadModel(back)));
+  // Whole ones stay as they are.
+  assert.equal(taken(whole, elsewhere(whole, p => roofed(p))).model.parts[0].rest[0].integer, "u16");
 });

@@ -57,6 +57,8 @@ export class Tracker {
   onCopy: (copy: Copy) => void = () => {};
   /** The game has copied one object's place and all to another. */
   onCopied: (to: THREE.Object3D, from: THREE.Object3D) => void = () => {};
+  /** A file has been read. The game gets it after what this returns. */
+  onFile: (asset: Asset) => Promise<unknown> | undefined = () => undefined;
   /** A mesh of a GLB, as loaded and before anyone draws it. */
   onLoaded: (mesh: THREE.Mesh) => void = () => {};
   readonly mixers = new Set<WeakRef<THREE.AnimationMixer>>();
@@ -224,7 +226,8 @@ export class Tracker {
           const roots: THREE.Object3D[] = gltf.scenes?.length ? gltf.scenes : [gltf.scene];
           for (const r of roots) r.traverse(o => { if ((o as THREE.Bone).isBone) tracker.bones.set(o, asset); });
           tracker.number(asset, roots);
-          onLoad(gltf);
+          const ready = tracker.onFile(asset);
+          if (ready) ready.then(() => onLoad(gltf)).catch(onError); else onLoad(gltf);
         }, onError);
       } finally { tracker.loading = undefined; }
     };
@@ -236,7 +239,7 @@ export class Tracker {
     // A file that the game holds in memory has an address, but no place in the project.
     const path = url && (this.pathOf?.(url) ?? (/^(blob|data):/i.test(url) ? "" : pathIn(url))) || "", held = !path || path.startsWith("__threert_blob/");
     const plain = asked.replace(/^https?:\/\/[^/]*/i, "").replace(/[?#].*$/, ""), nameOf = (file: string) => file.replace(/^.*\//, "").replace(/\.glb$/i, "");
-    const name = held ? /^[\w./ -]+\.glb$/i.test(plain) ? nameOf(plain).replace(/[^\w-]+/g, "_") : "Model" : nameOf(path), key = held ? `code:${name}-${fingerprint(bytes)}` : path;
+    const name = held ? /^[\w./ -]+\.glb$/i.test(plain) ? nameOf(plain).replace(/[^\w-]+/g, "_") : "Model" : nameOf(path), key = held ? `code:${name}-${fingerprint(bytes)}` : path.normalize("NFC");
     const idle = !!this.only && !this.only.has(key);
     if (idle && !this.wanted.size) return;
     let asset = this.assets.get(key);
@@ -252,7 +255,8 @@ export class Tracker {
     let model: Model | undefined;
     // The loader's buffer is the game's. Take a copy, in case the game reuses it.
     const own = bytes.slice();
-    return { key, name, bytes: own, copies: [], last: 0, spots: [], grid: new Map(), cell: 0, model: () => model ??= loadModel(own) };
+    // The saved edits know one spelling of each file and copy (spelled() in store.ts), and a game may ask with another one.
+    return { key, name: name.normalize("NFC"), bytes: own, copies: [], last: 0, spots: [], grid: new Map(), cell: 0, model: () => model ??= loadModel(own) };
   }
 
   /** Whether a mesh moves with the bones of another file, as armour does on its wearer. */
@@ -613,11 +617,12 @@ export interface Site { files?: Record<string, string>; root?: string; page?: st
 export const fileIn = ({ files = {}, root, page = "" }: Site) => {
   // From the address at the start: a game can show another one later. A desktop game has all of its origin to itself.
   const { origin } = new URL(location.href), top = "__native" in globalThis ? [] : pathIn(location.href).split("/").slice(0, -page.split("/").length), base = top.map(d => d + "/").join("");
+  const named = new Map(Object.entries(files).map(([to, from]) => [to.normalize("NFC"), from]));
   return (url: string): string => {
     const at = new URL(url, location.href), whole = pathIn(url);
     if (/^(blob|data):$/.test(at.protocol) || at.origin !== origin || !whole.startsWith(base)) return "";
     const path = whole.slice(base.length);
-    return Object.hasOwn(files, path) ? files[path] : root ? `${root}/${path}` : path;
+    return named.get(path.normalize("NFC")) ?? (root ? `${root}/${path}` : path);
   };
 };
 

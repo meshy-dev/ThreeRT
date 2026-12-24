@@ -310,6 +310,43 @@ test("the server keeps to its folder and to this computer", async t => {
 
 // ---- Vite ----
 
+test("a project that is named through a link, or in other letters, is built as by its own name", async t => {
+  // As much of Vite as this needs. It takes the current folder, which is the real one.
+  const root = project(t, {
+    "package.json": `{"scripts": {"build": "vite build"}, "devDependencies": {"vite": "*"}}`, "index.html": page(`<script type="module" src="/src/main.js"></script>`), "src/main.js": `const wheel = "models/parts/wheel.glb";`,
+    "public/models/a.bin": "public file", "public/models/Fa\u0308sser.bin": "another", "edits/parts/b.glb": "a part", "node_modules/vite/package.json": `{"name": "vite", "type": "module"}`,
+    "node_modules/vite/dist/node/index.js": `import { cpSync } from "node:fs";
+export async function build({ plugins: [plugin], build: { outDir } }) {
+  const root = process.cwd(), publicDir = root + "/public";
+  plugin.configResolved({ root, publicDir, build: {} });
+  cpSync(publicDir, outDir, { recursive: true }); cpSync(root + "/index.html", outDir + "/index.html");
+  plugin.writeBundle({}, {});
+}`,
+  }), link = root + "-link", capitals = join(dirname(root), "THREERT-WEB-" + root.split("threert-web-")[1]);
+  symlinkSync(root, link, "junction");
+  t.after(() => rmSync(link));
+  for (const named of [link, ...(existsSync(capitals) ? [capitals] : []), root]) {
+    const made = await buildWeb({ project: named, out: join(root, ".threert/web") });
+    // A name has one spelling where it says which file of the project is meant.
+    assert.deepEqual([made.root, Object.values(made.files).sort()], ["public", ["public/models/F\u00e4sser.bin", "public/models/a.bin"]], named);
+    assert.deepEqual(list(made.out).map(f => f.normalize("NFC")), [".threert-web", "index.html", "models/F\u00e4sser.bin", "models/a.bin"].sort(), named);
+  }
+});
+test("an entry and its files may be named through the same link", async t => {
+  const root = project(t, { "src/main.ts": `import * as THREE from "three/webgpu"; new THREE.WebGPURenderer(); fetch("assets/a.bin");`, "assets/a.bin": "123" }), link = root + "-link";
+  symlinkSync(root, link, "junction");
+  t.after(() => rmSync(link));
+  for (const from of [link, ""]) {
+    const made = await buildWeb({ project: link, out: join(root, ".threert/web"), entry: join(from, "src/main.ts"), assets: join(from, "assets") });
+    assert.deepEqual([made.renderer, list(made.out)], ["webgpu", [".threert-web", "assets/a.bin", "game.js", "index.html"]]);
+  }
+  // What lies beside the link is not beside the folder it leads to.
+  const beside = project(t, { "shared/main.js": `document.title = "shared";`, "shared/play.html": page("<p>shared</p>") });
+  symlinkSync(root, join(beside, "game"), "junction");
+  const { out } = await buildWeb({ project: join(beside, "game"), out: join(beside, "out"), entry: "../shared/main.js", html: "../shared/play.html" });
+  assert.match(read(out, "game.js") + read(out, "play.html"), /title = "shared"[^]*<p>shared/);
+});
+
 const NEEDED = !VITE.length && "Set THREERT_TEST_VITE to installed Vite projects";
 const manifest = JSON.stringify({ name: "tiny", type: "module", scripts: { build: "tsc && vite build --mode special" }, devDependencies: { vite: "*" } });
 for (const home of VITE.length ? VITE : [""]) {

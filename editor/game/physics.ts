@@ -469,7 +469,7 @@ export class Colliders {
       else for (let i = 0; i < p.count; i++) faces.push(base + i);
     }
     const vertices = Float32Array.from(points);
-    if (like instanceof rapier.TriMesh) return new rapier.TriMesh(vertices, Uint32Array.from(faces));
+    if (like instanceof rapier.TriMesh) return new rapier.TriMesh(vertices, Uint32Array.from(faces), like.flags);
     if (like.borderRadius !== undefined) return new rapier.RoundConvexPolyhedron(vertices, null, like.borderRadius);
     return new rapier.ConvexPolyhedron(vertices, null);
   }

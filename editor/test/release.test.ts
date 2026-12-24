@@ -85,7 +85,7 @@ test("a build shows on every copy what the live game shows, and leaves the game 
   assert.deepEqual(["rock b", "mushroom"].map(n => shape(built, n) === shape(plain, n)), [false, false], "parts from another program");
   const pictured = (run: any) => run.draws.map((d: string[], i: number) => d.some(l => l.startsWith("mushroom ") && l.endsWith(`picture of ${PICTURE.length}`)) ? i : -1).filter((i: number) => i >= 0);
   assert.deepEqual([pictured(built), pictured(plain)], [pictured(live), []]);
-  assert.equal(pictured(built)[0], 1, "a picture from there, once it is read");
+  assert.equal(pictured(built)[0], 0, "a picture from there is on the very first one that the game draws");
   assert.deepEqual(built.draws[70].filter((l: string) => /^(crate|lantern|mirror|draw)/.test(l)), plain.draws[70].filter((l: string) => /^(crate|lantern|mirror|draw)/.test(l)), "nothing else changes");
   assert.deepEqual(built.webgl, built.draws.at(-1).slice(0, 4), "a WebGLRenderer draws the same");
   assert.ok(built.untouched, "the game's clock, timers and frames are its own");

@@ -15,7 +15,7 @@ import { bytesOf, checks, dressed, elsewhere, roofed, run } from "./samples.ts";
 Object.assign(globalThis, { self: globalThis, location: { href: "http://game/index.html" }, requestAnimationFrame: () => 0 });
 const load = (name: string): Promise<any> => import(name);
 const [{ Tracker, within }, { Swapper, fitAffine }, { Stage }, { Clock, reachWorkers }, { Picker }, { Colliders }] = await Promise.all(["track", "swap", "stage", "clock", "pick", "physics"].map(n => load(`../game/${n}.ts`)));
-const { saveMesh } = await load("../game/made.ts"), { compileNodeMaterial } = await load("../../packages/three/src/tsl.ts"), { resolver } = await load("../../packages/three/src/hybrid-attributes.ts"), THREE = await load("three/webgpu"), { GLTFLoader } = await load("three/addons/loaders/GLTFLoader.js"), { mergeVertices } = await load("three/addons/utils/BufferGeometryUtils.js"), rapier = await load("@dimforge/rapier3d-compat");
+const { fromBase64, saveMesh, toBase64 } = await load("../game/made.ts"), { compileNodeMaterial } = await load("../../packages/three/src/tsl.ts"), { resolver } = await load("../../packages/three/src/hybrid-attributes.ts"), THREE = await load("three/webgpu"), { GLTFLoader } = await load("three/addons/loaders/GLTFLoader.js"), { mergeVertices } = await load("three/addons/utils/BufferGeometryUtils.js"), rapier = await load("@dimforge/rapier3d-compat");
 
 const tracker = new Tracker(), swapper = new Swapper(tracker);
 tracker.install(Tracker.listen());
@@ -631,6 +631,16 @@ test("a scaled animated object plays its clip at the new size, in the game and f
   for (const [i, p] of points(root).entries()) near(p.distanceTo(was[i]), 0, "after undo", 1e-6);
 });
 
+test("a file is read from text without a look at every letter through an iterator", () => {
+  // Uint8Array.from() does that, and a game stands still for seconds at its start when its edits have large pictures.
+  const bytes = Uint8Array.from({ length: 100000 }, (_, i) => i * 7), text = toBase64(bytes), proto = String.prototype as any, own = proto[Symbol.iterator];
+  let letters = 0;
+  proto[Symbol.iterator] = function* () { for (const c of { [Symbol.iterator]: () => own.call(this) }) { letters++; yield c; } };
+  let back: Uint8Array;
+  try { back = fromBase64(text); } finally { proto[Symbol.iterator] = own; }
+  assert.deepEqual([letters, Buffer.compare(back, bytes)], [0, 0]);
+});
+
 test("a flat shape's missing direction is its normal", () => {
   const flat = new THREE.PlaneGeometry(20, 20, 4, 4), from = flat.attributes.position.array.slice();
   const turn = new THREE.Matrix4().makeRotationX(-Math.PI / 2), more = turn.clone().scale(new THREE.Vector3(2, 2, 2)).setPosition(3, 4, 5);
@@ -667,7 +677,7 @@ test("the trimesh of flat ground follows an edit that raises it", async () => {
   colliders.watch(R);
   const world = new R.World({ x: 0, y: -9.81, z: 0 }), mesh = new THREE.Mesh(geometry);
   new THREE.Scene().add(mesh);
-  world.createCollider(R.ColliderDesc.trimesh(geometry.attributes.position.array.slice(), Uint32Array.from(geometry.index.array)));
+  world.createCollider(R.ColliderDesc.trimesh(geometry.attributes.position.array.slice(), Uint32Array.from(geometry.index.array), R.TriMeshFlags.FIX_INTERNAL_EDGES));
   const copy = { id: "ground#1", meshes: new Map([["0/0", new WeakRef(mesh)]]) }, raised = geometry.clone();
   for (let i = 0; i < raised.attributes.position.count; i++) raised.attributes.position.setY(i, Math.sin(i));
   mesh.geometry = raised;
@@ -677,8 +687,9 @@ test("the trimesh of flat ground follows an edit that raises it", async () => {
   old.free();
   assert.equal(colliders.follow([copy], new Map([[mesh, geometry]]), [copy]), 1);
   world.step();
-  const shape = [...(world as any).colliders.getAll()][0].shape.vertices;
-  near(shape[4], Math.sin(1), "a point of the collider");
+  const [{ shape }] = (world as any).colliders.getAll();
+  near(shape.vertices[4], Math.sin(1), "a point of the collider");
+  assert.equal(shape.flags, R.TriMeshFlags.FIX_INTERNAL_EDGES, "nothing trips over the edges inside it, as before");
 });
 
 /** The game's collision shapes, followed as the tool does it: after an edit, and at the start of every frame. */
@@ -775,6 +786,18 @@ test("parts from another program keep what the game has made of the old ones", a
   other.scene.add(other.mesh); draw(other.scene);
   saved = replaced(small, elsewhere(small, p => ({ rest: p.rest.map(r => ({ name: r.name, size: r.size, array: r.array.map(v => v * 1.8) })) }))); show(copies[0].asset, saved); draw(other.scene);
   for (let i = 0; i < before.count; i++) near(other.mesh.geometry.attributes.uv.getX(i), before.getX(i) * 1.8, "u of vertex " + i, 1e-3);
+  // So do places from 0 to 1 where the file has whole numbers, which its material scales.
+  w.json.meshes![0].primitives[0].attributes.TEXCOORD_0 = w.add(Uint16Array.from(wide, v => Math.round((v - Math.floor(v)) * 4095)), "VEC2", { target: 34962 });
+  const whole = await game("rock", undefined, w.finish()), flat = elsewhere(rock, p => ({ rest: p.rest.map(r => ({ ...r, array: r.array.map(v => (v - Math.floor(v)) / 2) })) }));
+  assert.deepEqual([whole.mesh.geometry.attributes.uv.array.constructor, whole.mesh.geometry.attributes.uv.normalized], [Uint16Array, false]);
+  whole.scene.add(whole.mesh); draw(whole.scene);
+  saved = replaced(rock, flat); show(copies[0].asset, saved); draw(whole.scene);
+  const places = [flat, whole.mesh.geometry.attributes.uv].map(o => (o instanceof Uint8Array ? loadModel(o).parts[0].rest[0].array : o.array) as Float32Array);
+  for (const [i, v] of places[1].entries()) near(v, places[0][i], "place " + i, 1e-6);
+  // Those that an operation puts between the old ones are rounded: in another format the object would need a new shader.
+  saved = plan([{ op: "roughen" }]); show(copies[0].asset, saved); draw(whole.scene);
+  const { uv } = whole.mesh.geometry.attributes;
+  assert.deepEqual([uv.count > wide.length / 2, uv.array.constructor], [true, Uint16Array]);
 });
 
 /** Node reads no pictures. This stands in for what does, and `open` lets the ones that wait go on. */
@@ -827,6 +850,101 @@ test("a picture that can't be read does not keep the shape from showing", async 
     draw(scene, saved, () => assert.equal(mesh.material.map, null));
     assert.match(show(asset, saved).notes.join(), /The picture for Rock's colour can't be read here/);
   } finally { pictures.end(); }
+});
+
+test("an object with many new pictures shows once they are all there, and each is read once", async () => {
+  const bytes = bytesOf("lantern"), names = loadModel(bytes).parts.map(p => p.name), pictures = reader();
+  let n = 0, frames = 0, reads = 0;
+  const one = () => checks([n++ * 9 + 20, 30, 30], [30, 30, 220], 16), all = Object.fromEntries(names.map(name => [name, { color: one(), shine: one(), bumps: one(), shade: one() }]));
+  try {
+    const steps = replaced(bytes, dressed(bytes, all)), { scene, root, mesh } = await game("lantern", steps);
+    scene.add(root);
+    // As a build has it: what nobody shows is freed at the start of every frame. They come three at a time.
+    for (let seen = false; !seen; frames++) {
+      assert.ok(frames < 20, `nothing to see after ${frames} frames and ${reads} pictures`);
+      begin(); if (swapper.untidy) swapper.tidy();
+      picture(scene, steps, () => { seen = !!mesh.material.map; });
+      const some = pictures.waiting.splice(0, 3); reads += some.length;
+      for (const go of some) go();
+      await new Promise(r => setTimeout(r));
+    }
+    assert.deepEqual([n, reads], [16, 16]);
+  } finally { pictures.end(); }
+});
+
+test("a file comes to the game with the new pictures of its edit read, so that they are there if it draws only once", async () => {
+  const rock = bytesOf("rock"), pictures = reader(), red = checks([220, 30, 30], [120, 10, 10]), blue = checks([30, 60, 220], [10, 20, 120]);
+  try {
+    // The first one is covered by the second.
+    const first = replaced(rock, dressed(rock, { Rock: { color: red } })), steps = [...first, ...replaced(rock, dressed(rock, { Rock: { color: blue } })).map(s => ({ ...s, id: "replace2" }))];
+    swapper.saved = (key: string) => key === "assets/rock.glb" ? steps : undefined;
+    let there = false;
+    const loading = game("rock", steps).then(g => { there = true; return g; });
+    for (let i = 0; i < 100 && !there && !pictures.waiting.length; i++) await new Promise(r => setTimeout(r));
+    assert.deepEqual([there, pictures.waiting.length], [false, 1]);
+    await pictures.open();
+    const { scene, mesh } = await loading;
+    scene.add(mesh);
+    draw(scene, steps, () => assert.equal(mesh.material.map.image.size, blue.length));
+    // One that can't be read holds nothing up.
+    swapper.saved = () => replaced(rock, dressed(rock, { Rock: { color: Uint8Array.of(1, 2, 3) } }));
+    const other = game("rock");
+    for (let i = 0; i < 100 && !pictures.waiting.length; i++) await new Promise(r => setTimeout(r));
+    await pictures.open();
+    assert.ok((await other).mesh);
+    // The second copy has an edit of its own. The game draws it only once, a while after the first.
+    const green = checks([40, 200, 60], [20, 90, 30]), late = replaced(rock, dressed(rock, { Rock: { color: green } }), ["rock#2"]);
+    swapper.saved = () => late;
+    const two = game("rock", late);
+    for (let i = 0; i < 100 && !pictures.waiting.length; i++) await new Promise(r => setTimeout(r));
+    await pictures.open();
+    const world = await two, second = world.mesh.clone(), bag = new THREE.Scene().add(second);
+    world.scene.add(world.mesh);
+    for (let i = 0; i < 3; i++) { draw(world.scene); swapper.tidy(); }
+    draw(bag, late, () => assert.equal(second.material.map?.image.size, green.length));
+  } finally { pictures.end(); swapper.saved = () => undefined; }
+});
+
+test("a new picture repeats, moves and is filtered as the game does it with the old one", async () => {
+  const pictures = reader(), old = checks([200, 120, 40], [160, 90, 30]), blue = checks([30, 60, 220], [10, 20, 120]), bumps = checks([128, 128, 255], [148, 128, 240]);
+  const wood = dressed(bytesOf("rock"), { Rock: { color: old } }), painted = dressed(bytesOf("rock"), { Rock: { color: blue, bumps } }), loaded = async () => { const load = game("rock", undefined, wood); while (!pictures.waiting.length) await new Promise(r => setTimeout(r)); await pictures.open(); return load; };
+  try {
+    const { scene, mesh } = await loaded(), { map } = mesh.material, second = mesh.clone(), place = ({ repeat, offset, rotation, wrapS }: any) => [...repeat.toArray(), ...offset.toArray(), rotation, wrapS];
+    // Another copy has the picture in a way of its own.
+    second.material = mesh.material.clone(); second.material.map = map.clone();
+    scene.add(mesh, second); map.repeat.set(4, 4); map.magFilter = THREE.NearestFilter; second.material.map.offset.set(0.5, 0);
+    draw(scene);
+    saved = replaced(wood, painted); show(copies[0].asset, saved); await pictures.open(); draw(scene);
+    const look = (u: number, what: string) => draw(scene, saved, () => {
+      const [a, b] = [mesh, second].map(m => m.material);
+      assert.deepEqual([a.map.image.size, b.map.image.size, a.map.source === b.map.source, a.map.magFilter, b.map.magFilter], [blue.length, blue.length, true, THREE.NearestFilter, THREE.LinearFilter], what);
+      assert.deepEqual([a.map, a.normalMap, b.map].map(place), [[4, 4, u, 0, 0, map.wrapS], [4, 4, u, 0, 0, map.wrapS], [1, 1, 0.5, 0, 0, map.wrapS]], what);
+    });
+    look(0, "as the game has set it");
+    map.offset.x = 0.25; look(0.25, "and as it goes on");
+    map.wrapS = THREE.ClampToEdgeWrapping; map.rotation = 1; draw(scene, saved, () => assert.deepEqual(place(mesh.material.map), place(map)));
+    // three.js takes note of another filter when there is a new version, as the game knows. One that only has other dots is none.
+    const versions: number[] = [], note = () => { draw(scene, saved, () => versions.push(mesh.material.map.version)); map.needsUpdate = true; };
+    note(); map.magFilter = THREE.LinearFilter; note(); note();
+    assert.deepEqual(versions.map(v => v - versions[0]), [0, 1, 1]);
+    map.magFilter = THREE.NearestFilter;
+    // On a surface with places of its own it lies as in the other program, but the game's dots stay sharp.
+    saved = replaced(wood, dressed(elsewhere(bytesOf("rock"), p => ({ ...roofed(p), rest: p.rest.map(r => ({ ...r, array: roofed(p).rest![0].array.map(v => 1 - v) })) })), { Rock: { color: blue } })); show(copies[0].asset, saved); await pictures.open(); draw(scene);
+    draw(scene, saved, () => assert.deepEqual([place(mesh.material.map), mesh.material.map.magFilter], [[1, 1, 0, 0, 0, THREE.RepeatWrapping], THREE.NearestFilter]));
+  } finally { pictures.end(); }
+});
+
+test("a new picture shows with a three.js whose textures have an image of their own", async () => {
+  const rock = bytesOf("rock"), pictures = reader(), proto = THREE.Texture.prototype, names = ["source", "image", "needsUpdate"], own = names.map(n => Object.getOwnPropertyDescriptor(proto, n));
+  const { scene, mesh } = await game("rock");
+  scene.add(mesh); draw(scene);
+  // As it was before r138.
+  Object.defineProperties(proto, { source: { configurable: true, get: () => undefined, set() {} }, image: { configurable: true, writable: true, value: undefined }, needsUpdate: { configurable: true, set(this: any) { this.version++; } } });
+  try {
+    saved = replaced(rock, dressed(elsewhere(rock, p => roofed(p)), { Rock: { color: checks([220, 30, 30], [30, 30, 220]) } })); show(copies[0].asset, saved);
+    await pictures.open(); draw(scene);
+    draw(scene, saved, () => assert.ok(mesh.material.map.image.size && mesh.material.map.version));
+  } finally { pictures.end(); for (const [i, n] of names.entries()) if (own[i]) Object.defineProperty(proto, n, own[i]); else delete proto[n]; }
 });
 
 test("paint on a new picture takes the place of its hue, not of the old one's", async () => {

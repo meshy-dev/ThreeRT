@@ -3,7 +3,7 @@
 import { GlbWriter, readGLB, type Glb, type Gltf, type GltfMaterial, type TextureShift } from "./glb.ts";
 import { cameFrom, IDENTITY, invert, loadModel, multiply, normalize, pick, through, unstretched, volume, writeSurface, type Attribute, type Look, type Model, type Part, type Vec3 } from "./model.ts";
 import type { Listed } from "./parts.ts";
-import { Given, infoOf, pictureIn, pictureNow, putPicture, sameBytes, SLOTS, slots, type Picture, type Slot } from "./pictures.ts";
+import { Given, infoOf, pictureAt, pictureIn, pictureNow, putPicture, sameBytes, SLOTS, slots, type Picture, type Slot } from "./pictures.ts";
 
 /** `file`: what goes into edits/parts. `changed`: the names of the parts that are in it. `kept`: parts that stay as they
  *  are, because the other file does not have them. `whole`: it says everything about every part. */
@@ -30,15 +30,15 @@ export function takeParts(source: { bytes: Uint8Array; model: Model }, now: Mode
     const theirs = pairs.get(part), was = source.model.parts.find(p => p.id === part.id)!;
     if (!theirs) continue;
     // A program that writes no materials or no colours has nothing to say about them.
-    const { news, left, refused } = picturesOf(part, theirs, from, to, same, warnings);
+    const { news, used, left, refused } = picturesOf(part, theirs, from, to, same, warnings);
     if (left && theirs.material >= 0) without.push(part.name);
     whole &&= theirs.material >= 0 && !left && !refused && (!part.color || !!theirs.color) && part.rest.every(r => theirs.rest.some(o => o.name === r.name));
-    const shape = surface(part, was, theirs, from, to, news, warnings), look = lookOf(part, theirs, news, left || refused, warnings);
+    const shape = surface(part, was, theirs, from, to, news, warnings), look = lookOf(part, theirs, from, to, news, left || refused, warnings);
     // Vertex colours go with the material's own, and an earlier step that has set both can still change or go.
     const base = shape?.color && (part.color !== was.color || part.look.color.some((v, i) => v !== was.look.color[i])) ? { color: (theirs.material < 0 ? part : theirs).look.color } : {}, numbers = { ...base, ...look };
-    if (!shape && !look) continue;
+    if (!shape && !look && !used.size) continue;
     changed.add(part.name);
-    const { pictures, ...own } = { ...numbers, pictures: news.size ? put(news, theirs.look.name, w, given) : undefined };
+    const { pictures, ...own } = { ...numbers, pictures: news.size || used.size ? put(new Map([...news, ...used]), theirs.look.name, w, given) : undefined };
     let node: number | undefined;
     if (shape) {
       const target = { attributes: {}, ...(shape.targets.length ? { targets: shape.targets.map(() => ({})) } : {}) };
@@ -47,7 +47,7 @@ export function takeParts(source: { bytes: Uint8Array; model: Model }, now: Mode
       node = w.json.nodes!.push({ name: part.name, mesh, matrix: part.toAsset }) - 1;
       w.json.scenes![0].nodes!.push(node);
     }
-    list.push({ part: part.name, primitive: part.primitive, ...(node === undefined ? {} : { node }), ...(shape && part.skinned ? { bones: part.hangs!.map(b => b.name) } : {}), ...(pictures || Object.keys(own).length ? { look: { ...own, ...(pictures ? { pictures } : {}) } } : {}) });
+    list.push({ part: part.name, primitive: part.primitive, ...(now.parts.some(p => p.node === part.node && p !== part) ? { material: part.look.name } : {}), ...(node === undefined ? {} : { node }), ...(shape && part.skinned ? { bones: part.hangs!.map(b => b.name) } : {}), ...(pictures || Object.keys(own).length ? { look: { ...own, ...(pictures ? { pictures } : {}) } } : {}) });
   }
   // Nothing has changed on the one that stands in its place, and another one has its name: so that is a copy kept for later.
   const [first] = wanted, stood = pairs.get(first)?.name;
@@ -169,12 +169,12 @@ function surface(part: Part, was: Part, theirs: Part, from: Glb, to: Glb, news: 
   if (wrong?.size) out = mend(out, wrong);
   if (wrong?.size && smooth) warnings.push(`${wrong.size === 1 ? "A triangle" : `${wrong.size} triangles`} of ${name} had normals in the file that point somewhere else. They have new ones.`);
   if (!uv(out) && uv(part) && part.look.textured && !news.get("color")) warnings.push(`The file has no texture coordinates for ${name}. They come from the nearest places of the old surface, so its picture can be distorted.`);
-  if (out.color && part.color && !painted(mine, out)) out.color = undefined;
+  if (out.color && part.color && !painted(mine, out, part.color !== was.color)) out.color = undefined;
   // How far paint covers the picture belongs to the paint.
   if (!out.color) out.fade = undefined;
-  else if (part.fade) out.fade ??= pick(part.fade, 1, cameFrom(mine.position, mine, out.position, out).from);
+  else if (part.fade) out.fade = covered(mine, out, theirs.material < 0 || same(part.look.color, theirs.look.color, 1e-3));
   // What the engine and the game know the part by stays: the same attributes, in the same formats as long as they fit.
-  const fits = ({ integer, normalized }: Attribute, a: Float32Array) => !integer || a.every(v => v >= -1e-3 && v <= (normalized ? 1.001 : integer === "u8" ? 255 : 65535));
+  const fits = ({ integer, normalized }: Attribute, a: Float32Array) => !integer || a.every(v => v >= -1e-3 && (normalized ? v <= 1.001 : v <= (integer === "u8" ? 255 : 65535) && Math.abs(v - Math.round(v)) <= 1e-3));
   const rest = part.rest.flatMap(r => {
     const own = out.rest.find(o => o.name === r.name && o.size === r.size);
     return !own ? [] : [fits(r, own.array) ? { name: r.name, size: r.size, integer: r.integer, normalized: r.normalized, array: own.array } : { name: r.name, size: r.size, array: own.array }];
@@ -206,26 +206,44 @@ type News = Map<Slot, Picture | undefined>;
 const placesOf = ({ info }: Picture) => `TEXCOORD_${info.extensions?.KHR_texture_transform?.texCoord ?? info.texCoord ?? 0}`;
 
 const shiftOf = (glb: Glb, material: number) => infoOf(glb.json.materials?.[material], "color")?.extensions?.KHR_texture_transform;
+/** The one that the part has now: a colour picture that an edit has brought has its own. */
+const shiftNow = (from: Glb, { material, look: { pictures } }: Part) => pictures?.color === undefined ? shiftOf(from, material) : pictures.color === null ? undefined : pictureAt(pictures.color, "color")?.info.extensions?.KHR_texture_transform;
+/** Along each side of the picture: how many times, and how far. */
+const sides = (s?: TextureShift) => [0, 1].map(k => [s?.scale?.[k] ?? 1, s?.offset?.[k] ?? 0]);
+/** How a material uses a picture: how strong its bumps or its shade are, how it repeats and whether it has hard dots. */
+const useOf = ({ info: { scale = 1, strength = 1, extensions }, sampler: { wrapS = 10497, wrapT = 10497, magFilter } }: Picture) => [scale, strength, wrapS, wrapT, magFilter === 9728 ? 1 : 0, extensions?.KHR_texture_transform?.rotation ?? 0, ...sides(extensions?.KHR_texture_transform).flat()];
+const usedAlike = (a: Picture, b: Picture) => same(useOf(a), useOf(b), 1e-5);
 
-/** Which pictures of a part are others now. `left`: the file has fewer, and nothing that says why, so they stay.
- *  `refused`: it has one that can't be taken over. */
-function picturesOf(part: Part, theirs: Part, from: Glb, to: Glb, same: (a: Uint8Array, b: Uint8Array) => boolean, warnings: string[]): { news: News; left: boolean; refused: boolean } {
-  const news: News = new Map(), gone: Slot[] = [];
+/** Which pictures of a part are others now. `used`: those that are the same and used in another way. `left`: the file has
+ *  fewer, and nothing that says why, so they stay. `refused`: it has one that can't be taken over. */
+function picturesOf(part: Part, theirs: Part, from: Glb, to: Glb, same: (a: Uint8Array, b: Uint8Array) => boolean, warnings: string[]): { news: News; used: News; left: boolean; refused: boolean } {
+  const news: News = new Map(), used: News = new Map(), gone: Slot[] = [], shift = shiftOf(to, theirs.material), mine = shiftNow(from, part);
   let refused = false;
+  // When the asset's own colour picture stays, the places are brought to how that one counts them (`placed`), and the
+  // other pictures have to count them so too.
+  const along = (p: Picture): Picture => {
+    const own = p.info.extensions?.KHR_texture_transform;
+    if (!shift || news.get("color") || placesOf(p) !== "TEXCOORD_0" || [shift, mine].some(s => s?.rotation || s?.scale?.includes(0))) return p;
+    if (JSON.stringify(own) === JSON.stringify(shift)) return { ...p, info: { ...p.info, extensions: mine && { KHR_texture_transform: mine } } };
+    if (own?.rotation) return p;
+    const now = sides(own).map(([s, o], k) => { const [a, b] = sides(shift)[k], [c, d] = sides(mine)[k]; return [s * c / a, s * (d - b) / a + o]; });
+    return { ...p, info: { ...p.info, extensions: { KHR_texture_transform: { ...own, scale: now.map(n => n[0]), offset: now.map(n => n[1]) } } } };
+  };
   for (const slot of slots) {
     const own = pictureNow(from, part.material, part.look.pictures, slot), other = pictureIn(to, theirs.material, slot), stays = (why: string) => { refused = true; warnings.push(`The picture for ${part.name}'s ${SLOTS[slot][1]} ${why}`); };
     if (!other) { if (own) gone.push(slot); }
     else if (typeof other === "string") { if (typeof own !== "string") stays(`${other} in the file, so it was not taken over. Save the file with PNG or JPEG pictures inside.`); }
-    else if (own && typeof own !== "string" && (own.bytes === other.bytes || same(own.bytes, other.bytes))) continue;
-    else if (!theirs.rest.some(r => r.name === placesOf(other))) stays("has no texture coordinates in the file, so it was not taken over.");
-    else news.set(slot, other);
+    else if (own && typeof own !== "string" && (own.bytes === other.bytes || same(own.bytes, other.bytes))) {
+      // A program that writes no samplers, or no shifts, says nothing about them. The colour's shift is in the places.
+      const { info: { scale, strength } } = other, moved = slot !== "color" && placesOf(own) === placesOf(other) && (shift || news.get("color") || other.info.extensions?.KHR_texture_transform);
+      const now = { ...own, sampler: Object.keys(other.sampler).length ? other.sampler : own.sampler, info: moved ? along(other).info : { ...own.info, scale, strength } };
+      if (!usedAlike(own, now)) used.set(slot, now);
+    } else if (!theirs.rest.some(r => r.name === placesOf(other))) stays("has no texture coordinates in the file, so it was not taken over.");
+    else news.set(slot, slot === "color" ? other : along(other));
   }
   // With another picture come other places on it, and those that the file does not have any more would be wrong there.
   if (news.size) for (const slot of gone) news.set(slot, undefined);
-  // When the asset's own colour picture stays, the places are brought to how that one counts them (`placed`).
-  const shift = shiftOf(to, theirs.material), mine = shiftOf(from, part.material);
-  if (shift && !shift.rotation && !mine?.rotation && !news.get("color")) for (const [slot, p] of news) if (JSON.stringify(p?.info.extensions?.KHR_texture_transform) === JSON.stringify(shift)) news.set(slot, { ...p!, info: { ...p!.info, extensions: mine && { KHR_texture_transform: mine } } });
-  return { news, left: !news.size && !!gone.length, refused };
+  return { news, used, left: !news.size && !!gone.length, refused };
 }
 
 /** Writes them into the file of the taken parts. */
@@ -238,10 +256,10 @@ function put(news: News, name: string, w: GlbWriter, given: Given): Partial<Reco
 
 /** The other file's numbers per vertex, with the place on the picture as the asset's material counts it. */
 function placed(rest: Attribute[], from: Glb, part: Part, to: Glb, theirs: Part): Attribute[] {
-  const news = shiftOf(to, theirs.material), own = shiftOf(from, part.material);
+  const news = shiftOf(to, theirs.material), own = shiftNow(from, part);
   // A program that does not know of such a shift leaves it out and the numbers alone.
   if (!news || news.rotation || own?.rotation) return rest;
-  const by = (s: TextureShift | undefined, k: number) => [s?.scale?.[k] ?? 1, s?.offset?.[k] ?? 0], [[a, p], [b, q]] = [0, 1].map(k => by(news, k)), [[c, r], [d, t]] = [0, 1].map(k => by(own, k));
+  const [[a, p], [b, q]] = sides(news), [[c, r], [d, t]] = sides(own);
   if (!c || !d || same([a, b, p, q], [c, d, r, t], 1e-6)) return rest;
   return rest.map(o => o.name !== "TEXCOORD_0" ? o : { ...o, array: o.array.map((v, i) => i & 1 ? (v * b + q - t) / d : (v * a + p - r) / c) });
 }
@@ -300,28 +318,51 @@ function alike(a: Part, b: Part, by: number[], smooth: boolean): boolean {
   });
 }
 
-/** Whether somebody has changed the colours of the vertices, too. If not, they go on following the steps that made them,
- *  and what the game shows of them. On what is new, a program copies or mixes the ones that were there. */
-function painted(was: Part, now: Part): boolean {
-  const a = was.color!, b = now.color!, { from, stays } = cameFrom(was.position, was, now.position, now), at = (list: Float32Array, v: number) => list.subarray(v * 4, v * 4 + 4);
-  // By place, as each side of a colour border has a vertex of its own there.
-  const spot = (v: number) => was.position.subarray(v * 3, v * 3 + 3).join(), around = new Map<string, Set<number>>();
-  for (const [i, v] of was.index.entries()) { const key = spot(v), list = around.get(key); if (list) list.add(i - i % 3); else around.set(key, new Set([i - i % 3])); }
-  return from.some((o, v) => !same(at(a, o), at(b, v), 1 / 200) && (!!stays[v] || ![...around.get(spot(o))!].some(t => mixed(at(b, v), [0, 1, 2].map(c => at(a, was.index[t + c]))))));
+const rgba = (list: Float32Array, v: number) => list.subarray(v * 4, v * 4 + 4);
+/** The corners of the triangles around the place of a vertex, three by three. By place, as each side of a colour border has
+ *  a vertex of its own there. */
+function corners({ position, index }: Part): (v: number) => number[][] {
+  const spot = (v: number) => position.subarray(v * 3, v * 3 + 3).join(), around = new Map<string, Set<number>>();
+  for (const [i, v] of index.entries()) { const key = spot(v), list = around.get(key); if (list) list.add(i - i % 3); else around.set(key, new Set([i - i % 3])); }
+  return v => [...around.get(spot(v))!].map(t => [index[t], index[t + 1], index[t + 2]]);
 }
 
-/** Whether a colour is one of these, or between them. It walks from one of them to the nearest point between all (Frank
- *  and Wolfe, "An algorithm for quadratic programming", 1956). */
-function mixed(color: Float32Array, of: Float32Array[]): boolean {
-  let at = [...of[0]];
+/** Whether somebody has changed the colours of the vertices, too. If not, they go on following the steps that made them,
+ *  and what the game shows of them: each vertex has the colour of the one that it comes from. On what is new, a program
+ *  mixes the ones that were there, and that one has to be the nearest of them. `made`: there are such steps. */
+function painted(was: Part, now: Part, made: boolean): boolean {
+  const a = was.color!, b = now.color!, { from, stays } = cameFrom(was.position, was, now.position, now), other = Array.from(from.keys()).filter(v => !same(rgba(a, from[v]), rgba(b, v), 1 / 200));
+  if (!made || other.some(v => stays[v])) return !!other.length;
+  const around = corners(was), far = (o: number, v: number) => Math.hypot(...rgba(a, o).map((c, k) => c - b[v * 4 + k]));
+  return other.some(v => { const near = around(from[v]); return near.flat().some(o => far(o, v) < far(from[v], v) - 1 / 200) || !near.some(t => mixed(rgba(b, v), t.map(o => rgba(a, o)))); });
+}
+
+/** How far the paint covers the picture on a surface with colours of its own: as far as it did under the same colour, or
+ *  under those that it is mixed of. Another colour is somebody else's paint, which only tints the picture, as it does in
+ *  the other program. `kept`: the colour that is multiplied with them is the one it was. */
+function covered(was: Part, now: Part, kept: boolean): Float32Array {
+  const fade = was.fade!, a = was.color ?? new Float32Array(fade.length * 4).fill(1), b = now.color!, out = new Float32Array(b.length / 4);
+  if (!kept) return out;
+  const { from } = cameFrom(was.position, was, now.position, now), around = corners(was);
+  return out.map((_, v) => {
+    if (same(rgba(a, from[v]), rgba(b, v), 1 / 200)) return fade[from[v]];
+    for (const t of around(from[v])) { const of = mixed(rgba(b, v), t.map(o => rgba(a, o))); if (of) return of.reduce((sum, w, i) => sum + w * fade[t[i]], 0); }
+    return 0;
+  });
+}
+
+/** How much there is of each of some colours in another one, or undefined when it is not between them. It walks from one of
+ *  them to the nearest point between all (Frank and Wolfe, "An algorithm for quadratic programming", 1956). */
+function mixed(color: Float32Array, of: Float32Array[]): number[] | undefined {
+  let at = [...of[0]], share: number[] = of.map((_, i) => i ? 0 : 1);
   for (let n = 0; n < 40; n++) {
     const off = at.map((v, k) => color[k] - v), along = (o: ArrayLike<number>) => off.reduce((sum, v, k) => sum + v * o[k], 0);
-    if (off.every(v => Math.abs(v) <= 0.01)) return true;
+    if (off.every(v => Math.abs(v) <= 0.01)) return share;
     const to = of.reduce((x, y) => along(y) > along(x) ? y : x), step = at.map((v, k) => to[k] - v), long = step.reduce((sum, v) => sum + v * v, 0), far = long && Math.min(1, along(step) / long);
-    if (far < 1e-4) return false;
+    if (far < 1e-4) return;
     at = at.map((v, k) => v + step[k] * far);
+    share = share.map((v, i) => v * (1 - far) + (of[i] === to ? far : 0));
   }
-  return false;
 }
 
 /** A part with other vertices: these ones of its own, with some normals changed. */
@@ -376,18 +417,24 @@ function mend(part: Part, wrong: Map<number, Vec3>): Part {
 }
 
 /** The material's numbers that are others in the file. */
-function lookOf(part: Part, theirs: Part, news: News, unsure: boolean, warnings: string[]): Partial<Look> | undefined {
+function lookOf(part: Part, theirs: Part, from: Glb, to: Glb, news: News, unsure: boolean, warnings: string[]): Partial<Look> | undefined {
   if (theirs.material < 0) return;
   const a = part.look, b = theirs.look, out: Partial<Look> = {}, near = (x: number, y: number) => Math.abs(x - y) < 1e-3;
+  // A picture with clear areas needs a word from the material that they are clear. Where nothing is, it does not matter
+  // which word a program writes.
+  const own = from.json.materials?.[part.material], other = to.json.materials![theirs.material], clear = ({ alphaMode = "OPAQUE", alphaCutoff = 0.5 }: GltfMaterial = {}) => alphaMode === "MASK" ? alphaCutoff : alphaMode === "BLEND" ? -1 : -2;
+  const solid = [part, theirs].every(({ look, color }) => !look.textured && look.alpha > 0.999 && !color?.some((v, i) => i % 4 === 3 && v < 0.999));
+  if (!solid && !near(clear(own), clear(other)) || !unsure && !near(a.alpha, b.alpha)) warnings.push(`${part.name} lets another amount of light through in the file. That is not taken over yet.`);
+  if (other.doubleSided && !own?.doubleSided) warnings.push(`${part.name} can be seen from both sides in the file, and from one in the asset. That is not taken over yet.`);
   if (news.has("color")) out.textured = !!news.get("color");
   if (news.has("shine")) out.shineTextured = !!news.get("shine");
   // They go with the pictures: without the one for its colour, a white material is white.
   if (unsure) return news.size ? out : undefined;
-  if (!near(a.alpha, b.alpha)) warnings.push(`${part.name} lets another amount of light through in the file. That is not taken over yet.`);
   if (!a.color.every((v, i) => near(v, b.color[i]))) out.color = b.color;
   if (!near(a.roughness, b.roughness)) out.roughness = b.roughness;
   if (!near(a.metalness, b.metalness)) out.metalness = b.metalness;
   if (!a.emissive.every((v, i) => near(v, b.emissive[i]))) out.emissive = b.emissive;
-  if (!near(a.glow, b.glow) && b.emissive.some(v => v > 0)) out.glow = b.glow;
+  // How bright it is belongs to a light that was off. One that was on can have another colour and still follow its step.
+  if (b.emissive.some(v => v > 0) && (!near(a.glow, b.glow) || !a.emissive.some(v => v > 0))) out.glow = b.glow;
   return Object.keys(out).length || news.size ? out : undefined;
 }

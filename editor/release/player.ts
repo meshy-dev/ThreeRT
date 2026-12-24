@@ -26,6 +26,7 @@ export function start({ assets, parts = {}, physics = [], site }: { assets: Save
   for (const { key, made } of assets) if (made) tracker.wanted.set(key, fromBase64(made));
   tracker.install(Tracker.listen());
   tracker.onLoaded = m => swapper.prepare(m);
+  swapper.saved = key => saved.get(key);
   // Also a copy that the game makes around the edited shape of another.
   tracker.onCopy = c => { if (saved.has(c.asset.key) || [...c.meshes.values()].some(r => { const g = r.deref()?.geometry; return g && tracker.original(g) !== g; })) swapper.waiting.add(c); };
   for (const m of physics) colliders.watch(m);

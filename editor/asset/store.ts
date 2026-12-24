@@ -11,7 +11,7 @@
 // A source file is never changed. Undo moves back through the versions; a new edit drops the ones undone before it.
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { loadModel, saveModel, type Model, type Vec3 } from "./model.ts";
 import { applies, applyPlan, evaluate, measureChange, shapes, slidersFor, variant, withParts, type Place, type Plan, type Result, type Slider, type Step } from "./plan.ts";
 import { OPERATIONS, type NumberParam } from "./ops.ts";
@@ -26,6 +26,8 @@ type AssetMap = Record<string, { name: string; copies: CopyInfo[] }>;
 
 const sha = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const slashes = (path: string) => path.split(sep).join("/");
+/** One spelling for a name: an "ä" on the disk can also be an "a" and two dots, which looks the same. */
+const spelled = (name: string) => name.normalize("NFC");
 /** A key as a file name. Whatever a file name can't say goes into a hash, so no two assets share one. "map" is taken. */
 const fileName = (key: string) => {
   const name = key.replace(/\.glb$/i, "").replace(/[^\w.]+/g, "-").replace(/^-+|-+$/g, "") || "asset";
@@ -78,7 +80,13 @@ export class Store {
   constructor(project: string) { this.project = resolve(project); }
 
   get folder() { return join(this.project, "edits"); }
-  file(key: string) { return join(this.folder, fileName(key) + ".json"); }
+  /** Where an asset's list is. One that was saved under another spelling of the name stays there. */
+  file(key: string) {
+    const path = join(this.folder, fileName(key) + ".json");
+    if (key === key.normalize("NFD") || existsSync(path) || !existsSync(this.folder)) return path;
+    const older = readdirSync(this.folder).find(f => { try { return f.endsWith(".json") && this.keyOf(f) === key; } catch { return f === fileName(key.normalize("NFD")) + ".json"; } });
+    return older ? join(this.folder, older) : path;
+  }
   private madeFile(key: string) { return join(this.folder, "made", fileName(key) + ".glb"); }
 
   /** The assets with edits, and what is wrong with the files that can't be read. */
@@ -86,32 +94,32 @@ export class Store {
     const keys: string[] = [], problems: { file: string; message: string }[] = [];
     const attempt = (file: string, read: () => void) => { try { read(); } catch (e) { problems.push({ file, message: (e as Error).message }); } };
     if (existsSync(this.folder)) for (const f of readdirSync(this.folder)) if (f.endsWith(".json")) attempt(f, f === "map.json" ? () => this.map() : () => keys.push(this.keyOf(f)));
-    return { keys, problems };
+    return { keys: [...new Set(keys)], problems };
   }
   keys(): string[] { return this.edited().keys; }
 
   /** The asset whose edits are in this file of the edits folder. */
   keyOf(file: string): string {
     const { asset } = this.parse(readFileSync(join(this.folder, file), "utf8"), file);
-    if (this.file(asset) !== join(this.folder, file)) throw new Error(`edits/${file} holds the edits of ${asset}, which belong in edits/${fileName(asset)}.json`);
-    return asset;
+    if (fileName(asset) + ".json" !== file) throw new Error(`edits/${file} holds the edits of ${asset}, which belong in edits/${fileName(asset)}.json`);
+    return spelled(asset);
   }
 
   /** The key of an asset named on a command line: its path, or its file's name when only one asset has it. */
   resolveKey(name: string, assets = "assets"): string {
-    const path = resolve(this.project, name), glbs = this.glbs(assets), local = slashes(relative(this.project, path));
+    const path = resolve(this.project, name), glbs = this.glbs(assets), local = spelled(slashes(relative(this.project, path)));
     if (/\.glb$/i.test(name) && existsSync(path)) {
       // One file has one key, however it was typed: its place among the project's assets, also when a link leads there.
       // The native call also gives the upper and lower case it has on disk.
       if (glbs.includes(local)) return local;
-      const file = realpathSync.native(path), key = slashes(relative(realpathSync.native(this.project), file));
-      const linked = glbs.includes(key) ? key : glbs.find(k => existsSync(join(this.project, k)) && realpathSync.native(join(this.project, k)) === file);
+      const file = realpathSync.native(path), key = spelled(slashes(relative(realpathSync.native(this.project), file)));
+      const linked = glbs.includes(key) ? key : glbs.find(k => this.hasSource(k) && realpathSync.native(this.sourcePath(k)) === file);
       if (linked) return linked;
       if (/^\.\.(\/|$)/.test(key) || isAbsolute(key)) throw new Error(`${name} is not in the project ${this.project}. Copy it into the project, or name its own project with --project.`);
       return key;
     }
-    const { keys, problems } = this.edited(), all = [...new Set([...keys, ...glbs])];
-    const found = all.filter(k => k === local || k === name || k.replace(/^.*\//, "").replace(/\.glb$/i, "") === name.replace(/\.glb$/i, "") || fileName(k) === name);
+    const { keys, problems } = this.edited(), all = [...new Set([...keys, ...glbs])], short = spelled(name).replace(/\.glb$/i, "");
+    const found = all.filter(k => k === local || k === name || k.replace(/^.*\//, "").replace(/\.glb$/i, "") === short || fileName(k) === name);
     if (found.length === 1) return found[0];
     throw new Error(found.length ? `${name} could be ${found.join(" or ")}. Give the whole path.` : [`There is no asset ${name}. Known: ${all.join(", ") || "none"}.`, ...problems.map(p => p.message)].join("\n"));
   }
@@ -119,12 +127,17 @@ export class Store {
   glbs(assets = "assets"): string[] {
     const root = join(this.project, assets);
     if (!existsSync(root)) return [];
-    return readdirSync(root, { recursive: true, encoding: "utf8" }).filter(f => /\.glb$/i.test(f)).map(f => slashes(relative(this.project, join(root, f)))).sort();
+    return readdirSync(root, { recursive: true, encoding: "utf8" }).filter(f => /\.glb$/i.test(f)).map(f => spelled(slashes(relative(this.project, join(root, f))))).sort();
   }
 
   saveMade(key: string, glb: Uint8Array) { if (!existsSync(this.madeFile(key))) writeWhole(this.madeFile(key), glb); }
 
-  private sourcePath(key: string) { return key.startsWith("code:") ? this.madeFile(key) : join(this.project, key); }
+  private sourcePath(key: string) {
+    const path = key.startsWith("code:") ? this.madeFile(key) : join(this.project, key);
+    if (key === key.normalize("NFD") || existsSync(path)) return path;
+    // A disk that tells spellings apart has another one.
+    return key.split("/").reduce((dir, name) => join(dir, (existsSync(dir) && readdirSync(dir).find(f => spelled(f) === name)) || name), this.project);
+  }
 
   hasSource(key: string) { return existsSync(this.sourcePath(key)); }
 
@@ -169,6 +182,11 @@ export class Store {
     let file: File | undefined;
     try { file = JSON.parse(text) as File; } catch (e) { throw unreadable(name, e); }
     if (typeof file?.asset !== "string" || !Array.isArray(file.versions)) throw unreadable(name, new Error("it holds no list of versions"));
+    // Copies are called after their file.
+    for (const s of file.versions.flatMap(v => v.steps ?? [])) {
+      for (const k of ["on", "except"] as const) if (s[k]) s[k] = s[k].map(spelled);
+      if (s.ups) s.ups = Object.fromEntries(Object.entries(s.ups).map(([id, up]) => [spelled(id), up]));
+    }
     return file;
   }
 
@@ -176,8 +194,8 @@ export class Store {
 
   private read(key: string, text = this.text(key)): File {
     if (!text) return { asset: key, source: "", current: 0, versions: [] };
-    const file = this.parse(text, fileName(key) + ".json");
-    if (file.asset !== key) throw new Error(`${this.file(key)} belongs to ${file.asset}, not ${key}`);
+    const file = this.parse(text, basename(this.file(key)));
+    if (spelled(file.asset) !== spelled(key)) throw new Error(`${this.file(key)} belongs to ${file.asset}, not ${key}`);
     return file;
   }
 
@@ -190,7 +208,7 @@ export class Store {
    * another version than that one is refused instead. Nobody waits for the work, only for that last look and the write.
    */
   private update<T>(key: string, change: (file: File) => T, expect?: number): T {
-    const path = this.file(key), name = fileName(key) + ".json", part = `${path}.${process.pid}.tmp`;
+    const path = this.file(key), name = basename(path), part = `${path}.${process.pid}.tmp`;
     for (let tries = 0; tries < 8; tries++) {
       const text = this.text(key), file = this.read(key, text), was = JSON.stringify(file);
       expectVersion(file, expect);
@@ -252,9 +270,11 @@ export class Store {
   /** Puts the parts that a GLB from another program has changed in the place of the asset's. `part`: only this one. */
   replace(key: string, other: Uint8Array, place: Place, { part, same, ...how }: { part?: string; same?: (a: Uint8Array, b: Uint8Array) => boolean; note?: string; dry?: boolean; expect?: number } = {}) {
     let kept: string[] = [];
-    const given = this.given().filter(g => g.key === key).slice(-5).reverse();
+    const given = this.given().filter(g => g.key === key).reverse();
     const done = this.change(key, place, { by: "cli", ...how }, (before, source, file) => {
-      const { model } = source, meant = place.on ?? this.named(key, before), copy = meant[0], shapes = new Map<string, string[]>();
+      const { model } = source, named = this.named(key, before), copy = (place.on ?? named)[0], others = "the others", shapes = new Map<string, string[]>();
+      // A step for some copies only says that there are more than the game showed last.
+      const meant = place.on ?? (before.some(s => s.on || s.except) && !named.some(c => variant(before, c) === variant(before)) ? [...named, others] : named);
       for (const c of meant) { const now = variant(before, c), same = shapes.get(now); if (same) same.push(c); else shapes.set(now, [c]); }
       // Steps that go by each copy's own way up can still make the same of all of them.
       const looks: { model: Model; list: string[] }[] = [];
@@ -263,7 +283,7 @@ export class Store {
         if (same) same.list.push(...list); else looks.push({ model: now, list });
       }
       // The file has one of their shapes, and nobody can say which.
-      if (looks.length > 1) throw new Error(`${meant.join(" and ")} do not look the same now, so one file can't be for all of them. Say which it is for: ${looks.map(l => "--copy " + l.list.join(",")).join(", or ")}.`);
+      if (looks.length > 1) throw new Error(`${meant.join(" and ")} do not look the same now, so one file can't be for all of them. Say which it is for: ${looks.map(l => l.list.filter(c => c !== others).join(",")).map(l => l ? "--copy " + l : "the name of one of the others, once it has been clicked in the game").join(", or ")}.`);
       const last = before.at(-1), again = last?.file && String(last.on) === String(place.on) && !last.except;
       const from = (steps: Step[]) => takeParts(source, evaluate(model, this.ready(steps), copy).model, other, part, same);
       // Without names, a file fits only the version that it was made from.
@@ -284,6 +304,7 @@ export class Store {
         const now = fits(steps)?.changed;
         if (now) for (const name of anew) if (!now.includes(name) && !older.has(name)) older.set(name, id === undefined ? "when it was exported before" : `in version ${id}`);
       }
+      if (!part && anew.length && given[0]?.source && given[0].source !== source.hash) warnings.push({ step: "replace", message: `${key} has been changed since it was exported. If the file was made from the one before, what is new in ${anew.join(" and ")} there is gone: undo this, and take over only the part that you have changed, with --part.` });
       for (const [name, when] of older) warnings.push({ step: "replace", message: `${name} is as it was ${when}. If the file was made from that one, the edits of ${name} since then are gone: undo this, and take over only the part that you have changed, with --part.` });
       if (!changed.length) return { steps: base, sliders, warnings, copy };
       const name = sha(found.file).slice(0, 16);
@@ -304,7 +325,7 @@ export class Store {
   }
 
   private change(key: string, place: Place, { by, note, dry, expect }: { by: Version["by"]; note?: string; dry?: boolean; expect?: number },
-    how: (before: Step[], source: { bytes: Uint8Array; model: Model }, file: File) => { steps: Step[]; sliders: Slider[]; warnings: Result["warnings"]; copy?: string }) {
+    how: (before: Step[], source: { hash: string; bytes: Uint8Array; model: Model }, file: File) => { steps: Step[]; sliders: Slider[]; warnings: Result["warnings"]; copy?: string }) {
     return this.update(key, file => {
       const source = this.source(key), { model } = source, before = this.ready(this.now(file)?.steps ?? []);
       if (!model.parts.length) throw new Error(`${key} has nothing that can be edited: ${model.skipped.join(", ") || "no meshes"}`);
@@ -365,11 +386,11 @@ export class Store {
   private get mapFile() { return join(this.folder, "map.json"); }
   private map(): AssetMap {
     if (!existsSync(this.mapFile)) return {};
-    try { return JSON.parse(readFileSync(this.mapFile, "utf8")) as AssetMap ?? {}; } catch (e) { throw unreadable("map.json", e, "The game writes it again when you click objects."); }
+    try { return Object.fromEntries(Object.entries(JSON.parse(readFileSync(this.mapFile, "utf8")) as AssetMap ?? {}).map(([key, asset]) => [spelled(key), asset])); } catch (e) { throw unreadable("map.json", e, "The game writes it again when you click objects."); }
   }
 
   /** The copies the game showed when one of them was last clicked. */
-  copies(key: string): CopyInfo[] { return this.map()[key]?.copies ?? []; }
+  copies(key: string): CopyInfo[] { return (this.map()[key]?.copies ?? []).map(c => ({ ...c, id: spelled(c.id) })); }
 
   noteCopies(key: string, name: string, copies: CopyInfo[]) {
     const map = this.map(), entry = { name, copies };
@@ -378,11 +399,12 @@ export class Store {
 
   /** Where an edit from the command line goes: some copies or all, each with its own way up. */
   place(key: string, on?: string[]): Place {
-    if (on) on = [...new Set(on)];
-    const known = this.copies(key), ids = this.named(key, this.now(this.read(key))?.steps ?? []), bad = on?.filter(id => !ids.includes(id)) ?? [];
+    const known = this.copies(key), ids = this.named(key, this.now(this.read(key))?.steps ?? []);
+    if (on) on = [...new Set(on.map(spelled))];
+    const bad = on?.filter(id => !ids.includes(id)) ?? [];
     if (bad.length) throw new Error(`${key} has no copy ${bad.join(", ")}. ${ids.length ? `Known: ${ids.join(", ")}.` : "Click one in the game first: that is how copies become known."}`);
     const mine = on ? known.filter(c => on.includes(c.id)) : known, up = mine[0]?.up ?? [0, 1, 0];
-    return { up, ups: Object.fromEntries(mine.filter(c => c.up.join() !== up.join()).map(c => [c.id, c.up])), ...(on && on.length < ids.length ? { on } : {}) };
+    return { up, ups: Object.fromEntries(mine.filter(c => c.up.join() !== up.join()).map(c => [c.id, c.up])), ...(on ? { on } : {}) };
   }
 
   /** The copies that the game showed last, and those that have steps of their own. */
@@ -395,19 +417,23 @@ export class Store {
 
   private get generated() { return join(this.project, ".threert", "edit"); }
   private get givenFile() { return join(this.generated, "given.json"); }
-  /** What other programs were given to work on: the steps, and the files by their hashes. */
-  private given(): { key: string; steps: Step[]; files: string[] }[] {
+  /** What other programs were given to work on, the newest last: the steps, and the asset's own file and those written by
+   *  their hashes. */
+  private given(): { key: string; steps: Step[]; source?: string; files: string[] }[] {
     try { return JSON.parse(readFileSync(this.givenFile, "utf8")); } catch { return []; }
   }
 
   /** The same for somebody who goes on with them in another program. A file that was changed there since is not written
    *  over, and `replace` can tell when one that comes back was made from an older version. */
   handOut(key: string, out: string): { path: string; copies: string[] | "all" }[] {
-    const given = this.given(), known = new Set(given.flatMap(g => g.files)), files = this.finished(key).map(f => ({ ...f, path: join(out, f.name), hash: sha(f.bytes) }));
+    const known = new Set(this.given().flatMap(g => g.files)), files = this.finished(key).map(f => ({ ...f, path: join(out, f.name), hash: sha(f.bytes) }));
     const changed = files.filter(({ path, hash }) => { const there = existsSync(path) ? sha(new Uint8Array(readFileSync(path))) : hash; return there !== hash && !known.has(there); });
     if (changed.length) throw new Error(`${changed.map(f => f.path).join(" and ")} ${changed.length === 1 ? "has" : "have"} been changed since. Nothing was written. Bring that back first, or choose another folder with --out.`);
     for (const { path, bytes } of files) writeWhole(path, bytes);
-    writeWhole(this.givenFile, JSON.stringify([...given, { key, steps: this.get(key).steps, files: files.map(f => f.hash) }].slice(-40)));
+    // Somebody else may have written one since.
+    const mine = { key, steps: this.get(key).steps, source: this.source(key).hash, files: files.map(f => f.hash) };
+    mkdirSync(this.generated, { recursive: true });
+    alone(this.givenFile + ".lock", () => writeWhole(this.givenFile, JSON.stringify([...this.given().filter(g => JSON.stringify(g) !== JSON.stringify(mine)), mine].slice(-40))));
     return files.map(({ path, copies }) => ({ path, copies }));
   }
 

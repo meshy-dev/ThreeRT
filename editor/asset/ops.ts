@@ -566,17 +566,27 @@ export const OPERATIONS: Record<string, Operation> = {
     says: "", where: ["all"], params: {}, file: true,
     run({ body, file, warn }) {
       const shapes = new Map<Limb, Part>(), repainted = new Set<Limb>();
+      // Many programs write a list of colours for the vertices that is white throughout.
+      const plain = (c?: Float32Array) => !c || c.every((v, i) => i % 4 === 3 || v > 0.999);
       for (const taken of partsIn(file!)) {
-        const { part, primitive, look } = taken, limb = body.limbsOf(part).find(l => l.part.primitive === primitive);
-        if (!limb) { warn(`the asset has no part ${part} any more, so that one was left out`); continue; }
+        const { part, primitive, material, look } = taken, limbs = body.limbsOf(part);
+        // The asset may have been exported again since, with its materials in another order.
+        const likely = material === undefined ? limbs : limbs.filter(l => l.part.look.name === material), limb = likely.find(l => l.part.primitive === primitive) ?? (material !== undefined && likely.length === 1 ? likely[0] : undefined);
+        if (!limb) { warn(limbs.length && material !== undefined ? `${part} has other materials in the asset now, so what was taken over for ${material} was left out` : `the asset has no part ${part} any more, so that one was left out`); continue; }
         const shape = rehung(taken, limb.part), keys = limb.part.targets.length;
         // Paint stays on a picture that is another one now. Where there was no picture to paint on, or the whole part had
-        // one colour and has another, the new picture looks as it does in the other program.
-        const anew = !!look?.pictures?.color && (!limb.part.look.textured || !!look.color && !limb.part.color);
+        // one colour and has another, the picture looks as it does in the other program. Without a picture, paint covers
+        // the colours that the game has given to each instance, which no file shows.
+        const anew = limb.part.look.textured ? !!look?.color && plain(limb.part.color) && plain(shape?.color) : !!look?.textured;
         if (shape && shape.targets.length !== keys) warn(`${part} has ${keys || "no"} shape key${keys === 1 ? "" : "s"} in the asset now and had ${shape.targets.length || "none"} when it was taken over, so its shape was left out`);
         else if (shape) shapes.set(limb, anew ? { ...shape, fade: undefined } : shape); else if (taken.shape) warn(`${part} hangs on bones that the asset does not have any more, so its shape was left out`);
-        if (look) body.paint(limb, coat => { coat.look = { ...coat.look, ...look, ...(look.pictures ? { pictures: { ...coat.look.pictures, ...look.pictures } } : {}) }; if (anew) coat.fade = undefined; });
-        if (look?.pictures?.color) repainted.add(limb);
+        if (look) body.paint(limb, coat => {
+          // Another colour alone does not switch a light on that a step before has switched off.
+          const off = look.glow === undefined && !coat.look.emissive.some(v => v > 0) ? { emissive: coat.look.emissive } : {};
+          coat.look = { ...coat.look, ...look, ...off, ...(look.pictures ? { pictures: { ...coat.look.pictures, ...look.pictures } } : {}) };
+          if (anew) coat.fade = undefined;
+        });
+        if (look?.textured) repainted.add(limb);
       }
       if (shapes.size) body.replace(shapes, repainted);
     },

@@ -2,14 +2,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import sharp from "sharp";
-import { GlbWriter, readGLB } from "../asset/glb.ts";
+import { GlbWriter, readGLB, type Gltf, type GltfMaterial } from "../asset/glb.ts";
 import { loadModel, saveModel, type Model, type Part } from "../asset/model.ts";
 import { addParts, partsIn } from "../asset/parts.ts";
 import { allPictures, pictureAt, pictureIn, sameBytes, slots, type Picture, type Slot } from "../asset/pictures.ts";
 import { applyPlan, evaluate, withParts, type Plan } from "../asset/plan.ts";
 import { takeParts } from "../asset/take.ts";
 import { likeness } from "../tool/likeness.ts";
-import { bytesOf, checks, dressed, elsewhere, partsOf, roofed } from "./samples.ts";
+import { bytesOf, checks, dressed, elsewhere, partsOf, roofed, type Paint } from "./samples.ts";
 
 const crate = bytesOf("crate"), part = (m: Model, name: string) => m.parts.find(p => p.name === name)!;
 const red = checks([220, 30, 30], [120, 10, 10]), blue = checks([30, 60, 220], [10, 20, 120]), bumps = checks([128, 128, 255], [148, 128, 240]);
@@ -26,6 +26,9 @@ function taken(bytes: Uint8Array, back: Uint8Array, { only, same, add, before = 
 const has = (p: Part, slot: Slot) => { const from = p.look.pictures?.[slot]; return typeof from === "string" ? pictureAt(from, slot) : from; };
 /** The pictures of a part in a file. */
 const inFile = (bytes: Uint8Array, name: string) => { const glb = readGLB(bytes), p = part(loadModel(bytes), name); return Object.fromEntries(slots.flatMap(s => { const found = pictureIn(glb, p.material, s); return found ? [[s, found as Picture]] : []; })) as Partial<Record<Slot, Picture>>; };
+
+/** The same file with something else in the material of a part. */
+const edited = (bytes: Uint8Array, name: string, change: (m: GltfMaterial, json: Gltf) => void) => { const w = new GlbWriter(readGLB(bytes)); change(w.json.materials![part(loadModel(bytes), name).material], w.json); return w.finish(); };
 
 test("a new picture is taken over alone, and the shape stays the asset's own", () => {
   const { found, model, source, saved, steps } = taken(wooden, dressed(wooden, { Lid: { color: blue } })), lid = part(model, "Lid");
@@ -131,4 +134,48 @@ test("paint over a picture stays a slider when the picture under it is another o
   const off = part(evaluate(source, steps.map((s, i) => i ? s : { ...s, values: { ...s.values, amount: 0 } })).model, "Lid");
   assert.ok(!off.color || off.color.every(v => Math.abs(v - 1) < 1e-6));
   assert.ok(sameBytes((has(off, "color") as Picture).bytes, blue));
+});
+
+/** A lid with a new picture, a note after it, and the file that goes out then. */
+const noted = (color: Paint["color"]) => { const first = taken(wooden, dressed(wooden, { Lid: { color } })), before = applyPlan(first.steps, { add: [{ op: "roughen", part: "Box" }] }, ["Box", "Lid"]); return { ...first, before, out: saveModel(wooden, first.source, evaluate(first.source, before).model) }; };
+
+test("a picture that a step has brought stays when only a number is another one after it", () => {
+  const { name, before, out } = noted(blue), { found, model } = taken(wooden, edited(out, "Lid", m => { m.pbrMetallicRoughness!.roughnessFactor = 0.125; }), { before }), { look } = part(model, "Lid");
+  assert.deepEqual((readGLB(found.file).json.asset as { extras?: { parts?: unknown } }).extras!.parts, [{ part: "Lid", primitive: 0, look: { roughness: 0.125 } }]);
+  assert.deepEqual([look.roughness, look.pictures?.color], [0.125, `${name}/0`]);
+});
+
+test("a tiled picture that a step has brought goes out and comes back as it is", () => {
+  const { before, out } = noted({ bytes: blue, extensions: { KHR_texture_transform: { offset: [0, -1], scale: [2, 2] } } });
+  assert.deepEqual(taken(wooden, out, { before }).found.changed, []);
+});
+
+test("the same picture used in another way is a change, and only what the file says about it", () => {
+  const sampler = { wrapS: 33071, wrapT: 33071 }, rich = dressed(crate, { Box: { color: red }, Lid: { color: { bytes: red, sampler }, bumps, shade: red } }), four = { KHR_texture_transform: { scale: [4, 4] } };
+  const lid = (change: Parameters<typeof edited>[2]) => { const { found, saved } = taken(rich, edited(rich, "Lid", change)); assert.deepEqual(found.warnings, []); return { changed: found.changed, now: inFile(saved(), "Lid") }; };
+  const strong = lid(m => { m.normalTexture!.scale = 0.2; m.occlusionTexture!.strength = 0.5; });
+  assert.deepEqual([strong.changed, strong.now.bumps!.info.scale, strong.now.shade!.info.strength, strong.now.color!.sampler], [["Lid"], 0.2, 0.5, sampler]);
+  const tiled = lid(m => { m.normalTexture!.extensions = four; });
+  assert.deepEqual([tiled.changed, tiled.now.bumps!.info.extensions, tiled.now.color!.info.extensions], [["Lid"], four, undefined]);
+  const again = lid((m, json) => { json.samplers![json.textures![m.pbrMetallicRoughness!.baseColorTexture!.index].sampler!] = { wrapS: 10497, wrapT: 33648 }; });
+  assert.deepEqual([again.changed, again.now.color!.sampler], [["Lid"], { wrapS: 10497, wrapT: 33648 }]);
+  // Many programs leave out how a picture repeats.
+  assert.deepEqual(lid((_, json) => { delete json.samplers; for (const t of json.textures!) delete t.sampler; }).changed, []);
+});
+
+test("paint that somebody has taken off a picture does not go on covering it", () => {
+  const white = (p: Part): Partial<Part> => ({ look: { ...p.look, color: [1, 1, 1] }, ...(p.color ? { color: p.color.map(() => 1) } : {}) }), source = loadModel(wooden);
+  // The whole lid, its upper side, and with a list of colours that is white throughout.
+  for (const [where, listed] of [["all", false], ["top", false], ["all", true]] as const) {
+    const add: Plan["add"] = [{ op: "recolor", color: "#ff0000", part: "Lid", where }], { parts, ...m } = evaluate(source, applyPlan([], { add }, partsOf(source))).model;
+    const file = saveModel(wooden, source, { ...m, parts: parts.map(p => p.name === "Lid" ? { ...p, ...white(listed ? { ...p, color: new Float32Array(p.position.length / 3 * 4) } : p) } : p) }), { found, model } = taken(wooden, file, { add }), { look, color, fade } = part(model, "Lid");
+    assert.deepEqual([found.changed, look.color, !color || color.every(v => v > 0.999), !!fade?.some(v => v > 0)], [["Lid"], [1, 1, 1], true, false], `${where} ${listed}`);
+  }
+});
+
+test("clear areas and a second side that only the file has are said", () => {
+  const said = (change: Parameters<typeof edited>[2]) => taken(wooden, edited(wooden, "Lid", change)).found.warnings.map(w => w.replace(/ in the (file|asset).*/, ""));
+  assert.deepEqual(said(m => { m.alphaMode = "MASK"; m.doubleSided = true; }), ["Lid lets another amount of light through", "Lid can be seen from both sides"]);
+  assert.deepEqual(said(m => { m.alphaMode = "BLEND"; }), ["Lid lets another amount of light through"]);
+  assert.deepEqual(said(m => { m.alphaMode = "OPAQUE"; m.alphaCutoff = 0.2; m.doubleSided = false; }), []);
 });

@@ -71,20 +71,25 @@ const isFile = (path: string) => !!statSync(path, { throwIfNoEntry: false })?.is
 const clone = (from: string, to: string) => { mkdirSync(dirname(to), { recursive: true }); copyFileSync(from, to, constants.COPYFILE_FICLONE); };
 
 export async function buildWeb(options: WebOptions): Promise<WebBuild> {
-  const project = resolve(options.project), out = resolve(options.out);
-  if (!statSync(project, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`There is no folder ${project}.`);
-  if (inside(out, project)) throw new Error(`Choose a folder of its own for the web build, not ${out}: the project is in it.`);
+  const asked = resolve(options.project), out = resolve(options.out);
+  if (!statSync(asked, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`There is no folder ${asked}.`);
+  // Vite and esbuild name files by their real place. What is named through the same link is meant there too, and what
+  // lies beside the link stays there.
+  const project = realpathSync.native(asked), own = (path?: string) => path && resolve(inside(asked, resolve(asked, path)) ? project : asked, relative(asked, resolve(asked, path)));
+  if (inside(out, asked) || inside(out, project)) throw new Error(`Choose a folder of its own for the web build, not ${out}: the project is in it.`);
   if (existsSync(out) && !existsSync(join(out, MARK)) && (!statSync(out).isDirectory() || readdirSync(out).length)) throw new Error(`${out} is there already, and no web build made it. Choose another --out, or empty it.`);
   mkdirSync(dirname(out), { recursive: true });
   // The last build stays in its place until this one has worked.
   const stage = mkdtempSync(join(dirname(out), ".threert-web-"));
   try {
     const { viteProject } = await import(pathToFileURL(join(REPO, "tools/hybrid-vite.ts")).href) as { viteProject(entry: string, base: string): string | undefined };
-    const job: Job = { ...options, project, stage, brought: [] };
+    const job: Job = { ...options, project, entry: own(options.entry), html: own(options.html), assets: own(options.assets), stage, brought: [] };
     const made = viteProject(join(project, "index.html"), project) ? await fromVite(job)
       : options.entry || existsSync(join(project, "threert.json")) ? await fromEntry(job) : await fromPage(job);
     for (const { path, contents } of job.brought) { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, contents); }
     fillIn(stage, made);
+    // Saved edits know one spelling of a file's name, whichever the disk has (spelled() in editor/asset/store.ts).
+    for (const file of walk(stage)) { const from = made.files[file] ?? (made.root ? `${made.root}/${file}` : file), key = from.normalize("NFC"); if (key !== from) made.files[file] = key; }
     writeFileSync(join(stage, MARK), "Made by threert build web. The next build puts another folder in this one's place.\n");
     rmSync(out, { recursive: true, force: true });
     renameSync(stage, out);

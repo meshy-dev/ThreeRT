@@ -162,7 +162,13 @@ test("a renamed asset and a broken edits file are listed with the reason, and th
 });
 
 test("another spelling of the path is the same asset, and a file outside the project is none", async () => {
-  const p = project();
+  const p = project(), typed = "assets/F\u00e4sser.glb";
+  // Some programs save an umlaut as a letter and two dots. The game's source has it as it is typed.
+  cpSync(join(p.dir, "assets/crate.glb"), join(p.dir, typed.normalize("NFD")));
+  writeFileSync(join(p.dir, "back.glb"), elsewhere(bytesOf("crate"), q => q.name === "Lid" ? roofed(q) : undefined));
+  assert.equal((await p.json("replace", typed, "--with", "back.glb")).key, typed);
+  assert.equal((await p.json("undo", "F\u00e4sser")).key, typed);
+  rmSync(join(p.dir, "edits"), { recursive: true });
   await p.ok("apply", "./assets/crate.glb", "--step", '{"op":"flatten"}');
   assert.deepEqual(readdirSync(join(p.dir, "edits")), ["assets-crate.json"]);
   assert.equal((await p.json("show", "crate")).version, 1);

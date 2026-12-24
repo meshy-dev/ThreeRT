@@ -92,6 +92,7 @@ export class LiveEdit {
     // Also one that the game makes around the edited shape of another.
     tracker.onCopy = c => { if (this.states.get(c.asset.key)?.steps.length || [...c.meshes.values()].some(r => { const g = r.deref()?.geometry; return g && tracker.original(g) !== g; })) this.swapper.waiting.add(c); };
     this.swapper.onShape = list => this.reshape(list);
+    this.swapper.saved = key => this.states.get(key)?.steps;
     for (const m of physics) this.colliders.watch(m);
     this.stage.install();
     this.stage.onDraw = scene => this.beforeDraw(scene);

@@ -7,11 +7,12 @@
 // vertex colours needs a new one.
 import * as THREE from "three/webgpu";
 import { aboveBones, unstretched, type Look, type Model, type Part, type Vec3 } from "../asset/model.ts";
-import { SLOTS, type Slot } from "../asset/pictures.ts";
+import { partsIn } from "../asset/parts.ts";
+import { SLOTS, type Pictures, type Slot } from "../asset/pictures.ts";
 import { applies, evaluate, variant, type Result, type Step, type StepCache } from "../asset/plan.ts";
 import { FADE, INSTANCES, NODES, PICTURE, fadeIn, follow, hues, instanceGain, meet, patched, pictureGain } from "./fade.ts";
 import { sphereOf } from "./measure.ts";
-import { FIELDS, Textures } from "./textures.ts";
+import { FIELDS, Textures, type Read } from "./textures.ts";
 import { partId, type Asset, type Copy, type Tracker } from "./track.ts";
 
 type Numbers = Float32Array | Uint8Array | Uint16Array | Uint32Array | Int8Array | Int16Array | Int32Array;
@@ -43,7 +44,7 @@ interface Put {
 }
 interface Built extends Result { key: string; /** The version without its colours. */ shape: string; geometries: Map<string, THREE.BufferGeometry>; used: number }
 /** What one mesh is to look like. */
-interface Dress { mesh: THREE.Mesh; home: Home; built?: Built; geometry: THREE.BufferGeometry; part: Part; was: Part; /** It shows the shape only, like an outline. */ plain?: boolean; /** Its bones are another asset's. */ foreign?: boolean }
+interface Dress { mesh: THREE.Mesh; home: Home; built?: Built; geometry: THREE.BufferGeometry; part: Part; was: Part; /** It shows the shape only, like an outline. */ plain?: boolean; /** Its bones are another asset's. */ foreign?: boolean; /** It has the places on its picture that the game knows. */ stays: boolean }
 /** An edit that is ready to show. `notes`: what this game keeps from showing, in words for the player. `late`: how many
  *  copies there was no time for. */
 export interface Change { asset: Asset; steps: Step[]; warnings: Result["warnings"]; notes: string[]; late: number; show(drawing?: boolean): void; models: Map<Copy, Model> }
@@ -110,7 +111,10 @@ export class Swapper {
   private readonly reads = new WeakMap<object, { version: number; array: Float32Array }>();
   private readonly caches = new Map<string, StepCache>();
   /** Pictures that were not there yet when they or their light were asked for. */
-  private readonly late = new Map<THREE.Texture, Set<Asset>>();
+  private readonly late = new Map<THREE.Texture | Read, Set<Asset>>();
+  /** All pictures of the copies that wait for some of theirs, or that the game has not drawn yet. Nobody wears them, and
+   *  without this they would be freed and read again on every frame. */
+  private readonly held = new Map<Asset, Read[]>();
   private readonly textures = new Textures();
   private readonly ids = new WeakMap<object, number>();
   /** What the last show() left on each mesh. */
@@ -134,10 +138,31 @@ export class Swapper {
   readonly waiting = new Set<Copy>();
   private nextId = 1;
   private uses = 0;
+  /** The list that an earlier session has left for an asset, by its key. */
+  saved: (key: string) => Step[] | undefined = () => undefined;
 
   constructor(tracker: Tracker) {
     this.tracker = tracker;
     tracker.original = g => this.madeFrom.get(g) ?? g;
+    tracker.onFile = asset => this.ahead(asset);
+  }
+
+  /** Has the new pictures of a saved edit read. The game gets the file once they are there: a page that draws only when
+   *  something changes would show the object as it was, for as long as nothing does. Nothing when none is on its way. */
+  private ahead(asset: Asset): Promise<unknown> | undefined {
+    const pictures = this.reading(this.saved(asset.key) ?? []);
+    if (!pictures.length) return;
+    this.held.set(asset, pictures);
+    if (pictures.some(p => p.state === "coming")) return Promise.all(pictures.map(p => p.ready));
+  }
+
+  /** Has the pictures that a list brings along read. The last one for a place is the one that shows there. */
+  private reading(steps: Step[]): Read[] {
+    const last = new Map<string, Pictures>();
+    try {
+      for (const { file, on, except } of steps) for (const { part, primitive, look } of file ? partsIn(file) : []) for (const [slot, from] of Object.entries(look?.pictures ?? {})) last.set([part, primitive, slot, on, except].join("/"), { [slot]: from });
+    } catch { return []; /* Showing the edit says what is wrong with the file. */ }
+    return [...last.values()].flatMap(p => this.textures.read(p));
   }
 
   private id(o: object) { let n = this.ids.get(o); if (!n) this.ids.set(o, n = this.nextId++); return n; }
@@ -258,11 +283,12 @@ export class Swapper {
    *  begin with. `enough`: whether there is no time for another one that has a look of its own. */
   prepareChange(asset: Asset, steps: Step[], first?: Copy, enough = () => false): Change {
     const source = asset.model(), warnings: Result["warnings"] = [], models = new Map<Copy, Model>(), notes = new Set<string>();
-    const plan: Dress[] = [], left = new Map<Copy, string>(), alone: THREE.Mesh[] = [];
+    const plan: Dress[] = [], left = new Map<Copy, string>(), alone: THREE.Mesh[] = [], held: Read[] = [];
     let edited = 0, late = 0, fresh = 0;
     this.changes++;
     for (const copy of first?.asset === asset ? [first, ...asset.copies.filter(c => c !== first)] : asset.copies) {
-      if (this.waiting.has(copy)) continue;
+      // A page may draw it only once, so its pictures have to be there by then.
+      if (this.waiting.has(copy)) { held.push(...this.reading(steps.filter(s => applies(s, copy.id)))); continue; }
       const { model: original, key, shape } = this.model(copy), mine = steps.filter(s => applies(s, copy.id)), version = key + variant(mine, copy.id);
       let built = mine.length ? this.built.get(version) : undefined;
       if (mine.length && !built) {
@@ -273,20 +299,21 @@ export class Swapper {
       }
       if (built) built.used = ++this.uses;
       // The new shape has other places on the picture, so the two go on together.
-      const coming = built?.model.parts.flatMap(p => this.textures.coming(p.look.pictures)) ?? [];
-      for (const t of coming) this.late.set(t, (this.late.get(t) ?? new Set()).add(asset));
-      if (coming.length) { late++; continue; }
+      const pictures = built?.model.parts.flatMap(p => this.textures.read(p.look.pictures)) ?? [], coming = pictures.filter(p => p.state === "coming");
+      for (const p of coming) this.late.set(p, (this.late.get(p) ?? new Set()).add(asset));
+      if (coming.length) { late++; held.push(...pictures); continue; }
       models.set(copy, built?.model ?? original);
+      const news = relaid(mine);
       for (const w of built?.warnings ?? []) if (!warnings.some(o => o.step === w.step && o.message === w.message)) warnings.push(w);
       for (const { id, ref, plain } of [...[...copy.meshes].map(([id, ref]) => ({ id, ref, plain: false })), ...copy.echoes.map(e => ({ ...e, plain: true }))]) {
         const mesh = ref.deref(), i = source.parts.findIndex(p => p.id === id);
         if (!mesh || i < 0) continue;
-        const home = this.home(mesh), was = original.parts[i], part = built?.model.parts[i] ?? was, foreign = this.tracker.foreign(mesh);
+        const home = this.home(mesh), was = original.parts[i], part = built?.model.parts[i] ?? was, foreign = this.tracker.foreign(mesh), stays = ![was.primitive, was.look.name].some(n => news.has(`${was.name}/${n}`));
         let { geometry } = home;
         if (part !== was) {
           const why = this.refusal(mesh, source.parts[i]);
           if (why) { if (!plain) left.set(copy, `${was.name} can't be edited: ${why}.`); alone.push(mesh); continue; }
-          const fade = plain ? undefined : this.fade(asset, mesh, part, was);
+          const fade = plain ? undefined : this.fade(asset, mesh, part, was, stays);
           const key = `${id}/${this.id(home.geometry)}${foreign ? "/foreign" : ""}${fade ?? ""}`;
           geometry = built!.geometries.get(key) ?? this.geometry(home, part, was, foreign, fade);
           if (geometry !== home.geometry) {
@@ -300,9 +327,10 @@ export class Swapper {
           if (broken.length) notes.add(`The picture for ${part.name}'s ${broken.join(" and ")} can't be read here, so it does not show.`);
           edited++;
         }
-        plan.push({ mesh, home, built, geometry, part, was, plain, foreign });
+        plan.push({ mesh, home, built, geometry, part, was, plain, foreign, stays });
       }
     }
+    this.held.set(asset, held);
     // The game may break one crate of ten. The others can still change.
     if (left.size && !edited) {
       // It is tried again when the game has put another shape there, as on a plant that grows.
@@ -346,7 +374,7 @@ export class Swapper {
     // Copies that wait for their turn go on wearing theirs.
     const had = new Set(plan.flatMap(p => this.put.get(p.mesh)?.outfit?.clones ?? [])), planned = new Set(plan.map(p => p.mesh)), kept = new Set<Outfit["clones"]>();
     if (this.shown.get(asset)?.length) this.each((of, mesh, { outfit }) => { if (of === asset && outfit && !planned.has(mesh)) kept.add(outfit.clones); });
-    for (const { mesh, home, built, geometry, part, was, plain, foreign } of plan) {
+    for (const { mesh, home, built, geometry, part, was, plain, foreign, stays } of plan) {
       const { outfit: old, moves, early, again = 0, when = 0 } = this.put.get(mesh) ?? {}, before = mesh.geometry;
       if (before !== geometry) {
         reshape(mesh, geometry);
@@ -354,14 +382,14 @@ export class Swapper {
         if (!sameShape(before, geometry)) reshaped.push({ mesh, before });
       }
       if ((mesh as THREE.SkinnedMesh).isSkinnedMesh && !foreign) { const m = aboveBones(part); growBones(mesh as THREE.SkinnedMesh, m && new THREE.Matrix4().fromArray(m)); }
-      const { base, look } = this.rest(mesh), values = plain ? {} : changes(look, part, was, this.textures);
+      const { base, look } = this.rest(mesh), pictures = plain ? {} : this.textures.on(look, part, was, asset.bytes, stays), values = plain ? {} : changes(look, part, was, pictures);
       let outfit: Outfit | undefined;
       const fresh = !plain && !!part.fade && part.fade !== was.fade, fade = fresh ? hues(mesh, repainted(look, values)) : 0;
       if (!plain && (fade || part.look !== was.look || part.color !== was.color)) {
         // Also a colour that the edit has left as it is: paint is mixed with the one under it, and what is white already may
         // not stay so. No edit is made from the others, and working it out again for each of them would stop the game.
         const names = [...new Set([...Object.keys(values), ...look.color === undefined ? [] : ["color"]])];
-        const key = this.id(base) + lookKey(part, was) + fade + (fade & INSTANCES && NODES ? "/" + mesh.id : "");
+        const key = [this.id(base) + lookKey(part, was) + fade, fade & INSTANCES && NODES ? mesh.id : "", ...Object.values(pictures).map(t => (t as THREE.Texture | null)?.isTexture ? this.id(t!) : "")].join("/");
         outfit = outfits.get(key);
         if (!outfit) {
           // While a slider is dragged, the same materials get one value after another.
@@ -426,7 +454,7 @@ export class Swapper {
         if (put.again <= 20) out.add(asset);
       }
     });
-    for (const [picture, assets] of this.late) if (this.textures.settled(picture) ?? (picture.image as { width?: number } | undefined)?.width) { this.late.delete(picture); for (const a of assets) out.add(a); }
+    for (const [picture, assets] of this.late) if ("state" in picture ? picture.state !== "coming" : (picture.image as { width?: number } | undefined)?.width) { this.late.delete(picture); for (const a of assets) out.add(a); }
     for (const [asset, { shapes, tries }] of this.unfit) if (tries <= 20 && shapes.some(({ ref, geometry }) => { const mesh = ref.deref(); return mesh && mesh.geometry !== geometry; })) out.add(asset);
     return out;
   }
@@ -562,7 +590,7 @@ export class Swapper {
           attribute(name, rgba, a.itemSize, a.normalized, v => as(a, a.itemSize === 4 ? v : v.filter((_: number, i: number) => i % 4 !== 3)));
         } else {
           const i = part.rest.findIndex(r => named(r, name));
-          if (i >= 0 && part.rest[i].array !== was.rest[i].array) attribute(name, part.rest[i].array, a.itemSize, a.normalized && fits(a, part.rest[i].array), v => as(a, v));
+          if (i >= 0 && part.rest[i].array !== was.rest[i].array) attribute(name, part.rest[i].array, a.itemSize, a.normalized && fits(a, part.rest[i].array), v => as(a, v, /^uv/.test(name) && !part.rest[i].integer));
           else if (same) own();
         }
       }
@@ -603,8 +631,8 @@ export class Swapper {
   }
 
   /** What takes the light of the colours that give way on this mesh to 1: the picture's and the instances'. */
-  private fade(asset: Asset, mesh: THREE.Mesh, part: Part, was: Part): [number, number] | undefined {
-    const rest = this.rest(mesh).look, look = repainted(rest, this.textures.on(rest, part, was)), what = part.fade && part.fade !== was.fade ? hues(mesh, look) : 0, map = look.map as THREE.Texture;
+  private fade(asset: Asset, mesh: THREE.Mesh, part: Part, was: Part, stays: boolean): [number, number] | undefined {
+    const rest = this.rest(mesh).look, look = repainted(rest, this.textures.on(rest, part, was, asset.bytes, stays)), what = part.fade && part.fade !== was.fade ? hues(mesh, look) : 0, map = look.map as THREE.Texture;
     if (!what) return undefined;
     const uv = what & PICTURE ? part.rest.findLast(r => named(r, map.channel ? `uv${map.channel}` : "uv"))?.array : undefined;
     const picture = what & PICTURE ? pictureGain(map, uv, part.fade!) : { gain: 1, ready: true };
@@ -616,7 +644,7 @@ export class Swapper {
   tidy(keep = VERSIONS) {
     this.untidy = false;
     for (const m of this.old.splice(0)) m.dispose();
-    const worn = new Set<unknown>();
+    const worn = new Set<unknown>([...this.held.values()].flat());
     this.each((_, __, { outfit }) => { for (const v of Object.values(outfit?.values ?? {})) worn.add(v); });
     this.textures.tidy(worn);
     if (this.built.size <= keep) return;
@@ -765,8 +793,12 @@ function lookOf(m: AnyMaterial, file: Look): Look {
   return Object.keys(look).every(k => look[k as keyof Look] === file[k as keyof Look]) ? file : look;
 }
 
+/** The parts that have come from another program with a new picture and new places on it. How the game has laid the old
+ *  picture out has nothing to do with those. */
+const relaid = (steps: Step[]) => new Set(steps.flatMap(s => s.file ? partsIn(s.file) : []).filter(t => t.shape && t.look?.textured).map(t => `${t.part}/${t.material ?? t.primitive}`));
+
 /** The values that an edited part needs on a material, as far as it has them. */
-function changes(material: AnyMaterial, part: Part, was: Part, textures: Textures): Record<string, unknown> {
+function changes(material: AnyMaterial, part: Part, was: Part, pictures: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {}, { look } = part, old = was.look, differ = (a: number[], b: number[]) => a.some((v, i) => v !== b[i]);
   if (differ(look.color, old.color)) out.color = new THREE.Color().setRGB(...look.color, THREE.LinearSRGBColorSpace);
   if (look.roughness !== old.roughness) out.roughness = look.roughness;
@@ -774,7 +806,7 @@ function changes(material: AnyMaterial, part: Part, was: Part, textures: Texture
   if (differ(look.emissive, old.emissive)) out.emissive = new THREE.Color().setRGB(...look.emissive, THREE.LinearSRGBColorSpace);
   if (look.glow !== old.glow) out.emissiveIntensity = look.glow;
   if (part.color && part.color !== was.color && !material.vertexColors) out.vertexColors = true;
-  Object.assign(out, textures.on(material, part, was));
+  Object.assign(out, pictures);
   for (const name of Object.keys(out)) if (material[name] === undefined) delete out[name];
   return out;
 }
@@ -829,15 +861,17 @@ function lookKey(part: Part, was: Part): string {
 
 /** Whether an attribute's number format has room for these values. A picture that repeats has places beyond 0 to 1. */
 const fits = ({ array, normalized }: THREE.BufferAttribute, values: Float32Array) => !normalized || array instanceof Float32Array || values.every(v => v <= 1.001 && v >= (array instanceof Int8Array || array instanceof Int16Array ? -1.001 : -1e-3));
-/** Values in the number format of an existing attribute, if they fit. */
-function as(like: THREE.BufferAttribute, values: Float32Array): Numbers {
+/** Values in the number format of an existing attribute, if they fit. `places`: on a picture, from another program. A file
+ *  can count those in whole numbers and have the material scale them, and new ones from 0 to 1 would all end up in its
+ *  corners. Those that an operation puts between the old ones can be rounded, and nothing has to compile. */
+function as(like: THREE.BufferAttribute, values: Float32Array, places = false): Numbers {
   const Kind = like.array.constructor as { new(n: number): Numbers; name: string };
   if (Kind as unknown === Float32Array || !fits(like, values)) return values;
   // Half floats round by themselves.
   if (/^Float/.test(Kind.name)) { const out = new Kind(values.length); out.set(values); return out; }
   const out = new Kind(values.length), top = out instanceof Uint8Array || (out as unknown) instanceof Uint8ClampedArray ? 255 : out instanceof Uint16Array ? 65535 : out instanceof Int8Array ? 127 : out instanceof Int16Array ? 32767 : 1;
   for (let i = 0; i < values.length; i++) out[i] = Math.round(like.normalized ? values[i] * top : values[i]);
-  return out;
+  return places && !like.normalized && values.some((v, i) => Math.abs(v - out[i]) > 1e-3) ? values : out;
 }
 
 function transform(p: Float32Array, m: THREE.Matrix4, size: number): Float32Array {

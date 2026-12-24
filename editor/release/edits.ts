@@ -75,7 +75,7 @@ export async function editsFile(project: string, entry: string, { base = project
   }
   // Vite has its public folder at the start of the site, and the physics library already inside what it makes: another
   // copy of that one would hear nothing of the game's colliders.
-  const real = (path: string) => existsSync(path) ? realpathSync(path) : resolve(path), way = (a: string, b: string) => relative(real(a), real(b)).split(sep).join("/");
+  const real = (path: string) => existsSync(path) ? realpathSync(path) : resolve(path), way = (a: string, b: string) => relative(real(a), real(b)).split(sep).join("/").normalize("NFC");
   const root = vite.publicDir ? way(project, vite.publicDir) : "", kept = beside && way(project, beside) + "/", files: Record<string, string> = {};
   for (const { key } of assets) {
     if (kept && key.startsWith(kept)) files[way(base, join(project, key))] = key;
