@@ -19,10 +19,7 @@ impl Preview<'_> {
 
     fn grab_pointer(&self) -> Result<(), Box<dyn std::error::Error>> {
         let window = self.window.as_ref().ok_or("missing window")?;
-        let focused = window.has_focus();
-        #[cfg(target_os = "windows")]
-        let focused = focused || self.hud.foreground();
-        if !focused {
+        if !self.has_focus() {
             return Err("window is not focused".into());
         }
         // Move focus out of WebView2 first. Win32 applies ClipCursor to

@@ -99,7 +99,7 @@ test("PointerLockControls waits for the native grab, then sees device motion onc
 });
 
 test("a HUD button can lock the canvas, which receives clicks and wheel until Escape or blur", async () => {
-  const { doc, api, sys } = guest();
+  const { g, doc, api, sys } = guest();
   doc.body.innerHTML = "<canvas></canvas><button>Play</button>";
   const canvas = api.bindWindow();
   const button = doc.querySelector("button");
@@ -124,8 +124,8 @@ test("a HUD button can lock the canvas, which receives clicks and wheel until Es
     sys.hudEvent({ ...click, event: "wheel", init: { deltaY: 40 } });
     if (reason === "Escape") sys.pointerLockChanged(false);
     if (reason === "blur") {
-      sys.hudEvent({ type: "blur" });
-      sys.hudEvent({ type: "focus", window: true });
+      g.__rt.windowEvent("blur");
+      g.__rt.windowEvent("focus");
     }
     if (reason === "removed") {
       canvas.remove();
