@@ -74,6 +74,7 @@ export interface MacApp {
   icon?: string;
   frameworks?: string[];
   plist?: Record<string, unknown>;
+  /** A property list to sign with instead of the kit's (macos/Widget/Widget.entitlements). Keep its allow-jit: without it JavaScript is only interpreted. */
   entitlements?: string;
   /** A signing identity; without one it is signed for this Mac only. */
   identity?: string;
@@ -105,7 +106,7 @@ export function macApp(a: MacApp): string {
   writeFileSync(json, JSON.stringify(plist));
   execFileSync("plutil", ["-convert", "xml1", json, "-o", join(contents, "Info.plist")]);
   writeFileSync(join(contents, "PkgInfo"), "APPL????");
-  run("its signature", "codesign", ["--force", "--sign", a.identity ?? "-", ...(a.identity ? ["--options", "runtime", "--timestamp"] : ["--timestamp=none"]), ...(a.entitlements ? ["--entitlements", a.entitlements] : []), app]);
+  run("its signature", "codesign", ["--force", "--sign", a.identity ?? "-", ...(a.identity ? ["--options", "runtime", "--timestamp"] : ["--timestamp=none"]), "--entitlements", a.entitlements ?? join(KIT, "../Widget.entitlements"), app]);
   return app;
 }
 

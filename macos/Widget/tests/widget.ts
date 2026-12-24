@@ -17,6 +17,8 @@ const behind = argv.includes("--behind-lock") && locked(), env: Record<string, s
 if (!await free(argv.includes("--wait") ? +argv[argv.indexOf("--wait") + 1] : 0, behind)) { console.log("somebody uses this Mac, or it is locked; nothing was opened"); process.exit(9); }
 
 const app = (p: string, name: string) => join(p, "build/macos", `${name}.app`);
+// Without this JavaScriptCore only interprets (macos/Widget/Widget.entitlements).
+assert.match(execFileSync("codesign", ["-d", "--entitlements", "-", "--xml", app(projects.page, "Widget Test")], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }), /allow-jit/);
 async function part(name: string, r: Run, f: (r: Run) => Promise<void>) {
   const t = Date.now();
   try { await f(r); console.log(`✓ ${name} · ${((Date.now() - t) / 1000).toFixed(1)} s`); }
