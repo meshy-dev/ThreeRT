@@ -45,10 +45,11 @@ export function installSheets(doc: any, { read, changed }: SheetHost) {
     files.set(url, file);
     return file;
   }
+  const isCSS = (el: Element) => /^(?:text\/css)?$/i.test(el.getAttribute("type") ?? "");
   /** The address of a link to a sheet that is in use. */
   function address(el: Element) {
     const href = el.getAttribute("href")?.trim();
-    if (!href || el.hasAttribute("disabled") || !el.matches(SHEETS) || !URL.canParse(href, doc.baseURI)) return;
+    if (!href || el.hasAttribute("disabled") || !el.matches(SHEETS) || !isCSS(el) || !URL.canParse(href, doc.baseURI)) return;
     return new URL(href, doc.baseURI);
   }
 
@@ -57,7 +58,7 @@ export function installSheets(doc: any, { read, changed }: SheetHost) {
     if (!el.isConnected) return null;
     let key: string | File, text: () => string | null, href: string | null = null;
     if (el.localName === "style") {
-      if (!/^(?:text\/css)?$/i.test(el.getAttribute("type") ?? "")) return null;
+      if (!isCSS(el)) return null;
       const css = key = el.textContent ?? "";
       text = () => css;
     } else {
@@ -84,8 +85,8 @@ export function installSheets(doc: any, { read, changed }: SheetHost) {
     return sheet && (sheet._version || sheet.disabled || sheet._media !== undefined) ? sheet : undefined;
   }
 
-  /** What each link last named. */
-  const asked = new WeakMap<Element, { names: string }>();
+  /** The last load of each link. */
+  const loads = new WeakMap<Element, object>();
   const kindsOf = ["style", "link"].map((tag) => Object.getPrototypeOf(doc.createElement(tag)));
   let mirroring = false;
   for (const proto of kindsOf) {
@@ -120,15 +121,16 @@ export function installSheets(doc: any, { read, changed }: SheetHost) {
   Object.defineProperty(doc, "styleSheets", { configurable: true, enumerable: true, get: () => styleSheets });
 
   return {
-    /** A link has come into the page (`entered`), or its attributes have changed. `then` learns whether what it names
-     * is there, unless the link has left or names something else by then. */
-    linked(el: Element, entered: boolean, then: (ok: boolean) => void) {
-      const url = address(el), names = `${!!url} ${el.getAttribute("href")}`;
-      if (!entered && asked.get(el)?.names === names) return;
-      const now = { names };
-      asked.set(el, now);
-      const tell = (ok: boolean) => { if (asked.get(el) === now && el.isConnected) then(ok); };
-      if (!url || !read && !g.fetch) { queueMicrotask(() => tell(true)); return; }
+    /** A link has come into the page, or its attributes have changed. `then` learns whether what it names is there,
+     * unless the link has left or has begun again by then. */
+    linked(el: Element, then: (ok: boolean) => void) {
+      const url = address(el), now = {};
+      loads.set(el, now);
+      const tell = (ok: boolean) => { if (loads.get(el) === now && el.isConnected) then(ok); };
+      // (A preload is only told of. A link of another kind, such as an icon, says nothing.)
+      const early = !url && el.hasAttribute("href") && /(?:^|\s)(?:preload|modulepreload|prefetch)(?:\s|$)/i.test(el.getAttribute("rel") ?? "");
+      if (early || url && !read && !g.fetch) queueMicrotask(() => tell(true));
+      if (!url || !read && !g.fetch) return;
       // (Another link to a file that was missing looks for it again.)
       if (files.get(url.href)?.css === null) files.delete(url.href);
       const file = load(url.href);

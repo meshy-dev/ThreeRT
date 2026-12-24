@@ -246,28 +246,27 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
   if(optimize)cacheInlineText(doc,element);
   const he=g.HTMLElement.prototype;
   const lp=Object.getPrototypeOf(doc.createElement('link'));
-  // A link says how it went when it comes into the page, and when it is given something else to load.
-  const notifyLink=(el:any,entered=true)=>{
-    if(el?.localName==='link'&&el.isConnected&&el.getAttribute('href'))
-      styles.linked(el,entered,ok=>el.dispatchEvent(new Event(ok?'load':'error')));
+  // A link loads when it comes into the page or moves in it, and when it is given something else to load.
+  const notifyLink=(el:any)=>{
+    if(el.isConnected)styles.linked(el,ok=>el.dispatchEvent(new Event(ok?'load':'error')));
   };
   installReflection(doc);
   for(const name of ['setAttribute','removeAttribute','toggleAttribute']){
     const own=lp[name];
     set(lp,name,{value(this:any,...said:any[]){
+      const before=this.getAttribute(said[0]);
       const result=own.apply(this,said);
-      if(/^(?:href|rel|disabled)$/i.test(said[0]))notifyLink(this,false);
+      if(/^(?:href|rel|type|disabled)$/i.test(said[0])&&this.getAttribute(said[0])!==before)notifyLink(this);
       return result;
     }});
   }
   for(const fn of ['appendChild','insertBefore'] as const){
     const orig=both[fn];
     if(typeof orig==='function')both[fn]=function(this:any,...args:any[]){
+      // (Looked for before: a fragment is empty once it has been put in.)
+      const child=args[0],links=child?.localName==='link'?[child]:child?.firstElementChild?Array.from(child.getElementsByTagName('link')):[];
       const res=orig.apply(this,args);
-      const child=args[0];
-      if(child?.localName==='link')notifyLink(child);
-      else if((this===doc.head||child?.nodeType===11)&&child?.querySelectorAll)
-        for(const l of child.querySelectorAll('link[href]'))notifyLink(l);
+      links.forEach(notifyLink);
       return res;
     };
   }

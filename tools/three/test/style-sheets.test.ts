@@ -201,6 +201,21 @@ test("a link tells of what it names now, each time that is something else", asyn
   link.setAttribute("href", "c.css");
   link.remove();
   assert.deepEqual(await answer("/c.css"), [], "it has left");
+  // Each time it is put somewhere or another value is set, it loads again. Where it names no sheet in use, it is silent.
+  const after = async (change: () => void) => { change(); await turn(); await turn(); return told.splice(0).length; };
+  const box = doc.createElement("div"), many = doc.createDocumentFragment();
+  many.append(link);
+  assert.equal(await after(() => box.append(many)), 0);
+  assert.equal(await after(() => doc.body.append(box)), 1);
+  assert.equal(await after(() => doc.body.prepend(box)), 1);
+  assert.equal(await after(() => { link.removeAttribute("href"); }), 0);
+  assert.equal(await after(() => { link.href = "c.css"; }), 1);
+  assert.equal(await after(() => { link.disabled = true; }), 0);
+  assert.equal(await after(() => { link.disabled = false; }), 1);
+  assert.equal(await after(() => { link.type = "text/less"; }), 0);
+  assert.equal(link.sheet, null);
+  assert.equal(await after(() => { link.removeAttribute("type"); }), 1);
+  assert.equal(await after(() => { link.rel = "icon"; }), 0);
   // (A page that does not want to wait for a sheet turns a preload into one.)
   Object.assign(link, { rel: "preload", href: "d.css" });
   doc.head.append(link);
