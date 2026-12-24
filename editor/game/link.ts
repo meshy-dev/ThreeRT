@@ -1,6 +1,6 @@
-// The line between the game and the tool that started it. The desktop host has no network: the game talks through its
-// log, and the tool answers with small numbered files that the game looks for on every frame. A page talks to the server
-// that it came from.
+// The line between the game and the tool that started it. On the desktop host the game talks through its log,
+// and the tool answers with small numbered files that the game looks for on every frame, so nothing of it goes through
+// the network, which is the game's. A page talks to the server that it came from.
 import { realNow, realTimeout } from "./clock.ts";
 import { LINE, messageFile, type ToGame, type ToTool } from "./messages.ts";
 

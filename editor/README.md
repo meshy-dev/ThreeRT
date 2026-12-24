@@ -267,7 +267,8 @@ node editor/test/notes.eval.ts          # what the real model makes of some note
 - What a game works out from its camera stays as it was for the game's view while you look around: parts of the world it
   has left out, levels of detail, and pictures turned towards the camera by code.
 - `import()` and `Promise` are not part of the game's clock. Work that was under way at the pause, such as a file being
-  loaded or a shader compiling, ends during the pause, and the game's code after its `await` runs then.
+  loaded or a shader compiling, ends during the pause, and the game's code after its `await` runs then. What a server
+  sends over a `WebSocket` reaches the game during the pause too.
 - A game that takes its timers or clock out of `window`, or uses another name for `window` (`const { setTimeout } =
   window`, `const w = window`), keeps those running during a pause.
 - CSS animations go on during a pause. The desktop host plays no sound, so nothing has been done about sound.

@@ -5,6 +5,7 @@ import { PLANNED } from "../asset/plan.ts";
 import { everywhere } from "./samples.ts";
 const look = ["recolor", "shade", "finish", "cover", "glow"];
 everywhere(look);
-test("every operation is tested in one of the two files", () => {
-  assert.deepEqual([...PLANNED].sort(), ["flatten", "scale", "taper", "roughen", "smooth", "round", "push", "lean", "twist", ...look].sort());
+// What moves is an object of the scene and no asset: place.test.ts.
+test("every operation is tested here, in ops-shape.test.ts or in place.test.ts", () => {
+  assert.deepEqual([...PLANNED].sort(), ["flatten", "scale", "taper", "roughen", "smooth", "round", "push", "lean", "twist", "move", ...look].sort());
 });
