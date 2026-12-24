@@ -31,9 +31,9 @@ fn groupRayPhases(thread: vec3u, size: vec2u) -> vec3u {
 // A rough lobe changes slowly across the picture, and the diffuse rays sample
 // it too. With accumulated history it needs a quarter of the rays, as many as
 // a grid at half the size has. Smooth lobes keep all of theirs.
-export const reflectionLimitWGSL = /* wgsl */ `
+export const reflectionLimitWGSL = (probes = false) => /* wgsl */ `
 fn reflectionLimit(count: u32, width: f32) -> u32 {
-  if (params.bounce.x == 0.0 || params.history.z <= 0.0) { return count; }
+${probes ? "  if (width >= 0.4) { return 0u; }" : "  if (params.bounce.x == 0.0 || params.history.z <= 0.0) { return count; }"}
   return u32(ceil(f32(count) * mix(1.0, 0.25, saturate((width - 0.3) * 10.0))));
 }
 `;

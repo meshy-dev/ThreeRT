@@ -1308,6 +1308,7 @@ if (!log.includes("hardware ray queries: true")) {
       "mirror reprojection lost detail, ghosted or became unstable");
   }
   await runFixture("radiance", /radiance checks passed/);
+  await runFixture("probes", /probes checks passed/);
   await runFixture("reconstruction", /reconstruction checks passed/);
   await runFixture("ray-grid", /ray grid checks passed/);
   equivalent("grid-1-1", "grid-1-0.5");
