@@ -6,6 +6,7 @@ import { emptyStats, planSampling, rayTracingOptions, viewUpscaler } from "../sr
 import { Reconstruction, type ReconstructionAPI } from "../src/hybrid-reconstruction.ts";
 import { normalTarget, surfaceLayout } from "../src/hybrid-gbuffer.ts";
 import { TemporalFilter } from "../src/hybrid-temporal.ts";
+import type { RenderGraph } from "../src/hybrid-graph.ts";
 import { ViewBudget, ViewTimer, primarySize } from "../src/hybrid-resolution.ts";
 
 test("screen percentage rounds odd dimensions up and observes an absolute pixel ceiling", () => {
@@ -115,7 +116,7 @@ test("missing GPU timestamps preserve both successful reconstruction and real fa
   };
   const gbuffer = normalTarget();
   for (const denoiser of ["off", "oidn"] as const) {
-    const pass = new Reconstruction(renderer, {} as GPUDevice, native, () => ({} as GPUTexture),
+    const pass = new Reconstruction(renderer, {} as RenderGraph, native, () => ({} as GPUTexture),
       { targetFps: 60, upscaler: "fsr", renderScale: 0.5, denoiser });
     const stats = emptyStats();
     pass.render(pass.plan(camera, stats), camera, undefined, [], stats, () => gbuffer, false);
@@ -151,7 +152,7 @@ test("a budget step transfers valid history but cuts and output resizes restart 
     },
   };
   const gbuffer = normalTarget();
-  const pass = new Reconstruction(renderer, {} as GPUDevice, native, () => ({} as GPUTexture),
+  const pass = new Reconstruction(renderer, {} as RenderGraph, native, () => ({} as GPUTexture),
     {targetFps:60,upscaler:"fsr",renderScale:0.75});
   const temporal = new TemporalFilter({} as GPUDevice, 12);
   const stats = emptyStats();
@@ -269,14 +270,14 @@ test("a joint provider that gives up leaves the view moving but no light to blen
   const renderer = {
     autoClear: true, autoClearColor: true, autoClearDepth: true, coordinateSystem: camera.coordinateSystem,
     getRenderTarget: () => null, getMRT: () => null, getDrawingBufferSize: () => new THREE.Vector2(640, 400),
-    setRenderTarget() {}, initTexture() {}, render() {},
+    setRenderTarget() {}, initTexture() {}, render() {}, info: { frame: 1 },
   } as unknown as THREE.WebGPURenderer;
   let status: ReturnType<ReconstructionAPI["reconstruct"]> = { method: "dlss-rr", reason: null, input: [320, 200] };
   const native: ReconstructionAPI = {
     hasOidn: false, denoiseHdr: () => false, prepareReconstruction: () => status, reconstruct: () => status,
   };
   const gbuffer = normalTarget();
-  const pass = new Reconstruction(renderer, {} as GPUDevice, native, () => ({} as GPUTexture), { denoiser: "dlss-rr" });
+  const pass = new Reconstruction(renderer, {} as RenderGraph, native, () => ({} as GPUTexture), { denoiser: "dlss-rr" });
   // Our own upscale needs a real device.
   Object.assign(pass, { upscale: { resolve() {}, dispose() {} } });
   const temporal = new TemporalFilter({} as GPUDevice, 12);
@@ -323,7 +324,7 @@ test("joint denoisers receive the shading lobe independently of geometry and mot
         return status;
       },
     };
-    const pass = new Reconstruction(renderer, {} as GPUDevice, native, t => t as unknown as GPUTexture,
+    const pass = new Reconstruction(renderer, {} as RenderGraph, native, t => t as unknown as GPUTexture,
       { upscaler: "dlss", denoiser: method === "dlss" ? "dlss-rr" : method });
     // The provider may negotiate ordinary upscaling after the scene was collected.
     assert.ok(pass.wantsMaterial);

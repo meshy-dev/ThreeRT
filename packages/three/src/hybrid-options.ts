@@ -220,6 +220,10 @@ export interface HybridStats {
   reflectionHistory: boolean;
   /** Only populated for a requested color shortcut. The hardware path remains available. */
   reflectionHistoryReason: "medium" | "previous-medium" | "history-reset" | "missing-color" | null;
+  /** Whether the options of these names are in use. Each needs more than its switch. */
+  interleavedAO: boolean;
+  interleavedGI: boolean;
+  cutoutPass: boolean;
   lights: number;
   instances: number;
   skippedMeshes: number;
@@ -364,6 +368,9 @@ export const emptyStats = (): HybridStats => ({
   reflectionGuideReason: null,
   reflectionHistory: false,
   reflectionHistoryReason: null,
+  interleavedAO: false,
+  interleavedGI: false,
+  cutoutPass: false,
   lights: 0,
   instances: 0,
   skippedMeshes: 0,

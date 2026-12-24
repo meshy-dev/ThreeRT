@@ -85,10 +85,12 @@ test("reflection history uses the current parity across display filtering, regri
   const filter = new TemporalFilter(device, 12);
   const camera = new T.PerspectiveCamera();
   const scene = new T.Scene();
-  let frame = 0;
-  function draw(w: number, h: number) {
+  let frame = 0, age = 0;
+  function draw(w: number, h: number, source?: string) {
     const outputs = [texture(w,h,"rgba8unorm"),texture(w,h,"rgba16float"),texture(w,h,"rgba16float")];
-    filter.prepare(new Float32Array(152),scene,camera,null,[]);
+    const params = new Float32Array(152);
+    filter.prepare(params,scene,camera,null,[],undefined,false,undefined,directPlan,source);
+    age = params[145];
     graph.beginRecording(++frame);
     const handles = outputs.map((output, i) => graph.import("output " + i, output));
     const motion = filter.reproject(graph, reproject, {}, handles);
@@ -121,6 +123,16 @@ test("reflection history uses the current parity across display filtering, regri
   assert.equal(moments.entries[0],next.newMoments);
   assert.equal(moments.entries[1].format,"r32uint");
   assert.equal(draw(39,25).oldMoments,moments.entries[1]);
+  assert.equal(age,1);
+  // Light from probes is no history for light from rays, and the surfaces go on.
+  const kept = draw(39,25), switched = draw(39,25,"probes");
+  assert.equal(age,0);
+  assert.equal(filter.hasPreviousView,true);
+  assert.notEqual(switched.previousSpecular,kept.previousSpecular);
+  assert.equal(switched.velocity,kept.velocity);
+  assert.notEqual(switched.oldMoments,kept.newMoments);
+  draw(39,25,"probes");
+  assert.equal(age,1);
   filter.reset();
   filter.resize(27,17,true);
   assert.equal(commands.length,0);

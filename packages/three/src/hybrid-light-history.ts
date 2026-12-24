@@ -158,9 +158,17 @@ export class LightHistory {
           this.source(light, this.extra, 0, 4, 12, radius);
         }
       }
+      const { extra } = this;
       if (light instanceof T.HemisphereLight) {
-        const g = light.groundColor;
-        this.vector(g.r*k, g.g*k, g.b*k, 0.05, 0.45);
+        (this.writer ??= new LightWriter()).sky(light, extra);
+        this.vector(extra[8], extra[9], extra[10], 0.05, 0.45);
+        this.vector(extra[0], extra[1], extra[2], 0.35);
+      } else if (light instanceof T.RectAreaLight) {
+        (this.writer ??= new LightWriter()).area(light, extra);
+        const dark = Math.hypot(extra[4], extra[5], extra[6]) < 0.05;
+        this.vector(extra[0], extra[1], extra[2], dark ? Infinity : 4);
+        // Half of the width and of the height tell the size, the direction and the roll.
+        for (const at of [8, 12]) this.vector(extra[at], extra[at+1], extra[at+2], dark ? Infinity : 0.005, 0.45);
       }
     }
     if (before !== this.cursor) this.cut = true;

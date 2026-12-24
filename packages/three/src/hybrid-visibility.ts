@@ -20,42 +20,24 @@ import { counterWGSL, type RayProbe } from "./hybrid-counters.ts";
 import { planRayGrid, type RayGrid } from "./hybrid-options.ts";
 import { cutoutStartWGSL, findCutoutsWGSL, requestCutoutsWGSL } from "./hybrid-cutouts.ts";
 import { occlusionWGSL } from "./hybrid-occlusion.ts";
-import { groupedPhasesWGSL, interleavedPhaseWGSL, reflectionLimitWGSL, samplingWGSL, type RaySampling } from "./hybrid-sampling.ts";
+import { groupedPhasesWGSL, interleavedPhaseWGSL, reflectionLimitWGSL, samplingWGSL } from "./hybrid-sampling.ts";
 import { decodeMotion, temporalWGSL } from "./hybrid-temporal.ts";
 import type { ReflectionMode } from "./hybrid-reflections.ts";
+import type { VisibilityVariant } from "./hybrid-variant.ts";
 
 // Additional lights each take five uniform vectors and one RGB layer.
 export { extraShadowCapacity };
 export const extraShadowStride = 20;
 
-export interface VisibilityOptions {
+export interface VisibilityOptions extends Partial<VisibilityVariant> {
+  /** Shading of the secondary hits. */
   bounce?: string;
-  emitterFeedback?: boolean;
   coverage?: string;
   temporal?: boolean;
-  reflectionDenoising?: boolean;
-  filterIrradiance?: boolean;
   grid?: RayGrid;
-  filterFull?: boolean;
   reflection?: ReflectionMode;
-  sampling?: RaySampling;
   radianceLibrary?: string;
   counters?: Pick<RayProbe, "sampling">;
-  colored?: boolean;
-  tinted?: boolean;
-  origins?: boolean;
-  deformed?: boolean;
-  guide?: boolean;
-  probes?: boolean;
-  split?: boolean;
-  materialBinning?: boolean;
-  extraShadows?: boolean;
-  scattering?: boolean;
-  thinReflections?: boolean;
-  coverageRepair?: boolean;
-  interleavedAO?: boolean;
-  /** The interleaved ray also brings light back. */
-  interleavedGI?: boolean;
   /** The two halves of a view whose cut-outs are tested in a pass of their own. */
   cutouts?: "find" | "test";
 }

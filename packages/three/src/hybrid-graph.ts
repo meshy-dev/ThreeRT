@@ -1,5 +1,5 @@
 /// <reference types="@webgpu/types" />
-import type { Bindable, Kernel } from "./hybrid-shader.ts";
+import type { Bindable, Blit, Kernel, Program } from "./hybrid-shader.ts";
 
 // The passes of a frame. They are recorded again for every frame, each with the resources it reads and writes, and run
 // in that order. A pass whose results nobody needs is left out, and a texture that only this graph uses exists from its
@@ -17,7 +17,7 @@ export interface TextureDescriptor {
   format: GPUTextureFormat;
 }
 type Resource = GPUTexture | GPUBuffer;
-/** What a kernel can bind, by the names in its shader. The graph follows only the handles. */
+/** What a program can bind, by the names in its shader. The graph follows only the handles. */
 export type Resources = Record<string, Handle | Bindable | undefined>;
 
 /** A resource in one recording. Import or create it again in the next. */
@@ -46,7 +46,7 @@ export class Handle<R extends Resource = Resource> {
   }
 }
 
-type Commands = { compute: GPUComputePassEncoder } | { encoder: GPUCommandEncoder };
+type Commands = { compute: GPUComputePassEncoder } | { raster: GPURenderPassEncoder } | { encoder: GPUCommandEncoder };
 interface Use {
   handle: Handle;
   access: Access;
@@ -56,7 +56,8 @@ interface Use {
 }
 interface Pass {
   name: string;
-  compute: boolean;
+  kind: "compute" | "raster" | "unsafe";
+  attachments: { handle: Handle<GPUTexture>; access: Access }[];
   culling: boolean;
   uses: Use[];
   run?: (commands: never) => void;
@@ -77,6 +78,14 @@ export class PassBuilder<C extends Commands> {
   useTexture(handle: Handle<GPUTexture>, access: Access = Access.read) {
     this.use(handle, access, (access & Access.read ? GPUTextureUsage.TEXTURE_BINDING : 0) |
       (access & Access.write ? GPUTextureUsage.STORAGE_BINDING : 0));
+    return this;
+  }
+
+  /** A target of a raster pass. Without `discard` it starts with what it had. */
+  setRenderAttachment(handle: Handle<GPUTexture>, index: number, access: Access = Access.write) {
+    if (this.pass.kind !== "raster") throw new Error(`Pass "${this.pass.name}" is not a raster pass`);
+    this.use(handle, access, GPUTextureUsage.RENDER_ATTACHMENT);
+    this.pass.attachments[index] = { handle, access };
     return this;
   }
 
@@ -117,7 +126,7 @@ interface Pooled { texture: GPUTexture; order: number; used: number }
 interface Bound { resources: Bindable[]; versions: (number | undefined)[]; group: GPUBindGroup; used: number }
 
 export class RenderGraph {
-  private readonly device: GPUDevice;
+  readonly device: GPUDevice;
   private passes: Pass[] = [];
   private recording = 0;
   private frame = 0;
@@ -125,7 +134,7 @@ export class RenderGraph {
   private readonly pool = new Map<string, Pooled[]>();
   private readonly taken = new Map<Handle, { key: string; entry: Pooled }>();
   private created = 0;
-  private readonly groups = new Map<Kernel, Bound[]>();
+  private readonly groups = new Map<Program, Bound[]>();
 
   constructor(device: GPUDevice) {
     this.device = device;
@@ -149,12 +158,16 @@ export class RenderGraph {
   }
 
   addComputePass(name: string) {
-    return this.add<{ compute: GPUComputePassEncoder }>(name, true);
+    return this.add<{ compute: GPUComputePassEncoder }>(name, "compute");
+  }
+
+  addRasterPass(name: string) {
+    return this.add<{ raster: GPURenderPassEncoder }>(name, "raster");
   }
 
   /** For copies, clears and code with passes of its own. */
   addUnsafePass(name: string) {
-    return this.add<{ encoder: GPUCommandEncoder }>(name, false);
+    return this.add<{ encoder: GPUCommandEncoder }>(name, "unsafe");
   }
 
   /** One dispatch of a kernel, which takes the resources that it names. */
@@ -164,6 +177,17 @@ export class RenderGraph {
 
   addDispatchIndirect(kernel: Kernel, resources: Resources, size: Handle<GPUBuffer>, offset = 0) {
     return this.addKernel(kernel, resources, compute => compute.dispatchWorkgroupsIndirect(size.resource!, offset)).useBuffer(size);
+  }
+
+  /** Replaces all of the targets. */
+  addBlit(blit: Blit, resources: Resources, ...targets: Handle<GPUTexture>[]) {
+    const builder = this.addRasterPass(blit.label), bound = this.use(builder, blit, resources);
+    targets.forEach((target, i) => builder.setRenderAttachment(target, i, Access.writeAll));
+    return builder.setRenderFunc(({ raster }) => {
+      raster.setPipeline(blit.pipeline(this.device));
+      raster.setBindGroup(0, this.group(blit, bound()));
+      raster.draw(3);
+    });
   }
 
   addClear(buffer: Handle<GPUBuffer>, offset?: number, size?: number) {
@@ -202,9 +226,9 @@ export class RenderGraph {
     this.groups.clear();
   }
 
-  private add<C extends Commands>(name: string, compute: boolean) {
+  private add<C extends Commands>(name: string, kind: Pass["kind"]) {
     if (this.running) throw new Error(`Pass "${name}" was added while the graph runs`);
-    const pass: Pass = { name, compute, culling: true, uses: [], kept: false };
+    const pass: Pass = { name, kind, attachments: [], culling: true, uses: [], kept: false };
     this.passes.push(pass);
     return new PassBuilder<C>(pass, this.recording);
   }
@@ -230,10 +254,15 @@ export class RenderGraph {
 
   private execute(pass: Pass, encoder: GPUCommandEncoder) {
     for (const { handle } of pass.uses) if (handle.first === pass && !handle.resource) this.acquire(handle);
-    if (pass.compute) {
+    if (pass.kind === "compute") {
       const compute = encoder.beginComputePass({ label: pass.name });
       pass.run!({ compute } as never);
       compute.end();
+    } else if (pass.kind === "raster") {
+      const raster = encoder.beginRenderPass({ label: pass.name, colorAttachments: pass.attachments.map(({ handle, access }) =>
+        ({ view: handle.resource!.createView(), loadOp: access & Access.discard ? "clear" : "load", storeOp: "store" })) });
+      pass.run!({ raster } as never);
+      raster.end();
     } else pass.run!({ encoder } as never);
     for (const { handle } of pass.uses) if (handle.last === pass && this.taken.has(handle)) this.release(handle);
   }
@@ -261,29 +290,33 @@ export class RenderGraph {
   }
 
   private addKernel(kernel: Kernel, resources: Resources, dispatch: (compute: GPUComputePassEncoder) => void) {
-    const builder = this.addComputePass(kernel.label);
-    const bound = kernel.bindings.map(({ name, access, layout }) => {
-      const resource = resources[name];
-      if (!resource) throw new Error(`Pass "${kernel.label}" has no resource for "${name}"`);
-      if (!(resource instanceof Handle)) return resource;
-      if (layout.buffer) builder.useBuffer(resource as Handle<GPUBuffer>, access);
-      else builder.useTexture(resource as Handle<GPUTexture>, access);
-      return resource;
-    });
+    const builder = this.addComputePass(kernel.label), bound = this.use(builder, kernel, resources);
     return builder.setRenderFunc(({ compute }) => {
       compute.setPipeline(kernel.pipeline(this.device));
-      compute.setBindGroup(0, this.group(kernel, bound.map(resource => resource instanceof Handle ? resource.resource! : resource)));
+      compute.setBindGroup(0, this.group(kernel, bound()));
       dispatch(compute);
     });
   }
 
-  private group(kernel: Kernel, resources: Bindable[]) {
-    let bound = this.groups.get(kernel);
-    if (!bound) this.groups.set(kernel, bound = []);
+  // What the program names, once the pass runs.
+  private use<C extends Commands>(builder: PassBuilder<C>, program: Program, resources: Resources) {
+    const bound = program.resources(resources);
+    program.bindings.forEach(({ access, layout }, i) => {
+      const resource = bound[i];
+      if (!(resource instanceof Handle)) return;
+      if (layout.buffer) builder.useBuffer(resource as Handle<GPUBuffer>, access);
+      else builder.useTexture(resource as Handle<GPUTexture>, access);
+    });
+    return () => bound.map(resource => resource instanceof Handle ? resource.resource! : resource);
+  }
+
+  private group(program: Program, resources: Bindable[]) {
+    let bound = this.groups.get(program);
+    if (!bound) this.groups.set(program, bound = []);
     // An acceleration structure stays the same object when it moves to other memory.
     const versions = resources.map(resource => (resource as { version?: number }).version);
     let entry = bound.find(entry => entry.resources.every((resource, i) => resource === resources[i] && entry.versions[i] === versions[i]));
-    if (!entry) bound.push(entry = { resources, versions, group: kernel.group(this.device, resources), used: 0 });
+    if (!entry) bound.push(entry = { resources, versions, group: program.group(this.device, resources), used: 0 });
     entry.used = this.frame;
     return entry.group;
   }
@@ -295,6 +328,6 @@ export class RenderGraph {
       for (const entry of entries) if (stale(entry)) entry.texture.destroy();
       this.pool.set(key, entries.filter(entry => !stale(entry)));
     }
-    for (const [kernel, bound] of this.groups) if (bound.some(stale)) this.groups.set(kernel, bound.filter(entry => !stale(entry)));
+    for (const [program, bound] of this.groups) if (bound.some(stale)) this.groups.set(program, bound.filter(entry => !stale(entry)));
   }
 }

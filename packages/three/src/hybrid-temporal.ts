@@ -870,8 +870,8 @@ interface Reprojection {
 export class TemporalFilter {
   readonly motion: MotionTable;
   private readonly previousJitter = new THREE.Vector2();
-  // Whether the last prepared frame blends its light here.
-  private blending = false;
+  // What made the light of the last prepared frame. Empty where a provider keeps it.
+  private source = "";
   readonly accumulateLighting: boolean;
   private readonly vp = new THREE.Matrix4();
   private readonly worldFromClip = new THREE.Matrix4();
@@ -908,7 +908,7 @@ export class TemporalFilter {
 
   readDebug(view: ReflectionDebugView, grid: ReflectionDebugGrid) {
     const state = this.moments[this.parity];
-    if (!this.signal || !this.blending || !this.historyFrames || !this.velocity || !state) return null;
+    if (!this.signal || !this.source || !this.historyFrames || !this.velocity || !state) return null;
     return readReflectionDebug(this.device, view, [this.velocity, this.signal, this.history[2], state], this.limit, grid);
   }
 
@@ -943,7 +943,7 @@ export class TemporalFilter {
     return this.scene === scene && this.camera === camera;
   }
 
-  prepare(params: Float32Array, scene: THREE.Scene, camera: THREE.Camera, target: THREE.RenderTarget | null, lights: THREE.Light[], sceneLights?: readonly THREE.Light[], emission = false, sky?: THREE.Texture, plan = directPlan) {
+  prepare(params: Float32Array, scene: THREE.Scene, camera: THREE.Camera, target: THREE.RenderTarget | null, lights: THREE.Light[], sceneLights?: readonly THREE.Light[], emission = false, sky?: THREE.Texture, plan = directPlan, source = "rays") {
     // Local light regions feed the motion guides even when a provider
     // owns the denoised image.
     const scoped = params.length >= regionStart + regionFloats;
@@ -956,10 +956,12 @@ export class TemporalFilter {
     const scale = camera.projectionMatrix.elements[5]!;
     // A camera cut discards screen-space history. A recent, unchanged
     // world surface can still be valid when the camera turns back.
-    // A provider that gives up has kept no light here to go on from.
-    const blending = this.keepsLight(plan);
-    if (cut || this.scene !== scene || blending !== this.blending) this.invalidateLighting();
-    this.blending = blending;
+    // The signals are filtered together, so they are valid together: all of them come from the last frame and were
+    // made the same way. A provider that gives up has kept no light here to go on from.
+    const made = this.keepsLight(plan) ? source : "";
+    if (made !== this.source) this.releaseLight();
+    if (cut || this.scene !== scene || made !== this.source) this.invalidateLighting();
+    this.source = made;
     if (this.motion.renewed || this.scene !== scene || this.camera !== camera || this.target !== target) this.reset();
     else if (Math.abs(this.rotation.dot(this.current)) < 0.94 || this.eye.distanceToSquared(this.position) > 16 ||
         Math.abs(1 - scale / this.projectionScale) > 0.18) this.reset();
@@ -993,7 +995,7 @@ export class TemporalFilter {
     params[31] = this.accumulateLighting ? frame % 65536 : 0;
     params[145] = this.historyFrames > 0 ? 1 : 0;
     // Negative means guides are available without our lighting accumulation.
-    params[146] = blending ? this.limit : -this.limit;
+    params[146] = made ? this.limit : -this.limit;
     params.set(plan.jitter, 148);
     this.previousJitter.toArray(params, 150);
     this.previousJitter.set(...plan.jitter);
@@ -1063,6 +1065,15 @@ export class TemporalFilter {
     if (spatial) graph.addDispatch(spatial, { ...table, oldGuide: surfaces, oldMoments: table.newMoments }, x, y);
   }
 
+  private releaseLight() {
+    this.signal?.destroy();
+    this.signal = undefined;
+    for (const list of [this.history, this.moments]) {
+      for (const t of list) t.destroy();
+      list.length = 0;
+    }
+  }
+
   private last(outputs: readonly Handle<GPUTexture>[], i: number) {
     const image = outputs[i].resource!;
     return this.history[i] ??= this.texture(image, image.format, GPUTextureUsage.COPY_DST);
@@ -1078,24 +1089,22 @@ export class TemporalFilter {
     let transferred: GPUTexture[] | undefined;
     let state: GPUTexture | undefined;
     if (width && height && keep && old &&
-        this.historyFrames && (!this.blending || this.history.length)) {
+        this.historyFrames && (!this.source || this.history.length)) {
       // A compatible size step still needs the previous surface IDs,
       // depth and phase when the provider owns all radiance history.
-      const sources = this.blending ? [old, ...this.history] : [old];
+      const sources = [old, ...this.history];
       transferred = resizeHistory(this.device, sources, width, height);
       // A second dispatch keeps the transfer within four storage textures.
-      if (this.blending && this.moments[this.parity])
+      if (this.moments[this.parity])
         [state] = resizeHistory(this.device, [this.moments[this.parity]], width, height);
       this.previousJitter.x *= width / old.width;
       this.previousJitter.y *= height / old.height;
     } else this.reset();
+    this.releaseLight();
     this.velocity?.destroy();
-    this.signal?.destroy();
-    this.velocity = this.signal = undefined;
-    for (const list of [this.history, this.guides, this.moments]) {
-      for (const t of list) t.destroy();
-      list.length = 0;
-    }
+    this.velocity = undefined;
+    for (const t of this.guides) t.destroy();
+    this.guides.length = 0;
     if (transferred) {
       this.parity = 0;
       this.guides.push(transferred[0]);

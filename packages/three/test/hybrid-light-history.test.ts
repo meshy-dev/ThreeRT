@@ -71,6 +71,34 @@ test("abrupt changes to the sun's disk reset history, smooth changes converge", 
   assert.equal(frame(lights), 2);
 });
 
+test("a panel or a sky that jumps, turns or grows resets history, a slow one converges", () => {
+  const { frame } = view();
+  const panel = new T.RectAreaLight(0xffffff, 5, 2, 1);
+  const sky = new T.HemisphereLight(0x8899ff, 0x443322, 1);
+  const lights = [panel, sky];
+  const step = () => frame([], lights);
+  assert.equal(step(), 1);
+  assert.equal(step(), 2);
+  for (const edit of [() => panel.position.set(0, 9, 0), () => panel.rotation.x = Math.PI / 2, () => panel.rotation.z = Math.PI / 2,
+    () => panel.width = 6, () => sky.position.set(1, 0, 0)]) {
+    edit();
+    assert.equal(step(), 1);
+    assert.equal(step(), 2);
+  }
+  for (let i = 3; i < 12; i++) {
+    panel.position.x += 0.2;
+    panel.rotation.y += 0.05;
+    panel.width *= 1.03;
+    sky.position.y += 0.1;
+    assert.equal(step(), i);
+  }
+  panel.intensity = 0;
+  assert.equal(step(), 1);
+  // An unlit panel can go wherever it wants.
+  panel.position.set(50, 0, 0);
+  assert.equal(step(), 2);
+});
+
 test("time-of-day cuts invalidate shadows, motion and reuse even with stable light IDs", () => {
   const { frame } = view();
   const sun = new T.DirectionalLight();

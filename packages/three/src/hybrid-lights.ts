@@ -70,6 +70,24 @@ export class LightWriter {
   private readonly position = new T.Vector3();
   private readonly target = new T.Vector3();
   private readonly color = new T.Color();
+  private readonly axes = new T.Matrix4();
+
+  /** The direction of the sky at `at`, and its two colors in the next vectors. */
+  sky(light: T.HemisphereLight, data: Float32Array, at = 0) {
+    light.getWorldPosition(this.position).normalize().toArray(data, at);
+    this.color.copy(light.color).multiplyScalar(light.intensity).toArray(data, at + 4);
+    this.color.copy(light.groundColor).multiplyScalar(light.intensity).toArray(data, at + 8);
+  }
+
+  /** The center at `at`, then the radiance and half of the width and of the height. The local -Z emits. Like Three,
+   * ignore parent scale for width and height, retaining the orientation and world center. */
+  area(light: T.RectAreaLight, data: Float32Array, at = 0) {
+    light.getWorldPosition(this.position).toArray(data, at);
+    this.color.copy(light.color).multiplyScalar(light.intensity).toArray(data, at + 4);
+    this.axes.extractRotation(light.matrixWorld);
+    this.position.setFromMatrixColumn(this.axes, 0).multiplyScalar(light.width * 0.5).toArray(data, at + 8);
+    this.position.setFromMatrixColumn(this.axes, 1).multiplyScalar(light.height * 0.5).toArray(data, at + 12);
+  }
 
   write(light: DirectLight, data: Float32Array, source: number, energy: number, falloff: number, spot: number) {
     const pos = light.getWorldPosition(this.position);
@@ -128,7 +146,6 @@ export class MaterialLights {
   private readonly position = new T.Vector3();
   private readonly color = new T.Color();
   private readonly row = new Float32Array(16);
-  private readonly axes = new T.Matrix4();
   private readonly eye = new T.Vector3();
   private stale = true;
   private next = 1;
@@ -237,7 +254,7 @@ export class MaterialLights {
       return result;
     }
     const header = result.offset = this.next++;
-    const {row,color} = this;
+    const {row} = this;
     let r = 0, g = 0, b = 0, reach = 0, ranges = 0, ranged = 0, endless = 0;
     const skies = lights.filter(light => light instanceof T.HemisphereLight);
     if (skies.length) lights = [...skies, ...lights.filter(light => !(light instanceof T.HemisphereLight))];
@@ -250,19 +267,11 @@ export class MaterialLights {
       }
       row.fill(0);
       if (light instanceof T.HemisphereLight) {
-        light.getWorldPosition(this.position).normalize().toArray(row);
+        this.writer.sky(light,row);
         row[3] = -1;
-        color.copy(light.color).multiplyScalar(light.intensity).toArray(row,4);
-        color.copy(light.groundColor).multiplyScalar(light.intensity).toArray(row,8);
       } else if (light instanceof T.RectAreaLight) {
-        // The rectangle's local -Z emits. Like Three, ignore parent scale
-        // for width and height, retaining the orientation and world center.
-        light.getWorldPosition(this.position).toArray(row,0);
+        this.writer.area(light,row);
         row[3] = 2;
-        color.copy(light.color).multiplyScalar(light.intensity).toArray(row,4);
-        this.axes.extractRotation(light.matrixWorld);
-        this.position.setFromMatrixColumn(this.axes,0).multiplyScalar(light.width*.5).toArray(row,8);
-        this.position.setFromMatrixColumn(this.axes,1).multiplyScalar(light.height*.5).toArray(row,12);
         result.area = true;
       } else if (isDirectLight(light)) {
         if (light.shadow.shadowNode) missing.push("light.shadow.shadowNode");

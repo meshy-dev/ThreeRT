@@ -5,6 +5,7 @@ import type { NormalTarget } from "./hybrid-gbuffer.ts";
 import type { TemporalFilter } from "./hybrid-temporal.ts";
 import { viewUpscaler } from "./hybrid-options.ts";
 import { ViewBudget, ViewTimer, type ViewTiming } from "./hybrid-resolution.ts";
+import type { RenderGraph } from "./hybrid-graph.ts";
 import { TemporalUpscale } from "./hybrid-upscale.ts";
 import { displayResolve } from "./hybrid-resolve.ts";
 import { AttachmentResolve, canResolveAttachments } from "./hybrid-attachments.ts";
@@ -74,7 +75,7 @@ export class Reconstruction {
   private readonly single = new THREE.RenderTarget(1, 1, { type: THREE.HalfFloatType });
   private attachments?: AttachmentResolve;
   private upscale?: TemporalUpscale;
-  private readonly device: GPUDevice;
+  private readonly graph: RenderGraph;
   readonly budget: ViewBudget;
   private readonly timer?: ViewTimer;
   private readonly dynamic: boolean;
@@ -96,14 +97,14 @@ export class Reconstruction {
   private requested?: readonly [number, number];
   private frame = 0;
 
-  constructor(renderer: THREE.WebGPURenderer, device: GPUDevice, native: ReconstructionAPI, get: (t: THREE.Texture) => GPUTexture, options: HybridOptions) {
+  constructor(renderer: THREE.WebGPURenderer, graph: RenderGraph, native: ReconstructionAPI, get: (t: THREE.Texture) => GPUTexture, options: HybridOptions) {
     this.renderer = renderer;
     this.native = native;
     this.get = get;
     this.offline = options.denoiser === "oidn";
     this.mode = options.denoiser === "dlss-rr" || options.denoiser === "metalfx-denoised" ?
       options.denoiser : viewUpscaler(options);
-    this.device = device;
+    this.graph = graph;
     const ceiling = this.mode === "off" ? 1 : options.renderScale ?? (options.targetFps || options.maxRenderPixels ? 1 : 2/3);
     this.budget = new ViewBudget(options, ceiling);
     this.dynamic = !!options.targetFps && this.mode !== "off";
@@ -288,8 +289,9 @@ export class Reconstruction {
         if (request && shown.method === "temporal") {
           request.resolve(renderer,input,dx,dy,dispatched || params[34] !== 0);
         } else if (shown.method === "temporal") {
-          this.upscale ??= new TemporalUpscale(this.device);
-          this.upscale.resolve(color,temporal!.velocity!,get(output),dx,dy,dispatched || params[34] !== 0);
+          this.upscale ??= new TemporalUpscale(this.graph);
+          this.upscale.resolve({ frame: renderer.info.frame, color, motion: temporal!.velocity!, output: get(output), dx, dy,
+            reset: dispatched || params[34] !== 0 });
         }
         const { method, reason } = shown;
         stats.upscalerVersion = shown.version ?? null;

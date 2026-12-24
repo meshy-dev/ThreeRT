@@ -16,6 +16,7 @@ import { type ParticlePass, particleDraw, type ParticleBatch } from "./hybrid-pa
 import { effectSettings, type RayEffects } from "./hybrid-effects.ts";
 import { meshPose } from "./hybrid-pose.ts";
 import { type DeformationPass, deformationIssue, placedVertex } from "./hybrid-deform.ts";
+import type { Shader } from "./hybrid-shader.ts";
 import { drawInstances } from "./hybrid-attributes.ts";
 import { decalSettings } from "./hybrid-decals.ts";
 import {
@@ -131,7 +132,7 @@ export interface TraceEstimate {
 }
 
 export interface Preview extends ScenePrograms, TraceEstimate {
-  vertices: Map<string, () => string>;
+  vertices: Map<string, () => Shader>;
 }
 
 interface View extends ScenePrograms {

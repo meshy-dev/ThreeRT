@@ -11,6 +11,8 @@
 import * as T from "three/webgpu";
 import type { RayScene } from "./three-compat.ts";
 import type { RayChunks } from "./hybrid-chunks.ts";
+import type { RenderGraph } from "./hybrid-graph.ts";
+import { Shader } from "./hybrid-shader.ts";
 
 /** Triangles are marked and drawn in groups that follow each other in the index. */
 const GROUP = 1;
@@ -32,7 +34,7 @@ const MIN_TRIANGLES = 64;
 const SOLID = 1, FRONT = 2, BACK = 4, MIRRORED = 8, MOVING = 16, ID_SHIFT = 5;
 const CHUNK = 0x8000_0000;
 
-const shader = /* wgsl */ `
+const shader = new Shader("ThreeRT visible triangles", /* wgsl */ `
 enable wgpu_ray_query;
 struct View {
   eye: vec3f, near: f32,
@@ -45,23 +47,23 @@ struct View {
 // First bit in the marks, first index in the pool or none, triangles. Marks,
 // lists and counts are of groups of ${GROUP} triangles.
 struct Mesh { marks: u32, pool: u32, triangles: u32, pad: u32 }
-@group(0) @binding(0) var scene: acceleration_structure;
-@group(0) @binding(1) var<uniform> view: View;
-@group(0) @binding(2) var<storage, read> slots: array<u32>;
-@group(0) @binding(3) var<storage, read> meshes: array<Mesh>;
-@group(0) @binding(4) var<storage, read_write> marks: array<atomic<u32>>;
+@group(0) var scene: acceleration_structure;
+@group(0) var<uniform> view: View;
+@group(0) var<storage, read> slots: array<u32>;
+@group(0) var<storage, read> meshes: array<Mesh>;
+@group(0) var<storage, read_write> marks: array<atomic<u32>>;
 // The number of triangles, then the number for every mesh.
-@group(0) @binding(5) var<storage, read_write> counts: array<atomic<u32>>;
+@group(0) var<storage, read_write> counts: array<atomic<u32>>;
 // Entry 0 holds the length. The others: mesh | age << 16, triangle.
-@group(0) @binding(6) var<storage, read_write> list: array<vec2u>;
-@group(0) @binding(7) var<storage, read> last: array<vec2u>;
-@group(0) @binding(8) var<storage, read_write> draws: array<u32>;
-@group(0) @binding(9) var<storage, read> pool: array<u32>;
-@group(0) @binding(10) var<storage, read_write> indices: array<u32>;
-@group(0) @binding(11) var<storage, read> origins: array<u32>;
+@group(0) var<storage, read_write> list: array<vec2u>;
+@group(0) var<storage, read> last: array<vec2u>;
+@group(0) var<storage, read_write> draws: array<u32>;
+@group(0) var<storage, read> pool: array<u32>;
+@group(0) var<storage, read_write> indices: array<u32>;
+@group(0) var<storage, read> origins: array<u32>;
 // The marks of the last frame, and a bit for every pixel whose neighbours need a ray of their own.
-@group(0) @binding(12) var<storage, read> before: array<u32>;
-@group(0) @binding(13) var<storage, read_write> open: array<atomic<u32>>;
+@group(0) var<storage, read> before: array<u32>;
+@group(0) var<storage, read_write> open: array<atomic<u32>>;
 
 fn mark(mesh: u32, group: u32, age: u32) {
   let m = meshes[mesh];
@@ -180,16 +182,7 @@ fn gather(@builtin(global_invocation_id) id: vec3u) {
     else { indices[at + i] = pool[m.pool + corner]; }
   }
 }
-`;
-
-type Stage = "look" | "fill" | "keep" | "place" | "gather";
-const inputs: Record<Stage, number[]> = {
-  look: [0, 1, 2, 3, 4, 5, 6, 11, 12, 13],
-  fill: [0, 1, 2, 3, 4, 5, 6, 11, 13],
-  keep: [1, 3, 4, 5, 6, 7],
-  place: [1, 5, 6, 8],
-  gather: [3, 5, 6, 9, 10],
-};
+`);
 
 type Entry = {
   id: number;
@@ -213,11 +206,11 @@ type RenderObject = { object: T.Object3D; group: unknown; geometry: T.BufferGeom
 type Backend = { _draw?(ro: RenderObject, ...rest: unknown[]): void };
 
 export class VisibleTriangles {
+  private readonly renderer: T.WebGPURenderer;
   private readonly device: GPUDevice;
   private readonly rays: RayScene;
   private readonly chunks?: RayChunks;
   private none?: GPUBuffer;
-  private pipelines?: Record<Stage, GPUComputePipeline>;
   private readonly entries = new Map<T.Object3D, Entry>();
   private slots = new Uint32Array(1024);
   private sent = new Uint32Array(0);
@@ -230,8 +223,6 @@ export class VisibleTriangles {
   private marks: GPUBuffer[] = [];
   private flip = 0;
   private size = [0, 0];
-  private readonly groups = new Map<string, GPUBindGroup>();
-  private version = -1;
   private readonly view = new ArrayBuffer(96);
   private readonly viewF = new Float32Array(this.view);
   private readonly viewU = new Uint32Array(this.view);
@@ -241,6 +232,7 @@ export class VisibleTriangles {
   private sets?: Sets;
 
   constructor(renderer: T.WebGPURenderer, device: GPUDevice, rays: RayScene, chunks?: RayChunks) {
+    this.renderer = renderer;
     this.device = device;
     this.rays = rays;
     this.chunks = chunks;
@@ -328,7 +320,7 @@ export class VisibleTriangles {
   // --- The pass, between the acceleration structures and the G-buffer.
 
   /** False leaves every mesh to its own draw. */
-  run(camera: T.Camera, width: number, height: number) {
+  run(graph: RenderGraph, camera: T.Camera, width: number, height: number) {
     const lens = camera as T.PerspectiveCamera;
     if (!this.supported || !lens.isPerspectiveCamera || !this.rays.blasCount) {
       this.numbered.length = 0;
@@ -371,30 +363,27 @@ export class VisibleTriangles {
     buffers.view ??= device.createBuffer({ size: 96, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     device.queue.writeBuffer(buffers.view, 0, this.view);
     const origins = this.chunks?.table ?? (this.none ??= device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE }));
-    if (this.version !== this.rays.version || buffers.origins !== origins) {
-      this.version = this.rays.version;
-      buffers.origins = origins;
-      this.groups.clear();
-    }
-    this.flip ^= 1;
-    const pipelines = this.pipelines ??= this.compile();
-    const encoder = device.createCommandEncoder();
-    encoder.clearBuffer(this.marks[this.flip]!);
-    if (RATE === 2) encoder.clearBuffer(buffers.open!);
-    encoder.clearBuffer(buffers.counts!);
-    const stage = (name: Stage, dispatch: (pass: GPUComputePassEncoder) => void) => {
-      const pass = encoder.beginComputePass();
-      pass.setPipeline(pipelines[name]);
-      pass.setBindGroup(0, this.group(name));
-      dispatch(pass);
-      pass.end();
+    const last = this.flip, now = this.flip ^= 1;
+    graph.beginRecording(this.renderer.info.frame);
+    const held = (name: string) => graph.import(`visible ${name}`, buffers[name]!);
+    const resources = {
+      scene: this.rays as unknown as GPUBindingResource, view: held("view"), slots: held("slots"), meshes: held("meshes"),
+      origins: graph.import("chunk origins", origins), counts: held("counts"), open: held("open"),
+      marks: graph.import("visible marks", this.marks[now]), before: graph.import("last visible marks", this.marks[last]),
+      list: graph.import("visible list", this.lists[now]), last: graph.import("last visible list", this.lists[last]),
+      draws: held("draws"), pool: held("pool"), indices: held("indices"),
     };
-    stage("look", pass => pass.dispatchWorkgroups(
-      Math.ceil(width / (RATE > 1 ? 16 : 8)), Math.ceil(height / (RATE > 2 ? 16 : 8))));
-    if (RATE === 2) stage("fill", pass => pass.dispatchWorkgroups(Math.ceil(width / 16), Math.ceil(height / 8)));
-    if (!this.restart) stage("keep", pass => pass.dispatchWorkgroupsIndirect(buffers.draws!, 0));
-    stage("place", pass => pass.dispatchWorkgroups(1));
-    stage("gather", pass => pass.dispatchWorkgroupsIndirect(buffers.draws!, 0));
+    const stage = (name: string) => shader.kernel(name, `ThreeRT visible ${name}`);
+    graph.addClear(resources.marks);
+    if (RATE === 2) graph.addClear(resources.open);
+    graph.addClear(resources.counts);
+    graph.addDispatch(stage("look"), resources, Math.ceil(width / (RATE > 1 ? 16 : 8)), Math.ceil(height / (RATE > 2 ? 16 : 8)));
+    if (RATE === 2) graph.addDispatch(stage("fill"), resources, Math.ceil(width / 16), Math.ceil(height / 8));
+    if (!this.restart) graph.addDispatchIndirect(stage("keep"), resources, resources.draws);
+    graph.addDispatch(stage("place"), resources, 1);
+    graph.addDispatchIndirect(stage("gather"), resources, resources.draws);
+    const encoder = device.createCommandEncoder();
+    graph.endRecordingAndExecute(encoder);
     device.queue.submit([encoder.finish()]);
     this.restart = false;
     this.camera = camera;
@@ -432,38 +421,11 @@ export class VisibleTriangles {
 
   private capacity = 0;
 
-  private compile() {
-    const module = this.device.createShaderModule({ label: "ThreeRT visible triangles", code: shader });
-    const make = (entryPoint: Stage) => this.device.createComputePipeline({
-      label: "ThreeRT visible " + entryPoint, layout: "auto", compute: { module, entryPoint },
-    });
-    return { look: make("look"), fill: make("fill"), keep: make("keep"), place: make("place"), gather: make("gather") };
-  }
-
-  private group(stage: Stage) {
-    const key = stage + this.flip;
-    let group = this.groups.get(key);
-    if (!group) {
-      const { buffers: b, lists, flip } = this;
-      const all = [this.rays, b.view, b.slots, b.meshes, this.marks[flip], b.counts, lists[flip], lists[flip ^ 1], b.draws, b.pool, b.indices, b.origins,
-        this.marks[flip ^ 1], b.open];
-      this.groups.set(key, group = this.device.createBindGroup({
-        layout: this.pipelines![stage].getBindGroupLayout(0),
-        entries: inputs[stage].map(binding => ({
-          binding,
-          resource: (binding ? { buffer: all[binding] } : all[0]) as GPUBindingResource,
-        })),
-      }));
-    }
-    return group;
-  }
-
   /** Changes with the buffers a recorded draw refers to. */
   revision = 0;
 
   private storage(name: string, size: number, extra = 0) {
     this.buffers[name]?.destroy();
-    this.groups.clear();
     this.revision++;
     return this.buffers[name] = this.device.createBuffer({
       label: "ThreeRT visible " + name,
@@ -550,13 +512,10 @@ export class VisibleTriangles {
   dispose() {
     this.end();
     this.none?.destroy();
-    // The chunks' own.
-    delete this.buffers.origins;
     for (const name in this.buffers) this.buffers[name]?.destroy();
     for (const list of [...this.lists, ...this.marks]) list.destroy();
     this.lists = [];
     this.marks = [];
-    this.groups.clear();
     this.entries.clear();
   }
 }

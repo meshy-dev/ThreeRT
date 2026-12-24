@@ -11,7 +11,7 @@ Object.assign(globalThis, {
 
 function fixture() {
   const log: string[] = [], textures: { label: string; usage: number; alive: boolean }[] = [];
-  const layouts: GPUBindGroupLayoutEntry[][] = [], shaders: string[] = [];
+  const formats: GPUTextureFormat[][] = [], layouts: GPUBindGroupLayoutEntry[][] = [], shaders: string[] = [];
   let groups = 0;
   const device = {
     createTexture({ label, usage }: GPUTextureDescriptor) {
@@ -23,6 +23,7 @@ function fixture() {
     createPipelineLayout: () => ({}),
     createShaderModule({ code }: GPUShaderModuleDescriptor) { shaders.push(code); return {}; },
     createComputePipeline: () => ({}),
+    createRenderPipeline({ fragment }: GPURenderPipelineDescriptor) { formats.push([...fragment!.targets].map(t => t!.format)); return {}; },
     createBindGroup: () => { groups++; return {}; },
   } as unknown as GPUDevice;
   const encoder = {
@@ -30,8 +31,12 @@ function fixture() {
       log.push(label!);
       return { setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, end() {} };
     },
+    beginRenderPass({ label, colorAttachments }: GPURenderPassDescriptor) {
+      log.push([label, ...[...colorAttachments].map(a => a!.loadOp)].join(" "));
+      return { setPipeline() {}, setBindGroup() {}, draw() {}, end() {} };
+    },
   } as unknown as GPUCommandEncoder;
-  return { device, encoder, log, textures, layouts, shaders, groups: () => groups, graph: new RenderGraph(device) };
+  return { device, encoder, log, textures, layouts, formats, shaders, groups: () => groups, graph: new RenderGraph(device) };
 }
 const external = () => ({ createView: () => ({}) }) as unknown as GPUTexture;
 const size = { width: 8, height: 8, format: "rgba16float" } as const;
@@ -132,6 +137,49 @@ fn nearest() -> f32 { return textureLoad(depth, vec2u(), 0); }
     { binding: 1, visibility: 4, storageTexture: { format: "rgba16float" } },
     { binding: 3, visibility: 4, buffer: { type: "storage" } },
   ]]);
+});
+
+test("a full-screen draw replaces its targets, and a raster pass can also keep them", () => {
+  const { graph, encoder, log, textures, layouts, formats } = fixture();
+  const shader = new Shader("resolve", `
+@group(0) var image: texture_2d<f32>;
+@group(0) var linear: sampler;
+@vertex fn corner(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(); }
+@fragment fn motion() -> @location(0) vec4f { return textureLoad(image, vec2u(), 0); }
+@fragment fn blend() -> @location(0) vec4f { return textureSample(image, linear, vec2f()); }`);
+  const linear = {} as GPUSampler, blend = shader.blit("corner", "blend", ["rgba8unorm", "r32float"]);
+  graph.beginRecording(1);
+  const motion = graph.createTexture({ ...size, name: "motion" }), out = graph.import("out", external());
+  graph.addBlit(shader.blit("corner", "motion", ["rgba16float"], "motion"), { image: graph.import("in", external()) }, motion);
+  graph.addBlit(blend, { image: motion, linear }, out, graph.import("depth", external()));
+  graph.addRasterPass("lines").setRenderAttachment(out, 0).setRenderFunc(({ raster }) => raster.draw(2));
+  graph.endRecordingAndExecute(encoder);
+  assert.deepEqual(log, ["motion clear", "resolve clear clear", "lines load"]);
+  assert.deepEqual(formats, [["rgba16float"], ["rgba8unorm", "r32float"]]);
+  assert.deepEqual(textures.map(({ usage }) => usage), [4 | 16]);
+  assert.deepEqual(layouts, [
+    [{ binding: 0, visibility: 2, texture: { sampleType: "unfilterable-float" } }],
+    [{ binding: 0, visibility: 2, texture: { sampleType: "float" } }, { binding: 1, visibility: 2, sampler: {} }],
+  ]);
+  assert.equal(shader.blit("corner", "blend", ["rgba8unorm", "r32float"]), blend);
+  assert.notEqual(shader.blit("corner", "blend", ["rgba16float"]), blend);
+  graph.beginRecording(2);
+  assert.throws(() => graph.addComputePass("rays").setRenderAttachment(graph.import("out", external()), 0), /"rays" is not a raster pass/);
+});
+
+test("a pipeline is compiled once, and a late one does not replace the one in use", async () => {
+  const { device } = fixture(), made: ((pipeline: GPUComputePipeline) => void)[] = [];
+  device.createComputePipelineAsync = () => new Promise(resolve => made.push(resolve));
+  const kernel = new Shader("late", "@compute @workgroup_size(1) fn main() {}").kernel("main");
+  const jobs = [kernel.compileAsync(device), kernel.compileAsync(device)];
+  const now = kernel.pipeline(device);
+  await Promise.resolve();
+  assert.equal(made.length, 1);
+  made[0]({} as GPUComputePipeline);
+  await Promise.all(jobs);
+  assert.equal(kernel.pipeline(device), now);
+  await kernel.compileAsync(device);
+  assert.equal(made.length, 1);
 });
 
 test("a name counts as a resource only where nothing hides it", () => {

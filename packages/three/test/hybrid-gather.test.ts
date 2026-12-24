@@ -285,12 +285,9 @@ test("group changes invalidate the slot and each material retains its own histor
 });
 
 function vertexFixture(t: TestContext) {
-  const usage = Object.getOwnPropertyDescriptor(globalThis, "GPUBufferUsage");
-  if (!usage)
-    Object.defineProperty(globalThis, "GPUBufferUsage", {
-      value: { STORAGE: 1, COPY_DST: 2, UNIFORM: 4 },
-      configurable: true,
-    });
+  const constants = { GPUBufferUsage: { STORAGE: 1, COPY_DST: 2, UNIFORM: 4 }, GPUShaderStage: { COMPUTE: 4 } };
+  const missing = Object.entries(constants).filter(([name]) => !(name in globalThis));
+  for (const [name, value] of missing) Object.defineProperty(globalThis, name, { value, configurable: true });
   const shaders: string[] = [];
   const uniforms = new Set<GPUBuffer>();
   const uploads: GPUBuffer[] = [];
@@ -315,7 +312,9 @@ function vertexFixture(t: TestContext) {
       return buffer;
     },
     createBindGroup: () => ({}),
-    createComputePipeline: () => ({ getBindGroupLayout: () => ({}) }),
+    createBindGroupLayout: () => ({}),
+    createPipelineLayout: () => ({}),
+    createComputePipeline: () => ({}),
     createShaderModule: ({ code }: GPUShaderModuleDescriptor) => {
       shaders.push(code);
       return {};
@@ -331,7 +330,7 @@ function vertexFixture(t: TestContext) {
   );
   t.after(() => {
     pass.dispose();
-    if (!usage) Reflect.deleteProperty(globalThis, "GPUBufferUsage");
+    for (const [name] of missing) Reflect.deleteProperty(globalThis, name);
   });
   return { pass, shaders, uniforms, uploads, state };
 }
@@ -353,7 +352,7 @@ test("vertex bindings refresh per view, retain object callbacks and rebind named
   const vertex: Vertex = {
     name: "place",
     code: "return vert.p;",
-    inputs: { uv: false, normal: false, restPosition: false, restNormal: false, time: false, samplerMask: 0 },
+    inputs: { uv: false, normal: false, restPosition: false, restNormal: false, time: false },
     helpers: "",
     perObject: false,
     attributes: [
@@ -422,7 +421,7 @@ test("growing placement buffers retains the material view and distinguishes expl
   const vertex: Parameters<DeformationPass["add"]>[3] = {
     name: "instanceIndex",
     code: "return vert.p;",
-    inputs: { uv: false, normal: false, restPosition: false, restNormal: false, time: false, samplerMask: 0 },
+    inputs: { uv: false, normal: false, restPosition: false, restNormal: false, time: false },
     helpers: "",
     perObject: false,
     params: () => new Array(32).fill(0),

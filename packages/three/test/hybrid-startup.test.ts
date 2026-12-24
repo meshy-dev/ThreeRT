@@ -2,15 +2,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { planRayGrid } from "../src/hybrid-options.ts";
 import * as THREE from "three/webgpu";
-import { VisibilityPipelines } from "../src/hybrid-pipelines.ts";
+import { VisibilityPipelines, type Entry } from "../src/hybrid-pipelines.ts";
 import { HitTextures } from "../src/hybrid-surface.ts";
 import { BounceMaterials } from "../src/hybrid-bounce.ts";
 import { visibilityWGSL } from "../src/hybrid-visibility.ts";
 
 Object.assign(globalThis, { GPUShaderStage: { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 } });
 /** A shader that has nothing but its name and its entry points. */
-const program = (name: string, ...entries: string[]) =>
-  `// ${name}\n` + ["main", ...entries].map(entry => `@compute @workgroup_size(1) fn ${entry}() {}`).join("\n");
+const program = (name: string, ...others: Entry[]) => {
+  const entries: Entry[] = ["main", ...others];
+  return { entries, code: `// ${name}\n` + entries.map(entry => `@compute @workgroup_size(1) fn ${entry}() {}`).join("\n") };
+};
 const nameOf = ({ code }: { code: string }) => /\/\/ (.*)/.exec(code)![1];
 const layouts = { createBindGroupLayout: () => ({}), createPipelineLayout: () => ({}) };
 
@@ -23,8 +25,8 @@ test("split visibility waits for both entries and restores them together when sw
       new Promise(resolve => jobs.set(compute.entryPoint!, () => resolve({ entryPoint: compute.entryPoint }))),
     createComputePipeline: () => ({}),
   } as unknown as GPUDevice;
-  const cache = new VisibilityPipelines(device, false);
-  const split = () => ({ code: program("split", "indirectLight"), split: true });
+  const cache = new VisibilityPipelines(device);
+  const split = () => program("split", "indirectLight");
   const unexpected = () => assert.fail("regenerated a pending or cached pipeline");
   assert.equal(cache.defer("split", split), "pipeline-compiling");
   const ready = cache.compileAsync("split", unexpected);
@@ -85,7 +87,7 @@ test("continuous rendering coalesces changed and pending variants and keeps the 
     createComputePipeline: () => assert.fail("render waited for the driver"),
     createComputePipelineAsync: () => new Promise<GPUComputePipeline>(resolve => jobs.push(resolve)),
   } as unknown as GPUDevice;
-  const cache = new VisibilityPipelines(device, true);
+  const cache = new VisibilityPipelines(device);
   const draw = (key: string) => cache.defer(key, () => program(key, "resolve")) ?? cache.use(key, () => program(key, "resolve")).source;
   const finish = () => jobs.splice(0).forEach(resolve => resolve({} as GPUComputePipeline));
   const warm = cache.compileAsync("preview", () => program("preview", "resolve"));
@@ -118,7 +120,7 @@ test("continuous draws combine a burst of streamed materials and bound the wait"
     createComputePipelineAsync: async () => ({}),
     createComputePipeline: () => assert.fail("unexpected synchronous driver call"),
   } as unknown as GPUDevice;
-  const cache = new VisibilityPipelines(device, false);
+  const cache = new VisibilityPipelines(device);
   const draw = (key: string, n: number) => cache.defer(key, () => program(key + "-" + n), n);
   await cache.compileAsync("prepared", () => program("prepared"));
   for (const [i, key] of ["a", "a", "b", "c", "c"].entries()) {
@@ -151,7 +153,7 @@ test("a failed background job is reported once and an explicit retry can recover
       return {};
     },
   } as unknown as GPUDevice;
-  const cache = new VisibilityPipelines(device, false);
+  const cache = new VisibilityPipelines(device);
   const draw = () => cache.defer("new", () => program("new"));
   assert.equal(draw(), "pipeline-compiling");
   await new Promise<void>(done => setImmediate(done));
@@ -162,7 +164,7 @@ test("a failed background job is reported once and an explicit retry can recover
   failed = false;
   await cache.compileAsync("new", () => program("fixed"));
   assert.equal(draw(), null);
-  assert.equal(cache.use("new", () => "").source, "compileAsync");
+  assert.equal(cache.use("new", () => program("")).source, "compileAsync");
   failed = true;
   cache.defer("cancel", () => program("cancel"));
   cache.dispose();
@@ -290,10 +292,10 @@ test("background validation captures one view, and cancelled modules launch no p
       return {};
     },
   } as unknown as GPUDevice;
-  const cache = new VisibilityPipelines(device, false, undefined, shader =>
+  const cache = new VisibilityPipelines(device, shader =>
     new Promise<GPUShaderModule>(done => queued.push({ code: nameOf(shader), done })));
   let code = "first";
-  const pending = cache.compileAsync(code, () => ({ code: program(code, "indirectLight"), split: true }));
+  const pending = cache.compileAsync(code, () => program(code, "indirectLight"));
   const duplicate = cache.compileAsync(code, () => assert.fail("duplicated module"));
   code = "next";
   assert.equal(queued.length, 1);
@@ -302,7 +304,7 @@ test("background validation captures one view, and cancelled modules launch no p
   const module = {} as GPUShaderModule;
   queued[0].done(module);
   await Promise.all([pending, duplicate]);
-  assert.equal(cache.use("first", () => "").source, "compileAsync");
+  assert.equal(cache.use("first", () => program("")).source, "compileAsync");
   assert.equal(submissions.length, 2);
   assert.ok(submissions.every(p => p.compute.module === module));
   const superseded = cache.compileAsync("superseded", () => program("discard"));

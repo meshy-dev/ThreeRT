@@ -71,6 +71,7 @@ export class Shader {
   private readonly functions = new Map<string, string>();
   private readonly reached = new Map<string, Reach>();
   private readonly kernels = new Map<string, Kernel>();
+  private readonly blits = new Map<string, Blit>();
   private readonly modules = new WeakMap<GPUDevice, GPUShaderModule>();
 
   constructor(label: string, source: string) {
@@ -112,6 +113,14 @@ export class Shader {
     return kernel;
   }
 
+  /** Draws `fragments` over whole targets of these formats. `corners` places the three corners of a triangle. */
+  blit(corners: string, fragments: string, formats: readonly GPUTextureFormat[], label = this.label) {
+    const key = [corners, fragments, ...formats].join();
+    let blit = this.blits.get(key);
+    if (!blit) this.blits.set(key, blit = new Blit(this, corners, fragments, formats, label, this.resources(fragments)));
+    return blit;
+  }
+
   private resources(entryPoint: string) {
     if (!this.functions.has(entryPoint)) throw new Error(`"${this.label}" has no entry point "${entryPoint}"`);
     const seen = new Set([entryPoint]), used = new Set<string>(), filtered = new Set<string>();
@@ -130,14 +139,16 @@ export class Shader {
   }
 }
 
-/** An entry point with exactly the resources that it uses. */
-export class Kernel {
+/** What a pass runs, with exactly the resources that its entry point uses. */
+export abstract class Program<P extends GPUPipelineBase = GPUPipelineBase> {
   readonly label: string;
   readonly bindings: readonly Binding[];
-  private readonly shader: Shader;
-  private readonly entryPoint: string;
+  protected readonly shader: Shader;
+  protected readonly entryPoint: string;
+  protected abstract get stage(): GPUShaderStageFlags;
   private readonly layouts = new WeakMap<GPUDevice, GPUBindGroupLayout>();
-  private readonly pipelines = new WeakMap<GPUDevice, GPUComputePipeline>();
+  private readonly pipelines = new WeakMap<GPUDevice, P>();
+  private readonly pending = new WeakMap<GPUDevice, Promise<void>>();
 
   /** @internal */
   constructor(shader: Shader, entryPoint: string, label: string, bindings: readonly Binding[]) {
@@ -149,14 +160,30 @@ export class Kernel {
 
   pipeline(device: GPUDevice) {
     let pipeline = this.pipelines.get(device);
-    if (!pipeline) this.pipelines.set(device, pipeline = device.createComputePipeline(this.descriptor(device)));
+    if (!pipeline) this.pipelines.set(device, pipeline = this.create(device));
     return pipeline;
   }
 
-  async compileAsync(device: GPUDevice) {
-    if (this.pipelines.has(device)) return;
-    const pipeline = await (device.createComputePipelineAsync?.(this.descriptor(device)) ?? this.pipeline(device));
-    if (!this.pipelines.has(device)) this.pipelines.set(device, pipeline);
+  /** A pass that cannot wait makes the pipeline at once. The one from here then comes too late and is left out. */
+  compileAsync(device: GPUDevice) {
+    if (this.pipelines.has(device)) return Promise.resolve();
+    let pending = this.pending.get(device);
+    if (!pending) {
+      pending = this.createAsync(device).then(pipeline => {
+        if (!this.pipelines.has(device)) this.pipelines.set(device, pipeline);
+      }).finally(() => this.pending.delete(device));
+      this.pending.set(device, pending);
+    }
+    return pending;
+  }
+
+  /** Its own ones of a table of named resources, in the order of the bindings. */
+  resources<R>(table: Readonly<Record<string, R | undefined>>) {
+    return this.bindings.map(({ name }) => {
+      const resource = table[name];
+      if (!resource) throw new Error(`"${this.label}" has no resource for "${name}"`);
+      return resource;
+    });
   }
 
   /** The resources in the order of the bindings. */
@@ -168,17 +195,72 @@ export class Kernel {
     }) });
   }
 
+  protected abstract create(device: GPUDevice): P;
+  protected abstract createAsync(device: GPUDevice): Promise<P>;
+
   // Said in full, because all resources that a pass declares are bound, whatever the compiler of the shader leaves out.
   private layout(device: GPUDevice) {
     let layout = this.layouts.get(device);
     if (!layout) this.layouts.set(device, layout = device.createBindGroupLayout({ label: this.label, entries: this.bindings.map(({ number, layout }) =>
-      ({ binding: number, visibility: GPUShaderStage.COMPUTE, ...layout })) }));
+      ({ binding: number, visibility: this.stage, ...layout })) }));
     return layout;
+  }
+
+  protected pipelineLayout(device: GPUDevice) {
+    return device.createPipelineLayout({ label: this.label, bindGroupLayouts: [this.layout(device)] });
+  }
+}
+
+export class Kernel extends Program<GPUComputePipeline> {
+  protected get stage() { return GPUShaderStage.COMPUTE; }
+
+  protected create(device: GPUDevice) { return device.createComputePipeline(this.descriptor(device)); }
+
+  protected async createAsync(device: GPUDevice) {
+    return device.createComputePipelineAsync ? device.createComputePipelineAsync(this.descriptor(device)) : this.create(device);
   }
 
   private descriptor(device: GPUDevice): GPUComputePipelineDescriptor {
     const { label, entryPoint, shader } = this;
-    return { label, layout: device.createPipelineLayout({ label, bindGroupLayouts: [this.layout(device)] }),
-      compute: { module: shader.module(device), entryPoint } };
+    return { label, layout: this.pipelineLayout(device), compute: { module: shader.module(device), entryPoint } };
   }
+}
+
+/** One triangle over all of its targets. Only the fragments have resources. */
+export class Blit extends Program<GPURenderPipeline> {
+  protected get stage() { return GPUShaderStage.FRAGMENT; }
+  private readonly corners: string;
+  private readonly formats: readonly GPUTextureFormat[];
+
+  /** @internal */
+  constructor(shader: Shader, corners: string, fragments: string, formats: readonly GPUTextureFormat[], label: string, bindings: readonly Binding[]) {
+    super(shader, fragments, label, bindings);
+    this.corners = corners;
+    this.formats = formats;
+  }
+
+  protected create(device: GPUDevice) { return device.createRenderPipeline(this.descriptor(device)); }
+
+  protected async createAsync(device: GPUDevice) {
+    return device.createRenderPipelineAsync ? device.createRenderPipelineAsync(this.descriptor(device)) : this.create(device);
+  }
+
+  private descriptor(device: GPUDevice): GPURenderPipelineDescriptor {
+    const { label, entryPoint, corners, formats } = this, module = this.shader.module(device);
+    return { label, layout: this.pipelineLayout(device), vertex: { module, entryPoint: corners },
+      fragment: { module, entryPoint, targets: formats.map(format => ({ format })) } };
+  }
+}
+
+/** Kernels of a family, each written when it is first needed. The key says everything that its text depends on. */
+export class Kernels {
+  private readonly kernels = new Map<string, Kernel>();
+
+  use(key: string, shader: () => Shader) {
+    let kernel = this.kernels.get(key);
+    if (!kernel) this.kernels.set(key, kernel = shader().kernel("main"));
+    return kernel;
+  }
+
+  clear() { this.kernels.clear(); }
 }
