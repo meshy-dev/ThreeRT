@@ -53,6 +53,10 @@ impl NetError {
     pub fn aborted() -> Self {
         NetError::new("ERR_ABORTED", "aborted")
     }
+    /// The connection went away, and nobody said more than that.
+    pub fn lost(&self) -> bool {
+        matches!(self.code, "ERR_CONNECTION_RESET" | "ERR_CONNECTION_CLOSED" | "ERR_CONNECTION_ABORTED" | "ERR_EMPTY_RESPONSE")
+    }
 }
 
 impl std::fmt::Display for NetError {

@@ -75,8 +75,12 @@ fn get(url: String) -> Result<(Head, Vec<u8>), String> {
 }
 
 fn get_until(url: String, cancel: &Arc<Cancel>) -> Result<(Head, Vec<u8>), String> {
+    ask("GET", url, cancel)
+}
+
+fn ask(method: &str, url: String, cancel: &Arc<Cancel>) -> Result<(Head, Vec<u8>), String> {
     let mut head = None;
-    let req = Request { method: "GET".into(), url, headers: vec![], body: None, redirect: RedirectMode::Follow };
+    let req = Request { method: method.into(), url, headers: vec![], body: None, redirect: RedirectMode::Follow };
     let body = fetch(req, cancel, |h| head = Some(h)).map_err(|e| e.to_string())?;
     Ok((head.unwrap(), body))
 }
@@ -100,6 +104,51 @@ fn a_connection_serves_the_next_request_too() {
             assert_eq!((head.status, body.as_slice()), (200, path.as_bytes()));
         }
         assert_eq!(connections.load(Ordering::SeqCst), 1, "tls {tls}");
+    }
+}
+
+/// The server closes a kept connection when the next request comes, with or without the start of an answer.
+#[test]
+fn a_request_goes_out_again_only_when_its_connection_was_lost() {
+    for (answer, asked, result) in [("", 3, "fine"), ("HTTP/1.1 200", 2, "ERR_RESPONSE_HEADERS_TRUNCATED"), ("hello\r\n\r\n", 2, "ERR_INVALID_HTTP_RESPONSE")] {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let port = server(false, move |mut peer, _| {
+            while request_head(&mut *peer).is_some() {
+                if count.fetch_add(1, Ordering::SeqCst) == 1 {
+                    return peer.write_all(answer.as_bytes()).unwrap();
+                }
+                peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nfine").unwrap();
+            }
+        });
+        let post = || ask("POST", format!("http://127.0.0.1:{port}/"), &Cancel::new().unwrap());
+        assert_eq!(post().unwrap().1, b"fine");
+        let second = post().map(|(_, body)| String::from_utf8(body).unwrap()).unwrap_or_else(|e| e);
+        assert!(second.contains(result), "{answer:?}: {second}");
+        assert_eq!(requests.load(Ordering::SeqCst), asked, "{answer:?}");
+    }
+}
+
+#[test]
+fn a_chunked_body_says_the_truth_about_its_size() {
+    let port = server(false, |mut peer, _| {
+        let head = request_head(&mut *peer).unwrap();
+        let body = head.split(' ').nth(1).unwrap()[1..].replace('_', "\r\n").replace('~', " ");
+        write!(peer, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{body}").unwrap();
+    });
+    let body = |chunks: &str| get(format!("http://127.0.0.1:{port}/{chunks}")).map(|(_, b)| String::from_utf8(b).unwrap()).unwrap_or_else(|e| e);
+    assert_eq!(body("5_hello_1~~;name=x_!_0__"), "hello!");
+    for (chunks, error) in [
+        ("ffffffffffffffff_hello_0__", "ERR_FILE_TOO_BIG"),
+        ("1_h_ffffffffffffffff_hello_0__", "ERR_FILE_TOO_BIG"),
+        ("1ffffffffffffffff_hello_0__", "ERR_INVALID_CHUNKED_ENCODING"),
+        ("+5_hello_0__", "ERR_INVALID_CHUNKED_ENCODING"),
+        ("_hello_0__", "ERR_INVALID_CHUNKED_ENCODING"),
+        ("4_hello_0__", "ERR_INVALID_CHUNKED_ENCODING"),
+        ("5_hel", "ERR_INCOMPLETE_CHUNKED_ENCODING"),
+    ] {
+        let e = body(chunks);
+        assert!(e.contains(error), "{chunks}: {e}");
     }
 }
 

@@ -281,17 +281,19 @@ fn read_head(stream: &mut Stream) -> Result<(u16, String, Vec<(String, String)>,
         if buf.len() > 256 * 1024 {
             return Err(NetError::new("ERR_RESPONSE_HEADERS_TOO_BIG", ""));
         }
-        let n = stream.read(&mut chunk).map_err(|e| NetError::io(&e))?;
-        if n == 0 {
-            let code = if buf.is_empty() { "ERR_EMPTY_RESPONSE" } else { "ERR_CONNECTION_CLOSED" };
-            return Err(NetError::new(code, ""));
+        match stream.read(&mut chunk).map_err(|e| NetError::io(&e)) {
+            Ok(0) if buf.is_empty() => return Err(NetError::new("ERR_EMPTY_RESPONSE", "")),
+            Ok(0) => return Err(NetError::new("ERR_RESPONSE_HEADERS_TRUNCATED", "")),
+            Err(e) if e.lost() && !buf.is_empty() => return Err(NetError::new("ERR_RESPONSE_HEADERS_TRUNCATED", e.detail)),
+            Err(e) => return Err(e),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
-        buf.extend_from_slice(&chunk[..n]);
     }
 }
 
-/// Send one request and read the response head (1xx responses skipped). A reused connection
-/// that fails before any response byte is retried once on a fresh one, as Chromium does.
+/// Send one request and read the response head (1xx responses skipped). A server may close a connection it has kept
+/// just as the next request is on its way. Such a request, lost before any byte of an answer, goes out once more on a
+/// new connection, whatever its method, as in Chromium and Firefox. No other failure sends a request twice.
 fn exchange(url: &Url, method: &str, headers: &[(String, String)], body: Option<&[u8]>, cancel: &Arc<Cancel>) -> Result<Response, NetError> {
     let mut attempt = 0;
     loop {
@@ -316,7 +318,7 @@ fn exchange(url: &Url, method: &str, headers: &[(String, String)], body: Option<
         };
         let (mut status, mut reason, mut hdrs, mut version, mut rest) = match head {
             Ok(h) => h,
-            Err(_) if reused && attempt == 1 => continue,
+            Err(e) if reused && e.lost() => continue,
             Err(e) => return Err(e),
         };
         // 1xx (100 Continue, 103 Early Hints): another head follows.
@@ -373,6 +375,15 @@ fn read_head_more(stream: &mut Stream, mut buf: Vec<u8>) -> Result<HeadParts, Ne
     }
 }
 
+/// The size at the start of a chunk's first line: digits, with nothing but spaces after them.
+fn chunk_size(line: &[u8]) -> Option<usize> {
+    let digits = line.split(|b| *b == b';').next()?.trim_ascii_end();
+    if !digits.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    usize::from_str_radix(str::from_utf8(digits).ok()?, 16).ok()
+}
+
 impl Response {
     fn fill(&mut self) -> Result<usize, NetError> {
         let mut chunk = [0u8; 64 * 1024];
@@ -425,9 +436,8 @@ impl Response {
                             return Err(NetError::new("ERR_INCOMPLETE_CHUNKED_ENCODING", ""));
                         }
                     };
-                    let line = latin1(&self.buf[pos..line_end]);
-                    let size = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
-                        .map_err(|_| NetError::new("ERR_INVALID_CHUNKED_ENCODING", line.clone()))?;
+                    let line = &self.buf[pos..line_end];
+                    let size = chunk_size(line).ok_or_else(|| NetError::new("ERR_INVALID_CHUNKED_ENCODING", latin1(line)))?;
                     pos = line_end + 2;
                     if size == 0 {
                         // trailers, then a blank line
@@ -447,7 +457,8 @@ impl Response {
                         }
                         break;
                     }
-                    if out.len() + size > limit {
+                    // (The size is the server's word: it can be any number.)
+                    if size > limit - out.len() {
                         return Err(too_big());
                     }
                     while self.buf.len() < pos + size + 2 {
@@ -457,6 +468,9 @@ impl Response {
                     }
                     out.extend_from_slice(&self.buf[pos..pos + size]);
                     pos += size + 2;
+                    if &self.buf[pos - 2..pos] != b"\r\n" {
+                        return Err(NetError::new("ERR_INVALID_CHUNKED_ENCODING", "a chunk is longer than it says"));
+                    }
                     // Keep the buffer small for long streams.
                     if pos > 1 << 20 {
                         self.buf.drain(..pos);
