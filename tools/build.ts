@@ -11,7 +11,7 @@ import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, re
 import { join, resolve } from "node:path";
 import { build } from "esbuild";
 import { bundleHybridEntry, reconstructionHint, type HybridBuildDefaults } from "./hybrid-entry.ts";
-import { entryRoot, viteProject, type EntryBundler } from "./hybrid-vite.ts";
+import { entryRoot, type EntryBundler } from "./hybrid-vite.ts";
 import { windowsJsc } from "./windows-jsc.ts";
 import { hybridChoices, hybridSettingError } from "../packages/three/src/hybrid-settings.ts";
 import { hybridValueFlags } from "../cli/src/hybrid-flags.ts";
@@ -150,11 +150,11 @@ function formatMiB(bytes: number): string {
 }
 
 /** What puts the project's saved edits on the game, or undefined without any. */
-async function savedEdits({ project, base, bundler, edits }: BuildOptions, entry: string) {
+async function savedEdits({ project, base, bundler, edits, assets }: BuildOptions, entry: string, vite?: { publicDir?: string }) {
   const file = resolve(entry), home = project ?? base ?? entryRoot(file, bundler);
   if (!edits || !home || !existsSync(join(home, "edits"))) return;
   const { editsFile } = await import("../cli/src/edit-release.ts");
-  const before = await editsFile(home, file, { base, vite: !!viteProject(file, base, bundler) });
+  const before = await editsFile(home, file, { base, vite, assets });
   if (before) console.log("[build] With the saved edits of " + join(home, "edits") + ". --no-edits leaves them out.");
   return before;
 }
@@ -201,7 +201,7 @@ async function bundleWebGpuJs(renderer: "webgpu" | "hybrid", opts: BuildOptions)
     }
     const source = await bundleHybridEntry(entry, {
       defaults, assets, html, base, out: outDir, bundler: opts.bundler,
-      stageApp: !!app, renderer: app && rendererRequirements(app), before: await savedEdits(opts, entry),
+      stageApp: !!app, renderer: app && rendererRequirements(app), before: vite => savedEdits(opts, entry, vite),
     });
     // Publish the matching runtime and application only after the project
     // build, native linking and asset checks have all succeeded.

@@ -1,14 +1,14 @@
 // Ordinary builds with the saved edits in them: they show what the live game shows, and have nothing of the editor.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { Worker } from "node:worker_threads";
 import { build as bundle } from "esbuild";
 import { bytesOf } from "./edit-samples.ts";
-import { editsLeftOut, editsModule } from "../src/edit-release.ts";
+import { editsFile, editsLeftOut, editsModule } from "../src/edit-release.ts";
 import { Store } from "../src/edit-store.ts";
 import type { Plan } from "../src/edit-plan.ts";
 
@@ -109,6 +109,32 @@ test("an ordinary build takes the edits along, and without any it is what it was
   store.move("assets/rock.glb", -1);
   assert.equal((await build("undone")).script, bare.script, "all undone");
   assert.equal(editsLeftOut(project), undefined);
+});
+
+test("a build by the project's own Vite finds the files of the public folder, whatever its name, and those beside the page", async () => {
+  const root = mkdtempSync(join(tmpdir(), "edit-vite-")), files = ["static/rock.glb", "assets/crate.glb", "src/lamp.glb"], own = new Store(root);
+  for (const f of files) { mkdirSync(join(root, f, ".."), { recursive: true }); writeFileSync(join(root, f), bytesOf("rock")); own.apply(f, { add: [{ op: "scale", height: 2 }] }, {}, "cli"); }
+  const warned: string[] = [], { warn } = console;
+  console.warn = text => { warned.push(text); };
+  const written = await editsFile(root, join(root, "ui/game.html"), { base: root, vite: { publicDir: join(root, "static") }, assets: join(root, "assets") }).finally(() => { console.warn = warn; });
+  const site = JSON.parse(readFileSync(written!, "utf8").match(/site: \{ root: ("\w+"), files: (\{.*?\}) \}/)!.slice(1).reduce((r, f) => `{"root":${r},"files":${f}}`));
+  assert.deepEqual(site, { root: "static", files: { "assets/crate.glb": "assets/crate.glb" } });
+  assert.equal(warned.length, 1);
+  assert.match(warned[0], /src\/lamp\.glb may not show/);
+  // The game's page, in a folder of the site and later at an address that the game has given it.
+  const g = globalThis as any, { location } = g, { fileIn } = await import("../live-edit/track.ts" as string);
+  try {
+    g.location = { href: "http://localhost/ui/game.html" };
+    g.__native = {};
+    const found = fileIn(site);
+    g.location = { href: "http://localhost/level/2" };
+    assert.deepEqual(["/rock.glb", "/assets/crate.glb", "blob:http://localhost/1"].map(found), ["static/rock.glb", "assets/crate.glb", ""]);
+    delete g.__native;
+    g.location = { href: "http://games/mine/ui/game.html" };
+    const page = fileIn({ root: "public", page: "ui/game.html" });
+    g.location = { href: "http://games/mine/level/2" };
+    assert.deepEqual(["/mine/rock.glb", "/rock.glb"].map(page), ["public/rock.glb", ""]);
+  } finally { delete g.__native; g.location = location; rmSync(root, { recursive: true, force: true }); }
 });
 
 test("the module has what applies the edits and nothing of the editor", async () => {

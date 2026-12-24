@@ -5,7 +5,10 @@
 
 const TYPES = ["keydown", "keyup", "keypress", "pointerdown", "pointermove", "pointerup", "pointercancel", "lostpointercapture", "gotpointercapture",
   "mousedown", "mousemove", "mouseup", "click", "dblclick", "auxclick", "contextmenu", "wheel", "input", "change", "focus", "blur", "focusin", "focusout",
-  "compositionstart", "compositionupdate", "compositionend", "pointerlockchange", "pointerlockerror", "resize"];
+  "compositionstart", "compositionupdate", "compositionend", "pointerlockchange", "pointerlockerror", "resize", "visibilitychange"];
+
+/** Whether an event is the window's own. On the desktop host its target is another object than `window`. */
+export const isWindow = (target: EventTarget | null) => !!target && !(target as Partial<Node>).nodeType;
 
 export interface InputHost {
   /** The pause key was pressed. */
@@ -34,11 +37,16 @@ export class InputGate {
   private before: HTMLElement | null = null;
   private replaying = false;
   private view = "";
+  /** The window has another size since the pause began. */
+  private resized = false;
+  /** The page is about to go: a game saves its progress then. */
+  private leaving = false;
 
   constructor(panel: () => Element | undefined, host: InputHost, hotkey = "Backquote") {
     this.panel = panel; this.host = host; this.hotkey = hotkey;
     this.view = this.viewport();
     for (const type of TYPES) window.addEventListener(type, e => this.see(e), { capture: true, passive: false });
+    for (const type of ["pagehide", "pageshow"]) window.addEventListener(type, () => { this.leaving = type === "pagehide"; }, true);
     const { captured } = this, capture = Element.prototype.setPointerCapture;
     Element.prototype.setPointerCapture = function (id) { captured.add({ el: this, id }); capture.call(this, id); };
   }
@@ -48,22 +56,24 @@ export class InputGate {
   private see(e: Event) {
     if (this.replaying) return;
     const { type } = e, key = e as KeyboardEvent, pointer = e as PointerEvent;
-    // The panel's layout can look like a window change. A paused game gets only real ones.
+    // The panel's layout can look like a window change. A paused game gets only real ones, and what comes after them: the
+    // desktop host says so again when the page's boxes have their new sizes.
     if (type === "resize") {
       const now = this.viewport();
-      if (now === this.view && this.paused) e.stopImmediatePropagation();
+      if (now !== this.view) this.resized = true;
+      if (this.paused && !this.resized) e.stopImmediatePropagation();
       this.view = now;
       return;
     }
+    if (type === "visibilitychange" && this.leaving) return;
     const again = type === "keydown" && this.down.has(key.code) && !key.repeat;
     if (type === "keydown") this.down.add(key.code);
     if (type === "keyup") this.down.delete(key.code);
     if (type === "pointerdown") this.buttonsDown.add(pointer.button);
     if (type === "pointerup") this.buttonsDown.delete(pointer.button);
     if (type === "pointercancel") this.buttonsDown.clear();
-    if (type === "blur" && e.target === window) { this.down.clear(); this.buttonsDown.clear(); }
-
-    const target = e.target as Node | null, onPanel = !!target && target !== (window as unknown as Node) && !!this.panel()?.contains?.(target);
+    const target = e.target as Node | null, onWindow = isWindow(target), onPanel = !!target && !onWindow && !!this.panel()?.contains?.(target);
+    if (type === "blur" && onWindow) { this.down.clear(); this.buttonsDown.clear(); }
     const typing = onPanel && (target as Element).getAttribute("data-act") === "note" && !!(target as HTMLInputElement).value;
     // Pressing the pause button takes the focus from the game before the click arrives.
     if (type === "pointerdown" && onPanel && !this.paused) this.before = document.activeElement as HTMLElement | null;
@@ -75,6 +85,8 @@ export class InputGate {
     if (type === "pointermove" && !this.paused && !document.pointerLockElement) this.host.moved();
     if (this.paused || onPanel) {
       e.stopImmediatePropagation();
+      // A link or a form of the paused game would load another page.
+      if (!onPanel && (type === "click" || type === "auxclick")) e.preventDefault();
       this.host.handle(e, onPanel);
       return;
     }
@@ -86,7 +98,7 @@ export class InputGate {
         pointerType: pointer.pointerType, isPrimary: true, clientX: pointer.clientX, clientY: pointer.clientY } });
     }
     if (type === "pointerup") this.buttonsTold.delete(pointer.button);
-    if (type === "blur" && e.target === window) { this.told.clear(); this.buttonsTold.clear(); }
+    if (type === "blur" && onWindow) { this.told.clear(); this.buttonsTold.clear(); }
   }
 
   /** The game compares an event's time with its clock. */
@@ -94,6 +106,7 @@ export class InputGate {
 
   pause() {
     this.paused = true;
+    this.resized = false;
     for (const { el, id } of this.captured) if (el.hasPointerCapture?.(id)) el.releasePointerCapture(id);
     this.captured.clear();
     const active = document.activeElement as HTMLElement | null;

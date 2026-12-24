@@ -36,9 +36,10 @@ export class Session extends EventEmitter {
   /** For a game in a browser's page: the line to it, and its address. */
   private page?: PageLine;
   private server?: { url: string; close(): Promise<void> };
-  /** The page of a desktop game that reads the messages, and how many it has been sent. */
+  /** The page of a desktop game that reads the messages, how many it has been sent, and how many of them are deleted. */
   private reader = 0;
   private sent = 0;
+  private gone = 0;
   private test?: TestRun;
   private asks = 0;
   private readonly answers = new Map<number, { done(v: unknown): void; fail(e: Error): void }>();
@@ -135,16 +136,12 @@ export class Session extends EventEmitter {
   private clear() {
     const dir = join(this.build.out, "_assets");
     if (existsSync(dir)) for (const f of readdirSync(dir)) if (f.startsWith("11fe".repeat(12))) rmSync(join(dir, f), { force: true });
-    this.sent = 0;
+    this.sent = this.gone = 0;
   }
 
   send(m: ToGame) {
     if (this.page) { this.page.send(JSON.stringify(m)); return; }
-    const dir = join(this.build.out, "_assets");
-    writeWhole(join(dir, messageFile(this.sent, this.reader)), JSON.stringify(m));
-    // The game has read everything older long ago.
-    if (this.sent > 200) rmSync(join(dir, messageFile(this.sent - 200, this.reader)), { force: true });
-    this.sent++;
+    writeWhole(join(this.build.out, "_assets", messageFile(this.sent++, this.reader)), JSON.stringify(m));
   }
 
   /** Has the driver inside the game do something and waits for its answer. */
@@ -185,6 +182,8 @@ export class Session extends EventEmitter {
     const { store } = this;
     switch (m.t) {
       case "hello": this.clear(); this.reader = m.page; this.send(this.hello()); return;
+      // A window that is covered draws nothing and reads nothing, so the tool can't guess how far the game is.
+      case "read": for (; this.gone < m.count; this.gone++) rmSync(join(this.build.out, "_assets", messageFile(this.gone, this.reader)), { force: true }); return;
       case "did": {
         const a = this.answers.get(m.id);
         this.answers.delete(m.id);

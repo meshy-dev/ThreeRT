@@ -4,7 +4,7 @@
 import { realNow, realTimeout } from "./clock.ts";
 import { LINE, messageFile, type ToGame, type ToTool } from "./messages.ts";
 
-interface Host { readAsset?(id: string): ArrayBuffer | Uint8Array | string }
+interface Host { log(level: string, text: string): void; readAsset?(id: string): ArrayBuffer | Uint8Array | string }
 const host = () => (globalThis as unknown as { __native?: { sys?: Host } }).__native?.sys;
 
 /** How long a desktop game waits for its first message, in milliseconds. */
@@ -26,7 +26,8 @@ export class Link {
     for (const end = realNow() + PATIENCE; !this.first.length && realNow() < end;) this.first.push(...this.read());
   }
 
-  send(m: ToTool) { if (this.page) this.page.send(JSON.stringify(m)); else console.log("@live " + JSON.stringify(m)); }
+  /** Not through console.log: a game may turn that off. */
+  send(m: ToTool) { if (this.page) this.page.send(JSON.stringify(m)); else host()?.log("log", "@live " + JSON.stringify(m)); }
 
   /** Takes every message that has arrived. */
   poll() {
@@ -40,7 +41,7 @@ export class Link {
       let data: ArrayBuffer | Uint8Array | string | undefined;
       try { data = host()?.readAsset?.(messageFile(this.next, this.id)); } catch { return; }
       if (data === undefined) return;
-      this.next++;
+      if (++this.next % 100 === 0) this.send({ t: "read", count: this.next });
       yield typeof data === "string" ? data : new TextDecoder().decode(data);
     }
   }

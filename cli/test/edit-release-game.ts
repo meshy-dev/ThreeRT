@@ -45,7 +45,7 @@ const own = () => [performance, performance.now, Date, setTimeout, setInterval, 
 if (mode === "build") await load(module);
 if (mode === "live") {
   let sent = false;
-  globals.__native = { sys: { readAsset: () => sent ? undefined : (sent = true, JSON.stringify(hello)) } };
+  globals.__native = { sys: { log() {}, readAsset: () => sent ? undefined : (sent = true, JSON.stringify(hello)) } };
   const { live } = await load("../live-edit/main.ts");
   live.start({ physics: [await load("@dimforge/rapier3d-compat")] });
 }

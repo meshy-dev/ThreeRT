@@ -34,8 +34,9 @@ interface EntryOptions {
   assets?: string;
   out?: string;
   defaults?: HybridBuildDefaults;
-  /** Runs in full before the entry: a development tool that wraps the game. */
-  before?: string;
+  /** Runs in full before the entry: a development tool that wraps the game. A function gets what the project's Vite has
+   *  built, if one builds it. */
+  before?: string | ((vite?: ViteEntry) => string | undefined | Promise<string | undefined>);
   /** Names to replace in one source file, as esbuild's `define`. For tools that hand the game another clock. */
   define?: (file: string) => Record<string, string> | undefined;
 }
@@ -171,7 +172,8 @@ async function linkEntry(path: string, base: string, opts: EntryOptions, vite?: 
     html = /<(head|body)[\s>]/i.test(html) ? `<html>${html}</html>` : `<html><head></head><body>${html}</body></html>`;
   }
   const shim = join(root, "webgpu/entry/renderer.ts");
-  const before = opts.before ? "await import(" + JSON.stringify(resolve(opts.before)) + ");" : "";
+  const first = typeof opts.before === "function" ? await opts.before(vite) : opts.before;
+  const before = first ? "await import(" + JSON.stringify(resolve(first)) + ");" : "";
   const run = opts.renderer
     ? "async()=>{" + before + rendererEntry(path, opts.renderer, "webgpu") + "}"
     : before ? "async()=>{" + before + "await import(" + JSON.stringify(path) + ")}"

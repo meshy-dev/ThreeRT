@@ -3,6 +3,7 @@
 import * as THREE from "three/webgpu";
 import { realNow } from "./clock.ts";
 import type { FreeCamera } from "./free.ts";
+import { isWindow } from "./input.ts";
 import type { Under } from "./pick.ts";
 import type { Stage, View } from "./stage.ts";
 
@@ -53,7 +54,7 @@ export class Look {
     else if (type === "pointerdown" && !this.drag) this.drag = { x: p.clientX, y: p.clientY, from: { x: p.clientX, y: p.clientY }, side: p.button !== 0 || p.shiftKey, button: p.button };
     else if (type === "wheel") this.wheel(e as WheelEvent);
     else if (type === "keydown" || type === "keyup") this.key(e as KeyboardEvent);
-    else if (type === "blur" && e.target === window) this.keys.clear();
+    else if (type === "blur" && isWindow(e.target)) this.keys.clear();
     // The page must not scroll, open its menu, select text or take the focus from a note that has been begun.
     if (type === "wheel" || type === "contextmenu" || type === "mousedown") e.preventDefault();
   }

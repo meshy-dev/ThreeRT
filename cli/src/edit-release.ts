@@ -1,6 +1,6 @@
 // The saved edits in an ordinary build: a module that runs before the game and puts them on it (cli/live-edit/player.ts).
 // It has the lists of operations and what applies them, and nothing of the editor.
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { REPO } from "./bundle.ts";
 import { packagesOf } from "./edit-build.ts";
@@ -46,23 +46,33 @@ export function editsModule(project: string, options: { physics?: string[]; root
   return assets.length ? moduleFor(assets, options) : undefined;
 }
 
-function moduleFor(assets: Saved[], { physics = [], root = "", web = false }: { physics?: string[]; root?: string; web?: boolean }): string {
-  const site = [root && `root: ${JSON.stringify(root)}`, web && `files: JSON.parse("__THREERT_FILES__"), page: "__THREERT_PAGE__"`].filter(Boolean).join(", ");
+function moduleFor(assets: Saved[], { physics = [], root = "", web = false, files = {} }: { physics?: string[]; root?: string; web?: boolean; files?: Record<string, string> }): string {
+  const site = [root && `root: ${JSON.stringify(root)}`, Object.keys(files).length && `files: ${JSON.stringify(files)}`, web && `files: JSON.parse("__THREERT_FILES__"), page: "__THREERT_PAGE__"`].filter(Boolean).join(", ");
   return `// Made by threert build from the project's edits folder. Runs before the game.\n${physics.map((p, i) => `import * as physics${i} from ${JSON.stringify(p)};\n`).join("")}` +
     `import { start } from ${JSON.stringify(join(REPO, "cli/live-edit/player.ts"))};\n` +
     `start({ physics: [${physics.map((_, i) => "physics" + i).join(", ")}], ${site && `site: { ${site} }, `}assets: ${JSON.stringify(assets)} });\n`;
 }
 
 /** Writes the module into the project's folder for generated files, for the `before` option of bundleHybridEntry().
- *  `base`: the folder that the game's site starts from. `vite`: the project's own Vite builds the game. */
-export async function editsFile(project: string, entry: string, { base = project, vite = false } = {}): Promise<string | undefined> {
+ *  `base`: the folder that the game's site starts from. `vite`: the project's own Vite builds the game, with this public
+ *  folder. `assets`: the folder that the build takes along from beside the page. */
+export async function editsFile(project: string, entry: string, { base = project, vite, assets: beside }: { base?: string; vite?: { publicDir?: string }; assets?: string } = {}): Promise<string | undefined> {
   const assets = savedEdits(resolve(project)), file = join(project, ".threert", "edit", "release.ts");
   if (!assets.length) return;
+  if (!vite) {
+    const physics = (await packagesOf(entry)).filter(p => /^@dimforge\/rapier3d/.test(p));
+    writeWhole(file, moduleFor(assets, { physics, root: relative(project, base).split(sep).join("/") }));
+    return file;
+  }
   // Vite has its public folder at the start of the site, and the physics library already inside what it makes: another
   // copy of that one would hear nothing of the game's colliders.
-  if (vite) for (const { key } of assets) if (!/^(code:|public\/)/.test(key)) console.warn(`The edits of ${key} may not show: Vite gives a file outside its public folder another name.`);
-  const root = vite ? "public" : relative(project, base).split(sep).join("/"), physics = vite ? [] : (await packagesOf(entry)).filter(p => /^@dimforge\/rapier3d/.test(p));
-  writeWhole(file, moduleFor(assets, { physics, root }));
+  const real = (path: string) => existsSync(path) ? realpathSync(path) : resolve(path), way = (a: string, b: string) => relative(real(a), real(b)).split(sep).join("/");
+  const root = vite.publicDir ? way(project, vite.publicDir) : "", kept = beside && way(project, beside) + "/", files: Record<string, string> = {};
+  for (const { key } of assets) {
+    if (kept && key.startsWith(kept)) files[way(base, join(project, key))] = key;
+    else if (!key.startsWith("code:") && !(root && key.startsWith(root + "/"))) console.warn(`The edits of ${key} may not show: Vite gives a file outside its public folder another name.`);
+  }
+  writeWhole(file, moduleFor(assets, { root, files }));
   return file;
 }
 

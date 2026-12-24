@@ -602,17 +602,20 @@ function forget(family: Family) {
   if (family.copies.length >= 64 && Math.log2(family.copies.length) % 1 === 0) family.copies = family.copies.filter(c => whereabouts(c) !== "nowhere");
 }
 
-/** The place in the project that an address of the game's site says. */
 /** Where a built site has the files of its project. `files`: those with another path than in the project. `root`: the
  *  folder of the project that the site starts from. `page`: the page's place in the site, which can be put anywhere on a
  *  server. */
 export interface Site { files?: Record<string, string>; root?: string; page?: string }
 /** From the address that a game asks for to the file of its project. Empty for a file of somebody else's. */
-export const fileIn = ({ files = {}, root, page = "" }: Site) => (url: string): string => {
-  const { origin, protocol } = new URL(url, location.href), base = pathIn(location.href).split("/").slice(0, -page.split("/").length).map(d => d + "/").join(""), whole = pathIn(url);
-  if (/^(blob|data):$/.test(protocol) || origin !== new URL(location.href).origin || !whole.startsWith(base)) return "";
-  const path = whole.slice(base.length);
-  return Object.hasOwn(files, path) ? files[path] : root ? `${root}/${path}` : path;
+export const fileIn = ({ files = {}, root, page = "" }: Site) => {
+  // From the address at the start: a game can show another one later. A desktop game has all of its origin to itself.
+  const { origin } = new URL(location.href), top = "__native" in globalThis ? [] : pathIn(location.href).split("/").slice(0, -page.split("/").length), base = top.map(d => d + "/").join("");
+  return (url: string): string => {
+    const at = new URL(url, location.href), whole = pathIn(url);
+    if (/^(blob|data):$/.test(at.protocol) || at.origin !== origin || !whole.startsWith(base)) return "";
+    const path = whole.slice(base.length);
+    return Object.hasOwn(files, path) ? files[path] : root ? `${root}/${path}` : path;
+  };
 };
 
 export function pathIn(url: string): string {

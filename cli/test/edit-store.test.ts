@@ -242,15 +242,16 @@ const refused = (version: number, note?: number, key = lantern): ToTool => ({ t:
 /** Stands in for the desktop host: a page that says what it has been sent, and that can be loaded again. */
 const HOST = `#!/usr/bin/env node
 import { readFileSync, writeSync } from "node:fs";
-console.log = text => writeSync(2, "[log] " + text + "\\n");
-globalThis.__native = { sys: { readAsset: id => readFileSync("_assets/" + id) } };
+const nap = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
+globalThis.__native = { sys: { log: (level, text) => writeSync(2, "[" + level + "] " + text + "\\n"), readAsset: id => readFileSync("_assets/" + id) } };
 const { Link } = await import(${JSON.stringify(pathToFileURL(resolve(import.meta.dirname, "../live-edit/link.ts")).href)});
 let link;
 const open = () => {
   const seen = [], page = link = new Link();
   page.onMessage = m => {
     seen.push(m.t === "hello" ? m : m.t);
-    if (m.act === "reload") open(); else if (m.act === "seen") page.send({ t: "did", id: m.id, result: seen });
+    if (m.act === "reload") open(); else if (m.t === "do") page.send({ t: "did", id: m.id, result: seen });
+    if (m.act === "nap") nap();
   };
   page.poll();
   page.send({ t: "ready", at: 0 });
@@ -264,18 +265,22 @@ test("a desktop game that loads its page again has its edits and its line to the
   writeFileSync(binary, HOST, { mode: 0o755 });
   mkdirSync(join(dir, "out/_assets"), { recursive: true });
   await s.start([]);
+  const late = setTimeout(() => s.stop(), 60000);
   try {
     const [first, ...rest] = await s.do("seen");
     assert.deepEqual([first.t, first.assets, rest], ["hello", [], ["do"]]);
-    // As many as a slider sends: the oldest are deleted by then.
+    // A game whose window is covered reads nothing for a while.
+    await s.do("nap");
     for (let i = 0; i < 300; i++) s.send({ t: "status", note: 1, text: "…" });
+    assert.equal((await s.do("seen")).filter((t: string) => t === "status").length, 300);
+    assert.ok(readdirSync(join(dir, "out/_assets")).length < 100, "what the game has read is deleted");
     s.store.apply(rock, FLAT, {}, "cli");
     const ready = s.next("ready");
     await assert.rejects(s.do("reload"), /opened again/);
     await ready;
     const [again, ...more] = await s.do("seen");
     assert.deepEqual([again.t, again.assets.map((a: AssetState) => [a.key, a.steps.length]), more.filter((t: string) => t !== "state")], ["hello", [[rock, 1]], ["do"]]);
-  } finally { s.stop(); await s.exit; }
+  } finally { clearTimeout(late); s.stop(); await s.exit; }
   assert.deepEqual(readdirSync(join(dir, "out/_assets")), []);
 });
 

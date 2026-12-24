@@ -186,6 +186,13 @@ The notes and how they are judged are in [notes/](notes/README.md), the measurem
   answer warns of it.
 - Files that use `import.meta.url` are built without the game's `tsconfig.json`, in ordinary builds too.
 - The desktop host sets up no Edit menu, so Cmd+V into a note may do nothing. Nobody has tried it yet.
+- The desktop host is built once. After an update of ThreeRT, delete the game's `.threert/desktop/threert-hybrid` to have
+  it built again. An old one can miss what a game's page asks for, such as `location.reload()`.
+- A game in a page that gives itself another address with `history.pushState` can't be loaded again at that address while
+  it is open for editing. Queries and fragments are fine.
+- A Vite project has to start in the folder of its `threert.json`. One in a folder below it, named with `root`, does not
+  open for editing, or opens without its public files.
+- Scripts in the page of a Vite project that are no modules keep the real clock and run on during a pause.
 - An asset compressed with Draco, meshopt or Basis textures can be clicked, but its compressed parts can't be edited.
 - Colliders follow for Rapier only.
 - A picture that can't be read, such as a compressed one, keeps an average light of a quarter under a new colour. Where the

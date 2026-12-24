@@ -35,6 +35,8 @@ export type ToGame =
 export type ToTool =
   /** A page of a desktop game starts, and waits for its first message. */
   | { t: "hello"; page: number }
+  /** It has read this many messages, so their files can go. */
+  | { t: "read"; count: number }
   | { t: "ready"; at: number }
   | { t: "picked"; key: string; copy: string; clicked: Clicked; at: number }
   | { t: "note"; note: number; key: string; text: string; place: Place; clicked: Clicked; clickAt: number; at: number }
