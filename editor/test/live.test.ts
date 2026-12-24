@@ -175,10 +175,14 @@ test("while paused the game hears nothing, and a locked pointer is free", { skip
   const s = await play(yard);
   await drawn(s);
   await s.do("listen");
-  await s.do("key", { code: "KeyQ", down: true });
-  await s.do("lock");
-  await s.do("key", { code: "KeyQ", down: false });
-  await until(s, async () => (await s.do("heard")).keyup === 1, "a key that reaches the running game");
+  // The host lets a game lock the pointer for one second after a key, and a busy computer can take longer than that.
+  let locked = false, keys = 0;
+  while (!locked && keys++ < 10) {
+    await s.do("key", { code: "KeyQ", down: true });
+    locked = await s.do("lock").then(() => true, (e: Error) => { if (!/requires user input/.test(e.message)) throw e; return false; });
+    await s.do("key", { code: "KeyQ", down: false });
+  }
+  await until(s, async () => (await s.do("heard")).keyup === keys, "a key that reaches the running game");
   assert.ok((await s.do("heard")).locked, "the pointer is locked");
   await s.do("pause");
   const before = await s.do("heard"), game = await s.do("game");

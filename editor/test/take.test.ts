@@ -370,7 +370,9 @@ test("the nearest vertex is found at once, and is the same as when every one is 
   const far = (v: number, i: number) => (p[v * 3] - places[i]) ** 2 + (p[v * 3 + 1] - places[i + 1]) ** 2 + (p[v * 3 + 2] - places[i + 2]) ** 2 + (1 - n[v * 3] * normals[i] - n[v * 3 + 1] * normals[i + 1] - n[v * 3 + 2] * normals[i + 2]) * 1e-6 * size * size;
   for (let i = 0; i < places.length; i += 3) assert.ok(far(found[i / 3], i) <= Math.min(...Array.from(new Set(index), v => far(v, i))) + 1e-12, String(i));
   // A parasol: nearly all of it at one end of its longest side.
-  const wide = 40000, sheet = Float32Array.from({ length: wide * 3 }, (_, i) => i % 3 === 1 ? 5 : ((i / 3 | 0) * (i % 3 ? 7919 : 104729) % 10007) / 10007), up = sheet.map((_, i) => i % 3 === 1 ? 1 : 0), all = { index: Uint32Array.from({ length: wide + 1 }, (_, i) => i), normal: Float32Array.of(...up, 0, 1, 0) } as Part, from = performance.now();
+  const wide = 40000, sheet = Float32Array.from({ length: wide * 3 }, (_, i) => i % 3 === 1 ? 5 : ((i / 3 | 0) * (i % 3 ? 7919 : 104729) % 10007) / 10007), up = sheet.map((_, i) => i % 3 === 1 ? 1 : 0), all = { index: Uint32Array.from({ length: wide + 1 }, (_, i) => i), normal: Float32Array.of(...up, 0, 1, 0) } as Part, from = process.cpuUsage();
   nearest(Float32Array.of(...sheet, 0, -5, 0), all, sheet.map(v => v + 0.01), up);
-  assert.ok(performance.now() - from < 5000, `${Math.round(performance.now() - from)} ms`);
+  // The time that it has worked, as a busy computer can let it wait for long.
+  const { user } = process.cpuUsage(from);
+  assert.ok(user < 3e6, `${Math.round(user / 1000)} ms`);
 });
