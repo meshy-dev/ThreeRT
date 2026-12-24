@@ -119,12 +119,12 @@ impl MetalWindow {
             .ok_or_else(|| format!("No linear RGBA8 surface in {:?}", caps.formats))?;
         // three.js asks the canvas for COPY_SRC; matching it skips a full-screen blit.
         config.usage |= caps.usages & wgpu::TextureUsages::COPY_SRC;
-        // (Metal has one mode besides opaque. Core Animation takes the layer's colours as premultiplied, as a page's are.)
-        let alpha = if clear { wgpu::CompositeAlphaMode::PostMultiplied } else { wgpu::CompositeAlphaMode::Opaque };
+        // A page's colours are premultiplied, and so are a layer's.
+        let alpha = if clear { wgpu::CompositeAlphaMode::PreMultiplied } else { wgpu::CompositeAlphaMode::Opaque };
         if caps.alpha_modes.contains(&alpha) {
             config.alpha_mode = alpha;
         } else if clear {
-            return Err(format!("{SURFACE} cannot be clear"));
+            return Err(format!("{SURFACE} cannot be clear: it has {:?}", caps.alpha_modes));
         }
         config.present_mode = wgpu::PresentMode::Fifo;
         config.desired_maximum_frame_latency = 2;
@@ -283,6 +283,7 @@ pub extern "C" fn threert_start(
         init();
         drop(PAGE.take());
         take_messages();
+        super::COVERED.set(false);
         let view = Viewport::new(width, height, scale)?;
         let config = view.boot(serde_json::from_str(unsafe { text(boot)? }).map_err(|e| format!("Boot JSON: {e}"))?)?;
         let window = MetalWindow::new(layer, view, config["clear"] == true)?;
@@ -393,6 +394,19 @@ pub extern "C" fn threert_visible(visible: bool) -> *mut c_char {
                 saves::flush();
             }
             told
+        })
+    })
+}
+
+/// Whether nobody can see the page although its host runs on (a window behind others). Its timers and its sound go on;
+/// its animation frames wait, and `document.hidden` is true. A host whose whole app is put away says threert_visible.
+#[unsafe(no_mangle)]
+pub extern "C" fn threert_covered(covered: bool) -> *mut c_char {
+    invoke(|| {
+        operate(|page| {
+            if super::COVERED.replace(covered) == covered { return Ok(()) }
+            let c = page.guest.ctx()?;
+            call(c, "windowEvent", &[c.str("visibility"), c.num(if covered { 0.0 } else { 1.0 })])
         })
     })
 }

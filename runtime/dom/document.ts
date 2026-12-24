@@ -270,6 +270,17 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
       return res;
     };
   }
+  const windowCanvas=g.__threertGpuCanvas;
+  // The window's canvas is no node of this document, and append() would put its name there as a text.
+  const nodes=(list:any[])=>list.map(n=>n&&typeof n==='object'?n:doc.createTextNode(String(n)));
+  for(const fn of ['append','prepend'] as const){
+    const own=both[fn];
+    if(typeof own==='function')both[fn]=function(this:any,...list:any[]){
+      if(!list.includes(windowCanvas))return own.apply(this,list);
+      const before=fn==='prepend'?this.firstChild:null;
+      for(const n of nodes(list))this.insertBefore(n,before);
+    };
+  }
   const range=Object.getPrototypeOf(doc.createRange());
   range.getBoundingClientRect=function(){
     const p=this.commonAncestorContainer;
@@ -386,7 +397,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     if(el.isConnected&&!notifyingLayout)estimates.set(el,estimate);
     return estimate;
   };
-  const chosen=(x:number,y:number)=>pick(active.values(),el=>boxes.get(el),x,y,covered)||doc.querySelector('canvas')||doc.body;
+  const chosen=(x:number,y:number)=>pick(active.values(),el=>boxes.get(el),x,y,covered)||doc.querySelector('canvas')||stage()||doc.body;
   doc.elementFromPoint=chosen;
   element.getBoundingClientRect=function(){return box(this);};
   element.getClientRects=function(){
@@ -499,8 +510,11 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
   // Route every ordinary 2D canvas to the same ThreeRT canvas implementation used on desktop.
   const cp=Object.getPrototypeOf(doc.createElement('canvas'));
   const previews=new CanvasPreviews();
-  const windowCanvas=g.__threertGpuCanvas;
   let primary:any;
+  // A renderer made without a canvas draws on the window's own. Put into the page it is an element like another: presses
+  // reach it, and what it does not stop goes on to its parent.
+  const stage=()=>primary??(!desktop&&windowCanvas?._ctx&&windowCanvas.parentNode?windowCanvas:undefined);
+  if(!desktop&&windowCanvas)windowCanvas._eventParent=()=>windowCanvas.parentNode??doc;
   if(desktop)cp._eventParent=function(){return this.parentNode??(this===primary?doc:null);};
   function bindWindow(canvas:any){
     if(!(canvas instanceof cp.constructor)||canvas.ownerDocument!==doc)
@@ -836,7 +850,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     const hit=chosen(x,y);
     return hit===doc.body||hit?.localName==='canvas'?primary??hit:hit;
   }
-  return {doc,flush,changed:()=>mutations.dirty,prepareLayout,primary:()=>primary,input:inputEvent,pick:pickAt,captures,clicked,
+  return {doc,flush,changed:()=>mutations.dirty,prepareLayout,primary:stage,input:inputEvent,pick:pickAt,captures,clicked,
     target:(id:number,key:number)=>id?active.get(id):mutations.node(key),
     track,bindWindow,unbindWindow};
 }

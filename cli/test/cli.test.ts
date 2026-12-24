@@ -207,6 +207,27 @@ test("init names the project from its folder and refuses a folder in use", () =>
   rmSync(parent, { recursive: true, force: true });
 });
 
+test("init --template widget makes a project for the desktop, and it fits that host", async () => {
+  const parent = mkdtempSync(join(tmpdir(), "threert-init-")), dir = join(parent, "tide-table");
+  const log = console.log;
+  console.log = () => {};
+  try { init(dir, { template: "widget" }); } finally { console.log = log; }
+  const m = loadManifest(dir);
+  assert.equal(m.name, "Tide Table");
+  assert.deepEqual((m as { hosts?: string[] }).hosts, ["macos-widget"]);
+  assert.ok(!existsSync(join(dir, "build")));
+  const { plan } = await import("../src/macos.ts"), made = await plan(m);
+  assert.deepEqual([made.viewport.size, made.viewport.fixed], [[320, 340], true]);
+  await assert.rejects(plan({ ...m, requires: ["input.gamepad.haptics.none"] } as typeof m), /does not fit macos-widget/);
+  assert.throws(() => init(join(parent, "x"), { template: "poster" }), /No template poster: game, widget/);
+  rmSync(parent, { recursive: true, force: true });
+});
+
+test("the templates have the same types", () => {
+  const types = (template: string) => readFileSync(new URL(`../../templates/${template}/src/threert.d.ts`, import.meta.url), "utf8");
+  assert.equal(types("widget"), types("game"));
+});
+
 test("arguments take values for the options that need them", () => {
   const args = parseArgs(["dev", "android", "--device", "abc", "--port=9000", "--release", "--project", "game"]);
   assert.deepEqual(args._, ["dev", "android"]);

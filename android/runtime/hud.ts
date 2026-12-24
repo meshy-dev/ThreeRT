@@ -2,8 +2,8 @@ import {installHUD} from '../../runtime/dom/hud.ts';
 
 const send=(msg:object)=>console.log('TRT:'+JSON.stringify(msg));
 // The page's size in its own pixels. A host whose pages have other sizes says so before this script, and when it changes.
-const stage=Object.assign({width:960,height:540},(window as any).__stage);
-(window as any).applyStage=(width:number,height:number)=>{Object.assign(stage,{width,height});};
+const stage=Object.assign({width:960,height:540},(globalThis as any).__stage);
+(globalThis as any).applyStage=(width:number,height:number)=>{Object.assign(stage,{width,height});};
 installHUD(send,stage);
 // A document listener sees the shadow host as event.target. Use the
 // original hit path so an icon inside a button and native fields still work.

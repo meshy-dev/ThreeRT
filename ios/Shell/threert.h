@@ -18,5 +18,7 @@ double threert_rest(void);
 void threert_set_waker(void (*waker)(void *context), void *context);
 char *threert_resize(int width, int height, float scale);
 char *threert_visible(bool visible);
+// Behind other windows (or not any more): animation frames wait, timers and sound go on.
+char *threert_covered(bool covered);
 void threert_stop(void);
 void threert_free(char *message);

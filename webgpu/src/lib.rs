@@ -955,7 +955,7 @@ pub fn pending_window_frame() -> bool {
 
 /// The page waits for the GPU (`mapAsync`, `onSubmittedWorkDone`), which only `poll` delivers.
 pub fn waiting() -> bool {
-    completions::waiting() || STATE.with(|s| s.borrow().replay.pending())
+    completions::waiting() || STATE.with(|s| s.borrow().replay.unfinished())
 }
 
 /// Physical size the page set on the window canvas (`canvas.width/height`), if it has one.

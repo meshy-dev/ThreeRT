@@ -205,6 +205,8 @@ thread_local! {
     static PUMP_TIMERS: Cell<bool> = const { Cell::new(false) };
     static WAKE_AT: Cell<f64> = const { Cell::new(f64::INFINITY) };
     static FRAME: Cell<bool> = const { Cell::new(false) };
+    /// Nobody can see the page: its timers and sounds go on, its animation frames wait, as in a browser's hidden tab.
+    static COVERED: Cell<bool> = const { Cell::new(false) };
 }
 
 fn post(message: String) -> Result<(), String> {
@@ -410,7 +412,7 @@ fn drain_completions(c: Ctx) -> Result<bool, String> {
 /// infinity when nothing is planned and only an event or the waker (`rt::set_waker`) can bring something.
 #[cfg_attr(target_os = "android", allow(dead_code))]
 fn rest() -> f64 {
-    if FRAME.get() || rt::queued() || webgpu::pending_window_frame() || webgpu::waiting() {
+    if (FRAME.get() && !COVERED.get()) || rt::queued() || webgpu::pending_window_frame() || webgpu::waiting() {
         return 0.0;
     }
     (WAKE_AT.get() - rt::page_now()).max(0.0)
@@ -436,7 +438,7 @@ fn advance(c: Ctx, timestamp: f64) -> Result<(), String> {
             if turn - now >= 2.0 || WAKE_AT.get() > turn { break; }
         }
     }
-    if FRAME.replace(false) {
+    if !COVERED.get() && FRAME.replace(false) {
         #[cfg(target_os = "android")]
         trace::stage("requestAnimationFrame");
         call(c, "frame", &[c.num(timestamp)])?;
@@ -475,6 +477,16 @@ mod tests {
         advance(c, 2.0).unwrap();
         c.eval("__native.sys.wakeAt(Infinity)", "never.js").unwrap();
         assert_eq!(rest(), f64::INFINITY);
+        // Out of sight, a frame waits without anybody being kept awake for it.
+        COVERED.set(true);
+        c.eval("frames=0; __rt.frame=()=>{frames++}; __native.sys.requestFrame()", "covered.js").unwrap();
+        assert_eq!(rest(), f64::INFINITY);
+        advance(c, 3.0).unwrap();
+        assert_eq!(c.eval("String(frames)", "count.js").unwrap().to_string(c), "0");
+        COVERED.set(false);
+        assert_eq!(rest(), 0.0);
+        advance(c, 4.0).unwrap();
+        assert_eq!(c.eval("String(frames)", "count.js").unwrap().to_string(c), "1");
         rt::reset_page();
     }
 
