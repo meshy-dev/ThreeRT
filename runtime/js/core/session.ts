@@ -98,9 +98,10 @@ function arrive(from: string) {
 function navigate(to: unknown, what: string, replace = false, fragment = false) {
   const url = resolve(to, what), from = current.href;
   if (fragment || (String(to).includes("#") && bare(url.href) === bare(from))) {
-    if (url.href === from) return;
+    // (The address that is shown takes its own place, but setting the same `hash` does nothing.)
+    if (fragment && url.href === from) return;
     const entry = { ...entries[at], url: url.href, state: null };
-    if (replace) entries[at] = entry; else at = (entries = [...entries.slice(0, at + 1), entry]).length - 1;
+    if (replace || url.href === from) entries[at] = entry; else at = (entries = [...entries.slice(0, at + 1), entry]).length - 1;
     current = url;
     arrive(from);
     return;
