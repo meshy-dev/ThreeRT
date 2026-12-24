@@ -317,6 +317,94 @@ test("only this one, or all copies; undo and restart bring back exactly what was
   await end(s);
 });
 
+test("put it over there: the player gets the game back, goes there and clicks, and it is one edit", { skip, timeout: 110000 }, async () => {
+  const there = { ask: { for: "place", say: "Click the spot where it should stand." } }, put = { add: [{ op: "move", to: "spot1" }], sliders: [{ step: "1", param: "right", label: "Sideways" }] };
+  let s = await play(yard, noteWriter({ use: new Recorded({ "put it over there": [there], "put it over there +1": [put], "next to that one": [{ ask: { for: "object", say: "Click it." } }], "next to that one +1": [{ add: [{ op: "move", to: "object1 right" }] }] }) }));
+  interface Stands { own: number[]; world: number[]; low: number[]; high: number[] }
+  const stands = (object: string) => s.do<Stands>("stands", { object }), foot = ({ low, high }: Stands) => [(low[0] + high[0]) / 2, low[1], (low[2] + high[2]) / 2];
+  const near = (a: number[], b: number[], by: number, what: string) => assert.ok(a.every((v, i) => Math.abs(v - b[i]) <= by), `${what}: ${a.map(v => v.toFixed(3))} is not ${b}`);
+  const asking = () => until(s, async () => !!(await s.do("asking")).ask, "the question"), frames = async (n: number) => { const from = (await s.do("clock")).frames; await until(s, async () => (await s.do("clock")).frames >= from + n, `${n} more pictures`); };
+  const say = async (text: string) => { await s.do("note", { text, all: false }); await asking(); }, answer = async (at: number[]) => { const shown = s.next("shown"), said = await s.do("point", { at }); assert.equal(said.error, undefined); await shown; };
+  await drawn(s);
+  await frames(60);
+  await s.do("pause");
+
+  // The top one of three crates, a body of the physics library. The player plays on before they answer.
+  await pick(s, "crate-c", 0.2, "crate#3");
+  const crate = await stands("crate-c"), others = [await stands("crate-a"), await stands("rock-a")];
+  await say("put it over there");
+  assert.match((await s.do("panel")).text, /Click the spot where it should stand\..*Never mind/);
+  assert.deepEqual(await stands("crate-c"), crate, "nothing has moved yet");
+  await s.do("resume");
+  await frames(30);
+  assert.match((await s.do("panel")).text, /Answer: Click the spot/);
+  await s.do("pause");
+  assert.match((await s.do("point", { x: 0.5, y: 0.02 })).error ?? "", /nothing here/i);
+  assert.ok((await s.do("asking")).ask, "a click on the sky is no answer");
+  await answer([-4.3, 0, 3.7]);
+  let now = await stands("crate-c");
+  near(foot(now), [-4.3, 0, 3.7], 0.03, "the crate");
+  assert.deepEqual([await stands("crate-a"), await stands("rock-a")], others, "the others are where they were");
+  assert.equal(s.store.get("assets/crate.glb").history.length, 1, "however many rounds, one version");
+  await s.do("resume");
+  await frames(90);
+  now = await stands("crate-c");
+  near(foot(now), [-4.3, 0, 3.7], 0.05, "the crate, played on");
+  near(Object.values((await s.do("game")).bodies[3].at), [-4.3, (now.low[1] + now.high[1]) / 2, 3.7], 0.05, "its body");
+
+  // The lantern stands still: its surface is a collider of its own, and the player can stand on it at the new place.
+  await s.do("pause");
+  await pick(s, "lantern", 0, "lantern#1");
+  const lantern = await stands("lantern"), turn = lantern.own.slice(3);
+  await say("next to that one");
+  assert.match((await s.do("point", { object: "lantern" })).error ?? "", /the object itself/);
+  const shown = s.next("shown");
+  assert.equal((await s.do("point", { object: "mushroom-b" })).object.name, "mushroom");
+  await shown;
+  now = await stands("lantern");
+  const { high } = await stands("mushroom-b"), way = now.own.map((v, i) => v - lantern.own[i]);
+  assert.ok(now.low[0] > high[0] - 0.02 && now.low[0] < high[0] + 0.2, `right beside it: from ${now.low[0]}, the mushroom ends at ${high[0]}`);
+  assert.deepEqual(now.own.slice(3), turn);
+  const [x, , z] = foot(now);
+  await s.do("call", { name: "teleport", args: [x, 6, z] });
+  await s.do("resume");
+  await frames(100);
+  const { at } = (await s.do("game")).bodies[0];
+  assert.ok(at.y > now.high[1] - 0.2, `the player stands on it, at ${at.y}, and not where it was`);
+  await s.do("call", { name: "teleport", args: [foot(lantern)[0], 6, foot(lantern)[2]] });
+  await frames(100);
+  assert.ok((await s.do("game")).bodies[0].at.y < 0.7, "nothing is left at the old place");
+
+  // Undo is exact, and a note that is given up leaves nothing.
+  await s.do("call", { name: "teleport", args: [3, 1, 5] });
+  await frames(90);
+  await s.do("pause");
+  await pick(s, "lantern", 0, "lantern#1");
+  const back = s.next("shown");
+  await s.do("undo");
+  await back;
+  assert.deepEqual((await stands("lantern")).own, lantern.own);
+  const again = s.next("shown");
+  await s.do("redo");
+  await again;
+  await say("put it over there");
+  await s.do("answer", {});
+  await until(s, async () => { const rows = await s.do("rows"); return !rows.at(-1).busy && /Given up/.test(rows.at(-1).status); }, "the end of the note");
+  assert.equal(s.store.get("assets/lantern.glb").version, 1);
+  await end(s);
+
+  // The next start puts both there again, for the physics too.
+  s = await play(yard, {}, undefined, true);
+  await drawn(s);
+  now = await stands("lantern");
+  near(now.own.map((v, i) => v - lantern.own[i]), way, 1e-3, "the lantern after a restart");
+  await s.do("call", { name: "teleport", args: [x, 6, z] });
+  await frames(100);
+  assert.ok((await s.do("game")).bodies[0].at.y > now.high[1] - 0.2, "its collider after a restart");
+  near(foot(await stands("crate-c")), [-4.3, 0, 3.7], 0.1, "the crate after a restart");
+  await end(s);
+});
+
 test("a game whose site starts in a folder of its project finds its files, and its edits come back", { skip, timeout: 110000 }, async () => {
   const project = join(dir, "inner"), site = join(project, "site"), sample = join(repo, "editor/sample/rock-yard");
   for (const d of ["src", "assets"]) cpSync(join(sample, d), join(site, d), { recursive: true });

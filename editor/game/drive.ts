@@ -127,6 +127,10 @@ export class Driver {
       }
       case "slides": return live.slides;
       case "slideStages": return live.slideStages;
+      case "stands": {
+        const o = this.find(a.object), box = new THREE.Box3().setFromObject(o, true);
+        return { own: [...o.position.toArray(), ...o.quaternion.toArray()], world: o.matrixWorld.toArray(), low: box.min.toArray(), high: box.max.toArray() };
+      }
       case "below": {
         // The height of an object's surface straight under a point, as drawn.
         const { scene } = live.stage.view!, o = scene.getObjectByName(a.object)!;
