@@ -38,7 +38,10 @@ final class Widget: NSObject, NSWindowDelegate {
     /// Other messages of the page (ThreeRT.host.post: type "host").
     var onMessage: ((String, [String: Any]) -> Void)?
     var onFailure: ((String) -> Void)?
+    /// Another place, size or pin.
     var onChange: (() -> Void)?
+    /// The pointer came onto the thing or left it.
+    var onHover: ((Bool) -> Void)?
 
     private let contract: Contract, keep: URL, live: Bool
     private var cells: [UInt8] = [], columns = 0, rows = 0, asks = false, answer: UInt8 = 0, asked = 0.0
@@ -255,6 +258,7 @@ final class Widget: NSObject, NSWindowDelegate {
         if on != over {
             over = on
             tell("hover", ["value": on])
+            onHover?(on)
         }
         // (With the button down the page has the press itself.)
         if !held { page.hover(onPage(at)) }
