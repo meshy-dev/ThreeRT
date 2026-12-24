@@ -1,8 +1,9 @@
 // What the game and the tool tell each other. Times are milliseconds since 1970, from one machine's clock.
 import type { Place, Slider, Step } from "../src/edit-plan.ts";
 
-/** File names are 64 hexadecimal digits, like every asset's: a prefix no hash will have, and the number. */
-export const messageFile = (n: number) => "11fe".repeat(12) + n.toString(16).padStart(16, "0");
+/** File names are 64 hexadecimal digits, like every asset's: a prefix no hash will have, the page's number (a game can
+ *  load its page again) and the message's. */
+export const messageFile = (n: number, page: number) => "11fe".repeat(12) + page.toString(16).padStart(8, "0") + n.toString(16).padStart(8, "0");
 /** Where the server of a page has its messages (cli/src/edit-page.ts). */
 export const LINE = "/__live/";
 
@@ -32,6 +33,8 @@ export type ToGame =
   | { t: "do"; id: number; act: string; [more: string]: unknown };
 
 export type ToTool =
+  /** A page of a desktop game starts, and waits for its first message. */
+  | { t: "hello"; page: number }
   | { t: "ready"; at: number }
   | { t: "picked"; key: string; copy: string; clicked: Clicked; at: number }
   | { t: "note"; note: number; key: string; text: string; place: Place; clicked: Clicked; clickAt: number; at: number }

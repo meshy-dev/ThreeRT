@@ -5,7 +5,8 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, test } from "node:test";
-import type { Clicked, ToGame, ToTool } from "../live-edit/messages.ts";
+import { pathToFileURL } from "node:url";
+import type { AssetState, Clicked, ToGame, ToTool } from "../live-edit/messages.ts";
 import { gameNames, packagesOf } from "../src/edit-build.ts";
 import { loadModel } from "../src/edit-model.ts";
 import { applyPlan, evaluate, PlanError, type Plan } from "../src/edit-plan.ts";
@@ -230,14 +231,53 @@ test("a slider that is no slider is refused, and one for a number that is not th
 /** The tool without a game: `hear` is what the game says, `sent` what it is told. */
 function live(dir: string, writer?: NoteWriter) {
   mkdirSync(join(dir, "out"), { recursive: true });
-  // Node refuses the host's options and ends at once, after the first message is out.
   const s = new Session({ project: dir, out: join(dir, "out"), binary: process.execPath, runtime: "-", script: "-", name: "Test" }, writer), sent: ToGame[] = [];
   s.send = m => { sent.push(JSON.parse(JSON.stringify(m)) as ToGame); };
   const inner = s as unknown as { receive(m: ToTool): void; watch(): void };
   const of = <T extends ToGame["t"]>(t: T) => sent.filter((m): m is ToGame & { t: T } => m.t === t);
-  return { s, sent, of, hear: (m: ToTool) => inner.receive(m), watch: () => inner.watch(), hello: async () => { await assert.rejects(s.start([]), /ended with code/); return of("hello")[0]; } };
+  return { s, sent, of, hear: (m: ToTool) => inner.receive(m), watch: () => inner.watch(), hello: () => { inner.receive({ t: "hello", page: 1 }); return of("hello")[0]; } };
 }
 const refused = (version: number, note?: number, key = lantern): ToTool => ({ t: "refused", key, version, note, message: "The surface would break" });
+
+/** Stands in for the desktop host: a page that says what it has been sent, and that can be loaded again. */
+const HOST = `#!/usr/bin/env node
+import { readFileSync, writeSync } from "node:fs";
+console.log = text => writeSync(2, "[log] " + text + "\\n");
+globalThis.__native = { sys: { readAsset: id => readFileSync("_assets/" + id) } };
+const { Link } = await import(${JSON.stringify(pathToFileURL(resolve(import.meta.dirname, "../live-edit/link.ts")).href)});
+let link;
+const open = () => {
+  const seen = [], page = link = new Link();
+  page.onMessage = m => {
+    seen.push(m.t === "hello" ? m : m.t);
+    if (m.act === "reload") open(); else if (m.act === "seen") page.send({ t: "did", id: m.id, result: seen });
+  };
+  page.poll();
+  page.send({ t: "ready", at: 0 });
+};
+open();
+setInterval(() => link.poll(), 1);
+`;
+
+test("a desktop game that loads its page again has its edits and its line to the tool", { skip: process.platform === "win32" && "no program made of a script" }, async () => {
+  const dir = project(), binary = join(dir, "host.mjs"), s = new Session({ project: dir, out: join(dir, "out"), binary, runtime: "-", script: "-", name: "Test" });
+  writeFileSync(binary, HOST, { mode: 0o755 });
+  mkdirSync(join(dir, "out/_assets"), { recursive: true });
+  await s.start([]);
+  try {
+    const [first, ...rest] = await s.do("seen");
+    assert.deepEqual([first.t, first.assets, rest], ["hello", [], ["do"]]);
+    // As many as a slider sends: the oldest are deleted by then.
+    for (let i = 0; i < 300; i++) s.send({ t: "status", note: 1, text: "…" });
+    s.store.apply(rock, FLAT, {}, "cli");
+    const ready = s.next("ready");
+    await assert.rejects(s.do("reload"), /opened again/);
+    await ready;
+    const [again, ...more] = await s.do("seen");
+    assert.deepEqual([again.t, again.assets.map((a: AssetState) => [a.key, a.steps.length]), more.filter((t: string) => t !== "state")], ["hello", [[rock, 1]], ["do"]]);
+  } finally { s.stop(); await s.exit; }
+  assert.deepEqual(readdirSync(join(dir, "out/_assets")), []);
+});
 
 test("the game opens with every list that can be read, and is told about the others", async () => {
   const dir = project(), store = new Store(dir);

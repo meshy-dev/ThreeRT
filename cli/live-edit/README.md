@@ -185,8 +185,7 @@ The notes and how they are judged are in [notes/](notes/README.md), the measurem
 - Scaling a machine with moving parts scales every part where it is. Its hinges stay, so moving parts can shift. The
   answer warns of it.
 - Files that use `import.meta.url` are built without the game's `tsconfig.json`, in ordinary builds too.
-- The desktop host closes its window on Escape without asking the game, so Escape can't close the panel. The host sets up
-  no Edit menu, so Cmd+V into a note may do nothing. Nobody has tried it yet.
+- The desktop host sets up no Edit menu, so Cmd+V into a note may do nothing. Nobody has tried it yet.
 - An asset compressed with Draco, meshopt or Basis textures can be clicked, but its compressed parts can't be edited.
 - Colliders follow for Rapier only.
 - A picture that can't be read, such as a compressed one, keeps an average light of a quarter under a new colour. Where the

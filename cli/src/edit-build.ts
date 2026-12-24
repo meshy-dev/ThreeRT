@@ -45,15 +45,6 @@ export interface LiveBuild extends LiveGame { binary: string; runtime: string; s
 /** A game that runs in a browser's page. `site`: the folder with the page in it. */
 export interface LivePage extends LiveGame { site: string; page: string; renderer: "webgl" | "webgpu" }
 
-/** The escape key closes the desktop window at once. While a note is being typed it should only leave the note. */
-function keepEscape(hud: string): string {
-  const list = '["Escape","F6","F7","F8","F9"].includes(';
-  const at = hud.indexOf(list);
-  if (at < 0) return hud;
-  const start = at + list.length, name = hud.slice(start, hud.indexOf(".code)", start));
-  return hud.slice(0, at) + `!(${name}.code==="Escape"&&/^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName))&&` + hud.slice(at);
-}
-
 export async function buildLive(opts: { project: string; out?: string; entry?: string; html?: string; assets?: string; name?: string; binary?: string }): Promise<LiveBuild> {
   const project = resolve(opts.project), manifest = existsSync(join(project, "threert.json")) ? loadManifest(project) : undefined;
   const entry = resolve(project, opts.entry ?? manifest?.entry ?? "src/main.ts"), assets = opts.assets ?? manifest?.assets, html = opts.html ?? manifest?.html;
@@ -78,7 +69,7 @@ export async function buildLive(opts: { project: string; out?: string; entry?: s
   ]);
   writeWhole(join(out, "live.js"), source);
   writeWhole(join(live, "runtime.js"), runtime);
-  writeWhole(join(live, "hud.js"), keepEscape(hud));
+  writeWhole(join(live, "hud.js"), hud);
   return { out, binary: opts.binary ?? join(out, process.platform === "win32" ? "threert-hybrid.exe" : "threert-hybrid"), runtime: join(live, "runtime.js"), script: join(out, "live.js"), project, assets, name: opts.name ?? manifest?.name ?? "Game" };
 }
 

@@ -36,7 +36,10 @@ export class Session extends EventEmitter {
   /** For a game in a browser's page: the line to it, and its address. */
   private page?: PageLine;
   private server?: { url: string; close(): Promise<void> };
+  /** The page of a desktop game that reads the messages, and how many it has been sent. */
+  private reader = 0;
   private sent = 0;
+  private test?: TestRun;
   private asks = 0;
   private readonly answers = new Map<number, { done(v: unknown): void; fail(e: Error): void }>();
   private readonly queues = new Map<string, Promise<void>>();
@@ -61,15 +64,9 @@ export class Session extends EventEmitter {
   /** Serves a game that runs in a page. Resolves with its address. "ready" tells of every page that has opened it. */
   async serve(opts: { test?: TestRun; port?: number } = {}): Promise<string> {
     const { site, page: name } = this.build as LivePage, { serveFolder } = await import("./web.ts");
+    this.test = opts.test;
     const page = this.page = new PageLine({
-      hello: () => {
-        // Whatever the page before it still waited for is gone.
-        for (const a of this.answers.values()) a.fail(new Error("The game has been opened again"));
-        for (const known of [this.answers, this.fresh, this.refusals, this.times]) known.clear();
-        const first: string[] = [];
-        this.greet(m => first.push(JSON.stringify(m)), opts.test);
-        return first;
-      },
+      hello: () => [JSON.stringify(this.hello())],
       receive: line => this.receive(JSON.parse(line) as ToTool),
     });
     this.server = await serveFolder(site, { port: opts.port, on: page.on });
@@ -86,7 +83,7 @@ export class Session extends EventEmitter {
     if (other && alive(other)) return Promise.reject(new Error(`This game is already open for editing (process ${other}). Close it first, or use another --out.`));
     this.clear();
     this.stamps = this.files();
-    this.greet(m => this.send(m), opts.test);
+    this.test = opts.test;
     const child = this.child = spawn(binary, ["--runtime", runtime, "--script", script, ...flags], { cwd: out, stdio: ["ignore", "ignore", "pipe"] });
     writeWhole(owner, String(child.pid));
     let rest = "";
@@ -120,11 +117,15 @@ export class Session extends EventEmitter {
     return ready;
   }
 
-  /** The first message: every list that can be read, and what is wrong with the others. */
-  private greet(send: (m: ToGame) => void, test?: TestRun) {
+  /** A page of the game starts, the first one or one that was loaded again. Its first message has every list that can be
+   *  read, and what is wrong with the others. */
+  private hello(): ToGame {
+    // Whatever the page before it still waited for is gone.
+    for (const a of this.answers.values()) a.fail(new Error("The game has been opened again"));
+    for (const known of [this.answers, this.fresh, this.refusals, this.times]) known.clear();
     const { keys, problems } = this.store.edited(), lines = problems.map(p => p.message);
     const assets = keys.flatMap(k => { try { return [this.state(k)]; } catch (e) { lines.push((e as Error).message); return []; } });
-    send({ t: "hello", assets, test, ...(lines.length ? { problems: lines } : {}) });
+    return { t: "hello", assets, test: this.test, ...(lines.length ? { problems: lines } : {}) };
   }
 
   get pid() { return this.child?.pid; }
@@ -140,9 +141,9 @@ export class Session extends EventEmitter {
   send(m: ToGame) {
     if (this.page) { this.page.send(JSON.stringify(m)); return; }
     const dir = join(this.build.out, "_assets");
-    writeWhole(join(dir, messageFile(this.sent)), JSON.stringify(m));
+    writeWhole(join(dir, messageFile(this.sent, this.reader)), JSON.stringify(m));
     // The game has read everything older long ago.
-    if (this.sent > 200) rmSync(join(dir, messageFile(this.sent - 200)), { force: true });
+    if (this.sent > 200) rmSync(join(dir, messageFile(this.sent - 200, this.reader)), { force: true });
     this.sent++;
   }
 
@@ -183,6 +184,7 @@ export class Session extends EventEmitter {
   private handle(m: ToTool) {
     const { store } = this;
     switch (m.t) {
+      case "hello": this.clear(); this.reader = m.page; this.send(this.hello()); return;
       case "did": {
         const a = this.answers.get(m.id);
         this.answers.delete(m.id);

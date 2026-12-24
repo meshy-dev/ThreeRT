@@ -1,31 +1,47 @@
 // The line between the game and the tool that started it. The desktop host has no network: the game talks through its
 // log, and the tool answers with small numbered files that the game looks for on every frame. A page talks to the server
 // that it came from.
-import { realTimeout } from "./clock.ts";
+import { realNow, realTimeout } from "./clock.ts";
 import { LINE, messageFile, type ToGame, type ToTool } from "./messages.ts";
 
 interface Host { readAsset?(id: string): ArrayBuffer | Uint8Array | string }
 const host = () => (globalThis as unknown as { __native?: { sys?: Host } }).__native?.sys;
+
+/** How long a desktop game waits for its first message, in milliseconds. */
+const PATIENCE = 10000;
 
 export class Link {
   onMessage: (m: ToGame) => void = () => {};
   /** Nothing gets through any more. */
   onLost: (why: string) => void = () => {};
   private next = 0;
+  private readonly id = Date.now() % 2 ** 32;
+  private readonly first: string[] = [];
   private readonly page = host()?.readAsset || typeof EventSource === "undefined" ? undefined : new PageLine(why => this.onLost(why));
+
+  constructor() {
+    if (!host()?.readAsset) return;
+    // The game's first picture has the saved edits in it, so it waits for them.
+    this.send({ t: "hello", page: this.id });
+    for (const end = realNow() + PATIENCE; !this.first.length && realNow() < end;) this.first.push(...this.read());
+  }
 
   send(m: ToTool) { if (this.page) this.page.send(JSON.stringify(m)); else console.log("@live " + JSON.stringify(m)); }
 
   /** Takes every message that has arrived. */
   poll() {
-    if (this.page) { for (const text of this.page.inbox.splice(0)) this.onMessage(JSON.parse(text) as ToGame); return; }
+    for (const text of (this.page?.inbox ?? this.first).splice(0)) this.onMessage(JSON.parse(text) as ToGame);
+    if (!this.page) for (const text of this.read()) this.onMessage(JSON.parse(text) as ToGame);
+  }
+
+  /** The messages that the tool has left for this page since the last look. */
+  private *read() {
     for (;;) {
       let data: ArrayBuffer | Uint8Array | string | undefined;
-      try { data = host()?.readAsset?.(messageFile(this.next)); } catch { return; }
+      try { data = host()?.readAsset?.(messageFile(this.next, this.id)); } catch { return; }
       if (data === undefined) return;
       this.next++;
-      const text = typeof data === "string" ? data : new TextDecoder().decode(data);
-      this.onMessage(JSON.parse(text) as ToGame);
+      yield typeof data === "string" ? data : new TextDecoder().decode(data);
     }
   }
 }
