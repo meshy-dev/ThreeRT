@@ -9,8 +9,6 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use winit::dpi::PhysicalSize;
-use winit::event_loop::ActiveEventLoop;
-use winit::keyboard::KeyCode;
 #[cfg(target_os = "windows")]
 use wry::WebViewExtWindows;
 use wry::{NewWindowResponse, PermissionResponse, Rect, WebView, WebViewBuilder, http::Response};
@@ -74,6 +72,7 @@ impl Startup {
 #[derive(Default)]
 pub(super) struct Hud {
     view: Option<WebView>,
+    page: String,
     #[cfg(target_os = "windows")]
     context: Option<wry::WebContext>,
     loading: Option<Startup>,
@@ -82,6 +81,18 @@ pub(super) struct Hud {
 }
 
 impl Hud {
+    /// Starts over with an empty view, for another page.
+    pub(super) fn restart(&mut self) -> wry::Result<()> {
+        self.inbox.borrow_mut().clear();
+        self.next_flush = 0.;
+        if let Some(view) = &self.view {
+            self.loading = Some(Startup::new(Instant::now()));
+            // (Not a reload: it may still be on its way to its first page.)
+            view.load_url(&self.page)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn active(&self) -> bool {
         self.view.is_some() && self.loading.is_none()
     }
@@ -131,8 +142,8 @@ impl Hud {
         Ok(())
     }
 
-    // --size WxH@DPR specifies the scene's CSS pixels, independently of
-    // the monitor's scale. Use the same mapping for layout and input.
+    // --size WxH@DPR fixes the page's pixel ratio, whatever the monitor's
+    // scale. Use the same mapping for layout and input.
     pub(super) fn scale(&self, dpr: f64, monitor: f64) -> wry::Result<()> {
         if let Some(view) = &self.view {
             view.zoom(dpr / monitor)?;
@@ -161,6 +172,8 @@ impl Preview<'_> {
         let page = format!("threert://localhost{path}");
         // Wry registers the same custom protocol as an HTTP virtual host on Windows.
         let windows_page = format!("http://threert.localhost{path}");
+        // (It is known by that name once the view is there.)
+        self.hud.page = if cfg!(windows) { windows_page.clone() } else { page.clone() };
         let inbox = self.hud.inbox.clone();
         // The executable may live under Program Files. WebView2 needs a
         // writable profile directory even for an InPrivate controller.
@@ -227,11 +240,11 @@ impl Preview<'_> {
         });
         self.hud.view = Some(view?);
         self.hud.loading = Some(Startup::new(Instant::now()));
-        self.hud.scale(self.opts.dpr, window.scale_factor())?;
+        self.hud.scale(self.viewport.scale, window.scale_factor())?;
         Ok(())
     }
 
-    pub(super) fn pump_hud(&mut self, el: &ActiveEventLoop, now: f64) -> Result<()> {
+    pub(super) fn pump_hud(&mut self, now: f64) -> Result<()> {
         if self.window.is_none() {
             return Ok(());
         }
@@ -243,34 +256,29 @@ impl Preview<'_> {
             if !event.is_object(c) {
                 continue;
             }
-            match event.get(c, "type").to_string(c).as_str() {
+            let kind = event.get(c, "type").to_string(c);
+            // (Until the view is ready, these are still of the page before.)
+            if self.hud.loading.is_some() && kind != "hud-ready" {
+                continue;
+            }
+            match kind.as_str() {
                 "hud-ready" => {
                     self.hud.loading = None;
                     reset = true;
                     self.hud
-                        .scale(self.opts.dpr, self.window.as_ref().unwrap().scale_factor())?;
+                        .scale(self.viewport.scale, self.window.as_ref().unwrap().scale_factor())?;
                     if self.pointer_lock.active {
                         self.hud.pointer_lock(true)?;
                     }
                     eprintln!("[hybrid] DOM overlay ready");
                 }
-                "shortcut" => {
-                    let key = match event.get(c, "code").to_string(c).as_str() {
-                        "Escape" => KeyCode::Escape,
-                        "F6" => KeyCode::F6,
-                        "F7" => KeyCode::F7,
-                        "F8" => KeyCode::F8,
-                        "F9" => KeyCode::F9,
-                        _ => continue,
-                    };
-                    self.shortcut(el, key);
-                }
-                // Disabling the WebView2 child hands focus back to the same
-                // window. Only a loss of native focus should release this grab.
-                #[cfg(target_os = "windows")]
-                "blur" if self.pointer_lock.active || self.window.as_ref().unwrap().has_focus() => {
-                }
-                "layout" | "pointer" | "form" | "key" | "focus" | "blur"
+                // (An input method has the keys while it composes.)
+                "key" if !event.get(c, "init").get(c, "isComposing").to_bool(c) && {
+                    let init = event.get(c, "init");
+                    let pressed = event.get(c, "event").to_string(c) == "keydown";
+                    self.host_key(&init.get(c, "code").to_string(c), pressed, init.get(c, "repeat").to_bool(c))
+                } => {}
+                "layout" | "pointer" | "form" | "key" | "focus"
                 | "composition" => {
                     c.call(self.sys.get(c, "hudEvent"), Some(self.sys), &[event])?;
                 }

@@ -8,6 +8,7 @@ import * as timers from "./core/timers.ts";
 import { console } from "./core/console.ts";
 import * as web from "./core/web.ts";
 import * as win from "./core/window.ts";
+import * as session from "./core/session.ts";
 import { installCanvas2D } from "./canvas2d.ts";
 import { surfaces, type ImageHost } from "./shared/surfaces.ts";
 import { installAssetFetch, installNet } from "./net.ts";
@@ -76,14 +77,16 @@ export function installRuntime() {
     g[k] = (events as any)[k];
   }
   g.DOMException = events.DOMExceptionImpl;
+  Object.assign(g, session.sessionEvents);
 
   // window is an EventTarget whose methods live on the global object
   const windowTarget = new events.EventTarget();
+  session.installSession(windowTarget);
   g.addEventListener = windowTarget.addEventListener.bind(windowTarget);
   g.removeEventListener = windowTarget.removeEventListener.bind(windowTarget);
   g.dispatchEvent = (e: events.Event) => windowTarget.dispatchEvent(e);
   events.defineHandlers(g, [...events.HANDLER_TYPES, "beforeunload", "unload", "pagehide", "pageshow", "message", "online", "offline", "popstate", "hashchange", "storage", "unhandledrejection"]);
-  for (const type of [...events.HANDLER_TYPES, "beforeunload", "unload", "pagehide", "message"]) {
+  for (const type of [...events.HANDLER_TYPES, "beforeunload", "unload", "pagehide", "popstate", "hashchange", "message"]) {
     const desc = Object.getOwnPropertyDescriptor(g, "on" + type)!;
     Object.defineProperty(g, "on" + type, {
       configurable: true, enumerable: true,
@@ -98,6 +101,7 @@ export function installRuntime() {
     setTimeout: timers.setTimeout, setInterval: timers.setInterval, clearTimeout: timers.clearTimeout, clearInterval: timers.clearInterval,
     requestAnimationFrame: timers.requestAnimationFrame, cancelAnimationFrame: timers.cancelAnimationFrame,
     queueMicrotask: timers.queueMicrotask,
+    reportError: events.reportError,
     requestIdleCallback: (cb: any) => timers.setTimeout(() => cb({ didTimeout: false, timeRemaining: () => 8 }), 1),
     cancelIdleCallback: timers.clearTimeout,
   });
@@ -109,7 +113,10 @@ export function installRuntime() {
     timeOrigin: Date.now() - __native.sys.now(),
     mark: (n: string) => { marks.set(n, __native.sys.now()); },
     measure: () => {},
-    getEntriesByName: () => [], getEntriesByType: () => [], clearMarks: () => marks.clear(), clearMeasures: () => {},
+    getEntriesByName: () => [],
+    getEntriesByType: (type: string) => type === "navigation"
+      ? [{ name: session.location.href, entryType: type, startTime: 0, duration: __native.sys.now(), type: session.navigationType }] : [],
+    clearMarks: () => marks.clear(), clearMeasures: () => {},
     memory: undefined,
     toJSON() { return {}; },
   };
@@ -132,14 +139,15 @@ export function installRuntime() {
     pageXOffset: { value: 0, configurable: true }, pageYOffset: { value: 0, configurable: true },
     screenX: { value: 0, configurable: true }, screenY: { value: 0, configurable: true },
     isSecureContext: { value: true, configurable: true },
-    origin: { get: () => win.location.origin, configurable: true },
+    origin: { get: () => session.location.origin, configurable: true },
     closed: { value: false, configurable: true },
     name: { value: "", writable: true, configurable: true },
   });
   Object.assign(g, {
-    location: win.location, history: win.history, navigator: win.navigator, screen: win.screen,
+    location: session.location, history: session.history, navigator: win.navigator, screen: win.screen,
     localStorage: win.localStorage, sessionStorage: win.sessionStorage, Storage: win.Storage,
-    matchMedia: win.matchMedia, alert: win.alert, confirm: win.confirm, prompt: win.prompt, open: win.open,
+    matchMedia: win.matchMedia, MediaQueryList: win.MediaQueryList, MediaQueryListEvent: win.MediaQueryListEvent,
+    alert: win.alert, confirm: win.confirm, prompt: win.prompt, open: win.open,
     close: () => __native.sys.closeWindow(), focus: () => {}, blur: () => {}, scrollTo: () => {}, scroll: () => {}, scrollBy: () => {},
     print: () => {}, stop: () => {}, postMessage: () => {},
   });
@@ -166,9 +174,10 @@ export function installRuntime() {
     get hidden() { return !!documentTarget._hidden; },
     get visibilityState() { return documentTarget._hidden ? "hidden" : "visible"; },
     hasFocus: () => focused,
+    referrer: session.referrer,
     get title() { return __boot.title ?? ""; },
     set title(_v: string) { /* the shell owns the window title */ },
-    documentElement: { lang: __boot.lang ?? "", style: {} },
+    documentElement: { lang: "", style: {} },
     fonts: surfaces.fonts,
     createElement(tag: string) {
       if (String(tag).toLowerCase() === "img" && g.Image) return new g.Image();
@@ -184,10 +193,11 @@ export function installRuntime() {
     frame(now: number) { timers.runFrame(now); },
     pendingFrames() { return timers.pendingFrames(); },
     windowEvent(name: string, ...data: number[]) {
-      win.windowEvent(windowTarget, documentTarget, name, data);
+      // (A page's document takes the place of the minimal one: runtime/dom/document.ts.)
+      win.windowEvent(windowTarget, g.document, name, data);
     },
     unload() {
-      try { windowTarget.dispatchEvent(new events.Event("pagehide")); windowTarget.dispatchEvent(new events.Event("unload")); } catch { /* */ }
+      return session.unload(() => win.windowEvent(windowTarget, g.document, "visibility", [0]));
     },
   };
 }

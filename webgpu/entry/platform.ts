@@ -1,18 +1,27 @@
 // The application runs in JavaScriptCore. Only inert UI updates cross into
 // the system view. The presentation canvas always uses the native swapchain.
 import { installDocument } from "../../runtime/dom/document.ts";
+import { installFullscreen, type FullscreenHost } from "../../runtime/dom/fullscreen.ts";
+import { installGamepads, type GamepadHost } from "../../runtime/dom/gamepad.ts";
+import { runScripts } from "../../runtime/dom/scripts.ts";
 import { initializeRayScale } from "./lighting.ts";
 import { installPointerLock, type PointerLockHost } from "./pointer-lock.ts";
 
-declare const __native: { sys: PointerLockHost & {
+declare const __boot: { visit?: string };
+declare const __native: { sys: PointerLockHost & FullscreenHost & GamepadHost & {
   userEntry: number; mode: string; rayScale: number; raySampling: string; reflectionMode: string; interactive: number; live: number;
   backgroundCompile?: number;
   frames: number; frameIndex?: number; analyze?: number; analyzeAll?: number; bounces?: 1 | 2 | 3 | 4;
   profileRenderer?(renderer: object): void;
   surfaces: typeof import("../../runtime/js/shared/surfaces.ts").surfaces;
-  defineHandlers(target: object, types: string[]): void;
+  keepEscape?(on: boolean): void;
   html?: string; css?: string; documentURL?: string; platform?: string;
+  files?: Record<string, [string, string]>;
+  readAsset(id: string): Uint8Array;
+  evaluate(source: string, url: string): void;
+  loadPage(modules: () => Promise<unknown>): Promise<void>;
   documentReady(): void;
+  check(): void;
   hudFlush(now: number, reset: boolean): object | undefined;
   hudEvent(event: any): void;
   key(code: string, key: string, down: number, repeat: number, modifiers: number): void;
@@ -25,15 +34,34 @@ export const sys = __native.sys;
 initializeRayScale();
 sys.userEntry = 1;
 if (sys.platform) Object.assign(navigator, { platform: sys.platform });
-if (sys.documentURL) history.replaceState(null, "", sys.documentURL);
+// (A page after the first has the address it was asked for.)
+if (sys.documentURL && !__boot.visit) history.replaceState(null, "", sys.documentURL);
 let update: object | undefined;
 const hostDocument = document;
+// The text of a file in the package.
+function read(url: URL) {
+  const file = url.origin === location.origin ? sys.files?.[decodeURIComponent(url.pathname)] : undefined;
+  return file && new TextDecoder().decode(sys.readAsset(file[0]));
+}
 const dom = installDocument(sys.html ?? "<html><head></head><body></body></html>", {
-  surfaces: sys.surfaces, desktop: true, post(message) { update = message; },
+  surfaces: sys.surfaces, desktop: true, read, post(message) { update = message; },
 });
 const lock = installPointerLock(sys, dom.primary, dom.captures);
-sys.defineHandlers(document, ["pointerlockchange", "pointerlockerror", "pointermove", "mousemove", "wheel"]);
-sys.defineHandlers(Element.prototype, ["wheel"]);
+const fullscreen = installFullscreen(dom.doc, Element.prototype, sys);
+// Only the native input bridges say that the player did something.
+function activate() {
+  lock.activate();
+  fullscreen.activate();
+}
+installGamepads(sys, activate);
+// Escape leaves the full screen, unless the page has asked for the key. (The others are always the page's.)
+Object.assign(navigator, { keyboard: {
+  async lock(codes?: string[]) { sys.keepEscape?.(!codes?.length || codes.includes("Escape")); },
+  unlock() { sys.keepEscape?.(false); },
+} });
+sys.defineHandlers(document, ["pointerlockchange", "pointerlockerror", "fullscreenchange", "fullscreenerror", "visibilitychange", "readystatechange",
+  "pointermove", "mousemove", "wheel"]);
+sys.defineHandlers(Element.prototype, ["fullscreenchange", "fullscreenerror", "wheel"]);
 dom.doc.hasFocus = () => hostDocument.hasFocus();
 dom.doc.activeElement = document.body;
 if (sys.css) {
@@ -88,17 +116,31 @@ function focus(element: HTMLElement | null, request: boolean) {
 HTMLElement.prototype.focus = function () { focus(this, true); };
 HTMLElement.prototype.blur = function () { if (document.activeElement === this) focus(null, true); };
 
+// An entry that is a page brings its own scripts. (The page of a script entry is only markup.)
+sys.loadPage = modules => runScripts(dom.doc, {
+  modules,
+  evaluate: sys.evaluate,
+  read,
+});
+
 sys.documentReady = () => {
   document.dispatchEvent(new Event("DOMContentLoaded", { bubbles: true }));
   dom.doc.readyState = "complete";
+  document.dispatchEvent(new Event("readystatechange"));
   dispatchEvent(new Event("load"));
+  dispatchEvent(new PageTransitionEvent("pageshow"));
+};
+
+// The host asks at each turn, with an overlay or without one.
+sys.check = () => {
+  lock.check();
+  fullscreen.check();
 };
 
 // The host pulls at UI cadence, including while the scene is idle. A newly
 // loaded or recreated view always gets a full snapshot, never a late patch.
 sys.hudFlush = (now, reset) => {
   update = undefined;
-  lock.check();
   if (document.activeElement && !document.activeElement.isConnected) focus(null, false);
   if (reset) {
     viewReady = true;
@@ -130,7 +172,7 @@ function rememberKeys(event: EventModifierInit) {
 }
 sys.key = (code, key, down, repeat, modifiers) => {
   const type = down ? "keydown" : "keyup";
-  if (down && !repeat) lock.activate();
+  if (down && !repeat) activate();
   const event = new KeyboardEvent(type, { ...flags(modifiers), code, key, repeat: !!repeat });
   rememberKeys(event);
   (document.activeElement ?? document).dispatchEvent(event);
@@ -161,7 +203,11 @@ function mouse(target: Element, type: string, init: PointerEventInit & WheelEven
     return hit.dispatchEvent(event);
   };
   if (type === "wheel") return fire(new WheelEvent(type, init));
-  if (!type.startsWith("pointer")) return fire(new MouseEvent(type, init));
+  if (!type.startsWith("pointer")) {
+    const allowed = fire(new MouseEvent(type, init));
+    if (allowed && type === "click") dom.clicked(hit);
+    return allowed;
+  }
   const allowed = fire(new PointerEvent(type, init));
   if (type === "pointerup" || type === "pointercancel") dom.captures.delete(pointerId);
   if (allowed && type !== "pointercancel" && init.pointerType === "mouse") {
@@ -184,7 +230,7 @@ addEventListener("blur", () => {
 // WebView supplies the actual CSS hit, native click and form events instead.
 sys.pointer = (type, x, y, button, buttons, dx, dy, modifiers) => {
   const canvas = dom.primary() ?? stage;
-  if (type === "pointerdown" || type === "pointerup") lock.activate();
+  if (type === "pointerdown" || type === "pointerup") activate();
   const init = { ...flags(modifiers), button, buttons, clientX: x, clientY: y, view: window,
     pointerId: 1, pointerType: "mouse", isPrimary: true };
   if (type === "wheel") mouse(canvas, type, { ...init, deltaX: dx, deltaY: dy });
@@ -200,10 +246,10 @@ sys.hudEvent = e => {
   const node = locked && e.type === "pointer" ? locked : dom.target(e.target, e.node);
   if ((e.target || e.node) && !node?.isConnected && node !== locked) return;
   if (e.type === "pointer") {
-    if (e.trusted && ["pointerdown", "pointerup", "click"].includes(e.event)) lock.activate();
+    if (e.trusted && ["pointerdown", "pointerup", "click"].includes(e.event)) activate();
     mouse(node ?? dom.primary() ?? stage, e.event, { ...e.init, view: window, bubbles: true, cancelable: true });
   } else if (e.type === "key") {
-    if (e.trusted && e.event === "keydown" && !e.init.repeat) lock.activate();
+    if (e.trusted && e.event === "keydown" && !e.init.repeat) activate();
     rememberKeys(e.init);
     (node ?? document).dispatchEvent(new KeyboardEvent(e.event, { ...e.init, bubbles: true, cancelable: true }));
   } else if (e.type === "composition" && node) {
@@ -211,9 +257,5 @@ sys.hudEvent = e => {
   } else if (e.type === "focus" && node) {
     if (e.focused) focus(node, false);
     else if (node === document.activeElement) focus(null, false);
-  } else if (e.type === "blur") {
-    if (document.hasFocus()) dispatchEvent(new Event("blur"));
-  } else if (e.type === "focus" && e.window && !document.hasFocus()) {
-    dispatchEvent(new Event("focus"));
   }
 };

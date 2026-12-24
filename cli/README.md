@@ -2,7 +2,7 @@
 
 ## Desktop WebGPURenderer
 
-Build a source entry from the repository root with `node cli/threert.ts build --renderer hybrid --entry webgpu/sample/circuit-app.ts --quality medium --out out/hybrid-app`. On Windows, open `out/hybrid-app/threert-hybrid.exe` with its JS and DLL files in place. Use F6 to toggle tracing, F7 to switch ray resolution, F8 to cycle reflection paths and F9 to cycle sampling. The default reflection path is `hardware`. Select `--reflection-mode screen-first` or `--reflection-mode hit-reuse` at build time or when launching the application. Both experimental paths require a ray-query device.
+Build a source entry from the repository root with `node cli/threert.ts build --renderer hybrid --entry webgpu/sample/circuit-app.ts --quality medium --out out/hybrid-app`. On Windows, open `out/hybrid-app/threert-hybrid.exe` with its JS and DLL files in place. Launch it with `--shortcuts` to toggle tracing with F6, switch ray resolution with F7, cycle reflection paths with F8 and cycle sampling with F9. The default reflection path is `hardware`. Select `--reflection-mode screen-first` or `--reflection-mode hit-reuse` at build time or when launching the application. Both experimental paths require a ray-query device.
 
 Use `--ray-sampling adaptive --reflection-samples 4` when building or launching to let the GPU choose how many samples to spend per receiver. The default is `sobol`, which always uses the configured counts. Adaptive sampling needs the built-in temporal filter. Check `stats.raySampling` for the effective path. Launch flags override bundled settings.
 
@@ -69,7 +69,7 @@ star-hop/
 | `name` | Shown under the icon, 1 to 30 characters |
 | `id` | Android application id and iOS bundle identifier: lowercase reverse-DNS such as `com.example.starhop`. `dev.threert.*` is reserved. On the desktop it names the folder a player's saves are in: keep it when the game changes its name, or they start again. |
 | `version`, `build` | Marketing version (`1.2.3`) and a whole build number that grows with every release (versionCode, CFBundleVersion) |
-| `entry` | The module bundled into `game.js` |
+| `entry` | The module bundled into `game.js`. A desktop build of a Vite project can name its page, `index.html`, instead. |
 | `assets` | A folder copied as-is. The game reads `assets/level.json` with `fetch("assets/level.json")`. |
 | `icon` | A square PNG, 1024 px. Without one the app uses the ThreeRT mark. |
 | `splash` | What shows from launch to the game's first frame. Without it, the ThreeRT mark turns on a dark screen. See [Splash](#splash). |
@@ -184,6 +184,8 @@ The game runs in a JavaScriptCore realm, not a browser. It has:
   tap or by the controller's A.
 - `fetch` for the game's own files, `ImageBitmapLoader` / `createImageBitmap`, `localStorage`, `requestAnimationFrame`,
   timers, `TextDecoder` and `console`.
+- `navigator.languages`: the user's, as the system has them. `crypto`: random values, `randomUUID()` and
+  `subtle.digest()`; the other methods of `subtle` reject with `NotSupportedError`.
 - `__boot.input.scheme`: `"touch"` or `"gamepad"`, how this device plays the game. Show touch controls only in touch
   mode; keep the controller and touches working in both. A packaged app has no settings page, so the mode follows
   the device: controller mode when it has a controller, touch mode otherwise. To try touch mode on a handheld, start

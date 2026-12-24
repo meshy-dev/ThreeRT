@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { runInNewContext } from "node:vm";
+import { runInContext, runInNewContext } from "node:vm";
 import { buildSync } from "esbuild";
 import { PerspectiveCamera } from "three";
 import { PointerLockControls } from "three/addons/controls/PointerLockControls.js";
@@ -17,13 +17,13 @@ const bundle = (entry: string) => buildSync({
 const runtime = bundle("webgpu/js/index.ts");
 const platform = bundle("webgpu/entry/platform.ts");
 
-function guest() {
-  const sys: any = { now: () => 0, readAsset() {}, log() {}, wakeAt() {}, requestFrame() {} };
+function guest(visit?: string, more = {}) {
+  const sys: any = { now: () => 0, readAsset() {}, log() {}, wakeAt() {}, requestFrame() {}, ...more };
   let creates = 0;
   const gpu = { windowInfo: () => [1600, 1200], windowCanvas: () => 1, canvasResize() {},
     canvasCreate: () => ++creates + 1 };
   const context: any = {
-    __boot: { url: "http://localhost/", width: 800, height: 600, dpr: 2 },
+    __boot: { url: "http://localhost/", width: 800, height: 600, dpr: 2, visit },
     __native: { sys, gpu },
   };
   runInNewContext(runtime, context);
@@ -99,7 +99,7 @@ test("PointerLockControls waits for the native grab, then sees device motion onc
 });
 
 test("a HUD button can lock the canvas, which receives clicks and wheel until Escape or blur", async () => {
-  const { doc, api, sys } = guest();
+  const { g, doc, api, sys } = guest();
   doc.body.innerHTML = "<canvas></canvas><button>Play</button>";
   const canvas = api.bindWindow();
   const button = doc.querySelector("button");
@@ -124,12 +124,12 @@ test("a HUD button can lock the canvas, which receives clicks and wheel until Es
     sys.hudEvent({ ...click, event: "wheel", init: { deltaY: 40 } });
     if (reason === "Escape") sys.pointerLockChanged(false);
     if (reason === "blur") {
-      sys.hudEvent({ type: "blur" });
-      sys.hudEvent({ type: "focus", window: true });
+      g.__rt.windowEvent("blur");
+      g.__rt.windowEvent("focus");
     }
     if (reason === "removed") {
       canvas.remove();
-      sys.hudFlush(80, false);
+      sys.check();
     }
     assert.equal(doc.pointerLockElement, null);
   }
@@ -188,6 +188,185 @@ test("denied, aborted and synthetic pointer lock requests never report a success
   assert.equal(doc.pointerLockElement, null);
   assert.equal(changes, 0);
   assert.equal(failures, 5);
+});
+
+// What Edge does, step by step: the promise, the window's new size, the event.
+test("an element fills the screen once the window does, and Escape or the page ends it", async () => {
+  const { doc, sys, g } = guest();
+  let time = 0;
+  sys.now = () => time;
+  const timers = () => { time += 1; g.__rt.timers(time); };
+  doc.body.innerHTML = "<div id=game><p id=map></p></div>";
+  const game = doc.querySelector("#game"), map = doc.querySelector("#map");
+  const log: string[] = [], asked: boolean[] = [];
+  const now = () => doc.fullscreenElement?.id ?? null;
+  for (const type of ["fullscreenchange", "fullscreenerror"]) {
+    doc.addEventListener(type, (e: any) => log.push(`${type} ${e.target.id ?? "document"} ${now()} ${g.innerWidth}`));
+  }
+  g.addEventListener("resize", () => log.push(`resize ${now()} ${g.innerWidth}`));
+  const ask = (what: string, p: Promise<void>) => p.then(() => log.push(`${what} ${now()}`), e => log.push(`${what} ${e.name}`));
+  const done = async (...expected: string[]) => {
+    for (let i = 0; i < 5; i++) await null;
+    timers();
+    assert.deepEqual(log.splice(0), expected);
+  };
+  const press = () => { sys.key("Enter", "Enter", 1, 0, 0); sys.key("Enter", "Enter", 0, 0, 0); };
+  const window = async (on: boolean, width: number) => {
+    sys.fullscreenChanged(on);
+    for (let i = 0; i < 5; i++) await null;
+    g.__rt.windowEvent("resize", width, 600, 2);
+    sys.fullscreenSettled();
+  };
+
+  assert.equal(doc.fullscreenEnabled, false, "a capture has no window");
+  press();
+  void ask("request", game.requestFullscreen());
+  await done("request TypeError", "fullscreenerror game null 800");
+  sys.setFullscreen = (on: boolean) => asked.push(on);
+  assert.equal(doc.fullscreenEnabled, true);
+  time += 6000;
+  void ask("request", game.requestFullscreen());
+  await done("request TypeError", "fullscreenerror game null 800");
+  press();
+  void ask("request", doc.createElement("div").requestFullscreen());
+  await done("request TypeError", "fullscreenerror document null 800");
+  assert.deepEqual(asked, []);
+
+  press();
+  void ask("request", game.requestFullscreen());
+  await done();
+  assert.deepEqual([asked.splice(0), now()], [[true], null], "not before the window does");
+  await window(true, 1920);
+  await done("request game", "resize game 1920", "fullscreenchange game game 1920");
+  // One within the other, and back: the window stays as it is.
+  press();
+  void ask("request", map.requestFullscreen());
+  await done("request map", "fullscreenchange map map 1920");
+  void ask("exit", doc.exitFullscreen());
+  await done("exit game", "fullscreenchange map game 1920");
+  assert.deepEqual(asked, []);
+  void ask("exit", doc.exitFullscreen());
+  await done();
+  assert.deepEqual(asked.splice(0), [false]);
+  await window(false, 800);
+  await done("exit null", "resize null 800", "fullscreenchange game null 800");
+  void ask("exit", doc.exitFullscreen());
+  await done("exit TypeError");
+
+  // The host ends it by itself: Escape, or the system's own control.
+  press();
+  void ask("request", game.requestFullscreen());
+  await window(true, 1920);
+  await done("request game", "resize game 1920", "fullscreenchange game game 1920");
+  await window(false, 800);
+  await done("resize null 800", "fullscreenchange game null 800");
+  // A window that cannot.
+  press();
+  void ask("request", game.requestFullscreen());
+  sys.fullscreenChanged(false);
+  sys.fullscreenSettled();
+  await done("request TypeError", "fullscreenerror game null 800");
+  // An element that leaves the page.
+  press();
+  asked.length = 0;
+  void ask("request", game.requestFullscreen());
+  await window(true, 1920);
+  await done("request game", "resize game 1920", "fullscreenchange game game 1920");
+  game.remove();
+  sys.check();
+  assert.deepEqual(asked, [true, false]);
+  await window(false, 800);
+  await done("resize null 800", "fullscreenchange document null 800");
+});
+
+test("a page can ask for Escape, and hears when its window cannot be seen", async () => {
+  const { doc, sys, g } = guest();
+  const kept: boolean[] = [], seen: string[] = [];
+  await g.navigator.keyboard.lock();
+  sys.keepEscape = (on: boolean) => kept.push(on);
+  await g.navigator.keyboard.lock();
+  await g.navigator.keyboard.lock(["KeyW"]);
+  await g.navigator.keyboard.lock(["KeyW", "Escape"]);
+  g.navigator.keyboard.unlock();
+  assert.deepEqual(kept, [true, false, true, false]);
+  doc.onvisibilitychange = () => seen.push(`${doc.visibilityState} ${doc.hidden}`);
+  assert.equal(doc.visibilityState, "visible");
+  for (const visible of [0, 0, 1]) g.__rt.windowEvent("visibility", visible, 0, 2);
+  assert.deepEqual(seen, ["hidden true", "visible false"]);
+});
+
+test("a page hears when its window comes to another scale, after the resize and once for each answer that changes", async () => {
+  const { g } = await guest();
+  const seen: string[] = [];
+  const size = () => `${g.innerWidth}x${g.innerHeight}@${g.devicePixelRatio}`;
+  g.__rt.windowEvent("resize", 1280, 800, 1);
+  g.addEventListener("resize", () => seen.push("resize " + size()));
+  const answers = (...queries: string[]) => queries.map(q => g.matchMedia(q).matches);
+  assert.deepEqual(answers("(resolution: 1dppx)", "(resolution: 1x)", "(resolution: 96dpi)", "(max-resolution: 120dpi)",
+    "(-webkit-max-device-pixel-ratio: 1)"), [true, true, true, true, true]);
+  assert.deepEqual(answers("(min-resolution: 1.5dppx)", "(min-resolution: 60dpcm)", "(resolution: 1)"), [false, false, false]);
+
+  // (As pages follow the scale: a list for the present one, which nothing else keeps.)
+  const once = () => g.matchMedia(`(resolution: ${g.devicePixelRatio}dppx)`)
+    .addEventListener("change", (e: any) => { seen.push(`${e.media} ${e.matches} ${size()}`); once(); }, { once: true });
+  once();
+  const narrow = g.matchMedia("(max-width: 1000px)");
+  narrow.onchange = (e: any) => seen.push(`narrow ${e.matches} ${e.target === narrow} ${e instanceof g.MediaQueryListEvent}`);
+  const never = g.matchMedia("(min-resolution: 1.5dppx)"), unwanted = () => seen.push("removed");
+  never.addListener(unwanted);
+  never.removeListener(unwanted);
+
+  g.__rt.windowEvent("resize", 1280, 800, 1.5);
+  assert.deepEqual(answers("(resolution: 1.5dppx)", "(min-resolution: 1.5dppx)", "(max-resolution: 120dpi)", "(resolution: 56.69dpcm)"),
+    [true, true, false, true]);
+  assert.deepEqual(answers("(min-resolution: 56.69dpcm)", "(max-resolution: 56.7dpcm)"), [true, true]);
+  g.__rt.windowEvent("resize", 900, 700, 1.5);
+  narrow.onchange = null;
+  g.__rt.windowEvent("resize", 1280, 800, 2);
+  assert.deepEqual(seen, [
+    "resize 1280x800@1.5", "(resolution: 1dppx) false 1280x800@1.5",
+    "resize 900x700@1.5", "narrow true true true",
+    "resize 1280x800@2", "(resolution: 1.5dppx) false 1280x800@2",
+  ]);
+});
+
+test("each controller is a gamepad of its own from its first use until it is gone", async () => {
+  const { doc, sys, g } = guest();
+  let time = 1000;
+  sys.now = () => time;
+  const log: string[] = [], ran: number[][] = [];
+  g.ongamepadconnected = (e: any) => log.push(`+${e.gamepad.index} ${e.gamepad.id} ${e.gamepad.buttons.findIndex((b: any) => b.pressed)}`);
+  g.addEventListener("gamepaddisconnected", (e: any) => log.push(`-${e.gamepad.index} ${e.gamepad.connected}`));
+  sys.rumble = (...a: number[]) => ran.push(a);
+  sys.setFullscreen = () => {};
+  const state = (axes: number[], buttons: Record<number, number> = {}) =>
+    new Float32Array([...axes, ...Array.from({ length: 17 }, (_, i) => buttons[i] ?? 0)]);
+  const pads = () => Array.from(g.navigator.getGamepads(), (p: any) => p?.index ?? null);
+  assert.deepEqual(pads(), [null, null, null, null]);
+
+  sys.gamepad(0, state([0, 0, 0, 0], { 9: 1 }), "One (STANDARD GAMEPAD)", true);
+  sys.gamepad(1, state([0, -1, 0, 0]), "Two (STANDARD GAMEPAD)", false);
+  assert.deepEqual(log.splice(0), ["+0 One (STANDARD GAMEPAD) 9", "+1 Two (STANDARD GAMEPAD) -1"]);
+  assert.deepEqual(pads(), [0, 1, null, null]);
+  const [one, two] = g.navigator.getGamepads();
+  assert.deepEqual([one.mapping, one.connected, one.buttons.length, one.buttons[9].pressed], ["standard", true, 17, true]);
+  assert.deepEqual([Array.from(two.axes), two.vibrationActuator], [[0, -1, 0, 0], null]);
+
+  // A trigger has a value; the home button is the last.
+  sys.gamepad(0, state([0.25, 0, 0, 1], { 7: 0.75, 16: 1 }), "One (STANDARD GAMEPAD)", true);
+  const next = g.navigator.getGamepads()[0];
+  assert.deepEqual([Array.from(next.axes), next.buttons[7].value, next.buttons[16].pressed], [[0.25, 0, 0, 1], 0.75, true]);
+  // Its buttons are the player's as much as keys are.
+  const button = doc.body.appendChild(doc.createElement("button"));
+  button.requestFullscreen().catch((e: Error) => assert.fail(e.message));
+  void next.vibrationActuator.playEffect("dual-rumble", { duration: 120, strongMagnitude: 1, weakMagnitude: 0.5 });
+  assert.deepEqual(ran, [[0, 1, 0.5, 120]]);
+
+  sys.gamepad(0);
+  assert.deepEqual(log, ["-0 false"]);
+  assert.deepEqual(pads(), [null, 1, null, null]);
+  sys.gamepad(0);
+  assert.equal(log.length, 1);
 });
 
 test("an idle page can add controls after the first draw, patch them and resync a recreated view", async () => {
@@ -331,4 +510,169 @@ test("the entry packages HTML as data, CSS imports, and project-local image asse
   assert.equal(mime, "image/svg+xml");
   assert.equal(readFileSync(join(out, "_assets", id), "utf8"), "<svg></svg>");
   await assert.rejects(bundleHybridEntry(path, { base, html: join(root, "README.md") }), /inside the project/);
+});
+
+test("a page that is the entry runs its scripts in a browser's order", async () => {
+  const files: Record<string, string> = {
+    "/lib/early.js": "note('early', document.currentScript.src, document.readyState)",
+    "/lib/late.js": "note('late', document.readyState)",
+  };
+  const said: string[] = [], log: string[] = [];
+  const { g, doc, sys } = guest(undefined, {
+    html: `<html><head>
+      <script>let shared = 1; var seen = document.readyState; note('first', seen, document.getElementById('last')?.id)</script>
+      <script type="importmap">{"imports":{}}</script><script type="application/json">note('data')</script>
+      <script nomodule>note('nomodule')</script>
+      <script id="ext" src="../lib/early.js"></script>
+      <script defer src="/lib/late.js"></script>
+      <script type="module" src="/assets/entry.js"></script></head><body>
+      <script>note('before the failure'); missing()</script>
+      <script src="https://example.com/cdn.js"></script><script src="/lib/none.js"></script>
+      <script type="Text/JavaScript">note('shared', ++shared, window.seen)</script><p id="last"></p></body></html>`,
+    documentURL: "http://localhost/ui/index.html",
+    files: Object.fromEntries(Object.keys(files).map(name => [name, [name, "text/javascript"]])),
+    readAsset: (id: string) => new TextEncoder().encode(files[id]),
+    evaluate: (source: string, url: string) => runInContext(source, g, { filename: url }),
+    log: (_: string, message: string) => log.push(message),
+  });
+  g.note = (...words: unknown[]) => said.push(words.join(" "));
+  g.onerror = (message: string) => said.push("error " + message);
+  doc.addEventListener("readystatechange", () => said.push("now " + doc.readyState));
+  doc.addEventListener("DOMContentLoaded", () => said.push("content"));
+  doc.getElementById("ext").addEventListener("load", () => said.push("loaded " + doc.currentScript));
+  let finish!: () => void;
+  const page = sys.loadPage(() => { said.push("module " + doc.currentScript); return new Promise<void>(done => finish = done); });
+  assert.deepEqual(said.splice(0), ["first loading last", "early http://localhost/lib/early.js loading", "loaded null", "before the failure", "error missing is not defined",
+    "shared 2 loading", "now interactive", "late interactive", "module null"]);
+  assert.match(log.shift()!, /missing is not defined/);
+  assert.deepEqual(log, ["https://example.com/cdn.js", "/lib/none.js"].map(src => `The page's script ${src} is not in the package`));
+  finish();
+  await page;
+  sys.documentReady();
+  assert.deepEqual(said, ["content", "now complete"]);
+});
+
+test("a page that loads again goes on where the one before it stopped", async () => {
+  const log: string[] = [];
+  let asked = 0;
+  const visit = (before?: string) => {
+    const now = guest(before, { documentURL: "http://localhost/ui/index.html", navigate: () => asked++, log: (_: string, m: string) => log.push(m) });
+    const { g } = now;
+    const here = () => `${g.location.pathname}${g.location.search}${g.location.hash} ${JSON.stringify(g.history.state)} ${g.history.length}`;
+    for (const type of ["beforeunload", "pagehide", "hashchange", "popstate"]) g.addEventListener(type, () => log.push(`${type} ${here()}`));
+    now.doc.addEventListener("visibilitychange", () => log.push(`visibility ${now.doc.visibilityState}`));
+    return { ...now, here, type: () => g.performance.getEntriesByType("navigation")[0].type };
+  };
+  let time = 0;
+  const later = (g: any) => g.__rt.timers(time += 1);
+  // (Each of these is what a current browser does with the same page.)
+  let { g, doc, here, type } = visit();
+  later(g);
+  assert.deepEqual([here(), type(), doc.referrer], ["/ui/index.html null 1", "navigate", ""]);
+  g.history.replaceState({ a: 1 }, "", "?q=1#h");
+  assert.equal(doc.URL, "http://localhost/ui/index.html?q=1#h");
+  g.sessionStorage.seat = "3";
+  g.addEventListener("pagehide", () => g.sessionStorage.setItem("late", "yes"));
+  g.location.reload();
+  assert.equal(asked, 1);
+  let next = g.__rt.unload();
+  assert.deepEqual(log.splice(0), ['beforeunload /ui/index.html?q=1#h {"a":1} 1', 'pagehide /ui/index.html?q=1#h {"a":1} 1', "visibility hidden"]);
+
+  ({ g, doc, here, type } = visit(next));
+  assert.deepEqual([here(), type(), doc.referrer], ['/ui/index.html?q=1#h {"a":1} 1', "reload", "http://localhost/ui/index.html?q=1"]);
+  assert.deepEqual({ ...g.sessionStorage }, { seat: "3", late: "yes" });
+  // Within the page nothing is loaded.
+  g.location.hash = "b";
+  assert.deepEqual(log.splice(0), ["popstate /ui/index.html?q=1#b null 2"], "at once");
+  later(g);
+  assert.deepEqual(log.splice(0), ["hashchange /ui/index.html?q=1#b null 2"]);
+  g.location.hash = "b";
+  later(g);
+  assert.deepEqual(log.splice(0), []);
+  g.location.href = String(g.location);
+  g.location.search = "?q=1";
+  later(g);
+  assert.deepEqual(log.splice(0), Array(2).fill("popstate /ui/index.html?q=1#b null 2"));
+  assert.equal(asked, 1);
+  g.location.replace("#c");
+  later(g);
+  g.history.pushState({ p: 2 }, "", "?q=2");
+  g.history.back();
+  assert.equal(here(), '/ui/index.html?q=2 {"p":2} 3', "not at once");
+  later(g);
+  g.history.forward();
+  later(g);
+  g.history.go(-99);
+  later(g);
+  assert.deepEqual(log.splice(0), ["popstate /ui/index.html?q=1#c null 2", "hashchange /ui/index.html?q=1#c null 2",
+    "popstate /ui/index.html?q=1#c null 3", 'popstate /ui/index.html?q=2 {"p":2} 3']);
+  doc.body.innerHTML = '<a id=x href="#"><b>x</b></a><a id=no href="?no"></a><a id=js href="javascript:void 0"></a>';
+  doc.querySelector("#x b").click();
+  doc.querySelector("#js").click();
+  const no = doc.querySelector("#no");
+  no.addEventListener("click", (e: any) => e.preventDefault());
+  no.click();
+  assert.equal(asked, 1);
+  log.length = 0;
+
+  // The last to ask has it, and a query is another load of the page.
+  g.location.search = "?first";
+  g.location.replace("?last=1");
+  next = g.__rt.unload();
+  log.length = 0;
+  ({ g, doc, here, type } = visit(next));
+  assert.deepEqual([here(), type()], ["/ui/index.html?last=1 null 3", "navigate"]);
+  doc.body.innerHTML = '<a href="?m=1">x</a>';
+  doc.querySelector("a").click();
+  next = g.__rt.unload();
+  ({ g, doc, here, type } = visit(next));
+  assert.deepEqual([here(), type()], ["/ui/index.html?m=1 null 4", "navigate"]);
+  g.history.back();
+  later(g);
+  next = g.__rt.unload();
+  ({ g, doc, here, type } = visit(next));
+  assert.deepEqual([here(), type(), doc.referrer], ["/ui/index.html?last=1 null 4", "back_forward", "http://localhost/ui/index.html?q=2"]);
+
+  // Moves add up, and lead to an entry, not to a place. A page that goes cannot go elsewhere.
+  const go = (act: () => void) => {
+    act();
+    later(g);
+    next = g.__rt.unload();
+    ({ g, doc, here, type } = visit(next));
+    return [g.location.search, g.history.length, type()].join(" ");
+  };
+  for (const to of ["?b", "?c", "?d"]) go(() => { g.location.href = to; });
+  assert.equal(go(() => { g.history.back(); g.history.back(); }), "?b 6 back_forward");
+  assert.equal(go(() => { g.history.go(2); g.history.back(); }), "?c 6 back_forward");
+  assert.equal(go(() => { g.history.forward(); }), "?d 6 back_forward");
+  assert.equal(go(() => { g.history.back(); g.history.forward(); }), "?c 6 back_forward");
+  assert.equal(go(() => { g.history.back(); setTimeout(() => {}); later(g); g.history.pushState(1, "", "?p"); }), "?b 6 back_forward");
+  assert.equal(go(() => { g.history.forward(); g.history.forward(); }), "?p 6 back_forward");
+  assert.equal(go(() => { g.location.href = "?z"; g.history.back(); }), "?z 7 navigate");
+  log.length = 0;
+  assert.equal(go(() => {
+    for (const goes of ["beforeunload", "pagehide"]) g.addEventListener(goes, () => { g.location.href = "?other"; });
+    g.location.href = "?y";
+  }), "?y 8 navigate");
+  assert.equal(log.filter(line => line.startsWith("beforeunload")).length, 1);
+
+  // A state is any value that can be cloned.
+  const state = runInContext(`(() => {
+    const it = new Map([[1, new Date(5)], ["list", [undefined, null, 10n, NaN, /x/gi, new Set(["ö"])]]]);
+    return it.set("me", it).set("view", new Float32Array([1.5, 2]));
+  })()`, g);
+  go(() => { g.history.replaceState(state, ""); g.location.reload(); });
+  const kept = g.history.state, list = kept.get("list");
+  assert.ok(kept instanceof runInContext("Map", g) && kept.get("me") === kept);
+  assert.equal(kept.get(1).getTime(), 5);
+  assert.deepEqual([list.length, list[0], list[1], list[2], list[3], String(list[4]), [...list[5]]], [6, undefined, null, 10n, NaN, "/x/gi", ["ö"]]);
+  assert.deepEqual([...kept.get("view")], [1.5, 2]);
+
+  asked = log.length = 0;
+  g.location.assign("https://example.com/");
+  g.location.assign("credits.html");
+  assert.equal(asked, 0);
+  assert.match(log.join(), /blocked.*another page/);
+  assert.throws(() => { g.location.href = "http://["; }, (e: any) => e.name === "SyntaxError");
+  assert.throws(() => g.history.pushState(null, "", "https://example.com/"), (e: any) => e.name === "SecurityError");
 });

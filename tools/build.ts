@@ -1,6 +1,6 @@
 // Unified ThreeRT build CLI.
 //   node tools/build.ts --renderer webgpu [--debug] [--js-only]
-//   node tools/build.ts --renderer hybrid [--entry app.ts] [--html index.html] [--bundler auto|vite|esbuild] [--debug] [--js-only]
+//   node tools/build.ts --renderer hybrid [--entry app.ts|index.html] [--html index.html] [--bundler auto|vite|esbuild] [--debug] [--js-only]
 //   node tools/build.ts --renderer path   [--debug] [--js-only]
 //
 // `--renderer webgpu` builds the clean native runtime + WebGPU renderer (linking zero path-tracer code).
@@ -108,7 +108,7 @@ function parseArgs(argv: string[]) {
     } else if (a === "--no-edits") {
       opts.edits = false;
     } else if (a === "-h" || a === "--help") {
-      console.log("Usage: node tools/build.ts --renderer <path|webgpu|hybrid> [--entry app.ts] [--html index.html] [--bundler auto|vite|esbuild] [--analyze] [--analyze-frame N | --analyze-frames N] [--assets dir] [--out dir] [--quality low|medium|high|ultra] [--upscaler auto|off|temporal|fsr|dlss|metalfx] [--denoiser auto|off|spatial|temporal|oidn|dlss-rr|metalfx-denoised] [--effects marked|world] [--ray-sampling sobol|adaptive] [--reflection-samples 0..64] [--diffuse-bounces 1..4] [--shadow-lights 1..11] [--bounces 1..4] [--transparent-layers 1..16] [--transmission-crossings 1..16] [--reflection-mode hardware|screen-first|hit-reuse] [--render-scale value] [--target-fps N] [--max-render-pixels N] [--ray-scale 0.5|1] [--shadow-ray-scale 0.5|1] [--diffuse-ray-scale 0.5|1] [--reflection-ray-scale 0.5|1] [--coverage-repair] [--prewarm] [--with-dlss] [--with-fsr] [--with-oidn] [--no-edits] [--debug] [--js-only]");
+      console.log("Usage: node tools/build.ts --renderer <path|webgpu|hybrid> [--entry app.ts|index.html] [--html index.html] [--bundler auto|vite|esbuild] [--analyze] [--analyze-frame N | --analyze-frames N] [--assets dir] [--out dir] [--quality low|medium|high|ultra] [--upscaler auto|off|temporal|fsr|dlss|metalfx] [--denoiser auto|off|spatial|temporal|oidn|dlss-rr|metalfx-denoised] [--effects marked|world] [--ray-sampling sobol|adaptive] [--reflection-samples 0..64] [--diffuse-bounces 1..4] [--shadow-lights 1..11] [--bounces 1..4] [--transparent-layers 1..16] [--transmission-crossings 1..16] [--reflection-mode hardware|screen-first|hit-reuse] [--render-scale value] [--target-fps N] [--max-render-pixels N] [--ray-scale 0.5|1] [--shadow-ray-scale 0.5|1] [--diffuse-ray-scale 0.5|1] [--reflection-ray-scale 0.5|1] [--coverage-repair] [--prewarm] [--with-dlss] [--with-fsr] [--with-oidn] [--no-edits] [--debug] [--js-only]");
       console.log("--bundler auto|vite|esbuild runs project Vite config and plugins for declared Vite projects by default. Select esbuild to bypass them.");
       process.exit(0);
     } else {
@@ -123,6 +123,7 @@ function parseArgs(argv: string[]) {
     // Files are addressed from the project, URLs from the declared site root.
     opts.base = resolve(project, manifest.root ?? ".");
     opts.entry ??= resolve(project, manifest.entry);
+    if (manifest.html) opts.html ??= resolve(project, manifest.html);
     if (manifest.assets) opts.assets ??= resolve(project, manifest.assets);
     opts.defaults = { ...manifest.hybrid, ...opts.defaults };
   }

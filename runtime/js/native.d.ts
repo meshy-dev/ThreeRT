@@ -5,6 +5,8 @@ interface NativeSys {
   /** Offline asset bundles, indexed by local URL path. */
   files?: Record<string, [string, string]>;
   readAsset?(id: string): Uint8Array;
+  /** Runs a classic script. What it declares at the top level is there for the scripts after it. */
+  evaluate?(source: string, url: string): void;
   /** page time in ms (performance.now()) */
   now(): number;
   /** wake the page at page time `ms` (earliest pending timer); Infinity cancels */
@@ -12,8 +14,9 @@ interface NativeSys {
   /** ask for an animation frame (__rt.frame will be called) */
   requestFrame(): void;
   log(level: "log" | "info" | "warn" | "error" | "debug", message: string): void;
-  /** load a new page (navigation / reload) */
-  navigate(url: string): void;
+  /** The page wants to be replaced (navigation, reload). Once its turn ends, the host calls `__rt.unload()`, drops the
+   *  page, and starts a new one with what that returned as `__boot.visit`. Hosts that cannot do this have none. */
+  navigate?(): void;
   /** message to the host shell bridge */
   shell(name: string, ...args: string[]): void;
   closeWindow(): void;
@@ -29,6 +32,8 @@ interface NativeSys {
   storageSet?(json: string): void;
   /** fill a typed array with CSPRNG bytes (returns it) */
   randomBytes<T extends ArrayBufferView>(a: T): T;
+  /** SHA-1, SHA-256, SHA-384 or SHA-512 of the bytes as they are now, worked out on another thread */
+  digest(algorithm: string, bytes: Uint8Array, done: (digest: ArrayBuffer) => void): void;
 }
 
 /**
@@ -191,7 +196,11 @@ interface NativeHost {
 declare var __native: NativeHost;
 
 /** Boot parameters from the host. */
-declare var __boot: { platform?: string; arch?: string; url: string; width: number; height: number; dpr: number; lang: string; title: string };
+declare var __boot: { platform?: string; arch?: string; url: string; width: number; height: number; dpr: number; title: string;
+  /** The user's, the most wanted first, by the names the system has for them. */
+  languages?: string[];
+  /** What the page before this one in the same window returned from `__rt.unload()`. */
+  visit?: string };
 
 /** Entry points the host calls (defined by runtime/index.ts). */
 interface RuntimeEntry {
@@ -201,7 +210,8 @@ interface RuntimeEntry {
   /** animation-frame callbacks waiting; 0 → a frame would draw nothing (hosts may skip it) */
   pendingFrames(): number;
   windowEvent(name: string, ...data: number[]): void;
-  unload(): void;
+  /** The page goes. Returns what a next one in its place starts from. */
+  unload(): string;
   /** UI engine → DOM events (see runtime/dom/events) */
   [key: string]: any;
 }

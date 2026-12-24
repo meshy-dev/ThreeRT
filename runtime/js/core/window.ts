@@ -1,56 +1,11 @@
-// The window object's browser-shaped surface: location, history, navigator, storage, viewport, media
+// The window object's browser-shaped surface: navigator, storage, viewport, media
 // queries, and the host's window-level events.
-import { DOMExceptionImpl as DOMException, Event, EventTarget } from "./events.ts";
-import { URL } from "./web.ts";
+import { DOMExceptionImpl as DOMException, defineHandlers, Event, EventTarget } from "./events.ts";
+import { sessionItems } from "./session.ts";
 
 const sys = __native.sys as NativeSys & { locale(): string };
 
 export const viewport = { width: __boot.width, height: __boot.height, dpr: __boot.dpr };
-
-// ---------------------------------------------------------------- location / history
-let current = new URL(__boot.url);
-const navigate = (href: string, replace = false) => {
-  const next = new URL(href, current.href);
-  if (next.origin !== current.origin) {
-    // Same-origin navigation guard: keep the window on the app's origin.
-    console.warn(`navigation outside ${current.origin} blocked: ${next.href}`);
-    return;
-  }
-  void replace;
-  sys.navigate(next.href);
-};
-
-export const location = {
-  get href() { return current.href; }, set href(v: string) { navigate(v); },
-  get origin() { return current.origin; },
-  get protocol() { return current.protocol; },
-  get host() { return current.host; },
-  get hostname() { return current.hostname; },
-  get port() { return current.port; },
-  get pathname() { return current.pathname; }, set pathname(v: string) { const u = new URL(current.href); u.pathname = v; navigate(u.href); },
-  get search() { return current.search; }, set search(v: string) { const u = new URL(current.href); u.search = v; navigate(u.href); },
-  get hash() { return current.hash; }, set hash(v: string) { current.hash = v; },
-  assign(v: string) { navigate(v); },
-  replace(v: string) { navigate(v, true); },
-  reload() { sys.navigate(current.href); },
-  toString() { return current.href; },
-};
-
-const stack: { state: any; url: string }[] = [{ state: null, url: current.href }];
-export const history = {
-  get length() { return stack.length; },
-  get state() { return stack[stack.length - 1].state; },
-  scrollRestoration: "auto",
-  pushState(state: any, _title: string, url?: string | URL | null) {
-    if (url != null) { const u = new URL(String(url), current.href); if (u.origin !== current.origin) throw new Error("SecurityError"); current = u; }
-    stack.push({ state, url: current.href });
-  },
-  replaceState(state: any, _title: string, url?: string | URL | null) {
-    if (url != null) { const u = new URL(String(url), current.href); if (u.origin !== current.origin) throw new Error("SecurityError"); current = u; }
-    stack[stack.length - 1] = { state, url: current.href };
-  },
-  back() {}, forward() {}, go() {},
-};
 
 // ---------------------------------------------------------------- storage
 interface Kept { items: Map<string, string>; size: number; changed(): void }
@@ -136,15 +91,35 @@ function openLocalStorage() {
   });
 }
 export const localStorage = openLocalStorage();
-export const sessionStorage = new Storage(new Map(), () => {});
+/** For as long as the window is there, through each of its pages. */
+export const sessionStorage = new Storage(sessionItems, () => {});
 
 // ---------------------------------------------------------------- navigator / screen
-const lang = (() => { try { return sys.locale() || "en-US"; } catch { return "en-US"; } })();
+/** The name browsers have for a language. A system may name the script as well: its zh-Hans-CN is their zh-CN, while
+ *  sr-Latn-RS is not what sr-RS is read as. */
+function languageTag(name: string) {
+  const { language, script, region } = new Intl.Locale(name);
+  if (!script) return region ? `${language}-${region}` : language;
+  const usual = (tag: string) => new Intl.Locale(tag).maximize();
+  for (const place of [region, usual(`${language}-${script}`).region]) {
+    if (place && usual(`${language}-${place}`).script === script) return `${language}-${place}`;
+  }
+  return region ? `${language}-${script}-${region}` : `${language}-${script}`;
+}
+
+function userLanguages() {
+  const tags = (__boot.languages ?? []).flatMap((name) => {
+    // (Not every name is one: a Linux session without a language says "C".)
+    try { return languageTag(name); } catch { return []; }
+  });
+  return Object.freeze([...new Set(tags.length ? tags : ["en-US"])]);
+}
+const languages = userLanguages();
 export const navigator = {
   userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) ThreeRT/0.1 Safari/605.1.15",
   appName: "Netscape", appVersion: "5.0", vendor: "ThreeRT", product: "Gecko",
   platform: "MacIntel",
-  language: lang, languages: [lang, "en-US"],
+  language: languages[0], languages,
   hardwareConcurrency: 8, deviceMemory: 8, maxTouchPoints: 0,
   onLine: true, cookieEnabled: false, webdriver: false,
   clipboard: {
@@ -163,6 +138,19 @@ export const screen = {
 };
 
 // ---------------------------------------------------------------- media queries
+/** `min-` and `max-` features are limits, the others are exact. */
+const within = (limit: string | undefined, is: number, asked: number) =>
+  limit === "min-" ? is >= asked : limit === "max-" ? is <= asked : is === asked;
+/** The device's pixels per page pixel, against a `<resolution>`. */
+function resolution(limit: string | undefined, asked: string) {
+  const m = /^(\d*\.?\d+)(dppx|x|dpi|dpcm)$/.exec(asked);
+  if (!m) return false;
+  const n = Number(m[1]);
+  // (A length in centimetres is no whole number of pixels: browsers compare two decimals.)
+  const round = (v: number) => Math.round(v * 100) / 100;
+  if (m[2] === "dpcm") return within(limit, round(viewport.dpr), round(n * 2.54 / 96));
+  return within(limit, Math.fround(viewport.dpr), Math.fround(m[2] === "dpi" ? n / 96 : n));
+}
 function evalMedia(q: string): boolean {
   return q.split(",").some((part) => {
     const p = part.trim().toLowerCase();
@@ -193,20 +181,50 @@ function evalMedia(q: string): boolean {
         case "hover": case "any-hover": return v === (navigator.maxTouchPoints ? "none" : "hover");
         case "pointer": case "any-pointer": return v === (navigator.maxTouchPoints ? "coarse" : "fine");
         case "orientation": return v === (viewport.width >= viewport.height ? "landscape" : "portrait");
-        case "min-resolution": return viewport.dpr * 96 >= parseFloat(v) * (v.endsWith("dppx") ? 96 : 1);
-        case "-webkit-min-device-pixel-ratio": return viewport.dpr >= px;
+        case "resolution": case "min-resolution": case "max-resolution":
+          return resolution(/^m(?:in|ax)-/.exec(f)?.[0], v);
+        case "-webkit-device-pixel-ratio": case "-webkit-min-device-pixel-ratio": case "-webkit-max-device-pixel-ratio":
+          return within(/m(?:in|ax)-/.exec(f)?.[0], Math.fround(viewport.dpr), Math.fround(px));
         default: return false;
       }
     });
   });
 }
-class MediaQueryList extends EventTarget {
-  onchange: any = null;
-  constructor(public media: string) { super(); }
+export class MediaQueryListEvent extends Event {
+  readonly media: string;
+  readonly matches: boolean;
+  constructor(type: string, init: EventInit & { media?: string; matches?: boolean } = {}) {
+    super(type, init);
+    this.media = init.media ?? "";
+    this.matches = init.matches ?? false;
+  }
+}
+/** The lists somebody listens to. They live as long as that, also where the page keeps only the listener. */
+const watched = new Set<MediaQueryList>();
+export class MediaQueryList extends EventTarget {
+  private told = false;
+  /** @internal */ constructor(readonly media: string) { super(); }
   get matches() { return evalMedia(this.media); }
+  override addEventListener(...args: Parameters<EventTarget["addEventListener"]>) {
+    super.addEventListener(...args);
+    if (watched.has(this) || !this._hasListener("change")) return;
+    this.told = this.matches;
+    watched.add(this);
+  }
+  override removeEventListener(...args: Parameters<EventTarget["removeEventListener"]>) {
+    super.removeEventListener(...args);
+    if (!this._hasListener("change")) watched.delete(this);
+  }
+  /** @internal */ report() {
+    const { matches, media } = this;
+    if (matches === this.told) return;
+    this.told = matches;
+    this.dispatchEvent(new MediaQueryListEvent("change", { matches, media }));
+  }
   addListener(f: any) { this.addEventListener("change", f); }
   removeListener(f: any) { this.removeEventListener("change", f); }
 }
+defineHandlers(MediaQueryList.prototype, ["change"]);
 export function matchMedia(q: string) { return new MediaQueryList(String(q)); }
 export { evalMedia };
 
@@ -222,6 +240,7 @@ export function windowEvent(win: EventTarget & any, doc: any, name: string, data
     case "resize":
       viewport.width = data[0]; viewport.height = data[1]; viewport.dpr = data[2];
       win.dispatchEvent(new Event("resize"));
+      for (const list of [...watched]) list.report();
       break;
     case "focus": case "blur":
       win.dispatchEvent(new Event(name));

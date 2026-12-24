@@ -35,7 +35,93 @@ thread_local! {
     static WANT_FRAME: Cell<bool> = const { Cell::new(false) };
     static EXIT: Cell<Option<i32>> = const { Cell::new(None) };
     static SHOT: RefCell<Option<String>> = const { RefCell::new(None) };
-    static RNG: Cell<u64> = const { Cell::new(0x9e37_79b9_7f4a_7c15) };
+}
+
+/// The bundles that every page of this window runs.
+struct Code {
+    runtime: String,
+    script: String,
+}
+
+/// One page: a script's world, and what the host gives it. A page that navigates is dropped, and another one opened.
+struct Page {
+    c: Ctx,
+    sys: Value,
+    #[cfg(feature = "hybrid")]
+    asks: window::Requests,
+    _cx: jsc::Context,
+}
+
+impl Page {
+    /// `visit`: what the page before it in this window returned as it went.
+    fn open(o: &Opts, size: (f64, f64), dpr: f64, visit: Option<&str>) -> Self {
+        WAKE_AT.with(|w| w.set(f64::INFINITY));
+        WANT_FRAME.with(|w| w.set(false));
+        let cx = jsc::Context::new("threert-webgpu-sample");
+        let c = cx.ctx();
+        rt::begin_page(c);
+        let native = c.object();
+        c.global().set(c, "__native", native);
+        let sys = c.object();
+        native.set(c, "sys", sys);
+        install_sys(c, sys);
+        system::install(c, sys);
+        #[cfg(feature = "hybrid")]
+        {
+            o.demo.install(c, sys);
+            window::install_assets(c, sys, &o.script);
+            window::install_scripts(c, sys);
+            // A measurement starts the same every time.
+            if !(o.demo.bench || o.demo.offscreen_bench) {
+                window::install_saves(c, sys, &o.script);
+            }
+        }
+        // (A test has no player to ask for these.)
+        #[cfg(feature = "hybrid")]
+        let asks = if o.demo.attended() { window::Requests::install(c, sys) } else { window::Requests::default() };
+        canvas2d::install(c, native);
+        #[cfg(feature = "audio")]
+        threert_audio::install(c, native);
+        webgpu::install(c, native);
+        #[cfg(feature = "hybrid")]
+        if o.demo.cpu_profile {
+            cpu::install(c);
+        }
+        let boot = c.json(&format!(
+            r#"{{"platform":"{}","arch":"{}","url":"http://localhost/","width":{},"height":{},"dpr":{},"title":"ThreeRT WebGPU Sample"}}"#,
+            std::env::consts::OS, std::env::consts::ARCH, size.0, size.1, dpr
+        ));
+        boot.set(c, "languages", c.array(&system::languages().iter().map(|l| c.str(l)).collect::<Vec<_>>()));
+        if let Some(visit) = visit {
+            boot.set(c, "visit", c.str(visit));
+        }
+        c.global().set(c, "__boot", boot);
+        Self {
+            c,
+            sys,
+            #[cfg(feature = "hybrid")]
+            asks,
+            _cx: cx,
+        }
+    }
+
+    fn run(&self, o: &Opts, code: &Code) -> bool {
+        for (name, source, url) in [("runtime", &code.runtime, &o.runtime), ("script", &code.script, &o.script)] {
+            if let Err(e) = self.c.eval(source, url) {
+                eprintln!("[js] {name}: {e}");
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl Drop for Page {
+    /// (What the host holds of the page goes before its world does.)
+    fn drop(&mut self) {
+        webgpu::clear_window_target();
+        rt::reset_page();
+    }
 }
 
 struct Opts {
@@ -43,7 +129,8 @@ struct Opts {
     script: String,
     width: u32,
     height: u32,
-    dpr: f64,
+    /// The page's pixel ratio, where the command line fixes it.
+    dpr: Option<f64>,
     timeout: f64,
     fps: f64,
     format: wgpu::TextureFormat,
@@ -55,7 +142,7 @@ struct Opts {
 fn opts() -> Opts {
     let args: Vec<String> = std::env::args().collect();
     let get = |k: &str| args.iter().position(|x| x == k).and_then(|i| args.get(i + 1)).cloned();
-    let size = get("--size").unwrap_or_else(|| if cfg!(feature = "hybrid") { "1280x800@1" } else { "800x600@2" }.into());
+    let size = get("--size").unwrap_or_else(|| if cfg!(feature = "hybrid") { "1280x800" } else { "800x600@2" }.into());
     #[cfg(feature = "hybrid")]
     let bundle = |name: &str| {
         let adjacent = std::env::current_exe().unwrap().with_file_name(name);
@@ -63,10 +150,10 @@ fn opts() -> Opts {
     };
     #[cfg(not(feature = "hybrid"))]
     let bundle = |name: &str| format!("out/webgpu/{name}");
-    let (wh, dpr) = size.split_once('@').unwrap_or((&size, "1"));
+    let (wh, dpr) = size.split_once('@').map_or((size.as_str(), None), |(wh, dpr)| (wh, Some(dpr)));
     let (w, h) = wh.split_once('x').unwrap_or(("800", "600"));
-    let dpr = dpr.parse::<f64>().unwrap_or(1.0);
-    if !dpr.is_finite() || dpr <= 0.0 {
+    let dpr = dpr.map(|dpr| dpr.parse::<f64>().unwrap_or(1.0));
+    if dpr.is_some_and(|dpr| !dpr.is_finite() || dpr <= 0.0) {
         eprintln!("--size requires a finite positive pixel ratio");
         std::process::exit(1);
     }
@@ -171,28 +258,13 @@ fn install_sys(c: Ctx, sys: Value) {
         SHOT.with(|s| *s.borrow_mut() = Some(path));
         Ok(c.undefined())
     }));
-    def("randomBytes", c.function(|c, _, a| {
-        let v = a.first().copied().unwrap_or(c.undefined());
-        if let Some(b) = v.bytes(c) {
-            RNG.with(|r| {
-                let mut x = r.get();
-                for byte in b.iter_mut() {
-                    x ^= x << 13;
-                    x ^= x >> 7;
-                    x ^= x << 17;
-                    *byte = x as u8;
-                }
-                r.set(x);
-            });
-        }
-        Ok(v)
-    }));
-    def("locale", c.function(|c, _, _| Ok(c.str("en-US"))));
     // Do not advertise a placeholder resource API. Applications that detect
     // its absence can load packaged URLs through the standard fetch path.
-    for name in ["navigate", "shell", "closeWindow"] {
-        def(name, c.function(|c, _, _| Ok(c.undefined())));
-    }
+    def("shell", c.function(|c, _, _| Ok(c.undefined())));
+    def("closeWindow", c.function(|c, _, _| {
+        EXIT.with(|e| e.set(Some(e.get().unwrap_or(0))));
+        Ok(c.undefined())
+    }));
 }
 
 fn call_rt(c: Ctx, name: &str, now: f64) {
@@ -242,7 +314,6 @@ fn write_shot(off: &webgpu::Offscreen, path: &str, opaque: bool, w: u32, h: u32)
 fn main() {
     let o = opts();
     let script = std::fs::read_to_string(&o.script).unwrap_or_else(|e| panic!("read {}: {e}", o.script));
-    let (pw, ph) = ((o.width as f64 * o.dpr).round() as u32, (o.height as f64 * o.dpr).round() as u32);
     let gpu_options = webgpu::GpuOptions {
         #[cfg(feature = "dlss")]
         allow_dlss: o.demo.allow_dlss(&script),
@@ -279,46 +350,21 @@ fn main() {
     }
     let runtime = std::fs::read_to_string(&o.runtime).unwrap_or_else(|e| panic!("read {}: {e}", o.runtime));
 
-    let cx = jsc::Context::new("threert-webgpu-sample");
-    let c = cx.ctx();
-    rt::begin_page(c);
-    let native = c.object();
-    c.global().set(c, "__native", native);
-    let sys = c.object();
-    native.set(c, "sys", sys);
-    install_sys(c, sys);
+    let code = Code { runtime, script };
     #[cfg(feature = "hybrid")]
-    {
-        o.demo.install(c, sys);
-        window::install_assets(c, sys, &o.script);
-        // A measurement starts the same every time.
-        if !(o.demo.bench || o.demo.offscreen_bench) {
-            window::install_saves(c, sys, &o.script);
-        }
+    if o.demo.window {
+        let code = window::run(&o, &code);
+        saves::flush();
+        std::process::exit(code);
     }
-    canvas2d::install(c, native);
-    #[cfg(feature = "audio")]
-    threert_audio::install(c, native);
-    webgpu::install(c, native);
-    #[cfg(feature = "hybrid")]
-    if o.demo.cpu_profile {
-        cpu::install(c);
-    }
-    c.global().set(
-        c,
-        "__boot",
-        c.json(&format!(
-            r#"{{"platform":"{}","arch":"{}","url":"http://localhost/","width":{},"height":{},"dpr":{},"lang":"en-US","title":"ThreeRT WebGPU Sample"}}"#,
-            std::env::consts::OS, std::env::consts::ARCH, o.width, o.height, o.dpr
-        )),
-    );
+
+    let dpr = o.dpr.unwrap_or(1.0);
+    let (lw, lh) = (o.width as f64, o.height as f64);
+    let (pw, ph) = ((lw * dpr).round() as u32, (lh * dpr).round() as u32);
+    let page = Page::open(&o, (lw, lh), dpr, None);
+    let (c, sys) = (page.c, page.sys);
 
     let off = webgpu::Offscreen::new(pw, ph, o.format);
-    let (lw, lh) = (o.width as f64, o.height as f64);
-    #[cfg(feature = "hybrid")]
-    let interactive = o.demo.window;
-    #[cfg(not(feature = "hybrid"))]
-    let interactive = false;
     let mut last_opaque = true;
     // A native frame can contain multiple scene draws, auxiliary targets, or
     // just a post-processing quad. Count acquired canvas images, not calls
@@ -367,37 +413,10 @@ fn main() {
     };
 
     let mut eval_failed = false;
-    let mut boot = || {
-        if let Err(e) = c.eval(&runtime, &o.runtime) {
-            eprintln!("[js] runtime: {e}");
-            eval_failed = true;
-        }
-        if !eval_failed {
-            if let Err(e) = c.eval(&script, &o.script) {
-                eprintln!("[js] script: {e}");
-                eval_failed = true;
-            }
-        }
-    };
-    // Until a surface is ready, retain a synchronous first draw on the
-    // canvas. Present it when the native window opens.
-    if interactive { boot(); } else { turn(&mut boot); }
+    turn(&mut || eval_failed = !page.run(&o, &code));
     if eval_failed {
-        rt::reset_page();
-        drop(cx);
+        drop(page);
         std::process::exit(1);
-    }
-
-    #[cfg(feature = "hybrid")]
-    if o.demo.window {
-        let code = window::run(&o, c, sys);
-        // (Many games save their progress when their page is told that it goes.)
-        call_rt(c, "unload", rt::page_now());
-        webgpu::clear_window_target();
-        rt::reset_page();
-        drop(cx);
-        saves::flush();
-        std::process::exit(code);
     }
 
     #[cfg(feature = "hybrid")]
@@ -539,8 +558,7 @@ fn main() {
         frames,
         start.elapsed().as_secs_f64() * 1000.0
     );
-    rt::reset_page();
-    drop(cx);
+    drop(page);
     #[cfg(feature = "hybrid")]
     saves::flush();
     std::process::exit(code);

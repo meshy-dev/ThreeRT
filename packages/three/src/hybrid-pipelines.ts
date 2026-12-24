@@ -1,17 +1,22 @@
 /// <reference types="@webgpu/types" />
 
+import { radianceEntries, type RadianceEntry } from "./hybrid-radiance.ts";
+import { probeEntries, tracesProbes, type ProbeEntry } from "./hybrid-probes.ts";
 import type { RayScene } from "./three-compat.ts";
 
 export type PipelineSource = "render" | "compileAsync" | "cache";
 const hitEntries = ["traceHits", "hitOffsets", "groupHits", "shadeHits"] as const;
 type HitEntry = typeof hitEntries[number];
-type ViewEntry = "filterReflections" | "main" | "resolve" | "reproject" | "accumulate" | "indirectLight" | "resolveRadiance" | "occlude" | "widenRows" | "widenColumns" | "testCutouts" | "thinHorizontal" | "thinVertical";
+type ViewEntry = "filterReflections" | "main" | "resolve" | "reproject" | "accumulate" | "indirectLight" | RadianceEntry | ProbeEntry | "occlude" | "widenRows" | "widenColumns" | "testCutouts" | "thinHorizontal" | "thinVertical";
 type Entry = HitEntry | ViewEntry;
 type ViewSource = {
   code: string;
   traceLayout?: GPUPipelineLayout;
   hitLayout?: GPUPipelineLayout;
+  /** The indirect light has a dispatch of its own. */
+  split?: boolean;
   radianceCache?: boolean;
+  probes?: boolean;
   thin?: boolean;
   occlusion?: boolean;
   /** The occlusion rays also bring light. */
@@ -47,6 +52,29 @@ const labels: Record<Entry, string> = {
   shadeHits: "shade hits",
   indirectLight: "indirect light",
   resolveRadiance: "radiance resolve",
+  chooseCells: "radiance choice",
+  gatherLight: "radiance rays",
+  shareRows: "radiance rows",
+  shareColumns: "radiance columns",
+  placeProbes: "probe places",
+  markProbes: "probe gaps",
+  spawnProbes: "added probes",
+  settleProbes: "probe count",
+  surveyProbes: "probe lobes",
+  markWorld: "world probe places",
+  keepWorld: "kept world probes",
+  seatWorld: "new world probes",
+  rankWorld: "world probe budget",
+  pickWorld: "world probe turns",
+  spreadWorld: "world probe lobes",
+  splitWorld: "world probe tiles",
+  traceWorld: "world probe rays",
+  filterWorld: "world probe filter",
+  traceProbes: "probe rays",
+  filterProbes0: "probe filter 1",
+  filterProbes1: "probe filter 2",
+  filterProbes2: "probe filter 3",
+  sumProbes: "probe irradiance",
   occlude: "ambient occlusion",
   widenRows: "light rows",
   widenColumns: "light columns",
@@ -88,14 +116,15 @@ export class VisibilityPipelines {
       compute: { module, entryPoint },
     });
     const descriptors = this.entries.map(name => entry(name, name === "main" ? traceLayout : undefined));
-    if (radianceCache) descriptors.push(entry("resolveRadiance"));
+    if (radianceCache) for (const name of radianceEntries) descriptors.push(entry(name, name === "gatherLight" ? traceLayout : undefined));
+    if (view.probes) for (const name of probeEntries) descriptors.push(entry(name, tracesProbes(name) ? traceLayout : undefined));
     if (cutouts) descriptors.push({ label: "ThreeRT cutouts", layout: "auto", compute: { module: cutouts, entryPoint: "testCutouts" } });
     if (view.occlusion) descriptors.push(entry("occlude"));
     if (view.sparseLight) descriptors.push(entry("widenRows"), entry("widenColumns"));
     if (view.reflectionDenoising) descriptors.push(entry("filterReflections"));
     if (view.thin) descriptors.push(entry("thinHorizontal"), entry("thinVertical"));
     if (hitLayout) for (const name of hitEntries) descriptors.push(entry(name, hitLayout));
-    if (traceLayout) descriptors.push(entry("indirectLight", hitLayout ?? traceLayout));
+    if (view.split) descriptors.push(entry("indirectLight", hitLayout ?? traceLayout));
     return descriptors;
   }
 
