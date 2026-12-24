@@ -346,6 +346,7 @@ test("put it over there: the player gets the game back, goes there and clicks, a
   near(foot(now), [-4.3, 0, 3.7], 0.03, "the crate");
   assert.deepEqual([await stands("crate-a"), await stands("rock-a")], others, "the others are where they were");
   await pick(s, "crate-c", 0, "crate#3");
+  assert.match((await s.do("panel")).text, /Sideways.*Further away/);
   assert.equal(s.store.get("assets/crate.glb").history.length, 1, "however many rounds, one version");
   await s.do("resume");
   await frames(90);

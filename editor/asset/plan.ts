@@ -304,6 +304,8 @@ export function slidersFor(steps: Step[], before: Step[], plan: Plan, unknown: s
   return out;
 }
 const sliderName = (s: Step, param: string) => {
+  const p = OPERATIONS[s.op].params[param];
+  if (p.kind === "number" && p.called) return p.called;
   const thing = s.op === "cover" ? String(s.values.with) : s.op;
   return (s.part ? s.part + ": " : "") + thing + " " + param;
 };

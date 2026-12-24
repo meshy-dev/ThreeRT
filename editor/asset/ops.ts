@@ -8,7 +8,7 @@ import { partsIn, rehung } from "./parts.ts";
 
 export type Where = "all" | "top" | "sides" | "bottom" | "click";
 /** `near`: a slider goes this far to both sides of the value it starts from, where the whole range would be no use. */
-export interface NumberParam { kind: "number"; unit: string; min: number; max: number; default: number; step: number; doc: string; near?: number }
+export interface NumberParam { kind: "number"; unit: string; min: number; max: number; default: number; step: number; doc: string; near?: number; /** What its slider is called, when nobody gives it a name. */ called?: string }
 export interface ChoiceParam { kind: "choice"; choices: string[]; default: string; doc: string }
 export interface ColorParam { kind: "color"; default: string; doc: string }
 export type Param = NumberParam | ChoiceParam | ColorParam;
@@ -48,7 +48,7 @@ export interface Operation {
 const share = (doc: string, min: number, max: number, def: number, step = 0.01, unit = "of the object's size"): NumberParam =>
   ({ kind: "number", unit, min, max, default: def, step, doc });
 const strength = (doc: string, def: number): NumberParam => share(doc, 0, 1, def, 0.01, "0 none, 1 full");
-const metres = (doc: string): NumberParam => ({ kind: "number", unit: "metres", min: -10000, max: 10000, default: 0, step: 0.01, near: 5, doc });
+const metres = (doc: string, called: string): NumberParam => ({ kind: "number", unit: "metres", min: -10000, max: 10000, default: 0, step: 0.01, near: 5, doc, called });
 const times = (doc: string, max = 5): NumberParam => share(doc, 0.1, max, 1, 0.01, "times its present size");
 
 // ------------------------------------------------------------------------------------------------ noise
@@ -554,10 +554,10 @@ export const OPERATIONS: Record<string, Operation> = {
     scene: true,
     where: ["all"],
     params: {
-      right: metres("to the player's right. Below 0 is to the left"),
-      away: metres("away from the player. Below 0 is closer to them"),
-      up: metres("higher up. Below 0 is lower"),
-      turn: { kind: "number", unit: "degrees", min: -360, max: 360, default: 0, step: 1, near: 180, doc: "turned on the spot, counter-clockwise as seen from above" },
+      right: metres("to the player's right. Below 0 is to the left", "Sideways"),
+      away: metres("away from the player. Below 0 is closer to them", "Further away"),
+      up: metres("higher up. Below 0 is lower", "Higher"),
+      turn: { kind: "number", unit: "degrees", min: -360, max: 360, default: 0, step: 1, near: 180, doc: "turned on the spot, counter-clockwise as seen from above", called: "Turned" },
     },
     run() {},
   },

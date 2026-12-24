@@ -34,6 +34,14 @@ const STILL = 3000;
 
 interface Waiting { key: string; note?: number; received: number; applied: number; build: number; draws: number; tries: number; started?: number }
 
+/** What takes a clicked place along: its mesh, the one of many instances, or the bones that carry the surface. */
+function carrierOf({ mesh, nth }: Picked): THREE.Matrix4 {
+  const bone = (mesh as THREE.SkinnedMesh).isSkinnedMesh ? (mesh as THREE.SkinnedMesh).skeleton?.bones[0] : undefined, o = bone ?? mesh, own = new THREE.Matrix4();
+  o.updateWorldMatrix(true, false);
+  if (nth !== undefined) (mesh as THREE.InstancedMesh).getMatrixAt(nth, own);
+  return own.premultiply(o.matrixWorld);
+}
+
 export class LiveEdit {
   readonly clock = new Clock();
   readonly tracker = new Tracker();
@@ -53,8 +61,8 @@ export class LiveEdit {
   private all = false;
   private error?: string;
   private mark?: { x: number; y: number };
-  /** The clicked place, if it is where the main view shows it: on its mesh, or in the world. The mark stays on it. */
-  private spot?: { mesh?: THREE.Object3D; at: THREE.Vector3 };
+  /** The clicked place on its mesh, if it is where the main view shows it. The mark stays on it. */
+  private spot?: { on: Picked; at: THREE.Vector3 };
   /** The place that the player has pointed out for a note that is being worked on. */
   private flag?: { note: number; at: THREE.Vector3 };
   /** What the last notes are about. */
@@ -217,7 +225,7 @@ export class LiveEdit {
   }
 
   /** The mark stays on the clicked place when the player looks from elsewhere, and when the object moves. */
-  private remark() { this.mark = this.spot && this.project(this.spot.mesh ? this.spot.mesh.localToWorld(this.spot.at.clone()) : this.spot.at); }
+  private remark() { this.mark = this.spot && this.project(this.spot.at.clone().applyMatrix4(carrierOf(this.spot.on))); }
 
   /** Back to where the game's own camera stands. */
   home() {
@@ -254,7 +262,7 @@ export class LiveEdit {
     if (typeof found === "string") { this.error = found; this.selected = undefined; this.mark = undefined; this.panel.blurNote(); }
     else {
       const there = this.project(found.point);
-      if (there && Math.hypot(there.x - x, there.y - y) < 3) this.spot = found.nth === undefined && !(found.mesh as THREE.SkinnedMesh).isSkinnedMesh ? { mesh: found.mesh, at: found.mesh.worldToLocal(found.point.clone()) } : { at: found.point };
+      if (there && Math.hypot(there.x - x, there.y - y) < 3) this.spot = { on: found, at: found.point.clone().applyMatrix4(carrierOf(found).invert()) };
       this.error = undefined; this.selected = found; this.mark = { x, y }; this.all = false; found.copy.claimed = true;
       if (found.made) this.link.send({ t: "made", key: found.asset.key, name: found.asset.name, glb: found.made });
       this.link.send({ t: "picked", key: found.asset.key, copy: found.copy.id, clicked: found.clicked, at: this.pickedAt });
@@ -418,7 +426,7 @@ export class LiveEdit {
       const change = this.swapper.prepareChange(asset, steps, this.selected?.copy, () => !!how.quick && realNow() - from > SOON), build = realNow() - from;
       change.show(how.drawing);
       const places = this.placer.show(asset, steps, this.swapper.waiting);
-      if (this.spot?.mesh) this.remark();
+      if (this.spot) this.remark();
       if (this.clock.paused) for (const c of change.models.keys()) { let o: THREE.Object3D | null | undefined = c.meshes.values().next().value?.deref(); while (o?.parent) o = o.parent; if ((o as THREE.Scene)?.isScene) this.stage.touch(o!); }
       if (change.late) this.late.add(asset); else this.late.delete(asset);
       return { build, notes: [...change.notes, ...places, ...this.troubles.splice(0)] };
