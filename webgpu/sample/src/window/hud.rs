@@ -258,12 +258,7 @@ impl Preview<'_> {
                     let pressed = event.get(c, "event").to_string(c) == "keydown";
                     self.host_key(&init.get(c, "code").to_string(c), pressed, init.get(c, "repeat").to_bool(c))
                 } => {}
-                // Disabling the WebView2 child hands focus back to the same
-                // window. Only a loss of native focus should release this grab.
-                #[cfg(target_os = "windows")]
-                "blur" if self.pointer_lock.active || self.window.as_ref().unwrap().has_focus() => {
-                }
-                "layout" | "pointer" | "form" | "key" | "focus" | "blur"
+                "layout" | "pointer" | "form" | "key" | "focus"
                 | "composition" => {
                     c.call(self.sys.get(c, "hudEvent"), Some(self.sys), &[event])?;
                 }

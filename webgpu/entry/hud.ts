@@ -62,6 +62,4 @@ for (const event of ["compositionstart", "compositionupdate", "compositionend"] 
   }, true);
 }
 for (const event of ["dragstart", "dragover", "drop", "submit"]) document.addEventListener(event, e => e.preventDefault(), true);
-addEventListener("blur", () => send({ type: "blur" }));
-addEventListener("focus", () => send({ type: "focus", window: true }));
 send({ type: "hud-ready" });

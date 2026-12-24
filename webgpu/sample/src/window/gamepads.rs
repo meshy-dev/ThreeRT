@@ -140,10 +140,7 @@ impl Gamepads {
 
 impl Preview<'_> {
     pub(super) fn sync_gamepads(&mut self) {
-        let focused = self.window.as_ref().is_some_and(|w| w.has_focus());
-        // (The system's view has the keyboard's focus while it shows the page's controls.)
-        #[cfg(target_os = "windows")]
-        let focused = focused || self.hud.foreground();
+        let focused = self.has_focus();
         let Some(pads) = &mut self.gamepads else { return };
         for request in self.page.rumble.take() {
             pads.rumble(request);

@@ -489,6 +489,7 @@ struct Preview<'a> {
     hidden: bool,
     covered: bool,
     minimized: bool,
+    focused: bool,
     /// The size the window has come to, until the page is told.
     resized: Option<PhysicalSize<u32>>,
     // Drop the child view before its parent and the native GPU surface.
@@ -569,6 +570,37 @@ impl Preview<'_> {
             self.window_event_js("resize", size.width, size.height);
         }
         Ok(())
+    }
+
+    /// Whether the player's keys go to this window: to itself, or to the system's view that shows the page's controls.
+    fn has_focus(&self) -> bool {
+        let focused = self.window.as_ref().is_some_and(|w| w.has_focus());
+        #[cfg(target_os = "windows")]
+        let focused = focused || self.hud.foreground();
+        focused
+    }
+
+    /// Tells the page when its window gets the focus, and when it loses it. Between the two parts of the window it moves
+    /// without a word.
+    fn sync_focus(&mut self) {
+        if self.has_focus() == self.focused {
+            return;
+        }
+        self.focused = !self.focused;
+        if self.focused {
+            self.window_event_js("focus", 0, 0);
+            return;
+        }
+        self.forget_escape();
+        self.input = 0;
+        self.modifiers = 0;
+        if self.user_entry && self.buttons != 0 {
+            self.buttons = 0;
+            self.pointer("pointercancel", -1, [0.; 2]);
+        }
+        self.release_pointer_lock();
+        self.cursor = None;
+        self.window_event_js("blur", 0, 0);
     }
 
     /// Tells the page when its window can no longer be seen, and when it can again.
@@ -955,23 +987,10 @@ impl ApplicationHandler for Preview<'_> {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Occluded(covered) => self.covered = covered,
             WindowEvent::Focused(true) => {
-                // As in browsers, a page can be seen again before it has the focus.
                 self.minimized = self.window.as_ref().is_some_and(|w| w.is_minimized() == Some(true));
-                self.sync_visibility();
-                self.window_event_js("focus", 0, 0);
             }
-            WindowEvent::Focused(false) => {
-                self.forget_escape();
-                self.input = 0;
-                self.modifiers = 0;
-                if self.user_entry && self.buttons != 0 {
-                    self.buttons = 0;
-                    self.pointer("pointercancel", -1, [0.; 2]);
-                }
-                self.release_pointer_lock();
-                self.cursor = None;
-                self.window_event_js("blur", 0, 0);
-            }
+            // The keys that were down as the focus came or went. In browsers a page hears of keys as they move.
+            WindowEvent::KeyboardInput { is_synthetic: true, .. } => {}
             WindowEvent::ModifiersChanged(mods) if self.user_entry => {
                 let m = mods.state();
                 self.modifiers = (m.shift_key() as u8)
@@ -1128,7 +1147,12 @@ impl ApplicationHandler for Preview<'_> {
         }
         self.sync_pointer_lock();
         self.sync_gamepads();
+        // As in browsers, a page loses the focus before it is hidden, and has it again after it is seen.
+        if self.focused {
+            self.sync_focus();
+        }
         self.sync_visibility();
+        self.sync_focus();
         if (self.opts.demo.smoke || self.opts.demo.window_bench)
             && self.start.elapsed().as_secs_f64() > self.opts.timeout
         {
@@ -1250,6 +1274,7 @@ pub fn run(opts: &Opts, ctx: Ctx, sys: Value, page: Requests) -> i32 {
         hidden: false,
         covered: false,
         minimized: false,
+        focused: false,
         resized: None,
         pointer_lock: pointer_lock::PointerLock::default(),
         #[cfg(any(target_os = "macos", target_os = "windows"))]

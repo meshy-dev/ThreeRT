@@ -227,9 +227,5 @@ sys.hudEvent = e => {
   } else if (e.type === "focus" && node) {
     if (e.focused) focus(node, false);
     else if (node === document.activeElement) focus(null, false);
-  } else if (e.type === "blur") {
-    if (document.hasFocus()) dispatchEvent(new Event("blur"));
-  } else if (e.type === "focus" && e.window && !document.hasFocus()) {
-    dispatchEvent(new Event("focus"));
   }
 };
