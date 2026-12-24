@@ -38,8 +38,8 @@ Three notes failed, each of them all 10 times:
   that it also became narrower, which the note does not ask for.
 - “más clara, como madera blanqueada por el sol” makes the crate lighter and paler. The judge objects to the paler part.
 
-The last two may well suit the person who wrote the note. The judge was fixed before this run and has not been changed
-since, so they count as wrong here. The pictures of `blind.ts` are there to settle it.
+The judge was fixed before this run and has not been changed since, so all three count as wrong here. A person who saw one
+answer to each of them among the blind pictures took them as right (see below).
 
 ## Where the time goes
 
@@ -62,6 +62,10 @@ Each note has checks that a program can do on the two meshes ([notes](../notes/R
 where, sizes, flatness, roughness, colours by name, shine, whether parts still touch. What a note does not speak of has
 to stay as it was. No model judges anything. What a program can't see, such as whether “battered” looks battered, is
 left to a person: `blind.ts` writes before-and-after pictures without saying which setup made them.
+
+One person looked at such pictures of 56 notes: one answer to each of 18 unseen notes, and one from each of two setups to
+38 harder ones, 94 answers in all. The verdict was that all of them look fine. It was given for the whole set, not answer
+by answer, so it says that nothing stood out as wrong, not which setup is better. The shares above are the program's alone.
 
 A reviewer found that the first version of this judge passed 60 of 65 plainly wrong plans, and failed 10 of 105 that a
 person would take. It was rewritten before the unseen notes were run. Now it passes 16 of the 65, mostly in matters of
