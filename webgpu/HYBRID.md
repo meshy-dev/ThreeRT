@@ -110,7 +110,7 @@ The window behaves as a browser's page does.
 
 ### Pointer lock
 
-In a foreground application window, request pointer lock from a click or key handler. This works with a bare canvas and with the macOS and Windows overlays. The host hides the cursor and delivers relative device motion to the locked element. Its `pointermove` and `mousemove` events bubble to the document with fixed client coordinates. Read `movementX` and `movementY` from one of those events. Three.js `PointerLockControls` can use the same canvas.
+In a foreground application window, request pointer lock from a click or key handler. This works with a bare canvas and with the macOS and Windows overlays. The host hides the cursor and delivers relative device motion to the locked element. Its `pointermove` and `mousemove` events bubble to the document with fixed client coordinates. Read `movementX` and `movementY`, in page pixels, from one of those events. Three.js `PointerLockControls` can use the same canvas.
 
 ```js
 const canvas = renderer.domElement;

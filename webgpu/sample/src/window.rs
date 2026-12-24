@@ -513,6 +513,7 @@ struct Preview<'a> {
     scene: usize,
     input: u8,
     pointer_lock: pointer_lock::PointerLock,
+    /// In the window's pixels, which stay the same when the page's scale changes.
     cursor: Option<[f64; 2]>,
     buttons: u8,
     modifiers: u8,
@@ -905,10 +906,12 @@ impl Preview<'_> {
                 self.key("KeyW", "w", self.frames == 7, false);
             }
             if self.user_entry && self.frames == 8 {
-                self.cursor = Some([60., 60.]);
+                let at = |x: f64, y: f64| Some([x, y].map(|v| v * self.viewport.scale));
+                let (from, to) = (at(60., 60.), at(85., 69.));
+                self.cursor = from;
                 self.buttons = 1;
                 self.pointer("pointerdown", 0, [0.; 2]);
-                self.cursor = Some([85., 69.]);
+                self.cursor = to;
                 self.pointer("pointermove", -1, [25., 9.]);
                 self.buttons = 0;
                 self.pointer("pointerup", 0, [0.; 2]);
@@ -952,7 +955,7 @@ impl Preview<'_> {
 
     fn pointer(&self, event: &str, button: i16, delta: [f64; 2]) {
         let c = self.ctx;
-        let [x, y] = self.cursor.unwrap_or_default();
+        let [x, y] = self.cursor.unwrap_or_default().map(|v| v / self.viewport.scale);
         let args = [
             c.str(event),
             c.num(x),
@@ -998,7 +1001,9 @@ impl Preview<'_> {
         {
             let c = self.ctx;
             let motion = self.sys.get(c, "pointerMotion");
-            if let Err(e) = c.call(motion, Some(self.sys), &[c.num(delta.0), c.num(delta.1)]) {
+            // The mouse reports in the screen's pixels, and a page's `movementX` is in its own.
+            let [x, y] = [delta.0, delta.1].map(|v| v / self.viewport.scale);
+            if let Err(e) = c.call(motion, Some(self.sys), &[c.num(x), c.num(y)]) {
                 eprintln!("[hybrid] pointer motion: {e}");
             }
         }
@@ -1025,10 +1030,9 @@ impl Preview<'_> {
             WindowEvent::CursorMoved { position, .. }
                 if self.direct_pointer() && !self.pointer_lock.active =>
             {
-                let x = position.x / self.viewport.scale;
-                let y = position.y / self.viewport.scale;
+                let (x, y) = (position.x, position.y);
                 let [px, py] = self.cursor.replace([x, y]).unwrap_or([x, y]);
-                self.pointer("pointermove", -1, [x - px, y - py]);
+                self.pointer("pointermove", -1, [x - px, y - py].map(|v| v / self.viewport.scale));
             }
             WindowEvent::MouseInput { state, button, .. } if self.direct_pointer() => {
                 let (index, bit) = match button {
