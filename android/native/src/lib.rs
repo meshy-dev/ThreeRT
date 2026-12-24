@@ -406,6 +406,16 @@ fn drain_completions(c: Ctx) -> Result<bool, String> {
     Ok(FRAME.get() || WAKE_AT.get().is_finite())
 }
 
+/// How long the page can be left alone, in milliseconds: 0 when it asked for a frame or has something to finish,
+/// infinity when nothing is planned and only an event or the waker (`rt::set_waker`) can bring something.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+fn rest() -> f64 {
+    if FRAME.get() || rt::queued() || webgpu::pending_window_frame() || webgpu::waiting() {
+        return 0.0;
+    }
+    (WAKE_AT.get() - rt::page_now()).max(0.0)
+}
+
 fn advance(c: Ctx, timestamp: f64) -> Result<(), String> {
     #[cfg(target_os = "android")]
     trace::stage("completions");
@@ -445,6 +455,27 @@ mod tests {
             extra_features: wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_page_says_how_long_it_can_be_left_alone() {
+        let _guard = JS_THREAD.lock().unwrap();
+        let cx = jsc::Context::new("rest");
+        let c = cx.ctx();
+        install(c, &serde_json::json!({}), "globalThis.__rt={boot(){},timers(){},frame(){}}").unwrap();
+        assert_eq!(rest(), f64::INFINITY);
+        c.eval("__native.sys.wakeAt(__native.sys.now()+5000)", "timer.js").unwrap();
+        assert!((4000.0..=5000.0).contains(&rest()), "{}", rest());
+        c.eval("__native.sys.requestFrame()", "frame.js").unwrap();
+        assert_eq!(rest(), 0.0);
+        advance(c, 1.0).unwrap();
+        assert!(rest() > 4000.0);
+        rt::post(|| {});
+        assert_eq!(rest(), 0.0);
+        advance(c, 2.0).unwrap();
+        c.eval("__native.sys.wakeAt(Infinity)", "never.js").unwrap();
+        assert_eq!(rest(), f64::INFINITY);
+        rt::reset_page();
     }
 
     #[test]

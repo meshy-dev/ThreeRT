@@ -836,7 +836,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     const hit=chosen(x,y);
     return hit===doc.body||hit?.localName==='canvas'?primary??hit:hit;
   }
-  return {doc,flush,prepareLayout,primary:()=>primary,input:inputEvent,pick:pickAt,captures,clicked,
+  return {doc,flush,changed:()=>mutations.dirty,prepareLayout,primary:()=>primary,input:inputEvent,pick:pickAt,captures,clicked,
     target:(id:number,key:number)=>id?active.get(id):mutations.node(key),
     track,bindWindow,unbindWindow};
 }
