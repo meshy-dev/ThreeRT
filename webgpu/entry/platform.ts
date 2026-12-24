@@ -16,6 +16,7 @@ declare const __native: { sys: PointerLockHost & FullscreenHost & GamepadHost & 
   keepEscape?(on: boolean): void;
   html?: string; css?: string; documentURL?: string; platform?: string;
   documentReady(): void;
+  check(): void;
   hudFlush(now: number, reset: boolean): object | undefined;
   hudEvent(event: any): void;
   key(code: string, key: string, down: number, repeat: number, modifiers: number): void;
@@ -112,12 +113,16 @@ sys.documentReady = () => {
   dispatchEvent(new PageTransitionEvent("pageshow"));
 };
 
+// The host asks at each turn, with an overlay or without one.
+sys.check = () => {
+  lock.check();
+  fullscreen.check();
+};
+
 // The host pulls at UI cadence, including while the scene is idle. A newly
 // loaded or recreated view always gets a full snapshot, never a late patch.
 sys.hudFlush = (now, reset) => {
   update = undefined;
-  lock.check();
-  fullscreen.check();
   if (document.activeElement && !document.activeElement.isConnected) focus(null, false);
   if (reset) {
     viewReady = true;

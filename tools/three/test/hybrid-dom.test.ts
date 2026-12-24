@@ -129,7 +129,7 @@ test("a HUD button can lock the canvas, which receives clicks and wheel until Es
     }
     if (reason === "removed") {
       canvas.remove();
-      sys.hudFlush(80, false);
+      sys.check();
     }
     assert.equal(doc.pointerLockElement, null);
   }
@@ -273,7 +273,7 @@ test("an element fills the screen once the window does, and Escape or the page e
   await window(true, 1920);
   await done("request game", "resize game 1920", "fullscreenchange game game 1920");
   game.remove();
-  sys.hudFlush(80, false);
+  sys.check();
   assert.deepEqual(asked, [true, false]);
   await window(false, 800);
   await done("resize null 800", "fullscreenchange document null 800");

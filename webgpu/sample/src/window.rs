@@ -637,6 +637,17 @@ impl Preview<'_> {
         self.window_event_js("blur", 0, 0);
     }
 
+    /// The page looks after what it was given: an element it took out holds neither the screen nor the pointer.
+    fn check_page(&self) {
+        let c = self.ctx;
+        let check = self.sys.get(c, "check");
+        if check.is_function(c)
+            && let Err(e) = c.call(check, Some(self.sys), &[])
+        {
+            eprintln!("[hybrid] page check: {e}");
+        }
+    }
+
     /// Tells the page when its window can no longer be seen, and when it can again.
     fn sync_visibility(&mut self) {
         let mut hidden = self.minimized || self.covered;
@@ -1020,9 +1031,6 @@ impl ApplicationHandler for Preview<'_> {
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Occluded(covered) => self.covered = covered,
-            WindowEvent::Focused(true) => {
-                self.minimized = self.window.as_ref().is_some_and(|w| w.is_minimized() == Some(true));
-            }
             // The keys that were down as the focus came or went. In browsers a page hears of keys as they move.
             WindowEvent::KeyboardInput { is_synthetic: true, .. } => {}
             WindowEvent::ModifiersChanged(mods) if self.user_entry => {
@@ -1135,11 +1143,8 @@ impl ApplicationHandler for Preview<'_> {
                     self.fail(el, &e.to_string());
                 }
             }
-            WindowEvent::Resized(size) if size.width == 0 || size.height == 0 => self.minimized = true,
-            WindowEvent::Resized(size) => {
-                self.minimized = false;
-                self.resized = Some(size);
-            }
+            // (A minimised window can have no size.)
+            WindowEvent::Resized(size) if size.width != 0 && size.height != 0 => self.resized = Some(size),
             WindowEvent::RedrawRequested if self.paused => self.last = None,
             _ => {}
         }
@@ -1183,10 +1188,13 @@ impl ApplicationHandler for Preview<'_> {
             return;
         }
         if self.user_entry {
+            self.check_page();
             self.sync_fullscreen();
         }
         self.sync_pointer_lock();
         self.sync_gamepads();
+        // (Asked for, since no event says so on every system.)
+        self.minimized = self.window.as_ref().is_some_and(|w| w.is_minimized() == Some(true));
         // As in browsers, a page loses the focus before it is hidden, and has it again after it is seen.
         if self.focused {
             self.sync_focus();
