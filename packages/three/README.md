@@ -91,7 +91,7 @@ Temporal reflection filtering tracks an independent history by default on suppor
 
 Indirect rays share light through a world-space cache whenever the pass keeps a lighting history. Check `stats.radianceCache` and `stats.radianceCacheReason` for availability. See [how it works and its counters](../../webgpu/HYBRID.md#world-radiance-cache).
 
-`screenProbes: true` is experimental. It traces diffuse light from shared [probes](../../webgpu/HYBRID.md#screen-and-world-probes), which flicker less than rays of each receiver but lose detail at contacts.
+Shared [probes](../../webgpu/HYBRID.md#screen-and-world-probes) trace the diffuse light whenever that cache runs. They flicker less than rays of each receiver but lose detail at contacts. Set `screenProbes: false` for rays of each receiver.
 
 Use `hybrid.setDiagnostics("report")` to populate `hybrid.diagnostics` on the next main view. It includes per-draw groups, object paths, material IDs, compiled TSL slots and reasons for omissions. `"coverage"` draws a color preview, and `"off"` stops collection. A regular frame has diagnostics disabled by default. Groups, draw ranges, standard `alphaTest`, clearcoat and filterable cube probes work at secondary hits. Use `mesh.userData.threeRTDecal = true` only for markings intended to project onto nearby receivers. Three.js keeps the camera's transparent sorting. Secondary hits can combine up to four normal-blended layers and approximate tinted shadows from ordinary thin casters. Set `userData.threeRTEffect = true` for selected Sprite, Points or additive effects. Use `threeRTComposite` to keep separate draws out of the ray scene.
 

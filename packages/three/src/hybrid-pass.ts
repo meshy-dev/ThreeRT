@@ -306,7 +306,7 @@ export class VisibilityPass {
         countRays
       );
       this.diffuseRays = Math.floor(clamp(options.diffuseSamples ?? 0, 0, 64));
-      if (options.screenProbes && this.diffuseRays) this.probes = new ScreenProbes();
+      if (options.screenProbes !== false && this.diffuseRays) this.probes = new ScreenProbes();
       if (this.temporal) this.bounce.emissions = new EmissionHistory();
       if (options.radianceCache !== false) this.radiance = new RadianceCache();
       this.bounceSamples[1] = Math.floor(clamp(options.reflectionSamples ?? 0, 0, 64));

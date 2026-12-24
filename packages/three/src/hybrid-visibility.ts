@@ -186,7 +186,7 @@ ${direct ? `    if (traceShadow) {
       let irradiance = probeIrradiance(around, at.normal);
       radiance[0] = vec4f(select(vec3f(-1), irradiance, any(around.weights > vec4f(0))), radiance[0].w);
       let share = probeShare(radiance[0].w);
-      if (share > 0.0) { radiance[1] = vec4f(mix(radiance[1].rgb, probeGloss(pixel, around, at, ${guide ? "reflectionLobe(pixel,material)" : "material"}, irradiance), share), select(radiance[1].w, 0.0, share >= 1.0)); }
+      if (share > 0.0) { radiance[1] = vec4f(mix(radiance[1].rgb, probeGloss(pixel, around, at, ${guide ? "reflectionLobe(pixel,material)" : "material"}, irradiance), share), select(radiance[1].w, -1.0, share >= 1.0)); }
     }` : ""}
   }` : ""}
   // The unfiltered diffuse alpha also carries the reflection sample weight.

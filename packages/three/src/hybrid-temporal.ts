@@ -839,7 +839,11 @@ fn accumulate(@builtin(global_invocation_id) gid: vec3u) {
   let trustWeight = mirror.z;`}
   ${probes ? "var" : "let"} radiance = bounded(specularIn,previousSpecular,p,specQ,prior,
     trustWeight,0.006,broad,sharp,false,REFLECTION_SIGNAL,reflectionStride);
-  ${probes ? "if (rough >= 0.4) { radiance = vec4f(mix(textureLoad(previousSpecular,q,0).rgb,textureLoad(specularIn,p,0).rgb,part),radiance.w); }" : ""}
+  ${probes ? `if (rough >= 0.4) {
+    // A surface that was smooth has a history of rays, and shows a sharp image.
+    let before = textureLoad(previousSpecular,q,0);
+    radiance = vec4f(mix(before.rgb,textureLoad(specularIn,p,0).rgb,select(1.0,part,before.w < 0.0)),radiance.w);
+  }` : ""}
   ${independent ? "let moments = updateReflection(p,history,v.z,select(0.0,radiance.w,trustWeight>0.0),rough);" : ""}
   ${adaptive ? `let residual = encodeResidual(p,q,specQ,v.z,${independent ? "reflectionRisk(moments)" : "0.0"});
   textureStore(diffuseOut,p,vec4f(diffuse.rgb,residual));` : "textureStore(diffuseOut,p,diffuse);"}

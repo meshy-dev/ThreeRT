@@ -120,9 +120,9 @@ export interface HybridOptions {
    * Set false to compare pictures pixel by pixel, because the order in which
    * rays reach the cache varies from run to run. */
   radianceCache?: boolean;
-  /** Experimental, off by default. Diffuse light comes from probes on the visible
-   * surfaces, not from rays of each receiver. Needs `diffuseSamples` and the
-   * radiance cache. `stats.screenProbesReason` tells why the rays are in use. */
+  /** Diffuse light comes from probes on the visible surfaces, on by default when
+   * `diffuseSamples` is at least one. Needs the radiance cache. Set false for
+   * rays of each receiver. `stats.screenProbesReason` tells why they are in use. */
   screenProbes?: boolean;
   /** Segment limit for diffuse paths. Defaults to one. Later segments
    * can sample diffuse or GGX at a standard surface. */

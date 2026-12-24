@@ -56,6 +56,7 @@ fn emitterPoint(cell: vec2u) -> vec2f {
     budgets: `
     let ceilings = vec3u(u32(params.sampling.z), u32(params.bounce.x), u32(params.bounce.y));
     ${width ? "var" : "let"} limits = ${mixed ? "select(vec3u(0), ceilings, vec3<bool>(traceShadow, traceDiffuse, traceReflection))" : "ceilings"};
+    let allowed = limits.z;
     ${width ? `limits.z = reflectionLimit(limits.z, ${width});` : ""}
     ${adaptive ? `let motion = textureLoad(velocity,pixel,0);
     let flags = u32(motion.w);
@@ -67,7 +68,7 @@ fn emitterPoint(cell: vec2u) -> vec2f {
     indirect: `
     ${record("diffuseRays","counts.y")}
     ${record("diffuseLimit","limits.y")}
-    ${adaptive ? record("reflectionBypasses", "u32(limits.z > 0u && counts.z == 0u)") : ""}
+    ${adaptive ? record("reflectionBypasses", "u32(allowed > 0u && counts.z == 0u)") : ""}
     ${record("reflectionSamples","counts.z")}
     ${record("reflectionLimit","limits.z")}
     ${record("singleReflection","select(0u,1u,counts.z == 1u)")}

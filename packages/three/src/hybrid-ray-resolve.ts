@@ -182,7 +182,8 @@ fn resolve(@builtin(global_invocation_id) id: vec3u) {
   if (share > 0.0) {
     let rays = ${filterReflections ? "expandLight(reflected.rgb,compression)" : "reflected.rgb"};
     let light = mix(rays, probeGloss(p, around, at, centerLobe, irradiance), select(share, 1.0, specWeight <= 0.0));
-    textureStore(specularOut, p, vec4f(light, select(reflected.w, 0.0, share >= 1.0)));
+    // A negative distance marks light from the probes alone.
+    textureStore(specularOut, p, vec4f(light, select(reflected.w, -1.0, share >= 1.0)));
     return;
   }` : ""}
   textureStore(specularOut, p, ${filterReflections ? "vec4f(expandLight(reflected.rgb,compression),reflected.w)" : "reflected"});` : ""}

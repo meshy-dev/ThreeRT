@@ -131,6 +131,30 @@ async function main() {
   near("without a cache", await read(box), lit, 0.1);
   uncached.pass.dispose();
 
+  // Half of the hemisphere above this floor is a black wall, whatever the
+  // source of the sky. Some rays of a probe cross the plane of its own surface.
+  const above = new T.PerspectiveCamera(30, 1, 0.1, 20);
+  above.position.z = 4;
+  const sky = new T.DataTexture(new Float32Array(64 * 32 * 4).fill(1), 64, 32, T.RGBAFormat, T.FloatType);
+  sky.mapping = T.EquirectangularReflectionMapping;
+  sky.minFilter = sky.magFilter = T.LinearFilter;
+  sky.needsUpdate = true;
+  const strengths = { environment: [1, 0, 0], ambient: [0, 1, 0], hemisphere: [0, 0, 1], mixed: [0.5, 0.25, 0.25] };
+  for (const [name, [map, ambient, hemisphere]] of Object.entries(strengths)) {
+    const open = new T.Scene();
+    if (map) { open.environment = sky; open.environmentIntensity = map / 2; }
+    if (ambient) open.add(new T.AmbientLight(0xffffff, ambient * Math.PI / 2));
+    if (hemisphere) open.add(new T.HemisphereLight(0xffffff, 0xffffff, hemisphere * Math.PI / 2));
+    const wall = new T.Mesh(new T.PlaneGeometry(400, 400), new T.MeshBasicMaterial({ color: 0, side: T.DoubleSide }));
+    wall.rotation.y = Math.PI / 2;
+    wall.position.x = -0.9;
+    open.add(wall, new T.Mesh(new T.PlaneGeometry(200, 200), new T.MeshStandardMaterial({ color: 0xffffff, roughness: 1 })));
+    const beside = setup(open, { shadows: false, diffuseSamples: 8, reflectionSamples: 8 });
+    await beside.draw(above, 12);
+    near("beside a wall, " + name, await read([0.45, 0.45, 0.55, 0.55]), [0.25, 0.25, 0.25], 0.08);
+    beside.pass.dispose();
+  }
+
   // A thin wall keeps the next room dark.
   const rooms = new T.Scene();
   const white = new T.MeshStandardMaterial({ color: 0xffffff, roughness: 1, side: T.DoubleSide });
