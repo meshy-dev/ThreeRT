@@ -31,10 +31,11 @@ export function rendererOf(all: Evidence[]): Renderer {
 }
 
 const LIBRARY = /^three(\.(module|core|cjs|webgpu|webgpu\.nodes|tsl|r?\d+))*(\.min)?\.c?js$/;
-/** three.js itself and no game that has it inside: a library gives its REVISION away, a finished bundle doesn't. */
-export const isThree = (file: string, code: string) => LIBRARY.test(basename(file)) ||
+/** three.js itself and no game that has it inside: a library gives its REVISION away, a finished bundle doesn't. Games
+ *  have scripts called three.js too. */
+export const isThree = (file: string, code: string) => LIBRARY.test(basename(file)) && (basename(file) !== "three.js" || /\bREVISION\s*[:=]\s*["']/.test(code)) ||
   /__THREE(_DEVTOOLS)?__/.test(code) && /\bexport\s*\{[^}]*\bREVISION\b|[\w$]\.REVISION\s*=/.test(code);
-export const isThreeURL = (url: string) => LIBRARY.test(basename(url.split(/[?#]/, 1)[0])) || /\/three(@[^/?#]*)?(\/\+esm|\/)?([?#]|$)/.test(url);
+export const isThreeURL = (url: string) => LIBRARY.test(basename(url.split(/(?:\/\+esm)?(?:[?#]|$)/, 1)[0])) || /\/three(@[^/?#]*)?(\/webgpu)?(\/\+esm|\/)?([?#]|$)/.test(url);
 
 /** The version in a CDN address or in the text of a copy, whose REVISION is the middle number of the package's version. */
 export function versionIn(url: string, code = ""): string | undefined {

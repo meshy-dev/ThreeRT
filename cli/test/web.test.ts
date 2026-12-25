@@ -11,7 +11,7 @@ import { delimiter, dirname, join, resolve } from "node:path";
 import { buildSync } from "esbuild";
 import type { Browser } from "playwright-core";
 import { buildWeb, serveFolder, type GameFacts, type WebOptions } from "../src/web.ts";
-import { evidence, isThree, rendererOf, versionIn } from "../src/web-scan.ts";
+import { evidence, isThree, isThreeURL, rendererOf, versionIn } from "../src/web-scan.ts";
 
 const REPO = resolve(import.meta.dirname, "../.."), PACKAGES = join(REPO, "node_modules"), VITE = (process.env.THREERT_TEST_VITE ?? "").split(delimiter).filter(Boolean), CHROME = !!process.env.THREERT_TEST_CHROME;
 const three = JSON.parse(readFileSync(join(PACKAGES, "three/package.json"), "utf8")).version as string;
@@ -92,6 +92,7 @@ test("three.js and its version are recognised in a package, a copy and a CDN's a
   const core = readFileSync(join(PACKAGES, "three/build/three.core.js"), "utf8"), minor = three.split(".").slice(0, 2).join(".");
   assert.ok(isThree("lib/renamed.js", core));
   assert.ok(!isThree("game.js", `console.log(window.__THREE__, THREE.REVISION); export { game };`));
+  for (const at of ["build/three.js?v=2", "webgpu", "build/three.webgpu.js/+esm", "+esm"]) assert.ok(isThreeURL("https://cdn.example/three@0.175.0/" + at), at);
   assert.equal(versionIn("", core), minor);
   assert.equal(versionIn("https://cdn.example/npm/three@0.169.0/build/three.module.js"), "0.169.0");
   assert.equal(versionIn("https://cdn.example/ajax/libs/three.js/r128/three.min.js"), "0.128");
@@ -158,7 +159,7 @@ test("a page with a global THREE gets our module between three.js and the game",
   assert.equal(made.three, "global");
   assert.equal(made.renderer, "webgl");
   writeFileSync(join(root, "index.html"), read(root, "index.html").replaceAll("<script ", "<script defer "));
-  assert.ok(list((await played(root, ["settings", "game"])).made.out).includes("threert-before.js"));
+  await played(root, ["settings", "game"]);
 });
 
 test("a page that names three.js in node_modules takes along only what it uses", async t => {
@@ -204,6 +205,45 @@ test("an entry without a page or a three.js of its own gets both", async t => {
   await assert.rejects(buildWeb({ project: root, out: join(root, ".threert/web"), entry: "none.js" }), /There is no .*none\.js/);
   // A failed build leaves the last one, and nothing beside it.
   assert.deepEqual(readdirSync(join(root, ".threert")), ["web"]);
+});
+
+test("a file of three.js that only our module imports is in the page too", async t => {
+  const root = project(t, {
+    "index.html": page(`<script type="importmap">{"imports": {"three": "./node_modules/three/build/three.webgpu.js"}}</script><script type="module" src="game.js"></script>`),
+    "game.js": `import * as THREE from "three"; ${part("game")} globalThis.same = globalThis.seen?.THREE.Object3D === THREE.Object3D; new THREE.WebGPURenderer();`,
+  }, PACKAGES);
+  assert.ok(list((await played(root, ["game"])).made.out).includes("node_modules/three/build/three.tsl.js"));
+});
+
+test("a page's three.js is the one with its classes, also when three/tsl is imported first", async t => {
+  const cdn = "https://cdn.example/npm/three@0.175.0/build/";
+  const root = project(t, { "index.html": page(`<script type="module">import { color } from "${cdn}three.tsl.js"; import * as THREE from "${cdn}three.webgpu.js"; new THREE.WebGPURenderer();</script>`), "ours.ts": BEFORE });
+  const { out } = await buildWeb({ project: root, out: join(root, "site"), before: join(root, "ours.ts") });
+  assert.deepEqual([...read(out, "index.html").split("</script>")[0].matchAll(/from "([^"]+)"/g)].map(m => m[1]), [cdn + "three.webgpu.js", cdn + "three.tsl.js"]);
+});
+
+test("a game's own script called three.js is not the library", async t => {
+  const root = project(t, { "index.html": page(`<script type="importmap">{"imports": {"three": "./lib/three.module.js"}}</script><script type="module" src="js/three.js"></script>`), "js/three.js": `import * as THREE from "three"; ${part("three")}globalThis.more = Math.random(); ${DRAW}` });
+  for (const f of ["three.module.js", "three.core.js"]) { mkdirSync(join(root, "lib"), { recursive: true }); cpSync(join(PACKAGES, "three/build", f), join(root, "lib", f)); }
+  assert.match(read((await played(root, ["three"])).made.out, "js/three.js"), /__live\.random/);
+});
+
+test("a page cannot reach beside its project, whatever addresses it has", async t => {
+  const top = project(t, {
+    "game/index.html": page('<!-- node_modules/../../notes.txt node_modules/../.env node_modules/. --><script type="module" src="..%2fbeside.js"></script>'),
+    "game/node_modules/kit/a.js": "1", "game/.env": "SECRET=1", "notes.txt": "mine", "beside.js": "performance.now();",
+  }), before = list(top);
+  const { out } = await buildWeb({ project: join(top, "game"), out: join(top, "game/site"), define: names });
+  assert.deepEqual(list(out), [".threert-web", "index.html"]);
+  assert.deepEqual(list(top).filter(f => !f.startsWith("game/site/")), before);
+});
+
+test("a page's links bring files of the project along, and none of the computer's", async t => {
+  const top = project(t, { "game/index.html": page('<script type="module" src="lib/main.js"></script>'), "game/shared/a.bin": "a", "notes/main.js": "performance.now();" }), root = join(top, "game");
+  symlinkSync(join(top, "notes"), join(root, "lib"), "junction");
+  symlinkSync(join(root, "shared"), join(root, "models"), "junction");
+  const { out } = await buildWeb({ project: root, out: join(root, "site"), define: names });
+  assert.deepEqual(list(out), [".threert-web", "index.html", "models/a.bin", "shared/a.bin"]);
 });
 
 test("an entry's page finds the files that the game loads while it runs", async t => {
@@ -259,6 +299,196 @@ globalThis.more = [roll(), await new Promise(done => { worker.onmessage = e => d
   assert.match(read(made.out, "roll.js"), /^globalThis\.__live\?\?=/);
   assert.equal(read(made.out, "worker.js"), read(root, "worker.js"));
   if (CHROME) assert.deepEqual(more, ["ours", "its own"]);
+});
+
+test("a file added to an empty destination during the build survives", async t => {
+  const root = project(t, { "main.js": "document.title = 'game'" }), out = join(root, "site");
+  mkdirSync(out);
+  await assert.rejects(buildWeb({ project: root, out, entry: "main.js", before: () => {
+    writeFileSync(join(out, "notes.txt"), "mine");
+    return undefined;
+  } }));
+  assert.equal(read(out, "notes.txt"), "mine");
+});
+
+test("the web command never silently builds a different project or entry", t => {
+  const cwd = project(t, { "index.html": page("wrong game") });
+  const run = (...args: string[]) => execFileSync(process.execPath, [join(REPO, "cli/threert.ts"), "build", "web", ...args], { cwd, stdio: "pipe" });
+  assert.throws(() => run("--project"), /--project needs a value/);
+  assert.throws(() => run("--entry="), /--entry needs a value/);
+  assert.throws(() => run("game.ts"), /--entry/);
+  assert.throws(() => run("--ou", "site"), /site is not an option/);
+  assert.ok(!existsSync(join(cwd, ".threert")));
+});
+
+test("without a module of ours every byte of a page stays, whatever its encoding", async t => {
+  const html = Buffer.concat([Buffer.from('<meta charset="windows-1252"><p>'), Buffer.from([0xe9])]);
+  const root = project(t, { "index.html": html });
+  const { out } = await buildWeb({ project: root, out: join(root, "site") });
+  assert.deepEqual(readFileSync(join(out, "index.html")), html);
+});
+
+test("an entry keeps the page's only setup script, and takes the place of its only module", async t => {
+  for (const setup of ['<script>window.settings = { speed: 1 };</script>', '<script src="settings.js"></script>']) {
+    const root = project(t, { "index.html": page(setup), "settings.js": "window.settings = { speed: 1 };", "main.js": "console.log(window.settings.speed);" });
+    const { out } = await buildWeb({ project: root, out: join(root, "site"), entry: "main.js" });
+    assert.ok(read(out, "index.html").includes(setup + '<script type="module" src="game.js"></script>'));
+    if (setup.includes("src=")) assert.equal(read(out, "settings.js"), read(root, "settings.js"));
+  }
+  const root = project(t, { "index.html": page(`<script type="module">import "./main.js";</script>`), "main.js": "1" });
+  assert.equal(read((await buildWeb({ project: root, out: join(root, "site"), entry: "main.js" })).out, "index.html"), page('<script type="module" src="game.js"></script>'));
+});
+
+test("a manifest's site root supplies its index page with the canvas and HUD", async t => {
+  const manifest = { name: "Tiny", id: "com.example.tiny", version: "1.0.0", build: 1, root: "public", entry: "public/main.js", assets: "public/assets", input: { touch: { needs: ["input.touch"], controls: "page" } } };
+  const root = project(t, {
+    "threert.json": JSON.stringify(manifest), "public/main.js": "document.getElementById('game').width = 40;",
+    "public/index.html": page('<canvas id="game"></canvas><script src="/setup.js"></script><script src="/bundle.js"></script>'), "public/assets/a.bin": "a",
+    "public/setup.js": "window.ready = true;", "public/bundle.js": "window.__THREE__ = 1;",
+  });
+  const { out } = await buildWeb({ project: root, out: join(root, "site") });
+  assert.match(read(out, "index.html"), /<canvas id="game"><\/canvas><script src="\/setup.js"><\/script><script type="module" src="game.js"><\/script><\/body>/);
+  assert.ok(existsSync(join(out, "setup.js")));
+});
+
+test("an entry's URL names bytes even for JSON imported as data elsewhere", async t => {
+  const root = project(t, {
+    "src/main.js": 'import data from "./level.json"; console.log(data.level, new URL("./level.json", import.meta.url), new URL("./rock.glb?v=2#top", import.meta.url));',
+    "src/level.json": '{"level":7}', "src/rock.glb": "rock",
+  });
+  const { out, files } = await buildWeb({ project: root, out: join(root, "site"), entry: "src/main.js" });
+  assert.deepEqual(Object.values(files).sort(), ["src/level.json", "src/rock.glb"]);
+  for (const [to, from] of Object.entries(files)) assert.equal(read(out, to), read(root, from));
+  assert.match(read(out, "game.js"), /\?v=2#top/);
+  assert.match(read(out, "game.js"), /level: 7/);
+});
+
+test("a URL example in a game string stays text when the same URL is used", async t => {
+  const example = 'new URL("./map.glb", import.meta.url)';
+  const root = project(t, { "main.js": `console.log('${example}', ${example});`, "map.glb": "map" });
+  const { out, files } = await buildWeb({ project: root, out: join(root, "site"), entry: "main.js" });
+  assert.deepEqual(Object.values(files), ["map.glb"]);
+  assert.ok(read(out, "game.js").includes(example));
+});
+
+test("a glTF has its buffer and pictures beside it, also when two models call them the same", async t => {
+  const model = JSON.stringify({ asset: { version: "2.0" }, buffers: [{ uri: "scene.bin", byteLength: 4 }], images: [{ uri: "maps/sky%20blue.png" }, { uri: "maps/lost.png" }, { uri: "data:image/png;base64,AA==" }] });
+  const root = project(t, {
+    "src/main.js": 'import car from "./car/scene.gltf"; console.log(car, new URL("./tree/scene.gltf", import.meta.url)); fetch("scene.gltf");',
+    ...Object.fromEntries(["src/car/", "src/tree/", ""].flatMap(dir => [[dir + "scene.gltf", model], [dir + "scene.bin", dir], [dir + "maps/sky blue.png", dir + "sky"]])),
+  });
+  const { out, files } = await buildWeb({ project: root, out: join(root, "site"), entry: "src/main.js" });
+  for (const dir of ["src/car/", "src/tree/", ""]) {
+    const to = dir && dirname(Object.keys(files).find(name => files[name] === dir + "scene.gltf")!) + "/";
+    assert.deepEqual([read(out, to + "scene.bin"), read(out, to + "maps/sky blue.png")], [dir, dir + "sky"]);
+    if (dir) assert.ok(read(out, "game.js").includes(to + "scene.gltf") && files[to + "scene.bin"] === dir + "scene.bin");
+  }
+});
+
+test("the loaders of three.js find their decoders beside the bundle", async t => {
+  const root = project(t, { "main.js": 'import { DRACOLoader } from "three/addons/loaders/DRACOLoader.js"; new DRACOLoader();' }, PACKAGES);
+  const { out, files } = await buildWeb({ project: root, out: join(root, "site"), entry: "main.js" });
+  const named = [...read(out, "game.js").matchAll(/new URL\("([^"]*draco[^"]*)", import\.meta\.url\)/g)].map(m => m[1]);
+  assert.ok(named.length && named.every(name => existsSync(join(out, name))));
+  assert.deepEqual(files, {}, "a package's place on this computer stays out of the game");
+});
+
+test("the injected file map has the same spelling as the returned map", async t => {
+  const root = project(t, {
+    "main.js": "fetch('models/rock.bin');", "models/Fa\u0308sser.bin": "model",
+    "before.js": 'globalThis.mapping = "__THREERT_FILES__";',
+  });
+  const { out, files } = await buildWeb({ project: root, out: join(root, "site"), entry: "main.js", assets: "models", before: join(root, "before.js") });
+  const literal = /globalThis.mapping = (".*");/.exec(read(out, "game.js"))![1];
+  assert.deepEqual(JSON.parse(JSON.parse(literal)), files);
+});
+
+test("a manifest naming an HTML entry builds that page", async t => {
+  const manifest = { name: "Tiny", id: "com.example.tiny", version: "1.0.0", build: 1, entry: "play.html", assets: "assets", input: { touch: { needs: ["input.touch"], controls: "page" } } };
+  const root = project(t, { "threert.json": JSON.stringify(manifest), "play.html": page('<script src="main.js"></script>'), "index.html": page("other"), "main.js": "document.title = 'tiny';", "assets/a.bin": "a" });
+  const made = await buildWeb({ project: root, out: join(root, "site") });
+  assert.equal(made.page, "play.html");
+  assert.equal(read(made.out, made.page), read(root, "play.html"));
+  assert.equal(read(made.out, "main.js"), read(root, "main.js"));
+});
+
+test("an entry's worker has its own script, with its imports and files and without the page's clock", async t => {
+  const root = project(t, {
+    "src/main.js": 'new Worker(new URL("./physics.ts", import.meta.url), { type: "module" }); new Worker(new URL("./later.js", import.meta.url));',
+    "src/physics.ts": 'import { step } from "./step.ts"; postMessage(step()); fetch(new URL("./level.bin", import.meta.url));',
+    "src/step.ts": "export function step(): number { return performance.now() + 42; }", "src/level.bin": "level",
+  });
+  for (const define of [names, undefined]) {
+    const { out, files } = await buildWeb({ project: root, out: join(root, "site"), entry: "src/main.js", define });
+    const worker = list(out).find(f => f !== "game.js" && f.endsWith(".js"))!, [level] = Object.keys(files);
+    assert.ok(read(out, "game.js").includes(`"./${worker}"`) && read(out, worker).includes(`"./${level}"`));
+    assert.equal(read(out, level), "level");
+    assert.match(read(out, worker), /return performance.now\(\) \+ 42/);
+    assert.match(read(out, "game.js"), /"\.\/later\.js"/, "what isn't there stays as it is");
+  }
+});
+
+test("unquoted HTML attributes still bring the page's styles, images and scripts", async t => {
+  const root = project(t, {
+    "index.html": page('<script src=setup.js></script><img src=logo.png><script type=module src=main.js></script>', '<link rel=stylesheet href=hud.css>'),
+    "main.js": "document.title = 'game';", "setup.js": "window.ready = true;", "logo.png": "logo", "hud.css": "body { background: url(sky.png) }", "sky.png": "sky",
+  });
+  const { out } = await buildWeb({ project: root, out: join(root, "site"), entry: "main.js" });
+  for (const file of ["setup.js", "logo.png", "hud.css", "sky.png"]) assert.equal(read(out, file), read(root, file));
+});
+
+test("adding the entry's CSS keeps the doctype first when the head tag is optional", async t => {
+  const root = project(t, { "index.html": "<!doctype html><title>Game</title><canvas></canvas>", "main.js": 'import "./game.css";', "game.css": "canvas { height: 100% }" });
+  const { out } = await buildWeb({ project: root, out: join(root, "site"), entry: "main.js" });
+  assert.match(read(out, "index.html"), /^<!doctype html>[^]*<link rel="stylesheet" href="game.css">/);
+});
+
+test("a Vite build says that it doesn't use an entry, a page or an assets folder", async t => {
+  const root = project(t, {
+    "package.json": '{"scripts":{"build":"vite build"},"devDependencies":{"vite":"*"}}',
+    "index.html": page("default"), "node_modules/vite/package.json": '{"name":"vite","type":"module"}',
+    "node_modules/vite/dist/node/index.js": `import { copyFileSync } from "node:fs";
+export async function build({ build: { outDir } }) { copyFileSync("index.html", outDir + "/index.html"); }`,
+  });
+  const warn = t.mock.method(console, "warn", () => {});
+  await buildWeb({ project: root, out: join(root, "site"), entry: "src/main.js", assets: "models" });
+  assert.match(warn.mock.calls.flatMap(c => c.arguments).join("\n"), /--entry changes nothing[^]*--assets changes nothing/);
+});
+
+test("a deferred global library cannot leave a synchronous game script ahead of our module", async t => {
+  const root = project(t, {
+    "index.html": page('<script defer src="three.min.js"></script><script>globalThis.at = performance.now()</script><script defer src="game.js"></script>'),
+    "three.min.js": "globalThis.THREE = {};", "game.js": "globalThis.started = true;", "before.js": "globalThis.__live = { performance };",
+  });
+  const { out } = await buildWeb({ project: root, out: join(root, "site"), before: join(root, "before.js"), define: names });
+  const html = read(out, "index.html");
+  assert.ok(html.indexOf("three.min.js") < html.indexOf("__live = ") && html.indexOf("__live = ") < html.indexOf("at = __live"));
+  assert.doesNotMatch(html, /defer src="(three|threert)/);
+});
+
+test("our module gets the page's name in a page called .htm too", async t => {
+  const root = project(t, { "play.htm": page('<script src="three.min.js"></script><script src="game.js"></script>'), "three.min.js": "globalThis.THREE = {};", "game.js": "1", "before.js": 'globalThis.page = "__THREERT_PAGE__";' });
+  const { out } = await buildWeb({ project: root, out: join(root, "site"), before: join(root, "before.js") });
+  assert.ok(read(out, "play.htm").includes('globalThis.page = "play.htm"'));
+});
+
+test("a copied Vite asset maps to its own source even when a sibling has identical bytes", async t => {
+  const root = project(t, {
+    "package.json": '{"scripts":{"build":"vite build"},"devDependencies":{"vite":"*"}}',
+    "index.html": page('<script type="module" src="game.js"></script>'), "game.js": 'fetch("models/b/rock.glb")',
+    "models/a/rock.glb": "rock", "models/b/rock.glb": "rock", "public/logo.txt": "logo", "src/car.glb": "car", "dist/assets/car-1a2b.glb": "car",
+    "node_modules/vite/package.json": '{"name":"vite","type":"module"}',
+    "node_modules/vite/dist/node/index.js": `import { copyFileSync, mkdirSync } from "node:fs";
+export async function build({ plugins: [plugin], build: { outDir } }) {
+  const root = process.cwd();
+  plugin.configResolved({ root, publicDir: root + "/public", build: {} });
+  copyFileSync("index.html", outDir + "/index.html");
+  mkdirSync(outDir + "/assets"); copyFileSync("src/car.glb", outDir + "/assets/car-1a2b.glb");
+}`,
+  });
+  const { files } = await buildWeb({ project: root, out: join(root, "site") });
+  for (const name of ["models/a/rock.glb", "models/b/rock.glb"]) assert.equal(files[name], name);
+  assert.equal(files["assets/car-1a2b.glb"], "src/car.glb", "not the last build's, where Vite doesn't say it");
 });
 
 test("a folder that no web build made is never replaced", async t => {
@@ -318,6 +548,7 @@ export async function build({ plugins: [plugin], build: { outDir } }) {
     assert.deepEqual(list(made.out).map(f => f.normalize("NFC")), [".threert-web", "index.html", "models/F\u00e4sser.bin", "models/a.bin"].sort(), named);
   }
 });
+
 test("an entry and its files may be named through the same link", async t => {
   const root = project(t, { "src/main.ts": `import * as THREE from "three/webgpu"; new THREE.WebGPURenderer(); fetch("assets/a.bin");`, "assets/a.bin": "123" }), link = root + "-link";
   symlinkSync(root, link, "junction");
@@ -367,11 +598,13 @@ for (const home of VITE.length ? VITE : [""]) {
 
   test(`Vite ${version}: files beside the page that the game loads by their path, and the physics of a package`, { skip: NEEDED }, async t => {
     const root = project(t, {
-      "package.json": JSON.stringify({ name: "game", type: "module", scripts: { build: "vite build" }, dependencies: { three: "*", kit: "*" }, devDependencies: { vite: "*" } }), "index.html": files["index.html"], "vite.config.js": "export default {};",
+      "package.json": JSON.stringify({ name: "game", type: "module", scripts: { build: "vite build" }, dependencies: { three: "*", kit: "*" }, devDependencies: { vite: "*" } }), "vite.config.js": "export default {};",
+      // These two are in the bundle, and what lies beside them is nobody's business.
+      "index.html": page(`<script type="module" src="/src/main.ts"></script>`, `<link rel="stylesheet" href="/src/look.css">`), "src/look.css": "body { margin: 0 }", "src/key.json": "mine", "src/data/far.ts": "export const far = 1;", "src/data/key.json": "mine",
       "assets/models/car.bin": "car", "assets/list.json": `["car"]`, "account.json": "mine", "notes/plan.txt": "mine", "public/logo.txt": "logo", "src/pic.bin": "p".repeat(5000),
       "node_modules/kit/package.json": `{"name": "kit", "type": "module", "main": "index.js"}`, "node_modules/kit/index.js": `export { default } from "@dimforge/rapier3d-compat";`,
-      "src/main.ts": `import * as THREE from "three"; import RAPIER from "kit"; import pic from "./pic.bin?url"; ${part("main").replace("globalThis", "(globalThis as any)")}
-void Promise.all(["./assets/list.json", "./assets/models/" + "car.bin"].map(async f => (await fetch(f)).text())).then(all => { (globalThis as any).more = { all, pic: typeof pic, same: (globalThis as any).physics === RAPIER.World }; ${DRAW.replaceAll("globalThis", "(globalThis as any)")} });`,
+      "src/main.ts": `import * as THREE from "three"; import RAPIER from "kit"; import pic from "./pic.bin?url"; import {\n  far,\n} from "./data/far.ts"; ${part("main").replace("globalThis", "(globalThis as any)")}
+void Promise.all(["./assets/list.json", "./assets/models/" + "car.bin"].map(async f => (await fetch(f)).text())).then(all => { (globalThis as any).more = { all, far, pic: typeof pic, same: (globalThis as any).physics === RAPIER.World }; ${DRAW.replaceAll("globalThis", "(globalThis as any)")} });`,
     });
     for (const name of readdirSync(packages)) if (!name.startsWith(".") && name !== "@dimforge") symlinkSync(join(packages, name), join(root, "node_modules", name), "junction");
     mkdirSync(join(root, "node_modules/kit/node_modules/@dimforge"), { recursive: true });
@@ -379,7 +612,7 @@ void Promise.all(["./assets/list.json", "./assets/models/" + "car.bin"].map(asyn
     const { made, more } = await played(root, ["main"], { before: ({ physics }) => { writeFileSync(join(root, "ours.ts"), `${BEFORE}${physics.map(p => `import RAPIER from ${JSON.stringify(p)}; g.physics = RAPIER.World;`)}`); return join(root, "ours.ts"); } });
     assert.deepEqual(list(made.out).filter(f => !/^assets\/[^/]*-[^/]*$/.test(f)), [".threert-web", "assets/list.json", "assets/models/car.bin", "index.html", "logo.txt"]);
     assert.equal(made.files["assets/models/car.bin"], "assets/models/car.bin", "not the public folder's");
-    if (CHROME) assert.deepEqual(more, { all: [`["car"]`, "car"], pic: "string", same: true });
+    if (CHROME) assert.deepEqual(more, { all: [`["car"]`, "car"], far: 1, pic: "string", same: true });
   });
 
   test(`Vite ${version}: a single file, and pages that share chunks of the project's choice`, { skip: NEEDED }, async t => {
@@ -400,10 +633,11 @@ void Promise.all(["./assets/list.json", "./assets/models/" + "car.bin"].map(asyn
   });
 
   test(`Vite ${version}: what the files seem to say is corrected by what the build finds`, { skip: NEEDED }, async t => {
-    const root = project(t, { ...files, "src/unused.ts": `import { WebGPURenderer } from "three/webgpu"; import R from "@dimforge/rapier2d-compat"; new WebGPURenderer(R);` }, packages), calls: GameFacts[] = [];
+    const root = project(t, { ...files, "vite.config.js": `export default { plugins: [{ name: "folder", config: () => ({ build: { outDir: "dist" } }) }] };`, "src/unused.ts": `import { WebGPURenderer } from "three/webgpu"; import R from "@dimforge/rapier2d-compat"; new WebGPURenderer(R);` }, packages), calls: GameFacts[] = [];
     writeFileSync(join(root, "ours.ts"), BEFORE);
     await played(root, ["main"], { before: game => { calls.push(game); return join(root, "ours.ts"); } });
     assert.deepEqual(calls.map(c => [c.renderer, c.physics.length]), [["webgpu", 2], ["webgl", 1]]);
+    assert.equal(read(root, "dist/keep.txt"), "mine", "a plugin names that folder, which Vite would empty");
     writeFileSync(join(root, "src/main.ts"), "import './gone.ts'");
     await assert.rejects(buildWeb({ project: root, out: join(root, ".threert/web") }), /Vite build of .* failed: .*gone/s);
   });

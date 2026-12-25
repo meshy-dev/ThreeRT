@@ -34,6 +34,8 @@ function plugin(job: ViteJob, result: ViteResult, ask: (file: string) => Promise
   let root = process.cwd(), maps = false, placed = false;
   return {
     name: "threert:web",
+    // Last, as Vite empties the folder that a plugin of the project names here.
+    config: { order: "post", handler: () => ({ build: { outDir: job.out } }) },
     configResolved(config: Config) {
       root = result.base = config.root; result.root = config.publicDir || undefined; maps = !!config.build.sourcemap;
       const options = config.build.rolldownOptions ?? config.build.rollupOptions;
