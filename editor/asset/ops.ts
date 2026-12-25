@@ -186,22 +186,24 @@ function repaint(job: Job, limb: Limb, weight: Float64Array, colour: (now: Vec3,
   const count = point.length, amount = Float64Array.from(point, (i, v) => weight[i] * (side && body.sheet![i] && side[v * 3 + 1] * sign < 0 ? 0 : 1));
   limb.painted = true;
   body.paint(limb, coat => {
-    const base = coat.look.color, want = new Float64Array(count * 3), most: Vec3 = [0, 0, 0], c = coat.color;
-    const fade = fresh ? coat.fade?.slice() ?? new Float32Array(count) : undefined;
+    const base = coat.look.color, want = new Float64Array(count * 3), most: Vec3 = [0, 0, 0], c = coat.color, was = coat.paint;
+    // The paint's own share of what is wanted. The rest is the old colour, as far as it is still there.
+    const own = fresh || was ? new Float64Array(count * 3) : undefined;
     for (let v = 0; v < count; v++) {
       if (point[v] === NO_POINT) continue;
       const now: Vec3 = c ? [base[0] * c[v * 4], base[1] * c[v * 4 + 1], base[2] * c[v * 4 + 2]] : base;
       const w = amount[v], next = w > 0 ? colour(now, w, point[v]) : now;
-      if (fade) fade[v] = mix(fade[v], 1, w * fresh);
       for (let k = 0; k < 3; k++) {
         want[v * 3 + k] = clamp(next[k]);
         most[k] = Math.max(most[k], want[v * 3 + k]);
+        const share = was && now[k] ? base[k] * was[v * 3 + k] : 0;
+        if (own) own[v * 3 + k] = fresh ? clamp(want[v * 3 + k] - (now[k] - share) * (1 - w * fresh)) : share && share * want[v * 3 + k] / now[k];
       }
     }
     // Vertex 0 can belong to another part that shares the list.
     const same = point.every((i, v) => i === NO_POINT || most.every((m, k) => want[v * 3 + k] === m));
     coat.look = { ...coat.look, color: most.map(v => Math.round(v * 1e6) / 1e6) as Vec3 };
-    if (fade) coat.fade = fade;
+    if (own) coat.paint = Float32Array.from(own, (v, i) => coat.look.color[i % 3] ? Math.min(1, v / coat.look.color[i % 3]) : 0);
     if (same && !c) return;
     const color = new Float32Array(count * 4);
     for (let v = 0; v < count; v++) {
@@ -598,12 +600,12 @@ export const OPERATIONS: Record<string, Operation> = {
         // the colours that the game has given to each instance, which no file shows.
         const anew = limb.part.look.textured ? !!look?.color && plain(limb.part.color) && plain(shape?.color) : !!look?.textured;
         if (shape && shape.targets.length !== keys) warn(`${part} has ${keys || "no"} shape key${keys === 1 ? "" : "s"} in the asset now and had ${shape.targets.length || "none"} when it was taken over, so its shape was left out`);
-        else if (shape) shapes.set(limb, anew ? { ...shape, fade: undefined } : shape); else if (taken.shape) warn(`${part} hangs on bones that the asset does not have any more, so its shape was left out`);
+        else if (shape) shapes.set(limb, anew ? { ...shape, paint: undefined } : shape); else if (taken.shape) warn(`${part} hangs on bones that the asset does not have any more, so its shape was left out`);
         if (look) body.paint(limb, coat => {
           // Another colour alone does not switch a light on that a step before has switched off.
           const off = look.glow === undefined && !coat.look.emissive.some(v => v > 0) ? { emissive: coat.look.emissive } : {};
           coat.look = { ...coat.look, ...look, ...off, ...(look.pictures ? { pictures: { ...coat.look.pictures, ...look.pictures } } : {}) };
-          if (anew) coat.fade = undefined;
+          if (anew) coat.paint = undefined;
         });
       }
       if (shapes.size) body.replace(shapes);
@@ -633,7 +635,7 @@ function paint(job: Job, colour: (now: Vec3, w: number) => Vec3, fresh: number, 
   needPoints(job, w);
   if (more) {
     // The colour is multiplied onto the picture, and it is at most 1.
-    const names = new Set(limbsOf(job).filter(l => l.part.look.textured && !l.part.fade).map(l => l.part.name));
+    const names = new Set(limbsOf(job).filter(l => l.part.look.textured && !l.part.paint).map(l => l.part.name));
     if (names.size) job.warn(`${[...names].slice(0, 3).join(", ")} ${names.size > 1 ? "have" : "has"} a picture texture, which can't get lighter or more colourful than it is`);
   }
   for (const limb of limbsOf(job)) repaint(job, limb, w, colour, fresh);

@@ -21,6 +21,8 @@ export function click(m: Model): Place {
   const facing = normalize(turn(p.toAsset, [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]));
   return { at, facing, up: [0, 1, 0], right: [1, 0, 0], away: [0, 0, -1] };
 }
+/** How much of the colour of each vertex is paint that covers a picture, from 0 to 1. */
+export const covers = ({ paint, color }: Part) => paint && Array.from({ length: paint.length / 3 }, (_, v) => Math.max(...[0, 1, 2].map(k => { const all = color ? color[v * 4 + k] : 1; return all && paint[v * 3 + k] / all; })));
 export const raw = (a?: Float32Array | Uint32Array) => a ? Buffer.from(a.buffer, a.byteOffset, a.byteLength) : Buffer.alloc(0);
 /** Whether two models are the same, bit for bit. */
 const same = (a: Model, b: Model) => a.parts.every((p, i) => { const q = b.parts[i]; return p === q || (["position", "normal", "color", "index"] as const).every(k => raw(p[k]).equals(raw(q[k]))) && JSON.stringify(p.look) === JSON.stringify(q.look); });
@@ -77,7 +79,7 @@ export function roofed(p: Part, high = 0.3): Partial<Part> {
   const n = p.position.length / 3, at = [...p.position.subarray(top, top + 3)], more = [at[0], at[1] + high, at[2], at[0] + 0.1, at[1], at[2], at[0], at[1], at[2] + 0.1], side = normalize([-high, -0.1, -high]);
   const grow = (a: Float32Array, size: number) => Float32Array.from([...a, ...Array.from({ length: 6 }, () => [...a.subarray(top / 3 * size, top / 3 * size + size)]).flat()]);
   return { position: Float32Array.from([...p.position, ...more, ...more]), normal: Float32Array.from([...p.normal, ...Array.from({ length: 6 }, (_, i) => side.map(v => i < 3 ? v : -v)).flat()]), index: Uint32Array.from([...p.index, n, n + 1, n + 2, n + 3, n + 5, n + 4]),
-    ...(p.tangent ? { tangent: grow(p.tangent, 4) } : {}), ...(p.color ? { color: grow(p.color, 4) } : {}), ...(p.fade ? { fade: grow(p.fade, 1) } : {}), rest: p.rest.map(r => ({ ...r, array: grow(r.array, r.size) })) };
+    ...(p.tangent ? { tangent: grow(p.tangent, 4) } : {}), ...(p.color ? { color: grow(p.color, 4) } : {}), ...(p.paint ? { paint: grow(p.paint, 3) } : {}), rest: p.rest.map(r => ({ ...r, array: grow(r.array, r.size) })) };
 }
 
 /** How often an edge has only one triangle, with vertices on one spot taken as one. Zero for a closed surface. */

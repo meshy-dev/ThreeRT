@@ -38,9 +38,10 @@ export interface Part {
   position: Float32Array; normal: Float32Array; tangent?: Float32Array;
   /** RGBA, linear. Absent: white. */
   color?: Float32Array;
-  /** How much of a picture's own hue has given way to that colour, from 0 to 1 for each vertex. Light and dark stay, so
-   *  that the grain of the wood still shows. Absent: none of it, and the colour only tints the picture. */
-  fade?: Float32Array;
+  /** The share of that colour which is paint: RGB, from 0 to the colour itself. It covers the hue of a picture and leaves
+   *  its light and dark, so that the grain of the wood still shows. The rest of the colour tints the picture. Absent: all
+   *  of it does. */
+  paint?: Float32Array;
   rest: Attribute[];
   /** Morph target deltas. */
   targets: Record<string, Float32Array>[];
@@ -212,7 +213,7 @@ function readPart(glb: Glb, at: Pick<Part, "name" | "node" | "mesh" | "primitive
     if (name === "NORMAL") part.normal = array;
     else if (name === "TANGENT") part.tangent = array;
     else if (name === "COLOR_0") part.color = size === 4 ? array : widen(array);
-    else if (name === FADE) part.fade = array;
+    else if (name === PAINT) part.paint = array;
     else {
       const raw = readAccessor(glb, accessor);
       part.rest.push({ name, array, size, normalized: raw.normalized,
@@ -334,9 +335,9 @@ export function saveModel(source: Uint8Array, before: Model, after: Model, versi
   return w.finish();
 }
 
-/** The attribute with a part's `fade` in a file. glTF leaves names with an underscore to applications, so other programs
+/** The attribute with a part's `paint` in a file. glTF leaves names with an underscore to applications, so other programs
  *  show the tinted picture. */
-export const FADE = "_FADE";
+export const PAINT = "_PAINT";
 
 /** Writes what a part has other than `was`. */
 export function writeSurface(w: GlbWriter, target: { attributes: Record<string, number>; indices?: number; targets?: Record<string, number>[] }, part: Part, was: Partial<Part>) {
@@ -346,8 +347,8 @@ export function writeSurface(w: GlbWriter, target: { attributes: Record<string, 
   if (part.tangent && part.tangent !== was.tangent) target.attributes.TANGENT = w.add(part.tangent, "VEC4", { target: VERTEX });
   if (part.color && part.color !== was.color) target.attributes.COLOR_0 = w.add(part.color, "VEC4", { target: VERTEX });
   // An asset that was itself exported from here can have one that is not true any more.
-  if (!part.fade || !part.look.textured) delete target.attributes[FADE];
-  else if (part.fade !== was.fade) target.attributes[FADE] = w.add(part.fade, "SCALAR", { target: VERTEX });
+  if (!part.paint || !part.look.textured) delete target.attributes[PAINT];
+  else if (part.paint !== was.paint) target.attributes[PAINT] = w.add(part.paint, "VEC3", { target: VERTEX });
   if (part.index !== was.index) {
     const small = part.position.length / 3 < 65535;
     target.indices = w.add(small ? Uint16Array.from(part.index) : part.index, "SCALAR", { target: INDEX });
@@ -395,7 +396,7 @@ export const NO_POINT = 0xffffffff;
 export interface Limb { part: Part; point: Uint32Array; moved: boolean; painted: boolean; /** Its node mirrors it, so its faces are wound the other way round. */ mirrored: boolean }
 export interface Bounds { min: Vec3; max: Vec3 }
 /** The colours of a part. No step looks at them to shape anything. */
-type Coat = Pick<Part, "look" | "color" | "fade">;
+type Coat = Pick<Part, "look" | "color" | "paint">;
 
 export class Body {
   limbs: Limb[] = [];
@@ -550,11 +551,11 @@ export class Body {
       if (part.tangent) part.tangent = tangent ?? tangents({ ...part, tangent: pick(part.tangent, 4, from()) });
     }
     this.join();
-    for (const [limb, { color, fade }] of news) {
+    for (const [limb, { color, paint }] of news) {
       const spread = carried.get(limb)!;
       this.paint(limb, coat => {
         coat.color = coat.color ? orOld(coat.color, color ?? spread()(coat.color, 4)) : color;
-        coat.fade = fade ?? (coat.fade && spread()(coat.fade, 1));
+        coat.paint = paint ?? (coat.paint && spread()(coat.paint, 3));
       });
     }
   }
@@ -751,7 +752,7 @@ export class Body {
         const blend = splitLimb(limb, (a, b) => split.get(key(a, b)));
         if (blend) this.paint(limb, coat => {
           if (coat.color) coat.color = blend(coat.color, 4);
-          if (coat.fade) coat.fade = blend(coat.fade, 1);
+          if (coat.paint) coat.paint = blend(coat.paint, 3);
         });
       }
     }

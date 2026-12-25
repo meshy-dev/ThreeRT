@@ -354,7 +354,7 @@ export function measureChange(before: Model, after: Model) {
   };
   // The two were worked out one by one, so what is equal need not be the same object.
   const same = (a?: ArrayLike<number>, b?: ArrayLike<number>) => a === b || a?.length === b?.length && Array.prototype.every.call(a, (v, i) => v === b![i]);
-  const alike = (a: Part, b: Part) => a === b || JSON.stringify([a.look, a.stretch]) === JSON.stringify([b.look, b.stretch]) && (["position", "index", "normal", "color", "fade"] as const).every(k => same(a[k], b[k]))
+  const alike = (a: Part, b: Part) => a === b || JSON.stringify([a.look, a.stretch]) === JSON.stringify([b.look, b.stretch]) && (["position", "index", "normal", "color", "paint"] as const).every(k => same(a[k], b[k]))
     && a.rest.length === b.rest.length && a.rest.every((r, i) => same(r.array, b.rest[i].array)) && a.targets.every((t, i) => Object.keys(t).every(k => same(t[k], b.targets[i][k])));
   const count = (m: Model) => ({ vertices: m.parts.reduce((n, p) => n + p.position.length / 3, 0), triangles: m.parts.reduce((n, p) => n + p.index.length / 3, 0) });
   return {

@@ -6,7 +6,7 @@ import { GlbWriter, readGLB, writeGLB, type Glb } from "../asset/glb.ts";
 import { Body, loadModel, saveModel, type Model, type Vec3 } from "../asset/model.ts";
 import { OPERATIONS } from "../asset/ops.ts";
 import { applyPlan, evaluate, measureChange, PlanError, slidersFor, type Place, type Plan, type Step } from "../asset/plan.ts";
-import { bytesOf, click, NAMES, partsOf, raw, run } from "./samples.ts";
+import { bytesOf, click, NAMES, covers, partsOf, raw, run } from "./samples.ts";
 
 test("an edited file keeps everything the edit does not mention", () => {
   const jobs: [string, Plan, string[]][] = [
@@ -449,18 +449,19 @@ test("a new colour says where a picture's own hue gives way to it", () => {
   const glb = readGLB(bytesOf("crate"));
   for (const m of glb.json.materials!) (m.pbrMetallicRoughness ??= {}).baseColorTexture = { index: 0 };
   const source = writeGLB(glb), edited = (add: Plan["add"]) => { const before = loadModel(source); return { before, after: evaluate(before, applyPlan([], { add }, partsOf(before), {})).model }; };
-  const shares = (m: Model) => m.parts.map(p => p.fade ? [Math.min(...p.fade), Math.max(...p.fade)] : undefined);
+  const shares = (m: Model) => m.parts.map(p => { const all = covers(p); return all && [Math.min(...all), Math.max(...all)]; });
   assert.ok(shares(edited([{ op: "shade", lightness: -0.4 }]).after).every(f => !f), "a darker picture keeps its hue");
-  assert.ok(shares(edited([{ op: "recolor", color: "#0000ff", amount: 0.5 }]).after).every(f => f![0] === 0.5 && f![1] === 0.5));
+  // Half blue: half of the paint, and the other half of the colour goes on tinting the picture.
+  for (const { paint, look } of edited([{ op: "recolor", color: "#0000ff", amount: 0.5 }]).after.parts) for (const [i, v] of paint!.entries()) near(v * look.color[i % 3], i % 3 === 2 ? 0.5 : 0, 1e-6, "half");
   // Also where snow makes new points, there is a value for each of them, and what lies clear of it keeps the picture.
   const { before, after } = edited([{ op: "cover", with: "snow", amount: 0.5 }, { op: "recolor", part: "Lid", color: "#0000ff" }]);
-  assert.ok(after.parts.every(p => p.fade!.length === p.position.length / 3));
+  assert.ok(after.parts.every(p => p.paint!.length === p.position.length));
   assert.deepEqual(shares(after)[after.parts.findIndex(p => p.name === "Lid")], [1, 1]);
   assert.ok(shares(after).some(f => f![0] === 0 && f![1] > 0.9));
   // The file has it too, and only for a picture.
-  assert.deepEqual(loadModel(saveModel(source, before, after, {})).parts.map(p => p.fade), after.parts.map(p => p.fade));
+  assert.deepEqual(loadModel(saveModel(source, before, after, {})).parts.map(p => p.paint), after.parts.map(p => p.paint));
   const plain = loadModel(bytesOf("crate")), blue = evaluate(plain, applyPlan([], { add: [{ op: "recolor", color: "#0000ff" }] }, partsOf(plain), {})).model;
-  assert.ok(loadModel(saveModel(bytesOf("crate"), plain, blue, {})).parts.every(p => !p.fade));
+  assert.ok(loadModel(saveModel(bytesOf("crate"), plain, blue, {})).parts.every(p => !p.paint));
 });
 
 test("a lean goes to four sides, whichever way is up", () => {
