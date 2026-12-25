@@ -1,0 +1,93 @@
+// What is in edits/<asset>.json, format 1. The folder is committed with the game, so a file lives longer than the ThreeRT
+// that wrote it. Whatever reads one goes through readEdits(), which takes all of it or refuses it with the reason.
+//
+//   format    1
+//   asset     its path in the project, or code: and a name for a mesh that the game builds
+//   source    the SHA-256 of the asset's own file at the first edit
+//   copies    for edits of single copies: what tells each copy from the others at the next start
+//   current   the version in force, 0 for the source as it is
+//   versions  every list of steps so far, each with all its values
+//
+// What is new here needs no new number: an older ThreeRT refuses the file and names what it doesn't know. Format 2 is for
+// a change of what something here means. A range in ops.ts may get wider, never narrower. A value that is added to an
+// operation has to be one that a file may lack, and its absence has to mean what the operation did before.
+import type { Vec3 } from "./model.ts";
+import { OPERATIONS } from "./ops.ts";
+import { allowed, fits, type Slider, type Step } from "./plan.ts";
+
+export const FORMAT = 1;
+export interface Version { id: number; by: "note" | "slider" | "cli"; note?: string; steps: Step[]; sliders: Slider[] }
+/** What a copy is known by when the game's code has changed and its number is another one's. `at`: where its middle was in
+ *  the world when the game first showed it. Absent where others start from too, such as a gate. `size`: its own, in metres,
+ *  however it is turned and without any edit. `up`: which way is up in the asset's own space, if that is not y. */
+export interface CopyFacts { up?: Vec3; at?: Vec3; size?: Vec3 }
+export interface EditsFile { format: typeof FORMAT; asset: string; source: string; copies?: Record<string, CopyFacts>; current: number; versions: Version[] }
+
+/** Whether a key names something in the project: a path with no way out of it, or a mesh that the game builds. */
+export const inProject = (key: string) => key.startsWith("code:") || !!key && !/^([\\/]|[a-z]:)/i.test(key) && !key.split(/[\\/]/).includes("..");
+
+type Check = (value: unknown, at: string) => void;
+const wrong = (at: string, value: unknown, needs: string) => new Error(value === undefined ? `${at} is missing` : `${at} is ${JSON.stringify(value).slice(0, 80)} and has to be ${needs}`);
+const is = (fits: (value: unknown) => boolean, needs: string): Check => (value, at) => { if (!fits(value)) throw wrong(at, value, needs); };
+const real = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+const whole = (least: number) => is(v => Number.isSafeInteger(v) && (v as number) >= least, `a whole number from ${least} up`);
+const text = is(v => typeof v === "string", "a text"), hash = is(v => typeof v === "string" && /^[0-9a-f]{64}$/.test(v), "a SHA-256"), name = is(v => typeof v === "string" && v !== "", "a name");
+const numbers = (n: number) => is(v => Array.isArray(v) && v.length === n && v.every(real), `${n} numbers`), vec3 = numbers(3);
+const share = is(v => real(v) && v >= 0 && v <= 1, "from 0 to 1");
+const list = (each: Check): Check => (value, at) => { if (!Array.isArray(value)) throw wrong(at, value, "a list"); value.forEach((v, i) => each(v, `${at}[${i}]`)); };
+function entries(value: unknown, at: string) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw wrong(at, value, "an object");
+  return Object.entries(value);
+}
+const byName = (each: Check): Check => (value, at) => { for (const [k, v] of entries(value, at)) each(v, `${at}[${JSON.stringify(k)}]`); };
+const object = (must: Record<string, Check>, may: Record<string, Check> = {}): Check => (value, at) => {
+  const all = entries(value, at), under = (k: string) => at === WHOLE ? k : `${at}.${k}`;
+  for (const [k] of all) if (!Object.hasOwn(must, k) && !Object.hasOwn(may, k)) throw new Error(`this ThreeRT does not know ${under(k)}, which a newer one may have written`);
+  for (const [k, check] of Object.entries(must)) check((value as Record<string, unknown>)[k], under(k));
+  for (const [k, v] of all) if (Object.hasOwn(may, k)) may[k](v, under(k));
+};
+const WHOLE = "the file";
+
+const THING = object({ part: name, up: whole(0), about: vec3 }, { name, size: vec3, frame: numbers(4), nth: whole(0), of: whole(1), at: vec3 });
+const STEP = object({ id: name, op: name, values: byName(() => {}), seed: whole(0), up: vec3 },
+  { part: name, where: name, above: share, below: share, file: is(v => /^[0-9a-f]{16}$/.test(String(v)), "the name of a file in edits/parts"), on: list(name), except: list(name), within: list(name), ups: byName(vec3), at: vec3, facing: vec3, right: vec3, away: vec3, thing: THING });
+const step: Check = (value, at) => {
+  STEP(value, at);
+  const s = value as Step, spec = Object.hasOwn(OPERATIONS, s.op) ? OPERATIONS[s.op] : undefined;
+  if (!spec) throw new Error(`this ThreeRT has no operation ${JSON.stringify(s.op)} (${at}.op), which a newer one may have`);
+  object(Object.fromEntries(Object.entries(spec.params).map(([k, p]) => [k, is(v => fits(p, v), allowed(p))])))(s.values, at + ".values");
+  is(v => v === undefined || spec.where.includes(v as never), spec.where.join(" or "))(s.where, at + ".where");
+  if (s.where === "click") vec3(s.at, at + ".at");
+  if (spec.file) name(s.file, at + ".file");
+  for (const [k, may] of [["file", spec.file], ["thing", spec.scene]] as const) if (s[k] !== undefined && !may) throw new Error(`${at}.${k} is there, and ${s.op} has none`);
+};
+const FILE = object({ format: whole(1), asset: is(v => typeof v === "string" && inProject(v), "a path in the project"), source: hash, current: whole(0),
+  versions: list(object({ id: whole(1), by: is(v => ["note", "slider", "cli"].includes(v as string), "note, slider or cli"), steps: list(step), sliders: list(object({ step: name, param: name, label: text }, { mid: is(real, "a number") })) }, { note: text })) },
+  { copies: byName(object({}, { up: vec3, at: vec3, size: vec3 })) });
+
+/** Reads a file of the edits folder. `file`: its name, for the message when that can't be done. */
+export function readEdits(json: string, file: string): EditsFile {
+  try {
+    const edits = JSON.parse(json) as EditsFile, format = edits?.format as unknown;
+    if (format === undefined && Array.isArray(edits?.versions)) throw new Error("it has no format number");
+    if (Number.isInteger(format) && (format as number) > FORMAT) throw new Error(`it has format ${format}, and this ThreeRT reads format ${FORMAT}. Update ThreeRT`);
+    FILE(edits, WHOLE);
+    const { versions, current } = edits, ids = versions.map(v => v.id);
+    // As two people's edits put together by hand can have it.
+    if (ids.some((id, i) => i && id <= ids[i - 1])) throw new Error(`its versions have the numbers ${ids.join(", ")}, and each has to be higher than the one before`);
+    if (current && !ids.includes(current)) throw new Error(`current is ${current}, and it has no such version, only ${ids.join(", ") || "the source, 0"}`);
+    for (const { id, steps } of versions) for (const [i, s] of steps.entries()) if (steps.findIndex(o => o.id === s.id) < i) throw new Error(`version ${id} has two steps called ${s.id}`);
+    return edits;
+  } catch (e) {
+    throw new Error(`edits/${file} can't be read: ${(e as Error).message.replace(/\s+/g, " ")}. Nothing was changed. Put it right, or bring an older one back. Without the file, its asset starts from the source again.`);
+  }
+}
+
+/** The text of a file, with each step on a line of its own, so that a change is easy to see in git. */
+export const writeEdits = ({ format, asset, source, copies, current, versions }: EditsFile) => lines({ format, asset, source, copies, current, versions }) + "\n";
+function lines(value: unknown, start = "\n"): string {
+  const flat = JSON.stringify(value);
+  if (start !== "\n" && flat.length <= 240 && !(Array.isArray(value) && value.some(v => v && typeof v === "object"))) return flat;
+  const next = start + " ", inside = Array.isArray(value) ? value.map(v => lines(v, next)) : Object.entries(value as object).filter(([, v]) => v !== undefined).map(([k, v]) => `${JSON.stringify(k)}: ${lines(v, next)}`);
+  return Array.isArray(value) ? `[${next}${inside.join("," + next)}${start}]` : value && typeof value === "object" ? `{${next}${inside.join("," + next)}${start}}` : flat;
+}

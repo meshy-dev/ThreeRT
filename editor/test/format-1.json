@@ -1,0 +1,86 @@
+{
+ "format": 1,
+ "asset": "assets/crate.glb",
+ "source": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+ "copies": {"crate#1":{"at":[2,0.45,-3],"size":[0.9,0.9,0.9]},"crate#2":{"up":[1,0,0],"at":[-1.2,0.45,0.6],"size":[0.9,0.9,0.9]},"crate#3":{"size":[0.9,0.9,0.9]}},
+ "current": 2,
+ "versions": [
+  {
+   "id": 1,
+   "by": "note",
+   "note": "flatter “please”, 平ら",
+   "steps": [
+    {
+     "id": "flatten1",
+     "op": "flatten",
+     "values": {"amount":0.9,"depth":0.35},
+     "part": "Box",
+     "where": "click",
+     "above": 0,
+     "below": 0.95,
+     "within": ["0/0","1/0"],
+     "seed": 102,
+     "up": [0,1,0],
+     "at": [0.1,0.4,0.4],
+     "facing": [0,0,1],
+     "except": ["crate#3"],
+     "ups": {"crate#2":[1,0,0]}
+    }
+   ],
+   "sliders": [
+    {"step":"flatten1","param":"amount","label":"How flat"}
+   ]
+  },
+  {
+   "id": 2,
+   "by": "slider",
+   "steps": [
+    {
+     "id": "flatten1",
+     "op": "flatten",
+     "values": {"amount":0.9,"depth":0.35},
+     "part": "Box",
+     "where": "click",
+     "above": 0,
+     "below": 0.95,
+     "within": ["0/0","1/0"],
+     "seed": 102,
+     "up": [0,1,0],
+     "at": [0.1,0.4,0.4],
+     "facing": [0,0,1],
+     "except": ["crate#3"],
+     "ups": {"crate#2":[1,0,0]}
+    },
+    {"id":"scale1","op":"scale","values":{"size":1,"height":1,"width":1},"part":"Lid","where":"all","above":0,"below":0.95,"within":["0/0","1/0"],"seed":203,"up":[0,1,0]},
+    {"id":"taper1","op":"taper","values":{"top":0.4,"bottom":1},"part":"Box","where":"all","above":0,"below":0.95,"within":["0/0","1/0"],"seed":304,"up":[0,1,0]},
+    {"id":"roughen1","op":"roughen","values":{"amount":0.04,"grain":0.16,"jagged":0.4},"part":"Lid","where":"click","above":0,"below":0.95,"within":["0/0","1/0"],"seed":405,"up":[0,1,0],"at":[0.1,0.9,0.1],"facing":[0,1,0]},
+    {"id":"smooth1","op":"smooth","values":{"amount":0.5},"part":"Box","where":"click","above":0,"below":0.95,"within":["0/0","1/0"],"seed":506,"up":[0,1,0],"at":[0.1,0.4,0.4],"facing":[0,0,1]},
+    {"id":"round1","op":"round","values":{"amount":0.6},"part":"Lid","where":"all","above":0,"below":0.95,"within":["0/0","1/0"],"seed":607,"up":[0,1,0]},
+    {"id":"push1","op":"push","values":{"distance":0.12,"radius":0.25},"part":"Box","where":"click","above":0,"below":0.95,"within":["0/0","1/0"],"seed":708,"up":[0,1,0],"at":[0.1,0.4,0.4],"facing":[0,0,1]},
+    {"id":"lean1","op":"lean","values":{"angle":15,"towards":"right"},"part":"Lid","where":"all","above":0,"below":0.95,"within":["0/0","1/0"],"seed":809,"up":[0,1,0],"right":[1,0,0],"away":[0,0,-1]},
+    {"id":"twist1","op":"twist","values":{"angle":90},"part":"Box","where":"all","above":0,"below":0.95,"within":["0/0","1/0"],"seed":910,"up":[0,1,0]},
+    {"id":"recolor1","op":"recolor","values":{"color":"#808080","amount":1},"part":"Lid","where":"click","above":0,"below":0.95,"within":["0/0","1/0"],"seed":1011,"up":[0,1,0],"at":[0.1,0.9,0.1],"facing":[0,1,0]},
+    {"id":"shade1","op":"shade","values":{"lightness":0,"colorfulness":0},"part":"Box","where":"click","above":0,"below":0.95,"within":["0/0","1/0"],"seed":1112,"up":[0,1,0],"at":[0.1,0.4,0.4],"facing":[0,0,1]},
+    {"id":"finish1","op":"finish","values":{"shine":0.5,"metal":0},"part":"Lid","where":"all","within":["0/0","1/0"],"seed":1213,"up":[0,1,0]},
+    {"id":"cover1","op":"cover","values":{"with":"moss","amount":0.7,"patchy":0.5,"thickness":0.01},"part":"Box","where":"click","above":0,"below":0.95,"within":["0/0","1/0"],"seed":1314,"up":[0,1,0],"at":[0.1,0.4,0.4],"facing":[0,0,1]},
+    {"id":"glow1","op":"glow","values":{"color":"#ffd890","strength":2},"part":"Lid","where":"all","within":["0/0","1/0"],"seed":1415,"up":[0,1,0]},
+    {
+     "id": "move1",
+     "op": "move",
+     "values": {"right":1.25,"away":-0.5,"up":0,"turn":45},
+     "where": "all",
+     "seed": 1,
+     "up": [0,1,0],
+     "on": ["crate#2"],
+     "right": [0.8,0,0.6],
+     "away": [0.6,0,-0.8],
+     "thing": {"part":"0/0","name":"Box","up":2,"size":[0.9,0.9,0.9],"nth":3,"of":12,"at":[4,0,-2.5],"about":[0,0,0],"frame":[0,0.38268,0,0.92388]}
+    },
+    {"id":"replace1","op":"replace","values":{},"file":"0f1e2d3c4b5a6978","part":"Box","where":"all","above":0,"below":0.95,"within":["0/0","1/0"],"seed":1,"up":[0,1,0]}
+   ],
+   "sliders": [
+    {"step":"move1","param":"right","label":"Sideways","mid":1.25}
+   ]
+  }
+ ]
+}
