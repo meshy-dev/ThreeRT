@@ -112,8 +112,17 @@ test("the view is given what a script puts into a control, and keeps what a pers
   const next = await sent();
   assert.match(next.body, /article/);
   assert.deepEqual(JSON.parse(JSON.stringify(next.patches)), [
-    { id: id(a), value: "again", turn: 2, start: true }, { id: id(b), checked: false, turn: 3, start: true }, { id: id(area), value: "late", turn: 2 },
+    { id: id(a), value: "again", turn: 2, start: true }, { id: id(a), selection: [5, 5, "forward"], start: true }, { id: id(b), checked: false, turn: 3, start: true },
+    { id: id(area), value: "late", turn: 2 }, { id: id(area), selection: [4, 4, "forward"] },
   ]);
+  // What a script selects goes along with it, in a control that is new as well.
+  const name = doc.createElement("input");
+  name.value = "name";
+  doc.body.append(name);
+  name.select();
+  a.setSelectionRange(1, 3);
+  const both = JSON.parse(JSON.stringify((await sent()).patches)).filter((patch: any) => patch.selection && patch.id !== id(area));
+  assert.deepEqual(both, [{ id: id(a), selection: [1, 3, "forward"] }, { id: id(name), selection: [0, 4, "forward"], start: true }]);
 });
 
 test("only the box that was chosen is on, wherever the choice comes from", () => {
@@ -127,6 +136,40 @@ test("only the box that was chosen is on, wherever the choice comes from", () =>
   assert.equal(doc.querySelector("form input:checked"), boxes[0]);
   doc.querySelector("form").reset();
   assert.deepEqual(boxes.map((box) => box.checked), [true, false, true]);
+});
+
+test("an image has the picture its attribute names, however that was written", async () => {
+  const { doc, g } = page();
+  const asked: ((id: number, width: number, height: number) => void)[] = [], released: number[] = [], heard: string[] = [];
+  Object.assign(g.__native.c2d, { decodeDataURL: (_: string, done: any) => asked.push(done), release: (id: number) => released.push(id) });
+  const state = (image: any) => [image.complete, image._imageId, image.naturalWidth];
+  const image = doc.createElement("img");
+  image.onload = image.onerror = (e: any) => heard.push(e.type);
+  image.setAttribute("src", "data:a");
+  assert.deepEqual(state(image), [false, 0, 0]);
+  asked[0](7, 64, 32);
+  assert.deepEqual([state(image), heard], [[true, 7, 64], ["load"]]);
+  image.src = "data:b";
+  assert.deepEqual([state(image), released], [[false, 0, 0], [7]]);
+  image.removeAttribute("src");
+  asked[1](8, 1, 1);
+  assert.deepEqual([state(image), released, heard], [[true, 0, 0], [7, 8], ["load"]], "what comes too late is let go");
+  await assert.rejects(image.decode(), { name: "EncodingError" });
+  image.src = "data:c";
+  const decoded = assert.rejects(image.decode(), { name: "EncodingError" });
+  asked[2](0, 0, 0);
+  await decoded;
+  assert.deepEqual([state(image), heard], [[true, 0, 0], ["load", "error"]]);
+
+  // The view shows what is in markup. Here it is loaded once something asks.
+  doc.body.innerHTML = "<img src=data:d>";
+  const shown = doc.body.firstChild;
+  assert.equal(asked.length, 3);
+  assert.deepEqual(state(shown), [false, 0, 0]);
+  const ready = shown.decode();
+  asked[3](9, 5, 5);
+  await ready;
+  assert.deepEqual([state(shown), asked.length], [[true, 9, 5], 4]);
 });
 
 test("an image is as large as its picture until the page says otherwise", () => {

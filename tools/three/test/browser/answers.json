@@ -65,5 +65,13 @@
   ["metadata",false,true,false,null,"loop=",false],
   ["#y","/p","http://localhost/p?x#y","go","http://localhost","","","?q","http://localhost/p?q#y"],
   ["http://localhost/","get","application/x-www-form-urlencoded",false,"on","POST","post","POST",""],
+  [true,0],
+  ["f1",1],
+  ["undefined",true,false,false,true,true,"hidden=",false,""],
+  [["undefined","forward","none","forward"],["undefined","forward","none","forward"],["undefined","backward","none","forward"],["undefined","forward","none","forward"]],
+  [[true,""],[true,""]],
+  [[true,""],[false,"words"],[false,"words"],[false,"words"],[true,"none"],[true,"sentences"],[false,"words"]],
+  ["/none1.png",false,0,"undefined",true,"",true,"http://localhost/","undefined",false],
+  [false,true,false],
   ["",false,false,"","a.js","http://localhost/a.js","a.js"]
 ]

@@ -128,6 +128,7 @@ export class OverlayChanges {
   choices:Patch[]=[];
   selection(el:HTMLSelectElement){this.generation++;this.note(el,'choice');}
   control(el:Element,what:'control'|'selection'){this.generation++;this.note(el,what);}
+  private selected=(el:any):Patch['selection']=>[el.selectionStart,el.selectionEnd,el.selectionDirection];
   private entry(el:any):Partial<Patch>{
     const turn=this.entered(el)?.turn;
     return {...(/^(?:checkbox|radio)$/.test(el.type)?{checked:el.checked}:{value:el.value}),...(turn?{turn}:{})};
@@ -225,9 +226,11 @@ export class OverlayChanges {
           const choice=(el as HTMLSelectElement).selectedIndex;
           if(Number.isInteger(choice))this.choices.push({id:n,choice});
         }
-        const entered=el.localName==='input'||el.localName==='textarea'?this.entered(el):undefined;
+        const entered=el.localName==='input'||el.localName==='textarea'?this.entered(el):undefined,put=this.changes.get(el);
         if(entered&&(entered.value!==undefined||entered.checked!==undefined||entered.turn))
-          this.choices.push({id:n,...this.entry(el),...(this.changes.get(el)?.has('control')?{}:{start:true as const})});
+          this.choices.push({id:n,...this.entry(el),...(put?.has('control')?{}:{start:true as const})});
+        if(entered?.selection&&(el as HTMLInputElement).selectionStart!==null)
+          this.choices.push({id:n,selection:this.selected(el),...(put?.has('control')||put?.has('selection')?{}:{start:true as const})});
         if(el.getAttribute(patchKey)!==String(n))el.setAttribute(patchKey,String(n));
         this.trackStyle(el);
         const runs=inlineText(el);
@@ -253,8 +256,7 @@ export class OverlayChanges {
       for(const field of fields){
         if(field==='control'){Object.assign(patch,this.entry(el));continue;}
         if(field==='selection'){
-          const text=el as HTMLInputElement;
-          patch.selection=[text.selectionStart!,text.selectionEnd!,text.selectionDirection!];continue;
+          patch.selection=this.selected(el);continue;
         }
         if(field==='choice'){
           const index=singleChoice(el);

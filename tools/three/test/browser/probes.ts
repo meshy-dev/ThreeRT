@@ -67,6 +67,14 @@ export const probes = String.raw`
 (e => [e.preload, e.autoplay, e.loop = true, e.defaultMuted, e.crossOrigin, said(e), e.playsInline])(document.createElement("video"))
 (e => [e.hash, e.pathname, e.href, e.text, e.origin, e.download, e.target, e.search = "?q", e.href])(t("<a href='/p?x#y'>go</a>"))
 (f => [f.action, f.method, f.enctype, f.noValidate, f.autocomplete, f.method = "POST", f.method, f.getAttribute("method"), f.target])(t("<form></form>"))
+(p => { const i = p.querySelector("input"); return [i.form === null, p.querySelector("form").elements.length]; })(t("<div><form><p id=inner></p></form><input form=inner></div>"))
+(p => [p.querySelector("input").form.id, p.querySelector("form").elements.length])(t("<div><form id=f1></form><input form=f1></div>"))
+(e => [e.setAttribute("data-Foo", "1"), e.hasAttribute("DATA-foo"), e.toggleAttribute("data-FOO"), e.hasAttribute("data-foo"), e.toggleAttribute("HIDDEN"), e.hidden, said(e), e.toggleAttribute("Hidden", false), said(e)])(t("<p></p>"))
+["none", "forward", "backward", "x"].map(d => (e => [e.setSelectionRange(1, 2, d), e.selectionDirection, e.selectionDirection = "none", e.selectionDirection])(t("<input value=abc>")))
+(p => Array.from(p.children, e => [e.autocorrect, e.autocapitalize]))(t("<div autocorrect=off autocapitalize=words><p></p><input></div>"))
+(p => Array.from(p.children, e => [e.autocorrect, e.autocapitalize]))(t("<form autocorrect=off autocapitalize=words><p></p><input><textarea></textarea><select></select><input autocorrect=on autocapitalize=none><input autocorrect=x autocapitalize=x><input type=email></form>"))
+(e => [e.src = "/none1.png", e.complete, e.naturalWidth, e.removeAttribute("src"), e.complete, e.src = "", e.complete, e.src, e.setAttribute("src", "/none2.png"), e.complete])(document.createElement("img"))
+[t("<img src=/none3.png>").complete, t("<img src=''>").complete, t("<img src=/none4.png>").cloneNode().complete]
 (s => [s.src, s.defer, s.noModule, s.type, s.src = "a.js", s.src, s.getAttribute("src")])(document.createElement("script"))
 `.trim().split("\n");
 

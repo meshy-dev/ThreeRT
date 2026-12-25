@@ -253,14 +253,16 @@ const special: Record<string, Record<string, Access>> = {
     }),
     spellcheck: onOff("spellcheck", "true", "false", function () { return inherited(this, "spellcheck", { "": true, true: true, false: false }, true); }),
     translate: onOff("translate", "yes", "no", function () { return inherited(this, "translate", { "": true, yes: true, no: false }, true); }),
+    // (Without a word of its own a control has that of its form for these two.)
     autocorrect: onOff("autocorrect", "on", "off", function () {
-      return !this.matches("[type=url i],[type=email i],[type=password i]") && lower(this.getAttribute("autocorrect") ?? "") !== "off";
+      const said = this.getAttribute("autocorrect");
+      return !this.matches("[type=url i],[type=email i],[type=password i]") && (said === null ? this.form?.autocorrect ?? true : lower(said) !== "off");
     }),
     writingSuggestions: { get() { return String(inherited(this, "writingsuggestions", { "": true, true: true, false: false }, true)); }, set: text("writingsuggestions").set },
     autocapitalize: {
       get() {
         const said = this.getAttribute("autocapitalize");
-        if (!said) return "";
+        if (!said) return this.form?.autocapitalize ?? "";
         const one = lower(said);
         return one === "off" || one === "none" ? "none" : one === "words" || one === "characters" ? one : "sentences";
       },

@@ -12,7 +12,7 @@ import { textBox, canvasMeasure, approximate } from './text-box.ts';
 import { installOptions } from './options.ts';
 import { installFullscreen } from './fullscreen.ts';
 import { elementClasses } from './elements.ts';
-import { installReflection, fullAddress } from './reflect.ts';
+import { installReflection } from './reflect.ts';
 import { installControls } from './controls.ts';
 import { installSheets } from './sheets.ts';
 import { ident } from 'css-tree/utils';
@@ -576,18 +576,33 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     return ctx;
   };
   const ip=Object.getPrototypeOf(doc.createElement('img'));
-  ip._imageId=0;
-  ip._loaded=function(id:number,w:number,h:number){
-    this._imageId=id;pictures.set(this,{width:w,height:h});
-    this.dispatchEvent(new Event('load'));
+  // The picture of an image in this realm, `null` while it is on its way. Its attribute says which, however it was
+  // written. The view loads for itself what is on the page, so here one that is in markup waits until something asks.
+  const pictures=new WeakMap<object,{id:number;width:number;height:number}|null>();
+  const load=(el:any)=>{
+    const old=pictures.get(el)?.id??0,src=el.getAttribute('src');
+    if(src===null)pictures.delete(el);else pictures.set(el,null);
+    surfaces.loadImage?.(el,src,old);
   };
-  ip._failed=function(){pictures.set(this,{width:0,height:0});this.dispatchEvent(new Event('error'));};
-  // The picture an image has, `null` while it is on its way.
-  const pictures=new WeakMap<object,{width:number;height:number}|null>();
-  set(ip,'complete',{get(){return pictures.get(this)!==null;}});
+  const picture=(el:any)=>{
+    if(!pictures.has(el)&&el.getAttribute('src'))load(el);
+    return pictures.get(el);
+  };
+  for(const name of ['setAttribute','removeAttribute','toggleAttribute']){
+    const own=ip[name];
+    set(ip,name,{value(this:any,...said:any[]){
+      const result=own.apply(this,said);
+      if(/^src$/i.test(said[0]))load(this);
+      return result;
+    }});
+  }
+  set(ip,'_imageId',{get(){return picture(this)?.id??0;}});
+  ip._loaded=function(id:number,width:number,height:number){pictures.set(this,{id,width,height});this.dispatchEvent(new Event('load'));};
+  ip._failed=function(){pictures.set(this,{id:0,width:0,height:0});this.dispatchEvent(new Event('error'));};
+  set(ip,'complete',{get(){return !this.getAttribute('src')||picture(this)!==null;}});
   for(const side of ['width','height'] as const){
     const natural=side==='width'?'naturalWidth':'naturalHeight';
-    set(ip,natural,{get(){return pictures.get(this)?.[side]??0;}});
+    set(ip,natural,{get(){return picture(this)?.[side]??0;}});
     // As it stands on the page, or else as it is.
     const said=Object.getOwnPropertyDescriptor(ip,side)!;
     set(ip,side,{get(){
@@ -595,12 +610,11 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
       return shown?Math.round(shown[side]):this.hasAttribute(side)?said.get!.call(this):this[natural];
     },set:said.set});
   }
-  ip.decode=function(){return this.complete?Promise.resolve():new Promise((res,rej)=>{
-    this.addEventListener('load',res,{once:true});this.addEventListener('error',rej,{once:true});
+  ip.decode=function(){return new Promise<void>((res,rej)=>{
+    const done=()=>picture(this)?.id?res():rej(new DOMException('The source image cannot be decoded.','EncodingError'));
+    if(this.complete)return done();
+    for(const type of ['load','error'])this.addEventListener(type,done,{once:true});
   });};
-  set(ip,'src',{get(){return fullAddress(this,'src');},set(url:string){
-    this.setAttribute('src',url);pictures.set(this,null);surfaces.loadImage!(this,url);
-  }});
   g.Image=function(w?:number,h?:number){const im=doc.createElement('img');if(w!==undefined)im.width=w;if(h!==undefined)im.height=h;return im;};
   g.Image.prototype=ip;
 

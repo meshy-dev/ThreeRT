@@ -184,8 +184,8 @@ export function installControls(doc: any, classes: Map<string, { prototype: any 
   }
 
   const owner = (el: any) => {
-    const id = el.getAttribute("form");
-    return (id === null ? el.closest("form") : id ? doc.getElementById(id)?.closest("form") : null) ?? null;
+    const id = el.getAttribute("form"), named = id === null ? el.closest("form") : id ? doc.getElementById(id) : null;
+    return named?.localName === "form" ? named : null;
   };
   for (const name of ["HTMLInputElement", "HTMLTextAreaElement", "HTMLSelectElement", "HTMLButtonElement", "HTMLFieldSetElement", "HTMLOutputElement"]) {
     define(classes.get(name)!.prototype, "form", { get() { return owner(this); } });

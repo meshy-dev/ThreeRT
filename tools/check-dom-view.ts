@@ -106,9 +106,17 @@ await turn();
 assert.deepEqual(await seen("#name", "maxLength", "inputMode", "placeholder", "enterKeyHint", "readOnly", "autocomplete", "value"), [10, "numeric", "p", "send", true, "off", "startABCD"]);
 assert.deepEqual([...await seen("#count", "min", "inert"), ...await seen("#field", "value")], ["1", true, "before"]);
 
+const rename = doc.createElement("input");
+Object.assign(rename, { id: "rename", value: "New name" });
+doc.body.append(rename);
+rename.select();
+await turn();
+assert.deepEqual(await seen("#rename", "selectionStart", "selectionEnd", "focused"), [0, 8, true], "select() in a control that is new");
+
 await view.evaluate(() => document.body.replaceChildren());
 await turn(true);
 assert.deepEqual([(await seen("#name", "value"))[0], (await seen("#chat", "value"))[0], (await seen("#volume", "value"))[0], (await seen("textarea", "value"))[0]],
   ["startABCD", "again", "0.3", "x"], "a view that starts anew is given everything");
+assert.deepEqual([...await seen("#name", "selectionStart"), ...await seen("#rename", "selectionStart", "selectionEnd")], [4, 0, 8]);
 await browser.close();
 console.log("Controls passed in the real view script");
