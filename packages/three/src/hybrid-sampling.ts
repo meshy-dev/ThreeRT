@@ -1,8 +1,5 @@
 import { record, type SamplingCounters } from "./hybrid-counters.ts";
-
-// Both modes share one sequence. Adaptive treats the configured sample
-// counts as per-effect ceilings.
-export type RaySampling = "sobol" | "adaptive";
+import type { RaySampling } from "./hybrid-options.ts";
 
 // A 2×2 group of ray cells covers all four rows and columns of its 4×4
 // footprint on every frame. Each individual cell still visits all four

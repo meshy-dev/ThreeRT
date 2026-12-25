@@ -2,12 +2,11 @@
 import * as T from "three/webgpu";
 import type { Handle, RenderGraph } from "./hybrid-graph.ts";
 import { Shader } from "./hybrid-shader.ts";
-import type { ViewParams } from "./hybrid-view.ts";
+import { emitterCapacity, type ViewParams } from "./hybrid-view.ts";
 
 // A proposal is a way of choosing a direction, never a cached visibility
 // result. IDs are one-based. Keep the optional lookup and score history
 // within a single spare storage binding, independent of render resolution.
-export const emitterCapacity = 16;
 const maxRegions = 16384;
 const maxSlots = 65536;
 const maxTriangles = 262144;

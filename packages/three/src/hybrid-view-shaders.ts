@@ -1,4 +1,3 @@
-import { hitEntries, type Entry } from "./hybrid-pipelines.ts";
 import { interleavedHistoryWGSL, occlusionWGSL, sparseOcclusionWGSL } from "./hybrid-occlusion.ts";
 import type { planSampling } from "./hybrid-options.ts";
 import { probeEntries, probeHistoryWGSL, probeRaysWGSL } from "./hybrid-probes.ts";
@@ -9,7 +8,7 @@ import { reflectionFilterWGSL } from "./hybrid-reflection-filter.ts";
 import { shadowHistoryWGSL, shadowsWGSL } from "./hybrid-shadows.ts";
 import { reprojectionWGSL } from "./hybrid-temporal.ts";
 import { thinFilterWGSL } from "./hybrid-thin-reflections.ts";
-import type { ViewProgram } from "./hybrid-variant.ts";
+import { type ViewProgram, hitEntries, type Entry } from "./hybrid-program.ts";
 
 /** The shader of one effect, and the passes it has in a view. */
 export interface EffectShader {

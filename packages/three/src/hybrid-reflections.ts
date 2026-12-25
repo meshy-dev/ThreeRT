@@ -1,10 +1,10 @@
 import { record } from "./hybrid-counters.ts";
 import type { Handle, RenderGraph, Resources } from "./hybrid-graph.ts";
+import type { ReflectionMode } from "./hybrid-options.ts";
 import { Shader } from "./hybrid-shader.ts";
 
 // Optional first-specular-segment shortcuts. All visibility, diffuse and
 // deeper paths continue to use the same native acceleration structure.
-export type ReflectionMode = "hardware" | "screen-first" | "hit-reuse";
 
 export class ReflectionPass {
   readonly mode: ReflectionMode;

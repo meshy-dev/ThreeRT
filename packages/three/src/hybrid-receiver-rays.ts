@@ -10,7 +10,7 @@ import { probeLookupWGSL } from "./hybrid-probes.ts";
 import { radianceWGSL } from "./hybrid-radiance.ts";
 import { rayBudget, reflectionLimitWGSL, tally, tallyReceiver } from "./hybrid-sampling.ts";
 import { thinDeclarations, thinTrace } from "./hybrid-thin-reflections.ts";
-import type { ViewProgram } from "./hybrid-variant.ts";
+import type { ViewProgram } from "./hybrid-program.ts";
 
 // The rays of the receivers on the screen, for their reflections and, without probes, for their diffuse light. The two
 // stay together because a rough surface uses every ray for both lobes, weighted by the density of all of them.

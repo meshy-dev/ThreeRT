@@ -1,10 +1,9 @@
 /// <reference types="@webgpu/types" />
 import type { Handle, RenderGraph, Resources } from "./hybrid-graph.ts";
 import { historyCoordinates } from "./hybrid-history.ts";
-import type { Entry } from "./hybrid-pipelines.ts";
 import { pixelsWGSL } from "./hybrid-pixels.ts";
 import type { Kernel } from "./hybrid-shader.ts";
-import type { ViewProgram } from "./hybrid-variant.ts";
+import type { ViewProgram, Entry } from "./hybrid-program.ts";
 
 // One frame has few rays, so every signal is blended with what the last frames left at the same surface. The pass
 // that finds this surface runs once for all of them (hybrid-temporal.ts). Then each signal takes a pass of its own with

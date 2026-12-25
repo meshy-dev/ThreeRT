@@ -1,7 +1,7 @@
 /// <reference types="@webgpu/types" />
 import type { Handle, RenderGraph, Resources } from "./hybrid-graph.ts";
 import type { Kernel } from "./hybrid-shader.ts";
-import type { ViewProgram } from "./hybrid-variant.ts";
+import type { ViewProgram } from "./hybrid-program.ts";
 
 // Missing half-rate receivers are identified by their spatial filter, before
 // any colour history can hide them. Reuse the original ray pipelines with

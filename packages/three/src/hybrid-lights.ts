@@ -2,7 +2,7 @@ import * as T from "three/webgpu";
 import type { SunLight } from "three/addons/lights/SunLight.js";
 import type { RenderGraph } from "./hybrid-graph.ts";
 import { buildLightGrid, gridBytes, gridStride, placeGrid } from "./hybrid-light-grid.ts";
-import { Rows } from "./hybrid-surface.ts";
+import { Rows } from "./hybrid-rows.ts";
 import { Light, type ViewParams } from "./hybrid-view.ts";
 
 export type DirectLight = T.DirectionalLight | T.PointLight | T.SpotLight | SunLight;

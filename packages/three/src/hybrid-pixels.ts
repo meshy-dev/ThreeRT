@@ -3,7 +3,7 @@ import { decodeNormal, reflectionGuide } from "./hybrid-guide.ts";
 import { decodeMotion } from "./hybrid-motion.ts";
 import { unpackReceiver } from "./hybrid-receiver.ts";
 import { groupedPhasesWGSL, interleavedPhaseWGSL, samplingWGSL } from "./hybrid-sampling.ts";
-import type { ViewProgram } from "./hybrid-variant.ts";
+import type { ViewProgram } from "./hybrid-program.ts";
 import { ViewParams } from "./hybrid-view.ts";
 
 // The temporal path decodes a unit vector from the motion attachment.

@@ -7,7 +7,7 @@ import { historyWGSL, separateBlendWGSL } from "./hybrid-history-filter.ts";
 import { pixelsWGSL } from "./hybrid-pixels.ts";
 import { lightUse } from "./hybrid-receiver.ts";
 import { tally, tallyReceiver } from "./hybrid-sampling.ts";
-import type { ViewProgram } from "./hybrid-variant.ts";
+import type { ViewProgram } from "./hybrid-program.ts";
 
 // The shadows of the traced lights. This is a visibility, not a second lighting model: Three.js still evaluates the
 // material. RGB holds one factor for each of the first three lights, and alpha the occlusion of the indirect light, so

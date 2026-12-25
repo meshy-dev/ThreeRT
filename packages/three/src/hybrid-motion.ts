@@ -4,9 +4,88 @@
 import * as THREE from "three/webgpu";
 import { instanceIndex, uniform, vec4 } from "three/tsl";
 import { packNormal, packReceiver, unpackReceiver, zeroReflection } from "./hybrid-receiver.ts";
-import { MotionRegions } from "./hybrid-relight.ts";
-import { Rows } from "./hybrid-surface.ts";
+import { Rows } from "./hybrid-rows.ts";
 import type { NativeWorld } from "./three-compat.ts";
+import { regionCapacity, type ViewParams } from "./hybrid-view.ts";
+
+// Tight world bounds for rigid motion. Fold nearby parts of a rigid
+// assembly together before using a slot. Unbounded geometry only raises
+// the residual test, it must not restart the whole temporal filter.
+class MotionRegions {
+  private readonly items: THREE.Sphere[] = [];
+  private readonly first = new THREE.Sphere();
+  private readonly second = new THREE.Sphere();
+  count = 0;
+  incomplete = false;
+
+  begin() { this.count = 0; this.incomplete = false; }
+
+  private include(s: THREE.Sphere) {
+    if (!(s.radius > 0) || !Number.isFinite(s.radius + s.center.length())) {
+      this.incomplete = true;
+      return;
+    }
+    for (let i=0; i<this.count; i++) {
+      const other = this.items[i];
+      if (other.center.distanceToSquared(s.center) < Math.max(other.radius,s.radius)**2) {
+        other.union(s);
+        return;
+      }
+    }
+    if (this.count >= regionCapacity) { this.incomplete = true; return; }
+    (this.items[this.count++] ??= new THREE.Sphere()).copy(s);
+  }
+
+  moved(g: THREE.BufferGeometry, from: THREE.Matrix4, to: THREE.Matrix4) {
+    if (!g.boundingSphere) g.computeBoundingSphere();
+    const bounds = g.boundingSphere;
+    if (!bounds) { this.incomplete = true; return; }
+    const old = this.first.copy(bounds).applyMatrix4(from);
+    const next = this.second.copy(bounds).applyMatrix4(to);
+    // Include the receiving surfaces right outside the blocker. Distant
+    // cast shadows are handled by the coherent radiance test.
+    old.radius *= 1.5;
+    next.radius *= 1.5;
+    if (old.intersectsSphere(next)) this.include(old.union(next));
+    else { this.include(old); this.include(next); }
+  }
+
+  /** Transform bounding sphere directly by affine row-major 3×4 matrices. */
+  moved3x4(g: THREE.BufferGeometry, from: Float32Array, fromOff: number, to: Float32Array, toOff: number) {
+    if (!g.boundingSphere) g.computeBoundingSphere();
+    const bounds = g.boundingSphere;
+    if (!bounds) { this.incomplete = true; return; }
+    const cx = bounds.center.x, cy = bounds.center.y, cz = bounds.center.z, r = bounds.radius * 1.5;
+    const apply = (dst: THREE.Sphere, m: Float32Array, o: number) => {
+      const m0 = m[o], m1 = m[o + 1], m2 = m[o + 2], m3 = m[o + 3];
+      const m4 = m[o + 4], m5 = m[o + 5], m6 = m[o + 6], m7 = m[o + 7];
+      const m8 = m[o + 8], m9 = m[o + 9], m10 = m[o + 10], m11 = m[o + 11];
+      dst.center.set(m0 * cx + m1 * cy + m2 * cz + m3, m4 * cx + m5 * cy + m6 * cz + m7, m8 * cx + m9 * cy + m10 * cz + m11);
+      const s0 = m0 * m0 + m4 * m4 + m8 * m8;
+      const s1 = m1 * m1 + m5 * m5 + m9 * m9;
+      const s2 = m2 * m2 + m6 * m6 + m10 * m10;
+      dst.radius = r * Math.sqrt(Math.max(s0, s1, s2));
+    };
+    const old = this.first, next = this.second;
+    apply(old, from, fromOff);
+    apply(next, to, toOff);
+    if (old.intersectsSphere(next)) this.include(old.union(next));
+    else { this.include(old); this.include(next); }
+  }
+
+  /** Adds them after the regions of the lights. The number of those that had room. */
+  append(params: ViewParams) {
+    const first = params.regionCount;
+    for (let i=0; i<this.count; i++) {
+      if (params.regionCount === regionCapacity) { this.incomplete = true; break; }
+      const sphere = this.items[i], at = 4*params.regionCount++;
+      sphere.center.toArray(params.regions,at);
+      params.regions[at+3] = -sphere.radius;
+    }
+    if (this.incomplete) params.lightChanged = 1;
+    return params.regionCount-first;
+  }
+}
 
 type Previous = {
   matrix?: THREE.Matrix4;

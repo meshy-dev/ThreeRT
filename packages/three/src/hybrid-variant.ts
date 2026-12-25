@@ -1,70 +1,8 @@
 import type { BounceMaterials } from "./hybrid-bounce.ts";
-import type { RayProbe } from "./hybrid-counters.ts";
-import { effectiveSampling, type HybridStats, type planSampling, type RayGrid } from "./hybrid-options.ts";
+import { effectiveSampling, type HybridStats, type planSampling } from "./hybrid-options.ts";
 import { supportsEmitterFeedback } from "./hybrid-emitter-feedback.ts";
 import { probeBuffers } from "./hybrid-probes.ts";
-import type { RaySampling } from "./hybrid-sampling.ts";
-
-/** The switches of the visibility shaders. Together they are the key of a view's program, the options that its text
- * is written with, and what decides its passes. What never changes within a renderer is not a switch. */
-export interface VisibilityVariant {
-  sampling: RaySampling;
-  /** Traced surfaces share their light. */
-  radianceCache: boolean;
-  /** The diffuse light comes from probes. */
-  probes: boolean;
-  /** Without probes, the history blurs the new diffuse light over its neighbours. */
-  filterIrradiance: boolean;
-  /** Reflections have a history of their own. */
-  reflectionDenoising: boolean;
-  emitterFeedback: boolean;
-  coverageRepair: boolean;
-  /** Signals with a ray for each pixel also go through the spatial filter. */
-  filterFull: boolean;
-  /** The hits wait in a queue and are shaded by material. */
-  materialBinning: boolean;
-  /** Reflections follow the normal map and the roughness of each pixel. */
-  guide: boolean;
-  thinReflections: boolean;
-  /** Fog lit by the shadow lights. */
-  scattering: boolean;
-  /** Shadows have layers for their color and for the lights after the third. */
-  colored: boolean;
-  /** Transparent surfaces tint the shadow rays. */
-  tinted: boolean;
-  extraShadows: boolean;
-  /** Shadow rays start from a surface of their own. */
-  origins: boolean;
-  /** Vertices bring their own motion. */
-  deformed: boolean;
-  /** Ambient occlusion with rays in every shadow cell. */
-  occlusion: boolean;
-  /** Ambient occlusion with rays in a few cells, which the resolve spreads. */
-  interleavedAO: boolean;
-  /** The interleaved ray also brings light back. */
-  interleavedGI: boolean;
-  /** Cut-outs are tested in a second dispatch. */
-  cutoutPass: boolean;
-}
-
-/** Whose light a path brings, which decides what it asks of the radiance cache. The receivers can also queue their hits. */
-export type PathUse = "receivers" | "queue" | "cells" | "probes";
-
-/** What the shaders of a view are written from. Each of them is a program of its own, for one effect. */
-export interface ViewProgram extends VisibilityVariant {
-  /** The functions that the path tracer has too, and those of its radiance cache. */
-  library: string;
-  radianceLibrary: string;
-  grid: RayGrid;
-  bounces: number;
-  /** The motion of every pixel is known. */
-  motion: boolean;
-  /** The test of cut-outs and layers in the way of a ray, or nothing where all is solid. */
-  coverage: string;
-  /** The same test and the shading of what a ray hits, where there is indirect light. */
-  paths?: (use: PathUse) => string;
-  counters?: Pick<RayProbe, "sampling">;
-}
+import type { SignalSources, VisibilityVariant } from "./hybrid-program.ts";
 
 /** What a renderer has been set up with. */
 export interface VariantSetup {
@@ -140,9 +78,6 @@ export function visibilityVariant(setup: VariantSetup, view: VariantView): Visib
 export function variantKey(variant: VisibilityVariant) {
   return Object.values(variant).map(value => typeof value === "boolean" ? Number(value) : value).join("");
 }
-
-/** How a view makes each signal, or nothing where it has none. One that was made in another way is no history for it. */
-export interface SignalSources { occlusion?: string; diffuse?: string; reflections?: string }
 
 export function signalSources(variant: VisibilityVariant, indirect: boolean): SignalSources {
   const { probes, reflectionDenoising, occlusion, interleavedAO, interleavedGI } = variant, rays = probes ? "probes" : "rays";

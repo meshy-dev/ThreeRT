@@ -2,10 +2,9 @@
 import type { Handle, RenderGraph, Resources } from "./hybrid-graph.ts";
 import { historyCoordinates, mirrorHistoryWGSL, previousPoseWGSL } from "./hybrid-history.ts";
 import { errorWGSL, neighbourhoodWGSL, SignalHistory } from "./hybrid-history-filter.ts";
-import type { Batch } from "./hybrid-pipelines.ts";
 import { pixelsWGSL } from "./hybrid-pixels.ts";
 import { probeShareWGSL } from "./hybrid-probes.ts";
-import type { ViewProgram } from "./hybrid-variant.ts";
+import type { ViewProgram, Batch } from "./hybrid-program.ts";
 
 // What a mirror shows does not move with its surface, and a glossy lobe is noisier than any other light. So the
 // reflections have a filter of their own, where the other signals share one (hybrid-history-filter.ts).

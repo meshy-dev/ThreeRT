@@ -13,7 +13,7 @@ import { mediaWGSL } from "./hybrid-media.ts";
 import { modelFunctions, modelLighting } from "./hybrid-models.ts";
 import { indirectLighting, physicalFields, physicalLighting, spectral } from "./hybrid-physical.ts";
 import { reflectionWGSL, screenLightWGSL } from "./hybrid-reflections.ts";
-import type { PathUse } from "./hybrid-variant.ts";
+import type { PathUse } from "./hybrid-program.ts";
 import { localFalloff } from "./hybrid-volumes.ts";
 
 // 40..47 are direct cube bindings. The r187 CubeTextureNode already

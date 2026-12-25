@@ -1,6 +1,6 @@
 /// <reference types="@webgpu/types" />
 import type { Resources } from "./hybrid-graph.ts";
-import { SkyMap } from "./hybrid-occlusion.ts";
+import { SkyMap } from "./hybrid-environment.ts";
 import type { ViewRecording } from "./hybrid-recording.ts";
 
 /** Pixels along the side of a square that share a ray. */

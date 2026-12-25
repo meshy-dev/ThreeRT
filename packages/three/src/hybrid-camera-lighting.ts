@@ -17,7 +17,7 @@ import type { ShadowColor } from "./hybrid-shadow-color.ts";
 import type { SkyTint } from "./hybrid-sky-tint.ts";
 import type { SpecularAA } from "./hybrid-specular-aa.ts";
 import { leanVaryings } from "./hybrid-varyings.ts";
-import type { VisibilityVariant } from "./hybrid-variant.ts";
+import type { VisibilityVariant } from "./hybrid-program.ts";
 import { flow, mapSkips, skippableMap, type Builder, type Context, type SkipsMap } from "./three-compat.ts";
 
 export function acceptsLighting(material: THREE.Material) {

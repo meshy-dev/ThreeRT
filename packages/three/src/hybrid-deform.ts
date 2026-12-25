@@ -11,12 +11,14 @@ import { instanceIndex, modelWorldMatrix, positionLocal, storage, uniform as nod
 import { compileNodeMaterial, withPositionVaryings } from "./tsl.ts";
 import { sourceGraph } from "./hybrid-source.ts";
 import type { NodeMaterialFrame } from "./types.ts";
-import type { BounceMaterials } from "./hybrid-bounce.ts";
+import type { HitNormals } from "./hybrid-normals.ts";
+import type { HitCorners } from "./hybrid-surface.ts";
 import type { TSLVertex as Vertex } from "./tsl-placement.ts";
 
 type Attribute = T.BufferAttribute | T.InterleavedBufferAttribute;
 type Surface = T.MeshStandardNodeMaterial;
-type Hit = ReturnType<BounceMaterials["reserve"]>;
+/** What the rays read of a mesh besides its positions. */
+type Hit = { normal?: ReturnType<HitNormals["add"]>; attr?: ReturnType<HitCorners["add"]> };
 type Draw = NonNullable<ReturnType<T.WebGPURenderer["getRenderObjectFunction"]>>;
 type ReadStorage = (attribute: T.StorageBufferAttribute) => GPUBuffer;
 type ImageBinding = { gpu: GPUTexture; sampler: GPUSampler; key: string; view: GPUTextureView };
@@ -810,7 +812,7 @@ export class DeformationPass {
 
   // Run after table growth / writes, before visibility. A global upload
   // may include a gap containing a live GPU-written triangle range.
-  updateFaces(encoder: GPUCommandEncoder, hits: BounceMaterials) {
+  updateFaces(encoder: GPUCommandEncoder, hits: { normals: HitNormals; corners: HitCorners }) {
     const {device} = this;
     const original = this.bytes, before = this.inputs.bytes;
     let pass: GPUComputePassEncoder | undefined;

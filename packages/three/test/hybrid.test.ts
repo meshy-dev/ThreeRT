@@ -9,7 +9,8 @@ import { reflectionWGSL } from "../src/hybrid-reflections.ts";
 import { historyAttachment } from "../src/hybrid-reconstruction.ts";
 import { rayBudget, samplingWGSL, tally } from "../src/hybrid-sampling.ts";
 import { MotionTable } from "../src/hybrid-motion.ts";
-import { HitCorners, Rows } from "../src/hybrid-surface.ts";
+import { HitCorners } from "../src/hybrid-surface.ts";
+import { Rows } from "../src/hybrid-rows.ts";
 
 test("HDR history takes only the resolved linear beauty, regardless of depth or attachment order", () => {
   const target = new THREE.RenderTarget(16, 12, { type: THREE.HalfFloatType, count: 2, samples: 4,

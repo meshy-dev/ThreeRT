@@ -7,7 +7,7 @@ import { historyWGSL } from "./hybrid-history-filter.ts";
 import { pixelsWGSL } from "./hybrid-pixels.ts";
 import { radianceWGSL } from "./hybrid-radiance.ts";
 import type { Kernel } from "./hybrid-shader.ts";
-import type { ViewProgram } from "./hybrid-variant.ts";
+import type { ViewProgram } from "./hybrid-program.ts";
 import { WorldProbes, worldBytes, worldLevels, worldSteps, worldTraceWGSL, worldWGSL } from "./hybrid-world-probes.ts";
 
 // Diffuse light from probes on the visible surfaces. A probe stands on one

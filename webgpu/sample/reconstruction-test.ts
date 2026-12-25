@@ -4,7 +4,7 @@ import { reflectionPdfWGSL } from "../../packages/three/src/hybrid-emitter-sampl
 import { lightRangeWGSL, reflectionMoments, reflectionWeights } from "../../packages/three/src/hybrid-reflection-filter.ts";
 import { RenderGraph } from "../../packages/three/src/hybrid-graph.ts";
 import { TemporalUpscale } from "../../packages/three/src/hybrid-upscale.ts";
-import type { ViewTiming } from "../../packages/three/src/hybrid-resolution.ts";
+import type { ViewTiming } from "../../packages/three/src/three-compat.ts";
 
 declare const __native: { sys: { exit(code: number): void } };
 

@@ -1,29 +1,15 @@
 import * as THREE from "three/webgpu";
 import { ivec2, screenCoordinate, textureLoad } from "three/tsl";
-import type { HybridOptions, HybridStats } from "./hybrid.ts";
 import type { NormalTarget } from "./hybrid-gbuffer.ts";
 import type { TemporalFilter } from "./hybrid-temporal.ts";
-import { viewUpscaler } from "./hybrid-options.ts";
-import { ViewBudget, ViewTimer, type ViewTiming } from "./hybrid-resolution.ts";
+import { viewUpscaler, type HybridOptions, type HybridStats, type JointDenoiser, type Upscaler } from "./hybrid-options.ts";
+import { ViewBudget, ViewTimer } from "./hybrid-resolution.ts";
 import type { RenderGraph } from "./hybrid-graph.ts";
 import { TemporalUpscale } from "./hybrid-upscale.ts";
+import type { ReconstructionAPI, ReconstructionStatus } from "./three-compat.ts";
 import { displayResolve } from "./hybrid-resolve.ts";
 import { AttachmentResolve, canResolveAttachments } from "./hybrid-attachments.ts";
 import { directPlan, type FramePlan } from "./hybrid-frame-plan.ts";
-
-export type Upscaler = "off" | "auto" | "temporal" | "fsr" | "dlss" | "metalfx";
-type Joint = "dlss-rr" | "metalfx-denoised";
-type Status = { method: Exclude<Upscaler, "auto" | "off"> | Joint; version?: string | null; reason: string | null; input: [number, number] };
-
-export interface ReconstructionAPI {
-  readonly hasOidn: boolean;
-  readonly viewTiming?: ViewTiming;
-  prepareReconstruction(mode: string, iw: number, ih: number, w: number, h: number): Status;
-  reconstruct(color: GPUTexture, output: GPUTexture, depth: GPUTexture, normals: GPUTexture,
-    velocity: GPUTexture | undefined, movement: GPUBuffer | undefined, specular: GPUTexture | undefined,
-    camera: Float32Array, reflectionSurface?: GPUTexture, materialAlbedo?: GPUTexture): Status;
-  denoiseHdr(color: GPUTexture, exposure: number): boolean;
-}
 
 function halton(i: number, b: number) {
   let f = 1, s = 0;
@@ -60,7 +46,7 @@ interface DisplayPlan extends FramePlan {
     readonly desired: readonly [number, number];
     /** The images need a new size or provider. */
     readonly renew: boolean;
-    readonly provider?: Status;
+    readonly provider?: ReconstructionStatus;
     readonly preserve?: THREE.Texture;
     readonly redirect: boolean;
     readonly request?: ReturnType<typeof displayResolve>;
@@ -89,9 +75,9 @@ export class Reconstruction {
   private readonly get: (t: THREE.Texture) => GPUTexture;
   private readonly material = new THREE.MeshBasicNodeMaterial({ depthTest: false, depthWrite: false, fog: false });
   private readonly quad = new THREE.QuadMesh(this.material);
-  private readonly mode: Upscaler | Joint;
+  private readonly mode: Upscaler | JointDenoiser;
   private readonly offline: boolean;
-  private prepared?: Status;
+  private prepared?: ReconstructionStatus;
   private target?: THREE.RenderTarget | null;
   private key = "";
   private requested?: readonly [number, number];
@@ -176,7 +162,7 @@ export class Reconstruction {
     };
   }
 
-  private offset(provider: Status | undefined, w: number, h: number, frame: number, own?: THREE.Vector2): [number, number] {
+  private offset(provider: ReconstructionStatus | undefined, w: number, h: number, frame: number, own?: THREE.Vector2): [number, number] {
     if (!provider) return [0,0];
     const { method, input: [iw,ih] } = provider;
     if (method === "temporal" && own) return [own.x,own.y];

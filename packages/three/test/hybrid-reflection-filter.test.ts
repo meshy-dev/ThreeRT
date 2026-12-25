@@ -4,7 +4,7 @@ import * as T from "three/webgpu";
 import { directPlan } from "../src/hybrid-frame-plan.ts";
 import { checkHybridOptions } from "../src/hybrid-options.ts";
 import { Access, RenderGraph } from "../src/hybrid-graph.ts";
-import type { Batch } from "../src/hybrid-pipelines.ts";
+import type { Batch } from "../src/hybrid-program.ts";
 import { Shader } from "../src/hybrid-shader.ts";
 import { TemporalFilter } from "../src/hybrid-temporal.ts";
 import { ViewParams } from "../src/hybrid-view.ts";

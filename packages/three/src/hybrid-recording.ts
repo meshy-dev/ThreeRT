@@ -2,10 +2,9 @@
 import type * as THREE from "three/webgpu";
 import type { RenderGraph, Resources } from "./hybrid-graph.ts";
 import type { HybridStats } from "./hybrid-options.ts";
-import type { Batch } from "./hybrid-pipelines.ts";
 import type { Kernel } from "./hybrid-shader.ts";
 import { nativeBackend } from "./three-compat.ts";
-import type { VisibilityVariant } from "./hybrid-variant.ts";
+import type { VisibilityVariant, Batch } from "./hybrid-program.ts";
 
 /** A frame of a view while its passes are recorded. Each effect has a class of its own that owns its textures and adds
  * its passes to this, so that the view (hybrid-pass.ts) only puts the effects in order. */

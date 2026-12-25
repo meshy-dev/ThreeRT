@@ -11,7 +11,8 @@ import { HitAttributes, inputShape, resolver, type Dependency } from "../src/hyb
 import { HitMedia } from "../src/hybrid-media.ts";
 import { ViewParams, volumeCapacity } from "../src/hybrid-view.ts";
 import { SurfaceDispatch, SurfacePrograms } from "../src/hybrid-programs.ts";
-import { HitTextures, Rows } from "../src/hybrid-surface.ts";
+import { HitTextures } from "../src/hybrid-surface.ts";
+import { Rows } from "../src/hybrid-rows.ts";
 import { MotionTable } from "../src/hybrid-motion.ts";
 import type { NodeMaterialFrame } from "../src/types.ts";
 

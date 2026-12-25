@@ -6,7 +6,7 @@ import { directPlan } from "../src/hybrid-frame-plan.ts";
 import { LightWriter, MaterialLights } from "../src/hybrid-lights.ts";
 import { LightRegions } from "../src/hybrid-relight.ts";
 import { TemporalFilter } from "../src/hybrid-temporal.ts";
-import type { SignalSources } from "../src/hybrid-variant.ts";
+import type { SignalSources } from "../src/hybrid-program.ts";
 import { regionCapacity, ViewParams } from "../src/hybrid-view.ts";
 
 test("bounded lighting records both old and new volumes and handles stable traversal", () => {

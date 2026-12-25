@@ -1,9 +1,8 @@
-import { failureDetail } from "./three-compat.ts";
 import * as THREE from "three/webgpu";
 import { vec4 } from "three/tsl";
 import type { ReflectionInput } from "./hybrid-receiver.ts";
 import type { HitModel } from "./hybrid-models.ts";
-import type { HybridStats, RasterReason } from "./hybrid.ts";
+import type { HybridStats, RasterReason } from "./hybrid-options.ts";
 import { drawSections, transmits, type Surface } from "./hybrid-sections.ts";
 import { drawInstances } from "./hybrid-attributes.ts";
 import type { CompiledNodeMaterial } from "./types.ts";
@@ -106,12 +105,6 @@ function action(reason: string) {
   if (reason === "node" || reason === "node-fallback")
     return "查看缺失输入。可用 rayTraced(raster, traced) 为该节点提供只依赖命中点的分支。";
   return "当前绘制保留光栅结果。请检查对应的视图、几何或材质设置。";
-}
-
-// Keep one bounded, single-line cause in reports even if a third-party
-// shader builder throws the full source text or a non-Error value.
-export function failureMessage(stage: string, cause: unknown): string {
-  return stage + ": " + failureDetail(cause);
 }
 
 export function problem(reason: string, slot?: string, needs?: string[]): HybridIssue {

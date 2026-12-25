@@ -5,7 +5,8 @@ import { context, Discard, float, Fn, lights, mrt, normalView, output, pass, pos
   screenUV, texture, uniform, uv, vec2, vec3, vec4, wgsl, wgslFn } from "three/tsl";
 import { compileHybridView, enableHybridRayTracing, HybridRenderer, HybridViews } from "@threert/three/hybrid";
 import { hasBeautyOutput, isRayTracingView } from "../src/hybrid-views.ts";
-import { VisibilityPipelines, type Entry } from "../src/hybrid-pipelines.ts";
+import { VisibilityPipelines } from "../src/hybrid-pipelines.ts";
+import type { Entry } from "../src/hybrid-program.ts";
 import { MaterialLights } from "../src/hybrid-lights.ts";
 import { materialIssue, rayCutout, cutout } from "../src/hybrid-sections.ts";
 import { HitTextures } from "../src/hybrid-surface.ts";

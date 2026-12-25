@@ -1,5 +1,5 @@
 import { planRayGrid } from "../src/hybrid-options.ts";
-import type { ViewProgram } from "../src/hybrid-variant.ts";
+import type { ViewProgram } from "../src/hybrid-program.ts";
 import { viewShaders } from "../src/hybrid-view-shaders.ts";
 
 const shadows: ViewProgram = {

@@ -40,16 +40,16 @@ export {
 export { retainShadowSources } from "./hybrid-source.ts";
 export { reflectionDebugViews, type ReflectionDebugView, type ReflectionDebugImage } from "./hybrid-reflection-debug.ts";
 export type { ReflectionInput } from "./hybrid-receiver.ts";
-export type { ReflectionMode } from "./hybrid-reflections.ts";
 export type { ReflectionCounters, SamplingCounters } from "./hybrid-counters.ts";
-export type { RaySampling } from "./hybrid-sampling.ts";
 export {
   rayTracingOptions,
   type RayTracingQuality,
   type HybridOptions,
   type HybridStats,
   type RasterReason,
+  type RaySampling,
   type RayTracingOptions,
+  type ReflectionMode,
 } from "./hybrid-options.ts";
 
 type CompileArgs = Parameters<THREE.WebGPURenderer["compileAsync"]>;

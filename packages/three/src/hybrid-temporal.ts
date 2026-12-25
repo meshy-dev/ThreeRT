@@ -7,13 +7,12 @@ import { SignalAge, SignalHistory } from "./hybrid-history-filter.ts";
 import { SkyHistory, skyMotionWGSL } from "./hybrid-sky-motion.ts";
 import { directPlan, type FramePlan } from "./hybrid-frame-plan.ts";
 import type { Handle, RenderGraph, Resources } from "./hybrid-graph.ts";
-import type { Batch } from "./hybrid-pipelines.ts";
 import type { Kernel } from "./hybrid-shader.ts";
 import { LightRegions, regionWGSL } from "./hybrid-relight.ts";
 import { LightHistory } from "./hybrid-light-history.ts";
 import { MotionTable } from "./hybrid-motion.ts";
 import { pixelsWGSL } from "./hybrid-pixels.ts";
-import type { SignalSources, ViewProgram } from "./hybrid-variant.ts";
+import type { SignalSources, ViewProgram, Batch } from "./hybrid-program.ts";
 import type { ViewParams } from "./hybrid-view.ts";
 
 // Read history only from the surface visible at the reprojected point.

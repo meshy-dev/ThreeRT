@@ -1,7 +1,7 @@
 import type * as THREE from "three/webgpu";
 import { Fn, cameraNear, float, ivec2, positionView, screenCoordinate, textureLoad, vec2, vec3, vec4 } from "three/tsl";
 import { pixelsWGSL } from "./hybrid-pixels.ts";
-import type { ViewProgram } from "./hybrid-variant.ts";
+import type { ViewProgram } from "./hybrid-program.ts";
 
 // A second depth buffer keeps alpha-blended geometry out of the opaque
 // motion history and the screen-space shadow mask.

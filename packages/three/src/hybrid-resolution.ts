@@ -1,3 +1,4 @@
+import type { ViewTiming } from "./three-compat.ts";
 import type { HybridOptions, HybridStats } from "./hybrid-options.ts";
 
 /** A scale is a ratio of lengths. The pixel ceiling is relative to this
@@ -82,16 +83,6 @@ export class ViewBudget {
     } else return;
     this.changed();
   }
-}
-
-// Device time is the sum of actual queue batches. A pair of JS submits
-// cannot distinguish GPU work from the time the CPU spends recording it.
-export interface ViewTiming {
-  /** A nested sample returns null. False means timing is unavailable. */
-  begin(): boolean | null;
-  end(): void;
-  /** null while pending, zero for an incomplete sample, negative on failure. */
-  readMs(): number | null;
 }
 
 export class ViewTimer {

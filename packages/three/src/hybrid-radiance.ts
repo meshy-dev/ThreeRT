@@ -6,7 +6,7 @@ import type { HybridStats } from "./hybrid-options.ts";
 import { pixelsWGSL } from "./hybrid-pixels.ts";
 import { tally } from "./hybrid-sampling.ts";
 import type { Kernel } from "./hybrid-shader.ts";
-import type { ViewProgram } from "./hybrid-variant.ts";
+import type { ViewProgram } from "./hybrid-program.ts";
 
 // Volume textures end at 68. The vertex motion texture occupies 72.
 

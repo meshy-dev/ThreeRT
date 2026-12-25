@@ -1,6 +1,5 @@
 import * as T from "three/webgpu";
-import { invalidatePassSamples } from "./three-compat.ts";
-import { failureMessage } from "./hybrid-diagnostics.ts";
+import { invalidatePassSamples, failureMessage } from "./three-compat.ts";
 
 type Target = NonNullable<ReturnType<T.WebGPURenderer["getRenderTarget"]>>;
 type View = { target: Target; scene: T.Object3D; camera: T.Camera };

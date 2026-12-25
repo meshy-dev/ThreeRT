@@ -2,7 +2,7 @@
 import { frameBytes, headerBytes, maxBinHits, rayBytes, shadeWidth } from "./hybrid-hit-queue-wgsl.ts";
 import type { RenderGraph, Resources } from "./hybrid-graph.ts";
 import type { HybridStats } from "./hybrid-options.ts";
-import type { HitBatch } from "./hybrid-pipelines.ts";
+import type { HitBatch } from "./hybrid-program.ts";
 
 // Budget all six buffers for the worst case (every sample hits). A smaller
 // queue changes only the tiling. It cannot change the sampling sequence.

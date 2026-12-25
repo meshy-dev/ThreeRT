@@ -1,5 +1,6 @@
 import * as T from "three/webgpu";
-import { emitterCapacity, type EmitterFeedback, type EmitterShape } from "./hybrid-emitter-feedback.ts";
+import type { EmitterFeedback, EmitterShape } from "./hybrid-emitter-feedback.ts";
+import { emitterCapacity } from "./hybrid-view.ts";
 import type { ViewParams } from "./hybrid-view.ts";
 
 // Direction proposals only. A rejected or omitted source remains visible

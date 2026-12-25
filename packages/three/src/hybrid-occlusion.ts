@@ -1,18 +1,13 @@
 /// <reference types="@webgpu/types" />
-import type * as THREE from "three/webgpu";
 import { raysWGSL, shadowMaskWGSL, traceQuery } from "./hybrid-alpha.ts";
 import { counterWGSL } from "./hybrid-counters.ts";
 import { cellTraces, cellWGSL, coverageWGSL } from "./hybrid-coverage.ts";
-import { gradientWGSL } from "./hybrid-environment.ts";
-import type { Handle, RenderGraph } from "./hybrid-graph.ts";
+import { skyMapWGSL } from "./hybrid-environment.ts";
 import { historyWGSL } from "./hybrid-history-filter.ts";
 import { pixelsWGSL } from "./hybrid-pixels.ts";
 import { rayBudget, tally } from "./hybrid-sampling.ts";
-import { Shader } from "./hybrid-shader.ts";
 import { rayOriginWGSL } from "./hybrid-shadows.ts";
-import type { ViewProgram } from "./hybrid-variant.ts";
-
-const SKY_WIDTH = 64, SKY_HEIGHT = 32;
+import type { ViewProgram } from "./hybrid-program.ts";
 
 // The part of the hemisphere above a point that is open, up to the radius of the occlusion.
 const ambientWGSL = (query: string) => /* wgsl */ `
@@ -97,17 +92,9 @@ fn occlusionPixel(cell: vec2i, size: vec2u) -> vec2i {
   return min(cell * 4 + offset, vec2i(size) - 1);
 }
 `;
-// The sky and the rays that the interleaved light leaves to its filters.
+// The rays that the interleaved light leaves to its filters.
 const sparseLightWGSL = /* wgsl */ `
-@group(0) var skyMap: texture_2d<f32>;
-${gradientWGSL}
-fn skyAt(d: vec3f) -> vec3f {
-  let l = params.environmentRotation * d;
-  let uv = vec2f(atan2(l.z, l.x) / (2.0 * PI) + 0.5, asin(clamp(l.y, -1.0, 1.0)) / PI + 0.5);
-  let texel = min(vec2i(uv * vec2f(${SKY_WIDTH}.0, ${SKY_HEIGHT}.0)), vec2i(${SKY_WIDTH - 1}, ${SKY_HEIGHT - 1}));
-  return textureLoad(skyMap, texel, 0).rgb * skyMultiplier(d) * params.environmentIntensity;
-}
-
+${skyMapWGSL}
 // The ray's direction and whether it got away, in the 24 bits a float32 holds exactly. Below zero is no sample.
 fn packRay(d: vec3f, open: bool) -> f32 {
   let o = d.xy / (abs(d.x) + abs(d.y) + abs(d.z));
@@ -329,55 +316,3 @@ fn blend(p: vec2i, q: vec2i, size: vec2u, motion: vec4f) -> vec4f {
 }
 `,
 });
-
-// Averages of the environment map, large enough for a cosine lobe and small
-// enough that one ray's texel stands for its surroundings.
-const reduction = new Shader("ThreeRT sky", /* wgsl */ `
-@group(0) var source: texture_2d<f32>;
-@group(0) var target_: texture_storage_2d<rgba16float, write>;
-@compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3u) {
-  let size = vec2f(textureDimensions(source));
-  var sum = vec3f(0);
-  for (var y = 0u; y < 8u; y++) {
-    for (var x = 0u; x < 8u; x++) {
-      let uv = (vec2f(id.xy) + (vec2f(f32(x), f32(y)) + 0.5) / 8.0) / vec2f(${SKY_WIDTH}.0, ${SKY_HEIGHT}.0);
-      sum += min(textureLoad(source, vec2i(uv * size), 0).rgb, vec3f(100.0));
-    }
-  }
-  textureStore(target_, id.xy, vec4f(sum / 64.0, 1));
-}
-`);
-
-export class SkyMap {
-  private readonly device: GPUDevice;
-  private source?: GPUTexture;
-  private version = -1;
-  private map?: GPUTexture;
-
-  constructor(device: GPUDevice) { this.device = device; }
-
-  /** An environment this can read: an equirectangular map. */
-  static accepts(env: THREE.Texture | null | undefined, equirect: readonly number[]) {
-    return !!env && !(env as THREE.CubeTexture).isCubeTexture && equirect.includes(env.mapping);
-  }
-
-  record(graph: RenderGraph, env: THREE.Texture, source: Handle<GPUTexture>) {
-    const { device } = this;
-    this.map ??= device.createTexture({
-      label: "ThreeRT sky", size: [SKY_WIDTH, SKY_HEIGHT], format: "rgba16float",
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
-    });
-    const map = graph.import("sky", this.map);
-    if (this.source === source.resource && this.version === env.version) return map;
-    this.source = source.resource;
-    this.version = env.version;
-    graph.addDispatch(reduction.kernel("main"), { source, target_: map }, SKY_WIDTH / 8, SKY_HEIGHT / 8);
-    return map;
-  }
-
-  dispose() {
-    this.map?.destroy();
-    this.map = this.source = undefined;
-  }
-}

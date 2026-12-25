@@ -1,7 +1,8 @@
 import { reflectionMoments } from "./hybrid-reflection-filter.ts";
 import { Shader, type Bindable } from "./hybrid-shader.ts";
 import { struct, u32 } from "./hybrid-struct.ts";
-import { adaptiveWGSL, interleavedPhaseWGSL, type RaySampling } from "./hybrid-sampling.ts";
+import { adaptiveWGSL, interleavedPhaseWGSL } from "./hybrid-sampling.ts";
+import type { RaySampling } from "./hybrid-options.ts";
 
 export const reflectionDebugViews = [
   "motion", "hit-distance", "roughness", "history-age", "confidence",

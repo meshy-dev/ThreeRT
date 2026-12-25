@@ -1,13 +1,13 @@
 // What the passes of a view know about its frame. Each part of the pipeline fills in its own fields before the upload.
 import * as THREE from "three/webgpu";
 import { depthTransform } from "./hybrid-depth.ts";
-import { emitterCapacity } from "./hybrid-emitter-feedback.ts";
 import { clamp, occlusionSamples, type HybridOptions } from "./hybrid-options.ts";
 import { array, f32, mat3x3f, mat4x4f, struct, u32, vec2f, vec3f, vec4f, vec4u, type View } from "./hybrid-struct.ts";
 
 export const regionCapacity = 16;
 export const volumeCapacity = 8;
 export const shadowLightCapacity = 11;
+export const emitterCapacity = 16;
 
 export const Light = struct("Light", {
   /** Of a local light. A distant one has the direction towards it. */

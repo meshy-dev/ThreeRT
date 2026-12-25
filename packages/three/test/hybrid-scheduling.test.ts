@@ -9,7 +9,7 @@ import { HitQueue, planTiles, rayCapacity } from "../src/hybrid-hit-queue.ts";
 import { frameBytes, headerBytes, maxBinHits, rayBytes, shadeWidth } from "../src/hybrid-hit-queue-wgsl.ts";
 import { inputsWGSL, surfaceMapMask } from "../src/hybrid-inputs.ts";
 import { checkHybridOptions, emptyStats } from "../src/hybrid-options.ts";
-import type { HitBatch } from "../src/hybrid-pipelines.ts";
+import type { HitBatch } from "../src/hybrid-program.ts";
 import { SurfacePrograms } from "../src/hybrid-programs.ts";
 import { Shader } from "../src/hybrid-shader.ts";
 import { compileNodeMaterial } from "../src/tsl.ts";

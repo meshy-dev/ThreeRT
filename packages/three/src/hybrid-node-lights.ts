@@ -1,8 +1,7 @@
 import * as T from "three/webgpu";
 import { cameraViewMatrix, cameraWorldMatrix, lights, positionWorld, vec4 } from "three/tsl";
 import { compileNodeMaterial, type TSLMaterial } from "./tsl.ts";
-import { registeredLightNode, type Analytic, type Registered } from "./three-compat.ts";
-import { failureMessage } from "./hybrid-diagnostics.ts";
+import { registeredLightNode, type Analytic, type Registered, failureMessage } from "./three-compat.ts";
 import type { NodeMaterialFrame } from "./types.ts";
 
 type Term = { direct: boolean; program: TSLMaterial };

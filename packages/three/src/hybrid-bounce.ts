@@ -1,18 +1,19 @@
 // One secondary material table, indexed by stable TLAS slots. Shared shader
 // types, tangent normals and BSDF math come from the native GPU library.
 import * as THREE from "three/webgpu";
-import { SkyMap } from "./hybrid-occlusion.ts";
+import { SkyMap } from "./hybrid-environment.ts";
 import { compileNodeMaterial, type TSLMaterial } from "./tsl.ts";
 import { directLighting, hitModel, modelMap, modelMapNames, modelProperties, type HitModel } from "./hybrid-models.ts";
 import type { NodeMaterialFrame } from "./types.ts";
-import { reflectionWGSL, type ReflectionMode } from "./hybrid-reflections.ts";
+import { reflectionWGSL } from "./hybrid-reflections.ts";
+import type { ReflectionMode } from "./hybrid-options.ts";
 import { pathsWGSL, shadeWGSL, tablesWGSL, type PathLayout } from "./hybrid-paths.ts";
-import type { PathUse } from "./hybrid-variant.ts";
+import type { PathUse } from "./hybrid-program.ts";
 import type { Decal } from "./hybrid-decals.ts";
 import { customBlendCode } from "./hybrid-blend.ts";
 import { coverageWGSL } from "./hybrid-alpha.ts";
 import { transmits, nodeCoverage, cutout as hasCutout, type BlendLayer } from "./hybrid-sections.ts";
-import { failureMessage, problem, type HybridDraw, type HybridInspector, type HybridIssue } from "./hybrid-diagnostics.ts";
+import { problem, type HybridDraw, type HybridInspector, type HybridIssue } from "./hybrid-diagnostics.ts";
 import { physicalMaps, physicalProperties, propertyFloats, spectral, storeVec4 } from "./hybrid-physical.ts";
 import { HitAttributes, drawInstances, resolver, inputShape, type Dependency } from "./hybrid-attributes.ts";
 import { SurfaceDispatch, SurfacePrograms } from "./hybrid-programs.ts";
@@ -26,9 +27,10 @@ import type { ParticleBatch } from "./hybrid-particles.ts";
 import { HitNormals } from "./hybrid-normals.ts";
 import type { EmissionHistory } from "./hybrid-light-history.ts";
 import { LightWriter, MaterialLights, ShadowLayers, type LightResult } from "./hybrid-lights.ts";
-import { attributeBuffer } from "./three-compat.ts";
+import { attributeBuffer, failureMessage } from "./three-compat.ts";
 import { LightingSelection, RegisteredLights } from "./hybrid-node-lights.ts";
-import { HitTextures, HitCorners, Rows } from "./hybrid-surface.ts";
+import { HitTextures, HitCorners } from "./hybrid-surface.ts";
+import { Rows } from "./hybrid-rows.ts";
 
 type Surface = THREE.MeshPhysicalNodeMaterial;
 type Program = {

@@ -6,7 +6,7 @@ import { probeLookupWGSL } from "./hybrid-probes.ts";
 import { limitRadianceWGSL } from "./hybrid-receiver-rays.ts";
 import { lightRangeWGSL } from "./hybrid-reflection-filter.ts";
 import { shadowRegionWGSL } from "./hybrid-shadows.ts";
-import type { ViewProgram } from "./hybrid-variant.ts";
+import type { ViewProgram } from "./hybrid-program.ts";
 import { shadowLightCapacity } from "./hybrid-view.ts";
 
 /** Expands the rays of a grid to the pixels, along the surfaces they were traced on. */

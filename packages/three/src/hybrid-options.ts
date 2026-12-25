@@ -1,10 +1,14 @@
 /// <reference types="@webgpu/types" />
-import type { Upscaler } from "./hybrid-reconstruction.ts";
 import { qualityProfiles, qualitySamples, type RayTracingQuality } from "./hybrid-quality.ts";
-import type { PipelineSource } from "./hybrid-pipelines.ts";
 import { hybridSettingError, hybridSettingKeys } from "./hybrid-settings.ts";
-import type { ReflectionMode } from "./hybrid-reflections.ts";
-import type { RaySampling } from "./hybrid-sampling.ts";
+
+export type PipelineSource = "render" | "compileAsync" | "cache";
+export type ReflectionMode = "hardware" | "screen-first" | "hit-reuse";
+export type Upscaler = "off" | "auto" | "temporal" | "fsr" | "dlss" | "metalfx";
+/** Reconstructs the picture and removes its noise in one go. */
+export type JointDenoiser = "dlss-rr" | "metalfx-denoised";
+/** Both share one sequence. Adaptive treats the configured sample counts as ceilings for each effect. */
+export type RaySampling = "sobol" | "adaptive";
 
 export interface HybridOptions {
   /** Reuse native render bundles for rigid opaque G-buffer draws when supported. */
@@ -84,7 +88,7 @@ export interface HybridOptions {
    * equirectangular scene.environment. Ignored with globalIllumination, which is exact. Default false. */
   interleavedGI?: boolean;
   /** Temporal adds per-instance motion, disocclusion rejection and history clamping. */
-  denoiser?: "off" | "spatial" | "temporal" | "auto" | "oidn" | "dlss-rr" | "metalfx-denoised";
+  denoiser?: "off" | "spatial" | "temporal" | "auto" | "oidn" | JointDenoiser;
   /** Reconstruct the HDR frame before post processing. Explicit OIDN is offline only. */
   upscaler?: Upscaler;
   /** Render resolution relative to display when using a reconstruction method. */
@@ -295,7 +299,7 @@ export interface HybridStats {
   volumes: number;
   skippedVolumes: number;
   denoiser: Exclude<NonNullable<HybridOptions["denoiser"]>, "auto">;
-  upscaler: Exclude<Upscaler, "auto"> | "dlss-rr" | "metalfx-denoised";
+  upscaler: Exclude<Upscaler, "auto"> | JointDenoiser;
   /** Provider version reported by the active SDK context. */
   upscalerVersion: string | null;
   reconstructionFallback: string | null;

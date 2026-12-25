@@ -1,69 +1,16 @@
 /// <reference types="@webgpu/types" />
 
-import type { RadianceEntry } from "./hybrid-radiance.ts";
-import type { ProbeEntry } from "./hybrid-probes.ts";
+import type { PipelineSource } from "./hybrid-options.ts";
+import { passLabels, type Batch, type Entry } from "./hybrid-program.ts";
 import { Shader, type Kernel } from "./hybrid-shader.ts";
 import type { EffectShader } from "./hybrid-view-shaders.ts";
 import type { RayScene } from "./three-compat.ts";
 
-export type PipelineSource = "render" | "compileAsync" | "cache";
-export const hitEntries = ["traceHits", "hitOffsets", "groupHits", "shadeHits"] as const;
-type HitEntry = typeof hitEntries[number];
-type ViewEntry = "traceShadows" | "traceOcclusion" | "filterReflections" | "resolve" | "reproject" | "accumulateShadows" | "accumulateDiffuse" | "accumulateReflections" | "indirectLight" | RadianceEntry | ProbeEntry | "occlude" | "widenRows" | "widenColumns" | "testCutouts" | "thinHorizontal" | "thinVertical";
-export type Entry = HitEntry | ViewEntry;
 type Source = () => EffectShader[];
 
-export type HitBatch = Record<HitEntry | "indirectLight", Kernel>;
-export type Batch = Partial<Record<ViewEntry, Kernel>> & { traceShadows: Kernel } &
-  (HitBatch | { traceHits?: undefined });
 /** The passes of a view, and the shaders they come from by their text. */
 interface Program { batch: Batch; shaders: Map<string, Shader> }
 type Job = { key: string; promise: Promise<void>; result?: Program };
-const labels: Record<Entry, string> = {
-  traceShadows: "shadows",
-  traceOcclusion: "occlusion",
-  resolve: "resolve",
-  reproject: "reproject",
-  accumulateShadows: "shadow history",
-  accumulateDiffuse: "diffuse history",
-  accumulateReflections: "reflection history",
-  filterReflections: "reflection denoise",
-  traceHits: "trace hits",
-  hitOffsets: "hit offsets",
-  groupHits: "group hits",
-  shadeHits: "shade hits",
-  indirectLight: "indirect light",
-  resolveRadiance: "radiance resolve",
-  chooseCells: "radiance choice",
-  gatherLight: "radiance rays",
-  shareRows: "radiance rows",
-  shareColumns: "radiance columns",
-  placeProbes: "probe places",
-  markProbes: "probe gaps",
-  spawnProbes: "added probes",
-  settleProbes: "probe count",
-  surveyProbes: "probe lobes",
-  markWorld: "world probe places",
-  keepWorld: "kept world probes",
-  seatWorld: "new world probes",
-  rankWorld: "world probe budget",
-  pickWorld: "world probe turns",
-  spreadWorld: "world probe lobes",
-  splitWorld: "world probe tiles",
-  traceWorld: "world probe rays",
-  filterWorld: "world probe filter",
-  traceProbes: "probe rays",
-  filterProbes0: "probe filter 1",
-  filterProbes1: "probe filter 2",
-  filterProbes2: "probe filter 3",
-  sumProbes: "probe irradiance",
-  occlude: "ambient occlusion",
-  widenRows: "light rows",
-  widenColumns: "light columns",
-  testCutouts: "cutouts",
-  thinHorizontal: "thin reflection horizontal",
-  thinVertical: "thin reflection vertical",
-};
 
 // A transient effect or alternate view can disappear and reappear. Keep a
 // small set of recent variants in addition to a pending explicit compile.
@@ -88,7 +35,7 @@ export class VisibilityPipelines {
     for (const { label, code, entries } of effects) {
       const shader = ready.map(program => program?.shaders.get(code)).find(Boolean) ?? new Shader(label, code);
       shaders.set(code, shader);
-      for (const name of entries) batch[name] = shader.kernel(name, "ThreeRT " + labels[name]);
+      for (const name of entries) batch[name] = shader.kernel(name, "ThreeRT " + passLabels[name]);
     }
     return { batch: batch as Batch, shaders };
   }
