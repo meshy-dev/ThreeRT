@@ -37,9 +37,14 @@ async function main() {
     return (x: number, y: number) => T.DataUtils.fromHalfFloat(pixels[(y * stride + x) * 4 + 1]!);
   };
   const pass = createHybridPass(renderer, { shadows: false, aoSamples: 0, diffuseSamples: 1, reflectionSamples: 1, denoiser: "off", upscaler: "off" });
+  // A thin bar in front of the glass parts it in two. Only the camera sees it, the glass looks through its back.
+  const bar = new T.Mesh(new T.PlaneGeometry(0.02, 3), new T.MeshBasicMaterial({ color: 0x333333 }));
+  bar.position.set(0.24, 0, 0.004);
+  scene.add(bar);
   // Straight on, and turned so that its edges cross the rows of pixels.
-  for (const turn of [0, 0.06]) {
+  for (const [turn, parted] of [[0, false], [0.06, false], [0, true]] as const) {
     pane.rotation.z = turn;
+    bar.visible = parted;
     for (let i = 0; i < 3; i++) {
       await next();
       renderer.setRenderTarget(target);
@@ -52,7 +57,7 @@ async function main() {
     // How far a pixel is from the middle between those some way to each side.
     for (let y = 40; y < size - 40; y += 3) for (let x = 40; x < size - 40; x++) {
       // The post and the rail have edges of their own.
-      if (Math.abs(x - 93) < 40 || Math.abs(y - 414) < 40) continue;
+      if (Math.abs(x - 93) < 40 || Math.abs(y - 414) < 40 || (parted && Math.abs(x - 338) < 24)) continue;
       const v = light(x, y);
       sum += v;
       count++;
@@ -60,7 +65,7 @@ async function main() {
         worst = Math.max(worst, Math.abs(light(x - dx, y - dy) + light(x + dx, y + dy) - 2 * v) / (2 * v));
       }
     }
-    console.log("rough glass", turn, "mean", (sum / count).toFixed(4), "unevenness", (100 * worst).toFixed(2) + "%");
+    console.log("rough glass", turn, parted ? "parted" : "whole", "mean", (sum / count).toFixed(4), "unevenness", (100 * worst).toFixed(2) + "%");
     if (sum / count < 0.1 || worst > 0.03) throw Error("stripes on rough glass");
   }
   console.log("rough glass checks passed");

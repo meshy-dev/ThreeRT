@@ -103,7 +103,8 @@ fn filterThin(cell: vec2i, axis: vec2i, last: bool) {
         let near = max(0.0,facet(c,q,c.range)/(alpha*f32(k+cells))-bend)*c.range;
         for (var i=1; i<=cells; i++) {
           let tap = textureLoad(thinInput,cell+axis*side*(k+i),0);
-          if (tap.a<=0.0) { continue; }
+          // A bar in front of the pane can be thinner than the step.
+          if (tap.a<=0.0) { cells = 0; break; }
           let step = bend+near/tap.a;
           let hit = vec4f(tap.rgb,1.0/tap.a);
           let inner = max(covered,within((f32(k+i)-0.5)*step));
