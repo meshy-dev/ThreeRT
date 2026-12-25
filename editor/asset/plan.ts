@@ -279,6 +279,8 @@ export function slidersFor(steps: Step[], before: Step[], plan: Plan, unknown: s
   // After a split the old step has only lost copies. Its sliders would now change the others.
   const settings = ({ on, except, ...step }: Step) => JSON.stringify(step);
   const old = new Map(before.map(s => [s.id, settings(s)])), fresh = steps.filter(s => old.get(s.id) !== settings(s));
+  // Without a name a slider goes by its place in the plan, which counts the new steps and not those that change as well.
+  const added = plan.add?.length ? steps.slice(-plan.add.length) : fresh;
   const out: Slider[] = [];
   const add = (s: Step | undefined, param: string | undefined, label?: string) => {
     const p = s && param ? OPERATIONS[s.op].params[param] : undefined;
@@ -286,7 +288,7 @@ export function slidersFor(steps: Step[], before: Step[], plan: Plan, unknown: s
     if (!out.some(o => o.step === s.id && o.param === param)) out.push({ step: s.id, param, label: label?.slice(0, 40) || sliderName(s, param), ...(p.near ? { mid: s.values[param] as number } : {}) });
   };
   for (const s of plan.sliders ?? []) {
-    const step = fresh.find(f => f.id === s.step) ?? fresh.find(f => f.op === s.step) ?? fresh[Number(s.step) - 1];
+    const step = fresh.find(f => f.id === s.step) ?? fresh.find(f => f.op === s.step) ?? added[Number(s.step) - 1];
     if (OPERATIONS[step?.op]?.params[s.param!]?.kind !== "number") unknown.push(`There is no number ${JSON.stringify(s.param)} in a new or changed step ${JSON.stringify(s.step)}, so it gets no slider.`);
     else if (out.length >= 5 && !out.some(o => o.step === step.id && o.param === s.param)) unknown.push(`An edit has 5 sliders at most, so ${step.id}.${s.param} gets none.`);
     add(step, s.param, s.label);

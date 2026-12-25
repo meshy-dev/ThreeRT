@@ -563,3 +563,9 @@ test("subdivided bone weights still add up to one in an exported GLB", () => {
   const saved = weights(loadModel(saveModel(bytes, before, after)));
   for (let i = 0; i < saved.length; i += 4) near(saved[i] + saved[i + 1] + saved[i + 2] + saved[i + 3], 1, 1e-6, "weight");
 });
+
+test("a slider named by its number belongs to a new step, also when another one changes in the same plan", () => {
+  const before = applyPlan([], { add: [{ op: "scale", part: "Box", height: 2 }] }, ["Box", "Lid"]);
+  const plan: Plan = { change: [{ step: "scale1", height: 1.5 }], add: [{ op: "scale", part: "Lid", height: 3 }], sliders: [{ step: "1", param: "height", label: "Lid height" }] };
+  for (const [on, step] of [[undefined, "scale2"], [["crate#2"], "scale3"]] as const) assert.equal(slidersFor(applyPlan(before, plan, ["Box", "Lid"], { on: on && [...on] }), before, plan)[0].step, step);
+});
