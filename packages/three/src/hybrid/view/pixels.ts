@@ -39,10 +39,10 @@ fn pack(v: vec4f) -> vec2u { return vec2u(pack2x16float(v.xy), pack2x16float(v.z
 // The light of a ray that finds a small lamp by chance is far above that of its neighbours, and shows as a spark. The
 // limits on it are multiples of white on the screen, so that they do not depend on the unit of the lamps.
 const BRIGHTEST_RAY = 40.0;
-// The gain is that of the last metered frame. Half floats hold no more than 65504.
+// The gain is that of the last metered frame. Half floats hold up to 65504, also for a hemisphere of such light.
 fn onScreen(bright: f32) -> f32 {
   let gain = unpack2x16float(params.meteredExposure.x).x;
-  return min(bright / (params.exposure * select(1.0, gain, gain > 0.0)), 65504.0);
+  return min(bright / (params.exposure * select(1.0, gain, gain > 0.0)), 65504.0 / PI);
 }
 fn limitLight(light: vec3f, ceiling: f32) -> vec3f {
   let peak = max(light.r, max(light.g, light.b));

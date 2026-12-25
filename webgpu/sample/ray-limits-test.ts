@@ -33,6 +33,11 @@ async function main() {
     add(ball, material, 1.5 * (i - 1) + 0.35, 0.5, 0);
     return material;
   });
+  // Light from all sides, for the last check only.
+  const dome = new T.Mesh(new T.SphereGeometry(20, 32, 16), new T.MeshStandardMaterial({ color: 0, emissive: 0xffffff, side: T.BackSide }));
+  dome.visible = false;
+  scene.add(dome);
+  glows.push(dome.material);
 
   const picture = async (options: HybridOptions, unit: number) => {
     // Four times white, before the exposure.
@@ -66,6 +71,19 @@ async function main() {
     console.log("ray limits", name, (100 * difference / sum).toFixed(2) + "%");
     if (!(sum > 0.01 * small.length)) throw new Error("no light in the picture with " + name);
     if (!(difference < 0.02 * sum)) throw new Error("the unit of the lamps changes the picture with " + name);
+  }
+  // Light near the most that a half float holds loses a part to the limit. It must not overflow when a hemisphere of it
+  // adds up, which leaves the matte floor black.
+  dome.visible = true;
+  const floor = (light: Float32Array) => {
+    let sum = 0;
+    for (let y = 230; y < 280; y++) for (let x = 330; x < 440; x++) sum += light[3 * (y * width + x)]! / (50 * 110);
+    return sum;
+  };
+  for (const [name, options] of modes) {
+    const expected = floor(await picture(options, 1)), value = floor(await picture(options, 8192));
+    console.log("ray limits", name, "at the end of the range", value.toFixed(3), "/", expected.toFixed(3));
+    if (!(value > 0.5 * expected)) throw new Error("the light overflows with " + name);
   }
   console.log("ray limit checks passed");
   __native.sys.exit(0);
