@@ -161,6 +161,14 @@ test("an image has the picture its attribute names, however that was written", a
   await decoded;
   assert.deepEqual([state(image), heard], [[true, 0, 0], ["load", "error"]]);
 
+  for (const change of [() => image.removeAttribute("src"), () => { image.src = "data:other"; }]) {
+    image.src = "data:slow";
+    const waiting = [image.decode(), image.decode()];
+    change();
+    for (const one of waiting) await assert.rejects(one, { name: "EncodingError" }, "a picture that is given up");
+  }
+  asked.length = 3;
+
   // The view shows what is in markup. Here it is loaded once something asks.
   doc.body.innerHTML = "<img src=data:d>";
   const shown = doc.body.firstChild;

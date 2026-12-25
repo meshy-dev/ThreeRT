@@ -579,10 +579,23 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
   // The picture of an image in this realm, `null` while it is on its way. Its attribute says which, however it was
   // written. The view loads for itself what is on the page, so here one that is in markup waits until something asks.
   const pictures=new WeakMap<object,{id:number;width:number;height:number}|null>();
+  // Who has asked to be told of the picture that is on its way. When another takes its place it does not come any more.
+  const decoding=new WeakMap<object,(()=>void)[]>();
+  const settle=(el:object)=>{
+    const asked=decoding.get(el);
+    decoding.delete(el);
+    asked?.forEach(tell=>tell());
+  };
   const load=(el:any)=>{
     const old=pictures.get(el)?.id??0,src=el.getAttribute('src');
     if(src===null)pictures.delete(el);else pictures.set(el,null);
+    settle(el);
     surfaces.loadImage?.(el,src,old);
+  };
+  const arrived=(el:any,event:string,id=0,width=0,height=0)=>{
+    pictures.set(el,{id,width,height});
+    settle(el);
+    el.dispatchEvent(new Event(event));
   };
   const picture=(el:any)=>{
     if(!pictures.has(el)&&el.getAttribute('src'))load(el);
@@ -597,8 +610,8 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     }});
   }
   set(ip,'_imageId',{get(){return picture(this)?.id??0;}});
-  ip._loaded=function(id:number,width:number,height:number){pictures.set(this,{id,width,height});this.dispatchEvent(new Event('load'));};
-  ip._failed=function(){pictures.set(this,{id:0,width:0,height:0});this.dispatchEvent(new Event('error'));};
+  ip._loaded=function(id:number,width:number,height:number){arrived(this,'load',id,width,height);};
+  ip._failed=function(){arrived(this,'error');};
   set(ip,'complete',{get(){return !this.getAttribute('src')||picture(this)!==null;}});
   for(const side of ['width','height'] as const){
     const natural=side==='width'?'naturalWidth':'naturalHeight';
@@ -611,9 +624,9 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     },set:said.set});
   }
   ip.decode=function(){return new Promise<void>((res,rej)=>{
-    const done=()=>picture(this)?.id?res():rej(new DOMException('The source image cannot be decoded.','EncodingError'));
-    if(this.complete)return done();
-    for(const type of ['load','error'])this.addEventListener(type,done,{once:true});
+    const tell=()=>pictures.get(this)?.id?res():rej(new DOMException('The source image cannot be decoded.','EncodingError'));
+    if(this.complete)tell();
+    else decoding.set(this,[...decoding.get(this)??[],tell]);
   });};
   g.Image=function(w?:number,h?:number){const im=doc.createElement('img');if(w!==undefined)im.width=w;if(h!==undefined)im.height=h;return im;};
   g.Image.prototype=ip;
