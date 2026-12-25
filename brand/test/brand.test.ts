@@ -48,10 +48,11 @@ test("a turn begins and ends at rest, a third of the way round", () => {
 test("another repository: its copies are written, checked, and a hand-drawn one is reported", () => {
   const dir = mkdtempSync(join(tmpdir(), "brand-")), sync = (...more: string[]) => spawnSync("node", [join(ROOT, "brand/sync.ts"), dir, ...more], { encoding: "utf8" });
   execFileSync("git", ["init", "-q"], { cwd: dir });
-  writeFileSync(join(dir, "brand.json"), JSON.stringify({ files: { "public/icon.svg": "favicon.svg" } }));
+  writeFileSync(join(dir, "brand.json"), JSON.stringify({ files: { "public/icon.svg": "favicon.svg", "Shape.swift": "macos/ThreeRT/MarkShape.swift" } }));
   assert.equal(sync("--check").status, 1);
   assert.equal(sync().status, 0);
   assert.equal(readFileSync(join(dir, "public/icon.svg"), "utf8"), draw.markSmall());
+  assert.equal(readFileSync(join(dir, "Shape.swift"), "utf8"), readFileSync(join(ROOT, "macos/ThreeRT/MarkShape.swift"), "utf8"));
   assert.equal(sync("--check").status, 0);
   writeFileSync(join(dir, "logo.html"), draw.markSmall());
   const found = sync("--check");

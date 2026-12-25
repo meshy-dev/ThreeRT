@@ -26,10 +26,11 @@ Do not copy the path into another file: `npm test` looks for its numbers in the 
 
 ## Other repositories
 
-A repository that shows the mark lists its copies in a `brand.json` at its root:
+A repository that shows the mark lists its copies in a `brand.json` at its root: on the left its own file, on the right
+one of `site/brand/`, or the path of a `MarkShape`:
 
 ```json
-{ "files": { "public/favicon.svg": "favicon.svg", "public/js/mark.js": "mark.js" } }
+{ "files": { "public/favicon.svg": "favicon.svg", "app/MarkShape.swift": "macos/ThreeRT/MarkShape.swift" } }
 ```
 
 ```sh
