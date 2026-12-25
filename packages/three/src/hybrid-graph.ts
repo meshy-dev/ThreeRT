@@ -75,9 +75,10 @@ export class PassBuilder<C extends Commands> {
     this.recording = recording;
   }
 
-  useTexture(handle: Handle<GPUTexture>, access: Access = Access.read) {
-    this.use(handle, access, (access & Access.read ? GPUTextureUsage.TEXTURE_BINDING : 0) |
-      (access & Access.write ? GPUTextureUsage.STORAGE_BINDING : 0));
+  /** For a shader, unless there is another `usage`. */
+  useTexture(handle: Handle<GPUTexture>, access: Access = Access.read, usage = (access & Access.read ? GPUTextureUsage.TEXTURE_BINDING : 0) |
+      (access & Access.write ? GPUTextureUsage.STORAGE_BINDING : 0)) {
+    this.use(handle, access, usage);
     return this;
   }
 
@@ -197,7 +198,8 @@ export class RenderGraph {
 
   /** Of the whole texture. */
   addTextureCopy(from: Handle<GPUTexture>, to: Handle<GPUTexture>) {
-    this.addUnsafePass(`Copy ${from.name}`).useTexture(from).useTexture(to, Access.writeAll)
+    this.addUnsafePass(`Copy ${from.name}`)
+      .useTexture(from, Access.read, GPUTextureUsage.COPY_SRC).useTexture(to, Access.writeAll, GPUTextureUsage.COPY_DST)
       .setRenderFunc(({ encoder }) => encoder.copyTextureToTexture({ texture: from.resource! }, { texture: to.resource! }, [to.resource!.width, to.resource!.height]));
   }
 

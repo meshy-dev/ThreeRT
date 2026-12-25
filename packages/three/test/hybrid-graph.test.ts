@@ -242,3 +242,20 @@ test("mistakes name the pass and the resource, and the next recording works", ()
   assert.deepEqual(log, ["works"]);
   assert.equal(textures.length, 1);
 });
+
+test("a texture of the graph can be copied", () => {
+  const { graph, encoder, textures } = fixture(), copies: string[] = [];
+  Object.assign(encoder, { copyTextureToTexture: (from: { texture: { label: string } }, to: { texture: { label: string } }) =>
+    copies.push(`${from.texture.label} to ${to.texture.label}`) });
+  graph.beginRecording(1);
+  const now = graph.createTexture({ ...size, name: "now" }), before = graph.createTexture({ ...size, name: "before" });
+  graph.addComputePass("write").useTexture(now, Access.writeAll).setRenderFunc(() => {});
+  graph.addTextureCopy(now, before);
+  graph.addComputePass("read").useTexture(before).useTexture(graph.import("out", external()), Access.write).setRenderFunc(() => {});
+  graph.endRecordingAndExecute(encoder);
+  assert.deepEqual(copies, ["now to before"]);
+  assert.deepEqual(textures.map(({ label, usage }) => [label, usage]), [
+    ["now", GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC],
+    ["before", GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING],
+  ]);
+});
