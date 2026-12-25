@@ -207,16 +207,16 @@ fn worldMark(p: vec3f, corner: u32) {
   if (slot < ${cells}u) { atomicStore(&worldTable.grid[slot], 1u); }
 }
 
-// A probe keeps its place while somebody wants it, and for a while after.
+// A probe keeps its place while somebody wants it, and for a while after. Then its light is too old, also for those
+// who come back later.
 @compute @workgroup_size(64)
 fn keep${name}(@builtin(global_invocation_id) id: vec3u) {
   let i = id.x;
   if (i >= atomicLoad(&worldTable.taken) || worldTable.probes[i].level == 0u) { return; }
   let slot = worldSlot(worldTable.probes[i].place, worldTable.probes[i].level - 1u);
   if (slot < ${cells}u) {
-    let wanted = atomicLoad(&worldTable.grid[slot]) == 1u;
-    if (wanted || worldFrame() - worldTable.probes[i].used < ${idleFrames}u) {
-      if (wanted) { worldTable.probes[i].used = worldFrame(); }
+    if (worldFrame() - worldTable.probes[i].used < ${idleFrames}u) {
+      if (atomicLoad(&worldTable.grid[slot]) == 1u) { worldTable.probes[i].used = worldFrame(); }
       atomicStore(&worldTable.grid[slot], i + 2u);
       return;
     }

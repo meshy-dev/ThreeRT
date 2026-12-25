@@ -534,7 +534,10 @@ export class VisibilityPass {
       view.hits.textures.reserveGuides(Number(origins) + Number(guide) + this.samplingPlan.historyTextures);
     // Its programs stay, so that glass can come and go without compiling again.
     stats.lightVolume &&= !!this.air;
-    if (!preview) this.airUsed ||= this.seesAir = stats.lightVolume;
+    if (!preview) {
+      this.seesAir = stats.lightVolume;
+      this.airUsed ||= this.seesAir;
+    }
     stats.lightVolume ||= this.airUsed;
     if (!preview) {
       // Adding a display-only guide, a motion attachment or meshlet IDs

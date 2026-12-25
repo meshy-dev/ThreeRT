@@ -146,6 +146,24 @@ async function main() {
   const lit = await off.draw(4);
   check(!off.pass.stats.lightVolume && !off.pass.stats.lightVolumeBytes && lit > 0.3, "the switch does nothing");
   off.pass.dispose();
+
+  // Nor does light from far away, which probes in the world keep, outlast a rest in which it goes out.
+  scene.traverse(o => { if (o instanceof T.Mesh && o !== sheet) o.visible = false; });
+  scene.environmentIntensity = 0;
+  const glow = new T.MeshStandardMaterial({ color: 0, emissive: 0xffffff, side: T.BackSide });
+  scene.add(new T.Mesh(new T.BoxGeometry(120, 120, 120), glow));
+  camera.far = 200;
+  camera.updateProjectionMatrix();
+  const wide = setup(), shining = await wide.draw(40);
+  sheet.visible = false;
+  await wide.draw(2);
+  glow.emissiveIntensity = 0;
+  await wide.draw(30);
+  sheet.visible = true;
+  const gone = await wide.draw(1);
+  console.log("light volume", "far light after a rest", gone.toFixed(4), "/", shining.toFixed(4));
+  check(shining > 0.8 && gone < 0.1 * shining, "old light from far away came back");
+  wide.pass.dispose();
   console.log("light volume checks passed");
   __native.sys.exit(0);
 }
