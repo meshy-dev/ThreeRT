@@ -1,6 +1,7 @@
 // What the page model asks its view, and when. (What the view answers is compared with a browser: tools/check-dom-layout.ts.)
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { toPage, toView } from "../../../runtime/dom/address.ts";
 import { page } from "./browser/page.ts";
 
 /** A page whose view answers `reply` to each question. */
@@ -155,4 +156,14 @@ test("the place of the pointer in an element is only looked for when the page re
   move();
   // (From inside the border.)
   assert.deepEqual(heard, [9, 19]);
+});
+
+test("what names a file of the game is changed on its way between the page and its view", (t) => {
+  Object.assign(globalThis, { document: { baseURI: "own://localhost/play/index.html" } });
+  t.after(() => { delete (globalThis as any).document; });
+  for (const [page, view] of [["http://localhost/a.png", "/a.png"], ["http://localhost/a.png 1x, http://localhost/b.png 2x", "/a.png 1x, /b.png 2x"], ["b { background: url(http://localhost/a.png), url( 'http://localhost/b.png') }", "b { background: url(/a.png), url( '/b.png') }"],
+    ["@import \"http://localhost/a.css\"", "@import \"/a.css\""], ["http://localhost:8080/a.png", "http://localhost:8080/a.png"], ["https://example.com/?from=http://localhost/", "https://example.com/?from=http://localhost/"], ["a.png", "a.png"]])
+    assert.equal(toView(page), view);
+  assert.equal(toPage('url("own://localhost/a.png"), url("https://example.com/b.png")'), 'url("http://localhost/a.png"), url("https://example.com/b.png")');
+  assert.equal(toPage("red"), "red");
 });

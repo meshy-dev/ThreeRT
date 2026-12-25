@@ -3,6 +3,7 @@
 import {SHEETS,rootSelector,allowedAttribute,patchKey,type Patch} from './changes.ts';
 import {target} from './actions.ts';
 import {installMeasures} from './measure.ts';
+import {toView} from './address.ts';
 import type {Asked} from './layout.ts';
 interface HUD extends Asked {pointer?:'coarse'|'fine';shadows?:Array<[number,string]>;bodyAttrs?:Record<string,string>;htmlAttrs?:Record<string,string>;patches?:Patch[];images?:Array<[number,string]>;head?:string;body?:string;cls?:string;style?:string;htmlClass?:string;htmlStyle?:string;focus?:number;asked?:number;still?:boolean;modals?:number[];exact?:boolean;}
 // Only the handheld uses a fixed stage. Desktop CSS coordinates follow
@@ -18,6 +19,7 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
   ].join('\n');
   document.head.appendChild(sheet);
   const denied='script,iframe,frame,object,embed,base,meta,portal,source,track,audio,video,foreignObject,template,link:not([rel~="stylesheet" i])';
+  const files=stage?(said:string)=>said:toView;
   function inert(markup:string){
     const t=document.createElement('template');
     t.innerHTML=markup;
@@ -28,11 +30,9 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
         if(/^on|^(?:nonce|srcdoc|target|action|formaction|contenteditable|autofocus|ping)$/i.test(attr.name)||
           /href$/i.test(attr.name)&&!['link','use'].includes(el.localName)||
           /^\s*(javascript|vbscript):/i.test(attr.value))el.removeAttribute(attr.name);
-        // new URL(relative, import.meta.url) in the guest resolves to the
-        // asset host. Resolve the same path against the private view origin.
-        else if(!stage&&/^(?:src|href)$/i.test(attr.name)&&attr.value.startsWith('http://localhost/'))
-          attr.value=attr.value.slice('http://localhost'.length);
+        else if(/^(?:src|srcset|(?:xlink:)?href|style)$/i.test(attr.name))attr.value=files(attr.value);
       }
+      if(el.localName==='style')el.textContent=files(el.textContent!);
     }
     return t.content;
   }
@@ -325,9 +325,9 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
       syncRoot(document.body,msg.bodyAttrs);
       syncRoot(document.documentElement,msg.htmlAttrs);
       document.body.className=msg.cls??'';
-      document.body.style.cssText=msg.style??'';
+      document.body.style.cssText=files(msg.style??'');
       document.documentElement.className=msg.htmlClass??'';
-      document.documentElement.style.cssText=msg.htmlStyle??'';
+      document.documentElement.style.cssText=files(msg.htmlStyle??'');
       const at=focused();
       closeModals(msg.modals??[]);
       sync(document.body,inert(msg.body));
@@ -409,7 +409,8 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
         }
         if(el.hasAttribute('data-trt-range'))needMeasure=true;
       }
-      for(const [name,value] of Object.entries(patch.attrs??{})){
+      for(const [name,said] of Object.entries(patch.attrs??{})){
+        const value=name==='style'&&said?files(said):said;
         if(!allowedAttribute(name)||el.getAttribute(name)===value)continue;
         if(value===null)el.removeAttribute(name);
         else el.setAttribute(name,value);
