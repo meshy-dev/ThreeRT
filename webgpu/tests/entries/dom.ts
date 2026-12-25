@@ -3,7 +3,7 @@
 import { Color, OrthographicCamera, Scene, WebGPURenderer } from "three/webgpu";
 import "./dom.css";
 
-declare const __native: { sys: { exit(code: number): void } };
+declare const __native: { sys: { exit(code: number): void; hudOpen?: unknown } };
 const scene = new Scene();
 scene.background = new Color(0x1a4058);
 const canvas = document.querySelector<HTMLCanvasElement>("#scene")!;
@@ -32,6 +32,18 @@ const choice = document.querySelector("select")!;
 Object.assign(input, { maxLength: 20, inputMode: "search" });
 range.value = "40";
 const dialog = document.querySelector("dialog")!;
+// Where a script can wait for the view it knows how the page looks at once, also right after a change.
+if (__native.sys.hudOpen) {
+  const { x, y, width, height } = button.getBoundingClientRect();
+  button.style.width = "200px";
+  const wider = button.offsetWidth;
+  button.style.width = "";
+  const seen = [x, y, width, height, wider, button.offsetWidth, getComputedStyle(output).color, document.elementFromPoint(320, 120)?.id].join();
+  if (seen !== "32,24,160,40,200,160,rgb(20, 60, 80),scene") {
+    console.error("DOM layout reads failed", seen);
+    __native.sys.exit(1);
+  }
+}
 const events: string[] = [];
 let ready = false;
 document.addEventListener("DOMContentLoaded", () => { ready = true; });
