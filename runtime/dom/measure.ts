@@ -1,5 +1,6 @@
 // The view's side of layout.ts: it says how the page looks when it is asked, and watches what the page watches.
 import type { Asked, Question, Sight, Sizes } from "./layout.ts";
+import { toPage } from "./address.ts";
 import { patchKey } from "./changes.ts";
 
 interface View {
@@ -50,7 +51,10 @@ export function installMeasures({ node, send, plain }: View) {
     if (what === "image") return [(el as HTMLImageElement).width, (el as HTMLImageElement).height];
     if (what === "names") return Array.from(getComputedStyle(el));
     const [name, pseudo] = more as string[], style = getComputedStyle(el, pseudo || undefined);
-    const read = () => what === "property" ? style.getPropertyValue(name) : typeof style[name as any] === "string" ? style[name as any] : null;
+    const read = () => {
+      const value = what === "property" ? style.getPropertyValue(name) : style[name as any];
+      return typeof value === "string" ? toPage(value) : null;
+    };
     return OWN.test(name) ? plain(el, read) : read();
   }
 

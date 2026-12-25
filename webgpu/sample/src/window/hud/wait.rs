@@ -151,3 +151,30 @@ impl Inbox {
         Some(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_is_kept_apart_from_what_the_player_does() {
+        let inbox = Inbox::default();
+        for message in [r#"{"type":"pointer"}"#, "=3 [1,2]", r#"{"type":"hud-ready"}"#, "=4 [\"= 5\"]", r#"{"type":"key"}"#] {
+            inbox.receive(message.into());
+        }
+        // (Only the last question is still waited for.)
+        assert_eq!(inbox.answer.take(), Some((4, "[\"= 5\"]".into())));
+        assert_eq!(inbox.take_ready(), Some(()));
+        assert_eq!(inbox.take_ready(), None);
+        // (The press was still on the page before.)
+        assert_eq!(*inbox.events.borrow(), [r#"{"type":"key"}"#]);
+    }
+
+    #[test]
+    fn a_view_that_says_nothing_is_not_waited_for_longer_than_the_limit() {
+        let start = Instant::now();
+        assert_eq!(Line::default().serve(Duration::from_millis(30), || None::<()>), None);
+        assert!((30..1_000).contains(&start.elapsed().as_millis()));
+        assert_eq!(Line::default().serve(Duration::ZERO, || Some(1)), Some(1));
+    }
+}

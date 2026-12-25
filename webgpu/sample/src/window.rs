@@ -1349,6 +1349,7 @@ impl<'a> Preview<'a> {
         self.half_rays = sys.get(c, "rayScale").to_num(c) == 0.5;
     }
 
+    #[cfg_attr(target_os = "linux", allow(unused_variables))]
     fn new(opts: &'a Opts, code: &'a Code, page: Page, viewport: Viewport, window: &Arc<Window>) -> Self {
         let (ctx, sys) = (page.c, page.sys);
         Self {

@@ -61,6 +61,10 @@ const scenes: Scene[] = [
   ["controls", page("", "<button id=b>button</button><input id=i value=text><select id=s><option>one<option>a longer one</select><textarea id=t rows=3></textarea><input id=c type=checkbox><details id=d><summary id=m>more</summary><p id=p>text</p></details><dialog id=g>dialog</dialog><progress id=o></progress><fieldset id=f><legend>l</legend>f</fieldset>"),
     ..."bistcdmpgof".split("").map((id) => `say(box($('${id}')))`), "$('d').open = true; say(box($('p'))); $('d').open = false; say(box($('d')))", "$('g').showModal(); say(box($('g'))); say(getComputedStyle($('g'), '::backdrop').position); $('g').close(); say(box($('g')))", "$('s').selectedIndex = 1; $('t').value = 'a\\n'.repeat(20); say($('t').scrollHeight)"],
   ["a font", page("@font-face { font-family: Face; src: url(ab.woff2) } #a { font: 40px Face, Arial; display: inline-block }", "<div id=a>ABAB</div>"), "await document.fonts.load('40px Face'); say($('a').offsetWidth)", "const f = new FontFace('Two', 'url(two.woff2)'); document.fonts.add(await f.load()); $('a').style.font = '30px Two, Arial'; say($('a').offsetWidth)"],
+  ["where files are", page("#a { background: url(picture.svg) } #b { font: 40px Arial; display: inline-block }", "<div id=a>a</div><div id=b>ABAB</div><img id=i>"),
+    "globalThis.at = (id, name = 'background-image') => say(getComputedStyle($(id)).getPropertyValue(name).replaceAll(location.origin, '')); at('a')", "globalThis.url = (name) => new URL(name, location.href).href; $('b').style.backgroundImage = `url(${url('picture.svg')})`; at('b')",
+    "$('a').style.cssText = '--it: url(' + url('x.svg') + ')'; at('a', '--it'); $('a').style.backgroundImage = getComputedStyle($('b')).backgroundImage; at('a'); document.body.style.backgroundImage = $('a').style.backgroundImage; say(getComputedStyle(document.body).backgroundImage === getComputedStyle($('b')).backgroundImage)",
+    "$('i').srcset = url('picture.svg') + ' 1x, ' + url('picture.svg?2') + ' 2x'; await new Promise((done) => setTimeout(done, 100)); say($('i').width > 0)", "const s = document.createElement('style'); s.textContent = `@font-face { font-family: Face; src: url(\"${url('ab.woff2')}\") }`; document.head.append(s); $('b').style.fontFamily = 'Face, Arial'; await document.fonts.load('40px Face'); say($('b').offsetWidth)"],
   ["nothing but a canvas", "<!doctype html><html><head><style>body { margin: 0; color: red } canvas { width: 100%; height: 100% }</style></head><body><canvas id=c></canvas></body></html>", "say(getComputedStyle(document.body).color)"],
   ["images", page("#i { height: 40px }", `<img id=i src="picture.svg"><img id=j src="picture.svg" width=12>`), "await new Promise((done) => setTimeout(done, 100))", "say([$('i').width, $('i').height, $('j').width, $('j').height])", "$('i').style.width = '90px'; say([$('i').width, $('i').height])"],
   ["sizes that change", page("#a { width: 100px; padding: 5px; border: 1px solid } #n { width: 0; height: 0 } #w { width: 50% }", "<div id=a>text</div><div id=n></div><div id=w>w</div>"),
@@ -92,7 +96,11 @@ async function run([name, html, ...script]: Scene) {
   await own.goto(link.address + path);
   const ours = await joinedAtOnce(browser, link, port, html);
   Object.assign(ours.sys, { files: Object.fromEntries(Object.entries(files).map(([path, [mime]]) => [path, [path, mime]])), readAsset: (path: keyof typeof files) => { const [, body] = files[path]; return typeof body === "string" ? new TextEncoder().encode(body) : new Uint8Array(body); } });
-  Object.assign(ours.g.__native.c2d, { decodeFont: (_: unknown, done?: (id: number) => void) => done?.(1) ?? 1, addFont: () => 1, setFontFile() {}, removeFont() {} });
+  // (What the page has is where the view looks for it.)
+  ours.view.on("requestfailed", (request) => { if (new URL(request.url()).origin !== new URL(link.address).origin) wrong.push(`${name}: the view asked for ${request.url()}`); });
+  const faces: string[] = [];
+  Object.assign(ours.g.__native.c2d, { decodeFont: (_: unknown, done?: (id: number) => void) => done?.(1) ?? 1, addFont: (family: string) => faces.push(family), removeFont: (id: number) => { delete faces[id - 1]; }, setFontFile() {},
+    fontsFor: (font: string) => faces.flatMap((family, i) => font.includes(family) ? i + 1 : []) });
   await own.evaluate(listen);
   ours.run(listen);
   for (const step of script) {
