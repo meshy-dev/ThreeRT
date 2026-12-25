@@ -88,7 +88,7 @@ export async function buildWeb(options: WebOptions): Promise<WebBuild> {
       : options.entry || existsSync(join(project, "threert.json")) ? await fromEntry(job) : await fromPage(job);
     for (const { path, contents } of job.brought) { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, contents); }
     fillIn(stage, made);
-    // Saved edits know one spelling of a file's name, whichever the disk has (spelled() in editor/asset/store.ts).
+    // An umlaut can be one character, or a letter and two dots. `files` has one spelling, whichever the disk has.
     for (const file of walk(stage)) { const from = made.files[file] ?? (made.root ? `${made.root}/${file}` : file), key = from.normalize("NFC"); if (key !== from) made.files[file] = key; }
     writeFileSync(join(stage, MARK), "Made by threert build web. The next build puts another folder in this one's place.\n");
     rmSync(out, { recursive: true, force: true });

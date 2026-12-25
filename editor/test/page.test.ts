@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, afterEach, test, type TestContext } from "node:test";
 import type { Browser, Page } from "playwright-core";
-import { buildLivePage } from "../tool/build.ts";
+import { buildLivePage, gameNames, needsPage } from "../tool/build.ts";
 import { PageLine } from "../tool/page.ts";
 import { Session, type NoteWriter } from "../tool/play.ts";
 import type { Plan } from "../asset/plan.ts";
@@ -19,6 +19,33 @@ import { checks, dressed, elsewhere, partsOf } from "./samples.ts";
 import { loadModel } from "../asset/model.ts";
 
 const REPO = resolve(import.meta.dirname, "../.."), skip = process.env.THREERT_TEST_CHROME ? false : "THREERT_TEST_CHROME is not set";
+
+// ---------------------------------------------------------------------------------------------- what plays where
+
+function folder(t: TestContext, files: Record<string, string>) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "threert-kind-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const [path, text] of Object.entries(files)) { mkdirSync(join(root, path, ".."), { recursive: true }); writeFileSync(join(root, path), text); }
+  return root;
+}
+
+test("a game with a threert.json plays in a page if Vite builds it or it draws with WebGL", async t => {
+  const manifest = JSON.stringify({ name: "Game", id: "com.example.game", version: "0.1.0", build: 1, entry: "src/main.ts", input: { keyboard: { needs: ["input.text", "input.pointer"] } }, renderer: "hybrid" });
+  const game = (code: string, more: Record<string, string> = {}) => folder(t, { "threert.json": manifest, "src/main.ts": code, ...more }), gpu = `import * as THREE from "three/webgpu"; new THREE.WebGPURenderer();`;
+  assert.equal(await needsPage(game(`import * as THREE from "three"; new THREE.WebGLRenderer();`)), true);
+  assert.equal(await needsPage(game(gpu)), false);
+  assert.equal(await needsPage(game(`import "elsewhere";`)), false, "nobody knows");
+  assert.equal(await needsPage(game(gpu, { "package.json": `{"devDependencies":{"vite":"^6.0.0"},"scripts":{"build":"vite build"}}` })), true);
+  assert.equal(await needsPage(join(REPO, "editor/sample/rock-yard")), false);
+});
+
+test("three.js as one file has the game's clock too", t => {
+  const root = folder(t, { "node_modules/three/build/three.module.js": "", "other/node_modules/three/build/three.module.js": "", "other/node_modules/three/build/three.core.js": "" });
+  const at = (path: string) => gameNames(join(root, path));
+  assert.deepEqual(Object.keys(at("node_modules/three/build/three.module.js") ?? {}), ["performance", "window.performance", "globalThis.performance", "self.performance"]);
+  assert.equal(at("other/node_modules/three/build/three.module.js"), undefined);
+  assert.ok(at("other/node_modules/three/build/three.core.js"));
+});
 
 // ---------------------------------------------------------------------------------------------- the line
 

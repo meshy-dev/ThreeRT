@@ -12,8 +12,6 @@ import { buildSync } from "esbuild";
 import type { Browser } from "playwright-core";
 import { buildWeb, serveFolder, type GameFacts, type WebOptions } from "../src/web.ts";
 import { evidence, isThree, rendererOf, versionIn } from "../src/web-scan.ts";
-import { APART } from "../../editor/game/names.ts";
-import { gameNames, needsPage } from "../../editor/tool/build.ts";
 
 const REPO = resolve(import.meta.dirname, "../.."), PACKAGES = join(REPO, "node_modules"), VITE = (process.env.THREERT_TEST_VITE ?? "").split(delimiter).filter(Boolean), CHROME = !!process.env.THREERT_TEST_CHROME;
 const three = JSON.parse(readFileSync(join(PACKAGES, "three/package.json"), "utf8")).version as string;
@@ -36,13 +34,19 @@ g.seen = { THREE, tsl: typeof float, webgpu: "WebGPURenderer" in THREE, files: "
 g.order = ["before"];
 g.__live = { performance: { now: () => 7 }, random: () => 0.5 };
 `;
-/** One script of a game. It needs our module to have run, as an edited game does. */
+/** One script of a game. It needs our module to have run. */
 const part = (name: string) => `(globalThis.order ??= []).push(${JSON.stringify(name)} + (performance.now() === 7 ? "" : "!"));\n`;
 const DRAW = `globalThis.same = globalThis.seen?.THREE.Object3D === THREE.Object3D;
 const draw = new THREE.WebGLRenderer(); draw.setSize(64, 64); document.body.append(draw.domElement);
 const scene = new THREE.Scene(); scene.background = new THREE.Color(1, 0, 0); draw.render(scene, new THREE.Camera());\n`;
 const page = (body: string, head = "") => `<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,">${head}</head><body>${body}</body></html>`;
-const names = (file: string) => { const all = gameNames(file); return all && { "performance": all.performance, "Math.random": all["Math.random"] ?? "Math.random" }; };
+/** What a module of ours may put in the place of some names: here a clock and a die. three.js keeps real time apart from its own clock. */
+const names = (file: string) => {
+  const path = file.replaceAll("\\", "/"), time = { performance: "__live.performance" };
+  return /\/three\/build\/three\.core\.js$/.test(path) ? time : /\/node_modules\/three\/(build|src)\//.test(path) ? undefined : { ...time, "Math.random": "__live.random" };
+};
+/** The same names where our module has not run. */
+const APART = "globalThis.__live??={performance,random:Math.random};";
 
 let chrome: Promise<Browser> | undefined;
 test.after(async () => { await (await chrome)?.close(); });
@@ -82,16 +86,6 @@ test("the renderer is the one that the game makes, whatever its comments and typ
   assert.equal(await of(`const { WebGLRenderer } = await import("three"); import { color } from "three/webgpu";`), "webgl");
   assert.equal(await of(`import { Pass } from "three/webgpu"; start(Pass);`), "webgpu");
   assert.equal(await of(`console.log("no renderer here")`), "webgl");
-});
-
-test("a game with a threert.json plays in a page if Vite builds it or it draws with WebGL", async t => {
-  const manifest = JSON.stringify({ name: "Game", id: "com.example.game", version: "0.1.0", build: 1, entry: "src/main.ts", input: { keyboard: { needs: ["input.text", "input.pointer"] } }, renderer: "hybrid" });
-  const game = (code: string, more: Record<string, string> = {}) => project(t, { "threert.json": manifest, "src/main.ts": code, ...more }), gpu = `import * as THREE from "three/webgpu"; new THREE.WebGPURenderer();`;
-  assert.equal(await needsPage(game(`import * as THREE from "three"; new THREE.WebGLRenderer();`)), true);
-  assert.equal(await needsPage(game(gpu)), false);
-  assert.equal(await needsPage(game(`import "elsewhere";`)), false, "nobody knows");
-  assert.equal(await needsPage(game(gpu, { "package.json": `{"devDependencies":{"vite":"^6.0.0"},"scripts":{"build":"vite build"}}` })), true);
-  assert.equal(await needsPage(join(REPO, "editor/sample/rock-yard")), false);
 });
 
 test("three.js and its version are recognised in a package, a copy and a CDN's address", () => {
@@ -265,14 +259,6 @@ globalThis.more = [roll(), await new Promise(done => { worker.onmessage = e => d
   assert.match(read(made.out, "roll.js"), /^globalThis\.__live\?\?=/);
   assert.equal(read(made.out, "worker.js"), read(root, "worker.js"));
   if (CHROME) assert.deepEqual(more, ["ours", "its own"]);
-});
-
-test("three.js as one file has the game's clock too", t => {
-  const root = project(t, { "node_modules/three/build/three.module.js": "", "other/node_modules/three/build/three.module.js": "", "other/node_modules/three/build/three.core.js": "" });
-  const at = (path: string) => gameNames(join(root, path));
-  assert.deepEqual(Object.keys(at("node_modules/three/build/three.module.js") ?? {}), ["performance", "window.performance", "globalThis.performance", "self.performance"]);
-  assert.equal(at("other/node_modules/three/build/three.module.js"), undefined);
-  assert.ok(at("other/node_modules/three/build/three.core.js"));
 });
 
 test("a folder that no web build made is never replaced", async t => {
