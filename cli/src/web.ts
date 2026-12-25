@@ -11,7 +11,7 @@
 import { build, formatMessages, transform, type BuildFailure, type Metafile, type Plugin } from "esbuild";
 import { fork } from "node:child_process";
 import { createHash } from "node:crypto";
-import { constants, copyFileSync, createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { constants, copyFileSync, createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
@@ -87,11 +87,12 @@ export async function buildWeb(options: WebOptions): Promise<WebBuild> {
     const made = viteProject(join(project, "index.html"), project) ? await fromVite(job)
       : options.entry || existsSync(join(project, "threert.json")) ? await fromEntry(job) : await fromPage(job);
     for (const { path, contents } of job.brought) { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, contents); }
-    fillIn(stage, made);
     // An umlaut can be one character, or a letter and two dots. `files` has one spelling, whichever the disk has.
     for (const file of walk(stage)) { const from = made.files[file] ?? (made.root ? `${made.root}/${file}` : file), key = from.normalize("NFC"); if (key !== from) made.files[file] = key; }
+    if (job.before) fillIn(stage, made);
     writeFileSync(join(stage, MARK), "Made by threert build web. The next build puts another folder in this one's place.\n");
-    rmSync(out, { recursive: true, force: true });
+    // An empty folder may have got somebody's files while this ran, and then it can't be removed.
+    if (existsSync(join(out, MARK))) rmSync(out, { recursive: true }); else if (existsSync(out)) rmdirSync(out);
     renameSync(stage, out);
     return { out, ...made };
   } catch (e) {
@@ -137,7 +138,7 @@ async function bundleBefore(job: Job, facts: GameFacts, reach: (name: string) =>
  *  quotes they ended up. */
 function fillIn(stage: string, { files, page }: Made) {
   const [json, name] = [JSON.stringify(files), page].map(s => s.replace(/[\\"'`$<\u0080-\uffff]/g, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")));
-  for (const file of walk(stage)) if (/\.(html|[cm]?js)$/.test(file)) {
+  for (const file of walk(stage)) if (/\.(html?|[cm]?js)$/i.test(file)) {
     const path = join(stage, file), text = readFileSync(path, "utf8");
     if (/__THREERT_(FILES|PAGE)__/.test(text)) writeFileSync(path, text.replace(/__THREERT_(FILES|PAGE)__/g, (_, what) => what === "PAGE" ? name : json));
   }
@@ -169,11 +170,12 @@ function* walk(dir: string, skip: (path: string, name: string) => boolean = () =
  *  build may be published, so only what the game's source has the name of, or a folder of. For a text, which may just as
  *  well be somebody's settings, that is the folder it is in. */
 function bring(base: string, stage: string, texts: string[], skip: (path: string, name: string) => boolean) {
-  // What a script imports, or the page has as a script, is in the bundle already.
-  const said = texts.map(t => t.replace(/<script\b[^>]*>|\bimport\b(?!\s*\.)[^;\n]*?["'][^"'\n]*["']|\bnew\s+URL\(\s*["'`][^"'`]*["'`]\s*,\s*import\.meta\.url\s*,?\s*\)/g, "")), has = (what: string) => said.some(t => t.includes(what));
+  // What a script imports, or the page has as a script or a link, is in the bundle already.
+  const said = texts.map(t => t.replace(/<(?:script|link)\b[^>]*>|\bimport\b(?!\s*\.)(?:\{[^{}]*\}|[^;\n{])*?["'][^"'\n]*["']|\bnew\s+URL\(\s*["'`][^"'`]*["'`]\s*,\s*import\.meta\.url\s*,?\s*\)/g, "")), has = (what: string) => said.some(t => t.includes(what));
   for (const f of walk(base, skip)) {
     const ext = extname(f).toLowerCase(), text = TEXTS.has(ext), folders = f.split("/").slice(text ? -2 : 0, -1), to = join(stage, f);
-    if ((text || LOADED.has(ext)) && !existsSync(to) && (has(basename(f)) || folders.some(d => has(d + "/")))) clone(join(base, f), to);
+    if ((text || LOADED.has(ext)) && !existsSync(to) && (has(basename(f)) || folders.some(d => has(d + "/"))))
+      for (const [name, from] of [[basename(f), join(base, f)], ...partsOf(join(base, f), base)]) clone(from, join(dirname(to), name));
   }
 }
 
@@ -185,6 +187,7 @@ const leftOut = (path: string, name: string) =>
 
 async function fromVite(job: Job): Promise<Made> {
   const { project, stage, define } = job;
+  for (const key of ["entry", "html", "assets"] as const) if (job[key]) console.warn(`Vite builds ${project} as its own config says: --${key} changes nothing.`);
   let home: string;
   try { home = createRequire(join(project, "package.json")).resolve("three"); } catch { home = ""; }
   try { createRequire(join(project, "package.json")).resolve("vite/package.json"); }
@@ -246,15 +249,16 @@ function runVite(project: string, job: ViteJob, define?: Names): Promise<ViteRes
 
 /** Where the files of a Vite build come from. Older versions don't say it, but a file that was only copied has the same
  *  bytes as its source. */
-function sources(project: string, stage: string, { files, root }: ViteResult): Record<string, string> {
+function sources(project: string, stage: string, { files, root, base }: ViteResult): Record<string, string> {
   const out: Record<string, string> = {}, open = new Map<string, string[]>(), sum = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
   for (const file of walk(stage)) {
     if (/\.(html|css|[cm]?js|map)$/.test(file)) continue;
-    const from = files[file] ?? (root && isFile(join(root, file)) ? join(root, file) : undefined);
+    // What was copied from the public folder or from beside the page has the same path there.
+    const from = files[file] ?? [root, base].map(dir => dir && join(dir, file)).find(path => path && isFile(path));
     if (from) out[file] = slashes(relative(project, from));
     else open.set(String(statSync(join(stage, file)).size), [...open.get(String(statSync(join(stage, file)).size)) ?? [], file]);
   }
-  if (open.size) for (const file of walk(project, leftOut)) for (const made of open.get(String(statSync(join(project, file)).size)) ?? []) {
+  if (open.size) for (const file of walk(project, (path, name) => leftOut(path, name) || BUILT.test(name))) for (const made of open.get(String(statSync(join(project, file)).size)) ?? []) {
     // Of two files with the same bytes, the one whose name is still in the new name.
     if ((!out[made] || !basename(made).startsWith(basename(out[made], extname(out[made])))) && !inside(stage, join(project, file)) && sum(join(project, file)) === sum(join(stage, made))) out[made] = file;
   }
@@ -298,7 +302,7 @@ async function fromPage(job: Job): Promise<Made> {
   const { project, stage, define } = job, file = pageOf(job), dir = dirname(file), page = basename(file);
   let html = readFileSync(file, "utf8");
   const scripts = scriptsOf(html), base = new URL(/<base\b[^>]*\bhref\s*=\s*["']?([^"'\s>]+)/i.exec(html)?.[1] ?? "./", SITE + page).href;
-  const local = (url: string) => { if (url.startsWith(SITE)) try { const path = join(dir, decodeURIComponent(new URL(url).pathname)); return isFile(path) ? path : undefined; } catch { /* no file */ } };
+  const local = (url: string) => { if (url.startsWith(SITE)) try { const path = join(dir, decodeURIComponent(new URL(url).pathname)); return inside(dir, path) && isFile(path) ? path : undefined; } catch { /* no file */ } };
   const urlOf = (path: string) => new URL(slashes(relative(dir, path)).split("/").map(encodeURIComponent).join("/"), SITE).href;
 
   // As a browser resolves an import: through the import map, whose keys may also be addresses.
@@ -325,7 +329,8 @@ async function fromPage(job: Job): Promise<Made> {
       if (kind === "entry-point") return;
       const to = resolveName(path, namespace === "file" && isAbsolute(importer) && importer !== file ? urlOf(importer) : base), at = to && local(to);
       if (RAPIER.test(path) || to && RAPIER.test(to)) physics.add(path);
-      if (path === "three" || path === "three/webgpu" || to && isThreeURL(to)) named ??= /^three/.test(path) ? path : to;
+      // three.tsl.js has no classes, and does not stand for three.js when a script imports it first.
+      if (path === "three" || path === "three/webgpu" || to && isThreeURL(to) && !/three\.tsl\b/.test(to) && (!at || isThree(at, readFileSync(at, "utf8")))) named ??= /^three/.test(path) ? path : to;
       return at && isScript(at) ? { path: at } : { path, external: true };
     });
     b.onLoad({ filter: /.*/, namespace: "file" }, async ({ path }) => {
@@ -347,7 +352,7 @@ async function fromPage(job: Job): Promise<Made> {
     if (tag.kind !== "classic") continue;
     const code = path ? readFileSync(path, "utf8") : tag.body;
     // The three.js of a page with a global THREE. The scripts beside it add to it.
-    if (!library && (url ? isThreeURL(url) || path && isThree(path, code) : isThree("", code))) { library = tag; if (path) own.set(path, code); continue; }
+    if (!library && (url && !path ? isThreeURL(url) : isThree(path || "", code))) { library = tag; if (path) own.set(path, code); continue; }
     if (path) { own.set(path, code); await meet(path, code); } else if (!url) all.push(await evidence(code));
     if (/\bimport\s*\(/.test(code)) await scan(code);
   }
@@ -370,23 +375,32 @@ async function fromPage(job: Job): Promise<Made> {
     if (main && address(named, base)) return written(threeURL);
     if (resolveName(name, base)) return name;
     if (main) return named;
-    if (name === "three/tsl") return written(threeURL.replace(/three\.webgpu(?=[^/]*$)/, "three.tsl")) ?? { code: "module.exports = {};" };
+    if (name === "three/tsl") return /three\.webgpu[^/]*$/.test(threeURL) && written(threeURL.replace(/three\.webgpu(?=[^/]*$)/, "three.tsl")) || { code: "module.exports = {};" };
     // The addons beside that three.js, which import it as "three".
     const addon = /^three\/(?:addons|examples\/jsm)\/(.+)$/.exec(name)?.[1];
     return addon && resolveName("three", base) && /\/build\/[^/]+$/.test(threeURL) ? written(new URL("../examples/jsm/" + addon, threeURL).href) : undefined;
   };
   const hasThree = !!threeURL || !!library, before = job.before && hasThree ? await bundleBefore(job, facts, reach, named ? "esm" : "iife") : undefined;
-  if (job.before && !hasThree) throw new Error(`${page} doesn't load a three.js of its own that could be shared: it may be inside a finished bundle. Name the game's source with --entry.`);
+  if (!hasThree && (typeof job.before === "function" ? await job.before(facts) : job.before)) throw new Error(`${page} doesn't load a three.js of its own that could be shared: it may be inside a finished bundle. Name the game's source with --entry.`);
 
+  // What only our module imports comes along as well.
+  if (before && named) await scan(before);
   const copied = new Set(walk(dir, leftOut));
   // A page may read three.js straight from node_modules. It gets the files that it names or imports, and no others.
   for (const path of own.keys()) if (inside(dir, path)) copied.add(slashes(relative(dir, path)));
   for (const text of [html, ...[...own].filter(([path]) => !path.includes(`${sep}node_modules${sep}`)).map(([, code]) => code)]) for (const [name] of text.matchAll(/\bnode_modules\/[\w@.\/-]+/g)) {
     const path = join(dir, name);
+    // A name with dots can lead to every package, or out of the project.
+    if (/^(\.\.|$)/.test(relative(join(dir, "node_modules"), path))) continue;
     if (isFile(path)) copied.add(slashes(relative(dir, path)));
     else if (statSync(path, { throwIfNoEntry: false })?.isDirectory()) for (const f of walk(path)) copied.add(slashes(relative(dir, join(path, f))));
   }
-  for (const f of copied) clone(join(dir, f), join(stage, f));
+  for (const f of copied) {
+    // A downloaded page may have links to files of this computer, and a build is served or published. Packages are often links.
+    const from = join(dir, f), real = realpathSync.native(from);
+    if ([project, realpathSync.native(dir)].some(home => inside(home, real)) || real.includes(`${sep}node_modules${sep}`)) clone(from, join(stage, f));
+    else { own.delete(from); console.warn(`${f} is left out: a link leads out of the project to it.`); }
+  }
 
   // The names are replaced in what the page runs. A worker, which has none of our names, stays as it is.
   const renamed = async (path: string, code: string) => {
@@ -416,10 +430,10 @@ async function fromPage(job: Job): Promise<Made> {
     const games = scripts.filter(t => t !== library && (t.kind === "module" || t.kind === "classic" && isLocal(t)));
     const first = Math.min(...games.map(t => t.start), library && !named ? library.start : Infinity);
     if (!named) {
-      // Classic scripts run where they stand: three.js, ours, then the game's.
-      const lib = library!, late = lib.waits, file = "threert-before.js";
-      if (late) writeFileSync(join(stage, file), before);
-      put(first, write(lib) + (late ? `<script defer src="${file}"></script>` : `<script>${inTag(before)}</script>`));
+      // Classic scripts run where they stand: three.js, ours, then the game's. three.js doesn't wait here, or a script of
+      // the game that doesn't would come before ours.
+      const lib = library!;
+      put(first, write(lib, without(without(lib.attributes, "async"), "defer")) + `<script>${inTag(before)}</script>`);
       replace(lib, "");
       for (const tag of games) replace(tag, write(tag));
     } else {
@@ -443,8 +457,8 @@ async function fromPage(job: Job): Promise<Made> {
       }
     }
   }
-  html = apply(html, edits);
-  writeFileSync(join(stage, page), html);
+  // Without a change the page stays a copy, also one that isn't UTF-8.
+  if (edits.length) writeFileSync(join(stage, page), apply(html, edits));
   return { ...facts, page, files: {} };
 }
 
@@ -475,6 +489,7 @@ async function fromEntry(job: Job): Promise<Made> {
   const { project, stage, define, release } = job, manifest = existsSync(join(project, "threert.json")) ? loadManifest(project) : undefined;
   const entry = resolve(project, job.entry ?? manifest!.entry);
   if (!isFile(entry)) throw new Error(`There is no ${entry}. Name the game's entry with --entry.`);
+  if (/\.html?$/i.test(entry)) { job.html ??= entry; return fromPage(job); }
   const own = (path: string) => inside(project, path) && !path.includes(`${sep}node_modules${sep}`);
   // The project's three.js, or ThreeRT's for a project that has none.
   const three: Plugin = { name: "three", setup(b) {
@@ -488,7 +503,8 @@ async function fromEntry(job: Job): Promise<Made> {
     define: { "process.env.NODE_ENV": release ? '"production"' : '"development"', __THREERT__: "false" } } as const;
 
   // The site starts at the manifest's root. Without one that is the project, or the page's folder if nothing names files.
-  const html = resolve(project, job.html ?? manifest?.html ?? "index.html"), named = job.assets ?? manifest?.assets, assets = named === undefined ? undefined : resolve(project, named);
+  const index = join(project, manifest?.root ?? "", "index.html");
+  const html = resolve(project, job.html ?? manifest?.html ?? (isFile(index) ? index : "index.html")), named = job.assets ?? manifest?.assets, assets = named === undefined ? undefined : resolve(project, named);
   const base = manifest?.root ? resolve(project, manifest.root) : assets || !isFile(html) || !inside(project, html) ? project : dirname(html);
   if (assets && !inside(base, assets)) throw new Error(`The assets must be inside ${base}.`);
   if (assets && !statSync(assets, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`There is no folder ${assets}.`);
@@ -506,33 +522,59 @@ async function fromEntry(job: Job): Promise<Made> {
   const physicsAt = new Map(imports.filter(i => i.original && RAPIER.test(i.original) && !i.external).map(i => [i.original!, resolve(project, i.path)]));
 
   const before = await bundleBefore(job, facts, name => name);
-  const parts: Plugin = { name: "parts", setup(b) {
+  // What a script names by its own address, which is another one in the bundle. As in Vite, a worker becomes a bundle of its
+  // own beside game.js, and any other file a copy. Packages have some too, such as the decoders of three.js's loaders.
+  const files: Record<string, string> = {}, workers = new Set<string>();
+  const unique = (path: string) => `${basename(path, extname(path))}-${createHash("sha256").update(relative(project, path)).update(readFileSync(path)).digest("hex").slice(0, 8)}`;
+  const emit = (path: string) => {
+    const dir = `_imports/${unique(path)}`;
+    for (const [name, from] of [[basename(path), path], ...partsOf(path, project)]) {
+      clone(from, join(stage, dir, name));
+      if (own(from)) files[slashes(join(dir, name))] = slashes(relative(project, from));
+    }
+    return `./${dir}/${basename(path)}`;
+  };
+  const parts = (define?: Names): Plugin => ({ name: "parts", setup(b) {
     b.onResolve({ filter: /^threert:before$/ }, () => ({ path: "before.js", namespace: "threert" }));
     // The physics that the game has, wherever a package keeps it: ours is the project's module and may not reach that.
     b.onResolve({ filter: RAPIER }, ({ path, namespace }) => namespace === "threert" && physicsAt.has(path) ? { path: physicsAt.get(path)! } : undefined);
     b.onLoad({ filter: /.*/, namespace: "threert" }, () => ({ contents: before, resolveDir: project, loader: "js" }));
+    b.onLoad({ filter: /\.gltf$/i, namespace: "file" }, ({ path }) => ({ contents: `export default ${JSON.stringify(emit(path))};`, loader: "js" }));
     b.onLoad({ filter: /\.[cm]?[jt]sx?$/, namespace: "file" }, async ({ path }) => {
-      const names = define?.(path), source = readFileSync(path, "utf8"), assets: string[] = [];
-      // A file beside a script, which the game finds from the script's own address: the bundle has another one.
-      const code = own(path) ? source.replace(/\bnew\s+URL\(\s*(["'`])(\.{1,2}\/[^"'`$]+)\1\s*,\s*import\.meta\.url\s*,?\s*\)/g, (all, _, name: string) => {
-        if (isScript(name) || !isFile(join(dirname(path), name))) return all;
-        assets.push(name);
-        return `new URL(__asset${assets.length}, document.baseURI)`;
-      }) : source;
-      if (!names && !assets.length) return;
-      const js = names ? await rename(path, names, code === source ? undefined : code) : code;
-      return { contents: js + assets.map((name, i) => `\nimport __asset${i + 1} from ${JSON.stringify(name)};`).join(""), loader: names ? "js" : loaderOf(path) };
+      const names = define?.(path), source = readFileSync(path, "utf8");
+      const code = source.replace(/(\bnew\s+(?:Shared)?Worker\(\s*)?(?<!["'`])\bnew\s+URL\(\s*(["'`])(?!\/)([^"'`$:]+)\2\s*,\s*import\.meta\.url\s*,?\s*\)/g, (all, worker: string | undefined, _, url: string) => {
+        const [name] = url.split(/[?#]/, 1), file = join(dirname(path), name);
+        if (!isFile(file)) return all;
+        if (worker) workers.add(file);
+        return `${worker ?? ""}new URL(${JSON.stringify((worker ? `./${unique(file)}.js` : emit(file)) + url.slice(name.length))}, import.meta.url)`;
+      });
+      if (!names && code === source) return;
+      return { contents: names ? await rename(path, names, code === source ? undefined : code) : code, loader: names ? "js" : loaderOf(path) };
     });
-  } };
+  } });
   // First, so that nothing takes the place of what the build makes.
   if (assets) for (const f of walk(assets, leftOut)) clone(join(assets, f), join(stage, relative(base, assets), f));
   else bring(base, stage, texts, leftOut);
-  const { metafile } = await build({ ...common, minify: !!release, keepNames: !release, legalComments: release ? "none" : "inline", charset: "utf8", plugins: [parts, three],
+  const shipped = { ...common, minify: !!release, keepNames: !release, legalComments: release ? "none" : "inline", charset: "utf8" } as const;
+  const { metafile } = await build({ ...shipped, plugins: [parts(define), three],
     // One script and no pieces that load later: a browser would run a shared piece before our module.
     entryPoints: undefined, stdin: { contents: `${before ? 'import "threert:before";\n' : ""}import ${JSON.stringify(entry)};`, resolveDir: project, loader: "js" } });
+  Object.assign(files, made(metafile, project, stage));
+  // A worker keeps its names: our module has not run there. One that starts another adds it to the list.
+  for (const file of workers) Object.assign(files, made((await build({ ...shipped, entryPoints: [file], outfile: join(stage, `${unique(file)}.js`), plugins: [parts(), three] })).metafile, project, stage));
 
-  const page = pageFor(job, manifest, entry, Object.keys(metafile.outputs).some(name => resolve(project, name) === join(stage, "game.css")));
-  return { ...facts, page, files: made(metafile, project, stage) };
+  const page = pageFor(job, manifest, entry, html, Object.keys(metafile.outputs).some(name => resolve(project, name) === join(stage, "game.css")));
+  return { ...facts, page, files };
+}
+
+/** The buffers and pictures that a glTF names by their place beside it, as far as they are there: name and path. */
+function partsOf(model: string, top: string): [string, string][] {
+  if (/\.gltf$/i.test(model)) try {
+    const { buffers = [], images = [] } = JSON.parse(readFileSync(model, "utf8")) as Record<string, { uri?: string }[] | undefined>;
+    return [...buffers, ...images].flatMap(({ uri }) => uri && !uri.startsWith("data:") ? [decodeURIComponent(uri)] : [])
+      .map((name): [string, string] => [name, join(dirname(model), name)]).filter(([, path]) => inside(top, path) && isFile(path));
+  } catch { /* the game's loader says what is wrong with it */ }
+  return [];
 }
 
 /** What esbuild wrote under a new name. */
@@ -546,21 +588,22 @@ function made({ outputs }: Metafile, project: string, stage: string): Record<str
 }
 
 /** The project's page with the bundle as its script, and the files that the page itself names. */
-function pageFor(job: Job, manifest: { html?: string; name: string } | undefined, entry: string, styled: boolean): string {
-  const { project, stage } = job, asked = job.html ?? manifest?.html ?? "index.html", file = resolve(project, asked), dir = dirname(file);
+function pageFor(job: Job, manifest: { name: string } | undefined, entry: string, file: string, styled: boolean): string {
+  const { project, stage } = job, dir = dirname(file);
   if (!isFile(file) && job.html) throw new Error(`There is no ${file}.`);
   let html = isFile(file) ? readFileSync(file, "utf8") : MINIMAL(manifest?.name ?? basename(project));
   const link = styled ? '<link rel="stylesheet" href="game.css">\n' : "", game = '<script type="module" src="game.js"></script>', edits: { start: number; end: number; text: string }[] = [];
-  const at = (src?: string) => src === undefined || /^(\w+:)?\/\//.test(src) ? undefined : join(src.startsWith("/") ? project : dir, src.split(/[?#]/, 1)[0]), stem = (path: string) => basename(path).replace(/\..*$/, "");
+  const at = (src?: string) => src === undefined || /^(\w+:)?\/\//.test(src) ? undefined : join(dir, src.split(/[?#]/, 1)[0]), stem = (path: string) => basename(path).replace(/\..*$/, "");
   const scripts = scriptsOf(html).filter(t => t.kind === "module" || t.kind === "classic"), files = scripts.filter(t => at(t.src));
   // A bundle with three.js and a game in it, under whatever name.
   const finished = (path: string) => { const code = isFile(path) ? readFileSync(path, "utf8") : ""; return /__THREE(_DEVTOOLS)?__/.test(code) && !isThree(path, code); };
-  // The script that the page loads is the entry itself, or what the project's own build makes of it.
-  const old = files.find(t => at(t.src) === entry) ?? files.find(t => stem(t.src!) === stem(entry)) ?? files.find(t => finished(at(t.src)!)) ?? files.find(t => !isFile(at(t.src)!)) ?? (scripts.length === 1 ? scripts[0] : undefined);
-  if (old) edits.push({ start: old.start, end: old.end, text: game });
-  const places = { head: html.search(/<\/head\s*>/i), body: html.search(/<\/body\s*>/i) };
-  if (link) { const to = places.head < 0 ? 0 : places.head; edits.push({ start: to, end: to, text: link }); }
-  if (!old) { const to = places.body < 0 ? html.length : places.body; edits.push({ start: to, end: to, text: game + "\n" }); }
+  // The script that the page loads is the entry itself, or what the project's own build makes of it. A page's only module
+  // starts the game, whatever it says. A classic script may be settings, or somebody's counter.
+  const old = files.find(t => at(t.src) === entry) ?? files.find(t => stem(t.src!) === stem(entry)) ?? files.find(t => finished(at(t.src)!)) ?? files.find(t => !isFile(at(t.src)!)) ?? (scripts.length === 1 && scripts[0].kind === "module" ? scripts[0] : undefined);
+  const [head, body] = [/<\/head\s*>/i, /<\/body\s*>/i].map(tag => html.search(tag)), place = old?.start ?? (body < 0 ? html.length : body);
+  // Without an end of the head, the styles go to the script: ahead of the doctype they would change how the page is laid out.
+  if (link) { const to = head < 0 ? place : head; edits.push({ start: to, end: to, text: link }); }
+  edits.push({ start: place, end: old?.end ?? place, text: old ? game : game + "\n" });
   html = apply(html, edits);
   const copy = (name: string, from: string) => {
     if (/^([a-z][a-z\d+.-]*:|\/\/|#)/i.test(name)) return;
@@ -571,7 +614,7 @@ function pageFor(job: Job, manifest: { html?: string; name: string } | undefined
     clone(path, to);
     if (path.endsWith(".css")) for (const [, , url] of readFileSync(path, "utf8").matchAll(/(?:url\(|@import)\s*(["']?)([^"')]+)\1/g)) copy(url, dirname(path));
   };
-  for (const [, , url] of html.matchAll(/\s(?:src|href|poster)\s*=\s*(["'])([^"']+)\1/gi)) copy(url, dir);
+  for (const [, quoted, single, bare] of html.matchAll(/\s(?:src|href|poster)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'<>`=]+))/gi)) copy(quoted ?? single ?? bare, dir);
   for (const [, , url] of html.matchAll(/url\(\s*(["']?)([^"')]+)\1/g)) copy(url, dir);
   const page = basename(file);
   writeFileSync(join(stage, page), html);

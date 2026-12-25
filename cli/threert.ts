@@ -36,7 +36,7 @@ Options
   --entry <file>     desktop or web entry inside the project, a script or, for the desktop, the page of a Vite project
                      (default: threert.json or the built-in demos)
   --bundler <mode>   auto (run declared Vite projects), vite or esbuild for desktop entries
-  --html <file>      initial desktop markup and styles for the native window overlay
+  --html <file>      page of a web build, or markup and styles for the desktop's window overlay
   --assets <dir>     package a folder of offline assets from this project
   --out <dir>        destination for the build
   --ray-sampling <name>     sobol, adaptive
@@ -69,6 +69,7 @@ Options
   --js-only          bundle JavaScript without building the desktop host
   --project <dir>    the game project (default: current folder)
   --release          optimized native code and a minified script, no dev server
+  --debug            web, package: a readable script (both are minified otherwise)
   --device <id>      adb serial, or simulator UDID or name (default: the only one connected / booted)
   --port <n>         dev server port (default 8642)
   --rebuild          dev: rebuild and reinstall the development app even if it is current
@@ -94,7 +95,9 @@ const str = (args: Args, key: string) => { const v = args.flags.get(key); return
 
 async function webBuild(args: Args, project: string) {
   const { buildWeb } = await import("./src/web.ts");
-  for (const key of ["out", "entry", "html", "assets"]) if (args.flags.get(key) === true) throw new Error(`--${key} needs a value`);
+  for (const key of ["project", "out", "entry", "html", "assets"]) if (args.flags.has(key) && !str(args, key)) throw new Error(`--${key} needs a value`);
+  // Also what follows an option that doesn't exist.
+  if (args._.length > 2) throw new Error(`${args._[2]} is not an option of threert build web. Name a folder with --project, a script with --entry.`);
   const made = await buildWeb({ project, out: resolve(str(args, "out") ?? join(project, ".threert", "web")), entry: str(args, "entry"), html: str(args, "html"), assets: str(args, "assets"), release: !args.flags.has("debug") });
   const files = readdirSync(made.out, { recursive: true, withFileTypes: true }).filter(f => f.isFile() && f.name !== ".threert-web"), size = files.reduce((n, f) => n + statSync(join(f.parentPath, f.name)).size, 0);
   console.log(`${made.out}  ·  ${made.page}  ·  ${files.length} files, ${(size / 1048576).toFixed(1)} MiB`);
@@ -132,7 +135,7 @@ async function main(argv: string[]) {
         return buildDesktop(args);
       }
       if (platform === "web" && command === "build") return webBuild(args, project);
-      if (platform !== "android" && platform !== "ios") throw new Error(`threert ${command} android|ios`);
+      if (platform !== "android" && platform !== "ios") throw new Error(`threert ${command} android|ios${command === "build" ? "|web" : ""}`);
       const target = platform === "android" ? await import("./src/android.ts") : await import("./src/ios.ts");
       const m = loadManifest(project);
       const opts = { release, device, iphone: args.flags.has("iphone"), identity: str(args, "identity"), profile: str(args, "profile") };
