@@ -1,7 +1,7 @@
 // DOM events: Event, EventTarget and the UI event classes.
 //
 // Dispatch walks `_eventParent()` from the target up (Node → parent … → Document → window), with the
-// capture, target and bubble phases. `on<type>` handler properties are installed per prototype with
+// capture, target and bubble phases. Outside of a shadow tree the target is the host of the tree. `on<type>` handler properties are installed per prototype with
 // `defineHandlers`, and run in listener order from the moment they are first set (as in browsers).
 
 type Listener = { fn: EventListenerOrEventListenerObject | null; capture: boolean; once: boolean; passive: boolean; removed?: boolean };
@@ -201,14 +201,19 @@ export class EventTarget {
   }
 
   dispatchEvent(event: Event): boolean {
-    const path: EventTarget[] = [];
-    for (let t: EventTarget | null = this; t; t = t._eventParent(event)) path.push(t);
-    event.target = this;
+    const path: EventTarget[] = [], targets: EventTarget[] = [];
+    let target: EventTarget = this;
+    for (let t: EventTarget | null = this, from: any; t; from = t, t = t._eventParent(event)) {
+      if (from?.host === t) target = t;
+      path.push(t);
+      targets.push(target);
+    }
     event._path = path;
     event._stop = false; event._stopNow = false;
-    for (let i = path.length - 1; i >= 1 && !event._stop; i--) invoke(path[i], event, Event.CAPTURING_PHASE);
-    if (!event._stop) invoke(this, event, Event.AT_TARGET);
-    if (event.bubbles) for (let i = 1; i < path.length && !event._stop; i++) invoke(path[i], event, Event.BUBBLING_PHASE);
+    const phase = (i: number, other: number) => { event.target = targets[i]; return targets[i] === path[i] ? Event.AT_TARGET : other; };
+    for (let i = path.length - 1; i >= 0 && !event._stop; i--) invoke(path[i], event, phase(i, Event.CAPTURING_PHASE), true);
+    for (let i = 0; i < path.length && !event._stop; i++) if (event.bubbles || targets[i] === path[i]) invoke(path[i], event, phase(i, Event.BUBBLING_PHASE), false);
+    event.target = target;
     event.eventPhase = 0;
     event.currentTarget = null;
     return !event.defaultPrevented;
@@ -222,15 +227,13 @@ export class EventTarget {
 export let listenerAdded: (target: EventTarget, type: string) => void = () => {};
 export function onListenerAdded(f: (target: EventTarget, type: string) => void) { listenerAdded = f; }
 
-function invoke(target: EventTarget, event: Event, phase: number) {
+function invoke(target: EventTarget, event: Event, phase: number, capture: boolean) {
   const list = target[LISTENERS]?.get(event.type);
   if (!list || !list.length) return;
   event.currentTarget = target;
   event.eventPhase = phase;
   for (const l of list.slice()) {
-    if (l.removed) continue;
-    if (phase === Event.CAPTURING_PHASE && !l.capture) continue;
-    if (phase === Event.BUBBLING_PHASE && l.capture) continue;
+    if (l.removed || l.capture !== capture) continue;
     if (l.once) target.removeEventListener(event.type, l.fn, { capture: l.capture });
     event._passive = l.passive;
     try {
@@ -292,7 +295,8 @@ export const HANDLER_TYPES = [
   "abort", "beforetoggle", "blur", "cancel", "change", "click", "close", "contextmenu", "dblclick", "error", "focus", "focusin", "focusout",
   "input", "invalid", "keydown", "keypress", "keyup", "load", "mousedown", "mouseenter", "mouseleave", "mousemove", "mouseout",
   "mouseover", "mouseup", "pointerdown", "pointermove", "pointerup", "pointercancel", "pointerenter", "pointerleave", "pointerover",
-  "pointerout", "reset", "resize", "scroll", "select", "submit", "toggle", "wheel", "animationend", "transitionend",
+  "pointerout", "reset", "resize", "scroll", "select", "submit", "toggle", "wheel", "animationstart", "animationiteration", "animationend", "animationcancel",
+  "transitionrun", "transitionstart", "transitionend", "transitioncancel",
   "compositionstart", "compositionupdate", "compositionend", "beforeinput",
 ];
 

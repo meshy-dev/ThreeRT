@@ -253,7 +253,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
   Object.assign(both,{addEventListener:EventTarget.prototype.addEventListener,
     removeEventListener:EventTarget.prototype.removeEventListener,
     dispatchEvent:EventTarget.prototype.dispatchEvent,
-    _eventParent(this:any){return this===doc?win:this.parentNode??(this.nodeType===11?this.host:undefined);}});
+    _eventParent(this:any,e:Event){return this===doc?win:this.parentNode??(this.nodeType===11&&e.composed?this.host:undefined);}});
   const element=g.Element.prototype;
   installDataset(element);
   if(optimize)cacheInlineText(doc,element);
@@ -439,7 +439,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
   element.releasePointerCapture=function(id:number){
     if(captures.get(id)!==this)return;
     captures.delete(id);
-    this.dispatchEvent(new g.PointerEvent('lostpointercapture',{pointerId:id,bubbles:true}));
+    this.dispatchEvent(new g.PointerEvent('lostpointercapture',{pointerId:id,bubbles:true,composed:true}));
   };
   // The Android companion turns its touchpad into a relative input device.
   // Desktop entries wait for the window system to grant the lock.
@@ -467,7 +467,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
   if(!element.getAnimations)element.getAnimations=()=>[];
   he.click=function(){
     if(this.disabled)return;
-    const done=controls.press(this),allowed=this.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true}));
+    const done=controls.press(this),allowed=this.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,composed:true}));
     done(allowed);
     if(allowed)actions.clicked(this);
   };
@@ -512,16 +512,16 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     let current=this,root;
     while((root=current.getRootNode?.())?.host){root.activeElement=current;current=root.host;}
     focusHost=current;
-    this.dispatchEvent(new Event('focus'));
-    this.dispatchEvent(new Event('focusin',{bubbles:true}));
+    this.dispatchEvent(new Event('focus',{composed:true}));
+    this.dispatchEvent(new Event('focusin',{bubbles:true,composed:true}));
   };
   he.blur=function(){
     if(!focused(this))return;
     let current=this,root;
     while((root=current.getRootNode?.())?.host){root.activeElement=null;current=root.host;}
     focusHost=null;
-    this.dispatchEvent(new Event('blur'));
-    this.dispatchEvent(new Event('focusout',{bubbles:true}));
+    this.dispatchEvent(new Event('blur',{composed:true}));
+    this.dispatchEvent(new Event('focusout',{bubbles:true,composed:true}));
   };
   doc.getAnimations??=()=>[];
   // Route every ordinary 2D canvas to the same ThreeRT canvas implementation used on desktop.
@@ -927,8 +927,8 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
       if(el.localName!=='select'){if(!controls.entered(el,e))return true;}
       else if(Number.isInteger(e.selectedIndex))el.selectedIndex=e.selectedIndex;
       else if(typeof e.value==='string')el.value=e.value;
-      if(e.event==='input'&&desktop&&e.edit)el.dispatchEvent(new InputEvent('input',{...e.edit,bubbles:true}));
-      else if(e.event==='input'||e.event==='change')el.dispatchEvent(new Event(e.event,{bubbles:true}));
+      if(e.event==='input'&&desktop&&e.edit)el.dispatchEvent(new InputEvent('input',{...e.edit,bubbles:true,composed:true}));
+      else if(e.event==='input'||e.event==='change')el.dispatchEvent(new Event(e.event,{bubbles:true,composed:e.event==='input'}));
     }else return false;
     return true;
   }
