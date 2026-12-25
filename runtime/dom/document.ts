@@ -14,7 +14,7 @@ import { installFullscreen } from './fullscreen.ts';
 import { elementClasses } from './elements.ts';
 import { installReflection } from './reflect.ts';
 import { installControls } from './controls.ts';
-import { installActions, within } from './actions.ts';
+import { holder, installActions, within } from './actions.ts';
 import { installSheets } from './sheets.ts';
 import { ident } from 'css-tree/utils';
 import { windowCanvasElement } from './window-canvas.ts';
@@ -472,7 +472,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     focus:focused,
     modal:(el:any)=>actions.modals().includes(el),
     'focus-visible':(el:any)=>focused(el)&&(keyboardFocus||el.matches('input,textarea,[contenteditable]')),
-    'focus-within':(el:any)=>el.contains(el.getRootNode()?.activeElement??null),
+    'focus-within':(el:any)=>{const root=el.getRootNode();return el.contains((root===doc?holder(doc):root?.activeElement)??null);},
   });
   he.focus=function(){
     if(actions.barred(this)||focused(this))return;

@@ -51,10 +51,13 @@ const scenes: Scene[] = [
   ["what cannot have the focus", "<input id=i><p id=p>p</p><canvas id=c></canvas><label id=l>l</label><a id=a>a</a><input id=h type=hidden><details id=t open><summary id=s>s</summary><summary id=u>u</summary></details><dialog id=d>d</dialog>",
     "$('i').focus()", ...["p", "c", "l", "a", "h", "t", "u", "d"].map((id) => `$('${id}').focus()`), "document.body.focus()", "$('p').setAttribute('tabindex', 'x'); $('p').focus()",
     "$('p').tabIndex = -1; $('p').focus()", "document.body.focus()", "$('c').tabIndex = 0; $('c').focus()", "$('s').focus()", "$('d').show()", "$('i').focus()", "$('d').focus()"],
-  ["the body with a tabindex", "<input id=i><input id=j>",
+  ["the body with a tabindex", "<input id=i><input id=j><dialog id=d><button id=x>x</button></dialog>",
     "for (const type of ['focus', 'blur']) for (const el of [document.body, $('i'), $('j')]) el.addEventListener(type, (e) => { if (e.target === el) say([el, e.relatedTarget, document.activeElement].map((one) => one && (one.id || one.localName))); })",
     "document.body.focus()", "document.body.blur()", "$('i').focus()", "document.body.focus()", "document.body.tabIndex = 0; document.body.focus()", "say(document.body.matches(':focus'))", "document.body.focus()", "$('j').focus()", "say(document.body.matches(':focus'))",
-    "document.body.focus()", "document.body.blur()", "say(document.body.matches(':focus'))", "document.body.focus()", "$('i').focus()", "type a", "say($('i').value)"],
+    "document.body.focus()", "document.body.blur()", "say(document.body.matches(':focus'))", "document.body.focus()", "$('i').focus()", "type a", "say($('i').value)",
+    ...["document.body.focus()", "document.body.blur()"].flatMap((first) => ["showModal", "show"].flatMap((how) => [first, `$('d').${how}()`, "$('d').close()", "say(document.body.matches(':focus'))"])),
+    "document.body.focus()", "$('d').showModal()", "key Escape", "say(document.body.matches(':focus'))",
+    ...["document.body.focus()", "document.body.blur()", "$('i').focus()"].flatMap((first) => [first, "say([document.documentElement, document.body, $('i')].map((el) => el.matches(':focus-within')))"])],
   ["what is inert", "<div id=w inert><button id=x>x</button></div><button id=y>y</button><button id=z disabled>z</button>", "$('y').focus()", "$('x').focus()", "$('z').focus()", "$('w').inert = false; $('x').focus()"],
   ["what is refused", "<form id=f><button id=b>b</button></form><button id=c>c</button><button id=e form=f type=button>e</button><dialog id=d></dialog><dialog id=g></dialog>", stay, `
     const the = (name, run) => { try { say(name + ' ' + (run() ?? 'ok')); } catch (e) { say(name + ' ' + e.name); } };

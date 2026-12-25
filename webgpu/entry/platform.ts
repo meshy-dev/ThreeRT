@@ -1,5 +1,6 @@
 // The application runs in JavaScriptCore. Only inert UI updates cross into
 // the system view. The presentation canvas always uses the native swapchain.
+import { holder } from "../../runtime/dom/actions.ts";
 import { installDocument } from "../../runtime/dom/document.ts";
 import { installFullscreen, type FullscreenHost } from "../../runtime/dom/fullscreen.ts";
 import { installGamepads, type GamepadHost } from "../../runtime/dom/gamepad.ts";
@@ -96,18 +97,13 @@ export function unbindWindow(canvas: HTMLCanvasElement | OffscreenCanvas) {
 // `asked` counts the requests. What the view says of the focus before it has heard the last of them is out of date.
 let focusRequest: Element | null | undefined, asked = 0;
 let viewReady = false;
-/** What has the focus. (`activeElement` is the body also when nothing has it.) */
-function holder() {
-  const { activeElement, body } = document;
-  return activeElement === body && !body.matches(":focus") ? null : activeElement;
-}
 /** Has the view show it. In the view the body always stands for nothing, also when it has the focus in the page. */
 function ask(element: Element | null) {
   focusRequest = element === document.body ? null : element;
   if (focusRequest) dom.track(focusRequest);
 }
 function focus(element: HTMLElement | null, request: boolean) {
-  const before = holder();
+  const before = holder(document);
   const refused = (to: HTMLElement) => !to.isConnected || request && dom.barred(to);
   if (before === element || element && refused(element)) return;
   // Nothing has it while the listeners of the last element run. If one of them gives it to another, it stays there.
@@ -115,8 +111,8 @@ function focus(element: HTMLElement | null, request: boolean) {
   if (before) {
     if (request) dom.leave(before);
     before.dispatchEvent(new FocusEvent("blur", { relatedTarget: element }));
-    before.dispatchEvent(new FocusEvent("focusout", { relatedTarget: holder() ? null : element, bubbles: true }));
-    if (holder()) return;
+    before.dispatchEvent(new FocusEvent("focusout", { relatedTarget: holder(document) ? null : element, bubbles: true }));
+    if (holder(document)) return;
   }
   const after = element && !refused(element) ? element : null;
   if (request) {
@@ -160,7 +156,7 @@ sys.hudFlush = (now, reset) => {
   if (reset) {
     viewReady = true;
     dom.input({ type: "hud-ready" });
-    ask(holder());
+    ask(holder(document));
   } else dom.flush(now);
   // Focusing a canvas for keyboard input must keep a canvas-only window
   // on its direct path. The first real view will request focus on reset.
