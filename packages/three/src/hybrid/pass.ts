@@ -772,6 +772,7 @@ export class VisibilityPass {
   private writeParams(scene: THREE.Scene, camera: THREE.Camera, stats: HybridStats, plan: FramePlan, batch: Batch) {
     const { params, lights, renderer, hits } = this;
     writeCamera(params, camera);
+    params.clock = this.draws.frame;
     params.lightCount = stats.lights;
     // Keep the shadow budget independent from a large world-space camera.
     const far = (camera as THREE.PerspectiveCamera).far;

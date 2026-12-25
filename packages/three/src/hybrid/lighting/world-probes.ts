@@ -171,7 +171,6 @@ fn worldProbeAt(place: vec3i, level: u32) -> i32 {
   return i32(atomicLoad(&worldTable.grid[slot])) - 2;
 }
 fn worldCorner(k: u32) -> vec3i { return vec3i(vec3u(k & 1u, (k >> 1u) & 1u, k >> 2u)); }
-fn worldFrame() -> u32 { return params.frame + 1u; }
 
 fn worldPack(v: vec3f) -> u32 {
   let c = clamp(v, vec3f(0), vec3f(65408.0));
@@ -215,8 +214,8 @@ fn keep${name}(@builtin(global_invocation_id) id: vec3u) {
   if (i >= atomicLoad(&worldTable.taken) || worldTable.probes[i].level == 0u) { return; }
   let slot = worldSlot(worldTable.probes[i].place, worldTable.probes[i].level - 1u);
   if (slot < ${cells}u) {
-    if (worldFrame() - worldTable.probes[i].used < ${idleFrames}u) {
-      if (atomicLoad(&worldTable.grid[slot]) == 1u) { worldTable.probes[i].used = worldFrame(); }
+    if (params.clock - worldTable.probes[i].used < ${idleFrames}u) {
+      if (atomicLoad(&worldTable.grid[slot]) == 1u) { worldTable.probes[i].used = params.clock; }
       atomicStore(&worldTable.grid[slot], i + 2u);
       return;
     }
@@ -241,7 +240,7 @@ fn seat${name}(@builtin(global_invocation_id) id: vec3u) {
       atomicStore(&worldTable.grid[slot], 0u);
       return;
     }
-    worldTable.probes[i] = WorldProbe(place, level + 1u, worldFrame(), 0u, 0u, 0u);
+    worldTable.probes[i] = WorldProbe(place, level + 1u, params.clock, 0u, 0u, 0u);
     atomicStore(&worldTable.grid[slot], i + 2u);
   }
   let cost = ${guided ? `select(1u, 4u, distance(worldPosition(place, level), worldEye()) < ${nearby}.0)` : "1u"};
@@ -298,7 +297,7 @@ fn pick${name}(@builtin(global_invocation_id) id: vec3u) {
   let at = atomicAdd(&worldTable.chosen, 1u);
   if (at >= ${maxTraces}u) { return; }
   worldTable.queue[at] = i | flags;
-  worldTable.probes[i].traced = worldFrame();
+  worldTable.probes[i].traced = params.clock;
   atomicAdd(&worldTable.texels[0], ${texels / 64}u);
 ${guided ? "  for (var k = 0u; k < 10u; k++) { atomicStore(&worldTable.lobes[i][k], 0); }\n" : ""}}
 
