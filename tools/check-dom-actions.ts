@@ -48,6 +48,9 @@ const scenes: Scene[] = [
     "click #k", "type g", "$('w').prepend($('t'))", "type h", "$('q').before(document.createElement('p')); $('q').remove()", "type i", "say($('k').value)"],
   ["a listener that moves the focus", "<input id=i><input id=j><input id=k>", "$('i').addEventListener('change', () => $('k').focus(), { once: true })", "click #i", "type a", "$('j').focus(); say(document.activeElement.id)", "type b", "say($('k').value)",
     "$('k').addEventListener('blur', () => $('i').focus(), { once: true })", "$('j').focus()", "type c", "$('i').addEventListener('change', () => { $('j').disabled = true; })", "$('j').focus()"],
+  ["what cannot have the focus", "<input id=i><p id=p>p</p><canvas id=c></canvas><label id=l>l</label><a id=a>a</a><input id=h type=hidden><details id=t open><summary id=s>s</summary><summary id=u>u</summary></details><dialog id=d>d</dialog>",
+    "$('i').focus()", ...["p", "c", "l", "a", "h", "t", "u", "d"].map((id) => `$('${id}').focus()`), "document.body.focus()", "$('p').setAttribute('tabindex', 'x'); $('p').focus()",
+    "$('p').tabIndex = -1; $('p').focus()", "document.body.focus()", "$('c').tabIndex = 0; $('c').focus()", "$('s').focus()", "$('d').show()", "$('i').focus()", "$('d').focus()"],
   ["what is inert", "<div id=w inert><button id=x>x</button></div><button id=y>y</button><button id=z disabled>z</button>", "$('y').focus()", "$('x').focus()", "$('z').focus()", "$('w').inert = false; $('x').focus()"],
   ["what is refused", "<form id=f><button id=b>b</button></form><button id=c>c</button><button id=e form=f type=button>e</button><dialog id=d></dialog><dialog id=g></dialog>", stay, `
     const the = (name, run) => { try { say(name + ' ' + (run() ?? 'ok')); } catch (e) { say(name + ' ' + e.name); } };

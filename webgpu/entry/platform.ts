@@ -99,7 +99,10 @@ let viewReady = false;
 function focus(element: HTMLElement | null, request: boolean) {
   const { activeElement, body } = document, before = activeElement === body ? null : activeElement;
   const refused = (to: HTMLElement) => !to.isConnected || request && dom.barred(to);
-  if (before === element || element && refused(element)) return;
+  if (element && refused(element)) return;
+  // The body has it when nothing else does.
+  if (element === body) element = null;
+  if (before === element) return;
   // Nothing has it while the listeners of the last element run. If one of them gives it to another, it stays there.
   dom.doc.activeElement = body;
   const taken = () => document.activeElement !== body;

@@ -478,7 +478,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     if(actions.barred(this)||focused(this))return;
     let prior=doc.activeElement;
     while(prior?.shadowRoot?.activeElement)prior=prior.shadowRoot.activeElement;
-    if(prior&&prior!==doc.body&&prior!==this)prior.blur?.();
+    if(focusHost)prior.blur?.();
     // A listener of that may have given it to another, or taken this one out.
     if(focusHost||!this.isConnected||actions.barred(this))return;
     let current=this,root;

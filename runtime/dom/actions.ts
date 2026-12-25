@@ -7,6 +7,11 @@ const BUTTON = /^(?:submit|image|reset|button)$/;
 const summary = (el: any) => el.localName === "summary" && el.parentElement?.localName === "details" &&
   Array.from(el.parentElement.children as any[]).find((child) => child.localName === "summary") === el;
 
+const FOCUSABLE = "a[href],button,input,select,textarea,summary,[tabindex],[contenteditable],video[controls],audio[controls]";
+/** Whether it is of a kind that can have the focus. (That of a scrolling box, which only the view knows, needs a tabindex.) */
+const focusable = (el: any) => el.localName === "dialog" && el.open || !!el.matches?.(FOCUSABLE) && (/^\s*[+-]?\d/.test(el.getAttribute("tabindex") ?? "") ||
+  (el.localName === "summary" ? summary(el) : el.localName === "input" ? el.type !== "hidden" : el.matches("a[href],button,select,textarea,video,audio,[contenteditable]:not([contenteditable=false i])")));
+
 const above = (el: any) => el.parentElement ?? el.getRootNode?.().host;
 /** Whether an element is this one or in it, also in a shadow tree. */
 export const within = (top: any, el: any): boolean => { while (el && el !== top) el = above(el); return !!el; };
@@ -38,7 +43,7 @@ export interface Actions {
   keyed(event: any): void;
   /** The modal dialogs that are open, the lowest first. */
   modals(): any[];
-  /** Whether it cannot have the focus: it is disabled or inert, or a modal dialog is open that it is not in. */
+  /** Whether it cannot have the focus: it is of another kind, disabled or inert, or a modal dialog is open that it is not in. */
   barred(el: any): boolean;
 }
 const g = globalThis as any;
@@ -77,7 +82,7 @@ export function installActions(doc: any, classes: Map<string, { prototype: any }
   const modals = () => stack = stack.filter((el) => el.isConnected && el.open);
   const returns = new WeakMap<object, any>(), values = new WeakMap<object, string>();
   const barred = (el: any) => {
-    if (el.matches?.(":disabled")) return true;
+    if (!focusable(el) || el.matches(":disabled")) return true;
     const top = modals().at(-1);
     for (; el; el = above(el)) {
       if (el === top) return false;
@@ -106,8 +111,7 @@ export function installActions(doc: any, classes: Map<string, { prototype: any }
     dialog.open = true;
     if (modal) stack.push(dialog);
     returns.set(dialog, focused());
-    const all = [dialog, ...dialog.querySelectorAll("a[href],button,input,select,textarea,summary,[tabindex]")]
-      .filter((el) => el === dialog || !(el.localName === "input" && el.type === "hidden") && (el.localName !== "summary" || summary(el)) && !barred(el) && !hidden(el, dialog));
+    const all = [dialog, ...dialog.querySelectorAll(FOCUSABLE)].filter((el) => el === dialog || !barred(el) && !hidden(el, dialog));
     (all.find((el) => el.hasAttribute("autofocus")) ?? all[1] ?? dialog).focus();
   }
   function close(dialog: any, value?: unknown) {

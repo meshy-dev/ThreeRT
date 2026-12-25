@@ -128,6 +128,21 @@ test("on a phone a point lands in the shadow tree of a dialog, and a blur listen
   assert.equal(doc.activeElement.id, "c");
 });
 
+test("on a phone the body takes the focus only with a tabindex, and gives it on", () => {
+  const { doc } = phone("<html><body><input id=a><input id=b></body></html>");
+  const heard: string[] = [];
+  for (const type of ["focus", "blur"]) for (const el of [doc.body, ...doc.querySelectorAll("input")]) el.addEventListener(type, () => heard.push(`${el.id || "body"}:${type}`));
+  doc.getElementById("a").focus();
+  doc.body.focus();
+  assert.equal(doc.activeElement.id, "a");
+  doc.body.tabIndex = 0;
+  doc.body.focus();
+  assert.equal(doc.activeElement.localName, "body");
+  doc.getElementById("b").focus();
+  assert.equal(doc.activeElement.id, "b");
+  assert.deepEqual(heard, ["a:focus", "a:blur", "body:focus", "body:blur", "b:focus"]);
+});
+
 test("a tap on a phone does what a click does, and one in a dialog is not beside it", async () => {
   const { doc, g, flush, receive } = phone("<html><body><form id=f><button id=go>go</button></form><dialog id=d><p id=p>text</p></dialog></body></html>");
   const heard: string[] = [], tap = (id: string) => { for (const phase of ["down", "up"]) receive({ type: "touch", phase, id: 1, x: 5, y: 5, target: Number(doc.getElementById(id).getAttribute("data-trt-id")) }); };
