@@ -3,6 +3,7 @@ import { raysWGSL, shadowQuery } from "./hybrid-alpha.ts";
 import { counterWGSL } from "./hybrid-counters.ts";
 import type { RenderGraph, Resources } from "./hybrid-graph.ts";
 import type { HybridStats } from "./hybrid-options.ts";
+import { historyWGSL } from "./hybrid-history-filter.ts";
 import { pixelsWGSL } from "./hybrid-pixels.ts";
 import { radianceWGSL } from "./hybrid-radiance.ts";
 import type { Kernel } from "./hybrid-shader.ts";
@@ -627,3 +628,26 @@ ${worldTraceWGSL}
 ${passesWGSL}
 ${traceWGSL}
 `;
+
+/** How much this frame counts in the light of the probes. */
+export const probeShareWGSL = /* wgsl */ `
+// Light from the probes is a plain average of ten frames. Without any, the history counts for more.
+fn probeShare(light: vec4f, age: f32) -> f32 {
+  let frames = select(0.0, min(max(age,1.0)-1.0,10.0), params.accumulates != 0u);
+  return 1.0/(1.0+frames*select(1.0,4.0,light.r < 0.0));
+}
+`;
+
+/** The history of the diffuse light from the probes. */
+export const probeHistoryWGSL = (view: ViewProgram) => historyWGSL(view, {
+  entry: "accumulateDiffuse",
+  format: "rgba16float",
+  blend: /* wgsl */ `
+${probeShareWGSL}
+fn blend(p: vec2i, q: vec2i, size: vec2u, motion: vec4f) -> vec4f {
+  let light = textureLoad(signalIn,p,0);
+  return vec4f(mix(textureLoad(signalBefore,q,0).rgb,max(light.rgb,vec3f(0)),probeShare(light,motion.z)),light.a);
+}
+`,
+  errors: view.sampling === "adaptive",
+});

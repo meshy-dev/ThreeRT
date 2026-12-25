@@ -4,12 +4,14 @@ import test, { type TestContext } from "node:test";
 import * as T from "three/webgpu";
 import { attribute, context, instanceIndex, lights, positionLocal, storage, texture, uv, vec3 } from "three/tsl";
 import { createHybridPass, type HybridOptions } from "../src/hybrid.ts";
+import { Shader } from "../src/hybrid-shader.ts";
 import { worldBytes } from "../src/hybrid-world-probes.ts";
+import { shadersOf } from "./view-program.ts";
 
 // Exercise the real preview and draw gathers, stopping at the first
 // background request. No GPU or native host is needed.
 function fixture(limit: number, options: HybridOptions = {}, cutout = false,
-    storageTextures = 3, sampledTextures = 16) {
+    storageTextures = 4, sampledTextures = 16) {
   // The shaders of the view by effect, in the order they were made.
   const modules: { effect: string; code: string }[] = [];
   const layouts = new Map<string, Map<string, GPUBindGroupLayoutEntry>>();
@@ -181,25 +183,32 @@ function installUsageFlags(t: TestContext) {
 
 test("compileAsync includes reflection filtering only for eligible temporal views", async t => {
   installUsageFlags(t);
-  const cases: [HybridOptions, number, number, boolean][] = [
-    [{}, 4, 13, true],
-    [{}, 4, 12, false],
-    [{}, 3, 16, false],
-    [{ reflectionDenoising: false }, 4, 16, false],
-    [{ reflectionSamples: 0 }, 4, 16, false],
-    [{ denoiser: "spatial" }, 4, 16, false],
+  const cases: [HybridOptions, boolean][] = [
+    [{}, true],
+    [{ reflectionDenoising: false }, false],
+    [{ reflectionSamples: 0 }, false],
+    [{ denoiser: "spatial" }, false],
   ];
-  for (const [options, storage, sampled, active] of cases) {
-    const view = fixture(16, options, false, storage, sampled);
+  for (const [options, active] of cases) {
+    const view = fixture(16, options);
     try {
       await view.compile();
       assert.ok(view.modules.length);
-      assert.equal(view.shader("history").includes("var newMoments:"), active);
+      assert.equal(view.shader("reflection history").includes("var newMoments:"), active);
       assert.equal(view.pipelines.some(p => p.compute.entryPoint === "filterReflections"), active);
     } finally {
       view.dispose();
     }
   }
+});
+
+test("the largest history of the reflections needs no more textures than every device has", () => {
+  const code = shadersOf({
+    motion: true, sampling: "adaptive", reflectionDenoising: true, guide: true, deformed: true, paths: () => "",
+  })["reflection history"];
+  const { bindings } = new Shader("history", code).kernel("accumulateReflections");
+  assert.ok(bindings.filter(({ layout }) => layout.storageTexture).length <= 4);
+  assert.ok(bindings.filter(({ layout }) => layout.texture).length <= 16);
 });
 
 test("emitter proposals require a spare storage binding without changing the ray path", async t => {
@@ -369,7 +378,7 @@ test("every pass binds what its own entry point uses, and shadows alone have no 
     const { layouts, pipelines } = mixed;
     assert.deepEqual(
       pipelines.map(p => p.compute.entryPoint),
-      ["traceOcclusion", "traceShadows", "resolve", "reproject", "accumulate", "indirectLight"]
+      ["traceOcclusion", "traceShadows", "resolve", "reproject", "accumulateShadows", "accumulateDiffuse", "accumulateReflections", "filterReflections", "indirectLight"]
     );
     const [shadow, occlusion, resolve, indirect] = ["traceShadows", "traceOcclusion", "resolve", "indirectLight"].map(name => layouts.get(name)!);
     assert.equal(indirect.get("materialLights")?.buffer?.type, "read-only-storage");

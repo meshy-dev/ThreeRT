@@ -5,6 +5,7 @@ import { counterWGSL } from "./hybrid-counters.ts";
 import { cellTraces, cellWGSL, coverageWGSL } from "./hybrid-coverage.ts";
 import { gradientWGSL } from "./hybrid-environment.ts";
 import type { Handle, RenderGraph } from "./hybrid-graph.ts";
+import { historyWGSL } from "./hybrid-history-filter.ts";
 import { pixelsWGSL } from "./hybrid-pixels.ts";
 import { rayBudget, tally } from "./hybrid-sampling.ts";
 import { Shader } from "./hybrid-shader.ts";
@@ -303,25 +304,30 @@ export const occlusionTaps = (light: boolean) => /* wgsl */ `{
     textureStore(diffuseOut, p, vec4f(PI * incident, 1));` : ""}
   }`;
 
-// In the accumulation at pixel p with its history at q. Nine rays say little
-// about the range of the light: ask the wide estimate too, and leave the
-// history room, more upwards.
-export const bounceHistoryWGSL = /* wgsl */ `{
-    let now = textureLoad(diffuseIn, p, 0).rgb;
-    let around = PI * textureLoad(wideIn, p / 4, 0).rgb;
-    var lo = min(now, around);
-    var hi = max(now, around);
-    let edge = vec2i(size) - 1;
-    for (var i = 0; i < 4; i++) {
-      let c = textureLoad(diffuseIn, clamp(p + array<vec2i, 4>(vec2i(0, 5), vec2i(0, -5), vec2i(5, 0), vec2i(-5, 0))[i], vec2i(0), edge), 0).rgb;
-      lo = min(lo, c);
-      hi = max(hi, c);
-    }
-    let old = clamp(textureLoad(previousDiffuse, q, 0).rgb, 0.5 * lo, 2.0 * hi + 0.01);
-    // Longer than a shadow's history: sixteen frames are only one visit to every pixel of a block.
-    let steady = select(0.0, min(1.0 - 1.0 / max(1.0, v.z), 0.97), params.accumulates != 0u);
-    textureStore(diffuseOut, p, vec4f(mix(now, old, steady), 1));
-  }`;
+/** The history of the light that the interleaved rays bring. */
+export const interleavedHistoryWGSL = (view: ViewProgram) => historyWGSL(view, {
+  entry: "accumulateDiffuse",
+  format: "rgba16float",
+  // Nine rays say little about the range of the light: ask the wide estimate too, and leave the history room, more upwards.
+  blend: /* wgsl */ `
+@group(0) var wideIn: texture_2d<f32>;
+fn blend(p: vec2i, q: vec2i, size: vec2u, motion: vec4f) -> vec4f {
+  let now = textureLoad(signalIn, p, 0).rgb;
+  let around = PI * textureLoad(wideIn, p / 4, 0).rgb;
+  var lo = min(now, around);
+  var hi = max(now, around);
+  let edge = vec2i(size) - 1;
+  for (var i = 0; i < 4; i++) {
+    let c = textureLoad(signalIn, clamp(p + 5 * CROSS[i], vec2i(0), edge), 0).rgb;
+    lo = min(lo, c);
+    hi = max(hi, c);
+  }
+  let old = clamp(textureLoad(signalBefore, q, 0).rgb, 0.5 * lo, 2.0 * hi + 0.01);
+  // Longer than a shadow's history: sixteen frames are only one visit to every pixel of a block.
+  return vec4f(mix(now, old, historyWeight(motion.z, 0.97)), 1);
+}
+`,
+});
 
 // Averages of the environment map, large enough for a cosine lobe and small
 // enough that one ray's texel stands for its surroundings.

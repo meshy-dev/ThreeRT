@@ -3,6 +3,7 @@ import { counterWGSL } from "./hybrid-counters.ts";
 import { cellTraces, cellWGSL, coverageWGSL } from "./hybrid-coverage.ts";
 import { cutoutStartWGSL, findCutoutsWGSL, requestCutoutsWGSL } from "./hybrid-cutouts.ts";
 import { scatterWGSL } from "./hybrid-fog-scattering.ts";
+import { historyWGSL, separateBlendWGSL } from "./hybrid-history-filter.ts";
 import { pixelsWGSL } from "./hybrid-pixels.ts";
 import { lightUse } from "./hybrid-receiver.ts";
 import { tally, tallyReceiver } from "./hybrid-sampling.ts";
@@ -145,3 +146,11 @@ fn ${cutouts === "test" ? "testCutouts" : "traceShadows"}(@builtin(global_invoca
 }
 `;
 }
+
+/** The history of the shadows and of the occlusion with them. A channel that has gone to another lamp starts anew. */
+export const shadowHistoryWGSL = (view: ViewProgram) => historyWGSL(view, {
+  entry: "accumulateShadows",
+  format: "rgba8unorm",
+  // A frame has occlusion samples in a quarter of the cells. Their spread is noise, not the bounds of the signal.
+  blend: separateBlendWGSL(view.grid.shadow, "vec4f(params.shadowHistory,1.0)", view.interleavedAO ? "vec4f(0,0,0,0.35)" : undefined),
+});

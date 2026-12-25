@@ -83,7 +83,7 @@ for (const [trial,order] of orders.entries()) {
           return f.ns/1e6;
         });
         timings.push({scene,mode,trial,probe,samples,trace:pass("shadows","occlusion","indirect light"),resolve:pass("resolve"),
-          temporal:pass("reproject","accumulate","reflection denoise")});
+          temporal:pass("reproject","shadow history","diffuse history","reflection history","reflection denoise")});
       }
       console.log(trial+1,scene,mode,probe,distribution(timings.at(-1)!.samples).p50.toFixed(3));
     }

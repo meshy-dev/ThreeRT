@@ -502,7 +502,7 @@ test("prepared programs coalesce, recover after failure and cannot replace an un
     createComputePipeline:()=>({label:"sync"}),
     createBindGroupLayout:()=>({}),createPipelineLayout:()=>({}),
   } as unknown as GPUDevice;
-  const entries:Entry[]=["traceShadows","resolve","reproject","accumulate"];
+  const entries:Entry[]=["traceShadows","resolve","reproject","accumulateShadows"];
   const code=(key:string)=>[{label:"test",entries,code:key+entries.map(name=>` fn ${name}() {}`).join("")}];
   const cache=new VisibilityPipelines(device);
   const make=(key:string)=>cache.compileAsync(key,()=>code(key));

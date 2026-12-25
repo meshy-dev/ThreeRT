@@ -1,12 +1,13 @@
 import { hitEntries, type Entry } from "./hybrid-pipelines.ts";
-import { occlusionWGSL, sparseOcclusionWGSL } from "./hybrid-occlusion.ts";
+import { interleavedHistoryWGSL, occlusionWGSL, sparseOcclusionWGSL } from "./hybrid-occlusion.ts";
 import type { planSampling } from "./hybrid-options.ts";
-import { probeEntries, probeRaysWGSL } from "./hybrid-probes.ts";
+import { probeEntries, probeHistoryWGSL, probeRaysWGSL } from "./hybrid-probes.ts";
 import { cellRaysWGSL, radianceEntries } from "./hybrid-radiance.ts";
 import { resolveWGSL } from "./hybrid-ray-resolve.ts";
-import { receiverRaysWGSL } from "./hybrid-receiver-rays.ts";
-import { shadowsWGSL } from "./hybrid-shadows.ts";
-import { temporalWGSL } from "./hybrid-temporal.ts";
+import { diffuseHistoryWGSL, receiverRaysWGSL } from "./hybrid-receiver-rays.ts";
+import { reflectionFilterWGSL } from "./hybrid-reflection-filter.ts";
+import { shadowHistoryWGSL, shadowsWGSL } from "./hybrid-shadows.ts";
+import { reprojectionWGSL } from "./hybrid-temporal.ts";
 import { thinFilterWGSL } from "./hybrid-thin-reflections.ts";
 import type { ViewProgram } from "./hybrid-variant.ts";
 
@@ -27,8 +28,14 @@ export function viewShaders(view: ViewProgram, plan: Pick<ReturnType<typeof plan
   add("shadows", shadowsWGSL(view, view.cutoutPass ? "find" : undefined), "traceShadows");
   if (view.cutoutPass) add("cutouts", shadowsWGSL(view, "test"), "testCutouts");
   if (plan.resolve) add("resolve", resolveWGSL(view), "resolve");
-  if (plan.motion) add("history", temporalWGSL(view), "reproject", ...(plan.accumulate ? ["accumulate"] as const : []),
-    ...(view.reflectionDenoising ? ["filterReflections"] as const : []));
+  if (plan.motion) add("reprojection", reprojectionWGSL(view), "reproject");
+  if (plan.accumulate) {
+    add("shadow history", shadowHistoryWGSL(view), "accumulateShadows");
+    const diffuse = view.interleavedGI ? interleavedHistoryWGSL : view.probes ? probeHistoryWGSL : diffuseHistoryWGSL;
+    if (view.interleavedGI || view.paths) add("diffuse history", diffuse(view), "accumulateDiffuse");
+    if (view.paths) add("reflection history", reflectionFilterWGSL(view), "accumulateReflections",
+      ...(view.reflectionDenoising ? ["filterReflections"] as const : []));
+  }
   if (view.thinReflections && plan.resolve) add("pane filter", thinFilterWGSL(view), "thinHorizontal", "thinVertical");
   if (view.radianceCache) add("radiance cache", cellRaysWGSL(view), ...radianceEntries);
   if (view.probes) add("probes", probeRaysWGSL(view), ...probeEntries);

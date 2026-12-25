@@ -9,7 +9,7 @@ import type { RayScene } from "./three-compat.ts";
 export type PipelineSource = "render" | "compileAsync" | "cache";
 export const hitEntries = ["traceHits", "hitOffsets", "groupHits", "shadeHits"] as const;
 type HitEntry = typeof hitEntries[number];
-type ViewEntry = "traceShadows" | "traceOcclusion" | "filterReflections" | "resolve" | "reproject" | "accumulate" | "indirectLight" | RadianceEntry | ProbeEntry | "occlude" | "widenRows" | "widenColumns" | "testCutouts" | "thinHorizontal" | "thinVertical";
+type ViewEntry = "traceShadows" | "traceOcclusion" | "filterReflections" | "resolve" | "reproject" | "accumulateShadows" | "accumulateDiffuse" | "accumulateReflections" | "indirectLight" | RadianceEntry | ProbeEntry | "occlude" | "widenRows" | "widenColumns" | "testCutouts" | "thinHorizontal" | "thinVertical";
 export type Entry = HitEntry | ViewEntry;
 type Source = () => EffectShader[];
 
@@ -24,7 +24,9 @@ const labels: Record<Entry, string> = {
   traceOcclusion: "occlusion",
   resolve: "resolve",
   reproject: "reproject",
-  accumulate: "accumulate",
+  accumulateShadows: "shadow history",
+  accumulateDiffuse: "diffuse history",
+  accumulateReflections: "reflection history",
   filterReflections: "reflection denoise",
   traceHits: "trace hits",
   hitOffsets: "hit offsets",

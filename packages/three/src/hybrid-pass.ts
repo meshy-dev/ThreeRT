@@ -237,10 +237,7 @@ export class VisibilityPass {
       bounce: !!this.bounce,
       diffuse: !!this.diffuseRays,
       occlusion: params.occlusionSamples > 0,
-      // Reserve for the largest accumulation variant, including both the
-      // material guide and vertex motion. Never drop history as meshes change.
-      reflectionDenoising: plan.accumulate && options.reflectionDenoising !== false && samples >= 1 &&
-        limits.maxStorageTexturesPerShaderStage >= 4 && limits.maxSampledTexturesPerShaderStage >= 13,
+      reflectionDenoising: plan.accumulate && options.reflectionDenoising !== false && samples >= 1,
       emitterFeedback: !!this.emitters?.feedback,
       coverageRepair: !!this.repair,
       cutouts: !!this.cutouts,
@@ -875,7 +872,7 @@ export class VisibilityPass {
     repair?.trace(graph, receivers!, { ...rays, ...expansion, ...occlusion("repaired occlusion", width, height) },
       batch.traceOcclusion, batch.traceShadows, batch.indirectLight);
     if (targets !== outputs)
-      temporal!.accumulate(graph, batch.accumulate!, batch.filterReflections, { ...surfaces, wideIn: expansion.wideIn }, motion!, targets, outputs);
+      temporal!.accumulate(graph, batch, { ...surfaces, wideIn: expansion.wideIn }, motion!, targets, outputs);
     stats.reflectionDenoisingBytes = temporal?.reflectionBytes ?? 0;
     stats.coverageRepairBytes = repair?.bytes ?? 0;
     stats.radianceCacheBytes = this.radiance?.bytes ?? 0;

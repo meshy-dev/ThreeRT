@@ -4,6 +4,7 @@ import { cellTraces, cellWGSL, coverageWGSL } from "./hybrid-coverage.ts";
 import { emitterFeedbackWGSL } from "./hybrid-emitter-feedback.ts";
 import { emitterSampling } from "./hybrid-emitter-sampling.ts";
 import { hitQueueWGSL } from "./hybrid-hit-queue-wgsl.ts";
+import { historyWGSL, lightBlendWGSL } from "./hybrid-history-filter.ts";
 import { pixelsWGSL } from "./hybrid-pixels.ts";
 import { probeLookupWGSL } from "./hybrid-probes.ts";
 import { radianceWGSL } from "./hybrid-radiance.ts";
@@ -264,3 +265,11 @@ ${indirectWGSL(view)}
 ${entry(false)}
 `;
 }
+
+/** The history of the diffuse light from these rays. */
+export const diffuseHistoryWGSL = (view: ViewProgram) => historyWGSL(view, {
+  entry: "accumulateDiffuse",
+  format: "rgba16float",
+  blend: lightBlendWGSL(view.grid.diffuse, view.filterIrradiance),
+  errors: view.sampling === "adaptive",
+});

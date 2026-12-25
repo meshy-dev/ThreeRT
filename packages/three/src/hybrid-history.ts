@@ -11,9 +11,18 @@ fn historyPixel(p: vec2i, size: vec2u, motion: vec2f) -> vec2i {
 }
 `;
 
+/** Where a point was before its vertices moved, for the rows of the motion table. */
+export const previousPoseWGSL = (deformed: boolean) => /* wgsl */ `
+${deformed ? "@group(0) var vertexDelta: texture_2d<f32>;" : ""}
+fn previousPose(p: vec2i, world: vec3f) -> vec4f {
+  return vec4f(world${deformed ? " + textureLoad(vertexDelta,p,0).xyz" : ""},1);
+}
+`;
+
 // Adaptive feedback lives in existing temporal textures. The motion pass
-// writes an exact integer to velocity.w. The diffuse RGB signal has a spare
-// alpha channel for two 5-bit RMS residuals (at most 1023 in binary16).
+// writes an exact integer to velocity.w. The history of the diffuse light has a
+// spare alpha channel for two 5-bit RMS residuals (at most 1023 in binary16),
+// its own in the low bits and that of the reflections above.
 export const classifyHistory = (bounce: boolean) => /* wgsl */ `
 fn budgetFlags(q: vec2i, speed: f32, info: vec4f, facing: f32, response: f32, measured: bool) -> u32 {
   // The mask includes light intensity / AO strength. Recover occlusion
@@ -135,32 +144,10 @@ fn materialSupport(q: vec2i, size: vec2u, prev: vec4u, tag: u32) -> f32 {
 }
 `;
 
-export const reflectionHistory = (guide: boolean, independent: boolean) => /* wgsl */ `
+/** Where the last frame showed what a pixel reflects now. */
+export const mirrorHistoryWGSL = (guide: boolean, independent: boolean) => /* wgsl */ `
 ${reflectionFootprint(guide,independent)}
 ${guide && independent ? reflectionAngular : ""}
-// Error relative to the last estimate before neighbourhood clamping. Keep
-// negative environment corrections. A small dark-region floor avoids
-// allocating extra samples to imperceptible changes near black.
-fn residual2(current: vec3f, previous: vec3f) -> f32 {
-  let weights = vec3f(0.2126,0.7152,0.0722);
-  let magnitude = dot(max(abs(current),abs(previous)),weights);
-  let e = saturate(dot(abs(current-previous),weights) / (0.06 + magnitude));
-  return e*e;
-}
-fn encodeResidual(p: vec2i, q: vec2i, specQ: vec2i, age: f32, risk: f32) -> f32 {
-  if (age < 2.0) { return 1023.0; }
-  let old = textureLoad(previousDiffuse,q,0);
-  let packed = u32(old.w);
-  let rms = vec2f(f32(packed & 31u),f32(packed >> 5u)) / 31.0;
-  let e = vec2f(residual2(textureLoad(diffuseIn,p,0).rgb, old.rgb),
-    residual2(textureLoad(specularIn,p,0).rgb, textureLoad(previousSpecular,specQ,0).rgb));
-  // Reuse the high five bits. Newly disoccluded or unstable highlights
-  // should not have to wait for the residual moving average to catch up.
-  let error = sqrt(mix(rms*rms,e,max(0.25,1.0/(age-1.0))));
-  let value = vec2u(round(31.0 * max(error,vec2f(0.0,risk))));
-  return f32(value.x | (value.y << 5u));
-}
-
 // Approximate a local mirror only when the old receiver is still visible
 // on the same surface. Curvature shortens the virtual image distance.
 // Motion of the reflected object itself still needs neighbourhood clamping.

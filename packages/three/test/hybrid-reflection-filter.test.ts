@@ -4,6 +4,7 @@ import * as T from "three/webgpu";
 import { directPlan } from "../src/hybrid-frame-plan.ts";
 import { checkHybridOptions } from "../src/hybrid-options.ts";
 import { Access, RenderGraph } from "../src/hybrid-graph.ts";
+import type { Batch } from "../src/hybrid-pipelines.ts";
 import { Shader } from "../src/hybrid-shader.ts";
 import { TemporalFilter } from "../src/hybrid-temporal.ts";
 import { ViewParams } from "../src/hybrid-view.ts";
@@ -16,13 +17,16 @@ test("independent reflection history requires a boolean override", () => {
 
 // The resources of the real passes, without their work.
 const shader = new Shader("history", `
-@group(0) var raw: texture_2d<f32>;
+@group(0) var signalIn: texture_2d<f32>;
+@group(0) var signalBefore: texture_2d<f32>;
+@group(0) var signalOut: texture_storage_2d<rgba8unorm,write>;
 @group(0) var diffuseIn: texture_2d<f32>;
 @group(0) var specularIn: texture_2d<f32>;
-@group(0) var visibility: texture_storage_2d<rgba8unorm,write>;
-@group(0) var diffuseOut: texture_storage_2d<rgba16float,write>;
 @group(0) var specularOut: texture_storage_2d<rgba16float,write>;
+@group(0) var previousDiffuse: texture_2d<f32>;
 @group(0) var previousSpecular: texture_2d<f32>;
+@group(0) var reflectionError: texture_2d<u32>;
+@group(0) var reflectionErrorOut: texture_storage_2d<r32uint,write>;
 @group(0) var oldGuide: texture_2d<u32>;
 @group(0) var newGuide: texture_storage_2d<rgba32uint,write>;
 @group(0) var velocityOut: texture_storage_2d<rgba16float,write>;
@@ -30,12 +34,16 @@ const shader = new Shader("history", `
 @group(0) var oldMoments: texture_2d<u32>;
 @group(0) var newMoments: texture_storage_2d<r32uint,write>;
 @compute @workgroup_size(8,8) fn reproject() { _ = oldGuide; _ = newGuide; _ = velocityOut; }
-@compute @workgroup_size(8,8) fn accumulate() {
-  _ = raw; _ = diffuseIn; _ = specularIn; _ = visibility; _ = diffuseOut; _ = specularOut;
-  _ = previousSpecular; _ = oldGuide; _ = velocity; _ = oldMoments; _ = newMoments;
+@compute @workgroup_size(8,8) fn accumulateShadows() { _ = signalIn; _ = signalBefore; _ = signalOut; _ = velocity; }
+@compute @workgroup_size(8,8) fn accumulateReflections() {
+  _ = diffuseIn; _ = specularIn; _ = specularOut; _ = previousDiffuse; _ = previousSpecular; _ = reflectionErrorOut;
+  _ = oldGuide; _ = velocity; _ = oldMoments; _ = newMoments;
 }
-@compute @workgroup_size(8,8) fn filterReflections() { _ = specularIn; _ = specularOut; _ = oldGuide; _ = oldMoments; }`);
-const [reproject, accumulate, display] = ["reproject", "accumulate", "filterReflections"].map(name => shader.kernel(name, name));
+@compute @workgroup_size(8,8) fn filterReflections() { _ = diffuseIn; _ = previousSpecular; _ = specularOut; _ = oldGuide; _ = oldMoments; }
+@compute @workgroup_size(8,8) fn accumulateDiffuse() { _ = signalIn; _ = signalBefore; _ = signalOut; _ = velocity; _ = reflectionError; }`);
+const order = ["reproject", "accumulateShadows", "accumulateReflections", "filterReflections", "accumulateDiffuse"] as const;
+const batch = Object.fromEntries(order.map(name => [name, shader.kernel(name, name)])) as unknown as Batch;
+const reproject = batch.reproject!;
 
 test("reflection history uses the current parity across display filtering, regridding and disposal", t => {
   for (const [key, value] of Object.entries({
@@ -98,21 +106,27 @@ test("reflection history uses the current parity across display filtering, regri
     const targets = filter.targets(graph, handles, true);
     // The rays write all three.
     for (const target of targets) graph.addComputePass("rays").useTexture(target, Access.writeAll).setRenderFunc(() => {});
-    filter.accumulate(graph, accumulate, display, {}, motion, targets, handles);
+    filter.accumulate(graph, batch, {}, motion, targets, handles);
     graph.endRecordingAndExecute(encoder);
     const passes = commands.splice(0);
-    assert.deepEqual(passes.map(p => p.label), ["reproject", "accumulate", "filterReflections"]);
-    const [first, second, third] = passes.map(named);
-    assert.equal(first.oldGuide, second.oldGuide);
-    assert.equal(first.newGuide, third.oldGuide);
-    assert.equal(second.newMoments, third.oldMoments);
-    assert.notEqual(second.oldMoments, third.oldMoments);
-    assert.equal(third.specularOut, outputs[2]);
-    assert.equal(third.specularIn, second.specularIn);
-    assert.notEqual(third.specularIn, outputs[2]);
+    assert.deepEqual(passes.map(p => p.label), order);
+    const [motionPass, shadows, reflections, display, diffuse] = passes.map(named);
+    assert.equal(motionPass.oldGuide, reflections.oldGuide);
+    assert.equal(motionPass.newGuide, display.oldGuide);
+    assert.equal(reflections.newMoments, display.oldMoments);
+    assert.notEqual(reflections.oldMoments, display.oldMoments);
+    assert.equal(display.specularOut, outputs[2]);
+    assert.equal(display.previousSpecular, reflections.previousSpecular);
+    assert.notEqual(reflections.specularIn, outputs[2]);
+    // Every signal has a history of its own, and the errors of the reflections go into that of the diffuse light.
+    assert.equal(new Set([shadows.signalBefore, diffuse.signalBefore, reflections.previousSpecular]).size, 3);
+    assert.deepEqual([shadows.signalOut, diffuse.signalOut], outputs.slice(0, 2));
+    assert.equal(diffuse.signalIn, reflections.diffuseIn);
+    assert.equal(diffuse.signalBefore, reflections.previousDiffuse);
+    assert.equal(diffuse.reflectionError, reflections.reflectionErrorOut);
     assert.equal(filter.reflectionBytes, w*h*8);
     outputs.forEach(o => o.destroy());
-    return second;
+    return reflections;
   }
   const first = draw(51,33);
   const next = draw(51,33);
