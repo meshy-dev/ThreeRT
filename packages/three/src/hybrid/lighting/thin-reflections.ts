@@ -87,7 +87,7 @@ export const thinTrace = (recover = false) => /* wgsl */ `
 // Only the front pane owns the sample. Depth-gate each tap and retain
 // Three's radiance on deeper layers, at silhouettes or when no ray fits.
 export function resolveThinRadiance(
-  target: THREE.StorageTexture, half: boolean, ortho: boolean, visible: THREE.Node<"float">
+  target: THREE.StorageTexture, half: boolean, ortho: boolean
 ) {
   return Fn(() => {
     const range = (ortho ? positionView.z.negate().sub(cameraNear) : positionView.length()).toVar();
@@ -103,7 +103,6 @@ export function resolveThinRadiance(
       sum.addAssign(tap.rgb.mul(w));
       mass.addAssign(w);
     }
-    const radiance = sum.div(mass.max(0.0001)).mul(visible);
-    return vec4(radiance, mass.mul(5).saturate());
+    return vec4(sum.div(mass.max(0.0001)), mass.mul(5).saturate());
   })();
 }

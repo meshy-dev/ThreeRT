@@ -1,12 +1,11 @@
 import * as THREE from "three/webgpu";
-import { mix, reflectVector } from "three/tsl";
+import { mix } from "three/tsl";
 import { normalTarget } from "../view/gbuffer.ts";
 import type { Resources } from "../graph/graph.ts";
 import { mutePrepassCallbacks, NormalMaterials, paneMRT } from "./prepass.ts";
 import { mapRadiance } from "../view/receiver.ts";
 import type { ViewRecording } from "../view/recording.ts";
 import { resolveThinRadiance } from "../lighting/thin-reflections.ts";
-import type { SkyTint } from "./sky-tint.ts";
 import type { Builder, Draw } from "../../three-compat.ts";
 
 /** Reflections in thin glass. The nearest pane has a depth buffer and normals of its own, and a ray for its gloss. */
@@ -69,17 +68,16 @@ export class PaneReflections {
     view.dispatch(thinVertical, { ...resources, thinInput: rows }, width, height);
   }
 
-  /** Lets a pane reflect them in the camera pass, with its own BRDF. Where there are none it keeps the environment map,
-   * in the color of the sky the rays see. Three skips the light in a context for transparent materials, so this
-   * exchanges what the lights and the environment have gathered, before the lighting model turns it into indirect light. */
-  light(builder: Builder, half: boolean, visible: THREE.Node<"float">, sky?: SkyTint) {
+  /** Lets a pane reflect them in the camera pass, with its own BRDF. Where there are none it keeps the environment.
+   * Three skips the light in a context for transparent materials, so this exchanges what the lights and the
+   * environment have gathered, before the lighting model turns it into indirect light. */
+  light(builder: Builder, half: boolean, visible: THREE.Node<"float">) {
     const { lightingModel: model } = builder.context;
     if (!model) return;
     const { radiance } = this, { indirect } = model, ortho = builder.camera instanceof THREE.OrthographicCamera;
     model.indirect = function (b) {
-      const hit = resolveThinRadiance(radiance, half, ortho, visible).toVar();
-      const tint = sky?.at(reflectVector).toVar();
-      mapRadiance(b, incoming => mix(tint ? incoming.mul(tint) : incoming, hit.rgb, hit.a));
+      const hit = resolveThinRadiance(radiance, half, ortho).toVar();
+      mapRadiance(b, incoming => mix(incoming, hit.rgb, hit.a).mul(visible));
       indirect.call(this, b);
     };
   }

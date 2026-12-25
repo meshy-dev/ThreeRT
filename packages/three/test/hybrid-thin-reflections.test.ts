@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { planRayGrid } from "../src/hybrid/settings/options.ts";
 import * as T from "three/webgpu";
-import { float } from "three/tsl";
+import { uniform, vec3 } from "three/tsl";
 import { NormalMaterials } from "../src/hybrid/raster/prepass.ts";
 import { KeepLookup } from "../src/hybrid/raster/overrides.ts";
 import { PaneReflections } from "../src/hybrid/raster/panes.ts";
@@ -30,18 +30,24 @@ test("a pane reflects the rays in place of the sky, with its own BRDF",()=>{
   const panes=new PaneReflections(()=>true), sky=new SkyTint();
   for (const clearcoat of [0,1]) {
     const pane=new T.MeshPhysicalNodeMaterial({transparent:true,opacity:0.4,clearcoat});
+    pane.envNode=vec3(0.2,0.3,0.4);
     const code=cameraShader(pane,[new T.AmbientLight()],lights=>new Map([[lights,(b:Builder)=>{
-      panes.light(b,true,float(1),sky);
+      panes.light(b,true,uniform(1));
+      sky.apply(b);
       return new KeepLookup(lights,entries=>entries);
     }]])).split("fn main(")[1]!;
     // Every lobe exchanges what it has gathered once, and only its BRDF reads the result.
     const lobes=["radiance",...(clearcoat?["clearcoatRadiance"]:[])];
     for (const lobe of lobes) {
-      const gathered=code.search(new RegExp(`\\b${lobe} = \\( ${lobe} \\+`));
-      const exchanged=[...code.matchAll(new RegExp(`\\b${lobe} = mix\\( \\( ${lobe} \\*`,"g"))];
+      const all=(pattern:string)=>[...code.matchAll(new RegExp(pattern,"g"))];
+      const gathered=all(`\\b${lobe} = \\( ${lobe} \\+.*`), tinted=all(`\\b${lobe} = mix\\( (nodeVar\\d+), ${lobe}, nodeVar\\d+ \\)`);
+      const exchanged=all(`\\b${lobe} = \\( mix\\( ${lobe}, `);
       const shaded=code.search(new RegExp(lobe==="radiance"?"\\bindirectSpecular = \\( indirectSpecular \\+":"\\bclearcoatSpecularIndirect = \\( clearcoatSpecularIndirect \\+"));
-      assert.equal(exchanged.length,1,code);
-      assert.ok(gathered>0 && gathered<exchanged[0]!.index && exchanged[0]!.index<shaded,code);
+      // The color of the sky is for the environment, not for the ambient light beside it.
+      assert.deepEqual([gathered.length,tinted.length,exchanged.length],[2,1,1],code);
+      const from=code.indexOf(`${tinted[0]![1]} = ${lobe};`), inside=gathered.filter(({index})=>index>from && index<tinted[0]!.index);
+      assert.ok(from>0 && inside.length===1 && inside[0]![0].includes("0.2, 0.3, 0.4"),code);
+      assert.ok(Math.max(...gathered.concat(tinted).map(({index})=>index))<exchanged[0]!.index && exchanged[0]!.index<shaded,code);
     }
     assert.equal(code.match(/textureLoad\(/g)?.length,4,"one bilinear fetch for all lobes");
   }
