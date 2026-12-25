@@ -2,13 +2,15 @@
 // A browser lays the page out when a script reads, and keeps the result until something changes. The page's view is such a
 // browser. So what has changed goes there in one message with the question, and the script waits for the answer.
 // (runtime/dom/measure.ts is the other side.)
+import { BODY } from "./changes.ts";
+import type { Found, Played } from "./animations.ts";
 
 /** `[what, element, ...]`. An element goes by its number there. The body is -1 and the document's own element -2. */
 export type Question = [what: string, ...about: (string | number)[]];
 export type Sizes = [node: number, box: string, turn: number][];
 export type Sight = [observer: number, root: number, margin: string, thresholds: number[], nodes: number[]][];
 /** Goes to the view beside its changes. */
-export interface Asked {
+export interface Asked extends Played {
   ask?: Question[];
   /** The page's fonts are there. */
   fonts?: boolean;
@@ -26,7 +28,6 @@ export interface View {
   tell(message: object): void;
 }
 
-const BODY = -1, ROOT = -2;
 /** Its box (4), and of `offset`, `client` and `scroll` the left, top, width and height. Then the offset parent. */
 export type Measures = number[];
 const NOTHING: Measures = Array(17).fill(0);
@@ -75,8 +76,7 @@ export function installLayout(doc: Document, g: any, page: Page) {
   const forget = () => answers.clear();
   const note = (key: string, one: Question) => { if (asked && asked.size < 256) asked.set(key, one); };
 
-  const idOf = (el: Element) => el === doc.body ? BODY : el === root ? ROOT : page.id(el);
-  const find = (id: number): Element | null => id === BODY ? doc.body : id === ROOT ? root : page.node(id) ?? null;
+  const idOf = page.id, find = (id: number): Element | null => page.node(id) ?? null;
   /** The number of an element is only known once the view has it, so the question is made after that. */
   function read(question: () => Question | undefined) {
     if (!page.shows() || !view.open()) return;
@@ -292,6 +292,8 @@ export function installLayout(doc: Document, g: any, page: Page) {
       : x >= 0 && y >= 0 && x < innerWidth && y < innerHeight ? page.stage() ?? doc.body : null,
     allAt: (x: number, y: number): Element[] => (read(() => ["allAt", x, y]) ?? []).map(find).filter(Boolean),
     parent: (el: Element) => find(measures(el)[16]),
+    /** The animations that its styles give an element, or what is in it too. */
+    animations: (el: Element, deep: boolean): Found[] | undefined => about(el, "animations", deep ? 1 : 0),
     due: () => due,
     /** A new view knows nothing. */
     reset() { told = ""; due = true; forget(); },
