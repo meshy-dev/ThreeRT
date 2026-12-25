@@ -37,8 +37,8 @@ export interface Thing {
   what?: string; meshes?: number;
   /** How large it is, and how large the clicked mesh alone. */
   size?: Vec3; own?: Vec3;
-  /** One of many instances: its number, how many were drawn, and where it and two others were in the mesh when the game
-   *  first drew them. */
+  /** One of many instances: its number, from 0, how many were drawn, and where it was in the mesh when the game first drew
+   *  them. `others`: where the first and the last of them were, in this order, also when it is one of these itself. */
   nth?: number; of?: number; at?: Vec3; others?: Vec3[];
   /** The point it turns around, in its own space. */
   about: Vec3;
@@ -219,10 +219,16 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
   }
   for (const [i, change] of (plan.change ?? []).entries()) {
     if (!change || typeof change !== "object") { problems.push({ step: `change ${i + 1}`, field: "change", value: change, message: "A change has to be an object.", example: tunable[0] ? changeOf(tunable[0]) : EXAMPLE }); continue; }
-    const { step: id, ...fields } = change;
+    const { step: id, op, ...fields } = change;
     let s: Step | undefined = next[mine(id, "step", "change", tunable[0] ? changeOf(tunable.find(t => t.op === String(id).replace(/\d+$/, "")) ?? tunable[0]) : EXAMPLE)];
     if (!s) continue;
     if (OPERATIONS[s.op].file) { problems.push({ step: id, field: "step", value: id, message: `${id} has its parts from a file and nothing to change. It stays as it is. Add a step instead, which works on those parts.`, example: { add: [{ op: "scale", height: 0.8 }] } }); continue; }
+    if (op !== undefined && op !== s.op) {
+      // One that is there, at a place that needs no click.
+      const other = PLANNED.includes(op as string) ? { op: op as string, where: OPERATIONS[op as string].where.find(w => w !== "click") } : EXAMPLE.add![0];
+      problems.push({ step: id, field: "op", value: op, message: `${id} is a ${s.op}, and a change can't make another operation of it. Remove it and add the other one.`, allowed: `${s.op}, or no op`, example: { remove: [id], add: [other] } });
+      continue;
+    }
     const written = { op: s.op, part: s.part, where: s.where, above: s.above, below: s.below, ...s.values, ...fields };
     const found: Problem[] = [], checked = checkStep(id, written, s.part && fields.part === undefined ? [...parts, s.part] : parts, !!(place.at ?? s.at), found);
     if (!checked) {
@@ -278,6 +284,7 @@ export function slidersFor(steps: Step[], before: Step[], plan: Plan, unknown: s
   for (const s of plan.sliders ?? []) {
     const step = fresh.find(f => f.id === s.step) ?? fresh.find(f => f.op === s.step) ?? fresh[Number(s.step) - 1];
     if (OPERATIONS[step?.op]?.params[s.param!]?.kind !== "number") unknown.push(`There is no number ${JSON.stringify(s.param)} in a new or changed step ${JSON.stringify(s.step)}, so it gets no slider.`);
+    else if (out.length >= 5 && !out.some(o => o.step === step.id && o.param === s.param)) unknown.push(`An edit has 5 sliders at most, so ${step.id}.${s.param} gets none.`);
     add(step, s.param, s.label);
   }
   // First the main amount of every new step, then the others while there are few.

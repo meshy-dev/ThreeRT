@@ -236,10 +236,14 @@ export class Store {
     const id = file.versions.reduce((n, v) => Math.max(n, v.id), 0) + 1, names = copiesIn(version.steps), has = file.copies ?? {}, isNew = (name: string) => !has[name];
     file.versions = [...file.versions.slice(0, file.versions.findIndex(v => v.id === file.current) + 1), { id, ...version }];
     file.source ||= this.source(file.asset).hash;
-    // Somebody else's file can know more than what the game showed here some time ago.
+    // That others start from its place can come out later than the rest, and is only true of the place that the file has.
+    for (const c of this.shown()[file.asset] ?? []) if (c.shared && has[c.id] && String(has[c.id].at) === String(c.at)) has[c.id].shared = true;
+    // Somebody else's file can know more than what the game showed here some time ago. What it says of a copy stays, or
+    // that copy's steps would go to another one.
     if (apart(version.steps).some(isNew) || Object.keys(has).length < MOST && names.some(isNew)) {
       const own = file.versions.flatMap(v => apart(v.steps));
-      file.copies = known(this.copies(file.asset, file), own, own.length ? own : names);
+      const all = this.copies(file.asset, file).map(c => has[c.id] ? { id: c.id, up: [0, 1, 0] as Vec3, ...has[c.id] } : c);
+      file.copies = known(all, own, own.length ? own : names);
     }
     return file.current = id;
   }
@@ -248,7 +252,10 @@ export class Store {
   apply(key: string, plan: Plan, place: Place, by: Version["by"], note?: string, dry = false, expect?: number) {
     return this.change(key, place, { by, note, dry, expect }, (before, { model }) => {
       const steps = applyPlan(before, plan, [...new Set(model.parts.map(p => p.name))], place), unknown: string[] = [], sliders = plan.sliders?.length === 0 ? [] : slidersFor(steps, before, plan, unknown);
-      return { steps, sliders, warnings: by === "cli" ? unknown.map(message => ({ step: "sliders", message })) : [] };
+      // What only some copies have shows on one of them.
+      const text = (list: Step[]) => list.map(s => JSON.stringify(s)), differ = [...steps.filter(s => !text(before).includes(JSON.stringify(s))), ...before.filter(s => !steps.some(o => o.id === s.id))];
+      const copy = !place.on && differ.every(s => s.on) ? differ[0]?.on![0] : undefined;
+      return { steps, sliders, copy, warnings: by === "cli" ? unknown.map(message => ({ step: "sliders", message })) : [] };
     });
   }
 

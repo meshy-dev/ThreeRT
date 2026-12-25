@@ -14,12 +14,12 @@
 // missing in older files, so readEdits() then has to take them without it, and the operation has to do what it did before.
 import type { Vec3 } from "./model.ts";
 import { OPERATIONS } from "./ops.ts";
-import { allowed, fits, type Slider, type Step } from "./plan.ts";
+import { allowed, fits, type Slider, type Step, type Thing } from "./plan.ts";
 
 export const FORMAT = 1;
 export interface Version { id: number; by: "note" | "slider" | "cli"; note?: string; steps: Step[]; sliders: Slider[] }
 /** What a copy is known by when the game's code has changed and its number is another one's. All of it is about the copy's
- *  first mesh, when the game first showed it. */
+ *  first mesh, from the first edit that the file knows it from, and stays as it is. Only `shared` can come later. */
 export interface CopyFacts {
   /** Which way is up in the asset's own space, if that is not y. */
   up?: Vec3;
@@ -62,7 +62,15 @@ const object = (must: Record<string, Check>, may: Record<string, Check> = {}): C
 };
 const WHOLE = "the file";
 
-const THING = object({ part: name, up: whole(0), about: vec3 }, { name, what: name, meshes: whole(1), size: vec3, own: vec3, frame: numbers(4), nth: whole(0), of: whole(1), at: vec3, others: list(vec3) });
+const THING_FIELDS = object({ part: name, up: whole(0), about: vec3 }, { name, what: name, meshes: whole(1), size: vec3, own: vec3, frame: numbers(4), nth: whole(0), of: whole(1), at: vec3, others: list(vec3) });
+const THING: Check = (value, at) => {
+  THING_FIELDS(value, at);
+  const { nth, of, at: place, others } = value as Thing, all = [nth, of, place, others];
+  if (all.every(v => v === undefined)) return;
+  if (all.includes(undefined)) throw new Error(`${at} is one of many instances, which needs nth, of, at and others`);
+  if (nth! >= of!) throw new Error(`${at}.nth is ${nth} and has to be less than of, which is ${of}`);
+  if (others!.length !== 2) throw wrong(`${at}.others`, others, "2 places");
+};
 const STEP = object({ id: name, op: name, values: byName(() => {}), seed: whole(0), up: way },
   { part: name, where: name, above: share, below: share, file: is(v => /^[0-9a-f]{16}$/.test(String(v)), "the name of a file in edits/parts"), on: list(name), except: list(name), within: list(name), ups: byName(way), at: vec3, facing: way, right: way, away: way, thing: THING });
 const step: Check = (value, at) => {

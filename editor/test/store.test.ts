@@ -267,6 +267,9 @@ test("a slider that is no slider is refused, and one for a number that is not th
   assert.throws(() => go([{ step: "1", param: "depth", label: 5 }]), /label is 5, which is no text/);
   assert.match(go([{ step: "zz", param: "nope" }]).warnings[0].message, /no number "nope" in a new or changed step "zz"/);
   assert.deepEqual(go([{ step: "1", param: "depth" }]).warnings, []);
+  const six = ["amount", "patchy", "thickness"].map(param => ({ step: "cover", param })).concat(["amount", "grain", "jagged"].map(param => ({ step: "roughen", param })));
+  const { sliders, warnings } = s.apply(rock, { add: [{ op: "cover" }, { op: "roughen" }], sliders: six }, {}, "cli", undefined, true);
+  assert.deepEqual([sliders.length, warnings.filter(w => w.step === "sliders").map(w => w.message)], [5, ["An edit has 5 sliders at most, so roughen1.jagged gets none."]]);
 });
 
 // ---------------------------------------------------------------------------------------------- copies, and other programs

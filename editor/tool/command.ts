@@ -3,7 +3,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
 import type { Args } from "../../cli/threert.ts";
-import { describe, partFacts, whyNot, writeStep } from "../asset/describe.ts";
+import { describe, partFacts, whyNot, writeStep as written } from "../asset/describe.ts";
 import { editOptions } from "./flags.ts";
 import { OPERATIONS } from "../asset/ops.ts";
 import { allPictures } from "../asset/pictures.ts";
@@ -39,8 +39,7 @@ Options, with the commands that take them. A command refuses all others.
   --copy <ids>      only these copies, such as rock#2,rock#5 (default: all). show says which are known. The game will tell
                     them when the editor runs in it, and until then there are none (show, apply, replace, set)
   --up <x,y,z>      which way is up, in the asset's own space (default: as the copy stands, or 0,1,0) (show, apply)
-  --at <x,y,z>      a spot on the surface, in the asset's own space, for "where": "click". --facing gives its direction
-                    (show, apply)
+  --at <x,y,z>      a spot on the surface, in the asset's own space, for "where": "click". --facing gives its direction (apply)
   --with <file>     the GLB that has come back, --part <name> to take only this part from it (replace)
   --dry-run         check a change and say what it would do, without saving it (apply, replace, set)
   --expect <n>      fail when the asset is not at this version (all commands on an asset)
@@ -49,6 +48,8 @@ Options, with the commands that take them. A command refuses all others.
 Several programs may edit at once: a change is made to the newest version, or refused when --expect names another.
 A plan applies completely or not at all. Edits are kept in the project's edits folder; asset files are never changed.
 `;
+
+const writeStep = (s: Step) => ({ ...written(s), ...(s.on ? { on: s.on } : {}), ...(s.except ? { except: s.except } : {}) });
 
 export async function edit(args: Args) {
   const [, command, name, ...rest] = args._, { flags } = args;
@@ -100,8 +101,11 @@ export async function edit(args: Args) {
     if (v && flag !== "at" && v.every(n => !n)) throw new Error(`--${flag} is a direction and can't be 0,0,0`);
     return v as [number, number, number] | undefined;
   };
+  // A name can have a comma in it, and each ends with # and a number.
+  const copies = () => str("copy")?.trim().split(/(?<=#\d+)\s*,\s*/);
   const place = (): Place => {
-    const p = store.place(key, str("copy")?.split(",")), up = vector("up"), at = vector("at"), facing = vector("facing");
+    const p = store.place(key, copies()), up = vector("up"), at = vector("at"), facing = vector("facing");
+    if (facing && !at) throw new Error("--facing is the direction of the spot that --at names, and there is no --at. Nothing was done.");
     return { ...p, ...(up ? { up, ups: undefined } : {}), ...(at ? { at, facing: facing ?? up ?? p.up } : {}) };
   };
 
@@ -118,7 +122,9 @@ export async function edit(args: Args) {
       const file = str("plan"), step = str("step");
       if (!file === !step) throw new Error("Give the change as --step '{...}' or --plan <file>");
       const plan: Plan = step ? { add: [parse(step, "--step", STEP) as WrittenStep] } : parse(file === "-" ? readFileSync(0, "utf8") : readFileSync(resolve(file!), "utf8"), file!, `{"add":[${STEP}]}`) as Plan;
-      report(store.apply(key, plan, place(), "cli", str("note"), flags.has("dry-run"), expect));
+      const where = place(), unused = idle(plan, flags.has("at"), flags.has("up"));
+      if (unused) throw new Error(`${unused} Nothing was done.`);
+      report(store.apply(key, plan, where, "cli", str("note"), flags.has("dry-run"), expect));
       return;
     }
     case "replace": {
@@ -126,13 +132,13 @@ export async function edit(args: Args) {
       if (!file) throw new Error(`threert edit replace ${name} --with <file.glb>. Write the file to start from with threert edit export ${name} --out <dir>.`);
       if (!existsSync(resolve(file))) throw new Error(`There is no file ${resolve(file)}`);
       const other = new Uint8Array(readFileSync(resolve(file))), same = await likeness(store.pictures(key), allPictures(other));
-      const done = store.replace(key, other, store.place(key, str("copy")?.split(",")), { part: str("part"), same, note: str("note") ?? `from ${basename(file)}`, dry: flags.has("dry-run"), expect });
+      const done = store.replace(key, other, store.place(key, copies()), { part: str("part"), same, note: str("note") ?? `from ${basename(file)}`, dry: flags.has("dry-run"), expect });
       report(done, done.kept.length ? `The file does not have ${done.kept.join(", ")}, so ${done.kept.length === 1 ? "that stays as it is" : "those stay as they are"}.` : "");
       return;
     }
     case "set": {
-      const [id, param] = (rest[0] ?? "").split("."), value = number(rest[1] ?? "");
-      if (!id || !param || !Number.isFinite(value)) throw new Error(`threert edit set ${name} <step>.<value> <number>, for example ${example(store, key)}`);
+      const [id, param, ...more] = (rest[0] ?? "").split("."), value = number(rest[1] ?? "");
+      if (!id || !param || more.length || !Number.isFinite(value)) throw new Error(`threert edit set ${name} <step>.<value> <number>, for example ${example(store, key)}`);
       if (!flags.has("copy")) { report(store.set(key, id, param, value, { dry: flags.has("dry-run"), expect })); return; }
       store.checkNumber(key, id, param, value);
       report(store.apply(key, { change: [{ step: id, [param]: value }] }, place(), "cli", `set ${id} ${param} ${value}`, flags.has("dry-run"), expect));
@@ -161,8 +167,18 @@ export async function edit(args: Args) {
       ...(said ? [said] : []),
       !r.changed ? `${r.key} stays at version ${r.version}: nothing to change` : flags.has("dry-run") ? `${r.key} would change` : `${r.key} is at version ${r.version}`,
       ...(r.changed ? [`Steps: ${r.steps.map(s => s.id).join(", ") || "none"}`, `Size: ${size(c.size.before)} → ${size(c.size.after)} m (x × y × z)`, `Triangles: ${c.triangles}, vertices ${c.verticesBefore} → ${c.vertices}`,
-        `Changed parts: ${c.partsChanged.join(", ") || "none"}`, ...(r.steps.some(moved) ? ["The move is saved, and nothing shows it yet: no exported file and no game."] : [])] : []), ...r.warnings.map(w => `Warning, ${w.step}: ${w.message}`)].join("\n"));
+        `Changed parts: ${c.partsChanged.join(", ") || "none"}`, ...(r.steps.some(moved) ? [`${flags.has("dry-run") ? "Nothing shows a move" : "The move is saved, and nothing shows it"} yet: no exported file and no game.`] : [])] : []), ...r.warnings.map(w => `Warning, ${w.step}: ${w.message}`)].join("\n"));
   }
+}
+
+/** Why a spot or a way up that was given would have no effect, if so. What is wrong with the plan itself is for apply to say. */
+function idle(plan: Plan, at: boolean, up: boolean): string | undefined {
+  const list = (v: unknown): Record<string, unknown>[] => Array.isArray(v) ? v.filter(s => s && typeof s === "object") : [];
+  const adds = list(plan?.add).map(s => ({ where: s.where, spec: Object.hasOwn(OPERATIONS, String(s.op)) ? OPERATIONS[String(s.op)] : undefined }));
+  if (adds.some(s => !s.spec)) return;
+  const spot = adds.some(s => (s.where ?? s.spec!.where[0]) === "click") || list(plan?.change).some(c => c.where === "click");
+  if (at && !spot) return `--at names a spot, and no step is for it. Put "where":"click" into the step that is, or leave --at out.`;
+  if (up && !spot && !adds.some(s => !s.spec!.scene)) return "--up is for new steps that shape or paint, and there is none. The others keep the way up that they have.";
 }
 
 /** The folder that a project has its assets in. */
@@ -195,7 +211,7 @@ export function catalogue(name?: string) {
 
 function helpFor(name?: string) {
   const one = ([op, o]: [string, (typeof OPERATIONS)[string]]) => [`${op}: ${o.doc}`, `  where: ${o.where.join(", ")}`,
-    ...Object.entries(o.params).map(([k, p]) => `  ${k}: ${allowed(p)}, default ${p.default}. ${p.doc}`), ...(o.scene || o.view ? ["  On the command line nobody looks at it: right is the world's +x, up +y and away -z."] : [])].join("\n");
+    ...Object.entries(o.params).map(([k, p]) => `  ${k}: ${allowed(p)}, default ${p.default}. ${p.doc}`), ...(o.scene ? ["  On the command line nobody looks at it: right is the world's +x, up +y and away -z."] : o.view ? ["  On the command line nobody looks at it: right is the asset's own +x and away its -z, or two other sides where one of these is up or down."] : [])].join("\n");
   const text = Object.entries(OPERATIONS).filter(([k, o]) => name ? k === name : !o.file).map(one).join("\n\n");
   if (name) return text;
   const but = (without: (o: (typeof OPERATIONS)[string]) => unknown) => new Intl.ListFormat("en").format(PLANNED.filter(op => without(OPERATIONS[op])));

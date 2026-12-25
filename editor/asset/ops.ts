@@ -436,8 +436,10 @@ export const OPERATIONS: Record<string, Operation> = {
       body.refine(f.size / 14, f.mask);
       f.mask = body.mask(job.target.part);
       const { p } = body, [s, c] = sincos(job.n("angle")), way = job.s("towards");
-      const d = body.local(way === "left" || way === "right" ? job.right : job.away), sign = way === "left" || way === "me" ? -1 : 1;
-      const flat = Math.sqrt(d[0] * d[0] + d[2] * d[2]) || 1;
+      const side = way === "left" || way === "right", sign = way === "left" || way === "me" ? -1 : 1, views = [body.local(job.right), body.local(job.away)];
+      // Where one of the two is straight up or down for this copy, both are the sides that it stands with.
+      const d: Vec3 = views.every(v => v[0] * v[0] + v[2] * v[2] > 1e-6) ? views[side ? 0 : 1] : side ? [1, 0, 0] : [0, 0, -1];
+      const flat = Math.sqrt(d[0] * d[0] + d[2] * d[2]);
       // Only the band tilts. What is above it stays upright and moves along, and so do the parts on top.
       const { above = 0, below = 1 } = job.target, shift = (h: number) => through(job.target, h) * (below - above) * f.height * s / c * sign / flat;
       const lift = job.target.part ? carried(job, f) : undefined, hold = lift?.hangs ? shift(1) : 0;

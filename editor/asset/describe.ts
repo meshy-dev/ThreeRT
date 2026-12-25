@@ -58,7 +58,7 @@ export function writeStep(s: Step): Record<string, unknown> {
 export const whyNot = (skipped: string[]) => `nothing that can be edited: ${skipped.join(", ") || "no meshes"}`;
 
 export function describe({ name, source, steps, place }: { name: string; source: Model; steps: Step[]; place: Place }): string {
-  const copy = place.on?.[0], facts = partFacts(evaluate(source, steps, copy).model, place.up), mine = steps.filter(s => applies(s, copy)), lines: string[] = [];
+  const copy = place.on?.[0], facts = partFacts(evaluate(source, steps, copy).model, place.up), mine = steps.filter(s => place.on ? place.on.some(c => applies(s, c)) : true), lines: string[] = [];
   if (!source.parts.length) return `Object: ${name}, ${whyNot(source.skipped)}`;
   lines.push(`Object: ${name}, ${facts.size.map(v => v + " m").join(" × ")} (width × height × depth)`);
   lines.push(facts.parts.length === 1 ? "It is one part:" : "Parts, from bottom to top:");
@@ -71,7 +71,8 @@ export function describe({ name, source, steps, place }: { name: string; source:
   lines.push(mine.length ? "Edits so far, in order:" : "Edits so far: none");
   for (const s of mine) {
     const shaped = s.file ? [...new Set(partsIn(s.file).filter(t => t.shape).map(t => t.part))].join(", ") : "";
-    lines.push("- " + JSON.stringify(writeStep(s)) + (shaped ? ` (a new shape of ${shaped} from another program. What the steps before it do to the shape doesn't show on that any more: add a new step for it instead of changing one of them. Their colours do show, unless it brings its own)` : ""));
+    const whose = s.on ? `, only for ${s.on.join(", ")}` : s.except ? `, not for ${s.except.join(", ")}` : "";
+    lines.push("- " + JSON.stringify(writeStep(s)) + whose + (applies(s, copy) ? "" : ". What is said above is without it") + (shaped ? ` (a new shape of ${shaped} from another program. What the steps before it do to the shape doesn't show on that any more: add a new step for it instead of changing one of them. Their colours do show, unless it brings its own)` : ""));
   }
   return lines.join("\n");
 }

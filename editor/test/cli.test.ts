@@ -156,6 +156,37 @@ test("what is no number, no direction and no operation is refused before anythin
   assert.equal(readFileSync(join(p.dir, "edits/assets-rock.json"), "utf8"), was);
 });
 
+test("a spot, its direction and a way up that no step uses are refused", async () => {
+  const p = project(), plan = (name: string, text: string) => writeFileSync(join(p.dir, name), text);
+  const [spot, facing, show] = await Promise.all([p.no("apply", "rock", "--at", "0,1,0", "--step", '{"op":"recolor","color":"#ff0000"}'), p.no("apply", "rock", "--facing", "0,0,1", "--step", '{"op":"flatten"}'), p.no("show", "rock", "--at", "0,1,0")]);
+  assert.match(spot, /--at names a spot, and no step is for it.*"where":"click"/);
+  assert.match(facing, /--facing is the direction of the spot that --at names/);
+  assert.match(show, /show does not take --at/);
+  assert.ok(!existsSync(join(p.dir, "edits")));
+  await p.ok("apply", "rock", "--at", "0,1,0", "--step", '{"op":"push"}');
+  plan("amount.json", '{"change":[{"step":"push1","distance":0.1}]}'); plan("spot.json", '{"change":[{"step":"push1","where":"click"}]}');
+  const [change, up, more] = await Promise.all([p.no("apply", "rock", "--at", "1,0,0", "--plan", "amount.json"), p.no("apply", "rock", "--up", "1,0,0", "--plan", "amount.json"), p.no("set", "rock", "push1.distance.x", "0.2")]);
+  assert.match(change, /--at names a spot/); assert.match(up, /--up is for new steps/); assert.match(more, /<step>\.<value> <number>/);
+  assert.match(await p.ok("apply", "rock", "--at", "1,0,0", "--plan", "spot.json"), /version 2/);
+});
+
+test("answers about steps for some copies say what changed and for which", async () => {
+  const p = project(), changed = (plan: string) => { writeFileSync(join(p.dir, "p.json"), plan); return p.ok("apply", "rock", "--plan", "p.json"); };
+  // A name can have a comma in it.
+  cpSync(join(p.dir, "assets/rock.glb"), join(p.dir, "assets/big, old.glb"));
+  mkdirSync(join(p.dir, ".threert/edit"), { recursive: true });
+  writeFileSync(join(p.dir, ".threert/edit/copies.json"), JSON.stringify(Object.fromEntries(["rock", "big, old"].map(name => [`assets/${name}.glb`, [1, 2, 3].map(n => ({ id: `${name}#${n}`, up: [0, 1, 0] }))]))));
+  await p.ok("apply", "rock", "--copy", "rock#2", "--step", '{"op":"recolor","color":"#ff0000"}');
+  const [all, two, one] = await Promise.all([p.ok("show", "rock"), p.ok("show", "rock", "--copy", "rock#1,rock#2"), p.ok("show", "rock", "--copy", "rock#1")]);
+  for (const text of [all, two]) assert.match(text, /"recolor1".*, only for rock#2\. What is said above is without it/);
+  assert.match(one, /Edits so far: none/);
+  assert.match(await changed('{"change":[{"step":"recolor1","color":"#00ff00"}]}'), /Changed parts: Rock/);
+  assert.deepEqual((await p.json("undo", "rock")).steps[0].on, ["rock#2"]);
+  assert.match(await changed('{"remove":["recolor1"]}'), /Changed parts: Rock/);
+  const [spaced, comma] = await Promise.all([p.json("apply", "rock", "--copy", "rock#2, rock#3", "--step", '{"op":"scale"}'), p.json("apply", "big, old", "--copy", "big, old#1,big, old#2", "--step", '{"op":"scale"}')]);
+  assert.deepEqual([spaced.steps[0].on, comma.steps[0].on], [["rock#2", "rock#3"], ["big, old#1", "big, old#2"]]);
+});
+
 test("set answers as apply does, also when the change shows nowhere", async () => {
   const p = project();
   await p.ok("apply", "crate", "--step", '{"op":"scale","part":"Lid","size":1.2}');
@@ -167,6 +198,7 @@ test("set answers as apply does, also when the change shows nowhere", async () =
 
 test("a move says that nothing shows it yet, and later edits don't say it again", async () => {
   const p = project();
+  assert.match(await p.ok("apply", "crate", "--dry-run", "--step", '{"op":"move","right":2}'), /Nothing shows a move yet/);
   assert.match(await p.ok("apply", "crate", "--step", '{"op":"move","right":2}'), /The move is saved, and nothing shows it yet: no exported file and no game/);
   assert.doesNotMatch(await p.ok("apply", "crate", "--step", '{"op":"flatten"}'), /nothing shows it/);
 });

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { GlbWriter, readGLB, writeGLB, type Glb } from "../asset/glb.ts";
-import { Body, loadModel, saveModel, type Model } from "../asset/model.ts";
+import { Body, loadModel, saveModel, type Model, type Vec3 } from "../asset/model.ts";
 import { OPERATIONS } from "../asset/ops.ts";
 import { applyPlan, evaluate, measureChange, PlanError, slidersFor, type Place, type Plan, type Step } from "../asset/plan.ts";
 import { bytesOf, click, NAMES, partsOf, raw, run } from "./samples.ts";
@@ -84,6 +84,7 @@ test("a refusal names the step, the value and what is allowed, and its example p
   // A change, a removal and a field that is no list: on an object with steps, on one without, and on one whose steps are for another copy.
   const wrong: [object, string, RegExp][] = [
     [{ change: [{ step: "flatten9", amount: 1 }] }, "step", /flatten9/], [{ change: [{ step: "flatten1", amount: 4 }] }, "amount", /amount is 4.*0 to 1.*"amount":1/s],
+    [{ change: [{ step: "flatten1", op: "round" }] }, "op", /flatten1 is a flatten.*Remove it/], [{ change: [{ step: "flatten1", op: "push", amount: 0.3 }] }, "op", /"op":"push"/], [{ change: [{ step: "flatten1", op: "melt" }] }, "op", /is a flatten/],
     [{ change: [{ step: "flatten1", height: 0.5 }] }, "height", /no value called "height"/], [{ change: [{ step: "flatten1", above: 0.9, below: 0.1 }] }, "above", /less than below/], [{ change: [{ step: "flatten1", above: 0.9, below: 0 }] }, "above", /less than below/],
     [{ change: ["flatten1"] }, "change", /object/], [{ remove: ["moss1"] }, "remove", /no step "moss1"/], [{ add: [null] }, "", /object/],
     [{ add: { op: "flatten" } }, "add", /list/], [{ change: { step: "flatten1" } }, "change", /list/], [{ remove: "flatten1" }, "remove", /list/], [{ sliders: "amount" }, "sliders", /list/],
@@ -97,6 +98,7 @@ test("a refusal names the step, the value and what is allowed, and its example p
     }
   }
   assert.throws(() => applyPlan([], { add: [{ op: "push" }] }, parts, {}), /push/);
+  assert.equal(applyPlan(steps, { change: [{ step: "flatten1", op: "flatten", amount: 0.3 }] }, parts)[0].values.amount, 0.3);
   assert.equal(steps.length, 1);
 });
 
@@ -446,6 +448,14 @@ test("a new colour says where a picture's own hue gives way to it", () => {
   assert.deepEqual(loadModel(saveModel(source, before, after, {})).parts.map(p => p.fade), after.parts.map(p => p.fade));
   const plain = loadModel(bytesOf("crate")), blue = evaluate(plain, applyPlan([], { add: [{ op: "recolor", color: "#0000ff" }] }, partsOf(plain), {})).model;
   assert.ok(loadModel(saveModel(bytesOf("crate"), plain, blue, {})).parts.every(p => !p.fade));
+});
+
+test("a lean goes to four sides, whichever way is up", () => {
+  const model = loadModel(bytesOf("lantern")), middle = (m: Model) => { const { min, max } = new Body(m).bounds(); return String(min.map((v, i) => Math.round((v + max[i]) * 50))); };
+  for (const up of [[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, 0, -1]] as Vec3[]) {
+    const ends = ["left", "right", "me", "away"].map(towards => middle(evaluate(model, applyPlan([], { add: [{ op: "lean", towards }] }, partsOf(model), { up })).model));
+    assert.equal(new Set([...ends, middle(model)]).size, 5, `${up}: ${ends.join(" | ")}`);
+  }
 });
 
 test("a step for some objects of a file finds them by their names when the file has another order", () => {

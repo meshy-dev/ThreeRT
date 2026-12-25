@@ -106,6 +106,9 @@ test("a file that can't be read in full is refused by name, with what is wrong i
     [changed(f => { f.copies["crate#1"].at = [1]; }), /copies\["crate#1"\]\.at is \[1\] and has to be 3 numbers/],
     [changed(f => { f.copies["crate#1"].shared = false; }), /copies\["crate#1"\]\.shared is false and has to be true, or left out/],
     [changed((_, s) => { s("move").thing.others[1] = 4; }), /thing\.others\[1\] is 4 and has to be 3 numbers/],
+    [changed((_, s) => { s("move").thing.others.pop(); }), /thing\.others is .* and has to be 2 places/],
+    [changed((_, s) => { s("move").thing.nth = 12; }), /thing\.nth is 12 and has to be less than of, which is 12/],
+    [changed((_, s) => { delete s("move").thing.nth; }), /thing is one of many instances, which needs nth, of, at and others/],
   ];
   for (const [text, says] of cases) {
     const said = refused(text);
@@ -173,7 +176,7 @@ test("a file says what each copy is known by once a step is for some of them onl
   // The game shows other ones next time. What is known of the others stays.
   s.noteCopies(rock, [copy(1, { at: [7, 0, 0] }), copy(3)]);
   s.apply(rock, BIG, s.place(rock, ["rock#3"]), "cli");
-  assert.deepEqual(saved(s), { "rock#1": { at: [7, 0, 0], size: [1, 1, 1] }, "rock#2": all["rock#2"], "rock#3": { at: [3, 0.5, 0], size: [1, 1, 1] }, "rock#10": all["rock#10"] });
+  assert.deepEqual(saved(s), { "rock#1": all["rock#1"], "rock#2": all["rock#2"], "rock#3": { at: [3, 0.5, 0], size: [1, 1, 1] }, "rock#10": all["rock#10"] });
 });
 
 test("of a whole forest a file keeps the copies that have steps and those next to them", () => {
@@ -218,4 +221,17 @@ test("what a file says of its copies stays when this project has seen another ga
   s.noteCopies(rock, [copy(1, { at: [9, 9, 9] }), copy(2, { at: [8, 8, 8] })]);
   s.apply(rock, BIG, s.place(rock, ["rock#2"]), "cli");
   assert.deepEqual(saved(s), was);
+  // Also when the edit is of one that the file does not know.
+  s.noteCopies(rock, [copy(1, { at: [9, 9, 9], shared: true }), copy(2, { at: [8, 8, 8] }), copy(3)]);
+  s.apply(rock, BIG, s.place(rock, ["rock#3"]), "cli");
+  assert.deepEqual(saved(s), { ...was, "rock#3": { at: [3, 0.5, 0], size: [1, 1, 1] } });
+});
+
+test("that others start from a copy's place gets into the file when it comes out later", () => {
+  const s = project(), BIG = { add: [{ op: "scale", size: 1.5 }] };
+  s.noteCopies(rock, [copy(1)]);
+  s.apply(rock, BIG, s.place(rock, ["rock#1"]), "cli");
+  s.noteCopies(rock, [copy(1, { shared: true }), copy(2, { at: [1, 0.5, 0], shared: true })]);
+  s.apply(rock, BIG, s.place(rock, ["rock#1"]), "cli");
+  assert.deepEqual(saved(s)!["rock#1"], { at: [1, 0.5, 0], size: [1, 1, 1], shared: true });
 });
