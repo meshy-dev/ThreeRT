@@ -30,7 +30,7 @@ ${lightPlaces}
 ${skyMotionWGSL}
 ${previousPoseWGSL(deformed)}
 ${regionWGSL}
-${adaptive ? `@group(0) var previousMask: texture_2d<f32>;
+${adaptive ? `@group(0) var previousMask: texture_2d_array<f32>;
 ${bounce ? "@group(0) var previousDiffuse: texture_2d<f32>;" : ""}
 ${classifyHistory(bounce)}` : ""}
 @group(0) var oldGuide: texture_2d<u32>;

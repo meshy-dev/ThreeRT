@@ -69,7 +69,7 @@ export const classifyHistory = (bounce: boolean) => /* wgsl */ `
 fn budgetFlags(q: vec2i, speed: f32, info: vec4f, facing: f32, response: f32, measured: bool) -> u32 {
   // The mask includes light intensity / AO strength. Recover occlusion
   // before testing the two flat ends of each visibility distribution.
-  let mask = textureLoad(previousMask,q,0);
+  let mask = textureLoad(previousMask,q,0,0);
   var flags = 0u;
   for (var i = 0u; i < min(3u, params.lightCount); i++) {
     let occlusion = (1.0 - mask[i]) / max(params.lights[i].shadow, 1e-4);
