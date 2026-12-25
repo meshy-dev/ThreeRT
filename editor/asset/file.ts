@@ -10,8 +10,8 @@
 //
 // What is new here needs no new number: an older ThreeRT refuses the file and names what it doesn't know. Format 2 is for
 // a change of what something here means. In ops.ts a range may get wider and never narrower, and no operation, choice or
-// place (`where`) may go or get another name. All values of an operation are in the file. One that is added later is
-// missing in older files, so readEdits() then has to take them without it, and the operation has to do what it did before.
+// place (`where`) may go or get another name. All values of an operation are in the file. Where an older one lacks a value
+// that was added later, readEdits() fills in what ops.ts says it was `before`. Any other that is missing is an error.
 import type { Vec3 } from "./model.ts";
 import { OPERATIONS } from "./ops.ts";
 import { allowed, fits, type Slider, type Step, type Thing } from "./plan.ts";
@@ -37,7 +37,7 @@ export interface CopyFacts {
 export interface EditsFile { format: typeof FORMAT; asset: string; source: string; copies?: Record<string, CopyFacts>; current: number; versions: Version[] }
 
 /** Whether a key names something in the project: a path with no way out of it, or a mesh that the game builds. */
-export const inProject = (key: string) => key.startsWith("code:") || !!key && !/^([\\/]|[a-z]:)/i.test(key) && !key.split(/[\\/]/).includes("..");
+export const inProject = (key: string) => key.startsWith("code:") ? key !== "code:" : !!key && !/^([\\/]|[a-z]:)/i.test(key) && !key.split(/[\\/]/).includes("..");
 
 type Check = (value: unknown, at: string) => void;
 const wrong = (at: string, value: unknown, needs: string) => new Error(value === undefined ? `${at} is missing` : `${at} is ${JSON.stringify(value).slice(0, 80)} and has to be ${needs}`);
@@ -77,12 +77,14 @@ const step: Check = (value, at) => {
   STEP(value, at);
   const s = value as Step, spec = Object.hasOwn(OPERATIONS, s.op) ? OPERATIONS[s.op] : undefined;
   if (!spec) throw new Error(`this ThreeRT has no operation ${JSON.stringify(s.op)} (${at}.op)`);
+  for (const [k, { before }] of Object.entries(spec.params)) if (before !== undefined && !Object.hasOwn(s.values, k)) s.values[k] = before;
   object(Object.fromEntries(Object.entries(spec.params).map(([k, p]) => [k, is(v => fits(p, v), allowed(p))])))(s.values, at + ".values");
-  is(v => v === undefined || spec.where.includes(v as never), spec.where.join(" or "))(s.where, at + ".where");
+  // Only an implicit whole-object target can be replayed without choosing a place on the user's behalf.
+  is(v => v === undefined ? spec.where[0] === "all" : spec.where.includes(v as never), spec.where.join(" or "))(s.where, at + ".where");
   if (s.where === "click") { vec3(s.at, at + ".at"); way(s.facing, at + ".facing"); }
   if ((s.above ?? 0) >= (s.below ?? 1)) throw new Error(`${at}.above is ${s.above ?? 0} and has to be less than below, which is ${s.below ?? 1}`);
   if (spec.file) name(s.file, at + ".file");
-  for (const [k, may] of [["file", spec.file], ["thing", spec.scene], ["above", !spec.whole && !spec.file], ["below", !spec.whole && !spec.file]] as const) if (s[k] !== undefined && !may) throw new Error(`${at}.${k} is there, and ${s.op} has none`);
+  for (const [k, may] of [["file", spec.file], ["thing", spec.scene], ["part", !spec.scene], ["above", !spec.whole && !spec.file], ["below", !spec.whole && !spec.file]] as const) if (s[k] !== undefined && !may) throw new Error(`${at}.${k} is there, and ${s.op} has none`);
 };
 const FILE = object({ format: whole(1), asset: is(v => typeof v === "string" && inProject(v), "a path in the project"), source: hash, current: whole(0),
   versions: list(object({ id: whole(1), by: is(v => ["note", "slider", "cli"].includes(v as string), "note, slider or cli"), steps: list(step), sliders: list(object({ step: name, param: name, label: text }, { mid: is(real, "a number") })) }, { note: text })) },

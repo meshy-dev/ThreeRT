@@ -1,6 +1,7 @@
 // The edit engine on the sample game's files: what an edit may change in a GLB, and what a plan may ask for.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { partFacts } from "../asset/describe.ts";
 import { GlbWriter, readGLB, writeGLB, type Glb } from "../asset/glb.ts";
 import { Body, loadModel, saveModel, type Model, type Vec3 } from "../asset/model.ts";
 import { OPERATIONS } from "../asset/ops.ts";
@@ -123,6 +124,9 @@ test("a file that can't be edited is refused with the reason, and only its bad m
   const model = loadModel(writeGLB(glb));
   assert.equal(model.parts.length, 1);
   assert.match(model.skipped[0], /Draco/);
+  const empty = readGLB(bytesOf("crate")), { accessors, meshes } = empty.json, [p] = meshes![0].primitives;
+  meshes![0].primitives.push({ ...p, indices: accessors!.push({ ...accessors![p.indices!], count: 0 }) - 1 });
+  assert.deepEqual(loadModel(writeGLB(empty)).skipped, ["Box has no triangles"], "an operation would never end");
   assert.throws(() => loadModel(new Uint8Array(40)), /not a GLB/);
   assert.throws(() => loadModel(bytesOf("crate").subarray(0, 2000)), /cut short/);
 });
@@ -407,11 +411,20 @@ test("only the vertices a part uses count", () => {
   const { before, after } = edit(shared, { add: [{ op: "scale", part: "Left", size: 2 }, { op: "recolor", part: "Left", color: "#ff0000", where: "top" }] }), b = highest(after, "Left");
   near(b.min[0], -1, 1e-6, "left"); near(b.max[0], 1, 1e-6, "right"); near(b.max[1], 1.5, 1e-6, "top");
   assert.equal(after.parts[1], before.parts[1]);
+  assert.equal(edit(shared, { add: [{ op: "recolor", part: "Right", color: "#ff0000" }] }).after.parts[1].color, undefined, "one colour needs no list");
+  const color = Float32Array.from({ length: count * 8 }, (_, i) => i < count * 4 ? 0 : 1);
+  assert.equal(partFacts({ ...before, parts: [{ ...before.parts[1], color }] }).parts[0].color, "#ffffff", "white next to a black one");
   // Vertices that no face uses, a hundred metres away.
   const stray = edit(file([{ name: "Box", position: [...box(4).position, 0, 100, 0, 100, 100, 0], index: box(4).index }]), { add: [{ op: "cover", with: "snow", where: "top", amount: 1 }] });
   assert.equal(stray.warnings, "");
   assert.ok(new Body(stray.after).bounds().max[1] < 0.6);
   assert.equal(stray.after.parts[0].position[box(4).position.length + 1], 100, "they stay where they were");
+});
+
+test("what a file has for each vertex begins at a multiple of 4 bytes in an export", () => {
+  const bytes = file([{ name: "Box", ...box(2) }], w => { w.json.meshes![0].primitives[0].attributes._ID = w.add(new Uint16Array(box(2).position.length / 3), "SCALAR", { target: 34962 }); });
+  const { before, after } = edit(bytes, { add: [{ op: "flatten" }] }), { json } = readGLB(saveModel(bytes, before, after)), { bufferView, count } = json.accessors![json.meshes![0].primitives[0].attributes._ID];
+  assert.equal(json.bufferViews![bufferView!].byteLength / count % 4, 0);
 });
 
 test("a door knob in a landscape keeps its detail", () => {
@@ -485,4 +498,68 @@ test("lines that share a part's material keep their colour", () => {
   });
   const { before, after } = edit(bytes, { add: [{ op: "recolor", color: "#0000ff" }] }), { json } = readGLB(saveModel(bytes, before, after, {})), colour = (i: number) => json.materials![json.meshes![i].primitives[0].material!].pbrMetallicRoughness!.baseColorFactor;
   assert.deepEqual([colour(0), colour(1)], [[0, 0, 1, 1], [0.5, 0.3, 0.2, 1]]);
+});
+
+test("an export keeps what the file says about itself and about a light, and has the note of its own steps", () => {
+  const light = "KHR_materials_emissive_strength", note = { version: 2 };
+  for (const [extras, now] of [["license", "license"], [{ license: "CC-BY-4.0", threertEdit: { version: 1 } }, { license: "CC-BY-4.0", threertEdit: note }]]) {
+    const g = readGLB(bytesOf("rock"));
+    Object.assign(g.json.asset, { extras });
+    g.json.materials![0].extensions = { [light]: { emissiveStrength: 2, extras: { switch: 3 } } };
+    const bytes = writeGLB(g), { before, after } = edit(bytes, { add: [{ op: "glow", strength: 4 }] }), { json } = readGLB(saveModel(bytes, before, after, note));
+    assert.deepEqual((json.asset as { extras?: unknown }).extras, now);
+    assert.deepEqual(json.materials![0].extensions![light], { emissiveStrength: 4, extras: { switch: 3 } });
+  }
+});
+
+test("a part name that could mean two parts needs its exact spelling", () => {
+  assert.throws(() => applyPlan([], { add: [{ op: "glow", part: "CAP" }] }, ["Cap", "cap"]), /Cap.*cap/);
+});
+
+test("turning an operation down to nothing leaves the original surface and shading", () => {
+  const m = loadModel(bytesOf("rock"));
+  for (const step of [
+    ...["smooth", "roughen", "flatten", "round", "recolor"].map(op => ({ op, amount: 0 })),
+    { op: "recolor", where: "top", amount: 0 }, { op: "lean", angle: 0 }, { op: "twist", angle: 0 },
+    { op: "scale" }, { op: "taper", top: 1 }, { op: "push", where: "top", distance: 0 }, { op: "shade", where: "sides" },
+  ]) {
+    const { model } = evaluate(m, applyPlan([], { add: [step] }, ["Rock"]));
+    assert.ok(model.parts[0] === m.parts[0], step.op);
+  }
+});
+
+test("a direction given for a clicked spot has no say in how far it moves", () => {
+  for (const op of ["push", "flatten"]) {
+    const positions = (y: number) => run("crate", { add: [{ op, where: "click" }] }, { at: [0, 0.9, 0], facing: [0, y, 0] }).after.parts[1].position;
+    const expected = positions(1);
+    assert.ok(positions(2).every((v, i) => v === expected[i]), op);
+  }
+});
+
+test("a clicked flatten stops at the requested height", () => {
+  const source = loadModel(bytesOf("rock")), p = source.parts[0].position;
+  let top = 1;
+  for (let i = 1; i < p.length; i += 3) if (p[i] > p[top]) top = i;
+  const { after, warnings } = edit(bytesOf("rock"), { add: [{ op: "flatten", where: "click", below: 0.2, depth: 0.2 }] },
+    { at: [p[top - 1], p[top], p[top + 1]], facing: [0, 1, 0] });
+  assert.ok(p.every((v, i) => after.parts[0].position[i] === v));
+  assert.match(warnings, /nothing lies/);
+});
+
+test("null says nothing: a new step has the usual value there, and a change leaves what is there", () => {
+  const [flat] = applyPlan([], { add: [{ op: "flatten", part: "Lid", where: null, amount: 0.3, depth: 0.5, above: null }] }, ["Box", "Lid"]);
+  assert.deepEqual([flat.part, flat.where, flat.above, flat.values], ["Lid", "top", undefined, { amount: 0.3, depth: 0.5 }]);
+  const [now] = applyPlan([flat], { change: [{ step: "flatten1", op: null, part: null, amount: null, depth: 0.2 }] }, ["Box", "Lid"]);
+  assert.deepEqual(now, { ...flat, values: { amount: 0.3, depth: 0.2 } });
+});
+
+test("subdivided bone weights still add up to one in an exported GLB", () => {
+  const w = new GlbWriter(readGLB(bytesOf("sprout"))), [part] = loadModel(bytesOf("sprout")).parts;
+  const weights = (m: Model) => m.parts[0].rest.find(r => r.name === "WEIGHTS_0")!.array;
+  const packed = Uint8Array.from(weights(loadModel(bytesOf("sprout"))), v => Math.round(v * 255));
+  for (let i = 0; i < packed.length; i += 4) packed[i + 1] = 255 - packed[i];
+  w.json.meshes![part.mesh].primitives[0].attributes.WEIGHTS_0 = w.add(packed, "VEC4", { normalized: true, target: 34962 });
+  const bytes = w.finish(), { before, after } = edit(bytes, { add: [{ op: "twist" }] });
+  const saved = weights(loadModel(saveModel(bytes, before, after)));
+  for (let i = 0; i < saved.length; i += 4) near(saved[i] + saved[i + 1] + saved[i + 2] + saved[i + 3], 1, 1e-6, "weight");
 });

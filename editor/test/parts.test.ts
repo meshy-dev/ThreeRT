@@ -1,5 +1,6 @@
 // Parts that come back from another program: which part is which, what of it is taken over, and what goes on working.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +11,7 @@ import { addParts, partsIn } from "../asset/parts.ts";
 import { takeParts } from "../asset/take.ts";
 import { evaluate, variant, withParts, type Plan } from "../asset/plan.ts";
 import { Store } from "../asset/store.ts";
-import { bytesOf, elsewhere, raw, roofed } from "./samples.ts";
+import { bytesOf, checks, dressed, elsewhere, raw, roofed } from "./samples.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "edit-parts-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -241,6 +242,13 @@ test("one copy alone, and a plan that takes the step out again", () => {
   assert.deepEqual(s.apply(rock, { remove: ["replace1", "scale1"] }, {}, "note").steps, []);
 });
 
+test("bumps that one file took away stay away when the next one has the old colour again", () => {
+  const s = project(), [red, blue, bumps] = [[200, 0, 0], [0, 0, 200], [128, 128, 255]].map(c => checks(c, [90, 90, 90]));
+  writeFileSync(join(s.project, crate), dressed(bytesOf("crate"), { Lid: { color: red, bumps } }));
+  for (const color of [blue, red]) s.replace(crate, dressed(bytesOf("crate"), { Lid: { color } }), {});
+  assert.equal(part(now(s, crate), "Lid").look.pictures?.bumps, null);
+});
+
 test("a step whose file with parts is lost warns, and can be taken out", () => {
   const s = project(), done = s.replace(crate, elsewhere(bytesOf("crate"), only("Lid", p => roofed(p))), {}), file = join(s.folder, "parts", done.steps[0].file + ".glb");
   rmSync(file);
@@ -250,6 +258,14 @@ test("a step whose file with parts is lost warns, and can be taken out", () => {
   // As in a session that has never seen it.
   const lost = [{ ...done.steps[0], file: "0123456789abcdef" }], { model, warnings } = evaluate(s.source(crate).model, lost);
   assert.deepEqual([model.parts.every((p, i) => p === s.source(crate).model.parts[i]), warnings[0].step], [true, "replace1"]);
-  assert.match(warnings[0].message, /is not there any more, or was changed, so this step changed nothing/);
+  assert.match(warnings[0].message, /is not there any more, was changed, or is from a newer ThreeRT, so this step changed nothing/);
   assert.deepEqual(s.apply(crate, { remove: ["replace1"] }, {}, "cli").steps, []);
+});
+
+test("a file with parts from a newer ThreeRT is refused, and nothing in it is passed over", () => {
+  const s = project(), [step] = s.replace(crate, elsewhere(bytesOf("crate"), only("Lid", p => roofed(p))), {}).steps, folder = join(s.folder, "parts"), glb = readGLB(readFileSync(join(folder, step.file + ".glb")));
+  (glb.json.asset as any).extras.parts[0].look = { doubleSided: true };
+  const bytes = new GlbWriter(glb).finish(), file = createHash("sha256").update(bytes).digest("hex").slice(0, 16);
+  writeFileSync(join(folder, file + ".glb"), bytes);
+  assert.throws(() => s.parts([{ ...step, file }]), /has doubleSided for replace1, which this ThreeRT does not know\. If a newer/);
 });

@@ -117,6 +117,10 @@ test("a file has one key, however it is typed", t => {
   s.apply(rock, FLAT, {}, "cli");
   rmSync(join(dir, rock));
   assert.equal(s.resolveKey("./" + rock), rock);
+  cpSync(join(dir, crate), join(dir, "crate.glb"));
+  s.apply("crate.glb", FLAT, {}, "cli");
+  rmSync(join(dir, "crate.glb"));
+  assert.equal(s.resolveKey("crate.glb"), "crate.glb", "a whole path wins over the same name in assets");
 });
 
 test("every asset has an edits file and edited files of its own", () => {
@@ -133,6 +137,7 @@ test("every asset has an edits file and edited files of its own", () => {
   assert.deepEqual(s.edited().problems, []);
   assert.deepEqual(s.edited().keys.sort(), [...keys].sort());
   assert.equal(s.file(rock), join(dir, "edits/assets-rock.json"), "a plain name stays readable");
+  assert.throws(() => s.source("code:Tür"), /source file of code:Tür is gone: .*made/);
 });
 
 test("a name that can be spelled in two ways is one asset", () => {
@@ -167,7 +172,7 @@ test("no name leads out of the project", () => {
 const CONFLICT = '<<<<<<< HEAD\n{"asset":"assets/rock.glb"}\n=======\n';
 
 test("a copy's name in an edits file leads out of no folder, and no two copies share a file", () => {
-  const dir = project(), s = new Store(dir), out = join(dir, "deep/out"), names = ["/../../../evil#1", "rock#2", "rock-2", "rock 2#1", "..\\\\evil#3"];
+  const dir = project(), s = new Store(dir), out = join(dir, "deep/out"), names = ["/../../../evil#1", "rock#2", "rock-2", "rock 2#1", "..\\\\evil#3", "rock1#23", "rock12#3"];
   s.apply(rock, BIG, {}, "cli");
   // The names come from a file that somebody else has made.
   const list = JSON.parse(readFileSync(s.file(rock), "utf8")), [version] = list.versions, [step] = version.steps;
@@ -439,4 +444,30 @@ test("a file for other programs is not written without the parts that belong in 
   assert.ok(existsSync(s.handOut(rock, join(dir, "out"))[0].path));
   rmSync(join(dir, "edits/parts"), { recursive: true });
   assert.throws(() => new Store(dir).handOut(rock, join(dir, "out")), /edits\/parts\/\w+\.glb is not there, and replace1 takes its parts from it\. Bring it back/);
+});
+
+test("somebody with the same process number, as in another container, does not get into a file that is being written", () => {
+  const s = new Store(project()), theirs = () => writeFileSync(`${s.file(rock)}.${process.pid}.tmp`, "theirs");
+  // Between the text and the look whether somebody else was quicker.
+  during(s, "text", () => during(s, "text", theirs));
+  s.apply(rock, BIG, {}, "cli");
+  assert.deepEqual(ids(new Store(s.project)), ["scale1"]);
+});
+
+test("an export has the shape of the copies that nobody has named", () => {
+  const s = new Store(project()), out = folder();
+  s.noteCopies(rock, [{ id: "rock#1", up: [0, 1, 0] }]);
+  s.apply(rock, BIG, {}, "cli");
+  s.apply(rock, { remove: ["scale1"] }, s.place(rock, ["rock#1"]), "cli");
+  assert.deepEqual(s.handOut(rock, out).map(f => [relative(out, f.path), f.copies]), [["assets-rock-v2-rock1.glb", ["rock#1"]], ["assets-rock-v2.glb", ["the others"]]]);
+});
+
+test("the sliders after a change to one copy belong to that copy", () => {
+  const s = new Store(project());
+  s.noteCopies(rock, ["rock#1", "rock#2"].map(id => ({ id, up: [0, 1, 0] })));
+  s.apply(rock, BIG, {}, "cli");
+  const { sliders } = s.apply(rock, { change: [{ step: "scale1", size: 2 }], sliders: [{ step: "1", param: "size", label: "This rock" }] }, s.place(rock, ["rock#2"]), "note");
+  assert.equal(sliders[0].step, "scale2");
+  assert.ok(sliders.every(q => q.step === "scale2"));
+  assert.deepEqual(s.apply(rock, { remove: ["scale1"] }, s.place(rock, ["rock#1"]), "note").sliders, []);
 });

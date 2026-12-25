@@ -2,7 +2,7 @@
 //
 // A plan adds steps, changes the values of steps that are already there, or removes them. It applies completely or
 // not at all. Every refusal names the step, the bad value, what is allowed, and a corrected step that passes.
-import { Body, type Model, type Part, type Vec3 } from "./model.ts";
+import { Body, normalize, type Model, type Part, type Vec3 } from "./model.ts";
 import { hasParts } from "./parts.ts";
 import { OPERATIONS, type Param, type Target, type Values, type Where, type Operation } from "./ops.ts";
 
@@ -105,7 +105,7 @@ const unclicked = (spec: Operation) => spec.where.map(w => w === "click" ? "clic
 
 /** Checks one written step. Returns its target and complete values, or adds to `problems`. */
 export function checkStep(label: string, written: Record<string, unknown>, parts: string[], hasClick: boolean, problems: Problem[]): { target: Target; values: Values } | undefined {
-  const op = written.op as string, spec = Object.hasOwn(OPERATIONS, op) ? OPERATIONS[op] : undefined;
+  const op = written.op as string, spec = typeof op === "string" && Object.hasOwn(OPERATIONS, op) ? OPERATIONS[op] : undefined;
   if (!spec) {
     problems.push({ step: label, field: "op", value: op, message: `There is no operation ${JSON.stringify(op)}.`, allowed: PLANNED.join(", "),
       example: { op: "flatten", where: "top", amount: 0.8 } });
@@ -123,9 +123,10 @@ export function checkStep(label: string, written: Record<string, unknown>, parts
       if (value !== "" && parts.length > 1) bad(key, `${op} is about a whole object and can't take a part of it.`, "no part");
     } else if (key === "part") {
       if (value === "") continue;
-      const name = parts.find(p => p === value) ?? parts.find(p => p.toLowerCase() === String(value).toLowerCase());
-      if (name === undefined) bad(key, `The object has no part ${JSON.stringify(value)}.`, parts.join(", ") + ", or no part for the whole object");
-      else target.part = name;
+      const names = typeof value !== "string" ? [] : parts.includes(value) ? [value] : parts.filter(p => p.toLowerCase() === value.toLowerCase());
+      if (!names.length) bad(key, `The object has no part ${JSON.stringify(value)}.`, parts.join(", ") + ", or no part for the whole object");
+      else if (names.length > 1) bad(key, `Use the exact name of one part instead of ${JSON.stringify(value)}.`, names.join(", "));
+      else target.part = names[0];
     } else if (key === "where") {
       if (!spec.where.includes(value as Where)) bad(key, `${op} can't work on ${JSON.stringify(value)}.`, spec.where.join(", "));
       else if (value === "click" && !hasClick) bad(key, "Nothing was clicked, so there is no clicked spot.", unclicked(spec));
@@ -219,7 +220,8 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
   }
   for (const [i, change] of (plan.change ?? []).entries()) {
     if (!change || typeof change !== "object") { problems.push({ step: `change ${i + 1}`, field: "change", value: change, message: "A change has to be an object.", example: tunable[0] ? changeOf(tunable[0]) : EXAMPLE }); continue; }
-    const { step: id, op, ...fields } = change;
+    // Many models fill in every field, with null for what they have nothing to say about.
+    const { step: id, op, ...fields } = Object.fromEntries(Object.entries(change).filter(([, v]) => v !== null)) as typeof change;
     let s: Step | undefined = next[mine(id, "step", "change", tunable[0] ? changeOf(tunable.find(t => t.op === String(id).replace(/\d+$/, "")) ?? tunable[0]) : EXAMPLE)];
     if (!s) continue;
     if (OPERATIONS[s.op].file) { problems.push({ step: id, field: "step", value: id, message: `${id} has its parts from a file and nothing to change. It stays as it is. Add a step instead, which works on those parts.`, example: { add: [{ op: "scale", height: 0.8 }] } }); continue; }
@@ -274,7 +276,9 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
 /** The sliders a plan asked for, limited to numbers that exist, filled up with the values people adjust most.
  *  `unknown` gets a line for every one that is not there. */
 export function slidersFor(steps: Step[], before: Step[], plan: Plan, unknown: string[] = []): Slider[] {
-  const old = new Map(before.map(s => [s.id, JSON.stringify(s)])), fresh = steps.filter(s => old.get(s.id) !== JSON.stringify(s));
+  // After a split the old step has only lost copies. Its sliders would now change the others.
+  const settings = ({ on, except, ...step }: Step) => JSON.stringify(step);
+  const old = new Map(before.map(s => [s.id, settings(s)])), fresh = steps.filter(s => old.get(s.id) !== settings(s));
   const out: Slider[] = [];
   const add = (s: Step | undefined, param: string | undefined, label?: string) => {
     const p = s && param ? OPERATIONS[s.op].params[param] : undefined;
@@ -319,10 +323,10 @@ export function evaluate(source: Model, steps: Step[], copy?: string): Result {
       warnings.push({ step: s.id, message: why + ", so this step changed nothing" });
       continue;
     }
-    if (s.file && !hasParts(s.file)) { warnings.push({ step: s.id, message: `the file edits/parts/${s.file}.glb with its parts is not there any more, or was changed, so this step changed nothing` }); continue; }
+    if (s.file && !hasParts(s.file)) { warnings.push({ step: s.id, message: `the file edits/parts/${s.file}.glb with its parts is not there any more, was changed, or is from a newer ThreeRT, so this step changed nothing` }); continue; }
     const join = OPERATIONS[s.op].form && body.release(body.limbsOf(s.part));
     OPERATIONS[s.op].run({
-      body, target: s, seed: s.seed, file: s.file, at: s.at, facing: s.facing, right: s.right ?? [1, 0, 0], away: s.away ?? [0, 0, -1],
+      body, target: s, seed: s.seed, file: s.file, at: s.at, facing: s.facing && normalize(s.facing), right: s.right ?? [1, 0, 0], away: s.away ?? [0, 0, -1],
       n: name => s.values[name] as number, s: name => String(s.values[name]),
       warn: message => warnings.push({ step: s.id, message }),
     });

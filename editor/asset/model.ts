@@ -187,6 +187,7 @@ export function loadModel(source: Uint8Array | Glb): Model {
         : p.extensions?.[DRACO] ? "is Draco-compressed"
         : json.extensionsRequired?.some(e => /meshopt/.test(e)) ? "is meshopt-compressed"
         : p.attributes.POSITION === undefined ? "has no positions"
+        : json.accessors?.[p.indices ?? p.attributes.POSITION]?.count === 0 ? "has no triangles"
         : !volume(toAsset) ? "is scaled to nothing" : undefined;
       if (why) { model.skipped.push(`${name} ${why}`); continue; }
       // One mesh that can't be read must not keep the others from being edited.
@@ -327,7 +328,9 @@ export function saveModel(source: Uint8Array, before: Model, after: Model, versi
       target.material = material;
     }
   }
-  if (version) json.asset = { ...json.asset, extras: { ...(json.asset as { extras?: object }).extras, threertEdit: version } } as typeof json.asset;
+  // Extras can be any JSON. Only an object has room for a note.
+  const { extras = {} } = json.asset as { extras?: unknown };
+  if (version && extras?.constructor === Object) Object.assign(json.asset, { extras: { ...extras, threertEdit: version } });
   return w.finish();
 }
 
@@ -342,7 +345,9 @@ export function writeSurface(w: GlbWriter, target: { attributes: Record<string, 
   if (part.normal !== was.normal) target.attributes.NORMAL = w.add(part.normal, "VEC3", { target: VERTEX });
   if (part.tangent && part.tangent !== was.tangent) target.attributes.TANGENT = w.add(part.tangent, "VEC4", { target: VERTEX });
   if (part.color && part.color !== was.color) target.attributes.COLOR_0 = w.add(part.color, "VEC4", { target: VERTEX });
-  if (part.fade && part.fade !== was.fade && part.look.textured) target.attributes[FADE] = w.add(part.fade, "SCALAR", { target: VERTEX });
+  // An asset that was itself exported from here can have one that is not true any more.
+  if (!part.fade || !part.look.textured) delete target.attributes[FADE];
+  else if (part.fade !== was.fade) target.attributes[FADE] = w.add(part.fade, "SCALAR", { target: VERTEX });
   if (part.index !== was.index) {
     const small = part.position.length / 3 < 65535;
     target.indices = w.add(small ? Uint16Array.from(part.index) : part.index, "SCALAR", { target: INDEX });
@@ -352,12 +357,13 @@ export function writeSurface(w: GlbWriter, target: { attributes: Record<string, 
     if (a.array === was.rest?.[i]?.array) continue;
     let data: Numbers = a.array;
     const max = a.integer === "u8" ? 255 : 65535;
-    if (a.integer) {
+    // Rounding each influence separately can make their sum greater or less than one.
+    if (a.integer && !a.name.startsWith("WEIGHTS_")) {
       data = a.integer === "u8" ? new Uint8Array(a.array.length) : new Uint16Array(a.array.length);
       for (const [k, v] of a.array.entries()) data[k] = Math.round(a.normalized ? v * max : v);
     }
-    // Vertex data is aligned to 4 bytes. Only joint indices, colours and weights come in these types, four at a time.
-    if (a.integer === "u8" && a.size !== 4) data = a.array;
+    // Each vertex has to begin at a multiple of 4 bytes.
+    if (data.BYTES_PER_ELEMENT * a.size % 4) data = a.array;
     target.attributes[a.name] = w.add(data, names[a.size], { target: VERTEX, normalized: a.normalized && data !== a.array });
   }
   for (const [i, t] of part.targets.entries()) {
@@ -376,7 +382,7 @@ function writeLook(w: GlbWriter, m: GltfMaterial, now: Look, was: Look, given: G
   if (now.emissive.some((v, i) => v !== was.emissive[i])) m.emissiveFactor = now.emissive;
   if (now.glow !== was.glow) {
     const name = "KHR_materials_emissive_strength";
-    m.extensions = { ...m.extensions, [name]: { emissiveStrength: now.glow } };
+    m.extensions = { ...m.extensions, [name]: { ...m.extensions?.[name], emissiveStrength: now.glow } };
     if (!json.extensionsUsed?.includes(name)) (json.extensionsUsed ??= []).push(name);
   }
 }

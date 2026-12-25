@@ -6,7 +6,10 @@ const idOf = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("h
 /** JPEG keeps the mean light of every 8 x 8 pixels well, and mean colours over 16 x 16. A picture that somebody has
  *  painted on is further off than this, of 255: one pixel from black to white takes the mean light 4 away. */
 const LIGHT = { square: 8, apart: 1.5 }, COLOR = { square: 16, apart: 4 };
-interface Seen { width: number; height: number; light: Float32Array; color: Float32Array }
+/** Between two PNGs, which lose nothing, every pixel counts, or one that was only blurred would pass for the same. Some
+ *  programs multiply the colours with how clear they are and divide them again, which rounds them. */
+const PIXEL = 3;
+interface Seen { width: number; height: number; pixels?: Uint8Array; light: Float32Array; color: Float32Array }
 
 async function look(bytes: Uint8Array): Promise<Seen | undefined> {
   const { default: sharp } = await import("sharp");
@@ -19,11 +22,12 @@ async function look(bytes: Uint8Array): Promise<Seen | undefined> {
     };
     // What is under a clear pixel does not show, and not every program keeps it.
     const shown = (i: number, k: number) => data[i + k] * data[i + 3] / 255;
-    return { width, height, light: means(LIGHT.square, 1, (to, at, i) => { to[at] += 0.299 * shown(i, 0) + 0.587 * shown(i, 1) + 0.114 * shown(i, 2); }),
+    const light = (i: number) => 0.299 * shown(i, 0) + 0.587 * shown(i, 1) + 0.114 * shown(i, 2);
+    return { width, height, pixels: bytes[0] === 0x89 ? new Uint8Array(width * height).map((_, i) => light(i * 4)) : undefined, light: means(LIGHT.square, 1, (to, at, i) => { to[at] += light(i); }),
       color: means(COLOR.square, 4, (to, at, i) => { for (let k = 0; k < 3; k++) to[at + k] += shown(i, k); to[at + 3] += data[i + 3]; }) };
   } catch { return undefined; }
 }
-const near = (a: Float32Array, b: Float32Array, by: number) => a.every((v, i) => Math.abs(v - b[i]) <= by);
+const near = (a: Float32Array | Uint8Array, b: Float32Array | Uint8Array, by: number) => a.every((v: number, i: number) => Math.abs(v - b[i]) <= by);
 
 /** Looks at the pictures of a file beforehand and returns what compares one of them with one of the asset's. */
 export async function likeness(ours: Uint8Array[], theirs: Uint8Array[]): Promise<(a: Uint8Array, b: Uint8Array) => boolean> {
@@ -34,6 +38,6 @@ export async function likeness(ours: Uint8Array[], theirs: Uint8Array[]): Promis
   return (a, b) => {
     if (name(a) === name(b)) return true;
     const p = seen.get(name(a)), q = seen.get(name(b));
-    return !!p && !!q && p.width === q.width && p.height === q.height && near(p.light, q.light, LIGHT.apart) && near(p.color, q.color, COLOR.apart);
+    return !!p && !!q && p.width === q.width && p.height === q.height && near(p.light, q.light, LIGHT.apart) && near(p.color, q.color, COLOR.apart) && (!p.pixels || !q.pixels || near(p.pixels, q.pixels, PIXEL));
   };
 }

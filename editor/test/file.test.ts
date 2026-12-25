@@ -5,8 +5,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, test } from "node:test";
 import { readEdits, writeEdits, type EditsFile } from "../asset/file.ts";
-import { OPERATIONS, type NumberParam } from "../asset/ops.ts";
-import { evaluate } from "../asset/plan.ts";
+import { OPERATIONS, type NumberParam, type Param } from "../asset/ops.ts";
+import { applyPlan, evaluate } from "../asset/plan.ts";
 import { Store, type CopyInfo } from "../asset/store.ts";
 import { bytesOf, elsewhere, roofed } from "./samples.ts";
 
@@ -21,10 +21,12 @@ function project() {
 const old = () => JSON.parse(readFileSync(OLD, "utf8")) as EditsFile;
 
 // format-1.json has every operation and every field, and in its last version the least and the most of every number, every
-// choice and every place. It is only ever added to: games have files like it.
+// choice and every place. It is only ever added to: games have files like it. A new value of an operation comes in new
+// steps, and those that are there stay without it.
 test("a file that was once written can always be read", () => {
   const text = readFileSync(OLD, "utf8"), file = readEdits(text, "format-1.json"), { steps } = file.versions[1];
-  assert.equal(writeEdits(file), text);
+  assert.equal(writeEdits(old()), text);
+  assert.partialDeepStrictEqual(file, old());
   assert.deepEqual([...new Set(steps.map(s => s.op))].sort(), Object.keys(OPERATIONS).sort());
   const s = project();
   cpSync(OLD, s.file(crate));
@@ -32,6 +34,16 @@ test("a file that was once written can always be read", () => {
   const { model, warnings } = evaluate(s.source(crate).model, s.get(crate).steps, "crate#2");
   assert.deepEqual(warnings.map(w => w.step), ["replace1"], "only the file with parts is not there");
   assert.ok(model.parts.every(p => p.position.every(Number.isFinite)));
+});
+
+test("a file from before an operation had a value means what it did then", t => {
+  const { params } = OPERATIONS.flatten, text = readFileSync(OLD, "utf8"), tilt: Param = { kind: "number", unit: "degrees", min: -45, max: 45, default: 20, step: 1, doc: "" };
+  t.after(() => { delete params.tilt; });
+  params.tilt = tilt;
+  assert.throws(() => readEdits(text, "x"), /values\.tilt is missing/, "the catalogue has to say what it was before");
+  params.tilt = { ...tilt, before: 0 };
+  const { steps } = readEdits(text, "x").versions[1], next = applyPlan(steps, { change: [{ step: "flatten1", depth: 0.2 }], add: [{ op: "flatten" }] }, ["Box", "Lid"]);
+  assert.deepEqual([steps[0], next[0], next.at(-1)!].map(s => s.values.tilt), [0, 0, 20], "only a new step has the default");
 });
 
 test("the old file has all that the catalogue allows, so nothing can be taken out of it", () => {
@@ -70,7 +82,7 @@ test("a file that can't be read in full is refused by name, with what is wrong i
     [changed(f => { delete f.format; }), /it has no format number/],
     [changed(f => { f.format = "1"; }), /format is "1" and has to be a whole number/],
     [changed(f => { delete f.asset; }), /asset is missing/],
-    ...["../rock.glb", "a/../../rock.glb", "a\\..\\..\\rock.glb", "/etc/rock.glb", "\\\\host\\rock.glb", "c:/rock.glb", ""].map((asset): [string, RegExp] => [changed(f => { f.asset = asset; }), /asset is ".*" and has to be a path in the project/]),
+    ...["../rock.glb", "a/../../rock.glb", "a\\..\\..\\rock.glb", "/etc/rock.glb", "\\\\host\\rock.glb", "c:/rock.glb", "code:", ""].map((asset): [string, RegExp] => [changed(f => { f.asset = asset; }), /asset is ".*" and has to be a path in the project/]),
     [changed(f => { f.source = 5; }), /source is 5 and has to be a SHA-256/],
     [changed(f => { f.current = 9; }), /current is 9, and it has no such version, only 1, 2, 3/],
     [changed(f => { f.current = -1; }), /current is -1 and has to be a whole number from 0 up/],
@@ -234,4 +246,34 @@ test("that others start from a copy's place gets into the file when it comes out
   s.noteCopies(rock, [copy(1, { shared: true }), copy(2, { at: [1, 0.5, 0], shared: true })]);
   s.apply(rock, BIG, s.place(rock, ["rock#1"]), "cli");
   assert.deepEqual(saved(s)!["rock#1"], { at: [1, 0.5, 0], size: [1, 1, 1], shared: true });
+});
+
+test("empty copy exceptions and directions still export the whole asset", () => {
+  const s = project();
+  s.apply(rock, { add: [{ op: "scale", size: 2 }] }, {}, "cli");
+  const f = readEdits(readFileSync(s.file(rock), "utf8"), "rock.json");
+  Object.assign(f.versions[0].steps[0], { except: [], ups: {} });
+  writeFileSync(s.file(rock), writeEdits(f));
+  const files = s.handOut(rock, s.project);
+  assert.deepEqual(files.map(f => f.copies), ["all"]);
+  assert.notDeepEqual(readFileSync(files[0].path), readFileSync(join(s.project, rock)));
+});
+
+test("a saved replace limited to Box leaves the other part in its file alone", () => {
+  const s = project();
+  s.replace(crate, elsewhere(bytesOf("crate"), p => roofed(p)), {});
+  const f = readEdits(readFileSync(s.file(crate), "utf8"), "crate.json");
+  f.versions[0].steps[0].part = "Box";
+  writeFileSync(s.file(crate), writeEdits(f));
+  const { model } = evaluate(s.source(crate).model, s.get(crate).steps);
+  assert.deepEqual(model.parts.map(p => p.position.length / 3), [30, 24]);
+});
+
+test("a lost target cannot silently turn a saved step into a different one", () => {
+  for (const op of ["push", "flatten", "cover"]) {
+    const file = changed((_, s) => { delete s(op).where; });
+    assert.throws(() => readEdits(file, "crate.json"), /where is missing/);
+  }
+  const move = changed((_, s) => { s("move").part = "Lid"; });
+  assert.throws(() => readEdits(move, "crate.json"), /part is there, and move has none/);
 });

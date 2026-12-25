@@ -436,3 +436,9 @@ test("places on a picture in whole numbers become fractions when the file has su
   // Whole ones stay as they are.
   assert.equal(taken(whole, elsewhere(whole, p => roofed(p))).model.parts[0].rest[0].integer, "u16");
 });
+
+test("asking for Cap never imports cap as well", () => {
+  const both = (high: number) => boxes({ name: "Cap", high }, { name: "cap", high, at: 4 });
+  assert.deepEqual(highs(taken(both(1), both(2), { only: "Cap" })), [2, 1]);
+  assert.throws(() => taken(both(1), both(2), { only: "CAP" }), /Cap.*cap/);
+});

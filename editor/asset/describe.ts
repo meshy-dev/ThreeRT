@@ -43,9 +43,9 @@ export function partFacts(model: Model, up: Vec3 = [0, 1, 0]) {
 function meanColor(p: Part): Vec3 {
   const { color } = p.look, c = p.color;
   if (!c) return color;
-  const sum = [0, 0, 0], n = c.length / 4;
-  for (let i = 0; i < c.length; i += 4) for (let k = 0; k < 3; k++) sum[k] += c[i + k];
-  return color.map((v, k) => v * sum[k] / n) as Vec3;
+  const sum = [0, 0, 0], used = new Set(p.index);
+  for (const v of used) for (let k = 0; k < 3; k++) sum[k] += c[v * 4 + k];
+  return color.map((v, k) => v * sum[k] / used.size) as Vec3;
 }
 
 /** One step the way a plan writes it, with only the values that matter. */
@@ -70,7 +70,7 @@ export function describe({ name, source, steps, place }: { name: string; source:
   if (some.length < shown.length) lines.push(`- and ${shown.length - some.length} more parts`);
   lines.push(mine.length ? "Edits so far, in order:" : "Edits so far: none");
   for (const s of mine) {
-    const shaped = s.file ? [...new Set(partsIn(s.file).filter(t => t.shape).map(t => t.part))].join(", ") : "";
+    const shaped = s.file ? [...new Set(partsIn(s.file).filter(t => t.shape && (!s.part || t.part === s.part)).map(t => t.part))].join(", ") : "";
     const whose = s.on ? `, only for ${s.on.join(", ")}` : s.except ? `, not for ${s.except.join(", ")}` : "";
     lines.push("- " + JSON.stringify(writeStep(s)) + whose + (applies(s, copy) ? "" : ". What is said above is without it") + (shaped ? ` (a new shape of ${shaped} from another program. What the steps before it do to the shape doesn't show on that any more: add a new step for it instead of changing one of them. Their colours do show, unless it brings its own)` : ""));
   }

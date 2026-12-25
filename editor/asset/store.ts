@@ -8,7 +8,7 @@
 //   .threert/edit/given.json   what the export command has written for other programs
 //
 // A source file is never changed. Undo moves back through the versions; a new edit drops the ones undone before it.
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { FORMAT, inProject, readEdits, writeEdits, type CopyFacts, type EditsFile, type Version } from "./file.ts";
@@ -16,7 +16,7 @@ import { whyNot } from "./describe.ts";
 import { loadModel, saveModel, type Model, type Vec3 } from "./model.ts";
 import { applies, applyPlan, evaluate, measureChange, shapes, slidersFor, variant, withParts, type Place, type Plan, type Result, type Slider, type Step } from "./plan.ts";
 import { OPERATIONS, type NumberParam } from "./ops.ts";
-import { addParts, hasParts } from "./parts.ts";
+import { addParts, hasParts, unknownIn } from "./parts.ts";
 import { allPictures } from "./pictures.ts";
 import { takeParts } from "./take.ts";
 
@@ -50,10 +50,13 @@ function numberOf(steps: Step[], id: string, param: string, value: number): Step
   return s;
 }
 
+/** The number of a process is not enough: in containers that share a folder, several can have the same one. */
+const beside = (path: string) => `${path}.${randomUUID().slice(0, 8)}.tmp`;
+
 /** Writes a file completely or not at all, so a reader never sees half of it. */
 function writeWhole(path: string, data: string | Uint8Array) {
   mkdirSync(dirname(path), { recursive: true });
-  const part = `${path}.${process.pid}.tmp`;
+  const part = beside(path);
   try { writeFileSync(part, data); renameSync(part, path); } finally { rmSync(part, { force: true }); }
 }
 
@@ -122,7 +125,7 @@ export class Store {
       return key;
     }
     const { keys, problems } = this.edited(), all = [...new Set([...keys, ...glbs])], short = spelled(name).replace(/\.glb$/i, "");
-    const found = all.filter(k => k === local || k === name || k.replace(/^.*\//, "").replace(/\.glb$/i, "") === short || fileName(k) === name);
+    const found = all.includes(local) ? [local] : all.filter(k => k === name || k.replace(/^.*\//, "").replace(/\.glb$/i, "") === short || fileName(k) === name);
     if (found.length === 1) return found[0];
     throw new Error(found.length ? `${name} could be ${found.join(" or ")}. Give the whole path.` : [`There is no asset ${name} in the folder ${assets}. Known: ${all.join(", ") || "none"}. One elsewhere needs its path.`, ...problems.map(p => p.message)].join("\n"));
   }
@@ -138,7 +141,8 @@ export class Store {
 
   private sourcePath(key: string) {
     if (!inProject(key)) throw new Error(`${key} is not in the project ${this.project}`);
-    const path = key.startsWith("code:") ? this.madeFile(key) : join(this.project, key);
+    if (key.startsWith("code:")) return this.madeFile(key);
+    const path = join(this.project, key);
     if (key === key.normalize("NFD") || existsSync(path)) return path;
     // A disk that tells spellings apart has another one.
     return key.split("/").reduce((dir, name) => join(dir, (existsSync(dir) && readdirSync(dir).find(f => spelled(f) === name)) || name), this.project);
@@ -148,14 +152,14 @@ export class Store {
 
   private partsFile(name: string) { return join(this.folder, "parts", name + ".glb"); }
 
-  /** The files that these steps take parts from, by their names. One that is not there or was changed gets a line in
+  /** The files that these steps take parts from, by their names. One that can't be used gets a line in
    *  `lost`. Without such a list this throws. */
   parts(steps: Step[], lost?: string[]): Map<string, Uint8Array> {
     const out = new Map<string, Uint8Array>();
     for (const { id, file } of steps) if (file && !out.has(file)) {
-      const path = this.partsFile(file), bytes = existsSync(path) ? new Uint8Array(readFileSync(path)) : undefined;
-      if (bytes && sha(bytes).slice(0, 16) === file) { out.set(file, bytes); continue; }
-      const message = `edits/parts/${file}.glb ${bytes ? "is not what it was" : "is not there"}, and ${id} takes its parts from it. Bring it back, or take that step out.`;
+      const path = this.partsFile(file), bytes = existsSync(path) ? new Uint8Array(readFileSync(path)) : undefined, same = bytes && sha(bytes).slice(0, 16) === file, news = same && unknownIn(bytes);
+      if (same && !news) { out.set(file, bytes); continue; }
+      const message = news ? `edits/parts/${file}.glb has ${news} for ${id}, which this ThreeRT does not know. If a newer ThreeRT wrote it, update this one.` : `edits/parts/${file}.glb ${bytes ? "is not what it was" : "is not there"}, and ${id} takes its parts from it. Bring it back, or take that step out.`;
       if (!lost) throw new Error(message);
       if (!lost.includes(message)) lost.push(message);
     }
@@ -198,7 +202,7 @@ export class Store {
    * another version than that one is refused instead. Nobody waits for the work, only for that last look and the write.
    */
   private update<T>(key: string, change: (file: EditsFile) => T, expect?: number): T {
-    const path = this.file(key), name = basename(path), part = `${path}.${process.pid}.tmp`;
+    const path = this.file(key), name = basename(path), part = beside(path);
     for (let tries = 0; tries < 8; tries++) {
       const text = this.text(key), file = this.read(key, text), was = JSON.stringify(file);
       expectVersion(file, expect);
@@ -284,7 +288,8 @@ export class Store {
       const anew = found.changed;
       // The file has all that the one before it had. That one would only make the list and the game's files longer.
       const without = again && found.whole && anew.length ? fits(before.slice(0, -1)) : undefined;
-      if (without) { found = without; base = before.slice(0, -1); }
+      // What only that one took away, such as a picture, would be there again.
+      if (without?.whole) { found = without; base = before.slice(0, -1); }
       kept = found.kept;
       const { changed } = found, warnings = found.warnings.map(message => ({ step: "replace", message })), sliders = this.now(file)?.sliders.filter(s => base.some(b => b.id === s.step)) ?? [];
       // The program may have been given an older version. What it has not changed there is a change now.
@@ -397,7 +402,7 @@ export class Store {
   /** Writes the finished GLB files of the version in force, for somebody who goes on with them in another program: one per
    *  shape, named after the copies it is for. A file that was changed there since is not written over, and `replace` can
    *  tell when one that comes back was made from an older version. */
-  handOut(key: string, out: string, expect?: number): { path: string; copies: string[] | "all" }[] {
+  handOut(key: string, out: string, expect?: number): { path: string; copies: string[] | "all"; warnings?: Result["warnings"] }[] {
     // The steps that the files are made of, whatever somebody else does meanwhile.
     const { steps, source, made } = this.finished(key, expect), known = new Set(this.given().flatMap(g => g.files)), files = made.map(f => ({ ...f, path: join(out, f.name), hash: sha(f.bytes) }));
     const changed = files.filter(({ path, hash }) => { const there = existsSync(path) ? sha(new Uint8Array(readFileSync(path))) : hash; return there !== hash && !known.has(there); });
@@ -407,23 +412,26 @@ export class Store {
     const mine = { key, steps, source, files: files.map(f => f.hash) };
     mkdirSync(this.generated, { recursive: true });
     alone(this.givenFile + ".lock", () => writeWhole(this.givenFile, JSON.stringify([...this.given().filter(g => JSON.stringify(g) !== JSON.stringify(mine)), mine].slice(-40))));
-    return files.map(({ path, copies }) => ({ path, copies }));
+    return files.map(({ path, copies, warnings }) => ({ path, copies, ...(warnings.length ? { warnings } : {}) }));
   }
 
-  private finished(key: string, expect?: number): { steps: Step[]; source: string; made: { name: string; bytes: Uint8Array; copies: string[] | "all" }[] } {
+  private finished(key: string, expect?: number): { steps: Step[]; source: string; made: { name: string; bytes: Uint8Array; copies: string[] | "all"; warnings: Result["warnings"] }[] } {
     const file = this.read(key), all = this.ready(this.now(file)?.steps ?? []), { bytes, model, hash } = this.source(key), steps = all.filter(shapes), version = file.current;
     expectVersion(file, expect);
     const named = this.named(file, steps), groups = new Map<string, string[]>();
-    const split = steps.some(s => s.on || s.except || s.ups);
+    const split = copiesIn(steps).length > 0;
     // Nobody would see that a part in the file is the old one.
     this.parts(steps);
     for (const c of split ? named : []) { const v = variant(steps, c); groups.set(v, [...groups.get(v) ?? [], c]); }
     const jobs: { copies: string[] | "all"; copy?: string }[] = split ? [...groups.values()].map(g => ({ copies: g, copy: g[0] })) : [{ copies: "all" }];
+    // There can be more than are known, such as those of another level.
+    if (split && steps.some(s => applies(s)) && !groups.has(variant(steps))) jobs.push({ copies: ["the others"] });
     const made = jobs.map(j => {
       const mine = steps.filter(s => applies(s, j.copy));
-      const after = evaluate(model, steps, j.copy).model;
-      const name = `${fileName(key)}-v${version}${j.copy ? "-" + inFile(j.copy.replace("#", ""), /^[\w.]+#\d+$/.test(j.copy)) : ""}.glb`;
-      return { name, copies: j.copies, bytes: mine.length ? saveModel(bytes, model, after, { version, steps: mine.map(s => ({ id: s.id, op: s.op, values: s.values })) }) : bytes };
+      const { model: after, warnings } = evaluate(model, steps, j.copy);
+      // The # goes. Behind another number a dash takes its place, or rock1#23 and rock12#3 would be one file.
+      const name = `${fileName(key)}-v${version}${j.copy ? "-" + inFile(j.copy.replace(/(?<!\d)#/, ""), /^[\w.]+#\d+$/.test(j.copy)) : ""}.glb`;
+      return { name, copies: j.copies, warnings, bytes: mine.length ? saveModel(bytes, model, after, { version, steps: mine.map(s => ({ id: s.id, op: s.op, values: s.values })) }) : bytes };
     });
     return { steps: all, source: hash, made };
   }

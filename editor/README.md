@@ -134,8 +134,8 @@ node --test editor/test/{store,file}.test.ts      # the project's files
 - Scaling a machine with moving parts scales every part where it is. Its hinges stay, so moving parts can shift. The
   answer warns of it.
 - Parts that are compressed with Draco or meshopt can't be edited. `list` and `show` name them.
-- A picture that can't be read, such as a compressed one, keeps an average light of a quarter under a new colour. Other
-  programs show such paint as a tint.
+- An exported file shows a new colour on a part with a picture as a tint: red on a green picture comes out nearly black.
+  How far the colour is to cover the picture is in the file, but nothing reads that yet.
 - Sizes are shares of the whole object. Where a whole landscape is one mesh, a thin layer of snow can come out metres deep.
   The value `thickness` helps.
 - A later ThreeRT may work out an operation a little better, and with it the shape of an old list.

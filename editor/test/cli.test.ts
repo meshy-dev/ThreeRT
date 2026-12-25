@@ -126,8 +126,9 @@ test("what is typed too much or twice is refused, never dropped", async () => {
   const p = project(), flat = '{"op":"flatten"}', file = join(p.dir, "edits/assets-rock.json");
   await p.ok("apply", "rock", "--step", flat);
   const was = readFileSync(file, "utf8");
-  const [version, two, value, list, copies, steps, ops] = await Promise.all([p.no("undo", "rock", "1"), p.no("undo", "rock", "crate"), p.no("set", "rock", "flatten1.depth", "0.2", "flatten1.amount", "0.5"), p.no("list", "rock"),
+  const [dry, version, two, value, list, copies, steps, ops] = await Promise.all([p.no("set", "rock", "flatten1.depth", "0.2", "--dry-run=false"), p.no("undo", "rock", "1"), p.no("undo", "rock", "crate"), p.no("set", "rock", "flatten1.depth", "0.2", "flatten1.amount", "0.5"), p.no("list", "rock"),
     p.no("apply", "rock", "--copy", "rock#1", "rock#2", "--step", flat), p.no("apply", "rock", "--step", flat, "--step", '{"op":"scale"}'), p.no("ops", "flatten", "scale")]);
+  assert.match(dry, /--dry-run takes no value/);
   assert.match(version, /undo takes one asset, and 1 is left over\. Nothing was done/);
   assert.match(two, /undo takes one asset, and crate is left over/);
   assert.match(value, /set takes one asset and one number, and flatten1\.amount 0\.5 is left over/);
@@ -165,8 +166,8 @@ test("a spot, its direction and a way up that no step uses are refused", async (
   assert.ok(!existsSync(join(p.dir, "edits")));
   await p.ok("apply", "rock", "--at", "0,1,0", "--step", '{"op":"push"}');
   plan("amount.json", '{"change":[{"step":"push1","distance":0.1}]}'); plan("spot.json", '{"change":[{"step":"push1","where":"click"}]}');
-  const [change, up, more] = await Promise.all([p.no("apply", "rock", "--at", "1,0,0", "--plan", "amount.json"), p.no("apply", "rock", "--up", "1,0,0", "--plan", "amount.json"), p.no("set", "rock", "push1.distance.x", "0.2")]);
-  assert.match(change, /--at names a spot/); assert.match(up, /--up is for new steps/); assert.match(more, /<step>\.<value> <number>/);
+  const [change, up, same, more] = await Promise.all([p.no("apply", "rock", "--at", "1,0,0", "--plan", "amount.json"), p.no("apply", "rock", "--up", "1,0,0", "--plan", "amount.json"), p.no("apply", "rock", "--up", "1,0,0", "--plan", "spot.json"), p.no("set", "rock", "push1.distance.x", "0.2")]);
+  assert.match(change, /--at names a spot/); for (const said of [up, same]) assert.match(said, /--up is for new steps/); assert.match(more, /<step>\.<value> <number>/);
   assert.match(await p.ok("apply", "rock", "--at", "1,0,0", "--plan", "spot.json"), /version 2/);
 });
 
@@ -211,7 +212,7 @@ test("where the assets are is said when none is found, and a broken threert.json
   assert.match(await p.ok("show", "models/rock.glb"), /Object: models\/rock\.glb/);
   manifest('{"assets":"models"}');
   assert.match(await p.ok("show", "rock"), /Object: models\/rock\.glb/);
-  for (const [text, says] of [["{assets:", /threert\.json is not valid JSON/], ['{"assets":5}', /threert\.json: assets has to be the name of a folder, and is 5/]] as const) { manifest(text); assert.match(await p.no("list"), says); }
+  for (const [text, says] of [["{assets:", /threert\.json is not valid JSON/], ['{"assets":5}', /threert\.json: assets has to be the name of a folder in the project, and is 5/], ['{"assets":"../models"}', /folder in the project, and is "\.\.\/models"/]] as const) { manifest(text); assert.match(await p.no("list"), says); }
   manifest("null");
   assert.match(await p.ok("list"), /no GLB files/);
 });
@@ -298,4 +299,16 @@ test("another spelling of the path is the same asset, and a file outside the pro
   assert.equal((await p.json("show", "crate")).version, 1);
   cpSync(join(p.dir, "assets/crate.glb"), join(p.dir, "inner/assets/box.glb"));
   assert.match(await p.no("apply", "../assets/crate.glb", "--project", "inner", "--step", '{"op":"flatten"}'), /is not in the project/);
+});
+
+test("show and export name a saved edit that the new source cannot display", async () => {
+  const p = project();
+  await p.ok("apply", "crate", "--step", '{"op":"glow","part":"Lid"}');
+  writeFileSync(join(p.dir, "assets/crate.glb"), elsewhere(bytesOf("crate"), q => q.name === "Lid" ? null : undefined));
+  for (const command of ["show", "export"]) {
+    assert.match(await p.ok(command, "crate"), /glow1.*no part Lid/);
+    const data = await p.json(command, "crate"), row = command === "show" ? data : data[0];
+    assert.equal(row.warnings[0].step, "glow1");
+    assert.match(row.warnings[0].message, /no part Lid/);
+  }
 });

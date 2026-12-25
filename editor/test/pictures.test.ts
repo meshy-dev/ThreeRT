@@ -174,6 +174,10 @@ test("paint that somebody has taken off a picture does not go on covering it", (
     const file = saveModel(wooden, source, { ...m, parts: parts.map(p => p.name === "Lid" ? { ...p, ...white(listed ? { ...p, color: new Float32Array(p.position.length / 3 * 4) } : p) } : p) }), { found, model } = taken(wooden, file, { add }), { look, color, fade } = part(model, "Lid");
     assert.deepEqual([found.changed, look.color, !color || color.every(v => v > 0.999), !!fade?.some(v => v > 0)], [["Lid"], [1, 1, 1], true, false], `${where} ${listed}`);
   }
+  // Nor when the asset's own file is an export with that paint.
+  const asset = saveModel(wooden, source, evaluate(source, applyPlan([], { add: [{ op: "recolor", color: "#ff0000", part: "Lid" }] }, partsOf(source))).model), m = loadModel(asset);
+  const file = saveModel(asset, m, { ...m, parts: m.parts.map(p => p.name === "Lid" ? { ...p, ...roofed(p), ...white(p) } : p) });
+  assert.deepEqual([!!part(m, "Lid").fade, part(loadModel(taken(asset, file).saved()), "Lid").fade], [true, undefined]);
 });
 
 test("clear areas and a second side that only the file has are said", () => {
@@ -185,5 +189,17 @@ test("clear areas and a second side that only the file has are said", () => {
   for (const [asset, was, now] of [[wooden, { alphaMode: "MASK", alphaCutoff: 0.3 }, { alphaCutoff: Math.fround(0.3) }], [crate, { alphaMode: "BLEND" }, { alphaMode: "OPAQUE" }]] as const) {
     const mine = edited(asset, "Lid", m => { Object.assign(m, was); });
     assert.deepEqual(taken(mine, edited(mine, "Lid", m => { Object.assign(m, now); })).found.warnings, []);
+  }
+});
+
+test("another pattern of the same average is a change, and other colours under clear pixels are none", async () => {
+  const lined = (first: number, under: number) => checks([0, 0, 0], [0, 0, 0], 64, ({ data }) => {
+    for (let i = first; i < 64 * 64; i += 2) data.set([255, 255, 255], i * 4);
+    for (let i = 0; i < 64 * 8; i++) data.set([under, under, under, 0], i * 4);
+  });
+  const from = dressed(crate, { Lid: { color: lined(0, 0) } });
+  for (const [picture, changed] of [[lined(1, 0), ["Lid"]], [lined(0, 200), []]] as const) {
+    const back = dressed(crate, { Lid: { color: picture } }), same = await likeness(allPictures(from), allPictures(back));
+    assert.deepEqual(taken(from, back, { same }).found.changed, changed);
   }
 });

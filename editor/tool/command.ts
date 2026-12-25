@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
 import type { Args } from "../../cli/threert.ts";
 import { describe, partFacts, whyNot, writeStep as written } from "../asset/describe.ts";
+import { inProject } from "../asset/file.ts";
 import { editOptions } from "./flags.ts";
 import { OPERATIONS } from "../asset/ops.ts";
 import { allPictures } from "../asset/pictures.ts";
@@ -60,6 +61,7 @@ export async function edit(args: Args) {
   if (!Object.hasOwn(editOptions, command)) throw new Error(`There is no threert edit ${command}. Try ${Object.keys(editOptions).join(", ")}.`);
   const takes = [...editOptions[command], "project", "json"], extra = [...flags.keys()].filter(f => !takes.includes(f));
   if (extra.length) throw new Error(`threert edit ${command} does not take ${extra.map(f => "--" + f).join(" or ")}. Nothing was done. It takes ${takes.map(f => "--" + f).join(", ")}.`);
+  for (const f of ["dry-run", "json"]) if (typeof flags.get(f) === "string") throw new Error(`--${f} takes no value. Nothing was done.`);
   if (args.twice.length) throw new Error(`threert edit ${command} takes --${args.twice[0]} once. Nothing was done.${args.twice[0] === "step" ? " Several operations go into one --plan." : ""}`);
   const words = args._.slice(2), most = command === "list" ? 0 : command === "set" ? 3 : 1;
   if (words.length > most) throw new Error(`threert edit ${command} takes ${["nothing more", `one ${command === "ops" ? "operation" : "asset"}`, "", "one asset and one number"][most]}, and ${words.slice(most).join(" ")} is left over. Nothing was done.${flags.has("copy") ? " Several copies go into one --copy, with commas." : ""}`);
@@ -111,11 +113,11 @@ export async function edit(args: Args) {
 
   switch (command) {
     case "show": {
-      const now = store.get(key), { model } = store.source(key), at = place(), facts = partFacts(evaluate(model, now.steps, at.on?.[0]).model, at.up), lost: string[] = [];
+      const now = store.get(key), { model } = store.source(key), at = place(), result = evaluate(model, now.steps, at.on?.[0]), facts = partFacts(result.model, at.up), lost: string[] = [];
       store.parts(now.steps, lost);
-      say({ key, version: now.version, size: facts.size, parts: facts.parts, copies: now.copies, steps: now.steps, sliders: now.sliders, skipped: model.skipped, ...(lost.length ? { lost } : {}) },
+      say({ key, version: now.version, size: facts.size, parts: facts.parts, copies: now.copies, steps: now.steps, sliders: now.sliders, skipped: model.skipped, warnings: result.warnings, ...(lost.length ? { lost } : {}) },
         [describe({ name: key, source: model, steps: now.steps, place: at }), `Version ${now.version}${now.copies.length ? `, copies ${now.copies.map(c => c.id).join(", ")}` : ""}`,
-          ...lost, ...model.skipped.map(s => "Can't be edited: " + s), ...(store.changedSource(key) ? ["The source file has changed since the first edit. The edits run on the new file."] : [])].join("\n"));
+          ...result.warnings.map(w => `Warning, ${w.step}: ${w.message}`), ...lost, ...model.skipped.map(s => "Can't be edited: " + s), ...(store.changedSource(key) ? ["The source file has changed since the first edit. The edits run on the new file."] : [])].join("\n"));
       return;
     }
     case "apply": {
@@ -156,7 +158,8 @@ export async function edit(args: Args) {
     }
     case "export": {
       const files = store.handOut(key, resolve(str("out") ?? "."), expect);
-      say(files, files.map(f => `${relative(process.cwd(), f.path)}  ·  ${f.copies === "all" ? "all copies" : f.copies.join(", ")}`).join("\n"));
+      say(files, files.flatMap(f => [`${relative(process.cwd(), f.path)}  ·  ${f.copies === "all" ? "all copies" : f.copies.join(", ")}`,
+        ...(f.warnings ?? []).map(w => `Warning, ${w.step}: ${w.message}`)]).join("\n"));
       return;
     }
   }
@@ -178,7 +181,7 @@ function idle(plan: Plan, at: boolean, up: boolean): string | undefined {
   if (adds.some(s => !s.spec)) return;
   const spot = adds.some(s => (s.where ?? s.spec!.where[0]) === "click") || list(plan?.change).some(c => c.where === "click");
   if (at && !spot) return `--at names a spot, and no step is for it. Put "where":"click" into the step that is, or leave --at out.`;
-  if (up && !spot && !adds.some(s => !s.spec!.scene)) return "--up is for new steps that shape or paint, and there is none. The others keep the way up that they have.";
+  if (up && !at && !adds.some(s => !s.spec!.scene)) return "--up is for new steps that shape or paint, and there is none. The others keep the way up that they have.";
 }
 
 /** The folder that a project has its assets in. */
@@ -188,7 +191,7 @@ function assetsOf(project: string): string {
   let manifest: { assets?: unknown } | null;
   try { manifest = JSON.parse(readFileSync(file, "utf8")); } catch (e) { throw new Error(`${file} is not valid JSON: ${(e as Error).message}`); }
   const assets = manifest?.assets ?? "assets";
-  if (typeof assets !== "string") throw new Error(`${file}: assets has to be the name of a folder, and is ${JSON.stringify(assets)}`);
+  if (typeof assets !== "string" || !inProject(assets || ".")) throw new Error(`${file}: assets has to be the name of a folder in the project, and is ${JSON.stringify(assets)}`);
   return assets;
 }
 

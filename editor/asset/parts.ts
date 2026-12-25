@@ -1,9 +1,9 @@
 // Parts that were changed in another program. A step of an edit names a small file with them (edits/parts/), and they
 // take the place of the asset's own. take.ts makes that file, once, on the developer's machine. The game and the builds
 // only read it.
-import { readGLB } from "./glb.ts";
+import { readGLB, type Glb } from "./glb.ts";
 import { loadModel, type Look, type Part } from "./model.ts";
-import { addPictures, type Slot } from "./pictures.ts";
+import { addPictures, slots, type Slot } from "./pictures.ts";
 
 /** What has changed on one part. `shape`: its new surface, without the scale that an animated object has above its
  *  skeleton. `bones`: the names of the bones that its vertices go by. `look`: the material's numbers that are others now.
@@ -11,6 +11,11 @@ import { addPictures, type Slot } from "./pictures.ts";
 export interface Taken { part: string; primitive: number; material?: string; shape?: Part; bones?: string[]; look?: Partial<Look> }
 /** The same as the file says it. `node`: the one that has the shape. `pictures`: the material that has each of them. */
 export type Listed = Omit<Taken, "shape" | "look"> & { node?: number; look?: Omit<Partial<Look>, "pictures"> & { pictures?: Partial<Record<Slot, number | null>> } };
+
+const listIn = ({ json }: Glb) => (json.asset as { extras?: { parts?: Listed[] } }).extras?.parts ?? [];
+const WORDS: string[] = ["part", "primitive", "material", "node", "bones", "look", "color", "roughness", "metalness", "emissive", "glow", "textured", "shineTextured", "pictures", ...slots];
+/** What a file says that is not known here, if anything. A newer ThreeRT wrote it, and without that its parts would be wrong. */
+export const unknownIn = (bytes: Uint8Array) => listIn(readGLB(bytes)).flatMap(t => [t, t.look, t.look?.pictures]).flatMap(o => Object.keys(o ?? {})).find(k => !WORDS.includes(k));
 
 // A file is named after what is in it, so one with a known name never has to be read again.
 const known = new Map<string, Uint8Array | Taken[]>();
@@ -21,7 +26,7 @@ export function addParts(name: string, bytes: Uint8Array) { if (!known.has(name)
 export function partsIn(name: string): Taken[] {
   let parts = known.get(name) ?? [];
   if (parts instanceof Uint8Array) {
-    const glb = readGLB(parts), { parts: shapes } = loadModel(glb), list = (glb.json.asset as { extras?: { parts?: Listed[] } }).extras?.parts ?? [];
+    const glb = readGLB(parts), { parts: shapes } = loadModel(glb), list = listIn(glb);
     addPictures(name, glb);
     known.set(name, parts = list.map(({ node, look, ...t }) => ({ ...t, shape: node === undefined ? undefined : shapes.find(s => s.node === node), ...(look ? { look: named(name, look) } : {}) })));
   }

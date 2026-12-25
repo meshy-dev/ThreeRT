@@ -11,7 +11,9 @@ export type Where = "all" | "top" | "sides" | "bottom" | "click";
 export interface NumberParam { kind: "number"; unit: string; min: number; max: number; default: number; step: number; doc: string; near?: number; /** What its slider is called, when nobody gives it a name. */ called?: string }
 export interface ChoiceParam { kind: "choice"; choices: string[]; default: string; doc: string }
 export interface ColorParam { kind: "color"; default: string; doc: string }
-export type Param = NumberParam | ChoiceParam | ColorParam;
+/** `before`: only for a value that an operation gets later, the one with which it does what it did without. Files that were
+ *  saved until then mean this one, so it never changes. `default` is for new steps, and can. */
+export type Param = (NumberParam | ChoiceParam | ColorParam) & { before?: number | string };
 export type Values = Record<string, number | string>;
 
 export interface Target {
@@ -186,7 +188,6 @@ function repaint(job: Job, limb: Limb, weight: Float64Array, colour: (now: Vec3,
   body.paint(limb, coat => {
     const base = coat.look.color, want = new Float64Array(count * 3), most: Vec3 = [0, 0, 0], c = coat.color;
     const fade = fresh ? coat.fade?.slice() ?? new Float32Array(count) : undefined;
-    let same = true;
     for (let v = 0; v < count; v++) {
       if (point[v] === NO_POINT) continue;
       const now: Vec3 = c ? [base[0] * c[v * 4], base[1] * c[v * 4 + 1], base[2] * c[v * 4 + 2]] : base;
@@ -195,9 +196,10 @@ function repaint(job: Job, limb: Limb, weight: Float64Array, colour: (now: Vec3,
       for (let k = 0; k < 3; k++) {
         want[v * 3 + k] = clamp(next[k]);
         most[k] = Math.max(most[k], want[v * 3 + k]);
-        if (want[v * 3 + k] !== want[k]) same = false;
       }
     }
+    // Vertex 0 can belong to another part that shares the list.
+    const same = point.every((i, v) => i === NO_POINT || most.every((m, k) => want[v * 3 + k] === m));
     coat.look = { ...coat.look, color: most.map(v => Math.round(v * 1e6) / 1e6) as Vec3 };
     if (fade) coat.fade = fade;
     if (same && !c) return;
@@ -239,6 +241,7 @@ export const OPERATIONS: Record<string, Operation> = {
     },
     run(job) {
       const f = frameOf(job), { body } = job, depth = job.n("depth");
+      if (!job.n("amount")) return;
       // What lies under another part, such as a box under its lid, must not end up in the same plane and flicker.
       const amount = Math.min(job.n("amount"), limbsOf(job).length > 1 ? 0.985 : 1);
       body.refine(f.size / 18, f.mask);
@@ -270,6 +273,7 @@ export const OPERATIONS: Record<string, Operation> = {
     run(job) {
       const f = frameOf(job), { body, target } = job;
       const tall = job.n("size") * job.n("height"), wide = job.n("size") * job.n("width"), band = banded(target);
+      if (tall === 1 && wide === 1) return;
       if (band) { body.refine(f.size / 20, f.mask); f.mask = body.mask(target.part); }
       const { p } = body, high = (i: number) => (p[i * 3 + 1] - f.min[1]) / f.height;
       let [cx, cz] = [(f.min[0] + f.max[0]) / 2, (f.min[2] + f.max[2]) / 2];
@@ -310,6 +314,7 @@ export const OPERATIONS: Record<string, Operation> = {
       bottom: share("width at the very bottom", 0.05, 3, 1, 0.01, "times its present width"),
     },
     run(job) {
+      if (job.n("top") === 1 && job.n("bottom") === 1) return;
       const f = frameOf(job), { body } = job;
       body.refine(f.size / 14, f.mask);
       const mask = body.mask(job.target.part), { p } = body, [cx, cz] = [(f.min[0] + f.max[0]) / 2, (f.min[2] + f.max[2]) / 2];
@@ -333,6 +338,7 @@ export const OPERATIONS: Record<string, Operation> = {
       jagged: strength("soft bumps or sharp chips", 0.4),
     },
     run(job) {
+      if (!job.n("amount")) return;
       const f = frameOf(job), { body } = job, grain = job.n("grain") * f.size, jagged = job.n("jagged");
       body.refine(Math.max(grain / 3.5, f.size / 45), f.mask);
       const g = { ...f, mask: body.mask(job.target.part) }, w = region(job, g, true), n = body.normals().slice(), { p } = body;
@@ -353,6 +359,7 @@ export const OPERATIONS: Record<string, Operation> = {
     where: ["all", "top", "sides", "bottom", "click"],
     params: { amount: strength("how much detail disappears. 1 leaves only the overall form", 0.5) },
     run(job) {
+      if (!job.n("amount")) return;
       const f = frameOf(job), { body } = job;
       const edge = f.size / 24;
       body.refine(edge * 1.3, f.mask);
@@ -381,6 +388,7 @@ export const OPERATIONS: Record<string, Operation> = {
     where: ["all"],
     params: { amount: strength("how round. 1 is a perfect egg", 0.6) },
     run(job) {
+      if (!job.n("amount")) return;
       const f = frameOf(job), { body } = job;
       body.refine(f.size / 18, f.mask);
       const mask = body.mask(job.target.part), { p } = body;
@@ -404,6 +412,7 @@ export const OPERATIONS: Record<string, Operation> = {
       radius: share("how far around the spot it reaches", 0.05, 1, 0.25),
     },
     run(job) {
+      if (!job.n("distance")) return;
       const f = frameOf(job), { body } = job, radius = job.n("radius");
       let { at, facing } = job;
       if (job.target.where !== "click") {
@@ -432,6 +441,7 @@ export const OPERATIONS: Record<string, Operation> = {
       towards: { kind: "choice", choices: ["left", "right", "me", "away"], default: "right", doc: "which way, as the player sees it" },
     },
     run(job) {
+      if (!job.n("angle")) return;
       const f = frameOf(job), { body } = job;
       body.refine(f.size / 14, f.mask);
       f.mask = body.mask(job.target.part);
@@ -459,6 +469,7 @@ export const OPERATIONS: Record<string, Operation> = {
     where: ["all"],
     params: { angle: { kind: "number", unit: "degrees", min: -360, max: 360, default: 90, step: 5, doc: "turn from bottom to top" } },
     run(job) {
+      if (!job.n("angle")) return;
       const f = frameOf(job), { body } = job;
       body.refine(f.size / 24, f.mask);
       const mask = body.mask(job.target.part), { p } = body, [cx, cz] = [(f.min[0] + f.max[0]) / 2, (f.min[2] + f.max[2]) / 2];
@@ -478,6 +489,7 @@ export const OPERATIONS: Record<string, Operation> = {
     params: { color: { kind: "color", default: "#808080", doc: "the new colour" }, amount: strength("how much of the old colour it replaces", 1) },
     run(job) {
       const to = hexToLinear(job.s("color")), k = job.n("amount");
+      if (!k) return;
       paint(job, (now, w) => now.map((v, i) => mix(v, to[i], w * k)) as Vec3, k);
     },
   },
@@ -492,6 +504,7 @@ export const OPERATIONS: Record<string, Operation> = {
     },
     run(job) {
       const l = job.n("lightness"), s = 1 + job.n("colorfulness");
+      if (!l && s === 1) return;
       paint(job, (now, w) => {
         const grey = lightness(now);
         return now.map(v => {
@@ -569,11 +582,12 @@ export const OPERATIONS: Record<string, Operation> = {
   replace: {
     doc: "Puts parts that were changed in another program in the place of the asset's own. What the steps before it do to their shape no longer shows, and their colours do unless the file has others. The steps after it work on the new parts.",
     says: "", where: ["all"], params: {}, file: true,
-    run({ body, file, warn }) {
+    run({ body, file, target, warn }) {
       const shapes = new Map<Limb, Part>();
       // Many programs write a list of colours for the vertices that is white throughout.
       const plain = (c?: Float32Array) => !c || c.every((v, i) => i % 4 === 3 || v > 0.999);
       for (const taken of partsIn(file!)) {
+        if (target.part && taken.part !== target.part) continue;
         const { part, primitive, material, look } = taken, limbs = body.limbsOf(part);
         // The asset may have been exported again since, with its materials in another order.
         const likely = material === undefined ? limbs : limbs.filter(l => l.part.look.name === material), limb = likely.find(l => l.part.primitive === primitive) ?? (material !== undefined && likely.length === 1 ? likely[0] : undefined);
@@ -680,7 +694,9 @@ function flattenSpot(job: Job, amount: number, depth: number) {
     const [x, y, z] = [p[i * 3] - at[0], p[i * 3 + 1] - at[1], p[i * 3 + 2] - at[2]];
     // What stands out goes down to the plane. What lies behind it comes up to it, but not the far side of a thin thing.
     w[i] = smoothstep(reach, reach * 0.6, Math.sqrt(x * x + y * y + z * z)) * (over(i) > 0 ? 1 : smoothstep(-0.5, 0, towards(body, i, d)));
+    w[i] *= within(job.target, (p[i * 3 + 1] - f.min[1]) / f.height);
   }
+  needPoints(job, w);
   for (let i = 0; i < w.length; i++) if (w[i]) {
     const h = over(i) * amount * w[i];
     for (let k = 0; k < 3; k++) p[i * 3 + k] -= d[k] * h;

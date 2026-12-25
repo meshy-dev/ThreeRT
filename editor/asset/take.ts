@@ -16,7 +16,9 @@ export function takeParts(source: { bytes: Uint8Array; model: Model }, now: Mode
   const from = readGLB(source.bytes), to = readGLB(other), model = loadModel(to), warnings: string[] = [], list: Listed[] = [];
   const unread = model.skipped.filter(s => !now.skipped.includes(s)), advice = unread.some(s => /compressed/.test(s)) ? " Save it without compression." : "";
   if (!model.parts.length) throw new Error(unread.length ? `The file has no part that can be read: ${unread.join(", ")}.${advice}` : "The file has no parts in it.");
-  const wanted = only === undefined ? now.parts : now.parts.filter(p => p.name.toLowerCase() === only.toLowerCase());
+  const exact = now.parts.some(p => p.name === only);
+  const wanted = only === undefined ? now.parts : now.parts.filter(p => exact ? p.name === only : p.name.toLowerCase() === only.toLowerCase());
+  if (only !== undefined && wanted.some(p => p.name !== wanted[0].name)) throw new Error(`Use the exact name of one part: ${names(wanted)}.`);
   if (!wanted.length) throw new Error(`There is no part ${only}. Parts: ${names(now.parts)}.`);
   const pairs = match(from, now.parts, to, model.parts, only === undefined ? undefined : wanted, warnings), gone = wanted.filter(p => !pairs.has(p));
   const hidden = unread.filter(s => gone.some(p => s.toLowerCase().startsWith(p.name.toLowerCase())));
@@ -145,7 +147,6 @@ function surface(part: Part, was: Part, theirs: Part, from: Glb, to: Glb, news: 
   // An animated object's scale is above its skeleton, in the game and in a file. The vertices are without it here.
   const { name } = part, mine = unstretched(part, was), away = way(part, theirs), s: Part = { ...theirs, ...through(theirs, away, away.every((v, i) => Math.abs(v - IDENTITY[i]) < 1e-6)) };
   for (const list of [s.position, s.normal]) for (const v of list) if (!Number.isFinite(v)) throw new Error(`The surface of ${name} is broken in the file: it has a number that is none.`);
-  if (!s.index.length) throw new Error(`${name} has no triangles in the file.`);
   for (const v of s.index) if (v * 3 >= s.position.length) throw new Error(`The surface of ${name} is broken in the file: a triangle has a corner that is not there.`);
   if (part.skinned && !theirs.skinned) throw new Error(`${name} hangs on bones in the asset and not in the file. Save it with its skeleton.`);
   if (part.targets.length !== s.targets.length) throw new Error(`${name} has ${part.targets.length || "no"} shape keys in the asset and ${s.targets.length || "none"} in the file. The game moves them, so they have to stay as they are.`);
