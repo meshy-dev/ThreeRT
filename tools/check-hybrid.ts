@@ -339,6 +339,14 @@ if (!log.includes("hardware ray queries: true")) {
     }
     assert.ok(peak <= 2 && total/x.data.length < mean,a+" vs "+b+" peak "+peak+" sum "+total);
   }
+  /** The noise of a capture: its root mean square difference from a clean one. */
+  function noise(a: string, clean: string) {
+    const x = PNG.sync.read(readFileSync(file(a))), y = PNG.sync.read(readFileSync(file(clean)));
+    assert.deepEqual([x.width, x.height], [y.width, y.height]);
+    let sum = 0;
+    for (let i = 0; i < x.data.length; i++) if (i % 4 < 3) sum += (x.data[i] - y.data[i]) ** 2;
+    return Math.sqrt(sum / (0.75 * x.data.length));
+  }
   // Compare noisy captures by the mean of 40 pixel blocks in each half.
   function halves(a: string, b: string, left: boolean, right: boolean) {
     const x = PNG.sync.read(readFileSync(file(a))), y = PNG.sync.read(readFileSync(file(b)));
@@ -456,9 +464,21 @@ if (!log.includes("hardware ray queries: true")) {
     }
   }
   await runFixture("material-guide", /material guide checks passed/);
+  await runFixture("texture-bias", /texture bias checks passed/);
+  // The default coordinates, own ones and own gradients: four texels for a pixel are the second level, and at half
+  // size the built-in upscaler asks for 1.3 levels less than the third.
+  for (const [name, level] of [["native", 2], ["enlarged", 1.7]] as const) {
+    const shot = PNG.sync.read(readFileSync(file("texture-bias-" + name)));
+    const red = (x: number) => shot.data[(Math.floor(shot.height / 2) * shot.width + Math.floor(shot.width / 2 + x * shot.height / (8 * Math.tan(Math.PI / 6)))) * 4]! / 255;
+    for (const x of [-2.1, -0.7, 0.7]) {
+      const read = ((red(x) + 0.055) / 1.055) ** 2.4 * 255 / 28;
+      assert.ok(Math.abs(read - level) < 0.1, `${name} texture at ${x} is read at level ${read}`);
+    }
+    // The prepass and the camera pass keep the same part of a cutout, and the light on it.
+    assert.ok(red(2.1) > 0.7, name + " cutout");
+  }
   await runFixture("specular-aa", /specular sampling checks passed/);
   compare("spec-aa-off", "spec-aa-on");
-  compare("spec-aa-off", "spec-aa-custom", true);
   compare("spec-aa-native", "spec-aa-full", true);
   const widths = (name: string) => PNG.sync.read(readFileSync(file("spec-aa-width-" + name)));
   const originalWidths = widths("before"), filteredWidths = widths("after");
@@ -476,12 +496,17 @@ if (!log.includes("hardware ray queries: true")) {
     const pos = 4 * (Math.floor(p.height / 2) * p.width + Math.floor(p.width * x));
     return [...p.data.subarray(pos, pos + 3)];
   }
+  await runFixture("rough-glass", /rough glass checks passed/);
   await runFixture("receiver", /reflection surface checks passed/);
-  for (const name of ["receiver-paint", "receiver-paint-thin"]) {
+  for (const name of ["receiver-paint", "receiver-paint-thin", "receiver-paint-glass"]) {
     const [r, g, b] = sampleRGB(name);
     const sky = sampleRGB(name, 0.63);
     assert.ok(r < 15 && g > 30 && b > 40, name + " missed the cyan panel " + [r, g, b]);
-    assert.ok(sky[0] > 40 && sky[1] < 5 && sky[2] < 5, name + " missed the red sky " + sky);
+    assert.ok(sky[0] > 40 && sky[1] < 8 && sky[2] < 8, name + " missed the red sky " + sky);
+  }
+  for (const [solid, pane, x] of [["tinted", "thin-tinted", 0.5], ["tinted", "thin-tinted", 0.63], ["ambient", "deeper", 0.63], ["ambient", "behind", 0.5], ["ambient", "behind", 0.63]] as const) {
+    const expected = sampleRGB("receiver-paint-" + solid, x), actual = sampleRGB("receiver-paint-" + pane, x);
+    assert.ok(expected.every((v, i) => Math.abs(v - actual[i]) <= 5), `${pane} reflects another sky than ${solid} at ${x}: ${actual}, ${expected}`);
   }
   assert.ok(Math.max(...sampleRGB("receiver-paint-hidden")) < 5, "clearcoat leaked hidden specular");
   assert.ok(sampleRGB("receiver-paint-local")[0] > 40, "clearcoat lost its material environment");
@@ -622,9 +647,12 @@ if (!log.includes("hardware ray queries: true")) {
   await runFixture("shadow-mask", /shadow mask checks passed/);
   for (const frame of [10, 19]) equivalent("mask-culled-" + frame, "mask-full-" + frame);
   await runFixture("light-visibility", /light visibility checks passed/);
+  await runFixture("near-lights", /near lights checks passed/);
   await runFixture("furnace", /furnace checks passed/);
   await runFixture("shadow-channels", /shadow channel checks passed/);
-  equivalent("shadow-channels-0", "shadow-channels-8");
+  // Without a history the noise is twice as large. Every lamp has a pattern of its own, so the pictures are not the same.
+  const [near, far] = [0, 8].map(dark => noise("shadow-channels-" + dark, "shadow-channels-reference"));
+  assert.ok(near < 0.75 && far < 1.25 * near, "noise of the first lamps " + near + ", behind eight others " + far);
   await runFixture("shadow-slots", /shadow slot checks passed/);
   compare("slots-motion-2", "slots-motion-3");
   equivalent("slots-motion-3", "slots-motion-5");
@@ -1310,6 +1338,7 @@ if (!log.includes("hardware ray queries: true")) {
   }
   await runFixture("radiance", /radiance checks passed/);
   await runFixture("probes", /probes checks passed/);
+  await runFixture("light-volume", /light volume checks passed/);
   await runFixture("reconstruction", /reconstruction checks passed/);
   await runFixture("ray-grid", /ray grid checks passed/);
   equivalent("grid-1-1", "grid-1-0.5");

@@ -15,7 +15,7 @@ import { bytesOf, checks, dressed, elsewhere, roofed, run } from "./samples.ts";
 Object.assign(globalThis, { self: globalThis, location: { href: "http://game/index.html" }, requestAnimationFrame: () => 0 });
 const load = (name: string): Promise<any> => import(name);
 const [{ Tracker, within }, { Swapper, fitAffine }, { Stage }, { Clock, reachWorkers }, { Picker }, { Colliders }] = await Promise.all(["track", "swap", "stage", "clock", "pick", "physics"].map(n => load(`../game/${n}.ts`)));
-const { fromBase64, saveMesh, toBase64 } = await load("../game/made.ts"), { compileNodeMaterial } = await load("../../packages/three/src/tsl.ts"), { resolver } = await load("../../packages/three/src/hybrid-attributes.ts"), THREE = await load("three/webgpu"), { GLTFLoader } = await load("three/addons/loaders/GLTFLoader.js"), { mergeVertices } = await load("three/addons/utils/BufferGeometryUtils.js"), rapier = await load("@dimforge/rapier3d-compat");
+const { fromBase64, saveMesh, toBase64 } = await load("../game/made.ts"), { compileNodeMaterial } = await load("../../packages/three/src/tsl.ts"), { resolver } = await load("../../packages/three/src/hybrid/scene/attributes.ts"), THREE = await load("three/webgpu"), { GLTFLoader } = await load("three/addons/loaders/GLTFLoader.js"), { mergeVertices } = await load("three/addons/utils/BufferGeometryUtils.js"), rapier = await load("@dimforge/rapier3d-compat");
 
 const tracker = new Tracker(), swapper = new Swapper(tracker);
 tracker.install(Tracker.listen());

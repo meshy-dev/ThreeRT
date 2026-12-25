@@ -112,7 +112,6 @@ async function main() {
   view.pass.dispose();
 
   for (const [name, options] of Object.entries<HybridOptions>({
-    split: { splitVisibility: true },
     sorted: { materialBinning: true },
     half: { rayScale: 0.5, coverageRepair: true },
     adaptive: { raySampling: "adaptive" },
@@ -122,6 +121,39 @@ async function main() {
     check(variant.pass.stats.screenProbes, name + " without probes " + variant.pass.stats.screenProbesReason);
     near(name, await read(box), lit, 0.1);
     variant.pass.dispose();
+  }
+
+  // A provider that denoises takes the rays of each receiver at full rate, and
+  // the probes at half rate. The light has to be there either way, also when the
+  // provider gives up later. This one only copies the picture.
+  const { device } = renderer.backend as unknown as { device: GPUDevice & { createRayScene(): object } };
+  const create = device.createRayScene;
+  for (const rayScale of [1, 0.5] as const) {
+    let method = "dlss-rr";
+    const status = () => ({ method, reason: null, input: [target.width, target.height] });
+    device.createRayScene = () => Object.assign(create.call(device), {
+      prepareReconstruction: status,
+      reconstruct(color: GPUTexture, output: GPUTexture) {
+        const encoder = device.createCommandEncoder();
+        encoder.copyTextureToTexture({ texture: color }, { texture: output }, [target.width, target.height]);
+        device.queue.submit([encoder.finish()]);
+        return status();
+      },
+    });
+    const joint = setup(scene, { rayScale, denoiser: "dlss-rr", renderScale: 1 });
+    device.createRayScene = create;
+    await joint.draw(camera, 90);
+    const { stats } = joint.pass;
+    check(stats.denoiser === "dlss-rr" && stats.screenProbes === (rayScale < 1), "no joint provider " + stats.reconstructionFallback);
+    near("joint " + rayScale, await read(box), lit, 0.1);
+    method = "temporal";
+    await joint.draw(camera, 3);
+    check(joint.pass.stats.denoiser === "temporal", "the provider is still in use");
+    // The probes begin again here, so three frames of them are still noisy.
+    near("joint " + rayScale + " after the provider", await read(box), lit, 0.25);
+    await joint.draw(camera, 40);
+    near("joint " + rayScale + " on its own", await read(box), lit, 0.1);
+    joint.pass.dispose();
   }
 
   // Without the cache each receiver traces its own diffuse light again.
@@ -157,7 +189,8 @@ async function main() {
 
   // A thin wall keeps the next room dark.
   const rooms = new T.Scene();
-  const white = new T.MeshStandardMaterial({ color: 0xffffff, roughness: 1, side: T.DoubleSide });
+  // Walls that take nothing away would add up the least leak for ever.
+  const white = new T.MeshStandardMaterial({ color: new T.Color(0.8, 0.8, 0.8), roughness: 1, side: T.DoubleSide });
   const block = (w: number, h: number, d: number, x: number, y: number, z: number) => {
     const mesh = new T.Mesh(new T.BoxGeometry(w, h, d), white);
     mesh.position.set(x, y, z);
@@ -182,12 +215,68 @@ async function main() {
   const bright = mean(await read(all));
   inside.position.set(0.5, 1.5, 1.6);
   inside.lookAt(4, 0.8, -2);
-  await leak.draw(inside, 90);
-  const dark = mean(await read(all));
+  await leak.draw(inside, 80);
+  // So little light is mostly noise in a single frame.
+  let dark = 0;
+  for (let i = 0; i < 4; i++) {
+    await leak.draw(inside, 5);
+    dark += mean(await read(all)) / 4;
+  }
   console.log("probes rooms", bright.toFixed(4), dark.toFixed(6), (100 * dark / bright).toFixed(2) + "%");
-  check(bright > 0.1 && dark < 0.03 * bright, "light passed through a wall");
+  check(bright > 0.1 && dark < 0.015 * bright, "light passed through a wall");
   leak.pass.dispose();
 
+  // Nor does the sky enter a closed room, however its walls lie to the grids.
+  for (const [thickness, shift, lift] of [[0.2, 0, 0], [0.6, 0, 0], [0.2, 0.5, 0], [0.2, 0, 0.5]] as const) {
+    const closed = new T.Scene();
+    closed.environment = sky;
+    const plain = new T.MeshStandardMaterial({ color: 0xb0b0b0, roughness: 1 });
+    const slab = (w: number, h: number, d: number, x: number, y: number, z: number) => {
+      const mesh = new T.Mesh(new T.BoxGeometry(w, h, d), plain);
+      mesh.position.set(x + shift, y + lift, z);
+      closed.add(mesh);
+    };
+    const span = 4 + 2 * thickness, offset = 2 + thickness / 2;
+    slab(span, 0.2, span, 0, -0.1, 0);
+    slab(span, 0.2, span, 0, 3.1, 0);
+    for (const side of [-1, 1]) {
+      slab(thickness, 3, span, side * offset, 1.5, 0);
+      slab(span, 3, thickness, 0, 1.5, side * offset);
+    }
+    inside.position.set(1.6 + shift, 2 + lift, 0);
+    inside.lookAt(-2 + shift, lift, 0);
+    const sealed = setup(closed, { shadows: false });
+    await sealed.draw(inside, 140);
+    const light = mean(await read(all));
+    console.log("probes closed room", thickness, shift, lift, light.toFixed(6));
+    check(sealed.pass.stats.screenProbes && light < 0.0005, "the sky lights a closed room " + light);
+    sealed.pass.dispose();
+  }
+
+  // Old distant light also goes after a camera cut, which starts the random sequence over. The view is wide enough to
+  // want more probes than there are turns for.
+  const wide = new T.Scene(), glow = new T.MeshStandardMaterial({ color: 0, emissive: 0xffffff, side: T.BackSide });
+  const plain = new T.Mesh(new T.PlaneGeometry(160, 160), new T.MeshStandardMaterial({ color: 0xc0c0c0, roughness: 1 }));
+  plain.rotation.x = -Math.PI / 2;
+  wide.add(plain, new T.Mesh(new T.BoxGeometry(170, 170, 170), glow));
+  const turning = new T.PerspectiveCamera(60, 1.6, 0.1, 400), below: Box = [0, 0.6, 1, 1];
+  turning.position.y = 6;
+  turning.rotation.order = "YXZ";
+  turning.rotation.x = -0.45;
+  target.setSize(480, 300);
+  const cut = setup(wide, { shadows: false, rayScale: 0.5 });
+  await cut.draw(turning, 200);
+  const steady = mean(await read(below));
+  for (const yaw of [1.6, 0]) {
+    turning.rotation.y = yaw;
+    await cut.draw(turning);
+  }
+  glow.emissiveIntensity = 0;
+  await cut.draw(turning, 200);
+  const rest = mean(await read(below));
+  console.log("probes after a cut", rest.toFixed(4), "/", steady.toFixed(4));
+  check(steady > 0.4 && rest < 0.1 * steady, "old light stays after a camera cut");
+  cut.pass.dispose();
   console.log("probes checks passed");
   __native.sys.exit(0);
 }

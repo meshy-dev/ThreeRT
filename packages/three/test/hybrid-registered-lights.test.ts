@@ -2,11 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import * as T from "three/webgpu";
 import { SunLight } from "three/addons/lights/SunLight.js";
-import { isDirectLight, LightWriter, MaterialLights, ShadowLayers } from "../src/hybrid-lights.ts";
+import { LightLists } from "../src/hybrid/lights/light-lists.ts";
+import { isDirectLight, LightWriter, ShadowLayers } from "../src/hybrid/lights/lights.ts";
 import { lights, positionWorld, texture, uniform, vec3 } from "three/tsl";
-import { LightingSelection, RegisteredLights } from "../src/hybrid-node-lights.ts";
-import { mutePrepassCallbacks } from "../src/hybrid-prepass.ts";
+import { LightingSelection, RegisteredLights } from "../src/hybrid/materials/node-lights.ts";
+import { mutePrepassCallbacks } from "../src/hybrid/raster/prepass.ts";
 import { compileNodeMaterial } from "../src/tsl.ts";
+import { Light, lightKind } from "../src/hybrid/view/light.ts";
+import { ViewParams } from "../src/hybrid/view/view.ts";
 
 const frame = {
   object: null,
@@ -57,19 +60,20 @@ test("SunLight uses its world position with infinite range, including in a mater
   assert.ok(isDirectLight(sun));
   assert.ok(!isDirectLight(new T.AmbientLight()));
   const writer = new LightWriter(),
-    data = new Float32Array(16);
-  writer.write(sun, data, 0, 4, 8, 12);
-  assert.deepEqual(data.slice(0, 8), new Float32Array([0.6, 0.8, 0, 0, 3, 3, 3, 0.5]));
-  const lights = new MaterialLights();
+    data = Light.create();
+  writer.write(sun, data);
+  assert.deepEqual(new Float32Array([...data.position, ...data.color, data.shadow]), new Float32Array([0.6, 0.8, 0, 3, 3, 3, 0.5]));
+  assert.equal(data.kind, lightKind.distant);
+  const lights = new LightLists();
   lights.begin();
   lights.scene.push(sun);
-  lights.finishScene([], new Float32Array(64), new T.PerspectiveCamera());
+  lights.finishScene(new T.PerspectiveCamera());
   assert.deepEqual(lights.sceneMissing, []);
   assert.ok(lights.rows.bytes > 0);
   const directional = new T.DirectionalLight();
   directional.target.position.set(0, 1, -1);
-  writer.write(directional, data, 0, 4, 8, 12);
-  assert.deepEqual([...data.slice(0, 4)], [0, 0, 1, 0]);
+  writer.write(directional, data);
+  assert.deepEqual([...data.position], [0, 0, 1]);
 });
 
 test("registered lighting follows late and replaced textures and updates its live uniforms", () => {

@@ -13,6 +13,7 @@
 //   {type:"pointerLock", active}                     the window grabbed (or released) the cursor
 // Messages to the shell: {type:"cursor", grab}. The ray tracing switch is not
 // desktop-only: dom.ts answers it for every client (ThreeRT for iPhone too).
+import {sessionBoot} from './launch.ts';
 import { installPointerLock } from '../../webgpu/entry/pointer-lock.ts';
 
 interface Dom {
@@ -20,6 +21,8 @@ interface Dom {
   primary():any;
   pick(x:number,y:number):any;
   captures:Map<number,any>;
+  clicked(el:any):void;
+  keyed(event:any):void;
 }
 
 const flags=(mask:number)=>({shiftKey:!!(mask&1),ctrlKey:!!(mask&2),altKey:!!(mask&4),metaKey:!!(mask&8)});
@@ -34,7 +37,8 @@ export function installDesktopInput(dom:Dom,post:(message:object)=>void){
   const mods={shiftKey:false,ctrlKey:false,altKey:false,metaKey:false};
   const at={clientX:0,clientY:0,screenX:0,screenY:0};
   let buttons=0;
-  setInterval(()=>lock.check(),250);
+  // (A host that rests between frames has no pointer lock to watch.)
+  if(!sessionBoot?.demand)setInterval(()=>lock.check(),250);
   addEventListener('blur',()=>{buttons=0;});
 
   function fire(target:any,type:string,init:Record<string,unknown>){
@@ -58,8 +62,10 @@ export function installDesktopInput(dom:Dom,post:(message:object)=>void){
         if(down&&!e.repeat)lock.activate();
         Object.assign(mods,flags(e.mods|0));
         const target=document.activeElement??document;
-        target.dispatchEvent(new KeyboardEvent(down?'keydown':'keyup',{...mods,code:String(e.code??''),key:String(e.key??''),
-          repeat:!!e.repeat,bubbles:true,cancelable:true}));
+        const event=new KeyboardEvent(down?'keydown':'keyup',{...mods,code:String(e.code??''),key:String(e.key??''),
+          repeat:!!e.repeat,bubbles:true,cancelable:true});
+        target.dispatchEvent(event);
+        dom.keyed(event);
         return true;
       }
       case 'pointerLock':
@@ -76,7 +82,7 @@ export function installDesktopInput(dom:Dom,post:(message:object)=>void){
         const button=e.button|0,bit=button===0?1:button===1?4:button===2?2:0;
         buttons=e.down?buttons|bit:buttons&~bit;
         mouse(target,e.down?'pointerdown':'pointerup',{button});
-        if(!e.down)fire(target,button===0?'click':button===2?'contextmenu':'auxclick',{...mods,...at,bubbles:true,cancelable:true,view:g,button,buttons});
+        if(!e.down&&fire(target,button===0?'click':button===2?'contextmenu':'auxclick',{...mods,...at,bubbles:true,cancelable:true,view:g,button,buttons})&&button===0)dom.clicked(target);
         return true;
       }
       case 'hover':{

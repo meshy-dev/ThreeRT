@@ -1,19 +1,19 @@
-import { surfaceLayout } from "../src/hybrid-gbuffer.ts";
+import { surfaceLayout } from "../src/hybrid/view/gbuffer.ts";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import * as T from "three/webgpu";
 import { float, positionLocal, uniform } from "three/tsl";
 import { RayUpdates } from "../../../webgpu/js/ray-updates.ts";
-import { BounceMaterials } from "../src/hybrid-bounce.ts";
-import { DeformationPass } from "../src/hybrid-deform.ts";
-import { EmitterFeedback } from "../src/hybrid-emitter-feedback.ts";
-import { emitterCapacity, emitterFloats, ReflectionEmitters } from "../src/hybrid-emitter-sampling.ts";
-import { RayEffects } from "../src/hybrid-effects.ts";
-import { SceneDraws } from "../src/hybrid-gather.ts";
-import { emptyStats } from "../src/hybrid-options.ts";
-import { ParticlePass } from "../src/hybrid-particles.ts";
-import { NormalMaterials } from "../src/hybrid-prepass.ts";
-import { MotionTable } from "../src/hybrid-temporal.ts";
+import { BounceMaterials } from "../src/hybrid/tracing/bounce.ts";
+import { DeformationPass } from "../src/hybrid/scene/deform.ts";
+import { EmitterFeedback } from "../src/hybrid/lights/emitter-feedback.ts";
+import { emitterCapacity, ReflectionEmitters } from "../src/hybrid/lights/emitter-sampling.ts";
+import { RayEffects } from "../src/hybrid/scene/effects.ts";
+import { SceneDraws } from "../src/hybrid/gather.ts";
+import { emptyStats } from "../src/hybrid/settings/options.ts";
+import { ParticlePass } from "../src/hybrid/scene/particles.ts";
+import { NormalMaterials } from "../src/hybrid/raster/prepass.ts";
+import { MotionTable } from "../src/hybrid/view/motion.ts";
 import type { NativeWorld, RayScene } from "../src/three-compat.ts";
 import {
   DIRTY_COLOR,
@@ -29,7 +29,8 @@ import {
   SYNC_RESET_HISTORY,
   SYNC_WORLD_UNCHANGED,
   WORLD_SYNC_STRIDE,
-} from "../src/hybrid-instances.ts";
+} from "../src/hybrid/scene/instances.ts";
+import { ViewParams } from "../src/hybrid/view/view.ts";
 
 // Exercise collection, slot allocation, material rows and motion history.
 // Only GPU buffers and the native build are stand-ins.
@@ -42,7 +43,7 @@ function fixture() {
     getDrawingBufferSize: (v: T.Vector2) => v.set(64, 64),
     getRenderTarget: () => null,
     shadowMap: { transmitted: false },
-    _attributes: { update() {}, delete(a: object) { buffers.delete(a); } },
+    _attributes: { get: () => ({}), update() {}, delete(a: object) { buffers.delete(a); } },
     backend: {
       get(a: object) {
         if (!buffers.has(a)) buffers.set(a, {} as GPUBuffer);
@@ -103,6 +104,7 @@ function fixture() {
     occlusion: true,
   };
   const draws = new SceneDraws(input);
+  const params = ViewParams.create();
   function frame(commit = true, viewCamera: T.Camera = camera) {
     const stats = emptyStats();
     const view = draws.collect(scene, viewCamera, {
@@ -111,7 +113,7 @@ function fixture() {
       effects,
       particles,
       lights: [],
-      params: new Float32Array(128),
+      params,
       origins: false,
       vertexMotion: false,
     });
@@ -122,8 +124,48 @@ function fixture() {
     assert.equal(stats.reusedInstances, retained.length + direct.live - direct.changed);
     return stats;
   }
-  return { scene, camera, frame, draws, hits, submitted, retained, ranges, motion, buffers, rays, input, updates, direct };
+  return { scene, camera, frame, draws, params, hits, submitted, retained, ranges, motion, buffers, rays, input, updates, direct };
 }
+
+test("the light volume runs while the camera sees something that takes its light", () => {
+  const { scene, camera, frame, draws } = fixture();
+  const smoke = new T.Mesh(new T.PlaneGeometry(), new T.MeshStandardMaterial({ transparent: true, opacity: 0.3 }));
+  scene.add(new T.Mesh(new T.PlaneGeometry(), new T.MeshStandardMaterial()));
+  camera.updateMatrixWorld();
+  assert.equal(frame().lightVolume, false, "solid");
+  scene.add(smoke);
+  for (const [z, seen] of [[-5, true], [5, false]] as const) {
+    smoke.position.z = z;
+    scene.updateMatrixWorld(true);
+    assert.equal(frame().lightVolume, seen, "at " + z);
+  }
+  smoke.frustumCulled = false;
+  assert.equal(frame().lightVolume, true);
+  smoke.material.opacity = 0;
+  assert.equal(frame().lightVolume, false, "clear");
+  draws.dispose();
+});
+
+test("the parameters of a view have the sun with or without a shadow, and lose it with the light", () => {
+  const { scene, frame, draws, params } = fixture();
+  const lamp = new T.PointLight(0xffffff, 50), sun = new T.DirectionalLight(0xffffff, 2);
+  lamp.castShadow = true;
+  sun.position.set(0, 3, 4);
+  scene.add(lamp, sun);
+  frame();
+  assert.equal(draws.sun, sun);
+  assert.deepEqual([...params.sun.position].map(x => +x.toFixed(6)), [0, 0.6, 0.8]);
+  assert.deepEqual([...params.sun.color], [2, 2, 2]);
+  assert.equal(params.sun.shadow, 0);
+  sun.castShadow = true;
+  frame();
+  assert.equal(params.sun.shadow, 1);
+  assert.notEqual(params.sun.kind >> 8, 0);
+  sun.visible = false;
+  frame();
+  assert.equal(draws.sun, undefined);
+  assert.deepEqual([...params.sun.color], [0, 0, 0]);
+});
 
 test("retained scalar draws follow visibility, parents, layers, buffer replacement and failed frames", () => {
   const { scene, camera, frame, draws, submitted, motion, buffers } = fixture();
@@ -285,12 +327,9 @@ test("group changes invalidate the slot and each material retains its own histor
 });
 
 function vertexFixture(t: TestContext) {
-  const usage = Object.getOwnPropertyDescriptor(globalThis, "GPUBufferUsage");
-  if (!usage)
-    Object.defineProperty(globalThis, "GPUBufferUsage", {
-      value: { STORAGE: 1, COPY_DST: 2, UNIFORM: 4 },
-      configurable: true,
-    });
+  const constants = { GPUBufferUsage: { STORAGE: 1, COPY_DST: 2, UNIFORM: 4 }, GPUShaderStage: { COMPUTE: 4 } };
+  const missing = Object.entries(constants).filter(([name]) => !(name in globalThis));
+  for (const [name, value] of missing) Object.defineProperty(globalThis, name, { value, configurable: true });
   const shaders: string[] = [];
   const uniforms = new Set<GPUBuffer>();
   const uploads: GPUBuffer[] = [];
@@ -315,7 +354,9 @@ function vertexFixture(t: TestContext) {
       return buffer;
     },
     createBindGroup: () => ({}),
-    createComputePipeline: () => ({ getBindGroupLayout: () => ({}) }),
+    createBindGroupLayout: () => ({}),
+    createPipelineLayout: () => ({}),
+    createComputePipeline: () => ({}),
     createShaderModule: ({ code }: GPUShaderModuleDescriptor) => {
       shaders.push(code);
       return {};
@@ -331,7 +372,7 @@ function vertexFixture(t: TestContext) {
   );
   t.after(() => {
     pass.dispose();
-    if (!usage) Reflect.deleteProperty(globalThis, "GPUBufferUsage");
+    for (const [name] of missing) Reflect.deleteProperty(globalThis, name);
   });
   return { pass, shaders, uniforms, uploads, state };
 }
@@ -353,7 +394,7 @@ test("vertex bindings refresh per view, retain object callbacks and rebind named
   const vertex: Vertex = {
     name: "place",
     code: "return vert.p;",
-    inputs: { uv: false, normal: false, restPosition: false, restNormal: false, time: false, samplerMask: 0 },
+    inputs: { uv: false, normal: false, restPosition: false, restNormal: false, time: false },
     helpers: "",
     perObject: false,
     attributes: [
@@ -422,7 +463,7 @@ test("growing placement buffers retains the material view and distinguishes expl
   const vertex: Parameters<DeformationPass["add"]>[3] = {
     name: "instanceIndex",
     code: "return vert.p;",
-    inputs: { uv: false, normal: false, restPosition: false, restNormal: false, time: false, samplerMask: 0 },
+    inputs: { uv: false, normal: false, restPosition: false, restNormal: false, time: false },
     helpers: "",
     perObject: false,
     params: () => new Array(32).fill(0),
@@ -506,7 +547,7 @@ test("BounceMaterials.shaderKey is deterministic across instances and tracks cov
   const meshB = new T.Mesh(g, b);
 
   const run = (hits: BounceMaterials, list: T.Mesh[], candidates: boolean) => {
-    const params = new Float32Array(128);
+    const params = ViewParams.create();
     hits.begin(scene, camera, params, 0);
     hits.candidates = candidates;
     for (const m of list) hits.reserve(m.material as T.Material, g, m);
@@ -937,7 +978,7 @@ function nativeFixture() {
 test("retained light batches can exceed the uniform shortlist and preserve sparse ray slots", () => {
   for (const make of [fixture, nativeFixture]) {
     const { scene, frame, input } = make();
-    const data = new Float32Array(emitterFloats);
+    const data = ViewParams.create();
     const feedback = new EmitterFeedback();
     const emitters = new ReflectionEmitters(data, feedback);
     Object.assign(input, { emitters });
@@ -948,7 +989,7 @@ test("retained light batches can exceed the uniform shortlist and preserve spars
     scene.add(mesh);
     frame();
     const pose = (i: number) => feedback.retained(i, mesh.id, i)?.elements[12];
-    assert.equal(data[0], emitterCapacity);
+    assert.equal(data.emitterCount, emitterCapacity);
     assert.equal(pose(63), 63);
     assert.equal(frame().reusedInstances, 64);
     assert.equal(pose(63), 63);
@@ -969,7 +1010,7 @@ test("retained light batches can exceed the uniform shortlist and preserve spars
 
 test("a custom instance pose is evaluated once for the ray and its direction proposal", () => {
   const { scene, frame, input } = fixture();
-  const data = new Float32Array(emitterFloats);
+  const data = ViewParams.create();
   Object.assign(input, { emitters: new ReflectionEmitters(data) });
   const mesh = new T.InstancedMesh(new T.PlaneGeometry(),
     new T.MeshBasicMaterial({ color: new T.Color(3, 2, 1) }), 1);
@@ -979,7 +1020,7 @@ test("a custom instance pose is evaluated once for the ray and its direction pro
   scene.add(mesh);
   frame();
   assert.equal(reads, 1);
-  assert.equal(data[4 + emitterCapacity], 1);
+  assert.equal(data.emitterBounds[0], 1);
 });
 
 test("native RetainedWorld instanced sync streams dirty deltas, retains runs, handles colors/singulars, and falls back on error", () => {

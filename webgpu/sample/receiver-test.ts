@@ -215,7 +215,6 @@ async function main() {
     denoiser: "temporal",
     raySampling: "adaptive",
     samplingCounters: true,
-    splitVisibility: true,
   });
   const split = new T.MeshStandardMaterial({ ...metal, roughness: 1, roughnessMap: texels(255, 32) });
   // Avoid nearest-sampling ties in the centre column of an odd-sized view.
@@ -447,9 +446,32 @@ async function main() {
   const pane = paint.clone();
   pane.transparent = true;
   pane.opacity = 0.85;
-  pane.userData.threeRTThinReflection = true;
   await draw("paint-thin", pane, false, traced);
   check(traced.stats.thinReflections, "missing thin reflection");
+  await draw("paint-glass", new T.MeshPhysicalMaterial({ color: 0, roughness: 0.06, transmission: 1 }), false, traced);
+  // With a tint only the rays know the color of the sky. The coat must reflect the same as a pane and as a solid.
+  scene.userData.threeRTEnvironmentTint = new T.Color(0.25, 1, 1);
+  await draw("paint-tinted", paint, true, traced);
+  const sheet = pane.clone();
+  sheet.opacity = 1;
+  await draw("paint-thin-tinted", sheet, false, traced);
+  // Ambient light has a color of its own. A deeper pane has no rays and must add both up like them.
+  const ambient = new T.AmbientLight(0xffffff, 3);
+  scene.add(ambient);
+  await draw("paint-ambient", paint, true, traced);
+  const front = new T.Mesh(mirror.geometry, new T.MeshStandardMaterial({
+    color: 0, metalness: 1, roughness: 0.06, transparent: true, opacity: 0.01, depthWrite: false,
+  }));
+  front.position.z = 0.5;
+  scene.add(front);
+  await draw("paint-deeper", sheet, false, traced);
+  // One that is rough all over leaves the rays to the pane behind it, even if only its map tells.
+  front.material.roughness = 1;
+  front.material.roughnessMap = texels(255);
+  front.material.needsUpdate = true;
+  await draw("paint-behind", sheet, false, traced);
+  scene.remove(front, ambient);
+  delete scene.userData.threeRTEnvironmentTint;
   traced.dispose();
   sky.dispose();
   console.log("reflection surface checks passed", JSON.stringify({ dark, bright, split: c }));
