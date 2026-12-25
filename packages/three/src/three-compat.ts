@@ -2,7 +2,7 @@
 // r187 integration points absent from the public types. Keep feature tests
 // here so a changed Three implementation can decline an optional operation.
 import * as T from "three/webgpu";
-import type { JointDenoiser, Upscaler } from "./hybrid-options.ts";
+import type { JointDenoiser, Upscaler } from "./hybrid/settings/options.ts";
 
 // A shader builder can throw a full source dump or a non-Error value.
 export function failureDetail(cause: unknown, limit = 240) {
