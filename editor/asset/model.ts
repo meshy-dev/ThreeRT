@@ -112,7 +112,7 @@ export function uprightFrame(up: Vec3): number[] {
 // ------------------------------------------------------------------------------------------------ colours
 
 // Rounded, so that an engine's last bit in Math.pow can't make two hosts disagree.
-const toLinear = Array.from({ length: 256 }, (_, i) => {
+export const toLinear = Array.from({ length: 256 }, (_, i) => {
   const s = i / 255;
   return Math.round((s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4)) * 1e7) / 1e7;
 });
@@ -336,7 +336,7 @@ export function saveModel(source: Uint8Array, before: Model, after: Model, versi
 
 /** The attribute with a part's `fade` in a file. glTF leaves names with an underscore to applications, so other programs
  *  show the tinted picture. */
-const FADE = "_FADE";
+export const FADE = "_FADE";
 
 /** Writes what a part has other than `was`. */
 export function writeSurface(w: GlbWriter, target: { attributes: Record<string, number>; indices?: number; targets?: Record<string, number>[] }, part: Part, was: Partial<Part>) {
