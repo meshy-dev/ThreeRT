@@ -2,7 +2,7 @@
 
 `threert edit` changes the 3D assets of a three.js game with a list of operations: flatten the top of a rock, cover it with
 moss, give the lid of a crate another colour, take over a part that was changed in another program. The asset files stay
-as they are. The lists lie beside them in the project, with every version, and can be undone, redone and adjusted.
+as they are. The lists lie beside them in the project, with their versions, and can be undone, redone and adjusted.
 
 This is the first part of an editor that is to work inside the running game. [INTENTION.md](INTENTION.md) says what that is
 to be, and what every change has to keep. So far there is the command line, and an edited asset leaves it as a GLB file:
@@ -19,8 +19,9 @@ threert edit undo rock
 threert edit export rock --out edited   # the edited GLB
 ```
 
-`threert` is `node <ThreeRT>/cli/threert.ts`, and `--project <folder>` names a game that is not the current folder. To try
-it without a game of your own, use `--project editor/sample/rock-yard`.
+`threert` is `node <ThreeRT>/cli/threert.ts`, and `--project <folder>` names a game that is not the current folder. Its
+GLB files are looked for in `assets`, or in the folder that `threert.json` names as `"assets"`. One elsewhere is named by
+its path. To try it without a game of your own, use `--project editor/sample/rock-yard`.
 
 ## What is where
 
@@ -39,10 +40,11 @@ twist, recolor, shade, finish, cover, glow and move. The help, the check, the sl
 a new operation is one new entry there. `move` says where an object stands in the game's scene. It is saved like the
 others, but no exported file shows it, and nothing else does so far.
 
-A plan is `{"add":[…],"change":[…],"remove":[…]}`. It applies completely or not at all. `--dry-run` checks a change
-without saving it, `--json` gives answers as data, and `--expect <version>` refuses to work on a version you have not
-seen. A command refuses options it does not take, and a plan with a field it does not know. `--copy` means the copies that
-it names and no others.
+A plan is `{"add":[…],"change":[…],"remove":[…]}`, such as
+`{"change":[{"step":"flatten1","depth":0.2}],"remove":["scale1"]}`. It applies completely or not at all. `--dry-run`
+checks a change without saving it, `--json` gives answers as data, and `--expect <version>` refuses to work on a version
+you have not seen. A command refuses whatever it would have to ignore: options it does not take, one that is given twice,
+words too many, and a plan with a field it does not know.
 
 ## Changes made in another program
 
@@ -51,7 +53,7 @@ What the operations can't do, a modeling program can. The asset goes out as a GL
 ```sh
 threert edit export crate --out work           # the crate with its edits so far
 # … change work/assets-crate-v2.glb in the other program and save it as back.glb …
-threert edit replace crate --with back.glb     # --copy crate#2 for one copy, --part Lid for one part
+threert edit replace crate --with back.glb     # --part Lid for one part only
 ```
 
 It is one more step in the list, so undo, redo, the history, `--copy` and the export work with it as with any other, and
@@ -94,22 +96,25 @@ as after an undo that was followed by another edit, can be deleted.
 
 ## What is saved
 
-`edits/<asset>.json` holds every version of an asset's list. An edited asset is the source with that list applied. Commit
-the folder with the game. What is in the file is described in [file.ts](asset/file.ts), and `readEdits()` there is the one
-place that reads it.
+`edits/<asset>.json` holds the versions of an asset's list. An edited asset is the source with the current one applied. An
+edit after an undo drops the versions that were undone. Commit the folder with the game. What is in the file is described
+in [file.ts](asset/file.ts), and `readEdits()` there is the one place that reads it.
 
 - **It has a format number**, 1. A file is read in full or not at all: a newer number, an operation, a value or a field
-  that this ThreeRT does not know, a value out of range, two versions with one number as after a merge by hand. The
-  message says what is wrong and where, and the file stays as it is. [format-1.json](test/format-1.json) has every operation
-  and field. It is only ever added to, so whatever was saved once can always be read.
+  that this ThreeRT does not know, a value out of range, two versions with one number as after a merge. The message
+  says what is wrong and where, and the file stays as it is. [format-1.json](test/format-1.json) has every operation, field,
+  choice and place, and the least and the most of every number. It is only ever added to, so whatever was saved once can
+  always be read.
 - **Several may write at once**: a change is made to the newest version, or refused when `--expect` names another. An undo
   takes back the asset's last version, whoever made it.
 - **An asset has one name**, its path in the project, however it was typed and however the disk spells it: an umlaut can be
   one character, or a letter and two dots. A path that leads out of the project is refused.
 - **Copies.** A game can show an asset many times, and a step can be for some of these copies only, such as `rock#2`. The
-  running game will be what tells which there are, in `.threert/edit/copies.json`. The numbers go by the order in which a
-  game makes its copies, and that changes with its code. So with the first step that is not for all of them, the edits
-  file also gets where each one stood and how large it was, of up to 200.
+  running game will be what tells which there are, in `.threert/edit/copies.json`. Until then none is known, and `--copy` is
+  refused. The numbers go by the order in which a game makes its copies, and that changes with its code. So with the first
+  step that is not for all of them, the edits file also gets what each one can be known by later: where it stood, how large
+  it was, which others came with it, and whether chance had a hand in it. Of a whole forest that is 200 copies, and always
+  those that have steps of their own.
 
 `.threert/` is not committed. It holds what the command knows of earlier exports, and can be deleted.
 

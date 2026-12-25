@@ -112,10 +112,7 @@ export const everywhere = (ops: string[]) => { for (const op of ops) test(`${op}
           if (Math.abs(s - 1) > 1e-3) assert.fail(`${what}: bone weights add up to ${s}`);
         }
       }
-      // The same steps again, and on top of a kept state, as a slider does it.
-      const cache = {}, twice = [...steps, ...applyPlan(steps, { add: [{ op: "scale", height: 1.1 }] }, partsOf(before)).slice(steps.length)];
-      const fresh = evaluate(before, twice).model;
-      for (const _ of [1, 2]) assert.ok(same(evaluate(before, twice, undefined, cache).model, fresh), what + " differs from a kept state");
+      assert.ok(same(evaluate(before, steps).model, after), what + " differs the second time");
     }
   }
 }); };

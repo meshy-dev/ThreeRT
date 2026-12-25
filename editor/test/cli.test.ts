@@ -6,6 +6,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, test } from "node:test";
+import { readGLB, writeGLB } from "../asset/glb.ts";
 import { bytesOf, elsewhere, roofed } from "./samples.ts";
 
 const threert = resolve(import.meta.dirname, "../../cli/threert.ts"), dirs: string[] = [];
@@ -28,6 +29,23 @@ test("list, show and ops say what there is", async () => {
   assert.ok(ops.length >= 10 && ops.every((o: { doc: string; values: object }) => o.doc && Object.keys(o.values).length));
   assert.match(one, /depth: 0\.02 to 0\.8/);
   assert.ok(!existsSync(join(p.dir, "edits")), "looking leaves no files");
+});
+
+test("show says as data what it says as text: the edited object", async () => {
+  const p = project();
+  await p.ok("apply", "rock", "--step", '{"op":"flatten","depth":0.4}');
+  const [text, data] = await Promise.all([p.ok("show", "rock"), p.json("show", "rock")]);
+  assert.match(text, new RegExp(data.size.map((v: number) => `${v} m`).join(" × ")));
+  assert.ok(data.size[1] < 1 && data.parts[0].triangles > 1280, JSON.stringify(data.size));
+});
+
+test("the same steps make the same file in every process, also those that go by chance", async () => {
+  const p = project();
+  writeFileSync(join(p.dir, "plan.json"), '{"add":[{"op":"roughen"},{"op":"cover","with":"moss","where":"top"},{"op":"cover","with":"snow"},{"op":"smooth","where":"sides"}]}');
+  await p.ok("apply", "rock", "--plan", "plan.json");
+  const [a, b] = await Promise.all(["a", "b"].map(async dir => sha((await p.json("export", "rock", "--out", dir))[0].path)));
+  assert.equal(a, b);
+  assert.notEqual(a, sha(join(p.dir, "assets/rock.glb")));
 });
 
 test("edit, tune, undo and redo, with exact files and an untouched source", async () => {
@@ -102,6 +120,80 @@ test("an option that a command can't follow is refused, never ignored", async ()
   const now = JSON.parse(readFileSync(file, "utf8")).versions.at(-1).steps as { values: { depth: number }; on?: string[]; except?: string[] }[];
   assert.deepEqual(now.map(s => [s.values.depth, s.on, s.except]), [[0.5, undefined, ["rock#2"]], [0.7, ["rock#2"], undefined]]);
   assert.match(await p.ok("show", "rock", "--copy", "rock#2"), /"depth":0\.7.*copies rock#1, rock#2/s);
+});
+
+test("what is typed too much or twice is refused, never dropped", async () => {
+  const p = project(), flat = '{"op":"flatten"}', file = join(p.dir, "edits/assets-rock.json");
+  await p.ok("apply", "rock", "--step", flat);
+  const was = readFileSync(file, "utf8");
+  const [version, two, value, list, copies, steps, ops] = await Promise.all([p.no("undo", "rock", "1"), p.no("undo", "rock", "crate"), p.no("set", "rock", "flatten1.depth", "0.2", "flatten1.amount", "0.5"), p.no("list", "rock"),
+    p.no("apply", "rock", "--copy", "rock#1", "rock#2", "--step", flat), p.no("apply", "rock", "--step", flat, "--step", '{"op":"scale"}'), p.no("ops", "flatten", "scale")]);
+  assert.match(version, /undo takes one asset, and 1 is left over\. Nothing was done/);
+  assert.match(two, /undo takes one asset, and crate is left over/);
+  assert.match(value, /set takes one asset and one number, and flatten1\.amount 0\.5 is left over/);
+  assert.match(list, /list takes nothing more, and rock is left over/);
+  assert.match(copies, /rock#2 is left over.*one --copy, with commas/);
+  assert.match(steps, /takes --step once.*one --plan/);
+  assert.match(ops, /ops takes one operation, and scale is left over/);
+  assert.equal(readFileSync(file, "utf8"), was);
+});
+
+test("what is no number, no direction and no operation is refused before anything is done", async () => {
+  const p = project(), flat = '{"op":"flatten"}';
+  await p.ok("apply", "rock", "--step", flat);
+  await p.ok("apply", "rock", "--step", '{"op":"recolor","color":"#aa3311"}');
+  const was = readFileSync(join(p.dir, "edits/assets-rock.json"), "utf8");
+  const [empty, word, up, facing, missing, own, one, click, color] = await Promise.all([p.no("set", "rock", "flatten1.amount", ""), p.no("undo", "rock", "--expect", "abc"), p.no("apply", "rock", "--up", "0,0,0", "--step", flat),
+    p.no("apply", "rock", "--at", "0,0,0", "--facing", "0,0,0", "--step", flat), p.no("ops", "nope", "--json"), p.no("ops", "toString"), p.json("ops", "flatten"), p.no("apply", "rock", "--step", '{"op":"push","where":"click"}'),
+    p.no("set", "rock", "recolor1.color", "3")]);
+  assert.match(empty, /<step>\.<value> <number>/);
+  assert.match(word, /--expect needs the number of a version/);
+  assert.match(up, /--up is a direction and can't be 0,0,0/); assert.match(facing, /--facing is a direction/);
+  assert.match(missing, /There is no operation nope/); assert.match(own, /There is no operation toString/);
+  assert.deepEqual(one.map((o: { op: string }) => o.op), ["flatten"]);
+  assert.match(click, /Allowed: click with --at x,y,z on the command line, top, bottom/);
+  assert.match(color, /color of recolor1 is no number\. A plan changes it: \{"change":\[\{"step":"recolor1","color":"#aa3311"\}\]\}/);
+  assert.equal(readFileSync(join(p.dir, "edits/assets-rock.json"), "utf8"), was);
+});
+
+test("set answers as apply does, also when the change shows nowhere", async () => {
+  const p = project();
+  await p.ok("apply", "crate", "--step", '{"op":"scale","part":"Lid","size":1.2}');
+  assert.match(await p.ok("set", "crate", "scale1.size", "1.4"), /is at version 2\n.*Changed parts: Lid/s);
+  writeFileSync(join(p.dir, "back.glb"), elsewhere(bytesOf("crate"), q => q.name === "Lid" ? roofed(q) : undefined));
+  await p.ok("replace", "crate", "--with", "back.glb", "--part", "Lid");
+  assert.match(await p.ok("set", "crate", "scale1.size", "3"), /Changed parts: none.*Nothing looks different/s);
+});
+
+test("a move says that nothing shows it yet, and later edits don't say it again", async () => {
+  const p = project();
+  assert.match(await p.ok("apply", "crate", "--step", '{"op":"move","right":2}'), /The move is saved, and nothing shows it yet: no exported file and no game/);
+  assert.doesNotMatch(await p.ok("apply", "crate", "--step", '{"op":"flatten"}'), /nothing shows it/);
+});
+
+test("where the assets are is said when none is found, and a broken threert.json by its name", async () => {
+  const p = project(), manifest = (text: string) => writeFileSync(join(p.dir, "threert.json"), text);
+  renameSync(join(p.dir, "assets"), join(p.dir, "models"));
+  assert.match(await p.ok("list"), /There are no GLB files in .*assets\. .*threert\.json can name another folder as "assets"/);
+  assert.match(await p.no("show", "rock"), /no asset rock in the folder assets/);
+  assert.match(await p.ok("show", "models/rock.glb"), /Object: models\/rock\.glb/);
+  manifest('{"assets":"models"}');
+  assert.match(await p.ok("show", "rock"), /Object: models\/rock\.glb/);
+  for (const [text, says] of [["{assets:", /threert\.json is not valid JSON/], ['{"assets":5}', /threert\.json: assets has to be the name of a folder, and is 5/]] as const) { manifest(text); assert.match(await p.no("list"), says); }
+  manifest("null");
+  assert.match(await p.ok("list"), /no GLB files/);
+});
+
+test("parts that can't be edited are named beside those that can", async () => {
+  const p = project(), save = (name: string, change: (json: any) => void) => { const glb = readGLB(bytesOf("crate")); change(glb.json); writeFileSync(join(p.dir, `assets/${name}.glb`), writeGLB(glb)); };
+  const draco = (m: any) => { m.primitives[0].extensions = { KHR_draco_mesh_compression: {} }; };
+  save("half", j => draco(j.meshes[0])); save("none", j => j.meshes.forEach(draco)); save("bare", j => { for (const n of j.nodes) delete n.mesh; });
+  const [list, none, bare, data] = await Promise.all([p.ok("list"), p.ok("show", "none"), p.ok("show", "bare"), p.json("show", "none")]);
+  assert.match(list, /half\.glb {2}· {2}(Box|Lid) {2}· {2}can't be edited: (Box|Lid) is Draco-compressed/);
+  assert.match(list, /bare\.glb {2}· {2}nothing that can be edited: no meshes/);
+  assert.match(none, /nothing that can be edited: .*Draco/); assert.match(bare, /nothing that can be edited: no meshes/);
+  assert.doesNotMatch(none + bare, /Infinity/);
+  assert.deepEqual([data.size, data.parts], [[0, 0, 0], []]);
 });
 
 test("an asset goes to another program and comes back", async () => {

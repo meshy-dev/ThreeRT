@@ -38,6 +38,8 @@ export interface Operation {
   whole?: boolean;
   /** It gives its target another form as a whole. A part that only touches the target must not bend along. */
   form?: boolean;
+  /** It goes by the player's right and away, which its steps then keep. */
+  view?: boolean;
   /** It needs a file, so no plan can ask for it: only threert edit replace makes such a step. */
   file?: boolean;
   /** It says where the object stands and leaves its shape alone, so evaluate() passes over it and no exported
@@ -423,6 +425,7 @@ export const OPERATIONS: Record<string, Operation> = {
     doc: "Tilts the object like a leaning tower. The bottom stays put.",
     says: "lean to the left, tilted, crooked, about to fall over",
     form: true,
+    view: true,
     where: ["all"],
     params: {
       angle: { kind: "number", unit: "degrees", min: 0, max: 50, default: 15, step: 1, doc: "how far it leans" },
@@ -562,10 +565,10 @@ export const OPERATIONS: Record<string, Operation> = {
     run() {},
   },
   replace: {
-    doc: "Puts parts that were changed in another program in the place of the asset's own. The steps before it no longer show on them, those after it do.",
+    doc: "Puts parts that were changed in another program in the place of the asset's own. What the steps before it do to their shape no longer shows, and their colours do unless the file has others. The steps after it work on the new parts.",
     says: "", where: ["all"], params: {}, file: true,
     run({ body, file, warn }) {
-      const shapes = new Map<Limb, Part>(), repainted = new Set<Limb>();
+      const shapes = new Map<Limb, Part>();
       // Many programs write a list of colours for the vertices that is white throughout.
       const plain = (c?: Float32Array) => !c || c.every((v, i) => i % 4 === 3 || v > 0.999);
       for (const taken of partsIn(file!)) {
@@ -586,9 +589,8 @@ export const OPERATIONS: Record<string, Operation> = {
           coat.look = { ...coat.look, ...look, ...off, ...(look.pictures ? { pictures: { ...coat.look.pictures, ...look.pictures } } : {}) };
           if (anew) coat.fade = undefined;
         });
-        if (look?.textured) repainted.add(limb);
       }
-      if (shapes.size) body.replace(shapes, repainted);
+      if (shapes.size) body.replace(shapes);
     },
   },
 };
@@ -721,7 +723,8 @@ function bounds(p: Float64Array, mask: ArrayLike<number>) {
   return { min, max };
 }
 
-/** Moves every point towards the middle of its neighbours, again and again. */
+/** Moves every point towards the middle of its neighbours, again and again (Laplacian smoothing: Field, "Laplacian Smoothing
+ *  and Delaunay Triangulations", 1988). */
 function relax(body: Body, w: Float64Array, rounds: number) {
   const { start, list } = body.neighbours();
   let p = body.p, next = new Float64Array(p.length);

@@ -80,19 +80,21 @@ Options
   --iphone           build ios: for a real iPhone or iPad, with --identity <name> --profile <file>
 `;
 
-export interface Args { _: string[]; flags: Map<string, string | true> }
+/** `twice`: options that were given more than once. The last one counts. */
+export interface Args { _: string[]; flags: Map<string, string | true>; twice: string[] }
 
 export function parseArgs(argv: string[]): Args {
-  const _: string[] = [], flags = new Map<string, string | true>();
+  const _: string[] = [], flags = new Map<string, string | true>(), twice: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (!arg.startsWith("--")) { _.push(arg); continue; }
     const [key, inline] = arg.slice(2).split(/=(.*)/s, 2);
+    if (flags.has(key)) twice.push(key);
     if (inline !== undefined) flags.set(key, inline);
     else if (["project", "device", "port", "name", "id", "out", "identity", "profile", "renderer", "entry", "html", "assets", "host", "template", ...desktopValueFlags, ...editValueFlags].includes(key) && argv[i + 1] && !argv[i + 1].startsWith("--")) flags.set(key, argv[++i]);
     else flags.set(key, true);
   }
-  return { _, flags };
+  return { _, flags, twice };
 }
 
 const str = (args: Args, key: string) => { const v = args.flags.get(key); return typeof v === "string" ? v : undefined; };

@@ -4,7 +4,7 @@
 // not at all. Every refusal names the step, the bad value, what is allowed, and a corrected step that passes.
 import { Body, type Model, type Part, type Vec3 } from "./model.ts";
 import { hasParts } from "./parts.ts";
-import { OPERATIONS, type Param, type Target, type Values, type Where } from "./ops.ts";
+import { OPERATIONS, type Param, type Target, type Values, type Where, type Operation } from "./ops.ts";
 
 /** One operation of an asset's list. */
 export interface Step extends Target {
@@ -15,7 +15,7 @@ export interface Step extends Target {
   on?: string[];
   /** Copies that went their own way after an edit of all of them. */
   except?: string[];
-  /** The parts (by id) that make up the object, where a game shows only some of a file's parts together. */
+  /** The names of the parts that make up the object, where a game shows only some of a file's parts together. */
   within?: string[];
   seed: number;
   /** Which way is up for the clicked copy, in the asset's own space. `ups` holds copies that stand differently. */
@@ -25,10 +25,26 @@ export interface Step extends Target {
   /** What a step about the scene is about. Absent: the object that the copy most likely is. */
   thing?: Thing;
 }
-/** Something that a game can move as one: a mesh, or a group that it is in. `part`: the mesh by its part's id. `up`: how
- *  many parents above it. `nth`: the one of many instances. `about`: the point it turns around, in its own space. `frame`:
- *  how what it hangs in was turned in the world at the note, if it was. It takes the way along when it goes on turning. */
-export interface Thing { part: string; up: number; nth?: number; about: Vec3; frame?: Turn }
+/** Something that a game can move as one: a mesh, a group that it is in, or one of many instances. The game's code can be
+ *  another one at the next start, so this says more than where the thing was in it. Sizes are without any edit, in metres
+ *  in the world, along the thing's own axes. */
+export interface Thing {
+  /** The mesh that was clicked: its part's id, which counts while the asset's file is the same, and its part's name. */
+  part: string; name?: string;
+  /** How many parents above that mesh. */
+  up: number;
+  /** What a plan calls it, such as object, piece or group, and how many meshes are in it. */
+  what?: string; meshes?: number;
+  /** How large it is, and how large the clicked mesh alone. */
+  size?: Vec3; own?: Vec3;
+  /** One of many instances: its number, how many were drawn, and where it and two others were in the mesh when the game
+   *  first drew them. */
+  nth?: number; of?: number; at?: Vec3; others?: Vec3[];
+  /** The point it turns around, in its own space. */
+  about: Vec3;
+  /** How what it hangs in was turned in the world at the note, if it was. It takes the way along when it goes on turning. */
+  frame?: Turn;
+}
 /** A quaternion: x, y, z, w. */
 export type Turn = [number, number, number, number];
 /** Whether a step shapes this copy. */
@@ -45,8 +61,6 @@ export type WrittenStep = { op: string } & Record<string, unknown>;
 export interface Plan {
   add?: WrittenStep[]; change?: ({ step: string } & Record<string, unknown>)[]; remove?: string[];
   sliders?: { step?: string; param?: string; label?: string }[];
-  /** What the note asked for and this can't do. */
-  cannot?: string;
 }
 
 /** `example` is what belongs in the place of the bad value: a step, a change, or a whole plan when a field of the plan is wrong. */
@@ -87,6 +101,8 @@ function corrected(op: string, given: Record<string, unknown>, bad: Set<string>)
   return out;
 }
 
+const unclicked = (spec: Operation) => spec.where.map(w => w === "click" ? "click with --at x,y,z on the command line" : w).join(", ");
+
 /** Checks one written step. Returns its target and complete values, or adds to `problems`. */
 export function checkStep(label: string, written: Record<string, unknown>, parts: string[], hasClick: boolean, problems: Problem[]): { target: Target; values: Values } | undefined {
   const op = written.op as string, spec = Object.hasOwn(OPERATIONS, op) ? OPERATIONS[op] : undefined;
@@ -112,7 +128,7 @@ export function checkStep(label: string, written: Record<string, unknown>, parts
       else target.part = name;
     } else if (key === "where") {
       if (!spec.where.includes(value as Where)) bad(key, `${op} can't work on ${JSON.stringify(value)}.`, spec.where.join(", "));
-      else if (value === "click" && !hasClick) bad(key, "Nothing was clicked, so there is no clicked spot.", spec.where.filter(w => w !== "click").join(", ") || "--at x,y,z on the command line");
+      else if (value === "click" && !hasClick) bad(key, "Nothing was clicked, so there is no clicked spot.", unclicked(spec));
       else target.where = value as Where;
     } else if ((key === "above" || key === "below") && spec.whole) {
       // 0 and 1 are the ends: no limit at all.
@@ -130,7 +146,7 @@ export function checkStep(label: string, written: Record<string, unknown>, parts
   }
   if (target.where === undefined && !found.some(f => f.field === "where")) {
     if (spec.where[0] !== "click" || hasClick) target.where = spec.where[0];
-    else bad("where", `${op} needs to know where.`, spec.where.filter(w => w !== "click").join(", "));
+    else bad("where", `${op} needs to know where.`, unclicked(spec));
   }
   const crossed = (target.above ?? 0) >= (target.below ?? 1);
   if (crossed) bad(target.above === undefined ? "below" : "above", "Nothing lies between those heights: above has to be less than below.", "above from 0 to less than below, below up to 1, such as above 0.3 and below 0.7");
@@ -145,7 +161,7 @@ export function checkStep(label: string, written: Record<string, unknown>, parts
   return { target, values };
 }
 
-const FIELDS = ["add", "change", "remove", "sliders", "cannot"], EXAMPLE: Plan = { add: [{ op: "flatten", where: "top" }] };
+const FIELDS = ["add", "change", "remove", "sliders"], EXAMPLE: Plan = { add: [{ op: "flatten", where: "top" }] };
 const SLIDERS: Plan = { ...EXAMPLE, sliders: [{ step: "1", param: "amount", label: "How flat" }] };
 
 /** Throws when this is no plan at all, or has a field that would be skipped without a word. */
@@ -216,7 +232,9 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
       problems.push(...found.map(f => ({ ...f, example: Object.keys(right).length ? { step: id, ...right } : changeOf(s!) })));
       continue;
     }
-    if (TARGET.every(k => checked.target[k as keyof Target] === s![k as keyof Target]) && Object.entries(checked.values).every(([k, v]) => s!.values[k] === v)) continue;
+    // A spot that is given anew.
+    const spot = fields.where === "click" && place.at && String([place.at, place.facing]) !== String([s.at, s.facing]);
+    if (!spot && TARGET.every(k => checked.target[k as keyof Target] === s![k as keyof Target]) && Object.entries(checked.values).every(([k, v]) => s!.values[k] === v)) continue;
     if (shared(s)) {
       const { except, ...rest } = s, own: Step = { ...rest, id: fresh(s.op).id, on: on!, values: { ...s.values } };
       leave(s);
@@ -226,7 +244,7 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
     for (const key of TARGET) delete s[key as keyof Target];
     Object.assign(s, checked.target);
     s.values = checked.values;
-    if (checked.target.where === "click" && !s.at) Object.assign(s, { at: place.at, facing: place.facing });
+    if (checked.target.where === "click" && (spot || !s.at)) Object.assign(s, { at: place.at, facing: place.facing });
   }
   for (const [i, written] of (plan.add ?? []).entries()) {
     const label = `step ${i + 1} (${written?.op ?? "no op"})`;
@@ -237,7 +255,7 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
     if (OPERATIONS[written.op].scene) { next.push({ id, op: written.op, ...target, values, ...placed({ on: place.on }), seed: 1 }); continue; }
     next.push({ id, op: written.op, ...target, values, ...placed(place), seed: ((place.seed ?? 1) + n * 101) & 0xffff,
       ...(target.where === "click" ? { at: place.at, facing: place.facing } : {}),
-      ...(written.op === "lean" ? { right: place.right ?? [1, 0, 0], away: place.away ?? [0, 0, -1] } : {}) });
+      ...(OPERATIONS[written.op].view ? { right: place.right ?? [1, 0, 0], away: place.away ?? [0, 0, -1] } : {}) });
   }
   for (const [i, s] of (plan.sliders ?? []).entries()) {
     const wrong = !s || typeof s !== "object" ? "A slider has to be an object." : s.label !== undefined && typeof s.label !== "string" ? `label is ${JSON.stringify(s.label)}, which is no text.` : undefined;
@@ -277,23 +295,15 @@ const sliderName = (s: Step, param: string) => {
   return (s.part ? s.part + ": " : "") + thing + " " + param;
 };
 
-/** `recoat`: the same edit of a model that differs from the source in its colours only, for a fraction of the work. */
-export interface Result { model: Model; warnings: { step: string; message: string }[]; recoat(other: Model): Model }
+export interface Result { model: Model; warnings: { step: string; message: string }[] }
 
 /** Runs the steps that concern one copy. The same steps and source give the same mesh in the game and in the CLI. */
-export function evaluate(source: Model, steps: Step[], copy?: string, cache?: StepCache): Result {
+export function evaluate(source: Model, steps: Step[], copy?: string): Result {
   const warnings: Result["warnings"] = [];
   const mine = steps.filter(s => shapes(s) && applies(s, copy));
-  if (!mine.length) return { model: source, warnings, recoat: other => other };
-  let start = 0, body: Body | undefined;
-  const keys: string[] = [];
-  for (const s of mine) keys.push((keys.at(-1) ?? "") + JSON.stringify([s.op, fileOf(s), s.part, s.within, s.where, s.above, s.below, s.values, s.seed, upFor(s, copy), s.at, s.facing, s.right, s.away]));
-  if (cache) for (let i = keys.length; i > 0 && !body; i--) if (cache.key === keys[i - 1]) { body = cache.body!.clone(); start = i; }
-  body ??= new Body(source);
-  for (let i = start; i < mine.length; i++) {
-    const s = mine[i];
-    // The state before the last step is what a slider on it starts from every time.
-    if (cache && i === mine.length - 1 && i > start) { cache.key = keys[i - 1]; cache.body = body.clone(); }
+  if (!mine.length) return { model: source, warnings };
+  const body = new Body(source);
+  for (const s of mine) {
     body.orient(upFor(s, copy));
     body.within = s.within;
     // The file may have been exported again since the step was made.
@@ -311,10 +321,8 @@ export function evaluate(source: Model, steps: Step[], copy?: string, cache?: St
     });
     if (join) join();
   }
-  const model = body.finish(source);
-  return { model, warnings, recoat: body.recoat(source, model) };
+  return { model: body.finish(source), warnings };
 }
-export interface StepCache { key?: string; body?: Body }
 
 /** A file that comes later than the list changes what the step does. */
 const fileOf = ({ file }: Step) => file && !hasParts(file) ? file + " is not here" : file;

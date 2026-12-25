@@ -8,9 +8,9 @@ import { GlbWriter, readGLB } from "../asset/glb.ts";
 import { Body, loadModel, saveModel, type Model, type Part } from "../asset/model.ts";
 import { addParts, partsIn } from "../asset/parts.ts";
 import { takeParts } from "../asset/take.ts";
-import { applyPlan, evaluate, variant, withParts, type Plan, type Step, type StepCache } from "../asset/plan.ts";
+import { evaluate, variant, withParts, type Plan } from "../asset/plan.ts";
 import { Store } from "../asset/store.ts";
-import { bytesOf, elsewhere, partsOf, raw, roofed } from "./samples.ts";
+import { bytesOf, elsewhere, raw, roofed } from "./samples.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "edit-parts-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -146,10 +146,21 @@ test("a file that comes back again takes the place of the one before, as far as 
   // Back to how it was before the first file.
   s.move(crate, -1);
   assert.deepEqual(s.replace(crate, elsewhere(saveModel(s.source(crate).bytes, s.source(crate).model, evaluate(s.source(crate).model, s.get(crate).steps.slice(0, 1)).model)), {}).steps.map(x => x.id), ["taper1"]);
-  // Two files under the same step name are two shapes, for whoever keeps what has been worked out.
-  const source = s.source(crate).model, cache: StepCache = {}, lists = [two.steps, s.get(crate).steps.concat(withParts([], "none", {}))].map(l => [...l, { id: "scale1", op: "scale", values: { size: 1, width: 1, height: 1.5 }, seed: 1, up: [0, 1, 0] } as Step]);
-  assert.notEqual(variant(lists[0]), variant(lists[1]));
-  assert.notEqual(evaluate(source, lists[0], undefined, cache).model.parts[0].position.length, evaluate(source, lists[1], undefined, cache).model.parts[0].position.length);
+  // Two files under the same step name are two shapes.
+  assert.notEqual(variant(two.steps), variant(s.get(crate).steps));
+});
+
+test("a warning about an older file says what is left to do", () => {
+  const s = project();
+  s.apply(crate, { add: [{ op: "scale", part: "Lid", size: 1.2 }] }, {}, "cli");
+  const old = out(s, crate);
+  s.set(crate, "scale1", "size", 1.4);
+  const back = elsewhere(old, p => p.name === "Lid" ? roofed(p) : undefined), told = (how: object) => s.replace(crate, back, {}, { dry: true, ...how }).warnings.map(w => w.message).join();
+  s.apply(crate, { add: [{ op: "taper", part: "Box", top: 0.8 }] }, {}, "cli");
+  assert.match(told({}), /Box is as it was in version \d.* are gone\. Take over only the part that you have changed, with --part\./);
+  assert.match(told({ dry: false }), /are gone\. Undo this, and take over only/);
+  s.move(crate, -1);
+  assert.match(s.replace(crate, old, {}, { part: "Lid", dry: true }).warnings.map(w => w.message).join(), /^Lid is as it was in version 1\..* are gone\. Export it again, and make the change on that file\.$/);
 });
 
 test("what the other program does not write comes from the nearest place on the old surface", () => {
@@ -164,10 +175,6 @@ test("what the other program does not write comes from the nearest place on the 
   const own = q.rest.at(-1)!.array;
   for (let i = 0; i < count; i++) assert.deepEqual([own[i], q.color![i * 4]], [wind[i], paint[i * 4]], `vertex ${i}`);
   assert.ok(q.rest[0].array.every(Number.isFinite));
-  // The same shape on a copy in other colours, worked out in one go and by itself.
-  const other: Model = { ...shown, parts: [{ ...shown.parts[0], look: { ...p.look, color: [0.1, 0.2, 0.9] }, color: undefined }] }, again = evaluate(shown, steps).recoat(other), straight = evaluate(other, steps).model;
-  assert.deepEqual([again.parts[0].color, again.parts[0].look], [straight.parts[0].color, straight.parts[0].look]);
-  assert.ok(raw(again.parts[0].position).equals(raw(straight.parts[0].position)));
 });
 
 /** The sprout, which hangs on bones, with another surface or another order of its bones. */

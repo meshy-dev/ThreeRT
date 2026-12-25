@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { after, test } from "node:test";
 import { describe } from "../asset/describe.ts";
 import { GlbWriter, readGLB } from "../asset/glb.ts";
@@ -24,7 +24,7 @@ function project() {
   cpSync(resolve(import.meta.dirname, "../sample/rock-yard/assets"), join(dir, "assets"), { recursive: true });
   return dir;
 }
-const rock = "assets/rock.glb", crate = "assets/crate.glb", lantern = "assets/lantern.glb";
+const rock = "assets/rock.glb", crate = "assets/crate.glb";
 const FLAT: Plan = { add: [{ op: "flatten" }] }, MOSS: Plan = { add: [{ op: "cover", with: "moss" }] }, BIG: Plan = { add: [{ op: "scale", size: 1.5 }] };
 const ids = (s: Store, key = rock) => s.get(key).steps.map(x => x.id);
 /** Runs `f` once, inside the next call of a method. */
@@ -53,7 +53,7 @@ test("an expected version is checked when the change is written, not only before
   assert.throws(() => one.apply(rock, MOSS, {}, "cli", undefined, false, 0), /version 1, not 0/);
   assert.deepEqual(ids(one), ["flatten1"]);
   during(one, "commit", () => two.apply(rock, MOSS, {}, "cli"));
-  assert.throws(() => one.set(rock, "flatten1", "depth", 0.5, 1), /version 2, not 1/);
+  assert.throws(() => one.set(rock, "flatten1", "depth", 0.5, { expect: 1 }), /version 2, not 1/);
   assert.throws(() => one.move(rock, -1, 1), /version 2, not 1/);
   assert.equal(one.get(rock).version, 2);
   assert.deepEqual(readdirSync(join(dir, "edits")), ["assets-rock.json"], "nothing is left lying around");
@@ -78,6 +78,15 @@ test("somebody who never stops writing makes an edit fail, not wait for ever", (
   one.source = key => { two.apply(rock, { add: [{ op: "scale", size: 1 + ++n / 100 }] }, {}, "cli"); return real(key); };
   assert.throws(() => one.apply(rock, MOSS, {}, "cli"), /changed by somebody else/);
   assert.ok(!ids(two).includes("cover1"));
+});
+
+test("a write that fails leaves nothing behind", () => {
+  const back = elsewhere(bytesOf("crate"), p => p.name === "Lid" ? roofed(p) : undefined), one = new Store(project()), two = new Store(project()), parts = join(two.folder, "parts");
+  const file = one.replace(crate, back, {}).steps[0].file + ".glb";
+  // Something is in the way that can't be written over.
+  mkdirSync(join(parts, file, "in the way"), { recursive: true });
+  assert.throws(() => two.replace(crate, back, {}));
+  assert.deepEqual([readdirSync(parts), readdirSync(two.folder)], [[file], ["parts"]]);
 });
 
 // ---------------------------------------------------------------------------------------------- names
@@ -122,7 +131,7 @@ test("every asset has an edits file and edited files of its own", () => {
   assert.equal(new Set(keys.map(k => s.file(k).toLowerCase())).size, keys.length);
   assert.equal(new Set(keys.flatMap(k => s.handOut(k, join(dir, "out")).map(f => f.path.toLowerCase()))).size, keys.length);
   assert.deepEqual(s.edited().problems, []);
-  assert.deepEqual(s.keys().sort(), [...keys].sort());
+  assert.deepEqual(s.edited().keys.sort(), [...keys].sort());
   assert.equal(s.file(rock), join(dir, "edits/assets-rock.json"), "a plain name stays readable");
 });
 
@@ -136,7 +145,7 @@ test("a name that can be spelled in two ways is one asset", () => {
   s.noteCopies(typed, [1, 2].map(n => ({ id: `Fa\u0308sser#${n}`, up: [0, 1, 0] })));
   assert.deepEqual(s.place(typed, ["Fa\u0308sser#1"]).on, ["F\u00e4sser#1"]);
   for (const key of [typed, door]) { s.apply(key, MOSS, {}, "cli"); assert.deepEqual(ids(s, key), ["cover1"]); }
-  assert.deepEqual([s.edited().problems, s.keys().sort()], [[], [typed, door].sort()]);
+  assert.deepEqual([s.edited().problems, s.edited().keys.sort()], [[], [typed, door].sort()]);
 });
 
 test("no name leads out of the project", () => {
@@ -157,6 +166,20 @@ test("no name leads out of the project", () => {
 
 const CONFLICT = '<<<<<<< HEAD\n{"asset":"assets/rock.glb"}\n=======\n';
 
+test("a copy's name in an edits file leads out of no folder, and no two copies share a file", () => {
+  const dir = project(), s = new Store(dir), out = join(dir, "deep/out"), names = ["/../../../evil#1", "rock#2", "rock-2", "rock 2#1", "..\\\\evil#3"];
+  s.apply(rock, BIG, {}, "cli");
+  // The names come from a file that somebody else has made.
+  const list = JSON.parse(readFileSync(s.file(rock), "utf8")), [version] = list.versions, [step] = version.steps;
+  version.steps = names.map((name, i) => ({ ...step, id: "scale" + (i + 1), on: [name], values: { ...step.values, size: 1.1 + i / 10 } }));
+  writeFileSync(s.file(rock), JSON.stringify(list));
+  const files = s.handOut(rock, out).map(f => f.path);
+  assert.equal(new Set(files.map(f => f.toLowerCase())).size, names.length);
+  assert.deepEqual(readdirSync(out).sort(), files.map(f => relative(out, f)).sort());
+  assert.deepEqual(readdirSync(join(dir, "deep")), ["out"]);
+  assert.ok(files.includes(join(out, "assets-rock-v1-rock2.glb")), files.join());
+});
+
 test("a renamed asset or a broken edits file is named and leaves the others alone", () => {
   const dir = project(), s = new Store(dir);
   for (const k of [rock, crate]) { s.apply(k, FLAT, {}, "cli"); s.apply(k, MOSS, {}, "cli"); }
@@ -165,7 +188,7 @@ test("a renamed asset or a broken edits file is named and leaves the others alon
   assert.equal(s.move(crate, -1), 1, "undo needs no source file");
   assert.throws(() => s.apply(crate, MOSS, {}, "cli"), /source file of assets\/crate.glb is gone/);
   writeFileSync(s.file(rock), CONFLICT);
-  assert.deepEqual(s.keys(), [crate]);
+  assert.deepEqual(s.edited().keys, [crate]);
   assert.match(s.edited().problems[0].message, /^edits\/assets-rock\.json can't be read/);
   assert.throws(() => s.get(rock), /edits\/assets-rock\.json can't be read/);
   assert.throws(() => s.apply(rock, FLAT, {}, "cli"), /can't be read/);
@@ -221,7 +244,7 @@ test("a plan with an unknown field, or that is no plan, is refused with an examp
     const x = e.problems[0].example as Plan & { step?: string };
     assert.doesNotThrow(() => applyPlan(steps, x.step ? { change: [x as { step: string }] } : x, ["Rock"]), JSON.stringify(x));
   }
-  assert.doesNotThrow(() => applyPlan(steps, { add: undefined, sliders: [], cannot: "sing" }, ["Rock"]));
+  assert.doesNotThrow(() => applyPlan(steps, { add: undefined, sliders: [] }, ["Rock"]));
 });
 
 test("a change for several copies says when one of them went its own way, and a change that changes nothing makes no version", () => {
@@ -235,7 +258,7 @@ test("a change for several copies says when one of them went its own way, and a 
   s.move(rock, -1);
   const at = s.get(rock).version;
   for (const on of [undefined, ["rock#1"]]) for (const dry of [true, false]) assert.equal(size(on, "scale1", 2, dry).changed, false);
-  assert.deepEqual([s.get(rock).version, s.get(rock).redo], [at, true]);
+  assert.deepEqual([s.get(rock).version, s.get(rock).history.at(-1)!.id > at], [at, true]);
 });
 
 test("a slider that is no slider is refused, and one for a number that is not there is named", () => {
@@ -335,9 +358,21 @@ test("a file from before the asset itself was changed is pointed out", () => {
   assert.equal(told(s.replace(crate, theirs, {}, { dry: true })), "");
   // Its author saves a new one with another lid.
   writeFileSync(at, high(bytesIn(at), "Lid", 2));
-  assert.match(told(s.replace(crate, theirs, {}, { dry: true })), /^assets\/crate\.glb has been changed since it was exported\. .*what is new in Lid and Box there is gone.*--part/);
+  assert.match(told(s.replace(crate, theirs, {}, { dry: true })), /^assets\/crate\.glb has been changed since it was exported\. .*what is new in Lid and Box there is gone\. Take over only .*--part/);
   assert.equal(told(s.replace(crate, theirs, {}, { part: "Box", dry: true })), "");
   assert.equal(told(s.replace(crate, high(hand(), "Box"), {})), "", "exported again");
+});
+
+test("what is remembered of an export are the steps in its files, whatever is done meanwhile", () => {
+  const dir = project(), one = new Store(dir), two = new Store(dir), work = join(dir, "work");
+  one.apply(crate, { add: [{ op: "scale", part: "Lid", size: 1.2 }] }, {}, "cli");
+  const o = one as unknown as { finished(...a: unknown[]): unknown }, real = o.finished;
+  o.finished = function (...a) { const done = real.apply(this, a); two.set(crate, "scale1", "size", 1.3); return done; };
+  const theirs = bytesIn(one.handOut(crate, work)[0].path);
+  o.finished = real;
+  for (let i = 0; i < 7; i++) one.set(crate, "scale1", "size", 1.4 + i / 10);
+  assert.match(told(one.replace(crate, high(theirs, "Box"), {})), /^Lid is as it was in version 1\./);
+  assert.throws(() => one.handOut(crate, work, 1), /is at version \d+, not 1/);
 });
 
 test("two exports at the same time are both remembered", () => {

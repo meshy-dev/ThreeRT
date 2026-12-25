@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { after, test } from "node:test";
 import { readEdits, writeEdits, type EditsFile } from "../asset/file.ts";
 import { OPERATIONS, type NumberParam } from "../asset/ops.ts";
-import { evaluate, type Step } from "../asset/plan.ts";
+import { evaluate } from "../asset/plan.ts";
 import { Store, type CopyInfo } from "../asset/store.ts";
 import { bytesOf, elsewhere, roofed } from "./samples.ts";
 
@@ -20,9 +20,10 @@ function project() {
 }
 const old = () => JSON.parse(readFileSync(OLD, "utf8")) as EditsFile;
 
-// format-1.json has every operation and every field. It is only ever added to: games have files like it.
+// format-1.json has every operation and every field, and in its last version the least and the most of every number, every
+// choice and every place. It is only ever added to: games have files like it.
 test("a file that was once written can always be read", () => {
-  const text = readFileSync(OLD, "utf8"), file = readEdits(text, "format-1.json"), { steps } = file.versions.at(-1)!;
+  const text = readFileSync(OLD, "utf8"), file = readEdits(text, "format-1.json"), { steps } = file.versions[1];
   assert.equal(writeEdits(file), text);
   assert.deepEqual([...new Set(steps.map(s => s.op))].sort(), Object.keys(OPERATIONS).sort());
   const s = project();
@@ -31,6 +32,15 @@ test("a file that was once written can always be read", () => {
   const { model, warnings } = evaluate(s.source(crate).model, s.get(crate).steps, "crate#2");
   assert.deepEqual(warnings.map(w => w.step), ["replace1"], "only the file with parts is not there");
   assert.ok(model.parts.every(p => p.position.every(Number.isFinite)));
+});
+
+test("the old file has all that the catalogue allows, so nothing can be taken out of it", () => {
+  const ends = old().versions[2].steps;
+  for (const [op, { where, params }] of Object.entries(OPERATIONS)) {
+    const mine = ends.filter(s => s.op === op), values = (k: string) => mine.map(s => s.values[k]);
+    assert.deepEqual(where.filter(w => !mine.some(s => s.where === w)), [], `${op}: a place that format-1.json does not have yet`);
+    for (const [k, p] of Object.entries(params)) for (const v of p.kind === "number" ? [p.min, p.max] : p.kind === "choice" ? p.choices : []) assert.ok(values(k).includes(v), `${op}.${k}: add a step with ${v} to format-1.json`);
+  }
 });
 
 test("a file says all that was saved, with each step on a line of its own", () => {
@@ -49,7 +59,7 @@ test("a file says all that was saved, with each step on a line of its own", () =
 /** The old file with something else in it. */
 function changed(change: (file: any, step: (op: string) => any) => void) {
   const file = old();
-  change(file, op => file.versions.at(-1)!.steps.find(s => s.op === op)!);
+  change(file, op => file.versions[1].steps.find(s => s.op === op)!);
   return JSON.stringify(file);
 }
 const refused = (text: string) => { try { readEdits(text, "some.json"); } catch (e) { return (e as Error).message; } throw new Error("accepted " + text.slice(0, 200)); };
@@ -62,11 +72,11 @@ test("a file that can't be read in full is refused by name, with what is wrong i
     [changed(f => { delete f.asset; }), /asset is missing/],
     ...["../rock.glb", "a/../../rock.glb", "a\\..\\..\\rock.glb", "/etc/rock.glb", "\\\\host\\rock.glb", "c:/rock.glb", ""].map((asset): [string, RegExp] => [changed(f => { f.asset = asset; }), /asset is ".*" and has to be a path in the project/]),
     [changed(f => { f.source = 5; }), /source is 5 and has to be a SHA-256/],
-    [changed(f => { f.current = 9; }), /current is 9, and it has no such version, only 1, 2/],
+    [changed(f => { f.current = 9; }), /current is 9, and it has no such version, only 1, 2, 3/],
     [changed(f => { f.current = -1; }), /current is -1 and has to be a whole number from 0 up/],
     [changed(f => { f.versions = {}; }), /versions is \{\} and has to be a list/],
-    [changed(f => { f.versions[1].id = 1; }), /its versions have the numbers 1, 1, and each has to be higher/],
-    [changed(f => { f.versions.reverse(); }), /its versions have the numbers 2, 1/],
+    [changed(f => { f.versions[1].id = 1; }), /its versions have the numbers 1, 1, 3, and each has to be higher.*new numbers.*into current/],
+    [changed(f => { f.versions.reverse(); }), /its versions have the numbers 3, 2, 1/],
     [changed(f => { f.versions[0].by = "me"; }), /versions\[0\]\.by is "me" and has to be note, slider or cli/],
     [changed(f => { delete f.versions[0].sliders; }), /versions\[0\]\.sliders is missing/],
     [changed(f => { f.versions[1].sliders[0].mid = "1"; }), /versions\[1\]\.sliders\[0\]\.mid is "1" and has to be a number/],
@@ -80,6 +90,12 @@ test("a file that can't be read in full is refused by name, with what is wrong i
     [changed((_, s) => { delete s("push").at; }), /\.at is missing/],
     [changed((_, s) => { s("flatten").above = 2; }), /above is 2 and has to be from 0 to 1/],
     [changed((_, s) => { s("flatten").up = [0, 1]; }), /up is \[0,1\] and has to be 3 numbers/],
+    [changed((_, s) => { s("flatten").up = [0, 0, 0]; }), /up is \[0,0,0\] and has to be 3 numbers that are not all 0/],
+    [changed((_, s) => { s("flatten").above = 0.95; }), /above is 0\.95 and has to be less than below, which is 0\.95/],
+    [changed((_, s) => { delete s("push").facing; }), /\.facing is missing/],
+    [changed((_, s) => { s("finish").below = 0.5; }), /below is there, and finish has none/],
+    [changed(f => { f.versions[0].sliders[0].step = "scale1"; }), /version 1 has a slider for scale1\.amount, and no such number/],
+    [changed(f => { f.versions[1].sliders[0].param = "constructor"; }), /version 2 has a slider for move1\.constructor, and no such number/],
     [changed((_, s) => { s("flatten").on = "crate#1"; }), /on is "crate#1" and has to be a list/],
     [changed((_, s) => { s("flatten").seed = 0.5; }), /seed is 0\.5/],
     [changed((_, s) => { delete s("replace").file; }), /\.file is missing/],
@@ -88,6 +104,8 @@ test("a file that can't be read in full is refused by name, with what is wrong i
     [changed((_, s) => { s("scale").thing = s("move").thing; }), /steps\[1\]\.thing is there, and scale has none/],
     [changed((_, s) => { s("move").thing.about = [1, 2]; }), /thing\.about is \[1,2\] and has to be 3 numbers/],
     [changed(f => { f.copies["crate#1"].at = [1]; }), /copies\["crate#1"\]\.at is \[1\] and has to be 3 numbers/],
+    [changed(f => { f.copies["crate#1"].shared = false; }), /copies\["crate#1"\]\.shared is false and has to be true, or left out/],
+    [changed((_, s) => { s("move").thing.others[1] = 4; }), /thing\.others\[1\] is 4 and has to be 3 numbers/],
   ];
   for (const [text, says] of cases) {
     const said = refused(text);
@@ -101,15 +119,24 @@ test("a file that can't be read in full is refused by name, with what is wrong i
 });
 
 test("a file from a newer ThreeRT says so, and stays as it is", () => {
-  assert.match(refused('{"format":2,"what":"ever"}'), /it has format 2, and this ThreeRT reads format 1\. Update ThreeRT\./);
+  assert.match(refused('{"format":2,"what":"ever"}'), /it has format 2, and this ThreeRT reads format 1\..*If a newer ThreeRT wrote it, update this one\./);
   for (const change of [(f: any) => { f.look = 1; }, (f: any) => { f.versions[0].look = 1; }, (_: any, s: any) => { s("scale").look = 1; }, (_: any, s: any) => { s("scale").values.depth = 1; }, (_: any, s: any) => { s("move").thing.look = 1; }, (f: any) => { f.copies["crate#1"].look = 1; }])
-    assert.match(refused(changed(change)), /this ThreeRT does not know [\w.[\]"#]+, which a newer one may have written/);
-  assert.match(refused(changed((_, s) => { s("scale").op = "bend"; })), /has no operation "bend" \(versions\[1\]\.steps\[1\]\.op\), which a newer one may have/);
+    assert.match(refused(changed(change)), /this ThreeRT does not know [\w.[\]"#]+\..*If a newer ThreeRT wrote it, update this one/);
+  assert.match(refused(changed((_, s) => { s("scale").op = "bend"; })), /has no operation "bend" \(versions\[1\]\.steps\[1\]\.op\)\..*If a newer ThreeRT wrote it, update this one/);
   const s = project(), text = '{"format":2}\n';
   s.apply(rock, { add: [{ op: "flatten" }] }, {}, "cli");
   writeFileSync(s.file(rock), text);
-  for (const go of [() => s.get(rock), () => s.move(rock, -1), () => s.apply(rock, { add: [{ op: "flatten" }] }, {}, "cli"), () => s.set(rock, "flatten1", "depth", 0.5), () => s.replace(rock, bytesOf("rock"), {}), () => s.handOut(rock, s.project)]) assert.throws(go, /Update ThreeRT/);
+  for (const go of [() => s.get(rock), () => s.move(rock, -1), () => s.apply(rock, { add: [{ op: "flatten" }] }, {}, "cli"), () => s.set(rock, "flatten1", "depth", 0.5), () => s.replace(rock, bytesOf("rock"), {}), () => s.handOut(rock, s.project)]) assert.throws(go, /If a newer ThreeRT wrote it/);
   assert.equal(readFileSync(s.file(rock), "utf8"), text);
+  // Such as after a crash of the computer, or a merge that went wrong. It is not the same as no file.
+  writeFileSync(s.file(rock), "");
+  assert.throws(() => s.apply(rock, { add: [{ op: "flatten" }] }, {}, "cli"), /can't be read/);
+  assert.equal(readFileSync(s.file(rock), "utf8"), "");
+});
+
+test("a mark before the text, as some editors on Windows leave it, does no harm", () => {
+  const text = readFileSync(OLD, "utf8");
+  assert.deepEqual(readEdits("\uFEFF" + text, "x"), readEdits(text, "x"));
 });
 
 test("what could not be read again is never saved", () => {
@@ -156,5 +183,39 @@ test("of a whole forest a file keeps the copies that have steps and those next t
   const kept = Object.keys(saved(s)!).map(id => Number(id.slice(5)));
   assert.equal(kept.length, 200);
   assert.deepEqual(kept, [...kept].sort((a, b) => a - b));
-  assert.ok(kept.includes(50) && kept.includes(4000) && kept.every(n => Math.min(Math.abs(n - 50), Math.abs(n - 4000)) <= 51), kept.join());
+  assert.ok(kept.includes(50) && kept.includes(4000) && kept.every(n => n === 1 || Math.min(Math.abs(n - 50), Math.abs(n - 4000)) <= 51), kept.join());
+});
+
+test("a file never loses a copy that has steps, however many there are", () => {
+  const s = project(), many = Array.from({ length: 300 }, (_, i) => `rock#${i * 7 + 1}`), kept = () => Object.keys(saved(s)!), size = (n: number) => ({ add: [{ op: "scale", size: n }] });
+  s.noteCopies(rock, Array.from({ length: 5000 }, (_, i) => copy(i + 1, { up: i % 2 ? [1, 0, 0] : [0, 1, 0], level: i < 2500 ? 1 : i < 4000 ? 2 : 3 })));
+  s.apply(rock, size(1.5), s.place(rock, many), "cli");
+  assert.deepEqual(kept().filter(id => !many.includes(id)), [], "no room for more");
+  assert.equal(kept().length, 300);
+  // Another one, after the first were taken back: a redo of somebody else may still need them.
+  s.move(rock, -1);
+  s.apply(rock, size(1.2), s.place(rock, ["rock#4990"]), "cli");
+  assert.ok(kept().includes("rock#4990"));
+  assert.equal(kept().length, 200);
+  // All but one: the step names the way up of each of the others, and they are not what it is about.
+  s.apply(rock, size(1.1), s.place(rock, s.copies(rock).map(c => c.id)), "cli");
+  assert.ok(kept().includes("rock#4990"));
+  assert.deepEqual([1, 2, 3].map(level => Object.values(saved(s)!).some(c => c.level === level)), [true, true, true], "the first of each level");
+});
+
+test("of a whole forest a file keeps a copy that a step treats alike but that stands in another way", () => {
+  const s = project();
+  s.noteCopies(rock, Array.from({ length: 5000 }, (_, i) => copy(i + 1, i === 2999 ? { up: [1, 0, 0] } : {})));
+  s.apply(rock, { add: [{ op: "flatten" }] }, s.place(rock), "cli");
+  assert.deepEqual([Object.keys(saved(s)!).length, saved(s)!["rock#3000"].up], [200, [1, 0, 0]]);
+});
+
+test("what a file says of its copies stays when this project has seen another game", () => {
+  const s = project(), BIG = { add: [{ op: "scale", size: 1.5 }] };
+  s.noteCopies(rock, [copy(1), copy(2)]);
+  s.apply(rock, BIG, s.place(rock, ["rock#2"]), "cli");
+  const was = saved(s);
+  s.noteCopies(rock, [copy(1, { at: [9, 9, 9] }), copy(2, { at: [8, 8, 8] })]);
+  s.apply(rock, BIG, s.place(rock, ["rock#2"]), "cli");
+  assert.deepEqual(saved(s), was);
 });

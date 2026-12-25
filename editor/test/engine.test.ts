@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { GlbWriter, readGLB, writeGLB, type Glb } from "../asset/glb.ts";
 import { Body, loadModel, saveModel, type Model } from "../asset/model.ts";
 import { OPERATIONS } from "../asset/ops.ts";
-import { applyPlan, evaluate, PLANNED, PlanError, slidersFor, type Place, type Plan, type Step } from "../asset/plan.ts";
+import { applyPlan, evaluate, measureChange, PlanError, slidersFor, type Place, type Plan, type Step } from "../asset/plan.ts";
 import { bytesOf, click, NAMES, partsOf, raw, run } from "./samples.ts";
 
 test("an edited file keeps everything the edit does not mention", () => {
@@ -448,22 +448,23 @@ test("a new colour says where a picture's own hue gives way to it", () => {
   assert.ok(loadModel(saveModel(bytesOf("crate"), plain, blue, {})).parts.every(p => !p.fade));
 });
 
-test("an edit goes onto a shape in other colours without being worked out again, and comes out the same", () => {
-  for (const name of ["crate", "lantern", "sprout"]) {
-    const plain = loadModel(bytesOf(name)), spots = plain.parts.map(p => Float32Array.from({ length: p.position.length / 3 * 4 }, (_, i) => i % 4 === 3 ? 1 : (i * 7 % 11) / 11));
-    // Another look on every part, and paint of its own on every other one.
-    const other: Model = { ...plain, parts: plain.parts.map((p, i) => ({ ...p, look: { ...p.look, color: [0.2, 0.5, 0.1 * (i % 9)], roughness: 0.33, metalness: 0.4 }, color: i % 2 ? spots[i] : undefined })) };
-    const lists: Plan["add"][] = [...PLANNED.map(op => [{ op, where: OPERATIONS[op].where[0] }]),
-      [{ op: "cover", with: "snow", where: "top" }, { op: "recolor", color: "#3050ff", amount: 0.6, below: 0.4 }, { op: "twist", angle: 60 }, { op: "glow" }, { op: "shade", lightness: -0.3 }], [{ op: "finish", shine: 1 - plain.parts[0].look.roughness, metal: plain.parts[0].look.metalness }]];
-    for (const add of lists) {
-      const steps = applyPlan([], { add }, partsOf(plain), click(plain)), done = evaluate(plain, steps), again = done.recoat(other), straight = evaluate(other, steps).model, what = `${name}: ${add!.map(s => s.op)}`;
-      for (const [i, p] of straight.parts.entries()) {
-        for (const key of Object.keys({ ...p, ...again.parts[i] }) as (keyof typeof p)[]) assert.deepEqual(again.parts[i][key], p[key], `${what}, ${p.name}'s ${key}`);
-        assert.equal(again.parts[i] === other.parts[i], p === other.parts[i], `${what}: ${p.name} is left alone`);
-        if (p !== other.parts[i]) assert.equal(again.parts[i].position, done.model.parts[i].position, "one shape for all");
-      }
-    }
-  }
+test("a step for some objects of a file finds them by their names when the file has another order", () => {
+  const glb = readGLB(bytesOf("crate")), w = new GlbWriter(glb), before = loadModel(glb), { json } = w, last = json.nodes!.length - 1;
+  json.nodes!.reverse();
+  for (const n of json.nodes!) if (n.children) n.children = n.children.map(c => last - c);
+  for (const s of json.scenes!) s.nodes = s.nodes!.map(n => last - n);
+  const turned = loadModel(w.finish()), steps = applyPlan([], { add: [{ op: "scale", size: 1.5 }] }, partsOf(before), { within: ["Lid"] });
+  assert.notDeepEqual(turned.parts.map(p => [p.id, p.name]), before.parts.map(p => [p.id, p.name]));
+  for (const m of [before, turned]) assert.deepEqual(measureChange(m, evaluate(m, steps).model).partsChanged, ["Lid"]);
+});
+
+test("a step that has a spot gets another one when a change gives one, and keeps it otherwise", () => {
+  const names = ["Rock"], first = { at: [0, 1, 0], facing: [0, 1, 0] } as Place, second = { at: [0.5, 0.5, 0], facing: [1, 0, 0] } as Place;
+  const steps = applyPlan([], { add: [{ op: "push", where: "click" }] }, names, first), spot = (plan: Plan, place: Place) => { const [s] = applyPlan(steps, plan, names, place); return [s.at, s.facing]; };
+  assert.deepEqual(spot({ change: [{ step: "push1", where: "click" }] }, second), [second.at, second.facing]);
+  assert.deepEqual(spot({ change: [{ step: "push1", where: "click", distance: 0.3 }] }, second), [second.at, second.facing]);
+  // Whoever writes a note has clicked somewhere, whatever the note is about.
+  assert.deepEqual(spot({ change: [{ step: "push1", distance: 0.3 }] }, second), [first.at, first.facing]);
 });
 
 test("lines that share a part's material keep their colour", () => {

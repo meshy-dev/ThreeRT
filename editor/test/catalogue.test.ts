@@ -7,7 +7,7 @@ import { after, test } from "node:test";
 import { OPERATIONS } from "../asset/ops.ts";
 
 OPERATIONS.hover = {
-  doc: "Lifts a part off what is under it.", says: "let it float", where: ["all"], whole: true,
+  doc: "Lifts a part off what is under it.", says: "let it float", where: ["all"], whole: true, view: true,
   params: { gap: { kind: "number", unit: "metres", min: 0, max: 3, default: 0.5, step: 0.1, doc: "how far" }, mood: { kind: "choice", choices: ["calm", "wild"], default: "calm", doc: "how" } },
   run({ body, target, n }) {
     const mask = body.mask(target.part);
@@ -33,6 +33,7 @@ test("an operation that is added to the catalogue works everywhere", async t => 
   assert.ok(Math.abs(change.size.after[1] - change.size.before[1] - 1) < 1e-3);
   await assert.rejects(run("apply", "crate", "--step", '{"op":"hover","gap":4}'), /gap is 4\. Allowed: 0 to 3 \(metres\)\. For example \{"op":"hover","gap":3\}/);
   await assert.rejects(run("apply", "crate", "--step", '{"op":"hover","above":0.5}'), /hover works on whole parts/);
+  assert.deepEqual([saved().versions[0].steps[0].right, saved().versions[0].steps[0].away], [[1, 0, 0], [0, 0, -1]], "it goes by the player's view");
   await run("set", "crate", "hover1.gap", "2");
   assert.deepEqual(saved().versions.at(-1)!.steps[0].values, { gap: 2, mood: "calm" });
   const text = readFileSync(file, "utf8");

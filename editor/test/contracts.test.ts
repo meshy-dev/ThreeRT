@@ -43,8 +43,8 @@ test("every contract names the tests that hold it, and they exist", () => {
 });
 
 test("the rest of the repository uses the editor in one place", () => {
-  const code = /^\.(ts|tsx|js|mjs|cjs|rs|swift|java|cs|kt|gradle|toml|wgsl)$/, users = files(repo, p => /(^|\/)(node_modules|out|target|dist|\.git|\.threert)$/.test(p) || p === "editor")
-    .filter(p => code.test(extname(p)) && !/\/test\//.test(p) && /["'(/]editor\/(asset|tool)\//.test(readFileSync(join(repo, p), "utf8")));
+  const code = /^\.(ts|tsx|js|mjs|cjs|rs|swift|java|cs|kt|gradle|toml|wgsl)$/, users = files(repo, p => /(^|\/)(node_modules|out|target|dist|\..+)$/.test(p) || p === "editor")
+    .filter(p => code.test(extname(p)) && !/\/tests?\//.test(p) && /["'`(/]editor\/|\b(join|resolve)\([^)]*["'`]editor["'`]/.test(readFileSync(join(repo, p), "utf8")));
   assert.deepEqual(users, ["cli/threert.ts"]);
 });
 

@@ -3,11 +3,11 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
 import type { Args } from "../../cli/threert.ts";
-import { describe, partFacts, writeStep } from "../asset/describe.ts";
+import { describe, partFacts, whyNot, writeStep } from "../asset/describe.ts";
 import { editOptions } from "./flags.ts";
 import { OPERATIONS } from "../asset/ops.ts";
 import { allPictures } from "../asset/pictures.ts";
-import { PLANNED, allowed, shapes, type Place, type Plan, type WrittenStep } from "../asset/plan.ts";
+import { PLANNED, allowed, evaluate, shapes, type Place, type Plan, type Step, type WrittenStep } from "../asset/plan.ts";
 import { Store } from "../asset/store.ts";
 import { likeness } from "./likeness.ts";
 
@@ -17,15 +17,17 @@ export const EDIT_HELP = `threert edit: change a game's 3D assets with a list of
   threert edit show <asset>      its parts, sizes, materials, copies and edits
   threert edit ops [operation]   what the operations do, with their values and ranges
   threert edit apply <asset> --step '{"op":"flatten","where":"top"}'   add one operation
-  threert edit apply <asset> --plan <file.json | ->   a whole plan: {"add":[...],"change":[...],"remove":[...]}
+  threert edit apply <asset> --plan <file.json | ->   a whole plan, such as
+                                 {"add":[{"op":"twist"}],"change":[{"step":"flatten1","depth":0.2}],"remove":["scale1"]}
   threert edit set <asset> <step>.<value> <number>    change one number, like moving a slider
   threert edit replace <asset> --with <file.glb> [--part <name>]   take over what another program has made of it
-  threert edit undo <asset>      back to the version before
+  threert edit undo <asset>      back to the version before. The next change drops the versions that were undone
   threert edit redo <asset>
   threert edit history <asset>   all versions
   threert edit export <asset> [--out <dir>]   write the edited GLB files (into the current folder)
 
-An asset is a path in the project, or just its file name: assets/rock.glb or rock.
+An asset is a path in the project, or just its file name: assets/rock.glb or rock. list and the file names look in the
+folder assets, or in the one that threert.json names as "assets".
 
 To change an asset in another program: export it, change the GLB there, bring it back with replace. The shape, the colours
 of its vertices, its pictures and the numbers of its materials are taken over. What the other program has not changed still
@@ -34,7 +36,8 @@ follows the steps before it.
 Options, with the commands that take them. A command refuses all others.
   --project <dir>   the game project (default: current folder)
   --json            answers as JSON
-  --copy <ids>      only these copies, such as rock#2 (default: all). show says which are known (show, apply, replace, set)
+  --copy <ids>      only these copies, such as rock#2,rock#5 (default: all). show says which are known. The game will tell
+                    them when the editor runs in it, and until then there are none (show, apply, replace, set)
   --up <x,y,z>      which way is up, in the asset's own space (default: as the copy stands, or 0,1,0) (show, apply)
   --at <x,y,z>      a spot on the surface, in the asset's own space, for "where": "click". --facing gives its direction
                     (show, apply)
@@ -51,14 +54,21 @@ export async function edit(args: Args) {
   const [, command, name, ...rest] = args._, { flags } = args;
   const str = (key: string) => { const v = flags.get(key); if (v === true) throw new Error(`--${key} needs a value`); return v; };
   const project = resolve(str("project") ?? "."), json = flags.has("json");
+  const number = (text: string) => text.trim() ? Number(text) : NaN;
   if (!command || command === "help" || flags.has("help")) { console.log(EDIT_HELP); return; }
   if (!Object.hasOwn(editOptions, command)) throw new Error(`There is no threert edit ${command}. Try ${Object.keys(editOptions).join(", ")}.`);
   const takes = [...editOptions[command], "project", "json"], extra = [...flags.keys()].filter(f => !takes.includes(f));
   if (extra.length) throw new Error(`threert edit ${command} does not take ${extra.map(f => "--" + f).join(" or ")}. Nothing was done. It takes ${takes.map(f => "--" + f).join(", ")}.`);
-  if (command === "ops") { console.log(json ? JSON.stringify(catalogue(), null, 1) : helpFor(name)); return; }
+  if (args.twice.length) throw new Error(`threert edit ${command} takes --${args.twice[0]} once. Nothing was done.${args.twice[0] === "step" ? " Several operations go into one --plan." : ""}`);
+  const words = args._.slice(2), most = command === "list" ? 0 : command === "set" ? 3 : 1;
+  if (words.length > most) throw new Error(`threert edit ${command} takes ${["nothing more", `one ${command === "ops" ? "operation" : "asset"}`, "", "one asset and one number"][most]}, and ${words.slice(most).join(" ")} is left over. Nothing was done.${flags.has("copy") ? " Several copies go into one --copy, with commas." : ""}`);
+  if (command === "ops") {
+    if (name && !Object.hasOwn(OPERATIONS, name)) throw new Error(`There is no operation ${name}. Operations: ${PLANNED.join(", ")}.`);
+    console.log(json ? JSON.stringify(catalogue(name), null, 1) : helpFor(name));
+    return;
+  }
   if (!existsSync(project)) throw new Error(`There is no folder ${project}`);
-  const store = new Store(project), manifest = join(project, "threert.json");
-  const assets = existsSync(manifest) ? (JSON.parse(readFileSync(manifest, "utf8")) as { assets?: string }).assets : undefined;
+  const store = new Store(project), assets = assetsOf(project);
   const say = (data: unknown, text: string) => console.log(json ? JSON.stringify(data, null, 1) : text);
 
   if (command === "list") {
@@ -75,17 +85,19 @@ export async function edit(args: Args) {
     });
     // A file that can't be read and belongs to none of the assets above.
     for (const p of problems) if (!files.some(key => store.file(key) === join(store.folder, p.file))) rows.push({ key: "edits/" + p.file, parts: [], version: 0, steps: [], copies: [], skipped: [], error: p.message });
-    say(rows, rows.map(r => `${r.key}  ·  ${r.error ?? (r.parts.join(", ") || "nothing that can be edited: " + r.skipped.join(", "))}${r.version ? `  ·  version ${r.version}: ${r.steps.join(", ") || "as the source"}` : ""}`).join("\n") || "No GLB files found.");
+    say(rows, rows.map(r => `${r.key}  ·  ${r.error ?? (r.parts.length ? [r.parts.join(", "), ...r.skipped.map(s => "can't be edited: " + s)].join("  ·  ") : whyNot(r.skipped))}${r.version ? `  ·  version ${r.version}: ${r.steps.join(", ") || "as the source"}` : ""}`).join("\n") || `There are no GLB files in ${join(project, assets)}. An asset elsewhere can be named by its path, and threert.json can name another folder as "assets".`);
     return;
   }
   if (!name) throw new Error(`threert edit ${command} <asset>. See threert edit list.`);
   const key = store.resolveKey(name, assets);
-  const expect = str("expect") === undefined ? undefined : Number(str("expect"));
+  const expect = str("expect") === undefined ? undefined : number(str("expect")!);
+  if (Number.isNaN(expect)) throw new Error("--expect needs the number of a version, such as 3");
   // Now, so that no model is asked in vain, and again when the change is saved.
   store.expect(key, expect);
   const vector = (flag: string) => {
-    const v = str(flag)?.split(",").map(Number);
+    const v = str(flag)?.split(",").map(number);
     if (v && (v.length !== 3 || v.some(n => !Number.isFinite(n)))) throw new Error(`--${flag} needs three numbers such as 0,1,0`);
+    if (v && flag !== "at" && v.every(n => !n)) throw new Error(`--${flag} is a direction and can't be 0,0,0`);
     return v as [number, number, number] | undefined;
   };
   const place = (): Place => {
@@ -95,7 +107,7 @@ export async function edit(args: Args) {
 
   switch (command) {
     case "show": {
-      const now = store.get(key), { model } = store.source(key), at = place(), facts = partFacts(model, at.up), lost: string[] = [];
+      const now = store.get(key), { model } = store.source(key), at = place(), facts = partFacts(evaluate(model, now.steps, at.on?.[0]).model, at.up), lost: string[] = [];
       store.parts(now.steps, lost);
       say({ key, version: now.version, size: facts.size, parts: facts.parts, copies: now.copies, steps: now.steps, sliders: now.sliders, skipped: model.skipped, ...(lost.length ? { lost } : {}) },
         [describe({ name: key, source: model, steps: now.steps, place: at }), `Version ${now.version}${now.copies.length ? `, copies ${now.copies.map(c => c.id).join(", ")}` : ""}`,
@@ -119,15 +131,11 @@ export async function edit(args: Args) {
       return;
     }
     case "set": {
-      const [id, param] = (rest[0] ?? "").split("."), value = Number(rest[1]);
-      if (!id || !param || rest[1] === undefined || !Number.isFinite(value)) throw new Error(`threert edit set ${name} <step>.<value> <number>, for example ${example(store, key)}`);
-      if (flags.has("copy") || flags.has("dry-run")) {
-        store.checkNumber(key, id, param, value);
-        report(store.apply(key, { change: [{ step: id, [param]: value }] }, place(), "cli", `set ${id} ${param} ${value}`, flags.has("dry-run"), expect));
-        return;
-      }
-      const version = store.set(key, id, param, value, expect);
-      say({ key, version }, `${key} is at version ${version}: ${id} ${param} ${value}`);
+      const [id, param] = (rest[0] ?? "").split("."), value = number(rest[1] ?? "");
+      if (!id || !param || !Number.isFinite(value)) throw new Error(`threert edit set ${name} <step>.<value> <number>, for example ${example(store, key)}`);
+      if (!flags.has("copy")) { report(store.set(key, id, param, value, { dry: flags.has("dry-run"), expect })); return; }
+      store.checkNumber(key, id, param, value);
+      report(store.apply(key, { change: [{ step: id, [param]: value }] }, place(), "cli", `set ${id} ${param} ${value}`, flags.has("dry-run"), expect));
       return;
     }
     case "undo": case "redo": {
@@ -141,20 +149,31 @@ export async function edit(args: Args) {
       return;
     }
     case "export": {
-      const files = store.handOut(key, resolve(str("out") ?? "."));
+      const files = store.handOut(key, resolve(str("out") ?? "."), expect);
       say(files, files.map(f => `${relative(process.cwd(), f.path)}  ·  ${f.copies === "all" ? "all copies" : f.copies.join(", ")}`).join("\n"));
       return;
     }
   }
 
   function report(r: ReturnType<Store["apply"]> & { kept?: string[] }, said = "") {
-    const { change: c } = r, size = (v: number[]) => v.map(n => Math.round(n * 1000) / 1000).join(" × ");
+    const { change: c } = r, was = r.before.map(s => JSON.stringify(s)), moved = (s: Step) => !shapes(s) && !was.includes(JSON.stringify(s)), size = (v: number[]) => v.map(n => Math.round(n * 1000) / 1000).join(" × ");
     say({ key: r.key, version: r.version, changed: r.changed, steps: r.steps.map(writeStep), sliders: r.sliders, change: c, ...(r.kept ? { kept: r.kept } : {}), warnings: r.warnings }, [
       ...(said ? [said] : []),
       !r.changed ? `${r.key} stays at version ${r.version}: nothing to change` : flags.has("dry-run") ? `${r.key} would change` : `${r.key} is at version ${r.version}`,
       ...(r.changed ? [`Steps: ${r.steps.map(s => s.id).join(", ") || "none"}`, `Size: ${size(c.size.before)} → ${size(c.size.after)} m (x × y × z)`, `Triangles: ${c.triangles}, vertices ${c.verticesBefore} → ${c.vertices}`,
-        `Changed parts: ${c.partsChanged.join(", ") || "none"}`, ...(r.steps.some(s => !shapes(s)) ? ["Its place in the scene is the game's to show: no exported file has it."] : [])] : []), ...r.warnings.map(w => `Warning, ${w.step}: ${w.message}`)].join("\n"));
+        `Changed parts: ${c.partsChanged.join(", ") || "none"}`, ...(r.steps.some(moved) ? ["The move is saved, and nothing shows it yet: no exported file and no game."] : [])] : []), ...r.warnings.map(w => `Warning, ${w.step}: ${w.message}`)].join("\n"));
   }
+}
+
+/** The folder that a project has its assets in. */
+function assetsOf(project: string): string {
+  const file = join(project, "threert.json");
+  if (!existsSync(file)) return "assets";
+  let manifest: { assets?: unknown } | null;
+  try { manifest = JSON.parse(readFileSync(file, "utf8")); } catch (e) { throw new Error(`${file} is not valid JSON: ${(e as Error).message}`); }
+  const assets = manifest?.assets ?? "assets";
+  if (typeof assets !== "string") throw new Error(`${file}: assets has to be the name of a folder, and is ${JSON.stringify(assets)}`);
+  return assets;
 }
 
 function example(store: Store, key: string) {
@@ -169,15 +188,14 @@ function parse(text: string, from: string, example: string): unknown {
   try { return JSON.parse(text); } catch (e) { throw new Error(`${from} is not valid JSON: ${(e as Error).message}. For example '${example}'`); }
 }
 
-/** The catalogue as data: what an agent needs to write a plan. */
-export function catalogue() {
-  return Object.entries(OPERATIONS).filter(([, o]) => !o.file).map(([op, o]) => ({ op, doc: o.doc, says: o.says, where: o.where, values: Object.fromEntries(Object.entries(o.params).map(([k, p]) => [k, { ...p }])) }));
+/** The catalogue as data: what an agent needs to write a plan. `name`: only this operation. */
+export function catalogue(name?: string) {
+  return Object.entries(OPERATIONS).filter(([op, o]) => name ? op === name : !o.file).map(([op, o]) => ({ op, doc: o.doc, says: o.says, where: o.where, values: Object.fromEntries(Object.entries(o.params).map(([k, p]) => [k, { ...p }])) }));
 }
 
 function helpFor(name?: string) {
-  if (name && !OPERATIONS[name]) throw new Error(`There is no operation ${name}. Operations: ${PLANNED.join(", ")}.`);
   const one = ([op, o]: [string, (typeof OPERATIONS)[string]]) => [`${op}: ${o.doc}`, `  where: ${o.where.join(", ")}`,
-    ...Object.entries(o.params).map(([k, p]) => `  ${k}: ${allowed(p)}, default ${p.default}. ${p.doc}`), ...(o.scene ? ["  On the command line nobody looks at it: right is the world's +x, up +y and away -z."] : [])].join("\n");
+    ...Object.entries(o.params).map(([k, p]) => `  ${k}: ${allowed(p)}, default ${p.default}. ${p.doc}`), ...(o.scene || o.view ? ["  On the command line nobody looks at it: right is the world's +x, up +y and away -z."] : [])].join("\n");
   const text = Object.entries(OPERATIONS).filter(([k, o]) => name ? k === name : !o.file).map(one).join("\n\n");
   if (name) return text;
   const but = (without: (o: (typeof OPERATIONS)[string]) => unknown) => new Intl.ListFormat("en").format(PLANNED.filter(op => without(OPERATIONS[op])));

@@ -12,12 +12,7 @@ import { Given, pictureAt, putPicture, slots, type Pictures } from "./pictures.t
 export type Vec3 = [number, number, number];
 type Mat = ArrayLike<number>; // column-major 4 x 4, as in glTF and three.js
 
-export interface Attribute {
-  name: string; array: Float32Array; size: number; normalized?: boolean; integer?: "u8" | "u16";
-  /** The game has put these numbers here in place of the file's: with one factor and one shift for each of the `size`
-   *  numbers, or, if null, in some other way. */
-  game?: { by: number[]; plus: number[] } | null;
-}
+export interface Attribute { name: string; array: Float32Array; size: number; normalized?: boolean; integer?: "u8" | "u16" }
 /** A bone at rest. `carries`: from the vertices to the asset's space, by this bone. */
 export interface Bone { name: string; world: number[]; carries: number[] }
 export interface Look {
@@ -254,7 +249,7 @@ function faceNormals(p: Float32Array, index: Uint32Array): Float32Array {
 const sameLook = (a: Look, b: Look) => a === b || JSON.stringify(a) === JSON.stringify(b);
 
 /** The scale of a whole animated object as a matrix for right above its skeleton's top bones. */
-export const aboveBones = (part: Part): number[] | undefined => part.stretch && part.bones && multiply(multiply(invert(part.bones.frame), part.stretch), part.bones.frame);
+const aboveBones = (part: Part): number[] | undefined => part.stretch && part.bones && multiply(multiply(invert(part.bones.frame), part.stretch), part.bones.frame);
 
 /** A part as it has to be under a skeleton that carries its `stretch`. `was` is the part before any edit: what only the
  *  scale has changed is then the same data as there. */
@@ -394,10 +389,7 @@ export const NO_POINT = 0xffffffff;
 export interface Limb { part: Part; point: Uint32Array; moved: boolean; painted: boolean; /** Its node mirrors it, so its faces are wound the other way round. */ mirrored: boolean }
 export interface Bounds { min: Vec3; max: Vec3 }
 /** The colours of a part. No step looks at them to shape anything. */
-export type Coat = Pick<Part, "look" | "color" | "fade">;
-/** Something done to the colours of one limb. It knows them only from the coat it gets, so it does the same to a part
- *  of the same shape that has others. */
-interface Stroke { limb: number; run(coat: Coat): void }
+type Coat = Pick<Part, "look" | "color" | "fade">;
 
 export class Body {
   limbs: Limb[] = [];
@@ -409,7 +401,6 @@ export class Body {
   sheet?: Uint8Array;
   /** From the asset's space to the one `p` is in. */
   private frame = IDENTITY;
-  private strokes: Stroke[] = [];
 
   constructor(model: Model) {
     this.limbs = model.parts.map(part => ({ part: { ...part, look: { ...part.look } }, point: new Uint32Array(0), moved: false, painted: false, mirrored: volume(part.toAsset) < 0 }));
@@ -527,9 +518,8 @@ export class Body {
   }
 
   /** Puts other surfaces in the place of these limbs' own. What the new one does not have comes from the nearest place on
-   *  the old one, such as a number that the game has given to every vertex. `repainted`: those with a new picture, which
-   *  has nothing to do with the places that the game has chosen on the old one. */
-  replace(news: Map<Limb, Part>, repainted = new Set<Limb>()) {
+   *  the old one. */
+  replace(news: Map<Limb, Part>) {
     const carried = new Map<Limb, () => ReturnType<typeof between>>(), close = this.closest();
     for (const [limb, shape] of news) {
       const { part } = limb, before = this.places(limb), old = { ...part }, m = part.stretch ? multiply(part.stretch, shape.toAsset) : shape.toAsset;
@@ -548,10 +538,8 @@ export class Body {
       carried.set(limb, () => spread ??= between(before, old, came()));
       const more = shape.rest.filter(o => !part.rest.some(r => r.name === o.name));
       part.rest = part.rest.map(r => {
-        const own = shape.rest.find(o => o.name === r.name && o.size === r.size), game = repainted.has(limb) && r.name.startsWith("TEXCOORD_") ? undefined : r.game;
-        if (!own || game === null) return { ...r, array: orOld(r.array, pick(r.array, r.size, from())) };
-        // The new surface has the file's place on the picture, and this copy may show another one.
-        return { ...own, ...(game ? { game } : {}), array: orOld(r.array, game ? own.array.map((v, i) => v * game.by[i % r.size] + game.plus[i % r.size]) : own.array) };
+        const own = shape.rest.find(o => o.name === r.name && o.size === r.size);
+        return own ? { ...own, array: orOld(r.array, own.array) } : { ...r, array: orOld(r.array, pick(r.array, r.size, from())) };
       }).concat(more);
       if (part.tangent) part.tangent = tangent ?? tangents({ ...part, tangent: pick(part.tangent, 4, from()) });
     }
@@ -583,11 +571,9 @@ export class Body {
     };
   }
 
-  /** Changes a limb's colours, now and in every `recoat`. */
-  paint(limb: Limb, run: Stroke["run"]) {
-    run(limb.part);
-    this.strokes.push({ limb: this.limbs.indexOf(limb), run });
-  }
+  /** Changes a limb's colours. All that does so goes through here and sees the colours alone, so the same can be done to
+   *  a part of the same shape that has others. */
+  paint(limb: Limb, run: (coat: Coat) => void) { run(limb.part); }
 
   /** Marks the limbs that own a point with some weight as reshaped. */
   touch(weight?: ArrayLike<number>) {
@@ -666,9 +652,9 @@ export class Body {
     return out;
   }
 
-  /** The parts (by id) that steps may see. Absent: all. For a game that shows only some of a file's objects. */
+  /** The parts (by name) that steps may see. Absent: all. For a game that shows only some of a file's objects. */
   within?: string[];
-  limbsOf(name?: string) { return this.limbs.filter(l => (!name || l.part.name === name) && (!this.within || this.within.includes(l.part.id))); }
+  limbsOf(name?: string) { return this.limbs.filter(l => (!name || l.part.name === name) && (!this.within || this.within.includes(l.part.name))); }
 
   /** 1 for the points of the named part (all parts without a name), 0 for the rest. */
   mask(name?: string): Float64Array {
@@ -767,17 +753,6 @@ export class Body {
     return changed;
   }
 
-  /** A copy that can be changed without changing this one. Vertex arrays are shared until something replaces them. */
-  clone(): Body {
-    const copy: Body = Object.create(Body.prototype);
-    Object.assign(copy, this, {
-      p: this.p.slice(),
-      strokes: this.strokes.slice(),
-      limbs: this.limbs.map(l => ({ ...l, part: { ...l.part, look: { ...l.part.look } } })),
-    });
-    return copy;
-  }
-
   /** The edited parts. A part that no step touched comes back as the same object. */
   finish(source: Model): Model {
     const parts = this.limbs.map((limb, i) => {
@@ -788,17 +763,6 @@ export class Body {
       return part;
     });
     return { parts, skipped: source.skipped };
-  }
-
-  /** The way to the same edit of a model that differs from `source` in its colours only, without shaping it once more.
-   *  `done`: the edited one. */
-  recoat(source: Model, done: Model): (other: Model) => Model {
-    const { strokes } = this, mine = this.limbs.map((l, i) => l.moved || l.painted || l.part.index !== source.parts[i].index);
-    return other => {
-      const coats: Coat[] = other.parts.map(({ look, color, fade }) => ({ look: { ...look }, color, fade }));
-      for (const { limb, run } of strokes) run(coats[limb]);
-      return { parts: other.parts.map((was, i) => mine[i] || !sameLook(coats[i].look, was.look) ? { ...done.parts[i], ...coats[i] } : was), skipped: other.skipped };
-    };
   }
 }
 
@@ -901,7 +865,7 @@ export function cameFrom(before: ArrayLike<number>, old: Pick<Part, "normal" | "
  *  between the corners there. */
 export function between(before: ArrayLike<number>, { index }: Pick<Part, "index">, { from, places }: ReturnType<typeof cameFrom>): (list: Float32Array, size: number) => Float32Array {
   const to = (a: ArrayLike<number>, i: number, b: ArrayLike<number>, j: number) => [a[i * 3] - b[j * 3], a[i * 3 + 1] - b[j * 3 + 1], a[i * 3 + 2] - b[j * 3 + 2]], dot = (a: number[], b: number[]) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-  const off = Float64Array.from(from, (o, v) => Math.hypot(...to(places, v, before, o))), least = new Float64Array(before.length / 3).fill(Infinity), around = new Map<number, number[]>();
+  const off = Float64Array.from(from, (o, v) => { const d = to(places, v, before, o); return Math.sqrt(dot(d, d)); }), least = new Float64Array(before.length / 3).fill(Infinity), around = new Map<number, number[]>();
   for (const [v, o] of from.entries()) least[o] = Math.min(least[o], off[v]);
   const more = Array.from(from.keys()).filter(v => off[v] > least[from[v]] * 1.0001), of = Uint32Array.from({ length: from.length * 3 }, (_, i) => from[i / 3 | 0]), share = Float32Array.from(of, (_, i) => i % 3 ? 0 : 1);
   for (const v of more) around.set(from[v], []);
@@ -911,9 +875,9 @@ export function between(before: ArrayLike<number>, { index }: Pick<Part, "index"
     for (const t of around.get(from[v])!) {
       const [a, b, c] = index.subarray(t, t + 3), x = to(before, b, before, a), y = to(before, c, before, a), z = to(places, v, before, a), xx = dot(x, x), xy = dot(x, y), yy = dot(y, y), zx = dot(z, x), zy = dot(z, y), wide = xx * yy - xy * xy;
       const p = (yy * zx - xy * zy) / wide, q = (xx * zy - xy * zx) / wide, side = to(before, c, before, b), [e, f, g] = [zx / xx, zy / yy, dot(to(places, v, before, b), side) / dot(side, side)].map(n => Math.min(1, Math.max(0, n)));
-      // The nearest point is inside, or on one of the three sides.
+      // The nearest point is inside, or on one of the three sides (Ericson, "Real-Time Collision Detection", 2004, 3.4 and 5.1).
       for (const [m, n] of p >= 0 && q >= 0 && p + q <= 1 ? [[p, q]] : [[e, 0], [0, f], [1 - g, g]]) {
-        const far = Math.hypot(z[0] - m * x[0] - n * y[0], z[1] - m * x[1] - n * y[1], z[2] - m * x[2] - n * y[2]);
+        const d = z.map((v, k) => v - m * x[k] - n * y[k]), far = Math.sqrt(dot(d, d));
         if (far < best) { best = far; of.set([a, b, c], v * 3); share.set([1 - m - n, m, n], v * 3); }
       }
     }
@@ -1122,7 +1086,7 @@ function tangents(part: Part): Float32Array {
     const flat = ([x, y, z]: Vec3): Vec3 => { const d = x * n[i] + y * n[i + 1] + z * n[i + 2]; return [x - n[i] * d, y - n[i + 1] * d, z - n[i + 2] * d]; };
     let to = flat(normalize(has ? [sum[i], sum[i + 1], sum[i + 2]] : [old[v * 4], old[v * 4 + 1], old[v * 4 + 2]]));
     // What is left of one along the normal is rounding. Any direction at a right angle does better than none.
-    if (Math.hypot(...to) < 1e-3) to = flat(Math.abs(n[i]) < 0.8 ? [1, 0, 0] : [0, 0, 1]);
+    if (to[0] * to[0] + to[1] * to[1] + to[2] * to[2] < 1e-6) to = flat(Math.abs(n[i]) < 0.8 ? [1, 0, 0] : [0, 0, 1]);
     out.set(normalize(to), v * 4);
     out[v * 4 + 3] = old[v * 4 + 3];
   }

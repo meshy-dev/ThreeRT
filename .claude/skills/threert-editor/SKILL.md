@@ -15,7 +15,7 @@ description: Change ThreeRT's editor, the `threert edit` command that changes a 
 
 3. **Saved files outlive the code.** They are in the repositories of games. Before you change what is saved, read the top of
    [file.ts](../../../editor/asset/file.ts): it says what needs a new format number. A range in the catalogue may get
-   wider, never narrower. A new field or operation goes into
+   wider, never narrower, and no operation, choice or place goes away or gets another name. Whatever is new goes into
    [format-1.json](../../../editor/test/format-1.json) as well, and nothing that is there changes.
 
 4. **Test what you changed, then the contracts.**
