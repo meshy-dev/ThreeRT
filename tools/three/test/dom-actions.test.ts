@@ -112,6 +112,22 @@ test("the space bar presses the button that has the focus, unless the game has t
   assert.deepEqual(told(), []);
 });
 
+test("on a phone a point lands in the shadow tree of a dialog, and a blur listener can move the focus", () => {
+  const { doc, flush, receive } = phone("<html><body><dialog id=d><div id=host></div></dialog><button id=a>a</button><button id=b>b</button><button id=c>c</button></body></html>");
+  const root = doc.getElementById("host").attachShadow({ mode: "open" });
+  root.innerHTML = "<button id=in>in</button>";
+  doc.getElementById("d").showModal();
+  flush(100);
+  const inside = root.querySelector("button");
+  receive({ type: "layout", boxes: [[Number(inside.getAttribute("data-trt-id")), 10, 10, 50, 20]], covered: [] });
+  assert.equal(doc.elementFromPoint(20, 20).id, "in");
+  doc.getElementById("d").close();
+  doc.getElementById("a").addEventListener("blur", () => doc.getElementById("c").focus());
+  doc.getElementById("a").focus();
+  doc.getElementById("b").focus();
+  assert.equal(doc.activeElement.id, "c");
+});
+
 test("a tap on a phone does what a click does, and one in a dialog is not beside it", async () => {
   const { doc, g, flush, receive } = phone("<html><body><form id=f><button id=go>go</button></form><dialog id=d><p id=p>text</p></dialog></body></html>");
   const heard: string[] = [], tap = (id: string) => { for (const phase of ["down", "up"]) receive({ type: "touch", phase, id: 1, x: 5, y: 5, target: Number(doc.getElementById(id).getAttribute("data-trt-id")) }); };

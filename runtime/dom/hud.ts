@@ -32,34 +32,64 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
     }
     return t.content;
   }
-  // Keep matching controls/canvases alive across changes to text, timers or meters.
-  // This preserves CSS animations, scrolling and captured fingers.
+  // The name that an element of the page keeps from one snapshot to the next.
+  const keyOf=(node:Node)=>node instanceof Element?node.getAttribute(stage?'data-trt-id':patchKey):null;
+  // The longest rising run of these places, as positions in the list. (A negative place is none.)
+  function rising(places:number[]){
+    const ends:number[]=[],before:number[]=[],run=new Set<number>();
+    places.forEach((place,i)=>{
+      if(place<0)return;
+      let low=0,high=ends.length;
+      while(low<high){const middle=low+high>>1;if(places[ends[middle]]<place)low=middle+1;else high=middle;}
+      before[i]=low?ends[low-1]:-1;
+      ends[low]=i;
+    });
+    for(let i=ends.at(-1)??-1;i>=0;i=before[i])run.add(i);
+    return run;
+  }
+  // An element that the page still has stays the same one here, whatever comes, goes or moves around it. So it keeps its
+  // CSS animations, scrolling, captured fingers, focus, entered text and place on top. As few as possible are moved, since
+  // to move one takes most of that away.
   function sync(parent:Node,fragment:Node){
+    const next=Array.from(fragment.childNodes),olds=Array.from(parent.childNodes),at=new Map<string,number>();
+    olds.forEach((old,i)=>{const key=keyOf(old);if(key)at.set(key,i);});
+    const places=next.map(fresh=>{
+      const key=keyOf(fresh)??'',i=at.get(key)??-1;
+      at.delete(key);
+      return i>=0&&olds[i].nodeName===fresh.nodeName?i:-1;
+    });
+    const still=rising(places),kept=new Set<Node|null>(places.map(i=>olds[i]));
     let child=parent.firstChild;
-    for(const fresh of Array.from(fragment.childNodes)){
-      if(!child){parent.appendChild(fresh);continue;}
-      const old=child;
-      child=old.nextSibling;
-      // (Another control does not take over what was entered in this one, or another dialog its place on top.)
-      if(old.nodeName!==fresh.nodeName||/^(?:INPUT|TEXTAREA|DIALOG)$/.test(old.nodeName)&&
-        (old as Element).getAttribute('data-trt-id')!==(fresh as Element).getAttribute('data-trt-id')){parent.replaceChild(fresh,old);continue;}
-      if(old.nodeType===Node.TEXT_NODE){
-        if(old.nodeValue!==fresh.nodeValue) old.nodeValue=fresh.nodeValue;
-      }else if(old instanceof Element&&fresh instanceof Element){
-        if(!stage&&old.getAttribute(patchKey)!==fresh.getAttribute(patchKey)){
-          parent.replaceChild(fresh,old);
-          continue;
-        }
-        for(const a of Array.from(old.attributes))if(!fresh.hasAttribute(a.name))old.removeAttribute(a.name);
-        for(const a of Array.from(fresh.attributes))if(old.getAttribute(a.name)!==a.value)old.setAttribute(a.name,a.value);
-        // Read form defaults before sync moves the fresh children.
-        const choice=fresh instanceof HTMLSelectElement&&!fresh.hasAttribute('data-trt-unselected')?fresh.selectedIndex:-1;
-        sync(old,fresh);
-        if(old instanceof HTMLSelectElement&&fresh instanceof HTMLSelectElement&&old!==document.activeElement)
-          old.selectedIndex=choice;
+    const drop=()=>{const old=child!;child=old.nextSibling;if(!kept.has(old))parent.removeChild(old);};
+    next.forEach((fresh,i)=>{
+      const same=olds[places[i]];
+      if(same){
+        if(still.has(i))while(child!==same)drop();
+        if(child===same)child=same.nextSibling;else parent.insertBefore(same,child);
+        morph(same,fresh);
+      }else if(!child||kept.has(child))parent.insertBefore(fresh,child);
+      else{
+        const old=child;
+        child=old.nextSibling;
+        // On the handheld a new element may continue one that the page has no more. It must not inherit entered text or a place on top.
+        if(old.nodeName===fresh.nodeName&&(keyOf(old)===keyOf(fresh)||stage&&!/^(?:INPUT|TEXTAREA|DIALOG)$/.test(old.nodeName)))morph(old,fresh);
+        else parent.replaceChild(fresh,old);
       }
+    });
+    while(child)drop();
+  }
+  function morph(old:Node,fresh:Node){
+    if(old.nodeType===Node.TEXT_NODE){
+      if(old.nodeValue!==fresh.nodeValue) old.nodeValue=fresh.nodeValue;
+    }else if(old instanceof Element&&fresh instanceof Element){
+      for(const a of Array.from(old.attributes))if(!fresh.hasAttribute(a.name))old.removeAttribute(a.name);
+      for(const a of Array.from(fresh.attributes))if(old.getAttribute(a.name)!==a.value)old.setAttribute(a.name,a.value);
+      // Read form defaults before sync moves the fresh children.
+      const choice=fresh instanceof HTMLSelectElement&&!fresh.hasAttribute('data-trt-unselected')?fresh.selectedIndex:-1;
+      sync(old,fresh);
+      if(old instanceof HTMLSelectElement&&fresh instanceof HTMLSelectElement&&old!==document.activeElement)
+        old.selectedIndex=choice;
     }
-    while(child){const next=child.nextSibling;parent.removeChild(child);child=next;}
   }
   function syncRoot(el:Element,attributes:Record<string,string>={}){
     for(const attr of Array.from(el.attributes)){
@@ -215,13 +245,15 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
   const idOf=(el:Element)=>Number(el.getAttribute('data-trt-id')??0);
   function closeModals(wanted:number[]){
     const close=(those:HTMLDialogElement[])=>{for(const el of those.reverse())el.close();};
-    modals=modals.filter(el=>el.isConnected&&el.open);
+    modals=modals.filter(el=>el.isConnected&&el.matches(':modal'));
     close(modals.filter(el=>!wanted.includes(idOf(el))));
     modals=modals.filter(el=>el.open);
     const other=modals.findIndex((el,i)=>idOf(el)!==wanted[i]);
     if(other>=0)close(modals.splice(other));
   }
   function openModals(wanted:number[]){
+    // (One that was moved or made anew is not on top any more.)
+    closeModals(wanted);
     for(const id of wanted.slice(modals.length)){
       const el=first<HTMLDialogElement>('dialog[data-trt-id="'+Number(id)+'"]');
       if(!el)continue;
@@ -278,7 +310,8 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
       // Opening and closing them moves the focus. In the page it has moved only if this says so.
       const now=focused();
       if(msg.focus===undefined&&now!==at){
-        if(at?.isConnected)(at as HTMLElement).focus();
+        const same=at?.isConnected?at:at&&idOf(at)?first('[data-trt-id="'+idOf(at)+'"]'):undefined;
+        if(same)(same as HTMLElement).focus();
         else (now as HTMLElement|null)?.blur();
       }
       if(stage&&msg.pointer)applyPointer(msg.pointer);

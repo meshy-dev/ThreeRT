@@ -97,25 +97,28 @@ export function unbindWindow(canvas: HTMLCanvasElement | OffscreenCanvas) {
 let focusRequest: HTMLElement | null | undefined, asked = 0;
 let viewReady = false;
 function focus(element: HTMLElement | null, request: boolean) {
-  const before = document.activeElement;
-  const after = element ?? document.body;
-  if (before === after || !after.isConnected) return;
+  const { activeElement, body } = document, before = activeElement === body ? null : activeElement;
+  const refused = (to: HTMLElement) => !to.isConnected || request && dom.barred(to);
+  if (before === element || element && refused(element)) return;
+  // Nothing has it while the listeners of the last element run. If one of them gives it to another, it stays there.
+  dom.doc.activeElement = body;
+  const taken = () => document.activeElement !== body;
+  if (before) {
+    if (request) dom.leave(before);
+    before.dispatchEvent(new FocusEvent("blur", { relatedTarget: element }));
+    before.dispatchEvent(new FocusEvent("focusout", { relatedTarget: taken() ? null : element, bubbles: true }));
+    if (taken()) return;
+  }
+  const after = element && !refused(element) ? element : null;
   if (request) {
-    if (element && dom.barred(element)) return;
-    if (element) dom.track(element);
-    dom.leave(before);
-    focusRequest = element;
+    if (after) dom.track(after);
+    focusRequest = after;
     asked++;
   }
+  if (!after) return;
   dom.doc.activeElement = after;
-  if (before && before !== document.body) {
-    before.dispatchEvent(new FocusEvent("blur", { relatedTarget: element }));
-    before.dispatchEvent(new FocusEvent("focusout", { relatedTarget: element, bubbles: true }));
-  }
-  if (element && element === document.activeElement) {
-    element.dispatchEvent(new FocusEvent("focus", { relatedTarget: before }));
-    element.dispatchEvent(new FocusEvent("focusin", { relatedTarget: before, bubbles: true }));
-  }
+  after.dispatchEvent(new FocusEvent("focus", { relatedTarget: before }));
+  if (document.activeElement === after) after.dispatchEvent(new FocusEvent("focusin", { relatedTarget: before, bubbles: true }));
 }
 HTMLElement.prototype.focus = function () { focus(this, true); };
 HTMLElement.prototype.blur = function () { if (document.activeElement === this) focus(null, true); };

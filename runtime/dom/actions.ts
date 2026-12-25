@@ -7,6 +7,10 @@ const BUTTON = /^(?:submit|image|reset|button)$/;
 const summary = (el: any) => el.localName === "summary" && el.parentElement?.localName === "details" &&
   Array.from(el.parentElement.children as any[]).find((child) => child.localName === "summary") === el;
 
+const above = (el: any) => el.parentElement ?? el.getRootNode?.().host;
+/** Whether an element is this one or in it, also in a shadow tree. */
+export const within = (top: any, el: any): boolean => { while (el && el !== top) el = above(el); return !!el; };
+
 /** The element that a click on this one sets off: a link, the button of a form or the summary of details. */
 export function target(clicked: any): any {
   let control = false;
@@ -42,8 +46,6 @@ const refused = (call: string, why: string) => new DOMException(`Failed to execu
 
 /** `gone` says whether an element has the focus only in the page, because its styles hide it. */
 export function installActions(doc: any, classes: Map<string, { prototype: any }>, controls: Controls, gone: (el: any) => boolean): Actions {
-  const above = (el: any) => el.parentElement ?? el.getRootNode?.().host;
-  const within = (top: any, el: any) => { while (el && el !== top) el = above(el); return !!el; };
   /** What has the focus, also inside a shadow tree. */
   const focused = () => { let el = doc.activeElement; while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement; return el; };
 

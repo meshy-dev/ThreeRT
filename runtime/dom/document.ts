@@ -14,7 +14,7 @@ import { installFullscreen } from './fullscreen.ts';
 import { elementClasses } from './elements.ts';
 import { installReflection } from './reflect.ts';
 import { installControls } from './controls.ts';
-import { installActions } from './actions.ts';
+import { installActions, within } from './actions.ts';
 import { installSheets } from './sheets.ts';
 import { ident } from 'css-tree/utils';
 import { windowCanvasElement } from './window-canvas.ts';
@@ -396,7 +396,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
   };
   // Under a modal dialog nothing else can be hit.
   const chosen=(x:number,y:number)=>{
-    const top=actions.modals().at(-1),all=top?Array.from(active.values()).filter(el=>top.contains(el)):active.values();
+    const top=actions.modals().at(-1),all=top?Array.from(active.values()).filter(el=>within(top,el)):active.values();
     return pick(all,el=>boxes.get(el),x,y,covered)||top||doc.querySelector('canvas')||stage()||doc.body;
   };
   doc.elementFromPoint=chosen;
@@ -479,6 +479,8 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     let prior=doc.activeElement;
     while(prior?.shadowRoot?.activeElement)prior=prior.shadowRoot.activeElement;
     if(prior&&prior!==doc.body&&prior!==this)prior.blur?.();
+    // A listener of that may have given it to another, or taken this one out.
+    if(focusHost||!this.isConnected||actions.barred(this))return;
     let current=this,root;
     while((root=current.getRootNode?.())?.host){root.activeElement=current;current=root.host;}
     focusHost=current;

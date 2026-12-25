@@ -43,6 +43,11 @@ const scenes: Scene[] = [
     <details id=t><summary id=s><a id=e href=#three tabindex=0>e</a><button id=g>g</button> s</summary>x</details><details id=u><p id=p>p</p><summary id=v>v</summary><summary id=w>w</summary></details>`, stay,
     "click #i", "say(location.hash)", "location.hash = ''", "click #b", "say(location.hash)", "click #d", "say(location.hash)", "click #e", "say(location.hash)", "click #g", "click #v", "click #w", "$('a').focus()", "location.hash = ''", "key Enter", "say(location.hash)"],
   ["a button that hides itself", "<div id=w><button id=b>b</button></div>", "$('b').onclick = () => { $('w').style.display = 'none'; }", "click #b", "key Space"],
+  ["the page changes around what is open", `<div id=w><p>one</p><section id=q><dialog id=d><input id=i><input id=j></dialog></section><details id=t><summary id=s>s</summary>x</details><input id=k></div>`,
+    "click #s", "$('d').showModal()", "type ab", "$('w').prepend(document.createElement('p'))", "type c", "say($('i').value)", "$('q').prepend(document.createElement('p'), 'text')", "type d", "$('d').prepend(document.createElement('p'))", "type e", "$('w').firstChild.remove()", "type f", "say($('i').value)", "key Escape",
+    "click #k", "type g", "$('w').prepend($('t'))", "type h", "$('q').before(document.createElement('p')); $('q').remove()", "type i", "say($('k').value)"],
+  ["a listener that moves the focus", "<input id=i><input id=j><input id=k>", "$('i').addEventListener('change', () => $('k').focus(), { once: true })", "click #i", "type a", "$('j').focus(); say(document.activeElement.id)", "type b", "say($('k').value)",
+    "$('k').addEventListener('blur', () => $('i').focus(), { once: true })", "$('j').focus()", "type c", "$('i').addEventListener('change', () => { $('j').disabled = true; })", "$('j').focus()"],
   ["what is inert", "<div id=w inert><button id=x>x</button></div><button id=y>y</button><button id=z disabled>z</button>", "$('y').focus()", "$('x').focus()", "$('z').focus()", "$('w').inert = false; $('x').focus()"],
   ["what is refused", "<form id=f><button id=b>b</button></form><button id=c>c</button><button id=e form=f type=button>e</button><dialog id=d></dialog><dialog id=g></dialog>", stay, `
     const the = (name, run) => { try { say(name + ' ' + (run() ?? 'ok')); } catch (e) { say(name + ' ' + e.name); } };
@@ -59,6 +64,8 @@ const taps: Scene[] = [
     "tap #a", "tap b", "tap #x", "tap 5,500", "say($('d').returnValue)", "$('a').onclick = () => $('d').show()", "tap #a", "tap b", "$('d').close()"],
   ["on a phone: a form", `<form id=f><input id=i value=x><input id=c type=checkbox><button id=g>go</button><button id=r type=reset>r</button><input id=s type=submit></form><dialog id=d><form id=h method=dialog><button id=k value=yes>k</button></form></dialog>`,
     "$('f').addEventListener('submit', (e) => e.preventDefault())", "tap #g", "tap #s", "$('i').value = 'y'", "tap #r", "say($('i').value)", "tap #c", "$('d').showModal()", "tap #k", "say($('d').returnValue)"],
+  ["on a phone: the page changes around a dialog", `<div id=w><p>one</p><dialog id=d><button id=x>x</button></dialog></div>`, "$('d').showModal()", "$('w').prepend(document.createElement('p'))", "tap #x", "$('d').prepend(document.createElement('p'))", "tap #x", "$('d').close()"],
+  ["on a phone: the page changes above a dialog", `<div id=w><p>one</p><div><dialog id=d><button id=x>x</button></dialog></div></div>`, "$('d').showModal()", "$('w').prepend(document.createElement('div'))", "tap #x", "$('d').close()"],
   ["on a phone: details and links", `<details id=t><summary id=s>s</summary><p id=p>text</p></details><a id=l href=#one>l</a>`, "tap #s", "tap #p", "tap #l", "say(location.hash)", "$('s').onclick = (e) => e.preventDefault()", "tap #s", "$('s').onclick = null", "tap #s"],
 ];
 

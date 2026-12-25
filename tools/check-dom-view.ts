@@ -131,6 +131,37 @@ rename.select();
 await turn();
 assert.deepEqual(await seen("#rename", "selectionStart", "selectionEnd", "focused"), [0, 8, true], "select() in a control that is new");
 
+// Only what the page moves is moved in the view, and only what is new is made there.
+const row = doc.createElement("div");
+row.innerHTML = [1, 2, 3, 4, 5].map((n) => `<div id=w${n}><input id=in${n}></div>`).join("");
+doc.body.append(row);
+await turn();
+await view.evaluate(() => {
+  const all = document.querySelector("#w1")!.parentElement!;
+  for (const one of Array.from(all.children) as any[]) one.first = true;
+  (window as any).moved = [];
+  new MutationObserver((list) => { for (const { addedNodes } of list) (window as any).moved.push(...Array.from(addedNodes, (node: any) => node.id)); }).observe(all, { childList: true });
+});
+const order = () => view.evaluate(() => {
+  const all = Array.from(document.querySelector("#w2")!.parentElement!.children) as any[];
+  return [all.map((one) => one.id + (one.first ? "" : " new")).join(), (window as any).moved.splice(0).join()];
+});
+$("#in3").focus();
+await turn();
+for (const [what, change, expected] of [
+  ["the first goes to the end", () => row.append($("#w1")), ["w2,w3,w4,w5,w1", "w1"]],
+  ["the last goes to the front", () => row.prepend($("#w1")), ["w1,w2,w3,w4,w5", "w1"]],
+  ["one is new and one goes", () => { $("#w2").before(Object.assign(doc.createElement("div"), { id: "n" })); $("#w4").remove(); }, ["w1,n new,w2,w3,w5", "n"]],
+  ["two change places", () => { $("#w1").before($("#w5")); row.append($("#w1")); }, ["w5,n new,w2,w3,w1", "w5,w1"]],
+] as [string, () => void, string[]][]) {
+  change();
+  await turn();
+  assert.deepEqual(await order(), expected, what);
+  assert.deepEqual(await seen("#in3", "focused"), [true], what);
+}
+row.remove();
+await turn();
+
 await view.evaluate(() => document.body.replaceChildren());
 await turn(true);
 assert.deepEqual([(await seen("#name", "value"))[0], (await seen("#chat", "value"))[0], (await seen("#volume", "value"))[0], (await seen("textarea", "value"))[0]],
