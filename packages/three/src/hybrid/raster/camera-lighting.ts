@@ -19,7 +19,7 @@ import type { SpecularAA } from "./specular-aa.ts";
 import type { TextureBias } from "./texture-bias.ts";
 import { leanVaryings } from "./varyings.ts";
 import type { VisibilityVariant } from "../view/program.ts";
-import { flow, mapSkips, skippableMap, type Builder, type Context, type SkipsMap } from "../../three-compat.ts";
+import { flow, mapSkips, skippableMap, type Builder, type Context, type LightingHooks, type SkipsMap } from "../../three-compat.ts";
 
 export function acceptsLighting(material: THREE.Material) {
   return (
@@ -63,7 +63,7 @@ class ShadowContext {
 // r188 refreshes only shared uniforms on otherwise unchanged draws.
 const shadowSlot = () => uniform(-1, "int").setGroup(THREE.TSL.renderGroup);
 
-type Overrides = Map<THREE.Node, (b: Builder) => THREE.Node>;
+type Overrides = NonNullable<LightingHooks["overrideNodes"]>;
 
 /** What a renderer has been set up with. */
 export interface CameraLightingSetup {
@@ -230,7 +230,7 @@ export class CameraLighting {
 
     // Shadow nodes are allocated lazily by Three. Resolve at build
     // time without mutating lights shared with other cameras.
-    const create = (entries: Overrides | undefined, rasterShadows: () => boolean): Overrides => new class extends Map<THREE.Node, (b: Builder) => THREE.Node> {
+    const create = (entries: Overrides | undefined, rasterShadows: () => boolean): Overrides => new class extends Map<THREE.Node, ((b: Builder) => THREE.Node) | null> {
       override get(node: THREE.Node) {
         const known = super.get(node);
         if (known !== undefined) return known;
@@ -247,9 +247,9 @@ export class CameraLighting {
           // Where Three's environment map still gives the gloss, it shows the sky the rays see.
           if (frame.environment && (pane || (sparse && traced(b)))) skyTint.apply(b, pane ? null : receiver);
           // Comparing a shadow map needs uniform control flow.
-          return new KeepLookup(
-            directLights(b, node, { ...direct, loop: loop && !rasterShadows() ? loop : undefined }),
-            entries => create(entries as Overrides, rasterShadows));
+          const list = directLights(b, node, { ...direct, loop: loop && !rasterShadows() ? loop : undefined });
+          // The new list is final. Looked up in its turn, it would change the same material once more.
+          return new KeepLookup(list, entries => create(new Map(entries as Overrides).set(list, null), rasterShadows));
         };
       }
 

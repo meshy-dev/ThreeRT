@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { planRayGrid } from "../src/hybrid/settings/options.ts";
 import * as T from "three/webgpu";
-import { uniform, vec3 } from "three/tsl";
+import { context, uniform, vec3, vec4 } from "three/tsl";
+import { LightLoop } from "../src/hybrid/lights/light-loop.ts";
+import { CameraLighting, type CameraLightingFrame, type CameraLightingSetup } from "../src/hybrid/raster/camera-lighting.ts";
 import { NormalMaterials } from "../src/hybrid/raster/prepass.ts";
 import { KeepLookup } from "../src/hybrid/raster/overrides.ts";
 import { PaneReflections } from "../src/hybrid/raster/panes.ts";
 import { SkyTint } from "../src/hybrid/raster/sky-tint.ts";
-import type { Builder } from "../src/three-compat.ts";
+import { flow, type Builder } from "../src/three-compat.ts";
 import { cameraShader } from "./camera-shader.ts";
 import { shadersOf } from "./view-program.ts";
 
@@ -52,6 +54,27 @@ test("a pane reflects the rays in place of the sky, with its own BRDF",()=>{
     assert.equal(code.match(/textureLoad\(/g)?.length,4,"one bilinear fetch for all lobes");
   }
   panes.dispose();
+});
+
+test("a pane is changed once when its lights move into a loop",()=>{
+  const lamp=new T.PointLight(), loop=new LightLoop([lamp]);
+  const setup={mask:{first:vec4(1)},outputs:[new T.Texture(),new T.Texture()],panes:new PaneReflections(()=>true),skyTint:new SkyTint(),
+    media:{cameraCount:0},writer:{finiteLightSpecular:true,lampRadius:0.1},loops:{of:()=>loop},grid:{reflection:1},
+    specularVisibility:uniform(1),receives:()=>false} as unknown as CameraLightingSetup;
+  let filtered=0;
+  const specularAA={filterMaterial:()=>{ filtered++; }};
+  const frame={original:context({}),lights:[],candidates:[],variant:{thinReflections:true},environment:true,directSpecular:true,specularAA} as unknown as CameraLightingFrame;
+  const lighting=new CameraLighting(setup);
+  const {overrideNodes}=flow(lighting.update(frame,false));
+  const pane=new T.MeshStandardNodeMaterial({transparent:true});
+  pane.envNode=vec3(0.2,0.3,0.4);
+  const code=cameraShader(pane,[lamp],()=>overrideNodes!).split("fn main(")[1]!;
+  assert.match(code,/\bfor \(/);
+  assert.equal(filtered,1,"one filter");
+  assert.equal(code.match(/\bradiance = mix\( nodeVar\d+, radiance, /g)?.length,1,"one tint");
+  assert.equal(code.match(/\bradiance = \( mix\( radiance, /g)?.length,1,"one exchange");
+  setup.panes.dispose();
+  lighting.dispose();
 });
 
 test("a thin guide writes independent depth and preserves the source alpha blend",()=>{
