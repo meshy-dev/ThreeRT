@@ -193,6 +193,7 @@ export function nativeBackend(renderer: T.WebGPURenderer) {
 export function geometryManagers(renderer: T.WebGPURenderer) {
   return renderer as unknown as { _geometries?: { attributeCall: WeakMap<T.BufferAttribute,number> }; _attributes: {
     has(a: T.BufferAttribute): boolean;
+    get(a: T.BufferAttribute): { version?: number };
     update(a: T.BufferAttribute, type: number): void;
     delete(a: T.BufferAttribute): void;
   } };
@@ -200,7 +201,9 @@ export function geometryManagers(renderer: T.WebGPURenderer) {
 
 // Update off-camera casters and storage through Three’s own manager.
 export function attributeBuffer(renderer: T.WebGPURenderer, attribute: T.BufferAttribute, type: 1 | 2 | 3) {
-  geometryManagers(renderer)._attributes.update(attribute, type);
+  const { _attributes: attributes } = geometryManagers(renderer);
+  // The condition of its update, which leaves an object behind even when there is nothing to do.
+  if (attributes.get(attribute).version !== attribute.version || attribute.usage === T.DynamicDrawUsage) attributes.update(attribute, type);
   return nativeBackend(renderer).get(attribute).buffer;
 }
 
@@ -229,8 +232,41 @@ export type LightingHooks = {
   lightingModel?: T.LightingModel;
   materialLightings?: T.Node[];
   overrideNodes?: Map<T.Node, (b: Builder) => T.Node>;
+  getTextureBias?: GetTextureBias;
   getOutput?(input: T.Node<"vec4">, builder: Builder): T.Node<"vec4">;
 };
+
+/** Levels of detail to add to a sample whose level follows from the picture. */
+export type GetTextureBias = (node: T.TextureNode, builder: TextureBuilder) => T.Node<"float"> | null;
+export type TextureBuilder = Pick<Builder, "context"> & {
+  material: T.Material | null;
+  shaderStage: string | null;
+  isUnfilterable(texture: T.Texture): boolean;
+  getNodeProperties(node: T.Node): Record<string, T.Node | null | undefined>;
+};
+let biased = false;
+
+/** WebGPU samplers have no LOD bias, and r188 has no hook for one: `getTextureGradient` leaves out every texture with
+ * coordinates of its own. Let a context add a bias to the samples of a material. Without the hook nothing changes. */
+export function allowTextureBias() {
+  if (biased) return;
+  biased = true;
+  const { prototype } = T.TextureNode, { setup } = prototype;
+  prototype.setup = function (this: T.TextureNode, builder: T.NodeBuilder) {
+    const result = setup.call(this, builder);
+    const b = builder as unknown as TextureBuilder;
+    const bias = b.context.getTextureBias?.(this, b);
+    if (!bias) return result;
+    const sample = b.getNodeProperties(this);
+    if (sample.levelNode || sample.compareNode || sample.compareStepNode || sample.gatherNode) return result;
+    // Three takes the bias before the gradients, and has no function with both.
+    if (sample.gradNodeX && !sample.biasNode) {
+      for (const axis of ["gradNodeX", "gradNodeY"]) sample[axis] = (sample[axis] as T.Node<"vec2">).mul(bias.exp2());
+    } else sample.biasNode = sample.biasNode ? bias.add(sample.biasNode as T.Node<"float">) : bias;
+    return result;
+  };
+}
+
 // ContextNode.getFlowContextData is part of r188, missing in its declarations.
 export function flow(node: Context) {
   return (node as Context & { getFlowContextData(): LightingHooks }).getFlowContextData();
