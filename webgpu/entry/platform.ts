@@ -1,6 +1,7 @@
 // The application runs in JavaScriptCore. Only inert UI updates cross into
 // the system view. The presentation canvas always uses the native swapchain.
 import { holder } from "../../runtime/dom/actions.ts";
+import { CSS_EVENTS } from "../../runtime/dom/animations.ts";
 import { installDocument } from "../../runtime/dom/document.ts";
 import type { View } from "../../runtime/dom/layout.ts";
 import { installFullscreen, type FullscreenHost } from "../../runtime/dom/fullscreen.ts";
@@ -81,8 +82,8 @@ Object.assign(navigator, { keyboard: {
   unlock() { sys.keepEscape?.(false); },
 } });
 sys.defineHandlers(document, ["pointerlockchange", "pointerlockerror", "fullscreenchange", "fullscreenerror", "visibilitychange", "readystatechange",
-  "pointermove", "mousemove", "wheel"]);
-sys.defineHandlers(Element.prototype, ["fullscreenchange", "fullscreenerror", "wheel", "beforetoggle"]);
+  "pointermove", "mousemove", "wheel", ...CSS_EVENTS]);
+sys.defineHandlers(Element.prototype, ["fullscreenchange", "fullscreenerror", "wheel", "beforetoggle", ...CSS_EVENTS]);
 dom.doc.hasFocus = () => hostDocument.hasFocus();
 dom.doc.activeElement = null;
 if (sys.css) {

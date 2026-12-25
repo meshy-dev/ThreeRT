@@ -59,8 +59,8 @@ export function joinedPhone(browser: Browser, html: string) {
 }
 
 /** The desktop's page and view, where a script waits for what the view says. `link` is one of `waiting()` (wait.ts), and
- * `port` where the browser listens. */
-export async function joinedAtOnce(browser: Browser, link: Awaited<ReturnType<typeof waiting>>, port: number, html: string) {
+ * `port` where the browser listens. With a `clock` the page has the time of this, or else each turn takes a tenth of a second. */
+export async function joinedAtOnce(browser: Browser, link: Awaited<ReturnType<typeof waiting>>, port: number, html: string, clock?: () => number) {
   const view = await browser.newPage(), session = await view.context().newCDPSession(view);
   const { targetInfo: { targetId: id } } = await session.send("Target.getTargetInfo");
   await view.goto(link.address);
@@ -82,7 +82,7 @@ export async function joinedAtOnce(browser: Browser, link: Awaited<ReturnType<ty
   await view.evaluate(script("webgpu/entry/hud.ts"));
   let asks = 0, time = 0;
   const model = page(html, {
-    now: () => time, hudOpen: () => true,
+    now: clock ?? (() => time), hudOpen: () => true,
     hudSend(text: string, turn?: number) { if (turn === undefined) return void link.tell(id, text); asks++; return link.ask(id, text); },
   });
   const settle = () => view.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(async () => { await (window as any).up('{"type":"hud-ready"}'); done(); }))));
@@ -91,9 +91,10 @@ export async function joinedAtOnce(browser: Browser, link: Awaited<ReturnType<ty
     /** How often the page has waited. */
     asks: () => asks,
     async turn() {
-      await settle();
+      if (!clock) await settle();
+      time = clock?.() ?? time + 100;
       for (const event of heard.splice(0)) model.sys.hudEvent(event);
-      model.g.__rt.timers(time += 100);
+      model.g.__rt.timers(time);
       model.g.__rt.frame(time);
       await Promise.resolve();
       const update = model.sys.hudFlush(time, false);

@@ -365,7 +365,7 @@ impl Preview<'_> {
                     let pressed = event.get(c, "event").to_string(c) == "keydown";
                     self.host_key(&init.get(c, "code").to_string(c), pressed, init.get(c, "repeat").to_bool(c))
                 } => {}
-                "layout" | "pointer" | "form" | "key" | "focus" | "composition" | "scroll" | "sizes" | "sight" => {
+                "layout" | "pointer" | "form" | "key" | "focus" | "composition" | "scroll" | "sizes" | "sight" | "animation" => {
                     c.call(self.sys.get(c, "hudEvent"), Some(self.sys), &[event])?;
                 }
                 _ => {}

@@ -1,22 +1,21 @@
 // The view's side of layout.ts: it says how the page looks when it is asked, and watches what the page watches.
 import type { Asked, Question, Sight, Sizes } from "./layout.ts";
 import { toPage } from "./address.ts";
-import { patchKey } from "./changes.ts";
+import { BODY } from "./changes.ts";
 
 interface View {
   node(id: number): Element | undefined;
+  id(el: Element | null): number;
   send(message: object): void;
+  animations(el: Element, deep: boolean): unknown;
   /** Runs this while an element of the page has only the page's own styles. */
   plain<T>(el: Element, read: () => T): T;
 }
-const BODY = -1, ROOT = -2;
 // What the view gives to some elements for itself (installHUD).
 const OWN = /^(?:background|overflow|margin|opacity|touch-?action)/i;
 
-export function installMeasures({ node, send, plain }: View) {
-  const html = document.documentElement, body = document.body;
-  const find = (id: number) => id === BODY ? body : id === ROOT ? html : node(id);
-  const idOf = (el: Element | null) => el === body ? BODY : el === html ? ROOT : Number(el?.getAttribute(patchKey) ?? 0);
+export function installMeasures({ node: find, id: idOf, send, plain, animations }: View) {
+  const body = document.body;
   const box = ({ x, y, width, height }: DOMRectReadOnly) => [x, y, width, height];
   /** The contents of an element, or a part of its own text. */
   function contents(el: Element, from?: number, to?: number) {
@@ -49,6 +48,7 @@ export function installMeasures({ node, send, plain }: View) {
       return [range.getBoundingClientRect(), ...range.getClientRects()].map(box);
     }
     if (what === "image") return [(el as HTMLImageElement).width, (el as HTMLImageElement).height];
+    if (what === "animations") return animations(el, !!more[0]);
     if (what === "names") return Array.from(getComputedStyle(el));
     const [name, pseudo] = more as string[], style = getComputedStyle(el, pseudo || undefined);
     const read = () => {
