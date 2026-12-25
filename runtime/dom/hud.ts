@@ -1,7 +1,8 @@
 // A transparent CSS view with no game script or Java interface. Only styles,
 // text, inert presentation elements and input geometry cross this boundary.
 import {SHEETS,rootSelector,allowedAttribute,patchKey,type Patch} from './changes.ts';
-interface HUD {pointer?:'coarse'|'fine';shadows?:Array<[number,string]>;bodyAttrs?:Record<string,string>;htmlAttrs?:Record<string,string>;patches?:Patch[];images?:Array<[number,string]>;head?:string;body?:string;cls?:string;style?:string;htmlClass?:string;htmlStyle?:string;focus?:number;}
+import {target} from './actions.ts';
+interface HUD {pointer?:'coarse'|'fine';shadows?:Array<[number,string]>;bodyAttrs?:Record<string,string>;htmlAttrs?:Record<string,string>;patches?:Patch[];images?:Array<[number,string]>;head?:string;body?:string;cls?:string;style?:string;htmlClass?:string;htmlStyle?:string;focus?:number;asked?:number;modals?:number[];}
 // Only the handheld uses a fixed stage. Desktop CSS coordinates follow
 // the window, including changes to the monitor backing scale.
 export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:number}){
@@ -39,8 +40,8 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
       if(!child){parent.appendChild(fresh);continue;}
       const old=child;
       child=old.nextSibling;
-      // (Another control does not take over what was entered in this one.)
-      if(old.nodeName!==fresh.nodeName||/^(?:INPUT|TEXTAREA)$/.test(old.nodeName)&&
+      // (Another control does not take over what was entered in this one, or another dialog its place on top.)
+      if(old.nodeName!==fresh.nodeName||/^(?:INPUT|TEXTAREA|DIALOG)$/.test(old.nodeName)&&
         (old as Element).getAttribute('data-trt-id')!==(fresh as Element).getAttribute('data-trt-id')){parent.replaceChild(fresh,old);continue;}
       if(old.nodeType===Node.TEXT_NODE){
         if(old.nodeValue!==fresh.nodeValue) old.nodeValue=fresh.nodeValue;
@@ -209,7 +210,37 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
   }
   // How often a script had put something into a control when a person did.
   const turns=new WeakMap<Element,number>();
+  // The page says which dialogs are modal, and in what order they stand above everything else.
+  let modals:HTMLDialogElement[]=[];
+  const idOf=(el:Element)=>Number(el.getAttribute('data-trt-id')??0);
+  function closeModals(wanted:number[]){
+    const close=(those:HTMLDialogElement[])=>{for(const el of those.reverse())el.close();};
+    modals=modals.filter(el=>el.isConnected&&el.open);
+    close(modals.filter(el=>!wanted.includes(idOf(el))));
+    modals=modals.filter(el=>el.open);
+    const other=modals.findIndex((el,i)=>idOf(el)!==wanted[i]);
+    if(other>=0)close(modals.splice(other));
+  }
+  function openModals(wanted:number[]){
+    for(const id of wanted.slice(modals.length)){
+      const el=first<HTMLDialogElement>('dialog[data-trt-id="'+Number(id)+'"]');
+      if(!el)continue;
+      el.removeAttribute('open');
+      el.showModal();
+      modals.push(el);
+    }
+  }
+  function focused(){
+    let el=document.activeElement;
+    while(el?.shadowRoot?.activeElement)el=el.shadowRoot.activeElement;
+    return el;
+  }
+  let applying=false,asked=0;
   (globalThis as any).applyHUD=(msg:HUD)=>{
+    applying=true;
+    try{apply(msg);}finally{applying=false;}
+  };
+  function apply(msg:HUD){
     const known=msg.body===undefined?undefined:new Set(all('input,textarea'));
     if(msg.body!==undefined){
       const newStyles=msg.head!==undefined&&head!==msg.head;
@@ -223,6 +254,8 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
       document.body.style.cssText=msg.style??'';
       document.documentElement.className=msg.htmlClass??'';
       document.documentElement.style.cssText=msg.htmlStyle??'';
+      const at=focused();
+      closeModals(msg.modals??[]);
       sync(document.body,inert(msg.body));
       nodes.clear();
       const previous=new Set(roots);
@@ -241,6 +274,13 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
         previous.delete(shadow);
       }
       for(const stale of previous)if(stale.host.isConnected)stale.replaceChildren();
+      openModals(msg.modals??[]);
+      // Opening and closing them moves the focus. In the page it has moved only if this says so.
+      const now=focused();
+      if(msg.focus===undefined&&now!==at){
+        if(at?.isConnected)(at as HTMLElement).focus();
+        else (now as HTMLElement|null)?.blur();
+      }
       if(stage&&msg.pointer)applyPointer(msg.pointer);
       for(const el of all<HTMLSelectElement>('select[data-trt-unselected]'))el.selectedIndex=-1;
       if(!stage){
@@ -306,8 +346,13 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
       }
     }
     if(!stage&&msg.focus!==undefined){
+      asked=msg.asked??0;
       if(msg.focus)first<HTMLElement>('[data-trt-id="'+Number(msg.focus)+'"]')?.focus();
       else if(document.activeElement instanceof HTMLElement)document.activeElement.blur();
+      // The page does not see what its styles hide. Such an element does not take the focus.
+      const at=focused();
+      if(!at||at===document.body){if(msg.focus)send({type:'focus',target:msg.focus,node:0,focused:false,asked});}
+      else if(idOf(at)!==msg.focus)send({type:'focus',target:idOf(at),node:Number(at.getAttribute(patchKey)??0),focused:true,asked});
     }
     if(needMeasure){
       const now=Date.now();
@@ -342,7 +387,7 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
       };
       img.src=src;
     }
-  };
+  }
   const remeasure=()=>measure(true);
   addEventListener('resize',remeasure);
   // The page's own load is told to the window. That of a sheet or a picture comes as far as the document.
@@ -355,7 +400,9 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
   const selected=(el:any)=>el.selectionStart==null?undefined:[el.selectionStart,el.selectionEnd,el.selectionDirection];
   // A box is on before the listeners of its click run.
   document.addEventListener('click',e=>{
-    const el=e.composedPath?.()[0]??e.target;
+    const el=(e.composedPath?.()[0]??e.target) as Element;
+    // The page does what a click on these does (actions.ts), and answers with what it has changed.
+    if(target(el))e.preventDefault();
     if(el instanceof HTMLInputElement&&/^(?:checkbox|radio)$/.test(el.type))
       send({type:'form',event:'click',target:Number(el.getAttribute('data-trt-id')??0),turn:turns.get(el),checked:el.checked});
   },true);
@@ -377,4 +424,12 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
         value:el.value.slice(0,16384),selection:selected(el),checked:/^(checkbox|radio)$/.test(el.type)?el.checked:undefined});
     },true);
   }
+  // Nothing is sent from here, and no dialog closes by itself.
+  for(const event of ['submit','cancel'])document.addEventListener(event,e=>e.preventDefault(),true);
+  return {
+    /** Whether the view is doing what the page said: what comes of it is no news to the page. */
+    applying:()=>applying,
+    /** Which of the page's requests for the focus was the last to arrive. */
+    asked:()=>asked,
+  };
 }

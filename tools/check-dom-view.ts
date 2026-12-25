@@ -1,40 +1,19 @@
-// Types, drags and clicks in the real presentation script (webgpu/entry/hud.ts) of an installed browser, joined to the
-// page model as the desktop host joins them. It needs no native build and no visible window.
+// Types, drags and clicks in the real presentation script (tools/three/test/browser/view.ts).
 // Usage: node tools/check-dom-view.ts
 import assert from "node:assert/strict";
-import { join } from "node:path";
-import { buildSync } from "esbuild";
-import { chromium, type Route } from "playwright-core";
-import { page } from "./three/test/browser/page.ts";
+import type { Route } from "playwright-core";
+import { joined, launch } from "./three/test/browser/view.ts";
 
-const { doc, sys } = page(`<html><head></head><body>
-  <input id=name value=start><input id=chat><input id=volume type=range max=1 step=0.1 value=0.5><label><input id=mute type=checkbox> mute</label>
-  <input type=radio name=q value=low checked><input type=radio name=q value=high><textarea>hello</textarea><input id=count type=number value=3>
-  <form><input id=field value=before></form><progress></progress><p>-</p></body></html>`);
-const script = buildSync({ entryPoints: [join(import.meta.dirname, "../webgpu/entry/hud.ts")], bundle: true, format: "iife", write: false, target: "es2022" }).outputFiles[0].text;
-const browser = await chromium.launch({ channel: process.platform === "win32" ? "msedge" : "chrome" });
-const view = await browser.newPage();
-await view.route("**/*", (route) => route.fulfill({ contentType: "text/html", body: "<!doctype html><html><head></head><body></body></html>" }));
 // (These come after the view has measured what they change.)
 const late = (type: string, body: string) => async (route: Route) => { await new Promise((done) => setTimeout(done, 150)); await route.fulfill({ contentType: type, body }); };
-await view.route("**/late.css", late("text/css", "#wide { width: 160px }"));
-await view.route("**/late.svg", late("image/svg+xml", '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"/>'));
-await view.goto("http://localhost/");
-await view.exposeFunction("up", (message: string) => { const event = JSON.parse(message); if (event.type !== "hud-ready") sys.hudEvent(event); });
-await view.evaluate(() => { (window as any).ipc = { postMessage: (message: string) => (window as any).up(message) }; });
-await view.evaluate(script);
-
-let time = 0, snapshots = 0;
-const pause = () => new Promise((done) => setTimeout(done, 20));
-/** One flush to the view, and what it answers. */
-async function turn(reset = false) {
-  await pause();
-  const update = sys.hudFlush(time += 100, reset);
-  if (update?.body !== undefined) snapshots++;
-  if (update) await view.evaluate((message) => (window as any).applyHUD(message), JSON.parse(JSON.stringify(update)));
-  await view.evaluate(() => new Promise(requestAnimationFrame));
-  await pause();
-}
+const browser = await launch();
+const { doc, view, turn, snapshots } = await joined(browser, `<html><head></head><body>
+  <input id=name value=start><input id=chat><input id=volume type=range max=1 step=0.1 value=0.5><label><input id=mute type=checkbox> mute</label>
+  <input type=radio name=q value=low checked><input type=radio name=q value=high><textarea>hello</textarea><input id=count type=number value=3>
+  <form><input id=field value=before></form><progress></progress><p>-</p></body></html>`, async (view) => {
+  await view.route("**/late.css", late("text/css", "#wide { width: 160px }"));
+  await view.route("**/late.svg", late("image/svg+xml", '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"/>'));
+});
 const $ = (selector: string) => doc.querySelector(selector);
 const seen = (selector: string, ...names: string[]) => view.$eval(selector, (el: any, names) => names.map((name) => name === "focused" ? document.activeElement === el : el[name]), names);
 const heard: string[] = [];
@@ -61,11 +40,11 @@ await view.keyboard.type("again");
 await turn();
 assert.equal($("#chat").value, "again");
 
-const before = snapshots;
+const before = snapshots();
 $("#volume").value = 0.8;
 $("progress").value = 0.25;
 await turn();
-assert.deepEqual([...await seen("#volume", "value"), ...await seen("progress", "value"), snapshots], ["0.8", 0.25, before], "a slider and a bar follow without a snapshot");
+assert.deepEqual([...await seen("#volume", "value"), ...await seen("progress", "value"), snapshots()], ["0.8", 0.25, before], "a slider and a bar follow without a snapshot");
 const box = (await (await view.$("#volume"))!.boundingBox())!, middle = box.y + box.height / 2;
 await view.mouse.move(box.x + box.width * 0.8, middle);
 await view.mouse.down();
@@ -74,6 +53,7 @@ $("#volume").value = 0.7;
 await turn();
 assert.deepEqual(await seen("#volume", "value"), ["0"], "a slider stays where it is held");
 await view.mouse.up();
+await turn();
 $("#volume").value = 0.3;
 await turn();
 assert.deepEqual(await seen("#volume", "value"), ["0.3"]);
@@ -121,6 +101,28 @@ await turn();
 assert.notEqual(wide.getBoundingClientRect().width, 160);
 await new Promise((done) => setTimeout(done, 400));
 assert.deepEqual([wide, badge].map((el) => el.getBoundingClientRect().width), [160, 24], "what a sheet or a picture changes when it comes is measured");
+
+const [folded, inside] = [doc.createElement("style"), doc.createElement("dialog")];
+folded.textContent = ".folded { display: none }";
+inside.innerHTML = '<button id=one class=folded>1</button><button id=two>2</button>';
+const active = () => doc.activeElement.id || doc.activeElement.localName;
+doc.head.append(folded);
+doc.body.append(inside);
+await turn();
+$("#one").focus();
+assert.equal(active(), "one");
+await turn();
+assert.equal(active(), "field", "what its styles hide does not take the focus");
+inside.showModal();
+await turn();
+assert.equal(active(), "two", "the first that can be seen has the focus in a dialog");
+inside.close();
+await turn();
+await view.click("#chat");
+$("#name").focus();
+assert.equal(active(), "name");
+await turn();
+assert.deepEqual([active(), ...await seen("#name", "focused")], ["name", true], "what the page asks for is not undone by what the view said before");
 
 const rename = doc.createElement("input");
 Object.assign(rename, { id: "rename", value: "New name" });
