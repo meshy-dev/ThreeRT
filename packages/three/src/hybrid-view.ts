@@ -60,8 +60,11 @@ export const ViewParams = struct("ViewParams", {
   /** How far the adaptive sampling saves rays. */
   rayBudgetLevel: u32,
   skyMoves: u32,
-  /** The most that the history may count, of the shadow of each light. */
-  shadowHistory: vec3f,
+  /** The most that the history may count, of the shadow of each light and of the occlusion. */
+  shadowHistory: vec4f,
+  /** How many frames of each light can add up by now. Zero without any, and above the limit it bounds nothing. */
+  diffuseAge: f32,
+  reflectionAge: f32,
   /** Whether any light changed without a region. */
   lightChanged: u32,
   /** Spheres where the light changed. A negative radius is one that moves on. */

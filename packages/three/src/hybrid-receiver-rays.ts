@@ -269,6 +269,7 @@ ${entry(false)}
 /** The history of the diffuse light from these rays. */
 export const diffuseHistoryWGSL = (view: ViewProgram) => historyWGSL(view, {
   entry: "accumulateDiffuse",
+  age: "params.diffuseAge",
   format: "rgba16float",
   blend: lightBlendWGSL(view.grid.diffuse, view.filterIrradiance),
   errors: view.sampling === "adaptive",

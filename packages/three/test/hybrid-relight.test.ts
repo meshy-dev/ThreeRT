@@ -6,6 +6,7 @@ import { directPlan } from "../src/hybrid-frame-plan.ts";
 import { LightWriter, MaterialLights } from "../src/hybrid-lights.ts";
 import { LightRegions } from "../src/hybrid-relight.ts";
 import { TemporalFilter } from "../src/hybrid-temporal.ts";
+import type { SignalSources } from "../src/hybrid-variant.ts";
 import { regionCapacity, ViewParams } from "../src/hybrid-view.ts";
 
 test("bounded lighting records both old and new volumes and handles stable traversal", () => {
@@ -114,7 +115,7 @@ test("shadow routing only rejects replaced channels, lighting cuts keep geometri
     selected.forEach((light,i) => {
       writer.write(light,p.lights[i]);
     });
-    return [filter.prepare(p,scene,camera,null,selected,all), ...p.shadowHistory, p.hasPreviousView];
+    return [filter.prepare(p,scene,camera,null,selected,all), ...p.shadowHistory.subarray(0, 3), p.hasPreviousView];
   }
   assert.deepEqual(frame(sun,spot,bulb), [1,0,0,0,0]);
   assert.deepEqual(frame(sun,spot,bulb), [2,1,1,1,1]);
@@ -130,6 +131,30 @@ test("shadow routing only rejects replaced channels, lighting cuts keep geometri
   camera.position.x = 10;
   sun.intensity = 0;
   assert.deepEqual(frame(sun,other,bulb), [1,0,0,0,0]);
+});
+
+test("a signal that is made in another way starts over alone", () => {
+  const filter = new TemporalFilter({} as GPUDevice, 3);
+  const scene = new T.Scene(), camera = new T.PerspectiveCamera(), sun = new T.DirectionalLight();
+  const p = ViewParams.create();
+  const frame = (sources: SignalSources, plan = directPlan) => {
+    const frames = filter.prepare(p, scene, camera, null, [sun], undefined, false, undefined, plan, sources);
+    return [frames, p.shadowHistory[0], p.shadowHistory[3], p.diffuseAge, p.reflectionAge];
+  };
+  const rays = { occlusion: "rays", diffuse: "rays", reflections: "rays" }, probes = { ...rays, diffuse: "probes" };
+  assert.deepEqual(frame(rays), [1, 0, 0, 1, 1]);
+  // Every surface is as new as its light. Nothing else has to hold the history back.
+  assert.deepEqual(frame(rays), [2, 1, 1, 4, 4]);
+  assert.deepEqual(frame(probes), [3, 1, 1, 1, 4]);
+  assert.deepEqual(frame(probes), [3, 1, 1, 2, 4]);
+  assert.deepEqual(frame({ ...probes, occlusion: "sparse rays" }), [3, 1, 0, 3, 4]);
+  assert.deepEqual(frame({ occlusion: "sparse rays" }), [3, 1, 0.5, 0, 0]);
+  assert.deepEqual(frame({ ...rays, occlusion: "sparse rays" }), [3, 1, Math.fround(2 / 3), 1, 1]);
+  // A provider takes all of the light away, and nothing is left when it returns.
+  assert.deepEqual(frame(rays, { ...directPlan, joint: true }).slice(3), [0, 0]);
+  assert.equal(p.accumulates, 0);
+  assert.deepEqual(frame(rays), [1, 0, 0, 1, 1]);
+  filter.dispose();
 });
 
 test("a provider receiving motion guides keeps local light changes scoped", () => {

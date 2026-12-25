@@ -438,7 +438,7 @@ fn accumulateReflections(@builtin(global_invocation_id) id: vec3u) {
   if (any(id.xy >= size)) { return; }
   let p = vec2i(id.xy);
   let motion = textureLoad(velocity,p,0);
-  let age = motion.z;
+  let age = min(motion.z,params.reflectionAge);
   let q = historyPixel(p,size,motion.xy);
   let value = textureLoad(specularIn,p,0);
   let rough = textureLoad(diffuseIn,p,0).a;
@@ -469,7 +469,7 @@ fn accumulateReflections(@builtin(global_invocation_id) id: vec3u) {
   ${denoised ? "let moments = updateReflection(p,history,age,light.w,rough);" : ""}
   ${adaptive ? `// Newly disoccluded or unstable highlights should not have to wait for the average of the errors to catch up.
   let before = u32(textureLoad(previousDiffuse,q,0).a) >> 5u;
-  let error = nextError(before,value.rgb,textureLoad(previousSpecular,source,0).rgb,age,${denoised ? "reflectionRisk(moments)" : "0.0"});
+  let error = nextError(before,value.rgb,textureLoad(previousSpecular,source,0).rgb,min(age,params.diffuseAge),${denoised ? "reflectionRisk(moments)" : "0.0"});
   textureStore(reflectionErrorOut,p,vec4u(error,0,0,0));` : ""}
   // Reprojection needs the current hit distance, never a trail of old depths.
   textureStore(specularOut,p,vec4f(light.rgb,value.w));

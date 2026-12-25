@@ -23,7 +23,7 @@ import { ViewRecording } from "./hybrid-recording.ts";
 import { reportBuilds, reportMaterials, reportSizes } from "./hybrid-report.ts";
 import { SpecularAA } from "./hybrid-specular-aa.ts";
 import { VisibilityPipelines, type Batch } from "./hybrid-pipelines.ts";
-import { lightSource, reportVariant, variantKey, visibilityVariant, type VariantSetup, type VisibilityVariant } from "./hybrid-variant.ts";
+import { reportVariant, signalSources, variantKey, visibilityVariant, type VariantSetup, type VisibilityVariant } from "./hybrid-variant.ts";
 import { TemporalFilter } from "./hybrid-temporal.ts";
 import { directionalSky, skyOccluder } from "./hybrid-sky-motion.ts";
 import { meteredGain } from "./hybrid-exposure.ts";
@@ -756,7 +756,7 @@ export class VisibilityPass {
       params, scene, camera, renderer.getRenderTarget(),
       lights.length > 3 ? lights.slice(0, 3) : lights,
       this.bounce ? hits.sceneLights : candidates.length ? candidates : lights,
-      hits.emissions?.finish() ?? false, this.surfaceContext.standard ? this.sky : undefined, plan, lightSource(this.current!.variant, !!hits.paths)
+      hits.emissions?.finish() ?? false, this.surfaceContext.standard ? this.sky : undefined, plan, signalSources(this.current!.variant, !!hits.paths)
     ) ?? 0;
     stats.localMotionRegions = this.temporal?.movingRegions ?? 0;
     stats.localLightRegions = params.regionCount - stats.localMotionRegions;

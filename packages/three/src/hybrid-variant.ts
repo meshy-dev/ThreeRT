@@ -141,10 +141,17 @@ export function variantKey(variant: VisibilityVariant) {
   return Object.values(variant).map(value => typeof value === "boolean" ? Number(value) : value).join("");
 }
 
-/** The parts of a variant that say how its light is made. Light that was made in another way is no history for it. */
-export function lightSource({ probes, reflectionDenoising, interleavedAO, interleavedGI }: VisibilityVariant, indirect: boolean) {
-  return interleavedGI ? "sparse light" : interleavedAO ? "sparse occlusion"
-    : !indirect ? "shadows" : (probes ? "probes" : "rays") + (reflectionDenoising ? ", filtered reflections" : "");
+/** How a view makes each signal, or nothing where it has none. One that was made in another way is no history for it. */
+export interface SignalSources { occlusion?: string; diffuse?: string; reflections?: string }
+
+export function signalSources(variant: VisibilityVariant, indirect: boolean): SignalSources {
+  const { probes, reflectionDenoising, occlusion, interleavedAO, interleavedGI } = variant, rays = probes ? "probes" : "rays";
+  return {
+    // With the light, these rays see how open the sky is, and not only what is near.
+    occlusion: interleavedGI ? "sky" : interleavedAO ? "sparse rays" : occlusion ? "rays" : undefined,
+    diffuse: interleavedGI ? "sparse rays" : indirect ? rays : undefined,
+    reflections: indirect ? rays + (reflectionDenoising ? ", filtered" : "") : undefined,
+  };
 }
 
 /** Tells the application what became of the options that it has set. */

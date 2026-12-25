@@ -79,6 +79,11 @@ fn budgetFlags(q: vec2i, speed: f32, info: vec4f, facing: f32, response: f32, me
   for (var i = 0u; i < min(3u, params.lightCount); i++) {
     if (params.shadowHistory[i] == 0.0) { flags |= 1u << i; }
   }
+  // So must any other signal that starts over. The errors of the reflections
+  // are in the history of the diffuse light.
+  if (params.shadowHistory.w == 0.0) { flags |= FULL_AO; }
+  ${bounce ? `if (params.diffuseAge < 2.0) { flags |= FULL_DIFFUSE | SECOND_DIFFUSE; }
+  if (min(params.diffuseAge,params.reflectionAge) < 2.0) { flags |= FULL_REFLECTION | SECOND_REFLECTION; }` : ""}
   return flags;
 }
 `;

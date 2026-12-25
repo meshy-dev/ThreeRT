@@ -8,7 +8,7 @@ import type { ViewProgram } from "./hybrid-variant.ts";
 
 // One frame has few rays, so every signal is blended with what the last frames left at the same surface. The pass
 // that finds this surface runs once for all of them (hybrid-temporal.ts). Then each signal takes a pass of its own with
-// a history of its own, and brings the blend that suits it.
+// a history of its own, and brings the blend that suits it. One that is made in a new way starts over alone.
 
 /** What a signal has around a pixel, now and in the last frame, and how far the last value may be from it. */
 export const neighbourhoodWGSL = /* wgsl */ `
@@ -102,12 +102,14 @@ export interface Signal {
    * surface was at `q` in the last frame, and `motion` holds its way and, in `z`, its age. The shader reads
    * `signalIn`, and `signalBefore` at `q`. */
   blend: string;
+  /** WGSL for the most frames that can have added up. */
+  age?: string;
   /** Alpha keeps the errors of this signal and of the reflections, where the sampling adapts to them. */
   errors?: boolean;
 }
 
 /** The pass that blends a signal with its history. */
-export function historyWGSL(view: ViewProgram, { entry, format, blend, errors }: Signal) {
+export function historyWGSL(view: ViewProgram, { entry, format, blend, age, errors }: Signal) {
   return /* wgsl */ `
 ${pixelsWGSL(view)}
 ${historyCoordinates}
@@ -123,7 +125,8 @@ fn ${entry}(@builtin(global_invocation_id) id: vec3u) {
   let size = textureDimensions(velocity);
   if (any(id.xy >= size)) { return; }
   let p = vec2i(id.xy);
-  let motion = textureLoad(velocity,p,0);
+  ${age ? `var motion = textureLoad(velocity,p,0);
+  motion.z = min(motion.z,${age});` : "let motion = textureLoad(velocity,p,0);"}
   let q = historyPixel(p,size,motion.xy);
   ${errors ? `let value = blend(p,q,size,motion);
   let last = textureLoad(signalBefore,q,0);
@@ -222,15 +225,37 @@ fn blend(p: vec2i, q: vec2i, size: vec2u, motion: vec4f) -> vec4f {
 }
 `;
 
+/** Counts the frames in which a signal was made in the same way. A surface can be older than that. */
+export class SignalAge {
+  source?: string | number;
+  private frames = 0;
+
+  /** For the next frame with this source: how many frames can add up, itself included. Zero without a source. When all
+   * of the light `restarts`, the ages of the surfaces start over as well, and bound the signal from there on. */
+  next(source: string | number | undefined, restarts: boolean, limit: number) {
+    const kept = !restarts && this.source === source;
+    this.source = source;
+    this.frames = restarts ? limit : kept ? Math.min(this.frames + 1, limit + 1) : 1;
+    return source === undefined ? 0 : restarts ? 1 : this.frames;
+  }
+}
+
 /** One signal as the last frame left it. */
 export class SignalHistory {
   protected readonly device: GPUDevice;
   readonly name: string;
   texture?: GPUTexture;
+  private readonly age = new SignalAge();
 
   constructor(device: GPUDevice, name: string) {
     this.device = device;
     this.name = name;
+  }
+
+  /** Begins a frame that makes the signal from this source, and says how many frames can add up. */
+  begin(source: string | undefined, restarts: boolean, limit: number) {
+    if (this.age.source !== source) this.release();
+    return this.age.next(source, restarts, limit);
   }
 
   /** The last value, as large as the `output` that shows the signal. */

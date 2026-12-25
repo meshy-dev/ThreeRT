@@ -641,6 +641,7 @@ fn probeShare(light: vec4f, age: f32) -> f32 {
 /** The history of the diffuse light from the probes. */
 export const probeHistoryWGSL = (view: ViewProgram) => historyWGSL(view, {
   entry: "accumulateDiffuse",
+  age: "params.diffuseAge",
   format: "rgba16float",
   blend: /* wgsl */ `
 ${probeShareWGSL}

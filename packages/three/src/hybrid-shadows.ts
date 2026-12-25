@@ -152,5 +152,5 @@ export const shadowHistoryWGSL = (view: ViewProgram) => historyWGSL(view, {
   entry: "accumulateShadows",
   format: "rgba8unorm",
   // A frame has occlusion samples in a quarter of the cells. Their spread is noise, not the bounds of the signal.
-  blend: separateBlendWGSL(view.grid.shadow, "vec4f(params.shadowHistory,1.0)", view.interleavedAO ? "vec4f(0,0,0,0.35)" : undefined),
+  blend: separateBlendWGSL(view.grid.shadow, "params.shadowHistory", view.interleavedAO ? "vec4f(0,0,0,0.35)" : undefined),
 });

@@ -129,8 +129,8 @@ export const screenLightWGSL = /* wgsl */ `
 @group(0) var previousDiffuse: texture_2d<f32>;
 ${hitPixelWGSL}
 fn screenLight(point: vec3f, dir: vec3f) -> vec4f {
-  // An external denoiser keeps the light of the last frame to itself.
-  if (params.historyLimit != 0u && params.accumulates == 0u) { return vec4f(0); }
+  // It can be new, or an external denoiser keeps it to itself.
+  if (params.diffuseAge < 2.0) { return vec4f(0); }
   let p = hitPixel(point, dir);
   if (p.x < 0) { return vec4f(0); }
   // Metals gather no diffuse light.

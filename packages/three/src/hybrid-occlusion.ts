@@ -307,6 +307,7 @@ export const occlusionTaps = (light: boolean) => /* wgsl */ `{
 /** The history of the light that the interleaved rays bring. */
 export const interleavedHistoryWGSL = (view: ViewProgram) => historyWGSL(view, {
   entry: "accumulateDiffuse",
+  age: "params.diffuseAge",
   format: "rgba16float",
   // Nine rays say little about the range of the light: ask the wide estimate too, and leave the history room, more upwards.
   blend: /* wgsl */ `
