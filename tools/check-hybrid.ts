@@ -496,6 +496,7 @@ if (!log.includes("hardware ray queries: true")) {
     const pos = 4 * (Math.floor(p.height / 2) * p.width + Math.floor(p.width * x));
     return [...p.data.subarray(pos, pos + 3)];
   }
+  await runFixture("rough-glass", /rough glass checks passed/);
   await runFixture("receiver", /reflection surface checks passed/);
   for (const name of ["receiver-paint", "receiver-paint-thin", "receiver-paint-glass"]) {
     const [r, g, b] = sampleRGB(name);

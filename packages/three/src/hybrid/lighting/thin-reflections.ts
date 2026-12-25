@@ -29,7 +29,7 @@ struct EyeRay {
 `;
 
 /** Cells the filter reaches to each side. */
-const reach = 128;
+const reach = 1024;
 
 export const thinFilterWGSL = (view: ViewProgram) => /* wgsl */ `
 ${pixelsWGSL(view)}
@@ -56,11 +56,19 @@ fn facet(c: Pane, q: Pane, distance: f32) -> f32 {
 // How much of one side of a GGX lobe lies below a slope, measured in alpha and seen along one axis.
 fn within(slope: f32) -> f32 { return slope/sqrt(1.0+slope*slope); }
 
-// Adds up the lobe of a pane over the slopes of its facets, from the mirror direction outward to each side. A cell
-// counts for the slopes between its neighbors, however many cells there are to a slope. Something near leaves larger
-// steps than the sky behind it, and what it hides takes none. Every cell in reach counts, so that a small lamp neither
-// drops out nor repeats, and farther out more of them go together. Gaps, folds and other panes end the row. The last
-// light then stands for the rest, but only as far as the row has shown of the lobe: next to an edge the other side counts.
+// Whether a cell is part of the same pane, this many cells away from one that is.
+fn samePane(c: Pane, range: f32, at: vec2i, away: i32) -> bool {
+  if (any(at<vec2i(0)) || any(at>=vec2i(textureDimensions(thinInput))) || textureLoad(thinInput,at,0).a<=0.0) { return false; }
+  let q = paneAt(at);
+  return abs(q.range-range)<=max(0.002,c.range*0.022)*f32(away) && abs(q.rough-c.rough)<=0.08;
+}
+
+// Adds up the lobe of a pane over the slopes of its facets, from the mirror direction outward to each side. Every cell
+// counts for the slopes between its two edges, so that a small lamp neither drops out nor repeats. Something near takes
+// larger steps than what is behind it. The slopes it skips belong to the background, and it hides those it runs ahead
+// of. Farther out more cells share the shape of the pane, but each keeps the distance of its own hit. Gaps, folds and
+// other panes end the row at the very cell. What was seen last then stands for the rest, but only as far as the row has
+// shown of the lobe: next to an edge the other side counts.
 fn filterThin(cell: vec2i, axis: vec2i, last: bool) {
   let size = vec2i(textureDimensions(thinInput));
   if (any(cell>=size)) { return; }
@@ -72,33 +80,41 @@ fn filterThin(cell: vec2i, axis: vec2i, last: bool) {
   var sum = mass*vec4f(centre.rgb,1.0/centre.a);
   for (var side=-1; side<=1; side+=2) {
     var range = c.range;
-    var slope = 0.0;
     var covered = 0.0;
     var light = vec4f(centre.rgb,1.0/centre.a);
-    var part = 1;
-    for (var k=0; k<${reach} && covered<0.97; k+=part) {
-      part = max(1,k/4);
-      let middle = cell+axis*side*(k+1+part/2);
-      if (any(middle<vec2i(0)) || any(middle>=size)) { break; }
-      if (textureLoad(thinInput,middle,0).a<=0.0) { break; }
-      let q = paneAt(middle);
-      if (abs(q.range-range)>max(0.002,c.range*0.022)*f32(part) || abs(q.rough-c.rough)>0.08) { break; }
-      range = q.range;
-      var found = vec4f(0);
-      var cells = 0.0;
-      for (var i=1; i<=part; i++) {
-        let tap = textureLoad(thinInput,cell+axis*side*(k+i),0);
-        if (tap.a<=0.0) { continue; }
-        found += vec4f(tap.rgb,1.0/tap.a);
-        cells += 1.0;
+    var k = 0;
+    while (k<${reach} && covered<0.97) {
+      let part = max(1,k/4);
+      var cells = part;
+      if (!samePane(c,range,cell+axis*side*(k+part),part)) {
+        // The last one that is still on the pane.
+        cells = 0;
+        var beyond = part;
+        while (beyond-cells>1) {
+          let half = (cells+beyond)/2;
+          if (samePane(c,range,cell+axis*side*(k+half),half)) { cells = half; } else { beyond = half; }
+        }
       }
-      found /= cells;
-      let farther = max(slope,facet(c,q,1.0/found.a)/alpha);
-      let halfway = within(0.5*(slope+farther));
-      sum += (halfway-covered)*light;
-      covered = halfway;
-      slope = farther;
-      light = found;
+      if (cells>0) {
+        let q = paneAt(cell+axis*side*(k+cells));
+        range = q.range;
+        // For each cell, from the pane itself and from how close the hit is.
+        let bend = facet(c,q,MISSED)/(alpha*f32(k+cells));
+        let near = max(0.0,facet(c,q,c.range)/(alpha*f32(k+cells))-bend)*c.range;
+        for (var i=1; i<=cells; i++) {
+          let tap = textureLoad(thinInput,cell+axis*side*(k+i),0);
+          if (tap.a<=0.0) { continue; }
+          let step = bend+near/tap.a;
+          let hit = vec4f(tap.rgb,1.0/tap.a);
+          let inner = max(covered,within((f32(k+i)-0.5)*step));
+          let outer = max(inner,within((f32(k+i)+0.5)*step));
+          sum += (inner-covered)*light+(outer-inner)*hit;
+          covered = outer;
+          light = mix(light,hit,1.0/f32(part));
+        }
+      }
+      if (cells<part) { break; }
+      k += part;
     }
     let rest = (1.0-covered)*covered;
     sum += rest*light;
