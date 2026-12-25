@@ -17,6 +17,7 @@ test("our own clients are the hosts in hosts/, less what the device lacks", () =
   assert.equal(phone.id, "ios");
   assert.ok(phone.capabilities.includes("input.buttons"));
   assert.ok(!phone.capabilities.includes("input.analog.left"));
+  assert.ok(phone.capabilities.includes("ui.html"));
   assert.equal(hostOf({ desktop: "windows" }).id, "windows-window");
   assert.equal(hostOf({ input: {} }).id, "android");
   assert.equal(hostOf({ host: contract }).id, "macos-widget");
@@ -62,6 +63,29 @@ test("near is only sent for while somebody listens, and dropped files are read w
   assert.deepEqual(sent.at(-1), { type: "widget", op: "read", id: 7 });
   event({ type: "widget", event: "file", id: 7 }, new Uint8Array([1, 2]).buffer);
   assert.equal((await read!).byteLength, 2);
+});
+
+test("a dropped file asked for twice is answered twice, and one that cannot be read says so", async () => {
+  const { ThreeRT, event } = page(contract);
+  let file: any;
+  ThreeRT.widget.on("drop", (files: any[]) => { file = files[0]; });
+  event({ type: "widget", event: "drop", files: [{ id: 8, name: "b.txt", size: 1 }] }, null);
+  const twice = Promise.all([file.arrayBuffer(), file.arrayBuffer()]);
+  for (const n of [1, 1]) event({ type: "widget", event: "file", id: 8 }, new Uint8Array(n).buffer);
+  assert.deepEqual((await twice).map((b: ArrayBuffer) => b.byteLength), [1, 1]);
+  const lost = file.arrayBuffer();
+  event({ type: "widget", event: "file", id: 8, error: "gone" }, null);
+  await assert.rejects(lost, /gone/);
+});
+
+test("a move tells where the screen is, and only another size or pin is a change", () => {
+  const { ThreeRT, event } = page(contract), changes: unknown[] = [];
+  ThreeRT.widget.on("change", (c: unknown) => changes.push(c));
+  event({ type: "widget", event: "state", scale: 1, pinned: false, screen: { left: -5, top: 0, right: 9, bottom: 9 } }, null);
+  assert.equal(ThreeRT.widget.screen.left, -5);
+  assert.deepEqual(changes, []);
+  event({ type: "widget", event: "state", scale: 2, pinned: false }, null);
+  assert.deepEqual(changes, [{ scale: 2, pinned: false }]);
 });
 
 test("a program and its page exchange messages, also before the page listens", () => {

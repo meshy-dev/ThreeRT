@@ -150,8 +150,8 @@
             "anyOf": [
               {
                 "type": "string",
-                "pattern": "^[^/\\\\:][^\\\\:]*\\.json$",
-                "description": "the path of a JSON Schema beside the contract"
+                "pattern": "^(?!\\.{0,2}/)(?!.*/\\.{0,2}/)[^\\\\:%?#]+\\.json$",
+                "description": "the path of a JSON Schema beside the contract or below it"
               },
               {
                 "type": "object"

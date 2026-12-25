@@ -24,6 +24,8 @@ export type Form = typeof FORMS[number];
 export const PLATFORMS = ["macos", "windows", "ios", "android", "linux", "web", "any"] as const;
 export const RENDERERS = ["webgpu", "hybrid"] as const;
 export type HostRenderer = typeof RENDERERS[number];
+/** What WebGPURenderer can do on every host (`rendererRequirements`, android/runtime/platform.ts); more depends on the device, and only "hybrid" has it. */
+export const WEBGPU_FEATURES = ["tsl", "compute", "custom-postfx", "native-scene"] as const;
 /** Width and height in CSS pixels. */
 export type Size = readonly [number, number];
 
@@ -89,7 +91,7 @@ export const HOST_SCHEMA: JsonSchema = {
       additionalProperties: {
         type: "object", additionalProperties: false, required: ["schema"],
         properties: {
-          schema: { anyOf: [{ type: "string", pattern: "^[^/\\\\:][^\\\\:]*\\.json$", description: "the path of a JSON Schema beside the contract" }, { type: "object" }] },
+          schema: { anyOf: [{ type: "string", pattern: "^(?!\\.{0,2}/)(?!.*/\\.{0,2}/)[^\\\\:%?#]+\\.json$", description: "the path of a JSON Schema beside the contract or below it" }, { type: "object" }] },
           in: { enum: ["project", "collection"] },
         },
       },

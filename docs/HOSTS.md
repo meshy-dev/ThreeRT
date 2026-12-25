@@ -35,7 +35,7 @@ The model is PocketJS's, with the same words for the same things:
 | Field | |
 | --- | --- |
 | `hosts` | The hosts it is made for, by id. Without it, every host whose contract fits. |
-| `viewport` | `{ "fixed": [w, h] }`: the page has one size in its own pixels, and the host scales it as a whole. `{ "dynamic": { "initial": [w, h], "min", "max" } }`: it lays itself out for the size it gets. Without it, the host's first size. |
+| `viewport` | `{ "fixed": [w, h] }`: the page has one size in its own pixels, and the host scales it as a whole. `{ "dynamic": { "initial": [w, h], "min", "max" } }`: it lays itself out for the size it gets, any size where `min` or `max` is left out. Without `viewport`, the host's first size. |
 | `requires` | It cannot run without these. |
 | `enhances` | It uses these where they are and does without elsewhere. Ask in the page: `ThreeRT.has("widget.menu")`. |
 
@@ -90,7 +90,11 @@ nothing else.
 - **`capabilities`**: ThreeRT's ids where the page sees what they promise, and ids of its own with a prefix of its own
   (`song.`). A project asks for either in the same way. `varies` lists what depends on the device or the person.
 - **`sections`**: fields the program adds to `threert.json`, each with a JSON Schema: a `song` in a project, a `playlist` in
-  a collection. `threert check --host` checks them. Projects of an embedded host need no `id`, `build` or `input`.
+  a collection. `threert check --host` checks them. Projects of an embedded host need no `id`, `build` or `input`. The schema
+  is a file beside the contract or below it, written with these keywords of JSON Schema: `type`, `const`, `enum`, `anyOf`,
+  `properties`, `required`, `additionalProperties`, `propertyNames`, `minProperties`, `items`, `minItems`, `maxItems`,
+  `uniqueItems`, `minLength`, `maxLength`, `pattern`, `minimum`, `maximum`, `exclusiveMinimum`, `$defs`, `$ref` to
+  `#/$defs/…`, and the ones that only describe. Another keyword is an error, not ignored.
 - `display.dynamicViewport` with `min` and `max`: pages of other sizes, which may change while they run.
 
 The schema of the contract itself is [threert-host-1.json](../contracts/schema/threert-host-1.json). A program for the Mac can
@@ -102,7 +106,8 @@ be built from the same parts as ThreeRT's widgets: [macos/Widget](../macos/Widge
 | Code | |
 | --- | --- |
 | `host.unlisted` | `hosts` does not name this one |
-| `renderer.unavailable` | the host has no renderer the project takes |
+| `renderer.unavailable` | the host has no renderer the project takes, or it lacks something in `rendererRequirements` |
+| `renderer.varies` | what the renderer has to do depends on the device (a note) |
 | `viewport.unhosted` | the host has no page of this size |
 | `capability.missing` | something in `requires` is not there |
 | `capability.varies` | it is there on some devices only (a note) |

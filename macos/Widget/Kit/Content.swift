@@ -16,6 +16,8 @@ func jsonObject(_ text: String) -> [String: Any]? { (try? JSONSerialization.json
 /// threert.host.json (docs/HOSTS.md).
 struct Contract {
     let id: String, platform: String, form: String, capabilities: [String]
+    /// What depends on the device or the person: the program says which of them are there (Page.Launch.present).
+    let varies: [String]
     /// The first of logicalViewports: the size of a page that does not name one.
     let size: CGSize
     let smallest: CGSize?, largest: CGSize?
@@ -29,6 +31,7 @@ struct Contract {
         self.size = CGSize(width: first[0], height: first[1])
         smallest = size(dynamic?["min"]); largest = size(dynamic?["max"])
         capabilities = raw["capabilities"] as? [String] ?? []
+        varies = raw["varies"] as? [String] ?? []
     }
     func has(_ capability: String) -> Bool { capabilities.contains(capability) }
 }
@@ -37,7 +40,7 @@ struct Contract {
 struct PageContent: Sendable {
     static let origin = "https://app.threert.local/"
     let folder: URL
-    /// More that the page may read, by its path from the site root. Called on a queue of its own.
+    /// More that the page may read, by its path from the site root, which never leads out of it. Called on a queue of its own.
     var more: (@Sendable (String) -> (Data, String)?)?
 
     init(_ folder: URL, more: (@Sendable (String) -> (Data, String)?)? = nil) { self.folder = folder.standardizedFileURL; self.more = more }
@@ -57,9 +60,12 @@ struct PageContent: Sendable {
     }
     /// The bytes behind an address, or nil. Never outside the folder.
     func file(_ address: String) -> (Data, String)? {
-        guard address.hasPrefix(Self.origin), let url = URL(string: address), let path = url.path.removingPercentEncoding else { return nil }
-        if let found = more?(String(path.dropFirst())) { return found }
-        let file = folder.appendingPathComponent(String(path.dropFirst())).standardizedFileURL.resolvingSymlinksInPath()
+        guard address.hasPrefix(Self.origin), let url = URL(string: address) else { return nil }
+        // (Already decoded: "50%25.png" is the file 50%.png.)
+        let path = String(url.path.dropFirst())
+        guard !path.split(separator: "/").contains("..") else { return nil }
+        if let found = more?(path) { return found }
+        let file = folder.appendingPathComponent(path).standardizedFileURL.resolvingSymlinksInPath()
         guard file.path.hasPrefix(folder.resolvingSymlinksInPath().path + "/"), let data = try? Data(contentsOf: file, options: .mappedIfSafe) else { return nil }
         return (data, Self.mime(file.pathExtension))
     }

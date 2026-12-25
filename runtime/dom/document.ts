@@ -14,6 +14,7 @@ import { installFullscreen } from './fullscreen.ts';
 import { installReflection, fullAddress } from './reflect.ts';
 import { installSheets } from './sheets.ts';
 import { ident } from 'css-tree/utils';
+import { windowCanvasElement } from './window-canvas.ts';
 const g=globalThis as any;
 const set=(o:any,k:string,d:{get?:(this:any)=>any;set?:(this:any,value:any)=>void;value?:any})=>Object.defineProperty(o,k,{configurable:true,...d});
 const rect=(x:number,y:number,width:number,height:number)=>({x,y,width,height,top:y,left:x,right:x+width,bottom:y+height});
@@ -514,7 +515,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
   // A renderer made without a canvas draws on the window's own. Put into the page it is an element like another: presses
   // reach it, and what it does not stop goes on to its parent.
   const stage=()=>primary??(!desktop&&windowCanvas?._ctx&&windowCanvas.parentNode?windowCanvas:undefined);
-  if(!desktop&&windowCanvas)windowCanvas._eventParent=()=>windowCanvas.parentNode??doc;
+  if(!desktop&&windowCanvas)windowCanvasElement(windowCanvas,doc);
   if(desktop)cp._eventParent=function(){return this.parentNode??(this===primary?doc:null);};
   function bindWindow(canvas:any){
     if(!(canvas instanceof cp.constructor)||canvas.ownerDocument!==doc)

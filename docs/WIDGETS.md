@@ -74,10 +74,10 @@ Behind other windows animation frames wait and timers go on.
 | --- | --- |
 | `shape(regions \| grid \| (x, y) => touch)` | Where the thing is |
 | `menu(items)` | Items for the right click, above size, pin and quit: `{ id, title, checked?, enabled?, items? }` or `"-"` |
-| `resize(width, height)` | Another size for a page with a `dynamic` viewport. The lower edge stays. |
+| `resize(width, height)` | Another size for a page with a `dynamic` viewport, within what the host has (48 × 48 to 1920 × 1200). The lower edge stays. |
 | `scale`, `setScale(value)` | Points on the screen for each of the page's pixels. The person has it in the menu. |
 | `pinned`, `pin(on)` | Above other windows and on every Space |
-| `moveBy(x, y)`, `screen` | For things that walk: `screen` is the visible screen in the page's pixels |
+| `moveBy(x, y)`, `screen` | For things that walk, in steps as small as they like: `screen` is the visible screen in the page's pixels |
 | `pickUp()` | During a press on a `press` place: from here on it moves the thing |
 | `frameRate(fps)` | While it asks for frames; 0 is the display's |
 | `hovered`, `close()` | |
@@ -89,7 +89,7 @@ Behind other windows animation frames wait and timers go on.
 | `hover` | true, false: the pointer came onto the thing or left it |
 | `near` | `{ x, y }`: the pointer moved, anywhere on the screen. For eyes that follow it. |
 | `drag` | true, false: picked up, put down |
-| `over`, `drop` | Files held over it; the files: `{ name, size, arrayBuffer() }` |
+| `over`, `drop` | Files held over it; the files: `{ name, size, arrayBuffer() }`, readable until the next drop |
 | `menu` | An item's `id` |
 | `change` | `{ scale, pinned }` |
 

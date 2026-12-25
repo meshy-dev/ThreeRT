@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { CAPABILITIES, CAPABILITY_RE, unknownCapabilities } from "../capabilities.ts";
-import { fits, HOST_SCHEMA, validateHost, type HostContract } from "../host.ts";
+import { fits, HOST_SCHEMA, validateHost, WEBGPU_FEATURES, type HostContract } from "../host.ts";
 import { validateCollection, validateHostFields } from "../project.ts";
 import { parseRef, placeOf, readRef, within, writeRef, type Ref } from "../ref.ts";
 import { resolve, type Resolvable } from "../resolve.ts";
-import { checkSchema, sentence, type JsonSchema } from "../schema.ts";
+import { checkSchema, sentence, unknownKeywords, type JsonSchema } from "../schema.ts";
 import { KNOWN_FIELDS, validateManifestSchema } from "../../android/catalog/manifest.ts";
 import { CAPABILITIES as INPUT } from "../../android/catalog/capabilities.ts";
 
@@ -54,7 +54,8 @@ test("a host contract is refused for ids, sizes and sections that cannot be", ()
   assert.match(bad({ varies: ["song.clock"] }), /both capabilities and varies/);
   assert.match(bad({ capabilities: ["input.touch.auxiliary"] }), /needs display\.auxiliary/);
   assert.match(bad({ sections: { input: { schema: {} } } }), /sections\.input is a field/);
-  assert.match(bad({ sections: { song: { schema: "../../secret.txt" } } }), /schema must be the path/);
+  for (const path of ["../../secret.txt", "../secret.json", "a/../../x.json", "./x.json", "a//x.json", "/x.json", "a/%2e%2e/x.json", "C:/x.json", "a\\x.json", "x.json?y=.json"]) assert.match(bad({ sections: { song: { schema: path } } }), /schema must be the path/, path);
+  for (const path of ["song.json", "schema/song.json", "schema/v1.2/a..b.json", ".schema/song.json"]) assert.equal(bad({ sections: { song: { schema: path } } }), "", path);
   assert.match(bad({ display: { logicalViewports: [[10, 10]], dynamicViewport: { min: [20, 20], max: [40, 40] } } }), /outside dynamicViewport/);
   assert.match(bad({ form: "kiosk" as never }), /form must be one of/);
   assert.match(bad({ colour: "red" } as never), /colour is not a known field/);
@@ -70,7 +71,7 @@ test("a project resolves to a plan, or to every reason why not", () => {
   // All of them at once, each with its code and place.
   const no = resolve({ hosts: ["macos-widget"], viewport: { fixed: [420, 560] }, requires: ["widget.shape", "song.clock"] }, host("ios"));
   assert.ok(!no.ok);
-  assert.deepEqual(no.diagnostics.map(d => [d.code, d.path]), [["host.unlisted", "/hosts"], ["capability.unavailable", "/requires/0"], ["capability.unknown", "/requires/1"], ["viewport.unhosted", "/viewport/fixed"]]);
+  assert.deepEqual(no.diagnostics.map(d => [d.code, d.path]), [["host.unlisted", "/hosts"], ["capability.missing", "/requires/0"], ["capability.unknown", "/requires/1"], ["viewport.unhosted", "/viewport/fixed"]]);
 });
 
 test("ray tracing falls back to raster, sizes to the nearest one, and what depends on the device is said", () => {
@@ -86,11 +87,35 @@ test("ray tracing falls back to raster, sizes to the nearest one, and what depen
   assert.deepEqual(codes({ input: { keyboard: { needs: ["input.pointer"] } } }, host("macos-widget")), []);
 });
 
+test("a dynamic page takes any size it does not limit, and gets one the host has", () => {
+  const both: HostContract = { ...host("macos-widget"), display: { logicalViewports: [[480, 480], [2500, 1500]], dynamicViewport: { min: [48, 48], max: [1920, 1200] } } };
+  const sized = (dynamic: object, h: HostContract) => { const r = resolve({ viewport: { dynamic } } as Resolvable, h); return r.ok ? r.plan.viewport : r.diagnostics[0].message; };
+  assert.deepEqual(sized({ initial: [300, 200] }, host("macos-widget")), { size: [300, 200], fixed: false, min: [48, 48], max: [1920, 1200] });
+  assert.deepEqual(sized({ initial: [300, 200], min: [200, 200] }, host("macos-widget")), { size: [300, 200], fixed: false, min: [200, 200], max: [1920, 1200] });
+  assert.deepEqual(sized({ initial: [300, 200] }, host("macos-window")), { size: [960, 540], fixed: true, min: [960, 540], max: [960, 540] });
+  assert.equal(sized({ initial: [300, 200], max: [400, 400] }, host("macos-window")), "macos-window has no size from 1 × 1 to 400 × 400");
+  // One of the host's fixed sizes, outside its range.
+  assert.deepEqual(sized({ initial: [2500, 1500] }, both), { size: [2500, 1500], fixed: true, min: [2500, 1500], max: [2500, 1500] });
+  assert.deepEqual(sized({ initial: [2400, 1400], min: [2000, 1300], max: [3000, 2000] }, both), { size: [2500, 1500], fixed: true, min: [2500, 1500], max: [2500, 1500] });
+});
+
+test("what the renderer has to do is asked of the host", () => {
+  const rays = { requiredFeatures: ["tsl", "hw-rt"] };
+  assert.deepEqual(codes({ rendererRequirements: rays }, host("macos-widget")), ["renderer.unavailable"]);
+  assert.deepEqual(codes({ renderer: rays }, host("macos-widget")), ["renderer.unavailable"]);
+  assert.deepEqual(codes({ rendererRequirements: rays }, host("macos-window")), ["renderer.varies"]);
+  assert.deepEqual(codes({ rendererRequirements: { requiredFeatures: ["compute"] } }, host("macos-widget")), []);
+  assert.deepEqual(codes({ rendererRequirements: { paradigm: "path-tracing", fallback: "throw" } }, host("macos-window")), ["renderer.unavailable"]);
+  assert.deepEqual(codes({ rendererRequirements: { paradigm: "path-tracing" } }, host("macos-window")), []);
+  const said = /features: ?\[([^[\]]*?),? ?\.\.\./.exec(read("android/runtime/platform.ts"))![1];
+  assert.deepEqual([...said.matchAll(/['"]([\w-]+)['"]/g)].map(m => m[1]), [...WEBGPU_FEATURES]);
+});
+
 test("a host with sections takes the projects that bring one", () => {
   const song = { title: "Night Drive" };
   assert.deepEqual(codes({}, player), ["section.missing"]);
   assert.deepEqual(codes({ song: { ...song, bpm: 3 } } as Resolvable, player), ["section.invalid"]);
-  assert.deepEqual(codes({ hosts: ["song-player"], requires: ["song.clock"], enhances: ["song.words", "song.smell"], song } as Resolvable, player), ["capability.missing"]);
+  assert.deepEqual(codes({ hosts: ["song-player"], requires: ["song.clock"], enhances: ["song.words", "song.smell"], song } as Resolvable, player), ["capability.unavailable"]);
   const manifest = { name: "Night Drive", entry: "theme.js", hosts: ["song-player"], requires: ["song.clock"], song };
   assert.deepEqual(validateManifestSchema(manifest, { embedded: true, sections: ["song"] }), []);
   // Alone it is not an app, and nobody has said what `song` is.
@@ -136,5 +161,7 @@ test("the schema check names the place and refuses keywords it does not know", (
   assert.deepEqual(checkSchema({ list: [1, 0, "x"], other: 1 }, schema).map(sentence), ["list[1] must be more than 0", "list[2] must be a number", "other is not a known field"]);
   assert.deepEqual(checkSchema({ either: { a: 1.5 } }, schema).map(sentence), ["either.a must be an integer"]);
   assert.throws(() => checkSchema(1, { oneOf: [] } as JsonSchema), /oneOf/);
+  assert.deepEqual(unknownKeywords(schema), []);
+  assert.deepEqual(unknownKeywords({ properties: { oneOf: { type: "string" }, a: { items: { oneOf: [] } } }, $ref: "other.json" }).map(p => p.path), ["/properties/a/items/oneOf", "/$ref"]);
   assert.ok(fits([480, 480], host("macos-widget")) && !fits([10, 10], host("macos-widget")));
 });

@@ -65,6 +65,8 @@ final class Page: NSObject {
         var contract: Contract
         /// More for `boot.host`: "widget" (Widget.swift), "messages" for ThreeRT.host.post and onMessage.
         var host: [String: Any] = [:]
+        /// Of what the contract says `varies`: what is there now.
+        var present: [String] = []
         /// Where localStorage is kept, and under what name. nil: nowhere.
         var saves: (folder: URL, name: String)?
         var diagnostic = false
@@ -151,9 +153,9 @@ final class Page: NSObject {
                 guard let text = try? String(contentsOf: launch.scripts.appendingPathComponent(name), encoding: .utf8) else { throw Failure("\(name) is missing") }
                 return text
             }
-            let contract = launch.contract, inputs = contract.capabilities.filter { $0.hasPrefix("input.") }
+            let contract = launch.contract, here = contract.capabilities + contract.varies.filter(launch.present.contains), inputs = here.filter { $0.hasPrefix("input.") }
             var host = launch.host
-            host["id"] = contract.id; host["platform"] = contract.platform; host["form"] = contract.form; host["capabilities"] = contract.capabilities
+            host["id"] = contract.id; host["platform"] = contract.platform; host["form"] = contract.form; host["capabilities"] = here
             var boot: [String: Any] = [
                 "game": try launch.content.game(launch.title), "url": PageContent.origin + "index.html", "title": launch.title, "host": host,
                 "desktop": "macos", "platform": "macos", "clear": contract.has("display.clear"), "demand": contract.has("frame.demand"),

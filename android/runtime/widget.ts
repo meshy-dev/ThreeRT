@@ -1,7 +1,7 @@
 // ThreeRT.widget: a page that is a thing on the desktop, without a window around it (docs/WIDGETS.md).
 //
 // Events from the host (macos/Widget/Kit): {type:"widget", event, …}
-//   state   scale, pinned, screen    after a change, the page's or the person's
+//   state   scale, pinned, screen    after a change, the page's or the person's, and after a move
 //   hover   value                    the pointer came onto the thing or left it
 //   near    x, y                     the pointer's place in the page's pixels, inside or out ("near" is listened to)
 //   ask     x, y                     what the thing is there; answered before the call returns ({op:"answer"})
@@ -10,7 +10,7 @@
 //   drop    files                    [{id, name, size}]
 //   file    id, error?  (+ bytes)    a dropped file that was asked for
 //   menu    id
-// Messages to the host: {type:"widget", op, …}, sent below.
+// Messages to the host: {type:"widget", op, …}, sent below. It does what its contract says and leaves the rest.
 import type { HostInfo } from '../../runtime/js/core/capabilities.ts';
 
 /** What a press does there: nothing (it is the desktop's), move the thing, reach the page, or also need the keyboard. */
@@ -45,7 +45,8 @@ export function installWidget(state: any, host: HostInfo, post: (message: object
   const send = (op: string, more: object = {}) => post({ type: 'widget', op, ...more });
   const heard = new Map<Event, Set<(value: any) => void>>();
   const tell = (event: Event, value: unknown) => { for (const f of [...heard.get(event) ?? []]) f(value); };
-  const files = new Map<number, { yes(data: ArrayBuffer): void; no(e: Error): void }>();
+  /** Who waits for a file's bytes: every read is answered once, in order. */
+  const files = new Map<number, { yes(data: ArrayBuffer): void; no(e: Error): void }[]>();
   let scale = +state.scale || 1, pinned = !!state.pinned, screen = state.screen ?? null, hovered = false;
   let ask: ((x: number, y: number) => Touch | boolean | null | undefined) | undefined, last = '';
 
@@ -96,10 +97,13 @@ export function installWidget(state: any, host: HostInfo, post: (message: object
     api,
     event(e: any, data: ArrayBuffer | null) {
       switch (e.event) {
-        case 'state':
+        case 'state': {
+          // (Also after a move, for `screen`.)
+          const was = scale + ' ' + pinned;
           scale = +e.scale || scale; pinned = !!e.pinned; screen = e.screen ?? screen;
-          tell('change', { scale, pinned });
+          if (scale + ' ' + pinned !== was) tell('change', { scale, pinned });
           break;
+        }
         case 'ask': {
           const answer = ask?.(e.x, e.y), touch = answer === true ? 'press' : answer || 'none';
           send('answer', { value: Math.max(0, TOUCH.indexOf(touch as Touch)) });
@@ -112,11 +116,11 @@ export function installWidget(state: any, host: HostInfo, post: (message: object
         case 'menu': tell('menu', e.id); break;
         case 'drop':
           tell('drop', e.files.map((f: { id: number; name: string; size: number }) => ({ name: f.name, size: f.size,
-            arrayBuffer: () => new Promise<ArrayBuffer>((yes, no) => { files.set(f.id, { yes, no }); send('read', { id: f.id }); }) })));
+            arrayBuffer: () => new Promise<ArrayBuffer>((yes, no) => { files.set(f.id, [...files.get(f.id) ?? [], { yes, no }]); send('read', { id: f.id }); }) })));
           break;
         case 'file': {
-          const waiting = files.get(e.id);
-          files.delete(e.id);
+          const waiting = files.get(e.id)?.shift();
+          if (!files.get(e.id)?.length) files.delete(e.id);
           if (e.error || !data) waiting?.no(Error(e.error ?? 'The file cannot be read')); else waiting?.yes(data);
           break;
         }

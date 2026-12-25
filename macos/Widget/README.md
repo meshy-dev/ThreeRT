@@ -39,6 +39,8 @@ widget.page.post(["time": 12.5])                                                
 ```
 
 `PageContent(folder, more:)` serves files to the page that are not in its package. The page reaches nothing else: no network, no
-files, no other API of the program.
+files, no other API of the program. `ThreeRT.widget` does what your contract lists: without `widget.move` a page cannot move
+the thing, without `widget.near` it does not learn where the pointer goes, and `close()` quits only a program of the form
+`widget`. What the contract says `varies`, name in `Page.Launch.present` when it is there.
 
 There is one page in a process.

@@ -5,7 +5,7 @@
 //           the page's), 2 the page's, 3 the page's with text (a click there gives the panel the keyboard)
 //   focus   a click leaves what the person was doing as it is; only a text field takes the keyboard
 //   menu    a right click: the page's items, the program's, size, pin, quit
-// Place, size and pin are kept.
+// The page gets what the contract of its host says and no more: another request does nothing. Place, size and pin are kept.
 import AppKit
 
 @MainActor
@@ -46,7 +46,7 @@ final class Widget: NSObject, NSWindowDelegate {
     private let contract: Contract, keep: URL, live: Bool
     private var cells: [UInt8] = [], columns = 0, rows = 0, asks = false, answer: UInt8 = 0, asked = 0.0
     private var over = false, cursor = NSPoint(x: -1, y: -1), stale = true, near = false
-    private var pageItems: [Any] = [], dropped: [Int: URL] = [:], monitors: [Any] = [], observers: [(NotificationCenter, NSObjectProtocol)] = []
+    private var pageItems: [Any] = [], dropped: [Int: URL] = [:], drops = 0, monitors: [Any] = [], observers: [(NotificationCenter, NSObjectProtocol)] = []
 
     /// `keep`: the file with its place and size. `fixed`: the page keeps its size.
     init(name: String, contract: Contract, keep: URL, size: CGSize, scale: CGFloat = 1, fixed: Bool = true) {
@@ -93,14 +93,14 @@ final class Widget: NSObject, NSWindowDelegate {
         view.canvas = canvas
         view.addSubview(canvas)
         var launch = launch
-        launch.host["widget"] = state
+        if contract.form == "widget" || contract.capabilities.contains(where: { $0.hasPrefix("widget.") }) { launch.host["widget"] = state }
         page.open(launch, on: canvas)
         window.contentView = view
         window.initialFirstResponder = canvas
         window.orderFrontRegardless()
         fit()
     }
-    func close() { page.close(); keepPlace() }
+    func close() { standing?.invalidate(); page.close(); keepPlace() }
     fileprivate func fit() { page.fit(size, scale: scale, backing: window.backingScaleFactor) }
 
     private func show() {
@@ -171,6 +171,19 @@ final class Widget: NSObject, NSWindowDelegate {
         tell("state", state)
         onChange?()
     }
+    /// By the page's own steps, many a second and smaller than a point, so what a window's whole points leave over is
+    /// carried on, and the place is kept once it stands.
+    private var walking: (at: NSPoint, exact: NSPoint)?, standing: Timer?
+    private func walk(_ x: CGFloat, _ y: CGFloat) {
+        guard x.isFinite, y.isFinite else { return }
+        let from = walking.flatMap { $0.at == window.frame.origin ? $0.exact : nil } ?? window.frame.origin, to = NSPoint(x: from.x + x, y: from.y + y)
+        window.setFrameOrigin(NSPoint(x: to.x.rounded(), y: to.y.rounded()))
+        walking = (window.frame.origin, to)
+        stale = true
+        tell("state", state)
+        standing?.invalidate()
+        standing = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: false) { [weak self] _ in MainActor.assumeIsolated { self?.keepPlace(); self?.onChange?() } }
+    }
     private func keepPlace() {
         let k = Kept(x: foot.x, y: foot.y, scale: scale, pinned: pinned)
         try? JSONEncoder().encode(k).write(to: keep, options: .atomic)
@@ -179,9 +192,25 @@ final class Widget: NSObject, NSWindowDelegate {
 
     // ---- What the page asks
 
+    /// What each request needs. Quitting is for a program that is nothing but the thing.
+    private func may(_ op: String) -> Bool {
+        switch op {
+        case "shape", "answer": contract.has("widget.shape")
+        case "resize": contract.has("display.viewport.live")
+        case "scale": contract.has("widget.scale")
+        case "pin": contract.has("widget.level")
+        case "move", "pickup": contract.has("widget.move")
+        case "menu": contract.has("widget.menu")
+        case "near": contract.has("widget.near")
+        case "read": contract.has("widget.drop")
+        case "close": contract.form == "widget"
+        default: true
+        }
+    }
     private func message(_ m: [String: Any]) {
+        guard let op = m["op"] as? String, may(op) else { return }
         func number(_ key: String) -> CGFloat { CGFloat((m[key] as? NSNumber)?.doubleValue ?? 0) }
-        switch m["op"] as? String {
+        switch op {
         case "answer": answer = UInt8(clamping: (m["value"] as? NSNumber)?.intValue ?? 0)
         case "shape":
             asks = m["ask"] as? Bool ?? false
@@ -195,14 +224,14 @@ final class Widget: NSObject, NSWindowDelegate {
         case "scale": rescale(number("value"))
         case "pin": pin(m["value"] as? Bool ?? true)
         case "move":
-            window.setFrameOrigin(NSPoint(x: window.frame.minX + number("x") * scale, y: window.frame.minY - number("y") * scale))
-            changed()
+            walk(number("x") * scale, -number("y") * scale)
         case "pickup": if NSEvent.pressedMouseButtons & 1 != 0 || Hooks.pressing { carry() }
         case "menu": pageItems = m["items"] as? [Any] ?? []
         case "rate": page.rate = Float(min(max(number("value"), 0), 240))
         case "near": near = m["value"] as? Bool ?? false; stale = true; track()
         case "read":
-            guard let id = m["id"] as? Int, let url = dropped.removeValue(forKey: id) else { return }
+            guard let id = m["id"] as? Int else { return }
+            guard let url = dropped[id] else { return tell("file", ["id": id, "error": "This file was dropped before the last ones"]) }
             DispatchQueue.global(qos: .userInitiated).async {
                 let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0, data = size <= 1 << 28 ? try? Data(contentsOf: url) : nil
                 DispatchQueue.main.async { MainActor.assumeIsolated {
@@ -379,8 +408,11 @@ final class Widget: NSObject, NSWindowDelegate {
     func drop(_ urls: [URL]) {
         if let onDrop { return onDrop(urls) }
         var files: [[String: Any]] = []
+        // The files of a drop can be read until the next one, as often as the page likes.
+        dropped = [:]
         for url in urls {
-            let id = (dropped.keys.max() ?? 0) + 1
+            drops += 1
+            let id = drops
             dropped[id] = url
             files.append(["id": id, "name": url.lastPathComponent, "size": (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0])
         }

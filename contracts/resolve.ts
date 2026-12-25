@@ -6,13 +6,13 @@
 // one a player gets is asked again on the device, with what is connected to it
 // then (android/catalog/capabilities.ts, admit).
 import { unknownCapabilities, type CapabilityId } from "./capabilities.ts";
-import { fits, type Form, type HostContract, type HostRenderer, type Size } from "./host.ts";
+import { fits, WEBGPU_FEATURES, type Form, type HostContract, type HostRenderer, type Size } from "./host.ts";
 import type { HostFields } from "./project.ts";
 import { checkSchema, sentence, type JsonSchema } from "./schema.ts";
 
 export type Code =
-  | "host.unlisted" | "renderer.unavailable" | "viewport.unhosted"
-  | "capability.unknown" | "capability.unavailable" | "capability.varies" | "capability.missing"
+  | "host.unlisted" | "renderer.unavailable" | "renderer.varies" | "viewport.unhosted"
+  | "capability.unknown" | "capability.missing" | "capability.varies" | "capability.unavailable"
   | "input.unavailable" | "input.varies"
   | "section.missing" | "section.invalid";
 
@@ -39,7 +39,10 @@ export interface Plan {
 }
 export type Resolution = { ok: true; plan: Plan } | { ok: false; diagnostics: Diagnostic[] };
 
-export interface Resolvable extends HostFields { renderer?: unknown; input?: unknown }
+export interface Resolvable extends HostFields { renderer?: unknown; rendererRequirements?: unknown; input?: unknown }
+
+const SMALLEST: Size = [1, 1], LARGEST: Size = [16384, 16384];
+const larger = (a: Size, b: Size): Size => [Math.max(a[0], b[0]), Math.max(a[1], b[1])], smaller = (a: Size, b: Size): Size => [Math.min(a[0], b[0]), Math.min(a[1], b[1])];
 
 /** `sections`: the host's schemas, read (a contract may name them by path). */
 export function resolve(m: Resolvable, h: HostContract, sections: Record<string, JsonSchema> = {}): Resolution {
@@ -53,6 +56,14 @@ export function resolve(m: Resolvable, h: HostContract, sections: Record<string,
   if (!h.renderers.includes(wanted) && !(wanted === "hybrid" && h.renderers.includes("webgpu"))) {
     say("error", "renderer.unavailable", "/renderer", `${h.id} has ${h.renderers.join(", ")}, not ${wanted}`);
   }
+  // What the renderer has to be able to do (RendererPreference, docs/CAPABILITIES.md) is matched again on the device.
+  const short = typeof m.renderer === "object" && m.renderer !== null, needs = (short ? m.renderer : m.rendererRequirements) as { requiredFeatures?: unknown; paradigm?: unknown; prefer?: unknown; fallback?: unknown } | undefined;
+  if (needs) {
+    const at = short ? "/renderer" : "/rendererRequirements", more = (Array.isArray(needs.requiredFeatures) ? needs.requiredFeatures : []).filter(f => !(WEBGPU_FEATURES as readonly unknown[]).includes(f));
+    if (more.length && h.renderers.includes("hybrid")) say("note", "renderer.varies", at + "/requiredFeatures", `${more.join(" and ")} ${more.length > 1 ? "depend" : "depends"} on the device`);
+    else if (more.length) say("error", "renderer.unavailable", at + "/requiredFeatures", `the renderer of ${h.id} has no ${more.join(" and no ")}`);
+    if (needs.fallback === "throw" && (needs.paradigm === "path-tracing" || Array.isArray(needs.prefer) && needs.prefer.length > 0 && !needs.prefer.includes("webgpu"))) say("error", "renderer.unavailable", at, `${h.id} draws with webgpu, and the project takes nothing in place of what it prefers`);
+  }
 
   const requires = m.requires ?? [], enhances = m.enhances ?? [];
   const here = new Set<string>(h.capabilities), some = new Set<string>(h.varies ?? []);
@@ -62,12 +73,12 @@ export function resolve(m: Resolvable, h: HostContract, sections: Record<string,
     if (here.has(id)) return;
     if (some.has(id)) say("note", "capability.varies", at, `${id} depends on the device or the person`);
     else if (strange.has(id)) say("error", "capability.unknown", at, `${id} is known neither to ThreeRT nor to ${h.id}`);
-    else say("error", "capability.unavailable", at, `${h.id} has no ${id}`);
+    else say("error", "capability.missing", at, `${h.id} has no ${id}`);
   });
   enhances.forEach((id, i) => {
     const at = `/enhances/${i}`;
     if (here.has(id) || some.has(id)) return;
-    say("note", "capability.missing", at, strange.has(id) ? `${id} is known neither to ThreeRT nor to ${h.id}` : `${h.id} has no ${id}`);
+    say("note", "capability.unavailable", at, strange.has(id) ? `${id} is known neither to ThreeRT nor to ${h.id}` : `${h.id} has no ${id}`);
   });
 
   const ways = Object.entries((m.input ?? {}) as Record<string, { needs?: string[] } | undefined>).flatMap(([scheme, way]) => Array.isArray(way?.needs) ? [{ scheme, needs: way.needs }] : []);
@@ -83,12 +94,15 @@ export function resolve(m: Resolvable, h: HostContract, sections: Record<string,
     size = min = max = v.fixed;
     if (!fits(size, h)) say("error", "viewport.unhosted", "/viewport/fixed", `${h.id} cannot show ${size.join(" × ")}`);
   } else if (v) {
-    const d = v.dynamic, low = d.min ?? d.initial, high = d.max ?? d.initial, clip = (s: Size): Size => range ? [Math.min(Math.max(s[0], range.min[0]), range.max[0]), Math.min(Math.max(s[1], range.min[1]), range.max[1])] : s;
-    // It takes any size of its range: the nearest one the host has.
-    size = fits(d.initial, h) ? d.initial : range ? clip(d.initial) : h.display.logicalViewports.find(s => s.every((n, i) => n >= low[i] && n <= high[i])) ?? d.initial;
-    if (!fits(size, h) || size.some((n, i) => n < low[i] || n > high[i])) say("error", "viewport.unhosted", "/viewport/dynamic", `${h.id} has no size from ${low.join(" × ")} to ${high.join(" × ")}`);
-    min = range ? [Math.max(low[0], range.min[0]), Math.max(low[1], range.min[1])] : size;
-    max = range ? [Math.min(high[0], range.max[0]), Math.min(high[1], range.max[1])] : size;
+    // It takes any size of its range, without a limit where it names none: `initial` if the host has that, else the
+    // nearest one of the host's own range, else the first of its fixed sizes that fits.
+    const d = v.dynamic, low = d.min ?? SMALLEST, high = d.max ?? LARGEST, inside = (s: Size) => s.every((n, i) => n >= low[i] && n <= high[i]);
+    const from = range && larger(low, range.min), to = range && smaller(high, range.max), both = !!from && !!to && from[0] <= to[0] && from[1] <= to[1];
+    const live = both && from[0] <= d.initial[0] && from[1] <= d.initial[1] && d.initial[0] <= to[0] && d.initial[1] <= to[1];
+    const fixed = live ? undefined : fits(d.initial, h) ? d.initial : both ? undefined : h.display.logicalViewports.find(inside);
+    if (fixed) size = min = max = fixed;
+    else if (both) { size = smaller(larger(d.initial, from), to); min = from; max = to; }
+    else say("error", "viewport.unhosted", "/viewport/dynamic", `${h.id} has no size from ${low.join(" × ")} to ${high.join(" × ")}`);
   }
 
   const mine = Object.entries(h.sections ?? {}).filter(([, s]) => (s.in ?? "project") === "project").map(([name]) => name);

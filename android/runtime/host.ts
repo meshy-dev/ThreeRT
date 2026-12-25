@@ -15,7 +15,8 @@ export function hostOf(boot:any):HostInfo{
     return {id,platform,form,capabilities};
   }
   const contract:Contract=boot?.desktop==='macos'?mac:boot?.desktop==='windows'?windows:boot?.platform==='ios'?ios:android;
-  const here:string[]=boot?.input?.capabilities??[];
+  // Their pages always have a document whose HTML is drawn (dom.ts).
+  const here:string[]=['ui.html',...boot?.input?.capabilities??[]];
   return {id:contract.id,platform:contract.platform as HostInfo['platform'],form:contract.form as HostInfo['form'],
     capabilities:[...contract.capabilities,...(contract.varies??[]).filter(id=>here.includes(id))]};
 }
@@ -40,7 +41,11 @@ export function installHost(g:any,boot:any,post:(message:object)=>void){
   if(widget)Object.defineProperty(api,'widget',{value:widget.api,configurable:true});
   return (event:any,data:ArrayBuffer|null):boolean=>{
     if(event.type==='host'){
-      if(!heard.size)early.push([event.value,data]);
+      if(!heard.size){
+        early.push([event.value,data]);
+        // (A page that never listens keeps the newest.)
+        if(early.length>256)early.shift();
+      }
       else for(const f of [...heard])f(event.value,data);
       return true;
     }

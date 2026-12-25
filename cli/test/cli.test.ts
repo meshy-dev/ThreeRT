@@ -12,6 +12,7 @@ import { init, titleOf, idOf } from "../src/init.ts";
 import { parseArgs } from "../threert.ts";
 import { desktopArgs } from "../src/desktop.ts";
 import { packageProject } from "../src/package.ts";
+import { fileName } from "../src/macos.ts";
 
 test("desktop markup resolves relative to the project and still needs an application", () => {
   const root = project({ "src/main.ts": "", "ui/page.html": "" });
@@ -364,4 +365,8 @@ test("downloadable projects carry their controls, guide and deck together with t
     assert.deepEqual(result.controls, "controls" in profile ? profile.controls : undefined);
     assert.doesNotMatch(readFileSync(join(out, "game.js"), "utf8"), /__pad/);
   }
+});
+
+test("a Mac app's name is one file in the folder it is built to", () => {
+  assert.deepEqual(["Desk Clock", "../../x", "..", "a/b:c", "/", "Café №5"].map(fileName), ["Desk Clock", "x", "App", "a b c", "App", "Café №5"]);
 });

@@ -28,6 +28,32 @@ test("append and prepend put the window's canvas into the page, not its name", (
   }
 });
 
+test("the window's canvas answers what a page asks the target of a press", () => {
+  const { dom, doc, canvas, messages } = page('<div id="app" class="game"><p class="ui">one</p></div>');
+  canvas.setAttribute("data-a", "1"); // before it is in the page
+  doc.getElementById("app").append(canvas);
+  canvas.id = "view"; canvas.className = "big"; canvas.classList.add("dark");
+  let target: any;
+  doc.addEventListener("pointerdown", (e: any) => { target = e.target; });
+  dom.input({ type: "touch", phase: "down", id: 0, x: 20, y: 30, pointerType: "mouse" });
+  assert.equal(target, canvas);
+  assert.deepEqual([target.tagName, target.nodeName, target.localName], ["CANVAS", "CANVAS", "canvas"]);
+  assert.equal(target.closest(".ui"), null);
+  assert.equal(target.closest("canvas"), canvas);
+  assert.equal(target.closest("#app"), doc.getElementById("app"));
+  assert.equal(target.matches("#app > canvas#view.big.dark[data-a='1']"), true);
+  assert.equal(target.matches("button, a, input"), false);
+  assert.equal(target.parentElement, doc.getElementById("app"));
+  assert.ok(doc.body.contains(target) && target.contains(target) && !target.contains(doc.body));
+  assert.deepEqual([target.className, target.classList.contains("big"), target.dataset.a, target.hasAttribute("id"), target.getAttribute("nothing")], ["big dark", true, "1", true, null]);
+  assert.deepEqual([target.children.length, target.querySelector("*"), target.textContent], [0, null, ""]);
+  assert.equal(doc.elementFromPoint(20, 30), canvas);
+  // It stays outside of what is drawn as HTML.
+  dom.flush(1e6);
+  assert.ok(messages.every(m => !/canvas/.test(m.body ?? "")));
+  assert.equal(doc.querySelectorAll("canvas").length, 0);
+});
+
 test("a press reaches the window's canvas once it is in the page, and goes on to its parents", () => {
   const { dom, doc, canvas } = page(), got: string[] = [];
   const press = () => { for (const phase of ["down", "up"]) dom.input({ type: "touch", phase, id: 0, x: 20, y: 30, pointerType: "mouse" }); };

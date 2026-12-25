@@ -80,13 +80,16 @@ export interface MacApp {
   identity?: string;
 }
 
+/** A project's name as the name of one file in one folder. */
+export const fileName = (name: string) => name.replace(/[/\\:\u0000-\u001f]+/g, " ").replace(/^[\s.]+/, "").trim() || "App";
+
 /** Compiles the program and puts its app together. Returns its path. */
 export function macApp(a: MacApp): string {
-  const app = join(a.out, `${a.name}.app`), contents = join(app, "Contents"), executable = a.name.replace(/[^A-Za-z0-9]/g, "") || "App";
+  const app = join(a.out, `${fileName(a.name)}.app`), contents = join(app, "Contents"), executable = a.name.replace(/[^A-Za-z0-9]/g, "") || "App";
   rmSync(app, { recursive: true, force: true });
   for (const dir of ["MacOS", "Resources"]) mkdirSync(join(contents, dir), { recursive: true });
   const kit = readdirSync(KIT).filter(f => f.endsWith(".swift")).map(f => join(KIT, f));
-  run("the program", "xcrun", ["swiftc", ...(a.draft ? ["-Onone", "-whole-module-optimization", "-num-threads", `${Math.min(8, availableParallelism())}`] : ["-O", "-whole-module-optimization"]), "-swift-version", "5", "-parse-as-library", "-enable-bare-slash-regex", "-module-name", executable, "-target", `arm64-apple-macos${MINIMUM}`,
+  run("the program", "xcrun", ["swiftc", ...(a.draft ? ["-Onone", "-whole-module-optimization", "-num-threads", `${Math.min(8, availableParallelism())}`] : ["-O", "-whole-module-optimization"]), "-swift-version", "5", "-parse-as-library", "-enable-bare-slash-regex", "-module-name", `App${executable}`, "-target", `arm64-apple-macos${MINIMUM}`,
     "-import-objc-header", join(REPO, "ios/Shell/threert.h"), ...kit, ...a.sources, a.library,
     ...[...new Set([...FRAMEWORKS, ...a.frameworks ?? []])].flatMap(f => ["-framework", f]), "-lc++", "-liconv", "-lresolv", "-lcompression", "-Xlinker", "-dead_strip", "-o", join(contents, "MacOS", executable)]);
   for (const [name, from] of Object.entries(a.resources)) cpSync(from, join(contents, "Resources", name), { recursive: true });

@@ -4,10 +4,10 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve as absolute } from "node:path";
 import { KNOWN_FIELDS } from "../../android/catalog/manifest.ts";
 import { HOST_FILE, validateHost, type HostContract } from "../../contracts/host.ts";
-import { isCollection, validateCollection, type Collection } from "../../contracts/project.ts";
+import { isCollection, validateCollection, validateHostFields, type Collection } from "../../contracts/project.ts";
 import { parseRef } from "../../contracts/ref.ts";
 import { checkSections, explain, resolve, type Resolution } from "../../contracts/resolve.ts";
-import { sentence, type JsonSchema } from "../../contracts/schema.ts";
+import { sentence, unknownKeywords, type JsonSchema } from "../../contracts/schema.ts";
 import { REPO } from "./bundle.ts";
 import { validateManifest } from "./manifest.ts";
 
@@ -42,6 +42,8 @@ export async function loadHost(name: string): Promise<Host> {
   const contract = raw as HostContract, sections: Record<string, JsonSchema> = {};
   for (const [key, s] of Object.entries(contract.sections ?? {})) {
     sections[key] = typeof s.schema !== "string" ? s.schema : await read(/^https:/.test(at) ? new URL(s.schema, at).href : join(dirname(at), s.schema)) as JsonSchema;
+    const strange = unknownKeywords(sections[key]);
+    if (strange.length) throw new Error(`${at}: the schema of ${key} cannot be used (docs/HOSTS.md lists the keywords):\n  ${strange.map(sentence).join("\n  ")}`);
   }
   return { contract, sections, from: at };
 }
@@ -67,7 +69,8 @@ function checkProject(root: string, folder: string, raw: unknown, hosts: Host[],
   return {
     folder: relative(root, folder), name: String(m?.name ?? folder),
     problems: validateManifest(raw, folder, { embedded, sections }),
-    hosts: hosts.map(h => ({ id: h.contract.id, resolution: resolve(m ?? {}, h.contract, h.sections) })),
+    // (Fields that are wrong in themselves are among the problems already; no host can say more about them.)
+    hosts: m && typeof m === "object" && !validateHostFields(m).length ? hosts.map(h => ({ id: h.contract.id, resolution: resolve(m, h.contract, h.sections) })) : [],
   };
 }
 

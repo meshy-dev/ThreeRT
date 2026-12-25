@@ -5,7 +5,7 @@ import { parseRef } from "./ref.ts";
 import { checkSchema, sentence, type JsonSchema } from "./schema.ts";
 import type { Size } from "./host.ts";
 
-/** `fixed`: the page has one size and is scaled as a whole. `dynamic`: it lays itself out for the size it gets. */
+/** `fixed`: the page has one size and is scaled as a whole. `dynamic`: it lays itself out for the size it gets, any size where it names no `min` or `max`. */
 export type Viewport = { fixed: Size } | { dynamic: { initial: Size; min?: Size; max?: Size } };
 
 export interface HostFields {

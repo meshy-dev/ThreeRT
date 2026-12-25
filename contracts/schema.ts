@@ -78,6 +78,20 @@ export function checkSchema(value: unknown, schema: JsonSchema, path = "", root:
   }
   return out;
 }
+/** The keywords of a schema this check does not know, with their places: a host's own schema is refused before anything is checked with it. */
+export function unknownKeywords(schema: unknown, path = ""): Problem[] {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) return [{ path, message: "must be a schema (an object)" }];
+  const out: Problem[] = [], s = schema as Record<string, unknown>;
+  for (const [key, v] of Object.entries(s)) {
+    const at = step(path, key);
+    if (!KEYWORDS.has(key)) out.push({ path: at, message: "is not a keyword ThreeRT's check knows" });
+    else if (key === "$ref") { if (typeof v !== "string" || !/^#\/\$defs\/[^/]+$/.test(v)) out.push({ path: at, message: "must be #/$defs/<name>" }); }
+    else if (key === "properties" || key === "$defs") for (const [name, one] of Object.entries(v as object ?? {})) out.push(...unknownKeywords(one, step(at, name)));
+    else if (key === "anyOf") (Array.isArray(v) ? v : [v]).forEach((one, i) => out.push(...unknownKeywords(one, step(at, i))));
+    else if (key === "items" || key === "propertyNames" || (key === "additionalProperties" && typeof v !== "boolean")) out.push(...unknownKeywords(v, at));
+  }
+  return out;
+}
 const depth = (problems: Problem[]) => Math.max(0, ...problems.map(p => p.path.split("/").length));
 
 /** "/song/bpm must be at least 20" */
