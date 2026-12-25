@@ -1,6 +1,7 @@
 // The application runs in JavaScriptCore. Only inert UI updates cross into
 // the system view. The presentation canvas always uses the native swapchain.
 import { holder } from "../../runtime/dom/actions.ts";
+import { CSS_EVENTS } from "../../runtime/dom/animations.ts";
 import { installDocument } from "../../runtime/dom/document.ts";
 import type { View } from "../../runtime/dom/layout.ts";
 import { installFullscreen, type FullscreenHost } from "../../runtime/dom/fullscreen.ts";
@@ -81,8 +82,8 @@ Object.assign(navigator, { keyboard: {
   unlock() { sys.keepEscape?.(false); },
 } });
 sys.defineHandlers(document, ["pointerlockchange", "pointerlockerror", "fullscreenchange", "fullscreenerror", "visibilitychange", "readystatechange",
-  "pointermove", "mousemove", "wheel"]);
-sys.defineHandlers(Element.prototype, ["fullscreenchange", "fullscreenerror", "wheel", "beforetoggle"]);
+  "pointermove", "mousemove", "wheel", ...CSS_EVENTS]);
+sys.defineHandlers(Element.prototype, ["fullscreenchange", "fullscreenerror", "wheel", "beforetoggle", ...CSS_EVENTS]);
 dom.doc.hasFocus = () => hostDocument.hasFocus();
 dom.doc.activeElement = null;
 if (sys.css) {
@@ -145,8 +146,8 @@ function focus(element: HTMLElement | null, request: boolean, stay = false) {
   dom.doc.activeElement = null;
   if (before) {
     if (request) dom.leave(before);
-    before.dispatchEvent(new FocusEvent("blur", { relatedTarget: element }));
-    before.dispatchEvent(new FocusEvent("focusout", { relatedTarget: holder(document) ? null : element, bubbles: true }));
+    before.dispatchEvent(new FocusEvent("blur", { relatedTarget: element, composed: true }));
+    before.dispatchEvent(new FocusEvent("focusout", { relatedTarget: holder(document) ? null : element, bubbles: true, composed: true }));
     if (holder(document)) return;
   }
   const after = element && !refused(element) ? element : null;
@@ -156,8 +157,8 @@ function focus(element: HTMLElement | null, request: boolean, stay = false) {
   }
   if (!after) return;
   dom.doc.activeElement = after;
-  after.dispatchEvent(new FocusEvent("focus", { relatedTarget: before }));
-  if (document.activeElement === after) after.dispatchEvent(new FocusEvent("focusin", { relatedTarget: before, bubbles: true }));
+  after.dispatchEvent(new FocusEvent("focus", { relatedTarget: before, composed: true }));
+  if (document.activeElement === after) after.dispatchEvent(new FocusEvent("focusin", { relatedTarget: before, bubbles: true, composed: true }));
 }
 HTMLElement.prototype.focus = function (options?: FocusOptions) { focus(this, true, !!options?.preventScroll); };
 HTMLElement.prototype.blur = function () { if (document.activeElement === this) focus(null, true); };
@@ -196,7 +197,7 @@ sys.hudFlush = (now, reset) => {
 };
 
 function flags(mask: number) {
-  return { bubbles: true, cancelable: true, shiftKey: !!(mask & 1), ctrlKey: !!(mask & 2),
+  return { bubbles: true, cancelable: true, composed: true, shiftKey: !!(mask & 1), ctrlKey: !!(mask & 2),
     altKey: !!(mask & 4), metaKey: !!(mask & 8) };
 }
 
@@ -259,7 +260,7 @@ function mouse(target: Element, type: string, init: PointerEventInit & WheelEven
 
 sys.pointerMotion = (movementX, movementY) => {
   const hit = document.pointerLockElement;
-  if (hit) mouse(hit, "pointermove", { ...motionKeys, bubbles: true, cancelable: true, view: window,
+  if (hit) mouse(hit, "pointermove", { ...motionKeys, bubbles: true, cancelable: true, composed: true, view: window,
     pointerType: "mouse", isPrimary: true, button: -1, buttons, movementX, movementY });
 };
 addEventListener("blur", () => {
@@ -289,16 +290,16 @@ sys.hudEvent = e => {
   if ((e.target || e.node) && !node?.isConnected && node !== locked) return;
   if (e.type === "pointer") {
     if (e.trusted && ["pointerdown", "pointerup", "click"].includes(e.event)) activate();
-    mouse(node ?? dom.primary() ?? stage, e.event, { ...e.init, view: window, bubbles: true, cancelable: true });
+    mouse(node ?? dom.primary() ?? stage, e.event, { ...e.init, view: window, bubbles: true, cancelable: true, composed: true });
   } else if (e.type === "key") {
     if (e.trusted && e.event === "keydown" && !e.init.repeat) activate();
     rememberKeys(e.init);
-    const event = new KeyboardEvent(e.event, { ...e.init, bubbles: true, cancelable: true });
+    const event = new KeyboardEvent(e.event, { ...e.init, bubbles: true, cancelable: true, composed: true });
     // (The focus is where the page has put it, also when the view does not know yet.)
     (document.activeElement ?? document).dispatchEvent(event);
     dom.keyed(event);
   } else if (e.type === "composition" && node) {
-    node.dispatchEvent(new CompositionEvent(e.event, { data: e.data, bubbles: true }));
+    node.dispatchEvent(new CompositionEvent(e.event, { data: e.data, bubbles: true, composed: true }));
   } else if (e.type === "focus" && node && (e.asked ?? 0) >= asked) {
     if (e.focused) focus(node, false);
     else if (node === document.activeElement) focus(null, false);

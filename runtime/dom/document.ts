@@ -17,6 +17,7 @@ import { installControls } from './controls.ts';
 import { holder, installActions, within } from './actions.ts';
 import { installSheets } from './sheets.ts';
 import { DOMRect, DOMRectReadOnly, installLayout, rect, simple, type View } from './layout.ts';
+import { installAnimations } from './animations.ts';
 import { ident } from 'css-tree/utils';
 import { windowCanvasElement } from './window-canvas.ts';
 const g=globalThis as any;
@@ -253,7 +254,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
   Object.assign(both,{addEventListener:EventTarget.prototype.addEventListener,
     removeEventListener:EventTarget.prototype.removeEventListener,
     dispatchEvent:EventTarget.prototype.dispatchEvent,
-    _eventParent(this:any){return this===doc?win:this.parentNode??(this.nodeType===11?this.host:undefined);}});
+    _eventParent(this:any,e:Event){return this===doc?win:this.parentNode??(this.nodeType===11&&e.composed?this.host:undefined);}});
   const element=g.Element.prototype;
   installDataset(element);
   if(optimize)cacheInlineText(doc,element);
@@ -373,6 +374,10 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     if(!el.__trtKey){el.__trtKey=++tick;el.setAttribute('data-trt-id',String(tick));}
     if(!desktop||el.isConnected)active.set(el.__trtKey,el);
   }
+  const animations=installAnimations(doc,g,{
+    id:el=>mutations.id(el),node:id=>mutations.node(id)??null,found:(el,deep)=>layout?.animations(el,deep),
+    style:(el,name)=>g.getComputedStyle(el).getPropertyValue(name),
+  });
   // Any element that listens for presses is a press target: the HUD measures it,
   // and touch and the menu's touchpad can land on it (hit.ts). onclick goes
   // through addEventListener in linkedom too.
@@ -382,8 +387,13 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
       this.__trtPress=true;
       track(this);
     }
+    if(desktop)animations.listen(type);
     return listen.call(this,type,listener,options);
   };
+  if(desktop){
+    const listen=g.addEventListener;
+    g.addEventListener=(type:string,...said:any[])=>{animations.listen(type);listen(type,...said);};
+  }
   const initialMounts=new WeakSet<any>();
   for(const el of doc.body?.querySelectorAll?.('div,main,section')??[]){
     if(!(el.textContent??'').trim())initialMounts.add(el);
@@ -439,7 +449,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
   element.releasePointerCapture=function(id:number){
     if(captures.get(id)!==this)return;
     captures.delete(id);
-    this.dispatchEvent(new g.PointerEvent('lostpointercapture',{pointerId:id,bubbles:true}));
+    this.dispatchEvent(new g.PointerEvent('lostpointercapture',{pointerId:id,bubbles:true,composed:true}));
   };
   // The Android companion turns its touchpad into a relative input device.
   // Desktop entries wait for the window system to grant the lock.
@@ -451,23 +461,9 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
   element.scrollTo=element.scroll=function(...said:any[]){scroll(this,'scrollTo',layout?.to(said));};
   element.scrollBy=function(...said:any[]){scroll(this,'scrollBy',layout?.to(said));};
   element.scrollIntoView=function(how?:any){scroll(this,'scrollIntoView',how);};
-  if(!element.animate)element.animate=function(){
-    let onfinish:((e:any)=>void)|null=null,oncancel:((e:any)=>void)|null=null;
-    const finished=Promise.resolve(null as any);
-    const anim:any={playState:'finished',currentTime:0,playbackRate:1,effect:null,timeline:null,finished,
-      play(){},pause(){},reverse(){},commitStyles(){},persist(){},
-      finish(){anim.playState='finished';onfinish?.({target:anim});},
-      cancel(){anim.playState='idle';oncancel?.({target:anim});},
-      addEventListener(t:string,cb:any){if(t==='finish')queueMicrotask(()=>cb?.({target:anim}));},
-      removeEventListener(){},
-      get onfinish(){return onfinish;},set onfinish(fn){onfinish=fn;if(fn)queueMicrotask(()=>fn({target:anim}));},
-      get oncancel(){return oncancel;},set oncancel(fn){oncancel=fn;}};
-    return anim;
-  };
-  if(!element.getAnimations)element.getAnimations=()=>[];
   he.click=function(){
     if(this.disabled)return;
-    const done=controls.press(this),allowed=this.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true}));
+    const done=controls.press(this),allowed=this.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,composed:true}));
     done(allowed);
     if(allowed)actions.clicked(this);
   };
@@ -512,18 +508,17 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     let current=this,root;
     while((root=current.getRootNode?.())?.host){root.activeElement=current;current=root.host;}
     focusHost=current;
-    this.dispatchEvent(new Event('focus'));
-    this.dispatchEvent(new Event('focusin',{bubbles:true}));
+    this.dispatchEvent(new Event('focus',{composed:true}));
+    this.dispatchEvent(new Event('focusin',{bubbles:true,composed:true}));
   };
   he.blur=function(){
     if(!focused(this))return;
     let current=this,root;
     while((root=current.getRootNode?.())?.host){root.activeElement=null;current=root.host;}
     focusHost=null;
-    this.dispatchEvent(new Event('blur'));
-    this.dispatchEvent(new Event('focusout',{bubbles:true}));
+    this.dispatchEvent(new Event('blur',{composed:true}));
+    this.dispatchEvent(new Event('focusout',{bubbles:true,composed:true}));
   };
-  doc.getAnimations??=()=>[];
   // Route every ordinary 2D canvas to the same ThreeRT canvas implementation used on desktop.
   const cp=Object.getPrototypeOf(doc.createElement('canvas'));
   const previews=new CanvasPreviews();
@@ -737,7 +732,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
       if(!started&&content()&&(primary||Array.from(doc.body.children).some((el:any)=>!/^(?:canvas|script)$/.test(el.localName))))start();
       return started;
     },
-    changes:()=>mutations.settle()?news():undefined,
+    changes:()=>mutations.settle()||animations.due(true)?news(true):undefined,
     fonts:()=>fonts?.status!=='loading',
     guess:{box,style:(el,name)=>(inline(el) as any)[name]},
   });
@@ -769,7 +764,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     if(time-lastTime<(desktop?15:80))return;
     const dueCanvases=smallCanvases.size>0&&time-lastCanvasTime>=160;
     const dueGpu=previews.hasDirtyGpu()&&time-lastGpuTime>=110;
-    if(!mutations.dirty&&!dueCanvases&&!dueGpu&&!previews.pending&&!anew&&!layout?.due())return;
+    if(!mutations.dirty&&!dueCanvases&&!dueGpu&&!previews.pending&&!anew&&!layout?.due()&&!animations.due(false))return;
     lastTime=time;
     const message=news();
     if(desktop&&!started)return;
@@ -791,16 +786,21 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     anew=false;
     if(message||images.length)post({type:'overlay',...message,images});
   }
-  /** What the view has not heard of yet: some patches, or else the whole page. */
-  function news():object|undefined {
+  /** Goes with it, and counts for the elements as they are after that. */
+  function beside(watch:object|undefined,asked:boolean):object|undefined{
+    const played=!desktop||started?animations.take(asked):undefined;
+    return watch||played?{...watch,...played}:undefined;
+  }
+  /** What the view has not heard of yet: some patches, or else the whole page. (`asked`: a script waits for an answer.) */
+  function news(asked=false):object|undefined {
     const patches=mutations.take();
     if(patches){
       if(patches.length){
         sentBody='';
         for(const p of patches)if(p.attrs?.style)p.attrs.style=rewriteHudBlobs(p.attrs.style);
       }
-      const watch=layout?.due()?layout.watching():undefined;
-      return patches.length||watch?{type:'overlay',patches,...watch}:undefined;
+      const more=beside(layout?.due()?layout.watching():undefined,asked);
+      return patches.length||more?{type:'overlay',patches,...more}:undefined;
     }
     syncFonts();
     if(desktop&&!started){
@@ -839,12 +839,12 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     const bodyAttrs=rootAttributes(doc.body),htmlAttrs=rootAttributes(doc.documentElement);
     const choices=mutations.choices,modals=actions.modals().map(el=>el.__trtKey);
     const combined=JSON.stringify([cls,style,htmlClass,htmlStyle,bodyAttrs,htmlAttrs,choices,shadows,modals])+'|'+body;
-    const watch=layout?.watching();
-    if(head===sentHead&&combined===sentBody)return watch&&{type:'overlay',...watch};
+    const more=beside(layout?.watching(),asked);
+    if(head===sentHead&&combined===sentBody)return more&&{type:'overlay',...more};
     // A structural HUD change does not invalidate a previously sent
     // stylesheet. Keep an empty string significant when styles are removed.
     const message={type:'overlay',head:head===sentHead?undefined:head,body,shadows,pointer,cls,style,htmlClass,htmlStyle,bodyAttrs,htmlAttrs,
-      patches:choices.length?choices:undefined,modals:modals.length?modals:undefined,exact:layout?true:undefined,...watch};
+      patches:choices.length?choices:undefined,modals:modals.length?modals:undefined,exact:layout?true:undefined,...more};
     sentHead=head;sentBody=combined;
     return message;
   }
@@ -876,12 +876,14 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     previews.reset();
     for(const canvas of smallCanvases)bitmaps.delete(canvas);
     layout?.reset();
+    animations.reset();
   }
   function inputEvent(e:any){
     if(e.type==='hud-ready'){
       reset();
       flush(performance.now());
-    }else if(layout?.heard(e))return true;
+    }else if(e.type==='animation')animations.heard(e);
+    else if(layout?.heard(e))return true;
     else if(e.type==='layout'){
       let resized=false;
       covered=new Set((e.covered??[]).map((id:number)=>active.get(id)).filter(Boolean));
@@ -927,8 +929,8 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
       if(el.localName!=='select'){if(!controls.entered(el,e))return true;}
       else if(Number.isInteger(e.selectedIndex))el.selectedIndex=e.selectedIndex;
       else if(typeof e.value==='string')el.value=e.value;
-      if(e.event==='input'&&desktop&&e.edit)el.dispatchEvent(new InputEvent('input',{...e.edit,bubbles:true}));
-      else if(e.event==='input'||e.event==='change')el.dispatchEvent(new Event(e.event,{bubbles:true}));
+      if(e.event==='input'&&desktop&&e.edit)el.dispatchEvent(new InputEvent('input',{...e.edit,bubbles:true,composed:true}));
+      else if(e.event==='input'||e.event==='change')el.dispatchEvent(new Event(e.event,{bubbles:true,composed:e.event==='input'}));
     }else return false;
     return true;
   }
@@ -937,7 +939,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     const hit=chosen(x,y);
     return hit===doc.body||hit?.localName==='canvas'?primary??hit:hit;
   }
-  return {doc,flush,changed:()=>mutations.dirty,prepareLayout,primary:stage,input:inputEvent,pick:pickAt,captures,clicked:actions.clicked,keyed:actions.keyed,barred:actions.barred,leave:controls.leave,
+  return {doc,flush,changed:()=>mutations.dirty||animations.due(false),prepareLayout,primary:stage,input:inputEvent,pick:pickAt,captures,clicked:actions.clicked,keyed:actions.keyed,barred:actions.barred,leave:controls.leave,
     target:(id:number,key:number)=>id?active.get(id):mutations.node(key),
     track,bindWindow,unbindWindow,reset,
     /** Something has changed that is not in the document, such as the focus. */

@@ -1,8 +1,9 @@
 // A transparent CSS view with no game script or Java interface. Only styles,
 // text, inert presentation elements and input geometry cross this boundary.
-import {SHEETS,rootSelector,allowedAttribute,patchKey,type Patch} from './changes.ts';
+import {BODY,ROOT,SHEETS,rootSelector,allowedAttribute,patchKey,type Patch} from './changes.ts';
 import {target} from './actions.ts';
 import {installMeasures} from './measure.ts';
+import {installPlays} from './plays.ts';
 import {toView} from './address.ts';
 import type {Asked} from './layout.ts';
 interface HUD extends Asked {pointer?:'coarse'|'fine';shadows?:Array<[number,string]>;bodyAttrs?:Record<string,string>;htmlAttrs?:Record<string,string>;patches?:Patch[];images?:Array<[number,string]>;head?:string;body?:string;cls?:string;style?:string;htmlClass?:string;htmlStyle?:string;focus?:number;asked?:number;still?:boolean;modals?:number[];exact?:boolean;}
@@ -185,7 +186,10 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
     html.removeAttribute('data-trt-still');
     html.toggleAttribute('data-trt-still',getComputedStyle(html).overflow!=='visible');
   }
-  const measures=stage?undefined:installMeasures({node:id=>nodes.get(id),send,plain});
+  const node=(id:number)=>id===BODY?document.body:id===ROOT?document.documentElement:nodes.get(id);
+  const id=(el:Element|null)=>el===document.body?BODY:el===document.documentElement?ROOT:Number(el?.getAttribute(patchKey)??0);
+  const plays=installPlays({node,id,send,files});
+  const measures=stage?undefined:installMeasures({node,id,send,plain,animations:plays.found});
   // The page asks when it wants to know. It does not have to be told of every place.
   let exact=false;
   let head='',last='',layout=false,lastPatchMeasure=-1e3;
@@ -339,7 +343,9 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
         const host=nodes.get(id);
         if(!host||typeof markup!=='string'||!(host instanceof HTMLElement))continue;
         let shadow:ShadowRoot;
-        try{shadow=host.shadowRoot??host.attachShadow({mode:'open'});}catch{continue;}
+        const known=host.shadowRoot;
+        try{shadow=known??host.attachShadow({mode:'open'});}catch{continue;}
+        if(!known)plays.watch(shadow);
         // Apply identical sanitization at every shadow boundary. The page
         // cannot execute scripts or register event handlers in the HUD.
         sync(shadow,inert(markup));
@@ -432,6 +438,7 @@ export function installHUD(send:(msg:object)=>void,stage?:{width:number;height:n
       if(!at||at===document.body){if(msg.focus)send({type:'focus',target:msg.focus,node:0,focused:false,asked});}
       else if(idOf(at)!==msg.focus)send({type:'focus',target:idOf(at),node:Number(at.getAttribute(patchKey)??0),focused:true,asked});
     }
+    plays.heed(msg,msg.body!==undefined);
     measures?.heed(msg,msg.body!==undefined);
     if(needMeasure){
       const now=Date.now();

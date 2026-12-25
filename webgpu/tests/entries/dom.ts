@@ -90,7 +90,13 @@ dialog.onclose = () => {
   button.classList.add("done");
   button.focus();
 };
-new ResizeObserver(() => {
+// An animation of the script ends by the page's time, and one of the styles by that of the view.
+const ended = Promise.all([output.animate({ opacity: [0, 1] }, 60).finished, new Promise((done) => {
+  output.onanimationend = done;
+  output.classList.add("in");
+})]);
+new ResizeObserver(async () => {
+  await ended;
   if (Math.abs(button.offsetWidth - 160) < 1 && !clicks) output.textContent = "ready";
 }).observe(button);
 setTimeout(() => {

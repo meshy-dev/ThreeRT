@@ -3,7 +3,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { isMainThread, MessageChannel, type MessagePort, receiveMessageOnPort, Worker, workerData } from "node:worker_threads";
 
-type Files = Record<string, [mime: string, text: string | Uint8Array, wait?: number]>;
+export type Files = Record<string, [mime: string, text: string | Uint8Array, wait?: number]>;
 type Order = { files: Files } | { page: string; text: string; answer: boolean } | { join: string; port: number };
 interface Start { wait: MessageChannel | { port: MessagePort; flag: Int32Array } }
 

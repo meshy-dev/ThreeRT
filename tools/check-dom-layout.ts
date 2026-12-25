@@ -1,15 +1,10 @@
 // What a script reads of how a page looks, and when: the same pages with the same scripts in an installed browser by itself,
 // and in the page model joined to its view (tools/three/test/browser/view.ts). Every value has to be the same.
 // Usage: node tools/check-dom-layout.ts [--show] [scene]
-import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { join } from "node:path";
-import { joinedAtOnce, launch } from "./three/test/browser/view.ts";
-import { waiting } from "./three/test/browser/wait.ts";
+import { compare, type Files, type Scene } from "./three/test/browser/compare.ts";
 
-/** Each step is a script. `$` finds an element by its id, and `say` writes something down. */
-type Scene = [name: string, html: string, ...steps: string[]];
 const page = (css: string, body: string) => `<!doctype html><html><head><style>${css}</style></head><body>${body}</body></html>`;
 const box = `const box = (el) => { const r = el.getBoundingClientRect(); return [r.x, r.y, r.width, r.height, r.top, r.left, r.right, r.bottom, el.offsetLeft, el.offsetTop, el.offsetWidth, el.offsetHeight,
   el.clientLeft, el.clientTop, el.clientWidth, el.clientHeight, el.scrollLeft, el.scrollTop, el.scrollWidth, el.scrollHeight, el.offsetParent && (el.offsetParent.id || el.offsetParent.localName)]; };`;
@@ -81,46 +76,15 @@ const font = readFileSync(join(import.meta.dirname, "../runtime/crates/canvas2d-
 const files = {
   "/ab.woff2": ["font/woff2", font, 100], "/two.woff2": ["font/woff2", font, 100],
   "/sheet.css": ["text/css", "#a { width: 123px; color: rgb(9, 8, 7) }", 60], "/picture.svg": ["image/svg+xml", `<svg xmlns="http://www.w3.org/2000/svg" width="60" height="30"><rect width="60" height="30"/></svg>`],
-} satisfies Record<string, [string, string | Uint8Array, number?]>;
-const free = () => new Promise<number>((done) => { const one = createServer().listen(0, "127.0.0.1", () => { const { port } = one.address() as { port: number }; one.close(() => done(port)); }); });
-const show = process.argv.includes("--show"), only = process.argv.slice(2).find((arg) => !arg.startsWith("--"));
-const port = await free(), browser = await launch([`--remote-debugging-port=${port}`]), link = await waiting();
-link.serve(files);
-const wrong: string[] = [];
-let steps = 0, asks = 0;
-const listen = "globalThis.heard = []; globalThis.say = (what) => { heard.push(Array.isArray(what) ? JSON.stringify(what) : String(what)); }; globalThis.$ = (id) => document.getElementById(id);";
-async function run([name, html, ...script]: Scene) {
-  const path = `own${scenes.findIndex(([one]) => one === name)}`;
-  link.serve({ [`/${path}`]: ["text/html", html] });
-  const own = await browser.newPage();
-  await own.goto(link.address + path);
-  const ours = await joinedAtOnce(browser, link, port, html);
-  Object.assign(ours.sys, { files: Object.fromEntries(Object.entries(files).map(([path, [mime]]) => [path, [path, mime]])), readAsset: (path: keyof typeof files) => { const [, body] = files[path]; return typeof body === "string" ? new TextEncoder().encode(body) : new Uint8Array(body); } });
-  // (What the page has is where the view looks for it.)
-  ours.view.on("requestfailed", (request) => { if (new URL(request.url()).origin !== new URL(link.address).origin) wrong.push(`${name}: the view asked for ${request.url()}`); });
-  const faces: string[] = [];
-  Object.assign(ours.g.__native.c2d, { decodeFont: (_: unknown, done?: (id: number) => void) => done?.(1) ?? 1, addFont: (family: string) => faces.push(family), removeFont: (id: number) => { delete faces[id - 1]; }, setFontFile() {},
-    fontsFor: (font: string) => faces.flatMap((family, i) => font.includes(family) ? i + 1 : []) });
-  await own.evaluate(listen);
-  ours.run(listen);
-  for (const step of script) {
-    steps++;
-    const code = `(async () => { ${box} ${step}\n})()`, error = (e: Error) => `threw ${e.message.split("\n")[0]}`;
-    const should = await own.evaluate(code).then(() => own.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done, 150)))))).then(() => "", error);
-    const late = new Promise((_, fail) => setTimeout(fail, 5000, new Error("never ends")));
-    const is = await Promise.all([Promise.race([ours.run(code), late]), (async () => { for (let i = 0; i < 12; i++) await ours.turn(); })()]).then(() => "", error);
-    // (Several observers are told in any order.)
-    const [theirs, mine] = [[...await own.evaluate("heard.splice(0)") as string[], should], [...ours.run("heard.splice(0)") as string[], is]].map((lines) => lines.filter(Boolean)).map((lines) => (/Observer|scrollTop|remove/.test(step) && lines[0]?.includes("[[") ? lines.sort() : lines).join("\n      "));
-    const same = theirs === mine, text = `${name}: ${step.trim().slice(0, 110)}\n      ${theirs}${same ? "" : `\n    ours\n      ${mine}`}`;
-    if (!same) wrong.push(text);
-    else if (show) console.log(text);
-  }
-  asks += ours.asks();
-  await Promise.all([own.close(), ours.view.close()]);
-}
-const left = scenes.filter(([name]) => !only || name.includes(only));
-await Promise.all(Array.from({ length: 4 }, async () => { for (let scene; (scene = left.shift());) await run(scene); }));
-await browser.close();
-assert.equal(wrong.length, 0, `\n${wrong.join("\n")}\n${wrong.length} of ${steps} steps are not as in the browser`);
+} satisfies Files;
+const { steps, asks } = await compare(scenes, {
+  files, before: box, prepare({ g }) {
+    const faces: string[] = [];
+    Object.assign(g.__native.c2d, { decodeFont: (_: unknown, done?: (id: number) => void) => done?.(1) ?? 1, addFont: (family: string) => faces.push(family), removeFont: (id: number) => { delete faces[id - 1]; }, setFontFile() {},
+      fontsFor: (font: string) => faces.flatMap((family, i) => font.includes(family) ? i + 1 : []) });
+  },
+  // (Several observers are told in any order.)
+  anyOrder: (step, lines) => /Observer|scrollTop|remove/.test(step) && !!lines[0]?.includes("[["),
+});
 console.log(`Layout reads passed: ${steps} steps are as in the browser, with ${asks} questions`);
 process.exit();
