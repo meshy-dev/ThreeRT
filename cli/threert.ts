@@ -5,13 +5,15 @@
 //   threert dev android|ios          the game from a dev server, reloaded on save
 //   threert run android|ios          build, install and launch the standalone app
 //   threert build android|ios        an installable app: .apk, or .app for the simulator
+//   threert build web                a folder that any browser can open, from any three.js project (.threert/web)
 //   threert bundle                   only the game's script and files (.threert/bundle)
 //   threert package                  the desktop clients' download of a GitHub project (.threert/package)
 //   threert doctor                   what this machine has for each platform
 //
 // Options: --project <dir> (default: the current folder), --release, --device <serial|udid>, --port <n>,
 // --rebuild, --iphone --identity <name> --profile <file>.
-import { relative, resolve } from "node:path";
+import { readdirSync, statSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
 import { loadManifest } from "./src/manifest.ts";
 import { buildDesktop, desktopValueFlags } from "./src/desktop.ts";
 import { bundle } from "./src/bundle.ts";
@@ -22,6 +24,7 @@ const HELP = `threert: package a three.js game for mobile or desktop
   threert dev android|ios        run the game from a dev server and reload it on save
   threert run android|ios        build, install and launch the standalone app
   threert build android|ios      build an installable app (.apk, or .app for the iOS simulator)
+  threert build web              build a folder for any web server, from a Vite project, a plain page or an entry
   threert build [app.ts|index.html] --renderer hybrid [--analyze]   build a native desktop WebGPURenderer game
   threert bundle                 bundle the game's script and stage its files
   threert package                stage what ThreeRT for macOS and Windows download to play the project
@@ -30,7 +33,7 @@ const HELP = `threert: package a three.js game for mobile or desktop
   threert doctor                 check this machine's tools for each platform
 
 Options
-  --entry <file>     desktop entry inside the project, a script or the page of a Vite project
+  --entry <file>     desktop or web entry inside the project, a script or, for the desktop, the page of a Vite project
                      (default: threert.json or the built-in demos)
   --bundler <mode>   auto (run declared Vite projects), vite or esbuild for desktop entries
   --html <file>      initial desktop markup and styles for the native window overlay
@@ -89,6 +92,14 @@ export function parseArgs(argv: string[]): Args {
 
 const str = (args: Args, key: string) => { const v = args.flags.get(key); return typeof v === "string" ? v : undefined; };
 
+async function webBuild(args: Args, project: string) {
+  const { buildWeb } = await import("./src/web.ts");
+  for (const key of ["out", "entry", "html", "assets"]) if (args.flags.get(key) === true) throw new Error(`--${key} needs a value`);
+  const made = await buildWeb({ project, out: resolve(str(args, "out") ?? join(project, ".threert", "web")), entry: str(args, "entry"), html: str(args, "html"), assets: str(args, "assets"), release: !args.flags.has("debug") });
+  const files = readdirSync(made.out, { recursive: true, withFileTypes: true }).filter(f => f.isFile() && f.name !== ".threert-web"), size = files.reduce((n, f) => n + statSync(join(f.parentPath, f.name)).size, 0);
+  console.log(`${made.out}  ·  ${made.page}  ·  ${files.length} files, ${(size / 1048576).toFixed(1)} MiB`);
+}
+
 async function main(argv: string[]) {
   const args = parseArgs(argv);
   const [command, platform] = args._;
@@ -120,6 +131,7 @@ async function main(argv: string[]) {
       if (args.flags.has("renderer") || platform === "desktop") {
         return buildDesktop(args);
       }
+      if (platform === "web" && command === "build") return webBuild(args, project);
       if (platform !== "android" && platform !== "ios") throw new Error(`threert ${command} android|ios`);
       const target = platform === "android" ? await import("./src/android.ts") : await import("./src/ios.ts");
       const m = loadManifest(project);

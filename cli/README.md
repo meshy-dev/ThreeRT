@@ -18,6 +18,14 @@ For another project, use `--project ../my-game --entry src/main.ts --assets asse
 
 For HTML controls on macOS and Windows, build [Knot studio](../webgpu/sample/dom-controls.ts) with `node cli/threert.ts build webgpu/sample/dom-controls.ts --renderer hybrid --html webgpu/sample/dom-controls.html --out out/knot`. The entry may also create the UI dynamically or import CSS. `--html` supplies initial markup. Put event listeners in your entry. Keep `hud.js` beside `runtime.js`. Windows requires the WebView2 Runtime for the [DOM overlay](../webgpu/HYBRID.md#desktop-dom-overlay).
 
+## A web page
+
+`threert build web --project ../my-game` makes a folder that any browser can open and any server can hand out, in
+`.threert/web` or where `--out` says. The game draws with three.js in the browser, whichever of its renderers it uses:
+nothing of ThreeRT goes in. A Vite project is built by its own Vite and config. A project with a `threert.json`, or an
+`--entry`, is bundled with its own three.js and put into its page. A plain page with scripts that a browser loads as they
+are is copied, without its packages and hidden files. `--debug` keeps the bundled script readable.
+
 ## Android and iOS
 
 The ThreeRT app on a handheld is a player: it subscribes to catalogs and opens the games they list. `threert` packages
