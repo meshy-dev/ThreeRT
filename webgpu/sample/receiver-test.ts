@@ -449,6 +449,13 @@ async function main() {
   pane.userData.threeRTThinReflection = true;
   await draw("paint-thin", pane, false, traced);
   check(traced.stats.thinReflections, "missing thin reflection");
+  // With a tint only the rays know the color of the sky. The coat must reflect the same as a pane and as a solid.
+  scene.userData.threeRTEnvironmentTint = new T.Color(0.25, 1, 1);
+  await draw("paint-tinted", paint, true, traced);
+  const sheet = pane.clone();
+  sheet.opacity = 1;
+  await draw("paint-thin-tinted", sheet, false, traced);
+  delete scene.userData.threeRTEnvironmentTint;
   traced.dispose();
   sky.dispose();
   console.log("reflection surface checks passed", JSON.stringify({ dark, bright, split: c }));

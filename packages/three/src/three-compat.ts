@@ -225,6 +225,8 @@ export type LightingHooks = {
   ao?: T.Node<"float">;
   indirectDiffuse?: T.Node<"vec4">;
   indirectSpecular?: T.Node<"vec4">;
+  /** Of the material being built. */
+  lightingModel?: T.LightingModel;
   overrideNodes?: Map<T.Node, (b: Builder) => T.Node>;
   getOutput?(input: T.Node<"vec4">, builder: Builder): T.Node<"vec4">;
 };

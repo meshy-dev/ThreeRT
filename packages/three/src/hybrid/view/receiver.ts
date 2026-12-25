@@ -295,11 +295,6 @@ function lobes(material: T.Material) {
   return { base: base.mul(weight.oneMinus()), coat: weight.mul(clearcoatRoughness.oneMinus()) };
 }
 
-export function reflectionResponse(material: T.Material) {
-  const { base, coat } = lobes(material);
-  return coat ? base.add(coat) : base;
-}
-
 // Three's EnvironmentNode accumulates the base and clearcoat separately.
 // Both need the traced incident light, before Three evaluates either BRDF.
 // At thin silhouettes keep each lobe's own environment fallback.

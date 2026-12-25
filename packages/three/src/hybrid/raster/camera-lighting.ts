@@ -201,16 +201,18 @@ export class CameraLighting {
     this.contexts = { traced: new ShadowContext(make), raster: new ShadowContext(make) };
   }
 
-  /** Puts the traced shadows in place of Three's, and finds its lights a loop or a highlight of their own size. */
+  /** Puts the traced shadows in place of Three's, finds its lights a loop or a highlight of their own size, and gives
+   * a pane its reflections. */
   private shadowOverrides(frame: CameraLightingFrame, lights: readonly DirectLight[], { accepts, receiver }: Receivers) {
-    const { mask, writer, loops } = this.setup, { slots, skipsMap } = this;
+    const { mask, writer, loops, panes, grid, skyTint, specularVisibility } = this.setup, { slots, skipsMap } = this;
     const { variant, specularAA: aa, directSpecular } = frame;
     const received = (b: Builder, factor: THREE.Node<"vec3">) => {
       const m = b.material as THREE.Material & { receivedShadowNode?: (v: THREE.Node<"vec3">) => THREE.Node<"vec3"> };
       return typeof m.receivedShadowNode === "function" ? vec3(m.receivedShadowNode(factor)) : factor;
     };
     const direct = { radius: writer.finiteLightSpecular ? writer.lampRadius : undefined, visible: directSpecular, filter: aa };
-    const highlights = !!aa || !directSpecular || !!loops || direct.radius !== undefined;
+    // The light list of a material is where its lighting can change as a whole.
+    const lists = !!aa || !directSpecular || !!loops || direct.radius !== undefined || variant.thinReflections;
     const loop = loops && {
       of: (list: THREE.LightsNode) => loops.of(list),
       shadow: (b: Builder, slot: THREE.Node<"int">) => {
@@ -234,11 +236,15 @@ export class CameraLighting {
       }
 
       private light(node: THREE.Node) {
-        if (!highlights || !(node instanceof THREE.LightsNode)) return;
-        // Comparing a shadow map needs uniform control flow.
-        return (b: Builder): THREE.Node => new KeepLookup(
-          directLights(b, node, { ...direct, loop: loop && !rasterShadows() ? loop : undefined }),
-          entries => create(entries as Overrides, rasterShadows));
+        if (!lists || !(node instanceof THREE.LightsNode)) return;
+        return (b: Builder): THREE.Node => {
+          if (variant.thinReflections && panes.accepts(b.object, b.material))
+            panes.light(b, grid.reflection === 2, specularVisibility, frame.environment ? skyTint : undefined);
+          // Comparing a shadow map needs uniform control flow.
+          return new KeepLookup(
+            directLights(b, node, { ...direct, loop: loop && !rasterShadows() ? loop : undefined }),
+            entries => create(entries as Overrides, rasterShadows));
+        };
       }
 
       private shadow(node: THREE.Node) {
@@ -264,13 +270,13 @@ export class CameraLighting {
         };
       }
     }(entries);
-    return { create, used: lights.length > 0 || highlights || !!lean };
+    return { create, used: lights.length > 0 || lists || !!lean };
   }
 
   /** The last step of a material: what lies between the surface and the camera. */
   private composition({ variant }: CameraLightingFrame, own: ((input: THREE.Node<"vec4">, builder: Builder) => THREE.Node<"vec4">) | undefined,
     relookup: (merged: unknown) => Overrides | undefined) {
-    const { media, grid, fog, panes, specularVisibility } = this.setup;
+    const { media, grid, fog } = this.setup;
     return (input: THREE.Node<"vec4">, builder: Builder) => {
       // A nested material context copies the map and loses lazy lookup.
       const merged = builder.context.overrideNodes;
@@ -278,9 +284,7 @@ export class CameraLighting {
       if (lookup) builder.context.overrideNodes = lookup;
       const material = builder.material as THREE.MeshStandardMaterial & THREE.MeshStandardNodeMaterial;
       const { object, camera } = builder, ortho = camera instanceof THREE.OrthographicCamera;
-      const pane = variant.thinReflections && panes.accepts(object, material);
-      let color = pane ? panes.composite(input, material, grid.reflection === 2, ortho, specularVisibility) : input;
-      color = media.camera(color, object, material, camera);
+      let color = media.camera(input, object, material, camera);
       if (variant.scattering && object instanceof THREE.Mesh && !object.userData.threeRTComposite)
         color = fog.composite(color, material, grid.shadow === 2, ortho);
       const result = own ? own(color, builder) : color;
