@@ -44,3 +44,6 @@ widget.on("drop", async files => note("drop", [files[0].name, new TextDecoder().
 widget.menu([{ id: "one", title: "One" }, "-", { id: "more", title: "More", items: [{ id: "two", title: "Two", checked: true }] }]);
 const reply = await fetch("index.html");
 note("fetch", [reply.status, (await fetch("../../../etc/hosts")).status]);
+// Nothing outside the package: neither by request nor by socket.
+note("away", await fetch("https://example.com/").then(r => r.ok, () => false));
+note("socket", await new Promise(done => { try { const s = new WebSocket("wss://example.com/"); s.onopen = () => done(true); s.onerror = s.onclose = () => done(false); } catch { done(false); } }));

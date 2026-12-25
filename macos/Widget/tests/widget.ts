@@ -39,6 +39,7 @@ await part("the page", new Run(app(projects.page, "Widget Test"), join(out, "pag
   assert.equal(first.widget.html, true);
   await r.until("its facts", () => seen().fetch);
   assert.deepEqual([seen().host, seen().has, seen().not, seen().fetch], ["macos-widget", true, false, [200, 404]]);
+  await r.until("no way out", () => seen().socket !== undefined); assert.deepEqual([seen().away, seen().socket], [false, false]);
   // At rest nothing runs.
   await r.wait(1500);
   await r.until("rest", s => s.frames === 0 && s.busyMs === 0);
