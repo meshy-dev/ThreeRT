@@ -25,14 +25,14 @@ cannot supply a missing JavaScript API.
 
 ## Writer contract
 
-Authors use the SDK's strict [settings](../packages/three/src/hybrid-settings.ts)
+Authors use the SDK's strict [settings](../packages/three/src/hybrid/settings/settings.ts)
 in `threert.json`. The CLI, API and desktop flags still diagnose mistakes.
 `threert package` calls [packageHybrid](../android/catalog/hybrid-package.ts)
 to compile the publishing format.
 
 1. Validate all source fields. Resolve an explicit preset into ordinary scale,
    sample, bounce and transparency settings. Preserve zero, false and explicit
-   overrides. The [sample resolver](../packages/three/src/hybrid-quality.ts)
+   overrides. The [sample resolver](../packages/three/src/hybrid/settings/quality.ts)
    is shared with the renderer, including the rule for redundant ambient
    occlusion. A missing preset leaves the choice with the device.
 2. Put original options in `hybrid`. Never serialize a preset name. Give an
@@ -48,7 +48,7 @@ the following two fields.
 ```json
 {
   "hybrid": {
-    "renderScale": 0.87, "rayScale": 0.5, "shadowSamples": 10, "aoSamples": 0,
+    "renderScale": 0.87, "rayScale": 0.5, "shadowSamples": 4, "aoSamples": 0,
     "diffuseSamples": 4, "reflectionSamples": 4, "diffuseBounces": 1,
     "reflectionBounces": 1, "maxTransparentLayers": 8, "maxTransmissionCrossings": 8,
     "upscaler": "auto"

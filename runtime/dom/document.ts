@@ -7,13 +7,17 @@ import { installTouch } from './touch.ts';
 import { pick, PRESS_EVENTS } from './hit.ts';
 import { svgPathProperties } from 'svg-path-properties';
 import { DOMParser, NodeFilter } from 'linkedom';
-import { pseudos } from 'css-select';
+import { aliases, pseudos } from 'css-select';
 import { textBox, canvasMeasure, approximate } from './text-box.ts';
 import { installOptions } from './options.ts';
 import { installFullscreen } from './fullscreen.ts';
-import { installReflection, fullAddress } from './reflect.ts';
+import { elementClasses } from './elements.ts';
+import { installReflection } from './reflect.ts';
+import { installControls } from './controls.ts';
+import { holder, installActions, within } from './actions.ts';
 import { installSheets } from './sheets.ts';
 import { ident } from 'css-tree/utils';
+import { windowCanvasElement } from './window-canvas.ts';
 const g=globalThis as any;
 const set=(o:any,k:string,d:{get?:(this:any)=>any;set?:(this:any,value:any)=>void;value?:any})=>Object.defineProperty(o,k,{configurable:true,...d});
 const rect=(x:number,y:number,width:number,height:number)=>({x,y,width,height,top:y,left:x,right:x+width,bottom:y+height});
@@ -171,10 +175,15 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
       close(){this.closed=true;channels.get(this.name)?.delete(this);}
     };
   }
+  const classes=elementClasses();
   const doc:any=new DOMParser().parseFromString(html,'text/html');
   const view=doc.defaultView;
-  const constructors=['HTMLCanvasElement','HTMLImageElement','HTMLElement','HTMLInputElement','HTMLTextAreaElement','HTMLSelectElement','HTMLOptionElement','HTMLFormElement','HTMLButtonElement','HTMLLinkElement','HTMLStyleElement','HTMLSpanElement','HTMLParagraphElement','HTMLLabelElement','HTMLHeadingElement','HTMLUListElement','HTMLOListElement','HTMLLIElement','HTMLTableElement','HTMLTableRowElement','HTMLTableCellElement','HTMLIFrameElement','HTMLScriptElement','HTMLAudioElement','HTMLVideoElement','HTMLMediaElement','HTMLAnchorElement','HTMLDivElement','Element','Node','SVGElement','MutationObserver','DOMParser','Document','DocumentFragment','CharacterData','Text','Comment','XMLSerializer'];
-  for(const name of constructors) if(view[name])g[name]=view[name];
+  for(const [name,made] of classes)g[name]=made;
+  for(const name of ['Element','Node','SVGElement','MutationObserver','DOMParser','Document','DocumentFragment','CharacterData','Text','Comment','XMLSerializer'])
+    if(view[name]){
+      g[name]=view[name];
+      set(view[name].prototype.constructor,'name',{value:name});
+    }
   g.NodeFilter=NodeFilter;
   // SVG artwork remains in the overlay. Games place labels and checkpoints
   // along the same paths in their JS realm, often many times for one curve.
@@ -250,7 +259,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
   const notifyLink=(el:any)=>{
     if(el.isConnected)styles.linked(el,ok=>el.dispatchEvent(new Event(ok?'load':'error')));
   };
-  installReflection(doc);
+  installReflection(doc,new Map([...classes,['Element',g.Element],['SVGElement',g.SVGElement]]));
   for(const name of ['setAttribute','removeAttribute','toggleAttribute']){
     const own=lp[name];
     set(lp,name,{value(this:any,...said:any[]){
@@ -270,6 +279,17 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
       return res;
     };
   }
+  const windowCanvas=g.__threertGpuCanvas;
+  // The window's canvas is no node of this document, and append() would put its name there as a text.
+  const nodes=(list:any[])=>list.map(n=>n&&typeof n==='object'?n:doc.createTextNode(String(n)));
+  for(const fn of ['append','prepend'] as const){
+    const own=both[fn];
+    if(typeof own==='function')both[fn]=function(this:any,...list:any[]){
+      if(!list.includes(windowCanvas))return own.apply(this,list);
+      const before=fn==='prepend'?this.firstChild:null;
+      for(const n of nodes(list))this.insertBefore(n,before);
+    };
+  }
   const range=Object.getPrototypeOf(doc.createRange());
   range.getBoundingClientRect=function(){
     const p=this.commonAncestorContainer;
@@ -279,21 +299,9 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     return textBoxes.get(el)??box(el);
   };
   range.getClientRects=function(){return [this.getBoundingClientRect()];};
-  const input=Object.getPrototypeOf(doc.createElement('input'));
-  const inputVal=Object.getOwnPropertyDescriptor(input,'value');
-  if(inputVal?.configurable&&inputVal.set&&inputVal.get){
-    set(input,'value',{get:inputVal.get,set(value:string){
-      const s=String(value??'');
-      if(inputVal.get!.call(this)===s)return;
-      inputVal.set!.call(this,s);
-    }});
-  }
-  set(input,'checked',{get(){return this.hasAttribute('checked');},set(value:boolean){
-    const b=!!value;
-    if(this.hasAttribute('checked')===b)return;
-    this.toggleAttribute('checked',b);
-  }});
-  set(input,'valueAsNumber',{get(){return Number(this.value);},set(value:number){this.value=String(value);}});
+  const controls=installControls(doc,classes,(el,what)=>mutations.control(el,what),el=>resetSelect(el));
+  // An element that is hidden loses the focus. The desktop's view says so, a phone's only measures it.
+  const actions=installActions(doc,classes,controls,el=>{const b=desktop?undefined:boxes.get(el);return !!b&&!b.width&&!b.height;});
   if(optimize){
     let nodeCur=element;
     while(nodeCur&&!Object.hasOwn(nodeCur,'textContent'))nodeCur=Object.getPrototypeOf(nodeCur);
@@ -386,7 +394,11 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     if(el.isConnected&&!notifyingLayout)estimates.set(el,estimate);
     return estimate;
   };
-  const chosen=(x:number,y:number)=>pick(active.values(),el=>boxes.get(el),x,y,covered)||doc.querySelector('canvas')||doc.body;
+  // Under a modal dialog nothing else can be hit.
+  const chosen=(x:number,y:number)=>{
+    const top=actions.modals().at(-1),all=top?Array.from(active.values()).filter(el=>within(top,el)):active.values();
+    return pick(all,el=>boxes.get(el),x,y,covered)||top||doc.querySelector('canvas')||stage()||doc.body;
+  };
   doc.elementFromPoint=chosen;
   element.getBoundingClientRect=function(){return box(this);};
   element.getClientRects=function(){
@@ -425,16 +437,11 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     return anim;
   };
   if(!element.getAnimations)element.getAnimations=()=>[];
-  // What a click does when no listener prevents it: a link is followed.
-  const clicked=(el:any)=>{
-    const link=el.closest?.('a[href]');
-    if(!link||link.hasAttribute('download')||/^\s*javascript:/i.test(link.getAttribute('href')))return;
-    const target=link.getAttribute('target');
-    if(target&&!['_self','_top','_parent'].includes(target))g.open(link.getAttribute('href'));
-    else g.location.assign(link.getAttribute('href'));
-  };
   he.click=function(){
-    if(!this.disabled&&this.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true})))clicked(this);
+    if(this.disabled)return;
+    const done=controls.press(this),allowed=this.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true}));
+    done(allowed);
+    if(allowed)actions.clicked(this);
   };
   // Linkedom delegates matches(), closest() and querySelector to css-select.
   // Its default adapter has no focus state. Use the active element of each
@@ -453,22 +460,27 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
       if(!desktop&&focusHost?.getRootNode()!==doc)focusHost=null;
       return focusHost??doc.body??doc.documentElement;
     },
-    set:desktop?(element:any)=>{focusHost=element===doc.body?null:element;}:undefined,
+    set:desktop?(element:any)=>{focusHost=element;}:undefined,
   });
   const focused=(el:any)=>{
     const root=el.getRootNode();
     return root===doc ? focusHost===el : root?.activeElement===el;
   };
+  delete (aliases as any).checked;
   Object.assign(pseudos,{
+    checked:(el:any)=>(el.localName==='option'?el.selected:el.localName==='input'&&/^(?:checkbox|radio)$/.test(el.type)&&el.checked),
     focus:focused,
+    modal:(el:any)=>actions.modals().includes(el),
     'focus-visible':(el:any)=>focused(el)&&(keyboardFocus||el.matches('input,textarea,[contenteditable]')),
-    'focus-within':(el:any)=>el.contains(el.getRootNode()?.activeElement??null),
+    'focus-within':(el:any)=>{const root=el.getRootNode();return el.contains((root===doc?holder(doc):root?.activeElement)??null);},
   });
   he.focus=function(){
-    if(this.disabled||focused(this))return;
+    if(actions.barred(this)||focused(this))return;
     let prior=doc.activeElement;
     while(prior?.shadowRoot?.activeElement)prior=prior.shadowRoot.activeElement;
-    if(prior&&prior!==doc.body&&prior!==this)prior.blur?.();
+    if(focusHost)prior.blur?.();
+    // A listener of that may have given it to another, or taken this one out.
+    if(focusHost||!this.isConnected||actions.barred(this))return;
     let current=this,root;
     while((root=current.getRootNode?.())?.host){root.activeElement=current;current=root.host;}
     focusHost=current;
@@ -484,23 +496,14 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     this.dispatchEvent(new Event('focusout',{bubbles:true}));
   };
   doc.getAnimations??=()=>[];
-  // Linkedom uses HTMLElement for dialogs. Keep state on the individual
-  // element and forward it as an inert attribute in structural snapshots.
-  he.showModal??=he.show??=function(){
-    if(this.localName!=='dialog')return;
-    this.open=true;this.setAttribute('open','');
-  };
-  he.close??=function(value?:string){
-    if(this.localName!=='dialog'||!this.hasAttribute('open'))return;
-    this.open=false;this.removeAttribute('open');
-    if(value!==undefined)this.returnValue=String(value);
-    this.dispatchEvent(new Event('close'));
-  };
   // Route every ordinary 2D canvas to the same ThreeRT canvas implementation used on desktop.
   const cp=Object.getPrototypeOf(doc.createElement('canvas'));
   const previews=new CanvasPreviews();
-  const windowCanvas=g.__threertGpuCanvas;
   let primary:any;
+  // A renderer made without a canvas draws on the window's own. Put into the page it is an element like another: presses
+  // reach it, and what it does not stop goes on to its parent.
+  const stage=()=>primary??(!desktop&&windowCanvas?._ctx&&windowCanvas.parentNode?windowCanvas:undefined);
+  if(!desktop&&windowCanvas)windowCanvasElement(windowCanvas,doc);
   if(desktop)cp._eventParent=function(){return this.parentNode??(this===primary?doc:null);};
   function bindWindow(canvas:any){
     if(!(canvas instanceof cp.constructor)||canvas.ownerDocument!==doc)
@@ -581,24 +584,63 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     return ctx;
   };
   const ip=Object.getPrototypeOf(doc.createElement('img'));
-  ip._imageId=0;
-  ip._loaded=function(id:number,w:number,h:number){
-    this._imageId=id; this.naturalWidth=w;this.naturalHeight=h;this.complete=true;
-    if(!this.width)this.width=w;if(!this.height)this.height=h;
-    this.dispatchEvent(new Event('load'));
+  // The picture of an image in this realm, `null` while it is on its way. Its attribute says which, however it was
+  // written. The view loads for itself what is on the page, so here one that is in markup waits until something asks.
+  const pictures=new WeakMap<object,{id:number;width:number;height:number}|null>();
+  // Who has asked to be told of the picture that is on its way. When another takes its place it does not come any more.
+  const decoding=new WeakMap<object,(()=>void)[]>();
+  const settle=(el:object)=>{
+    const asked=decoding.get(el);
+    decoding.delete(el);
+    asked?.forEach(tell=>tell());
   };
-  ip._failed=function(){this.complete=true;this.dispatchEvent(new Event('error'));};
-  ip.decode=function(){return this.complete?Promise.resolve():new Promise((res,rej)=>{
-    this.addEventListener('load',res,{once:true});this.addEventListener('error',rej,{once:true});
+  const load=(el:any)=>{
+    const old=pictures.get(el)?.id??0,src=el.getAttribute('src');
+    if(src===null)pictures.delete(el);else pictures.set(el,null);
+    settle(el);
+    surfaces.loadImage?.(el,src,old);
+  };
+  const arrived=(el:any,event:string,id=0,width=0,height=0)=>{
+    pictures.set(el,{id,width,height});
+    settle(el);
+    el.dispatchEvent(new Event(event));
+  };
+  const picture=(el:any)=>{
+    if(!pictures.has(el)&&el.getAttribute('src'))load(el);
+    return pictures.get(el);
+  };
+  for(const name of ['setAttribute','removeAttribute','toggleAttribute']){
+    const own=ip[name];
+    set(ip,name,{value(this:any,...said:any[]){
+      const result=own.apply(this,said);
+      if(/^src$/i.test(said[0]))load(this);
+      return result;
+    }});
+  }
+  set(ip,'_imageId',{get(){return picture(this)?.id??0;}});
+  ip._loaded=function(id:number,width:number,height:number){arrived(this,'load',id,width,height);};
+  ip._failed=function(){arrived(this,'error');};
+  set(ip,'complete',{get(){return !this.getAttribute('src')||picture(this)!==null;}});
+  for(const side of ['width','height'] as const){
+    const natural=side==='width'?'naturalWidth':'naturalHeight';
+    set(ip,natural,{get(){return picture(this)?.[side]??0;}});
+    // As it stands on the page, or else as it is.
+    const said=Object.getOwnPropertyDescriptor(ip,side)!;
+    set(ip,side,{get(){
+      const shown=this.isConnected&&boxes.get(this);
+      return shown?Math.round(shown[side]):this.hasAttribute(side)?said.get!.call(this):this[natural];
+    },set:said.set});
+  }
+  ip.decode=function(){return new Promise<void>((res,rej)=>{
+    const tell=()=>pictures.get(this)?.id?res():rej(new DOMException('The source image cannot be decoded.','EncodingError'));
+    if(this.complete)tell();
+    else decoding.set(this,[...decoding.get(this)??[],tell]);
   });};
-  set(ip,'src',{get(){return fullAddress(this,'src');},set(url:string){
-    this.setAttribute('src',url);this.complete=false;surfaces.loadImage!(this,url);
-  }});
-  g.Image=function(w?:number,h?:number){const im=doc.createElement('img');if(w)im.width=w;if(h)im.height=h;return im;};
+  g.Image=function(w?:number,h?:number){const im=doc.createElement('img');if(w!==undefined)im.width=w;if(h!==undefined)im.height=h;return im;};
   g.Image.prototype=ip;
 
-  const tracked='button,a,input,select,textarea,label,canvas,[role=button],[data-action],[tabindex],[data-trt-id]';
-  const mutations=new OverlayChanges(doc,g.MutationObserver,desktop);
+  const tracked='button,a,input,select,textarea,label,summary,dialog,canvas,[role=button],[data-action],[tabindex],[data-trt-id]';
+  const mutations=new OverlayChanges(doc,g.MutationObserver,desktop,controls.state);
   // The realm's canvases draw with the fonts of the page's style sheets, and
   // the HUD's text with those a script adds.
   const styles=installSheets(doc,{read,changed:()=>mutations.invalidate()});
@@ -615,7 +657,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     if(options.mode==='open')mutations.invalidate();
     return root;
   };
-  installOptions(doc,g,el=>mutations.selection(el));
+  const resetSelect=installOptions(doc,g,el=>mutations.selection(el));
   const rewriteHudBlobs=installHudBlobs(g,()=>mutations.invalidate());
   if(optimize){
     for(const target of [Object.getPrototypeOf(doc),element]){
@@ -704,6 +746,8 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
         }else if(e.localName==='canvas'&&e._kind==='webgpu'&&e!==primary){
           previews.attach(e);
         }
+        // A press on a phone is given to the nearest element that is measured. One in a dialog is not one beside it.
+        if(!desktop&&e.localName==='dialog'&&e.open)for(const inside of e.children)track(inside);
       }
     });
     const images:Array<[number,string]>=[];
@@ -740,12 +784,12 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     const cls=doc.body.className,style=doc.body.getAttribute('style')||'';
     const htmlClass=doc.documentElement.className,htmlStyle=doc.documentElement.getAttribute('style')||'';
     const bodyAttrs=rootAttributes(doc.body),htmlAttrs=rootAttributes(doc.documentElement);
-    const choices=mutations.choices;
-    const combined=JSON.stringify([cls,style,htmlClass,htmlStyle,bodyAttrs,htmlAttrs,choices,shadows])+'|'+body;
+    const choices=mutations.choices,modals=actions.modals().map(el=>el.__trtKey);
+    const combined=JSON.stringify([cls,style,htmlClass,htmlStyle,bodyAttrs,htmlAttrs,choices,shadows,modals])+'|'+body;
     if(head!==sentHead||combined!==sentBody){
       // A structural HUD change does not invalidate a previously sent
       // stylesheet. Keep an empty string significant when styles are removed.
-      post({type:'overlay',head:head===sentHead?undefined:head,body,shadows,pointer,cls,style,htmlClass,htmlStyle,bodyAttrs,htmlAttrs,images,patches:choices.length?choices:undefined});
+      post({type:'overlay',head:head===sentHead?undefined:head,body,shadows,pointer,cls,style,htmlClass,htmlStyle,bodyAttrs,htmlAttrs,images,patches:choices.length?choices:undefined,modals:modals.length?modals:undefined});
       sentHead=head;sentBody=combined;
     }else if(images.length)post({type:'overlay',images});
   }
@@ -770,7 +814,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     await Promise.race([sheets,limit]);
     clearTimeout(late);
   }
-  const touch=installTouch(g,e=>active.get(e.target??0)??chosen(e.x,e.y),captures);
+  const touch=installTouch(g,e=>active.get(e.target??0)??chosen(e.x,e.y),captures,actions.clicked);
   function inputEvent(e:any){
     if(e.type==='hud-ready'){
       mutations.invalidate();sentHead=undefined;sentBody='';lastTime=-1e3;lastCanvasTime=-1e3;lastGpuTime=-1e3;
@@ -819,13 +863,9 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     else if(e.type==='form'){
       const el=active.get(e.target);
       if(!el?.isConnected||!el.matches('input,select,textarea')||el.disabled)return true;
-      if(el.localName==='select'&&Number.isInteger(e.selectedIndex))el.selectedIndex=e.selectedIndex;
+      if(el.localName!=='select'){if(!controls.entered(el,e))return true;}
+      else if(Number.isInteger(e.selectedIndex))el.selectedIndex=e.selectedIndex;
       else if(typeof e.value==='string')el.value=e.value;
-      if(typeof e.checked==='boolean'&&el.checked!==e.checked){
-        if(el.type==='radio'&&e.checked)
-          for(const other of doc.querySelectorAll('input[type=radio]'))if(other.name===el.name)other.checked=false;
-        el.checked=e.checked;
-      }
       if(e.event==='input'&&desktop&&e.edit)el.dispatchEvent(new InputEvent('input',{...e.edit,bubbles:true}));
       else if(e.event==='input'||e.event==='change')el.dispatchEvent(new Event(e.event,{bubbles:true}));
     }else return false;
@@ -836,7 +876,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     const hit=chosen(x,y);
     return hit===doc.body||hit?.localName==='canvas'?primary??hit:hit;
   }
-  return {doc,flush,prepareLayout,primary:()=>primary,input:inputEvent,pick:pickAt,captures,clicked,
+  return {doc,flush,changed:()=>mutations.dirty,prepareLayout,primary:stage,input:inputEvent,pick:pickAt,captures,clicked:actions.clicked,keyed:actions.keyed,barred:actions.barred,leave:controls.leave,
     target:(id:number,key:number)=>id?active.get(id):mutations.node(key),
     track,bindWindow,unbindWindow};
 }

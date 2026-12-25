@@ -2,12 +2,18 @@
 // r187 integration points absent from the public types. Keep feature tests
 // here so a changed Three implementation can decline an optional operation.
 import * as T from "three/webgpu";
-import type { ReconstructionAPI } from "./hybrid-reconstruction.ts";
+import type { JointDenoiser, Upscaler } from "./hybrid/settings/options.ts";
 
 // A shader builder can throw a full source dump or a non-Error value.
 export function failureDetail(cause: unknown, limit = 240) {
   const detail = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "unexpected error";
   return detail.replace(/\s+/g, " ").slice(0, limit);
+}
+
+// Keep one bounded, single-line cause in reports even if a third-party
+// shader builder throws the full source text or a non-Error value.
+export function failureMessage(stage: string, cause: unknown): string {
+  return stage + ": " + failureDetail(cause);
 }
 
 export type Analytic = T.AnalyticLightNode<T.Light>;
@@ -88,6 +94,29 @@ export interface NativeWorld {
   ): number;
 }
 
+// Device time is the sum of actual queue batches. A pair of JS submits
+// cannot distinguish GPU work from the time the CPU spends recording it.
+export interface ViewTiming {
+  /** A nested sample returns null. False means timing is unavailable. */
+  begin(): boolean | null;
+  end(): void;
+  /** null while pending, zero for an incomplete sample, negative on failure. */
+  readMs(): number | null;
+}
+
+/** What the host made of a request to reconstruct a view. */
+export type ReconstructionStatus = { method: Exclude<Upscaler, "auto" | "off"> | JointDenoiser; version?: string | null; reason: string | null; input: [number, number] };
+
+export interface ReconstructionAPI {
+  readonly hasOidn: boolean;
+  readonly viewTiming?: ViewTiming;
+  prepareReconstruction(mode: string, iw: number, ih: number, w: number, h: number): ReconstructionStatus;
+  reconstruct(color: GPUTexture, output: GPUTexture, depth: GPUTexture, normals: GPUTexture,
+    velocity: GPUTexture | undefined, movement: GPUBuffer | undefined, specular: GPUTexture | undefined,
+    camera: Float32Array, reflectionSurface?: GPUTexture, materialAlbedo?: GPUTexture): ReconstructionStatus;
+  denoiseHdr(color: GPUTexture, exposure: number): boolean;
+}
+
 export interface RayScene extends ReconstructionAPI {
   readonly library: string;
   readonly radianceLibrary: string;
@@ -164,6 +193,7 @@ export function nativeBackend(renderer: T.WebGPURenderer) {
 export function geometryManagers(renderer: T.WebGPURenderer) {
   return renderer as unknown as { _geometries?: { attributeCall: WeakMap<T.BufferAttribute,number> }; _attributes: {
     has(a: T.BufferAttribute): boolean;
+    get(a: T.BufferAttribute): { version?: number };
     update(a: T.BufferAttribute, type: number): void;
     delete(a: T.BufferAttribute): void;
   } };
@@ -171,7 +201,9 @@ export function geometryManagers(renderer: T.WebGPURenderer) {
 
 // Update off-camera casters and storage through Three’s own manager.
 export function attributeBuffer(renderer: T.WebGPURenderer, attribute: T.BufferAttribute, type: 1 | 2 | 3) {
-  geometryManagers(renderer)._attributes.update(attribute, type);
+  const { _attributes: attributes } = geometryManagers(renderer);
+  // The condition of its update, which leaves an object behind even when there is nothing to do.
+  if (attributes.get(attribute).version !== attribute.version || attribute.usage === T.DynamicDrawUsage) attributes.update(attribute, type);
   return nativeBackend(renderer).get(attribute).buffer;
 }
 
@@ -180,6 +212,7 @@ export function rendererTime(renderer: T.WebGPURenderer) {
   return frame?.time ?? performance.now() / 1000;
 }
 
+export type Draw = NonNullable<ReturnType<T.WebGPURenderer["getRenderObjectFunction"]>>;
 export type Context = T.WebGPURenderer["contextNode"];
 export type Builder = {
   context: LightingHooks;
@@ -195,9 +228,46 @@ export type LightingHooks = {
   ao?: T.Node<"float">;
   indirectDiffuse?: T.Node<"vec4">;
   indirectSpecular?: T.Node<"vec4">;
-  overrideNodes?: Map<T.Node, (b: Builder) => T.Node>;
+  /** Of the material being built, with the environment and the light map it brings along. */
+  lightingModel?: T.LightingModel;
+  materialLightings?: T.Node[];
+  /** What builds in place of a node, or null for a node that stays as it is. */
+  overrideNodes?: Map<T.Node, ((b: Builder) => T.Node) | null>;
+  getTextureBias?: GetTextureBias;
   getOutput?(input: T.Node<"vec4">, builder: Builder): T.Node<"vec4">;
 };
+
+/** Levels of detail to add to a sample whose level follows from the picture. */
+export type GetTextureBias = (node: T.TextureNode, builder: TextureBuilder) => T.Node<"float"> | null;
+export type TextureBuilder = Pick<Builder, "context"> & {
+  material: T.Material | null;
+  shaderStage: string | null;
+  isUnfilterable(texture: T.Texture): boolean;
+  getNodeProperties(node: T.Node): Record<string, T.Node | null | undefined>;
+};
+let biased = false;
+
+/** WebGPU samplers have no LOD bias, and r188 has no hook for one: `getTextureGradient` leaves out every texture with
+ * coordinates of its own. Let a context add a bias to the samples of a material. Without the hook nothing changes. */
+export function allowTextureBias() {
+  if (biased) return;
+  biased = true;
+  const { prototype } = T.TextureNode, { setup } = prototype;
+  prototype.setup = function (this: T.TextureNode, builder: T.NodeBuilder) {
+    const result = setup.call(this, builder);
+    const b = builder as unknown as TextureBuilder;
+    const bias = b.context.getTextureBias?.(this, b);
+    if (!bias) return result;
+    const sample = b.getNodeProperties(this);
+    if (sample.levelNode || sample.compareNode || sample.compareStepNode || sample.gatherNode) return result;
+    // Three takes the bias before the gradients, and has no function with both.
+    if (sample.gradNodeX && !sample.biasNode) {
+      for (const axis of ["gradNodeX", "gradNodeY"]) sample[axis] = (sample[axis] as T.Node<"vec2">).mul(bias.exp2());
+    } else sample.biasNode = sample.biasNode ? bias.add(sample.biasNode as T.Node<"float">) : bias;
+    return result;
+  };
+}
+
 // ContextNode.getFlowContextData is part of r188, missing in its declarations.
 export function flow(node: Context) {
   return (node as Context & { getFlowContextData(): LightingHooks }).getFlowContextData();

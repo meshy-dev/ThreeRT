@@ -1,55 +1,57 @@
 // Every light that reaches a point must be in the grid cell of that point.
 // Compare the lights a cell lists with a loop over the whole list.
 import * as T from "three/webgpu";
-import { lightWalkWGSL } from "../../packages/three/src/hybrid-light-grid.ts";
-import { lightListsWGSL, MaterialLights } from "../../packages/three/src/hybrid-lights.ts";
-import { localFalloff } from "../../packages/three/src/hybrid-volumes.ts";
+import { RenderGraph } from "../../packages/three/src/hybrid/graph/graph.ts";
+import { lightWalkWGSL } from "../../packages/three/src/hybrid/lights/light-grid.ts";
+import { LightLists } from "../../packages/three/src/hybrid/lights/light-lists.ts";
+import { lightListsWGSL } from "../../packages/three/src/hybrid/lights/light-table.ts";
+import { Shader } from "../../packages/three/src/hybrid/graph/shader.ts";
+import { Light, lightWGSL } from "../../packages/three/src/hybrid/view/light.ts";
 
 declare const __threertGpuCanvas: HTMLCanvasElement;
 declare const __native: { sys: { exit(code: number): void } };
 
 const points = 1 << 16;
-const checkWGSL = /* wgsl */ `
+const checkGrid = new Shader("light grid check", /* wgsl */ `
+const PI = 3.14159265;
+${Light.wgsl}${lightWGSL}
 ${lightListsWGSL}
-${localFalloff}
-${lightWalkWGSL(true)}
-@group(0) @binding(0) var<storage, read> points: array<vec4f>;
+${lightWalkWGSL}
+@group(0) var<storage, read> points: array<vec4f>;
 // The share of the light that the cell leaves out, the lights it lists, the
-// lights that arrive, and whether the order is wrong or a sky light is missing.
-@group(0) @binding(1) var<storage, read_write> results: array<vec4f>;
+// lights that arrive, and whether the order is wrong or a light without a place is missing.
+@group(0) var<storage, read_write> results: array<vec4f>;
 
 @compute @workgroup_size(64) fn check(@builtin(global_invocation_id) id: vec3u) {
   let p = points[id.x].xyz;
-  let list = u32(points[id.x].w);
-  let count = u32(listedVector(list, 0u).w);
-  var walk = walkLights(count, lightCell(list, p));
+  let list = lightList(0u);
+  var walk = walkLights(list, p);
   var next = nextLight(&walk);
   var missed = 0.0;
   var total = 0.0;
   var listed = 0.0;
   var arriving = 0.0;
   var wrong = 0.0;
-  for (var i = 0u; i < count; i++) {
-    let light = listedLight(list + 1u + i);
-    let kind = listedSource(light).w;
-    let delta = light.source.xyz - p;
+  for (var row = list.first; row < list.first + list.count; row++) {
+    let light = lightAt(row);
+    let delta = light.position - p;
     let dist = max(length(delta), 0.0001);
-    let found = next == i;
+    let found = next == row;
     if (found) { listed += 1.0; next = nextLight(&walk); }
-    if (kind != 1.0) {
+    if (lightKind(light) != LOCAL_LIGHT) {
       if (!found) { wrong = 1.0; }
       continue;
     }
-    let amount = localAttenuation(light.falloff, dist, dot(delta / dist, light.spot.xyz));
-    if (amount > 0.0 && !found && all(light.energy.rgb == vec3f(0))) { wrong = 1.0; }
-    let energy = amount * max(light.energy.r, max(light.energy.g, light.energy.b));
+    let amount = lightFalloff(light, dist, dot(delta / dist, light.direction));
+    if (amount > 0.0 && !found && all(light.color == vec3f(0))) { wrong = 1.0; }
+    let energy = amount * max(light.color.r, max(light.color.g, light.color.b));
     arriving += f32(energy > 0.0);
     total += energy;
     if (!found) { missed += energy; }
   }
   if (next != NO_LIGHT) { wrong = 1.0; }
   results[id.x] = vec4f(missed / max(total, 1e-30), listed, arriving, wrong);
-}`;
+}`).kernel("check");
 
 let seed = 7;
 const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
@@ -72,15 +74,14 @@ function sceneLights({ count, size, range, center = new T.Vector3() }: Scene) {
   });
 }
 
-async function check(device: GPUDevice, pipeline: GPUComputePipeline, scene: Scene) {
-  const lists = new MaterialLights();
+async function check(device: GPUDevice, scene: Scene) {
+  const lists = new LightLists();
   const camera = new T.PerspectiveCamera();
   camera.position.copy(scene.eye);
   camera.updateMatrixWorld();
-  const params = new Float32Array(64);
   lists.begin();
   lists.scene.push(...sceneLights(scene));
-  lists.finishScene([], params, camera);
+  lists.finishScene(camera);
   lists.upload(device);
 
   const data = new Float32Array(points * 4);
@@ -90,23 +91,18 @@ async function check(device: GPUDevice, pipeline: GPUComputePipeline, scene: Sce
     const size = [0.02, 0.3, 1, 20][i % 4]! * scene.size;
     const p = [spread(size), spread(size) * 0.3, spread(size)].map((v, k) => v + ((i % 4 < 2 ? scene.eye : scene.center)?.getComponent(k) ?? 0));
     data.set(i % 16 < 4 ? p.map(v => Math.round(v * 2) / 2) : p, 4 * i);
-    data[4 * i + 3] = params[55]!;
   }
   const { STORAGE, COPY_DST, COPY_SRC, MAP_READ } = GPUBufferUsage;
   const input = device.createBuffer({ size: data.byteLength, usage: STORAGE | COPY_DST });
   const output = device.createBuffer({ size: data.byteLength, usage: STORAGE | COPY_SRC });
   const read = device.createBuffer({ size: data.byteLength, usage: MAP_READ | COPY_DST });
   device.queue.writeBuffer(input, 0, data);
-  const encoder = device.createCommandEncoder();
-  lists.updateGrid(device, encoder);
-  const pass = encoder.beginComputePass();
-  pass.setPipeline(pipeline);
-  pass.setBindGroup(0, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
-    { binding: 0, resource: { buffer: input } }, { binding: 1, resource: { buffer: output } },
-    { binding: 52, resource: { buffer: lists.rows.buffer! } },
-  ] }));
-  pass.dispatchWorkgroups(points / 64);
-  pass.end();
+  const encoder = device.createCommandEncoder(), graph = new RenderGraph(device);
+  graph.beginRecording(0);
+  lists.updateGrid(graph);
+  graph.addDispatch(checkGrid, { points: input, results: graph.import("results", output),
+    lightRows: graph.import("lights", lists.rows.buffer!) }, points / 64);
+  graph.endRecordingAndExecute(encoder);
   encoder.copyBufferToBuffer(output, 0, read, 0, data.byteLength);
   device.queue.submit([encoder.finish()]);
   await read.mapAsync(GPUMapMode.READ);
@@ -129,8 +125,6 @@ async function main() {
   const renderer = new T.WebGPURenderer({ canvas: __threertGpuCanvas, antialias: false });
   await renderer.init();
   const { device } = renderer.backend as unknown as { device: GPUDevice };
-  const module = device.createShaderModule({ code: checkWGSL });
-  const pipeline = device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: "check" } });
   const street = (i: number) => 4 + i % 11;
   const scenes: Scene[] = [
     { name: "one light", count: 1, size: 10, range: () => 5, eye: new T.Vector3(1, 2, 3) },
@@ -143,7 +137,7 @@ async function main() {
     { name: "one far away", count: 100, size: 120, range: i => i === 50 ? Infinity : street(i), eye: new T.Vector3(-9e4, 5, 0) },
     { name: "mixed", count: 300, size: 200, range: i => i % 5 ? street(i) : 0, eye: new T.Vector3(20, 2, 0) },
   ];
-  for (const scene of scenes) await check(device, pipeline, scene);
+  for (const scene of scenes) await check(device, scene);
   console.log("light grid checks passed");
   __native.sys.exit(0);
 }

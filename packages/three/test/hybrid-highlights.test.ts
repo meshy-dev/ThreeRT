@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import * as T from "three/webgpu";
-import { checkHybridOptions } from "../src/hybrid-options.ts";
-import { context, vec3 } from "three/tsl";
-import { directLights, type DirectHighlights } from "../src/hybrid-highlights.ts";
-import { LightLoop } from "../src/hybrid-light-loop.ts";
-import { KeepLookup } from "../src/hybrid-overrides.ts";
-import { SpecularAA } from "../src/hybrid-specular-aa.ts";
+import { checkHybridOptions } from "../src/hybrid/settings/options.ts";
+import { vec3 } from "three/tsl";
+import { directLights, type DirectHighlights } from "../src/hybrid/lights/highlights.ts";
+import { LightLoop } from "../src/hybrid/lights/light-loop.ts";
+import { KeepLookup } from "../src/hybrid/raster/overrides.ts";
+import { SpecularAA } from "../src/hybrid/raster/specular-aa.ts";
 import type { Builder } from "../src/three-compat.ts";
-import { LightWriter, sourceRadius } from "../src/hybrid-lights.ts";
+import { LightWriter, sourceRadius } from "../src/hybrid/lights/lights.ts";
+import { Light } from "../src/hybrid/view/light.ts";
+import { cameraShader } from "./camera-shader.ts";
 
 test("only standard point and spot sources change the standard light list", () => {
   assert.throws(() => checkHybridOptions({ finiteLightSpecular: 1 as unknown as boolean }), /finiteLightSpecular/);
@@ -51,51 +53,25 @@ test("only standard point and spot sources change the standard light list", () =
 test("explicit radius agrees with shadow sampling while the implicit shadow default stays separate", () => {
   const light = new T.SpotLight();
   const writer = new LightWriter();
-  const radius = () => writer.write(light, new Float32Array(16), 0, 4, 8, 12);
+  const row = Light.create();
+  const radius = () => { writer.write(light, row); return row.radius; };
   for (const value of [0, 0.25, 2, 2000]) {
     light.userData.radius = value;
     assert.equal(sourceRadius(light, 0), Math.min(1000, value));
-    assert.equal(radius(), sourceRadius(light, 0));
+    assert.equal(radius(), Math.fround(sourceRadius(light, 0)));
   }
   for (const value of [undefined, NaN, -1, Infinity, "1"]) {
     light.userData.radius = value;
     assert.equal(sourceRadius(light, 0), 0);
-    assert.equal(radius(), writer.defaultRadius);
+    assert.equal(radius(), Math.fround(writer.lampRadius));
   }
 });
 
-// Build the camera shader on the CPU, as the hybrid pass installs its hooks.
 function fragment(direct: DirectHighlights, light: T.Light | T.Light[] = new T.PointLight(), clearcoat = 1,
   overrides?: Map<T.Node, unknown>) {
   const material = new T.MeshPhysicalNodeMaterial({ clearcoat, normalMap: new T.DataTexture(new Uint8Array(4), 1, 1) });
-  const mesh = new T.Mesh(new T.PlaneGeometry(), material);
-  const target = new T.RenderTarget(1, 1);
-  const renderer = new T.WebGPURenderer({ canvas: { width: 1, height: 1, style: {} } as HTMLCanvasElement });
-  Object.assign(renderer, {
-    getRenderTarget: () => target, getMRT: () => null,
-    shadowMap: { enabled: true }, hasFeature: () => false, hasCompatibility: () => false,
-    _bindings: { getSharedBindGroup: (group: unknown) => group },
-  });
-  const builder = new T.WGSLNodeBuilder(mesh, renderer) as T.WGSLNodeBuilder & {
-    build(): void; scene: T.Scene; fragmentShader: string; lightsNode: T.LightsNode; context: object;
-  };
-  const lights = new T.LightsNode().setLights([light].flat());
-  if (overrides) mesh.receiveShadow = true;
-  const node = context({ overrideNodes: overrides ?? new Map([[lights, (b: Builder) => directLights(b, lights, direct)]]) });
-  try {
-    builder.camera = new T.PerspectiveCamera();
-    builder.scene = new T.Scene();
-    builder.lightsNode = lights;
-    Object.assign(builder.context, (node as unknown as { value: object }).value);
-    builder.build();
-    return builder.fragmentShader;
-  } finally {
-    mesh.geometry.dispose();
-    material.normalMap?.dispose();
-    material.dispose();
-    target.dispose();
-    renderer.dispose();
-  }
+  return cameraShader(material, [light].flat(),
+    lights => overrides ?? new Map([[lights, (b: Builder) => directLights(b, lights, direct)]]), !!overrides);
 }
 
 test("the camera shader widens local highlights in both lobes and leaves distant lights alone", () => {
@@ -153,13 +129,15 @@ test("the loop holds the lights that reach the view, with the slot of a traced s
   cone.target.updateMatrixWorld();
   cone.userData.radius = 0.25;
   const loop = new LightLoop([off, behind, near, endless, cone]);
-  loop.update(camera, [cone, near], 0.06);
+  const writer = new LightWriter();
+  writer.finiteLightSpecular = true;
+  loop.update(camera, [cone, near], writer);
   assert.equal(loop.count.value, 3);
   const rows = loop.data.array as T.Vector4[], round = (v: T.Vector4) => v.toArray().map(x => +x.toFixed(4) + 0);
   assert.deepEqual(round(rows[0]!), [1, 2, -7, 5]);
   assert.deepEqual(round(rows[1]!), [2, 2, 2, 1.5]);
   assert.deepEqual(round(rows[2]!), [0, 0, 0, -2]);
-  assert.deepEqual(round(rows[3]!), [-1, 1, 0.06, 0]);
+  assert.deepEqual(round(rows[3]!), [-1, 1, 0.025, 0]);
   assert.deepEqual(round(rows[4]!), [0, 0, 30, 0]);
   assert.deepEqual(round(rows[5]!), [0, 1, 0, 2]);
   assert.equal(rows[7]!.y, -1);

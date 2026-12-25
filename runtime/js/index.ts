@@ -46,8 +46,10 @@ class RuntimeImage extends events.EventTarget implements ImageHost {
   get src() { return this.source; }
   set src(value: string) {
     this.source = String(value);
+    const old = this._imageId;
+    this._imageId = this.naturalWidth = this.naturalHeight = 0;
     this.complete = false;
-    surfaces.loadImage!(this, this.source);
+    surfaces.loadImage!(this, this.source, old);
   }
   _loaded(id: number, width: number, height: number) {
     this._imageId = id;
@@ -73,7 +75,7 @@ export function installRuntime() {
 
   // events
   for (const k of ["Event", "CustomEvent", "UIEvent", "FocusEvent", "MouseEvent", "PointerEvent", "WheelEvent", "KeyboardEvent",
-    "InputEvent", "CompositionEvent", "SubmitEvent", "ErrorEvent", "MessageEvent", "CloseEvent", "ProgressEvent", "EventTarget"] as const) {
+    "InputEvent", "CompositionEvent", "SubmitEvent", "ToggleEvent", "ErrorEvent", "MessageEvent", "CloseEvent", "ProgressEvent", "EventTarget"] as const) {
     g[k] = (events as any)[k];
   }
   g.DOMException = events.DOMExceptionImpl;
@@ -160,6 +162,7 @@ export function installRuntime() {
   if (__native.c2d && !g.Image) Object.assign(g, { Image: RuntimeImage, HTMLImageElement: RuntimeImage });
   if (__native.net || __native.sys.readAsset) installNet();
   installThreeRTCapabilities().setStorageFeatures(win.localStoragePersists ? ["local", "persistent"] : ["local"]);
+  if (__native.sys.memory) installThreeRTCapabilities().setMemorySource(__native.sys.memory);
   if (__native.audio) installAudio();
   installOS(); // ThreeRT.os: app icons, wallpaper, appearance... (empty without __native.os)
 

@@ -17,7 +17,8 @@ import {
   vec3,
   vec4,
 } from "three/tsl";
-import { BounceMaterials } from "../src/hybrid-bounce.ts";
+import { BounceMaterials } from "../src/hybrid/tracing/bounce.ts";
+import { ViewParams } from "../src/hybrid/view/view.ts";
 
 function table(previous?: BounceMaterials) {
   const device = { limits: { maxTextureArrayLayers: 256 } } as GPUDevice;
@@ -121,7 +122,7 @@ test("section selection follows shared attributes and rechecks converted input l
   const mesh = new T.Mesh(g, m);
   g.setAttribute("paint", g.getAttribute("normal").clone());
   m.colorNode = attribute("paint", "vec3");
-  hits.begin(new T.Scene(), new T.PerspectiveCamera(), new Float32Array(128), 0);
+  hits.begin(new T.Scene(), new T.PerspectiveCamera(), ViewParams.create(), 0);
   const program = hits.compileMaterial(m, g, 1);
   assert.ok(program.fn);
   const view = g.clone();
@@ -278,33 +279,34 @@ test("shader UV requirements follow program changes and live texture bindings", 
   let slot = 0;
   hits.textures.add = t => (t === map ? slot : 0);
   function draw() {
-    hits.begin(scene, camera, new Float32Array(128), 0);
+    hits.begin(scene, camera, ViewParams.create(), 0);
     return hits.reserve(m, geometry, mesh);
   }
 
   m.roughnessNode = uv().x;
-  const first = draw();
-  assert.ok(first.info.fn);
+  // The next view uses its records again.
+  const first = draw(), program = first.info.fn;
+  assert.ok(program);
   assert.ok(first.attr);
-  assert.equal(draw().info.fn, first.info.fn);
+  assert.equal(draw().info.fn, program);
 
   m.roughnessNode = uniform(0.4);
   m.needsUpdate = true;
-  const constant = draw();
-  assert.ok(constant.info.fn);
-  assert.notEqual(constant.info.fn, first.info.fn);
+  const constant = draw(), changed = constant.info.fn;
+  assert.ok(changed);
+  assert.notEqual(changed, program);
   assert.equal(constant.attr, undefined);
 
   m.map = map;
   slot = 2;
   const textured = draw();
-  assert.equal(textured.info.fn, constant.info.fn);
+  assert.equal(textured.info.fn, changed);
   assert.ok(textured.attr);
   assert.equal(textured.values[12], 2);
   map.channel = 1;
   slot = 0;
   const missing = draw();
-  assert.equal(missing.info.fn, constant.info.fn);
+  assert.equal(missing.info.fn, changed);
   assert.equal(missing.info.uvMask, 2);
   assert.equal(missing.attr, undefined);
   slot = 3;
@@ -326,7 +328,7 @@ test("UV streams follow the selected shader when a texture becomes unavailable",
   let available = true;
   hits.textures.add = t => (t === image && available ? 1 : 0);
   function draw() {
-    hits.begin(scene, camera, new Float32Array(128), 0);
+    hits.begin(scene, camera, ViewParams.create(), 0);
     return hits.reserve(m, geometry, mesh);
   }
 
