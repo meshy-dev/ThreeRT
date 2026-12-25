@@ -460,7 +460,7 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
       if(!desktop&&focusHost?.getRootNode()!==doc)focusHost=null;
       return focusHost??doc.body??doc.documentElement;
     },
-    set:desktop?(element:any)=>{focusHost=element===doc.body?null:element;}:undefined,
+    set:desktop?(element:any)=>{focusHost=element;}:undefined,
   });
   const focused=(el:any)=>{
     const root=el.getRootNode();
