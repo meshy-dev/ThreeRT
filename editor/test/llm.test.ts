@@ -113,7 +113,7 @@ process.stdin.on("data", d => { const lines = (rest + d).split("\\n"); rest = li
   if (q === "limit") { say({ type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt: 99 } }); say({ type: "result", is_error: true, result: "You have hit your limit" }); return; }
   if (q === "sign-in") { say({ type: "result", is_error: true, result: "Not logged in · Please run /login" }); return; }
   part('{"add":["' + q + '"],"sli'); await wait(40); part('ders":[]}'); await wait(40);
-  say({ type: "result", structured_output: { add: [q === "who" ? process.pid : q], sliders: [] }, usage: { input_tokens: 5, output_tokens: 7 } });
+  say({ type: "result", structured_output: { add: [q === "who" ? process.pid : q === "files" ? require("node:fs").readdirSync(".").length : q], sliders: [] }, usage: { input_tokens: 5, output_tokens: 7 } });
 }); });
 process.stdin.on("end", () => process.exit(0));
 `, { mode: 0o755 });
@@ -122,6 +122,7 @@ process.stdin.on("end", () => process.exit(0));
     const model = new Claude({ model: "m", effort: "low", system: "s", schema: {} }, 1), early: unknown[] = [], talk = model.open(), reply = await talk.ask("one", v => early.push(v));
     assert.deepEqual([reply.value, early, reply.outputTokens], [{ add: ["one"], sliders: [] }, [{ add: ["one"] }], 7]);
     assert.deepEqual((await talk.ask("again")).value, { add: ["again"], sliders: [] });
+    assert.deepEqual((await talk.ask("files")).value, { add: [0], sliders: [] }, "nothing of any project is around it");
     await assert.rejects(talk.ask("limit"), (e: Error) => e instanceof LimitError && e.resetsAt === 99);
     talk.close();
     // A note takes a process that is up already. The second try of one whose answer was lost starts its own.

@@ -376,7 +376,7 @@ async function fromPage(job: Job): Promise<Made> {
     return addon && resolveName("three", base) && /\/build\/[^/]+$/.test(threeURL) ? written(new URL("../examples/jsm/" + addon, threeURL).href) : undefined;
   };
   const hasThree = !!threeURL || !!library, before = job.before && hasThree ? await bundleBefore(job, facts, reach, named ? "esm" : "iife") : undefined;
-  if (job.before && !hasThree) throw new Error(`${page} doesn't load a three.js of its own that could be shared: it may be inside a finished bundle. Name the game's source with --entry.`);
+  if (!hasThree && (typeof job.before === "function" ? await job.before(facts) : job.before)) throw new Error(`${page} doesn't load a three.js of its own that could be shared: it may be inside a finished bundle. Name the game's source with --entry.`);
 
   const copied = new Set(walk(dir, leftOut(project)));
   // A page may read three.js straight from node_modules. It gets the files that it names or imports, and no others.

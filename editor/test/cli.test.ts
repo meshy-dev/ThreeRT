@@ -175,3 +175,22 @@ test("another spelling of the path is the same asset, and a file outside the pro
   cpSync(join(p.dir, "assets/crate.glb"), join(p.dir, "inner/assets/box.glb"));
   assert.match(await p.no("apply", "../assets/crate.glb", "--project", "inner", "--step", '{"op":"flatten"}'), /is not in the project/);
 });
+
+test("a web build does not miss an asset whose edits are all undone", async () => {
+  const p = project();
+  for (const name of ["rock", "crate"]) await p.ok("apply", name, "--step", '{"op":"scale","size":1.5}');
+  await p.ok("undo", "rock");
+  rmSync(join(p.dir, "assets/rock.glb"));
+  writeFileSync(join(p.dir, "index.html"), '<script type="importmap">{"imports":{"three":"https://cdn.example/three.module.js"}}</script><script type="module">import "three";</script>');
+  const said = await new Promise<string>((done, fail) => execFile(process.execPath, [threert, "build", "web", "--project", p.dir], (e, out, err) => e ? fail(e) : done(out + err)));
+  assert.match(said, /with the saved edits/);
+  assert.doesNotMatch(said, /rock/);
+});
+
+test("a note on the command line starts one model process, not the spare ones of a game", { skip: process.platform === "win32" }, async () => {
+  const p = project(), path = process.env.PATH, reply = { type: "result", structured_output: { add: [{ op: "scale", values: [{ name: "height", value: 1.3 }] }] } };
+  writeFileSync(join(p.dir, "claude"), `#!/bin/sh\necho started >> ${p.dir}/log\nread note\nsleep 1\necho '${JSON.stringify(reply)}'\n`, { mode: 0o755 });
+  process.env.PATH = `${p.dir}:${path}`;
+  try { assert.equal((await p.json("note", "rock", "taller")).version, 1); } finally { process.env.PATH = path; }
+  assert.equal(readFileSync(join(p.dir, "log"), "utf8"), "started\n");
+});

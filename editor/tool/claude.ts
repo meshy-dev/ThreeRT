@@ -1,7 +1,9 @@
 // Asks a model through the `claude` command that is signed in on this machine. For development only: a released tool
 // needs its users' own API keys, behind the same Model interface.
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 export interface Setup { model: string; effort: string; system: string; schema: object }
 export interface Reply { value: unknown; ms: number; inputTokens?: number; outputTokens?: number; thinkingTokens?: number; /** Share of the account's window that is used up. */ window?: number }
@@ -37,9 +39,11 @@ class ClaudeProcess implements Talk {
 
   constructor(s: Setup) {
     // It runs in an empty place, so that no project's files or settings end up in the request.
+    const cwd = join(tmpdir(), "threert-empty");
+    mkdirSync(cwd, { recursive: true });
     this.child = spawn("claude", ["-p", "--model", s.model, "--effort", s.effort, "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
       "--json-schema", JSON.stringify(s.schema), "--system-prompt", s.system, "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"],
-      { cwd: tmpdir(), stdio: ["pipe", "pipe", "pipe"] });
+      { cwd, stdio: ["pipe", "pipe", "pipe"] });
     this.child.stdout.setEncoding("utf8").on("data", (d: string) => {
       const lines = (this.rest + d).split("\n");
       this.rest = lines.pop()!;

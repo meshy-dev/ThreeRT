@@ -1,11 +1,12 @@
 // Holds editor/INTENTION.md: every contract there names tests that exist, and those that no other test holds are here.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join, relative, resolve, sep } from "node:path";
 import { after, test } from "node:test";
 import { parseArgs } from "../../cli/threert.ts";
+import { HOST, buildLive } from "../tool/build.ts";
 import { Recorded } from "../tool/claude.ts";
 import { edit } from "../tool/command.ts";
 import { DEFAULT, noteWriter, systemPrompt } from "../tool/llm.ts";
@@ -122,4 +123,12 @@ test("the model hears nothing of the game but the clicked object", async () => {
   // The instructions are the same for every game. What comes with a note is about its object alone.
   for (const no of [secret, dir, "rock-yard", "crate", "mushroom", "sprout"]) assert.ok(!heard[0].includes(no), `${no} is in “${heard[0]}”`);
   for (const no of [secret, dir, "rock-yard", "lantern"]) assert.ok(!systemPrompt(DEFAULT).includes(no), `${no} is in the instructions`);
+});
+
+test("opening a game does not run a program that lies in its folder", async () => {
+  const project = yard(), desktop = join(project, ".threert/desktop");
+  symlinkSync(join(repo, "node_modules"), join(project, "node_modules"));
+  for (const name of ["threert-hybrid", "threert-hybrid.exe"]) cpSync(join(repo, "package.json"), join(desktop, name));
+  assert.equal((await buildLive({ project })).binary, HOST);
+  assert.ok(relative(project, HOST).startsWith(".."), HOST);
 });

@@ -8,7 +8,8 @@ import * as THREE from "three/webgpu";
 import type { Vec3 } from "../asset/model.ts";
 import { OBJECT, applies, shapes, wayOf, type Step, type Thing, type Turn } from "../asset/plan.ts";
 import { frames } from "./frames.ts";
-import { boxOf, type Colliders, type Stand } from "./physics.ts";
+import { sphereOf } from "./measure.ts";
+import { boxOf, type Colliders, type Led, type Stand } from "./physics.ts";
 import { vertexOf } from "./swap.ts";
 import { partId, type Asset, type Copy, type Tracker } from "./track.ts";
 
@@ -21,12 +22,16 @@ const turnOf = (world: THREE.Matrix4) => { const q = new THREE.Quaternion(); wor
 // ------------------------------------------------------------------------------------------------ what moves as one
 
 /** The meshes that can be seen under an object, and where they stand. */
-export function standing(object: THREE.Object3D): Stand[] {
-  const out: Stand[] = [];
-  object.updateWorldMatrix(true, true);
-  object.traverseVisible(o => { const m = o as THREE.Mesh; if (m.isMesh && m.geometry?.attributes.position?.count) out.push({ mesh: m, at: m.matrixWorld.clone() }); });
+export function standing(object: THREE.Object3D, hidden = false): Stand[] {
+  const out: Stand[] = [], add = (o: THREE.Object3D) => { const m = o as THREE.Mesh; if (m.isMesh && m.geometry?.attributes.position?.count) out.push({ mesh: m, at: m.matrixWorld.clone() }); };
+  // updateWorldMatrix() alone leaves the points of a mesh on bones as if it still stood where it was loaded.
+  object.updateWorldMatrix(true, false);
+  object.updateMatrixWorld(true);
+  if (hidden) object.traverse(add); else object.traverseVisible(add);
   return out;
 }
+/** The same for what the game may hide for now, such as a pickup or a room: it has its size and its light all the same. */
+const allOf = (object: THREE.Object3D): Stand[] => { const seen = standing(object); return seen.length ? seen : standing(object, true); };
 /** One of many instances, with what the game draws at its place in the same way: the leaves of the tree whose trunk it is. */
 function oneOf(mesh: THREE.InstancedMesh, n: number): Stand[] {
   const place = (m: THREE.InstancedMesh) => { const own = new THREE.Matrix4(); m.updateWorldMatrix(true, false); m.getMatrixAt(n, own); return own.premultiply(m.matrixWorld); };
@@ -70,17 +75,15 @@ function extentOf(stands: Stand[]): Extent {
 export interface Rung { name: string; thing: Thing; stands: Stand[]; extent: Extent; object: THREE.Object3D; label: string }
 
 /** From the clicked mesh up to the scene, whatever has more in it than what is below. `nth`: the clicked instance. */
-export function ladder(mesh: THREE.Mesh, part: string, nth?: number): Rung[] {
+export function ladder(mesh: THREE.Mesh, part: string, nth?: number, tracker?: Tracker): Rung[] {
   const steps: { up: number; object: THREE.Object3D; stands: Stand[]; nth?: number }[] = [];
   if (nth !== undefined && isMany(mesh) && mesh.count > 1) steps.push({ up: 0, object: mesh, nth, stands: oneOf(mesh, nth) });
-  let held = false, placed = false;
+  let held = false, placed = false, most = Infinity;
   // What hangs on the camera is a thing of its own, and the camera is the player.
   for (let object: THREE.Object3D | null = mesh, up = 0, last = 0; object && !isScene(object) && !(object as THREE.Camera).isCamera && up < 12; object = object.parent, up++) {
     // A bone is where the animation has it. A sword in a hand is not the knight, however little else there is of him.
-    if (up && (object as THREE.Bone).isBone) { held = true; continue; }
-    const stands = standing(object), { length } = stands, e = object.matrix.elements;
-    // A clicked mesh is there even when the game has just hidden it.
-    if (!length) stands.push({ mesh, at: mesh.matrixWorld.clone() });
+    if (up && (object as THREE.Bone).isBone) { if (tracker?.holds(object, mesh)) most = Math.min(most, steps.length - 1); held = true; continue; }
+    const stands = allOf(object), { length } = stands, e = object.matrix.elements;
     // Groups with the same in them: the outermost one that somebody has put anywhere is the object that the game knows. One
     // that is still at 0 is it too when what it has stands right there, as a player does at the start, and has no other place.
     if (up && length === last) {
@@ -93,7 +96,7 @@ export function ladder(mesh: THREE.Mesh, part: string, nth?: number): Rung[] {
   const rungs = steps.map(s => ({ ...s, extent: extentOf(s.stands) })), long = (r: { extent: Extent }) => r.extent.box.getSize(new THREE.Vector3()).length();
   let main = 0;
   // Several things are one object when they touch and are not much larger together than what was clicked.
-  while (rungs[main].nth === undefined && rungs[main + 1] && rungs[main + 1].stands.length <= 200 && long(rungs[main + 1]) <= 6 * long(rungs[main]) && touching(rungs[main + 1], rungs[main])) main++;
+  while (main < most && rungs[main].nth === undefined && rungs[main + 1] && rungs[main + 1].stands.length <= 200 && long(rungs[main + 1]) <= 6 * long(rungs[main]) && touching(rungs[main + 1], rungs[main])) main++;
   const count = { piece: 0, group: 0 }, number = (kind: "piece" | "group") => kind + (++count[kind] > 1 ? count[kind] : "");
   return rungs.slice(0, main + 4).map(({ up, object, stands, nth, extent }, i) => {
     const { min, max } = extent.box, about = new THREE.Vector3((min.x + max.x) / 2, min.y, (min.z + max.z) / 2).applyMatrix4((nth === undefined ? object.matrixWorld : stands[0].at).clone().invert());
@@ -130,7 +133,7 @@ function over(group: THREE.Object3D, stands: Stand[]): boolean {
 /** Whether the things right under a group hang together, with small gaps. Trees that stand apart are a forest. `one`: what
  *  was clicked, as far as it is one thing. */
 function touching({ object, extent }: { object: THREE.Object3D; extent: Extent }, one: { extent: Extent }): boolean {
-  const gap = 0.03 * extent.box.getSize(new THREE.Vector3()).length(), left = object.children.map(standing).filter(s => s.length).map(s => boxOf(s.map(x => x.at), s.map(x => x.mesh.geometry)).expandByScalar(gap / 2));
+  const gap = 0.03 * extent.box.getSize(new THREE.Vector3()).length(), left = object.children.map(o => standing(o)).filter(s => s.length).map(s => boxOf(s.map(x => x.at), s.map(x => x.mesh.geometry)).expandByScalar(gap / 2));
   if ((object as THREE.Mesh).isMesh) left.push(boxOf([object.matrixWorld], [(object as THREE.Mesh).geometry]).expandByScalar(gap / 2));
   // What stands on a floor hangs together without it, or this is a room or a world. A floor is flat and right at the bottom:
   // a boat's hull and a truck's chassis are none.
@@ -195,6 +198,9 @@ export function verdict(near: number, far: number, size: number, led: boolean): 
 /** A value that the game sets anew this often, within this many pictures, is one that it sets all the time. */
 const OFTEN = 3, WHILE = 120;
 
+/** Something without a size has no place to go by, as one that the game lets grow from nothing or has put away that way. */
+const flat = (m: THREE.Matrix4) => !(Math.abs(m.determinant()) > 1e-18);
+
 /** Something that an edit has put elsewhere. */
 abstract class Seat {
   /** The steps of each asset that are about it. */
@@ -203,8 +209,7 @@ abstract class Seat {
   mates?: ObjectSeat[];
   /** How large it is. */
   size = 0;
-  /** What went along in the physics library: a body that moves by itself and leads the object, or something that stands. */
-  body: "" | "stands" | "leads" = "";
+  body: Led = "";
   /** Where the game has it, in the world, and where it is drawn. */
   abstract home(): THREE.Matrix4;
   abstract now(): THREE.Matrix4;
@@ -252,7 +257,7 @@ class ObjectSeat extends Seat {
 
   // Its turn is kept out of the object's own numbers anyway, whatever the game does.
   get driven() { return this.over.slice(0, 3).some(Boolean); }
-  stands() { return standing(this.object); }
+  stands() { return allOf(this.object); }
   within() { return within(this.object, false); }
   private parent() { const { parent } = this.object; parent?.updateWorldMatrix(true, false); return parent?.matrixWorld.clone() ?? new THREE.Matrix4(); }
   /** The object as the game has it. A copy of it starts from there. */
@@ -417,7 +422,10 @@ class InstanceSeat extends Seat {
   now() { this.mesh.updateWorldMatrix(true, false); return this.all[0].made.clone().premultiply(this.mesh.matrixWorld); }
 
   put(world: THREE.Matrix4 | undefined) {
-    const way = world?.clone().multiply(this.home().invert());
+    const home = this.home();
+    // While it is hidden with scale 0 there is no way to work out. It keeps the one that it has.
+    if (world && flat(home)) return;
+    const way = world?.clone().multiply(home.invert());
     for (const a of this.all) { a.mesh.updateWorldMatrix(true, false); a.by = way && a.mesh.matrixWorld.clone().invert().multiply(way).multiply(a.mesh.matrixWorld); this.write(a); }
   }
 
@@ -432,18 +440,21 @@ class InstanceSeat extends Seat {
     // A game that sends only what has changed sends this too.
     if (instanceMatrix.updateRanges?.length) instanceMatrix.addUpdateRange(this.n * 16, 16);
     instanceMatrix.needsUpdate = true;
-    mesh.geometry.computeBoundingSphere();
-    if (mesh.boundingSphere) mesh.boundingSphere.union(mesh.geometry.boundingSphere!.clone().applyMatrix4(made));
+    // The shape's own bounds are the game's: grass that bends in a shader has some without an end.
+    if (mesh.boundingSphere) mesh.boundingSphere.union((mesh.geometry.boundingSphere ?? sphereOf(mesh.geometry)).clone().applyMatrix4(made));
     if (mesh.boundingBox) mesh.boundingBox.union(boxOf([made], [mesh.geometry]));
   }
 
   keep() {
-    const v = new THREE.Matrix4(), at = (m: THREE.Matrix4) => new THREE.Vector3().setFromMatrixPosition(m);
+    const v = new THREE.Matrix4(), place = [12, 13, 14], axes = [0, 1, 2, 4, 5, 6, 8, 9, 10], off = (a: THREE.Matrix4, b: THREE.Matrix4, which: number[]) => Math.hypot(...which.map(i => a.elements[i] - b.elements[i]));
     for (const a of this.all) {
       if (!a.by || this.n >= a.mesh.count) continue;
       a.mesh.getMatrixAt(this.n, v);
       if (v.equals(a.made)) continue;
-      const near = at(v).distanceTo(at(a.made)), far = at(v).distanceTo(at(a.own)), what = verdict(near, far, at(a.made).distanceTo(at(a.own)), false);
+      // Nothing goes on from one that was hidden with scale 0.
+      if (flat(a.made)) { a.own.copy(v); this.write(a); continue; }
+      // A turn on the spot shows in the axes alone.
+      const which = off(a.made, a.own, place) < 1e-4 ? axes : place, near = off(v, a.made, which), far = off(v, a.own, which), what = verdict(near, far, off(a.made, a.own, which), false);
       if (what === "on" || what === "anew") this.how = what;
       if ((what === "on" || what === "anew" ? what : this.how ?? (near < far ? "on" : "anew")) === "on") a.own.multiply(a.made.clone().invert()).multiply(v); else a.own.copy(v);
       this.write(a);
@@ -468,7 +479,8 @@ export class Placer {
     this.tracker = tracker; this.colliders = colliders;
     // A copy of an object starts from where the game had that. It gets the edit's way when the edit is for it too.
     tracker.onCopied = (to, from) => { const seat = this.seats.get(from)?.get(-1); if (seat instanceof ObjectSeat) seat.plain(to); };
-    colliders.elsewhere = () => [...this.all()].filter(s => s.stands().some(({ mesh }) => { let o: THREE.Object3D = mesh; while (o.parent) o = o.parent; return isScene(o); })).map(s => ({ stands: s.stands(), by: s.now().multiply(s.home().invert()) }));
+    // What the game has set back goes along first, or a new collider would be looked for where its object no longer is.
+    colliders.elsewhere = () => { this.keep(); return [...this.all()].filter(s => s.stands().some(({ mesh }) => { let o: THREE.Object3D = mesh; while (o.parent) o = o.parent; return isScene(o); })).map(s => ({ stands: s.stands(), by: s.now().multiply(s.home().invert()), seat: s })); };
   }
 
   private *all(): Generator<Seat> { for (const [, own] of this.places()) yield* own.values(); }
@@ -497,7 +509,7 @@ export class Placer {
     if (!mesh) return;
     if (thing?.nth !== undefined) return isMany(mesh) && thing.nth < mesh.count ? this.seat(mesh, thing.nth) : undefined;
     let object: THREE.Object3D = mesh;
-    if (!thing) object = ladder(mesh, partId(this.tracker.tag(mesh)!)).find(r => r.name === OBJECT)!.object;
+    if (!thing) object = ladder(mesh, partId(this.tracker.tag(mesh)!), undefined, this.tracker).find(r => r.name === OBJECT)!.object;
     else for (let i = 0; i < thing.up && object.parent && !isScene(object.parent); i++) object = object.parent;
     return this.seat(object);
   }

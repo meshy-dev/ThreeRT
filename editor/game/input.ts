@@ -93,6 +93,8 @@ export class InputGate {
     }
     if (type === "visibilitychange" && this.leaving) return;
     const again = type === "keydown" && this.down.has(key.code) && !key.repeat;
+    // A free-camera key can still be down when play goes on. What is left of that press is not for the game either.
+    const ours = !again && this.down.has(key.code) && !this.told.has(key.code);
     if (type === "keydown") this.down.add(key.code);
     if (type === "keyup") this.down.delete(key.code);
     const press = /^pointer(down|move|up|cancel)$/.test(type), mouse = /^mouse(down|move|up)$/.test(type), { pointerId: id, button, buttons } = pointer;
@@ -118,7 +120,7 @@ export class InputGate {
     }
     // The end of a press that the game knows of is the game's, also over the panel. One that began in the pause is not.
     const known = !this.paused && (press ? this.pressed(id).length > 0 : type === "mouseup" ? this.clicks.has(button) : type === "mousemove" && this.clicks.size > 0);
-    if (!this.paused && !onPanel && this.strange(e, known)) { e.preventDefault(); e.stopImmediatePropagation(); return; }
+    if (!this.paused && !onPanel && (ours || this.strange(e, known))) { e.preventDefault(); e.stopImmediatePropagation(); return; }
     if (this.paused || onPanel && !known) {
       e.stopImmediatePropagation();
       // A link or a form of the paused game would load another page.

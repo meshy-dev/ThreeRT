@@ -408,3 +408,10 @@ void Promise.all(["./assets/list.json", "./assets/models/" + "car.bin"].map(asyn
     await assert.rejects(buildWeb({ project: root, out: join(root, ".threert/web") }), /Vite build of .* failed: .*gone/s);
   });
 }
+
+test("a page with no active edits needs no shared three.js", async t => {
+  const html = page('<script src="bundle.js"></script>'), root = project(t, { "index.html": html, "bundle.js": "document.title='Ready'", "edits/map.json": "{}" });
+  const { out } = await buildWeb({ project: root, out: join(root, "site"), before: async () => undefined });
+  assert.equal(read(out, "index.html"), html);
+  assert.deepEqual(list(out), [".threert-web", "bundle.js", "index.html"]);
+});

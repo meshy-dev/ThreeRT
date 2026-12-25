@@ -265,6 +265,13 @@ export class Tracker {
     return !!owner && owner !== this.tags.get(mesh)?.asset;
   }
 
+  /** Whether a mesh hangs on a bone that did not come with it: the game has put it into a hand. A bone that nobody knows was
+   *  built in code. */
+  holds(bone: THREE.Object3D, mesh: THREE.Mesh): boolean {
+    const asset = this.tags.get(mesh)?.asset;
+    return !!asset && this.bones.get(bone) !== (asset.made ? undefined : asset);
+  }
+
   private newCopy(asset: Asset, root: THREE.Object3D, n = asset.last + 1): Copy {
     asset.last = Math.max(asset.last, n);
     forget(asset);
@@ -447,7 +454,8 @@ export class Tracker {
       const key = `${Math.floor(s.at.x / family.cell)},${Math.floor(s.at.z / family.cell)}`, some = family.grid.get(key);
       if (some) some.push(s); else family.grid.set(key, [s]);
     };
-    family.cell ||= Math.max(spot.half.x, spot.half.y, spot.half.z);
+    // The first one may only start to grow, and has no size yet.
+    family.cell ||= Math.max(spot.half.x, spot.half.y, spot.half.z, 0.25);
     family.spots.push(spot);
     place(spot);
     // A game that spawns all the time leaves many behind.

@@ -39,7 +39,7 @@ const ID = "threert-live-edit";
 const TEXT = "font:13px/1.4 system-ui,sans-serif;color:#f3f1ec;";
 const BUTTON = "all:initial;" + TEXT + "display:inline-block;box-sizing:border-box;padding:6px 10px;border-radius:7px;background:#3a3d44;cursor:pointer;margin:0 6px 0 0;";
 const NOTE = "What should change?";
-const escape = (s: string) => s.replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
+const escape = (s: unknown) => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
 
 export class Panel {
   readonly root: HTMLElement;
@@ -68,7 +68,7 @@ export class Panel {
     this.root.id = ID;
     this.badge = make("position:fixed;right:14px;top:14px;transition:opacity .3s;", this.root);
     this.badge.innerHTML = `<button data-act="toggle" style="${BUTTON}background:rgba(24,26,30,.72);margin:0;"><span data-words="">Pause and edit</span> &nbsp;<b style="opacity:.6">\`</b></button>`;
-    this.box = make("position:fixed;right:14px;top:14px;width:316px;box-sizing:border-box;padding:14px;border-radius:12px;background:rgba(24,26,30,.94);display:none;", this.root);
+    this.box = make("position:fixed;right:14px;top:14px;width:316px;max-height:calc(100vh - 28px);overflow-y:auto;box-sizing:border-box;padding:14px;border-radius:12px;background:rgba(24,26,30,.94);display:none;", this.root);
     this.dot = make("position:fixed;width:14px;height:14px;margin:-9px 0 0 -9px;border-radius:50%;border:2px solid #ffd166;box-shadow:0 0 0 1px #0008;pointer-events:none;display:none;", this.root);
     this.flag = make("position:fixed;width:18px;height:18px;margin:-11px 0 0 -11px;border-radius:50%;border:2px solid #7fd4ff;box-shadow:0 0 0 1px #0008,inset 0 0 0 5px #7fd4ff66;pointer-events:none;display:none;", this.root);
     for (const name of ["head", "ask", "later", "look", "target", "scope", "note", "rows", "sliders", "foot"]) this.areas.set(name, make("display:block;", this.box));
@@ -153,10 +153,10 @@ export class Panel {
     if (this.drawn.get("sliders") !== same) {
       this.drawn.set("sliders", same);
       area.innerHTML = s.sliders.map(r => `<div style="${TEXT}margin:8px 0;"><div style="${TEXT}display:flex;justify-content:space-between;"><span>${escape(r.label)}</span>` +
-        `<span data-value="${r.step}.${r.param}" style="opacity:.7">${r.value}</span></div>` +
-        `<input type="range" data-act="slide" data-step="${r.step}" data-param="${r.param}" min="${r.min}" max="${r.max}" step="${r.by}" value="${r.value}" style="width:100%;margin:2px 0;"></div>`).join("");
-    } else for (const r of s.sliders) {
-      const text = area.querySelector(`[data-value="${r.step}.${r.param}"]`), field = area.querySelector<HTMLInputElement>(`[data-step="${r.step}"][data-param="${r.param}"]`);
+        `<span data-value="" style="opacity:.7">${escape(r.value)}</span></div>` +
+        `<input type="range" data-act="slide" data-step="${escape(r.step)}" data-param="${escape(r.param)}" min="${r.min}" max="${r.max}" step="${r.by}" value="${escape(r.value)}" style="width:100%;margin:2px 0;"></div>`).join("");
+    } else for (const [i, r] of s.sliders.entries()) {
+      const text = area.querySelectorAll("[data-value]")[i], field = area.querySelectorAll<HTMLInputElement>("input")[i];
       if (text && text.textContent !== String(r.value)) text.textContent = String(r.value);
       if (field && Number(field.value) !== r.value) field.value = String(r.value);
     }

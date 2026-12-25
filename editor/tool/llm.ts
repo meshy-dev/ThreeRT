@@ -127,9 +127,10 @@ export function summary(before: Step[], after: Step[]): string {
     ...parts.map(([verb, list]) => [verb, list.filter(shapes)] as const).filter(([, list]) => list.length).map(([verb, list]) => `${verb} ${[...new Set(list.map(word))].join(", ")}.`)].filter(Boolean).join(" ");
 }
 
-export function noteWriter(opts: { model?: string; effort?: string; style?: Partial<Style>; use?: Model } = {}): NoteWriter {
+/** `spare`: so many processes wait for the next notes. */
+export function noteWriter(opts: { model?: string; effort?: string; spare?: number; style?: Partial<Style>; use?: Model } = {}): NoteWriter {
   const style: Style = { ...DEFAULT, ...opts.style, ...(opts.model ? { model: opts.model } : {}), ...(opts.effort ? { effort: opts.effort } : {}) };
-  const model = opts.use ?? new Claude(setupOf(style), 2 * style.race);
+  const model = opts.use ?? new Claude(setupOf(style), opts.spare ?? 2 * style.race);
   model.warm?.();
   return {
     prepare: () => model.warm?.(),

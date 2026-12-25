@@ -179,3 +179,14 @@ test("a press on the pause button leaves the focus with the game, and a finger c
   const finger = { touches: [], changedTouches: [{ identifier: 9 }] };
   assert.deepEqual([taken("mousedown"), taken("touchstart", finger), taken("touchend", finger), taken("click")], [true, false, false, false]);
 });
+
+test("a free-camera key held through resume stays with the editor until released", async () => {
+  const key = (type: string, code: string, repeat = false) => hears(Object.assign(new Key(type, { code }), { repeat }));
+  assert.equal(key("keydown", "KeyA"), "keydown KeyA");
+  gate.pause();
+  assert.equal(key("keydown", "KeyW"), "");
+  await gate.resume();
+  assert.deepEqual([key("keydown", "KeyW", true), key("keyup", "KeyW")], ["", ""]);
+  assert.equal(key("keyup", "KeyA"), "keyup KeyA");
+  assert.deepEqual([key("keydown", "KeyW"), key("keyup", "KeyW")], ["keydown KeyW", "keyup KeyW"]);
+});

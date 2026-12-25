@@ -89,8 +89,8 @@ renderer.setAnimationLoop(() => {
   link.poll();
   if (busy && !loading) {
     const stats = (renderer as any).getHybridStats?.();
-    // Let noise settle and shaders finish before the picture is taken.
-    if (!(stats && (stats.rasterReason || stats.pendingPrograms || stats.pendingMeshes)) && --busy.left === 1) sys.shot(busy.ask.out);
+    // Let noise settle and shaders finish before the picture is taken. Other reasons for drawing without rays stay.
+    if (!(stats && (stats.rasterReason === "pipeline-compiling" || stats.pendingPrograms || stats.pendingMeshes)) && --busy.left === 1) sys.shot(busy.ask.out);
     if (busy.left <= -1) { link.send({ t: "did", id: busy.ask.id, result: { frame: busy.frame } }); busy = undefined; }
   }
   if (!busy && waiting.length) {

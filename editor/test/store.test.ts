@@ -7,7 +7,8 @@ import { basename, join, resolve } from "node:path";
 import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import type { AssetState, Clicked, ToGame, ToTool } from "../game/messages.ts";
-import { gameNames, packagesOf } from "../tool/build.ts";
+import { messageFile } from "../game/messages.ts";
+import { buildLive, gameNames, packagesOf } from "../tool/build.ts";
 import { describe } from "../asset/describe.ts";
 import { GlbWriter, readGLB } from "../asset/glb.ts";
 import { loadModel } from "../asset/model.ts";
@@ -369,6 +370,19 @@ test("the game gets a file with parts once, before or with the first list that n
   assert.equal(of("failed").length, 0);
 });
 
+test("the source of a mesh that the game builds in code goes over the line once", () => {
+  const { s, hear, of, watch, hello } = live(project()), key = "code:Post-1a", glb = Buffer.from(bytesOf("rock")).toString("base64");
+  hello();
+  hear({ t: "made", key, name: "Post", glb });
+  s.store.apply(key, BIG, {}, "cli"); watch();
+  hear({ t: "set", key, step: "scale1", param: "size", value: 1.2, at: 0 });
+  // A page that was loaded again does not have it.
+  hear({ t: "hello", page: 2 });
+  assert.equal(of("hello")[1].assets[0].made, glb);
+  hear({ t: "undo", key, at: 0 });
+  assert.deepEqual(of("state").map(m => [m.state.version, m.state.made]), [[1, undefined], [2, undefined], [1, undefined]]);
+});
+
 const LOST = /edits\/parts\/\w+\.glb is not there, and replace1 takes its parts from it\. Bring it back/;
 
 test("a list works without a file with parts that is lost, says so once, and gets the file when it is back", () => {
@@ -723,4 +737,66 @@ test("the live build follows the game's tsconfig.json as the ordinary one does",
     assert.match(code, /no panel/);
     assert.doesNotMatch(code, /debug panel|slow copy/, "a released game's code, also in the editor");
   }
+});
+
+test("a missing current version cannot turn the next edit into a rewrite of the history", () => {
+  const s = new Store(project());
+  s.apply(rock, FLAT, {}, "cli");
+  const file = s.file(rock), saved = JSON.parse(readFileSync(file, "utf8"));
+  for (const text of [JSON.stringify({ ...saved, current: 9 }), JSON.stringify({ ...saved, versions: [...saved.versions, ...saved.versions] }), ""]) {
+    writeFileSync(file, text);
+    assert.throws(() => s.apply(rock, BIG, {}, "cli"), /can't be read/);
+    assert.equal(readFileSync(file, "utf8"), text);
+    assert.equal(s.edited().problems.length, 1);
+  }
+});
+
+test("a late refusal never deletes another writer's redo", async () => {
+  const dir = project(), { s, hear } = live(dir, twice(BIG, BIG)), other = new Store(dir), done = noted(s);
+  hear(written(1));
+  await done;
+  other.apply(rock, FLAT, {}, "cli");
+  other.move(rock, -1);
+  hear(refused(1, 1, rock));
+  assert.deepEqual([other.get(rock).version, other.get(rock).redo], [0, true]);
+  other.move(rock, 1);
+  assert.deepEqual(ids(other), ["scale1", "flatten1"]);
+});
+
+test("a second start leaves the messages of the game that is open already", async () => {
+  const dir = folder(), out = join(dir, "out"), message = join(out, "_assets", messageFile(3, 4));
+  for (const [path, text] of [[join(dir, "src/main.ts"), 'import { Scene } from "three/webgpu"; new Scene();'], [message, "{}"], [join(out, "live/session"), String(process.pid)]]) { mkdirSync(join(path, ".."), { recursive: true }); writeFileSync(path, text); }
+  const s = new Session(await buildLive({ project: dir, out, binary: process.execPath }));
+  await assert.rejects(s.start([]), /already open/);
+  assert.ok(existsSync(message));
+});
+
+test("deleting a list outside the game puts its asset back as it was", () => {
+  const { s, sent, of, hello, watch } = live(project());
+  s.store.apply(rock, FLAT, {}, "cli");
+  s.store.apply(crate, BIG, {}, "cli");
+  hello(); watch(); sent.length = 0;
+  rmSync(s.store.file(rock));
+  watch(); watch();
+  assert.deepEqual(of("state").map(({ state }) => [state.key, state.version, state.steps, state.undo, state.redo]), [[rock, 0, [], false, false]]);
+});
+
+test("an edits file from somebody else names no file outside the project", () => {
+  const dir = project(), s = new Store(dir);
+  s.apply(rock, BIG, {}, "cli");
+  const good = JSON.parse(readFileSync(s.file(rock), "utf8"));
+  for (const bad of [{ asset: "code:x/../../../private.glb" }, { asset: "../private.glb" }, { asset: "/private.glb" }]) {
+    writeFileSync(join(dir, "edits/theirs.json"), JSON.stringify({ ...good, ...bad }));
+    assert.match(s.edited().problems.map(p => p.message).join(), /not the project's/);
+  }
+  good.versions[0].steps[0].file = "../../private";
+  writeFileSync(s.file(rock), JSON.stringify(good));
+  assert.throws(() => s.get(rock), /not the project's/);
+});
+
+test("a slider that is moved for one copy stays on the others as well", () => {
+  const s = new Store(project());
+  s.apply(rock, BIG, {}, "cli");
+  s.set(rock, "scale1", "size", 1.7, "slider", undefined, "rock#2");
+  assert.deepEqual([...new Set(s.get(rock).sliders.map(r => r.step))], ["scale1", "scale2"]);
 });

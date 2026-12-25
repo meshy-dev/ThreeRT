@@ -332,7 +332,10 @@ export function saveModel(source: Uint8Array, before: Model, after: Model, versi
       target.material = material;
     }
   }
-  if (version) json.asset = { ...json.asset, extras: { ...(json.asset as { extras?: object }).extras, threertEdit: version } } as typeof json.asset;
+  const { extras } = json.asset as { extras?: unknown };
+  if (version && (extras === undefined || extras && typeof extras === "object" && !Array.isArray(extras) && !Object.hasOwn(extras, "threertEdit"))) {
+    Object.assign(json.asset, { extras: { ...extras, threertEdit: version } });
+  }
   return w.finish();
 }
 
@@ -381,7 +384,7 @@ function writeLook(w: GlbWriter, m: GltfMaterial, now: Look, was: Look, given: G
   if (now.emissive.some((v, i) => v !== was.emissive[i])) m.emissiveFactor = now.emissive;
   if (now.glow !== was.glow) {
     const name = "KHR_materials_emissive_strength";
-    m.extensions = { ...m.extensions, [name]: { emissiveStrength: now.glow } };
+    m.extensions = { ...m.extensions, [name]: { ...m.extensions?.[name], emissiveStrength: now.glow } };
     if (!json.extensionsUsed?.includes(name)) (json.extensionsUsed ??= []).push(name);
   }
 }

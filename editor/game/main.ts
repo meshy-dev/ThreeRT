@@ -86,7 +86,7 @@ export class LiveEdit {
   private pickedAt = 0;
   private notes = 0;
   private waiting: Waiting[] = [];
-  private slide?: { key: string; step: string; param: string; value: number; done: boolean; at: number };
+  private slide?: { key: string; copy?: string; step: string; param: string; value: number; done: boolean; at: number };
   /** `set` messages the tool has not confirmed yet. Its older answers must not undo a newer drag. */
   private readonly unconfirmed = new Map<string, number>();
   private followed = 0;
@@ -117,7 +117,7 @@ export class LiveEdit {
     this.input = new InputGate(() => this.panel?.root, { toggle: () => this.toggle(), now: () => clock.now(), moved: () => { this.stirred = realNow(); }, handle: (e, onPanel) => this.event(e, onPanel) });
     this.panel = new Panel({
       toggle: () => this.toggle(), submit: text => this.writing ? this.submit(text) : this.answer({ words: text }), answer: choice => this.once(() => this.answer(choice === undefined ? undefined : { choice })), later: () => this.once(() => this.later()), take: note => this.once(() => this.take(note)), scope: all => { this.all = all; this.draw(); },
-      slide: (step, param, value, done) => { if (this.selected) this.slide = { key: this.selected.asset.key, step, param, value, done, at: epoch() }; },
+      slide: (step, param, value, done) => this.setSlider(step, param, value, done),
       undo: () => this.back("undo"), redo: () => this.back("redo"), home: () => this.home(),
     });
     // Changes go in before the frame is drawn, so that this very frame shows them.
@@ -227,7 +227,7 @@ export class LiveEdit {
     // While a note is being written, undo is the text's.
     // Held down, or in the middle of a word that is being composed, it means something else.
     if (e.type === "keydown" && key.code === "Escape" && this.clock.paused && this.asking) { if (!key.repeat && !key.isComposing && !(this.panel.typing && this.writing)) this.answer(); }
-    else if (e.type === "keydown" && key.code === "KeyZ" && (key.metaKey || key.ctrlKey) && !(onPanel && this.panel.typing)) this.back(key.shiftKey ? "redo" : "undo");
+    else if (e.type === "keydown" && key.code === "KeyZ" && (key.metaKey || key.ctrlKey) && !(onPanel && this.panel.typing)) { e.preventDefault(); this.back(key.shiftKey ? "redo" : "undo"); }
     // Clicking a button must not end typing in the note, but the panel's own controls need their events.
     else {
       if (onPanel) this.panel.handle(e);
@@ -553,7 +553,13 @@ export class LiveEdit {
     const s = this.slide!, state = this.states.get(s.key), asset = this.tracker.assets.get(s.key);
     this.slide = undefined;
     if (!state || !asset) return;
-    const steps = state.steps.map(step => step.id === s.step ? { ...step, values: { ...step.values, [s.param]: s.value } } : step);
+    // Keep the knob's step id until the drag ends. The tool assigns the lasting one on save.
+    const steps = state.steps.flatMap(step => {
+      if (step.id !== s.step) return [step];
+      const tuned = { ...step, values: { ...step.values, [s.param]: s.value } };
+      if (!s.copy || step.on?.length === 1) return [tuned];
+      return [{ ...step, id: "~" + step.id, except: [...step.except ?? [], s.copy] }, { ...tuned, on: [s.copy] }];
+    });
     const { unsent } = this;
     if (!s.done) this.unsent = { ...s, done: true };
     try {
@@ -563,7 +569,7 @@ export class LiveEdit {
         this.states.set(s.key, { ...state, steps });
         this.error = undefined;
       }
-      if (s.done) { this.unconfirmed.set(s.key, (this.unconfirmed.get(s.key) ?? 0) + 1); this.link.send({ t: "set", key: s.key, step: s.step, param: s.param, value: s.value, at: s.at }); this.unsent = undefined; }
+      if (s.done) { this.unconfirmed.set(s.key, (this.unconfirmed.get(s.key) ?? 0) + 1); this.link.send({ t: "set", key: s.key, copy: s.copy, step: s.step, param: s.param, value: s.value, at: s.at }); this.unsent = undefined; }
     } catch (e) { this.error = (e as Error).message; this.unsent = unsent; }
     if (!this.unsent) this.follow();
     this.draw();
@@ -574,9 +580,9 @@ export class LiveEdit {
     if (this.slide) this.applySlide();
     if (this.unsent) { this.slide = this.unsent; this.applySlide(); }
   }
-  /** For tests. */
   setSlider(step: string, param: string, value: number, done: boolean) {
-    if (this.selected) this.slide = { key: this.selected.asset.key, step, param, value, done, at: epoch() };
+    const s = this.selected;
+    if (s) this.slide = { key: s.asset.key, copy: !this.all && s.clicked.copies > 1 ? s.copy.id : undefined, step, param, value, done, at: epoch() };
   }
 
   // ------------------------------------------------------------------------------------------ the panel

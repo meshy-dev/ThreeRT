@@ -181,13 +181,15 @@ test("paint shows its colour on a picture and on coloured instances, whose hues 
   scene.add(root, trees, plain);
   draw(scene);
   for (const m of [trees, plain]) tracker.adoptMade(m, () => saveMesh(m));
-  const shown = (o: any) => { let out: any; draw(scene, BLUE, () => { out = { material: o.material, fade: o.geometry.attributes.editFade }; }); return out; };
+  const shown = (o: any) => { let out: any; draw(scene, BLUE, () => { out = { material: o.material, fade: o.geometry.attributes.editFade, tints: o.instanceColor }; }); return out; };
   for (const { asset } of copies) show(asset, BLUE);
   const leather = shown(mesh), wood = shown(trees), light = 0.2126 * ((128 / 255 + 0.055) / 1.055) ** 2.4;
   assert.deepEqual([leather.material.colorNode?.isNode, own.colorNode, mesh.material], [true, undefined, own]);
   near(leather.fade.getX(0), 1, "all of the hue gives way");
   near(leather.fade.getY(0), 1 / light, "the leather's light becomes the paint's", 0.02);
   near(wood.fade.getZ(0), 1 / (0.7152 * 0.4), "so does that of both trees together", 0.02);
+  // three.js multiplies them onto what the material says, and green times blue is black. So they are in the material alone.
+  assert.ok(wood.tints === null && trees.instanceColor?.getY(1) > 0.5, "the instances' colours count once");
   assert.ok(wood.material.colorNode?.isNode && !shown(plain).fade && !shown(plain).material.colorNode, "a plain material has nothing to give way");
   // Rays compile a look by themselves. What they can't read is missing from every reflection and casts no shadow.
   for (const o of [mesh, trees]) draw(scene, BLUE, () => {
@@ -1538,6 +1540,15 @@ test("lines and points that the game has made from a shape follow it, and come b
   for (const by of [2, 3]) { saved = plan([{ op: "scale", height: by }]); show(asset, saved); draw(scene); for (const [i, y] of tops().entries()) near(y, before[i] * by, `line ${i}, ${by} times as high`); }
   saved = []; show(asset, []);
   assert.deepEqual(lines.map(l => l.geometry), own);
+});
+
+test("a group is searched once for lines, however many meshes are in it", async () => {
+  const { scene, mesh } = await game("rock", TALL), { children } = scene;
+  let reads = 0;
+  scene.add(...Array.from({ length: 200 }, () => mesh.clone()));
+  Object.defineProperty(scene, "children", { get: () => { reads++; return children; } });
+  draw(scene);
+  assert.ok(children.every((m: any) => m.geometry !== mesh.geometry) && reads < 10, `${reads} times`);
 });
 
 test("the bounds of an animated object grow in its own units", async () => {

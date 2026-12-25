@@ -475,3 +475,34 @@ test("lines that share a part's material keep their colour", () => {
   const { before, after } = edit(bytes, { add: [{ op: "recolor", color: "#0000ff" }] }), { json } = readGLB(saveModel(bytes, before, after, {})), colour = (i: number) => json.materials![json.meshes![i].primitives[0].material!].pbrMetallicRoughness!.baseColorFactor;
   assert.deepEqual([colour(0), colour(1)], [[0, 0, 1, 1], [0.5, 0.3, 0.2, 1]]);
 });
+
+test("a numbered slider starts at add, even when another step changed first", () => {
+  const before = applyPlan([], { add: [{ op: "scale", part: "Box", height: 2 }] }, ["Box", "Lid"]);
+  const plan = { change: [{ step: "scale1", height: 1.5 }], add: [{ op: "scale", part: "Lid", height: 3 }],
+    sliders: [{ step: "1", param: "height", label: "Lid height" }, { step: "scale1", param: "height", label: "Box height" }] };
+  for (const on of [undefined, ["crate#2"]]) {
+    const steps = applyPlan(before, plan, ["Box", "Lid"], { on });
+    assert.deepEqual(slidersFor(steps, before, plan).map(s => s.step), on ? ["scale3", "scale2"] : ["scale2", "scale1"]);
+  }
+});
+
+test("saving a glow keeps the author's asset and extension extras", () => {
+  for (const extras of [["wood", 7], "original", { threertEdit: "mine" }]) {
+    const glb = readGLB(bytesOf("rock")), name = "KHR_materials_emissive_strength";
+    Object.assign(glb.json.asset, { extras });
+    const light = { emissiveStrength: 1, extras: { lamp: 42 } };
+    glb.json.materials![0].extensions = { [name]: light };
+    const bytes = writeGLB(glb), { before, after } = edit(bytes, { add: [{ op: "glow", strength: 3 }] });
+    const { json } = readGLB(saveModel(bytes, before, after, { version: 2 }));
+    assert.deepEqual(json.asset, glb.json.asset);
+    assert.deepEqual(json.materials![0].extensions![name], { ...light, emissiveStrength: 3 });
+  }
+});
+
+test("turning an amount down to zero leaves even a coarse shape and its paint alone", () => {
+  for (const op of ["smooth", "flatten", "round", "roughen", "cover", "recolor"]) {
+    const { before, after } = run("crate", { add: [{ op, amount: 0, ...(op === "recolor" ? { where: "top" } : {}) }] });
+    assert.deepEqual(after.parts.map(p => p.position.length / 3), before.parts.map(p => p.position.length / 3), op);
+    assert.deepEqual(after.parts, before.parts, op);
+  }
+});

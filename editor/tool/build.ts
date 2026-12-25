@@ -2,7 +2,7 @@
 // shares that build's native program and asset files; the game's own source files stay as they are.
 import { spawn, spawnSync } from "node:child_process";
 import { build, type Plugin } from "esbuild";
-import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { APART, NAMES } from "../game/names.ts";
 import { REPO } from "../../cli/src/bundle.ts";
@@ -55,8 +55,6 @@ export async function buildLive(opts: { project: string; out?: string; entry?: s
   if (viteProject(entry, project)) throw new Error("Vite builds this project, so it plays in a browser page: threert edit play --web.");
   const out = resolve(opts.out ?? join(project, ".threert", "desktop")), live = join(out, "live");
   mkdirSync(live, { recursive: true });
-  // Messages of an earlier run are no assets.
-  clearMessages(out);
 
   const physics = (await packagesOf(entry)).filter(p => /^@dimforge\/rapier3d/.test(p));
   const before = join(project, ".threert", "edit", "before.ts");
@@ -70,7 +68,7 @@ export async function buildLive(opts: { project: string; out?: string; entry?: s
   writeWhole(join(out, "live.js"), source);
   writeWhole(join(live, "runtime.js"), runtime);
   writeWhole(join(live, "hud.js"), hud);
-  return { out, binary: opts.binary ?? join(out, process.platform === "win32" ? "threert-hybrid.exe" : "threert-hybrid"), runtime: join(live, "runtime.js"), script: join(out, "live.js"), project, assets, name: opts.name ?? manifest?.name ?? "Game" };
+  return { out, binary: opts.binary ?? HOST, runtime: join(live, "runtime.js"), script: join(out, "live.js"), project, assets, name: opts.name ?? manifest?.name ?? "Game" };
 }
 
 /** Whether a game with a threert.json plays in a page all the same: Vite builds it, or it draws with WebGL. */
@@ -103,20 +101,19 @@ export async function bundlePlain(entry: string, base: string, out: string): Pro
   return bundleHybridEntry(entry, { base, out, bundler: "esbuild" });
 }
 
-export function clearMessages(out: string) {
-  const dir = join(out, "_assets");
-  if (existsSync(dir)) for (const f of readdirSync(dir)) if (f.startsWith("11fe".repeat(12)) || f.endsWith(".tmp")) rmSync(join(dir, f));
-}
+const named = process.env.THREERT_HYBRID_HOST;
+/** The native program, one for all games. It never comes from a game's folder: somebody else may have made that game, and
+ *  opening it must not run a program of theirs. */
+export const HOST = named && existsSync(named) ? named : join(REPO, "out/host", process.platform === "win32" ? "threert-hybrid.exe" : "threert-hybrid");
 
-/** The native program, built once. On macOS it needs the right to compile JavaScript, or games run 20 times slower. */
-export async function ensureHost(b: LiveBuild, project: string) {
-  if (existsSync(b.binary)) return;
+/** Builds it once. On macOS it needs the right to compile JavaScript, or games run 20 times slower. */
+export async function ensureHost() {
+  if (existsSync(HOST)) return;
   console.log("Building the native host. This happens once and takes a few minutes.");
-  const run = (cmd: string, args: string[]) => new Promise<void>((done, fail) => {
-    spawn(cmd, args, { cwd: REPO, stdio: "inherit" }).on("exit", code => code === 0 ? done() : fail(new Error(`${cmd} failed`)));
+  await new Promise<void>((done, fail) => {
+    spawn(process.execPath, [join(REPO, "tools/build.ts"), "--renderer", "hybrid", "--out", dirname(HOST)], { cwd: REPO, stdio: "inherit" }).on("exit", code => code === 0 ? done() : fail(new Error("The native host could not be built")));
   });
-  await run(process.execPath, [join(REPO, "cli/threert.ts"), "build", "--renderer", "hybrid", "--project", project, "--out", b.out, "--no-edits"]);
-  sign(b.binary);
+  sign(HOST);
 }
 
 export function sign(binary: string) {
@@ -125,4 +122,3 @@ export function sign(binary: string) {
   const r = spawnSync("codesign", ["--force", "--sign", "-", "--entitlements", rights, binary], { encoding: "utf8" });
   if (r.status !== 0) throw new Error("codesign failed: " + r.stderr);
 }
-

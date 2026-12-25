@@ -122,7 +122,7 @@ export class Swapper {
   /** Lines and points: what the game gave them, and what they have now. */
   private readonly drawn = new WeakMap<THREE.Object3D, { own: THREE.BufferGeometry; now: THREE.BufferGeometry }>();
   /** The meshes that wear an edited look right now, with the game's own material. */
-  private worn: { mesh: THREE.Mesh; own: AnyMaterial; clone: AnyMaterial }[] = [];
+  private worn: { mesh: THREE.Mesh; own: AnyMaterial; clone: AnyMaterial; tints?: THREE.InstancedBufferAttribute }[] = [];
   /** Which of the game's materials one of ours stands for. */
   private readonly owners = new WeakMap<THREE.Material, AnyMaterial>();
   /** Materials nobody wears any more. */
@@ -370,7 +370,7 @@ export class Swapper {
       this.put.set(mesh, { again: 0, when: 0, moves: new Map(), ...(news ? {} : put), left: mesh.geometry });
     }
     this.unfit.delete(asset);
-    const reshaped: { mesh: THREE.Mesh; before: THREE.BufferGeometry }[] = [], outfits = new Map<string, Outfit>();
+    const reshaped: { mesh: THREE.Mesh; before: THREE.BufferGeometry }[] = [], outfits = new Map<string, Outfit>(), lines = new Map<THREE.Object3D, THREE.LineSegments[]>();
     // Copies that wait for their turn go on wearing theirs.
     const had = new Set(plan.flatMap(p => this.put.get(p.mesh)?.outfit?.clones ?? [])), planned = new Set(plan.map(p => p.mesh)), kept = new Set<Outfit["clones"]>();
     if (this.shown.get(asset)?.length) this.each((of, mesh, { outfit }) => { if (of === asset && outfit && !planned.has(mesh)) kept.add(outfit.clones); });
@@ -378,7 +378,7 @@ export class Swapper {
       const { outfit: old, moves, early, again = 0, when = 0 } = this.put.get(mesh) ?? {}, before = mesh.geometry;
       if (before !== geometry) {
         reshape(mesh, geometry);
-        this.redraw(mesh, home.geometry);
+        this.redraw(mesh, home.geometry, lines);
         if (!sameShape(before, geometry)) reshaped.push({ mesh, before });
       }
       if ((mesh as THREE.SkinnedMesh).isSkinnedMesh && !foreign) { const m = aboveBones(part); growBones(mesh as THREE.SkinnedMesh, m && new THREE.Matrix4().fromArray(m)); }
@@ -408,10 +408,11 @@ export class Swapper {
     if (reshaped.length) this.onShape(reshaped);
   }
 
-  /** Gives the new shape to the lines and points that the game has made from a mesh's own one, under it or beside it. */
-  private redraw(mesh: THREE.Mesh, home: THREE.BufferGeometry) {
-    for (const o of [...mesh.children, ...mesh.parent?.children ?? []] as THREE.LineSegments[]) {
-      if (!o.isLine && !(o as unknown as THREE.Points).isPoints) continue;
+  /** Gives the new shape to the lines and points that the game has made from a mesh's own one, under it or beside it.
+   *  `lines`: those right under each object, as far as somebody has looked. A scene can have thousands of meshes. */
+  private redraw(mesh: THREE.Mesh, home: THREE.BufferGeometry, lines: Map<THREE.Object3D, THREE.LineSegments[]>) {
+    for (const at of [mesh, mesh.parent]) if (at && !lines.has(at)) lines.set(at, (at.children as THREE.LineSegments[]).filter(o => o.isLine || (o as unknown as THREE.Points).isPoints));
+    for (const o of [...lines.get(mesh)!, ...lines.get(mesh.parent!) ?? []]) {
       const known = this.drawn.get(o), own = known?.now === o.geometry ? known.own : o.geometry, { type, parameters: { geometry: from, thresholdAngle } = {} } = own as THREE.BufferGeometry & { parameters?: { geometry?: THREE.BufferGeometry; thresholdAngle?: number } };
       const edges = from === home && (type === "EdgesGeometry" || type === "WireframeGeometry");
       if (own !== home && !edges) continue;
@@ -541,16 +542,18 @@ export class Swapper {
         if (!put.moves.size) known.set(own, clone);
       }
       if (put.bundle && put.drawn !== clone) { put.drawn = clone; put.bundle.needsUpdate = true; }
-      if (clone !== own) worn.push({ mesh, own, clone });
+      const { ours, tints } = put.outfit.clones.get(own) ?? {};
+      if (clone !== own) worn.push({ mesh, own, clone, tints: ours?.has("colorNode") ? tints : undefined });
     });
-    for (const { mesh, clone } of worn) mesh.material = clone;
+    // three.js would multiply the instances' colours onto the new paint, and green times red is black.
+    for (const { mesh, clone, tints } of worn) { mesh.material = clone; if (tints) (mesh as THREE.InstancedMesh).instanceColor = null; }
     this.worn = worn;
     // A game can flash with a new material on every hit.
     for (const { clones } of done.keys()) if (clones.size > 8) for (const [base, { clone, seen }] of clones) if (this.pictures - seen > PICTURES) { clones.delete(base); this.old.push(clone); this.untidy = true; }
   }
 
   undress() {
-    for (const { mesh, own, clone } of this.worn.splice(0)) if (mesh.material === clone) mesh.material = own;
+    for (const { mesh, own, clone, tints } of this.worn.splice(0)) { if (mesh.material === clone) mesh.material = own; if (tints) (mesh as THREE.InstancedMesh).instanceColor = tints; }
   }
 
   /** The edited part in the vertex formats the mesh already has. What an edit leaves alone is the game's own, down to

@@ -182,6 +182,14 @@ export class Store {
     let file: File | undefined;
     try { file = JSON.parse(text) as File; } catch (e) { throw unreadable(name, e); }
     if (typeof file?.asset !== "string" || !Array.isArray(file.versions)) throw unreadable(name, new Error("it holds no list of versions"));
+    // Somebody else may have made this file, and what it names is read and shown to the game's page.
+    if (/^([\\/]|[a-z]:)|(^|[\\/])\.\.([\\/]|$)/i.test(file.asset) || file.versions.some(v => v?.steps?.some(s => s.file !== undefined && !/^[0-9a-f]{16}$/.test(s.file)))) throw unreadable(name, new Error("it names a file that is not the project's"));
+    const ids = new Set<number>();
+    for (const v of file.versions) {
+      if (!Number.isSafeInteger(v?.id) || v.id < 1 || ids.has(v.id)) throw unreadable(name, new Error("invalid or repeated version number"));
+      ids.add(v.id);
+    }
+    if (file.current !== 0 && !ids.has(file.current)) throw unreadable(name, new Error(`version ${file.current} is missing`));
     // Copies are called after their file.
     for (const s of file.versions.flatMap(v => v.steps ?? [])) {
       for (const k of ["on", "except"] as const) if (s[k]) s[k] = s[k].map(spelled);
@@ -190,10 +198,10 @@ export class Store {
     return file;
   }
 
-  private text(key: string) { return existsSync(this.file(key)) ? readFileSync(this.file(key), "utf8") : ""; }
+  private text(key: string) { return existsSync(this.file(key)) ? readFileSync(this.file(key), "utf8") : null; }
 
   private read(key: string, text = this.text(key)): File {
-    if (!text) return { asset: key, source: "", current: 0, versions: [] };
+    if (text === null) return { asset: key, source: "", current: 0, versions: [] };
     const file = this.parse(text, basename(this.file(key)));
     if (spelled(file.asset) !== spelled(key)) throw new Error(`${this.file(key)} belongs to ${file.asset}, not ${key}`);
     return file;
@@ -252,7 +260,7 @@ export class Store {
     const at = file.versions.findIndex(v => v.id === file.current), last = file.versions[at], next = file.versions.slice(0, at + 1);
     // One drag after another on the same slider is one change.
     const tuned = (a: Step[], b: Step[]) => a.length === b.length ? a.flatMap((s, i) => Object.keys(s.values).filter(k => s.values[k] !== b[i].values[k]).map(k => s.id + "." + k)) : [];
-    const again = version.by === "slider" && last?.by === "slider" && at > 0
+    const again = version.by === "slider" && last?.by === "slider" && at > 0 && version.steps.length === last.steps.length && last.steps.length === next[at - 1].steps.length
       && new Set([...tuned(last.steps, next[at - 1].steps), ...tuned(version.steps, last.steps)]).size === 1;
     const id = again ? last.id : file.versions.reduce((n, v) => Math.max(n, v.id), 0) + 1;
     if (again) next.pop();
@@ -360,10 +368,19 @@ export class Store {
   /** Throws unless this step has a number of this name that may have this value. */
   checkNumber(key: string, stepId: string, param: string, value: number) { numberOf(this.get(key).steps, stepId, param, value); }
 
-  set(key: string, stepId: string, param: string, value: number, by: Version["by"] = "slider", expect?: number): number {
+  set(key: string, stepId: string, param: string, value: number, by: Version["by"] = "slider", expect?: number, copy?: string): number {
     return this.update(key, file => {
       const now = this.now(file), steps = now?.steps ?? [], s = numberOf(steps, stepId, param, value);
+      if (copy && !applies(s, copy)) throw new Error(`There is no step ${stepId} on ${copy}.`);
       if (s.values[param] === value) return file.current;
+      if (copy && s.on?.length !== 1) {
+        const next = applyPlan(steps, { change: [{ step: stepId, [param]: value }] }, [], { on: [copy] });
+        if (next.length === steps.length) return file.current;
+        const own = next[steps.indexOf(s) + 1];
+        // The other copies keep theirs.
+        const sliders = now!.sliders.flatMap(r => r.step === stepId ? [r, { ...r, step: own.id }] : [r]);
+        return this.commit(file, { by, steps: next, sliders });
+      }
       return this.commit(file, { by, note: by === "cli" ? `set ${stepId} ${param} ${value}` : undefined, steps: steps.map(x => x === s ? { ...s, values: { ...s.values, [param]: value } } : x), sliders: now!.sliders });
     }, expect);
   }
@@ -384,7 +401,8 @@ export class Store {
       const at = file.versions.findIndex(v => v.id === id);
       if (at < 0 || file.current !== id) return;
       const cut = this.cut.get(file.asset);
-      file.versions.splice(at, Infinity, ...cut?.by === id ? cut.versions : []);
+      // If somebody has built on this version and undone that change, their newer redo wins.
+      file.versions.splice(at, 1, ...at === file.versions.length - 1 && cut?.by === id ? cut.versions : []);
       file.current = file.versions[at - 1]?.id ?? 0;
     });
   }

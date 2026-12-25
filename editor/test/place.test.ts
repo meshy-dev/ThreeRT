@@ -28,7 +28,7 @@ function game({ physics = false } = {}) {
   const show = (asset: any, steps: Step[]) => { saved.set(asset, steps); return tracker.silently(() => { swapper.prepareChange(asset, steps).show(); return placer.show(asset, steps, swapper.waiting) as string[]; }); };
   const frame = (game = () => {}) => { frames.count++; time += 16; colliders.meet(() => swapper.edited()); game(); tracker.settle(scene); placer.keep(); scene.updateMatrixWorld(); };
   // A click makes an asset of a mesh that the game has built in code.
-  const tag = (mesh: any) => { const known = tracker.tag(mesh); return known?.copy ? known : tracker.adoptMade(mesh, saveMesh)!; }, thing = (mesh: any, name = "object", nth?: number) => ladder(mesh, `${tag(mesh).node}/${tag(mesh).primitive}`, nth).find((r: any) => r.name === name).thing;
+  const tag = (mesh: any) => { const known = tracker.tag(mesh); return known?.copy ? known : tracker.adoptMade(mesh, saveMesh)!; }, thing = (mesh: any, name = "object", nth?: number) => ladder(mesh, `${tag(mesh).node}/${tag(mesh).primitive}`, nth, tracker).find((r: any) => r.name === name).thing;
   /** Moves what `mesh` belongs to, as a note about it would. `all`: all copies. */
   const move = (mesh: any, values: Record<string, unknown>, { what = "object", nth, all = false }: { what?: string; nth?: number; all?: boolean } = {}) => {
     const { asset, copy } = tag(mesh), before = saved.get(asset) ?? [], now = applyPlan(before, { add: [{ op: "move", ...values }] }, ["Part"], { ...(all ? {} : { on: [copy.id] }), things: { object: thing(mesh, what, nth) } }), { id } = now.at(-1)!;
@@ -123,6 +123,14 @@ test("a turn goes around the object's own middle, whatever turns it already, and
   }
 });
 
+test("somebody with bones turns on the spot, also in the very first picture", async () => {
+  const { scene, frame, show } = game(), one = await new Promise<any>(done => new GLTFLoader().parse(bytesOf("sprout").slice().buffer, "", (g: any) => done(g.scene)));
+  scene.add(put(one, 5, 0, 2));
+  // As a saved edit goes on: the game has set it up, and three.js has not drawn it yet.
+  show(tracker.tag(one.getObjectByProperty("isMesh", true)).asset, applyPlan([], { add: [{ op: "move", turn: 90 }] }, ["Sprout"])); frame();
+  close([...at(one), ...new THREE.Box3().setFromObject(one, true).getCenter(new THREE.Vector3()).toArray()], [5, 0, 2, 5, 0.7, 2], "it stands", 0.01);
+});
+
 test("a body that is turned turns its object, once, whether it moves by itself or the game copies every body to its mesh", () => {
   const { scene, frame, move } = game({ physics: true }), world = new R.World({ x: 0, y: 0, z: 0 }), all = [R.RigidBodyDesc.dynamic(), R.RigidBodyDesc.fixed()].map((desc, i) => {
     const mesh = put(box(1, 1, 3), i * 10, 0, 0), body = world.createRigidBody(desc.setTranslation(i * 10, 0, 0));
@@ -137,6 +145,18 @@ test("a body that is turned turns its object, once, whether it moves by itself o
     close([body.rotation().y], [Math.sin(Math.PI / 12)], "the body");
     turned.undo(); frame(step);
     close([angle(mesh), body.rotation().y], [0, 0], "undone");
+  }
+});
+
+test("a body that comes after the first picture leads its object like one that was there from the start", () => {
+  const { scene, frame, move } = game({ physics: true }), world = new R.World({ x: 0, y: 0, z: 0 }), o = box();
+  scene.add(o); frame(); move(o, { right: 2, turn: 45 }); frame();
+  const body = world.createRigidBody(R.RigidBodyDesc.dynamic()); world.createCollider(R.ColliderDesc.cuboid(0.5, 0.5, 0.5), body);
+  for (const what of ["at first", "in the next round"]) {
+    body.setTranslation({ x: 0, y: 0, z: 0 }, true); body.setRotation({ x: 0, y: 0, z: 0, w: 1 }, true);
+    for (let i = 0; i < 5; i++) frame(() => { o.position.copy(body.translation()); o.quaternion.copy(body.rotation()); });
+    const { x } = body.translation(), e = o.matrixWorld.elements;
+    close([...at(o), x, body.rotation().y, Math.atan2(-e[2], e[0])], [2, 0, 0, 2, Math.sin(Math.PI / 8), Math.PI / 4], what, 1e-3);
   }
 });
 
@@ -216,6 +236,29 @@ test("bodies and colliders go along, also those that come later; somebody who st
   for (const m of [a, b, c]) m.undo();
   world.step();
   assert.deepEqual(of(pole), [10, 1.5, 0]); close(of(bricks), [0, 1, 20], "back");
+});
+
+test("a body in the next round's world goes along, whether the game has freed the world before or just left it", () => {
+  for (const free of [true, false]) {
+    const { scene, frame, move } = game({ physics: true }), o = box(), make = () => { const world = new R.World({ x: 0, y: 0, z: 0 }), body = world.createRigidBody(R.RigidBodyDesc.dynamic()); world.createCollider(R.ColliderDesc.cuboid(0.5, 0.5, 0.5), body); return { world, body }; };
+    scene.add(o); const { world } = make(); frame(); move(o, { right: 4 }); frame();
+    if (free) world.free();
+    const { body } = make(); frame();
+    close([body.translation().x], [4], free ? "freed" : "left");
+  }
+});
+
+test("an object that the game sets back between two pictures, with a new body, goes along again", () => {
+  for (const kind of ["dynamic", "fixed"]) {
+    const { scene, frame, move } = game({ physics: true }), o = box();
+    scene.add(o); frame(); move(o, { right: 4 });
+    for (const what of ["the first round", "the second round"]) {
+      // As a key does that starts the round again.
+      const world = new R.World({ x: 0, y: 0, z: 0 }), body = world.createRigidBody(R.RigidBodyDesc[kind]()); world.createCollider(R.ColliderDesc.cuboid(0.5, 0.5, 0.5), body); o.position.set(0, 0, 0);
+      for (let i = 0; i < 9; i++) frame(() => o.position.copy(body.translation()));
+      close([...at(o), body.translation().x], [4, 0, 0, 4], `${what}, ${kind}`);
+    }
+  }
 });
 
 test("a copy of a moved object starts where the game had it, and all copies go the same way", () => {
@@ -343,6 +386,14 @@ test("the camera, a bone and the group of all enemies never stand for the thing 
   for (const o of [boat, raft, castle]) for (const part of o.children) assert.equal(ladder(part, "0/0").find((r: any) => r.name === "object").object, o, o.name);
 });
 
+test("what the game has put into a hand moves without the one who holds it", async () => {
+  const { scene, frame, move } = game(), [knight, lantern] = await Promise.all(["sprout", "lantern"].map(n => new Promise<any>(done => new GLTFLoader().parse(bytesOf(n).slice().buffer, "", (g: any) => done(g.scene))))); let hand: any;
+  knight.traverse((o: any) => { if (o.isBone) hand = o; });
+  hand.add(lantern); lantern.scale.setScalar(0.3); scene.add(put(knight, 3, 0, 0)); frame();
+  const [x, y, z] = at(lantern); move(lantern.getObjectByProperty("isMesh", true), { up: 0.2 }); frame();
+  close([...at(knight), ...at(lantern)], [3, 0, 0, x, y + 0.2, z], "the lantern");
+});
+
 test("a game that puts an object somewhere once more, or takes it along, has its picture and its rules in one place", () => {
   const { scene, frame, move } = game(), player = put(box(), 0, 1, 0), coin = put(box(), 4, 0.5, 0), cart = put(box(), 10, 0, 0), foe = put(box(), 3, 0.5, 0);
   scene.add(player, coin, cart, foe); frame();
@@ -440,6 +491,25 @@ test("instances: a trunk takes its crown along, one that the game steps from its
   frame(() => { rocks.setMatrixAt(2, M.makeTranslation(0, 0, 60)); }); close([x(rocks, 2)], [0.4], "set anew");
   rocks.count = 1; undo(); rocks.count = count;
   assert.deepEqual(rocks.instanceMatrix.array.slice(), was);
+});
+
+test("an instance turned on the spot is turned once, also when the game goes on from its matrix, and one that was hidden comes back", () => {
+  const M = new THREE.Matrix4(), step = new THREE.Matrix4().makeRotationY(0.01), stones = () => { const g = game(), m = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 2), new THREE.MeshStandardMaterial(), 3); for (let i = 0; i < 3; i++) m.setMatrixAt(i, M.makeTranslation(i * 5, 0, 0)); g.scene.add(m); g.frame(); return { ...g, m }; };
+  for (const play of [(m: any) => { m.getMatrixAt(2, M); m.setMatrixAt(2, M.multiply(step)); }, (m: any, i: number) => m.setMatrixAt(2, M.makeRotationY(0.01 * i).setPosition(10, 0, 0))]) {
+    const { m, frame, move } = stones(); move(m, { turn: 45 }, { nth: 2 });
+    for (let i = 1; i <= 50; i++) frame(() => play(m, i));
+    m.getMatrixAt(2, M); close([Math.atan2(-M.elements[2], M.elements[0])], [Math.PI / 4 + 0.5], "its turn", 1e-3);
+  }
+  const { m, frame, move, show } = stones(), { asset, steps } = move(m, { right: 2 }, { nth: 2 }), back = (what: string) => { frame(() => m.setMatrixAt(2, M.makeTranslation(10, 0, 0))); m.getMatrixAt(2, M); close([M.determinant(), M.elements[12]], [1, 12], what); };
+  frame(() => m.setMatrixAt(2, M.makeScale(0, 0, 0))); back("back");
+  frame(() => m.setMatrixAt(2, M.makeScale(0, 0, 0))); show(asset, steps.map(s => ({ ...s, values: { ...s.values, right: 3 } }))); back("back after a slider was moved meanwhile");
+});
+
+test("the bounds of a shape are the game's, also when one of its instances is moved", () => {
+  const { scene, frame, move } = game(), grass = new THREE.InstancedMesh(new THREE.ConeGeometry(0.1, 1), new THREE.MeshStandardMaterial(), 3), ball = grass.geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(), Infinity);
+  for (let i = 0; i < 3; i++) grass.setMatrixAt(i, new THREE.Matrix4().makeTranslation(i * 5, 0, 0));
+  scene.add(grass); frame(); move(grass, { right: 2 }, { nth: 1 }); frame();
+  assert.deepEqual([grass.instanceMatrix.array[28], grass.geometry.boundingSphere, ball.radius], [7, ball, Infinity]);
 });
 
 test("objects that the game has thrown away are let go, and nothing of a later level goes by them", async () => {
@@ -592,4 +662,15 @@ test("what keeps its matrix by itself is taken into the hand, and a collider sta
   const { asset, steps } = g.move(load, { right: 3 }); g.frame(); g.frame(() => cart.attach(load)); g.frame();
   g.show(asset, applyPlan(steps, { add: [{ op: "recolor", color: "#ff0000" }] }, ["Part"], {})); g.frame(); world.step();
   close([at(load)[0], wall.translation().x], [3, 3], "the crate and its collider");
+});
+
+test("a saved move of something that the game hides for now is the same when it is shown", () => {
+  for (const hide of ["none", "crate", "room"]) {
+    const { scene, frame, show, tag } = game(), room = put(new THREE.Group(), 20, 0, 0), crate = put(box(), 1, 0.5, 0), lamp = put(new THREE.PointLight(), 21, 0.6, 0);
+    scene.add(room.add(put(box(10, 0.1, 10), 0, -0.05, 0), crate, put(box(1, 1, 1, 0xff0000), -3, 0.5, 2)), lamp); frame();
+    const { asset } = tag(crate);
+    (({ none: {}, crate, room }) as any)[hide].visible = false;
+    show(asset, applyPlan([], { add: [{ op: "move", right: 2, turn: 90 }] }, ["Part"]));
+    assert.deepEqual([at(room), at(crate), at(lamp)].map(v => v.map(x => +x.toFixed(3))), [[20, 0, 0], [23, 0.5, 0], [23, 0.6, 0]], `hidden: ${hide}`);
+  }
 });

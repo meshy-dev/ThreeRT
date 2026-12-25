@@ -195,6 +195,14 @@ test("a page's game is paused, looked at from another side, edited and played on
   await shown("red", true);
   await settled(async () => (await colours(page, [...body, ...above])).join() === "red,red,red,black,black,red", "all three are red");
 
+  // In a low window the wheel brings the end of the panel.
+  await page.setViewportSize({ width: 800, height: 200 });
+  const undo = page.locator('[data-act="undo"]'), below = async () => { const b = (await undo.boundingBox())!; return b.y + b.height > 200; };
+  assert.ok(await below());
+  await page.mouse.move(700, 100); await page.mouse.wheel(0, 1000);
+  await settled(async () => !await below(), "undo can be reached");
+  await page.setViewportSize({ width: 800, height: 500 });
+
   // A slider's knob, then back and forth.
   await s.do("undo"); await settled(async () => (await colours(page, body)).join() === "grey,grey,grey", "undone");
   await s.do("redo"); await settled(async () => (await colours(page, body)).join() === "red,red,red", "done again");
@@ -332,4 +340,15 @@ test("a page with its scripts in the head, a memory meter, a worker of its own t
   assert.equal((await look()).held, 0, "no key is down any more");
   assert.deepEqual(errors, []);
   await page.close();
+});
+
+test("an explicit entry still goes to the browser builder in a Vite project", async t => {
+  const project = folder(t, {
+    "package.json": '{"devDependencies":{"vite":"^6.0.0"},"scripts":{"build":"vite build"}}',
+    "src/main.ts": 'import * as THREE from "three"; new THREE.WebGLRenderer();',
+    "out/keep.txt": "mine",
+  });
+  // A nonempty output folder stops the web build before it can serve the page.
+  const { playGame } = await import("../tool/run.ts");
+  await assert.rejects(playGame({ _: ["edit", "play"], flags: new Map([["entry", "src/main.ts"], ["out", join(project, "out")]]) }, project), /no web build made it/);
 });

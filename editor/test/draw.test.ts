@@ -571,6 +571,13 @@ test("scenes that are drawn together count together, whichever is first and howe
   assert.deepEqual(numbers([a]), [2]);
 });
 
+test("a copy that grows from nothing has its number again when its level starts again, also among many", async () => {
+  tracker.assets.clear();
+  const file = await rock(), scene = world(), places = Array.from({ length: 9 }, (_, i) => 5 * i);
+  const start = () => { scene.clear(); const all = row(file, scene, places); all[0].scale.setScalar(0); show(scene); return numbers(all); };
+  assert.deepEqual([start(), start()], [places, places].map(l => l.map((_, i) => i + 2)));
+});
+
 test("meshes built in code start over with their level too", () => {
   tracker.assets.clear(); tracker.wanted.clear();
   const scene = world(), brick = (x: number) => { const m = new THREE.Mesh(new THREE.BoxGeometry(1, 1.375, 1)); m.name = "Brick"; m.position.x = x; scene.add(m); return m; };
@@ -640,4 +647,33 @@ test("files from memory have no place in the project, and a game's own loader co
   tracker.assets.clear();
   const url = "http://game/assets/rock.glb", ids = [(await load(url, url, Models as any)).id, (await load(url, url)).id, (await load(url, url, Models as any)).id];
   assert.deepEqual(ids, ["rock#1", "rock#2", "rock#3"]);
+});
+
+test("a stretched slope is described by the face one sees", () => {
+  const r = fresh(), scene = world(), camera = eye(), slope = new THREE.Mesh(new THREE.PlaneGeometry(2, 2).rotateX(-Math.PI / 4), paint("slope"));
+  slope.scale.y = 4;
+  scene.add(slope);
+  frame(() => r.render(scene, camera)); stage.newFrame();
+  assert.equal(picker.pick(stage.views(), 400, 300).clicked.facing, "side");
+});
+
+test("game timers call a function with the browser's receiver and the given arguments", () => {
+  const c = new Clock(), calls: unknown[] = [];
+  c.step = 16;
+  function ring(this: unknown, name: string) { calls.push([this === globalThis, name]); }
+  c.game.setTimeout(ring, 10, "once");
+  const id = c.game.setInterval(ring, 12, "again");
+  c.frame(16); c.frame(32);
+  c.game.clearInterval(id); c.frame(48);
+  assert.deepEqual(calls, [[true, "once"], [true, "again"], [true, "again"]]);
+});
+
+test("away is up on the screen for a camera that looks straight down, whichever way it is turned", () => {
+  for (const up of [[0, 0, -1], [0, 0, 1], [1, 0, 0], [0.6, 0, 0.8]]) {
+    const r = fresh(), scene = world(), camera = eye();
+    camera.position.set(0, 9, 0); camera.up.set(...up); camera.lookAt(0, 0, 0);
+    scene.add(new THREE.Mesh(new THREE.BoxGeometry(2, 2, 2), paint("crate")));
+    frame(() => r.render(scene, camera)); stage.newFrame();
+    assert.deepEqual(picker.pick(stage.views(), 400, 300).place.away.map((v: number) => +v.toFixed(3) || 0), up);
+  }
 });

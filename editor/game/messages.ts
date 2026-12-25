@@ -4,7 +4,7 @@ import type { Place, Slider, Step } from "../asset/plan.ts";
 
 /** File names are 64 hexadecimal digits, like every asset's: a prefix no hash will have, the page's number (a game can
  *  load its page again) and the message's. */
-export const messageFile = (n: number, page: number) => "11fe".repeat(12) + page.toString(16).padStart(8, "0") + n.toString(16).padStart(8, "0");
+export const messageFile = (n: number, page: number) => "11fe".repeat(12) + (page >>> 0).toString(16).padStart(8, "0") + n.toString(16).padStart(8, "0");
 /** Where the server of a page has its messages (editor/tool/page.ts). */
 export const LINE = "/__live/";
 
@@ -50,7 +50,7 @@ export type ToTool =
   | { t: "note"; note: number; key: string; text: string; place: Place; clicked: Clicked; clickAt: number; at: number }
   /** What the player has pointed at or chosen, or that they have given the note up. */
   | { t: "answer"; note: number; reply?: Reply; at: number }
-  | { t: "set"; key: string; step: string; param: string; value: number; at: number }
+  | { t: "set"; key: string; copy?: string; step: string; param: string; value: number; at: number }
   | { t: "undo" | "redo"; key: string; at: number }
   | { t: "made"; key: string; name: string; glb: string }
   /** The edit is on screen, or this version could not be shown. */

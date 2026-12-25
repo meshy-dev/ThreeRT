@@ -11,6 +11,7 @@ import { LimitError, Recorded } from "../tool/claude.ts";
 import { noteWriter } from "../tool/llm.ts";
 import { loadModel } from "../asset/model.ts";
 import { Session, type NoteWriter, type Timing } from "../tool/play.ts";
+import { Preview } from "../tool/preview.ts";
 import { PLANNED, type Plan } from "../asset/plan.ts";
 import { checks, dressed, elsewhere, roofed } from "./samples.ts";
 import type { TestRun } from "../game/messages.ts";
@@ -426,6 +427,15 @@ test("put it over there: the player gets the game back, goes there and clicks, a
   assert.ok((await s.do("game")).bodies[0].at.y > now.high[1] - 0.2, "its collider after a restart");
   near(foot(await stands("crate-c")), [-4.3, 0, 3.7], 0.1, "the crate after a restart");
   await end(s);
+});
+
+test("a preview is drawn without hardware ray tracing too", { skip, timeout: 60000 }, async () => {
+  const p = new Preview(host, join(dir, "preview")), png = join(dir, "preview.png");
+  process.env.THREERT_HWRT = "0";
+  try { await p.start("320x240"); } finally { delete process.env.THREERT_HWRT; }
+  running.add((p as unknown as { session: Session }).session);
+  await p.shoot(readFileSync(join(repo, "editor/sample/rock-yard/assets/rock.glb")), png);
+  assert.ok(existsSync(png));
 });
 
 test("a game whose site starts in a folder of its project finds its files, and its edits come back", { skip, timeout: 110000 }, async () => {

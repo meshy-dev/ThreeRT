@@ -312,7 +312,19 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
 /** The sliders a plan asked for, limited to numbers that exist, filled up with the values people adjust most.
  *  `unknown` gets a line for every one that is not there. */
 export function slidersFor(steps: Step[], before: Step[], plan: Plan, unknown: string[] = []): Slider[] {
-  const old = new Map(before.map(s => [s.id, JSON.stringify(s)])), fresh = steps.filter(s => old.get(s.id) !== JSON.stringify(s));
+  const old = new Map(before.map(s => [s.id, s])), added = steps.slice(steps.length - (plan.add?.length ?? 0));
+  // Changing one copy leaves the old step on the others and puts its replacement immediately after it.
+  const split = new Map<string, Step>();
+  const fresh = steps.filter((s, i) => {
+    const was = old.get(s.id);
+    if (!was) return true;
+    if (JSON.stringify([was.on, was.except]) !== JSON.stringify([s.on, s.except])) {
+      const own = steps[i + 1];
+      if (own && !old.has(own.id) && !added.includes(own)) split.set(s.id, own);
+      return false;
+    }
+    return JSON.stringify(was) !== JSON.stringify(s);
+  });
   const out: Slider[] = [];
   const add = (s: Step | undefined, param: string | undefined, label?: string) => {
     const p = s && param ? OPERATIONS[s.op].params[param] : undefined;
@@ -320,7 +332,7 @@ export function slidersFor(steps: Step[], before: Step[], plan: Plan, unknown: s
     if (!out.some(o => o.step === s.id && o.param === param)) out.push({ step: s.id, param, label: label?.slice(0, 40) || sliderName(s, param), ...(p.near ? { mid: s.values[param] as number } : {}) });
   };
   for (const s of plan.sliders ?? []) {
-    const step = fresh.find(f => f.id === s.step) ?? fresh.find(f => f.op === s.step) ?? fresh[Number(s.step) - 1];
+    const step = split.get(s.step!) ?? fresh.find(f => f.id === s.step) ?? fresh.find(f => f.op === s.step) ?? added[Number(s.step) - 1];
     if (OPERATIONS[step?.op]?.params[s.param!]?.kind !== "number") unknown.push(`There is no number ${JSON.stringify(s.param)} in a new or changed step ${JSON.stringify(s.step)}, so it gets no slider.`);
     add(step, s.param, s.label);
   }
@@ -365,6 +377,8 @@ export function evaluate(source: Model, steps: Step[], copy?: string, cache?: St
       continue;
     }
     if (s.file && !hasParts(s.file)) { warnings.push({ step: s.id, message: `the file edits/parts/${s.file}.glb with its parts is not there any more, or was changed, so this step changed nothing` }); continue; }
+    // At zero even refining a coarse shape would change it.
+    if (s.values.amount === 0) continue;
     const join = OPERATIONS[s.op].form && body.release(body.limbsOf(s.part));
     OPERATIONS[s.op].run({
       body, target: s, seed: s.seed, file: s.file, at: s.at, facing: s.facing, right: s.right ?? [1, 0, 0], away: s.away ?? [0, 0, -1],

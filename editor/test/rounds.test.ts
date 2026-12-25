@@ -1,7 +1,7 @@
 // One note, several rounds: the model hands the game back with a question, the player answers when they are ready, and what
 // comes of it is one edit. Here the tool's side runs without a game and without a model.
 import assert from "node:assert/strict";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -9,6 +9,7 @@ import type { Reply, Round } from "../asset/asks.ts";
 import type { Vec3 } from "../asset/model.ts";
 import type { Place, Plan } from "../asset/plan.ts";
 import type { Clicked, ToGame, ToTool } from "../game/messages.ts";
+import { Store } from "../asset/store.ts";
 import { Session, type Answer, type NoteWriter } from "../tool/play.ts";
 
 const dirs: string[] = [];
@@ -179,6 +180,17 @@ test("while the player is asked about one copy, a note on another one goes on, a
   assert.deepEqual(store.get(rock).history.map(v => v.steps.join()), ["move1", "move1,recolor1,move2", "move1,recolor1,move2,smooth1", "move1,recolor1,move2,smooth1,flatten1"]);
 });
 
+test("a second note that waits for a question's object holds up none on another copy", { timeout: 20000 }, async () => {
+  const g = game({ ask: PLACE }, { plan: { add: [RED] } }), asked = g.next("ask"), of = (id: string): Place => ({ copy: id, on: [id], up: [0, 1, 0] });
+  g.note(1, rock, of("a"));
+  await asked;
+  const over = g.noted();
+  g.note(2, rock, of("a"));
+  g.note(3, rock, of("b"));
+  await over;
+  assert.deepEqual(g.store.get(rock).steps.map(s => s.on), [["b"]]);
+});
+
 test("an edit that somebody makes while a question is open stands, and the note goes on from it", async () => {
   const g = game({ ask: PLACE }, { plan: { add: [{ op: "move", to: "spot1" }] } }), { store } = g, asked = g.next("ask"), over = g.noted();
   g.note(1);
@@ -187,4 +199,41 @@ test("an edit that somebody makes while a question is open stands, and the note 
   g.answer(1, spot(1, 0, 0));
   await over;
   assert.deepEqual(store.get(rock).steps.map(s => s.op), ["flatten", "move"]);
+});
+
+test("a game's messages delete no file but the tool's own", () => {
+  const g = game(), mine = join(g.store.project, "notes-00000000");
+  writeFileSync(mine, "");
+  g.hear({ t: "hello", page: "/../../../notes-" as unknown as number });
+  g.hear({ t: "read", count: 1 });
+  assert.ok(existsSync(mine));
+});
+
+test("a line of the game's own log that looks like a message is only logged", { skip: process.platform === "win32" }, async () => {
+  const out = mkdtempSync(join(tmpdir(), "edit-log-")), binary = join(out, "host");
+  dirs.push(out);
+  writeFileSync(binary, `#!/bin/sh\nfor line in 'physics ready' null '{"t":"ready","at":0}'; do echo "[log] @live $line" >&2; done\nexec sleep 20\n`);
+  chmodSync(binary, 0o755);
+  const session = new Session({ project: out, out, binary, runtime: "-", script: "-", name: "Test" });
+  await session.start([]);
+  session.stop();
+  assert.deepEqual(session.log, ["[log] @live physics ready", "[log] @live null"]);
+});
+
+test("a mesh that the game builds in code gets its file with the first edit that stays", async () => {
+  const g = game({ early: { add: [RED] }, ask: PLACE }, new Error("No answer."), { plan: { add: [RED] } }), key = "code:crag-1", glb = readFileSync(join(g.store.project, rock));
+  const saved = () => new Store(g.store.project).hasSource(key);
+  g.hear({ t: "made", key, name: "crag", glb: glb.toString("base64") });
+  assert.equal(saved(), false, "a click");
+  const asked = g.next("ask"), failed = g.noted();
+  g.note(1, key);
+  await asked;
+  assert.equal(saved(), false, "a question, after operations that were put on early");
+  g.answer(1, spot(1, 0, 0));
+  assert.equal((await failed).error, "No answer.");
+  assert.equal(saved(), false, "a note that fails");
+  const over = g.noted();
+  g.note(2, key);
+  await over;
+  assert.ok(glb.equals(new Store(g.store.project).source(key).bytes));
 });

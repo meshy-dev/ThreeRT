@@ -29,7 +29,7 @@ export function sightOf(camera: THREE.Camera): Sight {
 }
 
 function rungsOf(tracker: Tracker, { mesh, nth, copy }: Picked): Rung[] {
-  const rungs = ladder(mesh, partId(tracker.tag(mesh)!), nth);
+  const rungs = ladder(mesh, partId(tracker.tag(mesh)!), nth, tracker);
   // What several parts are in has one name in the list, whichever of them was clicked.
   for (const { object, thing } of rungs) if (object !== mesh) for (const [part, ref] of copy.meshes) {
     let up = 0, o: THREE.Object3D | null | undefined = ref.deref();
@@ -102,7 +102,7 @@ export class Answers {
   }
 
   private other(open: Open, rungs: ReturnType<Answers["rungs"]>, main: Rung, { mesh, nth }: Under): Reply["object"] {
-    const its = ladder(mesh, "", nth).find(r => r.name === OBJECT)!, { right, away } = open.sight, beside: Record<string, Record<string, Vec3>> = {};
+    const its = ladder(mesh, "", nth, this.tracker).find(r => r.name === OBJECT)!, { right, away } = open.sight, beside: Record<string, Record<string, Vec3>> = {};
     for (const r of rungs) for (const [side, way] of Object.entries(waysBeside(r.extent, its.extent.box, new THREE.Vector3(...right), new THREE.Vector3(...away)))) (beside[side] ??= {})[r.name] = asThen(r, way);
     const off = its.extent.box.getCenter(new THREE.Vector3()).sub(main.extent.box.getCenter(new THREE.Vector3())).toArray() as Vec3;
     return { name: this.nameOf(mesh), size: sizeOf(its.extent), from: this.way(open, off), ...this.look(mesh), beside };

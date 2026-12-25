@@ -169,7 +169,7 @@ export async function edit(args: Args) {
     case "note": {
       const text = rest.join(" ").trim();
       if (!text) throw new Error(`threert edit note ${name} "make the top flatter"`);
-      const { noteWriter } = await import("./llm.ts"), writer = noteWriter({ model: str("model"), effort: str("effort") }), at = place();
+      const { noteWriter } = await import("./llm.ts"), writer = noteWriter({ model: str("model"), effort: str("effort"), spare: 0 }), at = place();
       try {
         const answer = await writer.plan({ store, key, note: text, place: at });
         report(store.apply(key, answer.plan, at, "note", text, flags.has("dry-run"), expect), [answer.said, answer.plan.cannot && "Not done: " + answer.plan.cannot].filter(Boolean).join("\n"));

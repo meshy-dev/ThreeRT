@@ -51,7 +51,8 @@ export class Look {
       const { drag } = this;
       this.drag = undefined;
       if (type === "pointerup" && drag && !drag.going && drag.button === 0 && !drag.side) this.host.click(drag.from.x, drag.from.y, drag.began);
-    } else if (onPanel) return;
+    // A key can be let go of there too.
+    } else if (onPanel && type !== "keyup") return;
     else if (type === "pointerdown" && !this.drag) this.drag = { x: p.clientX, y: p.clientY, from: { x: p.clientX, y: p.clientY }, side: p.button !== 0 || p.shiftKey, button: p.button, began: realNow() };
     else if (type === "wheel") this.wheel(e as WheelEvent);
     else if (type === "keydown" || type === "keyup") this.key(e as KeyboardEvent);

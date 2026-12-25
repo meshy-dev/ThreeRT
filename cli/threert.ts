@@ -115,7 +115,8 @@ async function webBuild(args: Args, project: string) {
       const file = join(project, ".threert", "edit", "web.ts");
       mkdirSync(dirname(file), { recursive: true });
       writeFileSync(file, source);
-      edited = new Store(project).edited().keys;
+      const store = new Store(project);
+      edited = store.edited().keys.filter(key => store.get(key).steps.length);
       return file;
     },
   });

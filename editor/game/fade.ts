@@ -58,7 +58,8 @@ export function instanceGain({ instanceColor: c, count }: THREE.InstancedMesh): 
 export const NODES = !!TSL.attribute;
 
 /** Lets the hues give way on a copy of one of the game's materials. `tints`: the instances' colours, for a copy that only
- *  their mesh wears. Returns the fields that are its own from then on. */
+ *  their mesh wears. As nodes, the copy has them in its colour, and the mesh is to be drawn without. Returns the fields that
+ *  are its own from then on. */
 export function fadeIn(clone: AnyMaterial, base: AnyMaterial, what: number, tints?: THREE.InstancedBufferAttribute): string[] {
   const code = compile(clone, base, what), nodes = colorNode(base, what, tints);
   if (nodes) clone.colorNode = nodes;
@@ -165,7 +166,7 @@ function join(from: { value: unknown } | undefined, to: { value: unknown } | und
 /** The colour of a material, as nodes. Absent: the game sets it with nodes of its own, or there are no nodes here. */
 function colorNode(base: AnyMaterial, what: number, tints?: THREE.InstancedBufferAttribute): unknown {
   if (!what || !NODES || base.colorNode || base.fragmentNode || base.outputNode) return undefined;
-  const { attribute, clamp, dot, float, instanceColor, instancedBufferAttribute, materialReference, max, min, mix, vec3, vec4 } = TSL as any;
+  const { attribute, clamp, dot, float, instancedBufferAttribute, materialReference, min, mix, vec3, vec4 } = TSL as any;
   const fade = attribute(FADE, "vec3"), weights = vec3(0.2126, 0.7152, 0.0722), lit = (c: any, by: any) => vec3(min(float(TOP), dot(c, weights).mul(by)));
   let paint = vec3(materialReference("color", "color")), alpha: any = float(1);
   if (what & PICTURE) {
@@ -174,9 +175,6 @@ function colorNode(base: AnyMaterial, what: number, tints?: THREE.InstancedBuffe
     paint = paint.mul(mix(picture.rgb, lit(picture.rgb, fade.y), fade.x));
     alpha = picture.a;
   }
-  // three.js multiplies the instance's colour onto this afterwards. Rays can't see the variable that it has for it.
-  const own = tints ? vec3(instancedBufferAttribute(tints)) : instanceColor;
-  if (what & INSTANCES) paint = paint.mul(mix(vec3(1), lit(own, fade.z).div(max(own, vec3(1e-3))), fade.x));
-  else paint = mix(paint, clamp(paint, 0, 1), fade.x);
-  return vec4(paint, alpha);
+  if (tints) { const own = vec3(instancedBufferAttribute(tints)); paint = paint.mul(mix(own, lit(own, fade.z), fade.x)); }
+  return vec4(mix(paint, clamp(paint, 0, 1), fade.x), alpha);
 }

@@ -30,6 +30,8 @@ interface Tie { copy: Copy; meshes: THREE.Mesh[]; n?: number; pieces?: { i: numb
 
 /** A mesh, or one instance of it, and where it stands in the world. */
 export interface Stand { mesh: THREE.Mesh; n?: number; at: THREE.Matrix4 }
+/** What went along with an object: a body that moves by itself and leads it, or something that stands. */
+export type Led = "" | "stands" | "leads";
 /** What an edit has taken along: where the game had it, where the edit has put it, and the way between. */
 interface Carried { own: Place; put: Place; by: THREE.Matrix4 }
 interface Place { t: { x: number; y: number; z: number }; r: { x: number; y: number; z: number; w: number } }
@@ -55,7 +57,7 @@ export class Colliders {
   private readonly original: (g: THREE.BufferGeometry) => THREE.BufferGeometry;
 
   /** What stands somewhere else for an edit, and how far from where the game has it. A collider can come later than that. */
-  elsewhere: () => { stands: Stand[]; by: THREE.Matrix4 }[] = () => [];
+  elsewhere: () => { stands: Stand[]; by: THREE.Matrix4; seat: { body: Led } }[] = () => [];
   private readonly carried = new WeakMap<object, Carried>();
 
   /** `original`: the shape the game gave an object, for one that an edit made. */
@@ -126,10 +128,13 @@ export class Colliders {
     if (!this.fresh.size) return;
     const young: Known[] = [], moved = this.elsewhere();
     for (const [k, left] of this.fresh) {
-      if (valid(k)) for (const { stands, by } of moved) {
+      if (valid(k)) for (const { stands, by, seat } of moved) {
         // It was made for the place where the game thinks its object is.
         const back = by.clone().invert(), home = stands.map(s => ({ ...s, at: back.clone().multiply(s.at) }));
-        if (!k.tie && !this.carried.has(k.collider.parent() ?? k.collider) && this.belongs(k, home) && !this.belongs(k, stands)) this.move([k], by, false);
+        if (!k.tie && !this.carried.has(k.collider.parent() ?? k.collider) && this.belongs(k, home) && !this.belongs(k, stands)) {
+          const led = this.move([k], by, false);
+          if (seat.body !== "leads") seat.body = led;
+        }
       }
       if (left === 1 || !valid(k)) this.fresh.delete(k); else this.fresh.set(k, left - 1);
       if (!valid(k)) continue;
@@ -149,14 +154,14 @@ export class Colliders {
   /** Takes the colliders of some meshes along to where an edit puts those: the body that is theirs, or the colliders alone
    *  where they share one with others. `home`: back to where the game had them. Returns whether there was anything, and
    *  whether that moves by itself. */
-  carry(stands: Stand[], by: THREE.Matrix4, home: boolean): "" | "stands" | "leads" {
+  carry(stands: Stand[], by: THREE.Matrix4, home: boolean): Led {
     if (!this.known) return "";
     this.clean();
     return this.move(this.all.filter(k => this.belongs(k, stands)), by, home);
   }
 
-  private move(its: Known[], by: THREE.Matrix4, home: boolean): "" | "stands" | "leads" {
-    const bodies = new Map<number, Known[]>(), old = (o: any): Place => { const { x, y, z } = o.translation(), r = o.rotation(); return { t: { x, y, z }, r: { x: r.x, y: r.y, z: r.z, w: r.w } }; };
+  private move(its: Known[], by: THREE.Matrix4, home: boolean): Led {
+    const bodies = new Map<any, Known[]>(), old = (o: any): Place => { const { x, y, z } = o.translation(), r = o.rotation(); return { t: { x, y, z }, r: { x: r.x, y: r.y, z: r.z, w: r.w } }; };
     let led = false;
     /** Where the way takes a body or a collider that has none. The very numbers of the game when it goes back. */
     const next = (o: any): Place => {
@@ -170,7 +175,7 @@ export class Colliders {
     try {
       for (const k of its) {
         const body = k.collider.parent();
-        if (body) { bodies.set(body.handle, [...bodies.get(body.handle) ?? [], k]); continue; }
+        if (body) { bodies.set(body, [...bodies.get(body) ?? [], k]); continue; }
         const { t, r } = next(k.collider), { edit } = k;
         if (edit) edit.at.applyMatrix4(by);
         k.collider.setTranslation(t);
@@ -179,8 +184,9 @@ export class Colliders {
         this.place(k);
         if (home) this.carried.delete(k.collider);
       }
-      for (const mine of bodies.values()) {
-        const body = mine[0].collider.parent(), others = this.all.filter(k => !mine.includes(k) && k.collider.parent()?.handle === body.handle);
+      for (const [body, mine] of bodies) {
+        // One that is gone still names the body that it had. Another level's world counts its bodies from the start too.
+        const others = this.all.filter(k => !mine.includes(k) && k.collider.parent() === body && valid(k));
         if (others.every(k => !k.tie && k.collider.isSensor())) {
           const { t, r } = next(body);
           body.setTranslation(t, true);

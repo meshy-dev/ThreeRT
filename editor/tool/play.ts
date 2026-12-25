@@ -1,6 +1,7 @@
 // Runs a game with the live editor and answers it: notes go to the LLM, edits go to the project's edits folder, and
 // changes made there by anyone else go to the game.
 import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import { EventEmitter } from "node:events";
@@ -9,6 +10,7 @@ import type { Reply } from "./claude.ts";
 import type { LiveBuild, LivePage } from "./build.ts";
 import { PageLine } from "./page.ts";
 import { newClick, placeAfter, type Ask, type Reply as Said, type Round } from "../asset/asks.ts";
+import { loadModel } from "../asset/model.ts";
 import type { Place, Plan, Step } from "../asset/plan.ts";
 import { stamp, Store, writeWhole } from "../asset/store.ts";
 
@@ -35,6 +37,28 @@ interface Turn { readonly on?: string[]; works: boolean; go?: () => void }
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const epoch = () => performance.timeOrigin + performance.now();
 
+/** The edits while a game is open. A mesh that the game builds in code gets its file with the first edit that stays: a
+ *  click alone changes nothing in the project. */
+class OpenStore extends Store {
+  /** The clicked ones that had neither a list nor a file. */
+  private readonly built = new Map<string, ReturnType<Store["source"]>>();
+  override saveMade(key: string, glb: Uint8Array) {
+    if (existsSync(this.file(key)) || super.hasSource(key)) super.saveMade(key, glb);
+    else this.built.set(key, { hash: createHash("sha256").update(glb).digest("hex"), bytes: glb, model: loadModel(glb) });
+  }
+  override hasSource(key: string) { return this.built.has(key) || super.hasSource(key); }
+  override source(key: string) { return this.built.get(key) ?? super.source(key); }
+  override apply(...how: Parameters<Store["apply"]>) {
+    const done = super.apply(...how), mine = this.built.get(how[0]);
+    if (mine && done.changed) super.saveMade(how[0], mine.bytes);
+    return done;
+  }
+  override drop(key: string, id: number) {
+    super.drop(key, id);
+    if (this.built.has(key) && !existsSync(this.file(key))) rmSync(join(this.folder, "made", basename(this.file(key), ".json") + ".glb"), { force: true });
+  }
+}
+
 export class Session extends EventEmitter {
   readonly store: Store;
   readonly build: LiveBuild | LivePage;
@@ -47,7 +71,7 @@ export class Session extends EventEmitter {
   private reader = 0;
   private sent = 0;
   private gone = 0;
-  /** The files with parts that the page has. */
+  /** The files with parts, by name, and the sources of meshes built in code, by key, that the page has. */
   private readonly given = new Set<string>();
   /** What the game has been told about the files with parts that an asset's list names and that are not there. */
   private readonly lost = new Map<string, string>();
@@ -67,6 +91,7 @@ export class Session extends EventEmitter {
   /** Why the game could not show what a note made. */
   private readonly refusals = new Map<number, string>();
   private stamps = new Map<string, string>();
+  private readonly listed = new Map<string, string>();
   private watching?: ReturnType<typeof setInterval>;
   readonly log: string[] = [];
   readonly trace: unknown[] = [];
@@ -75,7 +100,7 @@ export class Session extends EventEmitter {
   constructor(build: LiveBuild | LivePage, writer?: NoteWriter) {
     super();
     this.build = build; this.writer = writer;
-    this.store = new Store(build.project);
+    this.store = new OpenStore(build.project);
   }
 
   /** Serves a game that runs in a page. Resolves with its address. "ready" tells of every page that has opened it. */
@@ -84,7 +109,7 @@ export class Session extends EventEmitter {
     this.test = opts.test;
     const page = this.page = new PageLine({
       hello: () => [JSON.stringify(this.hello())],
-      receive: line => this.receive(JSON.parse(line) as ToTool),
+      receive: line => void this.hear(line),
     });
     this.server = await serveFolder(site, { port: opts.port, on: page.on });
     this.stamps = this.files();
@@ -125,7 +150,7 @@ export class Session extends EventEmitter {
       rest = lines.pop()!;
       for (const line of lines) {
         const at = line.indexOf("@live ");
-        if (at >= 0 && at < 12) { this.receive(JSON.parse(line.slice(at + 6)) as ToTool); continue; }
+        if (at >= 0 && at < 12 && this.hear(line.slice(at + 6))) continue;
         this.log.push(line);
         if (this.log.length > 2000) this.log.splice(0, 1000);
         if (opts.echo && !/"rasterReason"/.test(line)) console.error(line);
@@ -142,7 +167,7 @@ export class Session extends EventEmitter {
     this.pages++;
     for (const a of this.answers.values()) a.fail(new Error("The game has been opened again"));
     this.drop("the game has been opened again");
-    for (const known of [this.answers, this.fresh, this.refusals, this.times, this.given, this.lost]) known.clear();
+    for (const known of [this.answers, this.fresh, this.refusals, this.times, this.given, this.lost, this.listed]) known.clear();
     const { keys, problems } = this.store.edited(), lines = problems.map(p => p.message);
     const assets = keys.flatMap(k => { try { return [this.state(k, m => lines.push(m))]; } catch (e) { lines.push((e as Error).message); return []; } });
     return { t: "hello", assets, test: this.test, ...(lines.length ? { problems: lines } : {}) };
@@ -196,13 +221,25 @@ export class Session extends EventEmitter {
    *  `tell` hears once what is not there, and watch() looks out for it. */
   state(key: string, tell = (message: string) => { this.untold.push(message); }): AssetState {
     const { version, steps, sliders, undo, redo } = this.store.get(key);
-    const made = key.startsWith("code:") ? Buffer.from(this.store.source(key).bytes).toString("base64") : undefined;
+    const file = basename(this.store.file(key));
+    if (undo || redo) this.listed.set(file, key); else this.listed.delete(file);
+    const made = (undo || redo) && key.startsWith("code:") && !this.given.has(key) ? Buffer.from(this.store.source(key).bytes).toString("base64") : undefined;
     const missing: string[] = [], parts = [...this.unsent(steps, missing)].map(([name, bytes]) => [name, Buffer.from(bytes).toString("base64")]);
     for (const [name] of parts) this.given.add(name);
+    if (made) this.given.add(key);
     const message = missing.join("\n"), told = this.lost.get(key);
     if (message) this.lost.set(key, message); else this.lost.delete(key);
     if (message && message !== told) tell(message);
     return { key, version, steps, sliders, undo, redo, made, ...(parts.length ? { parts: Object.fromEntries(parts) } : {}) };
+  }
+
+  /** Takes a line from the game if it is a message. The game's own log can have one that only begins like one. */
+  private hear(line: string): boolean {
+    let m: ToTool | undefined;
+    try { m = JSON.parse(line) as ToTool; } catch { /* no message */ }
+    if (typeof m?.t !== "string") return false;
+    this.receive(m);
+    return true;
   }
 
   private receive(m: ToTool) {
@@ -229,8 +266,8 @@ export class Session extends EventEmitter {
       case "trace": this.trace.push(...m.frames); return;
       case "picked": this.writer?.prepare?.(); return;
       case "copies": store.noteCopies(m.key, m.name, m.copies); return;
-      case "made": store.saveMade(m.key, new Uint8Array(Buffer.from(m.glb, "base64"))); return;
-      case "set": store.set(m.key, m.step, m.param, m.value); this.answer(m.key, { from: "set" }); this.export(m.key); return;
+      case "made": store.saveMade(m.key, new Uint8Array(Buffer.from(m.glb, "base64"))); this.given.add(m.key); return;
+      case "set": store.set(m.key, m.step, m.param, m.value, "slider", undefined, m.copy); this.answer(m.key, { from: "set" }); this.export(m.key); return;
       case "undo": case "redo": store.move(m.key, m.t === "undo" ? -1 : 1); this.answer(m.key, { from: m.t }); this.export(m.key); return;
       case "note": this.enqueue(m); return;
       case "answer": { const a = this.asked.get(m.note); this.asked.delete(m.note); a?.done(m.reply); return; }
@@ -284,7 +321,7 @@ export class Session extends EventEmitter {
   private advance(key: string) {
     const line = this.queues.get(key)!, beside = (a: Turn, b: Turn) => !!a.on && !!b.on && !a.on.some(c => b.on!.includes(c));
     if (line.some(t => t.works)) return;
-    const turn = line.find((t, i) => t.go && line.slice(0, i).every(o => !o.go && beside(o, t)));
+    const turn = line.find((t, i) => t.go && line.slice(0, i).every(o => beside(o, t)));
     if (!turn) return;
     const go = turn.go!;
     turn.works = true; turn.go = undefined;
@@ -408,6 +445,8 @@ export class Session extends EventEmitter {
     this.stamps = now;
     const tell = (key: () => string) => { try { this.send({ t: "state", state: this.state(key()), from: "cli" }); } catch (e) { this.send({ t: "failed", message: (e as Error).message }); } };
     for (const [f] of changed) tell(() => this.store.keyOf(f));
+    // After a deletion it is too late to read the asset's name from its list.
+    for (const [f, key] of this.listed) if (!now.has(f)) tell(() => key);
     // A file with parts can come after the list that names it, or be brought back.
     for (const [key, told] of this.lost) {
       const still: string[] = [];

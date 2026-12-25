@@ -104,7 +104,7 @@ export class Clock {
     for (const t of due) {
       if (!this.timers.has(t.id)) continue;
       if (t.every) t.at = Math.max(t.at + t.every, now); else this.timers.delete(t.id);
-      try { t.fn(...t.args); } catch (e) { console.error(e); }
+      try { Reflect.apply(t.fn, globalThis, t.args); } catch (e) { console.error(e); }
     }
     this.schedule();
   }

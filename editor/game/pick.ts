@@ -5,6 +5,7 @@ import * as TSL from "three/tsl";
 import { readPixels } from "./pixels.ts";
 import { invert, move, multiply, normalize, type Vec3 } from "../asset/model.ts";
 import type { Place } from "../asset/plan.ts";
+import { sightOf } from "./answer.ts";
 import { cannotSave, saveMesh, titleOf, toBase64 } from "./made.ts";
 import type { Clicked } from "./messages.ts";
 import { fills, texturesOf, type View } from "./stage.ts";
@@ -277,7 +278,7 @@ export class Picker {
     const rest = corner(a).multiplyScalar(share.x).addScaledVector(corner(b), share.y).addScaledVector(corner(c), share.z);
     const fit = this.swapper.fit(mesh, part)!, plain = multiply(part.toAsset, fit.clone().invert().elements), toAsset = stretches.has(mesh.geometry) ? multiply(stretches.get(mesh.geometry)!.asset, plain) : plain;
     const at = move(toAsset, [rest.x, rest.y, rest.z]);
-    const flat = new THREE.Triangle(corner(a), corner(b), corner(c)).getNormal(new THREE.Vector3()).transformDirection(new THREE.Matrix4().fromArray(toAsset));
+    const flat = new THREE.Triangle(corner(a), corner(b), corner(c)).getNormal(new THREE.Vector3()).applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(new THREE.Matrix4().fromArray(toAsset)));
 
     const up = upOf(toWorld, skinned), ups: Record<string, Vec3> = {}, copies = asset.copies.filter(o => inScene(o, scene));
     for (const other of copies) {
@@ -287,7 +288,7 @@ export class Picker {
       const its = upOf(matrix(m), skinned);
       if (its[0] * up[0] + its[1] * up[1] + its[2] * up[2] < 0.9995) ups[other.id] = its;
     }
-    const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0), away = camera.getWorldDirection(new THREE.Vector3()).setY(0).normalize();
+    const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0), away = new THREE.Vector3(...sightOf(camera).away);
     const within = this.together(copy!, mesh, scene, model.parts.length);
 
     // How the object stands, for the description.
@@ -299,7 +300,7 @@ export class Picker {
       for (let i = 0; i < position.count; i += step) bounds.expandByPoint(m.getVertexPosition(i, v).applyMatrix4(m === mesh ? stands : m.matrixWorld));
     }
     const size = bounds.getSize(new THREE.Vector3()), height = (hit.point.y - bounds.min.y) / (size.y || 1);
-    const world = hit.face!.normal.clone().transformDirection(stands);
+    const world = hit.face!.normal.clone().applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(stands));
     const material = mesh.material as THREE.MeshStandardMaterial;
     return {
       scene, asset, copy: copy!, mesh, made, point: hit.point.clone(), ...(many && many.count > 1 ? { nth: hit.instanceId } : {}),

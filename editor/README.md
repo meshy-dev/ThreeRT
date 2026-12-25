@@ -314,8 +314,8 @@ node editor/test/notes.eval.ts          # what the real model makes of some note
   answer warns of it.
 - Files that use `import.meta.url` are built without the game's `tsconfig.json`, in ordinary builds too.
 - The desktop host sets up no Edit menu, so Cmd+V into a note may do nothing. Nobody has tried it yet.
-- The desktop host is built once. After an update of ThreeRT, delete the game's `.threert/desktop/threert-hybrid` to have
-  it built again. An old one can miss what a game's page asks for, such as `location.reload()`.
+- The desktop host is built once for all games. After an update of ThreeRT, delete its folder `out/host` to have it built
+  again. An old one can miss what a game's page asks for, such as `location.reload()`.
 - A game in a page that gives itself another address with `history.pushState` can't be loaded again at that address while
   it is open for editing. Queries and fragments are fine.
 - A Vite project has to start in the folder of its `threert.json`. One in a folder below it, named with `root`, does not

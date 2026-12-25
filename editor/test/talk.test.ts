@@ -70,7 +70,7 @@ async function tick(n = 3) { for (let i = 0; i < n; i++) { time += 16; for (cons
 /** The player reads, or thinks. */
 const wait = async (ms: number) => { time += ms; await tick(1); };
 
-const fire = (type: string, target: unknown, more: object = {}) => { const e = new Event(type, { bubbles: true, cancelable: true }); for (const [k, value] of Object.entries({ target, ...more })) Object.defineProperty(e, k, { value, configurable: true }); events.dispatchEvent(e); };
+const fire = (type: string, target: unknown, more: object = {}) => { const e = new Event(type, { bubbles: true, cancelable: true }); for (const [k, value] of Object.entries({ target, ...more })) Object.defineProperty(e, k, { value, configurable: true }); events.dispatchEvent(e); return e; };
 type At = [x: number, y: number];
 const mouse = (type: string, [clientX, clientY]: At, buttons = 0, target: unknown = canvas) => fire(type, target, { button: 0, buttons, shiftKey: false, pointerId: 1, clientX, clientY });
 const down = (p: At) => mouse("pointerdown", p, 1), up = (p: At) => { mouse("pointerup", p); mouse("click", p); };
@@ -244,6 +244,27 @@ test("whenever a question wants a click, the keys are for going there, and the t
   await press("later"); await click(rock);
   await press("take");
   await flies("it is taken up again");
+});
+
+test("a key that is let go of over the panel flies no further", async () => {
+  await level(() => [box("Rock")]);
+  const code = "KeyW", where = () => live.stage.free.at.toArray();
+  fire("keydown", canvas, { code }); await tick(3);
+  fire("keyup", field(), { code });
+  const then = where();
+  await tick(10);
+  assert.deepEqual(where(), then);
+});
+
+test("the undo key takes back the edit or the text, never both", async () => {
+  const [rock] = await level(() => [box("Rock")]), undo = () => fire("keydown", field(), { code: "KeyZ", metaKey: true }).defaultPrevented;
+  await click(rock); await say("paint it"); await last().say({ plan: BLUE });
+  write("and");
+  assert.equal(undo(), false, "the text field's own undo");
+  field().value = "";
+  assert.equal(undo(), true, "that would bring the text back");
+  await tick();
+  assert.equal(store.get(last().key).version, 0);
 });
 
 test("one of many trees that are drawn as one is another object than the one that a question is about", async () => {
@@ -466,4 +487,36 @@ test("a move is known at every part of what it has moved, and one tree's sliders
   assert.ok(sliders() > 0);
   await click(pine(1));
   assert.equal(sliders(), 0);
+});
+
+test("only this one also limits a slider on an edit the copies share", async () => {
+  const [one, two] = await level(() => {
+    const a = box("Tower", -3), b = a.clone(); b.position.x = 3; scene.add(b);
+    return [a, b];
+  });
+  const height = (m: any) => new THREE.Box3().setFromObject(m, true).getSize(new THREE.Vector3()).y;
+  const h = height(one), sizes = () => [one, two].map(o => Math.round(height(o) / h * 10));
+  await click(one); await press("all"); await say("twice as tall");
+  await last().say({ plan: { add: [{ op: "scale", height: 2 }], sliders: [{ step: "1", param: "height", label: "Height" }] } });
+  assert.deepEqual(sizes(), [20, 20]);
+  await press("one");
+  const field = live.panel.root.querySelector('[data-act="slide"][data-param="height"]');
+  for (const [type, value] of [["input", 1.5], ["input", 1.4], ["change", 1.4]] as const) {
+    field.value = String(value); fire(type, field); await tick();
+    assert.deepEqual(sizes(), [value * 10, 20], type);
+    assert.equal(field.isConnected || type === "change", true);
+  }
+  const { steps, sliders } = store.get(last().key);
+  assert.deepEqual(steps.map(s => s.values.height), [2, 1.4]);
+  assert.ok(sliders.some(s => s.step === steps[1].id && s.label === "Height"));
+  await press("undo"); await tick();
+  assert.deepEqual(sizes(), [20, 20]);
+});
+
+test("a step's name and value from an edits file are text in the panel", () => {
+  const bad = `"><img src=x>`, draw = (value: unknown) => live.panel.draw({ paused: true, copies: 1, all: false, editable: true, rows: [], undo: false, redo: false, sliders: [{ step: bad, param: "height", label: "Height", min: 1, max: 3, by: 0.1, value, unit: "" }] });
+  draw(bad); draw(2);
+  const area = live.panel.areas.get("sliders"), field = area.querySelector("input");
+  assert.equal(area.querySelector("img"), null);
+  assert.deepEqual([field.getAttribute("data-step"), field.value, shown("sliders")], [bad, "2", "Height2"]);
 });

@@ -3,21 +3,17 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { Args } from "../../cli/threert.ts";
-import { REPO } from "../../cli/src/bundle.ts";
-import { buildLive, buildLivePage, ensureHost, needsPage } from "./build.ts";
+import { HOST, buildLive, buildLivePage, ensureHost, needsPage } from "./build.ts";
 import { noteWriter } from "./llm.ts";
 import { Session, type Timing } from "./play.ts";
 import { Preview } from "./preview.ts";
 
-/** A host that has been built already: the project's own, or the one in this repository. */
-const hostOf = (project: string) => [process.env.THREERT_HYBRID_HOST, join(project, ".threert/desktop/threert-hybrid"), join(REPO, "out/host/threert-hybrid")].find(p => p && existsSync(p));
-
 export async function playGame(args: Args, project: string) {
   const str = (key: string) => { const v = args.flags.get(key); return typeof v === "string" ? v : undefined; };
-  const out = str("out") && resolve(str("out")!), web = args.flags.has("web") || !str("entry") && (!existsSync(join(project, "threert.json")) || await needsPage(project));
+  const out = str("out") && resolve(str("out")!), web = args.flags.has("web") || !existsSync(join(project, "threert.json")) || await needsPage(project);
   if (web) return playPage(args, project);
-  const build = await buildLive({ project, out, entry: str("entry"), html: str("html"), assets: str("assets"), binary: out ? undefined : hostOf(project) });
-  await ensureHost(build, project);
+  const build = await buildLive({ project, out, entry: str("entry"), html: str("html"), assets: str("assets") });
+  await ensureHost();
   const writer = noteWriter({ model: str("model"), effort: str("effort") }), session = new Session(build, writer);
   report(session);
   await session.start(["--window"], { echo: true });
@@ -50,9 +46,7 @@ async function playPage(args: Args, project: string) {
 }
 
 export async function preview(project: string, glb: Uint8Array, png: string, up: number[] | undefined, turn: number) {
-  const host = hostOf(project);
-  if (!host) throw new Error("A preview needs the native desktop host. Run threert edit play once to build it.");
-  const p = new Preview(host, join(project, ".threert", "edit", "preview"));
+  const p = new Preview(HOST, join(project, ".threert", "edit", "preview"));
   await p.start("800x600");
   try { await p.shoot(glb, png, { up, turn }); } finally { await p.close(); }
 }
