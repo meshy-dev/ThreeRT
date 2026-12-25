@@ -189,7 +189,8 @@ async function main() {
 
   // A thin wall keeps the next room dark.
   const rooms = new T.Scene();
-  const white = new T.MeshStandardMaterial({ color: 0xffffff, roughness: 1, side: T.DoubleSide });
+  // Walls that take nothing away would add up the least leak for ever.
+  const white = new T.MeshStandardMaterial({ color: new T.Color(0.8, 0.8, 0.8), roughness: 1, side: T.DoubleSide });
   const block = (w: number, h: number, d: number, x: number, y: number, z: number) => {
     const mesh = new T.Mesh(new T.BoxGeometry(w, h, d), white);
     mesh.position.set(x, y, z);
@@ -222,7 +223,7 @@ async function main() {
     dark += mean(await read(all)) / 4;
   }
   console.log("probes rooms", bright.toFixed(4), dark.toFixed(6), (100 * dark / bright).toFixed(2) + "%");
-  check(bright > 0.1 && dark < 0.03 * bright, "light passed through a wall");
+  check(bright > 0.1 && dark < 0.015 * bright, "light passed through a wall");
   leak.pass.dispose();
 
   // Nor does the sky enter a closed room, however its walls lie to the grids.
