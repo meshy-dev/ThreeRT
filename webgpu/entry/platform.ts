@@ -2,6 +2,7 @@
 // the system view. The presentation canvas always uses the native swapchain.
 import { holder } from "../../runtime/dom/actions.ts";
 import { installDocument } from "../../runtime/dom/document.ts";
+import type { View } from "../../runtime/dom/layout.ts";
 import { installFullscreen, type FullscreenHost } from "../../runtime/dom/fullscreen.ts";
 import { installGamepads, type GamepadHost } from "../../runtime/dom/gamepad.ts";
 import { runScripts } from "../../runtime/dom/scripts.ts";
@@ -25,6 +26,10 @@ declare const __native: { sys: PointerLockHost & FullscreenHost & GamepadHost & 
   check(): void;
   hudFlush(now: number, reset: boolean): object | undefined;
   hudEvent(event: any): void;
+  /** Where the host can wait for the view. Opens it if it is not there yet, and says whether it is ready. */
+  hudOpen?(): boolean;
+  /** Tells the view something at once. With a number it waits for the answers, which come under that number. */
+  hudSend?(message: string, turn?: number): string | undefined;
   key(code: string, key: string, down: number, repeat: number, modifiers: number): void;
   pointerMotion(dx: number, dy: number): void;
   pointer(type: string, x: number, y: number, button: number, buttons: number,
@@ -44,8 +49,23 @@ function read(url: URL) {
   const file = url.origin === location.origin ? sys.files?.[decodeURIComponent(url.pathname)] : undefined;
   return file && new TextDecoder().decode(sys.readAsset(file[0]));
 }
+let turns = 0;
+// (The host has these where it can wait.)
+const view: View | undefined = sys.hudOpen && sys.hudSend && {
+  open() {
+    if (viewReady) return true;
+    if (!sys.hudOpen!()) return false;
+    begin();
+    return true;
+  },
+  ask(message) {
+    const said = sys.hudSend!(JSON.stringify({ ...focused(message), turn: ++turns }), turns);
+    return said === undefined ? undefined : JSON.parse(said);
+  },
+  tell(message) { sys.hudSend!(JSON.stringify(focused(message))); },
+};
 const dom = installDocument(sys.html ?? "<html><head></head><body></body></html>", {
-  surfaces: sys.surfaces, desktop: true, read, post(message) { update = message; },
+  surfaces: sys.surfaces, desktop: true, read, view, post(message) { update = message; },
 });
 const lock = installPointerLock(sys, dom.primary, dom.captures);
 const fullscreen = installFullscreen(dom.doc, Element.prototype, sys);
@@ -95,14 +115,29 @@ export function unbindWindow(canvas: HTMLCanvasElement | OffscreenCanvas) {
 // focus() must reach the native control so that editing, selection and IME
 // stay with the browser. A native focus notification must never echo back.
 // `asked` counts the requests. What the view says of the focus before it has heard the last of them is out of date.
-let focusRequest: Element | null | undefined, asked = 0;
+let focusRequest: Element | null | undefined, asked = 0, still = false;
 let viewReady = false;
 /** Has the view show it. In the view the body always stands for nothing, also when it has the focus in the page. */
-function ask(element: Element | null) {
+function ask(element: Element | null, stay = false) {
   focusRequest = element === document.body ? null : element;
+  still = stay;
   if (focusRequest) dom.track(focusRequest);
+  dom.forget();
 }
-function focus(element: HTMLElement | null, request: boolean) {
+/** The message, with what the view does not know of the focus. */
+function focused(message: object | undefined) {
+  if (focusRequest === undefined || !viewReady && !message) return message;
+  const said = { ...message, focus: Number(focusRequest?.getAttribute("data-trt-id") ?? 0), asked, still };
+  focusRequest = undefined;
+  return said;
+}
+/** There is a new view. */
+function begin() {
+  viewReady = true;
+  dom.reset();
+  ask(holder(document), true);
+}
+function focus(element: HTMLElement | null, request: boolean, stay = false) {
   const before = holder(document);
   const refused = (to: HTMLElement) => !to.isConnected || request && dom.barred(to);
   if (before === element || element && refused(element)) return;
@@ -116,7 +151,7 @@ function focus(element: HTMLElement | null, request: boolean) {
   }
   const after = element && !refused(element) ? element : null;
   if (request) {
-    ask(after);
+    ask(after, stay);
     asked++;
   }
   if (!after) return;
@@ -124,7 +159,7 @@ function focus(element: HTMLElement | null, request: boolean) {
   after.dispatchEvent(new FocusEvent("focus", { relatedTarget: before }));
   if (document.activeElement === after) after.dispatchEvent(new FocusEvent("focusin", { relatedTarget: before, bubbles: true }));
 }
-HTMLElement.prototype.focus = function () { focus(this, true); };
+HTMLElement.prototype.focus = function (options?: FocusOptions) { focus(this, true, !!options?.preventScroll); };
 HTMLElement.prototype.blur = function () { if (document.activeElement === this) focus(null, true); };
 
 // An entry that is a page brings its own scripts. (The page of a script entry is only markup.)
@@ -153,18 +188,11 @@ sys.check = () => {
 sys.hudFlush = (now, reset) => {
   update = undefined;
   if (document.activeElement && !document.activeElement.isConnected) focus(null, false);
-  if (reset) {
-    viewReady = true;
-    dom.input({ type: "hud-ready" });
-    ask(holder(document));
-  } else dom.flush(now);
+  if (reset) begin();
+  dom.flush(now);
   // Focusing a canvas for keyboard input must keep a canvas-only window
   // on its direct path. The first real view will request focus on reset.
-  if (focusRequest !== undefined && (viewReady || update)) {
-    update = Object.assign({}, update, { focus: Number(focusRequest?.getAttribute("data-trt-id") ?? 0), asked });
-    focusRequest = undefined;
-  }
-  return update;
+  return update = focused(update);
 };
 
 function flags(mask: number) {
@@ -207,9 +235,13 @@ function mouse(target: Element, type: string, init: PointerEventInit & WheelEven
   if (type.startsWith("pointer")) buttons = init.buttons ?? 0;
   const { pointerId = 1, clientX = 0, clientY = 0 } = init;
   const hit = locked ?? dom.captures.get(pointerId) ?? target;
-  const box = hit.getBoundingClientRect();
   const fire = (event: MouseEvent) => {
-    Object.assign(event, { offsetX: clientX - box.left, offsetY: clientY - box.top });
+    // (From inside its border, and only looked for if the page reads it.)
+    const offset = (from: () => number) => ({ configurable: true, get: from });
+    Object.defineProperties(event, {
+      offsetX: offset(() => clientX - hit.getBoundingClientRect().left - hit.clientLeft),
+      offsetY: offset(() => clientY - hit.getBoundingClientRect().top - hit.clientTop),
+    });
     return hit.dispatchEvent(event);
   };
   if (type === "wheel") return fire(new WheelEvent(type, init));
