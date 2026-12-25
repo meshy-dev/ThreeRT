@@ -324,14 +324,15 @@ fn gatherCells(@builtin(global_invocation_id) id: vec3u) {
     ambient /= f32(CELL_DIRECTIONS * CELL_DIRECTIONS);
     along /= f32(CELL_DIRECTIONS * CELL_DIRECTIONS);
   }
-  if (params.hasPreviousView != 0u) {
+  // A hidden cell forgets its light, or it would come back through the wall as the camera moves.
+  if (visible && params.hasPreviousView != 0u) {
     let clip = params.previousClipFromWorld * vec4f(cellPoint(vec3f(id) + 0.5), 1.0);
     let at = vec3f(clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5, depthSlice(clipDepth(clip, params.previousWorldFromClip)) / f32(SLICES));
     if (clip.w > 0.0 && all(at >= vec3f(0)) && all(at < vec3f(1))) {
       let last = textureSampleLevel(ambientPast, volumeSampler, at, 0.0);
       if (last.a > 0.0) {
-        // Cells that were empty say nothing. A hidden one keeps what it had.
-        let keeps = select(1.0, 0.9 * last.a, visible);
+        // Cells that were empty say nothing.
+        let keeps = 0.9 * last.a;
         ambient = vec4f(mix(ambient.rgb, last.rgb / last.a, keeps), 1.0);
         along = mix(along, textureSampleLevel(alongPast, volumeSampler, at, 0.0).xyz / last.a, keeps);
       }

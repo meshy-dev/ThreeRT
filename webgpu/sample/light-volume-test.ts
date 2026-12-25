@@ -116,6 +116,30 @@ async function main() {
   check(Math.abs(small / before - 1) < 0.15, "another size has other light");
   view.pass.dispose();
 
+  // The light outside does not come back through the shutter while the camera moves.
+  const place = sheet.position.z, look = (x: number, z: number) => {
+    camera.position.set(x, 1.5, z);
+    camera.lookAt(x, 1.5, 9);
+  };
+  target.setSize(640, 400);
+  sheet.position.z = 2.3;
+  look(0, 0);
+  const move = setup();
+  const lighted = await move.draw(50);
+  shutter.visible = true;
+  await move.draw(120);
+  let most = 0;
+  for (let k = 1; k <= 20; k++) {
+    look(0.25 * Math.sin(k / 4), 0.35 * Math.sin(k / 5));
+    most = Math.max(most, await move.draw(1));
+  }
+  console.log("light volume", "past the shutter", most.toFixed(5), "/", lighted.toFixed(4));
+  check(most < 0.002 * lighted, "old light comes through the shutter");
+  move.pass.dispose();
+  sheet.position.z = place;
+  look(0, 2.6);
+  camera.lookAt(0, 1.5, 0);
+
   // Without it the surface takes the whole sky.
   shutter.visible = true;
   const off = setup({ lightVolume: false });
