@@ -1163,7 +1163,8 @@ if (!log.includes("hardware ray queries: true")) {
   await runFixture("program-names",/program name checks passed/);
   equivalent("names-written","names-direct");
   await runFixture("local-values",/local value checks passed/);
-  equivalent("local-written","local-direct");
+  // A bias and a sine round differently from one GPU to the next, by one level of 255.
+  equivalent("local-written","local-direct",0.02);
   await runFixture("volume",/volume checks passed/);
   for (const label of ["box","clipped","linear","exp","split","box-split"]) {
     equivalent("volume-"+label,"volume-reference");
