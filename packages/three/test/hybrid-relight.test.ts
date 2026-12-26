@@ -179,10 +179,18 @@ test("a signal that is made in another way starts over alone", () => {
   assert.deepEqual(frame({ ...probes, occlusion: "sparse rays" }), [3, 1, 0, 3, 4]);
   assert.deepEqual(frame({ occlusion: "sparse rays" }), [3, 1, 0.5, 0, 0]);
   assert.deepEqual(frame({ ...rays, occlusion: "sparse rays" }), [3, 1, Math.fround(2 / 3), 1, 1]);
-  // A provider takes all of the light away, and nothing is left when it returns.
-  assert.deepEqual(frame(rays, { ...directPlan, joint: true }).slice(3), [0, 0]);
-  assert.equal(p.accumulates, 0);
-  assert.deepEqual(frame(rays), [1, 0, 0, 1, 1]);
+  // A provider takes the light of the rays away, and nothing of it is left when the provider gives up.
+  const joint = { ...directPlan, joint: true };
+  assert.deepEqual(frame(rays, joint).slice(3), [0, 0]);
+  assert.deepEqual([p.accumulates, p.probesAccumulate], [0, 0]);
+  assert.deepEqual(frame(rays), [3, 0, 0, 1, 1]);
+  assert.deepEqual(frame(rays), [3, 0.5, 0.5, 2, 2]);
+  // That of the probes stays here and goes on, whoever denoises the rays.
+  assert.deepEqual(frame(probes), [3, Math.fround(2 / 3), Math.fround(2 / 3), 1, 3]);
+  assert.deepEqual(frame(probes, joint).slice(3), [2, 0]);
+  assert.deepEqual([p.accumulates, p.probesAccumulate], [0, 1]);
+  assert.deepEqual(frame(probes), [3, 0, 0, 3, 1]);
+  assert.deepEqual([p.accumulates, p.probesAccumulate], [1, 1]);
   filter.dispose();
 });
 

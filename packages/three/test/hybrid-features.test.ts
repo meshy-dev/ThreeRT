@@ -14,10 +14,10 @@ const limits = {
   maxStorageBuffersPerShaderStage: 16, maxStorageTexturesPerShaderStage: 8, maxStorageBufferBindingSize: 2 ** 30, maxBufferSize: 2 ** 30,
 } as GPUSupportedLimits;
 const scene = (has: Partial<FeatureScene> = {}): FeatureScene => ({
-  scene: new T.Scene(), fog: false, glass: false, air: false, joint: false, limits, textures: { reserveGuides: () => true }, guides: 0, outputs: 3, ...has,
+  scene: new T.Scene(), fog: false, glass: false, air: false, limits, textures: { reserveGuides: () => true }, guides: 0, outputs: 3, ...has,
 });
 const view = (has: Partial<FeatureView> = {}): FeatureView => ({
-  limits, buffers: 7, repair: false, temporal: true, history: true, joint: false, sky: true, width: 640, height: 360, stats: emptyStats(), ...has,
+  limits, buffers: 7, repair: false, temporal: true, history: true, sky: true, width: 640, height: 360, stats: emptyStats(), ...has,
 });
 const named = (switches: Partial<Record<FeatureName, unknown>>) => Object.entries(switches).filter(([, on]) => on).map(([name]) => name).sort();
 
@@ -46,7 +46,6 @@ test("a feature that the scene had once keeps its shaders", () => {
   assert.deepEqual(frame({ glass: true, air: true }), [both, both]);
   // The light in the air rests. The pass of the glass runs and finds nothing.
   assert.deepEqual(frame({}), [both, [...always, "thinReflections"]]);
-  assert.deepEqual(frame({ joint: true })[0], ["lightVolume", ...always]);
 });
 
 test("every pass has a shader with its function, and a name that no other pass has", () => {

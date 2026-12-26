@@ -100,7 +100,8 @@ export interface HybridOptions {
    * the picture. It takes the place of the occlusion in the diffuse light. Needs the built-in temporal filter and an
    * equirectangular scene.environment. Ignored with globalIllumination, which is exact. Default false. */
   interleavedGI?: boolean;
-  /** Temporal adds per-instance motion, disocclusion rejection and history clamping. */
+  /** Temporal adds per-instance motion, disocclusion rejection and history clamping. A joint denoiser takes shadows and
+   * reflections as they were traced, and the light of the probes with its history. */
   denoiser?: "off" | "spatial" | "temporal" | "auto" | "oidn" | JointDenoiser;
   /** Reconstruct the HDR frame before post processing. Explicit OIDN is offline only. */
   upscaler?: Upscaler;
@@ -118,7 +119,8 @@ export interface HybridOptions {
   /** Cap for temporal accumulation, 2 to 32 frames. */
   historyLength?: number;
   /** Trace at full or half the primary view dimensions.
-   * Half resolution always uses the depth/normal-aware resolve. */
+   * Half resolution always uses the depth/normal-aware resolve. While a joint denoiser runs there is a ray for every
+   * pixel, and the samples of a cell are spread over its pixels. */
   rayScale?: 1 | 0.5;
   /** Overrides relative to the primary view. Shadows and AO share one visibility mask. */
   shadowRayScale?: 1 | 0.5;
@@ -224,7 +226,7 @@ export interface HybridStats {
   /** Probes on the visible surfaces trace the diffuse light. */
   screenProbes: boolean;
   screenProbeBytes: number;
-  screenProbesReason: "joint-denoiser" | "radiance-cache" | "storage-limit" | null;
+  screenProbesReason: "radiance-cache" | "storage-limit" | null;
   reflectionMode: ReflectionMode | null;
   /** Per-pixel camera material inputs in the existing normal prepass. */
   reflectionGuide: boolean;
@@ -562,9 +564,13 @@ export function planSampling(options: HybridOptions) {
   const accumulate = denoiser === "temporal" || denoiser === "auto" || joint;
   const upscale = viewUpscaler(options);
   const grid = planRayGrid(options);
+  // It removes the noise of single pixels, and light that was spread from every fourth one is none.
+  const jointGrid = planRayGrid({ ...options, rayScale: 1, shadowRayScale: 1, diffuseRayScale: 1, reflectionRayScale: 1 });
   const adaptive = requested === "adaptive" && accumulate;
   return {
     grid,
+    /** For a frame that a joint provider denoises. */
+    jointGrid,
     filter: accumulate ? "temporal" : denoiser === "off" ? "off" : "spatial",
     resolve: grid.hasHalf || denoiser !== "off",
     reconstruct: reuse || upscale !== "off" || denoiser === "oidn" || joint,

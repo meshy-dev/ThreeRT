@@ -23,6 +23,8 @@ export type FeatureName = keyof FeatureSwitches;
 /** The switches of the visibility shaders. Together they are the key of a view's program, the options that its text
  * is written with, and what decides its passes. What never changes within a renderer is not a switch. */
 export interface VisibilityVariant extends FeatureSwitches {
+  /** A display provider denoises what the rays bring, with a history of its own. */
+  joint: boolean;
   sampling: RaySampling;
   /** Without probes, the history blurs the new diffuse light over its neighbours. */
   filterIrradiance: boolean;

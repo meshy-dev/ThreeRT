@@ -53,7 +53,7 @@ import { RayProbe } from "./view/counters.ts";
 import type { DirectLight as Light } from "./lights/lights.ts";
 import { BounceMaterials } from "./tracing/bounce.ts";
 import type { SurfaceDispatch } from "./materials/programs.ts";
-import { clamp, emptyStats, planSampling, type RasterReason, type HybridOptions, type HybridStats } from "./settings/options.ts";
+import { clamp, emptyStats, planSampling, type RasterReason, type RayGrid, type HybridOptions, type HybridStats } from "./settings/options.ts";
 import { SceneDraws, type Preview, type TraceEstimate } from "./gather.ts";
 
 export class VisibilityPass {
@@ -73,12 +73,13 @@ export class VisibilityPass {
 
   /** The rays of each receiver as a share of what the options ask for, never less than one of a kind. */
   private rayShare = 1;
-  private readonly most: Pick<ViewParams, "reflectionRays" | "shadowSamples">;
+  private readonly most: Pick<ViewParams, "reflectionRays" | "shadowSamples" | "occlusionSamples">;
   setRayShare(share: number) {
     this.rayShare = share;
   }
-  private raysOf(most: number) {
-    return most && Math.max(1, Math.round(most * this.rayShare));
+  /** A frame with a finer grid than the options ask for spreads the rays of a cell over its pixels. */
+  private raysOf(most: number, asked = 1, spacing = asked) {
+    return most && Math.max(1, Math.round(most * this.rayShare * (spacing / asked) ** 2));
   }
 
   setDirectSpecularVisible(visible: boolean) {
@@ -195,7 +196,7 @@ export class VisibilityPass {
     if (plan.reuseMode) this.reflections = new ReflectionPass(device, plan.reuseMode);
     const { params } = this;
     writeSettings(params, options);
-    this.most = { reflectionRays: params.reflectionRays, shadowSamples: params.shadowSamples };
+    this.most = { reflectionRays: params.reflectionRays, shadowSamples: params.shadowSamples, occlusionSamples: params.occlusionSamples };
     if (plan.reconstruct) {
       if (options.specularAA && options.denoiser !== "oidn") this.specularAA = new SpecularAA();
       this.reconstruction = new Reconstruction(renderer, this.graph, rays, t => backend.get(t).texture, options);
@@ -317,7 +318,6 @@ export class VisibilityPass {
       writer: lightWriter,
       loops: this.loops,
       textures: this.textureBias,
-      grid: plan.grid,
       shadows: this.shadows,
       occlusion: params.occlusionSamples > 0 || !!this.bounce,
       diffuse: !!this.diffuseRays,
@@ -385,7 +385,7 @@ export class VisibilityPass {
       ...variant,
       library: this.rays.library,
       radianceLibrary: this.rays.radianceLibrary,
-      grid: this.samplingPlan.grid,
+      grid: this.gridOf(plan),
       bounces: Math.max(1, this.samplingPlan.bounces),
       motion: !!this.temporal,
       proxyTolerance: this.proxyTolerance,
@@ -407,9 +407,14 @@ export class VisibilityPass {
     );
   }
 
+  /** Where the rays of a frame start. */
+  private gridOf({ joint }: FramePlan) {
+    return joint ? this.samplingPlan.jointGrid : this.samplingPlan.grid;
+  }
+
   // Unsupported combinations retain the whole inline path. In particular
   // media can contribute on a miss, and probes must count every traversal.
-  private queueIssue(hits: BounceMaterials, buffers: number, slots: number): HybridStats["materialBinningReason"] {
+  private queueIssue(hits: BounceMaterials, plan: FramePlan, buffers: number, slots: number): HybridStats["materialBinningReason"] {
     if (!this.queue) return "inline";
     if (this.reflections) return "reflection-mode";
     if (this.probe) return "counters";
@@ -417,7 +422,7 @@ export class VisibilityPass {
     if (hits.dispersive) return "dispersion";
     const target = this.renderer.getRenderTarget();
     const { width, height } = target ?? this.renderer.getDrawingBufferSize(this.queueSize);
-    const stride = this.samplingPlan.grid.dispatch;
+    const stride = this.gridOf(plan).dispatch;
     return this.queue.blocker(
       buffers, slots, Math.ceil(width / stride), Math.ceil(height / stride), this.materialBinning === undefined
     );
@@ -432,8 +437,8 @@ export class VisibilityPass {
       return;
     const { width, height } = this.renderer.getRenderTarget() ?? this.renderer.getDrawingBufferSize(this.queueSize);
     const features = this.features.allowed(wanted, {
-      limits, buffers, repair: !!this.repair, temporal: !!this.temporal?.accumulateLighting, history: !!this.temporal?.keepsLight(plan),
-      joint: plan.joint, sky: this.params.environment !== 0, width, height, stats,
+      limits, buffers, repair: !!this.repair && !plan.joint, temporal: !!this.temporal?.accumulateLighting, history: !!this.temporal?.keepsLight(plan),
+      sky: this.params.environment !== 0, width, height, stats,
     });
     stats.materialBinningReason = this.materialBinning && !this.queue ? "inline" : null;
     hits.sharesRadiance = features.radianceCache;
@@ -442,11 +447,12 @@ export class VisibilityPass {
       // A tile owns one origin and one set of ray slots per cell. Neither
       // the compact repair dispatch nor a second glass origin fits that
       // layout. Preserve both receiver types on the inline path.
-      if (this.repair || features.thinReflections) {
-        stats.materialBinningReason = this.repair ? "coverage-repair" : "thin-reflections";
+      const repairs = this.repair && !plan.joint;
+      if (repairs || features.thinReflections) {
+        stats.materialBinningReason = repairs ? "coverage-repair" : "thin-reflections";
         return false;
       }
-      stats.materialBinningReason = this.queueIssue(hits, buffers + featureTables(features), estimate?.slots ?? hits.slots);
+      stats.materialBinningReason = this.queueIssue(hits, plan, buffers + featureTables(features), estimate?.slots ?? hits.slots);
       return !stats.materialBinningReason;
     });
     return features;
@@ -546,7 +552,6 @@ export class VisibilityPass {
       fog: view.hits.media.fog,
       glass: view.glass,
       air: view.air,
-      joint: plan.joint,
       limits: this.device.limits,
       textures: view.hits.textures,
       guides: Number(origins) + Number(guide) + this.samplingPlan.historyTextures,
@@ -717,9 +722,9 @@ export class VisibilityPass {
       aa.begin(size.x, size.y, stats.outputWidth, stats.outputHeight) ? aa : undefined;
   }
 
-  /** With probes, a clear coat and the surface under it have light of their own. The probes need our history for that. */
-  private coatsApart(stats: HybridStats, plan: FramePlan) {
-    return this.on.screenProbes && !!this.temporal?.keepsLight(plan) && !stats.reflectionGuideReason;
+  /** With probes, a clear coat and the surface under it have light of their own. The probes need a history for that. */
+  private coatsApart(stats: HybridStats) {
+    return this.on.screenProbes && !!this.temporal?.accumulateLighting && !stats.reflectionGuideReason;
   }
 
   private prepass(scene: THREE.Scene, camera: THREE.Camera, stats: HybridStats, plan: FramePlan) {
@@ -755,7 +760,7 @@ export class VisibilityPass {
       // instead of a resolve box, which every layout supplies.
       renderer.setMRT(gbuffer.layout.mrt);
       renderer.setRenderTarget(gbuffer);
-      this.normals.begin(gbuffer.layout, this.draws, true, renderer.info.frame, this.coatsApart(stats, plan));
+      this.normals.begin(gbuffer.layout, this.draws, true, renderer.info.frame, this.coatsApart(stats));
       this.guides.mixed = false;
       const draw = this.stage(scene, camera, stats, this.drawNormals, false);
       if (this.projected) renderer.drawingPipeline = this.projected;
@@ -799,9 +804,12 @@ export class VisibilityPass {
     const far = (camera as THREE.PerspectiveCamera).far;
     params.secondaryDistance = this.secondaryDistance ?? (Number.isFinite(far) ? clamp(far, 1000, 1e8) : 1000);
     writeEnvironmentTint(params, scene, stats.tracedSky);
-    params.diffuseRays = variant.screenProbes ? 0 : this.raysOf(this.diffuseRays);
-    params.reflectionRays = this.raysOf(this.most.reflectionRays);
-    params.shadowSamples = this.raysOf(this.most.shadowSamples);
+    const { grid } = this.samplingPlan, { shadow, diffuse, reflection } = this.gridOf(plan);
+    params.diffuseRays = variant.screenProbes ? 0 : this.raysOf(this.diffuseRays, grid.diffuse, diffuse);
+    params.reflectionRays = this.raysOf(this.most.reflectionRays, grid.reflection, reflection);
+    params.shadowSamples = this.raysOf(this.most.shadowSamples, grid.shadow, shadow);
+    if (plan.joint) params.occlusionSamples = this.raysOf(this.most.occlusionSamples, grid.shadow, shadow);
+    else params.occlusionSamples = this.most.occlusionSamples;
     params.exposure = Math.max(renderer.toneMappingExposure, 1e-5);
     // Shadows-only views have no list for the rays. Include all candidates
     // even when the view budget selects a different subset this frame.
@@ -827,7 +835,7 @@ export class VisibilityPass {
     const batch = this.prepare(stats, plan, reusePipeline);
     const adaptive = stats.raySampling === "adaptive";
     if (!adaptive) stats.rayBudgetLevel = 0;
-    reportSizes(stats, size.x, size.y, this.samplingPlan.grid);
+    reportSizes(stats, size.x, size.y, this.gridOf(plan));
     this.writeParams(scene, camera, stats, plan);
     if (params.reflectionRays) stats.reflectionMode = reflections?.mode ?? "hardware";
     if (reflections?.reuse) {
@@ -872,8 +880,7 @@ export class VisibilityPass {
     const { gbuffer, temporal, reflections } = this;
     const { interleavedAO, thinReflections, radianceCache, screenProbes, lightVolume, volumetricFog } = this.features.begin(variant);
     // A joint provider receives noisy lighting and handles its own history.
-    // Half-rate tracing still needs the edge-aware expansion to render size.
-    const resolve = plan.joint && !this.samplingPlan.grid.hasHalf ? undefined : batch.resolve;
+    const { resolve } = batch;
 
     const surfaces = this.surfaceInputs(view);
     const outputs = [view.import("visibility", this.mask.texture), ...this.outputs
@@ -892,7 +899,8 @@ export class VisibilityPass {
     this.bounce?.updateLights(graph);
 
     // The rays write their own grid. The resolve expands it, and the history adds the last frames.
-    const targets = motion && temporal!.keepsLight(plan) ? temporal!.targets(graph, outputs, !!batch.filterReflections) : outputs;
+    const targets = motion && temporal!.keepsLight(plan) ? temporal!.targets(graph, outputs, !!batch.filterReflections)
+      : motion && plan.joint && variant.screenProbes ? [outputs[0], ...temporal!.targets(graph, outputs.slice(1), false)] : outputs;
     const traced = targets.map((target, i) => resolve ? graph.createTexture({
       name: "traced " + outputs[i].name, width: rayWidth, height: rayHeight, layers: target.shape.layers, format: i ? "rgba16float" : "rgba8unorm",
     }) : target);
@@ -951,12 +959,13 @@ export class VisibilityPass {
     this.features.report(stats);
   }
 
-  private context(original: Context, rasterShadows: boolean, glass: boolean, coatsApart: boolean) {
+  private context(original: Context, rasterShadows: boolean, glass: boolean, coatsApart: boolean, grid: RayGrid) {
     return this.lighting.update({
       original,
       lights: this.lights,
       candidates: this.draws.shadowCandidates,
       variant: this.current!.variant,
+      grid,
       coatsApart,
       environment: this.params.environment !== 0,
       glass,
@@ -1181,9 +1190,9 @@ export class VisibilityPass {
         renderer.setMRT(this.singleOutput);
       }
       this.loops?.update(camera, this.lights, this.gbuffer);
-      const { thinReflections, volumetricFog } = this.features.parts, glass = !!thinReflections && !plan.joint;
+      const { thinReflections, volumetricFog } = this.features.parts, glass = !!thinReflections;
       if (this.current!.variant.interleavedGI || glass) this.skyTint.update(this.params);
-      renderer.contextNode = this.context(original, enabled, glass, this.coatsApart(stats, plan));
+      renderer.contextNode = this.context(original, enabled, glass, this.coatsApart(stats), this.gridOf(plan));
       const before = this.warmup?.prepared ?? 0;
       if (this.projected) {
         renderer.drawingPipeline = this.projected;

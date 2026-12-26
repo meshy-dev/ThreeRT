@@ -39,14 +39,15 @@ export interface VariantView {
 
 /** Each switch with all that it needs. One that would make no difference stays off, so that equal programs share a key. */
 export function visibilityVariant(setup: VariantSetup, view: VariantView): VisibilityVariant {
-  const { limits, plan } = setup, { hits, history, lights, lightSlots, features } = view;
+  const { limits, plan } = setup, { hits, joint, history, lights, lightSlots, features } = view;
   const indirect = !!hits.paths;
   const { materialBinning, tintedShadows: tinted } = hits;
   const colored = tinted && lights > 0;
   const buffers = view.buffers + featureTables(features);
-  const coverageRepair = setup.coverageRepair && indirect && buffers < limits.maxStorageBuffersPerShaderStage;
+  const coverageRepair = setup.coverageRepair && !joint && indirect && buffers < limits.maxStorageBuffersPerShaderStage;
   return {
     ...features,
+    joint,
     sampling: effectiveSampling(plan.requested, history),
     filterIrradiance: setup.diffuse && indirect && !features.screenProbes && history,
     reflectionDenoising: setup.reflectionDenoising && indirect && history,
@@ -54,8 +55,7 @@ export function visibilityVariant(setup: VariantSetup, view: VariantView): Visib
     emitterFeedback: setup.emitterFeedback && indirect && history && !materialBinning &&
       supportsEmitterFeedback(limits, buffers + Number(coverageRepair)),
     coverageRepair,
-    // Whatever has full detail goes to a joint provider as it was traced.
-    filterFull: plan.filter !== "off" && !(view.joint && plan.grid.mixed),
+    filterFull: plan.filter !== "off" && !joint,
     materialBinning,
     guide: view.guide && indirect,
     colored,
