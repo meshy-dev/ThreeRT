@@ -111,7 +111,7 @@ test("the lights of materials are told apart from those of the scene in the same
   assert.deepEqual(tick(undefined, false), [false, false]);
 });
 
-test("shadow routing only rejects replaced channels, a camera cut takes them all", () => {
+test("a new lamp takes only the history of its own place, a camera cut takes them all", () => {
   const filter = new TemporalFilter({} as GPUDevice, 12);
   const scene = new T.Scene();
   const camera = new T.PerspectiveCamera();
@@ -133,7 +133,7 @@ test("shadow routing only rejects replaced channels, a camera cut takes them all
   assert.deepEqual(frame(sun,spot,bulb), [2,1,1,1,1]);
   assert.deepEqual(frame(sun,other,bulb), [3,1,0,1,1]);
   assert.deepEqual(frame(spot,other), [4,0,0.5,0,1]);
-  // A lamp that just took over a channel must not weigh its first noisy
+  // A lamp that just took a place must not weigh its first noisy
   // frame like the long history of the receiver it falls on.
   assert.deepEqual(frame(spot,other,bulb), [5,0.5,Math.fround(2/3),0,1]);
   assert.deepEqual(frame(sun,other,bulb), [6,0,0.75,0.5,1]);
@@ -146,18 +146,20 @@ test("the shadow of every light has a history of its own", () => {
   const scene = new T.Scene(), camera = new T.PerspectiveCamera();
   const lamps = [1,2,3,4,5,6].map(() => new T.PointLight()), other = new T.PointLight();
   const p = ViewParams.create(), writer = filter.lighting.writer = new LightWriter();
-  const frame = (lights: T.PointLight[], layers = 2) => {
+  const frame = (lights: T.PointLight[], slots = 7) => {
     for (const [i, light] of lights.entries()) writer.write(light, p.lights[i]);
-    filter.prepare(p, scene, camera, null, lights, [...lamps, other], false, undefined, directPlan, { occlusion: "rays" }, layers);
-    return [...p.shadowHistory.subarray(0, 8)];
+    filter.prepare(p, scene, camera, null, lights, [...lamps, other], false, undefined, directPlan, { occlusion: "rays" }, slots);
+    return [p.occlusionHistory, ...p.shadowHistory.subarray(0, 7)];
   };
-  assert.deepEqual(frame(lamps), [0,0,0,0, 0,0,0,0]);
-  // The fourth channel is the occlusion. The fourth light is in the next layer.
-  assert.deepEqual(frame(lamps), [1,1,1,1, 1,1,1,0]);
-  assert.deepEqual(frame(lamps.with(4, other)), [1,1,1,1, 1,0,1,0]);
-  assert.deepEqual(frame(lamps.with(4, other)), [1,1,1,1, 1,0.5,1,0]);
-  // More layers are a new mask, which has nothing of the last frame.
-  assert.deepEqual(frame(lamps.with(4, other), 3), [0,0,0,0, 0,0,0,0]);
+  assert.deepEqual(frame(lamps), [0, 0,0,0,0,0,0,0]);
+  assert.deepEqual(frame(lamps), [1, 1,1,1,1,1,1,0]);
+  assert.deepEqual(frame(lamps.with(4, other)), [1, 1,1,1,1,0,1,0]);
+  assert.deepEqual(frame(lamps.with(4, other)), [1, 1,1,1,1,0.5,1,0]);
+  // One that leaves takes nothing along.
+  assert.deepEqual(frame(lamps.slice(0, 4)), [1, 1,1,1,1,0,0,0]);
+  assert.deepEqual(frame(lamps), [1, 1,1,1,1,0,0,0]);
+  // Another number of slots is a new mask, which has nothing of the last frame.
+  assert.deepEqual(frame(lamps, 3), [0, 0,0,0,0,0,0,0]);
 });
 
 test("a signal that is made in another way starts over alone", () => {
@@ -166,7 +168,7 @@ test("a signal that is made in another way starts over alone", () => {
   const p = ViewParams.create();
   const frame = (sources: SignalSources, plan = directPlan) => {
     const frames = filter.prepare(p, scene, camera, null, [sun], undefined, false, undefined, plan, sources);
-    return [frames, p.shadowHistory[0], p.shadowHistory[3], p.diffuseAge, p.reflectionAge];
+    return [frames, p.shadowHistory[0], p.occlusionHistory, p.diffuseAge, p.reflectionAge];
   };
   const rays = { occlusion: "rays", diffuse: "rays", reflections: "rays" }, probes = { ...rays, diffuse: "probes" };
   assert.deepEqual(frame(rays), [1, 0, 0, 1, 1]);

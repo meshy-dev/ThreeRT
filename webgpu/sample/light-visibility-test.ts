@@ -126,11 +126,11 @@ async function main() {
     }
     renderer.shadowMap.enabled = false;
     const dark = shadowed.filter((v, i) => v < 0.05 * open[i]!).length;
-    check(dark === (maps ? 5 : 3), "five lamps, shadow maps " + maps + ": " + shadowed.map(v => v.toFixed(3)) + " open " + open.map(v => v.toFixed(3)));
+    check(dark === 5, "five lamps, shadow maps " + maps + ": " + shadowed.map(v => v.toFixed(3)) + " open " + open.map(v => v.toFixed(3)));
   }
 
-  // Lamps trade layers for shadow maps as the view changes. No material is built again, a lamp with a layer draws no
-  // map, and a surface that reads no layers still has all the maps.
+  // The lamps that count most change with the view. No material is built again, no lamp draws a map, and a surface that
+  // reads no traced shadows still has all the maps.
   {
     const scene = new T.Scene(), lamps: T.PointLight[] = [], places: [number, number][] = [];
     mesh(scene, plate, new T.MeshStandardMaterial(), [0, 0, 0]);
@@ -177,7 +177,7 @@ async function main() {
     camera.position.z = 1;
     renderer.shadowMap.enabled = false;
     check(rebuilt[1] === 0 && rebuilt[2] === 0 && rebuilt[4] === 0, "materials built per view: " + rebuilt);
-    check("" + maps === "2,2,2,5,5", "shadow maps drawn per view: " + maps);
+    check("" + maps === "0,0,0,5,5", "shadow maps drawn per view: " + maps);
   }
 
   // The same rays for every surface whose lighting ends where the light does.

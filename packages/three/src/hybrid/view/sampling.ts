@@ -71,7 +71,8 @@ fn specularPoint(i: u32, count: u32, cell: vec2u) -> vec2f {
 
 export const adaptiveWGSL = /* wgsl */ `
 // velocity.w stores a 9-bit mask exactly in binary16. The low three bits
-// select shadow lights. A missing history restores every contributing lobe.
+// select shadow lights where each has a channel of its own. A missing
+// history restores every contributing lobe.
 const FULL_AO = 1u << 3u;
 const FULL_DIFFUSE = 1u << 4u;
 const SECOND_REFLECTION = 1u << 5u;
@@ -79,8 +80,8 @@ const FULL_REFLECTION = 1u << 6u;
 const SECOND_DIFFUSE = 1u << 7u;
 const SKIP_REFLECTION = 1u << 8u;
 const FULL_BUDGET = 7u | FULL_AO | FULL_DIFFUSE | SECOND_DIFFUSE | FULL_REFLECTION | SECOND_REFLECTION;
-fn shadowCount(limit: u32, flags: u32, light: u32) -> u32 {
-  return select(min(limit, 1u), limit, (flags & (1u << light)) != 0u);
+fn shadowCount(limit: u32, flags: u32, slot: u32) -> u32 {
+  return select(min(limit, 1u), limit, (flags & (1u << slot)) != 0u);
 }
 fn occlusionCount(limit: u32, flags: u32) -> u32 {
   return select(min(limit, 2u), limit, (flags & FULL_AO) != 0u);

@@ -120,7 +120,7 @@ export class LightWriter {
     if (light instanceof T.DirectionalLight) pos.sub(light.target.getWorldPosition(this.target));
     if (distant) pos.normalize();
     pos.toArray(data.position);
-    data.kind = (distant ? lightKind.distant : lightKind.local) | casters << 8;
+    data.kind = (distant ? lightKind.distant : lightKind.local) | casters << 8 | Number(!knownReach(light)) << 16;
     this.color.copy(light.color).multiplyScalar(light.intensity).toArray(data.color);
     data.shadow = castsShadow(light) ? light.shadow.intensity : 0;
     data.range = data.decay = data.outerCone = data.innerCone = 0;

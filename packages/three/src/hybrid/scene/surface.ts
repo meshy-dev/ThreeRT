@@ -231,6 +231,7 @@ export class HitTextures {
     return Math.max(0, Math.min(this.limit, textures, this.samplerLimit - volumes));
   }
   get volumes() { return this.fields.count; }
+  get volumeLevels(): readonly number[] { return this.fields.levels; }
   discardFields() { this.fields.begin(); }
   // Reserve any extra sampled views only after accounting for the texture
   // bank. Never evict an existing secondary map to enable a camera guide.

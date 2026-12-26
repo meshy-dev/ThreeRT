@@ -648,6 +648,7 @@ if (!log.includes("hardware ray queries: true")) {
   for (const frame of [10, 19]) equivalent("mask-culled-" + frame, "mask-full-" + frame);
   await runFixture("light-visibility", /light visibility checks passed/);
   await runFixture("near-lights", /near lights checks passed/);
+  await runFixture("many-lamps", /many lamps checks passed/);
   await runFixture("furnace", /furnace checks passed/);
   await runFixture("shadow-channels", /shadow channel checks passed/);
   // Without a history the noise is twice as large. Every lamp has a pattern of its own, so the pictures are not the same.
@@ -1163,7 +1164,8 @@ if (!log.includes("hardware ray queries: true")) {
   await runFixture("program-names",/program name checks passed/);
   equivalent("names-written","names-direct");
   await runFixture("local-values",/local value checks passed/);
-  equivalent("local-written","local-direct");
+  // A bias and a sine round differently from one GPU to the next, by one level of 255.
+  equivalent("local-written","local-direct",0.02);
   await runFixture("volume",/volume checks passed/);
   for (const label of ["box","clipped","linear","exp","split","box-split"]) {
     equivalent("volume-"+label,"volume-reference");
@@ -1293,8 +1295,9 @@ if (!log.includes("hardware ray queries: true")) {
     const cold=error(image("cold"),reference), edit=error(image("edit"),reference);
     const stable=error(image("still"),image("steady")), late=error(image("late"),reference), stale=error(image("still"),reference);
     console.log("[hybrid] reflected animation",method,{stale,cold,edit,late,stable});
-    // Beside an edge, some of the past fits the surroundings for a few frames.
-    assert.ok(cold>0 && edit<stale*.4 && late<cold*1.3 && stable<cold*.3,"stale reflection or loss of temporal stability");
+    // Beside an edge, some of the past fits the surroundings for a few frames. A sharp mirror has little noise of its own, so
+    // that is measured against the past itself.
+    assert.ok(cold>0 && edit<stale*.4 && late<cold+stale*.05 && stable<cold*.3,"stale reflection or loss of temporal stability");
   }
   await runFixture("reflection-history", /reflection history checks passed/);
   const linear = (v: number) => v <= 10 ? v / (255 * 12.92) : ((v / 255 + 0.055) / 1.055) ** 2.4;

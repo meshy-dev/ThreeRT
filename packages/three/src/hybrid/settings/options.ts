@@ -68,9 +68,10 @@ export interface HybridOptions {
    * the first of them. Without it the records are moved to a larger buffer, all at once, whenever they outgrow theirs,
    * and that frame is late. Default 0. */
   reserveTriangles?: number;
-  /** Primary shadow budget from 1 to 11, prioritized by view and influence. Every light has a history of
-   * its own. The default is three, which fit into one layer of the mask. A larger budget takes a layer for every four
-   * more, allocated once a view has a fourth light. */
+  /** Lights with a traced shadow at one pixel, from 1 to 11. Default 7. The picture as a whole can have up to 255 of them,
+   * and each keeps its history wherever it shines. Where more than this reach a pixel, the ones that give it the most
+   * light have a shadow there. A mask with four channels holds three lights and the occlusion, and four lights in each
+   * further layer. */
   maxShadowLights?: number;
   /** The size of every light that does not say its own: the radius in the world, and for distant lights the tangent of half
    * the angle. Without it a lamp has a radius of 0.025 and the sun is 0.5357 degrees wide. A light says its size with

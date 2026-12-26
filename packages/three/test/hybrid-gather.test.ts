@@ -98,7 +98,7 @@ function fixture() {
     shadows: true,
     traceReflections: true,
     materialGuides: false,
-    maxShadowLights: 3,
+    fixedLights: 3,
     worldEffects: true,
     bounce: true,
     occlusion: true,

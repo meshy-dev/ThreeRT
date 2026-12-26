@@ -77,12 +77,12 @@ export class ShadowSet {
     }
   }
 
-  // The place of a lamp is its channel in the shadow mask, with a history there. One that stays in the set keeps it, and
-  // the others take the places that are left.
+  // The slots of the last frame name a lamp by its place. One that stays in the set keeps it and so its history, and the
+  // others take the places that are left.
   private keepPlaces(lights: DirectLight[]) {
     const kept = new Map(lights.map(light => [light.id, light]));
-    const placed = lights.map((_, i) => kept.get(this.places[i]));
-    const others = lights.filter(light => !placed.includes(light));
+    const placed = lights.map((_, i) => kept.get(this.places[i])), staying = new Set(placed);
+    const others = lights.filter(light => !staying.has(light));
     for (const [i, light] of placed.entries()) lights[i] = light ?? others.shift()!;
   }
 }
