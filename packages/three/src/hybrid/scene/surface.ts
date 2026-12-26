@@ -225,12 +225,16 @@ export class HitCorners extends TriangleTable<CornerSlot> {
 export const unfilterable = /uint|sint|depth|stencil/;
 const wrap = (v: THREE.Wrapping) => v === THREE.RepeatWrapping ? 1 : v === THREE.MirroredRepeatWrapping ? 2 : 0;
 
+/** So many textures, and every filter with every wrapping and the usual anisotropies. The runtime knows these numbers too
+ * (texture_tables in webgpu/src/ray.rs). A table has room for all of them from the start, so that its shader never changes. */
+export const textureTable = { textures: 1024, samplers: 128 };
 const address = ["clamp-to-edge", "repeat", "mirror-repeat"] as const;
 
 // 53..68 are volume textures and samplers, 69..72 are motion/guide inputs.
 
-// Preserve full resolution when all textures fit. Larger views share one
-// array binding for the remaining textures, leaving scene UVs intact.
+// Where the device can, all 2D textures are in a table that a shader reads by number, each as it is. Elsewhere they have
+// bindings of their own. Preserve full resolution when all textures fit. Larger views share one array binding for the
+// remaining textures, leaving scene UVs intact.
 export class HitTextures {
   private readonly seen = new Map<THREE.Texture, number>();
   private readonly textures: GPUTexture[] = [];
@@ -238,6 +242,10 @@ export class HitTextures {
   private readonly bound: GPUTexture[] = [];
   private readonly filters: GPUSampler[] = [];
   private readonly boundFilters: GPUSampler[] = [];
+  private readonly tabled: boolean;
+  /** What the table has. A change makes a new list, and so a new bind group. */
+  private images2D: readonly GPUTexture[] = [];
+  private samplers: readonly GPUSampler[] = [];
   private readonly probes: GPUTexture[] = [];
   private readonly boundProbes: GPUTexture[] = [];
   private readonly bank: HitTextureArray;
@@ -254,6 +262,7 @@ export class HitTextures {
     // Direct textures and fields each use a sampler. Cubes share a single
     // sampler with the overflow bank, independent of their texture count.
     const textures = this.device.limits.maxSampledTexturesPerShaderStage - 4 - reserved - cubes - volumes;
+    if (this.tabled) return textures < 0 ? 0 : this.limit;
     return Math.max(0, Math.min(this.limit, textures, this.samplerLimit - volumes));
   }
   get volumes() { return this.fields.count; }
@@ -264,7 +273,7 @@ export class HitTextures {
   reserveOrigin() { return this.reserveGuides(1); }
   reserveGuides(extra: number) {
     const n = this.budget(this.cubes, this.volumes, extra);
-    if (n < 1 || this.count > n + Math.max(0,this.bank.limit-1)) return false;
+    if (n < 1 || this.count > n + this.spare) return false;
     this.reserved = extra;
     return true;
   }
@@ -280,8 +289,9 @@ export class HitTextures {
     this.device = device;
     this.view = get;
     this.bank = new HitTextureArray(device);
+    this.tabled = !!device.features?.has("threert-texture-tables");
     // Leave one sampler available for shared maps even on compact layouts.
-    this.limit = Math.max(0, Math.min(12, this.samplerLimit - 1));
+    this.limit = this.tabled ? textureTable.textures : Math.max(0, Math.min(12, this.samplerLimit - 1));
   }
   private filter(bits: number, s: THREE.Wrapping = THREE.ClampToEdgeWrapping, t = s, anisotropy = 1) {
     const maxAnisotropy = bits === 4 ? Math.min(16, anisotropy) : 1;
@@ -294,7 +304,10 @@ export class HitTextures {
     });
   }
   private get directLimit() { return this.samplerLimit - this.volumes - Number(this.cubes > 0); }
+  /** How many layers the array for the rest can have. A table has no rest. */
+  private get spare() { return this.tabled ? 0 : Math.max(0, this.bank.limit - 1); }
   get direct() {
+    if (this.tabled) return this.count;
     const n = this.max;
     return this.count > n ? n - 1 : Math.min(this.count, this.directLimit);
   }
@@ -302,7 +315,8 @@ export class HitTextures {
   // LOD and visibility often add or drop a single texture. Grow the
   // binding layout geometrically, keeping the real table and the exact
   // array boundary unchanged. No extra textures or copies are allocated.
-  get bindings() {
+  get bindings(): number | "table" {
+    if (this.tabled && this.count) return "table";
     if (!this.count || this.packed) return this.direct;
     return Math.min(this.max, this.directLimit, 2 ** Math.ceil(Math.log2(this.count)));
   }
@@ -349,7 +363,7 @@ export class HitTextures {
       const remaining = this.budget(this.cubes, this.volumes + 1);
       const image = t.image as {width?:number;height?:number;depth?:number} | null;
       if (this.volumes >= 8 || this.volumes + 3 > this.device.limits.maxSamplersPerShaderStage ||
-          remaining < 1 || this.count > remaining + Math.max(0,this.bank.limit-1) || t.isRenderTargetTexture ||
+          remaining < 1 || this.count > remaining + this.spare || t.isRenderTargetTexture ||
           !image?.width || !image.height || !image.depth) return this.skip(t);
       this.renderer.initTexture(t);
       const gpu = this.view(t);
@@ -362,7 +376,7 @@ export class HitTextures {
     // resource in the GPU queue. Never upload it again or read it back.
     if ((t as THREE.CubeTexture).isCubeTexture) {
       const remaining = this.budget(this.cubes + 1);
-      if (this.cubes >= 8 || remaining < 1 || this.count > remaining + Math.max(0, this.bank.limit - 1) ||
+      if (this.cubes >= 8 || remaining < 1 || this.count > remaining + this.spare ||
           (t as THREE.DepthTexture).isDepthTexture) return this.skip(t);
       if (!t.isRenderTargetTexture) {
         if (!Array.isArray(t.image) || t.image.length !== 6 || t.image.some(face => !face)) return this.skip(t);
@@ -375,7 +389,7 @@ export class HitTextures {
       return slot;
     }
     const image = t.image as { width?: number; height?: number } | null;
-    if (!this.max || this.count >= this.max + Math.max(0, this.bank.limit - 1) || (!Number.isInteger(t.channel) || t.channel < 0 || t.channel > 3) ||
+    if (!this.max || this.count >= this.max + this.spare || (!Number.isInteger(t.channel) || t.channel < 0 || t.channel > 3) ||
         (t as THREE.VideoTexture).isVideoTexture ||
         (t as THREE.DepthTexture).isDepthTexture || !image?.width || !image?.height) return this.skip(t);
     if (!t.isRenderTargetTexture) this.renderer.initTexture(t);
@@ -389,7 +403,7 @@ export class HitTextures {
   }
   upload() {
     this.textures.length = this.images.length = this.count;
-    const first = this.direct;
+    const first = this.direct, before = this.version;
     const version = this.bank.version;
     const buffer = this.transforms.buffer;
     this.bank.begin(this.textures, first);
@@ -422,6 +436,7 @@ export class HitTextures {
       if (i < first) {
         const sampler = this.filter(Number(mag) + 2*Number(min) + 4*Number(mip), t.wrapS, t.wrapT, t.anisotropy);
         if (this.boundFilters[i] !== sampler) { this.boundFilters[i] = sampler; this.version++; }
+        if (this.tabled) layer = this.samplerNumber(sampler);
       } else layer = this.bank.add(gpu,t,this.filter(mag ? 3 : 4));
       const v = this.values;
       v[0] = m[0];
@@ -435,9 +450,16 @@ export class HitTextures {
       this.transforms.set(i, v);
     }
     this.bank.submit();
+    if (this.tabled && this.version !== before) this.images2D = this.bound.slice();
     const bytes = this.transforms.upload(this.device);
     if (buffer !== this.transforms.buffer) this.version++;
     return bytes;
+  }
+  private samplerNumber(sampler: GPUSampler) {
+    const known = this.samplers.indexOf(sampler);
+    if (known >= 0) return known;
+    if (this.samplers.length === textureTable.samplers) return 0;
+    return (this.samplers = [...this.samplers, sampler]).length - 1;
   }
   resources() {
     const found: Resources = this.fields.resources();
@@ -445,7 +467,9 @@ export class HitTextures {
     this.boundProbes.forEach((texture, i) => { found[`probe${i}`] = texture; });
     if (!this.count) return found;
     found.transforms = this.transforms.buffer;
-    for (let i = 0; i < this.bindings; i++) {
+    const { bindings } = this;
+    if (bindings === "table") return { ...found, images: this.images2D, filters: this.samplers };
+    for (let i = 0; i < bindings; i++) {
       // Unreferenced bindings use a live view. Never retain a disposed map.
       const slot = i < this.bound.length ? i : 0;
       found[`image${i}`] = this.bound[slot];
@@ -460,6 +484,7 @@ export class HitTextures {
     this.transforms.buffer?.destroy();
     this.bound.length = this.textures.length = this.images.length = 0;
     this.filters.length = this.boundFilters.length = 0;
+    this.images2D = this.samplers = [];
     this.boundProbes.length = this.probes.length = 0;
     this.seen.clear();
   }

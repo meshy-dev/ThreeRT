@@ -10,6 +10,20 @@ use crate::{Gpu, State, encode_writes, frame_encoder};
 
 pub use threert_gpu::RAY_QUERY as FEATURES;
 
+/// What it takes to read the textures at ray hits by number, from one table.
+pub(crate) const TEXTURE_TABLES: wgpu::Features = wgpu::Features::TEXTURE_BINDING_ARRAY
+    .union(wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING)
+    .union(wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY);
+
+/// The hybrid's tables have 1024 textures and 128 samplers (packages/three/src/hybrid/scene/surface.ts). Nobody has
+/// measured them on Android yet. `THREERT_TEXTURE_TABLES` turns them on there, and off elsewhere.
+pub(crate) fn texture_tables(have: wgpu::Features, limits: &wgpu::Limits) -> bool {
+    std::env::var_os("THREERT_TEXTURE_TABLES").map_or(!cfg!(target_os = "android"), |v| v != "0")
+        && have.contains(TEXTURE_TABLES)
+        && limits.max_binding_array_elements_per_shader_stage >= 1024 + 128
+        && limits.max_binding_array_sampler_elements_per_shader_stage >= 128
+}
+
 pub(crate) mod chunks;
 pub(crate) mod pack;
 mod quality;

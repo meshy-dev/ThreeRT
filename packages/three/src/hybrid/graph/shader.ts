@@ -3,25 +3,32 @@ import { Access } from "./graph.ts";
 
 // A shader declares each of its resources by name, `@group(0) var depth: texture_depth_2d;`, and code binds them by that
 // name. The numbers, the resources of each entry point, their layouts and what a pass reads and writes all follow from
-// the text of the shader, so nothing else has to agree with it.
+// the text of the shader, so nothing else has to agree with it. A table, `binding_array<sampler, 8>`, takes a list. It
+// cannot be in a group with uniform buffers.
 
 export interface Binding {
   readonly name: string;
+  readonly group: number;
   readonly number: number;
   readonly access: Access;
-  readonly layout: Omit<GPUBindGroupLayoutEntry, "binding" | "visibility"> & { accelerationStructure?: object };
+  readonly layout: Omit<GPUBindGroupLayoutEntry, "binding" | "visibility"> & { accelerationStructure?: object; count?: number };
   readonly view?: GPUTextureViewDescriptor;
 }
 /** Textures and buffers bind as a whole. */
-export type Bindable = GPUTexture | GPUBuffer | GPUTextureView | GPUSampler | GPUBindingResource;
+export type Bindable = GPUTexture | GPUBuffer | GPUTextureView | GPUSampler | GPUBindingResource | readonly GPUTexture[] | readonly GPUSampler[];
 
-const declaration = /@group\(0\)\s+var(?:<([^>]*)>)?\s+(\w+)\s*:\s*([^;]+);/g;
+const declaration = /@group\((\d)\)\s+var(?:<([^>]*)>)?\s+(\w+)\s*:\s*([^;]+);/g;
 const dimensions: Record<string, GPUTextureViewDimension | undefined> = {
   "2d": undefined, "2d_array": "2d-array", "3d": "3d", cube: "cube", cube_array: "cube-array",
 };
 
-function describe(space: string, type: string): Omit<Binding, "name" | "number"> {
+function describe(space: string, type: string): Omit<Binding, "name" | "group" | "number"> {
   const { read, write, readWrite } = Access;
+  const [, element, count] = /^binding_array<\s*(.+?)\s*,\s*(\d+)\s*>$/.exec(type) ?? [];
+  if (element) {
+    const { layout, ...one } = describe(space, element);
+    return { ...one, layout: { ...layout, count: Number(count) } };
+  }
   if (space === "uniform") return { access: read, layout: { buffer: { type: "uniform" } } };
   if (space) return space.includes("read_write") ? { access: readWrite, layout: { buffer: { type: "storage" } } }
     : { access: read, layout: { buffer: { type: "read-only-storage" } } };
@@ -85,12 +92,15 @@ export class Shader {
 
   constructor(label: string, source: string) {
     this.label = label;
-    this.code = source.replace(declaration, (_, space: string | undefined, name: string, type: string) => {
+    const numbers: number[] = [];
+    const code = source.replace(declaration, (_, group: string, space: string | undefined, name: string, type: string) => {
       if (this.bindings.has(name)) throw new Error(`"${label}" declares "${name}" twice`);
-      const number = this.bindings.size;
-      this.bindings.set(name, { name, number, ...describe(space ?? "", type.trim()) });
-      return `@group(0) @binding(${number}) var${space ? `<${space}>` : ""} ${name}: ${type};`;
+      const number = numbers[Number(group)] ??= 0;
+      numbers[Number(group)]++;
+      this.bindings.set(name, { name, group: Number(group), number, ...describe(space ?? "", type.trim()) });
+      return `@group(${group}) @binding(${number}) var${space ? `<${space}>` : ""} ${name}: ${type};`;
     });
+    this.code = Array.from(this.bindings.values()).some(({ layout }) => layout.count) ? "enable wgpu_binding_array;" + code : code;
     const text = source.replace(/\/\*[\s\S]*?\*\/|\/\/.*/g, "");
     for (const match of text.matchAll(/\bfn\s+(\w+)\s*\(/g)) {
       let at = text.indexOf("{", match.index), depth = 0;
@@ -145,9 +155,16 @@ export class Shader {
     return [...this.bindings.values()].filter(({ name }) => used.has(name)).map(binding => {
       const { texture } = binding.layout;
       return texture?.sampleType === "float" && !filtered.has(binding.name)
-        ? { ...binding, layout: { texture: { ...texture, sampleType: "unfilterable-float" as const } } } : binding;
+        ? { ...binding, layout: { ...binding.layout, texture: { ...texture, sampleType: "unfilterable-float" as const } } } : binding;
     });
   }
+}
+
+function bindingResource({ layout, view }: Binding, bound: Bindable): GPUBindingResource {
+  const one = (resource: Bindable) => (layout.texture || layout.storageTexture) && "createView" in resource ? resource.createView(view) : resource as GPUBindingResource;
+  // (The runtime takes a list, which WebGPU does not have.)
+  if (Array.isArray(bound)) return bound.map(one) as unknown as GPUBindingResource;
+  return layout.buffer && !("buffer" in bound) ? { buffer: bound as GPUBuffer } : one(bound);
 }
 
 /** What a pass runs, with exactly the resources that its entry point uses. */
@@ -157,7 +174,7 @@ export abstract class Program<P extends GPUPipelineBase = GPUPipelineBase> {
   protected readonly shader: Shader;
   protected readonly entryPoint: string;
   protected abstract get stage(): GPUShaderStageFlags;
-  private readonly layouts = new WeakMap<GPUDevice, GPUBindGroupLayout>();
+  private readonly layouts = new WeakMap<GPUDevice, GPUBindGroupLayout[]>();
   private readonly pipelines = new WeakMap<GPUDevice, P>();
   private readonly pending = new WeakMap<GPUDevice, Promise<void>>();
 
@@ -200,27 +217,28 @@ export abstract class Program<P extends GPUPipelineBase = GPUPipelineBase> {
   }
 
   /** The resources in the order of the bindings. */
-  group(device: GPUDevice, resources: readonly Bindable[]) {
-    return device.createBindGroup({ label: this.label, layout: this.layout(device), entries: this.bindings.map(({ number, layout, view }, i) => {
-      const resource = resources[i] as GPUTexture;
-      return { binding: number, resource: layout.buffer && !("buffer" in resource) ? { buffer: resource as unknown as GPUBuffer }
-        : (layout.texture || layout.storageTexture) && typeof resource.createView === "function" ? resource.createView(view) : resource as unknown as GPUBindingResource };
-    }) });
+  groups(device: GPUDevice, resources: readonly Bindable[]) {
+    return this.groupLayouts(device).map((layout, group) => device.createBindGroup({ label: this.label, layout, entries: this.bindings.flatMap((binding, i) =>
+      binding.group === group ? [{ binding: binding.number, resource: bindingResource(binding, resources[i]) }] : []) }));
   }
+
+  /** For a program with a single one. */
+  group(device: GPUDevice, resources: readonly Bindable[]) { return this.groups(device, resources)[0]; }
 
   protected abstract create(device: GPUDevice): P;
   protected abstract createAsync(device: GPUDevice): Promise<P>;
 
   // Said in full, because all resources that a pass declares are bound, whatever the compiler of the shader leaves out.
-  private layout(device: GPUDevice) {
-    let layout = this.layouts.get(device);
-    if (!layout) this.layouts.set(device, layout = device.createBindGroupLayout({ label: this.label, entries: this.bindings.map(({ number, layout }) =>
-      ({ binding: number, visibility: this.stage, ...layout })) }));
-    return layout;
+  private groupLayouts(device: GPUDevice) {
+    let layouts = this.layouts.get(device);
+    if (!layouts) this.layouts.set(device, layouts = Array.from({ length: 1 + Math.max(0, ...this.bindings.map(({ group }) => group)) }, (_, group) =>
+      device.createBindGroupLayout({ label: this.label, entries: this.bindings.flatMap(binding =>
+        binding.group === group ? [{ binding: binding.number, visibility: this.stage, ...binding.layout }] : []) })));
+    return layouts;
   }
 
   protected pipelineLayout(device: GPUDevice) {
-    return device.createPipelineLayout({ label: this.label, bindGroupLayouts: [this.layout(device)] });
+    return device.createPipelineLayout({ label: this.label, bindGroupLayouts: this.groupLayouts(device) });
   }
 }
 

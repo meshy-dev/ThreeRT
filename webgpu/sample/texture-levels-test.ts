@@ -81,6 +81,7 @@ const kinds: Record<string, [material: T.Material, geometry?: () => T.BufferGeom
   uneven: [basic({ map: tiles(1) }), uneven],
   posed: [basic({ map: tiles(12) }), growing],
   levels: [basic({ map: levels() })],
+  crowd: [basic({ map: image(320, grain) })],
 };
 
 async function main() {
@@ -90,7 +91,10 @@ async function main() {
   // One panel is in front of the camera. The other is behind it, where only the rays of the mirror see it.
   const scene = new T.Scene(), panels = [new T.Mesh(), new T.Mesh()] as const;
   const mirror = new T.Mesh(new T.PlaneGeometry(60, 40), new T.MeshStandardMaterial({ metalness: 1, roughness: 0 }));
-  scene.add(mirror, ...panels);
+  // So many textures come before the one of the panel that not all of them can have bindings of their own.
+  const crowd = new T.Group().add(...Array.from({ length: 20 }, () => new T.Mesh(plane(), basic({ map: image(4, grain) }))));
+  crowd.position.y = 60;
+  scene.add(mirror, crowd, ...panels);
   const flat = new T.OrthographicCamera(-3.2, 3.2, 2, -2, 0.1, 40), wide = new T.PerspectiveCamera(60, 1.6, 0.1, 100);
   flat.position.z = wide.position.z = 2;
   // Light comes from the one behind on a longer way. With perspective it is larger by as much, so both look the same.
@@ -118,13 +122,16 @@ async function main() {
         panel.updateMorphTargets();
         panel.morphTargetInfluences?.fill(1);
       }
+      crowd.visible = name === "crowd";
       place(camera);
       await next();
       pass.resetHistory();
       pass.render(scene, camera);
       const s = pass.stats;
       check(s.active && s.upscaler === upscaler && !s.skippedMeshes && !s.partialMaterials && !s.fallbackMaterials, shot + " " + JSON.stringify([s, pass.diagnostics]));
-      __native.sys.shot(`${__THREERT_SHOT_DIR__}/${shot}.png`);
+      check(!crowd.visible || s.sampledTextures === 21, shot + " has " + s.sampledTextures);
+      // Without a table for all of them, the last ones are smaller.
+      if (!s.packedTextures) __native.sys.shot(`${__THREERT_SHOT_DIR__}/${shot}.png`);
     }
     await next();
     pass.dispose();

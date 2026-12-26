@@ -1165,7 +1165,9 @@ if (!log.includes("hardware ray queries: true")) {
   // On the left the camera sees a panel, on the right a mirror shows one like it. A quarter of a level is the least step.
   for (const name of ["far", "far-perspective", "far-nearest", "far-nearest-perspective", "seam", "seam-perspective", "seam-mirrored",
     "seam-mirrored-perspective", "leaning", "cutout", "sheet", "nodes", "nodes-perspective", "uneven", "uneven-perspective", "posed",
-    "posed-perspective", "levels", "levels-perspective", "levels-perspective-enlarged"]) {
+    "posed-perspective", "levels", "levels-perspective", "levels-perspective-enlarged",
+    // Only with a table for all textures.
+    ...existsSync(file("levels-crowd")) ? ["crowd", "crowd-perspective"] : []]) {
     const shot = PNG.sync.read(readFileSync(file("levels-" + name))), unit = shot.width / 6.4;
     let difference = 0, detail = 0, count = 0;
     for (let y = Math.round(shot.height / 2 - 1.1 * unit); y < shot.height / 2 + 1.1 * unit; y++) {

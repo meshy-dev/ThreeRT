@@ -1410,6 +1410,7 @@ fn create_bind_group(c: Ctx, a: &[Value]) -> NativeResult {
                 cv.deferred
                     && spec.entries.iter().any(|(_, r)| match r {
                         desc::BgResource::Object(id) => *id == cv.current || cv.direct_views.contains(id),
+                        desc::BgResource::Table(ids) => ids.iter().any(|id| cv.direct_views.contains(id)),
                         _ => false,
                     })
             })
