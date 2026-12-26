@@ -1,0 +1,10 @@
+{
+  "name": "Rock Yard",
+  "id": "com.example.rockyard",
+  "version": "0.1.0",
+  "build": 1,
+  "entry": "src/main.ts",
+  "assets": "assets",
+  "renderer": "hybrid",
+  "input": { "keyboard": { "needs": ["input.text", "input.pointer"] } }
+}

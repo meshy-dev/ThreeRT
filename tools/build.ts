@@ -11,7 +11,7 @@ import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, re
 import { join, resolve } from "node:path";
 import { build } from "esbuild";
 import { bundleHybridEntry, reconstructionHint, type HybridBuildDefaults } from "./hybrid-entry.ts";
-import type { EntryBundler } from "./hybrid-vite.ts";
+import { entryRoot, type EntryBundler } from "./hybrid-vite.ts";
 import { windowsJsc } from "./windows-jsc.ts";
 import { hybridChoices, hybridSettingError } from "../packages/three/src/hybrid/settings/settings.ts";
 import { hybridValueFlags } from "../cli/src/hybrid-flags.ts";
@@ -28,6 +28,9 @@ type BuildOptions = {
   out?: string;
   assets?: string;
   base?: string;
+  project?: string;
+  /** Whether the project's saved edits (threert edit) go in. */
+  edits: boolean;
   defaults: HybridBuildDefaults;
   analyze?: number;
   analyzeAll?: boolean;
@@ -41,7 +44,7 @@ function parseArgs(argv: string[]) {
   let debug = false;
   let jsOnly = false;
   let project: string | undefined;
-  const opts: BuildOptions = { defaults: {}, fsr: false, dlss: false, oidn: false, v8: false };
+  const opts: BuildOptions = { defaults: {}, edits: true, fsr: false, dlss: false, oidn: false, v8: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const flag = a.slice(2).split("=")[0];
@@ -102,8 +105,10 @@ function parseArgs(argv: string[]) {
       debug = true;
     } else if (a === "--js-only") {
       jsOnly = true;
+    } else if (a === "--no-edits") {
+      opts.edits = false;
     } else if (a === "-h" || a === "--help") {
-      console.log("Usage: node tools/build.ts --renderer <path|webgpu|hybrid> [--entry app.ts|index.html] [--html index.html] [--bundler auto|vite|esbuild] [--analyze] [--analyze-frame N | --analyze-frames N] [--assets dir] [--out dir] [--quality low|medium|high|ultra] [--upscaler auto|off|temporal|fsr|dlss|metalfx] [--denoiser auto|off|spatial|temporal|oidn|dlss-rr|metalfx-denoised] [--effects marked|world] [--ray-sampling sobol|adaptive] [--reflection-samples 0..64] [--diffuse-bounces 1..4] [--shadow-lights 1..11] [--bounces 1..4] [--transparent-layers 1..16] [--transmission-crossings 1..16] [--reflection-mode hardware|screen-first|hit-reuse] [--render-scale value] [--target-fps N] [--max-render-pixels N] [--ray-scale 0.5|1] [--shadow-ray-scale 0.5|1] [--diffuse-ray-scale 0.5|1] [--reflection-ray-scale 0.5|1] [--coverage-repair] [--prewarm] [--with-dlss] [--with-fsr] [--with-oidn] [--debug] [--js-only]");
+      console.log("Usage: node tools/build.ts --renderer <path|webgpu|hybrid> [--entry app.ts|index.html] [--html index.html] [--bundler auto|vite|esbuild] [--analyze] [--analyze-frame N | --analyze-frames N] [--assets dir] [--out dir] [--quality low|medium|high|ultra] [--upscaler auto|off|temporal|fsr|dlss|metalfx] [--denoiser auto|off|spatial|temporal|oidn|dlss-rr|metalfx-denoised] [--effects marked|world] [--ray-sampling sobol|adaptive] [--reflection-samples 0..64] [--diffuse-bounces 1..4] [--shadow-lights 1..11] [--bounces 1..4] [--transparent-layers 1..16] [--transmission-crossings 1..16] [--reflection-mode hardware|screen-first|hit-reuse] [--render-scale value] [--target-fps N] [--max-render-pixels N] [--ray-scale 0.5|1] [--shadow-ray-scale 0.5|1] [--diffuse-ray-scale 0.5|1] [--reflection-ray-scale 0.5|1] [--coverage-repair] [--prewarm] [--with-dlss] [--with-fsr] [--with-oidn] [--no-edits] [--debug] [--js-only]");
       console.log("--bundler auto|vite|esbuild runs project Vite config and plugins for declared Vite projects by default. Select esbuild to bypass them.");
       process.exit(0);
     } else {
@@ -114,6 +119,7 @@ function parseArgs(argv: string[]) {
     if (opts.base) throw new Error("Choose --project or --base");
     const manifest = loadManifest(project);
     opts.app = manifest;
+    opts.project = project;
     // Files are addressed from the project, URLs from the declared site root.
     opts.base = resolve(project, manifest.root ?? ".");
     opts.entry ??= resolve(project, manifest.entry);
@@ -122,7 +128,7 @@ function parseArgs(argv: string[]) {
     opts.defaults = { ...manifest.hybrid, ...opts.defaults };
   }
   if (!jsOnly && opts.defaults.upscaler === "fsr") opts.fsr = true;
-  if (renderer !== "hybrid" && (opts.entry || opts.html || opts.assets || opts.out || opts.base || opts.fsr || opts.dlss || opts.oidn || Object.keys(opts.defaults).length)) {
+  if (renderer !== "hybrid" && (opts.entry || opts.html || opts.assets || opts.out || opts.base || opts.fsr || opts.dlss || opts.oidn || !opts.edits || Object.keys(opts.defaults).length)) {
     throw new Error("Application and ray tracing options require --renderer hybrid");
   }
   if (opts.analyze && !opts.entry) throw new Error("--analyze requires --entry or a project manifest");
@@ -141,6 +147,16 @@ function run(cmd: string, args: string[], cwd: string, env = process.env) {
 
 function formatMiB(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+/** What puts the project's saved edits on the game, or undefined without any. */
+async function savedEdits({ project, base, bundler, edits, assets }: BuildOptions, entry: string, vite?: { publicDir?: string }) {
+  const file = resolve(entry), home = project ?? base ?? entryRoot(file, bundler);
+  if (!edits || !home || !existsSync(join(home, "edits"))) return;
+  const { editsFile } = await import("../editor/release/edits.ts");
+  const before = await editsFile(home, file, { base, vite, assets });
+  if (before) console.log("[build] With the saved edits of " + join(home, "edits") + ". --no-edits leaves them out.");
+  return before;
 }
 
 async function bundleWebGpuJs(renderer: "webgpu" | "hybrid", opts: BuildOptions) {
@@ -185,7 +201,7 @@ async function bundleWebGpuJs(renderer: "webgpu" | "hybrid", opts: BuildOptions)
     }
     const source = await bundleHybridEntry(entry, {
       defaults, assets, html, base, out: outDir, bundler: opts.bundler,
-      stageApp: !!app, renderer: app && rendererRequirements(app),
+      stageApp: !!app, renderer: app && rendererRequirements(app), before: vite => savedEdits(opts, entry, vite),
     });
     // Publish the matching runtime and application only after the project
     // build, native linking and asset checks have all succeeded.

@@ -179,9 +179,9 @@ function bring(base: string, stage: string, texts: string[], skip: (path: string
   }
 }
 
-/** What never belongs in a site: packages, hidden files such as .env, and earlier builds of ours. */
-const leftOut = (path: string, name: string) =>
-  name === "node_modules" || name.startsWith(".") || existsSync(join(path, MARK));
+/** What never belongs in a site: packages, hidden files such as .env, the saved edits, and earlier builds of ours. */
+const leftOut = (project: string) => (path: string, name: string) =>
+  name === "node_modules" || name.startsWith(".") || path === join(project, "edits") || existsSync(join(path, MARK));
 
 // ---- Vite ----
 
@@ -210,7 +210,7 @@ async function fromVite(job: Job): Promise<Made> {
     const pages = [...walk(stage)].filter(f => f.endsWith(".html")), page = pages.includes("index.html") ? "index.html" : pages[0];
     if (!page) throw new Error(`The Vite build of ${project} made no page.`);
     // Vite's development server has everything beside the page, and games written with it count on that.
-    const skip = leftOut, texts = [...walk(project, (path, name) => skip(path, name) || BUILT.test(name))].filter(f => (isScript(f) || /\.(vue|svelte|html)$/.test(f)) && !/\.config\.\w+$/.test(f)).map(f => readFileSync(join(project, f), "utf8"));
+    const skip = leftOut(project), texts = [...walk(project, (path, name) => skip(path, name) || BUILT.test(name))].filter(f => (isScript(f) || /\.(vue|svelte|html)$/.test(f)) && !/\.config\.\w+$/.test(f)).map(f => readFileSync(join(project, f), "utf8"));
     bring(result.base, stage, texts, (path, name) => skip(path, name) || BUILT.test(name) || path === result.root);
     return { ...found, page, files: sources(project, stage, result) };
   }
@@ -223,7 +223,7 @@ export async function rendererIn(project: string): Promise<GameFacts["renderer"]
 }
 
 async function guess(project: string): Promise<Omit<GameFacts, "three"> & { named: boolean }> {
-  const all: Evidence[] = [], physics = new Set<string>(), skip = leftOut;
+  const all: Evidence[] = [], physics = new Set<string>(), skip = leftOut(project);
   for (const file of walk(project, (path, name) => skip(path, name) || BUILT.test(name) || /^(public|tests?)$/.test(name))) {
     if (!isScript(file) && !/\.(vue|svelte|html)$/.test(file) || statSync(join(project, file)).size > 4 << 20) continue;
     const code = readFileSync(join(project, file), "utf8");
@@ -258,7 +258,7 @@ function sources(project: string, stage: string, { files, root, base }: ViteResu
     if (from) out[file] = slashes(relative(project, from));
     else open.set(String(statSync(join(stage, file)).size), [...open.get(String(statSync(join(stage, file)).size)) ?? [], file]);
   }
-  if (open.size) for (const file of walk(project, (path, name) => leftOut(path, name) || BUILT.test(name))) for (const made of open.get(String(statSync(join(project, file)).size)) ?? []) {
+  if (open.size) for (const file of walk(project, (path, name) => leftOut(project)(path, name) || BUILT.test(name))) for (const made of open.get(String(statSync(join(project, file)).size)) ?? []) {
     // Of two files with the same bytes, the one whose name is still in the new name.
     if ((!out[made] || !basename(made).startsWith(basename(out[made], extname(out[made])))) && !inside(stage, join(project, file)) && sum(join(project, file)) === sum(join(stage, made))) out[made] = file;
   }
@@ -385,7 +385,7 @@ async function fromPage(job: Job): Promise<Made> {
 
   // What only our module imports comes along as well.
   if (before && named) await scan(before);
-  const copied = new Set(walk(dir, leftOut));
+  const copied = new Set(walk(dir, leftOut(project)));
   // A page may read three.js straight from node_modules. It gets the files that it names or imports, and no others.
   for (const path of own.keys()) if (inside(dir, path)) copied.add(slashes(relative(dir, path)));
   for (const text of [html, ...[...own].filter(([path]) => !path.includes(`${sep}node_modules${sep}`)).map(([, code]) => code)]) for (const [name] of text.matchAll(/\bnode_modules\/[\w@.\/-]+/g)) {
@@ -553,8 +553,8 @@ async function fromEntry(job: Job): Promise<Made> {
     });
   } });
   // First, so that nothing takes the place of what the build makes.
-  if (assets) for (const f of walk(assets, leftOut)) clone(join(assets, f), join(stage, relative(base, assets), f));
-  else bring(base, stage, texts, leftOut);
+  if (assets) for (const f of walk(assets, leftOut(project))) clone(join(assets, f), join(stage, relative(base, assets), f));
+  else bring(base, stage, texts, leftOut(project));
   const shipped = { ...common, minify: !!release, keepNames: !release, legalComments: release ? "none" : "inline", charset: "utf8" } as const;
   const { metafile } = await build({ ...shipped, plugins: [parts(define), three],
     // One script and no pieces that load later: a browser would run a shared piece before our module.

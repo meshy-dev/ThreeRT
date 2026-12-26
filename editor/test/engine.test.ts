@@ -1,0 +1,545 @@
+// The edit engine on the sample game's files: what an edit may change in a GLB, and what a plan may ask for.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { describe } from "../asset/describe.ts";
+import { GlbWriter, readGLB, writeGLB, type Glb } from "../asset/glb.ts";
+import { Body, covering, loadModel, saveModel, type Model } from "../asset/model.ts";
+import { OPERATIONS } from "../asset/ops.ts";
+import { applyPlan, evaluate, PLANNED, PlanError, plainIn, slidersFor, variant, type Place, type Plan, type Step } from "../asset/plan.ts";
+import { bytesOf, click, NAMES, partsOf, raw, run } from "./samples.ts";
+
+test("an edited file keeps everything the edit does not mention", () => {
+  const jobs: [string, Plan, string[]][] = [
+    // The post stands on the base with a ring of points that both share. They stay joined, so no gap opens.
+    ["lantern", { add: [{ op: "roughen", part: "Post", amount: 0.03 }] }, ["Post", "Base", "Lamp"]],
+    ["crate", { add: [{ op: "recolor", part: "Lid", color: "#203070" }] }, ["Lid"]],
+    ["sprout", { add: [{ op: "cover", with: "snow", where: "top" }, { op: "scale", width: 1.4 }] }, ["Sprout"]],
+    ["mushroom", { add: [{ op: "finish", part: "Cap", shine: 0.8 }] }, ["Cap"]],
+  ];
+  for (const [name, plan, touched] of jobs) {
+    // With a chunk, an extension and extras that no editor has heard of.
+    const plain = readGLB(bytesOf(name));
+    plain.json.extensionsUsed = [...plain.json.extensionsUsed ?? [], "ACME_secret"];
+    plain.json.extensions = { ACME_secret: { deep: [1, { two: 3 }] } };
+    plain.json.nodes![0] = { ...plain.json.nodes![0], extras: { tag: "keep me" } } as (typeof plain.json.nodes & object)[number];
+    const source = writeGLB({ ...plain, extra: [{ type: 0x41524c58, data: new Uint8Array([9, 8, 7, 6, 5]) }] });
+    const before = loadModel(source), after = evaluate(before, applyPlan([], plan, partsOf(before), {})).model;
+    const a = readGLB(source), b = readGLB(saveModel(source, before, after, { version: 1 }));
+    assert.deepEqual(b.bin.subarray(0, a.bin.length), a.bin, name + ": the old binary data");
+    assert.deepEqual([...b.extra[0].data.subarray(0, 5)], [9, 8, 7, 6, 5], name + ": an unknown chunk");
+    // A scaled skeleton gets one more node above it.
+    const skip = new Set(["accessors", "bufferViews", "buffers", "meshes", "materials", "asset", "extensionsUsed", ...(name === "sprout" ? ["nodes", "scenes"] : [])]);
+    for (const [i, { children, ...node }] of a.json.nodes!.entries()) { const { children: now, ...rest } = b.json.nodes![i]; assert.deepEqual(rest, node); assert.equal(now?.length, children?.length); }
+    for (const key of Object.keys(a.json)) if (!skip.has(key)) assert.deepEqual(b.json[key], a.json[key], `${name}: ${key}`);
+    for (const key of ["accessors", "bufferViews"] as const) assert.deepEqual(b.json[key]!.slice(0, a.json[key]!.length), a.json[key], `${name}: ${key}`);
+    for (const e of a.json.extensionsUsed!) assert.ok(b.json.extensionsUsed!.includes(e));
+    for (const [i, node] of a.json.nodes!.entries()) {
+      if (node.mesh === undefined || touched.includes(node.name!)) continue;
+      assert.deepEqual(b.json.meshes![b.json.nodes![i].mesh!], a.json.meshes![node.mesh], `${name}: the mesh of ${node.name}`);
+      const m = a.json.meshes![node.mesh].primitives[0].material!;
+      assert.deepEqual(b.json.materials![m], a.json.materials![m], `${name}: the material of ${node.name}`);
+    }
+    // Attributes the edit has no business with are still there, one value per vertex.
+    for (const i of a.json.nodes!.keys()) {
+      const was = a.json.nodes![i].mesh, now = b.json.nodes![i].mesh;
+      if (was === undefined) continue;
+      const [p, q] = [a.json.meshes![was].primitives[0], b.json.meshes![now!].primitives[0]];
+      for (const key of Object.keys(p.attributes)) assert.ok(q.attributes[key] !== undefined, `${name}: ${key}`);
+      assert.equal(new Set(Object.values(q.attributes).map(k => b.json.accessors![k].count)).size, 1);
+    }
+  }
+});
+
+test("a saved edit loads as the model that was saved", () => {
+  for (const name of NAMES) {
+    const { after, saved } = run(name, { add: [{ op: "roughen", amount: 0.05 }, { op: "cover", with: "moss" }, { op: "finish", shine: 0.7 }] }), again = loadModel(saved);
+    for (const [i, p] of after.parts.entries()) {
+      const q = again.parts[i];
+      for (const k of ["position", "normal", "index"] as const) assert.ok(raw(q[k]).equals(raw(p[k])), `${name} ${k}`);
+      assert.ok(Math.abs(q.look.roughness - p.look.roughness) < 1e-6);
+      assert.equal(!!q.color, !!p.color);
+      assert.ok((p.color ?? []).every((v, k) => Math.abs(v - q.color![k]) < 1 / 200), "colours");
+    }
+  }
+});
+
+test("a refusal names the step, the value and what is allowed, and its example passes", () => {
+  const model = loadModel(bytesOf("lantern")), parts = partsOf(model), place = click(model);
+  const bad: [Record<string, unknown>, string, RegExp][] = [
+    [{ op: "flaten" }, "op", /flatten/], [{ op: "flatten", amount: 3 }, "amount", /0 to 1/], [{ op: "flatten", where: "sides" }, "where", /top, bottom, click/],
+    [{ op: "scale", part: "Roof" }, "part", /Cap/], [{ op: "cover", with: "lava" }, "with", /moss/], [{ op: "recolor", color: "green" }, "color", /#/],
+    [{ op: "smooth", strength: 1 }, "strength", /amount/], [{ op: "shade", lightness: "dark" }, "lightness", /-1 to 1/], [{ op: "scale", above: 0.7, below: 0.2 }, "above", /less than below/],
+    [{ op: "taper", above: 1 }, "above", /less than below/], [{ op: "twist", below: 0 }, "below", /less than below/],
+    [{ op: "flatten", below: 0, above: 0.9 }, "above", /less than below/], [{ op: "scale", above: 0.5, below: 0.5, height: 2 }, "above", /less than below/],
+  ];
+  for (const [written, field, allowed] of bad) {
+    try { applyPlan([], { add: [{ op: "finish" }, written as { op: string }] }, parts, place); assert.fail("accepted " + JSON.stringify(written)); } catch (e) {
+      assert.ok(e instanceof PlanError, String(e));
+      const [p] = e.problems;
+      assert.equal(p.field, field); assert.match(p.step, /^step 2/); assert.match(p.allowed!, allowed);
+      assert.ok(p.message.includes(field) || p.message.includes(String(written[field])), p.message);
+      assert.doesNotThrow(() => applyPlan([], { add: [p.example as { op: string }] }, parts, place), JSON.stringify(p.example));
+    }
+  }
+  const steps = applyPlan([], { add: [{ op: "flatten" }] }, parts);
+  // A change, a removal and a field that is no list: on an object with steps, on one without, and on one whose steps are for another copy.
+  const wrong: [object, string, RegExp][] = [
+    [{ change: [{ step: "flatten9", amount: 1 }] }, "step", /flatten9/], [{ change: [{ step: "flatten1", amount: 4 }] }, "amount", /amount is 4.*0 to 1.*"amount":1/s],
+    [{ change: [{ step: "flatten1", height: 0.5 }] }, "height", /no value called "height"/], [{ change: [{ step: "flatten1", above: 0.9, below: 0.1 }] }, "above", /less than below/], [{ change: [{ step: "flatten1", above: 0.9, below: 0 }] }, "above", /less than below/],
+    [{ change: ["flatten1"] }, "change", /object/], [{ remove: ["moss1"] }, "remove", /no step "moss1"/], [{ add: [null] }, "", /object/],
+    [{ add: { op: "flatten" } }, "add", /list/], [{ change: { step: "flatten1" } }, "change", /list/], [{ remove: "flatten1" }, "remove", /list/], [{ sliders: "amount" }, "sliders", /list/],
+  ];
+  for (const list of [steps, [], steps.map(s => ({ ...s, on: ["other"] }))]) for (const [plan, field, says] of wrong) {
+    try { applyPlan(list, plan, parts, { on: ["mine"] }); assert.fail("accepted " + JSON.stringify(plan)); } catch (e) {
+      assert.ok(e instanceof PlanError, String(e));
+      const [p] = e.problems, x = p.example as Record<string, unknown>;
+      if (list === steps) { assert.equal(p.field ?? "", field); assert.match(e.message, says); }
+      assert.doesNotThrow(() => applyPlan(list, x.op ? { add: [x as { op: string }] } : x.step ? { change: [x as { step: string }] } : x, parts, { on: ["mine"] }), `${JSON.stringify(plan)}: ${JSON.stringify(x)}`);
+    }
+  }
+  assert.throws(() => applyPlan([], { add: [{ op: "push" }] }, parts, {}), /push/);
+  assert.equal(steps.length, 1);
+});
+
+test("one bad step means no step at all", () => {
+  const model = loadModel(bytesOf("rock")), steps = applyPlan([], { add: [{ op: "flatten" }] }, partsOf(model)), copy = structuredClone(steps);
+  assert.throws(() => applyPlan(steps, { remove: ["flatten1"], add: [{ op: "smooth" }, { op: "smooth", amount: 7 }] }, partsOf(model)), PlanError);
+  assert.deepEqual(steps, copy);
+});
+
+test("every plan gets sliders that exist", () => {
+  const model = loadModel(bytesOf("rock"));
+  for (const sliders of [undefined, [{ step: "1", param: "depth", label: "How flat" }], [{ step: "9", param: "x", label: "y" }]]) {
+    const plan: Plan = { add: [{ op: "flatten" }, { op: "cover" }], sliders }, steps = applyPlan([], plan, partsOf(model)), out = slidersFor(steps, [], plan);
+    assert.ok(out.length >= 1 && out.length <= 5);
+    for (const s of out) assert.equal(OPERATIONS[steps.find(x => x.id === s.step)!.op].params[s.param].kind, "number");
+  }
+});
+
+test("a file that can't be edited is refused with the reason, and only its bad meshes are left out", () => {
+  const glb: Glb = readGLB(bytesOf("crate"));
+  glb.json.meshes![0].primitives[0].extensions = { KHR_draco_mesh_compression: {} };
+  const model = loadModel(writeGLB(glb));
+  assert.equal(model.parts.length, 1);
+  assert.match(model.skipped[0], /Draco/);
+  assert.throws(() => loadModel(new Uint8Array(40)), /not a GLB/);
+  assert.throws(() => loadModel(bytesOf("crate").subarray(0, 2000)), /cut short/);
+});
+
+test("copies that stand differently get the same step on their own top", () => {
+  const model = loadModel(bytesOf("rock")), steps: Step[] = applyPlan([], { add: [{ op: "flatten", amount: 1 }] }, ["Rock"], { up: [0, 1, 0], ups: { "rock#2": [1, 0, 0] } });
+  const high = (m: Model, k: number) => { const p = m.parts[0].position; let v = -Infinity; for (let i = k; i < p.length; i += 3) v = Math.max(v, p[i]); return v; };
+  const [one, two] = ["rock#1", "rock#2"].map(c => evaluate(model, steps, c).model);
+  assert.ok(high(one, 1) < high(model, 1) * 0.8 && Math.abs(high(one, 0) - high(model, 0)) < 0.05);
+  assert.ok(high(two, 0) < high(model, 0) * 0.8 && Math.abs(high(two, 1) - high(model, 1)) < 0.05);
+});
+
+/** The size of the slice of an object between two heights (0 to 1 of the height it has now): [x, y, z, middle x]. */
+function slice(m: Model, from: number, to: number) {
+  const body = new Body(m), { min, max } = body.bounds(), h = max[1] - min[1];
+  const mask = Float64Array.from({ length: body.count }, (_, i) => { const y = (body.p[i * 3 + 1] - min[1]) / h; return y >= from && y <= to ? 1 : 0; }), b = body.bounds(mask);
+  return { width: b.max[0] - b.min[0], deep: b.max[2] - b.min[2], height: h, middle: (b.max[0] + b.min[0]) / 2 };
+}
+const near = (a: number, b: number, by: number, what: string) => assert.ok(Math.abs(a - b) <= by, `${what}: ${a}, not ${b}`);
+
+test("above and below limit every operation that takes them to a band", () => {
+  const at = (plan: Plan, name = "sprout") => { const r = run(name, plan); return [r.before, r.after] as const; };
+  let [a, b] = at({ add: [{ op: "scale", width: 2, above: 0.75 }] });
+  near(slice(b, 0, 0.6).width, slice(a, 0, 0.6).width, 0.02, "the stalk's width");
+  near(slice(b, 0.85, 1).width, slice(a, 0.85, 1).width * 2, 0.06, "the bud's width");
+  near(slice(b, 0, 1).height, slice(a, 0, 1).height, 1e-6, "the height");
+  [a, b] = at({ add: [{ op: "scale", height: 2, below: 0.5 }] });
+  near(slice(b, 0, 1).height, slice(a, 0, 1).height * 1.5, 0.02, "twice the lower half");
+  near(slice(b, 0.8, 1).width, slice(a, 0.7, 1).width, 0.02, "the bud only moves up");
+  [a, b] = at({ add: [{ op: "taper", top: 0.3, above: 0.5 }] }, "crate");
+  near(slice(b, 0, 0.4).width, slice(a, 0, 0.4).width, 1e-6, "below the taper");
+  assert.ok(slice(b, 0.98, 1).width < slice(a, 0.98, 1).width * 0.45);
+  [a, b] = at({ add: [{ op: "lean", angle: 30, above: 0.2, below: 0.6 }] }, "lantern");
+  near(slice(b, 0, 0.15).middle, slice(a, 0, 0.15).middle, 1e-6, "below the lean");
+  near(slice(b, 0.95, 1).middle - slice(b, 0.62, 0.68).middle, slice(a, 0.95, 1).middle - slice(a, 0.62, 0.68).middle, 1e-3, "above the lean everything keeps its place to one another");
+  [a, b] = at({ add: [{ op: "twist", angle: 90, above: 0.5 }] }, "crate");
+  near(slice(b, 0, 0.45).deep, slice(a, 0, 0.45).deep, 1e-6, "below the twist");
+  for (const op of ["finish", "glow"]) assert.throws(() => applyPlan([], { add: [{ op, below: 0.5 }] }, ["Box"]), /works on whole parts/);
+  assert.doesNotThrow(() => applyPlan([], { add: [{ op: "finish", above: 0, below: 1 }] }, ["Box"]));
+});
+
+/** How many points belong to more than one part. */
+const joined = (m: Model) => { const b = new Body(m), owners = new Map<number, Set<string>>(); for (const l of b.limbs) for (const i of l.point) (owners.get(i) ?? owners.set(i, new Set()).get(i)!).add(l.part.name); return [...owners.values()].filter(o => o.size > 1).length; };
+
+test("smoothing a band leaves the rest alone, and the parts joined", () => {
+  for (const name of ["lantern", "rock", "crate", "mushroom"]) {
+    const { before, after } = run(name, { add: [{ op: "smooth", amount: 1, above: 0.7 }] }), { min, max } = new Body(before).bounds(), limit = min[1] + (max[1] - min[1]) * 0.6;
+    // The points two parts share are still shared.
+    assert.ok(joined(after) >= joined(before), `${name}: a gap opened`);
+    for (const [i, p] of before.parts.entries()) for (let v = 0; v < p.position.length; v += 3) {
+      if (p.position[v + 1] + p.toAsset[13] < limit) for (let k = 0; k < 3; k++) near(after.parts[i].position[v + k], p.position[v + k], 1e-4, `${name}: a point below the band`);
+    }
+  }
+});
+
+test("a cover grows with its amount, up to the whole object, patchy or not", () => {
+  for (const name of ["rock", "crate"]) for (const patchy of [0, 0.5, 1]) {
+    let last = -1;
+    for (const amount of [0.1, 0.4, 0.7, 1]) {
+      const { after } = run(name, { add: [{ op: "cover", with: "snow", where: "all", amount, patchy }] });
+      let white = 0, all = 0;
+      for (const p of after.parts) for (let v = 0; v < p.position.length / 3; v++) { all++; if (Math.min(...[0, 1, 2].map(k => p.look.color[k] * (p.color?.[v * 4 + k] ?? 1))) > 0.6) white++; }
+      assert.ok(white / all > last + 0.02 || white === all, `${name}, patchy ${patchy}, amount ${amount}: ${white / all} after ${last}`);
+      last = white / all;
+    }
+    assert.ok(last > 0.97, `${name} at the full amount: ${last}`);
+  }
+});
+
+/** A file made of simple meshes, for what the samples don't have. */
+function file(parts: { name: string; position: number[]; index?: number[]; node?: object; targets?: object[] }[], more: (w: GlbWriter) => void = () => {}) {
+  const w = new GlbWriter({ json: { asset: { version: "2.0" }, scene: 0, scenes: [{ nodes: parts.map((_, i) => i) }], nodes: parts.map((p, i) => ({ name: p.name, mesh: i, ...p.node })), meshes: [], materials: [] } as unknown as Glb["json"], bin: new Uint8Array(0), extra: [] });
+  for (const p of parts) w.json.meshes!.push({ name: p.name, primitives: [{ attributes: { POSITION: w.add(Float32Array.from(p.position), "VEC3", { target: 34962, bounds: true }) }, ...(p.index ? { indices: w.add(Uint32Array.from(p.index), "SCALAR", { target: 34963 }) } : {}), ...(p.targets ? { targets: p.targets } : {}) }] } as never);
+  more(w);
+  return w.finish();
+}
+/** A box, cut into n x n squares on each side. */
+function box(n = 1, size = 1, at = [0, 0, 0]) {
+  const position: number[] = [], index: number[] = [];
+  for (const [u, v, w, s] of [[0, 1, 2, 1], [1, 2, 0, 1], [2, 0, 1, 1], [1, 0, 2, -1], [2, 1, 0, -1], [0, 2, 1, -1]]) {
+    const base = position.length / 3;
+    for (let i = 0; i <= n; i++) for (let j = 0; j <= n; j++) { const p = [0, 0, 0]; p[u] = i / n - 0.5; p[v] = j / n - 0.5; p[w] = s / 2; position.push(...p.map((x, k) => x * size + at[k])); }
+    for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) { const a = base + i * (n + 1) + j, b = a + n + 1; index.push(a, b, b + 1, a, b + 1, a + 1); }
+  }
+  return { position, index };
+}
+const edit = (bytes: Uint8Array, plan: Plan, place: Place = {}) => { const before = loadModel(bytes), r = evaluate(before, applyPlan([], plan, partsOf(before), { up: [0, 1, 0], ...place })); return { before, after: r.model, warnings: r.warnings.map(w => w.message).join() }; };
+const highest = (m: Model, part: string) => { const b = new Body(m); return b.bounds(b.mask(part)); };
+
+test("a mirrored part has its top at the top", () => {
+  const { after } = edit(file([{ name: "Left", ...box(6) }, { name: "Right", ...box(6), node: { scale: [-1, 1, 1], translation: [3, 0, 0] } }]), { add: [{ op: "cover", with: "snow", where: "top", amount: 1, thickness: 0.05 }] });
+  for (const name of ["Left", "Right"]) assert.ok(highest(after, name).max[1] > 0.52, `${name} grew upwards`);
+  for (const p of after.parts) for (let v = 0; v < p.position.length / 3; v++) if (p.position[v * 3 + 1] < 0) assert.ok(!p.color || p.color[v * 4] < 1.001 && Math.abs(p.position[v * 3 + 1]) <= 0.5 + 1e-6, "nothing below");
+});
+
+test("a coarse part next to a very detailed one can still be edited", () => {
+  const bytes = file([{ name: "Statue", ...box(75, 1, [0, 2, 0]) }, { name: "Pedestal", ...box(1) }]);
+  for (const step of [{ op: "twist", angle: 90 }, { op: "recolor", color: "#ff0000", above: 0.1, below: 0.2 }]) {
+    const { before, after } = edit(bytes, { add: [step] });
+    assert.ok(before.parts[0].index.length / 3 > 60000);
+    assert.ok(after.parts[1].index.length > 3000, `${step.op}: ${after.parts[1].index.length / 3} triangles`);
+  }
+});
+
+test("a floor is its own top, hills and all", () => {
+  for (const hills of [0, 0.04, 0.09]) {
+    const { position, index } = box(12, 10), flat = position.map((v, i) => i % 3 === 1 ? Math.sin(position[i - 1]) * hills * 5 : v), square = index.slice(12 * 12 * 12, 12 * 12 * 18);
+    const { after } = edit(file([{ name: "Floor", position: flat.slice(169 * 6, 169 * 9), index: square.map(i => i - 338) }]), { add: [{ op: "cover", with: "snow", amount: 1 }] });
+    const c = after.parts[0].color!, light = Array.from({ length: c.length / 4 }, (_, v) => after.parts[0].look.color[0] * c[v * 4]).filter(v => v > 0.6).length / (c.length / 4);
+    assert.ok(light > 0.9, `hills of ${hills}: ${light}`);
+  }
+});
+
+test("textures that hide a change are named", () => {
+  const glb = readGLB(bytesOf("crate"));
+  for (const m of glb.json.materials!) Object.assign(m.pbrMetallicRoughness ??= {}, { baseColorTexture: { index: 0 }, metallicRoughnessTexture: { index: 0 } });
+  const bytes = writeGLB(glb);
+  assert.match(edit(bytes, { add: [{ op: "finish", shine: 0 }] }).warnings, /texture for shine/);
+  assert.match(edit(bytes, { add: [{ op: "shade", lightness: 0.5 }] }).warnings, /can't get lighter/);
+});
+
+test("a flattened top keeps the parts below its lid apart", () => {
+  const { after } = run("crate", { add: [{ op: "flatten", where: "top", amount: 1, depth: 0.4 }] });
+  assert.ok(highest(after, "Lid").max[1] - highest(after, "Box").max[1] > 1e-3);
+});
+
+test("sparse data is read, and a part scaled to nothing keeps nobody else from changing", () => {
+  const bytes = file([{ name: "Box", ...box(1) }, { name: "Helper", ...box(1), node: { scale: [0, 0, 0] } }], w => {
+    const view = (data: Uint8Array) => { w.add(new Float32Array(data.buffer, data.byteOffset, data.byteLength / 4), "SCALAR"); return w.json.accessors!.pop()!.bufferView!; };
+    const indices = view(new Uint8Array(Uint32Array.from([2]).buffer)), values = view(new Uint8Array(Float32Array.from([0, 0.5, 0]).buffer));
+    w.json.meshes![0].primitives[0].targets = [{ POSITION: w.json.accessors!.push({ componentType: 5126, count: 24, type: "VEC3", sparse: { count: 1, indices: { bufferView: indices, componentType: 5125 }, values: { bufferView: values } } }) - 1 }];
+  });
+  const { before, after } = edit(bytes, { add: [{ op: "scale", height: 2 }] });
+  assert.deepEqual([...before.parts[0].targets[0].POSITION.subarray(3, 9)], [0, 0, 0, 0, 0.5, 0]);
+  near(after.parts[0].targets[0].POSITION[7], 1, 1e-6, "what a moving face moves by grows with it");
+  assert.match(before.skipped.join(), /Helper is scaled to nothing/);
+});
+
+test("joints and hinges that stay behind are named", () => {
+  assert.match(run("sprout", { add: [{ op: "taper" }] }).warnings.map(w => w.message).join(), /bones move Sprout/);
+  assert.equal(run("sprout", { add: [{ op: "scale", size: 2 }] }).warnings.length, 0);
+  const glb = readGLB(bytesOf("crate"));
+  glb.json.animations = [{ channels: [{ sampler: 0, target: { node: glb.json.nodes!.findIndex(n => n.name === "Lid"), path: "rotation" } }], samplers: [] }] as never;
+  assert.match(edit(writeGLB(glb), { add: [{ op: "scale", size: 2 }] }).warnings, /moves Lid around a point/);
+});
+
+test("a colour up to height 1 covers the very top", () => {
+  const { after } = run("crate", { add: [{ op: "recolor", color: "#0000ff", above: 0.5, below: 1 }] }), lid = after.parts.find(p => p.name === "Lid")!;
+  let top = -Infinity;
+  for (let i = 1; i < lid.position.length; i += 3) top = Math.max(top, lid.position[i]);
+  for (let v = 0; v < lid.position.length / 3; v++) if (lid.position[v * 3 + 1] === top) assert.ok(lid.look.color[2] * (lid.color?.[v * 4 + 2] ?? 1) > 0.99 && lid.look.color[0] * (lid.color?.[v * 4] ?? 1) < 0.01);
+});
+
+test("a cover changes the finish of the parts it lies on, and of no other", () => {
+  const { before, after } = run("lantern", { add: [{ op: "cover", with: "rust", where: "all", below: 0.5 }] }), look = (m: Model, name: string) => m.parts.find(p => p.name === name)!.look;
+  for (const name of ["Lamp", "Cap"]) assert.deepEqual(look(after, name), look(before, name));
+  assert.ok(look(after, "Base").roughness > look(before, "Base").roughness);
+});
+
+test("lighter and darker by the same amount look like the same step, for light and dark colours", () => {
+  for (const name of ["rock", "lantern"]) for (const l of [0.1, 0.3]) {
+    const mean = (lightness: number) => { const { after } = run(name, { add: [{ op: "shade", lightness }] }), c = after.parts[0].look.color; return Math.sqrt(0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]); };
+    assert.ok(mean(l) - mean(0) > l * 0.3, `${name} +${l}`);
+    assert.ok(mean(-l) < mean(0) * (1 - l * 0.9), `${name} -${l}`);
+  }
+});
+
+test("a dent on a flat top goes in the middle", () => {
+  const { before, after } = run("crate", { add: [{ op: "push", where: "top", distance: -0.2, radius: 0.4 }] }), body = new Body(after), top = new Body(before).bounds().max[1];
+  let low = Infinity, at = [0, 0];
+  for (const l of body.limbsOf("Lid")) for (const i of l.point) if (Math.hypot(body.p[i * 3], body.p[i * 3 + 2]) < 0.3 && body.p[i * 3 + 1] < low) { low = body.p[i * 3 + 1]; at = [body.p[i * 3], body.p[i * 3 + 2]]; }
+  assert.ok(low < top - 0.12, `the middle went down to ${low}`);
+  near(Math.hypot(...at), 0, 0.12, "the deepest point");
+});
+
+test("a part gets a new form without bending what only touches it", () => {
+  const chest = file([{ name: "Box", ...box(4, 1, [0, 0.5, 0]) }, { name: "Lid", ...box(4), node: { scale: [1, 0.2, 1], translation: [0, 1.1, 0] } }]);
+  assert.equal(joined(loadModel(chest)), 25);
+  for (const step of [{ op: "scale", width: 1.4 }, { op: "scale", size: 0.6 }, { op: "taper", top: 0.4 }, { op: "lean", angle: 20 }, { op: "twist", angle: 45 }, { op: "round", amount: 1 }]) {
+    const { before, after } = edit(chest, { add: [{ ...step, part: "Lid" }] });
+    assert.equal(after.parts[0], before.parts[0], `${step.op}: the box`);
+    assert.notEqual(after.parts[1], before.parts[1], `${step.op}: the lid`);
+  }
+  // Where the two still touch, later bumps open no gap.
+  const { after } = edit(chest, { add: [{ op: "scale", part: "Lid", height: 2 }, { op: "roughen", amount: 0.05 }] });
+  assert.ok(joined(after) >= 25, `${joined(after)} points are still shared`);
+});
+
+/** Two boxes on two bones, which stand in the scene or in nodes of their own. */
+const animated = (nodes: number) => file([{ name: "Body", ...box(2, 1, [0, 0.5, 0]), node: { skin: 0 } }, { name: "Head", ...box(2, 1, [0, 1.5, 0]), node: { skin: 0 } }], w => {
+  const list = w.json.nodes!, bones = [0, 1].map(i => list.push({ name: "bone" + i }) - 1), roots = Array.from({ length: nodes }, (_, i) => list.push({ name: "rig" + i, children: nodes === 1 ? bones : [bones[i]] }) - 1);
+  w.json.skins = [{ joints: bones }];
+  w.json.scenes![0].nodes!.push(...roots.length ? roots : bones);
+});
+
+test("the pieces of an animated body stay sewn together", () => {
+  const { before, after } = edit(animated(1), { add: [{ op: "scale", part: "Head", width: 1.5 }] });
+  assert.equal(joined(after), joined(before));
+});
+
+test("a skeleton that can't grow along is named", () => {
+  for (const nodes of [0, 1]) assert.equal(edit(animated(nodes), { add: [{ op: "scale", size: 2 }] }).warnings, "");
+  assert.match(edit(animated(2), { add: [{ op: "scale", size: 2 }] }).warnings, /bones move Body, Head/);
+  assert.equal(edit(animated(2), { add: [{ op: "scale", size: 1 }] }).warnings, "");
+});
+
+test("what stands on a leaning part goes along, upright", () => {
+  const { before, after } = run("lantern", { add: [{ op: "lean", part: "Post", angle: 20 }] }), far = Math.tan(20 * Math.PI / 180) * (highest(before, "Post").max[1] - highest(before, "Post").min[1]);
+  for (const name of ["Lamp", "Cap"]) {
+    const [a, b] = [before, after].map(m => m.parts.find(p => p.name === name)!.position);
+    for (let i = 0; i < a.length; i += 3) { near(b[i] - a[i], far, 1e-4, `${name} sideways`); near(b[i + 1], a[i + 1], 1e-6, `${name} up`); }
+  }
+  assert.equal(after.parts.find(p => p.name === "Base"), before.parts.find(p => p.name === "Base"));
+  // What hangs keeps its upper end where it hangs.
+  const slab = (name: string, x: number, y: number, w: number, h: number) => ({ name, ...box(2), node: { scale: [w, h, 0.2], translation: [x, y, 0] } });
+  const lamp = edit(file([slab("Pole", 0, 1.5, 0.2, 3), slab("Arm", 1, 3.1, 2.2, 0.2), slab("Sign", 1.8, 2.6, 0.2, 0.8)]), { add: [{ op: "lean", part: "Sign", angle: 30 }] });
+  const ends = (m: Model) => { const b = new Body(m), { max } = b.bounds(b.mask("Sign")); const at = (y: number) => b.bounds(b.mask("Sign").map((v, i) => v && Math.abs(b.p[i * 3 + 1] - y) < 1e-3 ? 1 : 0)).min[0]; return [at(max[1]), at(max[1] - 0.8)]; };
+  near(ends(lamp.after)[0], ends(lamp.before)[0], 1e-5, "the upper end of the sign");
+  assert.ok(ends(lamp.after)[1] < ends(lamp.before)[1] - 0.3, "the lower end swings");
+});
+
+test("parts pulled into a ball keep their order", () => {
+  const { after } = run("crate", { add: [{ op: "round", amount: 1 }] });
+  assert.ok(highest(after, "Lid").max[1] - highest(after, "Box").max[1] > 1e-3);
+  assert.ok(run("rock", { add: [{ op: "round", amount: 1 }] }).after.parts[0].position.every(Number.isFinite));
+});
+
+/** A sheet with a front and a back in the same place. */
+function leaf(bend: number, turned = false) {
+  const n = 8, position: number[] = [], index: number[] = [];
+  for (let i = 0; i <= n; i++) for (let j = 0; j <= n; j++) { const x = i / n - 0.5, z = j / n - 0.5; position.push(x, bend * Math.sin(3 * x) * Math.cos(2 * z), z); }
+  for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) { const a = i * (n + 1) + j, b = a + n + 1; index.push(a, a + 1, b + 1, a, b + 1, b); }
+  const count = position.length / 3, back = index.map((_, i) => index[i - i % 3 + [0, 2, 1][i % 3]]), [first, second] = turned ? [back, index] : [index, back];
+  return { bytes: file([{ name: "Leaf", position: [...position, ...position], index: [...first, ...second.map(v => v + count)] }]), faces: index.length };
+}
+test("a leaf with a front and a back in one place has snow on one side, and both sides move together", () => {
+  for (const bend of [0, 0.15]) for (const turned of [false, true]) {
+    const { bytes, faces } = leaf(bend, turned), what = `bend ${bend}, ${turned ? "back" : "front"} first`;
+    /** Mean whiteness of the side that faces up or down. */
+    const white = (m: Model, up: boolean) => {
+      const p = m.parts[0], half = p.index.length / 2, list = p.index.subarray(up !== turned ? 0 : half, up !== turned ? half : p.index.length);
+      return list.reduce((s, v) => s + p.look.color[2] * (p.color?.[v * 4 + 2] ?? 1), 0) / list.length;
+    };
+    const paint = (where: string) => edit(bytes, { add: [{ op: "shade", lightness: -1 }, { op: "cover", with: "snow", where, amount: 1, thickness: 0.05 }] });
+    for (const up of [true, false]) {
+      const { before, after } = paint(up ? "top" : "bottom"), lift = new Body(after).bounds(), was = new Body(before).bounds();
+      assert.ok(white(after, up) > (bend ? 0.6 : 0.85) && white(after, !up) < 0.01, `${what}: ${white(after, up)} on the side with snow, ${white(after, !up)} on the other`);
+      assert.ok(up ? lift.max[1] > was.max[1] + 0.02 : lift.min[1] < was.min[1] - 0.02, `${what}: snow rises from its side`);
+    }
+    if (!bend) assert.match(edit(bytes, { add: [{ op: "recolor", color: "#ff0000", where: "sides" }] }).warnings, /nothing lies/);
+    for (const op of ["roughen", "push"]) {
+      const { after } = edit(bytes, { add: [{ op, ...(op === "push" ? { where: "click", distance: -0.2 } : { amount: 0.1 }) }] }, { at: [0, 0, 0], facing: [0, turned ? -1 : 1, 0] }), body = new Body(after);
+      assert.ok(after.parts[0].index.length >= faces * 2 && body.count * 2 === body.limbs[0].point.length, `${what}: ${op} keeps the sides together`);
+      assert.ok(body.bounds().max[1] - body.bounds().min[1] > 0.05, `${what}: ${op} does something`);
+    }
+  }
+});
+
+test("a flattened spot leaves the far side of something thin alone", () => {
+  /** How far a part reaches backwards at the clicked spot. */
+  const behind = (m: Model, part: string, at: number[], axis: number, reach: number) => {
+    const b = new Body(m), mask = b.mask(part), [u, v] = [0, 1, 2].filter(k => k !== axis);
+    let low = Infinity;
+    for (let i = 0; i < b.count; i++) if (mask[i] && Math.abs(b.p[i * 3 + u] - at[u]) < reach && Math.abs(b.p[i * 3 + v] - at[v]) < reach) low = Math.min(low, b.p[i * 3 + axis]);
+    return low;
+  };
+  const top = file([{ name: "Top", ...box(10), node: { scale: [2, 0.05, 1] } }]), at = [0.2, 0.025, 0.1];
+  const table = edit(top, { add: [{ op: "flatten", where: "click" }] }, { at: at as [number, number, number], facing: [0, 1, 0] });
+  near(behind(table.after, "Top", at, 1, 0.12), -0.025, 1e-6, "the underside of the table");
+  const spot = [0, 0.84, 0.0634], post = run("lantern", { add: [{ op: "flatten", where: "click", part: "Post" }] }, { at: spot as [number, number, number], facing: [0, 0, 1] });
+  assert.ok(behind(post.after, "Post", spot, 2, 0.06) < -0.05, `the back of the post is at ${behind(post.after, "Post", spot, 2, 0.06)}`);
+  assert.notDeepEqual(post.after.parts, post.before.parts);
+});
+
+test("only the vertices a part uses count", () => {
+  const [left, right] = [box(2), box(2, 1, [5, 0, 0])], count = left.position.length / 3;
+  const shared = file([{ name: "Left", position: [...left.position, ...right.position], index: left.index }, { name: "Right", ...right }], w => {
+    const [a, b] = w.json.meshes!.map(m => m.primitives[0]);
+    b.attributes = a.attributes;
+    b.indices = w.add(Uint32Array.from(right.index.map(i => i + count)), "SCALAR", { target: 34963 });
+  });
+  const { before, after } = edit(shared, { add: [{ op: "scale", part: "Left", size: 2 }, { op: "recolor", part: "Left", color: "#ff0000", where: "top" }] }), b = highest(after, "Left");
+  near(b.min[0], -1, 1e-6, "left"); near(b.max[0], 1, 1e-6, "right"); near(b.max[1], 1.5, 1e-6, "top");
+  assert.equal(after.parts[1], before.parts[1]);
+  // Vertices that no face uses, a hundred metres away.
+  const stray = edit(file([{ name: "Box", position: [...box(4).position, 0, 100, 0, 100, 100, 0], index: box(4).index }]), { add: [{ op: "cover", with: "snow", where: "top", amount: 1 }] });
+  assert.equal(stray.warnings, "");
+  assert.ok(new Body(stray.after).bounds().max[1] < 0.6);
+  assert.equal(stray.after.parts[0].position[box(4).position.length + 1], 100, "they stay where they were");
+});
+
+test("a door knob in a landscape keeps its detail", () => {
+  const knob = box(12, 0.06);
+  for (const width of [50, 4000]) {
+    const { before, after } = edit(file([{ name: "Ground", ...box(1, width, [0, -width / 2, 0]) }, { name: "Knob", ...knob, node: { translation: [width * 0.4, 1, 0] } }, { name: "Plate", ...box(12, 0.06, [0.06, 0, 0]), node: { translation: [width * 0.4, 1, 0] } }]), { add: [{ op: "scale", part: "Knob", height: 1.5 }] });
+    assert.equal(joined(before), 13 * 13, `${width} m: the knob is joined to its plate`);
+    for (let i = 0; i < knob.position.length; i += 3) near(after.parts[1].position[i + 1], -0.03 + (knob.position[i + 1] + 0.03) * 1.5, 1e-6, `${width} m: a point of the knob`);
+  }
+});
+
+test("every part has a name of its own, and the exact name wins", () => {
+  const names = ["Wheel", "Wheel", "Wheel 2", "Cap", "cap", "Wheel"], bytes = file(names.map((name, i) => ({ name, ...box(1, 1, [i * 2, 0, 0]) })));
+  assert.deepEqual(loadModel(bytes).parts.map(p => p.name), ["Wheel", "Wheel 3", "Wheel 2", "Cap", "cap", "Wheel 4"]);
+  for (const [part, at] of [["Wheel 2", 2], ["cap", 4], ["Cap", 3], ["WHEEL", 0]] as const) {
+    const { before, after } = edit(bytes, { add: [{ op: "recolor", part, color: "#ff0000" }] });
+    assert.deepEqual(after.parts.flatMap((p, i) => p === before.parts[i] ? [] : [i]), [at], part);
+  }
+});
+
+test("in a game that shows its numbers as they are, colours go in and come out like that", () => {
+  const source = loadModel(bytesOf("crate")), parts = partsOf(source), glow: Plan["add"] = [{ op: "recolor", color: "#804020" }, { op: "glow", color: "#ff8000", strength: 1 }];
+  const looks = (steps: Step[]) => evaluate(source, steps).model.parts[0].look, plain = applyPlan([], { add: glow }, parts, { plain: true });
+  for (const [i, v] of [128, 64, 32].entries()) near(looks(plain).color[i], v / 255, 1e-6, "the colour");
+  for (const [i, v] of [255, 128, 0].entries()) near(looks(plain).emissive[i], v / 255, 1e-6, "the light");
+  near(looks(applyPlan([], { add: glow }, parts, {})).color[0], 0.2158605, 1e-6, "elsewhere it is made linear");
+  // The command line, which doesn't see the game, goes by the steps that are there.
+  assert.ok(applyPlan(plain, { add: [{ op: "cover", with: "snow" }] }, parts, {}).every(s => s.plain));
+  assert.notEqual(variant(plain), variant(applyPlan([], { add: glow }, parts, {})));
+  // Its author can change that later. A new colour goes by what the game does now, and the command line by the newest one.
+  const turned = applyPlan(plain, { change: [{ step: "recolor1", color: "#2040a0" }] }, parts, { plain: false }), more = applyPlan(plain, { add: [{ op: "recolor", color: "#804020" }] }, parts, { plain: false });
+  assert.deepEqual([turned, applyPlan(turned, { change: [{ step: "recolor1", amount: 0.5 }] }, parts, { plain: true }), more].map(list => list.map(s => !!s.plain)), [[false, true], [false, true], [true, true, false]]);
+  assert.deepEqual([plain, turned, more, []].map(plainIn), [true, true, false, false]);
+  const said = (place: Place) => describe({ name: "crate", source, steps: plain, place });
+  assert.match(said({ plain: true }), /#804020/);
+  assert.match(said({}), /#bc8963/);
+});
+
+test("paint on a picture stays paint in later steps", () => {
+  const glb = readGLB(bytesOf("crate"));
+  for (const m of glb.json.materials!) { (m.pbrMetallicRoughness ??= {}).baseColorTexture = { index: 0 }; m.pbrMetallicRoughness.baseColorFactor = [1, 1, 1, 1]; }
+  const source = loadModel(writeGLB(glb)), list = (steps: Plan["add"], from = source) => evaluate(from, applyPlan([], { add: steps }, partsOf(from), {})).model.parts[0];
+  /** The share of each channel at the first corner that is the picture's own hue, and the paint there. */
+  const none = [0, 0, 0], left = ({ paint, color, look }: Model["parts"][number]) => [0, 1, 2].map(k => +(look.color[k] * ((color ? color[k] : 1) - paint![k])).toFixed(6)), over = ({ paint, look }: Model["parts"][number]) => [0, 1, 2].map(k => look.color[k] * paint![k]);
+  for (const color of ["#ff0000", "#0000ff", "#000000"]) for (const change of [{ op: "shade", lightness: 0.5 }, { op: "shade", colorfulness: -1 }]) {
+    const p = list([{ op: "recolor", color }, change]);
+    assert.deepEqual(left(p), none, `${color}, ${JSON.stringify(change)}`);
+    const bare = list([{ op: "recolor", color }, change], loadModel(bytesOf("crate")));
+    over(p).forEach((v, k) => near(v, bare.look.color[k] * (bare.color?.[k] ?? 1), 1e-6, "as on an object without a picture"));
+  }
+  // A material that is lighter than white, as things that shine by themselves often are.
+  const bright: Model = { ...source, parts: source.parts.map(p => ({ ...p, look: { ...p.look, color: [1.5, 1.5, 1.5] as [number, number, number] } })) };
+  near(over(list([{ op: "recolor", color: "#ff0000", amount: 0.5 }], bright))[0], 0.5, 1e-6, "half of the paint is there");
+});
+
+test("a new colour says where a picture's own hue gives way to it", () => {
+  const glb = readGLB(bytesOf("crate"));
+  for (const m of glb.json.materials!) (m.pbrMetallicRoughness ??= {}).baseColorTexture = { index: 0 };
+  const source = writeGLB(glb), edited = (add: Plan["add"]) => { const before = loadModel(source); return { before, after: evaluate(before, applyPlan([], { add }, partsOf(before), {})).model }; };
+  const shares = (m: Model) => m.parts.map(p => { const all = p.paint && covering(p.paint, p.color); return all && [Math.min(...all), Math.max(...all)]; });
+  assert.ok(shares(edited([{ op: "shade", lightness: -0.4 }]).after).every(f => !f), "a darker picture keeps its hue");
+  // Half blue: half of the paint, and the other half of the colour goes on tinting the picture.
+  for (const { paint, look } of edited([{ op: "recolor", color: "#0000ff", amount: 0.5 }]).after.parts) for (const [i, v] of paint!.entries()) near(v * look.color[i % 3], i % 3 === 2 ? 0.5 : 0, 1e-6, "half");
+  // Also where snow makes new points, there is a value for each of them, and what lies clear of it keeps the picture.
+  const { before, after } = edited([{ op: "cover", with: "snow", amount: 0.5 }, { op: "recolor", part: "Lid", color: "#0000ff" }]);
+  assert.ok(after.parts.every(p => p.paint!.length === p.position.length));
+  assert.deepEqual(shares(after)[after.parts.findIndex(p => p.name === "Lid")], [1, 1]);
+  assert.ok(shares(after).some(f => f![0] === 0 && f![1] > 0.9));
+  // The file has it too, and only for a picture.
+  assert.deepEqual(loadModel(saveModel(source, before, after, {})).parts.map(p => p.paint), after.parts.map(p => p.paint));
+  const plain = loadModel(bytesOf("crate")), blue = evaluate(plain, applyPlan([], { add: [{ op: "recolor", color: "#0000ff" }] }, partsOf(plain), {})).model;
+  assert.ok(loadModel(saveModel(bytesOf("crate"), plain, blue, {})).parts.every(p => !p.paint));
+});
+
+test("an edit goes onto a shape in other colours without being worked out again, and comes out the same", () => {
+  for (const name of ["crate", "lantern", "sprout"]) {
+    const plain = loadModel(bytesOf(name)), spots = plain.parts.map(p => Float32Array.from({ length: p.position.length / 3 * 4 }, (_, i) => i % 4 === 3 ? 1 : (i * 7 % 11) / 11));
+    // Another look on every part, and paint of its own on every other one.
+    const other: Model = { ...plain, parts: plain.parts.map((p, i) => ({ ...p, look: { ...p.look, color: [0.2, 0.5, 0.1 * (i % 9)], roughness: 0.33, metalness: 0.4 }, color: i % 2 ? spots[i] : undefined })) };
+    const lists: Plan["add"][] = [...PLANNED.map(op => [{ op, where: OPERATIONS[op].where[0] }]),
+      [{ op: "cover", with: "snow", where: "top" }, { op: "recolor", color: "#3050ff", amount: 0.6, below: 0.4 }, { op: "twist", angle: 60 }, { op: "glow" }, { op: "shade", lightness: -0.3 }], [{ op: "finish", shine: 1 - plain.parts[0].look.roughness, metal: plain.parts[0].look.metalness }]];
+    for (const add of lists) {
+      const steps = applyPlan([], { add }, partsOf(plain), click(plain)), done = evaluate(plain, steps), again = done.recoat(other), straight = evaluate(other, steps).model, what = `${name}: ${add!.map(s => s.op)}`;
+      for (const [i, p] of straight.parts.entries()) {
+        for (const key of Object.keys({ ...p, ...again.parts[i] }) as (keyof typeof p)[]) assert.deepEqual(again.parts[i][key], p[key], `${what}, ${p.name}'s ${key}`);
+        assert.equal(again.parts[i] === other.parts[i], p === other.parts[i], `${what}: ${p.name} is left alone`);
+        if (p !== other.parts[i]) assert.equal(again.parts[i].position, done.model.parts[i].position, "one shape for all");
+      }
+    }
+  }
+});
+
+test("lines that share a part's material keep their colour", () => {
+  const bytes = file([{ name: "Box", ...box(1) }, { name: "Lines", ...box(1) }], w => {
+    w.json.materials = [{ name: "Wood", pbrMetallicRoughness: { baseColorFactor: [0.5, 0.3, 0.2, 1] } }];
+    for (const m of w.json.meshes!) m.primitives[0].material = 0;
+    w.json.meshes![1].primitives[0].mode = 1;
+  });
+  const { before, after } = edit(bytes, { add: [{ op: "recolor", color: "#0000ff" }] }), { json } = readGLB(saveModel(bytes, before, after, {})), colour = (i: number) => json.materials![json.meshes![i].primitives[0].material!].pbrMetallicRoughness!.baseColorFactor;
+  assert.deepEqual([colour(0), colour(1)], [[0, 0, 1, 1], [0.5, 0.3, 0.2, 1]]);
+});
+
+test("a numbered slider starts at add, even when another step changed first", () => {
+  const before = applyPlan([], { add: [{ op: "scale", part: "Box", height: 2 }] }, ["Box", "Lid"]);
+  const plan = { change: [{ step: "scale1", height: 1.5 }], add: [{ op: "scale", part: "Lid", height: 3 }],
+    sliders: [{ step: "1", param: "height", label: "Lid height" }, { step: "scale1", param: "height", label: "Box height" }] };
+  for (const on of [undefined, ["crate#2"]]) {
+    const steps = applyPlan(before, plan, ["Box", "Lid"], { on });
+    assert.deepEqual(slidersFor(steps, before, plan).map(s => s.step), on ? ["scale3", "scale2"] : ["scale2", "scale1"]);
+  }
+});
+
+test("saving a glow keeps the author's asset and extension extras", () => {
+  for (const extras of [["wood", 7], "original", { threertEdit: "mine" }]) {
+    const glb = readGLB(bytesOf("rock")), name = "KHR_materials_emissive_strength";
+    Object.assign(glb.json.asset, { extras });
+    const light = { emissiveStrength: 1, extras: { lamp: 42 } };
+    glb.json.materials![0].extensions = { [name]: light };
+    const bytes = writeGLB(glb), { before, after } = edit(bytes, { add: [{ op: "glow", strength: 3 }] });
+    const { json } = readGLB(saveModel(bytes, before, after, { version: 2 }));
+    assert.deepEqual(json.asset, glb.json.asset);
+    assert.deepEqual(json.materials![0].extensions![name], { ...light, emissiveStrength: 3 });
+  }
+});
+
+test("turning an amount down to zero leaves even a coarse shape and its paint alone", () => {
+  for (const op of ["smooth", "flatten", "round", "roughen", "cover", "recolor"]) {
+    const { before, after } = run("crate", { add: [{ op, amount: 0, ...(op === "recolor" ? { where: "top" } : {}) }] });
+    assert.deepEqual(after.parts.map(p => p.position.length / 3), before.parts.map(p => p.position.length / 3), op);
+    assert.deepEqual(after.parts, before.parts, op);
+  }
+});

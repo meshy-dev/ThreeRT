@@ -105,7 +105,7 @@ test("a page with an import map: our module goes ahead of its classic scripts an
 <script type="module" async>import * as THREE from "three"; import "./sub/world.js"; ${part("inline module")}${DRAW}</script>
 <script>${part("inline classic")}window.text = "<\\/script>";</script>
 <script src="late.js" defer></script>`),
-    "state.js": part("state"), "late.js": part("late"), "sub/world.js": part("world"), "sub/never.js": "performance.now();\n", ".env": "SECRET=1", "models/a.bin": "123",
+    "state.js": part("state"), "late.js": part("late"), "sub/world.js": part("world"), "sub/never.js": "performance.now();\n", ".env": "SECRET=1", "edits/map.json": "{}", "models/a.bin": "123",
   });
   for (const f of ["three.module.js", "three.core.js"]) { mkdirSync(join(root, "lib"), { recursive: true }); cpSync(join(PACKAGES, "three/build", f), join(root, "lib", f)); }
   const { made } = await played(root, ["state", "inline classic", "late", "world", "inline module"]);
@@ -530,7 +530,7 @@ test("a project that is named through a link, or in other letters, is built as b
   // As much of Vite as this needs. It takes the current folder, which is the real one.
   const root = project(t, {
     "package.json": `{"scripts": {"build": "vite build"}, "devDependencies": {"vite": "*"}}`, "index.html": page(`<script type="module" src="/src/main.js"></script>`), "src/main.js": `const wheel = "models/parts/wheel.glb";`,
-    "public/models/a.bin": "public file", "public/models/Fa\u0308sser.bin": "another", "node_modules/vite/package.json": `{"name": "vite", "type": "module"}`,
+    "public/models/a.bin": "public file", "public/models/Fa\u0308sser.bin": "another", "edits/parts/b.glb": "a part", "node_modules/vite/package.json": `{"name": "vite", "type": "module"}`,
     "node_modules/vite/dist/node/index.js": `import { cpSync } from "node:fs";
 export async function build({ plugins: [plugin], build: { outDir } }) {
   const root = process.cwd(), publicDir = root + "/public";
@@ -643,8 +643,8 @@ void Promise.all(["./assets/list.json", "./assets/models/" + "car.bin"].map(asyn
   });
 }
 
-test("a page that our module has nothing to do in needs no three.js of its own", async t => {
-  const html = page('<script src="bundle.js"></script>'), root = project(t, { "index.html": html, "bundle.js": "document.title='Ready'" });
+test("a page with no active edits needs no shared three.js", async t => {
+  const html = page('<script src="bundle.js"></script>'), root = project(t, { "index.html": html, "bundle.js": "document.title='Ready'", "edits/map.json": "{}" });
   const { out } = await buildWeb({ project: root, out: join(root, "site"), before: async () => undefined });
   assert.equal(read(out, "index.html"), html);
   assert.deepEqual(list(out), [".threert-web", "bundle.js", "index.html"]);

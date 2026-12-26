@@ -8,16 +8,18 @@
 //   threert build web                a folder that any browser can open, from any three.js project (.threert/web)
 //   threert bundle                   only the game's script and files (.threert/bundle)
 //   threert package                  the desktop clients' download of a GitHub project (.threert/package)
+//   threert edit                     change a game's 3D assets, live in the paused game or from here
 //   threert check [--host <id>]      threert.json, and the hosts the project fits (docs/HOSTS.md)
 //   threert doctor                   what this machine has for each platform
 //
 // Options: --project <dir> (default: the current folder), --release, --device <serial|udid>, --port <n>,
 // --rebuild, --iphone --identity <name> --profile <file>.
-import { readdirSync, statSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import { loadManifest } from "./src/manifest.ts";
 import { buildDesktop, desktopValueFlags } from "./src/desktop.ts";
 import { bundle } from "./src/bundle.ts";
+import { editValueFlags } from "../editor/tool/flags.ts";
 
 const HELP = `threert: package a three.js game for mobile or desktop
 
@@ -33,6 +35,8 @@ const HELP = `threert: package a three.js game for mobile or desktop
   threert package                stage what ThreeRT for macOS and Windows download to play the project
                                  (index.html, game.js, the assets, files.json); publish it and name its URL
                                  in threert.json "package"
+  threert edit play              play a desktop game with the live editor: pause, click an object, write a note
+  threert edit                   change 3D assets from the command line; lists its own commands
   threert check [--host <id>]    check threert.json, and which hosts the project fits: one of ThreeRT's, or
                                  another program's by the path or https address of its threert.host.json
   threert doctor                 check this machine's tools for each platform
@@ -71,6 +75,7 @@ Options
   --analyze          run the hybrid entry and save a coverage image, HTML and JSON
   --analyze-frame <n>  inspect a particular frame (1-based, implies --analyze)
   --analyze-frames <n>  track compatibility changes from frame 1 through n
+  --no-edits         leave out what threert edit has saved in the project's edits folder
   --js-only          bundle JavaScript without building the desktop host
   --project <dir>    the game project (default: current folder)
   --release          optimized native code and a minified script, no dev server
@@ -90,7 +95,7 @@ export function parseArgs(argv: string[]): Args {
     if (!arg.startsWith("--")) { _.push(arg); continue; }
     const [key, inline] = arg.slice(2).split(/=(.*)/s, 2);
     if (inline !== undefined) flags.set(key, inline);
-    else if (["project", "device", "port", "name", "id", "out", "identity", "profile", "renderer", "entry", "html", "assets", "host", "template", ...desktopValueFlags].includes(key) && argv[i + 1] && !argv[i + 1].startsWith("--")) flags.set(key, argv[++i]);
+    else if (["project", "device", "port", "name", "id", "out", "identity", "profile", "renderer", "entry", "html", "assets", "host", "template", ...desktopValueFlags, ...editValueFlags].includes(key) && argv[i + 1] && !argv[i + 1].startsWith("--")) flags.set(key, argv[++i]);
     else flags.set(key, true);
   }
   return { _, flags };
@@ -98,14 +103,35 @@ export function parseArgs(argv: string[]): Args {
 
 const str = (args: Args, key: string) => { const v = args.flags.get(key); return typeof v === "string" ? v : undefined; };
 
+/** The kinds of build that can't have the project's saved edits yet say so. */
+async function sayLeftOut(project: string) {
+  const line = existsSync(join(project, "edits")) && (await import("../editor/release/edits.ts")).editsLeftOut(project);
+  if (line) console.log(line);
+}
+
 async function webBuild(args: Args, project: string) {
-  const { buildWeb } = await import("./src/web.ts");
+  const { buildWeb } = await import("./src/web.ts"), edits = join(project, "edits");
   for (const key of ["project", "out", "entry", "html", "assets"]) if (args.flags.has(key) && !str(args, key)) throw new Error(`--${key} needs a value`);
   // Also what follows an option that doesn't exist.
   if (args._.length > 2) throw new Error(`${args._[2]} is not an option of threert build web. Name a folder with --project, a script with --entry.`);
-  const made = await buildWeb({ project, out: resolve(str(args, "out") ?? join(project, ".threert", "web")), entry: str(args, "entry"), html: str(args, "html"), assets: str(args, "assets"), release: !args.flags.has("debug") });
+  let edited: string[] = [];
+  const made = await buildWeb({
+    project, out: resolve(str(args, "out") ?? join(project, ".threert", "web")), entry: str(args, "entry"), html: str(args, "html"), assets: str(args, "assets"), release: !args.flags.has("debug"),
+    before: args.flags.has("no-edits") || !existsSync(edits) ? undefined : async ({ physics, root }) => {
+      const { editsModule } = await import("../editor/release/edits.ts"), { Store } = await import("../editor/asset/store.ts"), source = editsModule(project, { physics, root, web: true });
+      if (!source) return;
+      const file = join(project, ".threert", "edit", "web.ts");
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, source);
+      const store = new Store(project);
+      edited = store.edited().keys.filter(key => store.get(key).steps.length);
+      return file;
+    },
+  });
+  const kept = new Set(Object.values(made.files)), lost = edited.filter(key => !key.startsWith("code:") && !kept.has(key) && !existsSync(join(made.out, made.root && key.startsWith(made.root + "/") ? key.slice(made.root.length + 1) : key)));
+  if (lost.length) console.warn(`The saved edits of ${lost.join(", ")} don't show in this build: it has no file of that name in it.`);
   const files = readdirSync(made.out, { recursive: true, withFileTypes: true }).filter(f => f.isFile() && f.name !== ".threert-web"), size = files.reduce((n, f) => n + statSync(join(f.parentPath, f.name)).size, 0);
-  console.log(`${made.out}  ·  ${made.page}  ·  ${files.length} files, ${(size / 1048576).toFixed(1)} MiB`);
+  console.log(`${made.out}  ·  ${made.page}  ·  ${files.length} files, ${(size / 1048576).toFixed(1)} MiB${edited.length > lost.length ? "  ·  with the saved edits" : ""}`);
 }
 
 async function main(argv: string[]) {
@@ -122,12 +148,14 @@ async function main(argv: string[]) {
     }
     case "bundle": {
       const m = loadManifest(project);
+      await sayLeftOut(project);
       const out = await bundle(project, m, { release, out: str(args, "out") });
       console.log(`${out.out}  ·  game.js ${(out.size / 1024).toFixed(0)} KiB  ·  ${out.files} files`);
       return;
     }
     case "package": {
       const m = loadManifest(project);
+      await sayLeftOut(project);
       const { packageProject } = await import("./src/package.ts");
       const out = await packageProject(project, m, { out: str(args, "out"), release: !args.flags.has("debug") });
       console.log(`${out.out}  ·  game.js ${(out.script / 1024).toFixed(0)} KiB  ·  ${out.files} files, ${(out.bytes / 1048576).toFixed(1)} MiB`);
@@ -142,6 +170,7 @@ async function main(argv: string[]) {
       if (platform === "web" && command === "build") return webBuild(args, project);
       if (platform === "macos" && command !== "dev") {
         const target = await import("./src/macos.ts"), m = loadManifest(project), opts = { release, identity: str(args, "identity") };
+        await sayLeftOut(project);
         if (command === "run") return target.launch(project, m, opts);
         const path = await target.build(project, m, opts);
         console.log(`\n${m.name} ${m.version} (${m.build}) → ${relative(process.cwd(), path)}`);
@@ -150,6 +179,7 @@ async function main(argv: string[]) {
       if (platform !== "android" && platform !== "ios") throw new Error(`threert ${command} android|ios${command === "dev" ? "" : "|macos"}${command === "build" ? "|web" : ""}`);
       const target = platform === "android" ? await import("./src/android.ts") : await import("./src/ios.ts");
       const m = loadManifest(project);
+      await sayLeftOut(project);
       const opts = { release, device, iphone: args.flags.has("iphone"), identity: str(args, "identity"), profile: str(args, "profile") };
       if (opts.iphone && platform !== "ios") throw new Error("--iphone is for threert build ios");
       if (command === "build") {
@@ -163,6 +193,7 @@ async function main(argv: string[]) {
       const { dev } = await import("./src/dev.ts");
       return dev(project, m, target, { device, port, rebuild: args.flags.has("rebuild") });
     }
+    case "edit": return (await import("../editor/tool/command.ts")).edit(args);
     case "check": {
       const { check, print } = await import("./src/hosts.ts"), host = str(args, "host");
       if (args.flags.has("host") && !host) throw new Error("--host needs an id, a path or an address");
