@@ -18,6 +18,19 @@ For another project, use `--project ../my-game --entry src/main.ts --assets asse
 
 For HTML controls on macOS and Windows, build [Knot studio](../webgpu/sample/dom-controls.ts) with `node cli/threert.ts build webgpu/sample/dom-controls.ts --renderer hybrid --html webgpu/sample/dom-controls.html --out out/knot`. The entry may also create the UI dynamically or import CSS. `--html` supplies initial markup. Put event listeners in your entry. Keep `hud.js` beside `runtime.js`. Windows requires the WebView2 Runtime for the [DOM overlay](../webgpu/HYBRID.md#desktop-dom-overlay).
 
+## A web page
+
+`threert build web --project ../my-game` makes a folder for any web server, in `.threert/web` or where `--out` says. The
+game draws with three.js in the browser, whichever of its renderers it uses: nothing of ThreeRT goes in. So a game that
+calls `ThreeRT`, as the one from `threert init` does, starts only in a ThreeRT app.
+
+- A Vite project is built by its own Vite and config. `--entry`, `--html`, `--assets` and `--debug` change nothing there.
+- A project with a `threert.json`, or an `--entry`, is bundled with its own three.js, or this repository's if it has none,
+  and put into its page. `--assets` names the folder that the game loads from, if its source doesn't name it. `--debug` keeps
+  the script readable.
+- A plain page with scripts that a browser loads as they are is copied, without hidden files, packages and links that lead
+  out of the project, but with what it loads from those packages.
+
 ## Android and iOS
 
 The ThreeRT app on a handheld is a player: it subscribes to catalogs and opens the games they list. `threert` packages
@@ -130,6 +143,7 @@ build, catalog and download commands.
 | `threert dev android\|ios` | Installs a development app once, then serves the game from this computer and relaunches it on every save |
 | `threert run android\|ios\|macos` | Builds, installs and launches the standalone app |
 | `threert build android\|ios\|macos` | `build/android/<Name>.apk`, `build/ios/<Name>.app` for the simulator, or `build/macos/<Name>.app`, a widget ([docs/WIDGETS.md](../docs/WIDGETS.md)) |
+| `threert build web [--out D]` | [A web page](#a-web-page) of any three.js project in `.threert/web` |
 | `threert check [--host H]` | `threert.json`, and which hosts it fits ([docs/HOSTS.md](../docs/HOSTS.md)) |
 | `threert bundle` | Only the script and files, staged in `.threert/bundle` |
 | `threert package [--out D]` | The package ThreeRT for macOS, Windows and iPhone downloads to play the project from GitHub: `.threert/package` ([docs/PROJECTS.md](../docs/PROJECTS.md)) |

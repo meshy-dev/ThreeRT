@@ -37,6 +37,7 @@
     "npm:pack": "node tools/npm-pack.ts"
   },
   "devDependencies": {
+    "@dimforge/rapier3d-compat": "^0.21.0",
     "@types/node": "^24.0.0",
     "@types/three": "^0.188.0",
     "@webgpu/types": "^0.1.74",
