@@ -21,13 +21,15 @@ export function viewShaders(view: ViewProgram, plan: Pick<ReturnType<typeof plan
   if (view.occlusion) add("occlusion", occlusionWGSL(view), "traceOcclusion");
   add("shadows", shadowsWGSL(view, view.cutoutPass ? "find" : undefined), "traceShadows");
   if (view.cutoutPass) add("cutouts", shadowsWGSL(view, "test"), "testCutouts");
-  if (plan.resolve) add("resolve", resolveWGSL(view), "resolve");
+  // A joint provider gets the rays as they are. The resolve then only looks up the light of the probes.
+  if (plan.resolve && (!view.joint || view.screenProbes)) add("resolve", resolveWGSL(view), "resolve");
   if (plan.motion) add("reprojection", reprojectionWGSL(view), "reproject");
   if (plan.accumulate) {
-    add("shadow history", shadowHistoryWGSL(view), "accumulateShadows");
+    if (!view.joint) add("shadow history", shadowHistoryWGSL(view), "accumulateShadows");
     const diffuse = view.interleavedGI ? interleavedHistoryWGSL : view.screenProbes ? probeHistoryWGSL : diffuseHistoryWGSL;
-    if (view.interleavedGI || view.paths) add("diffuse history", diffuse(view), "accumulateDiffuse");
-    if (view.paths) add("reflection history", reflectionFilterWGSL(view), "accumulateReflections",
+    if (view.interleavedGI || view.screenProbes || (view.paths && !view.joint)) add("diffuse history", diffuse(view), "accumulateDiffuse");
+    if (view.paths && (view.screenProbes || !view.joint)) add("reflection history", reflectionFilterWGSL(view),
+      ...(view.joint ? [] : ["accumulateReflections"] as const),
       ...(view.reflectionDenoising ? ["filterReflections"] as const : view.screenProbes ? ["mixReflections"] as const : []));
     if (view.screenProbes) add("gloss history", glossHistoryWGSL(view), "accumulateGloss");
   }

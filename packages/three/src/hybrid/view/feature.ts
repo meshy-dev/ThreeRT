@@ -27,8 +27,6 @@ export interface FeatureScene {
   /** The camera can see sharp glass or water, and anything see-through that takes light. */
   glass: boolean;
   air: boolean;
-  /** A display provider denoises. */
-  joint: boolean;
   limits: GPUSupportedLimits;
   textures: { reserveGuides(count: number): boolean };
   /** Textures that the rays read besides those of the materials, and those that they write. */
@@ -46,8 +44,6 @@ export interface FeatureView {
   /** There is a denoiser with a history, and it is ours in this frame. */
   temporal: boolean;
   history: boolean;
-  /** A display provider denoises. */
-  joint: boolean;
   /** Rays that miss see the environment. */
   sky: boolean;
   width: number;

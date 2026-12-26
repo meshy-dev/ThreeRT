@@ -202,6 +202,11 @@ export class TemporalFilter {
     return this.accumulateLighting && !plan.joint;
   }
 
+  /** What the probes give is no light of single rays, so its history stays here, whoever denoises the rays. */
+  keepsProbes({ diffuse }: SignalSources) {
+    return this.accumulateLighting && diffuse === "probes";
+  }
+
   // After prepare(), the view sequence includes the current frame.
   // Radiance can restart without interrupting motion.
   get hasPreviousView() {
@@ -229,8 +234,9 @@ export class TemporalFilter {
     // A camera cut discards screen-space history. A recent, unchanged
     // world surface can still be valid when the camera turns back.
     // A provider that gives up has kept no light here to go on from.
-    const keeps = this.keepsLight(plan);
-    if (!keeps) this.releaseLight();
+    const keeps = this.keepsLight(plan), keepsProbes = this.keepsProbes(sources);
+    const diffuse = keeps || keepsProbes ? sources.diffuse : undefined;
+    if (!keeps) this.releaseLight([this.shadows, this.lightSlots, this.reflections]);
     if (keeps !== this.kept) this.historyFrames = 0;
     this.kept = keeps;
     if (this.motion.renewed || this.scene !== scene || this.camera !== camera || this.target !== target) this.reset();
@@ -262,9 +268,9 @@ export class TemporalFilter {
     }
     this.shadowLights = lights.length;
     params.occlusionHistory = share(occlusionAge, sources.occlusion);
-    params.diffuseAge = this.diffuse.begin(keeps ? sources.diffuse : undefined, restarts, limit);
+    params.diffuseAge = this.diffuse.begin(diffuse, restarts, limit);
     // The same probes light both, so the age of the diffuse light holds for the gloss.
-    this.gloss.begin(keeps ? sources.diffuse : undefined, restarts, limit);
+    this.gloss.begin(diffuse, restarts, limit);
     params.reflectionAge = this.reflections.begin(keeps ? sources.reflections : undefined, restarts, limit);
     // A radiance change doesn't invalidate geometric motion.
     const frame = this.frame++;
@@ -286,6 +292,7 @@ export class TemporalFilter {
     params.hasHistory = Number(this.historyFrames > 0);
     params.historyLimit = this.limit;
     params.accumulates = Number(keeps);
+    params.probesAccumulate = Number(keepsProbes);
     params.jitter.set(plan.jitter);
     this.previousJitter.toArray(params.previousJitter);
     this.previousJitter.set(...plan.jitter);
@@ -344,14 +351,18 @@ export class TemporalFilter {
   }
 
   /** Blends the light of this frame in the `targets` with that of the last ones, each signal on its own. The materials can
-   * have the light of the probes apart from the reflections, in `glossOut`. */
+   * have the light of the probes apart from the reflections, in `glossOut`. With a joint provider only the light of the
+   * probes has a history here. */
   accumulate(graph: RenderGraph, batch: Batch, resources: Resources, { last, surfaces, velocity, lightPast }: Reprojection,
     targets: readonly Handle<GPUTexture>[], outputs: readonly Handle<GPUTexture>[], glossOut?: Handle<GPUTexture>) {
     const { width, height } = outputs[0].resource!;
     const shared: Resources = { ...resources, velocity, lightPast, oldGuide: last };
-    const slots = resources.lightSlots as Handle<GPUTexture> | undefined, lastLightSlots = slots && this.lightSlots.last(graph, slots);
-    this.shadows.accumulate(graph, batch.accumulateShadows!, { ...shared, lastLightSlots }, targets[0], outputs[0]);
-    if (slots) this.lightSlots.keep(graph, slots);
+    const slots = resources.lightSlots as Handle<GPUTexture> | undefined;
+    if (batch.accumulateShadows) {
+      const lastLightSlots = slots && this.lightSlots.last(graph, slots);
+      this.shadows.accumulate(graph, batch.accumulateShadows, { ...shared, lastLightSlots }, targets[0], outputs[0]);
+      if (slots) this.lightSlots.keep(graph, slots);
+    }
     // The history of the diffuse light also keeps the errors of the reflections, which come first for that reason.
     const errors = graph.createTexture({ name: "reflection errors", width, height, format: "r32uint" });
     const gloss = batch.accumulateGloss && (glossOut ?? graph.createTexture({ name: "gloss", width, height, format: "rgba16float" }));
@@ -360,16 +371,19 @@ export class TemporalFilter {
       ...shared, diffuseIn: targets[1], specularIn: targets[2], glossIn: gloss, reflectionErrorOut: errors,
       previousDiffuse: this.diffuse.last(graph, outputs[1]),
     }, surfaces, outputs[2]);
+    else if (batch.mixReflections) graph.addDispatch(batch.mixReflections, {
+      ...shared, previousSpecular: targets[2], diffuseIn: targets[1], glossIn: gloss, specularOut: outputs[2],
+    }, Math.ceil(width / 8), Math.ceil(height / 8));
     if (batch.accumulateDiffuse)
       this.diffuse.accumulate(graph, batch.accumulateDiffuse, { ...shared, reflectionError: errors, glossIn: gloss }, targets[1], outputs[1]);
   }
 
   private get signals(): SignalHistory[] { return [this.shadows, this.lightSlots, this.diffuse, this.gloss, this.reflections]; }
 
-  private releaseLight() {
+  private releaseLight(signals = this.signals) {
     this.noisy?.destroy();
     this.noisy = undefined;
-    for (const signal of this.signals) signal.release();
+    for (const signal of signals) signal.release();
   }
 
   private texture({ width, height }: GPUTexture, format: GPUTextureFormat, usage: GPUTextureUsageFlags) {

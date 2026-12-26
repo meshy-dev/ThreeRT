@@ -3,6 +3,7 @@
 // they cannot run, the rays of each receiver do their work.
 import * as T from "three/webgpu";
 import { createHybridPass, type HybridOptions } from "@threert/three/hybrid";
+import { withCopyingProvider } from "./copying-provider.ts";
 
 declare const __threertGpuCanvas: HTMLCanvasElement;
 declare const __native: { sys: { exit(code: number): void } };
@@ -123,28 +124,15 @@ async function main() {
     variant.pass.dispose();
   }
 
-  // A provider that denoises takes the rays of each receiver at full rate, and
-  // the probes at half rate. The light has to be there either way, also when the
+  // A provider that denoises gets a ray for every pixel, whatever the scale
+  // asks for, and the light of the probes. That has to be there, also when the
   // provider gives up later. This one only copies the picture.
-  const { device } = renderer.backend as unknown as { device: GPUDevice & { createRayScene(): object } };
-  const create = device.createRayScene;
   for (const rayScale of [1, 0.5] as const) {
     let method = "dlss-rr";
-    const status = () => ({ method, reason: null, input: [target.width, target.height] });
-    device.createRayScene = () => Object.assign(create.call(device), {
-      prepareReconstruction: status,
-      reconstruct(color: GPUTexture, output: GPUTexture) {
-        const encoder = device.createCommandEncoder();
-        encoder.copyTextureToTexture({ texture: color }, { texture: output }, [target.width, target.height]);
-        device.queue.submit([encoder.finish()]);
-        return status();
-      },
-    });
-    const joint = setup(scene, { rayScale, denoiser: "dlss-rr", renderScale: 1 });
-    device.createRayScene = create;
+    const joint = withCopyingProvider(renderer, target, () => method, () => setup(scene, { rayScale, denoiser: "dlss-rr", renderScale: 1 }));
     await joint.draw(camera, 90);
     const { stats } = joint.pass;
-    check(stats.denoiser === "dlss-rr" && stats.screenProbes === (rayScale < 1), "no joint provider " + stats.reconstructionFallback);
+    check(stats.denoiser === "dlss-rr" && stats.screenProbes && stats.rayWidth === stats.renderWidth, "no joint provider " + stats.reconstructionFallback);
     near("joint " + rayScale, await read(box), lit, 0.1);
     method = "temporal";
     await joint.draw(camera, 3);
