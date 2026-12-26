@@ -4,12 +4,11 @@ import { depthTransform } from "./depth.ts";
 import { clamp, occlusionSamples, type HybridOptions } from "../settings/options.ts";
 import { array, f32, mat3x3f, mat4x4f, struct, u32, vec2f, vec3f, vec4f, vec4u, type View } from "../graph/struct.ts";
 import { Light } from "./light.ts";
-import { maskLayers } from "./shadow-channels.ts";
 
 export const regionCapacity = 16;
 export const volumeCapacity = 8;
-export const shadowLightCapacity = 11;
-export const shadowMaskLayers = maskLayers(shadowLightCapacity);
+/** Lights with a shadow at the camera. A byte holds the place of one, and its last value stands for none. */
+export const shadowLightCapacity = 255;
 export const emitterCapacity = 16;
 
 export const LocalMedium = struct("LocalMedium", {
@@ -46,8 +45,9 @@ export const ViewParams = struct("ViewParams", {
   /** How far the adaptive sampling saves rays. */
   rayBudgetLevel: u32,
   skyMoves: u32,
-  /** The most that the history may count, for every channel of the shadow mask. */
-  shadowHistory: array(vec4f, shadowMaskLayers),
+  /** The most that the history of its shadow may count, for each light, four by four. */
+  shadowHistory: array(vec4f, Math.ceil(shadowLightCapacity / 4)),
+  occlusionHistory: f32,
   /** How many frames of each light can add up by now. Zero without any, and above the limit it bounds nothing. */
   diffuseAge: f32,
   reflectionAge: f32,
@@ -62,8 +62,6 @@ export const ViewParams = struct("ViewParams", {
   meteredExposure: vec4u,
 
   lightCount: u32,
-  /** A bit for every light whose reach only its own nodes know. */
-  unknownReach: u32,
   shadowSamples: u32,
   occlusionSamples: u32,
   diffuseRays: u32,

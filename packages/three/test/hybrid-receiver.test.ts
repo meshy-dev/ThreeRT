@@ -234,7 +234,7 @@ test("unknown camera variants remain conservative and application hooks own the 
   assert.equal(reflectionInput(custom), "fallback");
   const m = new T.MeshStandardNodeMaterial();
   m.roughness = 0;
-  assert.equal(receiverRoughness(m), 0.045);
+  assert.equal(receiverRoughness(m), 0);
   assert.equal(reflectionInput(m), "scalar");
   m.roughnessNode = uniform(0.2);
   assert.equal(reflectionInput(m), "surface");

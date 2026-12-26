@@ -80,6 +80,8 @@ test("in a page, the HUD takes the fingers on what it painted, and the scene get
     await page.waitForTimeout(200);
     assert.deepEqual([await pixel(50, 40), await pixel(250, 40), await pixel(400, 300)], [[255, 0, 0], [0, 255, 0], [0, 0, 0]]);
 
+    assert.equal(await run("test.told"), true);
+
     // A press on the button is the HUD's from beginning to end, and both have the same state.
     await page.mouse.click(50, 40);
     assert.deepEqual(await take(), { log: [], moved: 0 });

@@ -161,7 +161,7 @@ export class CameraLighting {
     const lights = routed ? candidates : frame.lights;
     const poses = frame.velocity?.finish();
     const key = [
-      original.version, frame.environment, this.setup.media.cameraCount, variant.volumetricFog, frame.glass, frame.air, variant.colored, variant.extraShadows,
+      original.version, frame.environment, this.setup.media.cameraCount, variant.volumetricFog, frame.glass, frame.air, variant.colored, variant.lightSlots,
       variant.interleavedGI, variant.screenProbes, routed, poses?.id, frame.meshlets, frame.mixed, !!frame.specularAA, frame.directSpecular, ...lights.map(light => light.id),
     ].join();
     if (!this.contexts || original !== this.previous || this.key !== key) {
@@ -223,12 +223,12 @@ export class CameraLighting {
     };
     const direct = { radius: writer.finiteLightSpecular ? writer.lampRadius : undefined, visible: directSpecular, filter: aa };
     // The light list of a material is where its lighting can change as a whole.
-    const lists = !!aa || !directSpecular || !!loops || direct.radius !== undefined || frame.glass || frame.air || frame.environment || sparse;
+    const lists = !!aa || !directSpecular || !!loops || direct.radius !== undefined || frame.glass || frame.air || frame.environment || sparse || !!variant.lightSlots;
     const loop = loops && {
       of: (list: THREE.LightsNode) => loops.of(list),
       shadow: (b: Builder, slot: THREE.Node<"int">) => {
         if (!lights.length || !accepts(b)) return vec3(1);
-        const energy = slot.lessThan(int(0)).select(vec3(1), received(b, mask.ofSlot(slot, variant)));
+        const energy = slot.lessThan(int(0)).select(vec3(1), received(b, mask.ofPlace(slot, variant)));
         return receiver ? receiver.select(energy, vec3(1)) : energy;
       },
       solid: (b: Builder) => !receiver && accepts(b),
@@ -261,6 +261,7 @@ export class CameraLighting {
           const solid = traced(b);
           if (frame.environment && (pane || airy || (solid && (sparse || carries)))) skyTint.apply(b, given(b, pane || airy ? null : receiver));
           if (carries && (pane || airy || solid)) noteSky(b);
+          if (variant.lightSlots && b.object.receiveShadow) mask.readSlots(b);
           // Comparing a shadow map needs uniform control flow.
           const list = directLights(b, node, { ...direct, loop: loop && !rasterShadows() ? loop : undefined });
           // The new list is final. Looked up in its turn, it would change the same material once more.
@@ -284,7 +285,7 @@ export class CameraLighting {
           const fallback = () => rasterShadows() ? node as THREE.Node<"vec3"> : vec3(1);
           if (i < 0 || !accepts(b)) return fallback();
           const slot = slots?.[i];
-          let energy = received(b, slot ? mask.ofSlot(slot, variant) : mask.ofLight(i, variant));
+          let energy = received(b, slot ? mask.ofPlace(slot, variant) : mask.ofLight(i, variant));
           if (!slot && !receiver) return energy;
           const map = fallback();
           if (slot) {

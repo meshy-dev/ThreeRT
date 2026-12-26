@@ -54,6 +54,8 @@ export async function buildWeb(project: string, m: AppManifest, opts: { out?: st
       loader: Object.fromEntries(FILES.map(ext => [ext, "file"])), assetNames: "_imports/[name]-[hash]",
       define: { "process.env.NODE_ENV": opts.release ? '"production"' : '"development"', "__THREERT__": "false" },
       nodePaths: FALLBACK, plugins, absWorkingDir: project,
+      // Before the game runs: `start()` of @threert/three/start tells it by this name that its HUD is there.
+      ...plugins.length ? { banner: { js: "globalThis.__threertGame = [];" } } : {},
     });
   } catch (e) { throw new Error(formatErrors(e)); }
   const html = page ? readFileSync(resolve(project, page), "utf8") : blankPage(m.name), script = '<script type="module" src="game.js"></script>\n';

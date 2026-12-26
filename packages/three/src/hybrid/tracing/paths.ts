@@ -103,7 +103,7 @@ fn mapOffset(slot: f32, uv: vec2f, transform: bool, level: f32, offset: vec2f) -
 }
 
 /** The tables of the materials, for whatever a ray hits. */
-export const tablesWGSL = (textures: number, packed: boolean, cubes: number, fields: number, uv: boolean, groups: boolean, extra: boolean, channels: boolean) => /* wgsl */ `
+export const tablesWGSL = (textures: number, packed: boolean, cubes: number, fieldLevels: readonly number[], uv: boolean, groups: boolean, extra: boolean, channels: boolean) => /* wgsl */ `
 ${hitRowsWGSL(groups)}
 struct Material { mp: array<vec4f,8>, mt: array<vec4f,2>, detail: vec4f, attenuation: vec4f, coverage: vec4f, coat: vec4f, ${physicalFields}, spill: vec4f }
 ${uv ? "@group(0) var<storage, read> corners: array<vec4u>;" : ""}
@@ -113,7 +113,7 @@ ${extra ? attributesWGSL : ""}
 ${channels ? channelsWGSL : "fn setChannels(row: MaterialRow, tri: u32, b: vec2f) {}"}
 ${mapsWGSL(textures, packed, channels)}
 ${cubeWGSL(cubes)}
-${fieldsWGSL(fields)}
+${fieldsWGSL(fieldLevels)}
 fn mapLevel(slot: f32, uv: vec2f, transform: bool, level: f32) -> vec4f { return mapOffset(slot,uv,transform,level,vec2f(0)); }
 fn mapAt(slot: f32, uv: vec2f, transform: bool) -> vec4f { return mapLevel(slot, uv, transform, 0.0); }
 `;

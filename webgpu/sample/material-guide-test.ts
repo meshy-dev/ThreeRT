@@ -30,13 +30,13 @@ async function main() {
   renderer.setMRT(layout.mrt);
   renderer.setRenderTarget(target);
   const read = device.createBuffer({ size: 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-  async function pixel(m: T.Material, eligible = true) {
+  async function pixel(m: T.Material, eligible = true, name: "materialAlbedo" | "reflectionSurface" = "materialAlbedo") {
     const materials = new Set(eligible ? [m] : []);
     normals.begin(layout, { albedoSurfaces: materials, reflectionSurfaces: materials });
     plane.material = normals.get(m, geo, false);
     renderer.render(scene, camera);
     const encoder = device.createCommandEncoder();
-    const texture = backend.get(target.materialAlbedo!).texture;
+    const texture = backend.get(target[name]!).texture;
     encoder.copyTextureToBuffer({ texture, origin: [8, 8] }, { buffer: read }, [1, 1]);
     device.queue.submit([encoder.finish()]);
     await read.mapAsync(GPUMapMode.READ);
@@ -70,6 +70,24 @@ async function main() {
   if (half.slice(0, 3).some(v => Math.abs(v - 222) > 2)) throw Error("partial clearcoat " + half);
   const missing = await pixel(painted, false);
   if (missing.some(Boolean)) throw Error("stale guide " + missing);
+  // Three.js draws nothing smoother than 0.045. The rays follow the width that a material and its coat have.
+  const shades = new T.DataTexture(new Uint8Array([255, 128, 255, 255]), 1, 1);
+  shades.needsUpdate = true;
+  const varnish = { roughness: 1, clearcoat: 1 };
+  for (const [m, width] of [
+    [new T.MeshPhysicalMaterial({ roughness: 0 }), 0],
+    [new T.MeshPhysicalMaterial({ roughness: 0.04, roughnessMap: shades }), 0.04 * 128 / 255],
+    [Object.assign(new T.MeshStandardNodeMaterial(), { roughnessNode: float(0.03) }), 0.03],
+    [new T.MeshPhysicalMaterial({ roughness: 0.3 }), 0.3],
+    [new T.MeshPhysicalMaterial(varnish), 0],
+    [new T.MeshPhysicalMaterial({ ...varnish, clearcoatRoughness: 0.04, clearcoatRoughnessMap: shades }), 0.04 * 128 / 255],
+    [Object.assign(new T.MeshPhysicalNodeMaterial(varnish), { clearcoatRoughnessNode: float(0.03) }), 0.03],
+    [new T.MeshPhysicalMaterial({ ...varnish, clearcoatRoughness: 0.3 }), 0.3],
+  ] as const) {
+    const bytes = await pixel(m, true, "reflectionSurface");
+    const found = T.DataUtils.fromHalfFloat(bytes[4] | bytes[5] << 8);
+    if (Math.abs(found - width) > 3e-4) throw Error(`a lobe of ${width} came as ${found}`);
+  }
   console.log("material guide checks passed", JSON.stringify({ p, q, black, coat, half, missing }));
   __native.sys.exit(0);
 }

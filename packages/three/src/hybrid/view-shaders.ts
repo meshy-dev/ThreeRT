@@ -5,6 +5,7 @@ import { glossHistoryWGSL, probeHistoryWGSL } from "./lighting/probes.ts";
 import { resolveWGSL } from "./lighting/ray-resolve.ts";
 import { diffuseHistoryWGSL, receiverRaysWGSL } from "./lighting/receiver-rays.ts";
 import { reflectionFilterWGSL } from "./lighting/reflection-filter.ts";
+import { lightSlotsWGSL } from "./lighting/shadow-slots.ts";
 import { shadowHistoryWGSL, shadowsWGSL } from "./lighting/shadows.ts";
 import { reprojectionWGSL } from "./lighting/temporal.ts";
 import { type EffectShader, type Entry, hitEntries, passLabels, type ViewProgram } from "./view/program.ts";
@@ -16,6 +17,7 @@ export function viewShaders(view: ViewProgram, plan: Pick<ReturnType<typeof plan
   const add = (label: string, code: string, ...entries: Entry[]) => {
     shaders.push({ label, code, passes: Object.fromEntries(entries.map(name => [name, passLabels[name]])) });
   };
+  if (view.lightSlots) add("light slots", lightSlotsWGSL(view), "pickLights");
   if (view.occlusion) add("occlusion", occlusionWGSL(view), "traceOcclusion");
   add("shadows", shadowsWGSL(view, view.cutoutPass ? "find" : undefined), "traceShadows");
   if (view.cutoutPass) add("cutouts", shadowsWGSL(view, "test"), "testCutouts");

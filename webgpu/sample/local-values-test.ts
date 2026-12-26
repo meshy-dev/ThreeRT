@@ -127,6 +127,12 @@ const cells: [make: (m: T.Material) => T.Object3D, written: () => Slots, direct:
     () => ({ colorNode: vec3(uv(), 0.4), positionNode: lift(texture(map, uv()).level(0).offset(ivec2(2, 1)).x) }),
     () => ({ colorNode: vec3(uv(), 0.4), positionNode: lift(texture(map, uv().add(vec2(2 / 8, 1 / 8))).level(0).x) }),
   ],
+  // The offset is in texels of the last level, if there is none with that number.
+  [
+    card,
+    () => ({ colorNode: texture3D(field, vec3(uv(), 0.4)).level(2).offset(ivec3(1, 0, 1)).rgb }),
+    () => ({ colorNode: texture3D(field, vec3(uv(), 0.4).add(vec3(1 / 4, 0, 1 / 4))).rgb }),
+  ],
 ];
 
 async function main() {

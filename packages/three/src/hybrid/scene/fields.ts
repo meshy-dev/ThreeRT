@@ -15,8 +15,10 @@ export class FieldTextures {
   private samplers=new Map<string,GPUSampler>();
   private entries:{gpu:GPUTexture; sampler:GPUSampler}[]=[];
   private bound:{gpu:GPUTexture; sampler:GPUSampler}[]=[];
+  /** The number of mip levels of each. */
+  readonly levels:number[]=[];
   get count(){return this.entries.length}
-  begin(){this.entries.length=0}
+  begin(){this.entries.length=this.levels.length=0}
   add(device:GPUDevice,t:Field,gpu:GPUTexture) {
     const nearest=t.minFilter===T.NearestFilter || t.minFilter===T.NearestMipmapLinearFilter ||
       t.minFilter===T.NearestMipmapNearestFilter;
@@ -33,6 +35,7 @@ export class FieldTextures {
     }
     const slot=-first-this.count;
     this.entries.push({gpu,sampler});
+    this.levels.push(gpu.mipLevelCount ?? 1);
     return slot;
   }
   changed() {
@@ -48,18 +51,20 @@ export class FieldTextures {
   }
   dispose() {
     this.samplers.clear();
-    this.entries.length=this.bound.length=0;
+    this.entries.length=this.bound.length=this.levels.length=0;
   }
 }
 
-export function fieldsWGSL(count:number) {
-  const indices=Array.from({length:count},(_,i)=>i);
+/** For textures with so many levels each. They are constants here, because NVIDIA's compiler for Vulkan (driver 616.56)
+ * crashes on `textureNumLevels` of a 3D texture in the program of a hit. */
+export function fieldsWGSL(levels:readonly number[]) {
+  const indices=levels.map((_,i)=>i);
   return /* wgsl */ `
 ${indices.map(i=>`@group(0) var fieldMap${i}: texture_3d<f32>;
 @group(0) var fieldSampler${i}: sampler;`).join("\n")}
 fn fieldSize(slot:f32, level:u32) -> vec3u {
   switch u32(-slot) {
-    ${indices.map(i=>`case ${first+i}u: {return textureDimensions(fieldMap${i},min(level,textureNumLevels(fieldMap${i})-1u));}`).join("\n")}
+    ${indices.map(i=>`case ${first+i}u: {return textureDimensions(fieldMap${i},min(level,${levels[i]!-1}u));}`).join("\n")}
     default: {return vec3u(1);}
   }
 }
