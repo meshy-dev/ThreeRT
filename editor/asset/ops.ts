@@ -3,7 +3,7 @@
 //
 // Amounts are shares (0 to 1) of the object's own size, so the same number means the same thing for a pebble and a
 // cliff. "Top" is the top as the player sees it: Body.orient has turned the points before an operation runs.
-import { hexToLinear, NO_POINT, type Body, type Limb, type Part, type Vec3 } from "./model.ts";
+import { covering, hexToLinear, NO_POINT, type Body, type Limb, type Part, type Vec3 } from "./model.ts";
 import { partsIn, rehung } from "./parts.ts";
 
 export type Where = "all" | "top" | "sides" | "bottom" | "click";
@@ -188,16 +188,18 @@ function repaint(job: Job, limb: Limb, weight: Float64Array, colour: (now: Vec3,
   body.paint(limb, coat => {
     const base = coat.look.color, want = new Float64Array(count * 3), most: Vec3 = [0, 0, 0], c = coat.color, was = coat.paint;
     // The paint's own share of what is wanted. The rest is the old colour, as far as it is still there.
-    const own = fresh || was ? new Float64Array(count * 3) : undefined;
+    const own = fresh || was ? new Float64Array(count * 3) : undefined, covers = was && covering(was, c);
     for (let v = 0; v < count; v++) {
       if (point[v] === NO_POINT) continue;
       const now: Vec3 = c ? [base[0] * c[v * 4], base[1] * c[v * 4 + 1], base[2] * c[v * 4 + 2]] : base;
       const w = amount[v], next = w > 0 ? colour(now, w, point[v]) : now;
+      // Red paint has no green, and black nothing at all. What a lighter one gains there is paint as well.
+      const cover = !covers ? 0 : now.some(n => n > 0) ? covers[v] : 1;
       for (let k = 0; k < 3; k++) {
         want[v * 3 + k] = clamp(next[k]);
         most[k] = Math.max(most[k], want[v * 3 + k]);
-        const share = was && now[k] ? base[k] * was[v * 3 + k] : 0;
-        if (own) own[v * 3 + k] = fresh ? clamp(want[v * 3 + k] - (now[k] - share) * (1 - w * fresh)) : share && share * want[v * 3 + k] / now[k];
+        const share = was && now[k] ? base[k] * was[v * 3 + k] : 0, more = want[v * 3 + k] - now[k];
+        if (own) own[v * 3 + k] = fresh ? clamp(next[k] - (now[k] - share) * (1 - w * fresh)) : share + more * (more > 0 ? cover : share && share / now[k]);
       }
     }
     // Vertex 0 can belong to another part that shares the list.

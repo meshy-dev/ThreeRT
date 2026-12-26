@@ -21,8 +21,6 @@ export function click(m: Model): Place {
   const facing = normalize(turn(p.toAsset, [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]));
   return { at, facing, up: [0, 1, 0], right: [1, 0, 0], away: [0, 0, -1] };
 }
-/** How much of the colour of each vertex is paint that covers a picture, from 0 to 1. */
-export const covers = ({ paint, color }: Part) => paint && Array.from({ length: paint.length / 3 }, (_, v) => Math.max(...[0, 1, 2].map(k => { const all = color ? color[v * 4 + k] : 1; return all && paint[v * 3 + k] / all; })));
 export const raw = (a?: Float32Array | Uint32Array) => a ? Buffer.from(a.buffer, a.byteOffset, a.byteLength) : Buffer.alloc(0);
 /** Whether two models are the same, bit for bit. */
 const same = (a: Model, b: Model) => a.parts.every((p, i) => { const q = b.parts[i]; return p === q || (["position", "normal", "color", "index"] as const).every(k => raw(p[k]).equals(raw(q[k]))) && JSON.stringify(p.look) === JSON.stringify(q.look); });

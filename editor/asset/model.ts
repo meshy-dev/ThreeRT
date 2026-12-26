@@ -121,6 +121,12 @@ export function hexToLinear(hex: string): Vec3 {
   const n = parseInt(hex.slice(1), 16);
   return [toLinear[n >> 16 & 255], toLinear[n >> 8 & 255], toLinear[n & 255]];
 }
+/** How much of the colour of each vertex is paint, from 0 to 1. */
+export const covering = (paint: Float32Array, color?: Float32Array, size = 4): Float32Array => Float32Array.from({ length: paint.length / 3 }, (_, v) => {
+  let most = 0;
+  for (let k = 0; k < 3; k++) { const all = color ? color[v * size + k] : 1; if (all > 0) most = Math.max(most, paint[v * 3 + k] / all); }
+  return Math.min(1, most);
+});
 export function linearToHex(c: ArrayLike<number>): string {
   const byte = (v: number) => Math.round(255 * Math.min(1, Math.max(0, v <= 0.0031308 ? v * 12.92 : 1.055 * Math.pow(v, 1 / 2.4) - 0.055)));
   return "#" + [c[0], c[1], c[2]].map(v => byte(v).toString(16).padStart(2, "0")).join("");

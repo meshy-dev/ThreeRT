@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import sharp from "sharp";
 import { GlbWriter, readGLB, type GltfMaterial } from "../asset/glb.ts";
-import { PAINT, hexToLinear, linearToHex, loadModel, saveModel, type Part } from "../asset/model.ts";
+import { PAINT, covering, hexToLinear, linearToHex, loadModel, saveModel, type Part } from "../asset/model.ts";
 import { pictureIn, sameBytes, type Picture } from "../asset/pictures.ts";
 import { applyPlan, evaluate, type Plan } from "../asset/plan.ts";
 import { plainColours } from "../tool/colours.ts";
-import { bytesOf, checks, covers, dressed, partsOf } from "./samples.ts";
+import { bytesOf, checks, dressed, partsOf } from "./samples.ts";
 
 const crate = bytesOf("crate"), GREEN = checks([40, 160, 60], [25, 110, 40]);
 const painted = (bytes: Uint8Array, add: Plan["add"]) => { const source = loadModel(bytes), m = evaluate(source, applyPlan([], { add }, partsOf(source))).model; return saveModel(bytes, source, m); };
@@ -52,7 +52,7 @@ test("red paint on a green picture is red in every program, and the grain is sti
 
 test("paint on a side of an object goes to its places on the picture, however that repeats and is shifted", async () => {
   for (const [how, extra] of Object.entries({ plain: {}, clamped: { sampler: { wrapS: 33071, wrapT: 33071 } }, mirrored: { sampler: { wrapS: 33648, wrapT: 33648 } }, shifted: { extensions: { KHR_texture_transform: { offset: [0.3, -0.2], scale: [0.5, 0.5] } } } })) {
-    const whole = pictured({ Lid: { color: { bytes: GREEN, ...extra } } }), file = painted(whole, [{ op: "recolor", color: "#d02020", where: "top", part: "Lid" }]), full = covers(part(file, "Lid"))!, { bytes } = await plainColours(file), p = part(file, "Lid"), now = await seen(bytes, "Lid");
+    const whole = pictured({ Lid: { color: { bytes: GREEN, ...extra } } }), file = painted(whole, [{ op: "recolor", color: "#d02020", where: "top", part: "Lid" }]), p = part(file, "Lid"), full = covering(p.paint!, p.color), { bytes } = await plainColours(file), now = await seen(bytes, "Lid");
     // The triangles that the paint covers, those that it does not touch, and those between.
     const of = now.map((c, t) => ({ ...c, full: [0, 1, 2].reduce((s, k) => s + full[p.index[t * 3 + k]], 0) / 3 })), on = of.filter(c => c.full > 0.99), off = of.filter(c => c.full < 0.01);
     assert.ok(on.length && off.length, how);
@@ -63,7 +63,7 @@ test("paint on a side of an object goes to its places on the picture, however th
 test("between the paint and a dark picture there is no light seam", async () => {
   const dark = pictured({ Lid: { color: checks([60, 50, 45], [50, 42, 38]) }, Box: { color: checks([60, 50, 45], [50, 42, 38]) } }), file = painted(dark, [{ op: "cover", with: "moss", amount: 0.5 }]), { bytes } = await plainColours(file);
   for (const name of ["Lid", "Box"]) {
-    const p = part(file, name), all = covers(p)!, of = (await seen(bytes, name)).map(({ hex }, t) => ({ light: Math.max(...channels(hex)), full: [0, 1, 2].map(k => all[p.index[t * 3 + k]]) })), most = Math.max(...of.filter(c => c.full.every(v => v > 0.99)).map(c => c.light)), between = of.filter(c => c.full.some(v => v > 0.1 && v < 0.9));
+    const p = part(file, name), all = covering(p.paint!, p.color), of = (await seen(bytes, name)).map(({ hex }, t) => ({ light: Math.max(...channels(hex)), full: [0, 1, 2].map(k => all[p.index[t * 3 + k]]) })), most = Math.max(...of.filter(c => c.full.every(v => v > 0.99)).map(c => c.light)), between = of.filter(c => c.full.some(v => v > 0.1 && v < 0.9));
     assert.ok(between.length > 10 && most > 100, `${between.length} ${most}`);
     for (const c of between) assert.ok(c.light <= most + 2, `${c.light} beside paint of ${most}`);
   }

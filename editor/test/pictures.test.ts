@@ -3,13 +3,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import sharp from "sharp";
 import { GlbWriter, readGLB, type Gltf, type GltfMaterial } from "../asset/glb.ts";
-import { loadModel, saveModel, type Model, type Part } from "../asset/model.ts";
+import { covering, loadModel, saveModel, type Model, type Part } from "../asset/model.ts";
 import { addParts, partsIn } from "../asset/parts.ts";
 import { allPictures, pictureAt, pictureIn, sameBytes, slots, type Picture, type Slot } from "../asset/pictures.ts";
 import { applyPlan, evaluate, withParts, type Plan } from "../asset/plan.ts";
 import { takeParts } from "../asset/take.ts";
 import { likeness } from "../tool/likeness.ts";
-import { bytesOf, checks, covers, dressed, elsewhere, partsOf, roofed, type Paint } from "./samples.ts";
+import { bytesOf, checks, dressed, elsewhere, partsOf, roofed, type Paint } from "./samples.ts";
 
 const crate = bytesOf("crate"), part = (m: Model, name: string) => m.parts.find(p => p.name === name)!;
 const red = checks([220, 30, 30], [120, 10, 10]), blue = checks([30, 60, 220], [10, 20, 120]), bumps = checks([128, 128, 255], [148, 128, 240]);
@@ -124,8 +124,8 @@ test("a picture on a part that was only coloured before looks as it does in the 
     assert.ok(sameBytes((has(part(model, "Lid"), "color") as Picture).bytes, blue));
   }
   // Without a picture there or here, paint goes on covering the colours that a game gives to its instances.
-  const all = covers(part(taken(crate, elsewhere(crate, p => ({ look: { ...p.look, color: [0.1, 0.6, 0.1] } })), { add }).model, "Lid"));
-  assert.ok(all?.every(v => v === 1));
+  const { paint, color } = part(taken(crate, elsewhere(crate, p => ({ look: { ...p.look, color: [0.1, 0.6, 0.1] } })), { add }).model, "Lid");
+  assert.ok(paint && covering(paint, color).every(v => v === 1));
   // With its red left on it, the picture is tinted red there and here.
   const source = loadModel(crate), red = saveModel(crate, source, evaluate(source, applyPlan([], { add }, partsOf(source))).model), lid = part(taken(crate, dressed(red, { Lid: { color: blue } }), { add }).model, "Lid");
   assert.deepEqual([lid.look.color, lid.paint], [[1, 0, 0], undefined]);

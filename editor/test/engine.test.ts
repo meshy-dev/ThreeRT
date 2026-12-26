@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { partFacts } from "../asset/describe.ts";
 import { GlbWriter, readGLB, writeGLB, type Glb } from "../asset/glb.ts";
-import { Body, loadModel, saveModel, type Model, type Vec3 } from "../asset/model.ts";
+import { Body, covering, loadModel, saveModel, type Model, type Vec3 } from "../asset/model.ts";
 import { OPERATIONS } from "../asset/ops.ts";
 import { applyPlan, evaluate, measureChange, PlanError, slidersFor, type Place, type Plan, type Step } from "../asset/plan.ts";
-import { bytesOf, click, NAMES, covers, partsOf, raw, run } from "./samples.ts";
+import { bytesOf, click, NAMES, partsOf, raw, run } from "./samples.ts";
 
 test("an edited file keeps everything the edit does not mention", () => {
   const jobs: [string, Plan, string[]][] = [
@@ -445,11 +445,28 @@ test("every part has a name of its own, and the exact name wins", () => {
   }
 });
 
+test("paint on a picture stays paint in later steps", () => {
+  const glb = readGLB(bytesOf("crate"));
+  for (const m of glb.json.materials!) { (m.pbrMetallicRoughness ??= {}).baseColorTexture = { index: 0 }; m.pbrMetallicRoughness.baseColorFactor = [1, 1, 1, 1]; }
+  const source = loadModel(writeGLB(glb)), list = (steps: Plan["add"], from = source) => evaluate(from, applyPlan([], { add: steps }, partsOf(from), {})).model.parts[0];
+  /** The share of each channel at the first corner that is the picture's own hue, and the paint there. */
+  const none = [0, 0, 0], left = ({ paint, color, look }: Model["parts"][number]) => [0, 1, 2].map(k => +(look.color[k] * ((color ? color[k] : 1) - paint![k])).toFixed(6)), over = ({ paint, look }: Model["parts"][number]) => [0, 1, 2].map(k => look.color[k] * paint![k]);
+  for (const color of ["#ff0000", "#0000ff", "#000000"]) for (const change of [{ op: "shade", lightness: 0.5 }, { op: "shade", colorfulness: -1 }]) {
+    const p = list([{ op: "recolor", color }, change]);
+    assert.deepEqual(left(p), none, `${color}, ${JSON.stringify(change)}`);
+    const bare = list([{ op: "recolor", color }, change], loadModel(bytesOf("crate")));
+    over(p).forEach((v, k) => near(v, bare.look.color[k] * (bare.color?.[k] ?? 1), 1e-6, "as on an object without a picture"));
+  }
+  // A material that is lighter than white, as things that shine by themselves often are.
+  const bright: Model = { ...source, parts: source.parts.map(p => ({ ...p, look: { ...p.look, color: [1.5, 1.5, 1.5] as [number, number, number] } })) };
+  near(over(list([{ op: "recolor", color: "#ff0000", amount: 0.5 }], bright))[0], 0.5, 1e-6, "half of the paint is there");
+});
+
 test("a new colour says where a picture's own hue gives way to it", () => {
   const glb = readGLB(bytesOf("crate"));
   for (const m of glb.json.materials!) (m.pbrMetallicRoughness ??= {}).baseColorTexture = { index: 0 };
   const source = writeGLB(glb), edited = (add: Plan["add"]) => { const before = loadModel(source); return { before, after: evaluate(before, applyPlan([], { add }, partsOf(before), {})).model }; };
-  const shares = (m: Model) => m.parts.map(p => { const all = covers(p); return all && [Math.min(...all), Math.max(...all)]; });
+  const shares = (m: Model) => m.parts.map(p => { const all = p.paint && covering(p.paint, p.color); return all && [Math.min(...all), Math.max(...all)]; });
   assert.ok(shares(edited([{ op: "shade", lightness: -0.4 }]).after).every(f => !f), "a darker picture keeps its hue");
   // Half blue: half of the paint, and the other half of the colour goes on tinting the picture.
   for (const { paint, look } of edited([{ op: "recolor", color: "#0000ff", amount: 0.5 }]).after.parts) for (const [i, v] of paint!.entries()) near(v * look.color[i % 3], i % 3 === 2 ? 0.5 : 0, 1e-6, "half");
