@@ -1,16 +1,15 @@
 // The editor's paint as colours that every program shows.
 //
-// Paint takes the hue of a picture away and leaves its light and dark, so the grain of the wood still shows. How much of a
-// colour is paint is in an attribute of its own (PAINT), which no other program reads: there it is all multiplied with the
-// picture, and red paint on a green one comes out nearly black. Here the paint goes into the picture itself, if each place of
-// the surface has a place of its own there. A picture that is only a palette, where many places share one colour, is left
-// out, and the colours go on the corners. Each way is compared with what is to be seen, all over the surface, and the closest
-// one is taken. A part that none of them is close enough for is named.
+// Paint takes the hue of a picture away and leaves its light and dark, so the grain of the wood still shows. A file has no
+// word for that: a colour is multiplied with the picture there, and red paint on a green one comes out nearly black. So the
+// paint goes into the picture itself, if each place of the surface has a place of its own there. A picture that is only a
+// palette, where many places share one colour, is left out, and the colours go on the corners. Each way is compared with what
+// is to be seen, all over the surface, and the closest one is taken. A part that none of them is close enough for is named.
 import { GlbWriter, readAccessor, readFloats, readGLB, type Glb, type GltfMaterial, type GltfPrimitive } from "../asset/glb.ts";
-import { PAINT, toLinear } from "../asset/model.ts";
+import { toLinear, type Model } from "../asset/model.ts";
 import { pictureIn, putPicture, type Picture } from "../asset/pictures.ts";
 
-/** Paint makes a light spot at most this much lighter than itself, as the live edit does. */
+/** Paint makes a light spot at most this much lighter than itself. */
 const TOP = 1.6;
 /** How far a colour may be off, of 255. More than that is seen, and `SHARE` of a surface may have it. Of what has more, only
  *  more than `MUCH` is worth a word. */
@@ -29,20 +28,23 @@ const light = (r: number, g: number, b: number) => 0.2126 * r + 0.7152 * g + 0.0
 const STEPS = 65535, toByte = Uint8Array.from({ length: STEPS + 1 }, (_, i) => { const v = i / STEPS; return Math.round(255 * (v <= 0.0031308 ? v * 12.92 : 1.055 * v ** (1 / 2.4) - 0.055)); });
 const byte = (v: number) => toByte[v >= 1 ? STEPS : v > 0 ? Math.round(v * STEPS) : 0];
 
-/** Writes the paint of an exported file so that every program shows it. `left`: what it could not be done for, and why. */
-export async function plainColours(file: Uint8Array): Promise<{ bytes: Uint8Array; left: string[] }> {
+/** Gives the file of a model its paint so that every program shows it. `left`: what it could not be done for, and why. */
+export async function plainColours(file: Uint8Array, model: Model): Promise<{ bytes: Uint8Array; left: string[] }> {
+  const coats = model.parts.filter(p => p.paint && p.look.textured);
+  if (!coats.length) return { bytes: file, left: [] };
   const glb = readGLB(file), w = new GlbWriter(glb), { json } = w, left: string[] = [], given: Parameters<typeof putPicture>[4] = [], pixels = new Map<Uint8Array, Promise<Pixels | undefined>>();
   const prims = (json.meshes ?? []).flatMap((mesh, i) => mesh.primitives.map(prim => ({ prim, name: json.nodes?.find(n => n.mesh === i)?.name || mesh.name || "Part" })));
-  for (const material of new Set(prims.filter(({ prim }) => prim.attributes[PAINT] !== undefined).map(({ prim }) => prim.material))) {
+  const paint = new Map(coats.map(p => [json.meshes![json.nodes![p.node].mesh!].primitives[p.primitive], p.paint!] as const));
+  for (const material of new Set(prims.filter(({ prim }) => paint.has(prim)).map(({ prim }) => prim.material))) {
     const wear = prims.filter(({ prim }) => prim.material === material), own = json.materials?.[material ?? -1], picture = pictureIn(glb, material ?? -1);
     // Without a picture the colours of the corners say it all.
-    if (!own || !picture) { for (const { prim } of wear) delete prim.attributes[PAINT]; continue; }
-    const painted = wear.filter(({ prim }) => prim.attributes[PAINT] !== undefined), keep = (why: string) => { for (const n of new Set(painted.map(p => p.name))) left.push(`${n}: ${why}. Other programs show its new colour as a tint of the picture`); };
+    if (!own || !picture) continue;
+    const painted = wear.filter(({ prim }) => paint.has(prim)), keep = (why: string) => { for (const n of new Set(painted.map(p => p.name))) left.push(`${n}: ${why}. Other programs show its new colour as a tint of the picture`); };
     if (typeof picture === "string") { keep(`its picture ${picture}`); continue; }
     if (!pixels.has(picture.bytes)) pixels.set(picture.bytes, decode(picture.bytes));
     const seen = await pixels.get(picture.bytes)!;
     if (!seen) { keep("its picture can't be read"); continue; }
-    const uses = wear.map(p => useOf(glb, own, picture, seen, p)), all = uses.filter(u => u !== undefined), mine = all.filter(u => u.painted);
+    const uses = wear.map(p => useOf(glb, own, picture, seen, p, paint.get(p.prim))), all = uses.filter(u => u !== undefined), mine = all.filter(u => u.painted);
     if (mine.length < painted.length) { keep("its places on the picture can't be read"); continue; }
     const dressed = new Map<Use, Dress>(), put = (some: Use[], dress?: Dress) => { if (!dress || some.some(u => dress.off.get(u)! > SHARE)) return dress; for (const u of some) dressed.set(u, dress); };
     // One picture for all that have it. Else one for those with paint, and the others keep theirs.
@@ -66,7 +68,7 @@ export async function plainColours(file: Uint8Array): Promise<{ bytes: Uint8Arra
       if (!whole) json.materials!.push(m);
       for (const u of some) {
         const { attributes } = u.prim, corners = dress.corners?.get(u), count = u.coat.length / 6;
-        delete attributes[PAINT]; delete attributes.COLOR_0;
+        delete attributes.COLOR_0;
         if (corners || u.alpha) attributes.COLOR_0 = w.add(Float32Array.from({ length: count * 4 }, (_, i) => i % 4 === 3 ? u.alpha?.[i >> 2] ?? 1 : corners ? corners[(i >> 2) * 3 + i % 4] : 1), "VEC4", { target: 34962 });
         if (!whole) u.prim.material = json.materials!.length - 1;
       }
@@ -92,19 +94,19 @@ async function encode(data: Uint8Array, { width, height, opaque }: Pixels, type:
 }
 
 /** Undefined: it can't be told which places of the picture are on it. */
-function useOf(glb: Glb, own: GltfMaterial, { info, sampler }: Picture, seen: Pixels, { prim, name }: { prim: GltfPrimitive; name: string }): Use | undefined {
+function useOf(glb: Glb, own: GltfMaterial, { info, sampler }: Picture, seen: Pixels, { prim, name }: { prim: GltfPrimitive; name: string }, over?: Float32Array): Use | undefined {
   const { attributes: a, extensions } = prim, shift = info.extensions?.KHR_texture_transform, places = a[`TEXCOORD_${shift?.texCoord ?? info.texCoord ?? 0}`];
   if ((prim.mode ?? 4) !== 4 || extensions?.KHR_draco_mesh_compression || places === undefined || shift?.rotation) return;
   try {
     const at = readFloats(glb, a.POSITION).array, count = at.length / 3, uv = readFloats(glb, places).array.slice(), index = prim.indices === undefined ? Uint32Array.from({ length: count }, (_, i) => i) : readAccessor(glb, prim.indices).array;
     for (let i = 0; i < uv.length; i++) uv[i] = uv[i] * (shift?.scale?.[i & 1] ?? 1) + (shift?.offset?.[i & 1] ?? 0);
-    const color = a.COLOR_0 === undefined ? undefined : readFloats(glb, a.COLOR_0), base = own.pbrMetallicRoughness?.baseColorFactor ?? [1, 1, 1], painted = a[PAINT] !== undefined;
-    const over = painted ? readFloats(glb, a[PAINT]).array : undefined, coat = new Float32Array(count * 6), alpha = color?.size === 4 ? Float32Array.from({ length: count }, (_, i) => color.array[i * 4 + 3]) : undefined;
+    const color = a.COLOR_0 === undefined ? undefined : readFloats(glb, a.COLOR_0), base = own.pbrMetallicRoughness?.baseColorFactor ?? [1, 1, 1];
+    const coat = new Float32Array(count * 6), alpha = color?.size === 4 ? Float32Array.from({ length: count }, (_, i) => color.array[i * 4 + 3]) : undefined;
     for (let i = 0; i < count; i++) for (let k = 0; k < 3; k++) {
       const all = color ? color.array[i * color.size + k] : 1, share = over ? Math.min(all, over[i * 3 + k]) : 0;
       coat[i * 6 + k] = base[k] * (all - share); coat[i * 6 + 3 + k] = base[k] * share;
     }
-    const use: Use = { name, prim, index, at, uv, coat, ...(alpha?.some(v => v < 1) ? { alpha } : {}), painted, gain: 1 }, texel = texels(sampler, seen);
+    const use: Use = { name, prim, index, at, uv, coat, ...(alpha?.some(v => v < 1) ? { alpha } : {}), painted: !!over, gain: 1 }, texel = texels(sampler, seen);
     // What takes the picture's light to 1 where the paint is, on average.
     let sum = 0, weight = 0;
     for (let i = 0, step = Math.max(1, Math.floor(count / 4000)); i < count; i += step) {
@@ -129,7 +131,7 @@ function texels({ wrapS = 10497, wrapT = 10497 }: Record<string, number>, { widt
   return (x: number, y: number) => wrap(y, height, wrapT) * width + wrap(x, width, wrapS);
 }
 
-/** What the live edit shows: the tint times the picture, and the paint times how light that is there. */
+/** What is to be seen: the tint times the picture, and the paint times how light that is there. */
 function shown(out: Uint8Array | number[], o: number, pic: Uint8Array, p: number, coat: ArrayLike<number>, c: number, unit: number, gain: number) {
   const [x, y, z] = [toLinear[pic[p]], toLinear[pic[p + 1]], toLinear[pic[p + 2]]], lit = Math.min(TOP, light(x, y, z) * gain);
   out[o] = byte((coat[c] * x + coat[c + 3] * lit) / unit); out[o + 1] = byte((coat[c + 1] * y + coat[c + 4] * lit) / unit); out[o + 2] = byte((coat[c + 2] * z + coat[c + 5] * lit) / unit);

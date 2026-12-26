@@ -4,7 +4,9 @@ import { existsSync, readFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import type { Args } from "../../cli/threert.ts";
 import { describe, partFacts, whyNot, writeStep } from "../asset/describe.ts";
-import { Drafts, inProject } from "../asset/draft.ts";
+import { Drafts, inProject, writeNew } from "../asset/draft.ts";
+import { readGLB } from "../asset/glb.ts";
+import { plainColours } from "./colours.ts";
 import { editOptions } from "./flags.ts";
 import { OPERATIONS } from "../asset/ops.ts";
 import { allowed, evaluate, type Place, type Plan, type WrittenStep } from "../asset/plan.ts";
@@ -21,7 +23,7 @@ export const EDIT_HELP = `threert edit: change a game's 3D assets with a list of
   threert edit undo <asset>      back to the version before. The next change drops the versions that were undone
   threert edit redo <asset>
   threert edit history <asset>   all versions
-  threert edit export <asset> [--out <dir>]   write the edited GLB (into the current folder)
+  threert edit export <asset> [--out <dir>]   write the finished GLB (into the current folder)
 
 An asset is a path in the project, or just its file name: assets/rock.glb or rock. list and the file names look in the
 folder assets, or in the one that threert.json names as "assets".
@@ -131,8 +133,12 @@ export async function edit(args: Args) {
       return;
     }
     case "export": {
-      const { path, warnings } = drafts.handOut(key, resolve(str("out") ?? "."), expect);
-      say({ path, warnings }, [relative(process.cwd(), path), ...warnings.map(w => `Warning, ${w.step}: ${w.message}`)].join("\n"));
+      const { version, name: file, model, ...done } = drafts.finished(key, expect), { bytes, left } = await plainColours(done.bytes, model);
+      // A file that takes pictures from beside it needs them in its new place as well.
+      const beside = (readGLB(bytes).json.images ?? []).flatMap(i => i.uri && !i.uri.startsWith("data:") ? [{ step: "pictures", message: `${i.uri} is a file of its own. Copy it beside the exported file` }] : []);
+      const path = resolve(str("out") ?? ".", file), warnings = [...done.warnings, ...left.map(message => ({ step: "colours", message })), ...beside];
+      writeNew(path, bytes);
+      say({ key, version, path, warnings }, [relative(process.cwd(), path), ...warnings.map(w => `Warning, ${w.step}: ${w.message}`)].join("\n"));
       return;
     }
   }

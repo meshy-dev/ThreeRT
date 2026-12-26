@@ -2,12 +2,13 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, test } from "node:test";
+import sharp from "sharp";
 import { readGLB, writeGLB } from "../asset/glb.ts";
-import { bytesOf } from "./samples.ts";
+import { bytesOf, checks, dressed } from "./samples.ts";
 
 const threert = resolve(import.meta.dirname, "../../cli/threert.ts"), dirs: string[] = [];
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
@@ -189,6 +190,31 @@ test("parts that can't be edited are named beside those that can", async () => {
   assert.match(none, /nothing that can be edited: .*Draco/); assert.match(bare, /nothing that can be edited: no meshes/);
   assert.doesNotMatch(none + bare, /Infinity/);
   assert.deepEqual([data.size, data.parts], [[0, 0, 0], []]);
+});
+
+test("an export shows its paint in every program, says what it could not do, and writes over nothing", async () => {
+  const p = project(), GREEN = checks([40, 160, 60], [25, 110, 40]), save = (name: string, bytes: Uint8Array) => writeFileSync(join(p.dir, "assets", name + ".glb"), bytes), red = '{"op":"recolor","color":"#d02020","part":"Lid"}';
+  save("good", dressed(bytesOf("crate"), { Lid: GREEN })); save("bad", dressed(bytesOf("crate"), { Lid: new Uint8Array([1, 2, 3, 4]) }));
+  await Promise.all(["good", "bad"].map(name => p.ok("apply", name, "--step", red)));
+  const [good, bad, text, source] = await Promise.all([p.json("export", "good"), p.json("export", "bad"), p.ok("export", "bad", "--out", "other"), p.json("export", "rock")]);
+  assert.deepEqual(good, { key: "assets/good.glb", version: 1, path: join(realpathSync(p.dir), "assets-good-v1.glb"), warnings: [] });
+  const { json, bin } = readGLB(new Uint8Array(readFileSync(good.path))), lid = json.meshes!.find(m => m.name === "Lid")!.primitives[0], image = json.images![json.textures![json.materials![lid.material!].pbrMetallicRoughness!.baseColorTexture!.index].source!], { byteOffset, byteLength } = json.bufferViews![image.bufferView!];
+  assert.deepEqual([lid.attributes.COLOR_0, Object.keys(lid.attributes).filter(a => a.startsWith("_"))], [undefined, []]);
+  const { channels: [r, g] } = await sharp(bin.subarray(byteOffset, byteOffset! + byteLength)).stats();
+  assert.ok(r.min > 2 * g.max, "the picture itself is red now");
+  assert.deepEqual(bad.warnings, [{ step: "colours", message: "Lid: its picture can't be read. Other programs show its new colour as a tint of the picture" }]);
+  assert.match(text, /^other.assets-bad-v1\.glb\nWarning, colours: Lid: its picture can't be read\./);
+  assert.deepEqual([source.version, sha(source.path)], [0, sha(join(p.dir, "assets/rock.glb"))], "without an edit it is the source, byte for byte");
+  const w = readGLB(dressed(bytesOf("crate"), { Lid: GREEN }));
+  w.json.images = [{ uri: "lid.png" }];
+  save("apart", writeGLB(w));
+  assert.deepEqual((await p.json("export", "apart", "--out", "other")).warnings, [{ step: "pictures", message: "lid.png is a file of its own. Copy it beside the exported file" }]);
+  // The same again is no harm. Somebody's own work under that name is.
+  assert.equal((await p.json("export", "good")).path, good.path);
+  writeFileSync(good.path, "mine");
+  assert.match(await p.no("export", "good"), /assets-good-v1\.glb is there already, with something else in it\. Nothing was written\. Name another folder with --out/);
+  assert.equal(readFileSync(good.path, "utf8"), "mine");
+  assert.deepEqual(readdirSync(p.dir).sort(), [".threert", "assets", "assets-bad-v1.glb", "assets-good-v1.glb", "assets-rock-v0.glb", "other"]);
 });
 
 test("a plan with a field that does not exist is refused as a whole", async () => {

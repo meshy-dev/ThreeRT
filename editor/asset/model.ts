@@ -206,7 +206,6 @@ function readPart(glb: Glb, at: Pick<Part, "name" | "node" | "mesh" | "primitive
     if (name === "NORMAL") part.normal = array;
     else if (name === "TANGENT") part.tangent = array;
     else if (name === "COLOR_0") part.color = size === 4 ? array : widen(array);
-    else if (name === PAINT) part.paint = array;
     else {
       const raw = readAccessor(glb, accessor);
       part.rest.push({ name, array, size, normalized: raw.normalized,
@@ -275,10 +274,12 @@ function unstretched(part: Part, was: Part): Part {
   };
 }
 
-/** The source file with the edited parts in place of the originals. Everything else stays as it was. */
-export function saveModel(source: Uint8Array, before: Model, after: Model, version?: Record<string, unknown>): Uint8Array {
-  const glb = readGLB(source), w = new GlbWriter(glb), { json } = w;
+/** The source file with the edited parts in place of the originals. Everything else stays as it was. A part's `paint` has no
+ *  place in a file: colours.ts puts it into the colours. */
+export function saveModel(source: Uint8Array, before: Model, after: Model): Uint8Array {
   const changed = after.parts.filter((p, i) => p !== before.parts[i]);
+  if (!changed.length) return source;
+  const glb = readGLB(source), w = new GlbWriter(glb), { json } = w;
   // A mesh or material that something unedited also uses must keep its old form.
   const meshUsers = new Map<number, number>(), newMesh = new Map<number, number>(), newMaterial = new Map<string, number>();
   for (const n of json.nodes ?? []) if (n.mesh !== undefined) meshUsers.set(n.mesh, (meshUsers.get(n.mesh) ?? 0) + 1);
@@ -322,15 +323,8 @@ export function saveModel(source: Uint8Array, before: Model, after: Model, versi
       target.material = material;
     }
   }
-  // Extras can be any JSON. Only an object has room for a note.
-  const { extras = {} } = json.asset as { extras?: unknown };
-  if (version && extras?.constructor === Object) Object.assign(json.asset, { extras: { ...extras, threertEdit: version } });
   return w.finish();
 }
-
-/** The attribute with a part's `paint` in a file. glTF leaves names with an underscore to applications, so other programs
- *  show the tinted picture. */
-export const PAINT = "_PAINT";
 
 /** Writes what a part has other than `was`. */
 function writeSurface(w: GlbWriter, target: GltfPrimitive, part: Part, was: Part) {
@@ -339,9 +333,6 @@ function writeSurface(w: GlbWriter, target: GltfPrimitive, part: Part, was: Part
   if (part.normal !== was.normal) target.attributes.NORMAL = w.add(part.normal, "VEC3", { target: VERTEX });
   if (part.tangent && part.tangent !== was.tangent) target.attributes.TANGENT = w.add(part.tangent, "VEC4", { target: VERTEX });
   if (part.color && part.color !== was.color) target.attributes.COLOR_0 = w.add(part.color, "VEC4", { target: VERTEX });
-  // An asset that was itself exported from here can have one that is not true any more.
-  if (!part.paint || !part.look.textured) delete target.attributes[PAINT];
-  else if (part.paint !== was.paint) target.attributes[PAINT] = w.add(part.paint, "VEC3", { target: VERTEX });
   if (part.index !== was.index) {
     const small = part.position.length / 3 < 65535;
     target.indices = w.add(small ? Uint16Array.from(part.index) : part.index, "SCALAR", { target: INDEX });

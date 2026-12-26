@@ -138,7 +138,7 @@ test("every asset has a draft and an exported file of its own", () => {
   keys.push("map.glb");
   for (const k of keys) s.apply(k, FLAT);
   assert.equal(new Set(keys.map(k => s.file(k).toLowerCase())).size, keys.length);
-  assert.equal(new Set(keys.map(k => s.handOut(k, join(dir, "out")).path.toLowerCase())).size, keys.length);
+  assert.equal(new Set(keys.map(k => s.finished(k).name.toLowerCase())).size, keys.length);
   assert.deepEqual(s.edited().problems, []);
   assert.deepEqual(s.edited().keys.sort(), [...keys].sort());
   assert.equal(s.file(rock), join(dir, ".threert/edit/assets-rock.json"), "a plain name stays readable");
@@ -250,7 +250,7 @@ test("a renamed asset or a broken draft is named and leaves the others alone", (
   writeFileSync(s.file(rock), "");
   assert.deepEqual(s.edited().keys, [crate]);
   assert.match(s.edited().problems[0].message, /^The draft .*assets-rock\.json can't be read/);
-  for (const go of [() => s.get(rock), () => s.move(rock, -1), () => s.apply(rock, FLAT), () => s.set(rock, "flatten1", "depth", 0.5), () => s.handOut(rock, dir)]) assert.throws(go, /assets-rock\.json can't be read/);
+  for (const go of [() => s.get(rock), () => s.move(rock, -1), () => s.apply(rock, FLAT), () => s.set(rock, "flatten1", "depth", 0.5), () => s.finished(rock)]) assert.throws(go, /assets-rock\.json can't be read/);
   assert.equal(readFileSync(s.file(rock), "utf8"), "");
   assert.equal(s.resolveKey("box"), "assets/box.glb");
   assert.equal(s.move(crate, -1), 0);

@@ -9,7 +9,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { isDeepStrictEqual } from "node:util";
 import { whyNot } from "./describe.ts";
 import { loadModel, saveModel, type Model } from "./model.ts";
-import { applyPlan, checkSteps, evaluate, measureChange, type Place, type Plan, type Result, type Step } from "./plan.ts";
+import { applyPlan, checkSteps, evaluate, measureChange, type Place, type Plan, type Step } from "./plan.ts";
 import { OPERATIONS } from "./ops.ts";
 
 /** `source`: the hash of the asset's file at the first edit. `current`: the version in force, 0 for the asset as it is. */
@@ -65,11 +65,15 @@ function numberOf(steps: Step[], id: string, param: string, value: number): Step
 /** The number of a process is not enough: in containers that share a folder, several can have the same one. */
 const beside = (path: string) => `${path}.${randomUUID().slice(0, 8)}.tmp`;
 
-/** Writes a file completely or not at all, so a reader never sees half of it. */
-function writeWhole(path: string, data: string | Uint8Array) {
+/** Writes a new file completely or not at all, so that nobody reads half of it, and never over another one. */
+export function writeNew(path: string, bytes: Uint8Array) {
+  if (existsSync(path)) {
+    if (sha(new Uint8Array(readFileSync(path))) === sha(bytes)) return;
+    throw new Error(`${path} is there already, with something else in it. Nothing was written. Name another folder with --out, or move that file away.`);
+  }
   mkdirSync(dirname(path), { recursive: true });
   const part = beside(path);
-  try { writeFileSync(part, data); renameSync(part, path); } finally { rmSync(part, { force: true }); }
+  try { writeFileSync(part, bytes); renameSync(part, path); } finally { rmSync(part, { force: true }); }
 }
 
 /** Runs `f` while no other process does. It takes a moment only, so a lock that is seconds old was left by a crash. */
@@ -243,18 +247,11 @@ export class Drafts {
     }, expect);
   }
 
-  /** Writes the finished GLB of the version in force. */
-  handOut(key: string, out: string, expect?: number): { path: string; warnings: Result["warnings"] } {
-    const { name, bytes, warnings } = this.finished(key, expect), path = join(out, name);
-    if (existsSync(path) && sha(new Uint8Array(readFileSync(path))) !== sha(bytes)) throw new Error(`${path} has been changed since. Nothing was written. Bring that back first, or choose another folder with --out.`);
-    writeWhole(path, bytes);
-    return { path, warnings };
-  }
-
-  private finished(key: string, expect?: number) {
-    const draft = this.read(key), steps = this.now(draft), { bytes, model } = this.source(key), version = draft.current;
+  /** The version in force as a file, with the model that is in it and a name for it. */
+  finished(key: string, expect?: number) {
+    const draft = this.read(key), { bytes, model: source } = this.source(key);
     expectVersion(draft, expect);
-    const { model: after, warnings } = evaluate(model, steps);
-    return { name: `${fileName(key)}-v${version}.glb`, warnings, bytes: steps.length ? saveModel(bytes, model, after) : bytes };
+    const { model, warnings } = evaluate(source, this.now(draft));
+    return { version: draft.current, name: `${fileName(key)}-v${draft.current}.glb`, bytes: saveModel(bytes, source, model), model, warnings };
   }
 }
