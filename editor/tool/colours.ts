@@ -75,9 +75,9 @@ export async function plainColours(file: Uint8Array, model: Model): Promise<{ by
     }
     for (const dress of new Set(dressed.values())) {
       const made = dress.picture && await encode(dress.picture, seen, picture.type), image = made && w.addPicture(made.bytes, made.type), theirs = [...dressed.keys()].filter(u => dressed.get(u) === dress);
-      for (const [material, same] of Map.groupBy(theirs, u => u.prim.material!)) {
+      for (const material of new Set(theirs.map(u => u.prim.material!))) {
         // A new material, unless nothing else has this one.
-        const whole = same.length === prims.filter(p => p.material === material).length, own = json.materials![material], m = whole ? own : structuredClone(own), pbr = m.pbrMetallicRoughness!;
+        const same = theirs.filter(u => u.prim.material === material), whole = same.length === prims.filter(p => p.material === material).length, own = json.materials![material], m = whole ? own : structuredClone(own), pbr = m.pbrMetallicRoughness!;
         pbr.baseColorFactor = [1, 1, 1, pbr.baseColorFactor?.[3] ?? 1];
         if (made) putPicture(json, m, image!, made.type); else delete pbr.baseColorTexture;
         if (!whole) json.materials!.push(m);
