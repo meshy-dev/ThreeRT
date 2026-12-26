@@ -40,12 +40,12 @@ const IDLE_MATERIALS = 64;
 // render a portal recursively, or hand a game's uniforms a normal material.
 // Restore even inherited properties and their exact descriptors on failure.
 export function mutePrepassCallbacks(object: THREE.Object3D) {
-  const proto = THREE.Object3D.prototype;
-  if (object.onBeforeRender !== proto.onBeforeRender || object.onAfterRender !== proto.onAfterRender) return mute(object);
+  // A batch notes in one of its own that the list of its draws changes.
+  const proto = (object as THREE.BatchedMesh).isBatchedMesh ? THREE.BatchedMesh.prototype : THREE.Object3D.prototype;
+  if (object.onBeforeRender !== proto.onBeforeRender || object.onAfterRender !== proto.onAfterRender) return mute(object, proto);
 }
 
-function mute(object: THREE.Object3D) {
-  const proto = THREE.Object3D.prototype;
+function mute(object: THREE.Object3D, proto: THREE.Object3D) {
   const restore: (()=>void)[] = [];
   for (const key of ["onBeforeRender","onAfterRender"] as const) {
     if (object[key] === proto[key]) continue;
