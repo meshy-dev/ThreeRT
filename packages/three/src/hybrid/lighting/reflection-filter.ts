@@ -57,9 +57,9 @@ struct HistoryShare { weight: f32, frames: f32, confidence: f32 }
 // How many frames a reflection can stand for. All but the sharpest ones need several to average their noise. But once a
 // surface moves on the screen, what it shows moves in its own way, and the past is soon in the wrong place: the smoother
 // the surface, the more that shows.
-fn reflectionFrames(rough: f32, moves: bool) -> f32 {
+fn reflectionFrames(rough: f32, moves: bool, everyPixel: bool) -> f32 {
   // With a ray for every pixel a still mirror has nearly no noise. Without one the frames fill in the pixels between.
-  if (!moves) { return select(12.0,mix(3.0,12.0,saturate(rough/0.05)),reflectionStride == 1); }
+  if (!moves) { return select(12.0,mix(3.0,12.0,saturate(rough/0.05)),everyPixel); }
   return clamp(1.0+32.0*rough*(1.0-exp2(-200.0*rough*rough)),3.0,12.0);
 }
 
@@ -259,7 +259,7 @@ fn accumulateReflections(@builtin(global_invocation_id) id: vec3u) {
       if (other.frames < 1.0) { share = 1.0; } else if (old.frames < 1.0) { share = 0.0; }
       let held = mix(holdPast(b,near,unit),holdPast(a,near,unit),share);
       let moves = length(motion.xy+params.jitter-params.previousJitter) > 0.02;
-      let most = min(reflectionFrames(rough,moves),f32(params.historyLimit));
+      let most = min(reflectionFrames(rough,moves,reflectionStride == 1),f32(params.historyLimit));
       let kept = historyShare(mix(b,a,share),held,near.extent,unit,select(other.frames,old.frames,share > 0.5),most);
       light = expandLight(fromLumaChroma(mix(toLumaChroma(compressLight(value.rgb,strength)),held,kept.weight)),strength);
       let diff = energy-mix(other.mean,old.mean,share);

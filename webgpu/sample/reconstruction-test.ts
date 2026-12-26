@@ -26,7 +26,7 @@ ${reflectionPdfWGSL}
   weights[3] = far.frames;
   weights[4] = far.confidence;
   // Three frames are the least and twelve the most. A smooth surface that moves keeps the least.
-  weights[5] = round(8.0*(reflectionFrames(0.03,true)+reflectionFrames(0.2,true)+reflectionFrames(0.7,true)))/8.0;
+  weights[5] = round(8.0*(reflectionFrames(0.03,true,true)+reflectionFrames(0.2,true,true)+reflectionFrames(0.7,true,false)))/8.0;
   // Compression keeps even light and the sign of a correction. A lone ray
   // counts for less than its share, and little compression leaves most of it.
   weights[6] = expandLight(compressLight(vec3f(0.5),1.0),1.0).x;
@@ -63,9 +63,11 @@ ${reflectionPdfWGSL}
   weights[21] = f32(abs(kept.mean-3.0) < 0.006 && abs(kept.variance-0.25) < 0.006);
   weights[22] = f32(packState(ReflectionState(0.0,0.0,1.0)) != 0u);
   weights[23] = length(fromLumaChroma(toLumaChroma(vec3f(0.25,-0.5,2.0)))-vec3f(0.25,-0.5,2.0));
-  weights[24] = reflectionFrames(0.0,false);
-  weights[25] = reflectionFrames(0.025,false);
-  weights[26] = reflectionFrames(0.2,false);
+  weights[24] = reflectionFrames(0.0,false,true);
+  weights[25] = reflectionFrames(0.025,false,true);
+  weights[26] = reflectionFrames(0.2,false,true);
+  // With one ray for four pixels even a sharp mirror needs all of them.
+  weights[31] = reflectionFrames(0.0,false,false);
   // A past within the extent of its surroundings stays. One beyond it moves straight towards their middle.
   let near = Surroundings(vec3f(0.5,0.1,0),vec3f(0.2,0.1,0));
   weights[27] = length(holdPast(vec3f(0.6,0,0),near,1.0)-vec3f(0.6,0,0));
@@ -78,7 +80,7 @@ ${reflectionPdfWGSL}
   const expected = [0.75, 4, 12, 4, 0.25, 3 + 7.375 + 12,
     0.5, -0.5, 1 / 11, 10 / 83, 0.125, 4 / 7, 4 / 5.5, 4 / 3,
     4 / 5.5, 4 / 4.5, 4 / 5.5, 2 / 3.5, 2 / 3.5, 2, 7.25, 1, 1, 0,
-    3, 7.5, 12, 0, 0, 0, 0];
+    3, 7.5, 12, 0, 0, 0, 0, 12];
   const size = 4 * expected.length;
   const weights = device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
   const pipeline = device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: "check" } });
