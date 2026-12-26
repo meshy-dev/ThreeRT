@@ -233,11 +233,10 @@ export class TemporalFilter {
     const scale = camera.projectionMatrix.elements[5]!;
     // A camera cut discards screen-space history. A recent, unchanged
     // world surface can still be valid when the camera turns back.
-    // A provider that gives up has kept no light here to go on from.
+    // A provider that denoises takes the light of the rays away. When it gives up, that begins again by its source.
     const keeps = this.keepsLight(plan), keepsProbes = this.keepsProbes(sources);
     const diffuse = keeps || keepsProbes ? sources.diffuse : undefined;
     if (!keeps) this.releaseLight([this.shadows, this.lightSlots, this.reflections]);
-    if (keeps !== this.kept) this.historyFrames = 0;
     this.kept = keeps;
     if (this.motion.renewed || this.scene !== scene || this.camera !== camera || this.target !== target) this.reset();
     else if (Math.abs(this.rotation.dot(this.current)) < 0.94 || this.eye.distanceToSquared(this.position) > 16 ||
