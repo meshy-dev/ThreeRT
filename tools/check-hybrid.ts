@@ -1180,6 +1180,12 @@ if (!log.includes("hardware ray queries: true")) {
     assert.ok(detail / count > 5, name + " panel is black");
     assert.ok(difference / count < 6, `${name} looks different in a mirror: ${(difference / count).toFixed(2)}`);
   }
+  await runFixture("batched-mesh", /batched mesh checks passed/);
+  // The pixels on an edge can go to the other side of it.
+  for (let step = 0; step < 6; step++) equivalent(`batched-meshes-${step}`, `batched-batch-${step}`, 0.01, 255);
+  compare("batched-batch-5", "batched-untraced");
+  // Every object has a history of its own, whatever the order of the draws. With that of another it leaves stripes.
+  equivalent("batched-moving-meshes", "batched-moving-batch", 0.15, 255);
   await runFixture("program-names",/program name checks passed/);
   equivalent("names-written","names-direct");
   await runFixture("local-values",/local value checks passed/);

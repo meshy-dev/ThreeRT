@@ -390,8 +390,9 @@ fn transaction(
                 .filter(|key| !key.deforming && key.buffers == buffers)
                 .ok_or("buildRayScene: retained geometry mismatch")?
                 .clone();
-            key.buffers[2] = m.pos_rev;
-            key.buffers[6] = m.idx_rev;
+            // These copies have only moved. The parts of one geometry can differ in the versions they were built from.
+            let built = scene.geometries.get(&key).and_then(|entry| entry.revisions);
+            [key.buffers[2], key.buffers[6]] = built.unwrap_or([m.pos_rev, m.idx_rev]);
             updates.push(Update {
                 slot,
                 geometry: Some(key),
