@@ -5,8 +5,9 @@
 // paint goes into the picture itself, if each place of the surface has a place of its own there. A picture that is only a
 // palette, where many places share one colour, is left out, and the colours go on the corners. Each way is compared with what
 // is to be seen, all over the surface, and the closest one is taken. A part that none of them is close enough for is named.
+import { isDeepStrictEqual } from "node:util";
 import { GlbWriter, readAccessor, readFloats, readGLB, type Glb, type GltfMaterial, type GltfPrimitive } from "../asset/glb.ts";
-import { toLinear, type Model } from "../asset/model.ts";
+import { toLinear, type Model, type Part } from "../asset/model.ts";
 import { pictureIn, putPicture, type Picture } from "../asset/pictures.ts";
 
 /** Paint makes a light spot at most this much lighter than itself. */
@@ -19,10 +20,12 @@ const REPEATS = 64;
 
 interface Pixels { width: number; height: number; data: Uint8Array; opaque: boolean }
 /** A primitive with a picture. For each corner three numbers of what tints the picture, and three of the paint over it. */
-interface Use { name: string; prim: GltfPrimitive; index: ArrayLike<number>; at: Float32Array; uv: Float32Array; coat: Float32Array; alpha?: Float32Array; painted: boolean; gain: number }
+interface Use { prim: GltfPrimitive; /** Only of one with paint. */ part?: Part; index: ArrayLike<number>; at: Float32Array; uv: Float32Array; coat: Float32Array; alpha?: Float32Array; gain: number }
 /** What a use gets: a picture with the paint in it, or a colour for each corner and no picture. `off`: on how much of its
  *  surface that shows. */
 interface Dress { picture?: Uint8Array; corners?: Map<Use, Float32Array>; off: Map<Use, number> }
+/** Those that a dress does not suit. */
+const bad = (uses: Use[], dress?: Dress) => uses.filter(u => !dress || dress.off.get(u)! > SHARE);
 
 const light = (r: number, g: number, b: number) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
 const STEPS = 65535, toByte = Uint8Array.from({ length: STEPS + 1 }, (_, i) => { const v = i / STEPS; return Math.round(255 * (v <= 0.0031308 ? v * 12.92 : 1.055 * v ** (1 / 2.4) - 0.055)); });
@@ -32,45 +35,58 @@ const byte = (v: number) => toByte[v >= 1 ? STEPS : v > 0 ? Math.round(v * STEPS
 export async function plainColours(file: Uint8Array, model: Model): Promise<{ bytes: Uint8Array; left: string[] }> {
   const coats = model.parts.filter(p => p.paint && p.look.textured);
   if (!coats.length) return { bytes: file, left: [] };
-  const glb = readGLB(file), w = new GlbWriter(glb), { json } = w, left: string[] = [], given: Parameters<typeof putPicture>[4] = [], pixels = new Map<Uint8Array, Promise<Pixels | undefined>>();
-  const prims = (json.meshes ?? []).flatMap((mesh, i) => mesh.primitives.map(prim => ({ prim, name: json.nodes?.find(n => n.mesh === i)?.name || mesh.name || "Part" })));
-  const paint = new Map(coats.map(p => [json.meshes![json.nodes![p.node].mesh!].primitives[p.primitive], p.paint!] as const));
-  for (const material of new Set(prims.filter(({ prim }) => paint.has(prim)).map(({ prim }) => prim.material))) {
-    const wear = prims.filter(({ prim }) => prim.material === material), own = json.materials?.[material ?? -1], picture = pictureIn(glb, material ?? -1);
+  const glb = readGLB(file), w = new GlbWriter(glb), { json } = w, left: string[] = [], prims = (json.meshes ?? []).flatMap(m => m.primitives);
+  const over = new Map(coats.map(p => [json.meshes![json.nodes![p.node].mesh!].primitives[p.primitive], p] as const));
+  const keep = (some: GltfPrimitive[], why: string) => { for (const n of new Set(some.flatMap(p => over.get(p)?.name ?? []))) left.push(`${n}: ${why}. Other programs show its new colour as a tint of the picture`); };
+  // Materials that use one picture in the same way get one new picture together, or a file would have a copy for each.
+  const groups: { picture: Picture; wear: GltfPrimitive[] }[] = [], use = ({ info, sampler }: Picture) => ({ ...info, index: 0, sampler });
+  for (const material of new Set(prims.filter(p => over.has(p)).map(p => p.material))) {
+    const wear = prims.filter(p => p.material === material), picture = pictureIn(glb, material ?? -1);
     // Without a picture the colours of the corners say it all.
-    if (!own || !picture) continue;
-    const painted = wear.filter(({ prim }) => paint.has(prim)), keep = (why: string) => { for (const n of new Set(painted.map(p => p.name))) left.push(`${n}: ${why}. Other programs show its new colour as a tint of the picture`); };
-    if (typeof picture === "string") { keep(`its picture ${picture}`); continue; }
-    if (!pixels.has(picture.bytes)) pixels.set(picture.bytes, decode(picture.bytes));
-    const seen = await pixels.get(picture.bytes)!;
-    if (!seen) { keep("its picture can't be read"); continue; }
-    const uses = wear.map(p => useOf(glb, own, picture, seen, p, paint.get(p.prim))), all = uses.filter(u => u !== undefined), mine = all.filter(u => u.painted);
-    if (mine.length < painted.length) { keep("its places on the picture can't be read"); continue; }
-    const dressed = new Map<Use, Dress>(), put = (some: Use[], dress?: Dress) => { if (!dress || some.some(u => dress.off.get(u)! > SHARE)) return dress; for (const u of some) dressed.set(u, dress); };
+    if (!picture) continue;
+    if (typeof picture === "string") { keep(wear, `its picture ${picture}`); continue; }
+    const group = groups.find(g => g.picture.bytes === picture.bytes && isDeepStrictEqual(use(g.picture), use(picture)));
+    if (group) group.wear.push(...wear); else groups.push({ picture, wear });
+  }
+  for (const { picture, wear } of groups) {
+    const seen = await decode(picture.bytes);
+    if (!seen) { keep(wear, "its picture can't be read"); continue; }
+    const uses = wear.map(p => useOf(glb, json.materials![p.material!], picture, seen, p, over.get(p))), all = uses.filter(u => u !== undefined), mine = all.filter(u => u.part);
+    keep(wear.filter((_, i) => !uses[i]), "its places on the picture can't be read");
+    if (!mine.length) continue;
+    const dressed = new Map<Use, Dress>();
     // One picture for all that have it. Else one for those with paint, and the others keep theirs.
-    let near = all.length === wear.length ? put(all, inPicture(all, picture, seen)) : undefined;
-    if (!dressed.size && mine.length < wear.length) near = put(mine, inPicture(mine, picture, seen));
-    if (!dressed.size) {
-      const tint = off(mine, picture, seen, (to, u, i, s, o) => { const c = coatAt(u, i, s); shown(to, 0, seen.data, o, [c[0] + c[3], c[1] + c[4], c[2] + c[5], 0, 0, 0], 0, 1, 1); });
-      // Without the picture nothing would be clear that is clear in it.
-      const flat = (own.alphaMode ?? "OPAQUE") === "OPAQUE" || seen.opaque ? onCorners(mine, picture, seen) : undefined;
-      for (const u of mine) {
-        const ways = [near, flat, mine.length > 1 ? inPicture([u], picture, seen) : undefined].filter(d => d !== undefined), best = Math.min(...ways.map(d => d.off.get(u)!)), way = best < tint.get(u)! ? ways.find(d => d.off.get(u)! < best + 0.01) : undefined, far = way?.off.get(u) ?? tint.get(u)!;
+    let some = all, near = all.length === wear.length ? inPicture(all, picture, seen) : undefined;
+    if (mine.length < wear.length && bad(all, near).length) near = inPicture(some = mine, picture, seen);
+    const rest = bad(some, near);
+    for (const u of some) if (!rest.includes(u)) dressed.set(u, near!);
+    if (rest.length) {
+      const tint = off(rest, picture, seen, (to, u, i, s, o) => { const c = coatAt(u, i, s); shown(to, 0, seen.data, o, [c[0] + c[3], c[1] + c[4], c[2] + c[5], 0, 0, 0], 0, 1, 1); });
+      const flat = onCorners(rest, picture, seen), covered = share(rest, (u, i, s) => [3, 4, 5].some(k => mix(u.coat, 6, k, i, s) > 0));
+      for (const u of rest) {
+        // Without the picture nothing would be clear that is clear in it.
+        const solid = seen.opaque || (json.materials![u.prim.material!].alphaMode ?? "OPAQUE") === "OPAQUE";
+        const ways = [near, solid ? flat : undefined, some.length > 1 ? inPicture([u], picture, seen) : undefined].filter(d => d !== undefined);
+        const best = Math.min(...ways.map(d => d.off.get(u)!)), way = best < tint.get(u)! ? ways.find(d => d.off.get(u)! < best + 0.01) : undefined, far = way?.off.get(u) ?? tint.get(u)!;
         if (way) dressed.set(u, way);
-        if (far > MUCH) left.push(`${u.name}: its picture repeats, or is too coarse for the paint. In other programs about ${Math.round(far * 100)} % of it has another colour than here`);
+        // As a tint all of the paint can be lost, however little it is, such as the snow on a tall tower.
+        if (far > MUCH * (way ? 1 : covered.get(u)!)) left.push(`${u.part!.name}: its picture repeats, or is too coarse for the paint. In other programs about ${Math.ceil(far * 100)} % of it has another colour than here`);
       }
     }
-    // One new material for each way, unless nothing else has this one.
     for (const dress of new Set(dressed.values())) {
-      const some = [...dressed].flatMap(([u, d]) => d === dress ? [u] : []), whole = some.length === wear.length, m = whole ? own : structuredClone(own), pbr = m.pbrMetallicRoughness!;
-      pbr.baseColorFactor = [1, 1, 1, pbr.baseColorFactor?.[3] ?? 1];
-      if (dress.picture) { const { bytes, type } = await encode(dress.picture, seen, picture.type); putPicture(w, m, bytes, type, given); } else delete pbr.baseColorTexture;
-      if (!whole) json.materials!.push(m);
-      for (const u of some) {
-        const { attributes } = u.prim, corners = dress.corners?.get(u), count = u.coat.length / 6;
-        delete attributes.COLOR_0;
-        if (corners || u.alpha) attributes.COLOR_0 = w.add(Float32Array.from({ length: count * 4 }, (_, i) => i % 4 === 3 ? u.alpha?.[i >> 2] ?? 1 : corners ? corners[(i >> 2) * 3 + i % 4] : 1), "VEC4", { target: 34962 });
-        if (!whole) u.prim.material = json.materials!.length - 1;
+      const made = dress.picture && await encode(dress.picture, seen, picture.type), image = made && w.addPicture(made.bytes, made.type), theirs = [...dressed.keys()].filter(u => dressed.get(u) === dress);
+      for (const [material, same] of Map.groupBy(theirs, u => u.prim.material!)) {
+        // A new material, unless nothing else has this one.
+        const whole = same.length === prims.filter(p => p.material === material).length, own = json.materials![material], m = whole ? own : structuredClone(own), pbr = m.pbrMetallicRoughness!;
+        pbr.baseColorFactor = [1, 1, 1, pbr.baseColorFactor?.[3] ?? 1];
+        if (made) putPicture(json, m, image!, made.type); else delete pbr.baseColorTexture;
+        if (!whole) json.materials!.push(m);
+        for (const u of same) {
+          const { attributes } = u.prim, corners = dress.corners?.get(u), count = u.coat.length / 6;
+          delete attributes.COLOR_0;
+          if (corners || u.alpha) attributes.COLOR_0 = w.add(Float32Array.from({ length: count * 4 }, (_, i) => i % 4 === 3 ? u.alpha?.[i >> 2] ?? 1 : corners ? corners[(i >> 2) * 3 + i % 4] : 1), "VEC4", { target: 34962 });
+          if (!whole) u.prim.material = json.materials!.length - 1;
+        }
       }
     }
   }
@@ -94,8 +110,8 @@ async function encode(data: Uint8Array, { width, height, opaque }: Pixels, type:
 }
 
 /** Undefined: it can't be told which places of the picture are on it. */
-function useOf(glb: Glb, own: GltfMaterial, { info, sampler }: Picture, seen: Pixels, { prim, name }: { prim: GltfPrimitive; name: string }, over?: Float32Array): Use | undefined {
-  const { attributes: a, extensions } = prim, shift = info.extensions?.KHR_texture_transform, places = a[`TEXCOORD_${shift?.texCoord ?? info.texCoord ?? 0}`];
+function useOf(glb: Glb, own: GltfMaterial, { info, sampler }: Picture, seen: Pixels, prim: GltfPrimitive, part?: Part): Use | undefined {
+  const { attributes: a, extensions } = prim, over = part?.paint, shift = info.extensions?.KHR_texture_transform, places = a[`TEXCOORD_${shift?.texCoord ?? info.texCoord ?? 0}`];
   if ((prim.mode ?? 4) !== 4 || extensions?.KHR_draco_mesh_compression || places === undefined || shift?.rotation) return;
   try {
     const at = readFloats(glb, a.POSITION).array, count = at.length / 3, uv = readFloats(glb, places).array.slice(), index = prim.indices === undefined ? Uint32Array.from({ length: count }, (_, i) => i) : readAccessor(glb, prim.indices).array;
@@ -106,7 +122,7 @@ function useOf(glb: Glb, own: GltfMaterial, { info, sampler }: Picture, seen: Pi
       const all = color ? color.array[i * color.size + k] : 1, share = over ? Math.min(all, over[i * 3 + k]) : 0;
       coat[i * 6 + k] = base[k] * (all - share); coat[i * 6 + 3 + k] = base[k] * share;
     }
-    const use: Use = { name, prim, index, at, uv, coat, ...(alpha?.some(v => v < 1) ? { alpha } : {}), painted: !!over, gain: 1 }, texel = texels(sampler, seen);
+    const use: Use = { prim, part, index, at, uv, coat, ...(alpha?.some(v => v < 1) ? { alpha } : {}), gain: 1 }, texel = texels(sampler, seen);
     // What takes the picture's light to 1 where the paint is, on average.
     let sum = 0, weight = 0;
     for (let i = 0, step = Math.max(1, Math.floor(count / 4000)); i < count; i += step) {
@@ -137,30 +153,35 @@ function shown(out: Uint8Array | number[], o: number, pic: Uint8Array, p: number
   out[o] = byte((coat[c] * x + coat[c + 3] * lit) / unit); out[o + 1] = byte((coat[c + 1] * y + coat[c + 4] * lit) / unit); out[o + 2] = byte((coat[c + 2] * z + coat[c + 5] * lit) / unit);
 }
 
-/** A place on a triangle has a share of each of its corners. These are the corners, the middles of the sides, and the middle. */
-const SPOTS = [[1, 0, 0], [0, 1, 0], [0, 0, 1], [0.5, 0.5, 0], [0, 0.5, 0.5], [0.5, 0, 0.5], [1 / 3, 1 / 3, 1 / 3]];
+/** A place on a triangle has a share of each of its corners. All of these are inside: on the corners themselves, colours for
+ *  the corners are always right, also where all between them is wrong. */
+const SPOTS = [[0.8, 0.1, 0.1], [0.1, 0.8, 0.1], [0.1, 0.1, 0.8], [0.45, 0.45, 0.1], [0.1, 0.45, 0.45], [0.45, 0.1, 0.45], [1 / 3, 1 / 3, 1 / 3]];
 const mix = (a: Float32Array, size: number, k: number, i: number[], s: number[]) => s[0] * a[i[0] * size + k] + s[1] * a[i[1] * size + k] + s[2] * a[i[2] * size + k];
 const coatAt = (u: Use, i: number[], s: number[]) => [0, 1, 2, 3, 4, 5].map(k => mix(u.coat, 6, k, i, s));
-/** On how much of each surface another colour than the one that it is to have can be seen. `is` writes the colour that a
- *  place would get. */
-function off(uses: Use[], { sampler }: Picture, seen: Pixels, is: (out: number[], u: Use, i: number[], s: number[], texel: number) => void): Map<Use, number> {
-  const texel = texels(sampler, seen), want = [0, 0, 0], got = [0, 0, 0];
+/** On how much of each surface something is so. */
+function share(uses: Use[], is: (u: Use, i: number[], s: number[]) => boolean): Map<Use, number> {
   return new Map(uses.map(u => {
-    const { index, at, uv, gain } = u;
-    let all = 0, wrong = 0;
+    const { index, at } = u;
+    let all = 0, so = 0;
     for (let t = 0; t < index.length; t += 3) {
       const i = [index[t], index[t + 1], index[t + 2]], [p, q, r] = [0, 1, 2].map(k => [at[i[1] * 3 + k] - at[i[0] * 3 + k], at[i[2] * 3 + k] - at[i[0] * 3 + k]]);
       const area = Math.sqrt((q[0] * r[1] - r[0] * q[1]) ** 2 + (r[0] * p[1] - p[0] * r[1]) ** 2 + (p[0] * q[1] - q[0] * p[1]) ** 2);
       all += area * SPOTS.length;
-      for (const s of SPOTS) {
-        const o = texel(Math.floor(mix(uv, 2, 0, i, s) * seen.width), Math.floor(mix(uv, 2, 1, i, s) * seen.height)) * 4;
-        shown(want, 0, seen.data, o, coatAt(u, i, s), 0, 1, gain);
-        is(got, u, i, s, o);
-        if (Math.abs(got[0] - want[0]) > APART || Math.abs(got[1] - want[1]) > APART || Math.abs(got[2] - want[2]) > APART) wrong += area;
-      }
+      for (const s of SPOTS) if (is(u, i, s)) so += area;
     }
-    return [u, all ? wrong / all : 0];
+    return [u, all ? so / all : 0];
   }));
+}
+/** On how much of each surface another colour than the one that it is to have can be seen. `is` writes the colour that a
+ *  place would get. */
+function off(uses: Use[], { sampler }: Picture, seen: Pixels, is: (out: number[], u: Use, i: number[], s: number[], texel: number) => void): Map<Use, number> {
+  const texel = texels(sampler, seen), want = [0, 0, 0], got = [0, 0, 0];
+  return share(uses, (u, i, s) => {
+    const o = texel(Math.floor(mix(u.uv, 2, 0, i, s) * seen.width), Math.floor(mix(u.uv, 2, 1, i, s) * seen.height)) * 4;
+    shown(want, 0, seen.data, o, coatAt(u, i, s), 0, 1, u.gain);
+    is(got, u, i, s, o);
+    return Math.abs(got[0] - want[0]) > APART || Math.abs(got[1] - want[1]) > APART || Math.abs(got[2] - want[2]) > APART;
+  });
 }
 
 /** A colour for each corner instead of the picture. */
@@ -179,10 +200,14 @@ function onCorners(uses: Use[], picture: Picture, seen: Pixels): Dress {
 /** The picture with the paint of all these on it. Undefined: they go round and round on it. */
 function inPicture(uses: Use[], picture: Picture, seen: Pixels): Dress | undefined {
   const { width: W, height: H, data } = seen, size = W * H, out = new Uint8Array(data), [first] = uses;
-  // One paint all over needs no places.
-  if (uses.every(u => u.gain === first.gain && u.coat.every((v, i) => v === first.coat[i % 6]))) {
+  const made = (): Dress => ({ picture: out, off: off(uses, picture, seen, (to, _u, _i, _s, o) => { to[0] = out[o]; to[1] = out[o + 1]; to[2] = out[o + 2]; }) });
+  // One paint all over needs no places, unless some parts are on a much lighter side of the picture than others.
+  if (uses.every(u => u.coat.every((v, i) => v === first.coat[i % 6]))) {
     for (let o = 0; o < out.length; o += 4) shown(out, o, data, o, first.coat, 0, 1, first.gain);
-    return { picture: out, off: new Map(uses.map(u => [u, 0])) };
+    if (uses.every(u => u.gain === first.gain)) return { picture: out, off: new Map(uses.map(u => [u, 0])) };
+    const dress = made();
+    if (!bad(uses, dress).length) return dress;
+    out.set(data);
   }
   let turns = 0;
   for (const { uv, index } of uses) for (let t = 0; t < index.length; t += 3) {
@@ -226,5 +251,5 @@ function inPicture(uses: Use[], picture: Picture, seen: Pixels): Dress | undefin
     }
   }
   for (let i = 0, o = 0; i < size; i++, o += 4) if (owner[i]) shown(out, o, data, o, layer, i * 6, STEPS, uses[owner[i] - 1].gain);
-  return { picture: out, off: off(uses, picture, seen, (to, _u, _i, _s, o) => { to[0] = out[o]; to[1] = out[o + 1]; to[2] = out[o + 2]; }) };
+  return made();
 }

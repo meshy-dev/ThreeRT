@@ -2,9 +2,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import sharp from "sharp";
-import { GlbWriter, readGLB, type GltfMaterial } from "../asset/glb.ts";
-import { covering, hexToLinear, linearToHex, loadModel, saveModel, type Model, type Part } from "../asset/model.ts";
-import { pictureIn, sameBytes, type Picture } from "../asset/pictures.ts";
+import { GlbWriter, readGLB, type Gltf, type GltfMaterial } from "../asset/glb.ts";
+import { covering, hexToLinear, linearToHex, loadModel, saveModel, type Model } from "../asset/model.ts";
+import { pictureIn, type Picture } from "../asset/pictures.ts";
 import { applyPlan, evaluate, type Plan } from "../asset/plan.ts";
 import { plainColours } from "../tool/colours.ts";
 import { bytesOf, checks, dressed, partsOf } from "./samples.ts";
@@ -19,6 +19,12 @@ const material = (bytes: Uint8Array, change: (m: GltfMaterial) => void) => { con
 /** The picture is all the colour that there is. */
 const pictured = (paint: Parameters<typeof dressed>[1]) => material(dressed(crate, paint), m => { if (m.pbrMetallicRoughness?.baseColorTexture) m.pbrMetallicRoughness.baseColorFactor = [1, 1, 1, 1]; });
 const named = (m: Model, name: string) => m.parts.find(p => p.name === name)!, part = (bytes: Uint8Array, name: string) => named(loadModel(bytes), name);
+/** The picture that a part has in a file, and how many the file holds. */
+const pictureOf = (bytes: Uint8Array, name: string) => pictureIn(readGLB(bytes), part(bytes, name).material) as Picture, pictures = (bytes: Uint8Array) => readGLB(bytes).json.images!.length;
+/** The file with other places on the picture. `i` counts the numbers of a part, 8 for each side. */
+const placed = (bytes: Uint8Array, to: (v: number, i: number, name: string) => number) => { const own = loadModel(bytes); return saveModel(bytes, own, { ...own, parts: own.parts.map(p => ({ ...p, rest: p.rest.map(r => ({ ...r, array: r.array.map((v, i) => to(v, i, p.name)) })) })) }); };
+/** Six sides, each with a sixth of the picture. */
+const side = (v: number, i: number) => i & 1 ? ((i / 24 | 0) + 0.05 + v * 0.9) / 2 : ((i >> 3) % 3 + 0.05 + v * 0.9) / 3;
 const attributes = (bytes: Uint8Array) => readGLB(bytes).json.meshes!.flatMap(m => m.primitives.flatMap(p => Object.keys(p.attributes)));
 
 /** The colours of a part in the middle of its triangles, as any program works them out: colour times picture. */
@@ -46,20 +52,57 @@ test("red paint on a green picture is red in every program, and the grain is sti
   const now = await seen(bytes, "Lid");
   assert.deepEqual([left, share(now, isRed), part(bytes, "Lid").color], [[], 1, undefined]);
   // The picture still has its light and its dark checks.
-  const { channels: [r] } = await sharp((pictureIn(readGLB(bytes), part(bytes, "Lid").material) as Picture).bytes).stats();
+  const { channels: [r] } = await sharp(pictureOf(bytes, "Lid").bytes).stats();
   assert.ok(r.max > r.min * 1.15, `${r.min} to ${r.max}`);
   // The other part has the picture that it had.
-  assert.ok(sameBytes((pictureIn(readGLB(bytes), part(bytes, "Box").material) as Picture).bytes, GREEN));
+  assert.ok(Buffer.from(pictureOf(bytes, "Box").bytes).equals(GREEN));
   assert.equal(share(await seen(bytes, "Box"), isGreen), 1);
+});
+
+test("parts that share a picture get one new picture together", async () => {
+  const together = (bytes: Uint8Array, scale: number[]) => { const both = { bytes, extensions: { KHR_texture_transform: { scale } } }, w = new GlbWriter(readGLB(pictured({ Lid: both, Box: both }))), [one, other] = w.json.materials!.slice(-2).map(m => m.pbrMetallicRoughness!.baseColorTexture!); other.index = one.index; return w.finish(); };
+  // Two paints, each with its half of the picture. Then one paint, on a picture that repeats and is a little lighter where the lid begins.
+  const halves = placed(together(GREEN, [1, 1]), (v, i, name) => i & 1 ? v : (v * 0.9 + 0.05 + (name === "Lid" ? 0 : 1)) / 2), red = { op: "recolor", color: "#d02020" };
+  const tiled = placed(together(checks([40, 160, 60], [42, 164, 62]), [9, 9]), (v, i, name) => i & 1 || name === "Box" ? v : v + 0.015);
+  for (const [source, add] of [[halves, [{ ...red, part: "Lid" }, { op: "recolor", color: "#2040d0", part: "Box" }]], [tiled, [red]]] as const) {
+    const { bytes, left } = await painted(source, [...add]);
+    assert.deepEqual([left, pictures(bytes) - pictures(source), share(await seen(bytes, "Lid"), isRed), share(await seen(bytes, "Box"), isGreen)], [[], 1, 1, 0]);
+  }
+});
+
+test("paint that a picture which repeats can't take is named, however little it is, and the rest keeps the picture", async () => {
+  const tiled = { bytes: GREEN, extensions: { KHR_texture_transform: { scale: [3, 3] } } }, rock = dressed(bytesOf("rock"), { Rock: tiled });
+  assert.match((await painted(rock, [{ op: "recolor", color: "#d02020", above: 0.9 }])).left.join(), /^Rock: its picture repeats.* about \d+ % of it/);
+  const { bytes, left, model } = await painted(pictured({ Lid: tiled }), [{ op: "recolor", color: "#d02020", where: "top", part: "Lid" }]), p = named(model, "Lid"), full = covering(p.paint!, p.color);
+  const bare = (await seen(bytes, "Lid")).filter((_, t) => [0, 1, 2].every(k => full[p.index[t * 3 + k]] === 0));
+  assert.deepEqual([left.length, part(bytes, "Lid").look.textured, bare.length > 100, share(bare, isGreen)], [1, true, true, 1]);
+});
+
+test("a warning is about the parts that it names, by the names that the editor gives them", async () => {
+  // Two objects of one name, and only the second one's picture is broken.
+  const w = new GlbWriter(readGLB(pictured({ Box: GREEN, Lid: new Uint8Array([1, 2, 3, 4]) })));
+  for (const n of w.json.nodes!) if (n.mesh !== undefined) n.name = "Wheel";
+  const broken = loadModel(w.finish()).parts.find(p => p.mesh === part(crate, "Lid").mesh)!.name;
+  assert.match((await painted(w.finish(), [{ op: "recolor", color: "#d02020" }])).left.join(), new RegExp(`^${broken}: its picture can't be read[^:]*$`));
+  // One material for both, and only the box says nothing of its places on the picture.
+  const one = new GlbWriter(readGLB(pictured({ Lid: GREEN }))), [box, lid] = ["Box", "Lid"].map(n => one.json.meshes![part(crate, n).mesh].primitives[0]);
+  box.material = lid.material;
+  delete box.attributes.TEXCOORD_0;
+  const { bytes, left } = await painted(one.finish(), [{ op: "recolor", color: "#d02020" }]);
+  assert.match(left.join(), /^Box: its places on the picture can't be read[^:]*$/);
+  assert.equal(share(await seen(bytes, "Lid"), isRed), 1);
 });
 
 test("paint on a side of an object goes to its places on the picture, however that repeats and is shifted", async () => {
   for (const [how, extra] of Object.entries({ plain: {}, clamped: { sampler: { wrapS: 33071, wrapT: 33071 } }, mirrored: { sampler: { wrapS: 33648, wrapT: 33648 } }, shifted: { extensions: { KHR_texture_transform: { offset: [0.3, -0.2], scale: [0.5, 0.5] } } } })) {
-    const whole = pictured({ Lid: { bytes: GREEN, ...extra } }), { bytes, model } = await painted(whole, [{ op: "recolor", color: "#d02020", where: "top", part: "Lid" }]), p = named(model, "Lid"), full = covering(p.paint!, p.color), now = await seen(bytes, "Lid");
+    // Those that are mirrored are beside the picture, where that is to be seen.
+    const whole = placed(pictured({ Lid: { bytes: GREEN, ...extra } }), (v, i) => side(v, i) + (how === "mirrored" ? 1 : 0)), { bytes, model, left } = await painted(whole, [{ op: "recolor", color: "#d02020", where: "top", part: "Lid" }]), p = named(model, "Lid"), full = covering(p.paint!, p.color), now = await seen(bytes, "Lid");
     // The triangles that the paint covers, those that it does not touch, and those between.
     const of = now.map((c, t) => ({ ...c, full: [0, 1, 2].reduce((s, k) => s + full[p.index[t * 3 + k]], 0) / 3 })), on = of.filter(c => c.full > 0.99), off = of.filter(c => c.full < 0.01);
     assert.ok(on.length && off.length, how);
     assert.deepEqual([share(on, isRed) > 0.9, share(off, isGreen) > 0.9], [true, true], `${how} ${share(on, isRed)} ${share(off, isGreen)}`);
+    assert.deepEqual([left, pictures(bytes) - pictures(whole)], [[], 1], how);
+    assert.deepEqual([pictureOf(bytes, "Lid").sampler, pictureOf(bytes, "Lid").info.extensions], [pictureOf(whole, "Lid").sampler, pictureOf(whole, "Lid").info.extensions], how);
   }
 });
 
@@ -74,8 +117,7 @@ test("between the paint and a dark picture there is no light seam", async () => 
 
 test("where many places share one spot of a palette, the colours go on the corners", async () => {
   // Four colours, and every corner on the first.
-  const palette = checks([40, 160, 60], [40, 160, 60], 16), flat = (p: Part) => p.rest.map(r => r.name === "TEXCOORD_0" ? { ...r, array: r.array.map(() => 0.1) } : r);
-  const base = pictured({ Lid: palette }), own = loadModel(base), source = saveModel(base, own, { ...own, parts: own.parts.map(p => p.name === "Lid" ? { ...p, rest: flat(p) } : p) });
+  const palette = checks([40, 160, 60], [40, 160, 60], 16), source = placed(pictured({ Lid: palette }), () => 0.1);
   const { bytes, left } = await painted(source, [{ op: "recolor", color: "#d02020", where: "top", part: "Lid" }]), lid = part(bytes, "Lid"), now = await seen(bytes, "Lid");
   assert.deepEqual([left, lid.look.textured, !!lid.color], [[], false, true]);
   assert.ok(share(now, isRed) > 0 && share(now, isGreen) > 0 && now.every(({ hex }) => { const [r, g] = channels(hex); return Math.max(r, g) > 80; }), "red above, green below, and nothing black");
@@ -89,7 +131,7 @@ test("a part that shares its material with a painted one keeps its look, also wh
   assert.deepEqual([share(await seen(bytes, "Lid"), isRed) > 0.2, share(await seen(bytes, "Box"), isGreen)], [true, 1]);
   // All six sides of the lid show the whole picture, so its red top and its green sides meet there.
   assert.match(left.join(), /^Lid: its picture repeats.* about \d+ % of it/);
-  assert.ok(sameBytes((pictureIn(readGLB(bytes), part(bytes, "Box").material) as Picture).bytes, GREEN));
+  assert.ok(Buffer.from(pictureOf(bytes, "Box").bytes).equals(GREEN));
 });
 
 test("what is clear in the picture stays clear, and never goes on the corners", async () => {
@@ -101,12 +143,18 @@ test("what is clear in the picture stays clear, and never goes on the corners", 
 test("a picture keeps its kind of file, and one that can't be read is named", async () => {
   const webp = new Uint8Array(await sharp(GREEN).webp({ lossless: true }).toBuffer()), jpeg = new Uint8Array(await sharp(GREEN).jpeg({ quality: 95 }).toBuffer());
   for (const [type, bytes] of [["image/webp", webp], ["image/jpeg", jpeg]] as const) {
-    const { bytes: done } = await painted(dressed(crate, { Lid: { bytes, type } }), [{ op: "recolor", color: "#d02020", part: "Lid" }]), now = pictureIn(readGLB(done), part(done, "Lid").material) as Picture;
+    const { bytes: done } = await painted(dressed(crate, { Lid: { bytes, type } }), [{ op: "recolor", color: "#d02020", part: "Lid" }]), now = pictureOf(done, "Lid");
     assert.deepEqual([now.type, (await sharp(now.bytes).metadata()).format, share(await seen(done, "Lid"), isRed)], [type, type.slice(6), 1]);
   }
+  // With another one beside it for programs that don't know WebP, those can still open the finished file.
+  const w = new GlbWriter(readGLB(pictured({ Lid: GREEN })));
+  w.json.textures![0].extensions = { EXT_texture_webp: { source: w.addPicture(webp, "image/webp") } };
+  w.json.extensionsUsed = ["EXT_texture_webp"];
+  const { bytes: both } = await painted(w.finish(), [{ op: "recolor", color: "#d02020", part: "Lid" }]);
+  assert.deepEqual([pictureOf(both, "Lid").type, readGLB(both).json.textures!.at(-1)!.extensions, share(await seen(both, "Lid"), isRed)], ["image/png", undefined, 1]);
   const { tinted, bytes, left } = await painted(dressed(crate, { Lid: new Uint8Array([1, 2, 3, 4]) }), [{ op: "recolor", color: "#d02020", part: "Lid" }]);
   assert.match(left.join(), /^Lid: its picture can't be read\. .* tint/);
-  assert.deepEqual([left.length, sameBytes(bytes, tinted)], [1, true]);
+  assert.deepEqual([left.length, Buffer.from(bytes).equals(tinted)], [1, true]);
 });
 
 test("a file without paint on a picture comes out as it went in", async () => {
@@ -117,13 +165,16 @@ test("a file without paint on a picture comes out as it went in", async () => {
 
 test("a finished file has nothing of the editor in it, also where the paint could only be a tint", async () => {
   const add = [{ op: "recolor", color: "#d02020", part: "Lid", where: "top" }, { op: "cover", with: "moss" }, { op: "scale", size: 1.2 }, { op: "finish", shine: 0.9 }];
-  const elsewhere = (() => { const w = new GlbWriter(readGLB(pictured({ Lid: GREEN }))); w.json.images = w.json.images!.map(() => ({ uri: "lid.png" })); return w.finish(); })();
-  for (const [source, says] of [[crate, /^$/], [pictured({ Lid: GREEN, Box: GREEN }), /^$|its picture repeats/], [dressed(crate, { Lid: new Uint8Array([1, 2, 3, 4]) }), /^Lid: its picture can't be read\. Other programs show/],
-    [dressed(crate, { Lid: { bytes: GREEN, type: "image/ktx2" } }), /./], [elsewhere, /^Lid: its picture is in a file of its own\. Other programs show/]] as const) {
+  const lid = (change: (json: Gltf) => void) => { const w = new GlbWriter(readGLB(pictured({ Lid: GREEN }))); change(w.json); return w.finish(); };
+  const elsewhere = lid(j => { j.images = [{ uri: "lid.png" }]; }), inText = lid(j => { j.images = [{ uri: "data:image/png;base64," + Buffer.from(GREEN).toString("base64") }]; }), packed = lid(j => { j.textures = [{ extensions: { KHR_texture_basisu: { source: 0 } } }]; });
+  /** All names and notes in a file. */
+  const words = (json: Gltf) => { const out = new Set<string>(); JSON.stringify(json, (key, value) => { if (key === "name" || key === "extras" || key === "generator") out.add(JSON.stringify(value)); return value; }); return out; };
+  for (const [source, says] of [[crate, /^$/], [pictured({ Lid: GREEN, Box: GREEN }), /its picture repeats/], [placed(pictured({ Lid: GREEN }), side), /^$/], [dressed(crate, { Lid: new Uint8Array([1, 2, 3, 4]) }), /^Lid: its picture can't be read\. Other programs show/],
+    [inText, /^Lid: its picture repeats/], [packed, /^Lid: its picture is compressed for graphics cards \(KTX2\)\. Other programs show/], [elsewhere, /^Lid: its picture is in a file of its own\. Other programs show/]] as const) {
     const { bytes, left } = await painted(source, add), { json } = readGLB(bytes), was = readGLB(source).json;
     assert.match(left.join(), says);
     assert.deepEqual([...new Set(attributes(bytes))].filter(a => !attributes(source).includes(a) && a !== "COLOR_0"), []);
     assert.deepEqual([json.asset, json.extras, json.extensionsUsed, json.nodes], [was.asset, was.extras, was.extensionsUsed, was.nodes]);
-    assert.doesNotMatch(JSON.stringify(json), /_PAINT|threertEdit|recolor/);
+    assert.deepEqual([...words(json)].filter(v => !words(was).has(v)), []);
   }
 });

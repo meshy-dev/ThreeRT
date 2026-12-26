@@ -1,5 +1,5 @@
 // The picture that gives a material its colour: where a file has it, and how another one takes its place.
-import type { Glb, GlbWriter, GltfMaterial, TextureInfo } from "./glb.ts";
+import type { Glb, Gltf, GltfMaterial, TextureInfo } from "./glb.ts";
 
 /** `info`: how the material uses it. `sampler`: how it repeats and how it is made smaller, in glTF's numbers. */
 export interface Picture { bytes: Uint8Array; type: string; info: TextureInfo; sampler: Record<string, number> }
@@ -14,7 +14,9 @@ const images = new WeakMap<object, Uint8Array>();
 export function pictureIn(glb: Glb, material: number): Picture | string | undefined {
   const { json } = glb, info = json.materials?.[material]?.pbrMetallicRoughness?.baseColorTexture, texture = info && json.textures?.[info.index];
   if (!info) return;
-  const image = json.images?.[Object.values(KINDS).map(k => texture?.extensions?.[k]?.source).find(n => n !== undefined) ?? texture?.source ?? -1];
+  // Of a picture and one in its place for programs that don't know its kind, the second: a finished file needs no more
+  // than the asset did.
+  const image = json.images?.[texture?.source ?? Object.values(KINDS).map(k => texture?.extensions?.[k]?.source).find(n => n !== undefined) ?? -1];
   if (!image) return texture?.extensions?.KHR_texture_basisu ? "is compressed for graphics cards (KTX2)" : "is missing";
   let bytes = images.get(image);
   if (bytes) { /* read before */ }
@@ -29,16 +31,10 @@ export function pictureIn(glb: Glb, material: number): Picture | string | undefi
   return { bytes, type, info, sampler: json.samplers?.[texture!.sampler ?? -1] ?? {} };
 }
 
-/** Gives a material another colour picture, used as the one there. `given`: those that this file has got already, so that
- *  each is in it once. */
-export function putPicture(w: GlbWriter, m: GltfMaterial, bytes: Uint8Array, type: string, given: { bytes: Uint8Array; image: number }[]) {
-  const { json } = w, pbr = m.pbrMetallicRoughness!, info = pbr.baseColorTexture!, { sampler } = json.textures![info.index], kind = KINDS[type];
-  let image = given.find(p => sameBytes(p.bytes, bytes))?.image;
-  if (image === undefined) given.push({ bytes, image: image = w.addPicture(bytes, type) });
+/** Gives a material another image of the file as its colour picture, used as the one there. */
+export function putPicture(json: Gltf, m: GltfMaterial, image: number, type: string) {
+  const pbr = m.pbrMetallicRoughness!, info = pbr.baseColorTexture!, { sampler } = json.textures![info.index], kind = KINDS[type];
   if (kind && !json.extensionsUsed?.includes(kind)) (json.extensionsUsed ??= []).push(kind);
   const texture = { ...(sampler === undefined ? {} : { sampler }), ...(kind ? { extensions: { [kind]: { source: image } } } : { source: image }) };
   pbr.baseColorTexture = { ...info, index: json.textures!.push(texture) - 1 };
 }
-
-/** Whether two pictures are the same, byte by byte. */
-export const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((v, i) => v === b[i]);
