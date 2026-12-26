@@ -1,18 +1,20 @@
-// The edits folder of a project: several writers in it, the names of its files, and what is broken.
+// Drafts: several writers at one, the names of their files, what is broken, and git.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, test } from "node:test";
+import { Drafts } from "../asset/draft.ts";
 import { loadModel } from "../asset/model.ts";
-import { applyPlan, evaluate, PlanError, type Plan } from "../asset/plan.ts";
-import { Store } from "../asset/store.ts";
+import { OPERATIONS } from "../asset/ops.ts";
+import { applyPlan, evaluate, PlanError, type Place, type Plan } from "../asset/plan.ts";
 import { bytesOf } from "./samples.ts";
 
 const dirs: string[] = [];
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
 function folder() {
-  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "edit-store-")));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "edit-draft-")));
   dirs.push(dir);
   return dir;
 }
@@ -23,7 +25,7 @@ function project() {
 }
 const rock = "assets/rock.glb", crate = "assets/crate.glb";
 const FLAT: Plan = { add: [{ op: "flatten" }] }, MOSS: Plan = { add: [{ op: "cover", with: "moss" }] }, BIG: Plan = { add: [{ op: "scale", size: 1.5 }] };
-const ids = (s: Store, key = rock) => s.get(key).steps.map(x => x.id);
+const ids = (s: Drafts, key = rock) => s.get(key).steps.map(x => x.id);
 /** Runs `f` once, inside the next call of a method. */
 function during(object: object, method: string, f: () => void) {
   const o = object as Record<string, (...a: unknown[]) => unknown>, real = o[method];
@@ -33,7 +35,7 @@ function during(object: object, method: string, f: () => void) {
 // ---------------------------------------------------------------------------------------------- several writers
 
 test("somebody else's edit between reading and writing is built on, not lost", () => {
-  const dir = project(), one = new Store(dir), two = new Store(dir);
+  const dir = project(), one = new Drafts(dir), two = new Drafts(dir);
   // `source` is read after the list and before the new one is written.
   during(one, "source", () => two.apply(rock, FLAT));
   assert.equal(one.apply(rock, MOSS).version, 2);
@@ -45,7 +47,7 @@ test("somebody else's edit between reading and writing is built on, not lost", (
 });
 
 test("an expected version is checked when the change is written, not only before the work", () => {
-  const dir = project(), one = new Store(dir), two = new Store(dir);
+  const dir = project(), one = new Drafts(dir), two = new Drafts(dir);
   during(one, "source", () => two.apply(rock, FLAT));
   assert.throws(() => one.apply(rock, MOSS, {}, { expect: 0 }), /version 1, not 0/);
   assert.deepEqual(ids(one), ["flatten1"]);
@@ -53,11 +55,11 @@ test("an expected version is checked when the change is written, not only before
   assert.throws(() => one.set(rock, "flatten1", "depth", 0.5, { expect: 1 }), /version 2, not 1/);
   assert.throws(() => one.move(rock, -1, 1), /version 2, not 1/);
   assert.equal(one.get(rock).version, 2);
-  assert.deepEqual(readdirSync(join(dir, "edits")), ["assets-rock.json"], "nothing is left lying around");
+  assert.deepEqual(readdirSync(one.folder), [".gitignore", "assets-rock.json"], "nothing is left lying around");
 });
 
 test("the last look at the file and its replacement are one step for other processes, and a crash blocks nobody", () => {
-  const dir = project(), one = new Store(dir), lock = one.file(rock) + ".lock", locked: boolean[] = [], o = one as unknown as { text(key: string): string }, real = o.text;
+  const dir = project(), one = new Drafts(dir), lock = one.file(rock) + ".lock", locked: boolean[] = [], o = one as unknown as { text(key: string): string }, real = o.text;
   o.text = function (key) { locked.push(existsSync(lock)); return real.call(this, key); };
   one.apply(rock, FLAT);
   assert.deepEqual(locked, [false, true]);
@@ -66,11 +68,11 @@ test("the last look at the file and its replacement are one step for other proce
   utimesSync(lock, old, old);
   one.apply(rock, MOSS);
   assert.deepEqual(ids(one), ["flatten1", "cover1"]);
-  assert.deepEqual(readdirSync(join(dir, "edits")), ["assets-rock.json"]);
+  assert.deepEqual(readdirSync(one.folder), [".gitignore", "assets-rock.json"]);
 });
 
 test("somebody who never stops writing makes an edit fail, not wait for ever", () => {
-  const dir = project(), one = new Store(dir), two = new Store(dir), real = one.source.bind(one);
+  const dir = project(), one = new Drafts(dir), two = new Drafts(dir), real = one.source.bind(one);
   let n = 0;
   one.source = key => { two.apply(rock, { add: [{ op: "scale", size: 1 + ++n / 100 }] }); return real(key); };
   assert.throws(() => one.apply(rock, MOSS), /changed by somebody else/);
@@ -78,34 +80,34 @@ test("somebody who never stops writing makes an edit fail, not wait for ever", (
 });
 
 test("somebody with the same process number, as in another container, does not get into a file that is being written", () => {
-  const s = new Store(project()), theirs = () => writeFileSync(`${s.file(rock)}.${process.pid}.tmp`, "theirs");
+  const s = new Drafts(project()), theirs = () => writeFileSync(`${s.file(rock)}.${process.pid}.tmp`, "theirs");
   // Between the text and the look whether somebody else was quicker.
   during(s, "text", () => during(s, "text", theirs));
   s.apply(rock, BIG);
-  assert.deepEqual(ids(new Store(s.project)), ["scale1"]);
+  assert.deepEqual(ids(new Drafts(s.project)), ["scale1"]);
 });
 
 test("a write that fails leaves nothing behind", () => {
-  const s = new Store(project());
+  const s = new Drafts(project());
   // Something that can't be written over is suddenly in the way.
   during(s, "text", () => during(s, "text", () => mkdirSync(join(s.file(rock), "in the way"), { recursive: true })));
   assert.throws(() => s.apply(rock, FLAT));
-  assert.deepEqual(readdirSync(s.folder), ["assets-rock.json"]);
+  assert.deepEqual(readdirSync(s.folder), [".gitignore", "assets-rock.json"]);
 });
 
 // ---------------------------------------------------------------------------------------------- names
 
 test("a file has one key, however it is typed", t => {
-  const dir = project(), s = new Store(dir), link = join(folder(), "link");
+  const dir = project(), s = new Drafts(dir), link = join(folder(), "link");
   for (const name of ["rock", "rock.glb", rock, "./" + rock, "assets/../assets/rock.glb", join(dir, rock), "assets-rock"]) assert.equal(s.resolveKey(name), rock, name);
   if (existsSync(join(dir, "assets/ROCK.GLB"))) assert.equal(s.resolveKey("assets/Rock.glb"), rock);
   else t.diagnostic("this disk tells upper from lower case");
   symlinkSync(dir, link, "junction");
   assert.equal(s.resolveKey(join(link, rock)), rock);
-  assert.equal(new Store(link).resolveKey(join(dir, rock)), rock);
+  assert.equal(new Drafts(link).resolveKey(join(dir, rock)), rock);
   mkdirSync(join(dir, "game/assets"), { recursive: true });
   cpSync(join(dir, crate), join(dir, "game", crate));
-  const inner = new Store(join(dir, "game"));
+  const inner = new Drafts(join(dir, "game"));
   for (const name of ["../" + rock, join(dir, rock)]) assert.throws(() => inner.resolveKey(name), /is not in the project/);
   assert.equal(inner.resolveKey("crate"), crate);
   // Behind a link, the key is the name that the list of assets shows.
@@ -113,7 +115,7 @@ test("a file has one key, however it is typed", t => {
   mkdirSync(join(linked, "real"));
   cpSync(join(dir, rock), join(linked, "real/rock.glb"));
   symlinkSync(join(linked, "real"), join(linked, "assets"), "junction");
-  const behind = new Store(linked);
+  const behind = new Drafts(linked);
   for (const name of ["rock", rock, "real/rock.glb", join(linked, "real/rock.glb")]) assert.equal(behind.resolveKey(name), rock, name);
   try { cpSync(join(dir, rock), outside); symlinkSync(outside, join(dir, "assets/stone.glb")); } catch { t.diagnostic("no links to files here"); }
   if (existsSync(join(dir, "assets/stone.glb"))) for (const name of ["stone", "assets/stone.glb"]) assert.equal(s.resolveKey(name), "assets/stone.glb");
@@ -127,8 +129,8 @@ test("a file has one key, however it is typed", t => {
   assert.equal(s.resolveKey("crate.glb"), "crate.glb", "a whole path wins over the same name in assets");
 });
 
-test("every asset has an edits file and edited files of its own", () => {
-  const dir = project(), s = new Store(dir), names = ["岩", "木", "my rock", "my-rock", "a/b", "a-b", "a_b", "été"];
+test("every asset has a draft and an exported file of its own", () => {
+  const dir = project(), s = new Drafts(dir), names = ["岩", "木", "my rock", "my-rock", "a/b", "a-b", "a_b", "été"];
   mkdirSync(join(dir, "assets/a"));
   const keys = names.map(n => `assets/${n}.glb`);
   for (const k of keys) cpSync(join(dir, rock), join(dir, k));
@@ -139,11 +141,11 @@ test("every asset has an edits file and edited files of its own", () => {
   assert.equal(new Set(keys.map(k => s.handOut(k, join(dir, "out")).path.toLowerCase())).size, keys.length);
   assert.deepEqual(s.edited().problems, []);
   assert.deepEqual(s.edited().keys.sort(), [...keys].sort());
-  assert.equal(s.file(rock), join(dir, "edits/assets-rock.json"), "a plain name stays readable");
+  assert.equal(s.file(rock), join(dir, ".threert/edit/assets-rock.json"), "a plain name stays readable");
 });
 
 test("a name that can be spelled in two ways is one asset", () => {
-  const dir = project(), s = new Store(dir), typed = "assets/F\u00e4sser.glb", dots = typed.normalize("NFD"), mixed = "assets/Mo\u0308bel/T\u00fcr.glb", door = mixed.normalize("NFC");
+  const dir = project(), s = new Drafts(dir), typed = "assets/F\u00e4sser.glb", dots = typed.normalize("NFD"), mixed = "assets/Mo\u0308bel/T\u00fcr.glb", door = mixed.normalize("NFC");
   mkdirSync(join(dir, "assets/Mo\u0308bel"));
   for (const f of [dots, mixed]) cpSync(join(dir, crate), join(dir, f));
   assert.deepEqual(s.glbs().filter(k => /sser|T.*r\.glb/.test(k)).sort(), [typed, door].sort());
@@ -153,44 +155,109 @@ test("a name that can be spelled in two ways is one asset", () => {
 });
 
 test("no name leads out of the project", () => {
-  const dir = project(), inner = new Store(join(dir, "assets"));
+  const dir = project(), inner = new Drafts(join(dir, "assets"));
   for (const key of ["../assets/rock.glb", "sub/../../assets/rock.glb", "..\\assets\\rock.glb", join(dir, rock), "C:\\rock.glb"]) {
     for (const go of [() => inner.source(key), () => inner.apply(key, FLAT)]) assert.throws(go, /is not in the project/, key);
   }
   assert.ok(!existsSync(inner.folder));
   // A file that says so itself, as one from somebody else could.
-  const s = new Store(dir);
+  const s = new Drafts(dir);
   s.apply(rock, FLAT);
-  const text = readFileSync(s.file(rock), "utf8"), file = join(dir, "edits/rock-00000000.json");
-  writeFileSync(file, text.replace(rock, "../rock.glb"));
-  assert.match(s.edited().problems[0].message, /asset is "\.\.\/rock\.glb" and has to be a path in the project/);
+  writeFileSync(join(s.folder, "rock-00000000.json"), readFileSync(s.file(rock), "utf8").replace(rock, "../rock.glb"));
+  assert.match(s.edited().problems[0].message, /Its asset is "\.\.\/rock\.glb", which is no path in the project/);
 });
 
 // ---------------------------------------------------------------------------------------------- what is broken
 
-const CONFLICT = '<<<<<<< HEAD\n{"asset":"assets/rock.glb"}\n=======\n';
+test("whatever a plan can say, a draft can hold and give back", () => {
+  const s = new Drafts(project()), place = { up: [0, 0, 1], at: [0, 0.5, 0], facing: [0, 1, 0] } as Place;
+  for (const [op, o] of Object.entries(OPERATIONS)) for (const end of ["min", "max"] as const) {
+    const values = Object.fromEntries(Object.entries(o.params).map(([k, p]) => [k, p.kind === "number" ? p[end] : p.kind === "choice" ? p.choices.at(-1) : "#FFaa00"]));
+    for (const where of o.where) assert.doesNotThrow(() => s.apply(rock, { add: [{ op, where, ...(o.whole ? {} : { above: 0, below: 0.5 }), part: "Rock", ...values }] }, place, { dry: true }), `${op} ${where} ${end}`);
+  }
+  // A step that was for a spot and is for the top now still knows the spot.
+  s.apply(rock, { add: [{ op: "push" }] }, place, { note: "“Deeper”, they said" });
+  const { steps } = s.apply(rock, { change: [{ step: "push1", where: "top" }] });
+  assert.deepEqual(new Drafts(s.project).get(rock), { key: rock, version: 2, steps, history: [{ id: 1, note: "“Deeper”, they said", steps: ["push1"], current: false }, { id: 2, note: undefined, steps: ["push1"], current: true }] });
+});
 
-test("a renamed asset or a broken edits file is named and leaves the others alone", () => {
-  const dir = project(), s = new Store(dir);
+test("a draft that is not as this ThreeRT makes it is refused with the reason and stays as it is", () => {
+  const s = new Drafts(project()), file = s.file(rock);
+  s.apply(rock, { add: [{ op: "push", distance: 0.1 }, { op: "recolor", color: "#aa3311" }] }, { at: [0, 0.5, 0], facing: [0, 1, 0] });
+  s.apply(rock, FLAT);
+  const good = readFileSync(file, "utf8"), changed = (f: (draft: any, push: any, flat: any) => void) => { const d = JSON.parse(good), [push, , flat] = d.versions[1].steps; f(d, push, flat); return JSON.stringify(d); };
+  const cases: [string, RegExp][] = [
+    ["", /JSON/], ["{", /JSON/], ["<<<<<<< HEAD\n{}\n=======\n", /JSON/], ["null", /Its asset is undefined/], ["[]", /Its asset is undefined/], ["5", /Its asset is undefined/],
+    [changed(d => { d.asset = crate; }), /It is the draft of assets\/crate\.glb, which belongs in assets-crate\.json/],
+    [changed(d => { delete d.source; }), /no source/], [changed(d => { d.versions = {}; }), /no list of versions/],
+    [changed(d => { d.versions[1].id = 1; }), /a number higher than the one before/], [changed(d => { d.versions.reverse(); }), /a number higher/], [changed(d => { d.versions[0] = null; }), /a number higher/],
+    [changed(d => { d.versions[0].steps = "none"; }), /a list of steps/], [changed(d => { d.current = 9; }), /There is no version 9/], [changed(d => { delete d.current; }), /There is no version undefined/],
+    [changed(d => { d.look = 1; }), /a field that this ThreeRT does not know/], [changed(d => { d.versions[0].sliders = []; }), /a field that this ThreeRT does not know/],
+    [changed((_, p) => { p.op = "bend"; }), /push1: There is no operation "bend"/], [changed((_, p) => { p.op = "constructor"; }), /There is no operation "constructor"/],
+    [changed((_, p) => { p.values.distance = 1e9; }), /push1: distance is 1000000000\. Allowed: -\d/], [changed((_, p) => { p.values.turns = 1; }), /push has no value called "turns"/], [changed((_, p) => { p.look = 1; }), /push has no value called "look"/],
+    [changed((_, _p, f) => { f.where = "all"; }), /flatten can't work on "all"/], [changed((_, _p, f) => { f.above = 0.9; f.below = 0.1; }), /Nothing lies between those heights/],
+    ...[(p: any) => { delete p.values.distance; }, (p: any) => { p.values.distance = null; }, (p: any) => { delete p.where; }, (p: any) => { p.up = [0, 0, 0]; }, (p: any) => { p.up = [0, 1]; }, (p: any) => { delete p.seed; }, (p: any) => { p.at = [0, null, 0]; },
+      (p: any) => { delete p.facing; }].map((f): [string, RegExp] => [changed((_, p) => f(p)), /push1: This ThreeRT makes no such step/]),
+    [changed((_, p) => { delete p.at; }), /Nothing was clicked/], [changed((_, p, f) => { f.id = p.id; }), /push1: This ThreeRT makes no such step/], [changed((_, p) => { delete p.id; }), /step 1: This ThreeRT makes/],
+    [changed(d => { d.versions[0].steps[0] = null; }), /step 1: There is no operation undefined/], [good.replace('"seed"', '"__proto__": {}, "seed"'), /push has no value called "__proto__"/],
+  ];
+  for (const [text, says] of cases) {
+    writeFileSync(file, text);
+    for (const go of [() => s.get(rock), () => s.apply(rock, FLAT)]) assert.throws(go, ({ message }: Error) => {
+      assert.match(message, says);
+      assert.ok(message.startsWith(`The draft ${file} can't be read. `) && message.endsWith(" Nothing was changed, and the asset itself is as it was. Delete that file to start again from the asset.") && !message.includes("\n"), message);
+      return true;
+    }, text);
+    assert.equal(readFileSync(file, "utf8"), text);
+  }
+  rmSync(file);
+  assert.equal(s.apply(rock, FLAT).version, 1);
+});
+
+test("what could not be read again is never saved", () => {
+  const s = new Drafts(project());
+  s.apply(rock, FLAT);
+  const was = readFileSync(s.file(rock), "utf8");
+  assert.throws(() => s.apply(rock, BIG, {}, { note: 5 as never }), /can't be read/);
+  assert.equal(readFileSync(s.file(rock), "utf8"), was);
+});
+
+test("git never takes a draft, whatever the project's own rules say", () => {
+  const dir = project(), s = new Drafts(dir), git = (...args: string[]) => execFileSync("git", ["-c", "core.excludesFile=", ...args], { cwd: dir, encoding: "utf8" });
+  s.apply(rock, FLAT, {}, { dry: true }); s.get(rock); s.edited();
+  assert.ok(!existsSync(join(dir, ".threert")), "looking leaves no files");
+  git("init", "-q");
+  writeFileSync(join(dir, ".gitignore"), "!.threert/\n!.threert/edit/\n!*.json\n");
+  s.apply(rock, FLAT);
+  assert.equal(readFileSync(join(s.folder, ".gitignore"), "utf8"), "*\n");
+  git("add", "-A");
+  assert.deepEqual(git("ls-files").split("\n").filter(f => !f.startsWith("assets/")), [".gitignore", ""]);
+  assert.equal(git("status", "--porcelain", "-uall").match(/threert/), null);
+  // One that is gone comes back with the next change.
+  rmSync(join(s.folder, ".gitignore"));
+  s.apply(rock, MOSS);
+  assert.ok(existsSync(join(s.folder, ".gitignore")));
+});
+
+test("a renamed asset or a broken draft is named and leaves the others alone", () => {
+  const dir = project(), s = new Drafts(dir);
   for (const k of [rock, crate]) { s.apply(k, FLAT); s.apply(k, MOSS); }
   renameSync(join(dir, crate), join(dir, "assets/box.glb"));
   assert.deepEqual(ids(s, crate), ["flatten1", "cover1"]);
   assert.equal(s.move(crate, -1), 1, "undo needs no source file");
   assert.throws(() => s.apply(crate, MOSS), /source file of assets\/crate.glb is gone/);
-  writeFileSync(s.file(rock), CONFLICT);
+  // Such as after a crash of the computer. It is not the same as no draft.
+  writeFileSync(s.file(rock), "");
   assert.deepEqual(s.edited().keys, [crate]);
-  assert.match(s.edited().problems[0].message, /^edits\/assets-rock\.json can't be read/);
-  assert.throws(() => s.get(rock), /edits\/assets-rock\.json can't be read/);
-  assert.throws(() => s.apply(rock, FLAT), /can't be read/);
-  assert.equal(readFileSync(s.file(rock), "utf8"), CONFLICT);
+  assert.match(s.edited().problems[0].message, /^The draft .*assets-rock\.json can't be read/);
+  for (const go of [() => s.get(rock), () => s.move(rock, -1), () => s.apply(rock, FLAT), () => s.set(rock, "flatten1", "depth", 0.5), () => s.handOut(rock, dir)]) assert.throws(go, /assets-rock\.json can't be read/);
+  assert.equal(readFileSync(s.file(rock), "utf8"), "");
   assert.equal(s.resolveKey("box"), "assets/box.glb");
-  writeFileSync(s.file(rock), "[]");
-  assert.match(s.edited().problems[0].message, /assets-rock\.json can't be read: the file is \[\] and has to be an object/);
   assert.equal(s.move(crate, -1), 0);
 });
 
 test("the source file counts as changed only when it has changed", () => {
-  const dir = project(), s = new Store(dir);
+  const dir = project(), s = new Drafts(dir);
   assert.equal(s.changedSource(rock), false);
   s.apply(rock, FLAT);
   assert.equal(s.changedSource(rock), false);
@@ -227,7 +294,7 @@ test("a plan with an unknown field, or that is no plan, is refused with an examp
 });
 
 test("a change that changes nothing makes no version, and drops none that was undone", () => {
-  const s = new Store(project()), size = (size: number, dry = false) => s.apply(rock, { change: [{ step: "scale1", size }] }, {}, { dry });
+  const s = new Drafts(project()), size = (size: number, dry = false) => s.apply(rock, { change: [{ step: "scale1", size }] }, {}, { dry });
   s.apply(rock, BIG);
   size(2);
   s.move(rock, -1);

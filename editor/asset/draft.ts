@@ -1,30 +1,53 @@
-// Where edits live in a game project.
+// Drafts: what is being worked on, one file per asset in the project's folder .threert/edit. It has the versions of the
+// asset's list of operations. The folder is local and git leaves it alone. A draft is for this ThreeRT only: a later one
+// need not be able to read it.
 //
-//   edits/<asset>.json   the versions of one asset's operation list (file.ts), tracked by git. A path with more in it than
-//                        plain letters, digits, _ and . has a hash at the end, so that no two share a file
-//
-// A source file is never changed. Undo moves back through the versions; a new edit drops the ones undone before it.
+// The asset's own file is never changed. Undo moves back through the versions; a new edit drops the ones undone before it.
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { FORMAT, inProject, readEdits, writeEdits, type EditsFile } from "./file.ts";
+import { isDeepStrictEqual } from "node:util";
 import { whyNot } from "./describe.ts";
 import { loadModel, saveModel, type Model } from "./model.ts";
-import { applyPlan, evaluate, measureChange, type Place, type Plan, type Result, type Step } from "./plan.ts";
+import { applyPlan, checkSteps, evaluate, measureChange, type Place, type Plan, type Result, type Step } from "./plan.ts";
 import { OPERATIONS } from "./ops.ts";
 
+/** `source`: the hash of the asset's file at the first edit. `current`: the version in force, 0 for the asset as it is. */
+interface Draft { asset: string; source: string; current: number; versions: { id: number; note?: string; steps: Step[] }[] }
+
+/** Whether a key names something in the project: a path with no way out of it. */
+export const inProject = (key: string) => !!key && !/^([\\/]|[a-z]:)/i.test(key) && !key.split(/[\\/]/).includes("..");
 const sha = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const slashes = (path: string) => path.split(sep).join("/");
 /** One spelling for a name: an "ä" on the disk can also be an "a" and two dots, which looks the same. */
 const spelled = (name: string) => name.normalize("NFC");
-/** The file name of an asset's list. What a file name can't say goes into a hash, so no two assets share one. */
+/** The name of an asset's draft. What a file name can't say goes into a hash, so no two assets share one. */
 const fileName = (key: string) => {
   const short = key.replace(/\.glb$/i, "").replace(/[^\w.]+/g, "-").replace(/^-+|-+$/g, "") || "asset";
   return /^[\w./]+\.glb$/.test(key) ? short : `${short}-${sha(new TextEncoder().encode(key)).slice(0, 8)}`;
 };
 
-function expectVersion(file: EditsFile, version?: number) {
-  if (version !== undefined && file.current !== version) throw new Error(`${file.asset} is at version ${file.current}, not ${version}. Nothing was changed. Look at threert edit show ${file.asset} and try again.`);
+/** Reads a draft with the check that plans go through, or says why it can't be read. */
+function readDraft(path: string, text: string): Draft {
+  const must = (ok: unknown, wrong: string) => { if (!ok) throw new Error(wrong); };
+  try {
+    const draft = Object(JSON.parse(text)) as Draft, { asset, source, current, versions } = draft;
+    must(typeof asset === "string" && inProject(asset), `Its asset is ${JSON.stringify(asset)}, which is no path in the project.`);
+    must(basename(path) === fileName(asset) + ".json", `It is the draft of ${asset}, which belongs in ${fileName(asset)}.json.`);
+    must(typeof source === "string" && Array.isArray(versions), "It has no source or no list of versions.");
+    must(versions.every((v, i) => Number.isSafeInteger(v?.id) && v.id > (versions[i - 1]?.id ?? 0) && Array.isArray(v.steps) && typeof (v.note ?? "") === "string"),
+      "Each version needs a number higher than the one before, and a list of steps.");
+    must(current === 0 || versions.some(v => v.id === current), `There is no version ${JSON.stringify(current)}.`);
+    must(isDeepStrictEqual(draft, { asset, source, current, versions: versions.map(({ id, note, steps }) => ({ id, ...(note !== undefined && { note }), steps })) }), "It has a field that this ThreeRT does not know.");
+    for (const { steps } of versions) checkSteps(steps);
+    return draft;
+  } catch (e) {
+    throw new Error(`The draft ${path} can't be read. ${(e as Error).message.replace(/\s+/g, " ").replace(/\.?$/, ".")} Nothing was changed, and the asset itself is as it was. Delete that file to start again from the asset.`);
+  }
+}
+
+function expectVersion(draft: Draft, version?: number) {
+  if (version !== undefined && draft.current !== version) throw new Error(`${draft.asset} is at version ${draft.current}, not ${version}. Nothing was changed. Look at threert edit show ${draft.asset} and try again.`);
 }
 
 /** The step whose number is meant. Throws unless it is there and may have this value. */
@@ -62,28 +85,23 @@ function alone<T>(lock: string, f: () => T): T {
 
 interface How { note?: string; /** Only says what it would do. */ dry?: boolean; /** Refuses to work on another version than this one. */ expect?: number }
 
-export class Store {
+export class Drafts {
   readonly project: string;
   private readonly models = new Map<string, { hash: string; bytes: Uint8Array; model: Model }>();
   constructor(project: string) { this.project = resolve(project); }
 
-  get folder() { return join(this.project, "edits"); }
-  /** Where an asset's list is. */
+  get folder() { return join(this.project, ".threert/edit"); }
+  /** Where an asset's draft is. */
   file(key: string) { return join(this.folder, fileName(key) + ".json"); }
 
-  /** The assets with edits, and what is wrong with the files that can't be read. */
-  edited(): { keys: string[]; problems: { file: string; message: string }[] } {
-    const keys: string[] = [], problems: { file: string; message: string }[] = [];
-    const attempt = (file: string, read: () => void) => { try { read(); } catch (e) { problems.push({ file, message: (e as Error).message }); } };
-    if (existsSync(this.folder)) for (const f of readdirSync(this.folder)) if (f.endsWith(".json")) attempt(f, () => keys.push(this.keyOf(f)));
-    return { keys: [...new Set(keys)], problems };
-  }
-
-  /** The asset whose edits are in this file of the edits folder. */
-  keyOf(file: string): string {
-    const { asset } = readEdits(readFileSync(join(this.folder, file), "utf8"), file);
-    if (fileName(asset) + ".json" !== file) throw new Error(`edits/${file} holds the edits of ${asset}, which belong in edits/${fileName(asset)}.json`);
-    return asset;
+  /** The assets that have a draft, and what is wrong with the drafts that can't be read. */
+  edited() {
+    const keys: string[] = [], problems: { path: string; message: string }[] = [];
+    if (existsSync(this.folder)) for (const f of readdirSync(this.folder)) if (f.endsWith(".json")) {
+      const path = join(this.folder, f);
+      try { keys.push(readDraft(path, readFileSync(path, "utf8")).asset); } catch (e) { problems.push({ path, message: (e as Error).message }); }
+    }
+    return { keys, problems };
   }
 
   /** The key of an asset named on a command line: its path, or its file's name when only one asset has it. */
@@ -133,29 +151,28 @@ export class Store {
 
   private text(key: string) { return existsSync(this.file(key)) ? readFileSync(this.file(key), "utf8") : null; }
 
-  private read(key: string, text = this.text(key)): EditsFile {
-    if (text === null) return { format: FORMAT, asset: key, source: "", current: 0, versions: [] };
-    const file = readEdits(text, basename(this.file(key)));
-    if (file.asset !== key) throw new Error(`${this.file(key)} belongs to ${file.asset}, not ${key}`);
-    return file;
+  private read(key: string, text = this.text(key)): Draft {
+    if (text === null) return { asset: key, source: "", current: 0, versions: [] };
+    const draft = readDraft(this.file(key), text);
+    if (draft.asset !== key) throw new Error(`${this.file(key)} is the draft of ${draft.asset}, not of ${key}`);
+    return draft;
   }
 
   /**
-   * Has `change` work on an asset's file and saves what it did. The game, the command line and agents may write at the
-   * same time: when the file is no longer the one that was read, `change` starts over from the new one. With `expect`
-   * another version than that one is refused instead. Nobody waits for the work, only for that last look and the write.
+   * Has `change` work on an asset's draft and saves what it did. Several people and agents may write at the same time:
+   * when the draft is no longer the one that was read, `change` starts over from the new one. With `expect` another
+   * version than that one is refused instead. Nobody waits for the work, only for that last look and the write.
    */
-  private update<T>(key: string, change: (file: EditsFile) => T, expect?: number): T {
-    const path = this.file(key), name = basename(path), part = beside(path);
+  private update<T>(key: string, change: (draft: Draft) => T, expect?: number): T {
+    const path = this.file(key), part = beside(path);
     for (let tries = 0; tries < 8; tries++) {
-      const text = this.text(key), file = this.read(key, text), was = JSON.stringify(file);
-      expectVersion(file, expect);
-      const result = change(file);
-      if (JSON.stringify(file) === was) return result;
-      mkdirSync(this.folder, { recursive: true });
-      const next = writeEdits(file);
+      const text = this.text(key), draft = this.read(key, text), was = JSON.stringify(draft);
+      expectVersion(draft, expect);
+      const result = change(draft), next = JSON.stringify(draft);
+      if (next === was) return result;
       // What the next command could not read is never saved.
-      readEdits(next, name);
+      readDraft(path, next);
+      this.makeFolder();
       try {
         writeFileSync(part, next);
         if (alone(path + ".lock", () => this.text(key) === text && (renameSync(part, path), true))) return result;
@@ -164,11 +181,17 @@ export class Store {
     throw new Error(`${key} is being changed by somebody else all the time. Nothing was changed. Try again.`);
   }
 
+  /** Whatever the project's own rules for git say, this one keeps the drafts out of it. */
+  private makeFolder() {
+    mkdirSync(this.folder, { recursive: true });
+    try { writeFileSync(join(this.folder, ".gitignore"), "*\n", { flag: "wx" }); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
+  }
+
   /** The list in force, and all others. Needs no source file. */
   get(key: string) {
-    const file = this.read(key), now = this.now(file);
-    return { key, version: file.current, steps: now?.steps ?? [],
-      history: file.versions.map(v => ({ id: v.id, by: v.by, note: v.note, steps: v.steps.map(s => s.id), current: v.id === file.current })) };
+    const { current, versions } = this.read(key);
+    return { key, version: current, steps: versions.find(v => v.id === current)?.steps ?? [],
+      history: versions.map(v => ({ id: v.id, note: v.note, steps: v.steps.map(s => s.id), current: v.id === current })) };
   }
 
   /** Throws when another version than this is in force. */
@@ -177,14 +200,14 @@ export class Store {
   /** Whether the source file is another one than at the first edit. */
   changedSource(key: string) { const { source } = this.read(key); return !!source && source !== this.source(key).hash; }
 
-  private now(file: EditsFile) { return file.versions.find(v => v.id === file.current); }
+  private now(draft: Draft) { return draft.versions.find(v => v.id === draft.current)?.steps ?? []; }
 
   /** Adds a version after the current one. The caller has checked the steps. */
-  private commit(file: EditsFile, steps: Step[], note?: string) {
-    const id = file.versions.reduce((n, v) => Math.max(n, v.id), 0) + 1;
-    file.versions = [...file.versions.slice(0, file.versions.findIndex(v => v.id === file.current) + 1), { id, by: "cli", note, steps }];
-    file.source ||= this.source(file.asset).hash;
-    return file.current = id;
+  private commit(draft: Draft, steps: Step[], note?: string) {
+    const { versions, current } = draft, id = (versions.at(-1)?.id ?? 0) + 1;
+    draft.versions = [...versions.slice(0, versions.findIndex(v => v.id === current) + 1), { id, note, steps }];
+    draft.source ||= this.source(draft.asset).hash;
+    return draft.current = id;
   }
 
   /** Checks a plan and makes it the new version, or throws and changes nothing. */
@@ -193,12 +216,12 @@ export class Store {
   }
 
   private change(key: string, { note, dry, expect }: How, make: (before: Step[], model: Model) => Step[]) {
-    return this.update(key, file => {
-      const { model } = this.source(key), before = this.now(file)?.steps ?? [];
+    return this.update(key, draft => {
+      const { model } = this.source(key), before = this.now(draft);
       if (!model.parts.length) throw new Error(`${key} has ${whyNot(model.skipped)}`);
       const steps = make(before, model), old = evaluate(model, before).model, now = evaluate(model, steps);
       for (const p of now.model.parts) if (p.position.some(v => !Number.isFinite(v))) throw new Error(`The edit would break the surface of ${p.name}`);
-      const changed = JSON.stringify(steps) !== JSON.stringify(before), version = changed && !dry ? this.commit(file, steps, note) : file.current;
+      const changed = JSON.stringify(steps) !== JSON.stringify(before), version = changed && !dry ? this.commit(draft, steps, note) : draft.current;
       return { key, version, changed, steps, warnings: now.warnings, change: measureChange(old, now.model) };
     }, expect);
   }
@@ -213,10 +236,10 @@ export class Store {
 
   /** Moves one version back (-1) or forward (1). Returns the version now in force: 0 is the source. */
   move(key: string, by: -1 | 1, expect?: number): number {
-    return this.update(key, file => {
-      const at = file.versions.findIndex(v => v.id === file.current), next = at + by;
-      if (next < -1 || next >= file.versions.length || (by < 0 && at < 0)) throw new Error(by < 0 ? `${key} has nothing to undo` : `${key} has nothing to redo`);
-      return file.current = next < 0 ? 0 : file.versions[next].id;
+    return this.update(key, draft => {
+      const at = draft.versions.findIndex(v => v.id === draft.current), next = at + by;
+      if (next < -1 || next >= draft.versions.length) throw new Error(`${key} has nothing to ${by < 0 ? "undo" : "redo"}`);
+      return draft.current = next < 0 ? 0 : draft.versions[next].id;
     }, expect);
   }
 
@@ -229,8 +252,8 @@ export class Store {
   }
 
   private finished(key: string, expect?: number) {
-    const file = this.read(key), steps = this.now(file)?.steps ?? [], { bytes, model } = this.source(key), version = file.current;
-    expectVersion(file, expect);
+    const draft = this.read(key), steps = this.now(draft), { bytes, model } = this.source(key), version = draft.current;
+    expectVersion(draft, expect);
     const { model: after, warnings } = evaluate(model, steps);
     return { name: `${fileName(key)}-v${version}.glb`, warnings, bytes: steps.length ? saveModel(bytes, model, after) : bytes };
   }

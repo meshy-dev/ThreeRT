@@ -2,6 +2,7 @@
 //
 // A plan adds steps, changes the values of steps that are already there, or removes them. It applies completely or
 // not at all. Every refusal names the step, the bad value, what is allowed, and a corrected step that passes.
+import { isDeepStrictEqual } from "node:util";
 import { Body, normalize, type Model, type Part, type Vec3 } from "./model.ts";
 import { OPERATIONS, type Param, type Target, type Values, type Where, type Operation } from "./ops.ts";
 
@@ -35,7 +36,7 @@ const TARGET = ["part", "where", "above", "below"];
 export const allowed = (p: Param) => p.kind === "number" ? `${p.min} to ${p.max} (${p.unit})`
   : p.kind === "choice" ? p.choices.join(", ") : "a colour such as #8a4b2f";
 /** Whether an operation takes this value. */
-export const fits = (p: Param, value: unknown) => p.kind === "number" ? typeof value === "number" && value >= p.min && value <= p.max
+const fits = (p: Param, value: unknown) => p.kind === "number" ? typeof value === "number" && value >= p.min && value <= p.max
   : typeof value === "string" && (p.kind === "choice" ? p.choices.includes(value) : /^#[0-9a-f]{6}$/i.test(value));
 
 /** A step that passes: the written one with every bad field put right. */
@@ -183,6 +184,22 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
   }
   if (problems.length) throw new PlanError(problems);
   return next;
+}
+
+const numbers = (v: unknown) => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite), direction = (v: unknown) => numbers(v) && (v as Vec3).some(n => n);
+
+/** Throws unless these are steps as applyPlan makes them: each passes the check of a new one, and has nothing else in it. */
+export function checkSteps(steps: Step[]) {
+  const problems: Problem[] = [], ids = new Set<unknown>();
+  for (const [i, step] of steps.entries()) {
+    const { id, op, values, up, seed, at, facing, ...target } = Object(step) as Step, label = typeof id === "string" ? id : `step ${i + 1}`;
+    const spot = at && { at, facing }, checked = checkStep(label, { ...values, ...target, op }, target.part ? [target.part] : [], !!at, problems);
+    if (checked && !(isDeepStrictEqual(step, { id: label, op, ...checked.target, values: checked.values, up, seed, ...spot })
+      && !ids.has(id) && direction(up) && Number.isSafeInteger(seed) && (!at || numbers(at) && direction(facing)))) problems.push({ step: label, message: "This ThreeRT makes no such step." });
+    ids.add(id);
+  }
+  // The examples are for somebody who writes a plan.
+  if (problems.length) throw new PlanError(problems.map(({ example, ...p }) => p));
 }
 
 export interface Result { model: Model; warnings: { step: string; message: string }[] }

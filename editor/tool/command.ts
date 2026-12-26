@@ -4,11 +4,10 @@ import { existsSync, readFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import type { Args } from "../../cli/threert.ts";
 import { describe, partFacts, whyNot, writeStep } from "../asset/describe.ts";
-import { inProject } from "../asset/file.ts";
+import { Drafts, inProject } from "../asset/draft.ts";
 import { editOptions } from "./flags.ts";
 import { OPERATIONS } from "../asset/ops.ts";
 import { allowed, evaluate, type Place, type Plan, type WrittenStep } from "../asset/plan.ts";
-import { Store } from "../asset/store.ts";
 
 export const EDIT_HELP = `threert edit: change a game's 3D assets with a list of operations
 
@@ -37,7 +36,8 @@ Options, with the commands that take them. A command refuses all others.
   --note <text>     what to call the change in the history (apply)
 
 Several programs may edit at once: a change is made to the newest version, or refused when --expect names another.
-A plan applies completely or not at all. Edits are kept in the project's edits folder; asset files are never changed.
+A plan applies completely or not at all. Edits are drafts in the project's folder .threert/edit, which git leaves alone.
+Asset files are never changed.
 `;
 
 export async function edit(args: Args) {
@@ -59,32 +59,32 @@ export async function edit(args: Args) {
     return;
   }
   if (!existsSync(project)) throw new Error(`There is no folder ${project}`);
-  const store = new Store(project), assets = assetsOf(project);
+  const drafts = new Drafts(project), assets = assetsOf(project);
   const say = (data: unknown, text: string) => console.log(json ? JSON.stringify(data, null, 1) : text);
 
   if (command === "list") {
-    const { keys, problems } = store.edited(), files = [...new Set([...store.glbs(assets), ...keys])];
+    const { keys, problems } = drafts.edited(), files = [...new Set([...drafts.glbs(assets), ...keys])];
     interface Row { key: string; parts: string[]; version: number; steps: string[]; skipped: string[]; /** Why it can't be read. */ error?: string }
     const rows = files.map(key => {
       const row: Row = { key, parts: [], version: 0, steps: [], skipped: [] };
       try {
-        const { version, steps } = store.get(key);
+        const { version, steps } = drafts.get(key);
         Object.assign(row, { version, steps: steps.map(s => s.id) });
-        const { parts, skipped } = store.source(key).model;
+        const { parts, skipped } = drafts.source(key).model;
         return Object.assign(row, { parts: [...new Set(parts.map(p => p.name))], skipped });
       } catch (e) { return { ...row, error: (e as Error).message }; }
     });
-    // A file that can't be read and belongs to none of the assets above.
-    for (const p of problems) if (!files.some(key => store.file(key) === join(store.folder, p.file))) rows.push({ key: "edits/" + p.file, parts: [], version: 0, steps: [], skipped: [], error: p.message });
+    // A draft that can't be read and belongs to none of the assets above.
+    for (const p of problems) if (!files.some(key => drafts.file(key) === p.path)) rows.push({ key: relative(project, p.path), parts: [], version: 0, steps: [], skipped: [], error: p.message });
     say(rows, rows.map(r => `${r.key}  ·  ${r.error ?? (r.parts.length ? [r.parts.join(", "), ...r.skipped.map(s => "can't be edited: " + s)].join("  ·  ") : whyNot(r.skipped))}${r.version ? `  ·  version ${r.version}: ${r.steps.join(", ") || "as the source"}` : ""}`).join("\n") || `There are no GLB files in ${join(project, assets)}. An asset elsewhere can be named by its path, and threert.json can name another folder as "assets".`);
     return;
   }
   if (!name) throw new Error(`threert edit ${command} <asset>. See threert edit list.`);
-  const key = store.resolveKey(name, assets);
+  const key = drafts.resolveKey(name, assets);
   const expect = str("expect") === undefined ? undefined : number(str("expect")!);
   if (Number.isNaN(expect)) throw new Error("--expect needs the number of a version, such as 3");
   // Now, so that no model is asked in vain, and again when the change is saved.
-  store.expect(key, expect);
+  drafts.expect(key, expect);
   const vector = (flag: string) => {
     const v = str(flag)?.split(",").map(number);
     if (v && (v.length !== 3 || v.some(n => !Number.isFinite(n)))) throw new Error(`--${flag} needs three numbers such as 0,1,0`);
@@ -99,10 +99,10 @@ export async function edit(args: Args) {
 
   switch (command) {
     case "show": {
-      const now = store.get(key), { model } = store.source(key), up = vector("up"), result = evaluate(model, now.steps), facts = partFacts(result.model, up);
+      const now = drafts.get(key), { model } = drafts.source(key), up = vector("up"), result = evaluate(model, now.steps), facts = partFacts(result.model, up);
       say({ key, version: now.version, size: facts.size, parts: facts.parts, steps: now.steps, skipped: model.skipped, warnings: result.warnings },
         [describe({ name: key, source: model, steps: now.steps, up }), `Version ${now.version}`, ...result.warnings.map(w => `Warning, ${w.step}: ${w.message}`),
-          ...model.skipped.map(s => "Can't be edited: " + s), ...(store.changedSource(key) ? ["The source file has changed since the first edit. The edits run on the new file."] : [])].join("\n"));
+          ...model.skipped.map(s => "Can't be edited: " + s), ...(drafts.changedSource(key) ? ["The source file has changed since the first edit. The edits run on the new file."] : [])].join("\n"));
       return;
     }
     case "apply": {
@@ -111,33 +111,33 @@ export async function edit(args: Args) {
       const plan: Plan = step ? { add: [parse(step, "--step", STEP) as WrittenStep] } : parse(file === "-" ? readFileSync(0, "utf8") : readFileSync(resolve(file!), "utf8"), file!, `{"add":[${STEP}]}`) as Plan;
       const where = place(), unused = idle(plan, flags.has("at"), flags.has("up"));
       if (unused) throw new Error(`${unused} Nothing was done.`);
-      report(store.apply(key, plan, where, { note: str("note"), dry: flags.has("dry-run"), expect }));
+      report(drafts.apply(key, plan, where, { note: str("note"), dry: flags.has("dry-run"), expect }));
       return;
     }
     case "set": {
       const [id, param, ...more] = (rest[0] ?? "").split("."), value = number(rest[1] ?? "");
-      if (!id || !param || more.length || !Number.isFinite(value)) throw new Error(`threert edit set ${name} <step>.<value> <number>, for example ${example(store, key)}`);
-      report(store.set(key, id, param, value, { dry: flags.has("dry-run"), expect }));
+      if (!id || !param || more.length || !Number.isFinite(value)) throw new Error(`threert edit set ${name} <step>.<value> <number>, for example ${example(drafts, key)}`);
+      report(drafts.set(key, id, param, value, { dry: flags.has("dry-run"), expect }));
       return;
     }
     case "undo": case "redo": {
-      const version = store.move(key, command === "undo" ? -1 : 1, expect), { steps } = store.get(key);
+      const version = drafts.move(key, command === "undo" ? -1 : 1, expect), { steps } = drafts.get(key);
       say({ key, version, steps: steps.map(writeStep) }, `${key} is at version ${version}: ${steps.map(s => s.id).join(", ") || "as the source"}`);
       return;
     }
     case "history": {
-      const { history, version } = store.get(key);
-      say(history, [`${version === 0 ? "→" : " "} 0  the source`, ...history.map(h => `${h.current ? "→" : " "} ${h.id}  ${h.steps.join(", ") || "as the source"}${h.note ? `  ·  “${h.note}”` : ""}  (${h.by})`)].join("\n"));
+      const { history, version } = drafts.get(key);
+      say(history, [`${version === 0 ? "→" : " "} 0  the source`, ...history.map(h => `${h.current ? "→" : " "} ${h.id}  ${h.steps.join(", ") || "as the source"}${h.note ? `  ·  “${h.note}”` : ""}`)].join("\n"));
       return;
     }
     case "export": {
-      const { path, warnings } = store.handOut(key, resolve(str("out") ?? "."), expect);
+      const { path, warnings } = drafts.handOut(key, resolve(str("out") ?? "."), expect);
       say({ path, warnings }, [relative(process.cwd(), path), ...warnings.map(w => `Warning, ${w.step}: ${w.message}`)].join("\n"));
       return;
     }
   }
 
-  function report(r: ReturnType<Store["apply"]>) {
+  function report(r: ReturnType<Drafts["apply"]>) {
     const { change: c } = r, size = (v: number[]) => v.map(n => Math.round(n * 1000) / 1000).join(" × ");
     say({ key: r.key, version: r.version, changed: r.changed, steps: r.steps.map(writeStep), change: c, warnings: r.warnings }, [
       !r.changed ? `${r.key} stays at version ${r.version}: nothing to change` : flags.has("dry-run") ? `${r.key} would change` : `${r.key} is at version ${r.version}`,
@@ -167,8 +167,8 @@ function assetsOf(project: string): string {
   return assets;
 }
 
-function example(store: Store, key: string) {
-  const s = store.get(key).steps.find(x => Object.values(OPERATIONS[x.op].params).some(p => p.kind === "number"));
+function example(drafts: Drafts, key: string) {
+  const s = drafts.get(key).steps.find(x => Object.values(OPERATIONS[x.op].params).some(p => p.kind === "number"));
   if (!s) return "flatten1.amount 0.5 (it has no steps with numbers yet)";
   const [param, p] = Object.entries(OPERATIONS[s.op].params).find(([, q]) => q.kind === "number")!;
   return `${s.id}.${param} ${p.default}`;

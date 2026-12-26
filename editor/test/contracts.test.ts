@@ -25,7 +25,7 @@ function files(root: string, skip: (path: string) => boolean = () => false): str
 
 test("every contract names the tests that hold it, and they exist", () => {
   const page = readFileSync(join(editor, "INTENTION.md"), "utf8"), rows = [...page.matchAll(/^\| (\d+) \| (.+?) \| (.+) \|$/gm)], known = new Map<string, string>();
-  assert.ok(rows.length >= 8, "a contract was dropped");
+  assert.ok(rows.length >= 7, "a contract was dropped");
   assert.deepEqual(rows.map(r => r[0]), page.match(/^\s*\|\s*\d.*$/gm), "a row that is not written as the others, or names no test");
   // A later contract can stand in any of the tables.
   assert.deepEqual(rows.map(r => Number(r[1])).sort((a, b) => a - b), rows.map((_, i) => i + 1), "each number once, and none left out");
@@ -52,7 +52,7 @@ test("whatever is done with an edit, the project's own files stay as they are", 
   dirs.push(dir);
   cpSync(join(editor, "sample/rock-yard/assets"), join(dir, "assets"), { recursive: true });
   writeFileSync(join(dir, "threert.json"), '{"assets":"assets"}\n');
-  const own = () => files(dir, p => p === "edits" || p === ".threert").map(p => [p, hash(p)]), was = own();
+  const own = () => files(dir, p => p === ".threert").map(p => [p, hash(p)]), was = own();
   t.mock.method(console, "log", () => {});
   const run = (...args: string[]) => edit(parseArgs(["edit", ...args, "--project", dir]));
   await run("apply", "rock", "--step", '{"op":"flatten","depth":0.4}');
@@ -61,6 +61,6 @@ test("whatever is done with an edit, the project's own files stay as they are", 
   await run("export", "crate", "--out", join(dir, ".threert/work"));
   for (const command of ["undo", "redo", "show", "history"]) await run(command, "crate");
   await run("list");
-  assert.deepEqual(files(join(dir, "edits")), ["assets-crate.json", "assets-rock.json"]);
+  assert.deepEqual(files(join(dir, ".threert/edit")), [".gitignore", "assets-crate.json", "assets-rock.json"]);
   assert.deepEqual(own(), was);
 });

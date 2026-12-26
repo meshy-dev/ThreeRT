@@ -28,7 +28,7 @@ test("list, show and ops say what there is", async () => {
   assert.deepEqual(show.parts.map((q: { name: string }) => q.name).sort(), ["Base", "Cap", "Lamp", "Post"]);
   assert.ok(ops.length >= 10 && ops.every((o: { doc: string; values: object }) => o.doc && Object.keys(o.values).length));
   assert.match(one, /depth: 0\.02 to 0\.8/);
-  assert.ok(!existsSync(join(p.dir, "edits")), "looking leaves no files");
+  assert.ok(!existsSync(join(p.dir, ".threert")), "looking leaves no files");
 });
 
 test("show says as data what it says as text: the edited object", async () => {
@@ -81,18 +81,18 @@ test("what is wrong is refused with a way to put it right, and nothing is writte
   assert.match(expect, /version 0, not 3/);
   assert.match(value, /no step flatten1/);
   assert.match(dry, /would change/);
-  assert.ok(!existsSync(join(p.dir, "edits")) || !readdirSync(join(p.dir, "edits")).includes("rock.json") && !readdirSync(join(p.dir, "edits")).some(f => /rock/.test(f)));
+  assert.ok(!existsSync(join(p.dir, ".threert")));
 });
 
 test("numbers that start with a minus and a clicked spot can be typed", async () => {
   const p = project();
   await p.ok("apply", "rock", "--at", "-0.3,0.5,0.6", "--facing", "-0.2,0.1,0.9", "--step", '{"op":"push","distance":-0.2}');
-  const { steps } = JSON.parse(readFileSync(join(p.dir, "edits/assets-rock.json"), "utf8")).versions[0];
+  const { steps } = JSON.parse(readFileSync(join(p.dir, ".threert/edit/assets-rock.json"), "utf8")).versions[0];
   assert.deepEqual(steps[0].at, [-0.3, 0.5, 0.6]);
 });
 
 test("an option that a command can't follow is refused, never ignored", async () => {
-  const p = project(), file = join(p.dir, "edits/assets-rock.json");
+  const p = project(), file = join(p.dir, ".threert/edit/assets-rock.json");
   await p.ok("apply", "rock", "--step", '{"op":"flatten"}');
   await p.ok("set", "rock", "flatten1.depth", "0.5");
   const was = readFileSync(file, "utf8");
@@ -111,7 +111,7 @@ test("an option that a command can't follow is refused, never ignored", async ()
 });
 
 test("what is typed too much or twice is refused, never dropped", async () => {
-  const p = project(), flat = '{"op":"flatten"}', file = join(p.dir, "edits/assets-rock.json");
+  const p = project(), flat = '{"op":"flatten"}', file = join(p.dir, ".threert/edit/assets-rock.json");
   await p.ok("apply", "rock", "--step", flat);
   const was = readFileSync(file, "utf8");
   const [dry, version, two, value, list, steps, ops] = await Promise.all([p.no("set", "rock", "flatten1.depth", "0.2", "--dry-run=false"), p.no("undo", "rock", "1"), p.no("undo", "rock", "crate"), p.no("set", "rock", "flatten1.depth", "0.2", "flatten1.amount", "0.5"), p.no("list", "rock"),
@@ -130,7 +130,7 @@ test("what is no number, no direction and no operation is refused before anythin
   const p = project(), flat = '{"op":"flatten"}';
   await p.ok("apply", "rock", "--step", flat);
   await p.ok("apply", "rock", "--step", '{"op":"recolor","color":"#aa3311"}');
-  const was = readFileSync(join(p.dir, "edits/assets-rock.json"), "utf8");
+  const was = readFileSync(join(p.dir, ".threert/edit/assets-rock.json"), "utf8");
   const [empty, word, up, facing, missing, own, one, click, color] = await Promise.all([p.no("set", "rock", "flatten1.amount", ""), p.no("undo", "rock", "--expect", "abc"), p.no("apply", "rock", "--up", "0,0,0", "--step", flat),
     p.no("apply", "rock", "--at", "0,0,0", "--facing", "0,0,0", "--step", flat), p.no("ops", "nope", "--json"), p.no("ops", "toString"), p.json("ops", "flatten"), p.no("apply", "rock", "--step", '{"op":"push","where":"click"}'),
     p.no("set", "rock", "recolor1.color", "3")]);
@@ -141,7 +141,7 @@ test("what is no number, no direction and no operation is refused before anythin
   assert.deepEqual(one.map((o: { op: string }) => o.op), ["flatten"]);
   assert.match(click, /Allowed: click with --at x,y,z on the command line, top, bottom/);
   assert.match(color, /color of recolor1 is no number\. A plan changes it: \{"change":\[\{"step":"recolor1","color":"#aa3311"\}\]\}/);
-  assert.equal(readFileSync(join(p.dir, "edits/assets-rock.json"), "utf8"), was);
+  assert.equal(readFileSync(join(p.dir, ".threert/edit/assets-rock.json"), "utf8"), was);
 });
 
 test("a spot, its direction and a way up that no step uses are refused", async () => {
@@ -150,7 +150,7 @@ test("a spot, its direction and a way up that no step uses are refused", async (
   assert.match(spot, /--at names a spot, and no step is for it.*"where":"click"/);
   assert.match(facing, /--facing is the direction of the spot that --at names/);
   assert.match(show, /show does not take --at/);
-  assert.ok(!existsSync(join(p.dir, "edits")));
+  assert.ok(!existsSync(join(p.dir, ".threert")));
   await p.ok("apply", "rock", "--at", "0,1,0", "--step", '{"op":"push"}');
   plan("amount.json", '{"change":[{"step":"push1","distance":0.1}]}'); plan("spot.json", '{"change":[{"step":"push1","where":"click"}]}');
   const [change, up, same, more] = await Promise.all([p.no("apply", "rock", "--at", "1,0,0", "--plan", "amount.json"), p.no("apply", "rock", "--up", "1,0,0", "--plan", "amount.json"), p.no("apply", "rock", "--up", "1,0,0", "--plan", "spot.json"), p.no("set", "rock", "push1.distance.x", "0.2")]);
@@ -198,25 +198,25 @@ test("a plan with a field that does not exist is refused as a whole", async () =
     assert.match(said[i], says);
     assert.match(said[i], /For example '?\{"add":\[\{"op":"flatten"/);
   }
-  assert.ok(!existsSync(join(p.dir, "edits")));
+  assert.ok(!existsSync(join(p.dir, ".threert")));
 });
 
-test("a renamed asset and a broken edits file are listed with the reason, and the rest works", async () => {
+test("a renamed asset and a broken draft are listed with the reason, and the rest works", async () => {
   const p = project();
   for (const name of ["rock", "crate", "lantern"]) await p.ok("apply", name, "--step", '{"op":"flatten"}');
   renameSync(join(p.dir, "assets/rock.glb"), join(p.dir, "assets/stone.glb"));
-  writeFileSync(join(p.dir, "edits/assets-crate.json"), "<<<<<<< HEAD\n{}\n=======");
-  writeFileSync(join(p.dir, "edits/assets-old.json"), "{");
+  writeFileSync(join(p.dir, ".threert/edit/assets-crate.json"), "<<<<<<< HEAD\n{}\n=======");
+  writeFileSync(join(p.dir, ".threert/edit/assets-old.json"), "{");
   const [rows, text, show, crate] = await Promise.all([p.json("list"), p.ok("list"), p.ok("show", "lantern"), p.no("show", "crate")]);
   const of = (key: string) => rows.find((r: { key: string }) => r.key === key);
   assert.equal(rows.length, 7);
   assert.deepEqual([of("assets/rock.glb").version, of("assets/rock.glb").steps], [1, ["flatten1"]]);
   assert.match(of("assets/rock.glb").error, /source file of assets\/rock.glb is gone/);
-  assert.match(of("assets/crate.glb").error, /edits\/assets-crate\.json can't be read/);
-  assert.match(of("edits/assets-old.json").error, /can't be read/);
+  assert.match(of("assets/crate.glb").error, /The draft .*assets-crate\.json can't be read/);
+  assert.match(of(".threert/edit/assets-old.json").error, /can't be read/);
   assert.match(text, /assets\/mushroom\.glb {2}·/);
   assert.match(show, /Version 1/);
-  assert.match(crate, /edits\/assets-crate\.json can't be read/);
+  assert.match(crate, /The draft .*assets-crate\.json can't be read/);
   assert.match(await p.ok("undo", "rock"), /version 0/);
 });
 
@@ -226,9 +226,9 @@ test("another spelling of the path is the same asset, and a file outside the pro
   cpSync(join(p.dir, "assets/crate.glb"), join(p.dir, typed.normalize("NFD")));
   assert.equal((await p.json("apply", typed, "--step", '{"op":"flatten"}')).key, typed);
   assert.equal((await p.json("undo", "F\u00e4sser")).key, typed);
-  rmSync(join(p.dir, "edits"), { recursive: true });
+  rmSync(join(p.dir, ".threert"), { recursive: true });
   await p.ok("apply", "./assets/crate.glb", "--step", '{"op":"flatten"}');
-  assert.deepEqual(readdirSync(join(p.dir, "edits")), ["assets-crate.json"]);
+  assert.deepEqual(readdirSync(join(p.dir, ".threert/edit")), [".gitignore", "assets-crate.json"]);
   assert.equal((await p.json("show", "crate")).version, 1);
   cpSync(join(p.dir, "assets/crate.glb"), join(p.dir, "inner/assets/box.glb"));
   assert.match(await p.no("apply", "../assets/crate.glb", "--project", "inner", "--step", '{"op":"flatten"}'), /is not in the project/);
