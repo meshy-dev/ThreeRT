@@ -60,43 +60,57 @@ int main(void) {
   u64 last = host_ticks();
   u32 frames = 0;
   while (!quit && !error) {
-    host_stage = "system";
-    sysUtilCheckCallback();
-    host_pad pad;
-    host_pad_read(&pad);
-    shell_input(&pad);
-    if (shell_exit_wanted() || gpu.stuck) break;
-    if ((pad.buttons & (PAD_L1 | PAD_R1 | PAD_START)) == (PAD_L1 | PAD_R1 | PAD_START)) break;
-
     u64 now = host_ticks();
-    double dt = host_seconds(now - last);
+    track(&frame, host_ms(now - last));
+    bool late = host_seconds(now - last) > 0.25;
     last = now;
-    track(&frame, (float)(dt * 1000));
-    if (dt > 0.25) dt = 1.0 / 59.94;
-    // Time goes on by what the screen shows, however the timer jittered.
-    else if (gpu.refreshes - 1 < 8) dt = gpu.refreshes / 59.94;
-    if (fixed_step > 0) dt = (double)fixed_step;
+    bool leave = false;
+    float app = 0, record = 0;
+    // The app says what every picture shows. The first of a frame is a whole
+    // one; how many follow it is for the renderer to say.
+    for (int i = 0; i < scene_pictures() && !error; i++) {
+      host_stage = "system";
+      sysUtilCheckCallback();
+      host_pad pad;
+      host_pad_read(&pad);
+      shell_input(&pad);
+      leave = shell_exit_wanted() || gpu.stuck
+        || (pad.buttons & (PAD_L1 | PAD_R1 | PAD_START)) == (PAD_L1 | PAD_R1 | PAD_START);
+      if (leave && !i) break;
 
-    const double args[6] = { dt, pad.buttons, pad.lx, pad.ly, pad.rx, pad.ry };
-    host_stage = "app";
-    u64 t = host_ticks();
-    error = aot_frame(args, 6);
-    if (error) { host_log("app: %s", error); break; }
-    track(&game, host_ms(host_ticks() - t));
+      // Time goes on by what the screen shows, however the timer jittered.
+      double dt = 1 / 59.94;
+      if (!late && gpu.refreshes - 1 < 8) dt *= (double)gpu.refreshes / scene_pictures();
+      if (fixed_step > 0) dt = (double)fixed_step;
 
-    host_stage = "begin";
-    gpu_begin();
-    t = host_ticks();
-    host_stage = "draw";
-    scene_draw();
-    track(&draw, host_ms(host_ticks() - t));
+      const double args[6] = { dt, pad.buttons, pad.lx, pad.ly, pad.rx, pad.ry };
+      host_stage = "app";
+      u64 t = host_ticks();
+      error = aot_frame(args, 6);
+      if (error) host_log("app: %s", error);
+      app += host_ms(host_ticks() - t);
+      if (!i) {
+        if (error) break;
+        host_stage = "begin";
+        gpu_begin();
+      } else gpu_show();
+      t = host_ticks();
+      host_stage = "draw";
+      if (i) scene_between();
+      else scene_draw();
+      record += host_ms(host_ticks() - t);
+    }
+    if (error || (leave && !record)) break;
+    track(&game, app);
+    track(&draw, record);
     host_stage = "end";
     gpu_end();
     track(&rsx, gpu.gpu_ms);
-    t = host_ticks();
+    u64 t = host_ticks();
     host_stage = "idle";
     aot_idle();
     track(&idle, host_ms(host_ticks() - t));
+    if (leave) break;
 
     host_stage = "reload";
     if (shell_reload_wanted()) {
@@ -117,12 +131,14 @@ int main(void) {
       const char *names[24];
       float ms[24];
       char passes[512] = "", *p = passes;
+      u32 shown, refreshes;
+      gpu_shown(&shown, &refreshes);
       int n = gpu_timings(names, ms, 24);
       for (int i = 0; i < n && p < passes + 460; i++) p += sprintf(p, "%s\"%s\":%.2f", i ? "," : "", names[i], (double)ms[i]);
-      shell_status("{\"ok\":true,\"frame\":%u,\"tv\":[%u,%u],\"ms\":%.2f,\"peak\":%.2f,\"game\":%.2f,\"gamePeak\":%.2f,"
+      shell_status("{\"ok\":true,\"frame\":%u,\"shown\":[%u,%u],\"tv\":[%u,%u],\"ms\":%.2f,\"peak\":%.2f,\"game\":%.2f,\"gamePeak\":%.2f,"
                    "\"draw\":%.2f,\"gc\":%.2f,\"gcPeak\":%.2f,\"rsx\":%.2f,\"rsxPeak\":%.2f,\"passes\":{%s},"
                    "\"scene\":%s,\"heap\":[%u,%u,%u,%u],\"vram\":%u}",
-                   gpu.frame, gpu.tv_width, gpu.tv_height, (double)frame.value, (double)frame.peak,
+                   gpu.frame, shown, refreshes, gpu.tv_width, gpu.tv_height, (double)frame.value, (double)frame.peak,
                    (double)game.value, (double)game.peak, (double)draw.value, (double)idle.value, (double)idle.peak,
                    (double)rsx.value, (double)rsx.peak, passes, scene_status(),
                    heap.live_kib, heap.minor, heap.major, heap.max_minor_us, gpu.vram_free >> 20);

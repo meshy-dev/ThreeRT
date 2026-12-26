@@ -4,6 +4,9 @@
 // forward pass, sky and blended parts, bloom, then the picture with the quads.
 // The forward pass writes display colour, so antialiasing resolves tones the
 // eye sees; what glows is told by its nearness to white.
+//
+// scene_between makes one more picture of the last: what stands still moves to
+// where the eye sees it from now, and the nodes are drawn anew on top.
 #include "scene.h"
 #include "gpu.h"
 #include "pack.h"
@@ -21,9 +24,9 @@
 #define MOST_SKIES 16
 #define PROGRAMS 96
 #define SHADOW_SIZE 1024
-#define WIDTH 1440              // of the forward pass at most
-#define HEIGHT 810
-#define LEAST 0.6f
+#define WIDTH 1280              // of the forward pass at most
+#define HEIGHT 720
+#define LEAST 0.65f
 #define MIRROR_W 640
 #define MIRROR_H 360
 
@@ -68,13 +71,15 @@ static gpu_param *app_param[SCENE_MOST_PARAMS];
 static int app_rows[SCENE_MOST_PARAMS], app_params;
 static u32 model_ids[SCENE_MOST_MODELS];
 // For finding what the GPU trips over: which passes run, and which parts.
+static float tb;
 static float tune_passes = 63, tune_scale, tune_detail = 1, tune_trim = 1, tune_rays = 1;
 static u32 wide = WIDTH, high = HEIGHT;           // of this frame
 
 static gpu_target shadow, main_target, mirror, half, bloom[3], glance, sky_side;
 static u8 *glances[GPU_SLOTS];
 static u32 glance_offset[GPU_SLOTS];
-static program *quad_v, *quad_f, *post_v, *down_f, *blur_f, *present_f, *soft_f, *average_f, *traced_f;
+static program *quad_v, *quad_f, *post_v, *down_f, *blur_f, *present_f, *soft_f, *average_f, *traced_f,
+  *behind_f, *spread_f, *warp_f, *lens_f;
 static bool mirrored;                             // there is a mirror, and the eye is before it
 static const gpu_texture *traced_colors, *traced_depths;   // what rays found in it, if they did
 static bool traced;
@@ -89,6 +94,15 @@ static u8 around[SCENE_MOST_NODES];
 static bool shiny[SCENE_MOST_MODELS];             // models with a program that looks at one
 static u32 still_skies[MOST_SKIES];               // parts of model 0 that rays see behind everything
 static int still_sky_count;
+static bool solid[SCENE_MOST_MODELS];             // models that hide what is behind some of them
+static bool marking;                              // nodes leave NODE_MARK in the stencil, still parts 0
+enum { NODE_MARK = 255 };
+static bool between;                              // there is memory for pictures in between
+static bool fresh_glance = true;                  // the app has not had the last whole picture's
+static u32 whole_refreshes;                       // a whole picture may take so many
+typedef struct seen { float right[3], up[3], forward[3], eye[3], fov, near, far; } seen;
+static seen last;                                 // from where the last whole picture was seen
+static gpu_texture deep, marks;                   // its depths as halves; its stencil among bytes, smooth
 static draw *sort_space;
 static char status[512] = "{}";
 
@@ -252,6 +266,7 @@ static bool link_materials(void) {
         const program *f = linked[parts[k].material].f[pass];
         shiny[i] |= f && f->f.samplers >> UNIT_AROUND & 1;
       }
+      solid[i] |= !(materials[parts[k].material].flags & (PACK_BLEND | PACK_ADD | PACK_SKY)) && linked[parts[k].material].f[PACK_FORWARD];
       if (!i && materials[parts[k].material].flags & PACK_SKY && still_sky_count < MOST_SKIES) still_skies[still_sky_count++] = k;
     }
   return true;
@@ -270,6 +285,7 @@ bool scene_open(const char *directory) {
       || !gpu_target_init(&bloom[2], WIDTH / 8, HEIGHT / 8, true, GCM_SURFACE_A8R8G8B8, false, false, false)
       || !gpu_target_init(&glance, GLANCE_W, GLANCE_H, true, GCM_SURFACE_A8R8G8B8, false, false, false)
       || !gpu_target_init(&sky_side, TRACE_SKY, TRACE_SKY, true, GCM_SURFACE_A8R8G8B8, false, false, false)) return false;
+  between = gpu_display_depth();
   shadow.depth.compare = GCM_TEXTURE_ZFUNC_GEQUAL; // the unit compares stored with given, not given with stored
   u32 texels = 0;
   if (!load_pack("scene.pak", &texels)) return false;
@@ -288,7 +304,12 @@ bool scene_open(const char *directory) {
   present_f = find_program("present", false);
   average_f = find_program("average", false);
   traced_f = find_program("traced", false);
-  if (!quad_v || !quad_f || !post_v || !down_f || !blur_f || !soft_f || !present_f || !average_f || !traced_f) return false;
+  behind_f = find_program("behind", false);
+  spread_f = find_program("spread", false);
+  warp_f = find_program("warp", false);
+  lens_f = find_program("lens", false);
+  if (!quad_v || !quad_f || !post_v || !down_f || !blur_f || !soft_f || !present_f || !average_f || !traced_f
+      || !behind_f || !spread_f || !warp_f || !lens_f) return false;
   u32 offset;
   void *none = gpu_shared(4 * 4 * 4, 128, &offset);
   if (!none) return false;
@@ -299,6 +320,7 @@ bool scene_open(const char *directory) {
     if (!glances[i]) return false;
     memset(glances[i], 0, GLANCE_W * GLANCE_H * 4);
   }
+  host_tune_add("tb", &tb);
   host_tune_add("passes", &tune_passes);
   host_tune_add("scale", &tune_scale);
   host_tune_add("trim", &tune_trim);
@@ -552,12 +574,12 @@ static void gather_world(list *l, const camera *c, const u8 *bits, bool sun) {
     add(l, flags & PACK_SKY ? 2 : flags & (PACK_BLEND | PACK_ADD) ? 3 : 1, d, m->first + i, 255, (u32)k, level);
   }
 }
-static void gather_nodes(list *l, const camera *c, u32 hidden, bool sun) {
+static void gather_nodes(list *l, const camera *c, u32 hidden, bool sun, bool only_solid) {
   for (int n = 0; n < node_count; n++) {
     const scene_node *o = &nodes[n];
     if ((u32)o->flags & hidden) continue;
     u32 id = model_ids[(int)o->model & 63];
-    if (id >= model_count) continue;
+    if (id >= model_count || (only_solid && !solid[id])) continue;
     const pack_model *m = &models[id];
     const float at[3] = { o->matrix[0][3], o->matrix[1][3], o->matrix[2][3] };
     if (!node_inside(c, n, m, at)) continue;
@@ -617,6 +639,7 @@ static void draw_list(list *l, const camera *c, int pass, u32 first, u32 last) {
   bound.material = bound.pose = bound.trimmed = bound.around = -1;
   bool trim = tune_trim > 0 && trim_running();
   bool colour = pass != PACK_DEPTH;
+  int marked = -1;
   for (u32 i = first; i < last; i++) {
     const draw *d = &l->d[i];
     const pack_part *p = &parts[d->part];
@@ -661,6 +684,16 @@ static void draw_list(list *l, const camera *c, int pass, u32 first, u32 last) {
       if (pass != PACK_DEPTH) rsxSetPolygonOffsetFillEnable(g, m->flags & PACK_OFFSET ? GCM_TRUE : GCM_FALSE);
     }
     if (streams) bind_layout(&layouts[m->layout], bound.mask, 0);
+    if (marking && colour) {
+      // Neither what is blended over a node nor a node that is only blended counts.
+      bool clear = m->flags & (PACK_BLEND | PACK_ADD | PACK_SKY);
+      int mark = o ? !clear || solid[model_ids[(int)o->model & 63]] ? NODE_MARK : 256 : clear ? 256 : 0;
+      if (mark != marked) {
+        marked = mark;
+        rsxSetStencilMask(g, mark < 256 ? 0xff : 0);
+        rsxSetStencilFunc(g, GCM_ALWAYS, mark & 255, 0xff);
+      }
+    }
 
     float constant[8][4];
     constant[O_PART][0] = p->center[0]; constant[O_PART][1] = p->center[1]; constant[O_PART][2] = p->center[2]; constant[O_PART][3] = p->unit;
@@ -762,7 +795,7 @@ static void draw_shadows(void) {
     list *l = half_map[i].l;
     l->count = 0;
     if (view.world > 0) gather_world(l, half_map[i].c, NULL, true);
-    gather_nodes(l, half_map[i].c, 4, true);
+    gather_nodes(l, half_map[i].c, 4, true, false);
     sort_draws(l);
     gpu_viewport(half_map[i].x, 0, SHADOW_SIZE, SHADOW_SIZE);
     camera_params(half_map[i].c);
@@ -824,7 +857,7 @@ static void draw_mirror(const u8 *bits, const camera *seen) {
   camera c = *seen;
   mirror_list.count = 0;
   if (view.world > 0 && !traced) gather_world(&mirror_list, &c, bits, false);
-  gather_nodes(&mirror_list, &c, 2, false);
+  gather_nodes(&mirror_list, &c, 2, false, false);
   sort_draws(&mirror_list);
   gpu_target_begin(&mirror);
   opaque_state();
@@ -1030,7 +1063,8 @@ static void choose_size(void) {
     traced_share = fminf(traced_share, 0.7f);
   }
   before = mirrored;
-  gpu.pace = view.budget > 0 ? (u32)ceilf(view.budget * 0.05994f) : 0;
+  whole_refreshes = view.budget > 0 ? (u32)ceilf(view.budget * 0.05994f) : 0;
+  gpu.pace = scene_pictures() > 1 ? 1 : whole_refreshes;
   float t = gpu.gpu_ms;
   if (view.budget > 0 && t > 1) {
     float pays = (view.budget - 0.35f * t) / (0.65f * t);
@@ -1052,7 +1086,7 @@ static void choose_size(void) {
 static void choose_rays(void) {
   static float idle;
   static int calm;
-  const float whole = (float)(gpu.pace ? gpu.pace : 1) * (1000 / 59.94f);
+  const float whole = (float)(whole_refreshes ? whole_refreshes : 1) * (1000 / 59.94f);
   idle += (gpu.wait_ms - idle) * 0.05f;
   if (gpu.wait_ms < whole / 16 && work_wait_ms > whole / 32) {
     traced_share = fmaxf(traced_share - 0.1f, 0.5f);
@@ -1064,6 +1098,23 @@ static void choose_rays(void) {
   }
   if (tune_rays > 0 && tune_rays < 1) traced_share = tune_rays;
 }
+
+// The textures that keep a unit of their own.
+static void bind_fixed(void) {
+  for (u32 i = 0; i < texture_count; i++)
+    if (texture_info[i].name[0] == '@') gpu_bind_texture(atoi(texture_info[i].name + 1), &textures[i]);
+}
+static void present(void) {
+  gpu_display_begin();
+  gpu_bind_texture(0, &main_target.color);
+  gpu_bind_texture(1, &bloom[1].color);
+  gpu_use(&post_v->v, &present_f->f);
+  float step[4] = { 0.25f / (float)wide, 0, 0, 0 };
+  gpu_draw_constants(0, 1, step);
+  gpu_fullscreen();
+}
+
+int scene_pictures(void) { return between && view.smooth > 0 && view.budget > 1000 / 59.94f ? 2 : 1; }
 
 void scene_draw(void) {
   gcmContextData *g = gpu.list;
@@ -1079,8 +1130,7 @@ void scene_draw(void) {
   rsxSetZMinMaxControl(g, GCM_TRUE, GCM_FALSE, GCM_FALSE);
   rsxInvalidateTextureCache(g, GCM_INVALIDATE_TEXTURE);
   rsxInvalidateVertexCache(g);
-  for (u32 i = 0; i < texture_count; i++)
-    if (texture_info[i].name[0] == '@') gpu_bind_texture(atoi(texture_info[i].name + 1), &textures[i]);
+  bind_fixed();
 
   camera c;
   perspective(&c, view.right, view.up, view.forward, view.eye, (float)high);
@@ -1118,7 +1168,7 @@ void scene_draw(void) {
 
   camera_list.count = 0;
   if (view.world > 0) gather_world(&camera_list, &c, bits, false);
-  gather_nodes(&camera_list, &c, 1, false);
+  gather_nodes(&camera_list, &c, 1, false, false);
   sort_draws(&camera_list);
   u32 opaque = 0;
   while (opaque < camera_list.count && camera_list.d[opaque].key >> 30 == 1) opaque++;
@@ -1129,6 +1179,13 @@ void scene_draw(void) {
   rsxSetClearColor(g, 0);
   rsxClearSurface(g, GCM_CLEAR_R | GCM_CLEAR_G | GCM_CLEAR_B | GCM_CLEAR_A | GCM_CLEAR_Z | GCM_CLEAR_S);
   rsxSetZCullEnable(g, GCM_TRUE, GCM_FALSE);
+  marking = scene_pictures() > 1;
+  if (marking) {
+    rsxSetStencilTestEnable(g, GCM_TRUE);
+    rsxSetStencilOp(g, GCM_KEEP, GCM_KEEP, GCM_REPLACE);
+    last.fov = view.fov; last.near = view.near; last.far = view.far;
+    memcpy(last.right, view.right, sizeof view.right + sizeof view.up + sizeof view.forward + sizeof view.eye);
+  }
   camera_params(&c);
   trim_view_of(&camera_list, &c, wide, high, 2, false);
   if (view.prepass > 0 && run & 4) {
@@ -1141,6 +1198,9 @@ void scene_draw(void) {
   gpu_mark("opaque");
   if (run & 16) draw_list(&camera_list, &c, PACK_FORWARD, opaque, camera_list.count);
   gpu_mark("blended");
+  if (marking) rsxSetStencilMask(g, 0xff);
+  rsxSetStencilTestEnable(g, GCM_FALSE);
+  marking = false;
   rsxInvalidateTextureCache(g, GCM_INVALIDATE_TEXTURE);
 
   post_state();
@@ -1154,17 +1214,12 @@ void scene_draw(void) {
   filter(&glance, average_f, &main_target.color, 0.25f / GLANCE_W, 0.25f / GLANCE_H);
   rsxSetTransferImage(g, GCM_TRANSFER_LOCAL_TO_MAIN, glance_offset[gpu.slot], GLANCE_W * 4, 0, 0,
                       glance.surface.colorOffset[0], glance.surface.colorPitch[0], 0, 0, GLANCE_W, GLANCE_H, 4);
-  gpu_display_begin();
-  gpu_bind_texture(0, &main_target.color);
-  gpu_bind_texture(1, &bloom[1].color);
-  gpu_use(&post_v->v, &present_f->f);
-  float step[4] = { 0.25f / (float)wide, 0, 0, 0 };
-  gpu_draw_constants(0, 1, step);
-  gpu_fullscreen();
+  present();
   draw_quads();
   gpu_mark("present");
   work_finish();
   trim_finish();
+  fresh_glance = scene_pictures() == 1;
   const list *all[4] = { &camera_list, &mirror_list, &near_list, &far_list };
   u32 triangles[4];
   for (int i = 0; i < 4; i++) triangles[i] = all[i]->count ? all[i]->triangles + trim_kept(all[i]->pass) : 0;
@@ -1175,7 +1230,135 @@ void scene_draw(void) {
            (double)gpu.wait_ms, (double)traced_share,
            (double)view.eye[0], (double)view.eye[1], (double)view.eye[2], (double)view.forward[0], (double)view.forward[1], (double)view.forward[2], (double)view.fov);
 }
+// ---- in between ----
+
+// From a place in the last whole picture and one less its depth to where that is
+// for the eye of now, both from 0 to 1 and down: e_warp has a row for x, y and
+// the distance, then one for the depth. Everything is taken from the last eye,
+// so that no large numbers cancel each other. False for a new view altogether.
+static bool warp_rows(void) {
+  const float aspect = (float)WIDTH / HEIGHT, t = tanf(last.fov * (float)M_PI / 360), k = 1 / tanf(view.fov * (float)M_PI / 360);
+  const float n = view.near, f = view.far;
+  float moved[3], rows[4][4];
+  for (int i = 0; i < 3; i++) moved[i] = last.eye[i] - view.eye[i];
+  if (dot3(last.forward, view.forward) < 0.97f || dot3(moved, moved) > 64 * n * n) return false;
+  const float *axis[3] = { view.right, view.up, view.forward };
+  float own[3][4];                                // of the eye of now, in its own axes
+  for (int a = 0; a < 3; a++) {
+    // A point lies at (forward + right * x + up * y) from the last eye, times its
+    // distance w; divided by w, what the eye moved by goes with 1 / w.
+    const float r = dot3(axis[a], last.right) * t * aspect, u = dot3(axis[a], last.up) * t;
+    own[a][0] = 2 * r;
+    own[a][1] = -2 * u;
+    own[a][2] = dot3(axis[a], moved) * (last.far - last.near) / (last.far * last.near);
+    own[a][3] = dot3(axis[a], last.forward) - r + u + dot3(axis[a], moved) / last.far;
+  }
+  for (int i = 0; i < 4; i++) {
+    rows[0][i] = own[0][i] * k / aspect * 0.5f + own[2][i] * 0.5f;
+    rows[1][i] = own[1][i] * k * -0.5f + own[2][i] * 0.5f;
+    rows[2][i] = own[2][i];
+  }
+  // One less the new depth is ((1 / w) / (w' / w) - 1 / far) * far * near / (far - near).
+  const float d = f * n / (f - n);
+  rows[3][0] = (last.far - last.near) / (last.far * last.near) * d;
+  rows[3][1] = d / last.far;
+  rows[3][2] = 1 + d / f;
+  rows[3][3] = 0;
+  set_rows("e_warp", (const float (*)[4])rows, 4);
+  return true;
+}
+
+void scene_between(void) {
+  gcmContextData *g = gpu.list;
+  fresh_glance = true;
+  if (!warp_rows()) {
+    present();
+    draw_quads();
+    gpu_mark("again");
+    return;
+  }
+  camera c;
+  perspective(&c, view.right, view.up, view.forward, view.eye, (float)high);
+  measure_nodes();
+  blend_poses();
+  // What was traced around a node is still around it. It may have another number.
+  for (int n = 0; n < node_count; n++) {
+    u32 id = model_ids[(int)nodes[n].model & 63];
+    around[n] = 0;
+    if (id >= model_count || id >= SCENE_MOST_MODELS || !shiny[id] || vista_count < 2) continue;
+    float at[3], least = models[id].radius * node_scale[n];
+    middle_of(&nodes[n], &models[id], at);
+    least *= least;
+    for (int i = 0; i < vista_count; i++) {
+      const float e[3] = { at[0] - vistas[i].at[0], at[1] - vistas[i].at[1], at[2] - vistas[i].at[2] };
+      if (vistas[i].node >= 0 && dot3(e, e) < least) { least = dot3(e, e); around[n] = (u8)i; }
+    }
+  }
+
+  // What shows where a node was: the still picture around it, softened.
+  deep = marks = main_target.depth;
+  deep.t.format = GCM_TEXTURE_FORMAT_Y16_X16 | GCM_TEXTURE_FORMAT_LIN | GCM_TEXTURE_FORMAT_NRM;
+  deep.min = deep.mag = GCM_TEXTURE_NEAREST;
+  marks.t.format = GCM_TEXTURE_FORMAT_A8R8G8B8 | GCM_TEXTURE_FORMAT_LIN | GCM_TEXTURE_FORMAT_NRM;
+  gpu_bind_texture(1, &marks);
+  gpu_mark("rows");
+  filter(&bloom[0], behind_f, &main_target.color, 1.0f / (float)wide, 1.0f / (float)high);
+  filter(&bloom[2], spread_f, &bloom[0].color, 4.0f / (float)wide, 4.0f / (float)high);
+  gpu_mark("behind");
+
+  gpu_display_begin();
+  rsxSetClearDepthStencil(g, 0xffffff00u);
+  rsxClearSurface(g, GCM_CLEAR_Z | GCM_CLEAR_S);
+  gpu_mark("clear");
+  rsxSetDepthTestEnable(g, GCM_TRUE);
+  rsxSetDepthFunc(g, GCM_ALWAYS);
+  rsxSetDepthWriteEnable(g, (int)tb & 1 ? GCM_FALSE : GCM_TRUE);
+  if ((int)tb & 2) rsxSetDepthTestEnable(g, GCM_FALSE);
+  if ((int)tb & 4) rsxSetZCullEnable(g, GCM_FALSE, GCM_FALSE);
+  if ((int)tb & 8) rsxSetZMinMaxControl(g, GCM_FALSE, GCM_TRUE, GCM_FALSE);
+  gpu_bind_texture(0, &main_target.color);
+  gpu_bind_texture(1, &marks);
+  gpu_bind_texture(2, &deep);
+  gpu_bind_texture(3, &bloom[1].color);
+  gpu_bind_texture(4, &bloom[2].color);
+  gpu_use(&post_v->v, &warp_f->f);
+  gpu_fullscreen();
+  gpu_mark("warp");
+  rsxSetZCullEnable(g, GCM_TRUE, GCM_FALSE);
+  rsxSetZMinMaxControl(g, GCM_TRUE, GCM_FALSE, GCM_FALSE);
+
+  camera_list.count = 0;
+  gather_nodes(&camera_list, &c, 1, false, true);
+  sort_draws(&camera_list);
+  opaque_state();
+  bind_fixed();
+  marking = true;
+  rsxSetStencilTestEnable(g, GCM_TRUE);
+  rsxSetStencilOp(g, GCM_KEEP, GCM_KEEP, GCM_REPLACE);
+  camera_params(&c);
+  draw_list(&camera_list, &c, PACK_FORWARD, 0, camera_list.count);
+  marking = false;
+  gpu_mark("nodes");
+
+  // The lens for what was drawn just now.
+  post_state();
+  rsxSetStencilMask(g, 0xff);
+  rsxSetStencilFunc(g, GCM_EQUAL, NODE_MARK, 0xff);
+  rsxSetStencilOp(g, GCM_KEEP, GCM_KEEP, GCM_KEEP);
+  rsxSetBlendEnable(g, GCM_TRUE);
+  rsxSetBlendFunc(g, GCM_ONE, GCM_SRC_ALPHA, GCM_ZERO, GCM_ONE);
+  gpu_bind_texture(1, &bloom[1].color);
+  gpu_use(&post_v->v, &lens_f->f);
+  gpu_fullscreen();
+  rsxSetStencilTestEnable(g, GCM_FALSE);
+  rsxSetBlendEnable(g, GCM_FALSE);
+  draw_quads();
+  gpu_mark("lens");
+}
+
 size_t scene_glance(void *into, size_t bytes) {
+  // Nothing new while the app describes a picture in between.
+  if (!fresh_glance) return 0;
   // This slot's copy is rewritten only when the RSX reaches the newest frame.
   size_t n = GLANCE_W * GLANCE_H * 4;
   if (n > bytes) n = bytes;

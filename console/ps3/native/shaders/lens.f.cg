@@ -1,0 +1,8 @@
+// What present.f.cg does to a picture, for blending over one that is there:
+// alpha is what is left of it.
+uniform sampler2D glow : TEXUNIT1;
+uniform float4 e_lens;     // scene_view.lens
+half4 main(float4 uv : TEXCOORD0) : COLOR {
+  half left = 1 - (half)dot(uv.zw, uv.zw) * e_lens.y;
+  return half4(tex2D(glow, uv.xy).rgb * e_lens.x * left, left);
+}

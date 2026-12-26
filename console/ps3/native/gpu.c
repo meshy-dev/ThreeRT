@@ -1,8 +1,9 @@
 // gpu.c: see gpu.h.
 //
-// Each frame records into its own list in shared memory. The main FIFO only
-// calls the list, writes the fence and flips, so recording never waits for the
-// RSX to drain, and the RSX starts the next scene while a flip is pending.
+// Each frame records into its own list in shared memory, one piece for each of
+// its pictures. The main FIFO only calls the pieces, writes the fence and flips,
+// so recording never waits for the RSX to drain, and the RSX starts the next
+// picture while a flip is pending.
 #include "gpu.h"
 #include <malloc.h>
 #include <stdlib.h>
@@ -29,10 +30,13 @@ static u32 dynamic_offset[GPU_SLOTS], dynamic_used;
 static volatile u32 *fence;
 static u32 display_offset[GPU_DISPLAYS], display_pitch;
 static gpu_target display[GPU_DISPLAYS];
-static u32 display_next, display_last;
+static u32 pictures, last_picture[GPU_SLOTS];   // sent so far; the last one of each slot's frame
+static u32 piece;                               // where in the list the next picture's commands begin
 static u32 tile_next, compress_next, cull_next;
+#define SHOTS 2
 static u8 *shot_pixels;
 static u32 shot_offset;
+static float tune_shots = 1;             // how many of the last pictures a screenshot holds, the older above
 
 static gpu_param params[PARAMS];
 static int param_count;
@@ -44,15 +48,17 @@ static int timing_count;
 
 // Flips keep their distance on the RSX's side: before each one it waits for its
 // number, which the refresh handler writes when the one before has been up for
-// long enough. A picture done early or late then moves nothing.
-static volatile u32 refreshes, flips, flip_at[4];
+// long enough. A picture done early or late then moves nothing. It also means
+// that the picture three before the next one has left the screen.
+#define FLIPS 16
+static volatile u32 refreshes, flips, flip_at[FLIPS];
 static volatile u32 *pace_label;
 static void release(void) {
   u32 stay = gpu.pace ? gpu.pace - 1 : 0;
-  if (refreshes - flip_at[flips & 3] >= stay) *pace_label = flips + 1;
+  if (refreshes - flip_at[flips % FLIPS] >= stay) *pace_label = flips + 1;
 }
 static void on_refresh(const u32 head) { refreshes++; release(); }
-static void on_flip(const u32 head) { flip_at[(flips + 1) & 3] = refreshes; flips++; release(); }
+static void on_flip(const u32 head) { flip_at[(flips + 1) % FLIPS] = refreshes; flips++; release(); }
 
 static u32 align_up(u32 v, u32 a) { return (v + a - 1) & ~(a - 1); }
 
@@ -283,16 +289,21 @@ bool gpu_open(void) {
   videoResolution size;
   memset(&state, 0, sizeof state);
   videoGetState(0, 0, &state);
-  videoGetResolution(state.displayMode.resolution, &size);
+  // At 1080 lines the console makes the full width out of 1280 pixels: three
+  // such pictures fit where two whole ones did.
+  u8 mode = state.displayMode.resolution, aspect = state.displayMode.aspect;
+  if (mode == VIDEO_RESOLUTION_1080 && videoGetResolutionAvailability(0, VIDEO_RESOLUTION_1280x1080, aspect, 0) == 1)
+    mode = VIDEO_RESOLUTION_1280x1080;
+  videoGetResolution(mode, &size);
   gpu.tv_width = size.width;
   gpu.tv_height = size.height;
   display_pitch = align_up(size.width * 4u, 64);
   videoConfiguration video;
   memset(&video, 0, sizeof video);
-  video.resolution = state.displayMode.resolution;
+  video.resolution = mode;
   video.format = VIDEO_BUFFER_FORMAT_XRGB;
   video.pitch = display_pitch;
-  video.aspect = state.displayMode.aspect;
+  video.aspect = aspect;
   videoConfigure(0, &video, NULL, 0);
   gcmSetFlipMode(GCM_FLIP_VSYNC);
   for (u32 i = 0; i < GPU_DISPLAYS; i++) {
@@ -310,15 +321,27 @@ bool gpu_open(void) {
     dynamic[s] = gpu_shared(GPU_DYNAMIC, 4096, &dynamic_offset[s]);
     if (!list_begin[s] || !dynamic[s]) return false;
   }
-  shot_pixels = gpu_shared(display_pitch * size.height, 4096, &shot_offset);
+  shot_pixels = gpu_shared(display_pitch * size.height * SHOTS, 4096, &shot_offset);
+  host_tune_add("shots", &tune_shots);
   host_log("gpu: %ux%u, %u MiB video memory, io %u MiB", size.width, size.height, config.localSize >> 20, config.ioSize >> 20);
   return true;
 }
 
+bool gpu_display_depth(void) {
+  u32 pitch = gcmGetTiledPitchSize(gpu.tv_width * 4), bytes = align_up(pitch * align_up(gpu.tv_height, 32), 65536), offset;
+  if (!gpu_vram(bytes, 65536, &offset)) return false;
+  tile(offset, bytes, pitch, GCM_COMPMODE_Z32_SEPSTENCIL_REGULAR);
+  for (int i = 0; i < GPU_DISPLAYS; i++) {
+    display[i].surface.depthOffset = offset;
+    display[i].surface.depthPitch = pitch;
+  }
+  return true;
+}
+
 // Until the frame has been drawn and shown.
-static void wait_shown(u32 frame) {
+static void wait_shown(u32 frame, u32 picture) {
   u64 t = host_ticks();
-  for (u32 spin = 0; (s32)(*fence - frame) < 0 || (s32)(flips - frame) < 0; spin++) {
+  for (u32 spin = 0; (s32)(*fence - frame) < 0 || (s32)(flips - picture) < 0; spin++) {
     if (spin < 4096) host_relax();
     else usleep(30);
     if (host_seconds(host_ticks() - t) > 5) {
@@ -346,8 +369,13 @@ static void wait_shown(u32 frame) {
 gcmContextData *gpu_begin(void) {
   gpu.frame++;
   gpu.slot = gpu.frame % GPU_SLOTS;
-  if (gpu.frame > GPU_SLOTS) wait_shown(gpu.frame - GPU_SLOTS);
-  gpu.refreshes = gpu.frame > GPU_SLOTS + 1 ? flip_at[(gpu.frame - GPU_SLOTS) & 3] - flip_at[(gpu.frame - GPU_SLOTS - 1) & 3] : 1;
+  if (gpu.frame > GPU_SLOTS) {
+    static u32 before;
+    wait_shown(gpu.frame - GPU_SLOTS, last_picture[gpu.slot]);
+    u32 at = flip_at[last_picture[gpu.slot] % FLIPS];
+    gpu.refreshes = at - before;
+    before = at;
+  } else gpu.refreshes = 1;
   int n = marks[gpu.slot].count;
   if (n > 1) {
     u64 first = gcmGetTimeStamp(gpu.slot * MARKS), last = first, waited = 0;
@@ -365,6 +393,7 @@ gcmContextData *gpu_begin(void) {
   dynamic_used = 0;
   gcmContextData *c = &lists[gpu.slot];
   c->begin = c->current = list_begin[gpu.slot];
+  piece = 0;
   c->end = list_begin[gpu.slot] + GPU_LIST_WORDS - 16;
   c->callback = NULL;
   gpu.list = c;
@@ -372,13 +401,12 @@ gcmContextData *gpu_begin(void) {
   return c;
 }
 
-void gpu_end(void) {
+static void send(bool last) {
   gcmContextData *c = gpu.list, *f = gpu.fifo;
-  gpu_mark("end");
   if (c->current > c->end) host_log("gpu: the frame's list overflowed");
   rsxSetReturnCommand(c);
-  // Start over near the end of the segment. Two frames of about fifty words
-  // are in flight, so the beginning finished long ago.
+  // Start over near the end of the segment. A few pictures of about fifty
+  // words are in flight, so the beginning finished long ago.
   if (f->current + 256 > f->end) {
     u32 offset;
     gcmAddressToOffset(f->begin, &offset);
@@ -386,16 +414,26 @@ void gpu_end(void) {
     f->current = f->begin;
   }
   host_sync();
-  rsxSetCallCommand(f, list_offset[gpu.slot]);
-  rsxSetWriteBackendLabel(f, FENCE_LABEL, gpu.frame);
-  rsxSetWaitLabel(f, PACE_LABEL, gpu.frame);
+  rsxSetCallCommand(f, list_offset[gpu.slot] + piece * 4);
+  if (last) rsxSetWriteBackendLabel(f, FENCE_LABEL, gpu.frame);
+  u32 next = pictures % GPU_DISPLAYS;
+  last_picture[gpu.slot] = ++pictures;
+  rsxSetWaitLabel(f, PACE_LABEL, pictures);
   host_stage = "flip";
-  for (int i = 0; i < 4000 && gcmSetFlip(f, (u8)display_next) != 0; i++) usleep(50);
+  for (int i = 0; i < 4000 && gcmSetFlip(f, (u8)next) != 0; i++) usleep(50);
   host_stage = "flush";
   rsxFlushBuffer(f);
-  display_last = display_next;
-  display_next = (display_next + 1) % GPU_DISPLAYS;
+  piece = (u32)(c->current - c->begin);
 }
+void gpu_show(void) {
+  send(false);
+  gpu_mark("wait");
+}
+void gpu_end(void) {
+  gpu_mark("end");
+  send(true);
+}
+void gpu_shown(u32 *count, u32 *time) { *count = flips; *time = refreshes; }
 
 void gpu_idle(void) {
   // Its own label: rsxFinish counts commands read, not pixels done.
@@ -483,13 +521,7 @@ void gpu_target_begin(const gpu_target *t) {
   rsxSetAntialiasingControl(c, t->msaa, GCM_FALSE, GCM_FALSE, 0xffff);
   gpu_viewport(0, 0, t->width, t->height);
 }
-void gpu_display_begin(void) {
-  // With two buffers this one is on the screen until the last flip is done.
-  gpu_mark("filters");
-  gcmSetWaitFlip(gpu.list);
-  gpu_mark("wait");
-  gpu_target_begin(&display[display_next]);
-}
+void gpu_display_begin(void) { gpu_target_begin(&display[pictures % GPU_DISPLAYS]); }
 
 void gpu_fullscreen(void) {
   gcmContextData *c = gpu.list;
@@ -544,8 +576,10 @@ int gpu_timings(const char **names, float *ms, int most) {
 }
 
 void gpu_read_display(host_shot *shot) {
-  rsxSetTransferImage(gpu.fifo, GCM_TRANSFER_LOCAL_TO_MAIN, shot_offset, display_pitch, 0, 0,
-                      display_offset[display_last], display_pitch, 0, 0, gpu.tv_width, gpu.tv_height, 4);
+  const u32 n = tune_shots >= 2 ? 2 : 1, bytes = display_pitch * gpu.tv_height;
+  for (u32 i = 0; i < n; i++)
+    rsxSetTransferImage(gpu.fifo, GCM_TRANSFER_LOCAL_TO_MAIN, shot_offset + i * bytes, display_pitch, 0, 0,
+                        display_offset[(pictures - n + i) % GPU_DISPLAYS], display_pitch, 0, 0, gpu.tv_width, gpu.tv_height, 4);
   gpu_idle();
-  *shot = (host_shot){ shot_pixels, gpu.tv_width, gpu.tv_height, display_pitch };
+  *shot = (host_shot){ shot_pixels, gpu.tv_width, gpu.tv_height * n, display_pitch };
 }

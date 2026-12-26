@@ -1,0 +1,8 @@
+// The picture without what moves, a quarter as large: colours by how much of
+// each cell is still, and that.
+uniform sampler2D from : TEXUNIT0;
+uniform sampler2D marks : TEXUNIT1;   // depth and stencil as bytes
+half4 look(float2 at) { return half4(tex2D(from, at).rgb, 1) * (half)(tex2D(marks, at).b > 0 ? 0 : 1); }
+half4 main(float4 a : TEXCOORD1, float4 b : TEXCOORD2) : COLOR {
+  return (look(a.xy) + look(a.zw) + look(b.xy) + look(b.zw)) * 0.25h;
+}

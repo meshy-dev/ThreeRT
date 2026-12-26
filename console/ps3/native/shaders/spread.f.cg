@@ -1,0 +1,9 @@
+// From behind.f.cg's picture one that is whole: where all of a cell moved, what
+// is still around it.
+uniform sampler2D from : TEXUNIT0;
+half4 main(float4 uv : TEXCOORD0, float4 a : TEXCOORD1, float4 b : TEXCOORD2) : COLOR {
+  half4 c = tex2D(from, a.xy) + tex2D(from, a.zw) + tex2D(from, b.xy) + tex2D(from, b.zw);
+  c += (tex2D(from, 4 * a.xy - 3 * uv.xy) + tex2D(from, 4 * a.zw - 3 * uv.xy)
+      + tex2D(from, 4 * b.xy - 3 * uv.xy) + tex2D(from, 4 * b.zw - 3 * uv.xy)) * 0.05h;
+  return half4(c.rgb / max(c.a, 0.004h), 1);
+}

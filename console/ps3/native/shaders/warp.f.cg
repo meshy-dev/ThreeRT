@@ -1,0 +1,32 @@
+// The last whole picture as the eye sees it from where it is now. Every place
+// of the new picture looks for the one of the old that comes to it: it starts
+// at the same place and goes back by what that one moves. Movers are left out;
+// they are drawn anew after this.
+uniform sampler2D from : TEXUNIT0;
+uniform sampler2D marks : TEXUNIT1;   // the stencil in blue, smooth
+uniform sampler2D deep : TEXUNIT2;    // the depth, its upper half in x
+uniform sampler2D glow : TEXUNIT3;
+uniform sampler2D behind : TEXUNIT4;  // what is still, softened
+uniform float4 e_warp[4];             // scene.c's warp_rows
+uniform float4 e_lens;                // scene_view.lens
+uniform float4 e_screen;
+void main(float4 uv : TEXCOORD0, out half4 color : COLOR, out float depth : DEPTH) {
+  float2 at = uv.xy;
+  float4 p;
+  float w;
+  for (int i = 0; i < 2; i++) {
+    float2 d = tex2D(deep, at).xy;
+    p = float4(at, 1 - d.x * 0.9999847 - d.y * 1.5258556e-5, 1);
+    w = 1 / dot(p, e_warp[2]);
+    at += uv.xy - float2(dot(p, e_warp[0]), dot(p, e_warp[1])) * w;
+  }
+  float4 two = at.xyxy + float4(0.25, 0, -0.25, 0) * e_screen.x;
+  half3 c = tex2D(from, two.xy).rgb * 0.5h + tex2D(from, two.zw).rgb * 0.5h;
+  half3 still = tex2D(behind, at).rgb;
+  half mover = tex2D(marks, two.xy).b + tex2D(marks, two.zw).b;
+  bool hole = mover > 0;
+  c = hole ? still : c;
+  c += tex2D(glow, uv.xy).rgb * e_lens.x;
+  color = half4(c * (1 - (half)dot(uv.zw, uv.zw) * e_lens.y), 1);
+  depth = hole ? 1 : e_warp[3].z - (p.z * e_warp[3].x + e_warp[3].y) * w;
+}

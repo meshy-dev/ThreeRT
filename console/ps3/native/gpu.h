@@ -1,5 +1,6 @@
 // gpu.h: the RSX, below any idea of a scene. Memory, targets, programs whose
 // parameters are bound by name, one command list per frame, fences and flips.
+// A frame has one picture, or several that share what was made for it.
 #ifndef THREERT_GPU_H
 #define THREERT_GPU_H
 #include "host.h"
@@ -7,7 +8,7 @@
 #include <rsx/rsx.h>
 
 #define GPU_SLOTS 2          // frames recorded ahead of the RSX
-#define GPU_DISPLAYS 2
+#define GPU_DISPLAYS 3       // one is on the screen, one waits for its turn, one is drawn
 #define GPU_LIST_WORDS (256u * 1024u)
 #define GPU_DYNAMIC (512u * 1024u)
 
@@ -55,7 +56,7 @@ typedef struct gpu_state {
   u32 tv_width, tv_height;
   float wait_ms, gpu_ms;     // the CPU's wait for a slot; the RSX's work, its own waits left out
   u32 pace;                  // refreshes a picture stays: 2 is 30 a second. 0 shows it when done
-  u32 refreshes;             // how long the last picture shown really stayed
+  u32 refreshes;             // how long the pictures of the last frame shown really stayed, together
   u32 vram_free;
   bool stuck;                // the GPU stopped answering
 } gpu_state;
@@ -82,8 +83,13 @@ bool gpu_fragment_program_init(gpu_fragment_program *p, void *file);
 
 // Waits until the RSX is done with this slot and opens its list.
 gcmContextData *gpu_begin(void);
-// Closes the list and queues it with a flip to the display buffer it drew.
+// Queues what was recorded since with a flip to the display buffer it drew. The
+// frame goes on with another picture: its memory and its programs' parameters
+// stay as they are.
+void gpu_show(void);
+// The same for the last picture of the frame, and closes the list.
 void gpu_end(void);
+void gpu_shown(u32 *pictures, u32 *refreshes);   // so far
 void gpu_idle(void);
 
 void gpu_use(const gpu_vertex_program *vp, gpu_fragment_program *fp);
@@ -91,6 +97,8 @@ void gpu_bind_texture(int unit, const gpu_texture *t);
 void gpu_unbind_texture(int unit);
 void gpu_target_begin(const gpu_target *t);
 void gpu_display_begin(void);
+// Gives the display a depth buffer. Without it a picture there has to do without.
+bool gpu_display_depth(void);
 void gpu_viewport(int x, int y, int w, int h);
 // One triangle over the viewport; position in ATTR0.
 void gpu_fullscreen(void);
