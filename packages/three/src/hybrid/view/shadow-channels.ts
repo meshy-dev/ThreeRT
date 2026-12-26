@@ -55,7 +55,8 @@ fn shadowsOf(lights: u32, layer: u32, there: vec4u, mask: texture_2d_array<f32>,
   var occlusion = 0xff000000u;
   for (var i = 0u; i < LAYERS; i++) {
     var light = there[i];
-    if (light == 0xffffffffu) { continue; }
+    // A pixel without lights still has its occlusion.
+    if (light == 0xffffffffu && layer + i > 0u) { continue; }
     var shadow = pack4x8unorm(textureLoad(mask, p, i, 0));
     if (i == 0u && layer == 0u) { occlusion = shadow & 0xff000000u; }
     for (var turn = 0u; turn < 4u; turn++) {

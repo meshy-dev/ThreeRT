@@ -51,6 +51,12 @@ async function main() {
       return T.DataUtils.fromHalfFloat(pixels[Math.floor(pixel / width) * stride + 4 * (pixel % width) + i % 3]!);
     });
   };
+  const rms = (a: Float32Array, b: Float32Array) => {
+    // The left part has been in the picture all the time.
+    let sum = 0, count = 0;
+    for (let i = 0; i < a.length; i++) if (Math.floor(i / 3) % width < width - 100) { sum += (a[i]! - b[i]!) ** 2; count++; }
+    return Math.sqrt(sum / count);
+  };
   const start = (options: Options) => {
     const pass = createHybridPass(renderer, options);
     return { pass, draw: async (scene: T.Scene, frames = 1, step = 0) => {
@@ -119,12 +125,6 @@ async function main() {
   // neighbour has other lamps in its slots, on a walk, and while a lamp comes and goes that moves the others on by a slot.
   {
     const soft: Options = { ...hard, lightRadius: 0.12, raySampling: "sobol", denoiser: "temporal" }, end = 1, home = lamps[0]!.position.toArray();
-    const rms = (a: Float32Array, b: Float32Array) => {
-      // The left part has been in the picture all the time.
-      let sum = 0, count = 0;
-      for (let i = 0; i < a.length; i++) if (Math.floor(i / 3) % width < width - 100) { sum += (a[i]! - b[i]!) ** 2; count++; }
-      return Math.sqrt(sum / count);
-    };
     const take = async (options: Options, frames: number, step = 0, jumps = false) => {
       const one = start(options);
       camera.position.x = end - frames * step / unit;
@@ -142,6 +142,30 @@ async function main() {
     const still = rms(await take(soft, 32), clean), walking = rms(await take(soft, 32, 3), clean), jumping = rms(await take(soft, 32, 0, true), clean);
     check(still < 0.1 * noisy && Math.max(walking, jumping) < 1.25 * still, "noise of one frame " + noisy.toFixed(4) + ", at rest " + still.toFixed(4)
       + ", on a walk " + walking.toFixed(4) + ", beside a lamp that jumps " + jumping.toFixed(4));
+  }
+
+  // The occlusion belongs to no lamp. It stays the same around lamps too weak to see, whose light ends all over the wall.
+  for (const rayScale of [1, 0.5] as const) {
+    const creases = async (lit: boolean) => {
+      const scene = new T.Scene();
+      wall(scene);
+      scene.add(new T.AmbientLight(0xffffff, 1));
+      for (let i = 0; i < 24; i++) {
+        const x = 0.8 * (i % 8 - 3.5), y = 1.2 * (Math.floor(i / 8) - 1);
+        const block = new T.Mesh(new T.BoxGeometry(0.3, 0.6, 0.4), matte);
+        block.position.set(x, y, 0.2);
+        scene.add(block);
+        if (lit) add(scene, new T.PointLight(0xffffff, 1e-7, 0.3), x + 0.4, y + 0.3, 0.1);
+      }
+      camera.position.x = -0.6;
+      const { pass, draw } = start({ shadows: true, denoiser: "temporal", upscaler: "off", rayScale, aoSamples: 8, aoRadius: 0.5, shadowSamples: 1, lightRadius: 0 });
+      const pixels = await draw(scene, 16, 3);
+      pass.dispose();
+      return pixels;
+    };
+    const plain = await creases(false), lit = await creases(true), open = plain.reduce((a, v) => Math.max(a, v), 0);
+    const dark = rms(plain, plain.map(() => open)), off = rms(lit, plain);
+    check(dark > 0.01 * open && off < 0.02 * dark, "rays " + rayScale + ": occlusion of " + dark.toFixed(4) + " changes by " + off.toFixed(5) + " around weak lamps");
   }
 
   // More lamps than slots at one place, all behind the same card, and a strong one behind the wall. Those that give the
