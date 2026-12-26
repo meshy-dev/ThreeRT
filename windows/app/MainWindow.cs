@@ -517,7 +517,17 @@ public sealed class MainWindow : Window
 
     // -------------------------------------------------------------------------------------------- dialogs
 
-    bool dialogOpen;
+    bool dialogShown;
+    /// A dialog of the app's is open. The HUD's window would be above it, and hides meanwhile.
+    bool dialogOpen
+    {
+        get => dialogShown;
+        set
+        {
+            dialogShown = value;
+            Page.Shared.CoverHud("dialog", value);
+        }
+    }
 
     public async void AddProject()
     {
@@ -661,9 +671,7 @@ public sealed class MainWindow : Window
             CloseButtonText = "Done",
             RequestedTheme = ElementTheme.Dark,
         };
-        Page.Shared.CoverHud("settings", true);
         try { await dialog.ShowAsync(); } catch { }
-        Page.Shared.CoverHud("settings", false);
         dialogOpen = false;
         if (opened != null) ShowReport(opened);
     }
