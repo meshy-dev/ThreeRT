@@ -12,8 +12,18 @@ function halfPair(uv: UV, i: number) {
   return pack(uv.getX(i)) | (pack(uv.getY(i)) << 16);
 }
 
-// 16 bytes per triangle only for textured or UV-driven surfaces. The tangent
-// is reconstructed in object space; bit 30 records mirrored UV islands.
+const float = new Float32Array(1), bits = new Uint32Array(float.buffer);
+/** How much of the texture a unit of length has where it changes fastest, in quarters of an octave from 2^-16 on: 1..127.
+ * Zero is unknown. `q` is its square. (The exponent of a float has no rounding that another packer could do differently.) */
+function densityCode(q: number) {
+  float[0] = q * q * Math.SQRT2;
+  const k = (bits[0] >>> 23) - 63;
+  return k > 0 && k < 128 ? k : 0;
+}
+
+// 16 bytes per triangle only for textured or UV-driven surfaces: UV0 of the corners as half floats, then the tangent in
+// object space (octahedral, 8 bits each), the density of UV0 along u and v (7 bits each) and bit 30 for mirrored UV islands.
+// The deformation of a posed mesh (deform.ts) and native code (webgpu/src/ray/pack.rs) write the same word.
 function encodeUV(g: THREE.BufferGeometry, uv: UV, base: UV | undefined, data: Uint32Array, at: number, step: number,
     records?: HitRecords) {
   const p = g.getAttribute("position");
@@ -33,12 +43,26 @@ function encodeUV(g: THREE.BufferGeometry, uv: UV, base: UV | undefined, data: U
     a.fromBufferAttribute(p, x);
     b.fromBufferAttribute(p, y).sub(a);
     c.fromBufferAttribute(p, z).sub(a);
-    b.multiplyScalar(dz).addScaledVector(c, -dy).normalize().multiplyScalar(Math.sign(det));
+    let density = 0;
+    if (base) {
+      const E = b.dot(b), F = b.dot(c), G = c.dot(c), nx = b.y*c.z - b.z*c.y, ny = b.z*c.x - b.x*c.z, nz = b.x*c.y - b.y*c.x;
+      const area = nx*nx + ny*ny + nz*nz;
+      const s = base.getX(x), t = base.getY(x);
+      const s1 = base.getX(y) - s, s2 = base.getX(z) - s, t1 = base.getY(y) - t, t2 = base.getY(z) - t;
+      density = densityCode((G*s1*s1 - 2*F*s1*s2 + E*s2*s2) / area) << 16 | densityCode((G*t1*t1 - 2*F*t1*t2 + E*t2*t2) / area) << 23;
+    }
+    b.multiplyScalar(dz).addScaledVector(c, -dy).multiplyScalar(Math.sign(det));
+    const length = Math.abs(b.x) + Math.abs(b.y) + Math.abs(b.z) || 1;
+    let ox = b.x / length, oy = b.y / length;
+    if (b.z < 0) {
+      const fold = 1 - Math.abs(oy);
+      oy = (1 - Math.abs(ox)) * (oy < 0 ? -1 : 1);
+      ox = fold * (ox < 0 ? -1 : 1);
+    }
     data[at++] = base ? halfPair(base, x) : 0;
     data[at++] = base ? halfPair(base, y) : 0;
     data[at++] = base ? halfPair(base, z) : 0;
-    data[at++] = Math.round(511 * (b.x + 1)) | Math.round(511 * (b.y + 1)) << 10 |
-      Math.round(511 * (b.z + 1)) << 20 | (det < 0 ? 1 << 30 : 0);
+    data[at++] = Math.round(127 * (ox + 1)) | Math.round(127 * (oy + 1)) << 8 | density | (det < 0 ? 1 << 30 : 0);
     at += step - 4;
   }
 }
@@ -201,6 +225,8 @@ export class HitCorners extends TriangleTable<CornerSlot> {
 export const unfilterable = /uint|sint|depth|stencil/;
 const wrap = (v: THREE.Wrapping) => v === THREE.RepeatWrapping ? 1 : v === THREE.MirroredRepeatWrapping ? 2 : 0;
 
+const address = ["clamp-to-edge", "repeat", "mirror-repeat"] as const;
+
 // 53..68 are volume textures and samplers, 69..72 are motion/guide inputs.
 
 // Preserve full resolution when all textures fit. Larger views share one
@@ -257,8 +283,11 @@ export class HitTextures {
     // Leave one sampler available for shared maps even on compact layouts.
     this.limit = Math.max(0, Math.min(12, this.samplerLimit - 1));
   }
-  private filter(bits: number) {
-    return this.filters[bits] ??= this.device.createSampler({
+  private filter(bits: number, s: THREE.Wrapping = THREE.ClampToEdgeWrapping, t = s, anisotropy = 1) {
+    const maxAnisotropy = bits === 4 ? Math.min(16, anisotropy) : 1;
+    return this.filters[bits + 8 * wrap(s) + 24 * wrap(t) + 72 * maxAnisotropy] ??= this.device.createSampler({
+      maxAnisotropy,
+      addressModeU: address[wrap(s)], addressModeV: address[wrap(t)],
       magFilter: bits & 1 ? "nearest" : "linear",
       minFilter: bits & 2 ? "nearest" : "linear",
       mipmapFilter: bits & 4 ? "linear" : "nearest",
@@ -388,11 +417,10 @@ export class HitTextures {
       const min = t.minFilter === THREE.NearestFilter || t.minFilter === THREE.NearestMipmapNearestFilter ||
         t.minFilter === THREE.NearestMipmapLinearFilter;
       const mip = t.minFilter === THREE.NearestMipmapLinearFilter || t.minFilter === THREE.LinearMipmapLinearFilter;
-      const flags = wrap(t.wrapS) + 4 * wrap(t.wrapT) + 16 * t.channel + 64*Number(mag) +
-        512*(i < first ? Math.max(0,(gpu.mipLevelCount ?? 1)-1) : 0);
+      const flags = wrap(t.wrapS) + 4 * wrap(t.wrapT) + 16 * t.channel + 64*Number(mag);
       let layer = 0;
       if (i < first) {
-        const sampler = this.filter(Number(mag) + 2*Number(min) + 4*Number(mip));
+        const sampler = this.filter(Number(mag) + 2*Number(min) + 4*Number(mip), t.wrapS, t.wrapT, t.anisotropy);
         if (this.boundFilters[i] !== sampler) { this.boundFilters[i] = sampler; this.version++; }
       } else layer = this.bank.add(gpu,t,this.filter(mag ? 3 : 4));
       const v = this.values;
@@ -413,7 +441,7 @@ export class HitTextures {
   }
   resources() {
     const found: Resources = this.fields.resources();
-    if (this.cubes || this.packed) found.linearSampler = this.filter(4);
+    if (this.cubes || this.packed) found.linearSampler = this.filter(4, THREE.RepeatWrapping);
     this.boundProbes.forEach((texture, i) => { found[`probe${i}`] = texture; });
     if (!this.count) return found;
     found.transforms = this.transforms.buffer;

@@ -210,13 +210,25 @@ fn updateEdges(at: u32, b: vec3f, c: vec3f) {
     pack2x16float(vec2f(b.z,c.z)/scale),(bitcast<u32>(scale) & ~7u) | (corners[at].w & 7u));
 }` : ""}
 ${uv ? `
+fn densityCode(q: f32) -> u32 {
+  let k = i32(bitcast<u32>(q * q * 1.41421356) >> 23u) - 63;
+  return u32(select(0, k, k > 0 && k < 128));
+}
+// The last word of encodeUV (surface.ts), from the pose.
 fn tangent(at: u32, b: vec3f, c: vec3f) {
-  let q = corners[at];
-  let st = unpack2x16float(q.x);
-  let ab = unpack2x16float(q.y) - st;
-  let ac = unpack2x16float(q.z) - st;
+  let uv = corners[at];
+  let st = unpack2x16float(uv.x);
+  let ab = unpack2x16float(uv.y) - st;
+  let ac = unpack2x16float(uv.z) - st;
   let det = ab.x*ac.y - ab.y*ac.x;
-  corners[at].w = packed((b*ac.y-c*ab.y)*sign(det)) | select(0u,0x40000000u,det<0.0);
+  let t = (b*ac.y-c*ab.y)*sign(det);
+  var oct = t.xy / max(abs(t.x)+abs(t.y)+abs(t.z),1e-30);
+  if (t.z < 0.0) { oct = (1.0-abs(oct.yx)) * select(vec2f(-1),vec2f(1),oct >= vec2f(0)); }
+  let axis = vec2u(round(127.0*(oct+1.0)));
+  let n = cross(b,c);
+  let q = (dot(c,c)*ab*ab - 2.0*dot(b,c)*ab*ac + dot(b,b)*ac*ac) / dot(n,n);
+  corners[at].w = axis.x | (axis.y << 8u) | (densityCode(q.x) << 16u) | (densityCode(q.y) << 23u) |
+    select(0u,0x40000000u,det<0.0);
 }` : ""}
 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
   let k = id.x;

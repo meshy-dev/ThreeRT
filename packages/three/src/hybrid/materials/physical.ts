@@ -118,7 +118,7 @@ fn unitOr(v: vec3f, fallback: vec3f) -> vec3f {
 `;
 
 // Derivatives in screen space are unavailable at a secondary hit. Estimate
-// the slope of a height map in its local UV frame one texel at a time.
+// the slope of a height map in its local UV frame, over a texel or what a pixel covers.
 export const physicalSurface = (flags: number) => /* wgsl */ `
   var fx = PhysicalHit(m.model, vec4f(0,0,0,0.1), vec4f(0,0.1,2,10),
     m.spec.rgb, m.spec.w, m.specMaps.w,
@@ -145,10 +145,10 @@ export const physicalSurface = (flags: number) => /* wgsl */ `
     fx.coatNormal = tangent_normal(i, tn * vec3f(m.relief.xy,1.0));
   }
   if (m.relief.w > 0.0) {
-    let delta = m.bump.xy;
+    let delta = max(m.bump.xy, abs(uvPixel[0]) + abs(uvPixel[1]));
     let h = mapAt(m.relief.w,coords,true).r;
-    let slope = vec2f(mapOffset(m.relief.w,coords,true,0.0,vec2f(delta.x,0)).r-h,
-                      mapOffset(m.relief.w,coords,true,0.0,vec2f(0,delta.y)).r-h) / delta;
+    let slope = vec2f(mapGrad(m.relief.w,coords,true,uvPixel,vec2f(delta.x,0)).r-h,
+                      mapGrad(m.relief.w,coords,true,uvPixel,vec2f(0,delta.y)).r-h) / delta;
     base.normal = tangent_normal(i, vec3f(-slope*m.bump.z, 1.0));
   }
   if (m.baked.x > 0.0) { fx.ao = mix(1.0, mapAt(m.baked.x,coords,true).r, m.baked.y); }

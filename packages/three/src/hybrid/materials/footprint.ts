@@ -66,6 +66,10 @@ export function surfaceDifferential(
       const offsets = attribute?.(v.getAttributeName());
       if (!offsets) return;
       pair = [v.add(offsets[0]), v.add(offsets[1])];
+    } else if (v.isVaryingNode || v.isSubBuildNode) {
+      const inner = shifted(v.node);
+      if (!inner) return;
+      pair = inner;
     } else if (v.isConstNode || (v.isUniformNode && !v.isTextureNode) || v === T.time || v === T.cameraPosition) {
       pair = [v, v];
     } else if (v instanceof Three.SplitNode || v instanceof Three.ConvertNode) {
@@ -111,14 +115,11 @@ export function surfaceDifferential(
   return method === "fwidth" ? dx.abs().add(dy.abs()) : method === "dFdx" ? dx : dy;
 }
 
-// Same world scale as alpha hashing. Bound the grazing-angle extension
-// to keep thin, edge-on geometry from producing unbounded differences.
+// The pixel of the view that gets the light of the hit. Bound the grazing-angle
+// extension to keep thin, edge-on geometry from producing unbounded differences.
 export const footprintWGSL = /* wgsl */ `
 fn rtPixelDelta(hit: MatIn, axis: u32) -> vec3f {
-  let size = vec2f(textureDimensions(depth));
-  let distanceToEye = max(1e-4,length(params.eye - hit.wp*params.perspective));
-  let scale = select(2.0,-2.0,axis==1u)*distanceToEye / max(size[axis],1.0);
-  let offset = params.worldFromClip[axis].xyz * scale;
+  let offset = rayPixel[axis];
   let facing = dot(hit.ng,hit.view);
   let divisor = select(-1.0,1.0,facing>=0.0)*max(.1,abs(facing));
   return offset-hit.view*(dot(hit.ng,offset)/divisor);

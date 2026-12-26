@@ -292,15 +292,16 @@ test("secondary filters change bindings without duplicating the material graph o
     const first = step(),
       code = hits.paths!("receivers"),
       version = textures.version;
-    assert.deepEqual(first, { magFilter: "nearest", minFilter: "nearest", mipmapFilter: "linear" });
+    const clamped = { addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge", maxAnisotropy: 1 };
+    assert.deepEqual(first, { magFilter: "nearest", minFilter: "nearest", mipmapFilter: "linear", ...clamped });
     assert.equal(step(), first);
     assert.equal(textures.version, version);
     texture.minFilter = THREE.LinearMipmapNearestFilter;
-    assert.deepEqual(step(), { magFilter: "nearest", minFilter: "linear", mipmapFilter: "nearest" });
+    assert.deepEqual(step(), { magFilter: "nearest", minFilter: "linear", mipmapFilter: "nearest", ...clamped });
     assert.ok(textures.version > version);
     assert.equal(hits.paths!("receivers"), code);
     assert.equal(code.match(/ surface\(h\.input,/g)?.length, 1);
-    assert.match(code, /textureSampleLevel\(image0, filter0/);
+    assert.match(code, /textureSampleGrad\(image0, filter0/);
     const maps = Array.from({ length: 12 }, () => texture.clone());
     const variant = (n: number) => {
       hits.begin(new THREE.Scene(), new THREE.PerspectiveCamera(), ViewParams.create(), 0);

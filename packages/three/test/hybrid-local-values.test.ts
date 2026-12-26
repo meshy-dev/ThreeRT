@@ -101,8 +101,14 @@ test("a read has its offset in texels of the level that it reads", () => {
 test("gradients say which level a read has, and a bias comes on top of the surface's own", () => {
   const read = texture(image, uv());
   const given = compile({ colorNode: read.grad(vec2(0.5, 0), vec2(0, 0.25)).rgb });
-  assert.match(given.code, /msample_level\([^;]*log2\(max\(1\.0, max\(length\(/);
+  assert.match(given.code, /msample_grad\([^;]*mat2x2f\(/);
   assert.deepEqual(given.approximations, []);
+  // Without any of them the read has what the pixel covers, also through a varying.
+  for (const p of [uv().mul(4), varying(uv())]) {
+    const { code, approximations } = compile({ colorNode: texture(image, p).rgb });
+    assert.match(code, /msample_grad\([^;]*uvPixel\[0\][^;]*uvPixel\[1\]/);
+    assert.deepEqual(approximations, []);
+  }
   const local = (change: boolean) => Fn(() => {
     const p = uv().mul(4).toVar();
     if (change) p.x.addAssign(0.5);
@@ -110,7 +116,7 @@ test("gradients say which level a read has, and a bias comes on top of the surfa
   })();
   for (const colorNode of [read.bias(1).rgb, read.blur(float(0.5)).rgb, local(false)]) {
     const { code, approximations } = compile({ colorNode });
-    assert.match(code, /log2\(max\(1\.0[^]*rtAttributeDelta\(/);
+    assert.match(code, /msample_grad\([^]*rtAttributeDelta\(/);
     assert.deepEqual(approximations, ["surface derivatives use a projected surface footprint"]);
   }
   // Coordinates that change on the way have no such estimate, and the color stays.
