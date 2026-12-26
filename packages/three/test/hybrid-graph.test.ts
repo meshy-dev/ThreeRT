@@ -218,6 +218,36 @@ test("a texture needs a format that filters only for a kernel that samples it", 
   assert.deepEqual(layouts("sample"), [{ texture: { sampleType: "float" } }, { sampler: {} }]);
 });
 
+test("a table has a group of its own, which is made again for another list", () => {
+  const { graph, encoder, layouts, shaders, groups } = fixture(), set: number[] = [];
+  const kernel = new Shader("tables", `
+@group(0) var<uniform> count: u32;
+@group(1) var images: binding_array<texture_2d<f32>, 64>;
+@group(1) var filters: binding_array<sampler, 8>;
+@group(0) var<storage, read_write> sums: array<vec4f>;
+@compute @workgroup_size(1) fn main() { sums[0] = textureSampleLevel(images[count], filters[0], vec2f(), 0.0); }`).kernel("main");
+  const begin = encoder.beginComputePass.bind(encoder);
+  encoder.beginComputePass = descriptor => Object.assign(begin(descriptor), { setBindGroup: (i: number) => { set.push(i); } });
+  const count = {} as GPUBuffer, sums = {} as GPUBuffer, filters = [{} as GPUSampler];
+  const frame = (images: GPUTexture[]) => {
+    graph.beginRecording(1);
+    graph.addDispatch(kernel, { count, images, filters, sums: graph.import("sums", sums) }, 1);
+    graph.endRecordingAndExecute(encoder);
+    return groups();
+  };
+  const images = [external(), external()];
+  assert.equal(frame(images), 2);
+  assert.equal(frame(images), 2);
+  assert.equal(frame([...images]), 4);
+  assert.deepEqual(set, [0, 1, 0, 1, 0, 1]);
+  assert.deepEqual(layouts.map(entries => entries.map(({ visibility, ...rest }) => rest)), [
+    [{ binding: 0, buffer: { type: "uniform" } }, { binding: 1, buffer: { type: "storage" } }],
+    [{ binding: 0, texture: { sampleType: "float" }, count: 64 }, { binding: 1, sampler: {}, count: 8 }],
+  ]);
+  assert.match(shaders[0], /^enable wgpu_binding_array;/);
+  assert.match(shaders[0], /@group\(1\) @binding\(1\) var filters: binding_array<sampler, 8>;/);
+});
+
 test("mistakes name the pass and the resource, and the next recording works", () => {
   const { graph, encoder, log, textures } = fixture();
   graph.beginRecording(1);
