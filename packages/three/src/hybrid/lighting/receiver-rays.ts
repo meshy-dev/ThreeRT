@@ -20,11 +20,10 @@ const sampleArguments = "position: vec3f, bias: f32, n: vec3f, mapped: vec3f, wi
 const continues = (view: ViewProgram) => view.radianceCache || view.bounces > 1;
 // Either traces a ray and queues its hit, or adds the light that it brought.
 const sampleDirections = (view: ViewProgram, queues: boolean) => /* wgsl */ `  let frame = basis(n);
-  // A polished standard material reaches us as 0.045 in the motion table
-  // or its binary16 neighbour in the G-buffer. Use Three's exact minimum
-  // for the whole mirror class so all modes trace identical grazing rays.
+  // What is smoother than three.js draws counts as a mirror wherever light
+  // is weighted or filtered, but its rays keep to the lobe that it has.
   let rough = select(width, 0.045, width <= MIRROR_WIDTH);
-  let a = rough * rough;
+  let a = select(rough * rough, max(width * width, 1e-5), width <= MIRROR_WIDTH);
   // A bias keeps the ray clear of its receiver. The BRDF and reprojection
   // both use the true surface-to-eye vector, including at close range.
   let origin = position + n * bias;
