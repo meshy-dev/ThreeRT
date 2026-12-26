@@ -1,0 +1,29 @@
+uniform sampler2D shadow_map : TEXUNIT8;
+uniform sampler2D mirror : TEXUNIT9;
+uniform float4 e_shadow[5];
+uniform float4 e_sun;
+uniform float4 e_screen;
+uniform float4 p_fog;
+uniform float4 p_ambient;
+uniform float4 p_sun;
+uniform float4 p_lamp;
+half4 main(half4 color : COLOR0, float3 n : TEXCOORD0, float3 to_eye : TEXCOORD1, float4 sun : TEXCOORD2, float4 lamp : TEXCOORD3, float2 at : WPOS) : COLOR {
+  half3 N = normalize((half3)n);
+  float2 far = sun.xy * e_shadow[3].xy + e_shadow[3].zw;
+  float2 edge = abs(sun.xy * float2(2, 1) - 0.5);
+  float3 s = max(edge.x, edge.y) < 0.49 ? sun.xyz : float3(far, sun.z + e_shadow[4].x);
+  half lit = tex2D(shadow_map, s).x * saturate(dot(N, (half3)e_sun.xyz));
+  half3 light = p_ambient.rgb * (0.6h + 0.4h * N.z) + p_sun.rgb * lit;
+#ifdef LAMP
+  half d2 = dot(lamp.xyz, lamp.xyz);
+  light += p_lamp.rgb * (lamp.w * saturate(dot(N, (half3)lamp.xyz) / sqrt(d2)) / d2);
+#endif
+  half3 c = color.rgb * light;
+#ifdef FLOOR
+  c += tex2D(mirror, at * e_screen.xy).rgb * 0.35h;
+#endif
+  half fog = saturate(length(to_eye) * p_fog.x);
+  c = lerp(c, p_fog.yzw, fog * fog);
+  half peak = max(c.r, max(c.g, c.b));
+  return half4(sqrt(c), saturate(peak - 0.9h));
+}

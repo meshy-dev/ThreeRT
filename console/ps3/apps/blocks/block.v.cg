@@ -1,0 +1,24 @@
+#define VERTEX
+#include "engine.cg"
+uniform float4 e_shadow[5];
+struct OUT { float4 position : POSITION; float4 color : COLOR0; float3 n : TEXCOORD0; float3 to_eye : TEXCOORD1;
+  float4 sun : TEXCOORD2; float4 lamp : TEXCOORD3; float clip : CLP0; };
+OUT main(float4 at : ATTR0, float3 n : ATTR2, float4 color : ATTR3, float4 seen : ATTR5) {
+  OUT r;
+#ifdef NODE
+  float3 p = node_point(part_position(at.xyz));
+  r.n = node_vector(n);
+  r.color = color * o[4];
+#else
+  float3 p = part_position(at.xyz);
+  r.n = n;
+  r.color = color;
+#endif
+  r.position = project(p);
+  r.to_eye = e_eye.xyz - p;
+  float4 q = float4(p, 1);
+  r.sun = float4(dot(q, e_shadow[0]), dot(q, e_shadow[1]), dot(q, e_shadow[2]), 1);
+  r.lamp = float4(o[8].xyz - p, seen.x * o[11].x);
+  r.clip = dot(q, e_plane);
+  return r;
+}

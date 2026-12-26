@@ -1,0 +1,2 @@
+#define LAMP
+#include "block.f.cg"
