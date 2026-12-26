@@ -1,6 +1,6 @@
 /// <reference types="@webgpu/types" />
 import * as THREE from "three/webgpu";
-import { backgroundIntensity, cameraNear, densityFogFactor, int, mix, positionView, rangeFogFactor, screenUV, texture3D, uniform, vec3, vec4 } from "three/tsl";
+import { backgroundIntensity, densityFogFactor, int, mix, positionView, rangeFogFactor, screenUV, texture3D, uniform, vec3, vec4 } from "three/tsl";
 import { raysWGSL, shadowQuery } from "../materials/alpha.ts";
 import type { Resources } from "../graph/graph.ts";
 import { lightWalkWGSL } from "../lights/light-grid.ts";
@@ -37,6 +37,8 @@ export class VolumetricFog {
   private readonly color = uniform(new THREE.Color()).setGroup(THREE.TSL.renderGroup);
   /** Density, start and end. */
   private readonly density = uniform(new THREE.Vector3()).setGroup(THREE.TSL.renderGroup);
+  /** The depth where the cells begin. */
+  private readonly start = uniform(0).setGroup(THREE.TSL.renderGroup);
   /** How much of a surface at the end of the cells the fog hides. */
   private readonly filled = uniform(0).setGroup(THREE.TSL.renderGroup);
 
@@ -60,6 +62,7 @@ export class VolumetricFog {
     const { fogDensity, fogStart, fogEnd, linearFog, cellStart } = params, far = end + cellStart;
     this.color.value.fromArray(params.fogColor);
     this.density.value.set(fogDensity, fogStart, fogEnd);
+    this.start.value = cellStart;
     this.filled.value = linearFog ? THREE.MathUtils.smoothstep(far, fogStart, fogEnd) : 1 - Math.exp(-((fogDensity * far) ** 2));
 
     const cellDepth = graph.createTexture({ name: "depth of fog cells", width, height, format: "r32float" });
@@ -88,11 +91,12 @@ export class VolumetricFog {
   }
 
   /** What stands for the color of the fog in front of a surface. */
-  inFront(fog: THREE.Fog | THREE.FogExp2, ortho: boolean) {
+  inFront(fog: THREE.Fog | THREE.FogExp2) {
     const { density: { x, y, z }, filled, color } = this;
     const factor = (fog as THREE.Fog).isFog ? rangeFogFactor(y, z) : densityFogFactor(x);
     // Behind the cells their light has a share of the whole.
-    return mix(color, this.at(ortho), filled.div(factor.max(filled).max(1e-6)));
+    const at = vec3(screenUV, this.away().max(0).div(depth).add(1).log2().mul(octave / slices));
+    return mix(color, texture3D(this.sum, at).level(int(0)).rgb, filled.div(factor.max(filled).max(1e-6)));
   }
 
   /** For the background, and for a sky that the application draws around everything. three.js leaves both without fog,
@@ -101,14 +105,13 @@ export class VolumetricFog {
     const background = name === "Background.material";
     if (!background && (side !== THREE.BackSide || fog !== false || blending === THREE.AdditiveBlending)) return color;
     const lit = texture3D(this.sum, vec3(screenUV, 1)).level(int(0)).rgb;
-    const share = background ? this.filled : positionView.z.negate().greaterThan(end).select(this.filled, 0);
+    const share = background ? this.filled : this.away().greaterThan(end).select(this.filled, 0);
     return vec4(mix(color.rgb, lit, share), color.a);
   }
 
-  private at(ortho: boolean) {
-    const away = ortho ? positionView.z.negate().sub(cameraNear) : positionView.z.negate();
-    const at = vec3(screenUV, away.max(0).div(depth).add(1).log2().mul(octave / slices));
-    return texture3D(this.sum, at).level(int(0)).rgb;
+  /** How far a surface is from where the cells begin. */
+  private away() {
+    return positionView.z.negate().sub(this.start);
   }
 
   get bytes() {

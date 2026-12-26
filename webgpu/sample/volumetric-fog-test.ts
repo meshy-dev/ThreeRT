@@ -106,6 +106,9 @@ async function main() {
   const around = new T.Mesh(new T.SphereGeometry(200), new T.MeshBasicMaterial({ color: half, side: T.BackSide, fog: false, depthWrite: false }));
   dome.add(around);
   near("dome", (await show(dome))[0]!, sky, 0.02);
+  // The cells of a flat picture begin at its near plane.
+  around.scale.setScalar(61 / 200);
+  near("dome within the cells", (await show(dome, [0.5], flat))[0]!, 0.5, 0.002);
   // What has no fog in three.js has none here.
   const sign = outside(12);
   sign.scene.children.at(-1)!.visible = false;

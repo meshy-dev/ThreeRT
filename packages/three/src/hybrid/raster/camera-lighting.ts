@@ -272,7 +272,7 @@ export class CameraLighting {
       private fog(node: THREE.Node) {
         const { object, property } = node as THREE.Node & { object?: Partial<THREE.Fog & THREE.FogExp2>; property?: string };
         if (!variant.volumetricFog || property !== "color" || !(object?.isFog || object?.isFogExp2)) return;
-        return (b: Builder) => fog!.inFront(object as THREE.Fog, b.camera instanceof THREE.OrthographicCamera);
+        return () => fog!.inFront(object as THREE.Fog);
       }
 
       private shadow(node: THREE.Node) {
