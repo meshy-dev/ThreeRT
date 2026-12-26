@@ -23,6 +23,8 @@ enum {
   SCENE_MODELS = 6,
   // scene_pose records, before the nodes that use them.
   SCENE_POSES = 7,
+  // scene_baked, one record: what the baked light of rays.pak comes to now.
+  SCENE_BAKED = 8,
 };
 // What the app can read back.
 enum {
@@ -50,6 +52,14 @@ typedef struct scene_node {
   float matrix[3][4];
   float value[4][4];                    // the material's to interpret
 } scene_node;
+// The colours of what rays hit. Exposure is apart from the rest: it changes from
+// frame to frame, and the light is added up again only when it does.
+typedef struct scene_baked {
+  float light[8][4];                    // what a full channel gives; the first to what faces up, then down
+  float glare[4];                       // what the sun gives a surface square to it
+  float haze[4];                        // colour of the far; log2 of what comes through a square metre
+  float exposure, pad[3];
+} scene_baked;
 // What a model with bones looks like: frames of its own, by weight.
 typedef struct scene_pose { float frame[4], weight[4]; } scene_pose;
 typedef struct scene_quad { float x, y, w, h, u0, v0, u1, v1, rgba[4]; } scene_quad;

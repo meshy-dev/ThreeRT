@@ -241,12 +241,17 @@ class Pack:
         if self.cells:
             table.append(("CELL", self.cells, 1))
         table += [("TEXL", bytes(self.texels), 0), ("VERT", bytes(self.vertices), 0), ("INDX", b"".join(self.indices), self.index_count)]
-        head, at = b"", PAGE
-        for tag, data, count in table:
-            head += struct.pack(">4s3I", tag.encode(), at, len(data), count)
-            at += -(-len(data) // PAGE) * PAGE
-        with open(path, "wb") as f:
-            f.write(pad(struct.pack(">4I", MAGIC, len(table), 0, 0) + head, PAGE))
-            for _, data, _ in table:
-                f.write(pad(data, PAGE))
+        save(path, table)
         return {tag: len(data) for tag, data, _ in table}
+
+
+def save(path, table):
+    """table: rows of a tag, its bytes and how many records they are"""
+    head, at = b"", PAGE
+    for tag, data, count in table:
+        head += struct.pack(">4s3I", tag.encode(), at, len(data), count)
+        at += -(-len(data) // PAGE) * PAGE
+    with open(path, "wb") as f:
+        f.write(pad(struct.pack(">4I", MAGIC, len(table), 0, 0) + head, PAGE))
+        for _, data, _ in table:
+            f.write(pad(data, PAGE))

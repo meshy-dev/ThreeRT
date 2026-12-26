@@ -13,6 +13,8 @@ float4 project(float3 p) {
   float4 q = float4(p, 1);
   return float4(dot(q, e_view[0]), dot(q, e_view[1]), dot(q, e_view[2]), dot(q, e_view[3]));
 }
+// Heights over the mirror for the eye behind it: how many times its own is `h`.
+float beyond(float h) { return h / -dot(float4(e_eye.xyz, 1), e_plane); }
 // Positions of static parts: int16 around the part's centre.
 float3 part_position(float3 p) { return p * O_UNIT + O_CENTER; }
 float3 node_point(float3 p) {

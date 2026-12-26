@@ -1,4 +1,4 @@
-"""scene.pak for the blocks app: cook.py OUT"""
+"""scene.pak and rays.pak for the blocks app: cook.py OUT"""
 import pathlib
 import struct
 import sys
@@ -6,6 +6,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "tools"))
+import rays
 import scenepack as sp
 
 pack = sp.Pack()
@@ -16,9 +17,9 @@ image[10:22, 8:120:4, 1:] = 230
 pack.texture("hud", sp.swizzle(image).tobytes(), 128, 32, sp.ARGB8, repeat=False)
 pack.layout("solid", 24, [(0, 0, 4, "s16"), (2, 8, 1, "cmp"), (3, 12, 4, "u8n"), (5, 16, 4, "u8n")])
 depth = {"depth": ("depth_part", "depth")}
-block = pack.material("block", "solid", {"forward": ("block", "block"), "forward1": ("block", "block1"), "mirror": ("block", "block"), **depth})
+block = pack.material("block", "solid", {"forward": ("block", "block"), "forward1": ("block", "block1"), "mirror": ("block", "mirror"), **depth})
 floor = pack.material("floor", "solid", {"forward": ("block", "floor"), "forward1": ("block", "floor1"), **depth})
-node = pack.material("node", "solid", {"forward": ("node", "block"), "mirror": ("node", "block"), "depth": ("depth_node", "depth")})
+node = pack.material("node", "solid", {"forward": ("node", "shiny"), "mirror": ("node", "mirror"), "depth": ("depth_node", "depth")})
 
 
 def box(center, half, color, material, lamp=1.0):
@@ -56,3 +57,12 @@ pack.model("spinner", first, 1, 0.8)
 out = pathlib.Path(sys.argv[1])
 out.mkdir(parents=True, exist_ok=True)
 print(pack.write(out / "scene.pak"))
+# What the SPUs trace: the same boxes. Open sky is all the light baked here.
+points, albedo, channels = [], [], []
+for part, name, place, vertex in rays.still(out / "scene.pak", 0):
+    points.append(place)
+    albedo.append(np.rint(np.sqrt(vertex[..., 12:15] / 255) * 255).astype("u1"))
+    light = np.zeros((len(place), 3, rays.CHANNELS), "u1")
+    light[..., 0] = 255
+    channels.append(light)
+print("rays", rays.write(out / "rays.pak", *map(np.concatenate, (points, albedo, channels))))

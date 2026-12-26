@@ -17,12 +17,18 @@ enum {
   PACK_CLUSTERS = 0x434c5553,   // CLUS pack_cluster[]
   PACK_CELLS = 0x43454c4c,      // CELL pack_cells, then bitmaps
   PACK_POSES = 0x504f5345,      // POSE float[4], three rows a bone, frame after frame
+  // rays.pak, a file of its own that a console without the memory can go without (trace.h).
+  PACK_RAYS = 0x52415953,       // RAYS float[4]: centre and unit of what follows
+  PACK_NODES = 0x4e4f4445,      // NODE 32 bytes each, the root first
+  PACK_TRIANGLES = 0x54524953,  // TRIS 32 bytes each, in the order of the leaves
+  PACK_LIT = 0x4c495445,        // LITE 32 bytes each: their baked light
 };
 typedef struct pack_section { uint32_t tag, offset, bytes, count; } pack_section;
 typedef struct pack_header { uint32_t magic, sections, pad[2]; pack_section section[15]; } pack_header;
 
 // A texture named "@9..." stays bound to that unit for the whole frame.
-// Units 8 to 10 are the renderer's: sun shadows, the mirror, the soft mirror.
+// Units 8 to 10 and 15 are the renderer's: sun shadows, the mirror, the soft
+// mirror, and what is around the thing that is drawn (shaders/around.cg).
 typedef struct pack_texture {
   char name[24];
   uint8_t format, mips, wrap, aniso;   // wrap 1 repeats; format is the GCM code

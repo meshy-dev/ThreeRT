@@ -4,21 +4,15 @@
 #include <malloc.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/spu.h>
-#include <unistd.h>
 
-_Static_assert(sizeof(trim_job) == 64 && sizeof(trim_view) == 160 && sizeof(trim_control) == 128 && sizeof(trim_tally) == 128, "as the SPUs read them");
+_Static_assert(sizeof(trim_job) == 64 && sizeof(trim_view) == 160, "as the SPUs read them");
 
 #define ROOM (4u * 1024 * 1024)          // of indices, a frame
-#define ADDRESS(p) ((u32)(uintptr_t)(p))
+#define ADDRESS WORK_ADDRESS
 
-extern const u8 trim_spu_bin[];
 typedef struct extent { u16 reach, clusters; } extent;
 typedef struct range { u32 from, to, stride, still; s16 (*place)[4]; } range;
 
-static trim_control control __attribute__((aligned(128)));
-static trim_tally tallies[TRIM_SPUS] __attribute__((aligned(128)));
-static trim_job jobs[TRIM_JOBS] __attribute__((aligned(128)));
 static trim_view views[TRIM_VIEWS] __attribute__((aligned(128)));
 static const pack_part *parts;
 static u32 part_count, range_count, view_count, pass;
@@ -29,35 +23,11 @@ static const u8 *source;                 // the indices, and
 static const pack_cluster *clusters;     // what they come in
 static u8 *lists;
 static u32 lists_offset, lists_used, kept_before[TRIM_PASSES], kept[TRIM_PASSES];
-static bool running;
-float trim_wait_ms;
+static bool ready;
 
 static int by_start(const void *a, const void *b) {
   u32 x = ((const range *)a)->from, y = ((const range *)b)->from;
   return x < y ? -1 : x > y;
-}
-
-static bool start(void) {
-  static sysSpuImage image;
-  sys_spu_group_t group;
-  sysSpuInitialize(6, 0);
-  if (sysSpuImageImport(&image, trim_spu_bin, 0)) return false;
-  sysSpuThreadGroupAttribute attributes;
-  sysSpuThreadGroupAttributeInitialize(attributes);
-  sysSpuThreadGroupAttributeName(attributes, "trim");
-  if (sysSpuThreadGroupCreate(&group, TRIM_SPUS, 100, &attributes)) return false;
-  for (u32 i = 0; i < TRIM_SPUS; i++) {
-    sys_spu_thread_t thread;
-    sysSpuThreadAttribute attribute;
-    sysSpuThreadArgument argument;
-    sysSpuThreadAttributeInitialize(attribute);
-    sysSpuThreadAttributeName(attribute, "trim");
-    sysSpuThreadArgumentInitialize(argument);
-    argument.arg0 = ADDRESS(&control);
-    argument.arg1 = i;
-    if (sysSpuThreadInitialize(&thread, group, i, &image, &attribute, &argument)) return false;
-  }
-  return sysSpuThreadGroupStart(group) == 0;
 }
 
 bool trim_open(const pack_part *all, u32 count, u32 first, u32 still, const pack_material *materials, const pack_layout *layouts, u32 vertex_bytes) {
@@ -146,14 +116,10 @@ void trim_ready(const u8 *indices, const pack_cluster *all) {
       for (u32 k = 0; k < count; n++) k += clusters[parts[i].level[l].clusters + n].count * 3u;
       if (reach <= TRIM_REACH && n <= TRIM_CLUSTERS) extents[i][l] = (extent){ (u16)reach, (u16)n };
     }
-  control.jobs = ADDRESS(jobs);
-  control.views = ADDRESS(views);
-  control.tally = ADDRESS(tallies);
-  host_sync();
-  running = start();
-  host_log("trim: %s", running ? "the SPUs are at it" : "no SPUs");
+  work.views = ADDRESS(views);
+  ready = true;
 }
-bool trim_running(void) { return running; }
+bool trim_running(void) { return ready && work_running(); }
 u32 trim_index_offset(void) { return lists_offset + gpu.slot * ROOM; }
 u32 trim_kept(int i) { return kept[i]; }
 
@@ -167,11 +133,11 @@ int trim_begin(const trim_view *v) {
 u32 *trim_draw(u32 *p, u32 part, int level, bool two_sided) {
   const extent *e = &extents[part][level];
   u32 count = parts[part].level[level].count, bytes = (count * 2 + 127) & ~127u;
-  if (!running || !e->clusters || lists_used + bytes > ROOM || control.total - control.next >= TRIM_JOBS - 1) return NULL;
+  trim_job *j = e->clusters && lists_used + bytes <= ROOM ? work_next(WORK_TRIM) : NULL;
+  if (!j) return NULL;
   while ((uintptr_t)p & 15) *p++ = 0;
   u32 words = (5 + ((count + 255) >> 8) + 3) & ~3u;
   for (u32 i = 0; i < words; i += 4) { p[i] = 0; p[i + 1] = 0; p[i + 2] = 0; p[i + 3] = 0; }
-  trim_job *j = &jobs[control.total % TRIM_JOBS];
   const pack_part *q = &parts[part];
   for (int i = 0; i < 3; i++) j->center[i] = q->center[i];
   j->unit = q->unit;
@@ -188,33 +154,15 @@ u32 *trim_draw(u32 *p, u32 part, int level, bool two_sided) {
   j->view = (u16)view_count;
   j->two_sided = two_sided;
   lists_used += bytes;
-  __asm__ volatile("lwsync" : : : "memory");
-  *(volatile u32 *)&control.total = control.total + 1;
+  work_push(WORK_TRIM);
   return p + words;
 }
 
-static u32 done(void) {
-  u32 n = 0;
-  for (int i = 0; i < TRIM_SPUS; i++) n += *(volatile u32 *)&tallies[i].done;
-  return n;
-}
 void trim_finish(void) {
   lists_used = pass = 0;
-  if (!running) return;
-  u64 t = host_ticks();
-  while (done() != control.total) {
-    host_relax();
-    if (host_seconds(host_ticks() - t) > 0.5) {
-      // Its blocks were empty, so what is missing is simply not drawn.
-      host_log("trim: %u of %u jobs done, giving up", done(), control.total);
-      running = false;
-      break;
-    }
-  }
-  trim_wait_ms = host_ms(host_ticks() - t);
   for (int i = 0; i < TRIM_PASSES; i++) {
     u32 n = 0;
-    for (int k = 0; k < TRIM_SPUS; k++) n += tallies[k].kept[i];
+    for (int k = 0; k < WORK_SPUS; k++) n += work_tallies[k].kept[i];
     kept[i] = n - kept_before[i];
     kept_before[i] = n;
   }

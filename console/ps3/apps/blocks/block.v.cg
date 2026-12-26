@@ -1,8 +1,9 @@
 #define VERTEX
 #include "engine.cg"
+#include "around.cg"
 uniform float4 e_shadow[5];
 struct OUT { float4 position : POSITION; float4 color : COLOR0; float3 n : TEXCOORD0; float3 to_eye : TEXCOORD1;
-  float4 sun : TEXCOORD2; float4 lamp : TEXCOORD3; float clip : CLP0; };
+  float4 sun : TEXCOORD2; float4 lamp : TEXCOORD3; float4 place : TEXCOORD4; float above : TEXCOORD5; float clip : CLP0; };
 OUT main(float4 at : ATTR0, float3 n : ATTR2, float4 color : ATTR3, float4 seen : ATTR5) {
   OUT r;
 #ifdef NODE
@@ -20,5 +21,7 @@ OUT main(float4 at : ATTR0, float3 n : ATTR2, float4 color : ATTR3, float4 seen 
   r.sun = float4(dot(q, e_shadow[0]), dot(q, e_shadow[1]), dot(q, e_shadow[2]), 1);
   r.lamp = float4(o[8].xyz - p, seen.x * o[11].x);
   r.clip = dot(q, e_plane);
+  r.above = beyond(r.clip);
+  r.place = round_place(p);
   return r;
 }

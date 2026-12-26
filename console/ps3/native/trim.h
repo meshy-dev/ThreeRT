@@ -1,16 +1,14 @@
 // trim.h: triangles that would leave no mark are taken out of the index lists
 // before the RSX reads them. The SPUs do it, draw by draw, while the PPU is
 // still writing the frame's commands: a draw's block in the command list is
-// left empty and an SPU fills it in. Included by both sides.
+// left empty and an SPU fills it in. Included by both sides of work.h.
 #ifndef THREERT_TRIM_H
 #define THREERT_TRIM_H
 #include <stdint.h>
 
 enum {
-  TRIM_JOBS = 4096,          // a frame's worth and more
   TRIM_VIEWS = 64,
   TRIM_PASSES = 4,           // views a frame, told apart in the tally
-  TRIM_SPUS = 5,
   TRIM_REACH = 8192,         // most vertices of a level
   TRIM_INDICES = 15 * 1024,  // and most indices
   TRIM_CLUSTERS = 255,
@@ -40,12 +38,10 @@ typedef struct trim_job {
   uint32_t end[2];
 } trim_job;                  // 64 bytes
 
-typedef struct trim_control { uint32_t next, total, jobs, views, tally, pad[27]; } trim_control;
-typedef struct trim_tally { uint32_t done, pad[3], kept[TRIM_PASSES]; uint32_t more[24]; } trim_tally;
-
 #ifndef __SPU__
 #include "gpu.h"
 #include "pack.h"
+#include "work.h"
 // Parts `first` to `first + still` of `count` stand where the pack has them and
 // can be trimmed. Their places are kept as `bytes` of vertex data go by, `at`
 // bytes in.
@@ -59,8 +55,7 @@ int trim_begin(const trim_view *v);
 // drawn whole.
 u32 *trim_draw(u32 *p, u32 part, int level, bool two_sided);
 u32 trim_index_offset(void);             // of the lists it writes
-void trim_finish(void);                  // waits for the SPUs. Before the list is closed
+void trim_finish(void);                  // after work_finish
 u32 trim_kept(int pass);                 // triangles, of the last finished frame
-extern float trim_wait_ms;
 #endif
 #endif

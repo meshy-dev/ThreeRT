@@ -9,6 +9,10 @@ host.submit(6, text('spinner\0\0'), 0)
 const view = new Float32Array(32), params = new Float32Array(names.length * 4)
 const nodes = new Float32Array(8 * 32), lights = new Float32Array(8), quads = new Float32Array(12)
 params.set([0.012, 0.35, 0.42, 0.5, 0.3, 0.36, 0.45, 0, 1.6, 1.3, 1.0, 0, 1, 0.7, 0.4, 0, 0.05, 0.12, 0.85, 7])
+// The light of what rays hit: sky from above and below, the sun, fog.
+const baked = new Float32Array(44)
+baked.set([0.42, 0.5, 0.6, 0, 0.084, 0.1, 0.12])
+baked.set([1.6, 1.3, 1.0, 0, 0.35, 0.42, 0.5, -0.0002, 1], 32)
 let time = 0, angle = 0, frames = 0
 host.frame((dt, buttons, lx, ly, rx) => {
   time += dt
@@ -28,5 +32,6 @@ host.frame((dt, buttons, lx, ly, rx) => {
   host.submit(3, lights, 1)
   host.submit(4, nodes, 8)
   host.submit(5, quads, 1)
+  host.submit(8, baked, 1)
   if (++frames === 60) host.log('sixty frames, ' + time.toFixed(3) + ' s')
 })

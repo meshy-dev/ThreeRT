@@ -1,71 +1,11 @@
-// trim.spu.c: one of the SPUs behind trim.h. Takes jobs off a shared counter:
-// brings in the places and indices of a level, turns the places into pixels
-// and copies out the triangles that face the eye and touch a sample.
-#include <spu_intrinsics.h>
-#include <spu_mfcio.h>
-#include "trim.h"
-
-#define ALIGNED __attribute__((aligned(128)))
-typedef vector signed short vs16;
-typedef vector unsigned short vu16;
-typedef vector signed int vs32;
-typedef vector unsigned int vu32;
-typedef vector float vf;
-typedef vector unsigned char vu8;
-
-static vs16 places[TRIM_REACH / 2 + 8] ALIGNED;            // then x, y, code of two vertices
-static vu8 index_space[TRIM_INDICES / 8 + 16] ALIGNED;
-static vu8 out[TRIM_INDICES / 8 + 16] ALIGNED;
-static vs16 clusters[TRIM_CLUSTERS + 1] ALIGNED;            // as pack.h has them
+// trim.spu.h: the SPUs' side of trim.h. Brings in the places and indices of a
+// level, turns the places into pixels and copies out the triangles that face
+// the eye and touch a sample.
 static uint32_t block[TRIM_INDICES / 256 + 16] ALIGNED;
-static trim_control control ALIGNED;
 static trim_job job ALIGNED;
 static trim_view view ALIGNED;
-static trim_tally tally ALIGNED;
-static uint32_t control_at, view_id = ~0u;
+static uint32_t view_id = ~0u;
 
-enum { TAG = 1 };
-static void bring(volatile void *to, uint32_t from, uint32_t bytes) {
-  for (uint32_t at = 0; at < bytes; at += 16384) {
-    uint32_t n = bytes - at < 16384 ? bytes - at : 16384;
-    mfc_get((volatile char *)to + at, from + at, (n + 15) & ~15u, TAG, 0, 0);
-  }
-}
-static void send(volatile void *from, uint32_t to, uint32_t bytes) {
-  for (uint32_t at = 0; at < bytes; at += 16384) {
-    uint32_t n = bytes - at < 16384 ? bytes - at : 16384;
-    mfc_put((volatile char *)from + at, to + at, (n + 15) & ~15u, TAG, 0, 0);
-  }
-}
-static void settle(void) {
-  mfc_write_tag_mask(1 << TAG);
-  mfc_read_tag_status_all();
-}
-
-// Sleeps until there is a job. The line comes back when the PPU writes to it.
-static uint32_t take(void) {
-  for (;;) {
-    mfc_getllar(&control, control_at, 0, 0);
-    mfc_read_atomic_status();
-    if (control.next != control.total) {
-      uint32_t mine = control.next;
-      control.next = mine + 1;
-      mfc_putllc(&control, control_at, 0, 0);
-      if (!(mfc_read_atomic_status() & MFC_PUTLLC_STATUS)) return mine;
-      continue;
-    }
-    // The reservation just made is lost as soon as the line changes.
-    spu_writech(SPU_WrEventMask, MFC_LLR_LOST_EVENT);
-    mfc_getllar(&control, control_at, 0, 0);
-    mfc_read_atomic_status();
-    if (control.next == control.total) {
-      spu_readch(SPU_RdEventStat);
-      spu_writech(SPU_WrEventAck, MFC_LLR_LOST_EVENT);
-    }
-  }
-}
-
-static inline float dot(const float *a, const float *b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
 
 // Codes of a vertex: left, right, above, below; close to the eye or far aside.
 enum { ASIDE = 15, KEEP = 16 };
@@ -87,7 +27,7 @@ static void project(void) {
   const vu8 front = { 0, 1, 2, 3, 18, 19, 128, 128, 4, 5, 6, 7, 22, 23, 128, 128 };
   const vu8 rear = { 8, 9, 10, 11, 26, 27, 128, 128, 12, 13, 14, 15, 30, 31, 128, 128 };
   for (uint32_t i = 0; i < (job.reach + 1u) / 2; i += 2) {
-    vs16 a = places[i], b = places[i + 1];
+    vs16 a = space.trim.places[i], b = space.trim.places[i + 1];
     vf x = spu_convtf((vs32)spu_shuffle(a, b, px), 16), y = spu_convtf((vs32)spu_shuffle(a, b, py), 16), z = spu_convtf((vs32)spu_shuffle(a, b, pz), 16);
     vf X = spu_madd(x, m[0][0], spu_madd(y, m[0][1], spu_madd(z, m[0][2], m[0][3])));
     vf Y = spu_madd(x, m[1][0], spu_madd(y, m[1][1], spu_madd(z, m[1][2], m[1][3])));
@@ -103,8 +43,8 @@ static void project(void) {
     code = spu_or(code, spu_and(odd, KEEP));
     vs32 ix = spu_add(spu_convts(spu_add(sx, shift), 0), back), iy = spu_add(spu_convts(spu_add(sy, shift), 0), back);
     vs16 xy = (vs16)spu_shuffle(ix, iy, low);
-    places[i] = spu_shuffle(xy, (vs16)code, front);
-    places[i + 1] = spu_shuffle(xy, (vs16)code, rear);
+    space.trim.places[i] = spu_shuffle(xy, (vs16)code, front);
+    space.trim.places[i + 1] = spu_shuffle(xy, (vs16)code, rear);
   }
 }
 
@@ -138,10 +78,10 @@ static uint32_t copy(const uint16_t *index, uint32_t triangles, uint32_t at) {
   const vu32 one_sided = spu_splats(job.two_sided ? 0u : ~0u);
   const vu8 six = { 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
   const vu8 join = { 0, 1, 2, 3, 16, 17, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128 };
-  vu8 now = out[at >> 4];
+  vu8 now = space.trim.out[at >> 4];
   for (; triangles; triangles--, index += 3) {
     uint32_t i0 = index[0], i1 = index[1], i2 = index[2];
-    vs16 a = spu_rlqwbyte(places[i0 >> 1], (i0 & 1) * 8), b = spu_rlqwbyte(places[i1 >> 1], (i1 & 1) * 8), c = spu_rlqwbyte(places[i2 >> 1], (i2 & 1) * 8);
+    vs16 a = spu_rlqwbyte(space.trim.places[i0 >> 1], (i0 & 1) * 8), b = spu_rlqwbyte(space.trim.places[i1 >> 1], (i1 & 1) * 8), c = spu_rlqwbyte(space.trim.places[i2 >> 1], (i2 & 1) * 8);
     vs16 lo = spu_sel(a, b, spu_cmpgt(a, b)), hi = spu_sel(b, a, spu_cmpgt(a, b));
     lo = spu_sel(lo, c, spu_cmpgt(lo, c));
     hi = spu_sel(c, hi, spu_cmpgt(hi, c));
@@ -169,27 +109,28 @@ static uint32_t copy(const uint16_t *index, uint32_t triangles, uint32_t at) {
     int by = -(int)(at & 15);
     vu8 moved = spu_rlqwbyte(t, by), here = spu_rlmaskqwbyte(six, by);
     now = spu_sel(now, moved, here);
-    out[at >> 4] = now;
+    space.trim.out[at >> 4] = now;
     uint32_t next = at + keep;
     vu8 over = (vu8)spu_splats((uint32_t)-(int)((next >> 4) != (at >> 4)));
     now = spu_sel(now, moved, over);
     at = next;
   }
-  out[at >> 4] = now;
+  space.trim.out[at >> 4] = now;
   return at;
 }
 
-static void run(uint32_t number) {
-  bring(&job, control.jobs + (number & (TRIM_JOBS - 1)) * sizeof job, sizeof job);
+static void trim_run(uint32_t from) {
+  space_has_lines = 0;
+  bring(&job, from, sizeof job);
   settle();
   if (job.view != view_id) {
     bring(&view, control.views + (job.view & (TRIM_VIEWS - 1)) * sizeof view, sizeof view);
     view_id = job.view;
   }
   uint32_t skew = job.indices & 15;
-  bring(places, job.places, job.reach * 8u);
-  bring(index_space, job.indices - skew, job.count * 2 + skew);
-  bring(clusters, job.clusters, job.cluster_count * 16u);
+  bring(space.trim.places, job.places, job.reach * 8u);
+  bring(space.trim.indices, job.indices - skew, job.count * 2 + skew);
+  bring(space.trim.clusters, job.clusters, job.cluster_count * 16u);
   settle();
   project();
 
@@ -203,10 +144,10 @@ static void run(uint32_t number) {
     cut |= side[i][3] < 32767 * (__builtin_fabsf(s[0]) + __builtin_fabsf(s[1]) + __builtin_fabsf(s[2]));
   }
   for (int i = 0; i < 3; i++) eye[i] = (view.eye[i] - job.center[i]) * k;
-  const uint16_t *index = (const uint16_t *)((const char *)index_space + skew);
+  const uint16_t *index = (const uint16_t *)((const char *)space.trim.indices + skew);
   uint32_t at = 0, bytes = 0;
   for (uint32_t i = 0; i < job.cluster_count; i++) {
-    const int16_t *q = (const int16_t *)&clusters[i];
+    const int16_t *q = (const int16_t *)&space.trim.clusters[i];
     uint32_t triangles = ((const uint8_t *)q)[11];
     if (!hidden(q, side, eye, cut)) bytes = copy(index + at, triangles, bytes);
     at += triangles * 3;
@@ -222,21 +163,10 @@ static void run(uint32_t number) {
     block[n++] = (left - 1) << 24 | first;
     block[n++] = 1u << 18 | 0x1808;
     block[n++] = 0;
-    send(out, job.out, bytes);
+    send(space.trim.out, job.out, bytes);
   }
   while (n < job.words) block[n++] = 0;                    // nothing, to the RSX
   send(block, job.block, job.words * 4u);
-  tally.done++;
   tally.kept[view.pass & (TRIM_PASSES - 1)] += count / 3;
   settle();                                                // the next job uses the same space
-}
-
-int main(uint64_t control_address, uint64_t number, uint64_t c, uint64_t d) {
-  (void)c; (void)d;
-  control_at = (uint32_t)control_address;
-  for (;;) {
-    run(take());
-    // Counted once everything it stands for has arrived.
-    mfc_putf(&tally, control.tally + (uint32_t)number * sizeof tally, sizeof tally, TAG, 0, 0);
-  }
 }
