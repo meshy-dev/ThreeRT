@@ -22,7 +22,7 @@ export type WrittenStep = { op: string } & Record<string, unknown>;
 export interface Plan { add?: WrittenStep[]; change?: ({ step: string } & Record<string, unknown>)[]; remove?: string[] }
 
 /** `example` is what belongs in the place of the bad value: a step, a change, or a whole plan when a field of the plan is wrong. */
-export interface Problem { step: string; field?: string; value?: unknown; message: string; allowed?: string; example?: unknown }
+export interface Problem { step: string; field?: string; message: string; allowed?: string; example?: unknown }
 export class PlanError extends Error {
   readonly problems: Problem[];
   constructor(problems: Problem[]) {
@@ -61,12 +61,12 @@ const unclicked = (spec: Operation) => spec.where.map(w => w === "click" ? "clic
 export function checkStep(label: string, written: Record<string, unknown>, parts: string[], hasClick: boolean, problems: Problem[]): { target: Target; values: Values } | undefined {
   const op = written.op as string, spec = typeof op === "string" && Object.hasOwn(OPERATIONS, op) ? OPERATIONS[op] : undefined;
   if (!spec) {
-    problems.push({ step: label, field: "op", value: op, message: `There is no operation ${JSON.stringify(op)}.`, allowed: Object.keys(OPERATIONS).join(", "),
+    problems.push({ step: label, field: "op", message: `There is no operation ${JSON.stringify(op)}.`, allowed: Object.keys(OPERATIONS).join(", "),
       example: { op: "flatten", where: "top", amount: 0.8 } });
     return;
   }
   const found: Problem[] = [], target: Target = {}, values: Values = {};
-  const bad = (field: string, message: string, range?: string) => found.push({ step: label, field, value: written[field], message, allowed: range });
+  const bad = (field: string, message: string, range?: string) => found.push({ step: label, field, message, allowed: range });
   for (const [key, value] of Object.entries(written)) {
     if (key === "op" || value === undefined || value === null) continue;
     if (key === "part") {
@@ -114,12 +114,12 @@ const FIELDS = ["add", "change", "remove"] as const, EXAMPLE: Plan = { add: [{ o
 
 /** Throws when this is no plan at all, or has a field that would be skipped without a word. */
 function checkPlan(plan: Plan) {
-  const wrong = (message: string, more: Partial<Problem> = {}) => { throw new PlanError([{ step: "plan", value: plan, message, example: EXAMPLE, ...more }]); };
+  const wrong = (message: string, more: Partial<Problem> = {}) => { throw new PlanError([{ step: "plan", message, example: EXAMPLE, ...more }]); };
   if (Array.isArray(plan)) wrong("A plan is an object, not a list. Put a list of steps into its field add.");
   if (!plan || typeof plan !== "object") wrong(`A plan is an object, not ${JSON.stringify(plan)}.`);
   if ("op" in plan) wrong("This is a single step. Put it into a plan's list add, or give it as --step on the command line.", { field: "op" });
   const unknown = Object.keys(plan).filter(k => !(FIELDS as readonly string[]).includes(k));
-  if (unknown.length) wrong(`A plan has no field ${unknown.map(k => JSON.stringify(k)).join(" or ")}.`, { field: unknown[0], value: plan[unknown[0] as keyof Plan], allowed: FIELDS.join(", ") });
+  if (unknown.length) wrong(`A plan has no field ${unknown.map(k => JSON.stringify(k)).join(" or ")}.`, { field: unknown[0], allowed: FIELDS.join(", ") });
 }
 
 /** The list after a plan. Throws a PlanError, and leaves the list alone, when any part of the plan is wrong. */
@@ -132,13 +132,13 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
   const planWith = (field: string): Plan => steps[0] && field === "remove" ? { remove: [steps[0].id] } : field === "change" && steps[0] ? { change: [changeOf(steps[0])] } : EXAMPLE;
   const ids = new Set(steps.map(s => s.id));
   for (const name of FIELDS) {
-    if (plan[name] !== undefined && !Array.isArray(plan[name])) problems.push({ step: "plan", field: name, value: plan[name], message: `${name} has to be a list.`, example: planWith(name) });
+    if (plan[name] !== undefined && !Array.isArray(plan[name])) problems.push({ step: "plan", field: name, message: `${name} has to be a list.`, example: planWith(name) });
   }
   if (problems.length) throw new PlanError(problems);
   const fresh = (op: string) => { let n = 1; while (ids.has(op + n)) n++; ids.add(op + n); return { id: op + n, n }; };
   const find = (id: string, field: string, verb: string, example: unknown) => {
     const i = next.findIndex(s => s.id === id);
-    if (i < 0) problems.push({ step: String(id), field, value: id, message: `There is no step ${JSON.stringify(id)} to ${verb}.`, allowed: known, example });
+    if (i < 0) problems.push({ step: String(id), field, message: `There is no step ${JSON.stringify(id)} to ${verb}.`, allowed: known, example });
     return i;
   };
   for (const id of plan.remove ?? []) {
@@ -146,7 +146,7 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
     if (i >= 0) next.splice(i, 1);
   }
   for (const [i, change] of (plan.change ?? []).entries()) {
-    if (!change || typeof change !== "object") { problems.push({ step: `change ${i + 1}`, field: "change", value: change, message: "A change has to be an object.", example: steps[0] ? changeOf(steps[0]) : EXAMPLE }); continue; }
+    if (!change || typeof change !== "object") { problems.push({ step: `change ${i + 1}`, field: "change", message: "A change has to be an object.", example: steps[0] ? changeOf(steps[0]) : EXAMPLE }); continue; }
     // Many models fill in every field, with null for what they have nothing to say about.
     const { step: id, op, ...fields } = Object.fromEntries(Object.entries(change).filter(([, v]) => v !== null)) as typeof change;
     const s: Step | undefined = next[find(id, "step", "change", steps[0] ? changeOf(steps.find(t => t.op === String(id).replace(/\d+$/, "")) ?? steps[0]) : EXAMPLE)];
@@ -154,7 +154,7 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
     if (op !== undefined && op !== s.op) {
       // One that is there, at a place that needs no click.
       const other = Object.hasOwn(OPERATIONS, String(op)) ? { op: op as string, where: OPERATIONS[op as string].where.find(w => w !== "click") } : EXAMPLE.add![0];
-      problems.push({ step: id, field: "op", value: op, message: `${id} is a ${s.op}, and a change can't make another operation of it. Remove it and add the other one.`, allowed: `${s.op}, or no op`, example: { remove: [id], add: [other] } });
+      problems.push({ step: id, field: "op", message: `${id} is a ${s.op}, and a change can't make another operation of it. Remove it and add the other one.`, allowed: `${s.op}, or no op`, example: { remove: [id], add: [other] } });
       continue;
     }
     const written = { op: s.op, part: s.part, where: s.where, above: s.above, below: s.below, ...s.values, ...fields };
@@ -176,7 +176,7 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
   }
   for (const [i, written] of (plan.add ?? []).entries()) {
     const label = `step ${i + 1} (${written?.op ?? "no op"})`;
-    if (!written || typeof written !== "object") { problems.push({ step: label, value: written, message: "A step has to be an object.", example: EXAMPLE.add![0] }); continue; }
+    if (!written || typeof written !== "object") { problems.push({ step: label, message: "A step has to be an object.", example: EXAMPLE.add![0] }); continue; }
     const checked = checkStep(label, written, parts, !!place.at, problems);
     if (!checked) continue;
     const { id, n } = fresh(written.op), { target, values } = checked;

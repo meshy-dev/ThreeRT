@@ -48,7 +48,7 @@ A `.gitignore` in it keeps it out of git, whatever the project's own rules say.
 - **Several may write at once.** A change is made to the newest version, or refused when `--expect` names another. An undo
   takes back the asset's last version, whoever made it. An edit after an undo drops the versions that were undone.
 - **An asset has one name**, its path in the project, however it was typed and however the disk spells it. When its file
-  has changed since the first edit, the edits run on the new file, and `show` says so.
+  has changed since the first edit, the edits run on the new file, and `show` and `export` say so.
 
 ## Exports
 
@@ -56,11 +56,12 @@ An export is an ordinary GLB. What the edit does not mention comes out as it wen
 source, byte for byte. A file of that name with something else in it is not written over.
 
 New colours cover the hue of a picture and leave its light and dark, so the grain of the wood still shows. glTF can only
-multiply a colour with a picture. So the export paints the picture itself, or leaves it out and colours the corners where
-many places share one spot of a palette ([colours.ts](tool/colours.ts)). Where neither works, as with a picture that is
-compressed for graphics cards (KTX2), the colour stays a tint of the picture, and a warning names the part. Painting a
-picture of 4096 x 4096 on a million triangles takes about 6 seconds and half a gigabyte of memory, one of 8192 x 8192 about
-17 seconds. Without such a colour an export costs nothing extra.
+multiply a colour with a picture. So the export paints the picture itself, once for all parts that share it, or leaves it out
+and colours the corners where many places share one spot of a palette ([colours.ts](tool/colours.ts)). Where neither works,
+the colour stays a tint of the picture, and a warning names the part. That is so for paint on some of a wall whose bricks
+repeat, and for a picture that is compressed for graphics cards (KTX2). Painting a picture of 4096 x 4096 on a million
+triangles takes about 6 seconds and half a gigabyte of memory, one of 8192 x 8192 about 17 seconds. Without such a colour
+an export costs nothing extra.
 
 ## Tests
 

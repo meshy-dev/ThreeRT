@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { partFacts } from "../asset/describe.ts";
 import { GlbWriter, readGLB, writeGLB, type Glb } from "../asset/glb.ts";
-import { Body, covering, loadModel, saveModel, type Model, type Vec3 } from "../asset/model.ts";
+import { Body, covering, loadModel, normalize, saveModel, turn, type Model, type Vec3 } from "../asset/model.ts";
 import { applyPlan, evaluate, PlanError, type Place, type Plan } from "../asset/plan.ts";
 import { bytesOf, click, NAMES, partsOf, raw, run } from "./samples.ts";
 
@@ -576,6 +576,14 @@ test("an animated object that was scaled has its new size in the file, and its s
   // The vertices themselves stay as large as the skeleton in the file has them.
   const wide = (m: Model) => Math.max(...m.parts[0].position), was = loadModel(bytes);
   near(wide(again), wide(was), wide(was) * 0.1, "what the bones carry");
+  // With nothing but a scale, they are the asset's own data, so their shading does not have it twice.
+  const uneven = loadModel(run("sprout", { add: [{ op: "scale", height: 2.5, width: 0.7 }] }).saved).parts[0];
+  for (const k of ["position", "normal"] as const) assert.ok(raw(uneven[k]).equals(raw(was.parts[0][k])), k);
+  // After one more step they are shaded as the edit left them, once their skeleton has scaled them.
+  const tall = run("sprout", { add: [{ op: "scale", height: 2.5, width: 0.7 }, { op: "twist" }] });
+  const shaded = ({ parts: [p] }: Model) => Array.from({ length: p.normal.length / 3 }, (_, v) => normalize(turn(p.toAsset, [p.normal[v * 3], p.normal[v * 3 + 1], p.normal[v * 3 + 2]]))).flat();
+  const shown = shaded(loadModel(tall.saved));
+  assert.ok(shaded(tall.after).every((v, i) => Math.abs(v - shown[i]) < 1e-5), "the shading after a twist");
 });
 
 test("numbers that a file keeps small stay so, with the same values", () => {

@@ -12,14 +12,11 @@ description: Change ThreeRT's editor, the `threert edit` command that changes a 
    ([ops.ts](../../../editor/asset/ops.ts)). The check, the help and the drafts follow from the catalogue: write no second
    list of what it holds. A fix for one game has to be a rule that is right for all of them.
 
-3. **Test what you changed, then the contracts.** A new behaviour gets a test that fails without it.
+3. **Test what you changed.** A new behaviour gets a test that fails without it. The contracts' tests are among these.
 
    ```sh
    npx tsc -p editor
-   node --test editor/test/contracts.test.ts                     # INTENTION.md and the tests it names
-   node --test editor/test/{draft,cli}.test.ts                   # versions, several writers, the command
-   node --test editor/test/{engine,ops-look,ops-shape}.test.ts   # operations
-   node --test editor/test/colours.test.ts                       # the colours of an export
+   node --test editor/test/*.test.ts
    ```
 
 4. **A contract stands in the way?** Then stop and ask the people who own the editor. A changed contract is a change of

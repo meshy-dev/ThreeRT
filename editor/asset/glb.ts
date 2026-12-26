@@ -15,7 +15,7 @@ export interface Gltf {
   bufferViews?: { buffer: number; byteOffset?: number; byteLength: number; byteStride?: number; target?: number }[];
   buffers?: { byteLength: number; uri?: string }[];
   skins?: { joints: number[]; inverseBindMatrices?: number }[];
-  animations?: { name?: string; samplers: { input: number }[] }[];
+  animations?: { channels?: { target?: { node?: number } }[] }[];
   images?: { mimeType?: string; uri?: string; bufferView?: number; name?: string }[];
   textures?: { source?: number; sampler?: number; extensions?: Record<string, { source?: number }> }[];
   samplers?: Record<string, number>[];

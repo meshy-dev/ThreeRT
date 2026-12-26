@@ -112,9 +112,9 @@ export function hexToLinear(hex: string): Vec3 {
   return [toLinear[n >> 16 & 255], toLinear[n >> 8 & 255], toLinear[n & 255]];
 }
 /** How much of the colour of each vertex is paint, from 0 to 1. */
-export const covering = (paint: Float32Array, color?: Float32Array, size = 4): Float32Array => Float32Array.from({ length: paint.length / 3 }, (_, v) => {
+export const covering = (paint: Float32Array, color?: Float32Array): Float32Array => Float32Array.from({ length: paint.length / 3 }, (_, v) => {
   let most = 0;
-  for (let k = 0; k < 3; k++) { const all = color ? color[v * size + k] : 1; if (all > 0) most = Math.max(most, paint[v * 3 + k] / all); }
+  for (let k = 0; k < 3; k++) { const all = color ? color[v * 4 + k] : 1; if (all > 0) most = Math.max(most, paint[v * 3 + k] / all); }
   return Math.min(1, most);
 });
 export function linearToHex(c: ArrayLike<number>): string {
@@ -162,7 +162,7 @@ export function loadModel(source: Uint8Array | Glb): Model {
     const { joints: [first], inverseBindMatrices: back } = json.skins![skin], at = world.get(first) ?? IDENTITY;
     return first === undefined ? undefined : back === undefined ? at : multiply(at, readFloats(glb, back).array.subarray(0, 16));
   };
-  const moving = new Set((json.animations as { channels?: { target?: { node?: number } }[] }[] | undefined ?? []).flatMap(a => a.channels ?? []).map(c => c.target?.node));
+  const moving = new Set((json.animations ?? []).flatMap(a => a.channels ?? []).map(c => c.target?.node));
   // A second "Wheel" becomes "Wheel 2", unless another node has that name already.
   const nameOf = (node: (typeof nodes)[number]) => node.name || json.meshes![node.mesh!].name || "Part";
   const shown = nodes.filter((n, i) => n.mesh !== undefined && world.has(i)), taken = new Set(shown.map(nameOf)), used = new Set<string>();
@@ -600,11 +600,10 @@ export class Body {
   }
 
   /** Surface area around each point, a third of every face it belongs to. */
-  areas(mask?: ArrayLike<number>): Float64Array {
+  areas(): Float64Array {
     const out = new Float64Array(this.count), { p } = this;
     for (const { part, point } of this.limbs) for (let t = 0; t < part.index.length; t += 3) {
       const [a, b, c] = [point[part.index[t]], point[part.index[t + 1]], point[part.index[t + 2]]];
-      if (mask && !(mask[a] && mask[b] && mask[c])) continue;
       const area = triangleArea(p, a * 3, b * 3, c * 3) / 3;
       out[a] += area; out[b] += area; out[c] += area;
     }
