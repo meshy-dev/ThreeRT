@@ -144,7 +144,7 @@ How the work is divided:
 | Measured on a console | Rays a frame | SPU time a frame, each of five | Rays a second |
 | --- | --- | --- | --- |
 | `apps/blocks`: 732 triangles, 60 fps | 209,000 | 6.3 ms | 6.7 million an SPU |
-| EdinburghRT, wet street: 267,642 triangles, 30 fps | 50,000–148,000 | 16–25 ms | 1.2 million an SPU at most |
+| EdinburghRT, wet street: 267,642 triangles, 30 fps | 50,000–154,000 | 16–25 ms | 1.2 million an SPU at most |
 
 It needs Docker, Python 3, tsn 0.5.2 and NVIDIA's Cg 3.1 compiler, which runs in an x86 container:
 
