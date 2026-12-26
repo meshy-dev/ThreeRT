@@ -9,6 +9,7 @@
 //   threert bundle                   only the game's script and files (.threert/bundle)
 //   threert package                  the desktop clients' download of a GitHub project (.threert/package)
 //   threert check [--host <id>]      threert.json, and the hosts the project fits (docs/HOSTS.md)
+//   threert edit <command>           change the game's 3D assets with a list of operations (editor/README.md)
 //   threert doctor                   what this machine has for each platform
 //
 // Options: --project <dir> (default: the current folder), --release, --device <serial|udid>, --port <n>,
@@ -17,6 +18,7 @@ import { relative, resolve } from "node:path";
 import { loadManifest } from "./src/manifest.ts";
 import { buildDesktop, desktopValueFlags } from "./src/desktop.ts";
 import { bundle } from "./src/bundle.ts";
+import { editValueFlags } from "../editor/tool/flags.ts";
 
 const HELP = `threert: package a three.js game for mobile or desktop
 
@@ -34,6 +36,7 @@ const HELP = `threert: package a three.js game for mobile or desktop
                                  in threert.json "package"
   threert check [--host <id>]    check threert.json, and which hosts the project fits: one of ThreeRT's, or
                                  another program's by the path or https address of its threert.host.json
+  threert edit <command>         change the game's 3D assets with a list of operations: threert edit help
   threert doctor                 check this machine's tools for each platform
 
 Options
@@ -79,19 +82,21 @@ Options
   --iphone           build ios: for a real iPhone or iPad, with --identity <name> --profile <file>
 `;
 
-export interface Args { _: string[]; flags: Map<string, string | true> }
+/** `twice`: options that were given more than once. The last one counts. */
+export interface Args { _: string[]; flags: Map<string, string | true>; twice: string[] }
 
 export function parseArgs(argv: string[]): Args {
-  const _: string[] = [], flags = new Map<string, string | true>();
+  const _: string[] = [], flags = new Map<string, string | true>(), twice: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (!arg.startsWith("--")) { _.push(arg); continue; }
     const [key, inline] = arg.slice(2).split(/=(.*)/s, 2);
+    if (flags.has(key)) twice.push(key);
     if (inline !== undefined) flags.set(key, inline);
-    else if (["project", "device", "port", "name", "id", "out", "identity", "profile", "renderer", "entry", "html", "assets", "host", "template", ...desktopValueFlags].includes(key) && argv[i + 1] && !argv[i + 1].startsWith("--")) flags.set(key, argv[++i]);
+    else if (["project", "device", "port", "name", "id", "out", "identity", "profile", "renderer", "entry", "html", "assets", "host", "template", ...desktopValueFlags, ...editValueFlags].includes(key) && argv[i + 1] && !argv[i + 1].startsWith("--")) flags.set(key, argv[++i]);
     else flags.set(key, true);
   }
-  return { _, flags };
+  return { _, flags, twice };
 }
 
 const str = (args: Args, key: string) => { const v = args.flags.get(key); return typeof v === "string" ? v : undefined; };
@@ -168,6 +173,7 @@ async function main(argv: string[]) {
       if (!print(await check(project, host), !!host)) process.exitCode = 1;
       return;
     }
+    case "edit": return (await import("../editor/tool/command.ts")).edit(args);
     case "doctor": {
       const { doctor } = await import("./src/doctor.ts");
       return doctor();
