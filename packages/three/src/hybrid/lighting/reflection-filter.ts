@@ -76,8 +76,9 @@ fn historyShare(past: vec3f, held: vec3f, extent: vec3f, unit: f32, frames: f32,
 // color stays between the two. With luma and chroma held one by one it could be brighter than both, up to a spark.
 fn holdPast(past: vec3f, near: Surroundings, unit: f32) -> vec3f {
   let offset = past-near.center;
-  // This is only against a division by zero. Whatever it leaves of a light that is gone has to be invisible in the dark.
-  let over = abs(offset)/max(near.extent,vec3f(1e-7*unit));
+  // Light of a single hue scatters in luma alone, and the rest is how half floats round it. No past counts as outside for
+  // that. The other term is only against a division by zero: in the dark nothing visible may stay of a light that is gone.
+  let over = abs(offset)/max(near.extent,vec3f(abs(near.center.x)*exp2(-10.0)+1e-7*unit));
   return near.center+offset/max(1.0,max(over.x,max(over.y,over.z)));
 }
 `;
