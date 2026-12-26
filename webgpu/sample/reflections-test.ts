@@ -24,7 +24,7 @@ async function main() {
   // Without motion data the sample weights assume a dielectric. Use one so
   // every mode weights partial hits on a silhouette the same way.
   const floor = new THREE.Mesh(new THREE.PlaneGeometry(28, 24),
-    new THREE.MeshPhysicalMaterial({ color: 0, metalness: 0, ior: 2.333, roughness: 0.045 }));
+    new THREE.MeshPhysicalMaterial({ color: 0, metalness: 0, ior: 2.333, roughness: 0.03125 }));
   floor.rotation.x = -Math.PI / 2;
   const geometry = new THREE.BoxGeometry(1.6,1.4,0.3);
   const colors = new THREE.Float32BufferAttribute(new Float32Array(3*geometry.attributes.position.count).fill(1),3);
