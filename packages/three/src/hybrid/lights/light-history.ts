@@ -90,10 +90,10 @@ export class LightHistory {
   }
 
   private follow(light: T.PointLight | T.SpotLight | T.RectAreaLight) {
-    const { now, lamps, frame } = this;
+    const { now, lamps, frame } = this, lamp = lamps.get(light.id);
+    if (lamp?.frame === frame) return;
     if (light instanceof T.RectAreaLight) this.writer.area(light, now);
     else this.writer.write(light, now);
-    const lamp = lamps.get(light.id);
     if (!lamp) {
       lamps.set(light.id, { light: Light.copy(now), frame, moved: false });
       this.changed = true;
@@ -109,7 +109,8 @@ export class LightHistory {
     Light.set(last, now);
   }
 
-  update(params: ViewParams, scene: T.Scene, lights: readonly T.Light[]) {
+  /** With the lights of the scene, and those that cast the shadows of the view. A material can have some of its own. */
+  update(params: ViewParams, scene: T.Scene, lights: readonly T.Light[], shadows: readonly T.Light[] = lights) {
     this.frame++;
     this.changed = false;
     // What a surface gets from the brightest sun, and from all of the sky. The sky has pi times its radiance to give.
@@ -123,6 +124,7 @@ export class LightHistory {
       if (isDistant(light)) sun = Math.max(sun,peak);
       else sky += peak;
     }
+    for (const light of shadows) if (light instanceof T.PointLight || light instanceof T.SpotLight) this.follow(light);
     for (const [id, lamp] of this.lamps) {
       if (lamp.frame === this.frame) continue;
       this.lamps.delete(id);

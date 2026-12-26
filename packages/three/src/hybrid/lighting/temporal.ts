@@ -217,7 +217,7 @@ export class TemporalFilter {
     // What moves feeds the motion guides even when a provider owns the
     // denoised image.
     const { lighting, motion: { bounds } } = this;
-    lighting.update(params, scene, sceneLights ?? lights);
+    lighting.update(params, scene, sceneLights ?? lights, lights);
     bounds.write(params);
     params.lightChanged = Number(changed || lighting.changed || bounds.incomplete);
     camera.getWorldPosition(this.position);

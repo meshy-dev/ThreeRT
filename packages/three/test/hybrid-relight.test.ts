@@ -62,6 +62,18 @@ test("a lamp that keeps moving gathers its shadow anew, and goes on when it stan
   assert.deepEqual(frame(), [Math.fround(2 / 3), 1]);
 });
 
+test("the shadow of a lamp that only a material has starts over when it moves", () => {
+  const filter = new TemporalFilter({} as GPUDevice, 12);
+  const scene = new T.Scene(), camera = new T.PerspectiveCamera(), p = ViewParams.create(), shared = new T.PointLight(), own = new T.PointLight();
+  const frame = () => { filter.prepare(p, scene, camera, null, [shared, own], [shared]); return [...p.shadowHistory.subarray(0, 2)]; };
+  for (let i = 0; i < 4; i++) frame();
+  own.position.x = 1;
+  assert.deepEqual(frame(), [1, 0]);
+  assert.deepEqual(frame(), [1, 0.5]);
+  shared.position.x = 1;
+  assert.deepEqual(frame(), [0, Math.fround(2 / 3)]);
+});
+
 test("the lights of materials are told apart from those of the scene in the same buffer", t => {
   if (!("GPUBufferUsage" in globalThis)) {
     Reflect.set(globalThis, "GPUBufferUsage", { STORAGE: 128, COPY_DST: 8 });

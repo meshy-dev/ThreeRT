@@ -71,6 +71,15 @@ fn historyShare(past: vec3f, held: vec3f, extent: vec3f, unit: f32, frames: f32,
   let count = min(frames*confidence+1.0,most);
   return HistoryShare(1.0-1.0/count,count,confidence);
 }
+
+// Moves the past towards the middle of its surroundings until it is within their extent. In a straight line, so that the
+// color stays between the two. With luma and chroma held one by one it could be brighter than both, up to a spark.
+fn holdPast(past: vec3f, near: Surroundings, unit: f32) -> vec3f {
+  let offset = past-near.center;
+  // This is only against a division by zero. Whatever it leaves of a light that is gone has to be invisible in the dark.
+  let over = abs(offset)/max(near.extent,vec3f(1e-7*unit));
+  return near.center+offset/max(1.0,max(over.x,max(over.y,over.z)));
+}
 `;
 
 // Filter only the displayed estimate. The input is the temporal result
@@ -237,20 +246,19 @@ fn accumulateReflections(@builtin(global_invocation_id) id: vec3u) {
       let strength = 0.1*params.exposure;
       let unit = 1.0/params.exposure;
       let own = all(p == gridPixel(p/reflectionStride,size,reflectionStride));
-      let near = surroundings(p,vec2i(size),strength);
+      var near = surroundings(p,vec2i(size),strength);
       // A pixel without a ray of its own has its light from its neighbours, so they say less about it.
-      let extent = near.extent*select(2.0,1.0,own);
+      near.extent *= select(2.0,1.0,own);
       let a = toLumaChroma(compressLight(surface.rgb,strength));
       let b = toLumaChroma(compressLight(image.rgb,strength));
-      // The one that suits the surroundings better. They have noise, so a part of the other one stays.
+      // That of the image, unless the one of the surface suits the surroundings better. They have noise, so a part of the
+      // image stays even then.
       var share = select(0.0,0.8,length(near.center-b) > length(near.center-a)+0.01*unit);
       if (other.frames < 1.0) { share = 1.0; } else if (old.frames < 1.0) { share = 0.0; }
-      let lo = near.center-extent;
-      let hi = near.center+extent;
-      let held = mix(clamp(b,lo,hi),clamp(a,lo,hi),share);
+      let held = mix(holdPast(b,near,unit),holdPast(a,near,unit),share);
       let moves = length(motion.xy+params.jitter-params.previousJitter) > 0.02;
       let most = min(reflectionFrames(rough,moves),f32(params.historyLimit));
-      let kept = historyShare(mix(b,a,share),held,extent,unit,select(other.frames,old.frames,share > 0.5),most);
+      let kept = historyShare(mix(b,a,share),held,near.extent,unit,select(other.frames,old.frames,share > 0.5),most);
       light = expandLight(fromLumaChroma(mix(toLumaChroma(compressLight(value.rgb,strength)),held,kept.weight)),strength);
       let diff = energy-mix(other.mean,old.mean,share);
       state = ReflectionState(energy-kept.weight*diff,

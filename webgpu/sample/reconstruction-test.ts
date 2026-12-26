@@ -66,11 +66,17 @@ ${reflectionPdfWGSL}
   weights[24] = reflectionFrames(0.0,false);
   weights[25] = reflectionFrames(0.025,false);
   weights[26] = reflectionFrames(0.2,false);
+  // A past within the extent of its surroundings stays. One beyond it moves straight towards their middle.
+  let near = Surroundings(vec3f(0.5,0.1,0),vec3f(0.2,0.1,0));
+  weights[27] = length(holdPast(vec3f(0.6,0,0),near,1.0)-vec3f(0.6,0,0));
+  weights[28] = length(holdPast(vec3f(0.1,0.3,0),near,1.0)-vec3f(0.3,0.2,0));
+  // Where all is dark by now nothing is left of it.
+  weights[29] = length(holdPast(vec3f(1,-0.5,0.2),Surroundings(vec3f(0),vec3f(0)),1.0));
 }` });
   const expected = [0.75, 4, 12, 4, 0.25, 3 + 7.375 + 12,
     0.5, -0.5, 1 / 11, 10 / 83, 0.125, 4 / 7, 4 / 5.5, 4 / 3,
     4 / 5.5, 4 / 4.5, 4 / 5.5, 2 / 3.5, 2 / 3.5, 2, 7.25, 1, 1, 0,
-    3, 7.5, 12];
+    3, 7.5, 12, 0, 0, 0];
   const size = 4 * expected.length;
   const weights = device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
   const pipeline = device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: "check" } });
