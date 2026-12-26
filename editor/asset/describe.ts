@@ -1,26 +1,8 @@
 // An asset in a few lines, for a person or an LLM: its parts with sizes and materials, and what has been edited.
 // Everything is measured from the mesh.
 import { Body, linearToHex, type Model, type Part, type Vec3 } from "./model.ts";
-import { evaluate, type Step } from "./plan.ts";
+import type { Step } from "./plan.ts";
 import { OPERATIONS } from "./ops.ts";
-
-const NAMES: [string, number, number, number][] = [
-  ["red", 0, 0.75, 0.45], ["orange", 28, 0.8, 0.5], ["yellow", 52, 0.8, 0.55], ["green", 110, 0.5, 0.35], ["turquoise", 175, 0.5, 0.45],
-  ["blue", 220, 0.65, 0.45], ["purple", 280, 0.5, 0.45], ["pink", 330, 0.6, 0.65], ["brown", 26, 0.45, 0.28],
-];
-/** A colour in a word or two. */
-function colorName(hex: string): string {
-  const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255), max = Math.max(r, g, b), min = Math.min(r, g, b), l = (max + min) / 2, d = max - min;
-  const tone = l < 0.12 ? "black" : l > 0.93 ? "white" : undefined, s = d / (1 - Math.abs(2 * l - 1) || 1);
-  if (tone || s < 0.1 || d < 0.05) return tone ?? (l < 0.35 ? "dark grey" : l > 0.7 ? "light grey" : "grey");
-  const h = (max === r ? (g - b) / d + 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4) * 60 % 360;
-  let best = "", least = Infinity;
-  for (const [name, hue, sat, light] of NAMES) {
-    const dh = Math.min(Math.abs(h - hue), 360 - Math.abs(h - hue)) / 40, e = dh * dh + ((s - sat) * 0.6) ** 2 + ((l - light) * 2.2) ** 2;
-    if (e < least) { least = e; best = name; }
-  }
-  return (l < 0.25 ? "dark " : l > 0.72 ? "pale " : s < 0.25 ? "greyish " : "") + best;
-}
 
 const cm = (v: number) => Math.round(v * 100) / 100;
 export function partFacts(model: Model, up: Vec3 = [0, 1, 0]) {
@@ -56,14 +38,12 @@ export function writeStep(s: Step): Record<string, unknown> {
 /** Why there is nothing to edit in an asset. */
 export const whyNot = (skipped: string[]) => `nothing that can be edited: ${skipped.join(", ") || "no meshes"}`;
 
-export function describe({ name, source, steps, up }: { name: string; source: Model; steps: Step[]; up?: Vec3 }): string {
-  const facts = partFacts(evaluate(source, steps).model, up), lines: string[] = [];
-  if (!source.parts.length) return `Object: ${name}, ${whyNot(source.skipped)}`;
-  lines.push(`Object: ${name}, ${facts.size.map(v => v + " m").join(" × ")} (width × height × depth)`);
-  lines.push(facts.parts.length === 1 ? "It is one part:" : "Parts, from bottom to top:");
+export function describe(name: string, facts: ReturnType<typeof partFacts>, skipped: string[], steps: Step[]): string {
+  if (!facts.parts.length) return `Object: ${name}, ${whyNot(skipped)}`;
+  const lines = [`Object: ${name}, ${facts.size.map(v => v + " m").join(" × ")} (width × height × depth)`, facts.parts.length === 1 ? "It is one part:" : "Parts, from bottom to top:"];
   const shown = [...facts.parts].sort((a, b) => a.from + a.to - b.from - b.to), some = shown.slice(0, 24);
   for (const p of some) {
-    lines.push(`- ${p.name}: ${p.from * 100 | 0}% to ${p.to * 100 | 0}% of the height, ${colorName(p.color)} ${p.color}, ${p.roughness > 0.7 ? "matte" : p.roughness > 0.4 ? "satin" : "shiny"} (shine ${cm(1 - p.roughness)}), ` +
+    lines.push(`- ${p.name}: ${p.from * 100 | 0}% to ${p.to * 100 | 0}% of the height, ${p.color}, ${p.roughness > 0.7 ? "matte" : p.roughness > 0.4 ? "satin" : "shiny"} (shine ${cm(1 - p.roughness)}), ` +
       `${p.metal > 0.5 ? "metal" : "not metal"}${p.glows ? ", glows" : ""}${p.textured ? ", has a picture texture, whose light and dark stay under a new colour" : ""}${p.shineTextured ? ", has a texture for shine that a new shine only weakens" : ""}`);
   }
   if (some.length < shown.length) lines.push(`- and ${shown.length - some.length} more parts`);

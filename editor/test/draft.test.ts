@@ -58,17 +58,22 @@ test("an expected version is checked when the change is written, not only before
   assert.deepEqual(readdirSync(one.folder), [".gitignore", "assets-rock.json"], "nothing is left lying around");
 });
 
-test("the last look at the file and its replacement are one step for other processes, and a crash blocks nobody", () => {
+test("the last look at the file and its replacement are one step for other processes, and a lock that stays is named", t => {
   const dir = project(), one = new Drafts(dir), lock = one.file(rock) + ".lock", locked: boolean[] = [], o = one as unknown as { text(key: string): string }, real = o.text;
   o.text = function (key) { locked.push(existsSync(lock)); return real.call(this, key); };
   one.apply(rock, FLAT);
   assert.deepEqual(locked, [false, true]);
+  // One that a crash has left could be somebody's new one a moment later, so nobody takes it away, however old it is.
   writeFileSync(lock, "");
-  const old = Date.now() / 1000 - 60;
-  utimesSync(lock, old, old);
+  utimesSync(lock, 1, 1);
+  let now = 0;
+  const clock = t.mock.method(performance, "now", () => now += 1000);
+  assert.throws(() => one.apply(rock, MOSS), ({ message }: Error) => /Nothing was changed\. Try again, and if this stays, delete /.test(message) && message.endsWith(lock));
+  clock.mock.restore();
+  assert.deepEqual([ids(one), readdirSync(one.folder)], [["flatten1"], [".gitignore", "assets-rock.json", "assets-rock.json.lock"]]);
+  rmSync(lock);
   one.apply(rock, MOSS);
-  assert.deepEqual(ids(one), ["flatten1", "cover1"]);
-  assert.deepEqual(readdirSync(one.folder), [".gitignore", "assets-rock.json"]);
+  assert.deepEqual([ids(one), readdirSync(one.folder)], [["flatten1", "cover1"], [".gitignore", "assets-rock.json"]]);
 });
 
 test("somebody who never stops writing makes an edit fail, not wait for ever", () => {
@@ -154,6 +159,19 @@ test("a name that can be spelled in two ways is one asset", () => {
   assert.deepEqual([s.edited().problems, s.edited().keys.sort()], [[], [typed, door].sort()]);
 });
 
+test("an asset whose name changes from lower to upper case keeps its draft where both are one file", t => {
+  const dir = project(), s = new Drafts(dir), now = "assets/Rock.glb";
+  s.apply(rock, FLAT);
+  renameSync(join(dir, rock), join(dir, now));
+  if (!existsSync(join(dir, rock))) return t.diagnostic("this disk tells upper from lower case");
+  assert.deepEqual([s.resolveKey("Rock"), s.resolveKey(rock), ids(s, now)], [now, now, ["flatten1"]]);
+  assert.deepEqual(s.edited(s.glbs()), { keys: [now], problems: [] });
+  assert.deepEqual([s.apply(now, MOSS).version, s.move(now, -1), ids(s, now), s.edited().keys], [2, 1, ["flatten1"], [now]]);
+  // The folder can be spelled in another way than the project says. That is no second asset.
+  renameSync(join(dir, "assets"), join(dir, "Assets"));
+  assert.deepEqual([s.resolveKey("Rock"), ids(s, now), s.edited(s.glbs()).keys], [now, ["flatten1"], [now]]);
+});
+
 test("no name leads out of the project", () => {
   const dir = project(), inner = new Drafts(join(dir, "assets"));
   for (const key of ["../assets/rock.glb", "sub/../../assets/rock.glb", "..\\assets\\rock.glb", join(dir, rock), "C:\\rock.glb"]) {
@@ -233,10 +251,12 @@ test("git never takes a draft, whatever the project's own rules say", () => {
   git("add", "-A");
   assert.deepEqual(git("ls-files").split("\n").filter(f => !f.startsWith("assets/")), [".gitignore", ""]);
   assert.equal(git("status", "--porcelain", "-uall").match(/threert/), null);
-  // One that is gone comes back with the next change.
-  rmSync(join(s.folder, ".gitignore"));
-  s.apply(rock, MOSS);
-  assert.ok(existsSync(join(s.folder, ".gitignore")));
+  // One that is gone comes back with the next change, and so does one that a full disk has left empty.
+  for (const spoil of [() => rmSync(join(s.folder, ".gitignore")), () => writeFileSync(join(s.folder, ".gitignore"), "")]) {
+    spoil();
+    s.apply(rock, MOSS);
+    assert.equal(readFileSync(join(s.folder, ".gitignore"), "utf8"), "*\n");
+  }
 });
 
 test("a renamed asset or a broken draft is named and leaves the others alone", () => {
@@ -263,6 +283,11 @@ test("the source file counts as changed only when it has changed", () => {
   assert.equal(s.changedSource(rock), false);
   cpSync(join(dir, crate), join(dir, rock));
   assert.equal(s.changedSource(rock), true);
+  // Without an edit nothing runs on the new file, and the next one is made for it.
+  s.move(rock, -1);
+  assert.equal(s.changedSource(rock), false);
+  s.apply(rock, BIG);
+  assert.equal(s.changedSource(rock), false);
 });
 
 test("a step whose part is gone from the file warns and changes nothing", () => {
@@ -274,6 +299,7 @@ test("a step whose part is gone from the file warns and changes nothing", () => 
     assert.deepEqual(warnings.map(w => w.step), [steps[0].id]);
     assert.match(warnings[0].message, /no part Lamp any more/);
     assert.deepEqual(now.parts[0].position, evaluate(without, steps.slice(1)).model.parts[0].position);
+    assert.match(evaluate({ parts: [], skipped: [] }, steps.slice(1)).warnings.map(w => w.message).join(), /^the file has no parts any more[^,]*, so this step changed nothing$/);
   }
 });
 

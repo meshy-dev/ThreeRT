@@ -44,10 +44,10 @@ Today a person or an agent writes that list on the command line, and it goes thr
 
 | | What always holds | Held by |
 |---|---|---|
-| 4 | Nothing gets into a list but operations of the catalogue with values that they allow, also not from a draft. A plan applies completely or not at all. | cli.test.ts “what is wrong is refused with a way to put it right, and nothing is written”, “a plan with a field that does not exist is refused as a whole”; engine.test.ts “one bad step means no step at all”; draft.test.ts “a draft that is not as this ThreeRT makes it is refused with the reason and stays as it is” |
+| 4 | Nothing gets into a list but operations of the catalogue with values that they allow, also not from a draft. A plan applies completely or not at all. | cli.test.ts “what is wrong is refused with a way to put it right, and nothing is written”; engine.test.ts “one bad step means no step at all”; draft.test.ts “a plan with an unknown field, or that is no plan, is refused with an example that works”, “a draft that is not as this ThreeRT makes it is refused with the reason and stays as it is” |
 | 5 | The same list of operations on the same asset gives the same object, in every process. | cli.test.ts “the same steps make the same file in every process, also those that go by chance”; engine.test.ts “a saved edit loads as the model that was saved” |
 | 6 | A new operation is one entry in the catalogue. The check, the help and the drafts read it there. | catalogue.test.ts “an operation that is added to the catalogue works everywhere” |
-| 7 | Several people and programs can edit at the same time. Each change is made to the newest version or refused, and none is written over. | draft.test.ts “somebody else's edit between reading and writing is built on, not lost”, “an expected version is checked when the change is written, not only before the work”, “somebody who never stops writing makes an edit fail, not wait for ever” |
+| 7 | Several people and programs can edit at the same time. Each change is made to the newest version or refused, and none is written over. | draft.test.ts “somebody else's edit between reading and writing is built on, not lost”, “an expected version is checked when the change is written, not only before the work”, “the last look at the file and its replacement are one step for other processes, and a lock that stays is named”, “somebody who never stops writing makes an edit fail, not wait for ever” |
 
 ## The result is an ordinary game
 
@@ -55,7 +55,7 @@ What the editor hands out needs no editor. Today that is a file:
 
 | | What always holds | Held by |
 |---|---|---|
-| 8 | An exported file is an ordinary GLB with nothing of the editor in it. Other programs show it the same, and where a colour can't be, the export says so by name. | colours.test.ts “red paint on a green picture is red in every program, and the grain is still there”, “a finished file has nothing of the editor in it, also where the paint could only be a tint”; cli.test.ts “an export shows its paint in every program, says what it could not do, and writes over nothing” |
+| 8 | An exported file is an ordinary GLB with nothing of the editor in it. Other programs show it the same, and where a colour can't be, the export says so by name. | colours.test.ts “red paint on a green picture is red in every program, and the grain is still there”, “paint that a picture which repeats can't take is named, however little it is, and the rest keeps the picture”, “a finished file has nothing of the editor in it, also where the paint could only be a tint”; cli.test.ts “an export shows its paint in every program, says what it could not do, and writes over nothing” |
 
 Later it is the game itself, by **Save**. This is agreed and not built, so it has no contracts yet:
 

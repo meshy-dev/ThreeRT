@@ -4,13 +4,12 @@
 //
 // The asset's own file is never changed. Undo moves back through the versions; a new edit drops the ones undone before it.
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { whyNot } from "./describe.ts";
 import { loadModel, saveModel, type Model } from "./model.ts";
 import { applyPlan, checkSteps, evaluate, measureChange, type Place, type Plan, type Step } from "./plan.ts";
-import { OPERATIONS } from "./ops.ts";
 
 /** `source`: the hash of the asset's file at the first edit. `current`: the version in force, 0 for the asset as it is. */
 interface Draft { asset: string; source: string; current: number; versions: { id: number; note?: string; steps: Step[] }[] }
@@ -27,13 +26,16 @@ const fileName = (key: string) => {
   return /^[\w./]+\.glb$/.test(key) ? short : `${short}-${sha(new TextEncoder().encode(key)).slice(0, 8)}`;
 };
 
+/** Whether a disk can take two names for one: many don't tell upper from lower case. */
+const sameName = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+
 /** Reads a draft with the check that plans go through, or says why it can't be read. */
 function readDraft(path: string, text: string): Draft {
   const must = (ok: unknown, wrong: string) => { if (!ok) throw new Error(wrong); };
   try {
     const draft = Object(JSON.parse(text)) as Draft, { asset, source, current, versions } = draft;
     must(typeof asset === "string" && inProject(asset), `Its asset is ${JSON.stringify(asset)}, which is no path in the project.`);
-    must(basename(path) === fileName(asset) + ".json", `It is the draft of ${asset}, which belongs in ${fileName(asset)}.json.`);
+    must(sameName(basename(path), fileName(asset) + ".json"), `It is the draft of ${asset}, which belongs in ${fileName(asset)}.json.`);
     must(typeof source === "string" && Array.isArray(versions), "It has no source or no list of versions.");
     must(versions.every((v, i) => Number.isSafeInteger(v?.id) && v.id > (versions[i - 1]?.id ?? 0) && Array.isArray(v.steps) && typeof (v.note ?? "") === "string"),
       "Each version needs a number higher than the one before, and a list of steps.");
@@ -50,39 +52,29 @@ function expectVersion(draft: Draft, version?: number) {
   if (version !== undefined && draft.current !== version) throw new Error(`${draft.asset} is at version ${draft.current}, not ${version}. Nothing was changed. Look at threert edit show ${draft.asset} and try again.`);
 }
 
-/** The step whose number is meant. Throws unless it is there and may have this value. */
-function numberOf(steps: Step[], id: string, param: string, value: number): Step {
-  const s = steps.find(x => x.id === id), numbers = (t: Step) => Object.entries(OPERATIONS[t.op].params).filter(([, q]) => q.kind === "number").map(([k]) => k);
-  const example = (t: Step | undefined, name = t && numbers(t)[0]) => name ? ` For example ${t!.id}.${name} ${t!.values[name]}.` : "";
-  if (!s) throw new Error(`There is no step ${id}. Steps: ${steps.map(x => x.id).join(", ") || "none"}.${example(steps.find(t => numbers(t).length))}`);
-  const p = OPERATIONS[s.op].params[param];
-  if (p && p.kind !== "number") throw new Error(`${param} of ${id} is no number. A plan changes it: {"change":[${JSON.stringify({ step: id, [param]: s.values[param] })}]}`);
-  if (!p) throw new Error(`${s.op} has no number called ${param}. Numbers: ${numbers(s).join(", ") || "none"}.${example(s)}`);
-  if (!(value >= p.min && value <= p.max)) throw new Error(`${param} is ${value}. Allowed: ${p.min} to ${p.max} (${p.unit}). For example ${id}.${param} ${Number.isFinite(value) ? Math.min(p.max, Math.max(p.min, value)) : p.default}.`);
-  return s;
-}
-
 /** The number of a process is not enough: in containers that share a folder, several can have the same one. */
 const beside = (path: string) => `${path}.${randomUUID().slice(0, 8)}.tmp`;
 
-/** Writes a new file completely or not at all, so that nobody reads half of it, and never over another one. */
-export function writeNew(path: string, bytes: Uint8Array) {
-  if (existsSync(path)) {
-    if (sha(new Uint8Array(readFileSync(path))) === sha(bytes)) return;
-    throw new Error(`${path} is there already, with something else in it. Nothing was written. Name another folder with --out, or move that file away.`);
-  }
-  mkdirSync(dirname(path), { recursive: true });
+/** Writes a file completely or not at all, so that nobody reads half of it. */
+function writeWhole(path: string, data: Uint8Array | string) {
   const part = beside(path);
-  try { writeFileSync(part, bytes); renameSync(part, path); } finally { rmSync(part, { force: true }); }
+  mkdirSync(dirname(path), { recursive: true });
+  try { writeFileSync(part, data); renameSync(part, path); } finally { rmSync(part, { force: true }); }
 }
 
-/** Runs `f` while no other process does. It takes a moment only, so a lock that is seconds old was left by a crash. */
+/** Writes a new file, and never over another one. */
+export function writeNew(path: string, bytes: Uint8Array) {
+  if (!existsSync(path)) return writeWhole(path, bytes);
+  if (sha(new Uint8Array(readFileSync(path))) !== sha(bytes)) throw new Error(`${path} is there already, with something else in it. Nothing was written. Name another folder with --out, or move that file away.`);
+}
+
+/** Runs `f` while no other process does. That takes a moment only. A lock that stays was left by a crash, but nobody can
+ *  take it away safely: another process could have done so just before, and the lock could be its new one. */
 function alone<T>(lock: string, f: () => T): T {
-  for (;;) try { writeFileSync(lock, "", { flag: "wx" }); break; } catch (e) {
+  for (const end = performance.now() + 5000; ;) try { writeFileSync(lock, "", { flag: "wx" }); break; } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-    const since = statSync(lock, { throwIfNoEntry: false })?.mtimeMs;
-    if (since !== undefined && Date.now() - since > 5000) rmSync(lock, { force: true });
-    else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2);
+    if (performance.now() > end) throw new Error(`Another program is saving this draft, or was stopped while it did. Nothing was changed. Try again, and if this stays, delete ${lock}`);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2);
   }
   try { return f(); } finally { rmSync(lock, { force: true }); }
 }
@@ -98,12 +90,12 @@ export class Drafts {
   /** Where an asset's draft is. */
   file(key: string) { return join(this.folder, fileName(key) + ".json"); }
 
-  /** The assets that have a draft, and what is wrong with the drafts that can't be read. */
-  edited() {
+  /** The assets that have a draft, spelled as in `glbs`, and what is wrong with the drafts that can't be read. */
+  edited(glbs: string[] = []) {
     const keys: string[] = [], problems: { path: string; message: string }[] = [];
     if (existsSync(this.folder)) for (const f of readdirSync(this.folder)) if (f.endsWith(".json")) {
       const path = join(this.folder, f);
-      try { keys.push(readDraft(path, readFileSync(path, "utf8")).asset); } catch (e) { problems.push({ path, message: (e as Error).message }); }
+      try { const { asset } = readDraft(path, readFileSync(path, "utf8")); keys.push(glbs.find(k => this.same(k, asset)) ?? asset); } catch (e) { problems.push({ path, message: (e as Error).message }); }
     }
     return { keys, problems };
   }
@@ -121,10 +113,16 @@ export class Drafts {
       if (/^\.\.(\/|$)/.test(key) || isAbsolute(key)) throw new Error(`${name} is not in the project ${this.project}. Copy it into the project, or name its own project with --project.`);
       return key;
     }
-    const { keys, problems } = this.edited(), all = [...new Set([...keys, ...glbs])], short = spelled(name).replace(/\.glb$/i, "");
+    const { keys, problems } = this.edited(glbs), all = [...new Set([...keys, ...glbs])], short = spelled(name).replace(/\.glb$/i, "");
     const found = all.includes(local) ? [local] : all.filter(k => k === name || k.replace(/^.*\//, "").replace(/\.glb$/i, "") === short || fileName(k) === name);
     if (found.length === 1) return found[0];
     throw new Error(found.length ? `${name} could be ${found.join(" or ")}. Give the whole path.` : [`There is no asset ${name} in the folder ${assets}. Known: ${all.join(", ") || "none"}. One elsewhere needs its path.`, ...problems.map(p => p.message)].join("\n"));
+  }
+
+  /** Whether two keys are one asset. Where rock.glb and Rock.glb are one file, it keeps its draft when it is renamed from one
+   *  to the other. */
+  private same(a: string, b: string) {
+    return a === b || sameName(this.file(a), this.file(b)) && this.hasSource(a) && this.hasSource(b) && realpathSync.native(this.sourcePath(a)) === realpathSync.native(this.sourcePath(b));
   }
 
   glbs(assets = "assets"): string[] {
@@ -158,8 +156,8 @@ export class Drafts {
   private read(key: string, text = this.text(key)): Draft {
     if (text === null) return { asset: key, source: "", current: 0, versions: [] };
     const draft = readDraft(this.file(key), text);
-    if (draft.asset !== key) throw new Error(`${this.file(key)} is the draft of ${draft.asset}, not of ${key}`);
-    return draft;
+    if (!this.same(draft.asset, key)) throw new Error(`${this.file(key)} is the draft of ${draft.asset}, not of ${key}`);
+    return { ...draft, asset: key };
   }
 
   /**
@@ -187,8 +185,8 @@ export class Drafts {
 
   /** Whatever the project's own rules for git say, this one keeps the drafts out of it. */
   private makeFolder() {
-    mkdirSync(this.folder, { recursive: true });
-    try { writeFileSync(join(this.folder, ".gitignore"), "*\n", { flag: "wx" }); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
+    const rule = join(this.folder, ".gitignore"), all = "*\n";
+    if (!existsSync(rule) || readFileSync(rule, "utf8") !== all) writeWhole(rule, all);
   }
 
   /** The list in force, and all others. Needs no source file. */
@@ -201,8 +199,8 @@ export class Drafts {
   /** Throws when another version than this is in force. */
   expect(key: string, version?: number) { expectVersion(this.read(key), version); }
 
-  /** Whether the source file is another one than at the first edit. */
-  changedSource(key: string) { const { source } = this.read(key); return !!source && source !== this.source(key).hash; }
+  /** Whether the edits run on another source file than the one that they were made for. */
+  changedSource(key: string) { const { source, current } = this.read(key); return !!current && source !== this.source(key).hash; }
 
   private now(draft: Draft) { return draft.versions.find(v => v.id === draft.current)?.steps ?? []; }
 
@@ -210,20 +208,17 @@ export class Drafts {
   private commit(draft: Draft, steps: Step[], note?: string) {
     const { versions, current } = draft, id = (versions.at(-1)?.id ?? 0) + 1;
     draft.versions = [...versions.slice(0, versions.findIndex(v => v.id === current) + 1), { id, note, steps }];
-    draft.source ||= this.source(draft.asset).hash;
+    if (!current) draft.source = this.source(draft.asset).hash;
     return draft.current = id;
   }
 
   /** Checks a plan and makes it the new version, or throws and changes nothing. */
   apply(key: string, plan: Plan, place: Place = {}, how: How = {}) {
-    return this.change(key, how, (before, { parts }) => applyPlan(before, plan, [...new Set(parts.map(p => p.name))], place));
-  }
-
-  private change(key: string, { note, dry, expect }: How, make: (before: Step[], model: Model) => Step[]) {
+    const { note, dry, expect } = how;
     return this.update(key, draft => {
       const { model } = this.source(key), before = this.now(draft);
       if (!model.parts.length) throw new Error(`${key} has ${whyNot(model.skipped)}`);
-      const steps = make(before, model), old = evaluate(model, before).model, now = evaluate(model, steps);
+      const steps = applyPlan(before, plan, [...new Set(model.parts.map(p => p.name))], place), old = evaluate(model, before).model, now = evaluate(model, steps);
       for (const p of now.model.parts) if (p.position.some(v => !Number.isFinite(v))) throw new Error(`The edit would break the surface of ${p.name}`);
       const changed = JSON.stringify(steps) !== JSON.stringify(before), version = changed && !dry ? this.commit(draft, steps, note) : draft.current;
       return { key, version, changed, steps, warnings: now.warnings, change: measureChange(old, now.model) };
@@ -232,10 +227,7 @@ export class Drafts {
 
   /** Changes one number of a step. */
   set(key: string, id: string, param: string, value: number, how: How = {}) {
-    return this.change(key, { note: `set ${id} ${param} ${value}`, ...how }, before => {
-      const s = numberOf(before, id, param, value);
-      return before.map(x => x === s ? { ...s, values: { ...s.values, [param]: value } } : x);
-    });
+    return this.apply(key, { change: [{ step: id, [param]: value }] }, {}, { note: `set ${id} ${param} ${value}`, ...how });
   }
 
   /** Moves one version back (-1) or forward (1). Returns the version now in force: 0 is the source. */

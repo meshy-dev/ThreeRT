@@ -1,6 +1,6 @@
 // threert edit: look at a game's 3D assets, change them with a list of operations, take changes back. It works on the
 // project's files, without the game.
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import type { Args } from "../../cli/threert.ts";
 import { describe, partFacts, whyNot, writeStep } from "../asset/describe.ts";
@@ -65,7 +65,7 @@ export async function edit(args: Args) {
   const say = (data: unknown, text: string) => console.log(json ? JSON.stringify(data, null, 1) : text);
 
   if (command === "list") {
-    const { keys, problems } = drafts.edited(), files = [...new Set([...drafts.glbs(assets), ...keys])];
+    const glbs = drafts.glbs(assets), { keys, problems } = drafts.edited(glbs), files = [...new Set([...glbs, ...keys])];
     interface Row { key: string; parts: string[]; version: number; steps: string[]; skipped: string[]; /** Why it can't be read. */ error?: string }
     const rows = files.map(key => {
       const row: Row = { key, parts: [], version: 0, steps: [], skipped: [] };
@@ -93,6 +93,7 @@ export async function edit(args: Args) {
     if (v && flag !== "at" && v.every(n => !n)) throw new Error(`--${flag} is a direction and can't be 0,0,0`);
     return v as [number, number, number] | undefined;
   };
+  const moved = () => drafts.changedSource(key) ? [{ step: "source", message: "The asset's file has changed since the first edit, and the edits run on the new one" }] : [];
   const place = (): Place => {
     const up = vector("up"), at = vector("at"), facing = vector("facing");
     if (facing && !at) throw new Error("--facing is the direction of the spot that --at names, and there is no --at. Nothing was done.");
@@ -101,17 +102,16 @@ export async function edit(args: Args) {
 
   switch (command) {
     case "show": {
-      const now = drafts.get(key), { model } = drafts.source(key), up = vector("up"), result = evaluate(model, now.steps), facts = partFacts(result.model, up);
-      say({ key, version: now.version, size: facts.size, parts: facts.parts, steps: now.steps, skipped: model.skipped, warnings: result.warnings },
-        [describe({ name: key, source: model, steps: now.steps, up }), `Version ${now.version}`, ...result.warnings.map(w => `Warning, ${w.step}: ${w.message}`),
-          ...model.skipped.map(s => "Can't be edited: " + s), ...(drafts.changedSource(key) ? ["The source file has changed since the first edit. The edits run on the new file."] : [])].join("\n"));
+      const { version, steps } = drafts.get(key), { model } = drafts.source(key), { skipped } = model, result = evaluate(model, steps), facts = partFacts(result.model, vector("up")), warnings = [...result.warnings, ...moved()];
+      say({ key, version, ...facts, steps, skipped, warnings },
+        [describe(key, facts, skipped, steps), `Version ${version}`, ...warnings.map(w => `Warning, ${w.step}: ${w.message}`), ...skipped.map(s => "Can't be edited: " + s)].join("\n"));
       return;
     }
     case "apply": {
       const file = str("plan"), step = str("step");
       if (!file === !step) throw new Error("Give the change as --step '{...}' or --plan <file>");
       const plan: Plan = step ? { add: [parse(step, "--step", STEP) as WrittenStep] } : parse(file === "-" ? readFileSync(0, "utf8") : readFileSync(resolve(file!), "utf8"), file!, `{"add":[${STEP}]}`) as Plan;
-      const where = place(), unused = idle(plan, flags.has("at"), flags.has("up"));
+      const where = place(), unused = idle(plan, flags);
       if (unused) throw new Error(`${unused} Nothing was done.`);
       report(drafts.apply(key, plan, where, { note: str("note"), dry: flags.has("dry-run"), expect }));
       return;
@@ -133,10 +133,12 @@ export async function edit(args: Args) {
       return;
     }
     case "export": {
+      const out = str("out") ?? ".";
+      if (/\.glb$/i.test(out) || existsSync(out) && !statSync(out).isDirectory()) throw new Error(`--out takes a folder, not the file ${out}: an export gets its name from the asset and its version. Nothing was written. For example --out edited`);
       const { version, name: file, model, ...done } = drafts.finished(key, expect), { bytes, left } = await plainColours(done.bytes, model);
       // A file that takes pictures from beside it needs them in its new place as well.
       const beside = (readGLB(bytes).json.images ?? []).flatMap(i => i.uri && !i.uri.startsWith("data:") ? [{ step: "pictures", message: `${i.uri} is a file of its own. Copy it beside the exported file` }] : []);
-      const path = resolve(str("out") ?? ".", file), warnings = [...done.warnings, ...left.map(message => ({ step: "colours", message })), ...beside];
+      const path = resolve(out, file), warnings = [...done.warnings, ...moved(), ...left.map(message => ({ step: "colours", message })), ...beside];
       writeNew(path, bytes);
       say({ key, version, path, warnings }, [relative(process.cwd(), path), ...warnings.map(w => `Warning, ${w.step}: ${w.message}`)].join("\n"));
       return;
@@ -153,13 +155,14 @@ export async function edit(args: Args) {
 }
 
 /** Why a spot or a way up that was given would have no effect, if so. What is wrong with the plan itself is for apply to say. */
-function idle(plan: Plan, at: boolean, up: boolean): string | undefined {
+function idle(plan: Plan, flags: Args["flags"]): string | undefined {
+  const [at, facing, up] = ["at", "facing", "up"].map(f => flags.has(f));
   const list = (v: unknown): Record<string, unknown>[] => Array.isArray(v) ? v.filter(s => s && typeof s === "object") : [];
   const adds = list(plan?.add).map(s => ({ where: s.where, spec: Object.hasOwn(OPERATIONS, String(s.op)) ? OPERATIONS[String(s.op)] : undefined }));
   if (adds.some(s => !s.spec)) return;
   const spot = adds.some(s => (s.where ?? s.spec!.where[0]) === "click") || list(plan?.change).some(c => c.where === "click");
   if (at && !spot) return `--at names a spot, and no step is for it. Put "where":"click" into the step that is, or leave --at out.`;
-  if (up && !at && !adds.length) return "--up is for new steps, and there is none. The others keep the way up that they have.";
+  if (up && !adds.length && (!at || facing)) return "--up is for new steps, and there is none. The others keep the way up that they have.";
 }
 
 /** The folder that a project has its assets in. */
