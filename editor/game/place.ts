@@ -9,6 +9,7 @@ import type { Vec3 } from "../asset/model.ts";
 import { OBJECT, applies, shapes, wayOf, type Step, type Thing, type Turn } from "../asset/plan.ts";
 import { frames } from "./frames.ts";
 import { sphereOf } from "./measure.ts";
+import { pointOf } from "./older.ts";
 import { boxOf, type Colliders, type Led, type Stand } from "./physics.ts";
 import { vertexOf } from "./swap.ts";
 import { partId, type Asset, type Copy, type Tracker } from "./track.ts";
@@ -61,7 +62,7 @@ function extentOf(stands: Stand[]): Extent {
       const some = Math.max(1, many ? Math.ceil(many.count / 500) : 1), step = Math.max(1, Math.ceil(count * (many ? Math.ceil(many.count / some) : 1) / 6000));
       for (let k = 0; k < (many?.count ?? 1); k += some) {
         const world = many ? (many.getMatrixAt(k, own), own.premultiply(at)) : at;
-        for (let i = 0; i < count; i += step) each((skin ? mesh.getVertexPosition(i, v) : vertexOf(mesh.geometry, i, v)).applyMatrix4(world));
+        for (let i = 0; i < count; i += step) each((skin ? pointOf(mesh, i, v) : vertexOf(mesh.geometry, i, v)).applyMatrix4(world));
       }
     }
   };
@@ -553,7 +554,7 @@ export class Placer {
         // What it hangs in may stand another way now than at the note, such as a carousel, and takes the way along.
         const c = (s.thing ? this.pivot(seat, s.asset, s.thing) : about?.clone() ?? new THREE.Vector3()).applyMatrix4(to), since = turn.clone().multiply(new THREE.Quaternion(...s.thing?.frame ?? [0, 0, 0, 1]).invert());
         const [way, up] = [new THREE.Vector3(...wayOf(s)), UP.clone()].map(v => since.angleTo(new THREE.Quaternion()) > 1e-5 ? v.applyQuaternion(since) : v);
-        to.premultiply(new THREE.Matrix4().makeTranslation(c.clone().negate())).premultiply(new THREE.Matrix4().makeRotationAxis(up, (s.values.turn as number) * Math.PI / 180)).premultiply(new THREE.Matrix4().makeTranslation(c.add(way)));
+        to.premultiply(new THREE.Matrix4().setPosition(c.clone().negate())).premultiply(new THREE.Matrix4().makeRotationAxis(up, (s.values.turn as number) * Math.PI / 180)).premultiply(new THREE.Matrix4().setPosition(c.add(way)));
       }
       return to;
     };

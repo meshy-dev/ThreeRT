@@ -1,6 +1,7 @@
 // A source file for a mesh that the game builds in code, so that it can be edited like any other asset.
 import * as THREE from "three/webgpu";
 import { GlbWriter, readGLB, type Gltf } from "../asset/glb.ts";
+import { numberAt } from "./older.ts";
 
 const NAMES: Record<string, [string, string]> = {
   position: ["POSITION", "VEC3"], normal: ["NORMAL", "VEC3"], tangent: ["TANGENT", "VEC4"], color: ["COLOR_0", "VEC4"], uv: ["TEXCOORD_0", "VEC2"], uv1: ["TEXCOORD_1", "VEC2"],
@@ -46,7 +47,7 @@ export function saveMesh(mesh: THREE.Mesh, nth?: number): Uint8Array {
     // Colours that the material does not show are not the object's.
     if (!a || (key === "color" && !m.vertexColors)) continue;
     const size = key === "color" ? 4 : a.itemSize, out = new Float32Array(a.count * size).fill(1);
-    for (let i = 0; i < a.count; i++) for (let k = 0; k < a.itemSize; k++) out[i * size + k] = a.getComponent(i, k);
+    for (let i = 0; i < a.count; i++) for (let k = 0; k < a.itemSize; k++) out[i * size + k] = numberAt(a, i, k);
     primitive.attributes[semantic] = w.add(out, type, { target: 34962, bounds: key === "position" });
   }
   if (g.index) primitive.indices = w.add(g.attributes.position.count < 65535 ? Uint16Array.from(g.index.array) : Uint32Array.from(g.index.array), "SCALAR", { target: 34963 });

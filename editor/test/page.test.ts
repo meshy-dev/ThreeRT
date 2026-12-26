@@ -342,6 +342,41 @@ test("a page with its scripts in the head, a memory meter, a worker of its own t
   await page.close();
 });
 
+test("new paint on a picture has its colour in WebGL, also where a game shows its numbers as they are", { skip, timeout: 60000 }, async () => {
+  const project = game(`
+renderer.outputColorSpace = location.hash ? THREE.LinearSRGBColorSpace : THREE.SRGBColorSpace;
+const map = new THREE.DataTexture(Uint8Array.from({ length: 64 }, (_, i) => [60, 100, 45, 255][i % 4]), 4, 4); map.colorSpace = THREE.SRGBColorSpace; map.needsUpdate = true;
+scene.children[1].material = new THREE.MeshBasicMaterial({ map }); scene.children[3].material = new THREE.MeshBasicMaterial({ color: "#808080" });
+`), plans: Record<string, Plan> = { half: { add: [{ op: "recolor", color: "#ff0000", amount: 0.5 }] }, brown: { add: [{ op: "recolor", color: "#804020" }] } };
+  const s = new Session(await buildLivePage({ project }), { ...hand, async plan({ note }) { return { plan: plans[note], check() {}, repaired: false, ms: {} }; } });
+  running.add(s);
+  const url = await s.serve(), seen: Record<string, number[]> = {}, left: [number, number] = [0.28, 0.5], right: [number, number] = [0.72, 0.5];
+  for (const kind of ["", "#plain"]) {
+    const ready = s.next("ready"), { page, errors } = await tab(url + kind);
+    await ready;
+    const at = ([x, y]: [number, number]) => page.evaluate(([x, y]) => {
+      const { document } = globalThis as any, from = document.querySelector("canvas"), to = Object.assign(document.createElement("canvas"), { width: from.width, height: from.height }).getContext("2d");
+      to.drawImage(from, 0, 0);
+      return [...to.getImageData(Math.round(x * from.width), Math.round(y * from.height), 1, 1).data].slice(0, 3) as number[];
+    }, [x, y]);
+    await s.do("pause");
+    for (const [text, spot] of [["half", left], ["brown", right]] as const) {
+      await s.do("pick", { x: spot[0], y: spot[1] });
+      const shown = s.next("shown", m => m.note !== undefined);
+      await s.do("note", { text, all: false });
+      await shown;
+      await page.evaluate(() => new Promise(r => (globalThis as any).setTimeout(r, 200)));
+      seen[text + kind] = await at(spot);
+      await s.do("undo");
+    }
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+  // Half of the red, and half of the picture. Worked out by hand: 0.5 and 0.5 times its (60, 100, 45), added as light.
+  const want: Record<string, number[]> = { half: [191, 71, 30], brown: [128, 64, 32], "brown#plain": [128, 64, 32] };
+  for (const [name, colour] of Object.entries(want)) assert.ok(colour.every((v, i) => Math.abs(v - seen[name][i]) <= 2), `${name}: ${seen[name]} and not ${colour}`);
+});
+
 test("an explicit entry still goes to the browser builder in a Vite project", async t => {
   const project = folder(t, {
     "package.json": '{"devDependencies":{"vite":"^6.0.0"},"scripts":{"build":"vite build"}}',

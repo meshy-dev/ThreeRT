@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import sharp from "sharp";
 import { GlbWriter, readGLB, type Gltf, type GltfMaterial } from "../asset/glb.ts";
-import { loadModel, saveModel, type Model, type Part } from "../asset/model.ts";
+import { covering, loadModel, saveModel, type Model, type Part } from "../asset/model.ts";
 import { addParts, partsIn } from "../asset/parts.ts";
 import { allPictures, pictureAt, pictureIn, sameBytes, slots, type Picture, type Slot } from "../asset/pictures.ts";
 import { applyPlan, evaluate, withParts, type Plan } from "../asset/plan.ts";
@@ -119,21 +119,21 @@ test("a picture on a part that was only coloured before looks as it does in the 
   const add: Plan["add"] = [{ op: "recolor", color: "#ff0000", part: "Lid" }], white = (bytes: Uint8Array, change = (_: Part): Partial<Part> => ({})) => elsewhere(bytes, p => ({ ...change(p), look: { ...p.look, color: [1, 1, 1] } }));
   // With the same shape and with another one, on a part without a picture and on one that had another.
   for (const [asset, change] of [[plain, undefined], [crate, undefined], [crate, roofed], [wooden, undefined], [wooden, roofed]] as const) {
-    const { model, found } = taken(asset, dressed(white(crate, change), { Lid: { color: blue } }), { add, only: "Lid" }), { look, fade, color } = part(model, "Lid");
-    assert.deepEqual([found.changed, look.color, fade, color], [["Lid"], [1, 1, 1], undefined, undefined]);
+    const { model, found } = taken(asset, dressed(white(crate, change), { Lid: { color: blue } }), { add, only: "Lid" }), { look, paint, color } = part(model, "Lid");
+    assert.deepEqual([found.changed, look.color, paint, color], [["Lid"], [1, 1, 1], undefined, undefined]);
     assert.ok(sameBytes((has(part(model, "Lid"), "color") as Picture).bytes, blue));
   }
   // Without a picture there or here, paint goes on covering the colours that a game gives to its instances.
-  const { fade } = part(taken(crate, elsewhere(crate, p => ({ look: { ...p.look, color: [0.1, 0.6, 0.1] } })), { add }).model, "Lid");
-  assert.ok(fade?.every(v => v === 1));
+  const { paint, color } = part(taken(crate, elsewhere(crate, p => ({ look: { ...p.look, color: [0.1, 0.6, 0.1] } })), { add }).model, "Lid");
+  assert.ok(paint && covering(paint, color).every(v => v === 1));
   // With its red left on it, the picture is tinted red there and here.
   const source = loadModel(crate), red = saveModel(crate, source, evaluate(source, applyPlan([], { add }, partsOf(source))).model), lid = part(taken(crate, dressed(red, { Lid: { color: blue } }), { add }).model, "Lid");
-  assert.deepEqual([lid.look.color, lid.fade], [[1, 0, 0], undefined]);
+  assert.deepEqual([lid.look.color, lid.paint], [[1, 0, 0], undefined]);
 });
 
 test("paint over a picture stays a slider when the picture under it is another one", () => {
   const { model, steps, source } = taken(wooden, dressed(wooden, { Lid: { color: blue } }), { add: [{ op: "recolor", color: "#20c040", part: "Lid", where: "top" }] }), lid = part(model, "Lid");
-  assert.ok(lid.color && lid.fade && sameBytes((has(lid, "color") as Picture).bytes, blue));
+  assert.ok(lid.color && lid.paint && sameBytes((has(lid, "color") as Picture).bytes, blue));
   const off = part(evaluate(source, steps.map((s, i) => i ? s : { ...s, values: { ...s.values, amount: 0 } })).model, "Lid");
   assert.ok(!off.color || off.color.every(v => Math.abs(v - 1) < 1e-6));
   assert.ok(sameBytes((has(off, "color") as Picture).bytes, blue));
@@ -171,8 +171,8 @@ test("paint that somebody has taken off a picture does not go on covering it", (
   // The whole lid, its upper side, and with a list of colours that is white throughout.
   for (const [where, listed] of [["all", false], ["top", false], ["all", true]] as const) {
     const add: Plan["add"] = [{ op: "recolor", color: "#ff0000", part: "Lid", where }], { parts, ...m } = evaluate(source, applyPlan([], { add }, partsOf(source))).model;
-    const file = saveModel(wooden, source, { ...m, parts: parts.map(p => p.name === "Lid" ? { ...p, ...white(listed ? { ...p, color: new Float32Array(p.position.length / 3 * 4) } : p) } : p) }), { found, model } = taken(wooden, file, { add }), { look, color, fade } = part(model, "Lid");
-    assert.deepEqual([found.changed, look.color, !color || color.every(v => v > 0.999), !!fade?.some(v => v > 0)], [["Lid"], [1, 1, 1], true, false], `${where} ${listed}`);
+    const file = saveModel(wooden, source, { ...m, parts: parts.map(p => p.name === "Lid" ? { ...p, ...white(listed ? { ...p, color: new Float32Array(p.position.length / 3 * 4) } : p) } : p) }), { found, model } = taken(wooden, file, { add }), { look, color, paint } = part(model, "Lid");
+    assert.deepEqual([found.changed, look.color, !color || color.every(v => v > 0.999), !!paint?.some(v => v > 0)], [["Lid"], [1, 1, 1], true, false], `${where} ${listed}`);
   }
 });
 

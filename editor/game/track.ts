@@ -255,8 +255,10 @@ export class Tracker {
     let model: Model | undefined;
     // The loader's buffer is the game's. Take a copy, in case the game reuses it.
     const own = bytes.slice();
+    // The game's loader knows nothing of paint in a file, so what an earlier export has painted only tints its picture here.
+    const load = (): Model => { const { parts, skipped } = loadModel(own); return { parts: parts.map(p => ({ ...p, paint: undefined })), skipped }; };
     // The saved edits know one spelling of each file and copy (spelled() in store.ts), and a game may ask with another one.
-    return { key, name: name.normalize("NFC"), bytes: own, copies: [], last: 0, spots: [], grid: new Map(), cell: 0, model: () => model ??= loadModel(own) };
+    return { key, name: name.normalize("NFC"), bytes: own, copies: [], last: 0, spots: [], grid: new Map(), cell: 0, model: () => model ??= load() };
   }
 
   /** Whether a mesh moves with the bones of another file, as armour does on its wearer. */

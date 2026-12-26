@@ -161,7 +161,7 @@ test("the module has what applies the edits and nothing of the editor", async ()
   const file = join(project, "release.ts");
   writeFileSync(file, editsModule(project)!);
   const { metafile } = await bundle({ entryPoints: [file], bundle: true, write: false, metafile: true, packages: "external", format: "esm" });
-  assert.deepEqual(Object.keys(metafile.inputs).map(f => basename(f)).sort(), ["fade.ts", "frames.ts", "glb.ts", "made.ts", "measure.ts", "model.ts", "ops.ts", "parts.ts", "physics.ts", "pictures.ts", "pixels.ts", "place.ts", "plan.ts", "player.ts", "release.ts", "swap.ts", "textures.ts", "track.ts"]);
+  assert.deepEqual(Object.keys(metafile.inputs).map(f => basename(f)).sort(), ["fade.ts", "frames.ts", "glb.ts", "made.ts", "measure.ts", "model.ts", "older.ts", "ops.ts", "parts.ts", "physics.ts", "pictures.ts", "pixels.ts", "place.ts", "plan.ts", "player.ts", "release.ts", "swap.ts", "textures.ts", "track.ts"]);
 });
 
 test("a build says what a step can't do any more since the asset was exported again", () => {

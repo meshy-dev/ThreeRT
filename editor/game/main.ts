@@ -14,6 +14,7 @@ import { Link } from "./link.ts";
 import { Look } from "./look.ts";
 import { fromBase64 } from "./made.ts";
 import type { AssetState, ToGame } from "./messages.ts";
+import { tooOld } from "./older.ts";
 import { Panel, type Row, type ShownSlider } from "./panel.ts";
 import { Colliders } from "./physics.ts";
 import { Picker, inScene, type Picked } from "./pick.ts";
@@ -277,7 +278,7 @@ export class LiveEdit {
   pickAt(x: number, y: number): Picked | string {
     this.tidySlide();
     const views = this.stage.views();
-    return this.choose(views.length ? this.tracker.silently(() => this.picker.pick(views, x, y)) : "The game has not drawn anything yet.", x, y);
+    return this.choose(views.length ? this.tracker.silently(() => this.picker.pick(views, x, y)) : tooOld() ?? "The game has not drawn anything yet.", x, y);
   }
 
   /** Makes what was found the thing that notes and sliders are about. */
@@ -387,11 +388,11 @@ export class LiveEdit {
   }
 
   /** How an object looks that the player has pointed at, edits and paint included. */
-  private looks(mesh: THREE.Mesh): Partial<NonNullable<Reply["object"]>> {
-    const tag = this.tracker.tag(mesh), copy = tag?.copy, own = plainLook(this.swapper.materialOf(mesh) as unknown as THREE.MeshStandardMaterial);
+  private looks(mesh: THREE.Mesh, plain?: boolean): Partial<NonNullable<Reply["object"]>> {
+    const tag = this.tracker.tag(mesh), copy = tag?.copy, own = plainLook(this.swapper.materialOf(mesh) as unknown as THREE.MeshStandardMaterial, plain);
     try {
       const { model } = evaluate(this.swapper.original(copy!), this.states.get(copy!.asset.key)?.steps ?? [], copy!.id), name = model.parts.find(p => p.id === partId(tag!))!.name;
-      return { ...own, color: partFacts(model).parts.find(p => p.name === name)!.color };
+      return { ...own, color: partFacts(model, undefined, plain).parts.find(p => p.name === name)!.color };
     } catch { return own; }
   }
 

@@ -171,8 +171,8 @@ function surface(part: Part, was: Part, theirs: Part, from: Glb, to: Glb, news: 
   if (!uv(out) && uv(part) && part.look.textured && !news.get("color")) warnings.push(`The file has no texture coordinates for ${name}. They come from the nearest places of the old surface, so its picture can be distorted.`);
   if (out.color && part.color && !painted(mine, out, part.color !== was.color)) out.color = undefined;
   // How far paint covers the picture belongs to the paint.
-  if (!out.color) out.fade = undefined;
-  else if (part.fade) out.fade = covered(mine, out, theirs.material < 0 || same(part.look.color, theirs.look.color, 1e-3));
+  if (!out.color) out.paint = undefined;
+  else if (part.paint) out.paint = covered(mine, out, theirs.material < 0 || same(part.look.color, theirs.look.color, 1e-3));
   // What the engine and the game know the part by stays: the same attributes, in the same formats as long as they fit.
   const fits = ({ integer, normalized }: Attribute, a: Float32Array) => !integer || a.every(v => v >= -1e-3 && (normalized ? v <= 1.001 : v <= (integer === "u8" ? 255 : 65535) && Math.abs(v - Math.round(v)) <= 1e-3));
   const rest = part.rest.flatMap(r => {
@@ -337,18 +337,18 @@ function painted(was: Part, now: Part, made: boolean): boolean {
   return other.some(v => { const near = around(from[v]); return near.flat().some(o => far(rgba(a, o), v) < far(rgba(would, v), v) - 1 / 200) || !near.some(t => mixed(rgba(b, v), t.map(o => rgba(a, o)))); });
 }
 
-/** How far the paint covers the picture on a surface with colours of its own: as far as it did under the same colour, or
- *  under those that it is mixed of. Another colour is somebody else's paint, which only tints the picture, as it does in
- *  the other program. `kept`: the colour that is multiplied with them is the one it was. */
+/** The paint in the colours of a surface that has come back: what it was under the same colour, or under those that it is
+ *  mixed of. Another colour is somebody else's paint, which only tints the picture, as it does in the other program.
+ *  `kept`: the colour that is multiplied with them is the one it was. */
 function covered(was: Part, now: Part, kept: boolean): Float32Array {
-  const fade = was.fade!, a = was.color ?? new Float32Array(fade.length * 4).fill(1), b = now.color!, out = new Float32Array(b.length / 4);
+  const paint = was.paint!, a = was.color ?? new Float32Array(paint.length / 3 * 4).fill(1), b = now.color!, out = new Float32Array(b.length / 4 * 3);
   if (!kept) return out;
   const { from } = cameFrom(was.position, was, now.position, now), around = corners(was);
-  return out.map((_, v) => {
-    if (same(rgba(a, from[v]), rgba(b, v), 1 / 200)) return fade[from[v]];
-    for (const t of around(from[v])) { const of = mixed(rgba(b, v), t.map(o => rgba(a, o))); if (of) return of.reduce((sum, w, i) => sum + w * fade[t[i]], 0); }
-    return 0;
-  });
+  for (let v = 0; v < from.length; v++) {
+    if (same(rgba(a, from[v]), rgba(b, v), 1 / 200)) { out.set(paint.subarray(from[v] * 3, from[v] * 3 + 3), v * 3); continue; }
+    for (const t of around(from[v])) { const of = mixed(rgba(b, v), t.map(o => rgba(a, o))); if (of) { for (let k = 0; k < 3; k++) out[v * 3 + k] = of.reduce((sum, w, i) => sum + w * paint[t[i] * 3 + k], 0); break; } }
+  }
+  return out;
 }
 
 /** How much there is of each of some colours in another one, or undefined when it is not between them. It walks from one of
@@ -367,8 +367,8 @@ function mixed(color: Float32Array, of: Float32Array[]): number[] | undefined {
 
 /** A part with other vertices: these ones of its own, with some normals changed. */
 function gather(part: Part, from: Uint32Array, index: Uint32Array, normal = pick(part.normal, 3, from)): Part {
-  const { position, tangent, color, fade, rest, targets } = part, of = (a: Float32Array, size: number) => pick(a, size, from);
-  return { ...part, index, normal, position: of(position, 3), tangent: tangent && of(tangent, 4), color: color && of(color, 4), fade: fade && of(fade, 1), rest: rest.map(r => ({ ...r, array: of(r.array, r.size) })),
+  const { position, tangent, color, paint, rest, targets } = part, of = (a: Float32Array, size: number) => pick(a, size, from);
+  return { ...part, index, normal, position: of(position, 3), tangent: tangent && of(tangent, 4), color: color && of(color, 4), paint: paint && of(paint, 3), rest: rest.map(r => ({ ...r, array: of(r.array, r.size) })),
     targets: targets.map(t => Object.fromEntries(Object.entries(t).map(([k, d]) => [k, of(d, 3)]))) };
 }
 

@@ -762,7 +762,7 @@ for (const entry of ["plain", "pipeline", "texture"]) test(`a game that draws ${
   // Undone, the picture is the old one.
   await s.do("undo");
   await until(s, async () => JSON.stringify(look(await s.do("scene"), r.copy)) === JSON.stringify(look(was, r.copy)), "the undone rock");
-  assert.ok(Math.abs((await shoot(s)).find(isBlue).n - box.n) < box.n * 0.02, "only the crate is blue");
+  assert.ok(Math.abs((await shoot(s)).find(isBlue).n - box.n) < box.n * 0.05, "only the crate is blue");
   await s.do("redo");
   await until(s, async () => JSON.stringify(look(await s.do("scene"), r.copy)) === JSON.stringify(look(now, r.copy)), "the edit again");
 

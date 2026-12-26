@@ -11,8 +11,8 @@ import { readPixels } from "./pixels.ts";
 type AnyMaterial = THREE.Material & Record<string, any>;
 type Uniforms = Record<string, { value: unknown }>;
 
-/** The vertex attribute: how much of the hue gives way, and what takes the picture's and the instances' light to 1. */
-export const FADE = "editFade";
+/** The vertex attribute: the paint's share of the colour, and what takes the light of all that gives way to 1. */
+export const PAINT = "editPaint";
 /** What gives way: a picture, colours of instances, or both. */
 export const PICTURE = 1, INSTANCES = 2;
 /** The light of a picture that can't be read. */
@@ -30,16 +30,18 @@ export function hues(mesh: THREE.Mesh, material: AnyMaterial): number {
   return (material.map?.isTexture && !material.map.isRenderTargetTexture ? PICTURE : 0) | ((mesh as THREE.InstancedMesh).isInstancedMesh && (mesh as THREE.InstancedMesh).instanceColor ? INSTANCES : 0);
 }
 
-/** What takes the picture's light to 1, on average where the paint is. `ready`: the picture is there. */
-export function pictureGain(map: THREE.Texture, uv: ArrayLike<number> | undefined, fade: Float32Array): { gain: number; ready: boolean } {
+/** What takes the picture's light to 1, on average where the paint is. `covers`: how much of each vertex it is. `ready`: the
+ *  picture is there. */
+export function pictureGain(map: THREE.Texture, uv: ArrayLike<number> | undefined, covers: Float32Array): { gain: number; ready: boolean } {
   const { data, width, height, most } = readPixels(map), at = new THREE.Vector2();
-  if (!data || !uv || uv.length !== fade.length * 2) return { gain: 1 / USUAL, ready: !!width };
+  if (!data || !uv || uv.length !== covers.length * 2) return { gain: 1 / USUAL, ready: !!width };
   if (map.matrixAutoUpdate) map.updateMatrix();
-  const decode = map.colorSpace === THREE.SRGBColorSpace ? linear : (v: number) => v, place = (v: number, size: number) => Math.min(size - 1, Math.floor((v - Math.floor(v)) * size));
+  // Before r152 a texture says it in another field.
+  const decode = (map.colorSpace === undefined ? (map as unknown as { encoding?: number }).encoding === 3001 : map.colorSpace === THREE.SRGBColorSpace) ? linear : (v: number) => v, place = (v: number, size: number) => Math.min(size - 1, Math.floor((v - Math.floor(v)) * size));
   let sum = 0, weight = 0;
-  for (let i = 0, step = Math.max(1, Math.floor(fade.length / 4000)); i < fade.length; i += step) if (fade[i] > 0) {
+  for (let i = 0, step = Math.max(1, Math.floor(covers.length / 4000)); i < covers.length; i += step) if (covers[i] > 0) {
     at.set(uv[i * 2], uv[i * 2 + 1]).applyMatrix3(map.matrix);
-    const o = (place(map.flipY ? 1 - at.y : at.y, height) * width + place(at.x, width)) * 4, w = fade[i] * data[o + 3] / most;
+    const o = (place(map.flipY ? 1 - at.y : at.y, height) * width + place(at.x, width)) * 4, w = covers[i] * data[o + 3] / most;
     sum += w * light(decode(data[o] / most), decode(data[o + 1] / most), decode(data[o + 2] / most));
     weight += w;
   }
@@ -68,26 +70,25 @@ export function fadeIn(clone: AnyMaterial, base: AnyMaterial, what: number, tint
 
 // ------------------------------------------------------------------------------------------------ WebGL
 
-const HEAD = `attribute vec3 ${FADE};\nvarying vec2 vEditFade;\n`;
+const HEAD = `attribute vec4 ${PAINT};\nvarying vec4 vEditPaint;\n`;
 const LIGHT = "vec3(0.2126, 0.7152, 0.0722)";
-// The colour of an instance goes by another name for the few lines that read it.
-const VERTEX = `vEditFade = ${FADE}.xy;
-#ifdef USE_INSTANCING_COLOR
-  vec3 editOwn = instanceColor.rgb;
-  vec3 editTint = mix(editOwn, vec3(min(${TOP}, dot(editOwn, ${LIGHT}) * ${FADE}.z)), ${FADE}.x);
-  #define instanceColor editTint
-#endif
+// The instance's colour tints what is no paint. How light it is goes along with the paint.
+const VERTEX = `vEditPaint = ${PAINT};
 #include <color_vertex>
 #ifdef USE_INSTANCING_COLOR
-  #undef instanceColor
+  vEditPaint.a *= dot(instanceColor.rgb, ${LIGHT});
+  vColor.rgb += ${PAINT}.rgb * (1.0 - instanceColor.rgb);
 #endif`;
-const FRAGMENT = `vec3 editPaint = diffuseColor.rgb;
+// The picture is read by itself, on white: the name that three.js has for its colour changes from version to version. The
+// colours of the corners are multiplied onto the result further down, so the two parts are mixed by their shares of those.
+const FRAGMENT = `vec3 editBase = diffuseColor.rgb, editAll = vec3(1.0);
+#if defined(USE_COLOR) || defined(USE_COLOR_ALPHA)
+  editAll = vColor.rgb;
+#endif
+diffuseColor.rgb = vec3(1.0);
 #include <map_fragment>
-#ifdef USE_MAP
-  diffuseColor.rgb = editPaint * mix(sampledDiffuseColor.rgb, vec3(min(${TOP}, dot(sampledDiffuseColor.rgb, ${LIGHT}) * vEditFade.y)), vEditFade.x);
-#endif`;
-const LAST = `#include <color_fragment>
-diffuseColor.rgb = mix(diffuseColor.rgb, min(diffuseColor.rgb, vec3(1.0)), vEditFade.x);`;
+vec3 editLit = min(vec3(min(${TOP}, dot(diffuseColor.rgb, ${LIGHT}) * vEditPaint.a)), 1.0 / max(editBase * vEditPaint.rgb, vec3(1e-4)));
+diffuseColor.rgb = editBase * mix(diffuseColor.rgb, editLit, clamp(vEditPaint.rgb / max(editAll, vec3(1e-4)), 0.0, 1.0));`;
 
 /** The shader of a copy, made by the game's own changes to it and `what`. */
 function compile(clone: AnyMaterial, base: AnyMaterial, what: number): string[] {
@@ -97,10 +98,8 @@ function compile(clone: AnyMaterial, base: AnyMaterial, what: number): string[] 
     base.onBeforeCompile(shader, renderer);
     shared.with(shader.uniforms, standard, renderer);
     if (!what || !/#include <color_vertex>/.test(shader.vertexShader)) return;
-    // Before r140 the picture's colour has another name, or none.
-    const picture = shader.fragmentShader.includes("#include <map_fragment>") && Number.parseInt(THREE.REVISION) >= 140;
     shader.vertexShader = HEAD + shader.vertexShader.replace("#include <color_vertex>", VERTEX);
-    shader.fragmentShader = "varying vec2 vEditFade;\n" + (picture ? shader.fragmentShader.replace("#include <map_fragment>", FRAGMENT) : shader.fragmentShader).replace("#include <color_fragment>", LAST);
+    shader.fragmentShader = "varying vec4 vEditPaint;\n" + shader.fragmentShader.replace("#include <map_fragment>", FRAGMENT);
   };
   clone.customProgramCacheKey = () => `${base.customProgramCacheKey()}|edit${what}`;
   copies.set(clone, shared);
@@ -111,6 +110,9 @@ const copies = new WeakMap<THREE.Material, Shared>();
 
 /** Whether the game changes the shader of a material, and may keep what it has put in there. */
 export const patched = (m: AnyMaterial) => m.onBeforeCompile !== undefined && m.onBeforeCompile !== THREE.Material.prototype.onBeforeCompile;
+
+/** Whether code of the game's own draws with a material. It may read whatever a geometry holds. */
+export const coded = (m: AnyMaterial) => patched(m) || !!m.isShaderMaterial || Object.keys(m).some(k => k.endsWith("Node") && m[k]);
 
 /** A copy of a material whose shader the game changes. */
 export function follow(clone: AnyMaterial, base: AnyMaterial): string[] { return copies.has(clone) ? [] : compile(clone, base, 0); }
@@ -166,15 +168,20 @@ function join(from: { value: unknown } | undefined, to: { value: unknown } | und
 /** The colour of a material, as nodes. Absent: the game sets it with nodes of its own, or there are no nodes here. */
 function colorNode(base: AnyMaterial, what: number, tints?: THREE.InstancedBufferAttribute): unknown {
   if (!what || !NODES || base.colorNode || base.fragmentNode || base.outputNode) return undefined;
-  const { attribute, clamp, dot, float, instancedBufferAttribute, materialReference, min, mix, vec3, vec4 } = TSL as any;
-  const fade = attribute(FADE, "vec3"), weights = vec3(0.2126, 0.7152, 0.0722), lit = (c: any, by: any) => vec3(min(float(TOP), dot(c, weights).mul(by)));
-  let paint = vec3(materialReference("color", "color")), alpha: any = float(1);
+  const { Fn, attribute, clamp, dot, instancedBufferAttribute, materialReference, max, min, mix, vec3, vec4, vertexColor } = TSL as any;
+  const own = attribute(PAINT, "vec4"), weights = vec3(0.2126, 0.7152, 0.0722), colour = vec3(materialReference("color", "color")), least = vec3(1e-4);
+  // Colours that the material leaves unread are no part of what is mixed. A game can keep other numbers there.
+  const corners = Fn(({ material }: { material: AnyMaterial }) => material.vertexColors ? vertexColor().rgb : vec3(1))();
+  let tint = vec3(1), lit: any = own.a, alpha: any = 1;
   if (what & PICTURE) {
     // By name: three.js uses one program for all materials that differ only in their picture.
     const picture = vec4(materialReference("map", "texture"));
-    paint = paint.mul(mix(picture.rgb, lit(picture.rgb, fade.y), fade.x));
+    tint = picture.rgb;
+    lit = lit.mul(dot(picture.rgb, weights));
     alpha = picture.a;
   }
-  if (tints) { const own = vec3(instancedBufferAttribute(tints)); paint = paint.mul(mix(own, lit(own, fade.z), fade.x)); }
-  return vec4(mix(paint, clamp(paint, 0, 1), fade.x), alpha);
+  if (tints) { const of = vec3(instancedBufferAttribute(tints)); tint = tint.mul(of); lit = lit.mul(dot(of, weights)); }
+  // three.js multiplies the colours of the corners onto this, so the two parts are mixed by their shares of those.
+  const paint = min(vec3(min(lit, TOP)), vec3(1).div(max(colour.mul(own.rgb), least)));
+  return vec4(colour.mul(mix(tint, paint, clamp(own.rgb.div(max(corners, least)), 0, 1))), alpha);
 }

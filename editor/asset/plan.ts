@@ -2,7 +2,7 @@
 //
 // A plan adds steps, changes the values of steps that are already there, or removes them. It applies completely or
 // not at all. Every refusal names the step, the bad value, what is allowed, and a corrected step that passes.
-import { Body, type Model, type Part, type Vec3 } from "./model.ts";
+import { Body, hexToLinear, hexToPlain, type Model, type Part, type Vec3 } from "./model.ts";
 import { hasParts } from "./parts.ts";
 import { OPERATIONS, type Param, type Target, type Values, type Where } from "./ops.ts";
 
@@ -20,6 +20,8 @@ export interface Step extends Target {
   seed: number;
   /** Which way is up for the clicked copy, in the asset's own space. `ups` holds copies that stand differently. */
   up: Vec3; ups?: Record<string, Vec3>;
+  /** The game shows its colours as the numbers they are, so this step's go in like that. */
+  plain?: true;
   /** The player's right and away. For a step about the scene, such as a move, in the world. */
   at?: Vec3; facing?: Vec3; right?: Vec3; away?: Vec3;
   /** What a step about the scene is about. Absent: the object that the copy most likely is. */
@@ -37,6 +39,8 @@ export const applies = (s: Step, copy?: string) => (!s.on || (copy !== undefined
 /** Where and on what the player clicked. */
 export interface Place {
   on?: string[]; within?: string[]; up?: Vec3; ups?: Record<string, Vec3>; at?: Vec3; facing?: Vec3; right?: Vec3; away?: Vec3; seed?: number;
+  /** Whether the game shows its colours as the numbers they are. Missing: nobody has looked, and the last step says it. */
+  plain?: boolean;
   /** The clicked copy. A move is about that one alone, also when the game makes others later, but for `all`. */
   copy?: string; all?: boolean;
   /** The player's right and away in the world, both level. */
@@ -75,6 +79,8 @@ const TARGET = ["part", "where", "above", "below"];
 const SCENE = ["to", "what"];
 /** Whether a step shapes or paints its asset. The others say where a copy stands. */
 export const shapes = (s: Step) => !OPERATIONS[s.op].scene;
+/** Whether colours go in as the numbers they are, by the newest step that can tell: a move or a file of parts can't. */
+export const plainIn = (steps: Step[]): boolean => !!steps.findLast(s => shapes(s) && !s.file)?.plain;
 /** The operations that a plan can ask for. */
 export const PLANNED = Object.keys(OPERATIONS).filter(op => !OPERATIONS[op].file);
 export const allowed = (p: Param) => p.kind === "number" ? `${p.min} to ${p.max} (${p.unit})`
@@ -279,6 +285,8 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
     }
     for (const key of TARGET) delete s[key as keyof Target];
     Object.assign(s, checked.target);
+    // A new colour goes in as the game shows colours now. Its author may have changed that since the step was made.
+    if (place.plain !== undefined && ["color", "with"].some(k => checked.values[k] !== s!.values[k])) if (place.plain) s.plain = true; else delete s.plain;
     s.values = checked.values;
     if (scene) Object.assign(s, { right: from.right, away: from.away }, thing && { thing });
     if (checked.to) aim(id, s, checked.to, checked.what ?? nameOf(s.thing, place));
@@ -296,7 +304,7 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], place: Pla
       if (checked.to) aim(label, s, checked.to, checked.what ?? OBJECT);
       continue;
     }
-    next.push({ id, op: written.op, ...target, values, ...placed(place), seed: ((place.seed ?? 1) + n * 101) & 0xffff,
+    next.push({ id, op: written.op, ...target, values, ...placed(place), ...(place.plain ?? plainIn(steps) ? { plain: true as const } : {}), seed: ((place.seed ?? 1) + n * 101) & 0xffff,
       ...(target.where === "click" ? { at: place.at, facing: place.facing } : {}),
       ...(written.op === "lean" ? { right: place.right ?? [1, 0, 0], away: place.away ?? [0, 0, -1] } : {}) });
   }
@@ -361,7 +369,7 @@ export function evaluate(source: Model, steps: Step[], copy?: string, cache?: St
   if (!mine.length) return { model: source, warnings, recoat: other => other };
   let start = 0, body: Body | undefined;
   const keys: string[] = [];
-  for (const s of mine) keys.push((keys.at(-1) ?? "") + JSON.stringify([s.op, fileOf(s), s.part, s.within, s.where, s.above, s.below, s.values, s.seed, upFor(s, copy), s.at, s.facing, s.right, s.away]));
+  for (const s of mine) keys.push((keys.at(-1) ?? "") + JSON.stringify([s.op, fileOf(s), s.part, s.within, s.where, s.above, s.below, s.values, s.seed, upFor(s, copy), s.at, s.facing, s.right, s.away, s.plain]));
   if (cache) for (let i = keys.length; i > 0 && !body; i--) if (cache.key === keys[i - 1]) { body = cache.body!.clone(); start = i; }
   body ??= new Body(source);
   for (let i = start; i < mine.length; i++) {
@@ -382,7 +390,7 @@ export function evaluate(source: Model, steps: Step[], copy?: string, cache?: St
     const join = OPERATIONS[s.op].form && body.release(body.limbsOf(s.part));
     OPERATIONS[s.op].run({
       body, target: s, seed: s.seed, file: s.file, at: s.at, facing: s.facing, right: s.right ?? [1, 0, 0], away: s.away ?? [0, 0, -1],
-      n: name => s.values[name] as number, s: name => String(s.values[name]),
+      n: name => s.values[name] as number, s: name => String(s.values[name]), hue: s.plain ? hexToPlain : hexToLinear,
       warn: message => warnings.push({ step: s.id, message }),
     });
     if (join) join();
@@ -398,7 +406,7 @@ const upFor = (s: Step, copy?: string) => (copy !== undefined && s.ups?.[copy]) 
 
 /** Names the version of a copy: copies with the same name have the same mesh. */
 export function variant(steps: Step[], copy?: string): string {
-  return JSON.stringify(steps.filter(s => shapes(s) && applies(s, copy)).map(s => [s.id, s.op, fileOf(s), s.values, s.part, s.within, s.where, s.above, s.below, s.at, upFor(s, copy), s.facing, s.right, s.away, s.seed]));
+  return JSON.stringify(steps.filter(s => shapes(s) && applies(s, copy)).map(s => [s.id, s.op, fileOf(s), s.values, s.part, s.within, s.where, s.above, s.below, s.at, upFor(s, copy), s.facing, s.right, s.away, s.seed, s.plain]));
 }
 
 /** What changed, in numbers. */
@@ -409,7 +417,7 @@ export function measureChange(before: Model, after: Model) {
   };
   // The two were worked out one by one, so what is equal need not be the same object.
   const same = (a?: ArrayLike<number>, b?: ArrayLike<number>) => a === b || a?.length === b?.length && Array.prototype.every.call(a, (v, i) => v === b![i]);
-  const alike = (a: Part, b: Part) => a === b || JSON.stringify([a.look, a.stretch]) === JSON.stringify([b.look, b.stretch]) && (["position", "index", "normal", "color", "fade"] as const).every(k => same(a[k], b[k]))
+  const alike = (a: Part, b: Part) => a === b || JSON.stringify([a.look, a.stretch]) === JSON.stringify([b.look, b.stretch]) && (["position", "index", "normal", "color", "paint"] as const).every(k => same(a[k], b[k]))
     && a.rest.length === b.rest.length && a.rest.every((r, i) => same(r.array, b.rest[i].array)) && a.targets.every((t, i) => Object.keys(t).every(k => same(t[k], b.targets[i][k])));
   const count = (m: Model) => ({ vertices: m.parts.reduce((n, p) => n + p.position.length / 3, 0), triangles: m.parts.reduce((n, p) => n + p.index.length / 3, 0) });
   return {

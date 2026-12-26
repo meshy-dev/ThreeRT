@@ -8,7 +8,7 @@ import { GlbWriter, readGLB } from "../asset/glb.ts";
 import { loadModel, saveModel } from "../asset/model.ts";
 import { addParts } from "../asset/parts.ts";
 import { takeParts } from "../asset/take.ts";
-import { applyPlan, withParts, type Plan, type Step } from "../asset/plan.ts";
+import { applyPlan, evaluate, withParts, type Plan, type Step } from "../asset/plan.ts";
 import { bytesOf, checks, dressed, elsewhere, roofed, run } from "./samples.ts";
 
 // The game's side is written for a browser, and its types are checked there (editor/tsconfig.json).
@@ -181,16 +181,16 @@ test("paint shows its colour on a picture and on coloured instances, whose hues 
   scene.add(root, trees, plain);
   draw(scene);
   for (const m of [trees, plain]) tracker.adoptMade(m, () => saveMesh(m));
-  const shown = (o: any) => { let out: any; draw(scene, BLUE, () => { out = { material: o.material, fade: o.geometry.attributes.editFade, tints: o.instanceColor }; }); return out; };
+  const shown = (o: any) => { let out: any; draw(scene, BLUE, () => { out = { material: o.material, paint: o.geometry.attributes.editPaint, tints: o.instanceColor }; }); return out; };
   for (const { asset } of copies) show(asset, BLUE);
   const leather = shown(mesh), wood = shown(trees), light = 0.2126 * ((128 / 255 + 0.055) / 1.055) ** 2.4;
   assert.deepEqual([leather.material.colorNode?.isNode, own.colorNode, mesh.material], [true, undefined, own]);
-  near(leather.fade.getX(0), 1, "all of the hue gives way");
-  near(leather.fade.getY(0), 1 / light, "the leather's light becomes the paint's", 0.02);
-  near(wood.fade.getZ(0), 1 / (0.7152 * 0.4), "so does that of both trees together", 0.02);
+  near(leather.paint.getZ(0), 1, "all of the blue is paint");
+  near(leather.paint.getW(0), 1 / light, "the leather's light becomes the paint's", 0.02);
+  near(wood.paint.getW(0), 1 / (0.7152 * 0.4), "so does that of both trees together", 0.02);
   // three.js multiplies them onto what the material says, and green times blue is black. So they are in the material alone.
   assert.ok(wood.tints === null && trees.instanceColor?.getY(1) > 0.5, "the instances' colours count once");
-  assert.ok(wood.material.colorNode?.isNode && !shown(plain).fade && !shown(plain).material.colorNode, "a plain material has nothing to give way");
+  assert.ok(wood.material.colorNode?.isNode && !shown(plain).paint && !shown(plain).material.colorNode, "a plain material has nothing to give way");
   // Rays compile a look by themselves. What they can't read is missing from every reflection and casts no shadow.
   for (const o of [mesh, trees]) draw(scene, BLUE, () => {
     const { hybridSurface, used, dropped } = compileNodeMaterial(o.material, { hybrid: { attribute: resolver(o.geometry, o.isInstancedMesh ? 2 : 1, []) } });
@@ -199,15 +199,38 @@ test("paint shows its colour on a picture and on coloured instances, whose hues 
   trees.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(6).fill(0.5), 3);
   assert.notEqual(shown(trees).material, wood.material, "new colours need a look that reads them");
   for (const { asset } of copies) show(asset, []);
-  assert.deepEqual([mesh.geometry, mesh.material, trees.geometry.attributes.editFade], [g, own, undefined]);
+  assert.deepEqual([mesh.geometry, mesh.material, trees.geometry.attributes.editPaint], [g, own, undefined]);
   // A picture that comes later than the edit.
   const later = new THREE.Texture();
   mesh.material.map = later;
   show(copies[0].asset, BLUE);
-  near(shown(mesh).fade.getY(0), 4, "a guess until then");
+  near(shown(mesh).paint.getW(0), 4, "a guess until then");
   later.image = map.image; later.colorSpace = map.colorSpace; later.needsUpdate = true;
   begin(BLUE);
-  near(shown(mesh).fade.getY(0), 1 / light, "the picture's own light", 0.02);
+  near(shown(mesh).paint.getW(0), 1 / light, "the picture's own light", 0.02);
+});
+
+test("numbers of the game's own in the place of colours stay, and a file's old paint is a tint", async () => {
+  const { scene, root, mesh } = await game("rock"), g = mesh.geometry, count = g.attributes.position.count, red = plan([{ op: "recolor", color: "#ff0000" }]), top = plan([{ op: "recolor", color: "#ff0000", where: "top" }]);
+  const map = new THREE.DataTexture(new Uint8Array(4).fill(128), 1, 1), sway = new THREE.BufferAttribute(Float32Array.from({ length: count * 3 }, (_, i) => i % 7), 3);
+  g.setAttribute("uv", new THREE.BufferAttribute(new Float32Array(count * 2), 2)); g.setAttribute("color", sway);
+  mesh.material.map = map; scene.add(root); draw(scene);
+  const { asset } = copies[0], worn = (steps: Step[]) => { let out: any; show(asset, steps); draw(scene, steps, () => { out = mesh.geometry; }); return out; };
+  assert.deepEqual([...worn(red).attributes.color.array], [...sway.array], "the grass sways as before");
+  assert.ok(worn(top).attributes.editPaint, "nothing reads them");
+  show(asset, []);
+  // Now the game's shader does. There is no other place for the colours of single corners.
+  mesh.material = mesh.material.clone(); mesh.material.onBeforeCompile = () => {}; draw(scene);
+  assert.throws(() => show(asset, top), /keeps other numbers where the colours of single places would go/);
+  assert.equal(worn(red).attributes.color.array[1], sway.array[1]);
+  show(asset, []);
+
+  // An object that was exported with its paint. No loader but the editor's knows of that.
+  const pictures = reader(), wood = dressed(bytesOf("rock"), { Rock: { color: checks([60, 100, 45], [40, 70, 30]) } }), was = loadModel(wood), file = saveModel(wood, was, evaluate(was, plan([{ op: "recolor", color: "#ff0000" }])).model);
+  try {
+    const loading = game("rock", undefined, file); while (!pictures.waiting.length) await new Promise(r => setTimeout(r)); await pictures.open(); await loading;
+    assert.deepEqual([loadModel(file), copies[0].asset.model()].map(m => m.parts.some((p: any) => p.paint)), [true, false]);
+  } finally { pictures.end(); }
 });
 
 test("a shader that the game has changed goes on hearing from it, in both of its materials", async () => {
@@ -957,7 +980,7 @@ test("paint on a new picture takes the place of its hue, not of the old one's", 
     const steps = replaced(elsewhere(bytesOf("rock")), wood);
     saved = applyPlan(steps, { add: [{ op: "recolor", color: "#2040e0", where: "top" }] }, source.parts.map(p => p.name)); show(asset, saved);
     await pictures.open(); draw(scene);
-    draw(scene, saved, () => assert.ok(mesh.geometry.attributes.editFade && mesh.material.map && mesh.material.colorNode, "the shader reads how much of the hue gives way"));
+    draw(scene, saved, () => assert.ok(mesh.geometry.attributes.editPaint && mesh.material.map && mesh.material.colorNode, "the shader reads what is paint"));
   } finally { pictures.end(); }
 });
 
@@ -1233,7 +1256,7 @@ test("a picture or colours that the game sets after the edit give way to its pai
   draw(scene);
   tracker.adoptMade(trees, () => saveMesh(trees));
   for (const { asset } of copies) show(asset, BLUE);
-  const fades = () => { let out: any; draw(scene, BLUE, () => { out = [mesh, trees].map(o => [!!o.geometry.attributes.editFade, !!o.material.colorNode?.isNode]); }); return out; };
+  const fades = () => { let out: any; draw(scene, BLUE, () => { out = [mesh, trees].map(o => [!!o.geometry.attributes.editPaint, !!o.material.colorNode?.isNode]); }); return out; };
   assert.deepEqual(fades(), [[false, false], [false, false]]);
   mesh.geometry.attributes.uv ?? mesh.geometry.setAttribute("uv", new THREE.BufferAttribute(new Float32Array(mesh.geometry.attributes.position.count * 2), 2));
   mesh.material.map = new THREE.DataTexture(new Uint8Array(64).fill(90), 4, 4);

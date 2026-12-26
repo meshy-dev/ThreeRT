@@ -102,7 +102,7 @@ export class FreeCamera {
       const { matrixAutoUpdate } = o;
       o.updateWorldMatrix(true, false);
       const was = o.matrix.clone(), stands = o.matrixWorld.clone();
-      if (sky.has(o)) stands.premultiply(new THREE.Matrix4().makeTranslation(way));
+      if (sky.has(o)) stands.premultiply(new THREE.Matrix4().setPosition(way));
       o.matrixAutoUpdate = false;
       o.matrix.copy(o.parent === camera ? world : o.parent?.matrixWorld ?? new THREE.Matrix4()).invert().multiply(stands);
       o.matrixWorldNeedsUpdate = true;

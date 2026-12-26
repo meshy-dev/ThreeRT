@@ -5,9 +5,10 @@ import type { Clock } from "./clock.ts";
 import { frames, throughRender } from "./frames.ts";
 import { FreeCamera, type Input, type Stood } from "./free.ts";
 import { sphereOf } from "./measure.ts";
+import { isGL, tooOld } from "./older.ts";
+import { converts, turnsBy } from "./output.ts";
 
 type Renderer = THREE.WebGPURenderer & Record<string, any>;
-const isGL = (r: object) => !!(r as Renderer).isWebGLRenderer;
 /** A call that drew something, with all that has to be put back before it is repeated. */
 interface Draw {
   renderer: Renderer; call(): void; state: RendererState; casts: Cast[]; eyes: Eye[];
@@ -25,12 +26,14 @@ interface Draw {
   wipes?: THREE.Vector4;
 }
 /** One scene in one picture. */
-interface Shot { renderer: Renderer; scene: THREE.Scene; eye: Eye; cast: Cast; target?: THREE.RenderTarget }
+interface Shot { renderer: Renderer; state: RendererState; scene: THREE.Scene; eye: Eye; cast: Cast; target?: THREE.RenderTarget }
 export interface View {
   renderer: Renderer; scene: THREE.Scene; /** As it stood then, on its own. */ camera: THREE.Camera;
   /** Where on the canvas, as shares of its size. Missing: into a texture. */
   area?: THREE.Vector4;
   target?: THREE.RenderTarget;
+  /** Its colours are shown as the numbers they are: nothing turns them into those of a screen. */
+  plain?: boolean;
   /** The game's own camera, and where it stood. */
   own?: Stood;
   /** What was switched on in that picture, the materials in it, and where all stood. Missing: as they are now. */
@@ -39,7 +42,8 @@ export interface View {
   hidden?: THREE.Vector4[];
 }
 
-const FLAGS = ["autoClear", "autoClearColor", "autoClearDepth", "autoClearStencil", "toneMapping", "toneMappingExposure", "outputColorSpace", "opaque", "transparent", "localClippingEnabled", "clippingPlanes", "sortObjects"] as const;
+/** The output has had another name since r152. three.js then prints a warning whenever the old one is read. */
+const FLAGS = ["autoClear", "autoClearColor", "autoClearDepth", "autoClearStencil", "toneMapping", "toneMappingExposure", Number.parseInt(THREE.REVISION) < 152 ? "outputEncoding" : "outputColorSpace", "opaque", "transparent", "localClippingEnabled", "clippingPlanes", "sortObjects"] as const;
 const SETTING = ["overrideMaterial", "background", "environment", "fog", "backgroundNode", "environmentNode", "fogNode", "backgroundIntensity", "environmentIntensity", "backgroundBlurriness"] as const;
 const FOG = ["near", "far", "density"] as const;
 
@@ -47,6 +51,8 @@ const FOG = ["near", "far", "density"] as const;
 class RendererState {
   readonly target: THREE.RenderTarget | null;
   readonly scene?: THREE.Scene & Record<string, any>;
+  /** Whether it turned colours into those of a screen then. */
+  readonly converts: boolean;
   private readonly renderer: Renderer;
   private readonly face: number;
   private readonly mip: number;
@@ -66,6 +72,7 @@ class RendererState {
     this.renderer = renderer;
     this.scene = scene;
     this.target = renderer.getRenderTarget();
+    this.converts = converts(renderer, this.target);
     this.face = renderer.getActiveCubeFace(); this.mip = renderer.getActiveMipmapLevel();
     this.flags = FLAGS.map(f => renderer[f]);
     this.port = renderer.getViewport(new THREE.Vector4()); this.cut = renderer.getScissor(new THREE.Vector4()); this.cuts = renderer.getScissorTest();
@@ -167,8 +174,7 @@ class Eye {
   /** A camera of its own that stands there. */
   still(size: THREE.Vector2): THREE.Camera {
     const { camera } = this;
-    if (!camera.isPerspectiveCamera && !camera.isOrthographicCamera) return camera;
-    const out = new (camera.isOrthographicCamera ? THREE.OrthographicCamera : THREE.PerspectiveCamera)() as THREE.Camera & Record<string, any>, same = size.equals(this.size);
+    const out = new (camera.isOrthographicCamera ? THREE.OrthographicCamera : camera.isPerspectiveCamera ? THREE.PerspectiveCamera : THREE.Camera)() as THREE.Camera & Record<string, any>, same = size.equals(this.size);
     out.matrixAutoUpdate = false;
     for (const m of [out.matrix, out.matrixWorld]) m.fromArray(this.places[1]);
     out.matrixWorldInverse.copy(out.matrixWorld).invert();
@@ -241,7 +247,8 @@ class Cast {
   get only(): THREE.Mesh | undefined {
     if (this.shown.length > 4) return;
     const all = this.shown.filter(o => (o as THREE.Mesh).isMesh) as THREE.Mesh[];
-    return all.length === 1 && all[0].geometry.attributes.position?.count <= 64 ? all[0] : undefined;
+    // A shader can make its corners from their numbers alone.
+    return all.length === 1 && (all[0].geometry.attributes.position?.count ?? all[0].geometry.drawRange.count) <= 64 ? all[0] : undefined;
   }
 
   /** Puts the objects back where they were, and the lights to what they gave. Returns what takes it back. `world`: for
@@ -334,9 +341,20 @@ function settle(camera: THREE.Camera) {
   camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
 }
 
+const PLAIN = new THREE.Matrix4();
+/** A camera that projects nothing. Steps of post-processing and displays on the screen are drawn with one. */
+export const isBare = (c: THREE.Camera): boolean => !(c as THREE.PerspectiveCamera).isPerspectiveCamera && !(c as THREE.OrthographicCamera).isOrthographicCamera && c.projectionMatrix.equals(PLAIN);
+
+/** Whether a shader puts a surface somewhere by itself, whatever its object's place is. */
+export const placesItself = (m: any): boolean => !!m?.vertexNode || !!m?.isShaderMaterial && !/\bmodel(View)?Matrix\b|<project_vertex>/.test(m.vertexShader);
+
 /** Whether a surface covers all of a camera's picture: a page to show something on, and not a thing in the world. */
 export function fills(mesh: THREE.Mesh, camera: THREE.Camera): boolean {
-  const { min, max } = new THREE.Box3().setFromBufferAttribute(mesh.geometry.attributes.position as THREE.BufferAttribute), seen = new THREE.Box2();
+  const { position } = mesh.geometry.attributes;
+  if (!position) return placesItself(mesh.material);
+  const { min, max } = new THREE.Box3().setFromBufferAttribute(position as THREE.BufferAttribute), seen = new THREE.Box2();
+  // Such a shader makes a page of a surface of 1 by 1 or more. A smaller one is a bar or a cross on the screen.
+  if (isBare(camera) && placesItself(mesh.material) && max.x - min.x > 0.99 && max.y - min.y > 0.99) return true;
   for (let i = 0; i < 8; i++) {
     const p = new THREE.Vector3(i & 1 ? max.x : min.x, i & 2 ? max.y : min.y, i & 4 ? max.z : min.z).applyMatrix4(mesh.matrixWorld).project(camera);
     seen.expandByPoint(new THREE.Vector2(p.x, p.y));
@@ -369,14 +387,24 @@ class Page {
   readonly reads: THREE.Texture[] = [];
   /** It leaves nothing of what was there. */
   readonly solid: boolean;
+  private readonly material: THREE.Material & Record<string, any>;
+  private known?: boolean | "renderer";
   private readonly held: { on: any; name: string; value: any; copy?: any }[] = [];
 
   constructor(mesh: THREE.Mesh) {
     const material = (Array.isArray(mesh.material) ? mesh.material[0] : mesh.material) as THREE.Material & Record<string, any>;
     this.solid = !material.transparent && !material.alphaTest && !material.alphaHash && material.colorWrite && (material.blending === THREE.NormalBlending || material.blending === THREE.NoBlending);
+    this.material = material;
     for (const node of inputsOf(material)) this.hold(node, "value");
     for (const u of Object.values(material.uniforms ?? {})) if (u) this.hold(u, "value");
     for (const name of Object.keys(material)) if (name === "opacity" || material[name]?.isTexture || material[name]?.isColor) this.hold(material, name);
+  }
+
+  /** Whether its shader turns colours into those of a screen, or leaves that to the renderer. Read only when somebody asks,
+   *  not in every frame of the game. */
+  get turns(): boolean | "renderer" {
+    const { material } = this;
+    return this.known ??= !material.isShaderMaterial || /<(encodings|colorspace)_fragment>|linearToOutputTexel/.test(material.fragmentShader) ? "renderer" : turnsBy(material as never);
   }
 
   private hold(on: any, name: string) {
@@ -444,12 +472,23 @@ export class Stage {
 
   /** The scenes of the last picture, in the order they were drawn. Those without an area went into a texture. */
   views(): View[] {
-    const { free } = this, view = ({ renderer, scene, eye, cast, target }: Shot, area?: THREE.Vector4): View => {
+    const { free } = this, last = this.picture(), all = [...this.older().flatMap(o => o.draws), ...last], canvas: View[] = [];
+    const plain = ({ renderer, state, target }: Shot): boolean => {
+      // Nobody can say what the steps of a WebGPURenderer do.
+      if (state.converts || target && !isGL(renderer)) return false;
+      if (!state.target) return true;
+      // The steps that it goes through on its way to the canvas. All of them, when none shows it: a mirror in the world.
+      const from: THREE.RenderTarget[] = [state.target], way = new Set<Draw>(), pages = all.filter(d => d.page && d.renderer === renderer);
+      for (const t of from) for (const d of pages) if (!way.has(d) && texturesOf(t).some(x => d.page!.reads.includes(x))) { way.add(d); if (d.state.target) from.push(d.state.target); }
+      const steps = [...way].some(d => !d.state.target) ? [...way] : pages;
+      return !(steps.length ? steps.some(d => d.page!.turns === true || d.page!.turns && d.state.converts) : converts(renderer));
+    };
+    const view = (shot: Shot, area?: THREE.Vector4): View => {
+      const { renderer, scene, eye, cast, target } = shot;
       const camera = eye.still(sizeOf(renderer));
       if (free?.is(eye) && camera !== eye.camera) free.place(camera);
-      return { renderer, scene, camera, own: eye, area, target, cast, hidden: [] };
+      return { renderer, scene, camera, own: eye, area, target, cast, hidden: [], ...(plain(shot) ? { plain: true } : {}) };
     };
-    const last = this.picture(), all = [...this.older().flatMap(o => o.draws), ...last], canvas: View[] = [];
     // A flat scene in a picture with a deep one is a display on top, whichever of the two its passes draw first.
     const order = ({ shots }: Draw) => {
       const flat = (s: Shot) => !!s.eye.camera.isOrthographicCamera && shots.some(o => o.scene !== s.scene && !o.eye.camera.isOrthographicCamera);
@@ -609,7 +648,7 @@ export class Stage {
     if (THREE.WebGPURenderer) this.watch(THREE.WebGPURenderer.prototype);
     // This one makes its functions anew for every renderer, and tells of itself when it is there.
     const bus = (globalThis as any).__THREE_DEVTOOLS__ as EventTarget | undefined;
-    bus?.addEventListener("observe", e => { const { detail } = e as CustomEvent; if (detail && isGL(detail)) this.watch(detail); });
+    bus?.addEventListener("observe", e => { const { detail } = e as CustomEvent; if (detail && isGL(detail) && !tooOld()) this.watch(detail); });
     for (const kind of [THREE.UniformNode, THREE.TextureNode] as unknown as ({ prototype: any } | undefined)[]) if (kind) {
       const { prototype } = kind, { generate } = prototype;
       // three.js counts the parameters: a node with one is written once, whatever it is asked for.
@@ -718,7 +757,7 @@ export class Stage {
     }
     if (!(root as THREE.Scene).isScene) return;
     // The steps of post-processing draw into textures of their own. The one that counts is where the last one draws to.
-    draw.shots.push({ renderer, scene: root as THREE.Scene, eye, cast, target: (pass && state.target || renderer.getRenderTarget()) ?? undefined });
+    draw.shots.push({ renderer, state, scene: root as THREE.Scene, eye, cast, target: (pass && state.target || renderer.getRenderTarget()) ?? undefined });
     this.onDraw(root as THREE.Scene);
   }
 

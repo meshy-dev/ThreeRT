@@ -8,7 +8,8 @@ import type { Place } from "../asset/plan.ts";
 import { sightOf } from "./answer.ts";
 import { cannotSave, saveMesh, titleOf, toBase64 } from "./made.ts";
 import type { Clicked } from "./messages.ts";
-import { fills, texturesOf, type View } from "./stage.ts";
+import { isGL, pointOf } from "./older.ts";
+import { fills, isBare, placesItself, texturesOf, type View } from "./stage.ts";
 import { stretches, type Swapper } from "./swap.ts";
 import { inScene, partId, type Asset, type Copy, type Tracker } from "./track.ts";
 
@@ -43,9 +44,20 @@ function upOf(toWorld: number[], loose: boolean): Vec3 {
 }
 
 /** A ray through a point of a camera's picture, from (0, 0) at the bottom left to (1, 1). It ends where the picture does. */
+/** Whether a camera looks along +z, as a bare one without a projection does. It sees the front of what faces the other way. */
+const isTurned = (c: THREE.Camera) => !hasLens(c) && c.projectionMatrix.determinant() > 0;
+const hasLens = (c: THREE.Camera) => (c as THREE.PerspectiveCamera).isPerspectiveCamera || (c as THREE.OrthographicCamera).isOrthographicCamera;
 function rayAt(camera: THREE.Camera, { x, y }: { x: number; y: number }): THREE.Raycaster {
   const ray = new THREE.Raycaster(), { near, far, isOrthographicCamera } = camera as THREE.OrthographicCamera;
   camera.updateMatrixWorld();
+  if (!hasLens(camera)) {
+    // A bare Camera, as full-screen steps often have. A game that gives it a projection may leave out the inverse.
+    const back = camera.projectionMatrix.clone().invert().premultiply(camera.matrixWorld);
+    const [from, to] = (isTurned(camera) ? [1, -1] : [-1, 1]).map(z => new THREE.Vector3(x * 2 - 1, y * 2 - 1, z).applyMatrix4(back));
+    ray.far = from.distanceTo(to);
+    ray.set(from, to.sub(from).normalize());
+    return ray;
+  }
   ray.setFromCamera(new THREE.Vector2(x * 2 - 1, y * 2 - 1), camera as THREE.PerspectiveCamera);
   if (isOrthographicCamera) { ray.ray.origin.addScaledVector(ray.ray.direction, near); ray.far = far - near; } else if (far > near) {
     const slant = ray.ray.direction.dot(new THREE.Vector3(0, 0, -1).transformDirection(camera.matrixWorld));
@@ -66,15 +78,17 @@ function placeOn(texture: THREE.Texture, hit: THREE.Intersection): THREE.Vector2
 
 /** The scene behind a surface: `at` is the point of its picture, counted from the bottom left. `place`: the clicked
  *  point of the picture that the surface is in, for shaders that look things up by the place on the screen. */
-function pictureOn(material: THREE.Material & Record<string, any>, hit: THREE.Intersection, views: View[], place?: THREE.Vector2): { view: View; at: THREE.Vector2 } | undefined {
+function pictureOn(material: THREE.Material & Record<string, any>, hit: THREE.Intersection, views: View[], camera: THREE.Camera, place?: THREE.Vector2): { view: View; at: THREE.Vector2 } | undefined {
   // The one drawn last is the one that is seen.
   const drawn = (t: any) => t?.isTexture && !t.isCubeTexture ? views.findLast(v => v.target && texturesOf(v.target).includes(t)) : undefined;
   for (const [name, node] of [["map", "colorNode"], ["emissiveMap", "emissiveNode"]]) {
     const texture = material[node] ? undefined : material[name], view = drawn(texture), at = view && placeOn(texture, hit);
     // The first row of a picture is its lowest in WebGL.
-    if (at) return { view: view!, at: new THREE.Vector2(at.x, view!.renderer.isWebGLRenderer ? at.y : 1 - at.y) };
+    if (at) return { view: view!, at: new THREE.Vector2(at.x, isGL(view!.renderer) ? at.y : 1 - at.y) };
   }
-  for (const u of Object.values(material.uniforms ?? {}) as ({ value?: unknown } | undefined)[]) { const view = drawn(u?.value); if (view && hit.uv) return { view, at: hit.uv.clone() }; }
+  // A triangle over the whole picture often has no place on a texture. Its shader goes by the place on the screen.
+  const on = isBare(camera) && placesItself(material) && place || (hit.uv ?? place);
+  for (const u of Object.values(material.uniforms ?? {}) as ({ value?: unknown } | undefined)[]) { const view = drawn(u?.value); if (view && on) return { view, at: on.clone() }; }
   const seen = new Set<unknown>();
   const look = (node: any): ReturnType<typeof pictureOn> => {
     // One channel by itself is a mask, a height or a depth, and no picture.
@@ -82,11 +96,11 @@ function pictureOn(material: THREE.Material & Record<string, any>, hit: THREE.In
     seen.add(node);
     if (!node.isTextureNode) { for (const c of node.getChildren()) { const found = look(c); if (found) return found; } return; }
     const view = drawn(node.value), by = node.uvNode;
-    if (!view || !hit.uv) return;
+    if (!view || !on) return;
     let flat = false;
     by?.traverse?.((n: any) => { flat ||= n === TSL.screenCoordinate; });
     if (flat) return place && { view, at: place };
-    const at = by ? hit.uv.clone() : placeOn(node.value, hit)!;
+    const at = by || !hit.uv ? on.clone() : placeOn(node.value, hit)!;
     // Sums on the place are most often there to turn the picture over, so that its first row is at the top.
     if (!by || by.type === "AttributeNode") at.y = 1 - at.y;
     return { view, at };
@@ -126,12 +140,22 @@ const isGlow = (m: THREE.MeshStandardMaterial & Record<string, any>, hit: THREE.
 /** Whether a surface is missing where it was hit, because the game cuts the object open. */
 function cutAway({ object, point }: THREE.Intersection, material: THREE.Material | undefined, renderer: View["renderer"]): boolean {
   const beyond = (p: THREE.Plane) => p.distanceToPoint(point) < 0, own = renderer?.localClippingEnabled && material?.clippingPlanes;
-  if (renderer?.isWebGLRenderer && (renderer.clippingPlanes?.some(beyond) || own && own.length && (material.clipIntersection ? own.every(beyond) : own.some(beyond)))) return true;
+  if (renderer && isGL(renderer) && (renderer.clippingPlanes?.some(beyond) || own && own.length && (material.clipIntersection ? own.every(beyond) : own.some(beyond)))) return true;
   for (let at: THREE.Object3D | null = object; at; at = at.parent) {
     const { isClippingGroup, enabled, clippingPlanes: planes, clipIntersection } = at as THREE.ClippingGroup;
     if (isClippingGroup && enabled && planes.length && (clipIntersection ? planes.every(beyond) : planes.some(beyond))) return true;
   }
   return false;
+}
+
+/** three.js's own test, from before the game runs. Libraries such as three-mesh-bvh put one in its place that knows no bones. */
+const testMesh = THREE.Mesh.prototype.raycast;
+
+const materialOf = (hit: THREE.Intersection) => { const own = (hit.object as THREE.Mesh).material; return (Array.isArray(own) ? own[hit.face?.materialIndex ?? 0] : own) as THREE.MeshStandardMaterial; };
+/** Whether three.js draws `a` after `b`. Of two surfaces in one plane, that one is seen. */
+function drawnLater(a: THREE.Intersection, b: THREE.Intersection, gl: boolean): boolean {
+  const m = materialOf(a), n = materialOf(b);
+  return (+!!m?.transparent - +!!n?.transparent || a.object.renderOrder - b.object.renderOrder || (gl && !m?.transparent ? m?.id - n?.id : 0) || a.object.id - b.object.id) > 0;
 }
 
 const NOTHING = "There is nothing here. Click an object.";
@@ -204,9 +228,10 @@ export class Picker {
     const { camera } = view, others = views.filter(v => v !== view), back = view.cast?.put();
     let hit: THREE.Intersection | undefined, material!: THREE.MeshStandardMaterial, behind: ReturnType<typeof pictureOn>;
     try {
-      const found = this.first(ray, view, overlay);
+      let found = this.first(ray, view, overlay);
+      if (!found && isBare(camera)) { found = this.first(rayAt(camera, { x: 0.5, y: 0.5 }), view, overlay); if (!found || !placesItself(found.material) || !fills(found.hit.object as THREE.Mesh, camera)) found = undefined; }
       if (found) ({ hit, material } = found);
-      if (found) behind = pictureOn(found.material, found.hit, others, at);
+      if (found) behind = pictureOn(found.material, found.hit, others, camera, at);
     } finally { back?.(); }
     if (!hit) return NOTHING;
     const mesh = hit.object as THREE.Mesh;
@@ -225,29 +250,38 @@ export class Picker {
       if (!o.visible) return;
       const mesh = o as THREE.SkinnedMesh;
       if ((mesh.isMesh || (o as unknown as THREE.Sprite).isSprite) && o.layers.test(ray.layers)) {
-        const { boundingBox, boundingSphere } = mesh, own = mesh.isSkinnedMesh || (o as THREE.InstancedMesh).isInstancedMesh;
-        // Kept from an earlier pose, these would hide the object from the ray. The game goes on with its own.
-        if (own) Object.assign(mesh, { boundingBox: null, boundingSphere: null });
+        // Kept from an earlier pose, these would hide the object from the ray. The game goes on with its own. A mesh with
+        // bones is tested whole, because r152 looks for its bounds in a wrong place.
+        const kept = [mesh, mesh.geometry].filter(on => on && "boundingSphere" in on).map(on => ({ on, boundingBox: on.boundingBox, boundingSphere: on.boundingSphere }));
+        const holder = mesh.isSkinnedMesh ? mesh.geometry : (o as THREE.InstancedMesh).isInstancedMesh && "boundingSphere" in o ? mesh : undefined;
+        if (holder) Object.assign(holder, { boundingBox: null, boundingSphere: mesh.isSkinnedMesh ? new THREE.Sphere(new THREE.Vector3(), Infinity) : null });
         // Games switch off an object's own test so that their aim passes it. It can be seen all the same.
-        try { (Object.hasOwn(o, "raycast") ? Object.getPrototypeOf(o) as THREE.Object3D : o).raycast.call(o, ray, hits); } finally {
-          if (own) Object.assign(mesh, { boundingBox, boundingSphere });
+        const { raycast } = Object.hasOwn(o, "raycast") ? Object.getPrototypeOf(o) as THREE.Object3D : o;
+        try { (mesh.isSkinnedMesh && raycast === THREE.SkinnedMesh.prototype.raycast ? testMesh : raycast).call(o as THREE.Mesh, ray, hits); } finally {
+          // A shape that had none gets none: the game may fill it in later, and three.js would trust the old ones.
+          for (const { on, boundingBox, boundingSphere } of kept) {
+            if (on.boundingBox !== boundingBox) on.boundingBox = boundingBox;
+            if (on.boundingSphere !== boundingSphere) on.boundingSphere = boundingSphere;
+          }
         }
       }
       for (const c of o.children) walk(c);
     })(scene);
     let front: { hit: THREE.Intersection; material: THREE.MeshStandardMaterial } | undefined, glow: typeof front;
-    for (const hit of hits.sort((a, b) => a.distance - b.distance)) {
+    // What a turned camera shows in front is what its ray gets to last.
+    const sign = isTurned(camera) ? -1 : 1;
+    for (const hit of hits.sort((a, b) => sign * (a.distance - b.distance))) {
       if (this.through?.(hit.object, hit.instanceId)) continue;
-      const own = (hit.object as THREE.Mesh).material, material = (Array.isArray(own) ? own[hit.face?.materialIndex ?? 0] : own) as THREE.MeshStandardMaterial;
+      const material = materialOf(hit), level = front && Math.abs(hit.distance - front.hit.distance) <= 1e-6 * hit.distance;
       // Behind something that is solid, only what is drawn over everything can be seen.
-      if (front && (material?.depthTest !== false || hit.object.renderOrder < front.hit.object.renderOrder || front.material.transparent && !material.transparent)) continue;
+      if (front && (level ? !drawnLater(hit, front.hit, !!renderer && isGL(renderer)) : material?.depthTest !== false || hit.object.renderOrder < front.hit.object.renderOrder || front.material.transparent && !material.transparent)) continue;
       if (cutAway(hit, material, renderer) || letsThrough(material, hit, overlay)) continue;
       if (isGlow(material, hit)) glow ??= { hit, material }; else front = { hit, material };
     }
     return front && !isSky(front.material) ? front : glow ?? front;
   }
 
-  private describe(hit: THREE.Intersection, { camera, scene }: View): Picked | string {
+  private describe(hit: THREE.Intersection, { camera, scene, plain: bare }: View): Picked | string {
     const mesh = hit.object as THREE.Mesh;
     if ((hit.object as THREE.Sprite).isSprite) return `${mesh.name || mesh.parent?.name || "sprite"} can't be edited: it is a flat picture that always faces the camera.`;
     let tag = this.tracker.tag(mesh), made: string | undefined;
@@ -273,7 +307,7 @@ export class Picker {
 
     // The hit on the resting surface, also when bones have moved it.
     const p = mesh.geometry.attributes.position, { a, b, c } = hit.face!, corner = (i: number) => new THREE.Vector3().fromBufferAttribute(p, i);
-    const posed = [a, b, c].map(i => mesh.getVertexPosition(i, new THREE.Vector3())), local = hit.point.clone().applyMatrix4(stands.clone().invert());
+    const posed = [a, b, c].map(i => pointOf(mesh, i, new THREE.Vector3())), local = hit.point.clone().applyMatrix4(stands.clone().invert());
     const share = THREE.Triangle.getBarycoord(local, posed[0], posed[1], posed[2], new THREE.Vector3()) ?? new THREE.Vector3(1, 0, 0);
     const rest = corner(a).multiplyScalar(share.x).addScaledVector(corner(b), share.y).addScaledVector(corner(c), share.z);
     const fit = this.swapper.fit(mesh, part)!, plain = multiply(part.toAsset, fit.clone().invert().elements), toAsset = stretches.has(mesh.geometry) ? multiply(stretches.get(mesh.geometry)!.asset, plain) : plain;
@@ -297,7 +331,7 @@ export class Picker {
       const m = ref.deref();
       if (!m || (within && !within.includes(other))) continue;
       const position = m.geometry.attributes.position, step = Math.max(1, Math.floor(position.count / 3000));
-      for (let i = 0; i < position.count; i += step) bounds.expandByPoint(m.getVertexPosition(i, v).applyMatrix4(m === mesh ? stands : m.matrixWorld));
+      for (let i = 0; i < position.count; i += step) bounds.expandByPoint(pointOf(m, i, v).applyMatrix4(m === mesh ? stands : m.matrixWorld));
     }
     const size = bounds.getSize(new THREE.Vector3()), height = (hit.point.y - bounds.min.y) / (size.y || 1);
     const world = hit.face!.normal.clone().applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(stands));
@@ -305,7 +339,7 @@ export class Picker {
     return {
       scene, asset, copy: copy!, mesh, made, point: hit.point.clone(), ...(many && many.count > 1 ? { nth: hit.instanceId } : {}),
       place: { up, ups, at: at.map(round) as Vec3, facing: normalize([flat.x, flat.y, flat.z]).map(round) as Vec3, right: direction(right).map(round) as Vec3, away: direction(away).map(round) as Vec3,
-        seed: 1 + (copy!.n - 1) * 37, ...(within ? { within } : {}) },
+        seed: 1 + (copy!.n - 1) * 37, ...(within ? { within } : {}), plain: !!bare },
       clicked: { part: part.name, height: Math.round(Math.min(1, Math.max(0, height)) * 100) / 100, facing: world.y > 0.6 ? "top" : world.y < -0.6 ? "bottom" : "side",
         size: size.toArray().map(s => Math.round(s * 100) / 100) as Vec3, textured: !!material.map, animated: skinned, copy: copy!.id, copies: copies.length, ...(many && many.count > 1 ? { together: many.count } : {}) },
     };

@@ -1,7 +1,8 @@
 // Draws one GLB file on a plain ground and saves a picture: `threert edit preview`, and the before-and-after pictures.
 import * as THREE from "three/webgpu";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
-import { FADE, PICTURE, fadeIn, pictureGain } from "../game/fade.ts";
+import { covering } from "../asset/model.ts";
+import { PAINT, PICTURE, fadeIn, pictureGain } from "../game/fade.ts";
 import { Link } from "../game/link.ts";
 
 type Vec = [number, number, number];
@@ -32,11 +33,12 @@ let shown: THREE.Object3D | undefined, busy: { ask: Show; left: number; frame?: 
 
 /** Has new paint take the place of a picture's hues, as it does in the game. */
 function repaint(mesh: THREE.Mesh) {
-  const { geometry: g } = mesh, base = mesh.material as THREE.MeshStandardMaterial, saved = g.getAttribute("_fade"), uv = g.getAttribute(base.map?.channel ? `uv${base.map.channel}` : "uv");
+  const { geometry: g } = mesh, base = mesh.material as THREE.MeshStandardMaterial, saved = g.getAttribute("_paint"), uv = g.getAttribute(base.map?.channel ? `uv${base.map.channel}` : "uv"), color = g.getAttribute("color");
   if (!saved || !uv || !base.map) return;
-  const fade = Float32Array.from({ length: saved.count }, (_, i) => saved.getX(i)), { gain } = pictureGain(base.map, Float32Array.from({ length: uv.count * 2 }, (_, i) => uv.getComponent(i >> 1, i & 1)), fade), look = new THREE.MeshStandardNodeMaterial();
+  const list = (a: THREE.BufferAttribute | THREE.InterleavedBufferAttribute, size: number) => Float32Array.from({ length: a.count * size }, (_, i) => a.getComponent(i / size | 0, i % size));
+  const paint = list(saved, 3), { gain } = pictureGain(base.map, list(uv, 2), covering(paint, color && list(color, 4))), look = new THREE.MeshStandardNodeMaterial();
   for (const name in base) if (!/^(id|uuid|type|version)$/.test(name)) (look as any)[name] = (base as any)[name];
-  g.setAttribute(FADE, new THREE.BufferAttribute(Float32Array.from({ length: fade.length * 3 }, (_, i) => i % 3 ? i % 3 === 1 ? gain : 1 : fade[i / 3]), 3));
+  g.setAttribute(PAINT, new THREE.BufferAttribute(Float32Array.from({ length: saved.count * 4 }, (_, i) => i % 4 === 3 ? gain : paint[(i >> 2) * 3 + i % 4]), 4));
   fadeIn(look, base, PICTURE);
   mesh.material = look;
 }

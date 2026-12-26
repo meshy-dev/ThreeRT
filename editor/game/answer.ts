@@ -2,7 +2,7 @@
 // to that. The question stays open while the player looks around, plays on or pauses again.
 import * as THREE from "three/webgpu";
 import type { Ask, Reply } from "../asset/asks.ts";
-import { linearToHex, type Vec3 } from "../asset/model.ts";
+import { linearToHex, plainToHex, type Vec3 } from "../asset/model.ts";
 import { OBJECT, nameOf, turnedTo, wayOf, type Place, type Step, type Thing } from "../asset/plan.ts";
 import { titleOf } from "./made.ts";
 import type { Clicked } from "./messages.ts";
@@ -55,7 +55,7 @@ export class Answers {
   private readonly picker: Picker;
   private readonly placer: Placer;
   /** How a mesh looks, in the words of the description. */
-  private readonly look: (mesh: THREE.Mesh) => Partial<NonNullable<Reply["object"]>>;
+  private readonly look: (mesh: THREE.Mesh, plain?: boolean) => Partial<NonNullable<Reply["object"]>>;
   constructor(tracker: Tracker, picker: Picker, placer: Placer, look: Answers["look"]) { this.tracker = tracker; this.picker = picker; this.placer = placer; this.look = look; }
 
   /** What can move, by the names that it has in the note, as it stands now. `was`: at the note. */
@@ -101,11 +101,11 @@ export class Answers {
     return { on: this.nameOf(mesh), facing: facing.y > 0.5 ? "up" : facing.y < -0.5 ? "down" : "side", from: this.way(open, from), ...(keeps ? { keeps } : {}), moves };
   }
 
-  private other(open: Open, rungs: ReturnType<Answers["rungs"]>, main: Rung, { mesh, nth }: Under): Reply["object"] {
+  private other(open: Open, rungs: ReturnType<Answers["rungs"]>, main: Rung, { mesh, nth, view }: Under): Reply["object"] {
     const its = ladder(mesh, "", nth, this.tracker).find(r => r.name === OBJECT)!, { right, away } = open.sight, beside: Record<string, Record<string, Vec3>> = {};
     for (const r of rungs) for (const [side, way] of Object.entries(waysBeside(r.extent, its.extent.box, new THREE.Vector3(...right), new THREE.Vector3(...away)))) (beside[side] ??= {})[r.name] = asThen(r, way);
     const off = its.extent.box.getCenter(new THREE.Vector3()).sub(main.extent.box.getCenter(new THREE.Vector3())).toArray() as Vec3;
-    return { name: this.nameOf(mesh), size: sizeOf(its.extent), from: this.way(open, off), ...this.look(mesh), beside };
+    return { name: this.nameOf(mesh), size: sizeOf(its.extent), from: this.way(open, off), ...this.look(mesh, view.plain), beside };
   }
 
   private nameOf(mesh: THREE.Mesh) { return this.tracker.tag(mesh)?.asset.name ?? titleOf(mesh); }
@@ -116,9 +116,9 @@ const through = ({ stands }: Rung): Through => (o, n) => stands.some(s => s.mesh
 /** A way in the world as it was at the note: what the object hangs in may have turned since. */
 const asThen = ({ thing, was }: Rung & { was: Thing }, way: Vec3) => round(turnedTo(way, thing.frame, was.frame));
 
-/** How a mesh looks by its material alone. */
-export function plainLook(m: THREE.MeshStandardMaterial): Partial<NonNullable<Reply["object"]>> {
-  const hex = (c: THREE.Color) => linearToHex([c.r, c.g, c.b]);
+/** How a mesh looks by its material alone. `plain`: the game shows its colours as the numbers they are. */
+export function plainLook(m: THREE.MeshStandardMaterial, plain = false): Partial<NonNullable<Reply["object"]>> {
+  const hex = (c: THREE.Color) => (plain ? plainToHex : linearToHex)([c.r, c.g, c.b]);
   return { ...(m.color ? { color: hex(m.color) } : {}), ...(m.roughness === undefined ? {} : { shine: cm(1 - m.roughness), metal: cm(m.metalness) }),
     ...(m.emissive && m.emissiveIntensity > 0 && m.emissive.r + m.emissive.g + m.emissive.b > 0 ? { glow: hex(m.emissive) } : {}), ...(m.map ? { textured: true } : {}) };
 }

@@ -9,6 +9,7 @@ import { addParts } from "../asset/parts.ts";
 import type { Step } from "../asset/plan.ts";
 import { frames, throughRender } from "../game/frames.ts";
 import { fromBase64 } from "../game/made.ts";
+import { isGL } from "../game/older.ts";
 import { Colliders } from "../game/physics.ts";
 import { Placer } from "../game/place.ts";
 import { Swapper } from "../game/swap.ts";
@@ -56,7 +57,7 @@ export function start({ assets, parts = {}, physics = [], site }: { assets: Save
   }), undress = () => swapper.undress();
   // A page has the renderers of three/webgpu, or WebGLRenderer, whose render() is made anew for every one of them.
   for (const target of [THREE.WebGPURenderer?.prototype, THREE.RenderPipeline?.prototype]) if (target) onRender(target, dress, undress);
-  globalThis.__THREE_DEVTOOLS__!.addEventListener("observe", e => { const { detail } = e as CustomEvent; if (detail?.isWebGLRenderer) onRender(detail, dress, undress); });
+  globalThis.__THREE_DEVTOOLS__!.addEventListener("observe", e => { const { detail } = e as CustomEvent; if (detail && isGL(detail)) onRender(detail, dress, undress); });
 
   // Asked for before the game asks for its first frame, so every frame starts here.
   const frame = () => {

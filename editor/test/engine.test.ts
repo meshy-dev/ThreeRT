@@ -1,10 +1,11 @@
 // The edit engine on the sample game's files: what an edit may change in a GLB, and what a plan may ask for.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { describe } from "../asset/describe.ts";
 import { GlbWriter, readGLB, writeGLB, type Glb } from "../asset/glb.ts";
-import { Body, loadModel, saveModel, type Model } from "../asset/model.ts";
+import { Body, covering, loadModel, saveModel, type Model } from "../asset/model.ts";
 import { OPERATIONS } from "../asset/ops.ts";
-import { applyPlan, evaluate, PLANNED, PlanError, slidersFor, type Place, type Plan, type Step } from "../asset/plan.ts";
+import { applyPlan, evaluate, PLANNED, PlanError, plainIn, slidersFor, variant, type Place, type Plan, type Step } from "../asset/plan.ts";
 import { bytesOf, click, NAMES, partsOf, raw, run } from "./samples.ts";
 
 test("an edited file keeps everything the edit does not mention", () => {
@@ -430,22 +431,58 @@ test("every part has a name of its own, and the exact name wins", () => {
   }
 });
 
+test("in a game that shows its numbers as they are, colours go in and come out like that", () => {
+  const source = loadModel(bytesOf("crate")), parts = partsOf(source), glow: Plan["add"] = [{ op: "recolor", color: "#804020" }, { op: "glow", color: "#ff8000", strength: 1 }];
+  const looks = (steps: Step[]) => evaluate(source, steps).model.parts[0].look, plain = applyPlan([], { add: glow }, parts, { plain: true });
+  for (const [i, v] of [128, 64, 32].entries()) near(looks(plain).color[i], v / 255, 1e-6, "the colour");
+  for (const [i, v] of [255, 128, 0].entries()) near(looks(plain).emissive[i], v / 255, 1e-6, "the light");
+  near(looks(applyPlan([], { add: glow }, parts, {})).color[0], 0.2158605, 1e-6, "elsewhere it is made linear");
+  // The command line, which doesn't see the game, goes by the steps that are there.
+  assert.ok(applyPlan(plain, { add: [{ op: "cover", with: "snow" }] }, parts, {}).every(s => s.plain));
+  assert.notEqual(variant(plain), variant(applyPlan([], { add: glow }, parts, {})));
+  // Its author can change that later. A new colour goes by what the game does now, and the command line by the newest one.
+  const turned = applyPlan(plain, { change: [{ step: "recolor1", color: "#2040a0" }] }, parts, { plain: false }), more = applyPlan(plain, { add: [{ op: "recolor", color: "#804020" }] }, parts, { plain: false });
+  assert.deepEqual([turned, applyPlan(turned, { change: [{ step: "recolor1", amount: 0.5 }] }, parts, { plain: true }), more].map(list => list.map(s => !!s.plain)), [[false, true], [false, true], [true, true, false]]);
+  assert.deepEqual([plain, turned, more, []].map(plainIn), [true, true, false, false]);
+  const said = (place: Place) => describe({ name: "crate", source, steps: plain, place });
+  assert.match(said({ plain: true }), /#804020/);
+  assert.match(said({}), /#bc8963/);
+});
+
+test("paint on a picture stays paint in later steps", () => {
+  const glb = readGLB(bytesOf("crate"));
+  for (const m of glb.json.materials!) { (m.pbrMetallicRoughness ??= {}).baseColorTexture = { index: 0 }; m.pbrMetallicRoughness.baseColorFactor = [1, 1, 1, 1]; }
+  const source = loadModel(writeGLB(glb)), list = (steps: Plan["add"], from = source) => evaluate(from, applyPlan([], { add: steps }, partsOf(from), {})).model.parts[0];
+  /** The share of each channel at the first corner that is the picture's own hue, and the paint there. */
+  const none = [0, 0, 0], left = ({ paint, color, look }: Model["parts"][number]) => [0, 1, 2].map(k => +(look.color[k] * ((color ? color[k] : 1) - paint![k])).toFixed(6)), over = ({ paint, look }: Model["parts"][number]) => [0, 1, 2].map(k => look.color[k] * paint![k]);
+  for (const color of ["#ff0000", "#0000ff", "#000000"]) for (const change of [{ op: "shade", lightness: 0.5 }, { op: "shade", colorfulness: -1 }]) {
+    const p = list([{ op: "recolor", color }, change]);
+    assert.deepEqual(left(p), none, `${color}, ${JSON.stringify(change)}`);
+    const bare = list([{ op: "recolor", color }, change], loadModel(bytesOf("crate")));
+    over(p).forEach((v, k) => near(v, bare.look.color[k] * (bare.color?.[k] ?? 1), 1e-6, "as on an object without a picture"));
+  }
+  // A material that is lighter than white, as things that shine by themselves often are.
+  const bright: Model = { ...source, parts: source.parts.map(p => ({ ...p, look: { ...p.look, color: [1.5, 1.5, 1.5] as [number, number, number] } })) };
+  near(over(list([{ op: "recolor", color: "#ff0000", amount: 0.5 }], bright))[0], 0.5, 1e-6, "half of the paint is there");
+});
+
 test("a new colour says where a picture's own hue gives way to it", () => {
   const glb = readGLB(bytesOf("crate"));
   for (const m of glb.json.materials!) (m.pbrMetallicRoughness ??= {}).baseColorTexture = { index: 0 };
   const source = writeGLB(glb), edited = (add: Plan["add"]) => { const before = loadModel(source); return { before, after: evaluate(before, applyPlan([], { add }, partsOf(before), {})).model }; };
-  const shares = (m: Model) => m.parts.map(p => p.fade ? [Math.min(...p.fade), Math.max(...p.fade)] : undefined);
+  const shares = (m: Model) => m.parts.map(p => { const all = p.paint && covering(p.paint, p.color); return all && [Math.min(...all), Math.max(...all)]; });
   assert.ok(shares(edited([{ op: "shade", lightness: -0.4 }]).after).every(f => !f), "a darker picture keeps its hue");
-  assert.ok(shares(edited([{ op: "recolor", color: "#0000ff", amount: 0.5 }]).after).every(f => f![0] === 0.5 && f![1] === 0.5));
+  // Half blue: half of the paint, and the other half of the colour goes on tinting the picture.
+  for (const { paint, look } of edited([{ op: "recolor", color: "#0000ff", amount: 0.5 }]).after.parts) for (const [i, v] of paint!.entries()) near(v * look.color[i % 3], i % 3 === 2 ? 0.5 : 0, 1e-6, "half");
   // Also where snow makes new points, there is a value for each of them, and what lies clear of it keeps the picture.
   const { before, after } = edited([{ op: "cover", with: "snow", amount: 0.5 }, { op: "recolor", part: "Lid", color: "#0000ff" }]);
-  assert.ok(after.parts.every(p => p.fade!.length === p.position.length / 3));
+  assert.ok(after.parts.every(p => p.paint!.length === p.position.length));
   assert.deepEqual(shares(after)[after.parts.findIndex(p => p.name === "Lid")], [1, 1]);
   assert.ok(shares(after).some(f => f![0] === 0 && f![1] > 0.9));
   // The file has it too, and only for a picture.
-  assert.deepEqual(loadModel(saveModel(source, before, after, {})).parts.map(p => p.fade), after.parts.map(p => p.fade));
+  assert.deepEqual(loadModel(saveModel(source, before, after, {})).parts.map(p => p.paint), after.parts.map(p => p.paint));
   const plain = loadModel(bytesOf("crate")), blue = evaluate(plain, applyPlan([], { add: [{ op: "recolor", color: "#0000ff" }] }, partsOf(plain), {})).model;
-  assert.ok(loadModel(saveModel(bytesOf("crate"), plain, blue, {})).parts.every(p => !p.fade));
+  assert.ok(loadModel(saveModel(bytesOf("crate"), plain, blue, {})).parts.every(p => !p.paint));
 });
 
 test("an edit goes onto a shape in other colours without being worked out again, and comes out the same", () => {

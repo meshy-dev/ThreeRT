@@ -379,12 +379,12 @@ test("a thin wall far away is the same, and a small thing far away that has grow
 });
 
 test("paint and how far it covers a picture are taken over together", () => {
-  const w = dressed(crate, { Lid: { color: checks([200, 160, 90], [120, 80, 30]) } }), higher = (keep: boolean) => (out: Uint8Array) => rewritten(out, p => p.name === "Lid" ? { position: p.position.map((v, i) => i % 3 === 1 ? v * 1.5 : v), ...(keep ? {} : { fade: undefined }) } : {});
+  const w = dressed(crate, { Lid: { color: checks([200, 160, 90], [120, 80, 30]) } }), higher = (keep: boolean) => (out: Uint8Array) => rewritten(out, p => p.name === "Lid" ? { position: p.position.map((v, i) => i % 3 === 1 ? v * 1.5 : v), ...(keep ? {} : { paint: undefined }) } : {});
   for (const add of [[{ op: "recolor", color: "#1030e0", part: "Lid" }], [{ op: "recolor", color: "#1030e0", part: "Lid", where: "top" }]]) for (const keep of [true, false]) {
     const { now, model, set } = taken(w, higher(keep), { add }), [was, is, off] = [now, model, set({ amount: 0 })].map(m => part(m, "Lid"));
-    assert.ok(was.fade);
-    assert.deepEqual([paints(is), is.fade && Math.max(...is.fade)], [paints(was), Math.max(...was.fade!)]);
-    assert.deepEqual([off.fade, off.look.color], [undefined, part(loadModel(w), "Lid").look.color], "the picture alone again");
+    assert.ok(was.paint);
+    assert.deepEqual([paints(is), is.paint && Math.max(...is.paint)], [paints(was), Math.max(...was.paint!)]);
+    assert.deepEqual([off.paint, off.look.color], [undefined, part(loadModel(w), "Lid").look.color], "the picture alone again");
   }
 });
 

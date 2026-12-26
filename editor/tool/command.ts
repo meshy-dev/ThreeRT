@@ -106,7 +106,7 @@ export async function edit(args: Args) {
 
   switch (command) {
     case "show": {
-      const now = store.get(key), { model } = store.source(key), at = place(), facts = partFacts(model, at.up), lost: string[] = [];
+      const now = store.get(key), { model } = store.source(key), at = place(), facts = partFacts(model, at.up, at.plain), lost: string[] = [];
       store.parts(now.steps, lost);
       say({ key, version: now.version, size: facts.size, parts: facts.parts, copies: now.copies, steps: now.steps, sliders: now.sliders, skipped: model.skipped, ...(lost.length ? { lost } : {}) },
         [describe({ name: key, source: model, steps: now.steps, place: at }), `Version ${now.version}${now.copies.length ? `, copies ${now.copies.map(c => c.id).join(", ")}` : ""}`,

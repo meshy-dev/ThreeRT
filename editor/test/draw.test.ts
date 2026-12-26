@@ -461,6 +461,117 @@ test("a click on a screen in the world lands where the shader has put the pictur
   assert.match(click([[film, lens, target], [scene, camera]], 0.5, 0.5), /nothing here/);
 });
 
+test("a click goes through the steps of a post-processing that the game has written itself, wherever its shaders put them", () => {
+  const film = world("film"), lens = eye(), [first, second] = [0, 1].map(() => new THREE.RenderTarget(8, 8)), bare = new THREE.Camera();
+  const cone = thing(film, "cone", -1.5); cone.position.y = 1.2; lens.updateMatrixWorld();
+  const p = cone.position.clone().project(lens), there = [(p.x + 1) / 2, (1 - p.y) / 2] as const;
+  // One triangle that reaches over the whole picture, without places on a texture, and a quad that only the shader makes as large.
+  const triangle = new THREE.BufferGeometry().setAttribute("position", new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]), 3)), quad = new THREE.PlaneGeometry(1, 1);
+  const step = (name: string, shape: any, from: any) => { const scene = world(name), m = new THREE.Mesh(shape, new THREE.ShaderMaterial({ vertexShader: "void main() { gl_Position = vec4(position.xy * 2.0, 0.0, 1.0); }", uniforms: { time: { value: 1 }, tColor: { value: from.texture } }, depthTest: false, depthWrite: false })); m.name = name; m.frustumCulled = false; scene.add(m); return scene; };
+  for (const [a, b] of [[triangle, quad], [quad, triangle]]) {
+    const draws: [any, any, any?][] = [[film, lens, first], [step("fog", a, first), bare, second], [step("haze", b, second), bare]];
+    assert.equal(click(draws, ...there), "cone");
+    assert.match(click(draws, 0.8, 0.8), /nothing here/, "and is no thing itself");
+  }
+});
+
+test("what is drawn with a bare camera and stands somewhere is a thing, and not a page over the picture", () => {
+  const scene = world(), camera = eye(), hud = world("hud"), bare = new THREE.Camera(), draws: [any, any][] = [[scene, camera], [hud, bare]];
+  thing(scene, "hero"); const icon = thing(hud, "icon", 0.7, 0, 0.2); icon.position.y = 0.7;
+  assert.deepEqual([click(draws, 0.5, 0.5), click(draws, 0.85, 0.15)], ["hero", "icon"]);
+  // Without a projection the smaller z lies in front.
+  const [near, far] = [-0.5, 0.5].map((z, i) => { const m = new THREE.Mesh(new THREE.PlaneGeometry(0.3, 0.3), paint("own")); m.name = ["near", "far"][i]; m.position.set(-0.7, 0.7, z); hud.add(m); return m; });
+  assert.equal(click(draws, 0.15, 0.15), "near");
+  near.position.z = 0.8; assert.equal(click(draws, 0.15, 0.15), "far"); far.visible = false;
+  // A projection that the game has worked out by itself, without its inverse.
+  const lens = eye(), own = new THREE.Camera(); own.position.z = 5; own.projectionMatrix.copy(lens.projectionMatrix);
+  assert.equal(click([[scene, own]], 0.5, 0.5), "hero");
+});
+
+test("a small piece that a shader puts on the screen is no page, and a page can do without corners of its own", () => {
+  const scene = world(), camera = eye(), hud = world("hud"), bare = new THREE.Camera(), film = new THREE.RenderTarget(8, 8), shader = (more = {}) => new THREE.ShaderMaterial({ vertexShader: "void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }", ...more });
+  thing(scene, "hero"); thing(scene, "tree", 1.5);
+  const bar = new THREE.Mesh(new THREE.PlaneGeometry(0.4, 0.05).translate(-0.7, 0.9, 0), shader()), cross = new THREE.Mesh(new THREE.PlaneGeometry(0.03, 0.04), shader()); bar.name = "bar"; cross.name = "cross";
+  const at = (x: number, y: number) => click([[scene, camera], [hud, bare]], x, y);
+  hud.add(bar); assert.deepEqual([at(0.5, 0.5), at(0.74, 0.5), at(0.15, 0.05)], ["hero", "tree", "bar"]);
+  hud.add(cross); assert.deepEqual([at(0.5, 0.5), at(0.74, 0.5)], ["cross", "tree"]);
+  // Three corners made from their numbers.
+  const page = world("page"), triangle = new THREE.BufferGeometry(); triangle.setDrawRange(0, 3);
+  page.add(new THREE.Mesh(triangle, shader({ vertexShader: "void main() { gl_Position = vec4(float(gl_VertexID / 2) * 4.0 - 1.0, float(gl_VertexID % 2) * 4.0 - 1.0, 0.0, 1.0); }", uniforms: { t: { value: film.texture } } })));
+  assert.deepEqual([[0.5, 0.5], [0.74, 0.5]].map(([x, y]) => click([[scene, camera, film], [page, bare]], x, y)), ["hero", "tree"]);
+});
+
+test("a bare camera shows nothing beyond its far end, and each picture has it as it stood then", () => {
+  const scene = world(), lens = eye(), own = new THREE.Camera(); lens.far = 8; lens.updateProjectionMatrix();
+  own.position.z = 5; own.projectionMatrix.copy(lens.projectionMatrix);
+  thing(scene, "hill", 0, -10); assert.match(click([[scene, own]], 0.5, 0.5), /nothing here/);
+  thing(scene, "one", -3); thing(scene, "two", 3);
+  const r = fresh(); frame(() => { for (const [i, x] of [-3, 3].entries()) { own.position.x = x; r.setViewport(i * 400, 0, 400, 600); r.render(scene, own); r.autoClear = false; } r.autoClear = true; });
+  assert.deepEqual([200, 600].map(x => picker.pick(stage.views(), x, 300).mesh?.name), ["one", "two"]);
+});
+
+test("of two surfaces in one plane, the one that is drawn later is seen", () => {
+  const scene = world(), flat = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 10), piece = (name: string, size: number, more = {}) => { const m = new THREE.Mesh(new THREE.PlaneGeometry(size, size), paint("own", more)); m.name = name; m.position.z = -1; scene.add(m); return m; };
+  piece("panel", 1); const button = piece("button", 0.2), at = (x: number) => click([[scene, flat]], x, 0.5);
+  assert.deepEqual([at(0.5), at(0.65)], ["button", "panel"]);
+  button.renderOrder = -1; assert.equal(at(0.5), "panel"); button.renderOrder = 0;
+  piece("label", 0.1, { transparent: true }).renderOrder = -1; assert.equal(at(0.5), "label", "what can be seen through comes after the rest");
+});
+
+test("a click finds an animated figure where it stands, and leaves no trace on what it tests", () => {
+  const scene = world(), camera = eye(), g = new THREE.BoxGeometry(1, 1, 1), n = g.attributes.position.count, bone = new THREE.Bone(), { raycast } = THREE.Mesh.prototype;
+  g.setAttribute("skinIndex", new THREE.BufferAttribute(new Uint16Array(n * 4), 4)); g.setAttribute("skinWeight", new THREE.BufferAttribute(Float32Array.from({ length: n * 4 }, (_, i) => +!(i % 4)), 4));
+  const figure = new THREE.SkinnedMesh(g, paint("own")); figure.name = "figure"; figure.add(bone); figure.bind(new THREE.Skeleton([bone])); scene.add(figure); bone.position.x = 1.5;
+  const path = thing(scene, "path", -1.5);
+  assert.deepEqual([click([[scene, camera]], 0.74, 0.5), g.boundingSphere, path.geometry.boundingSphere, path.geometry.boundingBox], ["figure can't be edited: the game builds this moving shape in code, which can't be edited yet.", null, null, null]);
+  assert.match(click([[scene, camera]], 0.5, 0.5), /nothing here/);
+  // A library that speeds rays up tests the shape as it is at rest.
+  THREE.Mesh.prototype.raycast = function (this: any, ...args: unknown[]) { if (!this.isSkinnedMesh) raycast.apply(this, args); };
+  try { assert.match(click([[scene, camera]], 0.74, 0.5), /^figure/); } finally { THREE.Mesh.prototype.raycast = raycast; }
+  class Crowd extends THREE.SkinnedMesh { raycast(...[, hits]: any[]) { hits.push({ object: this, distance: 1, point: new THREE.Vector3(), face: { a: 0, b: 1, c: 2, normal: new THREE.Vector3(0, 0, 1) } }); } }
+  const crowd = Object.assign(new (Crowd as any)(g, paint("own")), { name: "crowd" }); scene.add(crowd);
+  assert.match(click([[scene, camera]], 0.3, 0.9), /^crowd/, "one that knows better itself is asked");
+});
+
+test("a view says whether its colours are shown as the numbers they are", () => {
+  const scene = world(), camera = eye(), page = world("page"), over = world("over"), flat = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1), targets = [0, 1, 2].map(() => new THREE.RenderTarget(8, 8));
+  thing(scene, "hero");
+  type Step = [text: string, more?: { uniforms?: object; defines?: object }];
+  type Look = { isWebGLRenderer?: boolean; outputColorSpace?: string; outputEncoding?: number };
+  /** `steps`: the shaders that the picture goes through one after another, each with its uniforms and defines. `more`: what else is drawn. */
+  const shown = (look: Look, steps: Step[] = [], more?: (r: any) => void) => {
+    const r = Object.defineProperties(fresh(), Object.getOwnPropertyDescriptors({ outputColorSpace: undefined, ...look }));
+    const pages = steps.map(([fragmentShader, { uniforms = {}, defines = {} } = {}], i) => { const w = world("step " + i); w.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({ defines, uniforms: { tDiffuse: { value: targets[i].texture }, ...uniforms }, fragmentShader }))); return w; });
+    frame(() => { [scene, ...pages].forEach((w, i) => { r.setRenderTarget(i < steps.length ? targets[i] : null); r.render(w, i ? flat : camera); }); r.autoClear = false; more?.(r); r.autoClear = true; });
+    const found = picker.pick(stage.views(), 400, 300);
+    assert.equal(found.mesh?.name, "hero", String(found));
+    return found.place.plain;
+  };
+  const linear: Look = { isWebGLRenderer: true, outputEncoding: 3000 }, screen: Look = { ...linear, outputEncoding: 3001 }, now = (outputColorSpace: string): Look => ({ isWebGLRenderer: true, outputColorSpace });
+  assert.deepEqual([linear, screen, now("srgb"), now("srgb-linear"), { outputColorSpace: "srgb" }, { outputColorSpace: "srgb-linear" }].map(l => shown(l)), [true, false, false, true, false, true]);
+  // From r152 on, three.js prints a warning whenever somebody reads the old name.
+  let read = 0;
+  shown(now("srgb"), [], r => { Object.defineProperty(r, "outputEncoding", { get() { read++; } }); r.render(over, flat); }); picker.pick(stage.views(), 400, 300);
+  assert.equal(read, 0);
+
+  // With post-processing the renderer's setting says little: a shader of the game's own has to do it.
+  const copy = "gl_FragColor = texture2D(tDiffuse, vUv);", turned = "gl_FragColor = LinearTosRGB(texture2D(tDiffuse, vUv));", pow = (by: string) => `vec3 c = texture2D(tDiffuse, vUv).rgb; gl_FragColor.rgb = pow(c, ${by});`;
+  assert.deepEqual([linear, screen].map(l => [copy, copy + "\n#include <encodings_fragment>", turned].map(t => shown(l, [[t]]))), [[true, true, false], [true, false, false]]);
+  const turns: Step[] = [[pow("vec3(1.0 / 2.2)")], [pow("1.0 / vec3(2.2)")], [pow("vec3(1.0 / gamma)"), { uniforms: { gamma: { value: 2.2 } } }], ["#define GAMMA 2.2\n" + pow("vec3(1.0 / GAMMA)")], ["const float INV = 1.0 / 2.2;\n" + pow("vec3(INV)")],
+    ["vec3 linearToSRGB(vec3 c) { return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }"], [`#ifdef SRGB_TRANSFER\n${turned}\n#endif`, { defines: { SRGB_TRANSFER: "" } }]];
+  const leaves: Step[] = [[pow("vec3(1.0 / gamma)"), { uniforms: { gamma: { value: 1 } } }], ["// " + pow("vec3(1.0 / 2.2)")], [`#ifdef SRGB_TRANSFER\n${turned}\n#endif`],
+    // The last step of SMAA, a vignette and a strength.
+    ["C.xyz = pow(C.xyz, vec3(2.2)); mixed.xyz = pow(mixed.xyz, vec3(1.0 / 2.2));"], ["float v = clamp(pow(16.0 * uv.x * uv.y, 0.25) * 0.45 + 0.55, 0.0, 1.0);"], ["c.rgb * mix(1.0, 1.0 - pow(d, 2.0), 0.45);"]];
+  for (const step of turns) assert.equal(shown(linear, [step]), false, step[0]);
+  for (const step of leaves) assert.equal(shown(linear, [step]), true, step[0]);
+  assert.equal(shown(linear, [[turned], leaves[3]]), false, "smoothed after that");
+
+  // Only the steps that the picture goes through count, and the setting at the time of the draw.
+  const flash = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.1 })); over.add(flash);
+  assert.equal(shown(screen, [[copy]], r => r.render(over, flat)), true, "a flash over the picture");
+  assert.equal(shown(screen, [], r => { r.outputEncoding = 3000; r.render(over, flat); }), false, "a display whose colours are ready");
+});
+
 test("a click goes through what cannot be seen, and through nothing else", () => {
   const scene = world(), camera = eye(), wall = thing(scene, "wall", 0, -1, 1.5), hit = (more: [any, any][] = []) => click([[scene, camera], ...more], 0.5, 0.5);
   const front = (material: any) => { const m = thing(scene, "front", 0, 1, 1.01, material); return m; };

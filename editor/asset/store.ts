@@ -13,7 +13,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { loadModel, saveModel, type Model, type Vec3 } from "./model.ts";
-import { applies, applyPlan, evaluate, measureChange, shapes, slidersFor, variant, withParts, type Place, type Plan, type Result, type Slider, type Step } from "./plan.ts";
+import { applies, applyPlan, evaluate, measureChange, plainIn, shapes, slidersFor, variant, withParts, type Place, type Plan, type Result, type Slider, type Step } from "./plan.ts";
 import { OPERATIONS, type NumberParam } from "./ops.ts";
 import { addParts, hasParts } from "./parts.ts";
 import { allPictures } from "./pictures.ts";
@@ -423,12 +423,12 @@ export class Store {
 
   /** Where an edit from the command line goes: some copies or all, each with its own way up. */
   place(key: string, on?: string[]): Place {
-    const known = this.copies(key), ids = this.named(key, this.now(this.read(key))?.steps ?? []);
+    const known = this.copies(key), steps = this.now(this.read(key))?.steps ?? [], ids = this.named(key, steps);
     if (on) on = [...new Set(on.map(spelled))];
     const bad = on?.filter(id => !ids.includes(id)) ?? [];
     if (bad.length) throw new Error(`${key} has no copy ${bad.join(", ")}. ${ids.length ? `Known: ${ids.join(", ")}.` : "Click one in the game first: that is how copies become known."}`);
     const mine = on ? known.filter(c => on.includes(c.id)) : known, up = mine[0]?.up ?? [0, 1, 0];
-    return { up, ups: Object.fromEntries(mine.filter(c => c.up.join() !== up.join()).map(c => [c.id, c.up])), ...(on ? { on } : {}) };
+    return { up, ups: Object.fromEntries(mine.filter(c => c.up.join() !== up.join()).map(c => [c.id, c.up])), ...(on ? { on } : {}), plain: plainIn(steps) };
   }
 
   /** The copies that the game showed last, and those that have steps of their own. */

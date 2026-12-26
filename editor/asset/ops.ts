@@ -3,7 +3,7 @@
 //
 // Amounts are shares (0 to 1) of the object's own size, so the same number means the same thing for a pebble and a
 // cliff. "Top" is the top as the player sees it: Body.orient has turned the points before an operation runs.
-import { hexToLinear, NO_POINT, type Body, type Limb, type Part, type Vec3 } from "./model.ts";
+import { NO_POINT, covering, type Body, type Limb, type Part, type Vec3 } from "./model.ts";
 import { partsIn, rehung } from "./parts.ts";
 
 export type Where = "all" | "top" | "sides" | "bottom" | "click";
@@ -31,6 +31,8 @@ export interface Job {
   /** The player's right and away-from-the-player directions. */
   right: Vec3; away: Vec3;
   n(name: string): number; s(name: string): string; warn(message: string): void;
+  /** A colour as the game's materials hold it. */
+  hue(hex: string): Vec3;
 }
 export interface Operation {
   doc: string; says: string; where: Where[]; params: Record<string, Param>; run(job: Job): void;
@@ -182,22 +184,26 @@ function repaint(job: Job, limb: Limb, weight: Float64Array, colour: (now: Vec3,
   const count = point.length, amount = Float64Array.from(point, (i, v) => weight[i] * (side && body.sheet![i] && side[v * 3 + 1] * sign < 0 ? 0 : 1));
   limb.painted = true;
   body.paint(limb, coat => {
-    const base = coat.look.color, want = new Float64Array(count * 3), most: Vec3 = [0, 0, 0], c = coat.color;
-    const fade = fresh ? coat.fade?.slice() ?? new Float32Array(count) : undefined;
+    const base = coat.look.color, want = new Float64Array(count * 3), most: Vec3 = [0, 0, 0], c = coat.color, was = coat.paint;
+    // The paint's own share of what is wanted. The rest is the old colour, as far as it is still there.
+    const own = fresh || was ? new Float64Array(count * 3) : undefined, covers = was && covering(was, c);
     let same = true;
     for (let v = 0; v < count; v++) {
       if (point[v] === NO_POINT) continue;
       const now: Vec3 = c ? [base[0] * c[v * 4], base[1] * c[v * 4 + 1], base[2] * c[v * 4 + 2]] : base;
       const w = amount[v], next = w > 0 ? colour(now, w, point[v]) : now;
-      if (fade) fade[v] = mix(fade[v], 1, w * fresh);
+      // Red paint has no green, and black nothing at all. What a lighter one gains there is paint as well.
+      const cover = !covers ? 0 : now.some(n => n > 0) ? covers[v] : 1;
       for (let k = 0; k < 3; k++) {
         want[v * 3 + k] = clamp(next[k]);
         most[k] = Math.max(most[k], want[v * 3 + k]);
+        const share = was && now[k] ? base[k] * was[v * 3 + k] : 0, more = want[v * 3 + k] - now[k];
+        if (own) own[v * 3 + k] = fresh ? clamp(next[k] - (now[k] - share) * (1 - w * fresh)) : share + more * (more > 0 ? cover : share && share / now[k]);
         if (want[v * 3 + k] !== want[k]) same = false;
       }
     }
     coat.look = { ...coat.look, color: most.map(v => Math.round(v * 1e6) / 1e6) as Vec3 };
-    if (fade) coat.fade = fade;
+    if (own) coat.paint = Float32Array.from(own, (v, i) => coat.look.color[i % 3] ? Math.min(1, v / coat.look.color[i % 3]) : 0);
     if (same && !c) return;
     const color = new Float32Array(count * 4);
     for (let v = 0; v < count; v++) {
@@ -472,7 +478,7 @@ export const OPERATIONS: Record<string, Operation> = {
     where: ["all", "top", "sides", "bottom", "click"],
     params: { color: { kind: "color", default: "#808080", doc: "the new colour" }, amount: strength("how much of the old colour it replaces", 1) },
     run(job) {
-      const to = hexToLinear(job.s("color")), k = job.n("amount");
+      const to = job.hue(job.s("color")), k = job.n("amount");
       paint(job, (now, w) => now.map((v, i) => mix(v, to[i], w * k)) as Vec3, k);
     },
   },
@@ -543,7 +549,7 @@ export const OPERATIONS: Record<string, Operation> = {
     run(job) {
       const on = job.n("strength") > 0;
       for (const limb of limbsOf(job)) {
-        job.body.paint(limb, coat => { coat.look = { ...coat.look, emissive: on ? hexToLinear(job.s("color")) : [0, 0, 0], glow: on ? job.n("strength") : 1 }; });
+        job.body.paint(limb, coat => { coat.look = { ...coat.look, emissive: on ? job.hue(job.s("color")) : [0, 0, 0], glow: on ? job.n("strength") : 1 }; });
       }
     },
   },
@@ -579,12 +585,12 @@ export const OPERATIONS: Record<string, Operation> = {
         // the colours that the game has given to each instance, which no file shows.
         const anew = limb.part.look.textured ? !!look?.color && plain(limb.part.color) && plain(shape?.color) : !!look?.textured;
         if (shape && shape.targets.length !== keys) warn(`${part} has ${keys || "no"} shape key${keys === 1 ? "" : "s"} in the asset now and had ${shape.targets.length || "none"} when it was taken over, so its shape was left out`);
-        else if (shape) shapes.set(limb, anew ? { ...shape, fade: undefined } : shape); else if (taken.shape) warn(`${part} hangs on bones that the asset does not have any more, so its shape was left out`);
+        else if (shape) shapes.set(limb, anew ? { ...shape, paint: undefined } : shape); else if (taken.shape) warn(`${part} hangs on bones that the asset does not have any more, so its shape was left out`);
         if (look) body.paint(limb, coat => {
           // Another colour alone does not switch a light on that a step before has switched off.
           const off = look.glow === undefined && !coat.look.emissive.some(v => v > 0) ? { emissive: coat.look.emissive } : {};
           coat.look = { ...coat.look, ...look, ...off, ...(look.pictures ? { pictures: { ...coat.look.pictures, ...look.pictures } } : {}) };
-          if (anew) coat.fade = undefined;
+          if (anew) coat.paint = undefined;
         });
         if (look?.textured) repainted.add(limb);
       }
@@ -615,7 +621,7 @@ function paint(job: Job, colour: (now: Vec3, w: number) => Vec3, fresh: number, 
   needPoints(job, w);
   if (more) {
     // The colour is multiplied onto the picture, and it is at most 1.
-    const names = new Set(limbsOf(job).filter(l => l.part.look.textured && !l.part.fade).map(l => l.part.name));
+    const names = new Set(limbsOf(job).filter(l => l.part.look.textured && !l.part.paint).map(l => l.part.name));
     if (names.size) job.warn(`${[...names].slice(0, 3).join(", ")} ${names.size > 1 ? "have" : "has"} a picture texture, which can't get lighter or more colourful than it is`);
   }
   for (const limb of limbsOf(job)) repaint(job, limb, w, colour, fresh);
@@ -643,7 +649,7 @@ function cover(job: Job) {
   const soft = 0.06 + 0.14 * patchy, mask = new Float64Array(body.count);
   for (let i = 0; i < w.length; i++) if (w[i] > 0.05) mask[i] = (amount < 1 ? smoothstep(level - soft, level + soft, value[i]) : 1) * smoothstep(0.05, 0.25, w[i]);
   const thickness = job.n("thickness") * f.size;
-  const first = hexToLinear(kind.color), second = hexToLinear(kind.second), { sheet } = body, { where } = job.target;
+  const first = job.hue(kind.color), second = job.hue(kind.second), { sheet } = body, { where } = job.target;
   for (let i = 0; i < w.length; i++) if (mask[i]) {
     // Snow on a sheet rises from the side it lies on.
     const other = sheet?.[i] && (where === "top" && n[i * 3 + 1] < 0 || where === "bottom" && n[i * 3 + 1] > 0);

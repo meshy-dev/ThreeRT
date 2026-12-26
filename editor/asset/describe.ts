@@ -1,6 +1,6 @@
 // An asset in a few lines, for an LLM or a person: parts with sizes and materials, what has been edited, what was
 // clicked. Everything is measured from the mesh in code, so it costs no model call.
-import { Body, linearToHex, type Model, type Part, type Vec3 } from "./model.ts";
+import { Body, linearToHex, plainToHex, type Model, type Part, type Vec3 } from "./model.ts";
 import { OBJECT, applies, evaluate, nameOf, seen, shapes, type Place, type Step } from "./plan.ts";
 import { OPERATIONS } from "./ops.ts";
 import { inWords } from "./asks.ts";
@@ -26,7 +26,8 @@ export function colorName(hex: string): string {
 }
 
 const cm = (v: number) => Math.round(v * 100) / 100;
-export function partFacts(model: Model, up: Vec3 = [0, 1, 0]) {
+/** `plain`: the game shows its colours as the numbers they are. */
+export function partFacts(model: Model, up: Vec3 = [0, 1, 0], plain = false) {
   const body = new Body(model);
   body.orient(up);
   const names = [...new Set(model.parts.map(p => p.name))], whole = body.bounds();
@@ -36,7 +37,7 @@ export function partFacts(model: Model, up: Vec3 = [0, 1, 0]) {
     parts: names.map(name => {
       const { min, max } = body.bounds(body.mask(name)), parts = model.parts.filter(p => p.name === name), { look } = parts[0];
       return { name, size: max.map((v, i) => cm(v - min[i])) as Vec3, from: cm((min[1] - whole.min[1]) / height), to: cm((max[1] - whole.min[1]) / height),
-        color: linearToHex(meanColor(parts[0])), roughness: cm(look.roughness), metal: cm(look.metalness), glows: look.emissive.some(v => v > 0) && look.glow > 0, textured: look.textured, shineTextured: parts.some(p => !!p.look.shineTextured),
+        color: (plain ? plainToHex : linearToHex)(meanColor(parts[0])), roughness: cm(look.roughness), metal: cm(look.metalness), glows: look.emissive.some(v => v > 0) && look.glow > 0, textured: look.textured, shineTextured: parts.some(p => !!p.look.shineTextured),
         painted: parts.some(p => !!p.color), triangles: parts.reduce((n, p) => n + p.index.length / 3, 0) };
     }),
   };
@@ -57,7 +58,7 @@ export function writeStep(s: Step): Record<string, unknown> {
 
 export function describe(opts: { name: string; source: Model; steps: Step[]; place: Place; clicked?: Clicked; brief?: boolean }): string {
   const { name, source, steps, place, clicked } = opts, copy = place.on?.[0] ?? clicked?.copy;
-  const now = evaluate(source, steps, copy).model, facts = partFacts(now, place.up), mine = steps.filter(s => applies(s, copy));
+  const now = evaluate(source, steps, copy).model, facts = partFacts(now, place.up, place.plain), mine = steps.filter(s => applies(s, copy));
   const size = clicked?.size ?? facts.size, lines: string[] = [];
   lines.push(`Object: ${name}, ${size.map(v => v + " m").join(" × ")} (width × height × depth)${clicked?.animated ? ", animated with bones" : ""}`);
   lines.push(facts.parts.length === 1 ? "It is one part:" : "Parts, from bottom to top:");

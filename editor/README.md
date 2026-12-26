@@ -222,7 +222,8 @@ had.
 - **Colour** ([fade.ts](game/fade.ts)). Where an object's colours come from a picture, or from a colour of each instance, new
   paint takes over the hue, and light and dark stay: the grain of the wood shows on. Paint on some areas stays there
   when another program puts a new picture under it. The game's own shader stays, with a few lines added around the place
-  where it reads the colours.
+  where it reads the colours. Many games with an older three.js show their colours as the numbers they are, without
+  making them linear first. The click tells which kind a game is ([output.ts](game/output.ts)), and a new colour goes in like the game's own.
 - **Colliders** ([physics.ts](game/physics.ts)). Rapier colliders that were made from an object's surface or box follow its
   new shape once a slider is let go. The body keeps its place and speed. New colliders, and sizes that the game sets
   later, are fitted to the edit within three frames.
@@ -265,6 +266,9 @@ node editor/test/notes.eval.ts          # what the real model makes of some note
 - A Vite project opens in a browser page, not on the desktop host yet, so its edits are not seen ray traced while you work.
 - A page that brings three.js in a finished bundle, together with the game, can't be opened, unless `--entry` names the
   game's source. With three.js from another server, `THREE.Clock` and `THREE.Timer` go on during a pause.
+- A page needs three.js r125 or newer. An older one plays as always, and a click says why it can't be edited. Tried with
+  r125, r128, r132, r137, r142, r147, r152 and r160 from a CDN, besides the newer ones of the tests.
+- A split screen drawn with one `ArrayCamera` can't be clicked. One drawn with a camera for each part can.
 - What a game works out from its camera stays as it was for the game's view while you look around: parts of the world it
   has left out, levels of detail, and pictures turned towards the camera by code.
 - `import()` and `Promise` are not part of the game's clock. Work that was under way at the pause, such as a file being

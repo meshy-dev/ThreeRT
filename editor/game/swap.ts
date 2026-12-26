@@ -6,12 +6,13 @@
 // shaders and the new shape shows in the next frame, in shadows and reflections too. Only paint on an object that had no
 // vertex colours needs a new one.
 import * as THREE from "three/webgpu";
-import { aboveBones, unstretched, type Look, type Model, type Part, type Vec3 } from "../asset/model.ts";
+import { aboveBones, covering, unstretched, type Look, type Model, type Part, type Vec3 } from "../asset/model.ts";
 import { partsIn } from "../asset/parts.ts";
 import { SLOTS, type Pictures, type Slot } from "../asset/pictures.ts";
 import { applies, evaluate, variant, type Result, type Step, type StepCache } from "../asset/plan.ts";
-import { FADE, INSTANCES, NODES, PICTURE, fadeIn, follow, hues, instanceGain, meet, patched, pictureGain } from "./fade.ts";
+import { INSTANCES, NODES, PAINT, PICTURE, coded, fadeIn, follow, hues, instanceGain, meet, patched, pictureGain } from "./fade.ts";
 import { sphereOf } from "./measure.ts";
+import { numberAt } from "./older.ts";
 import { FIELDS, Textures, type Read } from "./textures.ts";
 import { partId, type Asset, type Copy, type Tracker } from "./track.ts";
 
@@ -170,10 +171,12 @@ export class Swapper {
   /** Gives a freshly loaded mesh plain vertex buffers. Runs before the game sees the mesh. */
   prepare({ geometry }: THREE.Mesh) {
     for (const [name, a] of Object.entries(geometry.attributes) as [string, any][]) {
-      if (!a.isInterleavedBufferAttribute && (name !== "position" || a.array instanceof Float32Array)) continue;
+      // Before r159 three.js takes shares of bones that are whole numbers for more than they are when it looks for a hit.
+      const whole = name === "position" ? !(a.array instanceof Float32Array) : name === "skinWeight" && a.normalized && !a.getComponent;
+      if (!a.isInterleavedBufferAttribute && !whole) continue;
       const out = new Float32Array(a.count * a.itemSize), Kind = a.isInterleavedBufferAttribute ? a.data.array.constructor : a.array.constructor;
       const integer = name === "skinIndex" && Kind !== Float32Array;
-      for (let i = 0; i < a.count; i++) for (let k = 0; k < a.itemSize; k++) out[i * a.itemSize + k] = a.getComponent(i, k);
+      for (let i = 0; i < a.count; i++) for (let k = 0; k < a.itemSize; k++) out[i * a.itemSize + k] = numberAt(a, i, k);
       geometry.setAttribute(name, new THREE.BufferAttribute(integer ? Kind.from(out) : out, a.itemSize));
     }
   }
@@ -270,7 +273,7 @@ export class Swapper {
     const known = this.reads.get(a), version = a.version ?? (a as any).data?.version ?? 0;
     if (known?.version === version) return known.array;
     const own = new Float32Array(a.count * size).fill(1);
-    for (let i = 0; i < a.count; i++) for (let k = 0; k < a.itemSize; k++) own[i * size + k] = a.getComponent(i, k);
+    for (let i = 0; i < a.count; i++) for (let k = 0; k < a.itemSize; k++) own[i * size + k] = numberAt(a, i, k);
     const by = size > a.itemSize || a.normalized ? 1 / 200 : 1e-5, array = file?.length === own.length && file.every((v, i) => Math.abs(v - own[i]) <= by * Math.max(1, Math.abs(v))) ? file : own;
     this.reads.set(a, { version, array });
     return array;
@@ -311,11 +314,11 @@ export class Swapper {
         const home = this.home(mesh), was = original.parts[i], part = built?.model.parts[i] ?? was, foreign = this.tracker.foreign(mesh), stays = ![was.primitive, was.look.name].some(n => news.has(`${was.name}/${n}`));
         let { geometry } = home;
         if (part !== was) {
-          const why = this.refusal(mesh, source.parts[i]);
+          const why = this.refusal(mesh, source.parts[i]) ?? (part.color && part.color !== was.color && part.rest.some(r => r.name === "game:color") && coded(home.material) ? "the game's own shader keeps other numbers where the colours of single places would go" : undefined);
           if (why) { if (!plain) left.set(copy, `${was.name} can't be edited: ${why}.`); alone.push(mesh); continue; }
-          const fade = plain ? undefined : this.fade(asset, mesh, part, was, stays);
-          const key = `${id}/${this.id(home.geometry)}${foreign ? "/foreign" : ""}${fade ?? ""}`;
-          geometry = built!.geometries.get(key) ?? this.geometry(home, part, was, foreign, fade);
+          const gain = plain ? undefined : this.gain(asset, mesh, part, was, stays);
+          const key = `${id}/${this.id(home.geometry)}${foreign ? "/foreign" : ""}${gain ?? ""}`;
+          geometry = built!.geometries.get(key) ?? this.geometry(home, part, was, foreign, gain);
           if (geometry !== home.geometry) {
             const { geometries } = built!;
             geometries.set(key, geometry);
@@ -384,7 +387,7 @@ export class Swapper {
       if ((mesh as THREE.SkinnedMesh).isSkinnedMesh && !foreign) { const m = aboveBones(part); growBones(mesh as THREE.SkinnedMesh, m && new THREE.Matrix4().fromArray(m)); }
       const { base, look } = this.rest(mesh), pictures = plain ? {} : this.textures.on(look, part, was, asset.bytes, stays), values = plain ? {} : changes(look, part, was, pictures);
       let outfit: Outfit | undefined;
-      const fresh = !plain && !!part.fade && part.fade !== was.fade, fade = fresh ? hues(mesh, repainted(look, values)) : 0;
+      const fresh = !plain && !!part.paint && part.paint !== was.paint, fade = fresh ? hues(mesh, repainted(look, values)) : 0;
       if (!plain && (fade || part.look !== was.look || part.color !== was.color)) {
         // Also a colour that the edit has left as it is: paint is mixed with the one under it, and what is white already may
         // not stay so. No edit is made from the others, and working it out again for each of them would stop the game.
@@ -558,10 +561,10 @@ export class Swapper {
 
   /** The edited part in the vertex formats the mesh already has. What an edit leaves alone is the game's own, down to
    *  the buffers, and a mesh whose shape and paint it leaves alone keeps its geometry. */
-  private geometry(home: Home, edited: Part, was: Part, foreign: boolean, fade?: [number, number]): THREE.BufferGeometry {
+  private geometry(home: Home, edited: Part, was: Part, foreign: boolean, gain?: number): THREE.BufferGeometry {
     const old = home.geometry, fit = home.fit!, moved = !isIdentity(fit), part = foreign ? edited : unstretched(edited, was), stretched = !!edited.stretch && !foreign;
     const still = part.position === was.position, faces = part.index === was.index, count = was.position.length / 3;
-    if (still && faces && !stretched && part.normal === was.normal && part.tangent === was.tangent && part.color === was.color && !fade && part.targets === was.targets) return old;
+    if (still && faces && !stretched && part.normal === was.normal && part.tangent === was.tangent && part.color === was.color && !gain && part.targets === was.targets) return old;
     return this.tracker.silently(() => {
       const many = (old as THREE.InstancedBufferGeometry).isInstancedBufferGeometry, out = many ? new THREE.InstancedBufferGeometry() : new THREE.BufferGeometry();
       let known = this.buffers.get(old);
@@ -600,7 +603,7 @@ export class Swapper {
       if (part.color && !out.hasAttribute("color")) attribute("color", part.color, 4);
       // The first picture on a part comes with places for its vertices.
       for (const r of part.rest) if (r.name.startsWith("TEXCOORD_") && !was.rest.some(o => o.name === r.name)) attribute(Object.keys(NAMES).find(n => NAMES[n] === r.name)!, r.array, r.size);
-      if (fade) attribute(FADE, Float32Array.from({ length: part.fade!.length * 3 }, (_, i) => i % 3 ? fade[i % 3 - 1] : part.fade![i / 3]), 3);
+      if (gain) attribute(PAINT, Float32Array.from({ length: part.paint!.length / 3 * 4 }, (_, i) => i % 4 === 3 ? gain : part.paint![(i >> 2) * 3 + i % 4]), 4);
       const Index = old.index?.array instanceof Uint16Array && part.position.length / 3 < 65535 ? Uint16Array : Uint32Array;
       if (!faces) out.setIndex(buffer(part.index, () => new THREE.BufferAttribute(Index.from(part.index), 1))); else if (old.index) out.setIndex(old.index);
       for (const [name, key] of [["position", "POSITION"], ["normal", "NORMAL"], ["tangent", "TANGENT"]] as const) {
@@ -633,14 +636,14 @@ export class Swapper {
     });
   }
 
-  /** What takes the light of the colours that give way on this mesh to 1: the picture's and the instances'. */
-  private fade(asset: Asset, mesh: THREE.Mesh, part: Part, was: Part, stays: boolean): [number, number] | undefined {
-    const rest = this.rest(mesh).look, look = repainted(rest, this.textures.on(rest, part, was, asset.bytes, stays)), what = part.fade && part.fade !== was.fade ? hues(mesh, look) : 0, map = look.map as THREE.Texture;
+  /** What takes the light of the colours that give way on this mesh to 1: the picture's times the instances'. */
+  private gain(asset: Asset, mesh: THREE.Mesh, part: Part, was: Part, stays: boolean): number | undefined {
+    const rest = this.rest(mesh).look, look = repainted(rest, this.textures.on(rest, part, was, asset.bytes, stays)), what = part.paint && part.paint !== was.paint ? hues(mesh, look) : 0, map = look.map as THREE.Texture;
     if (!what) return undefined;
     const uv = what & PICTURE ? part.rest.findLast(r => named(r, map.channel ? `uv${map.channel}` : "uv"))?.array : undefined;
-    const picture = what & PICTURE ? pictureGain(map, uv, part.fade!) : { gain: 1, ready: true };
+    const picture = what & PICTURE ? pictureGain(map, uv, covering(part.paint!, part.color)) : { gain: 1, ready: true };
     if (!picture.ready) this.late.set(map, (this.late.get(map) ?? new Set()).add(asset));
-    return [picture.gain, what & INSTANCES ? instanceGain(mesh as THREE.InstancedMesh) : 1];
+    return picture.gain * (what & INSTANCES ? instanceGain(mesh as THREE.InstancedMesh) : 1);
   }
 
   /** Frees versions nobody shows any more. Call it once a good frame is out. */

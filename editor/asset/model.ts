@@ -43,9 +43,10 @@ export interface Part {
   position: Float32Array; normal: Float32Array; tangent?: Float32Array;
   /** RGBA, linear. Absent: white. */
   color?: Float32Array;
-  /** How much of a picture's own hue has given way to that colour, from 0 to 1 for each vertex. Light and dark stay, so
-   *  that the grain of the wood still shows. Absent: none of it, and the colour only tints the picture. */
-  fade?: Float32Array;
+  /** The share of that colour which is paint: RGB, from 0 to the colour itself. It covers the hue of a picture and leaves
+   *  its light and dark, so that the grain of the wood still shows. The rest of the colour tints the picture. Absent: all
+   *  of it does. */
+  paint?: Float32Array;
   rest: Attribute[];
   /** Morph target deltas. */
   targets: Record<string, Float32Array>[];
@@ -125,10 +126,19 @@ export function hexToLinear(hex: string): Vec3 {
   const n = parseInt(hex.slice(1), 16);
   return [toLinear[n >> 16 & 255], toLinear[n >> 8 & 255], toLinear[n & 255]];
 }
+/** The same for a game that shows its numbers as they are, as many with an older three.js do: #804020 is 0.5, 0.25, 0.125. */
+export const hexToPlain = (hex: string): Vec3 => [16, 8, 0].map(by => (parseInt(hex.slice(1), 16) >> by & 255) / 255) as Vec3;
+/** How much of the colour of each vertex is paint, from 0 to 1. */
+export const covering = (paint: Float32Array, color?: Float32Array, size = 4): Float32Array => Float32Array.from({ length: paint.length / 3 }, (_, v) => {
+  let most = 0;
+  for (let k = 0; k < 3; k++) { const all = color ? color[v * size + k] : 1; if (all > 0) most = Math.max(most, paint[v * 3 + k] / all); }
+  return Math.min(1, most);
+});
 export function linearToHex(c: ArrayLike<number>): string {
   const byte = (v: number) => Math.round(255 * Math.min(1, Math.max(0, v <= 0.0031308 ? v * 12.92 : 1.055 * Math.pow(v, 1 / 2.4) - 0.055)));
   return "#" + [c[0], c[1], c[2]].map(v => byte(v).toString(16).padStart(2, "0")).join("");
 }
+export const plainToHex = (c: ArrayLike<number>): string => "#" + [c[0], c[1], c[2]].map(v => Math.round(255 * Math.min(1, Math.max(0, v))).toString(16).padStart(2, "0")).join("");
 
 // ------------------------------------------------------------------------------------------------ GLB to model
 
@@ -216,7 +226,7 @@ function readPart(glb: Glb, at: Pick<Part, "name" | "node" | "mesh" | "primitive
     if (name === "NORMAL") part.normal = array;
     else if (name === "TANGENT") part.tangent = array;
     else if (name === "COLOR_0") part.color = size === 4 ? array : widen(array);
-    else if (name === FADE) part.fade = array;
+    else if (name === PAINT) part.paint = array;
     else {
       const raw = readAccessor(glb, accessor);
       part.rest.push({ name, array, size, normalized: raw.normalized,
@@ -339,9 +349,9 @@ export function saveModel(source: Uint8Array, before: Model, after: Model, versi
   return w.finish();
 }
 
-/** The attribute with a part's `fade` in a file. glTF leaves names with an underscore to applications, so other programs
+/** The attribute with a part's `paint` in a file. glTF leaves names with an underscore to applications, so other programs
  *  show the tinted picture. */
-const FADE = "_FADE";
+const PAINT = "_PAINT";
 
 /** Writes what a part has other than `was`. */
 export function writeSurface(w: GlbWriter, target: { attributes: Record<string, number>; indices?: number; targets?: Record<string, number>[] }, part: Part, was: Partial<Part>) {
@@ -350,7 +360,7 @@ export function writeSurface(w: GlbWriter, target: { attributes: Record<string, 
   if (part.normal !== was.normal) target.attributes.NORMAL = w.add(part.normal, "VEC3", { target: VERTEX });
   if (part.tangent && part.tangent !== was.tangent) target.attributes.TANGENT = w.add(part.tangent, "VEC4", { target: VERTEX });
   if (part.color && part.color !== was.color) target.attributes.COLOR_0 = w.add(part.color, "VEC4", { target: VERTEX });
-  if (part.fade && part.fade !== was.fade && part.look.textured) target.attributes[FADE] = w.add(part.fade, "SCALAR", { target: VERTEX });
+  if (part.paint && part.paint !== was.paint && part.look.textured) target.attributes[PAINT] = w.add(part.paint, "VEC3", { target: VERTEX });
   if (part.index !== was.index) {
     const small = part.position.length / 3 < 65535;
     target.indices = w.add(small ? Uint16Array.from(part.index) : part.index, "SCALAR", { target: INDEX });
@@ -397,7 +407,7 @@ export const NO_POINT = 0xffffffff;
 export interface Limb { part: Part; point: Uint32Array; moved: boolean; painted: boolean; /** Its node mirrors it, so its faces are wound the other way round. */ mirrored: boolean }
 export interface Bounds { min: Vec3; max: Vec3 }
 /** The colours of a part. No step looks at them to shape anything. */
-export type Coat = Pick<Part, "look" | "color" | "fade">;
+export type Coat = Pick<Part, "look" | "color" | "paint">;
 /** Something done to the colours of one limb. It knows them only from the coat it gets, so it does the same to a part
  *  of the same shape that has others. */
 interface Stroke { limb: number; run(coat: Coat): void }
@@ -559,11 +569,11 @@ export class Body {
       if (part.tangent) part.tangent = tangent ?? tangents({ ...part, tangent: pick(part.tangent, 4, from()) });
     }
     this.join();
-    for (const [limb, { color, fade }] of news) {
+    for (const [limb, { color, paint }] of news) {
       const spread = carried.get(limb)!;
       this.paint(limb, coat => {
         coat.color = coat.color ? orOld(coat.color, color ?? spread()(coat.color, 4)) : color;
-        coat.fade = fade ?? (coat.fade && spread()(coat.fade, 1));
+        coat.paint = paint ?? (coat.paint && spread()(coat.paint, 3));
       });
     }
   }
@@ -762,7 +772,7 @@ export class Body {
         const blend = splitLimb(limb, (a, b) => split.get(key(a, b)));
         if (blend) this.paint(limb, coat => {
           if (coat.color) coat.color = blend(coat.color, 4);
-          if (coat.fade) coat.fade = blend(coat.fade, 1);
+          if (coat.paint) coat.paint = blend(coat.paint, 3);
         });
       }
     }
@@ -798,7 +808,7 @@ export class Body {
   recoat(source: Model, done: Model): (other: Model) => Model {
     const { strokes } = this, mine = this.limbs.map((l, i) => l.moved || l.painted || l.part.index !== source.parts[i].index);
     return other => {
-      const coats: Coat[] = other.parts.map(({ look, color, fade }) => ({ look: { ...look }, color, fade }));
+      const coats: Coat[] = other.parts.map(({ look, color, paint }) => ({ look: { ...look }, color, paint }));
       for (const { limb, run } of strokes) run(coats[limb]);
       return { parts: other.parts.map((was, i) => mine[i] || !sameLook(coats[i].look, was.look) ? { ...done.parts[i], ...coats[i] } : was), skipped: other.skipped };
     };
