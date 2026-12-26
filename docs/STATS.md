@@ -121,6 +121,7 @@ save. The next start begins there.
 | Call | What gets cheaper |
 | --- | --- |
 | `renderer.setViewScale(share)` | Pixels of the traced view (null: `targetFps` decides again) |
+| `renderer.setPixelRatio(share)` | All pixels, for a scene drawn straight to the display (three.js's own). Copying the smaller canvas to the screen costs the page's thread nothing |
 | `renderer.setRayShare(share)` | Shadow, diffuse and reflection rays, at least one of each. The light stays complete and gets noisier |
 | `renderer.setPlainMaterials(on)` | Physical materials without their mirror half, compiled beside the running game. Raster only |
 | `MotionResolve.setResolutionScale(share)` | The grid that frames are accumulated on |
