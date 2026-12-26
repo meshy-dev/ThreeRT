@@ -15,6 +15,7 @@
     "./virtual": "./src/virtual/index.ts",
     "./virtual/build": "./src/virtual/build.ts",
     "./tsl": "./src/tsl.ts",
-    "./nodes": "./src/nodes.ts"
+    "./nodes": "./src/nodes.ts",
+    "./start": "./src/start.ts", "./controls": "./src/controls.ts"
   }
 }
