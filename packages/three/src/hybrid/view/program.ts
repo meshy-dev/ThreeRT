@@ -40,8 +40,8 @@ export interface VisibilityVariant extends FeatureSwitches {
   colored: boolean;
   /** Transparent surfaces tint the shadow rays. */
   tinted: boolean;
-  /** The shadow mask has more layers than the one of the first three lights. */
-  extraShadows: boolean;
+  /** The slots that every pixel has for the lights that reach it, or zero where up to three lights have a channel each. */
+  lightSlots: number;
   /** Shadow rays start from a surface of their own. */
   origins: boolean;
   /** Vertices bring their own motion. */
@@ -87,6 +87,7 @@ export interface EffectShader {
 
 /** The passes of the view itself. Those of a feature stand in its class. */
 export const passLabels = {
+  pickLights: "light slots",
   traceShadows: "shadows",
   traceOcclusion: "occlusion",
   resolve: "resolve",

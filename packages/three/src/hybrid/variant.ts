@@ -31,6 +31,7 @@ export interface VariantView {
   /** Rays that miss see the environment. */
   sky: boolean;
   lights: number;
+  lightSlots: number;
   guide: boolean;
   origins: boolean;
   deformed: boolean;
@@ -38,10 +39,10 @@ export interface VariantView {
 
 /** Each switch with all that it needs. One that would make no difference stays off, so that equal programs share a key. */
 export function visibilityVariant(setup: VariantSetup, view: VariantView): VisibilityVariant {
-  const { limits, plan } = setup, { hits, history, lights, features } = view;
+  const { limits, plan } = setup, { hits, history, lights, lightSlots, features } = view;
   const indirect = !!hits.paths;
   const { materialBinning, tintedShadows: tinted } = hits;
-  const extraShadows = lights > 3, colored = tinted && lights > 0;
+  const colored = tinted && lights > 0;
   const buffers = view.buffers + featureTables(features);
   const coverageRepair = setup.coverageRepair && indirect && buffers < limits.maxStorageBuffersPerShaderStage;
   return {
@@ -59,7 +60,7 @@ export function visibilityVariant(setup: VariantSetup, view: VariantView): Visib
     guide: view.guide && indirect,
     colored,
     tinted,
-    extraShadows,
+    lightSlots,
     origins: view.origins,
     deformed: view.deformed,
     occlusion: setup.occlusion && !features.interleavedAO,

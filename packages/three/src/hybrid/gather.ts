@@ -17,7 +17,7 @@ import { effectSettings, type RayEffects } from "./scene/effects.ts";
 import { meshPose } from "./scene/pose.ts";
 import { type DeformationPass, deformationIssue, placedVertex } from "./scene/deform.ts";
 import type { Shader } from "./graph/shader.ts";
-import type { ViewParams } from "./view/view.ts";
+import { shadowLightCapacity, type ViewParams } from "./view/view.ts";
 import { drawInstances } from "./scene/attributes.ts";
 import { decalSettings } from "./scene/decals.ts";
 import {
@@ -47,7 +47,7 @@ import {
   WORLD_SYNC_STRIDE,
 } from "./scene/instances.ts";
 import { ShadowSet } from "./lights/shadow-set.ts";
-import { castsShadow, isDirectLight, isDistant, knownReach, sunOf, type DirectLight as Light } from "./lights/lights.ts";
+import { castsShadow, isDirectLight, isDistant, sunOf, type DirectLight as Light } from "./lights/lights.ts";
 import { reflectionInput, reflectivePane, sharpPane, takesAirLight, supportsAlbedo, tracedSky, type Sky } from "./view/receiver.ts";
 import type { Panes } from "./raster/panes.ts";
 import { type BounceMaterials, missingCoverage } from "./tracing/bounce.ts";
@@ -169,7 +169,8 @@ interface SceneInput {
   deformations: DeformationPass;
   motion?: TemporalFilter["motion"];
   shadows: boolean;
-  maxShadowLights: number;
+  /** So many lights with a shadow need no slots at the pixels. */
+  fixedLights: number;
   worldEffects: boolean;
   bounce: boolean;
   /** False: transparent surfaces leave the light alone. */
@@ -332,7 +333,6 @@ export class SceneDraws {
     // A shadow proxy is often on a layer the main camera never draws.
     // Defer only those meshes until we know the lights, in either scene order.
     let proxies: THREE.Mesh[] | undefined;
-    params.unknownReach = 0;
     let sun: Light | undefined;
     if (!preview && scene.matrixWorldAutoUpdate) scene.updateMatrixWorld();
     if (!preview && !camera.parent && camera.matrixWorldAutoUpdate) camera.updateMatrixWorld();
@@ -452,24 +452,21 @@ export class SceneDraws {
       } else inspector?.other(o);
     });
 
-    const { shadows, maxShadowLights } = this.input;
+    const { shadows, fixedLights } = this.input;
     // Lamps can trade places where a uniform selects them. With few lights each has a place of its own in the material.
-    const free = shadows && routed && lights.length > 3;
+    const free = shadows && routed && lights.length > fixedLights;
     if (!preview) {
       const pool = this.shadowCandidates;
       pool.length = 0;
-      if (shadows && (free || lights.length > maxShadowLights)) {
+      if (shadows && (free || lights.length > shadowLightCapacity)) {
         for (const light of lights) pool.push(light);
         pool.sort((a, b) => a.id - b.id);
       }
     }
-    this.selection.select(lights, camera, maxShadowLights, !!preview, free);
-    for (const [i,light] of lights.entries()) {
-      if (!knownReach(light)) params.unknownReach |= 1 << i;
-      // Defer registration until the selected set is stable. Geometry masks
-      // are assigned later at submission, including off-camera proxies.
-      hits.writeLight(light, params.lights[i]);
-    }
+    this.selection.select(lights, camera, shadowLightCapacity, !!preview, free);
+    // Defer registration until the selected set is stable. Geometry masks
+    // are assigned later at submission, including off-camera proxies.
+    for (const [i,light] of lights.entries()) hits.writeLight(light, params.lights[i]);
     if (sun) hits.writeLight(sun, params.sun);
     else params.sun.color.fill(0);
     if (!preview) this.sun = sun;

@@ -139,8 +139,8 @@ async function main(){
   sun.position.set(1.25,0,5);
   await capture("back",types,[6]);
 
-  // Exercise both light storage paths with identical geometry. The fourth
-  // projected source lights the scene even when all primary slots are full.
+  // Exercise both light storage paths with identical geometry: up to three
+  // lights have a fixed place, and with a fourth every pixel has slots.
   // Local overrides, including an empty one, never inherit that source.
   scene.remove(sun,ambient);
   const group=[0xff0000,0xff0000,0xff0000,0x0000ff].map((color,i)=>{
@@ -163,8 +163,10 @@ async function main(){
   const lambert=Array<string>(9).fill("lambert");
   await capture("three",lambert);
   scene.add(group[3]);
+  shadowLights=4;
   await capture("four",lambert);
   scene.remove(group[3]);
+  shadowLights=3;
   await capture("restore",lambert);
   await next();
   pass.dispose();r.dispose();
