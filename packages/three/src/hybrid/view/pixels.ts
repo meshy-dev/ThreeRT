@@ -56,6 +56,8 @@ ${shownWGSL}${motion ? "@group(0) var velocity: texture_2d<f32>;\n" + decodeMoti
 ${guide ? reflectionGuide : ""}
 // The lobe of the reflections at a pixel, of its own material where the picture has it.
 fn lobeAt(p: vec2i, geometry: vec4f) -> vec4f { return ${guide ? "reflectionLobe(p, geometry)" : "geometry"}; }
+// The lobe that takes its light from the probes. Under a clear coat that is another one.
+fn glossAt(p: vec2i, geometry: vec4f) -> vec4f { return ${guide ? "glossLobe(p, geometry)" : "geometry"}; }
 
 ${depthWGSL}
 fn unproject(pixel: vec2i, size: vec2u, z: f32) -> vec4f {

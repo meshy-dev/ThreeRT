@@ -30,9 +30,9 @@ async function main() {
   renderer.setMRT(layout.mrt);
   renderer.setRenderTarget(target);
   const read = device.createBuffer({ size: 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-  async function pixel(m: T.Material, eligible = true, name: "materialAlbedo" | "reflectionSurface" = "materialAlbedo") {
+  async function pixel(m: T.Material, eligible = true, name: "materialAlbedo" | "reflectionSurface" = "materialAlbedo", apart = false) {
     const materials = new Set(eligible ? [m] : []);
-    normals.begin(layout, { albedoSurfaces: materials, reflectionSurfaces: materials });
+    normals.begin(layout, { albedoSurfaces: materials, reflectionSurfaces: materials }, false, undefined, apart);
     plane.material = normals.get(m, geo, false);
     renderer.render(scene, camera);
     const encoder = device.createCommandEncoder();
@@ -87,6 +87,22 @@ async function main() {
     const bytes = await pixel(m, true, "reflectionSurface");
     const found = T.DataUtils.fromHalfFloat(bytes[4] | bytes[5] << 8);
     if (Math.abs(found - width) > 3e-4) throw Error(`a lobe of ${width} came as ${found}`);
+  }
+  // With probes the rays are for the coat. The last channel has how much they count and the roughness that lies under it.
+  const none = new T.DataTexture(new Uint8Array(4), 1, 1);
+  none.needsUpdate = true;
+  const paint = { color: 0xffffff, metalness: 1, clearcoat: 1, clearcoatRoughness: 0.08 };
+  for (const [m, width, base, strength] of [
+    [new T.MeshPhysicalMaterial({ ...paint, roughness: 0.5 }), 0.08, 0.5, 0.04 * 0.92],
+    [new T.MeshPhysicalMaterial({ ...paint, roughness: 0.08 }), 0.08, 0.08, 0.92],
+    [new T.MeshPhysicalMaterial({ ...paint, roughness: 0.5, clearcoatMap: none }), 0.5, null, 0.5],
+    [new T.MeshPhysicalMaterial({ ...paint, roughness: 0.5, clearcoat: 0 }), 0.5, null, 0.5],
+  ] as const) {
+    const bytes = await pixel(m, true, "reflectionSurface", true);
+    const [z, w] = [4, 6].map(i => T.DataUtils.fromHalfFloat(bytes[i] | bytes[i + 1] << 8));
+    const under = w >= 2 ? (Math.floor(w / 2) - 1) / 62 : null, counts = w - 2 * Math.floor(w / 2);
+    if (Math.abs(z - width) > 3e-4 || (under === null) !== (base === null) || Math.abs((under ?? 0) - (base ?? 0)) > 0.009 || Math.abs(counts - strength) > 0.04)
+      throw Error(`a lobe of ${width} above ${base} came as ${z}, ${w}`);
   }
   console.log("material guide checks passed", JSON.stringify({ p, q, black, coat, half, missing }));
   __native.sys.exit(0);

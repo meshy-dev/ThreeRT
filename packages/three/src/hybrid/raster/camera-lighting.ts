@@ -13,7 +13,7 @@ import type { MeshletVelocity } from "./meshlet.ts";
 import { KeepLookup } from "./overrides.ts";
 import { carriesMap, keepStrength, noteSky, ownStrength, sharesSky } from "./own-sky.ts";
 import type { PaneReflections } from "./panes.ts";
-import { gatheredRadiance, mapRadiance, ownsEnvironment, reflectivePane, takesAirLight, tracedSky, type Sky } from "../view/receiver.ts";
+import { gatheredRadiance, mapRadiance, ownsEnvironment, probesUnderCoat, reflectivePane, takesAirLight, tracedSky, type Sky } from "../view/receiver.ts";
 import type { Surface } from "../scene/sections.ts";
 import type { ShadowMask } from "../lighting/shadow-mask.ts";
 import type { SkyTint } from "./sky-tint.ts";
@@ -73,6 +73,8 @@ export interface CameraLightingSetup {
   mask: ShadowMask;
   /** The diffuse and the specular light. */
   outputs: readonly THREE.Texture[];
+  /** The light of the probes for the base under a clear coat. */
+  gloss: THREE.Texture;
   fog?: VolumetricFog;
   panes?: PaneReflections;
   air?: LightVolume;
@@ -93,6 +95,8 @@ export interface CameraLightingSetup {
   specularVisibility: THREE.Node<"float">;
   /** Whether the rays have light for a draw. */
   receives(object: THREE.Object3D, material: THREE.Material): boolean;
+  /** Whether they know the clear coat of a draw. */
+  seesCoat(object: THREE.Object3D, material: THREE.Material): boolean;
   batch(object: THREE.Object3D): ReturnType<Parameters<MeshletVelocity["install"]>[1]>;
 }
 
@@ -104,6 +108,8 @@ export interface CameraLightingFrame {
   lights: readonly DirectLight[];
   candidates: readonly DirectLight[];
   variant: VisibilityVariant;
+  /** The rays of a surface with a clear coat are for the coat, and the probes light a rougher base. */
+  coatsApart: boolean;
   /** Rays that miss see the environment. */
   environment: boolean;
   /** Glass can get its reflection from the rays, whether or not there is any now. */
@@ -162,7 +168,7 @@ export class CameraLighting {
     const poses = frame.velocity?.finish();
     const key = [
       original.version, frame.environment, this.setup.media.cameraCount, variant.volumetricFog, frame.glass, frame.air, variant.colored, variant.lightSlots,
-      variant.interleavedGI, variant.screenProbes, routed, poses?.id, frame.meshlets, frame.mixed, !!frame.specularAA, frame.directSpecular, ...lights.map(light => light.id),
+      variant.interleavedGI, variant.screenProbes, frame.coatsApart, routed, poses?.id, frame.meshlets, frame.mixed, !!frame.specularAA, frame.directSpecular, ...lights.map(light => light.id),
     ].join();
     if (!this.contexts || original !== this.previous || this.key !== key) {
       this.build(frame, this.setup.shadows ? lights.slice() : [], routed, !!poses);
@@ -183,7 +189,7 @@ export class CameraLighting {
     const receiver = frame.mixed ? uniform(0).onObjectUpdate(({ object, material }) =>
       setup.receives(object!, material!) ? 1 : 0).greaterThan(0) : null;
     const accepts = (b: Builder) => acceptsLighting(b.material) && (!!receiver || setup.receives(b.object, b.material));
-    const [diffuse, specular] = setup.outputs.map(t => textureLoad(t, ivec2(screenCoordinate)));
+    const [diffuse, specular, gloss] = [...setup.outputs.slice(0, 2), setup.gloss].map(t => textureLoad(t, ivec2(screenCoordinate)));
     const traced = (b: Builder) => accepts(b) && !ownsEnvironment(b.material, skyOf(b, frame.environment));
     const surface = { receiver, accepts, traced, mask: setup.mask.first };
 
@@ -191,6 +197,8 @@ export class CameraLighting {
     const shadows = this.shadowOverrides(frame, lights, surface);
     const indirect = indirectLight(hooks, surface, frame.environment, variant.screenProbes);
     const { diffuseVisibility, specularVisibility } = setup;
+    const underCoat = (b: Builder) => frame.coatsApart && setup.seesCoat(b.object, b.material)
+      ? mix(specular.rgb, gloss.rgb, probesUnderCoat).mul(specularVisibility) : undefined;
     const make = (rasterShadows: () => boolean) => {
       const overrides = shadows.create(hooks.overrideNodes as Overrides | undefined, rasterShadows);
       if (moves) frame.velocity!.install(overrides, object => setup.batch(object));
@@ -204,7 +212,7 @@ export class CameraLighting {
           indirectDiffuse: indirect.diffuse(diffuse.rgb.mul(diffuseVisibility, relief)),
           indirectSpecular: indirect.openGloss(diffuse.rgb),
         }),
-        ...(setup.specular && { indirectSpecular: indirect.specular(specular.rgb.mul(specularVisibility)) }),
+        ...(setup.specular && { indirectSpecular: indirect.specular(specular.rgb.mul(specularVisibility), underCoat) }),
         getOutput: this.composition(frame, hooks.getOutput, merged =>
           shadows.used && merged !== overrides ? shadows.create(merged as Overrides, rasterShadows) : undefined),
       });
@@ -376,11 +384,11 @@ function indirectLight(hooks: ReturnType<typeof flow>, { receiver, accepts, trac
       const value = vec4(base.rgb.add(closed ? light.mul(creased(ambientOcclusion, diffuseColor.rgb)) : light), 1), where = given(b, receiver);
       return where ? where.select(value, base) : value;
     }),
-    specular: (rays: THREE.Node<"vec3">) => source<"vec4">(b => {
+    specular: (rays: THREE.Node<"vec3">, underCoat: (b: Builder) => THREE.Node<"vec3"> | undefined) => source<"vec4">(b => {
       if (traced(b)) {
-        const where = given(b, receiver);
-        gatheredRadiance(b as unknown as THREE.NodeBuilder).forEach((target, lobe) => {
-          const light = ownStrength(b, rays, lobe);
+        const where = given(b, receiver), gathered = gatheredRadiance(b as unknown as THREE.NodeBuilder);
+        gathered.forEach((target, lobe) => {
+          const light = ownStrength(b, (gathered.length > 1 && !lobe && underCoat(b)) || rays, lobe);
           target.assign(where ? where.select(light, target) : light);
         });
       }

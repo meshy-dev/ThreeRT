@@ -19,6 +19,7 @@ import { CameraLighting, routesShadows, separateShadows } from "./raster/camera-
 import { Features, featureTables } from "./features.ts";
 import { ShadowMask } from "./lighting/shadow-mask.ts";
 import { ViewRecording } from "./view/recording.ts";
+import { hasCoat } from "./view/receiver.ts";
 import { fixedLights, slotLimit } from "./view/shadow-channels.ts";
 import { reportBuilds, reportMaterials, reportSizes } from "./report.ts";
 import { SpecularAA } from "./raster/specular-aa.ts";
@@ -95,6 +96,9 @@ export class VisibilityPass {
   private readonly particles: ParticlePass;
   /** The diffuse and the specular light. */
   private readonly outputs: THREE.StorageTexture[] = [];
+  /** The light of the probes for what is under a clear coat, once the camera has seen one. */
+  private readonly gloss = new THREE.StorageTexture();
+  private coats = false;
   private readonly params = ViewParams.create();
   private readonly secondaryDistance?: number;
   readonly reflections?: ReflectionPass;
@@ -242,7 +246,7 @@ export class VisibilityPass {
       this.hits.sky = true;
       this.outputs.push(new THREE.StorageTexture());
     }
-    for (const texture of this.outputs) {
+    for (const texture of [...this.outputs, this.gloss]) {
       texture.type = THREE.HalfFloatType;
       texture.generateMipmaps = false;
     }
@@ -303,6 +307,7 @@ export class VisibilityPass {
     });
     this.lighting = new CameraLighting({
       outputs: this.outputs,
+      gloss: this.gloss,
       mask: this.mask,
       fog: parts.volumetricFog,
       panes: parts.thinReflections,
@@ -321,6 +326,7 @@ export class VisibilityPass {
       diffuseVisibility: this.diffuseVisibility,
       specularVisibility: this.specularVisibility,
       receives: (object, material) => this.receives(object, material),
+      seesCoat: (object, material) => this.draws.reflectionSurfaces.has(this.projected?.batch(object)?.source ?? this.deformations.source(material)),
       batch: object => this.projected?.batch(object),
     });
     this.uniform = device.createBuffer({
@@ -711,6 +717,11 @@ export class VisibilityPass {
       aa.begin(size.x, size.y, stats.outputWidth, stats.outputHeight) ? aa : undefined;
   }
 
+  /** With probes, a clear coat and the surface under it have light of their own. The probes need our history for that. */
+  private coatsApart(stats: HybridStats, plan: FramePlan) {
+    return this.on.screenProbes && !!this.temporal?.keepsLight(plan) && !stats.reflectionGuideReason;
+  }
+
   private prepass(scene: THREE.Scene, camera: THREE.Camera, stats: HybridStats, plan: FramePlan) {
     const { renderer, gbuffer, size } = this;
     const previous = renderer.getRenderTarget();
@@ -744,7 +755,7 @@ export class VisibilityPass {
       // instead of a resolve box, which every layout supplies.
       renderer.setMRT(gbuffer.layout.mrt);
       renderer.setRenderTarget(gbuffer);
-      this.normals.begin(gbuffer.layout, this.draws, true, renderer.info.frame);
+      this.normals.begin(gbuffer.layout, this.draws, true, renderer.info.frame, this.coatsApart(stats, plan));
       this.guides.mixed = false;
       const draw = this.stage(scene, camera, stats, this.drawNormals, false);
       if (this.projected) renderer.drawingPipeline = this.projected;
@@ -928,19 +939,24 @@ export class VisibilityPass {
     // The sparse pass does not write the half-rate thin-reflection target.
     repair?.trace(graph, receivers!, { ...rays, ...expansion, ...occlusion("repaired occlusion", width, height) },
       batch.traceOcclusion, batch.traceShadows, batch.indirectLight);
-    if (targets !== outputs)
-      temporal!.accumulate(graph, batch, { ...surfaces, wideIn: expansion.wideIn, lightSlots, ...probes }, motion!, targets, outputs);
+    if (targets !== outputs) {
+      for (const material of this.draws.reflectionSurfaces) this.coats ||= hasCoat(material);
+      this.gloss.setSize(this.coats ? width : 1, this.coats ? height : 1, 1);
+      temporal!.accumulate(graph, batch, { ...surfaces, wideIn: expansion.wideIn, lightSlots, ...probes }, motion!, targets, outputs,
+        this.coats ? view.import("gloss", this.gloss) : undefined);
+    }
     stats.reflectionDenoisingBytes = temporal?.reflectionBytes ?? 0;
     stats.coverageRepairBytes = repair?.bytes ?? 0;
     this.features.report(stats);
   }
 
-  private context(original: Context, rasterShadows: boolean, glass: boolean) {
+  private context(original: Context, rasterShadows: boolean, glass: boolean, coatsApart: boolean) {
     return this.lighting.update({
       original,
       lights: this.lights,
       candidates: this.draws.shadowCandidates,
       variant: this.current!.variant,
+      coatsApart,
       environment: this.params.environment !== 0,
       glass,
       air: !!this.features.parts.lightVolume,
@@ -1166,7 +1182,7 @@ export class VisibilityPass {
       this.loops?.update(camera, this.lights, this.gbuffer);
       const { thinReflections, volumetricFog } = this.features.parts, glass = !!thinReflections && !plan.joint;
       if (this.current!.variant.interleavedGI || glass) this.skyTint.update(this.params);
-      renderer.contextNode = this.context(original, enabled, glass);
+      renderer.contextNode = this.context(original, enabled, glass, this.coatsApart(stats, plan));
       const before = this.warmup?.prepared ?? 0;
       if (this.projected) {
         renderer.drawingPipeline = this.projected;
@@ -1272,7 +1288,7 @@ export class VisibilityPass {
     this.seed?.draw.dispose();
     this.retainedPrepass?.clear();
     this.normals.dispose();
-    for (const t of this.outputs) t.dispose();
+    for (const t of [...this.outputs, this.gloss]) t.dispose();
     this.loops?.dispose();
     this.uniform.destroy();
     this.hits.dispose();
