@@ -12,6 +12,7 @@ import {
   F_Schlick,
   float,
   frameId,
+  materialClearcoatRoughness,
   materialRoughness,
   metalness,
   mix,
@@ -373,6 +374,11 @@ export function fullyRough(material: T.Material) {
     ? base.and(clearcoat.lessThanEqual(0).or(clearcoatRoughness.equal(1))) : base;
 }
 
+// Below 0.045 three.js draws every surface alike, for the sake of its environment map. At fifty metres that lobe is half a metre
+// wide. The rays follow the material: a pane of glass shows the windows across the street.
+const ownWidth = (drawn: T.Node<"float">, node: T.Node | null | undefined, material: T.Node<"float">) =>
+  drawn.sub(float(MIRROR).sub(node ? float(node as T.Node<"float">) : material).max(0)).max(0);
+
 // One incoming radiance estimate is shared by the two layers. Preserve a
 // pure lobe exactly. For a mixture use the relative peak response to guide
 // its direction and spread. Never use rounded half-floats to prove a zero.
@@ -380,17 +386,15 @@ export function reflectionSurface(material: T.Material) {
   const { base, coat } = lobes(material);
   const peak = base.abs().r.max(base.abs().g).max(base.abs().b);
   let n = normalWorld;
-  // Below 0.045 three.js draws every surface alike, for the sake of its environment map. At fifty metres that lobe is half a metre
-  // wide. The rays follow the material: a pane of glass shows the windows across the street.
-  const { roughnessNode } = material as Surface, own = roughnessNode ? float(roughnessNode as T.Node<"float">) : materialRoughness;
-  let width: T.Node<"float"> = roughness.sub(float(MIRROR).sub(own).max(0)).max(0);
+  const { roughnessNode, clearcoatRoughnessNode } = material as Surface;
+  let width: T.Node<"float"> = ownWidth(roughness, roughnessNode, materialRoughness);
   let strength = peak;
   if (coat) {
     strength = peak.add(coat);
     const fraction = coat.div(strength.max(1e-8));
     const coatNormal = clearcoatNormalView.transformNormalByInverseViewMatrix(cameraViewMatrix);
     n = mix(n, coatNormal, fraction);
-    width = mix(roughness, clearcoatRoughness, fraction);
+    width = mix(width, ownWidth(clearcoatRoughness, clearcoatRoughnessNode, materialClearcoatRoughness), fraction);
   }
   return vec4(packNormal(n), width, fullyRough(material).select(float(-1), strength.saturate()));
 }

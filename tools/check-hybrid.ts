@@ -1295,8 +1295,9 @@ if (!log.includes("hardware ray queries: true")) {
     const cold=error(image("cold"),reference), edit=error(image("edit"),reference);
     const stable=error(image("still"),image("steady")), late=error(image("late"),reference), stale=error(image("still"),reference);
     console.log("[hybrid] reflected animation",method,{stale,cold,edit,late,stable});
-    // Beside an edge, some of the past fits the surroundings for a few frames.
-    assert.ok(cold>0 && edit<stale*.4 && late<cold*1.3 && stable<cold*.3,"stale reflection or loss of temporal stability");
+    // Beside an edge, some of the past fits the surroundings for a few frames. A sharp mirror has little noise of its own, so
+    // that is measured against the past itself.
+    assert.ok(cold>0 && edit<stale*.4 && late<cold+stale*.05 && stable<cold*.3,"stale reflection or loss of temporal stability");
   }
   await runFixture("reflection-history", /reflection history checks passed/);
   const linear = (v: number) => v <= 10 ? v / (255 * 12.92) : ((v / 255 + 0.055) / 1.055) ** 2.4;

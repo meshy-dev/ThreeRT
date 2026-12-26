@@ -58,7 +58,8 @@ struct HistoryShare { weight: f32, frames: f32, confidence: f32 }
 // surface moves on the screen, what it shows moves in its own way, and the past is soon in the wrong place: the smoother
 // the surface, the more that shows.
 fn reflectionFrames(rough: f32, moves: bool) -> f32 {
-  if (!moves) { return mix(3.0,12.0,saturate(rough/0.05)); }
+  // With a ray for every pixel a still mirror has nearly no noise. Without one the frames fill in the pixels between.
+  if (!moves) { return select(12.0,mix(3.0,12.0,saturate(rough/0.05)),reflectionStride == 1); }
   return clamp(1.0+32.0*rough*(1.0-exp2(-200.0*rough*rough)),3.0,12.0);
 }
 
