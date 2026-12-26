@@ -26,6 +26,7 @@ mod conv;
 mod device;
 mod icb;
 mod icb_probe;
+mod inline;
 mod library_from_metallib;
 mod surface;
 mod time;
