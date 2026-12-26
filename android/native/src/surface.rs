@@ -400,7 +400,7 @@ impl VulkanWindow {
             });
             if let Some(out) = shown {
                 check_device()?;
-                return Ok((out.drew, false));
+                return Ok((out.drew, out.blitted));
             }
         }
         let out = webgpu::end_window_frame();

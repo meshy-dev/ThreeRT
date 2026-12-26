@@ -3,7 +3,7 @@
 //! Asynchronous observers register in submission order on the worker.
 //! Present and synchronous observers join the CPU work without waiting for the GPU.
 
-use crate::canvas::Canvas;
+use crate::canvas::{Blitter, Canvas};
 use crate::res::Change;
 use crate::timing::{Timer, ViewScope};
 use crate::{
@@ -157,10 +157,32 @@ enum Job {
     BeginView(Packet, Box<Timer>),
     EndView(Packet, u32),
     Flush(Packet, Vec<u32>),
-    Present(Packet, Vec<u32>, Option<wgpu::SurfaceTexture>),
+    Present(Packet, Vec<u32>, Option<Picture>),
     Snapshot,
     Resources(Vec<Change>, Vec<Doomed>),
     Stop,
+}
+
+/// The image that goes to the screen, and the canvas to copy into it first if that has another size or format.
+pub(crate) struct Picture {
+    pub frame: wgpu::SurfaceTexture,
+    pub canvas: Option<(wgpu::Texture, bool)>,
+}
+
+impl Picture {
+    fn show(self, g: &Gpu, blitter: &mut Option<Blitter>) {
+        if gpu::is_lost() {
+            return;
+        }
+        let Self { frame, canvas } = self;
+        if let Some((canvas, opaque)) = canvas {
+            blitter
+                .get_or_insert_with(|| Blitter::new(&g.device))
+                .blit(&g.device, &g.queue, &canvas, &frame.texture, opaque);
+        }
+        crate::overlay::draw(&g.device, &g.queue, &frame.texture);
+        g.queue.present(frame);
+    }
 }
 
 /// Writes and already encoded native work (e.g. acceleration structure builds)
@@ -569,6 +591,7 @@ impl Worker {
                 let mut st = State::default();
                 let mut clears = Vec::new();
                 let mut batch: Option<BatchEncoder> = None;
+                let mut blitter = None;
                 while let Ok(job) = rx.recv() {
                     let start = Instant::now();
                     let remaining = match job {
@@ -675,7 +698,7 @@ impl Worker {
                             st.stats.replay_ns += start.elapsed().as_nanos() as u64;
                             mem::take(&mut clears)
                         }
-                        Job::Present(packet, release, frame) => {
+                        Job::Present(packet, release, picture) => {
                             flush_batch(&mut batch, &mut st, &g.device, &mut clears, &recycle_tx);
                             packet.apply(&mut st, g.as_ref(), &mut clears);
                             flush_inline(&mut st, g.as_ref(), false);
@@ -685,13 +708,8 @@ impl Worker {
                             }
                             clears.clear();
                             st.stats.replay_ns += start.elapsed().as_nanos() as u64;
-                            if let Some(frame) = frame {
-                                if !crate::gpu::is_lost() {
-                                    crate::overlay::draw(&g.device, &g.queue, &frame.texture);
-                                    g.queue.present(frame);
-                                } else {
-                                    drop(frame);
-                                }
+                            if let Some(picture) = picture {
+                                picture.show(&g, &mut blitter);
                             }
                             if present_tx
                                 .send(PresentReply {
@@ -1009,17 +1027,17 @@ pub(crate) fn wait_present_for(st: &mut State, budget: Option<Duration>) -> bool
 fn enqueue_present(
     st: &mut State,
     release: Vec<u32>,
-    frame: Option<wgpu::SurfaceTexture>,
-) -> Result<(), Option<wgpu::SurfaceTexture>> {
+    picture: Option<Picture>,
+) -> Result<(), Option<Picture>> {
     let packet = Packet::take(st);
     st.replay.sent_clears.clear();
     st.replay.progress = Progress::Idle;
-    if let Err(job) = st.replay.send(Job::Present(packet, release, frame)) {
-        let Job::Present(packet, _, frame) = *job else {
+    if let Err(job) = st.replay.send(Job::Present(packet, release, picture)) {
+        let Job::Present(packet, _, picture) = *job else {
             unreachable!()
         };
         packet.restore(st);
-        return Err(frame);
+        return Err(picture);
     }
     st.replay.present_in_flight = true;
     Ok(())
@@ -1029,7 +1047,8 @@ pub(crate) fn present(
     st: &mut State,
     g: &Gpu,
     release: Vec<u32>,
-    frame: wgpu::SurfaceTexture,
+    picture: Picture,
+    blitter: &mut Option<Blitter>,
     before: impl FnOnce(),
 ) {
     if st.replay.present_in_flight {
@@ -1038,19 +1057,13 @@ pub(crate) fn present(
     before();
     if st.replay.worker.is_none() {
         flush_inline(st, g, true);
-        if !gpu::is_lost() {
-            crate::overlay::draw(&g.device, &g.queue, &frame.texture);
-            g.queue.present(frame);
-        }
+        picture.show(g, blitter);
         return;
     }
-    if let Err(frame) = enqueue_present(st, release, Some(frame)) {
+    if let Err(picture) = enqueue_present(st, release, Some(picture)) {
         flush_inline(st, g, true);
-        if let Some(frame) = frame {
-            if !gpu::is_lost() {
-                crate::overlay::draw(&g.device, &g.queue, &frame.texture);
-                g.queue.present(frame);
-            }
+        if let Some(picture) = picture {
+            picture.show(g, blitter);
         }
     }
 }
