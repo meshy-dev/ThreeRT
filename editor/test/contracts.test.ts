@@ -25,7 +25,7 @@ function files(root: string, skip: (path: string) => boolean = () => false): str
 
 test("every contract names the tests that hold it, and they exist", () => {
   const page = readFileSync(join(editor, "INTENTION.md"), "utf8"), rows = [...page.matchAll(/^\| (\d+) \| (.+?) \| (.+) \|$/gm)], known = new Map<string, string>();
-  assert.ok(rows.length >= 7, "a contract was dropped");
+  assert.ok(rows.length >= 8, "a contract was dropped");
   assert.deepEqual(rows.map(r => r[0]), page.match(/^\s*\|\s*\d.*$/gm), "a row that is not written as the others, or names no test");
   // A later contract can stand in any of the tables.
   assert.deepEqual(rows.map(r => Number(r[1])).sort((a, b) => a - b), rows.map((_, i) => i + 1), "each number once, and none left out");

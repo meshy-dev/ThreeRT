@@ -21,9 +21,8 @@ For HTML controls on macOS and Windows, build [Knot studio](../webgpu/sample/dom
 ## Change 3D assets
 
 `node cli/threert.ts edit apply rock --project ../my-game --step '{"op":"flatten","where":"top"}'` changes an asset with a list
-of operations that can be undone and adjusted, and leaves its file as it is. `threert edit` also takes over what another
-program has made of an asset, and exports the result as a GLB. Builds don't take the edits along yet. See the
-[editor](../editor/README.md).
+of operations that can be undone and adjusted, and leaves its file as it is. `threert edit export rock` writes the result as
+a GLB. Builds don't take the edits along yet. See the [editor](../editor/README.md).
 
 ## Android and iOS
 

@@ -1,4 +1,4 @@
-// Reads and writes GLB files for the asset editor, in Node and in the game.
+// Reads and writes GLB files.
 //
 // The glTF JSON is edited in place and new data is appended to the binary chunk, so whatever an edit does not
 // mention (extras, unknown extensions, names, skins, animations, extra chunks) comes out as it went in.
@@ -14,7 +14,7 @@ export interface Gltf {
   accessors?: GltfAccessor[];
   bufferViews?: { buffer: number; byteOffset?: number; byteLength: number; byteStride?: number; target?: number }[];
   buffers?: { byteLength: number; uri?: string }[];
-  skins?: { joints: number[]; inverseBindMatrices?: number; skeleton?: number }[];
+  skins?: { joints: number[]; inverseBindMatrices?: number }[];
   animations?: { name?: string; samplers: { input: number }[] }[];
   images?: { mimeType?: string; uri?: string; bufferView?: number; name?: string }[];
   textures?: { source?: number; sampler?: number; extensions?: Record<string, { source?: number }> }[];
@@ -38,13 +38,11 @@ export interface GltfMaterial {
     baseColorTexture?: TextureInfo; metallicRoughnessTexture?: TextureInfo;
   };
   emissiveFactor?: number[];
-  normalTexture?: TextureInfo; occlusionTexture?: TextureInfo; emissiveTexture?: TextureInfo;
-  alphaMode?: "OPAQUE" | "MASK" | "BLEND"; alphaCutoff?: number; doubleSided?: boolean;
+  alphaMode?: "OPAQUE" | "MASK" | "BLEND";
   extensions?: Record<string, any>;
   [key: string]: unknown;
 }
-export interface TextureInfo { index: number; texCoord?: number; scale?: number; strength?: number; extensions?: { KHR_texture_transform?: TextureShift } & Record<string, unknown> }
-export interface TextureShift { offset?: number[]; rotation?: number; scale?: number[]; texCoord?: number }
+export interface TextureInfo { index: number; texCoord?: number; extensions?: { KHR_texture_transform?: { offset?: number[]; rotation?: number; scale?: number[]; texCoord?: number } } & Record<string, unknown> }
 export interface GltfAccessor {
   bufferView?: number; byteOffset?: number; componentType: number; count: number; type: string;
   normalized?: boolean; min?: number[]; max?: number[]; sparse?: { count: number; indices: { bufferView: number; byteOffset?: number; componentType: number }; values: { bufferView: number; byteOffset?: number } };

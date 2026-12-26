@@ -5,5 +5,5 @@
     "lib": ["ES2024"],
     "types": ["node"]
   },
-  "include": ["*/*.ts", "sample/rock-yard/*.ts"]
+  "include": ["*/*.ts"]
 }

@@ -192,7 +192,7 @@ test("a draft that is not as this ThreeRT makes it is refused with the reason an
     [changed(d => { delete d.source; }), /no source/], [changed(d => { d.versions = {}; }), /no list of versions/],
     [changed(d => { d.versions[1].id = 1; }), /a number higher than the one before/], [changed(d => { d.versions.reverse(); }), /a number higher/], [changed(d => { d.versions[0] = null; }), /a number higher/],
     [changed(d => { d.versions[0].steps = "none"; }), /a list of steps/], [changed(d => { d.current = 9; }), /There is no version 9/], [changed(d => { delete d.current; }), /There is no version undefined/],
-    [changed(d => { d.look = 1; }), /a field that this ThreeRT does not know/], [changed(d => { d.versions[0].sliders = []; }), /a field that this ThreeRT does not know/],
+    [changed(d => { d.look = 1; }), /a field that this ThreeRT does not know/], [changed(d => { d.versions[0].look = 1; }), /a field that this ThreeRT does not know/],
     [changed((_, p) => { p.op = "bend"; }), /push1: There is no operation "bend"/], [changed((_, p) => { p.op = "constructor"; }), /There is no operation "constructor"/],
     [changed((_, p) => { p.values.distance = 1e9; }), /push1: distance is 1000000000\. Allowed: -\d/], [changed((_, p) => { p.values.turns = 1; }), /push has no value called "turns"/], [changed((_, p) => { p.look = 1; }), /push has no value called "look"/],
     [changed((_, _p, f) => { f.where = "all"; }), /flatten can't work on "all"/], [changed((_, _p, f) => { f.above = 0.9; f.below = 0.1; }), /Nothing lies between those heights/],

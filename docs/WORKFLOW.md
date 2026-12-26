@@ -24,9 +24,8 @@ What the renderer's code may be written from is in [PROVENANCE.md](PROVENANCE.md
 ## The editor
 
 [editor/INTENTION.md](../editor/INTENTION.md) says what the editor is for and holds its contracts, such as that a project's
-own files are never written and that a saved edit can always be read. Read it before changing anything in `editor/`; a
-change that breaks a contract needs the word of the people who own the editor first. The tests that hold the contracts run
-with `npm test`.
+own files are never written. Read it before changing anything in `editor/`; a change that breaks a contract needs the word
+of the people who own the editor first. The tests that hold the contracts run with `npm test`.
 
 ## The merge gate
 
