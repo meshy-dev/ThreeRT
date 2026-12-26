@@ -72,7 +72,7 @@ async function main() {
     const pass = createHybridPass(renderer, { shadows: true, maxShadowLights, lightRadius:0, denoiser:"off" });
     await next();
     pass.render(scene,camera);
-    if (pass.stats.lights !== (maxShadowLights ?? 3)) throw Error("incorrect default or reduced light budget");
+    if (pass.stats.lights !== 11) throw Error("the slots of a pixel are no limit for the picture");
     await next();
     pass.dispose();
   }

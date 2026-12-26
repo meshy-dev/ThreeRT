@@ -8,7 +8,7 @@ import { context, mrt, uniform } from "three/tsl";
 import type { ReflectionDebugView } from "./lighting/reflection-debug.ts";
 import { viewShaders } from "./view-shaders.ts";
 import { Light as SceneLight } from "./view/light.ts";
-import { shadowLightCapacity, ViewParams, writeCamera, writeSettings } from "./view/view.ts";
+import { ViewParams, writeCamera, writeSettings } from "./view/view.ts";
 import { HitQueue } from "./tracing/hit-queue.ts";
 import { CoverageRepair } from "./tracing/coverage.ts";
 import { directPlan, type FramePlan } from "./view/frame-plan.ts";
@@ -19,7 +19,7 @@ import { CameraLighting, routesShadows, separateShadows } from "./raster/camera-
 import { Features, featureTables } from "./features.ts";
 import { ShadowMask } from "./lighting/shadow-mask.ts";
 import { ViewRecording } from "./view/recording.ts";
-import { maskLayers } from "./view/shadow-channels.ts";
+import { fixedLights, slotLimit } from "./view/shadow-channels.ts";
 import { reportBuilds, reportMaterials, reportSizes } from "./report.ts";
 import { SpecularAA } from "./raster/specular-aa.ts";
 import { TextureBias } from "./raster/texture-bias.ts";
@@ -137,8 +137,7 @@ export class VisibilityPass {
   private readonly proxyTolerance: number;
   private readonly visible?: VisibleTriangles;
   private readonly chunks?: RayChunks;
-  private readonly mask = new ShadowMask();
-  private readonly maxShadowLights: number;
+  private readonly mask: ShadowMask;
   private readonly skyTint = new SkyTint();
   private readonly loops?: LightLoops;
   private readonly lighting: CameraLighting;
@@ -178,9 +177,10 @@ export class VisibilityPass {
     this.backend = backend;
     this.shadows = options.shadows ?? true;
     this.proxyTolerance = options.proxyTolerance ?? 0;
-    const maxShadowLights = this.maxShadowLights = options.maxShadowLights ?? 3;
-    if (!Number.isInteger(maxShadowLights) || maxShadowLights < 1 || maxShadowLights > shadowLightCapacity)
-      throw new RangeError("maxShadowLights must be an integer from 1 to 11");
+    const { maxShadowLights = 7 } = options;
+    if (!Number.isInteger(maxShadowLights) || maxShadowLights < 1 || maxShadowLights > slotLimit)
+      throw new RangeError("maxShadowLights must be an integer from 1 to " + slotLimit);
+    this.mask = new ShadowMask(maxShadowLights);
     const plan = planSampling(options);
     this.samplingPlan = plan;
     this.graph = new RenderGraph(device);
@@ -290,7 +290,7 @@ export class VisibilityPass {
       deformations: this.deformations,
       motion: this.temporal?.motion,
       shadows: this.shadows,
-      maxShadowLights: this.shadows ? maxShadowLights : 3,
+      fixedLights: Math.min(fixedLights, maxShadowLights),
       worldEffects: options.effects === "world",
       bounce: !!this.bounce,
       occlusion: params.occlusionSamples > 0 || plan.interleavedGI,
@@ -368,6 +368,7 @@ export class VisibilityPass {
       history: !!this.temporal?.keepsLight(plan),
       sky: this.params.environment !== 0,
       lights: stats.lights,
+      lightSlots: this.mask.slotsFor(stats.lights),
       guide: stats.reflectionGuide,
       origins: surface.origins,
       deformed: surface.vertexMotion,
@@ -796,15 +797,14 @@ export class VisibilityPass {
     let sources: readonly Light[] = shadowCandidates.length ? shadowCandidates : lights;
     // Their interleaved light is that of the sun, with or without a shadow.
     if (variant.interleavedGI && sun && !sources.includes(sun)) sources = [...sources, sun];
-    // With more than three lights, make room for as many as there can be, so that this happens once.
-    this.mask.setSize(this.size.x, this.size.y, maskLayers(lights.length > 3 ? this.maxShadowLights : lights.length));
+    this.mask.setSize(this.size.x, this.size.y, variant.lightSlots);
     // Materials can glow, and they can have lights that the scene does not.
     const changed = hits.emissions?.finish() ?? false;
     stats.historyFrames = this.temporal?.prepare(
       params, scene, camera, renderer.getRenderTarget(), lights,
       this.bounce ? hits.sceneLights : sources,
       changed || hits.materialLightsChanged, this.surfaceContext.standard ? this.sky : undefined, plan, signalSources(variant, !!hits.paths),
-      this.mask.layers
+      variant.lightSlots
     ) ?? 0;
     if (this.temporal?.lighting.jumped) this.features.lightJumped();
     stats.localMotionRegions = params.regionCount;
@@ -870,6 +870,12 @@ export class VisibilityPass {
     this.outputTextures.length = 0;
     this.outputTextures.push(...outputs.map(output => output.resource!));
     const motion = temporal?.reproject(graph, batch.reproject!, surfaces, outputs);
+    // Which lights every pixel has a shadow of.
+    const lightSlots = batch.pickLights && this.mask.recordSlots(view);
+    if (lightSlots) view.dispatch(batch.pickLights!, {
+      ...surfaces, velocity: motion?.velocity, lightSlotsOut: lightSlots,
+      ...stats.raySampling === "adaptive" && temporal?.previousShadows(graph, outputs[0], lightSlots),
+    }, width, height);
     if (reflections?.reuse) Object.assign(surfaces, reflections.record(graph, surfaces.depth as Handle<GPUTexture>, motion!.velocity, stats.reflectionHistory));
     this.bounce?.updateLights(graph);
 
@@ -895,7 +901,7 @@ export class VisibilityPass {
       shadowDelta: gbuffer.shadowDelta && view.attachment("shadow origins", gbuffer.shadowDelta),
       visibility: traced[0], diffuseOut: traced[1], specularOut: traced[2],
       ...color?.rays, ...thinReflections?.record(view),
-      coverageList: receivers, rayCounts, radiance: cache, ...probes,
+      coverageList: receivers, rayCounts, radiance: cache, lightSlots, ...probes,
     };
 
     // The shadows take the occlusion of the same cells along, which has rays of its own.
@@ -923,7 +929,7 @@ export class VisibilityPass {
     repair?.trace(graph, receivers!, { ...rays, ...expansion, ...occlusion("repaired occlusion", width, height) },
       batch.traceOcclusion, batch.traceShadows, batch.indirectLight);
     if (targets !== outputs)
-      temporal!.accumulate(graph, batch, { ...surfaces, wideIn: expansion.wideIn, ...probes }, motion!, targets, outputs);
+      temporal!.accumulate(graph, batch, { ...surfaces, wideIn: expansion.wideIn, lightSlots, ...probes }, motion!, targets, outputs);
     stats.reflectionDenoisingBytes = temporal?.reflectionBytes ?? 0;
     stats.coverageRepairBytes = repair?.bytes ?? 0;
     this.features.report(stats);

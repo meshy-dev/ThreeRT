@@ -65,16 +65,16 @@ fn previousPose(p: vec2i, world: vec3f) -> vec4f {
 // writes an exact integer to velocity.w. The history of the diffuse light has a
 // spare alpha channel for two 5-bit RMS residuals (at most 1023 in binary16),
 // its own in the low bits and that of the reflections above.
-export const classifyHistory = (bounce: boolean) => /* wgsl */ `
+export const classifyHistory = (bounce: boolean, lightSlots: number) => /* wgsl */ `
 fn budgetFlags(q: vec2i, speed: f32, info: vec4f, facing: f32, response: f32, measured: bool) -> u32 {
   // The mask includes light intensity / AO strength. Recover occlusion
   // before testing the two flat ends of each visibility distribution.
   let mask = textureLoad(previousMask,q,0,0);
   var flags = 0u;
-  for (var i = 0u; i < min(3u, params.lightCount); i++) {
+  ${lightSlots ? "" : `for (var i = 0u; i < min(3u, params.lightCount); i++) {
     let occlusion = (1.0 - mask[i]) / max(params.lights[i].shadow, 1e-4);
     if (occlusion > 0.025 && occlusion < 0.975) { flags |= 1u << i; }
-  }
+  }`}
   let ao = (1.0 - mask.w) / max(params.occlusionStrength,1e-4);
   if (ao > 0.08 && ao < 0.92) { flags |= FULL_AO; }
   ${bounce ? `let residual = u32(textureLoad(previousDiffuse,q,0).a);
@@ -116,14 +116,14 @@ fn budgetFlags(q: vec2i, speed: f32, info: vec4f, facing: f32, response: f32, me
       if ((flags & FULL_REFLECTION) == 0u) { flags &= ~SECOND_REFLECTION; }
     }
   }
-  // A different lamp must receive its first full budget even in a
+  ${lightSlots ? "" : `// A different lamp must receive its first full budget even in a
   // stationary region. The old channel describes a different shadow.
   for (var i = 0u; i < min(3u, params.lightCount); i++) {
     if (params.shadowHistory[0][i] == 0.0) { flags |= 1u << i; }
-  }
+  }`}
   // So must any other signal that starts over. The errors of the reflections
   // are in the history of the diffuse light.
-  if (params.shadowHistory[0].w == 0.0) { flags |= FULL_AO; }
+  if (params.occlusionHistory == 0.0) { flags |= FULL_AO; }
   ${bounce ? `if (params.diffuseAge < 2.0) { flags |= FULL_DIFFUSE | SECOND_DIFFUSE; }
   if (min(params.diffuseAge,params.reflectionAge) < 2.0) { flags |= FULL_REFLECTION | SECOND_REFLECTION; }` : ""}
   return flags;

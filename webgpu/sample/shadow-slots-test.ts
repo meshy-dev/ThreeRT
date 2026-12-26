@@ -1,6 +1,6 @@
 // One fixed scene, two competing sets of lights. Explicit cast flags on a
-// separate pass are the reference for per-frame selection. Lights outside
-// the budget stay on and keep illuminating the panel.
+// separate pass are the reference for the lights that every pixel picks. The
+// others stay on and keep illuminating the panel.
 import * as T from "three/webgpu";
 import { vec3 } from "three/tsl";
 import { createHybridPass } from "@threert/three/hybrid";
@@ -21,7 +21,7 @@ async function main() {
   let builds = 0;
   mat.receivedShadowNode = (mask = vec3(1)) => {
     builds++;
-    return mask.mul(vec3(0.91, 0.98, 0.86));
+    return mask.mul(vec3(0.91, 0.98, 0.86)).add(vec3(0.09, 0.02, 0.14));
   };
   const panel = new T.Mesh(new T.PlaneGeometry(7, 5), mat);
   panel.receiveShadow = true;
@@ -38,7 +38,7 @@ async function main() {
   for (const budget of [1, 4]) {
     for (const reference of [false, true]) {
       const pass = createHybridPass(renderer, {
-        shadows: true, maxShadowLights: budget, shadowSamples: 1,
+        shadows: true, maxShadowLights: budget, shadowSamples: 1, lightRadius: 0,
         aoSamples: 0, diffuseSamples: 0, reflectionSamples: 0, rayScale: 1,
         denoiser: "off",
       });
@@ -54,7 +54,7 @@ async function main() {
           pass.render(scene, camera);
         }
         const s = pass.stats;
-        if (!s.active || s.lights !== budget || s.skippedMeshes) throw Error("Unexpected lighting " + JSON.stringify(s));
+        if (!s.active || s.lights !== (reference ? budget : lights.length) || s.skippedMeshes) throw Error("Unexpected lighting " + JSON.stringify(s));
         if (!step) first = builds;
         if (!reference && (!first || builds !== first)) throw Error("Rebuilt shadow graph " + [budget, first, builds]);
         const name = "slots-" + budget + "-" + (reference ? "explicit" : "uniform") + "-" + step;
@@ -64,17 +64,16 @@ async function main() {
       pass.dispose();
     }
   }
-  // Move the view across the priority boundary of two fixed lamps.
-  // A warm frame must show the new shadow exactly, without cutting the
-  // rest of the view. A hard point source removes sampling noise.
+  // Two fixed lamps and one slot: a pixel has the shadow of the one that is
+  // nearer. A warm frame must show what a new view shows, without cutting the
+  // rest of it. A hard point source removes sampling noise.
   scene.remove(...lights);
-  const pair = [-1.6, 1.6].map(x => {
+  for (const x of [-1.6, 1.6]) {
     const lamp = new T.PointLight(0xffffff, 8, 12);
     lamp.position.set(x,0,3);
     lamp.castShadow = true;
     scene.add(lamp);
-    return lamp;
-  });
+  }
   const motion = createHybridPass(renderer, {
     shadows: true, maxShadowLights: 1, shadowSamples: 1, lightRadius: 0,
     aoSamples: 0, diffuseSamples: 0, reflectionSamples: 0, rayScale: 1,
@@ -82,11 +81,7 @@ async function main() {
   });
   for (let i = 0; i < 6; i++) {
     camera.position.x = i < 3 ? -0.8 : 0.8;
-    if (i === 5) {
-      // Force the right light independently of the automatic ranking.
-      pair[0]!.castShadow = false;
-      motion.resetHistory();
-    }
+    if (i === 5) motion.resetHistory();
     await next();
     motion.render(scene,camera);
     if (!motion.stats.active || motion.stats.historyFrames !== (i === 5 ? 1 : i + 1))
