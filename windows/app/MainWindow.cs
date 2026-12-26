@@ -492,6 +492,12 @@ public sealed class MainWindow : Window
 
     void Key(KeyRoutedEventArgs e, bool down)
     {
+        // A dialog has the keys to itself. The page only hears of those that come up: one may have been held till now.
+        if (dialogOpen)
+        {
+            if (!down && Playing) Page.Shared.Key(e, false);
+            return;
+        }
         var ctrl = (Native.GetKeyState(0x11) & 0x8000) != 0;
         var shift = (Native.GetKeyState(0x10) & 0x8000) != 0;
         var alt = e.KeyStatus.IsMenuKeyDown;
