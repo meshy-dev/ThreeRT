@@ -668,9 +668,9 @@ export class MotionTable {
     this.rows.set(batch.offset + instance, a);
   }
 
-  /** Rays hit this instance at `slot`. */
+  /** Rays hit this instance at `slot`, or not at all without one. */
   place(batch: MotionBatch, instance: number, slot: number) {
-    if (!batch.instances[instance].moved) return;
+    if (slot < 0 || !batch.instances[instance].moved) return;
     this.moverFrames.set(slot, this.frame);
     this.mover[0] = batch.offset + instance + 1;
     this.movers.set(slot, this.mover);
