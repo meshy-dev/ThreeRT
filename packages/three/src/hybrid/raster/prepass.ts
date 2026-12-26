@@ -6,6 +6,7 @@ import { sourceGraph } from "../view/source.ts";
 import {
   packNormal,
   createReceiver,
+  hasCoat,
   packReceiver,
   receiverRoughness,
   reflectionSurface,
@@ -117,6 +118,8 @@ export class NormalMaterials {
   private moves = false;
   private attachments = false;
   private cachePerFrame = false;
+  /** The rays of a surface with a clear coat are for the coat. */
+  private apart = false;
 
   private surfaces?: ReadonlySet<THREE.Material>;
   private albedos?: ReadonlySet<THREE.Material>;
@@ -124,7 +127,7 @@ export class NormalMaterials {
   begin(layout = surfaceLayout(), sources?: {
     reflectionSurfaces?: ReadonlySet<THREE.Material>;
     albedoSurfaces?: ReadonlySet<THREE.Material>;
-  }, cachePerFrame = false, frame = this.frame + 1) {
+  }, cachePerFrame = false, frame = this.frame + 1, apart = false) {
     // Age by animation frame, but synchronize once for each camera.
     this.frame = frame;
     this.view++;
@@ -135,6 +138,7 @@ export class NormalMaterials {
     this.albedos = layout.albedo ? sources?.albedoSurfaces : undefined;
     this.attachments = layout.names.length > 1;
     this.cachePerFrame = cachePerFrame;
+    this.apart = apart;
   }
 
   get(
@@ -160,11 +164,11 @@ export class NormalMaterials {
     const albedo = !!this.albedos?.has(original) && !updatesMaterial(object);
     const shaded = surface || albedo;
     const cutout = hasCutout(mat) || discards || (this.pane && surface);
-    const coat = shaded && ((source as Surface).clearcoat > 0 || (source as Surface).clearcoatNode);
+    const coat = shaded && hasCoat(source), apart = coat && surface && this.apart;
     // 48 geometry variants per material and shading output combination.
     const base = mat.side + (flat ? 3 : 0) + (grouped ? 6 : 0) + (cutout ? 12 : 0) + (this.attachments ? 24 : 0);
-    const flags = Number(surface) + 2 * Number(albedo) + (coat ? 4 : 0);
-    const variant = grouped || cutout || origin || shaded || pulled ? base + 48 * (flags + 8 * (mat.id + 1)) : base;
+    const flags = Number(surface) + 2 * Number(albedo) + 4 * Number(coat) + 8 * Number(apart);
+    const variant = grouped || cutout || origin || shaded || pulled ? base + 48 * (flags + 16 * (mat.id + 1)) : base;
     const key = pulled ? variant + (this.scalar ? "r" : "s") + (delta ? "m" : "") + (id?.id ?? "") + ":" + (pulled.row?.id ?? "") :
       delta || position ? variant + ":" + (delta?.id ?? "") + ":" + (position?.id ?? "") : variant;
     const entry = this.entries.get(key) ??
@@ -190,7 +194,7 @@ export class NormalMaterials {
                 : {}),
               ...(id ? { shadowDelta: meshletSurface(id, this.scalar) } : {}),
               ...(delta ? { vertexDelta: vec4(delta, 1) } : {}),
-              ...(surface ? { reflectionSurface: reflectionSurface(source) } : {}),
+              ...(surface ? { reflectionSurface: reflectionSurface(source, apart) } : {}),
               ...(albedo ? { materialAlbedo: materialAlbedo(source) } : {}),
             })
           : null;

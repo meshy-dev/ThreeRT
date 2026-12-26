@@ -106,7 +106,7 @@ fn reproject(@builtin(global_invocation_id) gid: vec3u) {
         ${adaptive ? `if (all(px == sourcePixel(px/stride,size))) {
           ${guide ? `let lobe = resolvedLobe(surface,vec4f(decodeOct(attr.xy),row.info.y));
           let info = vec4f(row.info.x,lobe.w,row.info.zw);
-          flags = budgetFlags(q,length(velocity),info,dot(dir,lobe.xyz),select(-1.0,surface.w,surface.z >= 0.0),previousAge >= 2u);
+          flags = budgetFlags(q,length(velocity),info,dot(dir,lobe.xyz),select(-1.0,lobeStrength(surface),surface.z >= 0.0),previousAge >= 2u);
           if (!sameReflection(tag,prev.w)) { flags |= FULL_REFLECTION | SECOND_REFLECTION; }` :
           "flags = budgetFlags(q, length(velocity), row.info, dot(dir,decodeOct(attr.xy)), -1.0, previousAge >= 2u);"}
         }` : ""}
@@ -343,9 +343,10 @@ export class TemporalFilter {
     });
   }
 
-  /** Blends the light of this frame in the `targets` with that of the last ones, each signal on its own. */
+  /** Blends the light of this frame in the `targets` with that of the last ones, each signal on its own. The materials can
+   * have the light of the probes apart from the reflections, in `glossOut`. */
   accumulate(graph: RenderGraph, batch: Batch, resources: Resources, { last, surfaces, velocity, lightPast }: Reprojection,
-    targets: readonly Handle<GPUTexture>[], outputs: readonly Handle<GPUTexture>[]) {
+    targets: readonly Handle<GPUTexture>[], outputs: readonly Handle<GPUTexture>[], glossOut?: Handle<GPUTexture>) {
     const { width, height } = outputs[0].resource!;
     const shared: Resources = { ...resources, velocity, lightPast, oldGuide: last };
     const slots = resources.lightSlots as Handle<GPUTexture> | undefined, lastLightSlots = slots && this.lightSlots.last(graph, slots);
@@ -353,7 +354,7 @@ export class TemporalFilter {
     if (slots) this.lightSlots.keep(graph, slots);
     // The history of the diffuse light also keeps the errors of the reflections, which come first for that reason.
     const errors = graph.createTexture({ name: "reflection errors", width, height, format: "r32uint" });
-    const gloss = batch.accumulateGloss && graph.createTexture({ name: "gloss", width, height, format: "rgba16float" });
+    const gloss = batch.accumulateGloss && (glossOut ?? graph.createTexture({ name: "gloss", width, height, format: "rgba16float" }));
     if (gloss) this.gloss.accumulate(graph, batch.accumulateGloss!, shared, targets[1], gloss);
     if (batch.accumulateReflections) this.reflections.record(graph, batch, {
       ...shared, diffuseIn: targets[1], specularIn: targets[2], glossIn: gloss, reflectionErrorOut: errors,

@@ -105,8 +105,9 @@
     <a href="#controller">4 · How it decides</a>
     <a href="#order">5 · A good order</a>
     <a href="#numbers">6 · Under load</a>
-    <a href="#read">7 · In code and in tests</a>
-    <a href="#devices">8 · Devices</a>
+    <a href="#phone">7 · On a phone</a>
+    <a href="#read">8 · In code and in tests</a>
+    <a href="#devices">9 · Devices</a>
     <a href="../">← Getting started</a>
     <a href="../rendering/">Rendering settings →</a>
     <a class="ext" href="https://github.com/meshy-dev/ThreeRT/blob/main/docs/STATS.md" rel="noopener">STATS.md ↗</a>
@@ -215,6 +216,7 @@
         <tbody>
           <tr><td><code>renderer.setViewScale(share)</code></td><td>The pixels of the traced view</td></tr>
           <tr><td><code>renderer.setRayShare(share)</code></td><td>Shadow, diffuse and reflection rays, at least one of each. The light stays complete and gets noisier</td></tr>
+          <tr><td><code>renderer.setPixelRatio(share)</code></td><td>All pixels, where the scene is drawn straight to the display. three.js has it</td></tr>
           <tr><td><code>renderer.setPlainMaterials(on)</code></td><td>Physical materials without their mirror half, compiled beside the running game. Without ray tracing only</td></tr>
         </tbody>
       </table></div>
@@ -265,15 +267,37 @@
 
     </section>
 
-    <section id="read">
+    <section id="phone">
       <span class="num">07</span>
+      <h2>On a phone</h2>
+      <p>The same game with the same declaration on a Moto G Play (2024), a phone with an Adreno 610 GPU, no ray tracing and a picture of 960 × 540. The figure shows it a few seconds after the guided tour.</p>
+      <figure class="fig">
+        <img src="../../media/performance/phone.webp" alt="EdinburghRT at dusk on a Moto G Play with the statistics panel: 29 frames a second, CPU 19.2 ms, GPU 32.5 ms, a simplified street, 92 % of the pixels, geometry within 4 pixels, shadows of 1024 pixels, 4 samples, people within 40 m" width="1600" height="720" loading="lazy">
+        <figcaption>EdinburghRT on a Moto G Play (2024). Its light was worked out beforehand, for every hour, any weather and each circuit of lamps.</figcaption>
+      </figure>
+      <p>It starts at 15 frames a second. One second later the controller has lowered four axes at once, because the goal is far away, and another second later it runs at 29. From then on it follows the 57 seconds of the tour:</p>
+      <div class="tbl-wrap"><table class="tbl">
+        <thead><tr><th>Part of the tour</th><th>Mean</th><th>Slowest second</th><th>Pixels</th><th>Detail</th><th>People</th></tr></thead>
+        <tbody>
+          <tr><td>Out in the street, 7 s</td><td data-l="mean">28.8 fps</td><td data-l="slowest second">24.3 fps</td><td data-l="pixels">85 to 100 %</td><td data-l="detail">4 to 8 px</td><td data-l="people">nobody</td></tr>
+          <tr><td>Under the arcade, 12 s</td><td data-l="mean">29.9 fps</td><td data-l="slowest second">29.9 fps</td><td data-l="pixels">100 %</td><td data-l="detail">1 px</td><td data-l="people">nobody, later up to 40 m</td></tr>
+          <tr><td>Rain and the low sun, 24 s</td><td data-l="mean">28.3 fps</td><td data-l="slowest second">24.3 fps</td><td data-l="pixels">92 to 100 %</td><td data-l="detail">1 to 8 px</td><td data-l="people">up to 15 or 40 m</td></tr>
+          <tr><td>Dusk, 12 s</td><td data-l="mean">29.3 fps</td><td data-l="slowest second">26.8 fps</td><td data-l="pixels">100 %</td><td data-l="detail">4 px</td><td data-l="people">most of the time everyone</td></tr>
+        </tbody>
+      </table></div>
+      <p>Most of this was not won by the controller. With fewer pixels alone the phone could only draw the survey of the street small and blurred. What made the picture good is the axis called <code>street</code>, which is decided before loading by <code>needs</code>: a second set of files with four levels of detail, the light already in the vertices, and a single pass onto the display. The steps that are left for the controller are small ones, and the picture keeps its resolution.</p>
+      <div class="callout">The files of this street are not yet part of the published EdinburghRT. The repository makes them with <code>npm run walk:light</code>.</div>
+    </section>
+
+    <section id="read">
+      <span class="num">08</span>
       <h2>In code and in tests</h2>
       <pre class="code" id="readCode" aria-label="TypeScript">const s = ThreeRT.stats.read();   // the last second
 s.frame.gpu;            // ms, or null where the device has no clock for it
 s.passes;               // [{ name, ms, draws, width, height }, …]
 s.limit;                // { by: "gpu", stage, cost, budget, hot, inferred }
 s.quality.record;       // every decision: step, why, before, after</pre>
-      <p>A trial makes a run repeatable: start levels, no controller, or a load at a given second. The figure above was made this way.</p>
+      <p>A trial makes a run repeatable: start levels, no controller, or a load at a given second. The figure under <a href="#numbers">Under load</a> was made this way.</p>
       <pre class="code sh" aria-label="Terminal"><span class="c">$</span> THREERT_STATS='{"shown":true,"log":1,
     "play":[{"at":10,"gpu":40000},{"at":22,"gpu":0},
             {"at":34,"script":30},{"at":44,"script":0}]}' \
@@ -282,7 +306,7 @@ s.quality.record;       // every decision: step, why, before, after</pre>
     </section>
 
     <section id="devices">
-      <span class="num">08</span>
+      <span class="num">09</span>
       <h2>Devices</h2>
       <p>The record, the judgement, the controller and the panel are one small library without dependencies (<code>runtime/crates/stats</code>). A backend brings the numbers it can measure and the hands it has, and no policy of its own.</p>
       <div class="tbl-wrap"><table class="tbl">

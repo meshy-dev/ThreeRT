@@ -805,10 +805,10 @@ pub fn end_window_frame() -> WindowFrame {
     out
 }
 
-/// End of the page's frame with asynchronous presentation on the replay worker
-/// when the window canvas rendered directly into the host surface texture.
-/// Falls back to synchronous [`end_window_frame`] + `queue.present` when a blit
-/// is needed, replay is inactive, or the device is lost.
+/// End of the page's frame with asynchronous presentation on the replay worker,
+/// which also copies a canvas of another size into the host surface texture.
+/// Falls back to synchronous [`end_window_frame`] + `queue.present` when replay
+/// is inactive or the device is lost.
 pub fn end_window_frame_present(frame: wgpu::SurfaceTexture) -> WindowFrame {
     let mut frame = Some(frame);
     if let Some(out) = present_from_worker(&mut frame, || {}) {
@@ -836,11 +836,13 @@ pub fn present_from_worker(frame: &mut Option<wgpu::SurfaceTexture>, before: imp
         let canvas = st.canvases.get(st.window_canvas as usize).and_then(Option::as_ref)?;
         let drew = canvas.current != 0;
         let opaque = canvas.config.as_ref().is_some_and(|cfg| !cfg.premultiplied);
-        let blits = canvas.owned.as_ref().is_some_and(|o| o.0 == canvas.current);
-        if !drew || blits || gpu::is_lost() || !st.replay.pending() {
+        // A canvas of another size than the window, for one that draws fewer pixels: the worker copies it.
+        let scaled = canvas.owned.as_ref().filter(|o| o.0 == canvas.current).map(|o| (o.1.clone(), opaque));
+        if !drew || gpu::is_lost() || !st.replay.pending() {
             return None;
         }
-        let image = frame.take()?;
+        let blitted = scaled.is_some();
+        let picture = replay::Picture { frame: frame.take()?, canvas: scaled };
         let mut release = Vec::new();
         for c in st.canvases.iter().flatten() {
             if c.current != 0 && c.owned.as_ref().map(|o| o.0) != Some(c.current) {
@@ -848,12 +850,12 @@ pub fn present_from_worker(frame: &mut Option<wgpu::SurfaceTexture>, before: imp
                 release.extend_from_slice(&c.direct_views);
             }
         }
-        replay::present(&mut st, g.as_ref(), release, image, before);
+        WINDOW.with(|w| replay::present(&mut st, g.as_ref(), release, picture, &mut w.borrow_mut().blitter, before));
         let State { canvases, slab, .. } = &mut *st;
         for c in canvases.iter_mut().flatten() {
             c.release_current(slab);
         }
-        Some(WindowFrame { drew: true, opaque, blitted: false })
+        Some(WindowFrame { drew: true, opaque, blitted })
     })?;
     WINDOW.with(|w| {
         let mut w = w.borrow_mut();

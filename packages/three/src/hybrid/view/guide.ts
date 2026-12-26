@@ -27,6 +27,16 @@ fn reflectionLobe(p: vec2i, geometry: vec4f) -> vec4f {
   return resolvedLobe(textureLoad(reflectionSurface,p,0),geometry);
 }
 
+// Above two, the last channel also has the roughness that lies under a clear coat, in steps of two (see packUnderCoat).
+fn lobeStrength(g: vec4f) -> f32 { return g.w - 2.0*floor(0.5*max(g.w,0.0)); }
+
+// The lobe that the light of the probes is for. Under a clear coat it is that of the base, around the normal of the coat.
+fn glossLobe(p: vec2i, geometry: vec4f) -> vec4f {
+  let g = textureLoad(reflectionSurface,p,0);
+  let lobe = resolvedLobe(g,geometry);
+  return vec4f(lobe.xyz,select(lobe.w,(floor(0.5*g.w)-1.0)/62.0,g.w >= 2.0));
+}
+
 // The existing age needs at most six bits. Keep the low byte intact and
 // store two normal components plus width above it. A width code of zero
 // means no guide. Only a proven-zero response gets the reserved code 255.
