@@ -1,11 +1,10 @@
 // Operations that change an object's look, and a check that no operation is left untested.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PLANNED } from "../asset/plan.ts";
+import { OPERATIONS } from "../asset/ops.ts";
 import { everywhere } from "./samples.ts";
 const look = ["recolor", "shade", "finish", "cover", "glow"];
 everywhere(look);
-// What moves is an object of the scene and no asset, so no mesh shows it.
 test("every operation is tested here or in ops-shape.test.ts", () => {
-  assert.deepEqual([...PLANNED].sort(), ["flatten", "scale", "taper", "roughen", "smooth", "round", "push", "lean", "twist", "move", ...look].sort());
+  assert.deepEqual(Object.keys(OPERATIONS).sort(), ["flatten", "scale", "taper", "roughen", "smooth", "round", "push", "lean", "twist", ...look].sort());
 });

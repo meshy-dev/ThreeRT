@@ -2,8 +2,8 @@
   "extends": "../tsconfig.base.json",
   "compilerOptions": {
     "target": "ES2022",
-    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "lib": ["ES2024"],
     "types": ["node"]
   },
-  "include": ["*/*.ts", "sample/*/src/*.ts", "sample/rock-yard/*.ts"]
+  "include": ["*/*.ts", "sample/rock-yard/*.ts"]
 }

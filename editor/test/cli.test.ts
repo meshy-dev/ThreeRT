@@ -2,12 +2,12 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, test } from "node:test";
 import { readGLB, writeGLB } from "../asset/glb.ts";
-import { bytesOf, elsewhere, roofed } from "./samples.ts";
+import { bytesOf } from "./samples.ts";
 
 const threert = resolve(import.meta.dirname, "../../cli/threert.ts"), dirs: string[] = [];
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
@@ -43,14 +43,14 @@ test("the same steps make the same file in every process, also those that go by 
   const p = project();
   writeFileSync(join(p.dir, "plan.json"), '{"add":[{"op":"roughen"},{"op":"cover","with":"moss","where":"top"},{"op":"cover","with":"snow"},{"op":"smooth","where":"sides"}]}');
   await p.ok("apply", "rock", "--plan", "plan.json");
-  const [a, b] = await Promise.all(["a", "b"].map(async dir => sha((await p.json("export", "rock", "--out", dir))[0].path)));
+  const [a, b] = await Promise.all(["a", "b"].map(async dir => sha((await p.json("export", "rock", "--out", dir)).path)));
   assert.equal(a, b);
   assert.notEqual(a, sha(join(p.dir, "assets/rock.glb")));
 });
 
 test("edit, tune, undo and redo, with exact files and an untouched source", async () => {
   const p = project(), source = sha(join(p.dir, "assets/rock.glb"));
-  const file = async (dir: string) => { const [f] = await p.json("export", "rock", "--out", dir); return sha(f.path); };
+  const file = async (dir: string) => { return sha((await p.json("export", "rock", "--out", dir)).path); };
   const one = await p.json("apply", "rock", "--step", '{"op":"flatten","where":"top"}');
   assert.equal(one.version, 1);
   assert.ok(one.change.size.after[1] < one.change.size.before[1]);
@@ -70,15 +70,14 @@ test("edit, tune, undo and redo, with exact files and an untouched source", asyn
 test("what is wrong is refused with a way to put it right, and nothing is written", async () => {
   const p = project();
   writeFileSync(join(p.dir, "plan.json"), '{"add":[{"op":"flatten"},{"op":"cover","with":"lava"}]}');
-  const [range, choice, name, json, copy, expect, value, dry] = await Promise.all([
+  const [range, choice, name, json, expect, value, dry] = await Promise.all([
     p.no("apply", "rock", "--step", '{"op":"flatten","amount":4}'), p.no("apply", "rock", "--plan", "plan.json"), p.no("show", "rocket"), p.no("apply", "rock", "--step", "{op:flatten}"),
-    p.no("apply", "rock", "--copy", "rock#7", "--step", '{"op":"flatten"}'), p.no("apply", "rock", "--expect", "3", "--step", '{"op":"flatten"}'), p.no("set", "rock", "flatten1.amount", "1"),
+    p.no("apply", "rock", "--expect", "3", "--step", '{"op":"flatten"}'), p.no("set", "rock", "flatten1.amount", "1"),
     p.ok("apply", "rock", "--dry-run", "--step", '{"op":"flatten"}')]);
   assert.match(range, /amount is 4.*Allowed: 0 to 1.*"amount":1/s);
   assert.match(choice, /step 2.*lava.*moss/s);
   assert.match(name, /no asset rocket.*rock/s);
   assert.match(json, /not valid JSON/);
-  assert.match(copy, /no copy rock#7/);
   assert.match(expect, /version 0, not 3/);
   assert.match(value, /no step flatten1/);
   assert.match(dry, /would change/);
@@ -96,44 +95,32 @@ test("an option that a command can't follow is refused, never ignored", async ()
   const p = project(), file = join(p.dir, "edits/assets-rock.json");
   await p.ok("apply", "rock", "--step", '{"op":"flatten"}');
   await p.ok("set", "rock", "flatten1.depth", "0.5");
-  // Two rocks that the game has shown, one of them on its side.
-  mkdirSync(join(p.dir, ".threert/edit"), { recursive: true });
-  writeFileSync(join(p.dir, ".threert/edit/copies.json"), JSON.stringify({ "assets/rock.glb": [{ id: "rock#1", up: [0, 1, 0] }, { id: "rock#2", up: [1, 0, 0] }] }));
   const was = readFileSync(file, "utf8");
-  const [undo, redo, copy, typo, list, dry, wrong, height, expect, unknown, help] = await Promise.all([
-    p.no("undo", "rock", "--dry-run"), p.no("redo", "rock", "--dry-run"), p.no("undo", "rock", "--copy", "rock#2"), p.no("set", "rock", "flatten1.depth", "0.7", "--dryrun"), p.no("list", "--copy", "rock#1"),
+  const [undo, redo, note, typo, list, dry, wrong, height, expect, help] = await Promise.all([
+    p.no("undo", "rock", "--dry-run"), p.no("redo", "rock", "--dry-run"), p.no("undo", "rock", "--note", "back"), p.no("set", "rock", "flatten1.depth", "0.7", "--dryrun"), p.no("list", "--expect", "1"),
     p.ok("set", "rock", "flatten1.depth", "0.7", "--dry-run"), p.no("set", "rock", "flatten1.depth", "7", "--dry-run"), p.no("set", "rock", "flatten1.above", "0.5", "--dry-run"), p.no("undo", "rock", "--expect", "1"),
-    p.no("apply", "rock", "--copy", "rock#7", "--step", '{"op":"flatten"}'), p.ok("undo", "--help")]);
+    p.ok("undo", "--help")]);
   assert.match(undo, /undo does not take --dry-run.*--expect/s);
-  assert.match(redo, /--dry-run/); assert.match(copy, /--copy/); assert.match(typo, /--dryrun.*--dry-run/s); assert.match(list, /--copy/);
+  assert.match(redo, /--dry-run/); assert.match(note, /--note/); assert.match(typo, /--dryrun.*--dry-run/s); assert.match(list, /--expect/);
   assert.match(dry, /would change/);
   assert.match(wrong, /depth is 7.*0\.02 to 0\.8/s);
   assert.match(height, /no number called above/);
   assert.match(expect, /version 2, not 1/);
-  assert.match(unknown, /no copy rock#7.*rock#1, rock#2/s);
   assert.match(help, /threert edit undo <asset>/);
   assert.equal(readFileSync(file, "utf8"), was);
-
-  // For one copy only: the other one keeps its value.
-  const { steps } = await p.json("set", "rock", "flatten1.depth", "0.7", "--copy", "rock#2");
-  assert.equal(steps.length, 2);
-  const now = JSON.parse(readFileSync(file, "utf8")).versions.at(-1).steps as { values: { depth: number }; on?: string[]; except?: string[] }[];
-  assert.deepEqual(now.map(s => [s.values.depth, s.on, s.except]), [[0.5, undefined, ["rock#2"]], [0.7, ["rock#2"], undefined]]);
-  assert.match(await p.ok("show", "rock", "--copy", "rock#2"), /"depth":0\.7.*copies rock#1, rock#2/s);
 });
 
 test("what is typed too much or twice is refused, never dropped", async () => {
   const p = project(), flat = '{"op":"flatten"}', file = join(p.dir, "edits/assets-rock.json");
   await p.ok("apply", "rock", "--step", flat);
   const was = readFileSync(file, "utf8");
-  const [dry, version, two, value, list, copies, steps, ops] = await Promise.all([p.no("set", "rock", "flatten1.depth", "0.2", "--dry-run=false"), p.no("undo", "rock", "1"), p.no("undo", "rock", "crate"), p.no("set", "rock", "flatten1.depth", "0.2", "flatten1.amount", "0.5"), p.no("list", "rock"),
-    p.no("apply", "rock", "--copy", "rock#1", "rock#2", "--step", flat), p.no("apply", "rock", "--step", flat, "--step", '{"op":"scale"}'), p.no("ops", "flatten", "scale")]);
+  const [dry, version, two, value, list, steps, ops] = await Promise.all([p.no("set", "rock", "flatten1.depth", "0.2", "--dry-run=false"), p.no("undo", "rock", "1"), p.no("undo", "rock", "crate"), p.no("set", "rock", "flatten1.depth", "0.2", "flatten1.amount", "0.5"), p.no("list", "rock"),
+    p.no("apply", "rock", "--step", flat, "--step", '{"op":"scale"}'), p.no("ops", "flatten", "scale")]);
   assert.match(dry, /--dry-run takes no value/);
   assert.match(version, /undo takes one asset, and 1 is left over\. Nothing was done/);
   assert.match(two, /undo takes one asset, and crate is left over/);
   assert.match(value, /set takes one asset and one number, and flatten1\.amount 0\.5 is left over/);
   assert.match(list, /list takes nothing more, and rock is left over/);
-  assert.match(copies, /rock#2 is left over.*one --copy, with commas/);
   assert.match(steps, /takes --step once.*one --plan/);
   assert.match(ops, /ops takes one operation, and scale is left over/);
   assert.equal(readFileSync(file, "utf8"), was);
@@ -171,37 +158,12 @@ test("a spot, its direction and a way up that no step uses are refused", async (
   assert.match(await p.ok("apply", "rock", "--at", "1,0,0", "--plan", "spot.json"), /version 2/);
 });
 
-test("answers about steps for some copies say what changed and for which", async () => {
-  const p = project(), changed = (plan: string) => { writeFileSync(join(p.dir, "p.json"), plan); return p.ok("apply", "rock", "--plan", "p.json"); };
-  // A name can have a comma in it.
-  cpSync(join(p.dir, "assets/rock.glb"), join(p.dir, "assets/big, old.glb"));
-  mkdirSync(join(p.dir, ".threert/edit"), { recursive: true });
-  writeFileSync(join(p.dir, ".threert/edit/copies.json"), JSON.stringify(Object.fromEntries(["rock", "big, old"].map(name => [`assets/${name}.glb`, [1, 2, 3].map(n => ({ id: `${name}#${n}`, up: [0, 1, 0] }))]))));
-  await p.ok("apply", "rock", "--copy", "rock#2", "--step", '{"op":"recolor","color":"#ff0000"}');
-  const [all, two, one] = await Promise.all([p.ok("show", "rock"), p.ok("show", "rock", "--copy", "rock#1,rock#2"), p.ok("show", "rock", "--copy", "rock#1")]);
-  for (const text of [all, two]) assert.match(text, /"recolor1".*, only for rock#2\. What is said above is without it/);
-  assert.match(one, /Edits so far: none/);
-  assert.match(await changed('{"change":[{"step":"recolor1","color":"#00ff00"}]}'), /Changed parts: Rock/);
-  assert.deepEqual((await p.json("undo", "rock")).steps[0].on, ["rock#2"]);
-  assert.match(await changed('{"remove":["recolor1"]}'), /Changed parts: Rock/);
-  const [spaced, comma] = await Promise.all([p.json("apply", "rock", "--copy", "rock#2, rock#3", "--step", '{"op":"scale"}'), p.json("apply", "big, old", "--copy", "big, old#1,big, old#2", "--step", '{"op":"scale"}')]);
-  assert.deepEqual([spaced.steps[0].on, comma.steps[0].on], [["rock#2", "rock#3"], ["big, old#1", "big, old#2"]]);
-});
-
 test("set answers as apply does, also when the change shows nowhere", async () => {
   const p = project();
   await p.ok("apply", "crate", "--step", '{"op":"scale","part":"Lid","size":1.2}');
   assert.match(await p.ok("set", "crate", "scale1.size", "1.4"), /is at version 2\n.*Changed parts: Lid/s);
-  writeFileSync(join(p.dir, "back.glb"), elsewhere(bytesOf("crate"), q => q.name === "Lid" ? roofed(q) : undefined));
-  await p.ok("replace", "crate", "--with", "back.glb", "--part", "Lid");
-  assert.match(await p.ok("set", "crate", "scale1.size", "3"), /Changed parts: none.*Nothing looks different/s);
-});
-
-test("a move says that nothing shows it yet, and later edits don't say it again", async () => {
-  const p = project();
-  assert.match(await p.ok("apply", "crate", "--dry-run", "--step", '{"op":"move","right":2}'), /Nothing shows a move yet/);
-  assert.match(await p.ok("apply", "crate", "--step", '{"op":"move","right":2}'), /The move is saved, and nothing shows it yet: no exported file and no game/);
-  assert.doesNotMatch(await p.ok("apply", "crate", "--step", '{"op":"flatten"}'), /nothing shows it/);
+  await p.ok("apply", "rock", "--step", '{"op":"flatten","amount":0}');
+  assert.match(await p.ok("set", "rock", "flatten1.depth", "0.5"), /is at version 2\n.*Changed parts: none/s);
 });
 
 test("where the assets are is said when none is found, and a broken threert.json by its name", async () => {
@@ -227,34 +189,6 @@ test("parts that can't be edited are named beside those that can", async () => {
   assert.match(none, /nothing that can be edited: .*Draco/); assert.match(bare, /nothing that can be edited: no meshes/);
   assert.doesNotMatch(none + bare, /Infinity/);
   assert.deepEqual([data.size, data.parts], [[0, 0, 0], []]);
-});
-
-test("an asset goes to another program and comes back", async () => {
-  const p = project(), roof = (from: string, to: string) => writeFileSync(join(p.dir, to), elsewhere(new Uint8Array(readFileSync(from)), q => q.name === "Lid" ? roofed(q) : undefined));
-  await p.ok("apply", "crate", "--step", '{"op":"taper","top":0.7}');
-  const [[{ path }], [here]] = await Promise.all([p.json("export", "crate", "--out", "work"), p.json("export", "crate")]);
-  assert.equal(here.path, join(realpathSync(p.dir), "assets-crate-v1.glb"));
-  roof(path, "back.glb");
-  const [dry, list, help, none, part, bare, copy, old, doc] = await Promise.all([
-    p.ok("replace", "crate", "--with", "back.glb", "--dry-run"), p.json("ops"), p.ok("help"), p.no("replace", "crate", "--with", "gone.glb"), p.no("replace", "crate", "--with", "back.glb", "--part", "Roof"),
-    p.no("replace", "crate"), p.no("replace", "crate", "--with", "back.glb", "--copy", "crate#4"), p.no("replace", "crate", "--with", "back.glb", "--expect", "0"), p.ok("ops", "replace")]);
-  assert.match(dry, /would change\nSteps: taper1, replace1.*Changed parts: Lid/s);
-  assert.ok(!existsSync(join(p.dir, "edits/parts")));
-  assert.ok(!list.some((o: { op: string }) => o.op === "replace"), "a plan can't ask for it");
-  assert.match(help, /replace <asset> --with <file\.glb>/);
-  assert.match(none, /There is no file .*gone\.glb/); assert.match(part, /no part Roof\. Parts: Box, Lid/); assert.match(bare, /--with <file\.glb>.*threert edit export crate/s);
-  assert.match(copy, /no copy crate#4/); assert.match(old, /version 1, not 0/); assert.match(doc, /changed in another program/);
-  const done = await p.json("replace", "crate", "--with", "back.glb");
-  assert.deepEqual([done.version, done.change.partsChanged, done.steps[1].file], [2, ["Lid"], `edits/parts/${readdirSync(join(p.dir, "edits/parts"))[0]}`]);
-  assert.match(await p.ok("history", "crate"), /→ 2 {2}taper1, replace1.*“from back\.glb”/);
-  assert.match(await p.ok("replace", "crate", "--with", "back.glb"), /stays at version 2: nothing to change/);
-  writeFileSync(join(p.dir, "lid.glb"), elsewhere(bytesOf("crate"), q => q.name === "Lid" ? roofed(q, 0.7) : null));
-  assert.match(await p.ok("replace", "crate", "--with", "lid.glb", "--dry-run"), /does not have Box, so that stays as it is/);
-  assert.deepEqual((await p.json("replace", "crate", "--with", "lid.glb")).kept, ["Box"]);
-  rmSync(join(p.dir, "edits/parts"), { recursive: true });
-  assert.match(await p.ok("show", "crate"), /is not there, and replace1 takes its parts from it/);
-  assert.match((await p.json("show", "crate")).lost.join(), /is not there, and replace1/);
-  assert.match(await p.ok("undo", "crate"), /version 2/);
 });
 
 test("a plan with a field that does not exist is refused as a whole", async () => {
@@ -290,8 +224,7 @@ test("another spelling of the path is the same asset, and a file outside the pro
   const p = project(), typed = "assets/F\u00e4sser.glb";
   // Some programs save an umlaut as a letter and two dots. The game's source has it as it is typed.
   cpSync(join(p.dir, "assets/crate.glb"), join(p.dir, typed.normalize("NFD")));
-  writeFileSync(join(p.dir, "back.glb"), elsewhere(bytesOf("crate"), q => q.name === "Lid" ? roofed(q) : undefined));
-  assert.equal((await p.json("replace", typed, "--with", "back.glb")).key, typed);
+  assert.equal((await p.json("apply", typed, "--step", '{"op":"flatten"}')).key, typed);
   assert.equal((await p.json("undo", "F\u00e4sser")).key, typed);
   rmSync(join(p.dir, "edits"), { recursive: true });
   await p.ok("apply", "./assets/crate.glb", "--step", '{"op":"flatten"}');
@@ -304,11 +237,13 @@ test("another spelling of the path is the same asset, and a file outside the pro
 test("show and export name a saved edit that the new source cannot display", async () => {
   const p = project();
   await p.ok("apply", "crate", "--step", '{"op":"glow","part":"Lid"}');
-  writeFileSync(join(p.dir, "assets/crate.glb"), elsewhere(bytesOf("crate"), q => q.name === "Lid" ? null : undefined));
+  const glb = readGLB(bytesOf("crate"));
+  delete glb.json.nodes!.find(n => n.name === "Lid")!.mesh;
+  writeFileSync(join(p.dir, "assets/crate.glb"), writeGLB(glb));
   for (const command of ["show", "export"]) {
     assert.match(await p.ok(command, "crate"), /glow1.*no part Lid/);
-    const data = await p.json(command, "crate"), row = command === "show" ? data : data[0];
-    assert.equal(row.warnings[0].step, "glow1");
-    assert.match(row.warnings[0].message, /no part Lid/);
+    const data = await p.json(command, "crate"), { step, message } = data.warnings[0];
+    assert.equal(step, "glow1");
+    assert.match(message, /no part Lid/);
   }
 });

@@ -8,7 +8,7 @@
 // one is taken. A part that none of them is close enough for is named.
 import { GlbWriter, readAccessor, readFloats, readGLB, type Glb, type GltfMaterial, type GltfPrimitive } from "../asset/glb.ts";
 import { PAINT, toLinear } from "../asset/model.ts";
-import { Given, pictureIn, putPicture, type Picture } from "../asset/pictures.ts";
+import { pictureIn, putPicture, type Picture } from "../asset/pictures.ts";
 
 /** Paint makes a light spot at most this much lighter than itself, as the live edit does. */
 const TOP = 1.6;
@@ -31,10 +31,10 @@ const byte = (v: number) => toByte[v >= 1 ? STEPS : v > 0 ? Math.round(v * STEPS
 
 /** Writes the paint of an exported file so that every program shows it. `left`: what it could not be done for, and why. */
 export async function plainColours(file: Uint8Array): Promise<{ bytes: Uint8Array; left: string[] }> {
-  const glb = readGLB(file), w = new GlbWriter(glb), { json } = w, left: string[] = [], given = new Given(), pixels = new Map<Uint8Array, Promise<Pixels | undefined>>();
+  const glb = readGLB(file), w = new GlbWriter(glb), { json } = w, left: string[] = [], given: Parameters<typeof putPicture>[4] = [], pixels = new Map<Uint8Array, Promise<Pixels | undefined>>();
   const prims = (json.meshes ?? []).flatMap((mesh, i) => mesh.primitives.map(prim => ({ prim, name: json.nodes?.find(n => n.mesh === i)?.name || mesh.name || "Part" })));
   for (const material of new Set(prims.filter(({ prim }) => prim.attributes[PAINT] !== undefined).map(({ prim }) => prim.material))) {
-    const wear = prims.filter(({ prim }) => prim.material === material), own = json.materials?.[material ?? -1], picture = pictureIn(glb, material ?? -1, "color");
+    const wear = prims.filter(({ prim }) => prim.material === material), own = json.materials?.[material ?? -1], picture = pictureIn(glb, material ?? -1);
     // Without a picture the colours of the corners say it all.
     if (!own || !picture) { for (const { prim } of wear) delete prim.attributes[PAINT]; continue; }
     const painted = wear.filter(({ prim }) => prim.attributes[PAINT] !== undefined), keep = (why: string) => { for (const n of new Set(painted.map(p => p.name))) left.push(`${n}: ${why}. Other programs show its new colour as a tint of the picture`); };
@@ -62,7 +62,7 @@ export async function plainColours(file: Uint8Array): Promise<{ bytes: Uint8Arra
     for (const dress of new Set(dressed.values())) {
       const some = [...dressed].flatMap(([u, d]) => d === dress ? [u] : []), whole = some.length === wear.length, m = whole ? own : structuredClone(own), pbr = m.pbrMetallicRoughness!;
       pbr.baseColorFactor = [1, 1, 1, pbr.baseColorFactor?.[3] ?? 1];
-      putPicture(w, m, "color", dress.picture && { ...picture, ...await encode(dress.picture, seen, picture.type) }, given);
+      if (dress.picture) { const { bytes, type } = await encode(dress.picture, seen, picture.type); putPicture(w, m, bytes, type, given); } else delete pbr.baseColorTexture;
       if (!whole) json.materials!.push(m);
       for (const u of some) {
         const { attributes } = u.prim, corners = dress.corners?.get(u), count = u.coat.length / 6;

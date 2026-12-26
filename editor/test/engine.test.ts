@@ -4,8 +4,7 @@ import { test } from "node:test";
 import { partFacts } from "../asset/describe.ts";
 import { GlbWriter, readGLB, writeGLB, type Glb } from "../asset/glb.ts";
 import { Body, covering, loadModel, saveModel, type Model, type Vec3 } from "../asset/model.ts";
-import { OPERATIONS } from "../asset/ops.ts";
-import { applyPlan, evaluate, measureChange, PlanError, slidersFor, type Place, type Plan, type Step } from "../asset/plan.ts";
+import { applyPlan, evaluate, PlanError, type Place, type Plan } from "../asset/plan.ts";
 import { bytesOf, click, NAMES, partsOf, raw, run } from "./samples.ts";
 
 test("an edited file keeps everything the edit does not mention", () => {
@@ -24,7 +23,7 @@ test("an edited file keeps everything the edit does not mention", () => {
     plain.json.nodes![0] = { ...plain.json.nodes![0], extras: { tag: "keep me" } } as (typeof plain.json.nodes & object)[number];
     const source = writeGLB({ ...plain, extra: [{ type: 0x41524c58, data: new Uint8Array([9, 8, 7, 6, 5]) }] });
     const before = loadModel(source), after = evaluate(before, applyPlan([], plan, partsOf(before), {})).model;
-    const a = readGLB(source), b = readGLB(saveModel(source, before, after, { version: 1 }));
+    const a = readGLB(source), b = readGLB(saveModel(source, before, after));
     assert.deepEqual(b.bin.subarray(0, a.bin.length), a.bin, name + ": the old binary data");
     assert.deepEqual([...b.extra[0].data.subarray(0, 5)], [9, 8, 7, 6, 5], name + ": an unknown chunk");
     // A scaled skeleton gets one more node above it.
@@ -82,20 +81,20 @@ test("a refusal names the step, the value and what is allowed, and its example p
     }
   }
   const steps = applyPlan([], { add: [{ op: "flatten" }] }, parts);
-  // A change, a removal and a field that is no list: on an object with steps, on one without, and on one whose steps are for another copy.
+  // A change, a removal and a field that is no list, on an object with steps and on one without.
   const wrong: [object, string, RegExp][] = [
     [{ change: [{ step: "flatten9", amount: 1 }] }, "step", /flatten9/], [{ change: [{ step: "flatten1", amount: 4 }] }, "amount", /amount is 4.*0 to 1.*"amount":1/s],
     [{ change: [{ step: "flatten1", op: "round" }] }, "op", /flatten1 is a flatten.*Remove it/], [{ change: [{ step: "flatten1", op: "push", amount: 0.3 }] }, "op", /"op":"push"/], [{ change: [{ step: "flatten1", op: "melt" }] }, "op", /is a flatten/],
     [{ change: [{ step: "flatten1", height: 0.5 }] }, "height", /no value called "height"/], [{ change: [{ step: "flatten1", above: 0.9, below: 0.1 }] }, "above", /less than below/], [{ change: [{ step: "flatten1", above: 0.9, below: 0 }] }, "above", /less than below/],
     [{ change: ["flatten1"] }, "change", /object/], [{ remove: ["moss1"] }, "remove", /no step "moss1"/], [{ add: [null] }, "", /object/],
-    [{ add: { op: "flatten" } }, "add", /list/], [{ change: { step: "flatten1" } }, "change", /list/], [{ remove: "flatten1" }, "remove", /list/], [{ sliders: "amount" }, "sliders", /list/],
+    [{ add: { op: "flatten" } }, "add", /list/], [{ change: { step: "flatten1" } }, "change", /list/], [{ remove: "flatten1" }, "remove", /list/],
   ];
-  for (const list of [steps, [], steps.map(s => ({ ...s, on: ["other"] }))]) for (const [plan, field, says] of wrong) {
-    try { applyPlan(list, plan, parts, { on: ["mine"] }); assert.fail("accepted " + JSON.stringify(plan)); } catch (e) {
+  for (const list of [steps, []]) for (const [plan, field, says] of wrong) {
+    try { applyPlan(list, plan, parts); assert.fail("accepted " + JSON.stringify(plan)); } catch (e) {
       assert.ok(e instanceof PlanError, String(e));
       const [p] = e.problems, x = p.example as Record<string, unknown>;
       if (list === steps) { assert.equal(p.field ?? "", field); assert.match(e.message, says); }
-      assert.doesNotThrow(() => applyPlan(list, x.op ? { add: [x as { op: string }] } : x.step ? { change: [x as { step: string }] } : x, parts, { on: ["mine"] }), `${JSON.stringify(plan)}: ${JSON.stringify(x)}`);
+      assert.doesNotThrow(() => applyPlan(list, x.op ? { add: [x as { op: string }] } : x.step ? { change: [x as { step: string }] } : x, parts), `${JSON.stringify(plan)}: ${JSON.stringify(x)}`);
     }
   }
   assert.throws(() => applyPlan([], { add: [{ op: "push" }] }, parts, {}), /push/);
@@ -107,15 +106,6 @@ test("one bad step means no step at all", () => {
   const model = loadModel(bytesOf("rock")), steps = applyPlan([], { add: [{ op: "flatten" }] }, partsOf(model)), copy = structuredClone(steps);
   assert.throws(() => applyPlan(steps, { remove: ["flatten1"], add: [{ op: "smooth" }, { op: "smooth", amount: 7 }] }, partsOf(model)), PlanError);
   assert.deepEqual(steps, copy);
-});
-
-test("every plan gets sliders that exist", () => {
-  const model = loadModel(bytesOf("rock"));
-  for (const sliders of [undefined, [{ step: "1", param: "depth", label: "How flat" }], [{ step: "9", param: "x", label: "y" }]]) {
-    const plan: Plan = { add: [{ op: "flatten" }, { op: "cover" }], sliders }, steps = applyPlan([], plan, partsOf(model)), out = slidersFor(steps, [], plan);
-    assert.ok(out.length >= 1 && out.length <= 5);
-    for (const s of out) assert.equal(OPERATIONS[steps.find(x => x.id === s.step)!.op].params[s.param].kind, "number");
-  }
 });
 
 test("a file that can't be edited is refused with the reason, and only its bad meshes are left out", () => {
@@ -131,10 +121,10 @@ test("a file that can't be edited is refused with the reason, and only its bad m
   assert.throws(() => loadModel(bytesOf("crate").subarray(0, 2000)), /cut short/);
 });
 
-test("copies that stand differently get the same step on their own top", () => {
-  const model = loadModel(bytesOf("rock")), steps: Step[] = applyPlan([], { add: [{ op: "flatten", amount: 1 }] }, ["Rock"], { up: [0, 1, 0], ups: { "rock#2": [1, 0, 0] } });
+test("a step works on what is the top for its own way up", () => {
+  const model = loadModel(bytesOf("rock")), flat = (up: Vec3) => evaluate(model, applyPlan([], { add: [{ op: "flatten", amount: 1 }] }, ["Rock"], { up })).model;
   const high = (m: Model, k: number) => { const p = m.parts[0].position; let v = -Infinity; for (let i = k; i < p.length; i += 3) v = Math.max(v, p[i]); return v; };
-  const [one, two] = ["rock#1", "rock#2"].map(c => evaluate(model, steps, c).model);
+  const [one, two] = [flat([0, 1, 0]), flat([1, 0, 0])];
   assert.ok(high(one, 1) < high(model, 1) * 0.8 && Math.abs(high(one, 0) - high(model, 0)) < 0.05);
   assert.ok(high(two, 0) < high(model, 0) * 0.8 && Math.abs(high(two, 1) - high(model, 1)) < 0.05);
 });
@@ -476,9 +466,9 @@ test("a new colour says where a picture's own hue gives way to it", () => {
   assert.deepEqual(shares(after)[after.parts.findIndex(p => p.name === "Lid")], [1, 1]);
   assert.ok(shares(after).some(f => f![0] === 0 && f![1] > 0.9));
   // The file has it too, and only for a picture.
-  assert.deepEqual(loadModel(saveModel(source, before, after, {})).parts.map(p => p.paint), after.parts.map(p => p.paint));
+  assert.deepEqual(loadModel(saveModel(source, before, after)).parts.map(p => p.paint), after.parts.map(p => p.paint));
   const plain = loadModel(bytesOf("crate")), blue = evaluate(plain, applyPlan([], { add: [{ op: "recolor", color: "#0000ff" }] }, partsOf(plain), {})).model;
-  assert.ok(loadModel(saveModel(bytesOf("crate"), plain, blue, {})).parts.every(p => !p.paint));
+  assert.ok(loadModel(saveModel(bytesOf("crate"), plain, blue)).parts.every(p => !p.paint));
 });
 
 test("a lean goes to four sides, whichever way is up", () => {
@@ -489,14 +479,14 @@ test("a lean goes to four sides, whichever way is up", () => {
   }
 });
 
-test("a step for some objects of a file finds them by their names when the file has another order", () => {
+test("a step for one part finds it by its name when the file has another order", () => {
   const glb = readGLB(bytesOf("crate")), w = new GlbWriter(glb), before = loadModel(glb), { json } = w, last = json.nodes!.length - 1;
   json.nodes!.reverse();
   for (const n of json.nodes!) if (n.children) n.children = n.children.map(c => last - c);
   for (const s of json.scenes!) s.nodes = s.nodes!.map(n => last - n);
-  const turned = loadModel(w.finish()), steps = applyPlan([], { add: [{ op: "scale", size: 1.5 }] }, partsOf(before), { within: ["Lid"] });
+  const turned = loadModel(w.finish()), steps = applyPlan([], { add: [{ op: "scale", part: "Lid", size: 1.5 }] }, partsOf(before));
   assert.notDeepEqual(turned.parts.map(p => [p.id, p.name]), before.parts.map(p => [p.id, p.name]));
-  for (const m of [before, turned]) assert.deepEqual(measureChange(m, evaluate(m, steps).model).partsChanged, ["Lid"]);
+  for (const m of [before, turned]) assert.deepEqual(evaluate(m, steps).model.parts.filter((p, i) => p !== m.parts[i]).map(p => p.name), ["Lid"]);
 });
 
 test("a step that has a spot gets another one when a change gives one, and keeps it otherwise", () => {
@@ -514,18 +504,18 @@ test("lines that share a part's material keep their colour", () => {
     for (const m of w.json.meshes!) m.primitives[0].material = 0;
     w.json.meshes![1].primitives[0].mode = 1;
   });
-  const { before, after } = edit(bytes, { add: [{ op: "recolor", color: "#0000ff" }] }), { json } = readGLB(saveModel(bytes, before, after, {})), colour = (i: number) => json.materials![json.meshes![i].primitives[0].material!].pbrMetallicRoughness!.baseColorFactor;
+  const { before, after } = edit(bytes, { add: [{ op: "recolor", color: "#0000ff" }] }), { json } = readGLB(saveModel(bytes, before, after)), colour = (i: number) => json.materials![json.meshes![i].primitives[0].material!].pbrMetallicRoughness!.baseColorFactor;
   assert.deepEqual([colour(0), colour(1)], [[0, 0, 1, 1], [0.5, 0.3, 0.2, 1]]);
 });
 
-test("an export keeps what the file says about itself and about a light, and has the note of its own steps", () => {
-  const light = "KHR_materials_emissive_strength", note = { version: 2 };
-  for (const [extras, now] of [["license", "license"], [{ license: "CC-BY-4.0", threertEdit: { version: 1 } }, { license: "CC-BY-4.0", threertEdit: note }]]) {
+test("an export keeps what the file says about itself and about a light, and adds nothing of its own", () => {
+  const light = "KHR_materials_emissive_strength";
+  for (const extras of ["license", { license: "CC-BY-4.0" }]) {
     const g = readGLB(bytesOf("rock"));
     Object.assign(g.json.asset, { extras });
     g.json.materials![0].extensions = { [light]: { emissiveStrength: 2, extras: { switch: 3 } } };
-    const bytes = writeGLB(g), { before, after } = edit(bytes, { add: [{ op: "glow", strength: 4 }] }), { json } = readGLB(saveModel(bytes, before, after, note));
-    assert.deepEqual((json.asset as { extras?: unknown }).extras, now);
+    const bytes = writeGLB(g), { before, after } = edit(bytes, { add: [{ op: "glow", strength: 4 }] }), { json } = readGLB(saveModel(bytes, before, after));
+    assert.deepEqual(json.asset, g.json.asset);
     assert.deepEqual(json.materials![0].extensions![light], { emissiveStrength: 4, extras: { switch: 3 } });
   }
 });
@@ -582,8 +572,33 @@ test("subdivided bone weights still add up to one in an exported GLB", () => {
   for (let i = 0; i < saved.length; i += 4) near(saved[i] + saved[i + 1] + saved[i + 2] + saved[i + 3], 1, 1e-6, "weight");
 });
 
-test("a slider named by its number belongs to a new step, also when another one changes in the same plan", () => {
-  const before = applyPlan([], { add: [{ op: "scale", part: "Box", height: 2 }] }, ["Box", "Lid"]);
-  const plan: Plan = { change: [{ step: "scale1", height: 1.5 }], add: [{ op: "scale", part: "Lid", height: 3 }], sliders: [{ step: "1", param: "height", label: "Lid height" }] };
-  for (const [on, step] of [[undefined, "scale2"], [["crate#2"], "scale3"]] as const) assert.equal(slidersFor(applyPlan(before, plan, ["Box", "Lid"], { on: on && [...on] }), before, plan)[0].step, step);
+test("an animated object that was scaled has its new size in the file, and its skeleton goes along", () => {
+  const { bytes, saved, after } = run("sprout", { add: [{ op: "scale", size: 2 }, { op: "roughen", amount: 0.02 }] }), size = (m: Model) => { const { min, max } = new Body(m).bounds(); return max.map((v, i) => v - min[i]); };
+  const again = loadModel(saved), { json } = readGLB(saved), [joint] = json.skins![0].joints, over = json.nodes!.findIndex(n => n.children?.includes(joint));
+  size(again).forEach((v, i) => near(v, size(after)[i], 1e-4, "its size"));
+  assert.deepEqual([json.nodes![over].name, json.nodes![over].matrix![0]], ["Scale", 2]);
+  // The vertices themselves stay as large as the skeleton in the file has them.
+  const wide = (m: Model) => Math.max(...m.parts[0].position), was = loadModel(bytes);
+  near(wide(again), wide(was), wide(was) * 0.1, "what the bones carry");
+});
+
+test("numbers that a file keeps small stay so, with the same values", () => {
+  const w = new GlbWriter(readGLB(bytesOf("rock"))), uv = loadModel(bytesOf("rock")).parts[0].rest[0].array;
+  w.json.meshes![0].primitives[0].attributes.TEXCOORD_0 = w.add(Uint16Array.from(uv, v => Math.round((v - Math.floor(v)) * 65535)), "VEC2", { target: 34962, normalized: true });
+  const bytes = w.finish(), { before, after } = edit(bytes, { add: [{ op: "roughen" }] }), [places] = after.parts[0].rest, [saved] = loadModel(saveModel(bytes, before, after)).parts[0].rest;
+  assert.ok(places.array.length > uv.length);
+  assert.deepEqual([saved.integer, saved.normalized, saved.array.length], ["u16", true, places.array.length]);
+  saved.array.forEach((v, i) => near(v, places.array[i], 1e-5, "a place on the picture"));
+});
+
+test("no side is without a direction for its bumps", () => {
+  // No area on the picture, and tangents along the normal, as some programs write them for a side that was pulled out.
+  const flat = box(2), n = flat.position.length / 3, up = Array.from({ length: n }, () => [0, 1, 0]);
+  const bytes = file([{ name: "Box", ...flat }], w => Object.assign(w.json.meshes![0].primitives[0].attributes, {
+    NORMAL: w.add(Float32Array.from(up.flat()), "VEC3", { target: 34962 }), TANGENT: w.add(Float32Array.from(up.flatMap(v => [...v, 1])), "VEC4", { target: 34962 }), TEXCOORD_0: w.add(new Float32Array(n * 2), "VEC2", { target: 34962 }) }));
+  const { normal, tangent } = edit(bytes, { add: [{ op: "roughen", amount: 0.1 }] }).after.parts[0];
+  for (let v = 0; v < normal.length / 3; v++) {
+    const [x, y, z] = tangent!.subarray(v * 4);
+    near(Math.hypot(x, y, z), 1, 1e-4, `the length at vertex ${v}`); near(x * normal[v * 3] + y * normal[v * 3 + 1] + z * normal[v * 3 + 2], 0, 1e-4, `along the normal at vertex ${v}`);
+  }
 });

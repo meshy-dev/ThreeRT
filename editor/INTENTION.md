@@ -21,7 +21,7 @@ files as they are; edits lie beside them. The finished game has the edits, and n
 
 | | What always holds | Held by |
 |---|---|---|
-| 1 | The project's own files are never written. Edits lie in `edits/`, what can be made again in `.threert/`, and no name of an asset or a copy leads out of the folder that is meant. | contracts.test.ts “whatever is done with an edit, the project's own files stay as they are”; store.test.ts “no name leads out of the project”, “a copy's name in an edits file leads out of no folder, and no two copies share a file” |
+| 1 | The project's own files are never written. Edits lie in `edits/`, what can be made again in `.threert/`, and no name of an asset leads out of the project. | contracts.test.ts “whatever is done with an edit, the project's own files stay as they are”; store.test.ts “no name leads out of the project” |
 | 2 | The rest of ThreeRT uses the editor in one place, the `threert` command. The renderer does not know it. | contracts.test.ts “the rest of the repository uses the editor in one place” |
 | 3 | Undo gives back exactly what was there, and redo what was undone. | cli.test.ts “edit, tune, undo and redo, with exact files and an untouched source” |
 
@@ -48,10 +48,9 @@ Today a person or an agent writes that list on the command line, and it goes thr
 |---|---|---|
 | 4 | Nothing gets into a list but operations of the catalogue with values that they allow. A plan applies completely or not at all. | cli.test.ts “what is wrong is refused with a way to put it right, and nothing is written”, “a plan with a field that does not exist is refused as a whole”; engine.test.ts “one bad step means no step at all” |
 | 5 | The same list of operations on the same asset gives the same object, in every process. | cli.test.ts “the same steps make the same file in every process, also those that go by chance”; engine.test.ts “a saved edit loads as the model that was saved” |
-| 6 | A new operation is an entry in the catalogue. The check, the sliders, the help and the file format read it there. | catalogue.test.ts “an operation that is added to the catalogue works everywhere” |
+| 6 | A new operation is an entry in the catalogue. The check, the help and the file format read it there. | catalogue.test.ts “an operation that is added to the catalogue works everywhere” |
 | 7 | Several people and programs can edit at the same time. Each change is made to the newest version or refused, and none is written over. | store.test.ts “somebody else's edit between reading and writing is built on, not lost”, “an expected version is checked when the change is written, not only before the work”, “somebody who never stops writing makes an edit fail, not wait for ever” |
-| 8 | What the operations can't do, any program can that reads and writes GLB files. None is named here or needed. | cli.test.ts “an asset goes to another program and comes back” |
-| 9 | What was saved once can always be read. A file that can't be read in full, also one from a newer ThreeRT, is refused with the reason and stays as it is. | file.test.ts “a file that was once written can always be read”, “a file from before an operation had a value means what it did then”, “the old file has all that the catalogue allows, so nothing can be taken out of it”, “a file that can't be read in full is refused by name, with what is wrong in it”, “a file from a newer ThreeRT says so, and stays as it is” |
+| 8 | What was saved once can always be read. A file that can't be read in full, also one from a newer ThreeRT, is refused with the reason and stays as it is. | file.test.ts “a file that was once written can always be read”, “the old file has all that the catalogue allows, so nothing can be taken out of it”, “a file that can't be read in full is refused by name, with what is wrong in it”, “a file from a newer ThreeRT says so, and stays as it is” |
 
 ## How it grows
 

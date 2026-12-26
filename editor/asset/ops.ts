@@ -1,19 +1,15 @@
-// The one catalogue of operations. The CLI's help, the validator, the LLM's instructions and the sliders are all
-// made from this list, so an operation or a range is written down once.
+// The one catalogue of operations. The help, the check of plans and drafts, and what an agent is told are all made from
+// this list, so an operation or a range is written down once.
 //
 // Amounts are shares (0 to 1) of the object's own size, so the same number means the same thing for a pebble and a
 // cliff. "Top" is the top as the player sees it: Body.orient has turned the points before an operation runs.
-import { covering, hexToLinear, NO_POINT, type Body, type Limb, type Part, type Vec3 } from "./model.ts";
-import { partsIn, rehung } from "./parts.ts";
+import { covering, hexToLinear, NO_POINT, type Body, type Limb, type Vec3 } from "./model.ts";
 
 export type Where = "all" | "top" | "sides" | "bottom" | "click";
-/** `near`: a slider goes this far to both sides of the value it starts from, where the whole range would be no use. */
-export interface NumberParam { kind: "number"; unit: string; min: number; max: number; default: number; step: number; doc: string; near?: number; /** What its slider is called, when nobody gives it a name. */ called?: string }
+export interface NumberParam { kind: "number"; unit: string; min: number; max: number; default: number; doc: string }
 export interface ChoiceParam { kind: "choice"; choices: string[]; default: string; doc: string }
 export interface ColorParam { kind: "color"; default: string; doc: string }
-/** `before`: only for a value that an operation gets later, the one with which it does what it did without. Files that were
- *  saved until then mean this one, so it never changes. `default` is for new steps, and can. */
-export type Param = (NumberParam | ChoiceParam | ColorParam) & { before?: number | string };
+export type Param = NumberParam | ChoiceParam | ColorParam;
 export type Values = Record<string, number | string>;
 
 export interface Target {
@@ -26,12 +22,8 @@ export interface Target {
 /** What an operation gets to work with. `n` and `s` read a value that has been checked and filled in. */
 export interface Job {
   body: Body; target: Target; seed: number;
-  /** The name of the step's file with parts. */
-  file?: string;
   /** The clicked point and the surface direction there. */
   at?: Vec3; facing?: Vec3;
-  /** The player's right and away-from-the-player directions. */
-  right: Vec3; away: Vec3;
   n(name: string): number; s(name: string): string; warn(message: string): void;
 }
 export interface Operation {
@@ -40,20 +32,11 @@ export interface Operation {
   whole?: boolean;
   /** It gives its target another form as a whole. A part that only touches the target must not bend along. */
   form?: boolean;
-  /** It goes by the player's right and away, which its steps then keep. */
-  view?: boolean;
-  /** It needs a file, so no plan can ask for it: only threert edit replace makes such a step. */
-  file?: boolean;
-  /** It says where the object stands and leaves its shape alone, so evaluate() passes over it and no exported
-   *  file has it. It is about a whole object of the scene, so it takes no part. */
-  scene?: boolean;
 }
 
-const share = (doc: string, min: number, max: number, def: number, step = 0.01, unit = "of the object's size"): NumberParam =>
-  ({ kind: "number", unit, min, max, default: def, step, doc });
-const strength = (doc: string, def: number): NumberParam => share(doc, 0, 1, def, 0.01, "0 none, 1 full");
-const metres = (doc: string, called: string): NumberParam => ({ kind: "number", unit: "metres", min: -10000, max: 10000, default: 0, step: 0.01, near: 5, doc, called });
-const times = (doc: string, max = 5): NumberParam => share(doc, 0.1, max, 1, 0.01, "times its present size");
+const share = (doc: string, min: number, max: number, def: number, unit = "of the object's size"): NumberParam => ({ kind: "number", unit, min, max, default: def, doc });
+const strength = (doc: string, def: number): NumberParam => share(doc, 0, 1, def, "0 none, 1 full");
+const times = (doc: string): NumberParam => share(doc, 0.1, 5, 1, "times its present size");
 
 // ------------------------------------------------------------------------------------------------ noise
 
@@ -185,35 +168,33 @@ function repaint(job: Job, limb: Limb, weight: Float64Array, colour: (now: Vec3,
   if (!point.some(i => weight[i] > 0)) return;
   const count = point.length, amount = Float64Array.from(point, (i, v) => weight[i] * (side && body.sheet![i] && side[v * 3 + 1] * sign < 0 ? 0 : 1));
   limb.painted = true;
-  body.paint(limb, coat => {
-    const base = coat.look.color, want = new Float64Array(count * 3), most: Vec3 = [0, 0, 0], c = coat.color, was = coat.paint;
-    // The paint's own share of what is wanted. The rest is the old colour, as far as it is still there.
-    const own = fresh || was ? new Float64Array(count * 3) : undefined, covers = was && covering(was, c);
-    for (let v = 0; v < count; v++) {
-      if (point[v] === NO_POINT) continue;
-      const now: Vec3 = c ? [base[0] * c[v * 4], base[1] * c[v * 4 + 1], base[2] * c[v * 4 + 2]] : base;
-      const w = amount[v], next = w > 0 ? colour(now, w, point[v]) : now;
-      // Red paint has no green, and black nothing at all. What a lighter one gains there is paint as well.
-      const cover = !covers ? 0 : now.some(n => n > 0) ? covers[v] : 1;
-      for (let k = 0; k < 3; k++) {
-        want[v * 3 + k] = clamp(next[k]);
-        most[k] = Math.max(most[k], want[v * 3 + k]);
-        const share = was && now[k] ? base[k] * was[v * 3 + k] : 0, more = want[v * 3 + k] - now[k];
-        if (own) own[v * 3 + k] = fresh ? clamp(next[k] - (now[k] - share) * (1 - w * fresh)) : share + more * (more > 0 ? cover : share && share / now[k]);
-      }
+  const { part } = limb, base = part.look.color, want = new Float64Array(count * 3), most: Vec3 = [0, 0, 0], c = part.color, was = part.paint;
+  // The paint's own share of what is wanted. The rest is the old colour, as far as it is still there.
+  const own = fresh || was ? new Float64Array(count * 3) : undefined, covers = was && covering(was, c);
+  for (let v = 0; v < count; v++) {
+    if (point[v] === NO_POINT) continue;
+    const now: Vec3 = c ? [base[0] * c[v * 4], base[1] * c[v * 4 + 1], base[2] * c[v * 4 + 2]] : base;
+    const w = amount[v], next = w > 0 ? colour(now, w, point[v]) : now;
+    // Red paint has no green, and black nothing at all. What a lighter one gains there is paint as well.
+    const cover = !covers ? 0 : now.some(n => n > 0) ? covers[v] : 1;
+    for (let k = 0; k < 3; k++) {
+      want[v * 3 + k] = clamp(next[k]);
+      most[k] = Math.max(most[k], want[v * 3 + k]);
+      const share = was && now[k] ? base[k] * was[v * 3 + k] : 0, more = want[v * 3 + k] - now[k];
+      if (own) own[v * 3 + k] = fresh ? clamp(next[k] - (now[k] - share) * (1 - w * fresh)) : share + more * (more > 0 ? cover : share && share / now[k]);
     }
-    // Vertex 0 can belong to another part that shares the list.
-    const same = point.every((i, v) => i === NO_POINT || most.every((m, k) => want[v * 3 + k] === m));
-    coat.look = { ...coat.look, color: most.map(v => Math.round(v * 1e6) / 1e6) as Vec3 };
-    if (own) coat.paint = Float32Array.from(own, (v, i) => coat.look.color[i % 3] ? Math.min(1, v / coat.look.color[i % 3]) : 0);
-    if (same && !c) return;
-    const color = new Float32Array(count * 4);
-    for (let v = 0; v < count; v++) {
-      for (let k = 0; k < 3; k++) color[v * 4 + k] = same || !coat.look.color[k] ? 1 : Math.min(1, want[v * 3 + k] / coat.look.color[k]);
-      color[v * 4 + 3] = c ? c[v * 4 + 3] : 1;
-    }
-    coat.color = color;
-  });
+  }
+  // Vertex 0 can belong to another part that shares the list.
+  const same = point.every((i, v) => i === NO_POINT || most.every((m, k) => want[v * 3 + k] === m));
+  part.look = { ...part.look, color: most.map(v => Math.round(v * 1e6) / 1e6) as Vec3 };
+  if (own) part.paint = Float32Array.from(own, (v, i) => part.look.color[i % 3] ? Math.min(1, v / part.look.color[i % 3]) : 0);
+  if (same && !c) return;
+  const color = new Float32Array(count * 4);
+  for (let v = 0; v < count; v++) {
+    for (let k = 0; k < 3; k++) color[v * 4 + k] = same || !part.look.color[k] ? 1 : Math.min(1, want[v * 3 + k] / part.look.color[k]);
+    color[v * 4 + 3] = c ? c[v * 4 + 3] : 1;
+  }
+  part.color = color;
 }
 
 const lightness = ([r, g, b]: Vec3) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
@@ -241,7 +222,7 @@ export const OPERATIONS: Record<string, Operation> = {
     where: ["top", "bottom", "click"],
     params: {
       amount: strength("how level it gets", 0.9),
-      depth: share("how far below the highest point the flat plane lies. More depth gives a wider flat area", 0.02, 0.8, 0.35, 0.01, "of the height"),
+      depth: share("how far below the highest point the flat plane lies. More depth gives a wider flat area", 0.02, 0.8, 0.35, "of the height"),
     },
     run(job) {
       const f = frameOf(job), { body } = job, depth = job.n("depth");
@@ -314,8 +295,8 @@ export const OPERATIONS: Record<string, Operation> = {
     form: true,
     where: ["all"],
     params: {
-      top: share("width at the very top", 0.05, 3, 0.4, 0.01, "times its present width"),
-      bottom: share("width at the very bottom", 0.05, 3, 1, 0.01, "times its present width"),
+      top: share("width at the very top", 0.05, 3, 0.4, "times its present width"),
+      bottom: share("width at the very bottom", 0.05, 3, 1, "times its present width"),
     },
     run(job) {
       if (job.n("top") === 1 && job.n("bottom") === 1) return;
@@ -337,7 +318,7 @@ export const OPERATIONS: Record<string, Operation> = {
     says: "bumpier, jagged, spiky, craggy, battered, dented all over, weathered",
     where: ["all", "top", "sides", "bottom", "click"],
     params: {
-      amount: share("height of the bumps", 0, 0.2, 0.04, 0.005),
+      amount: share("height of the bumps", 0, 0.2, 0.04),
       grain: share("width of one bump. Small is fine detail, large is lumps", 0.04, 0.5, 0.16),
       jagged: strength("soft bumps or sharp chips", 0.4),
     },
@@ -438,11 +419,10 @@ export const OPERATIONS: Record<string, Operation> = {
     doc: "Tilts the object like a leaning tower. The bottom stays put.",
     says: "lean to the left, tilted, crooked, about to fall over",
     form: true,
-    view: true,
     where: ["all"],
     params: {
-      angle: { kind: "number", unit: "degrees", min: 0, max: 50, default: 15, step: 1, doc: "how far it leans" },
-      towards: { kind: "choice", choices: ["left", "right", "me", "away"], default: "right", doc: "which way, as the player sees it" },
+      angle: { kind: "number", unit: "degrees", min: 0, max: 50, default: 15, doc: "how far it leans" },
+      towards: { kind: "choice", choices: ["left", "right", "me", "away"], default: "right", doc: "which way. right is the asset's own +x and away its -z, or two other sides where one of these is up or down" },
     },
     run(job) {
       if (!job.n("angle")) return;
@@ -450,8 +430,8 @@ export const OPERATIONS: Record<string, Operation> = {
       body.refine(f.size / 14, f.mask);
       f.mask = body.mask(job.target.part);
       const { p } = body, [s, c] = sincos(job.n("angle")), way = job.s("towards");
-      const side = way === "left" || way === "right", sign = way === "left" || way === "me" ? -1 : 1, views = [body.local(job.right), body.local(job.away)];
-      // Where one of the two is straight up or down for this copy, both are the sides that it stands with.
+      const side = way === "left" || way === "right", sign = way === "left" || way === "me" ? -1 : 1, views = [body.local([1, 0, 0]), body.local([0, 0, -1])];
+      // Where one of the two is straight up or down, both are the sides that the object stands with.
       const d: Vec3 = views.every(v => v[0] * v[0] + v[2] * v[2] > 1e-6) ? views[side ? 0 : 1] : side ? [1, 0, 0] : [0, 0, -1];
       const flat = Math.sqrt(d[0] * d[0] + d[2] * d[2]);
       // Only the band tilts. What is above it stays upright and moves along, and so do the parts on top.
@@ -471,7 +451,7 @@ export const OPERATIONS: Record<string, Operation> = {
     says: "twisted, spiral, corkscrew",
     form: true,
     where: ["all"],
-    params: { angle: { kind: "number", unit: "degrees", min: -360, max: 360, default: 90, step: 5, doc: "turn from bottom to top" } },
+    params: { angle: { kind: "number", unit: "degrees", min: -360, max: 360, default: 90, doc: "turn from bottom to top" } },
     run(job) {
       if (!job.n("angle")) return;
       const f = frameOf(job), { body } = job;
@@ -503,8 +483,8 @@ export const OPERATIONS: Record<string, Operation> = {
     says: "darker, brighter, paler, more colourful, washed out",
     where: ["all", "top", "sides", "bottom", "click"],
     params: {
-      lightness: { kind: "number", unit: "-1 black, 0 as it is, 1 white", min: -1, max: 1, default: 0, step: 0.01, doc: "lighter or darker" },
-      colorfulness: { kind: "number", unit: "-1 grey, 0 as it is, 1 vivid", min: -1, max: 1, default: 0, step: 0.01, doc: "stronger or paler colour" },
+      lightness: { kind: "number", unit: "-1 black, 0 as it is, 1 white", min: -1, max: 1, default: 0, doc: "lighter or darker" },
+      colorfulness: { kind: "number", unit: "-1 grey, 0 as it is, 1 vivid", min: -1, max: 1, default: 0, doc: "stronger or paler colour" },
     },
     run(job) {
       const l = job.n("lightness"), s = 1 + job.n("colorfulness");
@@ -527,16 +507,14 @@ export const OPERATIONS: Record<string, Operation> = {
     whole: true,
     where: ["all"],
     params: {
-      shine: share("0 is chalk, 0.5 is satin, 0.9 is wet or polished", 0, 1, 0.5, 0.01, "0 matte, 1 mirror"),
-      metal: share("0 is stone, wood or plastic, 1 is bare metal", 0, 1, 0, 0.05, "0 no, 1 yes"),
+      shine: share("0 is chalk, 0.5 is satin, 0.9 is wet or polished", 0, 1, 0.5, "0 matte, 1 mirror"),
+      metal: share("0 is stone, wood or plastic, 1 is bare metal", 0, 1, 0, "0 no, 1 yes"),
     },
     run(job) {
       const names = [...new Set(limbsOf(job).filter(l => l.part.look.shineTextured).map(l => l.part.name))];
       if (names.length) job.warn(`${names.slice(0, 3).join(", ")} ${names.length > 1 ? "have" : "has"} a texture for shine and metal, which can only be weakened, not replaced`);
-      for (const limb of limbsOf(job)) {
-        // A roughness of exactly 0 would change the material's shader.
-        job.body.paint(limb, coat => { coat.look = { ...coat.look, roughness: Math.max(0.02, 1 - job.n("shine")), metalness: job.n("metal") }; });
-      }
+      // A roughness of exactly 0 would change the material's shader.
+      for (const { part } of limbsOf(job)) part.look = { ...part.look, roughness: Math.max(0.02, 1 - job.n("shine")), metalness: job.n("metal") };
     },
   },
 
@@ -546,9 +524,9 @@ export const OPERATIONS: Record<string, Operation> = {
     where: ["top", "all", "sides", "bottom", "click"],
     params: {
       with: { kind: "choice", choices: Object.keys(COVERS), default: "moss", doc: "what it is" },
-      amount: share("how much of the target it covers", 0, 1, 0.7, 0.01, "of the target's surface"),
+      amount: share("how much of the target it covers", 0, 1, 0.7, "of the target's surface"),
       patchy: strength("one even layer, or broken into patches", 0.5),
-      thickness: share("how far it stands out", 0, 0.1, 0.01, 0.002),
+      thickness: share("how far it stands out", 0, 0.1, 0.01),
     },
     run: cover,
   },
@@ -560,57 +538,11 @@ export const OPERATIONS: Record<string, Operation> = {
     where: ["all"],
     params: {
       color: { kind: "color", default: "#ffd890", doc: "the light's colour" },
-      strength: { kind: "number", unit: "0 off, 1 soft, 5 bright, 20 blinding", min: 0, max: 20, default: 2, step: 0.1, doc: "how bright" },
+      strength: { kind: "number", unit: "0 off, 1 soft, 5 bright, 20 blinding", min: 0, max: 20, default: 2, doc: "how bright" },
     },
     run(job) {
       const on = job.n("strength") > 0;
-      for (const limb of limbsOf(job)) {
-        job.body.paint(limb, coat => { coat.look = { ...coat.look, emissive: on ? hexToLinear(job.s("color")) : [0, 0, 0], glow: on ? job.n("strength") : 1 }; });
-      }
-    },
-  },
-  move: {
-    doc: "Puts the object somewhere else in the scene, or turns it on the spot. The numbers start from where the game has put it and go by the player's view at the note.",
-    says: "put it over there, 2 m to the left, a bit closer to me, higher up, next to the door, turn it around",
-    whole: true,
-    scene: true,
-    where: ["all"],
-    params: {
-      right: metres("to the player's right. Below 0 is to the left", "Sideways"),
-      away: metres("away from the player. Below 0 is closer to them", "Further away"),
-      up: metres("higher up. Below 0 is lower", "Higher"),
-      turn: { kind: "number", unit: "degrees", min: -360, max: 360, default: 0, step: 1, near: 180, doc: "turned on the spot, counter-clockwise as seen from above", called: "Turned" },
-    },
-    run() {},
-  },
-  replace: {
-    doc: "Puts parts that were changed in another program in the place of the asset's own. What the steps before it do to their shape no longer shows, and their colours do unless the file has others. The steps after it work on the new parts.",
-    says: "", where: ["all"], params: {}, file: true,
-    run({ body, file, target, warn }) {
-      const shapes = new Map<Limb, Part>();
-      // Many programs write a list of colours for the vertices that is white throughout.
-      const plain = (c?: Float32Array) => !c || c.every((v, i) => i % 4 === 3 || v > 0.999);
-      for (const taken of partsIn(file!)) {
-        if (target.part && taken.part !== target.part) continue;
-        const { part, primitive, material, look } = taken, limbs = body.limbsOf(part);
-        // The asset may have been exported again since, with its materials in another order.
-        const likely = material === undefined ? limbs : limbs.filter(l => l.part.look.name === material), limb = likely.find(l => l.part.primitive === primitive) ?? (material !== undefined && likely.length === 1 ? likely[0] : undefined);
-        if (!limb) { warn(limbs.length && material !== undefined ? `${part} has other materials in the asset now, so what was taken over for ${material} was left out` : `the asset has no part ${part} any more, so that one was left out`); continue; }
-        const shape = rehung(taken, limb.part), keys = limb.part.targets.length;
-        // Paint stays on a picture that is another one now. Where there was no picture to paint on, or the whole part had
-        // one colour and has another, the picture looks as it does in the other program. Without a picture, paint covers
-        // the colours that the game has given to each instance, which no file shows.
-        const anew = limb.part.look.textured ? !!look?.color && plain(limb.part.color) && plain(shape?.color) : !!look?.textured;
-        if (shape && shape.targets.length !== keys) warn(`${part} has ${keys || "no"} shape key${keys === 1 ? "" : "s"} in the asset now and had ${shape.targets.length || "none"} when it was taken over, so its shape was left out`);
-        else if (shape) shapes.set(limb, anew ? { ...shape, paint: undefined } : shape); else if (taken.shape) warn(`${part} hangs on bones that the asset does not have any more, so its shape was left out`);
-        if (look) body.paint(limb, coat => {
-          // Another colour alone does not switch a light on that a step before has switched off.
-          const off = look.glow === undefined && !coat.look.emissive.some(v => v > 0) ? { emissive: coat.look.emissive } : {};
-          coat.look = { ...coat.look, ...look, ...off, ...(look.pictures ? { pictures: { ...coat.look.pictures, ...look.pictures } } : {}) };
-          if (anew) coat.paint = undefined;
-        });
-      }
-      if (shapes.size) body.replace(shapes);
+      for (const { part } of limbsOf(job)) part.look = { ...part.look, emissive: on ? hexToLinear(job.s("color")) : [0, 0, 0], glow: on ? job.n("strength") : 1 };
     },
   },
 };
@@ -683,8 +615,8 @@ function cover(job: Job) {
       const t = clamp(0.5 + noise[i] * 0.9);
       return now.map((v, c) => mix(v, mix(first[c], second[c], t), w)) as Vec3;
     }, 1);
-    const k = covered / all;
-    body.paint(limb, coat => { coat.look = { ...coat.look, roughness: mix(coat.look.roughness, kind.roughness, k), metalness: mix(coat.look.metalness, 0, k) }; });
+    const k = covered / all, { part } = limb;
+    part.look = { ...part.look, roughness: mix(part.look.roughness, kind.roughness, k), metalness: mix(part.look.metalness, 0, k) };
   }
 }
 

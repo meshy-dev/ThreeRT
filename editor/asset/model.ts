@@ -5,21 +5,16 @@
 // so a surface cannot tear along its texture or material seams.
 //
 // Every number that ends up in a mesh is made with + - * / and Math.sqrt only. Those give the same bits in every
-// JavaScript engine, so the game and the CLI build the same mesh from the same steps.
-import { GlbWriter, readAccessor, readFloats, readGLB, type Glb, type GltfMaterial, type Numbers } from "./glb.ts";
-import { Given, pictureAt, putPicture, slots, type Pictures } from "./pictures.ts";
+// JavaScript engine, so the same steps build the same mesh everywhere.
+import { GlbWriter, readAccessor, readFloats, readGLB, type Glb, type GltfMaterial, type GltfPrimitive, type Numbers } from "./glb.ts";
 
 export type Vec3 = [number, number, number];
 type Mat = ArrayLike<number>; // column-major 4 x 4, as in glTF and three.js
 
 export interface Attribute { name: string; array: Float32Array; size: number; normalized?: boolean; integer?: "u8" | "u16" }
-/** A bone at rest. `carries`: from the vertices to the asset's space, by this bone. */
-export interface Bone { name: string; world: number[]; carries: number[] }
 export interface Look {
   color: Vec3; alpha: number; roughness: number; metalness: number; emissive: Vec3; glow: number;
-  textured: boolean; /** Shine and metal come from a texture. */ shineTextured?: boolean; name: string;
-  /** Pictures that are not the file's own any more. */
-  pictures?: Pictures;
+  textured: boolean; /** Shine and metal come from a texture. */ shineTextured?: boolean;
 }
 export interface Part {
   id: string; name: string; node: number; mesh: number; primitive: number; material: number;
@@ -28,12 +23,10 @@ export interface Part {
   skinned: boolean;
   /** Bones move it: the nodes at the top of their skeleton, and the space those stand in, from there to the asset's. */
   bones?: { tops: number[]; frame: number[] };
-  /** The bones that a skinned part's vertices go by, in the file's order, or the one that a rigid part hangs on. */
-  hangs?: Bone[];
   /** The file's animation turns or moves its node. */
   hinged?: boolean;
-  /** How far the whole animated object has been scaled, in the asset's space. The vertices here include it. A game or a
-   *  file has to put it above the skeleton instead (`unstretched`), or the joints would stay behind. */
+  /** How far the whole animated object has been scaled, in the asset's space. The vertices here include it. A file has to
+   *  put it above the skeleton instead (`unstretched`), or the joints would stay behind. */
   stretch?: number[];
   position: Float32Array; normal: Float32Array; tangent?: Float32Array;
   /** RGBA, linear. Absent: white. */
@@ -52,9 +45,9 @@ export interface Model { parts: Part[]; skipped: string[] }
 
 // ------------------------------------------------------------------------------------------------ matrices
 
-export const IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+const IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 
-export function multiply(a: Mat, b: Mat): number[] {
+function multiply(a: Mat, b: Mat): number[] {
   const out = Array<number>(16);
   for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
     out[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
@@ -63,10 +56,10 @@ export function multiply(a: Mat, b: Mat): number[] {
 }
 
 /** How much a matrix enlarges a volume. Negative: it also mirrors. */
-export const volume = (m: Mat) => m[0] * (m[5] * m[10] - m[9] * m[6]) - m[4] * (m[1] * m[10] - m[9] * m[2]) + m[8] * (m[1] * m[6] - m[5] * m[2]);
+const volume = (m: Mat) => m[0] * (m[5] * m[10] - m[9] * m[6]) - m[4] * (m[1] * m[10] - m[9] * m[2]) + m[8] * (m[1] * m[6] - m[5] * m[2]);
 
 /** The inverse of an affine matrix. */
-export function invert(m: Mat): number[] {
+function invert(m: Mat): number[] {
   const [a, b, c, d, e, f, g, h, i] = [m[0], m[4], m[8], m[1], m[5], m[9], m[2], m[6], m[10]];
   const A = e * i - f * h, B = f * g - d * i, C = d * h - e * g, det = a * A + b * B + c * C;
   if (!det) throw new Error("A part is scaled to nothing, so it can't be edited");
@@ -80,9 +73,6 @@ export function invert(m: Mat): number[] {
 /** A direction through a matrix. The matrix's own place does not count. */
 export const turn = (m: Mat, [x, y, z]: Vec3): Vec3 =>
   [m[0] * x + m[4] * y + m[8] * z, m[1] * x + m[5] * y + m[9] * z, m[2] * x + m[6] * y + m[10] * z];
-/** A point through a matrix. */
-export const move = (m: Mat, v: Vec3): Vec3 => turn(m, v).map((x, k) => x + m[12 + k]) as Vec3;
-
 function compose(n: { matrix?: number[]; translation?: number[]; rotation?: number[]; scale?: number[] }): number[] {
   if (n.matrix) return n.matrix;
   const [x, y, z, w] = n.rotation ?? [0, 0, 0, 1], [sx, sy, sz] = n.scale ?? [1, 1, 1], [tx, ty, tz] = n.translation ?? [0, 0, 0];
@@ -101,7 +91,7 @@ export function normalize(v: ArrayLike<number>): Vec3 {
 const cross = (a: Vec3, b: Vec3): Vec3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 
 /** The rotation from asset space to a frame whose y axis is `up`. The identity when up is already +y. */
-export function uprightFrame(up: Vec3): number[] {
+function uprightFrame(up: Vec3): number[] {
   const y = normalize(up);
   if (y[1] > 0.99999) return IDENTITY;
   // Keep x as close as possible to the asset's own x (or z when the object lies along it).
@@ -136,14 +126,14 @@ export function linearToHex(c: ArrayLike<number>): string {
 
 const DRACO = "KHR_draco_mesh_compression";
 
-function look(material: GltfMaterial | undefined, name: string): Look {
+function look(material?: GltfMaterial): Look {
   const p = material?.pbrMetallicRoughness ?? {};
   const [r, g, b, a] = p.baseColorFactor ?? [1, 1, 1, 1];
   return {
     color: [r, g, b], alpha: a, roughness: p.roughnessFactor ?? 1, metalness: p.metallicFactor ?? 1,
     emissive: (material?.emissiveFactor ?? [0, 0, 0]) as Vec3,
     glow: material?.extensions?.KHR_materials_emissive_strength?.emissiveStrength ?? 1,
-    textured: !!p.baseColorTexture, ...(p.metallicRoughnessTexture ? { shineTextured: true } : {}), name: material?.name ?? name,
+    textured: !!p.baseColorTexture, ...(p.metallicRoughnessTexture ? { shineTextured: true } : {}),
   };
 }
 
@@ -167,11 +157,10 @@ export function loadModel(source: Uint8Array | Glb): Model {
     const tops = [...new Set(json.skins![skin].joints.map(j => above(j).findLast(n => joints.has(n))!))], [over] = tops.map(t => parent.get(t));
     if (tops.every(t => parent.get(t) === over)) return { tops, frame: over === undefined ? IDENTITY : world.get(over) ?? IDENTITY };
   };
-  const called = (node: number) => nodes[node].name ?? `node ${node}`, skeletons = new Map<number, Bone[]>();
-  const skeleton = (index: number): Bone[] => {
-    const { joints, inverseBindMatrices: binds } = json.skins![index], back = binds === undefined ? undefined : readFloats(glb, binds).array;
-    if (!skeletons.has(index)) skeletons.set(index, joints.map((j, i) => { const at = world.get(j) ?? IDENTITY; return { name: called(j), world: at, carries: back ? multiply(at, back.subarray(i * 16, i * 16 + 16)) : at }; }));
-    return skeletons.get(index)!;
+  /** What takes a skinned mesh's vertices to the asset's space in the rest pose: its first joint. */
+  const carried = (skin: number) => {
+    const { joints: [first], inverseBindMatrices: back } = json.skins![skin], at = world.get(first) ?? IDENTITY;
+    return first === undefined ? undefined : back === undefined ? at : multiply(at, readFloats(glb, back).array.subarray(0, 16));
   };
   const moving = new Set((json.animations as { channels?: { target?: { node?: number } }[] }[] | undefined ?? []).flatMap(a => a.channels ?? []).map(c => c.target?.node));
   // A second "Wheel" becomes "Wheel 2", unless another node has that name already.
@@ -183,12 +172,10 @@ export function loadModel(source: Uint8Array | Glb): Model {
     let name = base;
     for (let n = 2; used.has(name) || (name !== base && taken.has(name)); n++) name = `${base} ${n}`;
     used.add(name);
-    // A skinned mesh ignores its node. In the rest pose a joint's matrix takes its vertices to the asset's space.
-    const skin = node.skin === undefined ? undefined : skeleton(node.skin), toAsset = skin?.[0]?.carries ?? world.get(index)!;
-    const bone = above(index).find(n => joints.has(n)), carrier = node.skin ?? joints.get(bone ?? -1), bones = carrier === undefined ? undefined : bonesOf(carrier);
-    // What the file's animation moves without a skeleton hangs on the moved node in the same way.
-    const hinge = bone ?? above(index).find(n => moving.has(n)), hangs = skin ?? (hinge === undefined ? undefined : [{ name: called(hinge), world: world.get(hinge)!, carries: toAsset }]);
-    const more = { ...(bones ? { bones } : {}), ...(hangs ? { hangs } : {}), ...(!bones && !skin && above(index).some(n => moving.has(n)) ? { hinged: true } : {}) };
+    // A skinned mesh ignores its node.
+    const skinned = node.skin !== undefined, toAsset = (skinned ? carried(node.skin!) : undefined) ?? world.get(index)!;
+    const carrier = node.skin ?? joints.get(above(index).find(n => joints.has(n)) ?? -1), bones = carrier === undefined ? undefined : bonesOf(carrier);
+    const more = { ...(bones ? { bones } : {}), ...(!bones && !skinned && above(index).some(n => moving.has(n)) ? { hinged: true } : {}) };
     for (const [primitive, p] of mesh.primitives.entries()) {
       const why = (p.mode ?? 4) !== 4 ? "is not made of triangles"
         : p.extensions?.[DRACO] ? "is Draco-compressed"
@@ -198,20 +185,20 @@ export function loadModel(source: Uint8Array | Glb): Model {
         : !volume(toAsset) ? "is scaled to nothing" : undefined;
       if (why) { model.skipped.push(`${name} ${why}`); continue; }
       // One mesh that can't be read must not keep the others from being edited.
-      try { model.parts.push(readPart(glb, { name, node: index, mesh: node.mesh, primitive, toAsset, skinned: !!skin, ...more })); } catch (e) { model.skipped.push(`${name} can't be read (${(e as Error).message})`); }
+      try { model.parts.push(readPart(glb, { name, node: index, mesh: node.mesh, primitive, toAsset, skinned, ...more })); } catch (e) { model.skipped.push(`${name} can't be read (${(e as Error).message})`); }
     }
   }
   return model;
 }
 
-function readPart(glb: Glb, at: Pick<Part, "name" | "node" | "mesh" | "primitive" | "toAsset" | "skinned" | "bones" | "hangs" | "hinged">): Part {
+function readPart(glb: Glb, at: Pick<Part, "name" | "node" | "mesh" | "primitive" | "toAsset" | "skinned" | "bones" | "hinged">): Part {
   const p = glb.json.meshes![at.mesh].primitives[at.primitive];
   const position = readFloats(glb, p.attributes.POSITION).array, count = position.length / 3;
   const index = p.indices === undefined ? Uint32Array.from({ length: count }, (_, i) => i)
     : Uint32Array.from(readAccessor(glb, p.indices).array);
   const part: Part = {
     ...at, id: `${at.node}/${at.primitive}`, material: p.material ?? -1, position, normal: new Float32Array(0),
-    rest: [], targets: [], index, look: look(p.material === undefined ? undefined : glb.json.materials![p.material], at.name),
+    rest: [], targets: [], index, look: look(p.material === undefined ? undefined : glb.json.materials![p.material]),
   };
   for (const [name, accessor] of Object.entries(p.attributes)) {
     if (name === "POSITION") continue;
@@ -261,7 +248,7 @@ const aboveBones = (part: Part): number[] | undefined => part.stretch && part.bo
 
 /** A part as it has to be under a skeleton that carries its `stretch`. `was` is the part before any edit: what only the
  *  scale has changed is then the same data as there. */
-export function unstretched(part: Part, was: Part): Part {
+function unstretched(part: Part, was: Part): Part {
   if (!part.stretch) return part;
   const m = multiply(multiply(invert(part.toAsset), invert(part.stretch)), part.toAsset), { position } = part, out = new Float32Array(position.length);
   let same = out.length === was.position.length;
@@ -293,7 +280,7 @@ export function saveModel(source: Uint8Array, before: Model, after: Model, versi
   const glb = readGLB(source), w = new GlbWriter(glb), { json } = w;
   const changed = after.parts.filter((p, i) => p !== before.parts[i]);
   // A mesh or material that something unedited also uses must keep its old form.
-  const meshUsers = new Map<number, number>(), newMesh = new Map<number, number>(), newMaterial = new Map<string, number>(), given = new Given();
+  const meshUsers = new Map<number, number>(), newMesh = new Map<number, number>(), newMaterial = new Map<string, number>();
   for (const n of json.nodes ?? []) if (n.mesh !== undefined) meshUsers.set(n.mesh, (meshUsers.get(n.mesh) ?? 0) + 1);
   // Lines, strips and whatever else is no part have a look to keep too.
   const ids = new Set(after.parts.map(p => p.id));
@@ -327,7 +314,7 @@ export function saveModel(source: Uint8Array, before: Model, after: Model, versi
       if (material === undefined) {
         const own = part.material < 0 ? {} : structuredClone(glb.json.materials![part.material]);
         const others = elsewhere.has(part.material) || after.parts.some(p => p.material === part.material && !sameLook(p.look, part.look));
-        writeLook(w, own, part.look, was.look, given);
+        writeLook(w, own, part.look, was.look);
         if (others || part.material < 0) material = (json.materials ??= []).push(own) - 1;
         else json.materials![material = part.material] = own;
         newMaterial.set(key, material);
@@ -346,7 +333,7 @@ export function saveModel(source: Uint8Array, before: Model, after: Model, versi
 export const PAINT = "_PAINT";
 
 /** Writes what a part has other than `was`. */
-export function writeSurface(w: GlbWriter, target: { attributes: Record<string, number>; indices?: number; targets?: Record<string, number>[] }, part: Part, was: Partial<Part>) {
+function writeSurface(w: GlbWriter, target: GltfPrimitive, part: Part, was: Part) {
   const VERTEX = 34962, INDEX = 34963;
   if (part.position !== was.position) target.attributes.POSITION = w.add(part.position, "VEC3", { target: VERTEX, bounds: true });
   if (part.normal !== was.normal) target.attributes.NORMAL = w.add(part.normal, "VEC3", { target: VERTEX });
@@ -361,7 +348,7 @@ export function writeSurface(w: GlbWriter, target: { attributes: Record<string, 
   }
   const names = ["", "SCALAR", "VEC2", "VEC3", "VEC4"];
   for (const [i, a] of part.rest.entries()) {
-    if (a.array === was.rest?.[i]?.array) continue;
+    if (a.array === was.rest[i].array) continue;
     let data: Numbers = a.array;
     const max = a.integer === "u8" ? 255 : 65535;
     // Rounding each influence separately can make their sum greater or less than one.
@@ -375,14 +362,13 @@ export function writeSurface(w: GlbWriter, target: { attributes: Record<string, 
   }
   for (const [i, t] of part.targets.entries()) {
     for (const [name, array] of Object.entries(t)) {
-      if (array !== was.targets?.[i][name]) target.targets![i][name] = w.add(array, "VEC3", { target: VERTEX, bounds: name === "POSITION" });
+      if (array !== was.targets[i][name]) target.targets![i][name] = w.add(array, "VEC3", { target: VERTEX, bounds: name === "POSITION" });
     }
   }
 }
 
-function writeLook(w: GlbWriter, m: GltfMaterial, now: Look, was: Look, given: Given) {
-  const { json } = w, pbr = m.pbrMetallicRoughness ??= {};
-  for (const slot of slots) { const from = now.pictures?.[slot]; if (from !== undefined && from !== was.pictures?.[slot]) putPicture(w, m, slot, from === null ? undefined : pictureAt(from, slot), given); }
+function writeLook({ json }: GlbWriter, m: GltfMaterial, now: Look, was: Look) {
+  const pbr = m.pbrMetallicRoughness ??= {};
   if (now.color.some((v, i) => v !== was.color[i])) pbr.baseColorFactor = [...now.color, now.alpha];
   if (now.roughness !== was.roughness) pbr.roughnessFactor = now.roughness;
   if (now.metalness !== was.metalness) pbr.metallicFactor = now.metalness;
@@ -401,8 +387,6 @@ export const NO_POINT = 0xffffffff;
 /** One part inside a Body. `point[v]` is the joined point that vertex v stands on. */
 export interface Limb { part: Part; point: Uint32Array; moved: boolean; painted: boolean; /** Its node mirrors it, so its faces are wound the other way round. */ mirrored: boolean }
 export interface Bounds { min: Vec3; max: Vec3 }
-/** The colours of a part. No step looks at them to shape anything. */
-type Coat = Pick<Part, "look" | "color" | "paint">;
 
 export class Body {
   limbs: Limb[] = [];
@@ -530,64 +514,6 @@ export class Body {
     }
   }
 
-  /** Puts other surfaces in the place of these limbs' own. What the new one does not have comes from the nearest place on
-   *  the old one. */
-  replace(news: Map<Limb, Part>) {
-    const carried = new Map<Limb, () => ReturnType<typeof between>>(), close = this.closest();
-    for (const [limb, shape] of news) {
-      const { part } = limb, before = this.places(limb), old = { ...part }, m = part.stretch ? multiply(part.stretch, shape.toAsset) : shape.toAsset;
-      const { position, normal, tangent, targets, index } = through({ ...shape, skinned: part.skinned }, multiply(invert(part.toAsset), m), m.every((v, i) => v === part.toAsset[i]));
-      // The asset may have been exported again since, with or without normals in its shape keys.
-      Object.assign(part, { position, normal, targets: part.targets.map((t, i) => Object.fromEntries(Object.keys(t).map(k => [k, targets[i]?.[k] ?? new Float32Array(position.length)]))), index });
-      limb.point = new Uint32Array(position.length / 3).fill(NO_POINT);
-      limb.moved = false;
-      // The new surface comes from a file, with rounded numbers. Where it has a point of the old one, or of the part next
-      // to it, that has to be the very same, or the seam between the two would come apart.
-      const rounded = this.places(limb);
-      for (let v = 0; v < limb.point.length; v++) limb.point[v] = close(rounded, v * 3);
-      const now = this.places(limb);
-      let near: ReturnType<typeof cameFrom> | undefined, spread: ReturnType<typeof between> | undefined;
-      const came = () => near ??= cameFrom(before, old, now, { normal, index }), from = () => came().from;
-      carried.set(limb, () => spread ??= between(before, old, came()));
-      const more = shape.rest.filter(o => !part.rest.some(r => r.name === o.name));
-      part.rest = part.rest.map(r => {
-        const own = shape.rest.find(o => o.name === r.name && o.size === r.size);
-        return own ? { ...own, array: orOld(r.array, own.array) } : { ...r, array: orOld(r.array, pick(r.array, r.size, from())) };
-      }).concat(more);
-      if (part.tangent) part.tangent = tangent ?? tangents({ ...part, tangent: pick(part.tangent, 4, from()) });
-    }
-    this.join();
-    for (const [limb, { color, paint }] of news) {
-      const spread = carried.get(limb)!;
-      this.paint(limb, coat => {
-        coat.color = coat.color ? orOld(coat.color, color ?? spread()(coat.color, 4)) : color;
-        coat.paint = paint ?? (coat.paint && spread()(coat.paint, 3));
-      });
-    }
-  }
-
-  /** Finds the point that is in a place but for the rounding of a file, or NO_POINT. */
-  private closest(): (places: Float64Array, at: number) => number {
-    const { p } = this;
-    let size = 0;
-    for (const v of p) size = Math.max(size, Math.abs(v));
-    const step = Math.max(size, 1e-9) * 2e-6, table = new PointTable(p.length / 3), cell = (v: number) => Math.round(v / step);
-    for (let i = 0; i < p.length; i += 3) table.find(cell(p[i]), cell(p[i + 1]), cell(p[i + 2]), i / 3);
-    return (places, at) => {
-      const [x, y, z] = [places[at], places[at + 1], places[at + 2]];
-      // Two points this close can still be in two cells.
-      for (let n = 0; n < 8; n++) {
-        const side = (v: number, bit: number) => n & bit ? cell(v) + (v / step > cell(v) ? 1 : -1) : cell(v), i = table.find(side(x, 1), side(y, 2), side(z, 4), -1);
-        if (i >= 0 && Math.abs(p[i * 3] - x) < step / 5 && Math.abs(p[i * 3 + 1] - y) < step / 5 && Math.abs(p[i * 3 + 2] - z) < step / 5) return i;
-      }
-      return NO_POINT;
-    };
-  }
-
-  /** Changes a limb's colours. All that does so goes through here and sees the colours alone, so the same can be done to
-   *  a part of the same shape that has others. */
-  paint(limb: Limb, run: (coat: Coat) => void) { run(limb.part); }
-
   /** Marks the limbs that own a point with some weight as reshaped. */
   touch(weight?: ArrayLike<number>) {
     this.n = undefined;
@@ -665,9 +591,7 @@ export class Body {
     return out;
   }
 
-  /** The parts (by name) that steps may see. Absent: all. For a game that shows only some of a file's objects. */
-  within?: string[];
-  limbsOf(name?: string) { return this.limbs.filter(l => (!name || l.part.name === name) && (!this.within || this.within.includes(l.part.name))); }
+  limbsOf(name?: string) { return this.limbs.filter(l => !name || l.part.name === name); }
 
   /** 1 for the points of the named part (all parts without a name), 0 for the rest. */
   mask(name?: string): Float64Array {
@@ -754,13 +678,7 @@ export class Body {
         mask = more;
       }
       this.p = wider;
-      for (const limb of this.limbs) {
-        const blend = splitLimb(limb, (a, b) => split.get(key(a, b)));
-        if (blend) this.paint(limb, coat => {
-          if (coat.color) coat.color = blend(coat.color, 4);
-          if (coat.paint) coat.paint = blend(coat.paint, 3);
-        });
-      }
+      for (const limb of this.limbs) splitLimb(limb, (a, b) => split.get(key(a, b)));
     }
     if (changed) this.n = undefined;
     return changed;
@@ -814,145 +732,8 @@ function angle(cos: number) {
   return cos < 0 ? 3.141592653589793 - a : a;
 }
 
-/** A part's surface through a matrix, or as it is. A skinned part's directions go through the bones as they are. */
-export function through(part: Part, m: Mat, same = false): Pick<Part, "position" | "normal" | "tangent" | "targets" | "index"> {
-  const { position, normal, tangent, targets, index } = part;
-  if (same) return { position, normal, tangent, targets, index };
-  const flip = volume(m) < 0, back = part.skinned ? undefined : invert(m), n = back ? [back[0], back[4], back[8], 0, back[1], back[5], back[9], 0, back[2], back[6], back[10]] : m;
-  const each = (list: Float32Array, size: number, how: (v: Vec3) => Vec3) => {
-    const out = list.slice();
-    for (let i = 0; i < out.length; i += size) out.set(how([list[i], list[i + 1], list[i + 2]]), i);
-    return out;
-  };
-  // How a shape key bends a normal goes with the normal, which is brought back to a length of 1.
-  const bent = (d: Float32Array, own: Float32Array, size: number, by: Mat) => {
-    const out = d.slice();
-    for (let i = 0, k = 0; i < d.length; i += 3, k += size) {
-      const [x, y, z] = turn(by, [own[k], own[k + 1], own[k + 2]]), l = Math.sqrt(x * x + y * y + z * z) || 1;
-      out.set(turn(by, [d[i], d[i + 1], d[i + 2]]).map(v => v / l), i);
-    }
-    return out;
-  };
-  const turned = tangent && each(tangent, 4, v => normalize(turn(m, v)));
-  if (flip && turned) for (let i = 3; i < turned.length; i += 4) turned[i] = -turned[i];
-  return {
-    position: each(position, 3, v => move(m, v)), normal: each(normal, 3, v => normalize(turn(n, v))), tangent: turned,
-    targets: targets.map(t => Object.fromEntries(Object.entries(t).map(([k, d]) => [k, k === "NORMAL" ? bent(d, normal, 3, n) : k === "TANGENT" && tangent ? bent(d, tangent, 4, m) : each(d, 3, v => turn(m, v))]))),
-    index: flip ? index.map((_, i) => index[i % 3 ? i - i % 3 + 3 - i % 3 : i]) : index,
-  };
-}
-
-/** The entries of a list with these numbers. */
-export function pick(list: Float32Array, size: number, from: Uint32Array): Float32Array {
-  const out = new Float32Array(from.length * size);
-  for (let i = 0; i < from.length; i++) for (let k = 0; k < size; k++) out[i * size + k] = list[from[i] * size + k];
-  return out;
-}
-
-/** The old list itself when the new one has the same numbers but for rounding. The game may go on writing into it. */
-const orOld = (old: Float32Array, now: Float32Array) => old.length === now.length && old.every((v, i) => Math.abs(v - now[i]) <= 1e-5 * Math.max(1, Math.abs(v))) ? old : now;
-
-/** For each vertex, the direction to the middle of its triangles. It tells the two sides of a seam or colour border apart. */
-function sides(p: ArrayLike<number>, index: Uint32Array): Float32Array {
-  const out = new Float32Array(p.length);
-  for (let i = 0; i < index.length; i++) for (let k = 0, t = i - i % 3; k < 3; k++) out[index[i] * 3 + k] += p[index[t] * 3 + k] + p[index[t + 1] * 3 + k] + p[index[t + 2] * 3 + k] - 3 * p[index[i] * 3 + k];
-  for (let i = 0; i < out.length; i += 3) out.set(normalize([out[i], out[i + 1], out[i + 2]]), i);
-  return out;
-}
-
-/** Which vertex of an old surface each vertex of the new one comes from: the nearest. When most of them have left their
- *  places, they are looked up with the surface brought back to its old box, in case it was moved or stretched as a whole.
- *  `stays`: 1 for one that is where that vertex was. `places`: where they were looked up. */
-export function cameFrom(before: ArrayLike<number>, old: Pick<Part, "normal" | "index">, now: ArrayLike<number>, { normal, index }: Pick<Part, "normal" | "index">): { from: Uint32Array; stays: Uint8Array; places: ArrayLike<number> } {
-  const box = (p: ArrayLike<number>, index: Uint32Array) => { const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity]; for (const v of index) for (let k = 0; k < 3; k++) { min[k] = Math.min(min[k], p[v * 3 + k]); max[k] = Math.max(max[k], p[v * 3 + k]); } return { min, wide: max.map((v, k) => v - min[k]) }; };
-  const a = box(before, old.index), b = box(now, index), by = Math.max(...a.wide) * 1e-4, faces = sides(before, old.index), theirs = sides(now, index);
-  const look = (places: ArrayLike<number>) => { const from = nearest(before, old, places, normal, faces, theirs), stays = Uint8Array.from(from, (o, v) => [0, 1, 2].every(k => Math.abs(before[o * 3 + k] - places[v * 3 + k]) <= by) ? 1 : 0); return { from, stays, places, many: stays.reduce((n, s) => n + s, 0) }; };
-  const near = look(now);
-  if (near.many * 2 >= near.from.length) return near;
-  const back = Float64Array.from(now, (v, i) => a.min[i % 3] + (b.wide[i % 3] ? (v - b.min[i % 3]) / b.wide[i % 3] * a.wide[i % 3] : 0)), fitted = look(back);
-  return fitted.many > near.many ? fitted : near;
-}
-
-/** What the colours of an old surface are on the new one, by what cameFrom() has found: those of the vertices that the new
- *  ones come from. Of several that come from one, those beside it on the old surface, as where faces were cut, have what is
- *  between the corners there. */
-export function between(before: ArrayLike<number>, { index }: Pick<Part, "index">, { from, places }: ReturnType<typeof cameFrom>): (list: Float32Array, size: number) => Float32Array {
-  const to = (a: ArrayLike<number>, i: number, b: ArrayLike<number>, j: number) => [a[i * 3] - b[j * 3], a[i * 3 + 1] - b[j * 3 + 1], a[i * 3 + 2] - b[j * 3 + 2]], dot = (a: number[], b: number[]) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-  const off = Float64Array.from(from, (o, v) => { const d = to(places, v, before, o); return Math.sqrt(dot(d, d)); }), least = new Float64Array(before.length / 3).fill(Infinity), around = new Map<number, number[]>();
-  for (const [v, o] of from.entries()) least[o] = Math.min(least[o], off[v]);
-  const more = Array.from(from.keys()).filter(v => off[v] > least[from[v]] * 1.0001), of = Uint32Array.from({ length: from.length * 3 }, (_, i) => from[i / 3 | 0]), share = Float32Array.from(of, (_, i) => i % 3 ? 0 : 1);
-  for (const v of more) around.set(from[v], []);
-  for (const [i, o] of index.entries()) around.get(o)?.push(i - i % 3);
-  for (const v of more) {
-    let best = off[v] / 2;
-    for (const t of around.get(from[v])!) {
-      const [a, b, c] = index.subarray(t, t + 3), x = to(before, b, before, a), y = to(before, c, before, a), z = to(places, v, before, a), xx = dot(x, x), xy = dot(x, y), yy = dot(y, y), zx = dot(z, x), zy = dot(z, y), wide = xx * yy - xy * xy;
-      const p = (yy * zx - xy * zy) / wide, q = (xx * zy - xy * zx) / wide, side = to(before, c, before, b), [e, f, g] = [zx / xx, zy / yy, dot(to(places, v, before, b), side) / dot(side, side)].map(n => Math.min(1, Math.max(0, n)));
-      // The nearest point is inside, or on one of the three sides (Ericson, "Real-Time Collision Detection", 2004, 3.4 and 5.1).
-      for (const [m, n] of p >= 0 && q >= 0 && p + q <= 1 ? [[p, q]] : [[e, 0], [0, f], [1 - g, g]]) {
-        const d = z.map((v, k) => v - m * x[k] - n * y[k]), far = Math.sqrt(dot(d, d));
-        if (far < best) { best = far; of.set([a, b, c], v * 3); share.set([1 - m - n, m, n], v * 3); }
-      }
-    }
-  }
-  return (list, size) => Float32Array.from({ length: from.length * size }, (_, i) => { const v = (i / size | 0) * 3, k = i % size; return list[of[v] * size + k] * share[v] + list[of[v + 1] * size + k] * share[v + 1] + list[of[v + 2] * size + k] * share[v + 2]; });
-}
-
-/** For each of some places, the vertex of a part that is nearest. Where several are in one place, as along a hard edge, the
- *  one that faces the same way, and then the one whose triangles lie on the same side (`own` and `theirs`, from sides()).
- *  `at`: where the part's vertices are. */
-export function nearest(at: ArrayLike<number>, { index, normal }: Pick<Part, "normal" | "index">, places: ArrayLike<number>, normals: ArrayLike<number>, own?: Float32Array, theirs?: Float32Array): Uint32Array {
-  // A k-d tree (Bentley, "Multidimensional Binary Search Trees Used for Associative Searching", 1975): `list` is cut in
-  // half along its longest side, and so is each half. `boxes` has the box around the vertices of each, by its middle.
-  const list = Uint32Array.from(new Set(index)), boxes = new Float64Array(list.length * 6), out = new Uint32Array(places.length / 3);
-  const halve = (from: number, to: number) => {
-    if (from >= to) return;
-    const mid = from + to >> 1, min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
-    for (let i = from; i < to; i++) for (let k = 0; k < 3; k++) { const v = at[list[i] * 3 + k]; if (v < min[k]) min[k] = v; if (v > max[k]) max[k] = v; }
-    boxes.set(min, mid * 6); boxes.set(max, mid * 6 + 3);
-    const wide = max.map((v, k) => v - min[k]), k = wide.indexOf(Math.max(...wide)), key = (i: number) => at[list[i] * 3 + k];
-    // Until the one in the middle is where it would be in order (Hoare, "Algorithm 65: find", 1961).
-    for (let low = from, high = to - 1; low < high;) {
-      const pivot = key(low + high >> 1);
-      let i = low, j = high;
-      while (i <= j) {
-        while (key(i) < pivot) i++;
-        while (key(j) > pivot) j--;
-        if (i <= j) { const v = list[i]; list[i++] = list[j]; list[j--] = v; }
-      }
-      if (mid <= j) high = j; else if (mid >= i) low = i; else break;
-    }
-    halve(from, mid); halve(mid + 1, to);
-  };
-  halve(0, list.length);
-  const whole = (list.length >> 1) * 6, size = list.length ? Math.max(...[0, 1, 2].map(k => boxes[whole + 3 + k] - boxes[whole + k])) : 0, turned = 1e-6 * size * size;
-  let i = 0, best = Infinity;
-  /** How far the box around some vertices is from the place. */
-  const gap = (from: number, to: number) => {
-    if (from >= to) return Infinity;
-    const box = (from + to >> 1) * 6;
-    let sum = 0;
-    for (let k = 0; k < 3; k++) { const v = places[i + k], d = v < boxes[box + k] ? boxes[box + k] - v : v > boxes[box + 3 + k] ? v - boxes[box + 3 + k] : 0; sum += d * d; }
-    return sum;
-  };
-  const look = (from: number, to: number) => {
-    if (from >= to) return;
-    const mid = from + to >> 1, v = list[mid], [x, y, z] = [at[v * 3] - places[i], at[v * 3 + 1] - places[i + 1], at[v * 3 + 2] - places[i + 2]];
-    const unlike = (a: Float32Array, b: ArrayLike<number>) => 1 - a[v * 3] * b[i] - a[v * 3 + 1] * b[i + 1] - a[v * 3 + 2] * b[i + 2];
-    const far = x * x + y * y + z * z + (unlike(normal, normals) + (own ? 0.1 * unlike(own, theirs!) : 0)) * turned;
-    if (far < best || (far === best && v < out[i / 3])) { best = far; out[i / 3] = v; }
-    const a = gap(from, mid), b = gap(mid + 1, to);
-    if (a <= b && a <= best) look(from, mid);
-    if (b <= best) look(mid + 1, to);
-    if (a > b && a <= best) look(from, mid);
-  };
-  for (; i < places.length; i += 3) { best = Infinity; look(0, list.length); }
-  return out;
-}
-
-/** Splits a limb's faces at the marked edges and blends every vertex attribute at the new vertices. Its colours are left
- *  to what it returns, if there are new ones. */
-function splitLimb(limb: Limb, middle: (a: number, b: number) => number | undefined): ((array: Float32Array, size: number) => Float32Array) | undefined {
+/** Splits a limb's faces at the marked edges and blends every vertex attribute at the new vertices. */
+function splitLimb(limb: Limb, middle: (a: number, b: number) => number | undefined) {
   const { part, point } = limb, { index } = part;
   const from: number[] = [], points: number[] = [], faces: number[] = [];
   const count = part.position.length / 3;
@@ -997,6 +778,8 @@ function splitLimb(limb: Limb, middle: (a: number, b: number) => number | undefi
   };
   part.position = blend(part.position, 3);
   part.normal = unit(part.normal, 3);
+  if (part.color) part.color = blend(part.color, 4);
+  if (part.paint) part.paint = blend(part.paint, 3);
   if (part.tangent) {
     const { tangent } = part;
     part.tangent = unit(tangent, 4);
@@ -1007,7 +790,6 @@ function splitLimb(limb: Limb, middle: (a: number, b: number) => number | undefi
   const joined = new Uint32Array(point.length + points.length);
   joined.set(point); joined.set(points, point.length);
   limb.point = joined;
-  return blend;
 }
 
 /** Texture coordinates and the like are averaged. Joints can't be: the new vertex gets the strongest four of both. */
