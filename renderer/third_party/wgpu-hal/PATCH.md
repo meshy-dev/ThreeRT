@@ -67,3 +67,32 @@ existing wait budgets.
 overlaps once, from a completion handler on each. Timestamp queries on Metal only work inside passes, so there was no
 time for a whole frame (`webgpu/src/timing.rs`). ThreeRT's statistics (docs/STATS.md) read the difference between two
 frames. Where other programs use the GPU as well, a buffer's time has in it what they took in between.
+
+## Private variables by reference in shaders that trace rays on Metal
+
+In the MSL of a shader with a ray query, a function that takes a private variable by reference (`thread T&`) gets
+`inline __attribute__((always_inline))` (`src/metal/inline.rs`, called in `load_shader`). naga writes such a parameter for
+each `var<private>` that the function or one it calls uses, and for each pointer to a private or local variable. Metal's
+compiler inlines nearly everything by itself, but it stopped doing so with `readSurface` when the decals' code added more
+calls to it. On an M4 Max with macOS 26 such a call hung the GPU, and the computer with it, in the loop of a path tracer
+that writes these variables. Measured in 8x8 tiles, each in a process of its own. In each pair the MSL is otherwise equal.
+The last row is a shader that hangs, with three assignments taken out of the loop:
+
+| Shader | `readSurface` | Result |
+|---|---|---|
+| with decals | as the compiler chose: a call | hangs |
+| with decals | inlined | runs |
+| with decals, private variables of their own | as the compiler chose: inlined | runs |
+| with decals, private variables of their own | `noinline` on it and on its copy for the decals | hangs |
+| without decals | as the compiler chose: inlined | runs |
+| without decals | `noinline` | runs |
+| with decals, and the loop does not write those variables | as the compiler chose: a call | runs |
+
+Neither the number of candidates, the size of the stack, nor a loop without an end was the cause. What fails is not
+known: it is in the compiler or the GPU. `webgpu/sample/decals.ts` with `with=layer` is the smallest scene known for it, in
+ThreeRT 0.3.0.
+
+What it costs, from the compiler's statistics: the 20 largest ray shaders of the hybrid and of the path tracer have 2 %
+fewer instructions each. The largest take longer to compile, 5 % in the hybrid and 43 % in the path tracer. With every
+function inlined the path tracer's would have 15 % more instructions and take 65 % longer: the compiler leaves many calls
+there that take only values and buffers. Those stay. Shaders without rays are not changed.
