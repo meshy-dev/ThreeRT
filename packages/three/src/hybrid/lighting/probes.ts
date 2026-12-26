@@ -738,7 +738,7 @@ fn blend(p: vec2i, q: vec2i, size: vec2u, motion: vec4f, last: vec4f) -> vec4f {
   var moving = 0.0;
   if (light.r >= 0.0) {
     let probes = probesAround(p,at,size);
-    gloss = probeGloss(p,probes,at,lobeAt(p,receiver(p)),light.rgb);
+    gloss = probeGloss(p,probes,at,glossAt(p,receiver(p)),light.rgb);
     for (var i = 0u; i < 4u; i++) { moving += probeTable.slots[probes.index[i]].moving * probes.weights[i]; }
   }
   // It begins with two rays in a hundred and is complete with ten. Light is also out of date where the thing was a frame ago.

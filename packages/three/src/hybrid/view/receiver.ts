@@ -135,7 +135,7 @@ export function zeroReflection(material: T.Material, object?: T.Object3D) {
 }
 
 function unitRoughness(m: Surface) {
-  return m.roughness === 1 && !m.roughnessMap && !m.roughnessNode && !m.clearcoat && !m.clearcoatNode;
+  return m.roughness === 1 && !m.roughnessMap && !m.roughnessNode && !hasCoat(m);
 }
 
 /** The environment the rays bring, if any. "unseen" if the scene has one they cannot read. */
@@ -323,7 +323,7 @@ export function materialAlbedo(material: T.Material): T.Node<"uvec2"> {
     specularF90,
     roughness,
   }) as unknown as T.Node<"vec3">;
-  if (m.clearcoat > 0 || m.clearcoatNode) {
+  if (hasCoat(m)) {
     const dotNV = clearcoatNormalView.dot(positionViewDirection).saturate();
     const f0 = vec3(0.04), f90 = float(1);
     const fresnel = F_Schlick({ dotVH: dotNV, f0, f90 }) as unknown as T.Node<"vec3">;
@@ -344,11 +344,16 @@ function lobes(material: T.Material) {
   const f0 = specularColorBlended as unknown as T.Node<"vec3">;
   const fresnel = f0.add(f0.oneMinus().mul(grazing));
   const base = fresnel.mul(roughness.oneMinus());
-  const m = material as Surface;
-  if (!(m.clearcoat > 0 || m.clearcoatNode)) return { base };
+  if (!hasCoat(material)) return { base };
   const edge = clearcoatNormalView.dot(positionViewDirection).saturate().oneMinus().pow(5);
   const weight = clearcoat.saturate().mul(edge.mul(0.96).add(0.04));
   return { base: base.mul(weight.oneMinus()), coat: weight.mul(clearcoatRoughness.oneMinus()) };
+}
+
+/** A material with a second layer that reflects by itself. */
+export function hasCoat(material: T.Material) {
+  const m = material as Surface;
+  return m.clearcoat > 0 || !!m.clearcoatNode;
 }
 
 /** Change the light a gloss and a clear coat reflect, before Three evaluates either BRDF. */
@@ -368,9 +373,8 @@ export function gatheredRadiance(builder: T.NodeBuilder) {
 
 // Every active lobe is as wide as the hemisphere.
 export function fullyRough(material: T.Material) {
-  const m = material as Surface;
   const base = roughness.equal(1);
-  return m.clearcoat > 0 || m.clearcoatNode
+  return hasCoat(material)
     ? base.and(clearcoat.lessThanEqual(0).or(clearcoatRoughness.equal(1))) : base;
 }
 
@@ -379,24 +383,36 @@ export function fullyRough(material: T.Material) {
 const ownWidth = (drawn: T.Node<"float">, node: T.Node | null | undefined, material: T.Node<"float">) =>
   drawn.sub(float(MIRROR).sub(node ? float(node as T.Node<"float">) : material).max(0)).max(0);
 
-// One incoming radiance estimate is shared by the two layers. Preserve a
-// pure lobe exactly. For a mixture use the relative peak response to guide
-// its direction and spread. Never use rounded half-floats to prove a zero.
-export function reflectionSurface(material: T.Material) {
+/** Where a pixel has a clear coat, its rays are for the coat. A base about as smooth as the coat shares them, and the
+ * rougher it is, the more of its light is that of the probes: all of it from a difference of 0.2. A coat of 0.3 begins to
+ * need the probes itself. They have a single lobe for each pixel, so it shares that with its base. */
+const coated = clearcoat.greaterThan(0).and(clearcoatRoughness.lessThan(0.3));
+export const probesUnderCoat = coated.select(roughness.sub(clearcoatRoughness).div(0.2).saturate(), float(0));
+
+// How much the rays count, with the roughness of the base above it: see lobeStrength and glossLobe in guide.ts.
+const packUnderCoat = (strength: T.Node<"float">, base: T.Node<"float">) =>
+  strength.saturate().add(base.saturate().mul(62).round().add(1).mul(2));
+
+// The lobe of the rays. Two layers have one each if the base has the light of the probes instead. Otherwise they share
+// one estimate of the incoming light. Preserve a pure lobe exactly. For a mixture use the relative peak response to
+// guide its direction and spread. Never use rounded half-floats to prove a zero.
+export function reflectionSurface(material: T.Material, apart = false) {
   const { base, coat } = lobes(material);
   const peak = base.abs().r.max(base.abs().g).max(base.abs().b);
   let n = normalWorld;
   const { roughnessNode, clearcoatRoughnessNode } = material as Surface;
   let width: T.Node<"float"> = ownWidth(roughness, roughnessNode, materialRoughness);
-  let strength = peak;
+  let strength: T.Node<"float"> = peak.saturate();
   if (coat) {
-    strength = peak.add(coat);
-    const fraction = coat.div(strength.max(1e-8));
     const coatNormal = clearcoatNormalView.transformNormalByInverseViewMatrix(cameraViewMatrix);
+    const coatWidth = ownWidth(clearcoatRoughness, clearcoatRoughnessNode, materialClearcoatRoughness);
+    const both = peak.add(coat), part = coat.div(both.max(1e-8)), fraction = apart ? coated.select(float(1), part) : part;
     n = mix(n, coatNormal, fraction);
-    width = mix(width, ownWidth(clearcoatRoughness, clearcoatRoughnessNode, materialClearcoatRoughness), fraction);
+    strength = both.saturate();
+    if (apart) strength = coated.select(packUnderCoat(peak.mul(probesUnderCoat.oneMinus()).add(coat), roughness), strength);
+    width = mix(width, coatWidth, fraction);
   }
-  return vec4(packNormal(n), width, fullyRough(material).select(float(-1), strength.saturate()));
+  return vec4(packNormal(n), width, fullyRough(material).select(float(-1), strength));
 }
 
 const maps = ["map", "roughnessMap", "metalnessMap", "normalMap", "bumpMap"] as const;
