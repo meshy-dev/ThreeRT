@@ -107,8 +107,10 @@ the current levels, `quality.choose(axis, level)` lets the player decide, `quali
 2. **Too slow**: it lowers the steps with the lowest rank for the stage at fault. Close to the goal it takes one, far away
    as many as it expects to need. When the next rank is that of the rate, the rate goes down.
 3. **It checks.** A step that did not help this stage is taken back and left alone for 20 s, then twice as long each time.
-   What a step left of each stage's time is remembered for the next decision. When a stage's time changes by a quarter
-   without a step, the load is another one, and what did not help before may be tried again.
+   What a step left of each stage's time is remembered for the next decision; seen once it counts half, since it may
+   have been chance. When a stage's time changes by a quarter without a step, the load is another one, and what did not
+   help before may be tried again. A step after which there are more triangles or draws than before says nothing: the
+   player has walked somewhere else. It stays.
 4. **Room to spare**: the last sacrifice comes back first, if what is known of it says that it fits. For a higher rate it
    may also lower what the game gives up before the rate.
 5. **Hot**: from thermal state 2 on it aims at 70 % of the time, before the system lowers the clocks.

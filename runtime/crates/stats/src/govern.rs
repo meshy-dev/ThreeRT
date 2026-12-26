@@ -92,6 +92,16 @@ impl Axis {
         }
         self
     }
+    /// What was seen once may have been chance: a hitch, or a crowd that came by. It counts as much as what was known, or
+    /// guessed, before. Seen again it counts.
+    fn learn(&mut self, steps: core::ops::Range<usize>, seen: &Costs) {
+        for left in &mut self.left[steps] {
+            for (k, seen) in seen.iter().enumerate() {
+                let guess = if self.relieves.covers(STAGES[k]) { 1.0 - GUESS } else { 1.0 };
+                left[k] = seen.map(|seen| 0.5 * (left[k].unwrap_or(guess) + seen));
+            }
+        }
+    }
     pub fn lowest(&self) -> usize {
         self.steps.len().saturating_sub(1)
     }
@@ -143,6 +153,9 @@ pub struct Decision {
 
 /// No step costs this much more than the picture before it. Where a stage does after one, the load is another.
 const OTHER: f32 = 1.25;
+/// And none puts more in the picture. Where there is, after a step down, somebody walked somewhere else.
+const MORE: f32 = 1.04;
+const CONTENT: [Metric; 2] = [Metric::Triangles, Metric::Draws];
 
 /// What each of so many steps left, if all of them left this much.
 fn share(left: f32, steps: usize) -> Option<f32> {
@@ -177,6 +190,7 @@ struct Trial {
     limit: Limit,
     before: f32,
     costs: Costs,
+    content: [Option<f32>; 2],
     fps: f32,
 }
 
@@ -483,12 +497,15 @@ impl Governor {
             return None;
         };
         let gain = t.before - after;
+        let grown = CONTENT.iter().zip(t.content).any(|(&m, before)| before.zip(s.get(m)).is_some_and(|(b, a)| a > MORE * b));
         let a = &mut self.axes[axis];
         match t.kind {
             Kind::Lower => {
-                let other = after > OTHER * t.before;
+                let other = grown || after > OTHER * t.before;
                 let helped = other || gain > (0.03 * t.before).max(0.2) || s.fps > 1.03 * t.fps || !after.is_finite();
-                a.left[from..to].fill(kept(true, to - from));
+                if !grown {
+                    a.learn(from..to, &kept(true, to - from));
+                }
                 if helped || v.limit == Limit::None {
                     a.down_wait = HOLD;
                     return None;
@@ -501,7 +518,7 @@ impl Governor {
                 Some(self.apply(Kind::Undo, &[(axis, from)], v, s, after, now))
             }
             Kind::Raise => {
-                a.left[to..from].fill(kept(false, from - to));
+                a.learn(to..from, &kept(false, from - to));
                 if matches!(v.limit, Limit::None | Limit::Elsewhere) {
                     a.up_wait = HOLD;
                     return None;
@@ -690,7 +707,7 @@ impl Governor {
             changes.push(Change { axis, level });
         }
         let limit = if kind == Kind::Raise { v.stage } else { v.limit };
-        self.trial = Some(Trial { kind, moves: trial, limit, before, costs: costs(s), fps: s.fps });
+        self.trial = Some(Trial { kind, moves: trial, limit, before, costs: costs(s), content: CONTENT.map(|m| s.get(m)), fps: s.fps });
         changes
     }
 }
@@ -707,6 +724,7 @@ mod tests {
         gpu: fn(&[usize]) -> f32,
         cpu: fn(&[usize]) -> f32,
         geometry: Option<fn(&[usize]) -> f32>,
+        triangles: Option<fn(&[usize]) -> f32>,
         thermal: f32,
         builds: f32,
     }
@@ -717,7 +735,7 @@ mod tests {
 
     impl Device {
         fn new(rates: &[u16], axes: Vec<Axis>, gpu: fn(&[usize]) -> f32, cpu: fn(&[usize]) -> f32) -> Self {
-            Self { history: History::default(), now: 0, g: Governor::new(rates.to_vec(), axes), gpu, cpu, geometry: None, thermal: 0.0, builds: 0.0 }
+            Self { history: History::default(), now: 0, g: Governor::new(rates.to_vec(), axes), gpu, cpu, geometry: None, triangles: None, thermal: 0.0, builds: 0.0 }
         }
         fn levels(&self) -> Vec<usize> {
             self.g.axes.iter().map(|a| a.level).collect()
@@ -741,6 +759,9 @@ mod tests {
                 }
                 if self.geometry.is_some() {
                     f.set(Metric::Geometry, geometry);
+                }
+                if let Some(triangles) = self.triangles {
+                    f.set(Metric::Triangles, triangles(&l));
                 }
                 self.history.push(f);
                 all.extend(self.g.frame(&self.history, self.now));
@@ -898,7 +919,7 @@ mod tests {
         let mut d = Device::new(&[30, 20], axes, |l| 24.0 - 6.0 * l[1] as f32, |_| 5.0);
         d.g.rate_rank = vec![9];
         d.geometry = Some(|l| 41.0 - 7.0 * l[0] as f32);
-        d.run(12.0);
+        d.run(10.0);
         assert_eq!((d.g.target(), d.levels()), (30, vec![2, 0]));
         assert_eq!(d.g.record[0].limit, Limit::Geometry);
         // Pixels are too many. Detail stays as it is, and what it does for the binner is not forgotten.
@@ -919,6 +940,38 @@ mod tests {
         d.gpu = |l| 60.0 - 6.0 * l[0] as f32 - 20.0 * l[1] as f32;
         d.run(3.0);
         assert_eq!((d.levels(), d.g.axes[0].left[0][0]), (vec![1, 1], None), "{:?}", d.g.record);
+    }
+
+    #[test]
+    fn a_scene_that_grows_during_a_trial_says_nothing_about_the_step() {
+        // Out of an arcade into the street: less detail, and more triangles all the same.
+        let axes = vec![axis("detail", Relief::GPU, 3).ranked(&[1, 2])];
+        let mut d = Device::new(&[30, 20], axes, |l| 34.0 - 5.0 * l[0] as f32, |_| 5.0);
+        d.triangles = Some(|l| 360e3 - 100e3 * l[0] as f32);
+        while d.run(0.02).is_empty() {}
+        assert_eq!(d.levels(), [1]);
+        d.gpu = |l| 42.0 - 5.0 * l[0] as f32 - 5.0 * (l[0] / 2) as f32;
+        d.triangles = Some(|l| 560e3 - 100e3 * l[0] as f32);
+        d.run(12.0);
+        assert_eq!((d.levels(), d.g.target()), (vec![2], 30), "{:?}", d.g.record);
+    }
+
+    #[test]
+    fn a_hitch_when_a_step_came_back_does_not_keep_it_away() {
+        let axes = vec![axis("crowd", Relief::SCRIPT, 2)];
+        let mut d = Device::new(&[30], axes, |_| 10.0, |l| 44.0 - 9.0 * l[0] as f32);
+        d.run(3.0);
+        assert_eq!(d.levels(), [1]);
+        d.cpu = |l| 21.0 - 3.0 * l[0] as f32;
+        while d.levels() == [1] {
+            d.run(0.1);
+        }
+        d.cpu = |l| 60.0 - 42.0 * l[0] as f32;
+        d.run(2.0);
+        assert_eq!(d.levels(), [1], "too much, for now");
+        d.cpu = |l| 21.0 - 3.0 * l[0] as f32;
+        d.run(60.0);
+        assert_eq!(d.levels(), [0], "{:?}", d.g.axes[0].left);
     }
 
     #[test]
