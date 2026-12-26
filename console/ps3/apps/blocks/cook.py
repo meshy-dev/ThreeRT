@@ -17,9 +17,11 @@ image[10:22, 8:120:4, 1:] = 230
 pack.texture("hud", sp.swizzle(image).tobytes(), 128, 32, sp.ARGB8, repeat=False)
 pack.layout("solid", 24, [(0, 0, 4, "s16"), (2, 8, 1, "cmp"), (3, 12, 4, "u8n"), (5, 16, 4, "u8n")])
 depth = {"depth": ("depth_part", "depth")}
-block = pack.material("block", "solid", {"forward": ("block", "block"), "forward1": ("block", "block1"), "mirror": ("block", "mirror"), **depth})
-floor = pack.material("floor", "solid", {"forward": ("block", "floor"), "forward1": ("block", "floor1"), **depth})
+block = pack.material("block", "solid", {"forward": ("block", "block"), "forward3": ("block", "block3"), "mirror": ("block", "mirror"), **depth})
+floor = pack.material("floor", "solid", {"forward": ("block", "floor"), "forward3": ("block", "floor3"), **depth})
 node = pack.material("node", "solid", {"forward": ("node", "shiny"), "mirror": ("node", "mirror"), "depth": ("depth_node", "depth")})
+
+sky = pack.material("sky", "solid", {"forward": ("sky", "sky"), "mirror": ("sky", "skym")}, flags=["sky", "two_sided", "no_shadow", "no_prepass", "no_depth_write"])
 
 
 def box(center, half, color, material, lamp=1.0):
@@ -41,19 +43,21 @@ def box(center, half, color, material, lamp=1.0):
     raw = b""
     for q, m in zip(np.array(p), np.array(n)):
         raw += struct.pack(">4hI4B4B4x", *np.rint(q / unit).astype(int), 0, int(sp.cmp_normals(m)), *color, 255, int(lamp * 255), 0, 0, 0)
-    pack.part(center, unit, half, material, pack.add_vertices(raw), [(pack.add_indices(idx), 36)], lights=[0])
+    pack.part(center, unit, half, material, pack.add_vertices(raw), [(pack.add_indices(idx), 36)], lights=[0, 1])
 
 
 rng = np.random.default_rng(4)
-box((0, 0, -0.5), (30, 30, 0.5), (150, 150, 155), floor)
+box((0, -0.5, 0), (30, 0.5, 30), (150, 150, 155), floor)
 for i in range(60):
     x, y = rng.uniform(-22, 22, 2)
     h = rng.uniform(0.3, 2.2)
-    box((x, y, h), (0.5, 0.5, h), rng.integers(60, 230, 3), block, 0.6)
+    box((x, h, -y), (0.5, h, 0.5), rng.integers(60, 230, 3), block, 0.6)
 pack.model("world", 0, len(pack.parts), 40)
 first = len(pack.parts)
 box((0, 0, 0), (0.45, 0.45, 0.45), (255, 255, 255), node)
 pack.model("spinner", first, 1, 0.8)
+box((0, 0, 0), (1, 1, 1), (255, 255, 255), sky)
+pack.model("sky", first + 1, 1, 1e6)
 out = pathlib.Path(sys.argv[1])
 out.mkdir(parents=True, exist_ok=True)
 print(pack.write(out / "scene.pak"))

@@ -7,14 +7,14 @@ import struct
 
 import numpy as np
 
-MAGIC = 0x52504B35
+MAGIC = 0x52504B36
 PAGE = 65536
 LEVELS = 8
 BONES = 60
 CLUSTER = 84                        # triangles, so one command draws one
 PASSES = ("forward", "forward1", "forward3", "matte", "matte1", "matte3", "far", "farlit", "mirror", "mirrorlit", "depth")
 FLAGS = {"two_sided": 1, "blend": 2, "add": 4, "no_depth_write": 8, "alpha_test": 16,
-         "no_prepass": 32, "offset": 64, "last": 128, "no_shadow": 256}
+         "no_prepass": 32, "offset": 64, "sky": 128, "no_shadow": 256}
 # GCM codes. LINEAR marks an image stored row by row; the rest is in Morton order.
 RGB565, ARGB8, DXT1, DXT23, DXT45, B8, G8B8 = 4, 5, 6, 7, 8, 1, 11
 LINEAR = 0x20
@@ -94,9 +94,9 @@ def clusters(points, triangles, cones=True, first=None):
     points: a part's int16 positions, triangles: rows of three. Without cones
     they go by place alone, for what has two sides or only the sun sees: that
     leaves neighbours together, which is easier on the vertex units. `first` is
-    a facing, 0 to 5 for x, y, z, -x, -y, -z, to draw before the others because it
-    hides them, as the tops of paving hide its joints. Returns the rows in their
-    new order, the clusters' sizes and their records (pack_cluster).
+    a facing, 0 to 5 for x, y, z, -x, -y, -z, to draw before the others where it
+    hides them. Returns the rows in their new order, the clusters' sizes and their
+    records (pack_cluster).
     """
     p = np.asarray(points, "f8")[triangles]
     n = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])
@@ -203,7 +203,7 @@ class Pack:
         return at
 
     def part(self, center, unit, half, material, vertices, levels, lights=(), value=(0, 0, 0, 0)):
-        """levels: (first, count) for 0, 4, 8, 16... metres; the last one repeats.
+        """levels: (first, count) for distances of 0, 4, 8, 16...; the last one repeats.
         A third number is the first of the clusters its triangles are in."""
         lights = (list(lights) + [255] * 4)[:4]
         levels = [(*level, 0xFFFFFFFF)[:3] for level in levels]
@@ -222,13 +222,14 @@ class Pack:
             self.pose_rows += poses.shape[0] * bones * 3
         self.models.append(struct.pack(">24s2If2I", name(label, 24), first, count, radius, bones, at))
 
-    def visibility(self, x, y, step, bits):
-        """bits: bool [rows, columns, parts of model 0]; rows without a survey are all false."""
-        h, w, n = bits.shape
-        surveyed = bits.any(-1)
-        packed = np.packbits(bits, axis=2, bitorder="little")
-        packed = np.concatenate([packed, surveyed[:, :, None].astype("u1")], axis=2)
-        self.cells = struct.pack(">2I3f3I", w, h, x, y, step, n, packed.shape[2], 0) + packed.tobytes()
+    def visibility(self, first, step, bits):
+        """What can be seen of model 0 from the cells of a grid. first: the middle of
+        the first cell, step: their size, both x, y, z; bits: bool [z, y, x, parts],
+        all false for a cell nobody surveyed."""
+        *count, n = bits.shape
+        packed = np.packbits(bits, axis=3, bitorder="little")
+        packed = np.concatenate([packed, bits.any(-1)[..., None].astype("u1")], axis=3)
+        self.cells = struct.pack(">3I6f3I", *count[::-1], *first, *step, n, packed.shape[3], 0) + packed.tobytes()
 
     def write(self, path):
         sections = [("TEXS", self.textures), ("LAYO", self.layouts), ("MATS", self.materials), ("MODL", self.models),

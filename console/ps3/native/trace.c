@@ -13,7 +13,7 @@ static u32 serial, rounds, next;         // round pictures of this frame; the tr
 static bool ready, lighting;
 static u8 *sky, *pictures;
 static u32 sky_offset, pictures_offset;
-static float sky_exposure[5];
+static float sky_exposure[TRACE_SIDES];
 static gpu_texture texture[GPU_SLOTS][TRACE_ROUNDS], mirror[GPU_SLOTS][2];     // its colours, its depths
 static u8 *mirrors[GPU_SLOTS][2];
 
@@ -21,7 +21,7 @@ enum { PICTURE = 65536 };                // bytes of a round one with its levels
 
 bool trace_open(const trace_scene *s) {
   scene = *s;
-  sky = gpu_shared(TRACE_SKY * TRACE_SKY * 5 * 4, 128, &sky_offset);
+  sky = gpu_shared(TRACE_SKY * TRACE_SKY * TRACE_SIDES * 4, 128, &sky_offset);
   pictures = gpu_main(PICTURE * TRACE_ROUNDS * GPU_SLOTS, &pictures_offset);
   const u32 size = TRACE_MIRROR_W * TRACE_MIRROR_H * 4;
   u32 mirrors_offset;
@@ -34,9 +34,9 @@ bool trace_open(const trace_scene *s) {
     t->min = t->mag = i % 2 ? GCM_TEXTURE_NEAREST : GCM_TEXTURE_LINEAR;
     mirrors[i / 2][i % 2] = all + i * size;
   }
-  memset(sky, 0, TRACE_SKY * TRACE_SKY * 5 * 4);
+  memset(sky, 0, TRACE_SKY * TRACE_SKY * TRACE_SIDES * 4);
   memset(pictures, 0, PICTURE * TRACE_ROUNDS * GPU_SLOTS);
-  for (int i = 0; i < 5; i++) sky_exposure[i] = 1;
+  for (int i = 0; i < TRACE_SIDES; i++) sky_exposure[i] = 1;
   ready = true;
   host_log("trace: %u triangles", scene.count);
   return true;
@@ -49,29 +49,32 @@ static bool differs(const float *a, const float *b, int n) {
   return off > 0.01f * most;
 }
 
-void trace_begin(const scene_baked *b, const float *sun, float exposure) {
+void trace_begin(const scene_baked *b, const scene_view *view) {
+  const float exposure = b->exposure;
   rounds = 0;
   if (!trace_running()) return;
   trace_frame *f = now = &frames[++serial % TRACE_FRAMES];
   f->scene = scene;
   memcpy(f->light, b->light, sizeof f->light + sizeof f->glare);
-  memcpy(f->sun, sun, 12);
-  f->sun[3] = sun[2] > 0 && b->glare[0] + b->glare[1] + b->glare[2] > 1e-4f;
+  memcpy(f->sun, view->sun, 12);
+  memcpy(f->zenith, view->zenith, 12);
+  f->sun[3] = b->glare[0] + b->glare[1] + b->glare[2] > 0;
   for (int i = 0; i < 4; i++) f->haze[i] = b->haze[i] * (i < 3 ? exposure : 1);
   f->gain[0] = exposure;
-  for (int i = 0; i < 5; i++) f->gain[1 + i] = exposure / sky_exposure[i];
+  for (int i = 0; i < TRACE_SIDES; i++) f->gain[1 + i] = exposure / sky_exposure[i];
   f->sky = WORK_ADDRESS(sky);
   f->serial = serial;
 }
 
 void trace_light(void) {
-  static float light[36], towards[4];    // what the scene was last lit with
+  static float light[36], towards[4], up[3];     // what the scene was last lit with
   if (!trace_running()) return;
   const trace_frame *f = now;
   // Once through all triangles whenever their light has moved on.
-  if (!lighting && (differs(f->light[0], light, 36) || (f->sun[3] > 0 && differs(f->sun, towards, 4)))) {
+  if (!lighting && (differs(f->light[0], light, 36) || differs(f->zenith, up, 3) || (f->sun[3] > 0 && differs(f->sun, towards, 4)))) {
     memcpy(light, f->light, sizeof light);
     memcpy(towards, f->sun, sizeof towards);
+    memcpy(up, f->zenith, sizeof up);
     lighting = true;
     next = 0;
   }

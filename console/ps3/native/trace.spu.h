@@ -247,7 +247,7 @@ static void trace(const trace_scene *s, const rays *r, hits *h, int quads) {
 static trace_frame frame ALIGNED;
 static trace_job ray_job ALIGNED;
 static uint32_t frame_serial;
-static vu32 sky[TRACE_SKY * TRACE_SKY * 5 / 4] ALIGNED;  // ARGB, square roots of a quarter
+static vu32 sky[TRACE_SKY * TRACE_SKY * TRACE_SIDES / 4] ALIGNED;  // ARGB, square roots of a quarter
 
 // What a job is at work on.
 static union {
@@ -276,9 +276,9 @@ static inline float value(vf a) { return spu_extract(a, 0); }
 
 // What the sky shows that way.
 static vf sky_at(float x, float y, float z) {
-  float ax = __builtin_fabsf(x), ay = __builtin_fabsf(y), u, v, k;
+  float ax = __builtin_fabsf(x), ay = __builtin_fabsf(y), az = __builtin_fabsf(z), u, v, k;
   int side;
-  if (z > ax && z > ay) { side = 4; k = z; u = x; v = y; }
+  if (az > ax && az > ay) { side = 4 + (z < 0); k = az; u = x; v = z < 0 ? y : -y; }
   else if (ax > ay) { side = x < 0; k = ax; u = x < 0 ? y : -y; v = z; }
   else { side = 2 + (y < 0); k = ay; u = y < 0 ? -x : x; v = z; }
   k = value(inverse(spu_promote(k, 0))) * (TRACE_SKY / 2);
@@ -288,18 +288,18 @@ static vf sky_at(float x, float y, float z) {
   u = u < 0 ? 0 : u > end ? end : u;
   v = v < 0 ? 0 : v > end ? end : v;
   int i = (int)u, j = (int)v;
-  const uint8_t *p = (const uint8_t *)sky + (j * TRACE_SKY * 5 + side * TRACE_SKY + i) * 4;
+  enum { ROW = TRACE_SKY * TRACE_SIDES * 4 };
+  const uint8_t *p = (const uint8_t *)sky + j * ROW + (side * TRACE_SKY + i) * 4;
   float a = u - (float)i, b = v - (float)j;
   const vu8 first = { BYTE(1), BYTE(2), BYTE(3), BYTE(128) };
 #define TEXEL(q) ({ const uint8_t *e_ = (q); vu8 t_ = (vu8)spu_promote(*(const uint32_t *)e_, 0); spu_convtf((vs32)spu_shuffle(t_, t_, first), 0); })
   vf up = spu_madd(spu_sub(TEXEL(p + 4), TEXEL(p)), splat(a), TEXEL(p));
-  vf low = spu_madd(spu_sub(TEXEL(p + TRACE_SKY * 20 + 4), TEXEL(p + TRACE_SKY * 20)), splat(a), TEXEL(p + TRACE_SKY * 20));
+  vf low = spu_madd(spu_sub(TEXEL(p + ROW + 4), TEXEL(p + ROW)), splat(a), TEXEL(p + ROW));
   vf c = spu_madd(spu_sub(low, up), splat(b), up);
-  float dark = z < 0 ? 1 + z * 8 : 1;    // there is nothing to see below
-  return spu_mul(spu_mul(c, c), splat(frame.gain[1 + side] * (dark < 0 ? 0 : dark) * (4.0f / 65025)));
+  return spu_mul(spu_mul(c, c), splat(frame.gain[1 + side] * (4.0f / 65025)));
 }
 
-// Colours of what four rays hit, `far` metres away, with `alpha`. `way` holds
+// Colours of what four rays hit, `far` away, with `alpha`. `way` holds
 // their directions, for those that hit nothing; without it these are black.
 static void shade(const hits *h, int q, vf far, vf alpha, const vf *way, vf to[4]) {
   const vf air = exp2_of(spu_mul(spu_mul(far, far), splat(frame.haze[3])));
@@ -323,6 +323,10 @@ static void shade(const hits *h, int q, vf far, vf alpha, const vf *way, vf to[4
   }
 }
 
+// The grid that places are rounded to is all that says how large a scene is.
+// Nearer than this many of its steps to a surface is on it.
+#define CLOSE 3.0f
+
 // Works out what triangles look like in the frame's light.
 static void light_run(void) {
 #define SEVEN(a) { (a), (a) + 1, (a) + 2, (a) + 3, (a) + 4, (a) + 5, (a) + 6 }
@@ -334,6 +338,7 @@ static void light_run(void) {
   settle();
   const float k = 1 / frame.scene.unit;
   const vf sun = { frame.sun[0], frame.sun[1], frame.sun[2], 0 }, glare = { frame.glare[0], frame.glare[1], frame.glare[2], 0 };
+  const vf above = { frame.zenith[0], frame.zenith[1], frame.zenith[2], 0 };
   vf light[8];
   for (int i = 0; i < 8; i++) light[i] = spu_insert(0.0f, *(const vf *)frame.light[i], 3);
   for (uint32_t n = 0; n < count; n++) {
@@ -352,8 +357,8 @@ static void light_run(void) {
     float facing = spu_extract(s, 0) + spu_extract(s, 1) + spu_extract(s, 2);
     vf seen = splat(0);
     if (frame.sun[3] > 0 && facing > 0) {
-      // From just inside its corners, a hand's breadth off the surface.
-      vf mid = spu_madd(spu_add(spu_add(p[0], p[1]), p[2]), splat(1 / 3.0f), spu_mul(normal, splat(0.04f * k)));
+      // From just inside its corners, and a little off the surface.
+      vf mid = spu_madd(spu_add(spu_add(p[0], p[1]), p[2]), splat(1 / 3.0f), spu_mul(normal, splat(CLOSE)));
       rays r;
       hits h;
       vf from[4];
@@ -373,7 +378,8 @@ static void light_run(void) {
       seen = spu_and(splat(facing), (vf)spu_cmpeq(h.id[0], NONE));
     }
     // How far up it faces decides between the first two.
-    vf dome = spu_madd(spu_sub(light[0], light[1]), splat(0.5f + 0.5f * spu_extract(normal, 2)), light[1]);
+    vf high = spu_mul(normal, above);
+    vf dome = spu_madd(spu_sub(light[0], light[1]), splat(0.5f + 0.5f * (spu_extract(high, 0) + spu_extract(high, 1) + spu_extract(high, 2))), light[1]);
     vf c[3], top = splat(0);
     for (int i = 0; i < 3; i++) {
       const vu8 paint = spu_slqwbyte(g[0], (uint32_t)i * 3), own = spu_shuffle(g[0], g[1], channels[i]);
@@ -554,7 +560,7 @@ static void round_run(void) {
       h.u[0] = h.v[0] = zero;
       trace(&frame.scene, &r, &h, 1);
       vf c[4];
-      shade(&h, 0, h.t[0], least(inverse(h.t[0]), splat(16)), way, c);
+      shade(&h, 0, h.t[0], least(inverse(h.t[0]), splat(k / CLOSE)), way, c);
       texels[y * (TRACE_TILE / 2) + x / 2] = spu_shuffle((vu8)to_half(c[0]), (vu8)to_half(c[1]), pack_half);
       texels[(y + 1) * (TRACE_TILE / 2) + x / 2] = spu_shuffle((vu8)to_half(c[2]), (vu8)to_half(c[3]), pack_half);
     }
@@ -573,7 +579,8 @@ static void mirror_run(void) {
   const float k = 1 / frame.scene.unit;
   const vf across = { 0.5f, 1.5f, 0.5f, 1.5f }, down = { 0.5f, 0.5f, 1.5f, 1.5f }, zero = splat(0);
   const vu32 sign = spu_splats(0x80000000u);
-  const float height = -(dot(frame.plane, frame.eye) + frame.plane[3]);
+  // From just above it, or what lies in it would be all there is to see.
+  const float height = CLOSE * frame.scene.unit - (dot(frame.plane, frame.eye) + frame.plane[3]);
   uint32_t count = 0;
   rays r;
   for (int i = 0; i < 3; i++) r.o[i] = splat((frame.eye[i] - frame.scene.centre[i]) * k);

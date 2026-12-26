@@ -1,6 +1,7 @@
 // scene.h: a forward renderer for one packed scene. The app describes a frame
 // with typed arrays on these channels; scene.c knows meshes, lights and
-// passes, never what they stand for.
+// passes, never what they stand for. Any axis may point up, and a unit of
+// length is whatever the app says: only view.detail ties it to the levels.
 #ifndef THREERT_SCENE_H
 #define THREERT_SCENE_H
 #include <stdbool.h>
@@ -32,21 +33,33 @@ enum {
   // enough to set the exposure by. Two frames old.
   SCENE_GLANCE = 0,
 };
+// Records of each that count. What is over is left out, and the log says so.
+enum {
+  SCENE_MOST_PARAMS = 64, SCENE_MOST_MODELS = 64, SCENE_MOST_LIGHTS = 64, SCENE_MOST_NODES = 96,
+  SCENE_MOST_POSES = 48, SCENE_MOST_QUADS = 512,
+};
 #define GLANCE_W 32
 #define GLANCE_H 18
 typedef struct scene_view {
   float right[3], up[3], forward[3], eye[3];
-  float fov, near, far, detail;         // degrees; metres; 1 is the packed detail
-  float sun[3], shadows;                // towards the sun; 0 turns its maps off
+  float fov, near, far, detail;         // degrees from top to bottom; 1 is the packed detail (pack.h)
+  float sun[3], shadows;                // towards the one light that casts shadows; 0 turns its maps off
   float shadow_near, shadow_far, shadow_depth, prepass;
-  float plane[4];                       // reflects what lies above n.p + d = 0
-  float world, mirror, bloom;           // draw model 0; draw the mirror; run the bloom chain
+  float plane[4];                       // reflects what lies above n.p + d = 0, for an eye above it
+  // Draw model 0. Draw the mirror, with this share of the detail its pixels
+  // could show: 1 for a clean one, less for one that is only seen blurred.
+  float world, mirror;
   // Milliseconds of the RSX a picture may take. Its resolution follows, from
   // 1440 by 810 down to six tenths of that, and it stays on for as many whole
   // refreshes. 0 for neither.
-  float budget;
+  float budget, pad;
+  // On the finished picture: strength of the glow around what is bright, 0 for
+  // none; how much darker the corners are; the value glow begins at, of 1, and
+  // how fast it grows from there.
+  float lens[4];
+  float zenith[3], pad2;                // the world's way up, whichever axis that is
 } scene_view;
-typedef struct scene_light { float at[3], radius, color[3], pad; } scene_light;
+typedef struct scene_light { float at[3], radius, color[3], pad; } scene_light;   // black is off, and costs nothing
 typedef struct scene_node {
   float model, pose, flags, pad;        // flags: 1 hides it from the camera, 2 from the mirror, 4 casts none
   float matrix[3][4];
@@ -55,9 +68,9 @@ typedef struct scene_node {
 // The colours of what rays hit. Exposure is apart from the rest: it changes from
 // frame to frame, and the light is added up again only when it does.
 typedef struct scene_baked {
-  float light[8][4];                    // what a full channel gives; the first to what faces up, then down
+  float light[8][4];                    // what a full channel gives; the first to what faces the zenith, then away from it
   float glare[4];                       // what the sun gives a surface square to it
-  float haze[4];                        // colour of the far; log2 of what comes through a square metre
+  float haze[4];                        // colour of the far; log2 of what comes through at a distance of 1: exp2(w * d * d), as in FogExp2
   float exposure, pad[3];
 } scene_baked;
 // What a model with bones looks like: frames of its own, by weight.

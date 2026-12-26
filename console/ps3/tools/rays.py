@@ -46,9 +46,10 @@ def still(path, level):
 
 
 def write(path, points, albedo, channels):
-    """points: metres [n, 3, 3]; albedo [n, 3, 3] and channels [n, 3, 7]: square
-    roots over 255. The first channel is the light from above and below, the
-    others are the app's: it tells the renderer what each is worth."""
+    """points: places in the app's unit [n, 3, 3]; albedo [n, 3, 3] and channels
+    [n, 3, 7]: square roots over 255. The first channel is the light from above
+    and below, the others are the app's: it tells the renderer what each is
+    worth."""
     lo, hi = points.min((0, 1)), points.max((0, 1))
     center, unit = (lo + hi) / 2, float((hi - lo).max() / 2 / 32000)
     q = np.rint((points - center) / unit).astype("i4")

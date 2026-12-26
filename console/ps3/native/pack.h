@@ -4,7 +4,7 @@
 #define THREERT_PACK_H
 #include <stdint.h>
 
-#define PACK_MAGIC 0x52504b35u   // RPK5
+#define PACK_MAGIC 0x52504b36u   // RPK6
 enum {
   PACK_TEXTURES = 0x54455853,   // TEXS pack_texture[]
   PACK_TEXELS = 0x5445584c,     // TEXL, video memory
@@ -26,9 +26,10 @@ enum {
 typedef struct pack_section { uint32_t tag, offset, bytes, count; } pack_section;
 typedef struct pack_header { uint32_t magic, sections, pad[2]; pack_section section[15]; } pack_header;
 
-// A texture named "@9..." stays bound to that unit for the whole frame.
-// Units 8 to 10 and 15 are the renderer's: sun shadows, the mirror, the soft
-// mirror, and what is around the thing that is drawn (shaders/around.cg).
+// A texture named "@12..." stays bound to that unit for the whole frame, and
+// scene_quads show the one named "hud". Units 8 to 10 and 15 are the renderer's:
+// sun shadows, the mirror, the soft mirror (shaders/mirror.cg), and what is
+// around the thing that is drawn (shaders/around.cg).
 typedef struct pack_texture {
   char name[24];
   uint8_t format, mips, wrap, aniso;   // wrap 1 repeats; format is the GCM code
@@ -45,7 +46,10 @@ typedef struct pack_texture {
 enum { PACK_FORWARD, PACK_FORWARD_1, PACK_FORWARD_3, PACK_MATTE, PACK_MATTE_1, PACK_MATTE_3, PACK_FAR, PACK_FAR_LIT, PACK_MIRROR, PACK_MIRROR_LIT, PACK_DEPTH, PACK_PASSES };
 enum {
   PACK_TWO_SIDED = 1, PACK_BLEND = 2, PACK_ADD = 4, PACK_NO_DEPTH_WRITE = 8,
-  PACK_ALPHA_TEST = 16, PACK_NO_PREPASS = 32, PACK_OFFSET = 64, PACK_LAST = 128, PACK_NO_SHADOW = 256,
+  PACK_ALPHA_TEST = 16, PACK_NO_PREPASS = 32, PACK_OFFSET = 64, PACK_NO_SHADOW = 256,
+  // Behind everything: drawn after what is solid, and what rays find where they
+  // hit nothing. They look all around, below the eye too, by its MIRROR program.
+  PACK_SKY = 128,
 };
 typedef struct pack_material {
   char name[24];
@@ -55,6 +59,7 @@ typedef struct pack_material {
   uint32_t layout;
 } pack_material;
 
+// The place comes first in every vertex, as int16.
 typedef struct pack_attribute { uint8_t index, offset, size, type; } pack_attribute;
 typedef struct pack_layout { uint32_t count, stride; pack_attribute attribute[12]; } pack_layout;
 
@@ -65,7 +70,9 @@ typedef struct pack_part {
   float value[4];                      // the material's, in o[4]
   uint32_t material, vertices;         // byte offset into VERT
   uint8_t light[4];                    // up to three local lights, strongest first; 255 for none
-  // Level i serves distances from 2^(i+1) metres, level 0 everything nearer.
+  // Level i serves distances from 2^(i+1), level 0 everything nearer, in a
+  // picture of 720 lines or more that is 49 degrees high. With another angle,
+  // fewer lines or another `detail` in the view they change over elsewhere.
   // All levels index the same vertices. No indices: not drawn from there on.
   // clusters: the first of those the indices are in, ~0 for none. A program
   // that moves vertices is for parts with none.
@@ -81,10 +88,13 @@ typedef struct pack_cluster {
   int8_t axis[3], cutoff;              // over 127; a cutoff of 127 means it has no cone
 } pack_cluster;
 
-// A model with bones has its frames in POSE from row `poses`; a frame is three
-// rows of a matrix for each bone.
+// Model 0 is the still scene: it has no nodes, and its parts are where they
+// are. A model with bones has its frames in POSE from row `poses`; a frame is
+// three rows of a matrix for each bone.
 typedef struct pack_model { char name[24]; uint32_t first, count; float radius; uint32_t bones, poses; } pack_model;
 
-// Parts of model 0 that can be seen from a cell, one bit each.
-typedef struct pack_cells { uint32_t width, height; float x, y, step; uint32_t parts, bytes, pad; } pack_cells;
+// Parts of model 0 that can be seen from a cell of a grid, straight or in the
+// mirror, one bit each. Cells follow each other along x, then y, then z;
+// `first` is the middle of the first. An eye outside the grid sees all parts.
+typedef struct pack_cells { uint32_t count[3]; float first[3], step[3]; uint32_t parts, bytes, pad; } pack_cells;
 #endif

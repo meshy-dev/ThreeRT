@@ -1,2 +1,2 @@
-#define LAMP
+#define LAMPS
 #include "block.f.cg"
