@@ -96,6 +96,9 @@ async function main() {
   crowd.position.y = 60;
   scene.add(mirror, crowd, ...panels);
   const flat = new T.OrthographicCamera(-3.2, 3.2, 2, -2, 0.1, 40), wide = new T.PerspectiveCamera(60, 1.6, 0.1, 100);
+  // A unit is a whole number of pixels in any window, so that the check can compare the two panels pixel by pixel.
+  const unit = Math.floor(innerWidth / 6.4);
+  for (const camera of [flat, wide]) camera.setViewOffset(6.4 * unit, 4 * unit, 0, 0, innerWidth, innerHeight);
   flat.position.z = wide.position.z = 2;
   // Light comes from the one behind on a longer way. With perspective it is larger by as much, so both look the same.
   const place = (camera: T.Camera) => {
@@ -109,6 +112,8 @@ async function main() {
   };
   const options = { shadows: false, aoSamples: 0, diffuseSamples: 0, reflectionSamples: 1, denoiser: "off", rayScale: 1, diagnostics: true } as const;
   for (const upscaler of ["off", "temporal"] as const) {
+    // (The upscaler takes no such view. Its panels have one color each.)
+    if (upscaler !== "off") wide.clearViewOffset();
     const pass = createHybridPass(renderer, { ...options, upscaler, renderScale: upscaler === "off" ? 1 : 0.5 });
     for (const [name, [material, geometry = plane, tilt = 0]] of Object.entries(kinds)) for (const camera of [flat, wide]) {
       // (With perspective a hole in front of the mirror shows the back of its own panel, and a tilt has another shape.)

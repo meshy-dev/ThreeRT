@@ -1168,7 +1168,7 @@ if (!log.includes("hardware ray queries: true")) {
     "posed-perspective", "levels", "levels-perspective", "levels-perspective-enlarged",
     // Only with a table for all textures.
     ...existsSync(file("levels-crowd")) ? ["crowd", "crowd-perspective"] : []]) {
-    const shot = PNG.sync.read(readFileSync(file("levels-" + name))), unit = shot.width / 6.4;
+    const shot = PNG.sync.read(readFileSync(file("levels-" + name))), unit = Math.floor(shot.width / 6.4);
     let difference = 0, detail = 0, count = 0;
     for (let y = Math.round(shot.height / 2 - 1.1 * unit); y < shot.height / 2 + 1.1 * unit; y++) {
       for (let x = Math.round(0.6 * unit); x < 2.8 * unit; x++) for (let c = 0; c < 3; c++, count++) {

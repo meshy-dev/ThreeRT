@@ -22,7 +22,7 @@ On Windows, open `out\hybrid\threert-hybrid.exe`. The [development host](../tool
 
 The default window opens the circuit at 1280 × 800. To open the orrery, run `./out/hybrid/threert-hybrid --scene orrery --size 1920x1080 --live --ray-scale 0.5`. The startup line includes `hardware ray queries: true` when the native extension is enabled. Set `THREERT_HWRT=0` to test fallback to the ordinary three.js draw. The window title identifies the active mode. The bundled demos support resizing.
 
-To test a specific desktop device, set `WGPU_ADAPTER_NAME` to part of its name and optionally set `WGPU_BACKEND` to `vulkan` or `dx12` on Windows. An explicit device stays selected even if it lacks ray queries. Check the startup line for the actual adapter and feature status. Clear both variables to restore automatic selection. The hybrid desktop application asks wgpu to use smaller memory blocks for its persistent HDR and history textures.
+To test a specific desktop device, set `WGPU_ADAPTER_NAME` to part of its name and optionally set `WGPU_BACKEND` to `vulkan` or `dx12` on Windows. On DirectX 12, rays also need `dxcompiler.dll` next to the executable. [The build of the Windows client](../windows/build.ts) names the release that it takes this file from. An explicit device stays selected even if it lacks ray queries. Check the startup line for the actual adapter and feature status. Clear both variables to restore automatic selection. The hybrid desktop application asks wgpu to use smaller memory blocks for its persistent HDR and history textures.
 
 | Keys | Action |
 | --- | --- |
