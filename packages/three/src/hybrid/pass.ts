@@ -25,8 +25,9 @@ import { reportBuilds, reportMaterials, reportSizes } from "./report.ts";
 import { SpecularAA } from "./raster/specular-aa.ts";
 import { TextureBias } from "./raster/texture-bias.ts";
 import { VisibilityPipelines } from "./pipelines.ts";
-import { reportVariant, signalSources, variantKey, visibilityVariant, type VariantSetup } from "./variant.ts";
+import { reportVariant, variantKey, visibilityVariant, type VariantSetup } from "./variant.ts";
 import type { FeatureSwitches, VisibilityVariant } from "./view/program.ts";
+import { planSignals, type SignalPlan } from "./view/signals.ts";
 import { TemporalFilter } from "./lighting/temporal.ts";
 import { directionalSky, skyOccluder } from "./lighting/sky-motion.ts";
 import { meteredGain } from "./exposure.ts";
@@ -56,6 +57,9 @@ import type { SurfaceDispatch } from "./materials/programs.ts";
 import { clamp, emptyStats, planSampling, type RasterReason, type RayGrid, type HybridOptions, type HybridStats } from "./settings/options.ts";
 import { SceneDraws, type Preview, type TraceEstimate } from "./gather.ts";
 
+/** A part of the rays that the options ask for, but at least one if they ask for any. */
+const raysOf = (most: number, part: number) => most && Math.max(1, Math.round(most * part));
+
 export class VisibilityPass {
   // Isolate the diffuse contribution after reconstruction without changing
   // the ray distribution, exposure, individual light state or specular paths.
@@ -76,10 +80,6 @@ export class VisibilityPass {
   private readonly most: Pick<ViewParams, "reflectionRays" | "shadowSamples" | "occlusionSamples">;
   setRayShare(share: number) {
     this.rayShare = share;
-  }
-  /** A frame with a finer grid than the options ask for spreads the rays of a cell over its pixels. */
-  private raysOf(most: number, asked = 1, spacing = asked) {
-    return most && Math.max(1, Math.round(most * this.rayShare * (spacing / asked) ** 2));
   }
 
   setDirectSpecularVisible(visible: boolean) {
@@ -106,6 +106,8 @@ export class VisibilityPass {
   private readonly graph: RenderGraph;
   readonly probe?: RayProbe;
   private readonly samplingPlan: ReturnType<typeof planSampling>;
+  /** For a frame that goes straight into the target. */
+  private readonly directPlan: FramePlan;
   private readonly features: Features;
   /** Those that this view has. */
   private on!: FeatureSwitches;
@@ -122,7 +124,7 @@ export class VisibilityPass {
   private readonly emitters?: ReflectionEmitters;
   private readonly lights: Light[] = [];
   private readonly pipelines: VisibilityPipelines;
-  private current?: { switches: string; variant: VisibilityVariant; dispatch?: SurfaceDispatch };
+  private current?: { switches: string; variant: VisibilityVariant; signals: SignalPlan; dispatch?: SurfaceDispatch };
   private readonly repair?: CoverageRepair;
   private readonly cutouts?: CoverageRepair;
   private readonly temporal?: TemporalFilter;
@@ -188,8 +190,9 @@ export class VisibilityPass {
     this.mask = new ShadowMask(maxShadowLights);
     const plan = planSampling(options);
     this.samplingPlan = plan;
+    this.directPlan = directPlan(plan.rays.own);
     this.graph = new RenderGraph(device);
-    if (plan.grid.hasHalf && options.coverageRepair) this.repair = new CoverageRepair(device);
+    if (plan.rays.own.grid.hasHalf && options.coverageRepair) this.repair = new CoverageRepair(device);
     if (options.cutoutPass) this.cutouts = new CoverageRepair(device);
     const countRays = (options.reflectionSamples ?? 0) >= 1 && !!options.reflectionCounters;
     if (options.samplingCounters || countRays) this.probe = new RayProbe(device, !!options.samplingCounters, countRays);
@@ -199,7 +202,7 @@ export class VisibilityPass {
     this.most = { reflectionRays: params.reflectionRays, shadowSamples: params.shadowSamples, occlusionSamples: params.occlusionSamples };
     if (plan.reconstruct) {
       if (options.specularAA && options.denoiser !== "oidn") this.specularAA = new SpecularAA();
-      this.reconstruction = new Reconstruction(renderer, this.graph, rays, t => backend.get(t).texture, options);
+      this.reconstruction = new Reconstruction(renderer, this.graph, rays, t => backend.get(t).texture, options, plan);
       if (this.reconstruction.enlarges) this.textureBias = new TextureBias();
     }
     this.surfaceContext = new SurfaceContext(this.textureBias);
@@ -207,7 +210,6 @@ export class VisibilityPass {
       this.temporal = new TemporalFilter(
         device,
         Math.floor(clamp(options.historyLength ?? 12, 2, 32)),
-        plan.accumulate,
         plan.validateColor,
         // Native reconstruction guides also read the two unsigned digits.
         // Preserve their storage layout across existing host versions.
@@ -243,10 +245,7 @@ export class VisibilityPass {
       occlusion: params.occlusionSamples > 0,
     });
     const { parts } = this.features;
-    if (parts.interleavedAO?.sky) {
-      this.hits.sky = true;
-      this.outputs.push(new THREE.StorageTexture());
-    }
+    if (parts.interleavedAO?.sky) this.outputs.push(new THREE.StorageTexture());
     for (const texture of [...this.outputs, this.gloss]) {
       texture.type = THREE.HalfFloatType;
       texture.generateMipmaps = false;
@@ -343,13 +342,13 @@ export class VisibilityPass {
       if (this.features.parts.screenProbes) stats.motionUploadBytes += motion.movers.upload(device);
       stats.movingInstances = motion.moving;
     }
-    stats.denoiser = this.samplingPlan.filter;
+    stats.denoiser = this.samplingPlan.rays.own.denoiser;
     stats.normalUploadBytes = hits.upload(device);
     reportMaterials(stats, hits);
-    const { key, code, switches, variant } = this.variant(hits, stats, plan, this.on);
+    const { key, code, switches, variant, signals } = this.variant(hits, stats, plan, this.on);
     const { batch, source } = reusePipeline ? this.pipelines.reuse() : this.pipelines.use(key, code);
     // A view that waits for a program differs from the current one by its materials alone.
-    if (!reusePipeline) this.current = { switches, variant, dispatch: hits.dispatch };
+    if (!reusePipeline) this.current = { switches, variant, signals, dispatch: hits.dispatch };
     stats.pipelineSource = source;
     return batch;
   }
@@ -358,7 +357,7 @@ export class VisibilityPass {
     if (!sampling) return null;
     return this.temporal?.readDebug(view, {
       phase: this.params.phase,
-      spacing: this.samplingPlan.grid.reflection,
+      spacing: this.samplingPlan.rays.own.grid.reflection,
       samples: this.params.reflectionRays,
       sampling,
     }) ?? null;
@@ -370,8 +369,7 @@ export class VisibilityPass {
       hits,
       features,
       buffers: this.traceBuffers(hits, groups),
-      joint: plan.joint,
-      history: !!this.temporal?.keepsLight(plan),
+      rays: plan.rays,
       sky: this.params.environment !== 0,
       lights: stats.lights,
       lightSlots: this.mask.slotsFor(stats.lights),
@@ -381,19 +379,21 @@ export class VisibilityPass {
     });
     reportVariant(stats, variant);
     const switches = variantKey(variant);
+    const signals = this.current?.switches === switches ? this.current.signals : planSignals(variant, !!hits.paths);
     const code = () => viewShaders({
       ...variant,
       library: this.rays.library,
       radianceLibrary: this.rays.radianceLibrary,
-      grid: this.gridOf(plan),
+      grid: plan.rays.grid,
+      signals,
       bounces: Math.max(1, this.samplingPlan.bounces),
       motion: !!this.temporal,
       proxyTolerance: this.proxyTolerance,
       coverage: hits.coverage,
       paths: hits.paths,
       counters: this.probe,
-    }, this.samplingPlan);
-    return { key: switches + "|" + hits.shaderKey, switches, variant, code };
+    });
+    return { key: switches + "|" + hits.shaderKey, switches, variant, signals, code };
   }
 
   // The optional cache gets a spare binding only after accounting for
@@ -407,11 +407,6 @@ export class VisibilityPass {
     );
   }
 
-  /** Where the rays of a frame start. */
-  private gridOf({ joint }: FramePlan) {
-    return joint ? this.samplingPlan.jointGrid : this.samplingPlan.grid;
-  }
-
   // Unsupported combinations retain the whole inline path. In particular
   // media can contribute on a miss, and probes must count every traversal.
   private queueIssue(hits: BounceMaterials, plan: FramePlan, buffers: number, slots: number): HybridStats["materialBinningReason"] {
@@ -422,7 +417,7 @@ export class VisibilityPass {
     if (hits.dispersive) return "dispersion";
     const target = this.renderer.getRenderTarget();
     const { width, height } = target ?? this.renderer.getDrawingBufferSize(this.queueSize);
-    const stride = this.gridOf(plan).dispatch;
+    const stride = plan.rays.grid.dispatch;
     return this.queue.blocker(
       buffers, slots, Math.ceil(width / stride), Math.ceil(height / stride), this.materialBinning === undefined
     );
@@ -436,9 +431,9 @@ export class VisibilityPass {
     if (buffers > limits.maxStorageBuffersPerShaderStage || hits.maxBytes > limits.maxStorageBufferBindingSize)
       return;
     const { width, height } = this.renderer.getRenderTarget() ?? this.renderer.getDrawingBufferSize(this.queueSize);
+    const { denoiser, grid } = plan.rays, repair = !!this.repair && grid.hasHalf;
     const features = this.features.allowed(wanted, {
-      limits, buffers, repair: !!this.repair && !plan.joint, temporal: !!this.temporal?.accumulateLighting, history: !!this.temporal?.keepsLight(plan),
-      sky: this.params.environment !== 0, width, height, stats,
+      limits, buffers, repair, denoiser, sky: this.params.environment !== 0, width, height, stats,
     });
     stats.materialBinningReason = this.materialBinning && !this.queue ? "inline" : null;
     hits.sharesRadiance = features.radianceCache;
@@ -447,9 +442,8 @@ export class VisibilityPass {
       // A tile owns one origin and one set of ray slots per cell. Neither
       // the compact repair dispatch nor a second glass origin fits that
       // layout. Preserve both receiver types on the inline path.
-      const repairs = this.repair && !plan.joint;
-      if (repairs || features.thinReflections) {
-        stats.materialBinningReason = repairs ? "coverage-repair" : "thin-reflections";
+      if (repair || features.thinReflections) {
+        stats.materialBinningReason = repair ? "coverage-repair" : "thin-reflections";
         return false;
       }
       stats.materialBinningReason = this.queueIssue(hits, plan, buffers + featureTables(features), estimate?.slots ?? hits.slots);
@@ -480,7 +474,7 @@ export class VisibilityPass {
     };
     const stats = emptyStats();
     try {
-      const plan = this.reconstruction?.plan(camera) ?? directPlan;
+      const plan = this.reconstruction?.plan(camera) ?? this.directPlan;
       const attachments = this.gather(scene, camera, stats, plan, preview);
       if (hits.shadowLayers.overflow || !preview.slots || (!stats.lights && !this.params.occlusionSamples && !this.bounce))
         return;
@@ -512,6 +506,8 @@ export class VisibilityPass {
       this.viewVelocity = (projection || this.velocity || !this.temporal?.motion) && renderer.getMRT()?.has("velocity")
         ? (this.velocity ??= new MeshletVelocity()) : undefined;
       this.viewVelocity?.begin(camera, renderer.info.frame, !!projection);
+      // Sparse rays bring the light of the sky, and they need a history here.
+      this.hits.sky = !!this.features.parts.interleavedAO?.sky && plan.rays.denoiser === "temporal";
     }
     const view = this.draws.collect(scene, camera, {
       projection,
@@ -704,10 +700,10 @@ export class VisibilityPass {
     });
   }
 
-  private selectSurface(stats: HybridStats, { joint }: FramePlan) {
-    const materials = this.draws.albedoSurfaces.size > 0;
-    const layout = displaySurface(this.surface, this.device.limits, joint, materials);
-    if (joint && !layout.albedo) stats.materialGuideReason = materials ? "attachment-limit" : "no-material";
+  private selectSurface(stats: HybridStats, { rays }: FramePlan) {
+    const materials = this.draws.albedoSurfaces.size > 0, provided = rays.denoiser === "provider";
+    const layout = displaySurface(this.surface, this.device.limits, provided, materials);
+    if (provided && !layout.albedo) stats.materialGuideReason = materials ? "attachment-limit" : "no-material";
     const old = this.gbuffer;
     if (old.layout === layout) return;
     this.gbuffer = normalTarget(layout);
@@ -716,15 +712,15 @@ export class VisibilityPass {
   }
 
   /** Only a picture that will be enlarged has highlights finer than its pixels. */
-  private activeSpecularAA(stats: HybridStats, { joint }: FramePlan) {
+  private activeSpecularAA(stats: HybridStats, { rays }: FramePlan) {
     const { specularAA: aa, size } = this;
-    return aa && !joint && stats.outputWidth && stats.outputHeight &&
+    return aa && rays.denoiser !== "provider" && stats.outputWidth && stats.outputHeight &&
       aa.begin(size.x, size.y, stats.outputWidth, stats.outputHeight) ? aa : undefined;
   }
 
-  /** With probes, a clear coat and the surface under it have light of their own. The probes need a history for that. */
+  /** With probes, a clear coat and the surface under it have light of their own. */
   private coatsApart(stats: HybridStats) {
-    return this.on.screenProbes && !!this.temporal?.accumulateLighting && !stats.reflectionGuideReason;
+    return this.on.screenProbes && !stats.reflectionGuideReason;
   }
 
   private prepass(scene: THREE.Scene, camera: THREE.Camera, stats: HybridStats, plan: FramePlan) {
@@ -795,7 +791,7 @@ export class VisibilityPass {
 
   /** What the shaders of this frame read. Three systems write their own part: the lights, the sky and the history. */
   private writeParams(scene: THREE.Scene, camera: THREE.Camera, stats: HybridStats, plan: FramePlan) {
-    const { params, lights, renderer, hits } = this, { variant } = this.current!;
+    const { params, lights, renderer, hits, most, rayShare } = this, { variant, signals } = this.current!;
     writeCamera(params, camera);
     params.clock = this.draws.frame;
     params.textureBias = plan.textureBias;
@@ -804,12 +800,11 @@ export class VisibilityPass {
     const far = (camera as THREE.PerspectiveCamera).far;
     params.secondaryDistance = this.secondaryDistance ?? (Number.isFinite(far) ? clamp(far, 1000, 1e8) : 1000);
     writeEnvironmentTint(params, scene, stats.tracedSky);
-    const { grid } = this.samplingPlan, { shadow, diffuse, reflection } = this.gridOf(plan);
-    params.diffuseRays = variant.screenProbes ? 0 : this.raysOf(this.diffuseRays, grid.diffuse, diffuse);
-    params.reflectionRays = this.raysOf(this.most.reflectionRays, grid.reflection, reflection);
-    params.shadowSamples = this.raysOf(this.most.shadowSamples, grid.shadow, shadow);
-    if (plan.joint) params.occlusionSamples = this.raysOf(this.most.occlusionSamples, grid.shadow, shadow);
-    else params.occlusionSamples = this.most.occlusionSamples;
+    const { shadow, diffuse, reflection } = plan.rays.spread;
+    params.diffuseRays = variant.screenProbes ? 0 : raysOf(this.diffuseRays, rayShare * diffuse);
+    params.reflectionRays = raysOf(most.reflectionRays, rayShare * reflection);
+    params.shadowSamples = raysOf(most.shadowSamples, rayShare * shadow);
+    params.occlusionSamples = raysOf(most.occlusionSamples, shadow);
     params.exposure = Math.max(renderer.toneMappingExposure, 1e-5);
     // Shadows-only views have no list for the rays. Include all candidates
     // even when the view budget selects a different subset this frame.
@@ -821,10 +816,9 @@ export class VisibilityPass {
     // Materials can glow, and they can have lights that the scene does not.
     const changed = hits.emissions?.finish() ?? false;
     stats.historyFrames = this.temporal?.prepare(
-      params, scene, camera, renderer.getRenderTarget(), lights,
+      params, scene, camera, renderer.getRenderTarget(), signals, lights,
       this.bounce ? hits.sceneLights : sources,
-      changed || hits.materialLightsChanged, this.surfaceContext.standard ? this.sky : undefined, plan, signalSources(variant, !!hits.paths),
-      variant.lightSlots
+      changed || hits.materialLightsChanged, this.surfaceContext.standard ? this.sky : undefined, plan.jitter
     ) ?? 0;
     if (this.temporal?.lighting.jumped) this.features.lightJumped();
     stats.localMotionRegions = params.regionCount;
@@ -835,7 +829,7 @@ export class VisibilityPass {
     const batch = this.prepare(stats, plan, reusePipeline);
     const adaptive = stats.raySampling === "adaptive";
     if (!adaptive) stats.rayBudgetLevel = 0;
-    reportSizes(stats, size.x, size.y, this.gridOf(plan));
+    reportSizes(stats, size.x, size.y, plan.rays.grid);
     this.writeParams(scene, camera, stats, plan);
     if (params.reflectionRays) stats.reflectionMode = reflections?.mode ?? "hardware";
     if (reflections?.reuse) {
@@ -857,7 +851,7 @@ export class VisibilityPass {
     if (metered) encoder.copyTextureToBuffer({ texture: metered }, { buffer: uniform, offset: ViewParams.offset("meteredExposure") }, [1, 1]);
     stats.deformationUploadBytes += this.deformations.updateFaces(encoder, this.hits);
     this.graph.beginRecording(renderer.info.frame);
-    this.record(new ViewRecording(this.graph, renderer, scene, stats, { batch, variant: this.current!.variant }), plan, feedback);
+    this.record(new ViewRecording(this.graph, renderer, scene, stats, { batch, variant: this.current!.variant }), this.current!.signals, feedback);
     this.graph.endRecordingAndExecute(encoder);
     device.queue.submit([encoder.finish()]);
   }
@@ -875,11 +869,10 @@ export class VisibilityPass {
   }
 
   // The passes from the surfaces of the picture to the light on them, in order.
-  private record(view: ViewRecording, plan: FramePlan, feedback?: EmitterFeedback) {
+  private record(view: ViewRecording, signals: SignalPlan, feedback?: EmitterFeedback) {
     const { graph, batch, variant, stats, scene, width, height } = view, { rayWidth, rayHeight } = stats;
     const { gbuffer, temporal, reflections } = this;
     const { interleavedAO, thinReflections, radianceCache, screenProbes, lightVolume, volumetricFog } = this.features.begin(variant);
-    // A joint provider receives noisy lighting and handles its own history.
     const { resolve } = batch;
 
     const surfaces = this.surfaceInputs(view);
@@ -899,8 +892,7 @@ export class VisibilityPass {
     this.bounce?.updateLights(graph);
 
     // The rays write their own grid. The resolve expands it, and the history adds the last frames.
-    const targets = motion && temporal!.keepsLight(plan) ? temporal!.targets(graph, outputs, !!batch.filterReflections)
-      : motion && plan.joint && variant.screenProbes ? [outputs[0], ...temporal!.targets(graph, outputs.slice(1), false)] : outputs;
+    const targets = temporal?.targets(graph, outputs, signals, !!batch.filterReflections) ?? outputs;
     const traced = targets.map((target, i) => resolve ? graph.createTexture({
       name: "traced " + outputs[i].name, width: rayWidth, height: rayHeight, layers: target.shape.layers, format: i ? "rgba16float" : "rgba8unorm",
     }) : target);
@@ -1020,7 +1012,7 @@ export class VisibilityPass {
 
   private renderFrame(scene: THREE.Scene, camera: THREE.Camera, stats: HybridStats): RasterReason | null {
     const display = this.reconstruction?.plan(camera, stats);
-    const plan = display ?? directPlan;
+    const plan = display ?? this.directPlan;
     const { wanted, background, pending } = this.gather(scene, camera, stats, plan);
     if (this.hits.shadowLayers.overflow) return "shadow-layers";
     if (!stats.instances) {
@@ -1192,7 +1184,7 @@ export class VisibilityPass {
       this.loops?.update(camera, this.lights, this.gbuffer);
       const { thinReflections, volumetricFog } = this.features.parts, glass = !!thinReflections;
       if (this.current!.variant.interleavedGI || glass) this.skyTint.update(this.params);
-      renderer.contextNode = this.context(original, enabled, glass, this.coatsApart(stats), this.gridOf(plan));
+      renderer.contextNode = this.context(original, enabled, glass, this.coatsApart(stats), plan.rays.grid);
       const before = this.warmup?.prepared ?? 0;
       if (this.projected) {
         renderer.drawingPipeline = this.projected;

@@ -662,7 +662,7 @@ The options below make a traced city fit into 33 ms on an Adreno 740. All are of
 | `tintedShadows: false` | Light passes through transparent surfaces unchanged. Needed for `cutoutPass`. |
 | `cutoutPass` | Cut-out materials run in a second, indirect dispatch, only for shadow rays that meet one. The shadows are the same, four to five times as fast. Occlusion rays skip cut-outs. |
 | `distantRefits` | From this distance on, a deforming mesh refits its acceleration structure every second frame, from three times as far every fourth. Only its shadow is late. |
-| `interleavedAO` | A quarter of the ray grid traces occlusion in each frame. Needs the built-in temporal filter. |
+| `interleavedAO` | A quarter of the ray grid traces occlusion in each frame. Needs the built-in temporal filter, so it rests while a joint denoiser runs. |
 | `interleavedGI` | One diffuse bounce for the price of the occlusion: a ray for one pixel of every 4 × 4 block. It takes light from the environment map and from the previous frame where the ray lands in view, and estimates the rest. Needs the built-in temporal filter and an equirectangular `scene.environment`. Ignored with `globalIllumination`, which evaluates the materials. A pixel that has just come into view takes the average of about a hundred rays on the same surface, and later its own nine a frame. Set `historyLength` to 32: a pass over the block takes 16 frames. |
 
 Read `stats.visibleTriangles` and `stats.rayChunks` to check that the first two are in use.

@@ -17,7 +17,7 @@ const scene = (has: Partial<FeatureScene> = {}): FeatureScene => ({
   scene: new T.Scene(), fog: false, glass: false, air: false, limits, textures: { reserveGuides: () => true }, guides: 0, outputs: 3, ...has,
 });
 const view = (has: Partial<FeatureView> = {}): FeatureView => ({
-  limits, buffers: 7, repair: false, temporal: true, history: true, sky: true, width: 640, height: 360, stats: emptyStats(), ...has,
+  limits, buffers: 7, repair: false, denoiser: "temporal", sky: true, width: 640, height: 360, stats: emptyStats(), ...has,
 });
 const named = (switches: Partial<Record<FeatureName, unknown>>) => Object.entries(switches).filter(([, on]) => on).map(([name]) => name).sort();
 
@@ -25,7 +25,8 @@ test("fog brings the light in the air along, and what a feature builds on takes 
   const features = make({ volumetricFog: true }), wanted = features.wanted(scene({ fog: true }), false);
   const get = (has: Partial<FeatureView>) => named(features.allowed(wanted, view(has)));
   assert.deepEqual(get({}), ["lightVolume", "radianceCache", "screenProbes", "volumetricFog"]);
-  assert.deepEqual(get({ temporal: false }), ["lightVolume", "volumetricFog"]);
+  assert.deepEqual(get({ denoiser: "spatial" }), ["lightVolume", "volumetricFog"]);
+  assert.deepEqual(get({ denoiser: "provider" }), get({}));
   assert.deepEqual(get({ buffers: 14 }), ["lightVolume", "radianceCache", "volumetricFog"]);
   assert.deepEqual(get({ buffers: 15 }), ["radianceCache"]);
   assert.deepEqual(named(make().wanted(scene({ fog: true }), false)), ["radianceCache", "screenProbes"]);

@@ -2,6 +2,7 @@
 import type * as THREE from "three/webgpu";
 import type { HybridOptions, HybridStats, planSampling } from "../settings/options.ts";
 import type { EffectShader, FeatureSwitches, ViewProgram } from "./program.ts";
+import type { Denoiser } from "./signals.ts";
 
 // A feature is a part of the picture that can be there or not, such as the light in the air, or fog. One class holds all
 // of it: when it runs, its shaders with the names of their passes, its memory and its past. `features.ts` lists them, and
@@ -41,9 +42,8 @@ export interface FeatureView {
   buffers: number;
   /** One more is for the repair of holes. */
   repair: boolean;
-  /** There is a denoiser with a history, and it is ours in this frame. */
-  temporal: boolean;
-  history: boolean;
+  /** Takes out the noise of the rays in this frame. */
+  denoiser: Denoiser;
   /** Rays that miss see the environment. */
   sky: boolean;
   width: number;

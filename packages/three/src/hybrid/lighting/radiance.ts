@@ -8,6 +8,7 @@ import { pixelsWGSL } from "../view/pixels.ts";
 import type { EffectShader, ViewProgram } from "../view/program.ts";
 import type { ViewRecording } from "../view/recording.ts";
 import { tally } from "../view/sampling.ts";
+import { averagesFrames } from "../view/signals.ts";
 
 const cells = 1 << 18;
 const threads = 64;
@@ -54,10 +55,10 @@ export class RadianceCache implements Feature {
   wanted() { return true; }
 
   /** Repairing holes comes first when there is only one binding left. */
-  allowed({ temporal, buffers, repair, limits, stats }: FeatureView) {
+  allowed({ denoiser, buffers, repair, limits, stats }: FeatureView) {
     const fits = buffers + Number(repair) + RadianceCache.tables <= limits.maxStorageBuffersPerShaderStage &&
       radianceBytes <= Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize);
-    stats.radianceCacheReason = !temporal ? "temporal-required" : fits ? null : "storage-limit";
+    stats.radianceCacheReason = !averagesFrames(denoiser) ? "temporal-required" : fits ? null : "storage-limit";
     return !stats.radianceCacheReason;
   }
 

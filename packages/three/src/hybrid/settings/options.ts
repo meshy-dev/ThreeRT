@@ -93,7 +93,8 @@ export interface HybridOptions {
   aoSamples?: number;
   aoStrength?: number;
   /** Trace the occlusion of a quarter of the ray grid in each frame, and leave the rest to the filters. A quarter of
-   * the cost of the same aoSamples. Needs the built-in temporal filter. Default false. */
+   * the cost of the same aoSamples. Needs the built-in temporal filter, so it rests while a joint denoiser runs. Default
+   * false. */
   interleavedAO?: boolean;
   /** One bounce of diffuse light at the cost of the ambient occlusion: a ray for one pixel of every 4×4 block, light
    * from the environment map, from what the last frame showed where the ray lands, and an estimate for surfaces out of
@@ -546,8 +547,6 @@ export function viewUpscaler(options: HybridOptions) {
   return options.upscaler ?? (options.targetFps || options.maxRenderPixels ? "temporal" : "off");
 }
 
-// A joint provider can fall back per view. Keep the fallback resources
-// available even when the provider handles the current frame.
 function defaultSampling(options: HybridOptions): RaySampling {
   return options.targetFps ? "adaptive" : "sobol";
 }
@@ -563,35 +562,40 @@ export function planSampling(options: HybridOptions) {
   const joint = denoiser === "dlss-rr" || denoiser === "metalfx-denoised";
   const accumulate = denoiser === "temporal" || denoiser === "auto" || joint;
   const upscale = viewUpscaler(options);
-  const grid = planRayGrid(options);
-  // It removes the noise of single pixels, and light that was spread from every fourth one is none.
-  const jointGrid = planRayGrid({ ...options, rayScale: 1, shadowRayScale: 1, diffuseRayScale: 1, reflectionRayScale: 1 });
   const adaptive = requested === "adaptive" && accumulate;
+  const grid = planRayGrid(options);
+  // A provider removes the noise of single pixels, and light that was spread from every fourth one is none.
+  const full = planRayGrid({ ...options, rayScale: 1, shadowRayScale: 1, diffuseRayScale: 1, reflectionRayScale: 1 });
   return {
-    grid,
-    /** For a frame that a joint provider denoises. */
-    jointGrid,
-    filter: accumulate ? "temporal" : denoiser === "off" ? "off" : "spatial",
-    resolve: grid.hasHalf || denoiser !== "off",
+    rays: {
+      own: {
+        denoiser: accumulate ? "temporal" : denoiser === "off" ? "off" : "spatial",
+        grid,
+        // Feedback comes from the last frames.
+        sampling: adaptive ? "adaptive" : "sobol",
+        spread: { shadow: 1, diffuse: 1, reflection: 1 },
+      },
+      /** For a frame that a joint provider denoises. It can give up at any time, so a view has what both need. */
+      provided: {
+        denoiser: "provider",
+        grid: full,
+        sampling: "sobol",
+        spread: { shadow: grid.shadow ** -2, diffuse: grid.diffuse ** -2, reflection: grid.reflection ** -2 },
+      },
+    },
     reconstruct: reuse || upscale !== "off" || denoiser === "oidn" || joint,
     motion: reuse || accumulate || upscale !== "off",
     validateColor: reuse || adaptive,
     bounces,
-    // Every frame needs the other three quarters from history.
-    interleavedAO: !!options.interleavedAO && accumulate && !joint,
-    interleavedGI: !!options.interleavedGI && !diffuse && !reflections && accumulate && !joint,
+    interleavedAO: !!options.interleavedAO && accumulate,
+    interleavedGI: !!options.interleavedGI && !diffuse && !reflections && accumulate,
     classifyReflections: adaptive && reflections,
     // Velocity and previous HDR use two sampled slots together. Adaptive
     // feedback needs just the velocity slot.
     historyTextures: reuse ? 2 : Number(adaptive),
     reuseMode,
     accumulate,
-    requested,
   } as const;
-}
-
-export function effectiveSampling(requested: RaySampling, lightingHistory: boolean): RaySampling {
-  return requested === "adaptive" && !lightingHistory ? "sobol" : requested;
 }
 
 /** Resolve the same controls for an installed renderer, a standalone pass
