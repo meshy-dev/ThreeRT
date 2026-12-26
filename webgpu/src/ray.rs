@@ -15,11 +15,9 @@ pub(crate) const TEXTURE_TABLES: wgpu::Features = wgpu::Features::TEXTURE_BINDIN
     .union(wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING)
     .union(wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY);
 
-/// The hybrid's tables have 1024 textures and 128 samplers (packages/three/src/hybrid/scene/surface.ts). Nobody has
-/// measured them on Android yet. `THREERT_TEXTURE_TABLES` turns them on there, and off elsewhere.
+/// The hybrid's tables have 1024 textures and 128 samplers (packages/three/src/hybrid/scene/surface.ts).
 pub(crate) fn texture_tables(have: wgpu::Features, limits: &wgpu::Limits) -> bool {
-    std::env::var_os("THREERT_TEXTURE_TABLES").map_or(!cfg!(target_os = "android"), |v| v != "0")
-        && have.contains(TEXTURE_TABLES)
+    have.contains(TEXTURE_TABLES)
         && limits.max_binding_array_elements_per_shader_stage >= 1024 + 128
         && limits.max_binding_array_sampler_elements_per_shader_stage >= 128
 }
