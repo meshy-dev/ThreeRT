@@ -1,0 +1,10 @@
+{
+  "name": "Cards",
+  "id": "com.example.cards",
+  "version": "1.0.0",
+  "build": 1,
+  "description": "A battle of cards whose HUD is an ordinary PocketJS app.",
+  "entry": "main.ts",
+  "hud": "hud.tsx",
+  "input": { "touch": { "needs": ["input.touch"], "controls": "page" }, "keyboard": { "needs": ["input.pointer"] } }
+}

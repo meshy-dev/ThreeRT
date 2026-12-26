@@ -16,6 +16,7 @@ import {
   type ThreeRTManifest,
   type ResolutionHeight,
 } from "../../android/catalog/manifest.ts";
+import { hudWays, validateHostFields } from "../../contracts/project.ts";
 
 export type { ThreeRTManifest } from "../../android/catalog/manifest.ts";
 
@@ -34,8 +35,11 @@ export function validateManifest(raw: unknown, root?: string, opts: Pick<Manifes
   if (!isObj) return problems;
 
   if (!isHosted && root) {
-    for (const [key, kind] of [["entry", "file"], ["assets", "dir"], ["icon", "file"], ["pgo", "file"], ["root", "dir"], ["html", "file"], ["poster", "file"]] as const) {
-      const value = m[key];
+    const huds = m.hud === undefined || validateHostFields(m).length ? [] : hudWays(m)!;
+    for (const [key, kind, value] of [
+      ...([["entry", "file"], ["assets", "dir"], ["icon", "file"], ["pgo", "file"], ["root", "dir"], ["html", "file"], ["poster", "file"]] as const).map(([k, kind]) => [k, kind, m[k]] as const),
+      ...huds.map(w => ["hud", "file", w.entry] as const),
+    ]) {
       if (value === undefined) continue;
       if (key === "poster" && typeof value === "string" && value.startsWith("https://")) continue;
       if (typeof value !== "string" || !value) continue;
@@ -83,7 +87,9 @@ export function loadManifest(root: string): AppManifest {
   if (problems.length) throw new Error(`threert.json:\n  ${problems.join("\n  ")}`);
   const m = raw as ThreeRTManifest;
   const { quality: _legacy, ...app } = m;
-  return { ...app, build: m.build!, entry: m.entry!, ...normalizeQuality(m) };
+  // What takes a page alone finds it as `html`, whether the project names it there or as one of its HUDs.
+  const html = m.html ?? hudWays(m)?.find(w => w.needs[0] === "ui.html")?.entry;
+  return { ...app, ...html ? { html } : {}, build: m.build!, entry: m.entry!, ...normalizeQuality(m) };
 }
 
 /** The script a phone build or a package starts from. They are bundled without the project's Vite, which a page needs. */

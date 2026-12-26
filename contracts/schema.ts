@@ -44,9 +44,9 @@ export function checkSchema(value: unknown, schema: JsonSchema, path = "", root:
   if (own(schema, "const") && show(value) !== show(schema.const)) bad(`must be ${show(schema.const)}`);
   if (schema.enum && !schema.enum.some(v => show(v) === show(value))) bad(`must be one of ${schema.enum.map(show).join(", ")}`);
   if (schema.anyOf) {
-    const tries = schema.anyOf.map(s => checkSchema(value, s, path, root));
-    // The nearest miss says more than "none of them".
-    if (!tries.some(t => !t.length)) out.push(...tries.sort((a, b) => depth(b) - depth(a) || a.length - b.length)[0]);
+    const tries = schema.anyOf.map(s => ({ problems: checkSchema(value, s, path, root), other: !!s.type && s.type !== type && !(s.type === "integer" && type === "number") }));
+    // The nearest miss says more than "none of them", and one for another type of value the least.
+    if (!tries.some(t => !t.problems.length)) out.push(...tries.sort((a, b) => Number(a.other) - Number(b.other) || depth(b.problems) - depth(a.problems) || a.problems.length - b.problems.length)[0].problems);
   }
   if (type === "string") {
     const s = value as string, n = [...s].length;

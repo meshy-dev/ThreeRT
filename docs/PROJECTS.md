@@ -24,7 +24,7 @@ The same file configures [`threert` app builds](../cli/README.md). The fields th
 | `entry` | The game's TypeScript or JavaScript entry. A desktop build also takes [the page of a Vite project](../webgpu/HYBRID.md#package-an-existing-source-entry), without `html`. |
 | `root` | The folder the page is served from, relative to the repository. Default: the repository root. `fetch("/scene/a.bin")` in the game reads `<root>/scene/a.bin`. |
 | `html` | The page's markup and styles: a canvas host, a HUD, key hints. Optional; the default is an empty black page. |
-| `hud` | The ways the game can show its HUD and what each needs of a host. Without it, a project with `html` has the one way `ui.html`. [HUD.md](HUD.md) |
+| `hud` | The file of the game's HUD: a page (`.html`) or components (`.tsx`). A list has several, the first the host can draw runs. Without it, `html` is the HUD. [HUD.md](HUD.md) |
 | `assets` | The folder the game loads at run time. It must be inside `root`. |
 | `renderer` | `"webgpu"` (default): three.js `WebGPURenderer` on the native renderer. `"hybrid"`: the same renderer with ThreeRT's hardware ray-traced shadows, reflections and indirect light where the GPU has ray queries, and raster elsewhere. `"console"`: three.js's `ConsoleRenderer` of [console/](../console/README.md), for hosts without a WebGPU device. |
 | `hybrid` | For `renderer: "hybrid"`, select `quality` (`low`, `medium`, `high` or `ultra`) and override individual [lighting and resolution settings](../webgpu/HYBRID.md#quality-and-reconstruction). Each explicit field takes priority over the preset. |
