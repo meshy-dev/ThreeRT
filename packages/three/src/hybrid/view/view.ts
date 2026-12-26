@@ -77,6 +77,8 @@ export const ViewParams = struct("ViewParams", {
   shadowDistance: f32,
   secondaryDistance: f32,
   decalDepth: f32,
+  /** In levels, for a picture that will be enlarged. */
+  textureBias: f32,
   time: f32,
 
   /** The map of the environment: a panorama above zero, a cube below. */

@@ -1161,6 +1161,23 @@ if (!log.includes("hardware ray queries: true")) {
   for (const name of ["read","texel","offset","gradient","nested","layout","volume","cube","vertices","gathered"]) {
     equivalent("wgsl-"+name,"wgsl-"+name+"-direct");
   }
+  await runFixture("texture-levels", /texture level checks passed/);
+  // On the left the camera sees a panel, on the right a mirror shows one like it. A quarter of a level is the least step.
+  for (const name of ["far", "far-perspective", "far-nearest", "far-nearest-perspective", "seam", "seam-perspective", "seam-mirrored",
+    "seam-mirrored-perspective", "leaning", "cutout", "sheet", "nodes", "nodes-perspective", "uneven", "uneven-perspective", "posed",
+    "posed-perspective", "levels", "levels-perspective", "levels-perspective-enlarged"]) {
+    const shot = PNG.sync.read(readFileSync(file("levels-" + name))), unit = shot.width / 6.4;
+    let difference = 0, detail = 0, count = 0;
+    for (let y = Math.round(shot.height / 2 - 1.1 * unit); y < shot.height / 2 + 1.1 * unit; y++) {
+      for (let x = Math.round(0.6 * unit); x < 2.8 * unit; x++) for (let c = 0; c < 3; c++, count++) {
+        const at = 4 * (y * shot.width + x) + c;
+        difference += Math.abs(shot.data[at]! - shot.data[at + 4 * Math.round(3 * unit)]!);
+        detail += shot.data[at]!;
+      }
+    }
+    assert.ok(detail / count > 5, name + " panel is black");
+    assert.ok(difference / count < 6, `${name} looks different in a mirror: ${(difference / count).toFixed(2)}`);
+  }
   await runFixture("program-names",/program name checks passed/);
   equivalent("names-written","names-direct");
   await runFixture("local-values",/local value checks passed/);

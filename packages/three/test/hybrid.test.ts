@@ -428,6 +428,33 @@ test("hit tables use a host's native records and encode in JS when it declines",
   assert.ok(js.words.every(w => w.some(x => x !== 7)));
 });
 
+test("a triangle's record has its corners' uv, the tangent, how dense the uv is, and its handedness", () => {
+  // One unit of uv for one of length, a mirrored one, one that leans, one without an extent in uv and one without an area.
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute([0,0,0, 1,0,0, 0,1,0, 0,0,0, 0,2,0, 0,0,4,
+    1,1,1, 0.25,1,0.5, 1,3,-2, 0,0,0, 1,0,0, 0,1,0, 0,0,0, 1,0,0, 2,0,0], 3));
+  geometry.setAttribute("uv", new THREE.Float32BufferAttribute([0,0, 1,0, 0,1, 0,0, 0.5,0, 0,-8,
+    0.25,0.5, 2,0.125, 0.75,0.875, 0.5,0.5, 0.5,0.5, 0.5,0.5, 0,0, 1,0, 0,1], 2));
+  const table = new HitCorners(), data = new Uint32Array(20);
+  table.buffer = { size: 4096, destroy() {} } as GPUBuffer;
+  const device = { queue: { writeBuffer(_: GPUBuffer, offset: number, src: Uint32Array, start: number, count: number) {
+    data.set(src.subarray(start, start + count), offset / 4);
+  } } } as unknown as GPUDevice;
+  table.begin();
+  table.add(geometry, true, false);
+  table.layout(4096);
+  table.upload(device);
+  // (webgpu/src/ray/pack.rs has the same triangles and words.)
+  assert.deepEqual([...data], [
+    0x00000000, 0x00003c00, 0x3c000000, 0x20407ffe, 0x00000000, 0x00003800, 0xc8000000, 0x6238fe7f,
+    0x38003400, 0x30004000, 0x3b003a00, 0x1e44ef29, 0x38003800, 0x38003800, 0x38003800, 0x00007f7f,
+    0x00000000, 0x00003c00, 0x3c000000, 0x00007ffe,
+  ]);
+  // Quarters of an octave from 2^-16 on: a quarter of the texture for a unit along u, and two of it along v.
+  assert.deepEqual([data[7] >>> 16 & 127, data[7] >>> 23 & 127, data[7] >>> 30], [4 * (16 - 2), 4 * (16 + 1), 1]);
+  table.dispose();
+});
+
 test("hit normals share geometry, retain pending updates and upload only the edited range", () => {
   const table = new HitNormals();
   // Preallocate a fake buffer to test the table without a native device.

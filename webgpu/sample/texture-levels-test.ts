@@ -1,0 +1,135 @@
+// A mirror shows a texture like the camera does: at the level that its distance and its angle ask for, and without a line
+// where it repeats.
+import * as T from "three/webgpu";
+import { texture, uv } from "three/tsl";
+import { createHybridPass } from "@threert/three/hybrid";
+declare const __threertGpuCanvas: HTMLCanvasElement;
+declare const __THREERT_SHOT_DIR__: string;
+declare const __native: { sys: { exit(code: number): void; shot(path: string): void } };
+const next = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+function check(ok: unknown, message: string): asserts ok { if (!ok) throw new Error(message); }
+
+function image(size: number, paint: (x: number, y: number) => number[], settings: Partial<T.Texture> = {}) {
+  const data = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) data.set(paint(x, y), (y * size + x) * 4);
+  const t = new T.DataTexture(data, size, size);
+  t.wrapS = t.wrapT = T.RepeatWrapping;
+  t.magFilter = T.LinearFilter;
+  t.minFilter = T.LinearMipmapLinearFilter;
+  t.generateMipmaps = true;
+  t.needsUpdate = true;
+  return Object.assign(t, settings);
+}
+// Dark and bright texels, and a hole in the middle for a cutout.
+const grain = (x: number, y: number) => {
+  const bright = (Math.imul(x * 73 + y * 151 + 7, 0x2c1b3c6d) >>> 28) > 7, red = x < 32;
+  return [bright ? 250 : 20, bright ? (red ? 60 : 230) : 10, y < 32 ? 200 : 40, Math.hypot(x - 32, y - 32) < 20 ? 0 : 255];
+};
+const tiles = (repeat: number, settings?: Partial<T.Texture>) => {
+  const t = image(64, grain, settings);
+  t.repeat.set(repeat, repeat * 0.75);
+  return t;
+};
+/** Four texels, so that two of them blend across every edge. */
+const large = (settings?: Partial<T.Texture>) => {
+  const t = image(4, (x, y) => [x * 85, y * 85, 90, 255], { minFilter: T.LinearFilter, generateMipmaps: false, ...settings });
+  t.repeat.set(2.5, 2.5);
+  return t;
+};
+/** Each level has a shade of its own. */
+function levels() {
+  const t = image(256, () => [0, 0, 0, 255], { generateMipmaps: false });
+  t.mipmaps = Array.from({ length: 9 }, (_, i) => {
+    const width = 256 >> i, data = new Uint8Array(width * width * 4);
+    for (let j = 0; j < data.length; j += 4) data.set([28 * i, 28 * i, 28 * i, 255], j);
+    return { data, width, height: width };
+  });
+  t.repeat.set(5, 5);
+  return t;
+}
+
+const plane = () => new T.PlaneGeometry(2.4, 2.4, 6, 6);
+/** The texture is twelve times as dense on the right. */
+function uneven() {
+  const g = plane().toNonIndexed(), at = g.getAttribute("position"), st = g.getAttribute("uv");
+  for (let i = 0; i < st.count; i++) {
+    const first = i - i % 3, right = at.getX(first) + at.getX(first + 1) + at.getX(first + 2) > 0;
+    st.setXY(i, st.getX(i) * (right ? 12 : 1), st.getY(i) * (right ? 12 : 1));
+  }
+  return g;
+}
+/** Tiny until its morph makes it as large as the others. */
+function growing() {
+  const g = plane(), small = g.getAttribute("position");
+  g.morphAttributes.position = [small.clone()];
+  g.setAttribute("position", new T.Float32BufferAttribute([...small.array].map(x => x / 40), 3));
+  return g;
+}
+
+const basic = (settings: T.MeshBasicMaterialParameters) => new T.MeshBasicMaterial(settings);
+const nodes = new T.MeshBasicNodeMaterial();
+nodes.colorNode = texture(tiles(1), uv().mul(12)).rgb;
+const kinds: Record<string, [material: T.Material, geometry?: () => T.BufferGeometry, tilt?: number]> = {
+  far: [basic({ map: tiles(12) })],
+  "far-nearest": [basic({ map: tiles(12, { magFilter: T.NearestFilter, minFilter: T.NearestMipmapNearestFilter }) })],
+  seam: [basic({ map: large() })],
+  "seam-mirrored": [basic({ map: large({ wrapS: T.MirroredRepeatWrapping, wrapT: T.MirroredRepeatWrapping }) })],
+  leaning: [basic({ map: tiles(12, { anisotropy: 16, rotation: 0.4 }) }), plane, 1.2],
+  cutout: [basic({ map: tiles(12), alphaTest: 0.5 })],
+  sheet: [basic({ map: tiles(12), transparent: true })],
+  nodes: [nodes],
+  uneven: [basic({ map: tiles(1) }), uneven],
+  posed: [basic({ map: tiles(12) }), growing],
+  levels: [basic({ map: levels() })],
+};
+
+async function main() {
+  const renderer = new T.WebGPURenderer({ canvas: __threertGpuCanvas, antialias: false });
+  renderer.setSize(innerWidth, innerHeight, false);
+  await renderer.init();
+  // One panel is in front of the camera. The other is behind it, where only the rays of the mirror see it.
+  const scene = new T.Scene(), panels = [new T.Mesh(), new T.Mesh()] as const;
+  const mirror = new T.Mesh(new T.PlaneGeometry(60, 40), new T.MeshStandardMaterial({ metalness: 1, roughness: 0 }));
+  scene.add(mirror, ...panels);
+  const flat = new T.OrthographicCamera(-3.2, 3.2, 2, -2, 0.1, 40), wide = new T.PerspectiveCamera(60, 1.6, 0.1, 100);
+  flat.position.z = wide.position.z = 2;
+  // Light comes from the one behind on a longer way. With perspective it is larger by as much, so both look the same.
+  const place = (camera: T.Camera) => {
+    const far = camera === wide, ways = far ? [20, 60] : [1, 6];
+    mirror.position.z = far ? -23 : 0;
+    for (const [i, panel] of panels.entries()) {
+      const size = far ? ways[i]! * Math.tan(Math.PI / 6) / 2 : 1;
+      panel.scale.setScalar(size);
+      panel.position.set((i ? 1.5 : -1.5) * size, 0, i ? 2 * mirror.position.z - 2 + ways[i]! : 2 - ways[i]!);
+    }
+  };
+  const options = { shadows: false, aoSamples: 0, diffuseSamples: 0, reflectionSamples: 1, denoiser: "off", rayScale: 1, diagnostics: true } as const;
+  for (const upscaler of ["off", "temporal"] as const) {
+    const pass = createHybridPass(renderer, { ...options, upscaler, renderScale: upscaler === "off" ? 1 : 0.5 });
+    for (const [name, [material, geometry = plane, tilt = 0]] of Object.entries(kinds)) for (const camera of [flat, wide]) {
+      // (With perspective a hole in front of the mirror shows the back of its own panel, and a tilt has another shape.)
+      if (upscaler === "off" ? camera === wide && (tilt || material.alphaTest || material.transparent) : name !== "levels" || camera === flat) continue;
+      const shot = `levels-${name}${camera === wide ? "-perspective" : ""}${upscaler === "off" ? "" : "-enlarged"}`;
+      material.side = T.DoubleSide;
+      for (const panel of panels) {
+        panel.geometry = geometry();
+        panel.material = material;
+        panel.rotation.x = tilt;
+        panel.updateMorphTargets();
+        panel.morphTargetInfluences?.fill(1);
+      }
+      place(camera);
+      await next();
+      pass.resetHistory();
+      pass.render(scene, camera);
+      const s = pass.stats;
+      check(s.active && s.upscaler === upscaler && !s.skippedMeshes && !s.partialMaterials && !s.fallbackMaterials, shot + " " + JSON.stringify([s, pass.diagnostics]));
+      __native.sys.shot(`${__THREERT_SHOT_DIR__}/${shot}.png`);
+    }
+    await next();
+    pass.dispose();
+  }
+  console.log("texture level checks passed");
+  __native.sys.exit(0);
+}
+main().catch(error => { console.error(String(error), error.stack); __native.sys.exit(1); });

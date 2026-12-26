@@ -392,7 +392,7 @@ export class HitBuilder extends Builder {
    * for the geometry's attributes by name, the nodes of buffer attributes as `attributeBuffer` has them.
    */
   flowAs(node: Node, type: string, inputs: [Node, () => Node][], getAttribute: (name: string) => Node): Flow {
-    const build = (value: Node, biases = true): Flow => {
+    const build = (value: Node, levels = true): Flow => {
       const restore = this.keep();
       this.globalCache = new THREE.NodeCache();
       // Each slot sets the outer variables of its functions itself, so it needs functions that read these.
@@ -406,7 +406,7 @@ export class HitBuilder extends Builder {
       const overrides = new Overrides(this, inputs, n => this.attributeBuffer(n));
       const mode = this.hybrid?.surfaceFootprint;
       const checked = mode === "rgb" && value instanceof ColorCheck ? value : undefined;
-      if (biases) overrides.biasLocals = new Set();
+      if (levels) overrides.uvLocals = new Set();
       if ((mode === true || checked) && !this.carries && this.kind === "hit" && !this.directInputs) {
         overrides.footprint = derivative => {
           if (checked && derivative) checked.footprint = true;
@@ -450,7 +450,7 @@ export class HitBuilder extends Builder {
       block.outputNode = value;
       const result = this.flowStagesNode(new OverrideContext(overrides, T.context(block, context), "fragment"), type);
       const modified = (local: Node) => this.assigned.has(local) || local.isAssign(this);
-      if (overrides.biasLocals && [...overrides.biasLocals].some(modified)) {
+      if (overrides.uvLocals && [...overrides.uvLocals].some(modified)) {
         restore();
         this.hit.missing = [];
         return build(value, false);
@@ -896,6 +896,10 @@ export class HitBuilder extends Builder {
   ): string {
     const exact = this.hybrid && this.kind === "hit" && isFlat(texture);
     if (!exact) this.approx("explicit texture derivatives: the ray's footprint is used");
+    if (exact && !offset) {
+      const k = this.slotOf(texture, _property);
+      return k === undefined ? "vec4<f32>(0.0)" : `msample_grad(m, ${k}u, engine_uv(${uv}), mat2x2f(${dx}, ${dy}))`;
+    }
     return this.sample(texture, uv, exact ? map => gradientLevel(map, dx, dy) : "", _property, offset);
   }
   generateTextureLod(texture: SampledTexture, _property: string, uv: string): string {

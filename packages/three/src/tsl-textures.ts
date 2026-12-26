@@ -17,7 +17,7 @@ export function offsetUV(t: string, uv: string, level: string, offset?: string |
 /** The level that a read with these gradients has. */
 export const gradientLevel = (t: string, dx: string, dy: string) => {
   const texels = (d: string) => `length((${d}) * vec2f(mapSize(${t}, 0u)))`;
-  return `log2(max(1.0, max(${texels(dx)}, ${texels(dy)})))`;
+  return `log2(max(1.0, exp2(params.textureBias) * max(${texels(dx)}, ${texels(dy)})))`;
 };
 
 /** The table's function for each function of WGSL, by the type of the texture. (A hit has no derivatives: level 0.) */
@@ -26,7 +26,10 @@ const READS: Record<string, Record<string, (args: string[]) => string | undefine
     textureSample: ([t, , uv, offset]) => texture2D(t!, uv!, "0.0", offset),
     textureSampleBias: ([t, , uv, bias, offset]) => texture2D(t!, uv!, bias!, offset),
     textureSampleLevel: ([t, , uv, level, offset]) => texture2D(t!, uv!, level!, offset),
-    textureSampleGrad: ([t, , uv, dx, dy, offset]) => texture2D(t!, uv!, gradientLevel(t!, dx!, dy!), offset),
+    textureSampleGrad: ([t, , uv, dx, dy, offset]) =>
+      offset
+        ? texture2D(t!, uv!, gradientLevel(t!, dx!, dy!), offset)
+        : `mapGrad(${t}, ${uv}, false, mat2x2f(${dx}, ${dy}), vec2f(0))`,
     textureLoad: ([t, texel, level]) => `loadAt(${t}, vec2i(${texel}), u32(${level}))`,
     textureDimensions: ([t, level = "0"]) => `mapSize(${t}, u32(${level}))`,
   },
