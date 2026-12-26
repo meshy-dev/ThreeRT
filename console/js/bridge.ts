@@ -2,6 +2,7 @@
 // Implemented natively by:
 //   - PlayStation 3 RSX (NV40 + 6x Cell SPU): globalThis.__rsx3d (`console/ps3/engine/rsx3d_js.c`)
 //   - PlayStation Vita GXM (SGX543MP4+ + 3x Cortex-A9): globalThis.__gxm3d (`console/vita/runtime/src/gxm3d_js.rs`)
+//   - VideoCore IV V3D (12 QPUs + 4x Cortex-A53): globalThis.__v3d3d (threert-vc4 `src/three/js.rs`)
 import type * as THREE from "three";
 
 export interface ConsoleNativeStats {
@@ -121,6 +122,18 @@ export interface ThreeNativeBridge {
   ): void;
   drawUnlit(geoId: number, primType: number, params: Float32Array, flags: number): void;
   endFrame(): void;
+  /** Gives the next draw an app's node material: the digest of its nodes, the
+   *  numbers they read, and pairs of a texture id and 1 for a normal map. */
+  setNodes?(digest: string, values: Float32Array, textures: Float32Array): void;
+  /** The graph behind a digest, for the build. */
+  defineNodes?(digest: string, graph: string): void;
+  /** The sun's shadow camera: view-projection by columns, then the size of a
+   *  texel in world units. Without arguments nothing casts. */
+  setShadow?(params?: Float32Array): void;
+  /** Makes a geometry follow bones: four indices and four weights per vertex. */
+  setSkin?(geoId: number, joints: Uint16Array, weights: Float32Array): void;
+  /** Moves it: bone matrices, then the bind matrix and its inverse. */
+  setBones?(geoId: number, bones: Float32Array, bind: Float32Array): void;
   getStats(): ConsoleNativeStats;
   spuMarchingCubes(
     geoId: number,
@@ -172,8 +185,10 @@ declare global {
   var __gxm3d: ThreeNativeBridge | undefined;
   // eslint-disable-next-line no-var
   var __pica3d: ThreeNativeBridge | undefined;
+  // eslint-disable-next-line no-var
+  var __v3d3d: ThreeNativeBridge | undefined;
 }
 
 export function getNativeBridge(): ThreeNativeBridge | null {
-  return globalThis.__rsx3d ?? globalThis.__gxm3d ?? globalThis.__pica3d ?? null;
+  return globalThis.__rsx3d ?? globalThis.__gxm3d ?? globalThis.__pica3d ?? globalThis.__v3d3d ?? null;
 }
