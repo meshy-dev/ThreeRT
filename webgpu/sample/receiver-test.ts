@@ -318,18 +318,12 @@ async function main() {
   const dark = await sampleRate(0.01);
   const bright = await sampleRate(1);
   check(dark >= 1 && bright > dark, "metal budget " + dark + " / " + bright);
-  // A sub-threshold edit to the visible lobe must not inherit a long
-  // history just because the camera, transform and light list stayed put.
+  // Half of a wall gets another roughness and then another normal, under light that is the same from everywhere.
   const change = uniform(0);
   const tilt = uniform(0);
   const animatedWidth = new T.MeshStandardNodeMaterial({ metalness: 1 });
   const left = positionGeometry.x.lessThan(0);
-  // The center line already varies by the same amount across a pixel.
-  // A change there is consistent with a subpixel shift of the footprint.
-  const x = positionGeometry.x;
-  const patterned = x.abs().mul(innerWidth / (camera.right - camera.left)).saturate().mul(0.032);
-  const ripple = x.abs().lessThan(0.5).select(patterned.add(change), left.select(change, 0));
-  animatedWidth.roughnessNode = ripple.add(0.35);
+  animatedWidth.roughnessNode = left.select(change, 0).add(0.35);
   animatedWidth.normalNode = vec3(left.select(tilt, 0), 0, 1).normalize();
   const stableScene = new T.Scene().add(new T.Mesh(mirror.geometry, animatedWidth));
   for (let i = 0; i < 8; i++) {
@@ -341,30 +335,21 @@ async function main() {
     check(image && adaptive.stats.reflectionGuide, "missing material history");
     const at = (fraction: number) =>
       image.pixels[4 * ((image.height >> 1) * image.width + Math.floor(image.width * fraction))];
-    return [at(0.25), at(0.75), at(0.5)];
+    return [at(0.25), at(0.75)];
   };
   const warm = await ages();
   change.value = 0.032;
   await next();
   adaptive.render(stableScene, camera);
   const edited = await ages();
-  check(warm[0] > 60 && edited[0] < warm[0] / 2 && edited[1] >= warm[1] && edited[2] >= warm[2],
-    "local material history " + JSON.stringify({warm, edited}));
-  await next();
-  adaptive.render(stableScene, camera);
-  check((await ages())[0] > edited[0], "history did not recover after a local edit");
-  for (let i = 0; i < 5; i++) {
-    await next();
-    adaptive.render(stableScene, camera);
-  }
-  const settled = await ages();
+  // The material alone takes no history. Only light that no longer fits into its surroundings does.
+  check(warm[0] > 60 && edited.every((age, i) => age >= warm[i]), "history after another roughness " + JSON.stringify({ warm, edited }));
   tilt.value = 0.09;
   await next();
   adaptive.render(stableScene, camera);
   const tilted = await ages();
-  check(tilted[0] <= settled[0] / 2 + 1 && tilted[1] >= settled[1],
-    "local normal history " + JSON.stringify({settled, tilted}));
-  console.log("material ages", JSON.stringify({warm, edited, settled, tilted}));
+  check(tilted.every((age, i) => age >= edited[i]), "history after another normal " + JSON.stringify({ edited, tilted }));
+  console.log("material ages", JSON.stringify({ warm, edited, tilted }));
   adaptive.dispose();
   const combined = createHybridPass(renderer, {
     ...settings,
@@ -440,15 +425,40 @@ async function main() {
   traced.setIndirectSpecularVisible(false);
   await draw("paint-hidden", paint, true, traced);
   const local = paint.clone();
-  local.envMap = sky;
+  // A picture of its own, unlike the sky of the scene, stays when the rays are hidden.
+  local.envMap = sky.clone();
+  local.envMap.needsUpdate = true;
   await draw("paint-local", local, false, traced);
   traced.setIndirectSpecularVisible(true);
   const pane = paint.clone();
   pane.transparent = true;
   pane.opacity = 0.85;
-  pane.userData.threeRTThinReflection = true;
   await draw("paint-thin", pane, false, traced);
   check(traced.stats.thinReflections, "missing thin reflection");
+  await draw("paint-glass", new T.MeshPhysicalMaterial({ color: 0, roughness: 0.06, transmission: 1 }), false, traced);
+  // With a tint only the rays know the color of the sky. The coat must reflect the same as a pane and as a solid.
+  scene.userData.threeRTEnvironmentTint = new T.Color(0.25, 1, 1);
+  await draw("paint-tinted", paint, true, traced);
+  const sheet = pane.clone();
+  sheet.opacity = 1;
+  await draw("paint-thin-tinted", sheet, false, traced);
+  // Ambient light has a color of its own. A deeper pane has no rays and must add both up like them.
+  const ambient = new T.AmbientLight(0xffffff, 3);
+  scene.add(ambient);
+  await draw("paint-ambient", paint, true, traced);
+  const front = new T.Mesh(mirror.geometry, new T.MeshStandardMaterial({
+    color: 0, metalness: 1, roughness: 0.06, transparent: true, opacity: 0.01, depthWrite: false,
+  }));
+  front.position.z = 0.5;
+  scene.add(front);
+  await draw("paint-deeper", sheet, false, traced);
+  // One that is rough all over leaves the rays to the pane behind it, even if only its map tells.
+  front.material.roughness = 1;
+  front.material.roughnessMap = texels(255);
+  front.material.needsUpdate = true;
+  await draw("paint-behind", sheet, false, traced);
+  scene.remove(front, ambient);
+  delete scene.userData.threeRTEnvironmentTint;
   traced.dispose();
   sky.dispose();
   console.log("reflection surface checks passed", JSON.stringify({ dark, bright, split: c }));

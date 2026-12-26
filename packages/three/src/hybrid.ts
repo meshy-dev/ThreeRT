@@ -5,6 +5,7 @@ import * as THREE from "three/webgpu";
 import { nativeBackend, type Draw } from "./three-compat.ts";
 import { HybridViews, hasBeautyOutput, isRayTracingView } from "./hybrid/views.ts";
 import { meshletPipeline } from "./hybrid/raster/meshlet.ts";
+import { drawLamps } from "./hybrid/raster/lamps.ts";
 import { MaterialWarmup } from "./hybrid/warmup.ts";
 import { retainShadowSources } from "./hybrid/view/source.ts";
 import type { ReflectionDebugView, ReflectionDebugImage } from "./hybrid/lighting/reflection-debug.ts";
@@ -38,6 +39,7 @@ export {
   type HybridIssue,
 } from "./hybrid/materials/diagnostics.ts";
 export { retainShadowSources } from "./hybrid/view/source.ts";
+export { drawLamps } from "./hybrid/raster/lamps.ts";
 export { reflectionDebugViews, type ReflectionDebugView, type ReflectionDebugImage } from "./hybrid/lighting/reflection-debug.ts";
 export type { ReflectionInput } from "./hybrid/view/receiver.ts";
 export type { ReflectionCounters, SamplingCounters } from "./hybrid/view/counters.ts";
@@ -55,7 +57,11 @@ export {
 type CompileArgs = Parameters<THREE.WebGPURenderer["compileAsync"]>;
 // Keep the two required parameters visible to libraries that inspect renderer.compile.length.
 export type HybridCompileOptions = CompileArgs extends [unknown, unknown, ...infer Options] ? Options : never;
-type Prepare = { prepareAsync(scene: THREE.Scene, camera: THREE.Camera): Promise<void> };
+type Prepare = {
+  prepareAsync(scene: THREE.Scene, camera: THREE.Camera): Promise<void>;
+  /** Whether this view gets its rays now. Without them it is drawn by renderRasterView. */
+  traces?(scene: THREE.Scene, camera: THREE.Camera): boolean;
+};
 
 // Always delegate the exact overload first. This retains Three's init,
 // progress reporting, targetScene, compile alias and application callbacks.
@@ -69,10 +75,13 @@ export async function compileHybridView(
 ) {
   const [scene,camera,targetScene] = args;
   const target = renderer.getRenderTarget?.();
-  const pending = compile();
-  if (!(scene instanceof THREE.Scene) || (targetScene && targetScene !== scene)) return pending;
+  if (!(scene instanceof THREE.Scene) || (targetScene && targetScene !== scene)) return compile();
   if (target && !explicit && (target.texture.userData.threeRTMainView === false ||
-      (!isRayTracingView(target) && !target.textures.some(t => t.name === "output")))) return pending;
+      (!isRayTracingView(target) && !target.textures.some(t => t.name === "output")))) return compile();
+  // Without rays the frame has its own lighting for many lamps. Three collects what to build, with the lighting it is
+  // built for, before it first waits.
+  const raster = renderer.initialized !== false && standardDraws(renderer) && !active()?.traces?.(scene, camera);
+  const pending = raster ? drawLamps(renderer, scene, compile) : compile();
   // r188 restores PassNode's target and MRT before awaiting compilation.
   // Gather the preview synchronously while those attachments are still bound.
   if (renderer.initialized === false) await pending;
@@ -100,7 +109,7 @@ const installed = new WeakMap<THREE.WebGPURenderer, { dispose(): void }>();
  * fallback. Leave the canvas and any application-owned hook untouched. */
 export function renderRasterView(
   renderer: THREE.WebGPURenderer,
-  draw: () => void,
+  submitScene: () => void,
   warmup?: MaterialWarmup,
   scene?: THREE.Scene,
   camera?: THREE.Camera,
@@ -108,6 +117,7 @@ export function renderRasterView(
 ) {
   const target = renderer.getRenderTarget?.();
   const tag = !!target && (main || isRayTracingView(target));
+  const draw = main && scene && standardDraws(renderer) ? () => drawLamps(renderer, scene, submitScene) : submitScene;
   if (
     !standardDraws(renderer) ||
     !renderer.setRenderObjectFunction ||
@@ -165,6 +175,7 @@ export function enableHybridRayTracing(renderer: THREE.WebGPURenderer, options: 
   const warmup = settings.prewarm ? new MaterialWarmup() : undefined;
   let pass: ReturnType<typeof createHybridPass> | undefined;
   let diffuseVisible = true, specularVisible = true, directVisible = true;
+  let viewScale: number | null = null, rayShare = 1;
   let enabled = true,
     drawing = false,
     disposed = false;
@@ -173,6 +184,8 @@ export function enableHybridRayTracing(renderer: THREE.WebGPURenderer, options: 
       pass = createHybridPass(renderer, settings);
       pass.setIndirectDiffuseVisible(diffuseVisible);
       pass.setIndirectSpecularVisible(specularVisible);
+      if (viewScale !== null) pass.setViewScale(viewScale);
+      pass.setRayShare(rayShare);
       pass.setDirectSpecularVisible(directVisible);
     }
     return pass;
@@ -251,6 +264,17 @@ export function enableHybridRayTracing(renderer: THREE.WebGPURenderer, options: 
       settings.reservedGpuMs = gpuTime(milliseconds);
       pass?.reserveGpuTime(milliseconds);
     },
+    /** Draws the view at a share of its finest scale (1 is `renderScale`), whatever targetFps would do. Null gives it back. */
+    setViewScale(share: number | null) {
+      viewScale = share;
+      pass?.setViewScale(share);
+    },
+    /** Traces a share of the shadow, diffuse and reflection rays the options ask for, at least one of each. The light
+     * stays complete and gets noisier. */
+    setRayShare(share: number) {
+      rayShare = part(share);
+      pass?.setRayShare(share);
+    },
     // Preserve the requested composite through lazy initialization.
     setDirectSpecularVisible(visible: boolean) {
       if (disposed) throw new Error("Ray tracing has been disposed");
@@ -315,6 +339,11 @@ export type HybridRendererParameters = NonNullable<ConstructorParameters<typeof 
   hybrid?: RayTracingOptions;
 };
 
+function part(share: number) {
+  if (!(share > 0 && share <= 1)) throw new RangeError("Expected a share above 0 and up to 1");
+  return share;
+}
+
 function gpuTime(milliseconds: number) {
   if (!(milliseconds >= 0 && milliseconds < Infinity)) throw new RangeError("Expected a nonnegative number of milliseconds");
   return milliseconds;
@@ -350,6 +379,16 @@ export class HybridRenderer extends THREE.WebGPURenderer {
   reserveGpuTime(milliseconds: number) {
     this.settings.reservedGpuMs = gpuTime(milliseconds);
     this.pass?.reserveGpuTime(milliseconds);
+  }
+
+  /** Draws the view at a share of its finest scale (1 is `renderScale`), whatever targetFps would do. Null gives it back. */
+  setViewScale(share: number | null) {
+    this.ensurePass()?.setViewScale(share);
+  }
+
+  /** Traces a share of the shadow, diffuse and reflection rays the options ask for, at least one of each. */
+  setRayShare(share: number) {
+    this.ensurePass()?.setRayShare(part(share));
   }
 
   protected preparePass(): Prepare | undefined { return this.ensurePass(); }
@@ -461,6 +500,16 @@ export function createHybridPass(renderer: THREE.WebGPURenderer, options: Hybrid
       gpuTime(milliseconds);
       pass?.reserveGpuTime(milliseconds);
     },
+    /** The view at a share of its finest scale instead of what targetFps finds, or null for that again. */
+    setViewScale(share: number | null) {
+      if (disposed) throw new Error("Hybrid pass has been disposed");
+      pass?.setViewScale(share === null ? null : part(share));
+    },
+    /** A share of the rays the options ask for, at least one of each kind. */
+    setRayShare(share: number) {
+      if (disposed) throw new Error("Hybrid pass has been disposed");
+      pass?.setRayShare(part(share));
+    },
     get diagnostics() {
       return inspector?.report ?? null;
     },
@@ -488,6 +537,10 @@ export function createHybridPass(renderer: THREE.WebGPURenderer, options: Hybrid
         () => this,
         true
       );
+    },
+    /** Whether this view gets its rays now. */
+    traces(scene: THREE.Scene, camera: THREE.Camera) {
+      return !!pass && !rasterReason(this.enabled, scene, camera);
     },
     /** RT-only supplement for adapters which already called Three's compileAsync. */
     async prepareAsync(scene: THREE.Scene, camera: THREE.Camera) {

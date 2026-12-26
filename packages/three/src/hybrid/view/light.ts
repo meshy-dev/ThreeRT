@@ -17,7 +17,8 @@ export const lightKind = {
 export const Light = struct("Light", {
   /** A distant light has the direction towards it. For the last two kinds: the program and the row of its properties. */
   position: vec3f,
-  /** One of the kinds. The bits from the ninth on are the ray mask of what casts its shadow. */
+  /** One of the kinds. The next eight bits are the ray mask of what casts its shadow. The one after them says that only
+   * the nodes of the light know how far it reaches. */
   kind: u32,
   color: vec3f,
   /** How much of the light its shadow takes away. */
@@ -37,14 +38,16 @@ export interface Light extends View<typeof Light> {}
 export const lightWGSL = /* wgsl */ `
 ${Object.entries(lightKind).map(([name, kind]) => `const ${name.toUpperCase()}_LIGHT = ${kind}u;`).join("\n")}
 fn lightKind(light: Light) -> u32 { return light.kind & 255u; }
-fn lightCasters(light: Light) -> u32 { return light.kind >> 8u; }
+fn lightCasters(light: Light) -> u32 { return (light.kind >> 8u) & 255u; }
+fn unknownReach(light: Light) -> bool { return (light.kind & 65536u) != 0u; }
 fn towardsLight(light: Light, p: vec3f) -> vec3f {
   return light.position - select(p, vec3f(0), lightKind(light) == DISTANT_LIGHT);
 }
 
 fn rangeWindow(light: Light, distance: f32) -> f32 {
   if (light.range <= 0.0) { return 1.0; }
-  let cutoff = saturate(1.0 - pow(distance / light.range, 4.0));
+  let part = distance * distance / (light.range * light.range);
+  let cutoff = saturate(1.0 - part * part);
   return cutoff * cutoff;
 }
 // Of the angle between the direction of the light and the way to it.

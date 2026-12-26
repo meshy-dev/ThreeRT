@@ -1,7 +1,7 @@
 // Local-space positionNode for the native hybrid pass. A single, tightly
 // packed GPU result drives the visible surface, depth/normal pass and BLAS.
 import * as T from "three/webgpu";
-import { Kernels, Shader, type Bindable, type Kernel } from "../graph/shader.ts";
+import { Kernels, Shader, type Bindable, type ErrorOf, type Kernel } from "../graph/shader.ts";
 import { array, f32, struct, u32, vec4f, vec4u, type View } from "../graph/struct.ts";
 import { InstanceVertices, instanceNormalWGSL, trianglesPerCopy } from "./instance-vertices.ts";
 import { drawInstances } from "./attributes.ts";
@@ -210,13 +210,25 @@ fn updateEdges(at: u32, b: vec3f, c: vec3f) {
     pack2x16float(vec2f(b.z,c.z)/scale),(bitcast<u32>(scale) & ~7u) | (corners[at].w & 7u));
 }` : ""}
 ${uv ? `
+fn densityCode(q: f32) -> u32 {
+  let k = i32(bitcast<u32>(q * q * 1.41421356) >> 23u) - 63;
+  return u32(select(0, k, k > 0 && k < 128));
+}
+// The last word of encodeUV (surface.ts), from the pose.
 fn tangent(at: u32, b: vec3f, c: vec3f) {
-  let q = corners[at];
-  let st = unpack2x16float(q.x);
-  let ab = unpack2x16float(q.y) - st;
-  let ac = unpack2x16float(q.z) - st;
+  let uv = corners[at];
+  let st = unpack2x16float(uv.x);
+  let ab = unpack2x16float(uv.y) - st;
+  let ac = unpack2x16float(uv.z) - st;
   let det = ab.x*ac.y - ab.y*ac.x;
-  corners[at].w = packed((b*ac.y-c*ab.y)*sign(det)) | select(0u,0x40000000u,det<0.0);
+  let t = (b*ac.y-c*ab.y)*sign(det);
+  var oct = t.xy / max(abs(t.x)+abs(t.y)+abs(t.z),1e-30);
+  if (t.z < 0.0) { oct = (1.0-abs(oct.yx)) * select(vec2f(-1),vec2f(1),oct >= vec2f(0)); }
+  let axis = vec2u(round(127.0*(oct+1.0)));
+  let n = cross(b,c);
+  let q = (dot(c,c)*ab*ab - 2.0*dot(b,c)*ab*ac + dot(b,b)*ac*ac) / dot(n,n);
+  corners[at].w = axis.x | (axis.y << 8u) | (densityCode(q.x) << 16u) | (densityCode(q.y) << 23u) |
+    select(0u,0x40000000u,det<0.0);
 }` : ""}
 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
   let k = id.x;
@@ -578,7 +590,7 @@ export class DeformationPass {
   private originals = new WeakMap<T.Material,T.Material>();
   private draws = new Map<T.Object3D, Deformed | Map<T.Material,Deformed>>();
   private live: Deformed[] = [];
-  private readonly kernels = new Kernels();
+  private readonly kernels: Kernels;
   private readonly limits = new Map<string,number>();
   private readonly vertexInputLimit?: (shader: string)=>number;
   private readonly layouts = new WeakMap<T.BufferGeometry,WeakMap<Vertex,VertexLayout>>();
@@ -591,8 +603,9 @@ export class DeformationPass {
   dispatched = 0;
 
   constructor(device: GPUDevice, renderer: T.WebGPURenderer, allocate: ReadStorage, texture: (t:T.Texture)=>GPUTexture,
-      vertexInputLimit?: (shader: string)=>number) {
+      vertexInputLimit?: (shader: string)=>number, errorOf?: ErrorOf) {
     this.vertexInputLimit = vertexInputLimit;
+    this.kernels = new Kernels(errorOf);
     this.inputs = new DeformationInputs(!!vertexInputLimit);
     this.renderer = renderer;
     this.texture = texture;
@@ -635,7 +648,7 @@ export class DeformationPass {
   }
 
   async compileAsync(programs: Map<string,()=>Shader>) {
-    await Promise.all(Array.from(programs,([key,shader])=>this.kernels.use(key,shader).compileAsync(this.device)));
+    await Promise.all(Array.from(programs,([key,shader])=>this.kernels.make(key,shader,this.device)?.compileAsync(this.device)));
   }
 
   private morphOnly?: Vertex;
@@ -740,6 +753,8 @@ export class DeformationPass {
         count*stride*4 > max || corners*4 > max || total*resultWidth*4 > max || words*4 > max ||
         copies*(16+width*4)*4 > max ||
         Math.max(total, corners/3) > 64*limits.maxComputeWorkgroupsPerDimension) return;
+    const kernel = this.kernels.make(variant,()=>this.shader(vertex,layout),this.device);
+    if (!kernel) return;
     let group = this.entries.get(g);
     if (!group) this.entries.set(g, group = new Map());
     const source = vertex.perObject === false && !copies && !pose ? m : owner;
@@ -777,7 +792,6 @@ export class DeformationPass {
         this.bytes += bytes;
         if (bytes) d.changed = true;
       }
-      const kernel = this.kernels.get(variant) ?? this.kernels.add(variant,this.shader(vertex,layout));
       const before = this.inputs.bytes;
       const rest = this.inputs.rest(this.device,g,extras);
       this.bytes += this.inputs.bytes-before +

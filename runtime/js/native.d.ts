@@ -5,10 +5,14 @@ interface NativeSys {
   /** Offline asset bundles, indexed by local URL path. */
   files?: Record<string, [string, string]>;
   readAsset?(id: string): Uint8Array;
+  /** Starts to read part of an asset on another thread. `takeAssetRange` gives its bytes once, and null until they are
+   *  there. The end of the file cuts the range short. */
+  readAssetRange?(id: string, offset: number, bytes: number): number;
+  takeAssetRange?(ticket: number): ArrayBuffer | null;
   /** Runs a classic script. What it declares at the top level is there for the scripts after it. */
   evaluate?(source: string, url: string): void;
-  /** The memory of this process (runtime/crates/system/src/memory.rs): what the number has in it, and the number. */
-  memory?: { features: string[]; footprint(): number | null };
+  /** The memory of this process, and what is left of the machine's (runtime/crates/system/src/memory.rs). */
+  memory?: { features: string[]; footprint(): number | null; available(): number | null; collect?(): void };
   /** page time in ms (performance.now()) */
   now(): number;
   /** wake the page at page time `ms` (earliest pending timer); Infinity cancels */

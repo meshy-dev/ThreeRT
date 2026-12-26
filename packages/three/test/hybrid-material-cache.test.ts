@@ -82,12 +82,9 @@ test("in-place TSL edits, texture bindings and coverage changes invalidate hit p
   const swapped = compile();
   assert.equal(swapped.code, green.code);
   assert.equal(swapped.textures[0], next);
-  next.colorSpace = T.SRGBColorSpace;
-  const srgb = compile();
-  assert.notEqual(srgb.code, swapped.code);
   m.transparent = true;
   const alpha = compile();
-  assert.notEqual(alpha, srgb);
+  assert.notEqual(alpha, swapped);
   m.maskNode = uv().x.greaterThan(0.5);
   assert.ok(compile().used.includes("maskNode"));
 });

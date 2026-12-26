@@ -32,7 +32,8 @@ fn cubeAt(slot: f32, direction: vec3f, level: f32) -> vec4f {
 
 function mapsWGSL(count: number, packed: boolean, channels: boolean) {
   if (!count && !packed) return `
-fn mapOffset(slot: f32, uv: vec2f, transform: bool, level: f32, offset: vec2f) -> vec4f { return vec4f(1.0); }
+fn mapLevel(slot: f32, uv: vec2f, transform: bool, level: f32) -> vec4f { return vec4f(1.0); }
+fn mapGrad(slot: f32, uv: vec2f, transform: bool, pixel: mat2x2f, offset: vec2f) -> vec4f { return vec4f(1.0); }
 fn mapSize(slot: f32, level: u32) -> vec2u { return vec2u(1); }
 fn modelTexture(model: vec4f, uv: vec2f, meshUV: bool) -> vec4f { return vec4f(1); }
 fn loadAt(slot: f32, pos: vec2i, level: u32) -> vec4f { return vec4f(0); }
@@ -48,7 +49,7 @@ ${packed ? `@group(0) var compactMaps: texture_2d_array<f32>;` : ""}
 
 fn mapSize(slot: f32, level: u32) -> vec2u {
   switch u32(slot) {
-    ${names.map(i => `case ${i+1}u: { return textureDimensions(image${i},level); }`).join("\n")}
+    ${names.map(i => `case ${i+1}u: { return textureDimensions(image${i},min(level,textureNumLevels(image${i})-1u)); }`).join("\n")}
     default: { return ${packed ? "textureDimensions(compactMaps,0)" : "vec2u(1)"}; }
   }
 }
@@ -73,37 +74,60 @@ fn modelTexture(model: vec4f, uv: vec2f, meshUV: bool) -> vec4f {
   ${channels ? "if (meshUV) { inputUV = uvChannel(uv, (flags >> 4u)&3u); }" : ""}
   let p = vec3f(inputUV,1);
   let xy = vec2f(dot(t.x.xyz,p), dot(t.y.xyz,p));
-  if (model.w < 0.5) { return mapOffset(slot,xy,false,0.0,vec2f(0)); }
+  if (model.w < 0.5) { return mapLevel(slot,xy,false,0.0); }
   let st = vec2f(wrapUV(xy.x,flags&3u),wrapUV(xy.y,(flags>>2u)&3u));
   let dims = mapSize(slot,0u);
   return loadAt(slot,vec2i(min(vec2u(st*vec2f(dims)),dims-1u)),0u);
 }
+${packed ? `fn packedMap(slot: f32, uv: vec2f) -> vec4f {
+  let t = transforms[u32(slot)-1u];
+  let flags = u32(t.x.w);
+  let modes = vec2u(flags, flags >> 2u) & vec2u(3u);
+  let st = vec2f(wrapUV(uv.x, modes.x), wrapUV(uv.y, modes.y));
+  let size = textureDimensions(compactMaps,0);
+  if ((flags & 64u) != 0u) { return textureLoad(compactMaps,vec2i(min(vec2u(st*vec2f(size)),size-1u)),i32(t.y.w),0); }
+  // The sampler repeats for all of them. Other maps end half a texel before the border.
+  let rim = select(vec2f(0.5) / vec2f(size), vec2f(0), modes == vec2u(1u));
+  return textureSampleLevel(compactMaps, linearSampler, clamp(st, rim, 1.0 - rim), i32(t.y.w), 0.0);
+}` : ""}
 // Select the map only once. Repeated dynamic mapSize/loadAt switches for
 // nearest and mip interpolation blow up when inlined into every TSL sample.
-fn mapOffset(slot: f32, uv: vec2f, transform: bool, level: f32, offset: vec2f) -> vec4f {
+fn mapLevel(slot: f32, uv: vec2f, transform: bool, level: f32) -> vec4f {
   if (slot <= 0.0) { return vec4f(1.0); }
   let t = transforms[u32(slot)-1u];
-  let p = vec3f(${channels ? "uvChannel(uv, (u32(t.x.w) >> 4u)&3u)" : "uv"} + offset, 1);
+  let p = vec3f(${channels ? "uvChannel(uv, (u32(t.x.w) >> 4u)&3u)" : "uv"}, 1);
   let xy = select(uv, vec2f(dot(t.x.xyz, p), dot(t.y.xyz, p)), transform);
-  let flags = u32(t.x.w);
-  let st = vec2f(wrapUV(xy.x, flags & 3u), wrapUV(xy.y, (flags >> 2u) & 3u));
-  let lod = clamp(level,0.0,f32(flags >> 9u));
   switch u32(slot) {
-    ${names.map(i => `case ${i + 1}u: { return textureSampleLevel(image${i}, filter${i}, st, lod); }`).join("\n")}
-    default: {
-      ${packed ? `if ((flags & 64u) != 0u) {
-        let size = textureDimensions(compactMaps,0);
-        return textureLoad(compactMaps,vec2i(min(vec2u(st*vec2f(size)),size-1u)),i32(t.y.w),0);
-      }
-      return textureSampleLevel(compactMaps, linearSampler, st, i32(t.y.w), 0.0);` : "return vec4f(1);"}
-    }
+    ${names.map(i => `case ${i + 1}u: { return textureSampleLevel(image${i}, filter${i}, xy, level); }`).join("\n")}
+    default: { return ${packed ? "packedMap(slot, xy)" : "vec4f(1)"}; }
+  }
+}
+// The sampler finds the level, and how many reads it takes, from the two axes of what a pixel covers.
+fn mapGrad(slot: f32, uv: vec2f, transform: bool, pixel: mat2x2f, offset: vec2f) -> vec4f {
+  if (slot <= 0.0) { return vec4f(1.0); }
+  var xy = uv + offset;
+  var axes = pixel;
+  if (transform) {
+    let t = transforms[u32(slot)-1u];
+    ${channels ? `// (What a pixel covers of the other channels is unknown.)
+    let channel = (u32(t.x.w) >> 4u)&3u;
+    if (channel != 0u) { xy = uvChannel(uv, channel) + offset; axes = mat2x2f(); }
+    ` : ""}let m = mat2x2f(t.x.x, t.y.x, t.x.y, t.y.y);
+    xy = m * xy + vec2f(t.x.z, t.y.z);
+    axes = m * axes;
+  }
+  // An upscaler gets finer textures, like in the view.
+  axes = axes * exp2(params.textureBias);
+  switch u32(slot) {
+    ${names.map(i => `case ${i + 1}u: { return textureSampleGrad(image${i}, filter${i}, xy, axes[0], axes[1]); }`).join("\n")}
+    default: { return ${packed ? "packedMap(slot, xy)" : "vec4f(1)"}; }
   }
 }
 `;
 }
 
 /** The tables of the materials, for whatever a ray hits. */
-export const tablesWGSL = (textures: number, packed: boolean, cubes: number, fields: number, uv: boolean, groups: boolean, extra: boolean, channels: boolean) => /* wgsl */ `
+export const tablesWGSL = (textures: number, packed: boolean, cubes: number, fieldLevels: readonly number[], uv: boolean, groups: boolean, extra: boolean, channels: boolean) => /* wgsl */ `
 ${hitRowsWGSL(groups)}
 struct Material { mp: array<vec4f,8>, mt: array<vec4f,2>, detail: vec4f, attenuation: vec4f, coverage: vec4f, coat: vec4f, ${physicalFields}, spill: vec4f }
 ${uv ? "@group(0) var<storage, read> corners: array<vec4u>;" : ""}
@@ -113,9 +137,30 @@ ${extra ? attributesWGSL : ""}
 ${channels ? channelsWGSL : "fn setChannels(row: MaterialRow, tri: u32, b: vec2f) {}"}
 ${mapsWGSL(textures, packed, channels)}
 ${cubeWGSL(cubes)}
-${fieldsWGSL(fields)}
-fn mapLevel(slot: f32, uv: vec2f, transform: bool, level: f32) -> vec4f { return mapOffset(slot,uv,transform,level,vec2f(0)); }
-fn mapAt(slot: f32, uv: vec2f, transform: bool) -> vec4f { return mapLevel(slot, uv, transform, 0.0); }
+${fieldsWGSL(fieldLevels)}
+${uv ? `// How much of uv0 a unit of length of the object has, along u and along v (surface.ts).
+fn uvDensity(word: u32) -> vec2f {
+  let code = (vec2u(word) >> vec2u(16u,23u)) & vec2u(127u);
+  return select(exp2(0.25*vec2f(code)-16.0), vec2f(0), code == vec2u(0u));
+}` : ""}
+// The two sides of a pixel of the view for each unit of the way from the eye, first to this point and from there along d.
+// They turn with the ray, like the picture in a mirror.
+fn pixelFrom(start: vec3f, d: vec3f) -> mat2x3f {
+  let x = params.worldFromClip[0].xyz;
+  let y = params.worldFromClip[1].xyz;
+  let view = normalize(start*params.perspective - params.eye);
+  // The way is longer than the depth towards the edge of the picture. (A probe can also be beside the camera.)
+  let size = 2.0*max(0.4,abs(dot(view,normalize(cross(x,y)))))/vec2f(textureDimensions(depth));
+  let h = d - view;
+  let k = h*(2.0/max(dot(h,h),1e-12));
+  return mat2x3f((x - k*dot(h,x))*size.x,(k*dot(h,y) - y)*size.y);
+}
+// (An orthographic camera has pixels of one size.)
+fn pixelGrowth(way: f32) -> f32 { return select(1.0,way,params.perspective != 0.0); }
+// The pixel at the current hit, and what it covers of uv0 there.
+var<private> rayPixel: mat2x3f;
+var<private> uvPixel: mat2x2f;
+fn mapAt(slot: f32, uv: vec2f, transform: bool) -> vec4f { return mapGrad(slot,uv,transform,uvPixel,vec2f(0)); }
 `;
 
 // Avoid inlining every surface program a second time inside a projection
@@ -352,7 +397,7 @@ fn environment(d: vec3f) -> vec3f {
   let radiance = tint * params.environmentIntensity;
   if (params.environment < 0.0) { return cubeAt(params.environment, vec3f(-local.x, local.yz), 0.0).rgb * radiance; }
   let st = env_uv(vec3f(local.z, local.y, -local.x));
-  return mapAt(params.environment, vec2f(st.x,1.0-st.y), false).rgb * radiance;
+  return mapLevel(params.environment, vec2f(st.x,1.0-st.y), false, 0.0).rgb * radiance;
 }
 
 // Everything a ray can find beyond the geometry. A traced lobe replaces all
@@ -381,13 +426,15 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, band
   var throughput = vec3f(1);
   var origin = start;
   var d = dir;
+  // The way of the light from the start of this ray to the eye.
+  var walked = distance(params.eye,start);
   var step = 0u;
   var firstHit = 0.0;
   var localFallback = vec4f(0);
   ${sharesRadiance ? `// Until the path bends it can start or end at a distance.
-  var begin = pathFrom;
+  var begin = max(pathFrom, rayStart);
   var stops = pathStops;
-  var reach = pathEnd();` : "let begin = 0.0; let reach = params.secondaryDistance;"}
+  var reach = pathEnd();` : "var begin = rayStart; let reach = params.secondaryDistance;"}
   var lights = ${sharesRadiance ? "pathLights" : "0u"};
   // Layer crossings and refractions do not consume the specular bounce budget.
   ${layers ? "var sheets = 0u; var lastSheet = -1.0; let layerBudget = params.transparentLayers;" : ""}
@@ -408,7 +455,7 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, band
     let advance = max(max(1e-5,params.normalBias*0.05),passed*2.3841858e-7);
     let lower = select(begin,min(passed + advance,reach),lastSheet>=0.0);
     lastSheet = -1.0;` : ""}
-    ${traceQuery("q", "pathMask", "reach", "d", candidates, false, layers, "pathMask", layers ? "lower" : "begin")}
+    ${traceQuery("q", "pathMask", "reach", "d", candidates, false, layers, "pathMask", layers ? "lower" : "begin", "pixelFrom(start,d) * pixelGrowth(walked + c.t)")}
     ${queued ? `let next = rayQueryGetCommittedIntersection(&q);
     hit = SurfaceIntersection(next.kind,next.t,next.instance_custom_data,next.geometry_index,next.primitive_index,
       next.barycentrics,next.front_face,next.object_to_world,next.world_to_object);
@@ -428,13 +475,14 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, band
       result += throughput * select(${use === "probes" ? "farLight(d,lights,reach < params.secondaryDistance)" : "distantRadiance(d,lights)"}, localFallback.xyz, localFallback.w > 0.0);
       break;
     }
-    if (ix == 0u) { firstHit = min(hit.t, 65504.0); }
+    if (ix == 0u) { firstHit = min(hit.t, 65504.0);${use === "probes" ? " pathSlot = hit.instance_custom_data;" : ""} }
     let resolved = resolveHit(hit.instance_custom_data, hit.geometry_index, hit.primitive_index);
     var row = resolved.row;${reflection.hit}
     let p = origin + d * hit.t;
     rayFront = hit.front_face;
     rayModel = hit.object_to_world;
     rayInverse = hit.world_to_object;
+    rayPixel = pixelFrom(start,d) * pixelGrowth(walked + hit.t);
     ${soft ? "var" : "let"} h = readSurface(resolved, hit.barycentrics, p, d, step+1u);
     ${soft ? "if (row.inputs.x < 0.0 && (u32(row.inputs.y) & 4u) != 0u) { h.input.power = nextOpaqueDistance(p,d); }" : ""}
     let ng = h.input.ng;
@@ -581,6 +629,7 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, band
     if (transmission > 0.0 || coverage < 1.0) {
       if (crossings >= crossingBudget) { break; }
       crossings++;
+      walked += hit.t;
       ${reflection.event("transmissionCrossings")}
       var ior = fx.ior;
       ${physicalFlags & spectral ? `if (fx.dispersion > 0.0 && transmission*coverage > 0.0 && specularRay) {
@@ -610,10 +659,11 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, band
         d = unitOr(mix(d,next,coverage*transmission),d);
         origin = p - ng * params.normalBias;
       }
-      ${sharesRadiance ? "begin = 0.0; reach = params.secondaryDistance; stops = false;" : ""}
+      begin = 0.0;${sharesRadiance ? " reach = params.secondaryDistance; stops = false;" : ""}
       continue;
     }
     step++;
+    walked += hit.t;
     lights = u32(row.inputs.w) >> 10u;
     ${continued ? `if (onward) {
       let pair = sobol_pair(params.frame, hash_hp(diffuseSeed ^ step));

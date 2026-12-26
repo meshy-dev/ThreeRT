@@ -4,7 +4,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { CAPABILITIES, CAPABILITY_RE, unknownCapabilities } from "../capabilities.ts";
 import { fits, HOST_SCHEMA, validateHost, WEBGPU_FEATURES, type HostContract } from "../host.ts";
-import { validateCollection, validateHostFields } from "../project.ts";
+import { hudWays, validateCollection, validateHostFields } from "../project.ts";
 import { parseRef, placeOf, readRef, within, writeRef, type Ref } from "../ref.ts";
 import { resolve, type Resolvable } from "../resolve.ts";
 import { checkSchema, sentence, unknownKeywords, type JsonSchema } from "../schema.ts";
@@ -45,10 +45,18 @@ test("the hosts of this repository are valid, and what they say of input is what
 
 test("what the hosts say of memory is what the runtime reports on their systems", () => {
   const [apple, others] = [...read("runtime/crates/system/src/memory.rs").matchAll(/const FEATURES: &\[&str\] = &\[(.*?)\];/g)].map(m => [...m[1].matchAll(/"(\w+)"/g)].map(f => f[1]));
-  assert.deepEqual([apple, others], [["footprint", "gpu"], ["footprint"]]);
-  for (const id of ids) {
-    const features = ["macos", "ios"].includes(host(id).platform) ? apple : others;
-    assert.deepEqual(host(id).capabilities.filter(c => c.startsWith("memory.")), features.map(f => (f === "footprint" ? "memory.footprint" : `memory.footprint.${f}`)), id);
+  assert.deepEqual([apple, others], [["footprint", "gpu", "available"], ["footprint", "available"]]);
+  const memory = (all: readonly string[] = []) => all.filter(c => c.startsWith("memory."));
+  // A console's runtime is its own (console/), and says nothing of memory.
+  for (const id of ids.filter(id => !host(id).renderers.includes("console"))) {
+    const { platform, capabilities, varies } = host(id);
+    // A browser tells nothing: packages/three/src/start.ts estimates and counts.
+    if (platform === "web") { assert.deepEqual(memory([...capabilities, ...varies ?? []]), ["memory.budget", "memory.held"], id); continue; }
+    const features = ["macos", "ios"].includes(platform) ? apple : others;
+    // What the GPU has left is the driver's to say. Where it shares main memory, that is always an answer.
+    const gpu = ["memory.available.gpu"], shared = platform !== "windows";
+    assert.deepEqual(memory(capabilities), [...features.map(f => (f === "gpu" ? "memory.footprint.gpu" : `memory.${f}`)), ...shared ? gpu : []], id);
+    assert.deepEqual(memory(varies), shared ? [] : gpu, id);
   }
 });
 
@@ -63,6 +71,7 @@ test("a host contract is refused for ids, sizes and sections that cannot be", ()
   assert.match(bad({ varies: ["song.clock"] }), /both capabilities and varies/);
   assert.match(bad({ capabilities: ["memory.free"] }), /memory\.free is not a capability ThreeRT defines/);
   assert.match(bad({ capabilities: ["memory.footprint.gpu"] }), /memory\.footprint\.gpu needs memory\.footprint/);
+  assert.equal(bad({ capabilities: ["memory.available.gpu"] }), "");
   assert.match(bad({ capabilities: ["input.touch.auxiliary"] }), /needs display\.auxiliary/);
   assert.match(bad({ sections: { input: { schema: {} } } }), /sections\.input is a field/);
   for (const path of ["../../secret.txt", "../secret.json", "a/../../x.json", "./x.json", "a//x.json", "/x.json", "a/%2e%2e/x.json", "C:/x.json", "a\\x.json", "x.json?y=.json"]) assert.match(bad({ sections: { song: { schema: path } } }), /schema must be the path/, path);
@@ -96,6 +105,38 @@ test("ray tracing falls back to raster, sizes to the nearest one, and what depen
   assert.deepEqual(codes(pad, host("macos-window")), ["input.varies"]);
   assert.deepEqual(codes(pad, host("macos-widget")), ["input.unavailable"]);
   assert.deepEqual(codes({ input: { keyboard: { needs: ["input.pointer"] } } }, host("macos-widget")), []);
+});
+
+test("a HUD is the first file the host can draw, and a host without one says what is missing", () => {
+  const zero = host("videocore"), fold = { entry: "hud-fold.tsx", needs: ["display.auxiliary"] };
+  const shown = (m: Resolvable, id: string) => { const r = resolve(m, host(id)); return r.ok ? r.plan.hud : r.diagnostics.filter(d => d.code.startsWith("hud.")).map(d => [d.code, d.path]); };
+  assert.equal(shown({ hud: ["index.html", "hud.tsx"] }, "macos-window"), "index.html");
+  assert.equal(shown({ renderer: "console", hud: ["index.html", "hud.tsx"] }, "videocore"), "hud.tsx");
+  assert.equal(shown({ renderer: "console", hud: "hud.tsx" }, "videocore"), "hud.tsx");
+  assert.equal(shown({ html: "index.html" }, "macos-window"), "index.html");
+  // Made for more than its kind of file: another one follows for the hosts without it.
+  assert.deepEqual(hudWays({ hud: [fold] }), [{ entry: "hud-fold.tsx", needs: ["ui.components", "display.auxiliary"] }]);
+  assert.equal(shown({ renderer: "console", hud: [fold, "hud.tsx"] }, "videocore"), "hud.tsx");
+  // A game whose HUD is a page alone, whether it says so or has markup and says nothing.
+  assert.deepEqual(shown({ renderer: "console", hud: "index.html" }, "videocore"), [["hud.unavailable", "/hud"]]);
+  assert.deepEqual(shown({ renderer: "console", html: "index.html" }, "videocore"), [["hud.unavailable", "/html"]]);
+  const no = resolve({ renderer: "console", hud: ["index.html"] }, zero), folded = resolve({ renderer: "console", hud: [fold] }, zero);
+  assert.ok(!no.ok && !folded.ok);
+  assert.equal(no.diagnostics[0].message, "videocore draws none of its HUDs (index.html needs ui.html). It draws components: a HUD for it is a .tsx (docs/HUD.md)");
+  assert.equal(folded.diagnostics[0].message, "videocore draws none of its HUDs (hud-fold.tsx needs display.auxiliary)");
+  // Nothing said, or that there is nothing to draw.
+  assert.deepEqual(codes({ renderer: "console" }, zero), ["hud.undeclared"]);
+  assert.deepEqual(codes({ renderer: "console", hud: [] }, zero), []);
+  // What depends on the device is chosen there, and only a project that says so hears of it.
+  assert.deepEqual(codes({ hud: [{ entry: "two.html", needs: ["display.auxiliary"] }, "index.html"] }, host("android")), ["hud.varies"]);
+  assert.deepEqual(codes({ html: "index.html" }, host("android")), []);
+  assert.deepEqual(codes({ renderer: "console" }, host("macos-window")), ["renderer.unavailable"]);
+  const bad = (hud: unknown) => validateHostFields({ hud }).join("\n");
+  assert.equal(bad(["index.html", fold]), "");
+  assert.match(bad("hud.vue"), /must be a page \(\.html\) or components \(\.tsx, \.jsx\)/);
+  assert.match(bad(["index.html", "index.html"]), /twice/);
+  assert.match(bad([{ needs: ["ui.html"] }]), /needs entry/);
+  assert.match(bad([{ entry: "hud.tsx", needs: ["ui.pocket"] }]), /ui\.pocket is not a capability/);
 });
 
 test("a dynamic page takes any size it does not limit, and gets one the host has", () => {

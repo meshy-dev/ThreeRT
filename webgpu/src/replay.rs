@@ -3,7 +3,7 @@
 //! Asynchronous observers register in submission order on the worker.
 //! Present and synchronous observers join the CPU work without waiting for the GPU.
 
-use crate::canvas::Canvas;
+use crate::canvas::{Blitter, Canvas};
 use crate::res::Change;
 use crate::timing::{Timer, ViewScope};
 use crate::{
@@ -157,10 +157,32 @@ enum Job {
     BeginView(Packet, Box<Timer>),
     EndView(Packet, u32),
     Flush(Packet, Vec<u32>),
-    Present(Packet, Vec<u32>, Option<wgpu::SurfaceTexture>),
+    Present(Packet, Vec<u32>, Option<Picture>),
     Snapshot,
     Resources(Vec<Change>, Vec<Doomed>),
     Stop,
+}
+
+/// The image that goes to the screen, and the canvas to copy into it first if that has another size or format.
+pub(crate) struct Picture {
+    pub frame: wgpu::SurfaceTexture,
+    pub canvas: Option<(wgpu::Texture, bool)>,
+}
+
+impl Picture {
+    fn show(self, g: &Gpu, blitter: &mut Option<Blitter>) {
+        if gpu::is_lost() {
+            return;
+        }
+        let Self { frame, canvas } = self;
+        if let Some((canvas, opaque)) = canvas {
+            blitter
+                .get_or_insert_with(|| Blitter::new(&g.device))
+                .blit(&g.device, &g.queue, &canvas, &frame.texture, opaque);
+        }
+        crate::overlay::draw(&g.device, &g.queue, &frame.texture);
+        g.queue.present(frame);
+    }
 }
 
 /// Writes and already encoded native work (e.g. acceleration structure builds)
@@ -431,6 +453,9 @@ fn finish_batch(
     st.stats.raster.add(batch.counts.raster);
     st.stats.passes += batch.counts.passes as u64;
     st.stats.draws += batch.counts.draws as u64;
+    st.stats.vertices += batch.counts.vertices;
+    st.stats.indirect += batch.counts.indirect as u64;
+    st.stats.states += batch.counts.states as u64;
     st.stats.bundle_draws += batch.counts.bundle_draws as u64;
     st.stats.cached_draws += batch.counts.cached_draws as u64;
     st.stats.bundle_builds += batch.counts.bundle_builds as u64;
@@ -507,7 +532,7 @@ fn handle_submit(
         canvases: &st.canvases,
         pending: clears,
         used: mem::take(&mut b.used_canvases),
-        timer: st.timer.as_mut(),
+        timer: clock(&mut st.view_scope, &mut st.timer),
         history: &mut st.history,
     };
     let mut decoded = Ok(());
@@ -535,6 +560,9 @@ fn handle_submit(
         let b = batch.take().unwrap();
         let _ = b.encoder.finish();
         let _ = pollster::block_on(b.scope.pop());
+        if let Some(scope) = &mut st.view_scope {
+            scope.timer.rollback(0); // Its passes went with the encoder.
+        }
         replay_fallback(
             b.entries,
             b.upload_ops_start,
@@ -563,6 +591,7 @@ impl Worker {
                 let mut st = State::default();
                 let mut clears = Vec::new();
                 let mut batch: Option<BatchEncoder> = None;
+                let mut blitter = None;
                 while let Ok(job) = rx.recv() {
                     let start = Instant::now();
                     let remaining = match job {
@@ -669,7 +698,7 @@ impl Worker {
                             st.stats.replay_ns += start.elapsed().as_nanos() as u64;
                             mem::take(&mut clears)
                         }
-                        Job::Present(packet, release, frame) => {
+                        Job::Present(packet, release, picture) => {
                             flush_batch(&mut batch, &mut st, &g.device, &mut clears, &recycle_tx);
                             packet.apply(&mut st, g.as_ref(), &mut clears);
                             flush_inline(&mut st, g.as_ref(), false);
@@ -679,12 +708,8 @@ impl Worker {
                             }
                             clears.clear();
                             st.stats.replay_ns += start.elapsed().as_nanos() as u64;
-                            if let Some(frame) = frame {
-                                if !crate::gpu::is_lost() {
-                                    g.queue.present(frame);
-                                } else {
-                                    drop(frame);
-                                }
+                            if let Some(picture) = picture {
+                                picture.show(&g, &mut blitter);
                             }
                             if present_tx
                                 .send(PresentReply {
@@ -939,6 +964,9 @@ fn merge_stats(dst: &mut Stats, src: Stats) {
     dst.bundle_draws += src.bundle_draws;
     dst.cached_draws += src.cached_draws;
     dst.bundle_builds += src.bundle_builds;
+    dst.vertices += src.vertices;
+    dst.states += src.states;
+    dst.indirect += src.indirect;
     dst.passes += src.passes;
     dst.submits += src.submits;
     #[cfg(feature = "native-raster")]
@@ -977,6 +1005,7 @@ pub(crate) fn wait_present_for(st: &mut State, budget: Option<Duration>) -> bool
             };
             let wait = start.elapsed().as_nanos() as u64;
             st.stats.replay_wait_ns += wait;
+            st.stats.present_wait_ns += wait;
             st.stats.submit_ns += wait;
             match received {
                 Ok(reply) => Some(reply),
@@ -998,17 +1027,17 @@ pub(crate) fn wait_present_for(st: &mut State, budget: Option<Duration>) -> bool
 fn enqueue_present(
     st: &mut State,
     release: Vec<u32>,
-    frame: Option<wgpu::SurfaceTexture>,
-) -> Result<(), Option<wgpu::SurfaceTexture>> {
+    picture: Option<Picture>,
+) -> Result<(), Option<Picture>> {
     let packet = Packet::take(st);
     st.replay.sent_clears.clear();
     st.replay.progress = Progress::Idle;
-    if let Err(job) = st.replay.send(Job::Present(packet, release, frame)) {
-        let Job::Present(packet, _, frame) = *job else {
+    if let Err(job) = st.replay.send(Job::Present(packet, release, picture)) {
+        let Job::Present(packet, _, picture) = *job else {
             unreachable!()
         };
         packet.restore(st);
-        return Err(frame);
+        return Err(picture);
     }
     st.replay.present_in_flight = true;
     Ok(())
@@ -1018,7 +1047,8 @@ pub(crate) fn present(
     st: &mut State,
     g: &Gpu,
     release: Vec<u32>,
-    frame: wgpu::SurfaceTexture,
+    picture: Picture,
+    blitter: &mut Option<Blitter>,
     before: impl FnOnce(),
 ) {
     if st.replay.present_in_flight {
@@ -1027,17 +1057,13 @@ pub(crate) fn present(
     before();
     if st.replay.worker.is_none() {
         flush_inline(st, g, true);
-        if !gpu::is_lost() {
-            g.queue.present(frame);
-        }
+        picture.show(g, blitter);
         return;
     }
-    if let Err(frame) = enqueue_present(st, release, Some(frame)) {
+    if let Err(picture) = enqueue_present(st, release, Some(picture)) {
         flush_inline(st, g, true);
-        if let Some(frame) = frame {
-            if !gpu::is_lost() {
-                g.queue.present(frame);
-            }
+        if let Some(picture) = picture {
+            picture.show(g, blitter);
         }
     }
 }
@@ -1192,6 +1218,14 @@ impl cmd::Hooks for CanvasHooks<'_> {
     }
 }
 
+/// Whose clock the passes run against: the view that is being measured, else the profiler's.
+fn clock<'a>(view: &'a mut Option<ViewScope>, timer: &'a mut Option<Timer>) -> Option<&'a mut Timer> {
+    match view {
+        Some(view) => Some(&mut view.timer),
+        None => timer.as_mut(),
+    }
+}
+
 /// Single-submit path: one encoder and validation scope per WebGPU submit.
 fn encode(st: &mut State, device: &wgpu::Device, streams: &[Vec<u32>], pending: &mut Vec<u32>) {
     gpu::before_commands();
@@ -1215,16 +1249,18 @@ fn encode(st: &mut State, device: &wgpu::Device, streams: &[Vec<u32>], pending: 
         stats,
         finished,
         timer,
+        view_scope,
         history,
         ..
     } = st;
+    let mut timer = clock(view_scope, timer);
     let mut counts = cmd::Counts::default();
-    let checkpoint = timer.as_ref().map_or(0, crate::timing::Timer::checkpoint);
+    let checkpoint = timer.as_ref().map_or(0, |t| t.checkpoint());
     let mut hooks = CanvasHooks {
         canvases,
         pending,
         used: Vec::new(),
-        timer: timer.as_mut(),
+        timer: timer.as_deref_mut(),
         history,
     };
     let mut decoded = Ok(());
@@ -1265,6 +1301,9 @@ fn encode(st: &mut State, device: &wgpu::Device, streams: &[Vec<u32>], pending: 
     }
     stats.passes += counts.passes as u64;
     stats.draws += counts.draws as u64;
+    stats.vertices += counts.vertices;
+    stats.indirect += counts.indirect as u64;
+    stats.states += counts.states as u64;
     stats.bundle_draws += counts.bundle_draws as u64;
     stats.cached_draws += counts.cached_draws as u64;
     stats.bundle_builds += counts.bundle_builds as u64;
@@ -1687,6 +1726,7 @@ mod tests {
             map_write: false,
             map_token: 0.0,
             destroyed: false,
+            arguments: None,
         })
     }
 

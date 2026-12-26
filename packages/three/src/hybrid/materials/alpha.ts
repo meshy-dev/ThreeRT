@@ -2,7 +2,8 @@ import { customBlendWGSL } from "../scene/blend.ts";
 
 // A fully opaque frame still uses one Proceed with ForceOpaque. Mixed
 // frames visit only the BLAS geometries marked non-opaque at build time.
-export function traceQuery(query: string, mask: string, distance: string, direction: string, candidates: boolean, any = false, skipLayers = false, coverageMask = mask, minimum = "0.0") {
+// `pixel` is that at the candidate c, for the level of its maps. Without it a cutout keeps its full detail.
+export function traceQuery(query: string, mask: string, distance: string, direction: string, candidates: boolean, any = false, skipLayers = false, coverageMask = mask, minimum = "0.0", pixel = "mat2x3f()") {
   const flags = (any ? 4 : 0) | Number(!candidates);
   const init = `rayQueryInitialize(&${query}, scene, RayDesc(${flags}u, ${mask}, ${minimum}, ${distance}, origin, ${direction}));`;
   if (!candidates) return init + `\n    rayQueryProceed(&${query});`;
@@ -11,7 +12,7 @@ export function traceQuery(query: string, mask: string, distance: string, direct
       let c = rayQueryGetCandidateIntersection(&${query});
       let resolved = resolveHit(c.instance_custom_data, c.geometry_index, c.primitive_index);
       ${skipLayers ? "if (sheets >= layerBudget && resolved.row.optics.z >= 2.0) { continue; }" : ""}
-      if (covered(resolved, c.barycentrics, c.front_face, ${coverageMask}, origin+${direction}*c.t, ${direction}, c.object_to_world, c.world_to_object)) {
+      if (covered(resolved, c.barycentrics, c.front_face, ${coverageMask}, origin+${direction}*c.t, ${direction}, c.object_to_world, c.world_to_object, ${pixel})) {
         rayQueryConfirmIntersection(&${query});
       }
     }`;
@@ -85,7 +86,7 @@ ${spatial ? spatialCoverageWGSL(corners) : ""}
 // normal transparent layer never needs a second material evaluation for
 // destination-dependent factors, even at zero opacity.
 fn customLayer(z: f32) -> bool { return ${customBlending ? "z >= 17.0" : "false"}; }
-fn sampleCoverage(hit: ResolvedHit, b: vec2f, m: vec4f) -> vec4f {
+fn sampleCoverage(hit: ResolvedHit, b: vec2f, m: vec4f, inverse: mat4x3f, pixel: mat2x3f) -> vec4f {
   let row = hit.row;
   var triangle = hit.triangle;
   ${particles && corners ? "if (row.inputs.x < 0.0 && row.inputs.z > 0.0) { triangle %= u32(row.inputs.z); }" : ""}
@@ -93,6 +94,7 @@ fn sampleCoverage(hit: ResolvedHit, b: vec2f, m: vec4f) -> vec4f {
   var opacity = m.x;
   var coords = vec2f(0);
   var tint = vec3f(1);
+  var covers = mat2x2f();
   ${particles ? "if (row.inputs.x < 0.0 && row.inputs.z == 0.0) { coords = billboardUV(triangle,b); }" + (corners ? " else {" : "") : ""}
   ${corners ? `
   let colored = row.optics.y < 0.0;
@@ -110,11 +112,14 @@ fn sampleCoverage(hit: ResolvedHit, b: vec2f, m: vec4f) -> vec4f {
   if (textured) {
     let uv = corners[at];
     coords = unpack2x16float(uv.x) * weights.x + unpack2x16float(uv.y) * b.x + unpack2x16float(uv.z) * b.y;
+    // As large as on a surface that faces the ray: a cutout keeps its detail at a flat angle.
+    let size = length(pixel[1]) * max(length(inverse[0]),max(length(inverse[1]),length(inverse[2]))) * uvDensity(uv.w);
+    covers = mat2x2f(size.x,0,0,size.y);
   }` : ""}
   ${particles && corners ? "}" : ""}
   // r187 MaterialNode.OPACITY converts alphaMap to float (red channel).
-  let color = mapAt(row.maps.x, coords, true);
-  opacity *= color.a * mapAt(m.z, coords, true).r;
+  let color = mapGrad(row.maps.x, coords, true, covers, vec2f(0));
+  opacity *= color.a * mapGrad(m.z, coords, true, covers, vec2f(0)).r;
   return vec4f(color.rgb * tint, saturate(opacity));
 }
 fn coverageOf(row: MaterialRow) -> vec4f {
@@ -132,26 +137,25 @@ fn acceptsFace(row: MaterialRow, front: bool) -> bool {
 // The optional candidate program contains only materials that actually
 // control coverage. A light query may interrupt an ongoing glass path.
 fn candidateSample(hit: ResolvedHit, b: vec2f, front: bool, p: vec3f, d: vec3f,
-    model: mat4x3f, inverse: mat4x3f, shadow: bool) -> vec4f {
+    model: mat4x3f, inverse: mat4x3f, shadow: bool, pixel: mat2x3f) -> vec4f {
   let row = hit.row;
   ${custom ? `let bits = u32(row.inputs.w);
   if ((bits & select(1u,41u,shadow)) != 0u) {
-    let priorModel = rayModel;
-    let priorInverse = rayInverse;
-    let priorSide = rayFront;
+    let prior = hitState();
     rayModel = model;
     rayInverse = inverse;
     rayFront = front;
+    rayPixel = pixel;
     let h = readSurface(hit,b,p,d,1u);
+    // (A derivative always has a pixel.)
+    if (all(pixel[1] == vec3f(0))) { rayPixel = pixelFrom(p,d) * pixelGrowth(distance(params.eye,p)); }
     let props = properties[u32(select(row.optics.y,-1.0-row.optics.y,row.optics.y<0.0))];
     let finish = candidateSurface(h.input,h.row,props);
     let m = finish.value;
     var opacity = m.opacity * h.input.custom.a * props.coverage.x * mapAt(props.coverage.z,h.uv,true).r;
     if (shadow && row.maps.x < 0.0) { opacity *= mapAt(-row.maps.x,h.uv,true).a; }
     let a = saturate(opacity);
-    rayModel = priorModel;
-    rayInverse = priorInverse;
-    rayFront = priorSide;
+    restoreHit(prior);
     let fx = finish.fx;
     let keep = select(fx.keep,fx.shadowKeep,shadow && (bits & 8u) != 0u);
     if (!keep || select(fx.drop,fx.shadowDrop,shadow)) { return vec4f(-1); }
@@ -165,18 +169,18 @@ fn candidateSample(hit: ResolvedHit, b: vec2f, front: bool, p: vec3f, d: vec3f,
     return vec4f(color,select(-1.0,select(a,1.0,opaque),opaque || a > fx.cut || (fx.cut <= 0.0 && customLayer(row.optics.z))));
   }` : ""}
   let props = coverageOf(row);
-  let sample = sampleCoverage(hit,b,props);
+  let sample = sampleCoverage(hit,b,props,inverse,pixel);
   let pigment = select(row.albedo.rgb,row.emission.rgb,row.geometry.w > 0.5);
   return vec4f(pigment*sample.rgb,select(-1.0,sample.a,sample.a > props.y || (props.y <= 0.0 && customLayer(row.optics.z))));
 }
 fn candidateColor(hit: ResolvedHit, b: vec2f, front: bool, p: vec3f, d: vec3f,
-    model: mat4x3f, inverse: mat4x3f, shadow: bool) -> vec4f {
-  let color = candidateSample(hit,b,front,p,d,model,inverse,shadow);
+    model: mat4x3f, inverse: mat4x3f, shadow: bool, pixel: mat2x3f) -> vec4f {
+  let color = candidateSample(hit,b,front,p,d,model,inverse,shadow,pixel);
   ${spatial ? `if ((u32(hit.row.inputs.w) & 448u) != 0u && !spatiallyCovered(hit.row,hit.copyOffset+hit.triangle,b,p,d,model,inverse,color.a)) { return vec4f(-1); }` : ""}
   return color;
 }
 fn covered(hit: ResolvedHit, b: vec2f, front: bool, mask: u32, p: vec3f, d: vec3f,
-    model: mat4x3f, inverse: mat4x3f) -> bool {
+    model: mat4x3f, inverse: mat4x3f, pixel: mat2x3f) -> bool {
   let row = hit.row;
   if (row.optics.z < 0.0 || (mask < 4u && row.optics.z > 0.0) ||
       (mask == 16u && row.optics.z > 0.0 && row.optics.z < 2.0)) { return false; }
@@ -190,7 +194,7 @@ fn covered(hit: ResolvedHit, b: vec2f, front: bool, mask: u32, p: vec3f, d: vec3
     layers && "customLayer(row.optics.z)",
     custom && "("+(solidCoverage ? "" : "mask >= 4u && ")+"(u32(row.inputs.w) & select(1u,41u,mask==1u)) != 0u)",
   ].filter(Boolean).join(" || ")}) {
-    let a = candidateColor(hit,b,front,p,d,model,inverse,mask==1u).a;
+    let a = candidateColor(hit,b,front,p,d,model,inverse,mask==1u,pixel).a;
     return a > 0.0 || (a == 0.0 && customLayer(row.optics.z));
   }` : ""}
   let m = coverageOf(row);
@@ -198,12 +202,12 @@ fn covered(hit: ResolvedHit, b: vec2f, front: bool, mask: u32, p: vec3f, d: vec3
   ${layers ? `if (row.optics.z >= 2.0) {
     if (m.x <= 0.0) { return false; }
     if (row.optics.y < 0.0 || row.maps.x > 0.0 || m.z > 0.0) {
-      return sampleCoverage(hit,b,m).a > m.y;
+      return sampleCoverage(hit,b,m,inverse,pixel).a > m.y;
     }
     return m.x > m.y;
   }` : ""}
   if (m.y <= 0.0) { return true; }
-  return sampleCoverage(hit,b,m).a > m.y;
+  return sampleCoverage(hit,b,m,inverse,pixel).a > m.y;
 }
 `;
 }
@@ -251,7 +255,7 @@ fn lightVisibility(origin: vec3f, direction: vec3f, distance: f32, casterMask: u
       if (row.optics.z >= 2.0 &&
           ((row.optics.z >= 5.0 && row.optics.z < 8.0) || !acceptsFace(row,c.front_face))) { continue; }
       let sampled = candidateColor(resolved,c.barycentrics,c.front_face,
-        origin+direction*c.t,direction,c.object_to_world,c.world_to_object,true);
+        origin+direction*c.t,direction,c.object_to_world,c.world_to_object,true,mat2x3f());
       if (sampled.a < 0.0) { continue; }
       let dye = saturate(sampled.rgb);
       let filterColor = mix(vec3f(1),dye,sampled.a);
@@ -260,7 +264,7 @@ fn lightVisibility(origin: vec3f, direction: vec3f, distance: f32, casterMask: u
       else if (row.optics.z >= 11.0) { through *= filterColor; }
       else { through *= select((1.0-sampled.a)*filterColor,filterColor,ink); }
       if (max(max(through.r,through.g),through.b) < 0.001) { return vec3f(0); }
-    } else if (covered(resolved,c.barycentrics,c.front_face,1u,origin+direction*c.t,direction,c.object_to_world,c.world_to_object)) {
+    } else if (covered(resolved,c.barycentrics,c.front_face,1u,origin+direction*c.t,direction,c.object_to_world,c.world_to_object,mat2x3f())) {
       rayQueryConfirmIntersection(&query);
     }
   }` : traceQuery("query", "casterMask", "distance", "direction", candidates, true, false, "1u")}

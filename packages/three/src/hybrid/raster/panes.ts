@@ -1,49 +1,86 @@
 import * as THREE from "three/webgpu";
-import { vec4 } from "three/tsl";
+import { mix } from "three/tsl";
 import { normalTarget } from "../view/gbuffer.ts";
 import type { Resources } from "../graph/graph.ts";
 import { mutePrepassCallbacks, NormalMaterials, paneMRT } from "./prepass.ts";
-import { reflectionResponse } from "../view/receiver.ts";
+import { mapRadiance } from "../view/receiver.ts";
+import type { DeformationPass } from "../scene/deform.ts";
+import type { Feature, FeatureScene, FeatureSetup } from "../view/feature.ts";
+import type { EffectShader, ViewProgram } from "../view/program.ts";
 import type { ViewRecording } from "../view/recording.ts";
-import { resolveThinRadiance } from "../lighting/thin-reflections.ts";
-import type { Draw } from "../../three-compat.ts";
+import { resolveThinRadiance, thinFilterWGSL } from "../lighting/thin-reflections.ts";
+import type { Builder, Draw } from "../../three-compat.ts";
 
-/** Reflections in thin glass. The nearest pane has a depth buffer and normals of its own, and a ray for its gloss. */
-export class PaneReflections {
+/** The see-through materials of a draw that have sharp spots. */
+export interface Panes {
+  draws: Map<THREE.Object3D, Set<THREE.Material>>;
+  /** Those where only the pixels can tell which. */
+  mapped: Set<THREE.Material>;
+}
+
+const passes = { thinHorizontal: "thin reflection horizontal", thinVertical: "thin reflection vertical" };
+
+/** Reflections in glass and water. The nearest sharp surface has a depth buffer and normals of its own, and a ray. */
+export class PaneReflections implements Feature {
+  static readonly stays = "running";
+
+  /** The reflections of the last picture know only the solid surfaces. */
+  static create({ plan, diffuse, reflections }: FeatureSetup) {
+    return diffuse && reflections && !plan.reuseMode ? new PaneReflections() : undefined;
+  }
+
+  // The filter makes the roughness of the glass, also without a denoiser.
+  static shaders(view: ViewProgram): EffectShader[] {
+    return [{ label: "pane filter", code: thinFilterWGSL(view), passes }];
+  }
+
   private readonly radiance = new THREE.StorageTexture();
   private readonly normals = new NormalMaterials(true);
+  /** Has nothing but the panes, so that a large scene is not gone through again for a few of them. */
+  private readonly stage = new THREE.Scene();
   private guide?: ReturnType<typeof normalTarget>;
-  /** Whether a draw is a pane. */
-  readonly accepts: (object: THREE.Object3D, material: THREE.Material) => boolean;
 
-  constructor(accepts: PaneReflections["accepts"]) {
-    this.accepts = accepts;
+  constructor() {
+    this.stage.matrixWorldAutoUpdate = false;
     this.radiance.type = THREE.HalfFloatType;
     this.radiance.generateMipmaps = false;
   }
 
+  wanted({ glass }: FeatureScene) { return glass; }
+  allowed() { return true; }
+
+  /** A joint provider knows only the solid surfaces. The two textures are those that the materials always leave free. */
+  reserve({ joint, limits, outputs, textures, guides }: FeatureScene) {
+    return !joint && limits.maxStorageTexturesPerShaderStage > outputs && textures.reserveGuides(guides);
+  }
+
   /** Changes the target and the outputs of the renderer, which the caller puts back. */
-  draw(renderer: THREE.WebGPURenderer, scene: THREE.Scene, camera: THREE.Camera, width: number, height: number, discards: ReadonlySet<THREE.Material>) {
+  draw(renderer: THREE.WebGPURenderer, camera: THREE.Camera, width: number, height: number, { draws, mapped }: Panes,
+    discards: ReadonlySet<THREE.Material>, deformations: DeformationPass) {
     const guide = this.guide ??= normalTarget();
     guide.setSize(width, height);
     renderer.setMRT(paneMRT);
     renderer.setRenderTarget(guide);
-    this.normals.begin(guide.layout, undefined, true);
+    this.normals.begin(guide.layout, { reflectionSurfaces: mapped }, true);
     const draw: Draw = (object, scene, camera, geometry, material, group, lights, clipping, id) => {
-      if (!this.accepts(object, material)) return;
+      if (!draws.get(object)?.has(material)) return;
+      const position = deformations.prepass(object, material)?.position;
       const normal = this.normals.get(material, geometry, Array.isArray((object as THREE.Mesh).material),
-        undefined, discards.has(material), undefined, object);
+        undefined, discards.has(material), position && { position }, object);
       const restore = mutePrepassCallbacks(object);
       try {
-        renderer.renderObject(object, scene, camera, geometry, normal, group, lights, clipping, id ?? "threeRT:pane");
+        const output = deformations.has(object) ? deformations.material(object, material, normal) : normal;
+        renderer.renderObject(object, scene, camera, geometry, output, group, lights, clipping, id ?? "threeRT:pane");
       } finally {
         restore?.();
       }
     };
     renderer.setRenderObjectFunction(draw);
+    this.stage.children = [...draws.keys()];
     try {
-      renderer.render(scene, camera);
+      renderer.render(this.stage, camera);
     } finally {
+      this.stage.children = [];
       this.normals.end();
     }
   }
@@ -60,18 +97,35 @@ export class PaneReflections {
 
   /** Across, then down. */
   filter(view: ViewRecording, resources: Resources) {
-    const { thinHorizontal, thinVertical } = view.batch;
-    if (!thinHorizontal || !thinVertical) return;
+    const { thinHorizontal, thinVertical } = view.kernels<typeof passes>();
     const { reflectionRayWidth: width, reflectionRayHeight: height } = view.stats, { thinOutput } = resources;
     const rows = view.graph.createTexture({ name: "pane reflections by row", width, height, format: "rgba16float" });
     view.dispatch(thinHorizontal, { ...resources, thinInput: thinOutput, thinOutput: rows }, width, height);
     view.dispatch(thinVertical, { ...resources, thinInput: rows }, width, height);
   }
 
-  /** Adds them to the color of a pane in the camera pass. */
-  composite(color: THREE.Node<"vec4">, material: THREE.Material, half: boolean, ortho: boolean, visible: THREE.Node<"float">) {
-    const hit = resolveThinRadiance(this.radiance, half, ortho, visible);
-    return vec4(color.rgb.add(hit.rgb.mul(hit.a, reflectionResponse(material as THREE.MeshStandardMaterial))).max(0), color.a);
+  /** Without rays there is nothing to reflect. */
+  rest() {
+    this.radiance.setSize(1, 1, 1);
+  }
+
+  // It has no history.
+  invalidate() {}
+  lightJumped() {}
+  report() {}
+
+  /** Lets a pane reflect them in the camera pass, with its own BRDF. Where there are none it keeps the environment.
+   * Three skips the light in a context for transparent materials, so this exchanges what the lights and the
+   * environment have gathered, before the lighting model turns it into indirect light. */
+  light(builder: Builder, half: boolean, visible: THREE.Node<"float">) {
+    const { lightingModel: model } = builder.context;
+    if (!model) return;
+    const { radiance } = this, { indirect } = model, ortho = builder.camera instanceof THREE.OrthographicCamera;
+    model.indirect = function (b) {
+      const hit = resolveThinRadiance(radiance, half, ortho).toVar();
+      mapRadiance(b, incoming => mix(incoming, hit.rgb, hit.a).mul(visible));
+      indirect.call(this, b);
+    };
   }
 
   dispose() {

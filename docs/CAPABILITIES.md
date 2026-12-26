@@ -30,6 +30,9 @@ installed desktop app).
    - `path` (`paradigm: "path-tracing"`, `priority: 100`): hardware ray queries, physical GI, OIDN, MetalFX / DLSS.
    - `webgpu` (`paradigm: "raster"`, `priority: 80`): standard `THREE.WebGPURenderer` + TSL node materials, NPR / toon, custom post-FX.
    - `rsx` (`paradigm: "raster"`, `priority: 50`): PS3 RSX NV40 + 6× Cell SPU (FP16 HDR, Bayer LOD cross-fade, async SPU MLAA, VRAM slab streaming).
+     Its host for compiled apps (`console/ps3/native`) also traces mirrors, reflections and ambient
+     light on the SPUs. That is not something an app selects or detects: the same scene and shaders get
+     traced or drawn pictures, whichever the renderer can make (`console/README.md`, *Ray tracing on the SPUs*).
    - `gxm` (`paradigm: "raster"`, `priority: 40`): PS Vita SGX543MP4+ + 3× Cortex-A9.
    - `pica` (`paradigm: "raster"`, `priority: 30`): Old 3DS PICA200 fixed-function TEV + stereoscopic 3D.
 
@@ -85,11 +88,34 @@ to any address. The list is empty in the library's clients, which answer `fetch`
 
 `ThreeRT.capabilities.memory` says what a page can know of its own weight. With `footprint`,
 `ThreeRT.memory.footprint()` gives the bytes the page's process takes, as the system counts them. Without it, the
-answer is null, as in a browser. With `gpu` too, the number has in it the textures and buffers that the GPU holds: on
+answer is null. With `gpu` too, the number has in it the textures and buffers that the GPU holds: on
 macOS and iOS it is the number of Activity Monitor, and the one that iOS holds against an app's limit. On Windows,
 Linux and Android the number is the process's private memory alone, so a page cannot compare it with a Mac's. The call
-asks the system each time: a few times a second is enough for a gauge. A host contract has the same two as
-`memory.footprint` and `memory.footprint.gpu` ([HOSTS.md](HOSTS.md)).
+asks the system each time: a few times a second is enough for a gauge.
+
+With `available`, `ThreeRT.memory.available()` gives the bytes of main memory the page can still take before the system
+swaps, or ends the app: on iOS what the app's limit leaves it, elsewhere the memory that is free or only keeps files.
+With `available-gpu`, `ThreeRT.memory.availableGpu()` gives the bytes of textures and buffers the GPU can still take
+before it has to move something out. On a machine whose GPU has no memory of its own the two are of one memory: what goes
+to one is gone from the other. Both are facts of the moment, since other programs take and give back too. Ask before
+making what is large, leave some for the rest of the page, and have a smaller version for the answer that is too small:
+
+```ts
+const left = ThreeRT.memory.availableGpu();
+const size = left === null || left < 6 * 2 ** 30 ? 1024 : 2048;
+```
+
+`ThreeRT.memory.collect()` has the engine collect what the page has dropped. Loading leaves a lot of that behind, and the
+engine would get to it some seconds into the game, in a frame that takes a tenth of a second. Call it once at the end of a
+loading screen, where nobody sees that frame. It does nothing in a browser.
+
+A host contract has the four as `memory.footprint`, `memory.footprint.gpu`, `memory.available` and `memory.available.gpu`
+([HOSTS.md](HOSTS.md)). The last depends on the graphics driver on Windows.
+
+A browser tells none of them. A page that begins with `start` of `@threert/three/start` has `budget` and `held` there
+instead: `ThreeRT.memory.budget()` gives the bytes it may plan with in all, which is an estimate, and
+`ThreeRT.memory.held()` those of its textures and buffers, which are counted
+([HOSTS.md](HOSTS.md#a-page-that-fits-every-device)). The other three calls answer null.
 
 ### App and distribution manifests
 

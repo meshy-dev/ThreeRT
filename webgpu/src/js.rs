@@ -8,6 +8,7 @@ use jsc::{Ctx, NativeResult, TypedArrayType, Value};
 use serde_json::Value as J;
 
 use crate::args;
+use crate::arguments::Arguments;
 use crate::canvas::{Canvas, Config};
 use crate::replay;
 use crate::shader::ShaderSpec;
@@ -361,6 +362,7 @@ pub fn install(c: Ctx, native: Value) {
     }
     let fns: &[(&str, F)] = &[
         ("info", info),
+        ("memoryAvailable", memory_available),
         ("preferredFormat", preferred_format),
         ("createBuffer", create_buffer),
         ("bufferDestroy", buffer_destroy),
@@ -662,6 +664,11 @@ fn info(c: Ctx, _a: &[Value]) -> NativeResult {
     Ok(c.str(&out.to_string()))
 }
 
+/// Bytes the GPU still takes before it has to move something out, or null.
+fn memory_available(c: Ctx, _a: &[Value]) -> NativeResult {
+    Ok(crate::memory::available().map_or(c.null(), |n| c.num(n as f64)))
+}
+
 /// The host target's format when it is a valid canvas format, else bgra8unorm.
 fn preferred_format(c: Ctx, _a: &[Value]) -> NativeResult {
     let f = WINDOW.with(|w| w.borrow().format());
@@ -703,7 +710,7 @@ fn create_buffer(c: Ctx, a: &[Value]) -> NativeResult {
     }
     let map = if mapped && ok { MapState::Mapped } else { MapState::Unmapped };
     let id = with(|st| {
-        let id = st.slab.insert(Res::Buffer(BufferRes { buf, size, usage, map, map_range: 0..size, map_write: mapped, map_token: 0.0, destroyed: !ok }));
+        let id = st.slab.insert(Res::Buffer(BufferRes { buf, size, usage, map, map_range: 0..size, map_write: mapped, map_token: 0.0, destroyed: !ok, arguments: Arguments::of(usage, size) }));
         st.history.forget(id);
         id
     });
@@ -905,7 +912,12 @@ fn unmap(c: Ctx, a: &[Value]) -> NativeResult {
                             continue;
                         }
                         match b.buf.slice(*off..end).get_mapped_range_mut() {
-                            Ok(mut range) => range.copy_from_slice(data),
+                            Ok(mut range) => {
+                                range.copy_from_slice(data);
+                                if let Some(known) = &b.arguments {
+                                    known.write(*off, data);
+                                }
+                            }
                             Err(e) => gpu::validation(format!("unmap: {e}")),
                         }
                     }
@@ -1438,7 +1450,7 @@ fn render_pipeline(c: Ctx, a: &[Value]) -> Result<Result<u32, String>, String> {
         let p = driver_failure_as_validation(&g.device, || spec.create_cached(&g.device, &st.slab, st.pipeline_cache.as_ref().or_else(|| g.cache())))?;
         st.stats.pipelines += 1;
         st.stats.pipeline_ns += begin.elapsed().as_nanos() as u64;
-        Ok(st.slab.insert(Res::RenderPipeline(p)))
+        Ok(st.slab.insert(Res::RenderPipeline(crate::res::RenderRes { pipeline: p, label: spec.label.as_deref().map(Into::into) })))
     }))
 }
 
@@ -1529,7 +1541,7 @@ fn get_bind_group_layout(c: Ctx, a: &[Value]) -> NativeResult {
     let (id, index) = (u(c, a, 0), u(c, a, 1));
     let r = with(|st| -> Result<u32, String> {
         let l = match st.slab.get(id) {
-            Some(Res::RenderPipeline(p)) => p.get_bind_group_layout(index),
+            Some(Res::RenderPipeline(p)) => p.pipeline.get_bind_group_layout(index),
             Some(Res::ComputePipeline(p)) => p.pipeline.get_bind_group_layout(index),
             _ => return Err(format!("invalid pipeline id {id}")),
         };

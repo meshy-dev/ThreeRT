@@ -12,6 +12,8 @@ import {
   F_Schlick,
   float,
   frameId,
+  materialClearcoatRoughness,
+  materialRoughness,
   metalness,
   mix,
   normalView,
@@ -31,14 +33,17 @@ import { flow } from "../../three-compat.ts";
 
 type Surface = T.MeshPhysicalNodeMaterial & T.MeshPhysicalMaterial;
 
+/** The least roughness that three.js draws. */
+const MIRROR = 0.045;
+
 export function packNormal(n: T.Node<"vec3">) {
   const upper = n.xy.div(n.abs().dot(vec3(1)).max(1e-8));
   const signs = vec2(n.x.greaterThanEqual(0).select(1, -1), n.y.greaterThanEqual(0).select(1, -1));
   return n.z.lessThan(0).select(upper.yx.abs().oneMinus().mul(signs), upper);
 }
 
-// r187 getRoughness clamps a flat standard surface before adding normal
-// derivatives. The scalar path has no material attachment or derivatives.
+// The roughness that the material has, though three.js draws nothing smoother than 0.045: see reflectionSurface. The scalar
+// path has no material attachment or derivatives.
 export function receiverRoughness(material: T.Material) {
   if (
     (material as T.MeshBasicMaterial).isMeshBasicMaterial ||
@@ -46,8 +51,7 @@ export function receiverRoughness(material: T.Material) {
   )
     return -1;
   const m = material as Surface;
-  const width = Math.min(m.roughness ?? 1, 1);
-  return m.isMeshStandardMaterial ? Math.max(0.045, width) : width;
+  return Math.max(0, Math.min(m.roughness ?? 1, 1));
 }
 
 /** What the shading of a surface does with the traced visibility of a light. */
@@ -131,23 +135,36 @@ export function zeroReflection(material: T.Material, object?: T.Object3D) {
 }
 
 function unitRoughness(m: Surface) {
-  return m.roughness === 1 && !m.roughnessMap && !m.roughnessNode && !m.clearcoat && !m.clearcoatNode;
+  return m.roughness === 1 && !m.roughnessMap && !m.roughnessNode && !hasCoat(m);
 }
+
+/** The environment the rays bring, if any. "unseen" if the scene has one they cannot read. */
+export type Sky = T.Texture | null | "unseen";
 
 // A scene node takes precedence over the environment texture in Three.
-export function untracedEnvironment(scene: T.Scene | null, traced: boolean) {
-  return !!scene?.environmentNode?.isNode || (!!scene?.environment && !traced);
+export function tracedSky(scene: T.Scene | null, traced: boolean): Sky {
+  if (scene?.environmentNode?.isNode) return "unseen";
+  if (!scene?.environment) return null;
+  if (!traced) return "unseen";
+  return scene.environmentIntensity > 0 ? scene.environment : null;
 }
 
-// Only standard materials take light from an environment.
-export function ownsEnvironment(material: T.Material, untracedEnvironment: boolean) {
+/** Whether a material has an environment the rays do not bring. Only standard materials take light from one. */
+export function ownsEnvironment(material: T.Material, sky: Sky) {
   const m = material as Surface;
-  return !!m.isMeshStandardMaterial && !!(m.envMap || m.envNode || untracedEnvironment);
+  return !!m.isMeshStandardMaterial && (!!m.envNode || sky === "unseen" || (!!m.envMap && m.envMap !== sky));
 }
 
-export function cameraReflection(material: T.Material, untracedEnvironment: boolean) {
+/** How strong the material has the sky of the scene, relative to the scene. 0 if its map is another one, or if either has none. */
+export function skyRatio(material: T.Material | null, scene: T.Scene | null) {
+  const { envMap, envMapIntensity } = material as Surface;
+  if (!envMap || envMap !== scene?.environment || !(scene.environmentIntensity > 0)) return 0;
+  return Math.max(envMapIntensity / scene.environmentIntensity, 0);
+}
+
+export function cameraReflection(material: T.Material, sky: Sky) {
   const m = material as Surface;
-  return !!m.isMeshStandardMaterial && !m.transparent && !ownsEnvironment(m, untracedEnvironment);
+  return !!m.isMeshStandardMaterial && !m.transparent && !ownsEnvironment(m, sky);
 }
 
 // The prepass is another render. Replaying a viewport copy, an application
@@ -184,21 +201,9 @@ function inspect(graph: T.Node, revision: number) {
   return safe;
 }
 
-// Camera reception is independent of how other rays shade this same mesh.
-export type ReflectionInput = "none" | "zero" | "scalar" | "surface" | "fallback";
-
-export function reflectionInput(
-  material: T.Material,
-  untracedEnvironment = false,
-  object?: T.Object3D
-): ReflectionInput {
-  const m = material as Surface;
-  if (!cameraReflection(m, untracedEnvironment) || m.fragmentNode) return "none";
-  if (m.contextNode && flow(m.contextNode).getOutput) return "none";
-  if (!standardVariants(m, object)) return "fallback";
-  if (unitRoughness(m)) return "zero";
-  if (!standardResponse(m)) return "fallback";
-  const mapped =
+// What a standard material reads anew at each pixel for its gloss.
+function mappedGloss(m: Surface) {
+  return (
     m.roughnessMap ||
     m.roughnessNode ||
     m.metalnessMap ||
@@ -213,8 +218,55 @@ export function reflectionInput(
     m.specularColorMap ||
     m.specularIntensityNode ||
     m.specularColorNode ||
-    m.iorNode;
-  if (!mapped) return "scalar";
+    m.iorNode
+  );
+}
+
+/** The limit of a sharp reflection. Of a rougher surface it is too blurred to be worth rays of its own. */
+export const sharpGloss = 0.4;
+
+/** A see-through surface that takes its reflection from the rays, where they have one. It says nothing about the
+ * roughness, which can change without a new shader. */
+export function reflectivePane(material: T.Material, sky: Sky) {
+  const m = material as Surface;
+  return !!m.isMeshStandardMaterial && !m.fragmentNode && !m.lightsNode && m.depthTest && m.colorWrite &&
+    (m.transmission > 0 || !!m.transmissionNode || (m.transparent && m.blending === T.NormalBlending)) &&
+    !ownsEnvironment(m, sky);
+}
+
+/** A see-through surface whose indirect light can come from the air around it. */
+export function takesAirLight(material: T.Material, sky: Sky) {
+  const m = material as Surface & T.MeshPhongMaterial & T.MeshLambertMaterial & T.MeshToonMaterial;
+  return (m.isMeshStandardMaterial || m.isMeshPhongMaterial || m.isMeshLambertMaterial || m.isMeshToonMaterial) &&
+    (m.transparent || m.transmission > 0 || !!m.transmissionNode) && !m.fragmentNode && !m.lightsNode && !ownsEnvironment(m, sky);
+}
+
+/** Whether it has sharp spots now, and whether only its pixels can tell where. */
+export function sharpPane(material: T.Material, object?: T.Object3D): "all" | "some" | undefined {
+  const m = material as Surface;
+  if (m.opacity <= 0) return;
+  const covers = m.map || m.alphaMap || m.vertexColors || m.colorNode || m.opacityNode || m.alphaTestNode || m.maskNode;
+  if ((covers || mappedGloss(m)) && standardVariants(m, object) && standardResponse(m) && repeatableInputs(m) &&
+      (!m.isNodeMaterial || coverageNodes.every(slot => !m[slot] || canRepeat(m[slot], m.version)))) {
+    if (m.roughnessMap || m.roughnessNode || m.clearcoat > 0 || m.clearcoatNode || m.roughness < sharpGloss) return "some";
+  } else if (receiverRoughness(m) < sharpGloss) return "all";
+}
+
+// Camera reception is independent of how other rays shade this same mesh.
+export type ReflectionInput = "none" | "zero" | "scalar" | "surface" | "fallback";
+
+export function reflectionInput(
+  material: T.Material,
+  sky: Sky = null,
+  object?: T.Object3D
+): ReflectionInput {
+  const m = material as Surface;
+  if (!cameraReflection(m, sky) || m.fragmentNode) return "none";
+  if (m.contextNode && flow(m.contextNode).getOutput) return "none";
+  if (!standardVariants(m, object)) return "fallback";
+  if (unitRoughness(m)) return "zero";
+  if (!standardResponse(m)) return "fallback";
+  if (!mappedGloss(m)) return "scalar";
   return repeatableInputs(m) ? "surface" : "fallback";
 }
 
@@ -271,7 +323,7 @@ export function materialAlbedo(material: T.Material): T.Node<"uvec2"> {
     specularF90,
     roughness,
   }) as unknown as T.Node<"vec3">;
-  if (m.clearcoat > 0 || m.clearcoatNode) {
+  if (hasCoat(m)) {
     const dotNV = clearcoatNormalView.dot(positionViewDirection).saturate();
     const f0 = vec3(0.04), f90 = float(1);
     const fresnel = F_Schlick({ dotVH: dotNV, f0, f90 }) as unknown as T.Node<"vec3">;
@@ -292,62 +344,75 @@ function lobes(material: T.Material) {
   const f0 = specularColorBlended as unknown as T.Node<"vec3">;
   const fresnel = f0.add(f0.oneMinus().mul(grazing));
   const base = fresnel.mul(roughness.oneMinus());
-  const m = material as Surface;
-  if (!(m.clearcoat > 0 || m.clearcoatNode)) return { base };
+  if (!hasCoat(material)) return { base };
   const edge = clearcoatNormalView.dot(positionViewDirection).saturate().oneMinus().pow(5);
   const weight = clearcoat.saturate().mul(edge.mul(0.96).add(0.04));
   return { base: base.mul(weight.oneMinus()), coat: weight.mul(clearcoatRoughness.oneMinus()) };
 }
 
-export function reflectionResponse(material: T.Material) {
-  const { base, coat } = lobes(material);
-  return coat ? base.add(coat) : base;
+/** A material with a second layer that reflects by itself. */
+export function hasCoat(material: T.Material) {
+  const m = material as Surface;
+  return m.clearcoat > 0 || !!m.clearcoatNode;
 }
 
-// Three's EnvironmentNode accumulates the base and clearcoat separately.
-// Both need the traced incident light, before Three evaluates either BRDF.
-// At thin silhouettes keep each lobe's own environment fallback.
-export function replaceRadiance(builder: T.NodeBuilder, incoming: T.Node<"vec3">, coverage?: T.Node<"float">) {
-  mapRadiance(builder, target => coverage ? mix(target, incoming, coverage) : incoming);
-}
-
-/** Change the light a gloss and a clear coat reflect. */
+/** Change the light a gloss and a clear coat reflect, before Three evaluates either BRDF. */
 export function mapRadiance(builder: T.NodeBuilder, change: (incoming: T.Node<"vec3">) => T.Node<"vec3">) {
+  for (const target of gatheredRadiance(builder)) target.assign(change(target));
+}
+
+/** What the lights and the environment add up in, for the gloss and for the clear coat of a material that has one. */
+export function gatheredRadiance(builder: T.NodeBuilder) {
   const ctx = builder.context as {
     radiance: T.Node<"vec3">;
     lightingModel?: { clearcoatRadiance?: T.Node<"vec3"> | null };
   };
-  const replace = (target: T.Node<"vec3">) => target.assign(change(target));
-  replace(ctx.radiance);
   const coat = ctx.lightingModel?.clearcoatRadiance;
-  if (coat) replace(coat);
+  return coat ? [ctx.radiance, coat] : [ctx.radiance];
 }
 
 // Every active lobe is as wide as the hemisphere.
 export function fullyRough(material: T.Material) {
-  const m = material as Surface;
   const base = roughness.equal(1);
-  return m.clearcoat > 0 || m.clearcoatNode
+  return hasCoat(material)
     ? base.and(clearcoat.lessThanEqual(0).or(clearcoatRoughness.equal(1))) : base;
 }
 
-// One incoming radiance estimate is shared by the two layers. Preserve a
-// pure lobe exactly. For a mixture use the relative peak response to guide
-// its direction and spread. Never use rounded half-floats to prove a zero.
-export function reflectionSurface(material: T.Material) {
+// Below 0.045 three.js draws every surface alike, for the sake of its environment map. At fifty metres that lobe is half a metre
+// wide. The rays follow the material: a pane of glass shows the windows across the street.
+const ownWidth = (drawn: T.Node<"float">, node: T.Node | null | undefined, material: T.Node<"float">) =>
+  drawn.sub(float(MIRROR).sub(node ? float(node as T.Node<"float">) : material).max(0)).max(0);
+
+/** Where a pixel has a clear coat, its rays are for the coat. A base about as smooth as the coat shares them, and the
+ * rougher it is, the more of its light is that of the probes: all of it from a difference of 0.2. A coat of 0.3 begins to
+ * need the probes itself. They have a single lobe for each pixel, so it shares that with its base. */
+const coated = clearcoat.greaterThan(0).and(clearcoatRoughness.lessThan(0.3));
+export const probesUnderCoat = coated.select(roughness.sub(clearcoatRoughness).div(0.2).saturate(), float(0));
+
+// How much the rays count, with the roughness of the base above it: see lobeStrength and glossLobe in guide.ts.
+const packUnderCoat = (strength: T.Node<"float">, base: T.Node<"float">) =>
+  strength.saturate().add(base.saturate().mul(62).round().add(1).mul(2));
+
+// The lobe of the rays. Two layers have one each if the base has the light of the probes instead. Otherwise they share
+// one estimate of the incoming light. Preserve a pure lobe exactly. For a mixture use the relative peak response to
+// guide its direction and spread. Never use rounded half-floats to prove a zero.
+export function reflectionSurface(material: T.Material, apart = false) {
   const { base, coat } = lobes(material);
   const peak = base.abs().r.max(base.abs().g).max(base.abs().b);
   let n = normalWorld;
-  let width: T.Node<"float"> = roughness;
-  let strength = peak;
+  const { roughnessNode, clearcoatRoughnessNode } = material as Surface;
+  let width: T.Node<"float"> = ownWidth(roughness, roughnessNode, materialRoughness);
+  let strength: T.Node<"float"> = peak.saturate();
   if (coat) {
-    strength = peak.add(coat);
-    const fraction = coat.div(strength.max(1e-8));
     const coatNormal = clearcoatNormalView.transformNormalByInverseViewMatrix(cameraViewMatrix);
+    const coatWidth = ownWidth(clearcoatRoughness, clearcoatRoughnessNode, materialClearcoatRoughness);
+    const both = peak.add(coat), part = coat.div(both.max(1e-8)), fraction = apart ? coated.select(float(1), part) : part;
     n = mix(n, coatNormal, fraction);
-    width = mix(roughness, clearcoatRoughness, fraction);
+    strength = both.saturate();
+    if (apart) strength = coated.select(packUnderCoat(peak.mul(probesUnderCoat.oneMinus()).add(coat), roughness), strength);
+    width = mix(width, coatWidth, fraction);
   }
-  return vec4(packNormal(n), width, fullyRough(material).select(float(-1), strength.saturate()));
+  return vec4(packNormal(n), width, fullyRough(material).select(float(-1), strength));
 }
 
 const maps = ["map", "roughnessMap", "metalnessMap", "normalMap", "bumpMap"] as const;
@@ -360,6 +425,7 @@ const physicalMaps = [
   "specularColorMap",
 ] as const;
 const nodes = ["colorNode", "roughnessNode", "metalnessNode", "normalNode"] as const;
+const coverageNodes = ["opacityNode", "alphaTestNode", "maskNode"] as const;
 const physicalNodes = [
   ...nodes,
   "clearcoatNode",

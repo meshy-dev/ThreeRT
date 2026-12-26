@@ -54,16 +54,24 @@ impl Index<'_> {
 /// Math.round: the nearest integer, halves towards +∞.
 #[inline]
 fn round(x: f64) -> f64 {
-    if !x.is_finite() {
+    // `floor` is a library call without SSE4.1, a cast is one instruction. There are nine of these for a triangle.
+    let r = if x.abs() < 4503599627370496. {
+        let t = x as i64 as f64;
+        if t > x { t - 1. } else { t }
+    } else if x.is_finite() {
+        x.floor()
+    } else {
         return x;
-    }
-    let r = x.floor();
+    };
     if x - r >= 0.5 { r + 1. } else { r }
 }
 
 /// ToInt32, as `|` and `<<` apply it.
 #[inline]
 fn int(x: f64) -> i32 {
+    if x.abs() < 2147483648. {
+        return x as i32;
+    }
     if !x.is_finite() {
         return 0;
     }
@@ -219,9 +227,17 @@ impl Half {
     }
 }
 
-/// hybrid-surface.ts `encodeUV`: the three corners' UV0 as half floats (or 0
-/// without a base) and the object-space tangent from `uv`, with bit 30 for a
-/// mirrored island. A record every `step` words.
+/// surface.ts `densityCode`: the root of `q` in quarters of an octave from 2^-16 on (1..127), or zero.
+#[inline]
+fn density(q: f64) -> i32 {
+    let k = (f32_bits(q * q * std::f64::consts::SQRT_2) >> 23) as i32 - 63;
+    if k > 0 && k < 128 { k } else { 0 }
+}
+
+/// surface.ts `encodeUV`: the three corners' UV0 as half floats (or 0 without a
+/// base), then in one word the object-space tangent from `uv` (octahedral), the
+/// density of UV0 along u and v, and bit 30 for a mirrored island. A record
+/// every `step` words.
 #[allow(clippy::too_many_arguments)]
 pub fn uv(p: Floats, uv: Floats, base: Option<Floats>, index: Index, count: usize, out: &mut [u32], mut at: usize, step: usize) -> Option<()> {
     let half = base.map(|_| Half::new());
@@ -234,18 +250,38 @@ pub fn uv(p: Floats, uv: Floats, base: Option<Floats>, index: Index, count: usiz
         let a = p.xyz(x)?;
         let b = sub(p.xyz(y)?, a);
         let c = sub(p.xyz(z)?, a);
-        // b.multiplyScalar(dz).addScaledVector(c, -dy).normalize().multiplyScalar(Math.sign(det))
-        let t = normalize([b[0] * dz + c[0] * -dy, b[1] * dz + c[1] * -dy, b[2] * dz + c[2] * -dy]);
+        let mut word = 0;
+        if let Some(base) = base {
+            let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            let (e, f, g) = (dot(b, b), dot(b, c), dot(c, c));
+            let n = [b[1] * c[2] - b[2] * c[1], b[2] * c[0] - b[0] * c[2], b[0] * c[1] - b[1] * c[0]];
+            let area = dot(n, n);
+            for k in 0..2 {
+                let s = base.at(x, k)?;
+                let (s1, s2) = (base.at(y, k)? - s, base.at(z, k)? - s);
+                word |= density((g * s1 * s1 - 2. * f * s1 * s2 + e * s2 * s2) / area) << (16 + 7 * k);
+            }
+        }
+        // b.multiplyScalar(dz).addScaledVector(c, -dy).multiplyScalar(Math.sign(det))
         let sign = if det.is_nan() || det == 0. { det } else { det.signum() };
-        let t = [t[0] * sign, t[1] * sign, t[2] * sign];
+        let t = [(b[0] * dz + c[0] * -dy) * sign, (b[1] * dz + c[1] * -dy) * sign, (b[2] * dz + c[2] * -dy) * sign];
+        let length = t[0].abs() + t[1].abs() + t[2].abs();
+        let length = if length == 0. || length.is_nan() { 1. } else { length };
+        let (mut ox, mut oy) = (t[0] / length, t[1] / length);
+        if t[2] < 0. {
+            let fold = 1. - oy.abs();
+            oy = (1. - ox.abs()) * if oy < 0. { -1. } else { 1. };
+            ox = fold * if ox < 0. { -1. } else { 1. };
+        }
+        word |= int(round(127. * (ox + 1.))) | int(round(127. * (oy + 1.))) << 8 | if det < 0. { 1 << 30 } else { 0 };
         for (j, &w) in [x, y, z].iter().enumerate() {
-            let word = match (base, &half) {
+            let corner = match (base, &half) {
                 (Some(base), Some(half)) => half.pair(base, w)?,
                 _ => 0,
             };
-            put(out, at + j, word)?;
+            put(out, at + j, corner)?;
         }
-        put(out, at + 3, (octet(t) | if det < 0. { 1 << 30 } else { 0 }) as u32)?;
+        put(out, at + 3, word as u32)?;
         at += step;
     }
     Some(())
@@ -264,6 +300,22 @@ mod tests {
         assert_eq!(int(f64::NAN), 0);
         assert_eq!(int(4294967295.), -1);
         assert_eq!(int(255.) << 24, -16777216);
+        assert_eq!(int(2147483648.), i32::MIN);
+        assert_eq!(int(-2147483649.), i32::MAX);
+        assert_eq!(int(-1.9), -1);
+    }
+
+    #[test]
+    fn casts_agree_with_the_library() {
+        let slow = |x: f64| { let r = x.floor(); if x - r >= 0.5 { r + 1. } else { r } };
+        let mut x = 1e-9f64;
+        while x < 1e18 {
+            for v in [x, -x, x.floor(), -x.floor(), x.floor() + 0.5, 0.5 - x.floor()] {
+                assert_eq!(round(v), slow(v), "{v}");
+                assert_eq!(int(v), v.trunc().rem_euclid(4294967296.) as u64 as u32 as i32, "{v}");
+            }
+            x *= 1.0137;
+        }
     }
 
     #[test]
@@ -276,6 +328,31 @@ mod tests {
             assert_eq!(h.half(v), Some(bits), "{v}");
         }
         assert_eq!(h.half(65505.), None);
+    }
+
+    #[test]
+    fn uv_records_match_javascript() {
+        // The triangles and words of packages/three/test/hybrid.test.ts.
+        let p = [
+            0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 0., 0., 2., 0., 0., 0., 4., 1., 1., 1., 0.25, 1., 0.5, 1., 3., -2.,
+            0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 2., 0., 0.,
+        ];
+        let st = [
+            0., 0., 1., 0., 0., 1., 0., 0., 0.5, 0., 0., -8., 0.25, 0.5, 2., 0.125, 0.75, 0.875,
+            0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0., 0., 1., 0., 0., 1.,
+        ];
+        let p = Floats { data: &p, stride: 3, offset: 0 };
+        let st = Floats { data: &st, stride: 2, offset: 0 };
+        let mut out = [0u32; 20];
+        assert!(uv(p, st, Some(st), Index::None, 15, &mut out, 0, 4).is_some());
+        assert_eq!(out, [
+            0x00000000, 0x00003c00, 0x3c000000, 0x20407ffe, 0x00000000, 0x00003800, 0xc8000000, 0x6238fe7f,
+            0x38003400, 0x30004000, 0x3b003a00, 0x1e44ef29, 0x38003800, 0x38003800, 0x38003800, 0x00007f7f,
+            0x00000000, 0x00003c00, 0x3c000000, 0x00007ffe,
+        ]);
+        // Without uv0 there is only the tangent.
+        assert!(uv(p, st, None, Index::None, 15, &mut out, 0, 4).is_some());
+        assert_eq!(out[..8], [0, 0, 0, 0x00007ffe, 0, 0, 0, 0x4000fe7f]);
     }
 
     #[test]

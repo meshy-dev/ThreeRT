@@ -5,7 +5,7 @@ A title says what it needs. A device says what it has. ThreeRT matches the two b
 Every ThreeRT client is such a device: the Android handhelds and phones, ThreeRT for iPhone, Mac and Windows. Two rules keep adaptation in this model and out of the clients:
 
 - **A client reports only what it delivers to a page.** The keys of a phone's Bluetooth keyboard count only if the client passes them to the page. No client stands in one capability for another: a desktop's keyboard is `input.text`, not `input.buttons`.
-- **A client draws no controls of its own for a title.** What the player sees comes from the title's declaration, through the scheme admission picks: the page's own touch controls (`controls: "page"`), nothing (`direct`), or the desktop page as written (`keyboard`). A title that cannot be played in a way the device has says so in the library. The device never gets a substitute controller. The idea follows PocketJS's capability contracts ([pocket-nexus/pocketjs](https://github.com/pocket-nexus/pocketjs), `contracts/spec/capabilities.ts`, `modality.ts`, `admission.ts`): a registry of ids that name behavior, never a device model; a profile per device; a requirement per title; and a list of misses instead of a bare refusal.
+- **A client draws no controls of its own for a title.** What the player sees comes from the title's declaration, through the scheme admission picks: the page's own touch controls (`controls: "page"`), nothing (`direct`), or the desktop page as written (`keyboard`). A title that cannot be played in a way the device has says so in the library. The device never gets a substitute controller. Where a host has no document, the title's own HUD is a tree of components ([docs/HUD.md](../docs/HUD.md)): the title makes it, and the host lays it out and draws it. The idea follows PocketJS's capability contracts ([pocket-nexus/pocketjs](https://github.com/pocket-nexus/pocketjs), `contracts/spec/capabilities.ts`, `modality.ts`, `admission.ts`): a registry of ids that name behavior, never a device model; a profile per device; a requirement per title; and a list of misses instead of a bare refusal.
 
 | Part | Where |
 |---|---|
@@ -15,6 +15,7 @@ Every ThreeRT client is such a device: the Android handhelds and phones, ThreeRT
 | What each title declares | `input` in the title's `threert.json` under [`catalog/games`](catalog/games), or [`catalog/sources.json`](catalog/sources.json) |
 | The same rules in the other clients | [`macos/ThreeRT/Input.swift`](../macos/ThreeRT/Input.swift) (Mac and iPhone, checked by `macos/tests/admission.swift`), [`windows/app/Input.cs`](../windows/app/Input.cs) (checked by `windows/tests`) |
 | What each client detects | [`Capabilities.java`](app/src/dev/threert/play/Capabilities.java) (Android), [`macos/ThreeRT/Controls.swift`](../macos/ThreeRT/Controls.swift) (Mac and iPhone), `Page.Capabilities` in [`windows/app/Page.cs`](../windows/app/Page.cs) |
+| The same rules in a browser | [`packages/three/src/input.ts`](../packages/three/src/input.ts), for pages that begin with `start` of `@threert/three/start` (checked by `packages/three/test/controls.test.ts`) |
 | Reference devices and the static matrix | [`catalog/devices.json`](catalog/devices.json), [`catalog/admit.ts`](catalog/admit.ts) |
 | How to adapt a title | [`.claude/skills/threert-input-adaptation`](../.claude/skills/threert-input-adaptation/SKILL.md) |
 
@@ -38,6 +39,7 @@ The other clients:
 | Client | Reports | Mode |
 |---|---|---|
 | ThreeRT for iPhone | `input.touch`; with a connected controller (`extendedGamepad`), `input.buttons` and both sticks. Not `input.text`: a keyboard's keys don't reach the page. | Touch. With a controller, **Settings › Controls**: Controller (the default, as on Android) or Touch. |
+| A browser (`@threert/three/start`) | `input.touch` with any coarse pointer; `input.pointer` and `input.text` with a mouse or trackpad, because no browser tells of a keyboard; with a controller that has been used on the page, `input.buttons` and both sticks | Touch where the main pointer is coarse, otherwise Keyboard |
 | ThreeRT for Mac and Windows | `input.pointer` and `input.text` (the window's mouse and keys reach the page); with a connected controller, `input.buttons` and both sticks | Keyboard |
 
 ## What a title declares
@@ -125,6 +127,8 @@ its controls need. A twin-stick walk needs `input.buttons`, `input.analog.left` 
 A second display and touch are optional. The independent touch scheme should offer visible controls
 when `ThreeRT.device.inputScheme` is `touch`. A phone with no controller can then play the full walk.
 Polling a controller remains possible in Touch mode. See [the project example](../docs/PROJECTS.md).
+For scenes to walk about in, `createWalkControls` of `@threert/three/controls` has all three schemes, with
+the stick for the thumb ([HOSTS.md](../docs/HOSTS.md#a-page-that-fits-every-device)).
 
 The shipped snapshot in `catalog/sources.json` uses the same `input`, `controls`, `guide` and
 `companion` declarations as the repository. Keep its `build` in sync. Android retains the profile
@@ -152,6 +156,7 @@ The second screen's touchpad, and a touch that starts where the HUD has no track
 ```sh
 node --test android/catalog/test/*.test.ts     # admission fixtures, notices, every title's input, the matrix
 node --test android/ui/*.test.ts android/tests/hit.test.ts
+node --test packages/three/test/controls.test.ts   # input.ts against the same fixtures
 bash android/tests/jvm.sh                      # Admission.java against the same fixtures
 swiftc -parse-as-library macos/ThreeRT/Input.swift macos/tests/admission.swift -o /tmp/admission && /tmp/admission
 dotnet run --project windows/tests             # Input.cs (the Windows client's workflow runs it)

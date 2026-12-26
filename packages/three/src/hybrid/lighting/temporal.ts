@@ -8,12 +8,10 @@ import { SkyHistory, skyMotionWGSL } from "./sky-motion.ts";
 import { directPlan, type FramePlan } from "../view/frame-plan.ts";
 import type { Handle, RenderGraph, Resources } from "../graph/graph.ts";
 import type { Kernel } from "../graph/shader.ts";
-import { LightRegions, regionWGSL } from "../lights/relight.ts";
 import { LightHistory } from "../lights/light-history.ts";
-import { MotionTable } from "../view/motion.ts";
+import { motionRegionWGSL, MotionTable } from "../view/motion.ts";
 import { pixelsWGSL } from "../view/pixels.ts";
 import type { SignalSources, ViewProgram, Batch } from "../view/program.ts";
-import { maskChannel } from "../view/shadow-channels.ts";
 import { shadowLightCapacity, type ViewParams } from "../view/view.ts";
 
 // Read history only from the surface visible at the reprojected point.
@@ -29,10 +27,10 @@ ${historyCoordinates}
 ${lightPlaces}
 ${skyMotionWGSL}
 ${previousPoseWGSL(deformed)}
-${regionWGSL}
+${motionRegionWGSL}
 ${adaptive ? `@group(0) var previousMask: texture_2d_array<f32>;
 ${bounce ? "@group(0) var previousDiffuse: texture_2d<f32>;" : ""}
-${classifyHistory(bounce)}` : ""}
+${classifyHistory(bounce, view.lightSlots)}` : ""}
 @group(0) var oldGuide: texture_2d<u32>;
 @group(0) var newGuide: texture_storage_2d<rgba32uint, write>;
 @group(0) var velocityOut: texture_storage_2d<rgba16float, write>;
@@ -66,15 +64,10 @@ fn reproject(@builtin(global_invocation_id) gid: vec3u) {
   var age = 1u;
   var lightAge = 1u;
   var lightPast = 0u;
-  var relit = false;
   var velocity = vec2f(0);
   let hasMotion = params.hasPreviousView != 0u && id > 0u;
   if (hasMotion) {
     let w = vec4f(unproject(px, size, z).xyz, 1.0);
-    // A light switch can affect both sides of a subpixel edge. Test its
-    // region even where the old ray guide hit a different surface.
-    let localLimit = localAge(w.xyz, 255u);
-    relit = localLimit == 1u;
     let pose = previousPose(px,w.xyz);
     let prevWorld = vec4f(dot(row.x,pose), dot(row.y,pose), dot(row.z,pose), 1.0);
     let prevClip = params.previousClipFromWorld * prevWorld;
@@ -109,13 +102,11 @@ fn reproject(@builtin(global_invocation_id) gid: vec3u) {
       if (shownId(prev) == id && dot(normal, decodeOct(attr.xy)) > 0.87 &&
           abs(dot(delta,normal)) < tolerance && length(delta) < tolerance * 10.0) {
         let previousAge = prev.w & 255u;
-        age = min(localLimit, min(previousAge + 1u, params.historyLimit));
-        ${adaptive ? `// Geometry may still match after a local lighting reset. Only trust the
-        // old budget when the lighting accumulator can use the same history.
-        if (age > 1u && all(px == sourcePixel(px/stride,size))) {
+        age = min(previousAge + 1u, frameLimit(w.xyz));
+        ${adaptive ? `if (all(px == sourcePixel(px/stride,size))) {
           ${guide ? `let lobe = resolvedLobe(surface,vec4f(decodeOct(attr.xy),row.info.y));
           let info = vec4f(row.info.x,lobe.w,row.info.zw);
-          flags = budgetFlags(q,length(velocity),info,dot(dir,lobe.xyz),select(-1.0,surface.w,surface.z >= 0.0),previousAge >= 2u);
+          flags = budgetFlags(q,length(velocity),info,dot(dir,lobe.xyz),select(-1.0,lobeStrength(surface),surface.z >= 0.0),previousAge >= 2u);
           if (!sameReflection(tag,prev.w)) { flags |= FULL_REFLECTION | SECOND_REFLECTION; }` :
           "flags = budgetFlags(q, length(velocity), row.info, dot(dir,decodeOct(attr.xy)), -1.0, previousAge >= 2u);"}
         }` : ""}
@@ -130,10 +121,7 @@ fn reproject(@builtin(global_invocation_id) gid: vec3u) {
   if (params.diffuseRays > 0u && (row.skipReflection${guide ? " || (surface.z >= 0.0 && surface.w < 0.0)" : ""})) { flags |= SKIP_REFLECTION; }` : ""}
   textureStore(lightPastOut, px, vec4u(lightPast | (lightAge << 4u)));
   textureStore(newGuide, px, vec4u(bitcast<u32>(z), pack2x16snorm(attr.xy), id | (lightAge << 24u), age${guide ? " | tag" : ""}));
-  // Zero marks a hard shading change for native reconstruction. Like age
-  // one it has no lighting history. Keep the new guide's actual age above.
-  let lightingAge = select(f32(age), 0.0, relit);
-  textureStore(velocityOut, px, vec4f(velocity, lightingAge, ${adaptive ? "f32(flags)" : "z"}));
+  textureStore(velocityOut, px, vec4f(velocity, f32(age), ${adaptive ? "f32(flags)" : "z"}));
 }
 `;
 }
@@ -163,6 +151,8 @@ export class TemporalFilter {
   private readonly current = new THREE.Quaternion();
   private readonly guides: GPUTexture[] = [];
   private readonly shadows: SignalHistory;
+  /** Which lights the shadows belong to, where every pixel has its own. */
+  private readonly lightSlots: SignalHistory;
   private readonly diffuse: SignalHistory;
   /** What the probes give to the reflections. */
   private readonly gloss: SignalHistory;
@@ -175,22 +165,21 @@ export class TemporalFilter {
   private scene?: THREE.Scene;
   private target?: THREE.RenderTarget | null;
   readonly lighting = new LightHistory();
-  readonly regions = new LightRegions();
-  /** How many regions of the frame are of moving surfaces. */
-  movingRegions = 0;
   private projectionScale = 1;
   private parity = 0;
   private frame = 0;
   private historyFrames = 0;
-  // The occlusion, and the shadow of each light in its channel.
   private readonly occlusionAge = new SignalAge();
+  // For each place among the lights with a shadow. So many of them had one in the last frame.
   private readonly shadowAges = Array.from({ length: shadowLightCapacity }, () => new SignalAge());
+  private shadowLights = 0;
   private readonly sky = new SkyHistory();
   velocity?: GPUTexture;
 
   constructor(device: GPUDevice, limit: number, accumulateLighting = true, validateColor = false, packCopies = !validateColor) {
     this.device = device;
     this.shadows = new SignalHistory(device, "visibility");
+    this.lightSlots = new SignalHistory(device, "light slots");
     this.diffuse = new SignalHistory(device, "diffuse light");
     this.gloss = new SignalHistory(device, "gloss");
     this.reflections = new ReflectionHistory(device);
@@ -214,7 +203,7 @@ export class TemporalFilter {
   }
 
   // After prepare(), the view sequence includes the current frame.
-  // A lighting cut can restart radiance without interrupting motion.
+  // Radiance can restart without interrupting motion.
   get hasPreviousView() {
     return this.frame > 1;
   }
@@ -223,23 +212,17 @@ export class TemporalFilter {
     this.frame = this.historyFrames = 0;
   }
 
-  // A light edit invalidates old radiance. Preserve the sample sequence so
-  // an animated light cannot pin a half-resolution pass to one subpixel.
-  invalidateLighting() {
-    this.historyFrames = 0;
-  }
-
   hasView(scene: THREE.Scene, camera: THREE.Camera) {
     return this.scene === scene && this.camera === camera;
   }
 
-  prepare(params: ViewParams, scene: THREE.Scene, camera: THREE.Camera, target: THREE.RenderTarget | null, lights: THREE.Light[], sceneLights?: readonly THREE.Light[], emission = false, sky?: THREE.Texture, plan = directPlan, sources: SignalSources = { diffuse: "rays", reflections: "rays" }, layers = 1) {
-    // Local light regions feed the motion guides even when a provider
-    // owns the denoised image.
-    const { regions } = this;
-    const overflow = regions.update(params,sceneLights ?? lights,this.lighting.writer,emission);
-    const cut = this.lighting.update(params, scene, lights, sceneLights, regions) || overflow;
-    this.movingRegions = this.motion.bounds.append(params);
+  prepare(params: ViewParams, scene: THREE.Scene, camera: THREE.Camera, target: THREE.RenderTarget | null, lights: THREE.Light[], sceneLights?: readonly THREE.Light[], changed = false, sky?: THREE.Texture, plan = directPlan, sources: SignalSources = { diffuse: "rays", reflections: "rays" }, lightSlots = 0) {
+    // What moves feeds the motion guides even when a provider owns the
+    // denoised image.
+    const { lighting, motion: { bounds } } = this;
+    lighting.update(params, scene, sceneLights ?? lights, lights);
+    bounds.write(params);
+    params.lightChanged = Number(changed || lighting.changed || bounds.incomplete);
     camera.getWorldPosition(this.position);
     camera.getWorldQuaternion(this.current);
     const scale = camera.projectionMatrix.elements[5]!;
@@ -248,23 +231,37 @@ export class TemporalFilter {
     // A provider that gives up has kept no light here to go on from.
     const keeps = this.keepsLight(plan);
     if (!keeps) this.releaseLight();
-    if (cut || this.scene !== scene || keeps !== this.kept) this.invalidateLighting();
+    if (keeps !== this.kept) this.historyFrames = 0;
     this.kept = keeps;
     if (this.motion.renewed || this.scene !== scene || this.camera !== camera || this.target !== target) this.reset();
     else if (Math.abs(this.rotation.dot(this.current)) < 0.94 || this.eye.distanceToSquared(this.position) > 16 ||
         Math.abs(1 - scale / this.projectionScale) > 0.18) this.reset();
+    // Shadows do not depend on how bright the sun is, and a sharp reflection follows what this frame saw.
+    if (lighting.jumped) {
+      this.diffuse.renew();
+      this.gloss.renew();
+    }
     // All of the light starts over, or only the signals that are new or made in another way.
     const { limit } = this, restarts = !this.historyFrames;
-    // A receiver can be older than its lamp's place in a channel. Cap
-    // the weight at a plain average of the frames the lamp has been here.
-    // With another number of layers, the mask of the last frame is gone.
-    this.shadows.begin(keeps ? `${layers} layers` : undefined, restarts, limit);
+    // In another layout the mask of the last frame is gone.
+    const layout = keeps ? `${lightSlots} slots` : undefined, { shadowAges, occlusionAge } = this;
+    if (this.shadows.source !== layout) for (const age of [occlusionAge, ...shadowAges]) age.source = undefined;
+    this.shadows.begin(layout, restarts, limit);
+    this.lightSlots.begin(layout, restarts, limit);
+    // A receiver can be older than the shadow of a lamp. Cap the weight at a plain average of the frames there have been.
     const share = (age: SignalAge, source?: string | number) => {
-      const frames = age.next(source === undefined ? source : `${layers}/${source}`, restarts, limit);
+      const frames = age.next(source, restarts, limit);
       return frames > limit ? 1 : frames && (frames - 1) / frames;
     };
-    for (const [i, age] of this.shadowAges.entries()) params.shadowHistory[maskChannel(i)] = share(age, lights[i]?.id);
-    params.shadowHistory[3] = share(this.occlusionAge, sources.occlusion);
+    for (let i = 0; i < Math.max(lights.length, this.shadowLights); i++) {
+      const light = lights[i], age = shadowAges[i];
+      // What stood in the way of a lamp at another place says nothing about it here. How bright it is does not matter. The
+      // sun turns all day long, so it goes on.
+      if (light && lighting.moved(light)) age.source = undefined;
+      params.shadowHistory[i] = share(age, light?.id);
+    }
+    this.shadowLights = lights.length;
+    params.occlusionHistory = share(occlusionAge, sources.occlusion);
     params.diffuseAge = this.diffuse.begin(keeps ? sources.diffuse : undefined, restarts, limit);
     // The same probes light both, so the age of the diffuse light holds for the gloss.
     this.gloss.begin(keeps ? sources.diffuse : undefined, restarts, limit);
@@ -317,9 +314,19 @@ export class TemporalFilter {
     return { velocity, last, surfaces, lightPast };
   }
 
+  /** The mask of the last frame, and the lights that it had in its `slots`. */
+  previousShadows(graph: RenderGraph, mask: Handle<GPUTexture>, slots: Handle<GPUTexture>): Resources {
+    return { previousMask: this.shadows.last(graph, mask), lastLightSlots: this.lightSlots.last(graph, slots) };
+  }
+
   /** The diffuse light of the last frame. Without any the shader does not read this. */
   previousDiffuse(graph: RenderGraph, { velocity }: Reprojection) {
     return this.diffuse.texture ? graph.import("last diffuse light", this.diffuse.texture) : velocity;
+  }
+
+  /** The gloss of the last frame, with the count of its frames. Without any the shader does not use this. */
+  previousGloss(graph: RenderGraph, { velocity }: Reprojection) {
+    return this.gloss.texture ? graph.import("last gloss", this.gloss.texture) : velocity;
   }
 
   /** For the light of this frame alone, before `accumulate` puts it into the outputs. */
@@ -336,25 +343,28 @@ export class TemporalFilter {
     });
   }
 
-  /** Blends the light of this frame in the `targets` with that of the last ones, each signal on its own. */
+  /** Blends the light of this frame in the `targets` with that of the last ones, each signal on its own. The materials can
+   * have the light of the probes apart from the reflections, in `glossOut`. */
   accumulate(graph: RenderGraph, batch: Batch, resources: Resources, { last, surfaces, velocity, lightPast }: Reprojection,
-    targets: readonly Handle<GPUTexture>[], outputs: readonly Handle<GPUTexture>[]) {
+    targets: readonly Handle<GPUTexture>[], outputs: readonly Handle<GPUTexture>[], glossOut?: Handle<GPUTexture>) {
     const { width, height } = outputs[0].resource!;
     const shared: Resources = { ...resources, velocity, lightPast, oldGuide: last };
-    this.shadows.accumulate(graph, batch.accumulateShadows!, shared, targets[0], outputs[0]);
+    const slots = resources.lightSlots as Handle<GPUTexture> | undefined, lastLightSlots = slots && this.lightSlots.last(graph, slots);
+    this.shadows.accumulate(graph, batch.accumulateShadows!, { ...shared, lastLightSlots }, targets[0], outputs[0]);
+    if (slots) this.lightSlots.keep(graph, slots);
     // The history of the diffuse light also keeps the errors of the reflections, which come first for that reason.
     const errors = graph.createTexture({ name: "reflection errors", width, height, format: "r32uint" });
-    const gloss = batch.accumulateGloss && graph.createTexture({ name: "gloss", width, height, format: "rgba16float" });
+    const gloss = batch.accumulateGloss && (glossOut ?? graph.createTexture({ name: "gloss", width, height, format: "rgba16float" }));
     if (gloss) this.gloss.accumulate(graph, batch.accumulateGloss!, shared, targets[1], gloss);
     if (batch.accumulateReflections) this.reflections.record(graph, batch, {
       ...shared, diffuseIn: targets[1], specularIn: targets[2], glossIn: gloss, reflectionErrorOut: errors,
       previousDiffuse: this.diffuse.last(graph, outputs[1]),
     }, surfaces, outputs[2]);
     if (batch.accumulateDiffuse)
-      this.diffuse.accumulate(graph, batch.accumulateDiffuse, { ...shared, reflectionError: errors }, targets[1], outputs[1]);
+      this.diffuse.accumulate(graph, batch.accumulateDiffuse, { ...shared, reflectionError: errors, glossIn: gloss }, targets[1], outputs[1]);
   }
 
-  private get signals(): SignalHistory[] { return [this.shadows, this.diffuse, this.gloss, this.reflections]; }
+  private get signals(): SignalHistory[] { return [this.shadows, this.lightSlots, this.diffuse, this.gloss, this.reflections]; }
 
   private releaseLight() {
     this.noisy?.destroy();

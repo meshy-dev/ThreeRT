@@ -53,13 +53,16 @@ fn rtMapId(m: Material, slot: u32) -> f32 {
   return properties[u32(m.spill.w)].mp[(slot-8u)/4u][slot%4u];
 }
 fn msample(m: Material, hit: MatIn, slot: u32, coords: vec2f, density: f32) -> vec4f {
-  return mapAt(rtMapId(m,slot), vec2f(coords.x, 1.0-coords.y), false);
+  return mapLevel(rtMapId(m,slot), vec2f(coords.x, 1.0-coords.y), false, 0.0);
 }
 fn msample_color(m: Material, hit: MatIn, slot: u32, coords: vec2f, density: f32) -> vec4f {
   return msample(m, hit, slot, coords, density);
 }
 fn msample_level(m: Material, hit: MatIn, slot: u32, coords: vec2f, level: f32) -> vec4f {
   return mapLevel(rtMapId(m,slot), vec2f(coords.x,1.0-coords.y), false, level);
+}
+fn msample_grad(m: Material, slot: u32, coords: vec2f, pixel: mat2x2f) -> vec4f {
+  return mapGrad(rtMapId(m,slot), vec2f(coords.x,1.0-coords.y), false, pixel, vec2f(0));
 }
 fn msample_cube(m: Material, slot: u32, direction: vec3f, level: f32) -> vec4f {
   return cubeAt(rtMapId(m,slot), direction, level);
@@ -72,8 +75,21 @@ fn vertex_color(i: MatIn) -> vec3f { return i.custom.xyz; }
 var<private> rayModel: mat4x3f;
 var<private> rayFront: bool;
 var<private> rayInverse: mat4x3f;
+// The mesh's own normal between the vertices, before it is turned to the ray (unpack() has it 511 long).
+var<private> rayNormal: vec3f;
+// Decals and coverage read other surfaces in between.
+struct HitState { model: mat4x3f, inverse: mat4x3f, normal: vec3f, front: bool, pixel: mat2x3f, uv: mat2x2f }
+fn hitState() -> HitState { return HitState(rayModel,rayInverse,rayNormal,rayFront,rayPixel,uvPixel); }
+fn restoreHit(s: HitState) {
+  rayModel = s.model;
+  rayInverse = s.inverse;
+  rayNormal = s.normal;
+  rayFront = s.front;
+  rayPixel = s.pixel;
+  uvPixel = s.uv;
+}
 fn object_local_position(i: MatIn) -> vec3f { return rayInverse * vec4f(i.wp,1); }
-fn object_local_normal(i: MatIn) -> vec3f { return normalize((transpose(rayModel) * i.n).xyz); }
+fn object_local_normal(i: MatIn) -> vec3f { return rayNormal / 511.0; }
 fn affine(x: mat4x3f) -> mat4x4f {
   return mat4x4f(vec4f(x[0],0), vec4f(x[1],0), vec4f(x[2],0), vec4f(x[3],1));
 }
@@ -128,6 +144,7 @@ fn standardSurface(i: MatIn, row: MaterialRow, m: Material) -> HitMaterial {
 struct ShadedHit { input: MatIn, row: MaterialRow, uv: vec2f }
 
 fn readSurface(hit: ResolvedHit, b: vec2f, p: vec3f, d: vec3f, depth: u32) -> ShadedHit {
+  uvPixel = mat2x2f();
   var row = hit.row;
   var primitive = hit.triangle;${particles ? readParticle + /* wgsl */ `
   if (row.inputs.x < 0.0) { primitive = hit.triangle % u32(row.inputs.z); }` : ""}
@@ -135,6 +152,7 @@ fn readSurface(hit: ResolvedHit, b: vec2f, p: vec3f, d: vec3f, depth: u32) -> Sh
   let record = hit.copyOffset + primitive;
   let tri = triangles[u32(row.geometry.x) + record];
   let interpolated = unpack(tri.x) * (1.0-b.x-b.y) + unpack(tri.y)*b.x + unpack(tri.z)*b.y;
+  rayNormal = interpolated;
   let frame = transpose(rayInverse);
   let ng = oriented((frame * unpack(tri.w)).xyz, d);
   let n = select(oriented((frame * interpolated).xyz, d), ng, row.geometry.y > 0.5 && row.optics.z >= 0.0);
@@ -182,12 +200,22 @@ fn readSurface(hit: ResolvedHit, b: vec2f, p: vec3f, d: vec3f, depth: u32) -> Sh
     let attr = corners[corner];
     let st = unpack2x16float(attr.x) * (1.0-b.x-b.y) + unpack2x16float(attr.y)*b.x + unpack2x16float(attr.z)*b.y;
     i.uv = vec2f(st.x,1.0-st.y);
-    let t = rayModel * vec4f(unpack(attr.w),0);
+    // The record has the direction of u in object space as an octahedron, and which way v goes from there.
+    let oct = vec2f((vec2u(attr.w) >> vec2u(0,8)) & vec2u(255)) / 127.0 - 1.0;
+    let fold = max(abs(oct.x)+abs(oct.y)-1.0, 0.0);
+    let along = normalize(vec3f(oct - select(vec2f(-fold),vec2f(fold),oct >= vec2f(0)), 1.0-abs(oct.x)-abs(oct.y)));
+    let t = rayModel * vec4f(along,0);
     let orth = t - n * dot(n,t);
     let det = dot(cross(rayModel[0],rayModel[1]),rayModel[2]);
     let signUv = select(1.0,-1.0,(attr.w & 0x40000000u) != 0u);
     i.t = select(basis(n)[0], normalize(orth), dot(orth,orth) > 1e-12);
     i.b = cross(n,i.t) * signUv * sign(det);
+    // The pixel lies on the surface where the ray takes it, longer at a flat angle. (An edge-on one has an end.)
+    let slide = d / min(dot(d,ng),-0.02);
+    let axes = mat2x3f(along, cross(normalize(unpack(tri.w)),along)*signUv);
+    let density = uvDensity(attr.w);
+    uvPixel = mat2x2f((rayInverse*vec4f(rayPixel[0] - slide*dot(ng,rayPixel[0]),0))*axes*density,
+      (rayInverse*vec4f(rayPixel[1] - slide*dot(ng,rayPixel[1]),0))*axes*density);
   }` : ""}
   let coords = select(vec2f(0), vec2f(i.uv.x,1.0-i.uv.y), row.optics.x >= 0.0);
   return ShadedHit(i,row,coords);

@@ -4,5 +4,5 @@
     "lib": ["ES2023"],
     "types": ["node"]
   },
-  "include": ["threert.ts", "src/*.ts", "test/*.ts", "../ios/build.ts"]
+  "include": ["threert.ts", "src/*.ts", "test/*.ts", "../ios/build.ts", "../hosts/browser/pocketjs-web.d.ts"]
 }

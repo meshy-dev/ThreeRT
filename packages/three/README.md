@@ -19,6 +19,9 @@ npm install three @threert/three
 | `@threert/three/path` | Path tracing: `PathTracedRenderer` takes the place of `THREE.WebGLRenderer`, and ThreeRT draws every pixel. `@threert/three` exports the same. |
 | `@threert/three/tsl` | The same renderer with three.js node materials (TSL) compiled. |
 | `@threert/three/hybrid` | Hybrid ray tracing: `enableHybridRayTracing(renderer)` keeps three.js's own `WebGPURenderer` drawing the image and adds ray-traced lighting. |
+| `@threert/three/virtual` | [Virtual geometry](#virtual-geometry): meshes of any size, streamed so that no error on the screen exceeds a pixel. |
+| `@threert/three/start` | `start()` gives a page the finest of its versions that the device has the memory for, in ThreeRT and in browsers, phones included. [A page that fits every device](../../docs/HOSTS.md#a-page-that-fits-every-device). |
+| `@threert/three/controls` | `createWalkControls()`: walking about in a scene by keys and mouse, controller or two thumbs, read in the same way whichever it is. The stick for the thumb shows where `ThreeRT.device.inputScheme` is `touch`. |
 
 For full path tracing, use `PathTracedRenderer` and `PathTracedRendererParameters` from `@threert/three/path`. The renderer exposes `isPathTracedRenderer`. For hybrid lighting, keep your `WebGPURenderer` and check the handle returned by `enableHybridRayTracing` (`stats.active` after a draw).
 
@@ -75,7 +78,7 @@ Shadows, ambient occlusion and indirect light have shaders and passes of their o
 
 With hardware reflections and a diverse, texture-heavy mix of node programs, the indirect phase can batch secondary hits by material before shading. Compare `materialBinning: true` and `false` on the target GPU. The scratch budget `materialBinBudgetMiB` defaults to 64 per pass. The pass reuses one tile of storage and keeps sample counts unchanged. Check `hybrid.stats.materialBinning`, `materialBinningReason`, `materialBinBytes` and `materialBinTiles` for the selected path and its cost.
 
-With traced shadow lights, the depth and color draws use the same effective shadow state. Changing `renderer.shadowMap.enabled` still controls raster shadows on transparent receivers and lights outside the ray mask. A lighting context that used this setting rebuilds on a change. The pass restores the application's settings even if a draw throws.
+With traced shadow lights, the depth and color draws use the same effective shadow state. Changing `renderer.shadowMap.enabled` still controls raster shadows on receivers without traced ones, such as transparent surfaces. A lighting context that used this setting rebuilds on a change. The pass restores the application's settings even if a draw throws.
 
 `normalBias` sets the minimum ray origin offset in world units (default 0.002). For a receiver reconstructed from the raster depth buffer, the pass also estimates the depth uncertainty along the geometric normal. It uses the larger of the minimum and that estimate, limiting the estimate to half a pixel at the receiver. Secondary hits use the configured offset alone. Setting `normalBias` to zero disables both offsets. To inspect stability at different near planes, run `node tools/check-hybrid-relight.ts` with a native Hybrid build. The range scene checks direct shadows and sky light on flat and tilted surfaces 6 to 348 units away.
 
@@ -87,7 +90,7 @@ Use `rayScale` for the common ray resolution. To retain full-resolution reflecti
 
 Set `raySampling: "adaptive"` to let the temporal filter choose per-receiver shadow, AO, diffuse and reflection sample counts up to the configured limits. The default `"sobol"` always uses the configured counts. Check `stats.raySampling` for the effective mode. If another denoiser owns the lighting history, adaptive falls back to Sobol. For diagnostics only, opt into `samplingCounters: true` and call `await hybrid.readSamplingCounters()` after an active draw. This reads the scheduled budgets. `readReflectionCounters()` with `reflectionCounters: true` counts actual first-segment queries separately.
 
-Temporal reflection filtering tracks an independent history by default on supported devices. Use `reflectionDenoising: false` for a shared-history comparison. Call `await hybrid.readReflectionDebug("variance")` after a draw to inspect the result. See [diagnostic views, memory and profiling](../../webgpu/HYBRID.md#reflection-filtering-and-diagnostics).
+Noisy glossy reflections are smoothed in the picture by default. Use `reflectionDenoising: false` to see them with their history alone. Call `await hybrid.readReflectionDebug("variance")` after a draw to inspect the result. See [diagnostic views, memory and profiling](../../webgpu/HYBRID.md#reflection-filtering-and-diagnostics).
 
 Indirect rays share light through a world-space cache whenever the pass keeps a lighting history. Check `stats.radianceCache` and `stats.radianceCacheReason` for availability. See [how it works and its counters](../../webgpu/HYBRID.md#world-radiance-cache).
 
@@ -110,6 +113,41 @@ Opt into `enableHybridRayTracing(renderer, { prewarm:true })` to prepare eligibl
 Use `light.castShadow`, `mesh.castShadow` and `mesh.receiveShadow` as in three.js. Check `hybrid.available` and `hybrid.stats` for the actual render size, traced geometry and reconstruction provider. Use `hybrid.resetHistory()` on cuts. `reflectionMode` defaults to `"hardware"`. `"screen-first"` attempts a screen intersection before the hardware query. `"hit-reuse"` keeps the hardware intersection and tries to reuse previous color for the hit. Both require hardware ray queries and a valid previous image to skip work. For explicit HDR targets and custom compositors use `createHybridPass` directly. See [presets and supported geometry](https://github.com/meshy-dev/ThreeRT/blob/main/webgpu/HYBRID.md).
 
 If a custom presentation node throws while ThreeRT inspects its inputs, the handle returned by `enableHybridRayTracing` exposes the stage and a short error in `hybrid.viewFailure`. The next presentation clears that message before inspecting the graph again. With diagnostics enabled, inspect `hybrid.diagnostics.draws[].issues[].needs` for light and material binding failures. A transient exception in a registered light or a material's light selection is retried on the next scene gather.
+
+## Virtual geometry
+
+`@threert/three/virtual` draws scenes that do not fit in memory. A mesh is cut into clusters of at most 64 triangles offline, and simplified group by group into a graph whose every cut is watertight. At run time three.js r188's `MeshletDrawingPipeline` picks the clusters of each frame on the GPU, and a store keeps in a pool of fixed size what the camera can resolve, now and where it will be shortly. There are no levels of detail to make and none to see changing.
+
+```ts
+// When the assets are built (Node, or a worker):
+import { buildVirtualMesh, ready } from "@threert/three/virtual/build";
+await ready;
+const { record, bytes } = buildVirtualMesh({ position, normal, uv, surf, paint, index }, { name: "hall" });
+
+// In the page:
+import { VirtualStore, VirtualBatch } from "@threert/three/virtual";
+const store = new VirtualStore(renderer, { memoryMiB: 1024 });
+renderer.drawingPipeline = store.pipeline;
+
+const mesh = new THREE.Mesh(store.geometry(record, read, proxy), material); // read(offset, bytes): a range of the file
+store.add(mesh);
+await store.ready(mesh.geometry); // its coarsest step is there: the rest comes while it is on the screen
+scene.add(mesh);
+
+store.update(camera, height, dt); // once a frame, before the scene is drawn; height in pixels that are drawn
+```
+
+- **The file** holds a mesh as steps from coarse to fine, and any number of them from the start is the whole mesh. Refining reads and uploads only the steps that are new, and giving up detail reads nothing: the store forgets the end of the mesh.
+- **Memory** never grows. Where the pool cannot hold the detail that a view asks for, what is beside the picture gets coarser first (`beside`, up to 6 times), and only then every target by one factor (`stats.pressure`): the picture is a little softer, and nothing is missing.
+- **After a leap** the store reads and unpacks first what the picture lacks most, and lets go of what was on its way for the old place. Whoever gives a distance of their own with `nearest` multiplies it by `store.away(center, radius)`, so that it counts for less beside the picture too.
+- **Leaves, grass, wires** and other crowds of small things have no surface to simplify. With `aggregate` the builder thins them out and enlarges those that stay, so that a tree keeps its density. Nobody sees that each leaf is a few pixels off: `store.geometry(record, read, proxy, { errorScale: 0.4 })` has the errors of a crown count for less, and draws about a third of the triangles.
+- **Materials** are told apart by the two vertex colours `surf` and `paint`. A line between two materials stays where it is until it is thinner than the error, and no material spreads.
+- **`VirtualBatch`** draws thousands of meshes with places of their own as a handful of objects. `batch.place(geometry, matrix)` gives a part that `store.add` takes as it would a mesh.
+- **No late frames.** Meshes of about one size share a draw, and a new or outgrown draw compiles its material on the way. `batch.warm(clusterCounts)` makes the draws of the sizes to come while the scene is loading, and `material.userData.threeRTRoom = clusters => count` says how many instances each needs room for. Keep the `count` of an `InstancedMesh` as it is, with zero matrices in free places: one more moves the rows of all objects behind it. `store.budgetMs` and `store.uploadMiB` bound what a frame takes in, and may be larger while a picture waits. An ordinary mesh is cut into clusters when it first comes into the picture, which takes a laptop some four milliseconds for each thousand triangles: give those that a page adds on the way `userData.threeRTMeshlets = false`, and they are drawn as three.js draws them without this pipeline.
+- **`store.replaces(a, b)`** says whether one mesh can take the place of another without a loss, as a district for its streets. A hidden mesh asks for the detail of the distance that `add(mesh, nearest)` gives.
+- **People and other things that change their shape** are a row of poses, each a virtual mesh of its own. `material.userData.threeRTMorph = read => ({ now, before })` returns two offsets of a vertex in TSL, to where it is in this frame and to where it was in the last, so that one pose leads into the next and the motion of the picture is right. `read(name)` gives an attribute of the vertex or of the instance. Keep the offsets small against a cluster: its bounds stay those of the pose.
+- **To show the clusters**, a material of a virtual mesh with `userData.threeRTDrawn = true` can read `drawnTriangle` and `drawnInstance` in TSL: the number of a pixel's triangle in the pool (a cluster is 64 of them), and that of the copy.
+- **Rays** meet `proxy`, an ordinary small mesh, usually a cut (`cutMesh`). `hybrid.proxyTolerance` is how far it may be off from what is drawn, and `hybrid.reserveTriangles` makes room for as many as there will be at once. Where other meshes stand for one to rays (`userData.threeRTTraced = false`), `userData.threeRTRayStart` is how many metres its own rays pass first: foliage needs that, or the few large leaves that rays meet take the light from the small ones that are drawn. What rays alone meet (`"only"`, on a layer the camera does not see) can come in without a stall: with `"soon"` its triangles are packed and its acceleration structure is built, and no ray meets it. Bring in a few tens of thousands of triangles a frame that way, and turn all that belong together to `"only"` at once, in the frame in which what they replace is hidden.
 
 ## Usage
 

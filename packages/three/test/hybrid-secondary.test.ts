@@ -358,7 +358,8 @@ test("secondary maps share samplers and refresh their bindings on filter-only ed
     return Object.keys(found).filter(name=>name.startsWith("filter")).map(name=>found[name]);
   }
   const [first,second] = gather();
-  assert.deepEqual(first,{magFilter:"nearest",minFilter:"nearest",mipmapFilter:"linear"});
+  const clamped = {addressModeU:"clamp-to-edge",addressModeV:"clamp-to-edge",maxAnisotropy:1};
+  assert.deepEqual(first,{magFilter:"nearest",minFilter:"nearest",mipmapFilter:"linear",...clamped});
   assert.equal(first,second);
   const version = maps.version;
   assert.equal(gather()[0],first);
@@ -366,10 +367,19 @@ test("secondary maps share samplers and refresh their bindings on filter-only ed
   b.minFilter = T.LinearMipmapNearestFilter;
   const [same,changed] = gather();
   assert.equal(same,first);
-  assert.deepEqual(changed,{magFilter:"nearest",minFilter:"linear",mipmapFilter:"nearest"});
+  assert.deepEqual(changed,{magFilter:"nearest",minFilter:"linear",mipmapFilter:"nearest",...clamped});
   assert.ok(maps.version>version);
   b.minFilter = a.minFilter;
   assert.equal(gather()[1],first);
+  // The sampler repeats a map across its edge, and reads more of it at a flat angle. Only one that filters all its levels can.
+  b.wrapS = T.RepeatWrapping;
+  b.wrapT = T.MirroredRepeatWrapping;
+  b.anisotropy = 8;
+  assert.deepEqual(gather()[1],{...first,addressModeU:"repeat",addressModeV:"mirror-repeat"});
+  b.magFilter = T.LinearFilter;
+  b.minFilter = T.LinearMipmapLinearFilter;
+  assert.deepEqual(gather()[1],{magFilter:"linear",minFilter:"linear",mipmapFilter:"linear",
+    addressModeU:"repeat",addressModeV:"mirror-repeat",maxAnisotropy:8});
 
   // Cubes share a sampler. Fields consume one each. The last map slot
   // holds the overflow array, whose sampler is shared with the cubes.

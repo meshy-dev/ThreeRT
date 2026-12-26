@@ -31,7 +31,7 @@
 pub(crate) mod cache;
 
 use crate::fmt;
-use crate::res::Slab;
+use crate::res::{BufferRes, Slab};
 
 pub const NONE: u32 = u32::MAX;
 /// The words of one color attachment in `BEGIN_RENDER_PASS`.
@@ -141,6 +141,11 @@ pub trait Hooks {
 pub struct Counts {
     pub passes: u32,
     pub draws: u32,
+    /// Vertices the draws ask for, of all instances. Indirect draws keep theirs to the GPU.
+    pub vertices: u64,
+    pub indirect: u32,
+    /// Pipelines set: draws that share one count once.
+    pub states: u32,
     pub commands: u32,
     pub bundle_draws: u32,
     pub cached_draws: u32,
@@ -157,6 +162,13 @@ fn buffer_slice<'s>(slab: &'s Slab, id: u32, off: u32, size: u32) -> Result<wgpu
         return Err(format!("buffer range [{off}, {end}) is empty or outside buffer {id} of size {}", b.size));
     }
     Ok(b.buf.slice(off..end))
+}
+
+/// A buffer that the GPU writes to with a command of the encoder.
+fn overwritten(slab: &Slab, id: u32) -> Result<&BufferRes, String> {
+    let b = slab.buffer(id)?;
+    b.arguments.iter().for_each(|known| known.forget());
+    Ok(b)
 }
 
 fn tex_info<'s>(slab: &'s Slab, r: &mut Reader) -> Result<wgpu::TexelCopyTextureInfo<'s>, String> {
@@ -223,7 +235,7 @@ pub(crate) fn encode_stream(
                 let so = r.u()? as u64;
                 let id = r.u()?;
                 hooks.buffer_written(id);
-                let dst = slab.buffer(id)?;
+                let dst = overwritten(slab, id)?;
                 let d_o = r.u()? as u64;
                 let size = r.u()? as u64;
                 enc.copy_buffer_to_buffer(&src.buf, so, &dst.buf, d_o, size);
@@ -237,7 +249,7 @@ pub(crate) fn encode_stream(
                 let t = tex_info(slab, &mut r)?;
                 let id = r.u()?;
                 hooks.buffer_written(id);
-                let b = buf_info(slab, id, &mut r)?;
+                let b = { overwritten(slab, id)?; buf_info(slab, id, &mut r)? };
                 enc.copy_texture_to_buffer(t, b, extent(&mut r)?);
             }
             op::COPY_T2T => {
@@ -248,7 +260,7 @@ pub(crate) fn encode_stream(
             op::CLEAR_BUFFER => {
                 let id = r.u()?;
                 hooks.buffer_written(id);
-                let b = slab.buffer(id)?;
+                let b = overwritten(slab, id)?;
                 let off = r.u()? as u64;
                 let size = r.opt()?.map(|s| s as u64);
                 enc.clear_buffer(&b.buf, off, size);
@@ -259,7 +271,7 @@ pub(crate) fn encode_stream(
                 let count = r.u()?;
                 let id = r.u()?;
                 hooks.buffer_written(id);
-                let b = slab.buffer(id)?;
+                let b = overwritten(slab, id)?;
                 let off = r.u()? as u64;
                 let end = first.checked_add(count).ok_or("query range overflows")?;
                 enc.resolve_query_set(&q.set, first..end, &b.buf, off);
@@ -284,6 +296,7 @@ fn depth_ops<V>(load: u32, store: u32, clear: V) -> Option<wgpu::Operations<V>> 
 struct DrawStats {
     draws: u32,
     vertices: u64,
+    states: u32,
     indirect: u32,
 }
 
@@ -291,6 +304,7 @@ impl DrawStats {
     fn add(&mut self, other: Self) {
         self.draws = self.draws.saturating_add(other.draws);
         self.vertices = self.vertices.saturating_add(other.vertices);
+        self.states = self.states.saturating_add(other.states);
         self.indirect = self.indirect.saturating_add(other.indirect);
     }
 }
@@ -311,23 +325,29 @@ pub(crate) fn bundle(
     let mut r = Reader::new(words);
     let mut stats = DrawStats::default();
     while !r.done() {
-        draw_command(r.u()?, &mut encoder, slab, &mut r, &mut stats)?;
+        draw_command(r.u()?, &mut encoder, slab, &mut r, &mut stats, None)?;
     }
     let raw = encoder.finish(&wgpu::RenderBundleDescriptor { label });
     Ok(Bundle { raw, stats })
 }
 
 // Use one decoder for shared pass and bundle commands, including signed base
-// vertices, dynamic offsets and the exact buffer ranges.
+// vertices, dynamic offsets and the exact buffer ranges. `indices`: how many the
+// index buffer of a pass has. A bundle has none: its indirect draws read their
+// arguments each time it is executed.
 fn draw_command<'a>(
     op: u32,
     pass: &mut impl wgpu::util::RenderEncoder<'a>,
     slab: &Slab,
     r: &mut Reader,
     stats: &mut DrawStats,
+    indices: Option<&mut u64>,
 ) -> Result<(), String> {
     match op {
-        op::SET_PIPELINE => pass.set_pipeline(slab.render_pipeline(r.u()?)?),
+        op::SET_PIPELINE => {
+            stats.states += 1;
+            pass.set_pipeline(slab.render_pipeline(r.u()?)?)
+        }
         op::SET_BIND_GROUP => {
             let index = r.u()?;
             let id = r.u()?;
@@ -350,7 +370,11 @@ fn draw_command<'a>(
             let f = if r.u()? == 1 { wgpu::IndexFormat::Uint32 } else { wgpu::IndexFormat::Uint16 };
             let (off, size) = (r.u()?, r.u()?);
             if size != 0 {
-                pass.set_index_buffer(buffer_slice(slab, id, off, size)?, f);
+                let slice = buffer_slice(slab, id, off, size)?;
+                if let Some(indices) = indices {
+                    *indices = slice.size() / f.byte_size() as u64;
+                }
+                pass.set_index_buffer(slice, f);
             }
         }
         op::DRAW => {
@@ -372,10 +396,23 @@ fn draw_command<'a>(
             pass.draw_indirect(&b.buf, r.u()? as u64);
         }
         op::DRAW_INDEXED_INDIRECT => {
-            stats.indirect += 1;
             let b = slab.buffer(r.u()?)?;
+            let offset = r.u()?;
             stats.draws += 1;
-            pass.draw_indexed_indirect(&b.buf, r.u()? as u64);
+            // Numbers the page wrote itself (arguments.rs). Out of range they would be an error here, and draw nothing
+            // there. More instances than one may be out of a range that is not known here.
+            let known = indices.zip(b.arguments.as_ref().and_then(|a| a.read::<5>(offset)));
+            match known {
+                Some((_, [0, ..] | [_, 0, ..])) => {}
+                Some((indices, [count, 1, first, base, 0])) if first as u64 + count as u64 <= *indices => {
+                    stats.vertices = stats.vertices.saturating_add(count as u64);
+                    pass.draw_indexed(first..first + count, base as i32, 0..1);
+                }
+                _ => {
+                    stats.indirect += 1;
+                    pass.draw_indexed_indirect(&b.buf, offset as u64);
+                }
+            }
         }
         o => return Err(format!("command {o} is not a render command")),
     }
@@ -468,8 +505,16 @@ fn render_pass(
     let initial_draws = counts.draws;
     let mut draws = DrawStats::default();
     let mut start = None;
+    let mut indices = 0;
     loop {
         let code = r.u()?;
+        if let Some(p) = profile.as_mut().filter(|p| code == op::SET_PIPELINE && p.labels.len() < 8) {
+            // A look ahead: a pass drawn from the cache is not read any further.
+            let label = r.w.get(r.pos).and_then(|&id| slab.render_resource(id).ok()?.label.clone());
+            if let Some(label) = label.filter(|l| p.labels.last().is_none_or(|last| **last != **l)) {
+                p.labels.push(label.chars().take(80).collect());
+            }
+        }
         if let Some((device, cache_ref)) = &mut cache {
             match code {
                 op::SET_VIEWPORT | op::SET_SCISSOR if start.is_none() => {}
@@ -497,6 +542,9 @@ fn render_pass(
                     cache.observe(layout, &r.w[offset..r.pos], draws.draws, counts.commands - commands - 1);
                 }
                 counts.draws = counts.draws.saturating_add(draws.draws);
+                counts.vertices = counts.vertices.saturating_add(draws.vertices);
+                counts.indirect = counts.indirect.saturating_add(draws.indirect);
+                counts.states = counts.states.saturating_add(draws.states);
                 if let Some(mut p) = profile {
                     p.vertices = p.vertices.saturating_add(draws.vertices);
                     p.indirect = p.indirect.saturating_add(draws.indirect);
@@ -543,7 +591,7 @@ fn render_pass(
             op::SET_STENCIL_REF => pass.set_stencil_reference(r.u()?),
             op::BEGIN_OCCLUSION => pass.begin_occlusion_query(r.u()?),
             op::END_OCCLUSION => pass.end_occlusion_query(),
-            o => draw_command(o, &mut pass, slab, r, &mut draws)?,
+            o => draw_command(o, &mut pass, slab, r, &mut draws, Some(&mut indices))?,
         }
     }
 }

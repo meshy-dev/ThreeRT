@@ -187,9 +187,25 @@ async function main() {
     beside.pass.dispose();
   }
 
+  // Beyond the last probes of a view stands no other. An even light is even up to all four edges.
+  {
+    const open = new T.Scene();
+    open.environment = sky;
+    open.environmentIntensity = 0.5;
+    open.add(new T.Mesh(new T.PlaneGeometry(200, 200), new T.MeshStandardMaterial({ color: 0xffffff, roughness: 1 })));
+    const even = setup(open, { shadows: false, diffuseSamples: 8, reflectionSamples: 8 });
+    await even.draw(above, 24);
+    const middle = await read([0.4, 0.4, 0.6, 0.6]);
+    for (const [name, edge] of Object.entries<Box>({ left: [0, 0, 0.05, 1], right: [0.95, 0, 1, 1], top: [0, 0, 1, 0.05], bottom: [0, 0.95, 1, 1] })) {
+      near("at the " + name + " edge", await read(edge), middle, 0.01);
+    }
+    even.pass.dispose();
+  }
+
   // A thin wall keeps the next room dark.
   const rooms = new T.Scene();
-  const white = new T.MeshStandardMaterial({ color: 0xffffff, roughness: 1, side: T.DoubleSide });
+  // Walls that take nothing away would add up the least leak for ever.
+  const white = new T.MeshStandardMaterial({ color: new T.Color(0.8, 0.8, 0.8), roughness: 1, side: T.DoubleSide });
   const block = (w: number, h: number, d: number, x: number, y: number, z: number) => {
     const mesh = new T.Mesh(new T.BoxGeometry(w, h, d), white);
     mesh.position.set(x, y, z);
@@ -222,7 +238,7 @@ async function main() {
     dark += mean(await read(all)) / 4;
   }
   console.log("probes rooms", bright.toFixed(4), dark.toFixed(6), (100 * dark / bright).toFixed(2) + "%");
-  check(bright > 0.1 && dark < 0.03 * bright, "light passed through a wall");
+  check(bright > 0.1 && dark < 0.015 * bright, "light passed through a wall");
   leak.pass.dispose();
 
   // Nor does the sky enter a closed room, however its walls lie to the grids.
@@ -252,6 +268,73 @@ async function main() {
     sealed.pass.dispose();
   }
 
+  // Probes stand many pixels apart, and blur the light of what is narrower. Short rays shade that, and only that: slits
+  // that the probes see already do not get darker. An occlusion map stands for creases that the mesh does not have.
+  target.setSize(256, 256);
+  for (const width of [0.1, 0.4]) {
+    const slits = new T.Scene(), paint = new T.MeshStandardMaterial({ color: 0x909090, roughness: 1 });
+    slits.environment = sky;
+    const ground = new T.Mesh(new T.PlaneGeometry(40, 40), paint);
+    ground.rotation.x = -Math.PI / 2;
+    slits.add(ground);
+    for (let i = -20; i <= 20; i++) {
+      const fin = new T.Mesh(new T.BoxGeometry(width, 2 * width, 12), paint);
+      fin.position.set(2 * width * i, width, 0);
+      slits.add(fin);
+    }
+    const over = new T.PerspectiveCamera(30, 1, 0.1, 60);
+    over.position.set(0, 7, 0.001);
+    over.lookAt(0, 0, 0);
+    // The ground in the middle of the slit beside the camera.
+    const middle = 0.5 + width / (14 * Math.tan(Math.PI / 12)), wide = 1.5 / 256;
+    const bottom: Box = [middle - wide, 0.15, middle + wide, 0.85];
+    const truth = mean(await reference(slits, over, bottom));
+    const share = async (settings: HybridOptions) => {
+      const view = setup(slits, { shadows: false, ...settings });
+      await view.draw(over, 60);
+      check(view.pass.stats.screenProbes, "no probes over slits " + view.pass.stats.screenProbesReason);
+      const light = mean(await read(bottom)) / truth;
+      view.pass.dispose();
+      return light;
+    };
+    const plain = await share({}), shaded = await share({ aoSamples: 8, aoRadius: 2 });
+    console.log("probes slits of", width, "m:", plain.toFixed(3), "with short rays", shaded.toFixed(3));
+    check(Math.abs(shaded - 1) < 0.08, "short rays leave " + shaded + " of the light in slits of " + width);
+    if (width > 0.2) continue;
+    check(plain - shaded > 0.05, "short rays shade no slit");
+    const half = new T.DataTexture(new Uint8Array([128, 128, 128, 255]), 1, 1);
+    half.needsUpdate = true;
+    paint.aoMap = half;
+    paint.needsUpdate = true;
+    const mapped = await share({}) / plain;
+    console.log("probes occlusion map of a half", mapped.toFixed(3));
+    check(mapped > 0.5 && mapped < 0.75, "an occlusion map of a half leaves " + mapped);
+  }
+
+  // Old distant light also goes after a camera cut, which starts the random sequence over. The view is wide enough to
+  // want more probes than there are turns for.
+  const wide = new T.Scene(), glow = new T.MeshStandardMaterial({ color: 0, emissive: 0xffffff, side: T.BackSide });
+  const plain = new T.Mesh(new T.PlaneGeometry(160, 160), new T.MeshStandardMaterial({ color: 0xc0c0c0, roughness: 1 }));
+  plain.rotation.x = -Math.PI / 2;
+  wide.add(plain, new T.Mesh(new T.BoxGeometry(170, 170, 170), glow));
+  const turning = new T.PerspectiveCamera(60, 1.6, 0.1, 400), below: Box = [0, 0.6, 1, 1];
+  turning.position.y = 6;
+  turning.rotation.order = "YXZ";
+  turning.rotation.x = -0.45;
+  target.setSize(480, 300);
+  const cut = setup(wide, { shadows: false, rayScale: 0.5 });
+  await cut.draw(turning, 200);
+  const steady = mean(await read(below));
+  for (const yaw of [1.6, 0]) {
+    turning.rotation.y = yaw;
+    await cut.draw(turning);
+  }
+  glow.emissiveIntensity = 0;
+  await cut.draw(turning, 200);
+  const rest = mean(await read(below));
+  console.log("probes after a cut", rest.toFixed(4), "/", steady.toFixed(4));
+  check(steady > 0.4 && rest < 0.1 * steady, "old light stays after a camera cut");
+  cut.pass.dispose();
   console.log("probes checks passed");
   __native.sys.exit(0);
 }

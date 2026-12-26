@@ -28,14 +28,19 @@ export const CAPABILITIES = {
   "display.clear": "where the page's canvas is clear, what lies behind shows",
   "frame.demand": "no work between frames: the host runs the page when it asked for a frame, when a timer is due and when something happened",
   "ui.html": "HTML elements above the canvas are drawn and take input",
+  "ui.components": "a tree of components that a script makes is laid out, drawn in the scene's own frame and takes input, without a document",
 
   // ---- What outlives a frame
   "audio.output": "Web Audio reaches a loudspeaker",
   "storage.persistent": "localStorage is there on the next visit",
 
-  // ---- What the page can know of its own weight (ThreeRT.memory)
+  // ---- What the page can know of its own weight, and of the room it has (ThreeRT.memory)
   "memory.footprint": "ThreeRT.memory.footprint() says how much memory the page's process takes, as the system counts it",
   "memory.footprint.gpu": "that number has in it what the GPU holds for the page",
+  "memory.available": "ThreeRT.memory.available() says how much more main memory the page can take before the system runs short",
+  "memory.available.gpu": "ThreeRT.memory.availableGpu() says how much more the GPU can hold before it has to move something out",
+  "memory.budget": "ThreeRT.memory.budget() says how much memory the page may plan with in all, where the system tells no limit: an estimate",
+  "memory.held": "ThreeRT.memory.held() says how much the page's textures and buffers take, as the runtime counted them",
 
   // ---- A thing on the desktop (docs/WIDGETS.md, ThreeRT.widget)
   "widget.shape": "the page says where its thing is; the rest of its rectangle belongs to what lies behind",

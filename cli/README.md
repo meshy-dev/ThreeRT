@@ -77,6 +77,7 @@ star-hop/
 | `assets` | A folder copied as-is. The game reads `assets/level.json` with `fetch("assets/level.json")`. |
 | `icon` | A square PNG, 1024 px. Without one the app uses the ThreeRT mark. |
 | `hosts`, `viewport`, `requires`, `enhances` | Which hosts it is for and what it needs of them: [docs/HOSTS.md](../docs/HOSTS.md). |
+| `hud` | The file of its HUD, a page (`.html`) or components (`.tsx`), or a list of them: [docs/HUD.md](../docs/HUD.md). |
 | `splash` | What shows from launch to the game's first frame. Without it, the ThreeRT mark turns on a dark screen. See [Splash](#splash). |
 | `resolution` | Height of the image the game draws: 540, 720 (default), 900 or 1080. The shell scales it to the screen. |
 | `renderer` | Select `"webgpu"` (default) or `"hybrid"` for downloadable projects. |
@@ -135,6 +136,8 @@ build, catalog and download commands.
 | `threert init <dir> [--name N] [--id I] [--template game\|widget]` | A new project from [templates/game](../templates/game), or a thing on the desktop from [templates/widget](../templates/widget) |
 | `threert dev android\|ios` | Installs a development app once, then serves the game from this computer and relaunches it on every save |
 | `threert run android\|ios\|macos` | Builds, installs and launches the standalone app |
+| `threert build web` | `.threert/web`, a folder for any web server: the page, `game.js`, the assets and a HUD of components. `--out <dir>`, `--release` |
+| `threert run web` | The same, and serves it on `127.0.0.1`. `--port <n>` (8642) |
 | `threert build android\|ios\|macos` | `build/android/<Name>.apk`, `build/ios/<Name>.app` for the simulator, or `build/macos/<Name>.app`, a widget ([docs/WIDGETS.md](../docs/WIDGETS.md)) |
 | `threert check [--host H]` | `threert.json`, and which hosts it fits ([docs/HOSTS.md](../docs/HOSTS.md)) |
 | `threert bundle` | Only the script and files, staged in `.threert/bundle` |

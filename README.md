@@ -244,7 +244,7 @@ npm run test:render                                                      # the r
 | [`android/`](android/README.md) | Android host, PocketJS library, package builder, game adapters and performance collector |
 | [`raster/`](raster/README.md) | Native raster renderer, three.js scene adapter and TSL mobile shading |
 | [`webgpu/`](webgpu) | The `webgpu` renderer: `navigator.gpu` over wgpu, the sample, the headless `webgpu-shot`, and the Wayland wallpaper host |
-| [`packages/`](packages) | `@threert/scene`, `@threert/gameplay`, `@threert/voxel` |
+| [`packages/`](packages) | `@threert/scene`, `@threert/gameplay`, `@threert/voxel`, `@threert/three`, `@threert/sculpt` |
 | [`scenes/`](scenes), [`games/`](games) | The reference catalog (Cornell box, material grid, Bistro, Zero-Day, …) and the playable content |
 | [`tests/`](tests) | The render test suite (analytic and temporal checks) and the three.js compatibility set |
 | [`tools/`](tools) | Bundling, benches and gates, the three.js comparison, the Tokyo pipeline |
@@ -258,8 +258,10 @@ npm run test:render                                                      # the r
 - [Blog](https://threert.dev/blog/): engineering notes; the first is [three.js on a Sony PS3](https://threert.dev/blog/ps3/)
 - [`docs/RENDERING-METHODS.md`](docs/RENDERING-METHODS.md): what each way of running keeps of three.js: the `path` and `webgpu` renderers, native scene-graph renderers, crate layout and size-gate rules
 - [`docs/HOSTS.md`](docs/HOSTS.md): hosts and capabilities: what runs a page, what a project asks of it, several projects in one repository, a host of your own
+- [`docs/HUD.md`](docs/HUD.md): a HUD on every host: a file of the project, a page or a tree of components, over a scene that knows nothing of it
 - [`docs/WIDGETS.md`](docs/WIDGETS.md): things on the Mac's desktop: a three.js page without a window, built with `threert build macos`
 - [`docs/DIAGNOSTICS.md`](docs/DIAGNOSTICS.md): compatibility reports: how well a project and a client match on a device, and what to send when a title does not work
+- [`docs/STATS.md`](docs/STATS.md): rendering statistics on every device, what limits the frame rate, and quality that adapts to it
 - [`docs/RUNTIME.md`](docs/RUNTIME.md): how scene code runs in the engine: setup, handlers, world handlers, frame scripts, physics
 - [`docs/MATERIAL_FUNCTIONS.md`](docs/MATERIAL_FUNCTIONS.md): a WGSL body on a material, run by the path tracer at every hit
 - [`docs/VOXEL.md`](docs/VOXEL.md): the voxel engine, measured on a destructible level

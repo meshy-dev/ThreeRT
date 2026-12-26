@@ -1351,6 +1351,7 @@ dependencies = [
  "bitflags",
  "block2",
  "objc2",
+ "objc2-core-foundation",
  "objc2-foundation",
 ]
 
@@ -2308,6 +2309,7 @@ dependencies = [
  "threert-raster",
  "threert-rt",
  "threert-saves",
+ "threert-stats",
  "threert-system",
  "threert-webgpu",
  "wgpu",
@@ -2442,6 +2444,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "threert-stats"
+version = "0.1.0"
+
+[[package]]
 name = "threert-system"
 version = "0.1.0"
 dependencies = [
@@ -2458,6 +2464,7 @@ dependencies = [
 name = "threert-webgpu"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "objc2",
  "objc2-metal",
  "pollster",
@@ -2468,6 +2475,7 @@ dependencies = [
  "threert-reconstruction",
  "threert-rt",
  "threert-rt-scene",
+ "threert-system",
  "wgpu",
 ]
 

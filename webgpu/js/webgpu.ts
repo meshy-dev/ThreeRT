@@ -8,6 +8,7 @@
 //   encoder. A finished render bundle owns native commands and replays by id.
 // * Creation dictionaries are passed as JSON with GPU objects replaced by their ids.
 import { RayUpdates } from "./ray-updates.ts";
+import { installThreeRTCapabilities } from "../../runtime/js/core/capabilities.ts";
 import { Event, EventTarget } from "../../runtime/js/core/events.ts";
 import { surfaces, type CanvasHost } from "../../runtime/js/shared/surfaces.ts";
 
@@ -193,6 +194,23 @@ class GPURayScene extends GPUObjectBase {
     const id = await compilationResult(N.queueShaderModule(code, label));
     return new GPUShaderModule(id, label);
   } : undefined;
+  /** What is wrong with what `make` creates, or null. The device answers at once, where an error scope has a promise. */
+  errorOf(make: () => void): string | null {
+    if (wbOps) flushWriteBatch();
+    N.pushErrorScope("internal");
+    N.pushErrorScope("validation");
+    wbErrorScopeDepth += 2;
+    let error: [number, string] | null = null;
+    try { make(); } finally {
+      if (wbOps) flushWriteBatch();
+      for (let i = 0; i < 2; i++) {
+        const found = N.popErrorScope();
+        error ??= found;
+        if (wbErrorScopeDepth > 0) wbErrorScopeDepth--;
+      }
+    }
+    return error && error[1];
+  }
   readonly vertexInputLimit = N.rayVertexInputLimit;
   prepareReconstruction(mode: string, iw: number, ih: number, w: number, h: number) {
     return JSON.parse(N.prepareReconstruction(this._id, mode, iw, ih, w, h));
@@ -1564,6 +1582,8 @@ export function installWebGPU() {
     };
     g.__rt.flushGpu = flushWriteBatch;
   }
+  // (A driver that does not tell has no number.)
+  if (N.memoryAvailable?.() != null) installThreeRTCapabilities().addMemorySource({ features: ["available-gpu"], availableGpu: () => N.memoryAvailable() });
   if (N.raster === 1) Object.defineProperty(GPURenderPassEncoder.prototype, "_raster", {value: raster, configurable: true});
   else if (GPURenderPassEncoder.prototype._raster === raster) delete GPURenderPassEncoder.prototype._raster;
   N.reportError ??= (_k: number, m: string) => console.warn("[webgpu]", m);

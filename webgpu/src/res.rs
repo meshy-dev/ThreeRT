@@ -3,7 +3,10 @@
 //! Ids are `index | generation << INDEX_BITS`: slots are reused, and a stale id (an object the
 //! page dropped whose slot now holds something else) fails the generation check instead of
 //! aliasing the new object.
+use std::sync::Arc;
 use std::ops::Range;
+
+use crate::arguments::Arguments;
 
 pub const INDEX_BITS: u32 = 22;
 const INDEX_MASK: u32 = (1 << INDEX_BITS) - 1;
@@ -28,6 +31,8 @@ pub struct BufferRes {
     /// token of the pending/current mapAsync (late callbacks of aborted maps are ignored)
     pub map_token: f64,
     pub destroyed: bool,
+    /// for a buffer of draw arguments: what the page wrote into it
+    pub arguments: Option<Arc<Arguments>>,
 }
 
 #[derive(Clone)]
@@ -54,6 +59,13 @@ pub struct ViewRes {
 
 pub struct ShaderRes {
     pub module: wgpu::ShaderModule,
+}
+
+#[derive(Clone)]
+pub struct RenderRes {
+    pub pipeline: wgpu::RenderPipeline,
+    /// For a profile: whose material it is.
+    pub label: Option<Arc<str>>,
 }
 
 #[derive(Clone)]
@@ -87,7 +99,7 @@ pub enum Res {
     PipelineLayout(wgpu::PipelineLayout),
     BindGroup(wgpu::BindGroup),
     Shader(ShaderRes),
-    RenderPipeline(wgpu::RenderPipeline),
+    RenderPipeline(RenderRes),
     // Only the id is shared with the page. The unfinished encoder is thread-local.
     RenderBundleEncoder,
     RenderBundle(crate::cmd::Bundle),
@@ -381,10 +393,13 @@ impl Slab {
     getter!(pipeline_layout, PipelineLayout, wgpu::PipelineLayout);
     getter!(bind_group, BindGroup, wgpu::BindGroup);
     getter!(shader, Shader, ShaderRes);
-    getter!(render_pipeline, RenderPipeline, wgpu::RenderPipeline);
+    getter!(render_resource, RenderPipeline, RenderRes);
     getter!(render_bundle, RenderBundle, crate::cmd::Bundle);
     getter!(compute_resource, ComputePipeline, ComputeRes);
 
+    pub fn render_pipeline(&self, id: u32) -> Result<&wgpu::RenderPipeline, String> {
+        Ok(&self.render_resource(id)?.pipeline)
+    }
     pub fn compute_pipeline(&self, id: u32) -> Result<&wgpu::ComputePipeline, String> {
         Ok(&self.compute_resource(id)?.pipeline)
     }
@@ -433,7 +448,7 @@ mod tests {
             });
             Res::Buffer(BufferRes {
                 buf, size: 4, usage, map: MapState::Unmapped, map_range: 0..0,
-                map_write: false, map_token: 0., destroyed: false,
+                map_write: false, map_token: 0., destroyed: false, arguments: None,
             })
         };
         let mut page = Slab::default();

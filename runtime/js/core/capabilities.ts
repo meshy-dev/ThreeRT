@@ -22,7 +22,7 @@ export type PlatformId =
   | "3ds"
   | "unknown";
 
-export type RendererId = "path" | "raster" | "webgpu" | "rsx" | "gxm" | "pica" | (string & {});
+export type RendererId = "path" | "raster" | "webgpu" | "rsx" | "gxm" | "pica" | "vc4" | (string & {});
 
 export type RenderParadigm = "path-tracing" | "raster";
 
@@ -58,9 +58,11 @@ export type NetworkFeature = "fetch" | "websocket" | (string & {});
 
 /**
  * What `ThreeRT.memory` can say: `"footprint"` (how much memory the page's process takes), `"gpu"` (that number has in
- * it what the GPU holds for the page).
+ * it what the GPU holds for the page), `"available"` (how much more the page can take), `"available-gpu"` (how much more
+ * the GPU can hold for it). In a browser there are `"budget"` and `"held"` instead
+ * (packages/three/src/start.ts): an estimate, and a count.
  */
-export type MemoryFeature = "footprint" | "gpu" | (string & {});
+export type MemoryFeature = "footprint" | "gpu" | "available" | "available-gpu" | "budget" | "held" | (string & {});
 
 export type ComputeBackendId =
   | "webgpu-compute"
@@ -198,17 +200,44 @@ export interface ThreeRTCapabilitiesSnapshot {
   readonly storage: readonly StorageFeature[];
   /** what a page can reach of the network; empty on a host that decides over each address itself */
   readonly network: readonly NetworkFeature[];
-  /** what `ThreeRT.memory` can say; empty on a host that does not count, and in a browser */
+  /** what `ThreeRT.memory` can say; empty on a host that does not count */
   readonly memory: readonly MemoryFeature[];
 }
 
-/** The page's own weight (docs/CAPABILITIES.md). */
+/** The page's own weight, and the room it has (docs/CAPABILITIES.md). */
 export interface MemoryAPI {
   /**
    * Bytes the page's process takes, as the system counts them, or null where nobody tells. A cheap call, but a system
    * call: for a gauge a few times a second. With `"gpu"` in `ThreeRT.capabilities.memory`, textures and buffers count.
    */
   footprint(): number | null;
+  /**
+   * Bytes of main memory the page can still take before the system swaps, or ends the app, or null where nobody tells.
+   * Other programs take and give back meanwhile: it is a fact of this moment.
+   */
+  available(): number | null;
+  /**
+   * Bytes of textures and buffers the GPU can still take before it has to move something out, or null where nobody
+   * tells. Where the GPU has no memory of its own, both numbers are of the same memory.
+   */
+  availableGpu(): number | null;
+  /**
+   * Has the engine collect what the page has dropped, which may take a tenth of a second. For the end of a loading
+   * screen: what loading leaves behind would be collected some seconds into the game. Does nothing in a browser.
+   */
+  collect(): void;
+  /**
+   * Bytes the page may plan with in all, scripts and GPU together. Only with `"budget"` in `ThreeRT.capabilities.memory`:
+   * in a browser, which tells none of the numbers above. It is an estimate.
+   */
+  budget?(): number;
+  /** Bytes the page's textures and buffers take, as they were made. Only with `"held"`, in a browser. */
+  held?(): number;
+}
+
+/** What a host can say of memory, and the calls that say it. */
+export interface MemorySource extends Partial<MemoryAPI> {
+  readonly features: readonly MemoryFeature[];
 }
 
 /**
@@ -235,8 +264,8 @@ export interface ThreeRTRuntimeAPI {
   setStorageFeatures(features: readonly StorageFeature[]): void;
   setNetworkFeatures(features: readonly NetworkFeature[]): void;
   readonly memory: MemoryAPI;
-  /** `source`: what the host can say, and the call that says it. */
-  setMemorySource(source: { readonly features: readonly MemoryFeature[]; footprint(): number | null }): void;
+  /** Sources add up: the system tells of main memory, the renderer's device of the GPU's. */
+  addMemorySource(source: MemorySource): void;
   /**
    * Advertise an unbundled renderer descriptor (e.g. `installed: false, bundleId: "threert-path"`)
    * without linking or loading any of its implementation code.
@@ -407,7 +436,7 @@ export function createThreeRTRuntime(initialPlatform?: PlatformId): ThreeRTRunti
   let storageFeatures: readonly StorageFeature[] | undefined;
   let host: HostInfo | undefined;
   let networkFeatures: readonly NetworkFeature[] | undefined;
-  let memorySource: { readonly features: readonly MemoryFeature[]; footprint(): number | null } | undefined;
+  let memorySource: MemorySource = { features: [] };
 
   const plugins = new Map<RendererId, RendererPlugin<any>>();
   const advertised = new Map<RendererId, RendererDescriptor>();
@@ -520,7 +549,7 @@ export function createThreeRTRuntime(initialPlatform?: PlatformId): ThreeRTRunti
         audio: [...audioFeatures],
         storage: [...storageFeatures ?? detectStorageFeatures()],
         network: [...networkFeatures ?? detectNetworkFeatures()],
-        memory: [...memorySource?.features ?? []],
+        memory: [...memorySource.features],
       };
     },
     get host() {
@@ -544,9 +573,14 @@ export function createThreeRTRuntime(initialPlatform?: PlatformId): ThreeRTRunti
     setNetworkFeatures(features) {
       networkFeatures = [...features];
     },
-    memory: Object.freeze({ footprint: () => memorySource?.footprint() ?? null }),
-    setMemorySource(source) {
-      memorySource = source;
+    memory: Object.freeze({
+      footprint: () => memorySource.footprint?.() ?? null,
+      available: () => memorySource.available?.() ?? null,
+      availableGpu: () => memorySource.availableGpu?.() ?? null,
+      collect: () => { memorySource.collect?.(); },
+    }),
+    addMemorySource(source) {
+      memorySource = { ...memorySource, ...source, features: [...memorySource.features, ...source.features] };
     },
     setStorageFeatures(features) {
       storageFeatures = [...features];

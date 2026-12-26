@@ -1,9 +1,10 @@
 // Console backend registration into ThreeRT's unified capability & plugin registry.
-// Automatically detects PS3 (`__rsx3d`), PS Vita (`__gxm3d`), or Nintendo 3DS (`__pica3d`)
+// Automatically detects PS3 (`__rsx3d`), PS Vita (`__gxm3d`), Nintendo 3DS (`__pica3d`), or VideoCore IV (`__v3d3d`)
 // and registers the matching `ConsoleRenderer` backend without pulling in any desktop or RT code.
 import {
   installThreeRTCapabilities,
   type ComputeCapabilities,
+  type HostInfo,
   type PlatformId,
   type RendererDescriptor,
   type ThreeRTRuntimeAPI,
@@ -14,6 +15,8 @@ export interface ConsoleBackendProfile {
   readonly platform: PlatformId;
   readonly descriptor: RendererDescriptor;
   readonly compute: ComputeCapabilities;
+  /** For `ThreeRT.host` and `ThreeRT.has`: a console with a contract in hosts/. */
+  readonly host?: HostInfo;
 }
 
 export function detectConsoleBackend(): ConsoleBackendProfile | null {
@@ -62,11 +65,27 @@ export function detectConsoleBackend(): ConsoleBackendProfile | null {
       compute: { backend: "none", workers: 0 },
     };
   }
+  if (globalThis.__v3d3d) {
+    return {
+      platform: "linux",
+      descriptor: {
+        id: "vc4",
+        paradigm: "raster",
+        priority: 35,
+        features: ["custom-postfx"],
+        installed: true,
+        label: "VideoCore IV V3D (12 QPUs, no OpenGL ES)",
+        vramBudgetMB: 64,
+      },
+      compute: { backend: "cpu-workers", workers: 4 },
+      host: { id: "videocore", platform: "linux", form: "takeover", capabilities: globalThis.__v3d3d.capabilities ?? [] },
+    };
+  }
   return null;
 }
 
 /**
- * Registers the active console backend (`rsx`, `gxm`, or `pica`) on `globalThis.ThreeRT`
+ * Registers the active console backend (`rsx`, `gxm`, `pica`, or `vc4`) on `globalThis.ThreeRT`
  * (or a caller-supplied runtime instance for isolated testing).
  */
 export function registerConsoleRenderer(
@@ -75,6 +94,7 @@ export function registerConsoleRenderer(
   const profile = detectConsoleBackend();
   if (!profile) return null;
   rt.setPlatform(profile.platform);
+  if (profile.host) rt.setHost(profile.host);
   rt.setComputeCapabilities(profile.compute);
   rt.registerRenderer<ConsoleRenderer>({
     descriptor: profile.descriptor,

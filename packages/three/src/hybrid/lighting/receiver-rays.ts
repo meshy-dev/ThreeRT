@@ -9,33 +9,21 @@ import { pixelsWGSL } from "../view/pixels.ts";
 import { probeLookupWGSL } from "./probes.ts";
 import { radianceWGSL } from "./radiance.ts";
 import { rayBudget, reflectionLimitWGSL, tally, tallyReceiver } from "../view/sampling.ts";
+import { leavesProxy, rayOriginWGSL } from "./shadows.ts";
 import { thinDeclarations, thinTrace } from "./thin-reflections.ts";
 import type { ViewProgram } from "../view/program.ts";
 
 // The rays of the receivers on the screen, for their reflections and, without probes, for their diffuse light. The two
 // stay together because a rough surface uses every ray for both lobes, weighted by the density of all of them.
 
-/** Tames isolated, extremely bright samples of the indirect light. */
-export const limitRadianceWGSL = /* wgsl */ `
-// Soft shoulder on isolated, extremely bright indirect samples. Preserve
-// hue and leave ordinary HDR colours and sharp reflections alone.
-fn limitRadiance(value: vec3f, ceiling: f32) -> vec3f {
-  let peak = max(max(value.r, value.g), value.b);
-  let knee = ceiling * 0.5;
-  let e = max(peak-knee, 0.0);
-  return value * select(1.0, (knee + knee*e/(knee+e))/max(peak,1e-6), e > 0.0);
-}
-`;
-
 const sampleArguments = "position: vec3f, bias: f32, n: vec3f, mapped: vec3f, width: f32, metalness: f32, cell: vec2u, samples: u32, mirrors: u32, sharedWeight: bool";
 const continues = (view: ViewProgram) => view.radianceCache || view.bounces > 1;
 // Either traces a ray and queues its hit, or adds the light that it brought.
 const sampleDirections = (view: ViewProgram, queues: boolean) => /* wgsl */ `  let frame = basis(n);
-  // A polished standard material reaches us as 0.045 in the motion table
-  // or its binary16 neighbour in the G-buffer. Use Three's exact minimum
-  // for the whole mirror class so all modes trace identical grazing rays.
+  // What is smoother than three.js draws counts as a mirror wherever light
+  // is weighted or filtered, but its rays keep to the lobe that it has.
   let rough = select(width, 0.045, width <= MIRROR_WIDTH);
-  let a = rough * rough;
+  let a = select(rough * rough, max(width * width, 1e-5), width <= MIRROR_WIDTH);
   // A bias keeps the ray clear of its receiver. The BRDF and reprojection
   // both use the true surface-to-eye vector, including at close range.
   let origin = position + n * bias;
@@ -93,7 +81,8 @@ ${!queues ? `
         selected = sample.selected;
         h = normalize(view+d);
       } else {
-        if (rough > MIRROR_WIDTH || mirrors > 1u || params.historyLimit != 0u) {
+        // A width of zero asks for the mirror direction itself.
+        if (rough > MIRROR_WIDTH || mirrors > 1u || (width > 0.0 && params.historyLimit != 0u)) {
           h = sample_vndf(view,glossyFrame,a,point.x,point.y);
         }
         d = reflect(-view,h);
@@ -130,7 +119,7 @@ ${!queues ? `
     specWeight += weight * glossShare;`}`;
 
 const indirectWGSL = (view: ViewProgram) => /* wgsl */ `
-fn indirect(pane: bool, ${sampleArguments}) -> mat2x4f {
+fn indirect(${sampleArguments}) -> mat2x4f {
   var diffuse = vec3f(0);
   var specular = vec4f(0);
   var hits = 0.0;
@@ -143,20 +132,16 @@ ${sampleDirections(view, false)}
       // A single ray cannot distinguish a rare outlier from a bright
       // diffuse return. With spatial support, keep the same emergency
       // ceiling as a smooth reflector and test the footprint at resolve.
-      diffuse += limitRadiance(hit.rgb, ${view.filterIrradiance ? "48.0" : "6.0"}) * diffuseShare;
+      diffuse += limitLight(hit.rgb, onScreen(${view.filterIrradiance ? "BRIGHTEST_RAY" : "6.0"})) * diffuseShare;
     }
     if (mirror || glossShare > 0.0) {
-      let ceiling = mix(48.0, 5.0, smoothstep(0.0,0.34,rough));
-      var light = limitRadiance(hit.rgb, ceiling);
+      let light = limitLight(hit.rgb, onScreen(BRIGHTEST_RAY));
       ${view.materialBinning ? "" : `// Only the ordinary sequence trains the distribution. Undo MIS
       // here so that successfully guiding a light cannot erase its vote.
       if (mirror && primaryEmitter != 0u && !fromCone) {
         learnEmitter(origin, light, weight, rough);
       }`}
       if (mirror && hit.w > 0.0) { hits += pdfRatio; }
-      // Three keeps the primary sky on transparent draws. Return only
-      // the change to it, including attenuation on an unobstructed ray.
-      if (pane) { light -= limitRadiance(distantRadiance(d,0u), ceiling); }
       specular += vec4f(light * weight * glossShare, select(0.0, hit.w * pdfRatio, mirror));
     }
   }
@@ -171,8 +156,8 @@ ${sampleDirections(view, false)}
 
 /** One dispatch for all of it, or with a queue one that traces, those of the queue, and one that adds the light up. */
 export function receiverRaysWGSL(view: ViewProgram) {
-  const { grid, coverageRepair: repairs, thinReflections: thin, materialBinning: queued, emitterFeedback, radianceCache, probes, coverage } = view;
-  const counted = !!view.counters?.sampling, adaptive = view.sampling === "adaptive";
+  const { grid, coverageRepair: repairs, thinReflections: thin, materialBinning: queued, emitterFeedback, radianceCache, screenProbes: probes, coverage } = view;
+  const counted = !!view.counters?.sampling, adaptive = view.sampling === "adaptive", leaves = leavesProxy(view);
   const entry = (queues: boolean) => /* wgsl */ `
 @compute @workgroup_size(8, 8)
 fn ${queues ? "traceHits" : "indirectLight"}(@builtin(global_invocation_id) ${queued ? "local" : "thread"}: vec3u) {
@@ -190,9 +175,9 @@ fn ${queues ? "traceHits" : "indirectLight"}(@builtin(global_invocation_id) ${qu
   ${thin ? "let reflectionCell = vec2u(pixel / reflectionStride);\n  var query: EyeRay;" : ""}
   if (z < 1.0 && material.w >= 0.0) {
     let world = unproject(pixel, size, z);
-    let pos = world.xyz;
     let normal = normalize(material.xyz);
     let bias = receiverBias(world, normal, size);
+    let pos = ${leaves ? "rayOrigin(pixel, size, z, world.xyz, normal, bias) - normal * bias" : "world.xyz"};
     let lobe = ${view.guide ? "lobeAt(pixel, material)" : "vec4f(normal,material.w)"};
     let metalness = ${view.motion ? "movementAt(textureLoad(normals,pixel,0)).info.w" : "0.0"};
     ${adaptive ? "let flags = u32(textureLoad(velocity,pixel,0).w);" : ""}
@@ -212,12 +197,12 @@ fn ${queues ? "traceHits" : "indirectLight"}(@builtin(global_invocation_id) ${qu
     ${queues ? "traceDirections(pos, bias, normal, lobe.xyz, lobe.w, metalness, id.xy, samples, mirrors, true);"
       : thin ? "query = EyeRay(pos, bias, normal, lobe.xyz, lobe.w, metalness, samples, mirrors);"
       // Repair writes resolved RGB and roughness, discarding tap support.
-      : `radiance = indirect(false, pos, bias, normal, lobe.xyz, lobe.w, metalness, id.xy, samples, mirrors, ${repairs ? "!repair" : "true"});`}
+      : `radiance = indirect(pos, bias, normal, lobe.xyz, lobe.w, metalness, id.xy, samples, mirrors, ${repairs ? "!repair" : "true"});`}
   }
   ${thin ? thinTrace(repairs) : ""}
   ${queues ? "" : `${repairs ? `if (repair) {
     // Store resolved irradiance and roughness rather than raw tap support.
-    let value = ${view.filterIrradiance ? "limitRadiance(radiance[0].rgb,6.0*PI)" : "radiance[0].rgb"};
+    let value = ${view.filterIrradiance ? "limitLight(radiance[0].rgb,onScreen(6.0*PI))" : "radiance[0].rgb"};
     let lobe = lobeAt(pixel,material);
     ${probes ? "let traced = radiance[0].w > 0.0;" : ""}
     radiance[0] = vec4f(value,lobe.w);
@@ -240,6 +225,7 @@ fn ${queues ? "traceHits" : "indirectLight"}(@builtin(global_invocation_id) ${qu
   return /* wgsl */ `
 ${raysWGSL(view.paths!(queued ? "queue" : "receivers"), shadowQuery(!!coverage, view.tinted))}
 ${pixelsWGSL(view)}
+${leaves ? rayOriginWGSL(true, view.proxyTolerance) : ""}
 ${view.counters ? counterWGSL : ""}
 ${repairs ? coverageWGSL : ""}
 ${radianceCache ? radianceWGSL(view) : ""}
@@ -252,7 +238,6 @@ fn emitterPoint(cell: vec2u) -> vec2f {
 }
 ${emitterFeedbackWGSL(emitterFeedback)}
 ${emitterSampling}
-${limitRadianceWGSL}
 ${queued ? `${hitQueueWGSL(!!coverage, view.bounces, radianceCache)}
 fn traceDirections(${sampleArguments}) {
 ${sampleDirections(view, true)}

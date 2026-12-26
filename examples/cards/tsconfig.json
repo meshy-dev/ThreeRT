@@ -1,0 +1,5 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": { "jsx": "preserve", "types": ["node"], "lib": ["ES2023", "DOM", "DOM.Iterable"], "noEmit": true, "erasableSyntaxOnly": false, "verbatimModuleSyntax": false },
+  "include": ["*.ts", "*.tsx", "../../node_modules/@pocketjs/framework/framework/src/jsx.d.ts", "../../node_modules/@pocketjs/framework/framework/compiler/app-globals.d.ts"]
+}

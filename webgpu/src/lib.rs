@@ -57,6 +57,7 @@ use std::time::Duration;
 use jsc::{Ctx, Value};
 
 mod args;
+pub mod arguments;
 mod canvas;
 mod completions;
 pub use completions::idle_until_callback;
@@ -70,6 +71,8 @@ pub mod ray;
 mod reconstruction;
 pub mod image;
 mod js;
+mod memory;
+pub mod overlay;
 mod pipelines;
 #[cfg(feature = "native-raster")]
 #[doc(hidden)]
@@ -282,6 +285,10 @@ pub struct Stats {
     pub upload_bytes: u64,
     pub passes: u64,
     pub draws: u64,
+    /// See [`cmd::Counts`].
+    pub vertices: u64,
+    pub indirect: u64,
+    pub states: u64,
     pub bundle_draws: u64,
     pub cached_draws: u64,
     pub bundle_builds: u64,
@@ -301,6 +308,8 @@ pub struct Stats {
     pub async_callbacks: u64,
     pub replay_ns: u64,
     pub replay_wait_ns: u64,
+    /// Of it: for the last picture to be on its way, which a host counts as waiting for the next one.
+    pub present_wait_ns: u64,
     /// Worker staging and physical queue submission are subsets of replay_ns.
     pub replay_stage_ns: u64,
     pub replay_queue_ns: u64,
@@ -368,6 +377,11 @@ pub(crate) struct State {
     pub compiler: Option<pipelines::Compiler>,
     pub timer: Option<timing::Timer>,
     pub view_scope: Option<timing::ViewScope>,
+    /// See [`timing::frame`].
+    pub frame_timer: Option<Box<timing::Timer>>,
+    pub frame_token: i64,
+    pub frame_away: bool,
+    pub frame_dead: bool,
     /// Compatibility for unscoped callers. Hybrid scenes own their own transform histories.
     pub world: world::RetainedWorld,
     /// the encoder a submit replays into (writes queued before it, then its command buffers)
@@ -487,6 +501,9 @@ pub(crate) fn encode_writes_slice(
             }
         } else if let Ok(b) = slab.buffer(id) {
             enc.copy_buffer_to_buffer(&staging, base + src as u64, &b.buf, dst, size as u64);
+            if let Some(known) = &b.arguments {
+                known.write(dst, &staging_bytes[src as usize..(src + size) as usize]);
+            }
             stats.upload_ops += 1;
             stats.upload_bytes += size as u64;
         }
@@ -553,7 +570,11 @@ fn flush_inline(st: &mut State, g: &Gpu, end_frame: bool) -> Option<wgpu::Submis
         // nothing deferred: a couple of writes go straight to the queue
         for &(id, dst, src, size) in &st.writes.ops {
             if let Ok(b) = st.slab.buffer(id) {
-                g.queue.write_buffer(&b.buf, dst, &st.writes.staging[src as usize..(src + size) as usize]);
+                let bytes = &st.writes.staging[src as usize..(src + size) as usize];
+                g.queue.write_buffer(&b.buf, dst, bytes);
+                if let Some(known) = &b.arguments {
+                    known.write(dst, bytes);
+                }
                 st.pending_uploads = true;
                 st.stats.upload_ops += 1;
                 st.stats.upload_bytes += size as u64;
@@ -784,10 +805,10 @@ pub fn end_window_frame() -> WindowFrame {
     out
 }
 
-/// End of the page's frame with asynchronous presentation on the replay worker
-/// when the window canvas rendered directly into the host surface texture.
-/// Falls back to synchronous [`end_window_frame`] + `queue.present` when a blit
-/// is needed, replay is inactive, or the device is lost.
+/// End of the page's frame with asynchronous presentation on the replay worker,
+/// which also copies a canvas of another size into the host surface texture.
+/// Falls back to synchronous [`end_window_frame`] + `queue.present` when replay
+/// is inactive or the device is lost.
 pub fn end_window_frame_present(frame: wgpu::SurfaceTexture) -> WindowFrame {
     let mut frame = Some(frame);
     if let Some(out) = present_from_worker(&mut frame, || {}) {
@@ -815,11 +836,13 @@ pub fn present_from_worker(frame: &mut Option<wgpu::SurfaceTexture>, before: imp
         let canvas = st.canvases.get(st.window_canvas as usize).and_then(Option::as_ref)?;
         let drew = canvas.current != 0;
         let opaque = canvas.config.as_ref().is_some_and(|cfg| !cfg.premultiplied);
-        let blits = canvas.owned.as_ref().is_some_and(|o| o.0 == canvas.current);
-        if !drew || blits || gpu::is_lost() || !st.replay.pending() {
+        // A canvas of another size than the window, for one that draws fewer pixels: the worker copies it.
+        let scaled = canvas.owned.as_ref().filter(|o| o.0 == canvas.current).map(|o| (o.1.clone(), opaque));
+        if !drew || gpu::is_lost() || !st.replay.pending() {
             return None;
         }
-        let image = frame.take()?;
+        let blitted = scaled.is_some();
+        let picture = replay::Picture { frame: frame.take()?, canvas: scaled };
         let mut release = Vec::new();
         for c in st.canvases.iter().flatten() {
             if c.current != 0 && c.owned.as_ref().map(|o| o.0) != Some(c.current) {
@@ -827,12 +850,12 @@ pub fn present_from_worker(frame: &mut Option<wgpu::SurfaceTexture>, before: imp
                 release.extend_from_slice(&c.direct_views);
             }
         }
-        replay::present(&mut st, g.as_ref(), release, image, before);
+        WINDOW.with(|w| replay::present(&mut st, g.as_ref(), release, picture, &mut w.borrow_mut().blitter, before));
         let State { canvases, slab, .. } = &mut *st;
         for c in canvases.iter_mut().flatten() {
             c.release_current(slab);
         }
-        Some(WindowFrame { drew: true, opaque, blitted: false })
+        Some(WindowFrame { drew: true, opaque, blitted })
     })?;
     WINDOW.with(|w| {
         let mut w = w.borrow_mut();
@@ -1009,6 +1032,13 @@ pub fn stats() -> Stats {
         let mut st = s.borrow_mut();
         replay::snapshot(&mut st);
         st.stats
+    })
+}
+/// How long the page has waited for the replay worker's commands since the counters were last taken, in nanoseconds.
+pub fn waited() -> u64 {
+    STATE.with(|s| {
+        let stats = &s.borrow().stats;
+        stats.replay_wait_ns.saturating_sub(stats.present_wait_ns)
     })
 }
 pub fn take_stats() -> Stats {

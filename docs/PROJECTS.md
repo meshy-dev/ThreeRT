@@ -24,8 +24,9 @@ The same file configures [`threert` app builds](../cli/README.md). The fields th
 | `entry` | The game's TypeScript or JavaScript entry. A desktop build also takes [the page of a Vite project](../webgpu/HYBRID.md#package-an-existing-source-entry), without `html`. |
 | `root` | The folder the page is served from, relative to the repository. Default: the repository root. `fetch("/scene/a.bin")` in the game reads `<root>/scene/a.bin`. |
 | `html` | The page's markup and styles: a canvas host, a HUD, key hints. Optional; the default is an empty black page. |
+| `hud` | The file of the game's HUD: a page (`.html`) or components (`.tsx`). A list has several, the first the host can draw runs. Without it, `html` is the HUD. [HUD.md](HUD.md) |
 | `assets` | The folder the game loads at run time. It must be inside `root`. |
-| `renderer` | `"webgpu"` (default): three.js `WebGPURenderer` on the native renderer. `"hybrid"`: the same renderer with ThreeRT's hardware ray-traced shadows, reflections and indirect light where the GPU has ray queries, and raster elsewhere. |
+| `renderer` | `"webgpu"` (default): three.js `WebGPURenderer` on the native renderer. `"hybrid"`: the same renderer with ThreeRT's hardware ray-traced shadows, reflections and indirect light where the GPU has ray queries, and raster elsewhere. `"console"`: three.js's `ConsoleRenderer` of [console/](../console/README.md), for hosts without a WebGPU device. |
 | `hybrid` | For `renderer: "hybrid"`, select `quality` (`low`, `medium`, `high` or `ultra`) and override individual [lighting and resolution settings](../webgpu/HYBRID.md#quality-and-reconstruction). Each explicit field takes priority over the preset. |
 | `resolution` | The tallest drawable the project wants. Choose 540, 720 (default), 900 or 1080. Players can cap it lower. |
 | `poster` | A 16:9 or wider picture for the library, relative to the repository or an `https` address. Players see a new one without an app update ([when](CONTENT-UPDATES.md)). |
@@ -95,7 +96,7 @@ A format-1 example follows.
   "format": 1, "name": "EdinburghRT", "id": "app.threert.edinburgh", "version": "1.0.0",
   "renderer": "hybrid", "entry": "game.js", "html": "index.html", "resolution": 1080,
   "hybrid": { "renderScale": 0.667, "upscaler": "auto", "rayScale": 0.5,
-    "shadowSamples": 10, "aoSamples": 12, "diffuseSamples": 6, "reflectionSamples": 8,
+    "shadowSamples": 4, "aoSamples": 12, "diffuseSamples": 6, "reflectionSamples": 8,
     "reflectionBounces": 1, "maxTransparentLayers": 8, "maxTransmissionCrossings": 8 },
   "hybridV2": { "targetFps": 60 },
   "modules": { "game.js": { "sha256": "…", "length": 15312, "edits": [] } },
@@ -139,8 +140,9 @@ over the game ([android/README.md](../android/README.md)).
   game can show the right controls before the first button press. The pad also works in Touch mode.
   `pad.vibrationActuator` shakes a handheld that has a motor ([android/INPUT.md](../android/INPUT.md)).
 - **Touch (iPhone, iPad, Android).** Pointer events with `pointerType: "touch"` and one `pointerId` per finger, and
-  `matchMedia("(pointer: coarse)")` matches. The page draws its own touch controls, as EdinburghRT does (left thumb
-  walks, right thumb looks).
+  `matchMedia("(pointer: coarse)")` matches. The page draws its own touch controls: `createWalkControls`
+  of `@threert/three/controls` has them for walking about (left thumb walks, right thumb looks), together with keys, mouse
+  and controller.
 - **Ray tracing switch.** For `"hybrid"` projects the window has a ray tracing switch (⌘T on the Mac). It turns
   the ray-traced passes off and on; the game does not need to handle it. On iPhone it takes
   an iPhone 15 Pro or later (hardware ray queries); older iPhones draw raster. On Android it is **Settings ›

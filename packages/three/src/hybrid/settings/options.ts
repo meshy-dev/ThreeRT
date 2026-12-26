@@ -59,9 +59,19 @@ export interface HybridOptions {
    * times as far every fourth. The camera still draws its current pose; the shadows it casts are up to three frames
    * late. Saves GPU time with a crowd of skinned meshes. Default: always refit. */
   distantRefits?: number;
-  /** Primary shadow budget from 1 to 11, prioritized by view and influence. Every light has a history of
-   * its own. The default is three, which fit into one layer of the mask. A larger budget takes a layer for every four
-   * more, allocated once a view has a fourth light. */
+  /** Metres a mesh's traced geometry can lie outside the surface that is drawn. For scenes that draw fine clusters and
+   * trace a coarse cut of them: a ray that starts inside its own coarse cut starts at that cut's outside instead, for
+   * shadows, occlusion, indirect light and reflections. Default 0: only simplified meshlets are corrected, for shadows
+   * and occlusion, within a pixel. */
+  proxyTolerance?: number;
+  /** Triangles that rays will meet at once in a scene that streams. Room for their records, 48 bytes each, is made with
+   * the first of them. Without it the records are moved to a larger buffer, all at once, whenever they outgrow theirs,
+   * and that frame is late. Default 0. */
+  reserveTriangles?: number;
+  /** Lights with a traced shadow at one pixel, from 1 to 11. Default 7. The picture as a whole can have up to 255 of them,
+   * and each keeps its history wherever it shines. Where more than this reach a pixel, the ones that give it the most
+   * light have a shadow there. A mask with four channels holds three lights and the occlusion, and four lights in each
+   * further layer. */
   maxShadowLights?: number;
   /** The size of every light that does not say its own: the radius in the world, and for distant lights the tangent of half
    * the angle. Without it a lamp has a radius of 0.025 and the sun is 0.5357 degrees wide. A light says its size with
@@ -75,10 +85,11 @@ export interface HybridOptions {
   raySampling?: RaySampling;
   /** Diagnostic atomics, read explicitly using readSamplingCounters(). */
   samplingCounters?: boolean;
-  /** World-space occlusion radius. Zero disables AO. */
+  /** World-space occlusion radius. Zero disables AO. Beside screen probes it ends half way from one to the next. */
   aoRadius?: number;
   /** Defaults to zero when both indirect lobes are traced, because their
-   * rays already find nearby occluders. */
+   * rays already find nearby occluders. Screen probes miss what is only a few
+   * pixels wide: with samples, short rays shade that. */
   aoSamples?: number;
   aoStrength?: number;
   /** Trace the occlusion of a quarter of the ray grid in each frame, and leave the rest to the filters. A quarter of
@@ -127,6 +138,13 @@ export interface HybridOptions {
    * `diffuseSamples` is at least one. Needs the radiance cache. Set false for
    * rays of each receiver. `stats.screenProbesReason` tells why they are in use. */
   screenProbes?: boolean;
+  /** Glass, water and smoke take their indirect light from cells in the air, on by default when `diffuseSamples` is at
+   * least one. Runs only while the camera sees such a surface. Set false to leave them the environment and the ambient
+   * light, as if nothing stood in the way. The cells are 64 pixels wide, or 32 with diffuse rays at full rate. */
+  lightVolume?: boolean;
+  /** The lamps, the sun and the surroundings light scene.fog up to 60 metres away, with shadows. three.js still decides
+   * how dense it is, and its color is that of the fog farther away. Needs the light volume. Default false. */
+  volumetricFog?: boolean;
   /** Segment limit for diffuse paths. Defaults to one. Later segments
    * can sample diffuse or GGX at a standard surface. */
   diffuseBounces?: 1 | 2 | 3 | 4;
@@ -138,7 +156,7 @@ export interface HybridOptions {
   reflectionGuide?: boolean;
   /** Widen highlights by the relief of a normal map that a pixel of the display cannot show, during temporal upscaling. */
   specularAA?: boolean;
-  /** Track reflection history separately in the temporal lighting filter. */
+  /** Smooth what the picture shows of noisy glossy reflections. Their history is the same without it. */
   reflectionDenoising?: boolean;
   /** First specular segment. Both reuse paths fall back to hardware. */
   reflectionMode?: ReflectionMode;
@@ -214,7 +232,7 @@ export interface HybridStats {
   materialGuideBytes: number;
   materialGuideReason: "attachment-limit" | "no-material" | null;
   specularAA: boolean;
-  /** GPU bytes for the two packed reflection histories at render resolution. */
+  /** GPU bytes for the deviation and age of the reflections, for this frame and the last one. */
   reflectionDenoisingBytes: number;
   reflectionGuideReason: "attachment-limit" | "texture-limit" | null;
   /** A validated previous color view is available. Per-hit validation still applies. */
@@ -294,10 +312,14 @@ export interface HybridStats {
   /** Deformation stages prepared this frame and time spent building them. */
   prewarmedStages: number;
   materialWarmupMs: number;
-  /** Single scattering from bounded sources, up to the first visible surface. */
-  fogScattering: boolean;
-  /** The nearest opt-in alpha-blended surface has a separate glossy guide. */
+  /** The fog of the scene is lit by its lights. */
+  volumetricFog: boolean;
+  volumetricFogBytes: number;
+  /** Rays look for the reflection in the nearest sharp see-through surface. */
   thinReflections: boolean;
+  /** Glass, water and smoke take their indirect light from cells in the air. */
+  lightVolume: boolean;
+  lightVolumeBytes: number;
   volumes: number;
   skippedVolumes: number;
   denoiser: Exclude<NonNullable<HybridOptions["denoiser"]>, "auto">;
@@ -317,8 +339,7 @@ export interface HybridStats {
   renderWidth: number;
   renderHeight: number;
   historyFrames: number;
-  /** Spatially bounded lighting changes in the latest reprojection. */
-  localLightRegions: number;
+  /** Regions around what moved in the latest frame. */
   localMotionRegions: number;
   /** GPU bytes reserved for sparse ray coverage. Zero when disabled or unavailable. */
   coverageRepairBytes: number;
@@ -390,7 +411,6 @@ export const emptyStats = (): HybridStats => ({
   renderHeight: 0,
   denoiser: "off",
   historyFrames: 0,
-  localLightRegions: 0,
   localMotionRegions: 0,
   coverageRepairBytes: 0,
   reflectionEmitterBytes: 0,
@@ -410,8 +430,11 @@ export const emptyStats = (): HybridStats => ({
   prewarmedDraws: 0,
   prewarmedStages: 0,
   materialWarmupMs: 0,
-  fogScattering: false,
+  volumetricFog: false,
+  volumetricFogBytes: 0,
   thinReflections: false,
+  lightVolume: false,
+  lightVolumeBytes: 0,
   volumes: 0,
   skippedVolumes: 0,
   blasBuilds: 0,
@@ -480,7 +503,11 @@ export function checkHybridOptions(options: RayTracingOptions) {
     throw new RangeError("reservedGpuMs must be a finite nonnegative number");
   if (options.distantRefits !== undefined && !(options.distantRefits >= 0))
     throw new RangeError("distantRefits must be a nonnegative number");
-  for (const name of ["finiteLightSpecular", "reflectionGuide", "specularAA", "reflectionDenoising", "radianceCache", "screenProbes", "materialBinning", "retainedPrepass", "visibleTriangles", "rayChunks", "nearLights", "interleavedAO", "interleavedGI", "tintedShadows", "cutoutPass"] as const) {
+  if (options.proxyTolerance !== undefined && !(options.proxyTolerance >= 0 && options.proxyTolerance < Infinity))
+    throw new RangeError("proxyTolerance must be a finite nonnegative number");
+  if (options.reserveTriangles !== undefined && !(Number.isInteger(options.reserveTriangles) && options.reserveTriangles >= 0))
+    throw new RangeError("reserveTriangles must be a nonnegative integer");
+  for (const name of ["finiteLightSpecular", "reflectionGuide", "specularAA", "reflectionDenoising", "radianceCache", "screenProbes", "lightVolume", "volumetricFog", "materialBinning", "retainedPrepass", "visibleTriangles", "rayChunks", "nearLights", "interleavedAO", "interleavedGI", "tintedShadows", "cutoutPass"] as const) {
     if (options[name] !== undefined && typeof options[name] !== "boolean")
       throw new TypeError(name + " must be a boolean");
   }

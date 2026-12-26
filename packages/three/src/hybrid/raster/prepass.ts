@@ -1,13 +1,16 @@
 import * as THREE from "three/webgpu";
-import { context, frontFacing, mrt, negateOnBackSide, normalWorldGeometry, output, positionWorld, uniform, vec3, vec4 } from "three/tsl";
+import { Discard, Fn, context, frontFacing, mrt, negateOnBackSide, normalWorldGeometry, output, positionWorld, uniform, vec3, vec4 } from "three/tsl";
+import { cameFromInWorld } from "../../came-from.ts";
 import { cutout as hasCutout, type Surface } from "../scene/sections.ts";
 import { sourceGraph } from "../view/source.ts";
 import {
   packNormal,
   createReceiver,
+  hasCoat,
   packReceiver,
   receiverRoughness,
   reflectionSurface,
+  sharpGloss,
   materialAlbedo,
   syncReceiver,
   updatesMaterial,
@@ -89,12 +92,22 @@ function meshletSurface(surface: THREE.Node<"float">, scalar: boolean) {
   return vec4(frontFacing.select(id, id.negate()), 1);
 }
 
+// Panes are sorted by depth alone, so only the pixels with a reflection of their own may write.
+const sharpPixels = (source: THREE.Material) => Fn(() => {
+  const surface = vec4(reflectionSurface(source)).toVar();
+  Discard(surface.z.greaterThanEqual(sharpGloss));
+  return surface;
+})();
+/** Fully clear glass shows no reflection. */
+const CLEAR = 1e-4;
+
 const cutoutNodes = ["alphaTestNode", "maskNode", "colorNode", "opacityNode"] as const;
 
 // Shared by side and shading for ordinary draws. A group needs the source
 // material's own motion index. For cutouts use Three's normal diffuse/alpha
 // setup, then replace only outputNode. fragmentNode would bypass discard.
 export class NormalMaterials {
+  /** For the guide of the glass. */
   readonly pane: boolean;
   constructor(pane = false) { this.pane = pane; }
   private readonly entries = new Map<number | string, Entry>();
@@ -102,8 +115,11 @@ export class NormalMaterials {
   private view = 0;
   private origins = false;
   private scalar = false;
+  private moves = false;
   private attachments = false;
   private cachePerFrame = false;
+  /** The rays of a surface with a clear coat are for the coat. */
+  private apart = false;
 
   private surfaces?: ReadonlySet<THREE.Material>;
   private albedos?: ReadonlySet<THREE.Material>;
@@ -111,16 +127,18 @@ export class NormalMaterials {
   begin(layout = surfaceLayout(), sources?: {
     reflectionSurfaces?: ReadonlySet<THREE.Material>;
     albedoSurfaces?: ReadonlySet<THREE.Material>;
-  }, cachePerFrame = false, frame = this.frame + 1) {
+  }, cachePerFrame = false, frame = this.frame + 1, apart = false) {
     // Age by animation frame, but synchronize once for each camera.
     this.frame = frame;
     this.view++;
     this.origins = layout.origins;
     this.scalar = layout.scalar;
-    this.surfaces = layout.guide ? sources?.reflectionSurfaces : undefined;
+    this.moves = layout.vertexMotion;
+    this.surfaces = layout.guide || this.pane ? sources?.reflectionSurfaces : undefined;
     this.albedos = layout.albedo ? sources?.albedoSurfaces : undefined;
     this.attachments = layout.names.length > 1;
     this.cachePerFrame = cachePerFrame;
+    this.apart = apart;
   }
 
   get(
@@ -133,11 +151,10 @@ export class NormalMaterials {
     object?: THREE.Object3D,
     pulled?: Pulled
   ) {
-    const delta = vertices?.delta;
+    const delta = vertices?.delta ?? (pulled && this.moves && (pulled.source ?? source).userData.threeRTMorph ? cameFromInWorld : undefined);
     const position = vertices?.position;
     const mat = source as THREE.MeshStandardMaterial;
     const flat = !!mat.flatShading || !geometry.hasAttribute("normal");
-    const cutout = hasCutout(mat) || discards;
     const id = this.origins ? pulled?.surface : undefined;
     const origin = this.origins && !this.scalar && !id ? ((source as Surface).receivedShadowPositionNode ?? null) : null;
     // A meshlet batch draws with its own material. Eligibility was decided
@@ -146,12 +163,13 @@ export class NormalMaterials {
     const surface = !!this.surfaces?.has(original) && !updatesMaterial(object);
     const albedo = !!this.albedos?.has(original) && !updatesMaterial(object);
     const shaded = surface || albedo;
-    const coat = shaded && ((source as Surface).clearcoat > 0 || (source as Surface).clearcoatNode);
+    const cutout = hasCutout(mat) || discards || (this.pane && surface);
+    const coat = shaded && hasCoat(source), apart = coat && surface && this.apart;
     // 48 geometry variants per material and shading output combination.
     const base = mat.side + (flat ? 3 : 0) + (grouped ? 6 : 0) + (cutout ? 12 : 0) + (this.attachments ? 24 : 0);
-    const flags = Number(surface) + 2 * Number(albedo) + (coat ? 4 : 0);
-    const variant = grouped || cutout || origin || shaded || pulled ? base + 48 * (flags + 8 * (mat.id + 1)) : base;
-    const key = pulled ? variant + (this.scalar ? "r" : "s") + (id?.id ?? "") + ":" + (pulled.row?.id ?? "") :
+    const flags = Number(surface) + 2 * Number(albedo) + 4 * Number(coat) + 8 * Number(apart);
+    const variant = grouped || cutout || origin || shaded || pulled ? base + 48 * (flags + 16 * (mat.id + 1)) : base;
+    const key = pulled ? variant + (this.scalar ? "r" : "s") + (delta ? "m" : "") + (id?.id ?? "") + ":" + (pulled.row?.id ?? "") :
       delta || position ? variant + ":" + (delta?.id ?? "") + ":" + (position?.id ?? "") : variant;
     const entry = this.entries.get(key) ??
       this.create(key, source, { flat, grouped, shaded, position, pulled, motion, output: cutout || this.attachments, own: variant !== base });
@@ -169,14 +187,14 @@ export class NormalMaterials {
     if (entry.origin !== origin) {
       entry.origin = origin;
       normal.mrtNode =
-        origin || id || delta || shaded
+        origin || id || delta || (shaded && !this.pane)
           ? mrt({
               ...(origin
                 ? { shadowDelta: vec4(vec3(sourceGraph(source, origin) as THREE.Node<"vec3">).sub(positionWorld), 0) }
                 : {}),
               ...(id ? { shadowDelta: meshletSurface(id, this.scalar) } : {}),
               ...(delta ? { vertexDelta: vec4(delta, 1) } : {}),
-              ...(surface ? { reflectionSurface: reflectionSurface(source) } : {}),
+              ...(surface ? { reflectionSurface: reflectionSurface(source, apart) } : {}),
               ...(albedo ? { materialAlbedo: materialAlbedo(source) } : {}),
             })
           : null;
@@ -210,7 +228,7 @@ export class NormalMaterials {
           }
         }
       }
-      normal.alphaTest = mat.alphaTest;
+      normal.alphaTest = this.pane ? Math.max(mat.alphaTest, CLEAR) : mat.alphaTest;
       normal.opacity = mat.opacity;
     }
     return normal;
@@ -243,11 +261,8 @@ export class NormalMaterials {
       return this.pane ? receiverRoughness(m) : packReceiver(m, object ?? undefined);
     });
     const n = flat ? normalWorldGeometry : negateOnBackSide(normalWorldGeometry);
-    const metal = this.pane && uniform(0).onObjectUpdate(({ object }) => {
-      const m = group ?? ((object as THREE.Mesh).material as THREE.MeshStandardMaterial);
-      return m.metalness ?? 0;
-    });
-    const data = motion ? motion.pack(n, group, pulled?.row) : metal ? vec4(packNormal(n), metal, width) : vec4(n, width);
+    const data = motion ? motion.pack(n, group, pulled?.row) : !this.pane ? vec4(n, width) :
+      shaded ? sharpPixels(source) : vec4(packNormal(n), width, 1);
     if (output) normal.outputNode = data;
     else normal.fragmentNode = data;
     const entry: Entry = { frame: -1, view: -1, version: source.version, material: normal };
