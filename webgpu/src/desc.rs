@@ -330,7 +330,9 @@ pub fn bind_group_layout(j: &J) -> R<Vec<wgpu::BindGroupLayoutEntry>> {
             // default is what pages that rely on `{}` dictionaries expect.
             wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }
         };
-        out.push(wgpu::BindGroupLayoutEntry { binding, visibility, ty, count: None });
+        // Not in WebGPU: so many of them, as a `binding_array`.
+        let count = std::num::NonZeroU32::new(u32_of(e, "count", 0)?);
+        out.push(wgpu::BindGroupLayoutEntry { binding, visibility, ty, count });
     }
     Ok(out)
 }
@@ -353,6 +355,8 @@ pub enum BgResource {
     Buffer { id: u32, offset: u64, size: Option<u64> },
     /// a GPUSampler, GPUTextureView, GPUTexture or GPUBuffer by id
     Object(u32),
+    /// the GPUTextureViews or GPUSamplers of a `binding_array`
+    Table(Vec<u32>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -375,11 +379,25 @@ pub fn bind_group(j: &J) -> R<BindGroupSpec> {
                 offset: u64_of(r, "offset", 0)?,
                 size: if get(r, "size").is_some() { Some(u64_of(r, "size", 0)?) } else { None },
             },
+            J::Array(ids) => BgResource::Table(ids.iter().map(|id| id.as_u64().unwrap_or(0) as u32).collect()),
             v => return Err(format!("invalid binding resource {v}")),
         };
         entries.push((binding, res));
     }
     Ok(BindGroupSpec { label: label(j), layout, entries })
+}
+
+enum Table<'a> {
+    Views(Vec<&'a wgpu::TextureView>),
+    Samplers(Vec<&'a wgpu::Sampler>),
+}
+
+fn table<'a>(binding: u32, ids: &[u32], slab: &'a Slab) -> R<Table<'a>> {
+    let wrong = |id: &u32| format!("binding {binding}: object {id} cannot be in a table");
+    if let Some(Res::Sampler(_)) = ids.first().and_then(|id| slab.get(*id)) {
+        return ids.iter().map(|id| if let Some(Res::Sampler(s)) = slab.get(*id) { Ok(s) } else { Err(wrong(id)) }).collect::<R<_>>().map(Table::Samplers);
+    }
+    ids.iter().map(|id| if let Some(Res::View(v)) = slab.get(*id) { Ok(&v.view) } else { Err(wrong(id)) }).collect::<R<_>>().map(Table::Views)
 }
 
 impl BindGroupSpec {
@@ -394,9 +412,20 @@ impl BindGroupSpec {
                 }
             }
         }
+        let mut tables = Vec::new();
+        for (binding, r) in &self.entries {
+            if let BgResource::Table(ids) = r {
+                tables.push(table(*binding, ids, slab)?);
+            }
+        }
+        let mut tables = tables.iter();
         let mut entries = Vec::with_capacity(self.entries.len());
         for (binding, r) in &self.entries {
             let resource = match r {
+                BgResource::Table(_) => match tables.next().unwrap() {
+                    Table::Views(views) => wgpu::BindingResource::TextureViewArray(views),
+                    Table::Samplers(samplers) => wgpu::BindingResource::SamplerArray(samplers),
+                },
                 BgResource::Buffer { id, offset, size } => {
                     let b = slab.buffer(*id)?;
                     b.arguments.iter().for_each(|known| known.bound());
@@ -731,9 +760,11 @@ mod tests {
             {"binding": 2, "visibility": 2, "texture": {"sampleType": "depth", "viewDimension": "2d-array"}},
             {"binding": 3, "visibility": 4, "storageTexture": {"format": "rgba16float", "access": "read-write"}},
             {"binding": 4, "visibility": 2, "texture": {}},
+            {"binding": 5, "visibility": 4, "texture": {}, "count": 64},
         ]}))
         .unwrap();
-        assert_eq!(e.len(), 5);
+        assert_eq!(e.len(), 6);
+        assert_eq!((e[4].count, e[5].count), (None, std::num::NonZeroU32::new(64)));
         assert_eq!(e[0].visibility, wgpu::ShaderStages::VERTEX_FRAGMENT);
         assert!(matches!(e[0].ty, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: None }));
         assert!(matches!(e[1].ty, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison)));
@@ -741,9 +772,9 @@ mod tests {
         assert!(matches!(e[3].ty, wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::ReadWrite, format: TextureFormat::Rgba16Float, .. }));
         assert!(matches!(e[4].ty, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, .. }));
         assert_eq!(pipeline_layout(&json!({"bindGroupLayouts": [5, null, 7]})).unwrap(), vec![Some(5), None, Some(7)]);
-        let g = bind_group(&json!({"layout": 9, "entries": [{"binding": 0, "resource": {"buffer": 3, "offset": 256, "size": 64}}, {"binding": 1, "resource": 12}]})).unwrap();
+        let g = bind_group(&json!({"layout": 9, "entries": [{"binding": 0, "resource": {"buffer": 3, "offset": 256, "size": 64}}, {"binding": 1, "resource": 12}, {"binding": 2, "resource": [7, 8]}]})).unwrap();
         assert_eq!(g.layout, 9);
-        assert_eq!(g.entries, vec![(0, BgResource::Buffer { id: 3, offset: 256, size: Some(64) }), (1, BgResource::Object(12))]);
+        assert_eq!(g.entries, vec![(0, BgResource::Buffer { id: 3, offset: 256, size: Some(64) }), (1, BgResource::Object(12)), (2, BgResource::Table(vec![7, 8]))]);
         assert!(bind_group(&json!({"layout": 9, "entries": [{"binding": 0}]})).is_err());
     }
 

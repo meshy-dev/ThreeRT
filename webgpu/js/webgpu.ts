@@ -1332,6 +1332,7 @@ export class GPUDevice extends EventTarget {
   createSampler(desc?: any) { return new GPUSampler(this._create("createSampler", desc), desc?.label); }
   createBindGroupLayout(desc: any) { return new GPUBindGroupLayout(this._create("createBindGroupLayout", desc), desc.label); }
   createPipelineLayout(desc: any) { return new GPUPipelineLayout(this._create("createPipelineLayout", desc), desc.label); }
+  /** The resource of an entry can also be a list of views or of samplers, for a `binding_array` in WGSL. */
   createBindGroup(desc: any) {
     const refs: GPUObjectBase[] = [];
     const group = new GPUBindGroup(this._create("createBindGroup", desc, refs), desc.label);

@@ -5,6 +5,7 @@ import { attributesWGSL, channelsWGSL } from "../scene/attributes.ts";
 import { decalsWGSL } from "../scene/decals.ts";
 import { gradientWGSL } from "../lights/environment.ts";
 import { fieldsWGSL } from "../scene/fields.ts";
+import { textureTable } from "../scene/surface.ts";
 import { diskWGSL } from "../lights/highlights.ts";
 import { hitRowsWGSL } from "../materials/hit-rows.ts";
 import { lightWalkWGSL } from "../lights/light-grid.ts";
@@ -30,7 +31,7 @@ fn cubeAt(slot: f32, direction: vec3f, level: f32) -> vec4f {
 `;
 }
 
-function mapsWGSL(count: number, packed: boolean, channels: boolean) {
+function mapsWGSL(count: number | "table", packed: boolean, channels: boolean) {
   if (!count && !packed) return `
 fn mapLevel(slot: f32, uv: vec2f, transform: bool, level: f32) -> vec4f { return vec4f(1.0); }
 fn mapGrad(slot: f32, uv: vec2f, transform: bool, pixel: mat2x2f, offset: vec2f) -> vec4f { return vec4f(1.0); }
@@ -38,26 +39,27 @@ fn mapSize(slot: f32, level: u32) -> vec2u { return vec2u(1); }
 fn modelTexture(model: vec4f, uv: vec2f, meshUV: bool) -> vec4f { return vec4f(1); }
 fn loadAt(slot: f32, pos: vec2i, level: u32) -> vec4f { return vec4f(0); }
 `;
-  const names = Array.from({ length: count }, (_, i) => i);
+  const names = Array.from({ length: count === "table" ? 0 : count }, (_, i) => i);
+  // One read of the texture with this number: straight from the table, or with a case for each binding.
+  const read = (of: (image: string, filter: string) => string, other: string) => count === "table" ? `if (slot <= 0.0) { return ${other}; }
+  return ${of("images[u32(slot)-1u]", "filters[u32(transforms[u32(slot)-1u].y.w)]")};` : `switch u32(slot) {
+    ${names.map(i => `case ${i+1}u: { return ${of(`image${i}`, `filter${i}`)}; }`).join("\n")}
+    default: { return ${other}; }
+  }`;
   return /* wgsl */ `
 struct UvTransform { x: vec4f, y: vec4f }
 @group(0) var<storage,read> transforms: array<UvTransform>;
-${names.map(i => `@group(0) var image${i}: texture_2d<f32>;
+${count === "table" ? `@group(1) var images: binding_array<texture_2d<f32>, ${textureTable.textures}>;
+@group(1) var filters: binding_array<sampler, ${textureTable.samplers}>;` : names.map(i => `@group(0) var image${i}: texture_2d<f32>;
 @group(0) var filter${i}: sampler;`).join("\n")}
 
 ${packed ? `@group(0) var compactMaps: texture_2d_array<f32>;` : ""}
 
 fn mapSize(slot: f32, level: u32) -> vec2u {
-  switch u32(slot) {
-    ${names.map(i => `case ${i+1}u: { return textureDimensions(image${i},min(level,textureNumLevels(image${i})-1u)); }`).join("\n")}
-    default: { return ${packed ? "textureDimensions(compactMaps,0)" : "vec2u(1)"}; }
-  }
+  ${read(image => `textureDimensions(${image},min(level,textureNumLevels(${image})-1u))`, packed ? "textureDimensions(compactMaps,0)" : "vec2u(1)")}
 }
 fn loadAt(slot: f32, pos: vec2i, level: u32) -> vec4f {
-  switch u32(slot) {
-    ${names.map(i => `case ${i+1}u: { return textureLoad(image${i},pos,level); }`).join("\n")}
-    default: { return ${packed ? "textureLoad(compactMaps,pos,i32(transforms[u32(slot)-1u].y.w),0)" : "vec4f(0)"}; }
-  }
+  ${read(image => `textureLoad(${image},pos,level)`, packed ? "textureLoad(compactMaps,pos,i32(transforms[u32(slot)-1u].y.w),0)" : "vec4f(0)")}
 }
 fn wrapUV(x: f32, mode: u32) -> f32 {
   if (mode == 2u) { return 1.0 - abs(fract(x * 0.5) * 2.0 - 1.0); }
@@ -97,10 +99,7 @@ fn mapLevel(slot: f32, uv: vec2f, transform: bool, level: f32) -> vec4f {
   let t = transforms[u32(slot)-1u];
   let p = vec3f(${channels ? "uvChannel(uv, (u32(t.x.w) >> 4u)&3u)" : "uv"}, 1);
   let xy = select(uv, vec2f(dot(t.x.xyz, p), dot(t.y.xyz, p)), transform);
-  switch u32(slot) {
-    ${names.map(i => `case ${i + 1}u: { return textureSampleLevel(image${i}, filter${i}, xy, level); }`).join("\n")}
-    default: { return ${packed ? "packedMap(slot, xy)" : "vec4f(1)"}; }
-  }
+  ${read((image, filter) => `textureSampleLevel(${image}, ${filter}, xy, level)`, packed ? "packedMap(slot, xy)" : "vec4f(1)")}
 }
 // The sampler finds the level, and how many reads it takes, from the two axes of what a pixel covers.
 fn mapGrad(slot: f32, uv: vec2f, transform: bool, pixel: mat2x2f, offset: vec2f) -> vec4f {
@@ -118,16 +117,13 @@ fn mapGrad(slot: f32, uv: vec2f, transform: bool, pixel: mat2x2f, offset: vec2f)
   }
   // An upscaler gets finer textures, like in the view.
   axes = axes * exp2(params.textureBias);
-  switch u32(slot) {
-    ${names.map(i => `case ${i + 1}u: { return textureSampleGrad(image${i}, filter${i}, xy, axes[0], axes[1]); }`).join("\n")}
-    default: { return ${packed ? "packedMap(slot, xy)" : "vec4f(1)"}; }
-  }
+  ${read((image, filter) => `textureSampleGrad(${image}, ${filter}, xy, axes[0], axes[1])`, packed ? "packedMap(slot, xy)" : "vec4f(1)")}
 }
 `;
 }
 
 /** The tables of the materials, for whatever a ray hits. */
-export const tablesWGSL = (textures: number, packed: boolean, cubes: number, fieldLevels: readonly number[], uv: boolean, groups: boolean, extra: boolean, channels: boolean) => /* wgsl */ `
+export const tablesWGSL = (textures: number | "table", packed: boolean, cubes: number, fieldLevels: readonly number[], uv: boolean, groups: boolean, extra: boolean, channels: boolean) => /* wgsl */ `
 ${hitRowsWGSL(groups)}
 struct Material { mp: array<vec4f,8>, mt: array<vec4f,2>, detail: vec4f, attenuation: vec4f, coverage: vec4f, coat: vec4f, ${physicalFields}, spill: vec4f }
 ${uv ? "@group(0) var<storage, read> corners: array<vec4u>;" : ""}

@@ -140,9 +140,12 @@ async function main() {
   });
   const banner = patch(0,255,0);
   banner.position.copy(target.position);
+  // A device with a table for all of them packs and copies none.
+  const { device } = renderer.backend as unknown as { device: GPUDevice };
+  const packs = Number(!device.features.has("threert-texture-tables"));
   const usage = (n: number, pages: number, copies: number) => {
     const s = pass.stats;
-    check(s.sampledTextures === n && s.packedTextures === pages && s.textureCopies === copies &&
+    check(s.sampledTextures === n && s.packedTextures === pages * packs && s.textureCopies === copies * packs &&
       !s.skippedTextures, "texture cache: " + JSON.stringify(s));
   };
   scene.add(...extras.slice(0,12));

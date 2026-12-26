@@ -312,7 +312,7 @@ test("secondary filters change bindings without duplicating the material graph o
       assert.equal(textures.count, n);
       assert.equal(textures.packed, 0);
       assert.equal(textures.copies, 0);
-      assert.equal(list.length, 1 + 2 * textures.bindings);
+      assert.equal(list.length, 1 + 2 * Number(textures.bindings));
       assert.ok(list.every(Boolean));
       return hits.paths!("receivers");
     };
@@ -320,6 +320,46 @@ test("secondary filters change bindings without duplicating the material graph o
     assert.equal(variant(9), variant(12));
     assert.notEqual(variant(8), variant(9));
     hits.dispose();
+    // With a table all of them are as they are, and another one changes no shader.
+    const able = { ...device, features: new Set(["threert-texture-tables"]) } as unknown as GPUDevice;
+    const tabled = new BounceMaterials(renderer, able, () => image);
+    const many = Array.from({ length: 1030 }, () => texture.clone());
+    const views = many.map(() => ({ ...image }));
+    const table = new HitTextures(renderer, able, t => views[many.indexOf(t as THREE.DataTexture)]);
+    const fill = (n: number) => {
+      table.begin();
+      for (const t of many.slice(0, n)) table.add(t);
+      table.upload();
+      assert.equal(table.packed + table.copies, 0);
+      const { transforms, ...rest } = table.resources();
+      assert.ok(transforms);
+      return rest as unknown as { images: GPUTexture[]; filters: GPUSampler[] };
+    };
+    const few = fill(2);
+    assert.deepEqual([few.images, few.filters.length], [views.slice(0, 2), 1]);
+    assert.equal(fill(2).images, few.images);
+    many[1].wrapS = THREE.RepeatWrapping;
+    const wrapped = fill(2);
+    assert.notEqual(wrapped.images, few.images);
+    assert.deepEqual(
+      wrapped.filters.map(f => (f as GPUSamplerDescriptor).addressModeU),
+      ["clamp-to-edge", "repeat"]
+    );
+    assert.equal(fill(40).images.length, 40);
+    assert.equal(table.skipped, 0);
+    assert.equal(fill(1030).images.length, 1024);
+    assert.equal(table.skipped, 6);
+    table.dispose();
+    const shader = (n: number) => {
+      tabled.begin(new THREE.Scene(), new THREE.PerspectiveCamera(), ViewParams.create(), 0);
+      for (const t of many.slice(0, n)) tabled.textures.add(t);
+      tabled.assemble();
+      return tabled.paths!("receivers");
+    };
+    assert.equal(shader(1), shader(40));
+    assert.match(shader(1), /textureSampleGrad\(images\[u32\(slot\)-1u\], filters\[/);
+    assert.doesNotMatch(shader(0), /binding_array/);
+    tabled.dispose();
     const narrow = { limits: { ...device.limits, maxSamplersPerShaderStage: 5 } } as GPUDevice;
     const capped = new HitTextures(renderer, narrow, () => image);
     capped.count = 7;

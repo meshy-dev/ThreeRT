@@ -267,11 +267,14 @@ async function main() {
   grid.colorNode = vec4(prefix.mul(uniform(0)).add(source.rgb), source.a);
   grid.needsUpdate = true;
   await shot("packed", 2);
-  check(rt.stats.packedTextures > 0, "expected an overflow texture");
+  // (A table has room for all of them, and nothing to copy.)
+  const { device } = r.backend as unknown as { device: GPUDevice };
+  const overflow = !device.features.has("threert-texture-tables");
+  check(rt.stats.packedTextures > 0 === overflow, "unexpected number of overflow textures");
   ink.value.set(1, 0, 0);
   paintInto(alternate);
   await shot("packed-update", 2);
-  check(rt.stats.textureCopies > 0, "rendered atlas was not refreshed");
+  check(rt.stats.textureCopies > 0 === overflow, "rendered atlas was not refreshed");
   for (const t of extra) t.dispose();
   atlas.dispose();
   alternate.dispose();
