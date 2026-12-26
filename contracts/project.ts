@@ -8,10 +8,32 @@ import type { Size } from "./host.ts";
 /** `fixed`: the page has one size and is scaled as a whole. `dynamic`: it lays itself out for the size it gets, any size where it names no `min` or `max`. */
 export type Viewport = { fixed: Size } | { dynamic: { initial: Size; min?: Size; max?: Size } };
 
+/** One of the game's HUDs, by its file. The file's kind says what draws it; `needs` is what else this one is made for (`display.auxiliary`). */
+export interface HudFile { entry: string; needs?: CapabilityId[] }
+/** A HUD's file and everything its host has to have. */
+export interface HudWay { entry: string; needs: CapabilityId[] }
+
+const KINDS: [RegExp, CapabilityId][] = [[/\.html?$/i, "ui.html"], [/\.[jt]sx$/i, "ui.components"]];
+const drawnBy = (entry: string) => KINDS.find(([kind]) => kind.test(entry))?.[1];
+
+/**
+ * The HUDs a project has, the one it likes best first (docs/HUD.md). Without `hud`, a project with `html` has it in
+ * there. An empty list: the game draws what it has to say in its own scene, and needs nothing of a host.
+ */
+export function hudWays(m: { hud?: HostFields["hud"]; html?: unknown }): HudWay[] | undefined {
+  if (m.hud === undefined) return m.html ? [{ entry: String(m.html), needs: ["ui.html"] }] : undefined;
+  return (typeof m.hud === "string" ? [m.hud] : m.hud).map(one => {
+    const { entry, needs = [] } = typeof one === "string" ? { entry: one } : one, kind = drawnBy(entry);
+    return { entry, needs: [...new Set([...kind ? [kind] : [], ...needs])] };
+  });
+}
+
 export interface HostFields {
   /** Ids of the hosts it is made for. Without them, every host whose contract fits. */
   hosts?: string[];
   viewport?: Viewport;
+  /** The file of its HUD: a page, or a tree of components. Several files are several HUDs, the one it likes best first. */
+  hud?: string | (string | HudFile)[];
   /** It cannot run without these. */
   requires?: CapabilityId[];
   /** It uses these where they are (`ThreeRT.has`) and does without elsewhere. */
@@ -31,6 +53,7 @@ export interface Collection {
 
 const size: JsonSchema = { type: "array", items: { type: "integer", minimum: 1, maximum: 16384 }, minItems: 2, maxItems: 2 };
 const ids: JsonSchema = { type: "array", items: { type: "string", pattern: CAPABILITY_RE.source, description: "a capability id such as widget.shape" }, uniqueItems: true };
+const hudFile: JsonSchema = { type: "string", pattern: "\\.([hH][tT][mM][lL]?|[jJtT][sS][xX])$", description: "a page (.html) or components (.tsx, .jsx)" };
 export const HOST_FIELDS: Record<keyof HostFields, JsonSchema> = {
   hosts: { type: "array", items: { type: "string", pattern: "^[a-z][a-z0-9]*(-[a-z0-9]+)*$", description: "the id of a host" }, minItems: 1, uniqueItems: true },
   viewport: {
@@ -39,6 +62,9 @@ export const HOST_FIELDS: Record<keyof HostFields, JsonSchema> = {
       { type: "object", additionalProperties: false, required: ["dynamic"], properties: { dynamic: {
         type: "object", additionalProperties: false, required: ["initial"], properties: { initial: size, min: size, max: size } } } },
     ],
+  },
+  hud: {
+    anyOf: [hudFile, { type: "array", items: { anyOf: [hudFile, { type: "object", additionalProperties: false, required: ["entry"], properties: { entry: hudFile, needs: ids } }] } }],
   },
   requires: ids,
   enhances: ids,
@@ -57,10 +83,11 @@ export function validateHostFields(m: Record<string, unknown>): string[] {
   const problems: string[] = [];
   for (const [key, schema] of Object.entries(HOST_FIELDS)) if (m[key] !== undefined) problems.push(...checkSchema(m[key], schema, "/" + key).map(sentence));
   if (problems.length) return problems;
-  const { requires = [], enhances = [], viewport } = m as HostFields;
+  const { requires = [], enhances = [], viewport } = m as HostFields, hud = m.hud === undefined ? [] : hudWays(m)!;
+  if (new Set(hud.map(w => w.entry)).size < hud.length) problems.push("hud names a file twice");
   for (const id of requires) if (enhances.includes(id)) problems.push(`${id} is in both requires and enhances`);
   // A project that names no host has nobody to define other ids.
-  if (!m.hosts) for (const id of unknownCapabilities([...requires, ...enhances])) problems.push(`${id} is not a capability ThreeRT defines; name the host that has it in hosts`);
+  if (!m.hosts) for (const id of unknownCapabilities([...new Set([...requires, ...enhances, ...hud.flatMap(w => w.needs)])])) problems.push(`${id} is not a capability ThreeRT defines; name the host that has it in hosts`);
   if (viewport && "dynamic" in viewport) {
     const { initial, min = initial, max = initial } = viewport.dynamic;
     if ([0, 1].some(i => min[i] > initial[i] || initial[i] > max[i])) problems.push("viewport.dynamic: initial must lie between min and max");

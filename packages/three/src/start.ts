@@ -271,7 +271,9 @@ export async function start<L extends Level>(o: StartOptions<L>): Promise<void> 
 function install(budget: number, held: () => number, input: readonly string[], inputScheme: Scheme) {
   const g = globalThis as { ThreeRT?: unknown };
   if (g.ThreeRT) return;
-  const capabilities = ["display.viewport.live", "ui.html", "memory.budget", "memory.held", ...input], nobody = () => null;
+  // `threert build web` leaves this for a game with a HUD of components (cli/src/hud.ts).
+  const components = "__threertGame" in g ? ["ui.components"] : [];
+  const capabilities = ["display.viewport.live", "ui.html", ...components, "memory.budget", "memory.held", ...input], nobody = () => null;
   g.ThreeRT = {
     host: { id: "browser", platform: "web", form: "window", capabilities },
     has: (id: string) => capabilities.includes(id),

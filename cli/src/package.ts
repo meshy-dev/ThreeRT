@@ -30,7 +30,8 @@ const MAX_SCRIPT = 32 << 20;
 
 export interface PackageOptions { out?: string; release?: boolean }
 
-const blank = (name: string) => `<!doctype html>
+/** The page of a project that has none. */
+export const blankPage = (name: string) => `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -60,10 +61,17 @@ function builtWith() {
 
 const sha256 = (data: Buffer) => createHash("sha256").update(data).digest("hex");
 
+/** Copies the asset folder to where the page finds it: its place below `root`, the site root. */
+export function stageAssets(project: string, m: AppManifest, out: string) {
+  if (!m.assets) return;
+  const from = resolve(project, m.assets), at = relative(resolve(project, m.root ?? "."), from);
+  if (at.startsWith("..")) throw new Error("assets must be inside root");
+  cpSync(from, join(out, at), { recursive: true, dereference: true, filter: src => !src.split(/[\\/]/).pop()!.startsWith(".") });
+}
+
 export async function packageProject(project: string, m: AppManifest, opts: PackageOptions = {}) {
   const entry = scriptEntry(project, m);
   const out = resolve(opts.out ?? join(project, ".threert", "package"));
-  const root = resolve(project, m.root ?? ".");
   rmSync(out, { recursive: true, force: true });
   mkdirSync(out, { recursive: true });
   const release = opts.release ?? true;
@@ -113,13 +121,8 @@ export async function packageProject(project: string, m: AppManifest, opts: Pack
   // The page evaluates the module as a function body: an entry that exports is a library, not a game.
   if (exports.length) throw new Error(`${m.entry} exports ${exports.slice(0, 3).join(", ")}: the entry must be the game itself`);
   if (Buffer.byteLength(code) > MAX_SCRIPT) throw new Error(`game.js is ${(Buffer.byteLength(code) / 1048576).toFixed(1)} MiB; keep it under ${MAX_SCRIPT >> 20} MiB and fetch data from the assets folder`);
-  writeFileSync(join(out, "index.html"), m.html ? readFileSync(resolve(project, m.html), "utf8") : blank(m.name));
-  if (m.assets) {
-    const from = resolve(project, m.assets);
-    const at = relative(root, from);
-    if (at.startsWith("..")) throw new Error("assets must be inside root");
-    cpSync(from, join(out, at), { recursive: true, dereference: true, filter: src => !src.split(/[\\/]/).pop()!.startsWith(".") });
-  }
+  writeFileSync(join(out, "index.html"), m.html ? readFileSync(resolve(project, m.html), "utf8") : blankPage(m.name));
+  stageAssets(project, m, out);
 
   const files: Record<string, { bytes: number; sha256: string }> = {};
   for (const path of walk(out)) {

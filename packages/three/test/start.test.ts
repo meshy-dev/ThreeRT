@@ -164,7 +164,12 @@ test("a page is played in the way that the device and the page both have", async
   assert.equal(await scheme({ phone: true }, { keyboard: input.keyboard }), "input");
 });
 
-test("a page finds the browser where it finds every other host", async () => {
+test("a page finds the browser where it finds every other host", async t => {
+  // Without `threert build web`, a page has nothing that draws components.
+  await browser({}).tab();
+  assert.equal((globalThis as any).ThreeRT.has("ui.components"), false);
+  t.after(() => { delete (globalThis as any).__threertGame; });
+  (globalThis as any).__threertGame = [];
   await browser({}).tab();
   const { ThreeRT } = globalThis as any, host = JSON.parse(readFileSync(new URL("../../../hosts/browser/threert.host.json", import.meta.url), "utf8"));
   assert.deepEqual([ThreeRT.memory.budget(), ThreeRT.memory.held(), ThreeRT.memory.availableGpu()], [4 * G, 0, null]);

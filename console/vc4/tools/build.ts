@@ -1,23 +1,27 @@
 // Builds an app for the VideoCore IV backend into out/console-vc4, or into
-// out/console-vc4-<name> for one that is not app/main.ts:
-//   bun console/vc4/tools/build.ts [app.ts] [--demos=6] [--trials=300]
+// out/console-vc4-<name> for another one than app/main.ts:
+//   bun console/vc4/tools/build.ts [app.ts] [--hud=hud.tsx] [--name=cards] [--demos=6] [--trials=300]
+// `--hud` is its HUD of components (docs/HUD.md), a script of its own that shares
+// with the app what both import; app/main.ts has app/hud.tsx.
 // 1. bundles the script and unpacks its assets, 2. runs it for some frames with
 // `vc4rt record`, which lists the programs it draws with and cooks its textures,
 // 3. compiles those programs from TSL to QPU code, one process each.
 // THREERT_VC4 is a checkout of threert-vc4, beside this repository by default.
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import { inflateSync } from "node:zlib";
+import { compileHud, shareSource } from "../../../cli/src/hud.ts";
 
 const HERE = resolve(import.meta.dir, ".."), ROOT = resolve(HERE, "../..");
 const VC4 = resolve(process.env.THREERT_VC4 ?? [join(ROOT, "../threert-vc4"), join(ROOT, "../../threert-vc4")].find((d) => existsSync(join(d, "compiler/src/tsl.ts"))) ?? "../threert-vc4");
 const app = resolve(process.argv.slice(2).find((a) => !a.startsWith("--")) ?? join(HERE, "app/main.ts"));
-const OUT = join(ROOT, app.endsWith("/main.ts") ? "out/console-vc4" : `out/console-vc4-${basename(app, ".ts")}`), CACHE = join(ROOT, "out/console-vc4-programs");
+const option = (name: string) => process.argv.find((a) => a.startsWith(`--${name}`))?.split("=")[1] ?? (process.argv.includes(`--${name}`) ? "" : undefined);
+const own = app === join(HERE, "app/main.ts"), name = option("name") ?? basename(app, extname(app)), hud = option("hud") ?? (own ? join(HERE, "app/hud.tsx") : undefined);
+const OUT = join(ROOT, own ? "out/console-vc4" : `out/console-vc4-${name}`), CACHE = join(ROOT, "out/console-vc4-programs");
 const COMPILER = join(VC4, "compiler/src");
 const { bundle, compileMaterial } = await import(join(COMPILER, "material.ts"));
 const { adopt, material } = await import(join(COMPILER, "tsl.ts"));
-const option = (name: string) => process.argv.find((a) => a.startsWith(`--${name}`))?.split("=")[1] ?? (process.argv.includes(`--${name}`) ? "" : undefined);
 
 /** Schedules the compiler tries per program; fewer build faster. */
 const trials = Number(option("trials") ?? 300);
@@ -62,11 +66,16 @@ const run = async (command: string[], cwd = ROOT): Promise<void> => {
 
 mkdirSync(join(OUT, "assets"), { recursive: true });
 mkdirSync(CACHE, { recursive: true });
+for (const file of ["hud.js", "hud.pak", "main.pak"]) rmSync(join(OUT, file), { force: true });
+const made = hud === undefined ? undefined : await compileHud({ game: app, hud, host: join(VC4, "pocket.host.json"), packages: ROOT, work: join(ROOT, "out/hud", `${own ? "showcase" : name}-vc4`) });
+if (made) for (const end of ["js", "pak"]) copyFileSync(end === "js" ? made.script : made.pak, join(OUT, `hud.${end}`));
 const built = await Bun.build({
-  entrypoints: [app], target: "browser", format: "iife", minify: { syntax: true, whitespace: true },
+  entrypoints: ["threert:app"], target: "browser", format: "iife", minify: { syntax: true, whitespace: true },
   plugins: [{
     name: "showcase",
     setup(b) {
+      b.onResolve({ filter: /^threert:app$/ }, () => ({ path: "app", namespace: "made" }));
+      b.onLoad({ filter: /.*/, namespace: "made" }, () => ({ contents: `${shareSource(made?.shared ?? [])}import ${JSON.stringify(app)};`, loader: "ts", resolveDir: dirname(app) }));
       b.onResolve({ filter: /^@pocketjs\/framework\/pak$/ }, () => ({ path: join(HERE, "app/assets.ts") }));
       // `NodeMaterials` lowers nodes with the compiler's front end, which has to
       // take them from the copy of three that made them.
@@ -96,11 +105,11 @@ for (const file of [join(HERE, "materials.ts"), join(HERE, "layout.ts"), ...read
 const key = version.digest("hex").slice(0, 16);
 const files = names.map((name) => join(CACHE, `${name.replaceAll(" ", "_")}.${key}.json`));
 const waiting = names.map((name, n) => ({ name, file: files[n]! })).filter(({ file }) => !existsSync(file));
-const start = performance.now(), made = waiting.length;
+const start = performance.now(), compiled = waiting.length;
 await Promise.all(Array.from({ length: Math.max(2, navigator.hardwareConcurrency >> 1) }, async () => {
-  for (let job = waiting.shift(); job; job = waiting.shift()) await run([process.execPath, import.meta.path, app, `--program=${job.name}`, `--to=${job.file}`, `--trials=${trials}`]);
+  for (let job = waiting.shift(); job; job = waiting.shift()) await run([process.execPath, import.meta.path, app, `--name=${name}`, `--program=${job.name}`, `--to=${job.file}`, `--trials=${trials}`]);
 }));
 const programs = files.map((file) => JSON.parse(readFileSync(file, "utf8")));
 await Bun.write(join(OUT, "programs.qpu"), bundle(programs));
 for (const p of programs) console.log(`${p.name.padEnd(52)} fragment ${String(p.fs.length).padStart(3)} (${p.fs.estimate} cycles, ${p.fs.threaded ? 2 : 1} threads, ${p.fs.varyings.length} varyings)  vertex ${p.vs.length}  coordinate ${p.cs.length}`);
-console.log(`${made} of ${names.length} programs compiled in ${((performance.now() - start) / 1000).toFixed(1)} s; ${dirname(OUT) && OUT}`);
+console.log(`${compiled} of ${names.length} programs compiled in ${((performance.now() - start) / 1000).toFixed(1)} s; ${dirname(OUT) && OUT}`);

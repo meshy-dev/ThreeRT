@@ -10,10 +10,12 @@ console/js/renderer.ts        walks the scene, as on every console
        └─ programs.qpu        console/vc4/materials.ts, compiled by threert-vc4 `compiler/`
 ```
 
-- **Build**: `bun console/vc4/tools/build.ts [app.ts]` writes `out/console-vc4/`, or `out/console-vc4-<name>/` for another app than `app/main.ts`. It bundles the script, runs it on the build machine for 8 frames of each scene with `vc4rt record`, cooks the textures those frames use, and compiles the programs they draw with. A program is named by what it does (`lit map mrao emap nmap emit sun`), so a scene only carries the ones it needs. `THREERT_VC4` is the checkout of `threert-vc4`; the default is beside this repository.
+- **Build**: `bun console/vc4/tools/build.ts [app.ts] [--hud=hud.tsx] [--name=cards]` writes `out/console-vc4/`, or `out/console-vc4-<name>/` for another app than `app/main.ts`. `--hud` is its HUD, which PocketJS compiles into a script of its own, `hud.js`; `app/main.ts` has `app/hud.tsx`. The build bundles the script, runs it on the build machine for 8 frames of each scene with `vc4rt record`, cooks the textures those frames use, and compiles the programs they draw with. A program is named by what it does (`lit map mrao emap nmap emit sun`), so a scene only carries the ones it needs. `THREERT_VC4` is the checkout of `threert-vc4`; the default is beside this repository.
 - **Run**: `FILES=1 sh tools/three.sh demo=1 still=12` in `threert-vc4` copies the build and saves a still from the device; `sh tools/play.sh three` leaves the showcase running.
 - **Look without the device**: `vc4rt three <dir> soft=1 still=8 simTime=2` runs the same lists and QPU programs in software and writes `out/three-0.ppm`.
-- **Controls**: a finger turns the view and two zoom. A tap on the right or left third shows the next or the last scene, one in the middle stops the rotation. A finger held still for 1.5 s ends the program.
+- **HUD**: the host has no document and has `ui.components` ([docs/HUD.md](../../docs/HUD.md)); its contract is [`hosts/videocore`](../../hosts/videocore/threert.host.json). threert-vc4 `src/ui` lays the HUD out with PocketJS and draws it last in the view's pass with the program `hud`. `app/hud.tsx` is the showcase's: a title and four buttons. [`examples/cards`](../../examples/cards) runs here and in a browser with the same `hud.tsx`: `bun console/vc4/tools/build.ts examples/cards/console.ts --hud=examples/cards/hud.tsx --name=cards`.
+- **The app's frame**: the runtime calls `__v3d3d.frame(seconds, touches)`; `touches` has x and y in 0..1 for each finger that is down. A finger that came down on something the HUD painted is not among them.
+- **Controls**: a finger turns the view and two zoom. The buttons show the next or the last scene and switch the rotation and the glow. In `app/main.ts` without its HUD, a tap on the right or left third shows the next or the last scene, and one in the middle stops the rotation. A finger held still for 1.5 s ends the program.
 
 ## An app's own node materials
 
@@ -34,7 +36,7 @@ Double-sided surfaces turn their normal on the reverse side. `wireframe` draws t
 
 ## Measured on the device
 
-1280×720, 4× MSAA, default clocks, all programs per pixel. *GPU* is the time of all passes of a frame, average and longest, over 5 to 22 s with the display paced at 30 fps; after the first second at most one frame per run came late. *Script* is `frame()` of one frame, with the work on four cores.
+1280×720, 4× MSAA, default clocks, all programs per pixel. *GPU* is the time of all passes of a frame, average and longest, over 5 to 22 s with the display paced at 30 fps; after the first second at most one frame per run came late. *Script* is `frame()` of one frame, with the work on four cores, without a HUD. With `app/hud.tsx`, measured on another day for 9 s each: Chrome & Gold 4.7 ms and GPU 29.4 ms, Liquid Metal 11.5 and 21.1 ms, Material Grid 5.9 and 22.1 ms, with no frame late.
 
 | Scene | GPU (longest) | Script | Without pacing |
 |---|---|---|---|

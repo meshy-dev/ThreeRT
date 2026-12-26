@@ -5,6 +5,7 @@
 //   threert dev android|ios          the game from a dev server, reloaded on save
 //   threert run android|ios|macos    build, install and launch the standalone app
 //   threert build android|ios|macos  an installable app: .apk, .app for the simulator, or .app for the Mac's desktop
+//   threert build web                a page for a browser: .threert/web (threert run web serves it)
 //   threert bundle                   only the game's script and files (.threert/bundle)
 //   threert package                  the desktop clients' download of a GitHub project (.threert/package)
 //   threert check [--host <id>]      threert.json, and the hosts the project fits (docs/HOSTS.md)
@@ -23,6 +24,7 @@ const HELP = `threert: package a three.js game for mobile or desktop
   threert dev android|ios        run the game from a dev server and reload it on save
   threert run android|ios|macos  build, install and launch the standalone app
   threert build android|ios      build an installable app (.apk, or .app for the iOS simulator)
+  threert build web              build a page for a browser into .threert/web; threert run web serves it too
   threert build macos            build a widget: an app that is a thing on the Mac's desktop, without a window
                                  (docs/WIDGETS.md); signed for this Mac, or with --identity <name>
   threert build [app.ts|index.html] --renderer hybrid [--analyze]   build a native desktop WebGPURenderer game
@@ -94,6 +96,12 @@ export function parseArgs(argv: string[]): Args {
 
 const str = (args: Args, key: string) => { const v = args.flags.get(key); return typeof v === "string" ? v : undefined; };
 
+function portOf(args: Args) {
+  const port = Number(str(args, "port") ?? 8642);
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error("--port must be from 1024 to 65535");
+  return port;
+}
+
 async function main(argv: string[]) {
   const args = parseArgs(argv);
   const [command, platform] = args._;
@@ -132,7 +140,14 @@ async function main(argv: string[]) {
         console.log(`\n${m.name} ${m.version} (${m.build}) → ${relative(process.cwd(), path)}`);
         return;
       }
-      if (platform !== "android" && platform !== "ios") throw new Error(`threert ${command} android|ios${command === "dev" ? "" : "|macos"}`);
+      if (platform === "web" && command !== "dev") {
+        const { buildWeb, serveFolder } = await import("./src/web.ts"), m = loadManifest(project), port = portOf(args);
+        const made = await buildWeb(project, m, { release, out: str(args, "out") });
+        console.log(`${relative(process.cwd(), made.out)}  ·  game.js ${(made.script / 1024).toFixed(0)} KiB  ·  ${made.files} files${made.hud ? `  ·  HUD ${made.hud}` : ""}`);
+        if (command === "run") { await serveFolder(made.out, port); console.log(`http://127.0.0.1:${port}  (Ctrl+C stops)`); }
+        return;
+      }
+      if (platform !== "android" && platform !== "ios") throw new Error(`threert ${command} android|ios${command === "dev" ? "" : "|macos|web"}`);
       const target = platform === "android" ? await import("./src/android.ts") : await import("./src/ios.ts");
       const m = loadManifest(project);
       const opts = { release, device, iphone: args.flags.has("iphone"), identity: str(args, "identity"), profile: str(args, "profile") };
@@ -143,8 +158,7 @@ async function main(argv: string[]) {
         return;
       }
       if (command === "run") return target.run(project, m, opts);
-      const port = Number(str(args, "port") ?? 8642);
-      if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error("--port must be from 1024 to 65535");
+      const port = portOf(args);
       const { dev } = await import("./src/dev.ts");
       return dev(project, m, target, { device, port, rebuild: args.flags.has("rebuild") });
     }

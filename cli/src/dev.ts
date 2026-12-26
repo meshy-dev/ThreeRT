@@ -29,10 +29,13 @@ export interface Target {
 }
 
 const MIME: Record<string, string> = {
+  html: "text/html; charset=utf-8", wasm: "application/wasm",
   js: "text/javascript", json: "application/json", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp",
   ktx2: "image/ktx2", glb: "model/gltf-binary", gltf: "model/gltf+json", bin: "application/octet-stream", hdr: "image/vnd.radiance",
   mp3: "audio/mpeg", ogg: "audio/ogg", wav: "audio/wav", m4a: "audio/mp4", txt: "text/plain", woff2: "font/woff2", ttf: "font/ttf",
 };
+
+export const mimeOf = (file: string) => MIME[file.slice(file.lastIndexOf(".") + 1).toLowerCase()] ?? "application/octet-stream";
 
 /** The file a dev-server path names: the staged build first, then the project's asset folder. */
 export function resolveDevPath(project: string, m: AppManifest, out: string, url: string): string | undefined {
@@ -54,8 +57,7 @@ export function serve(project: string, m: AppManifest, out: string, port: number
       if (!req.url?.endsWith("favicon.ico")) console.log(`  404 ${req.url}`);
       return;
     }
-    const ext = file.slice(file.lastIndexOf(".") + 1).toLowerCase();
-    res.writeHead(200, { "content-type": MIME[ext] ?? "application/octet-stream", "content-length": statSync(file).size, "cache-control": "no-store" });
+    res.writeHead(200, { "content-type": mimeOf(file), "content-length": statSync(file).size, "cache-control": "no-store" });
     if (req.method === "HEAD") return void res.end();
     createReadStream(file).pipe(res);
   });
