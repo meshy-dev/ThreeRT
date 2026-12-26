@@ -154,7 +154,7 @@ export interface HybridOptions {
   reflectionGuide?: boolean;
   /** Widen highlights by the relief of a normal map that a pixel of the display cannot show, during temporal upscaling. */
   specularAA?: boolean;
-  /** Track reflection history separately in the temporal lighting filter. */
+  /** Smooth what the picture shows of noisy glossy reflections. Their history is the same without it. */
   reflectionDenoising?: boolean;
   /** First specular segment. Both reuse paths fall back to hardware. */
   reflectionMode?: ReflectionMode;
@@ -230,7 +230,7 @@ export interface HybridStats {
   materialGuideBytes: number;
   materialGuideReason: "attachment-limit" | "no-material" | null;
   specularAA: boolean;
-  /** GPU bytes for the two packed reflection histories at render resolution. */
+  /** GPU bytes for the deviation and age of the reflections, for this frame and the last one. */
   reflectionDenoisingBytes: number;
   reflectionGuideReason: "attachment-limit" | "texture-limit" | null;
   /** A validated previous color view is available. Per-hit validation still applies. */
@@ -337,8 +337,7 @@ export interface HybridStats {
   renderWidth: number;
   renderHeight: number;
   historyFrames: number;
-  /** Spatially bounded lighting changes in the latest reprojection. */
-  localLightRegions: number;
+  /** Regions around what moved in the latest frame. */
   localMotionRegions: number;
   /** GPU bytes reserved for sparse ray coverage. Zero when disabled or unavailable. */
   coverageRepairBytes: number;
@@ -410,7 +409,6 @@ export const emptyStats = (): HybridStats => ({
   renderHeight: 0,
   denoiser: "off",
   historyFrames: 0,
-  localLightRegions: 0,
   localMotionRegions: 0,
   coverageRepairBytes: 0,
   reflectionEmitterBytes: 0,
