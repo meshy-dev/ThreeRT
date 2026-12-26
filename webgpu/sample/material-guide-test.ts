@@ -97,6 +97,8 @@ async function main() {
     [new T.MeshPhysicalMaterial({ ...paint, roughness: 0.08 }), 0.08, 0.08, 0.92],
     [new T.MeshPhysicalMaterial({ ...paint, roughness: 0.5, clearcoatMap: none }), 0.5, null, 0.5],
     [new T.MeshPhysicalMaterial({ ...paint, roughness: 0.5, clearcoat: 0 }), 0.5, null, 0.5],
+    // Both layers of this one take their light from the probes, which have one lobe for them.
+    [new T.MeshPhysicalMaterial({ ...paint, roughness: 0.5, clearcoatRoughness: 0.4 }), 0.495, null, 0.504],
   ] as const) {
     const bytes = await pixel(m, true, "reflectionSurface", true);
     const [z, w] = [4, 6].map(i => T.DataUtils.fromHalfFloat(bytes[i] | bytes[i + 1] << 8));

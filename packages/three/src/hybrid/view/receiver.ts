@@ -384,16 +384,17 @@ const ownWidth = (drawn: T.Node<"float">, node: T.Node | null | undefined, mater
   drawn.sub(float(MIRROR).sub(node ? float(node as T.Node<"float">) : material).max(0)).max(0);
 
 /** Where a pixel has a clear coat, its rays are for the coat. A base about as smooth as the coat shares them, and the
- * rougher it is, the more of its light is that of the probes: all of it from a difference of 0.2. */
-const coated = clearcoat.greaterThan(0);
+ * rougher it is, the more of its light is that of the probes: all of it from a difference of 0.2. A coat of 0.3 begins to
+ * need the probes itself. They have a single lobe for each pixel, so it shares that with its base. */
+const coated = clearcoat.greaterThan(0).and(clearcoatRoughness.lessThan(0.3));
 export const probesUnderCoat = coated.select(roughness.sub(clearcoatRoughness).div(0.2).saturate(), float(0));
 
 // How much the rays count, with the roughness of the base above it: see lobeStrength and glossLobe in guide.ts.
 const packUnderCoat = (strength: T.Node<"float">, base: T.Node<"float">) =>
   strength.saturate().add(base.saturate().mul(62).round().add(1).mul(2));
 
-// The lobe of the rays. Two layers have one each if the base has the light of the probes instead. Without probes they
-// share one estimate of the incoming light. Preserve a pure lobe exactly. For a mixture use the relative peak response to
+// The lobe of the rays. Two layers have one each if the base has the light of the probes instead. Otherwise they share
+// one estimate of the incoming light. Preserve a pure lobe exactly. For a mixture use the relative peak response to
 // guide its direction and spread. Never use rounded half-floats to prove a zero.
 export function reflectionSurface(material: T.Material, apart = false) {
   const { base, coat } = lobes(material);
@@ -405,9 +406,10 @@ export function reflectionSurface(material: T.Material, apart = false) {
   if (coat) {
     const coatNormal = clearcoatNormalView.transformNormalByInverseViewMatrix(cameraViewMatrix);
     const coatWidth = ownWidth(clearcoatRoughness, clearcoatRoughnessNode, materialClearcoatRoughness);
-    const fraction = apart ? coated.select(float(1), float(0)) : coat.div(peak.add(coat).max(1e-8));
+    const both = peak.add(coat), part = coat.div(both.max(1e-8)), fraction = apart ? coated.select(float(1), part) : part;
     n = mix(n, coatNormal, fraction);
-    strength = apart ? coated.select(packUnderCoat(peak.mul(probesUnderCoat.oneMinus()).add(coat), roughness), strength) : peak.add(coat).saturate();
+    strength = both.saturate();
+    if (apart) strength = coated.select(packUnderCoat(peak.mul(probesUnderCoat.oneMinus()).add(coat), roughness), strength);
     width = mix(width, coatWidth, fraction);
   }
   return vec4(packNormal(n), width, fullyRough(material).select(float(-1), strength));
