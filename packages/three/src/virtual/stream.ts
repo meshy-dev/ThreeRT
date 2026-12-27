@@ -120,9 +120,10 @@ export class VirtualStore {
 
   constructor(renderer: THREE.WebGPURenderer, options: VirtualStoreOptions = {}) {
     const { memoryMiB = 1024, pixelError = 1, lookahead = 1.5, inFlightMiB = 64, budgetMs = 2, uploadMiB = 16, beside = 6, ...pipeline } = options;
-    // Welded facades and props have about 0.8 vertices a triangle: 26 bytes beside the 12 of its corners.
+    // A cluster takes room for all of its triangles, 12 bytes each. Over the levels of a mesh there are 1.1 vertices of 32
+    // bytes to one: a city seen from its streets has 0.8 in its nearest houses, 1.2 in the far ones, and 1.4 in its leaves.
     const bytes = memoryMiB * 2 ** 20;
-    this.pool = new VirtualPool(renderer, { vertices: Math.floor(bytes * 0.66 / VERTEX_BYTES), clusters: Math.floor(bytes * 0.34 / PER_CLUSTER) });
+    this.pool = new VirtualPool(renderer, { vertices: Math.floor(bytes * 0.74 / VERTEX_BYTES), clusters: Math.floor(bytes * 0.26 / PER_CLUSTER) });
     this.pipeline = new VirtualGeometryPipeline(this.pool, { lodThreshold: pixelError, ...pipeline });
     this.pixelError = pixelError;
     this.lookahead = lookahead;
@@ -322,7 +323,7 @@ export class VirtualStore {
     for (const { s } of queue) {
       if (this.flying >= this.inFlight) break;
       // Not all at once where the mesh is far off its target: a part of it is on screen much sooner.
-      const have = s.geometry.resident?.steps ?? 0, steps = Math.min(s.wanted, have ? have + 2 : 1), last = s.geometry.record.steps[steps - 1];
+      const have = s.geometry.resident?.steps ?? 0, steps = Math.min(s.wanted, have ? have + 4 : 1), last = s.geometry.record.steps[steps - 1];
       if (!this.fetch(s, have, steps)) { clusters += last.clusters; vertices += last.vertices - (have ? s.geometry.record.steps[have - 1].vertices : 0); }
     }
     if (clusters) this.relieve(vertices, clusters);
