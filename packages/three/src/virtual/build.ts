@@ -485,7 +485,7 @@ export function buildVirtualMesh(mesh: MeshData, options: BuildOptions = {}): Bu
     if (!progress && limit > radius * 8) break;
     limit *= GROWTH;
   }
-  all.push(...current);
+  for (const c of current) all.push(c);
   return pack(all, mesh, position, normal, like, options, { lo, hi, center, radius, base });
 }
 
@@ -525,7 +525,9 @@ function buildAggregate(input: MeshData, options: BuildOptions, share: number): 
   const size = area > 0 ? parts.reduce((s, p) => s + p.radius * 2 * p.area, 0) / area : parts.reduce((s, p) => s + p.radius * 2, 0) / parts.length;
   for (const p of parts) p.key = morton((p.center[0] - lo[0]) / extent, (p.center[1] - lo[1]) / extent, (p.center[2] - lo[2]) / extent);
   const center: [number, number, number] = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2];
-  const radius = Math.max(...parts.map(p => Math.hypot(p.center[0] - center[0], p.center[1] - center[1], p.center[2] - center[2]) + p.radius));
+  // One by one: an engine takes no more than some 125,000 arguments in a call.
+  let radius = 0;
+  for (const p of parts) radius = Math.max(radius, Math.hypot(p.center[0] - center[0], p.center[1] - center[1], p.center[2] - center[2]) + p.radius);
   const largest: Sphere = [...center, radius * 2];
   type Group = Cluster & { parts: Part[] };
   const clusters = (list: Part[], level: number, error: number, sphere?: Sphere): Group[] => {
