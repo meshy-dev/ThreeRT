@@ -27,15 +27,15 @@ export const OPERATIONS: Record<string, Operation> = {
     says: "bigger, twice as tall, wider, fatter, thinner, squash it",
     params: { size: times("in every direction"), height: times("up and down only"), width: times("sideways only") },
     run(job) {
-      const { body, target, parts } = job, box = body.bounds(parts), { min, max } = box;
+      const { body, target, parts } = job, { min, max } = body.bounds(parts);
       const tall = job.n("size") * job.n("height"), wide = job.n("size") * job.n("width"), gain = (tall - 1) * (max[1] - min[1]);
       if (tall === 1 && wide === 1) return;
-      const { on, lift, hangs } = target.part && gain ? carried(job, box, gain) : { on: [], lift: 0, hangs: false };
+      const { hangs, moves } = target.part && gain ? carried(job, gain) : { hangs: false, moves: [] };
       // A part that only hangs from something above keeps its upper end in place, any other one its lower end.
       const [x, y, z] = [(min[0] + max[0]) / 2, hangs ? max[1] : min[1], (min[2] + max[2]) / 2];
       body.scaled(parts, [wide, tall, wide], [x * (1 - wide), y * (1 - tall), z * (1 - wide)], !target.part);
-      if (lift) body.scaled(on, [1, 1, 1], [0, lift, 0]);
-      stiff({ ...job, parts: lift ? [...parts, ...on] : parts });
+      for (const { on, by } of moves) body.scaled(on, [1, 1, 1], [0, by, 0]);
+      stiff({ ...job, parts: [...parts, ...moves.flatMap(m => m.on)] });
     },
   },
 
@@ -144,25 +144,33 @@ function repaint(part: Part, colour: (now: Vec3) => Vec3, fresh = 0) {
   if (c) part.color = c.map((alpha, i) => i % 4 === 3 ? alpha : color[i % 4] ? Math.min(1, want[(i >> 2) * 3 + i % 4] / color[i % 4]) : 1);
 }
 
-/** The parts that a scaled part carries: everything that rests on it, on something that rests on it, and so on, with what
- *  hangs from these. `lift`: how far. A table's top goes up with the first of its legs that grows, and down with the last one
- *  that shrinks. */
-function carried({ body, target }: Job, { min, max }: Bounds, gain: number): { on: Part[]; lift: number; hangs: boolean } {
-  const boxes = new Map(namesOf(body.parts).map(name => [name, body.bounds(body.partsOf(name))])), all = [...boxes], ground = body.bounds().min[1], gap = 0.04 * Math.max(...max.map((v, k) => v - min[k]));
-  const touch = (a: Bounds, b: Bounds) => [0, 1, 2].every(k => a.min[k] <= b.max[k] + gap && b.min[k] <= a.max[k] + gap), below = (a: Bounds, b: Bounds) => touch(a, b) && a.min[1] + a.max[1] < b.min[1] + b.max[1];
-  // What stands on the same ground, as a wall behind a step does, does not rest on it.
-  const holds = (a: Bounds, b: Bounds) => below(a, b) && a.min[1] + Math.min(gap, (a.max[1] - a.min[1]) / 2) < b.min[1];
-  /** Adds to a set what one of its parts takes along, until nothing more comes. */
-  const spread = (set: Set<string>, takes: (a: Bounds, b: Bounds) => boolean, not: Set<string>) => { for (const name of set) for (const [other, b] of all) if (!not.has(other) && takes(boxes.get(name)!, b)) set.add(other); };
-  const self = new Set([target.part!]), up = new Set(self);
-  spread(up, holds, new Set());
-  up.delete(target.part!);
-  // Hanging: something holds it from above, nothing from below, and it does not stand on the ground.
-  const hangs = up.size > 0 && min[1] > ground + gap && !all.some(([, a]) => below(a, { min, max }));
-  // The lamp under an arm goes along with the arm, unless something else links it to the ground.
-  const other = new Set([...self, ...up]), rest = new Set(all.filter(([name, b]) => !other.has(name) && b.min[1] <= ground + gap).map(([name]) => name));
-  spread(rest, touch, other);
-  spread(up, touch, new Set([...self, ...rest]));
-  const held = Math.max(...[...rest].map(name => boxes.get(name)!).filter(a => [...up].some(o => holds(a, boxes.get(o)!))).map(a => a.max[1]));
-  return { on: hangs ? [] : body.parts.filter(p => up.has(p.name)), lift: Math.max(held, max[1] + gain) - Math.max(held, max[1]), hangs };
+/** What a scaled part takes along when its upper end goes up by `gain`, and how far. What stands on it goes as far as the
+ *  highest top below does: a table's top goes up with the first of its legs that grows, and down with the last one that shrinks.
+ *  What else touches these, such as what hangs from them, goes along unless something links it to the ground. */
+function carried({ body, target }: Job, gain: number) {
+  type Box = Bounds & { name: string };
+  const all: Box[] = namesOf(body.parts).map(name => ({ name, ...body.bounds(body.partsOf(name)) })), self = all.find(b => b.name === target.part)!;
+  const long = (b: Box, k: number) => b.max[k] - b.min[k], gap = 0.04 * Math.max(long(self, 0), long(self, 1), long(self, 2));
+  const ground = body.bounds().min[1] + gap, floor = all.filter(b => b.min[1] <= ground), higher = (a: Box, b: Box) => a.min[1] + a.max[1] > b.min[1] + b.max[1] + gap;
+  const touch = (a: Box, b: Box) => [0, 1, 2].every(k => a.min[k] <= b.max[k] + gap && b.min[k] <= a.max[k] + gap);
+  const over = (a: Box, b: Box) => [0, 2].every(k => Math.min(a.max[k], b.max[k]) - Math.max(a.min[k], b.min[k]) >= Math.min(long(a, k), long(b, k)) / 10); // not only side by side
+  const under = (a: Box, b: Box) => over(a, b) && a.min[1] < b.min[1] && a.max[1] <= b.max[1] + gap;
+  const around = (a: Box, b: Box) => a.min.every((v, k) => v <= b.min[k] && b.max[k] <= a.max[k]);
+  /** Adds to some parts what they take along, until nothing more comes. */
+  const spread = (set: Set<Box>, takes: (a: Box, b: Box) => boolean) => { for (const a of set) for (const b of all) if (touch(a, b) && takes(a, b)) set.add(b); return set; };
+  const linked = (not: Set<Box>) => spread(new Set(floor.filter(b => !not.has(b))), (_, b) => !not.has(b));
+  // Hanging: what is above it leads to the ground, and nothing below or beside it does. A box all around it, such as that of a
+  // room, holds it from below in its lower half only. Then the lower end moves, which is the same thing upside down.
+  const links = [...linked(new Set([self]))].filter(b => touch(b, self) && !around(self, b));
+  const hangs = !floor.includes(self) && links.some(b => under(self, b)) && !links.some(b => !over(b, self) || around(b, self) === higher(b, self));
+  if (hangs) for (const { min, max } of all) [min[1], max[1]] = [-max[1], -min[1]];
+  // What starts about as low, as a wall behind a step does, does not stand on it.
+  const up = spread(new Set([self]), (a, b) => under(a, b) && a.min[1] + long(a, 1) / 3 < b.min[1]), rest = linked(up), moves = new Map([[self, gain]]);
+  for (const b of [...up].sort((a, b) => a.min[1] - b.min[1])) {
+    const below = [...up, ...rest].filter(a => under(a, b)), by = Math.max(...below.map(a => a.max[1] + (moves.get(a) ?? 0))) - Math.max(...below.map(a => a.max[1]));
+    if (by) moves.set(b, by);
+  }
+  // The scaled part itself takes along what is on its upper half, as the arms of a taller body are.
+  for (const [a, by] of moves) for (const b of all) if (!up.has(b) && !rest.has(b) && !moves.has(b) && touch(a, b) && (a !== self || a.min[1] < b.min[1] && higher(b, a))) moves.set(b, by);
+  return { hangs, moves: [...moves].slice(1).map(([{ name }, by]) => ({ on: body.partsOf(name), by: hangs ? -by : by })) };
 }

@@ -73,8 +73,9 @@ node --test editor/test/*.test.ts         # all of them, as npm test does
 
 - “Wider” works on both horizontal directions: an object that is made twice as wide is twice as deep as well.
 - Scaling a machine with moving parts leaves its hinges where they are, so moving parts can shift. The answer warns of it.
-- Only what stands on a scaled part, and what hangs from that, moves with it. The boxes around the parts decide this. Where
-  a part shares an edge with another one, there can be a gap, or one can stick out.
+- Only what stands on a scaled part, and what hangs from that, moves with it. A part that hangs grows downwards, and what
+  hangs from it goes along. The boxes around the parts decide this. Where a part shares an edge with another one, there can
+  be a gap, or one can stick out.
 - Parts that are compressed with Draco can't be edited, nor those with meshopt unless the file has a plain copy beside them.
   `list` and `show` name them.
 - The surface and the picture that an edit replaced stay in the exported file, unused, so it is larger than it has to be.

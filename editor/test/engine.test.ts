@@ -284,6 +284,35 @@ test("a table's top goes up with the first leg that grows, and down with the las
     const { before, after } = edit(table, { add: legs.slice(0, count).map(({ name }) => ({ op: "scale", part: name, height })) });
     for (const name of ["Top", "Vase"]) near(boxOf(after, name).min[1] - boxOf(before, name).min[1], by, 1e-6, `${name}, with ${count} legs times ${height}`);
   }
+  // Legs of different heights: it lies on the highest one.
+  const { after } = edit(table, { add: legs.map(({ name }, i) => ({ op: "scale", part: name, height: [0.8, 0.6, 0.7, 0.5][i] })) });
+  near(boxOf(after, "Top").min[1], 0.8, 1e-6, "the top on the highest leg");
+});
+
+test("a part of another height takes along what stands on it or hangs from it, as far as that goes, and nothing beside it", () => {
+  type Slabs = Record<string, [left: number, right: number, low: number, high: number]>;
+  const table: Slabs = { Foot: [0, 0.3, 0, 0.2], Leg: [0, 0.3, 0.2, 1], Other: [1.5, 1.8, 0, 1], Top: [0, 1.8, 1, 1.1], Vase: [0.8, 1, 1.1, 1.4] };
+  const shelves: Slabs = { Left: [0, 0.1, 0, 2.5], Right: [1, 1.1, 0, 2.5], Cabinet: [-0.8, 0, 0, 1.3], Shelf: [0.1, 1, 1, 1.1], Book: [0.1, 0.3, 1.1, 1.5], Lid: [0, 1.1, 2.5, 2.6] };
+  const street: Slabs = { Pole: [0, 0.2, 0, 3], Arm: [0, 2, 3, 3.2], Sign: [1.5, 1.9, 2.2, 3], Bell: [1.6, 1.8, 2, 2.2], Bush: [1.2, 2.2, 0, 1] };
+  // The room is one part, with a floor of its own thickness. So the boxes in it are all inside that of the room.
+  const room: Slabs = { Room: [0, 5, -0.2, 3], Chair: [1, 1.5, 0, 0.9], Cushion: [1, 1.5, 0.9, 1], Cord: [3, 3.05, 2.5, 3], Shade: [2.8, 3.25, 2.2, 2.5], Bulb: [2.9, 3.1, 2.25, 2.4] };
+  // The shoulder is inside the box of the body, the arm cuts into it, and the buckle is about in its middle.
+  const robot: Slabs = { Legs: [-0.3, 0.3, 0, 1], Body: [-0.6, 0.6, 1, 2.6], Head: [-0.4, 0.4, 2.6, 3.2], Shoulder: [0.4, 0.55, 2, 2.2], Arm: [0.5, 0.8, 1.4, 2.05], Buckle: [-0.1, 0.1, 1.71, 1.9] };
+  // The step reaches a little deeper into the ground than the wall, and nothing holds the drone.
+  const yard: Slabs = { Ground: [-2, 5, -0.3, 0.1], Wall: [1, 3, 0.05, 2.5], Step: [2.5, 3.5, 0, 0.3], Drone: [-1, 0, 1, 2], Light: [-0.6, -0.4, 1.1, 1.3] };
+  const cases: [Slabs, string, number, Record<string, number>][] = [
+    [table, "Foot", 2, { Leg: 0.2, Top: 0.2, Vase: 0.2 }], [table, "Foot", 0.5, { Leg: -0.1 }], [table, "Other", 1.2, { Top: 0.2, Vase: 0.2 }],
+    [shelves, "Shelf", 2, { Book: 0.1 }], [shelves, "Shelf", 0.5, { Book: -0.05 }], [shelves, "Left", 1.2, { Lid: 0.5 }], [shelves, "Cabinet", 1.2, {}],
+    [street, "Sign", 1.5, { Sign: -0.4, Bell: -0.4 }], [street, "Sign", 0.5, { Sign: 0.4, Bell: 0.4 }], [street, "Bell", 2, { Bell: -0.2 }], [street, "Pole", 0.9, { Arm: -0.3, Sign: -0.3, Bell: -0.3 }],
+    [room, "Chair", 1.5, { Cushion: 0.45 }], [room, "Shade", 1.5, { Shade: -0.15 }],
+    [robot, "Body", 1.5, { Head: 0.8, Shoulder: 0.8, Arm: 0.8 }], [robot, "Arm", 1.2, { Arm: -0.13 }],
+    [yard, "Step", 2, {}], [yard, "Light", 2, {}], [yard, "Ground", 1.5, { Wall: 0.2, Step: 0.2 }],
+  ];
+  for (const [slabs, part, height, by] of cases) {
+    const parts = Object.entries(slabs).map(([name, [left, right, low, high]]) => ({ name, ...box(1), node: { scale: [right - left, high - low, 0.3], translation: [(left + right) / 2, (low + high) / 2, 0] } }));
+    const { before, after } = edit(file(parts), { add: [{ op: "scale", part, height }] });
+    for (const name in slabs) near(boxOf(after, name).min[1] - boxOf(before, name).min[1], by[name] ?? 0, 1e-5, `${name}, with the ${part} times ${height}`);
+  }
 });
 
 test("in the file of a whole room, a taller chair leaves the lamp on the next table alone", () => {
