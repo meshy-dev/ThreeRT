@@ -76,8 +76,6 @@ struct GeometryEntry {
 #[derive(Default)]
 pub struct Scene {
     policy: UpdatePolicy,
-    /// Trees that are only updated are built again now and then.
-    refresh: bool,
     split_timings: bool,
     reported_sizes: bool,
     // The scene handle is the ownership boundary for both transforms and TLAS slots.
@@ -96,7 +94,6 @@ impl Scene {
         let policy = UpdatePolicy::from_env();
         Self {
             policy,
-            refresh: std::env::var("THREERT_RT_REFRESH").as_deref() != Ok("0"),
             split_timings: std::env::var("THREERT_RT_PROFILE_SPLIT").as_deref() == Ok("1")
                 && device.adapter_info().backend == wgpu::Backend::Vulkan,
             ..Self::default()
@@ -626,7 +623,7 @@ pub(crate) fn build(
             (entry.updates, m.triangles())
         })
         .collect();
-    let due = if scene.refresh { refresh::due(&ages) } else { Vec::new() };
+    let due = refresh::due(&ages);
     for &i in &due {
         let (key, _, mode) = &mut pending[i];
         *mode = BuildMode::Build;
