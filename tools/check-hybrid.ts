@@ -277,11 +277,18 @@ if (!log.includes("hardware ray queries: true")) {
   compare("deform-shared", "deform-shared-baked", true);
   compare("deform-height-flat","deform-height-relief");
   compare("deform-height-relief","deform-height-relief-baked",true);
-  const fold = PNG.sync.read(readFileSync(file("deform-height-fold")));
-  const baked = PNG.sync.read(readFileSync(file("deform-height-fold-baked")));
-  let foldError = 0;
-  for (let i=0;i<fold.data.length;i++) foldError += Math.abs(fold.data[i]-baked.data[i]);
-  assert.ok(foldError/fold.data.length < 0.08,"coplanar fold mismatch");
+  // Where two layers share a plane, a ray may meet either of them, and a ray structure that is updated in place chooses
+  // others than a new one. Any mixture of the two is right there. Elsewhere all of the baked pictures are the same.
+  {
+    const [fold, ...layers] = ["", "-baked", "-left", "-right"].map(name =>
+      PNG.sync.read(readFileSync(file("deform-height-fold" + name))).data);
+    let error = 0;
+    for (let i = 0; i < fold.length; i++) {
+      const values = layers.map(layer => layer[i]);
+      error += Math.max(0, fold[i] - Math.max(...values), Math.min(...values) - fold[i]);
+    }
+    assert.ok(error / fold.length < 0.01, "coplanar fold mismatch " + error / fold.length);
+  }
   const layerTest = join(out, "test/layers.js");
   await build({
     entryPoints: [join(root, "webgpu/sample/layers-test.ts")],
@@ -1119,8 +1126,9 @@ if (!log.includes("hardware ray queries: true")) {
   // Only the scene with constants has a program, and with it a queue. Its glass ball shows the rounded directions.
   equivalent("physical-constant","physical-mapped",0.01,2,12);
   equivalent("physical-detail","physical-detail-node");
-  equivalent("physical-relief","physical-relief-uv1");
-  equivalent("physical-relief","physical-relief-both");
+  // What a pixel covers of the second coordinates comes from the corners of the triangle, and is rounded in another way.
+  equivalent("physical-relief","physical-relief-uv1",0.01,2,3);
+  equivalent("physical-relief","physical-relief-both",0.01,2,3);
   equivalent("physical-baked-tint","physical-instance-tint");
   const plainFinish = PNG.sync.read(readFileSync(file("physical-flat")));
   const finish = PNG.sync.read(readFileSync(file("physical-constant")));
