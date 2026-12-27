@@ -73,6 +73,14 @@ function invert(m: Mat): number[] {
 /** A direction through a matrix. The matrix's own place does not count. */
 export const turn = (m: Mat, [x, y, z]: Vec3): Vec3 =>
   [m[0] * x + m[4] * y + m[8] * z, m[1] * x + m[5] * y + m[9] * z, m[2] * x + m[6] * y + m[10] * z];
+/** The normal of a surface that has gone through a matrix, by the inverse of that. */
+const tilt = (back: Mat, [x, y, z]: Vec3) => normalize([0, 4, 8].map(k => back[k] * x + back[k + 1] * y + back[k + 2] * z));
+/** A list of vectors, each of them changed. Any number after the third stays. */
+function each(list: Float32Array, size: number, to: (v: Vec3) => Vec3): Float32Array {
+  const out = list.slice();
+  for (let v = 0; v < out.length / size; v++) out.set(to(at(list, v, size)), v * size);
+  return out;
+}
 function compose(n: { matrix?: number[]; translation?: number[]; rotation?: number[]; scale?: number[] }): number[] {
   if (n.matrix) return n.matrix;
   const [x, y, z, w] = n.rotation ?? [0, 0, 0, 1], [sx, sy, sz] = n.scale ?? [1, 1, 1], [tx, ty, tz] = n.translation ?? [0, 0, 0];
@@ -268,21 +276,13 @@ function unstretched(part: Part, was: Part): Part {
     same &&= out[i + k] === old;
   }
   // Skinning takes directions through the bones as they are. A rigid part on a bone gets proper normals.
-  const direct = (list: Float32Array, size: number, unit = true, matrix = (k: number, j: number) => m[j * 4 + k]) => {
-    const to = list.slice();
-    for (let i = 0; i < to.length; i += size) {
-      const v = [0, 1, 2].map(k => matrix(k, 0) * list[i] + matrix(k, 1) * list[i + 1] + matrix(k, 2) * list[i + 2]) as Vec3;
-      to.set(unit ? normalize(v) : v, i);
-    }
-    return to;
-  };
-  const back = part.skinned ? undefined : invert(m), normals = back ? (k: number, j: number) => back[k * 4 + j] : undefined;
+  const back = invert(m), direct = (v: Vec3) => normalize(turn(m, v));
   return {
     ...part, position: same ? was.position : out,
-    normal: same && part.index === was.index ? was.normal : direct(part.normal, 3, true, normals),
-    ...(part.tangent ? { tangent: same && part.index === was.index ? was.tangent : direct(part.tangent, 4) } : {}),
+    normal: same && part.index === was.index ? was.normal : each(part.normal, 3, part.skinned ? direct : v => tilt(back, v)),
+    ...(part.tangent ? { tangent: same && part.index === was.index ? was.tangent : each(part.tangent, 4, direct) } : {}),
     // Of a morph target only the positions were scaled (Body.scaled).
-    targets: part.targets.map((t, i) => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, k !== "POSITION" ? v : same ? was.targets[i][k] : direct(v, 3, false)]))),
+    targets: part.targets.map((t, i) => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, k !== "POSITION" ? v : same ? was.targets[i][k] : each(v, 3, d => turn(m, d))]))),
   };
 }
 
@@ -515,8 +515,13 @@ export class Body {
     const m = multiply(multiply(back, [x, 0, 0, 0, 0, y, 0, 0, 0, 0, z, 0, a * (1 - x), b * (1 - y), c * (1 - z), 1]), this.frame);
     for (const { part } of limbs) {
       if (whole && part.bones) part.stretch = multiply(m, part.stretch ?? IDENTITY);
-      const own = multiply(multiply(invert(part.toAsset), m), part.toAsset);
-      part.targets = part.targets.map(t => !t.POSITION ? t : { ...t, POSITION: t.POSITION.map((_, i, all) => { const at = i - i % 3, r = i % 3; return own[r] * all[at] + own[4 + r] * all[at + 1] + own[8 + r] * all[at + 2]; }) });
+      const own = multiply(multiply(invert(part.toAsset), m), part.toAsset), to = (v: Vec3) => turn(own, v), back = invert(own);
+      part.targets = part.targets.map(t => !t.POSITION ? t : { ...t, POSITION: each(t.POSITION, 3, to) });
+      // How a stretch shades a surface is known exactly. settle() turns that as far as the later steps turn the surface.
+      part.position = each(part.position, 3, v => to(v).map((c, k) => c + own[12 + k]) as Vec3);
+      if (x === y && y === z) continue;
+      part.normal = each(part.normal, 3, v => tilt(back, v));
+      if (part.tangent) part.tangent = each(part.tangent, 4, v => normalize(to(v)));
     }
   }
 

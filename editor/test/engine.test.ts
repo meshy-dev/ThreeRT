@@ -16,12 +16,13 @@ test("an edit turns a file's own shading with the surface and doesn't make it an
     assert.deepEqual(p.normal, before.parts[i].normal);
     assert.deepEqual(p.tangent, before.parts[i].tangent);
   }
-  let far = 1;
-  for (const [i, p] of grown({ height: 1.5 }).entries()) for (let v = 0; v < p.normal.length; v += 3) {
-    const [x, y, z] = before.parts[i].normal.subarray(v), right = normalize([x, y / 1.5, z]);
-    far = Math.min(far, p.normal[v] * right[0] + p.normal[v + 1] * right[1] + p.normal[v + 2] * right[2]);
+  // A stretch has one right answer, also for a part whose node mirrors it and sets its x axis upright.
+  before.parts[1].toAsset = [0, 2, 0, 0, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 1];
+  for (const [i, p] of grown({ height: 1.5 }).entries()) for (let v = 0; v < p.normal.length / 3; v++) {
+    const was = before.parts[i], up = i === 1 ? 0 : 1;
+    for (const [now, old, size, by] of [[p.normal, was.normal, 3, 1 / 1.5], [p.tangent!, was.tangent!, 4, 1.5]] as const)
+      normalize([0, 1, 2].map(k => old[v * size + k] * (k === up ? by : 1))).forEach((x, k) => near(now[v * size + k], x, 1e-5, `${p.name} ${size}`));
   }
-  assert.ok(far > 0.95, `${far}`);
 });
 
 test("an edited file keeps everything the edit does not mention", () => {
