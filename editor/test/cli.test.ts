@@ -210,8 +210,9 @@ test("an export shows its paint in every program, says what it could not do, and
   assert.deepEqual([source.version, sha(source.path)], [0, sha(join(p.dir, "assets/rock.glb"))], "without an edit it is the source, byte for byte");
   const w = readGLB(dressed(bytesOf("crate"), { Lid: GREEN }));
   w.json.images = [{ uri: "lid.png" }];
+  w.json.buffers!.push({ uri: "walk.bin", byteLength: 4 });
   save("apart", writeGLB(w));
-  assert.deepEqual((await p.json("export", "apart", "--out", "other")).warnings, [{ step: "pictures", message: "lid.png is a file of its own. Copy it beside the exported file" }]);
+  assert.deepEqual((await p.json("export", "apart", "--out", "other")).warnings, ["lid.png", "walk.bin"].map(f => ({ step: "files", message: `${f} is a file of its own. Copy it beside the exported file` })));
   // Somebody who names a file does not get a folder of that name.
   for (const out of ["edited/good.glb", "assets/good.glb", good.path]) assert.match(await p.no("export", "good", "--out", out), /--out takes a folder, not the file .*For example --out edited/);
   // The same again is no harm. Somebody's own work under that name is.

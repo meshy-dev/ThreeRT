@@ -136,8 +136,9 @@ export async function edit(args: Args) {
       const out = str("out") ?? ".";
       if (/\.glb$/i.test(out) || existsSync(out) && !statSync(out).isDirectory()) throw new Error(`--out takes a folder, not the file ${out}: an export gets its name from the asset and its version. Nothing was written. For example --out edited`);
       const { version, name: file, model, ...done } = drafts.finished(key, expect), { bytes, left } = await plainColours(done.bytes, model);
-      // A file that takes pictures from beside it needs them in its new place as well.
-      const beside = (readGLB(bytes).json.images ?? []).flatMap(i => i.uri && !i.uri.startsWith("data:") ? [{ step: "pictures", message: `${i.uri} is a file of its own. Copy it beside the exported file` }] : []);
+      // A file that takes pictures or data from beside it needs them in its new place as well.
+      const { images = [], buffers = [] } = readGLB(bytes).json;
+      const beside = [...images, ...buffers].flatMap(i => i.uri && !i.uri.startsWith("data:") ? [{ step: "files", message: `${i.uri} is a file of its own. Copy it beside the exported file` }] : []);
       const path = resolve(out, file), warnings = [...done.warnings, ...moved(), ...left.map(message => ({ step: "colours", message })), ...beside];
       writeNew(path, bytes);
       say({ key, version, path, warnings }, [relative(process.cwd(), path), ...warnings.map(w => `Warning, ${w.step}: ${w.message}`)].join("\n"));
