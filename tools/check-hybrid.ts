@@ -328,16 +328,18 @@ if (!log.includes("hardware ray queries: true")) {
     assert.match(log,pass);
     return log;
   }
-  function equivalent(a: string, b: string, mean = 0.01, limit = 2) {
+  /** A few single values, `strays`, may differ by any amount: rays that pass an edge on its other side. */
+  function equivalent(a: string, b: string, mean = 0.01, limit = 2, strays = 0) {
     const x = PNG.sync.read(readFileSync(file(a))), y = PNG.sync.read(readFileSync(file(b)));
     assert.deepEqual([x.width,x.height],[y.width,y.height]);
-    let peak = 0, total = 0;
+    let peak = 0, total = 0, over = 0;
     for (let i=0;i<x.data.length;i++) {
       const d = Math.abs(x.data[i]-y.data[i]);
       peak = Math.max(peak,d);
       total += d;
+      if (d > limit) over++;
     }
-    assert.ok(peak <= limit && total/x.data.length < mean,a+" vs "+b+" peak "+peak+" sum "+total);
+    assert.ok(over <= strays && total/x.data.length < mean,a+" vs "+b+" peak "+peak+" over "+over+" sum "+total);
   }
   /** The noise of a capture: its root mean square difference from a clean one. */
   function noise(a: string, clean: string) {
@@ -1103,8 +1105,9 @@ if (!log.includes("hardware ray queries: true")) {
   equivalent("stage-after", "stage-control");
   for (const step of ["start", "edit", "empty"]) {
     for (const path of ["auto", "bins", "limited"]) equivalent(path + "-" + step, "inline-" + step);
-    equivalent("multi-bins-" + step, "multi-inline-" + step);
-    equivalent("mixed-bins-" + step, "mixed-inline-" + step);
+    // The queue rounds the light of a ray to half floats and its direction to 40 bits.
+    equivalent("multi-bins-" + step, "multi-inline-" + step, 0.05, 2, 50);
+    equivalent("mixed-bins-" + step, "mixed-inline-" + step, 0.05, 2, 50);
   }
   compare("multi-bins-start", "multi-bins-edit");
   compare("multi-bins-edit", "multi-bins-empty");
