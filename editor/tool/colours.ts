@@ -239,8 +239,12 @@ function inPicture(uses: Use[], picture: Picture, seen: Pixels): Dress | undefin
       for (let x = Math.ceil(from - 1e-6); x <= to + 1e-6; x++) put(texel(x, y), n, i, a0 + sa * x, b0 + sb * x, c0 + sc * x);
     }
   }
-  // What is too small to have the middle of a pixel in it has its corners.
-  for (const [n, { uv, index }] of uses.entries()) for (let t = 0; t < index.length; t++) put(texel(Math.floor(uv[index[t] * 2] * W), Math.floor(uv[index[t] * 2 + 1] * H)), n, [index[t], 0, 0], 1, 0, 0);
+  // What is too small to have the middle of a pixel in it has its corners, where no other triangle has the pixel. A corner on
+  // the edge of a picture that repeats is on the pixel of the other edge, and one between two islands on the next one's.
+  for (const [n, { uv, index }] of uses.entries()) for (let t = 0; t < index.length; t++) {
+    const at = texel(Math.floor(uv[index[t] * 2] * W), Math.floor(uv[index[t] * 2 + 1] * H));
+    if (!owner[at]) put(at, n, [index[t], 0, 0], 1, 0, 0);
+  }
   // The pixels between get the coat of the nearest one, or the old colour would show at the seams and from afar.
   const queue = new Uint32Array(size);
   let end = 0;

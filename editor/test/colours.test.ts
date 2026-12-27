@@ -62,12 +62,15 @@ test("red paint on a green picture is red in every program, and the grain is sti
 test("parts that share a picture get one new picture together", async () => {
   const together = (bytes: Uint8Array, scale: number[]) => { const both = { bytes, extensions: { KHR_texture_transform: { scale } } }, w = new GlbWriter(readGLB(pictured({ Lid: both, Box: both }))), [one, other] = w.json.materials!.slice(-2).map(m => m.pbrMetallicRoughness!.baseColorTexture!); other.index = one.index; return w.finish(); };
   // Two paints, each with its half of the picture. Then one paint, on a picture that repeats and is a little lighter where the lid begins.
-  const halves = placed(together(GREEN, [1, 1]), (v, i, name) => i & 1 ? v : (v * 0.9 + 0.05 + (name === "Lid" ? 0 : 1)) / 2), red = { op: "recolor", color: "#d02020" };
+  const halves = placed(together(GREEN, [1, 1]), (v, i, name) => i & 1 ? v : (v + (name === "Lid" ? 0 : 1)) / 2), red = { op: "recolor", color: "#d02020" }, both = [{ ...red, part: "Lid" }, { op: "recolor", color: "#2040d0", part: "Box" }];
   const tiled = placed(together(checks([40, 160, 60], [42, 164, 62]), [9, 9]), (v, i, name) => i & 1 || name === "Box" ? v : v + 0.015);
-  for (const [source, add] of [[halves, [{ ...red, part: "Lid" }, { op: "recolor", color: "#2040d0", part: "Box" }]], [tiled, [red]]] as const) {
+  for (const [source, add] of [[halves, both], [tiled, [red]]] as const) {
     const { bytes, left } = await painted(source, [...add]);
     assert.deepEqual([left, pictures(bytes) - pictures(source), share(await seen(bytes, "Lid"), isRed), share(await seen(bytes, "Box"), isGreen)], [[], 1, 1, 0]);
   }
+  // The halves touch, and each has its colour up to its last pixel, also at the edge of the picture.
+  const data = await sharp(pictureOf((await painted(halves, both)).bytes, "Lid").bytes).ensureAlpha().raw().toBuffer();
+  for (let i = 0; i < 64 * 64; i++) assert.equal(data[i * 4] > 2 * data[i * 4 + 2], i % 64 < 32, `${i % 64}, ${i >> 6}`);
 });
 
 test("paint that a picture which repeats can't take is named, however little it is, and the rest keeps the picture", async () => {
