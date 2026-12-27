@@ -1180,6 +1180,9 @@ if (!log.includes("hardware ray queries: true")) {
     assert.ok(detail / count > 5, name + " panel is black");
     assert.ok(difference / count < 6, `${name} looks different in a mirror: ${(difference / count).toFixed(2)}`);
   }
+  await runFixture("visible-triangles", /visible triangles checks passed/);
+  // A ray and the raster can disagree about a pixel on an edge.
+  for (const name of ["seen", "chunks"]) equivalent("visible-all", "visible-" + name, 0.02, 255);
   await runFixture("batched-mesh", /batched mesh checks passed/);
   // The pixels on an edge can go to the other side of it.
   for (let step = 0; step < 6; step++) equivalent(`batched-meshes-${step}`, `batched-batch-${step}`, 0.01, 255);

@@ -32,7 +32,7 @@ const MIN_TRIANGLES = 64;
 
 // What a TLAS slot is to a camera ray. Zero lets the ray pass. The slot of a chunk (scene/chunks.ts) holds its number
 // instead, and the triangle's origin names the mesh.
-const SOLID = 1, FRONT = 2, BACK = 4, MIRRORED = 8, MOVING = 16, ID_SHIFT = 5;
+const SOLID = 1, FRONT = 2, BACK = 4, MOVING = 8, ID_SHIFT = 4;
 const CHUNK = 0x8000_0000;
 
 const View = struct("View", {
@@ -142,7 +142,8 @@ fn seen(pixel: vec2u) -> vec3u {
       slot = slots[view.members + origins[chunk + 1u] + (origin >> 20u)];
       triangle = origin & 0xfffffu;
     }
-    let front = hit.front_face != ((slot & ${MIRRORED}u) != 0u);
+    // The face is that of the mesh in its own space: one that is mirrored keeps it, as in the raster.
+    let front = hit.front_face;
     if ((slot & ${SOLID}u) != 0u && !((slot & ${FRONT}u) != 0u && !front) && !((slot & ${BACK}u) != 0u && front)) {
       return vec3u(slot >> ${ID_SHIFT}u, triangle, slot & ${MOVING}u);
     }
@@ -287,7 +288,6 @@ export class VisibleTriangles {
     let kind = SOLID;
     if (m.side === T.FrontSide) kind |= FRONT;
     else if (m.side === T.BackSide) kind |= BACK;
-    if (o.matrixWorld.determinant() < 0) kind |= MIRRORED;
     const position = geometry.getAttribute("position"), index = geometry.index;
     const count = index?.count ?? position.count, triangles = count / 3;
     const { start, count: limit } = o.geometry.drawRange;
