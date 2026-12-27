@@ -127,18 +127,18 @@ function useOf(glb: Glb, own: GltfMaterial, { info, sampler }: Picture, seen: Pi
     const use: Use = { prim, part, index, at, uv, coat, ...(alpha?.some(v => v < 1) ? { alpha } : {}), gain: 1 }, texel = texels(sampler, seen);
     // What takes the picture's light to 1 where the paint is, on average over the surface. The corners say little of that: a
     // box has all of its own on the frame of its picture.
-    const lights = new Float64Array(100001);
+    let lights = new Float64Array(100001), want = 0, have = 0;
     share([use], (_, i, s, area) => {
       const c = coatAt(use, i, s), paint = light(c[3], c[4], c[5]);
-      if (!paint) return false;
-      const o = texel(Math.floor(mix(uv, 2, 0, i, s) * seen.width), Math.floor(mix(uv, 2, 1, i, s) * seen.height)) * 4, part = area * paint / (paint + light(c[0], c[1], c[2])) * seen.data[o + 3] / 255;
-      lights[Math.round(1e5 * light(toLinear[seen.data[o]], toLinear[seen.data[o + 1]], toLinear[seen.data[o + 2]]))] += part;
-      return true;
+      if (!paint) return;
+      const o = texel(Math.floor(mix(uv, 2, 0, i, s) * seen.width), Math.floor(mix(uv, 2, 1, i, s) * seen.height)) * 4, part = area * paint / (paint + light(c[0], c[1], c[2])) * seen.data[o + 3] / 255, l = Math.round(1e5 * light(toLinear[seen.data[o]], toLinear[seen.data[o + 1]], toLinear[seen.data[o + 2]]));
+      lights[l] += part; want += part; have += part * (FAINT + l / 1e5);
     });
-    // What is cut off at the top counts as little as it shows, or a few white spots would make the paint dark.
-    const weight = lights.reduce((s, v) => s + v, 0);
-    use.gain = weight ? 1 / FAINT : 4;
-    for (let n = 0; n < 30 && weight; n++) use.gain *= weight / lights.reduce((s, v, l) => s + v * Math.min(TOP, (FAINT + l / 1e5) * use.gain), 0);
+    // What is cut off at the top counts as little as it shows, or a few white spots would make the paint dark. The
+    // lightest first: the rest has to make up for what they lose.
+    use.gain = want / have;
+    for (let l = 1e5, x; (x = FAINT + l / 1e5) * use.gain > TOP; l--) use.gain = (want -= TOP * lights[l]) / (have -= x * lights[l]);
+    use.gain ||= 4;
     return use;
   } catch { return undefined; }
 }
@@ -165,7 +165,7 @@ const spots = (n: number) => Array.from({ length: n }, (_, i) => { const a = Mat
 const mix = (a: Float32Array, size: number, k: number, i: number[], s: number[]) => s[0] * a[i[0] * size + k] + s[1] * a[i[1] * size + k] + s[2] * a[i[2] * size + k];
 const coatAt = (u: Use, i: number[], s: number[]) => [0, 1, 2, 3, 4, 5].map(k => mix(u.coat, 6, k, i, s));
 /** On how much of each surface something is so. */
-function share(uses: Use[], is: (u: Use, i: number[], s: number[], area: number) => boolean): Map<Use, number> {
+function share(uses: Use[], is: (u: Use, i: number[], s: number[], area: number) => boolean | void): Map<Use, number> {
   return new Map(uses.map(u => {
     // The two triangles of a wall have as many as a fine mesh, or a few pixels would speak for all of its bricks.
     const { index, at } = u, some = spots(Math.max(7, Math.ceil(12000 / index.length)));

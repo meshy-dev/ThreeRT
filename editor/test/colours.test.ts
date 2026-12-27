@@ -25,6 +25,8 @@ const pictureOf = (bytes: Uint8Array, name: string) => pictureIn(readGLB(bytes),
 const placed = (bytes: Uint8Array, to: (v: number, i: number, name: string) => number) => { const own = loadModel(bytes); return saveModel(bytes, own, { ...own, parts: own.parts.map(p => ({ ...p, rest: p.rest.map(r => ({ ...r, array: r.array.map((v, i) => to(v, i, p.name)) })) })) }); };
 /** Six sides, each with a sixth of the picture. */
 const side = (v: number, i: number) => i & 1 ? ((i / 24 | 0) + 0.05 + v * 0.9) / 2 : ((i >> 3) % 3 + 0.05 + v * 0.9) / 3;
+/** How red the first pixel of the lid's picture is when the lid is painted #d02020, which has 208. */
+const firstRed = async (bytes: Uint8Array) => (await sharp(pictureOf((await painted(bytes, [{ op: "recolor", color: "#d02020", part: "Lid" }])).bytes, "Lid").bytes).raw().toBuffer())[0];
 const attributes = (bytes: Uint8Array) => readGLB(bytes).json.meshes!.flatMap(m => m.primitives.flatMap(p => Object.keys(p.attributes)));
 
 /** The colours of a part in the middle of its triangles, as any program works them out: colour times picture. */
@@ -177,6 +179,12 @@ test("paint is as light as it was asked for on bricks that repeat, whichever of 
     const now = sum / 4096 / light(hexToLinear("#d02020"));
     assert.ok(Math.abs(now - 1) < 0.05, `${n} times: ${now}`);
   }
+});
+
+test("dark beams between white plaster stay dark under the paint", async () => {
+  const beams = checks([16, 16, 16], [16, 16, 16], 64, ({ data }) => { for (let i = 0; i < 4096; i++) if (i % 64 >= 24) data.fill(255, i * 4, i * 4 + 3); });
+  // As dark beside the paint as #101010 is beside white. It was 68.
+  assert.equal(await firstRed(pictured({ Lid: beams })), 18);
 });
 
 test("paint on black has its own colour, also when only one spot of a palette is black", async () => {
