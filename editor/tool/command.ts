@@ -167,8 +167,8 @@ function parse(text: string, from: string, example: string): unknown {
 }
 
 /** The catalogue as data: what an agent needs to write a plan. `name`: only this operation. */
-export function catalogue(name?: string) {
-  return Object.entries(OPERATIONS).filter(([op]) => !name || op === name).map(([op, o]) => ({ op, doc: o.doc, says: o.says, values: Object.fromEntries(Object.entries(o.params).map(([k, p]) => [k, { ...p }])) }));
+function catalogue(name?: string) {
+  return Object.entries(OPERATIONS).filter(([op]) => !name || op === name).map(([op, o]) => ({ op, doc: o.doc, says: o.says, values: o.params }));
 }
 
 function helpFor(name?: string) {

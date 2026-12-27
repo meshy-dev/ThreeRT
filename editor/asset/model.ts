@@ -18,7 +18,6 @@ export interface Part {
   id: string; name: string; node: number; mesh: number; primitive: number; material: number;
   /** From the vertex data's own space to the asset's. */
   toAsset: number[];
-  skinned: boolean;
   /** Bones move it. For each node with top bones of the skeleton: those, and what takes that node's space to the asset's. */
   bones?: { tops: number[]; frame: number[] }[];
   /** The nodes that the file's animation turns or moves it with: where each of them is, and where its new size wants it. */
@@ -34,8 +33,8 @@ export interface Part {
    *  from 0 to the colour itself. It covers the hue of the picture and leaves its light and dark, so that the grain of the
    *  wood still shows. The rest of the colour tints the picture. Absent: all of it does. */
   paint?: Float32Array;
-  /** Morph target deltas, and how much of each the file shows where no animation says otherwise. */
-  targets: Record<string, Float32Array>[]; weights?: number[];
+  /** How far each morph target moves the vertices, and how much of each the file shows where no animation says otherwise. */
+  targets: { POSITION?: Float32Array }[]; weights?: number[];
   index: Uint32Array;
   look: Look;
 }
@@ -143,9 +142,8 @@ function look(material?: GltfMaterial): Look {
 }
 
 /** Reads a GLB's triangle meshes. What can't be edited is left out and named in `skipped`. */
-export function loadModel(source: Uint8Array | Glb): Model {
-  const glb = source instanceof Uint8Array ? readGLB(source) : source;
-  const { json } = glb, nodes = json.nodes ?? [];
+export function loadModel(source: Uint8Array): Model {
+  const glb = readGLB(source), { json } = glb, nodes = json.nodes ?? [];
   const model: Model = { parts: [], skipped: [] };
   const world = new Map<number, number[]>();
   const place = (index: number, parent: number[]) => {
@@ -197,20 +195,20 @@ export function loadModel(source: Uint8Array | Glb): Model {
         : !volume(toAsset) ? "is scaled to nothing" : undefined;
       if (why) { model.skipped.push(`${name} ${why}`); continue; }
       // One mesh that can't be read must not keep the others from being edited.
-      try { model.parts.push(readPart(glb, { name, node: index, mesh: node.mesh, primitive, toAsset, skinned, ...more })); } catch (e) { model.skipped.push(`${name} can't be read (${(e as Error).message})`); }
+      try { model.parts.push(readPart(glb, { name, node: index, mesh: node.mesh, primitive, toAsset, ...more })); } catch (e) { model.skipped.push(`${name} can't be read (${(e as Error).message})`); }
     }
   }
   return model;
 }
 
-function readPart(glb: Glb, at: Pick<Part, "name" | "node" | "mesh" | "primitive" | "toAsset" | "skinned" | "bones" | "hinges">): Part {
+function readPart(glb: Glb, at: Pick<Part, "name" | "node" | "mesh" | "primitive" | "toAsset" | "bones" | "hinges">): Part {
   const mesh = glb.json.meshes![at.mesh], p = mesh.primitives[at.primitive];
   const position = readFloats(glb, p.attributes.POSITION).array, count = position.length / 3;
   const index = p.indices === undefined ? Uint32Array.from({ length: count }, (_, i) => i)
     : Uint32Array.from(readAccessor(glb, p.indices).array);
   const part: Part = {
     ...at, id: `${at.node}/${at.primitive}`, material: p.material ?? -1, position, index, look: look(p.material === undefined ? undefined : glb.json.materials![p.material]),
-    targets: (p.targets ?? []).map(t => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, readFloats(glb, v).array]))), weights: glb.json.nodes![at.node].weights ?? mesh.weights,
+    targets: (p.targets ?? []).map(({ POSITION }) => POSITION === undefined ? {} : { POSITION: readFloats(glb, POSITION).array }), weights: glb.json.nodes![at.node].weights ?? mesh.weights,
   }, { NORMAL, TANGENT, COLOR_0 } = p.attributes;
   if (NORMAL !== undefined) part.normal = readFloats(glb, NORMAL).array;
   if (TANGENT !== undefined) part.tangent = readFloats(glb, TANGENT).array;
@@ -362,7 +360,7 @@ export class Body {
       if (whole && part.bones) { part.stretch = multiply(m, part.stretch ?? IDENTITY); part.toAsset = multiply(m, part.toAsset); continue; }
       const own = multiply(multiply(invert(part.toAsset), m), part.toAsset), back = invert(own), through = (v: Vec3) => turn(own, v);
       part.position = each(part.position, 3, v => through(v).map((c, k) => c + own[12 + k]) as Vec3);
-      part.targets = part.targets.map(t => t.POSITION ? { ...t, POSITION: each(t.POSITION, 3, through) } : t);
+      part.targets = part.targets.map(t => t.POSITION ? { POSITION: each(t.POSITION, 3, through) } : t);
       if (x === y && y === z) continue;
       if (part.normal) part.normal = each(part.normal, 3, v => tilt(back, v));
       // At a right angle to the normal. Few files have it quite so, and an uneven scale makes much of what is missing.

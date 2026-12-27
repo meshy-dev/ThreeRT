@@ -2,20 +2,20 @@
 // this list, so an operation or a range is written down once. Each works on the whole object or on one whole part.
 import { hexToLinear, type Body, type Bounds, type Part, type Vec3 } from "./model.ts";
 
-export interface NumberParam { kind: "number"; unit: string; min: number; max: number; default: number; doc: string }
-export interface ColorParam { kind: "color"; default: string; doc: string }
+interface NumberParam { kind: "number"; unit: string; min: number; max: number; default: number; doc: string }
+interface ColorParam { kind: "color"; default: string; doc: string }
 export type Param = NumberParam | ColorParam;
 export type Values = Record<string, number | string>;
 
 export interface Target { /** A part's name. Absent: the whole object. */ part?: string }
 /** What an operation gets to work with. `parts`: those of the target. `n` and `s` read a value that has been checked and
  *  filled in. */
-export interface Job {
+interface Job {
   body: Body; target: Target; parts: Part[];
   n(name: string): number; s(name: string): string; warn(message: string): void;
 }
 /** `upright`: which way is up makes a difference to it. */
-export interface Operation { doc: string; says: string; upright?: boolean; params: Record<string, Param>; run(job: Job): void }
+interface Operation { doc: string; says: string; upright?: boolean; params: Record<string, Param>; run(job: Job): void }
 
 const number = (doc: string, min: number, max: number, def: number, unit: string): NumberParam => ({ kind: "number", unit, min, max, default: def, doc });
 const times = (doc: string) => number(doc, 0.1, 5, 1, "times its present size");

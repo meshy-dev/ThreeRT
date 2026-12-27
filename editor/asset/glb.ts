@@ -23,7 +23,7 @@ export interface Gltf {
   extensionsRequired?: string[];
   [key: string]: unknown;
 }
-export interface GltfNode {
+interface GltfNode {
   name?: string; mesh?: number; skin?: number; children?: number[];
   matrix?: number[]; translation?: number[]; rotation?: number[]; scale?: number[]; weights?: number[];
 }
@@ -43,7 +43,7 @@ export interface GltfMaterial {
   [key: string]: unknown;
 }
 export interface TextureInfo { index: number; texCoord?: number; extensions?: { KHR_texture_transform?: { offset?: number[]; rotation?: number; scale?: number[]; texCoord?: number } } & Record<string, unknown> }
-export interface GltfAccessor {
+interface GltfAccessor {
   bufferView?: number; byteOffset?: number; componentType: number; count: number; type: string;
   normalized?: boolean; min?: number[]; max?: number[]; sparse?: { count: number; indices: { bufferView: number; byteOffset?: number; componentType: number }; values: { bufferView: number; byteOffset?: number } };
 }

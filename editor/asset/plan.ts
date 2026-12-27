@@ -14,7 +14,7 @@ export type WrittenStep = { op: string } & Record<string, unknown>;
 export interface Plan { add?: WrittenStep[]; change?: ({ step: string } & Record<string, unknown>)[]; remove?: string[] }
 
 /** `example` is what belongs in the place of the bad value: a step, a change, or a whole plan when a field of the plan is wrong. */
-export interface Problem { step: string; field?: string; message: string; allowed?: string; example?: unknown }
+interface Problem { step: string; field?: string; message: string; allowed?: string; example?: unknown }
 export class PlanError extends Error {
   readonly problems: Problem[];
   constructor(problems: Problem[]) {
@@ -43,7 +43,7 @@ function corrected(op: string, given: Record<string, unknown>, bad: Set<string>)
 }
 
 /** Checks one written step. Returns its target and complete values, or adds to `problems`. */
-export function checkStep(label: string, written: Record<string, unknown>, parts: string[], problems: Problem[]): { target: Target; values: Values } | undefined {
+function checkStep(label: string, written: Record<string, unknown>, parts: string[], problems: Problem[]): { target: Target; values: Values } | undefined {
   const op = written.op as string, spec = typeof op === "string" && Object.hasOwn(OPERATIONS, op) ? OPERATIONS[op] : undefined;
   if (!spec) {
     problems.push({ step: label, field: "op", message: `There is no operation ${JSON.stringify(op)}. ${REACH}`, allowed: Object.keys(OPERATIONS).join(", "), example: EXAMPLE.add![0] });
@@ -154,7 +154,7 @@ export function checkSteps(steps: Step[]) {
   if (problems.length) throw new PlanError(problems.map(({ example, ...p }) => p));
 }
 
-export interface Result { model: Model; warnings: { step: string; message: string }[] }
+interface Result { model: Model; warnings: { step: string; message: string }[] }
 
 /** Runs a list of steps. The same steps and source give the same mesh in every process. */
 export function evaluate(source: Model, steps: Step[]): Result {
