@@ -162,6 +162,8 @@ export function loadModel(source: Uint8Array | Glb): Model {
     const { joints: [first], inverseBindMatrices: back } = json.skins![skin], at = world.get(first) ?? IDENTITY;
     return first === undefined ? undefined : back === undefined ? at : multiply(at, readFloats(glb, back).array.subarray(0, 16));
   };
+  // Not every program that compresses a file lists that as required, and a skeleton is compressed along with its mesh.
+  const packed = json.extensionsUsed?.some(e => /meshopt/.test(e));
   const moving = new Set((json.animations ?? []).flatMap(a => a.channels ?? []).map(c => c.target?.node));
   // A second "Wheel" becomes "Wheel 2", unless another node has that name already.
   const nameOf = (node: (typeof nodes)[number]) => node.name || json.meshes![node.mesh!].name || "Part";
@@ -173,13 +175,13 @@ export function loadModel(source: Uint8Array | Glb): Model {
     for (let n = 2; used.has(name) || (name !== base && taken.has(name)); n++) name = `${base} ${n}`;
     used.add(name);
     // A skinned mesh ignores its node.
-    const skinned = node.skin !== undefined, toAsset = (skinned ? carried(node.skin!) : undefined) ?? world.get(index)!;
+    const skinned = node.skin !== undefined, toAsset = (skinned && !packed ? carried(node.skin!) : undefined) ?? world.get(index)!;
     const carrier = node.skin ?? joints.get(above(index).find(n => joints.has(n)) ?? -1), bones = carrier === undefined ? undefined : bonesOf(carrier);
     const more = { ...(bones ? { bones } : {}), ...(!bones && !skinned && above(index).some(n => moving.has(n)) ? { hinged: true } : {}) };
     for (const [primitive, p] of mesh.primitives.entries()) {
       const why = (p.mode ?? 4) !== 4 ? "is not made of triangles"
         : p.extensions?.[DRACO] ? "is Draco-compressed"
-        : json.extensionsRequired?.some(e => /meshopt/.test(e)) ? "is meshopt-compressed"
+        : packed ? "is meshopt-compressed"
         : p.attributes.POSITION === undefined ? "has no positions"
         : json.accessors?.[p.indices ?? p.attributes.POSITION]?.count === 0 ? "has no triangles"
         : !volume(toAsset) ? "is scaled to nothing" : undefined;

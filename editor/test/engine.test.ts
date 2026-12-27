@@ -117,6 +117,14 @@ test("a file that can't be edited is refused with the reason, and only its bad m
   const empty = readGLB(bytesOf("crate")), { accessors, meshes } = empty.json, [p] = meshes![0].primitives;
   meshes![0].primitives.push({ ...p, indices: accessors!.push({ ...accessors![p.indices!], count: 0 }) - 1 });
   assert.deepEqual(loadModel(writeGLB(empty)).skipped, ["Box has no triangles"], "an operation would never end");
+  // meshopt: every view is of a second buffer that is not in the file, also that of a skeleton.
+  for (const name of ["sprout", "lantern"]) {
+    const { json, bin } = readGLB(bytesOf(name)), parts = partsOf(loadModel(bytesOf(name)));
+    for (const v of json.bufferViews!) v.buffer = 1;
+    json.extensionsUsed = ["EXT_meshopt_compression"];
+    json.buffers!.push({ ...json.buffers![0] });
+    assert.deepEqual(loadModel(writeGLB({ json, bin: bin.subarray(0, bin.length >> 1), extra: [] })).skipped, parts.map(p => p + " is meshopt-compressed"));
+  }
   assert.throws(() => loadModel(new Uint8Array(40)), /not a GLB/);
   assert.throws(() => loadModel(bytesOf("crate").subarray(0, 2000)), /cut short/);
 });
