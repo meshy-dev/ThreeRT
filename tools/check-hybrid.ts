@@ -1121,8 +1121,10 @@ if (!log.includes("hardware ray queries: true")) {
   compare("stage-before", "stage-after");
   equivalent("stage-after", "stage-control");
   for (const step of ["start", "edit", "empty"]) {
-    for (const path of ["auto", "bins", "limited"]) equivalent(path + "-" + step, "inline-" + step);
-    // The queue rounds the light of a ray to half floats and its direction to 40 bits.
+    // The queue rounds the light of a ray to half floats and its direction to 40 bits, so that a few rays at the edge
+    // of something miss it or hit it. Without room for its hits all rays are shaded where they were traced.
+    equivalent("limited-" + step, "inline-" + step);
+    for (const path of ["auto", "bins"]) equivalent(path + "-" + step, "inline-" + step, 0.01, 2, 12);
     equivalent("multi-bins-" + step, "multi-inline-" + step, 0.05, 2, 50);
     equivalent("mixed-bins-" + step, "mixed-inline-" + step, 0.05, 2, 50);
   }
