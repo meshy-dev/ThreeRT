@@ -66,7 +66,8 @@ export async function plainColours(file: Uint8Array, model: Model): Promise<{ by
       for (const u of rest) {
         // Without the picture nothing would be clear that is clear in it.
         const solid = seen.opaque || (json.materials![u.prim.material!].alphaMode ?? "OPAQUE") === "OPAQUE";
-        const ways = [near, solid ? flat : undefined, some.length > 1 ? inPicture([u], picture, seen) : undefined].filter(d => d !== undefined);
+        // A picture of its own comes before the corners, which lose a fine grain.
+        const ways = [near, some.length > 1 ? inPicture([u], picture, seen) : undefined, solid ? flat : undefined].filter(d => d !== undefined);
         const best = Math.min(...ways.map(d => d.off.get(u)!)), way = best < tint.get(u)! ? ways.find(d => d.off.get(u)! < best + 0.01) : undefined, far = way?.off.get(u) ?? tint.get(u)!;
         if (way) dressed.set(u, way);
         // As a tint all of the paint can be lost, however little it is, such as the snow on a tall tower.

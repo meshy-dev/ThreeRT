@@ -73,6 +73,13 @@ test("parts that share a picture get one new picture together", async () => {
   for (let i = 0; i < 64 * 64; i++) assert.equal(data[i * 4] > 2 * data[i * 4 + 2], i % 64 < 32, `${i % 64}, ${i >> 6}`);
 });
 
+test("two paints on one place of a picture get a picture each, so that a fine grain stays", async () => {
+  const fine = { bytes: checks([200, 196, 188], [194, 190, 182]) }, w = new GlbWriter(readGLB(pictured({ Lid: fine, Box: fine }))), [one, other] = w.json.materials!.slice(-2).map(m => m.pbrMetallicRoughness!.baseColorTexture!);
+  other.index = one.index;
+  const { bytes, left } = await painted(w.finish(), [{ op: "recolor", color: "#d02020", part: "Lid" }, { op: "recolor", color: "#2040d0", part: "Box" }]);
+  assert.deepEqual([left, ["Lid", "Box"].map(n => part(bytes, n).look.textured)], [[], [true, true]]);
+});
+
 test("one paint on a picture that repeats needs no places on it, also when the part's list has vertices of another part", async () => {
   const glb = readGLB(pictured({ Lid: { bytes: GREEN, extensions: { KHR_texture_transform: { scale: [9, 9] } } } })), w = new GlbWriter(glb), { attributes } = w.json.meshes![part(crate, "Lid").mesh].primitives[0];
   for (const [name, size] of [["POSITION", 3], ["NORMAL", 3], ["TEXCOORD_0", 2]] as const) { const { array } = readFloats(glb, attributes[name]); attributes[name] = w.add(Float32Array.of(...array, ...Array(size).fill(9)), `VEC${size}`, { target: 34962, bounds: size === 3 }); }
