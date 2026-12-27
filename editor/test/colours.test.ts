@@ -25,6 +25,8 @@ const pictureOf = (bytes: Uint8Array, name: string) => pictureIn(readGLB(bytes),
 const placed = (bytes: Uint8Array, to: (v: number, i: number, name: string) => number) => { const own = loadModel(bytes); return saveModel(bytes, own, { ...own, parts: own.parts.map(p => ({ ...p, rest: p.rest.map(r => ({ ...r, array: r.array.map((v, i) => to(v, i, p.name)) })) })) }); };
 /** Six sides, each with a sixth of the picture. */
 const side = (v: number, i: number) => i & 1 ? ((i / 24 | 0) + 0.05 + v * 0.9) / 2 : ((i >> 3) % 3 + 0.05 + v * 0.9) / 3;
+/** The lid with a picture and other triangles, three corners each. */
+const shaped = (picture: Uint8Array, at: number[], uv: number[]) => { const w = new GlbWriter(readGLB(pictured({ Lid: picture }))), p = w.json.meshes![part(crate, "Lid").mesh].primitives[0]; delete p.indices; p.attributes = { POSITION: w.add(Float32Array.from(at), "VEC3", { target: 34962, bounds: true }), TEXCOORD_0: w.add(Float32Array.from(uv), "VEC2", { target: 34962 }) }; return w.finish(); };
 /** How red the first pixel of the lid's picture is when the lid is painted #d02020, which has 208. */
 const firstRed = async (bytes: Uint8Array) => (await sharp(pictureOf((await painted(bytes, [{ op: "recolor", color: "#d02020", part: "Lid" }])).bytes, "Lid").bytes).raw().toBuffer())[0];
 const attributes = (bytes: Uint8Array) => readGLB(bytes).json.meshes!.flatMap(m => m.primitives.flatMap(p => Object.keys(p.attributes)));
@@ -194,6 +196,12 @@ test("only what a material shows of its picture says how light the paint is", as
   }));
   assert.deepEqual([await red("MASK", 100), await red("MASK", 180, 0.6)], [208, 208], "the white is cut off");
   assert.equal(await red("OPAQUE", 0), await red("OPAQUE", 255), "the white is there, whatever its alpha is");
+});
+
+test("paint is as light on a floor of 400 tiles as on a single one", async () => {
+  const floor = (tiles: number) => { const uv = Array<number[]>(tiles).fill([0, 0, 1, 0, 0, 1, 1, 1, 0, 1, 1, 0]).flat(); return shaped(checks([255, 255, 255], [30, 30, 30], 16), uv.flatMap((v, i) => i & 1 ? [v, 0] : v + (i / 12 | 0)), uv); };
+  const [one, many] = [await firstRed(floor(1)), await firstRed(floor(400))];
+  assert.ok(Math.abs(one - many) < 5, `${one} and ${many}`);
 });
 
 test("paint on black has its own colour, also when only one spot of a palette is black", async () => {

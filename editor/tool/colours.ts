@@ -161,21 +161,22 @@ function shown(out: Uint8Array | number[], o: number, pic: Uint8Array, p: number
 }
 
 /** Places on a triangle, evenly spread: the share that each has of the corners. All are inside: on the corners themselves,
- *  colours for the corners are always right, also where all between them is wrong. */
-const spots = (n: number) => Array.from({ length: n }, (_, i) => { const a = Math.sqrt((i + 0.5) / n), b = (i + 0.5) * 0.618034 % 1; return [1 - a, a * (1 - b), a * b]; });
+ *  colours for the corners are always right, also where all between them is wrong. Each triangle takes the next ones, or
+ *  all tiles of a floor would be looked at in the same few places. */
+const SPOTS = Array.from({ length: 12289 }, (_, i) => { const a = Math.sqrt((i + 0.5) * 0.754878 % 1), b = (i + 0.5) * 0.56984 % 1; return [1 - a, a * (1 - b), a * b]; });
 const mix = (a: Float32Array, size: number, k: number, i: number[], s: number[]) => s[0] * a[i[0] * size + k] + s[1] * a[i[1] * size + k] + s[2] * a[i[2] * size + k];
 const coatAt = (u: Use, i: number[], s: number[]) => [0, 1, 2, 3, 4, 5].map(k => mix(u.coat, 6, k, i, s));
 /** On how much of each surface something is so. */
 function share(uses: Use[], is: (u: Use, i: number[], s: number[], area: number) => boolean | void): Map<Use, number> {
   return new Map(uses.map(u => {
     // The two triangles of a wall have as many as a fine mesh, or a few pixels would speak for all of its bricks.
-    const { index, at } = u, some = spots(Math.max(7, Math.ceil(12000 / index.length)));
-    let all = 0, so = 0;
+    const { index, at } = u, some = Math.max(7, Math.ceil(12000 / index.length));
+    let all = 0, so = 0, next = 0;
     for (let t = 0; t < index.length; t += 3) {
       const i = [index[t], index[t + 1], index[t + 2]], [p, q, r] = [0, 1, 2].map(k => [at[i[1] * 3 + k] - at[i[0] * 3 + k], at[i[2] * 3 + k] - at[i[0] * 3 + k]]);
       const area = Math.sqrt((q[0] * r[1] - r[0] * q[1]) ** 2 + (r[0] * p[1] - p[0] * r[1]) ** 2 + (p[0] * q[1] - q[0] * p[1]) ** 2);
-      all += area * some.length;
-      for (const s of some) if (is(u, i, s, area)) so += area;
+      all += area * some;
+      for (let n = 0; n < some; n++) if (is(u, i, SPOTS[next++ % SPOTS.length], area)) so += area;
     }
     return [u, all ? so / all : 0];
   }));
