@@ -38,6 +38,8 @@ type Entry = {
 
 /** Variants that are kept for materials without an object in the scene. */
 const IDLE_MATERIALS = 64;
+/** Frames until those are looked for again, as objects can leave the scene. */
+const RECHECK = 60;
 
 // Three invokes these callbacks for every renderer.render/renderObject.
 // The geometry pass is internal: a second call can advance simulation,
@@ -136,8 +138,9 @@ export class NormalMaterials {
   private readonly entries = new Map<number | string, Entry>();
   /** What the materials of one kind write. Three.js builds one shader for all that have the same nodes. */
   private readonly outputs = new Map<string, THREE.Node>();
-  /** How many entries `end` last left idle. */
+  /** How many entries `end` last left idle, and when it looks at them again. */
   private idle = IDLE_MATERIALS;
+  private recheck = 0;
   private frame = 0;
   private view = 0;
   private origins = false;
@@ -322,7 +325,8 @@ export class NormalMaterials {
       if ((typeof key === "string" || key >= 48) && this.frame - entry.frame > 1) idle.push(item);
     }
     // Whoever left the picture often comes back, and building the material again takes longer than a frame has left.
-    if (idle.length > this.idle) {
+    if (idle.length > this.idle || (idle.length > IDLE_MATERIALS && this.frame >= this.recheck)) {
+      this.recheck = this.frame + RECHECK;
       const materials = inScene(), { length } = idle;
       idle = idle.filter(([, { source }]) => !source || !materials.has(source)).sort((a, b) => a[1].frame - b[1].frame);
       const old = idle.slice(0, Math.max(0, idle.length - IDLE_MATERIALS));

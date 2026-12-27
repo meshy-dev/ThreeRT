@@ -160,6 +160,27 @@ test("the prepass writes with the same nodes for all materials of a kind", () =>
   panes.dispose();
 });
 
+test("the G-buffer keeps the materials of objects outside the picture, and lets go of those that have left the scene", () => {
+  const normals = new NormalMaterials(), geometry = new T.BoxGeometry();
+  const materials = Array.from({ length: 100 }, () => new T.MeshStandardMaterial({ alphaTest: 0.5 }));
+  let inScene = new Set<T.Material>(materials), looked = 0, frame = 0, kept = 100;
+  const next = () => {
+    normals.begin(surfaceLayout(), undefined, false, ++frame);
+    normals.end(() => (looked++, inScene));
+  };
+  normals.begin(surfaceLayout(), undefined, false, ++frame);
+  for (const m of materials) normals.get(m, geometry, false).addEventListener("dispose", () => { kept--; });
+  normals.end();
+  for (let i = 0; i < 50; i++) next();
+  assert.equal(kept, 100);
+  assert.equal(looked, 1);
+  inScene = new Set();
+  for (let i = 0; i < 60; i++) next();
+  assert.equal(kept, 64);
+  normals.dispose();
+  assert.equal(kept, 0);
+});
+
 test("a 3D texture that is not loaded yet is bound as one", () => {
   type Texture = { dimension: string; format: string };
   const data = new Map<T.Texture, { texture?: Texture }>();
