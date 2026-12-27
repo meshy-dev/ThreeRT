@@ -17,7 +17,7 @@ ${groups ? "@group(0) var<storage,read> groupMaterials: array<MaterialRow>;" : "
 // normals, UVs and coverage also need the offset into the deformed stream.
 // A shared batch can span more triangles than f32 can index exactly.
 struct ResolvedHit { row: MaterialRow, group: u32, triangle: u32, copyOffset: u32, instance: u32 }
-${groups ? `// Without a branch: with one, rays next to those that take it lost color channels on Apple GPUs, whole blocks at a time.
+${groups ? `// Reads both rows and keeps one, so that all rays do the same.
 fn resolveHit(slot: u32, part: u32, primitive: u32) -> ResolvedHit {
   let own = materials[slot];
   let grouped = own.geometry.x < 0.0;

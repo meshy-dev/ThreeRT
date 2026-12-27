@@ -245,6 +245,7 @@ fn lightCells(@builtin(global_invocation_id) id: vec3u) {
     pathStart = p;
     pathLevel = worldLevel(p);
     pathReach = select(0.0, worldReach(pathLevel), pathLevel < ${airWorld.levels}u);
+    pathLane = (id.x & 7u) + (id.y & 7u) * 8u;
     let hit = incoming(p, d, 1u, false, false);
     light = vec4f(limitLight(select(vec3f(0), hit.rgb, all(hit.rgb >= vec3f(0))), onScreen(20.0)), 1.0);
   }

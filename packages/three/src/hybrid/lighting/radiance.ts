@@ -470,6 +470,7 @@ fn gatherLight(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
       pathTrains = true;
       pathMarks = select(marks & PASSED_ON, WANTED, seen);
     }
+    pathLane = lane;
     let found = incoming(origin, d, 1u, false, false);
     light = found.rgb;
     if (!gathers) { shadeCell(slot, pathShaded.found && found.w < 2.0 * lift); }

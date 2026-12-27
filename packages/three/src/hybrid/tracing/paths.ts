@@ -459,8 +459,12 @@ fn sharedAtHit(resolved: ResolvedHit, bary: vec2f, t: f32, origin: vec3f, d: vec
   let air = mediumSegment(origin + d * rayStart, p, 0.0, (u32(props.bump.w) & 1u) == 0u);
   return vec4f(air.rgb + air.w * light.rgb, light.w);` : "return light;"}
 }` : ""}
+// The light that a path adds up, for each invocation of a workgroup. As a variable of the function, blocks of 32 rays
+// lost some of its channels at random on Apple GPUs, in shaders that need many registers.
+var<private> pathLane: u32; // the invocation, which the entry point sets
+var<workgroup> pathLight: array<vec3f, 64>;
 fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, sharp: bool, band: f32) -> vec4f {${reflection.before}
-  var result = vec3f(0);
+  pathLight[pathLane] = vec3f(0);
   var throughput = vec3f(1);
   var origin = start;
   var d = dir;
@@ -509,10 +513,10 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
     }` : ""}
     let endpoint = origin+d*select(hit.t,reach,hit.kind==0u);
     let air = mediumSegment(origin+d*${layers ? "passed" : "begin"},endpoint,travelled,${sceneFog ? "inFog" : "false"}${volumes && ",sharp"});
-    result += throughput * air.rgb;
+    pathLight[pathLane] += throughput * air.rgb;
     throughput *= air.w;` : ""}
     if (hit.kind == 0u) {
-      result += throughput * select(${use === "probes" ? "farLight(d,lights,reach < params.secondaryDistance)" : "distantRadiance(d,lights)"}, localFallback.xyz, localFallback.w > 0.0);
+      pathLight[pathLane] += throughput * select(${use === "probes" ? "farLight(d,lights,reach < params.secondaryDistance)" : "distantRadiance(d,lights)"}, localFallback.xyz, localFallback.w > 0.0);
       break;
     }
     if (ix == 0u) { firstHit = min(hit.t, 65504.0);${use === "probes" ? " pathSlot = hit.instance_custom_data;" : ""} }
@@ -537,7 +541,7 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
     ${sceneFog && !localMedia ? `// The air in front of a surface belongs to the ray. The cache holds
     // what leaves the surface, so this comes before any use of it.
     let air = mediumSegment(origin+d*${layers ? "passed" : "begin"},p,travelled,(u32(props.bump.w) & 1u) == 0u);
-    result += throughput * air.rgb;
+    pathLight[pathLane] += throughput * air.rgb;
     throughput *= air.w;` : ""}
     ${sceneFog ? (layers ? "travelled += hit.t - passed;" : "travelled += hit.t - begin;") : ""}
     ${sharesRadiance ? `// One that has to be shaded only shares the indirect light that arrives.${queued ? " One that resumes has asked already." : ""}
@@ -545,7 +549,7 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
     if (cacheable && !pathShades${queued ? " && (ix > 0u || !resumes)" : ""} && hit.t * pathSpread > cellWidth(p)) {
       let light = sharedLight(row, p, ng, d);
       if (light.w > 0.0) {
-        result += throughput * light.rgb;
+        pathLight[pathLane] += throughput * light.rgb;
         break;
       }
     }
@@ -639,13 +643,13 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
       alpha = saturate(adjusted.a);` : ""}
       if (customLayer(row.optics.z)) {
         let blend = customBlend(row.optics.z,radiance,alpha);
-        result += throughput * blend.added;
+        pathLight[pathLane] += throughput * blend.added;
         throughput *= blend.weight;
       }
       else if (row.optics.z >= 14.0) { throughput *= max(vec3f(0),1.0-alpha*radiance); }
       else if (row.optics.z >= 11.0) { throughput *= mix(vec3f(1),radiance,alpha); }
       else {
-        result += throughput * alpha * radiance;
+        pathLight[pathLane] += throughput * alpha * radiance;
         if (!additive) { throughput *= 1.0-alpha; }
       }
       sheets++;
@@ -655,14 +659,14 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
     }` : ""}
     ${outputCases ? `var radiance = baseWeight*m.emissive;
     if (row.geometry.w > 0.5) {
-      result += throughput * coverage * finalColor(h.input,h.row,props,vec4f(radiance,coverage)).rgb;
+      pathLight[pathLane] += throughput * coverage * finalColor(h.input,h.row,props,vec4f(radiance,coverage)).rgb;
       break;
-    }` : `result += throughput * coverage * baseWeight * m.emissive;
+    }` : `pathLight[pathLane] += throughput * coverage * baseWeight * m.emissive;
     if (row.geometry.w > 0.5) { break; }`}
     let shaded = lit.rgb;
     ${outputCases ? `let adjusted = finalColor(h.input,h.row,props,vec4f(radiance+shaded,coverage));
     if ((u32(row.inputs.w) & 2u) != 0u) { coverage = saturate(adjusted.a); }
-    result += throughput * coverage * adjusted.rgb;` : "result += throughput * coverage * shaded;"}
+    pathLight[pathLane] += throughput * coverage * adjusted.rgb;` : "pathLight[pathLane] += throughput * coverage * shaded;"}
     localFallback = finish.localEnv;
     if (transmission > 0.0 || coverage < 1.0) {
       if (crossings >= crossingBudget) { break; }
@@ -738,10 +742,10 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
     let baseRay = step < segments && m.roughness <= 0.22;
     let coatRay = step < segments && coat.x > 0.0 && coat.y <= 0.22;
     if (localFallback.w > 0.0) {
-      result += throughput * localFallback.xyz * (select(baseSpec,vec3f(0),baseRay) + select(coatSpec,vec3f(0),coatRay));
+      pathLight[pathLane] += throughput * localFallback.xyz * (select(baseSpec,vec3f(0),baseRay) + select(coatSpec,vec3f(0),coatRay));
     }
     ${sharesRadiance ? `if (stores) {
-      pathShaded = Shaded(max(result, vec3f(0)), response, true);
+      pathShaded = Shaded(max(pathLight[pathLane], vec3f(0)), response, true);
       break;
     }` : ""}
     if (!baseRay && !coatRay) { break; }
@@ -751,7 +755,7 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
     d = reflect(d, select(m.normal,fx.coatNormal,coatRay && (!baseRay || coatSpec.x > max(baseSpec.r,max(baseSpec.g,baseSpec.b)))));
     origin = p + ng * params.normalBias;
   }
-  return vec4f(result, firstHit);
+  return vec4f(pathLight[pathLane], firstHit);
 }
 
 // Whether a ray shows a sharp reflection, with the effects that belong in one. A rougher surface shares the light of

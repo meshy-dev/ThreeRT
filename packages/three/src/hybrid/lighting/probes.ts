@@ -702,6 +702,7 @@ fn traceProbes(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
     let d = probeDirection(at / ${resolution}.0);
     let origin = probeOrigin(probe);
     beginProbe(probe, lane);
+    pathLane = lane;
     let hit = incoming(origin, d, 1u, false, false);
     let found = hit.w > 0.0;
     gatherProbe(aim, at, tile, vec4f(hit.rgb, select(probeEnd(), hit.w, found)), found && probeMoves(probe, origin + d * hit.w, pathSlot));

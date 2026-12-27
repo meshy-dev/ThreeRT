@@ -199,6 +199,7 @@ fn ${shade}(@builtin(global_invocation_id) id: vec3u) {
   let ray = rayAt(r.address);
   let origin = originOf(r.address);
   resumes = true;
+  pathLane = id.x & 63u;
   firstIntersection = SurfaceIntersection(1u,r.t,r.slot,r.geometry,r.primitive,r.bary,ray.front,
     transpose(hitFrames[r.slot].model),transpose(hitFrames[r.slot].inverse));
   startPath(r.address, ray.mirror, ray.spread, ray.leads);
