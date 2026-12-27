@@ -190,7 +190,7 @@ export function loadModel(source: Uint8Array): Model {
   }
   // Bones, lights, lines and the nodes that a clip or the game's own code turns, such as wheels, have to get a new size too.
   // Where all nodes stand at one place, a game can also use the meshes without them, so there the vertices get it.
-  model.rigged = !!(json.animations?.length || joints.size || model.skipped.length) || nodes.length > 1 && nodes.some(n => n.translation || n.matrix);
+  model.rigged = !!(json.animations?.length || joints.size || model.skipped.length) || nodes.length > 1 && [...world.values()].some(m => at(m, 3, 4).some(v => v));
   return model;
 }
 
@@ -255,6 +255,8 @@ export function saveModel(source: Uint8Array, before: Model, after: Model): Uint
   }
   for (const part of changed) {
     const was = before.parts.find(p => p.id === part.id)!;
+    // A size above all nodes leaves the meshes as they are, and four wheels go on sharing one.
+    if (part.stretch && part.position === was.position && part.color === was.color && !part.paint && sameLook(part.look, was.look)) continue;
     let mesh = newMesh.get(part.node);
     if (mesh === undefined) {
       mesh = part.mesh;

@@ -11,7 +11,7 @@ const same = (a: Model, b: Model) => a.parts.every((p, i) => { const q = b.parts
 /** Which vertices of a part stand in one place. */
 const together = (m: Model, i: number) => { const at = placesOf(m.parts[i]), first = new Map<string, number>(); return Array.from({ length: at.length / 3 }, (_, v) => { const key = at.slice(v * 3, v * 3 + 3).map(x => x.toFixed(4)).join(); return first.get(key) ?? (first.set(key, v), v); }); };
 
-const usual: Record<string, object> = { scale: { size: 1.3 }, recolor: { color: "#aa3311" }, shade: { lightness: -0.4 }, finish: { shine: 0.9 }, glow: {} };
+const usual: Record<string, object> = { scale: { size: 1.3 }, recolor: { color: "#aa3311" }, shade: { lightness: -0.4 }, finish: { shine: 0.9 }, glow: { strength: 3 } };
 for (const [op, { params }] of Object.entries(OPERATIONS)) test(`${op} works on every sample object and on each of its parts`, () => {
   const extreme = Object.fromEntries(Object.entries(params).filter(([, p]) => p.kind === "number").map(([k, p]) => [k, (p as { max: number }).max]));
   for (const name of NAMES) for (const part of [undefined, ...partsOf(loadModel(bytesOf(name)))]) for (const values of [usual[op], extreme]) {

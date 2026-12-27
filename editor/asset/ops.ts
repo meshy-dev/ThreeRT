@@ -95,11 +95,11 @@ export const OPERATIONS: Record<string, Operation> = {
   glow: {
     doc: "Makes a part or the whole object give off light of its own. It is always on.",
     says: "glowing, lit up, brighter lamp, neon, turn the light off",
-    params: { color: { kind: "color", doc: "the light's colour, #ffd890 for a new one" }, strength: number("how bright", 0, 20, 2, "0 off, 1 soft, 5 bright, 20 blinding") },
+    params: { color: { kind: "color", doc: "the light's colour, #ffd890 for a new one" }, strength: number("how bright, 2 for a new one", 0, 20, undefined, "0 off, 1 soft, 5 bright, 20 blinding") },
     run(all) {
-      const job = lit(all), { color } = job.values as { color?: string }, on = job.n("strength") > 0;
+      const job = lit(all), { color, strength } = job.values as { color?: string; strength?: number }, on = strength !== 0;
       if (on) having(job, p => p.look.glowTextured, "a picture for the glow, and what is black in it stays dark");
-      for (const part of job.parts) part.look = { ...part.look, glow: on ? job.n("strength") : 1,
+      for (const part of job.parts) part.look = { ...part.look, glow: on ? strength ?? (glows(part.look) ? part.look.glow : 2) : 1,
         emissive: !on ? [0, 0, 0] : color || !glows(part.look) ? hexToLinear(color ?? "#ffd890") : part.look.emissive };
     },
   },
@@ -113,7 +113,7 @@ function having({ parts, warn }: Job, is: (p: Part) => unknown, what: string) {
   if (some.length) warn(`${few(some)} ${namesOf(some).length > 1 ? "have" : "has"} ${what}`);
 }
 /** A lamp that is painted red goes on giving yellow light. */
-const ownLight = (job: Job) => having(job, ({ look }) => glows(look) && !look.glowTextured && !look.unlit, "a light of its own, which stays as it is. glow changes it");
+const ownLight = (job: Job) => having(job, ({ look }) => glows(look) && !look.unlit, "a light of its own, which stays as it is. glow changes it");
 
 /** Whether the own colours of a part's picture are still to be seen, beside the paint or without any. */
 const bare = ({ look, paint }: Part) => look.textured && (!paint || look.color.some((v, k) => v * (1 - paint[k]) > 1e-3));
@@ -183,7 +183,9 @@ function carried({ body, target }: Job, gain: number) {
   const hangs = !floor.includes(self) && links.some(a => lower(self, a) && !links.some(b => holds(b) && (firm.has(b) || !firm.has(a))));
   if (hangs) for (const { min, max } of all) [min[1], max[1]] = [-max[1], -min[1]];
   // What starts about as low, as a wall behind a step does, does not stand on it.
-  const up = spread(new Set([self]), (a, b) => under(a, b) && a.min[1] + long(a, 1) / 3 < b.min[1]), rest = linked(up), moves = new Map([[self, gain]]);
+  // A leg that has grown up to a board, which other legs hold higher by now, is under it from there on.
+  const reached = all.filter(b => b.min[1] > self.max[1] && b.min[1] <= self.max[1] + gain && over(self, b) && all.some(a => a !== self && lower(a, b) && over(a, b) && Math.abs(a.max[1] - b.min[1]) <= gap));
+  const up = spread(new Set([self, ...reached]), (a, b) => under(a, b) && a.min[1] + long(a, 1) / 3 < b.min[1]), rest = linked(up), moves = new Map([[self, gain]]);
   // What stands within the outline of a thing and below its top, as a pillow before the back of a sofa, is not on that top.
   const sunk = (b: Box, a: Box) => b.min[1] + gap < a.max[1] && [0, 2].every(k => a.min[k] <= b.min[k] && b.max[k] <= a.max[k]);
   for (const b of [...up].sort((a, b) => a.min[1] - b.min[1])) {

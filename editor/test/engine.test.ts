@@ -200,6 +200,8 @@ test("textures that hide a change are named", () => {
   for (const m of glb.json.materials!) { Object.assign(m.pbrMetallicRoughness ??= {}, { baseColorTexture: { index: 0 }, metallicRoughnessTexture: { index: 0 } }); m.emissiveTexture = { index: 0 }; }
   const bytes = writeGLB(glb);
   assert.match(edit(bytes, { add: [{ op: "finish", shine: 0 }] }).warnings, /texture for shine/);
+  for (const m of glb.json.materials!) m.emissiveFactor = [1, 1, 1];
+  assert.match(edit(writeGLB(glb), { add: [{ op: "shade", lightness: -1 }] }).warnings, /have a light of its own/);
   assert.match(edit(bytes, { add: [{ op: "glow", strength: 5 }] }).warnings, /have a picture for the glow, and what is black in it stays dark/);
   assert.equal(edit(bytes, { add: [{ op: "glow", strength: 0 }] }).warnings, "");
   for (const more of [{ lightness: 0.5 }, { colorfulness: -1 }, { lightness: -0.2, colorfulness: -0.5 }]) assert.match(edit(bytes, { add: [{ op: "shade", ...more }] }).warnings, /can't get lighter than the picture is, paler/);
@@ -317,6 +319,13 @@ test("what stands on a part that gets taller goes up with it, and what hangs gro
   // A taller pole takes the arm along, and with it the sign and the bell under that. A bush below stays on the ground.
   const street = edit(file([slab("Pole", 0, 1.5, 0.2, 3), slab("Arm", 1, 3.1, 2.2, 0.2), slab("Sign", 1.8, 2.6, 0.2, 0.8), slab("Bell", 1.8, 2.1, 0.1, 0.2), slab("Bush", 1.8, 0.5, 1, 1)]), { add: [{ op: "scale", part: "Pole", height: 1.5 }] });
   for (const [name, by] of [["Arm", 1.5], ["Sign", 1.5], ["Bell", 1.5], ["Bush", 0]] as const) near(boxOf(street.after, name).min[1] - boxOf(street.before, name).min[1], by, 1e-5, name);
+});
+
+test("two legs of a table get different heights one after the other, in either order", () => {
+  const slab = (name: string, x: number, y: number, w: number, h: number) => ({ name, ...box(1), node: { scale: [w, h, 0.2], translation: [x, y, 0] } });
+  const table = file([slab("Foot", -1, 0.1, 0.2, 0.2), slab("Leg", -1, 0.6, 0.2, 0.8), slab("Other", 1, 0.5, 0.2, 1), slab("Top", 0, 1.05, 2.4, 0.1)]);
+  const add = [{ op: "scale", part: "Foot", height: 2 }, { op: "scale", part: "Other", height: 1.4 }];
+  for (const steps of [add, [...add].reverse()]) near(boxOf(edit(table, { add: steps }).after, "Top").min[1], 1.4, 1e-5, "the top on the higher leg");
 });
 
 test("parts side by side at one height don't stand on each other", () => {
@@ -494,6 +503,26 @@ test("a step for one part finds it by its name when the file has another order",
   const turned = loadModel(w.finish()), steps = applyPlan([], { add: [{ op: "scale", part: "Lid", size: 1.5 }] }, partsOf(before));
   assert.notDeepEqual(turned.parts.map(p => [p.id, p.name]), before.parts.map(p => [p.id, p.name]));
   for (const m of [before, turned]) assert.deepEqual(evaluate(m, steps).model.parts.filter((p, i) => p !== m.parts[i]).map(p => p.name), ["Lid"]);
+});
+
+test("a lamp keeps its brightness with a new colour, and its colour with a new brightness", () => {
+  const glow = (...add: object[]) => { const { look } = run("lantern", { add: add.map(s => ({ op: "glow", part: "Lamp", ...s })) } as Plan).after.parts.find(p => p.name === "Lamp")!; return [look.glow, look.emissive.map(v => +v.toFixed(3))]; };
+  assert.deepEqual(glow({ strength: 8 }, { color: "#00ff00" }), [8, [0, 1, 0]]);
+  assert.deepEqual(glow({ color: "#00ff00" }, { strength: 3 }), [3, [0, 1, 0]]);
+  assert.equal(glow({ strength: 0 }, { color: "#00ff00" })[0], 2, "a lamp that was off");
+});
+
+test("a new size of the whole leaves four wheels one mesh, and a node that moves nothing is none", () => {
+  const car = readGLB(file([{ name: "Body", ...box(1), node: { translation: [0, 1, 0] } }, { name: "Wheel", ...box(1), node: { translation: [1, 0, 0] } }]));
+  for (const x of [2, 3]) car.json.scenes![0].nodes!.push(car.json.nodes!.push({ name: "Wheel" + x, mesh: 1, translation: [x, 0, 0] }) - 1);
+  const bytes = writeGLB(car), saved = (add: object[]) => { const { before, after } = edit(bytes, { add } as Plan); return readGLB(saveModel(bytes, before, after)).json; };
+  assert.deepEqual(saved([{ op: "scale", size: 2 }]).meshes, car.json.meshes);
+  assert.equal(saved([{ op: "scale", size: 2 }, { op: "recolor", part: "Wheel2", color: "#d02020" }]).meshes!.length, 3);
+  // Games take the meshes of such a file without their nodes, so the vertices have to have the size.
+  for (const node of [{}, { translation: [0, 0, 0] }, { matrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] }]) {
+    const tree = file([{ name: "Trunk", ...box(1) }, { name: "Crown", ...box(1, 1, [0, 1, 0]), node }]), { before, after } = edit(tree, { add: [{ op: "scale", size: 2 }] });
+    assert.equal(readGLB(saveModel(tree, before, after)).json.nodes!.length, 2);
+  }
 });
 
 test("lines that share a part's material keep their colour", () => {
