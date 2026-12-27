@@ -988,7 +988,7 @@ if (!log.includes("hardware ray queries: true")) {
       }
     }
     compare("refit-build/0","refit-build/17");
-    compare("refit-all/46","refit-all/53");
+    compare("refit-blas/46","refit-blas/53");
   }
   await runFixture("animated-surface",/animated surface checks passed/);
   for (const kind of ["shared","copies","absolute","single","resize"]) {
