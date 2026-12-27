@@ -97,8 +97,7 @@ async function main() {
     return values;
   };
   const text = (values: number[][]) => values.map(v => v.map(x => x.toFixed(3)).join()).join(" ");
-  // (The light on a rough surface that is no metal is up to 4% brighter in a mirror.)
-  const same = (a: number[][], b: number[][]) => a.every((v, i) => v.every((x, k) => Math.abs(x - b[i]![k]!) < 0.01 + 0.05 * x));
+  const same = (a: number[][], b: number[][]) => a.every((v, i) => v.every((x, k) => Math.abs(x - b[i]![k]!) < 0.01 + 0.01 * x));
 
   const options: Options = {
     shadows: false, aoSamples: 0, diffuseSamples: 0, reflectionSamples: 1, denoiser: "off", upscaler: "off", rayScale: 1,

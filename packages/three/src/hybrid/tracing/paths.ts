@@ -290,6 +290,10 @@ fn lighting(p: vec3f, m: MatOut, ng: vec3f, view: vec3f, f0: vec3f, coat: vec2f,
   let nov = max(1e-4, dot(view, n));
   let diffuse = m.base * (1.0-m.metallic) * (1.0-transmit) / PI;
   let f90 = mix(m.specular,1.0,m.metallic);
+  // Later bounces take on the color of a metal. What the surface of a dielectric reflects does not reach its diffuse
+  // layer.
+  let bounced = 1.0 + f0*laterBounces(m.roughness,nov);
+  let clear = dielectricBase(m,fx);
   let sheen = max(fx.sheen.r,max(fx.sheen.g,fx.sheen.b));
   let sheenV = clothAlbedo(fx.sheenRoughness,nov);
   let ownLights = flags >> 10u;
@@ -377,7 +381,8 @@ fn lighting(p: vec3f, m: MatOut, ng: vec3f, view: vec3f, f0: vec3f, coat: vec2f,
           let retro = specularBRDF(f0,f90,fx,n,tangent,v,l,unitOr(v+l,n),a,nov,nol);
           spec = mix(spec,retro,saturate(fx.retro));
         }
-        response = diffuse * diffuseWeight * roughDiffuse(fx.diffuseRoughness,nov,nol,dot(view,l)) + spec;
+        response = diffuse * diffuseWeight * roughDiffuse(fx.diffuseRoughness,nov,nol,dot(view,l)) *
+          (1.0-f_schlick(clear,vec3f(f90),saturate(dot(view,h)))) + spec*bounced;
         if (sheen > 0.0) {
           let energy = max(sheenV,clothAlbedo(fx.sheenRoughness,nol));
           response = response*(1.0-saturate(sheen*energy)) + cloth(fx,saturate(dot(n,h)),nov,nol);
@@ -583,8 +588,10 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
     // Rays from all directions read a cell. Spread the gloss over all of them,
     // or it keeps the highlight that one direction happens to see.
     if (stores${physicalFlags & modelLighting ? " && fx.model.x == 0.0" : ""}) {
-      let gloss = glossShare(saturate(f0),clamp(m.roughness,0.02,1.0),clamp(nov,1e-4,1.0));
-      m.base = m.base * (1.0-m.metallic) * (1.0-gloss) + gloss;
+      let energy = glossEnergy(clamp(m.roughness,0.02,1.0),clamp(nov,1e-4,1.0));
+      let clear = glossShare(dielectricBase(m,fx),energy);
+      let metal = glossShare(saturate(m.base),energy);
+      m.base = mix(m.base * (1.0-clear) + clear,metal,saturate(m.metallic));
       m.metallic = 0.0;
       m.specular = 0.0;
       f0 = vec3f(0);
@@ -622,7 +629,7 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
         // Rays and a material's own environment bring the light of a lobe too.
         let gloss = finish.localEnv.w == 0.0;
         let continues = step + 1u < segments && !onward && transmission <= 0.0 && coverage >= 1.0;
-        response = evenResponse(m,fx,f0,coatF,nov,transmission,
+        response = evenResponse(m,fx,coatF,nov,transmission,
           vec3f(select(1.0,0.0,onward),
             select(0.0,1.0,gloss && !(continues && m.roughness <= 0.22)),
             select(0.0,1.0,gloss && !(continues && coat.x > 0.0 && coat.y <= 0.22))));
@@ -706,7 +713,7 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, shar
     ${continued ? `if (onward) {
       let pair = sobol_pair(params.frame, hash_hp(diffuseSeed ^ step));
       if (standard) {
-        let bounce = indirectSample(m,saturate(f0),-d,pair);
+        let bounce = indirectSample(m,fx,saturate(f0),-d,pair);
         throughput *= bounce.weight * saturate(fx.ao);
         if (dot(ng,bounce.direction) <= 0.0 || all(abs(throughput) < vec3f(0.001))) { break; }
         ${reflected ? reflection.event("reflectedSegments") : ""}
