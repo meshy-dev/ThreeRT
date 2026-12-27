@@ -86,6 +86,6 @@ node --test editor/test/*.test.ts         # all of them, as npm test does
   part shares an edge with another one, there can be a gap, or one can stick out.
 - Where a part has a picture and also vertex colours that differ, a recolor with an amount below 1 leaves more of their
   light, dark and hue than the amount says, most of all on a dark picture.
-- Parts that are compressed with Draco can't be edited, nor those with meshopt unless the file has a plain copy beside them.
-  `list` and `show` name them.
+- Compressed parts can't be edited, with Draco for example. With meshopt they can if the file has a plain copy beside them.
+  `list` and `show` name those that can't.
 - The surface and the picture that an edit replaced stay in the exported file, unused, so it is larger than it has to be.

@@ -181,6 +181,7 @@ export function loadModel(source: Uint8Array): Model {
         : p.extensions?.[DRACO] ? "is Draco-compressed"
         : packed ? "is meshopt-compressed"
         : p.attributes.POSITION === undefined ? "has no positions"
+        : !["bufferView", "sparse"].some(k => k in json.accessors![p.attributes.POSITION]) ? "is compressed in a way that can't be read here"
         : json.accessors?.[p.indices ?? p.attributes.POSITION]?.count === 0 ? "has no triangles"
         : !volume(toAsset) ? "is scaled to nothing" : undefined;
       if (why) { model.skipped.push(`${name} ${why}`); continue; }

@@ -144,6 +144,10 @@ test("a file that can't be edited is refused with the reason, and only its bad m
   const model = loadModel(writeGLB(glb));
   assert.equal(model.parts.length, 1);
   assert.match(model.skipped[0], /Draco/);
+  // A compression that nobody here has heard of only shows by its points, which are nowhere in the file.
+  const packed = readGLB(bytesOf("crate"));
+  delete packed.json.accessors![packed.json.meshes![0].primitives[0].attributes.POSITION].bufferView;
+  assert.deepEqual(loadModel(writeGLB(packed)).skipped, ["Box is compressed in a way that can't be read here"]);
   const empty = readGLB(bytesOf("crate")), { accessors, meshes } = empty.json, [p] = meshes![0].primitives;
   meshes![0].primitives.push({ ...p, indices: accessors!.push({ ...accessors![p.indices!], count: 0 }) - 1 });
   assert.deepEqual(loadModel(writeGLB(empty)).skipped, ["Box has no triangles"], "an operation would never end");
