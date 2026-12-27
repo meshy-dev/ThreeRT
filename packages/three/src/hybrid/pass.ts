@@ -176,7 +176,6 @@ export class VisibilityPass {
       renderer,
       a => attributeBuffer(renderer, a, 3),
       t => backend.get(t).texture,
-      rays.vertexInputLimit,
       errorOf
     );
     steadyVelocity(renderer);

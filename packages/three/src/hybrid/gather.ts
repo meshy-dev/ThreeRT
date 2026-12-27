@@ -18,7 +18,7 @@ import { meshPose } from "./scene/pose.ts";
 import { type DeformationPass, deformationIssue, placedVertex } from "./scene/deform.ts";
 import type { Shader } from "./graph/shader.ts";
 import { shadowLightCapacity, type ViewParams } from "./view/view.ts";
-import { drawInstances } from "./scene/attributes.ts";
+import { drawInstances, storedVertices } from "./scene/attributes.ts";
 import { decalSettings } from "./scene/decals.ts";
 import {
   blendLayer,
@@ -134,10 +134,6 @@ interface Copies {
 // Outside of the loops over the scene, where a function would be made again for every mesh.
 function waits(parts: readonly Part[], pending: ReadonlySet<number>) {
   for (const { hit } of parts) if (hit && pending.has(hit.values[7])) return true;
-  return false;
-}
-function displaced(parts: readonly Part[]) {
-  for (const { material } of parts) if ((material as Surface).positionNode || (material as Surface).displacementMap) return true;
   return false;
 }
 
@@ -683,7 +679,8 @@ export class SceneDraws {
     const issue = geometryIssue(o);
     const instanceMorph = o instanceof THREE.InstancedMesh && !!o.morphTexture;
     const pose = !issue && !batch && meshPose(o, this.input.device.limits);
-    const animated = instanceMorph || pose;
+    // Vertices that only the GPU has take the same way as those of a pose.
+    const animated = instanceMorph || pose || (!issue && !batch && !effect && storedVertices(o.geometry));
     const colorMorph = animated && !!o.geometry.morphAttributes.color?.length;
     const s = this.sectionState;
     s.view = view;
@@ -903,7 +900,8 @@ export class SceneDraws {
     // Each object of a batch has the section of its shape.
     const sections = preview || batched ? undefined : sectionPacket(source, parts, mixedGlass, previous);
     if (sections && sections !== previous) this.sections.set(owner, sections);
-    if (batched && !preview) batched.place(parts[0], mixedGlass);
+    const fades = !!batched?.tinted && (layers || glass || masked);
+    if (batched && !preview) batched.place(parts[0], mixedGlass, fades);
     let geometry = source;
     let deformed: ReturnType<DeformationPass["add"]>;
     const first = parts[0].traced as Surface;
@@ -1009,6 +1007,7 @@ export class SceneDraws {
       }
     }
     if (layers && mask) hits.layers = true;
+    if (fades && mask) hits.fades = true;
     if (tinted) hits.tintedShadows = true;
     if (participates && (layers || masked || (glass && opaque) || (decals && (glass || opaque))))
       hits.candidates = true;
@@ -1247,15 +1246,9 @@ export class SceneDraws {
         }
       const p = geometry.getAttribute("position") as THREE.BufferAttribute;
       const placed = deformed?.instances;
-      // A standard pose or a bounded position program preserves active
-      // triangles. The native side separately checks topology and indices.
-      const deforming =
-        !!deformed &&
-        !shadowOnly &&
-        !particle &&
-        (deformed.refittable ||
-          ((!!deformed.pose || !!(o instanceof THREE.InstancedMesh && o.morphTexture)) &&
-            !displaced(parts)));
+      // Its vertices are finite, so the triangles stay the same ones. The
+      // native side separately checks topology and indices.
+      const deforming = !!deformed && !particle;
       const idx = particle ? null : (placed?.index ?? geometry.index);
       if (mask) this.geometry.track(o.geometry, particle || deformed ? undefined : p, idx);
       const positions = mask ? (particle?.buffer ?? deformed?.buffer ?? attributeBuffer(renderer, p, 1)) : null;

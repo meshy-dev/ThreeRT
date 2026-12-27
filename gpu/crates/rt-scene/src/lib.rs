@@ -10,8 +10,8 @@ use wgpu::{
 
 pub use wgpu::AccelerationStructureBuildMode as BuildMode;
 
-/// Chosen once when a host creates a scene. Only the Vulkan path is enabled
-/// by default. A full build is always valid, including the first frame.
+/// Chosen once when a host creates a scene. A full build is always valid,
+/// including the first frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UpdatePolicy {
     #[default]
@@ -21,10 +21,7 @@ pub enum UpdatePolicy {
 }
 
 impl UpdatePolicy {
-    pub fn for_device(device: &Device) -> Self {
-        if device.adapter_info().backend != wgpu::Backend::Vulkan {
-            return Self::Rebuild;
-        }
+    pub fn from_env() -> Self {
         match std::env::var("THREERT_RT_UPDATE").as_deref() {
             Ok("build") => Self::Rebuild,
             Ok("all") => Self::BlasAndTlas,

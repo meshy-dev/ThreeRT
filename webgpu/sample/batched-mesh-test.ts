@@ -1,6 +1,7 @@
 // The objects of a BatchedMesh look like meshes of their own: in a mirror, in their shadows and in the light they leave,
 // through every edit a batch can take, and with a history that follows them while they move.
 import * as T from "three/webgpu";
+import * as TSL from "three/tsl";
 import { createHybridPass } from "@threert/three/hybrid";
 declare const __threertGpuCanvas: HTMLCanvasElement;
 declare const __THREERT_SHOT_DIR__: string;
@@ -9,6 +10,7 @@ const next = () => new Promise<void>(resolve => requestAnimationFrame(() => reso
 function check(ok: unknown, message: string): asserts ok { if (!ok) throw new Error(message); }
 const shot = (name: string) => __native.sys.shot(`${__THREERT_SHOT_DIR__}/batched-${name}.png`);
 
+type Lit = T.Material & { color: T.Color };
 type Place = [x: number, y: number, z: number, turn?: number];
 const matrix = ([x, y, z, turn = 0]: Place) => new T.Matrix4().makeRotationY(turn).setPosition(x, y, z);
 
@@ -17,7 +19,7 @@ interface Objects {
   root: T.Object3D;
   add(shape: number, at: Place, color?: number): number;
   move(id: number, at: Place): void;
-  tint(id: number, color: number): void;
+  tint(id: number, color: number, opacity?: number): void;
   show(id: number, shown: boolean): void;
   reshape(id: number, shape: number): void;
   remove(id: number): void;
@@ -27,8 +29,8 @@ interface Objects {
   drop(shape: number): void;
 }
 
-function meshes(material: T.MeshStandardMaterial): Objects {
-  const root = new T.Group(), shapes: T.BufferGeometry[] = [], all: (T.Mesh<T.BufferGeometry, T.MeshStandardMaterial> | undefined)[] = [];
+function meshes(material: Lit): Objects {
+  const root = new T.Group(), shapes: T.BufferGeometry[] = [], all: (T.Mesh<T.BufferGeometry, Lit> | undefined)[] = [];
   return {
     root,
     add(shape, at, color = 0xffffff) {
@@ -42,7 +44,7 @@ function meshes(material: T.MeshStandardMaterial): Objects {
       return id;
     },
     move(id, at) { all[id]!.matrix.copy(matrix(at)); all[id]!.matrixWorldNeedsUpdate = true; },
-    tint(id, color) { all[id]!.material.color.set(color); },
+    tint(id, color, opacity = 1) { all[id]!.material.color.set(color); all[id]!.material.opacity = opacity; },
     show(id, shown) { all[id]!.visible = shown; },
     reshape(id, shape) { all[id]!.geometry = shapes[shape]!; },
     remove(id) { root.remove(all[id]!); all[id] = undefined; },
@@ -54,7 +56,7 @@ function meshes(material: T.MeshStandardMaterial): Objects {
   };
 }
 
-function batch(material: T.MeshStandardMaterial, vertices: number, indices: number): Objects {
+function batch(material: Lit, vertices: number, indices: number): Objects {
   const root = new T.BatchedMesh(12, vertices, indices, material), shapes: number[] = [];
   root.castShadow = root.receiveShadow = true;
   return {
@@ -66,7 +68,10 @@ function batch(material: T.MeshStandardMaterial, vertices: number, indices: numb
       return id;
     },
     move(id, at) { root.setMatrixAt(id, matrix(at)); },
-    tint(id, color) { root.setColorAt(id, new T.Color(color)); },
+    tint(id, color, opacity) {
+      const { r, g, b } = new T.Color(color);
+      root.setColorAt(id, opacity === undefined ? new T.Color(r, g, b) : new T.Vector4(r, g, b, opacity));
+    },
     show(id, shown) { root.setVisibleAt(id, shown); },
     reshape(id, shape) { root.setGeometryIdAt(id, shapes[shape]!); },
     remove(id) { root.deleteInstance(id); },
@@ -164,6 +169,42 @@ async function edits(renderer: T.WebGPURenderer, camera: T.Camera) {
   check(seen.meshes!.join() === seen.batch!.join(), JSON.stringify(seen));
 }
 
+/** Objects that are more or less opaque, as layers and as cutouts, with materials that keep it in different places. */
+async function fades(renderer: T.WebGPURenderer, camera: T.Camera) {
+  const program = new T.MeshStandardNodeMaterial({ roughness: 0.6, transparent: true });
+  program.colorNode = TSL.vec4(TSL.materialColor.mul(TSL.uv().x.mul(0.5).add(0.5)), 0.9);
+  const kinds = (): Lit[] => [
+    new T.MeshPhysicalMaterial({ roughness: 0.1, ior: 2.2, transparent: true }), new T.MeshBasicMaterial({ transparent: true }),
+    new T.MeshStandardMaterial({ roughness: 0.7, alphaTest: 0.5, side: T.DoubleSide }), program.clone() as unknown as Lit,
+  ];
+  for (const [way, make] of Object.entries(ways)) {
+    const scene = room(), all = kinds().map(material => make(material, 1200, 3600));
+    all.forEach((objects, k) => {
+      scene.add(objects.root);
+      objects.define(0, box(0.7));
+      objects.define(1, new T.SphereGeometry(0.4, 16, 10));
+      for (let i = 0; i < 3; i++) objects.add(i % 2, [1.6 * k - 2.4 + 0.2 * i, 0.5, 1 - 1.5 * i, 0.4]);
+    });
+    const pass = createHybridPass(renderer, {
+      rayScale: 1, reflectionSamples: 1, diffuseSamples: 0, aoSamples: 0, maxTransparentLayers: 6, denoiser: "off",
+    });
+    // A step changes nothing but how opaque they are. Before the last one the materials stop to look at it.
+    for (const [step, opacities] of [[0.3, 0.7, 1], [0.8, 0.2, 0.55], [1, 1, 1], [0.3, 0.7, 0.4], [0.3, 0.7, 0.4]].entries()) {
+      for (const objects of all) opacities.forEach((opacity, i) => objects.tint(i, [0xd84040, 0x40b050, 0x4060d8][i]!, opacity));
+      if (step === 4) scene.traverse(o => {
+        const { material } = o as T.Mesh;
+        if (material) Object.assign(material, { transparent: false, alphaTest: 0, needsUpdate: true });
+      });
+      await next();
+      pass.render(scene, camera);
+      check(pass.stats.active && !pass.stats.skippedMeshes, `${way} fade ${step}: ${pass.stats.rasterReason} ${pass.stats.skippedMeshes}`);
+      shot(`fade-${way}-${step}`);
+      await next();
+    }
+    pass.dispose();
+  }
+}
+
 /** The camera draws the near objects first. They were added last. */
 async function motion(renderer: T.WebGPURenderer, camera: T.Camera) {
   for (const [way, make] of Object.entries(ways)) {
@@ -195,6 +236,7 @@ async function main() {
   camera.position.set(0, 2.6, 6.4);
   camera.lookAt(0, 0.8, -1);
   await edits(renderer, camera);
+  await fades(renderer, camera);
   await motion(renderer, camera);
   console.log("batched mesh checks passed");
   __native.sys.exit(0);

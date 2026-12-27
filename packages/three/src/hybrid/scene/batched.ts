@@ -65,6 +65,17 @@ class Writes {
   }
 }
 
+/** The colours of the objects. An InstancedMesh has no place for how opaque each copy is. */
+export class ObjectColors extends THREE.InstancedBufferAttribute {
+  readonly alphas: Float32Array;
+
+  constructor(count: number, before?: ObjectColors) {
+    super(new Float32Array(count * 3), 3);
+    this.alphas = new Float32Array(count).fill(1);
+    if (before) this.alphas.set(before.alphas);
+  }
+}
+
 const bounds = new THREE.Sphere();
 
 export class BatchedObjects {
@@ -72,10 +83,10 @@ export class BatchedObjects {
   readonly mesh = new THREE.InstancedMesh<THREE.BufferGeometry, THREE.Material | THREE.Material[]>(undefined, undefined, 0);
   /** The shape of each object that is there. */
   readonly shapes: (Shape | undefined)[] = [];
-  /** For each object, another number whenever its history ends: a new shape, or another object in its place. */
+  /** For each object, another number whenever its history ends: a new shape or opacity, or another object in its place. */
   private readonly revisions: number[] = [];
   triangles = 0;
-  /** An object that rays meet has got another shape, or another object has come in its place. */
+  /** An object that rays meet has got another shape or opacity, or another object has come in its place. */
   reshaped = false;
   private readonly own: OwnShape = { revision: 0, boundingSphere: null };
 
@@ -88,9 +99,15 @@ export class BatchedObjects {
   private matrixVersion = -1;
   private colors?: THREE.DataTexture;
   private colorVersion = -1;
+  private fades = false;
 
   constructor(source: THREE.BatchedMesh) {
     this.source = source;
+  }
+
+  /** Whether the objects have a colour, and an opacity with it. */
+  get tinted() {
+    return !!(this.source as Batched)._colorsTexture;
   }
 
   /** Before its material and its geometry are looked at. */
@@ -154,8 +171,8 @@ export class BatchedObjects {
     return parts;
   }
 
-  /** After `ranges`, with the one section of the material. */
-  place(section: DrawSection, mixedGlass: boolean) {
+  /** After `ranges`, with the one section of the material. `fades`: its opacity matters. */
+  place(section: DrawSection, mixedGlass: boolean, fades: boolean) {
     const { parts, byId, infos, shapes, revisions, mesh } = this;
     const { _instanceInfo: objects, _matricesTexture: matrices, _colorsTexture: colors } = this.source as Batched;
     const flags = sectionFlags(section, false, mixedGlass);
@@ -172,6 +189,19 @@ export class BatchedObjects {
       mesh.instanceMatrix = new THREE.InstancedBufferAttribute(new Float32Array(size * 16), 16);
       all = changed = true;
     }
+    let tints = mesh.instanceColor as ObjectColors | null, rgba: Float32Array | undefined;
+    if (!colors) mesh.instanceColor = tints = null;
+    else if (this.colors !== colors || this.colorVersion !== colors.version || this.fades !== fades || (tints?.count ?? 0) < n) {
+      rgba = colors.image.data as Float32Array;
+      if (!tints || tints.count < n) mesh.instanceColor = tints = new ObjectColors(mesh.instanceMatrix.count, tints ?? undefined);
+      const rgb = tints.array as Float32Array;
+      for (let i = 0; i < n; i++) for (let k = 0; k < 3; k++) rgb[i * 3 + k] = rgba[i * 4 + k];
+      tints.needsUpdate = true;
+      this.colorVersion = colors.version;
+    }
+    this.colors = colors ?? undefined;
+    this.fades = fades;
+
     const to = mesh.instanceMatrix.array as Float32Array;
     if (all) to.set(from.subarray(0, n * 16));
     infos.length = shapes.length = revisions.length = n;
@@ -179,8 +209,10 @@ export class BatchedObjects {
     this.reshaped = false;
     for (let i = 0; i < n; i++) {
       const info = objects[i], part = info.visible && info.active ? byId[info.geometryIndex] : undefined;
-      const other = info !== infos[i] || part !== shapes[i] || !!part?.edited;
+      const alpha = fades && rgba ? rgba[i * 4 + 3] : 1, faded = !!rgba && alpha !== tints!.alphas[i];
+      const other = info !== infos[i] || part !== shapes[i] || !!part?.edited || faded;
       if (other) {
+        if (faded) tints!.alphas[i] = alpha;
         infos[i] = info;
         shapes[i] = part;
         revisions[i] = (revisions[i] ?? 0) + 1;
@@ -202,17 +234,5 @@ export class BatchedObjects {
     if (changed) mesh.instanceMatrix.needsUpdate = true;
     this.matrices = matrices;
     this.matrixVersion = matrices.version;
-
-    if (!colors) mesh.instanceColor = null;
-    else if (this.colors !== colors || this.colorVersion !== colors.version || (mesh.instanceColor?.count ?? 0) < n) {
-      const rgba = colors.image.data as Float32Array;
-      if ((mesh.instanceColor?.count ?? 0) < n)
-        mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(mesh.instanceMatrix.count * 3), 3);
-      const rgb = mesh.instanceColor!.array as Float32Array;
-      for (let i = 0; i < n; i++) for (let k = 0; k < 3; k++) rgb[i * 3 + k] = rgba[i * 4 + k];
-      mesh.instanceColor!.needsUpdate = true;
-      this.colorVersion = colors.version;
-    }
-    this.colors = colors ?? undefined;
   }
 }

@@ -1,5 +1,6 @@
 import * as THREE from "three/webgpu";
 import { instanceMorphIssue } from "./instance-vertices.ts";
+import { stored } from "./attributes.ts";
 import { customBlendCode } from "./blend.ts";
 import { effectSettings } from "./effects.ts";
 import type { Decal } from "./decals.ts";
@@ -92,8 +93,10 @@ export function geometryIssue(mesh: THREE.Mesh) {
   if (mesh instanceof THREE.InstancedMesh && instanceMorphIssue(mesh)) return "instanced-morph";
   if (mesh instanceof THREE.SkinnedMesh && (!mesh.skeleton || !g.hasAttribute("skinIndex") ||
       !g.hasAttribute("skinWeight"))) return "skin-attributes";
-  if (!(p instanceof THREE.BufferAttribute || p instanceof THREE.InterleavedBufferAttribute) || p.itemSize !== 3 ||
-      p instanceof THREE.StorageBufferAttribute || p instanceof THREE.InstancedBufferAttribute ||
+  // (three.js makes four components of the three in a storage buffer.)
+  const width = stored(p) && !(mesh instanceof THREE.SkinnedMesh) && !mesh.morphTargetInfluences?.length ? 4 : 3;
+  if (!(p instanceof THREE.BufferAttribute || p instanceof THREE.InterleavedBufferAttribute) || p.itemSize < 3 || p.itemSize > width ||
+      (p instanceof THREE.StorageBufferAttribute && width < 4) || p instanceof THREE.InstancedBufferAttribute ||
       p.count < 3 || !Number.isInteger(p.count)) return "position-attribute";
   if (!index) return;
   if (index.itemSize !== 1 || index instanceof THREE.StorageBufferAttribute ||
