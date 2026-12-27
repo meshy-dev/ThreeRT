@@ -511,10 +511,10 @@ export const OPERATIONS: Record<string, Operation> = {
       metal: share("0 is stone, wood or plastic, 1 is bare metal", 0, 1, 0, "0 no, 1 yes"),
     },
     run(job) {
-      const names = [...new Set(limbsOf(job).filter(l => l.part.look.shineTextured).map(l => l.part.name))];
+      const limbs = lit(job), names = [...new Set(limbs.filter(l => l.part.look.shineTextured).map(l => l.part.name))];
       if (names.length) job.warn(`${names.slice(0, 3).join(", ")} ${names.length > 1 ? "have" : "has"} a texture for shine and metal, which can only be weakened, not replaced`);
       // A roughness of exactly 0 would change the material's shader.
-      for (const { part } of limbsOf(job)) part.look = { ...part.look, roughness: Math.max(0.02, 1 - job.n("shine")), metalness: job.n("metal") };
+      for (const { part } of limbs) part.look = { ...part.look, roughness: Math.max(0.02, 1 - job.n("shine")), metalness: job.n("metal") };
     },
   },
 
@@ -542,7 +542,7 @@ export const OPERATIONS: Record<string, Operation> = {
     },
     run(job) {
       const on = job.n("strength") > 0;
-      for (const { part } of limbsOf(job)) part.look = { ...part.look, emissive: on ? hexToLinear(job.s("color")) : [0, 0, 0], glow: on ? job.n("strength") : 1 };
+      for (const { part } of lit(job)) part.look = { ...part.look, emissive: on ? hexToLinear(job.s("color")) : [0, 0, 0], glow: on ? job.n("strength") : 1 };
     },
   },
 };
@@ -550,6 +550,13 @@ export const OPERATIONS: Record<string, Operation> = {
 // ------------------------------------------------------------------------------------------------ how they work
 
 const limbsOf = (job: Job) => job.body.limbsOf(job.target.part);
+
+/** Those of the target that can shine and glow. An unlit material shows its colour and nothing else. */
+function lit(job: Job) {
+  const names = [...new Set(limbsOf(job).filter(l => l.part.look.unlit).map(l => l.part.name))];
+  if (names.length) job.warn(`${names.slice(0, 3).join(", ")} ${names.length > 1 ? "have" : "has"} an unlit material, which shows neither shine nor glow, and stays as it is`);
+  return limbsOf(job).filter(l => !l.part.look.unlit);
+}
 
 /** Says when an animation will not fit the new shape: joints and hinges stay where the file has them. `bonesFollow`:
  *  the skeleton has grown along, where it has one place to do so. */

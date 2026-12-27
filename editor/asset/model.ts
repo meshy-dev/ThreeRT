@@ -14,7 +14,7 @@ type Mat = ArrayLike<number>; // column-major 4 x 4, as in glTF and three.js
 export interface Attribute { name: string; array: Float32Array; size: number; normalized?: boolean; integer?: "u8" | "u16" }
 export interface Look {
   color: Vec3; alpha: number; roughness: number; metalness: number; emissive: Vec3; glow: number;
-  textured: boolean; /** Shine and metal come from a texture. */ shineTextured?: boolean;
+  textured: boolean; /** Shine and metal come from a texture. */ shineTextured?: boolean; /** Light does nothing to it. */ unlit?: boolean;
 }
 export interface Part {
   id: string; name: string; node: number; mesh: number; primitive: number; material: number;
@@ -133,7 +133,7 @@ function look(material?: GltfMaterial): Look {
     color: [r, g, b], alpha: a, roughness: p.roughnessFactor ?? 1, metalness: p.metallicFactor ?? 1,
     emissive: (material?.emissiveFactor ?? [0, 0, 0]) as Vec3,
     glow: material?.extensions?.KHR_materials_emissive_strength?.emissiveStrength ?? 1,
-    textured: !!p.baseColorTexture, ...(p.metallicRoughnessTexture ? { shineTextured: true } : {}),
+    textured: !!p.baseColorTexture, ...(p.metallicRoughnessTexture ? { shineTextured: true } : {}), ...(material?.extensions?.KHR_materials_unlit ? { unlit: true } : {}),
   };
 }
 

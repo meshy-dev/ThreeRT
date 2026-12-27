@@ -256,6 +256,16 @@ test("textures that hide a change are named", () => {
   assert.equal(edit(bytes, { add: [{ op: "shade", lightness: -0.5 }] }).warnings, "");
 });
 
+test("a part with an unlit material is named and left alone where only light would show the change", () => {
+  const glb = readGLB(bytesOf("crate"));
+  glb.json.materials![1].extensions = { KHR_materials_unlit: {} };
+  for (const step of [{ op: "finish", shine: 0.9 }, { op: "glow" }]) {
+    const { before, after, warnings } = edit(writeGLB(glb), { add: [step] });
+    assert.deepEqual([warnings, after.parts[1] === before.parts[1], after.parts[0] === before.parts[0]], ["Lid has an unlit material, which shows neither shine nor glow, and stays as it is", true, false]);
+  }
+  assert.equal(edit(writeGLB(glb), { add: [{ op: "recolor", color: "#d02020" }] }).warnings, "");
+});
+
 test("a flattened top keeps the parts below its lid apart", () => {
   const { after } = run("crate", { add: [{ op: "flatten", where: "top", amount: 1, depth: 0.4 }] });
   assert.ok(highest(after, "Lid").max[1] - highest(after, "Box").max[1] > 1e-3);
