@@ -16,7 +16,7 @@ export function partFacts(model: Model, up: Vec3 = [0, 1, 0]) {
       const parts = body.partsOf(name), { min, max } = body.bounds(parts), { look } = parts[0];
       return { name, size: max.map((v, i) => cm(v - min[i])) as Vec3, from: cm((min[1] - whole.min[1]) / height), to: cm((max[1] - whole.min[1]) / height),
         color: linearToHex(meanColor(parts[0])), roughness: cm(look.roughness), metal: cm(look.metalness), glows: look.emissive.some(v => v > 0) && look.glow > 0, textured: look.textured, shineTextured: parts.some(p => !!p.look.shineTextured),
-        painted: parts.some(p => !!p.color), materials: new Set(parts.map(p => p.material)).size, triangles: parts.reduce((n, p) => n + p.index.length / 3, 0) };
+        materials: new Set(parts.map(p => p.material)).size, triangles: parts.reduce((n, p) => n + p.index.length / 3, 0) };
     }),
   };
 }

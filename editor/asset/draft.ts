@@ -85,7 +85,6 @@ interface How { note?: string; /** Which way is up, for new steps. */ up?: Vec3;
 
 export class Drafts {
   readonly project: string;
-  private readonly models = new Map<string, { hash: string; bytes: Uint8Array; model: Model }>();
   constructor(project: string) { this.project = resolve(project); }
 
   get folder() { return join(this.project, ".threert/edit"); }
@@ -150,11 +149,8 @@ export class Drafts {
   source(key: string): { hash: string; bytes: Uint8Array; model: Model } {
     const path = this.sourcePath(key);
     if (!existsSync(path)) throw new Error(`The source file of ${key} is gone: ${path}`);
-    const bytes = new Uint8Array(readFileSync(path)), hash = sha(bytes), known = this.models.get(key);
-    if (known?.hash === hash) return known;
-    const fresh = { hash, bytes, model: loadModel(bytes) };
-    this.models.set(key, fresh);
-    return fresh;
+    const bytes = new Uint8Array(readFileSync(path));
+    return { hash: sha(bytes), bytes, model: loadModel(bytes) };
   }
 
   private text(key: string) { return existsSync(this.file(key)) ? readFileSync(this.file(key), "utf8") : null; }
@@ -206,7 +202,7 @@ export class Drafts {
   expect(key: string, version?: number) { expectVersion(this.read(key), version); }
 
   /** Whether the edits run on another source file than the one that they were made for. */
-  changedSource(key: string) { const { source, current } = this.read(key); return !!current && source !== this.source(key).hash; }
+  changedSource(key: string) { const { source, current } = this.read(key); return !!current && source !== sha(readFileSync(this.sourcePath(key))); }
 
   private now(draft: Draft) { return draft.versions.find(v => v.id === draft.current)?.steps ?? []; }
 
