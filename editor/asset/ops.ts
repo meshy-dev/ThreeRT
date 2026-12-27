@@ -14,7 +14,8 @@ export interface Job {
   body: Body; target: Target; parts: Part[];
   n(name: string): number; s(name: string): string; warn(message: string): void;
 }
-export interface Operation { doc: string; says: string; params: Record<string, Param>; run(job: Job): void }
+/** `upright`: which way is up makes a difference to it. */
+export interface Operation { doc: string; says: string; upright?: boolean; params: Record<string, Param>; run(job: Job): void }
 
 const number = (doc: string, min: number, max: number, def: number, unit: string): NumberParam => ({ kind: "number", unit, min, max, default: def, doc });
 const times = (doc: string) => number(doc, 0.1, 5, 1, "times its present size");
@@ -24,7 +25,7 @@ const clamp = (v: number) => Math.min(1, Math.max(0, v));
 export const OPERATIONS: Record<string, Operation> = {
   scale: {
     doc: "Makes the whole object or one part bigger or smaller. It keeps standing where it stands, and parts on top of a scaled part move with it. width is both horizontal directions.",
-    says: "bigger, twice as tall, wider, fatter, thinner, squash it",
+    says: "bigger, twice as tall, wider, fatter, thinner, squash it", upright: true,
     params: { size: times("in every direction"), height: times("up and down only"), width: times("sideways only") },
     run(job) {
       const { body, target, parts } = job, { min, max } = body.bounds(parts);

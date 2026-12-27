@@ -195,7 +195,7 @@ test("whatever a plan can say, a draft can hold and give back", () => {
   const s = new Drafts(project()), up: Vec3 = [0, 0, 1];
   for (const [op, o] of Object.entries(OPERATIONS)) for (const end of ["min", "max"] as const) for (const part of ["Rock", undefined]) {
     const values = Object.fromEntries(Object.entries(o.params).map(([k, p]) => [k, p.kind === "number" ? p[end] : "#FFaa00"]));
-    assert.doesNotThrow(() => s.apply(rock, { add: [{ op, part, ...values }] }, { up, dry: true }), `${op} ${end}`);
+    assert.doesNotThrow(() => s.apply(rock, { add: [{ op, part, ...values }] }, { ...(o.upright && { up }), dry: true }), `${op} ${end}`);
   }
   s.apply(rock, BIG, { up, note: "“Bigger”, they said" });
   const { steps } = s.apply(rock, { change: [{ step: "scale1", height: 2 }] });

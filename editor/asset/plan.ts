@@ -89,7 +89,7 @@ function checkPlan(plan: Plan) {
 }
 
 /** The list after a plan. Throws a PlanError, and leaves the list alone, when any part of the plan is wrong. `up` is for new steps. */
-export function applyPlan(steps: Step[], plan: Plan, parts: string[], up: Vec3 = [0, 1, 0]): Step[] {
+export function applyPlan(steps: Step[], plan: Plan, parts: string[], up?: Vec3): Step[] {
   checkPlan(plan);
   const problems: Problem[] = [], next = [...steps], ids = new Set(steps.map(s => s.id));
   // What a change of a step looks like, and a plan that has such a field.
@@ -133,9 +133,10 @@ export function applyPlan(steps: Step[], plan: Plan, parts: string[], up: Vec3 =
     const label = `step ${i + 1} (${written?.op ?? "no op"})`;
     if (!written || typeof written !== "object") { problems.push({ step: label, message: "A step has to be an object.", example: EXAMPLE.add![0] }); continue; }
     const checked = checkStep(label, written, parts, problems);
-    if (checked) next.push({ id: fresh(written.op), op: written.op, ...checked.target, values: checked.values, up });
+    if (checked) next.push({ id: fresh(written.op), op: written.op, ...checked.target, values: checked.values, up: up ?? [0, 1, 0] });
   }
   if (problems.length) throw new PlanError(problems);
+  if (up && !plan.add?.some(s => OPERATIONS[s.op].upright)) throw new PlanError([{ step: "plan", message: `--up is for new steps that ask for it (${Object.keys(OPERATIONS).filter(op => OPERATIONS[op].upright).join(", ")}), and this plan has none. Steps that are there already keep their own.` }]);
   return next;
 }
 

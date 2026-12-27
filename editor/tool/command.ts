@@ -31,7 +31,7 @@ folder assets, or in the one that threert.json names as "assets".
 Options, with the commands that take them. A command refuses all others.
   --project <dir>   the game project (default: current folder)
   --json            answers as JSON
-  --up <x,y,z>      which way is up, in the asset's own space (default: 0,1,0) (show, apply)
+  --up <x,y,z>      which way is up, in the asset's own space (default: 0,1,0) (show, and apply for a new scale)
   --dry-run         check a change and say what it would do, without saving it (apply, set)
   --expect <n>      fail when the asset is not at this version (all commands on an asset)
   --note <text>     what to call the change in the history (apply)
@@ -54,12 +54,12 @@ export async function edit(args: Args) {
   if (args.twice.length) throw new Error(`threert edit ${command} takes --${args.twice[0]} once. Nothing was done.${args.twice[0] === "step" ? " Several operations go into one --plan." : ""}`);
   const words = args._.slice(2), most = command === "list" ? 0 : command === "set" ? 3 : 1;
   if (words.length > most) throw new Error(`threert edit ${command} takes ${["nothing more", `one ${command === "ops" ? "operation" : "asset"}`, "", "one asset and one number"][most]}, and ${words.slice(most).join(" ")} is left over. Nothing was done.`);
+  if (!existsSync(project)) throw new Error(`There is no folder ${project}`);
   if (command === "ops") {
     if (name && !Object.hasOwn(OPERATIONS, name)) throw new Error(`There is no operation ${name}. Operations: ${Object.keys(OPERATIONS).join(", ")}.`);
     console.log(json ? JSON.stringify(catalogue(name), null, 1) : helpFor(name));
     return;
   }
-  if (!existsSync(project)) throw new Error(`There is no folder ${project}`);
   const drafts = new Drafts(project), assets = assetsOf(project);
   const say = (data: unknown, text: string) => console.log(json ? JSON.stringify(data, null, 1) : text);
 
@@ -102,7 +102,6 @@ export async function edit(args: Args) {
       const file = str("plan"), step = str("step");
       if (!file === !step) throw new Error("Give the change as --step '{...}' or --plan <file>");
       const plan: Plan = step ? { add: [parse(step, "--step", STEP) as WrittenStep] } : parse(file === "-" ? readFileSync(0, "utf8") : readFileSync(resolve(file!), "utf8"), file!, `{"add":[${STEP}]}`) as Plan;
-      if (up && !plan?.add?.length) throw new Error("--up is for new steps, and there is none. The others keep the way up that they have. Nothing was done.");
       report(drafts.apply(key, plan, { note: str("note"), up, dry: flags.has("dry-run"), expect }));
       return;
     }

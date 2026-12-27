@@ -131,8 +131,9 @@ test("what is no number, no direction and no operation is refused before anythin
   await p.ok("apply", "rock", "--step", '{"op":"recolor","color":"#aa3311"}');
   const was = readFileSync(join(p.dir, ".threert/edit/assets-rock.json"), "utf8");
   const [empty, word, up, missing, own, one, color] = await Promise.all([p.no("set", "rock", "scale1.size", ""), p.no("undo", "rock", "--expect", "abc"), p.no("apply", "rock", "--up", "0,0,0", "--step", flat),
-    p.no("ops", "nope", "--json"), p.no("ops", "toString"), p.json("ops", "glow"),
+    p.no("ops", "nope", "--json"), p.no("ops", "toString"), p.json("ops", "glow", "--project", p.dir),
     p.no("set", "rock", "recolor1.color", "3")]);
+  assert.match(await p.no("ops", "--project", join(p.dir, "nowhere")), /There is no folder .*nowhere/);
   assert.match(empty, /<step>\.<value> <number>/);
   assert.match(word, /--expect needs the number of a version/);
   assert.match(up, /--up is a direction and can't be 0,0,0/);
@@ -148,7 +149,11 @@ test("a way up that no step uses is refused", async () => {
   assert.deepEqual(JSON.parse(readFileSync(join(p.dir, ".threert/edit/assets-rock.json"), "utf8")).versions[0].steps[0].up, [-1, 0, 0]);
   writeFileSync(join(p.dir, "change.json"), '{"change":[{"step":"scale1","height":3}]}');
   const [change, set, two, more] = await Promise.all([p.no("apply", "rock", "--up", "1,0,0", "--plan", "change.json"), p.no("set", "rock", "scale1.height", "3", "--up", "1,0,0"), p.no("apply", "rock", "--up", "1,0", "--step", step), p.no("set", "rock", "scale1.height.x", "0.2")]);
-  assert.match(change, /--up is for new steps, and there is none/); assert.match(set, /set does not take --up/); assert.match(two, /--up needs three numbers/); assert.match(more, /<step>\.<value> <number>/);
+  assert.match(change, /--up is for new steps that ask for it \(scale\), and this plan has none/); assert.match(set, /set does not take --up/); assert.match(two, /--up needs three numbers/); assert.match(more, /<step>\.<value> <number>/);
+  // Colours have no up and down. What is no plan is told what is wrong with it, and not something about --up.
+  writeFileSync(join(p.dir, "bare.json"), step); writeFileSync(join(p.dir, "one.json"), `{"add":${step}}`); writeFileSync(join(p.dir, "both.json"), `{"add":[{"op":"glow"},${step}]}`);
+  const [colour, bare, one, both] = await Promise.all([p.no("apply", "rock", "--up", "1,0,0", "--step", '{"op":"recolor"}'), ...["bare", "one"].map(f => p.no("apply", "rock", "--up", "1,0,0", "--plan", f + ".json")), p.ok("apply", "rock", "--dry-run", "--up", "1,0,0", "--plan", "both.json")]);
+  assert.match(colour, /--up is for new steps that ask for it/); assert.match(bare, /This is a single step\. Put it into a plan's list add/); assert.match(one, /add has to be a list/); assert.match(both, /would change/);
   assert.match(await p.ok("apply", "rock", "--plan", "change.json"), /version 2/);
 });
 
