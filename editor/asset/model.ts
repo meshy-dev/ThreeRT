@@ -161,9 +161,11 @@ export function loadModel(source: Uint8Array | Glb): Model {
   for (const s of json.scenes ?? []) for (const n of s.nodes ?? []) place(n, IDENTITY);
   const parent = new Map(nodes.flatMap((n, i) => (n.children ?? []).map(c => [c, i] as const))), joints = new Map<number, number>();
   for (const [i, s] of (json.skins ?? []).entries()) for (const j of s.joints) joints.set(j, i);
+  // three.js shades a skinned mesh right only where its node is scaled along with its bones.
+  for (const [i, n] of nodes.entries()) if (n.skin !== undefined) joints.set(i, n.skin);
   const above = (node: number) => { const out = [node]; for (let at = parent.get(node); at !== undefined && !out.includes(at); at = parent.get(at)) out.push(at); return out; };
   // Skins can share a skeleton and each name only some of its top bones. All that stand side by side grow together.
-  const bonesOf = (skin: number): Part["bones"] => [...new Set(json.skins![skin].joints.map(j => {
+  const bonesOf = (skin: number, node: number): Part["bones"] => [...new Set([...json.skins![skin].joints, node].map(j => {
     const top = above(j).findLast(n => joints.has(n))!;
     return nodes[parent.get(top) ?? -1]?.children ?? json.scenes!.find(s => s.nodes?.includes(top))?.nodes ?? [top];
   }))].map(beside => ({ tops: beside.filter(n => joints.has(n)), frame: world.get(parent.get(beside[0]) ?? -1) ?? IDENTITY }));
@@ -186,7 +188,7 @@ export function loadModel(source: Uint8Array | Glb): Model {
     used.add(name);
     // A skinned mesh ignores its node.
     const skinned = node.skin !== undefined, toAsset = (skinned && !packed ? carried(node.skin!) : undefined) ?? world.get(index)!;
-    const carrier = node.skin ?? joints.get(above(index).find(n => joints.has(n)) ?? -1), bones = carrier === undefined ? undefined : bonesOf(carrier);
+    const carrier = node.skin ?? joints.get(above(index).find(n => joints.has(n)) ?? -1), bones = carrier === undefined ? undefined : bonesOf(carrier, index);
     const more = { ...(bones ? { bones } : {}), ...(!bones && !skinned && above(index).some(n => moving.has(n)) ? { hinged: true } : {}) };
     for (const [primitive, p] of mesh.primitives.entries()) {
       const why = (p.mode ?? 4) !== 4 ? "is not made of triangles"
@@ -281,12 +283,11 @@ function unstretched(part: Part, was: Part): Part {
     out[i + k] = Math.abs(v - old) <= 2e-6 * (Math.abs(old) + 1e-2) ? old : v;
     same &&= out[i + k] === old;
   }
-  // Skinning takes directions through the bones as they are. A rigid part on a bone gets proper normals.
-  const back = invert(m), direct = (v: Vec3) => normalize(turn(m, v));
+  const back = invert(m);
   return {
     ...part, position: same ? was.position : out,
-    normal: same && part.index === was.index ? was.normal : each(part.normal, 3, part.skinned ? direct : v => tilt(back, v)),
-    ...(part.tangent ? { tangent: same && part.index === was.index ? was.tangent : each(part.tangent, 4, direct) } : {}),
+    normal: same && part.index === was.index ? was.normal : each(part.normal, 3, v => tilt(back, v)),
+    ...(part.tangent ? { tangent: same && part.index === was.index ? was.tangent : each(part.tangent, 4, v => normalize(turn(m, v))) } : {}),
     // Of a morph target only the positions were scaled (Body.scaled).
     targets: part.targets.map((t, i) => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, k !== "POSITION" ? v : same ? was.targets[i][k] : each(v, 3, d => turn(m, d))]))),
   };

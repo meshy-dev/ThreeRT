@@ -655,12 +655,13 @@ test("an animated object that was scaled has its new size in the file, and its s
   // The vertices themselves stay as large as the skeleton in the file has them.
   const wide = (m: Model) => Math.max(...m.parts[0].position), was = loadModel(bytes);
   near(wide(again), wide(was), wide(was) * 0.1, "what the bones carry");
+  assert.ok(json.nodes!.some(n => n.name === "Scale" && n.children!.some(c => json.nodes![c].skin === 0)), "the node of the mesh grows along, or its shading is off");
   // With nothing but a scale, they are the asset's own data, so their shading does not have it twice.
   const uneven = loadModel(run("sprout", { add: [{ op: "scale", height: 2.5, width: 0.7 }] }).saved).parts[0];
   for (const k of ["position", "normal"] as const) assert.ok(raw(uneven[k]).equals(raw(was.parts[0][k])), k);
   // After one more step they are shaded as the edit left them, once their skeleton has scaled them.
   const tall = run("sprout", { add: [{ op: "scale", height: 2.5, width: 0.7 }, { op: "twist" }] });
-  const shaded = ({ parts: [p] }: Model) => Array.from({ length: p.normal.length / 3 }, (_, v) => normalize(turn(p.toAsset, [p.normal[v * 3], p.normal[v * 3 + 1], p.normal[v * 3 + 2]]))).flat();
+  const shaded = ({ parts: [p] }: Model) => Array.from({ length: p.normal.length / 3 }, (_, v) => normalize(turn(p.toAsset, [0, 1, 2].map(k => p.normal[v * 3 + k] / p.toAsset[k * 5] ** 2) as Vec3))).flat();
   const shown = shaded(loadModel(tall.saved));
   assert.ok(shaded(tall.after).every((v, i) => Math.abs(v - shown[i]) < 1e-5), "the shading after a twist");
   // The normals of a morph target have no size, so they stay as they are.
