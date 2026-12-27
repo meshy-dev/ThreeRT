@@ -161,15 +161,15 @@ function carried({ body, target }: Job, gain: number) {
   const ground = body.bounds().min[1] + gap, floor = all.filter(b => b.min[1] <= ground), higher = (a: Box, b: Box) => a.min[1] + a.max[1] > b.min[1] + b.max[1] + gap;
   const touch = (a: Box, b: Box) => [0, 1, 2].every(k => a.min[k] <= b.max[k] + gap && b.min[k] <= a.max[k] + gap);
   const over = (a: Box, b: Box) => [0, 2].every(k => Math.min(a.max[k], b.max[k]) - Math.max(a.min[k], b.min[k]) >= Math.min(long(a, k), long(b, k)) / 10); // not only side by side
-  const under = (a: Box, b: Box) => over(a, b) && a.min[1] < b.min[1] && a.max[1] <= b.max[1] + gap;
+  const lower = (a: Box, b: Box) => a.min[1] < b.min[1] && a.max[1] <= b.max[1] + gap, under = (a: Box, b: Box) => over(a, b) && lower(a, b);
   const around = (a: Box, b: Box) => a.min.every((v, k) => v <= b.min[k] && b.max[k] <= a.max[k]);
   /** Adds to some parts what they take along, until nothing more comes. */
   const spread = (set: Set<Box>, takes: (a: Box, b: Box) => boolean) => { for (const a of set) for (const b of all) if (touch(a, b) && takes(a, b)) set.add(b); return set; };
   const linked = (not: Set<Box>) => spread(new Set(floor.filter(b => !not.has(b))), (_, b) => !not.has(b));
-  // Hanging: what is above it leads to the ground, and nothing below or beside it does. A box all around it, such as that of a
-  // room, holds it from below in its lower half only. Then the lower end moves, which is the same thing upside down.
+  // Hanging: what starts and ends higher leads to the ground, as a body beside its arm does, and nothing else that touches it.
+  // A box all around it, as that of a room, holds it from below in its lower half only. Then it is the same thing upside down.
   const links = [...linked(new Set([self]))].filter(b => touch(b, self) && !around(self, b));
-  const hangs = !floor.includes(self) && links.some(b => under(self, b)) && !links.some(b => !over(b, self) || around(b, self) === higher(b, self));
+  const hangs = !floor.includes(self) && links.some(b => lower(self, b)) && !links.some(b => !lower(self, b) && (!over(b, self) || around(b, self) === higher(b, self)));
   if (hangs) for (const { min, max } of all) [min[1], max[1]] = [-max[1], -min[1]];
   // What starts about as low, as a wall behind a step does, does not stand on it.
   const up = spread(new Set([self]), (a, b) => under(a, b) && a.min[1] + long(a, 1) / 3 < b.min[1]), rest = linked(up), moves = new Map([[self, gain]]);

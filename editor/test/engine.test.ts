@@ -326,8 +326,8 @@ test("a part of another height takes along what stands on it or hangs from it, a
   const street: Slabs = { Pole: [0, 0.2, 0, 3], Arm: [0, 2, 3, 3.2], Sign: [1.5, 1.9, 2.2, 3], Bell: [1.6, 1.8, 2, 2.2], Bush: [1.2, 2.2, 0, 1] };
   // The room is one part, with a floor of its own thickness. So the boxes in it are all inside that of the room.
   const room: Slabs = { Room: [0, 5, -0.2, 3], Chair: [1, 1.5, 0, 0.9], Cushion: [1, 1.5, 0.9, 1], Cord: [3, 3.05, 2.5, 3], Shade: [2.8, 3.25, 2.2, 2.5], Bulb: [2.9, 3.1, 2.25, 2.4] };
-  // The shoulder is inside the box of the body, the arm cuts into it, and the buckle is about in its middle.
-  const robot: Slabs = { Legs: [-0.3, 0.3, 0, 1], Body: [-0.6, 0.6, 1, 2.6], Head: [-0.4, 0.4, 2.6, 3.2], Shoulder: [0.4, 0.55, 2, 2.2], Arm: [0.5, 0.8, 1.4, 2.05], Buckle: [-0.1, 0.1, 1.71, 1.9] };
+  // The shoulder is inside the box of the body, the arm cuts into it, the other one only touches its side, and the buckle is about in its middle.
+  const robot: Slabs = { Legs: [-0.3, 0.3, 0, 1], Body: [-0.6, 0.6, 1, 2.6], Head: [-0.4, 0.4, 2.6, 3.2], Shoulder: [0.4, 0.55, 2, 2.2], Arm: [0.5, 0.8, 1.4, 2.05], Other: [-0.9, -0.6, 0.9, 2.5], Buckle: [-0.1, 0.1, 1.71, 1.9] };
   // The step reaches a little deeper into the ground than the wall, and nothing holds the drone.
   const yard: Slabs = { Ground: [-2, 5, -0.3, 0.1], Wall: [1, 3, 0.05, 2.5], Step: [2.5, 3.5, 0, 0.3], Drone: [-1, 0, 1, 2], Light: [-0.6, -0.4, 1.1, 1.3] };
   const cases: [Slabs, string, number, Record<string, number>][] = [
@@ -335,7 +335,7 @@ test("a part of another height takes along what stands on it or hangs from it, a
     [shelves, "Shelf", 2, { Book: 0.1 }], [shelves, "Shelf", 0.5, { Book: -0.05 }], [shelves, "Left", 1.2, { Lid: 0.5 }], [shelves, "Cabinet", 1.2, {}],
     [street, "Sign", 1.5, { Sign: -0.4, Bell: -0.4 }], [street, "Sign", 0.5, { Sign: 0.4, Bell: 0.4 }], [street, "Bell", 2, { Bell: -0.2 }], [street, "Pole", 0.9, { Arm: -0.3, Sign: -0.3, Bell: -0.3 }],
     [room, "Chair", 1.5, { Cushion: 0.45 }], [room, "Shade", 1.5, { Shade: -0.15 }],
-    [robot, "Body", 1.5, { Head: 0.8, Shoulder: 0.8, Arm: 0.8 }], [robot, "Arm", 1.2, { Arm: -0.13 }],
+    [robot, "Body", 1.5, { Head: 0.8, Shoulder: 0.8, Arm: 0.8 }], [robot, "Arm", 1.2, { Arm: -0.13 }], [robot, "Other", 1.5, { Other: -0.8 }],
     [yard, "Step", 2, {}], [yard, "Light", 2, {}], [yard, "Ground", 1.5, { Wall: 0.2, Step: 0.2 }],
   ];
   for (const [slabs, part, height, by] of cases) {
