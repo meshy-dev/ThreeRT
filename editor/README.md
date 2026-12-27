@@ -72,7 +72,7 @@ node --test editor/test/*.test.ts         # all of them, as npm test does
 ## Limits
 
 - “Wider” works on both horizontal directions: an object that is made twice as wide is twice as deep as well.
-- Scaling a machine with moving parts leaves its hinges where they are, so moving parts can shift. The answer warns of it.
+- A new size leaves the hinges of an animation where they are, so what moves can shift. The answer warns of it.
 - Only what stands on a scaled part, and what hangs from that, moves with it. A part that hangs grows downwards, and what
   hangs from it goes along. The boxes around the parts decide this. Where a part shares an edge with another one, there can
   be a gap, or one can stick out.

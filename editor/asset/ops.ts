@@ -117,7 +117,9 @@ function lit({ parts, warn }: Job) {
 /** Says when an animation will not fit the new size: hinges stay where the file has them, and bones unless all grows. */
 function stiff({ body, target, parts, warn }: Job) {
   const few = (some: Part[]) => namesOf(some).slice(0, 3).join(", ");
-  const boned = few(parts.filter(p => p.bones && target.part)), hinged = few(parts.filter(p => p.hinged && body.parts.length > 1));
+  // Nobody sees that a hinge is off by a hundredth of the part's own size.
+  const off = (p: Part) => { const { min, max } = body.bounds([p]), far = 0.01 * Math.max(...max.map((v, k) => v - min[k])); return p.hinges!.some(([is, to]) => is.some((v, k) => Math.abs(v - to[k]) > far)); };
+  const boned = few(parts.filter(p => p.bones && target.part)), hinged = few(parts.filter(p => p.hinges?.length && off(p)));
   if (boned) warn(`bones move ${boned}, and they stay where they were, so the animation may bend the new shape in odd places`);
   if (hinged) warn(`the file's animation moves ${hinged} around a point that stays where it was`);
   if (!target.part && body.loose.length) warn(`${body.loose.slice(0, 3).join(", ")} ${body.loose.length > 1 ? "are" : "is"} no part and ${body.loose.length > 1 ? "stay" : "stays"} in place, such as a light or an empty node`);
