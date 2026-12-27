@@ -125,7 +125,8 @@ fn sampleCoverage(hit: ResolvedHit, b: vec2f, m: vec4f, inverse: mat4x3f, pixel:
 }
 fn coverageOf(row: MaterialRow) -> vec4f {
   let colored = row.optics.y < 0.0;
-  return properties[u32(select(row.optics.y, -1.0-row.optics.y, colored))].coverage;
+  let m = properties[u32(select(row.optics.y, -1.0-row.optics.y, colored))].coverage;
+  return vec4f(m.x * instanceOpacity(row), m.yzw);
 }
 ${layers ? `
 ${customBlendWGSL}
@@ -153,7 +154,7 @@ fn candidateSample(hit: ResolvedHit, b: vec2f, front: bool, p: vec3f, d: vec3f,
     let props = properties[u32(select(row.optics.y,-1.0-row.optics.y,row.optics.y<0.0))];
     let finish = candidateSurface(h.input,h.row,props);
     let m = finish.value;
-    var opacity = m.opacity * h.input.custom.a * props.coverage.x * mapAt(props.coverage.z,h.uv,true).r;
+    var opacity = m.opacity * h.input.custom.a * instanceOpacity(row) * props.coverage.x * mapAt(props.coverage.z,h.uv,true).r;
     if (shadow && row.maps.x < 0.0) { opacity *= mapAt(-row.maps.x,h.uv,true).a; }
     let a = saturate(opacity);
     restoreHit(prior);

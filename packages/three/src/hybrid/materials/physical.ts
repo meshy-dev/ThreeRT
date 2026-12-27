@@ -123,7 +123,7 @@ export const physicalSurface = (flags: number) => /* wgsl */ `
   var fx = PhysicalHit(m.model, vec4f(0,0,0,0.1), vec4f(0,0.1,2,10),
     m.spec.rgb, m.spec.w, m.specMaps.w,
     m.sheen.rgb, m.sheen.a, m.grain.xy, m.film.xyw, i.n, 1.0, vec3f(0), vec4f(0), true, m.coverage.y, false, true, false, vec4f(0),
-    max(1.0,row.optics.w), select(0.0, row.optics.z, row.optics.z <= 1.0),
+    refraction(row), select(0.0, row.optics.z, row.optics.z <= 1.0),
     m.glass.z, m.attenuation, m.glass.w);
   ${flags & modelLighting ? modelSurface : ""}
   ${flags & finishMaps ? `

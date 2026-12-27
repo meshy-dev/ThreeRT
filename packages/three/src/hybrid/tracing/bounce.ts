@@ -24,6 +24,7 @@ import { volumeCapacity, type ViewParams } from "../view/view.ts";
 import type { RenderGraph, Resources } from "../graph/graph.ts";
 import { compileVolume, volumeShape } from "../materials/volumes.ts";
 import { inputsWGSL, storageWGSL, surfaceMapMask } from "../materials/inputs.ts";
+import type { ObjectColors } from "../scene/batched.ts";
 import type { ParticleBatch } from "../scene/particles.ts";
 import { ownsEnvironment, skyRatio, tracedSky } from "../view/receiver.ts";
 import { HitNormals } from "../scene/normals.ts";
@@ -898,9 +899,11 @@ export class BounceMaterials {
       row[rgb] *= tint.getX(index);
       row[rgb + 1] *= tint.getY(index);
       row[rgb + 2] *= tint.getZ(index);
-      // Unlit point quads have no dielectric IOR. Preserve vertex alpha
-      // beside the per-instance RGB without duplicating their material.
-      if (tint.itemSize === 4 && rgb === 4 && row[18] >= 2) row[19] = -1-tint.getW(index);
+      // How opaque a point or an object of a batch is stands with the index of refraction (`instanceOpacity`), so
+      // the material needs no copy. A point is unlit and has no such index.
+      const alpha = tint.itemSize === 4 && rgb === 4 && row[18] >= 2 ? tint.getW(index) : (tint as ObjectColors).alphas?.[index] ?? 1;
+      if (alpha !== 1 && row[18] >= 0)
+        row[19] = rgb ? -1 - alpha : -4 * Math.round(1023 * THREE.MathUtils.clamp(alpha, 0, 1)) - THREE.MathUtils.clamp(row[19], 1, 3.9);
     }
     if (group) this.groups.set(this.parts++, row);
     else this.rows.set(slot, row);

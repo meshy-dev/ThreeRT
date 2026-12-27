@@ -325,6 +325,20 @@ export class HitBuilder extends Builder {
     return cast === "" ? read : `${cast}(${read})`;
   }
   retryInline = false;
+  // What three.js writes of a `Fn` with a layout. All other functions are WGSL of the application, as it is.
+  private readonly written = new WeakSet<Node>();
+  private readonly verbatim = new WeakSet<object>();
+  override buildFunctionNode(shaderNode: Node): Node {
+    const fn = super.buildFunctionNode(shaderNode);
+    this.written.add(fn);
+    return fn;
+  }
+  override getCodeFromNode(node: Node, type: string) {
+    const code = super.getCodeFromNode(node, type);
+    if (!this.written.has(node)) this.verbatim.add(code);
+    return code;
+  }
+
   private readonly blocked = new Map<string, string>();
   private readonly excluded = new Set<{ code: string }>();
 
@@ -345,7 +359,8 @@ export class HitBuilder extends Builder {
   // A dropped slot can leave several includes in the builder. Exclude the
   // offending WGSL helper and its callers, while retaining other slots.
   private computeFlow(code: string) {
-    const reason = (text: string, helper: boolean) => {
+    // `own`: whatever such a function calls `hit` or `m` is its own. It cannot see a local of its caller.
+    const reason = (text: string, helper: boolean, own = false) => {
       const src = text.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, "");
       const op = /\b((?:dpdx|dpdy|fwidth)(?:Fine|Coarse)?|textureSample(?:Bias|Compare)?)\s*\(/.exec(src);
       if (op) return "fragment derivatives for " + op[1];
@@ -353,6 +368,7 @@ export class HitBuilder extends Builder {
         return "a fragment-stage discard in a helper or placement function";
       if (
         helper &&
+        !own &&
         /\b(?:(?:hit|vert)\.|m\.(?:mp|mt|spill)\b|litOutput\b|rt(?:Surface|Response|LightDirection|LightColor|ArrayElement|Storage)\b)/.test(
           src
         )
@@ -375,7 +391,7 @@ export class HitBuilder extends Builder {
       changed = false;
       for (const f of functions) {
         if (this.excluded.has(f)) continue;
-        const issue = reason(f.code, true);
+        const issue = reason(f.code, true, this.verbatim.has(f));
         if (!issue) continue;
         if (this.layouts && !this.inlineLayouts && this.kind === "hit") this.retryInline = true;
         for (const name of f.code.matchAll(/\bfn\s+(\w+)\s*\(/g)) this.blocked.set(name[1]!, issue);

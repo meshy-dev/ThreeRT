@@ -76,6 +76,8 @@ interface BuilderContract extends THREE.NodeBuilder {
   globalVars: { fragment?: unknown[] };
   declarations: Record<string, Record<string, Node>>;
   registerDeclaration(node: Node): void;
+  buildFunctionNode(shaderNode: Node): Node;
+  getCodeFromNode(node: Node, type: string): { code: string };
   _functionNodes: Record<string, unknown>;
   generateConst(type: string): string;
   generateTextureGather(texture: SampledTexture, ...args: string[]): string;
@@ -113,6 +115,8 @@ export class Builder extends WGSLBuilder {
   override _getLayoutInputs(shader: Node, inputs: Node) {
     // Only the code of the material itself can tell which of its textures is meant.
     if (shader.layout.inputs.some((input: Node) => /texture/i.test(input.type))) return null;
+    // Where a parameter hides what a program reads of the shader around it, the function has to be a part of the program.
+    if (shader.layout.inputs.some((input: Node) => /^(hit|vert|m)$/.test(input.name))) return null;
     this.layouts = true;
     return this.inlineLayouts ? null : super._getLayoutInputs(shader, inputs);
   }

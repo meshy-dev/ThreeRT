@@ -1195,6 +1195,7 @@ if (!log.includes("hardware ray queries: true")) {
   // The pixels on an edge can go to the other side of it.
   for (let step = 0; step < 6; step++) equivalent(`batched-meshes-${step}`, `batched-batch-${step}`, 0.01, 255);
   compare("batched-batch-5", "batched-untraced");
+  for (let step = 0; step < 3; step++) equivalent(`batched-fade-meshes-${step}`, `batched-fade-batch-${step}`);
   // Every object has a history of its own, whatever the order of the draws. With that of another it leaves stripes.
   equivalent("batched-moving-meshes", "batched-moving-batch", 0.15, 255);
   await runFixture("program-names",/program name checks passed/);

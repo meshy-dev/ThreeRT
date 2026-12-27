@@ -526,8 +526,7 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, band
     var coverage = 1.0;
     if (sheet || (u32(row.inputs.w) & 2u) != 0u) {
       setChannels(row,resolved.triangle,hit.barycentrics);
-      let vertexAlpha = select(1.0,-1.0-row.optics.w,sheet && row.optics.w < 0.0);
-      coverage = saturate(vertexAlpha * m.opacity * h.input.custom.a * props.coverage.x * mapAt(props.coverage.z,h.uv,true).r);
+      coverage = saturate(instanceOpacity(row) * m.opacity * h.input.custom.a * props.coverage.x * mapAt(props.coverage.z,h.uv,true).r);
       ${layers ? `if (sheet) {
         lastSheet = hit.t;
         if (coverage <= 0.0 && row.optics.z < 17.0) { continue; }
