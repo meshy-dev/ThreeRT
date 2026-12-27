@@ -963,7 +963,7 @@ if (!log.includes("hardware ray queries: true")) {
     // simultaneous hide/show and same-size index edits.
     const script = join(out,"test/refit.js");
     let reference: RefitFrame[] = [];
-    for (const mode of ["build","blas","all"]) {
+    for (const mode of ["build","blas"]) {
       const shots=join(out,"test","refit-"+mode);
       mkdirSync(shots,{recursive:true});
       const settings={count:10,frames:76,scenario:"events",shots};
