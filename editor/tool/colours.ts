@@ -113,10 +113,11 @@ async function encode(data: Uint8Array, { width, height, opaque }: Pixels, type:
 /** Undefined: it can't be told which places of the picture are on it. */
 function useOf(glb: Glb, own: GltfMaterial, { info, sampler }: Picture, seen: Pixels, prim: GltfPrimitive, part: Part): Use | undefined {
   const { attributes: a, extensions } = prim, over = part.paint!, shift = info.extensions?.KHR_texture_transform, places = a[`TEXCOORD_${shift?.texCoord ?? info.texCoord ?? 0}`];
-  if ((prim.mode ?? 4) !== 4 || extensions?.KHR_draco_mesh_compression || places === undefined || shift?.rotation) return;
+  if ((prim.mode ?? 4) !== 4 || extensions?.KHR_draco_mesh_compression || places === undefined) return;
   try {
     const at = readFloats(glb, a.POSITION).array, count = at.length / 3, uv = readFloats(glb, places).array.slice(), index = prim.indices === undefined ? Uint32Array.from({ length: count }, (_, i) => i) : new Uint32Array(readAccessor(glb, prim.indices).array);
-    for (let i = 0; i < uv.length; i++) uv[i] = uv[i] * (shift?.scale?.[i & 1] ?? 1) + (shift?.offset?.[i & 1] ?? 0);
+    const { offset: [ox, oy] = [0, 0], scale: [sx, sy] = [1, 1], rotation = 0 } = shift ?? {}, c = Math.cos(rotation), s = Math.sin(rotation);
+    for (let i = 0; i < uv.length; i += 2) { const x = uv[i] * sx, y = uv[i + 1] * sy; uv[i] = c * x + s * y + ox; uv[i + 1] = c * y - s * x + oy; }
     const color = a.COLOR_0 === undefined ? undefined : readFloats(glb, a.COLOR_0), base = own.pbrMetallicRoughness?.baseColorFactor ?? [1, 1, 1];
     const coat = new Float32Array(count * 6), alpha = color?.size === 4 ? Float32Array.from({ length: count }, (_, i) => color.array[i * 4 + 3]) : undefined;
     for (let i = 0; i < count; i++) for (let k = 0; k < 3; k++) {

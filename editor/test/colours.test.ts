@@ -30,11 +30,11 @@ const attributes = (bytes: Uint8Array) => readGLB(bytes).json.meshes!.flatMap(m 
 /** The colours of a part in the middle of its triangles, as any program works them out: colour times picture. */
 async function seen(bytes: Uint8Array, name: string): Promise<{ hex: string; clear: number }[]> {
   const p = part(bytes, name), picture = pictureIn(readGLB(bytes), p.material) as Picture | undefined, uv = p.rest.find(r => r.name === "TEXCOORD_0")!.array, out = [];
-  const image = picture && await sharp(picture.bytes).ensureAlpha().raw().toBuffer({ resolveWithObject: true }), { wrapS = 10497 } = picture?.sampler ?? {}, { offset = [0, 0], scale = [1, 1] } = picture?.info.extensions?.KHR_texture_transform ?? {};
+  const image = picture && await sharp(picture.bytes).ensureAlpha().raw().toBuffer({ resolveWithObject: true }), { wrapS = 10497 } = picture?.sampler ?? {}, { offset = [0, 0], scale = [1, 1], rotation = 0 } = picture?.info.extensions?.KHR_texture_transform ?? {}, [cos, sin] = [Math.cos(rotation), Math.sin(rotation)];
   for (let t = 0; t < p.index.length; t += 3) {
     const mid = (a: Float32Array, size: number, k: number) => (a[p.index[t] * size + k] + a[p.index[t + 1] * size + k] + a[p.index[t + 2] * size + k]) / 3, of = [255, 255, 255, 255];
     if (image) {
-      const { data, info: { width: n } } = image, [x, y] = [0, 1].map(k => { const v = Math.floor((mid(uv, 2, k) * scale[k] + offset[k]) * n), at = (v % n + n) % n; return wrapS === 33071 ? Math.min(n - 1, Math.max(0, v)) : wrapS === 33648 && Math.floor(v / n) & 1 ? n - 1 - at : at; });
+      const { data, info: { width: n } } = image, [u, v] = [0, 1].map(k => mid(uv, 2, k) * scale[k]), [x, y] = [cos * u + sin * v, cos * v - sin * u].map((w, k) => { const v = Math.floor((w + offset[k]) * n), at = (v % n + n) % n; return wrapS === 33071 ? Math.min(n - 1, Math.max(0, v)) : wrapS === 33648 && Math.floor(v / n) & 1 ? n - 1 - at : at; });
       of.splice(0, 4, ...data.subarray((y * n + x) * 4, (y * n + x) * 4 + 4));
     }
     const linear = hexToLinear("#" + of.slice(0, 3).map(v => v.toString(16).padStart(2, "0")).join(""));
@@ -110,8 +110,8 @@ test("a warning is about the parts that it names, by the names that the editor g
   assert.equal(share(await seen(bytes, "Lid"), isRed), 1);
 });
 
-test("paint on a side of an object goes to its places on the picture, however that repeats and is shifted", async () => {
-  for (const [how, extra] of Object.entries({ plain: {}, clamped: { sampler: { wrapS: 33071, wrapT: 33071 } }, mirrored: { sampler: { wrapS: 33648, wrapT: 33648 } }, shifted: { extensions: { KHR_texture_transform: { offset: [0.3, -0.2], scale: [0.5, 0.5] } } } })) {
+test("paint on a side of an object goes to its places on the picture, however that repeats and is shifted or turned", async () => {
+  for (const [how, extra] of Object.entries({ plain: {}, clamped: { sampler: { wrapS: 33071, wrapT: 33071 } }, mirrored: { sampler: { wrapS: 33648, wrapT: 33648 } }, shifted: { extensions: { KHR_texture_transform: { offset: [0.3, -0.2], scale: [0.5, 0.5] } } }, turned: { extensions: { KHR_texture_transform: { rotation: Math.PI / 2, offset: [0.1, 0], scale: [0.5, 1] } } } })) {
     // Those that are mirrored are beside the picture, where that is to be seen.
     const whole = placed(pictured({ Lid: { bytes: GREEN, ...extra } }), (v, i) => side(v, i) + (how === "mirrored" ? 1 : 0)), { bytes, model, left } = await painted(whole, [{ op: "recolor", color: "#d02020", where: "top", part: "Lid" }]), p = named(model, "Lid"), full = covering(p.paint!, p.color), now = await seen(bytes, "Lid");
     // The triangles that the paint covers, those that it does not touch, and those between.
