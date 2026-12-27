@@ -242,8 +242,16 @@ function faceNormals(p: Float32Array, index: Uint32Array): Float32Array {
 
 const sameLook = (a: Look, b: Look) => a === b || JSON.stringify(a) === JSON.stringify(b);
 
-/** The scale of a whole animated object as a matrix for right above its skeleton's top bones. */
-const aboveBones = (part: Part): number[] | undefined => part.stretch && part.bones && multiply(multiply(invert(part.bones.frame), part.stretch), part.bones.frame);
+/** The scale of a whole animated object as matrices for right above its skeleton's top bones, from the inside out. One is
+ *  enough unless the skeleton stands askew. A node can't be sheared, so then one turns it upright and one turns it back. */
+function aboveBones({ bones, stretch, name }: Part): number[][] {
+  if (!bones || !stretch) return [];
+  const { frame } = bones, back = invert(frame), one = multiply(multiply(back, stretch), frame), three = [frame, stretch, back];
+  const sheared = (m: number[]) => { const [x, y, z] = [0, 4, 8].map(k => normalize(m.slice(k, k + 3))); return [[x, y], [y, z], [z, x]].some(([a, b]) => Math.abs(a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) > 1e-6); };
+  if (!sheared(one)) return [one];
+  if (three.some(sheared)) throw new Error(`The skeleton of ${name} stands at an angle at which a file can't have it only taller or wider. Scale it by size instead`);
+  return three;
+}
 
 /** A part as it has to be under a skeleton that carries its `stretch`. `was` is the part before any edit: what only the
  *  scale has changed is then the same data as there. */
@@ -288,12 +296,14 @@ export function saveModel(source: Uint8Array, before: Model, after: Model): Uint
   const elsewhere = new Set((glb.json.nodes ?? []).flatMap((n, i) => n.mesh === undefined ? [] : glb.json.meshes![n.mesh].primitives.filter((_, k) => !ids.has(`${i}/${k}`)).map(p => p.material)));
   const scaled = new Set<number>();
   for (const edited of changed) {
-    const was = before.parts.find(p => p.id === edited.id)!, part = unstretched(edited, was), matrix = aboveBones(edited);
-    if (matrix && !scaled.has(part.bones!.tops[0])) {
-      const { tops } = part.bones!, wrapper = json.nodes!.push({ name: "Scale", matrix, children: tops }) - 1;
-      for (const list of [...json.nodes!.slice(0, wrapper).map(n => n.children), ...(json.scenes ?? []).map(n => n.nodes)]) {
+    const was = before.parts.find(p => p.id === edited.id)!, part = unstretched(edited, was), matrices = aboveBones(edited);
+    if (matrices.length && !scaled.has(part.bones!.tops[0])) {
+      const { tops } = part.bones!, first = json.nodes!.length;
+      let over = tops;
+      for (const matrix of matrices) over = [json.nodes!.push({ name: "Scale", matrix, children: over }) - 1];
+      for (const list of [...json.nodes!.slice(0, first).map(n => n.children), ...(json.scenes ?? []).map(n => n.nodes)]) {
         const at = list?.indexOf(tops[0]) ?? -1;
-        if (at >= 0) list!.splice(0, list!.length, ...list!.flatMap((n, i) => i === at ? [wrapper] : tops.includes(n) ? [] : [n]));
+        if (at >= 0) list!.splice(0, list!.length, ...list!.flatMap((n, i) => i === at ? over : tops.includes(n) ? [] : [n]));
       }
       for (const t of tops) scaled.add(t);
     }

@@ -603,6 +603,15 @@ test("an animated object that was scaled has its new size in the file, and its s
   assert.ok(shaded(tall.after).every((v, i) => Math.abs(v - shown[i]) < 1e-5), "the shading after a twist");
 });
 
+test("a skeleton that stands askew gets taller without a sheared node, which no program shows", () => {
+  const g = readGLB(bytesOf("sprout")), nodes = g.json.nodes!;
+  g.json.scenes![0].nodes = [0, nodes.push({ rotation: [0, 0, Math.sin(Math.PI / 8), Math.cos(Math.PI / 8)], children: [1] }) - 1];
+  const bytes = writeGLB(g), { before, after } = edit(bytes, { add: [{ op: "scale", height: 2 }] }), saved = saveModel(bytes, before, after), added = readGLB(saved).json.nodes!.slice(nodes.length);
+  assert.equal(added.length, 3);
+  for (const { matrix: m } of added) near(m![0] * m![4] + m![1] * m![5] + m![2] * m![6], 0, 1e-9, "the angle of its axes");
+  near(slice(loadModel(saved), 0, 1).height, slice(after, 0, 1).height, 1e-5, "the height");
+});
+
 test("numbers that a file keeps small stay so, with the same values", () => {
   const w = new GlbWriter(readGLB(bytesOf("rock"))), uv = loadModel(bytesOf("rock")).parts[0].rest[0].array;
   w.json.meshes![0].primitives[0].attributes.TEXCOORD_0 = w.add(Uint16Array.from(uv, v => Math.round((v - Math.floor(v)) * 65535)), "VEC2", { target: 34962, normalized: true });
