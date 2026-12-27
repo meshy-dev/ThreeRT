@@ -170,6 +170,31 @@ mod tests {
         assert_eq!(*inbox.events.borrow(), [r#"{"type":"key"}"#]);
     }
 
+    /// Timers and messages of others stay in the queue while a script waits.
+    #[test]
+    fn what_is_not_from_the_view_does_not_keep_the_thread_busy() {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, KillTimer, PostMessageW, PostThreadMessageW, SetTimer, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP};
+        let window = || unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None) }.unwrap();
+        let (view, other) = (window(), window());
+        let line = Line::default();
+        line.windows.borrow_mut().push(view);
+        let timer = unsafe { SetTimer(None, 0, 10, None) };
+        unsafe {
+            SetTimer(Some(other), 1, 10, None);
+            PostMessageW(Some(other), WM_APP, WPARAM(0), LPARAM(0)).unwrap();
+            PostThreadMessageW(GetCurrentThreadId(), WM_APP, WPARAM(0), LPARAM(0)).unwrap();
+        }
+        let mut turns = 0;
+        assert_eq!(line.serve(Duration::from_millis(400), || { turns += 1; None::<()> }), None);
+        unsafe {
+            let _ = KillTimer(None, timer);
+            DestroyWindow(view).unwrap();
+            DestroyWindow(other).unwrap();
+        }
+        assert!(turns < 100, "{turns} turns in 400 ms");
+    }
+
     #[test]
     fn a_view_that_says_nothing_is_not_waited_for_longer_than_the_limit() {
         let start = Instant::now();

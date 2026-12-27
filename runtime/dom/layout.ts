@@ -281,6 +281,9 @@ export function installLayout(doc: Document, g: any, page: Page) {
     scrolled.clear();
   }
 
+  /** What is at a place of a page that shows nothing but its canvas. */
+  const bare = (x: number, y: number) => x >= 0 && y >= 0 && x < innerWidth && y < innerHeight ? [page.stage(), doc.body, root].filter((el): el is HTMLElement => !!el) : [];
+
   return {
     measures, box, computed, forget, watching, scroll, to,
     boxes: (el: Element) => el.isConnected ? windowed(el) ? [box(el)] : boxes(about(el, "boxes")) : [],
@@ -288,10 +291,9 @@ export function installLayout(doc: Document, g: any, page: Page) {
     text: (el: Element, ...part: number[]) => el.isConnected ? boxes(about(el, "text", ...part)) : [],
     /** The size that an image has in the page. */
     image: (el: Element): [number, number] | undefined => el.isConnected ? about(el, "image") : undefined,
-    at: (x: number, y: number): Element | null => page.shows() ? find(read(() => ["at", x, y]) ?? 0)
-      : x >= 0 && y >= 0 && x < innerWidth && y < innerHeight ? page.stage() ?? doc.body : null,
-    allAt: (x: number, y: number): Element[] => (read(() => ["allAt", x, y]) ?? []).map(find).filter(Boolean),
-    parent: (el: Element) => find(measures(el)[16]),
+    at: (x: number, y: number): Element | null => page.shows() ? find(read(() => ["at", x, y]) ?? 0) : bare(x, y)[0] ?? null,
+    allAt: (x: number, y: number): Element[] => page.shows() ? (read(() => ["allAt", x, y]) ?? []).map(find).filter(Boolean) : bare(x, y),
+    parent: (el: Element) => el === doc.body || el === root ? null : find(measures(el)[16]),
     due: () => due,
     /** A new view knows nothing. */
     reset() { told = ""; due = true; forget(); },

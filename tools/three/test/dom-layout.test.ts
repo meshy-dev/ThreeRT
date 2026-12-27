@@ -69,6 +69,9 @@ test("a page with nothing but its canvas needs no view to know its size", () => 
   g.api.bindWindow(canvas);
   assert.equal(doc.elementFromPoint(5, 5), canvas);
   assert.equal(doc.elementFromPoint(-5, 5), null);
+  assert.deepEqual([doc.elementsFromPoint(5, 5).map((el: any) => el.localName).join(), doc.elementsFromPoint(-5, 5).length], ["canvas,body,html", 0]);
+  // A walk up from an element ends at the body.
+  assert.deepEqual([canvas.offsetParent === doc.body, doc.body.offsetParent, doc.documentElement.offsetParent], [true, null, null]);
   assert.equal(state.opens, 0);
   // Its own size stays that of the window, whatever else there is.
   doc.body.append(doc.createElement("p"));
