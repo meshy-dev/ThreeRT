@@ -24,44 +24,46 @@ function project() {
 const sha = (f: string) => createHash("sha256").update(readFileSync(f)).digest("hex");
 
 test("list, show and ops say what there is", async () => {
-  const p = project(), [list, show, ops, one] = await Promise.all([p.json("list"), p.json("show", "lantern"), p.json("ops"), p.ok("ops", "flatten")]);
+  const p = project(), [list, show, ops, one] = await Promise.all([p.json("list"), p.json("show", "lantern"), p.json("ops"), p.ok("ops", "scale")]);
   assert.deepEqual(list.map((a: { key: string }) => a.key), ["crate", "lantern", "mushroom", "rock", "sprout"].map(n => `assets/${n}.glb`));
   assert.deepEqual(show.parts.map((q: { name: string }) => q.name).sort(), ["Base", "Cap", "Lamp", "Post"]);
-  assert.ok(ops.length >= 10 && ops.every((o: { doc: string; values: object }) => o.doc && Object.keys(o.values).length));
-  assert.match(one, /depth: 0\.02 to 0\.8/);
+  assert.deepEqual(ops.map((o: { op: string }) => o.op), ["scale", "recolor", "shade", "finish", "glow"]);
+  assert.ok(ops.every((o: { doc: string; values: object }) => o.doc && Object.keys(o.values).length));
+  assert.match(one, /height: 0\.1 to 5/);
   assert.ok(!existsSync(join(p.dir, ".threert")), "looking leaves no files");
 });
 
 test("show says as data what it says as text: the edited object", async () => {
-  const p = project();
-  await p.ok("apply", "rock", "--step", '{"op":"flatten","depth":0.4}');
+  const p = project(), { size: was } = await p.json("show", "rock");
+  await p.ok("apply", "rock", "--step", '{"op":"scale","height":0.5}');
   const [text, data] = await Promise.all([p.ok("show", "rock"), p.json("show", "rock")]);
-  assert.deepEqual(data.steps, [{ step: "flatten1", op: "flatten", where: "top", amount: 0.9, depth: 0.4 }], "steps as a plan writes them");
+  assert.deepEqual(data.steps, [{ step: "scale1", op: "scale", size: 1, height: 0.5, width: 1 }], "steps as a plan writes them");
   assert.match(text, new RegExp(data.size.map((v: number) => `${v} m`).join(" × ")));
-  assert.ok(data.size[1] < 1 && data.parts[0].triangles > 1280, JSON.stringify(data.size));
+  assert.ok(Math.abs(data.size[1] - was[1] / 2) < 0.011 && data.size[0] === was[0], JSON.stringify(data.size));
 });
 
-test("the same steps make the same file in every process, also those that go by chance", async () => {
+test("the same steps make the same file in every process", async () => {
   const p = project();
-  writeFileSync(join(p.dir, "plan.json"), '{"add":[{"op":"roughen"},{"op":"cover","with":"moss","where":"top"},{"op":"cover","with":"snow"},{"op":"smooth","where":"sides"}]}');
-  await p.ok("apply", "rock", "--plan", "plan.json");
-  const [a, b] = await Promise.all(["a", "b"].map(async dir => sha((await p.json("export", "rock", "--out", dir)).path)));
+  writeFileSync(join(p.dir, "assets/crate.glb"), dressed(bytesOf("crate"), { Lid: checks([40, 160, 60], [25, 110, 40]) }));
+  writeFileSync(join(p.dir, "plan.json"), '{"add":[{"op":"scale","height":1.3,"part":"Box"},{"op":"recolor","color":"#d02020","amount":0.7},{"op":"shade","lightness":0.2},{"op":"finish"},{"op":"glow","part":"Lid"}]}');
+  await p.ok("apply", "crate", "--plan", "plan.json");
+  const [a, b] = await Promise.all(["a", "b"].map(async dir => sha((await p.json("export", "crate", "--out", dir)).path)));
   assert.equal(a, b);
-  assert.notEqual(a, sha(join(p.dir, "assets/rock.glb")));
+  assert.notEqual(a, sha(join(p.dir, "assets/crate.glb")));
 });
 
 test("edit, tune, undo and redo, with exact files and an untouched source", async () => {
   const p = project(), source = sha(join(p.dir, "assets/rock.glb"));
   const file = async (dir: string) => { return sha((await p.json("export", "rock", "--out", dir)).path); };
-  const one = await p.json("apply", "rock", "--step", '{"op":"flatten","where":"top"}', "--note", "the lid, flatter");
+  const one = await p.json("apply", "rock", "--step", '{"op":"scale","height":0.8}', "--note", "the rock, flatter");
   assert.equal(one.version, 1);
   assert.ok(one.change.size.after[1] < one.change.size.before[1]);
   const first = await file("a");
-  await p.ok("set", "rock", "flatten1.depth", "0.5");
+  await p.ok("set", "rock", "scale1.height", "0.5");
   const second = await file("b");
   assert.notEqual(second, first);
-  assert.match(await p.ok("set", "rock", "flatten1.depth", "0.5"), /stays at version 2: nothing to change/);
-  assert.match(await p.ok("history", "rock"), /^ {2}0 {2}the source\n {2}1 {2}flatten1 {2}· {2}“the lid, flatter”\n→ 2 {2}flatten1 {2}· {2}“set flatten1 depth 0\.5”/);
+  assert.match(await p.ok("set", "rock", "scale1.height", "0.5"), /stays at version 2: nothing to change/);
+  assert.match(await p.ok("history", "rock"), /^ {2}0 {2}the source\n {2}1 {2}scale1 {2}· {2}“the rock, flatter”\n→ 2 {2}scale1 {2}· {2}“set scale1 height 0\.5”/);
   await p.ok("undo", "rock"); assert.equal(await file("c"), first);
   await p.ok("redo", "rock"); assert.equal(await file("d"), second);
   await p.ok("undo", "rock"); await p.ok("undo", "rock");
@@ -73,57 +75,50 @@ test("edit, tune, undo and redo, with exact files and an untouched source", asyn
 
 test("what is wrong is refused with a way to put it right, and nothing is written", async () => {
   const p = project();
-  writeFileSync(join(p.dir, "plan.json"), '{"add":[{"op":"flatten"},{"op":"cover","with":"lava"}]}');
+  writeFileSync(join(p.dir, "plan.json"), '{"add":[{"op":"glow"},{"op":"recolor","color":"lava"}]}');
   const [range, choice, name, json, expect, value, dry] = await Promise.all([
-    p.no("apply", "rock", "--step", '{"op":"flatten","amount":4}'), p.no("apply", "rock", "--plan", "plan.json"), p.no("show", "rocket"), p.no("apply", "rock", "--step", "{op:flatten}"),
-    p.no("apply", "rock", "--expect", "3", "--step", '{"op":"flatten"}'), p.no("set", "rock", "flatten1.amount", "1"),
-    p.ok("apply", "rock", "--dry-run", "--step", '{"op":"flatten"}')]);
+    p.no("apply", "rock", "--step", '{"op":"recolor","amount":4}'), p.no("apply", "rock", "--plan", "plan.json"), p.no("show", "rocket"), p.no("apply", "rock", "--step", "{op:scale}"),
+    p.no("apply", "rock", "--expect", "3", "--step", '{"op":"scale","height":0.8}'), p.no("set", "rock", "scale1.size", "1"),
+    p.ok("apply", "rock", "--dry-run", "--step", '{"op":"scale","height":0.8}')]);
   assert.match(range, /amount is 4.*Allowed: 0 to 1.*"amount":1/s);
-  assert.match(choice, /step 2.*lava.*moss/s);
+  assert.match(choice, /step 2.*lava.*a colour such as/s);
   assert.match(name, /no asset rocket.*rock/s);
   assert.match(json, /not valid JSON/);
   assert.match(expect, /version 0, not 3/);
-  assert.match(value, /no step "flatten1" to change\. Allowed: none: the object has no edits yet/);
+  assert.match(value, /no step "scale1" to change\. Allowed: none: the object has no edits yet/);
   assert.match(dry, /would change/);
   assert.ok(!existsSync(join(p.dir, ".threert")));
 });
 
-test("numbers that start with a minus and a clicked spot can be typed", async () => {
-  const p = project();
-  await p.ok("apply", "rock", "--at", "-0.3,0.5,0.6", "--facing", "-0.2,0.1,0.9", "--step", '{"op":"push","distance":-0.2}');
-  const { steps } = JSON.parse(readFileSync(join(p.dir, ".threert/edit/assets-rock.json"), "utf8")).versions[0];
-  assert.deepEqual(steps[0].at, [-0.3, 0.5, 0.6]);
-});
-
 test("an option that a command can't follow is refused, never ignored", async () => {
   const p = project(), file = join(p.dir, ".threert/edit/assets-rock.json");
-  await p.ok("apply", "rock", "--step", '{"op":"flatten"}');
-  await p.ok("set", "rock", "flatten1.depth", "0.5");
+  await p.ok("apply", "rock", "--step", '{"op":"scale","height":0.8}');
+  await p.ok("set", "rock", "scale1.height", "0.5");
   const was = readFileSync(file, "utf8");
   const [undo, redo, note, typo, list, dry, wrong, height, expect, help] = await Promise.all([
-    p.no("undo", "rock", "--dry-run"), p.no("redo", "rock", "--dry-run"), p.no("undo", "rock", "--note", "back"), p.no("set", "rock", "flatten1.depth", "0.7", "--dryrun"), p.no("list", "--expect", "1"),
-    p.ok("set", "rock", "flatten1.depth", "0.7", "--dry-run"), p.no("set", "rock", "flatten1.depth", "7", "--dry-run"), p.no("set", "rock", "flatten1.height", "0.5", "--dry-run"), p.no("undo", "rock", "--expect", "1"),
+    p.no("undo", "rock", "--dry-run"), p.no("redo", "rock", "--dry-run"), p.no("undo", "rock", "--note", "back"), p.no("set", "rock", "scale1.height", "0.7", "--dryrun"), p.no("list", "--expect", "1"),
+    p.ok("set", "rock", "scale1.height", "0.7", "--dry-run"), p.no("set", "rock", "scale1.height", "7", "--dry-run"), p.no("set", "rock", "scale1.depth", "0.5", "--dry-run"), p.no("undo", "rock", "--expect", "1"),
     p.ok("undo", "--help")]);
   assert.match(undo, /undo does not take --dry-run.*--expect/s);
   assert.match(redo, /--dry-run/); assert.match(note, /--note/); assert.match(typo, /--dryrun.*--dry-run/s); assert.match(list, /--expect/);
   assert.match(dry, /would change/);
-  assert.match(wrong, /depth is 7.*0\.02 to 0\.8/s);
-  assert.match(height, /flatten has no value called "height"\. Allowed: amount, depth/);
+  assert.match(wrong, /height is 7.*0\.1 to 5/s);
+  assert.match(height, /scale has no value called "depth"\. Allowed: size, height, width, part/);
   assert.match(expect, /version 2, not 1/);
   assert.match(help, /threert edit undo <asset>/);
   assert.equal(readFileSync(file, "utf8"), was);
 });
 
 test("what is typed too much or twice is refused, never dropped", async () => {
-  const p = project(), flat = '{"op":"flatten"}', file = join(p.dir, ".threert/edit/assets-rock.json");
+  const p = project(), flat = '{"op":"scale","height":0.8}', file = join(p.dir, ".threert/edit/assets-rock.json");
   await p.ok("apply", "rock", "--step", flat);
   const was = readFileSync(file, "utf8");
-  const [dry, version, two, value, list, steps, ops] = await Promise.all([p.no("set", "rock", "flatten1.depth", "0.2", "--dry-run=false"), p.no("undo", "rock", "1"), p.no("undo", "rock", "crate"), p.no("set", "rock", "flatten1.depth", "0.2", "flatten1.amount", "0.5"), p.no("list", "rock"),
-    p.no("apply", "rock", "--step", flat, "--step", '{"op":"scale"}'), p.no("ops", "flatten", "scale")]);
+  const [dry, version, two, value, list, steps, ops] = await Promise.all([p.no("set", "rock", "scale1.height", "0.2", "--dry-run=false"), p.no("undo", "rock", "1"), p.no("undo", "rock", "crate"), p.no("set", "rock", "scale1.height", "0.2", "scale1.size", "0.5"), p.no("list", "rock"),
+    p.no("apply", "rock", "--step", flat, "--step", '{"op":"scale"}'), p.no("ops", "glow", "scale")]);
   assert.match(dry, /--dry-run takes no value/);
   assert.match(version, /undo takes one asset, and 1 is left over\. Nothing was done/);
   assert.match(two, /undo takes one asset, and crate is left over/);
-  assert.match(value, /set takes one asset and one number, and flatten1\.amount 0\.5 is left over/);
+  assert.match(value, /set takes one asset and one number, and scale1\.size 0\.5 is left over/);
   assert.match(list, /list takes nothing more, and rock is left over/);
   assert.match(steps, /takes --step once.*one --plan/);
   assert.match(ops, /ops takes one operation, and scale is left over/);
@@ -131,44 +126,38 @@ test("what is typed too much or twice is refused, never dropped", async () => {
 });
 
 test("what is no number, no direction and no operation is refused before anything is done", async () => {
-  const p = project(), flat = '{"op":"flatten"}';
+  const p = project(), flat = '{"op":"scale","height":0.8}';
   await p.ok("apply", "rock", "--step", flat);
   await p.ok("apply", "rock", "--step", '{"op":"recolor","color":"#aa3311"}');
   const was = readFileSync(join(p.dir, ".threert/edit/assets-rock.json"), "utf8");
-  const [empty, word, up, facing, missing, own, one, click, color] = await Promise.all([p.no("set", "rock", "flatten1.amount", ""), p.no("undo", "rock", "--expect", "abc"), p.no("apply", "rock", "--up", "0,0,0", "--step", flat),
-    p.no("apply", "rock", "--at", "0,0,0", "--facing", "0,0,0", "--step", flat), p.no("ops", "nope", "--json"), p.no("ops", "toString"), p.json("ops", "flatten"), p.no("apply", "rock", "--step", '{"op":"push","where":"click"}'),
+  const [empty, word, up, missing, own, one, color] = await Promise.all([p.no("set", "rock", "scale1.size", ""), p.no("undo", "rock", "--expect", "abc"), p.no("apply", "rock", "--up", "0,0,0", "--step", flat),
+    p.no("ops", "nope", "--json"), p.no("ops", "toString"), p.json("ops", "glow"),
     p.no("set", "rock", "recolor1.color", "3")]);
   assert.match(empty, /<step>\.<value> <number>/);
   assert.match(word, /--expect needs the number of a version/);
-  assert.match(up, /--up is a direction and can't be 0,0,0/); assert.match(facing, /--facing is a direction/);
+  assert.match(up, /--up is a direction and can't be 0,0,0/);
   assert.match(missing, /There is no operation nope/); assert.match(own, /There is no operation toString/);
-  assert.deepEqual(one.map((o: { op: string }) => o.op), ["flatten"]);
-  assert.match(click, /Allowed: click with --at x,y,z on the command line, top, bottom/);
+  assert.deepEqual(one.map((o: { op: string }) => o.op), ["glow"]);
   assert.match(color, /recolor1: color is 3\. Allowed: a colour such as/);
   assert.equal(readFileSync(join(p.dir, ".threert/edit/assets-rock.json"), "utf8"), was);
 });
 
-test("a spot, its direction and a way up that no step uses are refused", async () => {
-  const p = project(), plan = (name: string, text: string) => writeFileSync(join(p.dir, name), text);
-  const [spot, facing, show] = await Promise.all([p.no("apply", "rock", "--at", "0,1,0", "--step", '{"op":"recolor","color":"#ff0000"}'), p.no("apply", "rock", "--facing", "0,0,1", "--step", '{"op":"flatten"}'), p.no("show", "rock", "--at", "0,1,0")]);
-  assert.match(spot, /--at names a spot, and no step is for it.*"where":"click"/);
-  assert.match(facing, /--facing is the direction of the spot that --at names/);
-  assert.match(show, /show does not take --at/);
-  assert.ok(!existsSync(join(p.dir, ".threert")));
-  await p.ok("apply", "rock", "--at", "0,1,0", "--step", '{"op":"push"}');
-  plan("amount.json", '{"change":[{"step":"push1","distance":0.1}]}'); plan("spot.json", '{"change":[{"step":"push1","where":"click"}]}');
-  const [change, up, same, more] = await Promise.all([p.no("apply", "rock", "--at", "1,0,0", "--plan", "amount.json"), p.no("apply", "rock", "--up", "1,0,0", "--plan", "amount.json"), p.no("apply", "rock", "--up", "1,0,0", "--plan", "spot.json"), p.no("set", "rock", "push1.distance.x", "0.2")]);
-  assert.match(change, /--at names a spot/); for (const said of [up, same]) assert.match(said, /--up is for new steps/); assert.match(more, /<step>\.<value> <number>/);
-  assert.match(await p.no("apply", "rock", "--at", "1,0,0", "--facing", "1,0,0", "--up", "0,0,1", "--plan", "spot.json"), /--up is for new steps/);
-  assert.match(await p.ok("apply", "rock", "--at", "1,0,0", "--plan", "spot.json"), /version 2/);
+test("a way up that no step uses is refused", async () => {
+  const p = project(), step = '{"op":"scale","height":2}';
+  await p.ok("apply", "rock", "--up", "-1,0,0", "--step", step);
+  assert.deepEqual(JSON.parse(readFileSync(join(p.dir, ".threert/edit/assets-rock.json"), "utf8")).versions[0].steps[0].up, [-1, 0, 0]);
+  writeFileSync(join(p.dir, "change.json"), '{"change":[{"step":"scale1","height":3}]}');
+  const [change, set, two, more] = await Promise.all([p.no("apply", "rock", "--up", "1,0,0", "--plan", "change.json"), p.no("set", "rock", "scale1.height", "3", "--up", "1,0,0"), p.no("apply", "rock", "--up", "1,0", "--step", step), p.no("set", "rock", "scale1.height.x", "0.2")]);
+  assert.match(change, /--up is for new steps, and there is none/); assert.match(set, /set does not take --up/); assert.match(two, /--up needs three numbers/); assert.match(more, /<step>\.<value> <number>/);
+  assert.match(await p.ok("apply", "rock", "--plan", "change.json"), /version 2/);
 });
 
 test("set answers as apply does, also when the change shows nowhere", async () => {
   const p = project();
   await p.ok("apply", "crate", "--step", '{"op":"scale","part":"Lid","size":1.2}');
   assert.match(await p.ok("set", "crate", "scale1.size", "1.4"), /is at version 2\n.*Changed parts: Lid/s);
-  await p.ok("apply", "rock", "--step", '{"op":"flatten","amount":0}');
-  assert.match(await p.ok("set", "rock", "flatten1.depth", "0.5"), /is at version 2\n.*Changed parts: none/s);
+  await p.ok("apply", "rock", "--step", '{"op":"glow","strength":0}');
+  assert.match(await p.ok("apply", "rock", "--step", '{"op":"recolor","amount":0}'), /is at version 2\n.*Changed parts: none/s);
 });
 
 test("where the assets are is said when none is found, and a broken threert.json by its name", async () => {
@@ -226,14 +215,14 @@ test("an export shows its paint in every program, says what it could not do, and
 
 test("a renamed asset and a broken draft are listed with the reason, and the rest works", async () => {
   const p = project();
-  for (const name of ["rock", "crate", "lantern"]) await p.ok("apply", name, "--step", '{"op":"flatten"}');
+  for (const name of ["rock", "crate", "lantern"]) await p.ok("apply", name, "--step", '{"op":"scale","height":0.8}');
   renameSync(join(p.dir, "assets/rock.glb"), join(p.dir, "assets/stone.glb"));
   writeFileSync(join(p.dir, ".threert/edit/assets-crate.json"), "<<<<<<< HEAD\n{}\n=======");
   writeFileSync(join(p.dir, ".threert/edit/assets-old.json"), "{");
   const [rows, text, show, crate] = await Promise.all([p.json("list"), p.ok("list"), p.ok("show", "lantern"), p.no("show", "crate")]);
   const of = (key: string) => rows.find((r: { key: string }) => r.key === key);
   assert.equal(rows.length, 7);
-  assert.deepEqual([of("assets/rock.glb").version, of("assets/rock.glb").steps], [1, ["flatten1"]]);
+  assert.deepEqual([of("assets/rock.glb").version, of("assets/rock.glb").steps], [1, ["scale1"]]);
   assert.match(of("assets/rock.glb").error, /source file of assets\/rock.glb is gone/);
   assert.match(of("assets/crate.glb").error, /The draft .*assets-crate\.json can't be read/);
   assert.match(of(".threert/edit/assets-old.json").error, /can't be read/);

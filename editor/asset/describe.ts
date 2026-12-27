@@ -2,7 +2,6 @@
 // Everything is measured from the mesh.
 import { Body, linearToHex, type Model, type Part, type Vec3 } from "./model.ts";
 import type { Step } from "./plan.ts";
-import { OPERATIONS } from "./ops.ts";
 
 const cm = (v: number) => Math.round(v * 100) / 100;
 export function partFacts(model: Model, up: Vec3 = [0, 1, 0]) {
@@ -29,11 +28,8 @@ function meanColor(p: Part): Vec3 {
   return color.map((v, k) => v * sum[k] / used.size) as Vec3;
 }
 
-/** One step the way a plan writes it, with only the values that matter. */
-export function writeStep(s: Step): Record<string, unknown> {
-  const { id, op, part, where, above, below, values } = s, spec = OPERATIONS[op];
-  return { step: id, op, ...(part ? { part } : {}), ...(where && spec.where.length > 1 ? { where } : {}), ...(above !== undefined ? { above } : {}), ...(below !== undefined ? { below } : {}), ...values };
-}
+/** One step the way a plan writes it. */
+export const writeStep = ({ id, op, part, values }: Step): Record<string, unknown> => ({ step: id, op, ...(part ? { part } : {}), ...values });
 
 /** Why there is nothing to edit in an asset. */
 export const whyNot = (skipped: string[]) => `nothing that can be edited: ${skipped.join(", ") || "no meshes"}`;

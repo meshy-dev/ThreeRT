@@ -8,8 +8,8 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameS
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { whyNot } from "./describe.ts";
-import { loadModel, saveModel, type Model } from "./model.ts";
-import { applyPlan, checkSteps, evaluate, measureChange, type Place, type Plan, type Step } from "./plan.ts";
+import { loadModel, saveModel, type Model, type Vec3 } from "./model.ts";
+import { applyPlan, checkSteps, evaluate, measureChange, type Plan, type Step } from "./plan.ts";
 
 /** `source`: the hash of the asset's file at the first edit. `current`: the version in force, 0 for the asset as it is. */
 interface Draft { asset: string; source: string; current: number; versions: { id: number; note?: string; steps: Step[] }[] }
@@ -80,7 +80,7 @@ function alone<T>(lock: string, f: () => T): T {
   try { return f(); } finally { rmSync(lock, { force: true }); }
 }
 
-interface How { note?: string; /** Only says what it would do. */ dry?: boolean; /** Refuses to work on another version than this one. */ expect?: number }
+interface How { note?: string; /** Which way is up, for new steps. */ up?: Vec3; /** Only says what it would do. */ dry?: boolean; /** Refuses to work on another version than this one. */ expect?: number }
 
 export class Drafts {
   readonly project: string;
@@ -214,12 +214,11 @@ export class Drafts {
   }
 
   /** Checks a plan and makes it the new version, or throws and changes nothing. */
-  apply(key: string, plan: Plan, place: Place = {}, how: How = {}) {
-    const { note, dry, expect } = how;
+  apply(key: string, plan: Plan, { note, up, dry, expect }: How = {}) {
     return this.update(key, draft => {
       const { model, hash } = this.source(key), before = this.now(draft);
       if (!model.parts.length) throw new Error(`${key} has ${whyNot(model.skipped)}`);
-      const steps = applyPlan(before, plan, [...new Set(model.parts.map(p => p.name))], place), old = evaluate(model, before).model, now = evaluate(model, steps);
+      const steps = applyPlan(before, plan, [...new Set(model.parts.map(p => p.name))], up), old = evaluate(model, before).model, now = evaluate(model, steps);
       for (const p of now.model.parts) if (p.position.some(v => !Number.isFinite(v))) throw new Error(`The edit would break the surface of ${p.name}`);
       const changed = !isDeepStrictEqual(steps, before), version = changed && !dry ? this.commit(draft, steps, hash, note) : draft.current;
       return { key, version, changed, steps, warnings: now.warnings, change: measureChange(old, now.model) };
@@ -228,7 +227,7 @@ export class Drafts {
 
   /** Changes one number of a step. */
   set(key: string, id: string, param: string, value: number, how: How = {}) {
-    return this.apply(key, { change: [{ step: id, [param]: value }] }, {}, { note: `set ${id} ${param} ${value}`, ...how });
+    return this.apply(key, { change: [{ step: id, [param]: value }] }, { note: `set ${id} ${param} ${value}`, ...how });
   }
 
   /** Moves one version back (-1) or forward (1). Returns the version now in force: 0 is the source. */

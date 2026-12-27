@@ -55,9 +55,9 @@ test("whatever is done with an edit, the project's own files stay as they are", 
   const own = () => files(dir, p => p === ".threert").map(p => [p, hash(p)]), was = own();
   t.mock.method(console, "log", () => {});
   const run = (...args: string[]) => edit(parseArgs(["edit", ...args, "--project", dir]));
-  await run("apply", "rock", "--step", '{"op":"flatten","depth":0.4}');
+  await run("apply", "rock", "--step", '{"op":"scale","height":0.4}');
   await run("apply", "crate", "--step", '{"op":"recolor","color":"#2255cc"}');
-  await run("set", "rock", "flatten1.depth", "0.2");
+  await run("set", "rock", "scale1.height", "0.2");
   await run("export", "crate", "--out", join(dir, ".threert/work"));
   for (const command of ["undo", "redo", "show", "history"]) await run(command, "crate");
   await run("list");

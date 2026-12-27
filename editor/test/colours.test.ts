@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import sharp from "sharp";
 import { GlbWriter, readFloats, readGLB, type Gltf, type GltfMaterial } from "../asset/glb.ts";
-import { covering, hexToLinear, linearToHex, loadModel, saveModel, type Model } from "../asset/model.ts";
+import { hexToLinear, linearToHex, loadModel, saveModel, type Model } from "../asset/model.ts";
 import { pictureIn, type Picture } from "../asset/pictures.ts";
 import { applyPlan, evaluate, type Plan } from "../asset/plan.ts";
 import { plainColours } from "../tool/colours.ts";
@@ -22,7 +22,11 @@ const named = (m: Model, name: string) => m.parts.find(p => p.name === name)!, p
 /** The picture that a part has in a file, and how many the file holds. */
 const pictureOf = (bytes: Uint8Array, name: string) => pictureIn(readGLB(bytes), part(bytes, name).material) as Picture, pictures = (bytes: Uint8Array) => readGLB(bytes).json.images!.length;
 /** The file with other places on the picture. `i` counts the numbers of a part, 8 for each side. */
-const placed = (bytes: Uint8Array, to: (v: number, i: number, name: string) => number) => { const own = loadModel(bytes); return saveModel(bytes, own, { ...own, parts: own.parts.map(p => ({ ...p, rest: p.rest.map(r => ({ ...r, array: r.array.map((v, i) => to(v, i, p.name)) })) })) }); };
+const placed = (bytes: Uint8Array, to: (v: number, i: number, name: string) => number) => {
+  const glb = readGLB(bytes), w = new GlbWriter(glb);
+  for (const { mesh, name } of loadModel(bytes).parts) { const { attributes } = w.json.meshes![mesh].primitives[0]; attributes.TEXCOORD_0 = w.add(readFloats(glb, attributes.TEXCOORD_0).array.map((v, i) => to(v, i, name)), "VEC2", { target: 34962 }); }
+  return w.finish();
+};
 /** Six sides, each with a sixth of the picture. */
 const side = (v: number, i: number) => i & 1 ? ((i / 24 | 0) + 0.05 + v * 0.9) / 2 : ((i >> 3) % 3 + 0.05 + v * 0.9) / 3;
 /** The lid with a picture and other triangles, three corners each. */
@@ -33,7 +37,7 @@ const attributes = (bytes: Uint8Array) => readGLB(bytes).json.meshes!.flatMap(m 
 
 /** The colours of a part in the middle of its triangles, as any program works them out: colour times picture. */
 async function seen(bytes: Uint8Array, name: string): Promise<{ hex: string; clear: number }[]> {
-  const p = part(bytes, name), picture = pictureIn(readGLB(bytes), p.material) as Picture | undefined, uv = p.rest.find(r => r.name === "TEXCOORD_0")!.array, out = [];
+  const p = part(bytes, name), glb = readGLB(bytes), picture = pictureIn(glb, p.material) as Picture | undefined, uv = readFloats(glb, glb.json.meshes![p.mesh].primitives[p.primitive].attributes.TEXCOORD_0).array, out = [];
   const image = picture && await sharp(picture.bytes).ensureAlpha().raw().toBuffer({ resolveWithObject: true }), { wrapS = 10497 } = picture?.sampler ?? {}, { offset = [0, 0], scale = [1, 1], rotation = 0 } = picture?.info.extensions?.KHR_texture_transform ?? {}, [cos, sin] = [Math.cos(rotation), Math.sin(rotation)];
   for (let t = 0; t < p.index.length; t += 3) {
     const mid = (a: Float32Array, size: number, k: number) => (a[p.index[t] * size + k] + a[p.index[t + 1] * size + k] + a[p.index[t + 2] * size + k]) / 3, of = [255, 255, 255, 255];
@@ -79,14 +83,14 @@ test("parts that share a picture get one new picture together", async () => {
   for (let i = 0; i < 64 * 64; i++) assert.equal(data[i * 4] > 2 * data[i * 4 + 2], i % 64 < 32, `${i % 64}, ${i >> 6}`);
 });
 
-test("objects of one form with one paint share a new picture, and paint on another side of one of them changes no other", async () => {
+test("objects of one form with one paint share a new picture", async () => {
   // Two boxes and two lids. The boxes have a dark top, and the lids are all on a light place of the same picture.
-  const w = new GlbWriter(readGLB(placed(pictured({ Box: checks([200, 200, 200], [190, 190, 190], 64, ({ data }) => { for (let i = 0; i < 2048; i++) if (i % 64 > 42) data.set([40, 40, 40], i * 4); }) }), (v, i, name) => side(v, name === "Box" ? i : i % 8)))), { nodes, meshes, scenes } = w.json, [lid, box] = ["Lid", "Box"].map(n => part(crate, n)), red = { op: "recolor", color: "#d02020" };
+  const w = new GlbWriter(readGLB(placed(pictured({ Box: checks([200, 200, 200], [190, 190, 190], 64, ({ data }) => { for (let i = 0; i < 2048; i++) if (i % 64 > 42) data.set([40, 40, 40], i * 4); }) }), (v, i, name) => side(v, name === "Box" ? i : i % 8)))), { nodes, meshes, scenes } = w.json, [lid, box] = ["Lid", "Box"].map(n => part(crate, n));
   meshes![lid.mesh].primitives[0].material = meshes![box.mesh].primitives[0].material;
   for (const { node, mesh, name } of [lid, box]) scenes![0].nodes!.push(nodes!.push({ ...nodes![node], name: name + " 2", mesh }) - 1);
-  const source = w.finish(), { bytes, model } = await painted(source, [{ ...red, part: "Box", where: "top" }, { op: "recolor", color: "#2040d0", part: "Box 2", where: "sides" }]), p = named(model, "Box"), full = covering(p.paint!, p.color);
-  assert.equal((await seen(bytes, "Box")).filter((_, t) => [0, 1, 2].every(k => full[p.index[t * 3 + k]] > 0.99)).filter(({ hex }) => channels(hex)[0] < 200).length, 0);
-  assert.equal(pictures((await painted(source, [red])).bytes) - pictures(source), 2);
+  const source = w.finish(), { bytes, left } = await painted(source, [{ op: "recolor", color: "#d02020" }]);
+  assert.deepEqual([left, pictures(bytes) - pictures(source)], [[], 2]);
+  for (const name of ["Box", "Box 2", "Lid", "Lid 2"]) assert.equal(share(await seen(bytes, name), isRed) > 0.8, true, name);
 });
 
 test("two paints on one place of a picture get a picture each, so that a fine grain stays", async () => {
@@ -101,14 +105,6 @@ test("one paint on a picture that repeats needs no places on it, also when the p
   for (const [name, size] of [["POSITION", 3], ["NORMAL", 3], ["TEXCOORD_0", 2]] as const) { const { array } = readFloats(glb, attributes[name]); attributes[name] = w.add(Float32Array.of(...array, ...Array(size).fill(9)), `VEC${size}`, { target: 34962, bounds: size === 3 }); }
   const { bytes, left } = await painted(w.finish(), [{ op: "recolor", color: "#d02020", part: "Lid" }]);
   assert.deepEqual([left, part(bytes, "Lid").look.textured, share(await seen(bytes, "Lid"), isRed)], [[], true, 1]);
-});
-
-test("paint that a picture which repeats can't take is named, however little it is, and the rest keeps the picture", async () => {
-  const tiled = { bytes: GREEN, extensions: { KHR_texture_transform: { scale: [3, 3] } } }, rock = dressed(bytesOf("rock"), { Rock: tiled });
-  assert.match((await painted(rock, [{ op: "recolor", color: "#d02020", above: 0.9 }])).left.join(), /^Rock: its picture repeats.* about \d+ % of it/);
-  const { bytes, left, model } = await painted(pictured({ Lid: tiled }), [{ op: "recolor", color: "#d02020", where: "top", part: "Lid" }]), p = named(model, "Lid"), full = covering(p.paint!, p.color);
-  const bare = (await seen(bytes, "Lid")).filter((_, t) => [0, 1, 2].every(k => full[p.index[t * 3 + k]] === 0));
-  assert.deepEqual([left.length, part(bytes, "Lid").look.textured, bare.length > 100, share(bare, isGreen)], [1, true, true, 1]);
 });
 
 test("a warning is about the parts that it names, by the names that the editor gives them", async () => {
@@ -126,44 +122,28 @@ test("a warning is about the parts that it names, by the names that the editor g
   assert.equal(share(await seen(bytes, "Lid"), isRed), 1);
 });
 
-test("paint on a side of an object goes to its places on the picture, however that repeats and is shifted or turned", async () => {
+test("a painted picture repeats, is shifted and turned as the one before it", async () => {
   for (const [how, extra] of Object.entries({ plain: {}, clamped: { sampler: { wrapS: 33071, wrapT: 33071 } }, mirrored: { sampler: { wrapS: 33648, wrapT: 33648 } }, shifted: { extensions: { KHR_texture_transform: { offset: [0.3, -0.2], scale: [0.5, 0.5] } } }, turned: { extensions: { KHR_texture_transform: { rotation: Math.PI / 2, offset: [0.1, 0], scale: [0.5, 1] } } } })) {
-    // Those that are mirrored are beside the picture, where that is to be seen.
-    const whole = placed(pictured({ Lid: { bytes: GREEN, ...extra } }), (v, i) => side(v, i) + (how === "mirrored" ? 1 : 0)), { bytes, model, left } = await painted(whole, [{ op: "recolor", color: "#d02020", where: "top", part: "Lid" }]), p = named(model, "Lid"), full = covering(p.paint!, p.color), now = await seen(bytes, "Lid");
-    // The triangles that the paint covers, those that it does not touch, and those between.
-    const of = now.map((c, t) => ({ ...c, full: [0, 1, 2].reduce((s, k) => s + full[p.index[t * 3 + k]], 0) / 3 })), on = of.filter(c => c.full > 0.99), off = of.filter(c => c.full < 0.01);
-    assert.ok(on.length && off.length, how);
-    assert.deepEqual([share(on, isRed) > 0.9, share(off, isGreen) > 0.9], [true, true], `${how} ${share(on, isRed)} ${share(off, isGreen)}`);
+    // Those that are mirrored are beside the picture, where that is to be seen. The lid is on the light half, and the dark one would make its paint lighter.
+    const half = checks([200, 200, 200], [180, 180, 180], 64, ({ data }) => { for (let i = 0; i < 4096; i++) if (i % 64 >= 32) data.set([20, 20, 20], i * 4); }), on = { plain: [0.05, 0.45], clamped: [-2, 0.45], mirrored: [1.55, 1.95], shifted: [-0.5, 0.3], turned: [0.1, 0.9] }[how]!, v = how === "turned" ? [0, 0.35] : [0.05, 0.95];
+    const whole = placed(pictured({ Lid: { bytes: half, ...extra } }), (x, i) => i & 1 ? v[0] + x * (v[1] - v[0]) : on[0] + x * (on[1] - on[0])), { bytes, left } = await painted(whole, [{ op: "recolor", color: "#d02020", part: "Lid" }]);
+    for (const { hex } of await seen(bytes, "Lid")) assert.ok(channels(hex).every((c, k) => Math.abs(c - [208, 32, 32][k]) < 20), `${how}: ${hex}`);
     assert.deepEqual([left, pictures(bytes) - pictures(whole)], [[], 1], how);
     assert.deepEqual([pictureOf(bytes, "Lid").sampler, pictureOf(bytes, "Lid").info.extensions], [pictureOf(whole, "Lid").sampler, pictureOf(whole, "Lid").info.extensions], how);
   }
 });
 
-test("between the paint and a dark picture there is no light seam", async () => {
-  const dark = pictured({ Lid: checks([60, 50, 45], [50, 42, 38]), Box: checks([60, 50, 45], [50, 42, 38]) }), { bytes, model } = await painted(dark, [{ op: "cover", with: "moss", amount: 0.5 }]);
-  for (const name of ["Lid", "Box"]) {
-    const p = named(model, name), all = covering(p.paint!, p.color), of = (await seen(bytes, name)).map(({ hex }, t) => ({ light: Math.max(...channels(hex)), full: [0, 1, 2].map(k => all[p.index[t * 3 + k]]) })), most = Math.max(...of.filter(c => c.full.every(v => v > 0.99)).map(c => c.light)), between = of.filter(c => c.full.some(v => v > 0.1 && v < 0.9));
-    assert.ok(between.length > 10 && most > 100, `${between.length} ${most}`);
-    for (const c of between) assert.ok(c.light <= most + 2, `${c.light} beside paint of ${most}`);
-  }
-});
-
-test("where many places share one spot of a palette, the colours go on the corners", async () => {
-  // Four colours, and every corner on the first.
-  const palette = checks([40, 160, 60], [40, 160, 60], 16), source = placed(pictured({ Lid: palette }), () => 0.1);
-  const { bytes, left } = await painted(source, [{ op: "recolor", color: "#d02020", where: "top", part: "Lid" }]), lid = part(bytes, "Lid"), now = await seen(bytes, "Lid");
-  assert.deepEqual([left, lid.look.textured, !!lid.color], [[], false, true]);
-  assert.ok(share(now, isRed) > 0 && share(now, isGreen) > 0 && now.every(({ hex }) => { const [r, g] = channels(hex); return Math.max(r, g) > 80; }), "red above, green below, and nothing black");
+test("a part whose corners are all on one spot of a palette gets its colour", async () => {
+  const palette = checks([40, 160, 60], [40, 160, 60], 16), { bytes, left } = await painted(placed(pictured({ Lid: palette }), () => 0.1), [{ op: "recolor", color: "#d02020", part: "Lid" }]);
+  assert.deepEqual([left, [...new Set((await seen(bytes, "Lid")).map(c => c.hex))]], [[], ["#d02020"]]);
 });
 
 test("a part that shares its material with a painted one keeps its look, also where both use one spot of the picture", async () => {
   const w = new GlbWriter(readGLB(pictured({ Lid: GREEN }))), [lid, box] = ["Lid", "Box"].map(n => part(pictured({ Lid: GREEN }), n));
   w.json.meshes![box.mesh].primitives[box.primitive].material = lid.material;
-  const { tinted, bytes, left } = await painted(w.finish(), [{ op: "recolor", color: "#d02020", where: "top", part: "Lid" }]);
-  assert.equal(part(tinted, "Lid").material, part(tinted, "Box").material);
-  assert.deepEqual([share(await seen(bytes, "Lid"), isRed) > 0.2, share(await seen(bytes, "Box"), isGreen)], [true, 1]);
-  // All six sides of the lid show the whole picture, so its red top and its green sides meet there.
-  assert.match(left.join(), /^Lid: its picture repeats.* about \d+ % of it/);
+  const { tinted, bytes, left } = await painted(w.finish(), [{ op: "recolor", color: "#d02020", part: "Lid" }]);
+  assert.notEqual(part(tinted, "Lid").material, part(tinted, "Box").material);
+  assert.deepEqual([left, share(await seen(bytes, "Lid"), isRed), share(await seen(bytes, "Box"), isGreen)], [[], 1, 1]);
   assert.ok(Buffer.from(pictureOf(bytes, "Box").bytes).equals(GREEN));
 });
 
@@ -171,9 +151,9 @@ test("a part beside a painted one keeps its half of the atlas, its material and 
   const w = new GlbWriter(readGLB(placed(pictured({ Lid: GREEN }), (v, i, name) => i & 1 ? side(v, i) : (side(v, i) + (name === "Box" ? 1 : 0)) / 2))), [box, lid] = ["Box", "Lid"].map(n => w.json.meshes![part(crate, n).mesh].primitives[0]);
   box.material = lid.material;
   box.attributes.COLOR_0 = w.add(new Float32Array(24 * 4).fill(1), "VEC4", { target: 34962 });
-  const { bytes } = await painted(w.finish(), [{ op: "recolor", color: "#d02020", where: "top", part: "Lid" }]), { json } = readGLB(bytes);
+  const { bytes } = await painted(w.finish(), [{ op: "recolor", color: "#d02020", part: "Lid" }]), { json } = readGLB(bytes);
   assert.deepEqual([json.meshes![part(crate, "Box").mesh].primitives[0], json.materials![box.material!]], [box, w.json.materials![box.material!]]);
-  assert.ok(share(await seen(bytes, "Lid"), isRed) > 0.2);
+  assert.equal(share(await seen(bytes, "Lid"), isRed), 1);
 });
 
 test("paint has its own colour also where all corners of a box are on the light or the dark frame of its picture", async () => {
@@ -234,9 +214,9 @@ test("paint on black has its own colour, also when only one spot of a palette is
   }
 });
 
-test("what is clear in the picture stays clear, and never goes on the corners", async () => {
+test("what is clear in the picture stays clear", async () => {
   const holes = checks([40, 160, 60], [25, 110, 40], 64, ({ data }) => { for (let i = 3; i < data.length / 2; i += 4) data[i] = 0; });
-  const leaves = material(pictured({ Lid: holes }), m => { if (m.pbrMetallicRoughness?.baseColorTexture) m.alphaMode = "MASK"; }), { tinted, bytes } = await painted(leaves, [{ op: "recolor", color: "#d02020", where: "top", part: "Lid" }]);
+  const leaves = material(pictured({ Lid: holes }), m => { if (m.pbrMetallicRoughness?.baseColorTexture) m.alphaMode = "MASK"; }), { tinted, bytes } = await painted(leaves, [{ op: "recolor", color: "#d02020", part: "Lid" }]);
   assert.deepEqual([(await seen(bytes, "Lid")).map(c => c.clear), part(bytes, "Lid").look.textured], [(await seen(tinted, "Lid")).map(c => c.clear), true]);
 });
 
@@ -264,13 +244,13 @@ test("a file without paint on a picture comes out as it went in", async () => {
 });
 
 test("a finished file has nothing of the editor in it, also where the paint could only be a tint", async () => {
-  const add = [{ op: "recolor", color: "#d02020", part: "Lid", where: "top" }, { op: "cover", with: "moss" }, { op: "scale", size: 1.2 }, { op: "finish", shine: 0.9 }];
+  const add = [{ op: "recolor", color: "#d02020", part: "Lid" }, { op: "recolor", color: "#4f7a28", amount: 0.5 }, { op: "scale", size: 1.2 }, { op: "finish", shine: 0.9 }];
   const lid = (change: (json: Gltf) => void) => { const w = new GlbWriter(readGLB(pictured({ Lid: GREEN }))); change(w.json); return w.finish(); };
   const elsewhere = lid(j => { j.images = [{ uri: "lid.png" }]; }), inText = lid(j => { j.images = [{ uri: "data:image/png;base64," + Buffer.from(GREEN).toString("base64") }]; }), packed = lid(j => { j.textures = [{ extensions: { KHR_texture_basisu: { source: 0 } } }]; });
   /** All names and notes in a file. */
   const words = (json: Gltf) => { const out = new Set<string>(); JSON.stringify(json, (key, value) => { if (key === "name" || key === "extras" || key === "generator") out.add(JSON.stringify(value)); return value; }); return out; };
-  for (const [source, says] of [[crate, /^$/], [pictured({ Lid: GREEN, Box: GREEN }), /its picture repeats/], [placed(pictured({ Lid: GREEN }), side), /^$/], [dressed(crate, { Lid: new Uint8Array([1, 2, 3, 4]) }), /^Lid: its picture can't be read\. Other programs show/],
-    [inText, /^Lid: its picture repeats/], [packed, /^Lid: its picture is compressed for graphics cards \(KTX2\)\. Other programs show/], [elsewhere, /^Lid: its picture is in a file of its own\. Other programs show/]] as const) {
+  for (const [source, says] of [[crate, /^$/], [pictured({ Lid: GREEN, Box: GREEN }), /^$/], [dressed(crate, { Lid: new Uint8Array([1, 2, 3, 4]) }), /^Lid: its picture can't be read\. Other programs show/],
+    [inText, /^$/], [packed, /^Lid: its picture is compressed for graphics cards \(KTX2\)\. Other programs show/], [elsewhere, /^Lid: its picture is in a file of its own\. Other programs show/]] as const) {
     const { bytes, left } = await painted(source, add), { json } = readGLB(bytes), was = readGLB(source).json;
     assert.match(left.join(), says);
     assert.deepEqual([...new Set(attributes(bytes))].filter(a => !attributes(source).includes(a) && a !== "COLOR_0"), []);
