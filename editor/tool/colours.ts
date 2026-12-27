@@ -131,7 +131,8 @@ function useOf(glb: Glb, own: GltfMaterial, { info, sampler }: Picture, seen: Pi
     share([use], (_, i, s, area) => {
       const c = coatAt(use, i, s), paint = light(c[3], c[4], c[5]);
       if (!paint) return;
-      const o = texel(Math.floor(mix(uv, 2, 0, i, s) * seen.width), Math.floor(mix(uv, 2, 1, i, s) * seen.height)) * 4, part = area * paint / (paint + light(c[0], c[1], c[2])) * seen.data[o + 3] / 255, l = Math.round(1e5 * light(toLinear[seen.data[o]], toLinear[seen.data[o + 1]], toLinear[seen.data[o + 2]]));
+      const o = texel(Math.floor(mix(uv, 2, 0, i, s) * seen.width), Math.floor(mix(uv, 2, 1, i, s) * seen.height)) * 4, solid = (base[3] ?? 1) * (alpha ? mix(alpha, 1, 0, i, s) : 1) * seen.data[o + 3] / 255;
+      const part = area * paint / (paint + light(c[0], c[1], c[2])) * (own.alphaMode === "MASK" ? +(solid >= (own.alphaCutoff ?? 0.5)) : own.alphaMode === "BLEND" ? solid : 1), l = Math.round(1e5 * light(toLinear[seen.data[o]], toLinear[seen.data[o + 1]], toLinear[seen.data[o + 2]]));
       lights[l] += part; want += part; have += part * (FAINT + l / 1e5);
     });
     // What is cut off at the top counts as little as it shows, or a few white spots would make the paint dark. The

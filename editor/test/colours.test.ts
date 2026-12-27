@@ -187,6 +187,15 @@ test("dark beams between white plaster stay dark under the paint", async () => {
   assert.equal(await firstRed(pictured({ Lid: beams })), 18);
 });
 
+test("only what a material shows of its picture says how light the paint is", async () => {
+  // Dark grey beside white.
+  const red = (alphaMode: GltfMaterial["alphaMode"], alpha: number, factor = 1) => firstRed(material(pictured({ Lid: checks([60, 60, 60], [60, 60, 60], 64, ({ data }) => { for (let i = 0; i < 4096; i++) if (i % 64 >= 24) data.set([255, 255, 255, alpha], i * 4); }) }), m => {
+    if (m.pbrMetallicRoughness?.baseColorTexture) { m.alphaMode = alphaMode; m.pbrMetallicRoughness.baseColorFactor![3] = factor; }
+  }));
+  assert.deepEqual([await red("MASK", 100), await red("MASK", 180, 0.6)], [208, 208], "the white is cut off");
+  assert.equal(await red("OPAQUE", 0), await red("OPAQUE", 255), "the white is there, whatever its alpha is");
+});
+
 test("paint on black has its own colour, also when only one spot of a palette is black", async () => {
   for (const dark of [0, 5, 17]) {
     const palette = checks([40, 160, 60], [230, 200, 60], 16, ({ data }) => { for (let i = 0; i < 256; i++) if (i < 128 && i % 16 < 8) data.fill(dark, i * 4, i * 4 + 3); });

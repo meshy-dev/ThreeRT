@@ -38,7 +38,7 @@ export interface GltfMaterial {
     baseColorTexture?: TextureInfo; metallicRoughnessTexture?: TextureInfo;
   };
   emissiveFactor?: number[];
-  alphaMode?: "OPAQUE" | "MASK" | "BLEND";
+  alphaMode?: "OPAQUE" | "MASK" | "BLEND"; alphaCutoff?: number;
   extensions?: Record<string, any>;
   [key: string]: unknown;
 }
