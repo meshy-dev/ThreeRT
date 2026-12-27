@@ -252,7 +252,8 @@ test("textures that hide a change are named", () => {
   for (const m of glb.json.materials!) Object.assign(m.pbrMetallicRoughness ??= {}, { baseColorTexture: { index: 0 }, metallicRoughnessTexture: { index: 0 } });
   const bytes = writeGLB(glb);
   assert.match(edit(bytes, { add: [{ op: "finish", shine: 0 }] }).warnings, /texture for shine/);
-  assert.match(edit(bytes, { add: [{ op: "shade", lightness: 0.5 }] }).warnings, /can't get lighter/);
+  for (const more of [{ lightness: 0.5 }, { colorfulness: -1 }, { lightness: -0.2, colorfulness: -0.5 }]) assert.match(edit(bytes, { add: [{ op: "shade", ...more }] }).warnings, /can't get lighter, paler/);
+  assert.equal(edit(bytes, { add: [{ op: "shade", lightness: -0.5 }] }).warnings, "");
 });
 
 test("a flattened top keeps the parts below its lid apart", () => {

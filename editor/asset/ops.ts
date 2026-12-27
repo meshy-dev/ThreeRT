@@ -497,7 +497,7 @@ export const OPERATIONS: Record<string, Operation> = {
           const root = Math.sqrt(vivid), next = l < 0 ? root * (1 + l) : root + (1 - Math.min(1, root)) * l;
           return mix(v, next * next, w);
         }) as Vec3;
-      }, 0, l > 0 || s > 1);
+      }, 0, l > 0 || s !== 1);
     },
   },
 
@@ -560,7 +560,7 @@ function stiff(job: Job, bonesFollow = false) {
   if (hinged.length) job.warn(`the file's animation moves ${names(hinged)} around a point that stays where it was`);
 }
 
-/** `fresh`: how much of the old colour the new one replaces. `more`: it is to be lighter or more colourful. */
+/** `fresh`: how much of the old colour the new one replaces. `more`: it is to be anything else than darker. */
 function paint(job: Job, colour: (now: Vec3, w: number) => Vec3, fresh: number, more = false) {
   const f = frameOf(job), where = job.target.where ?? "all";
   const partial = where !== "all" || job.target.above !== undefined || job.target.below !== undefined;
@@ -569,9 +569,9 @@ function paint(job: Job, colour: (now: Vec3, w: number) => Vec3, fresh: number, 
   const w = region(job, f, true, 0.2);
   needPoints(job, w);
   if (more) {
-    // The colour is multiplied onto the picture, and it is at most 1.
+    // The colour is multiplied onto the picture, and it is at most 1. A grey one leaves the picture its hue.
     const names = new Set(limbsOf(job).filter(l => l.part.look.textured && !l.part.paint).map(l => l.part.name));
-    if (names.size) job.warn(`${[...names].slice(0, 3).join(", ")} ${names.size > 1 ? "have" : "has"} a picture texture, which can't get lighter or more colourful than it is`);
+    if (names.size) job.warn(`${[...names].slice(0, 3).join(", ")} ${names.size > 1 ? "have" : "has"} a picture texture, which can't get lighter, paler or more colourful this way. recolor covers its colours: a grey with amount 0.5 makes them paler`);
   }
   for (const limb of limbsOf(job)) repaint(job, limb, w, colour, fresh);
 }
