@@ -567,8 +567,9 @@ fn spectralPath(start: vec3f, dir: vec3f, segments: u32, specularRay: bool, band
       ${sharesRadiance ? `// The cache knows how much of it gets here, and what other surfaces add.
       if (cacheable && !(onward && standard)) {
         ${receivers && reflection.lightsHits ? "if (specularRay) { arriving = screenLight(p, d); }" : ""}
-        // Next to the surface the ray left, a cell can reach behind it.
-        if (arriving.w == 0.0 && (stores || hit.t > gatherWidth(p))) {
+        // A cell reaches behind the surface that the ray left if that is
+        // nearer than about half of it.
+        if (arriving.w == 0.0 && (stores || hit.t > 0.5 * cellWidth(p))) {
           arriving = hitLight(p, ng, d, true);
           if (pathMarks != 0u && (pathTrains || arriving.w == 0.0)) { markCell(findCell(p, ng, d, true, true), pathMarks | ASKS_ARRIVING, p, ng, u32(row.inputs.w) >> 10u); }
         }
