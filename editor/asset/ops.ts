@@ -354,7 +354,7 @@ export const OPERATIONS: Record<string, Operation> = {
       if ((job.target.where ?? "all") === "all") {
         const inside = w.map(v => v > 0.5 ? 1 : 0), { p } = body;
         if (only(inside)) {
-          const { min, max } = body.bounds(inside), was = bounds(before, inside);
+          const { min, max } = body.bounds(inside), was = body.bounds(inside, before);
           for (let k = 0; k < 3; k++) {
             const now = max[k] - min[k], grow = now > 1e-9 ? (was.max[k] - was.min[k]) / now : 1;
             for (let i = 0; i < body.count; i++) if (w[i]) p[i * 3 + k] = mix(p[i * 3 + k], was.min[k] + (p[i * 3 + k] - min[k]) * grow, w[i]);
@@ -679,12 +679,6 @@ function refineAround({ body, target }: Job, at: Vec3, reach: number, longest: n
     }
     if (!body.refine(longest, close, undefined, 1)) return;
   }
-}
-
-function bounds(p: Float64Array, mask: ArrayLike<number>) {
-  const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
-  for (let i = 0; i < mask.length; i++) if (mask[i]) for (let k = 0; k < 3; k++) { min[k] = Math.min(min[k], p[i * 3 + k]); max[k] = Math.max(max[k], p[i * 3 + k]); }
-  return { min, max };
 }
 
 /** Moves every point towards the middle of its neighbours, again and again (Laplacian smoothing: Field, "Laplacian Smoothing

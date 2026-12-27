@@ -606,10 +606,10 @@ export class Body {
     return out;
   }
 
-  bounds(mask?: ArrayLike<number>): Bounds {
+  bounds(mask?: ArrayLike<number>, p = this.p): Bounds {
     const min: Vec3 = [Infinity, Infinity, Infinity], max: Vec3 = [-Infinity, -Infinity, -Infinity];
     for (let i = 0; i < this.count; i++) if (!mask || mask[i]) for (let k = 0; k < 3; k++) {
-      min[k] = Math.min(min[k], this.p[i * 3 + k]); max[k] = Math.max(max[k], this.p[i * 3 + k]);
+      min[k] = Math.min(min[k], p[i * 3 + k]); max[k] = Math.max(max[k], p[i * 3 + k]);
     }
     return { min, max };
   }
