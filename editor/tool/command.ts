@@ -103,7 +103,7 @@ export async function edit(args: Args) {
   switch (command) {
     case "show": {
       const { version, steps } = drafts.get(key), { model } = drafts.source(key), { skipped } = model, result = evaluate(model, steps), facts = partFacts(result.model, vector("up")), warnings = [...result.warnings, ...moved()];
-      say({ key, version, ...facts, steps, skipped, warnings },
+      say({ key, version, ...facts, steps: steps.map(writeStep), skipped, warnings },
         [describe(key, facts, skipped, steps), `Version ${version}`, ...warnings.map(w => `Warning, ${w.step}: ${w.message}`), ...skipped.map(s => "Can't be edited: " + s)].join("\n"));
       return;
     }

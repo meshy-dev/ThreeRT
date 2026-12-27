@@ -36,6 +36,7 @@ test("show says as data what it says as text: the edited object", async () => {
   const p = project();
   await p.ok("apply", "rock", "--step", '{"op":"flatten","depth":0.4}');
   const [text, data] = await Promise.all([p.ok("show", "rock"), p.json("show", "rock")]);
+  assert.deepEqual(data.steps, [{ step: "flatten1", op: "flatten", where: "top", amount: 0.9, depth: 0.4 }], "steps as a plan writes them");
   assert.match(text, new RegExp(data.size.map((v: number) => `${v} m`).join(" × ")));
   assert.ok(data.size[1] < 1 && data.parts[0].triangles > 1280, JSON.stringify(data.size));
 });
