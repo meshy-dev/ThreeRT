@@ -329,23 +329,31 @@ test("a part of another height takes along what stands on it or hangs from it, a
   const shelves: Slabs = { Left: [0, 0.1, 0, 2.5], Right: [1, 1.1, 0, 2.5], Cabinet: [-0.8, 0, 0, 1.3], Shelf: [0.1, 1, 1, 1.1], Book: [0.1, 0.3, 1.1, 1.5], Lid: [0, 1.1, 2.5, 2.6] };
   const street: Slabs = { Pole: [0, 0.2, 0, 3], Arm: [0, 2, 3, 3.2], Sign: [1.5, 1.9, 2.2, 3], Bell: [1.6, 1.8, 2, 2.2], Bush: [1.2, 2.2, 0, 1] };
   // The room is one part, with a floor of its own thickness. So the boxes in it are all inside that of the room.
-  const room: Slabs = { Room: [0, 5, -0.2, 3], Chair: [1, 1.5, 0, 0.9], Cushion: [1, 1.5, 0.9, 1], Cord: [3, 3.05, 2.5, 3], Shade: [2.8, 3.25, 2.2, 2.5], Bulb: [2.9, 3.1, 2.25, 2.4] };
+  const room: Slabs = { Room: [0, 5, -0.2, 3], Chair: [1, 1.5, 0, 0.9], Cushion: [1, 1.5, 0.9, 1] };
+  // The same with a tree on a hill, a low bed, a shelf and a sofa in one piece. The top of the back is no place for the pillow.
+  const hill: Slabs = { Hill: [-20, 20, -1, 3], Trunk: [2, 2.3, 0.9, 2.5], Crown: [1, 3.3, 2.3, 4.5] }, bed: Slabs = { Frame: [0, 1.6, 0, 0.5], Mattress: [0.05, 1.55, 0.3, 0.5], Pillow: [0.1, 0.7, 0.5, 0.62] };
+  const shelf: Slabs = { Shelf: [0, 1, 0, 2], Vase: [0.1, 0.25, 1.4, 1.6], Flowers: [0.08, 0.27, 1.55, 1.85] }, sofa: Slabs = { Sofa: [0, 2, 0, 0.8], Seat: [0.2, 1, 0.4, 0.55], Pillow: [0.22, 0.6, 0.55, 0.85] };
+  // The board between the legs ends level with them. The seat hangs from both ropes, and the flowers stand in a pot that hangs.
+  const desk: Slabs = { Left: [0, 0.06, 0, 0.72], Right: [1.54, 1.6, 0, 0.72], Board: [0.06, 1.54, 0.62, 0.72], Top: [0, 1.6, 0.72, 0.76] };
+  const swing: Slabs = { Post: [0, 0.1, 0, 2.4], Beam: [0, 2.1, 2.4, 2.5], Left: [0.7, 0.72, 0.5, 2.4], Right: [1.38, 1.4, 0.5, 2.4], Seat: [0.65, 1.45, 0.45, 0.5] };
+  const basket: Slabs = { Post: [0, 0.1, 0, 3], Arm: [0, 1.2, 3, 3.1], Left: [0.7, 0.72, 1.8, 3], Right: [1, 1.02, 1.8, 3], Pot: [0.68, 1.04, 1.5, 1.8], Flowers: [0.69, 1.03, 1.7, 2.1] };
   // The shoulder is inside the box of the body, the arm cuts into it, the other one only touches its side, and the buckle is about in its middle.
   const robot: Slabs = { Legs: [-0.3, 0.3, 0, 1], Body: [-0.6, 0.6, 1, 2.6], Head: [-0.4, 0.4, 2.6, 3.2], Shoulder: [0.4, 0.55, 2, 2.2], Arm: [0.5, 0.8, 1.4, 2.05], Other: [-0.9, -0.6, 0.9, 2.5], Buckle: [-0.1, 0.1, 1.71, 1.9] };
   // The step reaches a little deeper into the ground than the wall, and nothing holds the drone.
   const yard: Slabs = { Ground: [-2, 5, -0.3, 0.1], Wall: [1, 3, 0.05, 2.5], Step: [2.5, 3.5, 0, 0.3], Drone: [-1, 0, 1, 2], Light: [-0.6, -0.4, 1.1, 1.3] };
-  const cases: [Slabs, string, number, Record<string, number>][] = [
+  const cases: [Slabs, string | string[], number, Record<string, number>][] = [
     [table, "Foot", 2, { Leg: 0.2, Top: 0.2, Vase: 0.2 }], [table, "Foot", 0.5, { Leg: -0.1 }], [table, "Other", 1.2, { Top: 0.2, Vase: 0.2 }],
     [shelves, "Shelf", 2, { Book: 0.1 }], [shelves, "Shelf", 0.5, { Book: -0.05 }], [shelves, "Left", 1.2, { Lid: 0.5 }], [shelves, "Cabinet", 1.2, {}],
     [street, "Sign", 1.5, { Sign: -0.4, Bell: -0.4 }], [street, "Sign", 0.5, { Sign: 0.4, Bell: 0.4 }], [street, "Bell", 2, { Bell: -0.2 }], [street, "Pole", 0.9, { Arm: -0.3, Sign: -0.3, Bell: -0.3 }],
-    [room, "Chair", 1.5, { Cushion: 0.45 }], [room, "Shade", 1.5, { Shade: -0.15 }],
+    [room, "Chair", 1.5, { Cushion: 0.45 }], [hill, "Trunk", 1.5, { Crown: 0.8 }], [bed, "Mattress", 1.5, { Pillow: 0.1 }], [shelf, "Vase", 1.5, { Flowers: 0.1 }], [sofa, "Seat", 1.5, { Pillow: 0.075 }],
+    [desk, ["Left", "Right"], 1.5, { Board: 0.36, Top: 0.36 }], [swing, ["Left", "Right"], 1.2, { Left: -0.38, Right: -0.38, Seat: -0.38 }], [swing, ["Left", "Right"], 0.8, { Left: 0.38, Right: 0.38, Seat: 0.38 }], [basket, "Flowers", 1.5, {}],
     [robot, "Body", 1.5, { Head: 0.8, Shoulder: 0.8, Arm: 0.8 }], [robot, "Arm", 1.2, { Arm: -0.13 }], [robot, "Other", 1.5, { Other: -0.8 }],
     [yard, "Step", 2, {}], [yard, "Light", 2, {}], [yard, "Ground", 1.5, { Wall: 0.2, Step: 0.2 }],
   ];
-  for (const [slabs, part, height, by] of cases) {
+  for (const [slabs, scaled, height, by] of cases) {
     const parts = Object.entries(slabs).map(([name, [left, right, low, high]]) => ({ name, ...box(1), node: { scale: [right - left, high - low, 0.3], translation: [(left + right) / 2, (low + high) / 2, 0] } }));
-    const { before, after } = edit(file(parts), { add: [{ op: "scale", part, height }] });
-    for (const name in slabs) near(boxOf(after, name).min[1] - boxOf(before, name).min[1], by[name] ?? 0, 1e-5, `${name}, with the ${part} times ${height}`);
+    const { before, after } = edit(file(parts), { add: [scaled].flat().map(part => ({ op: "scale", part, height })) });
+    for (const name in slabs) near(boxOf(after, name).min[1] - boxOf(before, name).min[1], by[name] ?? 0, 1e-5, `${name}, with the ${scaled} times ${height}`);
   }
 });
 

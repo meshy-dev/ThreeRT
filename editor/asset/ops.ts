@@ -161,20 +161,26 @@ function carried({ body, target }: Job, gain: number) {
   const ground = body.bounds().min[1] + gap, floor = all.filter(b => b.min[1] <= ground), higher = (a: Box, b: Box) => a.min[1] + a.max[1] > b.min[1] + b.max[1] + gap;
   const touch = (a: Box, b: Box) => [0, 1, 2].every(k => a.min[k] <= b.max[k] + gap && b.min[k] <= a.max[k] + gap);
   const over = (a: Box, b: Box) => [0, 2].every(k => Math.min(a.max[k], b.max[k]) - Math.max(a.min[k], b.min[k]) >= Math.min(long(a, k), long(b, k)) / 10); // not only side by side
-  const lower = (a: Box, b: Box) => a.min[1] < b.min[1] && a.max[1] <= b.max[1] + gap, under = (a: Box, b: Box) => over(a, b) && lower(a, b);
+  const lower = (a: Box, b: Box) => a.min[1] < b.min[1] && a.max[1] <= b.max[1] + gap;
+  // A board between two posts that ends level with them is on them as well.
+  const under = (a: Box, b: Box) => lower(a, b) && (over(a, b) || touch(a, b) && b.max[1] <= a.max[1] + gap);
   const around = (a: Box, b: Box) => a.min.every((v, k) => v <= b.min[k] && b.max[k] <= a.max[k]);
   /** Adds to some parts what they take along, until nothing more comes. */
   const spread = (set: Set<Box>, takes: (a: Box, b: Box) => boolean) => { for (const a of set) for (const b of all) if (touch(a, b) && takes(a, b)) set.add(b); return set; };
   const linked = (not: Set<Box>) => spread(new Set(floor.filter(b => !not.has(b))), (_, b) => !not.has(b));
   // Hanging: what starts and ends higher leads to the ground, as a body beside its arm does, and nothing else that touches it.
-  // A box all around it, as that of a room, holds it from below in its lower half only. Then it is the same thing upside down.
-  const links = [...linked(new Set([self]))].filter(b => touch(b, self) && !around(self, b));
-  const hangs = !floor.includes(self) && links.some(b => lower(self, b)) && !links.some(b => !lower(self, b) && (!over(b, self) || around(b, self) === higher(b, self)));
+  // The seat of a swing only hangs from the other rope, so it holds none from below. A thing all around it, as a hill or a
+  // shelf in one piece, does. A part that hangs is the same thing upside down.
+  const links = [...linked(new Set([self]))].filter(b => touch(b, self) && !around(self, b)), firm = spread(new Set(floor), (a, b) => b !== self && !under(b, a));
+  const holds = (b: Box) => !lower(self, b) && (!over(b, self) || around(b, self) || !higher(b, self));
+  const hangs = !floor.includes(self) && links.some(a => lower(self, a) && !links.some(b => holds(b) && (firm.has(b) || !firm.has(a))));
   if (hangs) for (const { min, max } of all) [min[1], max[1]] = [-max[1], -min[1]];
   // What starts about as low, as a wall behind a step does, does not stand on it.
   const up = spread(new Set([self]), (a, b) => under(a, b) && a.min[1] + long(a, 1) / 3 < b.min[1]), rest = linked(up), moves = new Map([[self, gain]]);
+  // What stands within the outline of a thing and below its top, as a pillow before the back of a sofa, is not on that top.
+  const sunk = (b: Box, a: Box) => b.min[1] + gap < a.max[1] && [0, 2].every(k => a.min[k] <= b.min[k] && b.max[k] <= a.max[k]);
   for (const b of [...up].sort((a, b) => a.min[1] - b.min[1])) {
-    const below = [...up, ...rest].filter(a => under(a, b)), by = Math.max(...below.map(a => a.max[1] + (moves.get(a) ?? 0))) - Math.max(...below.map(a => a.max[1]));
+    const below = [...up, ...[...rest].filter(a => !sunk(b, a))].filter(a => under(a, b)), by = Math.max(...below.map(a => a.max[1] + (moves.get(a) ?? 0))) - Math.max(...below.map(a => a.max[1]));
     if (by) moves.set(b, by);
   }
   // The scaled part itself takes along what is on its upper half, as the arms of a taller body are.
