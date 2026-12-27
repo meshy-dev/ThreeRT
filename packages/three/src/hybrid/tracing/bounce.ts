@@ -842,7 +842,8 @@ export class BounceMaterials {
     }
     const current = info.fn ?? cached?.result;
     inspector.shade(row, current, applied, notes);
-    if (cached?.result?.vertex && !row.compiled.includes("positionNode")) row.compiled.push("positionNode");
+    const placing = mat.vertexNode ? "vertexNode" : "positionNode";
+    if (cached?.result?.vertex && !row.compiled.includes(placing)) row.compiled.push(placing);
   }
 
   layout(limit: number) {
