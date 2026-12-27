@@ -46,11 +46,11 @@ test("the other element of an event is told like its target, and what goes on wi
 test("each tree tells of the focus what is its own", () => {
   const { run } = shadowed();
   run("for (const type of ['focusin', 'focusout']) document.addEventListener(type, (e) => said.push([type, who(e.target), who(e.relatedTarget)].join(' ')))");
-  const at = (script: string) => { run(script); return [run("[document.activeElement, root.activeElement].map(who).join()"), run("[h, b, c].map((at) => at.matches(':focus')).join()"), Array.from(run("said.splice(0)")).join()]; };
+  const at = (script: string) => { run(script); return [run("[document.activeElement, root.activeElement].map(who).join()"), run("[h, b, c].map((at) => at.matches(':focus') + (at.matches(':focus-visible') ? ' seen' : '')).join()"), Array.from(run("said.splice(0)")).join()]; };
   assert.deepEqual(["b.focus()", "c.focus()", "o.focus()", "c.focus()", "h.blur()"].map(at), [
-    ["h,b", "true,true,false", "focusin h none"],
-    ["h,c", "true,false,true", ""],
+    ["h,b", "true,true seen,false", "focusin h none"],
+    ["h,c", "true,false,true seen", ""],
     ["o,none", "false,false,false", "focusout h o,focusin o h"],
-    ["h,c", "true,false,true", "focusout o h,focusin h o"],
+    ["h,c", "true,false,true seen", "focusout o h,focusin h o"],
     ["body,none", "false,false,false", "focusout h none"]]);
 });

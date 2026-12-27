@@ -22,7 +22,7 @@ const events = ["", "bubbles: true", "composed: true", "bubbles: true, composed:
   ...[["b", "c"], ["b", "x"], ["x", "b"], ["b", "$('o')"], ["$('o')", "b"], ["h", "b"], ["h", "h"], ["b", "b"], ["b", "h"], ["x", "$('o')"], ["$('o')", "document.body"]].map(([from, to]) => `const e = new FocusEvent('it', { relatedTarget: ${to}, ${how} }); say(${from}.dispatchEvent(e)); after(e)`)]);
 const scenes: Scene[] = [
   ["events of a shadow tree", "<p id=h>h</p><p id=o tabindex=0>o</p>", trees, ...events],
-  ["the focus in a shadow tree", "<p id=h>h</p><p id=o tabindex=0>o</p>", trees, ...["b", "c", "$('o')", "c"].map((one) => `${one}.focus(); say([document.activeElement, root.activeElement, inner.activeElement].map(who)); say([h, i, b, c].map((at) => [at.matches(':focus'), at.matches(':focus-within')]).join())`),
+  ["the focus in a shadow tree", "<p id=h>h</p><p id=o tabindex=0>o</p>", trees, ...["b", "c", "$('o')", "c"].map((one) => `${one}.focus(); say([document.activeElement, root.activeElement, inner.activeElement].map(who)); say([h, i, b, c].map((at) => [at.matches(':focus'), at.matches(':focus-visible'), at.matches(':focus-within')]).join())`),
     "key a", "h.blur()", "b.focus()", "b.blur()"],
   ["a modal dialog", "<button id=before>b</button><dialog id=d><p>text</p><button id=x>x</button><input id=i></dialog><button id=after>a</button>",
     "$('before').focus()", "$('d').showModal(); say('now ' + document.activeElement.id)", "key Escape", "$('d').showModal()", "click 3,3", "click #i", "key Escape",

@@ -492,7 +492,8 @@ export function installDocument(html:string, {surfaces,post,optimize,desktop,poi
     checked:(el:any)=>(el.localName==='option'?el.selected:el.localName==='input'&&/^(?:checkbox|radio)$/.test(el.type)&&el.checked),
     focus:focused,
     modal:(el:any)=>actions.modals().includes(el),
-    'focus-visible':(el:any)=>focused(el)&&(keyboardFocus||el.matches('input,textarea,[contenteditable]')),
+    // (A host has the focus with what is in it, and only that shows it.)
+    'focus-visible':(el:any)=>focus===el&&focused(el)&&(keyboardFocus||el.matches('input,textarea,[contenteditable]')),
     'focus-within':(el:any)=>el.contains(holder(el.getRootNode())),
   });
   // (The desktop has its own, which goes on to the control of the view.)
