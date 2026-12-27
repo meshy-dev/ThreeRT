@@ -21,8 +21,9 @@ threert edit export rock --out edited   # the finished GLB: edited/assets-rock-v
 ```
 
 `threert` is `node <ThreeRT>/cli/threert.ts`, and `--project <folder>` names a game that is not the current folder. Its
-GLB files are looked for in `assets`, or in the folder that `threert.json` names as `"assets"`. One elsewhere is named by
-its path. To try it without a game of your own, use `--project editor/sample/rock-yard`.
+GLB files are looked for in `assets`, or in the folder that `threert.json` names as `"assets"`, but not in `node_modules`
+and hidden folders there. One elsewhere is named by its path. To try it without a game of your own, use
+`--project editor/sample/rock-yard`.
 
 [asset/](asset/) has the GLB as parts, the operations and the drafts, [tool/](tool/) the command and the colours of an
 export, and [sample/](sample/) five small assets to try it on, made for this repository (CC0).

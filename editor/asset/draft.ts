@@ -126,10 +126,14 @@ export class Drafts {
     return a === b || sameName(this.file(a), this.file(b)) && this.hasSource(a) && this.hasSource(b) && realpathSync.native(this.sourcePath(a)) === realpathSync.native(this.sourcePath(b));
   }
 
+  /** The GLB files in the assets' folder. In a project that is all one folder, not what others put there. */
   glbs(assets = "assets"): string[] {
-    const root = join(this.project, assets);
-    if (!existsSync(root)) return [];
-    return readdirSync(root, { recursive: true, encoding: "utf8" }).filter(f => /\.glb$/i.test(f)).map(f => spelled(slashes(relative(this.project, join(root, f))))).sort();
+    const files = (path: string): string[] => {
+      const inside = (name: string, plain: boolean) => /^(\.|node_modules$)/.test(name) ? [] : plain ? [join(path, name)] : files(join(path, name));
+      // A link can lead to a folder. What can't be read as one is none.
+      try { return readdirSync(path, { withFileTypes: true }).flatMap(e => inside(e.name, e.isFile())); } catch { return [path]; }
+    };
+    return files(join(this.project, assets)).filter(f => /\.glb$/i.test(f)).map(f => spelled(slashes(relative(this.project, f)))).sort();
   }
 
   private sourcePath(key: string) {

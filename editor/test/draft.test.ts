@@ -134,6 +134,19 @@ test("a file has one key, however it is typed", t => {
   assert.equal(s.resolveKey("crate.glb"), "crate.glb", "a whole path wins over the same name in assets");
 });
 
+test("a project that is all one folder of assets has only its own, and also those in a linked folder", () => {
+  const dir = project(), s = new Drafts(dir), all = s.glbs();
+  for (const f of ["node_modules/some/models", ".git/x", ".threert/work", "sub/node_modules/some", "sub/.old"]) { mkdirSync(join(dir, f), { recursive: true }); cpSync(join(dir, rock), join(dir, f, "rock.glb")); }
+  for (const f of ["stone.GLB", "sub/moss.glb"]) cpSync(join(dir, rock), join(dir, f));
+  assert.deepEqual(s.glbs("."), [...all, "stone.GLB", "sub/moss.glb"].sort());
+  assert.equal(s.resolveKey("rock", "."), rock);
+  assert.deepEqual(s.glbs("nowhere"), []);
+  const far = folder();
+  cpSync(join(dir, rock), join(far, "far.glb"));
+  symlinkSync(far, join(dir, "sub/link"), "junction");
+  assert.deepEqual(s.glbs("sub"), ["sub/link/far.glb", "sub/moss.glb"]);
+});
+
 test("every asset has a draft and an exported file of its own", () => {
   const dir = project(), s = new Drafts(dir), names = ["岩", "木", "my rock", "my-rock", "a/b", "a-b", "a_b", "été"];
   mkdirSync(join(dir, "assets/a"));
