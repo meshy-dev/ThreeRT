@@ -120,15 +120,17 @@ function useOf(glb: Glb, own: GltfMaterial, { info, sampler }: Picture, seen: Pi
       coat[i * 6 + k] = base[k] * (all - share); coat[i * 6 + 3 + k] = base[k] * share;
     }
     const use: Use = { prim, part, index, at, uv, coat, ...(alpha?.some(v => v < 1) ? { alpha } : {}), gain: 1 }, texel = texels(sampler, seen);
-    // What takes the picture's light to 1 where the paint is, on average.
+    // What takes the picture's light to 1 where the paint is, on average over the surface. The corners say little of that: a
+    // box has all of its own on the frame of its picture.
     let sum = 0, weight = 0;
-    for (let i = 0, step = Math.max(1, Math.floor(count / 4000)); i < count; i += step) {
-      const [paint, tint] = [3, 0].map(o => light(coat[i * 6 + o], coat[i * 6 + o + 1], coat[i * 6 + o + 2]));
-      if (!paint) continue;
-      const o = texel(Math.floor(uv[i * 2] * seen.width), Math.floor(uv[i * 2 + 1] * seen.height)) * 4, share = paint / (paint + tint) * seen.data[o + 3] / 255;
-      sum += share * light(toLinear[seen.data[o]], toLinear[seen.data[o + 1]], toLinear[seen.data[o + 2]]);
-      weight += share;
-    }
+    share([use], (_, i, s, area) => {
+      const c = coatAt(use, i, s), paint = light(c[3], c[4], c[5]);
+      if (!paint) return false;
+      const o = texel(Math.floor(mix(uv, 2, 0, i, s) * seen.width), Math.floor(mix(uv, 2, 1, i, s) * seen.height)) * 4, part = area * paint / (paint + light(c[0], c[1], c[2])) * seen.data[o + 3] / 255;
+      sum += part * light(toLinear[seen.data[o]], toLinear[seen.data[o + 1]], toLinear[seen.data[o + 2]]);
+      weight += part;
+      return true;
+    });
     use.gain = 1 / Math.min(1, Math.max(0.02, weight ? sum / weight : 0.25));
     return use;
   } catch { return undefined; }
@@ -156,7 +158,7 @@ const SPOTS = [[0.8, 0.1, 0.1], [0.1, 0.8, 0.1], [0.1, 0.1, 0.8], [0.45, 0.45, 0
 const mix = (a: Float32Array, size: number, k: number, i: number[], s: number[]) => s[0] * a[i[0] * size + k] + s[1] * a[i[1] * size + k] + s[2] * a[i[2] * size + k];
 const coatAt = (u: Use, i: number[], s: number[]) => [0, 1, 2, 3, 4, 5].map(k => mix(u.coat, 6, k, i, s));
 /** On how much of each surface something is so. */
-function share(uses: Use[], is: (u: Use, i: number[], s: number[]) => boolean): Map<Use, number> {
+function share(uses: Use[], is: (u: Use, i: number[], s: number[], area: number) => boolean): Map<Use, number> {
   return new Map(uses.map(u => {
     const { index, at } = u;
     let all = 0, so = 0;
@@ -164,7 +166,7 @@ function share(uses: Use[], is: (u: Use, i: number[], s: number[]) => boolean): 
       const i = [index[t], index[t + 1], index[t + 2]], [p, q, r] = [0, 1, 2].map(k => [at[i[1] * 3 + k] - at[i[0] * 3 + k], at[i[2] * 3 + k] - at[i[0] * 3 + k]]);
       const area = Math.sqrt((q[0] * r[1] - r[0] * q[1]) ** 2 + (r[0] * p[1] - p[0] * r[1]) ** 2 + (p[0] * q[1] - q[0] * p[1]) ** 2);
       all += area * SPOTS.length;
-      for (const s of SPOTS) if (is(u, i, s)) so += area;
+      for (const s of SPOTS) if (is(u, i, s, area)) so += area;
     }
     return [u, all ? so / all : 0];
   }));

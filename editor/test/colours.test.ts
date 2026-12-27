@@ -143,6 +143,14 @@ test("a part beside a painted one keeps its half of the atlas, its material and 
   assert.ok(share(await seen(bytes, "Lid"), isRed) > 0.2);
 });
 
+test("paint has its own colour also where all corners of a box are on the light or the dark frame of its picture", async () => {
+  for (const [frame, inside] of [[255, 60], [20, 200]]) {
+    const all = [inside, inside, inside], framed = checks(all, all, 64, ({ data }) => { for (let i = 0; i < 4096; i++) if (i < 64 || i >= 4032 || i % 64 === 0 || i % 64 === 63) data.fill(frame, i * 4, i * 4 + 3); });
+    const { bytes } = await painted(pictured({ Lid: framed }), [{ op: "recolor", color: "#d02020", part: "Lid" }]);
+    assert.deepEqual([...new Set((await seen(bytes, "Lid")).map(c => c.hex))], ["#d02020"], `a frame of ${frame}`);
+  }
+});
+
 test("what is clear in the picture stays clear, and never goes on the corners", async () => {
   const holes = checks([40, 160, 60], [25, 110, 40], 64, ({ data }) => { for (let i = 3; i < data.length / 2; i += 4) data[i] = 0; });
   const leaves = material(pictured({ Lid: holes }), m => { if (m.pbrMetallicRoughness?.baseColorTexture) m.alphaMode = "MASK"; }), { tinted, bytes } = await painted(leaves, [{ op: "recolor", color: "#d02020", where: "top", part: "Lid" }]);
