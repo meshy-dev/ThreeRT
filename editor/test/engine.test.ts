@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { partFacts } from "../asset/describe.ts";
 import { GlbWriter, readGLB, writeGLB, type Glb } from "../asset/glb.ts";
-import { loadModel, normalize, saveModel, type Model, type Vec3 } from "../asset/model.ts";
+import { cross, loadModel, normalize, saveModel, type Model, type Vec3 } from "../asset/model.ts";
 import { applyPlan, evaluate, PlanError, type Plan } from "../asset/plan.ts";
 import { boxOf, bytesOf, NAMES, partsOf, placesOf, raw, run } from "./samples.ts";
 
@@ -12,7 +12,7 @@ const near = (a: number, b: number, by: number, what: string) => assert.ok(Math.
 test("an edit turns a file's own shading with the surface and doesn't make it anew", () => {
   // The normals of the lantern are up to 36 degrees from the plain ones of its faces.
   const before = loadModel(bytesOf("lantern"));
-  for (const p of before.parts) p.tangent = Float32Array.from({ length: p.normal!.length / 3 * 4 }, (_, i) => { const [x, y] = p.normal!.subarray((i >> 2) * 3); return i % 4 === 3 ? -1 : normalize([y, -x, 1e-3])[i % 4]; });
+  for (const p of before.parts) p.tangent = Float32Array.from({ length: p.normal!.length / 3 * 4 }, (_, i) => { const [x, y, z] = p.normal!.subarray((i >> 2) * 3); return i % 4 === 3 ? -1 : normalize(cross([x, y, z], [0.6, 0.1, 0.8]))[i % 4]; });
   const grown = (step: Record<string, number>) => evaluate(before, applyPlan([], { add: [{ op: "scale", ...step }] }, partsOf(before))).model.parts;
   for (const [i, p] of grown({ size: 2 }).entries()) {
     assert.deepEqual(p.normal, before.parts[i].normal);
@@ -24,7 +24,13 @@ test("an edit turns a file's own shading with the surface and doesn't make it an
     const was = before.parts[i], up = i === 1 ? 0 : 1, right = (n: Float32Array, t: Float32Array) => n[v * 3] * t[v * 4] + n[v * 3 + 1] * t[v * 4 + 1] + n[v * 3 + 2] * t[v * 4 + 2];
     for (const [now, old, size, by] of [[normal!, was.normal!, 3, 1 / 1.5], [tangent!, was.tangent!, 4, 1.5]] as const)
       normalize([0, 1, 2].map(k => old[v * size + k] * (k === up ? by : 1))).forEach((x, k) => near(now[v * size + k], x, 1e-5, `${name} ${size}`));
-    near(right(normal!, tangent!), right(was.normal!, was.tangent!), 1e-2, "still at a right angle");
+    near(right(normal!, tangent!), right(was.normal!, was.tangent!), 1e-6, "still at a right angle");
+  }
+  // In 8 bits the angle is never quite right, and some programs write a tangent along the normal.
+  for (const p of before.parts) p.tangent = p.tangent!.map((v, i) => i % 4 === 3 ? 1 : i % 8 < 4 ? Math.round(v * 127) / 127 : p.normal![(i >> 2) * 3 + i % 4]);
+  for (const { name, normal, tangent } of grown({ height: 5, width: 0.2 })) for (let v = 0; v < normal!.length / 3; v++) {
+    const n = normal!.subarray(v * 3, v * 3 + 3), [x, y, z, side] = tangent!.subarray(v * 4);
+    near(n[0] * x + n[1] * y + n[2] * z, 0, 1e-6, `${name}, along the normal at ${v}`); near(Math.hypot(x, y, z), 1, 1e-6, `${name}, the length at ${v}`); assert.equal(side, 1);
   }
 });
 

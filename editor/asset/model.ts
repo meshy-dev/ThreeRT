@@ -75,9 +75,9 @@ export const turn = (m: Mat, [x, y, z]: Vec3): Vec3 =>
 const tilt = (back: Mat, [x, y, z]: Vec3) => normalize([0, 4, 8].map(k => back[k] * x + back[k + 1] * y + back[k + 2] * z));
 const at = (a: ArrayLike<number>, v: number, size = 3): Vec3 => [a[v * size], a[v * size + 1], a[v * size + 2]];
 /** A list of vectors, each of them changed. Any number after the third stays. */
-function each(list: Float32Array, size: number, to: (v: Vec3) => Vec3): Float32Array {
+function each(list: Float32Array, size: number, to: (v: Vec3, i: number) => Vec3): Float32Array {
   const out = list.slice();
-  for (let v = 0; v < out.length / size; v++) out.set(to(at(list, v, size)), v * size);
+  for (let v = 0; v < out.length / size; v++) out.set(to(at(list, v, size), v), v * size);
   return out;
 }
 function compose(n: { matrix?: number[]; translation?: number[]; rotation?: number[]; scale?: number[] }): number[] {
@@ -97,6 +97,9 @@ export function normalize(v: ArrayLike<number>): Vec3 {
 }
 const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 export const cross = (a: Vec3, b: Vec3): Vec3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+
+/** A direction as it lies on a surface with this normal. One along the normal lies nowhere on it, and any other does better. */
+const along = (n: Vec3, v: Vec3) => { const to = cross(cross(n, v), n); return normalize(dot(to, to) > 1e-6 ? to : cross(n, Math.abs(n[0]) < 0.8 ? [1, 0, 0] : [0, 0, 1])); };
 
 /** The rotation from asset space to a frame whose y axis is `up`. The identity when up is already +y. */
 function uprightFrame(up: Vec3): number[] {
@@ -362,8 +365,8 @@ export class Body {
       part.targets = part.targets.map(t => t.POSITION ? { ...t, POSITION: each(t.POSITION, 3, through) } : t);
       if (x === y && y === z) continue;
       if (part.normal) part.normal = each(part.normal, 3, v => tilt(back, v));
-      // What was at a right angle to a normal still is.
-      if (part.tangent) part.tangent = each(part.tangent, 4, v => normalize(through(v)));
+      // At a right angle to the normal. Few files have it quite so, and an uneven scale makes much of what is missing.
+      if (part.normal && part.tangent) part.tangent = each(part.tangent, 4, (v, i) => along(at(part.normal!, i), normalize(through(v))));
     }
   }
 
