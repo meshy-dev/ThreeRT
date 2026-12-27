@@ -1202,6 +1202,11 @@ if (!log.includes("hardware ray queries: true")) {
   for (let step = 0; step < 5; step++) equivalent(`batched-fade-meshes-${step}`, `batched-fade-batch-${step}`);
   // Every object has a history of its own, whatever the order of the draws. With that of another it leaves stripes.
   equivalent("batched-moving-meshes", "batched-moving-batch", 0.15, 255);
+  await runFixture("batched-vertices", /batched vertices checks passed/);
+  for (let step = 0; step < 7; step++) equivalent(`batched-vertices-copies-${step}`, `batched-vertices-batch-${step}`, 0.01, 255);
+  equivalent("batched-vertices-plain", "batched-vertices-still", 0.01, 255);
+  // The noise of two runs differs by as much, and a history without the motion of the vertices by four times that.
+  equivalent("batched-vertices-moving-copies", "batched-vertices-moving-batch", 0.25, 255);
   await runFixture("gpu-vertices", /gpu vertices checks passed/);
   // Two of the sheets have rounded normals, so that a few rays go another way.
   for (let step = 0; step < 4; step++) equivalent(`gpu-vertices-cpu-${step}`, `gpu-vertices-gpu-${step}`, 0.03, 255);
