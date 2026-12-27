@@ -65,10 +65,12 @@ test("red paint on a green picture is red in every program, and the grain is sti
 
 test("parts that share a picture get one new picture together", async () => {
   const together = (bytes: Uint8Array, scale: number[]) => { const both = { bytes, extensions: { KHR_texture_transform: { scale } } }, w = new GlbWriter(readGLB(pictured({ Lid: both, Box: both }))), [one, other] = w.json.materials!.slice(-2).map(m => m.pbrMetallicRoughness!.baseColorTexture!); other.index = one.index; return w.finish(); };
-  // Two paints, each with its half of the picture. Then one paint, on a picture that repeats and is a little lighter where the lid begins.
+  // Two paints, each with its half of the picture. Then one paint, on a picture that repeats and is a little lighter where the lid begins,
+  // and on one with a light top, which is half of the flat lid and a sixth of the box.
   const halves = placed(together(GREEN, [1, 1]), (v, i, name) => i & 1 ? v : (v + (name === "Lid" ? 0 : 1)) / 2), red = { op: "recolor", color: "#d02020" }, both = [{ ...red, part: "Lid" }, { op: "recolor", color: "#2040d0", part: "Box" }];
   const tiled = placed(together(checks([40, 160, 60], [42, 164, 62]), [9, 9]), (v, i, name) => i & 1 || name === "Box" ? v : v + 0.015);
-  for (const [source, add] of [[halves, both], [tiled, [red]]] as const) {
+  const topped = placed(together(checks([40, 160, 60], [40, 150, 60], 64, ({ data }) => { for (let i = 0; i < 2048; i++) if (i % 64 > 42) data.set([80, 220, 100], i * 4); }), [1, 1]), side);
+  for (const [source, add] of [[halves, both], [tiled, [red]], [topped, [red]]] as const) {
     const { bytes, left } = await painted(source, [...add]);
     assert.deepEqual([left, pictures(bytes) - pictures(source), share(await seen(bytes, "Lid"), isRed), share(await seen(bytes, "Box"), isGreen)], [[], 1, 1, 0]);
   }

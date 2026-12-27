@@ -23,7 +23,7 @@ const REPEATS = 64;
 
 interface Pixels { width: number; height: number; data: Uint8Array; opaque: boolean }
 /** A primitive with a picture. For each corner three numbers of what tints the picture, and three of the paint over it. */
-interface Use { prim: GltfPrimitive; part: Part; index: Uint32Array; at: Float32Array; uv: Float32Array; coat: Float32Array; alpha?: Float32Array; gain: number }
+interface Use { prim: GltfPrimitive; part: Part; own: GltfMaterial; index: Uint32Array; at: Float32Array; uv: Float32Array; coat: Float32Array; alpha?: Float32Array; gain: number }
 /** What a use gets: a picture with the paint in it, or a colour for each corner and no picture. `off`: on how much of its
  *  surface that shows. */
 interface Dress { picture?: Uint8Array; corners?: Map<Use, Float32Array>; off: Map<Use, number> }
@@ -55,9 +55,11 @@ export async function plainColours(file: Uint8Array, model: Model): Promise<{ by
   for (const { picture, wear } of groups) {
     const seen = await decode(picture.bytes);
     if (!seen) { keep(wear, "its picture can't be read"); continue; }
-    const uses = wear.map(p => useOf(glb, json.materials![p.material!], picture, seen, p, over.get(p)!)), some = uses.filter(u => u !== undefined);
+    const uses = wear.map(p => useOf(glb, json.materials![p.material!], picture, p, over.get(p)!)), some = uses.filter(u => u !== undefined);
     keep(wear.filter((_, i) => !uses[i]), "its places on the picture can't be read");
     if (!some.length) continue;
+    // Planks that differ only in their size are measured together, or each would get a picture of its own.
+    for (const u of some) if (!u.gain) lighten(some.filter(o => isDeepStrictEqual([o.uv, o.index], [u.uv, u.index])), picture, seen);
     const dressed = new Map<Use, Dress>(), near = inPicture(some, picture, seen), rest = bad(some, near);
     for (const u of some) if (!rest.includes(u)) dressed.set(u, near!);
     if (rest.length) {
@@ -65,7 +67,7 @@ export async function plainColours(file: Uint8Array, model: Model): Promise<{ by
       const flat = onCorners(rest, picture, seen), covered = share(rest, (u, i, s) => [3, 4, 5].some(k => mix(u.coat, 6, k, i, s) > 0));
       for (const u of rest) {
         // Without the picture nothing would be clear that is clear in it.
-        const solid = seen.opaque || (json.materials![u.prim.material!].alphaMode ?? "OPAQUE") === "OPAQUE";
+        const solid = seen.opaque || (u.own.alphaMode ?? "OPAQUE") === "OPAQUE";
         // A picture of its own comes before the corners, which lose a fine grain.
         const ways = [near, some.length > 1 ? inPicture([u], picture, seen) : undefined, solid ? flat : undefined].filter(d => d !== undefined);
         const best = Math.min(...ways.map(d => d.off.get(u)!)), way = best < tint.get(u)! ? ways.find(d => d.off.get(u)! < best + 0.01) : undefined, far = way?.off.get(u) ?? tint.get(u)!;
@@ -111,7 +113,7 @@ async function encode(data: Uint8Array, { width, height, opaque }: Pixels, type:
 }
 
 /** Undefined: it can't be told which places of the picture are on it. */
-function useOf(glb: Glb, own: GltfMaterial, { info, sampler }: Picture, seen: Pixels, prim: GltfPrimitive, part: Part): Use | undefined {
+function useOf(glb: Glb, own: GltfMaterial, { info }: Picture, prim: GltfPrimitive, part: Part): Use | undefined {
   const { attributes: a, extensions } = prim, over = part.paint!, shift = info.extensions?.KHR_texture_transform, places = a[`TEXCOORD_${shift?.texCoord ?? info.texCoord ?? 0}`];
   if ((prim.mode ?? 4) !== 4 || extensions?.KHR_draco_mesh_compression || places === undefined) return;
   try {
@@ -124,24 +126,26 @@ function useOf(glb: Glb, own: GltfMaterial, { info, sampler }: Picture, seen: Pi
       const all = color ? color.array[i * color.size + k] : 1, share = Math.min(all, over[i * 3 + k]);
       coat[i * 6 + k] = base[k] * (all - share); coat[i * 6 + 3 + k] = base[k] * share;
     }
-    const use: Use = { prim, part, index, at, uv, coat, ...(alpha?.some(v => v < 1) ? { alpha } : {}), gain: 1 }, texel = texels(sampler, seen);
-    // What takes the picture's light to 1 where the paint is, on average over the surface. The corners say little of that: a
-    // box has all of its own on the frame of its picture.
-    let lights = new Float64Array(100001), want = 0, have = 0;
-    share([use], (_, i, s, area) => {
-      const c = coatAt(use, i, s), paint = light(c[3], c[4], c[5]);
-      if (!paint) return;
-      const o = texel(Math.floor(mix(uv, 2, 0, i, s) * seen.width), Math.floor(mix(uv, 2, 1, i, s) * seen.height)) * 4, solid = (base[3] ?? 1) * (alpha ? mix(alpha, 1, 0, i, s) : 1) * seen.data[o + 3] / 255;
-      const part = area * paint / (paint + light(c[0], c[1], c[2])) * (own.alphaMode === "MASK" ? +(solid >= (own.alphaCutoff ?? 0.5)) : own.alphaMode === "BLEND" ? solid : 1), l = Math.round(1e5 * light(toLinear[seen.data[o]], toLinear[seen.data[o + 1]], toLinear[seen.data[o + 2]]));
-      lights[l] += part; want += part; have += part * (FAINT + l / 1e5);
-    });
-    // What is cut off at the top counts as little as it shows, or a few white spots would make the paint dark. The
-    // lightest first: the rest has to make up for what they lose.
-    use.gain = want / have;
-    for (let l = 1e5, x; (x = FAINT + l / 1e5) * use.gain > TOP; l--) use.gain = (want -= TOP * lights[l]) / (have -= x * lights[l]);
-    use.gain ||= 4;
-    return use;
+    return { prim, part, own, index, at, uv, coat, ...(alpha?.some(v => v < 1) ? { alpha } : {}), gain: 0 };
   } catch { return undefined; }
+}
+
+/** Finds what takes the picture's light to 1 where the paint is, on average over the surfaces. The corners say little of
+ *  that: a box has all of its own on the frame of its picture. */
+function lighten(uses: Use[], { sampler }: Picture, seen: Pixels) {
+  let texel = texels(sampler, seen), lights = new Float64Array(100001), want = 0, have = 0;
+  share(uses, (u, i, s, area) => {
+    const c = coatAt(u, i, s), paint = light(c[3], c[4], c[5]), { alphaMode, alphaCutoff = 0.5, pbrMetallicRoughness: pbr } = u.own;
+    if (!paint) return;
+    const o = texel(Math.floor(mix(u.uv, 2, 0, i, s) * seen.width), Math.floor(mix(u.uv, 2, 1, i, s) * seen.height)) * 4, solid = (pbr?.baseColorFactor?.[3] ?? 1) * (u.alpha ? mix(u.alpha, 1, 0, i, s) : 1) * seen.data[o + 3] / 255;
+    const part = area * paint / (paint + light(c[0], c[1], c[2])) * (alphaMode === "MASK" ? +(solid >= alphaCutoff) : alphaMode === "BLEND" ? solid : 1), l = Math.round(1e5 * light(toLinear[seen.data[o]], toLinear[seen.data[o + 1]], toLinear[seen.data[o + 2]]));
+    lights[l] += part; want += part; have += part * (FAINT + l / 1e5);
+  });
+  // What is cut off at the top counts as little as it shows, or a few white spots would make the paint dark. The lightest
+  // first: the rest has to make up for what they lose.
+  let gain = want / have;
+  for (let l = 1e5, x; (x = FAINT + l / 1e5) * gain > TOP; l--) gain = (want -= TOP * lights[l]) / (have -= x * lights[l]);
+  for (const u of uses) u.gain = gain || 4;
 }
 
 /** The number of a pixel, with the picture repeated as its sampler says. */
