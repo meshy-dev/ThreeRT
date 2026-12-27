@@ -166,6 +166,7 @@ export function receiverRaysWGSL(view: ViewProgram) {
 @compute @workgroup_size(8, 8)
 fn ${name}(@builtin(global_invocation_id) ${queued ? "local" : "thread"}: vec3u) {
   let size = textureDimensions(depth);
+  pathLane = (${queued ? "local" : "thread"}.x & 7u) + (${queued ? "local" : "thread"}.y & 7u) * 8u;
   ${queued ? `if (any(local.xy >= rayTile.zw)) { return; }
   let thread = local + vec3u(rayTile.xy,0u);` : ""}
   ${cellWGSL(queued ? undefined : "diffuseOut", view)}`;

@@ -598,6 +598,10 @@ test("the radiance cache and material programs separate shading from the rays, i
       await view.compile();
       assert.ok(view.modules.length);
       assert.equal(view.shader("receiver rays").includes("fn shadeHits("), sorted);
+      // Paths keep their light in memory of the workgroup, so the entry point has to say which part is its own.
+      const follow = view.modules.filter(made => made.code.includes("= incoming("));
+      assert.equal(follow.length, view.stats.radianceCache ? 2 : 1);
+      for (const { effect, code } of follow) assert.ok(/^ +pathLane = /m.test(code), effect);
     } finally {
       geometry.dispose();
       surface.dispose();
