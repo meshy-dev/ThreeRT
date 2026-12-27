@@ -195,12 +195,19 @@ test("a name that can be spelled in two ways is one asset", () => {
 
 test("an asset whose name changes from lower to upper case keeps its draft where both are one file", t => {
   // The second one's draft has a hash in its name.
-  for (const [was, name] of [["rock", "Rock"], ["my-rock", "My-Rock"]]) {
-    const dir = project(), s = new Drafts(dir), old = `assets/${was}.glb`, now = `assets/${name}.glb`;
+  for (const [was, name, end = "glb"] of [["rock", "Rock"], ["my-rock", "My-Rock"], ["rock", "rock", "GLB"], ["my-rock", "my-rock", "GLB"]]) {
+    const dir = project(), s = new Drafts(dir), old = `assets/${was}.glb`, now = `assets/${name}.${end}`;
     renameSync(join(dir, rock), join(dir, old));
     s.apply(old, WET);
     renameSync(join(dir, old), join(dir, now));
-    if (!existsSync(join(dir, old))) return t.diagnostic("this disk tells upper from lower case");
+    if (!existsSync(join(dir, old))) {
+      // There the two are two assets, and each has its own draft.
+      cpSync(join(dir, now), join(dir, old));
+      s.apply(now, RED);
+      assert.deepEqual([ids(s, old), ids(s, now), s.edited(s.glbs()).keys.sort()], [["finish1"], ["recolor1"], [now, old].sort()]);
+      t.diagnostic("this disk tells upper from lower case");
+      continue;
+    }
     assert.deepEqual([s.resolveKey(name), s.resolveKey(old), ids(s, now)], [now, now, ["finish1"]]);
     assert.deepEqual(s.edited(s.glbs()), { keys: [now], problems: [] });
     assert.deepEqual([s.apply(now, RED).version, s.move(now, -1), ids(s, now), s.edited().keys], [2, 1, ["finish1"], [now]]);
