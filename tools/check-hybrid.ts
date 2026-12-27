@@ -944,18 +944,20 @@ if (!log.includes("hardware ray queries: true")) {
   compare("skin-mirror0","skin-mirror1");
   {
     const vertex = join(out, "test/vertex-refit.js");
-    await build({
-      entryPoints: [join(root, "webgpu/sample/vertex-refit-test.ts")],
-      define: { __THREERT_SHOT_DIR__: JSON.stringify(join(out, "test")) },
-      format: "iife", target: "es2022", bundle: true, outfile: vertex,
-    });
-    for (const mode of ["build", "blas"]) {
-      const result = run(["--script", vertex], true, { THREERT_RT_UPDATE: mode, THREERT_RT_REFRESH: "1" });
-      assert.ok(result.includes("vertex refit checks passed " + (mode === "blas" ? "update" : "build")));
+    for (const [mode, policy] of [["build", "build"], ["blas", "update"]]) {
+      await build({
+        entryPoints: [join(root, "webgpu/sample/vertex-refit-test.ts")],
+        define: { __THREERT_SHOT_DIR__: JSON.stringify(join(out, "test")), __THREERT_POLICY__: JSON.stringify(policy) },
+        format: "iife", target: "es2022", bundle: true, outfile: vertex,
+      });
+      const result = run(["--script", vertex], true, { THREERT_RT_UPDATE: mode });
+      assert.ok(result.includes("vertex refit checks passed " + policy));
     }
-    for (const name of ["first", "moving", "short", "partial", "spread"])
+    for (const name of ["first", "moving", "short", "partial", "spread", "none", "none-all"])
       equivalent("vertex-build-" + name, "vertex-update-" + name);
     compare("vertex-update-first", "vertex-update-moving");
+    for (const name of ["none", "none-all"]) equivalent("vertex-update-" + name, "vertex-update-" + name.replace("none", "kept"));
+    compare("vertex-update-none", "vertex-update-none-all");
 
     // Same camera, rays and poses, including off-screen actors, restarts,
     // simultaneous hide/show and same-size index edits.
@@ -1195,8 +1197,12 @@ if (!log.includes("hardware ray queries: true")) {
   // The pixels on an edge can go to the other side of it.
   for (let step = 0; step < 6; step++) equivalent(`batched-meshes-${step}`, `batched-batch-${step}`, 0.01, 255);
   compare("batched-batch-5", "batched-untraced");
+  for (let step = 0; step < 5; step++) equivalent(`batched-fade-meshes-${step}`, `batched-fade-batch-${step}`);
   // Every object has a history of its own, whatever the order of the draws. With that of another it leaves stripes.
   equivalent("batched-moving-meshes", "batched-moving-batch", 0.15, 255);
+  await runFixture("gpu-vertices", /gpu vertices checks passed/);
+  // Two of the sheets have rounded normals, so that a few rays go another way.
+  for (let step = 0; step < 4; step++) equivalent(`gpu-vertices-cpu-${step}`, `gpu-vertices-gpu-${step}`, 0.03, 255);
   await runFixture("program-names",/program name checks passed/);
   equivalent("names-written","names-direct");
   await runFixture("local-values",/local value checks passed/);
