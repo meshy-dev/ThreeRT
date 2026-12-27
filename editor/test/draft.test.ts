@@ -325,5 +325,6 @@ test("a change that changes nothing makes no version, and drops none that was un
   size(2);
   s.move(rock, -1);
   for (const dry of [true, false]) assert.equal(size(1.5, dry).changed, false);
+  assert.equal(s.apply(rock, { change: [{ step: "scale1", size: 2 }, { step: "scale1", size: 1.5 }] }).changed, false);
   assert.deepEqual([s.get(rock).version, s.get(rock).history.map(v => v.id)], [1, [1, 2]]);
 });

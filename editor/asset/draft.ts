@@ -220,7 +220,7 @@ export class Drafts {
       if (!model.parts.length) throw new Error(`${key} has ${whyNot(model.skipped)}`);
       const steps = applyPlan(before, plan, [...new Set(model.parts.map(p => p.name))], place), old = evaluate(model, before).model, now = evaluate(model, steps);
       for (const p of now.model.parts) if (p.position.some(v => !Number.isFinite(v))) throw new Error(`The edit would break the surface of ${p.name}`);
-      const changed = JSON.stringify(steps) !== JSON.stringify(before), version = changed && !dry ? this.commit(draft, steps, note) : draft.current;
+      const changed = !isDeepStrictEqual(steps, before), version = changed && !dry ? this.commit(draft, steps, note) : draft.current;
       return { key, version, changed, steps, warnings: now.warnings, change: measureChange(old, now.model) };
     }, expect);
   }
