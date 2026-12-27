@@ -261,6 +261,9 @@ test("what stands on a part that gets taller goes up with it, and what hangs gro
   const { before, after } = edit(file([slab("Pole", 0, 1.5, 0.2, 3), slab("Arm", 1, 3.1, 2.2, 0.2), slab("Sign", 1.8, 2.6, 0.2, 0.8)]), { add: [{ op: "scale", part: "Sign", height: 1.5 }] }), sign = boxOf(after, "Sign");
   near(sign.max[1], 3, 1e-5, "the upper end of the sign"); near(sign.min[1], 1.8, 1e-5, "its lower end");
   for (const i of [0, 1]) assert.equal(after.parts[i], before.parts[i]);
+  // A taller pole takes the arm along, and with it the sign and the bell under that. A bush below stays on the ground.
+  const street = edit(file([slab("Pole", 0, 1.5, 0.2, 3), slab("Arm", 1, 3.1, 2.2, 0.2), slab("Sign", 1.8, 2.6, 0.2, 0.8), slab("Bell", 1.8, 2.1, 0.1, 0.2), slab("Bush", 1.8, 0.5, 1, 1)]), { add: [{ op: "scale", part: "Pole", height: 1.5 }] });
+  for (const [name, by] of [["Arm", 1.5], ["Sign", 1.5], ["Bell", 1.5], ["Bush", 0]] as const) near(boxOf(street.after, name).min[1] - boxOf(street.before, name).min[1], by, 1e-5, name);
 });
 
 test("parts side by side at one height don't stand on each other", () => {

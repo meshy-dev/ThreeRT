@@ -144,18 +144,25 @@ function repaint(part: Part, colour: (now: Vec3) => Vec3, fresh = 0) {
   if (c) part.color = c.map((alpha, i) => i % 4 === 3 ? alpha : color[i % 4] ? Math.min(1, want[(i >> 2) * 3 + i % 4] / color[i % 4]) : 1);
 }
 
-/** The parts that a scaled part carries: everything that rests on it, on something that rests on it, and so on. `lift`: how
- *  far. A table's top goes up with the first of its legs that grows, and down with the last one that shrinks. */
+/** The parts that a scaled part carries: everything that rests on it, on something that rests on it, and so on, with what
+ *  hangs from these. `lift`: how far. A table's top goes up with the first of its legs that grows, and down with the last one
+ *  that shrinks. */
 function carried({ body, target }: Job, { min, max }: Bounds, gain: number): { on: Part[]; lift: number; hangs: boolean } {
-  const boxes = new Map(namesOf(body.parts).map(name => [name, body.bounds(body.partsOf(name))])), ground = body.bounds().min[1], gap = 0.04 * Math.max(...max.map((v, k) => v - min[k]));
-  const below = (a: Bounds, b: Bounds) => [0, 1, 2].every(k => a.min[k] <= b.max[k] + gap && b.min[k] <= a.max[k] + gap) && a.min[1] + a.max[1] < b.min[1] + b.max[1];
+  const boxes = new Map(namesOf(body.parts).map(name => [name, body.bounds(body.partsOf(name))])), all = [...boxes], ground = body.bounds().min[1], gap = 0.04 * Math.max(...max.map((v, k) => v - min[k]));
+  const touch = (a: Bounds, b: Bounds) => [0, 1, 2].every(k => a.min[k] <= b.max[k] + gap && b.min[k] <= a.max[k] + gap), below = (a: Bounds, b: Bounds) => touch(a, b) && a.min[1] + a.max[1] < b.min[1] + b.max[1];
   // What stands on the same ground, as a wall behind a step does, does not rest on it.
   const holds = (a: Bounds, b: Bounds) => below(a, b) && a.min[1] + Math.min(gap, (a.max[1] - a.min[1]) / 2) < b.min[1];
-  const up = new Set([target.part!]);
-  for (const name of up) for (const [other, b] of boxes) if (holds(boxes.get(name)!, b)) up.add(other);
+  /** Adds to a set what one of its parts takes along, until nothing more comes. */
+  const spread = (set: Set<string>, takes: (a: Bounds, b: Bounds) => boolean, not: Set<string>) => { for (const name of set) for (const [other, b] of all) if (!not.has(other) && takes(boxes.get(name)!, b)) set.add(other); };
+  const self = new Set([target.part!]), up = new Set(self);
+  spread(up, holds, new Set());
   up.delete(target.part!);
   // Hanging: something holds it from above, nothing from below, and it does not stand on the ground.
-  const all = [...boxes], hangs = up.size > 0 && min[1] > ground + gap && !all.some(([, a]) => below(a, { min, max }));
-  const held = Math.max(...all.filter(([name, a]) => name !== target.part && !up.has(name) && [...up].some(o => holds(a, boxes.get(o)!))).map(([, a]) => a.max[1]));
+  const hangs = up.size > 0 && min[1] > ground + gap && !all.some(([, a]) => below(a, { min, max }));
+  // The lamp under an arm goes along with the arm, unless something else links it to the ground.
+  const other = new Set([...self, ...up]), rest = new Set(all.filter(([name, b]) => !other.has(name) && b.min[1] <= ground + gap).map(([name]) => name));
+  spread(rest, touch, other);
+  spread(up, touch, new Set([...self, ...rest]));
+  const held = Math.max(...[...rest].map(name => boxes.get(name)!).filter(a => [...up].some(o => holds(a, boxes.get(o)!))).map(a => a.max[1]));
   return { on: hangs ? [] : body.parts.filter(p => up.has(p.name)), lift: Math.max(held, max[1] + gain) - Math.max(held, max[1]), hangs };
 }
