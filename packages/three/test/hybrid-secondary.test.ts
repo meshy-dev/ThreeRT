@@ -91,7 +91,7 @@ test("storage and 3D texture layouts consider only programs reached by this pass
   m.colorNode = read;
   const shared = compile();
   assert.equal(shared.bindings?.storage, "surface");
-  assert.deepEqual(shared.storage, [values]);
+  assert.deepEqual(shared.storage?.map(b => b.node.value), [values]);
   p.begin();
   p.use(shared);
   assert.throws(() => p.use({ ...shared, bindings: { storage: "lighting" } }), /same program name/);

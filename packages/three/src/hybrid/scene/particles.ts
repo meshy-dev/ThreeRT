@@ -66,6 +66,8 @@ type Plan = {
   object: Source; material: T.Material; version: number; geometry: T.BufferGeometry;
   shape: string; translated?: boolean; program: TSLMaterial; inputs: HybridAttribute[];
   used: number[]; carried: number[]; line?: string[];
+  /** What the program was compiled for. */
+  context?: NodeMaterialContext;
 };
 const fail = (reason: string, slot?: string, ...needs: string[]): Failure => ({reason,slot,needs});
 
@@ -141,7 +143,7 @@ export function compileParticles(object: Source, material: T.Material): Plan | F
   }
   const context: NodeMaterialContext = {
     particles: {center:object instanceof T.Sprite && !pixelQuad && !axes, rect:mesh && !translated, points:pixelQuad, vertices:points,translated},
-    hybrid: {attribute(name,source,instanced) {
+    hybrid: {extraParameters:true, extraResources:true, attribute(name,source,instanced) {
       const a = source ?? g.getAttribute(name);
       if (!a || a.itemSize < 1 || a.itemSize > 4 || !Number.isInteger(a.itemSize)) return;
       const step = divisor(a,instanced);
@@ -162,7 +164,7 @@ export function compileParticles(object: Source, material: T.Material): Plan | F
   };
   const used = (program.particle.attributes ?? []).map(column);
   const carried = (program.attributes ?? []).map(column);
-  return {object,material,version:material.version,geometry:g,shape:shape(object),translated,program,inputs,used,carried};
+  return {object,material,version:material.version,geometry:g,shape:shape(object),translated,program,inputs,used,carried,context};
 }
 
 interface Layout {

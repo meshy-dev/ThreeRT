@@ -97,13 +97,16 @@ test("GPU attributes can feed both placement and shading without per-particle ho
   p.dispose();
 });
 
-test("a gather from another invocation and an arbitrary screen-space vertex fail with the input slot",()=>{
+test("a particle has its color from any element of a buffer, its place only from its own, and no screen-space vertex",()=>{
   const m=new T.SpriteNodeMaterial();
   const o=new T.Sprite(m);
-  m.colorNode=instancedArray(8,"vec4").element(instanceIndex.add(1));
+  const other=instancedArray(8,"vec4").element(instanceIndex.add(1));
+  m.colorNode=other;
+  assert.equal(ok(compileParticles(o,m)).program.storage?.length,1);
+  m.positionNode=other.xyz;
   const bad=compileParticles(o,m);
-  assert.ok("reason" in bad && bad.slot==="colorNode" && bad.needs?.some(n=>n.includes("storage")));
-  m.colorNode=null;
+  assert.ok("reason" in bad && bad.slot==="positionNode" && bad.needs?.some(n=>n.includes("storage")));
+  m.colorNode=m.positionNode=null;
   m.vertexNode=vec4(screenUV,0,1);
   assert.deepEqual(compileParticles(o,m),{reason:"effect-input",slot:"vertexNode",needs:[]});
   m.vertexNode=billboarding({horizontalRotation:true});

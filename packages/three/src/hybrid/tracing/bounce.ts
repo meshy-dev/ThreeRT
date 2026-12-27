@@ -100,6 +100,10 @@ function mapChannels(m: Surface) {
 // A secondary ray may estimate a surface footprint for shading. The same
 // estimate cannot safely decide whether a ray passes through a cutout,
 // which only gets the levels of its textures from it, like in the view.
+/** The buffers that a program reads now. An application can put another one into a node or a geometry. */
+const buffersOf = (fn: TSLMaterial, geometry: THREE.BufferGeometry) => (fn.storage ?? []).map(({ node, attribute }) =>
+  (attribute ? geometry.getAttribute(attribute) : node.value) as THREE.BufferAttribute);
+
 function hitOptions(m:Surface, visibilityOnly:boolean) {
   const opaque = !hasCutout(m) && !m.transparent && !m.maskNode && !m.maskShadowNode &&
     !m.opacityNode && !m.alphaToCoverage && m.blending !== THREE.CustomBlending;
@@ -185,6 +189,8 @@ export class BounceMaterials {
   private nextRecord = 0;
   private readonly storage: THREE.BufferAttribute[] = [];
   private readonly bindings: GPUBuffer[] = [];
+  /** How many buffers of materials all shaders can have next to at most eight tables here and three of the passes. */
+  private readonly buffers: number;
   private nextProperty = 0;
   private readonly frame: NodeMaterialFrame;
   private readonly reflection: ReturnType<typeof reflectionWGSL>;
@@ -225,6 +231,7 @@ export class BounceMaterials {
     }
     this.renderer = renderer;
     this.float32Filterable = device.features?.has("float32-filterable");
+    this.buffers = Math.max(4, device.limits.maxStorageBuffersPerShaderStage - 11);
     this.functions = new SurfacePrograms(previous?.functions);
     this.visibilityOnly = previous?.visibilityOnly ?? visibilityOnly;
     this.lightWriter = previous?.lightWriter ?? new LightWriter();
@@ -417,6 +424,7 @@ export class BounceMaterials {
       const fn = particles.plan.program;
       if (!fn.hybridSurface || this.functions.refused.has(fn.name)) return "effect-input";
       if (fn.textures.some(t => !this.textures.add(t))) return "alpha-map";
+      if (buffersOf(fn, geometry).some(b => this.words(b) < 0)) return "effect-input";
     } else if (nodeCoverage(m) || discards) {
       const fn = (program ?? this.compileMaterial(m,geometry,count,object)).fn;
       if (!fn) return "custom-alpha";
@@ -425,6 +433,7 @@ export class BounceMaterials {
       if (!this.coveragePrograms.has(fn)) {
         if (missingCoverage(fn)) return "custom-alpha";
         if (fn.textures.some(t => !this.textures.add(t))) return "alpha-map";
+        if (buffersOf(fn, geometry).some(b => this.words(b) < 0)) return "custom-alpha";
         this.coveragePrograms.add(fn);
       }
     }
@@ -506,20 +515,21 @@ export class BounceMaterials {
 
   // The common layout is unchanged. Only a surface with additional
   // textures or storage nodes needs a row of indirect resource IDs.
-  private resources(props:Float32Array, maps:number[], buffers:THREE.BufferAttribute[] = []) {
+  private resources(props:Float32Array, maps:number[], buffers:number[]) {
     if (maps.length<=8 && !buffers.length) return props.set(maps,32);
     props.set(maps.slice(0,8),32);
     const extra=this.overflow;
     extra.fill(0,0,32);
     extra.set(maps.slice(8));
-    for (let k=0;k<buffers.length;k++) {
-      const source=buffers[k]!;
-      let id=this.storage.indexOf(source);
-      if (id<0) id=this.storage.push(source)-1;
-      extra[8+k]=id;
-    }
+    extra.set(buffers,8);
     props[103]=this.nextProperty;
     this.materials.set(this.nextProperty++,extra);
+  }
+
+  /** The number of a buffer in the shaders, or -1 if there is no room for another. */
+  private words(source: THREE.BufferAttribute) {
+    const id=this.storage.indexOf(source);
+    return id>=0 || this.storage.length>=this.buffers ? id : this.storage.push(source)-1;
   }
 
   private allocInfo(entry: Program, uvMask: number) {
@@ -554,20 +564,22 @@ export class BounceMaterials {
     this.frame.material = mat;
     this.frame.object = particles?.plan.object ?? object;
     try {
+      const buffers = buffersOf(fn, geometry), words = buffers.map(b => this.words(b));
       const maps = fn.textures.map(t => this.textures.add(t));
-      const mask = maps.reduce((bits, slot, i) => slot ? bits : bits | (1 << i), 0);
+      const mask = [...maps, ...words.map(id => id + 1)].reduce((bits, slot, i) => slot ? bits : bits | (1 << i), 0);
       if (mask) {
-        // A temporarily missing probe or a full texture table should only
-        // drop slots using that texture. Retry the full program next frame.
+        // A temporarily missing probe, a full texture table or too many
+        // buffers should only drop slots using them. Retry the full program next frame.
         if (entry.reduced?.mask !== mask) {
-          const unavailable = new Set(fn.textures.filter((_, i) => !maps[i]));
-          entry.reduced = { mask, fn: compileNodeMaterial(mat, { hybrid: { unavailable, float32Filterable: this.float32Filterable, ...hitOptions(mat,this.visibilityOnly), attribute: resolver(geometry,drawInstances(object),entry.reads), mesh: trait => hasTrait(object, trait) } }) }
+          const unavailable = new Set([...fn.textures.filter((_, i) => !maps[i]), ...buffers.filter((_, i) => words[i]! < 0)]);
+          const context = particles?.plan.context ?? { hybrid: { float32Filterable: this.float32Filterable, ...hitOptions(mat,this.visibilityOnly), attribute: resolver(geometry,drawInstances(object),entry.reads), mesh: trait => hasTrait(object, trait) } };
+          entry.reduced = { mask, fn: compileNodeMaterial(mat, { ...context, hybrid: { ...context.hybrid, unavailable } }) };
         }
         fn = entry.reduced.fn.hybridSurface && !this.functions.refused.has(entry.reduced.fn.name) ? entry.reduced.fn : undefined;
       }
       if (fn) {
         this.parameters(props,fn.params(this.frame));
-        this.resources(props,mask ? fn.textures.map(t => this.textures.add(t)) : maps,fn.storage);
+        this.resources(props,mask ? fn.textures.map(t => this.textures.add(t)) : maps,mask ? buffersOf(fn, geometry).map(b => this.words(b)) : words);
       }
       return fn;
     } catch (error) {

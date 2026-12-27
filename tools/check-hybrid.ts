@@ -1167,6 +1167,10 @@ if (!log.includes("hardware ray queries: true")) {
   for (const name of ["read","texel","offset","gradient","nested","layout","volume","cube","vertices","gathered"]) {
     equivalent("wgsl-"+name,"wgsl-"+name+"-direct");
   }
+  await runFixture("storage-buffers",/storage buffer checks passed/);
+  for (const name of ["writable","nested","members","frames","matrices","columns","loop","eight","instances","swapped","particles"]) {
+    equivalent("stored-"+name,"stored-"+name+"-plain");
+  }
   await runFixture("texture-levels", /texture level checks passed/);
   // On the left the camera sees a panel, on the right a mirror shows one like it. A quarter of a level is the least step.
   for (const name of ["far", "far-perspective", "far-nearest", "far-nearest-perspective", "seam", "seam-perspective", "seam-mirrored",

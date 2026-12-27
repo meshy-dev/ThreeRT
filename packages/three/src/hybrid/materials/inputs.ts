@@ -4,18 +4,17 @@ import { physicalSurface, physicalTypes } from "./physical.ts";
 import { footprintWGSL } from "./footprint.ts";
 
 // Read the actual WebGPU storage bindings, including changes made by
-// renderer.compute(). Three pads vec3 storage attributes to a vec4 stride.
+// renderer.compute(). The program knows the memory layout of an element.
 export function storageWGSL(count:number) {
   const indices=Array.from({length:count},(_,i)=>i);
   return /* wgsl */ `
 ${indices.map(i=>`@group(0) var<storage,read> rtWords${i}: array<u32>;`).join("\n")}
-fn rtStorage(m: Material, k: u32, index: u32, size: u32) -> vec4u {
+fn rtStorage(m: Material, k: u32, index: u32, stride: u32, offset: u32, size: u32) -> vec4u {
   var value = vec4u(0);
-  ${count ? `let stride = select(size,4u,size==3u);
-  switch u32(properties[u32(m.spill.w)].mp[2][k]) {
+  ${count ? `switch u32(properties[u32(m.spill.w)].mp[2u+(k>>2u)][k&3u]) {
     ${indices.map(i=>`case ${i}u: {
       if (index < arrayLength(&rtWords${i}) / stride) {
-        for (var j=0u; j<size; j++) { value[j]=rtWords${i}[index*stride+j]; }
+        for (var j=0u; j<size; j++) { value[j]=rtWords${i}[index*stride+offset+j]; }
       }
     }`).join("\n")}
     default: {}
