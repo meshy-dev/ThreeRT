@@ -707,9 +707,10 @@ export class BounceMaterials {
         row[12] = -Math.max(0,this.textures.add(mat.map));
       }
     }
+    if (fn?.ownColor) row.fill(1, unlit ? 4 : 0, unlit ? 7 : 3);
     if (customBlend !== undefined) row[18] = customBlend;
     row[23] = spatial;
-    if (fn && (coverage || particles)) row[23] |= 1;
+    if (fn && (coverage || particles || (fn.ownColor && (mat.transparent || customBlend !== undefined)))) row[23] |= 1;
     if (fn?.used.includes("maskShadowNode")) row[23] |= 8;
     if (fn?.used.includes("castShadowNode")) {
       row[23] |= 32;
@@ -1075,10 +1076,10 @@ export class BounceMaterials {
     const { functions, physicalFlags } = this;
     // Programs ask by themselves what a pixel covers of uv1 to uv3. (Some may belong to meshes out of view.)
     const code = Array.from(functions.programs).flatMap(fn => [fn.code, fn.helpers, fn.afterLighting, fn.directLighting]).join("\n");
-    const sides = this.channels || code.includes("attributePixel(");
+    const sides = this.channels || code.includes("attributePixel("), tints = /\brayTint\b/.test(code);
     const tables = tablesWGSL(code, textures.bindings, !!textures.packed, textures.cubes, textures.own, !!corners.bytes, groups, !!attributes.bytes, this.channels, sides, this.fades);
     const inputs = (programs: { helpers: string }[]) => storageWGSL(this.storage.length) + inputsWGSL(
-      programs.map(fn => fn.helpers).join("\n"), !!corners.bytes, physicalFlags, !!attributes.bytes, this.particles, this.mapFlags, this.fades, this.channels, sides);
+      programs.map(fn => fn.helpers).join("\n"), !!corners.bytes, physicalFlags, !!attributes.bytes, this.particles, this.mapFlags, this.fades, this.channels, sides, tints);
     const masked = Array.from(functions.programs).filter(fn => this.coverageSlots.has(fn.slot));
     const custom = this.coverageSlots.size > 0;
     // Tinted shadows consume RGB too. The visibility-only entry has no

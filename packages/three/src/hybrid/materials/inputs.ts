@@ -37,7 +37,7 @@ export function surfaceMapMask(row: Float32Array, props: Float32Array) {
 
 export const inputsWGSL = (
   helpers: string, uv: boolean, physicalFlags: number, extra: boolean, particles: boolean, maps: number, fades = false,
-  channels = false, sides = channels
+  channels = false, sides = channels, tints = false
 ) => /* wgsl */ `
 @group(0) var<storage, read> triangles: array<vec4u>;
 
@@ -76,10 +76,12 @@ var<private> rayModel: mat4x3f;
 var<private> rayFront: bool;
 var<private> rayInverse: mat4x3f;
 // The mesh's own normal between the vertices, before it is turned to the ray (unpack() has it 511 long).
-var<private> rayNormal: vec3f;
+var<private> rayNormal: vec3f;${tints ? `
+// The color of the instance or the object of a batch, with its opacity.
+var<private> rayTint: vec4f;` : ""}
 // Decals and coverage read other surfaces in between.
-struct HitState { model: mat4x3f, inverse: mat4x3f, normal: vec3f, front: bool, pixel: mat2x3f, uv: mat2x2f${sides ? ", sides: mat2x3f, face: vec3f" : ""} }
-fn hitState() -> HitState { return HitState(rayModel,rayInverse,rayNormal,rayFront,rayPixel,uvPixel${sides ? ",uvSides,uvNormal" : ""}); }
+struct HitState { model: mat4x3f, inverse: mat4x3f, normal: vec3f, front: bool, pixel: mat2x3f, uv: mat2x2f${sides ? ", sides: mat2x3f, face: vec3f" : ""}${tints ? ", tint: vec4f" : ""} }
+fn hitState() -> HitState { return HitState(rayModel,rayInverse,rayNormal,rayFront,rayPixel,uvPixel${sides ? ",uvSides,uvNormal" : ""}${tints ? ",rayTint" : ""}); }
 fn restoreHit(s: HitState) {
   rayModel = s.model;
   rayInverse = s.inverse;
@@ -88,7 +90,8 @@ fn restoreHit(s: HitState) {
   rayPixel = s.pixel;
   uvPixel = s.uv;${sides ? `
   uvSides = s.sides;
-  uvNormal = s.face;` : ""}
+  uvNormal = s.face;` : ""}${tints ? `
+  rayTint = s.tint;` : ""}
 }
 fn object_local_position(i: MatIn) -> vec3f { return rayInverse * vec4f(i.wp,1); }
 fn object_local_normal(i: MatIn) -> vec3f { return rayNormal / 511.0; }
@@ -187,7 +190,9 @@ fn readSurface(hit: ResolvedHit, b: vec2f, p: vec3f, d: vec3f, depth: u32) -> Sh
   uvSides = mat2x3f(rayInverse*vec4f(rayPixel[0] - way*dot(ng,rayPixel[0]),0), rayInverse*vec4f(rayPixel[1] - way*dot(ng,rayPixel[1]),0));
   uvNormal = normalize(unpack(tri.w));
   uvSize = -1.0;` : ""}
-  i.custom = vec4f(1);
+  i.custom = vec4f(1);${tints ? `
+  // The colors of the vertices come on top of it below.
+  rayTint = vec4f(select(row.albedo.xyz, row.emission.xyz, row.geometry.w > 0.5), ${fades ? "instanceOpacity(row)" : "1.0"});` : ""}
   ${uv ? `
   let textured = row.optics.x >= 0.0;
   var corner = u32(select(-1.0-row.optics.x, row.optics.x, textured)) +

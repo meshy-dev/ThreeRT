@@ -2,7 +2,7 @@ import { surfaceLayout } from "../src/hybrid/view/gbuffer.ts";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import * as T from "three/webgpu";
-import { batchIndirectIndex, float, positionLocal, uniform } from "three/tsl";
+import { batchColor, batchIndirectIndex, float, positionLocal, uniform } from "three/tsl";
 import { RayUpdates } from "../../../webgpu/js/ray-updates.ts";
 import { BounceMaterials } from "../src/hybrid/tracing/bounce.ts";
 import { DeformationPass } from "../src/hybrid/scene/deform.ts";
@@ -1871,6 +1871,27 @@ test("a batch with a material for each group is left to the camera", () => {
   batch.material = plain;
   batch.geometry.clearGroups();
   assert.equal(f.frame().instances, 4);
+});
+
+test("the opacity of an object goes along to a program that reads it, on an opaque batch too", () => {
+  const f = fixture(), { batch } = batchOf(f), material = new T.MeshStandardNodeMaterial({ color: 0x336699 });
+  const alphas: (number | undefined)[] = [], colors: number[][] = [], { add } = f.hits;
+  f.hits.add = (...args) => {
+    colors.push([...args[0].subarray(0, 3)]);
+    alphas.push((args[2] as T.InstancedBufferAttribute & { alphas?: number[] } | undefined)?.alphas?.[args[3]!]);
+    return add.apply(f.hits, args);
+  };
+  batch.setColorAt(1, new T.Vector4(1, 0, 0, 0.25));
+  batch.material = material;
+  const own = material.color.toArray().map(Math.fround);
+  f.frame();
+  assert.deepEqual([f.hits.fades, alphas[1], colors[1]], [false, 1, own]);
+  // The program has the color of the material, so that of the object stands alone.
+  material.emissiveNode = batchColor.rgb.mul(batchColor.a);
+  material.needsUpdate = true;
+  colors.length = alphas.length = 0;
+  f.frame();
+  assert.deepEqual([f.hits.fades, alphas[1], colors[1]], [true, 0.25, [1, 1, 1]]);
 });
 
 /** A batch with a program, and the objects that the rays have of it. */

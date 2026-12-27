@@ -94,6 +94,7 @@ export class HitBuilder extends Builder {
     particleDepth: false,
     litOutput: false,
     viewNormal: false,
+    tint: false,
   };
   bindingsUsed?: BindingReads;
   private readsField = false;
@@ -537,8 +538,8 @@ export class HitBuilder extends Builder {
     const column = !this.carries && a?.size === 2 && /^uv[1-3]$/.test(name) && this.column(name);
     if (column) return sides(`attributePixel(hit,${column.index}u)`);
   }
-  /** Whether the hit is on a mesh with a matrix of each instance, or with a pose. */
-  has(trait: "instances" | "pose") {
+  /** Whether the hit is on a mesh with a pose, or with a matrix or a color of each instance or object of a batch. */
+  has(trait: "instances" | "pose" | "instanceColor" | "batchColor") {
     return this.kind === "hit" && !this.carries && !!this.hybrid?.mesh?.(trait);
   }
   /** An attribute as the geometry has it, where the triangles that rays meet have another value of it. */

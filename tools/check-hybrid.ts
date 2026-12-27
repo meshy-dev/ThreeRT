@@ -776,6 +776,7 @@ if (!log.includes("hardware ray queries: true")) {
   for (const step of ["first", "moved", "rested", "turned", "grown", "left", "faded", "quiet", "aside"]) {
     equivalent(`effects-shared-${step}`, `effects-apart-${step}`);
   }
+  await runFixture("object-color", /object color checks passed/);
   await runFixture("single-sprites", /single sprite checks passed/);
   for (const step of ["first", "moved", "fewer", "more", "turned", "quiet"]) {
     equivalent(`sprites-joined-${step}`, `sprites-alone-${step}`);

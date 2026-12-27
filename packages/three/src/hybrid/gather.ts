@@ -918,7 +918,9 @@ export class SceneDraws {
     // Each object of a batch has the section of its shape.
     const sections = preview || batched ? undefined : sectionPacket(source, parts, mixedGlass, previous);
     if (sections && sections !== previous) this.sections.set(owner, sections);
-    const fades = !!batched?.tinted && (layers || glass || masked);
+    // It also matters to a program that reads it (`batchColor`).
+    const fades = !!batched?.tinted && (layers || glass || masked ||
+      !!hits.compileMaterial(parts[0].traced as Surface, o.geometry, drawInstances(o), o).fn?.inputs.tint);
     if (batched && !preview) {
       batched.place(parts[0], mixedGlass, fades);
       if (apart || (parts[0].traced as Surface).castShadowPositionNode) batched.arrange();
