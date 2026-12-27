@@ -942,7 +942,7 @@ if (!log.includes("hardware ray queries: true")) {
   await runFixture("skin-motion",/skin motion checks passed/);
   for (let i=0;i<3;i++) equivalent("skin-mirror"+i,"skin-baked"+i);
   compare("skin-mirror0","skin-mirror1");
-  if (log.includes("(Vulkan)")) {
+  {
     const vertex = join(out, "test/vertex-refit.js");
     await build({
       entryPoints: [join(root, "webgpu/sample/vertex-refit-test.ts")],

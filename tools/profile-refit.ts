@@ -84,7 +84,8 @@ for(const count of counts) {
         assert.equal(result.status,0,log.slice(-2000));
         assert.doesNotMatch(log,/uncaptured|device lost|validation error|\[error\]/i);
         const match=log.match(/\[hybrid\] (.+), hardware ray queries: true/);
-        assert.ok(match && match[1].includes("Vulkan"),"A Vulkan ray query adapter is required");
+        assert.ok(match,"A ray query adapter is required");
+        assert.ok(kind!=="gpu-profile" || match[1].includes("Vulkan"),"Only Vulkan times the levels apart: --profiles bench,cpu-profile");
         adapter ||= match[1];
         assert.equal(adapter,match[1]);
         const samples:Frame[]=JSON.parse(log.match(/\[log\] refit (\[.*\])/)![1]);

@@ -1269,7 +1269,7 @@ impl Gpu {
             // A mesh that does not deform is built once, traced fast, and compacted when it is built (below): a build
             // allocates a structure's worst case. Deforming meshes (posed skinned models', particle systems') are
             // left uncompacted. Only a model's fixed-topology pose can be refitted.
-            let policy = UpdatePolicy::for_device(d);
+            let policy = UpdatePolicy::from_env();
             let posed: std::collections::HashSet<u32> = scene.retained.skinned.iter()
                 .filter(|job| job.function.is_none()).map(|job| job.mesh).collect();
             let compacting = std::env::var("THREERT_BLAS_COMPACT").map(|v| v != "0").unwrap_or(true);

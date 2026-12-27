@@ -92,7 +92,7 @@ pub struct Scene {
 
 impl Scene {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
-        let policy = UpdatePolicy::for_device(device);
+        let policy = UpdatePolicy::from_env();
         Self {
             policy,
             monitor: (policy != UpdatePolicy::Rebuild
