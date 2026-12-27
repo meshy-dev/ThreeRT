@@ -88,6 +88,7 @@ export function normalize(v: ArrayLike<number>): Vec3 {
   const l = Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) || 1;
   return [v[0] / l, v[1] / l, v[2] / l];
 }
+const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const cross = (a: Vec3, b: Vec3): Vec3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 
 /** The rotation from asset space to a frame whose y axis is `up`. The identity when up is already +y. */
@@ -850,45 +851,57 @@ function settle(body: Body, limb: Limb, toBody: number[]) {
     group[v] = match ?? v;
     if (match === undefined) { if (same) same.push(v); else first.set(point[v], [v]); }
   }
-  const sum = new Float64Array(position.length);
-  for (let t = 0; t < part.index.length; t += 3) {
-    const [a, b, c] = [part.index[t], part.index[t + 1], part.index[t + 2]];
-    addFaceNormal(position, sum, a * 3, b * 3, c * 3, group[a] * 3, group[b] * 3, group[c] * 3);
-  }
+  const [was, now] = [part.position, position].map(p => {
+    const sum = new Float64Array(p.length);
+    for (let t = 0; t < part.index.length; t += 3) {
+      const [a, b, c] = [part.index[t], part.index[t + 1], part.index[t + 2]];
+      addFaceNormal(p, sum, a * 3, b * 3, c * 3, group[a] * 3, group[b] * 3, group[c] * 3);
+    }
+    return sum;
+  });
   const normal = new Float32Array(position.length);
-  for (let v = 0; v < point.length; v++) {
-    const g = group[v] * 3, empty = !(sum[g] || sum[g + 1] || sum[g + 2]);
-    normal.set(empty ? part.normal.subarray(v * 3, v * 3 + 3) : normalize([sum[g], sum[g + 1], sum[g + 2]]), v * 3);
-  }
+  for (let v = 0; v < point.length; v++) normal.set(turned(at(part.normal, v), at(was, group[v]), at(now, group[v])), v * 3);
+  if (part.tangent) part.tangent = tangents(part, position, normal);
   part.position = position;
   part.normal = normal;
-  if (part.tangent) part.tangent = tangents(part);
 }
 
-/** Tangents from the texture coordinates (Lengyel, "Computing Tangent Space Basis Vectors for an Arbitrary Mesh", 2001). */
-function tangents(part: Part): Float32Array {
-  const { position: p, normal: n, index } = part;
-  const old = part.tangent!, uv = part.rest.find(a => a.name === "TEXCOORD_0")?.array;
-  const sum = new Float64Array(p.length);
-  if (uv) for (let t = 0; t < index.length; t += 3) {
-    const [a, b, c] = [index[t], index[t + 1], index[t + 2]];
-    const s1 = uv[b * 2] - uv[a * 2], s2 = uv[c * 2] - uv[a * 2], t1 = uv[b * 2 + 1] - uv[a * 2 + 1], t2 = uv[c * 2 + 1] - uv[a * 2 + 1];
-    const det = s1 * t2 - s2 * t1;
-    if (!det) continue;
-    for (let k = 0; k < 3; k++) {
-      const x = ((p[b * 3 + k] - p[a * 3 + k]) * t2 - (p[c * 3 + k] - p[a * 3 + k]) * t1) / det;
-      sum[a * 3 + k] += x; sum[b * 3 + k] += x; sum[c * 3 + k] += x;
+const at = (a: ArrayLike<number>, v: number, size = 3): Vec3 => [a[v * size], a[v * size + 1], a[v * size + 2]];
+/** `old` turned as far as the surface under it has turned. So a file keeps the shading that its maker gave it, which is often not the plain one of its faces. */
+function turned(old: Vec3, was: Vec3, now: Vec3): Vec3 {
+  const a = normalize(was), b = normalize(now), c = dot(a, b);
+  if (!dot(b, b) || c > 1 - 1e-7 && dot(old, old)) return old;
+  if (!dot(a, a) || !dot(old, old) || c < 1e-6 - 1) return b;
+  const axis = cross(a, b), side = cross(axis, old), on = cross(axis, side);
+  return normalize(old.map((x, k) => x + side[k] + on[k] / (1 + c)));
+}
+
+/** Tangents turned with the texture coordinates on the surface (Lengyel, "Computing Tangent Space Basis Vectors for an Arbitrary Mesh", 2001). */
+function tangents(part: Part, position: Float32Array, n: Float32Array): Float32Array {
+  const { index } = part, old = part.tangent!, uv = part.rest.find(a => a.name === "TEXCOORD_0")?.array;
+  const [was, now] = [part.position, position].map(p => {
+    const sum = new Float64Array(p.length);
+    if (uv) for (let t = 0; t < index.length; t += 3) {
+      const [a, b, c] = [index[t], index[t + 1], index[t + 2]];
+      const s1 = uv[b * 2] - uv[a * 2], s2 = uv[c * 2] - uv[a * 2], t1 = uv[b * 2 + 1] - uv[a * 2 + 1], t2 = uv[c * 2 + 1] - uv[a * 2 + 1];
+      const det = s1 * t2 - s2 * t1;
+      if (!det) continue;
+      for (let k = 0; k < 3; k++) {
+        const x = ((p[b * 3 + k] - p[a * 3 + k]) * t2 - (p[c * 3 + k] - p[a * 3 + k]) * t1) / det;
+        sum[a * 3 + k] += x; sum[b * 3 + k] += x; sum[c * 3 + k] += x;
+      }
     }
-  }
-  const out = new Float32Array(old.length);
-  for (let v = 0; v < p.length / 3; v++) {
-    const i = v * 3, has = sum[i] || sum[i + 1] || sum[i + 2];
+    return sum;
+  });
+  const out = old.slice();
+  for (let v = 0; v < n.length / 3; v++) {
+    const i = v * 3, had = at(old, v, 4), way = turned(had, at(was, v), at(now, v));
+    if (way === had && [0, 1, 2].every(k => n[i + k] === part.normal[i + k])) continue;
     const flat = ([x, y, z]: Vec3): Vec3 => { const d = x * n[i] + y * n[i + 1] + z * n[i + 2]; return [x - n[i] * d, y - n[i + 1] * d, z - n[i + 2] * d]; };
-    let to = flat(normalize(has ? [sum[i], sum[i + 1], sum[i + 2]] : [old[v * 4], old[v * 4 + 1], old[v * 4 + 2]]));
+    let to = flat(way);
     // What is left of one along the normal is rounding. Any direction at a right angle does better than none.
     if (to[0] * to[0] + to[1] * to[1] + to[2] * to[2] < 1e-6) to = flat(Math.abs(n[i]) < 0.8 ? [1, 0, 0] : [0, 0, 1]);
     out.set(normalize(to), v * 4);
-    out[v * 4 + 3] = old[v * 4 + 3];
   }
   return out;
 }

@@ -7,6 +7,23 @@ import { Body, covering, loadModel, normalize, saveModel, turn, type Model, type
 import { applyPlan, evaluate, PlanError, type Place, type Plan } from "../asset/plan.ts";
 import { bytesOf, click, NAMES, partsOf, raw, run } from "./samples.ts";
 
+test("an edit turns a file's own shading with the surface and doesn't make it anew", () => {
+  // The normals of the lantern are up to 36 degrees from the plain ones of its faces.
+  const before = loadModel(bytesOf("lantern"));
+  for (const p of before.parts) p.tangent = Float32Array.from({ length: p.normal.length / 3 * 4 }, (_, i) => i % 4 === 3 ? -1 : normalize([p.normal[(i >> 2) * 3 + 1], -p.normal[(i >> 2) * 3], 1e-3])[i % 4]);
+  const grown = (step: Record<string, number>) => evaluate(before, applyPlan([], { add: [{ op: "scale", ...step }] }, partsOf(before), {})).model.parts;
+  for (const [i, p] of grown({ size: 2 }).entries()) {
+    assert.deepEqual(p.normal, before.parts[i].normal);
+    assert.deepEqual(p.tangent, before.parts[i].tangent);
+  }
+  let far = 1;
+  for (const [i, p] of grown({ height: 1.5 }).entries()) for (let v = 0; v < p.normal.length; v += 3) {
+    const [x, y, z] = before.parts[i].normal.subarray(v), right = normalize([x, y / 1.5, z]);
+    far = Math.min(far, p.normal[v] * right[0] + p.normal[v + 1] * right[1] + p.normal[v + 2] * right[2]);
+  }
+  assert.ok(far > 0.95, `${far}`);
+});
+
 test("an edited file keeps everything the edit does not mention", () => {
   const jobs: [string, Plan, string[]][] = [
     // The post stands on the base with a ring of points that both share. They stay joined, so no gap opens.
