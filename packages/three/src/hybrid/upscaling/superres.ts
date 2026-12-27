@@ -156,7 +156,7 @@ fn thin(p: vec2i, last: vec2i) -> f32 {
   let gap = max(near * expected - oldFar, oldNear - far * expected) / max(near * expected, 1e-4);
   let hidden = smoothstep(0.02, 0.08, gap);
   if (view.hasPast == 0.0 || any(place < vec2f(0.0)) || any(place > vec2f(1.0))) { held = 0.0; }
-  // What came into sight stays without a history for one frame more.
+  // What came into sight starts over. The end below zero makes it do so when a part of its history is in sight.
   held = mix(held, min(held, -FRAME), hidden);
   held = select(0.0, held, held > 0.015);
   let speed = speedOf(motion);
