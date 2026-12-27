@@ -155,17 +155,12 @@ export interface Result { model: Model; warnings: { step: string; message: strin
 /** Runs a list of steps. The same steps and source give the same mesh in every process. */
 export function evaluate(source: Model, steps: Step[]): Result {
   const warnings: Result["warnings"] = [], body = new Body(source);
-  if (!steps.length) return { model: source, warnings };
   for (const s of steps) {
-    body.orient(s.up);
+    const parts = body.partsOf(s.part), warn = (message: string) => { warnings.push({ step: s.id, message }); };
     // The file may have been exported again since the step was made.
-    if (!body.limbsOf(s.part).length) {
-      warnings.push({ step: s.id, message: `the file has ${s.part ? "no part " + s.part : "no parts"} any more, so this step changed nothing` });
-      continue;
-    }
-    const join = s.op === "scale" && body.release(body.limbsOf(s.part));
-    OPERATIONS[s.op].run({ body, target: s, n: name => s.values[name] as number, s: name => String(s.values[name]), warn: message => warnings.push({ step: s.id, message }) });
-    if (join) join();
+    if (!parts.length) { warn(`the file has ${s.part ? "no part " + s.part : "no parts"} any more, so this step changed nothing`); continue; }
+    body.orient(s.up);
+    OPERATIONS[s.op].run({ body, target: s, parts, n: name => s.values[name] as number, s: name => String(s.values[name]), warn });
   }
   return { model: body.finish(source), warnings };
 }

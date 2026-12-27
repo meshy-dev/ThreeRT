@@ -243,6 +243,16 @@ test("what could not be read again is never saved", () => {
   assert.equal(readFileSync(s.file(rock), "utf8"), was);
 });
 
+test("an edit that makes something larger than a file can say is refused", () => {
+  const s = new Drafts(project()), add = Array.from({ length: 30 }, () => ({ op: "scale", size: 5, height: 5, width: 5 }));
+  // The sprout has a skeleton, and its size is in a node.
+  for (const key of [rock, "assets/sprout.glb"]) {
+    assert.throws(() => s.apply(key, { add }), /A part gets too large for a file|would break the surface of Sprout/);
+    assert.throws(() => s.apply(key, { add: add.slice(0, 28) }), /The edit would break the surface of (Rock|Sprout)/);
+    assert.equal(s.apply(key, { add: add.slice(0, 5) }).version, 1);
+  }
+});
+
 test("git never takes a draft, whatever the project's own rules say", () => {
   const dir = project(), s = new Drafts(dir), git = (...args: string[]) => execFileSync("git", ["-c", "core.excludesFile=", ...args], { cwd: dir, encoding: "utf8" });
   s.apply(rock, WET, { dry: true }); s.get(rock); s.edited();

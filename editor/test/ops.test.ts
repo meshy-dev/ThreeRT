@@ -19,7 +19,7 @@ for (const [op, { params }] of Object.entries(OPERATIONS)) test(`${op} works on 
     assert.deepEqual(warnings.filter(w => !/the animation may bend/.test(w.message)), [], what);
     assert.ok(!same(after, before), what + " changed nothing");
     for (const [i, p] of after.parts.entries()) {
-      for (const list of [p.position, p.normal, p.color ?? [], p.toAsset]) for (const v of list) if (!Number.isFinite(v)) assert.fail(what + " made a number that is none");
+      for (const list of [p.position, p.normal!, p.color ?? [], p.toAsset]) for (const v of list) if (!Number.isFinite(v)) assert.fail(what + " made a number that is none");
       for (const v of [...p.look.color, ...p.color ?? []]) if (v < 0 || v > 1) assert.fail(what + ": a colour out of range");
       if (op === "scale") assert.deepEqual(together(after, i), together(before, i), what + " tore the surface");
     }

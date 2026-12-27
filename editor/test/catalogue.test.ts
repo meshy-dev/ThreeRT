@@ -9,11 +9,7 @@ import { OPERATIONS } from "../asset/ops.ts";
 OPERATIONS.hover = {
   doc: "Lifts a part off what is under it.", says: "let it float",
   params: { gap: { kind: "number", unit: "metres", min: 0, max: 3, default: 0.5, doc: "how far" }, light: { kind: "color", default: "#000000", doc: "what shines below" } },
-  run({ body, target, n }) {
-    const mask = body.mask(target.part);
-    for (let i = 0; i < body.count; i++) if (mask[i]) body.p[i * 3 + 1] += n("gap");
-    body.touch(mask);
-  },
+  run({ body, parts, n }) { body.scaled(parts, [1, 1, 1], [0, n("gap"), 0]); },
 };
 const { parseArgs } = await import("../../cli/threert.ts"), { edit } = await import("../tool/command.ts"), { Drafts } = await import("../asset/draft.ts");
 const dir = mkdtempSync(join(tmpdir(), "edit-catalogue-"));

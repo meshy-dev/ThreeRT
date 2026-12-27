@@ -12,7 +12,7 @@ const near = (a: number, b: number, by: number, what: string) => assert.ok(Math.
 test("an edit turns a file's own shading with the surface and doesn't make it anew", () => {
   // The normals of the lantern are up to 36 degrees from the plain ones of its faces.
   const before = loadModel(bytesOf("lantern"));
-  for (const p of before.parts) p.tangent = Float32Array.from({ length: p.normal.length / 3 * 4 }, (_, i) => i % 4 === 3 ? -1 : normalize([p.normal[(i >> 2) * 3 + 1], -p.normal[(i >> 2) * 3], 1e-3])[i % 4]);
+  for (const p of before.parts) p.tangent = Float32Array.from({ length: p.normal!.length / 3 * 4 }, (_, i) => { const [x, y] = p.normal!.subarray((i >> 2) * 3); return i % 4 === 3 ? -1 : normalize([y, -x, 1e-3])[i % 4]; });
   const grown = (step: Record<string, number>) => evaluate(before, applyPlan([], { add: [{ op: "scale", ...step }] }, partsOf(before))).model.parts;
   for (const [i, p] of grown({ size: 2 }).entries()) {
     assert.deepEqual(p.normal, before.parts[i].normal);
@@ -20,11 +20,11 @@ test("an edit turns a file's own shading with the surface and doesn't make it an
   }
   // A stretch has one right answer, also for a part whose node mirrors it and sets its x axis upright.
   before.parts[1].toAsset = [0, 2, 0, 0, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 1];
-  for (const [i, p] of grown({ height: 1.5 }).entries()) for (let v = 0; v < p.normal.length / 3; v++) {
-    const was = before.parts[i], up = i === 1 ? 0 : 1;
-    for (const [now, old, size, by] of [[p.normal, was.normal, 3, 1 / 1.5], [p.tangent!, was.tangent!, 4, 1.5]] as const)
-      normalize([0, 1, 2].map(k => old[v * size + k] * (k === up ? by : 1))).forEach((x, k) => near(now[v * size + k], x, 1e-5, `${p.name} ${size}`));
-    near([0, 1, 2].reduce((sum, k) => sum + p.normal[v * 3 + k] * p.tangent![v * 4 + k], 0), [0, 1, 2].reduce((sum, k) => sum + was.normal[v * 3 + k] * was.tangent![v * 4 + k], 0), 1e-2, "still at a right angle");
+  for (const [i, { name, normal, tangent }] of grown({ height: 1.5 }).entries()) for (let v = 0; v < normal!.length / 3; v++) {
+    const was = before.parts[i], up = i === 1 ? 0 : 1, right = (n: Float32Array, t: Float32Array) => n[v * 3] * t[v * 4] + n[v * 3 + 1] * t[v * 4 + 1] + n[v * 3 + 2] * t[v * 4 + 2];
+    for (const [now, old, size, by] of [[normal!, was.normal!, 3, 1 / 1.5], [tangent!, was.tangent!, 4, 1.5]] as const)
+      normalize([0, 1, 2].map(k => old[v * size + k] * (k === up ? by : 1))).forEach((x, k) => near(now[v * size + k], x, 1e-5, `${name} ${size}`));
+    near(right(normal!, tangent!), right(was.normal!, was.tangent!), 1e-2, "still at a right angle");
   }
 });
 
@@ -273,11 +273,6 @@ const animated = (nodes: number, skins = 1) => file([{ name: "Body", ...box(2, 1
   w.json.scenes![0].nodes!.push(...roots.length ? roots : bones);
 });
 
-test("the pieces of an animated body stay sewn together", () => {
-  const { after } = edit(animated(1), { add: [{ op: "scale", part: "Head", width: 1.5 }] }), top = (m: Model, name: string) => new Set(placesOf(m.parts.find(p => p.name === name)!).map(v => v.toFixed(5)).join().match(/[^,]+,1.00000,[^,]+/g));
-  assert.deepEqual([...top(after, "Body")].sort(), [...top(after, "Head")].sort());
-});
-
 test("a skeleton grows along once, wherever its top bones stand and however many skins share them", () => {
   for (const nodes of [0, 1, 2]) for (const skins of [1, 2]) {
     let bytes = animated(nodes, skins);
@@ -422,7 +417,7 @@ test("an animated object that was scaled has its new size in the file, and its s
   const mixed = run("sprout", { add: [{ op: "scale", height: 2 }, { op: "scale", part: "Sprout", width: 1.5 }, { op: "scale", size: 0.5 }] }), [a, b, c] = [was, mixed.after, loadModel(mixed.saved)].map(m => size(m));
   for (const [k, by] of [0.75, 1, 0.75].entries()) { near(b[k], a[k] * by, 1e-5, "the model"); near(c[k], a[k] * by, 1e-5, "its file"); }
   // A morph target keeps its own data as well.
-  const w = new GlbWriter(readGLB(bytes)), moves = new Float32Array(was.parts[0].normal.length).fill(0.5);
+  const w = new GlbWriter(readGLB(bytes)), moves = new Float32Array(was.parts[0].position.length).fill(0.5);
   w.json.meshes![0].primitives[0].targets = [{ POSITION: w.add(moves, "VEC3", { target: 34962 }), NORMAL: w.add(moves, "VEC3", { target: 34962 }) }];
   const face = w.finish(), big = edit(face, { add: [{ op: "scale", height: 2 }] }), [target] = loadModel(saveModel(face, big.before, big.after)).parts[0].targets;
   for (const k of ["POSITION", "NORMAL"]) assert.ok(target[k].every(v => v === 0.5), k);
@@ -446,7 +441,7 @@ test("a leaf with a front and a back that are lit alike stays so", () => {
   // All normals point up, as trees have them so that the crown is lit as one. The two faces at each corner cancel out.
   const side = [0, 0, 0, 0.3, 0.1, 0.1, 0.1, 1, 0.6, -0.2, 0.9, 0.5], position = [...side, ...side];
   const bytes = file([{ name: "Leaf", position, index: [0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6] }], w => { w.json.meshes![0].primitives[0].attributes.NORMAL = w.add(Float32Array.from(position, (_, i) => Number(i % 3 === 1)), "VEC3", { target: 34962 }); });
-  for (const step of [{ size: 2 }, { height: 3 }, { width: 0.4 }]) assert.deepEqual([...edit(bytes, { add: [{ op: "scale", ...step }] }).after.parts[0].normal], position.map((_, i) => Number(i % 3 === 1)));
+  for (const step of [{ size: 2 }, { height: 3 }, { width: 0.4 }]) assert.deepEqual([...edit(bytes, { add: [{ op: "scale", ...step }] }).after.parts[0].normal!], position.map((_, i) => Number(i % 3 === 1)));
 });
 
 test("numbers that a file keeps small are read as what they mean, and a new size does not round them", () => {

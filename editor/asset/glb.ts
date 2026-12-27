@@ -97,10 +97,10 @@ const TYPES = {
   5120: [Int8Array, 127], 5121: [Uint8Array, 255], 5122: [Int16Array, 32767], 5123: [Uint16Array, 65535],
   5125: [Uint32Array, 4294967295], 5126: [Float32Array, 1],
 } as const;
-export type Numbers = Int8Array | Uint8Array | Int16Array | Uint16Array | Uint32Array | Float32Array;
+type Numbers = Int8Array | Uint8Array | Int16Array | Uint16Array | Uint32Array | Float32Array;
 
 /** The accessor's values as stored: tightly packed, not converted. */
-export function readAccessor(glb: Glb, index: number): { array: Numbers; size: number; count: number; normalized: boolean } {
+export function readAccessor(glb: Glb, index: number): { array: Numbers; size: number; normalized: boolean } {
   const a = glb.json.accessors?.[index];
   if (!a) throw new Error(`The file names an accessor ${index} that does not exist`);
   const [Type] = TYPES[a.componentType as keyof typeof TYPES];
@@ -124,7 +124,7 @@ export function readAccessor(glb: Glb, index: number): { array: Numbers; size: n
     fill(what, values.bufferView, values.byteOffset, width, count);
     for (let i = 0; i < count; i++) out.set(what.subarray(i * size, (i + 1) * size), which[i] * size);
   }
-  return { array: out, size, count: a.count, normalized: !!a.normalized };
+  return { array: out, size, normalized: !!a.normalized };
 }
 
 /** The accessor's values as floating-point numbers, with normalized integers expanded. */
@@ -159,12 +159,11 @@ export class GlbWriter {
 
   addPicture(bytes: Uint8Array, mimeType: string): number { return (this.json.images ??= []).push({ mimeType, bufferView: this.view(bytes) }) - 1; }
 
-  add(array: Numbers, type: string, opts: { target?: number; normalized?: boolean; bounds?: boolean } = {}): number {
+  add(array: Numbers, type: string, opts: { target?: number; bounds?: boolean } = {}): number {
     const { json } = this;
     const size = COMPONENTS[type];
     const componentType = Number(Object.entries(TYPES).find(([, [T]]) => array instanceof T)![0]);
     const accessor: GltfAccessor = { bufferView: this.view(new Uint8Array(array.buffer, array.byteOffset, array.byteLength), opts.target), componentType, count: array.length / size, type };
-    if (opts.normalized) accessor.normalized = true;
     if (opts.bounds) {
       accessor.min = Array(size).fill(Infinity); accessor.max = Array(size).fill(-Infinity);
       for (let i = 0; i < array.length; i++) {

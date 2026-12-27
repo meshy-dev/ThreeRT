@@ -6,7 +6,7 @@
 // palette, where many places share one colour, is left out, and the colours go on the corners. Each way is compared with what
 // is to be seen, all over the surface, and the closest one is taken. A part that none of them is close enough for is named.
 import { isDeepStrictEqual } from "node:util";
-import { GlbWriter, readGLB, type GltfMaterial, type GltfPrimitive } from "../asset/glb.ts";
+import { GlbWriter, readFloats, readGLB, type Glb, type GltfMaterial, type GltfPrimitive } from "../asset/glb.ts";
 import { cross, toLinear, turn, type Model, type Part, type Vec3 } from "../asset/model.ts";
 import { pictureIn, putPicture, type Picture } from "../asset/pictures.ts";
 
@@ -55,7 +55,7 @@ export async function plainColours(file: Uint8Array, model: Model): Promise<{ by
   for (const { picture, wear } of groups) {
     const seen = await decode(picture.bytes);
     if (!seen) { keep(wear, "its picture can't be read"); continue; }
-    const uses = wear.map(p => useOf(json.materials![p.material!], picture, p, over.get(p)!)), some = uses.filter(u => u !== undefined);
+    const uses = wear.map(p => useOf(glb, json.materials![p.material!], picture, p, over.get(p)!)), some = uses.filter(u => u !== undefined);
     keep(wear.filter((_, i) => !uses[i]), "its places on the picture can't be read");
     if (!some.length) continue;
     // Planks that differ only in their size are measured and painted together, or each would get a picture of its own.
@@ -116,14 +116,15 @@ async function encode(data: Uint8Array, { width, height, opaque }: Pixels, type:
 }
 
 /** Undefined: it can't be told which places of the picture are on it. */
-function useOf(own: GltfMaterial, { info }: Picture, prim: GltfPrimitive, part: Part): Use | undefined {
-  const { index, color } = part, over = part.paint!, count = over.length / 3, shift = info.extensions?.KHR_texture_transform, uv = part.rest.find(r => r.name === `TEXCOORD_${shift?.texCoord ?? info.texCoord ?? 0}`)?.array.slice();
-  if (!uv) return;
+function useOf(glb: Glb, own: GltfMaterial, { info }: Picture, prim: GltfPrimitive, part: Part): Use | undefined {
+  const { index, color } = part, over = part.paint!, count = part.position.length / 3, shift = info.extensions?.KHR_texture_transform, places = prim.attributes[`TEXCOORD_${shift?.texCoord ?? info.texCoord ?? 0}`];
+  if (places === undefined) return;
+  const uv = readFloats(glb, places).array.slice();
   const { offset: [ox, oy] = [0, 0], scale: [sx, sy] = [1, 1], rotation = 0 } = shift ?? {}, c = Math.cos(rotation), s = Math.sin(rotation);
   for (let i = 0; i < uv.length; i += 2) { const x = uv[i] * sx, y = uv[i + 1] * sy; uv[i] = c * x + s * y + ox; uv[i + 1] = c * y - s * x + oy; }
   const base = own.pbrMetallicRoughness?.baseColorFactor ?? [1, 1, 1], coat = new Float32Array(count * 6), alpha = color && Float32Array.from({ length: count }, (_, i) => color[i * 4 + 3]);
   for (let i = 0; i < count; i++) for (let k = 0; k < 3; k++) {
-    const all = color ? color[i * 4 + k] : 1, share = Math.min(all, over[i * 3 + k]);
+    const all = color ? color[i * 4 + k] : 1, share = Math.min(all, over[(color ? i : 0) * 3 + k]);
     coat[i * 6 + k] = base[k] * (all - share); coat[i * 6 + 3 + k] = base[k] * share;
   }
   return { prim, part, own, index, uv, coat, ...(alpha?.some(v => v < 1) ? { alpha } : {}), gain: 0 };

@@ -219,7 +219,7 @@ export class Drafts {
       const { model, hash } = this.source(key), before = this.now(draft);
       if (!model.parts.length) throw new Error(`${key} has ${whyNot(model.skipped)}`);
       const steps = applyPlan(before, plan, [...new Set(model.parts.map(p => p.name))], up), old = evaluate(model, before).model, now = evaluate(model, steps);
-      for (const p of now.model.parts) if (p.position.some(v => !Number.isFinite(v))) throw new Error(`The edit would break the surface of ${p.name}`);
+      for (const p of now.model.parts) if ([p.position, p.toAsset].some(list => list.some((v: number) => !Number.isFinite(Math.fround(v))))) throw new Error(`The edit would break the surface of ${p.name}`);
       const changed = !isDeepStrictEqual(steps, before), version = changed && !dry ? this.commit(draft, steps, hash, note) : draft.current;
       return { key, version, changed, steps, warnings: now.warnings, change: measureChange(old, now.model) };
     }, expect);
