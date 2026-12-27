@@ -330,6 +330,9 @@ test("two legs of a table get different heights one after the other, in either o
   const table = file([slab("Foot", -1, 0.1, 0.2, 0.2), slab("Leg", -1, 0.6, 0.2, 0.8), slab("Other", 1, 0.5, 0.2, 1), slab("Top", 0, 1.05, 2.4, 0.1)]);
   const add = [{ op: "scale", part: "Foot", height: 2 }, { op: "scale", part: "Other", height: 1.4 }];
   for (const steps of [add, [...add].reverse()]) near(boxOf(edit(table, { add: steps }).after, "Top").min[1], 1.4, 1e-5, "the top on the higher leg");
+  // A bin that gets taller and slimmer beside the edge of the top does not touch it, neither before nor after.
+  const room = file([slab("Leg", 0, 0.5, 0.2, 1), slab("Top", 0, 1.05, 2, 0.1), slab("Bin", 1.2, 0.3, 0.6, 0.6)]);
+  assert.equal(boxOf(edit(room, { add: [{ op: "scale", part: "Bin", height: 2, width: 0.5 }] }).after, "Top").min[1], boxOf(edit(room, {}).after, "Top").min[1]);
 });
 
 test("parts side by side at one height don't stand on each other", () => {

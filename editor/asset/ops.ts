@@ -31,7 +31,7 @@ export const OPERATIONS: Record<string, Operation> = {
       const { body, target, parts } = job, { min, max } = body.bounds(parts);
       const tall = job.n("size") * job.n("height"), wide = job.n("size") * job.n("width"), gain = (tall - 1) * (max[1] - min[1]);
       if (tall === 1 && wide === 1) return;
-      const { hangs, moves } = target.part && gain ? carried(job, gain) : { hangs: false, moves: [] };
+      const { hangs, moves } = target.part && gain ? carried(job, gain, wide) : { hangs: false, moves: [] };
       // A part that only hangs from something above keeps its upper end in place, any other one its lower end.
       const [x, y, z] = [(min[0] + max[0]) / 2, hangs ? max[1] : min[1], (min[2] + max[2]) / 2];
       body.scaled(parts, [wide, tall, wide], [x * (1 - wide), y * (1 - tall), z * (1 - wide)], !target.part);
@@ -161,7 +161,7 @@ function repaint(part: Part, colour: (now: Vec3) => Vec3, fresh = 0) {
 /** What a scaled part takes along when its upper end goes up by `gain`, and how far. What stands on it goes as far as the
  *  highest top below does: a table's top goes up with the first of its legs that grows, and down with the last one that shrinks.
  *  What else touches these, such as what hangs from them, goes along unless something links it to the ground. */
-function carried({ body, target }: Job, gain: number) {
+function carried({ body, target }: Job, gain: number, wide: number) {
   type Box = Bounds & { name: string };
   const all: Box[] = namesOf(body.parts).map(name => ({ name, ...body.bounds(body.partsOf(name)) })), self = all.find(b => b.name === target.part)!;
   const long = (b: Box, k: number) => b.max[k] - b.min[k], gap = 0.04 * Math.max(long(self, 0), long(self, 1), long(self, 2));
@@ -184,7 +184,8 @@ function carried({ body, target }: Job, gain: number) {
   if (hangs) for (const { min, max } of all) [min[1], max[1]] = [-max[1], -min[1]];
   // What starts about as low, as a wall behind a step does, does not stand on it.
   // A leg that has grown up to a board, which other legs hold higher by now, is under it from there on.
-  const reached = all.filter(b => b.min[1] > self.max[1] && b.min[1] <= self.max[1] + gain && over(self, b) && all.some(a => a !== self && lower(a, b) && over(a, b) && Math.abs(a.max[1] - b.min[1]) <= gap));
+  const [x, , z] = [0, 1, 2].map(k => long(self, k) * (wide - 1) / 2), grown: Box = { ...self, min: [self.min[0] - x, self.min[1], self.min[2] - z], max: [self.max[0] + x, self.max[1] + gain, self.max[2] + z] };
+  const reached = all.filter(b => b.min[1] > self.max[1] && b.min[1] <= grown.max[1] && over(grown, b) && all.some(a => a !== self && lower(a, b) && over(a, b) && Math.abs(a.max[1] - b.min[1]) <= gap));
   const up = spread(new Set([self, ...reached]), (a, b) => under(a, b) && a.min[1] + long(a, 1) / 3 < b.min[1]), rest = linked(up), moves = new Map([[self, gain]]);
   // What stands within the outline of a thing and below its top, as a pillow before the back of a sofa, is not on that top.
   const sunk = (b: Box, a: Box) => b.min[1] + gap < a.max[1] && [0, 2].every(k => a.min[k] <= b.min[k] && b.max[k] <= a.max[k]);

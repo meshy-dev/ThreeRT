@@ -135,6 +135,8 @@ test("what is no number, no direction and no operation is refused before anythin
     p.no("set", "rock", "recolor1.color", "3")]);
   assert.match(await p.no("ops", "--project", join(p.dir, "nowhere")), /There is no folder .*nowhere/);
   assert.match(empty, /<step>\.<value> <number or colour>, for example scale1\.height 0\.8/);
+  await p.ok("apply", "crate", "--step", '{"op":"glow"}');
+  assert.match(await p.no("set", "crate", "glow1.strength", "bright"), /for example glow1\.color '#808080'/);
   assert.match(word, /--expect needs the number of a version/);
   assert.match(up, /--up is a direction and can't be 0,0,0/);
   assert.match(missing, /There is no operation nope/); assert.match(own, /There is no operation toString/);

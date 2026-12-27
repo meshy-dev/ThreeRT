@@ -155,9 +155,10 @@ function assetsOf(project: string): string {
 }
 
 function example(drafts: Drafts, key: string) {
-  const s = drafts.get(key).steps.find(x => Object.keys(x.values).length);
+  const { steps } = drafts.get(key), s = steps.find(x => Object.keys(x.values).length) ?? steps[0];
   if (!s) return "scale1.height 1.5 (it has no steps yet)";
-  const [param, value] = Object.entries(s.values)[0];
+  // A step can be there without a value, such as a plain glow.
+  const [param, value] = Object.entries(s.values)[0] ?? Object.entries(OPERATIONS[s.op].params).map(([k, p]) => [k, p.kind === "color" ? "#808080" : p.max])[0];
   return `${s.id}.${param} ${typeof value === "string" ? `'${value}'` : value}`;
 }
 
