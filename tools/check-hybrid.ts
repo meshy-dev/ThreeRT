@@ -779,7 +779,8 @@ if (!log.includes("hardware ray queries: true")) {
   await runFixture("single-sprites", /single sprite checks passed/);
   for (const step of ["first", "moved", "fewer", "more", "turned", "quiet"]) {
     equivalent(`sprites-joined-${step}`, `sprites-alone-${step}`);
-    equivalent(`sprites-joined-${step}`, `sprites-drawn-${step}`, 0.01, 2, edges);
+    // Rays add up the sprites with 32 bits. Drawn, each one is rounded into a frame buffer of 16, on some GPUs always down.
+    equivalent(`sprites-joined-${step}`, `sprites-drawn-${step}`, 0.05, 2, edges);
   }
   await runFixture("vfx-volume",/volume graph checks passed/);
   equivalent("vfx-volume-dark","vfx-volume-empty");
