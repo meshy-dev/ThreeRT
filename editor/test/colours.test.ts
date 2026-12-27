@@ -204,6 +204,22 @@ test("only what a material shows of its picture says how light the paint is", as
   assert.equal(await red("OPAQUE", 0), await red("OPAQUE", 255), "the white is there, whatever its alpha is");
 });
 
+test("the light of an opaque copy does not darken a cutout on the same picture", async () => {
+  const dark = [60, 60, 60], pic = checks(dark, dark, 64, ({ data }) => {
+    for (let i = 0; i < 4096; i++) if (i % 64 >= 16) data.set([255, 255, 255, 0], i * 4);
+  });
+  const w = new GlbWriter(readGLB(pictured({ Box: pic }))), j = w.json, p = j.meshes![0].primitives[0];
+  const mask = j.materials![p.material!];
+  mask.alphaMode = "MASK";
+  j.meshes![1].primitives[0] = { ...p, material: j.materials!.push({ ...mask, alphaMode: "OPAQUE" }) - 1 };
+  j.nodes![1].translation = [2, 0, 0];
+  const src = w.finish(), red = { op: "recolor", color: "#d02020" }, both = await painted(src, [red]);
+  for (const part of ["Box", "Lid"]) {
+    const alone = await painted(src, [{ ...red, part }]);
+    assert.deepEqual(pictureOf(both.bytes, part).bytes, pictureOf(alone.bytes, part).bytes, part);
+  }
+});
+
 test("paint is as light on a floor of 400 tiles as on a single one", async () => {
   const floor = (tiles: number) => { const uv = Array<number[]>(tiles).fill([0, 0, 1, 0, 0, 1, 1, 1, 0, 1, 1, 0]).flat(); return shaped(checks([255, 255, 255], [30, 30, 30], 16), uv.flatMap((v, i) => i & 1 ? [v, 0] : v + (i / 12 | 0)), uv); };
   const [one, many] = [await firstRed(floor(1)), await firstRed(floor(400))];

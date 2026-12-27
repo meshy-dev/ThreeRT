@@ -50,7 +50,7 @@ export async function plainColours(file: Uint8Array, model: Model): Promise<{ by
     if (!seen) { for (const { part } of uses) keep(part, "picture can't be read"); continue; }
     for (const u of uses) {
       // Planks that differ only in their size are measured together, or each would get a picture of its own.
-      if (!u.gain) measure(uses.filter(o => isDeepStrictEqual([o.uv, o.part.index, o.coat], [u.uv, u.part.index, u.coat])), seen);
+      if (!u.gain) measure(uses.filter(o => isDeepStrictEqual(kind(o), kind(u))), seen);
       // A tenth more light is at most 12 of 255, and that is not seen.
       const dress = dresses.find(d => isDeepStrictEqual(d.most, u.most) && Math.abs(d.gain / u.gain - 1) < 0.1), far = u.part.color ? off(u, seen) : 0;
       if (dress) dress.uses.push(u); else dresses.push({ most: u.most, gain: u.gain, uses: [u] });
@@ -111,6 +111,8 @@ function useOf(glb: Glb, picture: Picture, prim: GltfPrimitive, part: Part): Use
   return { prim, part, own, picture, uv, coat, most, ...(alpha?.some(v => v < 1) ? { alpha } : {}), gain: 0, mean: [1, 1, 1] };
 }
 
+/** What two parts have alike whose paint sees the same of the picture. */
+const kind = ({ own: m, picture, alpha, uv, part, coat }: Use) => [picture.sampler, m.alphaMode, m.alphaCutoff, m.pbrMetallicRoughness!.baseColorFactor?.[3], alpha, uv, part.index, coat];
 /** Finds the gain and the mean colour for all of these. The corners say little of that: a box has all of its own on the frame
  *  of its picture. */
 function measure(uses: Use[], seen: Pixels) {
