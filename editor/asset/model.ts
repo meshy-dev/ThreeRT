@@ -20,7 +20,7 @@ export interface Part {
   toAsset: number[];
   /** Bones move it. For each node with top bones of the skeleton: those, and what takes that node's space to the asset's. */
   bones?: { tops: number[]; frame: number[] }[];
-  /** The nodes that the file's animation turns or moves it with: where each of them is, and where its new size wants it. */
+  /** The nodes that the file's animation turns or resizes it around: where each of them is, and where its new size wants it. */
   hinges?: [is: Vec3, to: Vec3][];
   /** How far the whole animated object has been scaled, in the asset's space. `toAsset` has it in it, and the vertices stay
    *  as they are: a file gets it above the skeleton, or the joints would stay behind. */
@@ -172,7 +172,7 @@ export function loadModel(source: Uint8Array): Model {
   // A second buffer is one that a decoder has to fill, also for a skeleton. Not every program lists that as required.
   const meshopt = (list?: string[]) => list?.some(e => /meshopt/.test(e)), packed = meshopt(json.extensionsRequired) || meshopt(json.extensionsUsed) && json.bufferViews?.some(v => v.buffer);
   model.loose = nodes.flatMap((n, i) => world.has(i) && n.mesh === undefined && !n.children?.length && !above(i).some(a => joints.has(a)) ? [n.name || "a node without a name"] : []);
-  const moving = new Set((json.animations ?? []).flatMap(a => a.channels ?? []).filter(c => c.target?.path !== "weights").map(c => c.target?.node));
+  const moving = new Set((json.animations ?? []).flatMap(a => a.channels ?? []).filter(c => ["rotation", "scale"].includes(c.target?.path ?? "")).map(c => c.target!.node));
   // A second "Wheel" becomes "Wheel 2", unless another node has that name already.
   const nameOf = (node: (typeof nodes)[number]) => node.name || json.meshes![node.mesh!].name || "Part";
   const shown = nodes.filter((n, i) => n.mesh !== undefined && world.has(i)), taken = new Set(shown.map(nameOf)), used = new Set<string>();
@@ -185,7 +185,7 @@ export function loadModel(source: Uint8Array): Model {
     // A skinned mesh ignores its node.
     const skinned = node.skin !== undefined, toAsset = (skinned && !packed ? carried(node.skin!) : undefined) ?? world.get(index)!;
     const carrier = node.skin ?? joints.get(above(index).find(n => joints.has(n)) ?? -1), bones = carrier === undefined ? undefined : bonesOf(carrier, index);
-    const more = bones ? { bones } : skinned ? {} : { hinges: above(index).filter(n => moving.has(n)).map(n => at(world.get(n)!, 3, 4)).map((v): [Vec3, Vec3] => [v, v]) };
+    const more = bones ? { bones } : skinned ? {} : { hinges: above(index).filter(n => moving.has(n) && world.has(n)).map(n => at(world.get(n)!, 3, 4)).map((v): [Vec3, Vec3] => [v, v]) };
     for (const [primitive, p] of mesh.primitives.entries()) {
       const why = (p.mode ?? 4) !== 4 ? "is not made of triangles"
         : p.extensions?.[DRACO] ? "is Draco-compressed"

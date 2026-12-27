@@ -255,10 +255,14 @@ test("joints and hinges that stay behind are named", () => {
   // The lid goes up with the body of the crate, and its hinge does not.
   const below = loadModel(writeGLB(glb)).parts.map(p => p.name).filter(n => n !== "Lid" && /moves Lid/.test(edit(writeGLB(glb), { add: [{ op: "scale", part: n, height: 1.5 }] }).warnings));
   assert.ok(below.length, "a part under the lid");
-  // A thing of one part, by where it has its hinge: a door at its side, a coin in its middle, a mill on its foot. A face that moves has none.
+  // A thing of one part, by where it has its hinge: a door at its side, a coin in its middle, a mill on its foot. What slides or moves its face has none.
   const hung = (at: number[], step: object, path = "rotation") => edit(file([{ name: "Thing", ...box(1, 1, at) }], ({ json }) => { json.animations = [{ channels: [{ sampler: 0, target: { node: 0, path } }], samplers: [] }] as never; }), { add: [{ op: "scale", ...step }] }).warnings;
   for (const [at, step, path] of [[[0.5, 0.5, 0], { width: 2 }], [[0, 0, 0], { size: 2 }], [[0, 0, 0], { size: 2 }, "scale"]] as [number[], object, string?][]) assert.match(hung(at, step, path), /moves Thing around a point that stays where it was/, JSON.stringify([at, step]));
-  for (const [at, step, path] of [[[0.5, 0.5, 0], { height: 2 }], [[0, 0, 0], { width: 2 }], [[0, 0.5, 0], { size: 2 }], [[0.001, 0.5, 0], { size: 0.5 }], [[0, 0, 0], { size: 2 }, "weights"]] as [number[], object, string?][]) assert.equal(hung(at, step, path), "", JSON.stringify([at, step]));
+  for (const [at, step, path] of [[[0.5, 0.5, 0], { height: 2 }], [[0, 0, 0], { width: 2 }], [[0, 0.5, 0], { size: 2 }], [[0.001, 0.5, 0], { size: 0.5 }], [[0, 0, 0], { size: 2 }, "weights"], [[0.5, 0.5, 0], { width: 2 }, "translation"]] as [number[], object, string?][]) assert.equal(hung(at, step, path), "", JSON.stringify([at, step]));
+  // A scene can name a node that has another one above it, which is not shown then and moves nothing.
+  const inside = new GlbWriter(readGLB(file([{ name: "Thing", ...box(1) }])));
+  inside.json.animations = [{ channels: [{ target: { node: inside.json.nodes!.push({ children: [0] }) - 1, path: "rotation" } }] }];
+  assert.equal(edit(inside.finish(), { add: [{ op: "scale", size: 2 }] }).warnings, "");
 });
 
 test("lighter and darker by the same amount look like the same step, for light and dark colours", () => {
