@@ -944,18 +944,20 @@ if (!log.includes("hardware ray queries: true")) {
   compare("skin-mirror0","skin-mirror1");
   {
     const vertex = join(out, "test/vertex-refit.js");
-    await build({
-      entryPoints: [join(root, "webgpu/sample/vertex-refit-test.ts")],
-      define: { __THREERT_SHOT_DIR__: JSON.stringify(join(out, "test")) },
-      format: "iife", target: "es2022", bundle: true, outfile: vertex,
-    });
-    for (const mode of ["build", "blas"]) {
+    for (const [mode, policy] of [["build", "build"], ["blas", "update"]]) {
+      await build({
+        entryPoints: [join(root, "webgpu/sample/vertex-refit-test.ts")],
+        define: { __THREERT_SHOT_DIR__: JSON.stringify(join(out, "test")), __THREERT_POLICY__: JSON.stringify(policy) },
+        format: "iife", target: "es2022", bundle: true, outfile: vertex,
+      });
       const result = run(["--script", vertex], true, { THREERT_RT_UPDATE: mode });
-      assert.ok(result.includes("vertex refit checks passed " + (mode === "blas" ? "update" : "build")));
+      assert.ok(result.includes("vertex refit checks passed " + policy));
     }
-    for (const name of ["first", "moving", "short", "partial", "spread"])
+    for (const name of ["first", "moving", "short", "partial", "spread", "none", "none-all"])
       equivalent("vertex-build-" + name, "vertex-update-" + name);
     compare("vertex-update-first", "vertex-update-moving");
+    for (const name of ["none", "none-all"]) equivalent("vertex-update-" + name, "vertex-update-" + name.replace("none", "kept"));
+    compare("vertex-update-none", "vertex-update-none-all");
 
     // Same camera, rays and poses, including off-screen actors, restarts,
     // simultaneous hide/show and same-size index edits.

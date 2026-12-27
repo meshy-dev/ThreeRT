@@ -261,11 +261,6 @@ pub fn install(c: Ctx, native: Value) {
         }));
         o.set(c, "rayRefit", c.num(1.0));
         o.set(c, "rayWorldBatches", c.num(1.0));
-        if threert_rt_scene::UpdatePolicy::from_env() != threert_rt_scene::UpdatePolicy::Rebuild {
-            o.set(c, "rayVertexInputLimit", c.function(|c, _, a| {
-                Ok(c.num(crate::ray::vertex::input_limit(&string(c, a, 0))))
-            }));
-        }
         install_reconstruction(c, o);
         install_hit_records(c, o);
         o.set(

@@ -211,7 +211,6 @@ class GPURayScene extends GPUObjectBase {
     }
     return error && error[1];
   }
-  readonly vertexInputLimit = N.rayVertexInputLimit;
   prepareReconstruction(mode: string, iw: number, ih: number, w: number, h: number) {
     return JSON.parse(N.prepareReconstruction(this._id, mode, iw, ih, w, h));
   }

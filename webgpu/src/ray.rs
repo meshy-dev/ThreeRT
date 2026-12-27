@@ -24,7 +24,6 @@ pub(crate) fn texture_tables(have: wgpu::Features, limits: &wgpu::Limits) -> boo
 pub(crate) mod chunks;
 pub(crate) mod pack;
 mod refresh;
-pub(crate) mod vertex;
 
 // This text is linked only by the native ray-query feature. Its source is
 // also included directly by the path tracer's WESL compiler.

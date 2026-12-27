@@ -138,7 +138,6 @@ export interface RayScene extends ReconstructionAPI {
   prepareShader?(descriptor: { code: string; label: string }): Promise<GPUShaderModule>;
   /** What is wrong with what `make` creates, or null, without waiting. */
   errorOf?(make: () => void): string | null;
-  vertexInputLimit?(shader: string): number;
   /** The triangles of several meshes, split into chunks that lie apart in space. */
   readonly chunks?: {
     add(positions: Float32Array, index: Uint16Array | Uint32Array | null): boolean;

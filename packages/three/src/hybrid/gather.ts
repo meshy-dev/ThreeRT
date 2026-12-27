@@ -136,10 +136,6 @@ function waits(parts: readonly Part[], pending: ReadonlySet<number>) {
   for (const { hit } of parts) if (hit && pending.has(hit.values[7])) return true;
   return false;
 }
-function displaced(parts: readonly Part[]) {
-  for (const { material } of parts) if ((material as Surface).positionNode || (material as Surface).displacementMap) return true;
-  return false;
-}
 
 /** The record of a hit on a copy. Those of a batch begin at the triangles of its shape. */
 function surfaceOf(hits: BounceMaterials, { parts: [first], batched, surface }: Pick<Copies, "parts" | "batched" | "surface">, i: number) {
@@ -1250,15 +1246,9 @@ export class SceneDraws {
         }
       const p = geometry.getAttribute("position") as THREE.BufferAttribute;
       const placed = deformed?.instances;
-      // A standard pose or a bounded position program preserves active
-      // triangles. The native side separately checks topology and indices.
-      const deforming =
-        !!deformed &&
-        !shadowOnly &&
-        !particle &&
-        (deformed.refittable ||
-          ((!!deformed.pose || !!(o instanceof THREE.InstancedMesh && o.morphTexture)) &&
-            !displaced(parts)));
+      // Its vertices are finite, so the triangles stay the same ones. The
+      // native side separately checks topology and indices.
+      const deforming = !!deformed && !particle;
       const idx = particle ? null : (placed?.index ?? geometry.index);
       if (mask) this.geometry.track(o.geometry, particle || deformed ? undefined : p, idx);
       const positions = mask ? (particle?.buffer ?? deformed?.buffer ?? attributeBuffer(renderer, p, 1)) : null;
