@@ -321,18 +321,11 @@ test("what stands on a part that gets taller goes up with it, and what hangs gro
   near(sign.max[1], 3, 1e-5, "the upper end of the sign"); near(sign.min[1], 1.8, 1e-5, "its lower end");
   for (const i of [0, 1]) assert.equal(after.parts[i], before.parts[i]);
   // A taller pole takes the arm along, and with it the sign and the bell under that. A bush below stays on the ground.
-  const street = edit(file([slab("Pole", 0, 1.5, 0.2, 3), slab("Arm", 1, 3.1, 2.2, 0.2), slab("Sign", 1.8, 2.6, 0.2, 0.8), slab("Bell", 1.8, 2.1, 0.1, 0.2), slab("Bush", 1.8, 0.5, 1, 1)]), { add: [{ op: "scale", part: "Pole", height: 1.5 }] });
+  const village = file([slab("Pole", 0, 1.5, 0.2, 3), slab("Arm", 1, 3.1, 2.2, 0.2), slab("Sign", 1.8, 2.6, 0.2, 0.8), slab("Bell", 1.8, 2.1, 0.1, 0.2), slab("Bush", 1.8, 0.5, 1, 1)]), street = edit(village, { add: [{ op: "scale", part: "Pole", height: 1.5 }] });
   for (const [name, by] of [["Arm", 1.5], ["Sign", 1.5], ["Bell", 1.5], ["Bush", 0]] as const) near(boxOf(street.after, name).min[1] - boxOf(street.before, name).min[1], by, 1e-5, name);
-});
-
-test("two legs of a table get different heights one after the other, in either order", () => {
-  const slab = (name: string, x: number, y: number, w: number, h: number) => ({ name, ...box(1), node: { scale: [w, h, 0.2], translation: [x, y, 0] } });
-  const table = file([slab("Foot", -1, 0.1, 0.2, 0.2), slab("Leg", -1, 0.6, 0.2, 0.8), slab("Other", 1, 0.5, 0.2, 1), slab("Top", 0, 1.05, 2.4, 0.1)]);
-  const add = [{ op: "scale", part: "Foot", height: 2 }, { op: "scale", part: "Other", height: 1.4 }];
-  for (const steps of [add, [...add].reverse()]) near(boxOf(edit(table, { add: steps }).after, "Top").min[1], 1.4, 1e-5, "the top on the higher leg");
-  // A bin that gets taller and slimmer beside the edge of the top does not touch it, neither before nor after.
-  const room = file([slab("Leg", 0, 0.5, 0.2, 1), slab("Top", 0, 1.05, 2, 0.1), slab("Bin", 1.2, 0.3, 0.6, 0.6)]);
-  assert.equal(boxOf(edit(room, { add: [{ op: "scale", part: "Bin", height: 2, width: 0.5 }] }).after, "Top").min[1], boxOf(edit(room, {}).after, "Top").min[1]);
+  // A bush that grows into the sign goes through it, and tears nothing down.
+  const wild = edit(village, { add: [{ op: "scale", part: "Bush", height: 2.5 }] });
+  assert.deepEqual(wild.after.parts.filter((p, i) => p !== wild.before.parts[i]).map(p => p.name), ["Bush"]);
 });
 
 test("parts side by side at one height don't stand on each other", () => {

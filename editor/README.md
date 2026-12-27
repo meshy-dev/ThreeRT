@@ -79,11 +79,12 @@ node --test editor/test/*.test.ts         # all of them, as npm test does
 - “Wider” works on both horizontal directions: an object that is made twice as wide is twice as deep as well.
 - A new size of a part leaves lights, bones and the point that something turns around where they are, so what moves can
   shift. The answer warns of an animation, but not of a wheel that only the game's own code turns.
-- Only what stands on a scaled part, and what hangs from that, moves with it. A part that hangs grows downwards, and what
-  hangs from it goes along. The boxes around the parts decide this, so it is a guess where parts interlock, as in an engine.
-  What hangs in a room or a frame that is one part grows upwards. One leg of a figure that gets longer lifts the whole body,
-  as one of a table does. The roof of lower walls stops at the top of a door in them, until that is made lower too. Where a
-  part shares an edge with another one, there can be a gap, or one can stick out.
+- Only what stands on a scaled part, and what hangs from that, moves with it. A part that hangs grows downwards, and
+  what hangs from it goes along. The boxes around the parts decide this, so it is a guess where parts interlock, as in
+  an engine. What hangs in a room or a frame that is one part grows upwards. One leg of a figure that gets longer lifts
+  the whole body, as one of a table does. The roof of lower walls stops at the top of a door in them, until that is made
+  lower too. Where a part shares an edge with another one, there can be a gap, or one can stick out. What grows or goes
+  up into something that it did not touch before goes through it. So give the longest of several legs its height first.
 - Where a part has a picture and also vertex colours that differ, a recolor with an amount below 1 leaves more of their
   light, dark and hue than the amount says, most of all on a dark picture.
 - Compressed parts can't be edited, with Draco for example. With meshopt they can if the file has a plain copy beside them.
